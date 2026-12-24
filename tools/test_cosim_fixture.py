@@ -14,6 +14,7 @@ import importlib.util
 import shutil
 import struct
 import subprocess
+import sys
 import unittest
 from pathlib import Path
 from typing import cast
@@ -210,6 +211,23 @@ class FpuOracleStructureTests(unittest.TestCase):
         self.assertNotIn("fpu_interp", cosim.NON_ENTRY_CELLS)
         self.assertIn(("cop1", 0x10, 0x04),
                       {cosim.decode_form(w) for w in cosim.cell_layout()["fpu_interp"][1]})
+
+
+@unittest.skipUnless(sys.platform.startswith("linux") and shutil.which("gcc") and shutil.which("make"),
+                     "needs Linux (glibc hides the call this checks), gcc and make")
+class MutantPreludeTests(unittest.TestCase):
+    def test_a_unit_that_asks_for_gnu_declarations_still_gets_them_after_the_prelude(self):
+        # The fp-convert mutants pre-include a header that reads system headers first. Clang
+        # refused sr_coro.c's undeclared call then, so all seven were build failures, not kills (#317).
+        flag = subprocess.run(
+            ["make", "-s", "--no-print-directory", "COSIM_FP_CONVERT_PRELUDE=src/rt/fp_convert.h",
+             "--eval=nkprint:;@echo $(COSIM_FP_CONVERT_PRELUDE_FLAG)", "nkprint"],
+            cwd=ROOT, capture_output=True, text=True, check=True).stdout.splitlines()[-1]
+        self.assertIn("-include src/rt/fp_convert.h", flag)
+        build = subprocess.run(
+            ["gcc", "-Werror=implicit-function-declaration", *flag.split(), "-Isrc/rt", "-Isrc/core",
+             "-fsyntax-only", "src/rt/sr_coro.c"], cwd=ROOT, capture_output=True, text=True)
+        self.assertEqual(build.returncode, 0, build.stderr)
 
 
 @unittest.skipUnless(shutil.which("gcc"), "TOOLCHAIN_MISSING: gcc is required for the C.cond truth-table regression")

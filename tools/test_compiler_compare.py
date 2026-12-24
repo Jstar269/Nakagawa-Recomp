@@ -144,6 +144,30 @@ class ProcessTreeSamplingTests(unittest.TestCase):
         self.assertEqual((first, second), (306, 306))
         self.assertEqual(api_loader.call_count, 2)
 
+    def test_procfs_sample_sums_the_resident_pages_of_the_tree_only(self) -> None:
+        # pid, command, parent, resident pages. A command may hold spaces and parentheses.
+        rows = ((10, "cc", 1, 3), (11, "cc1 (x) y", 10, 40), (12, "as", 11, 5), (99, "other", 1, 7000))
+        with tempfile.TemporaryDirectory() as temporary:
+            proc = Path(temporary)
+            (proc / "meminfo").write_text("not a process", encoding="ascii")
+            (proc / "13").mkdir()  # a process that ended before its stat was read
+            for pid, command, parent, pages in rows:
+                (proc / str(pid)).mkdir()
+                (proc / str(pid) / "stat").write_text(
+                    f"{pid} ({command}) S {parent} " + "0 " * 19 + f"{pages} 0 0\n", encoding="ascii")
+            with mock.patch.object(compiler_compare.os, "sysconf", return_value=4096, create=True):
+                self.assertEqual(compiler_compare._procfs_process_tree_working_set(10, proc), 48 * 4096)
+                with self.assertRaisesRegex(OSError, "resident-set"):
+                    compiler_compare._procfs_process_tree_working_set(500, proc)
+
+    @unittest.skipUnless(sys.platform.startswith("linux"), "reads the live /proc of Linux")
+    def test_a_live_child_is_sampled_on_linux(self) -> None:
+        with subprocess.Popen([sys.executable, "-c", "input()"], stdin=subprocess.PIPE) as child:
+            try:
+                self.assertGreater(compiler_compare._process_tree_working_set(child.pid), 100_000)
+            finally:
+                child.communicate(b"\n")
+
 
 class FakeToolchain:
     """Fake compiler, linker and Make output without executing a build."""
@@ -270,12 +294,18 @@ class CompilerCompareTests(unittest.TestCase):
         self.addCleanup(self.temp.cleanup)
         self.output = Path(self.temp.name) / "out"
         self.actual_workload_measurements = compiler_compare._workload_measurements
+        self.actual_generated_runtime = compiler_compare._generated_runtime
         self.fake = FakeToolchain()
         patches: list[Any] = [
             mock.patch.object(compiler_compare.shutil, "which", self.fake.which),
             mock.patch.object(compiler_compare, "_run", self.fake.run),
             mock.patch.object(compiler_compare, "_measurement_trials", self.fake.trials),
             mock.patch.object(compiler_compare, "_workload_measurements", self.fake.workloads),
+            mock.patch.object(compiler_compare, "_generated_runtime", return_value={
+                "clock": "cpu",
+                "seconds": {name: {"min": 1.0, "median": 2.0, "max": 3.0}
+                            for name in compiler_compare.RUNTIME_CALLS},
+            }),
         ]
         for patch in patches:
             patch.start()
@@ -348,6 +378,64 @@ class CompilerCompareTests(unittest.TestCase):
     def test_optimization_level_is_pinned_after_existing_make_flags(self) -> None:
         flags = compiler_compare._set_optimization_level("-O2 -Wall -fno-strict-aliasing", "-O0")
         self.assertEqual(flags, "-Wall -fno-strict-aliasing -O0")
+
+    def test_package_optimization_reaches_the_gates_and_the_report(self) -> None:
+        # An Android package compiles generated C with Clang and a PC package with GCC, both at
+        # these levels, so the veto has to run there and not only at -O0.
+        report = compiler_compare.compare(
+            ["clang"], ["default"], make="mingw32-make", python=sys.executable,
+            output=self.output, repeats=3, optimization="package",
+        )
+        runtime_opt, recomp_opt = (compiler_compare.PACKAGE_RUNTIME_OPT, compiler_compare.PACKAGE_RECOMP_OPT)
+        self.assertNotEqual((runtime_opt, recomp_opt), ("-O0", "-O0"))
+        info = [command for command in self.fake.commands if "compiler-info" in command]
+        self.assertEqual(len(info), 2)
+        for command in info:
+            self.assertIn(f"RUNTIME_OPT={runtime_opt}", command)
+            self.assertIn(f"RECOMP_OPT={recomp_opt}", command)
+        flags = dict(token.split("=", 1) for token in info[1] if "=" in token)
+        self.assertEqual([word for word in flags["CFLAGS"].split() if word.startswith("-O")], [runtime_opt])
+        self.assertEqual([word for word in flags["RECOMP_FLAGS"].split() if word.startswith("-O")], [recomp_opt])
+        self.assertEqual(report["optimization"], "package")
+        self.assertIn(f"Optimization: package (runtime {runtime_opt}, generated code {recomp_opt}).",
+                      compiler_compare.render_markdown(report))
+        self.assertEqual(self.compare()["optimization"], "direct")
+
+    def test_generated_code_is_timed_in_the_executable_the_verify_gate_checked(self) -> None:
+        self.assertIn("verify-selftest", compiler_compare.GATE_ORDER)
+        veto = self.output / "veto"
+        (veto / "verify" / "fixture").mkdir(parents=True)
+        (veto / "verify" / "fixture" / "cases.json").write_text(json.dumps({
+            "base": 0x08A00000,
+            "functions": {name: 0x08A00100 + index * 16
+                          for index, name in enumerate(compiler_compare.RUNTIME_CALLS)},
+        }), encoding="utf-8")
+        clock = iter(range(1000))
+        with mock.patch.object(compiler_compare, "_child_cpu_seconds", side_effect=lambda: next(clock)):
+            measured = self.actual_generated_runtime(veto, 3, env={})
+        self.assertEqual(measured["clock"], "cpu")
+        self.assertEqual(measured["seconds"]["drive"], {"min": 1, "median": 1, "max": 1})
+        runs = [command for command in self.fake.commands if command[0].endswith("verify_harness.exe")]
+        self.assertEqual(len(runs), 3 * len(compiler_compare.RUNTIME_CALLS))
+        self.assertEqual(runs[0][1:3], ["--call", "8a00100:1:0x2000000"])
+        with mock.patch.object(compiler_compare, "_child_cpu_seconds", return_value=None):
+            self.assertEqual(self.actual_generated_runtime(veto, 3, env={})["clock"], "wall")
+        with mock.patch.object(compiler_compare, "_run",
+                               return_value=compiler_compare.Outcome(1, "INTERP_REJECT", 0.1)), \
+                self.assertRaisesRegex(compiler_compare.CompareError, "INTERP_REJECT"):
+            self.actual_generated_runtime(veto, 3, env={})
+        self.assertIn("| gcc/default | cpu | 1.00/2.00/3.00 |",
+                      compiler_compare.render_markdown(self.compare()))
+
+    def test_every_build_of_a_row_shares_the_fonts_its_first_gate_made(self) -> None:
+        self.compare()
+        gates = [command for command in self.fake.commands
+                 if any(target in command for _name, target in compiler_compare.GATE_CHAIN)]
+        fonts = {token for command in gates for token in command
+                 if token.startswith("PROJECT_FONT_GENERATED_DIR=")}
+        self.assertEqual(len(gates), len(compiler_compare.GATE_CHAIN))
+        self.assertEqual(len(fonts), 1)
+        self.assertTrue(fonts.pop().endswith("gcc/default/project-font"))
 
     def test_veto_precedes_every_measurement_and_runs_required_tests(self) -> None:
         report = self.compare()
@@ -462,7 +550,8 @@ class CompilerCompareTests(unittest.TestCase):
         self.assertEqual(compiler_compare.GATE_ORDER, (
             "production-smoke", "production-smoke-gap", "display-smoke", "cosim-selftest",
             "cosim-mutants", "native-core-tests", "vfpu-interp-selftest", "fp-convert-selftest",
-            "cpu-lle-selftest", "stale-code-selftest",
+            "cpu-lle-selftest", "stale-code-selftest", "dispatch-selftest", "form-sweep-selftest",
+            "verify-selftest",
         ))
         self.assertIn(("cosim-selftest", "cosim-selftest"), compiler_compare.GATE_CHAIN)
         self.assertIn(("display-smoke", "display-smoke-run"), compiler_compare.GATE_CHAIN)
@@ -515,16 +604,17 @@ class CompilerCompareTests(unittest.TestCase):
         self.assertEqual(summary["semantic_sha256"], "a" * 64)
         self.assertTrue(summary["semantic_hash_stable"])
 
-    def test_v2_report_keeps_runtime_workload_results_in_its_shape(self) -> None:
+    def test_v3_report_keeps_runtime_workload_results_in_its_shape(self) -> None:
         report = self.compare()
-        self.assertEqual(report["schema"], "nakagawa-compiler-compare-v2")
+        self.assertEqual(report["schema"], "nakagawa-compiler-compare-v3")
         self.assertIs(report["public_source_owned"], True)
         settings = report["toolchains"][0]["build_settings"]
         self.assertEqual(settings["CC"], "/fake/bin/gcc.exe")
         self.assertNotIn("build_profile.py", json.dumps(settings))
         measurements = report["toolchains"][0]["measurements"]
         self.assertEqual(sorted(measurements), [
-            "repeats", "summary", "trials", "workloads", "workloads_detail", "workloads_status",
+            "generated_runtime", "repeats", "summary", "trials",
+            "workloads", "workloads_detail", "workloads_status",
         ])
         self.assertEqual(measurements["workloads"][0]["name"], "audio")
 
