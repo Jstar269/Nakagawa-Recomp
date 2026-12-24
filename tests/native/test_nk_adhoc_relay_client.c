@@ -1049,9 +1049,9 @@ static void test_ptp_port_reuse(void) {
 
 /* Audit 2026-11-17 (F-45cfed21): a host name that resolves to more than one address is tried in
  * order until the lobby connects. "localhost" resolves through the hosts table, with no network
- * use; Windows lists ::1 before 127.0.0.1, and the test server listens on 127.0.0.1 only, so the
- * first address is refused and the client must go on to the IPv4 one. Where localhost resolves to
- * 127.0.0.1 alone (a stock Ubuntu hosts file) the case passes on its first address. */
+ * use, to ::1 and 127.0.0.1 on Windows and to 127.0.0.1 alone on a stock Ubuntu. The test server
+ * listens on 127.0.0.1 only. The IPv4 addresses come first, so this connects on its first address;
+ * going on to a later one is test_lobby_passes_over_a_silent_address's. */
 static void test_lobby_tries_each_resolved_address(void) {
     TestServer srv;
     srv_init(&srv);
@@ -1099,7 +1099,10 @@ static void test_lobby_tries_each_resolved_address(void) {
 
 /* socom.cc has an IPv6 address whose lobby port drops connections without an answer, so a device
  * with IPv6 never got into a room. A silent address may cost no time when it is an IPv6 one, and
- * about two seconds when it is an IPv4 one; the game waits five. */
+ * about two seconds when it is an IPv4 one; the game waits five. The address that connects gets the
+ * login queued before any did, and the data sockets go to it, not to the silent one.
+ * MUTANT: the queued login is dropped on the way to the next address.
+ * MUTANT: the data sockets keep the first address, or do not wait for the lobby. */
 static void test_lobby_passes_over_a_silent_address(void) {
     static const struct {
         NkRelayTestSilentAddr kind;
@@ -1119,6 +1122,8 @@ static void test_lobby_passes_over_a_silent_address(void) {
         const uint64_t start = test_now_ms();
         CHECK(t->ops->login(t, mac, "Silent", "ULUS10003") == NK_NET_OK, "%s: login queued",
               cases[i].what);
+        CHECK(t->ops->pdp_open(t, 0x3200u) >= 0, "%s: PDP socket opened before the lobby connects",
+              cases[i].what);
         while (test_now_ms() - start < 6000u && !nk_relay_client_lobby_connected(c) &&
                !nk_relay_client_lobby_dead(c)) {
             srv_pump(&srv);
@@ -1131,6 +1136,19 @@ static void test_lobby_passes_over_a_silent_address(void) {
               cases[i].what, nk_relay_client_last_error(c));
         CHECK(took >= cases[i].least_ms && took <= cases[i].most_ms, "%s: took %u ms",
               cases[i].what, (unsigned)took);
+        bool login = false, pdp = false;
+        for (const uint64_t end = test_now_ms() + 3000u; test_now_ms() < end && !(login && pdp);) {
+            srv_pump(&srv);
+            t->ops->pump(t);
+            for (int k = 0; k < 8; k++)
+                if (srv.peers[k].logged_in && memcmp(srv.peers[k].mac, mac, 6u) == 0) login = true;
+            for (int k = 0; k < MAX_SRV_CONNS; k++)
+                if (srv.conns[k].active && srv.conns[k].kind == 0 &&
+                    memcmp(srv.conns[k].src_mac, mac, 6u) == 0) pdp = true;
+            test_sleep_ms(2u);
+        }
+        CHECK(login, "%s: the address that connected got the queued login", cases[i].what);
+        CHECK(pdp, "%s: the PDP socket went to the address that connected", cases[i].what);
         t->ops->logout(t);
         nk_relay_client_destroy(c);
         srv_destroy(&srv);

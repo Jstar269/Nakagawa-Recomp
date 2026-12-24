@@ -560,6 +560,8 @@ static void addr_list_add_silent(RelayAddrList *list, uint16_t lobby_port, uint1
     memset(&with, 0, sizeof(with));
     memset(&ss, 0, sizeof(ss));
     ss.ss_family = s_test_silent_addr == NK_RELAY_TEST_SILENT_IPV6 ? AF_INET6 : AF_INET;
+    /* 127.0.0.2, where no test server listens: Linux takes 0.0.0.0 for 127.0.0.1, where one does. */
+    if (ss.ss_family == AF_INET) ((struct sockaddr_in *)&ss)->sin_addr.s_addr = htonl(0x7f000002u);
     assign_sockaddr_ports((const struct sockaddr *)&ss, (socklen_t)sizeof(ss), lobby_port, data_port,
                           &with.lobby[0], &with.lobby_len[0], &with.data[0], &with.data_len[0]);
     with.silent[0] = true;
