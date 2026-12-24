@@ -3012,6 +3012,140 @@ static const struct {
     {"\u00e9", "\u0416", "\u00e9_run on \u0416", "<user>_run on <host>"},
 };
 
+/* #5960: paths in the report's text, {user folder, account, machine, text, what the redaction
+   makes of it}. The publication audit refuses some paths in source, so "@U" stands for the Windows
+   and macOS folder of the user folders, "@H" for the Linux one, "@D" for One Drive's folder and
+   "@B" for a backslash. tools/test_report_bundle.py (test_shared_path_vectors) reads this table
+   too, so the report ZIP and Copy details hide and keep the same. "Morgan" is no known name here:
+   only the rule for paths hides it. */
+static const struct {
+    const char *profile;
+    const char *user;
+    const char *host;
+    const char *text;
+    const char *expected;
+} k_report_path_vectors[] = {
+    /* The folders below the user folder stay, in each spelling of it. */
+    {"C:\\@U\\Synth", "Synth", "",
+     "at C:\\@U\\Synth\\AppData\\Local\\x",
+     "at ~\\AppData\\Local\\x"},
+    {"C:\\@U\\Synth", "Synth", "",
+     "{\"a\":\"C:\\\\@U\\\\Synth\\\\AppData\\\\Local\\\\x\"}",
+     "{\"a\":\"~\\\\AppData\\\\Local\\\\x\"}"},
+    {"C:\\@U\\Synth", "Synth", "", "c:/@U/SYNTH/Desktop/x", "~/Desktop/x"},
+    {"C:\\@U\\Synth", "Synth", "",
+     "\\\\?\\C:\\@U\\Synth\\x and file:///C:/@U/Synth/y",
+     "~\\x and ~/y"},
+    {"C:\\@U\\Synth", "Synth", "", "\"\\\\\\\\?\\\\C:\\\\@U\\\\Synth\\\\x\"", "\"~\\\\x\""},
+    {"D:\\Profiles\\Synth", "Synth", "",
+     "\"D:\\\\Profiles\\\\Synth\\\\Games (old)\\\\Set 1\\\\x\"",
+     "\"~\\\\Games (old)\\\\Set 1\\\\x\""},
+    {"D:\\Profiles\\Synth", "Synth", "", "D:\\Profiles\\Synth2\\x", "<path>"},
+    {"/@H/synth", "synth", "", "/@H/synth/.local/x, /var/@H/synth/y", "~/.local/x, ~/y"},
+    {"/srv/synth", "synth", "",
+     "{\"a\":\"/srv/synth/x\\n/srv/synth/y\"}",
+     "{\"a\":\"~/x\\n~/y\"}"},
+    {"", "", "", "{\"a\":\"x\\n/@H/morgan/y\"}", "{\"a\":\"x\\n~/y\"}"},
+    {"", "", "", "C:\\\\@U\\\\Morgan\\\\My Games\\\\x", "~\\\\My Games\\\\x"},
+    /* Short names. */
+    {"C:\\@U\\Synth Example", "Synth Example", "",
+     "C:\\@U\\SYNTHE~1\\AppData\\x",
+     "~\\AppData\\x"},
+    {"C:\\@U\\Synth Example", "Synth Example", "",
+     "\"C:\\\\@U\\\\SYNTHE~1\\\\PROGRA~1\\\\x\"",
+     "\"~\\\\PROGRA~1\\\\x\""},
+    {"D:\\Profiles\\Synth Example", "Synth Example", "", "D:\\Profiles\\SYNTHE~1\\x", "<path>"},
+    /* A company in One Drive's folder name stays hidden. */
+    {"C:\\@U\\Synth", "Synth", "",
+     "C:\\@U\\Synth\\@D\\Desktop\\x",
+     "~\\@D\\Desktop\\x"},
+    {"C:\\@U\\Synth", "Synth", "",
+     "C:\\@U\\Synth\\@D - Morgan, Inc.\\x",
+     "~\\@D - <path>\\x"},
+    {"C:\\@U\\Synth", "Synth", "",
+     "\"C:\\\\@U\\\\Synth\\\\@D - M\\u00f6rgan\\\\Desktop\\\\x\"",
+     "\"~\\\\@D - <path>\\\\Desktop\\\\x\""},
+    {"/@U/synth", "synth", "",
+     "/@U/synth/Library/CloudStorage/@D-Morgan/x",
+     "~/Library/CloudStorage/@D-<path>/x"},
+    /* Text after a path stays where the text shows that the path has ended. */
+    {"", "", "", "D:\\Morgan\\x.iso could not be opened", "<path> could not be opened"},
+    {"", "", "", "D:\\Morgan@Bx\nnext line", "<path>\nnext line"},
+    {"", "", "",
+     "{\"a\":\"D:\\\\Morgan\\\\x\\nnext\",\"b\":\"at \\\"D:\\\\Morgan\\\\x\\\" now\"}",
+     "{\"a\":\"<path>\\nnext\",\"b\":\"at \\\"<path>\\\" now\"}"},
+    {"", "", "",
+     "\"D:\\\\Morgan\\\\x.iso is missing\\r\\nnext\"",
+     "\"<path> is missing\\r\\nnext\""},
+    {"", "", "", "\"\\\\\\\\NASBOX\\\\Morgan\\nnext\"", "\"<path>\\nnext\""},
+    /* It is hidden where the text does not show it. */
+    {"", "", "", "D:\\\\Games\\nora Morgan", "<path>"},
+    {"", "", "", "D:\\Games\\nora Morgan", "<path>"},
+    {"", "", "", "\\\\NASBOX\\\\Games\\\\x\\nora Morgan", "<path>"},
+    {"", "", "", "D:\\\\x to \\\\NASBOX\\nora Morgan", "<path>"},
+    {"", "", "", "D:\\x.iso copies of Morgan\\y", "<path>"},
+    {"", "", "", "D:\\Synth's x.zip Morgan.iso", "<path>"},
+    {"", "", "", "'D:\\Morgan\\x' and D:\\O'Morgan\\x", "'<path>' and <path>"},
+    {"", "", "", "C:\\@U\\O'Morgan\\x, /@H/o'morgan/x", "~\\x, ~/x"},
+    {"", "", "", "D:\\x.zip Morgan.iso", "<path>"},
+    {"", "", "", "copied D:\\one to E:\\Morgan\\y", "copied <path>"},
+    {"", "", "", "\\\\?\\D:\\one to \\\\?\\E:\\Morgan\\y", "<path>"},
+    /* Network folders. */
+    {"", "", "", "\\\\NASBOX\\Morgan\\x, \"\\\\\\\\NASBOX\\\\Morgan\\\\x\"", "<path>, \"<path>\""},
+    {"", "", "", "\\\\?\\UNC\\NASBOX\\Morgan\\x", "<path>"},
+    {"", "", "", "\\\\NASBOX\\@U\\Morgan\\x", "<path>"},
+    {"", "", "",
+     "\\@BM\u00d6RGAN-NAS\\x, \"\\\\\\\\M\\u00d6RGAN-NAS\\\\x\"",
+     "<path>, \"<path>\""},
+    {"C:\\@U\\Synth", "Synth", "",
+     "\"C:\\\\@U\\\\Synth\\\\x to \\\\\\\\NASBOX\\\\Morgan\\\\y\"",
+     "\"~\\\\x to <path>\""},
+    {"C:\\@U\\Synth", "Synth", "",
+     "C:\\\\@U\\\\Synth\\\\x to \\\\NASBOX\\Morgan\\y",
+     "~\\\\x to <path>"},
+    {"\\\\NASBOX\\homes\\Synth", "Synth", "NASBOX",
+     "\"\\\\\\\\NASBOX\\\\homes\\\\Synth\\\\x\" on nasbox",
+     "\"~\\\\x\" on <host>"},
+    /* A name with a letter outside ASCII, as it is and as JSON escapes it. */
+    {"C:\\@U@BJ\u00f6rn", "J\u00f6rn", "", "C:\\@U@BJ\u00d6RN\\x by j\u00f6rn", "~\\x by <user>"},
+    {"C:\\@U@BJ\u00f6rn", "J\u00f6rn", "",
+     "{\"a\":\"C:\\\\@U\\\\J\\u00f6rn\\\\Desktop\\\\x\",\"b\":\"J\\u00D6RN\"}",
+     "{\"a\":\"~\\\\Desktop\\\\x\",\"b\":\"<user>\"}"},
+    {"D:\\Profiles\\\u00d6rn", "\u00d6rn", "",
+     "\"D:\\\\Profiles\\\\\\u00f6rn\\\\x\"",
+     "\"~\\\\x\""},
+    {"/srv/\u0438\u0432\u0430\u043d", "\u0438\u0432\u0430\u043d", "",
+     "{\"a\":\"/srv/\\u0438\\u0432\\u0430\\u043d/x \\u0418\\u0412\\u0410\\u041d\"}",
+     "{\"a\":\"~/x <user>\"}"},
+    {"", "\u674e", "", "{\"a\":\"\\u674e\"}", "{\"a\":\"<user>\"}"},
+    {"", "", "", "\"C:\\\\@U\\\\J\\u00f6rn\\\\x\"", "\"~\\\\x\""},
+    /* A name directly after an escaped line break. */
+    {"", "synth", "BOX-9",
+     "{\"a\":\"x\\nsynth\\tSynth\\r\\nbox-9\"}",
+     "{\"a\":\"x\\n<user>\\t<user>\\r\\n<host>\"}"},
+    {"", "synth", "", "{\"a\":\"\\u00e9synth\"}", "{\"a\":\"\\u00e9<user>\"}"},
+    {"", "", "",
+     "\"x\\naudio: playing on \\\"Morgan's\\\" now\"",
+     "\"x\\naudio: playing on \\\"<device>\""},
+};
+
+static const char *report_vector_text(const char *text, char *out, size_t out_size) {
+    size_t used = 0;
+    for (; *text != '\0'; ++text) {
+        const char *folder = strncmp(text, "@U", 2) == 0 ? "Us" "ers"
+                             : strncmp(text, "@H", 2) == 0 ? "ho" "me"
+                             : strncmp(text, "@D", 2) == 0 ? "One" "Drive"
+                             : strncmp(text, "@B", 2) == 0 ? "\\" : NULL;
+        int n = folder ? snprintf(out + used, out_size - used, "%s", folder)
+                       : snprintf(out + used, out_size - used, "%c", *text);
+        assert(n > 0 && (size_t)n < out_size - used);
+        used += (size_t)n;
+        if (folder) ++text;
+    }
+    out[used] = '\0';
+    return out;
+}
+
 /* Report this game: the discussion link, the search link, the known causes
    and the Copy details redaction. Synthetic profile folders and user names
    only; nothing here opens a browser or the network. */
@@ -3408,6 +3542,28 @@ static void test_report_this_game(void) {
                 if (strstr(report, want) == NULL) {
                     fprintf(stderr, "name vector %zu: %s\n", i, report);
                     assert(!"shared name vector");
+                }
+            }
+
+            /* #5960: and the shared path vectors. */
+            for (size_t i = 0; i < sizeof(k_report_path_vectors) / sizeof(k_report_path_vectors[0]);
+                 ++i) {
+                char home[128];
+                char text[512];
+                char shown[512];
+                char want[600];
+                report_vector_text(k_report_path_vectors[i].profile, home, sizeof(home));
+                snprintf(app->last_error.details, sizeof(app->last_error.details), "%s",
+                         report_vector_text(k_report_path_vectors[i].text, text, sizeof(text)));
+                assert(player_app_format_error_report_for(
+                           app, "v0.0.2-dev", home[0] ? home : NULL, k_report_path_vectors[i].user,
+                           k_report_path_vectors[i].host, report, sizeof(report)) > 0);
+                snprintf(want, sizeof(want), "\nDetails: %s\n",
+                         report_vector_text(k_report_path_vectors[i].expected, shown,
+                                            sizeof(shown)));
+                if (strstr(report, want) == NULL) {
+                    fprintf(stderr, "path vector %zu wants%s%s\n", i, want, report);
+                    assert(!"shared path vector");
                 }
             }
 

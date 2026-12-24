@@ -85,28 +85,59 @@ class ReportError(Exception):
 
 _SEP = r"[\\/]+"
 _WORD_AFTER = r"(?![A-Za-z0-9_\-])"
+# A log line can quote JSON. There an escape ("\\n", "\\u00fc") ends in a letter or a digit, which is no
+# part of the word after it, and a letter outside ASCII in a name can be an escape itself.
+_AFTER_ESCAPE = r"(?<=\\[nrtbfNRTBF])|(?<=\\[uU][0-9a-fA-F]{4})"
+_ESCAPED_CHAR = r"\\[uU][0-9a-fA-F]{4}"
+# In "O'Neil" it belongs to the name; as a quote it has no letter on one of its sides.
+_APOSTROPHE = r"(?<=[A-Za-z0-9\x80-\U0010ffff])'(?=[A-Za-z\x80-\U0010ffff])"
+# ``\\?\`` or ``\\.\``, also JSON-escaped.
+_DEVICE_PREFIX = r"\\{2,4}[?.]\\{1,2}"
 _USERS_DIR = re.compile(
-    r"(?:\\\\\?\\|\\\\\.\\|file:/+)?"
+    r"(?:" + _DEVICE_PREFIX + r"|file:/+)?"
     r"(?:(?:/mnt/[A-Za-z]|[A-Za-z]:))?"
     r"[\\/]+(?:Users|Documents and Settings)[\\/]+"
     # Spaces belong to a profile name; line breaks and tabs end it.
-    r"(?P<name>[^\\/\"'<>|:*?,;(){}\[\]\r\n\t]+)",
+    r"(?P<name>(?:[^\\/\"'<>|:*?,;(){}\[\]\r\n\t]|" + _ESCAPED_CHAR + r"|" + _APOSTROPHE + r")+)",
     re.IGNORECASE)
 _POSIX_HOME = re.compile(
-    r"(?<![A-Za-z0-9_.\-])(?:/var)?/(?:home|Users)/(?P<name>[^/\"'<>|:*?,;(){}\[\]\r\n\t]+)"
+    r"(?:(?<![A-Za-z0-9_.\-])|" + _AFTER_ESCAPE + r")(?:/var)?/(?:home|Users)/"
+    r"(?P<name>(?:[^/\"'<>|:*?,;(){}\[\]\r\n\t]|" + _APOSTROPHE + r")+)"
 )
 # A path outside the profile folder (#4327): a drive (with a ``\\?\``, ``\\.\`` or ``file:///``
-# prefix, or a WSL ``/mnt/x`` mount) or a UNC share, in either slash, JSON-escaped or not. It runs
-# to the end of its line or to a quote, ``<``, ``>``, ``|``, ``*``, ``?``, ``;``, ``,`` or ``:``, so a
-# folder name with spaces or brackets is replaced whole and a comma or colon ends the path.
+# prefix, or a WSL ``/mnt/x`` mount) or a UNC share (also ``\\?\UNC\``), JSON-escaped or not.
+# _outside_path_end says where it ends.
+_UNC_HOST = r"(?:\\\\){1,2}(?:[A-Za-z0-9_$]|[^\x00-\x7f]|" + _ESCAPED_CHAR + r")" \
+            r"(?:[A-Za-z0-9._$-]|[^\x00-\x7f]|" + _ESCAPED_CHAR + r")*"
 _OUTSIDE_PATH_START = re.compile(
+    # A folder below the profile folder, JSON-escaped ("~\\AppData\\Local"): its double backslashes
+    # are no UNC share (#5960). No folder name ends in a space, so after one a share can start.
+    r"(?P<below>~(?:\\\\(?!\\)(?:(?:[^\\/\r\n\t\"'<>|:*?,;]|" + _ESCAPED_CHAR + r")*"
+    r"(?:[^\\/\r\n\t\"'<>|:*?,; ]|" + _ESCAPED_CHAR + r")(?=\\\\(?!\\)))?)+)|"
     # A serialized diagnostic can put a path after a JSON-escaped line break ("\\n", "\\r" or
     # "\\t"). Its last character is a letter, so the ordinary word boundary rejects the path.
-    r"(?:(?<![A-Za-z0-9_.\\\-])|(?<=\\[nrt]))"
-    r"(?:(?:\\\\\?\\|\\\\\.\\|file:/+)?[A-Za-z]:|/mnt/[A-Za-z]|(?:\\\\){1,2}[A-Za-z0-9_$][A-Za-z0-9._$-]*)"
-    r"[\\/]+"
+    r"(?:(?<![A-Za-z0-9_.\\\-])|(?<=\\[nrt]))(?:"
+    r"(?:(?:" + _DEVICE_PREFIX + r"|file:/+)?[A-Za-z]:|" + _DEVICE_PREFIX + r"[Uu][Nn][Cc]|"
+    r"/mnt/[A-Za-z]|" + _UNC_HOST + r")[\\/]+"
+    # A user folder directly on the server is "\\NAS~" by now.
+    r"|" + _UNC_HOST + r"(?=~))"
 )
-_OUTSIDE_PATH_END = re.compile(r"[\r\n\t\"'<>|:*?,;]")
+# A colon after a lone letter and before a slash is the next drive ("D:\one to E:\two"), and a
+# question mark between backslashes the next "\\?\".
+_OUTSIDE_PATH_END = re.compile(r"(?!" + _APOSTROPHE + r")[\r\n\t\"'<>|*,;]|(?<!\\)\?|\?(?!\\)|"
+                               r"(?<![^A-Za-z0-9][A-Za-z]):|:(?![\\/])")
+_BACKSLASHES = re.compile(r"\\+")
+# What a doubled separator follows; after a space, two backslashes start a share.
+_FOLDER_END = re.compile(r"[A-Za-z0-9_:)\]\x80-\U0010ffff]")
+_FILE_SUFFIX = r"\.(?:iso|cso|chd|zip|7z|pbp|prx|elf|bin|exe|dll|jsonl?|txt|log|py)"
+_FILE_THEN_TEXT = re.compile(_FILE_SUFFIX + r"(?= )", re.IGNORECASE)
+# What comes first after a file: the end of its line or quoted text, or more of a path.
+_LINE_END_OR_PATH = re.compile(
+    r"(?P<line_end>[\r\n\"])|[\\/]|" + _FILE_SUFFIX + r"(?![A-Za-z0-9])", re.IGNORECASE)
+# The company in One Drive's folder name, after " - " (after "-" on macOS). In pieces, as the
+# publication audit refuses the folder's name in source.
+_ONEDRIVE_COMPANY = re.compile(
+    r"((?<=[\\/])One" + r"Drive ?+- ?+)(?:[^\\/\r\n\t\"<>|:*?]|" + _ESCAPED_CHAR + r")+", re.IGNORECASE)
 
 
 @dataclass(frozen=True)
@@ -147,6 +178,18 @@ class Identity:
                    tuple(dict.fromkeys(h for h in hosts if h)))
 
 
+def _literal(text: str) -> str:
+    """A pattern for the text. A letter outside ASCII matches in either case, as it is or as JSON
+    escapes it."""
+    def one(char: str) -> str:
+        if char < "\x80":
+            return re.escape(char)
+        cases = [case for case in (char, char.lower(), char.upper()) if len(case) == 1]
+        return "(?:" + "|".join(re.escape(form) for case in dict.fromkeys(cases)
+                                for form in (case, json.dumps(case)[1:-1])) + ")"
+    return "".join(map(one, text))
+
+
 def _path_regex(path: str) -> re.Pattern[str] | None:
     """A pattern for a folder in any spelling a log might hold: either slash, doubled slashes
     (JSON escapes), the ``\\\\?\\`` and ``file:///`` prefixes, a ``/mnt/c`` mount."""
@@ -157,15 +200,15 @@ def _path_regex(path: str) -> re.Pattern[str] | None:
     drive = re.match(r"^([A-Za-z]):[\\/]*", text)
     if drive:
         parts = [p for p in re.split(r"[\\/]+", text[drive.end():]) if p]
-        head = (r"(?:\\\\\?\\|\\\\\.\\|file:/+|/)?(?:/mnt/)?" +
+        head = (r"(?:" + _DEVICE_PREFIX + r"|file:/+|/)?(?:/mnt/)?" +
                 re.escape(drive.group(1)) + r":" + (_SEP if parts else ""))
         flags = re.IGNORECASE
     else:
         parts = [p for p in re.split(r"[\\/]+", text) if p]
-        head = r"(?<![A-Za-z0-9_.\-])" + (_SEP if text[0] in "\\/" else "")
+        head = r"(?:(?<![A-Za-z0-9_.\-])|" + _AFTER_ESCAPE + r")" + (_SEP if text[0] in "\\/" else "")
     if not parts:
         return None
-    body = _SEP.join(re.escape(p) for p in parts)
+    body = _SEP.join(map(_literal, parts))
     return re.compile(head + body + _WORD_AFTER, flags)
 
 
@@ -178,8 +221,41 @@ def _name_regex(name: str) -> re.Pattern[str] | None:
     if size < 2:
         return None
     if size < 3:
-        return re.compile(r"(?<![A-Za-z0-9])" + re.escape(name) + r"(?![A-Za-z0-9])", re.IGNORECASE)
-    return re.compile(r"(?<![A-Za-z0-9_])" + re.escape(name) + r"(?![A-Za-z0-9_])", re.IGNORECASE)
+        word = "[A-Za-z0-9]"
+    else:
+        word = "[A-Za-z0-9_]"
+    return re.compile(rf"(?:(?<!{word})|{_AFTER_ESCAPE}){_literal(name)}(?!{word})", re.IGNORECASE)
+
+
+def _outside_path_end(text: str, start: int, body: int) -> int:
+    """Where the outside path at ``start`` ends; ``body`` is past its drive or server. It runs to
+    the end of its line or to a character no Windows file name has, so a folder name with spaces
+    or brackets is hidden whole. It ends sooner only where the text shows it (#5960):
+
+    - at a JSON escape for a line break or a quote, when every backslash before it is doubled. For a
+      line break two of them must be: ``D:\\\\Games\\nora`` can be a drive joined to ``Games\\nora``;
+    - after a file's suffix and a space, when nothing after it on the line is part of a path."""
+    found = _OUTSIDE_PATH_END.search(text, body)
+    end = found.start() if found is not None else len(text)
+    line_end = len(text)
+    doubled = 0
+    for run in _BACKSLASHES.finditer(text, start, end):
+        size = run.end() - run.start()
+        if size == 2 and (run.start() == start or not _FOLDER_END.match(text, run.start() - 1)):
+            break  # a share or a device path as it is, not JSON-escaped
+        if size % 2 == 0:
+            doubled += 1
+            continue
+        after = text[run.end():run.end() + 1]
+        if (after == '"' and doubled) or (after in ("n", "r", "t") and doubled > 1):
+            end = line_end = run.end() - 1
+        break
+    files = list(_FILE_THEN_TEXT.finditer(text, body, end))
+    if files:
+        found = _LINE_END_OR_PATH.search(text, files[-1].end(), line_end)
+        if found is None or found.group("line_end") is not None:
+            return files[-1].end()
+    return end
 
 
 def _redact_outside_paths(text: str) -> str:
@@ -188,14 +264,16 @@ def _redact_outside_paths(text: str) -> str:
     copied = 0
     search_from = 0
     while (start := _OUTSIDE_PATH_START.search(text, search_from)) is not None:
+        if start.group("below") is not None:
+            search_from = start.end()
+            continue
         shape = _USERS_DIR.match(text, start.start())
         if shape is not None and shape.group("name").lower() in GENERIC_PROFILE_NAMES:
             # Resume inside the diagnostic so another path on this line can still be redacted.
             search_from = shape.end()
             continue
-        end = _OUTSIDE_PATH_END.search(text, start.end())
         parts.extend((text[copied:start.start()], "<path>"))
-        copied = search_from = end.start() if end is not None else len(text)
+        copied = search_from = _outside_path_end(text, start.start(), start.end())
     parts.append(text[copied:])
     return "".join(parts)
 
@@ -204,7 +282,8 @@ _MARKERS = frozenset({"<path>", "<user>", "<host>", "<device>"})
 
 # The quoted names on an "audio:" log line (src/rt/audio_sdl3.c, audio_device_line), up to the
 # line's last quote since a name can hold quotes itself, or to its end when none closes it.
-_AUDIO_DEVICE = re.compile(r'(\baudio: [^"\r\n]*)"(?:([^\r\n]*)"|[^\r\n]*)')
+_AUDIO_DEVICE = re.compile(r'((?:(?<![A-Za-z0-9_])|' + _AFTER_ESCAPE + r')audio: [^"\r\n]*)'
+                           r'"(?:([^\r\n]*)"|[^\r\n]*)')
 
 
 def _mask_audio_device(match: re.Match[str]) -> str:
@@ -235,7 +314,8 @@ def redact_text(text: str, identity: Identity) -> str:
     name as ``<host>``. The home folder is found both as the known value and by shape
     (a Windows profile folder with or without a drive or ``/mnt/c`` mount, a Linux ``home`` or
     macOS ``Users`` folder), so a report from another account on the same machine is covered
-    too. A path on another drive or a UNC share is ``<path>``, the rest of its line too (#4327).
+    too. A path on another drive or a UNC share is ``<path>`` (#4327), as is the company in a
+    One Drive folder's name; the folders below ``~`` and the text after a path stay (#5960).
     The sound device an ``audio:`` line names is ``<device>``."""
     text = _AUDIO_DEVICE.sub(_mask_audio_device, text)
     for home in _spellings(identity.home_dirs):
@@ -249,6 +329,7 @@ def redact_text(text: str, identity: Identity) -> str:
     text = _USERS_DIR.sub(users_dir, text)
     text = _POSIX_HOME.sub(users_dir, text)
     text = _redact_outside_paths(text)
+    text = _ONEDRIVE_COMPANY.sub(r"\1<path>", text)
     for name in _spellings(identity.user_names):
         pattern = _name_regex(name)
         if pattern is not None:

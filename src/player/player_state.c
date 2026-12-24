@@ -5628,19 +5628,95 @@ void player_app_set_developer_mode(PlayerApp *app, bool on) {
 
 /* ---- Developer log ---------------------------------------------------------------- */
 
-/* An account or machine name matches in any case, as in the report ZIP
-   (tools/nk_core/report_bundle.py, _name_regex; #5038). */
-static bool player_dev_log_char_eq(char a, char b) {
-    return tolower((unsigned char)a) == tolower((unsigned char)b);
+/* The length of a letter outside ASCII at `at`, as UTF-8 or as JSON escapes it ("\u00fc"), with
+   its code point in *cp; 0 for anything else. */
+static size_t player_redact_letter(const char *at, uint32_t *cp) {
+    const unsigned char *b = (const unsigned char *)at;
+    if (b[0] == '\\' && (b[1] == 'u' || b[1] == 'U')) {
+        uint32_t unit[2] = {0u, 0u};
+        size_t used = 0;
+        for (size_t i = 0; i < 2u; ++i) {
+            if (at[used] != '\\' || (at[used + 1u] != 'u' && at[used + 1u] != 'U')) break;
+            for (size_t k = 0; k < 4u; ++k) {
+                int c = tolower((unsigned char)at[used + 2u + k]);
+                if (!isxdigit(c)) return i == 0 ? 0u : 6u;
+                unit[i] = unit[i] * 16u + (uint32_t)(c <= '9' ? c - '0' : c - 'a' + 10);
+            }
+            used += 6u;
+            if (i == 0) *cp = unit[0];
+            if (unit[0] < 0xD800u || unit[0] > 0xDBFFu) return used;
+        }
+        if (used == 12u && unit[1] >= 0xDC00u && unit[1] <= 0xDFFFu) {
+            *cp = 0x10000u + ((unit[0] - 0xD800u) << 10) + (unit[1] - 0xDC00u);
+            return used;
+        }
+        return 6u;
+    }
+    if (b[0] < 0x80u) return 0;
+    size_t len = b[0] >= 0xF0u ? 4u : b[0] >= 0xE0u ? 3u : b[0] >= 0xC0u ? 2u : 1u;
+    *cp = len == 1u ? 0x110000u + b[0] : (uint32_t)(b[0] & (0x7Fu >> len));
+    for (size_t i = 1; i < len; ++i) {
+        if ((b[i] & 0xC0u) != 0x80u) {
+            *cp = 0x110000u + b[0];
+            return 1u;
+        }
+        *cp = (*cp << 6) | (b[i] & 0x3Fu);
+    }
+    return len;
+}
+
+/* The small letter of a Latin, Greek or Cyrillic capital, else the letter itself. The C library's
+   own answer depends on the locale. */
+static uint32_t player_redact_small(uint32_t c) {
+    if ((c >= 0xC0u && c <= 0xDEu && c != 0xD7u) || (c >= 0x391u && c <= 0x3ABu) ||
+        (c >= 0x410u && c <= 0x42Fu)) return c + 0x20u;
+    if (c >= 0x400u && c <= 0x40Fu) return c + 0x50u;
+    if (c == 0x178u) return 0xFFu;
+    if ((c >= 0x139u && c <= 0x148u) || (c >= 0x179u && c <= 0x17Eu)) return c + (c & 1u);
+    if ((c >= 0x100u && c <= 0x177u && c != 0x130u && c != 0x131u && c != 0x138u) ||
+        (c >= 0x460u && c <= 0x481u) || (c >= 0x48Au && c <= 0x4BFu)) return c | 1u;
+    return c;
+}
+
+/* How much of the text at `at` is `needle`, 0 when it is not there. An account or machine name
+   matches in any case and as JSON escapes it, as in the report ZIP
+   (tools/nk_core/report_bundle.py, _literal; #5038, #5960). */
+static size_t player_redact_match(const char *at, const char *needle, size_t needle_len,
+                                  bool any_case) {
+    size_t n = 0;
+    for (size_t i = 0; i < needle_len;) {
+        uint32_t want = 0;
+        uint32_t have = 0;
+        size_t want_len = (unsigned char)needle[i] < 0x80u
+                              ? 0u : player_redact_letter(needle + i, &want);
+        if (want_len == 0) {
+            if (at[n] == '\0' || (at[n] != needle[i] &&
+                (!any_case || tolower((unsigned char)at[n]) != tolower((unsigned char)needle[i]))))
+                return 0;
+            ++n;
+            ++i;
+            continue;
+        }
+        size_t have_len = player_redact_letter(at + n, &have);
+        if (have_len == 0 || player_redact_small(have) != player_redact_small(want)) return 0;
+        n += have_len;
+        i += want_len;
+    }
+    return n;
 }
 
 static size_t player_dev_log_match(const char *at, const char *needle) {
-    size_t n = 0;
-    while (needle[n] != '\0') {
-        if (at[n] == '\0' || !player_dev_log_char_eq(at[n], needle[n])) return 0;
-        ++n;
-    }
-    return n;
+    return player_redact_match(at, needle, strlen(needle), true);
+}
+
+/* A log line can quote JSON. There an escape ("\n", "\u00fc") ends in a letter or a digit, which
+   is no part of the word at `at` (report_bundle._AFTER_ESCAPE). */
+static bool player_redact_after_escape(const char *start, const char *at) {
+    if (at - start >= 2 && at[-2] == '\\' && strchr("nrtbfNRTBF", at[-1]) != NULL) return true;
+    if (at - start < 6 || at[-6] != '\\' || (at[-5] != 'u' && at[-5] != 'U')) return false;
+    for (int i = -4; i < 0; ++i)
+        if (!isxdigit((unsigned char)at[i])) return false;
+    return true;
 }
 
 /* What continues a word around a name, as in the report ZIP's _name_regex (#5038): a letter
@@ -5648,6 +5724,12 @@ static size_t player_dev_log_match(const char *at, const char *needle) {
    "alice-pc" and "alice.iso" show the name. */
 static bool player_dev_log_word_char(char c, size_t name_len) {
     return isalnum((unsigned char)c) || (c == '_' && name_len >= 3u);
+}
+
+/* The name of name_len bytes at `at` continues a word that starts before it. */
+static bool player_redact_continues_word(const char *start, const char *at, size_t name_len) {
+    return at != start && player_dev_log_word_char(at[-1], name_len) &&
+           !player_redact_after_escape(start, at);
 }
 
 /* The name at `at` is the word inside one of the redaction's own markers, which stay as
@@ -5695,9 +5777,9 @@ bool player_dev_log_redact(const char *in, const char *profile, const char *user
     while (*p != '\0') {
         const char *put = NULL;
         size_t skip = 0;
-        if (*p == '\n') audio = false;
+        if (*p == '\n' || *p == '\r') audio = false;
         else if (strncmp(p, "audio: ", 7u) == 0 &&
-                 (p == (in ? in : "") || !player_dev_log_word_char(p[-1], 5u))) audio = true;
+                 !player_redact_continues_word(in ? in : "", p, 5u)) audio = true;
         if (audio && *p == '"') {
             put = player_redact_audio_device(p, &skip);
             audio = false;
@@ -5713,7 +5795,7 @@ bool player_dev_log_redact(const char *in, const char *profile, const char *user
            report must not show it (AGENTS.md section 5). A single letter is left, so the
            words "a" and "I" stay. */
         if (put == NULL && user_len >= 2 &&
-            (p == (in ? in : "") || !player_dev_log_word_char(p[-1], user_len))) {
+            !player_redact_continues_word(in ? in : "", p, user_len)) {
             skip = player_dev_log_match(p, user);
             if (skip > 0 && !player_dev_log_word_char(p[skip], user_len) &&
                 !player_redact_in_marker(in ? in : "", p, skip)) {
@@ -5748,7 +5830,7 @@ static bool player_redact_whole_word(const char *in, const char *word, const cha
     if (!out || out_size == 0) return false;
     while (*p != '\0') {
         size_t skip = 0;
-        if (word_len >= 2 && (p == src || !player_dev_log_word_char(p[-1], word_len))) {
+        if (word_len >= 2 && !player_redact_continues_word(src, p, word_len)) {
             skip = player_dev_log_match(p, word);
             if (skip == 0 || player_dev_log_word_char(p[skip], word_len) ||
                 player_redact_in_marker(src, p, skip))
@@ -7320,11 +7402,86 @@ static bool player_report_is_profile_name_char(char c, bool allow_backslash) {
     return strchr("\"'<>|:*?,;(){}[]\r\n\t", c) == NULL;
 }
 
+/* "\\?\" or "\\.\", also JSON-escaped (report_bundle._DEVICE_PREFIX). */
+static size_t player_report_match_device_prefix(const char *p) {
+    size_t n = strspn(p, "\\");
+    if (n < 2u || n > 4u || (p[n] != '?' && p[n] != '.') || p[n + 1u] != '\\') return 0;
+    return n + (p[n + 2u] == '\\' ? 3u : 2u);
+}
+
+/* A character as JSON escapes it ("\u00fc"), report_bundle._ESCAPED_CHAR. */
+static size_t player_report_match_escaped_char(const char *p) {
+    if (p[0] != '\\' || (p[1] != 'u' && p[1] != 'U')) return 0;
+    for (size_t i = 2; i < 6u; ++i)
+        if (!isxdigit((unsigned char)p[i])) return 0;
+    return 6u;
+}
+
+/* The known profile folder at p in any spelling a log might hold, as report_bundle._path_regex:
+   either slash, doubled slashes (JSON escapes), a "\\?\" or "file:///" prefix. */
+static size_t player_report_match_home(const char *start, const char *p, const char *home) {
+    size_t home_len = home ? strlen(home) : 0;
+    size_t letters = 0;
+    while (home_len > 0 && player_report_is_sep(home[home_len - 1u])) --home_len;
+    for (size_t i = 0; i < home_len; ++i) letters += ((unsigned char)home[i] & 0xC0u) != 0x80u;
+    if (letters < 3u) return 0;
+    const bool drive = isalpha((unsigned char)home[0]) && home[1] == ':';
+    const char *cur = p;
+    size_t i = 0;
+    if (drive) {
+        size_t prefix = player_report_match_device_prefix(cur);
+        if (prefix == 0 && player_report_ci_prefix(cur, "file:/") > 0)
+            prefix = 5u + strspn(cur + 5, "/");
+        if (prefix == 0) prefix = player_report_ci_prefix(cur, "/mnt/");
+        if (prefix == 0 && *cur == '/') prefix = 1u;
+        cur += prefix;
+        if (tolower((unsigned char)*cur) != tolower((unsigned char)home[0]) || cur[1] != ':')
+            return 0;
+        cur += 2;
+        i = 2;
+    } else if (p > start && (isalnum((unsigned char)p[-1]) || strchr("_.-", p[-1]) != NULL) &&
+               !player_redact_after_escape(start, p)) {
+        return 0;
+    }
+    for (bool first = true; i < home_len; first = false) {
+        size_t seps = 0;
+        size_t part = 0;
+        bool sep_wanted = drive || !first || player_report_is_sep(home[i]);
+        while (i < home_len && player_report_is_sep(home[i])) ++i;
+        while (i + part < home_len && !player_report_is_sep(home[i + part])) ++part;
+        if (part == 0) return 0;
+        if (sep_wanted) {
+            while (player_report_is_sep(cur[seps])) ++seps;
+            if (seps == 0) return 0;
+        }
+        size_t hit = player_redact_match(cur + seps, home + i, part, drive);
+        /* The last backslash can belong to an escaped first letter. */
+        if (hit == 0 && seps > 1u && cur[seps - 1u] == '\\')
+            hit = player_redact_match(cur + --seps, home + i, part, drive);
+        if (hit == 0) return 0;
+        cur += seps + hit;
+        i += part;
+    }
+    if (isalnum((unsigned char)*cur) || *cur == '_' || *cur == '-') return 0;
+    return (size_t)(cur - p);
+}
+
+/* The apostrophe of "O'Neil" at p, with a character before it, is part of the name; as a quote it
+   has no letter on one of its sides (report_bundle._APOSTROPHE). */
+static bool player_report_is_apostrophe(const char *p) {
+    unsigned char before = (unsigned char)p[-1];
+    unsigned char after = (unsigned char)p[1];
+    return *p == '\'' && (isalnum(before) || before >= 0x80u) && (isalpha(after) || after >= 0x80u);
+}
+
 /* Matches report_bundle._USERS_DIR at p (case-insensitive). */
 static size_t player_report_match_users_dir(const char *p, bool *is_generic_out) {
     const char *cur = p;
-    if (cur[0] == '\\' && cur[1] == '\\' && (cur[2] == '?' || cur[2] == '.') && cur[3] == '\\') {
-        cur += 4;
+    size_t device = player_report_match_device_prefix(cur);
+    if (device > 0) {
+        cur += device;
+        if (!player_report_is_sep(*cur) && cur[-2] == '\\' &&
+            !(isalpha((unsigned char)cur[0]) && cur[1] == ':')) --cur;
     } else if (player_report_ci_prefix(cur, "file:/")) {
         const char *slash_start = cur + 5;
         const char *slash_end = slash_start;
@@ -7357,7 +7514,12 @@ static size_t player_report_match_users_dir(const char *p, bool *is_generic_out)
     if (!player_report_is_sep(*cur)) return 0;
     while (player_report_is_sep(*cur)) ++cur;
     const char *name_start = cur;
-    while (player_report_is_profile_name_char(*cur, false)) ++cur;
+    for (;;) {
+        size_t escaped = player_report_match_escaped_char(cur);
+        if (escaped == 0 && !player_report_is_profile_name_char(*cur, false) &&
+            !player_report_is_apostrophe(cur)) break;
+        cur += escaped > 0 ? escaped : 1u;
+    }
     size_t name_len = (size_t)(cur - name_start);
     if (name_len == 0) return 0;
     if (is_generic_out) {
@@ -7371,7 +7533,8 @@ static size_t player_report_match_posix_home(const char *start, const char *p,
                                              bool *is_generic_out) {
     if (p > start) {
         char prev = p[-1];
-        if (isalnum((unsigned char)prev) || prev == '_' || prev == '.' || prev == '-') {
+        if ((isalnum((unsigned char)prev) || prev == '_' || prev == '.' || prev == '-') &&
+            !player_redact_after_escape(start, p)) {
             return 0;
         }
     }
@@ -7385,7 +7548,8 @@ static size_t player_report_match_posix_home(const char *start, const char *p,
         return 0;
     }
     const char *name_start = cur;
-    while (player_report_is_profile_name_char(*cur, true)) ++cur;
+    while (player_report_is_profile_name_char(*cur, true) || player_report_is_apostrophe(cur))
+        ++cur;
     size_t name_len = (size_t)(cur - name_start);
     if (name_len == 0) return 0;
     if (is_generic_out) {
@@ -7394,7 +7558,32 @@ static size_t player_report_match_posix_home(const char *start, const char *p,
     return (size_t)(cur - p);
 }
 
-/* Matches report_bundle._OUTSIDE_PATH_START at p. */
+/* The server at p, with its two backslashes, or four when JSON-escaped; what follows is a
+   separator, or the "~" that hid a user folder directly on the server
+   (report_bundle._UNC_HOST). */
+static size_t player_report_match_unc_host(const char *p) {
+    if (p[0] != '\\' || p[1] != '\\') return 0;
+    const char *cur = p + (p[2] == '\\' && p[3] == '\\' ? 4 : 2);
+    const char *share = NULL;
+    for (const char *first = cur;; ) {
+        size_t escaped = player_report_match_escaped_char(cur);
+        unsigned char c = (unsigned char)*cur;
+        if (escaped > 0) {
+            if (cur > first && share == NULL) share = cur;
+            cur += escaped;
+        } else if (isalnum(c) || c >= 0x80u || c == '_' || c == '$' ||
+                   (cur > first && (c == '.' || c == '-'))) {
+            ++cur;
+        } else {
+            if (cur == first) return 0;
+            break;
+        }
+    }
+    if (player_report_is_sep(*cur) || *cur == '~') return (size_t)(cur - p);
+    return share != NULL ? (size_t)(share - p) : 0;
+}
+
+/* Matches report_bundle._OUTSIDE_PATH_START's own paths at p. */
 static size_t player_report_match_outside_start(const char *start, const char *p) {
     if (p > start) {
         char prev = p[-1];
@@ -7405,9 +7594,11 @@ static size_t player_report_match_outside_start(const char *start, const char *p
         if (word_before && !escaped_break) return 0;
     }
     const char *cur = p;
-    if (cur[0] == '\\' && cur[1] == '\\' && (cur[2] == '?' || cur[2] == '.') &&
-        cur[3] == '\\' && isalpha((unsigned char)cur[4]) && cur[5] == ':') {
-        cur += 6;
+    size_t device = player_report_match_device_prefix(cur);
+    if (device > 0 && isalpha((unsigned char)cur[device]) && cur[device + 1u] == ':') {
+        cur += device + 2u;
+    } else if (device > 0 && player_report_ci_prefix(cur + device, "UNC") > 0) {
+        cur += device + 3u;
     } else if (strncmp(cur, "file:/", 6) == 0) {
         const char *q = cur + 6;
         while (*q == '/') ++q;
@@ -7417,21 +7608,95 @@ static size_t player_report_match_outside_start(const char *start, const char *p
         cur += 2;
     } else if (strncmp(cur, "/mnt/", 5) == 0 && isalpha((unsigned char)cur[5])) {
         cur += 6;
-    } else if (cur[0] == '\\' && cur[1] == '\\') {
-        const char *q = cur + 2;
-        if (q[0] == '\\' && q[1] == '\\') q += 2;
-        if (!(isalnum((unsigned char)*q) || *q == '_' || *q == '$')) return 0;
-        ++q;
-        while (isalnum((unsigned char)*q) || *q == '.' || *q == '_' || *q == '$' || *q == '-') {
-            ++q;
-        }
-        cur = q;
     } else {
-        return 0;
+        size_t host = player_report_match_unc_host(cur);
+        if (host == 0) return 0;
+        cur += host;
+        if (*cur == '~') return host;
     }
     if (!player_report_is_sep(*cur)) return 0;
     while (player_report_is_sep(*cur)) ++cur;
     return (size_t)(cur - p);
+}
+
+/* The JSON-escaped folders below the profile folder from the "~" at p ("~\\AppData\\Local"), up to
+   the last one: their double backslashes are no UNC share (#5960; "below" in
+   report_bundle._OUTSIDE_PATH_START). No folder name ends in a space, so after one a share can
+   start. 0 when none follow. */
+static size_t player_report_match_below_home(const char *p) {
+    const char *cur = p + 1;
+    if (*p != '~') return 0;
+    while (cur[0] == '\\' && cur[1] == '\\' && cur[2] != '\\') {
+        const char *name = cur + 2;
+        const char *end = name;
+        for (;;) {
+            size_t escaped = player_report_match_escaped_char(end);
+            if (escaped == 0 && (*end == '\0' || strchr("\\/\r\n\t\"'<>|:*?,;", *end) != NULL))
+                break;
+            end += escaped > 0 ? escaped : 1u;
+        }
+        cur = name;
+        if (end == name || end[-1] == ' ' || end[0] != '\\' || end[1] != '\\' || end[2] == '\\')
+            break;
+        cur = end;
+    }
+    return cur == p + 1 ? 0u : (size_t)(cur - p);
+}
+
+/* The suffix of a file at p (report_bundle._FILE_SUFFIX), 0 for none. */
+static size_t player_report_match_file_suffix(const char *p) {
+    static const char *const k_suffixes[] = {".iso", ".cso", ".chd", ".zip", ".7z", ".pbp",
+                                             ".prx", ".elf", ".bin", ".exe", ".dll", ".jsonl",
+                                             ".json", ".txt", ".log", ".py"};
+    for (size_t i = 0; *p == '.' && i < sizeof(k_suffixes) / sizeof(k_suffixes[0]); ++i) {
+        size_t n = player_report_ci_prefix(p, k_suffixes[i]);
+        if (n > 0 && !isalnum((unsigned char)p[n])) return n;
+    }
+    return 0;
+}
+
+/* Where the outside path at p ends, its drive or server ending at `body`; the rule and its
+   reasons are report_bundle._outside_path_end's. */
+static const char *player_report_outside_end(const char *p, const char *body) {
+    const char *end = body;
+    while (*end != '\0' && (strchr("\r\n\t\"'<>|*,;", *end) == NULL ||
+                            player_report_is_apostrophe(end))) {
+        /* A question mark between backslashes is the next "\\?\", and a colon after a lone letter
+           and before a slash the next drive. */
+        if (*end == '?' && (end[-1] != '\\' || end[1] != '\\')) break;
+        if (*end == ':' && !(isalpha((unsigned char)end[-1]) && !isalnum((unsigned char)end[-2]) &&
+                             player_report_is_sep(end[1]))) break;
+        ++end;
+    }
+    const char *line_end = end + strcspn(end, "\r\n\"");
+    size_t doubled = 0;
+    for (const char *q = p; q < end;) {
+        size_t run = strspn(q, "\\");
+        if (run == 0) {
+            ++q;
+            continue;
+        }
+        /* A share or a device path as it is, not JSON-escaped (report_bundle._FOLDER_END). */
+        if (run == 2u && (q == p || !(isalnum((unsigned char)q[-1]) || (unsigned char)q[-1] >= 0x80u ||
+                                      strchr("_:)]", q[-1]) != NULL))) break;
+        q += run;
+        if (run % 2u == 0) {
+            ++doubled;
+            continue;
+        }
+        if ((*q == '"' && doubled > 0) ||
+            ((*q == 'n' || *q == 'r' || *q == 't') && doubled > 1u)) end = line_end = q - 1;
+        break;
+    }
+    const char *file_end = NULL;
+    for (const char *q = body; q < end; ++q) {
+        size_t suffix = player_report_match_file_suffix(q);
+        if (suffix > 0 && q[suffix] == ' ' && q + suffix < end) file_end = q + suffix;
+    }
+    if (file_end == NULL) return end;
+    for (const char *q = file_end; q < line_end; ++q)
+        if (player_report_is_sep(*q) || player_report_match_file_suffix(q) > 0) return end;
+    return file_end;
 }
 
 static bool player_report_buf_append(char *out, size_t out_size, size_t *used,
@@ -7440,6 +7705,18 @@ static bool player_report_buf_append(char *out, size_t out_size, size_t *used,
     memcpy(out + *used, data, len);
     *used += len;
     return true;
+}
+
+static void player_report_redact_home(const char *in, const char *home, char *out,
+                                      size_t out_size) {
+    size_t used = 0;
+    if (out_size == 0) return;
+    for (const char *p = in; *p != '\0';) {
+        size_t len = player_report_match_home(in, p, home);
+        if (!player_report_buf_append(out, out_size, &used, len > 0 ? "~" : p, 1u)) break;
+        p += len > 0 ? len : 1u;
+    }
+    out[used] = '\0';
 }
 
 static void player_report_redact_users_dir(const char *in, char *out, size_t out_size) {
@@ -7491,6 +7768,12 @@ static void player_report_redact_outside_paths(const char *in, char *out, size_t
     const char *p = in;
     if (out_size == 0) return;
     while (*p != '\0') {
+        size_t below_len = player_report_match_below_home(p);
+        if (below_len > 0) {
+            if (!player_report_buf_append(out, out_size, &used, p, below_len)) break;
+            p += below_len;
+            continue;
+        }
         size_t start_len = player_report_match_outside_start(in, p);
         if (start_len > 0) {
             bool is_generic = false;
@@ -7500,8 +7783,7 @@ static void player_report_redact_outside_paths(const char *in, char *out, size_t
                 p += shape_len;
                 continue;
             }
-            const char *end = p + start_len;
-            while (*end != '\0' && strchr("\r\n\t\"'<>|:*?,;", *end) == NULL) ++end;
+            const char *end = player_report_outside_end(p, p + start_len);
             if (!player_report_buf_append(out, out_size, &used, "<path>", 6u)) break;
             p = end;
             continue;
@@ -7512,12 +7794,40 @@ static void player_report_redact_outside_paths(const char *in, char *out, size_t
     out[used] = '\0';
 }
 
+/* The company in One Drive's folder name becomes "<path>" (report_bundle._ONEDRIVE_COMPANY). */
+static void player_report_redact_onedrive(const char *in, char *out, size_t out_size) {
+    size_t used = 0;
+    const char *p = in;
+    if (out_size == 0) return;
+    while (*p != '\0') {
+        size_t len = p > in && player_report_is_sep(p[-1]) ? player_report_ci_prefix(p, "One" "Drive")
+                                                           : 0u;
+        if (len > 0 && p[len] == ' ') ++len;
+        if (len == 0 || p[len] != '-') {
+            if (!player_report_buf_append(out, out_size, &used, p, 1u)) break;
+            ++p;
+            continue;
+        }
+        ++len;
+        if (p[len] == ' ') ++len;
+        if (!player_report_buf_append(out, out_size, &used, p, len)) break;
+        const char *name = p + len;
+        for (p = name;;) {
+            size_t escaped = player_report_match_escaped_char(p);
+            if (escaped == 0 && (*p == '\0' || strchr("\\/\r\n\t\"<>|:*?", *p) != NULL)) break;
+            p += escaped > 0 ? escaped : 1u;
+        }
+        if (p > name && !player_report_buf_append(out, out_size, &used, "<path>", 6u)) break;
+    }
+    out[used] = '\0';
+}
+
 /* Copy details and the report link share one redaction, following the report ZIP's
    order (tools/nk_core/report_bundle.py, redact_text): the known profile folder as
    "~", other accounts' Windows/POSIX profile shapes as "~" (generic profile names
    such as Public kept), any remaining drive, \\?\, file:///, WSL /mnt/<letter>/ or
-   UNC path as "<path>", then the account name as a whole word as "<user>", then the
-   machine name as a whole word as "<host>". */
+   UNC path as "<path>", the company in a One Drive folder's name too, then the account name as a
+   whole word as "<user>", then the machine name as a whole word as "<host>". */
 static bool player_report_redact(const char *in, const char *profile, const char *user,
                                  const char *host, char *out, size_t out_size) {
     if (!out || out_size == 0) return false;
@@ -7525,30 +7835,26 @@ static bool player_report_redact(const char *in, const char *profile, const char
     const char *src = in ? in : "";
     size_t src_len = strlen(src);
     if (src_len > (SIZE_MAX - 64u) / 3u) return false;
-    size_t shrink_cap = src_len + 16u;
-    size_t path_cap = src_len * 2u + 64u;
-    size_t user_cap = src_len * 3u + 64u;
-    char *buf_a = (char *)malloc(shrink_cap);
-    char *buf_b = (char *)malloc(shrink_cap);
-    char *buf_c = (char *)malloc(path_cap);
-    char *buf_d = (char *)malloc(user_cap);
-    if (!buf_a || !buf_b || !buf_c || !buf_d) {
+    /* The longest replacement needs three times what it replaces ("<user>" for two letters). */
+    size_t cap = src_len * 3u + 64u;
+    char *buf_a = (char *)malloc(cap);
+    char *buf_b = (char *)malloc(cap);
+    if (!buf_a || !buf_b) {
         free(buf_a);
         free(buf_b);
-        free(buf_c);
-        free(buf_d);
         return false;
     }
-    (void)player_display_text_with_home(src, profile, buf_a, shrink_cap);
-    player_report_redact_users_dir(buf_a, buf_b, shrink_cap);
-    player_report_redact_posix_home(buf_b, buf_a, shrink_cap);
-    player_report_redact_outside_paths(buf_a, buf_c, path_cap);
-    (void)player_dev_log_redact(buf_c, NULL, user, buf_d, user_cap);
-    (void)player_redact_whole_word(buf_d, host, "<host>", out, out_size);
+    /* The sound device first, as in the report ZIP: a path can hide the "audio:" before it. */
+    (void)player_dev_log_redact(src, NULL, NULL, buf_b, cap);
+    player_report_redact_home(buf_b, profile, buf_a, cap);
+    player_report_redact_users_dir(buf_a, buf_b, cap);
+    player_report_redact_posix_home(buf_b, buf_a, cap);
+    player_report_redact_outside_paths(buf_a, buf_b, cap);
+    player_report_redact_onedrive(buf_b, buf_a, cap);
+    (void)player_dev_log_redact(buf_a, NULL, user, buf_b, cap);
+    (void)player_redact_whole_word(buf_b, host, "<host>", out, out_size);
     free(buf_a);
     free(buf_b);
-    free(buf_c);
-    free(buf_d);
     return true;
 }
 
