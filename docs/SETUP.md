@@ -2413,6 +2413,15 @@ The same
 transport carries **Download cover art**, the Online play server list, **Download cheat database** and
 **Show news** on Linux, each under the control the table names; it sends no POST, so RetroAchievements stays on Windows.
 
+**Post-quantum key exchange.** Your system decides whether these HTTPS connections use a key exchange meant to
+withstand a future quantum computer (X25519MLKEM768); Nakagawa has no switch for it. Windows 11 24H2 and later has
+it, off by default, and turns it on only for the whole PC. In PowerShell run as administrator:
+`Enable-TlsEccCurve -Name "X25519_MLKEM768" -Position 0`
+([Microsoft's FAQ](https://techcommunity.microsoft.com/blog/post-quantum-crypto-tech-blog/windows-tls-1-3-and-post-quantum-crypto-faq/4556389)
+names the updates it needs). `Disable-TlsEccCurve -Name "X25519_MLKEM768"` turns it off again. On Linux it depends
+on the TLS library behind the system's libcurl: OpenSSL 3.5 and later offers it by itself, and Ubuntu 24.04's own
+OpenSSL 3.0 doesn't have it. A connection uses it only if the server supports it too.
+
 There is no telemetry or crash upload. The `network_mode` entry in
 `settings.json` is reserved and always reads `"offline"`; a build treats any other value as
 offline. `tools/test_prereq_fetcher.py` fails if shipped code outside the explicit egress allowlist
