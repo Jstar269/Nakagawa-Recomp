@@ -10141,10 +10141,12 @@ static int hook_sprite(const GeVtx *p0, const GeVtx *p1, int persp) {
         glyph_bound = glyph_apply(&b, s_tex_cur, ul, ur, vt, vbm);
     float ua = ul, ub = ur, va = vt, vb = vbm;
     const int nearest = s_ge->tex_enable && !s_ge->clear && !(s_ge->tex_filter & 0x100u);   /* nearest mag */
-    int grid_x = 0, grid_y = 0;   /* this axis of the quad lies on the covered pixels' edges */
+    /* This axis of the quad lies on the covered pixels' edges. A rebuilt glyph's does: its tile holds the
+     * texels of those pixels alone, and a quad between two pixels reads past its edge (#5937). */
+    int grid_x = glyph_bound, grid_y = glyph_bound;
     if (nearest && s_scale > 1) {
-        grid_x = sprite_nearest_axis(&ua, &ub, xb - xa);
-        grid_y = sprite_nearest_axis(&va, &vb, yb - ya);
+        grid_x |= sprite_nearest_axis(&ua, &ub, xb - xa);
+        grid_y |= sprite_nearest_axis(&va, &vb, yb - ya);
     }
 
     float z = p1->z, fog = p1->fog;
@@ -10172,8 +10174,8 @@ static int hook_sprite(const GeVtx *p0, const GeVtx *p1, int persp) {
     memcpy(s_uv_box, k_uv_box_free, sizeof s_uv_box);
     if (s_tvcpu) {   /* the twin's vertices draw above 1x: the alignment and range above, for them */
         float tua = ul, tub = ur, tva = vt, tvb = vbm, box[4];
-        const int tgx = nearest && sprite_nearest_axis(&tua, &tub, xb - xa);
-        const int tgy = nearest && sprite_nearest_axis(&tva, &tvb, yb - ya);
+        const int tgx = (nearest && sprite_nearest_axis(&tua, &tub, xb - xa)) || glyph_bound;
+        const int tgy = (nearest && sprite_nearest_axis(&tva, &tvb, yb - ya)) || glyph_bound;
         memcpy(box, k_uv_box_free, sizeof box);
         if (!glyph_bound && uv_edge_applies_at(s_tscale, persp)) {
             uv_edge_axis(xa, xb, tua, tub, &box[0], &box[2]);
