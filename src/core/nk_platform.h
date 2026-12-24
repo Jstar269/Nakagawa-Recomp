@@ -164,11 +164,6 @@ bool nk_platform_random_bytes(void *out, size_t n);
  * directory (EINVAL) counts as done. FlushFileBuffers on the directory's handle
  * on Win32, where a file system that has no such flush counts as done too. */
 bool nk_platform_sync_dir(const char *dir);
-#if defined(_WIN32) || defined(_WIN64)
-/* nk_platform_sync_dir with flush in place of FlushFileBuffers (its signature, without
- * windows.h), so a test can give it an error that no local drive returns. */
-bool nk_platform_win32_sync_dir_with(const char *dir, int (__stdcall *flush)(void *handle));
-#endif
 /* Call fn(root, ctx) for the root of each drive the computer has mounted that a user could
  * plug in or carry: on Win32 the root of every fixed or removable drive letter; on macOS each
  * folder in /Volumes; elsewhere each folder in /media, /media/<name>, /run/media/<name> and
@@ -690,6 +685,9 @@ typedef enum {
  * folder. */
 bool nk_platform_get_personal_dir(NkPersonalDir which, char *out_path, size_t max_len);
 #if defined(_WIN32) || defined(_WIN64)
+/* nk_platform_sync_dir with flush in place of FlushFileBuffers (its signature, without
+ * windows.h), so a test can give it an error that no local drive returns. */
+bool nk_platform_win32_sync_dir_with(const char *dir, int (__stdcall *flush)(void *handle));
 /* The NkVolumeKind of a GetDriveTypeW result (DRIVE_FIXED and so on), as
  * nk_platform_volume_info reports it. Unit-testable without the drive itself. */
 NkVolumeKind nk_platform_volume_kind_from_drive_type(unsigned int drive_type);
