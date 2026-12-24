@@ -212,10 +212,7 @@ step 1: `nakagawa-recomp-0.1.0-windows-x64.zip.sha256.minisig` and
 `nakagawa-recomp-0.1.0-windows-x64.zip.sha256.minisig2`. Check both with minisign 2.0.0 or later and the two public keys
 `assets/update_signing_key.pub` and `assets/update_signing_key_pq.pub` at the commit from step 3. Step 3 of
 [Sign a release](RELEASE_SIGNING.md#sign-a-release) has the two commands. The key IDs are
-`KEY-ID-1-RELEASE-DAY` and `KEY-ID-2-RELEASE-DAY`.
-
-<!-- Release day (owner): this paragraph is true only once both public keys are in the build and both signatures are
-attached (#2743). Fill both key IDs. Delete this comment before the notes are packaged or published. -->
+`440C913138A3D6DF` and `B728FF192CAD4F90`.
 
 These commands do not print `PASSED`: a check succeeds when minisign reports the signature verified and shows the
 trusted comment `nakagawa-recomp 0.1.0 windows-x64 zip checksum`. If either check fails, don't run the file.
@@ -229,7 +226,8 @@ and Vulkan 1.1. To try a PSP game you own, build it on a PC with the Android Nat
    the checksum next to it first. Do not uninstall an existing copy to get around an update error.
    A newer APK with the same app ID and signing certificate keeps your saves and local backups when installed as
    an update. An APK signed with a different key cannot update that installation. Keep the old app and its data
-   if Android refuses the update.
+   if Android refuses the update. The app's signing certificate has this SHA-256 fingerprint:
+   `F1:C6:F0:FA:A5:4A:F8:A3:6B:35:4E:C9:33:11:21:AD:6D:E0:3C:4D:7B:5F:84:03:DA:47:E3:18:15:AB:F3:8C`.
 2. On your PC, add your disc image to Nakagawa. On the game's page in the desktop version for this release, choose
    **Build for Android (Experimental)** if it is offered. Choose **Choose APK**, pick the same APK you installed on
    your device, then select **Build** or **Build again**, whichever is shown.

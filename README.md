@@ -74,7 +74,8 @@ On Android, [Obtainium](https://github.com/ImranR98/Obtainium) can install the a
 keep it up to date. The address `obtainium://add/https://github.com/Jstar269/Nakagawa-Recomp` is text, not a button.
 Opened on a device that has Obtainium, it shows the Add App page with this project's address filled in, the same as
 typing `https://github.com/Jstar269/Nakagawa-Recomp` there yourself, and you add the app from that page
-([where Nakagawa is published](docs/PUBLISHING.md)).
+([where Nakagawa is published](docs/PUBLISHING.md)). The app's signing certificate has this SHA-256 fingerprint:
+`F1:C6:F0:FA:A5:4A:F8:A3:6B:35:4E:C9:33:11:21:AD:6D:E0:3C:4D:7B:5F:84:03:DA:47:E3:18:15:AB:F3:8C`.
 
 No game at hand? The library's **Test this PC** row has two demos that need no game files:
 
