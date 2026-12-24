@@ -899,5 +899,10 @@ int ace_ff_requested(void);   /* 1 while the hold or the toggle is on, and never
  * game runs at a PSP's speed (#5841): fast forward's keys ask for nothing, and load=fast skips no
  * wait. A toggle that is on works again once the game has left, a lost lobby included. */
 void ace_online_room(int in_room);
+/* What the player reads when a run with 60 FPS game logic or cheats may not go online (hle_network.c).
+ * Here, so ace-ui-selftest lays out the same words the runtime shows. */
+#define ACE_ONLINE_REFUSED_HEAD "Can't play online"
+#define ACE_ONLINE_REFUSED_TEXT \
+    "Turn off 60 FPS and cheats for this game, then start it again. Online, everyone plays the original game."
 
 #endif /* SR_ACE_H */

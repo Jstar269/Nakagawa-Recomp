@@ -86,10 +86,10 @@ typedef struct {
     const char *host_notice_hint;
     /* A short-lived message from the local player process, in a top-right toast of a fixed
      * width with an accent edge: an icon slot at the left, then host_toast_head (the eyebrow, in
-     * the accent), host_toast (an unlock's title in the strong style, else the message; two lines
-     * at most, ending in an ellipsis), and host_toast_detail under it in the dim style ("25 points";
-     * NULL for none). The slot shows host_toast_badge (the achievement's
-     * badge picture, which must outlive the frame) or, without one, a trophy drawn from the UI's
+     * the accent), host_toast (an unlock's title in the strong style, else the message; three lines
+     * at most, two over the keyboard or the save list, ending in an ellipsis), and
+     * host_toast_detail under it in the dim style ("25 points"; NULL for none). The slot
+     * shows host_toast_badge (the achievement's badge picture, which must outlive the frame) or, without one, a trophy drawn from the UI's
      * shapes for an unlock (host_toast_unlock) and an exclamation mark for any other message. */
     const char *host_toast_head;
     const char *host_toast;
@@ -198,8 +198,10 @@ size_t ace_ui_touch_pad_shapes(const NkTouchPadView *view, NkUiShape *out, size_
 #define ACE_UI_HOST_TOAST_ICON 48.0f
 /* The render notice's words wrap to at most this many lines; more ends in an ellipsis. */
 #define ACE_UI_HOST_NOTICE_LINES 3
-/* A toast's words wrap to at most this many lines, and the box is as high as they need. */
+/* The toast's title or message, the same way: online play's refusal (ace.h) takes all three. With the
+ * keyboard or the save list open it has two, so that they keep their room in a small window. */
 #define ACE_UI_HOST_TOAST_LINES 3
+#define ACE_UI_HOST_TOAST_LINES_SHORT 2
 /* The launch notice's list wraps to at most this many lines: room for every part's words at the
  * smallest layout (ace-ui-selftest), and for the render notice under them. */
 #define ACE_UI_NOTICE_LINES 11

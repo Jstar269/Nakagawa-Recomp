@@ -82734,12 +82734,14 @@ static void test_cheats_refused_for_the_whole_run(void) {
  * MUTANT: adhoc_stock_only_refusal returns NULL -- the refused runs connect or open the listeners.
  * MUTANT: adhoc_stock_only_try always shows the message -- the polls of one try each show it.
  * MUTANT: sr_cheats_set_hardcore asks nothing -- the cheats apply in the session.
- * MUTANT: adhocctl_start sets no lobby group -- fast forward works in the room. */
+ * MUTANT: adhocctl_start sets no lobby group -- fast forward works in the room.
+ * MUTANT: hle_net_reset leaves out adhoc_release_transport -- a LoadExec in the room keeps the hold. */
 #define STOCK_ONLY_HEAD "Can't play online"
 #define STOCK_ONLY_TEXT \
     "Turn off 60 FPS and cheats for this game, then start it again. Online, everyone plays the original game."
 static struct {
     int hold_cheats;    /* cheats held back by the hardcore seam: try to let them loose in the room */
+    int stay;           /* end the run in the room, as a LoadExec does */
     int done, connected, in_room_ff, left_room_ff, in_room_cheats;
     unsigned first_try, polls, second_try, after_switch;
     uint32_t init, create, scan, connect, pdp, late;
@@ -82765,6 +82767,14 @@ static void stock_only_main_fn(CpuState *cpu) {
         s_stock_only.in_room_ff = ace_ff_requested();
         if (s_stock_only.hold_cheats) sr_cheats_set_hardcore(0);
         s_stock_only.after_switch = s_test_toasts;
+        if (s_stock_only.stay) {
+            s_stock_only.done = 1;
+            sched_request_guest_reset();
+            cpu->r[4] = 1000u;
+            (void)sr_syscall(cpu, NID_SCE_KERNEL_DELAY_THREAD);
+            s_stock_only.done = 2;   /* never: the reset retires this thread */
+            return;
+        }
         sr_cheats_status(&status);
         s_stock_only.in_room_cheats = status.applying;
         (void)adh(ADH_NID_DISCONNECT, 0u, 0u, 0u);
@@ -82804,9 +82814,10 @@ static void stock_only_main_fn(CpuState *cpu) {
 
 /* One run against `server`, hosting when `host` is given. */
 static void stock_only_run(const char *server, const char *host) {
-    const int hold = s_stock_only.hold_cheats;
+    const int hold = s_stock_only.hold_cheats, stay = s_stock_only.stay;
     memset(&s_stock_only, 0, sizeof(s_stock_only));
     s_stock_only.hold_cheats = hold;
+    s_stock_only.stay = stay;
     s_test_toasts = 0u;
     s_test_toast_head[0] = s_test_toast_text[0] = '\0';
     const uint32_t loaded_end = adh_fixture_begin();
@@ -82814,7 +82825,12 @@ static void stock_only_run(const char *server, const char *host) {
     hle_test_setenv("SR_ADHOC_SERVER", server);
     hle_test_setenv("SR_LOCAL_PLAY_HOST", host);
     adh_run(ADH_P2_MAIN, stock_only_main_fn);
+    if (stay) expect(sched_reset_for_loadexec(), "stock only: the scheduler retires the old program's threads");
     hle_net_reset();
+    if (stay) {
+        s_stock_only.left_room_ff = ace_ff_requested();
+        ace_ff_hold(0);
+    }
     hle_test_setenv("SR_ADHOC_ENABLED", NULL);
     hle_test_setenv("SR_ADHOC_SERVER", NULL);
     hle_test_setenv("SR_LOCAL_PLAY_HOST", NULL);
@@ -82895,6 +82911,13 @@ static void test_online_play_is_stock_only(void) {
     expect(status.applying && s_test_toasts == 1u, "stock only: after the session the switch works again");
     s_stock_only.hold_cheats = 0;
     cheats_end(path);
+
+    /* A LoadExec made in the room ends the hold too: the next program can be fast forwarded. */
+    s_stock_only.stay = 1;
+    stock_only_run(spec, "127.0.0.1/8");
+    expect(s_stock_only.done == 1 && s_stock_only.connected && !s_stock_only.in_room_ff &&
+           s_stock_only.left_room_ff, "stock only: fast forward works again after a LoadExec made in the room");
+    s_stock_only.stay = 0;
 #ifdef _WIN32
     WSACleanup();
 #endif
