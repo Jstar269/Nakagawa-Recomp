@@ -7575,6 +7575,12 @@ static void test_controller_confirm_button(void) {
     g_flow_confirm_east = false;
     CHECK(activate_flow_button(id, FLOW_CONTROLLER_KEYS).kind == PLAYER_UI_ACTION_NONE,
           "the keyboard's Enter and Esc are not part of it");
+    {
+        static const NkUiNavDir right[] = {NK_UI_DIR_RIGHT};
+        CHECK(flow_focus_after_moves(FLOW_CONTROLLER_GAME, PLAYER_UI_ID_CONTROLLER_BUTTON(6u),
+                                     right, 1u) == PLAYER_UI_ID_CONTROLLER_BUTTON(13u),
+              "Right from the last row goes to the control beside it, not to the buttons below");
+    }
 }
 
 /* #2576: a connected controller with no known layout is named on the Controls page beside the

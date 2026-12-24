@@ -604,6 +604,14 @@ static void controller_mapping(NkUi *ui, const PlayerUiControllerModel *model,
                     }
                     nk_ui_end_container(ui);
                 }
+                /* Left and Right go to the control beside, never to a nearer button of the row
+                   under the cards. */
+                for (size_t row = 0u; row < PAD_ROWS; ++row) {
+                    nk_ui_focus_beside(ui, PLAYER_UI_ID_CONTROLLER_BUTTON(row), 0u,
+                                       PLAYER_UI_ID_CONTROLLER_BUTTON(PAD_ROWS + row));
+                    nk_ui_focus_beside(ui, PLAYER_UI_ID_CONTROLLER_BUTTON(PAD_ROWS + row),
+                                       PLAYER_UI_ID_CONTROLLER_BUTTON(row), 0u);
+                }
                 nk_ui_end_container(ui);
             }
             nk_ui_end_container(ui);
