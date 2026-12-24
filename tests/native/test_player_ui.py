@@ -2428,6 +2428,7 @@ class NativePlayerUiTests(unittest.TestCase):
         runtime_ready: bool = False,
         invalid_profile: bool = False,
         invalid_font_cache: bool = False,
+        imported_font: bool = False,
         drop_invalid_iso: bool = False,
         drop_pbp_iso: bool = False,
         drop_bytes: tuple[str, bytes] | None = None,
@@ -2524,6 +2525,10 @@ class NativePlayerUiTests(unittest.TestCase):
                 manifest = data_folder / "fonts" / "v2" / "manifest.json"
                 manifest.parent.mkdir(parents=True)
                 manifest.write_text("not a font manifest", encoding="utf-8")
+            if imported_font:
+                font_file = data_folder / "fonts" / "v2" / "nkjpn.pgf"
+                font_file.parent.mkdir(parents=True, exist_ok=True)
+                font_file.write_bytes(b"synthetic PGF stand-in, not a font")
             if cheat_db_seed is not None:
                 cheat_db.parent.mkdir(parents=True)
                 cheat_db.write_bytes(cheat_db_seed)
@@ -4330,6 +4335,38 @@ class NativePlayerUiTests(unittest.TestCase):
         self.assertLess(trail.index(str(0x452B)), trail.index(str(0x451E)), trail)
         back = self.run_player("psp-fonts", ("WAIT_MS=100", "KEY_ESCAPE", "WAIT_MS=100"))
         self.assertEqual(self.screens(back)[-1][0], "settings", "Esc goes back to Settings")
+
+    def test_remove_imported_fonts_asks_first(self) -> None:
+        """#5592: Remove imported fonts asks on Settings > PSP fonts and in the setup wizard, with
+        Cancel focused. Enter there, Esc and the pad's B all keep the fonts and go back to the
+        same page or step, on the button. Only Remove fonts deletes them.
+        Failing before: the first press deleted every imported font."""
+        cancel, confirm = self.SETTINGS_FOCUS["back"], str(0x4519)
+        font = "fonts/v2/nkjpn.pgf"
+        for view, shown, button in (("psp-fonts", "psp_fonts", str(0x451F)),
+                                    ("wizard4", "wizard", str(0x4306))):
+            ask = ("WAIT_LAID_OUT=5000", f"MOUSE_ON={button}", "WAIT_MS=50", "MOUSE_DOWN",
+                   "WAIT_MS=50", "MOUSE_UP", "WAIT_MS=200")
+            for name, answer in (("Enter", "KEY_RETURN"), ("Esc", "KEY_ESCAPE"), ("B", "PAD_EAST")):
+                with self.subTest(view=view, answer=name):
+                    kept = self.next_ui_run(view, (*ask, answer, "WAIT_MS=200"),
+                                            imported_font=True)
+                    self.assertIn(font, kept["data_folder_files"], kept["stdout"])
+                    self.assertEqual({page for page, _ in self.screens(kept)}, {shown})
+                    trail = self.focus_trail(kept)
+                    self.assertEqual(trail[-3:], [button, cancel, button], trail)
+                    frames = kept["frames"]
+                    assert isinstance(frames, list)
+                    self.assertEqual(frames[-1]["wizard_step"], frames[0]["wizard_step"])
+            with self.subTest(view=view, answer="Remove fonts"):
+                gone = self.next_ui_run(
+                    view, (*ask, "KEY_RIGHT", "WAIT_MS=50", "KEY_RETURN", "WAIT_MS=200"),
+                    imported_font=True)
+                self.assertNotIn(font, gone["data_folder_files"], gone["stdout"])
+                self.assertIn(confirm, self.focus_trail(gone))
+                self.assertEqual({page for page, _ in self.screens(gone)}, {shown})
+                self.assertNotIn(self.focus_trail(gone)[-1], (button, cancel, confirm),
+                                 "the button has nothing left to remove, so focus is elsewhere")
 
     @unittest.skipUnless(sys.platform == "win32", "the Windows shell's Open folder (player_host.c)")
     def test_open_folder_reports_a_folder_the_shell_could_not_open(self) -> None:

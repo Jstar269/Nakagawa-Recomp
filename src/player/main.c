@@ -1436,7 +1436,9 @@ static bool player_controls_buttons_shown(const PlayerApp *app) {
    quit at the library, where the next UI asks instead (PLAYER_UI_ROUTE_LEAVE). */
 static void player_go_back(PlayerApp *app, SDL_Window *window, bool *running,
                            bool from_keyboard) {
-    if (app->active_view == VIEW_SETUP_WIZARD) {
+    if (player_app_asking_remove_fonts(app)) {
+        player_app_answer_remove_fonts(app, false);
+    } else if (app->active_view == VIEW_SETUP_WIZARD) {
         player_app_wizard_back(app);
     } else if (app->active_view == VIEW_CONTROLLER_SETTINGS) {
         if (from_keyboard && input_settings_is_capturing(&app->input_settings)) {
@@ -1865,7 +1867,7 @@ static void player_ui_wizard_apply(PlayerApp *app, PlayerUiWizardOp op) {
             app->request_font_folder_picker = true;
             break;
         case PLAYER_UI_WIZARD_REMOVE_FONTS:
-            player_app_fonts_remove_imports(app);
+            player_app_ask_remove_fonts(app);
             break;
         case PLAYER_UI_WIZARD_PSP_FONTS:
             player_app_fonts_import_from_psp(app);
@@ -3396,7 +3398,9 @@ static void player_ui_settings_apply(PlayerApp *app, PlayerUiSettingsOp op, size
         case PLAYER_UI_SETTINGS_TOGGLE_FONT_DETAILS:
             if (app->active_view == VIEW_PSP_FONTS) app->fonts_page_details = !app->fonts_page_details;
             break;
-        case PLAYER_UI_SETTINGS_REMOVE_FONTS: player_app_fonts_remove_imports(app); break;
+        case PLAYER_UI_SETTINGS_REMOVE_FONTS: player_app_ask_remove_fonts(app); break;
+        case PLAYER_UI_SETTINGS_KEEP_FONTS: player_app_answer_remove_fonts(app, false); break;
+        case PLAYER_UI_SETTINGS_CONFIRM_REMOVE_FONTS: player_app_answer_remove_fonts(app, true); break;
         case PLAYER_UI_SETTINGS_PSP_FONTS: (void)player_app_fonts_import_from_psp(app); break;
         case PLAYER_UI_SETTINGS_NONE:
         default:

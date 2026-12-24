@@ -884,6 +884,9 @@ the page may have scrolled that row out of view, yet the move never lands on the
 Below the cards are DONE (saves and returns to the Library), ONLINE AND DEVELOPER,
 THIRD-PARTY NOTICES and BUILD TOOLS AND CACHE (#1306: the share libraries switch, CLEAR SHARED LIBRARY CACHE and
 REMOVE BUILD TOOLS); the online options, the notices, build tools and cache and the removal check are dialog cards.
+REMOVE IMPORTED FONTS (#5592), a `DANGER` button on PSP fonts and on the setup wizard's fonts step, opens one shared
+question: what goes, that it can be imported again, and CANCEL (focused) beside REMOVE FONTS. Back is CANCEL. An answer
+returns to the same page or step. The button is disabled while no font is imported.
 A warning about the settings file or the launcher window (#4796) shows on every Settings page while its cause stands
 (#4797). On Android the online options name Online play ONLINE PLAY (EXPERIMENTAL) (#5043); a server host too wide
 for the button beside that name goes into the row's sentence.

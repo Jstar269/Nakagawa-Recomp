@@ -407,7 +407,8 @@ typedef enum { FLOW_NONE = 0, FLOW_BUILD, FLOW_BUILT, FLOW_BUILD_PARTS, FLOW_CON
                FLOW_SETTINGS_ACHIEVEMENTS_CARD, FLOW_SETTINGS_ACHIEVEMENTS_SIGN_IN,
                FLOW_SETTINGS_ONLINE_DISCORD_ON, FLOW_SETTINGS_ONLINE_NO_DISCORD,
                FLOW_SETTINGS_NOTICES,
-               FLOW_SETTINGS_REMOVE, FLOW_SETTINGS_BUILD_CACHE, FLOW_SETTINGS_FONTS,
+               FLOW_SETTINGS_REMOVE, FLOW_SETTINGS_REMOVE_FONTS, FLOW_SETTINGS_BUILD_CACHE,
+               FLOW_SETTINGS_FONTS,
                /* PSP fonts on Android (#4031). */
                FLOW_SETTINGS_FONTS_DEVICE,
                FLOW_SETTINGS_UPDATES, FLOW_SETTINGS_UPDATE_FAILED,
@@ -635,6 +636,7 @@ static PlayerUiAction draw_disc_case(NkUi *ui, FlowCase which) {
 
 static const char *const k_font_lines[18];
 static bool g_fonts_missing;
+static bool g_fonts_none_imported;
 static bool g_fonts_disc_added;
 static bool g_fonts_details;
 /* A failed import's message on the PSP fonts page, in place of the done one, when set. */
@@ -699,6 +701,7 @@ static PlayerUiAction draw_settings_case(NkUi *ui, FlowCase which) {
             ? PLAYER_UI_SETTINGS_PAGE_ACHIEVEMENTS_SIGN_IN
         : which == FLOW_SETTINGS_NOTICES ? PLAYER_UI_SETTINGS_PAGE_NOTICES
         : which == FLOW_SETTINGS_REMOVE ? PLAYER_UI_SETTINGS_PAGE_REMOVE_TOOLS
+        : which == FLOW_SETTINGS_REMOVE_FONTS ? PLAYER_UI_SETTINGS_PAGE_REMOVE_FONTS
         : which == FLOW_SETTINGS_BUILD_CACHE ? PLAYER_UI_SETTINGS_PAGE_BUILD_CACHE
         : which == FLOW_SETTINGS_FONTS || which == FLOW_SETTINGS_FONTS_DEVICE
             ? PLAYER_UI_SETTINGS_PAGE_FONTS
@@ -1004,6 +1007,7 @@ static PlayerUiAction draw_settings_case(NkUi *ui, FlowCase which) {
                                 : g_fonts_missing ? NULL : "Imported 3 fonts from C:/synthetic/psp-fonts.";
         settings.font_message_kind = g_fonts_failure ? PLAYER_UI_NOTE_WARNING : PLAYER_UI_NOTE_DONE;
         settings.font_own_count = g_fonts_missing ? 0 : 3;
+        settings.font_imports_present = !g_fonts_none_imported;
         settings.font_disc_title = g_fonts_disc_added ? "Synthetic disc" : NULL;
         settings.font_details = g_fonts_details;
     }
@@ -1273,6 +1277,7 @@ static PlayerUiAction draw_wizard_case(NkUi *ui, FlowCase which) {
                 wizard.font_lines[wizard.font_line_count++] = font_line(i);
             }
             wizard.font_summary = k_no_fonts_summary;
+            wizard.font_imports_present = !g_fonts_none_imported;
             break;
         case FLOW_WIZ_READY:
         case FLOW_WIZ_STAGED:
@@ -3415,7 +3420,7 @@ static void test_wizard_actions(void) {
         {FLOW_WIZ_FONTS, PLAYER_UI_ID_WIZARD_IMPORT_FONTS, PLAYER_UI_WIZARD_IMPORT_FONTS,
          "Import fonts folder opens the folder picker"},
         {FLOW_WIZ_FONTS, PLAYER_UI_ID_WIZARD_REMOVE_FONTS, PLAYER_UI_WIZARD_REMOVE_FONTS,
-         "Remove imported fonts removes them"},
+         "Remove imported fonts asks first"},
         {FLOW_WIZ_READY, PLAYER_UI_ID_WIZARD_PRIMARY, PLAYER_UI_WIZARD_FINISH,
          "Play now finishes the wizard"},
         {FLOW_WIZ_STAGED, PLAYER_UI_ID_WIZARD_SECOND, PLAYER_UI_WIZARD_GO_TO_LIBRARY,
@@ -5321,7 +5326,8 @@ static void test_settings_pages(void) {
          "Keep them leaves the tools alone and returns to build tools and cache"}
     };
     static const FlowCase pages[] = {FLOW_SETTINGS, FLOW_SETTINGS_ONLINE, FLOW_SETTINGS_NOTICES,
-                                     FLOW_SETTINGS_REMOVE, FLOW_SETTINGS_BUILD_CACHE,
+                                     FLOW_SETTINGS_REMOVE, FLOW_SETTINGS_REMOVE_FONTS,
+                                     FLOW_SETTINGS_BUILD_CACHE,
                                      FLOW_SETTINGS_UPDATES, FLOW_SETTINGS_UPDATE_FAILED,
                                      FLOW_SETTINGS_UPDATE_NO_KEY, FLOW_SETTINGS_UPDATE_REFUSED,
                                      FLOW_SETTINGS_UPDATE_DISTRUSTED, FLOW_SETTINGS_UPDATE_AGAIN,
@@ -7070,7 +7076,43 @@ static void test_psp_fonts_page(void) {
     CHECK((PlayerUiSettingsOp)activate_flow_button(PLAYER_UI_ID_SETTINGS_REMOVE_FONTS,
                                                    FLOW_SETTINGS_FONTS).primary ==
               PLAYER_UI_SETTINGS_REMOVE_FONTS,
-          "Remove imported fonts removes them");
+          "Remove imported fonts asks first");
+    /* #5592: the question says what goes and that it can come back, whole at the smallest window
+       and the largest text, with Cancel first; each answer is its own request. */
+    {
+        static const char *const words[] = {"deletes", "every", "imported", "stay", "import",
+                                            "them", "again."};
+        int saved = g_flow_text_size_pct;
+        for (int pct = 100; pct <= 150; pct += 50) {
+            g_flow_text_size_pct = pct;
+            CHECK(flow_case_text_whole(FLOW_SETTINGS_REMOVE_FONTS, 960, 540, FLOW_ID_CARD, words,
+                                       sizeof(words) / sizeof(words[0])) &&
+                      flow_case_fits(FLOW_SETTINGS_REMOVE_FONTS, 960, 540, dump, sizeof(dump)),
+                  "the question about the imported fonts fits and is drawn whole");
+        }
+        g_flow_text_size_pct = saved;
+        CHECK(dump_flow_case(FLOW_SETTINGS_REMOVE_FONTS, dump, sizeof(dump)) &&
+                  strstr(dump, "Remove the imported fonts?") != NULL &&
+                  strstr(dump, "\"CANCEL\"") != NULL &&
+                  strstr(dump, "\"REMOVE FONTS\"") != NULL &&
+                  strstr(dump, "\"CANCEL\"") < strstr(dump, "\"REMOVE FONTS\""),
+              "the question offers Cancel, then Remove fonts");
+        CHECK(settings_op_is(activate_flow_button(PLAYER_UI_ID_SETTINGS_BACK,
+                                                  FLOW_SETTINGS_REMOVE_FONTS),
+                             PLAYER_UI_SETTINGS_KEEP_FONTS),
+              "Cancel keeps the fonts");
+        CHECK(settings_op_is(activate_flow_button(PLAYER_UI_ID_SETTINGS_CONFIRM_REMOVE,
+                                                  FLOW_SETTINGS_REMOVE_FONTS),
+                             PLAYER_UI_SETTINGS_CONFIRM_REMOVE_FONTS),
+              "only Remove fonts removes them");
+        g_fonts_none_imported = true;
+        CHECK(activate_flow_button(PLAYER_UI_ID_SETTINGS_REMOVE_FONTS, FLOW_SETTINGS_FONTS).kind ==
+                      PLAYER_UI_ACTION_NONE &&
+                  activate_flow_button(PLAYER_UI_ID_WIZARD_REMOVE_FONTS, FLOW_WIZ_FONTS).kind ==
+                      PLAYER_UI_ACTION_NONE,
+              "with no imported font there is nothing to press");
+        g_fonts_none_imported = false;
+    }
     CHECK(dump_flow_case(FLOW_SETTINGS_FONTS, dump, sizeof(dump)) &&
               strstr(dump, "3 of 18 PSP fonts imported.") != NULL &&
               strstr(dump, "Optional.") != NULL &&
@@ -16212,6 +16254,7 @@ static int capture_screens(const char *directory) {
              PLAYER_UI_ID_ONLINE_PLAY_SERVER_BASE},
             {FLOW_SETTINGS_NOTICES, "settings-notices", PLAYER_UI_ID_SETTINGS_BACK},
             {FLOW_SETTINGS_REMOVE, "settings-remove-tools", PLAYER_UI_ID_SETTINGS_BACK},
+            {FLOW_SETTINGS_REMOVE_FONTS, "settings-remove-fonts", PLAYER_UI_ID_SETTINGS_BACK},
             {FLOW_SETTINGS_BUILD_CACHE, "settings-build-cache",
              PLAYER_UI_ID_SETTINGS_SHARE_LIBRARIES},
             {FLOW_SETTINGS_UPDATES, "settings-updates", PLAYER_UI_ID_UPDATE_DOWNLOAD},

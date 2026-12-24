@@ -544,7 +544,7 @@ typedef enum {
     PLAYER_UI_WIZARD_ACCEPT_FONTS,       /* confirm the fonts step and continue */
     PLAYER_UI_WIZARD_CYCLE_RESOLUTION,
     PLAYER_UI_WIZARD_IMPORT_FONTS,       /* open the font folder picker */
-    PLAYER_UI_WIZARD_REMOVE_FONTS,
+    PLAYER_UI_WIZARD_REMOVE_FONTS,       /* ask, as Settings > PSP fonts does */
     PLAYER_UI_WIZARD_FINISH,             /* save to the library, and launch when ready */
     PLAYER_UI_WIZARD_GO_TO_LIBRARY,
     PLAYER_UI_WIZARD_TOGGLE_DEVELOPER,
@@ -621,6 +621,7 @@ typedef struct {
     const char *font_message;
     PlayerUiNoteKind font_message_kind;
     const char *font_summary;       /* how many of the PSP fonts are the user's own */
+    bool font_imports_present;      /* there is an imported font to remove */
     bool fonts_all_own;
     /* Ready */
     bool runtime_ready;
@@ -709,6 +710,7 @@ typedef enum {
     PLAYER_UI_SETTINGS_PAGE_REMOVE_TOOLS,
     PLAYER_UI_SETTINGS_PAGE_BUILD_CACHE,
     PLAYER_UI_SETTINGS_PAGE_FONTS,
+    PLAYER_UI_SETTINGS_PAGE_REMOVE_FONTS, /* the question, over PSP fonts or the wizard (#5592) */
     PLAYER_UI_SETTINGS_PAGE_UPDATES,      /* VIEW_UPDATES: check for updates */
     PLAYER_UI_SETTINGS_PAGE_FACTORY_RESET, /* VIEW_CONFIRM_FACTORY_RESET */
     PLAYER_UI_SETTINGS_PAGE_ACCESSIBILITY, /* VIEW_ACCESSIBILITY_SETTINGS */
@@ -765,7 +767,9 @@ typedef enum {
     PLAYER_UI_SETTINGS_IMPORT_FONTS,       /* the folder picker, then the import */
     PLAYER_UI_SETTINGS_IMPORT_DISC_FONTS,  /* read the selected added disc's updater */
     PLAYER_UI_SETTINGS_TOGGLE_FONT_DETAILS,
-    PLAYER_UI_SETTINGS_REMOVE_FONTS,       /* remove the imported fonts */
+    PLAYER_UI_SETTINGS_REMOVE_FONTS,       /* ask whether to remove the imported fonts (#5592) */
+    PLAYER_UI_SETTINGS_KEEP_FONTS,         /* that question's Cancel */
+    PLAYER_UI_SETTINGS_CONFIRM_REMOVE_FONTS, /* its Remove fonts */
     PLAYER_UI_SETTINGS_CHECK_UPDATES,      /* open Updates and ask GitHub now */
     PLAYER_UI_SETTINGS_OPEN_UPDATES,       /* open Updates as it is (the library notice) */
     PLAYER_UI_SETTINGS_TOGGLE_UPDATE_AT_START,
@@ -1145,6 +1149,7 @@ typedef struct {
     const char *reset_folders[PLAYER_UI_RESET_FOLDERS];
     size_t reset_folder_count;
     int font_own_count;
+    bool font_imports_present;      /* there is an imported font to remove */
     const char *font_disc_title;    /* the selected added disc, or NULL */
     bool font_details;
     /* The display the launcher is on, in Hz; 0 when unknown (no advisory then) */
@@ -1613,7 +1618,7 @@ enum {
     PLAYER_UI_ID_SETTINGS_DEVELOPER_LOG = 0x4516u,
     PLAYER_UI_ID_SETTINGS_BACK = 0x4517u,
     PLAYER_UI_ID_SETTINGS_LICENSE_TEXTS = 0x4518u,
-    PLAYER_UI_ID_SETTINGS_CONFIRM_REMOVE = 0x4519u,
+    PLAYER_UI_ID_SETTINGS_CONFIRM_REMOVE = 0x4519u,  /* the build tools' and the fonts' */
     PLAYER_UI_ID_SETTINGS_BUILD_CACHE = 0x451Au,
     PLAYER_UI_ID_SETTINGS_SHARE_LIBRARIES = 0x451Bu,
     PLAYER_UI_ID_SETTINGS_CLEAR_LIBRARIES = 0x451Cu,

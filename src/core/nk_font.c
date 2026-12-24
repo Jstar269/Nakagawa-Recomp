@@ -1744,6 +1744,21 @@ static void font_add_problem(char *problems, size_t problems_len, const char *te
     font_append_text(problems, problems_len, text);
 }
 
+bool nk_font_has_imports(const char *user_data_root) {
+    char cache_dir[NK_MAX_PATH];
+    char path[NK_MAX_PATH * 2];
+    if (!nk_font_get_cache_dir(user_data_root, cache_dir, sizeof(cache_dir))) return false;
+    for (int slot = 0; slot < NK_FONT_SLOT_COUNT; slot++) {
+        font_join(path, sizeof(path), cache_dir, kSlotFile[slot]);
+        if (nk_platform_file_exists(path)) return true;
+    }
+    for (int index = 0; index < NK_FONT_LATIN_INDEX_COUNT; index++) {
+        font_join(path, sizeof(path), cache_dir, kLatinIndexFile[index]);
+        if (nk_platform_file_exists(path)) return true;
+    }
+    return false;
+}
+
 int nk_font_remove_imports(const char *user_data_root,
                            const bool remove[NK_FONT_SLOT_COUNT],
                            char *out_error, size_t error_len) {

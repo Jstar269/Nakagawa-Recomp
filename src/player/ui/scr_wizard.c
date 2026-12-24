@@ -459,12 +459,14 @@ PlayerUiAction player_ui_screen_wizard(NkUi *ui, const PlayerUiWizardModel *mode
             {PLAYER_UI_ID_WIZARD_BACK, NK_UI_STR(WIZARD_BACK), 0u, PLAYER_UI_WIZARD_BACK},
             {PLAYER_UI_ID_WIZARD_CANCEL, NK_UI_STR(WIZARD_CANCEL), 0u, PLAYER_UI_WIZARD_CANCEL}
         };
-        static const WizardButton font_buttons[] = {
+        const WizardButton font_buttons[] = {
             {PLAYER_UI_ID_WIZARD_PSP_FONTS, NK_UI_STR(WIZARD_GET_PSP_FONTS), NK_UI_BUTTON_SMALL,
              PLAYER_UI_WIZARD_PSP_FONTS},
             {PLAYER_UI_ID_WIZARD_IMPORT_FONTS, NK_UI_STR(WIZARD_CHOOSE_FONTS), NK_UI_BUTTON_SMALL,
              PLAYER_UI_WIZARD_IMPORT_FONTS},
-            {PLAYER_UI_ID_WIZARD_REMOVE_FONTS, NK_UI_STR(WIZARD_REMOVE_IMPORTED_FONTS), NK_UI_BUTTON_SMALL,
+            {PLAYER_UI_ID_WIZARD_REMOVE_FONTS, NK_UI_STR(WIZARD_REMOVE_IMPORTED_FONTS),
+             NK_UI_BUTTON_SMALL | NK_UI_BUTTON_DANGER |
+                 (model->font_imports_present ? 0u : NK_UI_BUTTON_DISABLED),
              PLAYER_UI_WIZARD_REMOVE_FONTS}
         };
         wizard_text(ui, 0u, NK_UI_STR(WIZARD_FONTS_TITLE), NK_UI_TYPE_TITLE_XL, theme->paper);

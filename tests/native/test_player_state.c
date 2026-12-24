@@ -32979,7 +32979,25 @@ static void test_fonts_disc_action(const char *updater_iso) {
         assert(!player_app_fonts_import_from_disc(app));
         assert_disc_font_failure(app, NK_UI_STR(SETTINGS_PSP_FONTS_FAILED_IMPORTED),
                                  "PSAR_FONT_CACHE_CONFLICT", "Check your imported fonts");
-        assert(player_app_fonts_remove_imports(app));
+        /* #5592: that action asks first. Cancel, and leaving the page, keep every font; only the
+           yes removes them. */
+        player_app_refresh_font_status(app);
+        assert(app->wizard.font_imports_present);
+        player_app_answer_remove_fonts(app, true); /* no question is up */
+        assert(nk_platform_file_exists(slot));
+        player_app_ask_remove_fonts(app);
+        assert(player_app_asking_remove_fonts(app) && nk_platform_file_exists(slot));
+        player_app_answer_remove_fonts(app, false);
+        assert(!player_app_asking_remove_fonts(app) && app->active_view == VIEW_PSP_FONTS);
+        assert(app->wizard.font_imports_present && nk_platform_file_exists(slot));
+        player_app_ask_remove_fonts(app);
+        player_app_set_view(app, VIEW_SETTINGS);
+        player_app_set_view(app, VIEW_PSP_FONTS);
+        assert(!player_app_asking_remove_fonts(app) && nk_platform_file_exists(slot));
+        player_app_ask_remove_fonts(app);
+        player_app_answer_remove_fonts(app, true);
+        assert(!player_app_asking_remove_fonts(app) && !nk_platform_file_exists(slot));
+        assert(!app->wizard.font_imports_present);
         assert(app->wizard.font_own_count == 0);
         assert(player_app_fonts_import_from_disc(app));
         assert(app->wizard.font_own_count == NK_FONT_PSP_FONT_COUNT);

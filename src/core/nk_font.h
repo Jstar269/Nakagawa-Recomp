@@ -287,6 +287,9 @@ int nk_font_remove_imports(const char *user_data_root,
                            const bool remove[NK_FONT_SLOT_COUNT],
                            char *out_error, size_t error_len);
 
+/* Whether the cache holds a file nk_font_remove_imports would delete, valid or not. */
+bool nk_font_has_imports(const char *user_data_root);
+
 /* Resolve the active font directory for runtime launch. user_data_root is the per-user data
  * directory, the same root the import writes; a runtime root does not move it. If the cache
  * manifest is OK, resolves <user_data_root>/fonts/v2; else <fallback_root>/font when it exists. */

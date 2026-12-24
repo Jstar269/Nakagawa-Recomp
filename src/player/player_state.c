@@ -6463,6 +6463,7 @@ void player_app_set_view(PlayerApp *app, PlayerView view) {
     if (app->active_view != view) {
         app->content_flow_serial++;
         app->asking_cancel = false;
+        app->asking_remove_fonts = false;
     }
     /* The summary of dropped files is for the library, once: it goes when the library is
        left after showing it, and not while more dropped images still wait to open. */
@@ -18374,6 +18375,7 @@ void player_app_refresh_font_status(PlayerApp *app) {
                  latin_states[index].detail);
     }
     app->wizard.font_own_count = nk_font_own_font_count_from_states(states, latin_states);
+    app->wizard.font_imports_present = nk_font_has_imports(root);
     if (app->wizard.font_own_count >= NK_FONT_PSP_FONT_COUNT) {
         snprintf(app->wizard.font_summary, sizeof(app->wizard.font_summary),
                  "All %d PSP fonts are your PSP's originals.", NK_FONT_PSP_FONT_COUNT);
@@ -18900,6 +18902,26 @@ bool player_app_fonts_remove_imports(PlayerApp *app) {
     }
     player_app_refresh_font_status(app);
     return removed >= 0;
+}
+
+/* The two places with the Remove imported fonts button. */
+static bool player_app_shows_font_imports(const PlayerApp *app) {
+    return app->active_view == VIEW_PSP_FONTS ||
+           (app->active_view == VIEW_SETUP_WIZARD && app->wizard.step == WIZARD_STEP_SYSTEM_FONTS);
+}
+
+void player_app_ask_remove_fonts(PlayerApp *app) {
+    if (app && player_app_shows_font_imports(app)) app->asking_remove_fonts = true;
+}
+
+bool player_app_asking_remove_fonts(const PlayerApp *app) {
+    return app && app->asking_remove_fonts && player_app_shows_font_imports(app);
+}
+
+void player_app_answer_remove_fonts(PlayerApp *app, bool remove) {
+    if (!player_app_asking_remove_fonts(app)) return;
+    app->asking_remove_fonts = false;
+    if (remove) (void)player_app_fonts_remove_imports(app);
 }
 
 /* The disc's program input class from the counts the EXECUTABLE and
