@@ -773,10 +773,9 @@ BACK.
 
 ### Cheats (built)
 
-CHEATS (EXPERIMENTAL) on the title page, between SAVES and BACK, opens a flow card, 720 px wide, over it (#2639). The button is
-there for a disc the user added, not for the showcase demos, and reads "CHEATS (EXPERIMENTAL, 2 ON)" while the Cheats setting is on
-and a start would apply cheats. A row too narrow for it wraps, so BACK can start
-a second line, which Down passes. The eyebrow is CHEATS (EXPERIMENTAL) with an `accent_dark` diamond, then the game's name in `TITLE`
+CHEATS on the title page, between SAVES and BACK, opens a flow card, 720 px wide, over it (#2639). The button is
+there for a disc the user added, not for the showcase demos, and reads "CHEATS (2 ON)" while the Cheats setting is on
+and a start would apply cheats. The eyebrow is CHEATS (EXPERIMENTAL) with an `accent_dark` diamond, then the game's name in `TITLE`
 and one `BODY_S` `muted` line saying where the list is from ("From your file cheats/*DISC_ID*.ini.", or the cheat
 database) and that a change applies the next time the game starts; a game with no cheat file gets where to put one
 instead. A `warning` line follows when the file or the saved choices cannot be used. The next `BODY_S` line says

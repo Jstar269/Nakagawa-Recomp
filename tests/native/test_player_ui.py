@@ -12838,7 +12838,6 @@ class NativePlayerUiTests(unittest.TestCase):
     # The title page's ENHANCEMENTS card (player_ui_nk.h), as the frame records print them.
     TITLE_PLAY_MODE = str(0x200A)
     TITLE_PLAY_OPTIONS = str(0x200B)
-    TITLE_BACK = str(0x2001)
     TITLE_60FPS = str(0x2009)
     ENHANCED_PAGE_PART = str(0x4543)  # Settings > Enhanced's first part row, texture filtering
     OPEN_FIRST = ("WAIT_MS=300", FIRST_TILE, "MOUSE_DOWN", "MOUSE_UP", "WAIT_MS=300")
@@ -13397,11 +13396,12 @@ class NativePlayerUiTests(unittest.TestCase):
                       enhancement_packages=package)
         running = {"NK_UI_TEST_GAME_RUNNING": "TEST00006"}
         # 960x540 at 150 %: the game ends with REPORT A PROBLEM focused, the offer above the
-        # view (test_next_ui_ace_offer_counts_only_once_seen); then up to Play mode, under the
-        # primary action, which steps Library default to Authentic, Enhanced and Ace.
+        # view (test_next_ui_ace_offer_counts_only_once_seen); then up to the primary action,
+        # right to Play mode, which steps Library default to Authentic, Enhanced and Ace.
         deep = ("WAIT_MS=300", "KEY_RETURN", "WAIT_MS=800") + ("KEY_TAB", "WAIT_MS=150") * 6 + (
             "GAME_EXIT=0", "WAIT_MS=600")
-        to_ace = ("KEY_UP", "WAIT_MS=150") * 4 + ("KEY_RETURN", "WAIT_MS=300") * 3
+        to_ace = ("KEY_UP", "WAIT_MS=150") * 4 + ("KEY_RIGHT", "WAIT_MS=150") + (
+            "KEY_RETURN", "WAIT_MS=300") * 3
         chose = self.next_ui_run(
             "ready", deep + to_ace, width=960, height=540,
             settings={"fps_cap": -1, "text_size": 150, **self.LIBRARY_ENHANCED},
@@ -13459,7 +13459,8 @@ class NativePlayerUiTests(unittest.TestCase):
         running = {"NK_UI_TEST_GAME_RUNNING": "TEST00006"}
         deep = ("WAIT_MS=300", "KEY_RETURN", "WAIT_MS=800") + ("KEY_TAB", "WAIT_MS=150") * 6 + (
             "GAME_EXIT=0", "WAIT_MS=600")
-        to_ace = ("KEY_UP", "WAIT_MS=150") * 4 + ("KEY_RETURN", "WAIT_MS=300") * 3
+        to_ace = ("KEY_UP", "WAIT_MS=150") * 4 + ("KEY_RIGHT", "WAIT_MS=150") + (
+            "KEY_RETURN", "WAIT_MS=300") * 3
         chose = self.next_ui_run(
             "ready", deep + to_ace, width=960, height=540,
             settings={"fps_cap": -1, "text_size": 150, **self.LIBRARY_ENHANCED,
@@ -13533,12 +13534,10 @@ class NativePlayerUiTests(unittest.TestCase):
         # No package of its own: Play mode stays in the ENHANCEMENTS card below PLAY, where the
         # Fonts card can push it under the prompt bar. With a package it sits beside PLAY
         # (#4263; test_next_ui_ace_offer_keeps_play_mode_visible_and_reachable).
-        # With 60 FPS off, PLAY starts enabled. At this text size Cheats (Experimental) puts BACK
-        # on a second line of the row (#5548), so Down passes it on the way to Play mode.
+        # With 60 FPS off, PLAY starts enabled and one Down reaches Play mode.
         ace = {"mode": "ace", "logic_60": "off"}
         settings = {"text_size": 125, "title_play": {"TEST00006": ace}}
-        down = ("WAIT_MS=300", "KEY_RETURN", "WAIT_MS=300", "KEY_DOWN", "WAIT_MS=300",
-                "KEY_DOWN", "WAIT_MS=300")
+        down = ("WAIT_MS=300", "KEY_RETURN", "WAIT_MS=300", "KEY_DOWN", "WAIT_MS=300")
         with tempfile.TemporaryDirectory(prefix=".title-focus-", dir=ROOT) as tmp:
             for activate in (False, True):
                 with self.subTest(activate=activate):
@@ -13547,8 +13546,8 @@ class NativePlayerUiTests(unittest.TestCase):
                     run = self.next_ui_run(
                         "ready", events, width=1280, height=720, screenshot_path=shot,
                         post_build_ready=True, wait_background=True, settings=settings)
-                    self.assertEqual(self.focus_trail(run)[-3:],
-                                     [self.TITLE_PRIMARY, self.TITLE_BACK, self.TITLE_PLAY_MODE])
+                    self.assertEqual(self.focus_trail(run)[-2:],
+                                     [self.TITLE_PRIMARY, self.TITLE_PLAY_MODE])
                     frames = run["frames"]
                     assert isinstance(frames, list)
                     self.assertEqual(frames[-1]["next_primary_label"], "PLAY")
@@ -13600,11 +13599,9 @@ class NativePlayerUiTests(unittest.TestCase):
         # held-release case, test_next_ui_play_mode_step_in_a_frame_with_a_later_move).
         # Every other key waits for a frame laid out after the one before (WAIT_LAID_OUT), not
         # a fixed time: on a busy PC a key could land before the title page was ready (#4995).
-        # The first Down reaches BACK, on the row's second line (#5548), the next Play mode.
         settings = {"text_size": 125,
                     "title_play": {"TEST00006": {"mode": "ace", "logic_60": "off"}}}
         events = ("WAIT_LAID_OUT=5000", "KEY_RETURN", "WAIT_LAID_OUT=5000", "KEY_DOWN",
-                  "WAIT_LAID_OUT=5000", "KEY_DOWN",
                   "WAIT_LAID_OUT=5000", "KEY_RETURN", "KEY_RIGHT", "WAIT_LAID_OUT=5000",
                   "KEY_RETURN", "WAIT_VIEW=ace_settings,10000", "WAIT_MS=150")
         run = self.next_ui_run(
@@ -13717,9 +13714,7 @@ class NativePlayerUiTests(unittest.TestCase):
         # own, so Play mode stays in the ENHANCEMENTS card (with one it sits beside PLAY).
         settings = {"text_size": 150,
                     "title_play": {"TEST00006": {"mode": "ace", "logic_60": "off"}}}
-        # BACK is on the row's second line (#5548), so the second Down reaches Play mode.
         events = ("WAIT_MS=300", "KEY_RETURN", "WAIT_MS=300", "KEY_DOWN", "WAIT_MS=300",
-                  "KEY_DOWN", "WAIT_MS=300",
                   "MOUSE_MOVE=700,616", "WAIT_MS=100", "KEY_RETURN", "MOUSE_DOWN", "MOUSE_UP",
                   "KEY_DOWN", "WAIT_MS=350", "KEY_RETURN", "WAIT_MS=350")
         run = self.next_ui_run(
@@ -14003,9 +13998,9 @@ class NativePlayerUiTests(unittest.TestCase):
         and its Settings > Enhanced page say so and why, instead of showing smooth motion on;
         with that logic off, both show the choice as it is."""
         # The "ready" fixture does not read the saved Ace's package at start, so PLAY is
-        # disabled and the title page opens on Saves; Down from there reaches BACK, on the row's
-        # second line (#5548), and the next one Enhanced options in the ENHANCEMENTS row.
-        lines, page = self.smooth_at_60_run({"mode": "ace"}, ("KEY_DOWN", "WAIT_MS=80") * 2)
+        # disabled and the title page opens on Saves; Down from there reaches Enhanced options,
+        # the control below it in the ENHANCEMENTS row.
+        lines, page = self.smooth_at_60_run({"mode": "ace"}, ("KEY_DOWN", "WAIT_MS=80"))
         self.assertIn("Ace for this game: 60 FPS game logic", lines[-1])
         self.assertIn("Smooth motion is off while it runs at 60 FPS", lines[-1])
         self.assertEqual(page["smooth"], "Off (this game runs at 60 FPS)")
