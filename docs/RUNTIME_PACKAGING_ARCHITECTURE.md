@@ -600,8 +600,8 @@ What the player does (it suggests a rebuild and never forces one):
   build follows PLAY when its turn comes. Schemas 1 (all rebuilds) and 2
   keep that behavior and are rewritten as schema 3. A queue that names a
   specific image uses schema 4. Its `image` key links the entry to the selected
-  library image after restart. If that image leaves the library, the entry
-  is skipped. A queue that holds a first build of one version of a game beside
+  library image after restart, and follows a disc that was moved and added
+  again. If that image leaves the library, the entry is skipped. A queue that holds a first build of one version of a game beside
   another version of it uses schema 5, where a `build` can name a `variant` too. A file
   with another format or an unknown member is left in place and not resumed;
   a file with a newer `schema_version` is not resumed and is never replaced or

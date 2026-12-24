@@ -12838,6 +12838,63 @@ static void test_queue_case_first_build_of_another_version(const char *root) {
     puts("[PLAYER_STATE_TEST] a first build of another version of a queued game is queued PASS");
 }
 
+/* A waiting game whose disc file was moved and added again left the queue at its turn. It is
+   built from the new file: unhashed, hashed (the library knows the moved image only once it
+   is checked), or removed from the library first. Another image of the disc ID is not taken. */
+typedef enum { MOVED_UNHASHED, MOVED_HASHED, MOVED_REMOVED, MOVED_OTHER_IMAGE } QueueMoveCase;
+
+static void test_queue_case_moved_disc(const char *root, QueueMoveCase scenario) {
+    static const char sha1[] = "0123456789012345678901234567890123456789";
+    static const char other_sha1[] = "9876543210987654321098765432109876543210";
+    PlayerApp *app = queue_case_begin(root, 1);
+    PlayerRebuildQueue *queue = &app->rebuild_queue;
+    GameRecord moved = app->games[0];
+    const GameRecord was = app->games[0];
+    if (scenario == MOVED_HASHED || scenario == MOVED_OTHER_IMAGE) {
+        snprintf(app->games[0].content_sha1, sizeof(app->games[0].content_sha1), "%s", sha1);
+        assert(nk_library_add_or_update(&app->library, &app->games[0]) == NK_OK);
+        assert(nk_library_save(&app->library, app->library.library_path) == NK_OK);
+        player_app_sync_library(app);
+    }
+    assert(player_app_build_queue_add(app, 0));
+    assert(nk_shared_path_join(moved.iso_path, sizeof(moved.iso_path), root, "moved.iso",
+                               nk_platform_path_separator(), NK_SHARED_PATH_JOIN_ALWAYS,
+                               NK_SHARED_PATH_REQUIRE_FIT));
+    assert(nk_rename_utf8(was.iso_path, moved.iso_path) == 0);
+    if (scenario == MOVED_REMOVED) assert(player_app_remove_game(app, 0));
+    assert(player_app_add_game(app, &moved));
+    if (scenario == MOVED_HASHED || scenario == MOVED_OTHER_IMAGE) {
+        assert(app->game_count == 2);
+        for (int frame = 0; frame < 2; ++frame) {
+            player_app_rebuild_queue_step(app);
+            assert(queue->active && queue->entries[0].state == PLAYER_REBUILD_PENDING);
+        }
+        PlayerDiscCheckItem item;
+        NkDiscVerification hashed = {0};
+        while (player_app_disc_check_take(app, &item, NULL)) {
+            hashed.result = strcmp(item.iso_path, moved.iso_path) == 0
+                ? NK_DISC_VERIFY_HASHED : NK_DISC_VERIFY_READ_FAILED;
+            snprintf(hashed.digest.sha1, sizeof(hashed.digest.sha1), "%s",
+                     scenario == MOVED_HASHED ? sha1 : other_sha1);
+            player_app_disc_check_finish(app, &hashed);
+        }
+        assert(app->game_count == (scenario == MOVED_HASHED ? 1 : 2));
+    }
+    player_app_rebuild_queue_step(app);
+    if (scenario == MOVED_OTHER_IMAGE) {
+        assert(!app->build_session.is_building && !queue->active);
+        assert(queue->entries[0].state == PLAYER_REBUILD_NO_DISC);
+    } else {
+        assert(queue_case_builds(app, 0));
+        assert(strcmp(app->build_session.iso_path, moved.iso_path) == 0);
+        queue_case_finish_build(app, true);
+        assert(!queue->active);
+    }
+    assert(nk_remove_utf8(moved.iso_path) == 0);
+    queue_case_end(app);
+    printf("[PLAYER_STATE_TEST] a queued game whose disc moved (case %d) PASS\n", (int)scenario);
+}
+
 /* Rebuild all took a game whose own rebuild was still checked, and built it again: the list
    of outdated games names it until the next scan has ended. */
 static void test_queue_case_not_built_twice(const char *root) {
@@ -12931,6 +12988,8 @@ static void test_queue_removed_during_check(const char *self) {
     test_queue_case_tools_try_again(root);
     test_queue_case_tools_question_in_setup(root);
     test_queue_case_first_build_of_another_version(root);
+    for (int scenario = MOVED_UNHASHED; scenario <= MOVED_OTHER_IMAGE; ++scenario)
+        test_queue_case_moved_disc(root, (QueueMoveCase)scenario);
     restore_environment_value("PATH", old_path, had_path);
     restore_environment_value("PYTHON", old_python, had_python);
     restore_environment_value("NAKAGAWA_TEST_PACKAGE_REBUILD_MODE", old_mode, had_mode);

@@ -1028,7 +1028,9 @@ static void player_library_restore(NkLibrary *lib, const NkLibrary *before) {
     lib->newer_schema_version = newer_schema_version;
 }
 
-static void player_rebuild_queue_disc_added(PlayerApp *app, const GameRecord *game);
+static uint64_t player_rebuild_image_key(const char *iso_path);
+static void player_rebuild_queue_disc_added(PlayerApp *app, const GameRecord *game,
+                                            uint64_t old_image);
 
 bool player_app_add_game(PlayerApp *app, const GameRecord *game) {
     if (!app || !game || game->disc_id[0] == '\0') return false;
@@ -1041,6 +1043,7 @@ bool player_app_add_game(PlayerApp *app, const GameRecord *game) {
     GameRecord merged = *game;
     const GameRecord *replaced = nk_library_find_replaced(&app->library, game);
     if (replaced) player_merge_readded_game(replaced, &merged);
+    const uint64_t old_image = replaced ? player_rebuild_image_key(replaced->iso_path) : 0u;
     game = &merged;
 
     /* Both the insert and the write report their result: a rejected insert
@@ -1078,7 +1081,7 @@ bool player_app_add_game(PlayerApp *app, const GameRecord *game) {
             player_app_content_import_matches(app, game->source_image_path)) {
             player_app_finish_content_import(app, true);
         }
-        player_rebuild_queue_disc_added(app, game);
+        player_rebuild_queue_disc_added(app, game, old_image);
         (void)player_app_disc_check_queue(app, game);
         for (int i = 0; i < app->library.count; i++) {
             const GameRecord *other = &app->library.entries[i];
@@ -1336,15 +1339,18 @@ static void player_disc_check_record(PlayerApp *app, const PlayerDiscCheckItem *
     /* The same image may have a record of another file (it moved, then was
        added again): that record now names this file, so it keeps what a
        re-added disc keeps. */
+    uint64_t old_image = 0u;
     const GameRecord *same = nk_library_find_by_key(&app->library, updated.disc_id,
                                                     updated.content_sha1);
     if (same && strcmp(same->iso_path, updated.iso_path) != 0) {
         (void)player_merge_readded_game(same, &updated);
+        old_image = player_rebuild_image_key(same->iso_path);
     }
     NkResult res = nk_library_add_or_update(&app->library, &updated);
     /* Under the library lock, from what the file holds now (#1768). */
     if (res == NK_OK) res = nk_library_commit_entry(&app->library, &updated, NULL);
     player_app_sync_library(app);
+    if (old_image) player_rebuild_queue_disc_added(app, &updated, old_image);
     if (res != NK_OK) {
         player_dev_log_add(app, "disc check", "%s: the result could not be saved to the library",
                            item->disc_id);
@@ -20529,17 +20535,34 @@ static void player_rebuild_queue_drop(PlayerRebuildQueue *queue, int index) {
     queue->count--;
 }
 
-/* The disc of `game` was added to the library. A game the queue skipped for its missing disc
+/* The disc of `game` was added to the library. old_image is the key of the file its record
+   named before, 0 for a new record. The entries of a disc that moved follow it (#5910): the
+   library says that it is the same image, or this is the only game with a disc ID whose
+   queued image had left the library. Another image of that disc ID is never taken. A game the queue skipped for its missing disc
    waits again, behind the rest, while the queue runs; a finished queue forgets the skip, so
    the card no longer asks for the disc (#5910). */
-static void player_rebuild_queue_disc_added(PlayerApp *app, const GameRecord *game) {
+static void player_rebuild_queue_disc_added(PlayerApp *app, const GameRecord *game,
+                                            uint64_t old_image) {
     PlayerRebuildQueue *queue = &app->rebuild_queue;
     int added = player_app_find_added_game(app, game);
-    if (added < 0 || !nk_platform_file_exists(game->iso_path)) return;
+    if (added < 0) return;
+    const uint64_t image = player_rebuild_image_key(game->iso_path);
+    const bool only = player_app_count_games_with_disc_id(app, game->disc_id) == 1;
     bool changed = false;
+    for (int i = 0; i < queue->count; i++) {
+        PlayerRebuildEntry *entry = &queue->entries[i];
+        if (!entry->image || entry->image == image || strcmp(entry->disc_id, game->disc_id) != 0)
+            continue;
+        if (old_image ? entry->image == old_image
+                      : only && player_rebuild_entry_game(app, entry) < 0) {
+            entry->image = image;
+            changed = true;
+        }
+    }
+    const bool here = nk_platform_file_exists(game->iso_path);
     for (int i = 0, left = queue->count; left > 0; left--) {
         PlayerRebuildEntry entry = queue->entries[i];
-        if (entry.state != PLAYER_REBUILD_NO_DISC ||
+        if (!here || entry.state != PLAYER_REBUILD_NO_DISC ||
             player_rebuild_entry_game(app, &entry) != added) {
             i++;
             continue;
@@ -20969,13 +20992,25 @@ static bool player_view_sets_up_disc(PlayerView view) {
            view == VIEW_EXPERIMENTAL_TITLE || view == VIEW_UNSUPPORTED_TITLE;
 }
 
+/* The image of `game` is gone, and a file with its disc ID that was just added is still to be
+   checked: it may be that image, moved. The library knows once the check has ended, so the
+   entry waits instead of being skipped (#5910). */
+static bool player_rebuild_disc_may_have_moved(const PlayerApp *app, const GameRecord *game) {
+    for (int i = 0; i < app->disc_check.count; i++) {
+        const PlayerDiscCheckItem *item = &app->disc_check.queue[i];
+        if (strcmp(item->disc_id, game->disc_id) == 0 &&
+            strcmp(item->iso_path, game->iso_path) != 0) return true;
+    }
+    return false;
+}
+
 /* The game an entry builds is being played: its package is in use, so it waits until the
    game ends, and the queue goes on with the ones behind it (#5910). */
 static bool player_rebuild_entry_played(const PlayerApp *app, const PlayerRebuildEntry *entry) {
     return app->is_game_running && strcmp(app->launch_session.disc_id, entry->disc_id) == 0;
 }
 
-/* The entry at `index` starts before the ones that wait for a game being played: it moves in
+/* The entry at `index` starts before the ones that wait (a game being played, say): it moves in
    front of them, so the one that builds stays the first of those that are not finished. */
 static PlayerRebuildEntry *player_rebuild_queue_to_front(PlayerRebuildQueue *queue, int index) {
     PlayerRebuildEntry entry = queue->entries[index];
@@ -21102,7 +21137,7 @@ void player_app_rebuild_queue_step(PlayerApp *app) {
             changed = true;
         }
     }
-    bool waits = false;     /* a game being played is left */
+    bool waits = false;     /* a game being played, or a disc being checked, is left */
     for (int i = 0; i < queue->count; i++) {
         PlayerRebuildEntry *entry = &queue->entries[i];
         if (entry->state != PLAYER_REBUILD_PENDING) continue;
@@ -21113,8 +21148,13 @@ void player_app_rebuild_queue_step(PlayerApp *app) {
         int index = player_rebuild_entry_game(app, entry);
         if (index < 0) continue;                  /* dropped above */
         const GameRecord *game = &app->games[index];
+        const bool disc_gone = !game->iso_path[0] || !nk_platform_file_exists(game->iso_path);
+        if (disc_gone && player_rebuild_disc_may_have_moved(app, game)) {
+            waits = true;
+            continue;
+        }
         changed = true;     /* unless it starts below, which returns */
-        if (!game->iso_path[0] || !nk_platform_file_exists(game->iso_path)) {
+        if (disc_gone) {
             entry->state = PLAYER_REBUILD_NO_DISC;
             player_dev_log_add(app, "rebuild", "%s: its disc image is missing; skipped",
                                entry->disc_id);
@@ -21185,7 +21225,7 @@ void player_app_rebuild_queue_step(PlayerApp *app) {
         }
         return;
     }
-    /* Only a game being played is left: nothing to save on every frame until it ends. */
+    /* Only such games are left: nothing to save on every frame until that ends. */
     if (waits && !changed) return;
     player_rebuild_queue_settle(app);
 }
