@@ -641,6 +641,69 @@ static void test_two_clients_loopback(void) {
     srv_destroy(&srv);
 }
 
+/* Nakagawa's mark (#5842), with a server that keeps the names it is sent: A plays with the mark,
+ * B is a program that knows nothing of it, C is another Nakagawa. */
+static void test_name_mark(void) {
+    TestServer srv;
+    srv_init(&srv);
+    const NkAdhocRelayConfig cfg = {"127.0.0.1", srv.lobby_port, srv.data_port, NK_RELAY_PORT_OFFSET};
+    static const uint8_t mac_a[6] = {0x02, 0xaa, 0xbb, 0xcc, 0xdd, 0x01};
+    static const uint8_t mac_b[6] = {0x02, 0xaa, 0xbb, 0xcc, 0xdd, 0x02};
+    static const uint8_t grp[8] = {'M', 'A', 'R', 'K', 0, 0, 0, 0};
+    static const struct {
+        bool other_marks;
+        const char *a, *a_sent;     /* the name A logs in with, and what the server gets */
+        const char *b, *b_sent;
+        const char *b_sees;         /* the name the other player's game gets for A */
+    } k[] = {
+        {false, "HunterA", "HunterA  ", "HunterB", "HunterB", "HunterA  "},
+        {true, "HunterA", "HunterA  ", "HunterC", "HunterC  ", "HunterA"},
+        {true, "A  ", "A    ", "C ", "C   ", "A  "},
+        {true, "a-name-of-thirty-one-characters", "a-name-of-thirty-one-characters", "C", "C  ",
+         "a-name-of-thirty-one-characters"},
+    };
+    for (size_t i = 0u; i < sizeof k / sizeof k[0]; i++) {
+        NkAdhocRelayClient *ca = nk_relay_client_create(&cfg);
+        NkAdhocRelayClient *cb = nk_relay_client_create(&cfg);
+        CHECK(ca != NULL && cb != NULL, "both relay clients created");
+        nk_relay_client_set_name_mark(ca, true);
+        if (k[i].other_marks) nk_relay_client_set_name_mark(cb, true); /* a new client has it off */
+        NkAdhocTransport *ta = nk_relay_client_transport(ca);
+        NkAdhocTransport *tb = nk_relay_client_transport(cb);
+        NkLobbyEvent ev[8];
+        CHECK(ta->ops->login(ta, mac_a, k[i].a, "ULUS10391") == NK_NET_OK &&
+                  tb->ops->login(tb, mac_b, k[i].b, "ULUS10391") == NK_NET_OK,
+              "case %u: both log in", (unsigned)i);
+        CHECK(ta->ops->connect(ta, grp) == NK_NET_OK, "case %u: A creates the group", (unsigned)i);
+        size_t n = 0u;
+        for (int step = 0; step < 50 && n < 1u; step++) n += pump_take(&srv, ta, tb, ta, ev, 8);
+        CHECK(tb->ops->connect(tb, grp) == NK_NET_OK, "case %u: B joins", (unsigned)i);
+        n = 0u;
+        for (int step = 0; step < 50 && n < 1u; step++) n += pump_take(&srv, ta, tb, ta, ev, 8);
+        CHECK(n == 1u && ev[0].kind == NK_LOBBY_CONNECT && strcmp(ev[0].nickname, k[i].b) == 0,
+              "case %u: A's game gets the other player's plain name", (unsigned)i);
+        n = 0u;
+        for (int step = 0; step < 50 && n < 1u; step++) n += pump_take(&srv, ta, tb, tb, ev, 8);
+        CHECK(n >= 1u && ev[0].kind == NK_LOBBY_CONNECT && strcmp(ev[0].nickname, k[i].b_sees) == 0,
+              "case %u: the other game gets \"%s\"", (unsigned)i, k[i].b_sees);
+        unsigned seen = 0u;
+        for (size_t j = 0u; j < sizeof srv.peers / sizeof srv.peers[0]; j++) {
+            if (!srv.peers[j].logged_in) continue;
+            const char *want = memcmp(srv.peers[j].mac, mac_a, 6) == 0 ? k[i].a_sent : k[i].b_sent;
+            char field[128] = {0};
+            memcpy(field, want, strlen(want));
+            CHECK(memcmp(srv.peers[j].nick, field, sizeof field) == 0,
+                  "case %u: the server gets \"%s\" and zeros after it", (unsigned)i, want);
+            seen++;
+        }
+        CHECK(seen == 2u, "case %u: the server holds both names", (unsigned)i);
+        nk_relay_client_destroy(ca);
+        nk_relay_client_destroy(cb);
+        for (int step = 0; step < 15; step++) srv_pump(&srv);
+    }
+    srv_destroy(&srv);
+}
+
 static void test_bad_server_frames_fail_closed(void) {
     NkAdhocRelayConfig bad = {"", 0, 0, NK_RELAY_PORT_OFFSET};
     CHECK(nk_relay_client_create(&bad) == NULL, "empty host rejected");
@@ -1357,6 +1420,7 @@ int main(void) {
     }
 #endif
     test_two_clients_loopback();
+    test_name_mark();
     test_bad_server_frames_fail_closed();
     test_shutdown_ends_every_connection();
     test_ptp_accept_waits_for_free_slot();

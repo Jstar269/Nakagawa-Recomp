@@ -37,6 +37,11 @@ const char *nk_relay_client_last_error(const NkAdhocRelayClient *client);
 void nk_relay_client_shutdown(NkAdhocRelayClient *client, const char *reason);
 bool nk_relay_client_is_shut_down(const NkAdhocRelayClient *client);
 
+/* Online play only (#5842): with the mark on, later logins send the nickname with Nakagawa's mark
+ * (nk_adhoc_relay.h), and the mark is taken off the names of the players the server reports. Off,
+ * as a new client is, both pass as they are. */
+void nk_relay_client_set_name_mark(NkAdhocRelayClient *client, bool on);
+
 typedef bool (*NkRelayTestResolveFn)(const char *host, uint8_t out_ipv4[4], void *ctx);
 void nk_relay_client_set_resolve_hook_for_test(NkRelayTestResolveFn fn, void *ctx);
 /* Resolver jobs not yet freed, across all clients: a destroyed client's pending lookup runs on
