@@ -339,6 +339,9 @@ struct PlayerUiNk {
     /* Remove from library (#1304): the title the dialog is for, what it lists,
        and the saves box, which every dialog opens unticked. */
     PlayerRemovalPlan remove_plan;
+    struct PlayerUiRemoveSizes *remove_sizes; /* the worker that adds the plan's sizes (#5531) */
+    bool remove_sized;                        /* the plan has its sizes */
+    char remove_progress[96];
     PlayerUiRemoveItem remove_items[PLAYER_UI_REMOVE_ITEM_CAP];
     size_t remove_item_count;
     bool remove_delete_saves;
@@ -830,6 +833,8 @@ PlayerUiNk *player_ui_nk_create(SDL_Renderer *renderer, SDL_Window *window, Play
     return player;
 }
 
+static void player_ui_remove_sizes_end(PlayerUiNk *player);
+
 void player_ui_nk_destroy(PlayerUiNk *player) {
     if (player == NULL) return;
     if (player->inbox_check.job) {
@@ -839,6 +844,7 @@ void player_ui_nk_destroy(PlayerUiNk *player) {
         SDL_WaitThread(player->inbox_check.job->thread, NULL);
         free(player->inbox_check.job);
     }
+    player_ui_remove_sizes_end(player);
     player_ui_sign_in_wipe(&player->ra_form);
     /* The editor's buffer may still hold a password typed into it. */
     {
@@ -3099,14 +3105,50 @@ size_t player_ui_nk_test_dump(const PlayerUiNk *player, char *out, size_t cap) {
 }
 #endif
 
-/* Opens the Remove from library dialog for a title, listing what Nakagawa
-   built for it as it is on disk now. */
-static bool player_ui_open_remove(PlayerUiNk *player, const PlayerApp *app, int index) {
+/* The sizes of the Remove from library dialog, added up on a worker of its own (#5531). */
+typedef struct PlayerUiRemoveSizes {
+    SDL_Thread *thread;
+    SDL_AtomicInt done;
+    SDL_AtomicInt cancel;
+    PlayerApp *app;   /* a copy for the worker */
+    int index;
+    PlayerRemovalPlan plan;
+} PlayerUiRemoveSizes;
+
+static bool player_ui_remove_sizes_stopped(void *ctx) {
+    return SDL_GetAtomicInt(&((PlayerUiRemoveSizes *)ctx)->cancel) != 0;
+}
+
+static int SDLCALL player_ui_remove_sizes_worker(void *userdata) {
+    PlayerUiRemoveSizes *job = (PlayerUiRemoveSizes *)userdata;
+#ifdef NK_PLAYER_UI_REGRESSION_TEST
+    const char *hold = getenv("NK_UI_TEST_REMOVE_MEASURE_HOLD_MS");
+    const uint64_t held_until = SDL_GetTicks() + (hold ? strtoul(hold, NULL, 10) : 0u);
+    while (SDL_GetTicks() < held_until && !SDL_GetAtomicInt(&job->cancel)) SDL_Delay(1u);
+#endif
+    (void)player_app_measure_game_removal(job->app, job->index, &job->plan,
+                                          player_ui_remove_sizes_stopped, job);
+    SDL_SetAtomicInt(&job->done, 1);
+    return 0;
+}
+
+/* Ends the worker. Bounded: it asks at every file. */
+static void player_ui_remove_sizes_end(PlayerUiNk *player) {
+    PlayerUiRemoveSizes *job = player->remove_sizes;
+    if (job == NULL) return;
+    SDL_SetAtomicInt(&job->cancel, 1);
+    SDL_WaitThread(job->thread, NULL);
+    free(job->app);
+    free(job);
+    player->remove_sizes = NULL;
+}
+
+/* The plan's kinds as the dialog's rows. */
+static void player_ui_remove_rows(PlayerUiNk *player) {
     static const char *const labels[PLAYER_REMOVAL_KIND_COUNT] = {
         NK_UI_STR(ADAPTER_REMOVE_BUILT_PACKAGE), NK_UI_STR(ADAPTER_REMOVE_BUILD_CACHE),
         NK_UI_STR(ADAPTER_REMOVE_COPIED_DISC_FILES)
     };
-    if (!player_app_plan_game_removal(app, index, &player->remove_plan)) return false;
     player->remove_item_count = 0u;
     for (int kind = 0; kind < PLAYER_REMOVAL_KIND_COUNT; ++kind) {
         if (!player->remove_plan.kind_present[kind] ||
@@ -3118,6 +3160,44 @@ static bool player_ui_open_remove(PlayerUiNk *player, const PlayerApp *app, int 
             player->remove_plan.kind_bytes[kind];
         ++player->remove_item_count;
     }
+}
+
+/* Takes the sizes once the worker has them. */
+static void player_ui_remove_sizes_poll(PlayerUiNk *player) {
+    PlayerUiRemoveSizes *job = player->remove_sizes;
+    if (job == NULL || !SDL_GetAtomicInt(&job->done)) return;
+    player->remove_plan = job->plan;
+    player->remove_sized = true;
+    player_ui_remove_rows(player);
+    player_ui_remove_sizes_end(player);
+}
+
+/* Opens the Remove from library dialog for a title, listing what Nakagawa
+   built for it as it is on disk now. A worker adds the sizes. */
+static bool player_ui_open_remove(PlayerUiNk *player, const PlayerApp *app, int index) {
+    PlayerUiRemoveSizes *job;
+    player_ui_remove_sizes_end(player);
+    if (!player_app_list_game_removal(app, index, &player->remove_plan)) return false;
+    player->remove_sized = false;
+    job = (PlayerUiRemoveSizes *)calloc(1u, sizeof(*job));
+    if (job != NULL) {
+        job->app = player_app_worker_copy(app);
+        job->index = index;
+        job->plan = player->remove_plan;
+        if (job->app != NULL) {
+            job->thread = SDL_CreateThread(player_ui_remove_sizes_worker, "nakagawa-sizes", job);
+        }
+    }
+    if (job != NULL && job->thread != NULL) {
+        player->remove_sizes = job;
+    } else {
+        /* Without a worker they are added up here, as the launcher always did. */
+        if (job != NULL) free(job->app);
+        free(job);
+        (void)player_app_measure_game_removal(app, index, &player->remove_plan, NULL, NULL);
+        player->remove_sized = true;
+    }
+    player_ui_remove_rows(player);
     player->remove_delete_saves = false;
     player->remove_delete_disc_copy = false;
     player->remove_focus_pending = true;
@@ -5857,6 +5937,7 @@ bool player_ui_nk_render(PlayerUiNk *player, PlayerApp *app,
         }
         route = nk_ui_router_current(player->router);
     }
+    if (route != PLAYER_UI_ROUTE_REMOVE) player_ui_remove_sizes_end(player);
     if (route != PLAYER_UI_ROUTE_TITLE || player_ui_nk_flow_view(app->active_view)) {
         player->ace_offer_disc[0] = '\0';
         player->ace_build.disc_id[0] = '\0';
@@ -6719,8 +6800,29 @@ bool player_ui_nk_render(PlayerUiNk *player, PlayerApp *app,
             player->add_build_pushed = false;
             action.kind = PLAYER_UI_ACTION_NONE;
         }
+    } else if (route == PLAYER_UI_ROUTE_REMOVE && player_app_removal_running(app)) {
+        PlayerUiRemoveModel model;
+        memset(&model, 0, sizeof(model));
+        model.title = app->removal.title;
+        model.removing = true;
+        model.progress = player->remove_progress;
+        if (app->removal.phase == PLAYER_REMOVAL_CHECKING_DISC) {
+            (void)snprintf(player->remove_progress, sizeof(player->remove_progress),
+                           NK_UI_STR(REMOVE_RUNNING_DISC_FORMAT), app->removal.percent);
+        } else if (app->removal.phase == PLAYER_REMOVAL_DELETING) {
+            (void)snprintf(player->remove_progress, sizeof(player->remove_progress),
+                           NK_UI_STR(REMOVE_RUNNING_FILES_FORMAT),
+                           (unsigned long)app->removal.files);
+        } else {
+            (void)snprintf(player->remove_progress, sizeof(player->remove_progress), "%s",
+                           NK_UI_STR(REMOVE_RUNNING_START));
+        }
+        model.logical_width = scale.logical_w;
+        model.logical_height = scale.logical_h;
+        action = player_ui_screen_remove(player->ui, &model);
     } else if (route == PLAYER_UI_ROUTE_REMOVE) {
         int index = player_app_resolve_game(app, &player->title_game);
+        player_ui_remove_sizes_poll(player);
         /* The dialog closes if its title left the library or can no longer
            be removed (a build or a launch started under it). */
         if (index < 0 ||
@@ -6739,6 +6841,7 @@ bool player_ui_nk_render(PlayerUiNk *player, PlayerApp *app,
             model.title_index = (size_t)index;
             model.items = player->remove_items;
             model.item_count = player->remove_item_count;
+            model.measuring = !player->remove_sized;
             model.has_saves = player->remove_plan.has_saves;
             model.saves_bytes = player->remove_plan.saves_bytes;
             model.delete_saves = player->remove_delete_saves;
@@ -6765,13 +6868,11 @@ bool player_ui_nk_render(PlayerUiNk *player, PlayerApp *app,
                 player->remove_delete_disc_copy = !player->remove_delete_disc_copy;
                 action.kind = PLAYER_UI_ACTION_NONE;
             } else if (action.kind == PLAYER_UI_ACTION_REMOVE_CONFIRM) {
-                /* The removal runs after this frame; the library then
-                   focuses the tile that takes this one's place. */
+                /* The removal starts after this frame, and this card shows it until
+                   player_ui_nk_removal_ended; the library then focuses the tile that takes
+                   this one's place. The size worker holds none of the files it deletes. */
                 if (out_action != NULL) *out_action = action;
-                while (nk_ui_router_depth(player->router) > 1u) {
-                    (void)nk_ui_router_pop(player->router);
-                }
-                player->library_focus_pending = true;
+                player_ui_remove_sizes_end(player);
                 player->library_focus_index = (size_t)index;
                 action.kind = PLAYER_UI_ACTION_NONE;
             }
@@ -7295,6 +7396,12 @@ bool player_ui_nk_render(PlayerUiNk *player, PlayerApp *app,
     player->presented_count++;
     player_ui_nk_note_offer_seen(player, app);
     return true;
+}
+
+void player_ui_nk_removal_ended(PlayerUiNk *player) {
+    if (player == NULL) return;
+    while (nk_ui_router_depth(player->router) > 1u) (void)nk_ui_router_pop(player->router);
+    player->library_focus_pending = true;
 }
 
 void player_ui_nk_set_window_seen(PlayerUiNk *player, bool seen) {

@@ -17175,8 +17175,8 @@ static void test_remove_from_library(void) {
     (void)player_ui_screen_remove(ui, &remove);
     (void)end_frame(ui);
     (void)dump_frame(ui, dump, sizeof(dump));
-    CHECK(strstr(dump, "This can remove the copied disc and decrypted files,") != NULL &&
-              strstr(dump, "including files you added.") != NULL,
+    CHECK(dump_says(dump, "This can remove the copied disc and decrypted files, "
+                         "including files you added."),
           "a ticked disc copy box warns about manually added files too");
     CHECK(dump_says(dump, disc_warning),
           "the disc-image backup warning still shows with the disc copy box ticked");

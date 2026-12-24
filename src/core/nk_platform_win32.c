@@ -277,8 +277,18 @@ NkEntryKind nk_platform_inspect_target(const char *path, uint64_t *size) {
     return NK_ENTRY_FILE;
 }
 
+typedef struct {
+    NkRemoveStepFn step;
+    void *ctx;
+} RemoveSteps;
+
+/* The deletion's own result, then whether the caller wants to go on. */
+static bool remove_stepped(BOOL deleted, const RemoveSteps *steps) {
+    return deleted && (!steps->step || steps->step(steps->ctx));
+}
+
 static bool tree_remove_at(TreePath *tree, void *ctx) {
-    (void)ctx;
+    const RemoveSteps *steps = (const RemoveSteps *)ctx;
     DWORD attributes = GetFileAttributesW(tree->path);
     if (attributes == INVALID_FILE_ATTRIBUTES) {
         DWORD error = GetLastError();
@@ -289,10 +299,12 @@ static bool tree_remove_at(TreePath *tree, void *ctx) {
     }
     /* A junction or directory symlink goes as itself; its target stays. */
     if (attributes & FILE_ATTRIBUTE_REPARSE_POINT) {
-        return (attributes & FILE_ATTRIBUTE_DIRECTORY) ? RemoveDirectoryW(tree->path) != 0
-                                                       : DeleteFileW(tree->path) != 0;
+        return remove_stepped((attributes & FILE_ATTRIBUTE_DIRECTORY)
+                                  ? RemoveDirectoryW(tree->path) : DeleteFileW(tree->path),
+                              steps);
     }
-    if (!(attributes & FILE_ATTRIBUTE_DIRECTORY)) return DeleteFileW(tree->path) != 0;
+    if (!(attributes & FILE_ATTRIBUTE_DIRECTORY))
+        return remove_stepped(DeleteFileW(tree->path), steps);
     /* Subfolders first, then the files beside them: a removal that stops in a
        subfolder keeps this folder's own files, such as the package cache's
        ownership marker, so what is left is still recognised. */
@@ -310,13 +322,13 @@ static bool tree_remove_at(TreePath *tree, void *ctx) {
                 ok = false;
                 break;
             }
-            ok = tree_remove_at(tree, NULL);
+            ok = tree_remove_at(tree, ctx);
             tree_path_pop(tree, saved);
         } while (ok && FindNextFileW(find, &data));
         FindClose(find);
         if (!ok) return false;
     }
-    return RemoveDirectoryW(tree->path) != 0;
+    return remove_stepped(RemoveDirectoryW(tree->path), steps);
 }
 
 /* Runs fn on path, or with skip_child set on each top-level child but that one. */
@@ -369,12 +381,18 @@ static bool tree_walk_top(const char *path, const char *skip_child,
     return ok;
 }
 
-bool nk_platform_remove_tree(const char *path, const char *skip_child) {
+bool nk_platform_remove_tree_steps(const char *path, const char *skip_child,
+                                   NkRemoveStepFn step, void *ctx) {
+    RemoveSteps steps = {step, ctx};
     bool kept = false;
-    if (!tree_walk_top(path, skip_child, tree_remove_at, NULL, &kept)) return false;
+    if (!tree_walk_top(path, skip_child, tree_remove_at, &steps, &kept)) return false;
     if (!skip_child || kept) return true;
     /* Nothing was kept: the emptied directory goes too. */
-    return tree_walk_top(path, NULL, tree_remove_at, NULL, NULL);
+    return tree_walk_top(path, NULL, tree_remove_at, &steps, NULL);
+}
+
+bool nk_platform_remove_tree(const char *path, const char *skip_child) {
+    return nk_platform_remove_tree_steps(path, skip_child, NULL, NULL);
 }
 
 bool nk_platform_remove_empty_dir(const char *path) {
@@ -631,6 +649,7 @@ typedef struct {
 } TreeTallyWalk;
 
 static bool tree_tally_add(NkTreeTally *tally, const NkTreeName *name) {
+    if (tally->stop && tally->stop(tally->stop_ctx)) return false;
     if (tally->count == tally->capacity) {
         size_t capacity = tally->capacity ? tally->capacity * 2u : 256u;
         NkTreeName *grown = (NkTreeName *)realloc(tally->names, capacity * sizeof(*grown));

@@ -151,14 +151,35 @@ void player_stage_import_test_fail_sync(unsigned nth);
 #endif
 
 /* Only direct, app-owned imports qualify. External originals and nested paths
- * are outside the removal scope. */
+ * are outside the removal scope. Asks the write record, the file's identity and its size, and
+ * reads none of the file, so a copy written over in place at the same size still qualifies:
+ * enough to name the copy, never enough to delete it (#5531). */
 bool player_stage_path_is_imported_disc(const char *path);
+/* What a checked import was when its bytes were read. */
+typedef struct {
+    uint64_t change, volume, file_id;
+} PlayerStageImportProof;
+/* The check's progress in bytes; false stops it. */
+typedef bool (*PlayerStageImportStepFn)(void *ctx, uint64_t done, uint64_t total);
+/* The full check before a deletion: every byte against the write record. It reads the whole
+ * file, up to 2 GB, so it runs on a worker. False when the file is not the copy Nakagawa
+ * wrote, cannot be read, or the step stopped it. */
+bool player_stage_check_imported_disc(const char *path, PlayerStageImportStepFn step, void *step_ctx,
+                                      PlayerStageImportProof *proof);
+/* Deletes the checked copy and its record, when the file is still the one that was checked. */
+bool player_stage_remove_checked_import(const char *path, const PlayerStageImportProof *proof);
+/* Both, one after the other. */
 bool player_stage_remove_imported_disc(const char *path);
+#ifdef NK_PLAYER_STATE_TEST_SEAMS
+/* Every byte the full check has read in this process. */
+uint64_t player_stage_test_hashed_bytes(void);
+#endif
 bool player_stage_same_import_path(const char *left, const char *right);
 
 typedef struct PlayerStageImportLease PlayerStageImportLease;
 /* The copy owns its receipt and file until the library commits. The lease
- * excludes recovery by another launcher until it is released. */
+ * excludes recovery by another launcher until it is released. Finishing one that was not
+ * committed checks the whole copy before it deletes it, so that runs on a worker (#5531). */
 bool player_stage_finish_import(PlayerStageImportLease *lease, bool committed);
 bool player_stage_recover_imports(const char *library_path);
 #ifdef NK_PLAYER_STATE_TEST_SEAMS

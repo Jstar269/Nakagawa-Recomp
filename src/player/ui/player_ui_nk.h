@@ -1884,6 +1884,11 @@ typedef struct {
     bool has_disc_copy;
     uint64_t disc_copy_bytes;
     bool delete_disc_copy;      /* that box; off until the user ticks it */
+    /* A worker still adds up the sizes: "Measuring" stands in for each (#5531). */
+    bool measuring;
+    /* The removal runs: the card says so, with what it does now, and nothing on it works. */
+    bool removing;
+    const char *progress;
     /* Another image in the library has this disc ID and uses its folders and
        saves: only the record goes, and the dialog says so. */
     bool files_shared;
@@ -2375,6 +2380,9 @@ void player_ui_nk_request_present(PlayerUiNk *player);
 /* Whether the player can see the window the next frames are drawn in (not minimised, hidden
    or covered), for what counts as seen (player_ui_title_offer_seen). Seen until set. */
 void player_ui_nk_set_window_seen(PlayerUiNk *player, bool seen);
+/* A confirmed Remove from library is over, done or refused (#5531): its card and the title page
+   close, and the library focuses the tile at the game's place. */
+void player_ui_nk_removal_ended(PlayerUiNk *player);
 /* Whether the last frame player_ui_nk_render finished was presented; false when it showed
    the same as the frame already in the window and was not drawn again. */
 bool player_ui_nk_last_presented(const PlayerUiNk *player);

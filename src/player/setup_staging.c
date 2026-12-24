@@ -1903,27 +1903,76 @@ typedef enum {
     STAGE_IMPORT_UNREADABLE_FILE
 } StageImportMatch;
 
-static StageImportMatch stage_import_match_record(const char *path, const StageImportRecord *record) {
+/* What tells the recorded file from another without reading it: the file's identity on its
+ * volume and its size. A match is not proof (the file may have been written over in place):
+ * only stage_import_match_record allows a deletion. proof, when given, takes what the file is
+ * now. */
+static StageImportMatch stage_import_match_identity(const char *path, const StageImportRecord *record,
+                                                    PlayerStageImportProof *proof) {
     if (nk_platform_path_missing(path)) return STAGE_IMPORT_OTHER_FILE;
-    uint64_t change, volume, id;
-    nk_platform_file_change_identity(path, &change, &volume, &id);
-    if (id == 0) return STAGE_IMPORT_UNREADABLE_FILE;
+    PlayerStageImportProof now;
+    nk_platform_file_change_identity(path, &now.change, &now.volume, &now.file_id);
+    if (now.file_id == 0) return STAGE_IMPORT_UNREADABLE_FILE;
     /* A no-replace collision can leave the record beside someone else's file,
      * even when that file happens to have the same bytes. */
-    if (volume != record->volume || id != record->file_id) return STAGE_IMPORT_OTHER_FILE;
+    if (now.volume != record->volume || now.file_id != record->file_id) return STAGE_IMPORT_OTHER_FILE;
+    int64_t size = nk_platform_get_file_size(path);
+    if (size >= 0 && (uint64_t)size != record->bytes) return STAGE_IMPORT_OTHER_FILE;
     FILE *regular = nk_platform_open_regular_file(path);
     if (!regular) return STAGE_IMPORT_UNREADABLE_FILE;
     fclose(regular);
+    if (proof) *proof = now;
+    return STAGE_IMPORT_MATCHED_FILE;
+}
+
+#ifdef NK_PLAYER_STATE_TEST_SEAMS
+static uint64_t s_stage_import_hashed;
+uint64_t player_stage_test_hashed_bytes(void) { return s_stage_import_hashed; }
+#endif
+
+typedef struct {
+    PlayerStageImportStepFn step;
+    void *ctx;
+    bool stopped;
+#ifdef NK_PLAYER_STATE_TEST_SEAMS
+    uint64_t counted;
+#endif
+} StageImportHash;
+
+static void stage_import_hashed(uint64_t done, uint64_t total, void *ctx) {
+    StageImportHash *hash = (StageImportHash *)ctx;
+#ifdef NK_PLAYER_STATE_TEST_SEAMS
+    s_stage_import_hashed += done - hash->counted;
+    hash->counted = done;
+#endif
+    if (hash->step && !hash->step(hash->ctx, done, total)) hash->stopped = true;
+}
+
+static bool stage_import_hash_stopped(void *ctx) {
+    return ((const StageImportHash *)ctx)->stopped;
+}
+
+/* The full check: the recorded file by its identity, then by every byte. Reads the whole
+ * file, up to 2 GB, so never on the thread that draws (#5531). */
+static StageImportMatch stage_import_match_record(const char *path, const StageImportRecord *record,
+                                                  PlayerStageImportStepFn step, void *step_ctx,
+                                                  PlayerStageImportProof *proof) {
+    PlayerStageImportProof before, after;
+    StageImportMatch match = stage_import_match_identity(path, record, &before);
+    if (match != STAGE_IMPORT_MATCHED_FILE) return match;
     uint64_t bytes;
     char sha[65];
-    if (!nk_disc_file_identity(path, NULL, sha, &bytes, NULL)) return STAGE_IMPORT_UNREADABLE_FILE;
-    uint64_t after_change, after_volume, after_id;
-    nk_platform_file_change_identity(path, &after_change, &after_volume, &after_id);
-    if (after_id != id || after_volume != volume || after_change != change) {
+    StageImportHash hash = { .step = step, .ctx = step_ctx };
+    NkDiscExpandCallbacks callbacks = { stage_import_hashed, stage_import_hash_stopped, &hash };
+    if (!nk_disc_file_identity(path, &callbacks, sha, &bytes, NULL)) return STAGE_IMPORT_UNREADABLE_FILE;
+    nk_platform_file_change_identity(path, &after.change, &after.volume, &after.file_id);
+    if (after.file_id != before.file_id || after.volume != before.volume ||
+        after.change != before.change) {
         return STAGE_IMPORT_UNREADABLE_FILE;
     }
-    return bytes == record->bytes && strcmp(sha, record->sha) == 0
-        ? STAGE_IMPORT_MATCHED_FILE : STAGE_IMPORT_OTHER_FILE;
+    if (bytes != record->bytes || strcmp(sha, record->sha) != 0) return STAGE_IMPORT_OTHER_FILE;
+    if (proof) *proof = before;
+    return STAGE_IMPORT_MATCHED_FILE;
 }
 
 bool player_stage_same_import_path(const char *left, const char *right) {
@@ -1961,7 +2010,7 @@ static bool stage_import_resolve(const char *dir, const char *path, const char *
                 nk_remove_utf8(pending) != 0) return false;
         } else if (renamed != 0) return false;
     } else {
-        StageImportMatch match = stage_import_match_record(path, &receipt);
+        StageImportMatch match = stage_import_match_record(path, &receipt, NULL, NULL, NULL);
         if (match == STAGE_IMPORT_UNREADABLE_FILE ||
             (match == STAGE_IMPORT_MATCHED_FILE && nk_remove_utf8(path) != 0) ||
             !nk_platform_sync_dir(dir) || nk_remove_utf8(pending) != 0) return false;
@@ -2243,26 +2292,56 @@ static bool stage_import_disc_path(const char *path, char dir[NK_MAX_PATH],
     return n > 0 && n < NK_MAX_PATH;
 }
 
-static bool stage_import_owned(const char *actual, const char *digest) {
-    StageImportRecord record;
+/* The write record beside an import, when it names that file. */
+static bool stage_import_record_of(const char *actual, const char *digest, StageImportRecord *record) {
     const char *name = strrchr(actual, nk_platform_path_separator()) + 1;
-    return stage_import_read_digest(digest, &record) &&
-           nk_platform_compare_file_names(name, record.name) == 0 &&
-           stage_import_match_record(actual, &record) == STAGE_IMPORT_MATCHED_FILE;
+    return stage_import_read_digest(digest, record) &&
+           nk_platform_compare_file_names(name, record->name) == 0;
 }
 
 bool player_stage_path_is_imported_disc(const char *path) {
     char dir[NK_MAX_PATH], actual[NK_MAX_PATH], digest[NK_MAX_PATH];
-    return stage_import_disc_path(path, dir, actual, digest) && stage_import_owned(actual, digest);
+    StageImportRecord record;
+    return stage_import_disc_path(path, dir, actual, digest) &&
+           stage_import_record_of(actual, digest, &record) &&
+           stage_import_match_identity(actual, &record, NULL) == STAGE_IMPORT_MATCHED_FILE;
+}
+
+bool player_stage_check_imported_disc(const char *path, PlayerStageImportStepFn step, void *step_ctx,
+                                      PlayerStageImportProof *proof) {
+    char dir[NK_MAX_PATH], actual[NK_MAX_PATH], digest[NK_MAX_PATH];
+    StageImportRecord record;
+    return proof && stage_import_disc_path(path, dir, actual, digest) &&
+           stage_import_record_of(actual, digest, &record) &&
+           stage_import_match_record(actual, &record, step, step_ctx, proof) == STAGE_IMPORT_MATCHED_FILE;
 }
 
 bool player_stage_remove_imported_disc(const char *path) {
+    PlayerStageImportProof proof;
+    return player_stage_check_imported_disc(path, NULL, NULL, &proof) &&
+           player_stage_remove_checked_import(path, &proof);
+}
+
+bool player_stage_remove_checked_import(const char *path, const PlayerStageImportProof *proof) {
     char dir[NK_MAX_PATH], actual[NK_MAX_PATH], digest[NK_MAX_PATH], lock_path[NK_MAX_PATH];
+    if (!proof) return false;
     if (!stage_import_disc_path(path, dir, actual, digest) ||
         !stage_title_join(lock_path, sizeof(lock_path), dir, ".import.lock")) return false;
     PlayerStageLock lock;
     if (stage_lock_acquire(dir, lock_path, &lock) != 1) return false;
-    bool ok = stage_import_owned(actual, digest) && nk_remove_utf8(actual) == 0 &&
+    /* The bytes were read just before this. They still are the checked ones when the file is
+     * the same and has not changed since; a volume that keeps no change time cannot say so,
+     * and there the file is read again. */
+    StageImportRecord record;
+    PlayerStageImportProof now;
+    bool same = stage_import_record_of(actual, digest, &record) &&
+                (proof->change != 0
+                     ? stage_import_match_identity(actual, &record, &now) == STAGE_IMPORT_MATCHED_FILE &&
+                           now.change == proof->change && now.volume == proof->volume &&
+                           now.file_id == proof->file_id
+                     : stage_import_match_record(actual, &record, NULL, NULL, NULL) ==
+                           STAGE_IMPORT_MATCHED_FILE);
+    bool ok = same && nk_remove_utf8(actual) == 0 &&
               nk_platform_sync_dir(dir) && nk_remove_utf8(digest) == 0 &&
               nk_platform_sync_dir(dir);
     stage_lock_release(&lock);

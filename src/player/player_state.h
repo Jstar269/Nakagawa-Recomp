@@ -1275,8 +1275,23 @@ typedef enum {
     PLAYER_COVER_UNAVAILABLE
 } PlayerCoverArtState;
 
+/* What a removal does now (#5531), for its card. */
+typedef enum {
+    PLAYER_REMOVAL_STARTING = 0,     /* the saves' backup too, when they go */
+    PLAYER_REMOVAL_DELETING,
+    PLAYER_REMOVAL_CHECKING_DISC     /* reading the disc copy whole before it goes */
+} PlayerRemovalPhase;
+
 struct PlayerApp {
     PlayerView active_view;
+    /* The removal a worker of main.c runs, from player_app_removal_begin to _finish. */
+    struct {
+        bool running;
+        char title[NK_MAX_TITLE_LEN];
+        PlayerRemovalPhase phase;
+        uint32_t files;              /* deleted so far */
+        int percent;                 /* of the disc copy's check */
+    } removal;
     struct {
         NkCheatDbSource source;
         char import_path[NK_MAX_PATH];
@@ -1478,6 +1493,10 @@ struct PlayerApp {
     unsigned pick_serial;
     PlayerStageImportLease *pending_content_import;
     char pending_content_path[NK_MAX_PATH];
+    /* A copy that was not kept, which main.c's worker checks and deletes (#5531). Only while
+       the launcher's loop runs (declines_on_worker); elsewhere it is finished at once. */
+    PlayerStageImportLease *declined_content_import;
+    bool declines_on_worker;
     char content_import_notice[96];
     /* The Fonts & System step requests the host folder dialog for PSP font import through
        this flag; the event loop in main.c opens it. */
@@ -1630,7 +1649,7 @@ struct PlayerApp {
     bool nickname_prompt_held;
     /* Why the library shows no saved games although library.json exists (a newer
      * player wrote it), or an empty string. Shown on the Library screen. */
-    char library_notice[192];
+    char library_notice[448];
     bool save_backup_failed;   /* one library notice for the latest launch */
     /* The earlier data folders of a Linux or macOS install are in use and the new one exists too
      * (#324, nk_data_layout_notice): both named, for the whole run, or an empty string. Shown on
@@ -1872,13 +1891,24 @@ typedef struct {
        fan translation) and uses the same folders and saves, so only the
        record goes and paths stays empty. */
     bool files_shared;
+    /* The saves are the game's own units on the shared stick, not a path of this plan. */
+    bool saves_on_stick;
 } PlayerRemovalPlan;
 
 /* Why a title cannot be removed now, or NULL when it can: a showcase demo,
- * a game that starts or runs, a build or a disc copy in progress. */
+ * a game that starts or runs, a build, a disc copy or another removal in progress. */
 const char *player_app_removal_blocker(const PlayerApp *app, int game_index);
-/* Fills plan with what exists now for the title, with sizes. False when the
- * title cannot be removed or its disc ID is not a plain folder name. */
+/* Fills plan with what exists now for the title, without sizes: no folder is walked and no
+ * disc copy is read, so the card opens at once (#5531). False when the title cannot be
+ * removed or its disc ID is not a plain folder name. */
+bool player_app_list_game_removal(const PlayerApp *app, int game_index,
+                                  PlayerRemovalPlan *plan);
+/* Adds the sizes to a listed plan. Tens of thousands of files take seconds, so the launcher
+ * runs it on a worker, over a player_app_worker_copy. stop (NULL for none) ends it early:
+ * false, and the sizes are incomplete. */
+bool player_app_measure_game_removal(const PlayerApp *app, int game_index, PlayerRemovalPlan *plan,
+                                     bool (*stop)(void *ctx), void *stop_ctx);
+/* Both: the list and its sizes. */
 bool player_app_plan_game_removal(const PlayerApp *app, int game_index,
                                   PlayerRemovalPlan *plan);
 /* This session keeps its library, saves and settings in the portable data folder beside
@@ -1904,6 +1934,41 @@ bool player_app_logs_dir(char *out, size_t out_size);
  * the saves is refused and nothing changes. */
 bool player_app_remove_game_and_data(PlayerApp *app, int game_index, unsigned also,
                                      char *error, size_t error_size);
+/* A removal in its three parts, so the launcher keeps drawing while it works (#5531). begin
+ * and finish run on the thread that owns the app; player_removal_work_run runs on a worker and
+ * touches only the work, which holds its own copy of the app. */
+typedef struct {
+    PlayerApp *app;       /* the copy */
+    int game_index;
+    unsigned also;
+    char stamp[24];       /* the backup's, taken before the worker starts */
+    /* Called on the worker after each file deleted and while the disc copy is read. False
+       stops the removal at that point. What is left stays the game's: it is still in the
+       library, and the next Remove takes the rest. Once the library's entry goes, only the
+       deletion of the checked disc copy follows, and nothing asks any more. */
+    bool (*step)(void *context, PlayerRemovalPhase phase, uint32_t files, int percent);
+    void *step_context;
+    uint32_t files;
+    bool stopped;
+    bool library_written;
+    bool noticed;
+    bool ok;
+    char error[NK_MAX_PATH + 512];
+} PlayerRemovalWork;
+/* Takes the copy and sets app->removal. False, with the reason, when the title can't be
+ * removed now. */
+bool player_app_removal_begin(PlayerApp *app, int game_index, unsigned also,
+                              PlayerRemovalWork *work, char *error, size_t error_size);
+void player_removal_work_run(PlayerRemovalWork *work);
+/* What player_app_remove_game_and_data returns and says; frees the copy. */
+bool player_app_removal_finish(PlayerApp *app, PlayerRemovalWork *work, char *error,
+                               size_t error_size);
+/* From begin to finish. No game, build or disc check starts then, and nothing else writes the
+ * library: main.c holds a check's result and a picked or dropped disc until it is over. */
+bool player_app_removal_running(const PlayerApp *app);
+/* A copy of the app for a worker that only reads it; free() releases it. What its pointers
+ * name still belongs to the app. NULL without memory. */
+PlayerApp *player_app_worker_copy(const PlayerApp *app);
 
 /* ---- Saves: back up, restore, add a save (#1883) ----
  *
@@ -3409,6 +3474,8 @@ bool player_app_content_import_matches(const PlayerApp *app, const char *path);
 bool player_app_disc_copy_info(const PlayerApp *app, const GameRecord *game,
                                char *copy_size, size_t copy_size_cap);
 void player_app_finish_content_import(PlayerApp *app, bool committed);
+/* Says in the library that a copy's write record could not be finished. */
+void player_app_note_import_unfinished(PlayerApp *app);
 void player_app_content_import_inspected(PlayerApp *app);
 void player_app_content_import_progress(PlayerApp *app, bool font, int percent);
 void player_app_wizard_back(PlayerApp *app);

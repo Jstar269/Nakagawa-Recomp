@@ -198,9 +198,19 @@ NkEntryKind nk_platform_inspect_target(const char *path, uint64_t *size) {
     return inspect_entry_posix(path, size, true);
 }
 
-static bool remove_tree_posix(const char *path) {
+typedef struct {
+    NkRemoveStepFn step;
+    void *ctx;
+} RemoveSteps;
+
+static bool remove_stepped(const RemoveSteps *steps) {
+    return !steps->step || steps->step(steps->ctx);
+}
+
+static bool remove_tree_posix(const char *path, const RemoveSteps *steps) {
     /* unlink() removes a file or symlink as itself and fails on a directory. */
-    if (unlink(path) == 0 || errno == ENOENT || errno == ENOTDIR) return true;
+    if (unlink(path) == 0) return remove_stepped(steps);
+    if (errno == ENOENT || errno == ENOTDIR) return true;
     if (errno != EISDIR && errno != EPERM) return false;
     /* O_NOFOLLOW refuses a symlink swapped in for the directory. */
     int fd = open(path, O_RDONLY | O_DIRECTORY | O_NOFOLLOW);
@@ -216,14 +226,15 @@ static bool remove_tree_posix(const char *path) {
         if (strcmp(ent->d_name, ".") == 0 || strcmp(ent->d_name, "..") == 0) continue;
         char child[4096];
         int n = snprintf(child, sizeof(child), "%s/%s", path, ent->d_name);
-        if (n < 0 || (size_t)n >= sizeof(child) || !remove_tree_posix(child)) {
+        if (n < 0 || (size_t)n >= sizeof(child) || !remove_tree_posix(child, steps)) {
             ok = false;
             break;
         }
     }
     closedir(dir);
     if (!ok) return false;
-    return rmdir(path) == 0 || errno == ENOENT;
+    if (rmdir(path) == 0) return remove_stepped(steps);
+    return errno == ENOENT;
 }
 
 /* Runs fn on path, or with skip_child set on each top-level child but that one. */
@@ -254,9 +265,8 @@ static bool tree_walk_top(const char *path, const char *skip_child,
     return ok;
 }
 
-static bool remove_tree_step(const char *path, void *ctx) {
-    (void)ctx;
-    return remove_tree_posix(path);
+static bool remove_tree_child(const char *path, void *ctx) {
+    return remove_tree_posix(path, (const RemoveSteps *)ctx);
 }
 
 /* One walk of nk_platform_tree_tally: the folder it is in, one path cut back
@@ -271,6 +281,7 @@ typedef struct {
 } TreeTallyWalk;
 
 static bool tree_tally_add(NkTreeTally *tally, const NkTreeName *name) {
+    if (tally->stop && tally->stop(tally->stop_ctx)) return false;
     if (tally->count == tally->capacity) {
         size_t capacity = tally->capacity ? tally->capacity * 2u : 256u;
         NkTreeName *grown = (NkTreeName *)realloc(tally->names, capacity * sizeof(*grown));
@@ -399,11 +410,17 @@ bool nk_platform_tree_size(const char *path, const char *skip_child, uint64_t *o
     return ok;
 }
 
-bool nk_platform_remove_tree(const char *path, const char *skip_child) {
+bool nk_platform_remove_tree_steps(const char *path, const char *skip_child,
+                                   NkRemoveStepFn step, void *ctx) {
+    RemoveSteps steps = {step, ctx};
     bool kept = false;
-    if (!tree_walk_top(path, skip_child, remove_tree_step, NULL, &kept)) return false;
+    if (!tree_walk_top(path, skip_child, remove_tree_child, &steps, &kept)) return false;
     if (!skip_child || kept) return true;
-    return remove_tree_posix(path);
+    return remove_tree_posix(path, &steps);
+}
+
+bool nk_platform_remove_tree(const char *path, const char *skip_child) {
+    return nk_platform_remove_tree_steps(path, skip_child, NULL, NULL);
 }
 
 bool nk_platform_remove_empty_dir(const char *path) {

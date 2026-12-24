@@ -3198,6 +3198,13 @@ void player_ui_test_hold_disc_check(void) {
     if (hold && hold[0]) SDL_Delay((Uint32)strtoul(hold, NULL, 10));
 }
 
+void player_ui_test_hold_removal(SDL_AtomicInt *stop) {
+    const char *hold = getenv("NK_UI_TEST_REMOVE_HOLD_MS");
+    if (!hold || !hold[0]) return;
+    const uint64_t end = SDL_GetTicks() + strtoul(hold, NULL, 10);
+    while (SDL_GetTicks() < end && !SDL_GetAtomicInt(stop)) SDL_Delay(1u);
+}
+
 /* NK_UI_TEST_SCREENSHOT_DELAY_MS waits before --screenshot draws its frame, so a test can
    capture one view at two different times since SDL started (#2124). */
 void player_ui_test_delay_screenshot(void) {

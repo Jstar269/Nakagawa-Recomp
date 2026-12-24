@@ -338,6 +338,8 @@ typedef struct {
     int font_step;
     int font_steps;
     PlayerStageImportLease *lease;
+    /* The copy before this one, not kept: finished first, since it holds the imports lock. */
+    PlayerStageImportLease *declined;
     char library_path[NK_MAX_PATH];
     char data_root[NK_MAX_PATH];
     char dir[NK_MAX_PATH];
@@ -380,6 +382,76 @@ static bool content_import_font(void *ctx, const char *path, const char *name,
     }
     return nk_font_import_named_file(job->data_root, job->dir, name,
                                     job->font_document, error, error_size);
+}
+
+/* Deletes a copy that was not kept. That reads the whole copy first, up to 2 GB, so it has
+ * a worker of its own (#5531). The pending record stays until the copy is gone, so one that
+ * does not finish is recovered at the next start. */
+typedef struct {
+    SDL_Thread *thread;
+    SDL_AtomicInt done;
+    bool ok;
+    PlayerStageImportLease *lease;
+} PlayerImportDiscard;
+
+static PlayerImportDiscard *s_import_discard;
+
+static int SDLCALL content_import_discard_worker(void *ctx) {
+    PlayerImportDiscard *job = (PlayerImportDiscard *)ctx;
+    job->ok = player_stage_finish_import(job->lease, false);
+    SDL_SetAtomicInt(&job->done, 1);
+    return 0;
+}
+
+/* Starts the worker for a copy that was just declined, and takes a finished one's result. */
+static void content_import_discard_poll(PlayerApp *app) {
+    if (s_import_discard && SDL_GetAtomicInt(&s_import_discard->done)) {
+        SDL_WaitThread(s_import_discard->thread, NULL);
+        if (!s_import_discard->ok) player_app_note_import_unfinished(app);
+        free(s_import_discard);
+        s_import_discard = NULL;
+    }
+    if (!app->declined_content_import || s_import_discard) return;
+    PlayerStageImportLease *lease = app->declined_content_import;
+    app->declined_content_import = NULL;
+    PlayerImportDiscard *job = (PlayerImportDiscard *)calloc(1, sizeof(*job));
+    if (job) {
+        job->lease = lease;
+        job->thread = SDL_CreateThread(content_import_discard_worker, "import-discard", job);
+    }
+    if (!job || !job->thread) {
+        free(job);
+        if (!player_stage_finish_import(lease, false)) player_app_note_import_unfinished(app);
+        return;
+    }
+    s_import_discard = job;
+}
+
+/* How long closing waits for a worker that deletes files to reach a safe point. */
+#define PLAYER_CLOSE_WORKER_WAIT_MS 10000u
+
+static bool player_wait_done(SDL_AtomicInt *done) {
+    const uint64_t start = SDL_GetTicks();
+    while (!SDL_GetAtomicInt(done)) {
+        if (SDL_GetTicks() - start >= PLAYER_CLOSE_WORKER_WAIT_MS) return false;
+        SDL_Delay(5u);
+    }
+    return true;
+}
+
+static void content_import_discard_shutdown(PlayerApp *app) {
+    content_import_discard_poll(app);
+    if (!s_import_discard) return;
+    if (player_wait_done(&s_import_discard->done)) {
+        content_import_discard_poll(app);
+        return;
+    }
+    /* The worker keeps the job; the next start finds the pending record. */
+    fprintf(stderr, "[PLAYER] DISC_IMPORT_FAILED: Closing before the declined copy was checked. "
+                    "It will be recovered.\n");
+    fflush(stderr);
+    SDL_DetachThread(s_import_discard->thread);
+    s_import_discard = NULL;
 }
 
 static void content_import_release(PlayerContentImport *job) {
@@ -426,6 +498,10 @@ static bool content_import_font_document(void *ctx, int step, int steps, const c
 
 static int SDLCALL content_import_worker(void *ctx) {
     PlayerContentImport *job = (PlayerContentImport *)ctx;
+    if (!player_stage_finish_import(job->declined, false)) {
+        fprintf(stderr, "[PLAYER] DISC_IMPORT_FAILED: The declined copy needs recovery.\n");
+    }
+    job->declined = NULL;
     if (job->font) {
         job->ok = player_font_import_documents(job->fonts, content_import_font_document,
                                                content_import_cancelled, job, &job->font_result,
@@ -487,8 +563,13 @@ static void content_import_start(PlayerApp *app, const char *uri, PlayerFontPick
     job->wizard_step = app->wizard.step;
     job->flow_serial = app->content_flow_serial;
     SDL_SetAtomicInt(&job->percent, -1);
+    if (!font) {
+        job->declined = app->declined_content_import;
+        app->declined_content_import = NULL;
+    }
     job->thread = SDL_CreateThread(content_import_worker, "content-import", job);
     if (!job->thread) {
+        app->declined_content_import = job->declined;
         content_import_release(job);
         content_import_refused(app, font, "Nakagawa could not start the import worker.");
         return;
@@ -496,7 +577,7 @@ static void content_import_start(PlayerApp *app, const char *uri, PlayerFontPick
     s_content_import = job;
 }
 
-static void content_import_shutdown(void) {
+static void content_import_shutdown(PlayerApp *app) {
     PlayerContentImport *job = s_content_import;
     if (!job) return;
     SDL_Thread *thread = job->thread;
@@ -513,6 +594,8 @@ static void content_import_shutdown(void) {
         return;
     }
     SDL_WaitThread(thread, NULL);
+    app->declined_content_import = job->lease;
+    job->lease = NULL;
     content_import_release(job);
 }
 
@@ -558,6 +641,8 @@ static void content_import_poll(PlayerApp *app) {
         }
         return;
     }
+    /* A copy that is ready opens its page once the removal's card is gone. */
+    if (player_app_removal_running(app)) return;
     SDL_WaitThread(job->thread, NULL);
     s_content_import = NULL;
     app->content_import_notice[0] = '\0';
@@ -577,6 +662,10 @@ static void content_import_poll(PlayerApp *app) {
                 content_import_refused(app, false, job->error);
             }
         }
+    }
+    if (job->lease) {
+        app->declined_content_import = job->lease;
+        job->lease = NULL;
     }
     content_import_release(job);
 }
@@ -637,7 +726,7 @@ static void SDLCALL on_file_dialog_callback(void *userdata, const char * const *
 }
 
 static void player_take_disc_pick(PlayerApp *app, unsigned nav_serial) {
-    if (s_content_import) return;
+    if (s_content_import || s_import_discard || player_app_removal_running(app)) return;
     SDL_LockSpinlock(&s_disc_pick_lock);
     void *taken = SDL_SetAtomicPointer(&s_disc_pick, NULL);
     const unsigned failed_serial = s_disc_pick_failed_serial;
@@ -677,7 +766,8 @@ static void player_take_disc_pick(PlayerApp *app, unsigned nav_serial) {
    drop wait for the library (player_frame_requests), so each is added in turn. */
 static void player_open_next_dropped_disc(PlayerApp *app) {
     char path[NK_MAX_PATH];
-    if (app->wizard.is_extracting || app->psn_conversion_active || s_content_import) return;
+    if (app->wizard.is_extracting || app->psn_conversion_active || s_content_import ||
+        s_import_discard || player_app_removal_running(app)) return;
     if (!player_app_drop_take(app, path, sizeof(path))) return;
     player_take_picked_file(app, path);
 }
@@ -689,6 +779,8 @@ static void player_open_next_dropped_disc(PlayerApp *app) {
 static void player_finish_drop(PlayerApp *app) {
     player_app_drop_finish(app);
     if (app->active_view == VIEW_PREREQ_CONSENT || app->active_view == VIEW_PREREQ_PROGRESS) return;
+    /* It waits for the library too while a game is removed (#5531). */
+    if (player_app_removal_running(app)) return;
     if (app->wizard.is_extracting || app->psn_conversion_active) {
         player_app_drop_discard(app, "a game is being set up");
         return;
@@ -1418,6 +1510,36 @@ static bool player_confirm_quit(SDL_Window *window, PlayerApp *app) {
  * remain owned by the loop because they carry live handles. */
 /* Select is held: with R it toggles the developer log panel. */
 static bool s_pad_select_held;
+
+/* When the page after a removal was first drawn: a press made before it was meant for the
+   card that is gone (#5531). */
+static uint64_t s_press_from_ns;
+
+/* Whether the event is a press, by a key, a button, a stick, the pointer or typed text. A
+   release is none: what was held when the removal began is let go of as usual. */
+static bool player_event_is_press(const SDL_Event *event) {
+    switch (event->type) {
+    case SDL_EVENT_KEY_DOWN:
+    case SDL_EVENT_TEXT_INPUT:
+    case SDL_EVENT_MOUSE_BUTTON_DOWN:
+    case SDL_EVENT_MOUSE_WHEEL:
+    case SDL_EVENT_GAMEPAD_BUTTON_DOWN:
+    case SDL_EVENT_FINGER_DOWN:
+    case SDL_EVENT_PEN_DOWN:
+        return true;
+    case SDL_EVENT_GAMEPAD_AXIS_MOTION:
+        /* A stick or trigger pushed; its way back to rest passes. */
+        return event->gaxis.value > 8192 || event->gaxis.value < -8192;
+    default:
+        return false;
+    }
+}
+
+/* Presses made while a game is removed do nothing, then or on the next page. */
+static bool player_press_is_dropped(const PlayerApp *app, const SDL_Event *event) {
+    return player_event_is_press(event) &&
+           (player_app_removal_running(app) || event->common.timestamp < s_press_from_ns);
+}
 /* B on the Controls page's buttons: a short press is only shown there, a held one goes back. */
 static NkPadHold s_pad_back_hold;
 
@@ -1531,6 +1653,7 @@ static bool player_dispatch_ui_event(PlayerApp *app, PlayerUiNk *next_ui,
     SDL_Event escape;
     bool use_next_ui = player_ui_nk_view_active(next_ui, app);
     if (!app || !running || !event) return false;
+    if (player_press_is_dropped(app, event)) return true;
     event = player_back_as_escape(app, next_ui, event, &escape);
     /* Every key and pad press ends touch input, the ones answered below before the UI sees
        them included, so the focus ring shows again (#4629). Keys typed into the find box or
@@ -3563,6 +3686,8 @@ static bool player_ui_action_names_game(const PlayerUiAction *action) {
     }
 }
 
+static void player_removal_start(PlayerRun *run, int game_index, unsigned also);
+
 static void player_ui_nk_apply_action(PlayerRun *run, PlayerApp *app,
                                      const PlayerUiAction *action) {
     int index;
@@ -3847,15 +3972,11 @@ static void player_ui_nk_apply_action(PlayerRun *run, PlayerApp *app,
     } else if (action->kind == PLAYER_UI_ACTION_REMOVE_CONFIRM) {
         /* Remove from library (#1304): what Nakagawa built goes with it, the
            saves and the disc copy (#2003) only when the dialog's box was ticked. */
-        char reason[NK_MAX_PATH + 96];
         unsigned picked = (unsigned)action->primary;
         unsigned also = ((picked & PLAYER_UI_REMOVE_ALSO_SAVES) ? PLAYER_REMOVE_ALSO_SAVES : 0u) |
                         ((picked & PLAYER_UI_REMOVE_ALSO_DISC_COPY) ? PLAYER_REMOVE_ALSO_DISC_COPY
                                                                     : 0u);
-        if (!player_app_remove_game_and_data(app, index, also, reason, sizeof(reason))) {
-            player_app_set_error(app, "REMOVE_FAILED", "The game was not removed", reason,
-                                 "Back to library", VIEW_LIBRARY);
-        }
+        player_removal_start(run, index, also);
     } else if (action->kind == PLAYER_UI_ACTION_PRIMARY) {
         switch (action->primary) {
             case PLAYER_UI_PRIMARY_PLAY:
@@ -3993,7 +4114,7 @@ static PlayerOutdatedScanJob *player_outdated_scan_poll(PlayerApp *app,
         free(job);
         job = NULL;
     }
-    if (closing || !app->outdated.scan_requested) return NULL;
+    if (closing || !app->outdated.scan_requested || player_app_removal_running(app)) return NULL;
     job = (PlayerOutdatedScanJob *)calloc(1, sizeof(*job));
     if (!job) return NULL;
     if (!player_app_outdated_scan_begin(app, &job->scan)) {
@@ -4129,6 +4250,7 @@ static bool player_package_status_start_next(
     uint64_t build_check_cache_generation,
     bool *build_check_pending) {
     if (!app || !job_slot || *job_slot) return false;
+    if (player_app_removal_running(app)) return false; /* its packages are being deleted */
     (void)build_check_cache_generation;
     int index = player_package_status_pick(app, next_ui, requested, force_requested);
     if (index < 0) return false;
@@ -4927,6 +5049,8 @@ static void sync_disc_check_progress(PlayerApp *app, PlayerDiscCheckJob *job) {
 /* A finished check's result goes into the library on the UI thread. */
 static void finish_disc_check_job(PlayerApp *app, PlayerDiscCheckJob **job_slot) {
     if (!app || !job_slot || !*job_slot) return;
+    /* The result goes into the library, which a removal is changing: it waits (#5531). */
+    if (player_app_removal_running(app)) return;
     PlayerDiscCheckJob *job = *job_slot;
     SDL_LockMutex(job->mutex);
     bool finished = job->finished;
@@ -6769,6 +6893,8 @@ struct PlayerRun {
     SDL_AtomicInt ach_badge_cache_epoch;
     /* The frame loop. */
     PlayerLaunchJob *launch_job;
+    struct PlayerRemovalJob *removal_job;
+    bool removal_result_undrawn;   /* the page after a removal has not been drawn yet */
     PlayerStagingJob *staging_job;
     PlayerPsnJob *psn_job;
     PlayerDiscCheckJob *disc_check_job;
@@ -6797,6 +6923,105 @@ struct PlayerRun {
     /* One launcher per data folder (#2006). */
     NkSingleInstance instance;
 };
+
+/* Remove from library on a worker, so the launcher keeps drawing while tens of thousands of
+ * files go (#5531). The app is touched only by player_app_removal_begin and _finish, on this
+ * thread; the counters below are what the card shows. */
+typedef struct PlayerRemovalJob {
+    SDL_Thread *thread;
+    SDL_AtomicInt done;
+    SDL_AtomicInt stop;
+    SDL_AtomicInt phase;
+    SDL_AtomicInt files;
+    SDL_AtomicInt percent;
+    PlayerRemovalWork work;
+} PlayerRemovalJob;
+
+static bool player_removal_job_step(void *context, PlayerRemovalPhase phase, uint32_t files,
+                                    int percent) {
+    PlayerRemovalJob *job = (PlayerRemovalJob *)context;
+    SDL_SetAtomicInt(&job->files, player_launch_job_count(files));
+    SDL_SetAtomicInt(&job->percent, percent);
+    SDL_SetAtomicInt(&job->phase, (int)phase);
+    return SDL_GetAtomicInt(&job->stop) == 0;
+}
+
+static int SDLCALL player_removal_thread_main(void *data) {
+    PlayerRemovalJob *job = (PlayerRemovalJob *)data;
+    player_ui_test_hold_removal(&job->stop);
+    player_removal_work_run(&job->work);
+    SDL_SetAtomicInt(&job->done, 1);
+    return 0;
+}
+
+static void player_removal_failed(PlayerRun *run, const char *reason) {
+    player_app_set_error(&run->app, "REMOVE_FAILED", "The game was not removed", reason,
+                         "Back to library", VIEW_LIBRARY);
+}
+
+static void player_removal_start(PlayerRun *run, int game_index, unsigned also) {
+    PlayerApp *app = &run->app;
+    char reason[sizeof(((PlayerRemovalWork *)0)->error)];
+    if (run->removal_job) return;
+    PlayerRemovalJob *job = (PlayerRemovalJob *)calloc(1, sizeof(*job));
+    if (!job) {
+        player_ui_nk_removal_ended(run->next_ui);
+        player_removal_failed(run, "There was not enough memory to remove the game.");
+        return;
+    }
+    if (!player_app_removal_begin(app, game_index, also, &job->work, reason, sizeof(reason))) {
+        free(job);
+        player_ui_nk_removal_ended(run->next_ui);
+        player_removal_failed(run, reason);
+        return;
+    }
+    job->work.step = player_removal_job_step;
+    job->work.step_context = job;
+    run->removal_job = job;
+    job->thread = SDL_CreateThread(player_removal_thread_main, "nakagawa-remove", job);
+    if (!job->thread) {
+        fprintf(stderr, "[PLAYER] Removal worker could not start (%s); removing inline.\n",
+                SDL_GetError());
+        (void)player_removal_thread_main(job);
+    }
+}
+
+/* Keeps the card's counters, and hands a finished removal to the app. */
+static void player_removal_poll(PlayerRun *run) {
+    PlayerRemovalJob *job = run->removal_job;
+    PlayerApp *app = &run->app;
+    char reason[sizeof(((PlayerRemovalWork *)0)->error)];
+    if (!job) return;
+    app->removal.phase = (PlayerRemovalPhase)SDL_GetAtomicInt(&job->phase);
+    app->removal.files = (uint32_t)SDL_GetAtomicInt(&job->files);
+    app->removal.percent = SDL_GetAtomicInt(&job->percent);
+    if (!SDL_GetAtomicInt(&job->done)) return;
+    if (job->thread) SDL_WaitThread(job->thread, NULL);
+    bool removed = player_app_removal_finish(app, &job->work, reason, sizeof(reason));
+    free(job);
+    run->removal_job = NULL;
+    run->removal_result_undrawn = true;
+    player_ui_nk_removal_ended(run->next_ui);
+    if (!removed) player_removal_failed(run, reason);
+}
+
+/* Closing stops a removal at its next file. Its game stays in the library, where the next
+   Remove takes up the rest. A worker inside one long call (a backup, a slow drive) is not
+   waited for beyond the bound: each deletion, backup and library write is whole by itself. */
+static void player_removal_shutdown(PlayerRun *run) {
+    PlayerRemovalJob *job = run->removal_job;
+    if (!job) return;
+    SDL_SetAtomicInt(&job->stop, 1);
+    if (player_wait_done(&job->done)) {
+        player_removal_poll(run);
+        return;
+    }
+    fprintf(stderr, "[PLAYER] Closing without waiting for the removal. Choose Remove again to "
+                    "finish it.\n");
+    fflush(stderr);
+    SDL_DetachThread(job->thread);
+    run->removal_job = NULL;
+}
 
 struct PlayerAchHttpJob {
     SDL_Thread *thread;
@@ -9481,6 +9706,7 @@ static bool player_pad_button_is_stale(const PlayerRun *run, const SDL_Event *ev
 /* Select a controller, start the background jobs and draw the first frame. */
 static void player_loop_start(PlayerRun *run) {
     PlayerApp *app = &run->app;
+    app->declines_on_worker = true; /* content_import_discard_poll */
     player_pad_rescan(run, 0);
     player_package_status_queue_all(app, run->package_status_requested,
                                    run->package_status_force_requested);
@@ -9864,9 +10090,11 @@ static void player_frame_requests(PlayerRun *run) {
         player_app_finish_content_import(app, false);
     }
     content_import_poll(app);
+    content_import_discard_poll(app);
     player_take_disc_pick(app, player_ui_nk_nav_serial(run->next_ui));
     /* A held drop, or the rest of a batch, when the library is showing again. */
     if (player_view_is_library(app->active_view) && !app->drop_active &&
+        !player_app_removal_running(app) &&
         (app->drop_long_pending || app->drop_next < app->drop_count)) {
         player_app_drop_show_refusal(app);
         player_open_next_dropped_disc(app);
@@ -10061,7 +10289,7 @@ static void player_frame_requests(PlayerRun *run) {
         run->last_package_scan_tick = package_scan_now;
     }
     player_update_prerequisite_operation(app);
-    if (player_app_prereq_take_resume(app)) {
+    if (!player_app_removal_running(app) && player_app_prereq_take_resume(app)) {
         /* By the title's identity, not its index: the library may have changed during
            the download. On a refusal the card that says why is already open. */
         (void)player_app_prereq_resume_build(app);
@@ -10162,6 +10390,8 @@ static void player_frame_game_session(PlayerRun *run) {
     run->launch_job = player_launch_job_poll(app, run->launch_job, false,
                                              player_ui_nk_launcher_audio_closed(run->next_ui),
                                              run);
+
+    player_removal_poll(run);
 
     /* Monitor running game process */
     bool child_exited = false;
@@ -10273,6 +10503,10 @@ static void player_frame_render(PlayerRun *run) {
         player_render_active_ui(run, run->next_ui, app, run->renderer, run->window);
     else
         player_ui_nk_request_present(run->next_ui);
+    if (run->removal_result_undrawn) {
+        run->removal_result_undrawn = false;
+        s_press_from_ns = SDL_GetTicksNS();
+    }
     /* Consume renderer requests in the same frame that created them. A
        later event batch may change the selected title before the next
        loop iteration, which must not redirect this retry. */
@@ -10293,8 +10527,9 @@ static void player_frame_render(PlayerRun *run) {
         if (!cover_art_writing) player_cover_art_unlock_cache(&run->cover_art);
         /* A finished staging or PSN job stays allocated until the next one. */
         if (cover_art_writing ||
-            run->launch_job || run->package_status_job || s_update_job || run->disc_check_job ||
+            run->launch_job || run->removal_job || run->package_status_job || s_update_job || run->disc_check_job ||
             run->outdated_scan_job || s_report_job || s_cheat_db_job || s_content_import ||
+            s_import_discard ||
             (run->staging_job && !run->staging_job->completion_handled) ||
             (run->psn_job && !run->psn_job->completion_handled)) {
             /* A worker may still have a file in the user data open. */
@@ -10355,6 +10590,7 @@ static int player_shutdown(PlayerRun *run) {
     player_ui_test_package_gate_release();
     run->outdated_scan_job = player_outdated_scan_poll(app, run->outdated_scan_job, true);
 
+    player_removal_shutdown(run);
     /* A launch still on its worker finishes first, so its game is stopped. */
     run->launch_job = player_launch_job_poll(app, run->launch_job, true,
                                              player_ui_nk_launcher_audio_closed(run->next_ui),
@@ -10409,10 +10645,11 @@ static int player_shutdown(PlayerRun *run) {
     player_app_discord_shutdown(app);
     destroy_staging_job(&run->staging_job);
     destroy_psn_job(&run->psn_job);
-    content_import_shutdown();
+    content_import_shutdown(app);
     android_file_shutdown();
     player_release_save_folder();
     player_app_finish_content_import(app, false);
+    content_import_discard_shutdown(app);
     destroy_disc_check_job(&run->disc_check_job);
     if (run->storage.thread) {
         SDL_SetAtomicInt(&run->storage.cancel, 1);
