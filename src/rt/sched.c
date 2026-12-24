@@ -1036,6 +1036,10 @@ void sched_for_each_thread_cpu(SrSchedThreadVisit visit, void *ctx) {
     }
 }
 
+int sched_current_is_module_start(void) {
+    return s_cur >= 0 && s_tcb[s_cur].module_start;
+}
+
 int sched_guest_thread_running(void) {
     return s_cur >= 0 && s_sched_coro && sr_coro_current() != s_sched_coro;
 }

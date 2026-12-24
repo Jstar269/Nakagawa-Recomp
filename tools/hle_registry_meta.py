@@ -1730,6 +1730,19 @@ HANDLER_METADATA: dict[str, HandlerMetadata] = {
         "a call from the module_start thread, sibling threads, no stop entry and a nonzero module_stop "
         "return remain unmeasured (#341)",
     },
+    "h_StopUnloadSelfModule": {
+        "status": "partial",
+        "evidence": [
+            "PSPAutotests tests/modules/selfunload/selfunload.expected (StopUnloadSelfModule, module_stop returns 0: the call does not return and a join on its thread gives 0)",
+            "uOFW src/kd/modulemgr/start-stopModule.c (sceKernelStopUnloadSelfModule is the WithStatus call with status 0)",
+            "tests/native/hle_thread_selftest.c:test_stop_unload_self_module_without_status",
+        ],
+        "limitation": "from the program's own code only the calling thread ends, with status 0, as "
+        "with sceKernelStopUnloadSelfModuleWithStatus; what a PSP does with the program's other threads "
+        "there is not recorded. A call from a loaded module, which the recording has stopping and "
+        "unloading the module, and one from the module_start thread, which has no recording, stop the "
+        "run by name (#5656)",
+    },
     "h_LoadExecForUser_362A956B": {
         "status": "partial",
         "evidence": [
@@ -3769,6 +3782,7 @@ SUBSYSTEM_BY_PREFIX = {
     "sceKernelSelfStopUnloadModule": "kernel_module",
     "sceKernelStartModule": "kernel_module",
     "sceKernelStopModule": "kernel_module",
+    "sceKernelStopUnloadSelfModule": "kernel_module",
     "sceKernelStopUnloadSelfModuleWithStatus": "kernel_module",
     "sceKernelUnloadModule": "kernel_module",
     # --- kernel: semaphores, event flags, mutexes, message boxes and pipes ---

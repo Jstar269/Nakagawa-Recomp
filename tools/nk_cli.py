@@ -7246,7 +7246,7 @@ def _flight_has_hle_call(bundle: tuple[list, int] | None, nids: frozenset[int] |
 # a host frame was presented or visually verified.
 _FLIGHT_DISPLAY_FRAMEBUFFER_NIDS = frozenset({0x289D82FE})
 # The guest module self-unload calls.
-_FLIGHT_MODULE_SELF_UNLOAD_NIDS = frozenset({0x8F2DF740, 0xD675EBB8})
+_FLIGHT_MODULE_SELF_UNLOAD_NIDS = frozenset({0x8F2DF740, 0xCC1D3699, 0xD675EBB8})
 
 
 def _count_instructions(sources: list[dict]) -> int:

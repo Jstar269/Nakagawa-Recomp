@@ -46,13 +46,13 @@ names #341 on every entry and only shrinks: reviewing a handler retires its entr
 <!-- BEGIN GENERATED HLE STATUS CENSUS -->
 ### HLE Semantic Status Census
 
-Registered NIDs: **731** (dedicated **683**, fake_success **3**, controlled_unsupported **45**).
-Semantic handler census: **660** handlers across **30** API families, covering **690** handler-associated NID registrations.
+Registered NIDs: **732** (dedicated **684**, fake_success **3**, controlled_unsupported **45**).
+Semantic handler census: **661** handlers across **30** API families, covering **691** handler-associated NID registrations.
 
 | Semantic Status | Handlers | NID Registrations |
 | :--- | :---: | :---: |
 | `complete` | 14 | 23 |
-| `partial` | 433 | 446 |
+| `partial` | 434 | 447 |
 | `compatibility` | 1 | 1 |
 | `controlled_unsupported` | 3 | 7 |
 | `unreviewed` | 209 | 213 |
@@ -72,7 +72,7 @@ Semantic handler census: **660** handlers across **30** API families, covering *
 | `sceHprm` | 0 | 4 | 0 | 0 | 0 | 4 | 4 |
 | `sceImpose` | 0 | 0 | 0 | 0 | 2 | 2 | 2 |
 | `sceIo` | 2 | 29 | 0 | 0 | 3 | 34 | 34 |
-| `sceKernel` | 3 | 149 | 0 | 0 | 39 | 191 | 209 |
+| `sceKernel` | 3 | 150 | 0 | 0 | 39 | 192 | 210 |
 | `sceMp3` | 0 | 2 | 0 | 0 | 20 | 22 | 22 |
 | `sceMpeg` | 0 | 12 | 0 | 2 | 26 | 40 | 40 |
 | `sceMpegbase` | 0 | 6 | 0 | 0 | 0 | 6 | 6 |
@@ -89,7 +89,7 @@ Semantic handler census: **660** handlers across **30** API families, covering *
 | `sceVaudio` | 0 | 3 | 0 | 0 | 0 | 3 | 3 |
 | `sceVideocodec` | 0 | 10 | 0 | 0 | 0 | 10 | 10 |
 | `sceWlan` | 0 | 1 | 0 | 0 | 1 | 2 | 3 |
-| **Total** | **14** | **433** | **1** | **3** | **209** | **660** | **690** |
+| **Total** | **14** | **434** | **1** | **3** | **209** | **661** | **691** |
 
 #### Complete Handlers (Evidence-Backed)
 
@@ -1075,6 +1075,11 @@ Semantic handler census: **660** handlers across **30** API families, covering *
   - Evidence: docs/HARDWARE_ORACLE.md (PSP-NULLCODE-001: StartThread of a NULL-entry thread returned 0)
 - **`h_StartVTimer`** (`sceKernel`): `sceKernelStartVTimer` (0xc68d9437)
   - Limitation: deleted-UID code 0x800201BE measured (PSP-HLE-VTIMER-003); already-running return 1 is repo-documented, not measured by PSP-HLE-VTIMER-001, -002 or -003; base = system time at Start and the microsecond unit are consistent with PSP-HLE-VTIMER-002, not measured exactly (#325)
+- **`h_StopUnloadSelfModule`** (`sceKernel`): `sceKernelStopUnloadSelfModule` (0xcc1d3699)
+  - Limitation: from the program's own code only the calling thread ends, with status 0, as with sceKernelStopUnloadSelfModuleWithStatus; what a PSP does with the program's other threads there is not recorded. A call from a loaded module, which the recording has stopping and unloading the module, and one from the module_start thread, which has no recording, stop the run by name (#5656)
+  - Evidence: PSPAutotests tests/modules/selfunload/selfunload.expected (StopUnloadSelfModule, module_stop returns 0: the call does not return and a join on its thread gives 0)
+  - Evidence: uOFW src/kd/modulemgr/start-stopModule.c (sceKernelStopUnloadSelfModule is the WithStatus call with status 0)
+  - Evidence: tests/native/hle_thread_selftest.c:test_stop_unload_self_module_without_status
 - **`h_StopVTimer`** (`sceKernel`): `sceKernelStopVTimer` (0xd0aeee87)
   - Limitation: deleted-UID code 0x800201BE measured (PSP-HLE-VTIMER-003); the microsecond unit of the held time is consistent with PSP-HLE-VTIMER-002, not a precise rate measurement (#325)
 - **`h_SuspendDispatchThread`** (`sceKernel`): `sceKernelSuspendDispatchThread` (0x3ad58b8c)

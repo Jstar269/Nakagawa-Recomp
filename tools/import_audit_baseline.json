@@ -3527,6 +3527,12 @@
     "name": "sceUmdReplacePermit",
     "status": "unreviewed"
   },
+  "0xcc1d3699": {
+    "classification": "dedicated",
+    "handler": "h_StopUnloadSelfModule",
+    "name": "sceKernelStopUnloadSelfModule",
+    "status": "partial"
+  },
   "0xcc393e48": {
     "classification": "controlled_unsupported",
     "handler": "h_ControlledUnsupported",

@@ -3146,6 +3146,7 @@ uint32_t sr_ctrl_live_buttons(void);
 uint32_t sr_audio_vbl(void);
 void     sr_audio_dump_stats(void);
 void     sr_audio_dump_finish(void);
+int      sched_current_is_module_start(void);       /* the caller is the program's module_start thread */
 int      sched_guest_thread_running(void);
 void     sched_request_guest_reset(void);
 void     sched_exit_current(int32_t status);        /* non-delete exit; normalize signed-negative status */
