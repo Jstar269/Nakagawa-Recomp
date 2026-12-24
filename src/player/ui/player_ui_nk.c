@@ -161,6 +161,7 @@ struct PlayerUiNk {
         bool visit;                   /* the title page is open */
         unsigned file_serial;         /* the exported-file jobs this page already looked after */
         uint64_t next_ms;             /* when to look at the inbox again */
+        bool unreadable_logged;       /* the log has said that the inbox can't be read */
     } inbox_check;
     NkUiViewport viewport;
     size_t library_page;
@@ -4697,9 +4698,9 @@ void player_ui_nk_update_inbox(PlayerUiNk *player, const PlayerApp *app) {
         SDL_WaitThread(job->thread, NULL);
         if (!SDL_GetAtomicInt(&job->cancel) && job->report.result != NK_ANDROID_INBOX_CANCELLED) {
             /* The page says nothing about a folder it can't read; the log says it once, not on
-               every look (#5902). */
-            if (job->report.result == NK_ANDROID_INBOX_UNREADABLE &&
-                player->inbox_check.report.result != NK_ANDROID_INBOX_UNREADABLE)
+               every look or every page (#5902). */
+            if (player_android_inbox_log_unreadable(&job->report,
+                                                    &player->inbox_check.unreadable_logged))
                 fprintf(stderr, "[PLAYER] The package-import folder can't be read, so it was not "
                                 "checked for builds.\n");
             player->inbox_check.game = job->game;

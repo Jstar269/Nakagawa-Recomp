@@ -8788,6 +8788,12 @@ bool player_android_inbox_pending(NkAndroidInboxReport *report) {
     return true;
 }
 
+bool player_android_inbox_log_unreadable(const NkAndroidInboxReport *report, bool *logged) {
+    if (report->result != NK_ANDROID_INBOX_UNREADABLE || *logged) return false;
+    *logged = true;
+    return true;
+}
+
 bool player_android_inbox_same_game(const GameRecord *checked, const GameRecord *shown) {
     return player_game_same_package(checked, shown) &&
            strcmp(checked->iso_path, shown->iso_path) == 0 &&

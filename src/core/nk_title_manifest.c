@@ -6653,7 +6653,9 @@ bool nk_title_manifest_remove_unused_identity(const char *user_data_root, const 
     if (kind == NK_ENTRY_UNKNOWN) return false;
     if (kind != NK_ENTRY_FILE) return true;
     if (!package_disc_has_none(user_data_root, disc)) return true;
-    if (nk_remove_utf8(file) != 0 && !nk_platform_path_missing(file)) return false;
+    /* A plain file, established above. Deleted as Remove deletes a package's files, so a
+     * read-only one goes on Windows too. */
+    if (!nk_platform_remove_tree(file, NULL)) return false;
     /* Only an empty folder goes: anything else in it is not this record. */
     (void)nk_platform_remove_empty_dir(parent);
     return true;
@@ -7209,6 +7211,9 @@ static bool package_import_install_identity(const char *root, const char *disc,
     int moved = nk_rename_noreplace_utf8(source, target);
     if (moved < 0) return false;
     if (moved > 0) {
+#if defined(NK_TITLE_MANIFEST_TEST_SEAMS)
+        if (s_android_inbox_checkpoint) s_android_inbox_checkpoint(s_android_inbox_checkpoint_ctx);
+#endif
         /* Also handles retry after an interrupted import published the identity
          * before its package. A differing record is replaced only when no installed
          * package needs it any more; the check is made again here, just before. */

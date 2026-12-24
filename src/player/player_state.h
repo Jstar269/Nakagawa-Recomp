@@ -3150,6 +3150,9 @@ bool player_android_inbox_library_path(const PlayerApp *app, char *out, size_t o
    (`inbox_imported`), no longer holds, so it reads as being checked again, with no
    offer. True when it changed the report. */
 bool player_android_inbox_pending(NkAndroidInboxReport *report);
+/* True for the first report of a folder that can't be read, false for every later one, whatever
+   came between: the player's log says it once per run (#5902). `logged` remembers it. */
+bool player_android_inbox_log_unreadable(const NkAndroidInboxReport *report, bool *logged);
 bool player_android_inbox_same_game(const GameRecord *checked, const GameRecord *shown);
 /* What the title page says, in the order it is drawn; NULL lines are not drawn. Replace
    and play (`replace`, its line; the page draws the button with it) is offered only for

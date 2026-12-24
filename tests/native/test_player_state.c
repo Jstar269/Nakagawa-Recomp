@@ -7321,6 +7321,13 @@ static uint8_t *bundle_test_pack(const char *source, const char *disc, size_t *o
     return buf;
 }
 
+#if defined(NK_TITLE_MANIFEST_TEST_SEAMS)
+/* Another build's package arrives while an import is under way. */
+static void android_import_late_package(void *ctx) {
+    assert(nk_platform_mkdir_p_private((const char *)ctx));
+}
+#endif
+
 static void test_android_package_import_validates_before_publish(void) {
     const NkTitleEntry *title = NULL;
     for (int i = 0; i < nk_title_catalog_count && !title; i++) {
@@ -7459,6 +7466,21 @@ static void test_android_package_import_validates_before_publish(void) {
        behind, is replaced. */
     snprintf(enhanced, sizeof(enhanced), "%s/TEST05902", packages);
     assert(nk_platform_mkdir_p_private(enhanced));
+#if defined(NK_TITLE_MANIFEST_TEST_SEAMS)
+    /* A package of the disc that appears after the check and before the replacement still
+       keeps its record: the look at packages/ is made again just before. */
+    char late[NK_MAX_PATH + 80];
+    snprintf(late, sizeof(late), "%s/%s-enhanced-culling", packages, disc);
+    nk_title_manifest_test_set_android_inbox_checkpoint(android_import_late_package, late);
+    assert(!nk_title_manifest_import_android_package(inbox, destination, disc, title->id,
+        false, "EBOOT.BIN", "1.00", iso, SR_CPUSTATE_ABI_VERSION, reason, sizeof(reason)));
+    nk_title_manifest_test_set_android_inbox_checkpoint(NULL, NULL);
+    assert(nk_platform_dir_exists(late) && nk_platform_path_missing(installed));
+    saved = read_text_file(identity);
+    assert(saved && strcmp(saved, "different identity") == 0);
+    free(saved);
+    assert(nk_platform_remove_tree(late, NULL));
+#endif
     assert(nk_title_manifest_import_android_package(inbox, destination, disc, title->id,
         false, "EBOOT.BIN", "1.00", iso, SR_CPUSTATE_ABI_VERSION, reason, sizeof(reason)));
     assert(nk_platform_remove_tree(enhanced, NULL));
@@ -8019,17 +8041,17 @@ static void android_inbox_restore(void *ctx) {
     write_text_file(restore->path, restore->bytes);
 }
 
-/* #4498 round 3 (MEDIUM): a result holds only for files that were read and did not change.
-   A file that is there but cannot be opened, or that changes on either side or on the disc
-   while the check runs, gives no final result; an oversized identity record is not hashed
-   again on every look. */
 /* The folder android_inbox_deny_folder answers for, as if the system refused to search it. */
 static const char *g_android_inbox_denied;
 
+/* The player joins with '\' on Windows and the fixtures with '/', so the two are one separator. */
 static bool android_inbox_deny_folder(const char *folder) {
-    size_t length = strlen(g_android_inbox_denied);
-    return strncmp(folder, g_android_inbox_denied, length) == 0 &&
-           (folder[length] == '\0' || folder[length] == '/' || folder[length] == '\\');
+    const char *denied = g_android_inbox_denied;
+    for (; *denied; ++denied, ++folder) {
+        bool separators = (*denied == '/' || *denied == '\\') && (*folder == '/' || *folder == '\\');
+        if (*folder != *denied && !separators) return false;
+    }
+    return *folder == '\0' || *folder == '/' || *folder == '\\';
 }
 
 /* One look at an inbox with a folder that can't be read: its own answer, never final, and no
@@ -8045,6 +8067,10 @@ static void assert_android_inbox_unreadable(const char *inbox, const char *root,
     assert_android_inbox_notice(game, &report);
 }
 
+/* #4498 round 3 (MEDIUM): a result holds only for files that were read and did not change.
+   A file that is there but cannot be opened, or that changes on either side or on the disc
+   while the check runs, gives no final result; an oversized identity record is not hashed
+   again on every look. */
 static void test_android_inbox_results_hold_only_while_read(void) {
     const NkTitleEntry *title = NULL;
     for (int i = 0; i < nk_title_catalog_count && !title; i++) {
@@ -8127,6 +8153,17 @@ static void test_android_inbox_results_hold_only_while_read(void) {
     g_android_inbox_denied = package;
     assert_android_inbox_unreadable(inbox, destination, &game);
     nk_title_manifest_test_folder_denied = NULL;
+    /* The log says it once per run, also after another game's page had a result between. */
+    bool logged = false;
+    NkAndroidInboxReport look = {.result = NK_ANDROID_INBOX_NONE};
+    assert(!player_android_inbox_log_unreadable(&look, &logged));
+    look.result = NK_ANDROID_INBOX_UNREADABLE;
+    assert(player_android_inbox_log_unreadable(&look, &logged));
+    assert(!player_android_inbox_log_unreadable(&look, &logged));
+    look.result = NK_ANDROID_INBOX_NONE;
+    assert(!player_android_inbox_log_unreadable(&look, &logged));
+    look.result = NK_ANDROID_INBOX_UNREADABLE;
+    assert(!player_android_inbox_log_unreadable(&look, &logged));
 #if !defined(_WIN32) && !defined(_WIN64)
     if (geteuid() != 0) {
         for (size_t i = 0; i < sizeof(denied) / sizeof(denied[0]); ++i) {
@@ -16774,6 +16811,11 @@ static void test_removal_keeps_a_record_something_needs(void) {
     assert(nk_title_manifest_remove_unused_identity(f.build_root, "RMVE05902"));
     assert(nk_platform_file_exists(record));
     assert(nk_platform_remove_tree(path, NULL));
+#if defined(_WIN32) || defined(_WIN64)
+    /* A read-only record, as data restored from a backup can have it, goes like a read-only
+       file of a package. Failing before: it could not be deleted, so the game stayed. */
+    assert(SetFileAttributesA(record, FILE_ATTRIBUTE_READONLY));
+#endif
     assert(nk_title_manifest_remove_unused_identity(f.build_root, "RMVE05902"));
     assert(nk_platform_path_missing(record));
     assert(nk_title_manifest_remove_unused_identity(f.build_root, "RMVE05902"));

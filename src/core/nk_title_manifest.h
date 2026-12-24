@@ -564,7 +564,8 @@ extern bool (*nk_title_manifest_test_folder_denied)(const char *folder);
    after that fails, 8 the packages folder's sync after both moves (0 turns it off). */
 void nk_title_manifest_test_fail_android_replace_steps(unsigned steps);
 /* Runs where the inbox comparison has its result and is about to read every input's
-   stamp again before giving it. */
+   stamp again before giving it, and where Import has found a record in the library and is
+   about to look again whether it may replace it. */
 void nk_title_manifest_test_set_android_inbox_checkpoint(
     NkPackageValidationCheckpointFn checkpoint, void *ctx);
 /* How many files package_hash_file has hashed in this process. */
