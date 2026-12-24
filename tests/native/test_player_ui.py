@@ -3621,6 +3621,7 @@ class NativePlayerUiTests(unittest.TestCase):
     FIND = str(0x1007)
     FIND_DONE = str(0x1008)
     FIND_KEY_Q = str(0x1080 + 10)
+    TAB_SETTINGS = str(0x0F03)
 
     def test_next_ui_find_from_the_keyboard(self) -> None:
         """'/' opens the find box on DONE; typing filters the library (D is typed,
@@ -3753,6 +3754,35 @@ class NativePlayerUiTests(unittest.TestCase):
             assert isinstance(frames, list)
             self.assertEqual(frames[-1]["next_route"], "2", "the game's page is open")
             self.assertTrue(all(frame["picker"] == "0" for frame in frames))
+
+    @staticmethod
+    def text_input_states(run: dict[str, object]) -> list[str]:
+        """Whether SDL's text input was on, each time it changed."""
+        return re.findall(r"^\[PLAYER_UI_TEST\] text_input frame=\d+ active=([01])\r?$",
+                          str(run["stdout"]), re.M)
+
+    def test_next_ui_find_under_settings_takes_no_keys(self) -> None:
+        """#5916: Settings opened over the find box takes the keys: a letter does not reach the
+        box, SDL's text input stops, and one Esc (or Backspace) closes Settings. The box then
+        shows its text again. Failing before: the letter went into the hidden box, and Esc
+        closed the box and left Settings open."""
+        for back in ("KEY_ESCAPE", "KEY_BACKSPACE"):
+            with self.subTest(back=back):
+                run = self.next_ui_run(
+                    "library",
+                    ("WAIT_MS=1000", "KEY_SLASH", "WAIT_MS=100", "TEXT=title", "WAIT_MS=100",
+                     f"MOUSE_ON={self.TAB_SETTINGS}", "MOUSE_DOWN", "MOUSE_UP",
+                     "WAIT_VIEW=settings,5000", "WAIT_MS=100", "KEY_X", "TEXT=x", back,
+                     "WAIT_MS=200"), library_titles=4)
+                self.assertEqual([view for view, _ in self.screens(run)],
+                                 ["library", "settings", "library"])
+                self.assertEqual(self.find_states(run), ["", "title"], "the box kept its text")
+                frames = run["frames"]
+                assert isinstance(frames, list)
+                self.assertRegex(str(run["stdout"]).split("view=settings")[-1],
+                                 r"find_box frame=\d+ text_hex=" + b"title".hex(),
+                                 "the box is there again after Settings")
+                self.assertEqual(self.text_input_states(run), ["0", "1", "0", "1"])
 
     def test_next_ui_find_stops_at_its_cap(self) -> None:
         """#2206: what a hardware keyboard types into the find box goes through the shared

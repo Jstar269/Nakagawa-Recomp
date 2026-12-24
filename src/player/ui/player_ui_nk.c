@@ -4016,9 +4016,19 @@ bool player_ui_nk_nickname_open(const PlayerUiNk *player) {
     return player != NULL && player->ready && player->nickname_open;
 }
 
+/* Whether `route` is the page on the screen while `view` shows: a flow view (Settings, an
+   error card) is drawn over the routes and leaves them as they were. */
+static bool player_ui_route_shown(const PlayerUiNk *player, PlayerUiRoute route, PlayerView view) {
+    return nk_ui_router_current(player->router) == route && !player_ui_nk_flow_view(view);
+}
+
+/* The find box is open and on the screen: only then does it take keys and text input. */
+static bool player_ui_find_shown(const PlayerUiNk *player, PlayerView view) {
+    return player->find_open && player_ui_route_shown(player, PLAYER_UI_ROUTE_LIBRARY, view);
+}
+
 bool player_ui_nk_find_open(const PlayerUiNk *player) {
-    return player != NULL && player->ready && player->find_open &&
-           nk_ui_router_current(player->router) == PLAYER_UI_ROUTE_LIBRARY;
+    return player != NULL && player->ready && player_ui_find_shown(player, player->last_view);
 }
 
 /* A text box (the find box, the nickname editor) takes what is typed: SDL's text
@@ -4182,10 +4192,8 @@ static bool player_ui_take_event(PlayerUiNk *player, const SDL_Event *event, boo
             return true;
         }
     } else if (event->type == SDL_EVENT_KEY_DOWN && !event->key.repeat &&
-               /* Only on the library itself: a flow view (Settings, the build tools question
-                  a queued build asks, an error card) is drawn over the library route (#5024). */
-               !player_ui_nk_flow_view(player->last_view) &&
-               nk_ui_router_current(player->router) == PLAYER_UI_ROUTE_LIBRARY &&
+               /* Only on the library itself, not under Settings or a card (#5024). */
+               player_ui_route_shown(player, PLAYER_UI_ROUTE_LIBRARY, player->last_view) &&
                player->library_game_total > 0u &&
                (event->key.key == SDLK_SLASH ||
                 (event->key.key == SDLK_F && (event->key.mod & SDL_KMOD_CTRL) != 0))) {
@@ -5664,10 +5672,12 @@ bool player_ui_nk_render(PlayerUiNk *player, PlayerApp *app,
         return false;
     }
     (void)SDL_GetWindowSize(window, &window_w, &window_h);
-    if ((player_ui_nk_find_open(player) || player->nickname_open) != player->find_text_input) {
-        /* SDL's text input is on while the find box or the nickname editor is
-           open, so typing (and an input method's text) reaches it; off otherwise. */
-        player->find_text_input = player_ui_nk_find_open(player) || player->nickname_open;
+    const bool text_input = player_ui_find_shown(player, app->active_view) || player->nickname_open;
+    if (text_input != player->find_text_input) {
+        /* SDL's text input is on while the find box or the nickname editor is on the
+           screen, so typing (and an input method's text) reaches it; off otherwise, or a
+           phone's keyboard would stay up over another page. */
+        player->find_text_input = text_input;
         if (player->find_text_input) {
             (void)SDL_StartTextInput(window);
         } else {

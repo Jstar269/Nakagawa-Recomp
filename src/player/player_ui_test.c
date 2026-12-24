@@ -1341,6 +1341,13 @@ void player_ui_test_report_frame(int frame_number, const PlayerApp *app,
             printf("[PLAYER_UI_TEST] touch frame=%d active=%d\n", frame_number, touch);
             last_touch = touch;
         }
+        /* SDL's text input, which opens a phone's keyboard, each time it changes. */
+        static int last_text_input = -1;
+        int text_input = SDL_TextInputActive(SDL_GetRenderWindow(renderer)) ? 1 : 0;
+        if (text_input != last_text_input) {
+            printf("[PLAYER_UI_TEST] text_input frame=%d active=%d\n", frame_number, text_input);
+            last_text_input = text_input;
+        }
         /* The library's find box (#2206) while it is open, in hex the same way. */
         const char *find = player_ui_nk_test_find(g_ui_test_next_ui);
         if (find != NULL) {

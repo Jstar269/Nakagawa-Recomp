@@ -2246,8 +2246,9 @@ void player_ui_nk_hold_clock(PlayerUiNk *player, double now_s);
 /* True when the launcher draws this view. Every PlayerView is drawn by it: the
    shipped player has no other launcher. */
 bool player_ui_nk_draws_view(int view);
-/* True while the library's find box is open on the library: what the keyboard
-   types goes into it, so the host's letter shortcuts and Backspace-as-Back wait. */
+/* True while the library's find box is open and on the screen: what the keyboard types
+   goes into it, so the host's letter shortcuts and Backspace-as-Back wait. Under Settings
+   or a card it keeps its text and takes nothing. */
 bool player_ui_nk_find_open(const PlayerUiNk *player);
 /* A pick belongs to the Saves card that opened it, through both Add questions. */
 bool player_ui_nk_holds_save_pick(const PlayerUiNk *player, const PlayerApp *app);
