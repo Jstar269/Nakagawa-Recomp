@@ -629,6 +629,8 @@ void nk_platform_file_lock_release(NkFileLock *lock);
    descriptor (nk_platform_spawn_locked_process) keeps the lock until it exits. Win32 has no
    inherited reference, so this is nk_platform_file_lock_release there. */
 void nk_platform_file_lock_drop(NkFileLock *lock);
+/* A worker's pause between two tries, under a second. Never on the thread that draws. */
+void nk_platform_sleep_ms(unsigned ms);
 
 /* Structured path routing */
 bool nk_platform_get_path(NkPathType type, char *out_path, size_t max_len);

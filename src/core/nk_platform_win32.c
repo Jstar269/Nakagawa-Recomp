@@ -1553,6 +1553,10 @@ void nk_platform_file_lock_drop(NkFileLock *lock) {
     nk_platform_file_lock_release(lock);
 }
 
+void nk_platform_sleep_ms(unsigned ms) {
+    Sleep(ms < 1000u ? ms : 999u);
+}
+
 /* FNV-1a over the name as Windows compares paths: ASCII case folded, '/' read as '\\', and
    trailing separators dropped. */
 static unsigned long long single_instance_hash(const char *name) {

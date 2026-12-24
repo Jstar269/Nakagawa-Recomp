@@ -943,6 +943,11 @@ void nk_platform_file_lock_drop(NkFileLock *lock) {
     lock->held = false;
 }
 
+void nk_platform_sleep_ms(unsigned ms) {
+    struct timespec pause = {0, (long)(ms < 1000u ? ms : 999u) * 1000000L};
+    (void)nanosleep(&pause, NULL);
+}
+
 static char s_app_data_dir_override[NK_MAX_PATH];
 
 bool nk_platform_set_app_data_dir_override(const char *path) {

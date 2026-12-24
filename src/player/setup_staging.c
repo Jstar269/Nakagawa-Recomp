@@ -35,7 +35,6 @@
 #include <fcntl.h>
 #include <sys/file.h>
 #include <sys/stat.h>
-#include <time.h>
 #include <unistd.h>
 #endif
 
@@ -2324,15 +2323,6 @@ struct PlayerStageImportHold {
 
 #define STAGE_IMPORT_HOLD_POLL_MS 20u
 
-static void stage_import_hold_pause(void) {
-#if defined(_WIN32) || defined(_WIN64)
-    Sleep(STAGE_IMPORT_HOLD_POLL_MS);
-#else
-    struct timespec pause = { 0, (long)STAGE_IMPORT_HOLD_POLL_MS * 1000000L };
-    (void)nanosleep(&pause, NULL);
-#endif
-}
-
 int player_stage_hold_imports(PlayerStageImportHold **hold, unsigned wait_ms,
                               bool (*go_on)(void *ctx), void *go_on_ctx) {
     char root[NK_MAX_PATH], dir[NK_MAX_PATH];
@@ -2348,7 +2338,7 @@ int player_stage_hold_imports(PlayerStageImportHold **hold, unsigned wait_ms,
         unsigned waited = 0u;
         while ((acquired = stage_lock_acquire(dir, held->lock_path, &held->lock)) == 0 &&
                waited < wait_ms && (!go_on || go_on(go_on_ctx))) {
-            stage_import_hold_pause();
+            nk_platform_sleep_ms(STAGE_IMPORT_HOLD_POLL_MS);
             waited += STAGE_IMPORT_HOLD_POLL_MS;
         }
     }
