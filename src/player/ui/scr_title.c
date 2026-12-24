@@ -6,6 +6,7 @@
    Layout follows the design system (docs/PLAYER_UI_DESIGN.md). */
 
 #include "player_ui_nk.h"
+#include "nk_adhoc_relay.h"
 #include "nk_steam_shortcuts.h"
 #include "nk_ui_text.h"
 #include "nk_ui_widgets.h"
@@ -61,6 +62,8 @@
 #define TITLE_ID_LOCAL_PLAY TITLE_ID(0x000075u) /* Local play: this game hosts the room */
 #define TITLE_ID_WONT_BOOT_BUILD TITLE_ID(0x000076u)
 #define TITLE_ID_PLAYERS TITLE_ID(0x000077u) /* how many people play this game online */
+#define TITLE_ID_PLAYERS_TEXT TITLE_ID(0x000092u)
+#define TITLE_ID_PLAYERS_MOST TITLE_ID(0x000093u)
 #define TITLE_ID_FONT_NOTE TITLE_ID(0x000078u)
 #define TITLE_ID_FONT_EYEBROW TITLE_ID(0x000079u)
 #define TITLE_ID_FONT_TEXT TITLE_ID(0x00007Au)
@@ -687,6 +690,40 @@ static bool title_mode_button(NkUi *ui, NkUiFlowRow *flow, const PlayerUiTitle *
     return nk_ui_button(ui, PLAYER_UI_ID_TITLE_ACE, label, flags);
 }
 
+/* How many people play this game online now (#5842), and the server where the most do with
+   Switch server, which opens that server's Online play card. Never the default focus. */
+static void title_players(NkUi *ui, const PlayerUiTitleModel *model, PlayerUiAction *result) {
+    const NkUiTheme *theme = nk_ui_theme(ui);
+    const char *name = safe_text(model->title->title, NK_UI_STR(TITLE_UNTITLED_GAME));
+    char line[NK_MAX_TITLE_LEN + 64u];
+    NkUiLayout column = layout_make(NK_UI_LAYOUT_COLUMN, sizing_grow(), sizing_fit(),
+                                    NK_UI_SPACE_2);
+    if (model->online_players == 0u && !model->online_nobody && !model->online_unavailable) return;
+    if (!nk_ui_begin_container(ui, TITLE_ID_PLAYERS, &column, NULL)) return;
+    if (model->online_players > 0u) {
+        (void)snprintf(line, sizeof(line), NK_UI_STR(TITLE_PLAYERS_FORMAT), model->online_players,
+                       name);
+    } else if (model->online_nobody) {
+        (void)snprintf(line, sizeof(line), NK_UI_STR(TITLE_PLAYERS_NOBODY_FORMAT), name);
+    } else {
+        (void)snprintf(line, sizeof(line), "%s", NK_UI_STR(TITLE_PLAYERS_UNAVAILABLE));
+    }
+    nk_ui_text_role(ui, TITLE_ID_PLAYERS_TEXT, line, NK_UI_TYPE_BODY_S,
+                    model->online_players > 0u ? theme->paper : theme->muted);
+    if (model->online_players > 0u && model->online_most_host != NULL) {
+        char most[NK_ADHOC_SERVER_MAX_LEN + 64u];
+        (void)snprintf(most, sizeof(most), NK_UI_STR(TITLE_PLAYERS_MOST_FORMAT),
+                       model->online_most_host);
+        nk_ui_text_role(ui, TITLE_ID_PLAYERS_MOST, most, NK_UI_TYPE_BODY_S, theme->muted);
+        if (nk_ui_button(ui, PLAYER_UI_ID_TITLE_SWITCH_SERVER, NK_UI_STR(TITLE_PLAYERS_SWITCH),
+                         NK_UI_BUTTON_SMALL | NK_UI_BUTTON_NOT_DEFAULT)) {
+            *result = action(PLAYER_UI_ACTION_SWITCH_ONLINE_SERVER, model->title_index,
+                             PLAYER_UI_PRIMARY_NONE);
+        }
+    }
+    nk_ui_end_container(ui);
+}
+
 PlayerUiAction player_ui_screen_title(NkUi *ui,
                                       const PlayerUiTitleModel *model) {
     const NkUiTheme *theme;
@@ -944,14 +981,7 @@ PlayerUiAction player_ui_screen_title(NkUi *ui,
                 nk_ui_text_role(ui, TITLE_ID_LOCAL_PLAY, model->local_play_line, NK_UI_TYPE_BODY_S,
                                 theme->accent_dark);
             }
-            /* How many people play this game online now (#5842). */
-            if (model->online_players > 0u) {
-                char line[NK_MAX_TITLE_LEN + 64u];
-                (void)snprintf(line, sizeof(line), NK_UI_STR(TITLE_PLAYERS_FORMAT),
-                               model->online_players,
-                               safe_text(model->title->title, NK_UI_STR(TITLE_UNTITLED_GAME)));
-                nk_ui_text_role(ui, TITLE_ID_PLAYERS, line, NK_UI_TYPE_BODY_S, theme->paper);
-            }
+            title_players(ui, model, &result);
             /* Rated as not starting (#5355): building stays possible, so the page says right
                above the build button that the game may not start up yet. */
             if (model->recorded_no_start &&

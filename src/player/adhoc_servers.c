@@ -46,33 +46,29 @@ static const char s_shipped_json[] =
     "]}\n";
 
 /* The https:// status addresses of the servers above, from PPSSPP's public list
- * (metadata.ppsspp.org/adhoc-servers.json) as it stood on 2026-12-24. The others publish none, or
- * plain HTTP only. */
-static const NkAdhocStatusSource s_shipped_status[] = {
-    {"socom.cc", NK_ADHOC_STATUS_XML, "www.socom.cc",
-     "https://www.socom.cc/status.xml"},
-    {"psp.mgn.pub", NK_ADHOC_STATUS_JSON, "po.mgn.pub",
-     "https://po.mgn.pub/"},
-    {"eahub.eu", NK_ADHOC_STATUS_JSON, "adhoc.eahub.eu",
-     "https://adhoc.eahub.eu/data.json"},
-    {"relay-sa.arenaanywhere.site", NK_ADHOC_STATUS_JSON, "relay-sa.arenaanywhere.site",
+ * (metadata.ppsspp.org/adhoc-servers.json) as it stood on 2026-12-24, so the selected server's count
+ * needs no list download. The others publish none, or plain HTTP only. */
+static const struct {
+    const char *host;
+    NkAdhocStatusFormat format;
+    const char *url;
+} s_shipped_status[] = {
+    {"socom.cc", NK_ADHOC_STATUS_XML, "https://www.socom.cc/status.xml"},
+    {"psp.mgn.pub", NK_ADHOC_STATUS_JSON, "https://po.mgn.pub/"},
+    {"eahub.eu", NK_ADHOC_STATUS_JSON, "https://adhoc.eahub.eu/data.json"},
+    {"relay-sa.arenaanywhere.site", NK_ADHOC_STATUS_JSON,
      "https://relay-sa.arenaanywhere.site/data.json"},
-    {"relay.arenaanywhere.site", NK_ADHOC_STATUS_JSON, "relay.arenaanywhere.site",
+    {"relay.arenaanywhere.site", NK_ADHOC_STATUS_JSON,
      "https://relay.arenaanywhere.site/data.json"},
-    {"relay-asia.arenaanywhere.site", NK_ADHOC_STATUS_JSON, "relay-asia.arenaanywhere.site",
+    {"relay-asia.arenaanywhere.site", NK_ADHOC_STATUS_JSON,
      "https://relay-asia.arenaanywhere.site/data.json"},
-    {"adhoc.gamesnexus.ovh", NK_ADHOC_STATUS_JSON, "adhoc.gamesnexus.ovh",
-     "https://adhoc.gamesnexus.ovh/data.json"},
-    {"cvn-play.top", NK_ADHOC_STATUS_JSON, "adhoc.cvn-play.top",
-     "https://adhoc.cvn-play.top/data.json"},
-    {"cat.wjg.jp", NK_ADHOC_STATUS_JSON, "cat.wjg.jp",
-     "https://cat.wjg.jp/data.json"},
-    {"brazil-01.sprawl-relay.link", NK_ADHOC_STATUS_JSON, "status-brazil-01.sprawl-relay.link",
+    {"adhoc.gamesnexus.ovh", NK_ADHOC_STATUS_JSON, "https://adhoc.gamesnexus.ovh/data.json"},
+    {"cvn-play.top", NK_ADHOC_STATUS_JSON, "https://adhoc.cvn-play.top/data.json"},
+    {"cat.wjg.jp", NK_ADHOC_STATUS_JSON, "https://cat.wjg.jp/data.json"},
+    {"brazil-01.sprawl-relay.link", NK_ADHOC_STATUS_JSON,
      "https://status-brazil-01.sprawl-relay.link?format=aemu"},
-    {"pspbrasil.duckdns.org", NK_ADHOC_STATUS_JSON, "pspbrasil.duckdns.org",
-     "https://pspbrasil.duckdns.org/data.json"},
-    {"132.226.189.224", NK_ADHOC_STATUS_JSON, "132.226.189.224",
-     "https://132.226.189.224/data.json"},
+    {"pspbrasil.duckdns.org", NK_ADHOC_STATUS_JSON, "https://pspbrasil.duckdns.org/data.json"},
+    {"132.226.189.224", NK_ADHOC_STATUS_JSON, "https://132.226.189.224/data.json"},
 };
 
 const char *nk_adhoc_list_status_text(NkAdhocListStatus status) {
@@ -140,6 +136,23 @@ static bool optional_string(const NkJsonNode *entry, const char *key, const char
     if (!nk_json_is_string(node)) return false;
     *out = nk_json_get_string(node);
     return *out != NULL;
+}
+
+/* The entry's status address, data.json before XML. One that may not be asked is only left out:
+   the server itself stays in the list. */
+static void entry_status(const NkJsonNode *entry, NkAdhocStatusSource *out) {
+    static const struct {
+        const char *key;
+        NkAdhocStatusFormat format;
+    } forms[] = {{"status_data_json", NK_ADHOC_STATUS_JSON}, {"status_xml", NK_ADHOC_STATUS_XML}};
+    for (size_t i = 0; i < sizeof(forms) / sizeof(forms[0]); i++) {
+        const NkJsonNode *node = nk_json_obj_get(entry, forms[i].key);
+        const char *url = node && nk_json_is_string(node) ? nk_json_get_string(node) : NULL;
+        if (!url || !nk_adhoc_status_url_ok(url, NULL, 0u)) continue;
+        out->format = forms[i].format;
+        snprintf(out->url, sizeof(out->url), "%s", url);
+        return;
+    }
 }
 
 NkAdhocListStatus nk_adhoc_list_parse(const char *text, size_t len, NkAdhocServerList *out,
@@ -226,6 +239,7 @@ NkAdhocListStatus nk_adhoc_list_parse(const char *text, size_t len, NkAdhocServe
                 snprintf(e->host, sizeof(e->host), "%s", host);
                 snprintf(e->name, sizeof(e->name), "%s", name[0] ? name : host);
                 snprintf(e->location, sizeof(e->location), "%s", location);
+                entry_status(entry, &e->status);
                 continue;
             }
         }
@@ -357,15 +371,20 @@ NkAdhocListStatus nk_adhoc_list_fetch(PackageHttpOpen transport, void *transport
 /* A game's discs that meet online, and the names that mean this game and no other PSP game. The
  * discs and the first name are those of PPSSPP's ad hoc server (Core/HLE/proAdhocServer.cpp, its
  * productids and crosslinks, which join UCJS10101 and UCES01420 to UCUS98701); the other names, and
- * the two serials of the Japanese disc's other editions, are Redump's. */
+ * the two serials of the Japanese disc's other editions, are Redump's. `word` is in every known name
+ * of the game: a name that holds it and is not in the list may be this game, so "nobody" is then not
+ * said. */
 static const struct {
     const char *discs[5];
     const char *names[4];
-} s_title_groups[NK_ADHOC_TITLE_GROUPS] = {
+    const char *word;
+} s_title_groups[] = {
     {{"UCUS98701", "UCES01420", "UCJS10101", "UCAS40293", "UCJS18049"},
      {"Everybody's Tennis", "Hot Shots Tennis: Get a Grip", "Hot Shots Tennis - Get a Grip",
-      "Minna no Tennis Portable"}},
+      "Minna no Tennis Portable"},
+     "tennis"},
 };
+#define TITLE_GROUP_COUNT (sizeof(s_title_groups) / sizeof(s_title_groups[0]))
 #define TITLE_GROUP_DISCS (sizeof(s_title_groups[0].discs) / sizeof(s_title_groups[0].discs[0]))
 #define TITLE_GROUP_NAMES (sizeof(s_title_groups[0].names) / sizeof(s_title_groups[0].names[0]))
 
@@ -373,6 +392,7 @@ const char *nk_adhoc_status_result_name(NkAdhocStatusResult result) {
     switch (result) {
     case NK_ADHOC_STATUS_OK: return "read";
     case NK_ADHOC_STATUS_OFF: return "not asked: Online play is off";
+    case NK_ADHOC_STATUS_NO_ADDRESS: return "not asked: no status address";
     case NK_ADHOC_STATUS_UNREACHABLE: return "no answer";
     case NK_ADHOC_STATUS_REDIRECTED: return "refused: sent from another host";
     case NK_ADHOC_STATUS_TOO_LARGE: return "refused: too large";
@@ -383,34 +403,150 @@ const char *nk_adhoc_status_result_name(NkAdhocStatusResult result) {
     return "unknown";
 }
 
-const NkAdhocStatusSource *nk_adhoc_status_source_for(const char *server) {
-    for (size_t i = 0; server && i < sizeof(s_shipped_status) / sizeof(s_shipped_status[0]); i++) {
-        if (strcmp(s_shipped_status[i].server, server) == 0) return &s_shipped_status[i];
-    }
-    return NULL;
+void nk_adhoc_status_report_free(NkAdhocStatusReport *report) {
+    if (!report) return;
+    free(report->games);
+    memset(report, 0, sizeof(*report));
 }
 
-/* The known game with this disc ID or, for by_name, this title or disc ID: PPSSPP's server writes the
-   disc ID in place of a name it does not have. NK_ADHOC_TITLE_GROUPS when it is none of them. */
-static size_t title_group(const char *text, bool by_name) {
-    for (size_t g = 0; g < NK_ADHOC_TITLE_GROUPS; g++) {
-        for (size_t i = 0; i < TITLE_GROUP_DISCS; i++) {
-            const char *disc = s_title_groups[g].discs[i];
-            if (disc && strcmp(disc, text) == 0) return g;
-        }
-        for (size_t i = 0; by_name && i < TITLE_GROUP_NAMES; i++) {
-            const char *name = s_title_groups[g].names[i];
-            if (name && strcmp(name, text) == 0) return g;
+/* An IPv4 literal on no public network. A name that resolves to one still needs a certificate. */
+static bool special_ipv4(const char *host) {
+    unsigned part[4] = {0u, 0u, 0u, 0u};
+    size_t n = 0u;
+    for (const char *p = host; *p; p++) {
+        if (*p == '.') {
+            if (++n > 3u) return false;
+        } else if (*p >= '0' && *p <= '9' && part[n] < 1000u) {
+            part[n] = part[n] * 10u + (unsigned)(*p - '0');
+        } else {
+            return false; /* a name */
         }
     }
-    return NK_ADHOC_TITLE_GROUPS;
+    return part[0] == 0u || part[0] == 10u || part[0] == 127u || part[0] >= 224u ||
+           (part[0] == 100u && part[1] >= 64u && part[1] <= 127u) ||
+           (part[0] == 169u && part[1] == 254u) ||
+           (part[0] == 172u && part[1] >= 16u && part[1] <= 31u) ||
+           (part[0] == 192u && part[1] == 168u);
 }
 
-static bool report_add(NkAdhocStatusReport *out, size_t group, uint32_t players) {
-    if (players > NK_ADHOC_STATUS_MAX_PLAYERS - out->players) return false;
-    out->players += players;
-    if (group < NK_ADHOC_TITLE_GROUPS) out->titles[group] += players;
+bool nk_adhoc_status_url_ok(const char *url, char *host_out, size_t host_size) {
+    static const char scheme[] = "https://";
+    char host[NK_ADHOC_SERVER_MAX_LEN + 1u];
+    size_t len, host_len;
+    if (host_out && host_size) host_out[0] = '\0';
+    if (!url || strncmp(url, scheme, sizeof(scheme) - 1u) != 0) return false;
+    len = strlen(url);
+    if (len > NK_ADHOC_STATUS_URL_MAX) return false;
+    for (size_t i = 0; i < len; i++) {
+        if (url[i] <= ' ' || url[i] > '~' || url[i] == '#') return false;
+    }
+    host_len = strcspn(url + sizeof(scheme) - 1u, "/?");
+    if (host_len == 0u || host_len >= sizeof(host)) return false;
+    memcpy(host, url + sizeof(scheme) - 1u, host_len);
+    host[host_len] = '\0';
+    /* No user info and no port passes the host check. */
+    if (!nk_adhoc_relay_host_ok(host) || special_ipv4(host) ||
+        !package_builder_url_allowed(url, host)) {
+        return false;
+    }
+    if (host_out) {
+        if (host_len >= host_size) return false;
+        memcpy(host_out, host, host_len + 1u);
+    }
     return true;
+}
+
+bool nk_adhoc_status_source_for(const char *server, const NkAdhocServerList *list,
+                                NkAdhocStatusSource *out) {
+    memset(out, 0, sizeof(*out));
+    if (!server) return false;
+    for (size_t i = 0; list && i < list->count; i++) {
+        if (strcmp(list->entries[i].host, server) == 0 &&
+            list->entries[i].status.format != NK_ADHOC_STATUS_NONE) {
+            *out = list->entries[i].status;
+            return true;
+        }
+    }
+    for (size_t i = 0; i < sizeof(s_shipped_status) / sizeof(s_shipped_status[0]); i++) {
+        if (strcmp(s_shipped_status[i].host, server) == 0) {
+            out->format = s_shipped_status[i].format;
+            snprintf(out->url, sizeof(out->url), "%s", s_shipped_status[i].url);
+            return true;
+        }
+    }
+    return false;
+}
+
+/* Four capitals and five digits, as a PSP disc ID is. */
+static bool disc_id_form(const char *text) {
+    for (size_t i = 0; i < 9u; i++) {
+        if (i < 4u ? (text[i] < 'A' || text[i] > 'Z') : (text[i] < '0' || text[i] > '9'))
+            return false;
+    }
+    return text[9] == '\0';
+}
+
+static bool same_group(size_t group, const char *disc_id) {
+    for (size_t i = 0; i < TITLE_GROUP_DISCS; i++) {
+        const char *disc = s_title_groups[group].discs[i];
+        if (disc && strcmp(disc, disc_id) == 0) return true;
+    }
+    return false;
+}
+
+static bool holds_word(const char *text, const char *word) {
+    const size_t n = strlen(word);
+    for (; *text; text++) {
+        size_t i = 0u;
+        while (i < n && text[i] &&
+               (text[i] >= 'A' && text[i] <= 'Z' ? text[i] + ('a' - 'A') : text[i]) == word[i]) i++;
+        if (i == n) return true;
+    }
+    return false;
+}
+
+static NkAdhocStatusResult report_row(NkAdhocStatusReport *out, const char *disc_id, uint32_t game,
+                                      uint32_t players) {
+    NkAdhocGameCount *row;
+    if (out->count >= NK_ADHOC_STATUS_MAX_IDS) return NK_ADHOC_STATUS_TOO_LARGE;
+    if (out->count == out->capacity) {
+        const size_t capacity = out->capacity ? out->capacity * 2u : 64u;
+        NkAdhocGameCount *grown =
+            (NkAdhocGameCount *)realloc(out->games, capacity * sizeof(*grown));
+        if (!grown) return NK_ADHOC_STATUS_NO_MEMORY;
+        out->games = grown;
+        out->capacity = capacity;
+    }
+    row = &out->games[out->count++];
+    memcpy(row->disc_id, disc_id, sizeof(row->disc_id));
+    row->game = game;
+    row->players = players;
+    return NK_ADHOC_STATUS_OK;
+}
+
+static NkAdhocStatusResult report_add(NkAdhocStatusReport *out, uint32_t players) {
+    if (players > NK_ADHOC_STATUS_MAX_PLAYERS - out->players) return NK_ADHOC_STATUS_MALFORMED;
+    out->players += players;
+    return NK_ADHOC_STATUS_OK;
+}
+
+/* A game the file only names. PPSSPP's server writes the disc ID itself for a game it has no name
+   for. */
+static NkAdhocStatusResult report_named(NkAdhocStatusReport *out, const char *name, uint32_t game,
+                                        uint32_t players) {
+    if (disc_id_form(name)) return report_row(out, name, game, players);
+    for (size_t g = 0; g < TITLE_GROUP_COUNT; g++) {
+        for (size_t i = 0; i < TITLE_GROUP_NAMES; i++) {
+            const char *known = s_title_groups[g].names[i];
+            if (known && strcmp(known, name) == 0)
+                return report_row(out, s_title_groups[g].discs[0], game, players);
+        }
+    }
+    out->unplaced++;
+    for (size_t g = 0; g < TITLE_GROUP_COUNT; g++) {
+        if (holds_word(name, s_title_groups[g].word)) out->maybe_groups |= 1u << g;
+    }
+    return NK_ADHOC_STATUS_OK;
 }
 
 /* A count in digits alone: no sign, space, point or exponent. */
@@ -455,7 +591,7 @@ static NkAdhocStatusResult parse_status_json(const char *text, size_t len,
     for (size_t i = 0; result == NK_ADHOC_STATUS_OK && i < nk_json_array_count(games); i++) {
         const NkJsonNode *game = nk_json_array_get(games, i);
         const NkJsonNode *name, *ids, *groups;
-        size_t group = NK_ADHOC_TITLE_GROUPS;
+        const size_t first = out->count;
         uint32_t players = 0u;
         if (!game || !nk_json_is_object(game)) {
             result = NK_ADHOC_STATUS_MALFORMED;
@@ -470,16 +606,17 @@ static NkAdhocStatusResult parse_status_json(const char *text, size_t len,
             result = NK_ADHOC_STATUS_MALFORMED;
             break;
         }
+        result = report_add(out, players);
         for (size_t k = 0; result == NK_ADHOC_STATUS_OK && ids && k < nk_json_array_count(ids);
              k++) {
             const NkJsonNode *id = nk_json_array_get(ids, k);
             const char *disc_id = id && nk_json_is_string(id) ? nk_json_get_string(id) : NULL;
             if (!disc_id) result = NK_ADHOC_STATUS_MALFORMED;
-            else if (group == NK_ADHOC_TITLE_GROUPS) group = title_group(disc_id, false);
+            else if (players && disc_id_form(disc_id))
+                result = report_row(out, disc_id, (uint32_t)i, players);
         }
-        if (group == NK_ADHOC_TITLE_GROUPS) group = title_group(nk_json_get_string(name), true);
-        if (result == NK_ADHOC_STATUS_OK && !report_add(out, group, players))
-            result = NK_ADHOC_STATUS_MALFORMED;
+        if (result == NK_ADHOC_STATUS_OK && players && out->count == first)
+            result = report_named(out, nk_json_get_string(name), (uint32_t)i, players);
     }
     nk_json_free(root);
     return result;
@@ -656,11 +793,15 @@ static NkAdhocStatusResult parse_status_xml(const char *text, size_t len,
             }
             if (depth == 1u) {
                 char name[128];
+                NkAdhocStatusResult result;
                 if (!tag.name.text) return NK_ADHOC_STATUS_MALFORMED;
-                if (++games > NK_ADHOC_STATUS_MAX_GAMES) return NK_ADHOC_STATUS_TOO_LARGE;
+                if (games >= NK_ADHOC_STATUS_MAX_GAMES) return NK_ADHOC_STATUS_TOO_LARGE;
                 xml_name(tag.name, name, sizeof(name));
-                if (!report_add(out, title_group(name, true), players))
-                    return NK_ADHOC_STATUS_MALFORMED;
+                result = report_add(out, players);
+                if (result == NK_ADHOC_STATUS_OK && players)
+                    result = report_named(out, name, games, players);
+                if (result != NK_ADHOC_STATUS_OK) return result;
+                games++;
             }
         }
         if (!tag.empty) depth++;
@@ -693,7 +834,7 @@ NkAdhocStatusResult nk_adhoc_status_parse(NkAdhocStatusFormat format, const char
         wipe(plain, len);
         free(plain);
     }
-    if (result != NK_ADHOC_STATUS_OK) memset(out, 0, sizeof(*out));
+    if (result != NK_ADHOC_STATUS_OK) nk_adhoc_status_report_free(out);
     return result;
 }
 
@@ -703,13 +844,18 @@ NkAdhocStatusResult nk_adhoc_status_fetch(PackageHttpOpen transport, void *trans
                                           NkAdhocKeepGoing keep_going, void *keep_going_context,
                                           NkAdhocStatusReport *out) {
     PackageHttpOptions options = {NK_ADHOC_LIST_USER_AGENT, cancel};
+    char host[NK_ADHOC_SERVER_MAX_LEN + 1u];
     PackageHttpResponse response;
     NkAdhocStatusResult result = NK_ADHOC_STATUS_OK;
     char *buffer = NULL;
     size_t used = 0u;
-    if (!source || !out) return NK_ADHOC_STATUS_MALFORMED;
+    if (!out) return NK_ADHOC_STATUS_MALFORMED;
     memset(out, 0, sizeof(*out));
     if (!online_play_on) return NK_ADHOC_STATUS_OFF;
+    if (!source || source->format == NK_ADHOC_STATUS_NONE ||
+        !nk_adhoc_status_url_ok(source->url, host, sizeof(host))) {
+        return NK_ADHOC_STATUS_NO_ADDRESS;
+    }
     if (keep_going && !keep_going(keep_going_context)) return NK_ADHOC_STATUS_STOPPED;
     if (!transport) {
         transport = package_builder_native_transport();
@@ -717,11 +863,11 @@ NkAdhocStatusResult nk_adhoc_status_fetch(PackageHttpOpen transport, void *trans
     }
     if (!transport) return NK_ADHOC_STATUS_UNREACHABLE;
     memset(&response, 0, sizeof(response));
-    if (!transport(transport_context, source->url, source->host, &response)) {
+    if (!transport(transport_context, source->url, host, &response)) {
         return keep_going && !keep_going(keep_going_context) ? NK_ADHOC_STATUS_STOPPED
                                                              : NK_ADHOC_STATUS_UNREACHABLE;
     }
-    if (!response.final_url || !package_builder_url_allowed(response.final_url, source->host)) {
+    if (!response.final_url || !package_builder_url_allowed(response.final_url, host)) {
         result = NK_ADHOC_STATUS_REDIRECTED;
     } else if (response.has_content_length &&
                response.content_length > NK_ADHOC_STATUS_MAX_BYTES) {
@@ -755,64 +901,193 @@ NkAdhocStatusResult nk_adhoc_status_fetch(PackageHttpOpen transport, void *trans
     return result;
 }
 
-uint32_t nk_adhoc_status_players(const NkAdhocStatusReport *report, const char *disc_id) {
-    const size_t group = report && disc_id ? title_group(disc_id, false) : NK_ADHOC_TITLE_GROUPS;
-    return group < NK_ADHOC_TITLE_GROUPS ? report->titles[group] : 0u;
-}
-
-void nk_adhoc_counts_select(NkAdhocCountBoard *board, const char *server, uint64_t now_ms) {
-    const NkAdhocStatusSource *source = nk_adhoc_status_source_for(server);
-    NkAdhocCountServer *place = NULL;
-    board->selected = NULL;
-    if (!source) return;
-    for (size_t i = 0; i < sizeof(board->servers) / sizeof(board->servers[0]); i++) {
-        NkAdhocCountServer *held = &board->servers[i];
-        if (held->source == source) {
-            board->selected = held;
-            return;
+NkAdhocPlayers nk_adhoc_status_players(const NkAdhocStatusReport *report, const char *disc_id,
+                                       uint32_t *players) {
+    size_t group = 0u;
+    bool any = false;
+    uint32_t last_game = 0u;
+    if (players) *players = 0u;
+    if (!report || !players || !disc_id || !disc_id_form(disc_id)) return NK_ADHOC_PLAYERS_UNKNOWN;
+    while (group < TITLE_GROUP_COUNT && !same_group(group, disc_id)) group++;
+    for (size_t i = 0; i < report->count; i++) {
+        const NkAdhocGameCount *row = &report->games[i];
+        if (strcmp(row->disc_id, disc_id) != 0 &&
+            (group == TITLE_GROUP_COUNT || !same_group(group, row->disc_id))) {
+            continue;
         }
-        if (!held->source) {
-            if (!place || place->source) place = held;
-        } else if (!place && now_ms >= held->next_ms) {
-            place = held;
-        }
+        /* A game's rows stand together: two of its regions are one game. */
+        if (any && row->game == last_game) continue;
+        any = true;
+        last_game = row->game;
+        *players += row->players;
     }
-    if (!place) return;
-    memset(place, 0, sizeof(*place));
-    place->source = source;
-    board->selected = place;
-}
-
-const NkAdhocStatusSource *nk_adhoc_counts_ask(NkAdhocCountBoard *board, uint64_t now_ms) {
-    if (!board->selected || now_ms < board->selected->next_ms) return NULL;
-    board->selected->next_ms = now_ms + NK_ADHOC_STATUS_INTERVAL_MS;
-    return board->selected->source;
-}
-
-void nk_adhoc_counts_answer(NkAdhocCountBoard *board, const NkAdhocStatusSource *source,
-                            const NkAdhocStatusReport *report, uint64_t now_ms) {
-    for (size_t i = 0; source && i < sizeof(board->servers) / sizeof(board->servers[0]); i++) {
-        NkAdhocCountServer *server = &board->servers[i];
-        if (server->source != source) continue;
-        if (report) {
-            server->report = *report;
-            server->answered = true;
-            server->answered_ms = now_ms;
-        } else {
-            server->next_ms = now_ms + NK_ADHOC_STATUS_RETRY_MS;
-        }
+    if (any) return NK_ADHOC_PLAYERS_SOME;
+    if (report->unplaced == 0u ||
+        (group < TITLE_GROUP_COUNT && !(report->maybe_groups & (1u << group)))) {
+        return NK_ADHOC_PLAYERS_NOBODY;
     }
+    return NK_ADHOC_PLAYERS_UNKNOWN;
+}
+
+bool nk_adhoc_game_plays_online(const char *disc_id) {
+    for (size_t g = 0; disc_id && g < TITLE_GROUP_COUNT; g++) {
+        if (same_group(g, disc_id)) return true;
+    }
+    return false;
+}
+
+/* ---- the servers asked, and when ----------------------------------------------------------- */
+
+static void count_server_forget(NkAdhocCountServer *server) {
+    nk_adhoc_status_report_free(&server->report);
+    server->answered = false;
+    server->failed = false;
 }
 
 void nk_adhoc_counts_clear(NkAdhocCountBoard *board) {
-    for (size_t i = 0; i < sizeof(board->servers) / sizeof(board->servers[0]); i++)
-        board->servers[i].answered = false;
+    for (size_t i = 0; board && i < board->held; i++) count_server_forget(&board->servers[i]);
 }
 
-const NkAdhocStatusReport *nk_adhoc_counts_now(const NkAdhocCountBoard *board, uint64_t now_ms) {
-    const NkAdhocCountServer *server = board ? board->selected : NULL;
-    return server && server->answered && now_ms - server->answered_ms < NK_ADHOC_STATUS_KEEP_MS
-               ? &server->report : NULL;
+static bool board_same(const NkAdhocCountServer *server, const char *host,
+                       const NkAdhocStatusSource *source) {
+    return strcmp(server->host, host) == 0 && server->source.format == source->format &&
+           strcmp(server->source.url, source->url) == 0;
+}
+
+/* Puts one server at `at`, taking what the board already knows of it. */
+static void board_place(NkAdhocCountBoard *board, size_t at, const char *host,
+                        const NkAdhocStatusSource *source) {
+    NkAdhocCountServer held;
+    for (size_t i = at; i < board->held; i++) {
+        if (!board_same(&board->servers[i], host, source)) continue;
+        if (i == at) return;
+        held = board->servers[at];
+        board->servers[at] = board->servers[i];
+        board->servers[i] = held;
+        return;
+    }
+    if (at < board->held) {
+        /* Another server stands here: it moves to the end, or goes when the board is full. */
+        if (board->held < sizeof(board->servers) / sizeof(board->servers[0]))
+            board->servers[board->held++] = board->servers[at];
+        else count_server_forget(&board->servers[at]);
+    } else {
+        board->held = at + 1u;
+    }
+    memset(&board->servers[at], 0, sizeof(board->servers[at]));
+    snprintf(board->servers[at].host, sizeof(board->servers[at].host), "%s", host);
+    board->servers[at].source = *source;
+}
+
+void nk_adhoc_counts_set_servers(NkAdhocCountBoard *board, const char *selected,
+                                 const NkAdhocServerList *list) {
+    NkAdhocStatusSource source;
+    size_t placed = 0u;
+    if (!board || !selected) return;
+    (void)nk_adhoc_status_source_for(selected, list, &source);
+    board_place(board, placed++, selected, &source);
+    for (size_t i = 0; list && i < list->count; i++) {
+        const NkAdhocListEntry *entry = &list->entries[i];
+        bool held = entry->status.format == NK_ADHOC_STATUS_NONE;
+        for (size_t k = 0; k < placed && !held; k++) {
+            held = strcmp(board->servers[k].host, entry->host) == 0 ||
+                   strcmp(board->servers[k].source.url, entry->status.url) == 0;
+        }
+        if (!held) board_place(board, placed++, entry->host, &entry->status);
+    }
+    board->count = placed;
+    for (size_t i = placed; i < board->held; i++) count_server_forget(&board->servers[i]);
+}
+
+size_t nk_adhoc_counts_due(const NkAdhocCountBoard *board, uint64_t now_ms, bool game_page,
+                           size_t *out, size_t cap) {
+    size_t due = 0u;
+    for (size_t i = 0; board && i < board->count && due < cap; i++) {
+        const NkAdhocCountServer *server = &board->servers[i];
+        if (i > 0u && !game_page) break;
+        if (server->source.format == NK_ADHOC_STATUS_NONE ||
+            (server->asked && now_ms < server->next_ms)) {
+            continue;
+        }
+        out[due++] = i;
+    }
+    return due;
+}
+
+void nk_adhoc_counts_not_asked(NkAdhocCountBoard *board, const char *url) {
+    for (size_t i = 0; board && url && i < board->held; i++) {
+        if (strcmp(board->servers[i].source.url, url) == 0) board->servers[i].asked = false;
+    }
+}
+
+void nk_adhoc_counts_answer(NkAdhocCountBoard *board, const char *url, NkAdhocStatusResult result,
+                            NkAdhocStatusReport *report, uint64_t now_ms) {
+    for (size_t i = 0; board && url && i < board->count; i++) {
+        NkAdhocCountServer *server = &board->servers[i];
+        if (server->source.format == NK_ADHOC_STATUS_NONE || strcmp(server->source.url, url) != 0)
+            continue;
+        server->failed = result != NK_ADHOC_STATUS_OK;
+        if (server->failed) server->next_ms = now_ms + NK_ADHOC_STATUS_RETRY_MS;
+        if (!server->failed) {
+            nk_adhoc_status_report_free(&server->report);
+            server->report = *report;
+            memset(report, 0, sizeof(*report));
+            server->answered = true;
+            server->answered_ms = now_ms;
+        }
+        break;
+    }
+    nk_adhoc_status_report_free(report);
+}
+
+/* A server that stops answering keeps its last count for a while. */
+static bool count_server_fresh(const NkAdhocCountServer *server, uint64_t now_ms) {
+    return server->answered && now_ms - server->answered_ms < NK_ADHOC_STATUS_KEEP_MS;
+}
+
+bool nk_adhoc_counts_total(const NkAdhocCountBoard *board, uint64_t now_ms, uint32_t *players) {
+    if (!board || board->count == 0u || !count_server_fresh(&board->servers[0], now_ms)) return false;
+    *players = board->servers[0].report.players;
+    return true;
+}
+
+NkAdhocGamePlayers nk_adhoc_counts_game(const NkAdhocCountBoard *board, const char *disc_id,
+                                        uint64_t now_ms) {
+    NkAdhocGamePlayers view = {NK_ADHOC_PLAYERS_UNKNOWN, 0u, NULL, false};
+    NkAdhocPlayers selected = NK_ADHOC_PLAYERS_UNKNOWN;
+    uint32_t on_selected = 0u, most = 0u;
+    bool unsettled = false;
+    const char *most_host = NULL;
+    for (size_t i = 0; board && i < board->count; i++) {
+        const NkAdhocCountServer *server = &board->servers[i];
+        NkAdhocPlayers state;
+        uint32_t players = 0u;
+        if (!count_server_fresh(server, now_ms)) {
+            /* One that failed or gives no count leaves nothing to wait for. */
+            unsettled = unsettled || (server->asked && !server->failed);
+            continue;
+        }
+        state = nk_adhoc_status_players(&server->report, disc_id, &players);
+        unsettled = unsettled || state == NK_ADHOC_PLAYERS_UNKNOWN;
+        view.players += players;
+        if (i == 0u) {
+            selected = state;
+            on_selected = players;
+        } else if (players > most) {
+            most = players;
+            most_host = server->host;
+        }
+    }
+    if (view.players) view.state = NK_ADHOC_PLAYERS_SOME;
+    else if (selected == NK_ADHOC_PLAYERS_NOBODY && !unsettled) view.state = NK_ADHOC_PLAYERS_NOBODY;
+    /* Without the selected server's own number there is nothing to compare with. */
+    if (selected != NK_ADHOC_PLAYERS_UNKNOWN && most > on_selected) view.most_host = most_host;
+    if (view.players == 0u && board && board->count) {
+        const NkAdhocCountServer *server = &board->servers[0];
+        view.unavailable = !count_server_fresh(server, now_ms) &&
+                           (server->failed || server->source.format == NK_ADHOC_STATUS_NONE);
+    }
+    return view;
 }
 
 /* ---- console ID ---------------------------------------------------------------------------- */

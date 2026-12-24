@@ -5889,14 +5889,21 @@ class NativePlayerUiTests(unittest.TestCase):
                 self.assertEqual(reason in drawn(picker), not transport, drawn(picker))
 
     def test_next_ui_player_counts(self) -> None:
-        """#5842: with Online play on, by a card that said so, the selected server alone is asked
-        how many people play, once, and the library and the game's page say it. Off, or on by an
+        """#5842: with Online play on, by a card that said so, the library asks the selected server
+        how many people play, and a game's page the downloaded list's others too. Off, or on by an
         older card, nothing is asked. The status files are made up; nothing goes online."""
         on = {"nickname": "Player", "nickname_asked": True, "online_play": True,
               "online_play_server": "socom.cc", "online_play_consent": "socom.cc",
               "online_play_counts": True}
-        game = '<game name="{}" usercount="{}"><group name="R" usercount="1"><user>SECRETNICK</user></group></game>'
-        others = game.format("ULUS10100", 4)
+        socom = ('<prometheus usercount="4"><game name="ULUS10100" usercount="4"><group name="R" '
+                 'usercount="4"><user>SECRETNICK</user></group></game></prometheus>')
+        other = json.dumps({"games": [{"name": "T", "usercount": "3", "game_ids": ["UCUS98701"],
+                                       "groups": []}]})
+        listed = {"servers": [
+            {"name": "Socom", "host": "socom.cc", "data_mode": "AemuPostoffice",
+             "status_xml": "https://www.socom.cc/status.xml"},
+            {"name": "Any relay", "host": "relay-any.example.org", "data_mode": "AemuPostoffice",
+             "status_data_json": "https://status-any.example.org/data.json"}]}
         prefix = "[PLAYER_UI_TEST] page_text "
         request = "[PLAYER_UI_TEST] adhoc_status_request="
         library = {"library_titles": 2, "library_first_disc_id": "UCUS98701",
@@ -5912,29 +5919,18 @@ class NativePlayerUiTests(unittest.TestCase):
 
         with tempfile.TemporaryDirectory(prefix=".adhoc-status-", dir=ROOT) as tmp:
             folder = Path(tmp)
-            env = {"NK_UI_TEST_PAGE_TEXT": "1", "NK_UI_TEST_ADHOC_STATUS_DIR": str(folder)}
+            (folder / "www.socom.cc").write_text(socom, encoding="utf-8")
+            (folder / "status-any.example.org").write_text(other, encoding="utf-8")
+            (folder / "list.json").write_text(json.dumps(listed), encoding="utf-8")
+            env = {"NK_UI_TEST_PAGE_TEXT": "1", "NK_UI_TEST_ADHOC_STATUS_DIR": str(folder),
+                   "NK_UI_TEST_ADHOC_LIST": str(folder / "list.json")}
             open_game = ("WAIT_MS=600", "KEY_RETURN", "WAIT_MS=600")
 
-            def serve(games: str) -> None:
-                (folder / "www.socom.cc").write_text(
-                    f'<prometheus usercount="1">{games}</prometheus>', encoding="utf-8")
-
-            serve(others + game.format("Everybody&apos;s Tennis", 3))
             run = self.next_ui_run("library", open_game, settings=on, env_extra=env, **library)
             self.assertEqual(asked(run), ["https://www.socom.cc/status.xml"], run["stdout"])
-            self.assertIn("7 playing online now", drawn(run))
-            self.assertIn("3 playing Hot Shots Tennis now", drawn(run))
-            self.assertNotIn("SECRETNICK", str(run["stdout"]))
-
-            # Nobody plays this game, then the server's answer is no status file.
-            serve(others)
-            run = self.next_ui_run("library", open_game, settings=on, env_extra=env, **library)
             self.assertIn("4 playing online now", drawn(run))
-            self.assertNotIn("playing Hot Shots Tennis", drawn(run))
-            serve("<html>")
-            run = self.next_ui_run("library", open_game, settings=on, env_extra=env, **library)
-            self.assertEqual(len(asked(run)), 1, run["stdout"])
-            self.assertNotIn("playing", drawn(run))
+            self.assertIn("Nobody is playing Hot Shots Tennis right now.", drawn(run))
+            self.assertNotIn("SECRETNICK", str(run["stdout"]))
 
             for name, settings in (
                     ("off", {**on, "online_play": False}),
@@ -5945,6 +5941,18 @@ class NativePlayerUiTests(unittest.TestCase):
                                            **library)
                     self.assertEqual(asked(run), [], run["stdout"])
                     self.assertNotIn("playing", drawn(run))
+                    self.assertNotIn("player count", drawn(run))
+
+            # The picker downloads the list; then the library asks the selected server alone, and
+            # the game's page the list's other server, whose players it shows with Switch server.
+            run = self.next_ui_run(
+                "online-play-servers",
+                ("WAIT_MS=400",) + ("KEY_ESCAPE", "WAIT_MS=200") * 4 + open_game,
+                settings=on, env_extra=env, **library)
+            self.assertEqual(asked(run), ["https://www.socom.cc/status.xml",
+                                          "https://status-any.example.org/data.json"], run["stdout"])
+            self.assertIn("3 playing Hot Shots Tennis now", drawn(run))
+            self.assertIn("Most players are on relay-any.example.org.", drawn(run))
 
     def test_next_ui_online_play_list_entry_needs_its_card(self) -> None:
         """#1139, maintainer decision of 2026-11-20: PPSSPP's downloaded server list may name

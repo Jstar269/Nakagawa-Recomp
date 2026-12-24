@@ -1965,7 +1965,8 @@ ADHOC_RELAY_PORTS = (27312, 27313)
 ADHOC_LIST_HOST = "metadata.ppsspp.org"
 ADHOC_LIST_URL = "https://metadata.ppsspp.org/adhoc-servers.json"
 # How many people play (#5842): while Online play is on, by a card that says so, the player asks
-# the selected server's status address, when it is one of these.
+# the selected server's status address, and the downloaded list's others while a game's page is
+# open. The downloaded list may name any host here too; these are the shipped addresses.
 ADHOC_STATUS_URLS = (
     "https://www.socom.cc/status.xml",
     "https://po.mgn.pub/",
@@ -2448,13 +2449,10 @@ class TestNetworkEgressAllowlist(unittest.TestCase):
         self.assertEqual("https://" + host.group(1) + url.group(1), ADHOC_LIST_URL)
         impl = (REPO_ROOT / "src" / "player" / "adhoc_servers.c").read_text(encoding="utf-8")
         # The only URLs in the implementation are the shipped status addresses (#5842); the
-        # list's icon, web, status and Discord links are never read.
+        # list's icon, web, status page and Discord links are never read.
         self.assertEqual(tuple(re.findall(r'https?://[^"]+', _c_code_without_comments(impl))),
                          ADHOC_STATUS_URLS)
-        for url in ADHOC_STATUS_URLS:
-            host = re.split(r"[/?]", url.removeprefix("https://"), maxsplit=1)[0]
-            self.assertRegex(impl, rf'"{re.escape(host)}",\s*"{re.escape(url)}"')
-        for field in ("icon", "web", "status_xml", "status_web", "discord", "description"):
+        for field in ("icon", "web", "status_web", "discord", "description"):
             self.assertNotIn(f'"{field}"', impl)
         shipped = re.search(r"static const char s_shipped_json\[\]\s*=\s*(.*?);", impl, re.DOTALL)
         self.assertIsNotNone(shipped)

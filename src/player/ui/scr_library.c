@@ -968,12 +968,18 @@ PlayerUiAction player_ui_screen_library(NkUi *ui,
         }
 
         /* How many people play online now (#5842): one line under the heading. */
-        const bool players_line = model->online_players > 0u && !model->find_open;
+        const bool players_line = model->online_count && !model->find_open;
         if (players_line) {
-            char line[64];
+            char line[NK_MAX_TITLE_LEN + 96u];
             NkUiTextStyle text = nk_ui_type(NK_UI_TYPE_BODY_S, theme->muted);
-            (void)snprintf(line, sizeof(line), NK_UI_STR(LIBRARY_PLAYERS_FORMAT),
-                           model->online_players);
+            if (model->online_game != NULL && model->online_game_players > 0u) {
+                (void)snprintf(line, sizeof(line), NK_UI_STR(LIBRARY_PLAYERS_WITH_GAME_FORMAT),
+                               model->online_players, model->online_game_players,
+                               model->online_game);
+            } else {
+                (void)snprintf(line, sizeof(line), NK_UI_STR(LIBRARY_PLAYERS_FORMAT),
+                               model->online_players);
+            }
             text.wrap = false;
             nk_ui_text(ui, LIBRARY_ID_PLAYERS,
                        nk_ui_text_clamp(ui, line, &text, width - 2.0f * gutter, 1), &text);
