@@ -11955,6 +11955,79 @@ static void test_queue_retry_tools_waits_for_running_build(PlayerApp *app) {
            "while the player's own build runs PASS\n");
 }
 
+static void count_keep_awake_from_zero(void);
+static bool awake_counts(unsigned on, unsigned off);
+
+/* #5855: a queue of two real builds is one stretch: the PC does not drop off while the first
+   waits for its check or the second for the queue's step. A pause ends it with the build. */
+static void test_queue_keeps_the_pc_awake(PlayerApp *app, const char *user_root) {
+    static const char *const discs[] = { "ULUS99998", "ULUS99995" };
+    PlayerRebuildQueue *queue = &app->rebuild_queue;
+    char sep = nk_platform_path_separator();
+    char path[NATIVE_TEST_PATH_MAX + 192];
+    char iso[NATIVE_TEST_PATH_MAX + 128];
+    char reason[2048];
+    GameRecord *second = &app->games[3];
+    int n = snprintf(iso, sizeof(iso), "%s%cqueue-awake-second.iso", user_root, sep);
+    assert(n > 0 && (size_t)n < sizeof(second->iso_path));
+    write_player_package_preflight_iso(iso, second->disc_id, second->title_name, false);
+    memcpy(second->iso_path, iso, (size_t)n + 1u);
+    second->iso_size_bytes = (uint64_t)nk_platform_get_file_size(iso);
+    for (int paused = 0; paused < 2; paused++) {
+        for (size_t i = 0; i < sizeof(discs) / sizeof(discs[0]); i++) {
+            snprintf(path, sizeof(path), "%s%cpackages%c%s", user_root, sep, sep, discs[i]);
+            if (nk_platform_dir_exists(path)) assert(test_remove_tree(path));
+        }
+        player_app_runtime_package_cache_invalidate(app);
+        count_keep_awake_from_zero();
+        assert(player_app_build_queue_add(app, 0) && player_app_build_queue_add(app, 3));
+        player_app_update_build_awake(app); /* a queue that has not started asks for nothing */
+        assert(awake_counts(0u, 0u));
+        for (int i = 0; i < 2; i++) {
+            nk_ps_set_env("NAKAGAWA_TEST_PACKAGE_REBUILD_MODE", i ? "reuse" : "success");
+            player_app_rebuild_queue_step(app);
+            assert(app->build_session.is_building &&
+                   strcmp(app->build_session.disc_id, discs[i]) == 0);
+            player_app_update_build_awake(app);
+            if (paused) assert(player_app_build_queue_pause(app));
+            poll_player_package_build_to_terminal(app);
+            assert(app->build_session.is_complete && !app->build_session.is_failed);
+            player_app_rebuild_queue_step(app);
+            player_app_update_build_awake(app); /* the ended build waits for its check */
+            assert(awake_counts(1u, paused ? 1u : 0u));
+            player_app_runtime_package_cache_invalidate(app);
+            player_app_rebuild_queue_build_checked(
+                app, player_app_validate_runtime_package(app, &app->games[i ? 3 : 0], NULL, reason,
+                                                         sizeof(reason)) == NK_RUNTIME_PACKAGE_OK);
+            player_app_update_build_awake(app);
+            assert(awake_counts(1u, paused || i ? 1u : 0u));
+            if (paused) break;
+        }
+        if (!paused) {
+            assert(!queue->active);
+            continue;
+        }
+        /* The next game waits: its own copy is open, so the PC may sleep once that is all. */
+        assert(player_app_build_queue_resume(app));
+        app->build_session.is_building = true;
+        player_app_update_build_awake(app);
+        app->build_session.is_building = false;
+        player_app_update_build_awake(app);
+        assert(awake_counts(2u, 1u));
+        snprintf(app->launch_session.disc_id, sizeof(app->launch_session.disc_id), "%s", discs[1]);
+        app->is_game_running = true;
+        player_app_update_build_awake(app);
+        assert(awake_counts(2u, 2u));
+        app->is_game_running = false;
+        app->launch_session.disc_id[0] = '\0';
+        assert(player_app_build_queue_remove(app, discs[1]) && !queue->active);
+    }
+    g_player_state_test_keep_awake = nk_platform_keep_awake;
+    assert(nk_remove_utf8(iso) == 0);
+    printf("[PLAYER_STATE_TEST] a build queue of two games keeps the PC awake as one stretch "
+           "PASS\n");
+}
+
 /* Games built by an older Nakagawa (owner decision, 2026-10-29), through the
  * same package-builder child as the rebuild test above. `app` holds one
  * experimental title with a valid package and a disc in place; install_root
@@ -12287,6 +12360,7 @@ static void test_outdated_packages_rebuild(PlayerApp *app, const char *user_root
     test_build_queue_tool_download(app, user_root);
     test_queue_retry_tools_waits_for_running_build(app);
     test_remove_tools_between_queued_builds(app, user_root);
+    test_queue_keeps_the_pc_awake(app, user_root);
     test_rebuild_now_keeps_its_image(app, user_root, source_media_json, &older);
 
     app->game_count = 1;
@@ -12776,6 +12850,117 @@ static void test_build_card_disk_rule(const char *self_executable) {
     free(app);
     printf("[PLAYER_STATE_TEST] the build card says disk full only from the driver's code, "
            "after the drive is measured PASS\n");
+}
+
+/* #5855: the PC stays awake while it builds. Every request is counted, and an "on" while one
+   is open, or an "off" with none open, fails at once. */
+static unsigned s_awake_on, s_awake_off;
+static bool s_awake_refused;
+
+static bool count_keep_awake(bool on) {
+    if (on) {
+        assert(s_awake_on == s_awake_off);
+        if (s_awake_refused) return false;
+        s_awake_on++;
+    } else {
+        assert(s_awake_on == s_awake_off + 1u);
+        s_awake_off++;
+    }
+    return true;
+}
+
+static void count_keep_awake_from_zero(void) {
+    s_awake_on = s_awake_off = 0u;
+    s_awake_refused = false;
+    g_player_state_test_keep_awake = count_keep_awake;
+}
+
+/* One stretch is open ("on" was asked once), or it has ended. */
+static bool awake_counts(unsigned on, unsigned off) {
+    if (s_awake_on == on && s_awake_off == off) return true;
+    fprintf(stderr, "[PLAYER_STATE_TEST] keep awake: on %u off %u, expected on %u off %u\n",
+            s_awake_on, s_awake_off, on, off);
+    return false;
+}
+
+static void test_build_keeps_the_pc_awake(const char *self_executable) {
+    PlayerApp *app = calloc(1, sizeof(*app));
+    assert(app);
+    bool mode_was_set = false;
+    char *mode_before = capture_environment_value("NAKAGAWA_TEST_PACKAGE_REBUILD_MODE",
+                                                  &mode_was_set);
+    /* A menu asks for nothing, and closing it gives nothing back. */
+    count_keep_awake_from_zero();
+    player_app_update_build_awake(app);
+    player_app_end_build_awake(app);
+    assert(awake_counts(0u, 0u));
+
+    /* A failure, in a real child. */
+    start_disk_rule_build(app, self_executable, "fail-now", 1u);
+    player_app_update_build_awake(app);
+    player_app_update_build_awake(app);
+    assert(awake_counts(1u, 0u));
+    apply_disk_rule_outcome(app, "fail-now");
+    player_app_update_build_awake(app);
+    player_app_update_build_awake(app);
+    assert(awake_counts(1u, 1u));
+
+    /* Cancel, with a process that outlives the stop: the request ends when it has ended. */
+    count_keep_awake_from_zero();
+    start_disk_rule_build(app, self_executable, "running", 1u);
+    player_app_update_build_awake(app);
+    player_app_cancel_package_build(app);
+    assert(!app->build_session.is_building && app->build_session.is_cancelled);
+    app->build_session.stop_pending = true;
+    player_app_update_build_awake(app);
+    assert(awake_counts(1u, 0u));
+    player_app_poll_package_build(app, 1u); /* reaps it */
+    assert(!app->build_session.stop_pending);
+    player_app_update_build_awake(app);
+    assert(awake_counts(1u, 1u));
+
+    /* The player closes with a build running. */
+    count_keep_awake_from_zero();
+    start_disk_rule_build(app, self_executable, "running", 1u);
+    player_app_update_build_awake(app);
+    assert(app->build_session.is_building && awake_counts(1u, 0u));
+    player_app_end_build_awake(app);
+    player_app_end_build_awake(app);
+    assert(awake_counts(1u, 1u));
+    player_app_cancel_package_build(app);
+
+    /* The tools download: Python's own first, then the fetcher in the build session. */
+    count_keep_awake_from_zero();
+    package_builder_init_session(&app->build_session, "ULUS99996", "Tools fixture");
+    app->prerequisite_job_started = true;
+    player_app_update_build_awake(app);
+    app->prerequisite_job_started = false;
+    app->build_session.is_building = true;
+    player_app_update_build_awake(app);
+    assert(awake_counts(1u, 0u));
+    app->build_session.is_building = false;
+    player_app_update_build_awake(app);
+    assert(awake_counts(1u, 1u));
+
+    /* A refusal is asked once per build and never given back. */
+    count_keep_awake_from_zero();
+    s_awake_refused = true;
+    app->build_session.is_building = true;
+    player_app_update_build_awake(app);
+    s_awake_refused = false;
+    player_app_update_build_awake(app);
+    app->build_session.is_building = false;
+    player_app_update_build_awake(app);
+    assert(awake_counts(0u, 0u));
+
+    g_player_state_test_keep_awake = nk_platform_keep_awake;
+    restore_environment_value("NAKAGAWA_TEST_PACKAGE_REBUILD_MODE", mode_before, mode_was_set);
+    free(mode_before);
+    (void)nk_remove_utf8(app->build_session.progress_file_path);
+    (void)nk_remove_utf8(app->build_session.log_file_path);
+    free(app);
+    printf("[PLAYER_STATE_TEST] the PC is kept awake once per build, until it fails, is "
+           "canceled or the player closes PASS\n");
 }
 
 static void report_build_pass(PlayerApp *app) {
@@ -33440,6 +33625,7 @@ int main(int argc, char **argv) {
     test_build_failure_reason_reaches_copy_details_whole();
     test_build_error_sentence_is_cut_at_a_character();
     test_build_card_disk_rule(self_executable);
+    test_build_keeps_the_pc_awake(self_executable);
     test_android_export_outcome();
     test_display_path_hides_profile_folder();
     test_report_this_game();

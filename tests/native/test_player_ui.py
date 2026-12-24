@@ -1344,6 +1344,23 @@ class PaceAndPlayPausedWiringSourceTests(unittest.TestCase):
         if re.search(pattern, body) is None:
             self.fail(message)
 
+    def test_the_launcher_keeps_the_pc_awake_only_for_a_build(self) -> None:
+        """#5855: the rule is tested in test_player_state.c (test_build_keeps_the_pc_awake)."""
+        main = _c_code("src/player/main.c")
+        self.assert_has(_c_function_body(main, "player_frame_requests"),
+                        r"player_app_rebuild_queue_step\(app\);\s*"
+                        r"player_app_update_build_awake\(app\);",
+                        "the launcher's loop no longer follows the build after the queue's step")
+        self.assert_has(_c_function_body(main, "player_shutdown"),
+                        r"player_app_end_build_awake\(app\);",
+                        "closing the player no longer lets the PC sleep again")
+        self.assert_has(_c_function_body(main, "player_prepare_build_package"),
+                        r"player_app_update_build_awake\(app\);",
+                        "an unattended set-up's build no longer keeps the PC awake")
+        self.assert_has(_c_function_body(main, "player_prepare_build"),
+                        r"player_app_end_build_awake\(app\);",
+                        "an unattended set-up no longer lets the PC sleep again")
+
     def test_the_launcher_loop_waits_and_draws_by_its_pace(self) -> None:
         main = _c_code("src/player/main.c")
         loop = _c_function_body(main, "main")

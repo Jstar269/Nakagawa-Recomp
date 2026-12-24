@@ -251,6 +251,11 @@ int64_t nk_platform_get_file_size(const char *path);
 /* Bytes this user can still write on the volume holding `path`, an existing file or
  * directory. False, leaving *available alone, when the volume cannot be asked. */
 bool nk_platform_available_disk_bytes(const char *path, uint64_t *available);
+/* Ask the system not to sleep by itself (on), or take that back (off). The display may still go
+ * dark. Win32 ties the request to the calling thread, so one thread that outlives the request
+ * makes both calls. True on Android, where the app's build service already holds the processor
+ * awake. False when the host refuses, or on Linux and macOS, which have no request here. */
+bool nk_platform_keep_awake(bool on);
 /* Create a directory and its missing parents. False when it is not there afterwards; the OS
  * error (nk_platform_last_os_error) is then the one that stopped it. */
 bool nk_platform_mkdir_p(const char *dir_path);

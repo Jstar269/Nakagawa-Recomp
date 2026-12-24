@@ -179,6 +179,15 @@ bool nk_platform_available_disk_bytes(const char *path, uint64_t *available) {
     return true;
 }
 
+bool nk_platform_keep_awake(bool on) {
+    (void)on;
+#if defined(__ANDROID__)
+    return true;   /* BuildService holds the wake lock (player_host_build_state) */
+#else
+    return false;  /* logind and the desktops take it over D-Bus, which the player does not link */
+#endif
+}
+
 static NkEntryKind inspect_entry_posix(const char *path, uint64_t *size, bool follow) {
     struct stat st;
     if (!path || !*path || !size) return NK_ENTRY_UNKNOWN;

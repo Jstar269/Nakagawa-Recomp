@@ -5697,6 +5697,7 @@ static int player_prepare_build_package(PlayerApp *app, int index, bool outdated
         return 3;
     }
 
+    player_app_update_build_awake(app);
     char last_message[sizeof(app->build_session.current_message)] = "";
     float last_fraction = -1.0f;
     uint64_t last_line_ms = SDL_GetTicks();
@@ -5782,6 +5783,7 @@ static int player_prepare_build(PlayerApp *app) {
         code = player_prepare_build_package(app, index, outdated, 0.20f + authentic_span, 0.40f,
                                             "its Ace build", "Already built: its Ace build");
     }
+    player_app_end_build_awake(app);
     if (code != 0) return code;
     printf("[PLAYER] PREPARE_RESULT status=PASS disc_id=%s\n", app->games[index].disc_id);
     player_prepare_progress(1.0f, "Ready to play");
@@ -10126,6 +10128,7 @@ static void player_frame_requests(PlayerRun *run) {
     /* Rebuild all: the next title starts once nothing else is building,
        and which games an older Nakagawa built is read again when asked. */
     player_app_rebuild_queue_step(app);
+    player_app_update_build_awake(app);
     run->outdated_scan_job = player_outdated_scan_poll(app, run->outdated_scan_job, false);
 
     (void)player_package_status_start_next(
@@ -10397,8 +10400,9 @@ static int player_shutdown(PlayerRun *run) {
         player_app_cancel_package_build(app);
         fprintf(stderr, "[PLAYER] Closing: the package build was stopped.\n");
     }
-    /* The host's service ends with the build (#5103). */
+    /* The host's service ends with the build (#5103), and so does the wake request (#5855). */
     player_build_host_tick(run);
+    player_app_end_build_awake(app);
 
     player_update_shutdown();
     player_news_shutdown(app);

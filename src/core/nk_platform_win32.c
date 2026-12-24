@@ -152,6 +152,11 @@ bool nk_platform_available_disk_bytes(const char *path, uint64_t *available) {
     return true;
 }
 
+bool nk_platform_keep_awake(bool on) {
+    /* No ES_DISPLAY_REQUIRED: the screen may go dark. ES_CONTINUOUS alone takes the request back. */
+    return SetThreadExecutionState(on ? ES_CONTINUOUS | ES_SYSTEM_REQUIRED : ES_CONTINUOUS) != 0;
+}
+
 #define TREE_PATH_CAP 32768u
 
 /* A tree walk keeps one path buffer: each level appends "\name", works on it

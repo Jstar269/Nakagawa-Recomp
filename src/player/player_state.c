@@ -21075,6 +21075,51 @@ void player_app_rebuild_queue_step(PlayerApp *app) {
     player_rebuild_queue_settle(app);
 }
 
+#if defined(NK_PLAYER_STATE_TEST_SEAMS)
+bool (*g_player_state_test_keep_awake)(bool on) = nk_platform_keep_awake;
+#define player_keep_awake g_player_state_test_keep_awake
+#else
+#define player_keep_awake nk_platform_keep_awake
+#endif
+
+/* Between two queued builds: the queue goes on by itself. Not while it waits for a person: paused
+   or held, at the tools question, or until the next game, which is open, is closed. */
+static bool player_rebuild_queue_goes_on(const PlayerApp *app) {
+    const PlayerRebuildQueue *queue = &app->rebuild_queue;
+    if (!queue->active || queue->paused || queue->held ||
+        app->prerequisites.phase == PLAYER_PREREQ_CONSENT) return false;
+    if (player_rebuild_active_index(queue) >= 0) return true;
+    for (int i = 0; i < queue->count; i++) {
+        if (queue->entries[i].state != PLAYER_REBUILD_PENDING) continue;
+        return !app->is_game_running ||
+               strcmp(app->launch_session.disc_id, queue->entries[i].disc_id) != 0;
+    }
+    return false;
+}
+
+void player_app_end_build_awake(PlayerApp *app) {
+    if (!app || !app->build_awake) return;
+    app->build_awake = false;
+    if (app->build_awake_granted && !player_keep_awake(false))
+        fprintf(stderr, "[PLAYER] The request to keep this PC awake could not be taken back.\n");
+    app->build_awake_granted = false;
+}
+
+void player_app_update_build_awake(PlayerApp *app) {
+    if (!app) return;
+    bool building = app->build_session.is_building || app->build_session.stop_pending ||
+                    app->prerequisite_job_started;
+    if (!building) {
+        if (!player_rebuild_queue_goes_on(app)) player_app_end_build_awake(app);
+        return;
+    }
+    if (app->build_awake) return;
+    app->build_awake = true;
+    app->build_awake_granted = player_keep_awake(true);
+    if (!app->build_awake_granted)
+        fprintf(stderr, "[PLAYER] This PC could not be kept awake; it may sleep during the build.\n");
+}
+
 bool player_app_rebuild_card(const PlayerApp *app, const GameRecord *game,
                              PlayerRebuildCard *out) {
     if (!out) return false;
