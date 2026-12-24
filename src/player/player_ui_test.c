@@ -213,6 +213,23 @@ static int player_ui_test_music_state(const char *name) {
 static char s_ui_test_pick[1024];
 static int s_ui_test_pick_count;
 static bool s_ui_test_pick_pending;
+/* PICK_HOLD: the next picker request stays open while the player goes on, as a host dialog does.
+   PICK_HELD=<n>:<path>|<n>:<path>...: held request n (0 is the first) is answered with that path,
+   or cancelled with an empty one, in the order given and before the player takes any of them.
+   PICK_HELD_WITH_INPUT= does so in the frame of the input event after it, and
+   PICK_HELD_AT_ONCE= answers from threads that run at the same time. */
+typedef struct UiTestPickCall {
+    SDL_DialogFileCallback callback;
+    void *userdata;
+    const char *path;      /* PICK_HELD's answer; the queued pick does not use it */
+} UiTestPickCall;
+#define UI_TEST_PICK_HELD_MAX 2
+enum { UI_TEST_PICK_HELD_IN_ORDER, UI_TEST_PICK_HELD_INPUT, UI_TEST_PICK_HELD_AT_ONCE };
+static UiTestPickCall s_ui_test_held_picks[UI_TEST_PICK_HELD_MAX];
+static int s_ui_test_held_pick_count;
+static bool s_ui_test_pick_hold;
+static char s_ui_test_held_answers[1024];
+static bool player_ui_test_answer_held_picks(bool at_once);
 static SDL_AtomicInt s_ui_test_cheat_db_background;
 static SDL_ThreadID s_ui_test_main_thread;
 /* ENHANCEMENT_ARRIVES=<disc ID>: the title whose declaration appears, and whether it has
@@ -649,6 +666,26 @@ int player_ui_test_next_event(const char *script, size_t *cursor,
         event->user.code = PLAYER_UI_TEST_ACTION_PICK_FILE;
         event->user.windowID = with_input ? 1u : 0u;
         return 1;
+    }
+    if (strcmp(token, "PICK_HOLD") == 0) {
+        event->type = SDL_EVENT_USER;
+        event->user.code = PLAYER_UI_TEST_ACTION_PICK_HOLD;
+        return 1;
+    }
+    if (strncmp(token, "PICK_HELD", 9) == 0) {
+        static const char *const kinds[] = { "=", "_WITH_INPUT=", "_AT_ONCE=" };
+        for (unsigned i = 0; i < sizeof(kinds) / sizeof(kinds[0]); i++) {
+            const size_t length = strlen(kinds[i]);
+            if (strncmp(token + 9, kinds[i], length) != 0) continue;
+            const char *answers = token + 9 + length;
+            if (!*answers || strlen(answers) >= sizeof(s_ui_test_held_answers)) return -1;
+            snprintf(s_ui_test_held_answers, sizeof(s_ui_test_held_answers), "%s", answers);
+            event->type = SDL_EVENT_USER;
+            event->user.code = PLAYER_UI_TEST_ACTION_PICK_HELD;
+            event->user.windowID = i;
+            return 1;
+        }
+        return -1;
     }
     if (strncmp(token, "PICK_FAIL=", 10) == 0) {
         /* The next host picker cannot open: its callback gets no file list, and SDL's error
@@ -2329,6 +2366,25 @@ void player_ui_test_step_script(PlayerUiTest *t, PlayerApp *app, SDL_Window *win
             }
         }
         if (scripted_event.type == SDL_EVENT_USER &&
+            scripted_event.user.code == PLAYER_UI_TEST_ACTION_PICK_HELD) {
+            const unsigned kind = scripted_event.user.windowID;
+            bool ok = player_ui_test_answer_held_picks(kind == UI_TEST_PICK_HELD_AT_ONCE);
+            if (ok && kind == UI_TEST_PICK_HELD_INPUT &&
+                (player_ui_test_next_event(t->events, &t->event_cursor, &scripted_event) != 1 ||
+                 scripted_event.type == SDL_EVENT_USER)) {
+                fprintf(stderr, "[PLAYER_UI_TEST] PICK_HELD_WITH_INPUT needs an input event.\n");
+                ok = false;
+            }
+            if (!ok) {
+                t->failed = true;
+                *running = false;
+                return;
+            }
+        }
+        if (scripted_event.type == SDL_EVENT_USER &&
+            scripted_event.user.code == PLAYER_UI_TEST_ACTION_PICK_HOLD) {
+            s_ui_test_pick_hold = true;
+        } else if (scripted_event.type == SDL_EVENT_USER &&
             scripted_event.user.code == PLAYER_UI_TEST_ACTION_PICK_FILE) {
             s_ui_test_pick_pending = true;
             printf("[PLAYER_UI_TEST] pick_file queued\n");
@@ -3139,11 +3195,6 @@ void player_ui_test_report_post_build_transition(PlayerApp *app, const char *dis
 }
 
 /* The UI test holds the worker, to see the library draw frames while a check runs. */
-typedef struct UiTestPickCall {
-    SDL_DialogFileCallback callback;
-    void *userdata;
-} UiTestPickCall;
-
 static int SDLCALL player_ui_test_pick_thread(void *data) {
     const UiTestPickCall *call = (const UiTestPickCall *)data;
     if (s_ui_test_pick_count < 0) {
@@ -3162,10 +3213,56 @@ static int SDLCALL player_ui_test_pick_thread(void *data) {
     return 0;
 }
 
+static int SDLCALL player_ui_test_held_pick_thread(void *data) {
+    const UiTestPickCall *call = (const UiTestPickCall *)data;
+    const char *files[2] = { call->path[0] ? call->path : NULL, NULL };
+    call->callback(call->userdata, files, 0);
+    return 0;
+}
+
+static bool player_ui_test_answer_held_picks(bool at_once) {
+    SDL_Thread *threads[UI_TEST_PICK_HELD_MAX] = {NULL};
+    bool ok = true;
+    char *next = s_ui_test_held_answers;
+    for (int i = 0; next && ok; i++) {
+        char *answer = next;
+        next = strchr(answer, '|');
+        if (next) *next++ = '\0';
+        const int held = answer[0] - '0';
+        ok = i < UI_TEST_PICK_HELD_MAX && held >= 0 && held < s_ui_test_held_pick_count &&
+             answer[1] == ':' && s_ui_test_held_picks[held].callback != NULL;
+        if (!ok) {
+            fprintf(stderr, "[PLAYER_UI_TEST] PICK_HELD: no open request for \"%s\"\n", answer);
+            break;
+        }
+        static UiTestPickCall calls[UI_TEST_PICK_HELD_MAX];
+        calls[i] = s_ui_test_held_picks[held];
+        calls[i].path = answer + 2;
+        s_ui_test_held_picks[held].callback = NULL;
+        printf("[PLAYER_UI_TEST] pick_held request=%d answered\n", held);
+        threads[i] = SDL_CreateThread(player_ui_test_held_pick_thread, "ui-test-picker", &calls[i]);
+        ok = threads[i] != NULL;
+        if (!at_once) {
+            SDL_WaitThread(threads[i], NULL);
+            threads[i] = NULL;
+        }
+    }
+    for (int i = 0; i < UI_TEST_PICK_HELD_MAX; i++) SDL_WaitThread(threads[i], NULL);
+    return ok;
+}
+
 bool player_ui_test_answer_picker(SDL_DialogFileCallback callback, void *userdata) {
-    if (!s_ui_test_pick_pending || !callback) return false;
+    if (!callback) return false;
+    if (s_ui_test_pick_hold && s_ui_test_held_pick_count < UI_TEST_PICK_HELD_MAX) {
+        s_ui_test_pick_hold = false;
+        printf("[PLAYER_UI_TEST] pick_held request=%d open\n", s_ui_test_held_pick_count);
+        s_ui_test_held_picks[s_ui_test_held_pick_count++] =
+            (UiTestPickCall){ callback, userdata, NULL };
+        return true;
+    }
+    if (!s_ui_test_pick_pending) return false;
     s_ui_test_pick_pending = false;
-    UiTestPickCall call = { callback, userdata };
+    UiTestPickCall call = { callback, userdata, NULL };
     SDL_Thread *thread = SDL_CreateThread(player_ui_test_pick_thread, "ui-test-picker", &call);
     if (!thread) {
         fprintf(stderr, "[PLAYER_UI_TEST] pick_file result=FAIL the picker thread did not "

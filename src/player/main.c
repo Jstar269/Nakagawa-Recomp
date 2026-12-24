@@ -780,8 +780,11 @@ typedef struct {
     SDL_AtomicInt state;
 } PlayerFolderPick;
 
-/* Saves > Add a save (#1883), handed to the Saves dialog. */
-static PlayerFolderPick s_save_pick;
+/* Saves > Add a save (#1883), handed to the Saves dialog. The request's number
+   (player_app_pick_begin) comes back with the reply, as with Choose APK below: the page can be
+   left and another game's Add a save pressed while the first dialog is still open (#4824). */
+static PlayerPickReply s_save_reply;
+static SDL_SpinLock s_save_reply_lock;
 /* Only the player thread owns the request. A document provider may finish
    after Back or after the same title's Saves card has been reopened. */
 static uint64_t s_save_sequence;
@@ -814,8 +817,43 @@ static void trigger_folder_picker(PlayerHostPick what, PlayerFolderPick *pick,
                             on_folder_pick_dialog_callback, pick);
 }
 
-static void trigger_save_folder_picker(SDL_Window *window, PlayerApp *app) {
-    trigger_folder_picker(PLAYER_HOST_PICK_SAVE, &s_save_pick, window, app);
+static void SDLCALL on_save_dialog_callback(void *userdata, const char *const *filelist,
+                                            int filter) {
+    const unsigned serial = (unsigned)(uintptr_t)userdata;
+    PlayerPickReplyState state = PLAYER_PICK_REPLY_PICKED;
+    const char *text = NULL;
+    (void)filter;
+    if (!filelist) {
+        state = PLAYER_PICK_REPLY_FAILED;
+        text = SDL_GetError();
+    } else if (!filelist[0]) {
+        state = PLAYER_PICK_REPLY_CANCELLED;
+    } else if (strlen(filelist[0]) >= sizeof(s_save_reply.path)) {
+        state = PLAYER_PICK_REPLY_TOO_LONG;
+    } else {
+        text = filelist[0];
+    }
+    SDL_LockSpinlock(&s_save_reply_lock);
+    const bool kept = player_pick_reply_put(&s_save_reply, serial, state, text);
+    SDL_UnlockSpinlock(&s_save_reply_lock);
+    if (!kept) {
+        fprintf(stderr, "[PLAYER] PICK_DROPPED: a late save picker reply was not used (a newer "
+                        "request replaced it).\n");
+    }
+}
+
+static unsigned player_begin_save_pick(PlayerApp *app, const PlayerUiNk *ui) {
+    unsigned serial = player_app_pick_begin(app, PLAYER_PICK_SAVE, player_ui_nk_nav_serial(ui));
+    SDL_LockSpinlock(&s_save_reply_lock);
+    const bool older = player_pick_reply_begin(&s_save_reply, serial);
+    SDL_UnlockSpinlock(&s_save_reply_lock);
+    if (older) player_app_pick_dropped(app, PLAYER_PICK_SAVE, "a newer request replaced it");
+    return serial;
+}
+
+static void trigger_save_folder_picker(SDL_Window *window, PlayerApp *app, unsigned serial) {
+    player_host_show_picker(PLAYER_HOST_PICK_SAVE, window, player_picker_start(app),
+                            on_save_dialog_callback, (void *)(uintptr_t)serial);
 }
 
 static void trigger_texpack_folder_picker(SDL_Window *window, PlayerApp *app) {
@@ -1174,16 +1212,25 @@ static void player_poll_save_tree(PlayerUiNk *ui, PlayerApp *app) {
 }
 
 static void player_take_save_folder_pick(PlayerUiNk *ui, PlayerApp *app) {
-    int state = SDL_GetAtomicInt(&s_save_pick.state);
-    if (state == 0) return;
-    SDL_SetAtomicInt(&s_save_pick.state, 0);
-    if (!player_ui_nk_holds_save_pick(ui, app)) return;
-    if (state != 1) player_ui_nk_cancel_save_pick(ui, app);
-    if (state == 1) {
-        (void)snprintf(app->saves_picked, sizeof(app->saves_picked), "%s", s_save_pick.path);
+    char text[NK_MAX_PATH];
+    unsigned serial = 0u;
+    SDL_LockSpinlock(&s_save_reply_lock);
+    const PlayerPickReplyState state = player_pick_reply_take(&s_save_reply, &serial, text,
+                                                              sizeof(text));
+    SDL_UnlockSpinlock(&s_save_reply_lock);
+    if (state == PLAYER_PICK_REPLY_NONE) return;
+    /* A reply that is not used still ends the page's wait for it: under the developer log (F12)
+       the page is still there, and would take no other press than Back. */
+    const bool used = player_app_pick_accept(app, PLAYER_PICK_SAVE, serial,
+                                             player_ui_nk_nav_serial(ui)) &&
+                      player_ui_nk_holds_save_pick(ui, app);
+    if (!used || state != PLAYER_PICK_REPLY_PICKED) player_ui_nk_cancel_save_pick(ui, app);
+    if (!used) return;
+    if (state == PLAYER_PICK_REPLY_PICKED) {
+        (void)snprintf(app->saves_picked, sizeof(app->saves_picked), "%s", text);
         app->saves_pick_ready = true;
-    } else if (state == 3) {
-        fprintf(stderr, "[PLAYER] The folder picker could not open: %s\n", s_save_pick.error);
+    } else if (state == PLAYER_PICK_REPLY_FAILED) {
+        fprintf(stderr, "[PLAYER] The folder picker could not open: %s\n", text);
         player_app_set_error_with_details(
             app, "SAVES_PICKER_FAILED", "The folder picker didn't open",
             nk_platform_host_kind() == NK_HOST_ANDROID
@@ -1191,9 +1238,8 @@ static void player_take_save_folder_pick(PlayerUiNk *ui, PlayerApp *app) {
                   "this, use Copy details to include the picker error."
                 : "Nakagawa couldn't show a folder picker, so no save was added. Copy the save's "
                   "folder into PSP/SAVEDATA in the save folder yourself. Open save folder shows where.",
-            s_save_pick.error, "Back", app->active_view == VIEW_ERROR ? VIEW_LIBRARY
-                                                                     : app->active_view);
-    } else if (state == 4) {
+            text, "Back", app->active_view == VIEW_ERROR ? VIEW_LIBRARY : app->active_view);
+    } else if (state == PLAYER_PICK_REPLY_TOO_LONG) {
         player_app_set_error(
             app, "SAVES_ADD_FAILED", "Save not added",
             "The folder is too deep for Nakagawa to read, so no save was added. Copy it to a "
@@ -9895,20 +9941,29 @@ static void player_frame_requests(PlayerRun *run) {
         }
     }
     player_cheat_db_poll_picker(app);
+    static unsigned s_test_save_serial;
     if (!run->running || app->should_quit ||
         ((app->request_save_folder_picker || s_save_request) &&
          !player_ui_nk_holds_save_pick(run->next_ui, app))) {
         player_release_save_folder();
         player_ui_nk_cancel_save_pick(run->next_ui, app);
+        s_test_save_serial = 0u;
     } else if (s_save_request || (app->request_save_folder_picker &&
                nk_platform_host_kind() == NK_HOST_ANDROID && !player_ui_test_active(&run->ui_test))) {
         player_poll_save_tree(run->next_ui, app);
     } else if (app->request_save_folder_picker) {
         if (!player_ui_test_active(&run->ui_test)) {
             app->request_save_folder_picker = false;
-            trigger_save_folder_picker(run->window, app);
-        } else if (player_ui_test_answer_picker(on_folder_pick_dialog_callback, &s_save_pick)) {
-            app->request_save_folder_picker = false;
+            trigger_save_folder_picker(run->window, app,
+                                       player_begin_save_pick(app, run->next_ui));
+        } else {
+            /* As the disc picker's, above; leaving the page withdraws the request. */
+            if (!s_test_save_serial) s_test_save_serial = player_begin_save_pick(app, run->next_ui);
+            if (player_ui_test_answer_picker(on_save_dialog_callback,
+                                             (void *)(uintptr_t)s_test_save_serial)) {
+                app->request_save_folder_picker = false;
+                s_test_save_serial = 0u;
+            }
         }
     }
     player_take_save_folder_pick(run->next_ui, app);

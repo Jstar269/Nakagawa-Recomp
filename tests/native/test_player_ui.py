@@ -4867,6 +4867,35 @@ class NativePlayerUiTests(unittest.TestCase):
                         self.assertEqual(run["save_fixture"], {})
                         self.assertEqual(self.screens(run)[-1], ("library", "2"))
 
+    # From the library: a game's page, Saves, then Add a save, which has the focus with no saves.
+    ADD_SAVE = ("KEY_RETURN", "WAIT_LAID_OUT=60000", "KEY_RETURN", "WAIT_LAID_OUT=60000",
+                "PICK_HOLD", "KEY_RETURN", "WAIT_LAID_OUT=60000")
+
+    def test_of_two_open_save_pickers_only_the_newer_answer_is_used(self) -> None:
+        """#4824: Add a save is asked on one game's Saves page, the page is left with the picker
+        still open, and another game's Add a save opens a second one. Each game gets only its own
+        answer: the first is reported and adds nothing, in every order.
+        Failing before: both answers went into one slot, and the first one's folder was added to
+        the second game."""
+        with tempfile.TemporaryDirectory(prefix="two-save-picks-") as folder:
+            older, newer = Path(folder) / "OLDERSAVE", Path(folder) / "NEWERSAVE"
+            for picked in (older, newer):
+                picked.mkdir()
+                (picked / "PARAM.SFO").write_bytes(picked.name.encode())
+            for order, answers in self.PICK_ORDERS.items():
+                with self.subTest(order=order):
+                    run = self.next_ui_run(
+                        "library",
+                        ("WAIT_LAID_OUT=60000", *self.ADD_SAVE, "KEY_ESCAPE", "WAIT_LAID_OUT=60000",
+                         "KEY_ESCAPE", "WAIT_LAID_OUT=60000", "KEY_RIGHT", "WAIT_LAID_OUT=60000",
+                         *self.ADD_SAVE, answers.format(older, newer), "WAIT_LAID_OUT=60000"),
+                        dedicated_data_root=True, save_fixture={})
+                    self.assertIn("pick_held request=1 answered", str(run["stdout"]))
+                    self.assertEqual(run["save_fixture"], {
+                        ".nakagawa-stick.lock": b"",
+                        "TEST00006/PSP/SAVEDATA/NEWERSAVE/PARAM.SFO": b"NEWERSAVE"})
+                    self.assertEqual(self.picks_dropped(run, "save"), 1, run["stderr"])
+
     @staticmethod
     def ready_stick_bring_in_fixture() -> dict[str, bytes]:
         unit = "PSP/SAVEDATA/TEST00005_SLOT"
@@ -12722,6 +12751,95 @@ class NativePlayerUiTests(unittest.TestCase):
         self.assertNotIn("pick_taken what=disc", str(run["stdout"]), "the reply was not taken")
         self.assertEqual((frames[-1]["next_route"], frames[-1]["view"]), ("2", "library"),
                          "the game's page stays as it was")
+
+    # Both answers of two open picker requests, in each order (PICK_HELD): 0 is the older one.
+    PICK_ORDERS = {"older first": "PICK_HELD=0:{0}|1:{1}", "newer first": "PICK_HELD=1:{1}|0:{0}",
+                   "at once": "PICK_HELD_AT_ONCE=0:{0}|1:{1}"}
+
+    @staticmethod
+    def picks_dropped(run: dict[str, object], kind: str) -> int:
+        """How many answers of this kind of picker the player reported as not used."""
+        return str(run["stderr"]).count(
+            f"PICK_DROPPED: a late {kind} picker reply was not used (a newer request replaced it)")
+
+    def test_of_two_open_disc_pickers_only_the_newer_answer_is_used(self) -> None:
+        """#4824: O asks for a second disc picker while the first is still open. The answer to the
+        second is used and the answer to the first is reported, whichever comes first."""
+        with tempfile.TemporaryDirectory(prefix=".two-pickers-", dir=ROOT) as tmp:
+            older = Path(tmp) / "older.iso"
+            older.write_bytes(b"synthetic invalid PSP disc image\n")
+            newer = Path(tmp) / "newer.iso"
+            create_test_iso_with_executables(newer, build_plain_mips_elf(), disc_id="TEST00043",
+                                             title="Synthetic Newer Disc")
+            for name, answers in self.PICK_ORDERS.items():
+                with self.subTest(order=name):
+                    run = self.next_ui_run(
+                        "library", ("WAIT_LAID_OUT=60000",
+                                    "PICK_HOLD", "KEY_O", "WAIT_LAID_OUT=60000",
+                                    "PICK_HOLD", "KEY_O", "WAIT_LAID_OUT=60000",
+                                    answers.format(older, newer),
+                                    "WAIT_VIEW=experimental|unsupported|supported|error,60000"))
+                    stdout = str(run["stdout"])
+                    self.assertIn("pick_held request=1 answered", stdout)
+                    self.assertEqual(self.picks_dropped(run, "disc"), 1, run["stderr"])
+                    self.assertEqual(stdout.count("pick_taken what=disc main_thread=1"), 1, stdout)
+                    frames = run["frames"]
+                    assert isinstance(frames, list)
+                    self.assertEqual(frames[-1]["error"], "NONE", "the older file was not opened")
+
+    def test_a_new_disc_request_reports_the_answer_it_displaces(self) -> None:
+        """#4824: the first picker answers just as O asks for another one, before the player took
+        the answer. The new request replaces it, and player_begin_disc_pick reports it.
+        Failing when that report is taken out: nothing names the lost answer."""
+        run = self.next_ui_run(
+            "library", ("WAIT_LAID_OUT=60000", "PICK_HOLD", "KEY_O", "WAIT_LAID_OUT=60000",
+                        "PICK_HOLD", "PICK_HELD_WITH_INPUT=0:displaced.iso", "KEY_O",
+                        "WAIT_LAID_OUT=60000", "PICK_HELD=1:", "WAIT_LAID_OUT=60000"))
+        self.assertIn("pick_held request=1 open", str(run["stdout"]))
+        self.assertEqual(self.picks_dropped(run, "disc"), 1, run["stderr"])
+        self.assertNotIn("pick_taken what=disc", str(run["stdout"]))
+        self.assertEqual(self.screens(run)[-1][0], "library")
+
+    # From a library of one game: its page, Build for Android, then Choose APK, which the
+    # dialog focuses.
+    CHOOSE_APK = ("WAIT_LAID_OUT=60000", "KEY_RETURN", "WAIT_LAID_OUT=60000",
+                  "KEY_DOWN", "WAIT_LAID_OUT=60000", "KEY_DOWN", "WAIT_LAID_OUT=60000",
+                  "KEY_DOWN", "WAIT_LAID_OUT=60000", "KEY_RETURN", "WAIT_LAID_OUT=60000",
+                  "PICK_HOLD", "KEY_RETURN", "WAIT_LAID_OUT=60000")
+
+    def test_of_two_open_apk_pickers_only_the_newer_answer_is_used(self) -> None:
+        """#4824: Choose APK is asked again, in a dialog opened again, while the first picker is
+        still open. Only the newer answer counts: Build takes the focus exactly when that one
+        names an APK, and the older one is reported, in every order."""
+        for order, answers in self.PICK_ORDERS.items():
+            for older, newer in (("older.apk", ""), ("", "newer.apk")):
+                with self.subTest(order=order, newer=newer or "cancelled"):
+                    run = self.next_ui_run(
+                        "library", (*self.CHOOSE_APK, "KEY_ESCAPE", "WAIT_LAID_OUT=60000",
+                                    "KEY_RETURN", "WAIT_LAID_OUT=60000",
+                                    "PICK_HOLD", "KEY_RETURN", "WAIT_LAID_OUT=60000",
+                                    answers.format(older, newer), "WAIT_LAID_OUT=60000"),
+                        library_titles=1, timeout=120.0)
+                    self.assertIn("pick_held request=1 answered", str(run["stdout"]))
+                    self.assertEqual(self.picks_dropped(run, "APK file"), 1, run["stderr"])
+                    frames = run["frames"]
+                    assert isinstance(frames, list)
+                    self.assertEqual((frames[-1]["next_route"], frames[-1]["next_focus"]),
+                                     (self.ROUTE_ANDROID,
+                                      self.ANDROID_BUILD if newer else self.ANDROID_CHOOSE))
+
+    def test_a_new_apk_request_reports_the_answer_it_displaces(self) -> None:
+        """#4824: as the disc picker's, for player_begin_apk_pick: Choose APK is pressed again
+        and the first picker answers before the new request is made."""
+        run = self.next_ui_run(
+            "library", (*self.CHOOSE_APK, "PICK_HOLD", "KEY_RETURN", "PICK_HELD=0:displaced.apk",
+                        "WAIT_LAID_OUT=60000", "PICK_HELD=1:", "WAIT_LAID_OUT=60000"),
+            library_titles=1, timeout=120.0)
+        self.assertIn("pick_held request=1 answered", str(run["stdout"]))
+        self.assertEqual(self.picks_dropped(run, "APK file"), 1, run["stderr"])
+        frames = run["frames"]
+        assert isinstance(frames, list)
+        self.assertEqual(frames[-1]["next_focus"], self.ANDROID_CHOOSE)
 
     # The title page's ENHANCEMENTS card (player_ui_nk.h), as the frame records print them.
     TITLE_PLAY_MODE = str(0x200A)

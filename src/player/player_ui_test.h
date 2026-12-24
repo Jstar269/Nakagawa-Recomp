@@ -68,6 +68,8 @@ enum {
     PLAYER_UI_TEST_ACTION_WAIT_LAID_OUT = -20261110,
     PLAYER_UI_TEST_ACTION_WAIT_MUSIC = -20261112,
     PLAYER_UI_TEST_ACTION_PICK_FILE = -20261117,
+    PLAYER_UI_TEST_ACTION_PICK_HOLD = -20261230,
+    PLAYER_UI_TEST_ACTION_PICK_HELD = -20261231,
     PLAYER_UI_TEST_ACTION_ASSERT_DEVICE_RESETS = -20261120,
     PLAYER_UI_TEST_ACTION_WAIT_OUTDATED_SCAN = -20261204,
     PLAYER_UI_TEST_ACTION_MODAL_EXPOSE = -20261208,
@@ -252,7 +254,8 @@ void player_ui_test_report_post_build_transition(PlayerApp *app, const char *dis
 void player_ui_test_hold_disc_check(void);
 /* The host file picker, answered by the script's PICK_FILE=<path> the way SDL answers it: the
    callback runs on a thread of its own, as SDL's dialog thread calls it on Windows. False, and
-   the picker stays open, until the script has picked a file. */
+   the picker stays open, until the script has picked a file. After PICK_HOLD it is true at once:
+   the harness keeps the request open, up to two of them, for a later PICK_HELD to answer. */
 bool player_ui_test_answer_picker(SDL_DialogFileCallback callback, void *userdata);
 /* A picked file reached the player's own handling; says whether that ran on the main thread. */
 void player_ui_test_report_pick_taken(const char *what);
