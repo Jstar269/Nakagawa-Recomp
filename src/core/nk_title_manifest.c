@@ -464,13 +464,30 @@ static bool is_guest_device_path(const char *s) {
     return false;
 }
 
-static bool is_load_address_evidence(const char *s) {
-    static const char * const classes[] = {
-        "measured-hw", "measured-ppsspp", "provisional", "documented-psp-default", NULL
-    };
-    for (int i = 0; classes[i]; i++) {
-        if (strcmp(s, classes[i]) == 0) return true;
+/* How a load address was established, as in assets/title_manifest.schema.json. The last class names
+   the default load address of a main executable, so a module allows only the ones before it. */
+static const char * const k_load_address_evidence[] = {
+    "measured-hw", "measured-ppsspp", "provisional", "documented-psp-default"
+};
+#define EXECUTABLE_EVIDENCE_COUNT (sizeof(k_load_address_evidence) / sizeof(k_load_address_evidence[0]))
+#define MODULE_EVIDENCE_COUNT (EXECUTABLE_EVIDENCE_COUNT - 1u)
+
+/* `node` is one of the first `count` classes; if not, the error names `object`'s field and them. */
+static bool check_load_address_evidence(const JsonNode *node, const char *object, size_t count,
+                                        char *error_buf, size_t error_buf_len) {
+    if (node && node->type == JSON_STRING) {
+        for (size_t i = 0; i < count; i++) {
+            if (strcmp(node->u.str_val, k_load_address_evidence[i]) == 0) return true;
+        }
     }
+    char allowed[128] = "";
+    for (size_t i = 0; i < count; i++) {
+        size_t used = strlen(allowed);
+        snprintf(allowed + used, sizeof(allowed) - used, "%s%s", i ? ", " : "", k_load_address_evidence[i]);
+    }
+    if (error_buf) snprintf(error_buf, error_buf_len,
+                            "%s.load_address_evidence: unsupported evidence class; allowed: %s",
+                            object, allowed);
     return false;
 }
 
@@ -793,10 +810,8 @@ static bool manifest_parse_executable(ManifestParse *mp) {
                                     "$.executable.base: must match load_address when a main executable load binding is declared");
             return false;
         }
-        if (!load_address_evidence_node || load_address_evidence_node->type != JSON_STRING ||
-            !is_load_address_evidence(load_address_evidence_node->u.str_val)) {
-            if (error_buf) snprintf(error_buf, error_buf_len,
-                                    "$.executable.load_address_evidence: unsupported evidence class");
+        if (!check_load_address_evidence(load_address_evidence_node, "$.executable",
+                                         EXECUTABLE_EVIDENCE_COUNT, error_buf, error_buf_len)) {
             return false;
         }
     } else if (load_address_evidence_node) {
@@ -972,11 +987,9 @@ static bool manifest_parse_modules(ManifestParse *mp) {
             }
         }
         JsonNode *evidence_node = obj_get(m, "load_address_evidence");
-        if (evidence_node) {
-            if (evidence_node->type != JSON_STRING || !is_load_address_evidence(evidence_node->u.str_val)) {
-                if (error_buf) snprintf(error_buf, error_buf_len, "$.modules[%zu].load_address_evidence: unsupported evidence class", i);
-                return false;
-            }
+        if (evidence_node && !check_load_address_evidence(evidence_node, mod_path, MODULE_EVIDENCE_COUNT,
+                                                          error_buf, error_buf_len)) {
+            return false;
         }
     }
     return true;

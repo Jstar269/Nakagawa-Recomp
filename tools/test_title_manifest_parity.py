@@ -388,6 +388,36 @@ class TitleManifestParityTests(unittest.TestCase):
                     self.assertIn("filesystem.loose_content_roots", py_out)
                     self.assertIn("filesystem.loose_content_roots", c_out)
 
+    def test_load_address_evidence_parity(self):
+        """#5740: both parsers allow the four classes on the main executable, and refuse
+        documented-psp-default, its own default load address, on a module, as the schema does."""
+        base = json.loads((ROOT / "assets" / "titles" / "synthetic.json").read_text(encoding="utf-8"))
+        schema = json.loads((ROOT / "assets" / "title_manifest.schema.json").read_text(encoding="utf-8"))
+        classes = ("measured-hw", "measured-ppsspp", "provisional", "documented-psp-default")
+        self.assertEqual(
+            tuple(schema["$defs"]["executable"]["properties"]["load_address_evidence"]["enum"]), classes)
+        for where, allowed in (("executable", classes), ("module", classes[:3])):
+            self.assertEqual(
+                tuple(schema["$defs"][where]["properties"]["load_address_evidence"]["enum"]), allowed)
+            field = "$.executable" if where == "executable" else "$.modules[0]"
+            for evidence in (*classes, "trust-me"):
+                with self.subTest(where=where, evidence=evidence), tempfile.TemporaryDirectory() as tmpdir:
+                    manifest = json.loads(json.dumps(base))
+                    if where == "executable":
+                        manifest["executable"].update(load_address=manifest["executable"]["base"],
+                                                      load_address_evidence=evidence)
+                    else:
+                        manifest["modules"][0]["load_address_evidence"] = evidence
+                    path = Path(tmpdir) / "evidence.json"
+                    path.write_text(json.dumps(manifest), encoding="utf-8")
+                    py_ok, py_out = self._run_python(path)
+                    c_ok, c_out = self._run_native(path, allow_override=True)
+                    self.assertEqual((py_ok, c_ok), (evidence in allowed,) * 2, f"{py_out} / {c_out}")
+                    if evidence not in allowed:
+                        for output in (py_out, c_out):
+                            self.assertIn(f"{field}.load_address_evidence: unsupported evidence class", output)
+                        self.assertIn("allowed: " + ", ".join(allowed), c_out)
+
     def test_input_dead_zone_accepts_and_rejects_with_native_python_parity(self):
         base = json.loads((ROOT / "assets" / "titles" / "synthetic.json").read_text(encoding="utf-8"))
         base["input"] = {"analog_dead_zone": {"shape": "square", "counts": 64}}

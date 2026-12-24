@@ -530,6 +530,34 @@ static void test_manifest_mutations(void) {
     assert(!nk_title_manifest_parse_buffer(bad_evidence, strlen(bad_evidence), false, &entry, err, sizeof(err)));
     assert(strstr(err, "unsupported evidence class") != NULL);
 
+    /* 21b. The documented default load address is the main executable's own (#5740): a module
+       refuses it, and each message names the field and the values it allows. */
+    for (int on_module = 0; on_module < 2; on_module++) {
+        static const char * const classes[] = {
+            "measured-hw", "measured-ppsspp", "provisional", "documented-psp-default", "trust-me"
+        };
+        for (int i = 0; i < 5; i++) {
+            char json[1024];
+            int n = snprintf(json, sizeof(json),
+                "{\"schema_version\": 1, \"id\": \"evidence-test\", \"display_name\": \"T\", \"kind\": \"synthetic\", "
+                "\"executable\": {\"base\": 142622720, \"entry\": 0, \"bss_metadata_source\": \"none\", \"extra_executable_spans\": [], "
+                "\"load_address\": 142622720, \"load_address_evidence\": \"%s\"}, "
+                "\"modules\": [{\"name\": \"a.prx\", \"load_address\": 146800640, \"required\": true, \"role\": \"guest-prx\", "
+                "\"load_address_evidence\": \"%s\"}], "
+                "\"filesystem\": {\"data_root\": \"d\", \"memory_stick_root\": \"m\", \"device_prefixes\": [\"host0:\"]}, "
+                "\"hle_profile\": \"std\", \"feature_requirements\": [], \"verification_profile\": \"v\"}",
+                on_module ? "provisional" : classes[i], on_module ? classes[i] : "provisional");
+            assert(n > 0 && (size_t)n < sizeof(json));
+            bool ok = nk_title_manifest_parse_buffer(json, (size_t)n, false, &entry, err, sizeof(err));
+            assert(ok == (i < (on_module ? 3 : 4)));
+            if (!ok) assert(strcmp(err, on_module
+                ? "$.modules[0].load_address_evidence: unsupported evidence class; "
+                  "allowed: measured-hw, measured-ppsspp, provisional"
+                : "$.executable.load_address_evidence: unsupported evidence class; "
+                  "allowed: measured-hw, measured-ppsspp, provisional, documented-psp-default") == 0);
+        }
+    }
+
     /* 22. Leading zero in JSON number -> REJECT (RFC 8259) */
     const char *leading_zero = "{\"schema_version\": 01, \"id\": \"test\", \"display_name\": \"T\", \"kind\": \"synthetic\", \"executable\": {\"base\": 0, \"entry\": 0, \"bss_metadata_source\": \"none\", \"extra_executable_spans\": []}, \"modules\": [], \"filesystem\": {\"data_root\": \"d\", \"memory_stick_root\": \"m\", \"device_prefixes\": [\"host0:\"]}, \"hle_profile\": \"std\", \"feature_requirements\": [], \"verification_profile\": \"v\"}";
     assert(!nk_title_manifest_parse_buffer(leading_zero, strlen(leading_zero), false, &entry, err, sizeof(err)));
@@ -992,6 +1020,47 @@ static void test_overlay_capacity_refuses_new_identity(void) {
     printf("[MANIFEST_TEST] Full overlay pool refusal PASSED!\n");
 }
 
+/* A refused file takes none of the eight places: the eight good ones after it all load (#5740). */
+static void test_refused_overlay_takes_no_place(void) {
+    printf("[MANIFEST_TEST] Testing that a refused manifest takes no overlay place...\n");
+    char root[1024], name[64], id[64], disc[32], line[256];
+    static char json[4096];
+    static char report[8192];
+
+    nk_title_catalog_clear_overlay();
+    overlay_probe_dir(root, sizeof(root), "manifest_overlay_refused_probe");
+    overlay_probe_manifest(json, sizeof(json), "overlay-refused", "UCUS99860");
+    char *modules = strstr(json, "\"modules\": []");
+    assert(modules);
+    char tail[1024];
+    snprintf(tail, sizeof(tail), "%s", modules + strlen("\"modules\": []"));
+    snprintf(modules, sizeof(json) - (size_t)(modules - json),
+             "\"modules\": [{\"name\": \"a.prx\", \"load_address\": 146800640, \"required\": true, "
+             "\"role\": \"guest-prx\", \"load_address_evidence\": \"documented-psp-default\"}]%s", tail);
+    assert(overlay_probe_write(root, "a-refused.json", json));
+    for (int i = 0; i < NK_TITLE_MAX_OVERLAYS; i++) {
+        snprintf(name, sizeof(name), "m%d.json", i);
+        snprintf(id, sizeof(id), "overlay-after-refused-%d", i);
+        snprintf(disc, sizeof(disc), "UCUS9986%d", i + 1);
+        overlay_probe_manifest(json, sizeof(json), id, disc);
+        assert(overlay_probe_write(root, name, json));
+    }
+
+    assert(nk_title_manifest_load_overlay_dir(root, report, sizeof(report)) == NK_TITLE_MAX_OVERLAYS);
+    snprintf(line, sizeof(line), "a-refused.json (disc UCUS99860): $.modules[0].load_address_evidence: ");
+    assert(strncmp(report, line, strlen(line)) == 0);
+    assert(strchr(report, '\n') == report + strlen(report) - 1); /* the one refusal, nothing skipped */
+    assert(!overlay_probe_loaded("overlay-refused"));
+    for (int i = 0; i < NK_TITLE_MAX_OVERLAYS; i++) {
+        snprintf(id, sizeof(id), "overlay-after-refused-%d", i);
+        assert(overlay_probe_loaded(id));
+    }
+
+    nk_title_catalog_clear_overlay();
+    assert(nk_platform_remove_tree(root, NULL));
+    printf("[MANIFEST_TEST] Refused manifest takes no place PASSED!\n");
+}
+
 /* Which manifests a folder loads depends on their names alone: every *.json name
  * is listed and sorted before the overlay limit applies, and each name not
  * loaded is named in the report. The listing used to stop at 32 names in the
@@ -1296,6 +1365,7 @@ int main(int argc, char *argv[]) {
     test_manifest_text_fields_match_python();
     test_overlay_with_many_modules_is_found();
     test_overlay_capacity_refuses_new_identity();
+    test_refused_overlay_takes_no_place();
     test_overlay_dir_loads_by_name_order();
     test_overlay_dir_long_name_is_loaded();
     test_disc_image_reserved_devices();
