@@ -2352,7 +2352,7 @@ bool nk_platform_spawn_tool_at_priority(const char *executable_path, const char 
 #if defined(NK_PLAYER_STATE_TEST_SEAMS)
     if (executable_path && out_process && !nk_launch_test_spawn_allowed(executable_path)) {
         memset(out_process, 0, sizeof(*out_process));
-        out_process->spawn_error = ERROR_ACCESS_DENIED;
+        out_process->spawn_error = nk_launch_test_spawn_error(ERROR_ACCESS_DENIED);
         return false;
     }
 #endif

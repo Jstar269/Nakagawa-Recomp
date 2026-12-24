@@ -398,13 +398,36 @@ bool package_builder_find_python(char *out_path, size_t out_size);
  * it. False on hosts with no build-tools download (Linux and Android use the system's or
  * the app's own tools by design) and for a source checkout. */
 bool package_builder_release_install(const char *install_root);
+/* Why a search returned no Python (#5898). */
+typedef enum {
+    PACKAGE_PYTHON_OK = 0,
+    PACKAGE_PYTHON_MISSING,       /* no candidate's file is there */
+    PACKAGE_PYTHON_WRONG_VERSION, /* one is, but it is not a CPython the build can use, or did
+                                     not run */
+    PACKAGE_PYTHON_BLOCKED        /* the system refused to start one (nk_platform_spawn_block):
+                                     another download would be refused too */
+} PackagePythonStatus;
+
+typedef struct {
+    PackagePythonStatus status;
+    int spawn_error;           /* BLOCKED: the OS error, for nk_launch_describe_spawn_block */
+    char path[NK_MAX_PATH];    /* the first candidate refused with that status; else "" */
+} PackagePythonCheck;
+
 /* The Python a package build or report runs, each candidate version-probed: the release's
  * own prereqs/python beside install_root (not on Android), then the pinned download under
  * data_root, then, unless install_root is a release install, package_builder_find_python's
  * developer search. A release install never starts an interpreter from PYTHON, the system
- * MSYS2 folder or PATH, not even for the probe; false means its own Python is missing. */
+ * MSYS2 folder or PATH, not even for the probe; false means its own Python is missing or did
+ * not pass the probe. */
 bool package_builder_find_python_in_root(const char *install_root, const char *data_root,
                                         char *out_path, size_t out_size);
+/* The same search with its reason, in check and returned. The first candidate that works wins;
+ * BLOCKED is reported only when none works and the system refused at least one. */
+PackagePythonStatus package_builder_check_python_in_root(const char *install_root,
+                                                         const char *data_root, char *out_path,
+                                                         size_t out_size,
+                                                         PackagePythonCheck *check);
 
 /* Maximum ordered tools/nk_cli.py candidates from
  * package_builder_cli_candidate_paths(). */
@@ -495,6 +518,7 @@ typedef struct {
     char gcc_path[NK_MAX_PATH];
     char make_path[NK_MAX_PATH];
     char error[512];
+    PackagePythonCheck python_check; /* BLOCKED when that alone made the bundle INVALID */
 } PackageBundledTools;
 
 /* Pure path rule: <install_root>/../prereqs, made absolute when possible. */

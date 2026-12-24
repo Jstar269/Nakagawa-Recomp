@@ -6510,10 +6510,11 @@ static void player_start_prerequisite_operation(PlayerApp *app) {
 
     char python_path[NK_MAX_PATH];
     char cli_path[NK_MAX_PATH];
-    if (!package_builder_find_python_in_root(app->install_root, data_root, python_path,
-                                             sizeof(python_path))) {
-        player_app_prereq_fail(app, "PYTHON_NOT_FOUND",
-            "The downloaded Python isn't available. Download the build tools again.");
+    PackagePythonCheck python_check;
+    if (package_builder_check_python_in_root(app->install_root, data_root, python_path,
+                                             sizeof(python_path),
+                                             &python_check) != PACKAGE_PYTHON_OK) {
+        player_app_prereq_no_python(app, &python_check);
         return;
     }
     if (!package_builder_find_cli(app->install_root, cli_path, sizeof(cli_path))) {

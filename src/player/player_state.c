@@ -10815,6 +10815,20 @@ static bool player_tools_bundle_invalid(PlayerApp *app, const char *details, boo
     return false;
 }
 
+/* The card for a Python the system refused to start (#5898), or false when that is not why there
+   is none. It offers no build tools: a new download would be refused too. */
+static bool player_python_blocked(PlayerApp *app, const PackagePythonCheck *check) {
+    NkSpawnBlockReport block;
+    if (check->status != PACKAGE_PYTHON_BLOCKED ||
+        !nk_launch_describe_spawn_block(check->spawn_error, "the build tools' Python",
+                                        "build tools", check->path, &block)) return false;
+    player_app_set_error(app, block.code, block.title, block.message,
+                         "Back to library", VIEW_LIBRARY);
+    player_set_boundary_text(app, block.details);
+    fprintf(stderr, "[PLAYER] %s: %s\n", block.code, block.details);
+    return true;
+}
+
 /* BUILD PACKAGE shows the build card; a Rebuild all build (show_build_view
    false) runs behind whatever the user looks at. A build that needs the tool
    download still opens its consent card: only the user can agree to it. */
@@ -10930,8 +10944,10 @@ static bool player_app_start_package_build_view(PlayerApp *app, int game_index,
     PackageBundledTools bundled;
     PackageBundleStatus bundle_status =
         package_builder_resolve_bundled_tools(app->install_root, cli_path, &bundled);
-    if (bundle_status == PACKAGE_BUNDLE_INVALID)
+    if (bundle_status == PACKAGE_BUNDLE_INVALID) {
+        if (player_python_blocked(app, &bundled.python_check)) return false;
         return player_tools_bundle_invalid(app, bundled.error, false);
+    }
     PackageToolsStatus tools = PACKAGE_TOOLS_OK;
     if (bundle_status == PACKAGE_BUNDLE_ABSENT && package_builder_toolchain_download_available()) {
         char problem[PACKAGE_TOOLS_PROBLEM_MAX];
@@ -10957,8 +10973,11 @@ static bool player_app_start_package_build_view(PlayerApp *app, int game_index,
                  sizeof(app->build_session.prerequisites_root), "%s", bundled.root);
         have_python = have_gcc = have_make = true;
     } else {
-        have_python = package_builder_find_python_in_root(app->install_root, user_data_root,
-                                                          python_path, sizeof(python_path));
+        PackagePythonCheck python_check;
+        have_python = package_builder_check_python_in_root(
+                          app->install_root, user_data_root, python_path, sizeof(python_path),
+                          &python_check) == PACKAGE_PYTHON_OK;
+        if (player_python_blocked(app, &python_check)) return false;
         have_gcc = package_builder_find_tool_in_root("gcc", user_data_root,
                                                      gcc_path, sizeof(gcc_path));
         have_make = package_builder_find_tool_in_root(package_builder_make_tool_name(),
@@ -11571,9 +11590,7 @@ void player_app_prereq_complete(PlayerApp *app) {
     app->active_view = VIEW_LIBRARY;
 }
 
-void player_app_prereq_fail(PlayerApp *app, const char *code,
-                            const char *message) {
-    if (!app) return;
+static void player_prereq_set_failed(PlayerApp *app, const char *code, const char *message) {
     snprintf(app->prerequisites.error_code, sizeof(app->prerequisites.error_code),
              "%s", code && code[0] ? code : "PREREQUISITE_INSTALL_FAILED");
     snprintf(app->prerequisites.error_message, sizeof(app->prerequisites.error_message),
@@ -11582,6 +11599,12 @@ void player_app_prereq_fail(PlayerApp *app, const char *code,
              "disk space, then try again.");
     app->asking_cancel = false;
     app->prerequisites.phase = PLAYER_PREREQ_FAILED;
+}
+
+void player_app_prereq_fail(PlayerApp *app, const char *code,
+                            const char *message) {
+    if (!app) return;
+    player_prereq_set_failed(app, code, message);
     if (strcmp(app->prerequisites.error_code, "CLI_NOT_FOUND") == 0) {
         player_app_set_cli_not_found_error(app, "Retry download",
                                            VIEW_PREREQ_CONSENT);
@@ -11591,6 +11614,16 @@ void player_app_prereq_fail(PlayerApp *app, const char *code,
                              app->prerequisites.error_message,
                              "Retry download", VIEW_PREREQ_CONSENT);
     }
+}
+
+void player_app_prereq_no_python(PlayerApp *app, const PackagePythonCheck *check) {
+    if (!app || !check) return;
+    if (player_python_blocked(app, check)) {
+        player_prereq_set_failed(app, app->last_error.error_code, app->last_error.message);
+        return;
+    }
+    player_app_prereq_fail(app, "PYTHON_NOT_FOUND",
+        "The downloaded Python isn't available. Download the build tools again.");
 }
 
 void player_app_prereq_start_failed(PlayerApp *app, const PackageBuildSession *session) {

@@ -604,6 +604,12 @@ typedef bool (*NkLaunchSpawnGuardFn)(const char *executable_path, void *ctx);
 void nk_launch_test_set_spawn_guard(NkLaunchSpawnGuardFn fn, void *ctx);
 /* The platform tool spawners also consult the same player-state test guard. */
 bool nk_launch_test_spawn_allowed(const char *executable_path);
+/* The OS error a tool start the guard refuses reports, and what a POSIX host, which names no
+ * block of its own, reads it as; Windows reads the error itself. 0 turns it off: the host's own
+ * access-denied error. */
+void nk_launch_test_set_spawn_failure(int os_error, NkSpawnBlock block);
+int nk_launch_test_spawn_error(int access_denied);
+NkSpawnBlock nk_launch_test_spawn_block(int os_error);
 #endif
 
 #ifdef __cplusplus

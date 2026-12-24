@@ -1715,8 +1715,12 @@ bool nk_platform_path_exceeds_limit(const char *path, bool is_directory) {
 
 /* A POSIX spawn has no security-product refusal the player can tell apart. */
 NkSpawnBlock nk_platform_spawn_block(int os_error) {
+#if defined(NK_PLAYER_STATE_TEST_SEAMS)
+    return nk_launch_test_spawn_block(os_error);
+#else
     (void)os_error;
     return NK_SPAWN_BLOCK_NONE;
+#endif
 }
 
 bool nk_platform_describe_os_error(int os_error, char *out, size_t out_size) {
@@ -1959,7 +1963,7 @@ bool nk_platform_spawn_tool_with_input(const char *executable_path, const char *
 #if defined(NK_PLAYER_STATE_TEST_SEAMS)
     if (executable_path && out_process && !nk_launch_test_spawn_allowed(executable_path)) {
         memset(out_process, 0, sizeof(*out_process));
-        out_process->spawn_error = EACCES;
+        out_process->spawn_error = nk_launch_test_spawn_error(EACCES);
         return false;
     }
 #endif
@@ -1974,7 +1978,7 @@ bool nk_platform_spawn_tool_at_priority(const char *executable_path, const char 
 #if defined(NK_PLAYER_STATE_TEST_SEAMS)
     if (executable_path && out_process && !nk_launch_test_spawn_allowed(executable_path)) {
         memset(out_process, 0, sizeof(*out_process));
-        out_process->spawn_error = EACCES;
+        out_process->spawn_error = nk_launch_test_spawn_error(EACCES);
         return false;
     }
 #endif
@@ -2075,7 +2079,7 @@ bool nk_platform_spawn_tool_at_priority(const char *executable_path, const char 
     memset(out_process, 0, sizeof(*out_process));
 #if defined(NK_PLAYER_STATE_TEST_SEAMS)
     if (!nk_launch_test_spawn_allowed(executable_path)) {
-        out_process->spawn_error = EACCES;
+        out_process->spawn_error = nk_launch_test_spawn_error(EACCES);
         return false;
     }
 #endif

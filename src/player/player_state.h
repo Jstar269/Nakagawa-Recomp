@@ -3793,6 +3793,9 @@ void player_app_prereq_update_progress(PlayerApp *app, const char *item,
 void player_app_prereq_complete(PlayerApp *app);
 void player_app_prereq_fail(PlayerApp *app, const char *code,
                             const char *message);
+/* The build tools download has no Python to go on with: the card says that the system blocked
+ * it, with no download offered (#5898), or else that it isn't there. */
+void player_app_prereq_no_python(PlayerApp *app, const PackagePythonCheck *check);
 /* The build tools download's fetcher did not start (package_builder_start_prerequisite_fetch
  * failed on the session): the card's sentence and code come from the session. */
 void player_app_prereq_start_failed(PlayerApp *app, const PackageBuildSession *session);

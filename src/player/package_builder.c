@@ -3754,6 +3754,7 @@ typedef struct {
     char *out_path;
     size_t out_size;
     bool only_315;
+    PackagePythonCheck *check; /* what the Python search found out; NULL for any other tool */
 } PathScanOutput;
 
 static bool accept_existing_candidate(const char *candidate, void *context) {
@@ -3770,7 +3771,7 @@ static bool accept_existing_candidate(const char *candidate, void *context) {
  * build child would see, with no hidden fallback location. */
 static bool scan_path_for_names(const char *const *names, size_t name_count,
                                 char *out_path, size_t out_size) {
-    PathScanOutput out = { out_path, out_size, false };
+    PathScanOutput out = { out_path, out_size, false, NULL };
     return walk_path_candidates(names, name_count, accept_existing_candidate, &out);
 }
 
@@ -3781,15 +3782,25 @@ static bool scan_path_for_names(const char *const *names, size_t name_count,
 #define PYTHON_VERSION_PROBE_TIMEOUT_MS 10000
 #endif
 
+/* Keeps what the search says when no candidate works: a block over a wrong version over nothing
+ * there, and the first of each, as candidates come in the order the build would use them. */
+static void note_python_refusal(PackagePythonCheck *check, PackagePythonStatus status,
+                                int spawn_error, const char *path) {
+    if (status <= check->status) return;
+    check->status = status;
+    check->spawn_error = spawn_error;
+    safe_str_copy(check->path, sizeof(check->path), path);
+}
+
 /* A PATH entry is only a usable Python if it can execute the same version
  * probe used by the package builder. Launch it directly (never through a
  * shell), and bound the wait so Store aliases or broken wrappers cannot hang
  * package discovery. The bound is generous because a real interpreter's first
  * start on a cold machine can spend seconds in antivirus scanning, and a false
  * rejection sends the user to an unneeded download; the Store alias fails at
- * once, so the bound only matters for a hung wrapper. */
+ * once, so the bound only matters for a hung wrapper. A refusal is noted in check. */
 static bool python_candidate_runs_required_version(const char *executable_path,
-                                                   bool only_315) {
+                                                   bool only_315, PackagePythonCheck *check) {
     static const char *probe_315 =
         "import sys, sysconfig; sys.exit(sys.implementation.name != 'cpython' or "
         "sysconfig.get_platform().startswith('mingw') or "
@@ -3799,13 +3810,16 @@ static bool python_candidate_runs_required_version(const char *executable_path,
         "sysconfig.get_platform().startswith('mingw') or "
         "not ((3, 14) <= sys.version_info[:2] <= (3, 15)))";
     const char *probe = only_315 ? probe_315 : probe_314_or_315;
-    NkProcessHandle process;
+    NkProcessHandle process = {0};
     char log_path[NK_MAX_PATH];
     const char *argv[] = { executable_path, "-c", probe, NULL };
-    if (!executable_path || !executable_path[0] ||
-        !package_builder_developer_log_path(log_path, sizeof(log_path)) ||
+    if (!executable_path || !executable_path[0]) return false;
+    if (!package_builder_developer_log_path(log_path, sizeof(log_path)) ||
         !nk_platform_spawn_tool(executable_path, argv, NULL, NULL,
                                 log_path, &process)) {
+        const bool blocked = nk_platform_spawn_block(process.spawn_error) != NK_SPAWN_BLOCK_NONE;
+        note_python_refusal(check, blocked ? PACKAGE_PYTHON_BLOCKED : PACKAGE_PYTHON_WRONG_VERSION,
+                            process.spawn_error, executable_path);
         return false;
     }
 
@@ -3815,11 +3829,14 @@ static bool python_candidate_runs_required_version(const char *executable_path,
         nk_platform_terminate_process(&process);
     }
     nk_platform_close_process(&process);
+    if (exit_code != 0) {
+        note_python_refusal(check, PACKAGE_PYTHON_WRONG_VERSION, 0, executable_path);
+    }
     return exit_code == 0;
 }
 
 static bool accept_python_candidate(const char *candidate, bool only_315,
-                                    char *out_path, size_t out_size) {
+                                    char *out_path, size_t out_size, PackagePythonCheck *check) {
     char resolved[NK_MAX_PATH * 2];
     if (!candidate || !candidate[0] || !out_path || out_size == 0 ||
         !nk_platform_file_exists(candidate)) {
@@ -3830,7 +3847,7 @@ static bool accept_python_candidate(const char *candidate, bool only_315,
         if (candidate_len >= sizeof(resolved)) return false;
         memcpy(resolved, candidate, candidate_len + 1);
     }
-    if (!python_candidate_runs_required_version(resolved, only_315)) return false;
+    if (!python_candidate_runs_required_version(resolved, only_315, check)) return false;
     size_t resolved_len = strlen(resolved);
     if (resolved_len >= out_size) return false;
     memcpy(out_path, resolved, resolved_len + 1);
@@ -3839,12 +3856,14 @@ static bool accept_python_candidate(const char *candidate, bool only_315,
 
 static bool accept_python_path_candidate(const char *candidate, void *context) {
     PathScanOutput *out = (PathScanOutput *)context;
-    return accept_python_candidate(candidate, out->only_315, out->out_path, out->out_size);
+    return accept_python_candidate(candidate, out->only_315, out->out_path, out->out_size,
+                                   out->check);
 }
 
 /* Unlike the file-existence scan above, Python discovery keeps walking PATH after an
  * unusable entry (including the Windows Store alias). */
-static bool scan_path_for_python(bool only_315, char *out_path, size_t out_size) {
+static bool scan_path_for_python(bool only_315, char *out_path, size_t out_size,
+                                 PackagePythonCheck *check) {
 #if defined(_WIN32) || defined(_WIN64)
     static const char *const kNames315[] = { "python3.exe", "python.exe" };
     static const char *const kNamesAny[] = { "python3.exe", "python.exe" };
@@ -3855,7 +3874,7 @@ static bool scan_path_for_python(bool only_315, char *out_path, size_t out_size)
     static const char *const kNames315[] = { "python3.15", "python3", "python" };
     static const char *const kNamesAny[] = { "python3.14", "python3", "python" };
 #endif
-    PathScanOutput out = { out_path, out_size, only_315 };
+    PathScanOutput out = { out_path, out_size, only_315, check };
     return walk_path_candidates(only_315 ? kNames315 : kNamesAny,
                                 only_315 ? sizeof(kNames315) / sizeof(kNames315[0])
                                          : sizeof(kNamesAny) / sizeof(kNamesAny[0]),
@@ -3865,18 +3884,20 @@ static bool scan_path_for_python(bool only_315, char *out_path, size_t out_size)
 /* The PYTHON value. On a host whose paths use '/' (POSIX), a bare name (no '/')
  * is looked up on PATH, as a shell would run it; a value with a '/' is a path.
  * Windows reads the value as a path, as before. Both are version-probed. */
-static bool accept_python_env_value(const char *value, char *out_path, size_t out_size) {
+static bool accept_python_env_value(const char *value, char *out_path, size_t out_size,
+                                    PackagePythonCheck *check) {
     if (nk_platform_path_separator() == '/' && !strchr(value, '/')) {
         const char *const names[] = { value };
-        PathScanOutput out = { out_path, out_size, false };
+        PathScanOutput out = { out_path, out_size, false, check };
         return walk_path_candidates(names, 1, accept_python_path_candidate, &out);
     }
-    return accept_python_candidate(value, false, out_path, out_size);
+    return accept_python_candidate(value, false, out_path, out_size, check);
 }
 
 /* One search over PYTHON, the MSYS2 locations, PATH and the POSIX fallbacks,
  * accepting only CPython 3.15 when only_315 is set. */
-static bool find_python_pass(bool only_315, char *out_path, size_t out_size) {
+static bool find_python_pass(bool only_315, char *out_path, size_t out_size,
+                             PackagePythonCheck *check) {
     bool ignore_external_python = false;
 #ifdef NK_PLAYER_UI_REGRESSION_TEST
     /* Let player regression tests model a clean account on a tool-equipped host. */
@@ -3887,7 +3908,8 @@ static bool find_python_pass(bool only_315, char *out_path, size_t out_size) {
     /* 1. Check PYTHON environment variable. An explicit choice wins over the
      * 3.15-first search, so it accepts 3.14 as well. */
     char *env_py = ignore_external_python ? NULL : builder_env("PYTHON");
-    const bool env_py_accepted = env_py && accept_python_env_value(env_py, out_path, out_size);
+    const bool env_py_accepted =
+        env_py && accept_python_env_value(env_py, out_path, out_size, check);
     free(env_py);
     if (env_py_accepted) return true;
 
@@ -3901,12 +3923,14 @@ static bool find_python_pass(bool only_315, char *out_path, size_t out_size) {
     };
     for (size_t i = 0; !ignore_external_python &&
                         i < sizeof(kWinCandidates) / sizeof(kWinCandidates[0]); i++) {
-        if (accept_python_candidate(kWinCandidates[i], only_315, out_path, out_size)) return true;
+        if (accept_python_candidate(kWinCandidates[i], only_315, out_path, out_size, check)) {
+            return true;
+        }
     }
 #endif
 
     /* 3. Scan PATH (POSIX: the pass's versioned name, then python3 / python) */
-    if (scan_path_for_python(only_315, out_path, out_size)) return true;
+    if (scan_path_for_python(only_315, out_path, out_size, check)) return true;
 
 #if !defined(_WIN32) && !defined(_WIN64)
     /* The same names as the PATH scan, in the usual system folders. */
@@ -3928,7 +3952,7 @@ static bool find_python_pass(bool only_315, char *out_path, size_t out_size) {
     const size_t posix_count = only_315 ? sizeof(kPosix315) / sizeof(kPosix315[0])
                                         : sizeof(kPosixAny) / sizeof(kPosixAny[0]);
     for (size_t i = 0; !ignore_external_python && i < posix_count; i++) {
-        if (accept_python_candidate(kPosixCandidates[i], only_315, out_path, out_size)) {
+        if (accept_python_candidate(kPosixCandidates[i], only_315, out_path, out_size, check)) {
             return true;
         }
     }
@@ -3944,27 +3968,40 @@ static bool find_python_pass(bool only_315, char *out_path, size_t out_size) {
  * searched: nothing they name could start. */
 #define PACKAGE_BUILDER_BUNDLED_PYTHON "libnk_python.so"
 
-static bool find_bundled_python(const char *tool_dir, char *out_path, size_t out_size) {
+static bool find_bundled_python(const char *tool_dir, char *out_path, size_t out_size,
+                                PackagePythonCheck *check) {
     char candidate[NK_MAX_PATH + sizeof(PACKAGE_BUILDER_BUNDLED_PYTHON) + 1];
     int n = snprintf(candidate, sizeof(candidate), "%s/%s", tool_dir,
                      PACKAGE_BUILDER_BUNDLED_PYTHON);
     return n > 0 && (size_t)n < sizeof(candidate) &&
-           accept_python_candidate(candidate, true, out_path, out_size);
+           accept_python_candidate(candidate, true, out_path, out_size, check);
 }
 
-bool package_builder_find_python(char *out_path, size_t out_size) {
-    if (!out_path || out_size == 0) return false;
-    out_path[0] = '\0';
+/* package_builder_find_python's search, adding what refused its candidates to check. */
+static bool find_host_python(char *out_path, size_t out_size, PackagePythonCheck *check) {
     char tool_dir[NK_MAX_PATH];
     if (nk_platform_get_tool_dir(tool_dir, sizeof(tool_dir))) {
-        return find_bundled_python(tool_dir, out_path, out_size);
+        return find_bundled_python(tool_dir, out_path, out_size, check);
     }
 
     /* CPython 3.15 is the documented default, so search every location for it
      * first. A 3.14 interpreter is accepted only when no runnable 3.15 exists;
      * otherwise an MSYS2 3.14 earlier on PATH would win over the 3.15 install. */
-    if (find_python_pass(true, out_path, out_size)) return true;
-    return find_python_pass(false, out_path, out_size);
+    if (find_python_pass(true, out_path, out_size, check)) return true;
+    return find_python_pass(false, out_path, out_size, check);
+}
+
+static void python_check_begin(PackagePythonCheck *check) {
+    memset(check, 0, sizeof(*check));
+    check->status = PACKAGE_PYTHON_MISSING;
+}
+
+bool package_builder_find_python(char *out_path, size_t out_size) {
+    PackagePythonCheck check;
+    if (!out_path || out_size == 0) return false;
+    out_path[0] = '\0';
+    python_check_begin(&check);
+    return find_host_python(out_path, out_size, &check);
 }
 
 /* Append "<root>/<rel>" unless root is empty, the slots are full or the path does not fit. */
@@ -4181,10 +4218,8 @@ bool package_builder_release_install(const char *install_root) {
     return count == 1 && nk_platform_file_exists(cli);
 }
 
-bool package_builder_find_python_in_root(const char *install_root, const char *data_root,
-                                        char *out_path, size_t out_size) {
-    if (out_path && out_size) out_path[0] = '\0';
-    if (!out_path || out_size == 0) return false;
+static bool find_python_in_root(const char *install_root, const char *data_root,
+                                char *out_path, size_t out_size, PackagePythonCheck *check) {
     char candidate[NK_MAX_PATH];
     char tool_dir[NK_MAX_PATH];
     /* 1. The release's own pinned CPython in prereqs/ beside bin/ (#1285). A host with a
@@ -4196,7 +4231,7 @@ bool package_builder_find_python_in_root(const char *install_root, const char *d
         char python[NK_MAX_PATH];
         if (bundled_tool_path(candidate, "python/python" PACKAGE_BUNDLE_EXE, python,
                               sizeof(python)) &&
-            accept_python_candidate(python, true, out_path, out_size)) {
+            accept_python_candidate(python, true, out_path, out_size, check)) {
             return true;
         }
     }
@@ -4206,14 +4241,34 @@ bool package_builder_find_python_in_root(const char *install_root, const char *d
                          data_root, nk_platform_path_separator(),
                          nk_platform_path_separator(), nk_platform_path_separator());
         if (n > 0 && (size_t)n < sizeof(candidate) &&
-            accept_python_candidate(candidate, true, out_path, out_size)) {
+            accept_python_candidate(candidate, true, out_path, out_size, check)) {
             return true;
         }
     }
     /* 3. A release install stops here (#3749): PYTHON, the system MSYS2 folder and PATH
      * are not its own, and even the version probe would start what they name. */
     if (package_builder_release_install(install_root)) return false;
-    return package_builder_find_python(out_path, out_size);
+    return find_host_python(out_path, out_size, check);
+}
+
+PackagePythonStatus package_builder_check_python_in_root(const char *install_root,
+                                                         const char *data_root, char *out_path,
+                                                         size_t out_size,
+                                                         PackagePythonCheck *check) {
+    python_check_begin(check);
+    if (!out_path || out_size == 0) return check->status;
+    out_path[0] = '\0';
+    if (find_python_in_root(install_root, data_root, out_path, out_size, check)) {
+        memset(check, 0, sizeof(*check));   /* the first that works wins over any refusal */
+    }
+    return check->status;
+}
+
+bool package_builder_find_python_in_root(const char *install_root, const char *data_root,
+                                        char *out_path, size_t out_size) {
+    PackagePythonCheck check;
+    return package_builder_check_python_in_root(install_root, data_root, out_path, out_size,
+                                                &check) == PACKAGE_PYTHON_OK;
 }
 
 PackageBundleStatus package_builder_resolve_bundled_tools(const char *install_root,
@@ -4274,7 +4329,7 @@ PackageBundleStatus package_builder_resolve_bundled_tools(const char *install_ro
     } else if (!bundled_tool_path(out->root, "python/python" PACKAGE_BUNDLE_EXE,
                                   python_candidate, sizeof(python_candidate)) ||
                !accept_python_candidate(python_candidate, true, out->python_path,
-                                        sizeof(out->python_path))) {
+                                        sizeof(out->python_path), &out->python_check)) {
         /* The pinned runtime is CPython 3.15; the same bounded probe as for an
            installed download decides whether it runs on this machine. */
         out->status = bundle_invalid(out->error, sizeof(out->error),

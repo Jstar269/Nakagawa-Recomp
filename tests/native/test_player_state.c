@@ -17440,6 +17440,23 @@ static void test_bundled_prerequisite_build(const char *self_executable) {
            "used on Android (#360)\n");
     s_package_rebuild_skipped = true;
 #else
+#if defined(NK_PLAYER_STATE_TEST_SEAMS)
+    /* #5898: Windows refuses to start the bundle's Python. Nothing is damaged, and the card says
+       what happened, with no tools offered. Any other failed start keeps the bundle's card. */
+    char bundled_python[NK_MAX_PATH];
+    assert(nk_platform_absolute_path(path, bundled_python, sizeof(bundled_python)));
+    g_tool_spawn_probe = bundled_python;
+    nk_launch_test_set_spawn_failure(5, NK_SPAWN_BLOCK_ACCESS_DENIED);
+    assert(!player_app_start_package_build(app, 0));
+    assert(app->active_view == VIEW_ERROR && app->prerequisites.phase == PLAYER_PREREQ_IDLE);
+    assert(strcmp(app->last_error.error_code, "WINDOWS_BLOCKED_START") == 0);
+    assert(strstr(app->last_error.boundary_text, "Windows error 5") != NULL);
+    nk_launch_test_set_spawn_failure(2, NK_SPAWN_BLOCK_NONE);
+    assert(!player_app_start_package_build(app, 0));
+    assert(strcmp(app->last_error.error_code, "PREREQUISITE_BUNDLE_INVALID") == 0);
+    nk_launch_test_set_spawn_failure(0, NK_SPAWN_BLOCK_NONE);
+    g_tool_spawn_probe = NULL;
+#endif
     bool started = player_app_start_package_build(app, 0);
     if (!started) {
         fprintf(stderr, "bundled build refused: %s: %s\n", app->last_error.error_code,
@@ -17710,6 +17727,180 @@ static void test_build_tools_cards_name_only_their_buttons(void) {
     free(app);
     assert(native_test_remove_tree(root));
     puts("[PLAYER_STATE_TEST] build tools cards name only their buttons PASS");
+}
+
+/* #5898: a Python that Windows refuses to start is not a missing one. On a release install the
+ * build and the tools download then show the card a blocked game gets, and offer no tools; only
+ * an install with no Python says so. With several Pythons the first that works wins, and a block
+ * is named over a wrong version.
+ * Failing before: every case offered the tools or said the Python isn't available. */
+static void test_blocked_python_is_not_a_missing_one(const char *self_executable) {
+    static const struct {
+        int os_error;
+        NkSpawnBlock block;
+        const char *code;
+        const char *names;
+    } blocks[] = {
+        {5, NK_SPAWN_BLOCK_ACCESS_DENIED, "WINDOWS_BLOCKED_START", "(access denied)"},
+        {1260, NK_SPAWN_BLOCK_POLICY, "WINDOWS_POLICY_BLOCKED", "A Windows policy"},
+    };
+#if defined(_WIN32) || defined(_WIN64)
+    static const char bundle_python_rel[] = "prereqs/python/python.exe";
+    static const char not_a_python[] = "C:/Windows/System32/where.exe";
+#else
+    static const char bundle_python_rel[] = "prereqs/python/python";
+    static const char not_a_python[] = "/bin/sh";
+#endif
+    const char sep = nk_platform_path_separator();
+    char cache[NK_MAX_PATH];
+    char root[NATIVE_TEST_PATH_MAX];
+    char release[NATIVE_TEST_PATH_MAX + 16];
+    char install_root[NATIVE_TEST_PATH_MAX + 32];
+    char user_root[NATIVE_TEST_PATH_MAX + 16];
+    char path[NATIVE_TEST_PATH_MAX + 64];
+    char user_python[NK_MAX_PATH];
+    char bundle_python[NK_MAX_PATH];
+    char found[NK_MAX_PATH];
+    PackagePythonCheck check;
+    assert(nk_platform_get_path(NK_PATH_CACHE, cache, sizeof(cache)));
+    int n = snprintf(root, sizeof(root), "%s%cblocked-python", cache, sep);
+    assert(n > 0 && (size_t)n < sizeof(root));
+    if (nk_platform_dir_exists(root)) assert(native_test_remove_tree(root));
+    snprintf(release, sizeof(release), "%s%crelease", root, sep);
+    snprintf(install_root, sizeof(install_root), "%s%cbin", release, sep);
+    snprintf(user_root, sizeof(user_root), "%s%cuser", root, sep);
+    assert(nk_platform_mkdir_p(install_root) && nk_platform_mkdir_p(user_root));
+    write_bundle_state_file(release, "source/tools/nk_cli.py", "# synthetic CLI\n");
+    write_bundle_state_file(release, "source/assets/prereq_manifest.json",
+        "{\"schema_version\": 1, \"total_download_bytes\": 100, \"artifacts\": [\n"
+        " {\"id\": \"cpython-embed-amd64\", \"name\": \"Synthetic CPython\", \"version\": \"3.15.1\",\n"
+        "  \"url\": \"https://www.python.org/ftp/synthetic.zip\", \"allowed_hosts\": [\"www.python.org\"],\n"
+        "  \"filename\": \"synthetic.zip\", \"size_bytes\": 100,\n"
+        "  \"sha256\": \"1111111111111111111111111111111111111111111111111111111111111111\",\n"
+        "  \"license\": \"PSF-2.0\", \"status\": \"ready\"}]}\n");
+    write_bundle_state_file(user_root, "prerequisites/python/python.exe", "");
+    snprintf(path, sizeof(path), "%s%cprerequisites%cpython%cpython.exe", user_root, sep, sep, sep);
+    assert(nk_platform_absolute_path(path, user_python, sizeof(user_python)));
+    copy_executable_file(self_executable, user_python);
+
+    PlayerApp *app = (PlayerApp *)calloc(1, sizeof(PlayerApp));
+    assert(app != NULL);
+    nk_library_init(&app->library);
+    snprintf(path, sizeof(path), "%s%cblocked.iso", root, sep);
+    write_player_package_preflight_iso(path, "TEST00014", "Blocked Python fixture", false);
+    GameRecord *game = &app->games[0];
+    app->game_count = 1;
+    snprintf(game->disc_id, sizeof(game->disc_id), "TEST00014");
+    snprintf(game->title_id, sizeof(game->title_id), "experimental-test00014");
+    snprintf(game->title_name, sizeof(game->title_name), "Blocked Python fixture");
+    snprintf(game->disc_version, sizeof(game->disc_version), "1.00");
+    snprintf(game->selected_executable, sizeof(game->selected_executable), "EBOOT.BIN");
+    assert(strlen(path) < sizeof(game->iso_path));
+    memcpy(game->iso_path, path, strlen(path) + 1u);
+    game->iso_size_bytes = (uint64_t)nk_platform_get_file_size(path);
+    game->is_experimental = true;
+    game->executable_eboot_kind = NK_ISO_EXEC_MIPS_ELF32;
+    game->executable_selection = NK_ISO_EXEC_SELECTION_EBOOT;
+    assert(strlen(user_root) < sizeof(app->runtime_root));
+    assert(strlen(install_root) < sizeof(app->install_root));
+    memcpy(app->runtime_root, user_root, strlen(user_root) + 1u);
+    memcpy(app->install_root, install_root, strlen(install_root) + 1u);
+    write_experimental_profile_fixture(user_root, game->disc_id, game->title_id,
+                                       game->selected_executable, FIXTURE_SHA256);
+    bool had_override = false;
+    char *saved_override = capture_environment_value("NK_INSTALL_ROOT", &had_override);
+    nk_ps_set_env("NK_INSTALL_ROOT", NULL);
+    package_builder_test_download_available = true;
+
+    g_tool_spawn_probe = user_python;
+    for (size_t i = 0; i < sizeof(blocks) / sizeof(blocks[0]); i++) {
+        char expected[32];
+        snprintf(expected, sizeof(expected), "Windows error %d", blocks[i].os_error);
+        nk_launch_test_set_spawn_failure(blocks[i].os_error, blocks[i].block);
+        assert(package_builder_check_python_in_root(install_root, user_root, found, sizeof(found),
+                                                    &check) == PACKAGE_PYTHON_BLOCKED);
+        assert(check.spawn_error == blocks[i].os_error && strcmp(check.path, user_python) == 0);
+        assert(found[0] == '\0');
+        /* The other callers keep their yes or no. */
+        assert(!package_builder_find_python_in_root(install_root, user_root, found, sizeof(found)));
+        for (int downloading = 0; downloading < 2; downloading++) {
+            /* The build, then the download that has unpacked its Python. */
+            player_app_set_view(app, VIEW_LIBRARY);
+            memset(&app->prerequisites, 0, sizeof(app->prerequisites));
+            if (downloading) {
+                assert(player_app_prereq_begin(app, 0, false, true));
+                player_app_prereq_accept(app, false);
+                player_app_prereq_no_python(app, &check);
+                assert(app->prerequisites.phase == PLAYER_PREREQ_FAILED);
+            } else {
+                assert(!player_app_start_package_build(app, 0));
+                assert(app->prerequisites.phase == PLAYER_PREREQ_IDLE);
+            }
+            assert(app->active_view == VIEW_ERROR && !app->build_session.is_building);
+            assert(strcmp(app->last_error.error_code, blocks[i].code) == 0);
+            assert(strcmp(app->last_error.title, "Windows blocked the build tools") == 0);
+            assert(strstr(app->last_error.message, blocks[i].names) != NULL);
+            assert(strstr(app->last_error.message, "the build tools' Python") != NULL);
+            assert(strstr(app->last_error.boundary_text, expected) != NULL);
+            assert(strcmp(app->last_error.recovery_action_label, "Back to library") == 0);
+            assert(app->last_error.return_view == VIEW_LIBRARY);
+        }
+    }
+
+    /* The bundle's Python is tried first. Blocked, it doesn't stop the download's from being
+       used; with neither usable the block is what the search reports, whichever came first. */
+    write_bundle_state_file(release, bundle_python_rel, "");
+    snprintf(path, sizeof(path), "%s%c%s", release, sep, bundle_python_rel);
+    assert(nk_platform_absolute_path(path, bundle_python, sizeof(bundle_python)));
+    copy_executable_file(self_executable, bundle_python);
+    g_tool_spawn_probe = bundle_python;
+    assert(package_builder_check_python_in_root(install_root, user_root, found, sizeof(found),
+                                                &check) == PACKAGE_PYTHON_OK);
+    assert(strcmp(found, user_python) == 0 && check.spawn_error == 0 && check.path[0] == '\0');
+    copy_executable_file(not_a_python, user_python);
+    assert(package_builder_check_python_in_root(install_root, user_root, found, sizeof(found),
+                                                &check) == PACKAGE_PYTHON_BLOCKED);
+    assert(strcmp(check.path, bundle_python) == 0);
+    copy_executable_file(not_a_python, bundle_python);
+    copy_executable_file(self_executable, user_python);
+    g_tool_spawn_probe = user_python;
+    assert(package_builder_check_python_in_root(install_root, user_root, found, sizeof(found),
+                                                &check) == PACKAGE_PYTHON_BLOCKED);
+    assert(strcmp(check.path, user_python) == 0);
+
+    /* Not a Python the build can use, and a start that failed for another reason: no block. */
+    assert(nk_remove_utf8(user_python) == 0);
+    assert(package_builder_check_python_in_root(install_root, user_root, found, sizeof(found),
+                                                &check) == PACKAGE_PYTHON_WRONG_VERSION);
+    assert(strcmp(check.path, bundle_python) == 0);
+    snprintf(path, sizeof(path), "%s%cprereqs", release, sep);
+    assert(native_test_remove_tree(path));
+    copy_executable_file(self_executable, user_python);
+    nk_launch_test_set_spawn_failure(2, NK_SPAWN_BLOCK_NONE);
+    assert(package_builder_check_python_in_root(install_root, user_root, found, sizeof(found),
+                                                &check) == PACKAGE_PYTHON_WRONG_VERSION);
+
+    /* No Python at all: the build offers the tools, and the download says it isn't there. */
+    assert(nk_remove_utf8(user_python) == 0);
+    assert(package_builder_check_python_in_root(install_root, user_root, found, sizeof(found),
+                                                &check) == PACKAGE_PYTHON_MISSING);
+    memset(&app->prerequisites, 0, sizeof(app->prerequisites));
+    player_app_set_view(app, VIEW_LIBRARY);
+    assert(player_app_start_package_build(app, 0));
+    assert(app->active_view == VIEW_PREREQ_CONSENT && app->prerequisites.bootstrap_python);
+    player_app_prereq_accept(app, false);
+    player_app_prereq_no_python(app, &check);
+    assert(strcmp(app->last_error.error_code, "PYTHON_NOT_FOUND") == 0);
+    assert(strcmp(app->last_error.recovery_action_label, "Retry download") == 0);
+
+    g_tool_spawn_probe = NULL;
+    nk_launch_test_set_spawn_failure(0, NK_SPAWN_BLOCK_NONE);
+    package_builder_test_download_available = false;
+    restore_environment_value("NK_INSTALL_ROOT", saved_override, had_override);
+    free(saved_override);
+    free(app);
+    assert(native_test_remove_tree(root));
+    puts("[PLAYER_STATE_TEST] a blocked Python is not a missing one PASS");
 }
 #endif
 
@@ -33398,6 +33589,7 @@ int main(int argc, char **argv) {
     test_release_install_build_starts_no_outside_python(self_executable);
 #if defined(NK_PLAYER_STATE_TEST_SEAMS) && !defined(__ANDROID__)
     test_build_tools_cards_name_only_their_buttons();
+    test_blocked_python_is_not_a_missing_one(self_executable);
 #endif
     test_semicolon_data_folder_downloaded_tools_refused(self_executable);
     test_error_cards_are_plain();

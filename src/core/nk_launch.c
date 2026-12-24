@@ -1566,6 +1566,23 @@ void nk_launch_test_set_spawn_guard(NkLaunchSpawnGuardFn fn, void *ctx) {
 bool nk_launch_test_spawn_allowed(const char *executable_path) {
     return !s_test_spawn_guard || s_test_spawn_guard(executable_path, s_test_spawn_guard_ctx);
 }
+
+static int s_test_spawn_error = 0;
+static NkSpawnBlock s_test_spawn_block = NK_SPAWN_BLOCK_NONE;
+
+void nk_launch_test_set_spawn_failure(int os_error, NkSpawnBlock block) {
+    s_test_spawn_error = os_error;
+    s_test_spawn_block = block;
+}
+
+int nk_launch_test_spawn_error(int access_denied) {
+    return s_test_spawn_error ? s_test_spawn_error : access_denied;
+}
+
+NkSpawnBlock nk_launch_test_spawn_block(int os_error) {
+    return os_error != 0 && os_error == s_test_spawn_error ? s_test_spawn_block
+                                                           : NK_SPAWN_BLOCK_NONE;
+}
 #endif
 
 /* nk_platform_title_holds_launch_lock (#2744); a saves test build can stand in for a platform
