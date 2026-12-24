@@ -702,8 +702,8 @@ client already speaks, so the same client serves Local play and Online play.
      `.minisig` with `nk_minisign_verify` (`src/core/nk_sig.h`: minisign's prehashed `ED` and legacy `Ed`
      forms, the key ID and the trusted comment's global signature), on `nk_ed25519_verify` and the vendored
      Monocypher 4.0.3 Ed25519 and BLAKE2b code (`third_party/monocypher/`). The public key is read at build
-     time from `assets/update_signing_key.pub`; until the owner commits that file, the build carries no key and
-     offers only the release page. Tests: `ed25519-verify-selftest` (the RFC 8032 vectors and real minisign
+     time from `assets/update_signing_key.pub`, in the repository since v0.1.0; a build without it carries no key
+     and offers only the release page. Tests: `ed25519-verify-selftest` (the RFC 8032 vectors and real minisign
      output, TEST-ONLY key) and the update tests above (TEST-ONLY keys derived at run time).
    - **Built (#3949):** a second, post-quantum signature that must also hold. The checksum file is signed a
      second time with an SLH-DSA-SHA2-128s key (FIPS 205) by minisign 2.0.0; the player checks the
