@@ -3703,7 +3703,7 @@ static void player_ui_saves_op(PlayerUiNk *player, PlayerApp *app, int index, un
                                PlayerUiAction *out_action) {
     char stamp[24];
     char path[NK_MAX_PATH];
-    char error[NK_MAX_PATH + 160];
+    char error[sizeof(app->last_error.message)];
     char text[sizeof(player->saves_status)];
     PlayerSavesResult result;
     bool blocked = player_app_saves_blocker(app, index) != NULL;
