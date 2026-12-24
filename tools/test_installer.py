@@ -9,6 +9,7 @@ pass) when the pinned compiler is not installed.
 
 from __future__ import annotations
 
+import contextlib
 import copy
 import io
 import json
@@ -19,6 +20,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import types
 import unittest
 import unittest.mock
 from typing import Any
@@ -973,6 +975,23 @@ class VerifierPureTests(unittest.TestCase):
             with self.subTest(arguments=arguments), unittest.mock.patch("sys.stderr", new=io.StringIO()), \
                     self.assertRaises(SystemExit):
                 verify_installer.main(arguments)
+
+    @staticmethod
+    def _as_on_windows():
+        """``verify_installer`` alone sees Windows, on every host: pathlib and subprocess keep the real ``os``."""
+        return unittest.mock.patch.object(
+            verify_installer, "os", types.SimpleNamespace(name="nt", environ=os.environ))
+
+    def test_start_only_names_a_folder_without_the_player(self):
+        disc = self.root / "TEST00007.iso"
+        disc.write_bytes(b"disc")
+        for folder in (self.installed, self.root / "no-such-folder"):
+            with self.subTest(folder=folder.name), self._as_on_windows(), \
+                    unittest.mock.patch.object(verify_installer, "_no_error_boxes", contextlib.nullcontext), \
+                    unittest.mock.patch("sys.stderr", new=io.StringIO()) as err:
+                self.assertEqual(
+                    verify_installer.main(["--start-only", str(folder), "--start-disc", str(disc)]), 1)
+                self.assertRegex(err.getvalue(), r"\AINSTALLER_START_NO_PLAYER: .*nakagawa_player\.exe does not exist\n\Z")
 
     def test_the_check_refuses_to_run_off_windows(self):
         if os.name == "nt":
