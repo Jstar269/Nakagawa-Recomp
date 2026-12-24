@@ -6642,8 +6642,10 @@ class TestBringupCaptureRounds(unittest.TestCase):
         self.assertEqual(self._translated(1), [(short_dir / self.CAPTURE_A).as_posix()])
 
     def test_a_capture_folder_with_no_safe_name_is_a_named_codegen_failure(self):
-        case_root = self.root / "data root" / "case"
-        with mock.patch.object(title_codegen_plan, "_windows_short_path", return_value=None):
+        # A space alone is quoted (test_package_cache); quotes do not help every other character.
+        case_root = self.root / "data & root" / "case"
+        with mock.patch.object(title_codegen_plan, "_windows_short_path", return_value=None), \
+                mock.patch.object(title_codegen_plan, "_plain_name", side_effect=lambda path: path):
             status, report = self._run([("wrote", self.CAPTURE_A)], case_root=case_root)
         self.assertEqual(status, 1)
         # Round 2 never built with a split argument: only round 1's build ran.

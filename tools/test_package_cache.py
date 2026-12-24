@@ -838,6 +838,80 @@ class PackageCacheTests(unittest.TestCase):
         self.assertEqual(package_cache.compare_cache_keys(built, built).action, "reuse")
         self.assertEqual(package_cache.compare_cache_keys(built, current).action, "native-recompile")
 
+    def _sdl3_ttf_keys(self, environment: dict[str, str]) -> tuple[Any, Any]:
+        """The package key as the CLI and as the planner derive it, in ``environment``."""
+        manifest_path = self.root / "manifest.json"
+        manifest_path.write_text("{}", encoding="utf-8")
+        manifest = {"modules": [], "executable": {"base": 0x08804000, "entry": 0x08804000}}
+        identity = package_cache.build_title_input_identity(
+            manifest={"id": "synthetic-cache-test", "schema_version": 1},
+            executable_name="EBOOT.BIN", executable_sha256="2" * 64, modules=[],
+        )
+        plan = {"environment": {"GAME_BASE": "0x08804000", "GAME_ENTRY": "0x08804000",
+                                "TITLE_EXTRA_SPANS": ""}, "codegen_profile": "none"}
+        with mock.patch.dict(os.environ, environment), \
+                mock.patch.object(package_cache, "android_sdl3_library_sha256", return_value="3" * 64), \
+                mock.patch.object(package_cache, "compiler_identity", return_value="synthetic"), \
+                mock.patch.object(package_cache, "compiler_target", return_value="synthetic"):
+            cli = nk_cli._current_package_cache_key(
+                manifest, manifest_path, "2" * 64, None, None, identity, target="android")
+            planner, _options, _tools = title_codegen_plan._cache_key_for_build(
+                input_hashes={"manifest": {"sha256": package_cache.sha256_file(manifest_path)},
+                              "executable": {"sha256": "2" * 64}, "modules": [], "psp_header": None},
+                title_input_identity=identity, plan=plan, selected_optional=set(),
+                funcs_per_chunk=2000, compiler_name="clang", target="android")
+        return cli, planner
+
+    def test_a_package_is_built_anew_once_sdl3_ttf_is_installed(self) -> None:
+        # #5959: a package built without SDL3_ttf has no text in its pause menu, and was reused
+        # after SDL3_ttf was installed.
+        deps = self.root / "deps"
+        environment = {"ANDROID_SDL3_INCLUDE": (deps / "SDL" / "include").as_posix()}
+        with mock.patch.dict(os.environ):
+            os.environ.pop("ANDROID_SDL3_TTF_INCLUDE", None)
+            without, planner = self._sdl3_ttf_keys(environment)
+            self.assertEqual(without, planner)
+            headers = deps / "SDL_ttf" / "include" / "SDL3_ttf"
+            headers.mkdir(parents=True)
+            (headers / "SDL_ttf.h").write_text("", encoding="utf-8")
+            self.assertEqual(self._sdl3_ttf_keys(environment)[0], without, "Make needs both headers")
+            (headers / "SDL_textengine.h").write_text("", encoding="utf-8")
+            built, planner = self._sdl3_ttf_keys(environment)
+            self.assertEqual(built, planner)
+            named = {**environment, "ANDROID_SDL3_TTF_INCLUDE": (deps / "none").as_posix()}
+            self.assertEqual(self._sdl3_ttf_keys(named)[0], without)
+        decision = package_cache.compare_cache_keys(without, built)
+        self.assertEqual(decision.reasons, ("native:compile_flags",))
+        self.assertTrue(decision.generated_c_reusable)
+        # A build without SDL3_ttf keeps the flags, and so the key, that it had.
+        self.assertEqual(package_cache.native_compile_flags(environment={}, sdl3_ttf=False),
+                         package_cache.native_compile_flags(environment={}))
+
+    def test_sdl3_ttf_is_found_where_make_finds_it(self) -> None:
+        if os.name != "nt":
+            for status in (0, 1):
+                tool = self.root / f"tools-{status}" / "pkg-config"
+                tool.parent.mkdir()
+                tool.write_text(f'#!/bin/sh\n[ "$*" = "--exists sdl3-ttf" ] && exit {status}\nexit 3\n',
+                                encoding="utf-8")
+                tool.chmod(0o755)
+                self.assertEqual(package_cache.sdl3_ttf_available(
+                    {"PATH": str(tool.parent)}, target="host"), status == 0)
+            self.assertFalse(package_cache.sdl3_ttf_available({"PATH": str(self.root)}, target="host"))
+        # The rule on Windows, which reads the SDL3 folder that Make uses.
+        sdl3 = self.root / "SDL3 folder"
+        for part in ("include/SDL3/SDL.h", "lib/libSDL3.dll.a", "include/SDL3_ttf/SDL_ttf.h",
+                     "lib/libSDL3_ttf.dll.a"):
+            (sdl3 / part).parent.mkdir(parents=True, exist_ok=True)
+            (sdl3 / part).write_bytes(b"")
+        environment = {**os.environ, "SDL3_DIR": str(sdl3)}
+        self.assertFalse(package_cache._windows_sdl3_ttf_available(environment))
+        (sdl3 / "bin").mkdir()
+        (sdl3 / "bin" / "SDL3_ttf.dll").write_bytes(b"")
+        self.assertTrue(package_cache._windows_sdl3_ttf_available(environment))
+        self.assertFalse(package_cache._windows_sdl3_ttf_available(
+            {**environment, "SDL3_DIR": str(self.root / "missing")}))
+
     def test_both_spellings_of_the_default_identity_share_one_key(self) -> None:
         # Nakagawa Recomp's own name and ID, spelled out, are the default build
         # (build_profile.app_identity), so the package built with neither set is reused.
@@ -1743,6 +1817,53 @@ class PackageCacheTests(unittest.TestCase):
             programs["as"].unlink()
             self.assertIsNone(package_cache.object_compiler_identity(environment["CC"], environment=environment))
         self.assertIn("|as:unavailable|", self._identity(environment, programs, root=self.root))
+
+    def test_clang_is_named_by_the_program_its_driver_runs(self) -> None:
+        # #5959: Clang has no cc1, so no object it compiled was ever reused. An NDK's driver is
+        # a script with the same text in every NDK: the Clang it starts tells two of them apart.
+        environment, programs = self._fake_toolchain(self.root)
+        driver = self.root / environment["CC"]
+        clang, linker = programs["cc1"], programs["ld"]
+        report = "Vendor (1, +pgo) clang version 18.0.3 (https://example.invalid/llvm 5e96)\nTarget: x\n"
+
+        def run(argv: list[str], **_kwargs: Any) -> subprocess.CompletedProcess[str]:
+            if argv[1] == "--version":
+                return subprocess.CompletedProcess(argv, 0, stdout=report, stderr="")
+            if argv[1] == "-v":
+                return subprocess.CompletedProcess(argv, 0, stdout="", stderr=report)
+            if argv[1] == "-###":
+                quoted = [json.dumps(str(path)) for path in ([clang] if "-c" in argv else [clang, linker])]
+                lines = [f' {name} "-o" "x"' for name in quoted]
+                return subprocess.CompletedProcess(
+                    argv, 0, stdout="", stderr="\n".join([report, " (in-process)", *lines]))
+            if argv[1].startswith("-print-prog-name="):  # a bare name: Clang found none
+                return subprocess.CompletedProcess(argv, 0, stdout=argv[1].partition("=")[2], stderr="")
+            return subprocess.CompletedProcess(argv, 1, stdout="", stderr="no input files")
+
+        def which(name: str, path: str | None = None) -> str | None:
+            named = driver if name == environment["CC"] else Path(name)
+            return str(named) if named.is_absolute() and named.is_file() else None
+
+        def identities() -> tuple[str | None, str]:
+            return (package_cache.object_compiler_identity(environment["CC"], environment=environment),
+                    package_cache.compiler_identity(environment=environment))
+
+        with mock.patch.object(package_cache.shutil, "which", side_effect=which), \
+                mock.patch.object(package_cache.subprocess, "run", side_effect=run):
+            compiled, package = identities()
+            self.assertIsNotNone(compiled)
+            self.assertIn("|version=18.0.3|", package)
+            self.assertNotIn("unavailable", package)
+            self.assertNotIn("/", package)
+            self.assertEqual(identities(), (compiled, package))
+            linker.write_bytes(b"another linker")
+            self.assertEqual(identities()[0], compiled, "an object needs no linker")
+            self.assertNotEqual(identities()[1], package)
+            clang.write_bytes(b"another Clang")
+            self.assertNotEqual(identities()[0], compiled)
+            clang.unlink()
+            self.assertIsNone(identities()[0], "a Clang that can't be named reuses nothing")
+            self.assertIn("|cc1:unavailable|", identities()[1])
 
     def test_compiler_identity_changes_the_native_key_alone(self) -> None:
         old = self.key(compiler="gcc:" + "1" * 64)
@@ -3917,6 +4038,33 @@ class CodeCaptureBuildRouteTests(unittest.TestCase):
         self.assertEqual(seen["options"]["code_captures"], 2)
         self.assertIn(f"CODE_CAPTURES: translating 2 recorded code capture(s) of {self.DISC}",
                       seen["log"])
+
+    def test_captures_below_a_folder_with_a_space_reach_the_generator(self) -> None:
+        # #5959: a folder with a space and no 8.3 name stopped every build after a run that
+        # recorded a capture. The recipe's own shell must get each file as one argument.
+        self.user_root = self.root / "Jane Doe" / "user-data"
+        self.user_root.mkdir(parents=True)
+        self.folder = nk_cli.bringup_capture_dir(self.user_root, self.DISC)
+        captures = [_write_synthetic_capture(self.folder, target, (0x03E00008, 0))
+                    for target in (0x08A10000, 0x08A20000)]
+        with mock.patch.object(title_codegen_plan, "_windows_short_path", return_value=None):
+            seen = self._build()
+        self.assertEqual(seen["status"], 0, seen["stderr"])
+        self.assertEqual(seen["options"]["code_captures"], 2)
+        make = shutil.which("mingw32-make") or shutil.which("make")
+        if make is None:
+            self.skipTest("the recipe half needs make")
+        makefile = self.root / "Makefile"
+        makefile.write_text(
+            'all:\n\t@"$(PYTHON)" show.py $(CODEGEN_USER_ARGS)\n', encoding="utf-8")
+        (self.root / "show.py").write_text(
+            "import json, sys\nprint(json.dumps(sys.argv[1:]))\n", encoding="utf-8")
+        shown = subprocess.run(
+            [make, "--no-print-directory", "-f", makefile.name], cwd=self.root, capture_output=True,
+            text=True, check=True, env={**os.environ, "PYTHON": sys.executable.replace("\\", "/"),
+                                        "CODEGEN_USER_ARGS": seen["user_args"]})
+        self.assertEqual(json.loads(shown.stdout),
+                         [f"--code-capture={path.as_posix()}" for path in captures])
 
     def test_a_title_without_captures_builds_exactly_as_before(self) -> None:
         stock = nk_cli._package_codegen_options(self.MANIFEST, dict(os.environ))

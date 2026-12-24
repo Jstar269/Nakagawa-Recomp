@@ -966,7 +966,11 @@ round-trip them, and cover the newer-file refusal for the versions they use.
 the package (`cc1`, `as`, `ld`, as `-print-prog-name` resolves them), with no
 paths: a binutils update replaces the assembler and linker without touching the
 driver, and now recompiles the native package (generated C is reused), while an
-unchanged toolchain at another path keeps the key. `runtime_source_digest` covers
+unchanged toolchain at another path keeps the key. Clang has no `cc1`, so it is named
+by its version line and by each program that `-###` says it runs; that also tells two
+NDKs apart, whose drivers are the same script. `compile_flags` ends in `SDL3_TTF=1`
+when Make finds SDL3_ttf, so a package built before it was installed is recompiled;
+a build without it keeps its key. `runtime_source_digest` covers
 what a package is compiled from: `src/rt`, `src/core`, the overlay's UI library
 `src/ui`, the third-party headers those include (`third_party/clay`, `stb`,
 `portable-snippets`), the `Makefile` and its `mk/*.mk` fragments. The player's own

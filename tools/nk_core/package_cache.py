@@ -16,6 +16,7 @@ import shlex
 import shutil
 import struct
 import subprocess
+import sys
 import tempfile
 from typing import Any, Iterable, Iterator, Mapping, TypedDict
 
@@ -1094,6 +1095,52 @@ def _compiler_program(executable: str, program: str, env: Mapping[str, str]) -> 
     return f"{Path(resolved).name}:{sha256_file(Path(resolved))}"
 
 
+_CLANG_VERSION_RE = re.compile(r"(?m)^.*\bclang version (\S+).*$")
+
+
+def _clang_programs(executable: str, env: Mapping[str, str], *options: str) -> list[str] | None:
+    """``name:sha256`` of each program Clang's driver runs for a C source with ``options``.
+
+    Clang compiles in one program, which has no ``cc1`` beside it, and assembles there too.
+    ``-###`` prints the commands without running them. The driver can be a script that starts
+    the real Clang, as the NDK's are, and that script is the same in every NDK.
+    """
+    try:
+        completed = subprocess.run(
+            [executable, "-###", "-x", "c", *options, "-"],
+            env=dict(env), stdin=subprocess.DEVNULL, capture_output=True,
+            text=True, errors="replace", timeout=60, check=False,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return None
+    if completed.returncode != 0:
+        return None
+    programs: list[str] = []
+    for line in completed.stderr.splitlines():
+        if not line.startswith(' "'):
+            continue
+        try:
+            named = shlex.split(line)[0]
+        except ValueError:
+            return None
+        found = shutil.which(named, path=env.get("PATH"))
+        if found is None:
+            return None
+        programs.append(f"{Path(found).name}:{sha256_file(Path(found))}")
+    return programs or None
+
+
+def _clang_identity(executable: str, env: Mapping[str, str]) -> list[str] | None:
+    """What names Clang in a package key: its version and the programs that compile and link."""
+    match = _CLANG_VERSION_RE.search(_compiler_query(executable, "--version", env) or "")
+    programs = _clang_programs(executable, env) if match else None
+    if match is None or programs is None:
+        return None
+    # The whole line names the vendor's build, and can hold a URL; the key holds no paths.
+    line = sha256_bytes(match[0].strip().encode("utf-8"))
+    return [f"version={match[1]}", f"version-line:{line}", *programs]
+
+
 def compiler_identity(
     command: str | None = None,
     *,
@@ -1106,7 +1153,7 @@ def compiler_identity(
     (``-dumpfullversion``) and the content hash of each of COMPILER_PROGRAMS it runs,
     separated by ``|``. Paths are left out, so moving an unchanged toolchain keeps the
     key, while replacing any one of its programs changes it and recompiles the native
-    package (generated C is reused).
+    package (generated C is reused). Clang has no ``cc1``: _clang_identity names it instead.
     """
     env = os.environ if environment is None else environment
     selected = command or env.get("CC") or "gcc"
@@ -1116,10 +1163,15 @@ def compiler_identity(
     path = Path(executable)
     if not path.is_file():
         return f"{selected}:unavailable"
+    driver = f"{path.name}:{sha256_file(path)}"
+    programs = {program: _compiler_program(executable, program, env) for program in COMPILER_PROGRAMS}
+    if programs["cc1"] is None:
+        clang = _clang_identity(executable, env)
+        if clang is not None:
+            return "|".join([driver, *clang])
     version = _compiler_query(executable, "-dumpfullversion", env) or "unavailable"
-    parts = [f"{path.name}:{sha256_file(path)}", f"version={version}"]
-    parts.extend(_compiler_program(executable, program, env) or f"{program}:unavailable"
-                 for program in COMPILER_PROGRAMS)
+    parts = [driver, f"version={version}"]
+    parts.extend(identity or f"{program}:unavailable" for program, identity in programs.items())
     return "|".join(parts)
 
 
@@ -1173,6 +1225,58 @@ def android_sdl3_library_sha256(
             f"the APK's libSDL3.so (got {folder!r})"
         )
     return sha256_file(library)
+
+
+# Asked in a process of its own: Make asks the same module, in the build's environment.
+_WINDOWS_SDL3_TTF_QUERY = """
+import sys
+sys.path.insert(0, "tools")
+from nk_doctor_checks import Sdl3ProviderError, discover_sdl3_provider
+try:
+    root = discover_sdl3_provider(explicit=sys.argv[1] or None).root_dir
+except Sdl3ProviderError:
+    sys.exit(1)
+parts = ("include/SDL3_ttf/SDL_ttf.h", "lib/libSDL3_ttf.dll.a", "bin/SDL3_ttf.dll")
+sys.exit(0 if all((root / part).is_file() for part in parts) else 1)
+"""
+
+
+def _windows_sdl3_ttf_available(environment: Mapping[str, str]) -> bool:
+    return _succeeds(
+        [sys.executable, "-W", "ignore", "-c", _WINDOWS_SDL3_TTF_QUERY,
+         _package_make_variable(environment, "SDL3_DIR").strip()], environment)
+
+
+def _succeeds(command: list[str], environment: Mapping[str, str]) -> bool:
+    try:
+        return subprocess.run(
+            command, cwd=Path(__file__).resolve().parents[2], env=dict(environment),
+            capture_output=True, timeout=60, check=False,
+        ).returncode == 0
+    except (OSError, subprocess.SubprocessError):
+        return False
+
+
+def sdl3_ttf_available(
+    environment: Mapping[str, str] | None = None, *, target: str
+) -> bool:
+    """Whether Make builds a package with SDL3_ttf, which draws the pause menu's text (#5959).
+
+    The rule of ``SDL3_TTF_AVAILABLE`` in mk/build_common.mk, for each ``target``
+    (title_codegen_plan's ``PACKAGE_TARGETS``) and system.
+    """
+    env = os.environ if environment is None else environment
+    if target == "android":
+        named = env.get("ANDROID_SDL3_TTF_INCLUDE")
+        if named is None:
+            named = os.path.normpath(os.path.join(
+                env.get("ANDROID_SDL3_INCLUDE", ""), "..", "..", "SDL_ttf", "include"))
+        headers = Path(__file__).resolve().parents[2] / named / "SDL3_ttf"
+        return all((headers / name).is_file() for name in ("SDL_ttf.h", "SDL_textengine.h"))
+    if os.name == "nt":
+        return _windows_sdl3_ttf_available(env)
+    pkg_config = shutil.which("pkg-config", path=env.get("PATH"))
+    return pkg_config is not None and _succeeds([pkg_config, "--exists", "sdl3-ttf"], env)
 
 
 # What a package build compiles with when its caller sets no optimization (#1296, #1730).
@@ -1247,6 +1351,7 @@ def native_compile_flags(
     *,
     public_safe: bool = False,
     environment: Mapping[str, str] | None = None,
+    sdl3_ttf: bool = False,
 ) -> str:
     env = os.environ if environment is None else environment
     recomp_opt = env.get("RECOMP_OPT", "-O0")
@@ -1269,6 +1374,11 @@ def native_compile_flags(
     # It is appended only when on, so every untrapped key stays exactly what it was.
     if nan_trap_enabled(env):
         flags += "|NAN_TRAP=1"
+    # Make adds -DNK_UI_WITH_SDL_TTF itself where it finds SDL3_ttf (sdl3_ttf_available), so a
+    # package built without it is not reused once it is installed (#5959). A build without it
+    # keeps its key.
+    if sdl3_ttf:
+        flags += "|SDL3_TTF=1"
     # A renamed build (#3395) compiles its display name and application ID in, from NK_APP_NAME
     # and NK_APP_ID (the Makefile reads them, and a renamed player hands them to the builds it
     # starts). Two names with one application ID share the package folder, so the key carries
@@ -2503,7 +2613,10 @@ def preprocess_command(command: CompileCommand) -> list[str]:
 def object_compiler_identity(
     compiler: str, *, environment: Mapping[str, str] | None = None
 ) -> str | None:
-    """The driver's hash and ``-v`` report plus the hashes of the programs used by ``-c``."""
+    """The driver's hash and ``-v`` report plus the hashes of the programs used by ``-c``.
+
+    None when one of them cannot be named: nothing is reused then.
+    """
     env = dict(os.environ if environment is None else environment)
     executable = shutil.which(compiler, path=env.get("PATH"))
     if executable is None:
@@ -2518,11 +2631,17 @@ def object_compiler_identity(
     if completed.returncode != 0:
         return None
     parts = [f"{Path(executable).name}:{sha256_file(Path(executable))}", completed.stderr.strip()]
-    for program in OBJECT_COMPILER_PROGRAMS:
-        identity = _compiler_program(executable, program, env)
-        if identity is None:
+    if _CLANG_VERSION_RE.search(completed.stderr):
+        programs = _clang_programs(executable, env, "-c")
+        if programs is None:
             return None
-        parts.append(identity)
+        parts.extend(programs)
+    else:
+        for program in OBJECT_COMPILER_PROGRAMS:
+            identity = _compiler_program(executable, program, env)
+            if identity is None:
+                return None
+            parts.append(identity)
     # ``-v`` names the compiler's own folder, which a build can reach through a junction.
     return plain_names.real_names("\n".join(parts))
 
@@ -2541,7 +2660,8 @@ def object_cache_key(
     normalized = plain_names.real_names(normalized)
     digest = hashlib.sha256()
     for part in (OBJECT_CACHE_KEY_EPOCH, compiler_identity_text, normalized):
-        digest.update(part.encode("utf-8"))
+        # A folder name that is not UTF-8 arrives with its bytes escaped, as Python names files.
+        digest.update(part.encode("utf-8", errors="surrogateescape"))
         digest.update(b"\0")
     digest.update(preprocessed)
     return digest.hexdigest()
