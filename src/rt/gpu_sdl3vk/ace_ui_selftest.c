@@ -1341,6 +1341,163 @@ static void cell_touch_pad(void) {
     nk_ui_destroy(ui);
 }
 
+/* ---- the notes beside the touch pad (#5939) -------------------------------------------------- */
+
+static const TouchPadCase k_note_cases[] = {
+    {1280, 720, 2.0f, {0.0f, 0.0f, 1280.0f, 720.0f}, "small phone"},
+    {2400, 1080, 2.75f, {110.0f, 0.0f, 2290.0f, 1080.0f}, "phone, camera left"},
+    {2400, 1080, 2.75f, {0.0f, 0.0f, 2290.0f, 1080.0f}, "phone, camera right"},
+    {2208, 1840, 2.625f, {0.0f, 0.0f, 2208.0f, 1840.0f}, "foldable"},
+    {2560, 1600, 2.0f, {0.0f, 0.0f, 2560.0f, 1600.0f}, "tablet"},
+};
+
+static const struct { NkUiId id; const char *name; } k_notes[] = {
+    {ACE_UI_ID_READOUT, "readout"}, {ACE_UI_ID_LOGIC, "slowed-logic warning"},
+    {ACE_UI_ID_CHEATS, "cheats marker"}, {ACE_UI_ID_NOTICE, "launch notice"},
+    {ACE_UI_ID_HOST_TOAST, "toast"}, {ACE_UI_ID_HOST_NOTICE, "render notice"},
+};
+#define NOTE_COUNT (sizeof(k_notes) / sizeof(k_notes[0]))
+#define NOTE_TOP_CHIPS 0x07u
+#define NOTE_ALL_TOAST 0x37u    /* everything that can show at once: the toast takes the launch notice's place */
+#define NOTE_ALL_LAUNCH 0x2Fu
+
+/* The notes in `mask` (bits of k_notes), at the longest their texts get. */
+static AceUiFrame frame_notes(const TouchPadCase *c, NkTouchPadView *view, unsigned mask) {
+    AceUiFrame f = frame_touch_pad(c, view, 0u, 128, 128);
+    if (mask & 1u) f.readout = "\xE2\x96\xB2 87%  26 FPS  PC LIMITED";
+    if (mask & 2u) f.logic_notice = k_logic;
+    if (mask & 4u) f.cheats_marker = k_cheats;
+    if (mask & 8u) {
+        f.notice_head = "Enhanced";
+        f.notice = "16x filtering \xC2\xB7 crisp keyboard \xC2\xB7 speed readout \xC2\xB7 smooth motion";
+        f.notice_alpha = 1.0f;
+    }
+    if (mask & 16u) {
+        f.host_toast_head = "Achievement unlocked";
+        f.host_toast = "Finish the first cup without a single retry";
+        f.host_toast_detail = "25 points";
+        f.host_toast_unlock = 1;
+        f.host_toast_alpha = 1.0f;
+    }
+    if (mask & 32u) {
+        f.host_notice_head = k_host_head;
+        f.host_notice = k_host_words;
+        f.host_notice_hint = k_host_hint;
+    }
+    return f;
+}
+
+static const NkUiDrawList *build_at_text_size(NkUi *ui, const AceUiFrame *f, int pct) {
+    NkUiViewport vp;
+    ace_ui_viewport(f, &vp);
+    vp.text_size_pct = pct;
+    nk_ui_set_viewport(ui, &vp);
+    nk_ui_begin(ui, f->now_s);
+    ace_ui_layout(ui, f);
+    return nk_ui_end(ui);
+}
+
+/* Whether any run of the list ends in an ellipsis: words that do not show. */
+static int notes_cut(const NkUiDrawList *list) {
+    for (uint32_t i = 0; i < list->ncmd; i++) {
+        const NkUiDrawCmd *c = &list->cmd[i];
+        if (c->kind != NK_UI_DRAW_TEXT) continue;
+        const NkUiTextRun *run = (const NkUiTextRun *)c->custom;
+        if (run->length >= 3u && memcmp(run->text + run->length - 3u, "\xE2\x80\xA6", 3u) == 0) return 1;
+    }
+    return 0;
+}
+
+/* Each note of the mask is drawn, whole, inside the pad's area, and meets no zone and no other
+ * note. `crowded`: more than fits beside the zones, so a note may lie over them. */
+static void notes_check(NkUi *ui, const TouchPadCase *c, unsigned mask, int pct, int crowded) {
+    NkTouchPadView view;
+    AceUiFrame f = frame_notes(c, &view, mask);
+    NkTouchZone z[NK_TOUCH_ZONE_COUNT];
+    int box[NOTE_COUNT][4];
+    nk_touch_zones(&view.area, z);
+    const NkUiDrawList *list = build_at_text_size(ui, &f, pct);
+    CHECK(list != NULL, "%s, notes 0x%x at %d %%: the frame was dropped", c->name, mask, pct);
+    if (!list) return;
+    CHECK(crowded || !notes_cut(list), "%s, notes 0x%x at %d %%: words are cut", c->name, mask, pct);
+    for (size_t n = 0; n < NOTE_COUNT; n++) {
+        if (!(mask & (1u << n))) continue;
+        const int found = element_bounds(list, k_notes[n].id, box[n]);
+        const int *b = box[n];
+        CHECK(found, "%s, notes 0x%x at %d %%: no %s", c->name, mask, pct, k_notes[n].name);
+        if (!found) return;
+        CHECK((float)b[0] >= c->area.x && (float)b[1] >= c->area.y &&
+              (float)b[2] <= c->area.x + c->area.w && (float)b[3] <= c->area.y + c->area.h,
+              "%s, notes 0x%x at %d %%: the %s (%d,%d)-(%d,%d) leaves the pad's area", c->name, mask,
+              pct, k_notes[n].name, b[0], b[1], b[2], b[3]);
+        if (crowded) continue;
+        for (int i = 0; i < NK_TOUCH_ZONE_COUNT; i++)
+            CHECK((float)b[0] >= z[i].x + z[i].w || (float)b[2] <= z[i].x ||
+                  (float)b[1] >= z[i].y + z[i].h || (float)b[3] <= z[i].y,
+                  "%s, notes 0x%x at %d %%: the %s (%d,%d)-(%d,%d) meets zone %d (%.0f,%.0f)-(%.0f,%.0f)",
+                  c->name, mask, pct, k_notes[n].name, b[0], b[1], b[2], b[3], i, (double)z[i].x,
+                  (double)z[i].y, (double)(z[i].x + z[i].w), (double)(z[i].y + z[i].h));
+        for (size_t m = 0; m < n; m++)
+            if (mask & (1u << m))
+                CHECK(!rects_meet(b, box[m]), "%s, notes 0x%x at %d %%: the %s and the %s overlap",
+                      c->name, mask, pct, k_notes[n].name, k_notes[m].name);
+    }
+}
+
+static void notes_beside_touch_pad(const NkUiTextBackend *text) {
+    NkUiConfig config;
+    memset(&config, 0, sizeof(config));
+    config.host = NK_UI_HOST_OVERLAY;
+    config.text = text;
+    NkUi *ui = nk_ui_create(&config);
+    CHECK(ui != NULL, "notes: nk_ui_create failed");
+    if (!ui) return;
+    for (size_t k = 0; k < sizeof(k_note_cases) / sizeof(k_note_cases[0]); k++) {
+        const TouchPadCase *c = &k_note_cases[k];
+        const int small = k == 0, tablet = k + 1u == sizeof(k_note_cases) / sizeof(k_note_cases[0]);
+        for (int pct = 100; pct <= 150; pct += 50) {
+            for (size_t n = 0; n < NOTE_COUNT; n++) notes_check(ui, c, 1u << n, pct, 0);
+            notes_check(ui, c, NOTE_TOP_CHIPS, pct, 0);
+            /* Everything at once: at 150 % too much for all but a tablet, and with a toast for a
+             * small phone at any size. */
+            const int crowded = pct > 100 && !tablet;
+            notes_check(ui, c, NOTE_ALL_TOAST, pct, crowded || small);
+            notes_check(ui, c, NOTE_ALL_LAUNCH, pct, crowded);
+        }
+    }
+    /* No place beside the zones: the note is over the picture's top middle, whole. */
+    {
+        static const TouchPadCase square = {600, 600, 1.0f, {0.0f, 0.0f, 600.0f, 600.0f}, "square"};
+        NkTouchPadView view;
+        AceUiFrame f = frame_notes(&square, &view, 32u);
+        int b[4] = {0, 0, 0, 0};
+        const NkUiDrawList *list = build_at_text_size(ui, &f, 150);
+        CHECK(list && element_bounds(list, ACE_UI_ID_HOST_NOTICE, b), "square: no render notice");
+        CHECK(b[1] <= 20 && abs(b[0] + b[2] - 600) <= 3 && !notes_cut(list),
+              "square: the render notice (%d,%d)-(%d,%d) is not whole at the top middle", b[0], b[1],
+              b[2], b[3]);
+    }
+    /* Without the pad the notes are where they were: the corners. */
+    {
+        NkTouchPadView view;
+        AceUiFrame f = frame_notes(&k_note_cases[1], &view, 0x31u);
+        int left[4] = {0, 0, 0, 0}, right[4] = {0, 0, 0, 0}, foot[4] = {0, 0, 0, 0};
+        float density = 1.0f;
+        f.touch_pad = NULL;
+        const NkUiDrawList *list = build(ui, &f, &density);
+        const int edge = (int)(16.0f * density + 0.5f);
+        CHECK(list && element_bounds(list, ACE_UI_ID_READOUT, left) &&
+              element_bounds(list, ACE_UI_ID_HOST_TOAST, right) &&
+              element_bounds(list, ACE_UI_ID_HOST_NOTICE, foot), "no pad: a note is missing");
+        CHECK(abs(left[0] - edge) <= 1 && abs(left[1] - edge) <= 1 &&
+              abs(right[2] - (2400 - edge)) <= 1 && abs(right[1] - edge) <= 1 &&
+              abs(foot[0] - edge) <= 1 && abs(foot[3] - (1080 - edge)) <= 1,
+              "no pad: the readout (%d,%d), the toast (%d,%d) or the render notice (%d,%d) left its corner",
+              left[0], left[1], right[2], right[1], foot[0], foot[3]);
+    }
+    nk_ui_destroy(ui);
+}
+
 /* ---- gpu ------------------------------------------------------------------------------------- */
 
 typedef struct {
@@ -1681,6 +1838,21 @@ static NkUiTtf *fonts_open(const char *root) {
     return ttf;
 }
 #endif
+
+/* With the block glyphs, whose runs are wider than any font's here, and the launcher's fonts. */
+static void cell_notes_beside_touch_pad(const char *fonts_root) {
+    notes_beside_touch_pad(&k_shaped);
+#if defined(NK_UI_WITH_SDL_TTF)
+    NkUiTtf *ttf = fonts_root ? fonts_open(fonts_root) : NULL;
+    if (ttf) {
+        NkUiTextBackend ttf_text = nk_ui_ttf_backend(ttf);
+        notes_beside_touch_pad(&ttf_text);
+        nk_ui_ttf_destroy(ttf);
+    }
+#else
+    (void)fonts_root;
+#endif
+}
 
 #if !defined(ACE_UI_SELFTEST_S1)
 /* ---- the launch notice with every part on ---------------------------------------------------- */
@@ -2242,6 +2414,16 @@ static void cell_gpu_touch_pad(const char *dir, const NkUiTextBackend *text) {
                 touch_pad_picture(ui, text, c,
                                   NK_PSP_BTN_CROSS_BIT | NK_PSP_BTN_UP_BIT | NK_PSP_BTN_START_BIT,
                                   220, 40, "_held", frame_colour, dir);
+            if (k == 1) {
+                NkTouchPadView view;
+                AceUiFrame f = frame_notes(c, &view, NOTE_ALL_TOAST);
+                char path[600];
+                CHECK(present(ui, &f, c->w, c->h, 0) == 1, "the notes beside the pad did not draw");
+                check_outside(text, &f, c->w, c->h, frame_colour, "notes beside the pad");
+                snprintf(path, sizeof(path), "%s%sace_ui_selftest_touch_notes.ppm", dir ? dir : "", dir ? "/" : "");
+                write_ppm(path, c->w, c->h);
+                printf("ace-ui-selftest: the notes beside the touch pad written to %s\n", path);
+            }
             ace_ui_destroy(ui);
         }
         gpu_close();
@@ -2529,6 +2711,7 @@ int main(int argc, char **argv) {
     cell_cheats_marker();
     cell_dialogs();
     cell_touch_pad();
+    cell_notes_beside_touch_pad(fonts);
 #if !defined(ACE_UI_SELFTEST_S1)
     cell_notice_every_part(fonts);
 #endif
