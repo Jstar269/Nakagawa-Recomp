@@ -6766,11 +6766,21 @@ void player_app_set_pick_again_error(PlayerApp *app, const char *code, const cha
     app->last_error.pick_again = true;
 }
 
+/* The build tools download, from the user's yes to its end. Its first part, the Python runtime,
+   runs outside the build session, so build_session.is_building does not cover it (#5478). */
+static bool player_tools_download_running(const PlayerApp *app) {
+    return app->prerequisites.phase == PLAYER_PREREQ_BOOTSTRAP ||
+           app->prerequisites.phase == PLAYER_PREREQ_DOWNLOAD;
+}
+
 void player_app_error_back(PlayerApp *app) {
     if (!app) return;
     player_app_discard_launch_request(app);
     PlayerView view = app->last_error.return_view;
-    if (view == VIEW_BUILDING_PACKAGE && player_app_build_session_is_android_export(app)) {
+    if (view == VIEW_BUILDING_PACKAGE && player_tools_download_running(app)) {
+        /* The build tools download has its own screen, also while it runs in a build session. */
+        view = VIEW_PREREQ_PROGRESS;
+    } else if (view == VIEW_BUILDING_PACKAGE && player_app_build_session_is_android_export(app)) {
         /* Back to build: a build for Android has its own dialog, never the PC build's card.
            Asked here, not when the card opened, as the build can change while it is up. */
         app->android_export.open_dialog = true;
@@ -10841,7 +10851,7 @@ static bool player_app_start_package_build_view(PlayerApp *app, int game_index,
                              VIEW_LIBRARY);
         return false;
     }
-    if (app->build_session.is_building) {
+    if (app->build_session.is_building || player_tools_download_running(app)) {
         player_app_set_error(
             app, "PACKAGE_BUILD_IN_PROGRESS", "Build already running",
             "A build is already running. Wait for it to finish before starting another.",

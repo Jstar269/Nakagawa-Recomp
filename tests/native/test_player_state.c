@@ -13160,6 +13160,44 @@ static void test_build_error_sentence_is_cut_at_a_character(void) {
     printf("[PLAYER_STATE_TEST] a build error's sentence is cut at a character PASS\n");
 }
 
+/* #5478: a build asked for while the build tools download is refused, in both of its parts: the
+   Python runtime, which runs outside the build session, and the tools, which run in it. Back to
+   build on that card, and Esc, show the download.
+   Failing before: the tools' part opened the build card, and the Python part was not refused:
+   the new build's question replaced the running download. */
+static void test_back_to_build_shows_the_tools_download(void) {
+    PlayerApp *app = (PlayerApp *)calloc(1, sizeof(PlayerApp));
+    assert(app != NULL);
+    snprintf(app->games[0].disc_id, sizeof(app->games[0].disc_id), "ULUS99991");
+    snprintf(app->games[1].disc_id, sizeof(app->games[1].disc_id), "ULUS99992");
+    app->game_count = 2;
+    for (int python = 0; python < 2; ++python) {
+        for (int esc = 0; esc < 2; ++esc) {
+            package_builder_init_session(&app->build_session, "ULUS99991", "Tools fixture");
+            assert(player_app_prereq_begin(app, 0, python != 0, true));
+            player_app_prereq_accept(app, python != 0);
+            if (python) {
+                app->prerequisite_job_started = true;
+            } else {
+                app->prerequisite_fetcher_started = true;
+                app->prerequisite_session_generation = app->build_session.session_generation;
+                app->build_session.is_building = true;
+            }
+            player_app_set_view(app, VIEW_LIBRARY); /* the card of a game that stopped led here */
+            assert(!player_app_start_package_build(app, 1));
+            assert(strcmp(app->last_error.error_code, "PACKAGE_BUILD_IN_PROGRESS") == 0);
+            assert(strcmp(app->last_error.recovery_action_label, "Back to build") == 0);
+            if (esc) player_app_error_back(app);
+            else player_app_error_recover(app);
+            assert(app->active_view == VIEW_PREREQ_PROGRESS);
+            assert(strcmp(app->prerequisites.disc_id, "ULUS99991") == 0);
+            assert(python ? app->prerequisite_job_started : app->prerequisite_fetcher_started);
+        }
+    }
+    free(app);
+    printf("[PLAYER_STATE_TEST] Back to build shows the build tools download PASS\n");
+}
+
 /* #3956: a build for Android ends in the Build for Android dialog's state, never in the PC
    build's card, error screen or package status: written gives the export's folder, a
    refusal nk_cli.py named gives its code and words (the NDK screen for the NDK's two), and a
@@ -43109,6 +43147,7 @@ int main(int argc, char **argv) {
     test_picker_reply_must_match_its_request();
     test_replaced_pick_again_card_opens_no_picker();
     test_back_on_an_error_card_runs_no_action();
+    test_back_to_build_shows_the_tools_download();
     test_missing_file_to_add_says_so();
     test_android_file_job();
     test_android_file_job_refuses_a_disc();
