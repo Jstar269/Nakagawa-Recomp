@@ -861,6 +861,45 @@ static void copy_executable_file(const char *source_path,
     assert(fclose(source) == 0);
 }
 
+/* Cases this build leaves out because it was compiled without a test seam they need. Each prints
+   a LEFT OUT line with its reason, and the run then ends in exit 77 rather than ALL PASSED. A
+   build with every seam leaves none out, which main() asserts (#5852). */
+#define CASE_LEFT_OUT_MARK "[PLAYER_STATE_TEST] LEFT OUT: "
+static int s_cases_left_out = 0;
+static void note_case_left_out(const char *what, const char *seam) {
+    printf(CASE_LEFT_OUT_MARK "%s: this build has no %s\n", what, seam);
+    fflush(stdout);
+    s_cases_left_out++;
+}
+
+/* A child run of this program writes to a log that is then removed: repeat and count its own. */
+static void note_child_cases_left_out(const char *log) {
+    while ((log = strstr(log, CASE_LEFT_OUT_MARK)) != NULL) {
+        size_t length = strcspn(log, "\r\n");
+        printf("%.*s\n", (int)length, log);
+        s_cases_left_out++;
+        log += length;
+    }
+}
+
+/* The exit status of a run of only some cases that otherwise passed. */
+static int focused_run_status(void) {
+    return s_cases_left_out > 0 ? 77 : 0;
+}
+
+/* False, with its reason, when this build cannot make the PC look like one without build tools:
+   on Windows the player also looks in the default MSYS2 folder, and only the seam
+   package_builder_msys_default_prefix hides one that is installed there (#5852). */
+static bool can_hide_build_tools(const char *what) {
+#if defined(NK_PLAYER_STATE_TEST_SEAMS)
+    const bool hidden = true;
+#else
+    const bool hidden = false;
+#endif
+    if (!hidden) note_case_left_out(what, "NK_PLAYER_STATE_TEST_SEAMS to hide the PC's own build tools");
+    return hidden;
+}
+
 /* #4854: the fixture packages hold placeholder bytes ("fixture"), not a program. Windows answers
    each one passed to CreateProcessW with an "Unsupported 16-Bit Application" dialog that blocks
    the run until someone dismisses it. The spawn guard below stops a placeholder before
@@ -975,8 +1014,7 @@ static void test_placeholder_spawn_guard_tells_a_program_apart(void) {
 /* Without the seam nothing stops the placeholder before process creation, so it is not started. */
 static void start_reaches_the_spawn_guard(NkLaunchSession *prepared) {
     (void)prepared;
-    printf("[PLAYER_STATE_TEST] Ace start at the spawn step NOT_RUN: built without "
-           "NK_PLAYER_STATE_TEST_SEAMS\n");
+    note_case_left_out("Ace start at the spawn step", "NK_PLAYER_STATE_TEST_SEAMS");
 }
 #endif /* NK_PLAYER_STATE_TEST_SEAMS */
 
@@ -7251,6 +7289,8 @@ static void test_android_exported_file_unpacks_and_refuses(void) {
         assert(step < 8);
     }
     free(other);
+#else
+    note_case_left_out("an Android inbox unpack that fails half way", "NK_TITLE_MANIFEST_TEST_SEAMS");
 #endif
     free(good);
     assert(nk_platform_remove_tree(inbox, NULL));
@@ -7540,6 +7580,8 @@ static void test_android_package_import_validates_before_publish(void) {
     nk_title_manifest_test_set_android_inbox_checkpoint(android_inbox_touch, touched);
     assert_android_inbox_probe(inbox, destination, &game, save, NK_ANDROID_INBOX_ARRIVING);
     nk_title_manifest_test_set_android_inbox_checkpoint(NULL, NULL);
+#else
+    note_case_left_out("a refused Android inbox copy that changes while it is read", "NK_TITLE_MANIFEST_TEST_SEAMS");
 #endif
     fixture_sha_file(image, changed_image_hash);
     completion = read_text_file(path);
@@ -7559,6 +7601,8 @@ static void test_android_package_import_validates_before_publish(void) {
     nk_title_manifest_test_set_android_inbox_checkpoint(android_inbox_touch, report_path);
     assert_android_inbox_probe(inbox, destination, &game, save, NK_ANDROID_INBOX_UNKNOWN);
     nk_title_manifest_test_set_android_inbox_checkpoint(NULL, NULL);
+#else
+    note_case_left_out("an Android inbox file that changes after it was validated", "NK_TITLE_MANIFEST_TEST_SEAMS");
 #endif
     /* A different identity record: Import keeps the library's and refuses, so no steps. */
     char *identity_bytes = read_text_file(inbox_identity);
@@ -7596,6 +7640,8 @@ static void test_android_package_import_validates_before_publish(void) {
     damaged = assert_android_inbox_probe_with(inbox, destination, &game, save, NULL, &damaged,
                                               NK_ANDROID_INBOX_DIFFERENT);
     assert(damaged.installed_plays && nk_title_manifest_test_hashed_files() - hashed > 2u);
+#else
+    note_case_left_out("a damaged installed Android build", "NK_TITLE_MANIFEST_TEST_SEAMS");
 #endif
     assert(nk_remove_utf8(path) == 0);
     assert_android_inbox_probe(inbox, destination, &game, save, NK_ANDROID_INBOX_ARRIVING);
@@ -7710,6 +7756,8 @@ static void test_android_generic_package_uses_its_build_manifest(void) {
                    NK_LAUNCH_DATA_ROOT_NOT_REQUIRED);
 #if defined(NK_TITLE_MANIFEST_TEST_SEAMS)
             assert(nk_title_manifest_source_media_hash_count() == hashes_before_display);
+#else
+            note_case_left_out("the hash count of a shown Android package", "NK_TITLE_MANIFEST_TEST_SEAMS");
 #endif
             NkLaunchSession *session = (NkLaunchSession *)calloc(1, sizeof(*session));
             assert(session);
@@ -8325,8 +8373,7 @@ static void test_android_inbox_results_hold_only_while_read(void) {
 }
 #else
 static void test_android_inbox_results_hold_only_while_read(void) {
-    puts("[PLAYER_STATE_TEST] NOT_RUN: Android inbox results while read need "
-         "NK_TITLE_MANIFEST_TEST_SEAMS");
+    note_case_left_out("Android inbox results while read", "NK_TITLE_MANIFEST_TEST_SEAMS");
 }
 #endif /* NK_TITLE_MANIFEST_TEST_SEAMS */
 
@@ -8660,6 +8707,8 @@ static void test_android_inbox_replace_and_play(void) {
         bundle_test_tree_digest(installed, now);
         assert(strcmp(now, old_build) == 0);
     }
+#else
+    note_case_left_out("an Android build swap whose moves fail", "NK_TITLE_MANIFEST_TEST_SEAMS");
 #endif
     fixture_sha_file(save, after);
     assert(strcmp(after, save_before) == 0);
@@ -8755,6 +8804,7 @@ static void test_android_inbox_replace_and_play(void) {
     g_player_state_test_android_inbox = NULL;
     free(app);
 #else
+    note_case_left_out("Android Replace and play through the launch", "NK_PLAYER_STATE_TEST_SEAMS");
     assert(nk_launch_replace_android_package(inbox, destination, &game, reason, sizeof(reason)));
 #endif
     bundle_test_tree_digest(installed, now);
@@ -8784,6 +8834,8 @@ static void test_android_inbox_replace_and_play(void) {
     assert(strcmp(after, save_before) == 0);
     fixture_sha_file(identity, after);
     assert(strcmp(after, identity_before) == 0);
+#else
+    note_case_left_out("an Android build swap whose sync fails", "NK_TITLE_MANIFEST_TEST_SEAMS");
 #endif
     puts("[PLAYER_STATE_TEST] Android inbox Replace and play checks first and keeps the old build on refusal PASS");
     assert(nk_platform_remove_tree(inbox, NULL));
@@ -10009,6 +10061,9 @@ static void start_without_build_tools(PlayerApp *app, const char *user_root, boo
     (void)user_root;
 #endif
     nk_ps_set_env("PATH", "");
+#if defined(NK_PLAYER_STATE_TEST_SEAMS)
+    assert(package_builder_msys_default_prefix == NULL); /* the callers ask can_hide_build_tools */
+#endif
     if (standalone) {
         assert(player_app_start_package_build(app, 0));
     } else {
@@ -10376,6 +10431,7 @@ static void test_android_export_beside_build_queue(PlayerApp *app, const char *u
  * main.c's, in its order. On entry nothing is queued and the four games are
  * test_build_queue's. */
 static void test_build_queue_tool_download(PlayerApp *app, const char *user_root) {
+    if (!can_hide_build_tools("the build queue's tool download")) return;
     char sep = nk_platform_path_separator();
     char path[NATIVE_TEST_PATH_MAX + 192];
     char second_iso[NATIVE_TEST_PATH_MAX + 128];
@@ -10899,7 +10955,7 @@ static void test_rebuild_package_choice(PlayerApp *app, const char *user_root, c
         const char *selected = i == 0 ? "" : ace;
         snprintf(game->enhancement_package_id, sizeof(game->enhancement_package_id), "%s", selected);
 #if defined(_WIN32) || defined(_WIN64)
-        if (i == 0) {
+        if (i == 0 && can_hide_build_tools("the tool download of a queued Ace build")) {
             write_queue_tool_manifest(app);
             start_without_build_tools(app, user_root, false);
             assert(app->prerequisites.from_queue && app->prerequisites.pinned);
@@ -11681,16 +11737,18 @@ static void test_remove_tools_between_queued_builds(PlayerApp *app, const char *
 
     /* Paused: a queued build could not start (no tools on PATH here), and the queue waits
        for Resume. */
-    start_without_build_tools(app, user_root, false);
-    assert(!app->build_session.is_building && app->active_view == VIEW_ERROR);
-    assert(queue->active && queue->paused && !queue->held);
-    assert(queue->entries[0].state == PLAYER_REBUILD_PENDING &&
-           queue->entries[1].state == PLAYER_REBUILD_PENDING);
-    remove_tools_from_queue_case(app, scratch, scratch_marker);
-    assert(!nk_platform_file_exists(scratch_marker));
-    assert_tools_removed_notice_shown(app, paused_notice);
-    printf("[PLAYER_STATE_TEST] a paused or held build queue lets the build tools go, and "
-           "the notice says what Resume needs PASS\n");
+    if (can_hide_build_tools("removing the tools while the build queue is paused")) {
+        start_without_build_tools(app, user_root, false);
+        assert(!app->build_session.is_building && app->active_view == VIEW_ERROR);
+        assert(queue->active && queue->paused && !queue->held);
+        assert(queue->entries[0].state == PLAYER_REBUILD_PENDING &&
+               queue->entries[1].state == PLAYER_REBUILD_PENDING);
+        remove_tools_from_queue_case(app, scratch, scratch_marker);
+        assert(!nk_platform_file_exists(scratch_marker));
+        assert_tools_removed_notice_shown(app, paused_notice);
+        printf("[PLAYER_STATE_TEST] a paused or held build queue lets the build tools go, and "
+               "the notice says what Resume needs PASS\n");
+    }
 
     assert(player_app_build_queue_remove(app, "ULUS99998"));
     assert(player_app_build_queue_remove(app, "ULUS99995"));
@@ -17874,6 +17932,8 @@ static void test_release_install_build_starts_no_outside_python(const char *self
         assert(app->prerequisites.phase != PLAYER_PREREQ_CONSENT);
     }
     package_builder_inspect_entry = nk_platform_inspect_entry;
+#else
+    note_case_left_out("build tools that cannot be inspected", "NK_PLAYER_STATE_TEST_SEAMS");
 #endif
     char helper[NATIVE_TEST_PATH_MAX];
     snprintf(helper, sizeof(helper), "%s%cprerequisites%cmsys64%cucrt64%cbin%chelper.dll",
@@ -18079,6 +18139,7 @@ static void semicolon_build_starts(PlayerApp *app, const char *what) {
  * install the build starts on it, as the build would find it. */
 static void test_semicolon_data_folder_downloaded_tools_refused(const char *self_executable) {
 #if defined(_WIN32) || defined(_WIN64)
+    if (!can_hide_build_tools("#4205 semicolon data folder")) return;
     printf("[PLAYER_STATE_TEST] #4205: downloaded tools under a data folder with ';' are refused before the build\n");
     fflush(stdout);
     const char sep = nk_platform_path_separator();
@@ -29254,6 +29315,11 @@ static bool test_content_uri_import_verified(const char *only) {
         { "renamed-import", test_content_uri_renamed_import },
     };
     bool ran = false;
+#ifndef NK_PLAYER_STATE_TEST_SEAMS
+    if (!only)
+        note_case_left_out("Android content URI sync, pending and font-transaction",
+                           "NK_PLAYER_STATE_TEST_SEAMS");
+#endif
     for (size_t i = 0; i < sizeof(cases)/sizeof(cases[0]); ++i) {
         if (only && strcmp(only, cases[i].name)) continue;
         printf("[PLAYER_STATE_TEST] Android content URI %s\n", cases[i].name);
@@ -30267,8 +30333,8 @@ static void test_memstick_stock_entry(const char *self) {
         }
     }
 #else
-    printf("[PLAYER_STATE_TEST] derived Memory Stick refusals: NOT_RUN (built without "
-           "NK_PLAYER_STATE_TEST_SEAMS and NK_SAVES_TEST_SEAMS)\n");
+    note_case_left_out("derived Memory Stick refusals",
+                       "NK_PLAYER_STATE_TEST_SEAMS and NK_SAVES_TEST_SEAMS");
 #endif
     /* The shared stick uses the real saves path. The per-game folder may use a TEMP alias. */
     char real_saves[NK_MAX_PATH];
@@ -30324,8 +30390,8 @@ static void test_memstick_stock_entry(const char *self) {
     assert(nk_platform_path_missing(paths.stick) && nk_platform_path_missing(paths.record) &&
            nk_platform_path_missing(paths.lock));
 #else
-    printf("SKIP shared stick deferred where the game cannot hold the lock: this build has no "
-           "NK_SAVES_TEST_SEAMS\n");
+    note_case_left_out("shared stick deferred where the game cannot hold the lock",
+                       "NK_SAVES_TEST_SEAMS");
 #endif
 
     /* A newer layout record is refused by name before anything is made. */
@@ -31427,7 +31493,7 @@ static void test_memstick_stock_restart(const char *self) {
         memstick_old_files_unchanged(old, 3u);
     }
 #else
-    puts("[PLAYER_STATE_TEST] NOT_RUN: a stopped set-aside needs NK_SAVES_TEST_SEAMS");
+    note_case_left_out("a stopped set-aside", "NK_SAVES_TEST_SEAMS");
 #endif
 
     /* 3. Through the player: a folder that changes during the copy is named on the card, which
@@ -31570,7 +31636,7 @@ static void test_memstick_stock_restart(const char *self) {
     memstick_restart_end(&app->launch_session, &paths);
     app->is_game_running = false;
 #else
-    puts("[PLAYER_STATE_TEST] NOT_RUN: a change during the copy needs NK_PLAYER_STATE_TEST_SEAMS");
+    note_case_left_out("a change during the copy", "NK_PLAYER_STATE_TEST_SEAMS");
 #endif
 
     /* The collisions the first move resolved are named: two old folders both hold COMMON01
@@ -32325,6 +32391,7 @@ static void run_memstick_child(const char *self, const char *flag, const char *p
         fprintf(stderr, "%s exit %d\n%s", flag, code, detail ? detail : "");
     }
     assert(code == 0 && detail && strstr(detail, pass));
+    note_child_cases_left_out(detail);
     free(detail);
     (void)remove(log);
 }
@@ -32346,6 +32413,7 @@ static void run_memstick_stock_entry(const char *self) {
         fprintf(stderr, "memstick stock entry exit %d\n%s", code, detail ? detail : "");
     }
     assert(code == 0 && detail && strstr(detail, "STOCK SHARED STICK ENTRY PASSED"));
+    note_child_cases_left_out(detail);
     free(detail);
     (void)remove(log);
     printf("[PLAYER_STATE_TEST] the shared stick in a package launch: switch, lock, first move "
@@ -32371,8 +32439,7 @@ static void test_automatic_launch_save_backups(const char *self) {
     /* The game's own folder needs the launch seam (a package launch otherwise takes the shared
        stick); test_automatic_launch_save_backups_shared_stick runs in every build. */
     (void)self;
-    printf("SKIP automatic save backups in the game's own folder: this build has no "
-           "NK_SAVES_TEST_SEAMS\n");
+    note_case_left_out("automatic save backups in the game's own folder", "NK_SAVES_TEST_SEAMS");
     return;
 #endif
     char scratch[NK_MAX_PATH], iso[NK_MAX_PATH], data[NK_MAX_PATH], child_log[NK_MAX_PATH];
@@ -33111,7 +33178,7 @@ int main(int argc, char **argv) {
         test_bundled_prerequisite_build(self);
         test_release_install_build_starts_no_outside_python(self);
         test_semicolon_data_folder_downloaded_tools_refused(self);
-        return 0;
+        return focused_run_status();
     }
     if (argc == 2 && strcmp(argv[1], "--build-cancel") == 0) {
         native_test_create_root("build-cancel");
@@ -33122,7 +33189,7 @@ int main(int argc, char **argv) {
         char self[NK_MAX_PATH];
         assert(nk_platform_absolute_path(argv[0], self, sizeof(self)));
         test_package_build_lifecycle(self);
-        return s_package_rebuild_skipped ? 77 : 0;
+        return s_package_rebuild_skipped ? 77 : focused_run_status();
     }
 #if defined(NK_SAVES_TEST_SEAMS)
     if (argc == 2 && strcmp(argv[1], "--save-swaps") == 0) {
@@ -33170,6 +33237,8 @@ int main(int argc, char **argv) {
         test_memstick_refusal_cards(self);
 #if defined(NK_PLAYER_STATE_TEST_SEAMS)
         test_launch_line_fits_an_older_game();
+#else
+        note_case_left_out("the launch line of an older game", "NK_PLAYER_STATE_TEST_SEAMS");
 #endif
         return 0;
     }
@@ -33255,6 +33324,9 @@ int main(int argc, char **argv) {
         test_android_inbox_copy();
 #if defined(NK_TITLE_MANIFEST_TEST_SEAMS)
         test_android_exported_file_gets_past_unusable_folders();
+#else
+        note_case_left_out("an exported Android file past unusable folders",
+                           "NK_TITLE_MANIFEST_TEST_SEAMS");
 #endif
         test_android_exported_file_unpacks_and_refuses();
         test_android_package_import_validates_before_publish();
@@ -33265,6 +33337,8 @@ int main(int argc, char **argv) {
         test_android_inbox_imported_copy_is_older();
 #if defined(NK_PLAYER_STATE_TEST_SEAMS)
         test_android_build_is_added_only_after_a_yes();
+#else
+        note_case_left_out("an Android build is added only after a yes", "NK_PLAYER_STATE_TEST_SEAMS");
 #endif
         return 0;
     }
@@ -33291,6 +33365,8 @@ int main(int argc, char **argv) {
 
 #if defined(NK_TITLE_MANIFEST_TEST_SEAMS)
     test_source_iso_member_path_validation();
+#else
+    note_case_left_out("source ISO member paths", "NK_TITLE_MANIFEST_TEST_SEAMS");
 #endif
 
     /* Per-run cache isolation (#735 item 8): every fixture below resolves its
@@ -33324,6 +33400,8 @@ int main(int argc, char **argv) {
 #if defined(NK_PLAYER_STATE_TEST_SEAMS)
     nk_launch_test_set_spawn_guard(placeholder_spawn_guard, NULL);
     test_placeholder_spawn_guard_tells_a_program_apart();
+#else
+    note_case_left_out("the placeholder program guard", "NK_PLAYER_STATE_TEST_SEAMS");
 #endif
     if (ace_declarations_only) {
         test_live_ace_declarations();
@@ -33370,6 +33448,8 @@ int main(int argc, char **argv) {
     test_saves_backup_refuses_what_it_cannot_hold();
 #if defined(NK_SAVES_TEST_SEAMS)
     test_saves_change_nothing_without_a_whole_backup();
+#else
+    note_case_left_out("saves change nothing without a whole backup", "NK_SAVES_TEST_SEAMS");
 #endif
     test_saves_on_a_ready_shared_stick();
     test_remove_stick_notice("SVS03511", true, false);
@@ -33380,6 +33460,8 @@ int main(int argc, char **argv) {
 #if defined(NK_SAVES_TEST_SEAMS)
     test_saves_interrupted_swaps();
     test_saves_ready_stick_restore_stops_part_way();
+#else
+    note_case_left_out("save swaps and restores that stop part way", "NK_SAVES_TEST_SEAMS");
 #endif
     test_older_saves_after_move();
     test_older_saves_more_text();
@@ -33398,6 +33480,8 @@ int main(int argc, char **argv) {
     test_release_install_build_starts_no_outside_python(self_executable);
 #if defined(NK_PLAYER_STATE_TEST_SEAMS) && !defined(__ANDROID__)
     test_build_tools_cards_name_only_their_buttons();
+#elif !defined(__ANDROID__)
+    note_case_left_out("build tools cards name only their buttons", "NK_PLAYER_STATE_TEST_SEAMS");
 #endif
     test_semicolon_data_folder_downloaded_tools_refused(self_executable);
     test_error_cards_are_plain();
@@ -33421,6 +33505,8 @@ int main(int argc, char **argv) {
     test_android_inbox_copy();
 #if defined(NK_TITLE_MANIFEST_TEST_SEAMS)
     test_android_exported_file_gets_past_unusable_folders();
+#else
+    note_case_left_out("an exported Android file past unusable folders", "NK_TITLE_MANIFEST_TEST_SEAMS");
 #endif
     test_android_exported_file_unpacks_and_refuses();
     test_android_package_import_validates_before_publish();
@@ -33432,6 +33518,8 @@ int main(int argc, char **argv) {
     test_android_inbox_imported_copy_is_older();
 #if defined(NK_PLAYER_STATE_TEST_SEAMS)
     test_android_build_is_added_only_after_a_yes();
+#else
+    note_case_left_out("an Android build is added only after a yes", "NK_PLAYER_STATE_TEST_SEAMS");
 #endif
     test_cancel_after_package_pass();
     test_download_cancel_question();
@@ -35616,6 +35704,8 @@ int main(int argc, char **argv) {
             assert(nk_font_remove_imports(font_root, remove_all, err, sizeof(err)) == 2);
             assert(nk_font_check_cache(font_root, msg, sizeof(msg)) == NK_FONT_STATUS_MISSING);
         }
+#else
+        note_case_left_out("a font manifest that cannot be rewritten", "NK_PLAYER_STATE_TEST_SEAMS");
 #endif
 
         /* 14j: the Latin file's target is blocked, so the commit stops after the Japanese file is
@@ -40017,8 +40107,7 @@ int main(int argc, char **argv) {
                                        "synthetic-allegrex-v1");
     }
 #else
-    printf("[PLAYER_STATE_TEST] Subtest 19b SKIPPED: built without "
-           "NK_TITLE_MANIFEST_TEST_SEAMS\n");
+    note_case_left_out("Subtest 19b", "NK_TITLE_MANIFEST_TEST_SEAMS");
 #endif /* NK_TITLE_MANIFEST_TEST_SEAMS */
 
     /* 20. A prepared package launched TWICE through the player-owned session
@@ -40561,6 +40650,8 @@ int main(int argc, char **argv) {
         /* The same seam appending only window_ready is still a premature exit. */
         short_exit_run(rep, "0", "", 0, 8000u, append_window_ready_after_live_read);
         assert(strcmp(rep->last_error.error_code, "RUNTIME_PREMATURE_EXIT") == 0);
+#else
+        note_case_left_out("a first frame written between the live read and the exit check", "NK_PLAYER_STATE_TEST_SEAMS");
 #endif /* NK_PLAYER_STATE_TEST_SEAMS */
         set_environment_value("NK_REPEAT_LAUNCH_EXIT_CODE", "0");
         set_environment_value("NK_REPEAT_LAUNCH_BOOT_PHASE", "");
@@ -42091,36 +42182,38 @@ int main(int argc, char **argv) {
         nk_ps_set_env("PATH", "");
 
 #if defined(_WIN32) || defined(_WIN64)
-        assert(player_app_start_package_build(capp, 0));
-        assert(capp->active_view == VIEW_PREREQ_CONSENT);
-        assert(capp->prerequisites.phase == PLAYER_PREREQ_CONSENT);
-        assert(capp->prerequisites.item_count == 35);
-        assert(capp->prerequisites.total_bytes == manifest_total);
-        assert(capp->build_session.is_building == false);
-        /* Consent cancellation has no side effects. */
-        player_app_prereq_cancel(capp);
-        assert(capp->prerequisites.phase == PLAYER_PREREQ_CANCELLED);
-        assert(capp->active_view == VIEW_LIBRARY);
-        /* Build for Android with the tools missing asks for the same download, and the start
-           records that the build to resume after it is the one for Android; a PC build's
-           download resumes the PC build (review of #3996, mutant A9b). */
-        memset(&capp->android_export, 0, sizeof(capp->android_export));
-        snprintf(capp->android_export.apk_path, sizeof(capp->android_export.apk_path), "%s",
-                 "synthetic-nakagawa.apk");
-        assert(!player_app_start_android_export(capp, 0));
-        assert(capp->active_view == VIEW_PREREQ_CONSENT);
-        assert(capp->prerequisites.phase == PLAYER_PREREQ_CONSENT);
-        assert(capp->android_export.resume_after_tools);
-        assert(!capp->build_session.is_building);
-        assert(capp->android_export.state == PLAYER_ANDROID_EXPORT_IDLE);
-        player_app_prereq_cancel(capp);
-        assert(capp->active_view == VIEW_LIBRARY);
-        assert(player_app_start_package_build(capp, 0));
-        assert(capp->active_view == VIEW_PREREQ_CONSENT);
-        assert(!capp->android_export.resume_after_tools);
-        player_app_prereq_cancel(capp);
-        assert(capp->active_view == VIEW_LIBRARY);
-        memset(&capp->android_export, 0, sizeof(capp->android_export));
+        if (can_hide_build_tools("the build tools question on a PC without them")) {
+            assert(player_app_start_package_build(capp, 0));
+            assert(capp->active_view == VIEW_PREREQ_CONSENT);
+            assert(capp->prerequisites.phase == PLAYER_PREREQ_CONSENT);
+            assert(capp->prerequisites.item_count == 35);
+            assert(capp->prerequisites.total_bytes == manifest_total);
+            assert(capp->build_session.is_building == false);
+            /* Consent cancellation has no side effects. */
+            player_app_prereq_cancel(capp);
+            assert(capp->prerequisites.phase == PLAYER_PREREQ_CANCELLED);
+            assert(capp->active_view == VIEW_LIBRARY);
+            /* Build for Android with the tools missing asks for the same download, and the start
+               records that the build to resume after it is the one for Android; a PC build's
+               download resumes the PC build (review of #3996, mutant A9b). */
+            memset(&capp->android_export, 0, sizeof(capp->android_export));
+            snprintf(capp->android_export.apk_path, sizeof(capp->android_export.apk_path), "%s",
+                     "synthetic-nakagawa.apk");
+            assert(!player_app_start_android_export(capp, 0));
+            assert(capp->active_view == VIEW_PREREQ_CONSENT);
+            assert(capp->prerequisites.phase == PLAYER_PREREQ_CONSENT);
+            assert(capp->android_export.resume_after_tools);
+            assert(!capp->build_session.is_building);
+            assert(capp->android_export.state == PLAYER_ANDROID_EXPORT_IDLE);
+            player_app_prereq_cancel(capp);
+            assert(capp->active_view == VIEW_LIBRARY);
+            assert(player_app_start_package_build(capp, 0));
+            assert(capp->active_view == VIEW_PREREQ_CONSENT);
+            assert(!capp->android_export.resume_after_tools);
+            player_app_prereq_cancel(capp);
+            assert(capp->active_view == VIEW_LIBRARY);
+            memset(&capp->android_export, 0, sizeof(capp->android_export));
+        }
 #elif defined(__ANDROID__)
         /* No download on Android either (#306), and its Python is only the app's
            libnk_python.so (#360): the card names that folder, not a PATH search. */
@@ -43091,6 +43184,12 @@ int main(int argc, char **argv) {
 
     free(app);
     native_test_assert_real_config_untouched();
+    printf("[PLAYER_STATE_TEST] cases left out because this build lacks a test seam: %d\n",
+           s_cases_left_out);
+#if defined(NK_PLAYER_STATE_TEST_SEAMS) && defined(NK_SAVES_TEST_SEAMS) && \
+    defined(NK_TITLE_MANIFEST_TEST_SEAMS)
+    assert(s_cases_left_out == 0);
+#endif
     if (s_package_rebuild_skipped) {
         printf("[PLAYER_STATE_TEST] SKIP: every subtest ran except the package rebuild steps "
                "(exit 77, #360)\n");
@@ -43099,6 +43198,11 @@ int main(int argc, char **argv) {
     if (s_cases_not_run > 0) {
         printf("[PLAYER_STATE_TEST] SKIP: %d case(s) did not run on this host, each named by a "
                "NOT_RUN line above (exit 77)\n", s_cases_not_run);
+        return 77;
+    }
+    if (s_cases_left_out > 0) {
+        printf("SKIP test_player_state: %d case(s) left out, each named by a LEFT OUT line above "
+               "(exit 77)\n", s_cases_left_out);
         return 77;
     }
     printf("[PLAYER_STATE_TEST] ALL PLAYER STATE TESTS PASSED!\n");
