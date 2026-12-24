@@ -35,7 +35,8 @@ in its data root. A link planted in a folder on the way is refused, never follow
 `0x80010005`, and `stderr` names the reason:
 
 - `LOOSE_DATA_OUTSIDE_ROOT`: on Linux, a symbolic link stands in the path below the data root. On
-  Windows, the final path of the opened file is not inside the data root's.
+  Windows, the final path of the opened file is not inside the data root's, or a link stands in the
+  file's own place.
 - `LOOSE_DATA_PATH_UNVERIFIED` (Windows only): Windows could not give the final path of the file or
   of its data root. The line says which one, the Windows error and the file system. Over a network
   share Windows asks each folder of the path for its name, so an account that may read the file but

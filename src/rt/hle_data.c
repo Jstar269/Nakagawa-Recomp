@@ -1845,6 +1845,7 @@ char *data_loose_path_alloc(const char *root_utf8, const char *key) {
 /* What opening one file of a data root gave. The two failures are apart because an indexed
  * file the host merely could not open may still come from the disc; a refused one may not. */
 enum {
+    SR_DATA_OPEN_NO_SIZE = -3, /* its size could not be read or is above the guest limit; refused */
     SR_DATA_OPEN_FAILED = -2,  /* the host could not open it */
     SR_DATA_OPEN_REFUSED = -1, /* not a file of the root that the guest may read */
     SR_DATA_OPEN_MISSING = 0,
@@ -1953,9 +1954,19 @@ static int data_file_open_below(const char *root_utf8, const char *path,
         free(wide);
         return SR_DATA_OPEN_MISSING;
     }
-    if ((attributes.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) ||
-        (attributes.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT)) {
+    if (attributes.dwFileAttributes & (FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_REPARSE_POINT)) {
+        const int is_link = (attributes.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) != 0;
         free(wide);
+#ifdef SR_HLE_THREAD_SELFTEST
+        s_data_test_loose_refusal = is_link ? SR_DATA_LOOSE_REFUSED_OUTSIDE
+                                            : SR_DATA_LOOSE_REFUSED_NOT_REGULAR;
+#endif
+        fputs(is_link
+                  ? "host_data: LOOSE_DATA_OUTSIDE_ROOT: a link or other reparse point stands in a "
+                    "loose file's place; refused\n"
+                  : "host_data: LOOSE_DATA_NOT_REGULAR: a loose file is not a regular disk file; "
+                    "refused\n",
+              stderr);
         return SR_DATA_OPEN_REFUSED;
     }
     /* The name check above sees only the last part. A link in a middle folder is judged on the
@@ -2014,7 +2025,7 @@ static int data_file_open_below(const char *root_utf8, const char *path,
     uint32_t size = 0;
     if (!sr_stream_size_u32(file, &size)) {
         fclose(file);
-        return SR_DATA_OPEN_REFUSED;
+        return SR_DATA_OPEN_NO_SIZE;
     }
     if (file_out) *file_out = file;
     else fclose(file);
@@ -2104,7 +2115,7 @@ static int data_file_open_below(const char *root_utf8, const char *path,
     uint32_t size = 0;
     if (!sr_stream_size_u32(file, &size)) {
         fclose(file);
-        return SR_DATA_OPEN_REFUSED;
+        return SR_DATA_OPEN_NO_SIZE;
     }
     if (file_out) *file_out = file;
     else fclose(file);
@@ -2134,7 +2145,9 @@ int data_indexed_file_open(const SrAssetIndexEntry *entry, FILE **file_out,
         ? data_index_root_for_precedence(entry->precedence, s_data_root_utf8) : NULL;
     if (!root || !entry->host) return 0;
     int result = data_file_open_below(root, entry->host, file_out, size_out);
-    if (refused_out) *refused_out = result == SR_DATA_OPEN_REFUSED;
+    if (refused_out)
+        *refused_out = result == SR_DATA_OPEN_REFUSED ? SR_DATA_REFUSED_FILE
+                     : result == SR_DATA_OPEN_NO_SIZE ? SR_DATA_REFUSED_SIZE : 0;
     return result == SR_DATA_OPEN_OK;
 }
 
@@ -3208,7 +3221,10 @@ static uint32_t h_io_open_path_stock(const char *path, uint32_t flags, int force
                     return (uint32_t)slot;
                 }
                 if (refused) {
-                    nk_guest_log("host_data: indexed asset is refused for %s\n", path);
+                    nk_guest_log(refused == SR_DATA_REFUSED_SIZE
+                                     ? "host_data: indexed asset size is unavailable or exceeds "
+                                       "guest limit for %s\n"
+                                     : "host_data: indexed asset is refused for %s\n", path);
                     return 0x80010005;
                 }
                 /* An indexed extracted asset must not silently fall through to an

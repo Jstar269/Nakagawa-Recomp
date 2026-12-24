@@ -30140,13 +30140,46 @@ static uint32_t hle_loose_read(CpuState *cpu, const char *guest, char *out, size
     return fd;
 }
 
+static uint32_t hle_archive_route_stat_result(const char *path, uint32_t *size_out);
+static int hle_data_stderr_capture_begin(FILE **capture, int *saved_fd);
+static size_t hle_data_stderr_capture_end(FILE *capture, int saved_fd, char *output,
+                                          size_t output_size);
+
+/* One read, or one stat when `out` is NULL, with what it wrote to stderr. */
+static uint32_t hle_loose_logged(CpuState *cpu, const char *guest, char *out, size_t capacity,
+                                 char *log, size_t log_size) {
+    FILE *capture = NULL;
+    int saved_stderr = -1;
+    uint32_t size = 0;
+    log[0] = '\0';
+    const int capturing = hle_data_stderr_capture_begin(&capture, &saved_stderr);
+    uint32_t result = out ? hle_loose_read(cpu, guest, out, capacity)
+                          : hle_archive_route_stat_result(guest, &size);
+    if (capturing) (void)hle_data_stderr_capture_end(capture, saved_stderr, log, log_size);
+    expect(capturing, "the refusal's log lines can be captured");
+    fputs(log, stderr);
+    return result;
+}
+
+/* A link in the place of a file itself, not of a folder on the way: to `file` on POSIX; on Windows
+ * a junction to `folder`, because a link to a file needs a privilege there. */
+static int hle_loose_link_in_file_place(const char *link, const char *file, const char *folder) {
+#ifdef _WIN32
+    (void)file;
+    return hle_loose_junction(link, folder);
+#else
+    (void)folder;
+    return hle_loose_junction(link, file);
+#endif
+}
+
 static void test_direct_xb_loose_read_refuses_mid_root_junction(void) {
     static const char *const nested_guest = "disc0:/PSP_GAME/USRDIR/data/sound/theme.bin";
     static const char *const planted_guest = "disc0:/PSP_GAME/USRDIR/data/menu/nested/child.bin";
     CpuState cpu;
     char root[MAX_PATH] = "", scratch[MAX_PATH] = "", sibling[MAX_PATH] = "", alias[MAX_PATH] = "";
     char other_case[MAX_PATH] = "", link[MAX_PATH] = "", sound[MAX_PATH] = "";
-    char sibling_file[MAX_PATH] = "", got[80];
+    char sibling_file[MAX_PATH] = "", got[80], log[1024];
     char *last = NULL;
     const unsigned long pid = (unsigned long)getpid();
     reset_fixture();
@@ -30237,6 +30270,21 @@ static void test_direct_xb_loose_read_refuses_mid_root_junction(void) {
         expect(fd >= 3u && fd < 64u && strcmp(got, "archive-child") == 0,
                "a file in a folder's place is no loose override; the archive member opens");
         nk_remove_utf8(link);
+        /* docs/ARCHIVE_VFS.md: a folder in a loose file's place is refused, and stderr says so. */
+        fd = hle_loose_logged(&cpu, "disc0:/PSP_GAME/USRDIR/data/sound", NULL, 0u, log, sizeof(log));
+        expect(fd == 0x80010005u && strstr(log, "LOOSE_DATA_NOT_REGULAR") != NULL &&
+                   sr_hle_test_data_loose_refusal() == SR_DATA_TEST_LOOSE_REFUSED_NOT_REGULAR,
+               "a loose folder is refused as not a regular file, by name in the log");
+        expect(nk_remove_utf8(sound) == 0 &&
+                   hle_loose_link_in_file_place(sound, sibling_file, sibling) == 1,
+               "a link took the nested loose file's own place");
+        fd = hle_loose_logged(&cpu, nested_guest, got, sizeof(got), log, sizeof(log));
+        expect(fd == 0x80010005u && got[0] == '\0' &&
+                   strstr(log, "LOOSE_DATA_OUTSIDE_ROOT") != NULL &&
+                   sr_hle_test_data_loose_refusal() == SR_DATA_TEST_LOOSE_REFUSED_OUTSIDE,
+               "a link in a loose file's own place is refused and gives no outside byte");
+        hle_loose_unlink(sound);
+        expect(hle_loose_write(sound, "loose-sound"), "the nested loose file replaced the link");
 #ifndef _WIN32
         /* A FIFO in the file's place is refused at once; the open does not wait for a writer. */
         expect(nk_remove_utf8(sound) == 0 && mkfifo(sound, 0600) == 0, "the planted FIFO was made");
@@ -30267,12 +30315,30 @@ cleanup:
 
 static char *hle_archive_route_env_copy(const char *value);
 static void hle_archive_route_set_env(const char *name, const char *value);
-static uint32_t hle_archive_route_stat_result(const char *path, uint32_t *size_out);
+
+/* Grow a file past what a guest size can say, without writing its bytes. */
+static int hle_loose_grow_past_guest_limit(const char *path) {
+#ifdef _WIN32
+    LARGE_INTEGER end;
+    DWORD unused = 0;
+    end.QuadPart = 0x100000000ll;
+    HANDLE h = CreateFileA(path, GENERIC_WRITE, 0, NULL, OPEN_EXISTING, 0, NULL);
+    if (h == INVALID_HANDLE_VALUE) return 0;
+    /* A file system without sparse files only takes the space instead. */
+    (void)DeviceIoControl(h, FSCTL_SET_SPARSE, NULL, 0, NULL, 0, &unused, NULL);
+    int ok = SetFilePointerEx(h, end, NULL, FILE_BEGIN) && SetEndOfFile(h);
+    return CloseHandle(h) && ok;
+#else
+    return truncate(path, (off_t)0x100000000ll) == 0;
+#endif
+}
 
 /* #4465: a file served from the index is opened by the same rule. The index is built over an
  * extracted tree (a primary root and a loose-content root above it); then a folder of each is moved
  * away and a link to a folder outside, with a file of the same name, takes its place. Neither the
- * open nor the stat may reach the outside file, and the real folder works again once it is back. */
+ * open nor the stat may reach the outside file, and the real folder works again once it is back.
+ * The same holds for a link in the file's own place. An indexed file that has grown past the guest
+ * size limit is refused with a log line that says so. */
 static void test_indexed_read_refuses_link_planted_after_index(void) {
     static const struct { const char *folder, *guest, *text, *what; } cases[2] = {
         { "primary/data/sound", "disc0:/PSP_GAME/USRDIR/data/sound/theme.bin", "primary-sound",
@@ -30283,6 +30349,7 @@ static void test_indexed_read_refuses_link_planted_after_index(void) {
     CpuState cpu;
     char scratch[MAX_PATH] = "", base[MAX_PATH] = "", root[MAX_PATH] = "", outside[MAX_PATH] = "";
     char primary[MAX_PATH] = "", binding[MAX_PATH + 16] = "", outside_file[MAX_PATH] = "", got[80];
+    char log[1024];
     char folder[2][MAX_PATH] = { "", "" }, moved[2][MAX_PATH] = { "", "" }, file[2][MAX_PATH] = { "", "" };
     const char *old_value = getenv("SR_LOOSE_CONTENT_ROOTS");
     char *old_loose = hle_archive_route_env_copy(old_value);
@@ -30343,6 +30410,23 @@ static void test_indexed_read_refuses_link_planted_after_index(void) {
         fd = hle_loose_read(&cpu, cases[i].guest, got, sizeof(got));
         expect(fd >= 3u && fd < 64u && strcmp(got, cases[i].text) == 0,
                "the indexed file reads again once its folder is back");
+        expect(nk_remove_utf8(file[i]) == 0 &&
+                   hle_loose_link_in_file_place(file[i], outside_file, outside) == 1,
+               "a link took the indexed file's own place");
+        fd = hle_loose_read(&cpu, cases[i].guest, got, sizeof(got));
+        expect(fd == 0x80010005u && got[0] == '\0' &&
+                   sr_hle_test_data_loose_refusal() == SR_DATA_TEST_LOOSE_REFUSED_OUTSIDE,
+               "a link in an indexed file's own place is refused and gives no outside byte");
+        expect(hle_archive_route_stat_result(cases[i].guest, &size) == 0x80010005u,
+               "an indexed stat of a link in the file's own place is refused");
+        hle_loose_unlink(file[i]);
+        expect(hle_loose_write(file[i], cases[i].text) && hle_loose_grow_past_guest_limit(file[i]),
+               "the indexed file grew past the guest size limit");
+        fd = hle_loose_logged(&cpu, cases[i].guest, got, sizeof(got), log, sizeof(log));
+        expect(fd == 0x80010005u && got[0] == '\0' &&
+                   strstr(log, "indexed asset size is unavailable or exceeds guest limit for disc0:"),
+               "an indexed file above the guest size limit is refused and named as such in the log");
+        expect(hle_loose_write(file[i], cases[i].text), "the indexed file was put back");
     }
     hle_test_setenv("SR_DATAROOT", NULL);
     hle_archive_route_set_env("SR_LOOSE_CONTENT_ROOTS", old_loose);
