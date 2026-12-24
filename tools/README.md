@@ -347,7 +347,8 @@ rows; the lld row adds `-fuse-ld=lld` to that run's `LDFLAGS`.
 By default every row compiles at direct Make's `-O0`. `--optimization package` uses the levels of a
 package build instead (`PACKAGE_RUNTIME_OPT` and `PACKAGE_RECOMP_OPT`), for the veto and the
 measurements: a PC package is built with GCC and an Android one with Clang, both at those levels.
-The harness runs on Windows and Linux (pass `--make make` there).
+The harness runs on Windows and Linux (pass `--make make` there). `--veto-jobs` gives the veto gates
+more Make jobs; the measured builds always run one.
 The common runtime and generated-code flags explicitly disable fast-math and reassociation.
 The comparison omits Makefile's existing GCC-only `-ftrack-macro-expansion=0`
 so that its compile-time and memory results are not biased by that tracking flag; normal builds

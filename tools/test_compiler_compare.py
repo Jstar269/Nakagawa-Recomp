@@ -427,6 +427,23 @@ class CompilerCompareTests(unittest.TestCase):
         self.assertIn("| gcc/default | cpu | 1.00/2.00/3.00 |",
                       compiler_compare.render_markdown(self.compare()))
 
+    def test_veto_jobs_reach_the_gates_and_each_gate_is_named_as_it_ends(self) -> None:
+        self.fake.failing_gate = "cosim-selftest"
+        stderr = io.StringIO()
+        with contextlib.redirect_stderr(stderr):
+            report = compiler_compare.compare(
+                ["gcc"], ["default"], make="mingw32-make", python=sys.executable,
+                output=self.output, repeats=3, veto_jobs=2,
+            )
+        gates = [command for command in self.fake.commands
+                 if any(target in command for _name, target in compiler_compare.GATE_CHAIN)]
+        self.assertEqual(len(gates), 4)
+        for command in gates:
+            self.assertIn("-j2", command)
+        self.assertEqual(report["veto_jobs"], 2)
+        self.assertEqual(stderr.getvalue().splitlines()[-2:],
+                         ["gcc.exe/default display-smoke: PASS", "gcc.exe/default cosim-selftest: FAIL"])
+
     def test_every_build_of_a_row_shares_the_fonts_its_first_gate_made(self) -> None:
         self.compare()
         gates = [command for command in self.fake.commands

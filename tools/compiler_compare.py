@@ -461,18 +461,21 @@ GATE_ORDER = tuple(name for name, _ in GATE_CHAIN)
 
 
 def _gate_command(make: str, compiler: str, settings: dict[str, str], target: str,
-                  build_root: Path) -> list[str]:
+                  build_root: Path, *, jobs: int = 1) -> list[str]:
     assignments = _make_assignments(compiler, settings, build_root, log_root=build_root / "logs")
-    return [make, "--no-print-directory", "--silent", "-j1", *assignments, target]
+    return [make, "--no-print-directory", "--silent", f"-j{jobs}", *assignments, target]
 
 
 def _run_veto(make: str, compiler: str, settings: dict[str, str], build_root: Path, *,
-              env: dict[str, str]) -> tuple[list[dict[str, Any]], str | None]:
+              env: dict[str, str], jobs: int = 1) -> tuple[list[dict[str, Any]], str | None]:
     gates: list[dict[str, Any]] = []
     for name, target in GATE_CHAIN:
-        command = _gate_command(make, compiler, settings, target, build_root / "veto")
+        command = _gate_command(make, compiler, settings, target, build_root / "veto", jobs=jobs)
         outcome = _run(command, env=env)
         passed = outcome.returncode == 0
+        # A row runs for an hour or more: say which gate it is at. No time, so none leaks past a veto.
+        print(f"{Path(compiler).name}/{settings['LINKER_SELECTION']} {name}: "
+              f"{GATE_PASS if passed else GATE_FAIL}", file=sys.stderr, flush=True)
         gates.append({
             "name": name,
             "target": target,
@@ -1296,7 +1299,7 @@ def _workload_measurements(compiler_path: str, make: str, python: str, settings:
 def _measure_pair(name: str, compiler_name: str, compiler_path: str, linker: str,
                   linker_path: str, linker_version: str, make: str, python: str,
                   build_root: Path, repeats: int, *, env: dict[str, str],
-                  optimization: str = "direct") -> dict[str, Any]:
+                  optimization: str = "direct", veto_jobs: int = 1) -> dict[str, Any]:
     diff_path = build_root / "measurements" / "semantic_diff.txt"
     diff_path.unlink(missing_ok=True)
     settings = _build_settings(make, compiler_path, linker, build_root, env=env,
@@ -1306,7 +1309,7 @@ def _measure_pair(name: str, compiler_name: str, compiler_path: str, linker: str
     compiler_target = _full_version([compiler_path, "-dumpmachine"], env=env)
     if compiler_version is None:
         raise CompareError(f"compiler did not report a version: {compiler_path}")
-    gates, failed_gate = _run_veto(make, compiler_path, settings, build_root, env=env)
+    gates, failed_gate = _run_veto(make, compiler_path, settings, build_root, env=env, jobs=veto_jobs)
     record: dict[str, Any] = {
         "name": name,
         "compiler": compiler_name,
@@ -1607,7 +1610,7 @@ def render_markdown(report: dict[str, Any]) -> str:
 
 def compare(compilers: list[str], linkers: list[str], *, make: str, python: str,
             output: Path, repeats: int = MIN_REPEATS,
-            optimization: str = "direct") -> dict[str, Any]:
+            optimization: str = "direct", veto_jobs: int = 1) -> dict[str, Any]:
     if repeats < MIN_REPEATS:
         raise CompareError(f"--repeats must be at least {MIN_REPEATS}")
     make_path = shutil.which(make)
@@ -1637,6 +1640,7 @@ def compare(compilers: list[str], linkers: list[str], *, make: str, python: str,
                 record = _measure_pair(
                     name, compiler_name, compiler_path, linker, linker_path, linker_version,
                     make_path, python, build_root, repeats, env=env, optimization=optimization,
+                    veto_jobs=veto_jobs,
                 )
             except CompareError as exc:
                 raise CompareError(f"{name}: {exc}") from exc
@@ -1647,6 +1651,7 @@ def compare(compilers: list[str], linkers: list[str], *, make: str, python: str,
         "public_source_owned": True,
         "repeats_requested": repeats,
         "optimization": optimization,
+        "veto_jobs": veto_jobs,
         "host_tools": {
             "make_path": make_path,
             "make_version": _full_version([make_path, "--version"], env=os.environ.copy()),
@@ -1897,6 +1902,8 @@ def main(argv: list[str] | None = None) -> int:
                         help=f"measurement repetitions; minimum {MIN_REPEATS}")
     parser.add_argument("--optimization", choices=sorted(OPTIMIZATION_LEVELS), default="direct",
                         help="direct: Make's own -O0 levels; package: the levels a package build uses")
+    parser.add_argument("--veto-jobs", type=int, default=1,
+                        help="Make jobs for the veto gates; measured builds always run one job")
     parser.add_argument("--output", type=Path, default=ROOT / "build" / "compiler-compare")
     args = parser.parse_args(args_list)
     compilers = [item.strip() for item in args.compilers.split(",") if item.strip()]
@@ -1907,11 +1914,14 @@ def main(argv: list[str] | None = None) -> int:
         parser.error("--linkers must name at least one linker")
     if args.repeats < MIN_REPEATS:
         parser.error(f"--repeats must be at least {MIN_REPEATS}")
+    if args.veto_jobs < 1:
+        parser.error("--veto-jobs must be positive")
     output = args.output.resolve()
     output.mkdir(parents=True, exist_ok=True)
     try:
         report = compare(compilers, linkers, make=args.make, python=args.python,
-                         output=output, repeats=args.repeats, optimization=args.optimization)
+                         output=output, repeats=args.repeats, optimization=args.optimization,
+                         veto_jobs=args.veto_jobs)
     except CompareError as exc:
         print(f"error: {exc}", file=sys.stderr)
         return 2
