@@ -2892,9 +2892,17 @@ static void settings_local_play_card(NkUi *ui, const PlayerUiSettingsModel *mode
     const NkUiTheme *theme = nk_ui_theme(ui);
     const NkUiTextStyle line_style = nk_ui_type(NK_UI_TYPE_BODY_S, 0u);
     const bool scrolls = settings_card_scroll(ui, FLOW_ID_CARD);
-    char data_line[sizeof(NK_UI_STR(SETTINGS_LOCAL_CONSENT_DATA_FORMAT)) + NK_NICKNAME_MAX_BYTES];
-    snprintf(data_line, sizeof(data_line), NK_UI_STR(SETTINGS_LOCAL_CONSENT_DATA_FORMAT),
-             safe_text(model->nickname, NK_NICKNAME_DEFAULT));
+    char data_line[sizeof(NK_UI_STR(SETTINGS_LOCAL_CONSENT_DATA_FORMAT)) +
+                   sizeof(NK_UI_STR(SETTINGS_LOCAL_CONSENT_DATA_NO_CROSS_PLAY_FORMAT)) +
+                   NK_NICKNAME_MAX_BYTES];
+    if (model->cross_play) {
+        snprintf(data_line, sizeof(data_line), NK_UI_STR(SETTINGS_LOCAL_CONSENT_DATA_FORMAT),
+                 safe_text(model->nickname, NK_NICKNAME_DEFAULT));
+    } else {
+        snprintf(data_line, sizeof(data_line),
+                 NK_UI_STR(SETTINGS_LOCAL_CONSENT_DATA_NO_CROSS_PLAY_FORMAT),
+                 safe_text(model->nickname, NK_NICKNAME_DEFAULT));
+    }
     scr_flow_eyebrow(ui, FLOW_MARK_DIAMOND, NK_UI_STR(SETTINGS_LOCAL_CONSENT_EYEBROW), theme->info);
     nk_ui_text_role(ui, FLOW_ID_TITLE, NK_UI_STR(SETTINGS_LOCAL_PLAY), NK_UI_TYPE_TITLE, theme->paper);
     nk_ui_text_role(ui, FLOW_ID_LEAD, NK_UI_STR(SETTINGS_LOCAL_CONSENT_LEAD), NK_UI_TYPE_BODY_S,
@@ -3659,7 +3667,9 @@ static void settings_dialog(NkUi *ui, const PlayerUiSettingsModel *model, float 
                             NK_UI_STR(SETTINGS_ONLINE_CONSENT_PEER_IP_VISIBILITY),
                             NK_UI_TYPE_BODY_S, theme->paper);
             nk_ui_text_role(ui, SET_ID_TEXT + 0x791u,
-                            NK_UI_STR(SETTINGS_ONLINE_CONSENT_SAME_GAME),
+                            model->cross_play
+                                ? NK_UI_STR(SETTINGS_ONLINE_CONSENT_SAME_GAME)
+                                : NK_UI_STR(SETTINGS_ONLINE_CONSENT_SAME_GAME_NO_CROSS_PLAY),
                             NK_UI_TYPE_BODY_S, theme->paper);
             nk_ui_text_role(ui, SET_ID_TEXT + 0x789u,
                             NK_UI_STR(SETTINGS_ONLINE_CONSENT_PUBLIC_STATUS),

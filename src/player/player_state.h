@@ -554,9 +554,9 @@ typedef struct {
     /* Added to the game's ports on the wire (0-65535, default NK_RELAY_PORT_OFFSET).
        Players who want to play together need the same value. */
     uint32_t online_play_port_offset;
-    /* Play with PSP and PPSSPP players (#4952), for Online play and Local play: on by default, and
-       on for a file without the key. Off: a game sees only players with its own room tag. */
-    bool cross_play;
+    /* "Play with PSP and PPSSPP players" (#4952), for Online play and Local play: on by
+       default. Off, a game sees only Nakagawa players whose game matches. */
+    bool multiplayer_cross_play;
     /* Local play (#4085, Experimental): off by default. local_play_address names the room:
        "a.b.c.d/nn", this device's own address and subnet prefix, when it hosts; "a.b.c.d",
        the hosting device's address, when it joins. Local play is on only while
@@ -3987,8 +3987,8 @@ bool player_app_online_play_turn_on(PlayerApp *app);
 void player_app_online_play_not_now(PlayerApp *app);
 /* Port offset (advanced): decimal digits only, 0 to 65535. Applies from the next game. */
 bool player_app_set_online_play_port_offset(PlayerApp *app, const char *text);
-/* Play with PSP and PPSSPP players (settings.cross_play). Applies from the next game. */
-void player_app_toggle_cross_play(PlayerApp *app);
+/* Turns "Play with PSP and PPSSPP players" on or off (#4952). Applies from the next game. */
+void player_app_toggle_multiplayer_cross_play(PlayerApp *app);
 /* Whether the settings let a game launched now connect: on, with consent for the server. */
 bool player_app_online_play_consented(const PlayerSettings *settings);
 /* Local play (#4085, Experimental): a home network's devices play together, one hosting the

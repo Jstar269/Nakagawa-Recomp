@@ -896,6 +896,27 @@ static void test_room_rule_data_waits_for_the_answer(void) {
     }
 }
 
+/* Nor is a stream connect accepted, or refused, before the join is answered. */
+static void test_room_rule_streams_wait_for_the_answer(void) {
+    for (int match = 0; match < 2; match++) {
+        Trio *r = trio_start(NULL, match ? &k_stock : &k_sixty, NULL);
+        trio_join(r, 0);
+        const int listener = r->t[1]->ops->ptp_listen(r->t[1], 0x2000u, 2);
+        r->srv.hold_bssid = 1;
+        CHECK(listener >= 0 && r->t[1]->ops->connect(r->t[1], k_room) == NK_NET_OK, "the join is sent");
+        trio_spin(r);
+        CHECK(r->t[0]->ops->ptp_open(r->t[0], 0x2001u, r->mac[1], 0x2000u) >= 0, "a member opens a stream to the joiner");
+        trio_spin(r);
+        CHECK(!r->t[1]->ops->ptp_accept_pending(r->t[1], listener), "it waits");
+        r->srv.hold_bssid = 0;
+        srv_send_s2c_bssid(&r->srv.peers[1], r->srv.group_bssid);
+        trio_spin(r);
+        CHECK(r->t[1]->ops->ptp_accept_pending(r->t[1], listener) == (match != 0),
+              "it is there to accept only from a player who matches");
+        trio_stop(r);
+    }
+}
+
 /* A join given up before its answer tells nothing, and the one after it does. */
 static void test_room_rule_join_given_up(void) {
     Trio *r = trio_start(&k_stock, &k_sixty, &k_stock);
@@ -1747,6 +1768,7 @@ int main(void) {
     test_room_rule_cross_play();
     test_room_rule_two_joins_at_once();
     test_room_rule_data_waits_for_the_answer();
+    test_room_rule_streams_wait_for_the_answer();
     test_room_rule_join_given_up();
     test_room_rule_reconnect();
     test_room_rule_shared_peer_id();

@@ -3281,6 +3281,9 @@ static void player_ui_settings_apply(PlayerApp *app, PlayerUiSettingsOp op, size
             /* Off: the card for the server in use. On: off at once. */
             player_app_set_online_play(app, !app->settings.online_play);
             break;
+        case PLAYER_UI_SETTINGS_TOGGLE_CROSS_PLAY:
+            player_app_toggle_multiplayer_cross_play(app);
+            break;
         case PLAYER_UI_SETTINGS_OPEN_ONLINE_PLAY_SERVERS:
         case PLAYER_UI_SETTINGS_ONLINE_PLAY_CHANGE_SERVER:
             player_online_play_open_servers(app);
@@ -3298,7 +3301,6 @@ static void player_ui_settings_apply(PlayerApp *app, PlayerUiSettingsOp op, size
             if (app->local_play_card) (void)player_app_local_play_turn_on(app);
             else (void)player_app_online_play_turn_on(app);
             break;
-        case PLAYER_UI_SETTINGS_TOGGLE_CROSS_PLAY: player_app_toggle_cross_play(app); break;
         case PLAYER_UI_SETTINGS_TOGGLE_LOCAL_PLAY:
             /* Off: the card. On: off at once (#4085). */
             player_app_set_local_play(app, !app->settings.local_play);

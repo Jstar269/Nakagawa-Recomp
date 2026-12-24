@@ -5950,6 +5950,13 @@ static void test_settings_pages(void) {
         CHECK(flow_case_text_whole(FLOW_SETTINGS_ONLINE_PLAY_CARD, 960, 540, FLOW_ID_CARD,
                                    (const char *const[]){"cheats are off."}, 1u),
               "the Local play card says to its end what everyone in the room needs (#4952)");
+        g_cross_play = false;
+        CHECK(flow_case_fits(FLOW_SETTINGS_ONLINE_PLAY_CARD, 960, 540, dump, sizeof(dump)) &&
+                  strstr(dump, "\"JOIN ANOTHER DEVICE\"") != NULL &&
+                  dump_says(dump, "PSP and PPSSPP players can't join: you turned that off.") &&
+                  !dump_says(dump, "PSP and PPSSPP players can join"),
+              "with Play with PSP and PPSSPP players off the Local play card says so");
+        g_cross_play = true;
         /* At Larger text it scrolls, as Online play's card does; nothing runs off the window. */
         g_flow_text_size_pct = 150;
         CHECK(flow_case_fits(FLOW_SETTINGS_ONLINE_PLAY_CARD, 960, 540, NULL, 0u),
@@ -6008,6 +6015,10 @@ static void test_settings_pages(void) {
                                   "60 FPS and cheats are off. Turn this off to play only with others on "
                                   "the same Nakagawa version."),
               "Online and developer says whom Online play and Local play let in");
+        CHECK(flow_case_fits(FLOW_SETTINGS_ONLINE_PLAY_CARD, 1280, 800, dump, sizeof(dump)) &&
+                  dump_says(dump, "PSP and PPSSPP players can't join: you turned that off.") == (on == 0) &&
+                  dump_says(dump, "PSP and PPSSPP players can join while") == (on != 0),
+              "the Online play card says whether PSP and PPSSPP players can join");
     }
     g_cross_play = true;
     {

@@ -720,7 +720,7 @@ static void test_no_iso_child_environment(const char *test_executable,
     set_environment_value("SR_ADHOC_BUILD", "poisoned-build");
     bool had_cross_play;
     char *old_cross_play = capture_environment_value("SR_ADHOC_CROSS_PLAY", &had_cross_play);
-    set_environment_value("SR_ADHOC_CROSS_PLAY", "0");
+    set_environment_value("SR_ADHOC_CROSS_PLAY", "poisoned-switch");
 
     /* The enhanced build launches or nothing does (docs/ENHANCEMENT_CONTRACT.md
        section 9): with no packages/<disc>-enhanced-<id>, neither the developer
@@ -940,8 +940,6 @@ static void test_no_iso_child_environment(const char *test_executable,
     assert(strstr(observed, "SR_LOCAL_PLAY_HOST=\n") != NULL);
     assert(strstr(observed, "192.168.77.5") == NULL);
     assert(session.config.online_play_port_offset == 10000u);   /* prepare_session's default */
-    /* Play with PSP and PPSSPP players (#4952) is on by default, whatever the launcher inherited. */
-    assert(session.config.cross_play && strstr(observed, "SR_ADHOC_CROSS_PLAY=1\n") != NULL);
     assert(!session.config.cheats && session.config.cheats_file[0] == '\0');   /* prepare_session's default */
     assert(strstr(observed, "SR_CHEATS=0\n") != NULL);
     assert(strstr(observed, "SR_CHEATS_FILE=\n") != NULL);
@@ -1006,7 +1004,6 @@ static void test_no_iso_child_environment(const char *test_executable,
     /* The port offset the player chose reaches the child, and so does the file it creates to
        turn Online play off during the run: the boot event file's name plus ".online-off". */
     session.config.online_play_port_offset = 12345u;
-    session.config.cross_play = false;
     {
         int n = snprintf(session.boot_event_file_path, sizeof(session.boot_event_file_path),
                          "%s%cboot-events.log", root, sep);
@@ -1047,7 +1044,6 @@ static void test_no_iso_child_environment(const char *test_executable,
     assert(strstr(observed, "SR_ADHOC_ENABLED=1\n") != NULL);
     assert(strstr(observed, "SR_ADHOC_SERVER=socom.cc\n") != NULL);
     assert(strstr(observed, "SR_ADHOC_PORT_OFFSET=12345\n") != NULL);
-    assert(strstr(observed, "SR_ADHOC_CROSS_PLAY=0\n") != NULL);
     {
         char expected_off[NK_MAX_PATH + 64];
         snprintf(expected_off, sizeof(expected_off), "SR_ADHOC_OFF_FILE=%s.online-off\n",
@@ -1086,17 +1082,21 @@ static void test_no_iso_child_environment(const char *test_executable,
         assert(strstr(observed, "SR_ADHOC_ENABLED=1\n") != NULL);
         assert(strstr(observed, "SR_ADHOC_SERVER=192.168.1.20\n") != NULL);
         assert(strstr(observed, "SR_LOCAL_PLAY_HOST=192.168.1.20/24\n") != NULL);
-        assert(strstr(observed, "SR_ADHOC_CROSS_PLAY=0\n") != NULL);   /* Local play follows it too */
         /* The room tag's build (#4952), for Online play and Local play alike and for no other launch.
            This session is no package, so its build is not known (test_player_state.c launches
            packages). */
         assert(strstr(observed, "SR_ADHOC_BUILD=unknown\n") != NULL);
+        /* "Play with PSP and PPSSPP players" (#4952): on as prepare_session leaves it, and off. */
+        assert(strstr(observed, "SR_ADHOC_CROSS_PLAY=1\n") != NULL);
+        session.config.adhoc_cross_play = false;
         snprintf(session.config.local_play_host, sizeof(session.config.local_play_host), "%s",
                  "192.168.1.0/24");                                 /* the subnet, not a device */
         snprintf(session.config.online_play_server, sizeof(session.config.online_play_server),
                  "%s", "192.168.1.0");
         run_probe(&session, report_path, observed, sizeof(observed));
         assert(strstr(observed, "SR_LOCAL_PLAY_HOST=\n") != NULL);
+        assert(strstr(observed, "SR_ADHOC_CROSS_PLAY=0\n") != NULL);
+        session.config.adhoc_cross_play = true;
         snprintf(session.config.local_play_host, sizeof(session.config.local_play_host), "%s",
                  "8.8.8.8/24");                                     /* not a home network */
         snprintf(session.config.online_play_server, sizeof(session.config.online_play_server),
@@ -1112,6 +1112,7 @@ static void test_no_iso_child_environment(const char *test_executable,
         assert(strstr(observed, "SR_ADHOC_ENABLED=0\n") != NULL);
         assert(strstr(observed, "SR_LOCAL_PLAY_HOST=\n") != NULL);
         assert(strstr(observed, "SR_ADHOC_BUILD=\n") != NULL);
+        assert(strstr(observed, "SR_ADHOC_CROSS_PLAY=\n") != NULL);
         session.config.online_play = true;
         snprintf(session.config.online_play_server, sizeof(session.config.online_play_server),
                  "%s", "socom.cc");

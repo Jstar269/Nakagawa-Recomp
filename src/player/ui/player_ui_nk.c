@@ -1878,7 +1878,7 @@ static PlayerUiAction player_ui_render_settings(PlayerUiNk *player, PlayerApp *a
                                       ? app->settings.online_play_port_offset
                                       : NK_RELAY_PORT_OFFSET));
         model.online_play_port_offset = player->settings_online_play_port;
-        model.cross_play = app->settings.cross_play;
+        model.cross_play = app->settings.multiplayer_cross_play;
         player_ui_local_play_fill(player, app, &model);
     }
     model.download_cover_art = app->settings.download_cover_art;

@@ -48,7 +48,7 @@ agree to what is sent." When **Achievements** is on, the page shows the account 
 | Switch or setting | Default | What it does |
 | --- | --- | --- |
 | Developer mode (`developer_mode`) | Off | Shows a local developer log, and on Android the import folder's path on the page of a game with no package. |
-| Play with PSP and PPSSPP players (`cross_play`) | On | Lets players without a room tag into Online play and Local play while 60 FPS game logic and cheats are off ([the rule](#same-game-in-a-room)). Turns nothing on and sends nothing. |
+| Play with PSP and PPSSPP players (`multiplayer_cross_play`) | On | Lets players without a room tag into Online play and Local play while 60 FPS game logic and cheats are off ([the rule](#same-game-in-a-room)). Turns nothing on and sends nothing. |
 | Show news (`online_news`) | Off | "Get the latest information on Nakagawa Recomp!", with the details line "Reads the news from raw.githubusercontent.com." |
 | `online_reports` | Off | Reserved for in-player reports. |
 | `news_area_version` | Written as `1` | Records the version of the news consent in this file. |
@@ -533,7 +533,7 @@ Online play and Local play share one rule ([#4952](https://github.com/Jstar269/n
 are the same. A player without a room tag (a PSP, PPSSPP, another recompilation project that speaks the protocol, or
 an older Nakagawa) sees and is seen by stock games: 60 FPS game logic and cheats off.**
 
-The switch **Play with PSP and PPSSPP players** (Settings > Online and developer, `cross_play` in `settings.json`, on
+The switch **Play with PSP and PPSSPP players** (Settings > Online and developer, `multiplayer_cross_play` in `settings.json`, on
 by default and on for a file without the key) is for the second sentence. Off, a game sees only players with its own
 tag. It is a choice of whom to play with: it is compared on the device, never sent, and contacts nothing. It counts from
 the next game started (`SR_ADHOC_CROSS_PLAY`).
