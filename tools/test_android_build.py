@@ -142,6 +142,9 @@ def _unconditional_definitions(text: str, variable: str) -> set[str]:
 
 # The licence texts the APK carries, which the app unpacks to <files>/assets/licenses (#4541).
 APK_LICENCE_DIR = "assets/app/assets/licenses/"
+# The project's replacement PSP fonts and the UI fonts in the APK, each beside its OFL text (#4645).
+APK_FONT_DIR = "assets/app/font/"
+APK_UI_FONT_DIR = "assets/app/assets/fonts/ui/"
 # The six of the SDL3_ttf build the APK bundles: (path in the pinned checkout, name in the APK).
 SDL3_TTF_LICENCE_TEXTS = (
     ("SDL_ttf/LICENSE.txt", "SDL_ttf-LICENSE.txt"),
@@ -455,6 +458,58 @@ def apk_licence_problems(apk: Path, expected: Mapping[str, bytes | None]) -> lis
                                 if text.startswith(data) else f"{name}: not the expected text")
         problems.extend(f"{name}: not a licence text the build stages"
                         for name in sorted(set(found) - set(expected)))
+    return problems
+
+
+def apk_project_fonts() -> list[str]:
+    """The project fonts the APK ships: build.gradle.kts's projectFonts, which
+    test_the_apk_ships_the_project_fonts_where_the_launch_reads_them holds to the Makefile's own set."""
+    listed = re.search(r"val projectFonts: List<String> = listOf\((.*?)\)",
+                       (ROOT / APK_GRADLE).read_text(encoding="utf-8"), flags=re.S)
+    return re.findall(r'"(nk[a-z0-9]+)"', listed.group(1)) if listed else []
+
+
+def apk_font_licence_problems(apk: Path, fonts: Iterable[str]) -> list[str]:
+    """What is wrong with the OFL texts beside the fonts the APK carries (#4645). Each project font
+    named, and any other the APK holds, has one <name>-OFL.txt with the whole licence text of every
+    source its own manifest (<name>.json) records. Each UI font folder has its OFL.txt, byte for
+    byte the repository's."""
+    problems: list[str] = []
+    with zipfile.ZipFile(apk) as archive:
+        members = archive.namelist()
+
+        def one(name: str) -> bytes | None:
+            """The one member of this name, or None once its problem is named."""
+            data = archive.read(name) if members.count(name) == 1 else b""
+            if not data:
+                problems.append(f"{name}: empty" if name in members and members.count(name) == 1
+                                else f"{name}: {members.count(name)} entries")
+            return data or None
+
+        shipped = {name[len(APK_FONT_DIR):-len(".pgf")] for name in members
+                   if name.startswith(APK_FONT_DIR) and name.endswith(".pgf")}
+        for font in sorted({*fonts, *shipped}):
+            text = one(f"{APK_FONT_DIR}{font}-OFL.txt")
+            record = one(f"{APK_FONT_DIR}{font}.json")
+            if text is None or record is None:
+                continue
+            manifest = json.loads(record)
+            for source in (manifest, manifest.get("fallback")):
+                if source and not source["license"]["license_text"].strip():
+                    problems.append(f"{APK_FONT_DIR}{font}.json: records no licence text")
+                elif source and (source["license"]["license_text"].replace("\r\n", "\n")
+                                 not in text.decode("utf-8").replace("\r\n", "\n")):
+                    problems.append(f"{APK_FONT_DIR}{font}-OFL.txt: not the whole licence of "
+                                    f"{source['license']['family']}")
+        ui = ROOT / "assets" / "fonts" / "ui"
+        folders = {path.parent.relative_to(ui).as_posix() for path in ui.rglob("*.ttf")}
+        folders |= {name[len(APK_UI_FONT_DIR):].rpartition("/")[0] for name in members
+                    if name.startswith(APK_UI_FONT_DIR) and name.endswith((".ttf", ".otf"))}
+        for folder in sorted(folders):
+            text = one(f"{APK_UI_FONT_DIR}{folder}/OFL.txt")
+            source_text = ui / folder / "OFL.txt"
+            if text is not None and not (source_text.is_file() and source_text.read_bytes() == text):
+                problems.append(f"{APK_UI_FONT_DIR}{folder}/OFL.txt: not the expected text")
     return problems
 
 
@@ -1183,6 +1238,64 @@ class AndroidAppContractTests(unittest.TestCase):
         # A staging that copies CREDITS.md under NOTICE.md's name ships the wrong notice.
         swapped = {**complete, "NOTICE.md": complete["CREDITS.md"]}
         self.assertEqual(apk_licence_problems(apk(swapped), complete), ["NOTICE.md: not the expected text"])
+
+    def test_the_apk_font_check_names_each_missing_ofl_text(self) -> None:
+        """#4645: an APK without the OFL texts of the fonts it carries passed the APK check, and only
+        the source check saw it. apk_font_licence_problems on a constructed APK passes a complete one
+        and names the text that is missing, cut short or another font's, for the project fonts
+        (build.gradle.kts's list and any other the APK holds) and the UI fonts."""
+        fonts = apk_project_fonts()
+        self.assertEqual(len(fonts), len(set(fonts)))
+        self.assertTrue({"nkjpn", "nkkr", "nkltn"} <= set(fonts), fonts)
+        texts = {name: (ROOT / name).read_text(encoding="utf-8") for name in (
+            "tests/fixtures/fonts/liberation/OFL.txt", "assets/fonts/ui/geist/OFL.txt")}
+        liberation, geist = texts.values()
+        ui = ROOT / "assets" / "fonts" / "ui"
+        complete: dict[str, bytes] = {}
+        for font in fonts:
+            # As make project-fonts writes them: nkltn is drawn from two sources, both licensed in one file.
+            two = font == "nkltn"
+            record: dict[str, Any] = {"license": {"family": "Geist" if two else "Liberation Serif",
+                                                  "license_text": geist if two else liberation}}
+            if two:
+                record["fallback"] = {"license": {"family": "Liberation Sans", "license_text": liberation}}
+            complete[f"{APK_FONT_DIR}{font}.pgf"] = b"a font"
+            complete[f"{APK_FONT_DIR}{font}.json"] = json.dumps(record).encode()
+            complete[f"{APK_FONT_DIR}{font}-OFL.txt"] = (
+                f"Geist:\n\n{geist}\n\nLiberation Sans:\n\n{liberation}" if two else liberation).encode()
+        for path in ui.rglob("*"):
+            if path.is_file():
+                complete[APK_UI_FONT_DIR + path.relative_to(ui).as_posix()] = (
+                    path.read_bytes() if path.name == "OFL.txt" else b"a font")
+        with tempfile.TemporaryDirectory(prefix="nk-apk-fonts-") as scratch:
+
+            def problems(members: Mapping[str, bytes]) -> list[str]:
+                path = Path(scratch) / "app.apk"
+                with zipfile.ZipFile(path, "w") as archive:
+                    for name, data in members.items():
+                        archive.writestr(name, data)
+                return apk_font_licence_problems(path, fonts)
+
+            self.assertEqual(problems(complete), [])
+            ofl = [name for name in complete if name.endswith("OFL.txt")]
+            self.assertEqual(len(ofl), len(fonts) + len(list(ui.rglob("OFL.txt"))))
+            for name in ofl:
+                with self.subTest(missing=name):
+                    self.assertEqual(problems({key: value for key, value in complete.items() if key != name}),
+                                     [f"{name}: 0 entries"])
+            two = f"{APK_FONT_DIR}nkltn-OFL.txt"
+            geist_ui = f"{APK_UI_FONT_DIR}geist/OFL.txt"
+            for changed, expected in (
+                    ({two: b""}, [f"{two}: empty"]),
+                    ({two: geist.encode()}, [f"{two}: not the whole licence of Liberation Sans"]),
+                    ({two: complete[two].replace(b"\n", b"\r\n")}, []),
+                    ({geist_ui: complete[geist_ui][:-9]}, [f"{geist_ui}: not the expected text"]),
+                    # A font the Gradle list lacks, or a new UI font folder, needs its text too.
+                    ({f"{APK_FONT_DIR}nknew.pgf": b"a font", f"{APK_FONT_DIR}nknew.json": complete[
+                        f"{APK_FONT_DIR}nkkr.json"]}, [f"{APK_FONT_DIR}nknew-OFL.txt: 0 entries"]),
+                    ({f"{APK_UI_FONT_DIR}new/New.ttf": b"a font"}, [f"{APK_UI_FONT_DIR}new/OFL.txt: 0 entries"])):
+                with self.subTest(expected=expected):
+                    self.assertEqual(problems({**complete, **changed}), expected)
 
     def test_the_export_route_and_the_apk_licence_check_never_pass_on_nothing_when_required(self) -> None:
         """#4644, #4977: hosted CI runs both on the APK it builds, with NK_ANDROID_EXPORT_REQUIRED=1, so a
@@ -3781,7 +3894,8 @@ ANDROID_DEPS_DIR = "NK_ANDROID_DEPS_DIR"
 
 
 class AndroidApkLicenceTextTests(unittest.TestCase):
-    """A built APK carries every licence text, byte for byte (#4541). It runs only when
+    """A built APK carries every licence text, byte for byte (#4541), and the OFL text of every font it
+    carries (#4645). It runs only when
     NK_ANDROID_EXPORT_APK names an APK built from this checkout (`gradle -p android assembleDebug
     -Pnk.abis=arm64-v8a`) and skips otherwise; hosted CI's android_build job runs it on the APK it
     builds (#4644). It needs only the APK, so a host without the NDK still runs it. The SDL3_ttf
@@ -3798,6 +3912,7 @@ class AndroidApkLicenceTextTests(unittest.TestCase):
                       "texts would be checked present and not empty only")
         expected = apk_expected_licence_texts(Path(deps) if deps else None)
         self.assertEqual(apk_licence_problems(Path(apk), expected), [])
+        self.assertEqual(apk_font_licence_problems(Path(apk), apk_project_fonts()), [])
 
 
 # Compile the real activity callbacks with a controllable UI queue and a real run file.

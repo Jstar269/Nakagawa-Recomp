@@ -874,6 +874,8 @@ turns a missing input into a failure instead of a `NOT_RUN` skip, and each step 
 unittest's bare `OK`. `AndroidApkLicenceTextTests` compares every licence text in the APK, byte for
 byte, with the project's root documents and with the SDL3_ttf texts of the pinned checkout Gradle
 fetched (`NK_ANDROID_DEPS_DIR`, [#4644](https://github.com/Jstar269/nakagawa-recomp/issues/4644)).
+It also requires the OFL text beside each font the APK carries: the project fonts, by the list in
+`build.gradle.kts`, and the UI fonts ([#4645](https://github.com/Jstar269/nakagawa-recomp/issues/4645)).
 `AndroidPackageExportRouteTests` runs Build for Android's export route end to end
 (`tools/nk_cli.py build-package --target android`,
 [#4977](https://github.com/Jstar269/nakagawa-recomp/issues/4977)): a source-owned title built with
