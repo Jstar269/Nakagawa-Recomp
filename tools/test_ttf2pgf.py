@@ -699,17 +699,9 @@ class RefusalTests(CliRefusalMixin):
         )
 
     def test_failed_output_write_leaves_no_partial_pgf(self) -> None:
-        orig_write_bytes = Path.write_bytes
-
-        def fail_pgf_write(self_path: Path, data: bytes) -> int:
-            if self_path.name.startswith("out.pgf"):
-                self_path.parent.mkdir(parents=True, exist_ok=True)
-                with open(self_path, "wb") as handle:
-                    handle.write(data[:16])
-                raise OSError("disk full")
-            return orig_write_bytes(self_path, data)
-
-        with mock.patch.object(Path, "write_bytes", fail_pgf_write):
+        # The disk fills up while the staged file is flushed. An earlier font is not left either.
+        self.output.write_bytes(b"earlier font")
+        with mock.patch.object(ttf2pgf.os, "fsync", side_effect=OSError("disk full")):
             code = ttf2pgf._main([str(self.output), str(FONT), "--codes", "0x41-0x41"])
         self.assertEqual(code, 1)
         self.assertFalse(self.output.exists())
