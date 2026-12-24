@@ -2822,7 +2822,7 @@ static uint32_t do_erase(uint32_t param, const char *game, const char *save) {
     sr_savestate_user_write("savedata-erase");
     char rel[SR_CD_REL_MAX], dir[PATH_MAX], fileName[16];
     rd_cstr(param + SDP_fileName, fileName, SDP_FILENAME_CAP);
-    if (!fileName[0] || !path_sanitize(fileName) || savedata_is_reserved_name(fileName))
+    if (fileName[0] && (!path_sanitize(fileName) || savedata_is_reserved_name(fileName)))
         return ERR_RW_NO_DATA;
     if (!save_rel(rel, sizeof(rel), game, save) || !save_dir(dir, sizeof(dir), game, save))
         return ERR_RW_NO_DATA;
@@ -2832,6 +2832,17 @@ static uint32_t do_erase(uint32_t param, const char *game, const char *save) {
     const int state = save_dir_state(dir);
     if (state == 0) return ERR_RW_NO_DATA;
     if (state < 0) return ERR_RW_NO_MEMSTICK_UNMEASURED;
+    /* No file name: 0 for a save that exists, and nothing is deleted (pspautotests
+     * tests/utility/savedata/deleteemptyfilename.expected, revision bf18b62c, recorded on a PSP).
+     * That save was made with a key and secureVersion 0, which a PSP encrypts
+     * (secureversion.expected, revision ae2a89c4), so an encrypted save answers the same.
+     * UNMEASURED: a save whose PARAM.SFO is missing or cannot be read; it stays RW_NO_DATA. */
+    if (!fileName[0]) {
+        uint8_t mode = 0;
+        if (!savedata_recover(dir)) return ERR_RW_NO_MEMSTICK_UNMEASURED;
+        return savedata_member_state(dir, "PARAM.SFO") == 1 && savedata_crypt_mode(dir, &mode) > 0
+                   ? 0u : ERR_RW_NO_DATA;
+    }
     /* ERASE removes one member, so the directory must be fully settled first: no record or
      * previous copy may still name the file it is about to delete. */
     if (!savedata_recover_settled(dir) || savedata_encrypted(dir, "ERASE"))

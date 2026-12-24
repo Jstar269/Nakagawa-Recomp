@@ -22650,6 +22650,70 @@ static void sdt_unlink_link(const char *path) {
 #endif
 }
 
+/* #5628: ERASE and ERASESECURE with an empty file name. For a save that exists a PSP answers 0 and
+ * keeps every file (pspautotests tests/utility/savedata/deleteemptyfilename, revision bf18b62c,
+ * recorded on a PSP); the save there is one a PSP encrypts (secureversion, revision ae2a89c4).
+ * With no save the answer stays RW_NO_DATA (NODATA-001, measured with a name). UNMEASURED: a save
+ * whose PARAM.SFO is missing or cannot be read. */
+static void test_savedata_erase_without_a_name(void) {
+    static const char root[] = HLE_BUILD_ROOT "/hle_savedata_erase_noname";
+    static const struct { const char *save; int sfo; uint8_t crypt_mode; uint32_t result; const char *what; } cells[] = {
+        { "PLAIN", 1, 0u, 0u, "ERASE of an empty name in a save answers 0 (PSP: deleteemptyfilename)" },
+        { "CRYPT", 1, 0x41u, 0u, "ERASE of an empty name in an encrypted save answers 0 (PSP: deleteemptyfilename)" },
+        { "NOSFO", 0, 0u, 0x80110327u, "ERASE of an empty name in a save without PARAM.SFO stays RW_NO_DATA (UNMEASURED)" },
+        { "TORN", 2, 0u, 0x80110327u, "ERASE of an empty name beside an unreadable PARAM.SFO stays RW_NO_DATA (UNMEASURED)" },
+    };
+    static const uint32_t modes[] = { 20u /* ERASE */, 19u /* ERASESECURE */ };
+    static const char *const members[] = { "DATA.BIN", "OTHER.BIN", "PARAM.SFO" };
+    char *old = sdt_root_begin(root);
+    sr_hle_init();
+    sr_hle_test_register_iofilemgr();
+    const unsigned toasts = s_test_toasts;
+    for (size_t c = 0; c < sizeof(cells) / sizeof(cells[0]); c++) {
+        char leaf[32], path[600];
+        uint8_t before[3][256], after[256];
+        size_t len[3];
+        snprintf(leaf, sizeof(leaf), "NKNONAME%s", cells[c].save);
+        snprintf(path, sizeof(path), "%s/PSP/SAVEDATA/%s/PARAM.SFO", root, leaf);
+        expect(sdt_plant(root, leaf, "DATA.BIN", "FIRST") && sdt_plant(root, leaf, "OTHER.BIN", "SECOND") &&
+                   (cells[c].sfo != 1 || sdt_plant_sfo(root, leaf, cells[c].crypt_mode)) &&
+                   (cells[c].sfo != 2 || sdt_write(path, "\0PSFtorn", 8u)),
+               "a save with two data files is planted");
+        for (int pass = 0; pass < 3; pass++) {
+            if (pass) {
+                sdt_param(modes[pass - 1], "NKNONAME", cells[c].save, "");
+                expect(sr_savedata_execute(SDT_PARAM) == cells[c].result, cells[c].what);
+            }
+            for (size_t m = 0; m < 3; m++) {
+                snprintf(path, sizeof(path), "%s/PSP/SAVEDATA/%s/%s", root, leaf, members[m]);
+                FILE *f = fopen(path, "rb");
+                const size_t n = f ? fread(after, 1, sizeof(after), f) : 0u;
+                if (f) fclose(f);
+                if (!pass) {
+                    memcpy(before[m], after, n);
+                    len[m] = n;
+                    expect(n > 0u || (m == 2 && !cells[c].sfo), "the planted file can be read");
+                } else {
+                    expect((f != NULL) == (len[m] > 0u) && n == len[m] && !memcmp(before[m], after, n),
+                           "ERASE of an empty name keeps every file of the save, byte for byte");
+                }
+            }
+        }
+    }
+    expect(s_test_toasts == toasts, "ERASE of an empty name refuses nothing, so the player is told nothing");
+    for (size_t i = 0; i < 2; i++) {
+        sdt_param(modes[i], "NKNONAME", "MISSING", "");
+        expect(sr_savedata_execute(SDT_PARAM) == 0x80110327u,
+               "ERASE of an empty name in a save that does not exist is RW_NO_DATA");
+        sdt_param(modes[i], "NKNONAME", "PLAIN", "../X.BIN");
+        expect(sr_savedata_execute(SDT_PARAM) == 0x80110327u,
+               "ERASE of a name that is not a plain file name is still RW_NO_DATA");
+        sdt_param(modes[i], "NKNONAME", "PLAIN", ".nakagawa-x");
+        expect(sr_savedata_execute(SDT_PARAM) == 0x80110327u, "ERASE of a reserved name is still RW_NO_DATA");
+    }
+    sdt_root_end(root, old);
+}
+
 /* A Memory Stick with no save yet, a save directory without its PARAM.SFO, one with only its
  * PARAM.SFO, and a whole save. The results are the ones pspautotests records from a PSP
  * (tests/utility/savedata at 26a3dd01: deletedata, deletebroken, loadbroken, loaddata) and the
@@ -85075,6 +85139,7 @@ static int hle_selftest_main(int argc, char **argv) {
     test_savedata_listing_time_extremes();
     test_savedata_encrypted_save_refused();
     test_savedata_host_out_of_memory_reading_sfo();
+    test_savedata_erase_without_a_name();
     test_savedata_empty_stick_and_broken_saves();
     test_savedata_save_respects_the_card();
     test_savedata_shared_stick_beyond_2gb();
