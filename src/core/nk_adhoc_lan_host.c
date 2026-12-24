@@ -1284,6 +1284,11 @@ static void accept_data(NkLanHost *h, uint64_t now) {
         d->state_ms = now;
         d->owner = -1;
         d->partner = -1;
+        /* Its address is at the bound, but what it opened now is still unread: after a pause a
+         * joined player's sockets all wait here at once (#5798). The rest stay in the listener's
+         * queue until the next pump, when those that said whose they are no longer count. An
+         * address that stays silent is then refused above, and those behind it get their turn. */
+        if (unbound_from(h, addr) >= NK_LAN_HOST_MAX_UNBOUND_PER_ADDR) return;
     }
 }
 
