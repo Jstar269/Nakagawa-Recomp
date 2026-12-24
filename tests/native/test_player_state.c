@@ -21989,6 +21989,7 @@ static void test_picked_program_files_reach_the_games_folder(void) {
         assert(!nk_platform_path_missing(lib1) && input_pick_files_in(folder) == 2u);
         expect_input(&app->wizard.preflight.input, PLAYER_INPUT_ENCRYPTED_RETAIL, 3, 2, 1);
     }
+#ifdef NK_PLAYER_STATE_TEST_SEAMS
     /* A full disk says that it is space. */
     {
         const InputPickDocument documents[] = { { "EBOOT.elf", eboot, sizeof(eboot) } };
@@ -21999,6 +22000,7 @@ static void test_picked_program_files_reach_the_games_folder(void) {
         assert(strcmp(result.note, "Couldn't add EBOOT.elf. Nakagawa could not write the imported "
                                    "file. Check free space and try again.") == 0);
     }
+#endif
     /* The set: it lands under the name asked for, and the check that follows accepts the disc. */
     {
         const InputPickDocument documents[] = {
