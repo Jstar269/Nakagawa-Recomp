@@ -1346,22 +1346,31 @@ static void pad_notes(NkUi *ui, const NkUiTheme *theme, const AceUiFrame *f, con
         room.taken[room.count++] = zone;
     }
     const float half = 0.5f * (scale->logical_w - 2.0f * NK_UI_SPACE_4);
-    /* The chips at the top left, each under the one before it where there is room. */
-    float next_x = bounds.x, next_y = bounds.y;
+    /* The chips at the top left: one column, as without the pad, where a free place takes all of
+     * them; else each goes to its own, near the one before it. */
+    NoteBox chip[TOP_CHIPS], column = {bounds.x, bounds.y, 0.0f, 0.0f};
     for (int i = 0; i < TOP_CHIPS; i++) {
         if (!chips[i].words) continue;
         const NkUiTextStyle text = top_chip_text(&chips[i]);
-        NoteBox box = {next_x, next_y,
-                       nk_ui_text_width(ui, top_chip_run(ui, &chips[i], &text, half), &text) +
-                           2.0f * TOP_CHIP_PAD_X + 1.0f,
-                       nk_ui_line_height(ui, &text) + 2.0f * TOP_CHIP_PAD_Y};
-        if (!note_place(&room, 0, &box)) (void)note_place_over(&room, &box);
-        if (note_begin(ui, &room, &box)) {
+        chip[i].w = nk_ui_text_width(ui, top_chip_run(ui, &chips[i], &text, half), &text) +
+                    2.0f * TOP_CHIP_PAD_X + 1.0f;
+        chip[i].h = nk_ui_line_height(ui, &text) + 2.0f * TOP_CHIP_PAD_Y;
+        if (chip[i].w > column.w) column.w = chip[i].w;
+        column.h += (column.h > 0.0f ? NK_UI_SPACE_2 : 0.0f) + chip[i].h;
+    }
+    const int together = column.h > 0.0f && note_place(&room, 0, &column);
+    float next_x = column.x, next_y = column.y;
+    for (int i = 0; i < TOP_CHIPS; i++) {
+        if (!chips[i].words) continue;
+        chip[i].x = next_x;
+        chip[i].y = next_y;
+        if (!together && !note_place(&room, 0, &chip[i])) (void)note_place_over(&room, &chip[i]);
+        if (note_begin(ui, &room, &chip[i])) {
             top_chip(ui, theme, f, &chips[i], half);
             nk_ui_end_container(ui);
         }
-        next_x = box.x;
-        next_y = box.y + box.h + NOTE_GAP;
+        next_x = chip[i].x;
+        next_y = chip[i].y + chip[i].h + NK_UI_SPACE_2;
     }
     NoteBox box;
     int lines = 0;

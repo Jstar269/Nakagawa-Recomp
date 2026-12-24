@@ -1458,6 +1458,17 @@ static void notes_beside_touch_pad(const NkUiTextBackend *text) {
         for (int pct = 100; pct <= 150; pct += 50) {
             for (size_t n = 0; n < NOTE_COUNT; n++) notes_check(ui, c, 1u << n, pct, 0);
             notes_check(ui, c, NOTE_TOP_CHIPS, pct, 0);
+            /* Together they are one column where a place takes it: on a phone, at 100 %. */
+            if (k == 1 && pct == 100) {
+                NkTouchPadView view;
+                AceUiFrame f = frame_notes(c, &view, NOTE_TOP_CHIPS);
+                int b[3][4] = {{0}};
+                const NkUiDrawList *list = build_at_text_size(ui, &f, pct);
+                for (int n = 0; list && n < 3; n++) (void)element_bounds(list, k_notes[n].id, b[n]);
+                CHECK(b[0][0] == b[1][0] && b[1][0] == b[2][0] && b[1][1] > b[0][3] && b[2][1] > b[1][3],
+                      "%s: the chips at %d,%d %d,%d and %d,%d are not a column", c->name, b[0][0], b[0][1],
+                      b[1][0], b[1][1], b[2][0], b[2][1]);
+            }
             /* Everything at once: at 150 % too much for all but a tablet, and with a toast for a
              * small phone at any size. */
             const int crowded = pct > 100 && !tablet;
