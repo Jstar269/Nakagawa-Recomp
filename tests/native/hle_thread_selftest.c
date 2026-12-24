@@ -13641,6 +13641,61 @@ static void adh_p2_wait_state(CpuState *cpu, uint32_t want_state, unsigned min_e
     }
 }
 
+/* The menu in a room (#5853), over the real ad hoc code: `cpu`'s thread asks for the menu and runs on
+ * for 50 ms of guest time. In a room nothing stops: no pause, no sound hold. Outside one the game
+ * stands for the pause's one frame, and guest time does not move in it. */
+static unsigned s_room_menu_opens, s_room_menu_pauses, s_room_menu_sound_holds;
+static uint64_t s_room_menu_entered_us;
+static int s_room_menu_time_stood;
+static int room_menu_open(SrPauseSource source) {
+    s_room_menu_opens += source == SR_PAUSE_SRC_USER;
+    return 1;
+}
+static void room_menu_pause_enter(void) {
+    s_room_menu_pauses++;
+    s_room_menu_entered_us = sched_vtime_us();
+}
+static SrPauseFrame room_menu_pause_frame(void) { return SR_PAUSE_FRAME_RESUME; }
+static void room_menu_pause_leave(void) {
+    s_room_menu_time_stood = sched_vtime_us() == s_room_menu_entered_us;
+}
+static void room_menu_sound_hold(void) { s_room_menu_sound_holds++; }
+
+static void adh_p2_ask_for_menu(CpuState *cpu, int in_room, const char *where) {
+    static const SrPauseHost host = {
+        .audio_enter = room_menu_sound_hold,
+        .enter = room_menu_pause_enter,
+        .frame = room_menu_pause_frame,
+        .leave = room_menu_pause_leave,
+        .game_goes_on = sr_net_in_room,
+        .menu_open = room_menu_open,
+    };
+    char msg[200];
+    const int gui = s_test_gui_on;
+    const uint64_t pauses = sched_pause_count();
+    s_room_menu_opens = s_room_menu_pauses = s_room_menu_sound_holds = 0u;
+    s_room_menu_time_stood = 0;
+    s_test_gui_on = 1;
+    sr_sched_pause_host = &host;
+    const SrPauseVerdict verdict = sched_pause_request(SR_PAUSE_SRC_USER);
+    const uint64_t before = sched_vtime_us();
+    cpu->r[4] = 50000u;
+    (void)sr_syscall(cpu, NID_SCE_KERNEL_DELAY_THREAD);
+    const uint64_t passed = sched_vtime_us() - before;
+    sr_sched_pause_host = NULL;
+    s_test_gui_on = gui;
+    snprintf(msg, sizeof(msg), "adhoc loopnet: the menu %s (verdict=%d opens=%u pauses=%u holds=%u us=%llu)",
+             where, (int)verdict, s_room_menu_opens, s_room_menu_pauses, s_room_menu_sound_holds,
+             (unsigned long long)passed);
+    if (in_room)
+        expect(verdict == SR_PAUSE_MENU_OVER_GAME && s_room_menu_opens == 1u && s_room_menu_pauses == 0u &&
+               s_room_menu_sound_holds == 0u && sched_pause_count() == pauses && passed >= 50000u, msg);
+    else
+        expect(verdict == SR_PAUSE_ACCEPTED && s_room_menu_opens == 0u && s_room_menu_pauses == 1u &&
+               s_room_menu_sound_holds == 1u && sched_pause_count() == pauses + 1u &&
+               s_room_menu_time_stood, msg);
+}
+
 static void adh_p2_loop_main_fn(CpuState *cpu) {
     static const uint8_t p0_mac[6] = {0x02u, 0x11u, 0x22u, 0x33u, 0x44u, 0x50u};
     NkAdhocTransport *t0 = nk_loopnet_console(s_adh_p2_net, 0);
@@ -13669,6 +13724,7 @@ static void adh_p2_loop_main_fn(CpuState *cpu) {
     expect(adh(ADH_NID_SCAN, 0u, 0u, 0u) == 0u, "adhoc loopnet: Scan starts");
     adh_p2_wait_state(cpu, 0u, 1u);
     expect(ADH_AT(0).event == 3 && ADH_AT(0).error == 0u, "adhoc loopnet: SCAN_COMPLETE fired");
+    adh_p2_ask_for_menu(cpu, 0, "pauses a game that only looked for rooms");
     MEM_W32(ADH_P2_LEN, 256u);
     expect(adh(0x81aee1beu /* GetScanInfo */, ADH_P2_LEN, ADH_P2_BUF, 0u) == 0u &&
            MEM_R32(ADH_P2_LEN) == 28u,
@@ -13683,6 +13739,7 @@ static void adh_p2_loop_main_fn(CpuState *cpu) {
            "adhoc loopnet: Join starts");
     adh_p2_wait_state(cpu, 1u, 2u);
     expect(adh_state() == 1u && ADH_AT(1).event == 1, "adhoc loopnet: Join reaches CONNECTED");
+    adh_p2_ask_for_menu(cpu, 1, "leaves a game in a room running");
     MEM_W32(ADH_P2_LEN, 512u);
     expect(adh(0xe162cb14u /* GetPeerList */, ADH_P2_LEN, ADH_P2_BUF, 0u) == 0u &&
            MEM_R32(ADH_P2_LEN) == 152u,
@@ -13895,6 +13952,7 @@ static void adh_p2_loop_main_fn(CpuState *cpu) {
            adh(ADH_NID_DISCONNECT, 0u, 0u, 0u) == 0u,
            "adhoc loopnet: AdhocTerm + Disconnect succeed");
     adh_p2_wait_state(cpu, 0u, 3u);
+    adh_p2_ask_for_menu(cpu, 0, "pauses a game that left its room");
     expect(adh(ADH_NID_TERM, 0u, 0u, 0u) == 0u && net_call(ADH_NID_NET_TERM, 0u, 0u, 0u, 0u, 0u) == 0u,
            "adhoc loopnet: AdhocctlTerm + NetTerm succeed");
     s_adh_p2_loop_done = 1;
@@ -14933,6 +14991,7 @@ static void test_adhoc_online_real_tcp_loopback_e2e(void) {
 /* ---- #4085 Local play: a game hosts the room only when the launcher says so ---------------- */
 static int s_lp_wait_connected;
 static int s_lp_connected;
+static int s_lp_in_room, s_lp_room_ended;   /* sr_net_in_room in the group, and 0 after Term */
 static int s_lp_freed_at_term;
 static uint16_t s_lp_ports[2];
 
@@ -14967,7 +15026,9 @@ static void lp_main_fn(CpuState *cpu) {
     if (started && s_lp_wait_connected) adh_p2_wait_state(cpu, 1u, 1u);
     s_lp_connected = started && adh_state() == 1u && s_adh_events >= 1u &&
                      ADH_AT(0).event == 1 && ADH_AT(0).error == 0u;
+    s_lp_in_room = sr_net_in_room();
     (void)adh(ADH_NID_TERM, 0u, 0u, 0u);
+    s_lp_room_ended = !sr_net_in_room();
     /* Term ends the session, and the room with it. */
     s_lp_freed_at_term = lp_port_free(s_lp_ports[0]) && lp_port_free(s_lp_ports[1]);
     (void)net_call(ADH_NID_NET_TERM, 0u, 0u, 0u, 0u, 0u);
@@ -15034,6 +15095,7 @@ static void test_local_play_host_lifecycle(void) {
      * flight and the library's thread ends with it). */
     lp_run(NULL, spec, "127.0.0.1/8", 1);
     expect(s_lp_connected, "local play: off, the game's group still completes offline");
+    expect(!s_lp_in_room, "local play: a group of this console alone is no room: the menu pauses (#5853)");
     expect(nk_lan_host_listeners_opened() == opened,
            "local play: without SR_ADHOC_ENABLED=1 the host address opens no listener");
     expect(!lp_inbound(watch), "local play: without SR_ADHOC_ENABLED=1 nothing connects");
@@ -15105,6 +15167,7 @@ static void test_local_play_host_lifecycle(void) {
            "local play: the game's own client creates its group on its own host (CONNECTED)");
     expect(s_lp_freed_at_term,
            "local play: sceNetAdhocctlTerm stops the host and frees both ports");
+    expect(s_lp_in_room && s_lp_room_ended, "local play: a hosting game is in a room until Term (#5853)");
 #ifdef _WIN32
     WSACleanup();
 #endif
@@ -16530,6 +16593,7 @@ static int adh_ff_works(void) {
     ace_ff_hold(1);
     const int works = ace_ff_requested();
     ace_ff_hold(0);
+    expect(works == !sr_net_in_room(), "adhoc: the menu's question for a room (#5853) and the speed hold agree");
     return works;
 }
 

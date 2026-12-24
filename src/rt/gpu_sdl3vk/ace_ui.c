@@ -1440,6 +1440,31 @@ void ace_ui_keyboard_hits(OskHitMap *hits, const NkUiDrawList *list, int width, 
     }
 }
 
+/* The render pass over the presenter's image, with the prepared list drawn in it. */
+static int draw_prepared(AceUi *ui, const AceUiTarget *t, const NkUiDrawList *list, NkUiVkDrawResult *result) {
+    VkRenderPassBeginInfo rbi;
+    memset(&rbi, 0, sizeof(rbi));
+    rbi.sType = VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO;
+    rbi.renderPass = ui->pass;
+    rbi.framebuffer = ui->fbs[t->image_index];
+    rbi.renderArea.extent = t->extent;
+    ui->CmdBeginRenderPass(t->cmd, &rbi, VK_SUBPASS_CONTENTS_INLINE);
+    const int rendered = nk_ui_vk_render_tracked(ui->vk, list, (struct VkCommandBuffer_T *)t->cmd,
+                                                 t->extent.width, t->extent.height, result);
+    ui->CmdEndRenderPass(t->cmd);
+    return rendered;
+}
+
+int ace_ui_record_list(AceUi *ui, const AceUiTarget *t, const NkUiDrawList *list, float density) {
+    NkUiVkDrawResult result;
+    if (!ui || !t || !t->cmd || !list) return 0;
+    if (t->image_index >= t->image_count || t->frame_slot >= ui->init.frames_in_flight) return 0;
+    if (!ensure_pass(ui, t->format) || !ensure_targets(ui, t)) return 0;
+    nk_ui_vk_set_scale(ui->vk, density);
+    if (!nk_ui_vk_prepare(ui->vk, list, (struct VkCommandBuffer_T *)t->cmd, t->frame_slot)) return 0;
+    return draw_prepared(ui, t, list, &result) && result.any;
+}
+
 int ace_ui_record(AceUi *ui, const AceUiTarget *t, const AceUiFrame *f,
                   int *dialog_drawn, int *notice_drawn) {
     if (f && f->keyboard_hits) memset(f->keyboard_hits, 0, sizeof(*f->keyboard_hits));
@@ -1479,17 +1504,8 @@ int ace_ui_record(AceUi *ui, const AceUiTarget *t, const AceUiFrame *f,
             track.optional[track.optional_count++] = ACE_UI_ID_HOST_NOTICE_TEXT + line;
     }
     if (!nk_ui_vk_prepare_tracked(ui->vk, list, cmd, t->frame_slot, &track)) return 0;
-    VkRenderPassBeginInfo rbi;
-    memset(&rbi, 0, sizeof(rbi));
-    rbi.sType = VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO;
-    rbi.renderPass = ui->pass;
-    rbi.framebuffer = ui->fbs[t->image_index];
-    rbi.renderArea.extent = t->extent;
     NkUiVkDrawResult result;
-    ui->CmdBeginRenderPass(t->cmd, &rbi, VK_SUBPASS_CONTENTS_INLINE);
-    const int rendered = nk_ui_vk_render_tracked(ui->vk, list, cmd, t->extent.width, t->extent.height,
-                                                  &result);
-    ui->CmdEndRenderPass(t->cmd);
+    const int rendered = draw_prepared(ui, t, list, &result);
     if (rendered && result.any && f->keyboard_hits && f->keyboard &&
         f->keyboard->status == OSK_OVERLAY_OPEN) {
         ace_ui_keyboard_hits(f->keyboard_hits, list, frame.pixel_w, frame.pixel_h);

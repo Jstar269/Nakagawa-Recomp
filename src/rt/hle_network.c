@@ -1385,6 +1385,9 @@ int sr_net_refuses_during_session(const char *what) {
     return 1;
 }
 
+/* recomp.h. adhocctl_set_lobby_group is the one place that changes it. */
+int sr_net_in_room(void) { return s_adhocctl.lobby_group; }
+
 /* PPSSPP-derived, not PSP-measured: attach NkAdhocTransport and log in using profile MAC/nick. */
 #ifndef __3DS__
 static int adhocctl_attach_online_transport(const uint8_t id13[13], uint32_t *out_err) {

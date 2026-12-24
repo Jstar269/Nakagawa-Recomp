@@ -2550,6 +2550,7 @@ static NkInputGate    s_gate;
 static uint32_t       s_raw_buttons;
 static uint8_t        s_raw_lx = 128, s_raw_ly = 128;
 static uint32_t       s_claim_saved_pulse, s_claim_saved_pad_pulse;
+static bool           s_claim_game_runs;   /* sdl3vk_claim_over_running_game */
 /* Mouse aiming (#1791): the movement since the last poll, kept as floats so a slow drag
  * that SDL reports in fractions of a count is not lost, and what carries between polls. */
 static float          s_mouse_fx, s_mouse_fy;
@@ -3383,7 +3384,7 @@ static void poll_input_on_this_stack(void *arg) {
     uint32_t b = sdl3vk_map_keyboard(key_prof, keys, NK_HOST_KEY_LIMIT);
     /* Tab held is fast forward (ace.h), unless the profile binds Tab to a PSP button or the
      * on-screen keyboard has the keys. */
-    ace_ff_hold(!s_app_background && !s_text_claim && SDL_SCANCODE_TAB < key_count && keys[SDL_SCANCODE_TAB] &&
+    ace_ff_hold(!s_app_background && !s_text_claim && !s_claim_game_runs && SDL_SCANCODE_TAB < key_count && keys[SDL_SCANCODE_TAB] &&
                             sdl3vk_map_key(key_prof, (int)SDL_SCANCODE_TAB) == 0u);
 
     uint8_t lx = 128, ly = 128;
@@ -3607,6 +3608,7 @@ void sdl3vk_set_input_claim(Sdl3VkInputSink sink, void *user) {
     if (!s_claim_sink) return;
     s_claim_sink = NULL;
     s_claim_user = NULL;
+    s_claim_game_runs = false;
     nk_input_gate_release(&s_gate, s_raw_buttons, s_raw_lx, s_raw_ly);
     s_button_pulse = s_claim_saved_pulse & ~s_gate.hidden;
     s_pad_pulse = s_claim_saved_pad_pulse & ~s_gate.hidden;
@@ -3617,6 +3619,13 @@ void sdl3vk_set_input_claim(Sdl3VkInputSink sink, void *user) {
     nk_input_gate_apply(&s_gate, &held, &s_button_pulse, &lx, &ly);
     s_buttons = held;
     s_lx = lx; s_ly = ly;
+}
+
+void sdl3vk_claim_over_running_game(void) {
+    if (!s_claim_sink) return;
+    s_claim_game_runs = true;
+    s_claim_saved_pulse = 0;
+    s_claim_saved_pad_pulse = 0;
 }
 
 int sdl3vk_input_claimed(void) { return s_claim_sink != NULL; }

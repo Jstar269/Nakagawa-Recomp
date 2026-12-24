@@ -935,6 +935,15 @@ static void pause_test_allow_pad(SDL_JoystickID id) {
         s_pad_filter_ids[s_pad_filter_count++] = id;
 }
 
+/* A keyboard whose only key is Tab (the menu over a running game, #5853). */
+static bool s_running_claim_test_tab;
+static const bool *running_claim_test_keys(int *count) {
+    static bool keys[SDL_SCANCODE_COUNT];
+    keys[SDL_SCANCODE_TAB] = s_running_claim_test_tab;
+    *count = SDL_SCANCODE_COUNT;
+    return keys;
+}
+
 #define PAUSE_CHECK(cond, ...) do { if (!(cond)) { \
     fprintf(stderr, "pause_input_selftest: " __VA_ARGS__); fputc('\n', stderr); ok = 0; } } while (0)
 
@@ -1175,6 +1184,50 @@ int sdl3vk_pause_input_selftest(void) {
     sdl3vk_analog(&lx, &ly);
     PAUSE_CHECK(lx > 128, "the stick pushed again after centring is not seen");
     SDL_SetJoystickVirtualAxis(joy, SDL_GAMEPAD_AXIS_LEFTX, 0);
+    (void)pause_test_sample();
+    (void)sdl3vk_take_pad_pulses();
+
+    /* The claim of a menu over a running game (#5853). A Circle tap and a click waiting for the
+     * game as the menu opens are gone, not delivered as it closes; what is held then, and what is
+     * pressed in the menu and still held at its end, stays hidden until it is let go; Tab in the
+     * menu is not fast forward, and is again once the menu is closed. */
+    sink = (PauseTestSink){0};
+    SDL_SetJoystickVirtualButton(joy, SDL_GAMEPAD_BUTTON_SOUTH, true);
+    PAUSE_CHECK(pause_test_sample() & cross, "cross is not held before the running game's menu");
+    s_button_pulse |= circle;
+    s_pad_pulse |= circle;
+    sdl3vk_set_input_claim(pause_test_sink, &sink);
+    sdl3vk_claim_over_running_game();
+    PAUSE_CHECK(sdl3vk_buttons() == 0, "a held button shows through the running game's menu");
+    s_running_claim_test_tab = true;
+    s_key_state_fn = running_claim_test_keys;
+    for (int i = 0; i < 3; i++) {
+        SDL_SetJoystickVirtualButton(joy, SDL_GAMEPAD_BUTTON_EAST, i != 1);
+        PAUSE_CHECK(pause_test_sample() == 0 && sdl3vk_take_pad_pulses() == 0,
+                    "the running game saw a button of the menu (sample %d)", i);
+        PAUSE_CHECK(!ace_ff_requested(), "Tab held in the menu asked for fast forward");
+    }
+    sdl3vk_set_input_claim(NULL, NULL);
+    PAUSE_CHECK(sdl3vk_buttons() == 0 && sdl3vk_take_pad_pulses() == 0,
+                "a tap from before the menu reached the game as it closed");
+    PAUSE_CHECK(pause_test_sample() == 0, "a button held in the menu became a press");
+    PAUSE_CHECK(ace_ff_requested(), "Tab does nothing after the menu closed");
+    s_running_claim_test_tab = false;
+    SDL_SetJoystickVirtualButton(joy, SDL_GAMEPAD_BUTTON_SOUTH, false);
+    SDL_SetJoystickVirtualButton(joy, SDL_GAMEPAD_BUTTON_EAST, false);
+    (void)pause_test_sample();
+    s_key_state_fn = NULL;
+    SDL_SetJoystickVirtualButton(joy, SDL_GAMEPAD_BUTTON_EAST, true);
+    PAUSE_CHECK(pause_test_sample() & circle, "circle pressed after the menu is not seen");
+    SDL_SetJoystickVirtualButton(joy, SDL_GAMEPAD_BUTTON_EAST, false);
+    (void)pause_test_sample();
+    (void)sdl3vk_take_pad_pulses();
+    /* The next claim, a pause's, keeps the game's waiting press for it again. */
+    s_button_pulse |= circle;
+    sdl3vk_set_input_claim(pause_test_sink, &sink);
+    (void)pause_test_sample();
+    sdl3vk_set_input_claim(NULL, NULL);
+    PAUSE_CHECK(sdl3vk_buttons() == circle, "a pause dropped a press the game had not sampled");
     (void)pause_test_sample();
     (void)sdl3vk_take_pad_pulses();
 

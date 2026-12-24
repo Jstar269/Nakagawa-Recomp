@@ -9,6 +9,8 @@
    game's name on one line, RESUME at the standard control height and the other
    entries at the small one. Only a window too short even for that (480 x 272)
    scrolls the card, with RESUME shown first and focused.
+   In a room the game goes on behind the menu (model->running, #5853): the menu says so,
+   RESUME is BACK TO GAME, and VRAM VIEWER is off with the reason.
    The controls page lists what drives each PSP control, read from the bindings the game
    is using. */
 
@@ -104,10 +106,10 @@ static int menu_compact_ace_lines(NkUi *ui, const NkOverlayModel *model, float r
 }
 
 NkOverlayAction nk_overlay_page_menu(NkUi *ui, NkOverlayState *state, const NkOverlayModel *model) {
-    static const NkUiPromptItem prompts[] = {
+    const NkUiPromptItem prompts[] = {
         {NK_UI_PROMPT_ACT_MOVE, NK_UI_STR(OVERLAY_PROMPT_MOVE)},
         {NK_UI_PROMPT_ACT_CONFIRM, NK_UI_STR(OVERLAY_PROMPT_SELECT)},
-        {NK_UI_PROMPT_ACT_BACK, NK_UI_STR(OVERLAY_PROMPT_RESUME)}
+        {NK_UI_PROMPT_ACT_BACK, NK_OVERLAY_STR(model, OVERLAY_PROMPT_RESUME)}
     };
     const NkUiTheme *theme = nk_ui_theme(ui);
     NkOverlayAction result = nk_overlay_action(NK_OVERLAY_ACT_NONE, 0);
@@ -127,7 +129,7 @@ NkOverlayAction nk_overlay_page_menu(NkUi *ui, NkOverlayState *state, const NkOv
         NkUiLayout head = nk_overlay_layout(NK_UI_LAYOUT_COLUMN, nk_overlay_grow(),
                                             nk_overlay_fit(), compact ? 0.0f : NK_UI_SPACE_1);
         if (nk_ui_begin_container(ui, MENU_ID_HEAD, &head, NULL)) {
-            nk_ui_eyebrow(ui, MENU_ID_EYEBROW, NK_UI_STR(OVERLAY_MENU_EYEBROW));
+            nk_ui_eyebrow(ui, MENU_ID_EYEBROW, NK_OVERLAY_STR(model, OVERLAY_MENU_EYEBROW));
             if (nonempty(model->title_name) != NULL) {
                 NkUiTextStyle title = nk_ui_type(NK_UI_TYPE_TITLE, theme->paper);
                 title.wrap = true;
@@ -136,8 +138,8 @@ NkOverlayAction nk_overlay_page_menu(NkUi *ui, NkOverlayState *state, const NkOv
                                             compact ? 1 : 2),
                            &title);
             } else {
-                nk_ui_text_role(ui, MENU_ID_TITLE, NK_UI_STR(OVERLAY_MENU_TITLE_UNNAMED), NK_UI_TYPE_TITLE,
-                                theme->paper);
+                nk_ui_text_role(ui, MENU_ID_TITLE, NK_OVERLAY_STR(model, OVERLAY_MENU_TITLE_UNNAMED),
+                                NK_UI_TYPE_TITLE, theme->paper);
             }
             if (nonempty(model->disc_id) != NULL) {
                 nk_ui_text_role(ui, MENU_ID_DISC, model->disc_id, NK_UI_TYPE_DATA, theme->muted);
@@ -172,7 +174,7 @@ NkOverlayAction nk_overlay_page_menu(NkUi *ui, NkOverlayState *state, const NkOv
                                               compact ? NK_UI_SPACE_2 : NK_UI_SPACE_3);
         column.padding_top = compact ? 0.0f : NK_UI_SPACE_2;
         if (nk_ui_begin_container(ui, MENU_ID_ACTIONS, &column, NULL)) {
-            if (nk_ui_button(ui, NK_OVERLAY_ID_RESUME, NK_UI_STR(OVERLAY_BUTTON_RESUME),
+            if (nk_ui_button(ui, NK_OVERLAY_ID_RESUME, NK_OVERLAY_STR(model, OVERLAY_BUTTON_RESUME),
                              NK_UI_BUTTON_PRIMARY | NK_UI_BUTTON_GROW |
                                  (compact ? 0u : NK_UI_BUTTON_LARGE))) {
                 result = nk_overlay_action(NK_OVERLAY_ACT_RESUME, 0);
@@ -185,8 +187,10 @@ NkOverlayAction nk_overlay_page_menu(NkUi *ui, NkOverlayState *state, const NkOv
                              NK_UI_BUTTON_GROW | entry_size)) {
                 nk_overlay_go(state, NK_OVERLAY_SCREEN_CONTROLS, 0u);
             }
-            if (model->developer && nk_ui_button(ui, NK_OVERLAY_ID_VRAM, NK_UI_STR(OVERLAY_MENU_VRAM),
-                                                 NK_UI_BUTTON_GROW | entry_size)) {
+            if (model->developer && nk_ui_button(ui, NK_OVERLAY_ID_VRAM,
+                                                 NK_OVERLAY_STR(model, OVERLAY_MENU_VRAM),
+                                                 NK_UI_BUTTON_GROW | entry_size |
+                                                     (model->running ? NK_UI_BUTTON_DISABLED : 0u))) {
                 nk_overlay_go(state, NK_OVERLAY_SCREEN_VRAM, 0u);
             }
             if (model->developer && nk_ui_button(ui, NK_OVERLAY_ID_PROFILE, NK_UI_STR(OVERLAY_MENU_PROFILE),
@@ -203,7 +207,7 @@ NkOverlayAction nk_overlay_page_menu(NkUi *ui, NkOverlayState *state, const NkOv
     if (result.kind == NK_OVERLAY_ACT_NONE && nk_ui_take_event(ui, NK_UI_EV_BACK, NULL)) {
         result = nk_overlay_action(NK_OVERLAY_ACT_RESUME, 0);
     }
-    nk_overlay_page_end(ui, "", prompts, sizeof(prompts) / sizeof(prompts[0]));
+    nk_overlay_page_end(ui, model->running ? NK_UI_STR(OVERLAY_MENU_HINT_RUNNING) : "", prompts, sizeof(prompts) / sizeof(prompts[0]));
     return result;
 }
 
@@ -289,7 +293,7 @@ NkOverlayAction nk_overlay_page_controls(NkUi *ui, NkOverlayState *state,
     if (count > NK_OVERLAY_MAX_CONTROL_ROWS) count = NK_OVERLAY_MAX_CONTROL_ROWS;
     inner = nk_overlay_page_begin(ui, model, split ? 880.0f : 640.0f);
     if (inner <= 0.0f) return result;
-    nk_ui_eyebrow(ui, CONTROLS_ID_EYEBROW, NK_UI_STR(OVERLAY_CONTROLS_EYEBROW));
+    nk_ui_eyebrow(ui, CONTROLS_ID_EYEBROW, NK_OVERLAY_STR(model, OVERLAY_CONTROLS_EYEBROW));
     nk_ui_text_role(ui, CONTROLS_ID_TITLE, NK_UI_STR(OVERLAY_CONTROLS_TITLE), NK_UI_TYPE_TITLE, theme->paper);
     if (count == 0u) {
         nk_ui_text_role(ui, CONTROLS_ID_NOTE, NK_UI_STR(OVERLAY_CONTROLS_NONE),

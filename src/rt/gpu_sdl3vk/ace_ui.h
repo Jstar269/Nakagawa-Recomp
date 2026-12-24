@@ -130,6 +130,12 @@ int ace_ui_frame_wants(const AceUiFrame *frame);
 int ace_ui_record(AceUi *ui, const AceUiTarget *target, const AceUiFrame *frame,
                   int *dialog_drawn, int *notice_drawn);
 
+/* Records a list laid out elsewhere for the image's size (the menu over a running game, #5853),
+ * drawn at `density` with this AceUi's text backend, over whatever the image already holds. An AceUi
+ * records one list or one frame per present, so the menu has one of its own. Returns 1 when it
+ * drew. */
+int ace_ui_record_list(AceUi *ui, const AceUiTarget *target, const NkUiDrawList *list, float density);
+
 /* The frame's viewport: its window at its display scale, with a smallest layout of
  * ACE_UI_MIN_LOGICAL_W x ACE_UI_MIN_LOGICAL_H, so in a small window (a 480 x 272 game window)
  * the keyboard is drawn smaller rather than cut off. */

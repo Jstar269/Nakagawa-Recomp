@@ -2516,6 +2516,8 @@ static void sched_pump_host_window(void) {
     sched_host_pump_enter();
     gui_pump();
     sched_host_pump_leave();
+    if (sr_sched_pause_host && sr_sched_pause_host->menu_frame && !sched_backgrounded())
+        sr_sched_pause_host->menu_frame();
 }
 
 /* Microseconds of virtual time until the next vblank is due (0 when overdue). */
@@ -6400,6 +6402,25 @@ static void sched_pause_log_refusal(SrPauseSource source, SrPauseVerdict verdict
     fflush(stderr);
 }
 
+/* Whether this request must leave the game running (SrPauseHost.game_goes_on, #5853). */
+static int sched_pause_game_goes_on(SrPauseSource source) {
+    return (source == SR_PAUSE_SRC_USER || source == SR_PAUSE_SRC_PAD_LOST) &&
+           sr_sched_pause_host && sr_sched_pause_host->game_goes_on &&
+           sr_sched_pause_host->menu_open && sr_sched_pause_host->game_goes_on();
+}
+
+/* The menu without a pause: no clock anchor, slice, sound or guest state changes. */
+static SrPauseVerdict sched_pause_open_menu_over_game(SrPauseSource source) {
+    if (!sr_sched_pause_host->menu_open(source)) {
+        sched_pause_log_refusal(source, SR_PAUSE_REFUSED_NO_PRESENTER);
+        return SR_PAUSE_REFUSED_NO_PRESENTER;
+    }
+    fprintf(stderr, "SR_PAUSE: the menu is open over the running game source=%s vcount=%u\n",
+            sched_pause_source_name(source), (unsigned)sr_display_vcount());
+    fflush(stderr);
+    return SR_PAUSE_MENU_OVER_GAME;
+}
+
 static SrPauseVerdict sched_pause_latch_request(SrPauseSource source,
                                                 uint64_t request_ns,
                                                 uint32_t request_vcount,
@@ -6415,6 +6436,7 @@ static SrPauseVerdict sched_pause_latch_request(SrPauseSource source,
         sched_pause_log_refusal(source, verdict);
         return verdict;
     }
+    if (sched_pause_game_goes_on(source)) return sched_pause_open_menu_over_game(source);
     s_pause_source = source;
     s_pause_request_ns = request_ns;
     s_pause_requested = 1;
@@ -6836,6 +6858,15 @@ static SrPauseFrame sched_pause_script_frame(uint64_t deadline_ns) {
 }
 
 static int sched_pause_run(void) {
+    /* A pause asked for before the game went into its room: the menu opens over the game. */
+    if (s_pause_requested && sched_pause_check(s_pause_source) == SR_PAUSE_ACCEPTED &&
+        sched_pause_game_goes_on(s_pause_source)) {
+        s_pause_requested = 0;
+        s_pause_requested_duration_ms = 0;
+        s_pause_script_timed = 0;
+        atomic_store_explicit(&sr_timeslice, TIMESLICE, memory_order_relaxed);
+        (void)sched_pause_open_menu_over_game(s_pause_source);
+    }
     const SrPauseVerdict verdict = s_pause_requested ? sched_pause_check(s_pause_source)
                                                     : SR_PAUSE_ACCEPTED;
     if (verdict != SR_PAUSE_ACCEPTED) {
