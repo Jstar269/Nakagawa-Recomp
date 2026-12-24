@@ -1115,6 +1115,18 @@ static uint64_t s_write_seq = 0;
 static unsigned long s_cnt_readback = 0, s_cnt_upload = 0, s_cnt_dirty = 0;
 static unsigned long s_cnt_snap = 0, s_cnt_texup = 0, s_cnt_xferblit = 0;
 static unsigned long s_cnt_depth_commit = 0;   /* depth_readback_to_guest copies (rtt-1x-reads) */
+/* What made a depth readback necessary (#3322). The access causes are also counted by the size of the
+ * access; a CPU access is one outside a display list (sr_rt_phase). */
+enum { DEPTH_RB_CPU_LOAD, DEPTH_RB_CPU_STORE, DEPTH_RB_GE_READ, DEPTH_RB_GE_WRITE, DEPTH_RB_ACCESSES,
+       DEPTH_RB_EVICT = DEPTH_RB_ACCESSES,   /* its slot was taken */
+       DEPTH_RB_FLUSH,                       /* a capture, or a selftest */
+       DEPTH_RB_FALLBACK,                    /* ge.c draws the next primitive (depth_to_cpu) */
+       DEPTH_RB_CAUSES };
+#define DEPTH_RB_SIZES 4                       /* to 4 bytes, to 64, to 1024, more */
+static unsigned long s_cnt_depth_rb[DEPTH_RB_CAUSES];
+static unsigned long s_cnt_depth_rb_size[DEPTH_RB_ACCESSES][DEPTH_RB_SIZES];
+static unsigned long long s_cnt_depth_rb_bytes = 0;   /* copied out of the images */
+static unsigned long s_cnt_depth_draws = 0;    /* render ops that wrote depth */
 static unsigned long s_cnt_target_made = 0;    /* target images made (target_color_acquire) */
 /* Of s_cnt_upload, the byte-span patches (target_patch_vram_dirty): a CPU write's, or another
  * target's write-back that a target takes (target_write_back_reaches_others). The rest are seeds. */
@@ -3804,7 +3816,7 @@ static int submit_range(Target *t, const Batch *arr, uint32_t b0, uint32_t b1, i
      * a colour buffer, and writing the untouched surface back would overwrite those pixels. */
     int zwrite = 0;
     for (uint32_t i = b0; i < b1 && !zwrite; i++) zwrite = arr[i].key.zwrite;
-    if (t->dep && zwrite) { t->dep->guest_dirty = 1; t->dep->hud_zgen++; t->dep->zseq = t->cseq; }
+    if (t->dep && zwrite) { s_cnt_depth_draws++; t->dep->guest_dirty = 1; t->dep->hud_zgen++; t->dep->zseq = t->cseq; }
     sr_vram_mark_renderer_pending();
     s_cnt_submit++;
     if (s_stats) {
@@ -3951,6 +3963,25 @@ static int submit_pending(void) {
     return ok;
 }
 
+/* The depth readbacks by cause (#3322), written to `buf`. Returns 0, `buf` empty, when there were none. */
+static int depth_readbacks_line(char *buf, size_t cap) {
+    static const char *const k_name[DEPTH_RB_CAUSES] = { "cpu-load", "cpu-store", "ge-read", "ge-write",
+                                                         "evict", "flush", "fallback" };
+    unsigned long total = 0;
+    buf[0] = '\0';
+    for (int c = 0; c < DEPTH_RB_CAUSES; c++) total += s_cnt_depth_rb[c];
+    if (!total) return 0;
+    int n = snprintf(buf, cap, "GEGPU depth readbacks: total=%lu bytes=%llu depth_draws=%lu", total,
+                     s_cnt_depth_rb_bytes, s_cnt_depth_draws);
+    for (int c = 0; c < DEPTH_RB_CAUSES && n > 0 && (size_t)n < cap; c++) {
+        n += snprintf(buf + n, cap - (size_t)n, " %s=%lu", k_name[c], s_cnt_depth_rb[c]);
+        if (c < DEPTH_RB_ACCESSES && s_cnt_depth_rb[c] && (size_t)n < cap)
+            n += snprintf(buf + n, cap - (size_t)n, "[to4=%lu to64=%lu to1024=%lu more=%lu]", s_cnt_depth_rb_size[c][0],
+                          s_cnt_depth_rb_size[c][1], s_cnt_depth_rb_size[c][2], s_cnt_depth_rb_size[c][3]);
+    }
+    return 1;
+}
+
 static void stats_emit(int final) {
     static unsigned long last_ms = 0;
     if (!s_stats) return;
@@ -3975,6 +4006,8 @@ static void stats_emit(int final) {
             (unsigned long long)s_cnt_shadow_avoided, (unsigned long long)s_cnt_shadow_required,
             s_cnt_movie_tex, s_cnt_movie_present_tex, s_cnt_movie_present_target, s_cnt_movie_present_ge,
             (unsigned long long)sr_movie_dropped(), final);
+    char depth[512];
+    if (depth_readbacks_line(depth, sizeof depth)) fprintf(stderr, "%s final=%d\n", depth, final);
 }
 
 static void stats_tick(void) { stats_emit(0); }
@@ -5045,6 +5078,15 @@ static int depth_from_cpu(DepthEnt *d) {
     return 1;
 }
 
+/* One depth readback of `copied` bytes, for `cause`; `access` is the access's size, for an access cause. */
+static void depth_readback_note(int cause, uint32_t access, uint32_t copied) {
+    s_cnt_depth_rb[cause]++;
+    s_cnt_depth_rb_bytes += copied;
+    if (cause < DEPTH_RB_ACCESSES)
+        s_cnt_depth_rb_size[cause][access <= 4u ? 0 : access <= 64u ? 1 : access <= 1024u ? 2 : 3]++;
+    if (sr_perf_enabled) sr_perf_vulkan_readback(copied);
+}
+
 static int depth_to_cpu(DepthEnt *d) {
     if (!d || d->cpu_dirty) return 1;
     if (!cmd_begin()) return 0;
@@ -5058,7 +5100,7 @@ static int depth_to_cpu(DepthEnt *d) {
         for (uint32_t x = 0; x < FB_W; x++)
             s_zbuf[y * d->zstride + x] =
                 depth_texel(s_xfer_map, (size_t)y * readback_row_step() * SCL_W + (size_t)x * (size_t)s_scale);
-    if (sr_perf_enabled) sr_perf_vulkan_readback((uint32_t)readback_bytes(DEPTH_BPP));
+    depth_readback_note(DEPTH_RB_FALLBACK, 0u, (uint32_t)readback_bytes(DEPTH_BPP));
     d->cpu_dirty = 1;
     d->guest_dirty = 0;
     ge_zbuf_note_external_write();
@@ -5072,7 +5114,8 @@ static int depth_span_overlaps(const DepthEnt *d, uint32_t addr, uint32_t bytes)
     return dirty0 < d->end && d->first < dirty1;
 }
 
-static int depth_readback_to_guest(DepthEnt *d) {
+/* `cause` is a DEPTH_RB_*, `access` the size of the access for one of the access causes. */
+static int depth_readback_for(DepthEnt *d, int cause, uint32_t access) {
     if (!d || !d->guest_dirty) return 1;
     if ((d->zba & 0x40u) != 0u) {
         fprintf(stderr,
@@ -5107,9 +5150,11 @@ static int depth_readback_to_guest(DepthEnt *d) {
     s_cnt_depth_commit++;
     ge_zbuf_invalidate_guest_span(depth_first, depth_end - depth_first);
     tex_invalidate_span(tex_canonical(depth_first), tex_canonical(depth_first) + (depth_end - depth_first));
-    if (sr_perf_enabled) sr_perf_vulkan_readback((uint32_t)readback_bytes(DEPTH_BPP));
+    depth_readback_note(cause, access, (uint32_t)readback_bytes(DEPTH_BPP));
     return 1;
 }
+
+static int depth_readback_to_guest(DepthEnt *d) { return depth_readback_for(d, DEPTH_RB_FLUSH, 0u); }
 
 #ifdef SR_GPU_COHERENCE_SELFTEST
 /* The coherence selftest's depth-init-fail and tex-make-fail cells: the next slot_drain reports a
@@ -5187,7 +5232,7 @@ static DepthEnt *depth_acquire(uint32_t zba, uint32_t zstride) {
         /* Depth a draw wrote since the surface was loaded is newer than guest VRAM (#1967):
          * commit it before the image goes, or a CPU read and the surface's next use (seeded
          * from VRAM) would see the older values. */
-        if (!depth_readback_to_guest(d)) return NULL;
+        if (!depth_readback_for(d, DEPTH_RB_EVICT, 0u)) return NULL;
         if (!depth_slot_free(d)) return NULL;
     }
     /* A slot an earlier attempt left its images in (their GPU work was not retired then). */
@@ -10806,6 +10851,12 @@ static int vram_read_meets_drawn(const Target *t, uint64_t off0, uint64_t off1) 
     return t->used && t->gpu_valid && t->clean_gen != t->render_gen && target_drawn_hit(t, off0, off1);
 }
 
+/* The cause of a depth readback for a VRAM access: the GE's own while a display list runs. */
+static int depth_access_cause(int store) {
+    if (sr_rt_phase == SR_RT_PHASE_GE) return store ? DEPTH_RB_GE_WRITE : DEPTH_RB_GE_READ;
+    return store ? DEPTH_RB_CPU_STORE : DEPTH_RB_CPU_LOAD;
+}
+
 static int vram_read_meets_depth(const DepthEnt *d, uint32_t addr, uint32_t bytes) {
     return d->used && d->guest_dirty && depth_span_overlaps(d, addr, bytes);
 }
@@ -10825,7 +10876,8 @@ static int hook_vram_read(uint32_t addr, uint32_t bytes) {
     }
     for (int i = 0; i < MAX_DEP; i++) {
         DepthEnt *d = &s_deps[i];
-        if (vram_read_meets_depth(d, addr, bytes) && !depth_readback_to_guest(d)) return 0;
+        if (vram_read_meets_depth(d, addr, bytes) &&
+            !depth_readback_for(d, depth_access_cause(0), bytes)) return 0;
     }
     return 1;
 }
@@ -10852,7 +10904,7 @@ static int hook_vram_write_prepare(uint32_t addr, uint32_t bytes) {
     for (int i = 0; i < MAX_DEP; i++) {
         DepthEnt *d = &s_deps[i];
         if (d->used && d->guest_dirty && depth_span_overlaps(d, addr, bytes) &&
-            !depth_readback_to_guest(d)) return 0;
+            !depth_readback_for(d, depth_access_cause(1), bytes)) return 0;
     }
     return 1;
 }

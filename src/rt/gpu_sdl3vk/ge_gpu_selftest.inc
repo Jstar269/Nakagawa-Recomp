@@ -10437,6 +10437,60 @@ static int coherence_run_depth_zbw_switch(void) {
     return ok;
 }
 
+/* Depth readbacks are counted by what made them necessary and by the size of the access (#3322): the
+ * run that has them then says whether to look for a CPU load, a CPU store or a display list's own
+ * access. One of each after a draw that writes depth, and the line a player's log carries. */
+static int coherence_run_depth_readback_causes(void) {
+    const char *name = "depth-readback-causes";
+    const uint32_t base = 0x04100000u, zb = 0x04000000u, at = zb + 0x40u + 10u * 1024u;
+    static const struct { int cause, store, ge; uint32_t bytes; int size; } k_step[] = {
+        { DEPTH_RB_CPU_LOAD, 0, 0, 4u, 0 },    { DEPTH_RB_CPU_STORE, 1, 0, 2u, 0 },
+        { DEPTH_RB_CPU_LOAD, 0, 0, 64u, 1 },   { DEPTH_RB_GE_READ, 0, 1, 1024u, 2 },
+        { DEPTH_RB_GE_WRITE, 1, 1, 2048u, 3 },
+    };
+    coherence_reset_depths();
+    g_sr_vram_read_pending = 0;
+    ge_set_gpu_hooks(&k_hooks);
+    memset(SR_HOST(base), 0, 512u * FB_H * 4u);
+    sr_gpu_vram_dirty(base, 512u * FB_H * 4u);
+    const int phase = sr_rt_phase;
+    int ok = 1;
+    for (size_t i = 0; ok && i < sizeof k_step / sizeof k_step[0]; i++) {
+        memset(s_ge, 0, sizeof(*s_ge));
+        s_ge->fbp = base;
+        s_ge->fbw = s_ge->zbw = 512u;
+        s_ge->fbfmt = 3u;
+        s_ge->zbp = zb;
+        s_ge->scis_x2 = (int)FB_W - 1;
+        s_ge->scis_y2 = (int)FB_H - 1;
+        s_ge->maxz = 65535u;
+        s_ge->ztest_enable = 1;
+        s_ge->ztest = 1u;                      /* ALWAYS */
+        GeVtx p0 = { 0.0f, 0.0f, (float)(0x1000u + i), 1.0f, 0.0f, 0.0f, 1.0f, 0x40, 0x50, 0x60, 0xff }, p1 = p0;
+        p1.x = 480.0f;
+        p1.y = 40.0f;
+        unsigned long before[DEPTH_RB_CAUSES], size = s_cnt_depth_rb_size[k_step[i].cause][k_step[i].size];
+        memcpy(before, s_cnt_depth_rb, sizeof before);
+        ok = hook_sprite(&p0, &p1, 0) && submit_pending();
+        sr_rt_phase = k_step[i].ge ? SR_RT_PHASE_GE : SR_RT_PHASE_AOT;
+        if (k_step[i].store) {
+            sr_guest_vram_write_prepare_bytes(at, k_step[i].bytes);
+            sr_guest_vram_write_commit_bytes(at, k_step[i].bytes);
+        } else sr_guest_vram_read_prepare_bytes(at, k_step[i].bytes);
+        sr_rt_phase = phase;
+        for (int c = 0; c < DEPTH_RB_CAUSES; c++)
+            ok = ok && s_cnt_depth_rb[c] == before[c] + (c == k_step[i].cause ? 1ul : 0ul);
+        ok = ok && s_cnt_depth_rb_size[k_step[i].cause][k_step[i].size] == size + 1ul;
+        if (!ok) fprintf(stderr, "gpu coherence selftest [%s]: step %zu was not counted as one readback of its "
+                         "cause and size\n", name, i);
+    }
+    char line[512];
+    ok = depth_readbacks_line(line, sizeof line) && strstr(line, " cpu-load=") && strstr(line, "[to4=") && ok;
+    if (ok) printf("gpu coherence selftest: PASS %-22s scale=%d\n", name, s_scale);
+    coherence_reset_depths();
+    return ok;
+}
+
 /* An eviction writeback that overlaps the new surface seeds it. Slot 0 holds zbp A at zbw 512, newer
  * than VRAM (0x1111 at (10,10)); three more surfaces fill the slots; then a draw with zbp A at zbw 256
  * evicts slot 0. The writeback puts 0x1111 in VRAM at the address that the 256-wide surface reads as
@@ -21483,6 +21537,7 @@ static int coherence_selftest_cases(void) {
         if (strcmp(only, "submit-batch") == 0) return coherence_run_submit_batch();   /* the snapbar mutants */
         if (strcmp(only, "depth-evict-newer") == 0) return coherence_run_depth_evict_newer();
         if (strcmp(only, "depth-zbp-switch") == 0) return coherence_run_depth_zbp_switch();
+        if (strcmp(only, "depth-readback-causes") == 0) return coherence_run_depth_readback_causes();
         if (strcmp(only, "vram-page-slots") == 0) return coherence_run_vram_page_slots();
         if (strcmp(only, "depth-zbw-switch") == 0) return coherence_run_depth_zbw_switch();
         if (strcmp(only, "depth-evict-overlap") == 0) return coherence_run_depth_evict_overlap();
@@ -21687,6 +21742,7 @@ static int coherence_selftest_cases(void) {
     if (!coherence_run_depth_evict_newer()) ok = 0;
     if (!coherence_run_depth_zbp_switch()) ok = 0;
     if (!coherence_run_depth_zbw_switch()) ok = 0;
+    if (!coherence_run_depth_readback_causes()) ok = 0;
     if (!coherence_run_depth_evict_overlap()) ok = 0;
     if (!coherence_run_depth_evict_holder()) ok = 0;
     if (!coherence_run_twin_gate()) ok = 0;
