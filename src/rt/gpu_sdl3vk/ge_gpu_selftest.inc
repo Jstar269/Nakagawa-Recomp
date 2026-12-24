@@ -17760,7 +17760,9 @@ static uint64_t gf_digest(const uint32_t *px)
 
 /* PSP-GE-FAMILY-001 (#2808): the window digest and the count of written pixels outside the window
  * each cell left on a PSP-3000 (system software 6.61, probe case ge-family,
- * docs/HARDWARE_ORACLE.md). Index k is gf_cells[k]. */
+ * docs/HARDWARE_ORACLE.md). Index k is gf_cells[k]. The digests are the cited boot 360's. The counts
+ * are not cited: they come from a launch in which the system menu left no pixel beside the window
+ * (al-dxt1 is 0 here and 199 on boot 360). */
 static const struct {
     const char *name;
     uint64_t psp;
@@ -18384,6 +18386,20 @@ static int gf_vk_draw(const struct gf_cell *c, const struct g2_cell *e, int gpu,
     return done;
 }
 
+/* Whether the whole buffer px is what cell k left on the PSP. The first set's record is a window's
+ * digest and the count of written pixels outside it, the other two sets' the whole buffer's digest. */
+static int gf_vk_is_psp(uint32_t k, const uint32_t px[GF_STRIDE * GF_ROWS]) {
+    if (k >= GF_CELL_COUNT + G2_CELL_COUNT) return g2_digest(px) == s_g3_psp[k - GF_CELL_COUNT - G2_CELL_COUNT].psp;
+    if (k >= GF_CELL_COUNT) return g2_digest(px) == s_g2_psp[k - GF_CELL_COUNT].psp;
+    uint32_t window[GF_N], outside = 0;
+    for (uint32_t i = 0; i < GF_STRIDE * GF_ROWS; i++) {
+        const uint32_t x = i % GF_STRIDE - GF_WX, y = i / GF_STRIDE - GF_WY;
+        if (x < GF_WW && y < GF_WH) window[y * GF_WW + x] = px[i];
+        else outside += px[i] != 0u;
+    }
+    return gf_digest(window) == s_gf_psp[k].psp && outside == s_gf_psp[k].outside;
+}
+
 static int coherence_run_psp_family(void) {
     enum { GF_VK_GE = sizeof(k_gf_vk_ge) / sizeof(k_gf_vk_ge[0]),
            GF_VK_NEAR = sizeof(k_gf_vk_near) / sizeof(k_gf_vk_near[0]) };
@@ -18401,7 +18417,7 @@ static int coherence_run_psp_family(void) {
         const uint32_t k2 = k - GF_CELL_COUNT;
         const struct g2_cell *e = c ? NULL : k2 < G2_CELL_COUNT ? &g2_cells[k2] : &g3_cells[k2 - G2_CELL_COUNT];
         const char *name = c ? c->name : e->name;
-        uint32_t window[2][GF_N], delta = 0, lit = 0;
+        uint32_t delta = 0, lit = 0;
         unsigned long long fell = 0, ref_fell = 0;
         int sync = 0, ref_sync = 0;
         const int done = gf_vk_draw(c, e, 0, ref, &ref_fell, &ref_sync) &&
@@ -18411,15 +18427,20 @@ static int coherence_run_psp_family(void) {
             if (d > delta) delta = d;
             lit += px[i] != 0u || ref[i] != 0u;
         }
-        for (uint32_t i = 0; i < GF_N; i++) {
-            const uint32_t at = (GF_WY + i / GF_WW) * GF_STRIDE + GF_WX + i % GF_WW;
-            window[0][i] = ref[at];
-            window[1][i] = px[at];
+        const int ref_ok = gf_vk_is_psp(k, ref);
+        const int matches = gf_vk_is_psp(k, px);
+        if (matches) {      /* one wrong pixel just below the window must not pass as the PSP's result */
+            uint32_t *beside = &px[(GF_WY + GF_WH) * GF_STRIDE + GF_WX];
+            const uint32_t drawn = *beside;
+            *beside = drawn != 0u ? 0u : 0xFFFFFFFFu;
+            const int missed = gf_vk_is_psp(k, px);
+            *beside = drawn;
+            if (missed) {
+                ok = 0;
+                fprintf(stderr, "gpu coherence selftest [psp-family/%s]: a wrong pixel outside the window is "
+                                "not noticed\n", name);
+            }
         }
-        const uint64_t want = c ? s_gf_psp[k].psp : k2 < G2_CELL_COUNT ? s_g2_psp[k2].psp
-                                                                      : s_g3_psp[k2 - G2_CELL_COUNT].psp;
-        const int ref_ok = (c ? gf_digest(window[0]) : g2_digest(ref)) == want;
-        const int matches = (c ? gf_digest(window[1]) : g2_digest(px)) == want;
         const int on_gpu = sync == GEGPU_SYNC_OK && fell == 0u;
         const int nothing = sync == GEGPU_SYNC_NO_TARGET && fell == 0u && lit == 0u;
         const int in_ge = gr_vk_named(k_gf_vk_ge, GF_VK_GE, name);

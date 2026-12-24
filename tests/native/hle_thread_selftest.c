@@ -45350,7 +45350,9 @@ static uint64_t gf_digest(const uint32_t *px)
 
 /* PSP-GE-FAMILY-001 (#2808): the window digest and the count of written pixels outside the window
  * each cell left on a PSP-3000 (system software 6.61, probe case ge-family,
- * docs/HARDWARE_ORACLE.md). Index k is gf_cells[k]. */
+ * docs/HARDWARE_ORACLE.md). Index k is gf_cells[k]. The digests are the cited boot 360's. The counts
+ * are not cited: they come from a launch in which the system menu left no pixel beside the window
+ * (al-dxt1 is 0 here and 199 on boot 360). */
 static const struct {
     const char *name;
     uint64_t psp;
@@ -45511,7 +45513,7 @@ static unsigned gf_run_cells(unsigned *names_ok, unsigned *synced, unsigned char
  * first seven are #5717. */
 static const char *const s_gf_known[] = {
     "rg-end",      /* the drawing region's end also bounds the pixels; ge.c uses the scissor alone */
-    "rg-start",    /* a region start that is not 0 moves or thins the drawing; its rule is unknown */
+    "rg-start",    /* ge.c ignores a region start that is not 0 (rule: PSP-GE-FAMILY-002) */
     "vf-thr-p8",   /* 8-bit positions in through mode draw nothing */
     "nf-near1", "nf-far1",  /* with clipping off the PSP tests the mapped depth, which a zero z scale
                                keeps in range, and draws; ge.c tests clip z and drops the triangle */
@@ -46083,6 +46085,61 @@ static void test_ge_family_edge_cells_match_psp(void) {
 
 static void test_ge_corner_grid_cells_match_psp(void) {
     g2_run_table(g3_cells, s_g3_psp, G3_CELL_COUNT, s_g3_known, sizeof(s_g3_known) / sizeof(s_g3_known[0]));
+}
+
+/* The REGION1 rule that docs/HARDWARE_ORACLE.md states for PSP-GE-FAMILY-002 (#5717) is the PSP's own: put
+ * on the picture that the software GE draws with REGION1 at 0, it gives the digest and the count the PSP
+ * left in every rs-* cell. The software GE itself ignores REGION1, so this checks the written rule. */
+static void test_ge_region_start_rule_matches_psp(void) {
+    CpuState cpu;
+    reset_fixture();
+    sr_hle_init();
+    const uint32_t list = 0x08900000u, vtx = 0x08904000u, tex = 0x08910000u, clut = 0x08918000u;
+    const uint32_t fb = 0x04000000u + GF_FB_OFFSET;
+    static uint32_t px[GF_STRIDE * GF_ROWS];
+    unsigned cells = 0, odd = 0, matches = 0;
+    gf_bytes(30u, (uint8_t *)SR_HOST(clut), GF_CLUT_BYTES);
+    gf_bytes(1u, (uint8_t *)SR_HOST(tex), GF_TEX_BYTES);
+    for (uint32_t k = 0; k < G2_CELL_COUNT; k++) {
+        if (g2_cells[k].kind != G2_REGION) continue;
+        struct g2_cell c = g2_cells[k];
+        const uint32_t start_x = c.w & 0x3ffu, start_y = (c.w >> 10) & 0x3ffu;
+        const uint32_t left = (start_x + 3u) & ~3u, mirror = (start_x & 1u) != 0u ? 3u : 0u;
+        c.w = 0x15000000u;
+        memset(SR_HOST(fb), 0, sizeof(px));
+        (void)g2_vertices(&c, (uint8_t *)SR_HOST(vtx));
+        (void)g2_list(&c, 0u, vtx, tex, clut, (uint32_t *)SR_HOST(list));
+        memset(&cpu, 0, sizeof(cpu));
+        cpu.r[4] = list;
+        const uint32_t qid = sr_syscall(&cpu, NID_SCE_GE_LIST_ENQUEUE);
+        memset(&cpu, 0, sizeof(cpu));
+        cpu.r[4] = qid;
+        expect(sr_syscall(&cpu, NID_SCE_GE_LIST_SYNC) == 0u, "a REGION1 cell's list completes");
+        memset(px, 0, sizeof(px));
+        uint32_t lit = 0;
+        for (uint32_t y = start_y; y < GF_ROWS; y++) {
+            for (uint32_t x = start_x; x < GF_STRIDE; x++) {
+                const uint32_t v = MEM_R32(fb + (y * GF_STRIDE + x) * 4u);
+                /* the rest of the start's own group of four goes to the right edge, 15 rows down */
+                const uint32_t to_x = ((x ^ mirror) - left) % GF_STRIDE;
+                const uint32_t to_y = y - start_y + (x < left ? 15u : 0u);
+                if (v == 0u || to_y >= GF_ROWS) continue;
+                px[to_y * GF_STRIDE + to_x] = v;
+                lit++;
+            }
+        }
+        cells++;
+        odd += mirror != 0u;
+        if (g2_digest(px) == s_g2_psp[k].psp && lit == s_g2_psp[k].lit) {
+            matches++;
+            continue;
+        }
+        fprintf(stderr, "GE-REGION1 %s: the rule gives 0x%016llx (%u pixels), the PSP 0x%016llx (%u)\n", c.name,
+                (unsigned long long)g2_digest(px), (unsigned)lit, (unsigned long long)s_g2_psp[k].psp,
+                (unsigned)s_g2_psp[k].lit);
+    }
+    expect(cells == 16u && odd == 5u, "the REGION1 cells are 16, 5 of them with an odd start x");
+    expect(matches == cells, "the REGION1 rule gives the PSP's buffer in every rs-* cell");
 }
 
 /* ==== GE weight cells (PSP-GE-WEIGHT-001, #343) ====
@@ -86363,6 +86420,7 @@ static int hle_selftest_main(int argc, char **argv) {
     test_ge_raster_cells_match_psp();
     test_ge_family_cells_match_psp();
     test_ge_family_edge_cells_match_psp();
+    test_ge_region_start_rule_matches_psp();
     test_ge_corner_grid_cells_match_psp();
     test_dxt_blocks_match_psp();
     test_ge_weight_cells_match_psp();

@@ -1817,8 +1817,12 @@ One console is one data point; see §11. Nothing here closes issue #70
     vertex format is read for them alone. A shade mode set in between has no effect. The primitive also goes on between
     through and transform mode, over two PRIMs of type 7 in a row, and in the next display list.
   - *The drawing region's start (REGION1, #5717).* The picture moves up by the start's y and left by its x rounded up to
-    a multiple of 4, and pixels before the start are not drawn. With an x that is no multiple of 4, the pixels of the
-    group of four it lies in land elsewhere (x 17, 18 and 19 were tried: one to three columns near the right edge, 15 rows further down).
+    a multiple of 4, and pixels before the start are not drawn. With an odd x, each aligned group of four columns is
+    also mirrored: a pixel moves from column c to `c ^ 3` before the shift. With an even x, 18 among them, it is not.
+    With an x that is no multiple of 4, the drawn pixels of the group of four that x lies in land at the right edge of
+    the 64 pixel wide buffer instead, 15 rows further down than the others: one to three columns (x 17, 18 and 19 were
+    tried there; the sprite of `rs-spr-1-0` has no pixel in that group). The native selftest applies this rule to the
+    picture drawn with a start of 0 and gets the PSP's buffer in all 16 `rs-*` cells.
   - *A flat triangle that the near plane cuts (#5717), with clipping on.* Let P be the last visible corner before the
     outline leaves, L the point where it leaves and E the one where it comes back. The triangle P, L, E has the colour
     interpolated at L, the rest the one at E, and the two meet along P-E. Half way between `ff` and `00` the colour is
