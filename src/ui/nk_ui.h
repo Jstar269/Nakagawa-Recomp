@@ -422,6 +422,12 @@ void nk_ui_drop_input(NkUi *ui);
    so the rest of a click that began on the old screen activates nothing on the
    new one, even a control with the same id in the same place. */
 void nk_ui_cancel_press(NkUi *ui);
+/* Another page takes the last one's place: every scroll container starts at its
+   top, and the page's first focus scrolls nothing, so the page shows from its first line
+   (#4817). The player's own move or press ends that; until then what lies below shows by the
+   container's scroll bar. Called between frames, or in the new page's first frame before it
+   is drawn. */
+void nk_ui_open_page(NkUi *ui);
 void nk_ui_begin(NkUi *ui, double now_s);
 
 /* Containers use device-independent layout units and are translated by Clay.
@@ -657,8 +663,12 @@ bool nk_ui_floating_over(const NkUi *ui, NkUiRect rect);
    (a move, or a layout that moved the focused control). Read after nk_ui_end. */
 bool nk_ui_scroll_settled(const NkUi *ui);
 /* Focuses control id. Id 0 drops the focus, and what the active scope
-   remembers, so the frame ends on the scope's default control. */
+   remembers, so the frame ends on the scope's default control. The control is
+   brought into view, except on a page that is opening (nk_ui_open_page). */
 void nk_ui_focus(NkUi *ui, NkUiId id);
+/* nk_ui_focus for a page the player comes back to: the control they left it by, or the one
+   they made there, is brought into view even while the page opens. */
+void nk_ui_focus_return(NkUi *ui, NkUiId id);
 size_t nk_ui_dump(const NkUi *ui, char *out, size_t cap);
 
 #ifdef __cplusplus

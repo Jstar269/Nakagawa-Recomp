@@ -328,9 +328,9 @@ PlayerUiAction player_ui_screen_nickname(NkUi *ui, const PlayerUiNicknameModel *
     }
     theme = nk_ui_theme(ui);
     typed = keyboard->text;
-    inner = scr_flow_begin(ui, model->logical_width > 80.0f ? model->logical_width : 1280.0f,
-                           model->logical_height > 80.0f ? model->logical_height : 800.0f,
-                           640.0f);
+    inner = scr_flow_begin_footed(ui, model->logical_width > 80.0f ? model->logical_width : 1280.0f,
+                                  model->logical_height > 80.0f ? model->logical_height : 800.0f,
+                                  640.0f);
     if (inner <= 0.0f) return result;
     scr_flow_eyebrow(ui, FLOW_MARK_DIAMOND,
                      model->ra_username_mode || model->ra_password_mode ? NK_UI_STR(FORM_RETROACHIEVEMENTS)
@@ -347,6 +347,29 @@ PlayerUiAction player_ui_screen_nickname(NkUi *ui, const PlayerUiNicknameModel *
                         : model->first_launch ? NK_UI_STR(FORM_CHOOSE_A_NICKNAME)
                             : NK_UI_STR(FORM_CHANGE_YOUR_NICKNAME),
                     NK_UI_TYPE_TITLE, theme->paper);
+    /* Why Done was refused comes before the help, so larger text cannot push it out of view. */
+    if (model->refused) {
+        char server_note[320];
+        /* A refused server says why first, by name; the server in use stays. */
+        if (model->local_play_mode) {
+            (void)snprintf(server_note, sizeof(server_note),
+                           NK_UI_STR(FORM_HOST_ADDRESS_REFUSED_FORMAT),
+                           model->refused_reason ? model->refused_reason
+                                                 : NK_UI_STR(FORM_IT_IS_NOT_A_SERVER_ADDRESS));
+        } else {
+            (void)snprintf(server_note, sizeof(server_note),
+                           NK_UI_STR(FORM_SERVER_ADDRESS_REFUSED_FORMAT),
+                           model->refused_reason ? model->refused_reason
+                                                 : NK_UI_STR(FORM_IT_IS_NOT_A_SERVER_ADDRESS));
+        }
+        nk_ui_text_role(ui, FLOW_ID_NICKNAME_NOTE,
+                        model->port_mode
+                            ? NK_UI_STR(FORM_PORT_OFFSET_REFUSED)
+                        : model->server_mode
+                            ? nk_ui_frame_text(ui, server_note)
+                            : NK_UI_STR(FORM_NICKNAME_REFUSED),
+                        NK_UI_TYPE_BODY_S, theme->warning);
+    }
     nk_ui_text_role(ui, FLOW_ID_LEAD,
                     model->ra_username_mode
                         ? NK_UI_STR(FORM_USERNAME_HELP)
@@ -362,6 +385,8 @@ PlayerUiAction player_ui_screen_nickname(NkUi *ui, const PlayerUiNicknameModel *
                         ? NK_UI_STR(FORM_NICKNAME_FIRST_LAUNCH_HELP)
                         : NK_UI_STR(FORM_NICKNAME_EDIT_HELP),
                     NK_UI_TYPE_BODY_S, theme->muted);
+    /* What is typed and the keys stay together in view; the help above them scrolls. */
+    const bool foot = scr_flow_foot(ui);
     {
         NkUiLayout field = layout_make(NK_UI_LAYOUT_ROW, sizing_grow(),
                                        sizing_fixed(NK_UI_CONTROL_HEIGHT), 0.0f);
@@ -414,28 +439,7 @@ PlayerUiAction player_ui_screen_nickname(NkUi *ui, const PlayerUiNicknameModel *
         nk_ui_text_role(ui, FLOW_ID_NICKNAME_COUNT, count, NK_UI_TYPE_CAPTION,
                         full ? theme->warning : theme->muted);
     }
-    if (model->refused) {
-        char server_note[320];
-        /* A refused server says why first, by name; the server in use stays. */
-        if (model->local_play_mode) {
-            (void)snprintf(server_note, sizeof(server_note),
-                           NK_UI_STR(FORM_HOST_ADDRESS_REFUSED_FORMAT),
-                           model->refused_reason ? model->refused_reason
-                                                 : NK_UI_STR(FORM_IT_IS_NOT_A_SERVER_ADDRESS));
-        } else {
-            (void)snprintf(server_note, sizeof(server_note),
-                           NK_UI_STR(FORM_SERVER_ADDRESS_REFUSED_FORMAT),
-                           model->refused_reason ? model->refused_reason
-                                                 : NK_UI_STR(FORM_IT_IS_NOT_A_SERVER_ADDRESS));
-        }
-        nk_ui_text_role(ui, FLOW_ID_NICKNAME_NOTE,
-                        model->port_mode
-                            ? NK_UI_STR(FORM_PORT_OFFSET_REFUSED)
-                        : model->server_mode
-                            ? nk_ui_frame_text(ui, server_note)
-                            : NK_UI_STR(FORM_NICKNAME_REFUSED),
-                        NK_UI_TYPE_BODY_S, theme->warning);
-    } else if (model->paste != UI_KEYBOARD_PASTE_WHOLE) {
+    if (!model->refused && model->paste != UI_KEYBOARD_PASTE_WHOLE) {
         /* A paste that was cut or refused says so (#4542), never what was pasted. */
         nk_ui_text_role(ui, FLOW_ID_NICKNAME_NOTE,
                         model->paste == UI_KEYBOARD_PASTE_PART
@@ -471,6 +475,7 @@ PlayerUiAction player_ui_screen_nickname(NkUi *ui, const PlayerUiNicknameModel *
     default:
         break;
     }
+    if (foot) nk_ui_end_container(ui);
     scr_flow_end(ui, "", model->first_launch ? prompts_first : prompts_settings,
                  sizeof(prompts_first) / sizeof(prompts_first[0]));
     return result;

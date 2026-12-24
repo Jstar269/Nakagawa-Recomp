@@ -88,6 +88,8 @@ static inline uint32_t note_rgba(const NkUiTheme *theme, PlayerUiNoteKind kind) 
 #define FLOW_ID_TITLE FLOW_ID(0x000023u)
 #define FLOW_ID_LEAD FLOW_ID(0x000024u)
 #define FLOW_ID_BUILD_CONTENT FLOW_ID(0x000025u)
+#define FLOW_ID_FRAME FLOW_ID(0x000026u)  /* the card around FLOW_ID_CARD and its foot */
+#define FLOW_ID_FOOT FLOW_ID(0x000027u)
 #define FLOW_ID_STAGES FLOW_ID(0x000030u)
 #define FLOW_ID_STAGES_SPAN 0x10u
 #define FLOW_ID_STAGE_LABELS FLOW_ID(0x000130u)
@@ -191,6 +193,10 @@ typedef struct {
 /* Frame and box helpers (scr_flow.c). */
 PlayerUiAction scr_cancel_job(NkUi *ui, float width, float height, bool download);
 float scr_flow_begin(NkUi *ui, float width, float height, float card_width);
+float scr_flow_begin_footed(NkUi *ui, float width, float height, float card_width);
+bool scr_flow_foot(NkUi *ui);
+float scr_flow_room(float height);
+float scr_flow_text_max(NkUi *ui, NkUiId text, float height, NkUiTypeRole role);
 void scr_flow_end(NkUi *ui, const char *hint, const NkUiPromptItem *prompts, size_t count);
 void scr_flow_eyebrow(NkUi *ui, const char *marker, const char *text, uint32_t rgba);
 NkUiStyle scr_flow_box_style(const NkUiTheme *theme, uint32_t fill);

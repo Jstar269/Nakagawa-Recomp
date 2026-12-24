@@ -649,6 +649,17 @@ void nk_ui_cancel_press(NkUi *ui) {
     if (ui != NULL) ui->pointer_press_id = 0u;
 }
 
+void nk_ui_open_page(NkUi *ui) {
+    size_t i;
+    if (ui == NULL) return;
+    /* Pages share container ids (every card page is one card), so the old page's scroll would
+       carry over. A page that keeps a scroll of its own asks for it when it is drawn. */
+    for (i = 0u; i < ui->laid_count; ++i) {
+        nk_ui_clay_scroll_to(ui->clay, ui->laid_ids[i], 0.0f);
+    }
+    nk_ui_focus_open_page(ui->focus_graph);
+}
+
 void nk_ui_drop_input(NkUi *ui) {
     if (ui == NULL) return;
     ui->event_count = 0u;
@@ -2671,6 +2682,13 @@ void nk_ui_focus(NkUi *ui, NkUiId id) {
             ui->focus_pending = false;
             ui->focus_request = 0u;
         }
+    }
+}
+
+void nk_ui_focus_return(NkUi *ui, NkUiId id) {
+    if (ui != NULL) {
+        nk_ui_focus_page_returns(ui->focus_graph);
+        nk_ui_focus(ui, id);
     }
 }
 

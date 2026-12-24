@@ -105,7 +105,7 @@ PlayerUiAction player_ui_screen_disc(NkUi *ui, const PlayerUiDiscModel *model) {
     theme = nk_ui_theme(ui);
     guided = model->kind == PLAYER_UI_DISC_BLOCKED && scr_input_guide_present(&model->input_guide);
     height = model->logical_height > 80.0f ? model->logical_height : 800.0f;
-    inner = scr_flow_begin(ui, model->logical_width > 80.0f ? model->logical_width : 1280.0f,
+    inner = scr_flow_begin_footed(ui, model->logical_width > 80.0f ? model->logical_width : 1280.0f,
                        height, 820.0f);
     if (inner <= 0.0f) return result;
     tone = theme->ready;
@@ -227,7 +227,7 @@ PlayerUiAction player_ui_screen_disc(NkUi *ui, const PlayerUiDiscModel *model) {
             disc_text(ui, 7u, NK_UI_STR(DISC_DELETE_ORIGINAL), NK_UI_TYPE_CAPTION, theme->muted);
         }
     }
-    {
+    if (scr_flow_foot(ui)) {
         NkUiLayout row = layout_make(NK_UI_LAYOUT_ROW, sizing_fit(), sizing_fit(), NK_UI_SPACE_3);
         row.padding_top = NK_UI_SPACE_1;
         if (nk_ui_begin_container(ui, DISC_ID_TEXT + 0x40u, &row, NULL)) {
@@ -282,6 +282,7 @@ PlayerUiAction player_ui_screen_disc(NkUi *ui, const PlayerUiDiscModel *model) {
             }
             nk_ui_end_container(ui);
         }
+        nk_ui_end_container(ui); /* the foot */
     }
     scr_flow_end(ui, note, prompts, 3u);
     return result;

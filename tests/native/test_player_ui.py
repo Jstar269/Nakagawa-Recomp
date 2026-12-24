@@ -9152,6 +9152,24 @@ class NativePlayerUiTests(unittest.TestCase):
         )
         self.assertEqual([view for view, _ in self.screens(mouse)], ["settings", "controller"])
 
+    def test_next_ui_settings_returns_to_the_button_it_was_left_by(self) -> None:
+        """#4817: a page opens at its top, but one the player comes back to shows the control
+        they left it by. At 960 x 540 with 150% text Settings' button row is far below the
+        edge: back from Online and developer, its button is on the window again."""
+        focus = self.SETTINGS_FOCUS
+        run = self.next_ui_run(
+            "settings", ("WAIT_MS=100",) + self.TO_SETTINGS_BUTTONS +
+            ("WAIT_MS=100", "KEY_RETURN", "WAIT_MS=200", "KEY_ESCAPE", "WAIT_MS=300"),
+            width=960, height=540, settings={"text_size": 150})
+        self.assertEqual([view for view, _ in self.screens(run)],
+                         ["settings", "online_settings", "settings"])
+        self.assertEqual(self.focus_trail(run)[-1], focus["online"])
+        frames = run["frames"]
+        assert isinstance(frames, list)
+        _, y, _, h = (int(part) for part in str(frames[-1]["next_focus_rect"]).split(","))
+        # In layout px, 720 to the window, of which the prompt bar takes the last 56.
+        self.assertTrue(h > 0 and y >= 0 and y + h <= 720 - 56, frames[-1]["next_focus_rect"])
+
     def settings_controls_pointer(self) -> str:
         """The mouse move to the middle of Settings > Controls where the page draws it, read
         from the drawn focus rectangle rather than a fixed point, so the click follows the

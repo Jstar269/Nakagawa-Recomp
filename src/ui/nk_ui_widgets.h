@@ -273,6 +273,12 @@ bool nk_ui_dialog_begin(NkUi *ui, NkUiId id, float width);
 /* The same card at most max_height px tall (0: no limit); content past that
    scrolls inside it, and a control that takes focus there scrolls into view. */
 bool nk_ui_dialog_begin_scroll(NkUi *ui, NkUiId id, float width, float max_height);
+/* A card whose foot stays in view (#4817): `body` holds what scrolls when the card is taller
+   than max_height, and what follows nk_ui_dialog_foot, the card's buttons, keeps its whole
+   height under it. The two look like one card (nk_ui_dialog_begin_scroll's) and need no last
+   layout, so the first frame is right. Call nk_ui_dialog_foot once and end two containers. */
+bool nk_ui_dialog_begin_footed(NkUi *ui, NkUiId id, NkUiId body, float width, float max_height);
+bool nk_ui_dialog_foot(NkUi *ui, NkUiId id);
 /* A 6 px progress track `width` px wide: fraction 0..1 fills it in accent; a
    negative fraction is indeterminate, a sweeping segment driven by phase_s
    (pass 0 under reduced motion to hold it still). */

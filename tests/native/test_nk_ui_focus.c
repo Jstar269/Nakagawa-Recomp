@@ -1157,6 +1157,70 @@ static int test_press_at_the_foot_moves_nothing(void) {
     return 1;
 }
 
+/* #4817: a page that opens stays at its top wherever its first focus is, until the player
+   moves; one they return to shows the control they left it by. */
+static int test_a_page_opens_at_its_top(void) {
+    NkUiFocusGraph *g = nk_ui_focus_graph_create();
+    NkUiFocusScrollRequest r;
+    CHECK(g != NULL, "create graph");
+    list_frame(g, 0.0f);
+    nk_ui_focus_open_page(g);
+    CHECK(nk_ui_focus_set(g, 4u), "the page gives its first focus to row 4, below the edge");
+    for (int frame = 0; frame < 5; ++frame) {
+        CHECK(!nk_ui_focus_take_scroll(g, &r), "the page stays at its top");
+        list_frame(g, 0.0f);
+    }
+    CHECK(nk_ui_focus_current(g) == 4u, "row 4 has the focus");
+    CHECK(nk_ui_focus_move(g, NK_UI_DIR_UP) == 3u && nk_ui_focus_take_scroll(g, &r) &&
+              r.scroll_y > 0.0f, "the player's move scrolls to where it lands");
+    list_frame(g, 0.0f);
+    while (nk_ui_focus_take_scroll(g, &r)) {
+    }
+    nk_ui_focus_open_page(g);
+    CHECK(nk_ui_focus_set(g, 4u) && !nk_ui_focus_take_scroll(g, &r), "another page opens");
+    CHECK(nk_ui_focus_move(g, NK_UI_DIR_UP) == 3u && nk_ui_focus_take_scroll(g, &r),
+          "a move in the page's first frames scrolls too");
+    nk_ui_focus_open_page(g);
+    nk_ui_focus_page_returns(g);
+    CHECK(nk_ui_focus_set(g, 4u) && nk_ui_focus_take_scroll(g, &r) && r.scroll_y > 0.0f,
+          "a page the player returns to shows the control they left it by");
+    nk_ui_focus_graph_destroy(g);
+    return 1;
+}
+
+/* Rows (1 to 4, 40 px each, 10 px apart) in a card's scrolling body (100), 100 px tall, over
+   the card's own button (9) right under it: row 3 is cut at the body's edge and lies further
+   down the window than the button. */
+static void footed_frame(NkUiFocusGraph *g, float scroll_y) {
+    NkUiFocusScroller body = {100u, {0.0f, 0.0f, 400.0f, 100.0f}, 0.0f, scroll_y, 400.0f, 200.0f, 0u};
+    nk_ui_focus_begin_frame(g);
+    (void)nk_ui_focus_register_scroller(g, &body);
+    for (NkUiId id = 1u; id <= 4u; ++id) {
+        reg(g, id, 0.0f, 50.0f * (float)(id - 1u) - scroll_y, 200.0f, 40.0f,
+            id == 1u ? NK_UI_FOCUS_DEFAULT : 0u, NK_UI_SCOPE_ROOT, 100u);
+    }
+    reg(g, 9u, 0.0f, 96.0f, 200.0f, 40.0f, 0u, NK_UI_SCOPE_ROOT, 0u);
+    nk_ui_focus_end_frame(g);
+}
+
+static int test_down_takes_the_rows_before_the_foot(void) {
+    NkUiFocusGraph *g = nk_ui_focus_graph_create();
+    NkUiFocusScrollRequest r;
+    float scroll = 0.0f;
+    CHECK(g != NULL, "create graph");
+    footed_frame(g, scroll);
+    for (NkUiId want = 2u; want <= 4u; ++want) {
+        CHECK(nk_ui_focus_move(g, NK_UI_DIR_DOWN) == want, "Down takes each row in turn");
+        while (nk_ui_focus_take_scroll(g, &r)) scroll = r.scroll_y;
+        footed_frame(g, scroll);
+    }
+    CHECK(nk_ui_focus_move(g, NK_UI_DIR_DOWN) == 9u, "then the button under the card's body");
+    footed_frame(g, scroll);
+    CHECK(nk_ui_focus_move(g, NK_UI_DIR_UP) == 4u, "and Up comes back to the last row");
+    nk_ui_focus_graph_destroy(g);
+    return 1;
+}
+
 static int test_scroll_into_view(void) {
     NkUiFocusGraph *g = nk_ui_focus_graph_create();
     NkUiFocusScrollRequest r;
@@ -3004,7 +3068,8 @@ int main(int argc, char **argv) {
         !test_pointer_only_and_named_neighbours() || !test_named_beside() ||
         !test_ragged_row() || !test_scroll_into_view() || !test_scroll_into_view_shows_the_ring() ||
         !test_focus_shows_its_context() || !test_press_leaves_the_context() ||
-        !test_press_at_the_foot_moves_nothing() ||
+        !test_press_at_the_foot_moves_nothing() || !test_a_page_opens_at_its_top() ||
+        !test_down_takes_the_rows_before_the_foot() ||
         !test_place_follows_the_layout() || !test_place_follows_a_moved_focus() ||
         !test_nested_scrollers() || !test_scroller_showing_no_control() ||
         !test_move_to_the_first_control_shows_the_top() ||

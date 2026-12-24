@@ -3656,6 +3656,13 @@ static bool flow_row_sentence_is_beside_button(FlowCase which, NkUiId button_id,
     return beside;
 }
 
+/* The dialog card of the page drawn last: the frame around a card with a foot, else the card,
+   which is then what scrolls. */
+static NkUiId flow_card_id(const NkUi *ui) {
+    NkUiRect frame;
+    return nk_ui_element_rect(ui, FLOW_ID_FRAME, &frame) ? FLOW_ID_FRAME : FLOW_ID_CARD;
+}
+
 static bool flow_case_has_scroll(FlowCase which, int width, int height) {
     NkUi *ui = NULL;
     NkUiScrollState state;
@@ -3665,6 +3672,8 @@ static bool flow_case_has_scroll(FlowCase which, int width, int height) {
     if (ui != NULL) nk_ui_destroy(ui);
     return scrolls;
 }
+
+static bool draw_list_rect_for_id(const NkUiDrawList *draw, NkUiId id, int out[4]);
 
 /* #5337: in a window too short for the page, a controller goes down to where the page is
    scrolled and back up until Up moves no more: the page's own start (its title, its heading)
@@ -3717,6 +3726,121 @@ static void test_up_shows_the_top_of_the_page(void) {
         g_flow_width = 1280.0f;
         g_flow_height = 800.0f;
         if (ui != NULL) nk_ui_destroy(ui);
+    }
+    g_flow_text_size_pct = saved_text_size_pct;
+}
+
+/* The window and text sizes the opening pages are checked at. */
+static const struct { int w, h, pct; } k_opening_sizes[] = {
+    {1280, 720, 100}, {1280, 720, 125}, {1280, 720, 150},
+    {960, 540, 100}, {960, 540, 125}, {960, 540, 150}
+};
+
+/* The part of the page `draw` shows that scrolls as a whole: a card page's card, or a page's
+   body. The page before keeps its scroll state for a frame, so what was drawn decides. */
+static NkUiId page_scroller(const NkUi *ui, const NkUiDrawList *draw, NkUiScrollState *state) {
+    static const NkUiId ids[] = {
+        FLOW_ID_CARD, NK_UI_ID(NK_UI_ID_SCREEN_LIBRARY, 0x000020u),
+        NK_UI_ID(NK_UI_ID_SCREEN_TITLE, 0x000020u), NK_UI_ID(NK_UI_ID_SCREEN_ABOUT, 0x000020u),
+        NK_UI_ID(NK_UI_ID_SCREEN_SETTINGS, 0x000020u)
+    };
+    for (size_t i = 0u; i < sizeof(ids) / sizeof(ids[0]); ++i) {
+        for (uint32_t c = 0u; draw != NULL && c < draw->ncmd; ++c) {
+            if (draw->cmd[c].kind == NK_UI_DRAW_SCISSOR_START && draw->cmd[c].element_id == ids[i] &&
+                nk_ui_scroll_state(ui, ids[i], state)) {
+                return ids[i];
+            }
+        }
+    }
+    return 0u;
+}
+
+/* Whether the first line `id` draws is on the window whole; true when the page has no such text. */
+static bool first_line_whole(const NkUiDrawList *draw, NkUiId id) {
+    for (uint32_t i = 0u; draw != NULL && i < draw->ncmd; ++i) {
+        const NkUiDrawCmd *cmd = &draw->cmd[i];
+        if (cmd->kind != NK_UI_DRAW_TEXT || cmd->element_id != id) continue;
+        return cmd->clip[1] == cmd->bounds[1] && cmd->clip[3] == cmd->bounds[3];
+    }
+    return true;
+}
+
+/* #4817: every page opens at its top, whichever of its controls gets the first focus and
+   however far the page before it was scrolled (card pages share one card), on each of its
+   first frames. A page that goes on below the edge draws its scroll bar, and the buttons in a
+   card's foot are in view at rest. */
+static void test_every_page_opens_at_its_top(void) {
+    const int saved_text_size_pct = g_flow_text_size_pct;
+    for (size_t z = 0u; z < sizeof(k_opening_sizes) / sizeof(k_opening_sizes[0]); ++z) {
+        const int w = k_opening_sizes[z].w, h = k_opening_sizes[z].h;
+        const NkUiViewport viewport = launcher_viewport(w, h, 1.0f);
+        const NkUiScale scale = nk_ui_scale_for_viewport(&viewport);
+        g_flow_text_size_pct = k_opening_sizes[z].pct;
+        for (int which = FLOW_BUILD; which < FLOW_COUNT; ++which) {
+            const NkUiDrawList *draw;
+            NkUiScrollState page = {0.0f, 0.0f, 0.0f};
+            NkUiEvent last = {0};
+            NkUiId scroller = 0u, focus = 0u;
+            NkUi *ui = NULL;
+            const char *wrong = NULL;
+            int box[4];
+            /* The last control Tab reaches: the furthest one a page can open on. */
+            (void)flow_case_layout((FlowCase)which, w, h, &ui);
+            CHECK(ui != NULL, "lay the page out");
+            if (ui == NULL) continue;
+            g_flow_width = scale.logical_w;
+            g_flow_height = scale.logical_h;
+            last.type = NK_UI_EV_CYCLE;
+            last.dir = NK_UI_DIR_LEFT;
+            last.down = true;
+            nk_ui_push_event(ui, &last);
+            nk_ui_begin(ui, 0.0);
+            (void)draw_flow_case(ui, (FlowCase)which);
+            (void)end_frame(ui);
+            focus = nk_ui_focused(ui);
+            for (int from = 0; from < 2 && wrong == NULL; ++from) {
+                nk_ui_scroll_to(ui, FLOW_ID_CARD, 1.0e6f);
+                nk_ui_begin(ui, 0.0);
+                (void)draw_flow_case(ui, FLOW_SETTINGS_FONTS);
+                (void)end_frame(ui);
+                nk_ui_scroll_to(ui, FLOW_ID_CARD, 1.0e6f);
+                nk_ui_open_page(ui);
+                for (int frame = 0; frame < 5 && wrong == NULL; ++frame) {
+                    nk_ui_begin(ui, 0.0);
+                    if (frame == 0) nk_ui_focus(ui, from == 0 ? 0u : focus);
+                    (void)draw_flow_case(ui, (FlowCase)which);
+                    draw = end_frame(ui);
+                    scroller = page_scroller(ui, draw, &page);
+                    if (scroller != 0u && page.offset > 0.5f) wrong = "is scrolled";
+                    /* A running build's card follows its newest line of output instead
+                       (test_build_log_follows_newest_line). */
+                    else if (which != FLOW_BUILD && which != FLOW_BUILD_PARTS &&
+                             !first_line_whole(draw, FLOW_ID_TITLE)) wrong = "cuts its title";
+                    else if (scroller != 0u && page.max_offset > 0.5f &&
+                             !draw_list_rect_for_id(draw, nk_ui_child_id(scroller,
+                                                    NK_UI_SCROLLBAR_THUMB_PART), box)) {
+                        wrong = "goes on below the edge with no scroll bar";
+                    } else {
+                        NkUiRect foot, bar;
+                        if (nk_ui_element_rect(ui, FLOW_ID_FOOT, &foot) &&
+                            nk_ui_element_rect(ui, FLOW_ID_PROMPTS, &bar) &&
+                            foot.y + foot.h > bar.y + 0.5f) {
+                            wrong = "has its buttons past the edge";
+                        }
+                    }
+                    if (wrong != NULL) {
+                        fprintf(stderr, "  page %d at %d x %d, %d%% text, frame %d, focus %08X %s "
+                                "(%.1f of %.1f)\n", which, w, h, k_opening_sizes[z].pct, frame + 1,
+                                (unsigned)nk_ui_focused(ui), wrong, (double)page.offset,
+                                (double)page.max_offset);
+                    }
+                }
+                CHECK(wrong == NULL, "a page opens at its top, with a sign of what lies below");
+            }
+            g_flow_width = 1280.0f;
+            g_flow_height = 800.0f;
+            nk_ui_destroy(ui);
+        }
     }
     g_flow_text_size_pct = saved_text_size_pct;
 }
@@ -10828,7 +10952,7 @@ static bool online_play_console_button_stays_in_view(void) {
             draw = flow_case_redraw(ui, FLOW_SETTINGS_ONLINE_PLAY, 960, 540);
         }
         ok = draw_shows(draw, "New console ID made.") &&
-             nk_ui_element_rect(ui, FLOW_ID_CARD, &card) &&
+             nk_ui_element_rect(ui, flow_card_id(ui), &card) &&
              nk_ui_element_rect(ui, PLAYER_UI_ID_SETTINGS_CONSOLE_ID, &button) &&
              button.y >= card.y - 0.5f && button.y + button.h <= card.y + card.h + 0.5f;
         if (!ok) {
@@ -14269,7 +14393,9 @@ static const SwitchPagePlace k_switch_page_places[] = {
    switch (#4085), a row above them; 0x455C and 0x4565 sit lower again than on origin/main: the
    news switch (#4897) is a new row above them. Enhanced tab 0's rows 0x4544, 0x454C, 0x454F,
    0x4680-0x4682 and 0x4686-0x4688 sit one row lower too: the Picture shape row (#4966), shown
-   while Widescreen Fill is on, is a new row above them. Every other place is origin/main's. */
+   while Widescreen Fill is on, is a new row above them. At 150% Updates' version and release
+   lines, which main ran past the card's edge, wrap onto more lines above its row (#4817).
+   Every other place is origin/main's. */
     {FLOW_CONTROLLER_AIM_ON, -1, 1280, 720, 100, 0x00462Fu, 324, 277, 436, 321},
     {FLOW_CONTROLLER_AIM_ON, -1, 1280, 720, 100, 0x004634u, 324, 427, 436, 471},
     {FLOW_CONTROLLER_AIM_ON, -1, 1280, 720, 100, 0x004635u, 324, 477, 436, 521},
@@ -14390,7 +14516,7 @@ static const SwitchPagePlace k_switch_page_places[] = {
     {FLOW_SETTINGS_ONLINE, -1, 960, 540, 150, 0x60000021u, 195, 60, 765, 486},
     {FLOW_SETTINGS_ONLINE_PLAY, -1, 960, 540, 150, 0x00456Du, 228, 241, 430, 274},
     {FLOW_SETTINGS_ONLINE_PLAY, -1, 960, 540, 150, 0x60000021u, 195, 60, 765, 486},
-    {FLOW_SETTINGS_UPDATES, -1, 960, 540, 150, 0x004522u, 228, 347, 440, 380},
+    {FLOW_SETTINGS_UPDATES, -1, 960, 540, 150, 0x004522u, 228, 413, 440, 446},
     {FLOW_SETTINGS_UPDATES, -1, 960, 540, 150, 0x60000021u, 195, 60, 765, 486},
     {FLOW_SETTINGS_BUILD_CACHE, -1, 960, 540, 150, 0x00451Bu, 153, 241, 403, 274},
     {FLOW_SETTINGS_BUILD_CACHE, -1, 960, 540, 150, 0x60000021u, 120, 60, 840, 486},
@@ -14443,8 +14569,8 @@ static const SwitchPagePlace k_switch_page_places[] = {
     {FLOW_SETTINGS_ONLINE, -1, 640, 480, 150, 0x60000021u, 130, 40, 510, 444},
     {FLOW_SETTINGS_ONLINE_PLAY, -1, 640, 480, 150, 0x00456Du, 152, 177, 289, 199},
     {FLOW_SETTINGS_ONLINE_PLAY, -1, 640, 480, 150, 0x60000021u, 130, 40, 510, 444},
-    {FLOW_SETTINGS_UPDATES, -1, 640, 480, 150, 0x004522u, 152, 282, 296, 304},
-    {FLOW_SETTINGS_UPDATES, -1, 640, 480, 150, 0x60000021u, 130, 91, 510, 393},
+    {FLOW_SETTINGS_UPDATES, -1, 640, 480, 150, 0x004522u, 152, 304, 296, 326},
+    {FLOW_SETTINGS_UPDATES, -1, 640, 480, 150, 0x60000021u, 130, 69, 510, 415},
     {FLOW_SETTINGS_BUILD_CACHE, -1, 640, 480, 150, 0x00451Bu, 102, 167, 272, 189},
     {FLOW_SETTINGS_BUILD_CACHE, -1, 640, 480, 150, 0x60000021u, 80, 46, 560, 438},
     {FLOW_PAGE_CHEATS, -1, 640, 480, 150, 0x004461u, 154, 193, 238, 215},
@@ -14526,7 +14652,8 @@ static void test_switch_pages_keep_main_rows(void) {
         }
         NkUiRect rect = {0};
         int y0 = -1, y1 = -1;
-        if (ui && nk_ui_element_rect(ui, want->id, &rect)) {
+        const NkUiId id = ui && want->id == FLOW_ID_CARD ? flow_card_id(ui) : want->id;
+        if (ui && nk_ui_element_rect(ui, id, &rect)) {
             NkUiPixelRect p = nk_ui_round_rect(rect, density);
             y0 = p.y0;
             y1 = p.y1;
@@ -18271,7 +18398,7 @@ static void test_android_ready_card_deep_path_and_widths(void) {
                 continue;
             }
             draw = android_test_frames(&screen, &model, 4);
-            card = find_command(draw, FLOW_ID_CARD, NK_UI_DRAW_RECTANGLE, 0u);
+            card = find_command(draw, flow_card_id(screen.ui), NK_UI_DRAW_RECTANGLE, 0u);
             details = find_command(draw, FLOW_ID_DETAILS, NK_UI_DRAW_RECTANGLE, 0u);
             rows = find_command(draw, FLOW_ID_ROWS, NK_UI_DRAW_RECTANGLE, 0u);
             density = screen.scale.density;
@@ -22200,6 +22327,7 @@ int main(int argc, char **argv) {
     test_build_log_follows_again_at_the_end();
     test_build_bar_shows_compiled_parts();
     test_up_shows_the_top_of_the_page();
+    test_every_page_opens_at_its_top();
     test_library_demos();
     test_library_render_notices();
     test_title_render_notice_full_text();

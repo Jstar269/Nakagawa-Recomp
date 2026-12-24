@@ -152,7 +152,8 @@ PlayerUiAction player_ui_screen_add_build(NkUi *ui, const PlayerUiAddBuildModel 
 bool player_ui_beside_flow_card(const NkUi *ui, float x, float y) {
     NkUiRect body, card;
     if (ui == NULL || !nk_ui_element_rect(ui, FLOW_ID_BODY, &body) ||
-        !nk_ui_element_rect(ui, FLOW_ID_CARD, &card)) return false;
+        !(nk_ui_element_rect(ui, FLOW_ID_FRAME, &card) ||
+          nk_ui_element_rect(ui, FLOW_ID_CARD, &card))) return false;
     return x >= body.x && x < body.x + body.w && y >= body.y && y < body.y + body.h &&
            !(x >= card.x && x < card.x + card.w && y >= card.y && y < card.y + card.h);
 }

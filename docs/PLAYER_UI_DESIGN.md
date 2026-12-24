@@ -207,6 +207,16 @@ view is scrolled back into view, focus unchanged, while one the user scrolled aw
 When the focused control itself goes (a card replaced or removed under it) or turns off, focus falls back to the
 page's default control, else its first one that is not destructive, and that control is scrolled into view as a
 move would scroll it.
+
+A page opens at its top, its first line in view, whichever control its first focus is on (#4817): when the page
+changes, the player calls `nk_ui_open_page`, which puts every container at its top and leaves the first focus where
+it is, below the edge or not, until the user moves or presses. Coming back to a page is the exception: the control the
+user left it by is scrolled into view (`nk_ui_focus_return`). What goes on below the edge shows a scroll bar, a card
+page's card included. A card page whose buttons would lie under the edge keeps them in a foot that does not scroll
+(`scr_flow_begin_footed`, `scr_flow_foot`), and Down takes each row of the card, cut off or not, before the foot. The
+running build's card is the one page that opens elsewhere: it follows its newest line of output.
+Page Up and Page Down (the pad's triggers) scroll a card page's card where the page has no other use for them.
+
 The pad's right stick scrolls without moving focus, up to 1200 px a second in proportion to the push
 (`NK_UI_EV_SCROLL`): the innermost container around the focused control that has room that way, or the largest one on
 the screen when the focus is in none that scrolls, and never a page behind a card. The next move brings the focus back
@@ -267,7 +277,7 @@ not from constants. At a larger text size:
   would not fit beside it (the tab names the page);
 - the prompt bar's hint ends in an ellipsis in the room the prompts leave;
 - a page body (Library, title page, Settings, About) or a flow card taller than the room between the bars scrolls
-  there, and a control taking focus scrolls into view. The title page's body scrolls at any text size, because what
+  there, over the card's foot where it has one, and a control taking focus scrolls into view. The title page's body scrolls at any text size, because what
   a game's page shows varies (#2245); the screen tests check that its fullest form scrolls at 1280x720 with the
   prompt bar whole.
 
