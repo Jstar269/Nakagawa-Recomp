@@ -31035,6 +31035,85 @@ static void memstick_assert_ready(const char *saves) {
     nk_memstick_layout_free(&layout);
 }
 
+#if defined(_WIN32) || defined(_WIN64)
+/* Another program, such as a virus scanner, has one file of the finished copy open when the move
+   puts the folder in place, for `s_stick_hold_ms`. */
+static const NkMemstickPaths *s_stick_hold_paths;
+static DWORD s_stick_hold_ms;
+static HANDLE s_stick_hold_file = INVALID_HANDLE_VALUE;
+static HANDLE s_stick_hold_thread;
+
+static DWORD WINAPI memstick_hold_release(LPVOID context) {
+    (void)context;
+    Sleep(s_stick_hold_ms);
+    CloseHandle(s_stick_hold_file);
+    return 0u;
+}
+
+/* The step callback: after the last copy, opens the file as scanners do, sharing everything. */
+static bool memstick_hold_step(void *context, size_t done, size_t total) {
+    (void)context;
+    if (done < total || s_stick_hold_thread) return true;
+    char path[NK_MAX_PATH + 96];
+    WCHAR wide[NK_MAX_PATH + 96];
+    memstick_join(path, sizeof(path), s_stick_hold_paths->staging, "LOOSE.BIN");
+    assert(MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, path, -1, wide,
+                               (int)(sizeof(wide) / sizeof(wide[0]))) > 0);
+    s_stick_hold_file = CreateFileW(wide, GENERIC_READ,
+                                    FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, NULL,
+                                    OPEN_EXISTING, 0, NULL);
+    assert(s_stick_hold_file != INVALID_HANDLE_VALUE);
+    s_stick_hold_thread = CreateThread(NULL, 0, memstick_hold_release, NULL, 0, NULL);
+    assert(s_stick_hold_thread);
+    return true;
+}
+
+/* A start whose finished copy is held open for `ms`: the move waits for it, but not for ever. */
+static NkResult memstick_start_held(NkLaunchSession *session, const NkGameEntry *game,
+                                    const char *root, const NkMemstickPaths *paths, DWORD ms) {
+    memstick_stock_prepare(session, game, root);
+    session->stick_move_step = memstick_hold_step;
+    s_stick_hold_paths = paths;
+    s_stick_hold_ms = ms;
+    s_stick_hold_thread = NULL;
+    NkResult result = nk_launch_start(session);
+    assert(s_stick_hold_thread && WaitForSingleObject(s_stick_hold_thread, INFINITE) == WAIT_OBJECT_0);
+    CloseHandle(s_stick_hold_thread);
+    return result;
+}
+
+static void memstick_move_waits_for_an_open_file(const NkGameEntry *game, const char *root,
+                                                 const char *saves, const NkMemstickPaths *paths) {
+    char own[NK_MAX_PATH + 32], retired[NK_MAX_PATH + 32];
+    MemstickOldFile old[3];
+    NkLaunchSession session;
+    memstick_restart_fresh(saves, game, own, retired, sizeof(own), old);
+    NkResult started = memstick_start_held(&session, game, root, paths, 1000u);
+    if (started != NK_OK) fprintf(stderr, "busy folder: %s\n", session.last_error);
+    assert(started == NK_OK);
+    memstick_assert_ready(saves);
+    memstick_restart_end(&session, paths);
+    memstick_old_files_unchanged(old, 3u);
+
+    /* Held for longer than the move waits: refused by name, nothing counts as moved, and the
+       next start carries on from the copy. */
+    memstick_restart_fresh(saves, game, own, retired, sizeof(own), old);
+    assert(memstick_start_held(&session, game, root, paths, 8000u) != NK_OK);
+    if (strcmp(session.last_error, "MIGRATION_PROMOTION_IO") != 0)
+        fprintf(stderr, "held folder: %s\n", session.last_error);
+    assert(strcmp(session.last_error, "MIGRATION_PROMOTION_IO") == 0);
+    assert(!session.shared_stick_lock.held && nk_platform_path_missing(paths->stick));
+    assert(memstick_staged(paths, "LOOSE.BIN"));
+    memstick_old_files_unchanged(old, 3u);
+    memstick_stock_prepare(&session, game, root);
+    memstick_stock_steps(0u);
+    assert(nk_launch_start(&session) == NK_OK);
+    memstick_assert_ready(saves);
+    memstick_restart_end(&session, paths);
+    memstick_old_files_unchanged(old, 3u);
+}
+#endif
+
 #if defined(NK_SAVES_TEST_SEAMS)
 /* Every file under a folder as "relative path<TAB>SHA-256" lines, sorted: two listings are equal
    when the same files hold the same bytes, none missing and none twice. */
@@ -31321,6 +31400,10 @@ static void test_memstick_stock_restart(const char *self) {
     char aside[NK_MAX_PATH];
     MemstickOldFile old[3], added;
     NkLaunchSession session;
+
+#if defined(_WIN32) || defined(_WIN64)
+    memstick_move_waits_for_an_open_file(&game, root, saves, &paths);
+#endif
 
     /* A lock file that cannot be opened is the saves folder's failure, never another game. */
     memstick_restart_fresh(saves, &game, own, retired, sizeof(own), old);

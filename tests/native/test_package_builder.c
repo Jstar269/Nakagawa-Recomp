@@ -2854,6 +2854,105 @@ static void own_python_case(const char *case_name, const char *install_root,
     }
 }
 
+static void replace_tree_write(const char *dir, const char *text) {
+    char path[NATIVE_TEST_PATH_MAX];
+    assert(nk_platform_mkdir_p(dir));
+    bundle_test_path(path, sizeof(path), dir, "python.exe");
+    FILE *file = nk_fopen_utf8(path, "wb");
+    assert(file && fputs(text, file) >= 0 && fclose(file) == 0);
+}
+
+static void replace_tree_expect(const char *dir, const char *text) {
+    char path[NATIVE_TEST_PATH_MAX], found[32] = "";
+    bundle_test_path(path, sizeof(path), dir, "python.exe");
+    FILE *file = nk_fopen_utf8(path, "rb");
+    assert(file && fgets(found, sizeof(found), file) && fclose(file) == 0);
+    assert(strcmp(found, text) == 0);
+}
+
+#if defined(_WIN32) || defined(_WIN64)
+static DWORD WINAPI replace_tree_let_go(void *handle) {
+    Sleep(400);
+    return CloseHandle((HANDLE)handle) ? 0u : 1u;
+}
+
+static HANDLE replace_tree_hold(const char *dir) {
+    char path[NATIVE_TEST_PATH_MAX];
+    bundle_test_path(path, sizeof(path), dir, "python.exe");
+    HANDLE held = CreateFileA(path, GENERIC_READ, FILE_SHARE_READ, NULL, OPEN_EXISTING,
+                              FILE_ATTRIBUTE_NORMAL, NULL);
+    assert(held != INVALID_HANDLE_VALUE);
+    return held;
+}
+#endif
+
+/* #5571: the installed Python was deleted before the new one was moved in, and one failed move
+   left none. Now the old one stays until the new one is in place, and a file that a scanner
+   holds for a moment does not stop the move. */
+static void test_replacing_a_tree_never_leaves_none(void) {
+    printf("[PACKAGE_BUILDER_TEST] Subtest: a new Python takes the old one's place, or the old one stays\n");
+    char root[NATIVE_TEST_PATH_MAX], staged[NATIVE_TEST_PATH_MAX], final[NATIVE_TEST_PATH_MAX];
+    char old[NATIVE_TEST_PATH_MAX];
+    snprintf(root, sizeof(root), "%.200s/replace-tree", native_test_get_root());
+    bundle_test_path(staged, sizeof(staged), root, "python.pending");
+    bundle_test_path(final, sizeof(final), root, "python");
+    bundle_test_path(old, sizeof(old), root, "python.old");
+
+    replace_tree_write(staged, "first");
+    assert(package_builder_replace_tree(staged, final));
+    replace_tree_expect(final, "first");
+    replace_tree_write(staged, "second");
+    assert(package_builder_replace_tree(staged, final));
+    replace_tree_expect(final, "second");
+    assert(nk_platform_path_missing(staged) && nk_platform_path_missing(old));
+
+    /* Nothing to move in: the old one is back. */
+    assert(!package_builder_replace_tree(staged, final));
+    replace_tree_expect(final, "second");
+    assert(nk_platform_path_missing(old));
+    /* A stop between the two moves left it aside: it is put back first. */
+    assert(nk_rename_noreplace_utf8(final, old) == 0);
+    assert(!package_builder_replace_tree(staged, final));
+    replace_tree_expect(final, "second");
+
+#if defined(_WIN32) || defined(_WIN64)
+    /* Held for a moment, the new one or the old one: the move waits. */
+    for (int which = 0; which < 2; which++) {
+        replace_tree_write(staged, which ? "fourth" : "third");
+        HANDLE thread = CreateThread(NULL, 0, replace_tree_let_go,
+                                     replace_tree_hold(which ? final : staged), 0, NULL);
+        assert(thread != NULL);
+        assert(package_builder_replace_tree(staged, final));
+        assert(WaitForSingleObject(thread, INFINITE) == WAIT_OBJECT_0 && CloseHandle(thread));
+        replace_tree_expect(final, which ? "fourth" : "third");
+    }
+    /* Held for good: it fails, and the old one is still there. */
+    replace_tree_write(staged, "fifth");
+    HANDLE held = replace_tree_hold(staged);
+    assert(!package_builder_replace_tree(staged, final));
+    replace_tree_expect(final, "fourth");
+    assert(CloseHandle(held));
+    /* The only whole tree is the one a stop left aside, and it is held for good: it stays whole
+       there, and the new one stays too. Let go, the next call puts it back and goes on. */
+    char extra[NATIVE_TEST_PATH_MAX];
+    bundle_test_path(extra, sizeof(extra), final, "a.dll");
+    FILE *file = nk_fopen_utf8(extra, "wb");
+    assert(file && fclose(file) == 0);
+    assert(nk_rename_noreplace_utf8(final, old) == 0);
+    held = replace_tree_hold(old);
+    assert(!package_builder_replace_tree(staged, final));
+    assert(nk_platform_path_missing(final));
+    replace_tree_expect(old, "fourth");
+    bundle_test_path(extra, sizeof(extra), old, "a.dll");
+    assert(nk_platform_file_exists(extra));
+    replace_tree_expect(staged, "fifth");
+    assert(CloseHandle(held));
+    assert(package_builder_replace_tree(staged, final));
+    replace_tree_expect(final, "fifth");
+#endif
+    assert(native_test_remove_tree(root));
+}
+
 /* #3749: a Windows release install starts only the Python it came with (prereqs/) or the
    one it downloaded into its own data folder. A runnable 3.15 planted outside them, named
    by PYTHON and on PATH, is never started, not even for the version probe, and with no
@@ -5482,6 +5581,7 @@ int main(int argc, char *argv[]) {
     test_clear_shared_library_cache_keeps_other_caches();
     test_bundled_prerequisites();
 #if !defined(__ANDROID__)
+    test_replacing_a_tree_never_leaves_none();
     test_release_install_runs_only_its_own_python();
 #else
     puts("[PACKAGE_BUILDER_TEST] SKIP release-install Python search (#3749): Android runs only "

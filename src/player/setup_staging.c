@@ -1056,11 +1056,7 @@ static void stage_lock_release(PlayerStageLock *lock) {
 static bool stage_rename_directory(const char *from, const char *to) {
     if (!from || !to || nk_platform_dir_exists(to) || nk_platform_file_exists(to)) return false;
 #if defined(_WIN32) || defined(_WIN64)
-    WCHAR wide_from[32768];
-    WCHAR wide_to[32768];
-    if (!stage_utf8_to_wide(from, wide_from, (int)(sizeof(wide_from) / sizeof(wide_from[0]))) ||
-        !stage_utf8_to_wide(to, wide_to, (int)(sizeof(wide_to) / sizeof(wide_to[0])))) return false;
-    return MoveFileExW(wide_from, wide_to, MOVEFILE_WRITE_THROUGH) != 0;
+    return nk_rename_wait_utf8(from, to) == 0;
 #else
     return rename(from, to) == 0;
 #endif
