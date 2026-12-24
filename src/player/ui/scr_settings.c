@@ -2619,8 +2619,8 @@ static bool settings_online_play_row(NkUi *ui, NkUiId id, const char *name, cons
     row.align_y = NK_UI_ALIGN_CENTER;
     top.align_y = NK_UI_ALIGN_CENTER;
     row.padding_left = row.padding_right = NK_UI_SPACE_3;
-    /* As deep as a focus ring reaches outside its row, so the ring of the row above or
-       below (past the 1 px divider) never crosses this row's lines. */
+    /* With the 1 px divider, as deep as a focus ring and its dark edge reach outside their
+       row, so the ring of the row above or below never crosses this row's lines. */
     row.padding_top = row.padding_bottom = NK_UI_FOCUS_RING_GAP + NK_UI_FOCUS_RING_WIDTH;
     style.corner_radius = NK_UI_RADIUS_CONTROL;
     if (!blank) {
@@ -4054,7 +4054,8 @@ static void settings_dialog(NkUi *ui, const PlayerUiSettingsModel *model, float 
                         settings_online_play_text(ui, SET_ID_TEXT + 0x7F5u,
                                                   SCR_ONLINE_PLAY_RELAY_ONLY_CAPTION,
                                                   NK_UI_TYPE_CAPTION, theme->muted,
-                                                  NK_UI_FOCUS_RING_GAP + NK_UI_FOCUS_RING_WIDTH,
+                                                  NK_UI_FOCUS_RING_GAP + NK_UI_FOCUS_RING_WIDTH +
+                                                      NK_UI_FOCUS_RING_EDGE,
                                                   0.0f);
                     } else if (!model->online_play) {
                         settings_online_play_text(ui, SET_ID_ONLINE_PLAY_OFF_LINE,

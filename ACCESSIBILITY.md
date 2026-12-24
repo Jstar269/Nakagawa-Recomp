@@ -99,11 +99,10 @@ values as a guide for the launcher only.
 ### Seeing the launcher
 
 - **Two dark themes.** Standard, the default, has a near-black ground and light text: its secondary text is 7.6:1
-  against the ground. Its focus ring, in the brand blue, is drawn just outside the focused control, so the contrast
-  depends on what lies under it: 7.2:1 on the ground and at least 6.1:1 on the launcher's panels, but 4.4:1 where it
-  crosses the brightest part of the moving background waves. The design record also measures 3.7:1 for the in-game
-  menu's ring over a white game picture. A second theme, Nami, deep blue-green, is unlocked by a hidden code in the
-  launcher; once it is, *Settings > Accessibility > Theme* chooses between them. Nami's text measures lower: its
+  against the ground. Its focus ring, in the brand blue, is drawn just outside the focused control between thin dark
+  edges, so the blue is 7.2:1 against what it touches on every ground: the launcher's panels, the brightest part of
+  the moving background waves and a game picture alike. The dark edge itself is 19.2:1 against a white game picture.
+  A second theme, Nami, deep blue-green, is unlocked by a hidden code in the launcher; once it is, *Settings > Accessibility > Theme* chooses between them. Nami's text measures lower: its
   secondary text is 6.9:1 against its ground, and its fainter text is lower than Standard's (see Contrast, above).
 - **Fonts** are the project's own open fonts (Geist, Geist Mono, Chakra Petch, with Noto Sans JP as a fallback,
   all SIL Open Font License). Body text is 15 pixels at 100% scale. The Latin and Japanese scripts are covered;

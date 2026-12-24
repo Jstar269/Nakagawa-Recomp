@@ -63,8 +63,8 @@ record, or when a pair falls below its [contrast](#contrast) target and is not a
 | `paper` | `#F5F7FA` | primary text |
 | `muted` | `#9AA4B2` | secondary text (7.6:1 on the ground) |
 | `dim` | `#6B7684` | disabled text, disabled switch knobs and footnotes (4.2:1, not for body text) |
-| `accent_dark` | `#6B9FF0` | the brand blue, the website's dark accent: focus ring, primary button, active tab rule, toggles, sliders, progress; as a ring 7.2:1 on the ground, 6.7:1 on `surface_raised`, 6.1:1 on `surface_high`, 3.7:1 on the scrim over a white frame, 4.4:1 over the brightest wave |
-| `focus` | `#6B9FF0` | the focus ring (`nk_ui_focus_ring` draws this field); the same value as `accent_dark`, kept as its own field |
+| `accent_dark` | `#6B9FF0` | the brand blue, the website's dark accent: focus ring, primary button, active tab rule, toggles, sliders, progress; as a ring 7.2:1 against its dark edge, whatever is under it (see [Focus](#focus)) |
+| `focus` | `#6B9FF0` | the focus ring (`nk_ui_focus_ring` draws this field); the same value as `accent_dark`, kept as its own field; its dark edge is `surface`, 19.2:1 on a white picture |
 | `ink` | `#10151C` | text on an accent fill (6.8:1 on `accent_dark`) |
 | `accent_hover` | `#8FB8F2` | primary button under the pointer, the website's mark blue (ink on it 9.0:1) |
 | `accent_pressed` | `#4F86DC` | pressed primary button (ink on it 5.0:1) |
@@ -142,9 +142,23 @@ Labels, chips and eyebrows are drawn in caps (`nk_ui_caps`); the words stay sent
 ### Focus
 
 - The ring is drawn by the core outside the focused element, so the layout never moves when focus moves: 3 px
-  `accent_dark`, 3 px gap, radius = the element's radius + 6. It is a Clay floating element on the control, drawn
-  over everything else and clipped like the control, so a control half scrolled out of a list shows half a ring
+  `focus`, 3 px gap, radius = the element's radius + 6, and a dark edge: the gap and 1 px outside the accent are filled
+  with `surface`. It is drawn as Clay floating elements on the control, over everything else and clipped like the control, so a control half scrolled out of a list shows half a ring
   (`test_focus_ring_floats` in `tests/native/test_nk_ui_core.c`).
+- The dark edge keeps the ring at 4.5:1 or more on any ground (#4573). It is counted by what touches what:
+  - The accent touches only its dark edge, inside and outside: 7.2:1 on a wave, a panel, a picture or anything else.
+  - On a light picture the edge must also stand out from the picture: 19.2:1 on white.
+  - On a black picture or a panel the edge disappears and the accent is seen against the ground: 7.8:1 on black,
+    6.7:1 on `surface_raised`, 6.1:1 on `surface_high`.
+
+  Past the edge, the brightest wave is 4.4:1 from the accent, and on a middle grey neither colour alone reaches 4.5:1;
+  there the ring is told by its own two colours. In a window whose layout is drawn smaller, the edge keeps one whole
+  device pixel and the accent moves into the gap, so the ring reaches no further out: 7 px, inside the 8 px
+  (`NK_UI_FOCUS_RING_OUTSET`) that a scroll shows around a control. `test_focus_ring_contrast` in
+  `tests/native/test_launcher_secret.c` computes the figures from the colours of every launcher theme and checks the
+  edge at five window sizes; `test_focus_ring_shows_whole` in `tests/native/test_player_screens.c` checks lists' first
+  and last rows and the library's tiles. The game's own dialogs, save list and keyboard (`ace_ui.c`) draw no ring: the
+  chosen button, row or key has an accent fill and edge on their own panel, at least 4.5:1 over a white picture.
 - The ring is one element whichever control has it, so when focus moves Clay sees it change parent and eases it
   across over `NK_UI_MOTION_FAST`. A control that was not on screen in the last frame, a new page's, gets a new ring
   at once rather than one flying in from the last page (`test_focus_ring_moves`).
@@ -1318,9 +1332,8 @@ wording, do not exist yet.
 - Aim for 4.5:1 for small text. Over the brightest wave, `muted` reaches 4.6:1 in Standard and 4.5:1 in the
   Wave theme. Love All uses `paper` for its credits note to meet the target in both. See [Contrast](#contrast)
   for the Standard theme's measured pairs and known shortfalls.
-- Focus ring 7.2:1 on the ground, at least 6.1:1 on any surface, 4.4:1 over the brightest wave point and 3.7:1 on
-  the scrim over a white game frame; high-contrast focus for any background, from Settings > Accessibility or a
-  Windows contrast theme.
+- Focus ring 7.2:1 against its dark edge on any ground, and that edge 19.2:1 on a white picture (see
+  [Focus](#focus)); a stronger high-contrast ring from Settings > Accessibility or a Windows contrast theme.
 - Targets are at least 44 px high, except small controls (`NK_UI_BUTTON_SMALL`, 34 px at 100% text). A control
   is small by one rule: it acts on one row or item of a list, pages a list, or is a secondary button beside a
   card's main actions or on a notice. A screen's or card's main actions are at least 44 px high, as are the value buttons of
@@ -1360,7 +1373,7 @@ for the launcher (see [`ACCESSIBILITY.md`](../ACCESSIBILITY.md#what-we-aim-for))
 | --- | --- | --- |
 | Normal text | 4.5:1 | every role under 24 px, or under 18.66 px (14 pt) in a bold face |
 | Large text | 3:1 | 24 px and up, or 18.66 px and up in a bold face; the test counts Geist SemiBold and Chakra Petch Bold as bold |
-| Focus indicator | 3:1 | the ring against what is around it |
+| Focus indicator | 4.5:1 | the ring against what it touches; WCAG asks 3:1 |
 | Selection edge | 3:1 | the edge that marks a current value without the accent, against what is around it |
 
 Sizes are logical px at the 100% text size; a larger text size only makes text larger. A pair's kind comes from the
@@ -1369,8 +1382,7 @@ smallest role the record lists for it, so a pair used for both headings and capt
 How the backgrounds are measured:
 
 - A colour with alpha is composited over what it is drawn on before measuring, channel by channel in sRGB bytes
-  as `nk_ui_composite_luminance` does. The worst case is used: `art_scrim` under a badge over a white picture, and
-  `scrim` over a white game frame under the in-game overlay.
+  as `nk_ui_composite_luminance` does. The worst case is used: `art_scrim` under a badge over a white picture.
 - Text on the ground can sit over the waves or the library backdrop. Their brightness is capped at a luminance of
   `NK_UI_WAVES_LUMINANCE_MAX` (`nk_ui_waves_compute_cap`, `nk_ui_backdrop_scrim`), so the record measures the
   ground pairs a second time against a background of exactly that luminance (`wave_limit`).
@@ -1503,7 +1515,7 @@ It calculates contrast for the listed pairs and checks that:
 
 Colours are `#RRGGBB`, or `#RRGGBBAA` when not opaque. In `backgrounds`, `colour` names a colour above, `over`
 composites it over another colour, and `luminance` names the metric that gives a background by its luminance alone.
-In `pairs`, `kind` `text` lists the type `roles` drawn there; `focus` and `edge` are held to 3:1.
+In `pairs`, `kind` `text` lists the type `roles` drawn there; `focus` is held to 4.5:1 and `edge` to 3:1.
 
 <!-- player-ui-tokens -->
 ```json
@@ -1595,7 +1607,8 @@ In `pairs`, `kind` `text` lists the type `roles` drawn there; `focus` and `edge`
     {"name": "NK_UI_RADIUS_PILL", "source": "src/ui/nk_ui_theme.h", "value": 999, "role": "radius: fully round ends, clamped to half the height"},
     {"name": "NK_UI_BORDER_HAIRLINE", "source": "src/ui/nk_ui_theme.h", "value": 1, "role": "edge width, px"},
     {"name": "NK_UI_FOCUS_RING_WIDTH", "source": "src/ui/nk_ui_theme.h", "value": 3, "role": "focus ring width, px"},
-    {"name": "NK_UI_FOCUS_RING_GAP", "source": "src/ui/nk_ui_theme.h", "value": 3, "role": "gap between an element and its ring, px"},
+    {"name": "NK_UI_FOCUS_RING_GAP", "source": "src/ui/nk_ui_theme.h", "value": 3, "role": "gap between an element and its ring, in the ring's edge colour, px"},
+    {"name": "NK_UI_FOCUS_RING_EDGE", "source": "src/ui/nk_ui_theme.h", "value": 1, "role": "the ring's dark edge outside the accent, px"},
     {"name": "NK_UI_FOCUS_HC_RING_WIDTH", "source": "src/ui/nk_ui_theme.h", "value": 4, "role": "high-contrast white ring width, px"},
     {"name": "NK_UI_FOCUS_HC_KEYLINE", "source": "src/ui/nk_ui_theme.h", "value": 2, "role": "high-contrast black keyline width, px"},
     {"name": "NK_UI_FOCUS_RING_OUTSET", "source": "src/ui/nk_ui_theme.h", "value": 8, "role": "how far the wider ring reaches outside its control; a scroll into view shows this much around it, px"},
@@ -1680,7 +1693,7 @@ In `pairs`, `kind` `text` lists the type `roles` drawn there; `focus` and `edge`
     {"name": "accent_pressed_fill", "colour": "accent_pressed", "role": "pressed primary button"},
     {"name": "log_box", "colour": "log_box_build", "role": "the build and developer log boxes"},
     {"name": "badge_over_white_art", "colour": "art_scrim", "over": "#FFFFFF", "role": "a badge over the brightest possible title art"},
-    {"name": "scrim_over_white_frame", "colour": "scrim", "over": "#FFFFFF", "role": "the in-game overlay's scrim over a white game frame"},
+    {"name": "white_picture", "colour": "hc_ring_white", "role": "the brightest possible picture beside a focus ring"},
     {"name": "art_tint_0", "colour": "art_tint_0", "role": "a title's art panel"},
     {"name": "art_tint_1", "colour": "art_tint_1", "role": "a title's art panel"},
     {"name": "art_tint_2", "colour": "art_tint_2", "role": "a title's art panel"},
@@ -1736,11 +1749,10 @@ In `pairs`, `kind` `text` lists the type `roles` drawn there; `focus` and `edge`
     {"text": "muted", "on": "art_tint_1", "kind": "text", "roles": ["MICRO"], "where": "the art placeholder's caption"},
     {"text": "muted", "on": "art_tint_2", "kind": "text", "roles": ["MICRO"], "where": "the art placeholder's caption"},
     {"text": "muted", "on": "art_tint_3", "kind": "text", "roles": ["MICRO"], "where": "the art placeholder's caption"},
-    {"text": "focus", "on": "ground", "kind": "focus", "where": "the ring around a control on the page (nk_ui_focus_ring)"},
-    {"text": "focus", "on": "wave_limit", "kind": "focus", "where": "the ring over the brightest waves or backdrop allowed"},
-    {"text": "focus", "on": "panel", "kind": "focus", "where": "the ring around a control in a card, dialog or bar"},
-    {"text": "focus", "on": "control", "kind": "focus", "where": "the ring beside a focused or hovered neighbour"},
-    {"text": "focus", "on": "scrim_over_white_frame", "kind": "focus", "where": "the overlay's ring where it meets the scrim over a white game frame"},
+    {"text": "focus", "on": "ground", "kind": "focus", "where": "the ring against its dark edge, on any ground (nk_ui_focus_ring)"},
+    {"text": "surface", "on": "white_picture", "kind": "focus", "where": "the ring's dark edge against the brightest picture"},
+    {"text": "focus", "on": "panel", "kind": "focus", "where": "the ring where its edge disappears into a card or bar; the chosen button or row of the game's dialogs (ace_ui.c)"},
+    {"text": "focus", "on": "control", "kind": "focus", "where": "the ring where its edge disappears into a control; the chosen key beside its neighbours (ace_ui.c)"},
     {"text": "hc_ring_white", "on": "hc_keyline", "kind": "focus", "where": "the high-contrast ring between its keylines (nk_ui_focus_ring)"},
     {"text": "muted", "on": "off_track", "kind": "edge", "where": "OFF switch knob"},
     {"text": "accent_pressed", "on": "pressed", "kind": "edge", "where": "a held ON switch's track"},

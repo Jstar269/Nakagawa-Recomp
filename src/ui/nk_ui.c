@@ -1782,9 +1782,11 @@ static void nk_ui_ring_band(NkUi *ui, NkUiId id, uint32_t part, float expand, fl
 }
 
 /* The focus ring sits outside the element: 3 px accent, 3 px gap, radius =
-   element radius + 6. High contrast: a 4 px white ring between 2 px black
-   keylines, so it reads on any colour. Each band is a Clay floating element
-   on the focused control, the container open now. */
+   element radius + 6. The theme's ground colour fills the gap and goes 1 px
+   past the accent, so whatever lies under the ring, the accent only ever
+   touches that dark edge (test_focus_ring_contrast). High contrast: a 4 px
+   white ring between 2 px black keylines, so it reads on any colour. Each band
+   is a Clay floating element on the focused control, the container open now. */
 void nk_ui_focus_ring(NkUi *ui, NkUiId id, float corner_radius) {
     float radius;
     /* Touch moves no focus a person would follow, so the ring waits for a key or a pad. */
@@ -1806,8 +1808,16 @@ void nk_ui_focus_ring(NkUi *ui, NkUiId id, float corner_radius) {
                         NK_UI_FOCUS_HC_RING_WIDTH, radius + outer - NK_UI_FOCUS_HC_KEYLINE,
                         0xFFFFFFFFu);
     } else {
-        float grow = NK_UI_FOCUS_RING_GAP + NK_UI_FOCUS_RING_WIDTH;
-        nk_ui_ring_band(ui, id, 0xF0u, grow, NK_UI_FOCUS_RING_WIDTH, radius + grow,
+        float outer = NK_UI_FOCUS_RING_GAP + NK_UI_FOCUS_RING_WIDTH + NK_UI_FOCUS_RING_EDGE;
+        float edge = NK_UI_FOCUS_RING_EDGE;
+        /* The edge keeps a whole device px in a small window too (a little over one, so no
+           rounding loses it): there the accent moves in, into the gap, and the ring reaches no
+           further out. */
+        if (ui->scale.density < 1.0f) {
+            edge = fminf(1.05f / ui->scale.density, NK_UI_FOCUS_RING_EDGE + NK_UI_FOCUS_RING_GAP);
+        }
+        nk_ui_ring_band(ui, id, 0xF0u, outer, outer, radius + outer, ui->theme.surface);
+        nk_ui_ring_band(ui, id, 0xF1u, outer - edge, NK_UI_FOCUS_RING_WIDTH, radius + outer - edge,
                         ui->theme.focus);
     }
 }

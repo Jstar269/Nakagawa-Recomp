@@ -11028,7 +11028,8 @@ static void test_online_play_picker_rows(void) {
                        2026-11-20: the own row's note was under its ring). */
                     if (reachable &&
                         ring_crosses_other_text(draw, controls[c], rect,
-                                                NK_UI_FOCUS_RING_GAP + NK_UI_FOCUS_RING_WIDTH)) {
+                                                NK_UI_FOCUS_RING_GAP + NK_UI_FOCUS_RING_WIDTH +
+                                                NK_UI_FOCUS_RING_EDGE)) {
                         fprintf(stderr, "  with focus on %08X\n", (unsigned)controls[c]);
                         ring_clear = false;
                     }
@@ -13684,6 +13685,100 @@ static void test_settings_main_rows_stay_level(int w, int h, int pct) {
     }
 }
 
+/* Whether any piece of the ring round control `id` is cut by a list's or a page's edge. */
+static bool ring_is_cut(const NkUiDrawList *draw, NkUiId id) {
+    bool drawn = false;
+    for (uint32_t i = 0u; draw != NULL && i < draw->ncmd; ++i) {
+        const NkUiDrawCmd *cmd = &draw->cmd[i];
+        if (cmd->kind != NK_UI_DRAW_BORDER || cmd->element_id != id) continue;
+        drawn = true;
+        if (cmd->clip[0] > cmd->bounds[0] || cmd->clip[1] > cmd->bounds[1] ||
+            cmd->clip[2] < cmd->bounds[2] || cmd->clip[3] < cmd->bounds[3]) {
+            return true;
+        }
+    }
+    return !drawn;
+}
+
+/* #4573: the ring's dark edge reaches 1 px further than the accent. Walking a page from its
+   top to its end and back, the ring shows whole on every control: the first and last rows of
+   a list, the library's tiles and the page's own buttons. */
+static void test_focus_ring_shows_whole(void) {
+    static const FlowCase pages[] = {FLOW_SETTINGS_ACE, FLOW_SETTINGS_ONLINE,
+                                     FLOW_SETTINGS_ONLINE_PLAY_SERVERS, FLOW_PAGE_CHEATS};
+    static const struct { int w, h, pct; } sizes[] = {{1280, 720, 100}, {960, 540, 150}, {640, 480, 150}};
+    const int saved = g_flow_text_size_pct;
+    for (size_t s = 0; s < sizeof(sizes) / sizeof(sizes[0]); ++s) {
+        const int w = sizes[s].w, h = sizes[s].h;
+        g_flow_text_size_pct = sizes[s].pct;
+        for (size_t p = 0; p < sizeof(pages) / sizeof(pages[0]); ++p) {
+            NkUi *ui = NULL;
+            NkUiPrefs prefs = {0};
+            size_t walked = 0u;
+            (void)flow_case_layout(pages[p], w, h, &ui);
+            if (ui == NULL) continue;
+            prefs.reduce_motion = true;
+            nk_ui_set_prefs(ui, &prefs);
+            for (int step = 0; step < 80; ++step) {
+                const NkUiDrawList *draw = NULL;
+                const NkUiId before = nk_ui_focused(ui);
+                push_nav(ui, step < 40 ? NK_UI_DIR_DOWN : NK_UI_DIR_UP);
+                for (int frame = 0; frame < 3; ++frame) draw = flow_case_redraw(ui, pages[p], w, h);
+                const NkUiId now = nk_ui_focused(ui);
+                if (now != before) ++walked;
+                if (now != 0u && ring_is_cut(draw, now)) {
+                    fprintf(stderr, "FAIL: %dx%d at %d%%, page %d: the ring round 0x%X is cut\n", w, h,
+                            sizes[s].pct, (int)pages[p], (unsigned)now);
+                    ++failures;
+                }
+            }
+            CHECK(walked >= 4u, "the walk moves through the page's controls");
+            nk_ui_destroy(ui);
+        }
+    }
+    g_flow_text_size_pct = saved;
+    {
+        static const struct { int w, h; } windows[] = {{1280, 720}, {1280, 800}, {960, 540}, {640, 480}};
+        NkUiTextBackend text = screen_test_text_backend();
+        NkUiConfig config = {0};
+        config.host = NK_UI_HOST_LAUNCHER;
+        config.text = &text;
+        for (size_t s = 0; s < sizeof(windows) / sizeof(windows[0]); ++s) {
+            NkUiViewport vp = launcher_viewport(windows[s].w, windows[s].h, 1.0f);
+            const NkUiScale scale = nk_ui_scale_for_viewport(&vp);
+            PlayerUiLibraryModel model = {0};
+            NkUiPrefs prefs = {0};
+            NkUi *ui = screen_ui_create(&config);
+            CHECK(ui != NULL, "create the library's ring test");
+            if (ui == NULL) continue;
+            nk_ui_set_viewport(ui, &vp);
+            prefs.reduce_motion = true;
+            nk_ui_set_prefs(ui, &prefs);
+            model.titles = k_titles;
+            model.title_count = sizeof(k_titles) / sizeof(k_titles[0]);
+            model.logical_width = scale.logical_w;
+            model.logical_height = scale.logical_h;
+            model.page_size = player_ui_library_page_size(scale.logical_w, scale.logical_h, &model.columns);
+            for (size_t t = 0u; t < model.title_count && t < model.page_size; ++t) {
+                const NkUiDrawList *draw = NULL;
+                const NkUiId tile = PLAYER_UI_ID_LIBRARY_ITEM((NkUiId)t);
+                nk_ui_focus(ui, tile);
+                for (int frame = 0; frame < 3; ++frame) {
+                    nk_ui_begin(ui, 0.0);
+                    (void)player_ui_screen_library(ui, &model);
+                    draw = end_frame(ui);
+                }
+                if (nk_ui_focused(ui) == tile && ring_is_cut(draw, tile)) {
+                    fprintf(stderr, "FAIL: %dx%d: the ring round library tile %u is cut\n",
+                            windows[s].w, windows[s].h, (unsigned)t);
+                    ++failures;
+                }
+            }
+            nk_ui_destroy(ui);
+        }
+    }
+}
+
 /* #4530: a switch takes the place of a button and changes nothing else about the page. Every
    row, control, caption line and page button of the main Settings page, and the heading, sit
    where origin/main put them when VSync, the fullscreen rows, Menu sounds and the music rows
@@ -14666,6 +14761,7 @@ static void test_settings_main_page_keeps_its_shape(void) {
     test_settings_main_rows_stay_level(960, 540, 100);
     test_settings_switch_held_press(960, 540, 100, false);
     test_settings_main_keeps_main_layout();
+    test_focus_ring_shows_whole();
     for (size_t i = 0; i < sizeof(sizes) / sizeof(sizes[0]); ++i) {
         test_settings_main_walk_back_keeps_the_row(sizes[i].w, sizes[i].h, sizes[i].pct);
         test_settings_switch_held_cue(sizes[i].w, sizes[i].h, sizes[i].pct);
