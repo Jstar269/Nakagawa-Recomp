@@ -30,6 +30,7 @@
 #include "vfs_path.h"
 #include "dialog_ui.h"      /* SaveListEntry: the rows the in-window list shows (#3389) */
 #include "../core/nk_shared_helpers.h"
+#include "../ui/nk_ui_text.h"
 #include <dirent.h>
 #include <errno.h>
 #include <limits.h>
@@ -1743,7 +1744,7 @@ static const char *sd_leaf(const char *dir) {
  * recovery first refuses a folder (sd_note_verdict), and the first time in the run a folder is
  * refused as an encrypted save or one whose PARAM.SFO cannot be read (savedata_encrypted). The
  * stderr lines keep the details. */
-#define SD_TOAST_HEAD "Save refused"
+#define SD_TOAST_HEAD NK_UI_STR(RUNTIME_TOAST_SAVE_REFUSED)
 static char (*s_sd_toasted_encrypted)[NK_SAVEDATA_EVENT_NAME_MAX];
 static size_t s_sd_toasted_encrypted_count, s_sd_toasted_encrypted_cap;
 
@@ -1766,7 +1767,7 @@ static void sd_toast_encrypted(const char *dir) {
     if (s_sd_toasted_encrypted_count < s_sd_toasted_encrypted_cap)
         memcpy(s_sd_toasted_encrypted[s_sd_toasted_encrypted_count++], leaf, leaf_len + 1u);
     char text[NK_SAVEDATA_EVENT_NAME_MAX + 96u];
-    snprintf(text, sizeof text, "%s is a PSP save Nakagawa can't read yet. It was left unchanged.",
+    snprintf(text, sizeof text, NK_UI_STR(RUNTIME_TOAST_SAVE_ENCRYPTED),
              leaf);
     gui_toast(SD_TOAST_HEAD, text);
 }
@@ -1808,8 +1809,7 @@ static void sd_note_verdict(const SavedataDir *d, int refused, int unfinished) {
         sd_boot_event("%s", line);
     if (refused) {
         char text[NK_SAVEDATA_EVENT_NAME_MAX + 96u];
-        snprintf(text, sizeof text, "The game couldn't load or save %s. Nakagawa kept every "
-                 "file. Details after you quit.", leaf);
+        snprintf(text, sizeof text, NK_UI_STR(RUNTIME_TOAST_SAVE_KEPT), leaf);
         gui_toast(SD_TOAST_HEAD, text);
     }
 }

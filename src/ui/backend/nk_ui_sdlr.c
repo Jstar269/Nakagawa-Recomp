@@ -137,7 +137,7 @@ typedef struct {
     int font;
     int px;
     uint32_t glyph;
-    int page;       /* -1: cached as empty or failed, nothing to draw */
+    int page;       /* -1: blank or larger than a page, nothing to draw */
     int x;
     int y;
     int w;
@@ -214,7 +214,7 @@ struct NkUiSdlr {
     NkUiSdlrKept *incoming;    /* the same for the list being drawn; swapped when it is */
     uint32_t incoming_capacity;
     bool kept_valid;
-    bool left_out;             /* a draw went without an image or a text that failed */
+    bool left_out;             /* a draw went without an image, a text or a glyph that failed */
     int kept_w;
     int kept_h;
     NkUiSdlrStats stats;
@@ -415,9 +415,12 @@ static bool nk_ui_sdlr_flush_quads(NkUiSdlr *r, int page, int quads);
 /* Returns the cached entry for a glyph, rasterising and uploading it on first
    use. `pending_page` and `pending_quads` describe geometry the caller has built
    but not drawn; it is flushed before an atlas rebuild invalidates its texture.
-   Returns NULL only on allocation or backend failure (the flush's included). */
-static NkUiSdlrEntry *nk_ui_sdlr_glyph(NkUiSdlr *r, int font, int px, uint32_t glyph,
-                                       int *pending_page, int *pending_quads) {
+   A glyph the text backend could not draw is left out and not cached, so the next
+   render tries it again. Returns NULL only on allocation or backend failure (the
+   flush's included). */
+static const NkUiSdlrEntry *nk_ui_sdlr_glyph(NkUiSdlr *r, int font, int px, uint32_t glyph,
+                                             int *pending_page, int *pending_quads) {
+    static const NkUiSdlrEntry left_out = {.page = -1};
     NkUiSdlrEntry *entry = nk_ui_sdlr_find(r, font, px, glyph);
     NkUiGlyphBitmap bitmap;
     int page;
@@ -427,11 +430,13 @@ static NkUiSdlrEntry *nk_ui_sdlr_glyph(NkUiSdlr *r, int font, int px, uint32_t g
         return entry;
     }
     memset(&bitmap, 0, sizeof(bitmap));
-    if (r->text.raster == NULL ||
-        !r->text.raster(r->text.user, font, px, glyph, &bitmap) ||
-        bitmap.pixels == NULL || bitmap.width <= 0 || bitmap.height <= 0 ||
+    if (!r->text.raster(r->text.user, font, px, glyph, &bitmap)) {
+        r->left_out = true;
+        return &left_out;
+    }
+    if (bitmap.pixels == NULL || bitmap.width <= 0 || bitmap.height <= 0 ||
         bitmap.pitch < bitmap.width) {
-        /* Blank glyphs and failures are remembered, so they cost one call. */
+        /* Blank glyphs are remembered, so they cost one call. */
         return nk_ui_sdlr_add_entry(r, font, px, glyph);
     }
     page = nk_ui_sdlr_place(r, bitmap.width, bitmap.height, &x, &y);
@@ -631,8 +636,10 @@ static bool nk_ui_sdlr_draw_text(NkUiSdlr *r, const NkUiDrawCmd *cmd) {
     count = r->text.shape(r->text.user, run->font, run->size_px, run->text, run->length,
                           r->glyphs, (int)needed);
     if (count <= 0) {
-        r->left_out = true;
-        return true; /* the text has no glyphs, or could not be laid out */
+        if (count < 0) {
+            r->left_out = true; /* it could not be laid out */
+        }
+        return true;
     }
     if ((size_t)count > needed) {
         count = (int)needed; /* never read past the glyphs the buffer holds */
@@ -640,6 +647,10 @@ static bool nk_ui_sdlr_draw_text(NkUiSdlr *r, const NkUiDrawCmd *cmd) {
     memset(&size, 0, sizeof(size));
     if (r->text.measure != NULL) {
         size = r->text.measure(r->text.user, run->font, run->size_px, run->text, run->length);
+        if (run->center && !(size.width > 0.0f)) {
+            r->left_out = true;
+            return true; /* it has glyphs, so measuring failed: its place is not known */
+        }
     }
     /* Centre the face's line box in the command's bounds (CSS half-leading),
        then snap: the baseline is a whole pixel row. */
@@ -654,8 +665,8 @@ static bool nk_ui_sdlr_draw_text(NkUiSdlr *r, const NkUiDrawCmd *cmd) {
     color = nk_ui_sdlr_color(cmd->rgba_pm);
     for (i = 0; i < count; ++i) {
         const NkUiGlyph *glyph = &r->glyphs[i];
-        NkUiSdlrEntry *entry = nk_ui_sdlr_glyph(r, run->font, run->size_px, glyph->glyph,
-                                                &pending_page, &pending_quads);
+        const NkUiSdlrEntry *entry = nk_ui_sdlr_glyph(r, run->font, run->size_px, glyph->glyph,
+                                                      &pending_page, &pending_quads);
         NkUiSdlrQuadVertex *quad;
         float x0;
         float y0;
@@ -1458,7 +1469,7 @@ static bool nk_ui_sdlr_same(const NkUiSdlrKept *a, const NkUiSdlrKept *b) {
    What else a pixel depends on: the scale, the target's size and SDL's textures (a new one of
    either, or a device reset, draws everything); an image's pixels (new ones have a new serial,
    which the digest has); the draw color and the blend mode (each draw sets its own, and SDL finds
-   no box to change them by, nk_ui_sdlr_box); an image or a text left out for want of memory
+   no box to change them by, nk_ui_sdlr_box); an image, a text or a glyph left out for want of memory
    (NkUiSdlr.left_out: the next call draws everything); and the area drawn, whose edges are whole
    pixels, with a box a pixel wider than its vertices for those that are not. SDL cuts triangles,
    and since 3.4.0 scaled textures, to it exactly; SDL 3.2 rounds a scaled texture's cut. The

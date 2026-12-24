@@ -447,7 +447,8 @@ nk-ui-overlay-host-selftest:
 # kerning checks. SDL3_ttf is loaded at run time, so only its headers are needed to build. A host
 # without the SDL3 or SDL3_ttf headers builds the SKIP variant, and a host that cannot load the
 # library skips at run time. Both exit 77; this recipe then prints "SKIP nk-ui-sdlr-selftest" and
-# succeeds, so a skip is visible in the log but does not fail native-core-tests.
+# succeeds, so a skip is visible in the log but does not fail native-core-tests. SDL_LoadFunction is
+# renamed for this binary alone: the test hands nk_ui_ttf.c SDL3_ttf calls that it can make fail.
 .PHONY: nk-ui-sdlr-selftest
 nk-ui-sdlr-selftest:
 	$(NK_REQUIRE_POSIX_SHELL)
@@ -459,7 +460,7 @@ nk-ui-sdlr-selftest:
 		echo "nk-ui-sdlr-selftest: SDL3 or SDL3_ttf headers not found; building the SKIP variant"; \
 	fi; \
 	$(CC) -std=c99 $(NK_UI_OPT) -Wall -Wextra -Wpedantic -Werror -Isrc/ui -Ithird_party/clay $(SDL3_INC_FLAGS) $$sdl_defs \
-		-DSR_SELFTEST_BUILD_ROOT=\"$(BUILD_ROOT)\" \
+		-DSR_SELFTEST_BUILD_ROOT=\"$(BUILD_ROOT)\" -DSDL_LoadFunction=nk_test_load_function \
 		$(NK_UI_CORE_SRCS) src/ui/nk_ui_ttf.c src/ui/backend/nk_ui_sdlr.c tests/native/test_nk_ui_sdlr.c \
 		$$sdl_libs -lm -o $(BUILD_ROOT)/test_nk_ui_sdlr$(EXE_EXT) || exit 1; \
 	rc=0; $(BUILD_ROOT_RUN)/test_nk_ui_sdlr$(EXE_EXT) || rc=$$?; \
