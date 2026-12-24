@@ -3447,16 +3447,12 @@ PackageHttpOpen player_ui_test_adhoc_list_transport(void) {
 static bool player_adhoc_status_test_open(void *context, const char *url, const char *allowed_hosts,
                                           PackageHttpResponse *out) {
     const char *dir = getenv("NK_UI_TEST_ADHOC_STATUS_DIR");
-    char host[NK_ADHOC_SERVER_MAX_LEN + 1u];
     char path[NK_MAX_PATH];
     (void)context;
     printf("[PLAYER_UI_TEST] adhoc_status_request=%s\n", url ? url : "(none)");
     fflush(stdout);
-    if (!nk_adhoc_status_url_ok(url, host, sizeof(host)) || !allowed_hosts ||
-        strcmp(allowed_hosts, host) != 0 || !dir || !dir[0]) {
-        return false;
-    }
-    if (snprintf(path, sizeof(path), "%s/%s", dir, host) >= (int)sizeof(path) ||
+    if (!package_builder_url_allowed(url, allowed_hosts) || !dir || !dir[0]) return false;
+    if (snprintf(path, sizeof(path), "%s/%s", dir, allowed_hosts) >= (int)sizeof(path) ||
         !nk_platform_file_exists(path)) {
         return false;
     }

@@ -3825,49 +3825,10 @@ bool player_ui_nk_about_open(const PlayerUiNk *player) {
            nk_ui_router_current(player->router) == PLAYER_UI_ROUTE_ABOUT;
 }
 
-bool player_ui_nk_library_open(const PlayerUiNk *player) {
-    return player != NULL && player->ready &&
-           nk_ui_router_current(player->router) == PLAYER_UI_ROUTE_LIBRARY;
-}
-
-bool player_ui_nk_title_open(const PlayerUiNk *player) {
-    return player != NULL && player->ready &&
+bool player_ui_nk_player_counts_open(const PlayerUiNk *player) {
+    if (player == NULL || !player->ready) return false;
+    return nk_ui_router_current(player->router) == PLAYER_UI_ROUTE_LIBRARY ||
            nk_ui_router_current(player->router) == PLAYER_UI_ROUTE_TITLE;
-}
-
-/* The library's line (#5842): everyone on the selected server, and the user's game most of them
-   play. */
-static void player_ui_online_library(const PlayerUiNk *player, const PlayerApp *app, size_t count,
-                                     PlayerUiLibraryModel *model) {
-    const NkAdhocCountBoard *board = app->online_counts;
-    uint32_t total = 0u;
-    if (!nk_adhoc_counts_total(board, SDL_GetTicks(), &total)) return;
-    model->online_count = true;
-    model->online_players = total;
-    for (size_t i = 0u; i < count; ++i) {
-        uint32_t players = 0u;
-        if (app->games[i].is_showcase_package) continue;
-        if (nk_adhoc_status_players(&board->servers[0].report, app->games[i].disc_id, &players) ==
-                NK_ADHOC_PLAYERS_SOME && players > model->online_game_players) {
-            model->online_game = player->titles[i].title;
-            model->online_game_players = players;
-        }
-    }
-}
-
-/* The game's page. A game nobody plays may have no online play at all, so only a game known to
-   have it is said to have nobody, or no count. */
-static void player_ui_online_title(const PlayerApp *app, const GameRecord *game,
-                                   PlayerUiTitleModel *model) {
-    NkAdhocGamePlayers view;
-    if (app->online_counts == NULL || game->is_showcase_package) return;
-    view = nk_adhoc_counts_game(app->online_counts, game->disc_id, SDL_GetTicks());
-    model->online_players = view.players;
-    model->online_most_host = view.most_host;
-    if (nk_adhoc_game_plays_online(game->disc_id)) {
-        model->online_nobody = view.state == NK_ADHOC_PLAYERS_NOBODY;
-        model->online_unavailable = view.unavailable;
-    }
 }
 
 size_t player_ui_nk_shown_titles(const PlayerUiNk *player, int *out, size_t cap) {
@@ -6112,11 +6073,11 @@ bool player_ui_nk_render(PlayerUiNk *player, PlayerApp *app,
         games = player->library_grid_count;
         /* While finding, the box takes TEST THIS PC's room, and the grid is the
            matches alone, without the add card. */
-        PlayerUiLibraryModel online;
-        memset(&online, 0, sizeof(online));
-        if (!player->find_open) player_ui_online_library(player, app, count, &online);
+        const NkAdhocStatusReport *online = player->find_open ? NULL
+            : nk_adhoc_counts_now(app->online_counts, SDL_GetTicks());
+        const unsigned online_players = online != NULL ? online->players : 0u;
         page_size = player_ui_library_page_size_at(scale.logical_w,
-                                                   scale.logical_h - (online.online_count
+                                                   scale.logical_h - (online_players > 0u
                                                        ? player_ui_library_online_height(
                                                              nk_ui_text_scale(player->ui))
                                                        : 0.0f),
@@ -6186,10 +6147,7 @@ bool player_ui_nk_render(PlayerUiNk *player, PlayerApp *app,
         }
         player_ui_library_page_art(player, app, count, player->library_page, page_size);
         PlayerUiLibraryModel model = view;
-        model.online_count = online.online_count;
-        model.online_players = online.online_players;
-        model.online_game = online.online_game;
-        model.online_game_players = online.online_game_players;
+        model.online_players = online_players;
         model.sort_label = player_library_sort_label(app->settings.library_sort);
         model.find_open = player->find_open;
         model.find_query = player->find_query;
@@ -6508,7 +6466,8 @@ bool player_ui_nk_render(PlayerUiNk *player, PlayerApp *app,
                 if (model.offer_ace && !kept) player->ace_offer_unseen = index;
             }
             if (!model.offer_ace) player->ace_offer_disc[0] = '\0';
-            player_ui_online_title(app, game, &model);
+            model.online_players = nk_adhoc_status_players(
+                nk_adhoc_counts_now(app->online_counts, SDL_GetTicks()), game->disc_id);
             /* Local play (#4085): the game this page runs hosts the room, only while the
                runtime says the room is open (#4747). */
             if (player->titles[index].package_state == PLAYER_UI_PACKAGE_RUNNING &&

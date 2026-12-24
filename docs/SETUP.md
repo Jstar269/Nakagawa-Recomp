@@ -2200,7 +2200,7 @@ runtime can make is listed below, and each is opt-in and off by default.
 | Show news | `raw.githubusercontent.com` (HTTPS) | The first time you open About after turning **Show news** on or starting with it on, and when you select **Refresh** in the News card | **Settings > Online and developer > Show news**, off by default |
 | Online play (ad hoc relay) | The shipped servers `socom.cc`, `relay.arenaanywhere.site`, `relay-usa.arenaanywhere.site`, `relay-sa.arenaanywhere.site` and `relay-asia.arenaanywhere.site`, a relay server you pick from PPSSPP's list (any host it names), or a server you enter yourself (`27312` lobby, `27313` data, plain TCP) | Only after you select **TURN ON** on the Online play card, which names that exact server, and only while a game that starts PSP ad hoc networking runs | The Online play card; **Settings > Online and developer > Online play** (`online_play` in `settings.json`, off by default) turns it off and ends the connection |
 | Online play server list | `metadata.ppsspp.org` (HTTPS) | Only while Online play is on, when you open the server picker or select **Refresh list** in it | Online play being on; no download starts at start, in the background, or while Online play is off, and one already under way when you turn it off finishes but its list is thrown away |
-| Online player count | The selected server's public status address, and those of the other servers in the downloaded list (any host it names; HTTPS only). Shipped with the player: `www.socom.cc`, `po.mgn.pub`, `adhoc.eahub.eu`, `relay-sa.arenaanywhere.site`, `relay.arenaanywhere.site`, `relay-asia.arenaanywhere.site`, `adhoc.gamesnexus.ovh`, `adhoc.cvn-play.top`, `cat.wjg.jp`, `status-brazil-01.sprawl-relay.link`, `pspbrasil.duckdns.org` and `132.226.189.224` | Only while Online play is on: the selected server while the library or a game's page is open, the others only while a game's page is open and after you opened the server picker in this session; each at most once a minute | The Online play card, which says so (`online_play_counts` in `settings.json`); turning Online play off stops it |
+| Online player count | The selected server's public status address, HTTPS only, where the player ships one: `www.socom.cc`, `po.mgn.pub`, `adhoc.eahub.eu`, `relay-sa.arenaanywhere.site`, `relay.arenaanywhere.site`, `relay-asia.arenaanywhere.site`, `adhoc.gamesnexus.ovh`, `adhoc.cvn-play.top`, `cat.wjg.jp`, `status-brazil-01.sprawl-relay.link`, `pspbrasil.duckdns.org` or `132.226.189.224` | Only while Online play is on and the library or a game's page is open, at most once every 5 minutes, and 10 minutes after a failed answer | The Online play card, which says so (`online_play_counts` in `settings.json`); turning Online play off stops it |
 | Local play (home network, Experimental) | No internet host. Hosting: this device listens on the one home-network address you chose (`27312` lobby, `27313` data, plain TCP) and accepts only devices on that address's subnet. Joining: the hosting device's address you typed, same ports | Only after you select **TURN ON** on the Local play card, which names that exact address and role, and only while a game that starts PSP ad hoc networking runs; a hosting game listens from its ad hoc start to its end | The Local play card; the **Local play** switch on **Settings > Online and developer > Online play** (`local_play` in `settings.json`, off by default) turns it off and ends the running game's room |
 | Download cheat database | `raw.githubusercontent.com` (HTTPS) | Only when you select **DOWNLOAD** on **Cheat database** (Settings > Online and developer): one request for the project's list of sources, then, after you confirm the source it names, one for that database | That button and its confirmation, per download |
 
@@ -2280,8 +2280,8 @@ when you open the picker or select **Refresh list** (`src/player/adhoc_servers.c
 `NakagawaRecomp/OnlinePlay`), and never while Online play is off. A version with no secure web
 connection never starts the download: its Online play card says the server list is the one that
 came with Nakagawa instead of naming that host (#4954). The download is capped at 64 KiB and 64 servers, read as untrusted input, and kept for that session
-only; an answer from another host is refused, and the list's icon, web, status page and Discord links
-are never fetched. A server's status address in it is used only for the player count below. The download runs on its own thread and cannot be cancelled: if you turn Online
+only; an answer from another host is refused, and the list's icon, web, status and Discord links
+are never fetched. The download runs on its own thread and cannot be cancelled: if you turn Online
 play off while it runs, it finishes and its list is thrown away. Only relay servers this player can
 talk to (`data_mode` `AemuPostoffice`, a reading of PPSSPP's code that is PPSSPP-derived, not
 PSP-measured) are offered. Where the download is unavailable, the picker says
@@ -2297,16 +2297,16 @@ ever connects by itself: a server from either list is reached only after you pic
 **TURN ON** on the card that names it.
 
 **Online player count** ([#5842](https://github.com/Jstar269/nakagawa-recomp/issues/5842)): while Online play
-is on, the library and a game's page say how many people are playing. The numbers are the servers' own: many of
-them publish a status file that counts everyone on the server, on a PSP, PPSSPP or anything else. The
-request is one plain GET with the user agent `NakagawaRecomp/OnlinePlay` and no ID, nickname or game; the
-server sees your IP address, as any web host does. The library asks the selected server only. A game's page
-also asks the other servers of PPSSPP's list, one after another, once that list was downloaded in this session.
-No server is asked more than once a minute, none while a game runs, and an answer that takes over 8 seconds, is over 512 KiB, comes from
-another host or is not one of the two known forms is refused whole. The files hold players' names:
-the reader passes over them, and they are never shown, logged or saved. A server that offers its file over plain
-HTTP only is not asked and has no count. If you turned Online play on before its card said this, nothing is asked until you
-accept the card again. Nakagawa does not count its own users.
+is on, the library page says how many people are playing on the selected server, and a game's page how many of
+them play that game. The numbers are the server's own: its public status file counts everyone on it, on a PSP,
+PPSSPP or anything else. The request is one plain GET with the user agent `NakagawaRecomp/OnlinePlay` and no
+ID, nickname or game; the server sees your IP address, as any web host does. No other server is asked.
+A server is asked at most once every 5 minutes, and not for 10 minutes after an answer that failed; none is
+asked while a game runs or the window is out of sight. An answer that takes over 8 seconds, is over 512 KiB,
+comes from another host or is not one of the two known forms is refused whole. The files hold players' names:
+the reader passes over them, and they are never shown, logged or saved. A server with no HTTPS status address
+shipped with the player has no count. If you turned Online play on in a version whose card did not say this,
+nothing is asked until you accept the card again. Nakagawa does not count its own users.
 
 **Local play** (Experimental; the **Local play** switch on Settings > Online and developer, under
 Online play, off by default; [#4085](https://github.com/Jstar269/nakagawa-recomp/issues/4085)) plays the

@@ -38192,7 +38192,7 @@ int main(int argc, char **argv) {
         player_app_set_online_play(s_app2, false);
         assert(!s_app2->settings.online_play && s_app2->settings.online_play_consent[0] == '\0');
         assert(s_app2->online_play_notice[0] != '\0');
-        /* #5842: the servers are asked how many people play only after TURN ON on a card that
+        /* #5842: the server is asked how many people play only after TURN ON on a card that
            said so, which a build without a transport's does not; off forgets it. */
         for (int can_ask = 0; can_ask < 2; can_ask++) {
             player_app_init(s_app2);

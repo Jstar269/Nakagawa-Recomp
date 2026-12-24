@@ -551,7 +551,7 @@ typedef struct {
     /* The server the player chose TURN ON for on the consent card. Online play is on only
        while it names online_play_server: a server the card did not name never connects. */
     char online_play_consent[NK_ADHOC_SERVER_MAX_LEN + 1u];
-    /* The card TURN ON was chosen on said that the servers are asked how many people play
+    /* The card TURN ON was chosen on said that the server is asked how many people play
        (#5842). A choice made on an older card asks nobody until the card is accepted again. */
     bool online_play_counts;
     /* Added to the game's ports on the wire (0-65535, default NK_RELAY_PORT_OFFSET).
@@ -1414,7 +1414,7 @@ struct PlayerApp {
     bool online_play_list_live;     /* the downloaded list, not the shipped copy */
     bool online_play_list_downloadable; /* this build has a transport for it (main.c, at start) */
     bool online_play_list_busy;     /* a download is running */
-    /* What the servers said of how many people play (main.c, #5842); NULL while Online play is
+    /* What the server said of how many people play (main.c, #5842); NULL while Online play is
        off or its card did not say so. */
     const NkAdhocCountBoard *online_counts;
     /* The console ID the page shows (main.c reads it on opening the page), and the last
@@ -4001,7 +4001,7 @@ void player_app_online_play_not_now(PlayerApp *app);
 bool player_app_set_online_play_port_offset(PlayerApp *app, const char *text);
 /* Whether the settings let a game launched now connect: on, with consent for the server. */
 bool player_app_online_play_consented(const PlayerSettings *settings);
-/* Whether the servers may be asked how many people play (#5842): Online play is on, its card said
+/* Whether the server may be asked how many people play (#5842): Online play is on, its card said
    so, and this build can ask. */
 bool player_app_online_counts_allowed(const PlayerApp *app);
 /* Local play (#4085, Experimental): a home network's devices play together, one hosting the
