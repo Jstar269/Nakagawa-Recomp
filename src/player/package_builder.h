@@ -757,6 +757,7 @@ typedef struct {
     volatile int64_t received_bytes;
     volatile int done;
     volatile int cancel_requested;
+    PackageHttpCancel *http_cancel; /* ends the worker's request; close destroys it */
     bool succeeded;
     char error_code[48];
     char error_message[512];
@@ -774,7 +775,8 @@ typedef struct {
  * still running (a finished one is joined first), or when the thread cannot start.
  * poll reports progress and, once `finished`, the outcome with its error code and
  * message; it returns false only for a NULL session or an unsupported platform.
- * cancel asks the worker to stop; close waits for it and releases its handle. */
+ * cancel asks the worker to stop and ends its request, also one that waits on the network
+ * (#5665); close waits for it and releases its handle. */
 bool package_builder_bootstrap_python_start(
     PackageBootstrapSession *session, const PackagePrerequisite *python_item,
     const char *data_root);
@@ -797,6 +799,13 @@ NkResult package_builder_start_prerequisite_fetch(
  * while the session is not building. */
 void package_builder_request_prerequisite_cancel(
     PackageBuildSession *session, const char *cancel_file_path);
+/* For the player's close: asks a running prerequisite fetch to stop, gives it
+ * PACKAGE_PREREQUISITE_STOP_GRACE_MS to end by itself, then ends its process as
+ * package_builder_cancel does (#5665). An ended fetch does no harm: a file counts as
+ * downloaded only once its size and SHA-256 were checked, and the next fetch drops what this
+ * one left half done. Blocks for the grace and the terminate wait at most. */
+#define PACKAGE_PREREQUISITE_STOP_GRACE_MS 2000
+void package_builder_stop_prerequisite_fetch(PackageBuildSession *session);
 /* Deletes the per-user download folder, <data_root>/prerequisites. Returns false, with
  * error_code and error_message set, when data_root is missing, the path is too long, or
  * some files could not be removed. On success error_message is empty unless only

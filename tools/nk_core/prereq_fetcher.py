@@ -5,6 +5,7 @@
 from __future__ import annotations
 
 import argparse
+import contextlib
 import errno
 import hashlib
 import io
@@ -16,7 +17,7 @@ import shutil
 import sys
 import tarfile
 import tempfile
-from typing import Any, Callable
+from typing import Any, Callable, Iterator
 from urllib.parse import urljoin, urlsplit
 import zipfile
 
@@ -29,6 +30,8 @@ ProgressCallback = Callable[[str, int, int], None]
 CancelCheck = Callable[[], bool]
 REPOSITORY_ROOT = Path(__file__).resolve().parents[2]
 CHUNK_SIZE = 64 * 1024
+MERGE_BACKUP_PREFIX = ".prereq-merge-backup-"
+CANCEL_POLL_SECONDS = 0.1  # how long a download that waits on the network takes to see a cancel
 
 
 # The data folder layout of a Linux or macOS install (#324). src/core/nk_data_migrate.h has the rule,
@@ -239,6 +242,65 @@ def _install_write_error(error: OSError) -> PrerequisiteFetchError:
     )
 
 
+def _check_download_cancel(cancelled: CancelCheck | None) -> None:
+    if cancelled and cancelled():
+        raise PrerequisiteFetchError("INSTALL_CANCELLED: download cancelled by the user.")
+
+
+def _response_blocks(opener, request, cancelled: CancelCheck | None) -> Iterator[Any]:
+    """One request: yields the answer's headers, then its body in blocks.
+
+    The network calls run on a daemon thread, because a name lookup, a connection or a read can
+    wait its whole 30 seconds with nothing to interrupt it (#5665). This side asks for a cancel
+    every CANCEL_POLL_SECONDS and leaves the thread behind: it holds no file, passes nothing on
+    once ``abandoned`` is set, and does not keep the process from ending. What the thread raises
+    is raised here.
+    """
+    import queue
+    import threading
+
+    # Bounded, so a fast server never gets far ahead of the disk.
+    ready: queue.Queue[tuple[str, Any]] = queue.Queue(maxsize=4)
+    abandoned = threading.Event()
+
+    def hand_over(kind: str, value: Any) -> bool:
+        while not abandoned.is_set():
+            try:
+                ready.put((kind, value), timeout=CANCEL_POLL_SECONDS)
+                return True
+            except queue.Full:
+                continue
+        return False
+
+    def transfer() -> None:
+        try:
+            with opener.open(request, timeout=30) as response:
+                if not hand_over("data", response.headers):
+                    return
+                while block := response.read(CHUNK_SIZE):
+                    if not hand_over("data", block):
+                        return
+            hand_over("end", None)
+        except BaseException as exc:  # raised again by the reader, whatever it is
+            hand_over("error", exc)
+
+    threading.Thread(target=transfer, name="prerequisite-download", daemon=True).start()
+    try:
+        while True:
+            _check_download_cancel(cancelled)
+            try:
+                kind, value = ready.get(timeout=CANCEL_POLL_SECONDS)
+            except queue.Empty:
+                continue
+            if kind == "error":
+                raise value
+            if kind == "end":
+                return
+            yield value
+    finally:
+        abandoned.set()
+
+
 def download_verified_item(
     item: dict,
     destination: Path,
@@ -246,8 +308,13 @@ def download_verified_item(
     progress: ProgressCallback | None = None,
     retries: int = 3,
     allow_http: bool = False,
+    cancelled: CancelCheck | None = None,
 ) -> Path:
-    """Download an item to a same-directory .part, verify it, then atomically keep it."""
+    """Download an item to a same-directory .part, verify it, then atomically keep it.
+
+    ``cancelled`` is asked before each try and while one waits on the network; a cancel raises
+    INSTALL_CANCELLED and leaves no .part. A .part a killed process left is dropped here.
+    """
     url, expected_size, expected_hash, hosts = _validated_item(item, allow_http=allow_http)
     if retries < 1:
         raise ValueError("retries must be positive")
@@ -274,9 +341,11 @@ def download_verified_item(
         digest = hashlib.sha256()
         received = 0
         request = Request(url, headers={"Accept-Encoding": "identity", "User-Agent": "NakagawaRecomp/PrerequisiteFetcher"})
+        # Closed on every way out, so no try leaves its thread working for nobody.
+        blocks = _response_blocks(opener, request, cancelled)
         try:
-            with opener.open(request, timeout=30) as response:
-                response_length = response.headers.get("Content-Length")
+            with contextlib.closing(blocks):
+                response_length = next(blocks).get("Content-Length")
                 if response_length is not None:
                     try:
                         declared_size = int(response_length)
@@ -293,10 +362,7 @@ def download_verified_item(
                 except OSError as exc:
                     raise _install_write_error(exc) from exc
                 try:
-                    while True:
-                        block = response.read(CHUNK_SIZE)
-                        if not block:
-                            break
+                    for block in blocks:
                         received += len(block)
                         if received > expected_size:
                             raise PrerequisiteFetchError(
@@ -632,7 +698,7 @@ def _merge_staged_tree(source: Path, target: Path) -> None:
         directory.mkdir(parents=True, exist_ok=True)
         created_directories.extend(missing)
 
-    with tempfile.TemporaryDirectory(prefix=".prereq-merge-backup-", dir=target.parent) as backup_name:
+    with tempfile.TemporaryDirectory(prefix=MERGE_BACKUP_PREFIX, dir=target.parent) as backup_name:
         backup_root = Path(backup_name)
         try:
             for path in paths:
@@ -805,24 +871,21 @@ def _install_artifacts(
     staging_root = install_root / ".staging"
     records: dict[str, dict] = {}
 
-    def report_progress(item_id: str, received: int, expected: int) -> None:
-        if cancelled and cancelled():
-            raise PrerequisiteFetchError("INSTALL_CANCELLED: download cancelled by the user.")
-        if progress:
-            progress(item_id, received, expected)
+    # What an install that was killed had unpacked. Every file is unpacked again below, from the
+    # archives that were already checked, so nothing here is needed.
+    for leftover in (staging_root, *install_root.glob(MERGE_BACKUP_PREFIX + "*")):
+        shutil.rmtree(leftover, ignore_errors=True)
 
     for item in manifest["artifacts"]:
         if item.get("status", "ready") != "ready":
             continue
-        if cancelled and cancelled():
-            raise PrerequisiteFetchError("INSTALL_CANCELLED: download cancelled by the user.")
+        _check_download_cancel(cancelled)
         filename = item.get("filename")
         if not isinstance(filename, str) or Path(filename).name != filename or filename in {".", ".."}:
             raise PrerequisiteFetchError("MANIFEST_INVALID: artifact filename must be a simple file name.")
         archive = download_verified_item(
             item, downloads_root / item["id"] / filename,
-            progress=report_progress if progress or cancelled else None,
-            retries=retries, allow_http=allow_http,
+            progress=progress, retries=retries, allow_http=allow_http, cancelled=cancelled,
         )
         format_name = item.get("archive_format", "none")
         install_subdir = item.get("install_subdir", "msys64")

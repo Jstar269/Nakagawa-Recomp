@@ -2562,8 +2562,9 @@ static DWORD WINAPI bootstrap_python_thread(void *context) {
     }
     char verify_code[48];
     char verify_message[512];
+    PackageHttpOptions http = {NULL, session->http_cancel};
     if (!package_builder_download_verified(&session->item, session->archive_path,
-            NULL, NULL, bootstrap_report_progress, session,
+            NULL, &http, bootstrap_report_progress, session,
             verify_code, sizeof(verify_code), verify_message, sizeof(verify_message))) {
         snprintf(code, sizeof(code), "%s", verify_code[0] ? verify_code : "OFFLINE_OR_NETWORK_ERROR");
         snprintf(message, sizeof(message), "%s", verify_message[0] ? verify_message :
@@ -2955,8 +2956,14 @@ bool package_builder_bootstrap_python_start(
     n = snprintf(session->python_path, sizeof(session->python_path),
                  "%s\\python\\python.exe", session->prerequisites_root);
     if (n < 0 || (size_t)n >= sizeof(session->python_path)) return false;
+    session->http_cancel = package_http_cancel_create();
+    if (!session->http_cancel) return false;
     HANDLE thread = CreateThread(NULL, 0, bootstrap_python_thread, session, 0, NULL);
-    if (!thread) return false;
+    if (!thread) {
+        package_http_cancel_destroy(session->http_cancel);
+        session->http_cancel = NULL;
+        return false;
+    }
     session->thread_handle = thread;
     return true;
 #else
@@ -2999,7 +3006,10 @@ bool package_builder_bootstrap_python_poll(PackageBootstrapSession *session,
 
 void package_builder_bootstrap_python_cancel(PackageBootstrapSession *session) {
 #if defined(_WIN32) || defined(_WIN64)
-    if (session) InterlockedExchange((volatile LONG *)&session->cancel_requested, 1);
+    if (!session) return;
+    /* The flag first: the worker asks it why its request ended. */
+    InterlockedExchange((volatile LONG *)&session->cancel_requested, 1);
+    package_http_cancel(session->http_cancel);
 #else
     (void)session;
 #endif
@@ -3011,6 +3021,8 @@ void package_builder_bootstrap_python_close(PackageBootstrapSession *session) {
     WaitForSingleObject((HANDLE)session->thread_handle, INFINITE);
     CloseHandle((HANDLE)session->thread_handle);
     session->thread_handle = NULL;
+    package_http_cancel_destroy(session->http_cancel);
+    session->http_cancel = NULL;
 #else
     (void)session;
 #endif
@@ -4970,6 +4982,15 @@ void package_builder_cancel(PackageBuildSession *session) {
            too, as when it ends on its own. */
         if (session->is_failed) package_builder_measure_disk_at_failure(session);
     }
+}
+
+void package_builder_stop_prerequisite_fetch(PackageBuildSession *session) {
+    if (!session || !session->is_building) return;
+    package_builder_request_prerequisite_cancel(session, session->cancel_file_path);
+    /* Returns as soon as the child ends; the refresh then takes its result. */
+    (void)nk_platform_wait_process(&session->process, PACKAGE_PREREQUISITE_STOP_GRACE_MS);
+    package_builder_refresh(session);
+    package_builder_cancel(session);
 }
 
 void package_builder_host_state(const PackageBuildSession *session, PackageBuildHostState *out) {

@@ -8384,6 +8384,23 @@ class NativePlayerUiTests(unittest.TestCase):
             self.assertIn("1 KB", sizes[sizes.index("0 KB") + 1:])
             self.assertEqual(self.screens(refill)[-1][0], "build_cache")
 
+            # A server that takes the request and never answers (#5665): Refresh ends the first
+            # request at once, and closing the player ends the one that followed it. Before, both
+            # ran on until the transport gave up, 45 seconds here.
+            stalled = str(self.next_ui_run(
+                "library", (*add_events, "KEY_S",
+                            "WAIT_VIEW=settings,5000", "WAIT_LAID_OUT=5000",
+                            *self.TO_SETTINGS_BUTTONS, "KEY_RIGHT", "KEY_RETURN",
+                            "WAIT_VIEW=build_cache,5000", "WAIT_MS=400",
+                            "KEY_TAB", "KEY_TAB", "KEY_TAB", "KEY_TAB", "KEY_RETURN",
+                            "WAIT_MS=1000"),
+                drop_bytes=("source-owned.iso", iso), disc_list=disc_list,
+                settings={"download_cover_art": True},
+                env_extra={"NK_UI_TEST_COVER_ART_STALL": "1"})["stdout"])
+            self.assertEqual(stalled.count("[PLAYER_UI_TEST] cover_art_request="), 2, stalled)
+            self.assertEqual(stalled.count("[PLAYER_UI_TEST] cover_art_stall=canceled"), 2, stalled)
+            self.assertNotIn("cover_art_stall=timed_out", stalled)
+
             # 5. Unmatched / unverified disc keeps ICON0 even with Download cover art on.
             other_iso = iso[:-1] + bytes([iso[-1] ^ 1])
             unmatched_run = self.next_ui_run(

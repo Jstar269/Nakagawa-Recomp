@@ -4201,12 +4201,6 @@ static void test_cancel_keeps_a_build_that_has_not_ended(void) {
 #endif
 
 #if defined(NK_TB_HAS_KILL_WRAP)
-/* Child of test_cancel_keeps_a_build_whose_stop_was_refused: stays in the process group the
- * spawn gave it and waits for the release. */
-static int run_child_wait_for_release(const char *ready, const char *release) {
-    return child_wait_for_release(ready, release);
-}
-
 /* #4613: when the host refused the terminate's SIGTERM with any error but ESRCH, the POSIX
  * terminate cleared is_active without seeing the build end, so the cancel closed the handle
  * and stop_pending stayed false: a new start (and Remove build tools, which reads the same
@@ -5307,6 +5301,53 @@ static void test_host_state_follows_the_build(void) {
     printf("[PACKAGE_BUILDER_TEST] the host is told when a build starts, moves and ends PASS\n");
 }
 
+/* #5665: closing the player waited for the build tools' fetcher without a limit, so one stuck on its
+ * connection kept the window open. This child never looks at the cancel file; the stop leaves the
+ * signal, ends the child after its grace and returns. 10 seconds is the grace, the terminate wait
+ * and room for a busy PC; the child itself would wait CHILD_RELEASE_WAIT_MS. */
+static void test_prerequisite_stop_ends_a_fetch_that_ignores_the_cancel(void) {
+    printf("[PACKAGE_BUILDER_TEST] Subtest: closing ends a build tools fetch that is stuck\n");
+    char ready[NK_MAX_PATH];
+    char release[NK_MAX_PATH];
+    const char *root = native_test_get_root();
+    char sep = nk_platform_path_separator();
+    int n = snprintf(ready, sizeof(ready), "%s%cstuck-fetch.ready", root, sep);
+    assert(n > 0 && (size_t)n < sizeof(ready));
+    n = snprintf(release, sizeof(release), "%s%cstuck-fetch.release", root, sep);
+    assert(n > 0 && (size_t)n < sizeof(release));
+    (void)remove(ready);
+    (void)remove(release);
+    const char *child_argv[] = { s_self_executable, "--child-wait-for-release", ready, release,
+                                 NULL };
+    PackageBuildSession session;
+    package_builder_init_session(&session, "TEST80014", "Stuck Fetch Fixture");
+    n = snprintf(session.cancel_file_path, sizeof(session.cancel_file_path),
+                 "%s%cstuck-fetch.signal", root, sep);
+    assert(n > 0 && (size_t)n < sizeof(session.cancel_file_path));
+    (void)remove(session.cancel_file_path);
+    assert(nk_platform_spawn_tool(s_self_executable, child_argv, NULL, NULL, NULL,
+                                  &session.process));
+    session.is_building = true;
+    assert(wait_for_path(ready, 10000));
+
+    uint64_t before = route_now_ms();
+    package_builder_stop_prerequisite_fetch(&session);
+    assert(route_now_ms() - before < 10000u);
+    assert(nk_platform_file_exists(session.cancel_file_path));
+    assert(!session.is_building && session.is_cancelled && !session.stop_pending);
+    assert(!session.process.is_active);
+
+    /* One that ends by itself within the grace is reaped with its own result, not ended. */
+    (void)remove(ready);
+    package_builder_init_session(&session, "TEST80015", "Ending Fetch Fixture");
+    assert(touch_path(release));
+    assert(nk_platform_spawn_tool(s_self_executable, child_argv, NULL, NULL, NULL,
+                                  &session.process));
+    session.is_building = true;
+    package_builder_stop_prerequisite_fetch(&session);
+    assert(!session.is_building && !session.is_cancelled && session.exit_code == 0);
+}
+
 static void test_prerequisite_fetch_refuses_a_running_session(void) {
     printf("[PACKAGE_BUILDER_TEST] Subtest: build tools fetch refuses a running session\n");
     PackageBuildSession session;
@@ -5335,11 +5376,9 @@ int main(int argc, char *argv[]) {
         return run_child_leave_group(argv[2], argv[3]);
     }
 #endif
-#if defined(NK_TB_HAS_KILL_WRAP)
     if (argc == 4 && strcmp(argv[1], "--child-wait-for-release") == 0) {
-        return run_child_wait_for_release(argv[2], argv[3]);
+        return child_wait_for_release(argv[2], argv[3]);
     }
-#endif
     static const char *const failed_build_modes[] = {
         "--interrupted-build", "--reported-failure", "--disk-full-build",
         "--errno-28-build", "--disk-full-oserror-build", "--disk-full-make-build",
@@ -5434,6 +5473,7 @@ int main(int argc, char *argv[]) {
     test_late_pass_keeps_the_failure_message();
     test_allowed_hosts_overflow_is_named();
     test_prerequisite_fetch_refuses_a_running_session();
+    test_prerequisite_stop_ends_a_fetch_that_ignores_the_cancel();
     test_download_storage_failure_names_its_cause();
     test_build_tools_folder_failure_names_its_cause();
 #if defined(_WIN32) || defined(_WIN64)

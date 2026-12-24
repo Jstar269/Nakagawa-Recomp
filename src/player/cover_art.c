@@ -17,7 +17,8 @@
 static PackageHttpOpen resolve_transport(PackageHttpOpen transport, void **context) {
     static const PackageHttpOptions options = { NK_COVER_ART_USER_AGENT, NULL };
     if (transport) return transport;
-    if (context) *context = (void *)&options;
+    /* The caller's PackageHttpOptions carry its cancel (cover_art.h). */
+    if (context && !*context) *context = (void *)&options;
     return package_builder_native_transport();
 }
 
@@ -307,7 +308,8 @@ NkCoverArtStatus nk_cover_art_fetch_url(PackageHttpOpen transport, void *transpo
 
     memset(&response, 0, sizeof(response));
     if (!transport(transport_context, url, allowed_hosts, &response)) {
-        return NK_COVER_ART_NOT_FOUND;
+        return should_cancel && should_cancel(cancel_ctx) ? NK_COVER_ART_CANCELLED
+                                                          : NK_COVER_ART_NOT_FOUND;
     }
     /* A transport that followed redirects reports where the bytes come from; a
        host outside the allowlist is refused here, whatever the transport did. */
@@ -338,7 +340,8 @@ NkCoverArtStatus nk_cover_art_fetch_url(PackageHttpOpen transport, void *transpo
             goto cleanup;
         }
         if (!response.read || !response.read(response.context, chunk, sizeof(chunk), &bytes_read)) {
-            status = NK_COVER_ART_NOT_FOUND;
+            status = should_cancel && should_cancel(cancel_ctx) ? NK_COVER_ART_CANCELLED
+                                                                : NK_COVER_ART_NOT_FOUND;
             goto cleanup;
         }
         if (bytes_read == 0u) break;

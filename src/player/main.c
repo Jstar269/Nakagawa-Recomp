@@ -5169,7 +5169,7 @@ typedef struct PlayerCoverArtJob {
     SDL_AtomicInt cancel;
     uint64_t generation;
     PackageHttpOpen transport;
-    void *transport_context;
+    PackageHttpOptions http;      /* its cancel ends a request that waits on the network */
     NkCoverArtCacheLock cache_lock;
     struct PlayerCoverArtJob *next_retired;
     char data_root[NK_MAX_PATH];
@@ -5178,13 +5178,13 @@ typedef struct PlayerCoverArtJob {
     PlayerCoverArtWorkItem items[PLAYER_COVER_ART_BATCH_MAX];
 } PlayerCoverArtJob;
 
-/* The UI thread never joins a batch that may still be inside the transport: a
-   request can sit in WinHTTP for its full timeouts on a dead network. Turning the
-   setting off, Refresh and factory reset cancel the batch and move it to
-   `retired`; a later frame joins it once it has finished, and only shutdown
-   waits for one still running. A cancelled batch checks its cancel flag again
-   while it holds `cache_mutex`, just before it writes, so once the UI thread has
-   cancelled it and then taken the mutex, that batch never writes into the cache.
+/* The UI thread never joins a batch that may still be inside the transport. Turning
+   the setting off, Refresh and factory reset cancel the batch, which ends its request
+   too (#5665), and move it to `retired`; a later frame joins it once it has finished,
+   and only shutdown waits for one still running, for a bounded time. A cancelled
+   batch checks its cancel flag again while it holds `cache_mutex`, just before it
+   writes, so once the UI thread has cancelled it and then taken the mutex, that batch
+   never writes into the cache.
    Its results are never applied. */
 typedef struct {
     PlayerCoverArtJob *job;
@@ -5236,14 +5236,21 @@ static int SDLCALL cover_art_thread_main(void *userdata) {
         }
         NkCoverArtSource art_source = NK_COVER_ART_SOURCE_NONE;
         job->items[i].status = nk_cover_art_fetch_for_disc(
-            job->transport, job->transport_context, &dat, job->data_root,
+            job->transport, &job->http, &dat, job->data_root,
             job->items[i].disc_id, job->items[i].sha1, job->items[i].crc32,
             NULL, cover_art_cancelled, job, &job->cache_lock, &art_source);
     }
     if (loaded) nk_disc_dat_free(&dat);
     SDL_SetAtomicInt(&job->done, 1);
-    cover_art_push_event(job);
+    /* Nobody waits for the event once the player closes, and SDL may be gone by then. */
+    if (SDL_GetAtomicInt(&s_player_closing) == 0) cover_art_push_event(job);
     return 0;
+}
+
+static void player_cover_art_job_free(PlayerCoverArtJob *job) {
+    if (!job) return;
+    package_http_cancel_destroy(job->http.cancel);
+    free(job);
 }
 
 /* Cancels the running batch and hands it to `retired` without waiting for it. */
@@ -5252,7 +5259,9 @@ static void player_cover_art_retire(PlayerCoverArt *cover_art) {
     if (!cover_art || !cover_art->job) return;
     job = cover_art->job;
     cover_art->job = NULL;
+    /* The flag first: the worker asks it why its request ended. */
     SDL_SetAtomicInt(&job->cancel, 1);
+    package_http_cancel(job->http.cancel);
     job->next_retired = cover_art->retired;
     cover_art->retired = job;
 }
@@ -5271,22 +5280,33 @@ static void player_cover_art_reap(PlayerCoverArt *cover_art) {
         }
         *link = job->next_retired;
         if (job->thread) SDL_WaitThread(job->thread, NULL);
-        free(job);
+        player_cover_art_job_free(job);
     }
 }
 
-/* Shutdown: cancels and joins every batch, each bounded by the transport's own
-   timeouts (s_player_closing already makes each one stop at its next check). */
+/* Shutdown: cancels every batch, which ends its request, and joins it. Only a name lookup
+   in the system's resolver can outlast a cancel; past PLAYER_COVER_ART_CLOSE_MS the batch is
+   left to end with the process, as the update's is, and keeps what it still uses. It
+   writes nothing any more: it is cancelled. */
+#define PLAYER_COVER_ART_CLOSE_MS 2000u
 static void player_cover_art_shutdown(PlayerCoverArt *cover_art) {
+    const uint64_t deadline = SDL_GetTicks() + PLAYER_COVER_ART_CLOSE_MS;
+    bool left_running = false;
     if (!cover_art) return;
     player_cover_art_retire(cover_art);
     while (cover_art->retired) {
         PlayerCoverArtJob *job = cover_art->retired;
         cover_art->retired = job->next_retired;
+        while (SDL_GetAtomicInt(&job->done) == 0 && SDL_GetTicks() < deadline) SDL_Delay(5);
+        if (SDL_GetAtomicInt(&job->done) == 0) {
+            SDL_DetachThread(job->thread);
+            left_running = true;
+            continue;
+        }
         if (job->thread) SDL_WaitThread(job->thread, NULL);
-        free(job);
+        player_cover_art_job_free(job);
     }
-    if (cover_art->cache_mutex) {
+    if (cover_art->cache_mutex && !left_running) {
         SDL_DestroyMutex(cover_art->cache_mutex);
         cover_art->cache_mutex = NULL;
     }
@@ -5352,7 +5372,7 @@ static void player_cover_art_tick(PlayerApp *app, PlayerCoverArt *cover_art) {
             }
             if (downloaded_any) player_app_request_storage_sizes(app, false, true);
         }
-        free(job);
+        player_cover_art_job_free(job);
         cover_art->job = NULL;
     }
 
@@ -5410,6 +5430,7 @@ static void player_cover_art_tick(PlayerApp *app, PlayerCoverArt *cover_art) {
             if (!batch) return;
             batch->generation = app->cover_art_generation;
             batch->transport = player_ui_test_cover_art_transport();
+            batch->http.user_agent = NK_COVER_ART_USER_AGENT;
             snprintf(batch->data_root, sizeof(batch->data_root), "%s", data_root);
             const char *base = SDL_GetBasePath();
             if (!base || !nk_disc_bundled_dat_path(base, batch->bundled_dat,
@@ -5437,24 +5458,25 @@ static void player_cover_art_tick(PlayerApp *app, PlayerCoverArt *cover_art) {
 
     if (!batch) return;
     if (batch->count == 0u) {
-        free(batch);
+        player_cover_art_job_free(batch);
         return;
     }
     if (!cover_art->cache_mutex) cover_art->cache_mutex = SDL_CreateMutex();
-    if (cover_art->cache_mutex) {
+    batch->http.cancel = package_http_cancel_create();
+    if (cover_art->cache_mutex && batch->http.cancel) {
         batch->cache_lock.lock = cover_art_cache_lock;
         batch->cache_lock.unlock = cover_art_cache_unlock;
         batch->cache_lock.context = cover_art->cache_mutex;
         batch->thread = SDL_CreateThread(cover_art_thread_main, "nakagawa-cover-art", batch);
     }
     if (!batch->thread) {
-        /* No mutex or no thread: settle these discs until the next library sync. */
+        /* No mutex, cancel or thread: settle these discs until the next library sync. */
         for (int g = 0; g < app->game_count; g++) {
             if (app->cover_art_state[g] == PLAYER_COVER_FETCHING) {
                 app->cover_art_state[g] = PLAYER_COVER_UNAVAILABLE;
             }
         }
-        free(batch);
+        player_cover_art_job_free(batch);
         return;
     }
     cover_art->job = batch;
@@ -10378,14 +10400,7 @@ static int player_shutdown(PlayerRun *run) {
         app->prerequisite_job_started = false;
     }
     if (app->prerequisite_fetcher_started) {
-        package_builder_request_prerequisite_cancel(&app->build_session,
-            app->build_session.cancel_file_path);
-        while (app->build_session.is_building) {
-            package_builder_poll(&app->build_session, SDL_GetTicks());
-            if (app->build_session.is_building) {
-                (void)nk_platform_wait_process(&app->build_session.process, 1000);
-            }
-        }
+        package_builder_stop_prerequisite_fetch(&app->build_session);
         app->prerequisite_fetcher_started = false;
     }
     /* A package build still running stops before the player goes. Left alone

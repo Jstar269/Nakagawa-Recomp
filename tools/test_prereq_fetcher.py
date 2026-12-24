@@ -4,6 +4,7 @@
 
 from __future__ import annotations
 
+import contextlib
 import hashlib
 import errno
 import json
@@ -19,7 +20,8 @@ import shutil
 import tarfile
 import tempfile
 import threading
-from typing import Any, Callable, Literal
+import time
+from typing import Any, Callable, Iterator, Literal
 import unittest
 from unittest.mock import patch
 from urllib.parse import urlsplit
@@ -541,6 +543,103 @@ class TestPrerequisiteFetcher(unittest.TestCase):
         self.assertFalse((self.root / "cancelled.zip").exists())
         self.assertFalse((self.root / "cancelled.zip.part").exists())
 
+    @contextlib.contextmanager
+    def stalled_server(self, answer: bytes) -> Iterator[tuple[int, threading.Event]]:
+        """A loopback server that accepts one connection, sends ``answer`` and then nothing more:
+        its port, and an event set once it has. The connection stays open until the end."""
+        accepted = threading.Event()
+        finished = threading.Event()
+        with socket.create_server(("127.0.0.1", 0)) as listener:
+            def serve() -> None:
+                connection, _address = listener.accept()
+                with connection:
+                    connection.sendall(answer)
+                    accepted.set()
+                    finished.wait(60)
+
+            server = threading.Thread(target=serve, daemon=True)
+            server.start()
+            try:
+                yield listener.getsockname()[1], accepted
+            finally:
+                finished.set()
+                server.join(timeout=5)
+
+    def test_cancel_ends_a_download_whose_server_never_answers(self) -> None:
+        """#5665: a cancel was seen only when data arrived, so a stalled connection held it for up
+        to three tries of 30 seconds. 5 seconds is generous for a busy PC and far below one try."""
+        size = len(_PayloadHandler.payload)
+        part = b"HTTP/1.1 200 OK\r\nContent-Length: %d\r\n\r\n" % size + _PayloadHandler.payload[:10]
+        for name, answer in (("no answer", b""), ("a body that stops", part)):
+            with self.subTest(name), self.stalled_server(answer) as (port, accepted):
+                item = self.item()
+                item["url"] = f"http://127.0.0.1:{port}/payload"
+                started = time.monotonic()
+                with self.assertRaisesRegex(PrerequisiteFetchError, "INSTALL_CANCELLED"):
+                    install_items({"artifacts": [item]}, self.root, allow_http=True,
+                                  cancelled=accepted.is_set)
+                self.assertLess(time.monotonic() - started, 5.0)
+                self.assertEqual(list(self.root.rglob("payload.zip*")), [])
+
+    def test_cancelled_fetcher_process_ends_while_its_connection_is_stalled(self) -> None:
+        """#5665: the player waits for the process, so the process itself has to end, with the
+        read still waiting."""
+        with self.stalled_server(b"") as (port, accepted):
+            item = self.item()
+            item["url"] = f"http://127.0.0.1:{port}/payload"
+            manifest = self.root / "manifest.json"
+            manifest.write_text(json.dumps({"artifacts": [item]}), encoding="utf-8")
+            cancel = self.root / "cancel.signal"
+            progress = self.root / "progress.jsonl"
+            # main() takes HTTPS only; the loopback server is plain HTTP.
+            code = ("import functools, sys\n"
+                    "sys.path.insert(0, sys.argv.pop(1))\n"
+                    "from nk_core import prereq_fetcher as fetcher\n"
+                    "fetcher.install_items = functools.partial(fetcher.install_items, allow_http=True)\n"
+                    "raise SystemExit(fetcher.main())\n")
+            process = subprocess.Popen([
+                sys.executable, "-c", code, str(Path(__file__).resolve().parent),
+                "--manifest", str(manifest), "--data-root", str(self.root / "data"),
+                "--progress-file", str(progress), "--cancel-file", str(cancel)])
+            try:
+                self.assertTrue(accepted.wait(60), "the fetcher never connected")
+                cancel.write_text("cancel\n", encoding="utf-8")
+                self.assertEqual(process.wait(timeout=5), 2)
+            finally:
+                process.kill()
+                process.wait()
+            events = [json.loads(line) for line in progress.read_text(encoding="utf-8").splitlines()]
+            self.assertEqual(events[-1]["code"], "INSTALL_CANCELLED")
+
+    def test_a_cancel_after_a_failed_try_starts_no_further_one(self) -> None:
+        tries: list[object] = []
+
+        class RefusedOpener:
+            def open(self, request: object, timeout: float) -> object:
+                tries.append(request)
+                raise ConnectionRefusedError("synthetic refusal")
+
+        with patch("nk_core.prereq_fetcher._allow_listed_opener", return_value=RefusedOpener()):
+            with self.assertRaisesRegex(PrerequisiteFetchError, "INSTALL_CANCELLED"):
+                download_verified_item(self.item(), self.root / "payload.zip", allow_http=True,
+                                       cancelled=lambda: len(tries) == 1)
+        self.assertEqual(len(tries), 1)
+
+    def test_install_drops_what_a_killed_install_left(self) -> None:
+        """#5665: closing the player may end the fetcher at any point. The next install clears its
+        unpacked files and its .part, and finishes."""
+        install_root = self.root / "prerequisites"
+        partial = install_root / "downloads" / "python-test" / "payload.zip.part"
+        leftovers = [partial, install_root / ".staging" / "python-test-abc" / "payload" / "old",
+                     install_root / ".prereq-merge-backup-abc" / "old"]
+        for path in leftovers:
+            path.parent.mkdir(parents=True)
+            path.write_bytes(b"half")
+        install_items({"artifacts": [self.item()]}, self.root, allow_http=True)
+        self.assertTrue((install_root / "python" / "python314" / "python.exe").is_file())
+        for path in leftovers:
+            self.assertFalse(path.exists(), path)
+
     def test_cancel_before_install_leaves_no_component_files(self) -> None:
         item = self.item()
         with self.assertRaisesRegex(PrerequisiteFetchError, "INSTALL_CANCELLED"):
@@ -557,12 +656,10 @@ class TestPrerequisiteFetcher(unittest.TestCase):
             archive.writestr("python314/python.exe", b"synthetic fixture\n" * 12000)
         _PayloadHandler.payload = stream.getvalue()
         item = self.item()
-        cancel_checks = 0
 
         def cancel_during_copy() -> bool:
-            nonlocal cancel_checks
-            cancel_checks += 1
-            return cancel_checks >= 7
+            # Once the program itself is being unpacked, however often the download asked.
+            return any(self.root.glob("prerequisites/.staging/*/payload/python314/python.exe"))
 
         with self.assertRaisesRegex(PrerequisiteFetchError, "INSTALL_CANCELLED"):
             install_items({"artifacts": [item]}, self.root, allow_http=True,

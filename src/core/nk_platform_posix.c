@@ -1814,7 +1814,10 @@ static int posix_child_wait(NkProcessHandle *process, int timeout_ms) {
         if (res == pid) {
             process->is_active = false;
             if (WIFEXITED(status)) {
-                return WEXITSTATUS(status);
+                /* Kept, as posix_child_is_running keeps it: a second wait would find no child. */
+                process->cached_exit_code = WEXITSTATUS(status);
+                process->has_cached_exit = true;
+                return process->cached_exit_code;
             }
             return -1;
         }
