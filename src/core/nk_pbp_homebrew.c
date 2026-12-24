@@ -1774,7 +1774,8 @@ static bool hb_real_within(const char *path, const char *folder_real)
 static bool hb_discs_dir(char *out, size_t out_size)
 {
     char data[HB_PATH_MAX];
-    return nk_platform_get_app_data_dir(data, sizeof(data)) && hb_join(out, out_size, data, "discs");
+    return nk_platform_get_app_data_dir(data, sizeof(data)) &&
+           hb_join(out, out_size, data, "discs");
 }
 
 /* Whether the image lies in the data folder's discs/, where only the import writes images
@@ -2684,35 +2685,47 @@ bool nk_pbp_homebrew_seed_memstick(const char *iso_path, const char *folder,
     return ok;
 }
 
+/* The title a package's PARAM.SFO gives, or "" when it has none that is one line of text. */
+static void hb_package_title(const char *pbp_path, char *title, size_t title_size)
+{
+    FILE *f = nk_platform_open_regular_file(pbp_path);
+    NkIsoMetadata *meta = (NkIsoMetadata *)calloc(1u, sizeof(*meta));
+    uint8_t *sfo = NULL;
+    uint32_t size = 0;
+    NkPspCtx ctx;
+    HbPackage package;
+    title[0] = '\0';
+    nk_psp_ctx_init(&ctx, NULL);
+    if (f != NULL && meta != NULL && hb_read_package(&ctx, f, &package) == NK_PSP_OK) {
+        size = package.offsets[1] - package.offsets[0];
+        if (size > 0u && size <= HB_CHUNK) sfo = (uint8_t *)malloc(size);
+    }
+    if (sfo != NULL && hb_read_at(f, package.offsets[0], sfo, size) == 0 &&
+        nk_iso_parse_sfo_buffer(sfo, size, meta)) {
+        const char *c = meta->title_name;
+        while ((unsigned char)*c >= 0x20u && *c != 0x7F) ++c;
+        if (*c == '\0') snprintf(title, title_size, "%s", meta->title_name);
+    }
+    free(sfo);
+    free(meta);
+    if (f != NULL) fclose(f);
+}
+
 void nk_pbp_homebrew_stick_occupant(const char *folder, const char *memstick_root, char *out,
                                     size_t out_size)
 {
     char game[HB_PATH_MAX], target[HB_PATH_MAX], boot[HB_PATH_MAX];
     char name[NK_PBP_HOMEBREW_FOLDER_NAME_MAX + 1u];
+    char title[NK_MAX_TITLE_LEN] = "";
     HbSlotSpelling spelling = {folder, name, false};
     size_t skipped = 0u;
-    NkPspCtx ctx;
-    NkPbpInfo info;
     snprintf(name, sizeof(name), "%s", folder);
-    memset(&info, 0, sizeof(info));
     if (hb_game_dir(memstick_root, game, sizeof(game))) {
         (void)nk_platform_list_dir_counted(game, hb_other_spelling, &spelling, &skipped);
         if (hb_join(target, sizeof(target), game, name) &&
-            hb_join(boot, sizeof(boot), target, "EBOOT.PBP") && hb_state(boot) == HB_FILE) {
-            /* Homebrew is no PSN release, so the answer is a refusal; the title is read. */
-            nk_psp_ctx_init(&ctx, NULL);
-            (void)nk_pbp_identify_file(&ctx, boot, &info);
-        }
+            hb_join(boot, sizeof(boot), target, "EBOOT.PBP"))
+            hb_package_title(boot, title, sizeof(title));
     }
-    for (size_t i = 0, length = strlen(info.title); i < length;) {
-        size_t step = nk_utf8_char_len((const unsigned char *)info.title + i, length - i,
-                                       NK_UTF8_REJECT_C1);
-        if (step == 0u || (unsigned char)info.title[i] < 0x20u || info.title[i] == 0x7F) {
-            info.title[0] = '\0';
-            break;
-        }
-        i += step;
-    }
-    snprintf(out, out_size, "PSP/GAME/%s%s%s%s", name, info.title[0] ? " (" : "", info.title,
-             info.title[0] ? ")" : "");
+    snprintf(out, out_size, "PSP/GAME/%s%s%s%s", name, title[0] ? " (" : "", title,
+             title[0] ? ")" : "");
 }

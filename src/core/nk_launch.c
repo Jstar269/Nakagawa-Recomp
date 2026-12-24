@@ -2777,7 +2777,7 @@ static NkResult launch_start_child(NkLaunchSession *session) {
             NkPbpHomebrewStickOwner owned = nk_pbp_homebrew_stick_owner(
                 session->iso_path, homebrew_folder, session->memstick_root);
             if (owned == NK_PBP_HB_STICK_OTHER_PROGRAM || owned == NK_PBP_HB_STICK_UNREADABLE) {
-                char occupant[256];
+                char occupant[NK_MAX_TITLE_LEN + NK_PBP_HOMEBREW_FOLDER_NAME_MAX + 16u];
                 /* What could not be read is not called another program's. */
                 if (owned == NK_PBP_HB_STICK_OTHER_PROGRAM) {
                     nk_pbp_homebrew_stick_occupant(homebrew_folder, session->memstick_root,
