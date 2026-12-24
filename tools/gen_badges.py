@@ -110,7 +110,8 @@ def draw(badge: Badge) -> str:
 
 
 def _numbers(version: str) -> tuple[int, ...]:
-    return make_app_icon.numeric_version(version)[:3]
+    numbers: tuple[int, ...] = make_app_icon.numeric_version(version)
+    return numbers[:3]
 
 
 def release_badge(root: Path) -> Badge:
@@ -200,10 +201,10 @@ def with_alt_texts(readme: str, badges: dict[str, Badge]) -> str:
     """README text with each badge's title as its alt text. Every badge must be there exactly once."""
     for name, badge in badges.items():
         source = f"{BADGE_DIR.as_posix()}/{name}.svg"
-        readme, count = re.subn(rf"!\[[^\]]*\]\({re.escape(source)}\)",
-                                lambda _match, text=f"![{badge.title}]({source})": text, readme)
-        if count != 1:
-            raise BadgeError(f"README.md shows {source} {count} times, not once")
+        shown = list(re.finditer(rf"!\[[^\]]*\]\({re.escape(source)}\)", readme))
+        if len(shown) != 1:
+            raise BadgeError(f"README.md shows {source} {len(shown)} times, not once")
+        readme = f"{readme[:shown[0].start()]}![{badge.title}]({source}){readme[shown[0].end():]}"
     return readme
 
 
