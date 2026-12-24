@@ -21848,14 +21848,22 @@ static void dialog_render_drain_keys(void) {
     gui_dialog_render_test_keys();
 }
 
+/* One presented picture. A window that was just resized may refuse a present or two while its
+ * swapchain is made again; the title's next frame then shows the dialog. */
+static int dialog_render_show(const uint32_t *pixels, int resized) {
+    int shown = sdl3vk_present_rgba(pixels) == 1;
+    for (int again = 0; resized && !shown && again < 4; again++) shown = sdl3vk_present_rgba(pixels) == 1;
+    return shown;
+}
+
 /* An ordinary question and a save list after a message, both shown and answered by the person. */
-static void dialog_render_ordinary(CpuState *cpu, const uint32_t *pixels, const char *after) {
+static void dialog_render_ordinary(CpuState *cpu, const uint32_t *pixels, int resized, const char *after) {
     static const char root[] = HLE_BUILD_ROOT "/hle_dialog_after_long";
     static const char *const listed[] = { "SLOT1", "SLOT2", NULL };
     msg_ui_block(0x2c4u, 0x10u, "Delete this data?");
     expect(msg_ui_open(cpu) == 2u && sr_msgdialog_overlay_active(), after);
     gui_dialog_render_test_keys();
-    expect(sdl3vk_present_rgba(pixels) == 1 && msg_ui_frame(cpu, 0u) == 2u &&
+    expect(dialog_render_show(pixels, resized) && msg_ui_frame(cpu, 0u) == 2u &&
                sr_msgdialog_overlay_active() && !sr_dialog_ui_msg_awaiting_draw(), after);
     dialog_render_key(SDLK_RETURN);
     dialog_render_drain_keys();
@@ -21869,7 +21877,7 @@ static void dialog_render_ordinary(CpuState *cpu, const uint32_t *pixels, const 
     sdt_list(4u /* LISTLOAD */, 1u /* FIRSTLIST */, "", listed);
     expect(sd_ui_open(cpu) == 2u && sr_savelist_overlay_active(), after);
     gui_dialog_render_test_keys();
-    expect(sdl3vk_present_rgba(pixels) == 1 && sd_ui_frame(cpu, 0u) == 2u && sr_savelist_overlay_active(),
+    expect(dialog_render_show(pixels, resized) && sd_ui_frame(cpu, 0u) == 2u && sr_savelist_overlay_active(),
            after);
     dialog_render_key(SDLK_DOWN);
     dialog_render_key(SDLK_RETURN);
@@ -21909,7 +21917,7 @@ static void dialog_render_long_messages(CpuState *cpu, const uint32_t *pixels) {
         msg_ui_block(0x2c4u, cases[k].options, message);
         expect(msg_ui_open(cpu) == 2u && sr_msgdialog_overlay_active(), what);
         gui_dialog_render_test_keys();
-        expect(sdl3vk_present_rgba(pixels) == 1 && msg_ui_frame(cpu, 0u) == 2u &&
+        expect(dialog_render_show(pixels, cases[k].small) && msg_ui_frame(cpu, 0u) == 2u &&
                    sr_msgdialog_overlay_active() && !sr_dialog_ui_draw_failed() &&
                    msg_ui_pressed() == 0x5a5a5a5au, what);
         const int start = sr_msgdialog_overlay_view()->cursor;
@@ -21919,11 +21927,12 @@ static void dialog_render_long_messages(CpuState *cpu, const uint32_t *pixels) {
             dialog_render_drain_keys();
             const int first = sr_dialog_ui_msg_first();
             for (int page = 0; page < 12; page++) {
-                expect(sdl3vk_present_rgba(pixels) == 1 && msg_ui_frame(cpu, NK_PSP_BTN_DOWN_BIT) == 2u &&
+                expect(dialog_render_show(pixels, cases[k].small) &&
+                           msg_ui_frame(cpu, NK_PSP_BTN_DOWN_BIT) == 2u &&
                            osk_latched_buttons(cpu) == 0u, what);
             }
             const int last = sr_dialog_ui_msg_first();
-            expect(first > 0 && last >= first && sdl3vk_present_rgba(pixels) == 1 &&
+            expect(first > 0 && last >= first && dialog_render_show(pixels, cases[k].small) &&
                        sr_dialog_ui_msg_first() == last && last < cases[k].lines, what);
         }
         expect(sr_msgdialog_overlay_active() && sr_msgdialog_overlay_view()->cursor == start &&
@@ -21933,7 +21942,7 @@ static void dialog_render_long_messages(CpuState *cpu, const uint32_t *pixels) {
         expect(msg_ui_frame(cpu, 0u) == 2u && msg_ui_pressed() == (start ? 2u : 1u) &&
                    msg_ui_frame(cpu, 0u) == 3u, what);
         sr_hle_test_osk_slot_reset();
-        dialog_render_ordinary(cpu, pixels, what);
+        dialog_render_ordinary(cpu, pixels, cases[k].small, what);
     }
     SDL_free(windows);
 }
