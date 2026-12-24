@@ -13839,6 +13839,14 @@ static void adh_p2_loop_main_fn(CpuState *cpu) {
            "adhoc loopnet: PtpClose closes both child and listener");
     (void)t0->ops->ptp_close(t0, p0_cli);
 
+    /* pspautotests net/adhoc/ptp.expected (recorded on a PSP), PtpOpen "Other mac": another
+     * console's address as the source is 0x80410702 and makes no socket. */
+    MEM_W32(ADH_P2_LEN, 0u);
+    expect(adh_call_full(0x877f6d66u /* PtpOpen */, cpu->r[29], ADH_P2_PEER_MAC, 0x2345u,
+                         ADH_P2_PEER_MAC, 0x2345u, 1024u, 200000u, 5u, 0u) == 0x80410702u &&
+               adh(0xb9685118u /* GetPtpStat */, ADH_P2_LEN, 0u, 0u) == 0u && MEM_R32(ADH_P2_LEN) == 0u,
+           "ptp.expected \"Other mac\": PtpOpen refuses another console's address and makes no socket");
+
     /* Client-initiated PTP (PtpOpen + PtpConnect). */
     int p0_lsn = t0->ops->ptp_listen(t0, 0x4002u, 4);
     expect(p0_lsn >= 0, "adhoc loopnet: Peer 0 PTP listener opens");

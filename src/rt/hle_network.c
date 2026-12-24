@@ -2833,15 +2833,21 @@ static uint32_t h_NetAdhocPtpOpen(CpuState *s) {
         saddr[i] = MEM_R8(smac_ptr + i);
         daddr[i] = MEM_R8(dmac_ptr + i);
     }
+    /* A source address that is not the console's own is refused and makes no socket: pspautotests
+     * tests/net/adhoc/ptp.expected, PtpOpen "Other mac" (recorded on a PSP, rev
+     * 70e72391e95b4b5bf6cd7ffd7e0259f52abf9a99; corroborative, not measured by this project). What
+     * a PSP answers for its own address with only byte 0 changed is UNMEASURED, so that is
+     * accepted (is_mac_match). The recording has no such row for PtpListen. */
+    uint8_t self_mac[6];
     if (!s_adhocctl.inited || is_zero_mac(saddr) || (saddr[0] & 1u) != 0u ||
-        is_zero_mac(daddr) || (daddr[0] & 1u) != 0u)
+        is_zero_mac(daddr) || (daddr[0] & 1u) != 0u ||
+        (adhoc_local_mac(self_mac) && !is_mac_match(self_mac, saddr)))
         return SCE_NET_ADHOC_ERROR_INVALID_ADDR;
     if (sport == 0xffffu || dport == 0u || dport == 0xffffu) return SCE_NET_ADHOC_ERROR_INVALID_PORT;
     if (sport != 0u && adhoc_ptp_port_in_use(sport, 0, daddr, dport))
         return SCE_NET_ADHOC_ERROR_PORT_IN_USE;
     if (sport == 0u) sport = adhoc_alloc_ephemeral_port(1);
     if (sport == 0u) return SCE_NET_ADHOC_ERROR_SOCKET_ID_NOT_AVAIL;
-    uint8_t self_mac[6];
     if (!adhoc_local_mac(self_mac)) return SCE_NET_ERROR_INTERNAL;
     int free_idx = -1;
     for (int i = 0; i < ADHOC_MAX_SOCKETS; i++) {
