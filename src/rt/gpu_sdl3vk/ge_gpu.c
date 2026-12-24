@@ -9747,9 +9747,15 @@ static int tex_level_meets_pixels(uint32_t addr, uint32_t bufw, int w, int h, co
     const uint32_t bpp = (g->fbfmt & 3u) == 3u ? 4u : 2u;
     const int64_t row = (int64_t)(g->fbw ? g->fbw : 512u) * bpp;
     const int64_t p0 = (int64_t)vram_off(g->fbp) + px->x0 * (int64_t)bpp, wide = (px->x1 - px->x0) * (int64_t)bpp;
-    for (uint32_t line = v0 / rows; line <= v1 / rows; line++) {
+    const uint32_t l0 = v0 / rows, l1 = v1 / rows;
+    const int view = (addr & 0x00200000u) != 0u;
+    /* Most textures in VRAM lie clear of the framebuffer: their whole span says so at once. */
+    uint32_t first = vram_off(addr) + l0 * pitch + c0, span = (l1 - l0) * pitch + c1 - c0;
+    if (view) vram_view_envelope(first & 0x001FFFFFu, span, &first, &span);
+    if (p0 + (px->y1 - 1) * row + wide <= (int64_t)first || (int64_t)first + span <= p0 + px->y0 * row) return 0;
+    for (uint32_t line = l0; line <= l1; line++) {
         uint32_t off = vram_off(addr) + line * pitch + c0, bytes = c1 - c0;
-        if (addr & 0x00200000u) vram_view_envelope(off & 0x001FFFFFu, bytes, &off, &bytes);
+        if (view) vram_view_envelope(off & 0x001FFFFFu, bytes, &off, &bytes);
         /* the first drawn row that ends past the line's first byte, if it starts before its last */
         const int64_t before = (int64_t)off - p0 - wide;
         const int64_t y = before < 0 ? 0 : before / row + 1;
