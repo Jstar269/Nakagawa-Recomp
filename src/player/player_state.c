@@ -21003,16 +21003,16 @@ void player_app_rebuild_queue_step(PlayerApp *app) {
     /* First, every waiting game the queue has nothing to build for leaves the
        run, wherever it stands: gone from the library, or built some other way
        since (Rebuild all can take a game whose own rebuild still runs or is
-       still being checked: it is outdated until that ends). Neither the
-       header's numbers nor the cards' count such a game (#4311). */
+       still being checked). Its package on disk says so: the list of outdated games
+       names it until the next scan has ended (#5910). Neither the header's numbers
+       nor the cards' count such a game (#4311). */
     for (int i = queue->count - 1; i >= 0; i--) {
         const PlayerRebuildEntry *entry = &queue->entries[i];
         if (entry->state != PLAYER_REBUILD_PENDING) continue;
         int index = player_rebuild_entry_game(app, entry);
         bool rebuilt_since = !entry->pinned && entry->kind == PLAYER_QUEUE_REBUILD &&
             app->outdated.scanned && app->outdated.identity_known &&
-            index >= 0 && !player_app_game_is_outdated(app, &app->games[index]) &&
-            !player_app_selected_package_outdated(app, &app->games[index]);
+            index >= 0 && !player_app_selected_package_outdated(app, &app->games[index]);
         bool built_since = index >= 0 && entry->kind == PLAYER_QUEUE_BUILD &&
             player_app_cached_game_has_runtime(app, &app->games[index]);
         if (index < 0 || rebuilt_since || built_since) {

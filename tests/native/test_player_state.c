@@ -12558,6 +12558,13 @@ static bool queue_case_builds(const PlayerApp *app, int i) {
            strcmp(app->build_session.disc_id, queue_check_ids[i]) == 0;
 }
 
+/* The running build ends, and its package check reports to the queue. */
+static void queue_case_finish_build(PlayerApp *app, bool ok) {
+    poll_player_package_build_to_terminal(app);
+    assert(app->build_session.is_complete && !app->build_session.is_failed);
+    player_app_rebuild_queue_build_checked(app, ok);
+}
+
 /* A build started by hand while the queue's last one is still checked took its session, so
    the queue put that one back and paused. It says to wait instead. */
 static void test_queue_case_build_during_check(const char *root) {
@@ -12591,6 +12598,64 @@ static void test_queue_case_build_during_check(const char *root) {
     queue_case_end(app);
     puts("[PLAYER_STATE_TEST] a build by hand waits for the queue's package check PASS");
 }
+
+/* Rebuild all took a game whose own rebuild was still checked, and built it again: the list
+   of outdated games names it until the next scan has ended. */
+static void test_queue_case_not_built_twice(const char *root) {
+    PlayerApp *app = queue_case_begin(root, 2);
+    PlayerRebuildQueue *queue = &app->rebuild_queue;
+    NkPackageBuildIdentity current, older;
+    char disc[MAX_DISC_ID_LEN] = "";
+    uint64_t taken = 0;
+    int card = -1;
+    write_tree_file(root, "tools/analyze.py", "analyzer\n");
+    write_tree_file(root, "tools/analyze_cfg.py", "analyzer cfg\n");
+    write_tree_file(root, "tools/codegen.py", "codegen\n");
+    write_tree_file(root, "tools/title_codegen_plan.py", "planner\n");
+    write_tree_file(root, "src/rt/runtime.c", "int runtime_fixture;\n");
+    assert(nk_title_manifest_source_build_identity(root, &current));
+    older = current;
+    memset(older.runtime_source_digest, 'a', 64);
+    g_fixture_build_identity = &older;
+    for (int i = 0; i < 2; ++i) {
+        const GameRecord *game = &app->games[queue_case_game(app, i)];
+        write_runtime_package_fixture(root, game->disc_id, game->title_id,
+                                      SR_CPUSTATE_ABI_VERSION, "fixture.exe", FIXTURE_SHA256,
+                                      NULL);
+    }
+    player_app_runtime_package_cache_invalidate(app);
+    scan_outdated(app, "9.9.9-test");
+    assert(player_app_outdated_count(app) == 2);
+
+    /* The first game is rebuilt on its own page, and Rebuild all comes during its check. */
+    int own = queue_case_game(app, 0);
+    assert(player_app_start_package_build(app, own));
+    poll_player_package_build_to_terminal(app);
+    g_fixture_build_identity = &current;
+    write_runtime_package_fixture(root, app->games[own].disc_id, app->games[own].title_id,
+                                  SR_CPUSTATE_ABI_VERSION, "fixture.exe", FIXTURE_SHA256, NULL);
+    g_fixture_build_identity = NULL;
+    assert(player_app_take_build_check(app, disc, &taken, &card) && card == own);
+    assert(player_app_rebuild_all(app) && queue->count == 2);
+    player_app_rebuild_queue_step(app);
+    assert(!app->build_session.is_building);
+
+    /* The check reports, and the queue steps before the next scan has ended. */
+    player_app_build_check_reported(app);
+    player_app_rebuild_queue_step(app);
+    assert(queue_case_builds(app, 1));
+    assert(queue->count == 1);
+    queue_case_finish_build(app, true);
+    assert(!queue->active);
+    for (int i = 0; i < 2; ++i) {
+        char package[NATIVE_TEST_PATH_MAX];
+        snprintf(package, sizeof(package), "%s%cpackages%c%s", root, nk_platform_path_separator(),
+                 nk_platform_path_separator(), queue_check_ids[i]);
+        assert(test_remove_tree(package));
+    }
+    queue_case_end(app);
+    puts("[PLAYER_STATE_TEST] Rebuild all skips a game that was just rebuilt by hand PASS");
+}
 #endif
 
 static void test_queue_removed_during_check(const char *self) {
@@ -12621,6 +12686,7 @@ static void test_queue_removed_during_check(const char *self) {
     for (int scenario = CHECK_MOVED; scenario <= CHECK_REMOVED; ++scenario)
         test_queue_check_case(root, (QueueCheckCase)scenario);
     test_queue_case_build_during_check(root);
+    test_queue_case_not_built_twice(root);
     restore_environment_value("PATH", old_path, had_path);
     restore_environment_value("PYTHON", old_python, had_python);
     restore_environment_value("NAKAGAWA_TEST_PACKAGE_REBUILD_MODE", old_mode, had_mode);
