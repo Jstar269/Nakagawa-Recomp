@@ -12517,10 +12517,18 @@ void player_saves_test_fail_remove(unsigned nth) {
     s_saves_remove_calls = 0;
 }
 
-static int s_saves_aside_folder_error;
+bool (*g_player_saves_test_refuse_aside)(const char *path, bool folder);
 
-void player_saves_test_fail_aside_folder(int os_error) {
-    s_saves_aside_folder_error = os_error;
+static bool player_saves_aside_mkdir(const char *folder) {
+    if (g_player_saves_test_refuse_aside && g_player_saves_test_refuse_aside(folder, true)) {
+        return false;
+    }
+    return nk_platform_mkdir_p(folder);
+}
+
+static int player_saves_aside_rename(const char *from, const char *to) {
+    if (g_player_saves_test_refuse_aside && g_player_saves_test_refuse_aside(to, false)) return -1;
+    return player_saves_publish(from, to);
 }
 
 static bool player_saves_remove_tree(const char *path) {
@@ -12533,6 +12541,8 @@ static bool player_saves_remove_tree(const char *path) {
 #define player_saves_remove_tree(path) nk_platform_remove_tree((path), NULL)
 #define player_saves_rename nk_rename_noreplace_utf8
 #define player_saves_publish nk_rename_utf8
+#define player_saves_aside_mkdir nk_platform_mkdir_p
+#define player_saves_aside_rename nk_rename_utf8
 #define player_saves_sync_dir nk_platform_sync_dir
 #endif
 
@@ -14538,6 +14548,7 @@ typedef struct {
     char live[NK_MAX_PATH * 2];
     char aside[NK_MAX_PATH * 2];
     const char *unit;              /* the unit's path on the stick, or NULL */
+    bool apart;                    /* aside is this save's alone, not in the units' folder */
     bool moved;
 } PlayerSavesAside;
 
@@ -14547,36 +14558,62 @@ typedef enum {
     PLAYER_SAVES_ASIDE_LEFT        /* the same, but a save could not go back (its moved is set) */
 } PlayerSavesAsideResult;
 
-/* Moves one save aside, making the folder it goes into. *drive_full: that failed because the
-   drive has no room, as for the folder (#5807). */
-static bool player_saves_move_aside(const PlayerSavesAside *item, bool *drive_full) {
+/* Moves `live` to `aside`, making the folder it goes into. False: *os_error is why, or 0. */
+static bool player_saves_move_to(const char *live, const char *aside, int *os_error) {
     char parent[NK_MAX_PATH * 2];
+    *os_error = 0;
+    if (!player_path_parent_folder(aside, parent, sizeof(parent))) return false;
+    if (player_saves_aside_mkdir(parent)) {
+        if (!nk_platform_path_missing(aside)) return false;
+        if (player_saves_aside_rename(live, aside) == 0) return true;
+    }
+    *os_error = nk_platform_last_os_error();
+    return false;
+}
+
+/* Moves one save aside. A drive without a free block has no room for the folders a stick unit
+   goes into, but a rename beside `units_aside` needs none, so the unit then goes there by itself
+   (item->apart). *drive_full: neither worked, for want of room (#5807). */
+static bool player_saves_move_aside(PlayerSavesAside *item, const char *units_aside,
+                                    bool *drive_full) {
+    char base[NK_MAX_PATH * 2];
+    char aside[NK_MAX_PATH * 2];
+    const char *leaf;
+    int os_error;
+    int n;
     *drive_full = false;
-    if (!player_path_parent_folder(item->aside, parent, sizeof(parent))) return false;
-#if defined(NK_SAVES_TEST_SEAMS)
-    if (s_saves_aside_folder_error != 0) {
-        *drive_full = nk_platform_os_error_is_disk_full(s_saves_aside_folder_error);
+    if (player_saves_move_to(item->live, item->aside, &os_error)) return true;
+    if (!nk_platform_os_error_is_disk_full(os_error)) return false;
+    *drive_full = true;
+    if (item->apart) return false;
+    leaf = strrchr(item->unit, '/');
+    n = snprintf(base, sizeof(base), "%s-%s", units_aside, leaf ? leaf + 1 : item->unit);
+    if (n <= 0 || (size_t)n >= sizeof(base) ||
+        !player_saves_free_path(aside, sizeof(aside), base, "", 1u, 99u)) {
         return false;
     }
-#endif
-    if (nk_platform_mkdir_p(parent)) {
-        if (!nk_platform_path_missing(item->aside)) return false;
-        if (player_saves_publish(item->live, item->aside) == 0) return true;
+    if (!player_saves_move_to(item->live, aside, &os_error)) {
+        /* A name too long to stand beside the stick would have fitted in the folder. */
+        *drive_full = nk_platform_os_error_is_disk_full(os_error) ||
+                      nk_platform_os_error_is_path_too_long(os_error);
+        return false;
     }
-    *drive_full = nk_platform_os_error_is_disk_full(nk_platform_last_os_error());
-    return false;
+    memcpy(item->aside, aside, sizeof(aside));
+    item->apart = true;
+    return true;
 }
 
 /* A removal deletes a title's saves together or not at all (#4947). A save a program has open
    cannot move, so all of them move aside before the first is deleted, and one that cannot
    (*refused, and *drive_full as above) sends the others back. */
 static PlayerSavesAsideResult player_saves_set_aside(PlayerSavesAside *items, size_t count,
-                                                     size_t *refused, bool *drive_full) {
+                                                     const char *units_aside, size_t *refused,
+                                                     bool *drive_full) {
     size_t i;
     PlayerSavesAsideResult result = PLAYER_SAVES_ASIDE_PUT_BACK;
     for (i = 0; i < count; ++i) {
         if (nk_platform_path_missing(items[i].live)) continue;
-        if (!player_saves_move_aside(&items[i], drive_full)) break;
+        if (!player_saves_move_aside(&items[i], units_aside, drive_full)) break;
         items[i].moved = true;
     }
     if (i == count) return PLAYER_SAVES_ASIDE_ALL;
@@ -14640,7 +14677,7 @@ static void player_saves_no_aside_name(PlayerApp *app, const PlayerSavesAside *i
 }
 
 /* The title's shared units and the unclaimed ones stay. Its own ones move aside outside the
-   stick, where no game lists them, into one folder. */
+   stick, where no game lists them, into one folder, or beside it on a full drive. */
 static bool player_saves_remove_all(PlayerApp *app, const struct PlayerStick *stick,
                                     const PlayerRemovalPlan *plan, bool backup,
                                     bool folders_backed_up, const char *stamp,
@@ -14699,6 +14736,7 @@ static bool player_saves_remove_all(PlayerApp *app, const struct PlayerStick *st
     for (size_t i = 0; i < plan->path_count; ++i) {
         PlayerSavesAside *item = &items[count];
         if (!plan->paths[i].saves) continue;
+        item->apart = true;
         snprintf(item->live, sizeof(item->live), "%s", plan->paths[i].path);
         if (!player_saves_folder_aside(plan, item->live, stamp, item->aside,
                                        sizeof(item->aside))) {
@@ -14707,13 +14745,16 @@ static bool player_saves_remove_all(PlayerApp *app, const struct PlayerStick *st
         }
         ++count;
     }
-    moved = player_saves_set_aside(items, count, &refused, &drive_full);
+    moved = player_saves_set_aside(items, count, units_aside, &refused, &drive_full);
     if (moved != PLAYER_SAVES_ASIDE_ALL) {
-        for (size_t i = 0; i < on_stick; ++i) units_left = units_left || items[i].moved;
+        for (size_t i = 0; i < on_stick; ++i) {
+            units_left = units_left || (items[i].moved && !items[i].apart);
+        }
         if (units_left) player_saves_name_note(left, sizeof(left), &named, units_aside);
         else if (on_stick > 0u) (void)nk_platform_remove_tree(units_aside, NULL);
-        for (size_t i = on_stick; i < count; ++i) {
-            if (items[i].moved) player_saves_name_note(left, sizeof(left), &named, items[i].aside);
+        for (size_t i = 0; i < count; ++i) {
+            if (items[i].moved && items[i].apart)
+                player_saves_name_note(left, sizeof(left), &named, items[i].aside);
         }
         if (moved == PLAYER_SAVES_ASIDE_LEFT) {
             player_saves_error(error, error_size, "Not all saves could be deleted, so the game "
@@ -14733,8 +14774,8 @@ static bool player_saves_remove_all(PlayerApp *app, const struct PlayerStick *st
     }
     if (on_stick > 0u && !player_saves_remove_tree(units_aside))
         player_saves_name_note(left, sizeof(left), &named, units_aside);
-    for (size_t i = on_stick; i < count; ++i) {
-        if (items[i].moved && !player_saves_remove_tree(items[i].aside))
+    for (size_t i = 0; i < count; ++i) {
+        if (items[i].moved && items[i].apart && !player_saves_remove_tree(items[i].aside))
             player_saves_name_note(left, sizeof(left), &named, items[i].aside);
     }
     if (named > 0u) {

@@ -1150,7 +1150,8 @@ int nk_platform_last_os_error(void);
    leaves an older error in place. */
 void nk_platform_clear_stream_error(void);
 int nk_platform_last_stream_error(void);
-/* Whether an OS error code says that the disk is full, or that a path is too long. */
+/* Whether an OS error code says that the disk, or the user's share of it, is full, or that a
+   path is too long. */
 bool nk_platform_os_error_is_disk_full(int os_error);
 bool nk_platform_os_error_is_path_too_long(int os_error);
 

@@ -2060,9 +2060,9 @@ void player_saves_test_fail_sync_dir(unsigned nth);
 /* The same for the deletes of the saves Remove from library moved aside (#4947): the nth from
    now fails and deletes nothing, as a file another program holds would; 0 turns it off. */
 void player_saves_test_fail_remove(unsigned nth);
-/* While os_error is not 0, no folder can be made for the saves a removal moves aside, for that
-   reason: a full drive (#5807). */
-void player_saves_test_fail_aside_folder(int os_error);
+/* Asked before a removal makes a folder for a save it moves aside (`folder`), and before it moves
+   one to `path`. True refuses it, after setting the system's error as the refused call would. */
+extern bool (*g_player_saves_test_refuse_aside)(const char *path, bool folder);
 /* Called with the folder at the start of every backup, before the writer looks at it, so a test
    can change the saves between an action's own look at them and the backup (#4946). */
 extern void (*g_player_saves_test_before_backup)(const char *folder);

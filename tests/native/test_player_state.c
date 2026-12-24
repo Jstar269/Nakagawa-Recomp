@@ -4942,6 +4942,11 @@ static void test_platform_seam_answers_for_this_host(void) {
         assert(!nk_platform_os_error_is_path_too_long(stream_error));
         assert(!nk_platform_os_error_is_disk_full(0));
         assert(!nk_platform_os_error_is_path_too_long(0));
+#if !defined(_WIN32) && !defined(_WIN64)
+        /* A user over a disk quota has no room either (#5807). */
+        assert(nk_platform_os_error_is_disk_full(ENOSPC));
+        assert(nk_platform_os_error_is_disk_full(EDQUOT));
+#endif
     }
 
     /* A system font, when the backend finds one, is a file that opens. */
@@ -16055,8 +16060,46 @@ static void test_saves_removal_stops_when_the_backup_finds_nothing(void) {
     printf("PASS: saves: a removal stops when its backup finds the saves gone\n");
 }
 
+/* The system's errors a removal meets when it moves a stick save aside, each 0 for none: at the
+   folders the saves go into, at a move into those, and at a move of one save by itself. */
+#if defined(_WIN32) || defined(_WIN64)
+#define SAVES_TEST_FULL ERROR_DISK_FULL
+#define SAVES_TEST_HELD ERROR_ACCESS_DENIED
+#else
+#define SAVES_TEST_FULL ENOSPC
+#define SAVES_TEST_HELD EACCES
+#endif
+typedef struct {
+    int folder;
+    int inside;
+    int apart;
+} SavesTestAsideErrors;
+static SavesTestAsideErrors s_saves_test_aside_errors;
+
+static bool saves_test_refuse_aside(const char *path, bool folder) {
+    const char *mine = strstr(path, "-remove-");
+    const bool inside = mine && strstr(mine, "PSP") != NULL;
+    const int os_error = !folder ? (inside ? s_saves_test_aside_errors.inside
+                                           : s_saves_test_aside_errors.apart)
+                                 : inside ? s_saves_test_aside_errors.folder : 0;
+    if (os_error == 0) return false;
+#if defined(_WIN32) || defined(_WIN64)
+    SetLastError((DWORD)os_error);
+#else
+    errno = os_error;
+#endif
+    return true;
+}
+
+static void saves_test_aside_errors(int folder, int inside, int apart) {
+    s_saves_test_aside_errors = (SavesTestAsideErrors){folder, inside, apart};
+    g_player_saves_test_refuse_aside =
+        folder != 0 || inside != 0 || apart != 0 ? saves_test_refuse_aside : NULL;
+}
+
 /* Makes every backup of the title fail for the reason `why`: a full drive, a save past what one
-   backup holds in `folder` (by bytes, or by files when many), a file where the backup folder
+   backup holds in `folder` (by bytes, or by files when many), folders deeper there than a backup
+   can name, a file where the backup folder
    goes, or a backup folder that cannot be put on the disk. Again with false: they work. */
 static void saves_test_stop_backups(PlayerNoBackup why, bool stop, const char *backups,
                                     const char *folder, bool many) {
@@ -16065,6 +16108,18 @@ static void saves_test_stop_backups(PlayerNoBackup why, bool stop, const char *b
         nk_zip_test_fail(NK_ZIP_SEAM_SYNC_FAIL, stop ? NK_ZIP_TEST_EVERY : 0u);
     } else if (why == PLAYER_NO_BACKUP_UNCHECKED) {
         player_saves_test_fail_sync_dir(stop ? 1u : 0u);
+    } else if (why == PLAYER_NO_BACKUP_NAME) {
+        removal_test_path(path, sizeof(path), folder, "DEEP", NULL, NULL);
+        if (!stop) {
+            assert(nk_platform_remove_tree(path, NULL));
+            return;
+        }
+        for (unsigned depth = 0u; depth < NK_ZIP_MAX_DEPTH; ++depth) {
+            const size_t used = strlen(path);
+            assert(snprintf(path + used, sizeof(path) - used, "%cD", nk_platform_path_separator()) ==
+                   2);
+        }
+        assert(nk_platform_mkdir_p(path));
     } else if (why == PLAYER_NO_BACKUP_FOLDER) {
         char parent[NK_MAX_PATH];
         (void)nk_platform_remove_tree(backups, NULL);
@@ -16100,12 +16155,13 @@ static void saves_test_stop_backups(PlayerNoBackup why, bool stop, const char *b
 
 static const PlayerNoBackup k_saves_test_no_backup[] = {
     PLAYER_NO_BACKUP_DRIVE_FULL, PLAYER_NO_BACKUP_TOO_BIG, PLAYER_NO_BACKUP_FOLDER,
-    PLAYER_NO_BACKUP_UNCHECKED
+    PLAYER_NO_BACKUP_UNCHECKED, PLAYER_NO_BACKUP_NAME
 };
 /* The approved line for each of them. */
 static const char *const k_saves_test_no_backup_text[] = {
     "There isn't enough free space.", "The saves are too big to back up.",
-    "Nakagawa can't write to the backup folder.", "The backup couldn't be checked."
+    "Nakagawa can't write to the backup folder.", "The backup couldn't be checked.",
+    "One save has a name that can't be backed up."
 };
 #define SAVES_TEST_NO_BACKUPS (sizeof(k_saves_test_no_backup) / sizeof(k_saves_test_no_backup[0]))
 
@@ -16147,7 +16203,7 @@ static void test_saves_removal_asks_when_no_backup_can_be_made(void) {
         assert(app->game_count == 1 && !nk_platform_dir_exists(f.package));
         assert(!nk_platform_dir_exists(f.saves) && !nk_platform_dir_exists(f.memstick));
         assert(!nk_platform_dir_exists(f.discs));
-        if (why != PLAYER_NO_BACKUP_TOO_BIG)
+        if (why != PLAYER_NO_BACKUP_TOO_BIG && why != PLAYER_NO_BACKUP_NAME)
             saves_test_stop_backups(why, false, backups, f.saves, false);
         remove(app->library.library_path);
         free(app);
@@ -17040,42 +17096,53 @@ static void test_saves_ready_stick_removal_asks_when_no_backup_can_be_made(void)
         assert(stick_test_has_text(s.paths.stick, own_data, "own old"));
 
         if (why == PLAYER_NO_BACKUP_DRIVE_FULL) {
-            /* The drive has no room for the folder the saves move into either: nothing goes, and
-               the message gives that reason. Any other reason keeps the usual message.
-               Failing before: it said to close programs that use the save. */
-#ifdef _WIN32
-            const int reasons[] = {ERROR_DISK_FULL, ERROR_ACCESS_DENIED};
-#else
-            const int reasons[] = {ENOSPC, EACCES};
-#endif
-            static const char *const says[] = {
-                "couldn't be moved aside, so nothing was removed. There isn't enough free space.",
+            /* A save that cannot move for want of room says so, whichever call found it, and any
+               other reason keeps the usual message; nothing goes.
+               Failing before: it always said to close programs that use the save. */
+            static const char k_full[] =
+                "couldn't be moved aside, so nothing was removed. There isn't enough free space.";
+            static const char k_held[] =
                 "couldn't be deleted, so nothing was removed. Close programs that use it and try "
-                "again."
+                "again.";
+            const struct {
+                SavesTestAsideErrors errors;
+                const char *says;
+            } cases[] = {
+                {{SAVES_TEST_FULL, 0, SAVES_TEST_FULL}, k_full},
+                {{0, SAVES_TEST_FULL, SAVES_TEST_FULL}, k_full},
+                {{SAVES_TEST_FULL, 0, SAVES_TEST_HELD}, k_held},
+                {{SAVES_TEST_HELD, 0, 0}, k_held},
+                {{0, SAVES_TEST_HELD, 0}, k_held},
             };
-            for (size_t r = 0; r < sizeof(says) / sizeof(says[0]); ++r) {
+            for (size_t c = 0; c < sizeof(cases) / sizeof(cases[0]); ++c) {
                 char expected[PLAYER_ERROR_DETAILS_MAX];
-                player_saves_test_fail_aside_folder(reasons[r]);
+                saves_test_aside_errors(cases[c].errors.folder, cases[c].errors.inside,
+                                        cases[c].errors.apart);
                 assert(!player_app_remove_game_and_data(
                     s.app, 0, PLAYER_REMOVE_ALSO_SAVES | PLAYER_REMOVE_WITHOUT_BACKUP, error,
                     sizeof(error)));
-                player_saves_test_fail_aside_folder(0);
-                snprintf(expected, sizeof(expected), "\"%s\" %s", strrchr(s.own, '/') + 1, says[r]);
+                snprintf(expected, sizeof(expected), "\"%s\" %s", strrchr(s.own, '/') + 1,
+                         cases[c].says);
                 assert(strcmp(error, expected) == 0);
                 assert(s.app->remove_ask.why == PLAYER_NO_BACKUP_NONE && s.app->game_count == 2);
                 assert(stick_test_has_text(s.paths.stick, own_data, "own old"));
                 assert(saves_test_entries_containing(s.f.saves_root, "-remove-") == 0u);
             }
+            /* No room for the folders alone: the removal below still works.
+               Failing before: nothing was removed until the player freed some space. */
+            saves_test_aside_errors(SAVES_TEST_FULL, 0, 0);
         }
         assert(player_app_remove_game_and_data(
             s.app, 0, PLAYER_REMOVE_ALSO_SAVES | PLAYER_REMOVE_WITHOUT_BACKUP, error,
             sizeof(error)));
         assert(s.app->remove_ask.why == PLAYER_NO_BACKUP_NONE && s.app->game_count == 1);
         assert(stick_test_missing(s.paths.stick, s.own));
+        assert(saves_test_entries_containing(s.f.saves_root, "-remove-") == 0u);
         assert(stick_test_has_text(s.paths.stick, "PSP/SAVEDATA/SHARED01/DATA.BIN", "shared"));
         assert(stick_test_has_text(s.paths.stick, "PSP/SAVEDATA/STRAY00001/DATA.BIN", "nobody's"));
         assert(nk_platform_dir_exists(s.other_old));
-        if (why != PLAYER_NO_BACKUP_TOO_BIG)
+        saves_test_aside_errors(0, 0, 0);
+        if (why != PLAYER_NO_BACKUP_TOO_BIG && why != PLAYER_NO_BACKUP_NAME)
             saves_test_stop_backups(why, false, s.backups, own, true);
         stick_fixture_free(&s);
     }
@@ -17163,6 +17230,45 @@ static void test_saves_ready_stick_removal_is_all_or_nothing(void) {
     assert(nk_platform_remove_tree(left, NULL));
     stick_test_file(s.paths.stick, own_data, "own old");
     stick_test_file(s.paths.stick, new_data, "own new");
+
+    /* The same with no room for the folders (#5807): each save moves aside by itself, one that
+       cannot go back is named by its own path, and so is one that cannot be deleted. */
+    for (unsigned stop = 0u; stop < 3u; ++stop) {
+        SavesTestNamed find = {".SVD02744-remove-", ""};
+        saves_test_aside_errors(SAVES_TEST_FULL, 0, 0);
+        if (stop == 0u) player_saves_test_fail_rename(4u);
+        else if (stop == 1u) player_saves_test_fail_renames_from(4u);
+        else player_saves_test_fail_remove(2u); /* the first is the units' folder, never made */
+        assert(!player_app_remove_game_and_data(s.app, 0, PLAYER_REMOVE_ALSO_SAVES, error,
+                                                sizeof(error)));
+        player_saves_test_fail_rename(0u);
+        player_saves_test_fail_remove(0u);
+        saves_test_aside_errors(0, 0, 0);
+        assert(s.app->game_count == 2 && nk_platform_dir_exists(s.f.package));
+        assert(saves_test_entries_containing(s.f.saves_root, "-remove-") == (stop ? 1u : 0u));
+        if (stop == 0u) {
+            assert(strstr(error, "couldn't be deleted, so nothing was removed.") != NULL);
+        } else {
+            assert(nk_platform_list_dir(s.f.saves_root, saves_test_find_named, &find) &&
+                   find.name[0] && strstr(find.name, "-SVD02744DATA0") != NULL);
+            removal_test_path(left, sizeof(left), s.f.saves_root, find.name, NULL, NULL);
+            snprintf(expected, sizeof(expected),
+                     stop == 1u ? "Not all saves could be deleted, so the game wasn't removed. Some "
+                                  "are now in %s. A full backup was made first."
+                                : "The saves were removed, but %s couldn't be deleted. Delete it "
+                                  "yourself, then remove the game again. A full backup was made "
+                                  "first.", left);
+            assert(strcmp(error, expected) == 0);
+            assert(stick_test_has_text(left, "DATA.BIN", "own old") ||
+                   stick_test_has_text(left, "DATA.BIN", "own new"));
+            assert(nk_platform_remove_tree(left, NULL));
+            stick_test_file(s.paths.stick, own_data, "own old");
+            stick_test_file(s.paths.stick, new_data, "own new");
+        }
+        assert(stick_test_has_text(s.paths.stick, own_data, "own old"));
+        assert(stick_test_has_text(s.paths.stick, new_data, "own new"));
+    }
+    assert(nk_platform_mkdir_p(s.f.memstick));
 
     /* Both are off the stick and their folder cannot be deleted: the message names it. */
     player_saves_test_fail_remove(1u);

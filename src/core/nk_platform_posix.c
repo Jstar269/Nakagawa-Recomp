@@ -2913,6 +2913,9 @@ int nk_platform_last_stream_error(void) {
 }
 
 bool nk_platform_os_error_is_disk_full(int os_error) {
+#if defined(EDQUOT)
+    if (os_error == EDQUOT) return true;
+#endif
     return os_error == ENOSPC;
 }
 
