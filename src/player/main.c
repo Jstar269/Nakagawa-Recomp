@@ -575,6 +575,7 @@ static void content_import_start(PlayerApp *app, const char *uri, PlayerFontPick
         return;
     }
     s_content_import = job;
+    app->disc_copy_running = !font;
 }
 
 static void content_import_shutdown(PlayerApp *app) {
@@ -583,6 +584,7 @@ static void content_import_shutdown(PlayerApp *app) {
     SDL_Thread *thread = job->thread;
     SDL_SetAtomicInt(&job->cancelled, 1);
     s_content_import = NULL;
+    app->disc_copy_running = false;
     /* SDL_IOStream cannot interrupt a synchronous provider call. Transfer
      * ownership of a running job to the worker, including its stream and
      * lease. The worker rolls back when I/O returns, or startup recovers it. */
@@ -643,10 +645,12 @@ static void content_import_poll(PlayerApp *app) {
         }
         return;
     }
-    /* A copy that is ready opens its page once the removal's card is gone. */
+    /* Fonts that are ready are reported once the removal's card is gone. A disc never waits
+       here: no removal starts while one is copied (player_app_removal_blocker). */
     if (player_app_removal_running(app)) return;
     SDL_WaitThread(job->thread, NULL);
     s_content_import = NULL;
+    app->disc_copy_running = false;
     app->content_import_notice[0] = '\0';
     if (current && !content_import_cancelled(job)) {
         if (job->font) {
@@ -4349,6 +4353,12 @@ static void player_package_status_finish(PlayerApp *app,
                                          bool *build_check_pending) {
     if (!app || !job_slot || !*job_slot) return;
     PlayerPackageStatusJob *job = *job_slot;
+    /* A result after a build goes into the library, which a removal is changing: it waits, and
+       player_package_status_recover_lost_handoff takes it once the removal is over (#5531). */
+    if (player_app_removal_running(app)) {
+        SDL_SetAtomicInt(&job->handoff_failed, 1);
+        return;
+    }
     if (job->thread) {
         SDL_WaitThread(job->thread, NULL);
         job->thread = NULL;

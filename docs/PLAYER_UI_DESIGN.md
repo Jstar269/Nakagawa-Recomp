@@ -642,7 +642,8 @@ those folders (the saves and the disc copy only when their boxes are ticked), an
 A worker does it, and the card stays up while it runs (#5531): "Removing *title*…", then what it does now ("Files
 deleted: *count*", or "Checking the disc copy: *percent*" while an imported copy is read whole before it goes),
 "Keep Nakagawa open until this is done." and both buttons off. Presses made meanwhile do nothing, then or on the
-library that follows. No game, build, disc check or added disc starts until it is over. The library's own entry
+library that follows. No game, build, disc check or added disc starts until it is over. An imported copy
+that goes waits on "Getting ready…", before anything is deleted, while a declined copy is still being checked. The library's own entry
 goes after the files, so a removal that fails, or that closing the player stopped at a file, leaves the game in the
 library, and the next Remove takes up the rest. A disc copy that is no longer what Nakagawa wrote, or is in use,
 stays, and the library says so. Focus lands on the tile that took the removed title's place, or on the add

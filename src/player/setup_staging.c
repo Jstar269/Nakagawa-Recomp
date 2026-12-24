@@ -35,6 +35,7 @@
 #include <fcntl.h>
 #include <sys/file.h>
 #include <sys/stat.h>
+#include <time.h>
 #include <unistd.h>
 #endif
 
@@ -2316,19 +2317,67 @@ bool player_stage_check_imported_disc(const char *path, PlayerStageImportStepFn 
            stage_import_match_record(actual, &record, step, step_ctx, proof) == STAGE_IMPORT_MATCHED_FILE;
 }
 
-bool player_stage_remove_imported_disc(const char *path) {
-    PlayerStageImportProof proof;
-    return player_stage_check_imported_disc(path, NULL, NULL, &proof) &&
-           player_stage_remove_checked_import(path, &proof);
+struct PlayerStageImportHold {
+    PlayerStageLock lock;
+    char lock_path[NK_MAX_PATH]; /* the lock keeps a pointer to it */
+};
+
+#define STAGE_IMPORT_HOLD_POLL_MS 20u
+
+static void stage_import_hold_pause(void) {
+#if defined(_WIN32) || defined(_WIN64)
+    Sleep(STAGE_IMPORT_HOLD_POLL_MS);
+#else
+    struct timespec pause = { 0, (long)STAGE_IMPORT_HOLD_POLL_MS * 1000000L };
+    (void)nanosleep(&pause, NULL);
+#endif
 }
 
-bool player_stage_remove_checked_import(const char *path, const PlayerStageImportProof *proof) {
-    char dir[NK_MAX_PATH], actual[NK_MAX_PATH], digest[NK_MAX_PATH], lock_path[NK_MAX_PATH];
-    if (!proof) return false;
-    if (!stage_import_disc_path(path, dir, actual, digest) ||
-        !stage_title_join(lock_path, sizeof(lock_path), dir, ".import.lock")) return false;
-    PlayerStageLock lock;
-    if (stage_lock_acquire(dir, lock_path, &lock) != 1) return false;
+int player_stage_hold_imports(PlayerStageImportHold **hold, unsigned wait_ms,
+                              bool (*go_on)(void *ctx), void *go_on_ctx) {
+    char root[NK_MAX_PATH], dir[NK_MAX_PATH];
+    if (!hold) return -1;
+    *hold = NULL;
+    if (!nk_platform_get_app_data_dir(root, sizeof(root)) ||
+        !stage_title_join(dir, sizeof(dir), root, "imports") ||
+        !stage_import_directory_owned(dir)) return -1;
+    PlayerStageImportHold *held = calloc(1, sizeof(*held));
+    if (!held) return -1;
+    int acquired = -1;
+    if (stage_title_join(held->lock_path, sizeof(held->lock_path), dir, ".import.lock")) {
+        unsigned waited = 0u;
+        while ((acquired = stage_lock_acquire(dir, held->lock_path, &held->lock)) == 0 &&
+               waited < wait_ms && (!go_on || go_on(go_on_ctx))) {
+            stage_import_hold_pause();
+            waited += STAGE_IMPORT_HOLD_POLL_MS;
+        }
+    }
+    if (acquired == 1) *hold = held;
+    else free(held);
+    return acquired;
+}
+
+void player_stage_release_imports(PlayerStageImportHold *hold) {
+    if (!hold) return;
+    stage_lock_release(&hold->lock);
+    free(hold);
+}
+
+bool player_stage_remove_imported_disc(const char *path) {
+    PlayerStageImportProof proof;
+    PlayerStageImportHold *hold = NULL;
+    if (!player_stage_path_is_imported_disc(path) ||
+        player_stage_hold_imports(&hold, 0u, NULL, NULL) != 1) return false;
+    bool ok = player_stage_check_imported_disc(path, NULL, NULL, &proof) &&
+              player_stage_remove_checked_import(path, &proof, hold);
+    player_stage_release_imports(hold);
+    return ok;
+}
+
+bool player_stage_remove_checked_import(const char *path, const PlayerStageImportProof *proof,
+                                        const PlayerStageImportHold *hold) {
+    char dir[NK_MAX_PATH], actual[NK_MAX_PATH], digest[NK_MAX_PATH];
+    if (!proof || !hold || !stage_import_disc_path(path, dir, actual, digest)) return false;
     /* The bytes were read just before this. They still are the checked ones when the file is
      * the same and has not changed since; a volume that keeps no change time cannot say so,
      * and there the file is read again. */
@@ -2341,9 +2390,7 @@ bool player_stage_remove_checked_import(const char *path, const PlayerStageImpor
                            now.file_id == proof->file_id
                      : stage_import_match_record(actual, &record, NULL, NULL, NULL) ==
                            STAGE_IMPORT_MATCHED_FILE);
-    bool ok = same && nk_remove_utf8(actual) == 0 &&
-              nk_platform_sync_dir(dir) && nk_remove_utf8(digest) == 0 &&
-              nk_platform_sync_dir(dir);
-    stage_lock_release(&lock);
-    return ok;
+    return same && nk_remove_utf8(actual) == 0 &&
+           nk_platform_sync_dir(dir) && nk_remove_utf8(digest) == 0 &&
+           nk_platform_sync_dir(dir);
 }

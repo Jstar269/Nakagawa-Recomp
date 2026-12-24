@@ -5950,6 +5950,8 @@ bool player_app_logs_dir(char *out, size_t out_size) {
     return nk_platform_get_path(NK_PATH_LOGS, out, out_size) && nk_platform_mkdir_p(out);
 }
 
+static const char s_removal_waits_for_copy[] = "Wait for the disc copy to finish first.";
+
 const char *player_app_removal_blocker(const PlayerApp *app, int game_index) {
     if (!app || game_index < 0 || game_index >= app->game_count) return "The game is not in the library.";
     const GameRecord *game = &app->games[game_index];
@@ -5957,7 +5959,9 @@ const char *player_app_removal_blocker(const PlayerApp *app, int game_index) {
     if (!player_removal_disc_id_ok(game->disc_id)) return "This game's disc ID cannot name a folder.";
     if (app->is_game_running || app->launch_pending) return "Stop the game first.";
     if (app->build_session.is_building) return "Wait for the package build to finish first.";
-    if (app->wizard.is_extracting) return "Wait for the disc copy to finish first.";
+    /* A picked disc's copy holds the imports lock until its page is left, and that page waits
+       for a removal's end: a removal waiting for the lock would never get it (#5531). */
+    if (app->wizard.is_extracting || app->disc_copy_running) return s_removal_waits_for_copy;
     if (app->removal.running) return NK_UI_STR(REMOVE_OTHER_RUNNING);
     return NULL;
 }
@@ -6049,11 +6053,11 @@ static void player_removal_measure(PlayerRemovalPlan *plan, bool (*stop)(void *c
     }
 }
 
-/* Lists packages/ for one title's enhanced builds: the folders named prefix
-   ("<DISC>-enhanced-") and a valid variant. */
 static size_t player_list_save_units(const PlayerApp *app, int game_index, PlayerSaveUnit *out,
                                      size_t cap, PlayerSaveUnitSummary *summary, bool sizes);
 
+/* Lists packages/ for one title's enhanced builds: the folders named prefix
+   ("<DISC>-enhanced-") and a valid variant. */
 typedef struct {
     PlayerRemovalPlan *plan;
     const char *build_root;
@@ -6319,6 +6323,10 @@ static bool player_removal_import_read(void *ctx, uint64_t done, uint64_t total)
     return player_removal_step((PlayerRemovalWork *)ctx, PLAYER_REMOVAL_CHECKING_DISC, percent);
 }
 
+static bool player_removal_waits(void *ctx) {
+    return player_removal_step((PlayerRemovalWork *)ctx, PLAYER_REMOVAL_STARTING, 0);
+}
+
 static const char *player_path_base_name(const char *path);
 static void player_shorten_file_name(const char *name, char *out, size_t out_size);
 
@@ -6349,6 +6357,15 @@ static bool player_removal_run(PlayerRemovalWork *work, char *error, size_t erro
         if (error && error_size) {
             snprintf(error, error_size, "The folders for this game could not be listed.");
         }
+        return false;
+    }
+    /* An imported copy goes only under the imports lock, which a declined copy keeps while it is
+       read whole on another worker. It is waited for here, while nothing is deleted yet: once
+       the game has left the library no Remove would come back for a copy left behind (#5531). */
+    if ((plan.imported_discs[0][0] || plan.imported_discs[1][0]) &&
+        player_stage_hold_imports(&work->imports, work->imports_wait_ms, player_removal_waits,
+                                  work) == 0) {
+        if (error && error_size) snprintf(error, error_size, "%s", s_removal_waits_for_copy);
         return false;
     }
     /* Saves on the shared stick (#2744): a removal with them waits for a READY stick, whose
@@ -6490,7 +6507,8 @@ static bool player_removal_run(PlayerRemovalWork *work, char *error, size_t erro
         if (i > 0 && player_stage_same_import_path(imports[0], imports[1])) continue;
         if (!player_stage_path_is_imported_disc(imports[i]) ||
             player_library_uses_import(app, imports[i], &game)) continue;
-        checked[i] = player_stage_check_imported_disc(imports[i], player_removal_import_read, work,
+        checked[i] = work->imports &&
+                     player_stage_check_imported_disc(imports[i], player_removal_import_read, work,
                                                       &proofs[i]);
         if (work->stopped) return false;
         if (!checked[i]) player_removal_kept_disc(work, imports[i]);
@@ -6511,7 +6529,7 @@ static bool player_removal_run(PlayerRemovalWork *work, char *error, size_t erro
     }
     for (size_t i = 0; i < 2u; ++i) {
         if (!checked[i] || player_library_uses_import(app, imports[i], NULL)) continue;
-        if (!player_stage_remove_checked_import(imports[i], &proofs[i]))
+        if (!player_stage_remove_checked_import(imports[i], &proofs[i], work->imports))
             player_removal_kept_disc(work, imports[i]);
     }
     if (on_stick) {
@@ -6538,6 +6556,9 @@ PlayerApp *player_app_worker_copy(const PlayerApp *app) {
     return copy;
 }
 
+/* A 2 GB copy on slow storage is read well within this. */
+#define PLAYER_REMOVAL_IMPORTS_WAIT_MS (10u * 60u * 1000u)
+
 bool player_app_removal_begin(PlayerApp *app, int game_index, unsigned also,
                               PlayerRemovalWork *work, char *error, size_t error_size) {
     if (error && error_size) error[0] = '\0';
@@ -6559,6 +6580,7 @@ bool player_app_removal_begin(PlayerApp *app, int game_index, unsigned also,
     work->app->library_notice[0] = '\0';
     work->game_index = game_index;
     work->also = also;
+    work->imports_wait_ms = PLAYER_REMOVAL_IMPORTS_WAIT_MS;
     player_app_save_stamp_now(work->stamp, sizeof(work->stamp));
     memset(&app->removal, 0, sizeof(app->removal));
     app->removal.running = true;
@@ -6571,6 +6593,8 @@ void player_removal_work_run(PlayerRemovalWork *work) {
     if (!work || !work->app) return;
     work->error[0] = '\0';
     work->ok = player_removal_run(work, work->error, sizeof(work->error));
+    player_stage_release_imports(work->imports);
+    work->imports = NULL;
     if (work->stopped)
         snprintf(work->error, sizeof(work->error), "%s", NK_UI_STR(REMOVE_STOPPED));
 }
@@ -6586,8 +6610,8 @@ bool player_app_removal_finish(PlayerApp *app, PlayerRemovalWork *work, char *er
         snprintf(app->library_notice, sizeof(app->library_notice), "%s",
                  work->app->library_notice);
     }
-    /* Nothing else writes the library while a removal runs (player_app_removal_running), so
-       the copy's, which the file took or refused, is the library now. */
+    /* Nothing else writes the library while a removal runs (main.c holds what would, see
+       player_app_removal_running), so the copy's, which the file took or refused, is the library now. */
     if (work->library_written) {
         memcpy(&app->library, &work->app->library, sizeof(app->library));
         if (work->ok) player_app_sync_removed(app);
@@ -6607,6 +6631,7 @@ bool player_app_remove_game_and_data(PlayerApp *app, int game_index, unsigned al
                                      char *error, size_t error_size) {
     PlayerRemovalWork work;
     if (!player_app_removal_begin(app, game_index, also, &work, error, error_size)) return false;
+    work.imports_wait_ms = 0u; /* the thread that would wait may be the one that has the lock */
     player_removal_work_run(&work);
     return player_app_removal_finish(app, &work, error, error_size);
 }

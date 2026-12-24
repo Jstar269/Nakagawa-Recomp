@@ -1394,6 +1394,23 @@ class PaceAndPlayPausedWiringSourceTests(unittest.TestCase):
                          "gui.c sets the play-paused state outside enter and leave")
 
 
+class RemovalPackageCheckWiringSourceTests(unittest.TestCase):
+    """main.c holds a package check's result while a game is removed (review of #5531)."""
+
+    def test_a_check_that_ends_during_a_removal_is_taken_after_it(self) -> None:
+        """The result can write the library, whose older copy the removal's end puts back. The
+        frame's recovery of a lost completion takes the held result. Failing-before: the result
+        was applied while the removal ran."""
+        source = (ROOT / "src" / "player" / "main.c").read_text(encoding="utf-8")
+        finish = source.split("static void player_package_status_finish(", 1)[1].split("\n}", 1)[0]
+        held = ("if (player_app_removal_running(app)) {\n"
+                "        SDL_SetAtomicInt(&job->handoff_failed, 1);\n        return;")
+        self.assertIn(held, finish)
+        self.assertLess(finish.index(held), finish.index("SDL_WaitThread("))
+        recover = source.split("static void player_package_status_recover_lost_handoff(", 1)[1]
+        self.assertIn("handoff_failed)) return;", recover.split("\n}", 1)[0])
+
+
 class LauncherControllerSelectionWiringSourceTests(unittest.TestCase):
     """#4287 with #4481: the launcher chooses a controller over a remote and labels the pad it
     chose with its recognised name. No harness attaches SDL devices to the launcher, so these
@@ -12290,6 +12307,8 @@ class NativePlayerUiTests(unittest.TestCase):
             env_extra={"NK_UI_TEST_REMOVE_HOLD_MS": "60000", "NK_UI_TEST_PAGE_TEXT": "1"})
         self.assertIn("Keep Nakagawa open", str(run["stdout"]), "the removal was running")
         self.assertLess(time.monotonic() - started, 50.0, "closing does not wait for its end")
+        self.assertNotIn("Closing without waiting for the removal", str(run["stderr"]),
+                         "the removal was told to stop, not left behind at the bound")
         self.assertEqual({name: data for name, data in run["save_fixture"].items()
                           if name in saves}, saves)
 

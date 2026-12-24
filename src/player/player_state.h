@@ -1497,6 +1497,8 @@ struct PlayerApp {
        the launcher's loop runs (declines_on_worker); elsewhere it is finished at once. */
     PlayerStageImportLease *declined_content_import;
     bool declines_on_worker;
+    /* main.c's worker copies a picked disc into the imports folder, whose lock it holds. */
+    bool disc_copy_running;
     char content_import_notice[96];
     /* The Fonts & System step requests the host folder dialog for PSP font import through
        this flag; the event loop in main.c opens it. */
@@ -1942,9 +1944,13 @@ typedef struct {
     int game_index;
     unsigned also;
     char stamp[24];       /* the backup's, taken before the worker starts */
-    /* Called on the worker after each file deleted and while the disc copy is read. False
-       stops the removal at that point. What is left stays the game's: it is still in the
-       library, and the next Remove takes the rest. Once the library's entry goes, only the
+    /* How long an imported disc copy that goes waits for another copy's check, which holds the
+       imports lock. It waits before anything is deleted, and refuses the removal after that. */
+    unsigned imports_wait_ms;
+    PlayerStageImportHold *imports; /* the lock, from then to the end of the run */
+    /* Called on the worker while it waits for another copy's check, after each file deleted and
+       while the disc copy is read. False stops the removal at that point. What is left stays
+       the game's: it is still in the library, and the next Remove takes the rest. Once the library's entry goes, only the
        deletion of the checked disc copy follows, and nothing asks any more. */
     bool (*step)(void *context, PlayerRemovalPhase phase, uint32_t files, int percent);
     void *step_context;
@@ -1964,7 +1970,8 @@ void player_removal_work_run(PlayerRemovalWork *work);
 bool player_app_removal_finish(PlayerApp *app, PlayerRemovalWork *work, char *error,
                                size_t error_size);
 /* From begin to finish. No game, build or disc check starts then, and nothing else writes the
- * library: main.c holds a check's result and a picked or dropped disc until it is over. */
+ * library: main.c holds a disc or package check's result and a picked or dropped disc until it
+ * is over. */
 bool player_app_removal_running(const PlayerApp *app);
 /* A copy of the app for a worker that only reads it; free() releases it. What its pointers
  * name still belongs to the app. NULL without memory. */

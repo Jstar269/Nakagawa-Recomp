@@ -1279,7 +1279,8 @@ interrupted copy. A disc already saved in the library keeps its copy. Title remo
 imported copy it will reclaim, by its write record, its identity and its size. Before it deletes the copy, the
 removal's worker reads all of it once and checks it against the record. Files without a matching record stay in
 place. A declined copy is checked and deleted on a worker too; closing the launcher waits at most ten seconds for
-it, and then the next startup recovers it.
+it, and then the next startup recovers it. A removal that deletes an imported copy waits for that worker before it
+deletes anything, and cannot start while a picked disc is still being copied.
 
 SDL can stop the copy between stream reads. It offers no way to interrupt a provider call
 already in progress, so closing the launcher detaches a worker still in such a call and records

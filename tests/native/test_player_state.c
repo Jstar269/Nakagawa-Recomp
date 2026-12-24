@@ -9695,6 +9695,10 @@ static void test_build_queue(PlayerApp *app, const char *user_root) {
     nk_ps_set_env("NAKAGAWA_TEST_PACKAGE_REBUILD_MODE", "failure");
     app->active_view = VIEW_LIBRARY;
     app->last_error.error_code[0] = '\0';
+    app->removal.running = true;                                   /* not while a game is removed (#5531) */
+    player_app_rebuild_queue_step(app);
+    assert(!app->build_session.is_building && queue->entries[0].state == PLAYER_REBUILD_PENDING);
+    app->removal.running = false;
     player_app_rebuild_queue_step(app);
     assert(app->build_session.is_building && app->active_view == VIEW_LIBRARY);
     assert(queue->entries[0].state == PLAYER_REBUILD_ACTIVE);
@@ -16655,6 +16659,9 @@ static void test_removal_of_many_files_stops_and_resumes(void) {
     PlayerDiscCheckItem item;
     assert(!player_app_disc_check_take(app, &item, NULL) && app->disc_check.count == 1);
     app->disc_check.count = 0;
+    assert(!player_app_factory_reset(app, "20261224-000000"));
+    assert(app->active_view == VIEW_ERROR && nk_platform_dir_exists(f.games));
+    app->active_view = VIEW_LIBRARY;
 
     player_removal_work_run(&work);
     assert(app->game_count == 2 && player_app_removal_running(app));
@@ -29026,6 +29033,104 @@ static void test_content_uri_remove_reads_once(void) {
     free(app);
 }
 
+/* A removal whose steps are asked while a declined copy still holds the imports lock. */
+typedef struct {
+    PlayerStageImportLease *lease;
+    const char *package;      /* a folder the removal deletes: still there while it waits */
+    unsigned waits, finish_at, stop_at;
+} DeclinedWaitProbe;
+
+static bool test_removal_waits_for_declined(void *context, PlayerRemovalPhase phase, uint32_t files,
+                                            int percent) {
+    DeclinedWaitProbe *probe = (DeclinedWaitProbe *)context;
+    (void)percent;
+    if (!probe->lease) return true;
+    assert(phase == PLAYER_REMOVAL_STARTING && files == 0u);
+    assert(nk_platform_dir_exists(probe->package));
+    probe->waits++;
+    if (probe->stop_at && probe->waits >= probe->stop_at) return false;
+    if (probe->finish_at && probe->waits >= probe->finish_at) {
+        assert(player_stage_finish_import(probe->lease, false));
+        probe->lease = NULL;
+    }
+    return true;
+}
+
+/* Review of #5531: a declined copy holds the imports lock while another worker reads it. A
+ * removal whose own disc copy goes waits for it before it deletes anything; closing ends the
+ * wait, and a wait that runs out refuses the removal with the game and its files untouched. A
+ * picked disc that is still being copied refuses it at once.
+ *
+ * Failing before: the game left the library, its copy could not be locked and stayed on the
+ * disk, and no later Remove or start took it. */
+static void test_content_uri_remove_waits_for_declined(void) {
+    RemovalFixture f;
+    removal_fixture_make(&f, "WAT05531");
+    PlayerApp *app = removal_test_app(&f, "WAT05531");
+    char dir[NK_MAX_PATH], path[NK_MAX_PATH], digest[NK_MAX_PATH], declined[NK_MAX_PATH];
+    char sha[65], error[NK_MAX_PATH + 512];
+    test_content_uri_path(dir, f.data_root, "imports");
+    TestContentUriStream stream = { kImportAbc, sizeof(kImportAbc), 0, NULL };
+    PlayerStageImportOptions options = {
+        .max_bytes = sizeof(kImportAbc), .expected_bytes = sizeof(kImportAbc), .keep_digest = true,
+    };
+    assert(test_content_uri_copy(dir, "Mine.iso", &stream, &options, path, sha, error));
+    test_content_uri_path(digest, dir, ".Mine.iso.sha256");
+    snprintf(app->games[0].source_image_path, sizeof(app->games[0].source_image_path), "%s", path);
+    snprintf(app->library.entries[0].source_image_path, sizeof(app->library.entries[0].source_image_path), "%s", path);
+    assert(nk_library_save(&app->library, NULL) == NK_OK);
+    DeclinedWaitProbe probe = { .package = f.package };
+    options.lease = &probe.lease;
+    options.library_path = app->library.library_path;
+    stream.pos = 0;
+    assert(test_content_uri_copy(dir, "Declined.iso", &stream, &options, declined, sha, error));
+
+    PlayerRemovalWork work;
+    for (int stop = 0; stop < 2; ++stop) {
+        if (stop) {
+            assert(player_app_removal_begin(app, 0, 0u, &work, error, sizeof(error)));
+            assert(work.imports_wait_ms > 0u);
+            probe.waits = 0u;
+            probe.stop_at = 4u;
+            work.step = test_removal_waits_for_declined;
+            work.step_context = &probe;
+            player_removal_work_run(&work);
+            assert(!player_app_removal_finish(app, &work, error, sizeof(error)));
+            assert(probe.waits == 4u && strstr(error, "Choose Remove again") != NULL);
+        } else {
+            assert(!player_app_remove_game_and_data(app, 0, 0u, error, sizeof(error)));
+            assert(strstr(error, "Wait for the disc copy") != NULL);
+        }
+        assert(app->game_count == 2 && nk_library_find_by_disc_id(&app->library, "WAT05531") != NULL);
+        assert(nk_platform_dir_exists(f.package) && nk_platform_dir_exists(f.games));
+        assert(nk_platform_file_exists(path) && nk_platform_file_exists(digest));
+        assert(!app->library_notice[0]);
+    }
+
+    app->disc_copy_running = true;
+    assert(player_app_removal_blocker(app, 0) != NULL);
+    assert(!player_app_removal_begin(app, 0, 0u, &work, error, sizeof(error)));
+    app->disc_copy_running = false;
+
+    assert(player_app_removal_begin(app, 0, 0u, &work, error, sizeof(error)));
+    probe.waits = probe.stop_at = 0u;
+    probe.finish_at = 4u;
+    work.step = test_removal_waits_for_declined;
+    work.step_context = &probe;
+    player_removal_work_run(&work);
+    assert(player_app_removal_finish(app, &work, error, sizeof(error)));
+    assert(probe.waits == 4u && !probe.lease && !app->library_notice[0]);
+    assert(app->game_count == 1 && nk_platform_path_missing(f.package));
+    assert(nk_platform_path_missing(path) && nk_platform_path_missing(digest));
+    assert(nk_platform_path_missing(declined));
+    /* The lock is free again. */
+    stream.pos = 0;
+    options.lease = NULL;
+    assert(test_content_uri_copy(dir, "After.iso", &stream, &options, path, sha, error));
+    assert(player_stage_remove_imported_disc(path) && nk_platform_path_missing(path));
+    free(app);
+}
+
 /* #5531: in the launcher a declined copy is handed to a worker: declining reads nothing, and
  * the worker's finish checks the copy and deletes it. Failing before: it was read there. */
 static void test_content_uri_declined_waits_for_worker(void) {
@@ -29112,6 +29217,39 @@ static void test_content_uri_outside_imports(void) {
     assert(!player_stage_remove_imported_disc(other));
     assert(nk_platform_file_exists(path) && nk_platform_file_exists(digest));
     assert(nk_platform_file_exists(other));
+}
+
+/* Review of #5531: a copy written over in place, at the same size, after its check and before
+ * the deletion is not the checked file any more. The deletion refuses it, and refuses without
+ * the imports lock. */
+static void test_content_uri_rewritten_after_check(void) {
+    char root[NK_MAX_PATH], dir[NK_MAX_PATH], path[NK_MAX_PATH], digest[NK_MAX_PATH];
+    char sha[65], error[256];
+    assert(nk_platform_get_app_data_dir(root, sizeof(root)));
+    test_content_uri_path(dir, root, "imports");
+    TestContentUriStream stream = { kImportAbc, sizeof(kImportAbc), 0, NULL };
+    PlayerStageImportOptions options = {
+        .max_bytes = sizeof(kImportAbc), .expected_bytes = sizeof(kImportAbc), .keep_digest = true,
+    };
+    assert(test_content_uri_copy(dir, "Checked.iso", &stream, &options, path, sha, error));
+    test_content_uri_path(digest, dir, ".Checked.iso.sha256");
+    PlayerStageImportHold *hold = NULL;
+    PlayerStageImportProof proof;
+    assert(player_stage_hold_imports(&hold, 0u, NULL, NULL) == 1 && hold);
+    assert(player_stage_check_imported_disc(path, NULL, NULL, &proof));
+    assert(!player_stage_remove_checked_import(path, &proof, NULL));
+    /* A volume stamps changes in steps of a few milliseconds. */
+#if defined(_WIN32) || defined(_WIN64)
+    Sleep(100);
+#else
+    struct timespec delay = { .tv_sec = 0, .tv_nsec = 100 * 1000 * 1000 };
+    (void)nanosleep(&delay, NULL);
+#endif
+    FILE *file = nk_fopen_utf8(path, "r+b");
+    assert(file && fwrite("abd", 1, 3, file) == 3 && fclose(file) == 0);
+    assert(!player_stage_remove_checked_import(path, &proof, hold));
+    assert(nk_platform_file_exists(path) && nk_platform_file_exists(digest));
+    player_stage_release_imports(hold);
 }
 
 /* An import renamed together with its record is no longer that import: the
@@ -29472,10 +29610,12 @@ static bool test_content_uri_import_verified(const char *only) {
 #ifdef NK_PLAYER_STATE_TEST_SEAMS
         { "remove-reads-once", test_content_uri_remove_reads_once },
         { "declined-on-worker", test_content_uri_declined_waits_for_worker },
+        { "remove-waits-for-declined", test_content_uri_remove_waits_for_declined },
 #endif
         { "shared-import", test_content_uri_shared_import },
         { "outside-imports", test_content_uri_outside_imports },
         { "renamed-import", test_content_uri_renamed_import },
+        { "rewritten-after-check", test_content_uri_rewritten_after_check },
     };
     bool ran = false;
     for (size_t i = 0; i < sizeof(cases)/sizeof(cases[0]); ++i) {

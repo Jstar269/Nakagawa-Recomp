@@ -166,9 +166,19 @@ typedef bool (*PlayerStageImportStepFn)(void *ctx, uint64_t done, uint64_t total
  * wrote, cannot be read, or the step stopped it. */
 bool player_stage_check_imported_disc(const char *path, PlayerStageImportStepFn step, void *step_ctx,
                                       PlayerStageImportProof *proof);
-/* Deletes the checked copy and its record, when the file is still the one that was checked. */
-bool player_stage_remove_checked_import(const char *path, const PlayerStageImportProof *proof);
-/* Both, one after the other. */
+/* The imports lock, held over a check and the deletion after it. An import that is being copied,
+ * or one that was declined and is still being read, holds the same lock (#5531). */
+typedef struct PlayerStageImportHold PlayerStageImportHold;
+/* Takes the lock, waiting up to wait_ms for whoever has it; go_on is asked meanwhile, and false
+ * ends the wait. 1 = held, 0 = another still has it, -1 = the lock cannot be taken at all. */
+int player_stage_hold_imports(PlayerStageImportHold **hold, unsigned wait_ms,
+                              bool (*go_on)(void *ctx), void *go_on_ctx);
+void player_stage_release_imports(PlayerStageImportHold *hold);
+/* Deletes the checked copy and its record, when the file is still the one that was checked.
+ * Only under the imports lock. */
+bool player_stage_remove_checked_import(const char *path, const PlayerStageImportProof *proof,
+                                        const PlayerStageImportHold *hold);
+/* All of it at once: the lock without a wait, the check and the deletion. */
 bool player_stage_remove_imported_disc(const char *path);
 #ifdef NK_PLAYER_STATE_TEST_SEAMS
 /* Every byte the full check has read in this process. */

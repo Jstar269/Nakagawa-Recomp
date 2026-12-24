@@ -1540,6 +1540,12 @@ class AndroidAppContractTests(unittest.TestCase):
         discard = main.split("static void content_import_discard_shutdown(PlayerApp *app) {", 1)[1]
         self.assertIn("player_wait_done(&s_import_discard->done)", discard.split("\n}", 1)[0])
         self.assertIn("SDL_DetachThread(s_import_discard->thread);", discard.split("\n}", 1)[0])
+        # A copy holds the imports lock a removal needs, so no removal starts during one (#5531).
+        start = main.split("static void content_import_start(PlayerApp *app,", 1)[1].split("\n}", 1)[0]
+        self.assertIn("app->disc_copy_running = !font;", start)
+        poll = main.split("static void content_import_poll(PlayerApp *app) {", 1)[1].split("\n}", 1)[0]
+        for ended in (shutdown, poll):
+            self.assertIn("s_content_import = NULL;\n    app->disc_copy_running = false;", ended)
         self.assertIn("player_queue_picked_disc((unsigned)(uintptr_t)userdata, filelist[0], false);", main)
         # The font picker's whole list is queued, not its first path alone (#4031).
         self.assertIn("PlayerFontPick *pick = player_font_pick_from_list(filelist);", main)
