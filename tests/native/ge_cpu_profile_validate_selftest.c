@@ -2710,7 +2710,16 @@ static void test_ge_line_ties(void) {
         /* ln-long-back of PSP-GE-FAMILY-001 (#5718): a PSP leaves out the pixel whose left corner a
          * flat line starts on when it runs left. The far end lies off the screen there. */
         {"left from a pixel's left corner", {50.0f, 9.5f, 10.0f, 9.5f}, 40, {49, 9}, {10, 9}},
+        /* The same start at other slopes is taken to do the same, not measured. */
+        {"left and down from a pixel's left corner", {12.0f, 6.5f, 4.0f, 9.0f}, 8, {11, 6}, {4, 8}},
+        {"left and up from a pixel's left corner", {12.0f, 6.5f, 4.0f, 4.0f}, 8, {11, 6}, {4, 4}},
         {"up from a pixel's top corner", {9.5f, 50.0f, 9.5f, 10.0f}, 40, {9, 49}, {9, 10}},
+        /* Out across a lower left edge from a start on it, and up to an end on an upper right edge: not
+         * measured, and without the ninth pixel a strip with its corner there has a gap. */
+        {"left from a lower left edge", {12.25f, 6.75f, 4.0f, 6.75f}, 9, {12, 6}, {4, 6}},
+        {"down from a lower left edge", {6.25f, 4.75f, 6.25f, 13.0f}, 9, {6, 4}, {6, 12}},
+        {"right to an upper right edge", {4.0f, 6.25f, 12.75f, 6.25f}, 9, {4, 6}, {12, 6}},
+        {"up to an upper right edge", {6.75f, 13.0f, 6.75f, 4.25f}, 9, {6, 12}, {6, 4}},
     };
     int px[80][2], before[80][2];
     char name[96];

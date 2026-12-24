@@ -317,13 +317,24 @@ static inline void ge_sprite_axis(float a, float b, float ca, float cb,
  *     pixel out: the step toward +x gives that, one toward -x does not. A horizontal line that runs left from
  *     exactly a pixel's left corner leaves that pixel out too (ln-long-back of PSP-GE-FAMILY-001, which
  *     arrives with #5718): the step would draw it, so ge_line_draws makes that case an exception.
- *   - UNMEASURED: the side a segment at exactly 45 degrees falls on when it runs between two pixels at
- *     every step, (100.5, 100) to (140.5, 140), and whether a segment that runs left draws the pixel
- *     whose left corner it ends on. This file draws both: with the step toward +x for every other
- *     segment, segments that share a corner then leave no gap, whichever way they run.
- *     A probe settles it with four lines in both directions, vertices as drawn here, each blended so
- *     that a pixel drawn twice shows: (4.5, 4) to (12.5, 12), (4, 4.5) to (12, 12.5), (12, 6.5) to
- *     (4, 6.5) and (12, 4.5) to (4, 12.5); and the strip (12, 6.5), (8, 6.5), (4, 6.5).
+ *   - UNMEASURED, each chosen so that segments that share a corner leave no gap, whichever way they run:
+ *     1. The side a segment at exactly 45 degrees falls on when it runs between two pixels at every step,
+ *        (100.5, 100) to (140.5, 140).
+ *     2. Whether a segment that runs left draws the pixel whose left corner it ends on. Here it does.
+ *     3. Whether a segment that starts on a lower left edge and leaves across it, to the left or down, draws
+ *        that pixel. Here it does, because a segment that ends there leaves the pixel out (py13). But
+ *        ln-long-back starts on the corner at the end of that edge and leaves its pixel out, so a PSP may do
+ *        that along the whole edge.
+ *     4. Whether a segment that ends on an upper right edge, coming across it from the left or from below,
+ *        draws that pixel. Here it does, because a segment that starts there leaves the pixel out.
+ *     3 and 4 need no special slope: they add a pixel to ordinary segments, horizontal and vertical ones too.
+ *     A probe settles all four, vertices as drawn here, each segment blended so that a pixel drawn twice
+ *     shows. In both directions: (4.5, 4) to (12.5, 12) and (4, 4.5) to (12, 12.5) for 1; (12, 6.5) to
+ *     (4, 6.5), (12, 4.5) to (4, 12.5) and (12, 6.5) to (4, 9) for 2 and the exception's slopes;
+ *     (12.25, 6.75) to (4, 6.75) and (6.25, 4.75) to (6.25, 13) for 3; (4, 6.25) to (12.75, 6.25) and
+ *     (6.75, 13) to (6.75, 4.25) for 4.
+ *     Then the strips (12, 6.5), (8, 6.5), (4, 6.5); (15, 6.75), (12.25, 6.75), (4, 6.75); and
+ *     (4, 6.25), (12.75, 6.25), (15, 6.25).
  *
  * Along its major axis a segment draws one pixel per pixel column (or row) it crosses, and only
  * the first and last can be left out, so the rule reduces to a first pixel and a count. All
@@ -420,7 +431,8 @@ static inline int ge_line_row(float ax, float ay, float bx, float by, int xmajor
 }
 
 /* Is the segment x-major? Its length on the 1/16 grid decides, and a 45-degree segment steps along
- * x (the pixel set does not depend on the axis; the antialiased texel step does). */
+ * x. For such a segment the axis decides the antialiased texel step, and the pixels only when it runs
+ * left and ends on a pixel's left corner, an exception ge_line_draws makes for x-major segments. */
 static inline int ge_line_xmajor(float ax, float ay, float bx, float by) {
     const int64_t dx = ge_line_grid32(bx) - ge_line_grid32(ax), dy = ge_line_grid32(by) - ge_line_grid32(ay);
     return (dx < 0 ? -dx : dx) >= (dy < 0 ? -dy : dy);
