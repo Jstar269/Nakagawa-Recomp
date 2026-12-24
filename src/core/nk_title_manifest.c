@@ -7457,8 +7457,9 @@ static BundleResult bundle_write_entries(FILE *in, const BundleEntry *entries, u
         memcpy(folder, entries[i].name, folder_length);
         folder[folder_length] = '\0';
         if (!package_join_path(parent, sizeof(parent), stage, folder)) return BUNDLE_WRITE_FAILED;
-        if (!nk_platform_mkdir_p_private(parent)) return bundle_create_failure(stage, entries[i].name);
-        FILE *out = nk_platform_fopen_private(path, "wbx");
+        if (bundle_step_fails() || !nk_platform_mkdir_p_private(parent))
+            return bundle_create_failure(stage, entries[i].name);
+        FILE *out = bundle_step_fails() ? NULL : nk_platform_fopen_private(path, "wbx");
         if (!out) return bundle_create_failure(stage, entries[i].name);
         NkSha256 ctx;
         nk_sha256_init(&ctx);

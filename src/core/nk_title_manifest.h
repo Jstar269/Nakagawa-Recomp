@@ -557,7 +557,8 @@ bool nk_package_build_identity_equal(const NkPackageBuildIdentity *a,
 typedef void (*NkPackageValidationCheckpointFn)(void *ctx);
 void nk_title_manifest_test_set_validation_checkpoint(
     NkPackageValidationCheckpointFn checkpoint, void *ctx);
-/* Fail the nth write or move of nk_title_manifest_unpack_android_file (0 turns it off). */
+/* Fail the nth folder or file creation, write or move of nk_title_manifest_unpack_android_file
+   (0 turns it off). */
 void nk_title_manifest_test_fail_android_file_step(unsigned step);
 /* Folders for which this returns false are as unusable as one another user owns (#5535). */
 extern bool (*nk_title_manifest_test_folder_usable)(const char *path);

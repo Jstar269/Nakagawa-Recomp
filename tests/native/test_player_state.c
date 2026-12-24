@@ -7270,7 +7270,8 @@ static void test_android_exported_file_unpacks_and_refuses(void) {
     }
 
 #if defined(NK_TITLE_MANIFEST_TEST_SEAMS)
-    /* A write or move that fails half way puts the inbox back as it was, whichever step it is. */
+    /* A creation, write or move that fails half way puts the inbox back as it was, whichever step
+       it is. The file is good and nothing is in the way, so the device is at fault (#5085). */
     BundleTestFile changed[] = {
         {"packages/TEST00042/completion-manifest.json", "{\"other\":true}"},
         {"packages/TEST00042/modules/b.bin", "bbb"},
@@ -7278,7 +7279,8 @@ static void test_android_exported_file_unpacks_and_refuses(void) {
     };
     uint8_t *other = bundle_test_build(changed, 3, "TEST00042", &size);
     write_binary_file(file, other, size);
-    for (unsigned step = 1; step <= 8; step++) {
+    const unsigned steps = 3u * 3u + 2u * 2u; /* three entries, and each folder's two moves */
+    for (unsigned step = 1; step <= steps + 1u; step++) {
         char before[65], after[65];
         bundle_test_tree_digest(inbox, before);
         nk_title_manifest_test_fail_android_file_step(step);
@@ -7287,12 +7289,15 @@ static void test_android_exported_file_unpacks_and_refuses(void) {
         bundle_test_tree_digest(inbox, after);
         snprintf(path, sizeof(path), "%s/.unpack", inbox);
         if (ok) {
-            assert(strcmp(before, after) != 0);
+            assert(strcmp(before, after) != 0 && step == steps + 1u);
             break; /* past the last step: it succeeded, and the inbox now holds the other build */
         }
-        assert(error[0] && strcmp(before, after) == 0 && nk_platform_path_missing(path));
+        if (strcmp(error, NK_UI_EN_ANDROID_FILE_WRITE_FAILED) != 0)
+            fprintf(stderr, "exported file step %u: %s\n", step, error);
+        assert(strcmp(error, NK_UI_EN_ANDROID_FILE_WRITE_FAILED) == 0);
+        assert(strcmp(before, after) == 0 && nk_platform_path_missing(path));
         assert(nk_title_manifest_inspect_inbox(inbox, "TEST00042") == NK_INBOX_READY);
-        assert(step < 8);
+        assert(step <= steps);
     }
     free(other);
 #endif
