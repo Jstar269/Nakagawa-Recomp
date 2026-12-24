@@ -337,6 +337,8 @@ NkUiTextBackend nk_ui_text_fixed(void);
 #define NK_UI_EN_LIBRARY_DROP_LONG_PATH_BODY "The file you dropped (%s) is in a folder too deep for Nakagawa to read, so it wasn't added. Move it to a shorter path and drop it again."
 #define NK_UI_EN_LIBRARY_DROP_LONG_PATH_ONE " Skipped %s: its folder path is too long for Nakagawa to read. Move it to a shorter path and drop it again."
 #define NK_UI_EN_LIBRARY_DROP_LONG_PATH_MANY " Skipped %zu files (%s and others): their folder paths are too long for Nakagawa to read. Move them to shorter paths and drop them again."
+#define NK_UI_EN_LIBRARY_DROP_LIST_FULL " Only %u files can wait at a time. Drop the other %zu again."
+#define NK_UI_EN_LIBRARY_DISC_PICK_LEFT "The disc you chose wasn't added because you opened another page first. Choose it again."
 #define NK_UI_EN_LIBRARY_DEMO_FALLBACK "Nakagawa demo"
 #define NK_UI_EN_LIBRARY_MARKED_STATUS_FORMAT "%s %s"
 #define NK_UI_EN_LIBRARY_STATUS_FORMAT "%s"

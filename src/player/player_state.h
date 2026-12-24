@@ -1644,10 +1644,16 @@ struct PlayerApp {
     char drop_paths[PLAYER_DROP_QUEUE_MAX][NK_MAX_PATH];
     size_t drop_count;       /* queued disc images, in drop order */
     size_t drop_next;        /* the next queued image to open */
+    size_t drop_opened;      /* this batch's disc images opened before a later drop joined it */
     size_t drop_seen;        /* every file this batch has seen */
+    size_t drop_new;         /* of those, the files of the drop that arrives or came last */
+    size_t drop_not_taken;   /* of those, the files past the queue's limit */
+    size_t drop_skipped;     /* of those, the files that are not disc images */
+    char drop_skipped_name[96]; /* the first of them, by its file name */
     size_t drop_too_long;    /* of those, the files whose path does not fit a queue slot (#4737) */
     char drop_long_name[96]; /* the first of them, by its file name */
     bool drop_long_pending;  /* a lone file was refused for its path; player_app_drop_show_refusal says so */
+    bool drop_joined;        /* a later drop joined this batch while files of it waited (#5909) */
     bool drop_active;        /* between player_app_drop_begin and player_app_drop_finish */
     char drop_notice[512];
     bool drop_notice_visible; /* the library has shown it; leaving the library clears it */
@@ -2135,6 +2141,9 @@ PlayerSavesResult player_app_add_save(PlayerApp *app, int game_index, const char
                                       size_t error_size);
 
 void player_app_set_view(PlayerApp *app, PlayerView view);
+/* As player_app_set_view, for a view that the launcher opens by itself, such as the library after
+   a build's check: it is not the player's move, so it cancels no open file picker (#5909). */
+void player_app_set_view_by_launcher(PlayerApp *app, PlayerView view);
 void player_app_set_error(PlayerApp *app, const char *code, const char *title, const char *msg, const char *recovery_label, PlayerView return_view);
 void player_app_set_pick_again_error(PlayerApp *app, const char *code, const char *title,
                                      const char *message, PlayerView return_view);
@@ -2177,8 +2186,12 @@ const char *player_folder_open_failure_hint(NkHostKind host);
    card's details and the reason its boundary text, so Copy details masks the one
    and keeps the other (#4647). */
 void player_app_set_folder_open_error(PlayerApp *app, const char *path, const char *reason);
-/* Dropped files (#2007). player_app_drop_begin starts a batch, player_app_drop_add adds each
-   file, and player_app_drop_finish closes it. A lone file is returned as it is, whatever it
+/* Dropped files (#2007). player_app_drop_begin starts a drop, player_app_drop_add adds each
+   file, and player_app_drop_finish closes it. The first file starts a new batch; while files of
+   the last batch wait, it joins that one and its files wait behind them (#5909). A drop without a
+   file, such as a drag that leaves the window again, changes nothing. player_app_drop_finish is
+   true when the caller opens the first file now; false when no file came, or the files joined a
+   batch, which the library opens in turn. A lone file is returned as it is, whatever it
    is: the caller runs the single-file path it always has. Of several, the disc images (.iso,
    .cso, .zso, .chd, .pbp) are queued and the rest are skipped; drop_notice says which, once.
    player_app_drop_take then hands the queued images out one at a time, oldest first, and
@@ -2191,7 +2204,7 @@ void player_app_set_folder_open_error(PlayerApp *app, const char *path, const ch
    the summary (#4737). */
 void player_app_drop_begin(PlayerApp *app);
 void player_app_drop_add(PlayerApp *app, const char *path);
-void player_app_drop_finish(PlayerApp *app);
+bool player_app_drop_finish(PlayerApp *app);
 bool player_app_drop_take(PlayerApp *app, char *out, size_t out_size);
 /* Says why a lone dropped file whose path is too long opened nothing; a no-op otherwise.
    Call it once after player_app_drop_finish, when a worker does not own the game's files. */
@@ -3347,13 +3360,20 @@ bool player_app_content_flow_current(const PlayerApp *app, PlayerView view,
    it was asked on, nav_serial being player_ui_nk_nav_serial (0 with no launcher). A newer
    request of the same kind replaces it. */
 unsigned player_app_pick_begin(PlayerApp *app, PlayerPickKind kind, unsigned nav_serial);
+/* The answer to the latest request of `kind` has to wait: the launcher's own card (an error, the
+   build tools question) lies over the page that asked, and the player did not leave that page.
+   Ask before player_app_pick_accept, and again on the next frame (#5909). */
+bool player_app_pick_waits(const PlayerApp *app, PlayerPickKind kind);
 /* A picker answered request `serial`, and the player is now at nav_serial. True once, when
-   it is still the latest request of its kind and the screen that asked is still showing.
+   it is still the latest request of its kind and the player did not leave the screen that asked:
+   that screen is showing, or the launcher itself went to the library meanwhile.
    Otherwise false: the answer is dropped, with a log line saying why, and must not be used. */
 bool player_app_pick_accept(PlayerApp *app, PlayerPickKind kind, unsigned serial,
                             unsigned nav_serial);
 /* Names a picker reply that was not used (stderr and the developer log), without its path. */
 void player_app_pick_dropped(PlayerApp *app, PlayerPickKind kind, const char *why);
+/* Says once on the library that a chosen disc was not opened, as the player had left the page. */
+void player_app_note_disc_not_opened(PlayerApp *app);
 /* The disc picker could not open (#5055): a card says so, with `reason` (SDL's error, or empty)
    in its details, and returns to the screen that asked. */
 void player_app_disc_picker_failed(PlayerApp *app, const char *reason);

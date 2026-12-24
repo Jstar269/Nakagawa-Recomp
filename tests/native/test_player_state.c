@@ -5509,6 +5509,16 @@ static void test_a_cancel_says_so_on_the_library(void) {
 }
 
 /* #2007: several dropped files are queued and reported once. */
+/* Opens every file that waits, as the library does, so that the next drop starts a new batch. */
+static void drop_open_all(PlayerApp *app) {
+    char path[NK_MAX_PATH];
+    const PlayerView view = app->active_view;
+    while (player_app_drop_take(app, path, sizeof(path))) {
+    }
+    player_app_drop_show_refusal(app);
+    app->active_view = view;
+}
+
 static void test_dropped_files_are_queued_and_summarised(void) {
     PlayerApp *app = (PlayerApp *)calloc(1, sizeof(PlayerApp));
     char path[NK_MAX_PATH];
@@ -5585,6 +5595,7 @@ static void test_dropped_files_are_queued_and_summarised(void) {
     player_app_drop_finish(app);
     assert(strstr(app->drop_notice, "Only the first 16 were looked at") != NULL);
     assert(strstr(app->drop_notice, "drop the other 4 again") != NULL);
+    drop_open_all(app);
 
     /* A drop that arrives while a worker owns the current game's files is ignored, not queued
        to open later; on the library the user is told why (the lone-file path included). */
@@ -5723,6 +5734,75 @@ static void make_long_drop_path(char *out, size_t out_size, size_t length, const
     out[length] = '\0';
 }
 
+/* #5909: a drop that comes while files wait. A drag that leaves the window again, or carries
+   text, is a begin and a finish with no file: it changes nothing. New files wait behind the ones
+   that do, up to the list's limit, and the one summary counts them all.
+   Failing before: player_app_drop_begin emptied the list. */
+static void test_a_new_drop_keeps_the_waiting_files(void) {
+    PlayerApp *app = (PlayerApp *)calloc(1, sizeof(PlayerApp));
+    char path[NK_MAX_PATH], name[64], big[NK_MAX_PATH * 2];
+    assert(app != NULL);
+    app->active_view = VIEW_LIBRARY;
+    player_app_drop_begin(app);
+    player_app_drop_add(app, "/drops/1.iso");
+    player_app_drop_add(app, "/drops/notes.txt");
+    player_app_drop_add(app, "/drops/2.iso");
+    player_app_drop_add(app, "/drops/3.iso");
+    assert(player_app_drop_finish(app));
+    assert(player_app_drop_take(app, path, sizeof(path)) && strcmp(path, "/drops/1.iso") == 0);
+    player_app_set_view(app, VIEW_SUPPORTED_TITLE);
+
+    /* Nothing dropped: two still wait, with their summary, and nothing opens now. */
+    snprintf(big, sizeof(big), "%s", app->drop_notice);
+    player_app_drop_begin(app);
+    assert(!player_app_drop_finish(app));
+    assert(app->drop_count - app->drop_next == 2u && strcmp(app->drop_notice, big) == 0);
+
+    /* Two more files: they wait behind, and do not open over the disc that shows. */
+    player_app_drop_begin(app);
+    player_app_drop_add(app, "/drops/4.iso");
+    player_app_drop_add(app, "/drops/cover.png");
+    assert(!player_app_drop_finish(app));
+    assert(strstr(app->drop_notice, "6 files were dropped") != NULL);
+    assert(strstr(app->drop_notice, "4 disc images open one at a time") != NULL);
+    assert(strstr(app->drop_notice, "Skipped 2 files that are not a disc image (notes.txt and more)") != NULL);
+    for (unsigned i = 2u; i <= 4u; i++) {
+        snprintf(name, sizeof(name), "/drops/%u.iso", i);
+        assert(player_app_drop_take(app, path, sizeof(path)) && strcmp(path, name) == 0);
+    }
+    assert(!player_app_drop_take(app, path, sizeof(path)));
+
+    /* All opened: the next drop is a batch of its own, opened at once. */
+    player_app_drop_add(app, "/drops/5.iso");
+    assert(player_app_drop_finish(app));
+    assert(app->drop_seen == 1u && app->drop_notice[0] == '\0');
+
+    /* A full list keeps what waits, takes what fits, and says how many to drop again. */
+    player_app_drop_begin(app);
+    for (unsigned i = 0u; i < PLAYER_DROP_QUEUE_MAX + 1u; i++) {
+        snprintf(name, sizeof(name), "/drops/more-%u.iso", i);
+        player_app_drop_add(app, name);
+    }
+    assert(!player_app_drop_finish(app));
+    assert(app->drop_count == PLAYER_DROP_QUEUE_MAX);
+    assert(strstr(app->drop_notice, "Only 16 files can wait at a time. Drop the other 2 again.") != NULL);
+    assert(player_app_drop_take(app, path, sizeof(path)) && strcmp(path, "/drops/5.iso") == 0);
+    drop_open_all(app);
+
+    /* A lone file refused for its path under the build tools question is still named when
+       another file joins it. */
+    make_long_drop_path(big, sizeof(big), NK_MAX_PATH + 20u, "/long_game.iso");
+    app->active_view = VIEW_PREREQ_CONSENT;
+    player_app_drop_add(app, big);
+    assert(player_app_drop_finish(app) && app->drop_long_pending);
+    player_app_drop_add(app, "/drops/6.iso");
+    assert(!player_app_drop_finish(app));
+    assert(strstr(app->drop_notice, "Skipped long_game.iso") != NULL);
+    assert(player_app_drop_take(app, path, sizeof(path)) && strcmp(path, "/drops/6.iso") == 0);
+    free(app);
+    printf("[PLAYER_STATE_TEST] a new drop keeps the files that wait PASS\n");
+}
+
 /* #4737: a dropped file whose path does not fit the queue's slot is refused by name, whether
    it is alone or among others, and is never cut short into a different path. */
 static void test_dropped_file_with_long_path_is_refused_by_name(void) {
@@ -5750,6 +5830,12 @@ static void test_dropped_file_with_long_path_is_refused_by_name(void) {
     app->active_view = VIEW_LIBRARY;
     player_app_drop_show_refusal(app);
     assert(app->active_view == VIEW_LIBRARY);
+    /* Its button, Choose another disc, opens the file window (#5909). */
+    app->active_view = VIEW_ERROR;
+    assert(strcmp(app->last_error.recovery_action_label, "Choose another disc") == 0);
+    player_app_error_recover(app);
+    assert(app->active_view == VIEW_LIBRARY && app->request_file_picker);
+    app->request_file_picker = false;
 
     /* Alone, on the wizard's Select Game step: the status line, as for a picked file. */
     app->active_view = VIEW_SETUP_WIZARD;
@@ -5794,6 +5880,7 @@ static void test_dropped_file_with_long_path_is_refused_by_name(void) {
         player_app_drop_add(app, a);
         player_app_drop_finish(app);
         snprintf(first, sizeof(first), "%s", app->drop_long_name);
+        drop_open_all(app);
         assert(strlen(first) < strlen(name) && strstr(first, "-one.iso") != NULL);
         player_app_drop_begin(app);
         player_app_drop_add(app, b);
@@ -5807,6 +5894,7 @@ static void test_dropped_file_with_long_path_is_refused_by_name(void) {
             c += n;
         }
     }
+    drop_open_all(app);
 
     /* An ordinary lone file asks for no card. */
     app->active_view = VIEW_LIBRARY;
@@ -5824,6 +5912,7 @@ static void test_dropped_file_with_long_path_is_refused_by_name(void) {
     player_app_drop_add(app, good);
     player_app_drop_finish(app);
     assert(player_app_drop_take(app, taken, sizeof(taken)) && strcmp(taken, fits) == 0);
+    drop_open_all(app);
     make_long_drop_path(fits, sizeof(fits), NK_MAX_PATH, "/edge.iso");
     player_app_drop_begin(app);
     player_app_drop_add(app, fits);
@@ -5849,6 +5938,7 @@ static void test_dropped_file_with_long_path_is_refused_by_name(void) {
     assert(app->drop_count == 1u);
     player_app_drop_show_refusal(app);
     assert(app->active_view == VIEW_LIBRARY);
+    drop_open_all(app);
 
     /* Only unreadable paths: nothing opened, and the notice does not claim none was a disc. */
     app->active_view = VIEW_LIBRARY;
@@ -29376,6 +29466,77 @@ static void test_picker_reply_must_match_its_request(void) {
     free(app);
 }
 
+/* #5909: only the player's own move to another page cancels an open file window. The launcher's
+ * own changes of view and cards do not: a pick that comes under a card waits for it to close.
+ *
+ * Failing before: the end of a build's check and every closed card raised content_flow_serial,
+ * the library after a build counted as another screen, and a pick under a card was dropped. */
+static void test_only_the_players_move_cancels_a_pick(void) {
+    printf("[PLAYER_STATE_TEST] Subtest: the launcher's own views cancel no pick\n");
+    fflush(stdout);
+    PlayerApp *app = (PlayerApp *)calloc(1, sizeof(PlayerApp));
+    static char joined[8192];
+    assert(app != NULL);
+    /* A finished build's check ends: from the library, and from a disc card. */
+    const PlayerView asked_on[] = {VIEW_LIBRARY, VIEW_SUPPORTED_TITLE};
+    for (size_t i = 0; i < sizeof(asked_on) / sizeof(asked_on[0]); i++) {
+        app->active_view = asked_on[i];
+        unsigned asked = player_app_pick_begin(app, PLAYER_PICK_DISC, 7u);
+        player_app_set_view_by_launcher(app, PLAYER_VIEW_READY_LIBRARY);
+        assert(!player_app_pick_waits(app, PLAYER_PICK_DISC));
+        assert(player_app_pick_accept(app, PLAYER_PICK_DISC, asked, 7u));
+    }
+    /* A failed build's card opens: the pick waits for it, and is used once it is closed. */
+    app->active_view = VIEW_LIBRARY;
+    unsigned asked = player_app_pick_begin(app, PLAYER_PICK_DISC, 7u);
+    player_app_set_error(app, "PACKAGE_BUILD_FAILED", "Title", "x", "Back to library", VIEW_LIBRARY);
+    assert(player_app_pick_waits(app, PLAYER_PICK_DISC));
+    player_app_error_recover(app);
+    assert(!player_app_pick_waits(app, PLAYER_PICK_DISC));
+    assert(player_app_pick_accept(app, PLAYER_PICK_DISC, asked, 7u));
+    /* So does one that comes under the build tools question. */
+    asked = player_app_pick_begin(app, PLAYER_PICK_DISC, 7u);
+    app->active_view = VIEW_PREREQ_CONSENT;
+    app->prerequisites.phase = PLAYER_PREREQ_CONSENT;
+    assert(player_app_pick_waits(app, PLAYER_PICK_DISC));
+    player_app_back_from_build(app);
+    assert(app->active_view == VIEW_LIBRARY && !player_app_pick_waits(app, PLAYER_PICK_DISC));
+    assert(player_app_pick_accept(app, PLAYER_PICK_DISC, asked, 7u));
+
+    /* The player's own moves still cancel it: to Settings and back, from the card to Settings,
+       and to the wizard's next step. None waits. */
+    asked = player_app_pick_begin(app, PLAYER_PICK_DISC, 7u);
+    player_app_set_view(app, VIEW_SETTINGS);
+    assert(!player_app_pick_waits(app, PLAYER_PICK_DISC));
+    player_app_set_view(app, VIEW_LIBRARY);
+    assert(!player_app_pick_accept(app, PLAYER_PICK_DISC, asked, 7u));
+    asked = player_app_pick_begin(app, PLAYER_PICK_DISC, 7u);
+    player_app_set_error(app, "PACKAGE_BUILD_FAILED", "Title", "x", "Back to library", VIEW_LIBRARY);
+    player_app_set_view(app, VIEW_SETTINGS);
+    assert(!player_app_pick_waits(app, PLAYER_PICK_DISC));
+    assert(!player_app_pick_accept(app, PLAYER_PICK_DISC, asked, 7u));
+    app->active_view = VIEW_SETUP_WIZARD;
+    app->wizard.step = WIZARD_STEP_SELECT_GAME;
+    snprintf(app->inspecting_game.iso_path, sizeof(app->inspecting_game.iso_path), "/discs/a.iso");
+    asked = player_app_pick_begin(app, PLAYER_PICK_DISC, 7u);
+    player_app_wizard_next(app);
+    assert(app->wizard.step == WIZARD_STEP_INSPECT_VERIFY);
+    assert(!player_app_pick_waits(app, PLAYER_PICK_DISC));
+    assert(!player_app_pick_accept(app, PLAYER_PICK_DISC, asked, 7u));
+
+    /* A disc that was chosen and not opened is named once on the library. */
+    player_app_note_disc_not_opened(app);
+    app->active_view = VIEW_SETTINGS;
+    player_app_set_view(app, VIEW_LIBRARY);
+    player_app_library_notices_join(app, joined, sizeof(joined));
+    assert(strstr(joined, NK_UI_STR(LIBRARY_DISC_PICK_LEFT)) != NULL);
+    player_app_set_view(app, VIEW_SETTINGS);
+    player_app_set_view(app, VIEW_LIBRARY);
+    player_app_library_notices_join(app, joined, sizeof(joined));
+    assert(strstr(joined, NK_UI_STR(LIBRARY_DISC_PICK_LEFT)) == NULL);
+    free(app);
+}
+
 /* #4730: a card that offers to pick again (Choose another disc) and is then replaced by another
  * card, through the details setter or a failed build tools download, keeps nothing of the first:
  * its recovery button (player_app_error_recover, the action main.c runs) opens no disc picker.
@@ -33411,6 +33572,7 @@ int main(int argc, char **argv) {
     test_dropped_files_are_queued_and_summarised();
     test_disc_sentences_name_every_accepted_format();
     test_unfinished_drop_waits_until_finished();
+    test_a_new_drop_keeps_the_waiting_files();
     test_dropped_file_with_long_path_is_refused_by_name();
     test_drop_under_the_build_tools_question_is_summarised_once();
     test_platform_seam_answers_for_this_host();
@@ -43078,6 +43240,7 @@ int main(int argc, char **argv) {
     test_wizard_ready_step_reports_a_title_not_saved();
     test_prerequisite_resume_follows_the_title();
     test_picker_reply_must_match_its_request();
+    test_only_the_players_move_cancels_a_pick();
     test_replaced_pick_again_card_opens_no_picker();
     test_missing_file_to_add_says_so();
     test_android_file_job();

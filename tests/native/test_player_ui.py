@@ -4842,6 +4842,30 @@ class NativePlayerUiTests(unittest.TestCase):
                         self.assertIn((8, 0x4426), [(int(f["next_route"]), int(f["next_focus"]))
                                                    for f in frames], "Cancel must have first focus")
 
+    def test_next_ui_add_save_answer_waits_under_a_card(self) -> None:
+        """#5909: a card opens over the Saves page while Add a save's folder window is open. The chosen
+        folder is used once the card is closed. Failing before: the answer was thrown away and the
+        page waited for ever."""
+        name = "TEST00005_SLOT"
+        with tempfile.TemporaryDirectory(prefix="picked-save-") as folder:
+            picked = Path(folder) / name
+            picked.mkdir()
+            (picked / "PARAM.SFO").write_bytes(b"metadata")
+            # ASK_ADD_BUILD=card-over opens a synthetic error card over whatever shows.
+            for close in ("KEY_ESCAPE", "KEY_RETURN", "KEY_AC_BACK"):
+                with self.subTest(close=close):
+                    run = self.next_ui_run(
+                        "library",
+                        ("WAIT_MS=200", "KEY_RETURN", "WAIT_MS=200", "KEY_RETURN", "WAIT_MS=200",
+                         "KEY_RETURN", "WAIT_MS=100", "ASK_ADD_BUILD=card-over", "WAIT_MS=200",
+                         f"PICK_FILE={picked}", "WAIT_MS=200", close, "WAIT_MS=300"),
+                        dedicated_data_root=True, save_fixture={},
+                    )
+                    self.assertIn(("error", "8"), self.screens(run))
+                    self.assertEqual(self.screens(run)[-1], ("library", "8"))
+                    self.assertEqual(run["save_fixture"], {
+                        ".nakagawa-stick.lock": b"", f"TEST00005/PSP/SAVEDATA/{name}/PARAM.SFO": b"metadata"})
+
     def test_next_ui_save_pick_completion_respects_same_frame_input(self) -> None:
         """Back wins even if the first complete copy arrives on that input frame."""
         with tempfile.TemporaryDirectory(prefix="save-input-") as folder:
@@ -10983,6 +11007,26 @@ class NativePlayerUiTests(unittest.TestCase):
         self.assertEqual(frames[-1]["drop_notice"], "summary")
         self.assertEqual(frames[-1]["error"], "SOURCE_NOT_FOUND")  # the first image was looked at
 
+    def test_a_drag_without_a_file_keeps_the_discs_that_wait(self) -> None:
+        """#5909: three discs are dropped, the first one's card is open, and something is dragged over
+        the window and out again: SDL sends a begin and a complete with no file. The other two still
+        wait and open in turn. A disc dropped then waits behind them, not over the open card.
+        Failing before: the begin emptied the list."""
+        three = ("DROP_BEGIN", "DROP_FILE=Z:/dropped/first.iso", "DROP_FILE=Z:/dropped/second.iso",
+                 "DROP_FILE=Z:/dropped/third.iso", "DROP_COMPLETE", "WAIT_MS=100")
+        run = self.next_ui_run("library", (*three, "DROP_BEGIN", "WAIT_MS=50", "DROP_COMPLETE", "WAIT_MS=100"))
+        frames = run["frames"]
+        assert isinstance(frames, list)
+        self.assertEqual((frames[-1]["drop_pending"], frames[-1]["error"]), ("2", "SOURCE_NOT_FOUND"))
+        run = self.next_ui_run("library", (*three, "DROP_FILE=Z:/dropped/fourth.iso", "WAIT_MS=100",
+                                           "KEY_ESCAPE", "WAIT_MS=200"))
+        frames = run["frames"]
+        assert isinstance(frames, list)
+        waiting = [frame["drop_pending"] for frame in frames]
+        changes = [n for i, n in enumerate(waiting) if i == 0 or waiting[i - 1] != n]
+        self.assertEqual(changes[-3:], ["2", "3", "2"], "it waits, then the second disc opens")
+        self.assertEqual(frames[-1]["view"], "error", "the second disc was looked at after the first")
+
     def test_bracketed_drop_waits_for_complete_before_opening_a_disc(self) -> None:
         # When SDL delivers a bracketed drop across multiple frames, the frame loop must not open
         # a queued disc image before DROP_COMPLETE finishes the batch (#4808).
@@ -12722,6 +12766,54 @@ class NativePlayerUiTests(unittest.TestCase):
         self.assertNotIn("pick_taken what=disc", str(run["stdout"]), "the reply was not taken")
         self.assertEqual((frames[-1]["next_route"], frames[-1]["view"]), ("2", "library"),
                          "the game's page stays as it was")
+
+    def test_a_disc_pick_comes_after_the_launchers_question(self) -> None:
+        """#5909: the launcher asks something while the file window is open, then the player chooses a
+        disc. The question stays until it is answered, and the disc is looked at after it.
+        Failing before: the question counted as a page the player went to, and the disc was dropped."""
+        iso = str(ROOT / "build" / "synthetic-missing-disc.iso")
+        run = self.next_ui_run(
+            "library", ("WAIT_MS=500", "KEY_O", "WAIT_MS=200", "ASK_ADD_BUILD=import", "WAIT_MS=300",
+                        f"PICK_FILE={iso}", "WAIT_MS=300", "KEY_ESCAPE", "WAIT_MS=400"),
+            wait_background=True, library_titles=1, timeout=120.0)
+        self.assertNotIn("PICK_DROPPED", str(run["stderr"]))
+        self.assertEqual(self.screens(run)[-3:],
+                         [self.ADD_BUILD_VIEW, self.LIBRARY_VIEW, ("error", "1")])
+        frames = run["frames"]
+        assert isinstance(frames, list)
+        self.assertEqual(frames[-1]["error"], "SOURCE_NOT_FOUND")
+
+    def test_a_disc_pick_survives_the_rebuild_question(self) -> None:
+        """#5909: the same with the question about games an older Nakagawa built, which opens by itself
+        soon after an update's first start."""
+        iso = str(ROOT / "build" / "synthetic-missing-disc.iso")
+        run = self.next_ui_run(
+            "ready", ("KEY_O", f"WAIT_OUTDATED_SCAN={self.OUTDATED_SCAN_LIMIT_MS}", "WAIT_LAID_OUT=5000",
+                      f"PICK_FILE={iso}", "WAIT_MS=300", "KEY_ESCAPE", "WAIT_MS=400"),
+            post_build_ready=True, package_built_by="v0.0.1", wait_background=True, timeout=120.0,
+            env_extra=self.CLI_INSTALL_ROOT)
+        frames = run["frames"]
+        assert isinstance(frames, list)
+        self.assertIn(("1", self.ROUTE_REBUILD), [(f["picker"], f["next_route"]) for f in frames],
+                      "the question opened while the file window was open")
+        self.assertNotIn("PICK_DROPPED", str(run["stderr"]))
+        self.assertEqual(frames[-1]["error"], "SOURCE_NOT_FOUND")
+
+    def test_a_disc_pick_survives_the_end_of_a_builds_check(self) -> None:
+        """#5909: Add disc is pressed while a finished build is still being checked, and the check ends
+        before the player chooses. The library is then another view and the same page."""
+        iso = str(ROOT / "build" / "synthetic-missing-disc.iso")
+        run = self.next_ui_run(
+            "ready", ("WAIT_MS=200", "KEY_ESCAPE", "WAIT_VIEW=library,5000", "KEY_O", "WAIT_MS=100",
+                      "WAIT_VIEW=ready_library,15000", f"PICK_FILE={iso}", "WAIT_MS=400"),
+            wait_background=True, build_ready_test=True, timeout=120.0,
+            env_extra={"NK_UI_TEST_PACKAGE_STATUS_WORKER_DELAY_MS": "3000"})
+        frames = run["frames"]
+        assert isinstance(frames, list)
+        self.assertIn(("library", "1"), [(f["view"], f["picker"]) for f in frames],
+                      "the file window opened before the check ended")
+        self.assertNotIn("PICK_DROPPED", str(run["stderr"]))
+        self.assertEqual(frames[-1]["error"], "SOURCE_NOT_FOUND")
 
     # The title page's ENHANCEMENTS card (player_ui_nk.h), as the frame records print them.
     TITLE_PLAY_MODE = str(0x200A)

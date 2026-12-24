@@ -14,13 +14,14 @@
 typedef struct {
     PlayerUiRoute route;
     NkUiId focus;
+    bool page;  /* the player went to it: opening and leaving it are moves (nk_ui_router_generation) */
 } PlayerUiRouteEntry;
 
 struct NkUiRouter {
     PlayerUiRouteEntry entries[PLAYER_UI_ROUTE_DEPTH_MAX];
     size_t depth;
     NkUiId focus_restore; /* 0: nothing to restore */
-    unsigned generation;  /* moves on every change of route: what a pick's reply must still match */
+    unsigned generation;  /* moves when the player goes to another page: what a pick's reply must still match */
 };
 
 NkUiRouter *nk_ui_router_create(void) {
@@ -48,11 +49,20 @@ static bool nk_ui_router_known(PlayerUiRoute route) {
            route == PLAYER_UI_ROUTE_LEAVE || route == PLAYER_UI_ROUTE_ADD_BUILD;
 }
 
+/* A question lies over the page it is asked on: neither it nor its answer goes to another page. */
+bool nk_ui_route_is_question(PlayerUiRoute route) {
+    return route == PLAYER_UI_ROUTE_REBUILD || route == PLAYER_UI_ROUTE_ADD_BUILD ||
+           route == PLAYER_UI_ROUTE_STOP || route == PLAYER_UI_ROUTE_LEAVE;
+}
+
 bool nk_ui_router_replace(NkUiRouter *router, PlayerUiRoute route) {
     if (router == NULL || !nk_ui_router_known(route)) {
         return false;
     }
-    if (router->depth != 1u || router->entries[0].route != route) router->generation++;
+    while (nk_ui_router_pop(router)) {
+        /* Each page it leaves counts, a question does not. */
+    }
+    if (router->entries[0].route != route) router->generation++;
     router->entries[0].route = route;
     router->entries[0].focus = 0u;
     router->depth = 1u;
@@ -60,18 +70,27 @@ bool nk_ui_router_replace(NkUiRouter *router, PlayerUiRoute route) {
     return true;
 }
 
-bool nk_ui_router_push(NkUiRouter *router, PlayerUiRoute route) {
+static bool nk_ui_router_open(NkUiRouter *router, PlayerUiRoute route, bool page) {
     PlayerUiRouteEntry *entry;
     if (router == NULL || !nk_ui_router_known(route) || router->depth == 0u ||
         router->depth >= PLAYER_UI_ROUTE_DEPTH_MAX) {
         return false;
     }
     entry = &router->entries[router->depth++];
-    router->generation++;
+    if (page) router->generation++;
     entry->route = route;
     entry->focus = 0u;
+    entry->page = page;
     router->focus_restore = 0u;
     return true;
+}
+
+bool nk_ui_router_push(NkUiRouter *router, PlayerUiRoute route) {
+    return nk_ui_router_open(router, route, !nk_ui_route_is_question(route));
+}
+
+bool nk_ui_router_push_by_launcher(NkUiRouter *router, PlayerUiRoute route) {
+    return nk_ui_router_open(router, route, false);
 }
 
 bool nk_ui_router_pop(NkUiRouter *router) {
@@ -79,7 +98,7 @@ bool nk_ui_router_pop(NkUiRouter *router) {
         return false;
     }
     --router->depth;
-    router->generation++;
+    if (router->entries[router->depth].page) router->generation++;
     router->focus_restore = router->entries[router->depth - 1u].focus;
     return true;
 }

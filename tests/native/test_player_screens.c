@@ -3304,6 +3304,31 @@ static void test_router(void) {
           "router refuses routes it does not draw");
     CHECK(nk_ui_router_current(router) == PLAYER_UI_ROUTE_ABOUT &&
           nk_ui_router_depth(router) == 1u, "a refused route leaves the stack alone");
+    /* #5909: the generation, which cancels an open file window's answer, moves only when the
+       player goes to another page: not for a question or a page the launcher opened. */
+    {
+        const PlayerUiRoute questions[] = {PLAYER_UI_ROUTE_REBUILD, PLAYER_UI_ROUTE_ADD_BUILD,
+                                           PLAYER_UI_ROUTE_STOP, PLAYER_UI_ROUTE_LEAVE};
+        unsigned at;
+        CHECK(nk_ui_router_replace(router, PLAYER_UI_ROUTE_LIBRARY), "router goes to the Library");
+        at = nk_ui_router_generation(router);
+        for (size_t i = 0u; i < sizeof(questions) / sizeof(questions[0]); ++i) {
+            CHECK(nk_ui_router_push(router, questions[i]) && nk_ui_router_generation(router) == at,
+                  "a question over the page is no move");
+            CHECK(nk_ui_router_pop(router) && nk_ui_router_generation(router) == at,
+                  "its answer is no move");
+        }
+        CHECK(nk_ui_router_push_by_launcher(router, PLAYER_UI_ROUTE_TITLE) &&
+              nk_ui_router_current(router) == PLAYER_UI_ROUTE_TITLE &&
+              nk_ui_router_replace(router, PLAYER_UI_ROUTE_LIBRARY) &&
+              nk_ui_router_generation(router) == at, "a page the launcher opened is no move");
+        CHECK(nk_ui_router_push(router, PLAYER_UI_ROUTE_TITLE) &&
+              nk_ui_router_generation(router) != at, "a page the player opened is a move");
+        at = nk_ui_router_generation(router);
+        CHECK(nk_ui_router_push(router, PLAYER_UI_ROUTE_STOP) &&
+              nk_ui_router_replace(router, PLAYER_UI_ROUTE_LIBRARY) &&
+              nk_ui_router_generation(router) != at, "leaving the player's page is a move");
+    }
     nk_ui_router_destroy(router);
 }
 

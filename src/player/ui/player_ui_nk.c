@@ -3581,14 +3581,28 @@ static void player_ui_title_cheats(PlayerUiNk *player, const PlayerApp *app, int
 /* Add a save with the folder picked: a save of that name already there asks
    before it is replaced, and on a READY shared stick a name that is not the
    game's asks before it is added (#2744). */
-bool player_ui_nk_holds_save_pick(const PlayerUiNk *player, const PlayerApp *app) {
+static bool player_ui_saves_page_has_pick(const PlayerUiNk *player, const PlayerApp *app) {
     int index = player_app_resolve_game(app, &app->saves_pick_game);
-    return player && nk_ui_router_current(player->router) == PLAYER_UI_ROUTE_SAVES &&
-           !player_ui_nk_flow_view(app->active_view) && index >= 0 &&
+    return player && nk_ui_router_current(player->router) == PLAYER_UI_ROUTE_SAVES && index >= 0 &&
            player_app_resolve_game(app, &player->title_game) == index &&
            (player->saves_waiting_pick || player->saves_ask == PLAYER_UI_SAVES_ASK_REPLACE ||
             player->saves_ask == PLAYER_UI_SAVES_ASK_OTHER_NAME) &&
            player_app_saves_blocker(app, index) == NULL;
+}
+
+bool player_ui_nk_holds_save_pick(const PlayerUiNk *player, const PlayerApp *app) {
+    return player_ui_saves_page_has_pick(player, app) && !player_ui_nk_flow_view(app->active_view);
+}
+
+bool player_ui_nk_save_pick_waits(const PlayerUiNk *player, const PlayerApp *app) {
+    return (app->active_view == VIEW_ERROR || app->active_view == VIEW_PREREQ_CONSENT ||
+            app->active_view == VIEW_PREREQ_PROGRESS) &&
+           player_ui_saves_page_has_pick(player, app);
+}
+
+bool player_ui_nk_question_open(const PlayerUiNk *player, const PlayerApp *app) {
+    return player && (nk_ui_route_is_question(nk_ui_router_current(player->router)) ||
+                      player_app_add_build_asked(app));
 }
 
 unsigned player_ui_nk_nav_serial(const PlayerUiNk *player) {
@@ -5740,7 +5754,7 @@ bool player_ui_nk_render(PlayerUiNk *player, PlayerApp *app,
             app->selected_game_index = index;
             player->title_game = player_game_identity(&app->games[index]);
             nk_ui_router_set_focus(player->router, nk_ui_focused(player->ui));
-            (void)nk_ui_router_push(player->router, PLAYER_UI_ROUTE_TITLE);
+            (void)nk_ui_router_push_by_launcher(player->router, PLAYER_UI_ROUTE_TITLE);
         }
     }
     /* Back to build while Android's build runs (#5427): its game's page with the Build for
@@ -7074,9 +7088,11 @@ bool player_ui_nk_render(PlayerUiNk *player, PlayerApp *app,
     if (app->close_confirmation_pending) player_ui_quit_notice(player->ui, scale);
     draw_list = nk_ui_end(player->ui);
     if (nk_ui_take_prompt_back(player->ui)) {
-        if (player->saves_waiting_pick) player_ui_nk_cancel_save_pick(player, app);
+        /* Back closes a card over the Saves page, not the pick under it. */
+        if (player->saves_waiting_pick && !player_ui_nk_save_pick_waits(player, app))
+            player_ui_nk_cancel_save_pick(player, app);
         player_ui_push_system_back(player);
-    } else if (app->saves_pick_ready) {
+    } else if (app->saves_pick_ready && !player_ui_nk_save_pick_waits(player, app)) {
         /* Consume a completed save only after the card and prompt bar have both
            handled this frame's input. Back must beat a simultaneous completion,
            and Enter cannot also answer a new question or start another pick. */

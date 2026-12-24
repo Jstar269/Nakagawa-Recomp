@@ -636,8 +636,14 @@ static void SDLCALL on_file_dialog_callback(void *userdata, const char * const *
     }
 }
 
-static void player_take_disc_pick(PlayerApp *app, unsigned nav_serial) {
-    if (s_content_import) return;
+/* An answer that came under the launcher's own question or card stays in its slot until that is
+   closed: the question keeps its answer and the pick is used after it (#5909). */
+static bool player_pick_waits(const PlayerUiNk *ui, const PlayerApp *app, PlayerPickKind kind) {
+    return player_ui_nk_question_open(ui, app) || player_app_pick_waits(app, kind);
+}
+
+static void player_take_disc_pick(const PlayerUiNk *ui, PlayerApp *app) {
+    if (s_content_import || player_pick_waits(ui, app, PLAYER_PICK_DISC)) return;
     SDL_LockSpinlock(&s_disc_pick_lock);
     void *taken = SDL_SetAtomicPointer(&s_disc_pick, NULL);
     const unsigned failed_serial = s_disc_pick_failed_serial;
@@ -645,9 +651,10 @@ static void player_take_disc_pick(PlayerApp *app, unsigned nav_serial) {
     if (!taken) return;
     const bool failed = taken == &s_pick_allocation_failed;
     PlayerPickedDisc *picked = failed ? NULL : (PlayerPickedDisc *)taken;
-    /* Only the answer to the latest request, while the screen that asked is showing. */
+    /* Only the answer to the latest request, unless the player left the screen that asked. */
     if (!player_app_pick_accept(app, PLAYER_PICK_DISC, failed ? failed_serial : picked->serial,
-                                nav_serial)) {
+                                player_ui_nk_nav_serial(ui))) {
+        if (failed || !picked->failed) player_app_note_disc_not_opened(app);
         free(picked);
         return;
     }
@@ -687,7 +694,8 @@ static void player_open_next_dropped_disc(PlayerApp *app) {
    (nothing waits to open later). During build tools setup even the first image
    or a long-path refusal waits for the library. */
 static void player_finish_drop(PlayerApp *app) {
-    player_app_drop_finish(app);
+    /* No file came, or its files wait behind the ones that already do. */
+    if (!player_app_drop_finish(app)) return;
     if (app->active_view == VIEW_PREREQ_CONSENT || app->active_view == VIEW_PREREQ_PROGRESS) return;
     if (app->wizard.is_extracting || app->psn_conversion_active) {
         player_app_drop_discard(app, "a game is being set up");
@@ -890,9 +898,10 @@ static void trigger_apk_picker(SDL_Window *window, PlayerApp *app, unsigned seri
                             on_apk_dialog_callback, (void *)(uintptr_t)serial);
 }
 
-static void player_take_apk_pick(PlayerApp *app, unsigned nav_serial) {
+static void player_take_apk_pick(const PlayerUiNk *ui, PlayerApp *app) {
     char text[NK_MAX_PATH];
     unsigned serial = 0u;
+    if (player_pick_waits(ui, app, PLAYER_PICK_APK)) return;
     SDL_LockSpinlock(&s_apk_reply_lock);
     const PlayerPickReplyState state = player_pick_reply_take(&s_apk_reply, &serial, text,
                                                               sizeof(text));
@@ -900,7 +909,7 @@ static void player_take_apk_pick(PlayerApp *app, unsigned nav_serial) {
     if (state == PLAYER_PICK_REPLY_NONE) return;
     /* A reply (or its picker error) counts only for the latest Choose APK, in the dialog that
        asked. */
-    if (!player_app_pick_accept(app, PLAYER_PICK_APK, serial, nav_serial)) return;
+    if (!player_app_pick_accept(app, PLAYER_PICK_APK, serial, player_ui_nk_nav_serial(ui))) return;
     if (state == PLAYER_PICK_REPLY_PICKED) {
         (void)snprintf(app->android_export.apk_path, sizeof(app->android_export.apk_path), "%s",
                        text);
@@ -1111,9 +1120,11 @@ static void android_file_shutdown(void) {
     free(work);
 }
 
-static void player_take_android_file_pick(PlayerApp *app, unsigned nav_serial) {
+static void player_take_android_file_pick(const PlayerUiNk *ui, PlayerApp *app) {
+    const unsigned nav_serial = player_ui_nk_nav_serial(ui);
     char text[NK_MAX_PATH];
     unsigned serial = 0u;
+    if (player_pick_waits(ui, app, PLAYER_PICK_ANDROID_FILE)) return;
     SDL_LockSpinlock(&s_android_file_reply_lock);
     const PlayerPickReplyState state = player_pick_reply_take(&s_android_file_reply, &serial, text,
                                                               sizeof(text));
@@ -1175,9 +1186,13 @@ static void player_poll_save_tree(PlayerUiNk *ui, PlayerApp *app) {
 
 static void player_take_save_folder_pick(PlayerUiNk *ui, PlayerApp *app) {
     int state = SDL_GetAtomicInt(&s_save_pick.state);
-    if (state == 0) return;
+    if (state == 0 || player_ui_nk_save_pick_waits(ui, app)) return;
     SDL_SetAtomicInt(&s_save_pick.state, 0);
-    if (!player_ui_nk_holds_save_pick(ui, app)) return;
+    if (!player_ui_nk_holds_save_pick(ui, app)) {
+        /* Its page was left, or can take no save now: the page waits for nothing any more. */
+        player_ui_nk_cancel_save_pick(ui, app);
+        return;
+    }
     if (state != 1) player_ui_nk_cancel_save_pick(ui, app);
     if (state == 1) {
         (void)snprintf(app->saves_picked, sizeof(app->saves_picked), "%s", s_save_pick.path);
@@ -4203,7 +4218,7 @@ static bool player_package_status_start_next(
             /* Let the user see the unresolved card and retry. Keep the build
                check identity latched so a successful retry still completes
                the normal post-build library transition. */
-            player_app_set_view(app, VIEW_LIBRARY);
+            player_app_set_view_by_launcher(app, VIEW_LIBRARY);
         }
         free(job);
         return false;
@@ -4357,7 +4372,7 @@ static void player_package_status_finish(PlayerApp *app,
                     player_app_set_view(app, VIEW_LIBRARY);
                 }
             } else {
-                player_app_set_view(app, PLAYER_VIEW_READY_LIBRARY);
+                player_app_set_view_by_launcher(app, PLAYER_VIEW_READY_LIBRARY);
             }
             player_ui_test_report_post_build_transition(app, job->game.disc_id,
                                                         current_index);
@@ -9864,9 +9879,10 @@ static void player_frame_requests(PlayerRun *run) {
         player_app_finish_content_import(app, false);
     }
     content_import_poll(app);
-    player_take_disc_pick(app, player_ui_nk_nav_serial(run->next_ui));
-    /* A held drop, or the rest of a batch, when the library is showing again. */
+    player_take_disc_pick(run->next_ui, app);
+    /* A held drop, or the rest of a batch, when the library is showing again and asks nothing. */
     if (player_view_is_library(app->active_view) && !app->drop_active &&
+        !player_ui_nk_question_open(run->next_ui, app) &&
         (app->drop_long_pending || app->drop_next < app->drop_count)) {
         player_app_drop_show_refusal(app);
         player_open_next_dropped_disc(app);
@@ -9892,12 +9908,13 @@ static void player_frame_requests(PlayerRun *run) {
     player_cheat_db_poll_picker(app);
     if (!run->running || app->should_quit ||
         ((app->request_save_folder_picker || s_save_request) &&
-         !player_ui_nk_holds_save_pick(run->next_ui, app))) {
+         !player_ui_nk_holds_save_pick(run->next_ui, app) &&
+         !player_ui_nk_save_pick_waits(run->next_ui, app))) {
         player_release_save_folder();
         player_ui_nk_cancel_save_pick(run->next_ui, app);
     } else if (s_save_request || (app->request_save_folder_picker &&
                nk_platform_host_kind() == NK_HOST_ANDROID && !player_ui_test_active(&run->ui_test))) {
-        player_poll_save_tree(run->next_ui, app);
+        if (!player_ui_nk_save_pick_waits(run->next_ui, app)) player_poll_save_tree(run->next_ui, app);
     } else if (app->request_save_folder_picker) {
         if (!player_ui_test_active(&run->ui_test)) {
             app->request_save_folder_picker = false;
@@ -9922,7 +9939,7 @@ static void player_frame_requests(PlayerRun *run) {
             }
         }
     }
-    player_take_apk_pick(app, player_ui_nk_nav_serial(run->next_ui));
+    player_take_apk_pick(run->next_ui, app);
     if (app->android_file.request_picker) {
         if (!player_ui_test_active(&run->ui_test)) {
             app->android_file.request_picker = false;
@@ -9941,7 +9958,7 @@ static void player_frame_requests(PlayerRun *run) {
             }
         }
     }
-    player_take_android_file_pick(app, player_ui_nk_nav_serial(run->next_ui));
+    player_take_android_file_pick(run->next_ui, app);
     android_file_poll(app, player_ui_nk_nav_serial(run->next_ui));
     if (app->request_texpack_folder_picker) {
         if (!player_ui_test_active(&run->ui_test)) {

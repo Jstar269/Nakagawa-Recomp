@@ -6453,6 +6453,22 @@ static bool player_view_shows_library(PlayerView view) {
     return view == VIEW_LIBRARY || view == PLAYER_VIEW_READY_LIBRARY;
 }
 
+/* A change of view that is not a move to another page: between the library and the library right
+   after a build or a copy, and back from a card, which lies over the page it opened on (#5909). */
+static bool player_view_same_page(const PlayerApp *app, PlayerView view) {
+    if (app->active_view == view) return true;
+    if (player_view_shows_library(view) && player_view_shows_library(app->active_view)) return true;
+    return app->active_view == VIEW_ERROR &&
+           (view == app->last_error.return_view || player_view_shows_library(view));
+}
+
+void player_app_set_view_by_launcher(PlayerApp *app, PlayerView view) {
+    if (!app) return;
+    const unsigned moves = app->content_flow_serial;
+    player_app_set_view(app, view);
+    app->content_flow_serial = moves;
+}
+
 void player_app_set_view(PlayerApp *app, PlayerView view) {
     if (!app) return;
     if (app->active_view == VIEW_LIBRARY && view != VIEW_LIBRARY && app->request_launch)
@@ -6460,10 +6476,8 @@ void player_app_set_view(PlayerApp *app, PlayerView view) {
     /* The question belongs to the library and a game's page; a card over them ends it. */
     if (player_view_shows_library(app->active_view) && !player_view_shows_library(view))
         app->add_build_ask.visible = false;
-    if (app->active_view != view) {
-        app->content_flow_serial++;
-        app->asking_cancel = false;
-    }
+    if (!player_view_same_page(app, view)) app->content_flow_serial++;
+    if (app->active_view != view) app->asking_cancel = false;
     /* The summary of dropped files is for the library, once: it goes when the library is
        left after showing it, and not while more dropped images still wait to open. */
     if (app->active_view == VIEW_LIBRARY && view != VIEW_LIBRARY &&
@@ -6535,15 +6549,49 @@ bool player_path_looks_like_disc_image(const char *path) {
     return player_path_is_pbp_package(path) || nk_disc_image_format(path) != NK_DISC_FORMAT_NONE;
 }
 
-void player_app_drop_begin(PlayerApp *app) {
-    if (!app) return;
+/* Forgets every file and count of the current batch, with its summary. */
+static void player_app_drop_reset(PlayerApp *app) {
     app->drop_count = 0;
     app->drop_next = 0;
+    app->drop_opened = 0;
     app->drop_seen = 0;
+    app->drop_new = 0;
+    app->drop_not_taken = 0;
+    app->drop_skipped = 0;
+    app->drop_skipped_name[0] = '\0';
     app->drop_too_long = 0;
     app->drop_long_name[0] = '\0';
     app->drop_long_pending = false;
+    app->drop_joined = false;
+    app->drop_notice[0] = '\0';
+    app->drop_notice_visible = false;
+}
+
+/* SDL sends this as soon as anything is dragged over the window, text and a drag that leaves
+   again included, so nothing is forgotten here (#5909). */
+void player_app_drop_begin(PlayerApp *app) {
+    if (!app || app->drop_active) return;
     app->drop_active = true;
+    app->drop_new = 0;
+}
+
+/* The first file of a drop: a new batch, or, while files of the last one still wait, more files
+   for the end of that one. */
+static void player_app_drop_first_file(PlayerApp *app) {
+    const size_t waiting = app->drop_count - app->drop_next;
+    if (waiting == 0u && !app->drop_long_pending) {
+        player_app_drop_reset(app);
+        return;
+    }
+    if (app->drop_next > 0u) {
+        memmove(app->drop_paths[0], app->drop_paths[app->drop_next],
+                waiting * sizeof(app->drop_paths[0]));
+    }
+    app->drop_opened += app->drop_next;
+    app->drop_count = waiting;
+    app->drop_next = 0;
+    app->drop_long_pending = false; /* the summary names it, as one file of several */
+    app->drop_joined = true;
     app->drop_notice[0] = '\0';
     app->drop_notice_visible = false;
 }
@@ -6581,6 +6629,8 @@ static void player_shorten_file_name(const char *name, char *out, size_t out_siz
 void player_app_drop_add(PlayerApp *app, const char *path) {
     if (!app || !path || !path[0]) return;
     if (!app->drop_active) player_app_drop_begin(app);
+    if (app->drop_new == 0u) player_app_drop_first_file(app);
+    app->drop_new++;
     app->drop_seen++;
     if (strlen(path) >= sizeof(app->drop_paths[0])) {
         if (app->drop_too_long++ == 0u) {
@@ -6592,20 +6642,22 @@ void player_app_drop_add(PlayerApp *app, const char *path) {
     if (app->drop_count < PLAYER_DROP_QUEUE_MAX) {
         snprintf(app->drop_paths[app->drop_count], sizeof(app->drop_paths[0]), "%s", path);
         app->drop_count++;
+    } else {
+        app->drop_not_taken++;
     }
 }
 
-void player_app_drop_finish(PlayerApp *app) {
+bool player_app_drop_finish(PlayerApp *app) {
     size_t kept = 0;
     size_t skipped;
-    size_t not_taken;
-    char first_skipped[96] = "";
-    if (!app || !app->drop_active) return;
+    size_t discs;
+    if (!app || !app->drop_active) return false;
     app->drop_active = false;
+    if (app->drop_new == 0u) return false; /* no file came: what waits, waits on */
     if (app->drop_seen <= 1u) {
         /* A lone file takes the path it always has; one that cannot be taken says so. */
         app->drop_long_pending = app->drop_too_long > 0u;
-        return;
+        return true;
     }
     /* Keep the disc images in drop order; name the first file that is not one. */
     for (size_t i = 0; i < app->drop_count; i++) {
@@ -6614,39 +6666,39 @@ void player_app_drop_finish(PlayerApp *app) {
                 memcpy(app->drop_paths[kept], app->drop_paths[i], sizeof(app->drop_paths[0]));
             }
             kept++;
-        } else if (!first_skipped[0]) {
+        } else if (!app->drop_skipped_name[0]) {
             /* Shortened between characters, as a too-long path's name is (#4810). */
-            player_shorten_file_name(player_path_base_name(app->drop_paths[i]), first_skipped,
-                                     sizeof(first_skipped));
+            player_shorten_file_name(player_path_base_name(app->drop_paths[i]),
+                                     app->drop_skipped_name, sizeof(app->drop_skipped_name));
         }
     }
-    /* past the queue's limit; the files whose path is too long are named on their own */
-    not_taken = app->drop_seen - app->drop_count - app->drop_too_long;
-    skipped = app->drop_count - kept;
+    app->drop_skipped += app->drop_count - kept;
     app->drop_count = kept;
-    app->drop_next = 0;
+    /* The summary counts the whole batch: what opened before this drop joined it, too. */
+    skipped = app->drop_skipped;
+    discs = app->drop_opened + kept;
     {
         char *out = app->drop_notice;
         const size_t cap = sizeof(app->drop_notice);
         size_t used = 0;
         used += (size_t)snprintf(out, cap, "%zu files were dropped.", app->drop_seen);
-        if (kept == 0 && app->drop_too_long > 0u) {
+        if (discs == 0 && app->drop_too_long > 0u) {
             /* A file that could not be read may have been a disc image: do not say none was. */
             used += (size_t)snprintf(out + used, cap - used, " Nothing was opened.");
-        } else if (kept == 0) {
+        } else if (discs == 0) {
             used += (size_t)snprintf(out + used, cap - used,
                                      " None is a disc image (.iso, .cso, .zso, .chd or .pbp), "
                                      "so nothing was opened.");
-        } else if (kept > 1) {
+        } else if (discs > 1) {
             used += (size_t)snprintf(out + used, cap - used,
                                      " The %zu disc images open one at a time: add each "
-                                     "game, then the next one opens.", kept);
+                                     "game, then the next one opens.", discs);
         }
         if (skipped > 0 && used < cap) {
             used += (size_t)snprintf(out + used, cap - used,
                                      " Skipped %zu file%s that %s not a disc image (%s%s).",
                                      skipped, skipped == 1 ? "" : "s",
-                                     skipped == 1 ? "is" : "are", first_skipped,
+                                     skipped == 1 ? "is" : "are", app->drop_skipped_name,
                                      skipped > 1 ? " and more" : "");
         }
         if (app->drop_too_long == 1u && used < cap) {
@@ -6657,14 +6709,20 @@ void player_app_drop_finish(PlayerApp *app) {
                                      NK_UI_STR(LIBRARY_DROP_LONG_PATH_MANY), app->drop_too_long,
                                      app->drop_long_name);
         }
-        if (not_taken > 0 && used < cap) {
-            (void)snprintf(out + used, cap - used,
-                           " Only the first %u were looked at; drop the other %zu again.",
-                           (unsigned)PLAYER_DROP_QUEUE_MAX, not_taken);
+        if (app->drop_not_taken > 0 && used < cap) {
+            if (app->drop_joined) {
+                (void)snprintf(out + used, cap - used, NK_UI_STR(LIBRARY_DROP_LIST_FULL),
+                               (unsigned)PLAYER_DROP_QUEUE_MAX, app->drop_not_taken);
+            } else {
+                (void)snprintf(out + used, cap - used,
+                               " Only the first %u were looked at; drop the other %zu again.",
+                               (unsigned)PLAYER_DROP_QUEUE_MAX, app->drop_not_taken);
+            }
         }
     }
     /* Nothing to open: the summary shows where the user already is. */
     app->drop_notice_visible = kept == 0 && app->active_view == VIEW_LIBRARY;
+    return !app->drop_joined;
 }
 
 void player_app_drop_discard(PlayerApp *app, const char *reason) {
@@ -6675,15 +6733,8 @@ void player_app_drop_discard(PlayerApp *app, const char *reason) {
                            reason ? reason : "not taken");
     }
     bool on_library = app->active_view == VIEW_LIBRARY && app->drop_seen > 0;
-    app->drop_count = 0;
-    app->drop_next = 0;
-    app->drop_seen = 0;
-    app->drop_too_long = 0;
-    app->drop_long_name[0] = '\0';
-    app->drop_long_pending = false;
+    player_app_drop_reset(app);
     app->drop_active = false;
-    app->drop_notice[0] = '\0';
-    app->drop_notice_visible = false;
     if (on_library) {
         /* The one place a person drops files: say why nothing opened. */
         snprintf(app->drop_notice, sizeof(app->drop_notice),
@@ -6713,8 +6764,9 @@ void player_app_drop_show_refusal(PlayerApp *app) {
         player_app_set_error(app, "DISC_PATH_TOO_LONG", NK_UI_STR(LIBRARY_DROP_LONG_PATH_TITLE),
                              message, "Back", VIEW_SETUP_WIZARD);
     } else {
-        player_app_set_error(app, "DISC_PATH_TOO_LONG", NK_UI_STR(LIBRARY_DROP_LONG_PATH_TITLE),
-                             message, "Choose another disc", VIEW_LIBRARY);
+        player_app_set_pick_again_error(app, "DISC_PATH_TOO_LONG",
+                                        NK_UI_STR(LIBRARY_DROP_LONG_PATH_TITLE), message,
+                                        VIEW_LIBRARY);
     }
 }
 
@@ -15526,8 +15578,7 @@ void player_app_start_setup_wizard(PlayerApp *app) {
     app->active_view = VIEW_SETUP_WIZARD;
 }
 
-void player_app_wizard_next(PlayerApp *app) {
-    if (!app) return;
+static void player_app_wizard_step_forward(PlayerApp *app) {
     switch (app->wizard.step) {
         case WIZARD_STEP_WELCOME:
             app->wizard.step = WIZARD_STEP_ONLINE_OPTIONS;
@@ -15583,6 +15634,17 @@ void player_app_wizard_next(PlayerApp *app) {
     }
 }
 
+void player_app_wizard_next(PlayerApp *app) {
+    if (!app) return;
+    const PlayerView view = app->active_view;
+    const WizardStep step = app->wizard.step;
+    player_app_wizard_step_forward(app);
+    /* On to another step: the player's own move, as back is. */
+    if (view == VIEW_SETUP_WIZARD && (app->wizard.step != step || app->active_view != view)) {
+        app->content_flow_serial++;
+    }
+}
+
 void player_app_wizard_begin_extraction(PlayerApp *app) {
     if (!app) return;
     app->wizard.iso_selected = true;
@@ -15604,8 +15666,16 @@ void player_app_wizard_begin_extraction(PlayerApp *app) {
 
 bool player_app_content_flow_current(const PlayerApp *app, PlayerView view,
                                      WizardStep step, unsigned serial) {
-    return app->content_flow_serial == serial && app->active_view == view &&
+    const bool same_view = app->active_view == view ||
+                           (player_view_shows_library(view) &&
+                            player_view_shows_library(app->active_view));
+    return app->content_flow_serial == serial && same_view &&
            (view != VIEW_SETUP_WIZARD || app->wizard.step == step);
+}
+
+static bool player_pick_page_shows(const PlayerApp *app, const PlayerPickTicket *ticket) {
+    return player_app_content_flow_current(app, (PlayerView)ticket->view,
+                                           (WizardStep)ticket->wizard_step, ticket->flow_serial);
 }
 
 unsigned player_app_pick_begin(PlayerApp *app, PlayerPickKind kind, unsigned nav_serial) {
@@ -15620,6 +15690,15 @@ unsigned player_app_pick_begin(PlayerApp *app, PlayerPickKind kind, unsigned nav
     return ticket->serial;
 }
 
+bool player_app_pick_waits(const PlayerApp *app, PlayerPickKind kind) {
+    if (!app || (unsigned)kind >= (unsigned)PLAYER_PICK_KIND_COUNT) return false;
+    const PlayerPickTicket *ticket = &app->pick_ticket[kind];
+    if (ticket->serial == 0u || ticket->flow_serial != app->content_flow_serial) return false;
+    if (app->active_view == VIEW_ERROR) return true;
+    return !player_pick_page_shows(app, ticket) && !player_view_shows_library(app->active_view) &&
+           app->active_view != VIEW_SETUP_WIZARD;
+}
+
 bool player_app_pick_accept(PlayerApp *app, PlayerPickKind kind, unsigned serial,
                             unsigned nav_serial) {
     if (!app || (unsigned)kind >= (unsigned)PLAYER_PICK_KIND_COUNT) return false;
@@ -15627,10 +15706,12 @@ bool player_app_pick_accept(PlayerApp *app, PlayerPickKind kind, unsigned serial
     const char *why = NULL;
     if (serial == 0u || serial != ticket->serial) {
         why = "a newer request replaced it";
-    } else if (!player_app_content_flow_current(app, (PlayerView)ticket->view,
-                                                (WizardStep)ticket->wizard_step,
-                                                ticket->flow_serial) ||
-               nav_serial != ticket->nav_serial) {
+    } else if (nav_serial != ticket->nav_serial ||
+               (!player_pick_page_shows(app, ticket) &&
+                /* The launcher took the player from the page that asked to the library, where
+                   every answer has its place too. */
+                !(ticket->flow_serial == app->content_flow_serial &&
+                  player_view_shows_library(app->active_view)))) {
         why = "the screen that asked for it was left";
         ticket->serial = 0u;
     } else {
@@ -15647,6 +15728,10 @@ void player_app_pick_dropped(PlayerApp *app, PlayerPickKind kind, const char *wh
     fprintf(stderr, "[PLAYER] PICK_DROPPED: a late %s picker reply was not used (%s).\n", name,
             why);
     if (app) player_dev_log_add(app, "picker", "a late %s picker reply was not used (%s)", name, why);
+}
+
+void player_app_note_disc_not_opened(PlayerApp *app) {
+    if (app) player_app_note_cancel(app, NK_UI_STR(LIBRARY_DISC_PICK_LEFT));
 }
 
 void player_app_disc_picker_failed(PlayerApp *app, const char *reason) {
