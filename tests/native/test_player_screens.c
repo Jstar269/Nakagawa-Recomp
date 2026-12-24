@@ -5955,6 +5955,21 @@ static void test_settings_pages(void) {
         g_flow_text_size_pct = 150;
         CHECK(flow_case_fits(FLOW_SETTINGS_ONLINE_PLAY_CARD, 960, 540, NULL, 0u),
               "the Local play card fits 960 x 540 at 150% text");
+        {
+            /* The card's own Join sentence, with the longest address, and what the others receive. */
+            static const char *const last[] = {"first.", "messages.", "time."};
+            char join[sizeof(NK_UI_STR(SETTINGS_LOCAL_CONSENT_JOIN_FORMAT)) + 16];
+            const char *const host_line = g_local_play_card_line;
+            snprintf(join, sizeof(join), NK_UI_STR(SETTINGS_LOCAL_CONSENT_JOIN_FORMAT), "192.168.100.200");
+            g_local_play_card_line = join;
+            CHECK(flow_case_fits(FLOW_SETTINGS_ONLINE_PLAY_CARD, 640, 480, dump, sizeof(dump)) &&
+                      dump_says(dump, "Start the game on the hosting device first.") &&
+                      dump_says(dump, "the room's name, your console ID") &&
+                      flow_case_text_whole(FLOW_SETTINGS_ONLINE_PLAY_CARD, 640, 480, FLOW_ID_CARD,
+                                           last, 3u),
+                  "the Local play card's Join text can be read whole at 640 x 480 and 150% text");
+            g_local_play_card_line = host_line;
+        }
         g_flow_text_size_pct = saved_text;
         CHECK(settings_op_is(activate_flow_button(PLAYER_UI_ID_LOCAL_PLAY_HOST_HERE,
                                                   FLOW_SETTINGS_ONLINE_PLAY_CARD),
