@@ -2819,8 +2819,8 @@ def build_package(
             make_overrides = (f"SYMBOL_MAP={snapshot}", f"CODEGEN_USER_ARGS={codegen_args}")
         if build_workspace != output_dir and _needs_plain_name(Path(own_workspace).as_posix()):
             # GCC writes a source's real path into its dependency file where that is the shorter
-            # one, as with C:/Users/Łukasz, and Make then finds no rule for a name it can't read
-            # (#5618). This workspace is new, so no later Make run reads such a file.
+            # one, as with a user folder called Łukasz, and Make then finds no rule for a name it
+            # can't read (#5618). This workspace is new, so no later Make run reads such a file.
             make_overrides += ("DEPFLAGS=",)
         for make_target in _make_build_targets(native_only=pregenerated, aot_stage=aot_stage):
             jobs = build_jobs

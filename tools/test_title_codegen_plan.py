@@ -2031,8 +2031,9 @@ class PlainNamesTests(unittest.TestCase):
 
     def test_make_reads_no_dependency_file_with_the_folders_own_name(self) -> None:
         """GCC writes the shorter of a source's two names into its dependency file, and below
-        ``C:/Users/Łukasz`` that is the folder's own. The cache's keys write those files before
-        Make compiles, so Make then had no rule for a source it could not read (#5618)."""
+        a user folder called ``Łukasz`` that is the folder's own. The cache's keys write those
+        files before Make compiles, so Make then had no rule for a source it could not read
+        (#5618)."""
         from nk_core import package_cache
 
         make, compiler = shutil.which("mingw32-make"), shutil.which("gcc")

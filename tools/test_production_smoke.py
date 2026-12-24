@@ -995,8 +995,11 @@ class TestProductionSmokePackage(unittest.TestCase):
                 # GCC would put the folder's own name in a dependency file, for Make to read.
                 for command in self.assert_make_gets_only_plain_names(folder):
                     self.assertIn("DEPFLAGS=", command)
-        for command in self.assert_make_gets_only_plain_names("Lukas"):
-            self.assertNotIn("DEPFLAGS=", command)
+        # Make reads these names. The second gets a new workspace too, for its space.
+        for folder in ("Lukas", "Jane Doe"):
+            with self.subTest(folder=folder):
+                for command in self.assert_make_gets_only_plain_names(folder):
+                    self.assertNotIn("DEPFLAGS=", command)
 
     def assert_make_gets_only_plain_names(self, folder):
         import _winapi
