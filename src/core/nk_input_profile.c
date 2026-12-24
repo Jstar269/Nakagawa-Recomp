@@ -2812,14 +2812,16 @@ bool nk_aim_apply(const NkAimConfig *cfg, NkAimState *state, int32_t dx, int32_t
 /* ---- touch controls (#3444 stage 5, #360) --------------------------------- */
 
 /* The layout is nk_touch_zones (nk_input_profile.h), in window heights: a pad whose area is the
- * whole window, one high and `aspect` wide. */
-static void touch_zones_for(float aspect, NkTouchZone z[NK_TOUCH_ZONE_COUNT]) {
-    const NkTouchArea unit = {0.0f, 0.0f, aspect, 1.0f};
+ * whole window, one high and `shape.aspect` wide. */
+static void touch_zones_for(NkTouchShape shape, NkTouchZone z[NK_TOUCH_ZONE_COUNT]) {
+    const NkTouchArea unit = {0.0f, 0.0f, shape.aspect, 1.0f,
+                              shape.height_mm > 0.0f ? 1.0f / shape.height_mm : 0.0f};
     nk_touch_zones(&unit, z);
 }
 
-static float touch_aspect(float aspect) {
-    return aspect > 0.0f ? aspect : NK_TOUCH_DEFAULT_ASPECT;
+static NkTouchShape touch_shape(NkTouchShape shape) {
+    if (!(shape.aspect > 0.0f)) shape.aspect = NK_TOUCH_DEFAULT_ASPECT;
+    return shape;
 }
 
 static bool touch_in_circle(float x, float y, float cx, float cy, float r) {
@@ -2834,12 +2836,12 @@ static bool touch_in_zone(const NkTouchZone *z, float x, float y) {
     return x >= z->x && x <= z->x + z->w && y >= z->y && y <= z->y + z->h;
 }
 
-/* The buttons under a point `x` heights from the left edge of a window `aspect` heights wide:
+/* The buttons under a point `x` heights from the left edge of a window of this shape:
  * L, R, Select, Start and the face buttons press their own; the D-pad's eight sectors of 45
  * degrees press one direction or, on a diagonal, two. */
-static uint32_t touch_map_buttons(float x, float y, float aspect) {
+static uint32_t touch_map_buttons(float x, float y, NkTouchShape shape) {
     NkTouchZone z[NK_TOUCH_ZONE_COUNT];
-    touch_zones_for(aspect, z);
+    touch_zones_for(shape, z);
     for (int i = NK_TOUCH_ZONE_L; i <= NK_TOUCH_ZONE_CIRCLE; i++) {
         if (touch_in_zone(&z[i], x, y)) return z[i].buttons;
     }
@@ -2856,13 +2858,6 @@ static uint32_t touch_map_buttons(float x, float y, float aspect) {
         return bits;
     }
     return 0;
-}
-
-/* The stick's zone: placed from the left edge, so the same in a window of any shape. */
-static NkTouchZone touch_stick_zone(void) {
-    NkTouchZone z[NK_TOUCH_ZONE_COUNT];
-    touch_zones_for(NK_TOUCH_DEFAULT_ASPECT, z);
-    return z[NK_TOUCH_ZONE_STICK];
 }
 
 /* One stick axis: a drag of the zone's radius from its middle is full deflection, and a
@@ -2894,16 +2889,25 @@ static bool touch_stick_claimed(const NkTouchControls *tc) {
     return false;
 }
 
-/* A finger's position in window heights, and the buttons it presses there (none while it is
- * the stick). */
-static void touch_place(NkTouchFinger *f, float x, float y, float aspect) {
-    f->x = x * aspect;
-    f->y = y;
-    f->buttons = f->is_stick ? 0u : touch_map_buttons(f->x, f->y, aspect);
+/* What a finger at (x, y) holds: the stick's bytes while it is the stick, else the buttons
+ * there. */
+static void touch_place(NkTouchFinger *f, float x, float y, NkTouchShape shape) {
+    x *= shape.aspect;
+    f->buttons = 0u;
+    f->lx = f->ly = 128;
+    if (!f->is_stick) {
+        f->buttons = touch_map_buttons(x, y, shape);
+        return;
+    }
+    NkTouchZone z[NK_TOUCH_ZONE_COUNT];
+    touch_zones_for(shape, z);
+    const NkTouchZone *stick = &z[NK_TOUCH_ZONE_STICK];
+    f->lx = touch_stick_byte(x - stick->cx, stick->r);
+    f->ly = touch_stick_byte(y - stick->cy, stick->r);
 }
 
 bool nk_touch_controls_finger_down(NkTouchControls *tc, int64_t finger_id, float x, float y,
-                                   float aspect) {
+                                   NkTouchShape shape) {
     if (!tc) return false;
     /* A finger already down lost its UP. It starts over in its own slot, which is let go
      * first so that it does not count as the stick finger it may have been. */
@@ -2917,24 +2921,24 @@ bool nk_touch_controls_finger_down(NkTouchControls *tc, int64_t finger_id, float
         if (slot < 0) return false;   /* every slot has a finger: this one is ignored */
     }
     NkTouchZone z[NK_TOUCH_ZONE_COUNT];
-    aspect = touch_aspect(aspect);
-    touch_zones_for(aspect, z);
+    shape = touch_shape(shape);
+    touch_zones_for(shape, z);
     /* Leave the slot free so a slide from Pause cannot press a game button. */
-    if (touch_in_zone(&z[NK_TOUCH_ZONE_PAUSE], x * aspect, y)) return true;
+    if (touch_in_zone(&z[NK_TOUCH_ZONE_PAUSE], x * shape.aspect, y)) return true;
     NkTouchFinger *f = &tc->fingers[slot];
     f->finger_id = finger_id;
-    f->is_stick = !touch_stick_claimed(tc) && touch_in_zone(&z[NK_TOUCH_ZONE_STICK], x * aspect, y);
-    touch_place(f, x, y, aspect);
+    f->is_stick = !touch_stick_claimed(tc) && touch_in_zone(&z[NK_TOUCH_ZONE_STICK], x * shape.aspect, y);
+    touch_place(f, x, y, shape);
     f->active = true;
     return false;
 }
 
 void nk_touch_controls_finger_motion(NkTouchControls *tc, int64_t finger_id, float x, float y,
-                                     float aspect) {
+                                     NkTouchShape shape) {
     if (!tc) return;
     const int slot = touch_find_slot(tc, finger_id);
     if (slot < 0) return;
-    touch_place(&tc->fingers[slot], x, y, touch_aspect(aspect));
+    touch_place(&tc->fingers[slot], x, y, touch_shape(shape));
 }
 
 void nk_touch_controls_finger_up(NkTouchControls *tc, int64_t finger_id) {
@@ -2954,9 +2958,8 @@ void nk_touch_controls_sample(const NkTouchControls *tc, uint32_t *out_buttons,
             if (!f->active) continue;
             buttons |= f->buttons;
             if (f->is_stick) {
-                const NkTouchZone stick = touch_stick_zone();
-                lx = touch_stick_byte(f->x - stick.cx, stick.r);
-                ly = touch_stick_byte(f->y - stick.cy, stick.r);
+                lx = f->lx;
+                ly = f->ly;
             }
         }
     }

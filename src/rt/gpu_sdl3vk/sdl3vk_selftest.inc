@@ -3047,7 +3047,7 @@ static int sdl3vk_touch_controls_selftest(void) {
      * input, the app is in the background or the routing is off, and SR_TOUCH_PAD reads 0 and
      * "off" as off. */
     {
-        const NkTouchArea safe = {110.0f, 0.0f, 2290.0f, 1017.0f};
+        const NkTouchArea safe = {110.0f, 0.0f, 2290.0f, 1017.0f, nk_touch_per_mm(2.75f)};
         NkTouchPadView view, half;
         NkTouchZone z[NK_TOUCH_ZONE_COUNT];
         s_touch_test_window.w = 2400.0f;
@@ -3062,7 +3062,8 @@ static int sdl3vk_touch_controls_selftest(void) {
                     "safe area and nothing held", (double)view.area.x, (double)view.area.y,
                     (double)view.area.w, (double)view.area.h, view.pressed);
         TOUCH_CHECK(sdl3vk_touch_pad_view(1200, 540, &half) == 1 && half.area.x == 55.0f &&
-                    half.area.y == 0.0f && half.area.w == 1145.0f && half.area.h == 508.5f,
+                    half.area.y == 0.0f && half.area.w == 1145.0f && half.area.h == 508.5f &&
+                    half.area.per_mm == 0.5f * safe.per_mm,
                     "the pad's view at half the window's size is %.1f,%.1f %.1fx%.1f",
                     (double)half.area.x, (double)half.area.y, (double)half.area.w,
                     (double)half.area.h);
@@ -5663,7 +5664,8 @@ static int sdl3vk_capture_selftest_body(void) {
     }
 
     /* ---- touch controls (#3444 stage 5, #4211): the layout takes the window's pixels, and
-     * the pad's area (its safe area) lies inside them ------------------------------------ */
+     * the pad's area (its safe area) lies inside them; its size on the glass comes from the
+     * window's display scale (#5859) ------------------------------------------------------ */
     {
         int w = 0, h = 0;
         float ww = 0.0f, wh = 0.0f;
@@ -5671,9 +5673,10 @@ static int sdl3vk_capture_selftest_body(void) {
         const int sized = SDL_GetWindowSizeInPixels(s_win, &w, &h) && w > 0 && h > 0;
         touch_window_area(&ww, &wh, &area);
         if (!sized || ww != (float)w || wh != (float)h || area.w <= 0.0f || area.h <= 0.0f ||
-            area.x < 0.0f || area.y < 0.0f || area.x + area.w > ww || area.y + area.h > wh) {
+            area.x < 0.0f || area.y < 0.0f || area.x + area.w > ww || area.y + area.h > wh ||
+            !(area.per_mm > 0.0f) || area.per_mm != nk_touch_per_mm(SDL_GetWindowDisplayScale(s_win))) {
             fprintf(stderr, "touch: the layout's window %.0fx%.0f (area %.1f,%.1f %.1fx%.1f) is "
-                            "not the %dx%d window's\n", (double)ww, (double)wh, (double)area.x,
+                            "not the %dx%d window's, or its size on the glass is not known\n", (double)ww, (double)wh, (double)area.x,
                     (double)area.y, (double)area.w, (double)area.h, w, h);
             ok = 0;
         }

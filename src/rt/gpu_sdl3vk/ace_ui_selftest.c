@@ -1044,7 +1044,8 @@ static void cell_dialogs(void) {
 /* ---- the on-screen touch pad (#4211) --------------------------------------------------------
  * The pad's views: phones in landscape with no strips, with a display cutout's strip and with
  * the system's gesture strips; a 16:9 window; and a small one, where the layout is the smallest
- * one and drawn smaller. */
+ * one and drawn smaller, both of no known size; and screens whose size on the glass moves the pad
+ * (#5859): a small phone, a foldable open, a 13-inch tablet and a nearly square handheld. */
 typedef struct {
     int w, h;
     float scale;
@@ -1052,12 +1053,18 @@ typedef struct {
     const char *name;
 } TouchPadCase;
 
+/* What nk_touch_per_mm gives for a display scale, as a constant. */
+#define PER_MM(scale) ((scale) * 160.0f / 25.4f)
 static const TouchPadCase k_touch_pad_cases[] = {
-    {2400, 1080, 2.75f, {0.0f, 0.0f, 2400.0f, 1080.0f}, "phone"},
-    {2400, 1080, 2.75f, {110.0f, 0.0f, 2290.0f, 1080.0f}, "phone_cutout"},
-    {2340, 1080, 2.5f, {0.0f, 0.0f, 2244.0f, 1017.0f}, "phone_gestures"},
-    {1920, 1080, 1.0f, {48.0f, 24.0f, 1824.0f, 984.0f}, "wide_strips"},
-    {960, 544, 1.0f, {0.0f, 0.0f, 960.0f, 544.0f}, "small"},
+    {2400, 1080, 2.75f, {0.0f, 0.0f, 2400.0f, 1080.0f, PER_MM(2.75f)}, "phone"},
+    {2400, 1080, 2.75f, {110.0f, 0.0f, 2290.0f, 1080.0f, PER_MM(2.75f)}, "phone_cutout"},
+    {2340, 1080, 2.5f, {0.0f, 0.0f, 2244.0f, 1017.0f, PER_MM(2.5f)}, "phone_gestures"},
+    {1920, 1080, 1.0f, {48.0f, 24.0f, 1824.0f, 984.0f, 0.0f}, "wide_strips"},
+    {960, 544, 1.0f, {0.0f, 0.0f, 960.0f, 544.0f, 0.0f}, "small"},
+    {1136, 640, 2.0f, {0.0f, 0.0f, 1136.0f, 640.0f, PER_MM(2.0f)}, "small_phone"},
+    {2152, 2076, 2.4375f, {0.0f, 130.0f, 2152.0f, 1946.0f, PER_MM(2.4375f)}, "foldable_open"},
+    {2880, 1920, 2.0f, {0.0f, 48.0f, 2880.0f, 1824.0f, PER_MM(2.0f)}, "tablet"},
+    {1240, 1080, 2.5f, {0.0f, 0.0f, 1240.0f, 1080.0f, PER_MM(2.5f)}, "handheld_square"},
 };
 
 static AceUiFrame frame_touch_pad(const TouchPadCase *c, NkTouchPadView *view, uint32_t pressed,
@@ -1295,17 +1302,20 @@ static void cell_touch_pad(void) {
               art[3] >= (int)(ext[3] + 0.5f) - 1 && art[3] <= (int)(ext[3] + 0.5f) + 1,
               "%s: the pad's art covers %d,%d-%d,%d, its zones %.1f,%.1f-%.1f,%.1f", c->name, art[0],
               art[1], art[2], art[3], (double)ext[0], (double)ext[1], (double)ext[2], (double)ext[3]);
-        /* Two upright bars between the shoulders identify Pause, even on the smallest pad. */
-        const float middle = c->area.x + 0.5f * c->area.w;
+        /* Two upright bars level with the shoulders identify Pause, even on the smallest pad. */
+        const float middle = z[NK_TOUCH_ZONE_PAUSE].cx;
         int bars = 0;
         for (size_t i = NK_TOUCH_ZONE_COUNT; i < n; i++) {
             const NkUiShape *s = &shapes[i];
             if (s->kind != NK_UI_SHAPE_RECT || s->v[3] <= s->v[2]) continue;
             if (s->v[1] < z[NK_TOUCH_ZONE_L].cy && s->v[1] + s->v[3] > z[NK_TOUCH_ZONE_L].cy &&
-                fabsf(s->v[0] - middle) < 0.065f * c->area.h)
+                fabsf(s->v[0] - middle) < z[NK_TOUCH_ZONE_PAUSE].r)
                 bars |= s->v[0] + s->v[2] < middle ? 1 : s->v[0] > middle ? 2 : 0;
         }
         CHECK(bars == 3, "%s: Pause is missing its two bars", c->name);
+        CHECK(!strcmp(c->name, "tablet") || !strcmp(c->name, "foldable_open") ||
+                  fabsf(middle - (c->area.x + 0.5f * c->area.w)) < 0.01f,
+              "%s: Pause is not midway between L and R", c->name);
         touch_pad_symbols(c, z, shapes, n);
         touch_pad_label_fit(&k_blocks, c, c->name, 0);
         static const int named[] = {NK_TOUCH_ZONE_L, NK_TOUCH_ZONE_R, NK_TOUCH_ZONE_SELECT,

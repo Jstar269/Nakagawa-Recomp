@@ -2909,8 +2909,9 @@ static void touch_apply_setting(void) {
 
 /* The window's size in pixels and the area the touch pad lies in, in those pixels: the window
  * less the strips SDL's safe area leaves along its edges (a display cutout, and on Android the
- * system's gesture strips), so no zone lies where the system takes the touches. With no window,
- * the PSP screen's shape at unit height and no strips. */
+ * system's gesture strips), so no zone lies where the system takes the touches. The display's
+ * scale says how large the area is on the glass (nk_touch_per_mm, #5859). With no window, the PSP
+ * screen's shape at unit height, no strips and no known size. */
 static void touch_window_area(float *win_w, float *win_h, NkTouchArea *area) {
     int pw = 0, ph = 0, w = 0, h = 0;
     SDL_Rect safe;
@@ -2930,6 +2931,7 @@ static void touch_window_area(float *win_w, float *win_h, NkTouchArea *area) {
     area->y = 0.0f;
     area->w = *win_w;
     area->h = *win_h;
+    area->per_mm = s_win ? nk_touch_per_mm(SDL_GetWindowDisplayScale(s_win)) : 0.0f;
     /* The safe area is in the window's points; its pixels may be more. */
     if (s_win && pw > 0 && ph > 0 && SDL_GetWindowSize(s_win, &w, &h) && w > 0 && h > 0 &&
         SDL_GetWindowSafeArea(s_win, &safe) && safe.w > 0 && safe.h > 0) {
@@ -2941,12 +2943,12 @@ static void touch_window_area(float *win_w, float *win_h, NkTouchArea *area) {
     }
 }
 
-/* A finger's position in the pad's area, and the area's aspect, for the touch controls. */
-static void touch_area_point(const SDL_TouchFingerEvent *t, float *x, float *y, float *aspect) {
+/* A finger's position in the pad's area, and the area's shape, for the touch controls. */
+static void touch_area_point(const SDL_TouchFingerEvent *t, float *x, float *y, NkTouchShape *shape) {
     float ww = 0.0f, wh = 0.0f;
     NkTouchArea area;
     touch_window_area(&ww, &wh, &area);
-    nk_touch_area_point(&area, ww, wh, t->x, t->y, x, y, aspect);
+    nk_touch_area_point(&area, ww, wh, t->x, t->y, x, y, shape);
 }
 
 int sdl3vk_touch_routed(void) {
@@ -2968,6 +2970,7 @@ int sdl3vk_touch_pad_view(int pixel_w, int pixel_h, NkTouchPadView *out) {
     out->area.y = area.y * sy;
     out->area.w = area.w * sx;
     out->area.h = area.h * sy;
+    out->area.per_mm = area.per_mm * sy;
     nk_touch_controls_sample(&s_touch, &out->pressed, &out->lx, &out->ly);
     return 1;
 }
@@ -2983,10 +2986,11 @@ static void touch_route(const SDL_TouchFingerEvent *t) {
     case SDL_EVENT_FINGER_DOWN: {
         if (s_text_claim || padscript_active() || s_touch_pad_yields || s_app_background) return;
         uint32_t before = 0, after = 0;
-        float x = 0.0f, y = 0.0f, aspect = 0.0f;
-        touch_area_point(t, &x, &y, &aspect);
+        float x = 0.0f, y = 0.0f;
+        NkTouchShape shape;
+        touch_area_point(t, &x, &y, &shape);
         nk_touch_controls_sample(&s_touch, &before, NULL, NULL);
-        if (nk_touch_controls_finger_down(&s_touch, (int64_t)t->fingerID, x, y, aspect)) {
+        if (nk_touch_controls_finger_down(&s_touch, (int64_t)t->fingerID, x, y, shape)) {
             pause_request_latch(SDL3VK_PAUSE_REQUEST_USER);
             return;
         }
@@ -2995,9 +2999,10 @@ static void touch_route(const SDL_TouchFingerEvent *t) {
         break;
     }
     case SDL_EVENT_FINGER_MOTION: {
-        float x = 0.0f, y = 0.0f, aspect = 0.0f;
-        touch_area_point(t, &x, &y, &aspect);
-        nk_touch_controls_finger_motion(&s_touch, (int64_t)t->fingerID, x, y, aspect);
+        float x = 0.0f, y = 0.0f;
+        NkTouchShape shape;
+        touch_area_point(t, &x, &y, &shape);
+        nk_touch_controls_finger_motion(&s_touch, (int64_t)t->fingerID, x, y, shape);
         break;
     }
     default:   /* SDL_EVENT_FINGER_UP, SDL_EVENT_FINGER_CANCELED */

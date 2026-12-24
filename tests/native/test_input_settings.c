@@ -2065,11 +2065,11 @@ static void test_binding_glyphs(void) {
 }
 
 /* A point of the touch layout (nk_input_profile.h) in a window's normalised coordinates, for a
- * window `aspect` heights wide: `h` window heights from its left edge, its right edge or its
+ * window of shape `s`: `h` window heights from its left edge, its right edge or its
  * middle. */
-static float touch_from_left(float aspect, float h) { return h / aspect; }
-static float touch_from_right(float aspect, float h) { return 1.0f - h / aspect; }
-static float touch_from_middle(float aspect, float h) { return 0.5f + h / aspect; }
+static float touch_from_left(NkTouchShape s, float h) { return h / s.aspect; }
+static float touch_from_right(NkTouchShape s, float h) { return 1.0f - h / s.aspect; }
+static float touch_from_middle(NkTouchShape s, float h) { return 0.5f + h / s.aspect; }
 
 static void touch_expect(const NkTouchControls *tc, uint32_t buttons, uint8_t lx, uint8_t ly,
                          const char *what) {
@@ -2086,8 +2086,10 @@ static void touch_expect(const NkTouchControls *tc, uint32_t buttons, uint8_t lx
 static void test_touch_controls(void) {
     printf("[INPUT_SETTINGS_TEST] Subtest 14: touch-to-PSP controls mapping (#3444 stage 5)\n");
     NkTouchControls tc;
-    /* A 16:9 window, the PSP screen's shape, and a 2400 x 1080 phone in landscape. */
-    const float wide = 1920.0f / 1080.0f, psp = 480.0f / 272.0f, phone = 2400.0f / 1080.0f;
+    /* A 16:9 window, the PSP screen's shape, and a 2400 x 1080 phone in landscape, none with a
+     * known size on the glass. */
+    const NkTouchShape wide = {1920.0f / 1080.0f, 0.0f}, psp = {480.0f / 272.0f, 0.0f};
+    const NkTouchShape phone = {2400.0f / 1080.0f, 0.0f}, no_shape = {0.0f, 0.0f};
     const uint32_t cross = NK_PSP_BTN_CROSS_BIT, circle = NK_PSP_BTN_CIRCLE_BIT;
     const uint32_t triangle = NK_PSP_BTN_TRIANGLE_BIT;
 
@@ -2169,7 +2171,7 @@ static void test_touch_controls(void) {
         touch_expect(&tc, 0u, 128, 128, "100 px left of Cross on 2400 x 1080");
         nk_touch_controls_finger_up(&tc, 4);
         /* An aspect that is not above 0 is the PSP screen's. */
-        nk_touch_controls_finger_down(&tc, 5, touch_from_right(psp, 0.26f), 0.71f, 0.0f);
+        nk_touch_controls_finger_down(&tc, 5, touch_from_right(psp, 0.26f), 0.71f, no_shape);
         touch_expect(&tc, cross, 128, 128, "Cross with no aspect");
         nk_touch_controls_finger_up(&tc, 5);
     }
@@ -2245,10 +2247,11 @@ static void test_touch_controls(void) {
 static void touch_probe(const NkTouchArea *area, float ww, float wh, float px, float py,
                         uint32_t *buttons, uint8_t *lx, uint8_t *ly) {
     NkTouchControls tc;
-    float x = 0.0f, y = 0.0f, aspect = 0.0f;
+    float x = 0.0f, y = 0.0f;
+    NkTouchShape shape;
     nk_touch_controls_init(&tc);
-    nk_touch_area_point(area, ww, wh, px / ww, py / wh, &x, &y, &aspect);
-    nk_touch_controls_finger_down(&tc, 1, x, y, aspect);
+    nk_touch_area_point(area, ww, wh, px / ww, py / wh, &x, &y, &shape);
+    nk_touch_controls_finger_down(&tc, 1, x, y, shape);
     nk_touch_controls_sample(&tc, buttons, lx, ly);
 }
 
@@ -2302,7 +2305,7 @@ static void test_touch_zones(void) {
         const float ww = screens[s].w, wh = screens[s].h;
         const NkTouchArea area = {screens[s].left, screens[s].top,
                                   ww - screens[s].left - screens[s].right,
-                                  wh - screens[s].top - screens[s].bottom};
+                                  wh - screens[s].top - screens[s].bottom, 0.0f};
         NkTouchZone z[NK_TOUCH_ZONE_COUNT];
         nk_touch_zones(&area, z);
         for (int i = 0; i < NK_TOUCH_ZONE_COUNT; i++) {
@@ -2386,18 +2389,127 @@ static void test_touch_zones(void) {
      * layout gives, as before areas. */
     {
         NkTouchZone whole[NK_TOUCH_ZONE_COUNT], none[NK_TOUCH_ZONE_COUNT];
-        const NkTouchArea psp = {0.0f, 0.0f, NK_TOUCH_DEFAULT_ASPECT, 1.0f};
-        const NkTouchArea empty = {5.0f, 5.0f, 0.0f, 10.0f};
-        float x = 0.0f, y = 0.0f, aspect = 0.0f;
+        const NkTouchArea psp = {0.0f, 0.0f, NK_TOUCH_DEFAULT_ASPECT, 1.0f, 0.0f};
+        const NkTouchArea empty = {5.0f, 5.0f, 0.0f, 10.0f, 0.0f};
+        float x = 0.0f, y = 0.0f;
+        NkTouchShape shape;
         nk_touch_zones(&psp, whole);
         nk_touch_zones(NULL, none);
         assert(touch_zones_equal(whole, none));
         nk_touch_zones(&empty, none);
         assert(touch_zones_equal(whole, none));
-        nk_touch_area_point(NULL, 1920.0f, 1080.0f, 0.25f, 0.75f, &x, &y, &aspect);
-        assert(x == 0.25f && y == 0.75f && aspect == 1920.0f / 1080.0f);
+        nk_touch_area_point(NULL, 1920.0f, 1080.0f, 0.25f, 0.75f, &x, &y, &shape);
+        assert(x == 0.25f && y == 0.75f && shape.aspect == 1920.0f / 1080.0f && shape.height_mm == 0.0f);
     }
     printf("[INPUT_SETTINGS_TEST] Subtest 15 PASSED!\n");
+}
+
+/* This test links no maths library. */
+static float touch_abs(float v) { return v < 0.0f ? -v : v; }
+static float touch_min(float a, float b) { return a < b ? a : b; }
+static float touch_max(float a, float b) { return a > b ? a : b; }
+static float touch_length(float x, float y) {
+    const float sq = x * x + y * y;
+    float r = touch_abs(x) + touch_abs(y);
+    for (int i = 0; r > 0.0f && i < 20; i++) r = 0.5f * (r + sq / r);
+    return r;
+}
+
+/* The gap between two zones on the glass's plane, below 0 where they overlap. */
+static float touch_zone_gap(const NkTouchZone *a, const NkTouchZone *b) {
+    const float ax = a->round ? 0.0f : 0.5f * a->w, ay = a->round ? 0.0f : 0.5f * a->h;
+    const float bx = b->round ? 0.0f : 0.5f * b->w, by = b->round ? 0.0f : 0.5f * b->h;
+    const float dx = touch_abs(a->cx - b->cx) - ax - bx, dy = touch_abs(a->cy - b->cy) - ay - by;
+    const float ox = dx > 0.0f ? dx : 0.0f, oy = dy > 0.0f ? dy : 0.0f;
+    const float apart = dx < 0.0f && dy < 0.0f ? (dx > dy ? dx : dy) : touch_length(ox, oy);
+    return apart - (a->round ? a->r : 0.0f) - (b->round ? b->r : 0.0f);
+}
+
+/* Subtest 16 (#5859): the pad fits the thumbs on screens of every size. The thumb of a hand that
+ * holds the device lies at the side edge, 45 mm above the bottom one or half way up a lower
+ * screen. From there the furthest point of the stick, the D-pad, the face buttons, L and R is at
+ * most 55 mm away, and the middle of Select and Start at most 70 mm; Pause is there too on a
+ * tablet. Every zone lies in the area, so none under a cutout, and any two are 1.5 mm apart. */
+static void test_touch_sizes(void) {
+    printf("[INPUT_SETTINGS_TEST] Subtest 16: touch controls fit the thumbs on every screen (#5859)\n");
+    static const struct {
+        const char *name;
+        float w, h, left, top, right, bottom, scale;
+        float unit_mm;   /* the pad's height the screen gives, in millimetres */
+    } screens[] = {
+        {"a small phone", 1136.0f, 640.0f, 0.0f, 0.0f, 0.0f, 0.0f, 2.0f, 56.0f},
+        {"a small phone, cutout", 1280.0f, 720.0f, 60.0f, 0.0f, 0.0f, 0.0f, 2.2f, 56.0f},
+        {"a phone", 2400.0f, 1080.0f, 110.0f, 0.0f, 0.0f, 0.0f, 2.75f, 62.35f},
+        {"a large phone", 3120.0f, 1440.0f, 120.0f, 0.0f, 0.0f, 0.0f, 3.5f, 65.31f},
+        {"a foldable, closed", 2364.0f, 1080.0f, 100.0f, 0.0f, 0.0f, 0.0f, 2.4375f, 70.34f},
+        {"a foldable, open", 2152.0f, 2076.0f, 0.0f, 130.0f, 0.0f, 0.0f, 2.4375f, 72.0f},
+        {"a 13-inch tablet", 2880.0f, 1920.0f, 0.0f, 48.0f, 0.0f, 48.0f, 2.0f, 72.0f},
+        {"a handheld, nearly square", 1240.0f, 1080.0f, 0.0f, 0.0f, 0.0f, 0.0f, 2.5f, 59.65f},
+        {"a handheld, square", 720.0f, 720.0f, 0.0f, 0.0f, 0.0f, 0.0f, 1.625f, 53.29f},
+    };
+    for (size_t s = 0; s < sizeof(screens) / sizeof(screens[0]); s++) {
+        const float mm = nk_touch_per_mm(screens[s].scale);
+        const NkTouchArea area = {screens[s].left, screens[s].top,
+                                  screens[s].w - screens[s].left - screens[s].right,
+                                  screens[s].h - screens[s].top - screens[s].bottom, mm};
+        NkTouchZone z[NK_TOUCH_ZONE_COUNT];
+        nk_touch_zones(&area, z);
+        const float unit = z[NK_TOUCH_ZONE_CROSS].r / 0.075f / mm;
+        const float up = 45.0f * mm < 0.5f * area.h ? 45.0f * mm : 0.5f * area.h;
+        const float thumb_y = area.y + area.h - up;
+        float furthest = 0.0f, menu = 0.0f, gap = 1e9f;
+        for (int i = 0; i < NK_TOUCH_ZONE_COUNT; i++) {
+            const NkTouchZone *q = &z[i];
+            assert(q->x >= area.x - 0.01f && q->y >= area.y - 0.01f &&
+                   q->x + q->w <= area.x + area.w + 0.01f && q->y + q->h <= area.y + area.h + 0.01f);
+            for (int k = i + 1; k < NK_TOUCH_ZONE_COUNT; k++)
+                gap = touch_min(gap, touch_zone_gap(q, &z[k]) / mm);
+            /* The hand on the zone's side; how far in the zone's middle lies from its edge. */
+            const float in = touch_min(q->cx - area.x, area.x + area.w - q->cx);
+            const float away = touch_length(in, q->cy - thumb_y);
+            const bool is_menu = i == NK_TOUCH_ZONE_SELECT || i == NK_TOUCH_ZONE_START;
+            if (is_menu) menu = touch_max(menu, away / mm);
+            else if (i != NK_TOUCH_ZONE_PAUSE || area.h >= NK_TOUCH_TABLET_MM * mm)
+                furthest = touch_max(furthest, (q->round ? away + q->r
+                                                     : touch_length(in + 0.5f * q->w,
+                                                              touch_abs(q->cy - thumb_y) + 0.5f * q->h)) / mm);
+        }
+        printf("[INPUT_SETTINGS_TEST] %s: pad %.1f mm high, thumbs reach %.1f mm (Select and Start "
+               "%.1f), smallest gap %.1f mm\n", screens[s].name, unit, furthest, menu, gap);
+        assert(touch_abs(unit - screens[s].unit_mm) < 0.1f);
+        assert(furthest <= 55.0f && menu <= 70.0f && gap >= 1.5f);
+        /* Pressed where drawn at every size: a finger on each zone's middle, the pad's own shape. */
+        for (int i = NK_TOUCH_ZONE_L; i <= NK_TOUCH_ZONE_CIRCLE; i++) {
+            if (i == NK_TOUCH_ZONE_DPAD) continue;
+            touch_probe_expect(&area, screens[s].w, screens[s].h, z[i].cx, z[i].cy, z[i].buttons,
+                               0xFFFFFFFFu, "middle", i);
+        }
+    }
+
+    /* A phone's pad is as high as its screen, so knowing the size changes nothing: every zone stays
+     * within a pixel. Without a density, or with one no screen has, it is the screen's share too. */
+    {
+        const NkTouchArea shares = {110.0f, 0.0f, 2290.0f, 1080.0f, 0.0f};
+        NkTouchArea known = shares;
+        NkTouchZone was[NK_TOUCH_ZONE_COUNT], now[NK_TOUCH_ZONE_COUNT];
+        known.per_mm = nk_touch_per_mm(2.75f);
+        nk_touch_zones(&shares, was);
+        nk_touch_zones(&known, now);
+        for (int i = 0; i < NK_TOUCH_ZONE_COUNT; i++)
+            assert(touch_abs(was[i].x - now[i].x) < 1.0f && touch_abs(was[i].y - now[i].y) < 1.0f &&
+                   touch_abs(was[i].w - now[i].w) < 1.0f && touch_abs(was[i].h - now[i].h) < 1.0f);
+        /* The shares themselves: Cross on that phone, as it was before sizes. */
+        assert(touch_abs(was[NK_TOUCH_ZONE_CROSS].cx - (2400.0f - 0.26f * 1080.0f)) < 0.5f &&
+               touch_abs(was[NK_TOUCH_ZONE_CROSS].cy - 0.71f * 1080.0f) < 0.5f &&
+               touch_abs(was[NK_TOUCH_ZONE_CROSS].r - 81.0f) < 0.5f);
+        assert(nk_touch_per_mm(0.0f) == 0.0f && nk_touch_per_mm(-1.0f) == 0.0f &&
+               nk_touch_per_mm(100.0f) == 0.0f && nk_touch_per_mm(0.1f) == 0.0f);
+        /* 1080 pixels at scale 8 would be 21 mm high: not believed. */
+        known.per_mm = nk_touch_per_mm(8.0f);
+        nk_touch_zones(&known, now);
+        assert(touch_zones_equal(was, now));
+    }
+    printf("[INPUT_SETTINGS_TEST] Subtest 16 PASSED!\n");
 }
 
 int main(void) {
@@ -2442,6 +2554,7 @@ int main(void) {
     test_binding_glyphs();
     test_touch_controls();
     test_touch_zones();
+    test_touch_sizes();
 
     native_test_assert_real_config_untouched();
 
