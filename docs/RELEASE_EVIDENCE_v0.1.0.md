@@ -8,7 +8,7 @@ Status: DRAFT. This is a form to fill, not a report of tests that passed. It cla
 The form was written from `main` at `e1922648b40c`, read on 2026-12-10 (America/New_York). That is the source the
 "what the source establishes" statements below were checked against, not the commit of the future release. Recheck
 each of them against the release commit before filling the form, and replace the release fields below with the exact
-candidate that was tested. The release notes for v0.1.0 are a separate draft ([notes](RELEASE_NOTES_v0.1.0.md)).
+candidate that was tested. See the separate [v0.1.0 release notes](RELEASE_NOTES_v0.1.0.md).
 
 `{{MEASURE_...}}` needs a result the maintainer must obtain from the artifact or a test. No result has been supplied.
 `{{FILL_...}}` needs an identity, setting, source or link. If a check was not run, replace its measurement field with
