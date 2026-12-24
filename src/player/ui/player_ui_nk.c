@@ -1587,18 +1587,18 @@ static void player_ui_local_play_fill(PlayerUiNk *player, const PlayerApp *app,
                                       PlayerUiSettingsModel *model) {
     char shown[PLAYER_LOCAL_PLAY_ADDRESS_MAX];
     bool hosting = false;
-    bool address_gone = false;
+    /* The address is not this device's any more (#5662): what the player must act on. */
+    const char *address_gone = player_app_local_play_address_gone_text(app, true);
     model->local_play = player_app_local_play_consented(&app->settings);
     if (model->local_play) {
         (void)player_local_play_address_problem(app->settings.local_play_address, &hosting);
         snprintf(shown, sizeof(shown), "%.*s",
                  (int)strcspn(app->settings.local_play_address, "/"),
                  app->settings.local_play_address);
-        /* The address is not this device's any more (#5662): what the player must act on. */
-        address_gone = player_app_local_play_address_gone_text(
-            app, true, player->settings_local_play_sentence,
-            sizeof(player->settings_local_play_sentence));
-        if (!address_gone) {
+        if (address_gone != NULL) {
+            snprintf(player->settings_local_play_sentence,
+                     sizeof(player->settings_local_play_sentence), "%s", address_gone);
+        } else {
             snprintf(player->settings_local_play_sentence,
                      sizeof(player->settings_local_play_sentence),
                      hosting ? NK_UI_STR(SETTINGS_LOCAL_PLAY_HOSTING_FORMAT)
@@ -1613,7 +1613,7 @@ static void player_ui_local_play_fill(PlayerUiNk *player, const PlayerApp *app,
         snprintf(player->settings_local_play_sentence, sizeof(player->settings_local_play_sentence),
                  "%s", NK_UI_STR(SETTINGS_LOCAL_PLAY_OFF_SENTENCE));
     }
-    if (app->local_play_notice[0] && !address_gone) {
+    if (app->local_play_notice[0] && address_gone == NULL) {
         snprintf(player->settings_local_play_sentence, sizeof(player->settings_local_play_sentence),
                  "%s", app->local_play_notice);
     }
@@ -6443,9 +6443,8 @@ bool player_ui_nk_render(PlayerUiNk *player, PlayerApp *app,
             /* Local play (#4085): the game this page runs hosts the room, only while the
                runtime says the room is open (#4747). When this device lost the address it
                hosts at, every game's page says that instead, before a game starts (#5662). */
-            if (player_app_local_play_address_gone_text(app, false, player->title_local_play_line,
-                                                        sizeof(player->title_local_play_line))) {
-                model.local_play_line = player->title_local_play_line;
+            model.local_play_line = player_app_local_play_address_gone_text(app, false);
+            if (model.local_play_line != NULL) {
                 model.local_play_warning = true;
             } else if (player->titles[index].package_state == PLAYER_UI_PACKAGE_RUNNING &&
                 player_app_local_play_hosting(app)) {

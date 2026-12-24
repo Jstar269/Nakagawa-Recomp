@@ -5884,7 +5884,7 @@ class NativePlayerUiTests(unittest.TestCase):
         # (RFC 3927, section 2.1), so this machine does not have it.
         address = "169.254.0.77"
         row = catalog_text("SETTINGS_LOCAL_PLAY_ADDRESS_GONE")
-        page = catalog_text("TITLE_LOCAL_PLAY_ADDRESS_GONE_FORMAT").replace("%s", address)
+        page = catalog_text("TITLE_LOCAL_PLAY_ADDRESS_GONE")
         prefix = "[PLAYER_UI_TEST] page_text "
         for name, stored, consent, gone in (("hosting", f"{address}/24", f"{address}/24", True),
                                             ("joining", address, address, False),

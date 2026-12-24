@@ -4079,7 +4079,7 @@ static void test_local_play_says_when_its_address_is_gone(void) {
     static const char *const candidates[] = {"10.254.253.77/24", "172.31.253.77/24",
                                              "192.168.253.77/24"};
     const char *absent = NULL;
-    char text[256];
+    const char *text;
     char ip_text[PLAYER_LOCAL_PLAY_ADDRESS_MAX];
     for (size_t i = 0; i < sizeof(candidates) / sizeof(candidates[0]) && !absent; ++i) {
         uint32_t ip = 0;
@@ -4101,20 +4101,24 @@ static void test_local_play_says_when_its_address_is_gone(void) {
     /* On, hosting at an address this device does not have. */
     snprintf(app->settings.local_play_consent, sizeof(app->settings.local_play_consent), "%s", absent);
     app->settings.local_play = true;
-    assert(!player_app_local_play_address_gone_text(app, true, text, sizeof(text)) && !text[0]);
+    assert(player_app_local_play_address_gone_text(app, true) == NULL);
+    assert(dev_log_count(app, ip_text) == 0u);
     player_app_check_local_play_address(app);
     assert(app->local_play_address_gone);
-    assert(player_app_local_play_address_gone_text(app, true, text, sizeof(text)));
-    assert(strcmp(text, NK_UI_STR(SETTINGS_LOCAL_PLAY_ADDRESS_GONE)) == 0);
-    assert(player_app_local_play_address_gone_text(app, false, text, sizeof(text)));
-    assert(strstr(text, ip_text) != NULL && strstr(text, "/24") == NULL &&
-           strstr(text, "off and on") != NULL &&
-           strstr(text, "Settings > Online and developer") != NULL);
+    text = player_app_local_play_address_gone_text(app, true);
+    assert(text != NULL && strcmp(text, NK_UI_STR(SETTINGS_LOCAL_PLAY_ADDRESS_GONE)) == 0);
+    text = player_app_local_play_address_gone_text(app, false);
+    assert(text != NULL &&
+           strcmp(text, "Local play can't host: this device's address changed. Turn Local play off "
+                        "and on in Settings > Online and developer.") == 0);
+    /* The old address is in the developer log only, once and not at every check. */
+    player_app_check_local_play_address(app);
+    assert(dev_log_count(app, ip_text) == 1u);
     /* It is not turned off: the address may come back, as when Wi-Fi does. */
     assert(player_app_local_play_consented(&app->settings));
     /* Off and on again: the card never offers the address that is gone. */
     player_app_set_local_play(app, false);
-    assert(!player_app_local_play_address_gone_text(app, true, text, sizeof(text)));
+    assert(player_app_local_play_address_gone_text(app, true) == NULL);
     player_app_set_local_play(app, true);
     assert(app->local_play_card && strcmp(app->local_play_card_address, absent) != 0);
     if (app->local_play_card_address[0]) {
@@ -4129,7 +4133,7 @@ static void test_local_play_says_when_its_address_is_gone(void) {
     player_app_check_local_play_address(app);
     assert(!app->local_play_address_gone);
     player_app_check_local_play_address(NULL);
-    assert(!player_app_local_play_address_gone_text(NULL, true, text, sizeof(text)));
+    assert(player_app_local_play_address_gone_text(NULL, true) == NULL);
     free(app);
     printf("[PLAYER_STATE_TEST] Local play says when this device lost the address it hosts at PASS\n");
 }

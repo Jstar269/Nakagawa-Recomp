@@ -458,7 +458,7 @@ NkUiTextBackend nk_ui_text_fixed(void);
 #define NK_UI_EN_TITLE_STOP_GAME "Stop game"
 #define NK_UI_EN_TITLE_PICTURE_HEADING "Picture"
 #define NK_UI_EN_TITLE_LOCAL_PLAY_HOSTING_FORMAT "Local play: this device hosts the room at %s. " "The others on your home network join with that address."
-#define NK_UI_EN_TITLE_LOCAL_PLAY_ADDRESS_GONE_FORMAT "Local play can't host: this device's address is no longer %s. To host at the new address, turn Local play off and on in Settings > Online and developer."
+#define NK_UI_EN_TITLE_LOCAL_PLAY_ADDRESS_GONE "Local play can't host: this device's address changed. Turn Local play off and on in Settings > Online and developer."
 #define NK_UI_EN_TITLE_HIDE "Hide"
 #define NK_UI_EN_TITLE_FONTS_HEADING "Fonts"
 #define NK_UI_EN_TITLE_TRY_ACE "Try Ace"

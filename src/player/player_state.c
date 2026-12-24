@@ -5390,32 +5390,28 @@ const char *player_app_local_play_blocked_text(const PlayerApp *app) {
 void player_app_check_local_play_address(PlayerApp *app) {
     uint32_t ip = 0u;
     unsigned prefix = 0u;
+    bool was_gone;
     if (!app) return;
+    was_gone = app->local_play_address_gone;
     /* A joining address has no prefix: it is another device's. */
     app->local_play_address_gone =
         player_app_local_play_consented(&app->settings) &&
         nk_relay_parse_ipv4_prefix(app->settings.local_play_address, &ip, &prefix) &&
         nk_lan_host_address_missing(ip);
+    if (app->local_play_address_gone && !was_gone) {
+        player_dev_log_add(app, "settings", "local play can't host: this device no longer has %s",
+                           app->settings.local_play_address);
+    }
 }
 
-bool player_app_local_play_address_gone_text(const PlayerApp *app, bool settings_row, char *out,
-                                             size_t out_size) {
-    char shown[PLAYER_LOCAL_PLAY_ADDRESS_MAX];
-    if (!out || out_size == 0u) return false;
-    out[0] = '\0';
+const char *player_app_local_play_address_gone_text(const PlayerApp *app, bool settings_row) {
     if (!app || !app->local_play_address_gone ||
         !player_app_local_play_consented(&app->settings)) {
-        return false;
+        return NULL;
     }
-    if (settings_row) {
-        /* The row shows two lines, so its sentence is short and leaves the old address out. */
-        snprintf(out, out_size, "%s", NK_UI_STR(SETTINGS_LOCAL_PLAY_ADDRESS_GONE));
-        return true;
-    }
-    snprintf(shown, sizeof(shown), "%.*s", (int)strcspn(app->settings.local_play_address, "/"),
-             app->settings.local_play_address);
-    snprintf(out, out_size, NK_UI_STR(TITLE_LOCAL_PLAY_ADDRESS_GONE_FORMAT), shown);
-    return true;
+    /* The row shows two lines, so its sentence is the shorter one. */
+    return settings_row ? NK_UI_STR(SETTINGS_LOCAL_PLAY_ADDRESS_GONE)
+                        : NK_UI_STR(TITLE_LOCAL_PLAY_ADDRESS_GONE);
 }
 
 static void player_local_play_open_card(PlayerApp *app, const char *address) {

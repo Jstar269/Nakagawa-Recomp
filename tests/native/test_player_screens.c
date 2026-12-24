@@ -16512,14 +16512,13 @@ static void test_title_local_play_address_gone(void) {
     NkUiConfig config = {0};
     NkUiTextBackend text = screen_test_text_backend();
     PlayerUiTitleModel model = {0};
-    char gone[256];
+    const char *gone = NK_UI_STR(TITLE_LOCAL_PLAY_ADDRESS_GONE);
     config.host = NK_UI_HOST_LAUNCHER;
     config.text = &text;
     NkUi *ui = screen_ui_create(&config);
     CHECK(ui != NULL, "create the Local play title UI");
     if (ui == NULL) return;
     set_test_viewport(ui, 1280, 800);
-    snprintf(gone, sizeof(gone), NK_UI_STR(TITLE_LOCAL_PLAY_ADDRESS_GONE_FORMAT), "192.168.100.200");
     model.title = &k_titles[0];
     model.logical_width = 1280.0f;
     model.logical_height = 800.0f;

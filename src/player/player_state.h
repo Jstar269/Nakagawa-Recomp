@@ -4019,12 +4019,11 @@ bool player_app_take_local_network_ask(PlayerApp *app);
    (local_network_refused), else NULL. */
 const char *player_app_local_play_blocked_text(const PlayerApp *app);
 /* Asks the system whether this device still has the address Local play hosts at. It reads the
-   interface list only. */
+   interface list only. The developer log names the address once each time it is lost. */
 void player_app_check_local_play_address(PlayerApp *app);
-/* While that address is gone, writes the sentence that says so and how to host at the new one: for
-   Local play's row in Settings, or for a game's page. False, with `out` empty, otherwise. */
-bool player_app_local_play_address_gone_text(const PlayerApp *app, bool settings_row, char *out,
-                                             size_t out_size);
+/* The sentence shown while that address is gone, for Local play's row in Settings or for a game's
+   page, else NULL. */
+const char *player_app_local_play_address_gone_text(const PlayerApp *app, bool settings_row);
 /* The wizard's options step: skipping keeps both switches off. */
 void player_app_wizard_skip_options(PlayerApp *app);
 
