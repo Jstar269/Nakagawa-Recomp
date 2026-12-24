@@ -3063,6 +3063,9 @@ void gui_ace_vblank(uint32_t vcount) {
 
 #ifndef SR_GUI_PRESENT_SELFTEST
 
+/* gui_present_again's present is running: gui_present shows the picture and counts nothing. */
+static int s_present_again;
+
 int gui_present(uint32_t fbaddr, int fmt, uint32_t stride) {
     if (!s_on) return 0;
     if (stride == 0) stride = 512;
@@ -3073,7 +3076,7 @@ int gui_present(uint32_t fbaddr, int fmt, uint32_t stride) {
         return 0;
     }
 
-    if (!present_slot_due()) {
+    if (!s_present_again && !present_slot_due()) {
         /* No presenter runs, so an armed capture stays unserviced; the caller resolves it
          * as "nothing attempted" when this returns (fbcap.h). */
         if (sr_perf_enabled) sr_perf_present_skip();
@@ -3144,7 +3147,7 @@ int gui_present(uint32_t fbaddr, int fmt, uint32_t stride) {
         gpu_action = gui_gpu_result_action(res);
         if (gpu_action == GUI_GPU_CLOSED) gui_quit_request();
         /* Not shown, not failed: the CPU path must not show it either. */
-        if (gpu_action == GUI_GPU_NOT_SHOWN && sr_perf_enabled) sr_perf_present_busy();
+        if (gpu_action == GUI_GPU_NOT_SHOWN && sr_perf_enabled && !s_present_again) sr_perf_present_busy();
         if (gpu_action == GUI_GPU_SHOWN) {
             /* The GPU fast path never reaches convert_fb, which is the only emitter of
              * the first_frame boot milestone. Without this, boot_gate.py can never pass
@@ -3227,7 +3230,8 @@ int gui_present(uint32_t fbaddr, int fmt, uint32_t stride) {
 #endif
         sync_sdl_input();
         if (cpu_result == 0) gui_quit_request();
-        if (cpu_result == SDL3VK_PRESENT_DISPLAY_BUSY && sr_perf_enabled) sr_perf_present_busy();
+        if (cpu_result == SDL3VK_PRESENT_DISPLAY_BUSY && sr_perf_enabled && !s_present_again)
+            sr_perf_present_busy();
         accepted = cpu_result == 1;
         goto pace;
     }
@@ -3267,7 +3271,8 @@ pace:
     if (accepted && s_ace_ui_ready && !s_ace_first_frame_ns) s_ace_first_frame_ns = SDL_GetTicksNS();
 #endif
 #ifdef SR_SDL3VK
-    gui_present_end(accepted, gui_present_busy(gpu_action, cpu_result));
+    if (s_present_again) gui_renderer_lost_check();
+    else gui_present_end(accepted, gui_present_busy(gpu_action, cpu_result));
 #endif
     if (accepted) {
         s_shown_fb.addr = fbaddr;
@@ -3275,6 +3280,7 @@ pace:
         s_shown_fb.stride = stride;
         s_shown_fb.valid = 1;
     }
+    if (s_present_again) return accepted;
     gui_headless_acceptance_record_present(accepted);
     /* Pace to ~60 Hz so the intro/menus play at a watchable speed. Skipped when the scheduler
      * already paces vblanks to real time (the default): pacing twice on unaligned grids makes
@@ -3286,6 +3292,28 @@ pace:
         SDL_DelayPrecise(period_ns - (now_ns - s_last_ns));
     s_last_ns = SDL_GetTicksNS();
     return accepted;
+}
+
+/* The picture on screen once more, so that a dialog the window has not drawn yet appears over it
+ * (recomp.h). Smooth motion's show pass steps aside: it works on the title's frames, and would
+ * keep this one or pair it with the next. */
+int gui_present_again(uint32_t fbaddr, int fmt, uint32_t stride) {
+#ifdef SR_SDL3VK
+    if (!s_on || !s_sdl3 || s_quit_requested || sr_capture_is_armed()) return 0;
+    s_present_again = 1;
+    sdl3vk_set_present_again(1);
+    if (s_ace_smooth) sdl3vk_set_show_pass(NULL);
+    const int shown = gui_present(fbaddr, fmt, stride);
+    if (s_ace_smooth) sdl3vk_set_show_pass(gui_ace_show_pass);
+    sdl3vk_set_present_again(0);
+    s_present_again = 0;
+    return shown;
+#else
+    (void)fbaddr;
+    (void)fmt;
+    (void)stride;
+    return 0;
+#endif
 }
 
 /* ---- in-game pause presenter (#1159) -------------------------------------------------

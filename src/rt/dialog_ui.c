@@ -148,16 +148,16 @@ int savelist_overlay_result(const SaveListOverlay *l, int *row) {
 
 static SaveListOverlay s_list;
 static int s_msg_no_cancel;      /* the open message dialog refuses Circle */
-static int s_msg_shown;          /* the current Yes/No question was presented whole */
+static int s_msg_shown;          /* the current message was presented whole */
 static uint32_t s_unseen_msg_pad; /* held before presentation, until released */
 static int s_draw_failed;        /* a present failed to draw an open dialog (#3507) */
-static int s_confirm_shown;      /* 1 once the current SAVELIST_OVERLAY_CONFIRM was presented */
+static int s_list_shown;         /* the list's rows or its question, whichever is up, was presented */
 
 static void list_idle(void) {
     const uint32_t held = s_list.pad_prev;
     savelist_overlay_reset(&s_list);
     s_list.pad_prev = held;
-    s_confirm_shown = 0;
+    s_list_shown = 0;
 }
 
 int sr_dialog_ui_msg_open(const uint16_t *text, int error_mode, uint32_t error_code,
@@ -175,7 +175,7 @@ int sr_savelist_overlay_open_request(SaveListMode mode, const SaveListEntry *row
     if (s_draw_failed) return 0;
     if (!sr_msgdialog_overlay_host()) return 0;
     if (s_list.status != SAVELIST_OVERLAY_IDLE || sr_msgdialog_overlay_active()) return 0;
-    s_confirm_shown = 0;
+    s_list_shown = 0;
     savelist_overlay_open(&s_list, mode, rows, count, focus);
     return s_list.status == SAVELIST_OVERLAY_OPEN;
 }
@@ -199,21 +199,29 @@ int sr_dialog_ui_active(void) {
     return sr_msgdialog_overlay_active() || sr_savelist_overlay_active();
 }
 
-int sr_dialog_ui_msg_awaiting_draw(void) {
+static int msg_question_unseen(void) {
     return !s_msg_shown && sr_msgdialog_overlay_active() && sr_msgdialog_overlay_view()->yesno;
+}
+
+int sr_dialog_ui_msg_awaiting_draw(void) {
+    return msg_question_unseen() || (s_list.status == SAVELIST_OVERLAY_CONFIRM && !s_list_shown);
+}
+
+int sr_dialog_ui_awaiting_draw(void) {
+    if (sr_msgdialog_overlay_active()) return !s_msg_shown;
+    return sr_savelist_overlay_active() && !s_list_shown;
 }
 
 /* Apply one key to the session's save list. A destructive confirmation (Overwrite / Delete) must
  * be presented at least once before Yes (or moving to Yes) can be accepted, so a burst of queued
  * events cannot commit a delete or overwrite before the confirmation was ever shown (#3507). */
 static void savelist_session_press(MsgDialogKey key) {
-    if (s_list.status == SAVELIST_OVERLAY_CONFIRM && !s_confirm_shown &&
+    if (s_list.status == SAVELIST_OVERLAY_CONFIRM && !s_list_shown &&
         key != MSGDIALOG_KEY_CANCEL)
         return;
     const SaveListStatus before = s_list.status;
     (void)savelist_overlay_press(&s_list, key);
-    if (s_list.status != SAVELIST_OVERLAY_CONFIRM || before != SAVELIST_OVERLAY_CONFIRM)
-        s_confirm_shown = 0;
+    if (s_list.status != before) s_list_shown = 0;
 }
 
 void sr_dialog_ui_pad(uint32_t scripted, uint32_t pulses) {
@@ -230,7 +238,7 @@ void sr_dialog_ui_pad(uint32_t scripted, uint32_t pulses) {
      * reads as a new press there; a person lets go long before. */
     const uint32_t keep = sr_msgdialog_overlay_active() && s_msg_no_cancel
                               ? ~(uint32_t)MSGDIALOG_BTN_CIRCLE : ~(uint32_t)0;
-    const int unseen = sr_dialog_ui_msg_awaiting_draw();
+    const int unseen = msg_question_unseen();
     s_unseen_msg_pad = unseen ? scripted : s_unseen_msg_pad & scripted;
     sr_msgdialog_overlay_pad_feed(scripted & keep & ~s_unseen_msg_pad, unseen ? 0u : pulses & keep);
     const uint32_t rising = (scripted & ~s_list.pad_prev) | pulses;
@@ -245,7 +253,7 @@ void sr_dialog_ui_pad(uint32_t scripted, uint32_t pulses) {
 
 void sr_dialog_ui_key(MsgDialogKey key) {
     if (sr_msgdialog_overlay_active()) {
-        if (sr_dialog_ui_msg_awaiting_draw() || (key == MSGDIALOG_KEY_CANCEL && s_msg_no_cancel)) return;
+        if (msg_question_unseen() || (key == MSGDIALOG_KEY_CANCEL && s_msg_no_cancel)) return;
         sr_msgdialog_overlay_key(key);
         return;
     }
@@ -255,7 +263,7 @@ void sr_dialog_ui_key(MsgDialogKey key) {
 void sr_dialog_ui_drawn(int drawn) {
     if (drawn) {
         if (sr_msgdialog_overlay_active()) s_msg_shown = 1;
-        if (s_list.status == SAVELIST_OVERLAY_CONFIRM) s_confirm_shown = 1;
+        if (sr_savelist_overlay_active()) s_list_shown = 1;
         return;
     }
     sr_dialog_ui_abandon("the in-game UI pass drew no dialog");
@@ -295,6 +303,6 @@ void sr_dialog_ui_reset_draw_failed(void) {
     s_draw_failed = 0;
     s_msg_shown = 0;
     s_unseen_msg_pad = 0;
-    s_confirm_shown = 0;
+    s_list_shown = 0;
 }
 #endif

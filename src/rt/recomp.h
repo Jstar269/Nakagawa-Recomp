@@ -2672,6 +2672,11 @@ void     gui_ace_vblank(uint32_t vcount);        /* Ace Mode's smooth motion: a 
 void     sr_display_note_gpu_present(void);
 /* Returns 1 only when the selected presenter accepted the validated frame. */
 int      gui_present(uint32_t fbaddr, int fmt, uint32_t stride);
+/* Shows the current picture again, for a system dialog the window has not drawn yet. It is no
+ * frame of the title's: it takes no output slot, adds no pacing sleep, and reaches neither the
+ * frame counts, the acceptance count, a capture nor the recording. Returns 1 when the window took
+ * it, 0 when it is to be tried again. Only the SDL3/Vulkan window draws dialogs. */
+int      gui_present_again(uint32_t fbaddr, int fmt, uint32_t stride);
 void     gui_pump(void);                         /* service the window's pending events */
 int      gui_headless_acceptance_requested(void);
 int      gui_headless_acceptance_ready(void);

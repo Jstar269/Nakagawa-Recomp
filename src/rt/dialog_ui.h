@@ -143,8 +143,14 @@ const SaveListOverlay *sr_savelist_overlay_view(void);
 /* 1 while the message dialog or the save list waits for the person. */
 int sr_dialog_ui_active(void);
 
-/* A Yes/No message is awaiting its first complete presentation. It takes no answer yet. */
+/* A Yes/No message, or the save list's question, is awaiting its first complete presentation. It
+ * takes no Yes yet, and input from before that presentation is dropped. */
 int sr_dialog_ui_msg_awaiting_draw(void);
+
+/* 1 while the open dialog has not been presented as it stands: a message of any kind, the list's
+ * rows, or its question, each time one of them takes the other's place. The display then shows the
+ * current picture again (hle_display.c), because the title may show no new one while it waits. */
+int sr_dialog_ui_awaiting_draw(void);
 
 /* Pad and keyboard input for whichever dialog is open. The pad is fed every vblank, open or
  * not, so both sessions keep their held state current. */
@@ -155,8 +161,8 @@ void sr_dialog_ui_key(MsgDialogKey key);
  * ace_ui_record + sdl3vk present; #3507). On a failed draw (drawn == 0): abandons any open message
  * dialog and save list at once so the pad returns to the title and the pause is no longer refused,
  * marks dialog drawing unavailable for the rest of the run so later dialogs answer at once, and
- * logs the failure once by name. On a successful presentation (drawn != 0), marks the current
- * Yes/No message or save-list confirmation prompt as presented so Yes may be accepted. */
+ * logs the failure once by name. On a successful presentation (drawn != 0), marks the open
+ * message, list or list question as presented, so a question may take Yes. */
 void sr_dialog_ui_drawn(int drawn);
 /* Latch the reason the host cannot show dialogs and abandon any open dialog. */
 void sr_dialog_ui_abandon(const char *why);

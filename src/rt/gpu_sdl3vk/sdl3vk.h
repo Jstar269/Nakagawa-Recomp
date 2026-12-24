@@ -464,6 +464,9 @@ int  sdl3vk_renderer_terminal(void);
  * time, so a FIFO (VSync) display never holds back the guest's VBLANK clock. 0 (the default):
  * the present waits, keeping every frame, which deterministic-clock and turbo runs rely on. */
 void     sdl3vk_set_present_nowait(int on);
+/* 1: the next presents repeat the picture on screen, for a system dialog drawn over it: they are
+ * neither counted as presents nor recorded (SR_VIDEOREC_DIR). 0 (the default): game frames. */
+void     sdl3vk_set_present_again(int on);
 /* Game-frame presents that returned SDL3VK_PRESENT_DISPLAY_BUSY since sdl3vk_init. */
 uint64_t sdl3vk_present_busy_count(void);
 
