@@ -281,8 +281,10 @@ whole window. On the desktop the safe area is the whole window. Clay clips at mo
 long text with `nk_ui_text_clamp` instead of clipping it, but only text the player can read whole another way (a
 value with its own editor or detail page); text with no other place to be read wraps whole on a page that scrolls.
 One exception is by design: at the design text size a setting's sentence beside its button is clamped to two lines,
-so the rows keep their side-by-side layout (Settings > Enhanced uses compact value rows and one focused-option detail panel instead). Above it, a sentence that would be cut makes the rows stack, and under
-its button the sentence wraps whole.
+so the rows keep their side-by-side layout (Settings > Enhanced uses compact value rows and one focused-option detail panel instead). Settings > Online and developer is not part of that exception
+(`WizardColumn.whole`): its sentences say what connects, so beside its button each wraps whole and its row grows
+(#5833). Above the design text size, a sentence that would be cut makes the rows stack, and under its button the
+sentence wraps whole.
 
 A word wider than its whole box (a folder's name, a long identifier) would still run past it, as the layout wraps
 only between words: text that can hold one goes through `nk_ui_text_break`, which breaks such a word across lines
@@ -885,8 +887,8 @@ Below the cards are DONE (saves and returns to the Library), ONLINE AND DEVELOPE
 THIRD-PARTY NOTICES and BUILD TOOLS AND CACHE (#1306: the share libraries switch, CLEAR SHARED LIBRARY CACHE and
 REMOVE BUILD TOOLS); the online options, the notices, build tools and cache and the removal check are dialog cards.
 A warning about the settings file or the launcher window (#4796) shows on every Settings page while its cause stands
-(#4797). On Android the online options name Online play ONLINE PLAY (EXPERIMENTAL) (#5043); a server host too wide
-for the button beside that name goes into the row's sentence.
+(#4797). The online options name Online play ONLINE PLAY (EXPERIMENTAL) on every platform (#5043, #5833); a server
+host too wide for the button beside that name goes into the row's sentence.
 ACCESSIBILITY (#1739) has four settings plus Theme where available. Each has a button that steps through its values beside a
 sentence saying what it does and what Windows asks for now: INTERFACE SIZE (Automatic follows the display scale, or
 100, 125, 150 or 200%; a larger size needs a window large enough for the 1280 x 720 layout at that size), TEXT SIZE

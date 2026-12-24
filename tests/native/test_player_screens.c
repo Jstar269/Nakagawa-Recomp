@@ -17259,6 +17259,48 @@ static void test_setting_label_holds_a_long_value(void) {
     nk_ui_destroy(ui);
 }
 
+/* #5833: a column wraps the sentence beside its button whole only when its page asks for it
+   (Settings > Online and developer). Any other row keeps to two lines at 100% text, so the
+   other settings pages keep their height. */
+static void test_setting_sentence_keeps_two_lines_unless_whole(void) {
+    static char dump[CASE_DUMP_CAP];
+    static const char sentence[] =
+        "This sentence is long enough to need a good many lines in the narrow room that is left "
+        "beside its button, so a row that keeps to two lines has to drop the words at its end.";
+    const WizardRow row = {"Setting", "Value", sentence};
+    const NkUiLayout box = layout_make(NK_UI_LAYOUT_COLUMN, sizing_fixed(600.0f), sizing_fit(),
+                                       0.0f);
+    NkUiConfig config;
+    NkUi *ui;
+    NkUiTextBackend text = screen_test_text_backend();
+    memset(&config, 0, sizeof(config));
+    config.host = NK_UI_HOST_LAUNCHER;
+    config.text = &text;
+    ui = screen_ui_create(&config);
+    CHECK(ui != NULL, "create the setting sentence UI");
+    if (ui == NULL) return;
+    set_test_viewport(ui, 1280, 800);
+    for (int whole = 0; whole < 2; ++whole) {
+        nk_ui_begin(ui, 0.0);
+        if (nk_ui_begin_container(ui, 0x7E000100u, &box, NULL)) {
+            WizardColumn column = scr_wizard_column(ui, &row, 1u, 600.0f, false);
+            if (whole) column.whole = true;
+            (void)scr_wizard_value(ui, PLAYER_UI_ID_SETTINGS_TEXPACK_CHOOSE, 0x7E000110u,
+                                   row.name, row.value, row.sentence, false, 600.0f, &column);
+            nk_ui_end_container(ui);
+        }
+        (void)nk_ui_end(ui);
+        CHECK(nk_ui_dump(ui, dump, sizeof(dump)) > 0u &&
+                  strstr(dump, "\"This sentence is long") != NULL,
+              "the setting row draws its sentence");
+        CHECK(dump_says(dump, sentence) == (whole != 0) &&
+                  (strstr(dump, "\xE2\x80\xA6\"") == NULL) == (whole != 0),
+              whole ? "a column marked whole shows the whole sentence beside its button"
+                    : "any other column cuts it after two lines, with an ellipsis");
+    }
+    nk_ui_destroy(ui);
+}
+
 /* #1304: Remove from library sits on a disc's title page, never a showcase
    demo's, and asks first: the dialog lists what Nakagawa built with sizes,
    warns that disc images can be deleted, and keeps the saves unless their box is ticked. */
@@ -22348,6 +22390,7 @@ int main(int argc, char **argv) {
     test_default_focus_lands_on_the_main_action();
     test_tier_table_matches_the_docs();
     test_setting_label_holds_a_long_value();
+    test_setting_sentence_keeps_two_lines_unless_whole();
     test_remove_from_library();
     test_saves_dialog();
     test_cheats_panel();
