@@ -197,6 +197,8 @@ static int validation_clean(void) {
  * selftest never reads or writes the user's cache folder.
  * `--dst-read snapshot|interlock` sets SR_GPU_DST_READ (#2109), which sdl3vk_init reads before it
  * makes the device. `--kill-variants 1` sets SR_GPU_KILL_VARIANTS (the discard-free pipelines, #2578).
+ * `--startup-check 1|fail` sets SR_GPU_STARTUP_CHECK; with fail the run checks only that the failed
+ * check left it to the software renderer.
  * `--depth 32` turns Ace Mode on with the line's depth=32 (the 32-bit host depth
  * buffer, #2051), and `--depth-ref PATH` sets SR_GPU_DEPTH_REF, the file host-depth writes in a
  * key-off run and compares against with the key on.
@@ -357,6 +359,7 @@ int main(int argc, char **argv) {
                          : strcmp(argv[i], "--ssaa-ref") == 0 ? "SR_GPU_SSAA_REF"
                          : strcmp(argv[i], "--dst-read") == 0 ? "SR_GPU_DST_READ"
                          : strcmp(argv[i], "--kill-variants") == 0 ? "SR_GPU_KILL_VARIANTS"
+                         : strcmp(argv[i], "--startup-check") == 0 ? "SR_GPU_STARTUP_CHECK"
                          : strcmp(argv[i], "--ace") == 0 ? "SR_ACE" : NULL;
         if (!name || i + 1 >= argc || !set_env(name, argv[++i])) {
             fprintf(stderr, "usage: gpu_coherence_selftest [--scale N] [--case scaled-upload|mip-lod]\n");
@@ -525,6 +528,15 @@ int main(int argc, char **argv) {
      * pipelines or Ace Mode resources) is the project's failure, not an environment skip. */
     const int gpu_started = gegpu_init();
 #ifdef SR_GPU_COHERENCE_SELFTEST
+    {
+        const char *check = getenv("SR_GPU_STARTUP_CHECK");
+        if (check && strcmp(check, "fail") == 0) {
+            const int ok = gegpu_selftest_startup_fail(gpu_started);
+            sdl3vk_shutdown();
+            free(arena);
+            return ok && validation_clean() ? 0 : 1;
+        }
+    }
     if (twin_refusal) {
         const int ok = gpu_started == (twin_refusal < 7) &&
                        gegpu_selftest_twin_refusal_check(twin_refusal, twin_event_path);

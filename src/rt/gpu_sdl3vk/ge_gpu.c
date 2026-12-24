@@ -2625,9 +2625,10 @@ static PipeKey kill_variant_key(const PipeKey *key, const PushPC *pc) {
 /* `rmw`: the RMW variant (#2109): psp_frag_rmw with the write mask as its specialization
  * constant, no colour attachment, the depth-only pass and the storage-image set 2. 1 tests depth
  * in the pipeline, early; 2 (a shader-depth run) leaves the pipeline's depth test off and gives
- * the shader the depth function and write as specialization constants. */
-static VkPipeline pipe_create(const PipeKey *k, int rmw) {
-    uint64_t profile_started = cpu_profile_now();
+ * the shader the depth function and write as specialization constants. This one only calls the
+ * driver: it reads objects gegpu_init made and writes no renderer state, so the start-up check may use
+ * it beside the renderer's caches and counters. */
+static VkResult pipe_make(const PipeKey *k, int rmw, VkPipelineCache cache, VkPipeline *out) {
     VkPipelineShaderStageCreateInfo st[2] = {
         { .sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO },
         { .sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO },
@@ -2735,6 +2736,12 @@ static VkPipeline pipe_create(const PipeKey *k, int rmw) {
     pci.pColorBlendState = &cb; pci.pDynamicState = &dn;
     pci.layout = rmw ? s_playout_rmw : s_playout; pci.renderPass = rmw ? s_rp_rmw : s_rp;
 
+    return vkCreateGraphicsPipelines(s_dev, cache, 1, &pci, NULL, out);
+}
+
+/* pipe_make through the open cache, counted and timed. */
+static VkPipeline pipe_create(const PipeKey *k, int rmw) {
+    uint64_t profile_started = cpu_profile_now();
     VkPipeline p = VK_NULL_HANDLE;
     uint64_t perf_started = sr_perf_now_ns();
     const uint64_t create_started = SDL_GetTicksNS();
@@ -2748,7 +2755,7 @@ static VkPipeline pipe_create(const PipeKey *k, int rmw) {
 #ifdef SR_GPU_COHERENCE_SELFTEST
         s_selftest_pipeline_create_fail ? (s_selftest_pipeline_create_fail = 0, VK_ERROR_OUT_OF_HOST_MEMORY) :
 #endif
-        vkCreateGraphicsPipelines(s_dev, cache, 1, &pci, NULL, &p);
+        pipe_make(k, rmw, cache, &p);
     s_pcache_create_ns += SDL_GetTicksNS() - create_started;
     if (r == VK_SUCCESS) {
         s_pcache_creates++;
@@ -11557,6 +11564,349 @@ static uint64_t device_local_heap(void) {
  * textures, the authentic chain and the presenter). */
 static uint64_t ssaa_budget(void) { return device_local_heap() / 2u; }
 
+/* ---- the start-up check (SR_GPU_STARTUP_CHECK, #2578) ----------------------------------------
+ *
+ * Six small draws into images of its own, before the first frame, each compared with what ge.c's
+ * arithmetic gives for the same state: a texture, the dither onto a 5650 target, the alpha test, the
+ * depth test, a fixed-function blend, and a stencil test with a blend that read the destination the way
+ * this run does (the interlock or the snapshot). They use the renderer's own shaders, layouts and
+ * pipe_make. A picture that differs is a GPU or driver that draws games wrongly: gegpu_init then fails,
+ * which gui.c answers with the software renderer and its notice over the picture.
+ *
+ *   SR_GPU_STARTUP_CHECK  1: check. fail: check, and treat a good result as a wrong one (the test of
+ *                         the way back). Unset, empty or 0: no check. Anything else is refused.
+ *
+ * It reads and writes no guest memory, takes no pipeline from the cache and puts none in it, and
+ * leaves every counter as it was. A check that cannot run (no memory, a failed submit) says so and
+ * decides nothing: the run goes on with the GPU. gpu-coherence-selftest's startup-check case draws the
+ * same states through ge.c and holds startup_expect to its result. */
+enum { START_TEXTURE, START_DITHER, START_ALPHA, START_DEPTH, START_BLEND, START_STENCIL, START_CELLS };
+enum { START_W = 16, START_H = 4, START_ROWS = START_H * START_CELLS, START_PX = START_W * START_ROWS };
+#define START_ATEST (7u | (0x80u << 8) | (0xFFu << 16))      /* GEQUAL 0x80 */
+#define START_STEST (7u | (0x80u << 8) | (0xFFu << 16))      /* reference 0x80 GEQUAL the stencil */
+#define START_SOP   (3u << 16)                               /* keep on a fail, invert on a pass */
+#define START_Z     32768.0f
+#define START_BLEND_BOUND 2   /* fixed-function blending rounds, ge.c truncates: blend-parity-ff's bound */
+static const char *const k_start_names[START_CELLS] = {
+    "texture", "dither", "alpha test", "depth test", "blend", "stencil test"
+};
+/* The PSP SDK's default dither matrix. */
+static const int8_t k_start_dith[4][4] = { { -4, 0, -3, 1 }, { 2, -2, 3, -1 }, { -3, 1, -4, 0 }, { 3, -1, 2, -2 } };
+#ifdef SR_GPU_COHERENCE_SELFTEST
+static int s_selftest_start_corrupt = 0;       /* pixel + 1 of the read picture to change; 0: none */
+static char s_selftest_start_line[256];        /* the check's last line */
+#endif
+
+static uint32_t start_fmt(int cell) { return cell == START_DITHER ? 0u : 3u; }
+
+static uint32_t start_hash(uint32_t i) {
+    i = (i ^ 61u) ^ (i >> 16); i *= 9u; i ^= i >> 4; i *= 0x27d4eb2du;
+    return i ^ (i >> 15);
+}
+/* Texel i of the 16x4 texture. No colour plus its dither is a multiple of 4: psp.frag truncates to the
+ * 5650 lattice, and a value a rounding error below such a step would fall one step, which is no fault. */
+static uint32_t start_texel(uint32_t i) {
+    uint32_t t = start_hash(0x5A00u + i);
+    for (int c = 0; c < 3; c++)
+        if ((((t >> (8 * c)) + (uint32_t)(int)k_start_dith[(i / START_W) & 3u][i & 3u]) & 3u) == 0u) t ^= 1u << (8 * c);
+    return t;
+}
+/* What pixel i of the whole picture holds before the draws, in the target's format. */
+static uint32_t start_dst(uint32_t i) {
+    const uint32_t fmt = start_fmt((int)(i / (START_W * START_H)));
+    return fb_unpack(fb_pack(start_hash(0xD500u + i), fmt), fmt);
+}
+
+/* ge.c's result for pixel i: shade(), then put_px_rgba_tested() and compose_px_rgba(). The target
+ * keeps its alpha, the stencil, except under the stencil test. */
+static uint32_t start_expect(uint32_t i) {
+    const int cell = (int)(i / (START_W * START_H));
+    const uint32_t x = i % START_W, y = i / START_W, fmt = start_fmt(cell);
+    const uint32_t t = start_texel(i % (START_W * START_H)), d = start_dst(i);
+    const int a = (int)(t >> 24);
+    int stencil = (int)(d >> 24);
+    if (cell == START_ALPHA && !ge_alpha_test_compare(START_ATEST, a)) return d;
+    if (cell == START_DEPTH && x < START_W / 2) return d;    /* 32768 GEQUAL 65535 fails */
+    if (cell == START_STENCIL) {
+        if (stencil > 0x80) return d;
+        stencil = ~stencil & 0xFF;
+    }
+    uint32_t out = (uint32_t)stencil << 24;
+    for (int c = 0; c < 3; c++) {
+        const int sc = (int)((t >> (8 * c)) & 0xFFu), dc = (int)((d >> (8 * c)) & 0xFFu);
+        int v = sc;
+        if (cell == START_BLEND || cell == START_STENCIL)   /* source alpha, 1 - source alpha */
+            v = ge_clamp8((((2 * sc + 1) * (2 * a + 1)) >> 10) + (((2 * dc + 1) * (2 * (255 - a) + 1)) >> 10));
+        if (cell == START_DITHER) v = ge_clamp8(v + k_start_dith[y & 3u][x & 3u]);
+        out |= (uint32_t)v << (8 * c);
+    }
+    return fmt == 3u ? out : fb_unpack(fb_pack(out, fmt), fmt);
+}
+
+/* What build_state makes of the cell's PSP state: the pipeline key and the push constants. */
+static void start_state(int cell, PipeKey *k, PushPC *pc) {
+    const uint32_t rgb = VK_COLOR_COMPONENT_R_BIT | VK_COLOR_COMPONENT_G_BIT | VK_COLOR_COMPONENT_B_BIT;
+    uint32_t flags = F_TEX | F_RGBA | F_NEAREST | (start_fmt(cell) << F_FMT_SHIFT);
+    memset(k, 0, sizeof *k);
+    memset(pc, 0, sizeof *pc);
+    k->cmask = (uint8_t)rgb;
+    k->zfunc = VK_COMPARE_OP_ALWAYS;
+    pc->cfg[1] = cell == START_ALPHA ? (int32_t)START_ATEST : 1;
+    pc->cfg[3] = 65535;
+    pc->texsize[0] = START_W; pc->texsize[1] = START_H;
+    pc->bl[1] = 1;
+    if (cell == START_DITHER) {
+        flags |= F_DITHER;
+        for (int row = 0; row < 4; row++)
+            for (int c = 0; c < 4; c++)
+                pc->dith[row] = (int32_t)((uint32_t)pc->dith[row] | (uint32_t)(uint8_t)k_start_dith[row][c] << (8 * c));
+    } else if (cell == START_DEPTH) {
+        k->ztest = k->zwrite = 1;
+        k->zfunc = VK_COMPARE_OP_GREATER_OR_EQUAL;
+    } else if (cell == START_BLEND) {
+        k->blend_on = 1;
+        k->srcf = VK_BLEND_FACTOR_SRC_ALPHA; k->dstf = VK_BLEND_FACTOR_ONE_MINUS_SRC_ALPHA;
+        k->eq = VK_BLEND_OP_ADD;
+    } else if (cell == START_STENCIL) {
+        flags |= F_STENCIL | F_SHBLEND;
+        k->cmask = (uint8_t)(rgb | VK_COLOR_COMPONENT_A_BIT);
+        pc->bl[0] = 2 | (3 << 8);
+        pc->bl[2] = (int32_t)START_STEST;
+        pc->bl[3] = (int32_t)START_SOP;
+    }
+    pc->cfg[0] = (int32_t)(3u | (flags << 8));              /* REPLACE */
+    /* With SR_GPU_KILL_VARIANTS=1 the check covers the discard-free module too. */
+    k->nokill = (uint8_t)(s_kill_variants && cell != START_STENCIL && !frag_may_kill(pc, k));
+}
+
+typedef struct {
+    VkImage tex, col, dep, snap; VkDeviceMemory tex_m, col_m, dep_m, snap_m;
+    VkImageView tex_v, col_v, dep_v, snap_v;
+    VkBuffer up, vb, back; VkDeviceMemory up_m, vb_m, back_m;
+    void *up_p, *vb_p, *back_p;
+    VkFramebuffer fb, fb_rmw;
+    VkDescriptorSet tex_set, snap_set, rmw_set;
+    VkPipeline pipe[START_CELLS];
+    VkCommandBuffer cmd; VkFence fence;
+} StartObjs;
+
+static void start_draw(const StartObjs *o, int cell, VkPipelineLayout layout) {
+    PipeKey k; PushPC pc;
+    start_state(cell, &k, &pc);
+    vkCmdBindPipeline(o->cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, o->pipe[cell]);
+    vkCmdPushConstants(o->cmd, layout, VK_SHADER_STAGE_FRAGMENT_BIT, 0, sizeof pc, &pc);
+    vkCmdDraw(o->cmd, 6, 1, (uint32_t)cell * 6u, 0);
+}
+
+/* What both passes set: the PSP canvas as the viewport, the picture as the scissor, the vertices and
+ * the sets. Sets 0 and 3 (texture, palette) and the snapshot's 2 are identically defined layouts. */
+static void start_pass(const StartObjs *o, int rmw) {
+    const VkPipelineLayout layout = rmw ? s_playout_rmw : s_playout;
+    VkRenderPassBeginInfo rbi = { .sType = VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO };
+    rbi.renderPass = rmw ? s_rp_rmw : s_rp;
+    rbi.framebuffer = rmw ? o->fb_rmw : o->fb;
+    rbi.renderArea.extent.width = START_W; rbi.renderArea.extent.height = START_ROWS;
+    vkCmdBeginRenderPass(o->cmd, &rbi, VK_SUBPASS_CONTENTS_INLINE);
+    const VkViewport vp = { 0, 0, (float)FB_W, (float)FB_H, 0.0f, 1.0f };
+    const float zero[4] = { 0 };
+    const VkDeviceSize at = 0;
+    vkCmdSetViewport(o->cmd, 0, 1, &vp);
+    vkCmdSetScissor(o->cmd, 0, 1, &rbi.renderArea);
+    vkCmdSetBlendConstants(o->cmd, zero);
+    vkCmdBindVertexBuffers(o->cmd, 0, 1, &o->vb, &at);
+    vkCmdBindDescriptorSets(o->cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, layout, 0, 1, &o->tex_set, 0, NULL);
+    vkCmdBindDescriptorSets(o->cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, layout, 2, 1,
+                            rmw ? &o->rmw_set : &o->snap_set, 0, NULL);
+    vkCmdBindDescriptorSets(o->cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, layout, 3, 1, &o->tex_set, 0, NULL);
+}
+
+/* Draws the picture; 1 with its pixels in o->back_p, 0 when something could not be made or run. */
+static int start_render(StartObjs *o) {
+    const VkImageUsageFlags dst = VK_IMAGE_USAGE_TRANSFER_DST_BIT, smp = VK_IMAGE_USAGE_SAMPLED_BIT;
+    const VkFormat rgba = VK_FORMAT_R8G8B8A8_UNORM;
+    if (!make_image(START_W, START_H, rgba, dst | smp, &o->tex, &o->tex_m) ||
+        !make_image(START_W, START_ROWS, rgba, dst | smp, &o->snap, &o->snap_m) ||
+        !make_image(START_W, START_ROWS, rgba, dst | smp | VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT |
+                    VK_IMAGE_USAGE_TRANSFER_SRC_BIT | (s_dst_interlock ? VK_IMAGE_USAGE_STORAGE_BIT : 0u),
+                    &o->col, &o->col_m) ||
+        !make_image(START_W, START_ROWS, s_depth_fmt, VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT, &o->dep,
+                    &o->dep_m) ||
+        !make_view(o->tex, rgba, VK_IMAGE_ASPECT_COLOR_BIT, &o->tex_v) ||
+        !make_view(o->snap, rgba, VK_IMAGE_ASPECT_COLOR_BIT, &o->snap_v) ||
+        !make_view(o->col, rgba, VK_IMAGE_ASPECT_COLOR_BIT, &o->col_v) ||
+        !make_view(o->dep, s_depth_fmt, VK_IMAGE_ASPECT_DEPTH_BIT, &o->dep_v) ||
+        !make_buffer((START_W * START_H + START_PX) * 4u, VK_BUFFER_USAGE_TRANSFER_SRC_BIT, &o->up, &o->up_m, &o->up_p) ||
+        !make_buffer(6u * START_CELLS * sizeof(GpuVert), VK_BUFFER_USAGE_VERTEX_BUFFER_BIT, &o->vb, &o->vb_m, &o->vb_p) ||
+        !make_buffer(START_PX * 4u, VK_BUFFER_USAGE_TRANSFER_DST_BIT, &o->back, &o->back_m, &o->back_p))
+        return 0;
+    /* These sets go back to their pools before a target or a palette asks for one. */
+    o->tex_set = make_dst_descriptor(o->tex_v, s_dpool_fix);   /* a nearest, clamping sampler */
+    o->snap_set = make_dst_descriptor(o->snap_v, s_dpool_fix);
+    if (s_dst_interlock) o->rmw_set = make_rmw_descriptor(o->col_v);
+    if (!o->tex_set || !o->snap_set || (s_dst_interlock && !o->rmw_set)) return 0;
+    VkFramebufferCreateInfo fbc = { .sType = VK_STRUCTURE_TYPE_FRAMEBUFFER_CREATE_INFO };
+    const VkImageView views[2] = { o->col_v, o->dep_v };
+    fbc.renderPass = s_rp; fbc.attachmentCount = 2; fbc.pAttachments = views;
+    fbc.width = START_W; fbc.height = START_ROWS; fbc.layers = 1;
+    VKC(vkCreateFramebuffer(s_dev, &fbc, NULL, &o->fb));
+    if (s_dst_interlock) {
+        fbc.renderPass = s_rp_rmw; fbc.attachmentCount = 1; fbc.pAttachments = &views[1];
+        VKC(vkCreateFramebuffer(s_dev, &fbc, NULL, &o->fb_rmw));
+    }
+    GpuVert *v = (GpuVert *)o->vb_p;
+    for (int cell = 0; cell < START_CELLS; cell++) {
+        PipeKey k; PushPC pc;
+        start_state(cell, &k, &pc);
+        for (int c = 0; c < cell && !o->pipe[cell]; c++) {   /* cells of one key share a pipeline */
+            PipeKey kc;
+            start_state(c, &kc, &pc);
+            if (!memcmp(&k, &kc, sizeof k)) o->pipe[cell] = o->pipe[c];
+        }
+        if (!o->pipe[cell])
+            VKC(pipe_make(&k, cell == START_STENCIL && s_dst_interlock, VK_NULL_HANDLE, &o->pipe[cell]));
+        static const uint8_t corner[6][2] = { { 0, 0 }, { 1, 0 }, { 0, 1 }, { 1, 0 }, { 1, 1 }, { 0, 1 } };
+        for (int i = 0; i < 6; i++) {
+            const float u = (float)(corner[i][0] * START_W), w = (float)(corner[i][1] * START_H);
+            *v++ = (GpuVert){ .x = u, .y = w + (float)(cell * START_H), .z = START_Z, .rw = 1.0f, .u = u, .v = w,
+                              .fog = 1.0f, .rgba = 0xFFFFFFFFu, .box = { 1.0f, 1.0f, 0.0f, 0.0f } };
+        }
+    }
+    uint32_t *px = (uint32_t *)o->up_p;
+    for (uint32_t i = 0; i < START_W * START_H; i++) *px++ = start_texel(i);
+    for (uint32_t i = 0; i < START_PX; i++) *px++ = start_dst(i);
+
+    VkCommandBufferAllocateInfo cbi = { .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO };
+    cbi.commandPool = s_pool; cbi.level = VK_COMMAND_BUFFER_LEVEL_PRIMARY; cbi.commandBufferCount = 1;
+    VKC(vkAllocateCommandBuffers(s_dev, &cbi, &o->cmd));
+    VkFenceCreateInfo fci = { .sType = VK_STRUCTURE_TYPE_FENCE_CREATE_INFO };
+    VKC(vkCreateFence(s_dev, &fci, NULL, &o->fence));
+    VkCommandBufferBeginInfo bi = { .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO };
+    bi.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
+    VKC(vkBeginCommandBuffer(o->cmd, &bi));
+
+    const VkImageAspectFlags ca = VK_IMAGE_ASPECT_COLOR_BIT;
+    VkImageLayout tl = VK_IMAGE_LAYOUT_UNDEFINED, sl = tl, cl = tl, dl = tl;
+    VkBufferImageCopy cp = { .imageSubresource = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1 },
+                             .imageExtent = { START_W, START_H, 1 } };
+    to_layout(o->cmd, o->tex, ca, &tl, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
+    to_layout(o->cmd, o->snap, ca, &sl, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
+    to_layout(o->cmd, o->col, ca, &cl, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
+    vkCmdCopyBufferToImage(o->cmd, o->up, o->tex, tl, 1, &cp);
+    cp.bufferOffset = START_W * START_H * 4u;
+    cp.imageExtent.height = START_ROWS;
+    vkCmdCopyBufferToImage(o->cmd, o->up, o->snap, sl, 1, &cp);   /* no cell overlaps another: one snapshot */
+    vkCmdCopyBufferToImage(o->cmd, o->up, o->col, cl, 1, &cp);
+    to_layout(o->cmd, o->tex, ca, &tl, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
+    to_layout(o->cmd, o->snap, ca, &sl, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
+    to_layout(o->cmd, o->col, ca, &cl, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL);
+    to_layout(o->cmd, o->dep, VK_IMAGE_ASPECT_DEPTH_BIT, &dl, VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL);
+    start_pass(o, 0);
+    /* The depth cell's left half lies nearer than the draw, its right half farther. */
+    for (uint32_t half = 0; half < 2u; half++) {
+        const VkClearAttachment clr = { VK_IMAGE_ASPECT_DEPTH_BIT, 0, { .depthStencil = { half ? 0.0f : 1.0f, 0 } } };
+        const VkClearRect rect = { { { (int32_t)(half * START_W / 2u), 0 }, { START_W / 2u, START_ROWS } }, 0, 1 };
+        vkCmdClearAttachments(o->cmd, 1, &clr, 1, &rect);
+    }
+    for (int cell = 0; cell < START_CELLS; cell++)
+        if (cell != START_STENCIL || !s_dst_interlock) start_draw(o, cell, s_playout);
+    vkCmdEndRenderPass(o->cmd);
+    cl = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;   /* s_rp's final layout */
+    if (s_dst_interlock) {
+        to_layout(o->cmd, o->col, ca, &cl, VK_IMAGE_LAYOUT_GENERAL);
+        start_pass(o, 1);
+        start_draw(o, START_STENCIL, s_playout_rmw);
+        vkCmdEndRenderPass(o->cmd);
+    }
+    to_layout(o->cmd, o->col, ca, &cl, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL);
+    cp.bufferOffset = 0;
+    vkCmdCopyImageToBuffer(o->cmd, o->col, cl, o->back, 1, &cp);
+    VkMemoryBarrier host = { .sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER };
+    host.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT; host.dstAccessMask = VK_ACCESS_HOST_READ_BIT;
+    vkCmdPipelineBarrier(o->cmd, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_HOST_BIT, 0, 1, &host, 0, NULL, 0, NULL);
+    VKC(vkEndCommandBuffer(o->cmd));
+    VkSubmitInfo si = { .sType = VK_STRUCTURE_TYPE_SUBMIT_INFO };
+    si.commandBufferCount = 1; si.pCommandBuffers = &o->cmd;
+    VKC(vkQueueSubmit(s_queue, 1, &si, o->fence));
+    VKC(vkWaitForFences(s_dev, 1, &o->fence, VK_TRUE, UINT64_MAX));
+    return 1;
+}
+
+static void start_free(StartObjs *o) {
+    (void)vkDeviceWaitIdle(s_dev);
+    for (int c = 0; c < START_CELLS; c++) {
+        int shared = 0;
+        for (int e = 0; e < c; e++) shared |= o->pipe[e] == o->pipe[c];
+        if (!shared && o->pipe[c]) vkDestroyPipeline(s_dev, o->pipe[c], NULL);
+    }
+    if (o->fence) vkDestroyFence(s_dev, o->fence, NULL);
+    if (o->cmd) vkFreeCommandBuffers(s_dev, s_pool, 1, &o->cmd);
+    if (o->fb) vkDestroyFramebuffer(s_dev, o->fb, NULL);
+    if (o->fb_rmw) vkDestroyFramebuffer(s_dev, o->fb_rmw, NULL);
+    if (o->tex_set) vkFreeDescriptorSets(s_dev, s_dpool_fix, 1, &o->tex_set);
+    if (o->snap_set) vkFreeDescriptorSets(s_dev, s_dpool_fix, 1, &o->snap_set);
+    if (o->rmw_set) vkFreeDescriptorSets(s_dev, s_dpool_rmw, 1, &o->rmw_set);
+    const VkImageView views[4] = { o->tex_v, o->col_v, o->dep_v, o->snap_v };
+    const VkImage imgs[4] = { o->tex, o->col, o->dep, o->snap };
+    const VkBuffer bufs[3] = { o->up, o->vb, o->back };
+    const VkDeviceMemory mems[7] = { o->tex_m, o->col_m, o->dep_m, o->snap_m, o->up_m, o->vb_m, o->back_m };
+    for (int i = 0; i < 4; i++) if (views[i]) vkDestroyImageView(s_dev, views[i], NULL);
+    for (int i = 0; i < 4; i++) if (imgs[i]) vkDestroyImage(s_dev, imgs[i], NULL);
+    for (int i = 0; i < 3; i++) if (bufs[i]) vkDestroyBuffer(s_dev, bufs[i], NULL);
+    for (int i = 0; i < 7; i++) if (mems[i]) vkFreeMemory(s_dev, mems[i], NULL);
+}
+
+/* Runs the check SR_GPU_STARTUP_CHECK asks for. 0: the GPU draws wrongly, and gegpu_init must fail. */
+static int startup_check(void) {
+    const char *v = getenv("SR_GPU_STARTUP_CHECK");
+    if (!v || !v[0] || strcmp(v, "0") == 0) return 1;
+    const int pretend = strcmp(v, "fail") == 0;
+    char line[256];
+    int good = 1;
+    if (!pretend && strcmp(v, "1") != 0) {
+        snprintf(line, sizeof line, "gegpu: start-up check: refused (SR_GPU_STARTUP_CHECK=%s: the values are 1, 0 "
+                 "and fail): not run\n", v);
+    } else {
+        const uint64_t started = SDL_GetTicksNS();
+        StartObjs o;
+        memset(&o, 0, sizeof o);
+        const int ran = start_render(&o);
+        unsigned wrong[START_CELLS] = { 0 };
+        int first = -1;
+        for (uint32_t i = 0; ran && i < START_PX; i++) {
+            const int cell = (int)(i / (START_W * START_H));
+            uint32_t got = ((const uint32_t *)o.back_p)[i];
+#ifdef SR_GPU_COHERENCE_SELFTEST
+            if (s_selftest_start_corrupt == (int)i + 1) got ^= 0x00001000u;
+#endif
+            const uint32_t want = start_expect(i);
+            int off = (got >> 24) != (want >> 24);
+            for (int c = 0; c < 3; c++)
+                off |= abs((int)((got >> (8 * c)) & 0xFFu) - (int)((want >> (8 * c)) & 0xFFu)) >
+                       (cell == START_BLEND ? START_BLEND_BOUND : 0);
+            wrong[cell] += (unsigned)off;
+            if (off && first < 0) first = cell;
+        }
+        start_free(&o);
+        const double ms = (double)(SDL_GetTicksNS() - started) / 1e6;
+        good = !ran || (first < 0 && !pretend);
+        if (!ran)
+            snprintf(line, sizeof line, "gegpu: start-up check: could not run: going on with the GPU, unchecked\n");
+        else if (first >= 0)
+            snprintf(line, sizeof line, "gegpu: start-up check: this GPU draws wrongly (%s: %u of %d pixels): the game "
+                     "is drawn in software\n", k_start_names[first], wrong[first], START_W * START_H);
+        else if (pretend)
+            snprintf(line, sizeof line, "gegpu: start-up check: a wrong picture is pretended (SR_GPU_STARTUP_CHECK=fail): "
+                     "the game is drawn in software\n");
+        else
+            snprintf(line, sizeof line, "gegpu: start-up check: %d pictures are right (%.1f ms)\n", START_CELLS, ms);
+    }
+    fputs(line, stderr);
+#ifdef SR_GPU_COHERENCE_SELFTEST
+    memcpy(s_selftest_start_line, line, sizeof line);
+#endif
+    return good;
+}
+
 #ifdef SR_GPU_COHERENCE_SELFTEST
 #include "ge_gpu_selftest.inc"
 #endif
@@ -12153,6 +12503,8 @@ static int gegpu_init_parts(void) {
         return 0;
     }
 #endif
+    /* The last step that can fail (#2578), before the pipeline cache opens. */
+    if (!startup_check()) return 0;
     /* Last, so a failed init leaves no query pool and the switch off. */
     if (sr_perf_gpu_timestamps_requested()) (void)ts_setup(vi.queue_family);
     /* Open the driver cache before creating any pipelines. */

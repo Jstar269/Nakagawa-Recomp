@@ -17139,6 +17139,170 @@ static int coherence_run_kill_variants(void) {
     return ok;
 }
 
+/* One picture of the start-up check through ge.c: its PSP state as a list, with the check's texture and
+ * destination, into px (RGBA8). The window's x and y are 0 in the 4x4 dither matrix, as the check's. */
+static int startup_ge_c(int cell, uint32_t px[GR_N]) {
+    static const struct gr_cell k_cells[START_CELLS] = {
+#define ST_SPRITE(psm) GR_K_SPRITE, psm, GR_T_8888, GR_D_PATTERN, 0u, 0xffffffffu
+        {"texture", ST_SPRITE(3u), {0u}},
+        {"dither",  ST_SPRITE(0u), {0x20000001u}},
+        {"alpha",   ST_SPRITE(3u), {0x22000001u, 0xdb000000u | START_ATEST}},
+        {"depth",   ST_SPRITE(3u), {0x23000001u, 0xde000007u, 0xe7000000u}},
+        {"blend",   ST_SPRITE(3u), {0x21000001u, 0xdf000032u}},
+        {"stencil", ST_SPRITE(3u), {0x24000001u, 0xdc000000u | START_STEST, 0xdd000000u | START_SOP, 0x21000001u}},
+#undef ST_SPRITE
+    };
+    const struct gr_cell *c = &k_cells[cell];
+    const uint32_t list = 0x08600000u, vtx = 0x08604000u, tex_at = 0x08700000u, fb = 0x04000000u + GR_FB_OFFSET;
+    uint32_t tex[GR_T_COUNT] = { 0 };
+    tex[GR_T_8888] = tex_at;
+    coherence_reset_targets();
+    coherence_reset_depths();
+    uint16_t *zbuf = ge_zbuf_ptr();
+    if (!zbuf || ge_zbuf_stride() != GR_STRIDE) return 0;
+    for (uint32_t i = 0; i < GR_N; i++) {
+        const uint32_t x = GR_WX + i % GR_WW, y = GR_WY + i / GR_WW, at = y * GR_STRIDE + x;
+        const uint32_t d = fb_pack(start_dst((uint32_t)cell * GR_N + i), c->psm);
+        MEM_W32(tex_at + i * 4u, start_texel(i));
+        if (c->psm == 3u) MEM_W32(fb + at * 4u, d);
+        else MEM_W16(fb + at * 2u, (uint16_t)d);
+        zbuf[at] = i % GR_WW < GR_WW / 2u ? 65535u : 0u;
+    }
+    ge_zbuf_note_external_write();
+    (void)gr_vertices(c, (uint32_t *)SR_HOST(vtx));
+    (void)gr_list(c, vtx, tex, 0u, (uint32_t *)SR_HOST(list));
+    ge_set_gpu_hooks(NULL);
+    const int done = ge_run_list(list, 0) == 0;
+    ge_set_gpu_hooks(&k_hooks);
+    for (uint32_t i = 0; i < GR_N; i++) {
+        const uint32_t at = (GR_WY + i / GR_WW) * GR_STRIDE + GR_WX + i % GR_WW;
+        px[i] = fb_unpack(c->psm == 3u ? MEM_R32(fb + at * 4u) : (uint32_t)MEM_R16(fb + at * 2u), c->psm);
+    }
+    return done;
+}
+
+/* startup-check (#2578): the pictures SR_GPU_STARTUP_CHECK compares with are ge.c's, pixel for pixel;
+ * this device draws them; one changed pixel in any of them is found, by that picture's name; the check
+ * leaves guest VRAM, the caches and the counters as they were; and an unknown value of the switch checks
+ * nothing and says so. `--startup-check fail` (gegpu_selftest_startup_fail) is the way back. */
+static int coherence_run_startup_check(void) {
+    const char *name = "startup-check";
+    _Static_assert(START_W == GR_WW && START_H == GR_WH, "a picture of the check is a raster cell's window");
+    const char *env = getenv("SR_GPU_STARTUP_CHECK");
+    char keep[16] = "";
+    if (env) snprintf(keep, sizeof keep, "%s", env);
+    int ok = 1;
+    if (!ge_zbuf_ptr() || ge_zbuf_stride() != GR_STRIDE) {   /* a first list gives ge.c the cells' depth surface */
+        const struct gr_cell seed = {"seed", GR_K_CLEAR, 3u, GR_T_8888, GR_D_PATTERN, 0u, 0u, {0xd3000701u}};
+        const uint32_t none[GR_T_COUNT] = { 0 };
+        uint32_t px[GR_N];
+        unsigned long long fell = 0;
+        int sync = 0;
+        ok = gr_vk_draw(&seed, 0, none, 0u, px, &fell, &sync);
+    }
+    GeState saved = *s_ge;
+    for (int cell = 0; ok && cell < START_CELLS; cell++) {
+        uint32_t px[GR_N];
+        unsigned bad = 0, drawn = 0;
+        ok = startup_ge_c(cell, px);
+        for (uint32_t i = 0; ok && i < GR_N; i++) {
+            const uint32_t at = (uint32_t)cell * GR_N + i, want = start_expect(at);
+            drawn += px[i] != start_dst(at);
+            if (px[i] != want && !bad++)
+                fprintf(stderr, "gpu coherence selftest [%s/%s]: pixel %u: ge.c drew %08x, the check expects %08x\n",
+                        name, k_start_names[cell], i, px[i], want);
+        }
+        const int tests = cell == START_ALPHA || cell == START_DEPTH || cell == START_STENCIL;
+        if (!ok || bad || !drawn || (tests && drawn == GR_N)) {
+            fprintf(stderr, "gpu coherence selftest [%s/%s]: FAIL %u of %u pixels differ from ge.c, which drew %u\n",
+                    name, k_start_names[cell], bad, GR_N, drawn);
+            ok = 0;
+        }
+    }
+    *s_ge = saved;
+    coherence_reset_targets();
+
+    const uint64_t vram0 = nk_pcache_fnv1a64(0, SR_HOST(0x04000000u), 0x00200000u);
+    const GeGpuReplayStats stats0 = s_replay_stats;
+    const GeGpuCpuProfileStats prof0 = s_cpu_profile_stats;
+    const uint64_t serial0 = s_submit_serial;
+    const unsigned long made0 = s_pcache_creates, submits0 = s_cnt_submit;
+    const int pipes0 = s_pipe_n, texs0 = s_tex_n;
+    double best = 0.0;
+    ok = pcache_set_env("SR_GPU_STARTUP_CHECK", "1") && ok;
+    for (int run = 0; ok && run < 3; run++) {
+        const uint64_t t0 = SDL_GetTicksNS();
+        const int good = startup_check();
+        const double ms = (double)(SDL_GetTicksNS() - t0) / 1e6;
+        if (!run || ms < best) best = ms;
+        if (!good || !strstr(s_selftest_start_line, "6 pictures are right")) {
+            fprintf(stderr, "gpu coherence selftest [%s]: FAIL this device's pictures: %s", name, s_selftest_start_line);
+            ok = 0;
+        }
+    }
+    for (int cell = 0; ok && cell < START_CELLS; cell++) {
+        s_selftest_start_corrupt = cell * (int)GR_N + 37 + 1;
+        const int good = startup_check();
+        s_selftest_start_corrupt = 0;
+        char want[64];
+        snprintf(want, sizeof want, "draws wrongly (%s: 1 of 64 pixels)", k_start_names[cell]);
+        if (good || !strstr(s_selftest_start_line, want)) {
+            fprintf(stderr, "gpu coherence selftest [%s/%s]: FAIL one wrong pixel gave %d: %s", name,
+                    k_start_names[cell], good, s_selftest_start_line);
+            ok = 0;
+        }
+    }
+    if (ok && (!pcache_set_env("SR_GPU_STARTUP_CHECK", "maybe") || !startup_check() ||
+               !strstr(s_selftest_start_line, "refused"))) {
+        fprintf(stderr, "gpu coherence selftest [%s]: FAIL an unknown value: %s", name, s_selftest_start_line);
+        ok = 0;
+    }
+    ok = pcache_set_env("SR_GPU_STARTUP_CHECK", env ? keep : NULL) && ok;
+    if (vram0 != nk_pcache_fnv1a64(0, SR_HOST(0x04000000u), 0x00200000u) || memcmp(&stats0, &s_replay_stats, sizeof stats0) ||
+        memcmp(&prof0, &s_cpu_profile_stats, sizeof prof0) || serial0 != s_submit_serial || made0 != s_pcache_creates ||
+        submits0 != s_cnt_submit || pipes0 != s_pipe_n || texs0 != s_tex_n) {
+        fprintf(stderr, "gpu coherence selftest [%s]: FAIL the check changed guest VRAM, a cache or a counter\n", name);
+        ok = 0;
+    }
+    if (ok)
+        printf("gpu coherence selftest: PASS %-22s %d pictures equal ge.c's and this device's, a wrong pixel found in "
+               "each, nothing else changed; %.1f ms\n", name, START_CELLS, best);
+    return ok;
+}
+
+/* `--startup-check fail`: gegpu_init has refused this device on a pretended wrong picture. The renderer
+ * must have said so in one line, hold no object and leave ge.c without hooks, so the software renderer
+ * draws the run: a list drawn now lands in guest VRAM. gui.c reports the failed init as the software GE
+ * and shows its notice, as for any renderer that did not start. With the switch off the same device
+ * starts and says nothing of the check. */
+int gegpu_selftest_startup_fail(int started) {
+    const int held = gegpu_selftest_init_left();
+    const int hooks = ge_get_gpu_hooks() != NULL;
+    const int said = strstr(s_selftest_start_line, "SR_GPU_STARTUP_CHECK=fail") != NULL &&
+                     strstr(s_selftest_start_line, "drawn in software") != NULL;
+    /* gr_vk_draw's own steps, without the hooks it puts back */
+    const struct gr_cell c = {"software", GR_K_CLEAR, 3u, GR_T_8888, GR_D_PATTERN, 0u, 0x5ac3a50fu, {0xd3000701u}};
+    const uint32_t none[GR_T_COUNT] = { 0 }, list = 0x08600000u, vtx = 0x08604000u;
+    (void)gr_vertices(&c, (uint32_t *)SR_HOST(vtx));
+    (void)gr_list(&c, vtx, none, 0u, (uint32_t *)SR_HOST(list));
+    unsigned drawn = 0;
+    if (ge_run_list(list, 0) == 0)
+        for (uint32_t i = 0; i < GR_N; i++)
+            drawn += MEM_R32(0x04000000u + GR_FB_OFFSET + ((GR_WY + i / GR_WW) * GR_STRIDE + GR_WX + i % GR_WW) * 4u) == c.vcol;
+    s_selftest_start_line[0] = 0;
+    const int off = pcache_set_env("SR_GPU_STARTUP_CHECK", "0") && gegpu_init() && !s_selftest_start_line[0];
+    gegpu_shutdown();
+    if (started || held || hooks || !said || drawn != GR_N || !off) {
+        fprintf(stderr, "gpu coherence selftest: FAIL startup-fail started=%d, objects held=%d, hooks set=%d, the line "
+                "said=%d, the software renderer drew %u of %u pixels, starts with the check off=%d\n", started, held,
+                hooks, said, drawn, GR_N, off);
+        return 0;
+    }
+    puts("gpu coherence selftest: PASS startup-fail a pretended wrong picture left the run to the software renderer, "
+         "with one line; with the check off the device starts");
+    return 1;
+}
+
 /* Clears through all-or-nothing pixel masks, one per framebuffer format: the GPU draws them
  * through its colour write mask and must give ge.c's window (which keeps every masked bit, as
  * the PSP does for clr-ca-msk). Before #343's fix the GPU wrote every bit of the clear colour. */
@@ -21608,6 +21772,7 @@ static int coherence_selftest_cases(void) {
         if (strcmp(only, "pipeline-cache-reject") == 0) return coherence_run_pipeline_cache_reject();
         if (strcmp(only, "pipeline-minmax") == 0) return coherence_run_pipeline_minmax();
         if (strcmp(only, "kill-variants") == 0) return coherence_run_kill_variants();
+        if (strcmp(only, "startup-check") == 0) return coherence_run_startup_check();
         if (strcmp(only, "pipeline-clear-prewarm-cold") == 0) return coherence_run_pipeline_clear_prewarm(0, 0);
         if (strcmp(only, "pipeline-clear-prewarm-warm") == 0) return coherence_run_pipeline_clear_prewarm(1, 0);
         if (strcmp(only, "pipeline-clear-prewarm-retry") == 0) return coherence_run_pipeline_clear_prewarm(0, 1);
@@ -21769,6 +21934,7 @@ static int coherence_selftest_cases(void) {
     if (!coherence_run_psp_raster()) ok = 0;
     if (!coherence_run_psp_dxt()) ok = 0;
     if (!coherence_run_kill_variants()) ok = 0;   /* #2578 */
+    if (!coherence_run_startup_check()) ok = 0;
     if (!coherence_run_clear_masks()) ok = 0;
     if (!coherence_run_sprite_scaled()) ok = 0;
     if (!coherence_run_uv_edge_clamp()) ok = 0;

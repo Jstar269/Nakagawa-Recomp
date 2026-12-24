@@ -798,6 +798,15 @@ presents and compare with the rule.
   the batches it draws keep their discards. The picture is the same bytes either way
   (`gpu-coherence-selftest`, `kill-variants` and the whole suite with the switch on). One start line
   and one exit line give the counts.
+- `SR_GPU_STARTUP_CHECK=1` — the start-up check (#2578), off by default; unset it or set `0` to skip
+  it. Before the first frame the GPU draws six 16x4 pictures into an image of the check's own (a
+  texture, the dither onto a 5650 target, the alpha test, the depth test, a fixed-function blend, and a
+  stencil test with a blend on this run's destination-read path) and each is compared with what `ge.c`
+  gives: equal, or within 2 per channel for the fixed-function blend. When one differs the renderer
+  prints one line, does not start, and the run goes on with the software renderer and the notice it
+  shows for any renderer that did not start. A good device logs one line with the time. `fail` pretends
+  a wrong picture; another value is refused and nothing is checked. The check touches no guest memory,
+  cache or counter; one that cannot run says so and decides nothing.
 - `SR_VIDEO=gdi` — Phase-0 fallback to the classic GDI window.
 - `SR_VULKAN_VALIDATION=1` — enable the `VK_LAYER_KHRONOS_validation` messenger (fail-closed
   if the layer is requested but missing). `gpu-coherence-selftest` fails a leg in which the layer
