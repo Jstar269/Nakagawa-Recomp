@@ -3596,7 +3596,8 @@ static void test_interrupted_install_staging(void) {
     printf("[UPDATE_CHECK_TEST] interrupted install staging: PASS\n");
 }
 
-/* The computer of nk_update_move_staging: refuses the first `refusals` renames, then moves. */
+/* The computer of nk_update_move_staging: refuses the first `mark_refusals` removals of the mark
+   and the first `refusals` renames, then does them. */
 typedef struct {
     const char *staging;
     const char *mark;
@@ -3604,10 +3605,21 @@ typedef struct {
     int error;
     const char *appears;   /* a folder that is there once a rename was refused, or NULL */
     unsigned renames, pauses, waited_ms;
+    unsigned mark_refusals, removals;
 } MoveFixture;
 
 #define MOVE_FIXTURE_HELD 32
 #define MOVE_FIXTURE_OTHER 17
+
+static int move_fixture_remove(void *context, const char *path, int *os_error) {
+    MoveFixture *fixture = (MoveFixture *)context;
+    assert(strcmp(path, fixture->mark) == 0);
+    if (++fixture->removals <= fixture->mark_refusals) {
+        *os_error = fixture->error;
+        return -1;
+    }
+    return nk_remove_utf8(path);
+}
 
 static int move_fixture_rename(void *context, const char *from, const char *to, int *os_error) {
     MoveFixture *fixture = (MoveFixture *)context;
@@ -3638,8 +3650,15 @@ static void move_fixture_pause(void *context, unsigned milliseconds) {
 /* Windows' own refusal, for a file in the folder that is let go in the second wait. */
 typedef struct {
     FILE *file;
-    unsigned renames, pauses;
+    unsigned removals, renames, pauses;
 } MoveHeldFile;
+
+static int move_held_remove(void *context, const char *path, int *os_error) {
+    int removed = nk_remove_utf8(path);
+    *os_error = removed == 0 ? 0 : nk_platform_last_os_error();
+    ((MoveHeldFile *)context)->removals++;
+    return removed;
+}
 
 static int move_held_rename(void *context, const char *from, const char *to, int *os_error) {
     int moved = nk_rename_utf8(from, to);
@@ -3675,7 +3694,8 @@ static void test_move_staging_waits(void) {
     char moved_mark[NATIVE_TEST_PATH_MAX + 128];
     NkUpdateError error;
     MoveFixture fixture;
-    NkUpdateMoveHost host = {move_fixture_rename, move_fixture_held, move_fixture_pause, &fixture};
+    NkUpdateMoveHost host = {move_fixture_remove, move_fixture_rename, move_fixture_held,
+                             move_fixture_pause, &fixture};
     snprintf(target, sizeof(target), "%s%cnakagawa-recomp-0.5.0-windows-x64",
              native_test_get_root(), sep);
     snprintf(staging, sizeof(staging), "%s.partial", target);
@@ -3687,7 +3707,7 @@ static void test_move_staging_waits(void) {
     /* Held for two tries. */
     assert(nk_update_claim_staging(staging, &error));
     write_file(program);
-    fixture = (MoveFixture){staging, mark, 2u, MOVE_FIXTURE_HELD, NULL, 0u, 0u, 0u};
+    fixture = (MoveFixture){staging, mark, 2u, MOVE_FIXTURE_HELD, NULL, 0u, 0u, 0u, 0u, 0u};
     assert(nk_update_move_staging(staging, target, &host) == NK_UPDATE_MOVE_DONE);
     assert(fixture.renames == 3u && fixture.pauses == 2u);
     assert(nk_platform_file_exists(moved) && nk_platform_path_missing(moved_mark));
@@ -3697,7 +3717,7 @@ static void test_move_staging_waits(void) {
     /* Held for good: a fixed number of tries, then the clean-up. */
     assert(nk_update_claim_staging(staging, &error));
     write_file(program);
-    fixture = (MoveFixture){staging, mark, 1000u, MOVE_FIXTURE_HELD, NULL, 0u, 0u, 0u};
+    fixture = (MoveFixture){staging, mark, 1000u, MOVE_FIXTURE_HELD, NULL, 0u, 0u, 0u, 0u, 0u};
     assert(nk_update_move_staging(staging, target, &host) == NK_UPDATE_MOVE_FAILED);
     assert(fixture.renames == NK_UPDATE_MOVE_TRIES);
     assert(fixture.pauses == NK_UPDATE_MOVE_TRIES - 1u && fixture.waited_ms <= 10000u);
@@ -3705,23 +3725,64 @@ static void test_move_staging_waits(void) {
 
     /* Any other error: one try, no wait. */
     assert(nk_update_claim_staging(staging, &error));
-    fixture = (MoveFixture){staging, mark, 1000u, MOVE_FIXTURE_OTHER, NULL, 0u, 0u, 0u};
+    fixture = (MoveFixture){staging, mark, 1000u, MOVE_FIXTURE_OTHER, NULL, 0u, 0u, 0u, 0u, 0u};
     assert(nk_update_move_staging(staging, target, &host) == NK_UPDATE_MOVE_FAILED);
     assert(fixture.renames == 1u && fixture.pauses == 0u);
     assert(nk_platform_path_missing(staging));
 
     /* Access denied because the new folder's name is taken: waiting would not help. */
     assert(nk_update_claim_staging(staging, &error));
-    fixture = (MoveFixture){staging, mark, 1000u, MOVE_FIXTURE_HELD, target, 0u, 0u, 0u};
+    fixture = (MoveFixture){staging, mark, 1000u, MOVE_FIXTURE_HELD, target, 0u, 0u, 0u, 0u, 0u};
     assert(nk_update_move_staging(staging, target, &host) == NK_UPDATE_MOVE_FAILED);
     assert(fixture.renames == 1u && fixture.pauses == 0u);
     assert(nk_platform_path_missing(staging) && nk_platform_dir_exists(target));
     assert(nk_platform_remove_tree(target, NULL));
 
+    /* The mark itself held from the first try on: waited for like any other file. */
+    assert(nk_update_claim_staging(staging, &error));
+    write_file(program);
+    fixture = (MoveFixture){staging, mark, 0u, MOVE_FIXTURE_HELD, NULL, 0u, 0u, 0u, 2u, 0u};
+    assert(nk_update_move_staging(staging, target, &host) == NK_UPDATE_MOVE_DONE);
+    assert(fixture.removals == 3u && fixture.renames == 1u && fixture.pauses == 2u);
+    assert(nk_platform_file_exists(moved) && nk_platform_path_missing(moved_mark));
+    assert(nk_platform_path_missing(staging));
+    assert(nk_platform_remove_tree(target, NULL));
+
+    /* The mark held for good: the same number of tries, and no rename. */
+    assert(nk_update_claim_staging(staging, &error));
+    fixture = (MoveFixture){staging, mark, 0u, MOVE_FIXTURE_HELD, NULL, 0u, 0u, 0u, 1000u, 0u};
+    assert(nk_update_move_staging(staging, target, &host) == NK_UPDATE_MOVE_MARK_LEFT);
+    assert(fixture.removals == NK_UPDATE_MOVE_TRIES && fixture.renames == 0u);
+    assert(fixture.pauses == NK_UPDATE_MOVE_TRIES - 1u);
+    assert(nk_platform_path_missing(staging) && nk_platform_path_missing(target));
+
+    /* The mark refused for another reason: one try, no wait. */
+    assert(nk_update_claim_staging(staging, &error));
+    fixture = (MoveFixture){staging, mark, 0u, MOVE_FIXTURE_OTHER, NULL, 0u, 0u, 0u, 1000u, 0u};
+    assert(nk_update_move_staging(staging, target, &host) == NK_UPDATE_MOVE_MARK_LEFT);
+    assert(fixture.removals == 1u && fixture.renames == 0u && fixture.pauses == 0u);
+    assert(nk_platform_path_missing(staging));
+
 #if defined(_WIN32) || defined(_WIN64)
+    /* The mark open in another handle that shares no deletion. */
     {
-        MoveHeldFile held = {NULL, 0u, 0u};
-        NkUpdateMoveHost windows = {move_held_rename, move_held_held, move_held_pause, &held};
+        MoveHeldFile held = {NULL, 0u, 0u, 0u};
+        NkUpdateMoveHost windows = {move_held_remove, move_held_rename, move_held_held,
+                                    move_held_pause, &held};
+        assert(nk_update_claim_staging(staging, &error));
+        write_file(program);
+        held.file = nk_fopen_utf8(mark, "rb");
+        assert(held.file != NULL);
+        assert(nk_update_move_staging(staging, target, &windows) == NK_UPDATE_MOVE_DONE);
+        assert(held.removals == 3u && held.renames == 1u && held.pauses == 2u);
+        assert(nk_platform_file_exists(moved) && nk_platform_path_missing(moved_mark));
+        assert(nk_platform_remove_tree(target, NULL));
+        printf("[UPDATE_CHECK_TEST] a held staging mark: PASS\n");
+    }
+    {
+        MoveHeldFile held = {NULL, 0u, 0u, 0u};
+        NkUpdateMoveHost windows = {move_held_remove, move_held_rename, move_held_held,
+                                    move_held_pause, &held};
         assert(nk_update_claim_staging(staging, &error));
         write_file(program);
         held.file = nk_fopen_utf8(program, "rb");

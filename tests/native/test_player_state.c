@@ -15415,6 +15415,13 @@ static void saves_test_file_goes(void) {
     }
 }
 
+static bool stick_test_zip_text(const char *zip_path, const char *name, const char *text);
+
+/* Only once: the second try finds nothing changed. */
+static void saves_test_file_deleted(void) {
+    if (++s_saves_coming_calls == 1u) assert(nk_remove_utf8(s_saves_coming_path) == 0);
+}
+
 static size_t saves_test_backups(PlayerApp *app) {
     PlayerSaveBackup list[16];
     size_t total = 0;
@@ -15535,6 +15542,30 @@ static void test_saves_change_nothing_without_a_whole_backup(void) {
         assert(saves_test_backups(app) == before);
         assert(saves_test_entries_containing(backups, ".part") == 0u);
         (void)nk_remove_utf8(s_saves_coming_path);
+    }
+
+    /* The last file of all goes, so no later entry shows it: still a second try, whose archive
+       holds the rest. Straight to the archive writer, so nothing comes after the file. */
+    {
+        char tree[NK_MAX_PATH], archive[NK_MAX_PATH], first[NK_MAX_PATH * 2];
+        size_t entries = 0;
+        NkZipError zip_error;
+        removal_test_path(tree, sizeof(tree), native_test_get_root(), "zipLastGoes", NULL, NULL);
+        removal_test_path(archive, sizeof(archive), native_test_get_root(), "zipLastGoes.zip",
+                          NULL, NULL);
+        removal_test_path(first, sizeof(first), tree, "A.BIN", NULL, NULL);
+        removal_test_path(s_saves_coming_path, sizeof(s_saves_coming_path), tree, "Z.BIN", NULL,
+                          NULL);
+        assert(nk_platform_mkdir_p(tree));
+        write_text_file(first, "stays");
+        write_text_file(s_saves_coming_path, "goes");
+        s_saves_coming_calls = 0u;
+        g_nk_zip_test_before_confirm = saves_test_file_deleted;
+        assert(nk_zip_write_folder(tree, archive, 0u, 0u, &entries, NULL, &zip_error) ==
+               NK_ZIP_OK);
+        g_nk_zip_test_before_confirm = NULL;
+        assert(s_saves_coming_calls == 2u && entries == 1u);
+        assert(stick_test_zip_text(archive, "A.BIN", "stays"));
     }
 
     /* S3: the restored saves refused at the last rename (renames: the before-restore backup,

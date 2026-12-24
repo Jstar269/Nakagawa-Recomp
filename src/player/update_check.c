@@ -1373,6 +1373,14 @@ static bool remove_staging(const char *staging) {
     return false;
 }
 
+static int move_host_remove(void *context, const char *path, int *os_error) {
+    int removed = nk_remove_utf8(path);
+    /* Read before any other call can change it. */
+    *os_error = removed == 0 ? 0 : nk_platform_last_os_error();
+    (void)context;
+    return removed;
+}
+
 static int move_host_rename(void *context, const char *from, const char *to, int *os_error) {
     int moved = nk_rename_utf8(from, to);
     *os_error = moved == 0 ? 0 : nk_platform_last_os_error();
@@ -1392,8 +1400,8 @@ static void move_host_pause(void *context, unsigned milliseconds) {
 
 NkUpdateMoveResult nk_update_move_staging(const char *staging, const char *target_dir,
                                           const NkUpdateMoveHost *host) {
-    static const NkUpdateMoveHost this_computer = {move_host_rename, move_host_held,
-                                                   move_host_pause, NULL};
+    static const NkUpdateMoveHost this_computer = {move_host_remove, move_host_rename,
+                                                   move_host_held, move_host_pause, NULL};
     static const unsigned waits_ms[NK_UPDATE_MOVE_TRIES - 1] = {100u,  250u,  500u, 1000u,
                                                                 1000u, 1000u, 1000u};
     char mark[NK_MAX_PATH];
@@ -1403,21 +1411,21 @@ NkUpdateMoveResult nk_update_move_staging(const char *staging, const char *targe
     for (unsigned tried = 0u;;) {
         int os_error = 0;
         bool held;
-        if (nk_remove_utf8(mark) != 0 && !nk_platform_path_missing(mark)) {
-            /* One written again below can itself be held for a moment. */
+        /* The mark was there during the whole unpack, so a program can hold it as well. */
+        if (host->remove(host->context, mark, &os_error) != 0 && !nk_platform_path_missing(mark)) {
             result = NK_UPDATE_MOVE_MARK_LEFT;
-            held = tried > 0u;
         } else {
+            os_error = 0;
             if (host->rename(host->context, staging, target_dir, &os_error) == 0) {
                 return NK_UPDATE_MOVE_DONE;
             }
             result = NK_UPDATE_MOVE_FAILED;
-            held = host->held(host->context, os_error) && nk_platform_dir_exists(staging) &&
-                   nk_platform_path_missing(target_dir);
             /* Marked again, so a copy the clean-up cannot remove, or one left by a player closed
                during the wait, is still Nakagawa's own to remove on the next try. */
             (void)write_staging_mark(mark);
         }
+        held = host->held(host->context, os_error) && nk_platform_dir_exists(staging) &&
+               nk_platform_path_missing(target_dir);
         if (++tried == NK_UPDATE_MOVE_TRIES || !held) break;
         host->pause(host->context, waits_ms[tried - 1u]);
     }

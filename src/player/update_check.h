@@ -292,9 +292,10 @@ bool nk_update_claim_staging(const char *staging, NkUpdateError *error);
 
 /* The last step of an install on Windows (#5900): takes staging's mark away and renames staging to
    target_dir. While a program such as a virus scanner has a file in staging open, Windows refuses
-   the rename, so it is tried up to NK_UPDATE_MOVE_TRIES times, about five seconds in all. Only an
-   error host->held names, on a staging folder that is there and a target_dir that is not, is
-   tried again; any other fails at once. The mark is back in staging during each wait, so a player
+   the rename, or the mark's removal when it is the mark, so both are tried up to
+   NK_UPDATE_MOVE_TRIES times, about five seconds in all. Only an error host->held names, on a
+   staging folder that is there and a target_dir that is not, is tried again; any other fails at
+   once. The mark is back in staging during each wait, so a player
    closed meanwhile leaves a folder the next install removes. Not for the UI thread.
    On failure staging is marked again and removed. A NULL host is this computer. Any host. */
 #define NK_UPDATE_MOVE_TRIES 8
@@ -304,6 +305,7 @@ typedef enum {
     NK_UPDATE_MOVE_FAILED
 } NkUpdateMoveResult;
 typedef struct {
+    int (*remove)(void *context, const char *path, int *os_error);                  /* 0: removed */
     int (*rename)(void *context, const char *from, const char *to, int *os_error);  /* 0: moved */
     bool (*held)(void *context, int os_error);
     void (*pause)(void *context, unsigned milliseconds);

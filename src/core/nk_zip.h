@@ -239,8 +239,10 @@ void nk_zip_writer_discard(NkZipWriter *writer);
    A file another program has open for writing is read too (#5900). So everything
    is read a second time once it is in the archive, and an entry that is new, gone
    or different then makes one more try from the start; when that one finds a
-   change as well, the archive fails with NK_ZIP_ERR_CHANGED and that entry. A
-   finished archive therefore holds the files as they all were at one moment. */
+   change as well, the archive fails with NK_ZIP_ERR_CHANGED and that entry. In a
+   finished archive every file therefore has the bytes both reads saw. That does not
+   show a change undone between the two reads, nor a save its program has written
+   only in part and then left alone during both. */
 NkZipStatus nk_zip_write_folder(const char *folder, const char *zip_path, uint16_t dos_date,
                                 uint16_t dos_time, size_t *out_entries, uint64_t *out_bytes,
                                 NkZipError *err);
