@@ -13492,10 +13492,13 @@ void player_saves_test_fail_sync_dir(unsigned nth) {
     s_saves_sync_dir_calls = 0;
 }
 
+void (*g_player_saves_test_watch_disk)(const char *step, const char *path);
+
 static bool player_saves_sync_dir(const char *path) {
     if (s_saves_sync_dir_fail_at != 0u && ++s_saves_sync_dir_calls == s_saves_sync_dir_fail_at) {
         return false;
     }
+    if (g_player_saves_test_watch_disk) g_player_saves_test_watch_disk("sync", path);
     return nk_platform_sync_dir(path);
 }
 
@@ -13536,6 +13539,7 @@ static bool player_saves_remove_tree(const char *path) {
             return false;
         }
     }
+    if (g_player_saves_test_watch_disk) g_player_saves_test_watch_disk("delete", path);
     return nk_platform_remove_tree(path, NULL);
 }
 #else
@@ -15255,15 +15259,25 @@ static bool player_swap_live(const char *aside, bool shared, char *live, size_t 
 static void player_swap_finish(const char *marker) {
 #if defined(NK_SAVES_TEST_SEAMS)
     if (s_saves_swap_finish_fails || s_saves_stopped) return;
+    if (g_player_saves_test_watch_disk) g_player_saves_test_watch_disk("end", marker);
 #endif
     if (nk_remove_utf8(marker) != 0)
         fprintf(stderr, "[PLAYER] Save recovery: could not clear %s\n", marker);
 }
 
+/* The file a record is written to before it gets its name: the marker's name with ".part", then
+   "-2.part" and so on, as player_saves_free_path numbers them. */
+#define PLAYER_SWAP_PARTS 99u
+static bool player_swap_part(const char *marker, unsigned n, char *out, size_t size) {
+    const int length = n == 1u ? snprintf(out, size, "%s.part", marker)
+                               : snprintf(out, size, "%s-%u.part", marker, n);
+    return length > 0 && (size_t)length < size;
+}
+
 /* Puts the recovery record on the disk whole, or not at all. The caller holds the stick's lock. */
 static bool player_swap_write(const char *root, const char *text, const char *marker) {
     char temp[NK_MAX_PATH * 2];
-    if (!player_saves_free_path(temp, sizeof(temp), marker, ".part", 1u, 99u)) return false;
+    if (!player_saves_free_path(temp, sizeof(temp), marker, ".part", 1u, PLAYER_SWAP_PARTS)) return false;
     FILE *file = nk_fopen_utf8(temp, "wbx");
     if (!file) return false;
     bool ok = fprintf(file, "%s\n", text) > 0 && nk_platform_sync_file(file);
@@ -15518,6 +15532,20 @@ static bool player_removal_recover(const char *root, char *record, const char *d
     return ok;
 }
 
+/* A stop while a record was written leaves its unfinished file, which is never read as one. They are
+   numbered without a gap (player_swap_write), so the last goes first. The caller holds the stick's
+   lock, under which they are written. */
+static void player_swap_clear_parts(const char *marker) {
+    char part[NK_MAX_PATH + 96];
+    unsigned count = 0u;
+    while (count < PLAYER_SWAP_PARTS &&
+           player_swap_part(marker, count + 1u, part, sizeof(part)) &&
+           !nk_platform_path_missing(part)) ++count;
+    for (; count > 0u; --count) {
+        if (player_swap_part(marker, count, part, sizeof(part))) (void)nk_remove_utf8(part);
+    }
+}
+
 /* A failure's place and path go to summary when it is not NULL; disc_id is the game shown. */
 static bool player_swap_recover_locked(const char *root, char *error, size_t error_size,
                                        const char *disc_id, PlayerSaveUnitSummary *summary) {
@@ -15527,6 +15555,7 @@ static bool player_swap_recover_locked(const char *root, char *error, size_t err
     char relative[NK_MAX_PATH * 2];
     char aside[NK_MAX_PATH * 2] = "", live[NK_MAX_PATH * 2], parent[NK_MAX_PATH * 2];
     const char *where = marker;
+    player_swap_clear_parts(marker);
     if (nk_platform_path_missing(marker)) return true;
     FILE *file = nk_platform_open_regular_file(marker);
     if (!file) goto failed;
@@ -15538,7 +15567,8 @@ static bool player_swap_recover_locked(const char *root, char *error, size_t err
     record[n - 1u] = '\0';
     if (strchr(record, '\n')) {
         if (!player_removal_recover(root, record, disc_id, summary, aside, sizeof(aside))) {
-            if (aside[0]) where = aside;
+            /* A save that is in neither place: the record is what is left to look at. */
+            if (aside[0] && !nk_platform_path_missing(aside)) where = aside;
             goto failed;
         }
         free(record);
@@ -15583,13 +15613,21 @@ failed:
 
 static bool player_saves_recover_detail(char *error, size_t error_size, const char *disc_id,
                                         PlayerSaveUnitSummary *summary) {
-    char marker[NK_MAX_PATH + 64];
+    char marker[NK_MAX_PATH + 64], part[NK_MAX_PATH + 96];
     NkMemstickPaths paths;
     NkFileLock lock;
     bool io;
     if (!nk_memstick_layout_resolve_paths(&paths) ||
-        !player_stick_join(paths.saves, PLAYER_SWAP_MARKER, marker, sizeof(marker)) ||
-        nk_platform_path_missing(marker)) return true;
+        !player_stick_join(paths.saves, PLAYER_SWAP_MARKER, marker, sizeof(marker))) return true;
+    if (nk_platform_path_missing(marker)) {
+        /* Nothing to recover; an unfinished record alone is cleared when the lock is free. */
+        if (player_swap_part(marker, 1u, part, sizeof(part)) && !nk_platform_path_missing(part) &&
+            player_stick_take_lock(&paths, &lock, &io)) {
+            player_swap_clear_parts(marker);
+            nk_platform_file_lock_release(&lock);
+        }
+        return true;
+    }
     /* A busy lock is not a failed recovery: its own reason (STICK_IN_USE) stays the problem. */
     if (!player_stick_take_lock(&paths, &lock, &io)) {
         player_stick_lock_refusal(io, "", error, error_size);
@@ -16172,6 +16210,34 @@ static bool player_removal_record_end(const char *saves, const PlayerSavesAside 
     return nk_platform_path_missing(marker) && player_saves_sync_dir(saves);
 }
 
+/* Every move on the disk: the new folders from the inside out, up to saves/ or games/, then the
+   folder each save came from. Without this a power cut on a drive that doesn't keep the order of
+   its changes could leave a save in its old place with some of its files deleted. */
+static bool player_removal_moves_synced(const char *saves, const PlayerSavesAside *items,
+                                        size_t count) {
+    char folder[NK_MAX_PATH * 2], to[NK_MAX_PATH * 2] = "", from[NK_MAX_PATH * 2] = "";
+    for (size_t i = 0; i < count; ++i) {
+        if (!items[i].moved) continue;
+        if (!player_path_parent_folder(items[i].aside, folder, sizeof(folder))) return false;
+        if (strcmp(folder, to) != 0) {
+            memcpy(to, folder, sizeof(to));
+            if (!player_saves_sync_dir(folder)) return false;
+            while (strlen(folder) > strlen(saves) && player_path_within(folder, saves)) {
+                char *cut = strrchr(folder, nk_platform_path_separator());
+                if (!cut) return false;
+                *cut = '\0';
+                if (!player_saves_sync_dir(folder)) return false;
+            }
+        }
+        if (!player_path_parent_folder(items[i].live, folder, sizeof(folder))) return false;
+        if (strcmp(folder, from) != 0) {
+            memcpy(from, folder, sizeof(from));
+            if (!player_saves_sync_dir(folder)) return false;
+        }
+    }
+    return true;
+}
+
 /* A removal deletes a title's saves together or not at all (#4947). A save a program has open
    cannot move, so all of them move aside before the first is deleted, and one that cannot
    (*refused, and *drive_full as above) sends the others back. */
@@ -16366,11 +16432,18 @@ static bool player_saves_remove_all(PlayerApp *app, const struct PlayerStick *st
     moved = try_only
         ? player_saves_try_aside(items, count, units_aside, &refused, &drive_full)
         : player_saves_set_aside(items, count, units_aside, &refused, &drive_full);
+    if (!try_only && moved == PLAYER_SAVES_ASIDE_ALL &&
+        !player_removal_moves_synced(placed ? paths.saves : "", items, count)) {
+        moved = player_saves_put_back(items, count);
+        refused = 0u;
+        drive_full = false;
+    }
     if (recorded && !player_removal_record_end(paths.saves, items, count, marker) &&
         moved == PLAYER_SAVES_ASIDE_ALL) {
         /* The next recovery would look for these saves, so they are not deleted. */
         moved = player_saves_put_back(items, count);
         refused = 0u;
+        drive_full = false;
     }
     if (locked) nk_platform_file_lock_release(&lock);
     if (moved != PLAYER_SAVES_ASIDE_ALL) {
