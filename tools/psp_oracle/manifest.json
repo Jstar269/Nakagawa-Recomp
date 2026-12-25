@@ -8651,8 +8651,10 @@
     {
       "id": "PSP-SAS-005",
       "status": "implemented",
-      "hardware_evidence": "CAPTURED",
-      "evidence_note": "Built as case 218: four cells that set a voice's sound while its key is down. Captured by the 2026-12-25 PSP-3000 run of commit 972c8d53f, custom firmware ARK 5.3.1 (operator-declared): complete, 13 of 13 records. The boot number, the launch context, the PSPLink version and the runner's acceptance verdict are not entered yet, so no cell is MEASURED here. A VAG set over a playing VAG: the end flag stays 0xfffffffe, the second key-on returns 0x80420016 and all 64 samples recorded are 0x06fe, the first sound's level; whether that sound plays on or its last sample is held is open. A PCM sound set over a playing VAG: silence, the key is up, and the second key-on plays the PCM from its start. A VAG set on a voice keyed on without a sound: with no grain in between it starts by itself after 33 zeros and the key stays down; after two grains it is silent and the key is up. The values are in docs/HARDWARE_ORACLE.md under PSP-SAS-005.",
+      "hardware_evidence": "MEASURED",
+      "evidence_ref": "docs/HARDWARE_ORACLE.md#measured-to-date-index-exact-cells-only-do-not-generalize",
+      "evidence_cases": ["sas-key-*"],
+      "measurement_note": "Measured by the 2026-12-25 PSP-3000 launch (17:30:38 to 17:30:51 UTC; system software 6.61, which PSPLink reports as 6.6.1; custom firmware ARK 5.3.1, operator-declared; boot 374, game context, standalone PSPLink) of commit 972c8d53f69871f4f19e7b59e473ebf60c005a62, case sas-key, after a transport-write preflight that passed: 13 of 13 records, acceptance-eligible with no blocker, teardown PASS, no exception, runner status 0. One console. A VAG set over a playing VAG: the end flag stays 0xfffffffe, the second key-on returns 0x80420016 and all 64 samples recorded are 0x06fe, the first sound's level; whether that sound plays on or its last sample is held is open, because every sample of it is the same. A PCM sound set over a playing VAG: silence, the key is up, and the second key-on plays the PCM from its start. A VAG set on a voice keyed on without a sound: with no grain in between it starts by itself after 33 zeros and the key stays down; after two grains it is silent and the key is up. The values are in docs/HARDWARE_ORACLE.md under PSP-SAS-005.",
       "group": "audio",
       "source": "tests/fixtures/psp_oracle/probe.c",
       "prx": "nakagawa_psp_oracle.prx",
@@ -8662,6 +8664,22 @@
       "invariant": "Synthetic VAG and PCM sounds whose samples name the sound and the place in it; answers, heights, end flags and samples are recorded in a fixed shape and none is asserted as a PSP result.",
       "issues": [5651],
       "risk": "low; synthetic audio data and probe-owned buffers only; the cell that runs grains with the key down and no sound comes last",
+      "reset": "one PRX launch; PSPLink soft reset before the next launch"
+    },
+    {
+      "id": "PSP-SAS-006",
+      "status": "implemented",
+      "hardware_evidence": "NOT_RUN",
+      "evidence_note": "Built as case 219: two cells that set a VAG over a playing VAG whose level changes from block to block, and run past its end. No hardware run is cited.",
+      "group": "audio",
+      "source": "tests/fixtures/psp_oracle/probe.c",
+      "prx": "nakagawa_psp_oracle.prx",
+      "apis": ["__sceSasSetKeyOn", "__sceSasSetKeyOff", "__sceSasSetVoice", "__sceSasGetEnvelopeHeight", "__sceSasGetEndFlag", "__sceSasCore"],
+      "diagnostic_case_ids": ["sas-next"],
+      "case_ids": ["sas-next-*"],
+      "invariant": "Two synthetic VAG sounds whose samples name the sound and the block; answers, heights, end flags and samples are recorded in a fixed shape and none is asserted as a PSP result.",
+      "issues": [5651],
+      "risk": "low; synthetic audio data and probe-owned buffers only",
       "reset": "one PRX launch; PSPLink soft reset before the next launch"
     },
     {

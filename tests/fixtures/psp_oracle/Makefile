@@ -464,6 +464,9 @@ CASE_ID = 155
 # 218: #5651, a SAS voice whose sound is set while its key is down (probe.c, run_sas_key).
 else ifeq ($(CASE),sas-key)
 CASE_ID = 218
+# 219: #5651, what comes after a VAG set over a playing VAG (probe.c, run_sas_next).
+else ifeq ($(CASE),sas-next)
+CASE_ID = 219
 # 160: the #286 Media Engine boundary words: sceVideocodec, sceMpegbase and sceAudiocodec
 # CheckNeedMem on synthetic input (probe.c, run_vcodec_words).
 else ifeq ($(CASE),vcodec-words)
@@ -1047,6 +1050,9 @@ LIBS += -lpspsascore -lpsputility
 endif
 # #5651: the SAS key probe links the same stubs.
 ifeq ($(CASE),sas-key)
+LIBS += -lpspsascore -lpsputility
+endif
+ifeq ($(CASE),sas-next)
 LIBS += -lpspsascore -lpsputility
 endif
 # Fake-success audit: the OSK calls live in libpsputility; the volatile-memory calls are in SuspendForUser.

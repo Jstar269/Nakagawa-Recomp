@@ -1897,6 +1897,18 @@ One console is one data point; see §11. Nothing here closes issue #70
   - *`sceIoWriteAsync` of 4 bytes on a `PSP_O_RDONLY` descriptor* returns `0x80020323` at once and queues nothing,
     so no poll or wait was made; the close returns 0.
 
+- **PSP-3000 single-case run of `sas-key` (2026-12-25 UTC)**: one PSP-3000, game context (standalone PSPLink), one
+  launch on boot 374, 17:30:38 to 17:30:51 UTC, after the `transport-write` preflight passed. Firmware: system software
+  6.61, which PSPLink reports as 6.6.1; custom firmware ARK 5.3.1 (operator-declared). `sas-key` (case 218,
+  `run_sas_key` in `tests/fixtures/psp_oracle/probe.c`) at `972c8d53f`: complete, 13 of 13 records, acceptance-eligible
+  with 0 blockers, teardown PASS, no exception, runner status 0. The raw log stays private.
+
+  | Evidence id | Cells cited | Not cited | Outcome (2026-12-25) |
+  | --- | --- | --- | --- |
+  | `PSP-SAS-005` | `sas-key-*` (boot 374) | sounds set over a PCM or noise voice, on a paused voice or in the release; what follows the first sound's end; other pitches; another console | MEASURED: 13 of 13 records |
+
+  The values are listed under [PSP-SAS-005 capture 2026-12-25](#psp-sas-005-capture-2026-12-25).
+
 - **PSP-3000 single-case run of `sas-mix` (2026-11-12 UTC)**: one PSP-3000, game context (entered from the XMB by one `nkctl --owner-present game-context` soft reset, the owner at the console), one launch on its own boot (boot 197) after the `transport-write` preflight (PSP-TRANSPORT-001 is not re-cited). Firmware identity: console
   PSP-3000; system software 6.61 (operator-declared; `flash0:/vsh/etc/version.txt` read `release:6.61:` on
   2026-11-10); PSPLink `pspver` printed `0x06060110` ("6.6.1") in the game context on this boot, which the runner
@@ -4561,7 +4573,8 @@ not expected PSP values.
 | `hle-audio-rest` | `PSP-HLE-AUDIO-REST-001` | `MEASURED` (2026-11-06, PSP-3000, boot 138, `8db3ec9d`; 102 records) | RestLen and RestLength after 32 blocking-output calls at 1024, 2048 and 4096 frames. |
 | `sas-adsr` | `PSP-SAS-002` | `MEASURED` (2026-11-13 UTC, PSP-3000, boot 208, game context, `06a6c942c`; 696 records and the done record, all PASS, acceptance-eligible; captured earlier on boot 185 with the same records) | The SAS envelope for #1296; every record repeats the 2026-11-05 values. See [PSP-SAS-002 capture 2026-11-10](#psp-sas-002-capture-2026-11-10). |
 | `sas-mix` | `PSP-SAS-003` | `MEASURED` (2026-11-12, PSP-3000, boot 197, game context, `3872796c`; 205 records, all PASS, acceptance-eligible; captured earlier on boots 146 and 191 with the same records) | Synthetic volume, WithMix and pitch cells for #2135 and #2054. See [PSP-SAS-003 capture 2026-11-07](#psp-sas-003-capture-2026-11-07). |
-| `sas-key` | `PSP-SAS-005` | `CAPTURED` (2026-12-25, PSP-3000, ARK 5.3.1, `972c8d53f`; 13 of 13 records; the boot number and the runner's verdict are not entered yet) | #5651: what a SAS voice does when its sound is set while its key is down. See [PSP-SAS-005 capture 2026-12-25](#psp-sas-005-capture-2026-12-25). |
+| `sas-key` | `PSP-SAS-005` | `MEASURED` (2026-12-25, PSP-3000, boot 374, game context, `972c8d53f`; 13 of 13 records, acceptance-eligible) | #5651: what a SAS voice does when its sound is set while its key is down. See [PSP-SAS-005 capture 2026-12-25](#psp-sas-005-capture-2026-12-25). |
+| `sas-next` | `PSP-SAS-006` | `NOT_RUN` | #5651: what comes after a VAG set over a playing VAG, which PSP-SAS-005 leaves open: does the first sound play on, what comes at its end, and which sound the next key-on starts; no hardware result is claimed. |
 | `vcodec-words` | `PSP-VCODEC-001` | `NOT_RUN` | Built Media Engine boundary-word cells over synthetic AVC access units; no hardware result is claimed. |
 | `hle-self-stop-unload` | `PSP-HLE-SELFSTOP-001` | `MEASURED` (2026-11-08, PSP-3000, boot 165, `935f225d`; 6 records) | #341: sceKernelSelfStopUnloadModule from a helper PRX's own thread: the call does not return, module_stop runs once and the module is unloaded. |
 | `hle-module-nostart` | `PSP-HLE-MODULE-NOSTART-001` | `MEASURED` (2026-12-08, PSP-3000 6.61 measurement, boot 302, XMB context, `ef9efd3df`; 18 records and the done record, all PASS) | #3939: modules with no `module_start` (one with no `module_stop` either, one with a library export, one with only a `module_stop`): the start returns the UID, an unload of a started module is refused with `0x80020138` until it is stopped, a stop returns 0, a second start returns `0x80020001`, and a second load of a loaded module succeeds. |
@@ -4847,12 +4860,11 @@ The voice is a flat VAG of sample `0x0700`, whose full-scale output is `0x06fe`.
 
 ### PSP-SAS-005 capture 2026-12-25
 
-`sas-key` (case 218, `run_sas_key` in `tests/fixtures/psp_oracle/probe.c`) ran on 2026-12-25 on one PSP-3000 with
-custom firmware ARK 5.3.1 (operator-declared), at `972c8d53f`: complete, 13 of 13 records. It measures #5651: a voice
-is keyed on, with a sound or without one, another sound is set with no key-off, two grains run, the voice is keyed on
-again and two more grains run. Not entered here yet: the boot number, the launch context, the PSPLink version and the
-runner's acceptance verdict, so the register keeps the row at `CAPTURED`. The heights (out5, out7, out8, out11) and
-the rest of the samples stay with the raw log, which is private.
+`sas-key` (case 218, `run_sas_key` in `tests/fixtures/psp_oracle/probe.c`) measures #5651: a voice is keyed on, with a
+sound or without one, another sound is set with no key-off, two grains run, the voice is keyed on again and two more
+grains run. The run is described under [Measured to date](#measured-to-date-index-exact-cells-only-do-not-generalize).
+The table and the samples below are what the run's report gave; the heights (out5, out7, out8, out11) and the other
+samples stay with the raw log, which is private.
 
 | Cell | Setter (out6) | End flag after it (out9) | Second key-on (out10) | First sample heard after the setter (out14) | After the second key-on (out15) |
 | --- | --- | --- | --- | --- | --- |
@@ -4874,10 +4886,11 @@ the rest of the samples stay with the raw log, which is private.
 - *`wait-core-vag`, the same with two grains in between:* silence, and the key is up. The second key-on plays the VAG
   after 33 zeros.
 
-The smallest further run for the open point is one cell: a first VAG of 32 looping blocks whose level changes from
-block to block, two grains, another VAG set, four grains, a key-off, a key-on, two grains. Changing levels say that
-the first sound plays on, one level that it is held; the samples from 929 on say what comes at the loop end, and the
-last two grains which sound the key-on starts.
+The case `sas-next` (219, PSP-SAS-006) asks for the open point and has not run. Its first sound is a VAG of 32 blocks
+whose level changes from block to block: two grains, another VAG set, four grains, a key-off, a key-on, two grains;
+once with a looping first sound and once with one that ends. Changing levels say that the first sound plays on, one
+level that it is held. The samples from 929 on say what comes at its end, and the last two grains which sound the
+key-on starts. The second sound's samples are negative, so the sign names the sound.
 
 ### PSP-SAS-003 extension capture 2026-11-26
 

@@ -3750,6 +3750,19 @@ _register_campaign_probe(
     "sas-key", "PSP-SAS-005", {case: (4 if case == "sas-key-load" else 16) for case in SAS_KEY_CASES},
 )
 
+# sas-next (219, probe.c): #5651, what comes after a VAG set over a playing VAG. The cells are
+# probe.c's k_sas_next_cells table, in order; every record is 16 words but the 4-word load record.
+SAS_NEXT_CELLS = ("loop", "end")
+SAS_NEXT_CASES = (
+    "sas-next-load",
+    *(f"sas-next-{cell}-{part}" for cell in SAS_NEXT_CELLS
+      for part in ("calls", "before", "seta", "setb", "key")),
+)
+_register_campaign_probe(
+    "sas-next", "PSP-SAS-006",
+    {case: (4 if case == "sas-next-load" else 16) for case in SAS_NEXT_CASES},
+)
+
 # sas-adsr (152, probe.c): the #1296 envelope heights. probe.c's k_sas_adsr_pairs (9 SimpleADSR
 # pairs, 1024 grains each), k_sas_adsr_mode_rows (32 SetADSRmode rows, 16 grains each) and
 # k_sas_adsr_runs (name and on + off grains), in order; heights are 16 per record.

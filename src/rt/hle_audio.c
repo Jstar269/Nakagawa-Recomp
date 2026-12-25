@@ -1814,9 +1814,7 @@ static void sas_voice_start(SasVoice *v) {
  * NOT measured:
  *   - Whether the first VAG plays on or its last sample is held: every sample of that test's first sound is
  *     the same. It plays on here. What comes at its end or loop end, and that the next accepted key-on
- *     starts the new sound, are this runtime's too. A PSP run that settles these: a first VAG of 32 looping
- *     blocks whose level changes from block to block, two grains, another VAG set, four grains (past the
- *     loop end), a key-off, a key-on, two grains.
+ *     starts the new sound, are this runtime's too. sas-next (PSP-SAS-006, not run yet) asks a PSP.
  *   - A sound set over a PCM or noise voice, on a paused voice or in the release, and a PCM or noise sound
  *     for a voice that waits for one: the voice stops, as before the record. */
 
