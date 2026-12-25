@@ -213,3 +213,6 @@ void flash0_user_data_root(char *dst, size_t capacity) {
     if (capacity) dst[0] = '\0';
     focus_fail("flash0_user_data_root", "hle_host.c (the screenshot key's folder)");
 }
+/* hle.c: whether a call may wait here (hle_display.c's vblank waits); no media test waits for one. The Windows linker
+ * asks for the name even where the function that calls it is left out of the link. */
+uint32_t hle_wait_refused(void) { focus_fail("hle_wait_refused", "hle.c"); return 0; }
