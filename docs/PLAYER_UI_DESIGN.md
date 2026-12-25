@@ -158,15 +158,16 @@ Labels, chips and eyebrows are drawn in caps (`nk_ui_caps`); the words stay sent
   The gap therefore never covers the control's own edge, and a primary button, which has the accent's own colour, never
   joins its ring; at half size, 640x480, the three are 1, 2 and 1 pixels, the whole 8 px. `test_focus_ring_contrast` in
   `tests/native/test_launcher_secret.c` computes the figures from the colours of every launcher theme and checks the
-  edge and the gap round a primary button at eight window sizes, at every width from 640 to 1279 and at every display
-  scale from 100 to 400 %; `test_focus_ring_shows_whole` in
+  edge and the gap round a primary button, in both rings, at eight window sizes, at every width from 640 to 1279 and at
+  every display scale from 100 to 400 %; `test_focus_ring_shows_whole` in
   `tests/native/test_player_screens.c` checks lists' first and last rows and the library's tiles. The game's own
   dialogs, save list and keyboard (`ace_ui.c`) draw no ring: the
   chosen button, row or key has an accent fill and edge on their own panel, at least 4.5:1 over a white picture.
 - The ring is one element whichever control has it, so when focus moves Clay sees it change parent and eases it
   across over `NK_UI_MOTION_FAST`. A control that was not on screen in the last frame, a new page's, gets a new ring
   at once rather than one flying in from the last page (`test_focus_ring_moves`).
-- High-contrast focus (`NkUiPrefs.high_contrast_focus`): a 4 px white ring between 2 px black keylines. The
+- High-contrast focus (`NkUiPrefs.high_contrast_focus`): a 4 px white ring between 2 px black keylines, each a whole number of
+  device pixels counted from the control's drawn edge, as in the standard ring. The
   launcher and the in-game menu draw it when Settings > Accessibility > Contrast is On, or Automatic while
   Windows uses a contrast theme. The launcher passes the choice to the game as `SR_HIGH_CONTRAST_FOCUS`
   (`on`, `off` or `system` for Automatic).

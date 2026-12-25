@@ -502,6 +502,8 @@ static float g_flow_width = 1280.0f;
 static float g_flow_height = 800.0f;
 /* The text size flow_case_layout lays a case out at (NkUiViewport.text_size_pct). */
 static int g_flow_text_size_pct = 100;
+/* The display scale the flow cases are laid out at; their window keeps its size in logical px. */
+static float g_flow_display_scale = 1.0f;
 /* FLOW_PAGE_TITLE_ACE with Play mode in its ENHANCEMENTS card instead of beside PLAY, as
    main laid it out before the Ace offer (#4263): the card at its fullest, which main's
    switch-place and 60 FPS row tests measure. */
@@ -3640,6 +3642,12 @@ static NkUiViewport launcher_viewport(int width, int height, float display_scale
     return viewport;
 }
 
+/* The window of a flow case: `width` x `height` at 100 %, and as much larger as the scale. */
+static NkUiViewport flow_viewport(int width, int height) {
+    return launcher_viewport((int)ceilf((float)width * g_flow_display_scale),
+                             (int)ceilf((float)height * g_flow_display_scale), g_flow_display_scale);
+}
+
 /* Lays a flow case out in a launcher window of width x height pixels with
    glyphs as wide as the mono face, and says whether every box and text run is
    inside the window and no text is painted over. */
@@ -3649,7 +3657,7 @@ static const NkUiDrawList *flow_case_layout(FlowCase which, int width, int heigh
                                             NkUi **out_ui) {
     NkUiConfig config;
     NkUiTextBackend text = screen_test_text_backend();
-    NkUiViewport viewport = launcher_viewport(width, height, 1.0f);
+    NkUiViewport viewport = flow_viewport(width, height);
     NkUiScale scale = nk_ui_scale_for_viewport(&viewport);
     const NkUiDrawList *draw = NULL;
     NkUi *ui;
@@ -11280,7 +11288,7 @@ static bool flow_case_lines_drawn_whole(FlowCase which, int width, int height, N
 /* Draws `which` again in `ui` at the size flow_case_layout laid it out at, two frames, as a
    scroll or an event takes effect on the next frame. */
 static const NkUiDrawList *flow_case_redraw(NkUi *ui, FlowCase which, int width, int height) {
-    NkUiViewport viewport = launcher_viewport(width, height, 1.0f);
+    NkUiViewport viewport = flow_viewport(width, height);
     NkUiScale scale;
     const NkUiDrawList *draw = NULL;
     viewport.text_size_pct = g_flow_text_size_pct;
@@ -14662,11 +14670,16 @@ static bool ring_is_cut(const NkUiDrawList *draw, NkUiId id) {
 static void test_focus_ring_shows_whole(void) {
     static const FlowCase pages[] = {FLOW_SETTINGS, FLOW_SETTINGS_ACE, FLOW_SETTINGS_ONLINE,
                                      FLOW_SETTINGS_ONLINE_PLAY_SERVERS, FLOW_PAGE_CHEATS};
-    static const struct { int w, h, pct; } sizes[] = {{1280, 720, 100}, {960, 540, 150}, {640, 480, 150}};
+    static const struct { int w, h, pct; float scale; bool contrast; } sizes[] = {
+        {1280, 720, 100, 1.0f, false}, {960, 540, 150, 1.0f, false}, {640, 480, 150, 1.0f, false},
+        /* #6033: between two whole scales a px of the ring can be one more than the list shows. */
+        {1280, 720, 100, 1.1f, false}, {1280, 720, 100, 1.1f, true}, {1280, 720, 100, 1.7f, true},
+        {640, 480, 150, 1.0f, true}};
     const int saved = g_flow_text_size_pct;
     for (size_t s = 0; s < sizeof(sizes) / sizeof(sizes[0]); ++s) {
         const int w = sizes[s].w, h = sizes[s].h;
         g_flow_text_size_pct = sizes[s].pct;
+        g_flow_display_scale = sizes[s].scale;
         for (size_t p = 0; p < sizeof(pages) / sizeof(pages[0]); ++p) {
             NkUi *ui = NULL;
             NkUiPrefs prefs = {0};
@@ -14674,6 +14687,7 @@ static void test_focus_ring_shows_whole(void) {
             (void)flow_case_layout(pages[p], w, h, &ui);
             if (ui == NULL) continue;
             prefs.reduce_motion = true;
+            prefs.high_contrast_focus = sizes[s].contrast;
             nk_ui_set_prefs(ui, &prefs);
             for (int step = 0; step < 80; ++step) {
                 const NkUiDrawList *draw = NULL;
@@ -14683,8 +14697,9 @@ static void test_focus_ring_shows_whole(void) {
                 const NkUiId now = nk_ui_focused(ui);
                 if (now != before) ++walked;
                 if (now != 0u && ring_is_cut(draw, now)) {
-                    fprintf(stderr, "FAIL: %dx%d at %d%%, page %d: the ring round 0x%X is cut\n", w, h,
-                            sizes[s].pct, (int)pages[p], (unsigned)now);
+                    fprintf(stderr, "FAIL: %dx%d at %d%% text and %.2fx%s, page %d: the ring round 0x%X "
+                            "is cut\n", w, h, sizes[s].pct, (double)sizes[s].scale,
+                            sizes[s].contrast ? ", high contrast" : "", (int)pages[p], (unsigned)now);
                     ++failures;
                 }
             }
@@ -14693,6 +14708,7 @@ static void test_focus_ring_shows_whole(void) {
         }
     }
     g_flow_text_size_pct = saved;
+    g_flow_display_scale = 1.0f;
     {
         static const struct { int w, h; } windows[] = {{1280, 720}, {1280, 800}, {960, 540}, {640, 480}};
         NkUiTextBackend text = screen_test_text_backend();
