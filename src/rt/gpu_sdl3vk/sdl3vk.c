@@ -396,7 +396,7 @@ void sdl3vk_set_savestate_key_cb(void (*cb)(void)) {
 }
 
 const char *sdl3vk_logic_notice_text(char *out, size_t cap, unsigned rate) {
-    if (out && cap) snprintf(out, cap, "60 FPS logic: %u/s - SLOWED", rate);
+    if (out && cap) snprintf(out, cap, "60 FPS logic: %u/60 - SLOWED", rate);
     return out;
 }
 
@@ -4424,7 +4424,7 @@ static void draw_hud_updates(int hud_w, float y, const char *updates) {
 }
 
 /* With `with_hud` the HUD, else the slowed-logic notice alone in a box of its own (`slowed`,
- * at `slow_rate` updates/s), copied at the top left. Its surface is 8-bit RGBA or BGRA, so a
+ * at `slow_rate` updates per 60 VBLANKs), copied at the top left. Its surface is 8-bit RGBA or BGRA, so a
  * swapchain in any other format (10-bit, half float) would get no HUD, as it would get no pause
  * overlay; create_swapchain takes no such format (sdl3vk_swap_format_order, #4545).
  * Returns 1 when it copied, 0 when it drew nothing: the window is smaller than the HUD (240x108,

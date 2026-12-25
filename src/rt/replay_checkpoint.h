@@ -234,6 +234,8 @@ void sr_savestate_user_write(const char *what);
  * exit. */
 void sr_replay_test_set_loading(int on);
 void sr_replay_test_set_stop(jmp_buf *stop);
+/* Replay one recorded stick (x, y; no buttons) for every pad sample; NULL ends the replay. */
+void sr_replay_test_serve_pad(const uint8_t stick[2]);
 #endif
 
 /* The presenter's save key (F2): saves at the next VBLANK. With SR_SAVESTATE_DIR unset it only
@@ -249,12 +251,13 @@ void sched_set_savestate_host_paced(int on);
 /* sr_ctrl_sample's entry points (hle_route.c). At its top, sr_replay_pad_skip(live_skip)
  * says whether this sample is skipped: the live answer, written down under SR_RECORD; the
  * recorded one under SR_REPLAY. Once the sample is final, sr_replay_pad_sample records it, or
- * replaces it with the recorded one; keyboard_took is whether the on-screen keyboard took it. */
+ * replaces it with the recorded one and returns 1; keyboard_took is whether the on-screen
+ * keyboard took it. */
 int sr_replay_pad_skip(int live_skip);
 /* 1 when the pad is neither recorded nor replayed (SR_RECORD, SR_REPLAY, SR_SAVESTATE_DIR and
  * SR_LOADSTATE are unset): only then may late pad sampling refresh a latched sample (ace.h). */
 int sr_replay_pad_live(void);
-void sr_replay_pad_sample(uint32_t *buttons, uint8_t *lx, uint8_t *ly, int *keyboard_took);
+int sr_replay_pad_sample(uint32_t *buttons, uint8_t *lx, uint8_t *ly, int *keyboard_took);
 
 #define SR_REPLAY_OSK_UNITS 256 /* the HLE keyboard's field bound, terminator included */
 

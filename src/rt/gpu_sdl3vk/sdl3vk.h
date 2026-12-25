@@ -297,8 +297,8 @@ void sdl3vk_set_audio_active_cb(int (*cb)(void));
  * when the window system reports that it holds the thread (Windows' move/size loop, seen as
  * SDL's live-resize expose); it must only set state and stop the audio device. Any may be NULL. */
 void sdl3vk_set_pump_observer(void (*enter)(void), void (*held)(void), void (*leave)(void));
-/* Whether an enhancement build's 60 FPS logic has fallen behind, and its rate in updates/s
- * (sr_enhancement_logic_slowed in the runtime). With a query that answers yes the presenter
+/* Whether an enhancement build's 60 FPS logic has fallen behind, and its rate in updates
+ * per 60 VBLANKs (sr_enhancement_logic_slowed in the runtime). With a query that answers yes the presenter
  * shows a notice whether or not the HUD is on: in the HUD while it shows, else through the UI
  * pass (below), else in a box of its own at the top left. A HUD that is on but does not fit the
  * window counts as not showing. The box needs a window of at least 240x22 pixels. */
@@ -307,8 +307,8 @@ void sdl3vk_set_logic_slowed_cb(int (*cb)(unsigned *rate));
  * the window's thread, once per press, not while the on-screen keyboard has the keys. NULL (the
  * default) leaves F2 doing nothing. */
 void sdl3vk_set_savestate_key_cb(void (*cb)(void));
-/* That notice's words for a rate in updates/s ("60 FPS logic: 52/s - SLOWED"), as the HUD and
- * the UI pass show them; returns `out`. */
+/* That notice's words for a rate in updates per 60 VBLANKs ("60 FPS logic: 52/60 - SLOWED"), as the
+ * HUD and the UI pass show them; returns `out`. The presenter's own box fits 28 characters. */
 const char *sdl3vk_logic_notice_text(char *out, size_t cap, unsigned rate);
 
 /* Ace Mode's in-game UI pass (src/rt/gpu_sdl3vk/ace_ui.h). Called on every present, after the
@@ -332,7 +332,7 @@ typedef struct {
     uint32_t image_index;
     uint64_t swapchain_gen;
     int logic_slowed;             /* the HUD is off and the logic has fallen behind: show it */
-    unsigned logic_rate;          /* its rate in updates/s */
+    unsigned logic_rate;          /* its rate in updates per 60 VBLANKs */
     struct OskHitMap *keyboard_hits; /* optional output in swapchain pixels */
 } Sdl3VkUiPass;
 void sdl3vk_set_ui_pass(int (*pass)(const Sdl3VkUiPass *frame));
