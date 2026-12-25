@@ -43,7 +43,9 @@ import java.nio.file.Files;
 import java.nio.file.StandardOpenOption;
 import java.security.MessageDigest;
 import java.security.NoSuchAlgorithmException;
+import java.util.HashMap;
 import java.util.HashSet;
+import java.util.Map;
 import java.util.Set;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
@@ -536,6 +538,20 @@ public class LauncherActivity extends SDLActivity {
     }
 
     /**
+     * Whether Android's result is the person's answer, so that ASKED may keep it (#5903). An
+     * interrupted request delivers nothing. A question closed without a choice reports the
+     * permission as refused, but leaves its state as it was (developer.android.com, "Notification
+     * runtime permission"): shouldShowRequestPermissionRationale is false before and after. The
+     * first real no turns it true, and the second turns it from true to false. A permission
+     * Android blocks without a question also stays false, and so is not kept: each time a feature
+     * needs it the sentence shows once, never by itself again.
+     */
+    static boolean answered(boolean delivered, boolean granted, boolean rationaleBefore,
+                            boolean rationaleAfter) {
+        return delivered && (granted || rationaleBefore || rationaleAfter);
+    }
+
+    /**
      * Whether a build state is a build starting: not running before, running now. A build's
      * later steps (every percent) are not, so a build asks at most once.
      */
@@ -547,6 +563,9 @@ public class LauncherActivity extends SDLActivity {
     private static final Set<String> sNotNow = new HashSet<>();
     /** Permissions whose sentence this launcher has on screen. UI thread. */
     private final Set<String> mShowing = new HashSet<>();
+    /** Permissions Android is asking about for this launcher, each with the rationale answer from
+     *  before the question. UI thread. */
+    private final Map<String, Boolean> mAsking = new HashMap<>();
     /** The last build state this launcher was given. UI thread. */
     private boolean mBuildRunning;
 
@@ -564,7 +583,8 @@ public class LauncherActivity extends SDLActivity {
         SharedPreferences asked = getSharedPreferences(ASKED, MODE_PRIVATE);
         if (!showsSentence(asked.getBoolean(permission, false),
                            shouldShowRequestPermissionRationale(permission),
-                           mShowing.contains(permission), sNotNow.contains(permission))) {
+                           mShowing.contains(permission) || mAsking.containsKey(permission),
+                           sNotNow.contains(permission))) {
             return;
         }
         boolean notifications = NOTIFICATIONS.equals(permission);
@@ -572,7 +592,7 @@ public class LauncherActivity extends SDLActivity {
         new AlertDialog.Builder(this)
             .setMessage(notifications ? R.string.ask_notifications : R.string.ask_local_network)
             .setPositiveButton(R.string.ask_continue, (dialog, which) -> {
-                asked.edit().putBoolean(permission, true).apply();
+                mAsking.put(permission, shouldShowRequestPermissionRationale(permission));
                 requestPermissions(new String[] { permission },
                                    notifications ? ASK_NOTIFICATIONS : ASK_LOCAL_NETWORK);
             })
@@ -587,11 +607,20 @@ public class LauncherActivity extends SDLActivity {
         if (requestCode == ASK_NOTIFICATIONS || requestCode == ASK_LOCAL_NETWORK) {
             // The player reads the answer itself (localNetworkAllowed); a refused notification
             // leaves the build's service running without one.
-            boolean granted = grantResults.length > 0
-                && grantResults[0] == PackageManager.PERMISSION_GRANTED;
+            String permission = requestCode == ASK_NOTIFICATIONS ? NOTIFICATIONS : LOCAL_NETWORK;
+            // A launcher Android made again while the question was open knows no earlier answer. An
+            // earlier no is in ASKED already.
+            boolean before = Boolean.TRUE.equals(mAsking.remove(permission));
+            boolean delivered = grantResults.length > 0;
+            boolean granted = delivered && grantResults[0] == PackageManager.PERMISSION_GRANTED;
+            boolean answered = answered(delivered, granted, before,
+                                        shouldShowRequestPermissionRationale(permission));
+            if (answered) {
+                getSharedPreferences(ASKED, MODE_PRIVATE).edit().putBoolean(permission, true).apply();
+            }
             Log.i(NakagawaHost.TAG, "PERMISSION_ANSWERED "
                 + (requestCode == ASK_NOTIFICATIONS ? "notifications" : "local network")
-                + (granted ? " allowed" : " refused"));
+                + (granted ? " allowed" : answered ? " refused" : " closed"));
             return;
         }
         super.onRequestPermissionsResult(requestCode, permissions, grantResults);

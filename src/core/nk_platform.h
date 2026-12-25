@@ -997,6 +997,11 @@ typedef enum {
 } NkHostKind;
 
 NkHostKind nk_platform_host_kind(void);
+#if defined(NK_PLAYER_STATE_TEST_SEAMS) || defined(NK_PLAYER_UI_REGRESSION_TEST)
+/* Test builds only: nk_platform_host_kind answers `host` from now on, so that a test on a PC
+   runs the player's own callers as on an Android device (#4922). Nothing else changes host. */
+void nk_platform_test_set_host_kind(NkHostKind host);
+#endif
 
 /* Whether nobody can write to this folder because its file system is read-only, rather than
    for want of permission: true for /usr on a Linux system that is updated as one image, where
