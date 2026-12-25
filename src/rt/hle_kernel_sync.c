@@ -11,6 +11,7 @@
  * mailboxes. Extracted from hle.c on 2026-10-31 (#307). */
 
 #include "hle_internal.h"
+#include "state_direct.h" /* direct save states: the objects and their waits (#2146) */
 
 /* Message-pipe waiter attributes are independent for send and receive waits. */
 #define PSP_MPP_ATTR_SEND_PRIORITY     0x0100u
@@ -1307,7 +1308,7 @@ static uint32_t h_DeleteSema(CpuState *s) {
     m->used = 0;
     if (waiters) {
         sched_wake_with_result(A0, 0x800201b5u);
-        sched_preempt();
+        return sched_preempt_answer(0u);
     }
     return 0;
 }
@@ -1500,6 +1501,81 @@ static uint32_t sema_wait_gone(uint32_t uid, const char *call) {
     return SCE_KERNEL_ERROR_WAIT_DELETE;
 }
 
+/* What sceKernelWaitSema[CB] keeps over a block beside its arguments, which are in the thread's
+ * registers. A direct save state holds it with the thread (sched_park_next_block). */
+typedef struct {
+    uint64_t end;   /* the deadline of a timed wait */
+    int blocked;    /* it has blocked once: `end` is set, and the time left is written back */
+} SemaWait;
+
+/* The wait of sceKernelWaitSema once its arguments are checked. `restored`: a direct save state put
+ * the thread back inside the block, which has just ended. */
+static uint32_t sema_wait(CpuState *s, SemaWait w, int restored) {
+    const uint32_t uid = A0, toptr = A2;
+    const int need = (int)A1;
+    Sync *m = sync_find(uid, SYNC_KIND_SEMA);
+    /* The deadline is fixed by the first block; a wake that finds the count taken
+     * by another thread re-waits only for what is left, and a released waiter that
+     * resumes after the deadline times out instead of starting a fresh full wait. */
+    while (restored || m->count < need) {
+        int timed_out = 0;
+        if (restored) {
+            uint64_t words[SR_PARK_WORDS];
+            timed_out = sched_finish_parked_block(toptr != 0u, words);
+            w = (SemaWait){words[0], (int)words[1]};
+            restored = 0;
+        } else {
+            uint32_t usec = 0u;
+            /* Measured (PSP-B3-01): ReferThreadStatus reports sema waits as
+             * waitType 3 with waitId = the semaphore UID. */
+            sched_set_current_wait_kind(3);
+            if (toptr) {
+                usec = MEM_R32(toptr);
+                sched_vtime_refresh();
+                if (!w.blocked) {
+                    w.end = sched_vtime_deadline_after((uint64_t)usec);
+                    w.blocked = 1;
+                } else {
+                    uint64_t now = sched_vtime_us();
+                    usec = now >= w.end ? 0u : (uint32_t)(w.end - now);
+                    if (usec == 0u) {
+                        MEM_W32(toptr, 0u);
+                        return SCE_KERNEL_ERROR_WAIT_TIMEOUT;
+                    }
+                }
+            }
+            sema_waiter_begin(uid, need);
+            sched_park_next_block(SR_PARK_SEMA, w.end, (uint64_t)w.blocked);
+            if (toptr) timed_out = sched_block_on_timeout(uid, usec);
+            else sched_block_on(uid);
+        }
+        sema_waiter_end();
+        if (timed_out) {
+            /* Measured (PSP-B2-01): an expired timed wait writes the
+             * remaining time (0 at the deadline) to *timeout and answers
+             * WAIT_TIMEOUT. */
+            MEM_W32(toptr, 0u);
+            return SCE_KERNEL_ERROR_WAIT_TIMEOUT;
+        }
+        /* Measured (PSP-B2-01): a cancelled/deleted/released wait answers
+         * its wake result instead of resuming into a satisfied count. A
+         * SignalSema that released this waiter already took its count
+         * (sema_hand_over) and answers 0 the same way. */
+        {
+            uint32_t woken = 0;
+            if (sched_take_wake_result(&woken)) {
+                if (woken == 0u) sema_write_timeout_left(toptr, w.blocked, w.end);
+                return woken;
+            }
+        }
+        /* Gone without a wake result: sema_wait_gone above (PPSSPP-derived). */
+        m = sync_find(uid, SYNC_KIND_SEMA); if (!m) return sema_wait_gone(uid, "sceKernelWaitSema");
+    }
+    m->count -= need;
+    sema_write_timeout_left(toptr, w.blocked, w.end);
+    return 0;
+}
+
 static uint32_t h_WaitSema(CpuState *s) {
     /* a0=semaid, a1=signal, a2=timeout ptr (0=infinite, else *a2 = microseconds). */
     uint32_t uid = A0; int need = (int)A1; uint32_t toptr = A2;
@@ -1511,63 +1587,75 @@ static uint32_t h_WaitSema(CpuState *s) {
     if (toptr && !sr_guest_span_writable(toptr, 4u)) return SCE_KERNEL_ERROR_ILLEGAL_ADDR;
     if (hle_log_on())
         fprintf(stderr, "HLE: WaitSema uid=0x%x count=%d need=%d (from 0x%x)\n", uid, m->count, need, sched_current_uid());
-    /* The deadline is fixed by the first block; a wake that finds the count taken
-     * by another thread re-waits only for what is left, and a released waiter that
-     * resumes after the deadline times out instead of starting a fresh full wait. */
-    uint64_t wait_end = 0;
-    int wait_end_set = 0;
-    while (m->count < need) {
-        /* Measured (PSP-B3-01): ReferThreadStatus reports sema waits as
-         * waitType 3 with waitId = the semaphore UID. */
-        sched_set_current_wait_kind(3);
-        if (toptr) {
-            uint32_t usec = MEM_R32(toptr);
-            if (!wait_end_set) {
+    return sema_wait(s, (SemaWait){0u, 0}, 0);
+}
+
+/* The wait of sceKernelWaitSemaCB, as sema_wait. */
+static uint32_t sema_wait_cb(CpuState *s, SemaWait w, int restored) {
+    const uint32_t uid = A0, toptr = A2;
+    const int need = (int)A1;
+    Sync *m = sync_find(uid, SYNC_KIND_SEMA);
+    while (restored || m->count < need) {
+        int timed_out = 0;
+        if (restored) {
+            uint64_t words[SR_PARK_WORDS];
+            timed_out = sched_finish_parked_block(toptr != 0u, words);
+            w = (SemaWait){words[0], (int)words[1]};
+            restored = 0;
+        } else {
+            uint32_t remaining = 0u;
+            if (sr_thread_has_pending_callbacks(sched_current_uid())) {
+                sr_thread_dispatch_callbacks();
+                m = sync_find(uid, SYNC_KIND_SEMA); if (!m) return sema_wait_gone(uid, "sceKernelWaitSemaCB");
                 sched_vtime_refresh();
-                wait_end = sched_vtime_deadline_after((uint64_t)usec);
-                wait_end_set = 1;
-            } else {
+                continue;
+            }
+            if (toptr) {
                 sched_vtime_refresh();
-                uint64_t now = sched_vtime_us();
-                usec = now >= wait_end ? 0u : (uint32_t)(wait_end - now);
-                if (usec == 0u) {
+                if (sched_vtime_us() >= w.end) {
+                    /* Measured (PSP-B2-01): the expired wait reports its
+                     * remaining timeout (0), it does not leave the caller's word. */
                     MEM_W32(toptr, 0u);
                     return SCE_KERNEL_ERROR_WAIT_TIMEOUT;
                 }
+                remaining = (uint32_t)(w.end - sched_vtime_us());
+                MEM_W32(toptr, remaining);
+                w.blocked = 1;
             }
+            sched_set_current_cb_wait(1);
+            /* Measured (PSP-B3-01): sema CB waits report waitType 3. */
+            sched_set_current_wait_kind(3);
             sema_waiter_begin(uid, need);
-            const int timed_out = sched_block_on_timeout(uid, usec);
-            sema_waiter_end();
-            if (timed_out) {
-                /* Measured (PSP-B2-01): an expired timed wait writes the
-                 * remaining time (0 at the deadline) to *timeout and answers
-                 * WAIT_TIMEOUT. */
-                MEM_W32(toptr, 0u);
-                return SCE_KERNEL_ERROR_WAIT_TIMEOUT;
-            }
-        } else {
-            sema_waiter_begin(uid, need);
-            sched_block_on(uid);
-            sema_waiter_end();
+            sched_park_next_block(SR_PARK_SEMA, w.end, (uint64_t)w.blocked);
+            if (toptr) timed_out = sched_block_on_timeout(uid, remaining);
+            else sched_block_on(uid);
+        }
+        sema_waiter_end();
+        sched_set_current_cb_wait(0);
+        if (timed_out) {
+            /* Measured (PSP-B2-01): same remaining-0 contract after
+             * a real timed block. */
+            MEM_W32(toptr, 0u);
+            return SCE_KERNEL_ERROR_WAIT_TIMEOUT;
         }
         /* Measured (PSP-B2-01): a cancelled/deleted/released wait answers
-         * its wake result instead of resuming into a satisfied count. A
-         * SignalSema that released this waiter already took its count
-         * (sema_hand_over) and answers 0 the same way. */
+         * its wake result instead of resuming into a satisfied count; a
+         * SignalSema hand-over (sema_hand_over) answers 0 the same way. */
         {
             uint32_t woken = 0;
             if (sched_take_wake_result(&woken)) {
-                if (woken == 0u) sema_write_timeout_left(toptr, wait_end_set, wait_end);
+                if (woken == 0u) sema_write_timeout_left(toptr, w.blocked, w.end);
                 return woken;
             }
         }
-        /* Gone without a wake result: sema_wait_gone above (PPSSPP-derived). */
-        m = sync_find(uid, SYNC_KIND_SEMA); if (!m) return sema_wait_gone(uid, "sceKernelWaitSema");
+        m = sync_find(uid, SYNC_KIND_SEMA); if (!m) return sema_wait_gone(uid, "sceKernelWaitSemaCB");
+        sched_vtime_refresh();
     }
     m->count -= need;
-    sema_write_timeout_left(toptr, wait_end_set, wait_end);
+    sema_write_timeout_left(toptr, w.blocked, w.end);
     return 0;
 }
+
 static uint32_t h_WaitSemaCB(CpuState *s) {
     uint32_t uid = A0; int need = (int)A1; uint32_t toptr = A2;
     Sync *m = NULL;
@@ -1578,68 +1666,14 @@ static uint32_t h_WaitSemaCB(CpuState *s) {
     if (toptr && !sr_guest_span_writable(toptr, 4u)) return SCE_KERNEL_ERROR_ILLEGAL_ADDR;
     if (hle_log_on())
         fprintf(stderr, "HLE: WaitSemaCB uid=0x%x count=%d need=%d (from 0x%x)\n", uid, m->count, need, sched_current_uid());
-
     sched_vtime_refresh();
-    uint64_t start = sched_vtime_us();
-    uint64_t end = start + (toptr ? MEM_R32(toptr) : 0);
-    int blocked = 0;
-
-    while (m->count < need) {
-        if (sr_thread_has_pending_callbacks(sched_current_uid())) {
-            sr_thread_dispatch_callbacks();
-            m = sync_find(uid, SYNC_KIND_SEMA); if (!m) return sema_wait_gone(uid, "sceKernelWaitSemaCB");
-            sched_vtime_refresh();
-            continue;
-        }
-        if (toptr) {
-            sched_vtime_refresh();
-            if (sched_vtime_us() >= end) {
-                /* Measured (PSP-B2-01): the expired wait reports its
-                 * remaining timeout (0), it does not leave the caller's word. */
-                MEM_W32(toptr, 0u);
-                return SCE_KERNEL_ERROR_WAIT_TIMEOUT;
-            }
-            uint32_t remaining = (uint32_t)(end - sched_vtime_us());
-            MEM_W32(toptr, remaining);
-            sched_set_current_cb_wait(1);
-            /* Measured (PSP-B3-01): sema CB waits report waitType 3. */
-            sched_set_current_wait_kind(3);
-            sema_waiter_begin(uid, need);
-            blocked = 1;
-            int timed_out = sched_block_on_timeout(uid, remaining);
-            sema_waiter_end();
-            sched_set_current_cb_wait(0);
-            if (timed_out) {
-                /* Measured (PSP-B2-01): same remaining-0 contract after
-                 * a real timed block. */
-                MEM_W32(toptr, 0u);
-                return SCE_KERNEL_ERROR_WAIT_TIMEOUT;
-            }
-        } else {
-            sched_set_current_cb_wait(1);
-            sched_set_current_wait_kind(3);
-            sema_waiter_begin(uid, need);
-            sched_block_on(uid);
-            sema_waiter_end();
-            sched_set_current_cb_wait(0);
-        }
-        /* Measured (PSP-B2-01): a cancelled/deleted/released wait answers
-         * its wake result instead of resuming into a satisfied count; a
-         * SignalSema hand-over (sema_hand_over) answers 0 the same way. */
-        {
-            uint32_t woken = 0;
-            if (sched_take_wake_result(&woken)) {
-                if (woken == 0u) sema_write_timeout_left(toptr, blocked, end);
-                return woken;
-            }
-        }
-        m = sync_find(uid, SYNC_KIND_SEMA); if (!m) return sema_wait_gone(uid, "sceKernelWaitSemaCB");
-        sched_vtime_refresh();
-    }
-    m->count -= need;
-    sema_write_timeout_left(toptr, blocked, end);
-    return 0;
+    return sema_wait_cb(s, (SemaWait){sched_vtime_us() + (toptr ? MEM_R32(toptr) : 0u), 0}, 0);
 }
+
+uint32_t hle_sema_wait_restored(CpuState *s, int is_cb) {
+    return is_cb ? sema_wait_cb(s, (SemaWait){0u, 0}, 1) : sema_wait(s, (SemaWait){0u, 0}, 1);
+}
+
 static uint32_t h_SignalSema(CpuState *s) {
     /* Measured (PSP-B1-01): unknown or deleted semaphore id is
      * UNKNOWN_SEMID, replacing the generic 0x80020000 seam. */
@@ -1651,8 +1685,7 @@ static uint32_t h_SignalSema(CpuState *s) {
     if (new_count > m->maxc) return 0x800201aeu;
     m->count = (int32_t)(uint32_t)new_count;
     (void)sema_hand_over(m);
-    sched_preempt();    /* a woken higher-priority waiter runs immediately */
-    return 0;
+    return sched_preempt_answer(0u);    /* a woken higher-priority waiter runs immediately */
 }
 /* Unchanged behavior: the two literals below are now the same named constants the
  * blocking forms use, so the family cannot drift to two different spellings of
@@ -2236,6 +2269,35 @@ static uint32_t h_UnlockLwMutex(CpuState *s) {
     return 0;
 }
 
+/* Direct save states (state_direct.h). What was said once on stderr is the host's. */
+void hle_sync_state_walk(SrStateIo *io) {
+    uint64_t slots = hle_sync_slot_count();
+    SR_STATE_FIELD(io, slots);
+    if (io->failed) return;
+    if (io->loading) {
+        if (slots > (io->in_len - io->in_pos) / sizeof(Sync)) {
+            sr_state_fail(io, "%llu kernel objects do not fit the segment", (unsigned long long)slots);
+            return;
+        }
+        hle_sync_reset();
+        while (hle_sync_slot_count() < slots && hle_sync_grow() != NULL) { }
+        if (hle_sync_slot_count() != slots) {
+            sr_state_fail(io, "a table of %llu kernel objects cannot be made", (unsigned long long)slots);
+            return;
+        }
+    }
+    for (size_t i = 0; i < slots; i++) {
+        Sync *slot = hle_sync_slot(i);
+        SR_STATE_FIELD(io, *slot);
+        if (!io->failed && slot->used &&
+            (slot->kind < SYNC_KIND_SEMA || slot->kind > SYNC_KIND_LWMUTEX ||
+             memchr(slot->name, 0, sizeof slot->name) == NULL))
+            sr_state_fail(io, "a kernel object's kind or name is not one");
+    }
+    SR_STATE_FIELD(io, s_sema_waiters);
+    SR_STATE_FIELD(io, s_sema_wait_order);
+}
+
 static uint32_t h_CancelSema(CpuState *s) {
     /* a0=semaid, a1=newCount, a2=numWaitThreads out.
      * Measured (PSP-B2-01): newCount -1 resets the count to the initial
@@ -2272,7 +2334,7 @@ static uint32_t h_CancelSema(CpuState *s) {
      * misattributed to the next waiter). */
     if (waiters) {
         sched_wake_with_result(A0, SCE_KERNEL_ERROR_WAIT_CANCEL);
-        sched_preempt();
+        return sched_preempt_answer(0u);
     }
     return 0;
 }

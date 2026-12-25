@@ -276,6 +276,9 @@ typedef struct {
     int      service_kicked;      /* kicked while not waiting: the next wait returns at once */
     int      park_wait;           /* SrParkWait: the block this thread is in whose continuation is
                                    * data (sched_finish_parked_wait), else SR_PARK_NONE */
+    int      park_next;           /* SrParkWait: what the next block is (sched_park_next_block) */
+    uint64_t park_words[SR_PARK_WORDS]; /* the handler's locals, or sched_preempt_answer's answer */
+    uint64_t park_deadline;       /* the deadline of a timed block */
     /* A thread a direct state restored (state_direct.h): where its host frames start again. */
     SrResumeFrame *resume_frames; /* owned; freed with the coroutine */
     uint32_t resume_count;
@@ -3765,6 +3768,7 @@ uint32_t sched_start_thread(uint32_t uid, uint32_t arglen, uint32_t argp) {
         sched_destroy_thread_coro(t);
         t->started = 0;
         t->wakeups = 0; t->sleeping = 0; t->wait_obj = 0; t->wake = 0; t->guest_delay = 0;
+        t->park_wait = t->park_next = SR_PARK_NONE;
         /* The re-seeded pc is the entry, where the thread really resumes: the "switched out
          * inside a call" mark from its last run must not hide it from unload safety (#286). */
         t->pc_stale = 0;
@@ -4920,17 +4924,62 @@ SrResumeStatus sched_resume_switched_out(uint32_t uid, const SrAotReturnBoundary
 void (*sr_sched_state_point)(void);
 int (*sr_sched_state_restore)(void);
 
+static uint32_t sched_thread_sleep_result(void);
+static uint32_t sched_thread_sleep_cb_loop(TCB *t);
+static int sched_block_timed_out(TCB *t);
+
 uint32_t sched_finish_parked_wait(void) {
     if (s_cur < 0) return 0u;
     TCB *t = &s_tcb[s_cur];
     const int wait = t->park_wait;
     t->park_wait = SR_PARK_NONE;
+    if (wait == SR_PARK_ANSWER) return (uint32_t)t->park_words[0];
+    if (wait == SR_PARK_SLEEP) return sched_thread_sleep_result();
+    if (wait == SR_PARK_SLEEP_CB) {
+        t->is_cb_wait = 0;
+        return sched_thread_sleep_cb_loop(t);
+    }
     if (wait == SR_PARK_DELAY) {
         uint32_t released = 0u;
         t->guest_delay = 0;
         return sched_take_wake_result(&released) ? released : 0u;
     }
     return 0u;   /* a display wait answers 0 however it ended */
+}
+
+void sched_park_next_block(SrParkWait kind, uint64_t word0, uint64_t word1) {
+    if (s_cur < 0) return;
+    TCB *t = &s_tcb[s_cur];
+    t->park_next = kind;
+    t->park_words[0] = word0;
+    t->park_words[1] = word1;
+}
+
+int sched_finish_parked_block(int timed, uint64_t words[SR_PARK_WORDS]) {
+    TCB *t = &s_tcb[s_cur];
+    t->park_wait = SR_PARK_NONE;
+    for (uint32_t i = 0; i < SR_PARK_WORDS; i++) words[i] = t->park_words[i];
+    return timed ? sched_block_timed_out(t) : 0;
+}
+
+int sched_finish_parked_delay(uint64_t *word0, uint32_t *released) {
+    TCB *t = &s_tcb[s_cur];
+    t->park_wait = SR_PARK_NONE;
+    t->guest_delay = 0;
+    *word0 = t->park_words[0];
+    return sched_take_wake_result(released);
+}
+
+SrParkWait sched_parked_wait(void) { return s_cur >= 0 ? (SrParkWait)s_tcb[s_cur].park_wait : SR_PARK_NONE; }
+
+uint32_t sched_preempt_answer(uint32_t answer) {
+    if (s_cur < 0) return answer;   /* sched_preempt does nothing either */
+    TCB *t = &s_tcb[s_cur];
+    t->park_wait = SR_PARK_ANSWER;
+    t->park_words[0] = answer;
+    sched_preempt();
+    t->park_wait = SR_PARK_NONE;
+    return answer;
 }
 
 int sched_state_quiet(char *why, size_t cap) {
@@ -5010,6 +5059,9 @@ static void sched_state_walk_thread(SrStateIo *io, TCB *t) {
     SR_STATE_FIELD(io, t->last_import_ret);
     SR_STATE_FIELD(io, t->last_import_repeats);
     SR_STATE_FIELD(io, t->park_wait);
+    SR_STATE_FIELD(io, t->park_next);
+    SR_STATE_FIELD(io, t->park_words);
+    SR_STATE_FIELD(io, t->park_deadline);
 }
 
 void sched_state_walk(SrStateIo *io) {
@@ -5269,7 +5321,9 @@ int sched_delay_thread_current(uint64_t usec, uint32_t *result_out) {
     if (s_cur < 0) return 0;
     s_tcb[s_cur].wake_result_valid = 0;   /* only a release of this delay is answered */
     s_tcb[s_cur].guest_delay = 1;
-    s_tcb[s_cur].park_wait = SR_PARK_DELAY;   /* the rest is sched_finish_parked_wait's too */
+    /* The rest is sched_finish_parked_wait's too, or the handler's own (sched_park_next_block). */
+    s_tcb[s_cur].park_wait = s_tcb[s_cur].park_next ? s_tcb[s_cur].park_next : SR_PARK_DELAY;
+    s_tcb[s_cur].park_next = SR_PARK_NONE;
     sched_delay_current(usec);
     if (s_cur < 0) return 0;
     s_tcb[s_cur].park_wait = SR_PARK_NONE;
@@ -5311,9 +5365,24 @@ void sched_block_on(uint32_t obj) {
     t->wake = SCHED_WAIT_FOREVER;     /* infinite: only sched_wake releases it */
     /* A display wait has nothing left to do after this block but to answer 0, so a direct save
      * state can finish it from data (sched_finish_parked_wait). */
-    if (obj == VBLANK_WAIT_OBJ) t->park_wait = SR_PARK_VBLANK;
+    t->park_wait = obj == VBLANK_WAIT_OBJ ? SR_PARK_VBLANK : t->park_next;
+    t->park_next = SR_PARK_NONE;
     switch_to_scheduler();
     t->park_wait = SR_PARK_NONE;
+}
+
+/* What a timed block answers once the thread is back. */
+static int sched_block_timed_out(TCB *t) {
+    vtime_refresh();
+    /* The outcome was recorded when the wait was released: a deadline promotion is a
+     * timeout, a signal/cancel/delete/release is not, however late this thread resumes
+     * (it may sit READY behind a stronger thread, or suspended).  A release the scheduler
+     * did not classify (a callback wake) keeps the clock test. */
+    int cause = t->wake_cause;
+    t->wake_cause = SCHED_WAKE_NONE;
+    if (cause == SCHED_WAKE_TIMEOUT) return 1;
+    if (cause == SCHED_WAKE_SIGNAL) return 0;
+    return s_vtime_us >= t->park_deadline;
 }
 
 /* Block on obj, but also wake after usec of virtual time (a timed sema/event wait). Returns 1
@@ -5332,19 +5401,13 @@ int sched_block_on_timeout(uint32_t obj, uint32_t usec) {
     t->wait_kind = t->pending_wait_kind;
     t->pending_wait_kind = 0;
     t->wake_result_valid = 0;
-    t->wake = deadline;
+    t->wake = t->park_deadline = deadline;
     t->wake_cause = SCHED_WAKE_NONE;
+    t->park_wait = t->park_next;
+    t->park_next = SR_PARK_NONE;
     switch_to_scheduler();
-    vtime_refresh();
-    /* The outcome was recorded when the wait was released: a deadline promotion is a
-     * timeout, a signal/cancel/delete/release is not, however late this thread resumes
-     * (it may sit READY behind a stronger thread, or suspended).  A release the scheduler
-     * did not classify (a callback wake) keeps the clock test. */
-    int cause = t->wake_cause;
-    t->wake_cause = SCHED_WAKE_NONE;
-    if (cause == SCHED_WAKE_TIMEOUT) return 1;
-    if (cause == SCHED_WAKE_SIGNAL) return 0;
-    return s_vtime_us >= deadline;
+    t->park_wait = SR_PARK_NONE;
+    return sched_block_timed_out(t);
 }
 
 static WaitInvocation *sched_wait_find(SrWaitHandle handle) {
@@ -5900,7 +5963,9 @@ uint32_t sched_thread_sleep(void) {
     t->wait_obj = t->uid;       /* sleep marker: woken by sched_thread_wakeup(uid) or a release */
     t->wake = SCHED_WAIT_FOREVER;
     t->wake_result_valid = 0;
+    t->park_wait = SR_PARK_SLEEP;   /* the rest is sched_finish_parked_wait's too */
     switch_to_scheduler();
+    t->park_wait = SR_PARK_NONE;
     return sched_thread_sleep_result();
 }
 
@@ -5916,6 +5981,10 @@ uint32_t sched_thread_sleep_cb(void) {
     }
     t->sleeping = 1;
     t->wake_result_valid = 0;
+    return sched_thread_sleep_cb_loop(t);
+}
+
+static uint32_t sched_thread_sleep_cb_loop(TCB *t) {
     while (t->sleeping) {
         /* A wakeup delivered while this thread was dispatching callbacks (below)
          * cannot take the sched_thread_wakeup fast path -- state is not yet
@@ -5938,7 +6007,9 @@ uint32_t sched_thread_sleep_cb(void) {
         t->wait_obj = t->uid;
         t->wake = SCHED_WAIT_FOREVER;
         t->is_cb_wait = 1;
+        t->park_wait = SR_PARK_SLEEP_CB;
         switch_to_scheduler();
+        t->park_wait = SR_PARK_NONE;
         t->is_cb_wait = 0;
     }
     return sched_thread_sleep_result();
@@ -6319,11 +6390,14 @@ uint32_t sched_set_priority(uint32_t uid, int priority) {
     if (s_cur >= 0 && t == &s_tcb[s_cur]) {
         sched_promote_expired_waits();
         sched_rotation_mark(s_cur);
+        t->park_wait = SR_PARK_ANSWER;   /* as sched_preempt_answer: 0 is all that is left */
+        t->park_words[0] = 0u;
         sched_yield_current_behind_peers();
+        t->park_wait = SR_PARK_NONE;
         sched_preempt_timer_arm();   /* which waiters are stronger than it has changed */
     } else {
         t->rot_head = 0;
-        sched_preempt();
+        (void)sched_preempt_answer(0u);
         sched_preempt_timer_arm();   /* a waiter may now be stronger than the running thread */
     }
     return 0;

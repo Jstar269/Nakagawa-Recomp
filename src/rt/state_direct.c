@@ -50,6 +50,35 @@ static const uint32_t k_held_imports[] = {
     0x1f4011e6u, /* sceCtrlSetSamplingMode */
     0x3a622550u, /* sceCtrlPeekBufferPositive */
     0x1f803938u, /* sceCtrlReadBufferPositive */
+    0x809ce29bu, /* sceKernelExitDeleteThread */
+    0x9fa03cd3u, /* sceKernelDeleteThread */
+    0x616403bau, /* sceKernelTerminateThread */
+    0x383f7bccu, /* sceKernelTerminateDeleteThread */
+    0x9ace131eu, /* sceKernelSleepThread */
+    0x82826f70u, /* sceKernelSleepThreadCB */
+    0xd59ead2fu, /* sceKernelWakeupThread */
+    0xfccfad26u, /* sceKernelCancelWakeupThread */
+    0x68da9e36u, /* sceKernelDelayThreadCB */
+    0xbd123d9eu, /* sceKernelDelaySysClockThread */
+    0x1181e963u, /* sceKernelDelaySysClockThreadCB */
+    0x9944f31fu, /* sceKernelSuspendThread */
+    0x75156e8fu, /* sceKernelResumeThread */
+    0x2c34e053u, /* sceKernelReleaseWaitThread */
+    0x71bc9871u, /* sceKernelChangeThreadPriority */
+    0xea748e31u, /* sceKernelChangeCurrentThreadAttr */
+    0x3b183e26u, /* sceKernelGetThreadExitStatus */
+    0x17c1684eu, /* sceKernelReferThreadStatus */
+    0xffc36a14u, /* sceKernelReferThreadRunStatus */
+    0xd13bde95u, /* sceKernelCheckThreadStack */
+    0x52089ca1u, /* sceKernelGetThreadStackFreeSize */
+    0xd6da4ba1u, /* sceKernelCreateSema */
+    0x28b6489cu, /* sceKernelDeleteSema */
+    0x3f53e640u, /* sceKernelSignalSema */
+    0x4e3a1105u, /* sceKernelWaitSema */
+    0x6d212bacu, /* sceKernelWaitSemaCB */
+    0x58b1f937u, /* sceKernelPollSema */
+    0x8ffdf9a2u, /* sceKernelCancelSema */
+    0xbc6febc5u, /* sceKernelReferSemaStatus */
 };
 
 static uint32_t s_other_nid;      /* the first import called outside the list */
@@ -65,24 +94,51 @@ static void note_import(uint32_t nid) {
     s_other_vcount = sr_display_vcount();
 }
 
-/* An import a thread can wait in with nothing on its host stack that is not data: its handler
- * returns what sched_finish_parked_wait answers for that wait, and does nothing else after it
- * (hle_display.c h_DisplayWaitVblankStart and h_DisplayWaitVblank, hle_kernel_thread.c
- * h_DelayThread). */
+/* The blocks an import can be continued from, each with what is left of it as data: the scheduler's
+ * own answer (sched_finish_parked_wait), or the handler's code from after its block on
+ * (hle_*_restored). sched_preempt_answer is not here: any held import may end in it, and its answer
+ * is with the thread. */
+static const struct {
+    uint32_t nid;
+    SrParkWait wait;
+} k_import_waits[] = {
+    {0x984c27e7u, SR_PARK_VBLANK},   /* sceDisplayWaitVblankStart */
+    {0x36cdfadeu, SR_PARK_VBLANK},   /* sceDisplayWaitVblank */
+    {0xceadeb47u, SR_PARK_DELAY},    /* sceKernelDelayThread */
+    {0xbd123d9eu, SR_PARK_DELAY},    /* sceKernelDelaySysClockThread */
+    {0x68da9e36u, SR_PARK_DELAY_CB}, /* sceKernelDelayThreadCB */
+    {0x1181e963u, SR_PARK_DELAY_CB}, /* sceKernelDelaySysClockThreadCB */
+    {0x9ace131eu, SR_PARK_SLEEP},    /* sceKernelSleepThread */
+    {0x82826f70u, SR_PARK_SLEEP_CB}, /* sceKernelSleepThreadCB */
+    {0x4e3a1105u, SR_PARK_SEMA},     /* sceKernelWaitSema */
+    {0x6d212bacu, SR_PARK_SEMA},     /* sceKernelWaitSemaCB */
+};
+
 static int import_continues(uint32_t nid, SrParkWait wait) {
-    switch (nid) {
-    case 0x984c27e7u: /* sceDisplayWaitVblankStart */
-    case 0x36cdfadeu: /* sceDisplayWaitVblank */
-        return wait == SR_PARK_VBLANK;
-    case 0xceadeb47u: /* sceKernelDelayThread */
-        return wait == SR_PARK_DELAY;
-    default:
+    if (wait == SR_PARK_ANSWER) {
+        for (size_t i = 0; i < sizeof k_held_imports / sizeof k_held_imports[0]; i++)
+            if (k_held_imports[i] == nid) return 1;
         return 0;
     }
+    for (size_t i = 0; i < sizeof k_import_waits / sizeof k_import_waits[0]; i++)
+        if (k_import_waits[i].nid == nid) return k_import_waits[i].wait == wait;
+    return 0;
 }
 
 static void finish_import(CpuState *s, uint32_t nid) {
-    sr_hle_import_finish_restored(s, nid, sched_finish_parked_wait());
+    uint32_t result;
+    switch (sched_parked_wait()) {
+    case SR_PARK_SEMA:
+        result = hle_sema_wait_restored(s, nid == 0x6d212bacu);
+        break;
+    case SR_PARK_DELAY_CB:
+        result = hle_delay_cb_restored();
+        break;
+    default:
+        result = sched_finish_parked_wait();
+        break;
+    }
+    sr_hle_import_finish_restored(s, nid, result);
 }
 
 /* ---- a thread's host frames, as data --------------------------------------------------------- */
@@ -306,6 +362,7 @@ static NkStateStatus frames_load(void *ctx, const uint8_t *payload, size_t len, 
 static Walk s_settings_walk = {settings_walk};
 static Walk s_sched_walk = {sched_state_walk};
 static Walk s_kernel_walk = {hle_kernel_state_walk};
+static Walk s_sync_walk = {hle_sync_state_walk};
 static Walk s_ctrl_walk = {hle_ctrl_state_walk};
 static Walk s_display_walk = {hle_display_state_walk};
 static Walk s_ge_walk = {ge_state_walk};
@@ -318,6 +375,7 @@ static const NkStateExporter k_exporters[] = {
     {"CPU ", "registers", 1u, cpu_save, cpu_load, NULL},
     {NKSTATE_PAGES_TAG, "guest memory", NKSTATE_PAGES_VERSION, pages_save, pages_load, NULL},
     {"KERN", "kernel object ids", 1u, walk_save, walk_load, &s_kernel_walk},
+    {"SYNC", "semaphores", 1u, walk_save, walk_load, &s_sync_walk},
     {"CTRL", "pad", 1u, walk_save, walk_load, &s_ctrl_walk},
     {"DISP", "display", 1u, walk_save, walk_load, &s_display_walk},
     {"GE  ", "GE registers and depth", 1u, walk_save, walk_load, &s_ge_walk},
@@ -329,6 +387,7 @@ static const NkStateExporter k_exporters[] = {
 /* ---- saving ------------------------------------------------------------------------------------ */
 
 static int s_pending;              /* a state was asked for and not taken yet */
+static unsigned long s_skip;       /* SR_DIRECT_STATE_SKIP: the points still to pass over */
 static uint32_t s_asked_vcount;
 static int s_ran;                  /* the scheduler has made a pass: the guest was started */
 
@@ -378,6 +437,10 @@ static void save_at_point(void) {
     }
     if (status == NKSTATE_NOT_QUIET && sr_display_vcount() - s_asked_vcount < DIRECT_STATE_WAIT_VBLANKS)
         return;   /* the next pass may be the point */
+    if (status == NKSTATE_OK && s_skip) {
+        s_skip--;
+        return;
+    }
     if (status == NKSTATE_OK) {
         /* The depth surface the GE holds goes back to VRAM first, as before any CPU read. */
         if (g_sr_vram_read_pending)
@@ -474,6 +537,8 @@ void sr_direct_state_install(void) {
     sr_resume_import = finish_import;
     sr_sched_resume_thread = resume_thread;
     if (s_config.save_path) {
+        const char *skip = getenv("SR_DIRECT_STATE_SKIP");
+        s_skip = skip ? strtoul(skip, NULL, 10) : 0u;
         sr_import_note = note_import;
         sr_sched_state_point = state_point;
         (void)atexit(state_exit);

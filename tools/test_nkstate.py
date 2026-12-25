@@ -362,10 +362,16 @@ class DirectStateImportListTest(unittest.TestCase):
                                         re.MULTILINE)), len(held))
 
     def test_a_wait_that_continues_from_data_is_a_listed_import(self) -> None:
-        body = self.SOURCE.split("static int import_continues(", 1)[1].split("\n}\n", 1)[0]
-        cases = dict(re.findall(r"case (0x[0-9a-f]{8})u: /\* (\w+) \*/", body))
-        self.assertEqual(sorted(cases.values()),
-                         ["sceDisplayWaitVblank", "sceDisplayWaitVblankStart", "sceKernelDelayThread"])
+        table = self.SOURCE.split("k_import_waits[] = {", 1)[1].split("\n};", 1)[0]
+        rows = re.findall(r"^    \{(0x[0-9a-f]{8})u, (SR_PARK_\w+)\}, +/\* (\w+) \*/$", table, re.MULTILINE)
+        self.assertEqual(len(rows), table.count("{"))
+        self.assertEqual({name: wait for _, wait, name in rows}, {
+            "sceDisplayWaitVblank": "SR_PARK_VBLANK", "sceDisplayWaitVblankStart": "SR_PARK_VBLANK",
+            "sceKernelDelayThread": "SR_PARK_DELAY", "sceKernelDelaySysClockThread": "SR_PARK_DELAY",
+            "sceKernelDelayThreadCB": "SR_PARK_DELAY_CB", "sceKernelDelaySysClockThreadCB": "SR_PARK_DELAY_CB",
+            "sceKernelSleepThread": "SR_PARK_SLEEP", "sceKernelSleepThreadCB": "SR_PARK_SLEEP_CB",
+            "sceKernelWaitSema": "SR_PARK_SEMA", "sceKernelWaitSemaCB": "SR_PARK_SEMA"})
+        cases = {nid: name for nid, _, name in rows}
         self.assertEqual(cases, {nid: self.held().get(nid) for nid in cases})
 
     def test_the_guest_calls_one_import_a_state_does_not_hold(self) -> None:
@@ -373,7 +379,7 @@ class DirectStateImportListTest(unittest.TestCase):
         table = generator.split("DIRECT_IMPORTS = (", 1)[1].split("\n)\n", 1)[0]
         called = {nid.lower(): name for name, nid in re.findall(r'\("(\w+)", (0x[0-9A-F]{8})\)', table)}
         self.assertEqual(called, {nid: self.NAMES.get(nid) for nid in called})
-        self.assertEqual([name for nid, name in called.items() if nid not in self.held()], ["sceKernelCreateSema"])
+        self.assertEqual([name for nid, name in called.items() if nid not in self.held()], ["sceKernelCreateVpl"])
 
 
 class CheckpointTest(unittest.TestCase):

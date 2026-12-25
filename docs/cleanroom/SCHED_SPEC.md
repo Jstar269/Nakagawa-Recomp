@@ -600,4 +600,9 @@ rationale, per the reading rule in §0.
 | `sched_state_threads` | §3.2 | Lists the threads that exist, in table order, with the registers each has while switched out, whether it needs host frames, and the import it waits in. Project decision. |
 | `sched_state_park` | §3.2 | Where one started thread is switched out: parked by its yield's own switch (`sched_resume_switched_out`), or inside an import, with the import's NID and the kind of block. Project decision. |
 | `sched_state_attach` | §3.2 | Gives a loaded thread its checked resume frames and a host stack; it goes on from them the first time it is picked. Project decision. |
-| `sched_finish_parked_wait` | §3.2 | What a display wait or `sceKernelDelayThread`'s delay leaves to do once it has ended, for a thread whose handler frame a load did not rebuild: 0 for a display wait, the release result or 0 for a delay. Project decision. |
+| `sched_finish_parked_wait` | §3.2 | What a display wait, a delay, a sleep or `sched_preempt_answer` leaves to do once it has ended, for a thread whose handler frame a load did not rebuild: 0 for a display wait, the release result or 0 for a delay, the sleep's own result (a sleep that serves callbacks goes on in its loop), the kept answer. Project decision. |
+| `sched_park_next_block` | §3.2 | Names the current thread's next block for a direct save state (#2146) and keeps two words of the handler's locals with the thread. It changes no wait. Project decision. |
+| `sched_finish_parked_block` | §3.2 | For a restored thread whose handler goes on itself: gives those words back and says whether the timed block ran out, by the test `sched_block_on_timeout` applies. Project decision. |
+| `sched_finish_parked_delay` | §3.2 | The same for a delay that serves callbacks: its deadline, and the release result if `sceKernelReleaseWaitThread` ended it. Project decision. |
+| `sched_parked_wait` | §3.2 | Which of these waits the current thread is in, or none. Project decision. |
+| `sched_preempt_answer` | §3.2 | `sched_preempt` as a handler's last act: the answer stays with the thread while a stronger one runs, so a save state can hold a thread there. Project decision. |

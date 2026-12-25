@@ -945,16 +945,23 @@ Every frame but the innermost is a call point; the innermost is a parked point o
 The live `$ra` is not part of it, as at a `dispatch_call`.
 
 **A thread inside an import.** Most threads of a real program are switched out in a blocking import,
-under `sr_syscall` and a handler. Those frames are rebuilt only where nothing of them is left but an
-answer: the handler's last act is a wait whose result the scheduler already keeps for the thread
-(`TCB.park_wait`, `sched_finish_parked_wait`). Today that is `sceDisplayWaitVblankStart`,
-`sceDisplayWaitVblank` and `sceKernelDelayThread` (`import_continues` in `src/rt/state_direct.c`);
-every other import is refused by name. The innermost call record must have entered the import's own
+under `sr_syscall` and a handler. Those frames are not rebuilt; what is left of them is data, in one of
+three forms (`TCB.park_wait`, `SrParkWait` in `src/rt/state_direct.h`):
+
+- the scheduler has the answer: the handler's last act is a wait whose result it keeps for the thread
+  (the two display waits, `sceKernelDelayThread`, `sceKernelSleepThread`);
+- the handler has the answer: its last act is to let a stronger thread run (`sched_preempt_answer`);
+- the handler still has work: it wrote what its locals hold beside the thread's registers with
+  `sched_park_next_block`, and its code from after the block on is a function that a restored thread
+  enters too (`hle_sema_wait_restored`, `hle_delay_cb_restored`).
+
+`k_import_waits` in `src/rt/state_direct.c` lists the imports of the first and third form; the second is
+open to every held import. A thread in any other wait is refused by name. The innermost call record must have entered the import's own
 stub, which is checked by its first guest word, `jr $ra`: finishing the import then finishes the
 body. No generated code is entered or changed for this point. After the resumed call point, the
 runtime finishes the import as `sr_syscall` would have (`sr_hle_import_finish_restored`) and the
-call's own tail runs. A wait added to that list needs its handler read to the end: one that loops,
-writes guest memory or reads host state after its wait has a continuation that is not data yet.
+call's own tail runs. A wait added to that list needs its handler read to the end: every local it uses
+after the block has to be in the thread's registers, in guest memory or in the parked words.
 
 A frame list means something only to the generated code that wrote it: it names bodies and
 points in them, and another build has other bodies. `sr_resume_validate` checks structure, not
@@ -1098,7 +1105,8 @@ carries it), **refused** (a capture names it and writes nothing) or **host only*
 | Alarms, DMA channel, semantic waits (message pipes) | `s_alarms`, `src/rt/sched.c:2817`; `s_xfer_obj`, `:3854`; `s_wait_invocations`, `:424` | refused |
 | Nested host-to-guest calls | `s_frames`, `src/rt/nested_frames.c:52` | refused |
 | Object identifiers and the user partition | `s_uid`, `src/rt/hle.c:335`; `s_heap`, `:353`; `s_blocks`, `:424`; `s_free_blocks`, `:467` | held (`KERN`) |
-| Semaphores, event flags, mutexes, lightweight mutexes, mailboxes, message pipes | `s_sync_chunks`, `src/rt/hle.c:4247`; `s_mbx_table`, `:4181`; `s_mutexes`, `:4309`; `s_msg_pipes`, `:4146`; waiters, `src/rt/hle_kernel_sync.c:1329`, `:1799` | refused |
+| Semaphores, with their waiters | `s_sync_chunks`, `src/rt/hle.c`; `s_sema_waiters`, `src/rt/hle_kernel_sync.c` | held (`SYNC`) |
+| Event flags, mutexes, lightweight mutexes, mailboxes, message pipes | `s_sync_chunks`, `src/rt/hle.c:4247`; `s_mbx_table`, `:4181`; `s_mutexes`, `:4309`; `s_msg_pipes`, `:4146`; waiters, `src/rt/hle_kernel_sync.c:1329`, `:1799` | refused |
 | Memory pools and blocks, thread-local pools, the volatile lock | `s_fpl_table`, `src/rt/hle.c:2476`; `s_memory_blocks`, `src/rt/hle_kernel_memory.c:15`; `s_tlspls`, `:1172`; `s_volatile_locked`, `:1448` | refused |
 | Callbacks, VTimers, interrupt handlers | `s_callbacks`, `src/rt/hle.c:3179`; `s_vtimers`, `:3395`; `g_vbl`, `src/rt/hle_kernel_interrupt.c:109` | refused |
 | Loaded modules, their images and export links | `s_loaded_modules`, `src/rt/hle.c:2622`; `s_late_imports`, `:156` | refused |
@@ -1117,6 +1125,33 @@ carries it), **refused** (a capture names it and writes nothing) or **host only*
 | Settings that decide what a held import does: the clock slice, the GE time model, the software GE's bisecting switches | `s_det_slice_us`, `src/rt/sched.c`; `SR_GE_TIMING`, `src/rt/hle.c`; `SR_NO2DZ`, `SR_NOATEST`, `SR_NOBILINEAR`, `SR_NOCULL`, `SR_NOFOG`, `SR_NOLIGHT`, `src/rt/ge.c` | held (`SCHD`, `SETT`); a load under another value is refused by the setting's name |
 | Memory Stick contents and settings, and the pad after a load (`SR_NOINPUT`, `SR_PAD` and its cadence) | host | host input, not in a state |
 | Presenter, texture replacement, audio device queue, performance counters, logs | host | host only |
+
+**What a match of a real game needs.** The rows above, in the order such a game uses them. *Quiet* says when a state
+can be taken once the row is held: a request waits up to 60 VBLANKs for that moment.
+
+| Subsystem | Host state behind it | Direct state | Quiet |
+| --- | --- | --- | --- |
+| Thread calls: sleep, wake, suspend, delay, priority, exit | the thread's own record | held | always |
+| Semaphores | the object table and the waiters' order | held | always |
+| Thread end waits, with callbacks | `WaitInvocation` records, on the host heap | to do | always, but not inside a callback |
+| Callbacks | `s_callbacks`; a callback that runs is a nested host-to-guest call | to do | when none is running |
+| Message pipes | the ring of each pipe, its waiters and a reserved hand-over | to do | always |
+| Event flags, mutexes, lightweight mutexes, mailboxes | their tables and waiter lists | to do | always |
+| Memory blocks and pools | block records; the pools' maps and waiters | to do | always |
+| Open files, seeks, polls | descriptor kind, path, position; a host file, archive member or decrypting reader to open again | to do | when no disc read is on the host worker |
+| Asynchronous reads | the request: operation, order, result, callback | to do | the same |
+| UMD state | drive state, callback, change permission | to do | always |
+| Modules loaded while running | module records, export links, the code bound to an address | to do | when no module start or stop is running |
+| Sound channels | reservation, format, volume, frames still queued | to do | always; the host's own queue starts empty |
+| The guest's mixer (SAS) | voices, envelopes, sample history, noise seed | to do | between two mixer calls |
+| ATRAC | the stream window, and the decoder's history inside its library | to do | between two decodes |
+| Clock (RTC) | the epoch the guest clock counts from | to do | always |
+| Vulkan renderer | targets, depth and caches on the graphics card | to do | after a flush, once written back to VRAM |
+| Player movies (PSMF) | demuxer, video and sound decoders | refused | - |
+| Utility dialogs: save data, message, network | the dialog, a running save, the keyboard | refused while one is open | when none is open |
+| Ad hoc play | sockets, and the other players | refused | - |
+
+The last three stay refused by name in the first usable version.
 
 **How a refused row is noticed.** Host state behind the HLE changes only when the guest calls an import (or, for the
 pad, the display and the clock, at a VBLANK, and those are held). So a run with the switch on notes every import from

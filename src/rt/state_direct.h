@@ -111,6 +111,11 @@ typedef enum SrParkWait {
     SR_PARK_NONE = 0,
     SR_PARK_VBLANK,   /* sched_wait_vblank_start, sched_wait_vblank */
     SR_PARK_DELAY,    /* sched_delay_thread_current */
+    SR_PARK_DELAY_CB, /* the delays that serve callbacks: hle_delay_cb_restored */
+    SR_PARK_SLEEP,    /* sched_thread_sleep */
+    SR_PARK_SLEEP_CB, /* sched_thread_sleep_cb: its loop goes on */
+    SR_PARK_ANSWER,   /* sched_preempt_answer: a stronger thread runs, then this answer */
+    SR_PARK_SEMA,     /* sceKernelWaitSema[CB]: hle_sema_wait_restored */
 } SrParkWait;
 
 typedef struct SrStateThreadRef {
@@ -155,6 +160,20 @@ extern void (*sr_sched_resume_thread)(CpuState *s, uint32_t uid, const SrResumeF
 /* The current thread's data-only wait has ended: what sched_wait_* or sched_delay_* would return
  * to the import's handler, whose result it is. */
 uint32_t sched_finish_parked_wait(void);
+/* A handler whose own code goes on after its next block says so here, before it blocks, with the
+ * locals it needs again: the block is `kind`'s. They are kept with the thread until it blocks and
+ * comes back. The import's arguments are not among them: the thread's registers still hold them. */
+#define SR_PARK_WORDS 2u
+void sched_park_next_block(SrParkWait kind, uint64_t word0, uint64_t word1);
+/* The current thread, restored in such a block: its words, and the rest of the block. Returns what
+ * the block returns: 1 when a timed one (`timed`) ran out. */
+int sched_finish_parked_block(int timed, uint64_t words[SR_PARK_WORDS]);
+/* The same for a delay: 1 with `*released` when sceKernelReleaseWaitThread ended it. */
+int sched_finish_parked_delay(uint64_t *word0, uint32_t *released);
+/* What the current thread, restored, waits in. */
+SrParkWait sched_parked_wait(void);
+/* sched_preempt as a handler's last act: `answer` is all that is left of the import after it. */
+uint32_t sched_preempt_answer(uint32_t answer);
 
 /* ---- the other subsystems ------------------------------------------------------------------- */
 
@@ -168,6 +187,13 @@ const char *hle_import_name(uint32_t nid);
 extern void (*sr_import_note)(uint32_t nid);
 /* hle.c: finish an import whose handler's frame a load did not rebuild (sr_resume_import). */
 void sr_hle_import_finish_restored(CpuState *s, uint32_t nid, uint32_t result);
+
+/* hle_kernel_sync.c: the table semaphores, event flags and lightweight mutexes share, and the
+ * semaphores' waiters. The rest of sceKernelWaitSema[CB] for a thread restored inside it. */
+void hle_sync_state_walk(SrStateIo *io);
+uint32_t hle_sema_wait_restored(CpuState *s, int is_cb);
+/* hle_kernel_thread.c: the rest of sceKernelDelayThreadCB and sceKernelDelaySysClockThreadCB. */
+uint32_t hle_delay_cb_restored(void);
 
 /* hle_input.c and hle_route.c: the pad's sample ring and the scripted-input player. */
 int hle_ctrl_state_quiet(char *why, size_t cap);

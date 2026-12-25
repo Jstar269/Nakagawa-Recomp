@@ -1941,8 +1941,9 @@ What stage 1 does not do, by design or not yet:
 
 `SR_DIRECT_STATE=1` makes the same variables save and load the running guest itself: loading replays
 nothing. It is a developer switch for programs that stay inside what a direct state holds today, which
-is little more than threads, the display, the GE's software renderer and the pad. The player does not
-offer it, and a program that opens a file, plays sound or creates a semaphore is refused by name. The
+is little more than threads, semaphores, the display, the GE's software renderer and the pad. The player
+does not offer it, and a program that opens a file, plays sound or creates a message pipe is refused by
+name. The
 program must be translated with resume points:
 
 ```bash
