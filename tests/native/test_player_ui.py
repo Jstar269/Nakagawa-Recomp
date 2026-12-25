@@ -5001,7 +5001,7 @@ class NativePlayerUiTests(unittest.TestCase):
         with tempfile.TemporaryDirectory(prefix="picked-save-") as folder:
             picked = Path(folder) / name
             picked.mkdir()
-            (picked / "PARAM.SFO").write_bytes(b"metadata")
+            (picked / "PARAM.SFO").write_bytes(self.save_sfo())
             # ASK_ADD_BUILD=card-over opens a synthetic error card over whatever shows.
             for close in ("KEY_ESCAPE", "KEY_RETURN", "KEY_AC_BACK"):
                 with self.subTest(close=close):
@@ -5015,7 +5015,7 @@ class NativePlayerUiTests(unittest.TestCase):
                     self.assertIn(("error", "8"), self.screens(run))
                     self.assertEqual(self.screens(run)[-1], ("library", "8"))
                     self.assertEqual(run["save_fixture"], {
-                        ".nakagawa-stick.lock": b"", f"TEST00005/PSP/SAVEDATA/{name}/PARAM.SFO": b"metadata"})
+                        ".nakagawa-stick.lock": b"", f"TEST00005/PSP/SAVEDATA/{name}/PARAM.SFO": self.save_sfo()})
 
     def test_next_ui_save_pick_completion_respects_same_frame_input(self) -> None:
         """Back wins even if the first complete copy arrives on that input frame."""
@@ -5057,7 +5057,7 @@ class NativePlayerUiTests(unittest.TestCase):
             older, newer = Path(folder) / "OLDERSAVE", Path(folder) / "NEWERSAVE"
             for picked in (older, newer):
                 picked.mkdir()
-                (picked / "PARAM.SFO").write_bytes(picked.name.encode())
+                (picked / "PARAM.SFO").write_bytes(self.save_sfo())
             for order, answers in self.PICK_ORDERS.items():
                 with self.subTest(order=order):
                     run = self.next_ui_run(
@@ -5069,7 +5069,7 @@ class NativePlayerUiTests(unittest.TestCase):
                     self.assertIn("pick_held request=1 answered", str(run["stdout"]))
                     self.assertEqual(run["save_fixture"], {
                         ".nakagawa-stick.lock": b"",
-                        "TEST00006/PSP/SAVEDATA/NEWERSAVE/PARAM.SFO": b"NEWERSAVE"})
+                        "TEST00006/PSP/SAVEDATA/NEWERSAVE/PARAM.SFO": self.save_sfo()})
                     self.assertEqual(self.picks_dropped(run, "save"), 1, run["stderr"])
 
     def test_a_late_save_picker_answer_adds_nothing_to_another_games_page(self) -> None:
@@ -5098,7 +5098,7 @@ class NativePlayerUiTests(unittest.TestCase):
         with tempfile.TemporaryDirectory(prefix="covered-save-pick-") as folder:
             picked = Path(folder) / "TEST00005_SLOT"
             picked.mkdir()
-            (picked / "PARAM.SFO").write_bytes(b"covered")
+            (picked / "PARAM.SFO").write_bytes(self.save_sfo())
             for answer in ("", str(picked)):
                 with self.subTest(answer="picked" if answer else "cancelled"):
                     run = self.next_ui_run(
@@ -5114,7 +5114,7 @@ class NativePlayerUiTests(unittest.TestCase):
                                   str(run["stderr"]))
                     self.assertEqual(run["save_fixture"], {
                         ".nakagawa-stick.lock": b"",
-                        "TEST00005/PSP/SAVEDATA/TEST00005_SLOT/PARAM.SFO": b"covered"})
+                        "TEST00005/PSP/SAVEDATA/TEST00005_SLOT/PARAM.SFO": self.save_sfo()})
 
     @staticmethod
     def ready_stick_bring_in_fixture() -> dict[str, bytes]:
@@ -5182,7 +5182,7 @@ class NativePlayerUiTests(unittest.TestCase):
         with tempfile.TemporaryDirectory(prefix="f12-question-") as folder:
             for name in ("TEST00005_SLOT", "OTHERNAME"):
                 (Path(folder) / name).mkdir()
-                (Path(folder) / name / "PARAM.SFO").write_bytes(b"picked")
+                (Path(folder) / name / "PARAM.SFO").write_bytes(self.save_sfo())
             pick = f"PICK_FILE={folder}{os.sep}"
             questions = {
                 "Bring In": (self.ready_stick_bring_in_fixture(), ("KEY_RETURN",)),
