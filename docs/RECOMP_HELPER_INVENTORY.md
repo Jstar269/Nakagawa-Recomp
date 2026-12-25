@@ -36,9 +36,9 @@ does not make this file stale. `--details` prints them to stdout.
 
 ## Summary
 
-- helpers: **587** (declared in `recomp.h`: 502)
-- reach class: emitter-reached 97, production-runtime-only 450, selftest-only 0, address-only 5, none 35
-- provenance class of the home definition: declared-only 1, project_authored_attested 87, upstream_derived 499
+- helpers: **588** (declared in `recomp.h`: 503)
+- reach class: emitter-reached 97, production-runtime-only 450, selftest-only 0, address-only 6, none 35
+- provenance class of the home definition: declared-only 1, project_authored_attested 87, upstream_derived 500
 
 ## Helpers
 
@@ -483,8 +483,9 @@ does not make this file stale. `--details` prints them to stdout.
 | `sr_native_memmove_checked` | `rt/recomp.h` | yes | none | `rt/recomp.h`: upstream_derived |
 | `sr_native_memset` | `rt/recomp.h` | yes | production-runtime-only | `rt/recomp.h`: upstream_derived |
 | `sr_native_memset_checked` | `rt/recomp.h` | yes | none | `rt/recomp.h`: upstream_derived |
-| `sr_net_in_room` | `rt/gui.c`, `rt/hle_network.c` | yes | production-runtime-only | `rt/gui.c`: upstream_derived; `rt/hle_network.c`: upstream_derived |
+| `sr_net_in_room` | `rt/hle_network.c` | yes | address-only | `rt/hle_network.c`: upstream_derived |
 | `sr_net_refuses_during_session` | `rt/hle_network.c` | yes | production-runtime-only | `rt/hle_network.c`: upstream_derived |
+| `sr_net_rooms_over` | `rt/gui.c`, `rt/hle_network.c` | yes | production-runtime-only | `rt/gui.c`: upstream_derived; `rt/hle_network.c`: upstream_derived |
 | `sr_newlib_free` | `rt/recomp.c` | yes | production-runtime-only | `rt/recomp.c`: upstream_derived |
 | `sr_newlib_malloc` | `rt/recomp.c` | yes | production-runtime-only | `rt/recomp.c`: upstream_derived |
 | `sr_newlib_memalign` | `rt/recomp.c` | yes | none | `rt/recomp.c`: upstream_derived |

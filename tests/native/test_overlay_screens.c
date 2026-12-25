@@ -1560,6 +1560,30 @@ static void test_the_controller_dialog_shows_whole(void) {
     }
 }
 
+/* Up and down scroll only when no control lies that way: a move to one that is in view already leaves
+   the page where it is. */
+static void test_a_move_to_a_control_in_view_scrolls_nothing(void) {
+    static const NkUiNavDir moves[] = {NK_UI_DIR_DOWN, NK_UI_DIR_DOWN, NK_UI_DIR_UP, NK_UI_DIR_UP};
+    static const NkUiId reached[] = {NK_OVERLAY_ID_SETTINGS, NK_OVERLAY_ID_CONTROLS,
+                                     NK_OVERLAY_ID_SETTINGS, NK_OVERLAY_ID_RESUME};
+    NkUi *ui = overlay_ui(960, 544, 1.5f);
+    NkOverlayModel model = base_model(640.0f, 544.0f / 1.5f);
+    NkOverlayState state;
+    NkUiScrollState scroll;
+    if (ui == NULL) return;
+    model.developer = true;
+    nk_overlay_open(&state, NK_OVERLAY_OPEN_USER);
+    (void)settle(ui, &state, &model);
+    for (size_t i = 0u; i < sizeof(moves) / sizeof(moves[0]); ++i) {
+        (void)frame_with(ui, &state, &model, NK_UI_EV_NAV, moves[i]);
+        (void)settle(ui, &state, &model);
+        CHECK(nk_ui_focused(ui) == reached[i] && nk_ui_scroll_state(ui, NK_OVERLAY_ID(0x000003u), &scroll) &&
+                  scroll.max_offset > 0.0f && scroll.offset == 0.0f,
+              "a move to a control in view scrolls nothing");
+    }
+    nk_ui_destroy(ui);
+}
+
 /* Every page is the same card, so one that scrolled left the next one scrolled as far: after
    Back from the end of Controls the menu's first picture was an empty card. */
 static void test_a_page_opens_at_its_top(void) {
@@ -2625,6 +2649,7 @@ int main(int argc, char **argv) {
     test_controls_tables_side_by_side_need_room();
     test_settings_explanations_have_the_row();
     test_the_controller_dialog_shows_whole();
+    test_a_move_to_a_control_in_view_scrolls_nothing();
     test_a_page_opens_at_its_top();
     test_menu_fits_small_windows();
     test_menu_height_sweep();

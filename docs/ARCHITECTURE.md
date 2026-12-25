@@ -1238,8 +1238,9 @@ Clock ownership:
   asks the host (`SrPauseHost.game_goes_on`) and opens the menu over the running guest (`menu_open`); no clock
   anchor, slice, sound or guest state changes. `src/rt/gui.c` lays the pages out after each window pump
   (`menu_frame`), and a present only records the finished list over the game's picture in the in-game UI's pass.
-  A still picture is presented again when the menu changed. When the room ends while that menu is open, `menu_frame`
-  closes it and asks for the pause, so the player, now alone, gets the usual pause menu. The app in the background and a scripted pause still stop the guest.
+  A still picture is presented again when the menu changed. Between two rooms the menu stays. Once
+  no room can follow (`sr_net_rooms_over`: the session is over or its lobby is lost), `menu_frame` closes it and asks
+  for the pause, so the player, now alone, gets the usual pause menu. The app in the background and a scripted pause still stop the guest.
 
   The launcher and the SDL3/Vulkan presenter share the controller selection rule in
   `src/core/nk_input_profile.h`. SDL can report a keyboard or TV remote as a gamepad.

@@ -475,8 +475,9 @@ default 10000).
   - A controller that switches off doesn't stop the game either. The menu opens and says so.
   - What needs a paused game is off in the menu, with the reason. Today that is only the VRAM viewer of developer
     mode.
-  - When the room ends while the menu is open, the game pauses and the menu becomes the usual pause menu: the
-    player is alone then, and the menu covers the game.
+  - When the online session ends or the connection to the server is lost while the menu is open, the game pauses and
+    the menu becomes the usual pause menu: the player is alone then, and the menu covers the game. Between two rooms
+    the menu stays over the running game, because the others wait for it in the next one.
   - If the menu can't be shown, the game goes on and a message in the window says so.
   - A game is in a room from the moment it asks to open or join one until it leaves or the connection to the server
     is lost. While it only looks for rooms, and when playing alone, the menu pauses the game as always.

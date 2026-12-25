@@ -2664,6 +2664,10 @@ int      sr_net_refuses_during_session(const char *what);
  * it leaves or the lobby is lost: the others would wait for a game that stops (#5853). 0 for a game
  * that only looks for rooms, and for an ad hoc group with neither feature on. */
 int      sr_net_in_room(void);
+/* 1 once no room can follow the last one: the online session is over, or its lobby is lost. 0 in a
+ * room and between two: a game leaves the lobby's group for the match's by itself, and the others wait
+ * for it there. */
+int      sr_net_rooms_over(void);
 uint32_t gui_buttons(void);
 uint32_t gui_consume_button_pulses(void);          /* after one PSP VBLANK sample: the pulses it cleared */
 uint64_t gui_input_poll_ns(void);                  /* host clock of the last input poll (ace.h) */
@@ -2793,7 +2797,7 @@ void         gui_pause_enter(void);
 SrPauseFrame gui_pause_frame(void);
 void         gui_pause_leave(void);
 /* The same menu over a running game (SrPauseHost.menu_open and menu_frame).
- * menu_frame asks for a pause in the menu's place once sr_net_in_room answers 0. */
+ * menu_frame asks for a pause in the menu's place once sr_net_rooms_over answers 1. */
 int          gui_running_menu_open(SrPauseSource source);
 void         gui_running_menu_frame(void);
 /* A player quit request notifies the guest's registered exit callback (src/rt/hle.c, #1392).

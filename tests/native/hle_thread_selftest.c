@@ -14151,7 +14151,7 @@ static void adh_p2_loop_main_fn(CpuState *cpu) {
     uint8_t self_mac[6];
     for (uint32_t i = 0u; i < 6u; i++) self_mac[i] = MEM_R8(ADH_P2_SELF_MAC + i);
 
-    expect(!sr_hle_net_online_session(), "adhoc loopnet: no online session before Init (#5865)");
+    expect(!sr_hle_net_online_session() && sr_net_rooms_over(), "adhoc loopnet: no online session before Init (#5865)");
     expect(adh_init(0x2000u, 0x30u, ADH_ID) == 0u &&
            adh(ADH_NID_ADD_HANDLER, ADH_HANDLER, 0u, 0u) == 0u,
            "adhoc loopnet: AdhocctlInit + AddHandler succeed");
@@ -14180,6 +14180,7 @@ static void adh_p2_loop_main_fn(CpuState *cpu) {
     expect(sr_hle_net_online_session(), "adhoc loopnet: a joined game is in the session (#5865)");
     expect(adh_state() == 1u && ADH_AT(1).event == 1, "adhoc loopnet: Join reaches CONNECTED");
     adh_p2_ask_for_menu(cpu, 1, "leaves a game in a room running");
+    expect(!sr_net_rooms_over(), "adhoc loopnet: a game in a room keeps the menu over it (#5853)");
     MEM_W32(ADH_P2_LEN, 512u);
     expect(adh(0xe162cb14u /* GetPeerList */, ADH_P2_LEN, ADH_P2_BUF, 0u) == 0u &&
            MEM_R32(ADH_P2_LEN) == 152u,
@@ -14393,11 +14394,20 @@ static void adh_p2_loop_main_fn(CpuState *cpu) {
            "adhoc loopnet: AdhocTerm + Disconnect succeed");
     adh_p2_wait_state(cpu, 0u, 3u);
     adh_p2_ask_for_menu(cpu, 0, "pauses a game that left its room");
+    /* A menu that is open already stays: the next group may be the match's, where the others wait. */
+    expect(!sr_net_in_room() && !sr_net_rooms_over(),
+           "adhoc loopnet: a room can follow the one the game left (#5853)");
     expect(sr_hle_net_online_session(),
            "adhoc loopnet: a game that left its group is still in its online session (#5865)");
+    /* The next room, in the same session. */
+    expect(adh(ADH_NID_CREATE, adh_name(0, "NKLOOP02"), 0u, 0u) == 0u, "adhoc loopnet: Create of the next group starts");
+    adh_p2_wait_state(cpu, 1u, 4u);
+    expect(adh_state() == 1u && sr_net_in_room() && !sr_net_rooms_over(), "adhoc loopnet: the game is in the next room");
+    adh_p2_ask_for_menu(cpu, 1, "leaves a game in its next room running");
     expect(adh(ADH_NID_TERM, 0u, 0u, 0u) == 0u && net_call(ADH_NID_NET_TERM, 0u, 0u, 0u, 0u, 0u) == 0u,
            "adhoc loopnet: AdhocctlTerm + NetTerm succeed");
-    expect(!sr_hle_net_online_session(), "adhoc loopnet: Term ends the online session (#5865)");
+    expect(!sr_hle_net_online_session() && sr_net_rooms_over(),
+           "adhoc loopnet: Term ends the online session, and no room can follow (#5865, #5853)");
     s_adh_p2_loop_done = 1;
 }
 
@@ -17214,6 +17224,7 @@ static void d3_main_fn(CpuState *cpu) {
     expect(s_adh_events == 1u && ADH_AT(0).event == 0 &&
            ADH_AT(0).error == 0x80410b05u && adh_state() == 0u, msg);
     expect(adh_ff_works(), "d3.5: fast forward works again after the join timed out");
+    expect(!sr_net_rooms_over(), "d3.5: a room can still follow a join nobody answered (#5853)");
     for (int w = 0; w < 200 && s_d3_srv->leaves_seen == leaves1; w++) d3_step(cpu);
     snprintf(msg, sizeof(msg), "d3.5: the lobby is told the abandoned join is over (leaves=%d kicked=%d)",
              s_d3_srv->leaves_seen - leaves1, s_d3_srv->kicked - kicked1);
@@ -17564,8 +17575,11 @@ static void offd_main_fn(CpuState *cpu) {
     } else {
         /* (c) Lobby lost, then turned off, with no socket open: nothing opens after it. */
         const int peer_lsn = tp->ops->ptp_listen(tp, 0x5301u, 4);
+        const int over_before = sr_net_rooms_over();
         offd_kill_lobby(cpu);
         const uint32_t state = adh_state();
+        expect(!over_before && !sr_net_in_room() && sr_hle_net_online_session() && sr_net_rooms_over(),
+               "offd.c: no room can follow a lost lobby, though the session is open (#5853)");
         snprintf(msg, sizeof(msg), "offd.c: the lobby is lost (events=%u ev=%d err=0x%08x state=%u)",
                  s_adh_events, s_adh_events > 1u ? ADH_AT(1).event : -1,
                  s_adh_events > 1u ? ADH_AT(1).error : 0u, state);

@@ -4422,8 +4422,9 @@ static void gui_release_presenter(void) {
  * game runs. They are laid out here, after the scheduler's window pump, so a present does no more
  * than record the finished draw list (gui_running_menu_draw), over the game's moving picture. A game
  * presents only what changes: over a still picture the last one is presented again when the menu
- * changed, and once more after it closed. When the room ends first, the player is alone and the menu
- * covers the game: it becomes the pause that the same key opens then. */
+ * changed, and once more after it closed. Between two rooms of a session it
+ * stays: the others wait for this game in the next one. Once no room can follow, the player is alone and
+ * the menu covers the game: it becomes the pause that the same key opens then. */
 #define RUNNING_MENU_REFRESH_NS 250000000ull   /* what changes with no event: a save that ended, counters */
 #define RUNNING_MENU_STILL_NS    40000000ull   /* no present of the game's for this long: a still picture */
 
@@ -4614,11 +4615,11 @@ static void gui_running_menu_close(void) {
     fflush(stderr);
 }
 
-/* The room is over (#5853). A message or the keyboard of the game's can be open behind the menu; then
+/* No room can follow (#5853). A message or the keyboard of the game's can be open behind the menu; then
  * the request is refused, as alone, and the player answers that. */
-static void gui_running_menu_room_ended(void) {
+static void gui_running_menu_rooms_over(void) {
     const SrPauseSource source = gui_running_pages_source();
-    fprintf(stderr, "SR_PAUSE: the room ended while the menu was open\n");
+    fprintf(stderr, "SR_PAUSE: online play ended while the menu was open\n");
     gui_running_menu_close();
     (void)sched_pause_request(source);
 }
@@ -4630,7 +4631,7 @@ void gui_running_menu_frame(void) {
         s_running.owed = 0;   /* nothing is presented any more */
         return;
     }
-    if (s_running_menu && !s_pause_resume && !sr_net_in_room()) gui_running_menu_room_ended();
+    if (s_running_menu && !s_pause_resume && sr_net_rooms_over()) gui_running_menu_rooms_over();
     const uint64_t now = gui_running_now_ns();
     if (s_running_menu) {
         if (!s_pause_resume && !gui_running_window_hidden() &&
@@ -5302,8 +5303,8 @@ static unsigned s_stub_focus_retries;
 static int s_stub_online_session;
 void sdl3vk_retry_focus_pause(void) { s_stub_focus_retries++; }
 int sr_hle_net_online_session(void) { return s_stub_online_session; }
-static int s_stub_in_room;
-int sr_net_in_room(void) { return s_stub_in_room; }
+static int s_stub_rooms_over = 1;
+int sr_net_rooms_over(void) { return s_stub_rooms_over; }
 static SrPauseSource s_stub_sched_pause_source;
 int sdl3vk_take_pause_request(void) {
     const int request = s_stub_pause_request;
@@ -7913,7 +7914,7 @@ static void selftest_menu_over_a_running_game(void) {
     s_rt.repeat_result = 1;
     s_sdl3 = s_on = 1;
     s_quit_requested = 0;
-    s_stub_in_room = 1;
+    s_stub_rooms_over = 0;
     s_running_test_physical = s_stub_held = cross;   /* held as the menu opens */
     s_stub_pulse = 0;
     sync_sdl_input();
@@ -8011,26 +8012,26 @@ static void selftest_menu_over_a_running_game(void) {
     assert(!gui_running_menu_is_open() && !s_rt.claimed);
     s_rt.record_fails = 0;
 
-    /* The room ends with no menu open: nothing is asked for (any call to the scheduler fails here). */
+    /* Online play ends with no menu open: nothing is asked for (any call to the scheduler fails here). */
     running_test_run(160u, 1u);
-    s_stub_in_room = 0;
+    s_stub_rooms_over = 1;
     running_test_run(480u, 1u);
     s_rt.hidden = 1;   /* nor while the closed menu's last picture waits for the window */
     s_running.owed = 1;
     running_test_run(480u, 1u);
     s_rt.hidden = 0;
 
-    /* The room ends while the menu is open: the menu closes and the scheduler gets the request, once,
+    /* It ends while the menu is open: the menu closes and the scheduler gets the request, once,
      * for the page that was up. No layout of the running menu comes after the end. */
     s_stub_sched_pause_expected = 1;
     for (int pad = 0; pad < 2; pad++) {
         const SrPauseSource source = pad ? SR_PAUSE_SRC_PAD_LOST : SR_PAUSE_SRC_USER;
-        s_stub_in_room = 1;
+        s_stub_rooms_over = 0;
         s_stub_sched_pause_calls = 0;
         assert(gui_running_menu_open(source));
         running_test_run(480u, 1u);
         assert(gui_running_menu_is_open() && s_stub_sched_pause_calls == 0u);
-        s_stub_in_room = 0;
+        s_stub_rooms_over = 1;
         s_pause_dirty = 1;
         builds = s_rt.builds;
         running_test_run(480u, 1u);
@@ -8038,14 +8039,14 @@ static void selftest_menu_over_a_running_game(void) {
         assert(s_stub_sched_pause_calls == 1u && s_stub_sched_pause_source == source);
     }
     /* Back to game in the same moment is the player's own choice: no pause. */
-    s_stub_in_room = 1;
+    s_stub_rooms_over = 0;
     assert(gui_running_menu_open(SR_PAUSE_SRC_USER));
     s_pause_resume = 1;
-    s_stub_in_room = 0;
+    s_stub_rooms_over = 1;
     running_test_run(160u, 1u);
     assert(!gui_running_menu_is_open() && s_stub_sched_pause_calls == 1u);
     s_stub_sched_pause_expected = 0;
-    s_stub_in_room = 1;
+    s_stub_rooms_over = 0;
 
     /* Quit: the menu closes and nothing more is presented. */
     assert(gui_running_menu_open(SR_PAUSE_SRC_USER));
@@ -8055,7 +8056,7 @@ static void selftest_menu_over_a_running_game(void) {
     assert(!gui_running_menu_is_open() && !s_rt.claimed && s_rt.repeats == repeats && !s_running.owed);
     s_quit_requested = 0;
     s_running_test_physical = s_stub_held = 0u;
-    s_stub_in_room = 0;
+    s_stub_rooms_over = 1;
     s_sdl3 = 0;
     printf("gui_present_selftest: menu over a running game PASS\n");
 }
