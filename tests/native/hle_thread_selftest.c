@@ -73047,96 +73047,6 @@ static void test_self_stop_unload_measured_forms(void) {
     sr_hle_test_partition_reset();
 }
 
-/* sceKernelStopUnloadSelfModule(arglen, argp, stop_status, option) is the WithStatus call with
- * status 0. pspautotests tests/modules/selfunload/selfunload.expected (recorded on a PSP, from a
- * loaded module) has the call not return and a join on its thread give 0. The program's own thread
- * ends so here, as with the WithStatus call. Code of a loaded module, whose module_stop and unload
- * the recording shows and this handler does not do, and the module_start thread, which has no
- * recording, stop by name.
- * MUTANT: pass $a0 on as the status -- the join gives 4. MUTANT: drop the loaded-module check --
- *   its thread ends and the call does not return. MUTANT: drop the module_start check -- the
- *   program's first thread ends before the last check. */
-#define SELFUNLOAD_BOOT_ENTRY 0x08a03000u
-#define SELFUNLOAD_THREAD_ENTRY 0x08a03040u
-static struct { uint32_t ra, returned, result; } s_selfunload;
-static struct { uint32_t join, returned, result, stops; } s_selfunload_seen[3];
-
-static void selfunload_call(CpuState *s) {
-    s->r[4] = 4u;
-    s->r[5] = SELFSTOP_ARG_ADDR;
-    s->r[6] = 0u;
-    s->r[7] = 0u;
-    s->r[8] = 0u;
-    s->r[31] = s_selfunload.ra;
-    s_selfunload.result = sr_syscall(s, 0xcc1d3699u);
-    s_selfunload.returned = 1u;
-}
-
-static void selfunload_boot(CpuState *s) {
-    static const uint32_t callers[3] = {
-        SELFUNLOAD_THREAD_ENTRY, LIFECYCLE_MOD_B_BASE + LIFECYCLE_START_OFF, SELFUNLOAD_BOOT_ENTRY};
-    for (size_t i = 0; i < 3u; i++) {
-        const uint32_t stops = sr_hle_test_unmodelled_stops();
-        uint32_t join = UINT32_MAX;
-        s_selfunload.ra = callers[i];
-        s_selfunload.returned = 0u;
-        s_selfunload.result = UINT32_MAX;
-        if (i < 2u) {
-            const uint32_t uid = sched_create_thread(SELFUNLOAD_THREAD_ENTRY, 0x18, 0x1000u);
-            (void)sched_start_thread(uid, 0u, 0u);
-            s->r[4] = uid;
-            s->r[5] = 0u;
-            join = sr_syscall(s, 0x278c0df5u);   /* sceKernelWaitThreadEnd */
-        } else {
-            selfunload_call(s);
-        }
-        s_selfunload_seen[i].join = join;
-        s_selfunload_seen[i].returned = s_selfunload.returned;
-        s_selfunload_seen[i].result = s_selfunload.result;
-        s_selfunload_seen[i].stops = sr_hle_test_unmodelled_stops() - stops;
-    }
-}
-
-static void test_stop_unload_self_module_without_status(void) {
-    CpuState cpu;
-    reset_fixture();
-    sr_hle_init();
-    sr_test_guest_fn_reset();
-    sr_hle_test_module_reset();
-    hle_test_setenv("SR_REAL_MODULE_START", "1");
-    s_lifecycle_stop_calls = 0u;
-    const uint32_t uid = sr_hle_test_register_module(
-        "selfunload.prx", LIFECYCLE_MOD_B_BASE + LIFECYCLE_START_OFF,
-        LIFECYCLE_MOD_B_BASE + LIFECYCLE_STOP_OFF);
-    expect(sr_hle_test_set_module_image(uid, LIFECYCLE_MOD_B_BASE,
-                                        LIFECYCLE_MOD_B_BASE + LIFECYCLE_IMAGE_SIZE, 0x0aabbccdu),
-           "self-unload: a loaded module is recorded");
-    sr_test_register_guest_fn(LIFECYCLE_MOD_B_BASE + LIFECYCLE_START_OFF, lifecycle_start_fn);
-    sr_test_register_guest_fn(LIFECYCLE_MOD_B_BASE + LIFECYCLE_STOP_OFF, lifecycle_stop_fn);
-    sr_test_register_guest_fn(SELFUNLOAD_THREAD_ENTRY, selfunload_call);
-    sr_test_register_guest_fn(SELFUNLOAD_BOOT_ENTRY, selfunload_boot);
-    memset(&cpu, 0, sizeof(cpu));
-    cpu.r[4] = uid;
-    expect(sr_syscall(&cpu, 0x50f0c1ecu) == uid, "self-unload: the loaded module starts");
-
-    memset(s_selfunload_seen, 0xff, sizeof(s_selfunload_seen));
-    sched_run(SELFUNLOAD_BOOT_ENTRY, 0u, 0u);
-    expect(s_selfunload_seen[0].returned == 0u && s_selfunload_seen[0].join == 0u &&
-               s_selfunload_seen[0].stops == 0u,
-           "self-unload: from the program, the call does not return and its thread ends with 0");
-    expect(s_selfunload_seen[1].returned == 1u && s_selfunload_seen[1].stops == 1u &&
-               s_selfunload_seen[1].result == SCE_KERNEL_ERROR_NOT_IMPLEMENTED &&
-               s_lifecycle_stop_calls == 0u && sr_hle_test_module_count() == 1u,
-           "self-unload: from a loaded module, the call stops by name and touches no module");
-    expect(s_selfunload_seen[2].returned == 1u && s_selfunload_seen[2].stops == 1u &&
-               s_selfunload_seen[2].result == SCE_KERNEL_ERROR_NOT_IMPLEMENTED,
-           "self-unload: from the module_start thread, the call stops by name");
-
-    hle_test_setenv("SR_REAL_MODULE_START", "0");
-    sr_test_guest_fn_reset();
-    sr_hle_test_module_reset();
-}
-
 static void test_host_skipped_start_stop_unload_reload(void) {
     const char *path = HLE_BUILD_ROOT "/hle_lifecycle_host_skipped.prx";
     CpuState cpu;
@@ -86025,7 +85935,6 @@ static int hle_selftest_main(int argc, char **argv) {
     test_module_start_thread_join_boundaries();
     test_late_prx_unload_reload_lifecycle();
     test_self_stop_unload_measured_forms();
-    test_stop_unload_self_module_without_status();
     test_module_without_entry_runs_no_code();
     test_host_skipped_start_stop_unload_reload();
     test_late_prx_duplicate_base_last_reference();

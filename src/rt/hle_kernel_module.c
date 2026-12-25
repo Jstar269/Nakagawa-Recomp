@@ -2361,30 +2361,6 @@ static uint32_t h_StopUnloadSelfModuleWithStatus(CpuState *s) {
     return 0;   /* unreachable in the calling thread: the raw exit switches away */
 }
 
-/* sceKernelStopUnloadSelfModule(arglen, argp, int *stop_status, option) is the WithStatus call
- * with status 0 (uOFW src/kd/modulemgr/start-stopModule.c; pspautotests
- * tests/modules/selfunload/selfunload.expected, recorded on a PSP, has the calling thread end with
- * 0), so the program's own code runs that handler.
- *
- * Two callers keep the named stop this call had. Code of a module a call loaded: the recording
- * runs module_stop, answers 0x80020138 when it returns 2, and unloads the module, none of which
- * the WithStatus handler does. A module_start thread: no recording. */
-static uint32_t h_StopUnloadSelfModule(CpuState *s) {
-    const LoadedModule *mod = find_loaded_module(module_uid_at(s->r[31]));
-    if (mod && strcmp(mod->path, s_loadexec_program_path) != 0)
-        return hle_unmodelled_stop(hle_import_name(sr_last_nid), "a loaded module that stops and "
-                                   "unloads itself is not modelled");
-    if (sched_current_is_module_start())
-        return hle_unmodelled_stop(hle_import_name(sr_last_nid),
-                                   "a call from the module_start thread is not measured");
-    s->r[8] = s->r[7];
-    s->r[7] = s->r[6];
-    s->r[6] = s->r[5];
-    s->r[5] = s->r[4];
-    s->r[4] = 0u;
-    return h_StopUnloadSelfModuleWithStatus(s);
-}
-
 /* UTF-8 path of the file NAME beside this executable, for the ExitGame diagnostics.
  * Returns 0 and leaves *out NULL when the executable's folder cannot be resolved. */
 static int sr_exit_artifact_path_alloc(const wchar_t *name, char **out) {
@@ -2726,7 +2702,6 @@ void hle_register_module_lifecycle_handlers(void) {
     sr_hle_register(0xd1ff982a, "sceKernelStopModule", h_StopModule_Trace);
     sr_hle_register(0x2e0911aa, "sceKernelUnloadModule", h_UnloadModule_Trace);
     sr_hle_register(0x8f2df740, "sceKernelStopUnloadSelfModuleWithStatus", h_StopUnloadSelfModuleWithStatus);
-    sr_hle_register(0xcc1d3699, "sceKernelStopUnloadSelfModule", h_StopUnloadSelfModule);
     sr_hle_register(0xd675ebb8, "sceKernelSelfStopUnloadModule", h_SelfStopUnloadModule);
 }
 

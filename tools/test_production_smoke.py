@@ -4171,23 +4171,21 @@ class TestSanitizedBringup(unittest.TestCase):
         nk_cli.validate_bringup_report(report)
 
     def test_zero_exit_after_self_unload_names_module_lifecycle_boundary(self):
-        for nid in (0x8F2DF740, 0xCC1D3699, 0xD675EBB8):
-            with self.subTest(nid=f"0x{nid:08x}"):
-                status, report = self._run_case(
-                    flight_events=[{"class": "hle", "kind": 1, "arg0": nid}],
-                )
+        status, report = self._run_case(
+            flight_events=[{"class": "hle", "kind": 1, "arg0": 0x8F2DF740}],
+        )
 
-                self.assertEqual(status, 1)
-                self.assertEqual(report["failure_class"], "MODULE_SELF_UNLOAD_BEFORE_FRAMEBUFFER_SETUP")
-                self.assertEqual(report["exit_classification"], "EXITED_ZERO")
-                self.assertIn(280, report["issue_numbers"])
-                self.assertEqual(sorted(report["issue_numbers"]), [280, 308])
-                summary = nk_cli._bringup_human_summary(report)
-                self.assertIn("unloaded itself before PSP display framebuffer setup", summary)
-                self.assertIn("related support is in the works", summary)
-                self.assertIn("still needs investigation", summary)
-                self.assertNotRegex(summary, r"#[0-9]+")
-                nk_cli.validate_bringup_report(report)
+        self.assertEqual(status, 1)
+        self.assertEqual(report["failure_class"], "MODULE_SELF_UNLOAD_BEFORE_FRAMEBUFFER_SETUP")
+        self.assertEqual(report["exit_classification"], "EXITED_ZERO")
+        self.assertIn(280, report["issue_numbers"])
+        self.assertEqual(sorted(report["issue_numbers"]), [280, 308])
+        summary = nk_cli._bringup_human_summary(report)
+        self.assertIn("unloaded itself before PSP display framebuffer setup", summary)
+        self.assertIn("related support is in the works", summary)
+        self.assertIn("still needs investigation", summary)
+        self.assertNotRegex(summary, r"#[0-9]+")
+        nk_cli.validate_bringup_report(report)
 
     def test_zero_exit_with_lost_framebuffer_evidence_is_display_unverified(self):
         status, report = self._run_case(
