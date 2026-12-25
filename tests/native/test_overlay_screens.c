@@ -1358,12 +1358,23 @@ static void text_ids(const NkUiDrawList *list, int bar_top, TextIds *out) {
     }
 }
 
-/* Marks the texts `list` shows whole: no edge of the card or the window cuts one, sideways
-   either. */
-static void mark_shown(const NkUiDrawList *list, int bar_top, TextIds *ids) {
+/* Marks the texts `list` shows whole: no edge of the card or the window cuts one, and none runs
+   into the card's padding. */
+static void mark_shown(const NkUiDrawList *list, int bar_top, int right, TextIds *ids) {
     for (size_t t = 0u; t < ids->count; ++t) {
-        if (!ids->shown[t]) ids->shown[t] = list_shows_whole(list, ids->id[t], 0, bar_top);
+        int text[4];
+        if (!ids->shown[t] && list_shows_whole(list, ids->id[t], 0, bar_top) &&
+            list_union(list, ids->id[t], NK_UI_DRAW_TEXT, text)) {
+            ids->shown[t] = text[2] <= right;
+        }
     }
+}
+
+/* The right edge of what a page's card holds: the card less its padding. */
+static int content_right(const NkUiDrawList *list, float scale) {
+    int card[4] = {0, 0, 0, 0};
+    (void)list_union(list, NK_OVERLAY_ID(0x000003u), NK_UI_DRAW_RECTANGLE, card);
+    return card[2] - (int)(NK_UI_DIALOG_PAD_RIGHT * scale);
 }
 
 /* One page as a person with four arrows and no wheel, stick or pointer meets it: from the
@@ -1416,6 +1427,8 @@ static void check_page_reachable(float scale, NkOverlayScreen screen, bool runni
     for (int step = 0; step < 160; ++step) {
         const NkUiNavDir dir = step < 80 ? NK_UI_DIR_DOWN : NK_UI_DIR_UP;
         const NkUiDrawList *list = draw_page(ui, &state, &model, -1, NK_UI_DIR_NONE);
+        const int right = content_right(list, scale);
+        int focus[4] = {0, 0, 0, 0};
         (void)nk_ui_dump(ui, dump, sizeof(dump));
         snprintf(what, sizeof(what), "960x544 at %d %%, page %d%s%s, step %d", (int)(scale * 100.0f),
                  (int)screen, running ? " over a running game" : "", pad ? "" : ", no pad", step);
@@ -1424,13 +1437,15 @@ static void check_page_reachable(float scale, NkOverlayScreen screen, bool runni
             CHECK(false, "no page cuts its words");
             break;
         }
-        if (nk_ui_focused(ui) == 0u || !list_shows_whole(list, nk_ui_focused(ui), 0, bar_top)) {
+        (void)list_union(list, nk_ui_focused(ui), NK_UI_DRAW_RECTANGLE, focus);
+        if (nk_ui_focused(ui) == 0u || focus[2] > right ||
+            !list_shows_whole(list, nk_ui_focused(ui), 0, bar_top)) {
             fprintf(stderr, "  %s: the control in focus (%08X) is cut\n", what,
                     (unsigned)nk_ui_focused(ui));
             CHECK(false, "the control in focus is whole");
             break;
         }
-        mark_shown(list, bar_top, &ids);
+        mark_shown(list, bar_top, right, &ids);
         (void)draw_page(ui, &state, &model, NK_UI_EV_NAV, dir);
         (void)draw_page(ui, &state, &model, -1, NK_UI_DIR_NONE);
     }
@@ -1493,6 +1508,54 @@ static void test_controls_tables_side_by_side_need_room(void) {
                  (int)(sizes[s].scale * 100.0f), sizes[s].split ? "two tables" : "one table");
         CHECK(list != NULL && nk_ui_element_rect(ui, NK_OVERLAY_ID(0x003110u), &second) == sizes[s].split,
               what);
+        nk_ui_destroy(ui);
+    }
+}
+
+/* An explanation in Settings beside its control was a column 120 px wide there, a few words on each
+   of many lines. In a narrow card it has the row's whole width. */
+static void test_settings_explanations_have_the_row(void) {
+    static const float scales[] = {1.5f, 2.0f};
+    for (size_t s = 0u; s < sizeof(scales) / sizeof(scales[0]); ++s) {
+        NkUi *ui = overlay_ui(960, 544, scales[s]);
+        NkOverlayModel model = base_model(960.0f / scales[s], 544.0f / scales[s]);
+        NkOverlayState state;
+        const NkUiDrawList *list;
+        int row[4] = {0, 0, 0, 0}, words[4] = {0, 0, 0, 0};
+        if (ui == NULL) return;
+        nk_overlay_open(&state, NK_OVERLAY_OPEN_USER);
+        nk_overlay_go(&state, NK_OVERLAY_SCREEN_SETTINGS, 0u);
+        (void)settle(ui, &state, &model);
+        list = draw_page(ui, &state, &model, -1, NK_UI_DIR_NONE);
+        CHECK(list_union(list, NK_OVERLAY_ID_SCALING, NK_UI_DRAW_RECTANGLE, row) &&
+                  list_union(list, NK_OVERLAY_ID(0x002102u), NK_UI_DRAW_TEXT, words) &&
+                  4 * (words[2] - words[0]) > 3 * (row[2] - row[0]),
+              "an explanation runs across its row");
+        nk_ui_destroy(ui);
+    }
+}
+
+/* "Your controller disconnected" is what a person sees without having asked for it: at 200 % the whole
+   card shows at once, words and both buttons, with nothing to scroll. */
+static void test_the_controller_dialog_shows_whole(void) {
+    static const NkUiId parts[] = {
+        NK_OVERLAY_ID(0x004001u), NK_OVERLAY_ID(0x004002u), NK_OVERLAY_ID(0x004003u),
+        NK_OVERLAY_ID_PAD_RESUME, NK_OVERLAY_ID_PAD_MENU
+    };
+    for (int pad = 0; pad < 4; ++pad) {
+        NkUi *ui = overlay_ui(960, 544, 2.0f);
+        NkOverlayModel model = base_model(480.0f, 272.0f);
+        NkOverlayState state;
+        const NkUiDrawList *list;
+        if (ui == NULL) return;
+        model.pad_connected = pad % 2 != 0;
+        model.running = pad / 2 != 0;
+        nk_overlay_open(&state, NK_OVERLAY_OPEN_PAD_LOST);
+        (void)settle(ui, &state, &model);
+        list = draw_page(ui, &state, &model, -1, NK_UI_DIR_NONE);
+        for (size_t i = 0u; i < sizeof(parts) / sizeof(parts[0]); ++i) {
+            CHECK(list_shows_whole(list, parts[i], 0, 432), "the controller dialog is whole at once");
+        }
         nk_ui_destroy(ui);
     }
 }
@@ -2560,6 +2623,8 @@ int main(int argc, char **argv) {
     test_narrow_window_pages_complete();
     test_a_small_window_reaches_everything();
     test_controls_tables_side_by_side_need_room();
+    test_settings_explanations_have_the_row();
+    test_the_controller_dialog_shows_whole();
     test_a_page_opens_at_its_top();
     test_menu_fits_small_windows();
     test_menu_height_sweep();

@@ -1811,9 +1811,11 @@ class PlayerUiDesignTokenTests(unittest.TestCase):
                                _c_function_body(widgets, "nk_ui_art_tint") +
                                _c_function_body(widgets, "nk_ui_art_fill"))
         self.assertEqual(len(art_fills), 6, "the four art tints and the two showcase fills")
-        self.assertIn("nk_ui_dialog_begin_scroll(",
-                      _c_function_body(_c_code("src/rt/overlay/nk_overlay.c"), "nk_overlay_page_begin"),
-                      "the overlay's pages sit on the dialog card")
+        for begin in ("nk_ui_dialog_begin_scroll", "nk_ui_dialog_begin_footed"):
+            self.assertIn(f"{begin}(", _c_function_body(_c_code("src/rt/overlay/nk_overlay.c"), "page_begin"),
+                          "the overlay's pages sit on the dialog card")
+            self.assertIn(f"nk_ui_fill(theme->{dialog.group(1)},", _c_function_body(widgets, begin),
+                          "a card with a foot has the same fill")
         sites = [(f"a game card's disc ID (theme->{disc.group(1)})", disc.group(1),
                   [(name, theme[name]) for name in card_fills]),
                  (f"the art placeholder's caption (theme->{caption.group(1)})", caption.group(1),
