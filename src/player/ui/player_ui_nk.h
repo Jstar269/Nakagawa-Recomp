@@ -1765,6 +1765,13 @@ enum {
 };
 
 /* The shared id families (nk_ui.h's id scheme): each holds every id made from it. */
+#define PLAYER_UI_ID_LIBRARY_FIND_KEY_BASE_SPAN 0x40u  /* UI_KEYBOARD_KEY_COUNT */
+#define PLAYER_UI_ID_SAVES_RESTORE_BASE_SPAN 0x08u     /* a page of backups */
+#define PLAYER_UI_ID_STEAM_ACCOUNT_BASE_SPAN 0x10u     /* NK_STEAM_ACCOUNT_CAP */
+#define PLAYER_UI_ID_CHEATS_ROW_BASE_SPAN 0x10u        /* a page of cheats */
+#define PLAYER_UI_ID_QUEUE_UP_BASE_SPAN 0x10u          /* a page of the build queue */
+#define PLAYER_UI_ID_QUEUE_DOWN_BASE_SPAN 0x10u
+#define PLAYER_UI_ID_QUEUE_REMOVE_BASE_SPAN 0x10u
 #define PLAYER_UI_ID_ABOUT_NEWS_LINK_BASE_SPAN 3u /* visible news items */
 #define PLAYER_UI_ID_CONTROLLER_BUTTON_BASE_SPAN 0x20u  /* PLAYER_UI_CONTROLLER_CONTROLS */
 #define PLAYER_UI_ID_CONTROLLER_GLYPH_BASE_SPAN 0x20u
@@ -1792,6 +1799,8 @@ enum {
    range, the rest in the second (player_ui_nk.c checks that both hold every row). */
 #define PLAYER_UI_ENHANCED_FIRST_IDS 13u
 #define PLAYER_UI_ENHANCED_MORE_IDS 32u
+#define PLAYER_UI_ID_SETTINGS_ENHANCED_PART_SPAN PLAYER_UI_ENHANCED_FIRST_IDS
+#define PLAYER_UI_ID_SETTINGS_ENHANCED_PART_MORE_SPAN PLAYER_UI_ENHANCED_MORE_IDS
 #define PLAYER_UI_ID_ENHANCED_PART(part)                                                     \
     ((NkUiId)((uint32_t)(part) < PLAYER_UI_ENHANCED_FIRST_IDS                                  \
                   ? PLAYER_UI_ID_SETTINGS_ENHANCED_PART + (uint32_t)(part)                     \

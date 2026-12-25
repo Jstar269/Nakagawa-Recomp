@@ -1156,15 +1156,6 @@ class PlayerUiIdSourceTests(unittest.TestCase):
         numbers = [number for _, number in steps]
         self.assertEqual([step for step in steps if numbers.count(step[1]) > 1], [])
 
-    def test_every_player_ui_id_value_is_unique(self) -> None:
-        header = (ROOT / "src" / "player" / "ui" / "player_ui_nk.h").read_text(encoding="utf-8")
-        seen: dict[int, str] = {}
-        for name, value in re.findall(r"\b(PLAYER_UI_ID_\w+)\s*=\s*(0x[0-9A-Fa-f]+)u", header):
-            number = int(value, 16)
-            self.assertNotIn(number, seen, f"{name} reuses {value} from {seen.get(number)}")
-            seen[number] = name
-        self.assertGreater(len(seen), 50)
-
     # nk_ui.h's id scheme: the files that allocate element ids, each through its
     # screen's macro.
     ID_FILES = ("src/player/ui/*.c", "src/player/ui/scr_*.h", "src/rt/overlay/*.c",
@@ -1190,12 +1181,65 @@ class PlayerUiIdSourceTests(unittest.TestCase):
                     problems.append(f"{owner}: {name} ({value:#x}) is inside family {family}")
         return problems
 
+    # player_ui_nk.h's ids, in the forms it writes them: `NAME = 0x4501u` and `NAME = NK_UI_ID(...)`
+    # in its enum, and `#define NAME NK_UI_ID(...)`, `#define NAME ((NkUiId)(BASE + 0x01u))`.
+    SHARED_ID = re.compile(
+        r"\b(PLAYER_UI_ID_\w+)(?:\s*=\s*|\s+)(?:(0x[0-9A-Fa-f]+)u"
+        r"|NK_UI_ID\(NK_UI_ID_SCREEN_(\w+), (0x[0-9A-Fa-f]+)u\)"
+        r"|\(\(NkUiId\)\((PLAYER_UI_ID_\w+) \+ (0x[0-9A-Fa-f]+)u\)\))")
+
+    @classmethod
+    def add_shared_ids(cls, header: str, table: dict[str, int], ids: dict[str, dict[str, int]],
+                       spans: dict[str, dict[str, int]]) -> list[str]:
+        """Puts player_ui_nk.h's ids beside the screens' own, each under the screen its number
+        belongs to, and gives the problems with its families: a name ending in _BASE, or one the
+        header adds to, that declares no _SPAN; an id made from a family that is past its end or
+        that another one made from it has already. An enum name in a form this cannot read is one
+        too, so no id goes unchecked."""
+        problems = []
+        shared: dict[str, int] = {}
+        made: dict[str, dict[int, str]] = {}
+        for name, value, screen, offset, base, step in cls.SHARED_ID.findall(header):
+            if name.endswith("_SPAN"):
+                continue
+            if value:
+                shared[name] = int(value, 16)
+            elif screen:
+                ids.setdefault(screen, {})[name] = (table[screen] << 24) + int(offset, 16)
+            else:
+                taken = made.setdefault(base, {}).setdefault(int(step, 16), name)
+                if taken != name:
+                    problems.append(f"shared: {name} and {taken} are both {base} + {step}")
+        read = {found[0] for found in cls.SHARED_ID.findall(header)}
+        for name in re.findall(r"^\s+(PLAYER_UI_ID_\w+)\s*(?:=|,|$)", header, re.M):
+            if name not in read:
+                problems.append(f"shared: the number of {name} is in a form this test cannot read")
+        numbers = dict(re.findall(r"^#define (\w+) (0x[0-9A-Fa-f]+|\d+)u\b", header, re.M))
+        shared_spans: dict[str, int] = {}
+        for name, span in re.findall(r"^#define (PLAYER_UI_ID_\w+)_SPAN (\w+)\b", header, re.M):
+            shared_spans[name] = int(numbers.get(span, span).rstrip("u"), 0)
+            if name not in shared:
+                problems.append(f"shared: {name}_SPAN has no id {name}")
+        added = set(re.findall(r"\b(PLAYER_UI_ID_\w+)\s*\+", header))
+        for name in sorted(shared):
+            if (name.endswith("_BASE") or name in added) and name not in shared_spans:
+                problems.append(f"shared: ids are made by adding to {name}, which declares no "
+                                f"{name}_SPAN")
+        for base, steps in made.items():
+            for step, name in steps.items():
+                if step >= shared_spans.get(base, step + 1):
+                    problems.append(f"shared: {name} is past the span of {base}")
+        ids["shared"] = shared
+        spans["shared"] = shared_spans
+        return problems
+
     def test_every_screen_id_comes_from_the_central_table(self) -> None:
         """One allocation scheme for every element id (nk_ui.h): a screen's ids are
         NK_UI_ID(screen, offset) through one macro per screen, with the screen's
         byte from the table; each id family made by adding to a base declares a
         _SPAN that holds every id made from it, literal offsets included; no id
-        falls inside another's family, and no screen uses one value twice."""
+        falls inside another's family, and no screen uses one value twice. The ids
+        player_ui_nk.h names, screen 0x00's and the screens', are held to the same."""
         header = (ROOT / "src" / "ui" / "nk_ui.h").read_text(encoding="utf-8")
         table = {name: int(value, 16) for name, value in
                  re.findall(r"^#define NK_UI_ID_SCREEN_(\w+) (0x[0-9A-Fa-f]+)u", header, re.M)}
@@ -1235,6 +1279,11 @@ class PlayerUiIdSourceTests(unittest.TestCase):
                     self.assertIsNotNone(owner, f"{where}: {name}_SPAN has no id {name}")
                     spans.setdefault(str(owner), {})[name] = int(span, 0)
         self.assertGreater(sum(len(named) for named in ids.values()), 200)
+        shared_header = ROOT / "src" / "player" / "ui" / "player_ui_nk.h"
+        problems += self.add_shared_ids(shared_header.read_text(encoding="utf-8"), table, ids, spans)
+        self.assertGreater(len(ids["shared"]), 200)
+        self.assertTrue(all(value < 0x01000000 for value in ids["shared"].values()),
+                        "the shared ids are screen 0x00's")
         every = {name: screen for screen, named in ids.items() for name in named}
         for path, text in sources:
             where = path.relative_to(ROOT).as_posix()
@@ -1249,17 +1298,47 @@ class PlayerUiIdSourceTests(unittest.TestCase):
                     problems.append(f"{where}: {name} + {literal} is past its span {span:#x}")
         for screen, named in ids.items():
             problems += self.check_families(screen, named, spans.get(screen, {}))
-
-        shared_header = (ROOT / "src" / "player" / "ui" / "player_ui_nk.h").read_text(encoding="utf-8")
-        shared = {name: int(value, 16) for name, value in
-                  re.findall(r"\b(PLAYER_UI_ID_\w+)\s*=\s*(0x[0-9A-Fa-f]+)u", shared_header)}
-        shared_spans = {name: int(span, 0) for name, span in
-                        re.findall(r"^#define (PLAYER_UI_ID_\w+)_SPAN (0x[0-9A-Fa-f]+)u",
-                                   shared_header, re.M)}
-        self.assertTrue(all(value < 0x01000000 for value in shared.values()),
-                        "the shared ids are screen 0x00's")
-        problems += self.check_families("shared", shared, shared_spans)
         self.assertEqual(problems, [])
+
+    def test_an_id_used_twice_is_named_with_the_one_it_hits(self) -> None:
+        """Two branches that take the same free number merge without a conflict. Each planted
+        double must name both ids. Failing before: only the first two were seen."""
+        header = (ROOT / "src" / "player" / "ui" / "player_ui_nk.h").read_text(encoding="utf-8")
+        table = {"CONTROLS": 0x64, "SETTINGS": 0x63}
+        last = "    PLAYER_UI_ID_ONLINE_PLAY_SERVER_BASE = 0x4B00u "
+        span = "#define PLAYER_UI_ID_CHEATS_ROW_BASE_SPAN 0x10u"
+        self.assertEqual((header.count(last), header.count(span)), (1, 1))
+
+        def problems(changed: str) -> list[str]:
+            ids: dict[str, dict[str, int]] = {"CONTROLS": {"PAD_ID_DEVICE": 0x64000032}}
+            spans: dict[str, dict[str, int]] = {}
+            found = self.add_shared_ids(changed, table, ids, spans)
+            for screen, named in ids.items():
+                found += self.check_families(screen, named, spans.get(screen, {}))
+            return found
+
+        self.assertEqual(problems(header), [])
+        for planted, hit in (
+                ("PLAYER_UI_ID_PLANTED = 0x45C1u,", "PLAYER_UI_ID_SETTINGS_DOC_CREDITS"),
+                ("PLAYER_UI_ID_PLANTED = 0x4B05u,", "PLAYER_UI_ID_ONLINE_PLAY_SERVER_BASE"),
+                ("PLAYER_UI_ID_PLANTED = 0x4475u,", "PLAYER_UI_ID_CHEATS_ROW_BASE"),
+                ("PLAYER_UI_ID_PLANTED = 0x3007u,", "PLAYER_UI_ID_ABOUT_NEWS_LINK_BASE"),
+                ("PLAYER_UI_ID_PLANTED = 0x4690u,", "PLAYER_UI_ID_SETTINGS_ENHANCED_PART_MORE"),
+                ("PLAYER_UI_ID_PLANTED = NK_UI_ID(NK_UI_ID_SCREEN_CONTROLS, 0x32u),",
+                 "PAD_ID_DEVICE")):
+            with self.subTest(planted=planted):
+                found = problems(header.replace(last, f"    {planted}\n{last}"))
+                self.assertEqual(len(found), 1, found)
+                self.assertIn("PLAYER_UI_ID_PLANTED", found[0])
+                self.assertIn(hit, found[0])
+        verify = "#define PLAYER_UI_ID_PLANTED ((NkUiId)(PLAYER_UI_ID_DISC_VERIFY_BASE + 0x02u))\n"
+        (found,) = problems(header.replace(span, verify + span))
+        self.assertIn("PLAYER_UI_ID_PLANTED", found)
+        self.assertIn("PLAYER_UI_ID_DISC_VERIFY_HIDE", found)
+        (found,) = problems(header.replace(last, "    PLAYER_UI_ID_PLANTED,\n" + last))
+        self.assertIn("PLAYER_UI_ID_PLANTED", found)
+        (found,) = problems(header.replace(span, ""))
+        self.assertIn("PLAYER_UI_ID_CHEATS_ROW_BASE", found)
 
     def test_segmented_rows_declare_the_span_their_options_use(self) -> None:
         """overlay_quick.c's segmented_row makes one id per option by adding to the id
