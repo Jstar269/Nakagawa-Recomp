@@ -312,7 +312,7 @@ void sr_perf_vblank_latch(uint64_t gap_us, uint32_t periods, int masked) { (void
 void sr_perf_vblank_collapse(uint32_t owed, uint32_t periods) { (void)owed; (void)periods; }
 void sr_perf_vblank_coalesced(void) {}
 void sr_perf_vblank_service(uint32_t delivered) { (void)delivered; }
-void sr_perf_vblank_wait(uint32_t owed_episodes) { (void)owed_episodes; }
+void sr_perf_vblank_wait(uint32_t uid, uint32_t owed_episodes) { (void)uid; (void)owed_episodes; }
 void sr_perf_phase_report(int force) { (void)force; }
 int sr_rt_phase;
 uint32_t sr_rt_nid;

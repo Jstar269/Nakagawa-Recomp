@@ -1407,9 +1407,9 @@ static void test_pacing_line(void) {
     part = sr_perf_now_ns(); advance_ms(4); sr_perf_present_queue(part);
     advance_ms(1);                                 /* 22 ms in the parts, 1 ms of its own */
     sr_perf_present_done(t, 1);
-    sr_perf_vblank_wait(0u);                       /* a wait with nothing owed */
-    sr_perf_vblank_wait(1u);                       /* one VBLANK owed first */
-    sr_perf_vblank_wait(3u);                       /* the update overran by whole periods */
+    sr_perf_vblank_wait(1u, 0u);                       /* a wait with nothing owed */
+    sr_perf_vblank_wait(1u, 1u);                       /* one VBLANK owed first */
+    sr_perf_vblank_wait(1u, 3u);                       /* the update overran by whole periods */
     s_report_count = 0;
     sr_perf_test_force_report();
     int at = -1;
@@ -1435,6 +1435,85 @@ static void test_pacing_line(void) {
           at >= 0 ? s_report_lines[at] : "missing");
     sr_perf_test_set_report_sink(NULL);
     sr_perf_test_set_clocks(NULL, NULL);
+}
+
+/* PERF_UPDATE_WAITS (#4656): each 60 FPS logic update is counted once, by the first VBLANK wait of
+ * its own thread that blocked: nothing came before it, a VBLANK the guest had been handed (a plain
+ * overrun), one the wait's own service point delivered (owed), both, or no such wait before the next
+ * boundary. The line covers a second, a route window (a match) and the run.
+ * MUTANT: test s_delivered_total against the boundary without taking the owed episodes off -- every
+ *   owed update counts as both.
+ * MUTANT: drop the uid test -- another thread's wait closes the update as on time.
+ * MUTANT: leave the update open after its wait -- the second wait of one update counts again. */
+static void update_waits_case(uint32_t delivered_in_work, uint32_t owed_at_wait) {
+    sr_perf_update_begin(7u);
+    if (delivered_in_work) sr_perf_vblank_service(delivered_in_work);
+    sr_perf_vblank_wait(9u, 0u);                   /* another thread's wait is not this update's */
+    if (owed_at_wait) sr_perf_vblank_service(owed_at_wait);
+    sr_perf_vblank_wait(7u, owed_at_wait);
+    sr_perf_vblank_service(1u);                    /* the VBLANK that ends the wait */
+    sr_perf_vblank_wait(7u, 0u);                   /* a second wait in the same update */
+    sr_perf_vblank_service(1u);
+}
+
+/* Whether a captured line starts with `want`; a `want` that ends its line is the whole line. */
+static int update_waits_line(const char *want) {
+    for (int i = 0; i < s_report_count && i < REPORT_LINES; i++)
+        if (strncmp(s_report_lines[i], want, strlen(want)) == 0) return 1;
+    return 0;
+}
+
+static void test_update_waits_line(void) {
+    const uint8_t digest[32] = {0x34u};
+    set_env("SR_PERF_WINDOWS", "2-5");
+    set_env("SR_PERF_RUN_ID", "fixture-4656");
+    s_fake_wall_ns = 30000000000ull;
+    s_fake_cpu_ns = 1000000000ull;
+    sr_perf_test_set_clocks(fake_wall, fake_cpu);
+    sr_perf_test_set_report_sink(capture_report_line);
+    sr_perf_test_reinit();
+    s_report_count = 0;
+    sr_perf_test_force_report();
+    CHECK(!update_waits_line("PERF_UPDATE_WAITS "), "a run with no update boundary writes no such line");
+
+    sr_perf_window_route_loaded(digest, 9u);
+    update_waits_case(0u, 0u);                     /* before the match: in the run's total alone */
+    s_fake_wall_ns += 1000000u;
+    sr_perf_window_step(2u, 1u, 1000u, 0ul, 1, 0u);
+    for (int i = 0; i < 4; i++) update_waits_case(0u, 0u);   /* on time */
+    for (int i = 0; i < 3; i++) update_waits_case(1u, 0u);   /* the work crossed a delivered VBLANK */
+    update_waits_case(2u, 0u);                     /* ... two of them: one update, one overrun */
+    update_waits_case(0u, 1u);                     /* due, and delivered only by the wait */
+    update_waits_case(0u, 3u);
+    update_waits_case(1u, 1u);                     /* one of each */
+    sr_perf_update_begin(7u);                      /* its wait was skipped: the next boundary comes */
+    sr_perf_vblank_service(1u);
+    sr_perf_update_begin(7u);                      /* still open at the match's end: not counted */
+    s_fake_wall_ns += 1000000u;
+    s_report_count = 0;
+    sr_perf_window_step(5u, 40u, 2000u, 0ul, 1, 0u);
+    CHECK(update_waits_line("PERF_UPDATE_WAITS scope=window-1 updates=12 on_time=4 overrun=4 owed=2 "
+                            "both=1 no_wait=1 owed_multi=1\n"),
+          "the match's line was [%s]", s_report_count > 1 ? s_report_lines[1] : "missing");
+    sr_perf_window_route_done();
+
+    s_report_count = 0;
+    sr_perf_test_force_report();
+    CHECK(update_waits_line("PERF_UPDATE_WAITS scope=second updates=13 on_time=5 overrun=4 owed=2 "
+                            "both=1 no_wait=1 owed_multi=1\n"), "the second's line counts every closed update");
+    s_report_count = 0;
+    sr_perf_test_force_report();
+    CHECK(!update_waits_line("PERF_UPDATE_WAITS "), "a second in which no update ended writes no line");
+    s_report_count = 0;
+    sr_perf_shutdown();
+    CHECK(update_waits_line("PERF_UPDATE_WAITS scope=run updates=13 on_time=5 overrun=4 owed=2 "
+                            "both=1 no_wait=1 owed_multi=1\n"), "the run's line is the total at its end");
+
+    set_env("SR_PERF_WINDOWS", NULL);
+    set_env("SR_PERF_RUN_ID", NULL);
+    sr_perf_test_set_report_sink(NULL);
+    sr_perf_test_set_clocks(NULL, NULL);
+    sr_perf_test_reinit();
 }
 
 int main(void) {
@@ -1469,6 +1548,7 @@ int main(void) {
     test_top_transitions_keep_a_late_hot_pc();
     test_summary_path_beside_the_csv();
     test_shutdown_writes_final_attribution();
+    test_update_waits_line();
     sr_perf_shutdown();
     test_process_end_reports();
     {

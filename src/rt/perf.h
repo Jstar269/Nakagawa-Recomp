@@ -288,9 +288,14 @@ void     sr_perf_present_done(uint64_t started_ns, int result);
  * only add to the PERF_PACING line; the present's total above is unchanged. */
 void     sr_perf_present_acquire(uint64_t started_ns);
 void     sr_perf_present_queue(uint64_t started_ns);
-/* One VBLANK wait that blocked (#4656): owed_episodes is how many VBLANKs its own service point
- * delivered before the thread registered (0 when none was owed). Counts only. */
-void     sr_perf_vblank_wait(uint32_t owed_episodes);
+/* One VBLANK wait of thread uid that blocked (#4656): owed_episodes is how many VBLANKs its own
+ * service point delivered before the thread registered (0 when none was owed). Counts only. */
+void     sr_perf_vblank_wait(uint32_t uid, uint32_t owed_episodes);
+/* A 60 FPS game logic update of thread uid begins (#4656). Its first VBLANK wait that blocks is then
+ * counted by what came before it in the update: no VBLANK, a delivered one (a plain overrun), one
+ * that was due and not delivered (owed), or both. Counts only; perf.c has the PERF_UPDATE_WAITS
+ * line that prints them for a second, a route window and the run. */
+void     sr_perf_update_begin(uint32_t uid);
 void     sr_perf_present_skip(void);
 /* A game frame the presenter returned not shown because the presentation engine could not take it
  * without waiting (SDL3VK_PRESENT_DISPLAY_BUSY); kept apart from the output-cap skips above. */

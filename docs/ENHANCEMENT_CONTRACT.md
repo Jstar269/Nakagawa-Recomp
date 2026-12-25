@@ -747,8 +747,8 @@ declares.
   a scheduler service point. A VBLANK whose time has passed but that still waits for service is not in the count
   yet. The update then waits, the wait delivers that VBLANK before the thread registers, and the thread waits for
   the next one (`sched_vblank_block`, PSP-DISPLAY-002), as before the site. The runs do not
-  separate those updates from updates whose own guest and GE work overran the period; putting the rest down to
-  either needs a measurement that counts each case.
+  separate those updates from updates whose own guest and GE work overran the period. The `PERF_UPDATE_WAITS`
+  line ([`DEBUGGING.md`](DEBUGGING.md), #4656) counts each case for a match; no run of the title has recorded it yet.
 - **Package 17.0.0-pre1** (#5600, #5612) adds no site to 16.0.0-pre1 and gives options to two gated calls.
   - S1084, the guide who talks to the player outside a match (`gate_30hz_alt`), declares `runs_on_press` and
     `follows_gate`. Before, a CROSS that fell on an update the gate skips was lost, so the greeting after New Game took
@@ -3569,6 +3569,26 @@ A section 9 transform admitted under this section by its own entry, as section 1
   For example, starting at a VBLANK, 17 ms of work overruns one period and the ordinary wait takes the update to
   the second edge (about 33.4 ms). With 35 ms of work it takes the update to the third edge (about 50.1 ms).
   If dispatch or interrupts are disabled, the stock call returns `CAN_NOT_WAIT` without blocking.
+- **Counted, not inferred (#4716).** `test_flip_wait_cost_is_counted` in `hle-thread-selftest` runs 12 updates of the
+  same work with each wait on the runtime's own scheduler, controller and display calls. Each update reads its pad,
+  works, sets its frame for the next VBLANK (`sync` 1) and waits. The work ends with the crossed VBLANKs delivered
+  to the title, or with them still pending. The controller samples handed to the reads are counted too, in the test.
+
+  | Work of an update | Crossed VBLANKs | Wait first: periods, frames shown | Test first: periods, frames shown |
+  | --- | --- | --- | --- |
+  | 10 ms | none | 12, 12 | 12, 12 |
+  | 17 ms | delivered | 24, 12 | 12, 12 |
+  | 17 ms | pending | 24, 12 | 24, 12 |
+  | 35 ms | delivered | 36, 12 | 25, 12 |
+  | 35 ms | pending | 36, 12 | 36, 12 |
+  | 20 ms, then 10 ms | delivered | 18, 12 | 12, 6 |
+  | 20 ms, then 10 ms | pending | 18, 12 | 18, 12 |
+
+  So a late update costs a wait-first loop one period, and costs a test-first loop one only while the VBLANK is
+  pending. A late update by itself loses no frame. A skipped wait can: in the 20 and 10 ms row the short update after it
+  sets its own frame before the VBLANK that would have shown the late one's, and that frame is never shown. These are
+  the runtime's counts on a synthetic guest, not a PSP measurement. A title that sets its frame after the wait, or
+  with `sync` 0, is not covered, and which of these a retail title does is unmeasured.
 - **What does not change.** Never more than one update per VBLANK, and so never more than 59.94 updates a second: a
   skip needs the title's own VBLANK count to have reached 1 since the loop last cleared it, and a second visit in the
   same logic update always waits. Each update still advances the game by the 60 Hz step, so game time per update is
@@ -3579,7 +3599,8 @@ A section 9 transform admitted under this section by its own entry, as section 1
 - **What the guest can observe.**
   - Guest registers and memory: at a skipped call `$v0` is 0, as the call returns. No memory is written; the counter is
     only read.
-  - VRAM bytes: the transform writes no VRAM. After a skip, drawing can start before the next VBLANK.
+  - VRAM bytes: the transform writes no VRAM. After a skip, drawing can start before the next VBLANK, and a frame set
+    with `sync` 1 can be replaced before it is shown (the table above).
     The effect on visible frame pacing in a retail match remains unverified.
   - Readbacks: unchanged.
   - Timing the guest can measure: on a skipped wait the thread blocks for 1 us instead of until the next VBLANK start,
@@ -4029,8 +4050,8 @@ so the pad sample it reads is younger when its frame reaches the screen.
   next read, a read of two or more buffers can return an extra sample (a read of one returns the newest).
   The planner judges lateness by the deadline alone. In package 16.0.0-pre1 a held overrun can skip the flip wait
   when the counter shows a delivered edge. With delivery still pending and the counter zero, a permitted wait
-  blocks until the following edge (section 11.3.2.8). Both can be late. The verdict alone cannot establish
-  whether an update or a displayed frame was lost.
+  blocks until the following edge (section 11.3.2.8, which counts periods and shown frames for each). Both can be
+  late. The verdict alone cannot establish whether an update or a displayed frame was lost.
 - **VRAM bytes:** unchanged for the same input. A frame can show input from up to one period later than without it.
 - **Readbacks:** unchanged.
 - **Timing:** differs. A held update starts later in its period, by the hold, so the guest's system time read at its

@@ -1047,9 +1047,18 @@ void sr_perf_vblank_service(uint32_t delivered) { (void)delivered; }
  * VBLANKs its own service point delivered first (#4656). */
 unsigned g_vblank_wait_calls;
 uint32_t g_vblank_wait_owed[8];
-void sr_perf_vblank_wait(uint32_t owed_episodes) {
+uint32_t g_vblank_wait_uid;          /* the last wait's thread */
+void sr_perf_vblank_wait(uint32_t uid, uint32_t owed_episodes) {
     if (g_vblank_wait_calls < 8u) g_vblank_wait_owed[g_vblank_wait_calls] = owed_episodes;
     g_vblank_wait_calls++;
+    g_vblank_wait_uid = uid;
+}
+/* The same for a 60 FPS logic update's boundary. */
+unsigned g_update_begin_calls;
+uint32_t g_update_begin_uid;
+void sr_perf_update_begin(uint32_t uid) {
+    g_update_begin_calls++;
+    g_update_begin_uid = uid;
 }
 void sr_perf_phase_report(int force) { (void)force; }
 void sr_perf_shutdown(void) {}
@@ -75831,6 +75840,112 @@ static void test_pad_late_through_the_boundary(void) {
     pad_late_teardown();
 }
 
+/* #4715: the refused display waits under late pad sampling, each through its own handler with interrupts
+ * and dispatch turned off one at a time by the guest calls that do it. This records what the runtime
+ * does today; which refusals should end the update's measurement is the issue's open decision, and
+ * `ends` is the column that decision changes. Whatever it says, the results and their order stay: an
+ * invalid Multi count answers first, then the wait-context refusal, and a refused call never parks.
+ * A refusal that leaves the update open costs its sample only if the next boundary comes before a
+ * wait that is granted. */
+typedef struct {
+    uint32_t nid, arg0;
+    int off;                             /* 0 nothing, 1 interrupts, 2 dispatch */
+    int then_wait;                       /* a granted wait follows, or the next update's boundary */
+    uint32_t ret;
+    int called, open_after;
+} PadRefusedWait;
+static PadRefusedWait s_pad_refused;
+
+static void pad_refused_wait_body(void *arg) {
+    (void)arg;
+    PadRefusedWait *r = &s_pad_refused;
+    CpuState cpu;
+    sr_enhancement_update_begin();       /* held; the test resumes it at the end of the hold */
+    s_pad_host_ns = s_pad_vblank_ns + 18u * PAD_MS;   /* the work ran past its VBLANK */
+    memset(&cpu, 0, sizeof(cpu));
+    uint32_t token = 0u;
+    if (r->off == 1) token = sr_syscall(&cpu, NID_SCE_KERNEL_CPU_SUSPEND_INTR);
+    if (r->off == 2) token = sr_syscall(&cpu, NID_SCE_KERNEL_SUSPEND_DISPATCH_THREAD);
+    memset(&cpu, 0, sizeof(cpu));
+    cpu.r[4] = r->arg0;
+    r->ret = sr_syscall(&cpu, r->nid);
+    r->called = 1;
+    r->open_after = ace_pad_plan()->open;
+    memset(&cpu, 0, sizeof(cpu));
+    cpu.r[4] = token;
+    if (r->off == 1) (void)sr_syscall(&cpu, NID_SCE_KERNEL_CPU_RESUME_INTR);
+    if (r->off == 2) (void)sr_syscall(&cpu, NID_SCE_KERNEL_RESUME_DISPATCH_THREAD);
+    memset(&cpu, 0, sizeof(cpu));
+    if (r->then_wait) (void)sr_syscall(&cpu, NID_CNW_WAIT_VBLANK_START);
+    else sr_enhancement_update_begin();
+    s_ctrlc_parks++;
+    selftest_park_on_scheduler();
+}
+
+static void test_pad_late_refused_display_waits(void) {
+    static const struct {
+        const char *name;
+        uint32_t nid, arg0;
+        int off;
+        uint32_t ret;
+        int ends;
+    } cells[] = {
+        {"WaitVblankStart, interrupts off", NID_CNW_WAIT_VBLANK_START, 0u, 1, CNW_ERR, 1},
+        {"WaitVblankStart, dispatch off", NID_CNW_WAIT_VBLANK_START, 0u, 2, CNW_ERR, 1},
+        {"WaitVblank, interrupts off", NID_CNW_WAIT_VBLANK, 0u, 1, CNW_ERR, 0},
+        {"WaitVblank, dispatch off", NID_CNW_WAIT_VBLANK, 0u, 2, CNW_ERR, 0},
+        {"WaitVblankStartCB, interrupts off", NID_SCE_DISPLAY_WAIT_VBLANK_START_CB, 0u, 1, CNW_ERR, 0},
+        {"WaitVblankStartCB, dispatch off", NID_SCE_DISPLAY_WAIT_VBLANK_START_CB, 0u, 2, CNW_ERR, 0},
+        {"WaitVblankCB, interrupts off", NID_SCE_DISPLAY_WAIT_VBLANK_CB, 0u, 1, CNW_ERR, 0},
+        {"WaitVblankCB, dispatch off", NID_SCE_DISPLAY_WAIT_VBLANK_CB, 0u, 2, CNW_ERR, 0},
+        {"StartMulti(1), interrupts off", NID_SCE_DISPLAY_WAIT_VBLANK_START_MULTI, 1u, 1, CNW_ERR, 0},
+        {"StartMulti(1), dispatch off", NID_SCE_DISPLAY_WAIT_VBLANK_START_MULTI, 1u, 2, CNW_ERR, 0},
+        {"StartMultiCB(1), interrupts off", NID_SCE_DISPLAY_WAIT_VBLANK_START_MULTI_CB, 1u, 1, CNW_ERR, 0},
+        {"StartMultiCB(1), dispatch off", NID_SCE_DISPLAY_WAIT_VBLANK_START_MULTI_CB, 1u, 2, CNW_ERR, 0},
+        {"StartMulti(0)", NID_SCE_DISPLAY_WAIT_VBLANK_START_MULTI, 0u, 0, 0x800001feu, 0},
+        {"StartMulti(0), interrupts off", NID_SCE_DISPLAY_WAIT_VBLANK_START_MULTI, 0u, 1, 0x800001feu, 0},
+        {"StartMulti(-1), dispatch off", NID_SCE_DISPLAY_WAIT_VBLANK_START_MULTI, 0xffffffffu, 2, 0x800001feu, 0},
+        {"StartMultiCB(0x80000000)", NID_SCE_DISPLAY_WAIT_VBLANK_START_MULTI_CB, 0x80000000u, 0, 0x800001feu, 0},
+        {"StartMultiCB(-1), interrupts off", NID_SCE_DISPLAY_WAIT_VBLANK_START_MULTI_CB, 0xffffffffu, 1, 0x800001feu, 0},
+        {"StartMultiCB(0), dispatch off", NID_SCE_DISPLAY_WAIT_VBLANK_START_MULTI_CB, 0u, 2, 0x800001feu, 0},
+    };
+    for (size_t i = 0; i < sizeof cells / sizeof cells[0]; i++)
+        for (int then_wait = 0; then_wait < 2; then_wait++) {
+            pad_late_fixture();
+            const AcePadPlan *p = ace_pad_plan();
+            const uint64_t t = s_pad_vblank_ns, measured = p->measured;
+            s_pad_refused = (PadRefusedWait){cells[i].nid, cells[i].arg0, cells[i].off, then_wait, 0u, 0, 0};
+            TCB *u = liveness_start_waiter(pad_refused_wait_body, 0x2d25u, 30);
+            s_cur = -1;
+            char msg[224];
+            snprintf(msg, sizeof msg, "pad refusal, %s: the update is held first", cells[i].name);
+            expect(u && u->state == TH_WAIT_DELAY && p->held_updates == 1u, msg);
+            s_pad_host_ns = t + 12u * PAD_MS;
+            vm_run(u);
+            s_cur = -1;
+            snprintf(msg, sizeof msg, "pad refusal, %s: answers 0x%08x at once (got 0x%08x)", cells[i].name,
+                     cells[i].ret, s_pad_refused.ret);
+            expect(s_pad_refused.called && s_pad_refused.ret == cells[i].ret, msg);
+            snprintf(msg, sizeof msg, "pad refusal, %s: the measurement %s", cells[i].name,
+                     cells[i].ends ? "ends there" : "stays open");
+            expect(s_pad_refused.open_after == !cells[i].ends, msg);
+            if (then_wait) {
+                snprintf(msg, sizeof msg, "pad refusal, %s: with a granted wait after it the update is "
+                         "measured once, late, and none is lost", cells[i].name);
+                expect(u->state == TH_WAIT_OBJ && u->wait_obj == VBLANK_WAIT_OBJ && !p->open &&
+                           p->measured == measured + 1u && p->late_held == 1u && p->unmeasured == 0u, msg);
+            } else {
+                snprintf(msg, sizeof msg, "pad refusal, %s: with the next boundary after it %s",
+                         cells[i].name, cells[i].ends ? "no sample is lost" : "its sample and the warm count are lost");
+                expect(p->unmeasured == (cells[i].ends ? 0u : 1u) &&
+                           p->measured == measured + (cells[i].ends ? 1u : 0u) &&
+                           p->warm == (cells[i].ends ? ACE_PAD_WARM : 0u), msg);
+            }
+            liveness_finish_waiter(u);
+            pad_late_teardown();
+        }
+}
+
 /* #4656: a VBLANK wait reports how many VBLANKs its own service point delivered before the
  * thread registered, so a wait that found an edge due and undelivered is told from one that did
  * not. Counting only: the wait still blocks for the next edge either way.
@@ -75867,8 +75982,167 @@ static void test_vblank_wait_reports_owed_episodes(void) {
     expect(b && b->state == TH_WAIT_OBJ && b->wait_obj == VBLANK_WAIT_OBJ &&
                g_vblank_wait_calls == 1u && g_vblank_wait_owed[0] == 3u && s_vbl_count == 3u,
            "vblank wait: the wait's service point delivers the 3 owed and reports them");
+    expect(g_vblank_wait_uid == 0x2d22u, "vblank wait: the report names the waiting thread");
     liveness_finish_waiter(b);
+    /* A 60 FPS logic update's boundary is reported with its thread, with late pad sampling off and
+     * on alike, so its wait can be told from another thread's (PERF_UPDATE_WAITS).
+     * MUTANT: report it after the pad=late test -- the off case fails. */
+    for (int late = 0; late < 2; late++) {
+        if (late) {
+            pad_late_fixture();
+        } else {
+            reset_fixture();
+            sr_hle_init();
+        }
+        g_update_begin_calls = g_vblank_wait_calls = 0;
+        TCB *u = liveness_start_waiter(pad_update_then_wait_body, 0x2d23u, 30);
+        s_cur = -1;
+        expect(g_update_begin_calls == 1u && g_update_begin_uid == 0x2d23u,
+               "vblank wait: the update's boundary is reported with its thread");
+        if (late) vm_run(u);           /* the hold ends; the thread waits */
+        s_cur = -1;
+        expect(u && u->state == TH_WAIT_OBJ && g_vblank_wait_calls == 1u && g_vblank_wait_uid == 0x2d23u,
+               "vblank wait: the update's own wait is reported with the same thread");
+        liveness_finish_waiter(u);
+        if (late) pad_late_teardown();
+    }
+    sr_perf_enabled = 0;
+    g_update_begin_calls = 0;
+    sr_enhancement_update_begin();
+    expect(g_update_begin_calls == 0u, "vblank wait: with the counters off no boundary is reported");
     sr_perf_enabled = saved_enabled;
+}
+
+/* #4716: what a flip wait really costs, counted and not inferred. One guest thread runs logic updates
+ * on the production scheduler, controller and display calls: it reads its pad, works for a set guest
+ * time, sets its frame for the next VBLANK (sync 1) and runs its flip wait, either as the title's own
+ * loop (wait, then test the count of delivered VBLANKs) or with the test first
+ * (vblank_wait_test_first, whose accepted skip is sr_enhancement_wait_skip). The count of delivered
+ * VBLANKs stands for the title's VBLANK handler, which adds one for each. `pending` leaves every
+ * VBLANK that comes due in the work to the wait's own service point; otherwise one service point ends
+ * the work. The same work is run each way, so a difference is the wait's. */
+#define FLIP_UPDATES 12u
+typedef struct {
+    uint32_t work_us[2];                 /* the work of even and of odd updates */
+    int test_first, pending;
+    uint32_t samples, updates, flips, blocked, skipped;
+    int done;
+} FlipWaitRun;
+static FlipWaitRun s_flip_run;
+
+static void flip_wait_body(void *arg) {
+    (void)arg;
+    FlipWaitRun *r = &s_flip_run;
+    uint64_t cleared = s_vbl_count;
+    for (uint32_t u = 0; u < FLIP_UPDATES; u++) {
+        r->samples += ctrlc_call(NID_SCE_CTRL_READ_BUFFER_POSITIVE, CTRL_OK_BUF, 64u);
+        s_vtime_us += r->work_us[u & 1u];
+        if (!r->pending) {
+            vtime_refresh();
+            scheduler_service_pending();
+        }
+        pad_setfb(0x04000000u + (u % 3u) * 0x44000u, 1u);
+        r->flips++;
+        CpuState cpu;
+        memset(&cpu, 0, sizeof(cpu));
+        if (r->test_first && s_vbl_count != cleared && sr_enhancement_wait_skip(&cpu, "SYNTH", 0u)) {
+            r->skipped++;
+        } else {
+            do {
+                memset(&cpu, 0, sizeof(cpu));
+                (void)sr_syscall(&cpu, NID_CNW_WAIT_VBLANK_START);
+                r->blocked++;
+            } while (s_vbl_count == cleared);
+        }
+        cleared = s_vbl_count;
+        r->updates++;
+    }
+    r->done = 1;
+    s_ctrlc_parks++;
+    selftest_park_on_scheduler();
+}
+
+static void test_flip_wait_cost_is_counted(void) {
+    /* periods: VBLANKs from the first update's start to the last one's end. samples: controller
+     * samples the pad reads were handed. shown: frames that reached the host's present. */
+    static const struct {
+        const char *name;
+        uint32_t work_us[2];
+        int test_first, pending;
+        uint32_t periods, samples, blocked, skipped, shown;
+    } cells[] = {
+        /* The work crosses no VBLANK: both ways wait for the next one, one period an update. */
+        {"10 ms, wait first", {10000u, 10000u}, 0, 0, 12u, 12u, 12u, 0u, 12u},
+        {"10 ms, test first", {10000u, 10000u}, 1, 0, 12u, 12u, 12u, 0u, 12u},
+        /* It crosses one. Wait first costs one period more an update; test first does not, once the
+         * VBLANK has been delivered. */
+        {"17 ms, wait first", {17000u, 17000u}, 0, 0, 24u, 23u, 12u, 0u, 12u},
+        {"17 ms, test first", {17000u, 17000u}, 1, 0, 12u, 12u, 0u, 12u, 12u},
+        /* Undelivered, it is not in the title's count: both ways wait for the one after it. */
+        {"17 ms, wait first, pending", {17000u, 17000u}, 0, 1, 24u, 23u, 12u, 0u, 12u},
+        {"17 ms, test first, pending", {17000u, 17000u}, 1, 1, 24u, 23u, 12u, 0u, 12u},
+        /* It crosses two. Test first runs the 420 ms of work in 25 periods. */
+        {"35 ms, wait first", {35000u, 35000u}, 0, 0, 36u, 34u, 12u, 0u, 12u},
+        {"35 ms, test first", {35000u, 35000u}, 1, 0, 25u, 24u, 0u, 12u, 12u},
+        {"35 ms, wait first, pending", {35000u, 35000u}, 0, 1, 36u, 34u, 12u, 0u, 12u},
+        {"35 ms, test first, pending", {35000u, 35000u}, 1, 1, 36u, 34u, 12u, 0u, 12u},
+        /* A late update and then a short one. Test first loses no period and no update, but the short
+         * update sets its frame before the VBLANK that would have shown the late one's: half of the
+         * frames are never shown. Wait first shows every frame and takes half as long again. */
+        {"20 and 10 ms, wait first", {20000u, 10000u}, 0, 0, 18u, 18u, 12u, 0u, 12u},
+        {"20 and 10 ms, test first", {20000u, 10000u}, 1, 0, 12u, 12u, 6u, 6u, 6u},
+        {"20 and 10 ms, wait first, pending", {20000u, 10000u}, 0, 1, 18u, 18u, 12u, 0u, 12u},
+        {"20 and 10 ms, test first, pending", {20000u, 10000u}, 1, 1, 18u, 18u, 12u, 0u, 12u},
+    };
+    for (size_t i = 0; i < sizeof cells / sizeof cells[0]; i++) {
+        reset_fixture();
+        sr_hle_init();
+        sr_hle_test_ctrl_sampling_reset();
+        sr_hle_test_ctrl_ring_reset();
+        (void)ctrlc_call(NID_SCE_CTRL_READ_BUFFER_POSITIVE, CTRL_OK_BUF, 64u);   /* the power-on sample */
+        s_test_gui_on = 1;
+        s_pace_on = 0;
+        s_vtime_us = 0u;
+        s_vbl_next_us = 0u;                /* a VBLANK now: the first update starts right after it */
+        s_vbl_event_period_rem = 0u;
+        scheduler_latch_due_events();
+        scheduler_service_pending();
+        const uint64_t first = s_vbl_count;
+        memset(&s_flip_run, 0, sizeof s_flip_run);
+        s_flip_run.work_us[0] = cells[i].work_us[0];
+        s_flip_run.work_us[1] = cells[i].work_us[1];
+        s_flip_run.test_first = cells[i].test_first;
+        s_flip_run.pending = cells[i].pending;
+        const unsigned long shown_before = s_test_gui_present_calls;
+        TCB *t = liveness_start_waiter(flip_wait_body, 0x2d24u, 30);
+        for (unsigned turn = 0; t && !s_flip_run.done && turn < 200u; turn++) {
+            s_cur = -1;
+            if (t->state == TH_WAIT_OBJ) {
+                sched_turbo_advance_to_vblank();
+            } else {                       /* a skip's 1 us */
+                if (t->wake > s_vtime_us) s_vtime_us = t->wake;
+                vtime_refresh();
+                scheduler_service_pending();
+            }
+            vm_run(t);
+        }
+        s_cur = -1;
+        const uint64_t periods = s_vbl_count - first;
+        sched_turbo_advance_to_vblank();   /* the last frame set is shown at the next VBLANK */
+        const unsigned long shown = s_test_gui_present_calls - shown_before;
+        char msg[320];
+        snprintf(msg, sizeof msg,
+                 "flip wait, %s: %u periods, %u samples, %u waits, %u skips, %u frames shown "
+                 "(got %llu, %u, %u, %u, %lu)", cells[i].name, cells[i].periods, cells[i].samples,
+                 cells[i].blocked, cells[i].skipped, cells[i].shown, (unsigned long long)periods,
+                 s_flip_run.samples, s_flip_run.blocked, s_flip_run.skipped, shown);
+        expect(s_flip_run.done && s_flip_run.updates == FLIP_UPDATES && s_flip_run.flips == FLIP_UPDATES &&
+                   periods == cells[i].periods && s_flip_run.samples == cells[i].samples &&
+                   s_flip_run.blocked == cells[i].blocked && s_flip_run.skipped == cells[i].skipped &&
+                   shown == cells[i].shown, msg);
+        liveness_finish_waiter(t);
+    }
+    reset_fixture();
 }
 
 static void test_ctrl_sampling_contract(void) {
@@ -87159,7 +87433,9 @@ static int hle_selftest_main(int argc, char **argv) {
     test_bulk_clock_reads_are_side_effect_free();
     test_display_queries_do_not_progress_display();
     test_vcount_tracks_elapsed_source_periods();
+    test_pad_late_refused_display_waits();
     test_vblank_wait_reports_owed_episodes();
+    test_flip_wait_cost_is_counted();
     test_vcount_freezes_while_cpu_interrupts_are_masked();
     test_vcount_credits_one_deferred_period_on_resume();
     test_route_observer_waits_for_guest_scanout_state();

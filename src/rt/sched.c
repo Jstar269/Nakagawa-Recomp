@@ -1620,7 +1620,8 @@ static void sched_vblank_block(void) {
     /* Counters only (#4656): a service point that delivered a VBLANK here found it due and not yet
      * delivered, so the caller waits for the next edge, a period more than it would have if that
      * edge had been delivered when it came due. The count reads no state the wait uses. */
-    if (sr_perf_enabled) sr_perf_vblank_wait((uint32_t)(s_vblank_episodes_served - served_before));
+    if (sr_perf_enabled)
+        sr_perf_vblank_wait(sched_current_uid(), (uint32_t)(s_vblank_episodes_served - served_before));
     sched_block_on(VBLANK_WAIT_OBJ);
 }
 
