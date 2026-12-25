@@ -1753,6 +1753,91 @@ static void test_grid_icon_is_named_in_the_shortcut(void) {
     }
 }
 
+/* #2810: one picture the player chose, in a slot no PSP picture fits. The person's own picture
+   stays until they say yes. */
+static void test_grid_picture_the_player_chose(void) {
+    char steam[NK_MAX_PATH], vdf[NK_MAX_PATH * 2], backup[NK_MAX_PATH], path[NK_MAX_PATH * 2];
+    char other[NK_MAX_PATH * 2], orig[NK_MAX_PATH * 2];
+    uint8_t chosen[2048], own[2048], icon0[2048];
+    const size_t chosen_len = make_synthetic_png(6u, 9u, 1u, 2u, 3u, 255u, chosen, sizeof(chosen));
+    const size_t own_len = make_synthetic_png(6u, 9u, 9u, 9u, 9u, 255u, own, sizeof(own));
+    const size_t icon0_len = make_synthetic_png(9u, 5u, 4u, 5u, 6u, 255u, icon0, sizeof(icon0));
+    const uint32_t new_id = nk_steam_shortcut_app_id(kGameA.exe, kGameA.app_name);
+    NkSteamGridArt art = {icon0, icon0_len, NULL, 0u};
+    NkSteamGridResult res;
+    NkSteamChange ch;
+
+    CHECK(strcmp(nk_steam_grid_slot_suffix(NK_STEAM_GRID_SLOT_PORTRAIT), "p.png") == 0 &&
+              strcmp(nk_steam_grid_slot_suffix(NK_STEAM_GRID_SLOT_LOGO), "_logo.png") == 0,
+          "portrait and logo suffixes");
+    art_account("steam_art_chosen", "30040", steam, sizeof(steam), vdf, sizeof(vdf));
+#define PUT(slot, bytes, size, running, how)                                                   \
+    nk_steam_write_grid_picture(steam, "30040", &kGameA, slot, bytes, size, running, how, &res)
+    CHECK_STATUS(PUT(NK_STEAM_GRID_SLOT_PORTRAIT, chosen, chosen_len, is_running_yes,
+                     NK_STEAM_GRID_OVERWRITE),
+                 NK_STEAM_ERR_STEAM_RUNNING, "nothing is written while Steam runs");
+    CHECK_STATUS(PUT(NK_STEAM_GRID_SLOT_PORTRAIT, chosen, chosen_len - 1u, is_running_no,
+                     NK_STEAM_GRID_OVERWRITE),
+                 NK_STEAM_ERR_CORRUPT, "a cut PNG is refused");
+    CHECK_STATUS(PUT(NK_STEAM_GRID_SLOT_PORTRAIT, chosen, chosen_len, is_running_no,
+                     NK_STEAM_GRID_KEEP_EXISTING),
+                 NK_STEAM_ERR_ARGUMENT, "the caller asks or overwrites, never keeps silently");
+    CHECK(res.grid_dir[0] == '\0', "a refused write names no folder");
+
+    /* Before the game is in Steam: the file is under the ID the new entry will get, and adding
+       the game keeps it. */
+    CHECK_STATUS(PUT(NK_STEAM_GRID_SLOT_PORTRAIT, chosen, chosen_len, is_running_no,
+                     NK_STEAM_GRID_FAIL_IF_EXISTS),
+                 NK_STEAM_OK, "the portrait slot takes the picture");
+    CHECK(res.app_id == new_id && res.written_mask == NK_STEAM_GRID_SLOT_PORTRAIT,
+          "under the shortcut's own ID");
+    grid_file_in(path, sizeof(path), res.grid_dir, new_id, "p.png");
+    CHECK(file_is(path, chosen, chosen_len), "byte for byte");
+    CHECK_STATUS(PUT(NK_STEAM_GRID_SLOT_ICON, chosen, chosen_len, is_running_no,
+                     NK_STEAM_GRID_OVERWRITE),
+                 NK_STEAM_ERR_NOT_FOUND, "an icon no entry names is not written");
+    CHECK_STATUS(nk_steam_add_for_account_with_art(steam, "30040", &kGameA, is_running_no,
+                                                   "20261224-100000", backup, sizeof(backup), &ch,
+                                                   &art, NK_STEAM_GRID_KEEP_EXISTING, &res),
+                 NK_STEAM_OK, "add the game");
+    CHECK(file_is(path, chosen, chosen_len), "adding the game keeps the portrait");
+    CHECK_STATUS(PUT(NK_STEAM_GRID_SLOT_ICON, chosen, chosen_len, is_running_no,
+                     NK_STEAM_GRID_FAIL_IF_EXISTS),
+                 NK_STEAM_ERR_EXISTS, "the entry's icon is there: ask");
+
+    /* The person's own picture: asked about, untouched until yes, then replaced with no
+       leftover. */
+    CHECK(write_bytes(path, own, own_len), "the person's own portrait");
+    CHECK_STATUS(PUT(NK_STEAM_GRID_SLOT_PORTRAIT, chosen, chosen_len, is_running_no,
+                     NK_STEAM_GRID_FAIL_IF_EXISTS),
+                 NK_STEAM_ERR_EXISTS, "a picture is there: ask");
+    CHECK(file_is(path, own, own_len), "it stays until yes");
+    snprintf(orig, sizeof(orig), "%s.nakagawa-orig", path);
+    CHECK(write_bytes(orig, own, own_len), "a rollback copy an earlier run left");
+    CHECK_STATUS(PUT(NK_STEAM_GRID_SLOT_PORTRAIT, chosen, chosen_len, is_running_no,
+                     NK_STEAM_GRID_OVERWRITE),
+                 NK_STEAM_ERR_BACKUP, "an earlier copy is never written over");
+    CHECK(file_is(path, own, own_len) && file_is(orig, own, own_len), "both stay");
+    (void)nk_remove_utf8(orig);
+    CHECK_STATUS(PUT(NK_STEAM_GRID_SLOT_PORTRAIT, chosen, chosen_len, is_running_no,
+                     NK_STEAM_GRID_OVERWRITE),
+                 NK_STEAM_OK, "yes replaces it");
+    CHECK(file_is(path, chosen, chosen_len) && nk_platform_path_missing(orig),
+          "and the rollback copy goes");
+
+    /* The person's own JPEG in the slot: never touched, and no second file beside it. */
+    grid_file_in(other, sizeof(other), res.grid_dir, new_id, "_logo.jpg");
+    grid_file_in(path, sizeof(path), res.grid_dir, new_id, "_logo.png");
+    CHECK(write_bytes(other, own, own_len), "the person's own logo.jpg");
+    CHECK_STATUS(PUT(NK_STEAM_GRID_SLOT_LOGO, chosen, chosen_len, is_running_no,
+                     NK_STEAM_GRID_OVERWRITE),
+                 NK_STEAM_ERR_UNSUPPORTED, "a JPEG in the slot stops it, even after yes");
+    CHECK(path_matches(res.failed_path, other) && file_is(other, own, own_len) &&
+              nk_platform_path_missing(path),
+          "it is named and left alone");
+#undef PUT
+}
+
 int main(void) {
     native_test_create_root("steam_shortcuts");
     snprintf(g_root, sizeof(g_root), "%s", native_test_get_root());
@@ -1783,6 +1868,7 @@ int main(void) {
     test_grid_writes_and_reads_back();
     test_grid_steam_running_and_overwrite_guards();
     test_grid_invalid_pngs_and_rollback();
+    test_grid_picture_the_player_chose();
     test_add_for_account_with_art_and_rollback();
     test_grid_each_title_gets_its_own_app_id();
     test_grid_failed_restore_keeps_the_backup();

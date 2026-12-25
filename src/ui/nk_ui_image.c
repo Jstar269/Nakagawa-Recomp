@@ -5,7 +5,8 @@
    the player, ICON0.PNG / PIC1.PNG read at run time from the user's own disc
    and the opt-in cover art downloaded from thumbnails.libretro.com and cached
    on disk (src/player/cover_art.h; at most 8 MB and 2048 px a side, see
-   player_ui_art_decode_cover). Decoding is stb_image (third_party/stb, used under its public-domain
+   player_ui_art_decode_cover), and the Steam artwork the user picked from
+   SteamGridDB (src/player/steam_art.h, with caps of its own). Decoding is stb_image (third_party/stb, used under its public-domain
    option), built for PNG only from memory. The limits are checked against the
    PNG header before any pixel is decoded, and every buffer stb_image allocates
    is held to what an image of the header's size can need, so a hostile or

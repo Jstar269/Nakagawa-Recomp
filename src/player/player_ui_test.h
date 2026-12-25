@@ -275,6 +275,14 @@ void player_ui_test_report_open_url(const char *url);
 void player_ui_test_report_copied_details(bool copied, const char *report);
 PackageHttpOpen player_ui_test_update_transport(void);
 PackageHttpOpen player_ui_test_cover_art_transport(void);
+/* Steam artwork (#2810): every request answered from NK_UI_TEST_STEAM_ART_DIR, never sent. */
+NkSteamArtGet player_ui_test_steam_art_get(void);
+/* And its key's store: the file NK_UI_TEST_STEAM_ART_STORE names, so that a next run finds the
+   key, or no store without it. Never the PC's credential store. */
+bool player_ui_test_steam_art_store_available(void);
+bool player_ui_test_steam_art_store_read(char *key, size_t key_size);
+bool player_ui_test_steam_art_store_write(const char *key);
+bool player_ui_test_steam_art_store_delete(void);
 PackageHttpOpen player_ui_test_adhoc_list_transport(void);
 PackageHttpOpen player_ui_test_adhoc_status_transport(void);
 bool player_ui_test_adhoc_list_no_transport(void);
@@ -434,6 +442,17 @@ static inline void player_ui_test_report_copied_details(bool copied, const char 
 }
 static inline PackageHttpOpen player_ui_test_update_transport(void) { return NULL; }
 static inline PackageHttpOpen player_ui_test_cover_art_transport(void) { return NULL; }
+static inline NkSteamArtGet player_ui_test_steam_art_get(void) { return NULL; }
+static inline bool player_ui_test_steam_art_store_available(void) { return false; }
+static inline bool player_ui_test_steam_art_store_read(char *key, size_t key_size) {
+    (void)key; (void)key_size;
+    return false;
+}
+static inline bool player_ui_test_steam_art_store_write(const char *key) {
+    (void)key;
+    return false;
+}
+static inline bool player_ui_test_steam_art_store_delete(void) { return false; }
 static inline PackageHttpOpen player_ui_test_adhoc_list_transport(void) { return NULL; }
 static inline PackageHttpOpen player_ui_test_adhoc_status_transport(void) { return NULL; }
 static inline bool player_ui_test_adhoc_list_no_transport(void) { return false; }

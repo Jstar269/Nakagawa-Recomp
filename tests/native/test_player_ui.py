@@ -5382,6 +5382,10 @@ class NativePlayerUiTests(unittest.TestCase):
     SETTINGS_DISCORD = str(0x4556)
     DISCORD_ROW_DOWNS = ("KEY_DOWN", "WAIT_MS=50") if sys.platform == "win32" else ()
     DISCORD_ROW_FOCUS = (str(0x4556),) if sys.platform == "win32" else ()
+    # The Steam artwork row (#2810), only where Add to Steam can work.
+    STEAM_ART_HOST = sys.platform == "win32" or sys.platform.startswith("linux")
+    STEAM_ART_ROW_DOWNS = ("KEY_DOWN", "WAIT_MS=50") if STEAM_ART_HOST else ()
+    STEAM_ART_ROW_FOCUS = (str(0x45D0),) if STEAM_ART_HOST else ()
 
     def test_next_ui_first_launch_nickname_prompt(self) -> None:
         """#2197: the first launch asks for a nickname once. Skip (Esc) keeps the neutral
@@ -5655,7 +5659,8 @@ class NativePlayerUiTests(unittest.TestCase):
         self.assertIn(f"MOUSE_ON control={cheat_db} outside window", str(run["stderr"]))
         self.assertIn("Invalid synthetic event script", str(run["stderr"]), run["stdout"])
 
-        rows_below = (8 if os.name == "nt" else 7) + len(self.DISCORD_ROW_FOCUS)
+        rows_below = ((8 if os.name == "nt" else 7) +
+                      len(self.DISCORD_ROW_FOCUS + self.STEAM_ART_ROW_FOCUS))
         scroll = ("KEY_DOWN", "WAIT_MS=40") * rows_below + laid_out
         visible = self.next_ui_run("online-settings", laid_out + scroll + aim,
                                     settings=settings, **compact)
@@ -5929,19 +5934,20 @@ class NativePlayerUiTests(unittest.TestCase):
         self.assertEqual(stale_frames[0]["online_play"], "0")
 
         # Focus moves Developer -> (Discord status, on Windows) -> Nickname -> Online play ->
-        # Local play -> Download cover art -> News -> Cheats.
+        # Local play -> Download cover art -> (Steam artwork, on Windows and Linux) -> News -> Cheats.
         order = self.next_ui_run(
             "online-settings",
             ("WAIT_MS=100",) + self.DISCORD_ROW_DOWNS +
             ("KEY_DOWN", "WAIT_MS=50", "KEY_DOWN", "WAIT_MS=50", "KEY_DOWN", "WAIT_MS=50",
-             "KEY_DOWN", "WAIT_MS=50", "KEY_DOWN", "WAIT_MS=50", "KEY_DOWN", "WAIT_MS=100"),
+             "KEY_DOWN", "WAIT_MS=50", "KEY_DOWN", "WAIT_MS=50") + self.STEAM_ART_ROW_DOWNS +
+            ("KEY_DOWN", "WAIT_MS=100"),
             settings={"nickname": "Player", "nickname_asked": True},
         )
         self.assertEqual(
             self.focus_trail(order),
             [focus["developer"], *self.DISCORD_ROW_FOCUS, self.SETTINGS_NICKNAME,
              focus["online_play"], focus["local_play_toggle"], focus["cover_art"],
-             self.SETTINGS_NEWS, self.SETTINGS_CHEATS],
+             *self.STEAM_ART_ROW_FOCUS, self.SETTINGS_NEWS, self.SETTINGS_CHEATS],
         )
 
     # The nickname editor's on-screen keyboard (#2197): its first letter, q, is where it opens.
@@ -6645,7 +6651,7 @@ class NativePlayerUiTests(unittest.TestCase):
         focus = self.SETTINGS_FOCUS
         to_switch = (("WAIT_MS=100",) + self.TO_SETTINGS_BUTTONS +
                      ("KEY_LEFT", "KEY_RETURN", "WAIT_MS=100", "WAIT_LAID_OUT=5000") +
-                     ("KEY_DOWN",) * (7 + len(self.DISCORD_ROW_FOCUS)) +
+                     ("KEY_DOWN",) * (7 + len(self.DISCORD_ROW_FOCUS + self.STEAM_ART_ROW_FOCUS)) +
                      ("WAIT_MS=100", "KEY_RETURN", "WAIT_MS=200"))
         not_now = self.next_ui_run("settings", to_switch + ("KEY_RETURN", "WAIT_MS=200"))
         said = self.achievements_said(not_now)
@@ -6658,9 +6664,10 @@ class NativePlayerUiTests(unittest.TestCase):
             return
         at = trail.index(self.SETTINGS_ACHIEVEMENTS)
         self.assertEqual(
-            trail[at - 7 - len(self.DISCORD_ROW_FOCUS):at + 2],
+            trail[at - 7 - len(self.DISCORD_ROW_FOCUS + self.STEAM_ART_ROW_FOCUS):at + 2],
             [focus["developer"], *self.DISCORD_ROW_FOCUS, self.SETTINGS_NICKNAME,
              focus["online_play"], focus["local_play_toggle"], self.SETTINGS_COVER_ART,
+             *self.STEAM_ART_ROW_FOCUS,
              self.SETTINGS_NEWS, self.SETTINGS_CHEATS, self.SETTINGS_ACHIEVEMENTS,
              self.ACHIEVEMENTS_NOT_NOW],
             "the keyboard reaches the Achievements switch, and the card opens on NOT NOW")
@@ -6801,7 +6808,7 @@ class NativePlayerUiTests(unittest.TestCase):
         """Settings, then Online and developer, then a press on the Achievements switch."""
         return (("WAIT_MS=100",) + self.TO_SETTINGS_BUTTONS +
                 ("KEY_LEFT", "KEY_RETURN", "WAIT_MS=100", "WAIT_LAID_OUT=5000") +
-                ("KEY_DOWN",) * (7 + len(self.DISCORD_ROW_FOCUS)) +
+                ("KEY_DOWN",) * (7 + len(self.DISCORD_ROW_FOCUS + self.STEAM_ART_ROW_FOCUS)) +
                 ("WAIT_MS=100", "KEY_RETURN", "WAIT_MS=200"))
 
     def achievements_sign_in_from_files(self, answer: bytes | None,
@@ -8442,6 +8449,154 @@ class NativePlayerUiTests(unittest.TestCase):
         self.assertNotIn("=unknown", stdout)
         self.assertIn("next_ui_build_cache shared=0 KB|tools=1 KB|covers=0 KB", stdout)
 
+    @unittest.skipUnless(sys.platform.startswith("linux"),
+                         "the run's own Steam folder is found through $HOME, on Linux")
+    def test_next_ui_steam_artwork_from_the_key_to_steams_folder(self) -> None:
+        """#2810: with no key and the setting off, Find artwork's Search sends nothing. The page in
+        Settings takes the key, shown as stars, and turns the setting on; then each press sends one
+        request, the key goes to the API host only, and the picked picture is written to the
+        portrait slot, where the person's own picture stays until Replace. The key is in no output
+        and no file of the run."""
+        key = "synthetic-steamgriddb-key"
+        picture = png_pixel(10, 20, 30)
+        with tempfile.TemporaryDirectory(prefix=".steam-art-", dir=ROOT) as tmp:
+            scratch = Path(tmp)
+            answers = scratch / "steamgriddb"
+            answers.mkdir()
+            (answers / "search.json").write_text(json.dumps(
+                {"success": True, "data": [{"id": 77, "name": "Synthetic Game"}]}), encoding="utf-8")
+            (answers / "grids.json").write_text(json.dumps(
+                {"success": True, "data": [{"id": 1, "width": 1, "height": 1, "author": {"name": "A"},
+                                            "url": "https://cdn2.steamgriddb.com/grid/one.png"}]}),
+                encoding="utf-8")
+            (answers / "one.png").write_bytes(picture)
+            home = scratch / "home"
+            grid = home / ".local/share/Steam/userdata/20002/config/grid"
+            grid.mkdir(parents=True)
+            env = {"NK_UI_TEST_STEAM_ART_DIR": str(answers), "HOME": str(home)}
+            wait = ("WAIT_MS=150",)
+            def press(*keys: str) -> tuple[str, ...]:
+                return tuple(event for name in keys for event in (name, "WAIT_MS=150"))
+            # From the library: the game's page, Add to Steam (left of Build for Android), Find
+            # artwork (right of Add to Steam), and its Search, which has the focus.
+            to_find = (("WAIT_MS=1000", "KEY_RETURN", "WAIT_MS=300", *self.DOWN_PAST_FONTS) +
+                       press("KEY_DOWN", "KEY_LEFT", "KEY_RETURN", "KEY_RIGHT", "KEY_RETURN"))
+            off = self.run_player("library", to_find + press("KEY_RETURN"), wait_background=True,
+                                  library_titles=1, env_extra=env, timeout=120.0)
+            off_frames = off["frames"]
+            assert isinstance(off_frames, list)
+            self.assertEqual((off_frames[-1]["next_route"], off_frames[-1]["next_focus"]),
+                             ("17", str(0x4494)), "Find artwork is open on Search")
+            self.assertNotIn("steam_art_request", str(off["stdout"]))
+
+            turn_on = (wait + ("KEY_DOWN", "WAIT_MS=50") * 5 +
+                       press("KEY_RETURN", "KEY_UP", "KEY_RETURN", f"TEXT={key}", "KEY_RETURN",
+                             "KEY_RETURN", "KEY_ESCAPE", "KEY_ESCAPE", "KEY_ESCAPE"))
+            use = press("KEY_RETURN", "KEY_RETURN", "KEY_RETURN", "KEY_RETURN")
+            run = self.run_player("online-settings", turn_on + to_find + use, wait_background=True,
+                                  library_titles=1, env_extra=env, timeout=120.0)
+            stdout = str(run["stdout"])
+            requests = re.findall(r"steam_art_request=(\S+) allow=(\S+) key=(\d)", stdout)
+            api = "https://www.steamgriddb.com/api/v2/"
+            self.assertEqual([(host, sent) for _, host, sent in requests],
+                             [("www.steamgriddb.com", "1"), ("www.steamgriddb.com", "1"),
+                              ("cdn2.steamgriddb.com", "0")], stdout[-3000:])
+            self.assertTrue(requests[0][0].startswith(api + "search/autocomplete/"))
+            self.assertTrue(requests[1][0].startswith(api + "grids/game/77?"))
+            self.assertEqual(requests[2][0], "https://cdn2.steamgriddb.com/grid/one.png")
+            saved = list(grid.iterdir())
+            self.assertEqual([path.name.endswith("p.png") for path in saved], [True], saved)
+            self.assertEqual(saved[0].read_bytes(), picture)
+            settings = run["settings"]
+            assert isinstance(settings, dict)
+            self.assertIs(settings.get("steam_artwork"), True)
+            for text in (stdout, str(run.get("stderr", "")), json.dumps(settings)):
+                self.assertNotIn(key, text)
+
+            # The person's own picture there: asked, and kept by Enter (Keep it has the focus).
+            saved[0].write_bytes(b"the person's own picture")
+            self.run_player("online-settings", turn_on + to_find + use + press("KEY_RETURN"),
+                            wait_background=True, library_titles=1, env_extra=env, timeout=120.0)
+            self.assertEqual(saved[0].read_bytes(), b"the person's own picture")
+            self.run_player("online-settings",
+                            turn_on + to_find + use + press("KEY_RIGHT", "KEY_RETURN"),
+                            wait_background=True, library_titles=1, env_extra=env, timeout=120.0)
+            self.assertEqual([path.read_bytes() for path in grid.iterdir()], [picture])
+
+    @unittest.skipUnless(STEAM_ART_HOST, "the Steam artwork row is there only where Add to Steam can work")
+    def test_next_ui_steam_artwork_says_the_key_is_kept_only_when_it_is(self) -> None:
+        """#2810: the page says that the key is in the store only when the store gives it back. The
+        store is a file of the run's own, so that each run after the first is a restart.
+        Failing before: with the setting off, a key that was typed and saved nowhere "is kept", and
+        after a restart it was gone, or the one before it was back."""
+        first, second, third = "synthetic-key-a", "synthetic-key-b2", "synthetic-key-c"
+        kept = "Your key is kept in Windows Credential Manager."
+        refused = "Windows couldn't save your key, so it's kept only until you close Nakagawa."
+        prefix = "[PLAYER_UI_TEST] page_text "
+
+        def press(*keys: str) -> tuple[str, ...]:
+            return tuple(event for name in keys for event in (name, "WAIT_MS=150"))
+        open_page = ("WAIT_MS=150", *self.DISCORD_ROW_DOWNS, *(("KEY_DOWN", "WAIT_MS=50") * 5),
+                     *press("KEY_RETURN"))
+        # The page opens on Not now, or Back; the key's row is above it.
+        def typed(key: str) -> tuple[str, ...]:
+            return press("KEY_UP", "KEY_RETURN", f"TEXT={key}", "KEY_RETURN")
+        with tempfile.TemporaryDirectory(prefix=".steam-art-", dir=ROOT) as tmp:
+            store = Path(tmp) / "store"
+
+            def page(*events: str, on: bool = False, refuses: bool = False) -> str:
+                run = self.run_player(
+                    "online-settings", open_page + events, wait_background=True, timeout=120.0,
+                    settings={"nickname": "Player", "nickname_asked": True, "steam_artwork": on},
+                    env_extra={"NK_UI_TEST_STEAM_ART_STORE": str(store), "NK_UI_TEST_PAGE_TEXT": "1",
+                               "NK_UI_TEST_STEAM_ART_STORE_REFUSES": "1" if refuses else "0"})
+                for text in (str(run["stdout"]), str(run.get("stderr", "")), json.dumps(run["settings"])):
+                    for key in (first, second, third):
+                        self.assertNotIn(key, text)
+                shown = [line for line in str(run["stdout"]).splitlines() if line.startswith(prefix)][-1]
+                self.assertIn("API KEY:", shown)
+                return shown
+
+            # Off, nothing saved yet: the key is the page's, and nothing says otherwise.
+            shown = page(*typed(first))
+            self.assertIn("API KEY: ***", shown)
+            self.assertIn("TURN ON", shown)
+            self.assertNotIn(kept, shown)
+            self.assertNotIn(refused, shown)
+            self.assertFalse(store.exists())
+            # A restart: it is gone, as the page never said otherwise.
+            self.assertIn("API KEY: ENTER", page())
+            # Turn on (it has the focus after the key) saves it, and the page says so.
+            shown = page(*typed(first), *press("KEY_RETURN"))
+            self.assertIn("TURN OFF", shown)
+            self.assertIn(kept, shown)
+            self.assertEqual(store.read_text(encoding="utf-8"), first)
+            # A restart, still on: the store gives it back.
+            self.assertIn(kept, page(on=True))
+            # Turned off, another key is typed: it takes the first one's place in the store, and
+            # after a restart, with the setting still off, it is the one that is there.
+            shown = page(*press("KEY_RIGHT", "KEY_RETURN"), *typed(second), on=True)
+            self.assertIn("TURN ON", shown)
+            self.assertIn(kept, shown)
+            self.assertEqual(store.read_text(encoding="utf-8"), second)
+            shown = page()
+            self.assertIn("API KEY: " + "*" * len(second), shown)
+            self.assertIn(kept, shown)
+            # A store that keeps its old key and takes no new one: never "kept", on or off, and
+            # not when the page is opened again either.
+            again = (*press("KEY_ESCAPE", "KEY_RETURN"),)
+            for on in (False, True):
+                for more in ((), again):
+                    with self.subTest(on=on, opened_again=bool(more)):
+                        shown = page(*typed(third), *more, on=on, refuses=True)
+                        self.assertIn(refused, shown)
+                        self.assertNotIn(kept, shown)
+            self.assertEqual(store.read_text(encoding="utf-8"), second)
+            # Remove key empties the store.
+            shown = page(*press("KEY_RIGHT", "KEY_RETURN"))
+            self.assertIn("API KEY: ENTER", shown)
+            self.assertFalse(store.exists())
+
     def test_next_ui_cover_art_opt_in_and_refresh(self) -> None:
         """#2632: cover art download is off by default, opt-in via Settings > Online and
         developer (naming thumbnails.libretro.com), matched by exact Redump name with
@@ -8623,10 +8778,10 @@ class NativePlayerUiTests(unittest.TestCase):
         if isinstance(untouched["settings"], dict):
             self.assertIsNot(untouched["settings"].get("cheats"), True)
         # Developer -> Discord status (Windows) -> Nickname -> Online play -> Local play
-        # -> Download cover art -> News -> Cheats.
+        # -> Download cover art -> Steam artwork (Windows and Linux) -> News -> Cheats.
         turned_on = self.next_ui_run(
             "online-settings",
-            ("WAIT_MS=100",) + self.DISCORD_ROW_DOWNS + ("KEY_DOWN",) * 6
+            ("WAIT_MS=100",) + self.DISCORD_ROW_DOWNS + self.STEAM_ART_ROW_DOWNS + ("KEY_DOWN",) * 6
             + ("KEY_RETURN", "WAIT_MS=200", "KEY_ESCAPE", "WAIT_MS=100"),
         )
         saved = turned_on["settings"]
@@ -8648,7 +8803,8 @@ class NativePlayerUiTests(unittest.TestCase):
                       "WAIT_MS=500")
         # The rows under Developer mode; the switch for Achievements is disabled off Windows, and
         # a Windows build has the Discord status row (#4896).
-        rows_below = (8 if os.name == "nt" else 7) + len(self.DISCORD_ROW_FOCUS)
+        rows_below = ((8 if os.name == "nt" else 7) +
+                      len(self.DISCORD_ROW_FOCUS + self.STEAM_ART_ROW_FOCUS))
         to_last_row = ("KEY_DOWN", "WAIT_MS=40") * rows_below
         for text_size in (100, 150):
             settings = {"text_size": text_size} if text_size != 100 else None
@@ -8710,7 +8866,8 @@ class NativePlayerUiTests(unittest.TestCase):
             # database.
             open_page = (
                 ("WAIT_LAID_OUT=5000",)
-                + ("KEY_DOWN",) * ((8 if os.name == "nt" else 7) + len(self.DISCORD_ROW_FOCUS))
+                + ("KEY_DOWN",) * ((8 if os.name == "nt" else 7) +
+                                    len(self.DISCORD_ROW_FOCUS + self.STEAM_ART_ROW_FOCUS))
                 + ("KEY_RETURN", "WAIT_VIEW=cheat_db,5000", "WAIT_LAID_OUT=5000")
             )
             first_click = ("KEY_RETURN", "WAIT_VIEW=cheat_db_confirm,5000", "WAIT_LAID_OUT=5000")
@@ -8807,7 +8964,7 @@ class NativePlayerUiTests(unittest.TestCase):
 
         open_page = (
             ("WAIT_LAID_OUT=5000",) + ("KEY_DOWN",) * (8 if os.name == "nt" else 7)
-            + self.DISCORD_ROW_DOWNS
+            + self.DISCORD_ROW_DOWNS + self.STEAM_ART_ROW_DOWNS
             + ("KEY_RETURN", "WAIT_VIEW=cheat_db,5000", "WAIT_LAID_OUT=5000")
         )
         confirm_download = (

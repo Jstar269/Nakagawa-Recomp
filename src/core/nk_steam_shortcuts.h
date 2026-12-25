@@ -13,7 +13,8 @@
  * Everything here works on the user's own machine and makes no network call. Nothing is
  * stored locally: `ICON0.PNG` and `PIC1.PNG` from the game go into `config/grid` for its
  * shortcut app ID (no network calls, nothing uploaded; portrait capsule `<appid>p.png` and logo
- * `<appid>_logo.png` have no matching widescreen PSP art and are left empty).
+ * `<appid>_logo.png` have no matching widescreen PSP art and stay empty unless the caller hands
+ * nk_steam_write_grid_picture one the player chose).
  *
  * Rules (each has a test in tests/native/test_steam_shortcuts.c):
  *   - A shortcut is its executable and its launch options together: the player is one
@@ -180,6 +181,10 @@ NkSteamStatus nk_steam_add_for_account(const char *root, const char *account_id,
  * explicit overwrite. */
 #define NK_STEAM_GRID_EXISTING_BACKUP_MAX_BYTES (16u * 1024u * 1024u)
 
+/* Maximum byte length of one picture the player chose (nk_steam_write_grid_picture). Below the
+ * backup cap, so a later replacement can always save a rollback copy of it. */
+#define NK_STEAM_GRID_PICTURE_MAX_BYTES (8u * 1024u * 1024u)
+
 /* Slots populated in `<Steam>/userdata/<account_id>/config/grid/`:
  *   - ICON (<appid>_icon.png): game's ICON0.PNG (144x80 PSP icon); Steam reads a shortcut's
  *     icon only from its "icon" field, which a new entry sets to this file's full path
@@ -187,11 +192,13 @@ NkSteamStatus nk_steam_add_for_account(const char *root, const char *account_id,
  *   - HERO (<appid>_hero.png): game's PIC1.PNG (480x272 PSP background picture)
  * Steam's vertical portrait capsule (`<appid>p.png`, 2:3) and logo (`<appid>_logo.png`) have
  * no fitting PSP source image and are left empty rather than cropping, stretching or inventing
- * artwork. */
+ * artwork. Only nk_steam_write_grid_picture fills those two, with a picture the player chose. */
 typedef enum {
     NK_STEAM_GRID_SLOT_ICON = 1u << 0,
     NK_STEAM_GRID_SLOT_WIDE = 1u << 1,
-    NK_STEAM_GRID_SLOT_HERO = 1u << 2
+    NK_STEAM_GRID_SLOT_HERO = 1u << 2,
+    NK_STEAM_GRID_SLOT_PORTRAIT = 1u << 3,
+    NK_STEAM_GRID_SLOT_LOGO = 1u << 4
 } NkSteamGridSlot;
 
 typedef enum {
@@ -220,12 +227,12 @@ typedef struct {
                                          list could not be put back: the backup is kept */
 } NkSteamGridResult;
 
-/* Formats `<grid_dir>/<app_id>_icon.png`, `<grid_dir>/<app_id>.png`, or
- * `<grid_dir>/<app_id>_hero.png`. Returns false on invalid arguments or overflow. */
+/* Formats `<grid_dir>/<app_id>` and the slot's suffix. Returns false on invalid arguments or overflow. */
 bool nk_steam_grid_slot_path(const char *grid_dir, uint32_t app_id, NkSteamGridSlot slot,
                              char *out, size_t out_cap);
 
-/* Returns the filename suffix for `slot` (`"_icon.png"`, `".png"`, `"_hero.png"`), or NULL. */
+/* Returns the filename suffix for `slot` (`"_icon.png"`, `".png"`, `"_hero.png"`, `"p.png"`,
+ * `"_logo.png"`), or NULL. */
 const char *nk_steam_grid_slot_suffix(NkSteamGridSlot slot);
 
 /* Looks up the `"appid"` of this shortcut's own entry in `shortcuts.vdf`: the same executable
@@ -261,6 +268,26 @@ NkSteamStatus nk_steam_add_for_account_with_art(const char *root, const char *ac
                                                 const NkSteamGridArt *art,
                                                 NkSteamGridOverwrite overwrite,
                                                 NkSteamGridResult *grid_result);
+
+/* Whether these bytes are one whole PNG that nk_steam_write_grid_picture takes: the signature, a
+ * sane header of at most 4096 px a side, whole chunks to IEND, nothing after it, and at most
+ * NK_STEAM_GRID_PICTURE_MAX_BYTES (TOO_LARGE past that). */
+NkSteamStatus nk_steam_grid_check_picture(const uint8_t *data, size_t size);
+
+/* Writes one picture the player chose (#2810) into `slot` of the account's `config/grid`, for the
+ * app ID of this shortcut's own entry, or the one a new entry will get. Same rules as
+ * nk_steam_write_grid_art: nothing while Steam runs, a rollback copy before a file is replaced,
+ * a read-back after. `overwrite` is FAIL_IF_EXISTS (NK_STEAM_ERR_EXISTS, so the caller can ask)
+ * or OVERWRITE (the player said yes). Also:
+ *   - NK_STEAM_ERR_UNSUPPORTED: the slot holds a `.jpg` or `.jpeg` (named in failed_path). Which
+ *     file Steam would show beside a `.png` is not known, so it is never touched.
+ *   - NK_STEAM_ERR_NOT_FOUND for the icon slot: no entry in Steam's list names that icon file. */
+NkSteamStatus nk_steam_write_grid_picture(const char *root, const char *account_id,
+                                          const NkSteamShortcut *shortcut, NkSteamGridSlot slot,
+                                          const uint8_t *png, size_t png_size,
+                                          NkSteamRunningFn running,
+                                          NkSteamGridOverwrite overwrite,
+                                          NkSteamGridResult *result);
 
 #ifdef __cplusplus
 }
