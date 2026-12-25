@@ -1347,6 +1347,18 @@
         "player"
       ]
     },
+    "RECORDING_FOLDER_UNAVAILABLE": {
+      "stage": "run",
+      "in": [
+        "player"
+      ]
+    },
+    "RECORDING_NEEDS_REBUILD": {
+      "stage": "run",
+      "in": [
+        "player"
+      ]
+    },
     "RUNTIME_ARGUMENT_FAILURE": {
       "stage": "run",
       "in": [
