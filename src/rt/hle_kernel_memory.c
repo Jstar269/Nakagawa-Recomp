@@ -424,6 +424,17 @@ static uint32_t fpl_wait_ended(uint32_t uid, uint32_t thread_uid, uint32_t resul
     return result;
 }
 
+/* The code for an address that sceKernelFreeFpl and sceKernelFreeVpl refuse: 0x800200D3 for a
+ * kernel address and 0x800201B6 for any other that is no block the pool gave out (NULL, a stack
+ * address, a block already free, an offset into a block, another pool's block). pspautotests
+ * tests/threads/fpl/free.expected and tests/threads/vpl/free.expected at
+ * 49ed32cd5890d3817d18d253fa7ea95b7faa8279 (recorded on a PSP). They record 0x800200D3 for
+ * 0xDEADBEEF alone; that bit 31 is what counts is inferred from it. */
+#define POOL_NOT_A_BLOCK 0x800201b6u
+static uint32_t pool_bad_block(uint32_t addr) {
+    return (addr & 0x80000000u) ? SCE_KERNEL_ERROR_KERNEL_ILLEGAL_ADDR : POOL_NOT_A_BLOCK;
+}
+
 static int s_fpl_bad_opt_noted;   /* the unreadable-option refusal has been logged this run */
 
 static uint32_t h_CreateFpl(CpuState *s) {
@@ -715,17 +726,16 @@ static uint32_t h_FreeFpl(CpuState *s) {
     uint32_t uid = A0, addr = A1;
     FplPool *p = fpl_lookup(uid);
     if (!p) return SCE_KERNEL_ERROR_UNKNOWN_FPLID;
-    /* Offsets, so no sum wraps: the block [addr, addr + stride) lies wholly inside the pool. */
+    /* UNMEASURED: whether a kernel address is refused before an unknown pool, as FreeVpl does.
+     * Offsets, so no sum wraps: the block [addr, addr + stride) lies wholly inside the pool. */
     uint32_t span = p->end - p->base;
     uint32_t off = addr - p->base;
     if (addr < p->base || off >= span || span - off < p->stride || (off % p->stride) != 0) {
-        /* Exact bad-address error code for FreeFpl is UNMEASURED; using SCE_KERNEL_ERROR_ILLEGAL_ADDR (0x80000103u) as defined in hle.c. */
-        return SCE_KERNEL_ERROR_ILLEGAL_ADDR;
+        return pool_bad_block(addr);
     }
     uint32_t bidx = off / p->stride;
     if (p->allocated && bidx < (uint32_t)p->nblocks && !p->allocated[bidx]) {
-        /* Double-free or block not currently in use; exact error code is UNMEASURED, returning SCE_KERNEL_ERROR_ILLEGAL_ADDR */
-        return SCE_KERNEL_ERROR_ILLEGAL_ADDR;
+        return pool_bad_block(addr);   /* already free */
     }
     if (p->allocated && bidx < (uint32_t)p->nblocks) p->allocated[bidx] = 0;
     if (p->free_blocks && p->nfree < p->nblocks) {
@@ -1121,6 +1131,8 @@ static uint32_t h_AllocateVplCB(CpuState *s) {
 static uint32_t h_FreeVpl(CpuState *s) {
     VplPool *p = vpl_lookup(A0);
     uint32_t addr = A1;
+    /* vpl/free.expected "NULL + Invalid": a kernel address is refused before an unknown pool. */
+    if (addr & 0x80000000u) return pool_bad_block(addr);
     if (!p) return SCE_KERNEL_ERROR_UNKNOWN_VPLID;
     for (int i = 0; i < p->nallocs; ++i) {
         if (p->allocs[i].addr != addr || p->allocs[i].reservation) continue;
@@ -1128,7 +1140,7 @@ static uint32_t h_FreeVpl(CpuState *s) {
         if (vpl_grant_waiters(p, 0u)) sched_preempt();
         return 0;
     }
-    return SCE_KERNEL_ERROR_UNKNOWN_VPLID;
+    return pool_bad_block(addr);
 }
 
 /* As h_DeleteFpl: the pool is gone before a waiter wakes with WAIT_DELETE. */
@@ -1186,6 +1198,30 @@ static int s_tlspl_highmem_noted;   /* the derived attr 0x4000 placement note ha
 #ifdef SR_HLE_THREAD_SELFTEST
 void sr_hle_test_tlspl_highmem_note_reset(void) { s_tlspl_highmem_noted = 0; }
 #endif
+
+void tlspl_table_reset(void) {
+    for (int i = 0; i < TLSPL_MAX; ++i) free(s_tlspls[i].thread_uids);
+    memset(s_tlspls, 0, sizeof(s_tlspls));
+}
+
+/* sceKernelGetTlsAddr with an id that names no pool. A PSP's user-mode call first looks for the
+ * block the thread already holds, by a pool slot number it takes from the id, and asks the kernel,
+ * which checks the whole id, only without one. pspautotests tests/threads/tls/get.expected at
+ * 49ed32cd5890d3817d18d253fa7ea95b7faa8279 (recorded on a PSP), with a block of the pools in slots
+ * 0 and 1 held: ids 0 and 1 give slot 0's block, 0xF gives slot 1's, and 0x10, 0x17, 0x18, -1 and
+ * 0xDEADBEEF give NULL. The slot number id >> 3, 4 bits wide for the 16 slots, is inferred from
+ * those rows. This runtime's pool ids do not carry their slot, so only an id made of nothing but
+ * the slot number and the three bits below it is read this way; a larger one that names no pool
+ * gives NULL. UNMEASURED: a larger id, such as a deleted pool's, whose slot bits name a slot the
+ * thread holds a block of. */
+static uint32_t tlspl_held_by_slot_number(uint32_t id) {
+    const uint32_t slot = id >> 3, thread_uid = sched_current_uid();
+    if (slot >= TLSPL_MAX || !s_tlspls[slot].used || !thread_uid) return 0u;
+    const TlsplPool *p = &s_tlspls[slot];
+    for (uint32_t i = 0; i < p->num_blocks; ++i)
+        if (p->thread_uids[i] == thread_uid) return p->base + i * p->stride;
+    return 0u;
+}
 
 static TlsplPool *tlspl_find(uint32_t uid) {
     for (int i = 0; i < TLSPL_MAX; ++i)
@@ -1354,7 +1390,7 @@ static uint32_t h_FreeTlspl(CpuState *s) {
 
 static uint32_t h_GetTlsAddr(CpuState *s) {
     TlsplPool *p = tlspl_find(A0);
-    if (!p) return 0u;
+    if (!p) return tlspl_held_by_slot_number(A0);
     uint32_t thread_uid = sched_current_uid();
     if (!thread_uid) {
         fprintf(stderr, "TLSPL_CURRENT_THREAD_UNAVAILABLE: sceKernelGetTlsAddr (0xfa835cde); in the works (#339)\n");

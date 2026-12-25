@@ -1692,6 +1692,7 @@ void sr_hle_loadexec_reset_guest_state(void) {
 
     fpl_table_reset();
     vpl_table_reset();
+    tlspl_table_reset();
     hle_sync_reset();
     mbx_table_reset();
     mutex_reset_all();
