@@ -565,7 +565,7 @@ class PowerRegistrationOwnershipTests(unittest.TestCase):
 
     POWER_NIDS = frozenset({
         0x34F9C463, 0xFDB5BFE9, 0x478FE6F5, 0x737486F2, 0xEBD177D6, 0xD3075926,  # clock and low battery
-        0xEADB1BD7, 0x3AEE7261, 0x090CCB3F,                                      # sceKernelPower Lock/Unlock/Tick
+        0xEADB1BD7, 0x3AEE7261, 0x090CCB3F, 0xEFD3C963,                          # sceKernelPower Lock/Unlock/Tick, scePowerTick
         0x04B7766E,                                                              # scePowerRegisterCallback
         0xDFA8BAF8,                                                              # scePowerUnregisterCallback
         0x2085D15D, 0x1E490401, 0x0AFD0D8B, 0x87440F5E,                          # battery and power online

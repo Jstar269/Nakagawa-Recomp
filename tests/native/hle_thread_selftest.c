@@ -26475,6 +26475,167 @@ static void test_audio_regular_output_refuses_bad_channels(void) {
     reset_fixture();
 }
 
+/* sceAudioOneshotOutput (#5802): each point of PSPAutotests tests/audio/blocking/oneshot.expected at
+ * 49ed32cd5890d3817d18d253fa7ea95b7faa8279 (recorded on a PSP; corroborative here), through the
+ * production NID, and what the call hands the host. HOST_TESTED, not PSP_HARDWARE evidence.
+ * One point differs from the recording, the rest length right after the first call: 0x3c0 (960) there,
+ * 1024 here. PSP-HLE-AUDIO-REST-001 saw both F and F - 64 after a blocking output.
+ *
+ * MUTANT: read every block from the start of the buffer -- the second block repeats the first.
+ * MUTANT: reserve the channel -- the release right after answers 0.
+ * MUTANT: round the count up to 64 -- the one-sample buffer pushes 64 frames.
+ * MUTANT: prime the device hold as a reserved output does -- the rest length counts the silence. */
+static uint32_t audio_oneshot(uint32_t ch, uint32_t samples, uint32_t format, uint32_t left, uint32_t right,
+                              uint32_t buf) {
+    CpuState cpu;
+    memset(&cpu, 0, sizeof(cpu));
+    cpu.r[4] = ch; cpu.r[5] = samples; cpu.r[6] = format; cpu.r[7] = left;
+    cpu.r[8] = right; cpu.r[9] = buf;
+    return sr_syscall(&cpu, 0x41efade7u);
+}
+
+static void test_audio_oneshot_output(void) {
+    const uint32_t BUF = 0x08a00000u, AUTO = 0xffffffffu, VOL = 0x7fffu;
+    const uint32_t NOT_RESERVED = 0x80260008u, INVALID_CH = 0x80260003u, INVALID_SIZE = 0x80260006u;
+    const uint32_t INVALID_FORMAT = 0x80260007u, INVALID_VOL = 0x8026000bu, OUTPUT_BUSY = 0x80260002u;
+    CpuState cpu;
+    int reserved = -1;
+    reset_fixture();
+    sr_hle_init();
+    sr_hle_test_audio_wait_reset();
+    s_det_clock = 1;   /* the queue the guest sees drains in guest time */
+    s_vtime_us = 1000u;
+    for (uint32_t i = 0; i < 1024u; i++) MEM_W32(BUF + 4u * i, ((0x2000u + i) << 16) | (0x1000u + i));
+
+    /* Basic: played, not reserved, and reservable while it plays. */
+    expect(audio_oneshot(0u, 1024u, 0u, VOL, 0x4000u, BUF) == 0u, "oneshot on channel 0 returns the channel");
+    expect(s_audio_push_calls == 1u && s_audio_push_frames == 1024 && s_audio_push_vol_l == 0x7fff &&
+               s_audio_push_vol_r == 0x4000 && s_audio_push_first_l == 0x1000 && s_audio_push_first_r == 0x2000 &&
+               s_audio_push_last_l == 0x13ff && s_audio_push_last_r == 0x23ff,
+           "the whole stereo buffer reaches the mixer once, at its two volumes");
+    expect(audio_dispatch(&cpu, NID_SCE_AUDIO_GET_CHANNEL_REST_LENGTH, 0u, 0u, 0u) == 1024u,
+           "the rest length right after counts the whole buffer (the recording has 960)");
+    expect(audio_dispatch(&cpu, NID_SCE_AUDIO_CH_RELEASE, 0u, 0u, 0u) == NOT_RESERVED,
+           "a release right after a oneshot finds nothing reserved");
+    expect(audio_dispatch(&cpu, NID_SCE_AUDIO_CH_RESERVE, 0u, 1024u, 0u) == 0u,
+           "the channel can be reserved while the oneshot plays");
+    memset(&cpu, 0, sizeof(cpu));
+    cpu.r[5] = VOL; cpu.r[6] = VOL; cpu.r[7] = BUF;
+    expect(sr_syscall(&cpu, 0xe2d56b2du) == OUTPUT_BUSY,
+           "a non-blocking output on it is busy while the oneshot plays");
+    expect(audio_dispatch(&cpu, NID_SCE_AUDIO_CH_RELEASE, 0u, 0u, 0u) == 0u, "the reservation releases");
+    s_vtime_us += 200000u;
+    expect(audio_dispatch(&cpu, NID_SCE_AUDIO_GET_CHANNEL_REST_LENGTH, 0u, 0u, 0u) == 0u,
+           "the oneshot plays out in guest time");
+    expect(audio_dispatch(&cpu, NID_SCE_AUDIO_CH_RESERVE, AUTO, 1024u, 0u) == 7u &&
+               audio_dispatch(&cpu, NID_SCE_AUDIO_CH_RELEASE, 7u, 0u, 0u) == 0u,
+           "after it drained an automatic reserve takes channel 7");
+
+    /* Automatic channel, a reserved channel, and two in a row. */
+    expect(audio_oneshot(AUTO, 1024u, 0u, VOL, VOL, BUF) == 7u, "oneshot on channel -1 takes channel 7");
+    expect(audio_dispatch(&cpu, NID_SCE_AUDIO_CH_RESERVE, 6u, 1024u, 0u) == 6u &&
+               audio_oneshot(AUTO, 1024u, 0u, VOL, VOL, BUF) == 5u,
+           "with 7 playing and 6 reserved the automatic choice is 5 (UNMEASURED)");
+    expect(audio_dispatch(&cpu, NID_SCE_AUDIO_CH_RELEASE, 6u, 0u, 0u) == 0u, "channel 6 releases");
+    s_vtime_us += 200000u;
+    s_audio_push_calls = 0u;
+    expect(audio_dispatch(&cpu, NID_SCE_AUDIO_CH_RESERVE, 3u, 1024u, 0u) == 3u &&
+               audio_oneshot(3u, 1024u, 0u, VOL, VOL, BUF) == INVALID_CH && s_audio_push_calls == 0u,
+           "oneshot on a reserved channel is refused and plays nothing");
+    expect(audio_dispatch(&cpu, NID_SCE_AUDIO_CH_RELEASE, 3u, 0u, 0u) == 0u,
+           "the refused oneshot leaves the reservation");
+    expect(audio_oneshot(1u, 2048u, 0u, VOL, VOL, BUF) == 1u && audio_oneshot(1u, 2048u, 0u, VOL, VOL, BUF) == 1u &&
+               s_audio_push_calls == 2u,
+           "a second oneshot while the first plays is taken too");
+    s_vtime_us += 200000u;
+
+    /* Arguments. */
+    static const struct { uint32_t ch, ret; } channels[] = {
+        {0xfffffffeu, 7u}, {0xffffffffu, 7u}, {0u, 0u}, {7u, 7u}, {8u, INVALID_CH}, {9u, INVALID_CH}};
+    for (size_t i = 0; i < sizeof(channels) / sizeof(channels[0]); i++) {
+        expect(audio_oneshot(channels[i].ch, 64u, 0u, VOL, VOL, BUF) == channels[i].ret,
+               "oneshot channel argument matches the recording");
+        s_vtime_us += 5000u;
+    }
+    static const struct { uint32_t samples, ret; } counts[] = {
+        {0xffffffc0u, INVALID_SIZE}, {0u, INVALID_SIZE}, {1u, 2u}, {63u, 2u}, {64u, 2u},
+        {100u, 2u}, {1024u, 2u}, {65472u, 2u}, {65536u, 2u}};
+    for (size_t i = 0; i < sizeof(counts) / sizeof(counts[0]); i++) {
+        s_audio_push_calls = 0u;
+        expect(audio_oneshot(2u, counts[i].samples, 0u, VOL, VOL, BUF) == counts[i].ret,
+               "oneshot sample count matches the recording");
+        expect(counts[i].ret == 2u ? s_audio_push_calls == 1u && s_audio_push_frames == (int)counts[i].samples
+                                   : s_audio_push_calls == 0u,
+               "an accepted count is played as given, a refused one not at all");
+        s_vtime_us += 2000000u;
+    }
+    /* Above the largest recorded count (UNMEASURED): every sample is queued, in blocks of 65536. */
+    MEM_W32(BUF + 4u * 65536u, 0x55553333u);
+    MEM_W32(BUF + 4u * 65635u, 0x66664444u);
+    s_audio_push_calls = 0u;
+    expect(audio_oneshot(2u, 65636u, 0u, VOL, VOL, BUF) == 2u && s_audio_push_calls == 2u &&
+               s_audio_push_frames == 100 && s_audio_push_first_l == 0x3333 && s_audio_push_first_r == 0x5555 &&
+               s_audio_push_last_l == 0x4444 && s_audio_push_last_r == 0x6666,
+           "a stereo count above 65536 goes on with the second block's own samples (UNMEASURED)");
+    expect(audio_dispatch(&cpu, NID_SCE_AUDIO_GET_CHANNEL_REST_LENGTH, 2u, 0u, 0u) == 65636u,
+           "both blocks of a count above 65536 count as queued");
+    s_vtime_us += 2000000u;
+    MEM_W16(BUF + 2u * 65536u, 0x1357u);
+    MEM_W16(BUF + 2u * 65537u, 0x2468u);
+    expect(audio_oneshot(2u, 65538u, 16u, VOL, VOL, BUF) == 2u && s_audio_push_frames == 2 &&
+               s_audio_push_first_l == 0x1357 && s_audio_push_first_r == 0x1357 &&
+               s_audio_push_last_l == 0x2468 && s_audio_push_last_r == 0x2468,
+           "a mono count above 65536 goes on with the second block's own samples (UNMEASURED)");
+    s_vtime_us += 2000000u;
+    static const struct { uint32_t format, ret; } formats[] = {
+        {0xffffffffu, INVALID_FORMAT}, {0u, 2u}, {1u, INVALID_FORMAT}, {2u, INVALID_FORMAT},
+        {15u, INVALID_FORMAT}, {16u, 2u}, {17u, INVALID_FORMAT}};
+    for (size_t i = 0; i < sizeof(formats) / sizeof(formats[0]); i++) {
+        expect(audio_oneshot(2u, 64u, formats[i].format, VOL, VOL, BUF) == formats[i].ret,
+               "oneshot format matches the recording");
+        s_vtime_us += 5000u;
+    }
+    expect(audio_oneshot(2u, 2u, 16u, VOL, VOL, BUF) == 2u && s_audio_push_first_l == 0x1000 &&
+               s_audio_push_first_r == 0x1000 && s_audio_push_last_l == 0x2000 && s_audio_push_last_r == 0x2000,
+           "a mono buffer plays each sample on both sides");
+    s_vtime_us += 5000u;
+    s_audio_push_calls = 0u;
+    expect(audio_oneshot(2u, 64u, 0u, 0x10000u, VOL, BUF) == INVALID_VOL &&
+               audio_oneshot(2u, 64u, 0u, VOL, 0x10000u, BUF) == INVALID_VOL &&
+               audio_oneshot(2u, 64u, 0u, 0xffffffffu, VOL, BUF) == INVALID_VOL,
+           "oneshot refuses a volume of 0x10000 on either side and -1");
+    expect(audio_oneshot(2u, 64u, 0u, VOL, VOL, 0u) == 2u, "oneshot takes a NULL buffer");
+    FILE *capture = NULL;
+    int saved = -1;
+    char log[1024] = "";
+    int capturing = hle_data_stderr_capture_begin(&capture, &saved);
+    const uint32_t unreadable = audio_oneshot(2u, 64u, 0u, VOL, VOL, BUF + 0x08000000u);
+    const uint32_t again = audio_oneshot(2u, 64u, 0u, VOL, VOL, BUF + 0x08000000u);
+    if (capturing) hle_data_stderr_capture_end(capture, saved, log, sizeof(log));
+    expect(unreadable == 0x80000103u && again == unreadable,
+           "an unreadable buffer is refused as in the other outputs (UNMEASURED)");
+    const char *note = strstr(log, "sceAudioOneshotOutput refused a buffer that cannot be read, 0x10a00000");
+    expect(capturing && note && !strstr(note + 1, "sceAudioOneshotOutput"),
+           "the refusal of an unreadable buffer is named in the log, once");
+    expect(s_audio_push_calls == 0u, "a refused call and a NULL buffer hand the mixer nothing");
+    for (uint32_t ch = 0u; ch < 8u; ch++)
+        expect(sr_hle_test_audio_state(ch, &reserved, NULL, NULL) && reserved == 0, "no oneshot reserves a channel");
+    for (uint32_t ch = 0u; ch < 8u; ch++) (void)audio_dispatch(&cpu, NID_SCE_AUDIO_CH_RESERVE, ch, 64u, 0u);
+    expect(audio_oneshot(AUTO, 64u, 0u, VOL, VOL, BUF) == 0x80260005u,
+           "with every channel reserved the automatic choice finds none, as in a reserve (UNMEASURED)");
+    expect(sr_hle_test_audio_wait_total_us() == 0u, "oneshot never waits");
+
+    /* A host device that wants frames held for it: a one-sample buffer stays one sample. */
+    s_det_clock = 0;
+    reset_fixture();
+    s_audio_sim_pull = 1024;
+    s_audio_sim_dry[2] = 1;
+    expect(audio_oneshot(2u, 1u, 0u, VOL, VOL, BUF) == 2u && s_audio_silence_calls == 0u && s_audio_sim_q[2] == 1 &&
+               audio_dispatch(&cpu, NID_SCE_AUDIO_GET_CHANNEL_REST_LENGTH, 2u, 0u, 0u) == 1u,
+           "a one-sample buffer is queued as one sample, with no silence around it");
+    reset_fixture();
+}
+
 /* Regular output volumes above 0xFFFF are refused with INVALID_VOL before the channel check and
  * nothing is played (audit 2026-11-17). PPSSPP-derived, not PSP-measured (hrydgard/ppsspp
  * caa91b54b53585811b0fd84405ea04aec72a952b, Core/HLE/sceAudio.cpp); PSPAutotests
@@ -39555,6 +39716,92 @@ static void test_sysclib_memory_imports(void) {
            "SysclibForKernel memset writes the complete validated guest span");
 }
 
+/* sceKernelUtilsMt19937Init and UInt (#5678). The first three seeds are PSP-HLE-HPRM-002
+ * hk-random-* (docs/HARDWARE_ORACLE.md, 2026-12-23, PSP-3000); the last two, the context's 2500 bytes
+ * and the change of its words by a draw are PSPAutotests tests/hash/mt19937ctx.expected at
+ * 49ed32cd5890d3817d18d253fa7ea95b7faa8279 (recorded on a PSP). The 10000th number of seed 5489 is the
+ * one the C++ standard gives for std::mt19937.
+ *
+ * MUTANT: advance the words in the first draw instead of the init -- the first word is the seed.
+ * MUTANT: bound the guest's count by 1024 -- the counts of 624 and more reach past the words. */
+static void test_utils_mt19937(void) {
+    enum { INIT = 0xe860e75eu, UINT = 0x06fb8a63u, CTX = 0x08302000u, COPY = 0x08303000u, BYTES = 2500u };
+    static const struct { uint32_t seed, draws; uint32_t out[8]; } recorded[] = {
+        {0u, 3u, {0x8c7f0aacu, 0x97c4aa2fu, 0xb716a675u}},
+        {5489u, 3u, {0xd091bb5cu, 0x22ae9ef6u, 0xe7e1faeeu}},
+        {0xffffffffu, 3u, {0x18fe69a3u, 0x1c924122u, 0xe991ec0cu}},
+        {0x12345678u, 8u, {0xc6979343u, 0x0962d2fau, 0xa73a24a4u, 0xe118a180u, 0xb5475abbu, 0x64613c7cu, 0x6f32f4dbu,
+                           0xf27bf199u}},
+        {0xdeadbeefu, 8u, {0x39037a7du, 0xe5052ed8u, 0xc5dc5c6eu, 0x6ddccbe1u, 0xa13aed6cu, 0x23839b39u, 0x37f0a862u,
+                           0x63e92751u}},
+    };
+    static uint8_t before[BYTES];
+    reset_fixture();
+    sr_hle_init();
+    for (size_t r = 0; r < sizeof(recorded) / sizeof(recorded[0]); r++) {
+        memset(SR_HOST(CTX - 4u), 0xa5, BYTES + 8u);
+        expect(bulk_call(INIT, CTX, recorded[r].seed, 0u) == 0u && MEM_R32(CTX) == 0u,
+               "Mt19937Init returns 0 and leaves the count 0");
+        expect(MEM_R32(CTX + 4u) != recorded[r].seed, "Mt19937Init leaves the words already advanced");
+        expect(MEM_R32(CTX - 4u) == 0xa5a5a5a5u && MEM_R32(CTX + BYTES) == 0xa5a5a5a5u,
+               "Mt19937Init writes the 2500-byte context and nothing around it");
+        memcpy(before, SR_HOST(CTX), BYTES);
+        for (uint32_t i = 0; i < recorded[r].draws; i++) {
+            expect(bulk_call(UINT, CTX, 0u, 0u) == recorded[r].out[i] && MEM_R32(CTX) == i + 1u,
+                   "Mt19937UInt gives the recorded number and raises the count by 1");
+            if (i == 0u)
+                expect(memcmp(before + 4u, SR_HOST(CTX + 4u), BYTES - 4u) != 0, "a draw changes the context's words");
+        }
+    }
+
+    /* Two contexts do not touch each other, and a copied one goes on alone. */
+    (void)bulk_call(INIT, CTX, 0x12345678u, 0u);
+    (void)bulk_call(UINT, CTX, 0u, 0u);
+    memcpy(SR_HOST(COPY), SR_HOST(CTX), BYTES);
+    expect(bulk_call(UINT, CTX, 0u, 0u) == 0x0962d2fau && bulk_call(UINT, COPY, 0u, 0u) == 0x0962d2fau &&
+               bulk_call(UINT, CTX, 0u, 0u) == 0xa73a24a4u && bulk_call(UINT, COPY, 0u, 0u) == 0xa73a24a4u,
+           "two Mt19937 contexts give their sequences independently");
+
+    (void)bulk_call(INIT, CTX, 5489u, 0u);
+    uint32_t number = 0u;
+    for (uint32_t i = 0; i < 10000u; i++) number = bulk_call(UINT, CTX, 0u, 0u);
+    expect(number == 4123659995u, "the 10000th number of seed 5489 is std::mt19937's");
+
+    /* A count the guest broke stays inside the context; the PSP's answer is UNMEASURED. */
+    static const uint32_t counts[] = {624u, 625u, 0x7fffffffu, 0xffffffffu};
+    for (size_t i = 0; i < sizeof(counts) / sizeof(counts[0]); i++) {
+        memset(SR_HOST(CTX - 4u), 0xa5, BYTES + 8u);
+        (void)bulk_call(INIT, CTX, 5489u, 0u);
+        memcpy(SR_HOST(COPY), SR_HOST(CTX), BYTES);
+        MEM_W32(CTX, counts[i]);
+        MEM_W32(COPY, counts[i] % 624u);
+        expect(bulk_call(UINT, CTX, 0u, 0u) == bulk_call(UINT, COPY, 0u, 0u) &&
+                   memcmp(SR_HOST(CTX), SR_HOST(COPY), BYTES) == 0 && MEM_R32(CTX - 4u) == 0xa5a5a5a5u &&
+                   MEM_R32(CTX + BYTES) == 0xa5a5a5a5u,
+               "a count of 624 or more is taken modulo 624 and never leaves the context");
+    }
+
+    const uint32_t partial = SR_GUEST_RAM_END - BYTES + 4u;   /* the last word is outside */
+    MEM_W32(partial, 0x11223344u);
+    FILE *capture = NULL;
+    int saved = -1;
+    char log[1024] = "", named[128];
+    int capturing = hle_data_stderr_capture_begin(&capture, &saved);
+    const uint32_t outside = bulk_call(INIT, partial, 1u, 0u), null_context = bulk_call(INIT, 0u, 1u, 0u);
+    if (capturing) hle_data_stderr_capture_end(capture, saved, log, sizeof(log));
+    expect(outside == 0x800200d3u && MEM_R32(partial) == 0x11223344u && null_context == 0x800200d3u,
+           "Mt19937Init refuses a context that does not fit in memory and writes nothing (UNMEASURED)");
+    snprintf(named, sizeof(named), "sceKernelUtilsMt19937Init refused a context that cannot be written, 0x%08x", partial);
+    const char *note = strstr(log, named);
+    expect(capturing && note && !strstr(note + 1, "sceKernelUtilsMt19937Init"),
+           "the refusal of a context by Mt19937Init is named in the log, once");
+    const uint32_t stops = sr_hle_test_unmodelled_stops();
+    (void)bulk_call(UINT, partial, 0u, 0u);
+    (void)bulk_call(UINT, 0u, 0u, 0u);
+    expect(sr_hle_test_unmodelled_stops() == stops + 2u && MEM_R32(partial) == 0x11223344u,
+           "Mt19937UInt stops by name on a context that does not fit: it has no error to return");
+}
+
 static uint32_t sysclib_snprintf(uint32_t dst, uint32_t size, uint32_t fmt) {
     s_cpu->r[4] = dst;
     s_cpu->r[5] = size;
@@ -48986,6 +49233,68 @@ static void test_ge_sync_ids_match_psp(void) {
     sr_hle_test_ge_lists_reset();
 }
 
+/* sceGeGetMtx (#5678), after the list of PSPAutotests tests/gpu/ge/get.cpp: data words 0, 1, 2, ...
+ * for each matrix, more than it holds. The values are get.expected's at
+ * 49ed32cd5890d3817d18d253fa7ea95b7faa8279 (recorded on a PSP); PSP-HLE-HPRM-002 hk-matrix-* measured
+ * the codes and the 12 or 16 words too.
+ *
+ * MUTANT: copy ge.proj for the projection -- its first four words read 0 to 3, not 16 to 19.
+ * MUTANT: wrap ge.proj_num for the drawing matrix too -- its first four words read 16 to 19. */
+static void test_ge_get_matrix(void) {
+    enum { GET_MTX = 0x57c8945bu };
+    static const struct { uint32_t number, data, count; } uploads[] = {
+        {0x2au, 0x2bu, 100u}, {0x3au, 0x3bu, 16u}, {0x3cu, 0x3du, 16u}, {0x3eu, 0x3fu, 20u}, {0x40u, 0x41u, 16u}};
+    const uint32_t dl = 0x08927000u, out = 0x08928000u;
+    reset_fixture();
+    sr_hle_init();
+    sr_hle_test_ge_lists_reset();
+    uint32_t at = dl;
+    for (size_t m = 0; m < sizeof(uploads) / sizeof(uploads[0]); m++) {
+        MEM_W32(at, uploads[m].number << 24);
+        at += 4u;
+        for (uint32_t i = 0; i < uploads[m].count; i++, at += 4u) MEM_W32(at, (uploads[m].data << 24) | i);
+    }
+    MEM_W32(at, 0x3a000003u);         /* the world matrix once more: words 3 and 4 */
+    MEM_W32(at + 4u, 0x3bbf8000u);    /* -1.0 */
+    MEM_W32(at + 8u, 0x3bffc123u);    /* a NaN keeps its bits */
+    MEM_W32(at + 12u, 0x0f000000u);   /* FINISH */
+    MEM_W32(at + 16u, 0x0c000000u);   /* END */
+    expect(gsw_call(NID_SCE_GE_LIST_ENQUEUE, dl, 0u, 0xffffffffu, 0u) == 0x35000000u, "the matrix list runs");
+    for (uint32_t type = 0u; type < 12u; type++) {
+        const uint32_t words = type == 10u ? 16u : 12u;
+        memset(SR_HOST(out), 0xcc, 17u * 4u);
+        expect(gsw_call(GET_MTX, type, out, 0u, 0u) == 0u, "sceGeGetMtx returns 0 for types 0 to 11");
+        int same = 1;
+        for (uint32_t i = 0u; i < words; i++) {
+            uint32_t want = type < 8u ? 12u * type + i : i;
+            if (type == 8u && i == 3u) want = 0xbf8000u;
+            if (type == 8u && i == 4u) want = 0xffc123u;
+            if (type == 10u && i < 4u) want = 16u + i;
+            if (MEM_R32(out + 4u * i) != want) same = 0;
+        }
+        expect(same, "sceGeGetMtx copies the matrix as the 24-bit words the list wrote");
+        expect(MEM_R32(out + 4u * words) == 0xccccccccu, "sceGeGetMtx writes 12 words, 16 for the projection");
+    }
+    int drawn = 1;
+    for (uint32_t i = 0u; i < 16u; i++) {
+        uint32_t bits;
+        memcpy(&bits, &ge_state_ptr()->proj[i], sizeof(bits));
+        if (bits != i << 8) drawn = 0;
+    }
+    expect(drawn, "the projection the GE draws with drops the 17th data word on (UNMEASURED)");
+    memset(SR_HOST(out), 0xcc, 4u);
+    expect(gsw_call(GET_MTX, 0xffffffffu, out, 0u, 0u) == 0x80000102u &&
+               gsw_call(GET_MTX, 12u, out, 0u, 0u) == 0x80000102u && MEM_R32(out) == 0xccccccccu,
+           "sceGeGetMtx answers 0x80000102 for types -1 and 12 and writes nothing");
+    const uint32_t stops = sr_hle_test_unmodelled_stops(), partial = SR_GUEST_RAM_END - 11u * 4u;
+    MEM_W32(partial, 0xccccccccu);
+    (void)gsw_call(GET_MTX, 0u, 0u, 0u, 0u);
+    (void)gsw_call(GET_MTX, 0u, partial, 0u, 0u);
+    expect(sr_hle_test_unmodelled_stops() == stops + 2u && MEM_R32(partial) == 0xccccccccu,
+           "sceGeGetMtx stops by name on an output that does not fit: a NULL one crashes the PSP");
+    sr_hle_test_ge_lists_reset();
+}
+
 /* sceGeListEnQueue refuses a list or stall address that is not word-aligned with
  * SCE_ERROR_INVALID_POINTER (0x80000103) and queues nothing (uofw src/kd/ge/ge.c
  * _sceGeListEnQueue; PPSSPP GPUCommon::EnqueueList agrees; UNMEASURED on a PSP). A
@@ -52373,6 +52682,7 @@ static void test_ge_replay_restore_reloads_depth_from_vram(void) {
     state.zbp = 0x04088000u;
     state.zbw = 512u;
     state.fbw = 512u;
+    for (int i = 0; i < 16; i++) state.proj[i] = (float)(i + 1);
     /* Depth pixel (0, 0) of that surface: the GE XORs bits 6 and 13 of its address. */
     const uint32_t depth00 = 0x04088000u ^ 0x2040u;
     MEM_W16(depth00, 0x1234u);
@@ -52383,6 +52693,14 @@ static void test_ge_replay_restore_reloads_depth_from_vram(void) {
            "a replay depth-tests against the depth in the captured VRAM, not the captured blob");
     expect(MEM_R16(depth00) == 0x1234u,
            "a CPU read after a replay restore reads the captured VRAM depth");
+    uint32_t words[16];
+    int same = ge_get_matrix(GE_MTX_PROJECTION, words) == 16u;
+    for (int i = 0; i < 16; i++) {
+        uint32_t bits;
+        memcpy(&bits, &state.proj[i], sizeof(bits));
+        if (words[i] != bits >> 8) same = 0;
+    }
+    expect(same, "sceGeGetMtx after a replay restore reads the restored projection");
 }
 
 /* sr_r32 answers a CPU load of 0x04084000 with the GE status word, a CPU-side shim. The GE
@@ -55662,6 +55980,11 @@ static void test_td24d_hle_batch(void) {
     expect(td24b_dispatch4(NID_SCE_KERNEL_POWER_TICK, 1u, 0u, 0u, 0u) == 0u,
            "sceKernelPowerTick type 1 returns success");
     expect(sr_hle_test_power_tick_count() == 2u, "power tick count incremented to 2");
+    static const uint32_t power_ticks[] = {0u, 1u, 6u, 2u};
+    for (uint32_t i = 0; i < 4u; i++)
+        expect(td24b_dispatch4(0xefd3c963u, power_ticks[i], 0u, 0u, 0u) == 0u &&
+                   sr_hle_test_power_tick_count() == 3u + i,
+               "PSP-HLE-HPRM-002 hk-power-tick: scePowerTick returns 0 for types 0, 1, 2 and 6");
 
     /* =========================================================================
      * 3. GPIO pins (2 NIDs):
@@ -87026,6 +87349,7 @@ static int hle_selftest_main(int argc, char **argv) {
     test_vaudio_reserved_again_under_a_waiting_thread();
     test_audio_guest_reset_frees_a_waiting_channel();
     test_audio_regular_output_refuses_bad_channels();
+    test_audio_oneshot_output();
     test_audio_regular_output_refuses_bad_volumes();
     test_audio_channel_volume_and_plain_output();
     test_audio_output_panned_blocking_unreserved_channel();
@@ -87073,6 +87397,7 @@ static int hle_selftest_main(int argc, char **argv) {
     test_nested_frame_under_psp_callback_dispatch();
     test_nested_frame_handle_hygiene();
     test_ge_guest_sentinel();
+    test_ge_get_matrix();
     test_ge_sprite_subpixel_corners();
     test_ge_unset_callback_refuses_out_of_range_ids();
     test_ge_set_callback_full_table_refuses();
@@ -87103,6 +87428,7 @@ static int hle_selftest_main(int argc, char **argv) {
     test_bulk_guest_span_atomicity();
     test_inline_stores_match_full_bodies();
     test_sysclib_memory_imports();
+    test_utils_mt19937();
     test_sysclib_snprintf();
     test_thread_stack_free_size_contract();
     test_check_thread_stack_contract();

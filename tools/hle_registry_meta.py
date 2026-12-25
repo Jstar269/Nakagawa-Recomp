@@ -1282,6 +1282,18 @@ HANDLER_METADATA: dict[str, HandlerMetadata] = {
         ],
         "limitation": "display-smoke covers one unstalled synchronous list; a list enqueued behind an active one waits its turn and runs in enqueue order once the head completes, slots come from a FIFO of free slots and ids name slots (uofw src/kd/ge/ge.c; the queued peek 1 and the 64-list 0x80000022 refusal are unmeasured), and argument and priority validation and asynchronous execution timing remain outside this route (#341)",
     },
+    "h_GeGetMtx": {
+        "status": "partial",
+        "evidence": [
+            "docs/HARDWARE_ORACLE.md (PSP-HLE-HPRM-002: hk-matrix-*)",
+            "PSPAutotests tests/gpu/ge/get.expected (49ed32cd5890d3817d18d253fa7ea95b7faa8279, recorded on a PSP): the values of all 12 matrices "
+            "after more data words than each holds, and 0x80000102 for types -1 and 12",
+            "tests/native/hle_thread_selftest.c:test_ge_get_matrix",
+        ],
+        "limitation": "an output that cannot be written stops by name (the PSP crashes on a NULL one); what more than 16 "
+                      "data words do to the read-back of the world, view and texture matrices is unmeasured, and so is "
+                      "whether the projection the GE draws with wraps as its read-back does (here it drops the 17th word)",
+    },
     "h_GeListEnQueueHead": {
         "status": "partial",
         "limitation": "idle-list execution follows the shared enqueue path; head ordering is refused while a list is stalled, and asynchronous queue behavior remains unmodeled",
@@ -2400,6 +2412,27 @@ HANDLER_METADATA: dict[str, HandlerMetadata] = {
         ],
         "description": "Returns the byte length through a guest NUL terminator within readable memory.",
     },
+    "h_KernelUtilsMt19937Init": {
+        "status": "partial",
+        "evidence": [
+            "docs/HARDWARE_ORACLE.md (PSP-HLE-HPRM-002: hk-random-*)",
+            "PSPAutotests tests/hash/mt19937ctx.expected (49ed32cd5890d3817d18d253fa7ea95b7faa8279, recorded on a PSP): the 2500-byte context, "
+            "its count and its already advanced words",
+            "tests/native/hle_thread_selftest.c:test_utils_mt19937",
+        ],
+        "limitation": "the answer to a context that cannot be written is not measured",
+    },
+    "h_KernelUtilsMt19937UInt": {
+        "status": "partial",
+        "evidence": [
+            "docs/HARDWARE_ORACLE.md (PSP-HLE-HPRM-002: hk-random-*)",
+            "PSPAutotests tests/hash/mt19937ctx.expected (49ed32cd5890d3817d18d253fa7ea95b7faa8279, recorded on a PSP): eight numbers for each "
+            "of two seeds, two contexts interleaved and a copied one",
+            "tests/native/hle_thread_selftest.c:test_utils_mt19937",
+        ],
+        "limitation": "which word a draw changes, the count after the 624th draw and a count of 624 or more are not "
+                      "measured; a context that cannot be written stops by name",
+    },
     "h_SysclibSnprintf": {
         "status": "partial",
         "evidence": [
@@ -2649,6 +2682,19 @@ HANDLER_METADATA: dict[str, HandlerMetadata] = {
         "limitation": "the non-blocking output with one volume; no PSP measurement of this API; a "
         "negative volume plays at the channel's own, PPSSPP-derived (caa91b54b535 "
         "`Core/HLE/__sceAudio.cpp` `__AudioEnqueue`) (#5652)",
+    },
+    "h_AudioOneshotOutput": {
+        "status": "partial",
+        "evidence": [
+            "PSPAutotests tests/audio/blocking/oneshot.expected (49ed32cd5890d3817d18d253fa7ea95b7faa8279, recorded on a PSP): the returned "
+            "channel, no reservation, and the channel, sample count, format and volume codes",
+            "tests/native/hle_thread_selftest.c:test_audio_oneshot_output",
+        ],
+        "limitation": "the rest length right after 1024 samples reads 1024, where the recording has 960 (PSP-HLE-AUDIO-REST-001 "
+                      "saw both F and F - 64 after a blocking output); which code a call with two faults gets, an unreadable "
+                      "buffer, whether a second buffer follows the first or replaces it, the automatic channel while some are "
+                      "taken, and a count above 65536 are not measured: such a count is taken, and what does not fit the host "
+                      "mixer's queue of 262144 frames is dropped with a log line",
     },
     # sceAudioOutputPannedBlocking (#341): no PSP record measures this API. The refusal codes
     # follow PPSSPP as a behaviour reference; PSPAutotests output.expected corroborates the
@@ -4405,9 +4451,11 @@ HANDLER_METADATA: dict[str, HandlerMetadata] = {
         "status": "partial",
         "evidence": [
             "PSPAutotests tests/power/power.expected (Tick(-1) 0)",
+            "docs/HARDWARE_ORACLE.md (PSP-HLE-HPRM-002: hk-power-tick)",
             "tests/native/hle_thread_selftest.c:test_td24d_hle_batch",
         ],
-        "limitation": "only type -1 is measured; the idle timer a tick resets is not modelled (#341)",
+        "limitation": "serves sceKernelPowerTick and scePowerTick; type -1 is measured on the first, types 0, 1, 2 and 6 on "
+                      "the second; the idle timer a tick resets is not modelled (#341)",
     },
     "h_DisplayGetFrameBuf": {
         "status": "partial",
@@ -5431,6 +5479,7 @@ SUBSYSTEM_BY_PREFIX = {
     "sceKernelMemcpy": "kernel_utils",
     "sceKernelMemset": "kernel_utils",
     "sceKernelPrintf": "kernel_utils",
+    "sceKernelUtilsMt19937": "kernel_utils",
     "sceKernelSetGPO": "kernel_utils",
     "sceKernelStderr": "kernel_utils",
     "sceKernelStdin": "kernel_utils",
