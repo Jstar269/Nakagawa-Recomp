@@ -7462,6 +7462,12 @@ static void test_memstick_layout(const char *base, char sep) {
     assert(nk_memstick_layout_read(saves, &layout, err, sizeof(err)) ==
            NK_MEMSTICK_LAYOUT_RECORD_MISSING);
     assert(strstr(err, "SAVES_LAYOUT_RECORD_MISSING") != NULL && layout.sources == NULL);
+#if !defined(_WIN32) && !defined(_WIN64)
+    /* A record that is there but can't be followed or read is not missing. */
+    assert(symlink("nowhere", paths.record) == 0);
+    assert(nk_memstick_layout_read(saves, &layout, err, sizeof(err)) == NK_MEMSTICK_LAYOUT_IO);
+    assert(unlink(paths.record) == 0);
+#endif
     assert(nk_platform_remove_empty_dir(paths.stick));
 
     /* A record round-trips byte for byte, through a temporary sibling that does not stay. */

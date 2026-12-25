@@ -759,8 +759,10 @@ NkMemstickLayoutResult nk_memstick_layout_read(const char *saves_root, NkMemstic
             return NK_MEMSTICK_LAYOUT_ABSENT;
         }
         /* The first move writes the record before it makes the stick, so a move in another
-           window can finish between the two looks above: look for the record once more. */
-        if (!nk_platform_file_exists(paths.record)) {
+           window can finish between the two looks above: look for the record once more. Only a
+           name the system says is not there is missing; any other is read below, and named
+           SAVES_LAYOUT_IO when it can't be. */
+        if (nk_platform_path_missing(paths.record)) {
             layout_error(err, err_size, "SAVES_LAYOUT_RECORD_MISSING: %s does not exist, but %s does",
                          paths.record, paths.stick);
             return NK_MEMSTICK_LAYOUT_RECORD_MISSING;
