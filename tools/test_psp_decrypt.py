@@ -3125,8 +3125,8 @@ class TestPsarFonts(unittest.TestCase):
         other = latin_strike_pgf("Nakagawa Other Glyphs", 9 * 64)
 
         def group(name: bytes, pgf: bytes) -> list[tuple[bytes, bytes, int]]:
-            return [(entry.replace(b"com:", name), *rest)
-                    for entry, *rest in psar_named_entries({"ltn0.pgf": pgf}, b"3.71", grouped=True)
+            return [(entry.replace(b"com:", name), payload, size)
+                    for entry, payload, size in psar_named_entries({"ltn0.pgf": pgf}, b"3.71", grouped=True)
                     if entry.startswith(b"com:")]
 
         common, model = group(b"com:", first), group(b"01g:", other)
@@ -3204,7 +3204,7 @@ class TestPsarFonts(unittest.TestCase):
             archive, spans = synthetic_psar(psar_font_entries(fonts) + extra)
             start, end = list(spans.values())[-1]
 
-            def declaring(length: int, archive=archive) -> bytes:
+            def declaring(length: int, archive: bytes = archive) -> bytes:
                 return archive[:8] + struct.pack("<I", length) + archive[12:]
 
             for past in sorted({8, 16, 48, min(256, end - start - 1), end - start - 1}):
@@ -3222,12 +3222,12 @@ class TestPsarFonts(unittest.TestCase):
 
     def test_the_second_record_may_state_its_unpadded_size(self):
         fonts = {"kr0.pgf": psar_pgfs()["kr0.pgf"]}
-        seal = psar_sealer(type1=False)
+        seal: Callable[[bytes], bytes] = psar_sealer(type1=False)
         for stated, real, ok in ((408, 416, True), (408, 408, True), (408, 432, False)):
             with self.subTest(stated=stated, real=real):
                 self.data = self.folder / str(real)
 
-                def resized(payload: bytes, real=real, stated=stated) -> bytes:
+                def resized(payload: bytes, real: int = real, stated: int = stated) -> bytes:
                     if payload == bytes(0x70):
                         return seal(bytes(real))
                     if payload.startswith(b"333,", 0x10):
