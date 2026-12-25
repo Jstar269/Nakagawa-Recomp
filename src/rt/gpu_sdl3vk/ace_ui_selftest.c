@@ -309,6 +309,10 @@ static void check_key_clipping(void) {
     f.keyboard_hits = &hits;
     CHECK(!ace_ui_record(NULL, NULL, &f, NULL, NULL) && osk_hit_cell(&hits, 12, 12) == -1,
           "a failed recording left a stale key");
+    DialogHitMap dialog = { .question = 5, .rows = 9, .button = {{0, 0, 30, 30}} };
+    f.dialog_hits = &dialog;
+    CHECK(!ace_ui_record(NULL, NULL, &f, NULL, NULL) && !dialog.question && !dialog.rows &&
+          dialog_hit_target(&dialog, 12, 12) == DIALOG_TAP_NONE, "a failed recording left a stale button");
 }
 
 static void cell_layout(void) {
@@ -838,6 +842,17 @@ static int modal_panel(const NkUiDrawList *list, NkUiId id, const AceUiFrame *f,
     return 1;
 }
 
+/* `box` is where `target` can be tapped, up to its edges and no further. */
+static void dialog_target_check(const DialogHitMap *hits, const int box[4], int target, const char *what) {
+    const double x = (box[0] + box[2]) * 0.5, y = (box[1] + box[3]) * 0.5;
+    CHECK(dialog_hit_target(hits, x, y) == target && dialog_hit_target(hits, box[0], box[1]) == target &&
+          dialog_hit_target(hits, box[2] - 0.25, box[3] - 0.25) == target,
+          "%s: the middle or an inside edge misses target %d", what, target);
+    CHECK(dialog_hit_target(hits, box[0] - 0.25, y) != target && dialog_hit_target(hits, box[2], y) != target &&
+          dialog_hit_target(hits, x, box[1] - 0.25) != target && dialog_hit_target(hits, x, box[3]) != target,
+          "%s: a tap beside target %d takes it", what, target);
+}
+
 static void dialog_check(NkUi *ui, const AceUiFrame *f, const char *what) {
     float density = 1.0f;
     const NkUiDrawList *list = build(ui, f, &density);
@@ -866,6 +881,16 @@ static void dialog_check(NkUi *ui, const AceUiFrame *f, const char *what) {
         CHECK(modal_inside(other, panel) && other[0] >= box[2],
               "%s at %dx%d@%.2f: No [%d,%d] is not beside Yes [%d,%d] inside the panel", what, f->pixel_w,
               f->pixel_h, f->display_scale, other[0], other[2], box[0], box[2]);
+    /* What a finger can tap (#5933): each button, and nothing else in the window. */
+    DialogHitMap hits;
+    ace_ui_dialog_hits(&hits, list, f->pixel_w, f->pixel_h, NULL);
+    CHECK(hits.rows == 0, "%s: a question gave rows to tap", what);
+    dialog_target_check(&hits, box, DIALOG_TAP_YES, what);
+    if (second) dialog_target_check(&hits, other, DIALOG_TAP_NO, what);
+    CHECK(dialog_hit_target(&hits, panel[0] + 2, panel[1] + 2) == DIALOG_TAP_NONE &&
+          dialog_hit_target(&hits, 1, 1) == DIALOG_TAP_NONE &&
+          (second || dialog_hit_target(&hits, box[2] + 20, (box[1] + box[3]) / 2) == DIALOG_TAP_NONE),
+          "%s: a tap beside the buttons is taken", what);
     /* The controls line gives way to a message that then shows whole, in a window under 100 px. */
     const int no_hint = f->pixel_h < 100 && !element_bounds(list, ACE_UI_ID_DIALOG_HINT, other) &&
                         !element_bounds(list, ACE_UI_ID_DIALOG_MORE, other);
@@ -884,12 +909,17 @@ static void save_list_check(NkUi *ui, const AceUiFrame *f, const char *what) {
     if (!modal_panel(list, ACE_UI_ID_SAVE_LIST, f, density, panel, what)) return;
     const int want = l->count < ACE_UI_SAVE_LIST_ROWS ? l->count : ACE_UI_SAVE_LIST_ROWS;
     int shown = 0;
+    DialogHitMap hits;
+    ace_ui_dialog_hits(&hits, list, f->pixel_w, f->pixel_h, l);
+    CHECK(hits.rows == l->count && dialog_hit_target(&hits, panel[0] + 2, panel[1] + 2) == DIALOG_TAP_NONE,
+          "%s: the list's size or a tap on its heading is wrong", what);
     for (int i = 0; i < ACE_UI_SAVE_LIST_ROWS + 1; i++) {
         if (!element_bounds(list, ACE_UI_ID_SAVE_LIST_ROWS + (NkUiId)(4 * i), row)) continue;
         CHECK(modal_inside(row, panel), "%s at %dx%d@%.2f: row %d [%d,%d,%d,%d] leaves the panel", what,
               f->pixel_w, f->pixel_h, f->display_scale, i, row[0], row[1], row[2], row[3]);
         CHECK(!shown || row[1] >= before[3], "%s at %dx%d@%.2f: row %d is not under the row before it",
               what, f->pixel_w, f->pixel_h, f->display_scale, i);
+        dialog_target_check(&hits, row, DIALOG_TAP_ROW + savelist_first_row_of(l, hits.shown) + i, what);
         memcpy(before, row, sizeof(before));
         shown++;
     }
@@ -899,6 +929,7 @@ static void save_list_check(NkUi *ui, const AceUiFrame *f, const char *what) {
                       : want < ACE_UI_SAVE_LIST_ROWS_MIN ? want : ACE_UI_SAVE_LIST_ROWS_MIN;
     CHECK(shown >= least && shown <= want, "%s at %dx%d@%.2f: %d rows are shown, not %d to %d", what,
           f->pixel_w, f->pixel_h, f->display_scale, shown, least, want);
+    CHECK(hits.shown == shown, "%s: %d rows can be tapped, %d are shown", what, hits.shown, shown);
     /* The window of rows follows the cursor: its row is one of those shown. */
     int marked = 0;
     for (uint32_t i = 0; i < list->ncmd; i++) {
@@ -913,6 +944,9 @@ static void save_list_check(NkUi *ui, const AceUiFrame *f, const char *what) {
     }
     CHECK(marked || strncmp(l->rows[l->cursor].title, "Synthetic save ", 15u) != 0,
           "%s: the cursor's row %d is not among the rows shown", what, l->cursor);
+    const int first = savelist_first_row_of(l, hits.shown);
+    CHECK(l->cursor >= first && l->cursor < first + hits.shown, "%s: the cursor's row %d is outside the rows shown",
+          what, l->cursor);
     CHECK(element_bounds(list, ACE_UI_ID_SAVE_LIST_HEAD, row) && modal_inside(row, panel) &&
           element_bounds(list, ACE_UI_ID_SAVE_LIST_HINT, row) && modal_inside(row, panel),
           "%s at %dx%d@%.2f: the heading or the controls line is not inside the panel", what, f->pixel_w,
@@ -1216,6 +1250,27 @@ static void cell_dialogs(void) {
             save_list_open_rows(k % 2 ? SAVELIST_MODE_SAVE : SAVELIST_MODE_LOAD, lists[k].count, lists[k].cursor);
             f.save_list = &s_save_list;
             save_list_check(ui, &f, "the save list");
+        }
+        /* Dragged by a finger, every one of twenty saves is on some page and can be tapped, also
+         * where a small window shows fewer rows: the list hears how many, as from a present. */
+        {
+            unsigned reached = 0;
+            save_list_open_rows(SAVELIST_MODE_LOAD, 20, 0);
+            float page_density = 1.0f;
+            DialogHitMap page;
+            ace_ui_dialog_hits(&page, build(ui, &f, &page_density), f.pixel_w, f.pixel_h, &s_save_list);
+            s_save_list.page = page.shown;
+            for (int first = 0; first < 20 && page.shown; first += page.shown) {
+                savelist_overlay_scroll(&s_save_list, first);
+                save_list_check(ui, &f, "a list a finger scrolled");
+                float density = 1.0f;
+                DialogHitMap hits;
+                ace_ui_dialog_hits(&hits, build(ui, &f, &density), f.pixel_w, f.pixel_h, &s_save_list);
+                for (int r = 0; r < hits.shown; r++)
+                    reached |= 1u << (dialog_hit_target(&hits, (hits.row[r][0] + hits.row[r][2]) / 2,
+                                                        (hits.row[r][1] + hits.row[r][3]) / 2) - DIALOG_TAP_ROW);
+            }
+            CHECK(reached == 0xFFFFFu, "the rows reached on the pages of %d rows are 0x%X", page.shown, reached);
         }
         /* A title too long for its row is cut between characters and ends in an ellipsis. The
          * bytes drawn are checked one by one: a wrong ellipsis literal once drew three stray
