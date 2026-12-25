@@ -8568,7 +8568,20 @@ class NativePlayerUiTests(unittest.TestCase):
 
     def test_next_ui_performance_mode_holds_a_games_own_render_scale(self) -> None:
         """#5339 with #3391: a game's Enhanced options show its own render scale, or the library's, as
-        held while Performance mode is on, and stepping the row still changes the saved choice."""
+        held while Performance mode is on, and stepping the row still changes the saved choice. The
+        panel says why it is held, in words of its own: the Graphics preset row above it has
+        others, which speak of "this preset's extras"."""
+        held_row = "Performance mode is on. Games stay at 1x, and the extras it holds stay off."
+        held_preset = ("Performance mode is on. It keeps games at 1x and turns off this preset's extras "
+                       "that cost speed.")
+
+        def panel_says(run: dict[str, object], name: str) -> list[tuple[bool, bool]]:
+            """For each panel of the row `name`: whether it has the row's sentence, and the preset's.
+            A line the panel wraps loses the space it broke at, so spaces don't count."""
+            texts = ["".join(panel["text"].replace("^", "").split()) for panel in self.enhanced_panels(run)]
+            return [("".join(held_row.split()) in text, "".join(held_preset.split()) in text)
+                    for text in texts if "FOCUSEDOPTION" + "".join(name.split()) in text]
+
         # Down from Play mode: the Picture tab, its parts, then Render scale.
         to_row = ("KEY_DOWN", "WAIT_MS=50") * (len(self.enhanced_tab_rows(0, False)) + 3)
         cases: tuple[tuple[str, dict[str, object], str, str, int], ...] = (
@@ -8590,6 +8603,15 @@ class NativePlayerUiTests(unittest.TestCase):
                 title_play = settings["title_play"]
                 assert isinstance(title_play, dict)
                 self.assertEqual(title_play["TEST00005"]["render_scale"], stored)
+                said = panel_says(run, "Render scale")
+                self.assertEqual((said[0], said[-1]), ((True, False), (after.endswith("(held)"), False)))
+        run = self.next_ui_run(
+            "library", (*self.OPEN_FIRST, *self.TITLE_TO_PLAY_MODE, "KEY_TAB", "WAIT_MS=80", "KEY_RETURN",
+                        "WAIT_MS=250", "KEY_UP", "WAIT_MS=150"),
+            wait_background=True,
+            settings={"performance_mode": True, "graphics_preset": "ultra",
+                      "title_play": {"TEST00005": {"mode": "enhanced", "render_scale": 3}}})
+        self.assertEqual(panel_says(run, "Graphics preset")[-1], (False, True), self.focus_trail(run)[-3:])
 
     @staticmethod
     def enhanced_panels(run: dict[str, object]) -> list[dict[str, str]]:
