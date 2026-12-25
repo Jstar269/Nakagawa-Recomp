@@ -3543,6 +3543,18 @@ bool player_app_boot_event_is_window_ready(const char *line) {
                     strstr(line, "BOOT_EVENT phase=first_frame") != NULL);
 }
 
+/* The game window's renderer (vulkan, gdi or offscreen) into out, which any other line leaves as
+   it is. */
+static void player_boot_event_renderer(const char *line, char *out, size_t out_size) {
+    static const char prefix[] = "BOOT_EVENT phase=window_ready backend=";
+    if (strncmp(line, prefix, sizeof(prefix) - 1u) != 0) return;
+    const char *name = line + sizeof(prefix) - 1u;
+    size_t n = strcspn(name, " ");
+    if (n == 0 || n >= out_size) return;
+    memcpy(out, name, n);
+    out[n] = '\0';
+}
+
 static void player_read_boot_events(PlayerApp *app, bool live);
 static void player_drain_boot_events(PlayerApp *app);
 static void player_save_refusals_clear(PlayerApp *app);
@@ -7172,6 +7184,7 @@ void player_app_set_error(PlayerApp *app, const char *code, const char *title, c
     app->last_error.about_launch = false;
     app->last_error.launch_package[0] = '\0';
     app->last_error.launch_runtime_source[0] = '\0';
+    app->last_error.launch_renderer[0] = '\0';
     app->last_error.leave_out_saves[0] = '\0';
     app->add_build_ask.visible = false; /* a card over the question ends it */
     app->active_view = VIEW_ERROR;
@@ -8019,13 +8032,13 @@ size_t player_app_format_error_report_for(const PlayerApp *app, const char *vers
     char events[8][PLAYER_DEV_LOG_LINE_MAX];
     size_t event_count = 0;
     size_t event_next = 0;
-    char renderer[32] = "";
+    char renderer[sizeof(error->launch_renderer)];
+    snprintf(renderer, sizeof(renderer), "%s", error->launch_renderer);
     bool native_crash_reported = false;
     FILE *run_log = error->log_file_path[0]
         ? nk_fopen_utf8(error->log_file_path, "rb") : NULL;
     if (run_log) {
         static const char event_prefix[] = "BOOT_EVENT ";
-        static const char window_prefix[] = "BOOT_EVENT phase=window_ready backend=";
         char chunk[PLAYER_DEV_LOG_LINE_MAX];
         bool at_line_start = true;
         while (fgets(chunk, sizeof(chunk), run_log)) {
@@ -8048,15 +8061,7 @@ size_t player_app_format_error_report_for(const PlayerApp *app, const char *vers
                 while (len > 0 && (chunk[len - 1] == '\n' || chunk[len - 1] == '\r')) {
                     chunk[--len] = '\0';
                 }
-                /* The game window's renderer: vulkan, gdi or offscreen. */
-                if (strncmp(chunk, window_prefix, sizeof(window_prefix) - 1u) == 0) {
-                    const char *name = chunk + sizeof(window_prefix) - 1u;
-                    size_t n = strcspn(name, " ");
-                    if (n > 0 && n < sizeof(renderer)) {
-                        memcpy(renderer, name, n);
-                        renderer[n] = '\0';
-                    }
-                }
+                player_boot_event_renderer(chunk, renderer, sizeof(renderer));
                 /* Keep the last eight: a ring, read back oldest first. */
                 memcpy(events[event_next], chunk, len + 1u);
                 event_next = (event_next + 1u) % 8u;
@@ -8587,6 +8592,8 @@ void player_app_set_game_stop_error(PlayerApp *app, const char *code,
         if (strcmp(disc_id, app->launch_session.disc_id) == 0) {
             snprintf(app->last_error.subject_iso_path, sizeof(app->last_error.subject_iso_path),
                      "%s", app->running_iso_path);
+            snprintf(app->last_error.launch_renderer, sizeof(app->last_error.launch_renderer),
+                     "%s", app->child_renderer);
             if (app->launch_session.package_launch) {
                 player_package_report_line(NK_RUNTIME_PACKAGE_OK,
                                            app->launch_session.package_identity,
@@ -8740,6 +8747,7 @@ static bool player_prepare_boot_event_file(PlayerApp *app) {
     if (!app) return false;
 
     app->boot_event_read_offset = 0;
+    app->child_renderer[0] = '\0';
     app->startup_stop[0] = '\0';
     app->startup_reason[0] = '\0';
     app->startup_stop_open_page = false;
@@ -10984,6 +10992,7 @@ static void player_read_boot_events(PlayerApp *app, bool live) {
                 }
                 if (live && !app->startup_stop[0]) player_consume_stall_event_line(app, line);
                 player_app_consume_render_path_line(app, line);
+                player_boot_event_renderer(line, app->child_renderer, sizeof(app->child_renderer));
                 player_consume_savedata_event_line(app, line);
                 const int room = nk_local_play_room_event_parse(line);
                 if (room >= 0) app->local_play_room_open = room == 1;

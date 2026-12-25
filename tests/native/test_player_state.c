@@ -42435,6 +42435,51 @@ int main(int argc, char **argv) {
             assert(strcmp(rep->last_error.error_code, error_before) == 0);
         }
 
+        /* #4179: Copy details names the renderer from this run's window_ready event, which a
+           talkative game pushes out of the kept log. */
+        {
+            enum { FLOOD_LINE = 4096, FLOOD_BLOCK = 256 * FLOOD_LINE };
+            static char flood[FLOOD_BLOCK];
+            char report_text[PLAYER_ERROR_DETAILS_MAX + 4096];
+            memset(flood, 'x', sizeof(flood));
+            for (size_t end = FLOOD_LINE; end <= sizeof(flood); end += FLOOD_LINE) flood[end - 1u] = '\n';
+            set_environment_value("NK_REPEAT_LAUNCH_EXIT_CODE", "9");
+            assert(player_app_launch_game(rep, 0));
+            snprintf(hold_event_path, sizeof(hold_event_path), "%s", rep->boot_event_file_path);
+            rep->launch_time_ms = 52000;
+            assert(nk_launch_wait(&rep->launch_session, 10000) == 9);
+            FILE *talk = fopen(hold_event_path, "ab");
+            assert(talk != NULL);
+            assert(fwrite(flood, 1, sizeof(flood), talk) == sizeof(flood));
+            assert(fputs("BOOT_EVENT phase=window_ready backend=vulkan t_ns=1\n", talk) >= 0);
+            for (int i = 1; i <= 70; ++i) {
+                assert(fprintf(talk, "BOOT_EVENT phase=probe n=%d\n", i) > 0);
+            }
+            for (size_t sent = 0; sent <= NK_LAUNCH_RUN_LOG_MAX_BYTES; sent += sizeof(flood)) {
+                assert(fwrite(flood, 1, sizeof(flood), talk) == sizeof(flood));
+            }
+            assert(fclose(talk) == 0);
+            assert(player_app_monitor_game_session(rep, 53000));
+            assert(strcmp(rep->last_error.error_code, "RUNTIME_ERROR_EXIT") == 0);
+            assert(strcmp(rep->last_error.log_file_path, run_log_last) == 0);
+            char *kept = read_text_file(run_log_last);
+            assert(strstr(kept, "phase=window_ready") == NULL);
+            free(kept);
+            assert(player_app_format_error_report(rep, "test", report_text,
+                                                  sizeof(report_text)) > 0);
+            assert(strstr(report_text, "Renderer: vulkan\n") != NULL);
+
+            /* The next run stops before its window opens: no earlier name is shown. */
+            assert(player_app_launch_game(rep, 0));
+            rep->launch_time_ms = 54000;
+            assert(nk_launch_wait(&rep->launch_session, 10000) == 9);
+            assert(player_app_monitor_game_session(rep, 55000));
+            assert(strcmp(rep->last_error.error_code, "RUNTIME_ERROR_EXIT") == 0);
+            assert(player_app_format_error_report(rep, "test", report_text,
+                                                  sizeof(report_text)) > 0);
+            assert(strstr(report_text, "Renderer: ") == NULL);
+        }
+
         /* Two titles in a row. The owner's ModNation Racers report listed
            LocoRoco 2's boot events: the report read them from the developer
            log, which spans every launch and keeps only each run's first 48
