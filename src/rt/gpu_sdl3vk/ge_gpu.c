@@ -9873,17 +9873,28 @@ static int tri_own_forced(const GeVtx *A, const GeVtx *B, const GeVtx *C, int pe
     return tex_own_forced(persp, 0, (float)bx0, (float)by0, (float)bx1, (float)by1, &s);
 }
 
-/* tex_own_forced for a sprite, whose coordinates run from one edge of its rectangle to the other: its first
- * and last pixel centres lie half a pixel's step inside them. */
+/* The coordinates `*c0` to `*c1` that a sprite's first and last pixel centres sample on an axis between its
+ * corners `a` and `b`, as ge.c's fill_sprite finds them. A through-mode corner off the pixel grid moves
+ * the first centre nearer to it than half a pixel (ge_sprite_axis); a transform-mode one is truncated. */
+static void sprite_sampled_axis(float a, float b, float ca, float cb, int persp, double *c0, double *c1) {
+    int first, end;
+    float lo, hi;
+    if (persp) { a = floorf(a); b = floorf(b); }
+    ge_sprite_axis(a, b, ca, cb, &first, &end, &lo, &hi);
+    const double half = end > first ? ((double)hi - lo) / (end - first) * 0.5 : 0.0;
+    *c0 = fmin(lo + half, hi - half);
+    *c1 = fmax(lo + half, hi - half);
+}
+
+/* tex_own_forced for a sprite. */
 static int sprite_own_forced(const GeVtx *a, const GeVtx *b, int persp) {
     if (!tex_decoded_over_own_fb()) return -1;
     float x0 = fminf(a->x, b->x), x1 = fmaxf(a->x, b->x), y0 = fminf(a->y, b->y), y1 = fmaxf(a->y, b->y);
     if (persp) { x0 = floorf(x0); x1 = floorf(x1); y0 = floorf(y0); y1 = floorf(y1); }
-    const double qa = persp && a->rw != 0.0f ? a->rw : 1.0, qb = persp && b->rw != 0.0f ? b->rw : 1.0;
-    const double ua = a->u / qa, ub = b->u / qb, va = a->v / qa, vb = b->v / qb;
-    const double du = x1 - x0 > 1.0f ? fabs(ub - ua) / (x1 - x0) * 0.5 : 0.0;
-    const double dv = y1 - y0 > 1.0f ? fabs(vb - va) / (y1 - y0) * 0.5 : 0.0;
-    const TexelBox s = { fmin(ua, ub) + du, fmax(ua, ub) - du, fmin(va, vb) + dv, fmax(va, vb) - dv };
+    const float qa = persp && a->rw != 0.0f ? a->rw : 1.0f, qb = persp && b->rw != 0.0f ? b->rw : 1.0f;
+    TexelBox s;
+    sprite_sampled_axis(a->x, b->x, a->u / qa, b->u / qb, persp, &s.u0, &s.u1);
+    sprite_sampled_axis(a->y, b->y, a->v / qa, b->v / qb, persp, &s.v0, &s.v1);
     return tex_own_forced(persp, 1, x0, y0, x1, y1, &s);
 }
 
