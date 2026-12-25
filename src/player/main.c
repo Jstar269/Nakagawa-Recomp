@@ -1418,6 +1418,17 @@ static bool player_confirm_quit(SDL_Window *window, PlayerApp *app) {
  * remain owned by the loop because they carry live handles. */
 /* Select is held: with R it toggles the developer log panel. */
 static bool s_pad_select_held;
+/* B on the Controls page's buttons: a short press is only shown there, a held one goes back. */
+static NkPadHold s_pad_back_hold;
+
+/* The Controls page itself, not a calibration step, the mouse aiming settings or a control
+   waiting to be bound: there B has its own meaning. */
+static bool player_controls_buttons_shown(const PlayerApp *app) {
+    return app->active_view == VIEW_CONTROLLER_SETTINGS &&
+           !input_settings_is_capturing(&app->input_settings) &&
+           !input_settings_is_calibrating(&app->input_settings) &&
+           !input_settings_aim_is_open(&app->input_settings);
+}
 
 /* Back, from Escape or the controller's East button: one ladder of views, so a
    view added later goes back the same way from both. Only Escape cancels a
@@ -1541,6 +1552,10 @@ static bool player_dispatch_ui_event(PlayerApp *app, PlayerUiNk *next_ui,
         if (player_app_close_request_batch_claim(
                 close_request_handled_in_batch) &&
             player_confirm_quit(window, app)) {
+            /* Closing the window on the question about newer versions is No (#5840). */
+            if (player_ui_nk_update_question_open(next_ui)) {
+                player_app_update_question_answer(app, false);
+            }
             *running = false;
         }
         return true;
@@ -1568,6 +1583,8 @@ static bool player_dispatch_ui_event(PlayerApp *app, PlayerUiNk *next_ui,
         return true;
     case SDL_EVENT_WINDOW_FOCUS_GAINED:
     case SDL_EVENT_WINDOW_FOCUS_LOST:
+        /* B held on the Controls page does not go back while another window has the pad. */
+        if (event->type == SDL_EVENT_WINDOW_FOCUS_LOST) s_pad_back_hold.down = false;
         /* The launcher music pauses while the window is away (#2207). */
         player_ui_nk_note_window_focus(next_ui, event->type == SDL_EVENT_WINDOW_FOCUS_GAINED);
         return true;
@@ -1666,8 +1683,9 @@ static bool player_dispatch_ui_event(PlayerApp *app, PlayerUiNk *next_ui,
         if (event->gbutton.button == SDL_GAMEPAD_BUTTON_BACK) {
             s_pad_select_held = true;
         } else if (event->gbutton.button == SDL_GAMEPAD_BUTTON_RIGHT_SHOULDER &&
-                   s_pad_select_held && app->settings.developer_mode) {
-            /* Select + R: the developer log panel. */
+                   s_pad_select_held && app->settings.developer_mode &&
+                   app->active_view != VIEW_CONTROLLER_SETTINGS) {
+            /* Select + R: the developer log panel, except where buttons are tried. */
             if (app->active_view == VIEW_DEVELOPER_LOG) {
                 player_app_close_developer_log(app);
             } else {
@@ -1702,6 +1720,16 @@ static bool player_dispatch_ui_event(PlayerApp *app, PlayerUiNk *next_ui,
             input_settings_feed_capture_source(&app->input_settings, src);
             return true;
         }
+        /* The Controls page is open, drawn or not: a pad's buttons are tried there. B keeps its
+           own meaning in the calibration and the mouse aiming settings, below. */
+        if (use_next_ui && app->active_view == VIEW_CONTROLLER_SETTINGS &&
+            (event->gbutton.button != SDL_GAMEPAD_BUTTON_EAST ||
+             player_controls_buttons_shown(app))) {
+            if (event->gbutton.button == SDL_GAMEPAD_BUTTON_EAST) {
+                nk_pad_hold_press(&s_pad_back_hold, event->gbutton.which, SDL_GetTicks());
+            }
+            return player_ui_nk_try_pad_button(next_ui, event);
+        }
         if (use_next_ui && !(event->gbutton.button == SDL_GAMEPAD_BUTTON_EAST &&
                              !player_view_is_library(app->active_view))) {
             return player_ui_nk_handle_event(next_ui, event);
@@ -1713,6 +1741,7 @@ static bool player_dispatch_ui_event(PlayerApp *app, PlayerUiNk *next_ui,
         return true;
     case SDL_EVENT_GAMEPAD_BUTTON_UP:
         if (event->gbutton.button == SDL_GAMEPAD_BUTTON_BACK) s_pad_select_held = false;
+        if (event->gbutton.button == SDL_GAMEPAD_BUTTON_EAST) s_pad_back_hold.down = false;
         if (use_next_ui) return player_ui_nk_handle_event(next_ui, event);
         return false;
     case SDL_EVENT_FINGER_MOTION:
@@ -1872,7 +1901,7 @@ static void player_ui_wizard_apply(PlayerApp *app, PlayerUiWizardOp op) {
 #define NK_PLAYER_BUILD_COMMIT ""
 #endif
 
-/* The version a report names: "v0.0.4", with the source commit when the
+/* The version a report names: "v0.1.0", with the source commit when the
    build knows it. */
 static const char *player_report_version(void) {
     static char version[64];
@@ -2181,6 +2210,10 @@ static void player_update_poll(PlayerApp *app) {
             app->update.phase = PLAYER_UPDATE_IDLE;
         } else {
             app->update.error = job->error;
+            if (nk_update_error_distrusts_release(job->error.code)) {
+                snprintf(app->update.refused_tag, sizeof(app->update.refused_tag), "%s",
+                         job->release.tag);
+            }
             /* A download that changed, is gone or could not be checked is not one to unpack by
                hand: the page then has no folder to open. */
             if (job->kind == PLAYER_UPDATE_JOB_INSTALL &&
@@ -2200,6 +2233,7 @@ static void player_update_poll(PlayerApp *app) {
         player_dev_log_add(app, "update", "newest release %s; this is %s",
                            job->check.newest.tag, NK_PLAYER_VERSION);
     } else if (job->kind == PLAYER_UPDATE_JOB_DOWNLOAD) {
+        app->update.refused_tag[0] = '\0';
         snprintf(app->update.zip_path, sizeof(app->update.zip_path), "%s", job->zip_path);
         app->update.archive_identity = job->archive_identity;
         app->update.received_bytes = job->release.zip_size;
@@ -2731,6 +2765,130 @@ static void player_online_play_list_shutdown(void) {
     s_adhoc_list_job = NULL;
 }
 
+/* How many people are playing (#5842). While the library or a game's page is open and Online play's
+   card said so, a worker asks the selected server when it is due (NkAdhocCountBoard).
+   Turning Online play off or starting a game ends the request on its way and drops what came. That
+   is no failure of the server, which keeps its usual wait and its last count. The worker shares
+   its job, as About news' does; closing the player waits a second for it at most. */
+typedef struct {
+    SDL_AtomicInt refs;
+    SDL_AtomicInt stop;         /* Online play went off, a game starts, or the player closes */
+    SDL_AtomicInt done;         /* result and report are the worker's until this is set */
+    PackageHttpOpen transport;  /* NULL: the native one */
+    PackageHttpCancel *cancel;
+    const NkAdhocStatusSource *source;
+    uint64_t started_ms;
+    NkAdhocStatusResult result;
+    NkAdhocStatusReport report;
+} PlayerCountJob;
+
+static NkAdhocCountBoard s_count_board;
+static PlayerCountJob *s_count_job;
+
+static void player_counts_release(PlayerCountJob *job) {
+    if (!SDL_AtomicDecRef(&job->refs)) return;
+    package_http_cancel_destroy(job->cancel);
+    free(job);
+}
+
+static bool player_counts_keep_going(void *context) {
+    PlayerCountJob *job = (PlayerCountJob *)context;
+    return !SDL_GetAtomicInt(&job->stop) &&
+           SDL_GetTicks() - job->started_ms < NK_ADHOC_STATUS_TIMEOUT_MS;
+}
+
+static int SDLCALL player_counts_thread(void *context) {
+    PlayerCountJob *job = (PlayerCountJob *)context;
+    job->result = nk_adhoc_status_fetch(job->transport, NULL, job->cancel,
+                                        !SDL_GetAtomicInt(&job->stop), job->source,
+                                        player_counts_keep_going, job, &job->report);
+    SDL_SetAtomicInt(&job->done, 1);
+    player_counts_release(job);
+    return 0;
+}
+
+static void player_counts_stop(void) {
+    if (!s_count_job) return;
+    SDL_SetAtomicInt(&s_count_job->stop, 1);
+    package_http_cancel(s_count_job->cancel);
+}
+
+/* A game that starts or runs has the connection to itself. */
+static bool player_counts_game(const PlayerApp *app) {
+    return app->launch_pending || app->is_game_running;
+}
+
+/* Each pass: takes the answer that came, and ends a request that is too slow or no longer wanted. */
+static void player_counts_poll(PlayerApp *app) {
+    PlayerCountJob *job = s_count_job;
+    if (!player_app_online_counts_allowed(app) && app->online_counts) {
+        player_counts_stop();
+        nk_adhoc_counts_clear(&s_count_board);
+        app->online_counts = NULL;
+    }
+    if (!job) return;
+    if (!SDL_GetAtomicInt(&job->done)) {
+        if (player_counts_game(app)) player_counts_stop();
+        else if (!player_counts_keep_going(job)) package_http_cancel(job->cancel);
+        return;
+    }
+    if (!SDL_GetAtomicInt(&job->stop)) {
+        const bool ok = job->result == NK_ADHOC_STATUS_OK;
+        if (!ok) {
+            player_dev_log_add(app, "online play", "player count from %s: %s", job->source->host,
+                               nk_adhoc_status_result_name(job->result));
+        }
+        nk_adhoc_counts_answer(&s_count_board, job->source, ok ? &job->report : NULL,
+                               SDL_GetTicks());
+    }
+    s_count_job = NULL;
+    player_counts_release(job);
+}
+
+/* The library or a game's page is on screen. */
+static void player_counts_page(PlayerApp *app) {
+    const NkAdhocStatusSource *source;
+    PlayerCountJob *job;
+    SDL_Thread *thread = NULL;
+    const uint64_t now = SDL_GetTicks();
+    if (!player_app_online_counts_allowed(app)) return;
+    nk_adhoc_counts_select(&s_count_board, app->settings.online_play_server, now);
+    app->online_counts = &s_count_board;
+    if (s_count_job || player_counts_game(app)) return; /* one worker at a time */
+    source = nk_adhoc_counts_ask(&s_count_board, now);
+    if (!source) return;
+    job = (PlayerCountJob *)calloc(1u, sizeof(*job));
+    if (job) {
+        job->transport = player_ui_test_adhoc_status_transport();
+        job->cancel = package_http_cancel_create();
+        job->source = source;
+        job->started_ms = now;
+        SDL_SetAtomicInt(&job->refs, 2);
+        thread = SDL_CreateThread(player_counts_thread, "nakagawa-counts", job);
+        if (!thread) {
+            SDL_SetAtomicInt(&job->refs, 1);
+            player_counts_release(job);
+        }
+    }
+    if (!thread) {
+        player_dev_log_add(app, "online play", "player count: couldn't start the request");
+        return;
+    }
+    SDL_DetachThread(thread);
+    s_count_job = job;
+}
+
+static void player_counts_shutdown(PlayerApp *app) {
+    player_counts_stop();
+    /* The request ends within a moment. A worker still inside the TLS library while the process
+       exits can crash it (seen on Linux), so it gets up to a second. */
+    for (int i = 0; s_count_job && i < 100 && !SDL_GetAtomicInt(&s_count_job->done); i++)
+        SDL_Delay(10u);
+    if (s_count_job) player_counts_release(s_count_job);
+    s_count_job = NULL;
+    app->online_counts = NULL;
+}
+
 /* The picker's row: the shipped servers, then the list's. */
 static const char *player_online_play_row_host(const PlayerApp *app, int row) {
     size_t presets = nk_adhoc_server_preset_count();
@@ -2801,6 +2959,7 @@ static void player_online_play_open_page(PlayerApp *app) {
     app->online_play_notice[0] = '\0';
     app->online_play_console_note[0] = '\0';
     player_online_play_read_console_id(app);
+    if (player_app_online_play_ask_again(app)) return; /* the card says something new */
     player_app_set_view(app, VIEW_ONLINE_PLAY_SETTINGS);
 }
 
@@ -2812,10 +2971,7 @@ static void player_online_play_open_servers(PlayerApp *app) {
 
 static void player_update_open_release_page(PlayerApp *app) {
     const char *url = app->update.check.newest.page_url;
-    if (app->update.phase == PLAYER_UPDATE_FAILED &&
-        nk_update_error_distrusts_release(app->update.error.code)) {
-        return;   /* the page offers no such button then */
-    }
+    if (player_update_release_refused(&app->update)) return;   /* the page offers no such button */
     /* Only this repository's release pages, as the check verified. */
     if (!nk_update_is_release_page(url)) {
         return;
@@ -3243,6 +3399,7 @@ static void player_ui_settings_apply(PlayerApp *app, PlayerUiSettingsOp op, size
             player_app_toggle_launcher_fullscreen(app);
             break;
         case PLAYER_UI_SETTINGS_OPEN_CONTROLLER:
+            input_settings_open_for_disc(&app->input_settings, player_app_selected_disc_id(app));
             player_app_set_view(app, VIEW_CONTROLLER_SETTINGS);
             break;
         case PLAYER_UI_SETTINGS_OPEN_ONLINE:
@@ -3722,6 +3879,16 @@ static void player_ui_nk_apply_action(PlayerRun *run, PlayerApp *app,
         player_app_add_build_answer(app, action->choice_index == 1);
         return;
     }
+    if (action->kind == PLAYER_UI_ACTION_UPDATE_QUESTION) {
+        const bool yes = action->choice_index == 1;
+        player_app_update_question_answer(app, yes);
+        /* The check at start, now. A check already made in this run keeps its result. */
+        if (yes && app->update.phase == PLAYER_UPDATE_IDLE) {
+            app->update.from_start = true;
+            player_update_start(app, PLAYER_UPDATE_JOB_CHECK);
+        }
+        return;
+    }
     if (action->kind == PLAYER_UI_ACTION_OPEN_BUILD_INPUT_FOLDER) {
         const char *path = app->package_build_preflight.action_folder;
         if (action->title_index < (size_t)app->game_count && path[0]) {
@@ -3874,6 +4041,10 @@ static void player_render_active_ui(PlayerRun *run, PlayerUiNk *next_ui, PlayerA
      * frame that is still visible after applying the action. */
     if (drawn && player_view_is_library(app->active_view) && player_ui_nk_about_open(next_ui))
         player_news_start(app);
+    if (drawn && player_view_is_library(app->active_view) && player_run_window_seen(run) &&
+        player_ui_nk_player_counts_open(next_ui)) {
+        player_counts_page(app);
+    }
     if (!drawn) {
         /* The launcher draws every view (player_ui_nk_draws_view); a frame it
            could not draw is cleared. */
@@ -7879,8 +8050,9 @@ static void player_achievements_prepare_launch(PlayerRun *run, PlayerLaunchWork 
     if (!run->app.settings.achievements_enabled || !run->app.achievements_signed_in ||
         !run->app.achievements_store_available || !run->achievements ||
         player_ui_test_active(&run->ui_test)) return;
-    /* An unlock is earned only in the game as released: with cheats or the 60 FPS game-logic
-       package no set is loaded and no frame is evaluated, and the status line says why. */
+    /* An unlock is earned only in the game as released, read where a PSP has it: with cheats, the
+       60 FPS game-logic package or a game loaded elsewhere this launch identifies no disc, asks for
+       no set, evaluates no frame and sends nothing, and the status line says why. */
     const char *blocked = player_launch_achievements_block(work);
     if (blocked) {
         snprintf(run->app.achievements_status, sizeof run->app.achievements_status, "%s",
@@ -8696,9 +8868,11 @@ static void player_apply_test_view(PlayerApp *app, const char *test_view) {
             player_app_set_view(app, VIEW_LIBRARY);
         } else if (strcmp(test_view, "library") == 0) {
             player_app_set_view(app, VIEW_LIBRARY);
-        } else if (strcmp(test_view, "nickname-prompt") == 0) {
+        } else if (strcmp(test_view, "nickname-prompt") == 0 ||
+                   strcmp(test_view, "first-start") == 0) {
             /* The library under the first-launch nickname prompt (#2197), which shows
-               while the settings have not answered it. */
+               while the settings have not answered it; first-start also asks the question
+               about newer versions after it (#5840). */
             player_app_set_view(app, VIEW_LIBRARY);
         } else if (strcmp(test_view, "experimental-library") == 0) {
             /* In-memory synthetic card for rendered UI regression; it is never
@@ -9536,6 +9710,7 @@ static void player_frame_begin(PlayerRun *run) {
     player_update_poll(app);
     player_news_poll(app);
     player_online_play_list_poll(app);
+    player_counts_poll(app);
     player_cheat_db_poll(app);
     player_report_poll(app);
     player_ui_test_report_update_phase(&run->ui_test, app);
@@ -10113,6 +10288,15 @@ static void player_frame_requests(PlayerRun *run) {
    drag, a slow disk) must not end its timed rest sampling at once. */
 #define PLAYER_CALIBRATION_MAX_STEP_MS 100u
 
+/* B held on the Controls page's buttons goes back, as Esc does. */
+static void player_frame_controls_back(PlayerRun *run) {
+    if (!player_controls_buttons_shown(&run->app)) s_pad_back_hold.down = false;
+    if (nk_pad_hold_due(&s_pad_back_hold, run->gamepad ? SDL_GetGamepadID(run->gamepad) : 0,
+                        SDL_GetTicks())) {
+        player_go_back(&run->app, run->window, &run->running, false);
+    }
+}
+
 /* The running game and the window handoff to it, and the controller's live input. */
 static void player_frame_game_session(PlayerRun *run) {
     PlayerApp *app = &run->app;
@@ -10191,6 +10375,8 @@ static void player_frame_game_session(PlayerRun *run) {
         player_apply_launcher_fullscreen(app, run->window,
                                          &run->applied_launcher_fullscreen);
     }
+
+    player_frame_controls_back(run);
 
     /* Live input sampling for controller settings monitor (#357) */
     if (run->gamepad) {
@@ -10363,6 +10549,7 @@ static int player_shutdown(PlayerRun *run) {
     player_update_shutdown();
     player_news_shutdown(app);
     player_online_play_list_shutdown();
+    player_counts_shutdown(app);
     player_cheat_db_shutdown();
     player_report_shutdown();
     player_app_close_license_document(app);
@@ -10478,12 +10665,23 @@ int main(int argc, char *argv[]) {
         player_ui_test_apply_motion(&run.ui_test, &run.app);
         /* A --screenshot, --view or scripted run shows the page it names
            (tools/capture_native_screenshots.py), so the first-launch nickname prompt
-           (#2197) stays down for it, in memory only; --view=nickname-prompt asks for it. */
-        if ((run.screenshot_path != NULL || run.test_view != NULL ||
-             player_ui_test_active(&run.ui_test)) &&
+           (#2197) stays down for it, in memory only; --view=nickname-prompt asks for it. So
+           does the question about newer versions (#5840), which --view=first-start asks for
+           after the prompt; a run without a window never asks it, nor does a player that has
+           no way to check (Android). */
+        const bool first_start =
+            run.test_view != NULL && strcmp(run.test_view, "first-start") == 0;
+        const bool named_page = run.screenshot_path != NULL || run.test_view != NULL ||
+                                player_ui_test_active(&run.ui_test);
+        if (named_page && !first_start &&
             !(run.test_view != NULL && strcmp(run.test_view, "nickname-prompt") == 0)) {
             run.app.nickname_prompt_held = true;
         }
+        run.app.update_question_held =
+            (!first_start && (named_page || run.app.launch_headless ||
+                              player_host_dialogs_hidden())) ||
+            !nk_update_check_supported() ||
+            (PLAYER_UI_TEST_BUILD && getenv("NK_UI_TEST_NO_UPDATE_CHECK") != NULL);
         run.app.window_width = run.override_w;
         run.app.window_height = run.override_h;
         player_cli_notice(&cli, run.app.cli_notice, sizeof(run.app.cli_notice));

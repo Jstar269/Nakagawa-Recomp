@@ -423,6 +423,9 @@ struct PlayerUiNk {
     bool add_build_focus_pending;
     bool pointer_down;
     bool add_build_press_beside;
+    /* "Tell me when a newer version is out?" (PLAYER_UI_ROUTE_UPDATE_QUESTION) is open; Back
+       closing it is No. */
+    bool update_question_pushed;
     /* The older-build prompt or launch reminder (PLAYER_UI_ROUTE_REBUILD) is
        open; Back closing it answers with the second choice. */
     bool rebuild_pushed;
@@ -2079,7 +2082,7 @@ static PlayerUiAction player_ui_render_settings(PlayerUiNk *player, PlayerApp *a
         }
         model.update_error_title = update->error.title;
         model.update_error_message = update->error.message;
-        model.update_distrusted = nk_update_error_distrusts_release(update->error.code);
+        model.update_distrusted = player_update_release_refused(update);
     }
     if (model.page == PLAYER_UI_SETTINGS_PAGE_PROBLEM_REPORT) {
         const PlayerReportState *report = &app->report;
@@ -2751,9 +2754,11 @@ static void player_ui_flow_focus(PlayerUiNk *player, const PlayerApp *app) {
     if (player_ui_nk_flow_view(app->active_view)) {
         switch (app->active_view) {
             case VIEW_SETUP_WIZARD:
-                focus = app->wizard.step == WIZARD_STEP_INSPECT_VERIFY &&
-                        app->wizard.is_extracting
-                    ? PLAYER_UI_ID_WIZARD_CANCEL : PLAYER_UI_ID_WIZARD_PRIMARY;
+                /* CANCEL COPY is never the default focus either: a second Enter or South would
+                   stop the copy the first one started (#5594). */
+                if (app->wizard.step != WIZARD_STEP_INSPECT_VERIFY || !app->wizard.is_extracting) {
+                    focus = PLAYER_UI_ID_WIZARD_PRIMARY;
+                }
                 break;
             case VIEW_BUILDING_PACKAGE:
                 /* CANCEL BUILD is never the default focus, so a stray Enter or
@@ -2833,7 +2838,9 @@ static void player_ui_flow_focus(PlayerUiNk *player, const PlayerApp *app) {
                                 app->update.check.newest.has_zip &&
                                 nk_update_release_signed(&app->update.check.newest) &&
                                 app->update.can_verify
-                            ? PLAYER_UI_ID_UPDATE_DOWNLOAD : PLAYER_UI_ID_UPDATE_PAGE;
+                            ? PLAYER_UI_ID_UPDATE_DOWNLOAD
+                            : player_update_release_refused(&app->update)
+                                ? PLAYER_UI_ID_SETTINGS_BACK : PLAYER_UI_ID_UPDATE_PAGE;
                         break;
                     case PLAYER_UPDATE_DOWNLOADING: focus = PLAYER_UI_ID_UPDATE_CANCEL; break;
                     case PLAYER_UPDATE_DOWNLOADED:
@@ -3823,6 +3830,12 @@ bool player_ui_nk_about_open(const PlayerUiNk *player) {
            nk_ui_router_current(player->router) == PLAYER_UI_ROUTE_ABOUT;
 }
 
+bool player_ui_nk_player_counts_open(const PlayerUiNk *player) {
+    if (player == NULL || !player->ready) return false;
+    return nk_ui_router_current(player->router) == PLAYER_UI_ROUTE_LIBRARY ||
+           nk_ui_router_current(player->router) == PLAYER_UI_ROUTE_TITLE;
+}
+
 size_t player_ui_nk_shown_titles(const PlayerUiNk *player, int *out, size_t cap) {
     size_t count;
     if (player == NULL || out == NULL) return 0u;
@@ -4010,6 +4023,10 @@ bool player_ui_nk_take_sign_in(PlayerUiNk *player, char *username, size_t userna
                                                     password, password_cap);
 }
 
+bool player_ui_nk_update_question_open(const PlayerUiNk *player) {
+    return player != NULL && player->ready && player->update_question_pushed;
+}
+
 bool player_ui_nk_nickname_open(const PlayerUiNk *player) {
     return player != NULL && player->ready && player->nickname_open;
 }
@@ -4151,7 +4168,8 @@ static void player_ui_add_build_pointer(PlayerUiNk *player, const NkUiEvent *eve
     }
 }
 
-bool player_ui_nk_handle_event(PlayerUiNk *player, const SDL_Event *event) {
+/* With `stay`, what would leave the page is dropped (player_ui_nk_try_pad_button). */
+static bool player_ui_take_event(PlayerUiNk *player, const SDL_Event *event, bool stay) {
     NkUiEvent translated[8];
     size_t count;
     double now_s;
@@ -4194,6 +4212,10 @@ bool player_ui_nk_handle_event(PlayerUiNk *player, const SDL_Event *event) {
                                      translated,
                                      sizeof(translated) / sizeof(translated[0]));
     for (size_t i = 0u; i < count; ++i) {
+        if (stay && (translated[i].type == NK_UI_EV_TAB || translated[i].type == NK_UI_EV_MENU ||
+                     translated[i].type == NK_UI_EV_BACK)) {
+            continue;
+        }
         if (nk_ui_router_current(player->router) == PLAYER_UI_ROUTE_LOVE_ALL &&
             player_ui_love_all_take(player, &translated[i])) {
             continue;
@@ -4232,6 +4254,14 @@ bool player_ui_nk_handle_event(PlayerUiNk *player, const SDL_Event *event) {
         }
     }
     return true;
+}
+
+bool player_ui_nk_handle_event(PlayerUiNk *player, const SDL_Event *event) {
+    return player_ui_take_event(player, event, false);
+}
+
+bool player_ui_nk_try_pad_button(PlayerUiNk *player, const SDL_Event *event) {
+    return player_ui_take_event(player, event, true);
 }
 
 /* A tapped Back on the prompt bar is the system's Back, so every view goes back the way it
@@ -5723,6 +5753,7 @@ bool player_ui_nk_render(PlayerUiNk *player, PlayerApp *app,
         int index = player_app_find_built_game(app, app->launch_session.disc_id, app->running_iso_path);
         if (index >= 0 && nk_ui_router_current(player->router) == PLAYER_UI_ROUTE_LIBRARY) {
             app->selected_game_index = index;
+            player->title_game = player_game_identity(&app->games[index]);
             nk_ui_router_set_focus(player->router, nk_ui_focused(player->ui));
             (void)nk_ui_router_push(player->router, PLAYER_UI_ROUTE_TITLE);
         }
@@ -5839,6 +5870,34 @@ bool player_ui_nk_render(PlayerUiNk *player, PlayerApp *app,
             rebuild_answer.kind = PLAYER_UI_ACTION_ADD_BUILD;
             rebuild_answer.choice_index = 0;
         }
+        route = nk_ui_router_current(player->router);
+    }
+    /* The question about newer versions (#5840) follows player_state the same way, over the
+       library only. Another view, a game or a build takes it down unanswered. */
+    const bool update_question = player_app_update_question_visible(app);
+    if (player->update_question_pushed && route != PLAYER_UI_ROUTE_UPDATE_QUESTION) {
+        player->update_question_pushed = false;
+        if (update_question) {
+            rebuild_answer.kind = PLAYER_UI_ACTION_UPDATE_QUESTION;
+            rebuild_answer.choice_index = 0;
+        }
+    } else if (update_question && route == PLAYER_UI_ROUTE_LIBRARY &&
+               !player_ui_nk_find_open(player)) {
+        nk_ui_router_set_focus(player->router, nk_ui_focused(player->ui));
+        if (nk_ui_router_push(player->router, PLAYER_UI_ROUTE_UPDATE_QUESTION)) {
+            /* A press made before the question was drawn does not answer it. */
+            nk_ui_drop_input(player->ui);
+            nk_ui_focus(player->ui, PLAYER_UI_ID_UPDATE_QUESTION_YES);
+            player->update_question_pushed = true;
+            route = PLAYER_UI_ROUTE_UPDATE_QUESTION;
+        }
+    } else if (!update_question && route == PLAYER_UI_ROUTE_UPDATE_QUESTION) {
+        (void)nk_ui_router_pop(player->router);
+        /* The focus of a view over the library is that view's own. */
+        if (player_ui_nk_flow_view(app->active_view)) {
+            (void)nk_ui_router_take_focus_restore(player->router);
+        }
+        player->update_question_pushed = false;
         route = nk_ui_router_current(player->router);
     }
     if (route != PLAYER_UI_ROUTE_TITLE || player_ui_nk_flow_view(app->active_view)) {
@@ -6051,6 +6110,9 @@ bool player_ui_nk_render(PlayerUiNk *player, PlayerApp *app,
         games = player->library_grid_count;
         /* While finding, the box takes TEST THIS PC's room, and the grid is the
            matches alone, without the add card. */
+        const NkAdhocStatusReport *online = player->find_open ? NULL
+            : nk_adhoc_counts_now(app->online_counts, SDL_GetTicks());
+        const unsigned online_players = online != NULL ? online->players : 0u;
         page_size = player_ui_library_page_size_at(scale.logical_w, scale.logical_h,
                                                    nk_ui_text_scale(player->ui),
                                                    player->find_open, demo_count, &columns);
@@ -6118,6 +6180,8 @@ bool player_ui_nk_render(PlayerUiNk *player, PlayerApp *app,
         }
         player_ui_library_page_art(player, app, count, player->library_page, page_size);
         PlayerUiLibraryModel model = view;
+        model.online_players = online_players;
+        model.online_nakagawa = online != NULL ? online->nakagawa : 0u;
         model.sort_label = player_library_sort_label(app->settings.library_sort);
         model.find_open = player->find_open;
         model.find_query = player->find_query;
@@ -6359,10 +6423,13 @@ bool player_ui_nk_render(PlayerUiNk *player, PlayerApp *app,
                 } else {
                     model.achievements_status = NK_UI_STR(ADAPTER_ACHIEVEMENT_PLAY_TO_LOAD);
                 }
-                /* With cheats or the 60 FPS game-logic package nothing is earned, and the page
+                /* With cheats, the 60 FPS game-logic package or a game whose memory is not
+                   where a PSP has it nothing is earned, and the page
                    says why before the game starts (player_app_achievements_block), in the
                    notice shape. */
                 model.achievements_notice = player_app_achievements_block(app, index);
+                /* Neither signing in nor playing would load a set for such a game. */
+                if (player_app_achievements_unsupported(app, index)) model.achievements_status = NULL;
             }
 #ifdef NK_PLAYER_UI_REGRESSION_TEST
             {
@@ -6385,11 +6452,12 @@ bool player_ui_nk_render(PlayerUiNk *player, PlayerApp *app,
                     printf(" more_hex=");
                     for (const char *c = model.achievements_more; *c; c++)
                         printf("%02x", (unsigned)(unsigned char)*c);
-                    printf(" notice=%d rows=%zu unlocked=%u points=%u/%u\n",
+                    printf(" notice=%d rows=%zu unlocked=%u points=%u/%u line=%d\n",
                            model.achievements_notice ? 1 : 0, model.achievement_count,
                            (unsigned)model.achievements_unlocked,
                            (unsigned)model.achievements_points_unlocked,
-                           (unsigned)model.achievements_points_total);
+                           (unsigned)model.achievements_points_total,
+                           model.achievements_status ? 1 : 0);
                     for (size_t i = 0; i < model.achievement_count; i++) {
                         printf("[PLAYER_UI_TEST] next_ui_title_achievement disc=%s index=%zu "
                                "state=%s icon=%s points=%u title_hex=",
@@ -6432,6 +6500,8 @@ bool player_ui_nk_render(PlayerUiNk *player, PlayerApp *app,
                 if (model.offer_ace && !kept) player->ace_offer_unseen = index;
             }
             if (!model.offer_ace) player->ace_offer_disc[0] = '\0';
+            model.online_players = nk_adhoc_status_players(
+                nk_adhoc_counts_now(app->online_counts, SDL_GetTicks()), game->disc_id);
             /* Local play (#4085): the game this page runs hosts the room, only while the
                runtime says the room is open (#4747). */
             if (player->titles[index].package_state == PLAYER_UI_PACKAGE_RUNNING &&
@@ -6697,6 +6767,18 @@ bool player_ui_nk_render(PlayerUiNk *player, PlayerApp *app,
             if (out_action != NULL) *out_action = action;
             (void)nk_ui_router_pop(player->router);
             player->add_build_pushed = false;
+            action.kind = PLAYER_UI_ACTION_NONE;
+        }
+    } else if (route == PLAYER_UI_ROUTE_UPDATE_QUESTION) {
+        PlayerUiUpdateQuestionModel model;
+        memset(&model, 0, sizeof(model));
+        model.logical_width = scale.logical_w;
+        model.logical_height = scale.logical_h;
+        action = player_ui_screen_update_question(player->ui, &model);
+        if (action.kind == PLAYER_UI_ACTION_UPDATE_QUESTION) {
+            if (out_action != NULL) *out_action = action;
+            (void)nk_ui_router_pop(player->router);
+            player->update_question_pushed = false;
             action.kind = PLAYER_UI_ACTION_NONE;
         }
     } else if (route == PLAYER_UI_ROUTE_REMOVE) {

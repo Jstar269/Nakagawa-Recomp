@@ -3,7 +3,7 @@
   "id": "hst.timing.native_60hz",
   "display_name": "Hot Shots Tennis Native 60 Hz Logic",
   "experimental": false,
-  "version": "16.0.0-pre1",
+  "version": "17.0.0-pre1",
   "category": "timing_frame_presentation",
   "target_title_id": "hst-ucus98701-v1",
   "game_version": "1.01",
@@ -2297,7 +2297,9 @@
       "insn_offset": 156,
       "word_count": 1,
       "stock_digest": "7b55fc3b992653f196344eebdab58d3259b24185a380f9d21792fe0fe3424208",
-      "transform": "gate_30hz"
+      "transform": "gate_30hz",
+      "runs_on_press": true,
+      "press_flag_offset": 112
     },
     {
       "id": "S0571",
@@ -4044,7 +4046,9 @@
       "alternates": [
         "hst_animation_motion_tick_frame_scaled",
         "hst_animation_texture_anim"
-      ]
+      ],
+      "follows_gate": true,
+      "runs_on_press": true
     },
     {
       "id": "S1107",

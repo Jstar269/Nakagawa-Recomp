@@ -658,7 +658,8 @@ int sdl3vk_input_profile_selftest(void) {
             }
             char from[64], to[64];
             if (i == 0) {
-                snprintf(from, sizeof from, "\"schema_version\": %d,", NK_INPUT_PROFILE_SCHEMA_VERSION);
+                snprintf(from, sizeof from, "\"schema_version\": %d,",
+                         NK_INPUT_PROFILE_MOUSE_BUTTONS_SCHEMA_VERSION);
                 snprintf(to, sizeof to, "\"schema_version\": 999,");
             } else {
                 snprintf(from, sizeof from, "\"deadzone_inner\": %d,", kRefused[i].deadzone);

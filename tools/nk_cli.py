@@ -4428,6 +4428,7 @@ def _package_codegen(st):
             env=build_environment,
             capture_output=True,
             text=True,
+            errors="replace",  # Make and binutils do not write UTF-8
             check=False,
         )
         stage_ms = int((time.perf_counter() - stage_started) * 1000)
@@ -4506,6 +4507,7 @@ def _package_compile(st):
                 env=compile_environment,
                 capture_output=True,
                 text=True,
+                errors="replace",  # Make and binutils do not write UTF-8
                 check=False,
             )
     if completed.stdout:
