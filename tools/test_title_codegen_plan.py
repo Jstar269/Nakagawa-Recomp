@@ -2393,8 +2393,9 @@ class FolderNamesTests(unittest.TestCase):
                                 self.assertIn("PLAIN~", os.environ[variable], variable)
                     probe = ("nk-names-probe: ; @$(CC) $(or $(SDL3_VERSION),no-header)"
                              "-$(or $(SDL3_TTF_AVAILABLE),no-text)")
-                    return subprocess.run([make, "--no-print-directory", "--eval", probe, *goals], cwd=ROOT,
-                                          capture_output=True, text=True, errors="replace", check=False)
+                    return subprocess.run([make, "--no-print-directory", f"BUILD_ROOT={os.environ['BUILD_ROOT']}",
+                                           "--eval", probe, *goals], cwd=ROOT, capture_output=True,
+                                          text=True, errors="replace", check=False)
 
             with self.subTest(user=user):
                 found = look("sdl3-check", "nk-names-probe")
