@@ -313,7 +313,7 @@ static inline int ge_vtx_finite(const GeVtx *v) {
 }
 
 /* ---- Where the corner of a triangle or sprite goes on the grid of sixteenths of a pixel (#5832) ----
- * Measured on a PSP-3000 (PSP-GE-FAMILY-003; the record arrives with #5718): 48 cells of left, top, right
+ * Measured on a PSP-3000 (PSP-GE-FAMILY-003, docs/HARDWARE_ORACLE.md): 48 cells of left, top, right
  * and bottom edges, triangles and sprites, through mode and transform mode with w 1, viewport centres 1000,
  * 2048 and 3000 and a negative scale.
  *   - Through mode: a corner is rounded down to a sixteenth (ge_corner_snap).
@@ -450,8 +450,8 @@ static inline void ge_sprite_span(float a, float rwa, float b, float rwb, int pe
  * What is known of the second step, which only a tie of the first one needs:
  *   - Two measured segments decide one. The probe's line py13 ends on a lower left edge and leaves the
  *     pixel out: the step toward +x gives that, one toward -x does not. A horizontal line that runs left from
- *     exactly a pixel's left corner leaves that pixel out too (ln-long-back of PSP-GE-FAMILY-001, which
- *     arrives with #5718): the step would draw it, so ge_line_draws makes that case an exception.
+ *     exactly a pixel's left corner leaves that pixel out too (ln-long-back of
+ *     PSP-GE-FAMILY-001): the step would draw it, so ge_line_draws makes that case an exception.
  *   - UNMEASURED, each chosen so that segments that share a corner leave no gap, whichever way they run:
  *     1. The side a segment at exactly 45 degrees falls on when it runs between two pixels at every step,
  *        (100.5, 100) to (140.5, 140).

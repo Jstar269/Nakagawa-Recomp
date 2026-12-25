@@ -21015,27 +21015,11 @@ static const struct g2_psp s_g3_psp[G3_CELL_COUNT] = {
     {"sn-end-spr-c1000-x-hi", 0x5c2ead1f09dd6f25ull, 200u},
 };
 
-static const char *const k_gf_vk_ge[] = {
-    "rg-end", "rg-start", "vf-thr-p8", "nf-near1", "nf-far1", "nf-near1-c", "nf-near1-zc", "ma-ad-lit",
-    "ma-ad-unlit", "ma-upd-none", "sp-two", "sp-two-replace", "zb-end", "ln-long", "ln-long-slope",
-    "ls-3760-up", "ls-3760-up-b", "ls-1860-up", "ls-1860-up-b", "ls-960-up", "ls-960-up-b", "ls-360-up",
-    "ls-360-up-b", "ls-120-up", "ls-120-up-b", "ls-3760-dn", "ls-3760-dn-b", "ls-58-up", "ls-58-up-b",
-    "lg-3000", "lg-3600", "lg-3700", "rs-spr-1-0", "rs-spr-0-1", "rs-spr-8-0", "rs-spr-0-4", "rs-spr-19-9",
-    "rs-spr-24-0", "rs-spr-0-10", "rs-spr-17-0", "rs-spr-18-0", "rs-spr-19-0", "rs-full-8-0",
-    "rs-full-0-4", "rs-full-16-8", "rs-tri-19-9", "cut-n-a", "cut-n-b", "cut-n-c", "cut-n-ab", "cut-n-bc",
-    "cut-n-ca", "nx-plain", "nx-world", "nx-view", "nx-centre", "nx-offset", "nx-shade", "nx-tscale",
-    "nx-format", "nx-twice", "nx-tris", "nx-fan", "nx-lines", "nx-sprite", "nx-sprite-world", "nx-list",
-    "nx-to-through", "nx-to-xf", "sn-tri-xf-x-lo", "sn-tri-xf-x-hi", "sn-tri-xf-y-lo", "sn-tri-xf-y-hi",
-    "sn-tri-thr-x-lo", "sn-tri-thr-x-hi", "sn-tri-thr-y-lo", "sn-tri-thr-y-hi", "sn-spr-xf-x-lo",
-    "sn-spr-xf-y-lo", "sn-spr-xf-y-hi", "sn-spr-thr-x-lo", "sn-spr-thr-x-hi", "sn-spr-thr-y-lo",
-    "sn-spr-thr-y-hi", "sn-tri-neg-x-lo", "sn-tri-neg-x-hi", "sn-tri-neg-y-lo", "sn-tri-neg-y-hi",
-    "sn-tri-c1000-x-lo", "sn-tri-c1000-x-hi", "sn-tri-c3000-x-lo", "sn-tri-c3000-x-hi",
-    "sn-end-tri-xf-x-lo", "sn-end-tri-xf-x-hi", "sn-end-tri-xf-y-lo", "sn-end-tri-xf-y-hi",
-    "sn-end-tri-thr-x-lo", "sn-end-tri-thr-x-hi", "sn-end-tri-thr-y-lo", "sn-end-tri-thr-y-hi",
-    "sn-end-spr-xf-x-lo", "sn-end-spr-xf-x-hi", "sn-end-spr-xf-y-lo", "sn-end-spr-xf-y-hi",
-    "sn-end-spr-thr-x-lo", "sn-end-spr-thr-x-hi", "sn-end-spr-thr-y-lo", "sn-end-spr-thr-y-hi",
-    "sn-spr-neg-x-lo", "sn-end-spr-neg-x-lo", "sn-end-spr-neg-x-hi", "sn-end-spr-c1000-x-lo",
-    "sn-end-spr-c1000-x-hi",
+static const char *const k_gf_vk_ge[] = {   /* s_gf_known and s_g2_known of hle_thread_selftest.c */
+    "rg-start", "ma-ad-lit", "ma-ad-unlit", "ma-upd-none", "sp-two", "sp-two-replace",
+    "rs-spr-1-0", "rs-spr-0-1", "rs-spr-8-0", "rs-spr-0-4", "rs-spr-19-9", "rs-spr-24-0", "rs-spr-0-10",
+    "rs-spr-17-0", "rs-spr-18-0", "rs-spr-19-0", "rs-full-8-0", "rs-full-0-4", "rs-full-16-8",
+    "rs-tri-19-9",
 };
 static const char *const k_gf_vk_near[] = {
     "sp-one",      /* the highlight times the texture: 1 off */
@@ -22638,6 +22622,16 @@ static int rof_ask_modes(const char *name) {
                 mode[i].what, forced ? "sent to ge.c, though its texels lie beside it"
                                      : "kept on the GPU, though it reads its own pixels");
         ok = 0;
+    }
+    /* From its top right corner u runs down a sprite (ge_sprite_turned, #5668): 50 texels over 50 rows, so that the
+     * last row samples texel 61, under the sprite's two columns. Taken along the columns, u would stop at texel 49. */
+    if (ok) {
+        const GeVtx a = { .x = 62.0f, .y = 10.0f, .u = 12.0f, .v = 20.0f, .rw = 1.0f };
+        const GeVtx b = { .x = 60.0f, .y = 60.0f, .u = 62.0f, .v = 22.0f, .rw = 1.0f };
+        s_own_fba = UINT32_MAX;
+        ok = sprite_own_forced(&a, &b, 0) == GEGPU_FALLBACK_TEXTURE;
+        if (!ok) fprintf(stderr, "gpu coherence selftest [%s]: FAIL a turned sprite is kept on the GPU, though it reads "
+                         "its own pixels\n", name);
     }
     s_own_fba = UINT32_MAX;
     return ok;

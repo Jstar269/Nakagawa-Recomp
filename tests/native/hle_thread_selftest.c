@@ -46649,20 +46649,12 @@ static unsigned gf_run_cells(unsigned *names_ok, unsigned *synced, unsigned char
     return count;
 }
 
-/* The PSP-GE-FAMILY-001 cells the software GE is known to draw differently, each with its reason. The
- * first seven are #5717. */
+/* The PSP-GE-FAMILY-001 cells the software GE is known to draw differently, each with its reason. */
 static const char *const s_gf_known[] = {
-    "rg-end",      /* the drawing region's end also bounds the pixels; ge.c uses the scissor alone */
-    "rg-start",    /* ge.c ignores a region start that is not 0 (rule: PSP-GE-FAMILY-002) */
-    "vf-thr-p8",   /* 8-bit positions in through mode draw nothing */
-    "nf-near1", "nf-far1",  /* with clipping off the PSP tests the mapped depth, which a zero z scale
-                               keeps in range, and draws; ge.c tests clip z and drops the triangle */
-    "nf-near1-c", "nf-near1-zc",  /* the flat colour of a triangle the near plane cuts */
+    "rg-start",    /* #5717: ge.c ignores a region start that is not 0 (rule: PSP-GE-FAMILY-002) */
     "ma-ad-lit", "ma-ad-unlit",   /* #5669: the diffuse colour, set last, replaces the ambient one */
     "ma-upd-none",                /* #5669: MATERIALUPDATE used for vertices without a colour */
     "sp-two", "sp-two-replace",   /* #5671: the separate highlight is mixed in before the texture */
-    "zb-end",                     /* #5670: a depth buffer at the end of video memory drops the draw */
-    "ln-long", "ln-long-slope",   /* #5674: a line stops 2048 pixels from its first point */
 };
 
 /* Every PSP-GE-FAMILY-001 cell matches the PSP's window, and the count of pixels outside it, but for
@@ -47137,36 +47129,10 @@ static const struct g2_psp s_g3_psp[G3_CELL_COUNT] = {
 
 /* The PSP-GE-FAMILY-002 cells the software GE is known to draw differently, each with its issue. */
 static const char *const s_g2_known[] = {
-    /* #5777: the ends of a line are not rounded as on a PSP; the longest ones also #5674 */
-    "ls-3760-up", "ls-3760-up-b", "ls-1860-up", "ls-1860-up-b", "ls-960-up", "ls-960-up-b", "ls-360-up",
-    "ls-360-up-b", "ls-120-up", "ls-120-up-b", "ls-3760-dn", "ls-3760-dn-b", "ls-58-up", "ls-58-up-b",
-    /* #5674: a line stops 2048 pixels from its first point */
-    "lg-3000", "lg-3600", "lg-3700",
     /* #5717: REGION1 is ignored */
     "rs-spr-1-0", "rs-spr-0-1", "rs-spr-8-0", "rs-spr-0-4", "rs-spr-19-9", "rs-spr-24-0", "rs-spr-0-10",
     "rs-spr-17-0", "rs-spr-18-0", "rs-spr-19-0", "rs-full-8-0", "rs-full-0-4", "rs-full-16-8",
     "rs-tri-19-9",
-    /* #5717: the split and the colour of a triangle the near plane cuts */
-    "cut-n-a", "cut-n-b", "cut-n-c", "cut-n-ab", "cut-n-bc", "cut-n-ca",
-    /* #5672, #5776: a PRIM of type 7 draws nothing */
-    "nx-plain", "nx-world", "nx-view", "nx-centre", "nx-offset", "nx-shade", "nx-tscale", "nx-format",
-    "nx-twice", "nx-tris", "nx-fan", "nx-lines", "nx-sprite", "nx-sprite-world", "nx-list",
-    "nx-to-through", "nx-to-xf",
-};
-
-/* The PSP-GE-FAMILY-003 cells it draws differently, all #5832. */
-static const char *const s_g3_known[] = {
-    /* the corners are rounded to floor(16 x + 0.375) */
-    "sn-tri-xf-x-lo", "sn-tri-xf-x-hi", "sn-tri-xf-y-lo", "sn-tri-xf-y-hi", "sn-tri-thr-x-lo",
-    "sn-tri-thr-x-hi", "sn-tri-thr-y-lo", "sn-tri-thr-y-hi", "sn-spr-xf-x-lo", "sn-spr-xf-y-lo",
-    "sn-spr-xf-y-hi", "sn-spr-thr-x-lo", "sn-spr-thr-x-hi", "sn-spr-thr-y-lo", "sn-spr-thr-y-hi",
-    "sn-tri-neg-x-lo", "sn-tri-neg-x-hi", "sn-tri-neg-y-lo", "sn-tri-neg-y-hi", "sn-tri-c1000-x-lo",
-    "sn-tri-c1000-x-hi", "sn-tri-c3000-x-lo", "sn-tri-c3000-x-hi", "sn-end-tri-xf-x-lo",
-    "sn-end-tri-xf-x-hi", "sn-end-tri-xf-y-lo", "sn-end-tri-xf-y-hi", "sn-end-tri-thr-x-lo",
-    "sn-end-tri-thr-x-hi", "sn-end-tri-thr-y-lo", "sn-end-tri-thr-y-hi", "sn-end-spr-xf-x-lo",
-    "sn-end-spr-xf-x-hi", "sn-end-spr-xf-y-lo", "sn-end-spr-xf-y-hi", "sn-end-spr-thr-x-lo",
-    "sn-end-spr-thr-x-hi", "sn-end-spr-thr-y-lo", "sn-end-spr-thr-y-hi", "sn-spr-neg-x-lo",
-    "sn-end-spr-neg-x-lo", "sn-end-spr-neg-x-hi", "sn-end-spr-c1000-x-lo", "sn-end-spr-c1000-x-hi",
 };
 
 /* The software GE's buffer for each cell of one table, through production dispatch with the probe's own
@@ -47224,7 +47190,7 @@ static void test_ge_family_edge_cells_match_psp(void) {
 }
 
 static void test_ge_corner_grid_cells_match_psp(void) {
-    g2_run_table(g3_cells, s_g3_psp, G3_CELL_COUNT, s_g3_known, sizeof(s_g3_known) / sizeof(s_g3_known[0]));
+    g2_run_table(g3_cells, s_g3_psp, G3_CELL_COUNT, NULL, 0u);   /* it draws all of them as the PSP does */
 }
 
 /* The REGION1 rule that docs/HARDWARE_ORACLE.md states for PSP-GE-FAMILY-002 (#5717) is the PSP's own: put
@@ -47502,8 +47468,8 @@ static void run_ge_line_list(const uint32_t *extra, uint32_t extra_n, const char
 }
 
 /* PSP-GE-FAMILY-002 (#5777), 14 of its 33 lines: sloped lines in transform mode through a 64x32 buffer. The
- * digest over the whole buffer and the pixel count are what the probe's list left on a PSP-3000 (the record
- * arrives with #5718). The lines longer than 2048 pixels wait for #5674. */
+ * digest over the whole buffer and the pixel count are what the probe's list left on a PSP-3000
+ * (docs/HARDWARE_ORACLE.md). test_ge_family_edge_cells_match_psp has all 33, longer than 2048 pixels too. */
 static void test_ge_sloped_lines_match_psp(void) {
     static const struct {
         const char *name;
