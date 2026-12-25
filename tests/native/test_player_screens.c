@@ -11696,6 +11696,10 @@ static NkUiId enhanced_value_that(const NkUi *ui, bool (*is)(const NkUi *, NkUiI
             if (is(ui, id)) return id;
         }
     }
+    for (uint32_t arrow = 5u; arrow <= 6u; ++arrow) {
+        const NkUiId id = nk_ui_child_id(PLAYER_UI_ID_SETTINGS_TITLE_RENDER_SCALE, arrow);
+        if (is(ui, id)) return id;
+    }
     return 0u;
 }
 
@@ -11817,6 +11821,7 @@ static void test_enhanced_cut_value_click_at_rest(void) {
     const int saved_tab = g_enhanced_tab;
     int boxes = 0;
     int arrows = 0;
+    int render_scale_arrows = 0;
     g_enhanced_mode_index = -1;
     g_enhanced_tab = PLAYER_UI_ENHANCED_GROUP_PICTURE;
     for (size_t i = 0u; i < sizeof(windows) / sizeof(windows[0]); ++i) {
@@ -11864,6 +11869,11 @@ static void test_enhanced_cut_value_click_at_rest(void) {
                         row = PLAYER_UI_ID_ENHANCED_PART(part);
                     }
                 }
+                /* A game's Render scale is no part: it comes after them, with arrows alone. */
+                if (nk_ui_element_rect(ui, PLAYER_UI_ID_SETTINGS_TITLE_RENDER_SCALE, &rect) &&
+                    rect.y < edge && rect.y + rect.h > edge) {
+                    row = PLAYER_UI_ID_SETTINGS_TITLE_RENDER_SCALE;
+                }
                 if (row == 0u) continue;
                 for (float x = view.w * 0.4f; x < view.w; x += 28.0f) {
                     NkUiId value;
@@ -11899,6 +11909,8 @@ static void test_enhanced_cut_value_click_at_rest(void) {
                     if (value >= ENHANCED_TEST_CHOICE_ID(0, 0) &&
                         value < ENHANCED_TEST_CHOICE_ID(PLAYER_PART_COUNT, 0)) {
                         ++boxes;
+                    } else if (row == PLAYER_UI_ID_SETTINGS_TITLE_RENDER_SCALE) {
+                        ++render_scale_arrows;
                     } else {
                         ++arrows;
                     }
@@ -11909,6 +11921,7 @@ static void test_enhanced_cut_value_click_at_rest(void) {
     }
     CHECK(boxes > 10, "the presses reach value boxes in the rows a list at rest cuts");
     CHECK(arrows > 0, "and the arrows of a row too narrow for its boxes");
+    CHECK(render_scale_arrows > 1, "and both arrows of a game's Render scale");
     g_flow_text_size_pct = saved_text;
     g_enhanced_tab = saved_tab;
 }
