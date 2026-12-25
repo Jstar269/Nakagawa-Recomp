@@ -1889,6 +1889,45 @@ bool nk_pbp_homebrew_other_source(const char *pbp_path, const char *iso_path, ch
     return hb_view_content(staging, name, other, other_size) != HB_CONTENT_NONE;
 }
 
+NkPbpHomebrewUnread nk_pbp_homebrew_unread_folder(const char *iso_path, const char *memstick_root,
+                                                  char *folder, size_t folder_size)
+{
+    char root[HB_PATH_MAX], record_path[HB_PATH_MAX], seeded[HB_PATH_MAX], discs[HB_PATH_MAX];
+    char game[HB_PATH_MAX];
+    char *text = NULL;
+    const char *real = NULL, *name = NULL;
+    HbViewScan scan;
+    size_t skipped = 0;
+    if (folder == NULL || folder_size <= NK_PBP_HOMEBREW_FOLDER_NAME_MAX)
+        return NK_PBP_HB_UNREAD_ANY;
+    if (nk_pbp_homebrew_find_view(iso_path, folder, folder_size) == NK_PBP_HB_VIEW_FOUND)
+        return nk_pbp_homebrew_stick_owner(iso_path, folder, memstick_root) ==
+               NK_PBP_HB_STICK_UNREADABLE ? NK_PBP_HB_UNREAD_NAMED : NK_PBP_HB_UNREAD_NONE;
+    folder[0] = '\0';
+    if (!nk_pbp_homebrew_view_root(iso_path, root, sizeof(root)) ||
+        !hb_record_path(root, record_path, sizeof(record_path)) ||
+        !hb_beside_image(iso_path, ".seeded", seeded, sizeof(seeded)))
+        return NK_PBP_HB_UNREAD_NONE;
+    /* The record of the picked folder holds its name, and so does the copy itself. */
+    if (hb_record_read(record_path, &text, &real, &name) == HB_RECORD_READ &&
+        hb_name_valid(name, strlen(name)))
+        snprintf(folder, folder_size, "%s", name);
+    free(text);
+    memset(&scan, 0, sizeof(scan));
+    if (folder[0] == '\0' && hb_game_dir(root, game, sizeof(game)) &&
+        nk_platform_list_dir_counted(game, hb_view_scan, &scan, &skipped) && skipped == 0u &&
+        scan.folders == 1u)
+        snprintf(folder, folder_size, "%s", scan.name);
+    if (folder[0] != '\0') return NK_PBP_HB_UNREAD_NAMED;
+    /* No name is left. Every start records what it puts on a Memory Stick, so an import with its
+       image and without that record never played from a folder there. */
+    if (hb_state(seeded) != HB_MISSING || hb_state(record_path) != HB_MISSING ||
+        hb_state(root) != HB_MISSING)
+        return NK_PBP_HB_UNREAD_ANY;
+    return hb_image_is_homebrew(iso_path) == -1 && hb_parent(iso_path, discs, sizeof(discs)) &&
+           hb_image_in_data(discs) ? NK_PBP_HB_UNREAD_ANY : NK_PBP_HB_UNREAD_NONE;
+}
+
 bool nk_pbp_homebrew_import_present(const char *iso_path)
 {
     char root[HB_PATH_MAX];

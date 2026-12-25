@@ -721,8 +721,10 @@ counts the saves that belong to no game in the library. BACK UP SAVES archives o
 title's units, named as on the stick. RESTORE writes the backup's saves that are the
 title's own, belong to no game or are not on the stick; the ones it replaces go whole to
 `Kept copies/<DISC_ID>-restore-<date>`, and the result names the saves it left because
-another game uses them or they are shared. ADD A SAVE puts the save in the stick's
-`PSP/SAVEDATA`; a name that does not start with the game's ID asks "*name* does not
+another game uses them or they are shared. A homebrew program in the library whose import
+can't be read still counts as a user of its `PSP/GAME` folder, so Remove and RESTORE leave that
+folder; when nothing says which folder is its own, Remove leaves every one. ADD A SAVE puts
+the save in the stick's `PSP/SAVEDATA`; a name that does not start with the game's ID asks "*name* does not
 start with this game's ID, so it may be another game's save. Add it to the shared Memory
 Stick anyway?" with CANCEL (first focus) and ADD ANYWAY (`PRIMARY`), another game's save
 or a shared one of that name is refused by name, and a save of the game's that it

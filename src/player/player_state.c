@@ -13916,6 +13916,7 @@ typedef struct {
     const char *slots[2];
     const char *homebrew_folders[1];
     char homebrew[NK_PBP_HOMEBREW_FOLDER_NAME_MAX + 1u];
+    NkPbpHomebrewUnread unread;   /* its import can't tell: homebrew may be its folder */
 } PlayerStickOwner;
 
 /* A READY stick opened for one title: its paths, the stick lock when taken, and the title's
@@ -13925,6 +13926,9 @@ typedef struct PlayerStick {
     NkMemstickGameUnits units;
     NkFileLock lock;
     bool locked;
+    /* Another homebrew program's import can't be read, and nothing says which PSP/GAME folder
+       it uses: a removal keeps them all (#6002). */
+    bool game_folders_unsure;
 } PlayerStick;
 
 static void player_stick_close(PlayerStick *stick) {
@@ -14027,6 +14031,23 @@ static NkMemstickOwnershipResult player_stick_read_units(const PlayerStickLibrar
         }
         if (i == game_index) queried = used;
         ++used;
+        if (game->iso_path[0] && player_homebrew_key_valid(game->disc_id) &&
+            entry->homebrew_folder_count == 0u) {
+            owner->unread = nk_pbp_homebrew_unread_folder(game->iso_path, stick->paths.stick,
+                                                          owner->homebrew, sizeof(owner->homebrew));
+        }
+    }
+    /* A program whose import can't be read still counts as a user of its folder (#6002), so
+       another one's removal keeps it. For itself the folder isn't listed: it may be another's. */
+    for (size_t i = 0; i < used; ++i) {
+        if (i == queried || owners[i].unread == NK_PBP_HB_UNREAD_NONE) continue;
+        if (owners[i].unread == NK_PBP_HB_UNREAD_ANY) {
+            stick->game_folders_unsure = true;
+            continue;
+        }
+        owners[i].homebrew_folders[0] = owners[i].homebrew;
+        games[i].homebrew_folders = owners[i].homebrew_folders;
+        games[i].homebrew_folder_count = 1u;
     }
     result = nk_memstick_read_game_units(stick->paths.saves, games, used, queried, &stick->units,
                                          detail, detail_size);
@@ -14706,7 +14727,14 @@ static struct PlayerStick *player_saves_remove_stick_open(PlayerApp *app, int ga
     return stick;
 }
 
-/* Only the title's own units go; its shared ones and the unclaimed ones stay. */
+static bool player_stick_unit_in_game(const NkMemstickOwnedUnit *unit) {
+    char start[sizeof("PSP/GAME/")];
+    snprintf(start, sizeof(start), "%.9s", unit->path);
+    return nk_ascii_casecmp(start, "PSP/GAME/") == 0;
+}
+
+/* Only the title's own units go; its shared ones and the unclaimed ones stay, and so does a
+   PSP/GAME folder that a program Nakagawa can't tell the folder of may use too. */
 static bool player_saves_remove_stick_delete(PlayerApp *app, struct PlayerStick *stick,
                                              PlayerRemovalWork *work, size_t *deleted,
                                              size_t *stayed_shared, size_t *stayed_unclaimed,
@@ -14716,7 +14744,8 @@ static bool player_saves_remove_stick_delete(PlayerApp *app, struct PlayerStick 
     for (size_t i = 0; i < stick->units.unit_count; ++i) {
         const NkMemstickOwnedUnit *unit = &stick->units.units[i];
         char host[NK_MAX_PATH * 2];
-        if (unit->owner != NK_MEMSTICK_OWNER_OWN) {
+        if (unit->owner != NK_MEMSTICK_OWNER_OWN ||
+            (stick->game_folders_unsure && player_stick_unit_in_game(unit))) {
             ++*stayed_shared;
             continue;
         }
