@@ -314,7 +314,7 @@ static inline float ge_corner_snap(float v, float rw) { return ge_corner16(v, rw
 /* A through-mode sprite's corner. */
 static inline float ge_sprite_snap(float v) { return ge_corner_snap(v, 1.0f); }
 
-/* One axis of a through-mode sprite, shared by the software rasterizer (ge.c fill_sprite) and the
+/* One axis of a sprite, shared by the software rasterizer (ge.c fill_sprite) and the
  * Vulkan one (gpu_sdl3vk/ge_gpu.c hook_sprite) so the two paths cover and sample the same pixels
  * (#1300). The corners `a` and `b` (either order) are rounded down to the 28.4 grid as raster_tri
  * rounds a triangle's. A pixel k is covered when its centre lies in [lo, hi): a centre on the
@@ -332,7 +332,8 @@ static inline float ge_sprite_snap(float v) { return ge_corner_snap(v, 1.0f); }
  * pair, and the reference it matches is PPSSPP's software renderer (v1.20.4-3761-gda92d72d81) on Hot
  * Shots Tennis's dialog text, reference evidence only.
  *
- * This is the rule of a sprite's rows; its columns are ge_sprite_columns's. */
+ * This is the rule of a sprite's rows; its columns are ge_sprite_columns's. ge_sprite_span is what a sprite asks,
+ * in either mode. */
 static inline void ge_sprite_axis(float a, float b, float ca, float cb,
                                   int *first, int *end, float *c_first, float *c_end) {
     const float lo = a <= b ? a : b, hi = a <= b ? b : a;
@@ -364,6 +365,29 @@ static inline void ge_sprite_columns(float a, float b, float ca, float cb,
 
 /* Is a transform-mode sprite's place on the grid measured (w 1 at both corners)? */
 static inline int ge_sprite_on_grid(const GeVtx *p0, const GeVtx *p1) { return p0->rw == 1.0f && p1->rw == 1.0f; }
+
+/* One axis of a sprite in either mode, for both renderers, the wings of a wider screen and motion_tap.c: the
+ * pixels [*first, *end) it covers between its corners `a` and `b` with the 1/w `rwa` and `rwb`, and the
+ * coordinate at those two edges. `columns`: its columns, else its rows.
+ * A corner goes on the 28.4 grid as a triangle's does (ge_corner_snap). Where w is 1 at both corners, as in all of
+ * through mode, the covered pixels are measured (PSP-GE-FAMILY-003, #5832). In transform mode with any other w a
+ * sprite covers the pixel centres inside its corners too (#5938), so that the two renderers agree; before, one
+ * truncated them and the other floored them. That is not measured.
+ * Nor is the texel a pixel samples when a corner lies off the pixel grid. Here the coordinate runs from corner to
+ * corner; but in transform mode with w 1 it runs from edge to edge of the covered pixels. */
+static inline void ge_sprite_span(float a, float rwa, float b, float rwb, int persp, int columns, float ca, float cb,
+                                  int *first, int *end, float *c_first, float *c_end) {
+    if (!persp) rwa = rwb = 1.0f;
+    const int grid = rwa == 1.0f && rwb == 1.0f;
+    a = ge_corner_snap(a, rwa);
+    b = ge_corner_snap(b, rwb);
+    if (columns && grid) ge_sprite_columns(a, b, ca, cb, first, end, c_first, c_end);
+    else ge_sprite_axis(a, b, ca, cb, first, end, c_first, c_end);
+    if (persp && grid) {
+        *c_first = a <= b ? ca : cb;
+        *c_end = a <= b ? cb : ca;
+    }
+}
 
 /* ---- Which pixels a line segment draws (#3340) ----
  * A segment draws pixel (x, y) exactly when it leaves the pixel's diamond
@@ -890,7 +914,8 @@ void      ge_motion_tap_set(const GeMotionTap *tap);
  * x [D, 2D). The canvas gets a shifted copy of every transform-mode triangle and sprite that
  * leaves the screen while the target is a display framebuffer and the scissor spans the
  * screen's width, and two through-mode kinds stretched across the wings: clear-mode sprites
- * that reach a screen edge and untextured whole-screen sprites (fades). Other 2D stays in the
+ * that reach a screen edge and untextured whole-screen sprites (fades), in one piece or in
+ * neighbouring strips that may each have a scissor of their own (#5870). Other 2D stays in the
  * centre, and CPU writes and block transfers do not reach the wings. Without a GPU backend the
  * software rasterizer draws the canvases (ge_wide_canvas); with one, its wing hooks do.
  *

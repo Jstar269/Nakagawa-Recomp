@@ -15,7 +15,7 @@
  * The rules are in motion_tap.h. Pure C: the C library only.
  *
  * The projection, the fog clamp and the colour pack below repeat ge.c's project_corner_cvtx
- * and the backend's put_vert expression for expression; where a corner goes on the grid is
+ * and the backend's put_vert expression for expression; where a corner goes on the grid, and which pixels a sprite covers, is
  * ge_shared.h's own code. Nothing ties the copies together at build time; motion_build_check does
  * at run time, on every frame, and the tests do: the ge.c half against the production ge.o,
  * motion_backend_vertices against motion_tap_selftest's own restatement of put_vert.
@@ -536,20 +536,14 @@ static uint32_t mix_rgba(const GeMotionVtx *a, const GeMotionVtx *b, float t) {
            (channel(a->a, b->a, t) << 24);
 }
 
-/* The whole pixels the backend's sprite covers between corners (ax, ay) and (bx, by): where w is 1 the
- * pixel centres inside them (ge_sprite_columns, ge_sprite_axis), else from the floored corners. */
+/* The whole pixels the backend's sprite covers between corners (ax, ay) and (bx, by) (ge_sprite_span). */
 static void sprite_rect(float ax, float ay, float arw, float bx, float by, float brw, MotionBuiltVert out[2]) {
-    if (arw == 1.0f && brw == 1.0f) {
-        int x0, x1, y0, y1;
-        float unused[2];
-        ge_sprite_columns(ax, bx, 0.0f, 0.0f, &x0, &x1, &unused[0], &unused[1]);
-        ge_sprite_axis(ay, by, 0.0f, 0.0f, &y0, &y1, &unused[0], &unused[1]);
-        out[0].x = (float)x0; out[1].x = (float)x1;
-        out[0].y = (float)y0; out[1].y = (float)y1;
-        return;
-    }
-    out[0].x = floorf(fminf(ax, bx)); out[1].x = floorf(fmaxf(ax, bx));
-    out[0].y = floorf(fminf(ay, by)); out[1].y = floorf(fmaxf(ay, by));
+    int x0, x1, y0, y1;
+    float unused[2];
+    ge_sprite_span(ax, arw, bx, brw, 1, 1, 0.0f, 0.0f, &x0, &x1, &unused[0], &unused[1]);
+    ge_sprite_span(ay, arw, by, brw, 1, 0, 0.0f, 0.0f, &y0, &y1, &unused[0], &unused[1]);
+    out[0].x = (float)x0; out[1].x = (float)x1;
+    out[0].y = (float)y0; out[1].y = (float)y1;
 }
 
 /* A position before the snap: ge.c's project_corner_cvtx with the PRIM's viewport and offset, or, in

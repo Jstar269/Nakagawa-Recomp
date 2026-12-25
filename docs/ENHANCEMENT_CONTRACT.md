@@ -1381,13 +1381,17 @@ the Vulkan picture), `src/rt/gui.c` (the setting, the wing width and the softwar
   triangles, so with that switch set the picture is drawn by CPU T&L as it is without the switch.
 - **What reaches the wings.** A transform-mode triangle or sprite that leaves the screen while it draws into a display
   framebuffer under a scissor as wide as the screen, shifted by whole pixels so it rasterizes as it would on a wider
-  screen: a triangle after the 28.4 snap, and a sprite whose corners have w 1 with them on that grid, so it covers the
-  pixel centres between them. Any other sprite is shifted after flooring its corners, so a corner at x = -10.5 lands in
-  column D - 11. Of the through-mode (2D) draws, only clear-mode sprites that reach a screen edge (`sceGuClear`'s strips) and
-  untextured whole-screen sprites (fades) are stretched across the wings; every other 2D draw stays in the centre. CPU
-  writes (movies), block transfers, lines and points do not reach the wings. On Vulkan a primitive whose state the
-  backend draws in software is dropped from the wings, counted, and named once on stderr (`gegpu: Fill dropped a wing
-  primitive`).
+  screen: a triangle and a sprite after the 28.4 snap, so each covers the pixel centres inside its corners. Of the
+  through-mode (2D) draws, only clear-mode sprites that reach a screen edge (`sceGuClear`'s strips) and untextured
+  whole-screen sprites (fades) are stretched across the wings; every other 2D draw stays in the centre. A fade may also
+  come in strips, each with a scissor of its own (#5870): full-height strips drawn one after the other with the same
+  state, each beginning where the last one ended, count as one effect. The wings get it once, when the strips reach from
+  one side of the screen to the other, each wing from the strip next to it. Until then nothing shows whether an edge
+  strip is a fade's or a panel's, so a panel, a split screen's half or strips that stop short reach no wing. A textured
+  whole-screen effect (a blur or a glow) stays in the centre: it samples the picture, which has no pixels beyond its
+  edges. CPU writes (movies), block transfers, lines and points do not reach the wings. On Vulkan a primitive whose
+  state the backend draws in software is dropped from the wings, counted, and named once on stderr (`gegpu: Fill dropped
+  a wing primitive`).
 - **Never a stale wing.** The first triangle or sprite drawn into a framebuffer after it was shown (`ge_wide_shown`)
   begins a new frame there and clears its canvas, so a canvas holds only the wings of the frame in its framebuffer,
   whatever the game clears with, and a frame presented again with no draw in between (a 30 FPS frame on a 60 Hz VBLANK)
@@ -1419,14 +1423,14 @@ the Vulkan picture), `src/rt/gui.c` (the setting, the wing width and the softwar
   pixel must equal, exactly and at every scale, the pixel of the same renderer's frame that a wider screen would show
   there. At render scale 1 the software and Vulkan wings must also agree with each other: byte for byte, except on a
   gouraud shape's rows, where each channel may differ by one step. The tests also check that all of guest VRAM is
-  byte-identical with Fill on and off, that the GE clock is unchanged, that a narrower scissor reaches no wing, that a
-  shown canvas holds only the next frame's wings, that a frame whose every wing primitive the Vulkan backend drops
-  leaves the canvas undrawn and black, and that the wing hooks receive the guest's vertices snapped and shifted. The
-  Vulkan present cells check the composed picture: its wings are the canvas's and its centre is the frame, a frame
-  presented twice keeps its wings, a new frame that draws no wing shows black ones, and Fill off makes no picture.
-  `gpu-capture-selftest` checks that the window fits every 480k x 272k source as before, to the pixel, and a Fill
-  picture by its own shape; `ace-selftest` and the player's tests check the `wide` key from the settings file to the
-  runtime's parser.
+  byte-identical with Fill on and off, that the GE clock is unchanged, that a narrower scissor reaches no wing, that an
+  effect drawn in strips leaves the wings as one whole-screen sprite does, that a shown canvas holds only the next
+  frame's wings, that a frame whose every wing primitive the Vulkan backend drops leaves the canvas undrawn and black,
+  and that the wing hooks receive the guest's vertices snapped and shifted. The Vulkan present cells check the composed
+  picture: its wings are the canvas's and its centre is the frame, a frame presented twice keeps its wings, a new frame
+  that draws no wing shows black ones, and Fill off makes no picture. `gpu-capture-selftest` checks that the window fits
+  every 480k x 272k source as before, to the pixel, and a Fill picture by its own shape; `ace-selftest` and the player's
+  tests check the `wide` key from the settings file to the runtime's parser.
 
 **Next layer.** Layer 2 is per title: a game that skips objects it considers off screen never submits them, so they
 are missing from the wings or pop in at their edges. A declared symbolic `guest_memory_code_hook` (section 2.3) that

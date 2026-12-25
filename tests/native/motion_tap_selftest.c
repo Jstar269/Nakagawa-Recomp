@@ -3,7 +3,8 @@
 // Copyright (C) 2026 the Nakagawa Recomp authors
 // Derived from sal063/PSP-recompilation-project (GPL-2.0-or-later)
 // Restates src/rt/ge.c's project_cvtx and draw_prim's cull order, and ge_gpu.c's put_vert, as
-// reference functions (ge_vertex, pack_rgba, snap_ref, backend_tri, backend_sprite, cull_swap);
+// reference functions (ge_vertex, pack_rgba, snap_ref, first_centre, backend_tri, backend_sprite,
+// cull_swap);
 // the rest of this file was written for it.
 // Modified by Nakagawa Recomp contributors, 2026-11-09.
 // See NOTICE.md for upstream lineage and modification provenance.
@@ -18,7 +19,7 @@
  *   - built positions against a double-precision reference for a translating quad, a strip
  *     skinned by two bones (the reference blends the bone matrix, not the clip positions) and a
  *     morph (the reference blends the weights); vertices exactly on and one float below a 28.4
- *     tie; a sprite's floor rule in both corner orders; fog with one end saturated; colour;
+ *     tie; the pixels a sprite covers in both corner orders; fog with one end saturated; colour;
  *   - t = 1 giving B's own values bit for bit through the same path as any t, and the guard
  *     that reports it when it does not;
  *   - the index-hash gate, a draw the matcher cannot pair drawn as in B and counted with the
@@ -185,19 +186,16 @@ static void backend_tri(int flat, const GeVtx *g, MotionBuiltVert *o) {
 }
 
 /* The first pixel whose centre is at or past `edge`, or at most `late` before it. */
-static float first_centre(float edge, float late) { return ceilf(snap_ref(edge, 1.0f) - late - 0.5f); }
+static float first_centre(float edge, float rw, float late) { return ceilf(snap_ref(edge, rw) - late - 0.5f); }
 
-/* What it stores for a sprite: the pixels it covers (floored corners where a w is not 1), and the second
- * corner's depth, fog and colour. The texture coordinates are not the builder's. */
+/* What it stores for a sprite: the pixels it covers (where w is 1 at both corners, one more column for a left edge
+ * a sixteenth past a centre), and the second corner's depth, fog and colour. The texture coordinates are
+ * not the builder's. */
 static void backend_sprite(const GeVtx *g, MotionBuiltVert *o) {
-    float xa = fminf(g[0].x, g[1].x), xb = fmaxf(g[0].x, g[1].x);
-    float ya = fminf(g[0].y, g[1].y), yb = fmaxf(g[0].y, g[1].y);
-    if (g[0].rw == 1.0f && g[1].rw == 1.0f) {
-        xa = first_centre(xa, 1.0f / 16.0f); xb = first_centre(xb, 0.0f);
-        ya = first_centre(ya, 0.0f); yb = first_centre(yb, 0.0f);
-    } else {
-        xa = floorf(xa); xb = floorf(xb); ya = floorf(ya); yb = floorf(yb);
-    }
+    const float late = g[0].rw == 1.0f && g[1].rw == 1.0f ? 1.0f / 16.0f : 0.0f;
+    const int l = g[0].x <= g[1].x ? 0 : 1, t = g[0].y <= g[1].y ? 0 : 1;
+    const float xa = first_centre(g[l].x, g[l].rw, late), xb = first_centre(g[1 - l].x, g[1 - l].rw, 0.0f);
+    const float ya = first_centre(g[t].y, g[t].rw, 0.0f), yb = first_centre(g[1 - t].y, g[1 - t].rw, 0.0f);
     for (int c = 0; c < 2; c++) {
         o[c].x = c ? xb : xa;
         o[c].y = c ? yb : ya;
@@ -872,7 +870,7 @@ static void cell_sprite(void) {
     CHECK(plan(b, fa, fb) == 1 && motion_build_prim(b, 0, 0.5f, out, NULL) == MOTION_ITEM_BUILT,
           "sprite: a transform-mode sprite is built (why %#x)", (unsigned)motion_build_result(b)->why);
     /* Halfway: clip (-0.415, 0.535) and (-0.145, 0.275) over w = 2: x 190.2 and 222.6, y 99.6 and 117.3. */
-    CHECK(out[0].x == 190.0f && out[1].x == 222.0f && out[0].y == 99.0f && out[1].y == 117.0f && out[0].rw == 1.0f,
+    CHECK(out[0].x == 190.0f && out[1].x == 223.0f && out[0].y == 100.0f && out[1].y == 117.0f && out[0].rw == 1.0f,
           "sprite: transform-mode corners (%g, %g) (%g, %g)", (double)out[0].x, (double)out[0].y, (double)out[1].x,
           (double)out[1].y);
     CHECK(check_t1("sprite", b, fb) == 1, "sprite: the transform-mode sprite is checked at t = 1");

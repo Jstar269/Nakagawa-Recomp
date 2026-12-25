@@ -295,7 +295,7 @@ int motion_build_check(MotionBuild *b, uint32_t tri, const MotionBuiltVert *subm
 
 /* The backend's vertex rule (ge_gpu.c's put_vert) for what ge.c handed one raster call, in
  * motion_build_prim's layout: n = 3, a triangle (flat: every vertex takes the last one's
- * colour); n = 2, a sprite's floored rectangle with the second corner's depth, fog and colour.
+ * colour); n = 2, the whole pixels a sprite covers with the second corner's depth, fog and colour.
  * This is what motion_build_check expects as `submitted`. Other n write nothing. */
 void motion_backend_vertices(int flat, const GeVtx *g, int n, MotionBuiltVert *out);
 

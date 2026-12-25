@@ -10702,18 +10702,12 @@ static int tri_own_forced(const GeVtx *A, const GeVtx *B, const GeVtx *C, int pe
     return tex_own_forced(persp, 0, (float)bx0, (float)by0, (float)bx1, (float)by1, &s);
 }
 
-/* The pixels [*first, *end) that a sprite covers on an axis between its corners `a` and `b`, and the
- * coordinates `*c0` to `*c1` that the first and the last of them sample, as ge.c's fill_sprite and hook_sprite
- * find them: a through-mode corner off the pixel grid moves the first centre nearer to it than half a pixel
- * (ge_sprite_axis; `columns`: ge_sprite_columns). In transform mode the texture runs from edge to edge of the
- * covered pixels: the same ones with w 1 at both corners (`grid`), else between the floored corners. */
-static void sprite_sampled_axis(float a, float b, float ca, float cb, int persp, int grid, int columns,
+/* The pixels [*first, *end) that a sprite covers on an axis (ge_sprite_span), and the coordinates `*c0` to `*c1`
+ * that the first and the last of them sample at their centres, as ge.c's fill_sprite and hook_sprite do. */
+static void sprite_sampled_axis(float a, float rwa, float b, float rwb, int persp, int columns, float ca, float cb,
                                 int *first, int *end, double *c0, double *c1) {
     float lo, hi;
-    if (persp && !grid) { a = floorf(a); b = floorf(b); }
-    if (columns) ge_sprite_columns(a, b, ca, cb, first, end, &lo, &hi);
-    else ge_sprite_axis(a, b, ca, cb, first, end, &lo, &hi);
-    if (persp) { lo = a <= b ? ca : cb; hi = a <= b ? cb : ca; }
+    ge_sprite_span(a, rwa, b, rwb, persp, columns, ca, cb, first, end, &lo, &hi);
     const double half = *end > *first ? ((double)hi - lo) / (*end - *first) * 0.5 : 0.0;
     *c0 = fmin(lo + half, hi - half);
     *c1 = fmax(lo + half, hi - half);
@@ -10723,11 +10717,10 @@ static void sprite_sampled_axis(float a, float b, float ca, float cb, int persp,
 static int sprite_own_forced(const GeVtx *a, const GeVtx *b, int persp) {
     if (!tex_decoded_over_own_fb()) return -1;
     const float qa = persp && a->rw != 0.0f ? a->rw : 1.0f, qb = persp && b->rw != 0.0f ? b->rw : 1.0f;
-    const int grid = ge_sprite_on_grid(a, b);
     int x0, x1, y0, y1;
     TexelBox s;
-    sprite_sampled_axis(a->x, b->x, a->u / qa, b->u / qb, persp, grid, !persp || grid, &x0, &x1, &s.u0, &s.u1);
-    sprite_sampled_axis(a->y, b->y, a->v / qa, b->v / qb, persp, grid, 0, &y0, &y1, &s.v0, &s.v1);
+    sprite_sampled_axis(a->x, a->rw, b->x, b->rw, persp, 1, a->u / qa, b->u / qb, &x0, &x1, &s.u0, &s.u1);
+    sprite_sampled_axis(a->y, a->rw, b->y, b->rw, persp, 0, a->v / qa, b->v / qb, &y0, &y1, &s.v0, &s.v1);
     return tex_own_forced(persp, 1, (float)x0, (float)y0, (float)x1, (float)y1, &s);
 }
 
@@ -11141,55 +11134,43 @@ static int hook_sprite(const GeVtx *p0, const GeVtx *p1, int persp) {
         state_get(persp, 1, &b);
         if (!begin_target()) return cpu_profile_hook_leave(target_failed_fallback());
     }
-    float xa = floorf(fminf(p0->x, p1->x)), xb = floorf(fmaxf(p0->x, p1->x));
-    float ya = floorf(fminf(p0->y, p1->y)), yb = floorf(fmaxf(p0->y, p1->y));
-    /* A through-mode sprite covers the pixel centres inside its 28.4 corners, with the coordinates
-     * at those pixels' edges (ge_sprite_axis, shared with ge.c, #1300). Above 1x its quad is that
-     * rectangle, also when a corner lies between two pixels (#5937): a quad on the corners themselves
-     * would leave its first pixel's top-left device sample, which the guest reads back, to what is
-     * below it. One rule for every sprite, whatever its texture, keeps two that abut there closed.
-     * At 1x a sprite with a corner off the pixel grid (frac) keeps its quad on the snapped corners,
-     * with their own coordinates: the pixel-centre, top-left coverage gives the same pixels. */
-    float thru_u[2] = { 0.0f, 0.0f }, thru_v[2] = { 0.0f, 0.0f };
-    int frac = 0;
-    float qx[2] = { 0.0f, 0.0f }, qy[2] = { 0.0f, 0.0f }, qu[2] = { 0.0f, 0.0f }, qv[2] = { 0.0f, 0.0f };
-    if (!persp) {
-        int ixa, ixb, iya, iyb;
-        ge_sprite_columns(p0->x, p1->x, p0->u, p1->u, &ixa, &ixb, &thru_u[0], &thru_u[1]);
-        ge_sprite_axis(p0->y, p1->y, p0->v, p1->v, &iya, &iyb, &thru_v[0], &thru_v[1]);
-        xa = (float)ixa; xb = (float)ixb; ya = (float)iya; yb = (float)iyb;
-        const int xl = p0->x <= p1->x ? 0 : 1, yt = p0->y <= p1->y ? 0 : 1;
-        const GeVtx *pv[2] = { p0, p1 };
-        qx[0] = ge_sprite_snap(pv[xl]->x); qx[1] = ge_sprite_snap(pv[1 - xl]->x);
-        qy[0] = ge_sprite_snap(pv[yt]->y); qy[1] = ge_sprite_snap(pv[1 - yt]->y);
-        qu[0] = pv[xl]->u; qu[1] = pv[1 - xl]->u;
-        qv[0] = pv[yt]->v; qv[1] = pv[1 - yt]->v;
-        if (ixb > ixa && qx[0] > xa + 0.5f) {   /* the extra column: its centre is on the quad's edge */
-            qu[0] -= (qu[1] - qu[0]) * (qx[0] - (xa + 0.5f)) / (qx[1] - qx[0]);
-            qx[0] = xa + 0.5f;
-        }
-        frac = qx[0] != xa || qx[1] != xb || qy[0] != ya || qy[1] != yb;
-    } else if (ge_sprite_on_grid(p0, p1)) {
-        /* In transform mode, as fill_sprite does it: the same pixels, and the texture from edge to edge
-         * of them. */
-        int ixa, ixb, iya, iyb;
-        float unused[2];
-        ge_sprite_columns(p0->x, p1->x, 0.0f, 0.0f, &ixa, &ixb, &unused[0], &unused[1]);
-        ge_sprite_axis(p0->y, p1->y, 0.0f, 0.0f, &iya, &iyb, &unused[0], &unused[1]);
-        xa = (float)ixa; xb = (float)ixb; ya = (float)iya; yb = (float)iyb;
-    }
-    if (xb <= xa || yb <= ya) return cpu_profile_hook_leave(1);   /* no pixel centre inside: nothing drawn */
-    const int corners = frac && s_scale == 1;                     /* the quad lies on the snapped corners */
-    const float sx0 = corners ? qx[0] : xa, sx1 = corners ? qx[1] : xb;
-    const float sy0 = corners ? qy[0] : ya, sy1 = corners ? qy[1] : yb;
-
     float u0 = p0->u, v0 = p0->v, u1 = p1->u, v1 = p1->v;
-    if (persp) {
+    if (persp) {   /* stored over w; recover the texel coordinates */
         u0 = p0->u / (p0->rw != 0.0f ? p0->rw : 1.0f);
         v0 = p0->v / (p0->rw != 0.0f ? p0->rw : 1.0f);
         u1 = p1->u / (p1->rw != 0.0f ? p1->rw : 1.0f);
         v1 = p1->v / (p1->rw != 0.0f ? p1->rw : 1.0f);
     }
+    /* A sprite covers the pixel centres inside its 28.4 corners, with the coordinates at those
+     * pixels' edges, in either mode (ge_sprite_span, shared with ge.c, #1300, #5832, #5938). Above 1x its quad is that
+     * rectangle, also when a corner lies between two pixels (#5937): a quad on the corners themselves
+     * would leave its first pixel's top-left device sample, which the guest reads back, to what is
+     * below it. One rule for every sprite, whatever its texture, keeps two that abut there closed.
+     * At 1x a sprite with a corner off the pixel grid (frac) keeps its quad on the snapped corners,
+     * with their own coordinates: the pixel-centre, top-left coverage gives the same pixels. A transform-mode
+     * one with w 1 runs its texture from edge to edge of the pixels, so its quad is always the rectangle. */
+    int ixa, ixb, iya, iyb;
+    float ul, ur, vt, vbm;
+    ge_sprite_span(p0->x, p0->rw, p1->x, p1->rw, persp, 1, u0, u1, &ixa, &ixb, &ul, &ur);
+    ge_sprite_span(p0->y, p0->rw, p1->y, p1->rw, persp, 0, v0, v1, &iya, &iyb, &vt, &vbm);
+    const float xa = (float)ixa, xb = (float)ixb, ya = (float)iya, yb = (float)iyb;
+    const int xl = p0->x <= p1->x, yt = p0->y <= p1->y;   /* p0 on the left, on the top */
+    const float r0 = persp ? p0->rw : 1.0f, r1 = persp ? p1->rw : 1.0f;
+    const float x0 = ge_corner_snap(p0->x, r0), x1 = ge_corner_snap(p1->x, r1);
+    const float y0 = ge_corner_snap(p0->y, r0), y1 = ge_corner_snap(p1->y, r1);
+    float qx[2] = { xl ? x0 : x1, xl ? x1 : x0 }, qu[2] = { xl ? u0 : u1, xl ? u1 : u0 };
+    const float qy[2] = { yt ? y0 : y1, yt ? y1 : y0 }, qv[2] = { yt ? v0 : v1, yt ? v1 : v0 };
+    if (ixb > ixa && qx[0] > xa + 0.5f) {   /* the extra column: its centre is on the quad's edge */
+        qu[0] -= (qu[1] - qu[0]) * (qx[0] - (xa + 0.5f)) / (qx[1] - qx[0]);
+        qx[0] = xa + 0.5f;
+    }
+    const int frac = !(persp && ge_sprite_on_grid(p0, p1)) &&
+                     (qx[0] != xa || qx[1] != xb || qy[0] != ya || qy[1] != yb);
+    if (xb <= xa || yb <= ya) return cpu_profile_hook_leave(1);   /* no pixel centre inside: nothing drawn */
+    const int corners = frac && s_scale == 1;                     /* the quad lies on the snapped corners */
+    const float sx0 = corners ? qx[0] : xa, sx1 = corners ? qx[1] : xb;
+    const float sy0 = corners ? qy[0] : ya, sy1 = corners ? qy[1] : yb;
+
     /* The coordinate is linear across the rectangle, from the u of the vertex on the left
      * edge to the u of the one on the right (likewise v), and the PSP samples it at each
      * pixel's centre (PSP-GE-SAMPLE-001), which is where Vulkan samples a fragment at 1x.
@@ -11199,9 +11180,6 @@ static int hook_sprite(const GeVtx *p0, const GeVtx *p1, int persp) {
      * which split each texel's block and read the neighbouring atlas texels at a sprite's far
      * edges. A nearest-filtered 1:1 axis instead shows the PSP's own texel in every device
      * pixel (sprite_nearest_axis), so its readback stays exact whatever its origin. */
-    float ul = (p0->x <= p1->x) ? u0 : u1, ur = (p0->x <= p1->x) ? u1 : u0;
-    float vt = (p0->y <= p1->y) ? v0 : v1, vbm = (p0->y <= p1->y) ? v1 : v0;
-    if (!persp) { ul = thru_u[0]; ur = thru_u[1]; vt = thru_v[0]; vbm = thru_v[1]; }
     const int movie = movie_draw_samples(&b);   /* before smart 2D, a 1:1 draw or a glyph rebinds the set */
     if (hm_level0_candidate(&b) &&
         (nk_smart2d_sprite(xa, ya, xb, yb, ul, vt, ur, vbm) ||
