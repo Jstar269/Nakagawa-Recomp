@@ -7092,6 +7092,510 @@ static uint32_t ltp_list(uint32_t base, int kind) {
 
 static int dro_interlock_refused(void);
 
+/* smooth-lines: the Ace part lines=smooth (ge_gpu.c line_strip), measured on the device image. The
+ * recipe runs it on an Ace line with the key at scales 1, 2 and 4 (`--smooth-lines on`), and at scale 4
+ * without it (`off`). With the part drawing (the key, above 1x):
+ *  - fan: 96 lines in all directions, one to a cell. Every device pixel whose centre lies inside the
+ *    line's rectangle, from end to end and one PSP pixel wide, is drawn and no other one is, but for the
+ *    pixels whose centre lies on an edge; so the width, the ends and the absence of holes are one check. The four
+ *    horizontal and vertical ones are the squares they are without the part.
+ *  - once: chains drawn by additive blending, so that a device pixel holds how many times it was drawn:
+ *    a graph, gentle and tight curves in tiny steps, sharp corners, closed outlines, and chains that mix
+ *    sloped, horizontal and vertical segments, eight of them random. No pixel is drawn twice, none lies off
+ *    its chain, and none within 0.4 of a sloped segment is missing. On 5650 (blended in the shader) two chains that cross are drawn as on 8888.
+ *  - values: colour, depth, fog and texel along a line, each device pixel against the value at its
+ *    place, and the same across the line.
+ *  - plotted: a one-pixel line keeps its square, unless a line of its own state goes on from it.
+ *  - exact: each state line_state_exact names, and each line line_strip declines, draws the colour and
+ *    the depth it draws without the part, and no strip.
+ * Without it (no key, or 1x) every line of these lists is squares, the image is the one the part switched
+ * off by hand draws, and no strip is counted. */
+#define SML_BASE (0x04000000u | 0x00140000u)
+#define SML_WHITE 0xFFFFFFFFu
+#define SML_EDGE 0.02f                     /* a sample this close to an edge may fall on either side */
+
+typedef struct SmlPt { float x, y; } SmlPt;
+
+static void sml_begin(StpList *l, uint32_t *vaddr, uint32_t fmt, int ztest) {
+    stp_begin(l, SML_BASE, fmt, 1);
+    *vaddr = 0x08060000u;
+    stp_emit(l, 0x24, 0); stp_emit(l, 0x21, 0); stp_emit(l, 0x27, 0); stp_emit(l, 0x25, 0);
+    stp_emit(l, 0xE8, 0); stp_emit(l, 0xE9, 0);
+    stp_emit(l, 0x50, 1);
+    stp_emit(l, 0xD6, 0); stp_emit(l, 0xD7, 0xFFFFu);
+    stp_emit(l, 0xD3, 1u | 0x700u);
+    stp_sprite(l, vaddr, 0u, 0.0f, 0.0f, (float)FB_W, (float)FB_H, 0.0f);
+    stp_emit(l, 0xD3, 0);
+    stp_emit(l, 0xDE, 1u);                 /* ALWAYS, writing depth where the test is on */
+    stp_emit(l, 0xE7, 0u);
+    stp_emit(l, 0x23, ztest ? 1u : 0u);
+}
+
+static void sml_prim(StpList *l, uint32_t *vaddr, uint32_t prim, uint32_t rgba, const SmlPt *p, uint32_t n) {
+    ParityGuestVtx *v = (ParityGuestVtx *)SR_HOST(*vaddr);
+    for (uint32_t i = 0; i < n; i++) v[i] = (ParityGuestVtx){ rgba, p[i].x, p[i].y, 1000.0f };
+    stp_emit(l, 0x01, *vaddr & 0x00FFFFFFu);
+    stp_emit(l, 0x04, (prim << 16) | n);
+    *vaddr += n * (uint32_t)sizeof(ParityGuestVtx);
+}
+
+static void sml_additive(StpList *l) {
+    stp_emit(l, 0x21, 1);
+    stp_emit(l, 0xDF, 0xAAu);
+    stp_emit(l, 0xE0, 0xFFFFFFu); stp_emit(l, 0xE1, 0xFFFFFFu);
+}
+
+/* The device's colour and, with `z`, its depth. */
+static int sml_read(uint32_t *dev, uint16_t *z) {
+    Target *t = target_find_by_fba(vram_off(SML_BASE));
+    if (!t || !coherence_read_device(t->img, VK_IMAGE_ASPECT_COLOR_BIT, &t->layout,
+                                     VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, 4u, dev)) return 0;
+    return !z || (t->dep && coherence_read_device(t->dep->img, VK_IMAGE_ASPECT_DEPTH_BIT, &t->dep->layout,
+                                                  VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, 2u, z));
+}
+
+static int sml_run(StpList *l, uint32_t *dev, uint16_t *z) {
+    stp_end(l);
+    coherence_reset_targets();
+    ge_set_gpu_hooks(&k_hooks);
+    ge_run_list(0x08040000u, 0);
+    return sml_read(dev, z);
+}
+
+/* Sample point of device pixel (X, Y) in PSP pixels: `along` the segment from its start, `across` it. */
+static void sml_place(const SmlPt *a, const SmlPt *b, uint32_t X, uint32_t Y, float *along, float *across) {
+    const float dx = b->x - a->x, dy = b->y - a->y, len = hypotf(dx, dy);
+    const float px = ((float)X + 0.5f) / (float)s_scale - a->x, py = ((float)Y + 0.5f) / (float)s_scale - a->y;
+    *along = (px * dx + py * dy) / len;
+    *across = (py * dx - px * dy) / len;
+}
+
+enum { SML_FAN = 96, SML_FAN_COLS = 8, SML_FAN_ROWS = 4, SML_CELL = 60 };
+
+/* Line `i` of the fan: directions 3.75 degrees apart, from varied places in the pixel grid. */
+static void sml_fan_line(int i, SmlPt p[2]) {
+    const int k = i % (SML_FAN_COLS * SML_FAN_ROWS);
+    const float cx = (float)(SML_CELL * (k % SML_FAN_COLS) + 30) + (float)(i % 7) / 16.0f;
+    const float cy = (float)(SML_CELL * (k / SML_FAN_COLS) + 30) + (float)(i % 5) / 8.0f;
+    const float a = (float)i * (2.0f * 3.14159265f / (float)SML_FAN), r = 12.0f + (float)(i % 9);
+    const float ox = floorf(cosf(a) * r * 16.0f + 0.5f) / 16.0f, oy = floorf(sinf(a) * r * 16.0f + 0.5f) / 16.0f;
+    p[0] = (SmlPt){ cx - ox, cy - oy };
+    p[1] = (SmlPt){ cx + ox, cy + oy };
+}
+
+static int sml_check_fan(uint32_t *dev, uint32_t *off, int drawing) {
+    const char *name = "smooth-lines";
+    const uint32_t s = (uint32_t)s_scale;
+    int bad = 0;
+    unsigned straight = 0;
+    float drawn = 0.0f, length = 0.0f;
+    for (int sheet = 0; sheet < 3; sheet++) {
+        const unsigned long strips = s_cnt_line_strips;
+        const int asked = s_smooth_lines, per = SML_FAN_COLS * SML_FAN_ROWS;
+        for (int pass = 0; pass < 2; pass++) {
+            StpList l; uint32_t vaddr;
+            sml_begin(&l, &vaddr, 3u, 0);
+            for (int k = 0; k < per; k++) {
+                SmlPt p[2];
+                sml_fan_line(sheet * per + k, p);
+                sml_prim(&l, &vaddr, 1u, SML_WHITE, p, 2u);
+            }
+            s_smooth_lines = pass ? 0 : asked;
+            const int ok = sml_run(&l, pass ? off : dev, NULL);
+            s_smooth_lines = asked;
+            if (!ok) { fprintf(stderr, "gpu coherence selftest [%s]: fan: no device image\n", name); return 0; }
+        }
+        for (int k = 0; k < per; k++) {
+            SmlPt p[2];
+            sml_fan_line(sheet * per + k, p);
+            const int squares = !drawing || p[0].x == p[1].x || p[0].y == p[1].y;
+            const float len = hypotf(p[1].x - p[0].x, p[1].y - p[0].y);
+            const uint32_t x0 = (uint32_t)(SML_CELL * (k % SML_FAN_COLS)) * s, y0 = (uint32_t)(SML_CELL * (k / SML_FAN_COLS)) * s;
+            unsigned area = 0;
+            straight += drawing && squares;
+            for (uint32_t Y = y0; Y < y0 + SML_CELL * s; Y++)
+                for (uint32_t X = x0; X < x0 + SML_CELL * s; X++) {
+                    const uint32_t got = dev[(size_t)Y * SCL_W + X] & 0xFFFFFFu;
+                    int want = -1;
+                    if (squares) {
+                        want = (off[(size_t)Y * SCL_W + X] & 0xFFFFFFu) != 0u;
+                    } else {
+                        float along, across;
+                        sml_place(&p[0], &p[1], X, Y, &along, &across);
+                        const float in = fminf(fminf(along, len - along), 0.5f - fabsf(across));
+                        if (in > SML_EDGE) want = 1;
+                        else if (in < -SML_EDGE) want = 0;
+                    }
+                    area += got != 0u;
+                    if (want >= 0 && got != (want ? 0xFFFFFFu : 0u) && bad++ < 8)
+                        fprintf(stderr, "gpu coherence selftest [%s]: fan line %d: scale=%u device pixel (%u,%u) = "
+                                "%06x, want it %s\n", name, sheet * per + k, s, X, Y, got, want ? "drawn" : "clear");
+                }
+            if (!squares) {
+                drawn += (float)area / (float)(s * s);
+                length += len;
+            }
+        }
+        const unsigned long drew = s_cnt_line_strips - strips;
+        if (drawing ? drew + 4u < (unsigned long)per : drew != 0u) {
+            fprintf(stderr, "gpu coherence selftest [%s]: fan sheet %d drew %lu strips of %d lines\n", name, sheet, drew, per);
+            bad++;
+        }
+    }
+    /* The mean width over all directions. One line's own can be off by up to a row of samples (at 45
+     * degrees they lie in rows along the line); the check of every pixel above is what bounds it. */
+    const float width = length > 0.0f ? drawn / length : 0.0f;
+    if (drawing && (straight != 4u || width < 0.98f || width > 1.02f)) {
+        fprintf(stderr, "gpu coherence selftest [%s]: fan: mean width %.3f PSP pixels, %u straight lines (want 1 within "
+                "0.02, and 4)\n", name, width, straight);
+        bad++;
+    }
+    if (bad) fprintf(stderr, "gpu coherence selftest [%s]: fan: %d faults\n", name, bad);
+    else if (drawing) printf("gpu coherence selftest: smooth-lines fan: %d directions, mean width %.3f\n", SML_FAN, width);
+    return !bad;
+}
+
+enum { SML_CHAINS = 21, SML_CHAIN_MAX = 200 };
+
+/* Chain `c`'s points; returns how many. */
+static uint32_t sml_chain(int c, SmlPt *p) {
+    static const SmlPt k_corner[] = { { 0, 0 }, { 20, 7 }, { 3, 14 }, { 24, 19 }, { 9, 40 }, { 30, 22 }, { 38, 44 } };
+    static const SmlPt k_diamond[] = { { 20, 0 }, { 40, 20 }, { 20, 40 }, { 0, 20 }, { 20, 0 } };
+    static const SmlPt k_triangle[] = { { 1.5f, 3.25f }, { 41, 12 }, { 14, 39.0625f }, { 1.5f, 3.25f } };
+    static const SmlPt k_mixed[] = { { 0, 10 }, { 10, 10 }, { 18, 16 }, { 26, 16 }, { 30, 28 }, { 30, 36 }, { 24, 46 },
+                                     { 14, 46 }, { 6, 40 }, { 6, 28 } };
+    static const SmlPt k_mixed_half[] = { { 0.5f, 10.5f }, { 10.5f, 10.5f }, { 17.5f, 5.5f }, { 28.5f, 5.5f },
+                                          { 33.5f, 20.5f }, { 33.5f, 30.5f }, { 27.5f, 44.5f } };
+    static const SmlPt k_bevel_box[] = { { 6, 0 }, { 34, 0 }, { 40, 6 }, { 40, 34 }, { 34, 40 }, { 6, 40 }, { 0, 34 },
+                                         { 0, 6 }, { 6, 0 } };
+    static const SmlPt k_slopes[] = { { 0, 0 }, { 44, 1 }, { 45, 44 }, { 2, 42 }, { 1, 4 } };
+    static const struct { const SmlPt *p; uint32_t n; } k_fixed[] = {
+        { k_corner, 7 }, { k_diamond, 5 }, { k_triangle, 4 }, { k_mixed, 10 }, { k_mixed_half, 7 }, { k_bevel_box, 9 },
+        { k_slopes, 5 } };
+    uint32_t n = 0;
+    if (c < 7) {
+        for (; n < k_fixed[c].n; n++) p[n] = k_fixed[c].p[n];
+    } else if (c == 7) {                                       /* a graph */
+        for (; n < 24u; n++) p[n] = (SmlPt){ 2.0f * (float)n, 24.0f + (float)(int)(wrap_hash(0x6EA9u + n) % 97u) / 16.0f };
+    } else if (c >= 13) {                                      /* any slope, level and upright ones often, left to right */
+        float x = 0.0f, y = 28.0f;
+        int upright = 0, level = 0;
+        while (n < 9u) {
+            const uint32_t h = wrap_hash(0x51A7u + (uint32_t)c * 64u + n);
+            const int was_upright = upright, was_level = level, kind = (int)(h % 4u);
+            float dy = (float)((h >> 16) % 321u) - 160.0f;     /* in sixteenths */
+            p[n++] = (SmlPt){ x, y };
+            if (kind == 1) dy = 0.0f;
+            if (kind == 2) dy = floorf(dy / 16.0f);            /* nearly level */
+            upright = kind == 3 && !was_upright && !was_level;
+            if (upright) dy = dy < 0.0f ? -80.0f : 80.0f;
+            /* No level line meets an upright one: both keep the PSP's pixels, and its own rule can draw the
+             * corner's twice. */
+            if (was_upright && dy == 0.0f) dy = 16.0f;
+            level = dy == 0.0f;
+            if (y + dy / 16.0f < 0.0f || y + dy / 16.0f > 56.0f) dy = -dy;
+            if (!upright) x += 4.0f + (float)((h >> 8) % 32u) / 16.0f;
+            y += dy / 16.0f;
+        }
+    } else {                                                   /* circles and a spiral, from long steps to tiny ones */
+        static const float k_radius[5] = { 22.0f, 20.0f, 4.0f, 18.0f, 20.0f };
+        static const uint32_t k_steps[5] = { 12u, 60u, 40u, 160u, 90u };
+        const float r = k_radius[c - 8];
+        const uint32_t steps = k_steps[c - 8];
+        for (; n <= steps; n++) {
+            const float a = (float)(n % steps) * (2.0f * 3.14159265f / (float)steps) + 0.3f;
+            const float q = c == 12 ? 4.0f + 16.0f * (float)n / (float)steps : r;   /* the spiral does not close */
+            p[n] = (SmlPt){ floorf((23.0f + q * cosf(a)) * 16.0f + 0.5f) / 16.0f,
+                            floorf((23.0f + q * sinf(a)) * 16.0f + 0.5f) / 16.0f };
+        }
+    }
+    for (uint32_t i = 0; i < n; i++) {
+        p[i].x += 6.0f + 66.0f * (float)(c % 7);
+        p[i].y += 6.0f + 70.0f * (float)(c / 7);
+    }
+    return n;
+}
+
+static int sml_check_once(uint32_t *dev, uint32_t *other) {
+    const char *name = "smooth-lines";
+    int bad = 0;
+    static SmlPt p[SML_CHAINS][SML_CHAIN_MAX + 1];
+    uint32_t n[SML_CHAINS], segments = 0;
+    StpList l; uint32_t vaddr;
+    sml_begin(&l, &vaddr, 3u, 0);
+    sml_additive(&l);
+    for (int c = 0; c < SML_CHAINS; c++) {
+        n[c] = sml_chain(c, p[c]);
+        segments += n[c] - 1u;
+        sml_prim(&l, &vaddr, 2u, 0xFF404040u, p[c], n[c]);
+    }
+    if (!sml_run(&l, dev, NULL)) return 0;
+    unsigned drawn = 0;
+    for (uint32_t Y = 0; Y < SCL_H; Y++)
+        for (uint32_t X = 0; X < SCL_W; X++) {
+            const uint32_t got = dev[(size_t)Y * SCL_W + X] & 0xFFFFFFu;
+            const float gx = ((float)X + 0.5f) / (float)s_scale, gy = ((float)Y + 0.5f) / (float)s_scale;
+            const int c = (int)(gx / 66.0f) + 7 * (int)(gy / 70.0f);
+            drawn += got != 0u;
+            if (got > 0x404040u && bad++ < 8)
+                fprintf(stderr, "gpu coherence selftest [%s]: once: chain %d: device pixel (%u,%u) = %06x was drawn "
+                        "more than once\n", name, c, X, Y, got);
+            if (got) {                                         /* no part of a joint strays off its chain */
+                int near_it = 0;
+                for (uint32_t i = 0; c < SML_CHAINS && !near_it && i + 1u < n[c]; i++) {
+                    const float dx = p[c][i + 1u].x - p[c][i].x, dy = p[c][i + 1u].y - p[c][i].y, d2 = dx * dx + dy * dy;
+                    const float t = d2 > 0.0f ? line_clamp01(((gx - p[c][i].x) * dx + (gy - p[c][i].y) * dy) / d2) : 0.0f;
+                    near_it = hypotf(gx - p[c][i].x - t * dx, gy - p[c][i].y - t * dy) < 1.42f;   /* a square's diagonal */
+                }
+                if (!near_it && bad++ < 8)
+                    fprintf(stderr, "gpu coherence selftest [%s]: once: chain %d: device pixel (%u,%u) lies off the chain\n",
+                            name, c, X, Y);
+            }
+            if (got || gx >= 462.0f || c >= SML_CHAINS) continue;
+            for (uint32_t i = 0; i + 1u < n[c]; i++) {
+                const SmlPt *a = &p[c][i], *b = &p[c][i + 1u];
+                float along, across;
+                if (a->x == b->x || a->y == b->y) continue;
+                sml_place(a, b, X, Y, &along, &across);
+                if (along <= SML_EDGE || along >= hypotf(b->x - a->x, b->y - a->y) - SML_EDGE || fabsf(across) > 0.4f) continue;
+                if (bad++ < 8)
+                    fprintf(stderr, "gpu coherence selftest [%s]: once: chain %d: device pixel (%u,%u) on segment %u is a "
+                            "hole\n", name, c, X, Y, i);
+                break;
+            }
+        }
+    if (drawn < 1000u * (unsigned)(s_scale * s_scale)) { fprintf(stderr, "gpu coherence selftest [%s]: once: %u pixels\n", name, drawn); bad++; }
+    /* Crossing chains: a pixel both draw holds both, on 5650 (the shader blends) as on 8888. */
+    unsigned twice = 0;
+    for (int pass = 0; pass < 2; pass++) {
+        sml_begin(&l, &vaddr, pass ? 0u : 3u, 0);
+        sml_additive(&l);
+        for (int c = 0; c < SML_CHAINS; c++) {
+            sml_prim(&l, &vaddr, 2u, 0xFF404040u, p[c], n[c]);
+            for (uint32_t i = 0; i < n[c]; i++) { p[c][i].x += pass ? -3.0f : 3.0f; }
+            sml_prim(&l, &vaddr, 2u, 0xFF404040u, p[c], n[c]);
+        }
+        if (!sml_run(&l, pass ? other : dev, NULL)) return 0;
+    }
+    for (size_t i = 0; i < (size_t)SCL_W * SCL_H; i++) {
+        /* Blue: 0x40 a draw on 8888, the same 5-bit count on 5650. (The second list starts moved: its
+         * pairs are the same two chains in the other order.) */
+        const unsigned a = ((dev[i] >> 16) & 0xFFu) >> 6, b = ((other[i] >> 16) & 0xFFu) >> 6;
+        twice += a > 1u;
+        if (a != b && bad++ < 8)
+            fprintf(stderr, "gpu coherence selftest [%s]: crossing: device pixel (%u,%u) was drawn %u times on 8888 and %u "
+                    "on 5650\n", name, (unsigned)(i % SCL_W), (unsigned)(i / SCL_W), a, b);
+    }
+    if (twice < 100u) { fprintf(stderr, "gpu coherence selftest [%s]: crossing: only %u pixels crossed\n", name, twice); bad++; }
+    if (bad) fprintf(stderr, "gpu coherence selftest [%s]: once: %d faults\n", name, bad);
+    else printf("gpu coherence selftest: smooth-lines once: %d chains, %u segments, %u device pixels, none drawn twice\n",
+                SML_CHAINS, segments, drawn);
+    return !bad;
+}
+
+/* Colour, depth, fog and texel along one sloped line, drawn by hook_line in the state a list left. */
+static int sml_check_values(uint32_t *dev, uint16_t *z) {
+    const char *name = "smooth-lines";
+    static const char *const k_what[3] = { "gouraud", "fog", "texel" };
+    int bad = 0;
+    const SmlPt a = { 40.25f, 200.5f }, b = { 300.75f, 61.0f };
+    const float len = hypotf(b.x - a.x, b.y - a.y);
+    for (int kind = 0; kind < 3; kind++) {
+        StpList l; uint32_t vaddr;
+        sml_begin(&l, &vaddr, 3u, 1);
+        if (!sml_run(&l, dev, NULL)) return 0;
+        const GeState saved = *s_ge;
+        GeVtx A, B;
+        memset(&A, 0, sizeof A); memset(&B, 0, sizeof B);
+        A.x = a.x; A.y = a.y; B.x = b.x; B.y = b.y;
+        A.z = 2000.0f; B.z = 60000.0f;
+        A.rw = 0.5f; B.rw = 1.5f;          /* perspective: the texel is not linear along the line */
+        A.fog = 1.0f; B.fog = 0.0f;
+        A.r = 10; A.g = 250; A.b = 128; B.r = 240; B.g = 20; B.b = 128;
+        A.a = B.a = 255;
+        s_ge->fog_enable = kind == 1; s_ge->fog_color = 0x0000FFu;
+        if (kind == 1) { A.r = B.r = A.g = B.g = 0; A.b = B.b = 240; }
+        if (kind == 2) {
+            uint32_t *tex = (uint32_t *)SR_HOST(CTP_TEX);
+            for (uint32_t i = 0; i < 16u * 16u; i++) tex[i] = 0xFF000000u | ((i % 16u) * 16u) | ((i / 16u) * 16u) << 8;
+            sr_gpu_vram_dirty(CTP_TEX, 16u * 16u * 4u);
+            s_ge->tex_enable = 1; s_ge->tex_addr = CTP_TEX; s_ge->tex_bufw = 16u; s_ge->tex_w = s_ge->tex_h = 16;
+            s_ge->tex_fmt = 3u; s_ge->tex_filter = 0u; s_ge->tex_func = 3u | 0x100u; s_ge->tex_wrap = 0u;
+            s_ge->tex_swizzle = 0; s_ge->tex_max_level = 0;
+            A.u = 0.0f; B.u = 48.0f * B.rw; A.v = 5.5f * A.rw; B.v = 5.5f * B.rw;
+        }
+        const unsigned long strips = s_cnt_line_strips;
+        const int hooked = hook_line(&A, &B, 1);
+        if (!hooked || s_cnt_line_strips != strips + 1u || !sml_read(dev, z)) {
+            fprintf(stderr, "gpu coherence selftest [%s]: %s: the line was not drawn as a strip\n", name, k_what[kind]);
+            *s_ge = saved;
+            return 0;
+        }
+        *s_ge = saved;
+        unsigned seen = 0;
+        for (uint32_t Y = 0; Y < SCL_H; Y++)
+            for (uint32_t X = 0; X < SCL_W; X++) {
+                float along, across;
+                sml_place(&a, &b, X, Y, &along, &across);
+                if (along < SML_EDGE || along > len - SML_EDGE || fabsf(across) > 0.5f - SML_EDGE) continue;
+                const float t = along / len;
+                const uint32_t got = dev[(size_t)Y * SCL_W + X];
+                float want[3], tol = 1.5f;
+                want[0] = (float)A.r + (float)(B.r - A.r) * t;
+                want[1] = (float)A.g + (float)(B.g - A.g) * t;
+                want[2] = (float)A.b + (float)(B.b - A.b) * t;
+                if (kind == 1) { want[0] = 255.0f * t; want[1] = 0.0f; want[2] = 240.0f * (1.0f - t); tol = 2.5f; }
+                if (kind == 2) {
+                    const float rw = A.rw + (B.rw - A.rw) * t, u = (A.u + (B.u - A.u) * t) / rw;
+                    if (fabsf(u - floorf(u + 0.5f)) < 0.02f) continue;       /* on a texel edge */
+                    want[0] = (float)(((int)floorf(u) & 15) * 16); want[1] = 5.0f * 16.0f; want[2] = 0.0f; tol = 0.0f;
+                }
+                seen++;
+                const float wz = A.z + (B.z - A.z) * t, gz = (float)z[(size_t)Y * SCL_W + X];
+                int off = fabsf(gz - wz) > 2.0f;
+                for (int ch = 0; ch < 3; ch++) off |= fabsf((float)((got >> (8 * ch)) & 0xFFu) - want[ch]) > tol;
+                if (off && bad++ < 8)
+                    fprintf(stderr, "gpu coherence selftest [%s]: %s: device pixel (%u,%u) = %06x depth %.0f, want %.1f %.1f "
+                            "%.1f depth %.1f\n", name, k_what[kind], X, Y, got & 0xFFFFFFu, gz, want[0], want[1], want[2], wz);
+            }
+        if (seen < 200u * (unsigned)(s_scale * s_scale)) { fprintf(stderr, "gpu coherence selftest [%s]: %s: %u pixels\n", name, k_what[kind], seen); bad++; }
+    }
+    coherence_reset_targets();
+    return !bad;
+}
+
+/* A pixel plotted as a line, then a line on from it. In one state they are one curve, and the pixel's
+ * square gives way to the strip; in another state the pixel stays as it was drawn. */
+static int sml_check_plotted(uint32_t *dev) {
+    const uint32_t s = (uint32_t)s_scale;
+    int bad = 0;
+    for (int same = 0; same < 2; same++) {
+        const SmlPt dot[2] = { { 100.5f, 100.5f }, { 101.0f, 100.25f } }, on[2] = { { 101.0f, 100.25f }, { 130.0f, 91.0f } };
+        StpList l; uint32_t vaddr;
+        sml_begin(&l, &vaddr, 3u, 0);
+        sml_prim(&l, &vaddr, 1u, SML_WHITE, dot, 2u);
+        if (!same) sml_additive(&l);
+        sml_prim(&l, &vaddr, 1u, SML_WHITE, on, 2u);
+        if (!sml_run(&l, dev, NULL)) return 0;
+        unsigned filled = 0;
+        for (uint32_t Y = 100u * s; Y < 101u * s; Y++)
+            for (uint32_t X = 100u * s; X < 101u * s; X++) filled += (dev[(size_t)Y * SCL_W + X] & 0xFFFFFFu) != 0u;
+        if ((filled == s * s) == same) {
+            fprintf(stderr, "gpu coherence selftest [smooth-lines]: a plotted pixel, then a line on from it in %s state: %u of its "
+                    "%u device pixels are drawn\n", same ? "the same" : "another", filled, s * s);
+            bad++;
+        }
+    }
+    return !bad;
+}
+
+/* Lines that keep the PSP's pixels: by state, then by the line itself. */
+static int sml_check_exact(uint32_t *dev, uint32_t *off, uint16_t *z, uint16_t *zoff) {
+    enum { DEPTH_ONLY, RED_MASKED, KEEPS_DST, STENCIL, COLOR_TEST, VRAM_TEXTURE, MIXED_FILTER, TINY, STRAIGHT, FAR, KINDS };
+    static const char *const k_name[KINDS] = { "depth only", "red masked", "blend that keeps the destination", "stencil",
+                                               "colour test", "texture in VRAM", "mixed filter", "one-pixel lines",
+                                               "horizontal and vertical", "far off the screen" };
+    int bad = 0;
+    const int asked = s_smooth_lines;
+    for (int kind = 0; kind < KINDS; kind++) {
+        const unsigned long strips = s_cnt_line_strips, lines = s_cnt_line;
+        for (int pass = 0; pass < 2; pass++) {
+            StpList l; uint32_t vaddr;
+            const int textured = kind == VRAM_TEXTURE || kind == MIXED_FILTER;
+            sml_begin(&l, &vaddr, 3u, 1);
+            if (kind == DEPTH_ONLY) stp_emit(&l, 0xE8, 0xFFFFFFu);
+            if (kind == RED_MASKED) stp_emit(&l, 0xE8, 0x0000FFu);
+            if (kind == KEEPS_DST) {
+                stp_emit(&l, 0x21, 1); stp_emit(&l, 0xDF, 0xAAu);
+                stp_emit(&l, 0xE0, 0u); stp_emit(&l, 0xE1, 0xFFFFFFu);
+            }
+            if (kind == STENCIL) {                             /* always, keep, keep, replace */
+                stp_emit(&l, 0x24, 1);
+                stp_emit(&l, 0xDC, 1u | (0x80u << 8) | (0xFFu << 16));
+                stp_emit(&l, 0xDD, 2u << 16);
+            }
+            if (kind == COLOR_TEST) {
+                stp_emit(&l, 0x27, 1);
+                stp_emit(&l, 0xD8, 3u); stp_emit(&l, 0xD9, 0x000080u); stp_emit(&l, 0xDA, 0x000080u);
+            }
+            if (textured) {
+                ltp_texture(&l, kind == MIXED_FILTER ? LTP_TEXMIN_8888 : LTP_TEX_8888, SML_BASE);
+                if (kind == VRAM_TEXTURE) {
+                    uint32_t *tex = (uint32_t *)SR_HOST(0x04100000u);
+                    for (uint32_t i = 0; i < 16u * 16u; i++) tex[i] = wrap_hash(0x7E1u + i);
+                    stp_emit(&l, 0xA0, 0x100000u);
+                    stp_emit(&l, 0xA8, 16u | 0x040000u);
+                    stp_emit(&l, 0xCB, 0);
+                }
+            }
+            CtpTexVtx *tv = (CtpTexVtx *)SR_HOST(vaddr);
+            ParityGuestVtx *v = (ParityGuestVtx *)SR_HOST(vaddr);
+            for (uint32_t i = 0; i < 96u; i++) {
+                float x[2], y[2], tz;
+                ltp_point(8u * i, 0, &x[0], &y[0], &tz);
+                ltp_point(8u * i, 1, &x[1], &y[1], &tz);
+                if (kind == TINY) { x[1] = x[0] + 0.4375f; y[1] = y[0] - 0.5f; }
+                if (kind == STRAIGHT) { if (i & 1u) x[1] = x[0]; else y[1] = y[0]; }
+                if (kind == FAR) { x[1] = 5000.0f; y[1] = 900.0f + (float)i; }
+                for (int e = 0; e < 2; e++) {
+                    const uint32_t c = wrap_hash(0x5A1u + 2u * i + (uint32_t)e) | 0xFF000000u;
+                    const float d = 500.0f * (float)i + 100.0f * (float)e;
+                    if (textured) tv[2u * i + (uint32_t)e] = (CtpTexVtx){ x[e] * 3.0f, y[e] * 3.0f, c, x[e], y[e], d };
+                    else v[2u * i + (uint32_t)e] = (ParityGuestVtx){ c, x[e], y[e], d };
+                }
+            }
+            if (textured) stp_emit(&l, 0x12, 3u | (7u << 2) | (3u << 7) | (1u << 23));
+            stp_emit(&l, 0x01, vaddr & 0x00FFFFFFu);
+            stp_emit(&l, 0x04, (1u << 16) | 192u);
+            stp_emit(&l, 0x1E, 0); stp_emit(&l, 0x21, 0); stp_emit(&l, 0x24, 0); stp_emit(&l, 0x27, 0); stp_emit(&l, 0xE8, 0);
+            s_smooth_lines = pass ? 0 : asked;
+            const int ok = sml_run(&l, pass ? off : dev, pass ? zoff : z);
+            s_smooth_lines = asked;
+            if (!ok) { fprintf(stderr, "gpu coherence selftest [smooth-lines]: %s: no device image\n", k_name[kind]); return 0; }
+        }
+        const size_t px = (size_t)SCL_W * SCL_H;
+        size_t wrote = 0;
+        for (size_t i = 0; i < px; i++) wrote += zoff[i] != 0u;
+        if (s_cnt_line_strips != strips || s_cnt_line - lines != 192u || !wrote || memcmp(dev, off, px * 4u) ||
+            memcmp(z, zoff, px * 2u)) {
+            fprintf(stderr, "gpu coherence selftest [smooth-lines]: %s: %lu strips of %lu lines, colour %s, depth %s, %zu depths "
+                    "written (want 0 of 192, the same, the same, some)\n", k_name[kind], s_cnt_line_strips - strips,
+                    s_cnt_line - lines, memcmp(dev, off, px * 4u) ? "differs" : "the same",
+                    memcmp(z, zoff, px * 2u) ? "differs" : "the same", wrote);
+            bad++;
+        }
+    }
+    coherence_reset_targets();
+    return !bad;
+}
+
+static int coherence_run_smooth_lines(void) {
+    if (dro_interlock_refused()) {
+        printf("gpu coherence selftest: SKIP smooth-lines (SR_GPU_DST_READ=interlock was refused; the reason is "
+               "printed above)\n");
+        return 1;
+    }
+    const int asked = g_ace_on && ace_requested()->lines, drawing = asked && s_scale > 1;
+    const size_t px = (size_t)SCL_W * SCL_H;
+    uint32_t *a = (uint32_t *)malloc(px * 4u), *b = (uint32_t *)malloc(px * 4u);
+    uint16_t *za = (uint16_t *)malloc(px * 2u), *zb = (uint16_t *)malloc(px * 2u);
+    const GeState saved = *s_ge;
+    int ok = a && b && za && zb;
+    ok = ok && sml_check_fan(a, b, drawing);
+    if (ok && drawing) {
+        if (!sml_check_once(a, b)) ok = 0;
+        if (!sml_check_values(a, za)) ok = 0;
+        if (!sml_check_plotted(a)) ok = 0;
+        if (!sml_check_exact(a, b, za, zb)) ok = 0;
+    }
+    free(a); free(b); free(za); free(zb);
+    *s_ge = saved;
+    coherence_reset_targets();
+    if (ok) printf("gpu coherence selftest: PASS %-22s scale=%d, the part %s\n", "smooth-lines", s_scale,
+                   drawing ? "draws strips" : asked ? "is on and draws squares" : "is off");
+    return ok;
+}
+
 static int coherence_run_lines(void) {
     static const char *const names[LTP_KINDS] = { "flat-8888", "gouraud-8888", "gouraud-5650",
                                                   "gouraud-4444", "depth-8888", "strip-8888",
@@ -21465,6 +21969,7 @@ static int coherence_selftest_cases(void) {
         if (strcmp(only, "rtt-depth-alias") == 0) return coherence_run_rtt_depth_alias();
         if (strcmp(only, "rtt-vram-view") == 0) return coherence_run_rtt_vram_view();
         if (strcmp(only, "color-test") == 0) return coherence_run_color_test();
+        if (strcmp(only, "smooth-lines") == 0) return coherence_run_smooth_lines();
         if (strcmp(only, "lines") == 0) return coherence_run_lines();
         if (strcmp(only, "points") == 0) return coherence_run_points();
         if (strcmp(only, "rtt-1x-reads") == 0) return coherence_run_rtt_1x_reads();
@@ -21615,6 +22120,7 @@ static int coherence_selftest_cases(void) {
     if (!coherence_run_logic_op()) ok = 0;
     if (!coherence_run_stencil_constant()) ok = 0;
     if (!coherence_run_color_test()) ok = 0;
+    if (!coherence_run_smooth_lines()) ok = 0;
     if (!coherence_run_lines()) ok = 0;
     if (!coherence_run_points()) ok = 0;
     if (!coherence_run_dst_read()) ok = 0;

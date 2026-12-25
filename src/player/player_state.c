@@ -1512,6 +1512,7 @@ static const int k_part_wideshape_values[] = {
 };
 static const char *const k_part_wideshape_labels[] = {"Adaptive", "16:9", "21:9", "32:9"};
 static const char *const k_part_wideshape_words[] = {"adaptive", "16:9", "21:9", "32:9"};
+static const char *const k_part_lines_words[] = {"smooth", "off"};
 
 static const PlayerEnhancedPartInfo k_enhanced_parts[PLAYER_PART_COUNT] = {
     {"af", "Texture filtering",
@@ -1625,6 +1626,12 @@ static const PlayerEnhancedPartInfo k_enhanced_parts[PLAYER_PART_COUNT] = {
     {"wideshape", "Picture shape",
      "Sets how wide the extra view gets. Adaptive follows your window.",
      4, k_part_wideshape_values, k_part_wideshape_labels, k_part_wideshape_words, ACE_WIDE_SHAPE_ADAPTIVE, false},
+    /* A guest-visible item (contract 11.3.14): every present commits the frame, its lines included, to
+       guest VRAM. Off by default and in no preset until its "nothing worse" runs exist (11.2 item 4),
+       with its own off switch in the library and each title (item 2). */
+    {"lines", "Smooth lines",
+     "Ace only. Above 1x, slanted lines are drawn without steps. Save pictures show it too.",
+     2, k_part_switch_values, k_part_switch_labels, k_part_lines_words, 0, true},
 };
 
 const PlayerEnhancedPartInfo *player_enhanced_part(int part) {
@@ -3135,8 +3142,8 @@ void player_app_cycle_present_scaling(PlayerApp *app, int direction) {
    badge, Finer patches (which changes GE timing, section 11.3.7), Short loads (which changes
    guest timing, section 11.3.10), a texture pack (the title's own, 11.3.4), Soft shadows
    (the title's own declared shadows, 11.3.13), Texture scaling or the Smart 2D filter (both
-   reach the guest and stay off by default, 11.3.3) or 32-bit depth (it reaches the guest and
-   stays off by default, 11.3.12): those stay the library's and each game's own
+   reach the guest and stay off by default, 11.3.3), 32-bit depth (it reaches the guest and
+   stays off by default, 11.3.12) or Smooth lines (the same, 11.3.14): those stay the library's and each game's own
    (sound covers Clean pitched sound and Unclipped sound, 10.22).
    docs/PLAYER_UI_DESIGN.md lists the same values, and test_graphics_presets checks that every
    other part is -1, so a new part needs a choice. */
@@ -3145,7 +3152,7 @@ void player_app_cycle_present_scaling(PlayerApp *app, int direction) {
     X(SAS, -1) X(TESS, -1) X(CULL, -1) X(UPSCALE, (upscale)) X(STICK, -1) X(LOAD, -1)    \
     X(TWIN, (twin)) X(SSAA, -1) X(MIPS, -1) X(TEXPACK, -1)                                \
     X(PAD, -1) X(SHADOW, -1) X(PEAK, -1) X(TEXSCALE, -1) X(SMART2D, -1) X(DEPTH, -1)      \
-    X(WIDE_SHAPE, -1)
+    X(WIDE_SHAPE, -1) X(LINES, -1)
 #define PRESET_PART_SET(part, value) [PLAYER_PART_##part] = value,
 #define PRESET_PART_ONE(part, value) + 1
 #define PRESET_PARTS(text, upscale, twin) {PRESET_PART_LIST(PRESET_PART_SET, text, upscale, twin)}
@@ -4499,12 +4506,12 @@ bool player_play_launch_line(const PlayerPlayResolved *play, char *out, size_t c
     for (int p = 0; p < PLAYER_PART_COUNT; p++) {
         /* The upscaler travels as SR_PRESENT_UPSCALE (player_play_present_upscale), which the
            launcher exports for every session; the runtime's SR_ACE line has no such key. Stick,
-           load, depth, ssaa, peak, texpack, pad, shadow, texscale, smart2d and cull come last, in
+           load, depth, ssaa, peak, texpack, pad, shadow, texscale, smart2d, lines and cull come last, in
            the Ace line's own order (src/rt/ace.c), whatever the enum's. */
         if (p == PLAYER_PART_UPSCALE || p == PLAYER_PART_STICK || p == PLAYER_PART_LOAD ||
             p == PLAYER_PART_DEPTH || p == PLAYER_PART_SSAA || p == PLAYER_PART_TEXPACK ||
             p == PLAYER_PART_SHADOW || p == PLAYER_PART_TEXSCALE || p == PLAYER_PART_SMART2D ||
-            p == PLAYER_PART_WIDE_SHAPE || p == PLAYER_PART_CULL) continue;
+            p == PLAYER_PART_WIDE_SHAPE || p == PLAYER_PART_LINES || p == PLAYER_PART_CULL) continue;
         /* Unclipped sound comes after ssaa, before texpack, below. */
         if (p == PLAYER_PART_PEAK) continue;
         /* A missing mips is off (contract 11.3.8): the key is written only when the part is on,
@@ -4591,6 +4598,10 @@ bool player_play_launch_line(const PlayerPlayResolved *play, char *out, size_t c
                                                    play->part[PLAYER_PART_WIDE_SHAPE]))) {
             return false;
         }
+    }
+    /* Smooth lines are an Ace item (contract 11.3.14): lines=smooth just before cull. */
+    if (play->mode == PLAYER_PLAY_ACE && play->part[PLAYER_PART_LINES] == 1) {
+        if (!launch_line_append_on(out, cap, &used, PLAYER_PART_LINES)) return false;
     }
     if (play->mode == PLAYER_PLAY_ACE && play->part[PLAYER_PART_CULL] == 1) {
         if (!launch_line_append_on(out, cap, &used, PLAYER_PART_CULL)) return false;
@@ -9262,6 +9273,15 @@ void player_launch_work_run(PlayerLaunchWork *work) {
                                           sizeof(session->config.ace_spec));
             printf("[PLAYER] %s was built before Picture shape existed: Widescreen follows the "
                    "window. Rebuild the game to use the chosen shape.\n", game->disc_id);
+        }
+        if (strstr(session->config.ace_spec, ";lines=") &&
+            !nk_launch_runtime_reads_smooth_lines(session->executable_path)) {
+            /* The same for a game built before smooth lines. */
+            ace.part[PLAYER_PART_LINES] = 0;
+            (void)player_play_launch_line(&ace, session->config.ace_spec,
+                                          sizeof(session->config.ace_spec));
+            printf("[PLAYER] %s was built before Smooth lines existed: its lines are drawn as before. "
+                   "Rebuild the game to use them.\n", game->disc_id);
         }
         work->play_mode = ace.on ? ace.mode : PLAYER_PLAY_AUTHENTIC;
         if (ace.on && ace.ssaa_lowered) {

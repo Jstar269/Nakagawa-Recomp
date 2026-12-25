@@ -10274,6 +10274,391 @@ static float line_param(const LineDda *d, int p) {
     return d->d_major != 0.0f ? ((float)p + 0.5f - d->a_major) / d->d_major : 0.0f;
 }
 
+/* ---- smooth lines (the Ace line's lines=smooth, ENHANCEMENT_CONTRACT.md 10.25) ------------------
+ *
+ * Above 1x the squares above are PSP pixels scale device pixels wide, so a sloped line is a stair.
+ * With the part on, a sloped line is one strip instead: two triangles around the segment between its
+ * two ends (on the PSP's 1/16 grid), one PSP pixel wide across it, its values interpolated from end to
+ * end and constant across it. At 1x and with the part off nothing here runs.
+ *
+ * Every device pixel of a chain (a segment that starts where the one before it ended) is drawn once.
+ * The two triangles share an edge, and so do two joined strips: the later segment moves the earlier
+ * one's end corners, still queued in s_vcpu, to the corner's mitre and takes the same two points as
+ * its own start, and the rasteriser gives a pixel on a shared edge to one side. Past a right angle a
+ * mitre would become a spike, so the strips share the inner point alone and a triangle fills the outer
+ * side. A chain that returns to its first point is joined there too. A horizontal or vertical line
+ * keeps its squares, and a strip that meets one leaves out what they cover. Where a corner is sharper than
+ * its segments are long, both ends stay square and overlap, as the segments themselves do. */
+static int s_smooth_lines = 0;             /* the part is on for this run (gegpu_init) */
+static unsigned long s_cnt_line_strips = 0;
+static uint32_t s_strip_id = 0u;           /* the last strip's number, never 0 once one was drawn */
+/* For dst_batch_place: the strip it places, and the one that strip is joined to without an overlap. The
+ * two may share a batch: they touch the same guest pixels at the corner, but no device pixel. 0: none. */
+static uint32_t s_strip_placed = 0u, s_strip_joined = 0u;
+
+enum { LINE_CHAIN_NONE, LINE_CHAIN_EMPTY /* drew no pixel */, LINE_CHAIN_CELLS, LINE_CHAIN_STRIP };
+typedef struct LineSeg {
+    int kind;
+    float ax, ay, bx, by;                  /* the ends, on the 1/16 grid */
+    float len, dx, dy;                     /* the length; STRIP: the unit direction */
+    float inset[2][2];                     /* STRIP: how far corner [end][side] sits inside its end; side 0 is
+                                              along (-dy, dx) */
+    uint32_t id;                           /* STRIP: s_strip_id when it was placed */
+    uint32_t first;                        /* STRIP: its six vertices in s_vcpu; CELLS: its last square's */
+    GeVtx A, B;                            /* the values at its ends; STRIP: as strip_vert interpolates them */
+    float cell[4];                         /* CELLS: the squares' box, x0 y0 x1 y1 */
+} LineSeg;
+
+/* The open chain: its first segment, its last (the same one while last is 0) and the state both were
+ * drawn in. It is open while its last vertex is the last one queued. */
+static struct { LineSeg seg[2]; int last; uint32_t flushgen, nverts; Batch state; } s_line_chain;
+
+/* The segment a line in state `b` from (ax, ay) goes on from, or NULL. */
+static LineSeg *line_chain_tail(const Batch *b, float ax, float ay) {
+    if (s_line_chain.flushgen != s_flushgen || s_line_chain.nverts != s_nverts) return NULL;
+    s_line_chain.state.point = b->point;   /* not state: which run of dst_batch_place it is in */
+    if (!batch_extends(&s_line_chain.state, b, 0u)) return NULL;
+    LineSeg *p = &s_line_chain.seg[s_line_chain.last];
+    return p->kind != LINE_CHAIN_NONE && p->bx == ax && p->by == ay ? p : NULL;
+}
+
+/* The chain's first segment, when a segment that continues the chain ends where that one starts. */
+static LineSeg *line_chain_head(const LineSeg *tail, float bx, float by) {
+    LineSeg *h = &s_line_chain.seg[0];
+    return tail && h->kind != LINE_CHAIN_NONE && h->ax == bx && h->ay == by ? h : NULL;
+}
+
+/* `s` was queued in state `b`; it continued the chain (`tail`) or starts one, and `closed` it or not. */
+static void line_chain_note(const Batch *b, const LineSeg *s, const LineSeg *tail, int closed) {
+    s_line_chain.last = tail != NULL;
+    s_line_chain.seg[s_line_chain.last] = *s;
+    if (closed) s_line_chain.seg[0].kind = s_line_chain.seg[1].kind = LINE_CHAIN_NONE;
+    s_line_chain.flushgen = s_flushgen;
+    s_line_chain.nverts = s_nverts;
+    s_line_chain.state = *b;
+    s_line_chain.state.first = s_line_chain.state.count = 0u;
+}
+
+static float line_grid(float v) { return (float)ge_line_grid32(v) / 32.0f; }
+
+/* A corner's place before any joint: square across the end. */
+static void strip_square_corner(const LineSeg *s, int end, int side, float *x, float *y) {
+    const float h = side ? -0.5f : 0.5f;
+    *x = (end ? s->bx : s->ax) - s->dy * h;
+    *y = (end ? s->by : s->ay) + s->dx * h;
+}
+
+/* Vertex `i` at (x, y) with the strip's values there: they run along it and hold past its ends. The
+ * twin has no vertices of its own above 1x (s_tvcpu). */
+static void strip_vert(const LineSeg *s, uint32_t i, float x, float y) {
+    const GeVtx *A = &s->A, *B = &s->B;
+    const float t = line_clamp01(((x - s->ax) * s->dx + (y - s->ay) * s->dy) / s->len);
+    GpuVert *o = &s_vcpu[i];
+    o->x = x; o->y = y;
+    o->z = A->z + (B->z - A->z) * t;
+    o->rw = A->rw + (B->rw - A->rw) * t;
+    o->u = A->u + (B->u - A->u) * t;
+    o->v = A->v + (B->v - A->v) * t;
+    o->fog = A->fog + (B->fog - A->fog) * t;
+    o->rgba = (uint32_t)(int)((float)A->r + (float)(B->r - A->r) * t) |
+              (uint32_t)(int)((float)A->g + (float)(B->g - A->g) * t) << 8 |
+              (uint32_t)(int)((float)A->b + (float)(B->b - A->b) * t) << 16 |
+              (uint32_t)(int)((float)A->a + (float)(B->a - A->a) * t) << 24;
+}
+
+static float strip_inset(const LineSeg *s, int end, float x, float y) {
+    const float along = (x - s->ax) * s->dx + (y - s->ay) * s->dy;
+    return end ? s->len - along : along;
+}
+
+static void strip_corner(LineSeg *s, int end, int side, float x, float y) {
+    /* Triangles (A0, B0, B1) and (A0, B1, A1): the first and, where it has two, the second vertex. */
+    static const uint8_t at[2][2][2] = { { { 0, 3 }, { 5, 5 } }, { { 1, 1 }, { 2, 4 } } };
+    strip_vert(s, s->first + at[end][side][0], x, y);
+    if (at[end][side][1] != at[end][side][0]) strip_vert(s, s->first + at[end][side][1], x, y);
+    s->inset[end][side] = strip_inset(s, end, x, y);
+}
+
+static int strip_has_room(const LineSeg *s, int end, int side, float inset) {
+    return inset <= s->len - s->inset[!end][side];
+}
+
+/* Join `p`'s end to `n`'s start; 0 when they overlap there instead. The caller has room for three more
+ * vertices. */
+static int strip_join(LineSeg *p, LineSeg *n) {
+    const float c = p->dx * n->dx + p->dy * n->dy, k = p->dx * n->dy - p->dy * n->dx;
+    if (c < -0.999f) return 0;                                 /* straight back */
+    const int inner = k > 0.0f ? 0 : 1, outer = !inner;
+    const float reach = 0.5f * fabsf(k) / (1.0f + c);          /* the inner point's distance from both ends */
+    if (!strip_has_room(p, 1, inner, reach) || !strip_has_room(n, 0, inner, reach)) return 0;
+    /* The mitre: where the two strips' edges on one side cross. */
+    const float m = (inner ? -0.5f : 0.5f) / (1.0f + c);
+    const float mx = -(p->dy + n->dy) * m, my = (p->dx + n->dx) * m;
+    const float ix = n->ax + mx, iy = n->ay + my;
+    float px, py, nx, ny;
+    strip_square_corner(p, 1, outer, &px, &py);
+    strip_square_corner(n, 0, outer, &nx, &ny);
+    strip_corner(p, 1, inner, ix, iy);
+    strip_corner(n, 0, inner, ix, iy);
+    if (c >= 0.0f) {
+        strip_corner(p, 1, outer, n->ax - mx, n->ay - my);
+        strip_corner(n, 0, outer, n->ax - mx, n->ay - my);
+        return 1;
+    }
+    const uint32_t w = s_nverts;
+    for (int i = 0; i < 3; i++) put_vert(0.0f, 0.0f, 0.0f, 1.0f, 0.0f, 0.0f, 1.0f, 0, 0, 0, 0);
+    strip_vert(n, w, ix, iy);
+    strip_vert(n, w + 1u, px, py);
+    strip_vert(n, w + 2u, nx, ny);
+    return 1;
+}
+
+#define POLY_MAX 9                         /* a quad cut four times, and room for one more */
+/* Keep the part of the convex polygon (x, y)[0, n) where axis `k` is above `edge` (sign 1) or below it
+ * (sign -1); returns its points. */
+static int poly_keep(float v[][2], int n, int k, float edge, float sign) {
+    float out[POLY_MAX][2];
+    int m = 0;
+    for (int i = 0; i < n && m < POLY_MAX - 1; i++) {
+        const float *a = v[i], *b = v[(i + 1) % n];
+        const float da = (a[k] - edge) * sign, db = (b[k] - edge) * sign;
+        if (da >= 0.0f) { out[m][0] = a[0]; out[m++][1] = a[1]; }
+        if ((da > 0.0f && db < 0.0f) || (da < 0.0f && db > 0.0f)) {
+            out[m][!k] = a[!k] + (b[!k] - a[!k]) * (da / (da - db));
+            out[m++][k] = edge;
+        }
+    }
+    memcpy(v, out, (size_t)m * sizeof out[0]);
+    return m;
+}
+
+/* Take the squares the strip meets at its `end` out of it. Their edges lie between device pixels, so
+ * the pieces need no shared points. The strip is cut along the edge that moves its corners least, and what it
+ * loses beside the squares is queued as triangles: the caller has room for STRIP_CUT_VERTS. */
+#define STRIP_CUT_VERTS 39u               /* two pieces of at most six corners and one of seven */
+#define STRIP_REACH 2.0f                   /* a joint moves no corner farther than this past its end */
+static void strip_cut_at_cells(LineSeg *s, int end, const float cell[4]) {
+    const float dir[2] = { s->dx, s->dy };
+    float best[2][2] = { { 0.0f, 0.0f }, { 0.0f, 0.0f } }, quad[4][2], least = 1e9f;
+    int axis = -1;
+    for (int k = 0; k < 2; k++) {
+        const float edge = cell[k + ((dir[k] > 0.0f) == (end == 0) ? 2 : 0)];   /* the side it leaves them by */
+        float c[2][2], most = 0.0f;
+        if (dir[k] == 0.0f) continue;
+        for (int side = 0; side < 2; side++) {
+            strip_square_corner(s, end, side, &c[side][0], &c[side][1]);
+            const float along = (edge - c[side][k]) / dir[k];
+            c[side][!k] += dir[!k] * along;
+            c[side][k] = edge;
+            const float inset = strip_inset(s, end, c[side][0], c[side][1]);
+            if (!strip_has_room(s, end, side, inset) || inset < -STRIP_REACH) { most = 1e9f; break; }
+            most = fmaxf(most, fabsf(inset));
+        }
+        if (most < least) { least = most; axis = k; memcpy(best, c, sizeof best); }
+    }
+    if (axis < 0) return;                  /* it lies on the squares: they overlap, as the segments do */
+    static const uint8_t at[4] = { 0, 1, 2, 5 };                       /* corners A0, B0, B1, A1 */
+    for (int i = 0; i < 4; i++) { quad[i][0] = s_vcpu[s->first + at[i]].x; quad[i][1] = s_vcpu[s->first + at[i]].y; }
+    for (int side = 0; side < 2; side++) strip_corner(s, end, side, best[side][0], best[side][1]);
+    /* Short of the cut and not on the squares: past either of their sides, or level with them on the
+     * side away from the strip. */
+    const int other = !axis;
+    const float before = (dir[axis] > 0.0f) == (end == 0) ? -1.0f : 1.0f;
+    const float away = cell[axis + (before < 0.0f ? 0 : 2)];
+    for (int piece = 0; piece < 3; piece++) {
+        float v[POLY_MAX][2];
+        memcpy(v, quad, sizeof quad);
+        int n = poly_keep(v, 4, axis, piece == 2 ? away : best[0][axis], before);
+        if (piece != 1) n = poly_keep(v, n, other, cell[other + 2], piece == 0 ? 1.0f : -1.0f);
+        if (piece != 0) n = poly_keep(v, n, other, cell[other], piece == 1 ? -1.0f : 1.0f);
+        for (int i = 1; i + 1 < n; i++) {
+            const uint32_t t = s_nverts;
+            for (int q = 0; q < 3; q++) put_vert(0.0f, 0.0f, 0.0f, 1.0f, 0.0f, 0.0f, 1.0f, 0, 0, 0, 0);
+            strip_vert(s, t, v[0][0], v[0][1]);
+            strip_vert(s, t + 1u, v[i][0], v[i][1]);
+            strip_vert(s, t + 2u, v[i + 1][0], v[i + 1][1]);
+        }
+    }
+}
+
+/* The guest pixels a strip can touch, joints included, for dst_batch_place: y * FB_W + x. */
+#define STRIP_PX_MAX (FB_W * 5u)
+static int strip_pixels(const LineSeg *s, uint32_t *at) {
+    const float dx = (s->bx - s->ax) / s->len, dy = (s->by - s->ay) / s->len;
+    const int ymajor = fabsf(dy) > fabsf(dx);
+    const float d = ymajor ? dy : dx, slope = (ymajor ? dx : dy) / d, half = 0.5f / fabsf(d);
+    const float a0 = ymajor ? s->ay : s->ax, a1 = ymajor ? s->by : s->bx, n0 = ymajor ? s->ax : s->ay;
+    const int major_n = (int)(ymajor ? FB_H : FB_W), minor_n = (int)(ymajor ? FB_W : FB_H);
+    int p0 = (int)floorf(fminf(a0, a1) - 0.5f - STRIP_REACH), p1 = (int)floorf(fmaxf(a0, a1) + 0.5f + STRIP_REACH), n = 0;
+    if (p0 < 0) p0 = 0;
+    if (p1 > major_n - 1) p1 = major_n - 1;
+    for (int p = p0; p <= p1; p++) {
+        const float e0 = n0 + slope * ((float)p - a0), e1 = e0 + slope;
+        int q0 = (int)floorf(fminf(e0, e1) - half), q1 = (int)floorf(fmaxf(e0, e1) + half);
+        if (q0 < 0) q0 = 0;
+        if (q1 > minor_n - 1) q1 = minor_n - 1;
+        for (int q = q0; q <= q1 && n < (int)STRIP_PX_MAX; q++)
+            at[n++] = ymajor ? (uint32_t)p * FB_W + (uint32_t)q : (uint32_t)q * FB_W + (uint32_t)p;
+    }
+    return n;
+}
+
+/* Does the state use the line for something other than its picture? Then it keeps the PSP's pixels: a
+ * line that masks colour (into the depth buffer or some channels only, or a blend that keeps the
+ * destination), one that marks or tests a stencil or passes a colour key, and one that copies texels
+ * out of VRAM. A clear-mode or antialiased line is ge.c's (line_forced). */
+static int line_state_exact(int textured) {
+    const GeState *g = s_ge;
+    if (g->clear || g->line_aa || (g->mask_rgb & 0x00FFFFFFu) || g->stencil_enable || color_test_active(g)) return 1;
+    if (g->blend_enable && (g->blend_mode & 0x7FFu) == 0xAAu && !(g->blend_fixa & 0x00FFFFFFu) &&
+        (g->blend_fixb & 0x00FFFFFFu) == 0x00FFFFFFu) return 1;
+    /* Mixed filters: the pick depends on the footprint, which ge.c takes along the line alone. */
+    return textured && (is_vram(g->tex_addr) || ((g->tex_filter ^ (g->tex_filter >> 8)) & 1u));
+}
+
+static void line_seg_ends(LineSeg *s, const GeVtx *A, const GeVtx *B) {
+    memset(s, 0, sizeof *s);
+    s->ax = line_grid(A->x); s->ay = line_grid(A->y); s->bx = line_grid(B->x); s->by = line_grid(B->y);
+    s->len = hypotf(s->bx - s->ax, s->by - s->ay);
+    s->A = *A; s->B = *B;
+}
+
+/* Make `s` a strip. */
+static void strip_shape(LineSeg *s, int persp, int textured) {
+    s->kind = LINE_CHAIN_STRIP;
+    s->dx = (s->bx - s->ax) / s->len; s->dy = (s->by - s->ay) / s->len;
+    if (!s_ge->shade_gouraud) { s->A.r = s->B.r; s->A.g = s->B.g; s->A.b = s->B.b; s->A.a = s->B.a; }
+    GeVtx *ends[2] = { &s->A, &s->B };
+    for (int e = 0; e < 2; e++) {
+        GeVtx *v = ends[e];
+        v->r = v->r < 0 ? 0 : v->r > 255 ? 255 : v->r; v->g = v->g < 0 ? 0 : v->g > 255 ? 255 : v->g;
+        v->b = v->b < 0 ? 0 : v->b > 255 ? 255 : v->b; v->a = v->a < 0 ? 0 : v->a > 255 ? 255 : v->a;
+        v->z = (float)(uint16_t)v->z;      /* the depth ge.c stores at the end */
+        v->fog = persp && s_ge->fog_enable ? line_clamp01(v->fog) : 1.0f;
+        if (!textured) v->u = v->v = 0.0f;
+        if (!textured || !persp) v->rw = 1.0f;
+    }
+}
+
+/* Queue its two triangles, square across both ends. */
+static void strip_put(LineSeg *s) {
+    s->first = s_nverts;
+    for (int i = 0; i < 6; i++) put_vert(0.0f, 0.0f, 0.0f, 1.0f, 0.0f, 0.0f, 1.0f, 0, 0, 0, 0);
+    for (int end = 0; end < 2; end++)
+        for (int side = 0; side < 2; side++) {
+            float x, y;
+            strip_square_corner(s, end, side, &x, &y);
+            strip_corner(s, end, side, x, y);
+        }
+}
+
+/* A strip's ends lie within 4096 pixels of the origin, past which a float's step nears a device pixel,
+ * and their depths in 16 bits, to which ge.c clamps each pixel's. */
+static int strip_fits(const LineSeg *s, int perspective) {
+    const float far = 4096.0f;
+    return fabsf(s->ax) <= far && fabsf(s->ay) <= far && fabsf(s->bx) <= far && fabsf(s->by) <= far &&
+           fminf(s->A.z, s->B.z) >= 0.0f && fmaxf(s->A.z, s->B.z) <= 65535.0f &&
+           (!perspective || s->A.rw * s->B.rw > 0.0f);
+}
+
+/* A horizontal or vertical line of a pixel or more: it keeps its squares. A shorter one is a step of a
+ * curve where one goes on. */
+static int line_seg_straight(const LineSeg *s) { return (s->ax == s->bx || s->ay == s->by) && s->len >= 1.0f; }
+
+/* The chain's first segment, when it is its only one and drew one pixel or none. Alone it is a plotted
+ * pixel, or nothing, as on the PSP; a segment that goes on from it shows that it begins a curve, and it is
+ * drawn as a strip then. */
+static LineSeg *line_seg_late(LineSeg *tail) {
+    if (!tail || s_line_chain.last || tail->len == 0.0f || line_seg_straight(tail)) return NULL;
+    const float *c = tail->cell;
+    return tail->kind == LINE_CHAIN_EMPTY ||
+           (tail->kind == LINE_CHAIN_CELLS && c[2] - c[0] == 1.0f && c[3] - c[1] == 1.0f) ? tail : NULL;
+}
+
+/* Draw the line as a strip, or return 0: it keeps its squares. `steps` is how many it has. */
+static int line_strip(Batch *b, const GeVtx *A, const GeVtx *B, int persp, int textured, int steps) {
+    if (!s_smooth_lines || s_scale < 2 || line_state_exact(textured)) return 0;
+    LineSeg s;
+    line_seg_ends(&s, A, B);
+    if (s.len == 0.0f || !strip_fits(&s, textured && persp)) return 0;
+    const uint64_t vertex_started = cpu_profile_now();
+    ensure_room(12u + 2u * STRIP_CUT_VERTS);   /* two strips and what their joints add */
+    LineSeg *tail = line_chain_tail(b, s.ax, s.ay);
+    LineSeg *late = line_seg_late(tail);
+    if (late && !strip_fits(late, textured && persp)) late = NULL;
+    if (line_seg_straight(&s) && (!tail || (tail->kind != LINE_CHAIN_STRIP && !late))) return 0;
+    if (!tail && steps < 2) return 0;
+    if (tail && !late && tail->kind == LINE_CHAIN_CELLS && s.len < 1.5f && s.bx >= tail->cell[0] && s.bx <= tail->cell[2] &&
+        s.by >= tail->cell[1] && s.by <= tail->cell[3]) {
+        tail->bx = s.bx; tail->by = s.by;  /* it ends inside the squares before it, which show it */
+        s_cnt_line++;
+        return 1;
+    }
+    LineSeg *head = line_chain_head(tail, s.bx, s.by);
+    strip_shape(&s, persp, textured);
+    memcpy(s_uv_box, k_uv_box_free, sizeof s_uv_box);
+    const uint32_t first = s_nverts;
+    if (late) {                            /* its one square gives way to its strip */
+        for (uint32_t i = 0; late->kind == LINE_CHAIN_CELLS && i < 6u; i++) s_vcpu[late->first + i] = s_vcpu[late->first];
+        strip_shape(late, persp, textured);
+        strip_put(late);
+    }
+    strip_put(&s);
+    const int joined = tail && tail->kind == LINE_CHAIN_STRIP && strip_join(tail, &s);
+    if (tail && tail->kind == LINE_CHAIN_CELLS) strip_cut_at_cells(&s, 0, tail->cell);
+    if (head && head->kind == LINE_CHAIN_STRIP) (void)strip_join(&s, head);
+    else if (head && head->kind == LINE_CHAIN_CELLS) strip_cut_at_cells(&s, 1, head->cell);
+    const uint32_t verts = s_nverts - first;
+    if (++s_strip_id == 0u) s_strip_id = 1u;
+    s.id = s_strip_id;
+    if (batch_reads_dst(b)) {
+        static uint32_t s_strip_at[2u * STRIP_PX_MAX];
+        int n = strip_pixels(&s, s_strip_at);
+        if (late) n += strip_pixels(late, s_strip_at + n);
+        s_strip_placed = s.id;
+        s_strip_joined = joined && !late ? tail->id : 0u;
+        dst_batch_place(b, s_strip_at, n);
+        s_strip_placed = s_strip_joined = 0u;
+    } else {
+        b->point = 0;
+    }
+    append(b, first, verts);
+    point_batch_note(b);
+    line_chain_note(b, &s, tail, head != NULL);
+    cpu_profile_vertex_done(vertex_started, verts);
+    movie_note_write(s_cur, 0, 1, floorf(fminf(s.ax, s.bx)) - 3.0f, floorf(fminf(s.ay, s.by)) - 3.0f,
+                     floorf(fmaxf(s.ax, s.bx)) + 4.0f, floorf(fmaxf(s.ay, s.by)) + 4.0f);
+    s_cnt_line++;
+    s_cnt_line_strips++;
+    return 1;
+}
+
+/* A line that keeps its squares, px[0, n), and is not queued yet: a strip that leads to it, or that it
+ * leads back to, leaves out what they cover. Returns whether it closes the chain, and in `tail` whether
+ * it continues it. */
+static int line_cells_join(LineSeg *s, Batch *b, const GeVtx *A, const GeVtx *B, const LinePx *px, int n, LineSeg **tail) {
+    s->kind = LINE_CHAIN_NONE;
+    *tail = NULL;
+    if (!s_smooth_lines || s_scale < 2) return 0;
+    line_seg_ends(s, A, B);
+    s->kind = LINE_CHAIN_EMPTY;
+    ensure_room(2u * STRIP_CUT_VERTS);
+    *tail = line_chain_tail(b, s->ax, s->ay);
+    LineSeg *head = line_chain_head(*tail, s->bx, s->by);
+    if (n) {
+        const uint32_t first = s_nverts;
+        const LinePx *q = &px[n - 1];
+        s->cell[0] = (float)(px->x < q->x ? px->x : q->x); s->cell[2] = (float)(px->x > q->x ? px->x : q->x) + 1.0f;
+        s->cell[1] = (float)(px->y < q->y ? px->y : q->y); s->cell[3] = (float)(px->y > q->y ? px->y : q->y) + 1.0f;
+        s->kind = LINE_CHAIN_CELLS;
+        if (px->x != q->x && px->y != q->y) { s->kind = LINE_CHAIN_NONE; return 0; }   /* a stair has no one edge */
+        if (*tail && (*tail)->kind == LINE_CHAIN_STRIP) strip_cut_at_cells(*tail, 1, s->cell);
+        if (head && head->kind == LINE_CHAIN_STRIP) strip_cut_at_cells(head, 0, s->cell);
+        if (s_nverts != first) append(b, first, s_nverts - first);
+    }
+    return head != NULL;
+}
+
 /* ge.c draw_line_vtx's texel coordinate at clamped parameter `t`, and its footprint verdict
  * (tex_footprint_rho2 above 1: minified). */
 static int line_texel(const GeVtx *A, const GeVtx *B, int persp, float t, float len, float *pu, float *pv) {
@@ -10411,6 +10796,7 @@ static int hook_line(const GeVtx *A, const GeVtx *B, int persp) {
     /* ge.c draw_line_vtx, expression for expression. */
     LineDda d;
     line_dda(A, B, &d);
+    if (line_strip(&b, A, B, persp, textured, d.steps)) return cpu_profile_hook_leave(1);
     int steps = d.steps;
 #if SR_GPU_LINE_MUTANT == 1
     if (textured) steps++;
@@ -10471,6 +10857,8 @@ static int hook_line(const GeVtx *A, const GeVtx *B, int persp) {
 #if SR_GPU_LINE_MUTANT != 7
     if (!s_ge->clear) dst_batch_place(&b, s_at, nat);
 #endif
+    LineSeg seg, *chain;
+    const int chain_closed = line_cells_join(&seg, &b, A, B, s_px, n, &chain);
     /* A run of pixels on one row or column, adjacent along the major axis, with equal values shares
      * one quad. A dropped pixel ends a run: the pixels after it are not adjacent to it. */
     unsigned verts = 0;
@@ -10487,6 +10875,8 @@ static int hook_line(const GeVtx *A, const GeVtx *B, int persp) {
         i += len;
     }
     if (!s_ge->clear) point_batch_note(&b);
+    seg.first = s_nverts - 6u;
+    if (seg.kind != LINE_CHAIN_NONE) line_chain_note(&b, &seg, chain, chain_closed);
     cpu_profile_vertex_done(vertex_started, verts);
     movie_note_write(s_cur, 0, 1, floorf(fminf(A->x, B->x)), floorf(fminf(A->y, B->y)),   /* #2111 */
                      floorf(fmaxf(A->x, B->x)) + 1.0f, floorf(fmaxf(A->y, B->y)) + 1.0f);
@@ -10523,11 +10913,13 @@ static float point_texel_axis(float u, int linear) {
  * never draws one pixel twice, and one that lands on a pixel an earlier line of the batch drew
  * opens the next batch. */
 static uint32_t s_point_stamp[FB_W * FB_H], s_point_stamp_now = 1u;
+/* The strip that drew a stamped pixel (line_strip's id), 0 for any other primitive or for two strips. */
+static uint32_t s_point_strip[FB_W * FB_H];
 static struct { uint32_t flushgen, nbatch, first, count; } s_point_open;
 static uint8_t s_point_gen = 1u;
 
 /* The same rule for a primitive drawing the guest pixels px[0, n) (y * FB_W + x, each inside the
- * frame, no two equal): a line's pixels (hook_line), or a point's one. Returns 1 when one of them
+ * frame): a line's pixels (hook_line, line_strip), or a point's one. Returns 1 when one of them
  * is a pixel the open batch drew, so the primitive opened the next batch. */
 static int dst_batch_place(Batch *b, const uint32_t *px, int n) {
     if (!batch_reads_dst(b)) { b->point = 0; return 0; }
@@ -10536,7 +10928,8 @@ static int dst_batch_place(Batch *b, const uint32_t *px, int n) {
                      s_point_open.nbatch == s_nbatch && s_point_open.first == last->first &&
                      s_point_open.count == last->count;
     int hit = 0;
-    for (int i = 0; open && !hit && i < n; i++) hit = s_point_stamp[px[i]] == s_point_stamp_now;
+    for (int i = 0; open && !hit && i < n; i++)
+        hit = s_point_stamp[px[i]] == s_point_stamp_now && !(s_strip_joined && s_point_strip[px[i]] == s_strip_joined);
     if (!open || hit) {
         /* The new value never equals the last batch's, which batch_extends would join. */
         do s_point_gen = (uint8_t)(s_point_gen == 255u ? 1u : s_point_gen + 1u);
@@ -10547,7 +10940,10 @@ static int dst_batch_place(Batch *b, const uint32_t *px, int n) {
         }
     }
     b->point = s_point_gen;
-    for (int i = 0; i < n; i++) s_point_stamp[px[i]] = s_point_stamp_now;
+    for (int i = 0; i < n; i++) {
+        s_point_strip[px[i]] = s_point_stamp[px[i]] == s_point_stamp_now ? 0u : s_strip_placed;
+        s_point_stamp[px[i]] = s_point_stamp_now;
+    }
     return hit;
 }
 
@@ -11794,6 +12190,9 @@ static int gegpu_init_parts(void) {
         if (refused[0] && want_smart2d) ace_feature_unavailable(ACE_FEATURE_SMART2D, refused);
         s_xs_reported = 0;   /* confirmed, and its exit report set, once the renderer is up (below) */
     }
+    /* Smooth lines (line_strip): Ace runs only, and nothing to smooth at the PSP's own resolution. */
+    s_smooth_lines = g_ace_on && ace_effective()->lines;
+    if (s_smooth_lines && s_scale < 2) ace_feature_unavailable(ACE_FEATURE_LINES, "the render scale is 1x");
     tex_repl_init(g_ace_on);
     tex_soft_init();
     {
@@ -12028,6 +12427,7 @@ static int gegpu_init_parts(void) {
     if (s_xs_factor) ace_confirm(ACE_FEATURE_TEXSCALE);
     if (s_xs_smart2d) ace_confirm(ACE_FEATURE_SMART2D);
     if (s_xs_factor || s_xs_smart2d) ace_set_exit_report(ACE_FEATURE_TEXSCALE, tex_xs_report);
+    if (s_smooth_lines && s_scale > 1) ace_confirm(ACE_FEATURE_LINES);
     if (s_glyphs) ace_confirm(ACE_FEATURE_GLYPHS);   /* the renderer that rebuilds is up */
     if (s_ace_af) ace_confirm(ACE_FEATURE_AF);       /* ... the one that filters */
     if (s_depth32) ace_confirm(ACE_FEATURE_DEPTH);   /* ... and the one that tests at 32 bits */
@@ -12137,6 +12537,7 @@ static void gegpu_release(void) {
         glyph_report();
         s_glyphs_asked = s_glyphs = 0;
     }
+    s_smooth_lines = 0;
     tex_dump_shutdown();   /* its exit line; nothing else depends on it */
     tex_repl_shutdown();   /* the exit line, the pack closed; the scaled-copy machinery it used goes next */
     tex_soft_shutdown();

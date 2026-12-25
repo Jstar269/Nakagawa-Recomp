@@ -1037,7 +1037,9 @@ sprite must show the PSP's texel in every device pixel and every other sprite mu
 each device pixel's own position, and so does its uv-edge-clamp case (also at scale 3), where the
 device pixels outside a screen-aligned strip's or sprite's first and last pixel centres must show
 that edge pixel's 1x sample, with linear and nearest filtering and with repeat and clamp wrapping,
-while a sheared strip stays unclamped.
+while a sheared strip stays unclamped. Its smooth-lines case runs alone with the Ace part `lines=smooth`
+at scales 1, 2 and 4: a fan of lines in all directions must cover exactly the device pixels of their rectangles,
+and no device pixel of a chain may be drawn twice; at scale 1, and at 4 without the key, the lines stay squares.
 The dst-read cells (#2109: order, mask, alpha, mixed, depth, ctest, zrange, sfail, feedback, ztest and pins) run alone at render scales 1 and 4,
 once forced to the snapshot destination-read path and once to the interlock path (`--dst-read`). On the
 interlock path, overlapping shader-blend primitives must equal the software GE in colour with no snapshot copy,

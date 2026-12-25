@@ -61,6 +61,8 @@ static const EnhancedPartFixture k_enhanced_parts[] = {
      "Far surfaces flicker less, but decals can speckle. Uses more GPU memory. Save pictures show "
      "it too."},
     {"Picture shape", "Adaptive", "Sets how wide the extra view gets. Adaptive follows your window."},
+    {"Smooth lines", "Off",
+     "Ace only. Above 1x, slanted lines are drawn without steps. Save pictures show it too."},
 };
 typedef char player_enhanced_fixture_matches_parts[
     sizeof(k_enhanced_parts) / sizeof(k_enhanced_parts[0]) == PLAYER_PART_COUNT ? 1 : -1];

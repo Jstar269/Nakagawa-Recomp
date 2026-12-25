@@ -28,7 +28,8 @@
  * tier=ace, and any other value refuses the line.
  * texscale (off, or the xBRZ factor 2 to 6) and smart2d (on or off) may be left out as well (10.10,
  * 11.3.3): a missing one, or texscale=off or smart2d=off, is off; neither needs tier=ace, and any
- * other value (texscale=1, texscale=7, smart2d=yes) refuses the line.
+ * other value (texscale=1, texscale=7, smart2d=yes) refuses the line. lines (smooth or off, 10.25,
+ * 11.3.14) may be left out too: a missing lines or lines=off is off, and lines=smooth needs tier=ace.
  *
  * Off is authentic: every Ace branch in the runtime sits behind g_ace_on, which stays 0, so the
  * Vulkan device, every sampler, the guest shaders, the presents and the observation counters
@@ -40,7 +41,7 @@
  * lie within one 16-bit depth step; with peak=limit, only the host's sound: the guest's SAS bytes
  * stay the PSP's; with glyphs=on at a render scale of 2 to 4, the pixels of small text sprites in
  * the frames the guest keeps; with texscale=2..6 or smart2d=on, the pixels of textured draws in
- * those frames), and
+ * those frames; with lines=smooth at a render scale above 1x, the pixels of sloped lines in them), and
  * the run says so ("ACE_MODE: on (...)" at start, an exit line, and the flight recorder's
  * runtime.enhancements block).
  *
@@ -86,6 +87,7 @@
 #define ACE_HAS_TEXSCALE 1      /* texscale=2..6: xBRZ copies of the textures a game draws (10.10, 11.3.3) */
 #define ACE_TEXSCALE_MAX 6      /* texscale's largest factor (tex_scale.h NK_TEX_SCALE_MAX) */
 #define ACE_HAS_SMART2D 1       /* smart2d=on: nearest sampling for 1:1 2D draws above 1x (10.10, 11.3.3) */
+#define ACE_HAS_LINES 1         /* lines=smooth: a sloped line is one strip above 1x (10.25, 11.3.14) */
 
 typedef enum { ACE_WIDE_OFF = 0, ACE_WIDE_FILL = 1 } AceWide;
 /* Widescreen Fill picture shape (#4966, contract 10.8): 0 adaptive (follow the window),
@@ -143,6 +145,8 @@ typedef struct {
     int smart2d;     /* smart2d=on: a textured draw that maps one texel to one pixel samples nearest at a
                         render scale above 1x (guest-visible, 10.10 and 11.3.3) */
     int wide_shape;  /* AceWideShape (#4966): 0 adaptive (follow the window), else 16:9, 21:9 or 32:9 */
+    int lines;       /* lines=smooth: a sloped line is one strip, one PSP pixel wide, at a render scale
+                        above 1x (guest-visible, 10.25 and 11.3.14) */
 } AceConfig;
 
 typedef enum {
@@ -168,6 +172,7 @@ typedef enum {
     ACE_FEATURE_SHADOW,
     ACE_FEATURE_TEXSCALE,
     ACE_FEATURE_SMART2D,
+    ACE_FEATURE_LINES,
     ACE_FEATURE_COUNT
 } AceFeature;
 
@@ -186,7 +191,7 @@ size_t ace_longest_line(char *out, size_t cap);
 /* Writes a line with every part on, from the parser's table alone, and returns its length (0
    when it does not fit or this build takes no such line): the longest line made one this build
    parses (smooth=match only where the build has it, tier=ace for the Ace-only keys), then each
-   key at the first of on, fill, x2, sinc, 16, 4 and ace the parser takes in its place. A run of
+   key at the first of on, fill, x2, sinc, 16, 4, ace and smooth the parser takes in its place. A run of
    it has the longest ace_feature_words there is, so the tests that size what a run shows turn a
    new part on with no edit. */
 size_t ace_every_part_line(char *out, size_t cap);

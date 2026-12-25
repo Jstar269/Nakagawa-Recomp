@@ -420,6 +420,9 @@ typedef enum {
                                   (follow the window), 1 = 16:9, 2 = 21:9, 3 = 32:9. Shown only when
                                   Widescreen is on; the line carries wideshape=<shape> after smart2d,
                                   before cull, only when Widescreen is on and a fixed shape is chosen */
+    PLAYER_PART_LINES,         /* smooth lines (sections 10.25 and 11.3.14): 0 off, 1 smooth. Guest-visible;
+                                  Ace only; off in a fresh file and in every preset. Appended; the Ace line
+                                  writes lines after wideshape, before cull */
     PLAYER_PART_COUNT
 } PlayerEnhancedPart;
 
@@ -2826,6 +2829,8 @@ void player_play_apply_logic_60(PlayerPlayResolved *play, bool logic_60);
  * missing shadow is off.
  * ";texscale=<factor>" (2 to 6) and ";smart2d=on" follow shadow, before cull, with the Texture
  * scaling or the Smart 2D filter part on, in either tier; a missing one is off.
+ * ";lines=smooth" follows them, before cull, only for Ace with the Smooth lines part on; a missing
+ * lines is off.
  * ";cull=on" follows, last, only for Ace with the Wider culling part on; a missing cull is off.
  * Returns false when it does not fit. */
 bool player_play_launch_line(const PlayerPlayResolved *play, char *out, size_t cap);
