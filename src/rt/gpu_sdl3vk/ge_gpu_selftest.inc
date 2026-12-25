@@ -11218,6 +11218,15 @@ static int coherence_run_depth_readback_causes(void) {
     return ok;
 }
 
+/* live-scale-owed (coherence_run_live_scale_owed) changes the render scale between the steps of the
+ * scripts below: 0 off, else one more than the changes made since. */
+static unsigned s_owed_rescales = 0;
+static int owed_rescale(int gpu) {
+    static const int k_scale[4] = { 4, 1, 3, 2 };
+    char err[160];
+    return !gpu || !s_owed_rescales || gegpu_set_render_scale(k_scale[s_owed_rescales++ % 4u], err, sizeof err);
+}
+
 /* ---- depth buffers the CPU touches while the GPU draws into them (#3322) ------------------
  *
  * An access reads back only the rows it can touch, and a store uploads only those, so every other row
@@ -11342,6 +11351,7 @@ static int sda_run(const SdaStep *steps, int n, int gpu, uint64_t *loads, uint8_
         ge_set_gpu_hooks(gpu ? &k_hooks : NULL);
         if (gpu && s_nbatch && !s->queued && !submit_pending()) return 0;
         if (gpu && s->how == SDA_BLIT && s_cnt_xferblit != blits + 1ul) return 0;
+        if (!owed_rescale(gpu && !s->queued)) return 0;   /* before the access, and again after it; a change submits */
         if (gpu && s->access == SDA_FLUSH && !gegpu_capture_materialize()) return 0;
         if (s->access == SDA_STORE) {
             if (s->bytes == 2u) sr_w16_pc_slow(s->at, (uint16_t)s->value, 0u);
@@ -11349,6 +11359,7 @@ static int sda_run(const SdaStep *steps, int n, int gpu, uint64_t *loads, uint8_
         }
         for (uint32_t o = 0; (s->access == SDA_LOAD && !o) || (s->access == SDA_SCAN && o < s->bytes); o += 1024u)
             *loads = (*loads ^ sr_r32_slow(s->at + o)) * 1099511628211ull;
+        if (!owed_rescale(gpu && !s->queued)) return 0;
     }
     const int ok = sr_guest_copy_in(out, SDA_Z, SDA_ZSPAN) && sr_guest_copy_in(out + SDA_ZSPAN, SDA_C, SDA_CSPAN);
     ge_set_gpu_hooks(&k_hooks);
@@ -23937,7 +23948,8 @@ static int ovo_run(const OvoCell *cell, int gpu, OvoRun *r) {
     sr_ge_vram_write_commit(0x04000000u, GEGPU_VRAM_BYTES);
     r->shows = 0;
     int ok = 1, step = 0;
-    for (; ok && step < OVO_STEPS && cell->steps[step].op; step++) ok = ovo_step(&cell->steps[step], gpu, r);
+    for (; ok && step < OVO_STEPS && cell->steps[step].op; step++)
+        ok = ovo_step(&cell->steps[step], gpu, r) && owed_rescale(gpu);
     if (ok) {
         sr_ge_vram_read_prepare(0x04000000u, GEGPU_VRAM_BYTES);
         memcpy(r->vram, SR_HOST(0x04000000u), GEGPU_VRAM_BYTES);
@@ -24202,6 +24214,26 @@ static int coherence_run_overlap_order(void) {
     *s_ge = saved;
     coherence_reset_targets();
     coherence_reset_depths();
+    return ok;
+}
+
+/* live-scale-owed (#3391, #3322): what guest VRAM is owed when the render scale changes. The scripts of
+ * depth-partial-users, depth-partial-order and overlap-order run again with a change between every two
+ * steps, so each part of a depth buffer or picture that only an image holds (rows and columns not read
+ * back, pictures and depth drawn over each other, stores and write-backs that wait) goes through new
+ * images before it is needed. Every load, shown picture and byte must still be ge.c's. */
+static int coherence_run_live_scale_owed(void) {
+    const int was = s_scale;
+    char err[160] = "";
+    s_owed_rescales = 1;
+    int ok = coherence_run_depth_partial_users();
+    ok = coherence_run_depth_partial_order() && ok;
+    ok = coherence_run_overlap_order() && ok;
+    const unsigned changes = s_owed_rescales - 1u;
+    s_owed_rescales = 0;
+    ok = gegpu_set_render_scale(was, err, sizeof err) && changes > 400u && ok;
+    if (ok) printf("gpu coherence selftest: PASS %-22s %u changes of scale between the steps\n", "live-scale-owed", changes);
+    else fprintf(stderr, "gpu coherence selftest [live-scale-owed]: FAIL after %u changes of scale (%s)\n", changes, err);
     return ok;
 }
 
@@ -24730,6 +24762,7 @@ static int coherence_selftest_cases(void) {
         if (strcmp(only, "fallback-notice") == 0) return coherence_run_fallback_notice();
         if (strcmp(only, "host-depth") == 0) return coherence_run_host_depth();
         if (strcmp(only, "live-scale") == 0) return coherence_run_live_scale();
+        if (strcmp(only, "live-scale-owed") == 0) return coherence_run_live_scale_owed();
         if (strcmp(only, "live-scale-ref") == 0) return coherence_run_live_scale_ref();
         if (strcmp(only, "wide-raster") == 0) return coherence_run_wide_raster();
         if (strncmp(only, "ngef-", 5) == 0) return coherence_run_ngef_ram(only);

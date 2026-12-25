@@ -3062,10 +3062,12 @@ run has no row, and the renderer refuses the change (`gegpu_set_render_scale` in
   the pixels drawn before it, a blend after a change must not read a snapshot taken before it, Fill's picture must
   keep its wings, and a change made to fail at each of its steps must be refused with the old images in place. It runs
   on both destination-read paths, with supersampling, with the full-colour twin and `depth=32`, and twice under the
-  Vulkan validation layer. `gpu-glyph-selftest` checks the glyphs after each change, `nk-ui-overlay-screens-selftest`
-  the row, `gui-present-selftest` the event a change that took writes and a refused one does not, with the
-  sentence for each refusal, and the player's `test_play_mode_render_scale` what is kept. No title has been run with
-  it, and only lavapipe has run it.
+  Vulkan validation layer. `live-scale-owed` changes the scale between the steps of the depth and overlap scripts
+  (`depth-partial-users`, `depth-partial-order`, `overlap-order`): the depth rows and columns, pictures and stores that
+  only an image holds at that moment must still reach the game as `ge.c` leaves them. `gpu-glyph-selftest` checks the
+  glyphs after each change, `nk-ui-overlay-screens-selftest` the row, `gui-present-selftest` the event a change that
+  took writes and a refused one does not, with the sentence for each refusal, and the player's
+  `test_play_mode_render_scale` what is kept. No title has been run with it, and only lavapipe has run it.
 
 ## 11. Guest-Visible Items
 
