@@ -860,8 +860,9 @@ def frame_service_creation_problems(source):
 
 class HostThreadCreatorAuditTests(unittest.TestCase):
     """Only the documented OSK worker, diagnostic-stream drain, Android output pump,
-    RetroAchievements frame service, texture-scaling workers and preemption timer may create a
-    native host thread (docs/ARCHITECTURE.md, "Runtime host-thread audit")."""
+    RetroAchievements frame service, texture-scaling workers, pipeline prewarm worker and
+    preemption timer may create a native host thread (docs/ARCHITECTURE.md, "Runtime host-thread
+    audit")."""
 
     def test_native_thread_creators_are_allowlisted(self):
         pattern = HOST_THREAD_CREATOR_PATTERN
@@ -881,6 +882,7 @@ class HostThreadCreatorAuditTests(unittest.TestCase):
                        "src/core/nk_platform_posix.c",
                        "src/core/nk_platform_win32.c",  # the RetroAchievements frame service
                        "src/rt/debug.c",
+                       "src/rt/gpu_sdl3vk/ge_gpu.c",  # pipelines made ahead, nk-prewarm (#2578)
                        "src/rt/gpu_sdl3vk/tex_scale.c",
                        "src/rt/hle_data.c",  # archive discovery's opens (#4813)
                        "src/rt/osk_text_entry.c",
@@ -892,6 +894,14 @@ class HostThreadCreatorAuditTests(unittest.TestCase):
         # else in that file.
         source = (ROOT / FRAME_SERVICE_SOURCE).read_text(encoding="utf-8")
         self.assertEqual(frame_service_creation_problems(source), [])
+
+    def test_validation_errors_of_every_thread_are_counted(self):
+        """The validation layer calls back on the thread that called Vulkan. The prewarm worker
+        makes pipelines beside the runtime thread, so a plain counter could lose an error."""
+        source = strip_comments((ROOT / "src/rt/gpu_sdl3vk/sdl3vk.c").read_text(encoding="utf-8"))
+        self.assertRegex(source, r"static\s+atomic_int\s+s_validation_errors;")
+        self.assertIn("atomic_fetch_add(&s_validation_errors, 1)", source)
+        self.assertNotRegex(source, r"s_validation_errors\s*(\+\+|\+=)")
 
     def test_frame_service_allowance_admits_only_its_own_site(self):
         source = (ROOT / FRAME_SERVICE_SOURCE).read_text(encoding="utf-8")
