@@ -3411,6 +3411,20 @@ void player_ui_test_slow_start(const PlayerUiTestLaunch *launch) {
     if (launch->slow_start_ms > 0u) SDL_Delay(launch->slow_start_ms);
 }
 
+bool player_ui_test_disc_fails_slowly(void) {
+    static unsigned long failed;
+    const char *count = getenv("NK_UI_TEST_ACH_SLOW_DISCS");
+    if (!count || failed >= strtoul(count, NULL, 10)) return false;
+    failed++;
+    SDL_Delay(1100u);
+    return true;
+}
+
+void player_ui_test_report_unsupported_look(uint32_t wait_ms) {
+    printf("[PLAYER_UI_TEST] unsupported_look wait_ms=%u\n", (unsigned)wait_ms);
+    fflush(stdout);
+}
+
 void player_ui_test_report_held_action_dropped(const PlayerApp *app, const char *disc_id) {
     const size_t lines = player_dev_log_count(app);
     printf("[PLAYER_UI_TEST] held_action_dropped disc=%s log=%s\n",

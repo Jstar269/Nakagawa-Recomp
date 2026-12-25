@@ -7229,6 +7229,70 @@ class NativePlayerUiTests(unittest.TestCase):
                     self.assertEqual(dropped, [], run["stderr"])
                     self.assertEqual(run["unlock_queue"], saved)
 
+    # The sign-in form filled in and sent, from the Achievements switch's card.
+    ACHIEVEMENTS_SIGN_IN = (
+        "KEY_LEFT", "WAIT_MS=100", "KEY_RETURN", "WAIT_VIEW=achievements_sign_in,5000",
+        "WAIT_LAID_OUT=5000", "KEY_RETURN", "WAIT_MS=100", "TEXT=player_one", "KEY_RETURN",
+        "WAIT_MS=100", "KEY_DOWN", "WAIT_MS=100", "KEY_RETURN", "WAIT_MS=100",
+        "TEXT=hunter2", "KEY_RETURN", "WAIT_MS=200", "KEY_RETURN",
+        "WAIT_VIEW=online_settings,10000", "WAIT_MS=300")
+
+    def test_next_ui_sign_in_during_a_game_promises_tracking_only_where_it_comes(self) -> None:
+        """#6031: the sign-in names a restart only for a running game that would track achievements
+        after it. Failing before: it did so for every running game, also for one where achievements
+        don't work yet, with cheats on, and for a game that is not in the library."""
+        restart, plain = "Signed in. Restart this game to start tracking.", "Signed in."
+        for running, cheats, expected in (("TEST00005", False, restart), ("UCUS98701", False, plain),
+                                          ("TEST00005", True, plain), ("TEST00099", False, plain)):
+            with self.subTest(running=running, cheats=cheats), \
+                    tempfile.TemporaryDirectory(prefix=".achievements-", dir=ROOT) as tmp:
+                (Path(tmp) / "login2.json").write_bytes(self.ACH_LOGIN_OK)
+                run = self.next_ui_run(
+                    "settings", (*self.achievements_switch_steps(), *self.ACHIEVEMENTS_SIGN_IN,
+                                 "WAIT_MS=1000", "GAME_EXIT=0", "WAIT_MS=300"),
+                    library_titles=1, settings={"cheats": cheats},
+                    library_first_disc_id="UCUS98701" if running == "UCUS98701" else "TEST00005",
+                    env_extra={"NK_UI_TEST_ACH_DIR": tmp, "NK_UI_TEST_GAME_RUNNING": running})
+                self.assertIn("game_exit code=0 result=PASS", str(run["stdout"]))
+                statuses = self.achievements_statuses(run)
+                self.assertEqual(statuses[:3], ["Sign in to connect.", "Signing in.", expected])
+                self.assertEqual(restart in statuses, expected == restart, statuses)
+
+    def test_next_ui_a_new_sign_in_looks_for_unsupported_unlocks_at_once(self) -> None:
+        """#6031: a disc image that took more than a second to fail puts off the next look for
+        saved unlocks of a game that achievements don't work in (#5811). A new sign-in does not
+        wait for it, since it sends at once: with the drive back the unlock is dropped, and with
+        the drive still away the wait starts small again.
+
+        Failing before: nothing. Without the first of the two resets at the sign-in's end the
+        second sign-in looks at nothing; without the other its wait is twice as long."""
+        sfo, eboot = b"synthetic PARAM.SFO", b"synthetic EBOOT.BIN"
+        owner = hashlib.md5(b"Nakagawa Recomp unlock queue owner\nplayer_one").hexdigest()
+        saved = (b"NKRAQ001" + struct.pack("<II", 2, 1) + owner.encode() +
+                 hashlib.md5(sfo + eboot).hexdigest().encode() + struct.pack("<IQ", 7001, 1_700_000_000))
+        switch = ("WAIT_LAID_OUT=5000", f"MOUSE_ON={0x455C}", "WAIT_MS=60", "MOUSE_DOWN",
+                  "WAIT_MS=60", "MOUSE_UP", "WAIT_MS=300", "WAIT_LAID_OUT=5000")
+        for slow, waits in ((1, ["30000", "0"]), (2, ["30000", "30000"])):
+            with self.subTest(slow=slow), \
+                    tempfile.TemporaryDirectory(prefix=".achievements-", dir=ROOT) as tmp:
+                folder = Path(tmp)
+                (folder / "login2.json").write_bytes(self.ACH_LOGIN_OK)
+                disc = folder / "tennis.iso"
+                synthetic_art_iso(disc, include_picture=False, source_executable=eboot, param_sfo=sfo)
+                run = self.next_ui_run(
+                    "settings", (*self.achievements_switch_steps(), *self.ACHIEVEMENTS_SIGN_IN,
+                                 "WAIT_MS=1500", *switch,   # off
+                                 *switch, "KEY_LEFT", "WAIT_MS=100", "KEY_RETURN",   # on again
+                                 "WAIT_VIEW=online_settings,10000", "WAIT_MS=2500"),
+                    library_titles=1, library_first_disc_id="UCUS98701",
+                    library_first_fields={"iso_path": str(disc)}, saved_unlocks=saved,
+                    env_extra={"NK_UI_TEST_ACH_DIR": tmp, "NK_UI_TEST_ACH_SLOW_DISCS": str(slow)}, **self.TALL)
+                self.assertEqual(self.achievements_statuses(run).count("RetroAchievements is off."), 1,
+                                 run["stdout"])
+                self.assertEqual(re.findall(r"unsupported_look wait_ms=(\d+)", str(run["stdout"])), waits)
+                self.assertEqual("1 saved unlock of UCUS98701 dropped, not sent" in str(run["stderr"]),
+                                 slow == 1, run["stderr"])
+
     # The smallest window at the largest text size, and the common window at design size.
     ACHIEVEMENTS_WHOLE_WINDOWS = ((960, 540, 150), (1280, 720, 100))
     # The UI-test player's sample set (player_ui_test.c, NK_UI_TEST_ACHIEVEMENTS=list:<disc>):

@@ -4144,6 +4144,10 @@ const char *player_app_achievements_status_line(const PlayerApp *app);
 void player_app_achievements_start_over(PlayerApp *app);
 /* Whether the reason is the game itself (#5659), so nothing the user does would load a set. */
 bool player_app_achievements_unsupported(const PlayerApp *app, int game_index);
+/* Whether the running game, started again with the settings as they are now, could track
+   achievements (#6031). False when no game runs, when the launcher can't tell which of the
+   library's games it is, or when player_app_achievements_block has a reason for that game. */
+bool player_app_restart_would_track(const PlayerApp *app);
 /* How long no saved unlock is looked at after a look for such games (#5693). None, so the next
    send is looked at too, unless a disc image took more than a second to fail (failed_read_ms), on
    a drive that does not answer: then 30 seconds, and twice the last wait (last_ms) up to 10
