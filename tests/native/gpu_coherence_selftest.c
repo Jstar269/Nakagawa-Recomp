@@ -203,6 +203,8 @@ static int validation_clean(void) {
  * `--ssaa-ref PATH` sets SR_GPU_SSAA_REF (ssaa-edge's reference: a run without supersampling writes
  * it, a supersampled run at the same scale checks it). `--ssaa-budget-mb N`, `--ssaa-max-dim N` and
  * `--ssaa-expect F` force the size check's limits and name the factor ssaa-limit expects.
+ * `--live-scale-ref PATH` sets SR_GPU_LIVE_SCALE_REF: the case live-scale-ref writes PATH.sN at each fixed
+ * `--scale N`, and the case live-scale (always an Enhanced run) compares its changes of scale with them.
  * `--init-fail` (with `--depth 32`) makes gegpu_init fail after every part is set up, runs no
  * cell, and checks that the Ace report found 32-bit depth never confirmed.
  * In the sharp game text build (SR_GPU_GLYPH_SELFTEST), `--glyphs on|off|absent` picks the Ace line's
@@ -363,6 +365,7 @@ int main(int argc, char **argv) {
                          : strcmp(argv[i], "--shadow-candidates") == 0 ? "SR_ACE_SHADOW_CANDIDATES"
                          : strcmp(argv[i], "--depth-ref") == 0 ? "SR_GPU_DEPTH_REF"
                          : strcmp(argv[i], "--ssaa-ref") == 0 ? "SR_GPU_SSAA_REF"
+                         : strcmp(argv[i], "--live-scale-ref") == 0 ? "SR_GPU_LIVE_SCALE_REF"
                          : strcmp(argv[i], "--dst-read") == 0 ? "SR_GPU_DST_READ"
                          : strcmp(argv[i], "--ace") == 0 ? "SR_ACE" : NULL;
         if (!name || i + 1 >= argc || !set_env(name, argv[++i])) {
@@ -442,9 +445,11 @@ int main(int argc, char **argv) {
                  lines_mode ? ";tier=ace" : "", lines_mode && strcmp(lines_mode, "on") == 0 ? ";lines=smooth" : "",
                  twin_key && twin_key_on ? "on" : "off", depth_arg ? ";depth=32" : "",
                  ssaa_arg == 4 ? ";ssaa=4" : ssaa_arg == 2 ? ";ssaa=2" : "", tex_scale_key);
-        if ((twin_arg || twin_key || depth_arg || ssaa_arg || lines_mode) && !authentic && !ace_init_spec(spec, NULL)) {
+        const char *only = getenv("SR_GPU_COHERENCE_CASE");
+        const int live_scale = only && strcmp(only, "live-scale") == 0;   /* an Enhanced run's own row */
+        if ((twin_arg || twin_key || depth_arg || ssaa_arg || lines_mode || live_scale) && !authentic && !ace_init_spec(spec, NULL)) {
             fprintf(stderr, "gpu coherence selftest: FAIL the Ace line for the host twin, depth=32, "
-                    "supersampling or smooth lines was refused\n");
+                    "supersampling, smooth lines or live-scale was refused\n");
             free(arena);
             return 1;
         }

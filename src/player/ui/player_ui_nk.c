@@ -268,6 +268,7 @@ struct PlayerUiNk {
     const char *enhanced_modes[4];
     char enhanced_values[PLAYER_UI_ENHANCED_ROWS][48];
     char texpack_value[200];
+    char title_render_scale[32];   /* a title's Enhanced page: "Library (2x)", "3x" */
     char texpack_sentence[sizeof(((PlayerTexturePackInfo *)0)->error) +
                           sizeof(NK_UI_STR(ADAPTER_TEXPACK_REFUSAL_DETAILS))];
     char enhanced_library_values[PLAYER_UI_ENHANCED_ROWS][48];
@@ -1340,6 +1341,7 @@ static void player_ui_fill_enhanced(PlayerUiNk *player, const PlayerApp *app,
     bool library_on = settings->enhanced.library == PLAYER_PLAY_ENHANCED;
     model->enhanced_library_on = library_on;
     model->enhanced_title = NULL;
+    model->render_scale_value = NULL;
     model->enhanced_on = library_on;
     model->enhanced_mode_index = library_on ? 1 : 0;
     model->enhanced_mode_sentence =
@@ -1407,6 +1409,16 @@ static void player_ui_fill_enhanced(PlayerUiNk *player, const PlayerApp *app,
             snprintf(player->texpack_sentence, sizeof(player->texpack_sentence),
                      NK_UI_STR(ADAPTER_TEXPACK_REFUSAL_DETAILS),
                      info && info->error[0] ? info->error : NK_UI_STR(ADAPTER_TEXPACK_UNREAD));
+        }
+        {
+            /* The title's own render scale (#3391), kept from its pause menu too. */
+            char scale[16];
+            bool own = false;
+            snprintf(scale, sizeof(scale), NK_UI_STR(ADAPTER_RENDER_SCALE_VALUE),
+                     player_settings_title_render_scale(settings, game->disc_id, &own));
+            snprintf(player->title_render_scale, sizeof(player->title_render_scale),
+                     own ? "%s" : NK_UI_STR(ADAPTER_MODE_LIBRARY_VALUE), scale);
+            model->render_scale_value = player->title_render_scale;
         }
         model->texpack_value = player->texpack_value;
         model->texpack_sentence = player->texpack_sentence;
@@ -1500,8 +1512,10 @@ static void player_ui_fill_enhanced(PlayerUiNk *player, const PlayerApp *app,
            the row says what it costs and that games use 2x until 4x anyway is picked. */
         if (p == PLAYER_PART_SSAA) {
             int own = title >= 0 ? player_app_title_part(app, title, p) : -1;
-            row->sentence = player_ssaa_sentence(own >= 0 ? own : library,
-                                                 player_settings_enhanced_render_scale(settings));
+            row->sentence = player_ssaa_sentence(
+                own >= 0 ? own : library,
+                title >= 0 ? player_settings_title_render_scale(settings, app->games[title].disc_id, NULL)
+                           : player_settings_enhanced_render_scale(settings));
         }
         if (model->enhanced_on) {
             const char *unavailable =
@@ -2855,9 +2869,10 @@ static void player_ui_flow_focus(PlayerUiNk *player, const PlayerApp *app) {
                 break;
             case VIEW_UPDATES:
                 /* Each step's result is a screen of its own, focused on what comes
-                   next. CANCEL is the download's only control; a finished check
-                   with nothing newer, a failure or a release without a Windows ZIP
-                   focuses CHECK FOR UPDATES. */
+                   next. CANCEL is the download's only control; a failed install whose
+                   download is still good focuses INSTALL; a finished check with
+                   nothing newer, any other failure or a release without a Windows
+                   ZIP focuses CHECK FOR UPDATES. */
                 switch (app->update.phase) {
                     case PLAYER_UPDATE_AVAILABLE:
                         focus = nk_update_download_supported() &&
@@ -2877,7 +2892,10 @@ static void player_ui_flow_focus(PlayerUiNk *player, const PlayerApp *app) {
                     case PLAYER_UPDATE_INSTALLED: focus = PLAYER_UI_ID_UPDATE_FOLDER; break;
                     case PLAYER_UPDATE_CHECKING:
                     case PLAYER_UPDATE_INSTALLING: focus = PLAYER_UI_ID_SETTINGS_BACK; break;
-                    default: focus = PLAYER_UI_ID_UPDATE_CHECK; break;
+                    default:
+                        focus = player_update_can_install(&app->update) ? PLAYER_UI_ID_UPDATE_INSTALL
+                                                                        : PLAYER_UI_ID_UPDATE_CHECK;
+                        break;
                 }
                 break;
             case VIEW_PROBLEM_REPORT:

@@ -420,7 +420,7 @@ typedef enum {
                                   (follow the window), 1 = 16:9, 2 = 21:9, 3 = 32:9. Shown only when
                                   Widescreen is on; the line carries wideshape=<shape> after smart2d,
                                   before cull, only when Widescreen is on and a fixed shape is chosen */
-    PLAYER_PART_LINES,         /* smooth lines (sections 10.25 and 11.3.14): 0 off, 1 smooth. Guest-visible;
+    PLAYER_PART_LINES,         /* smooth lines (sections 10.27 and 11.3.14): 0 off, 1 smooth. Guest-visible;
                                   Ace only; off in a fresh file and in every preset. Appended; the Ace line
                                   writes lines after wideshape, before cull */
     PLAYER_PART_COUNT
@@ -458,6 +458,9 @@ typedef struct {
     int part[PLAYER_PART_COUNT];   /* -1 follows the library, else one of the part's values */
     /* Ace's own parts, each -1 (on, the default) or 0 (off for this title). */
     int logic_60;                  /* the title's 60 FPS game logic package */
+    int render_scale;              /* the scale its Enhanced and Ace sessions draw at, 1 to 4, set on
+                                      its page or kept from its pause menu (#3391); 0 follows the
+                                      library (player_settings_enhanced_render_scale) */
     PlayerAceOffer ace_offer;
 } PlayerTitlePlay;
 
@@ -491,8 +494,8 @@ typedef struct {
     bool logic_60;             /* Ace with its 60 FPS game logic on (the package may be gone) */
     int stick_counts;          /* the square stick dead zone the title's catalog entry declares
                                   (NkTitleEntry.analog_dead_zone_counts), 0 when none */
-    int render_scale;          /* the render scale the session runs at, when on
-                                  (player_settings_enhanced_render_scale) */
+    int render_scale;          /* the render scale the session runs at, when on: the title's own,
+                                  else player_settings_enhanced_render_scale */
     bool ssaa_lowered;         /* Supersampling 4x was chosen, without 4x anyway, at a render scale
                                   of 3x or 4x: part[PLAYER_PART_SSAA] is 2 (player_ssaa_factor) */
 } PlayerPlayResolved;
@@ -676,6 +679,10 @@ typedef struct {
 /* Whether the release the Updates page shows is the refused one: the page then offers no
    release page and no address, while Download and Check again stay. */
 bool player_update_release_refused(const PlayerUpdateState *update);
+
+/* Whether Install can start: a checked download waits for it, or an install of one failed and
+   left it in its folder. Install checks the file again first either way. */
+bool player_update_can_install(const PlayerUpdateState *update);
 
 /* Settings > Problem report (#1849): `python tools/nk_cli.py report` writes a redacted
    bundle on this PC. The page lists what it would contain, then writes it on a click.
@@ -1843,7 +1850,7 @@ void player_app_disc_check_hide_note(PlayerApp *app);
  * there is nothing to show; *offers_cancel says its button is Cancel, not Hide. */
 bool player_app_disc_check_line(const PlayerApp *app, char *out, size_t out_size,
                                 bool *offers_cancel);
-/* A checked image's card badge ("Verified retail", "Modified disc", "Unknown
+/* A checked image's card badge ("Verified retail", "Unlisted copy", "Unknown
  * dump") and the title page's sentence about it; NULL when it is not checked. */
 const char *player_disc_tier_badge(uint32_t tier);
 const char *player_disc_tier_note(uint32_t tier);
@@ -2792,6 +2799,12 @@ void player_play_resolve(const PlayerSettings *settings, const char *disc_id,
 /* The render scale an Enhanced or Ace session runs at: the graphics preset's where one is chosen,
  * else the Resolution row's (player_session_apply_graphics_preset). */
 int player_settings_enhanced_render_scale(const PlayerSettings *settings);
+/* The render scale a title's Enhanced and Ace sessions draw at: its own (PlayerTitlePlay), else the
+ * library's. `own`, when not NULL, is whether it has one. */
+int player_settings_title_render_scale(const PlayerSettings *settings, const char *disc_id, bool *own);
+/* The Render scale row of a title's Enhanced page: `step` above 0 goes on from Library through 1x to
+ * 4x and round, below 0 the other way. Does nothing on the library's page. */
+void player_app_enhanced_page_step_render_scale(PlayerApp *app, int step);
 /* The supersampling factor a launch uses for the part's value `value` at `render_scale`: 0, 2 or
  * 4. Plain 4x at a render scale of PLAYER_SSAA_GUARD_SCALE or more is 2 (about 16 times the
  * graphics work of the render scale alone; on an RTX 3080 at 4x it stuttered); PLAYER_SSAA_4_ANYWAY
@@ -4026,6 +4039,11 @@ const char *player_app_achievements_block(const PlayerApp *app, int game_index);
 const char *player_launch_achievements_block(const PlayerLaunchWork *work);
 /* Whether the reason is the game itself (#5659), so nothing the user does would load a set. */
 bool player_app_achievements_unsupported(const PlayerApp *app, int game_index);
+/* How long no saved unlock is looked at after a look for such games (#5693). None, so the next
+   send is looked at too, unless a disc image took more than a second to fail (failed_read_ms), on
+   a drive that does not answer: then 30 seconds, and twice the last wait (last_ms) up to 10
+   minutes while that goes on, because each try holds the player up. */
+uint32_t player_ach_unsupported_wait_ms(uint32_t last_ms, uint64_t failed_read_ms);
 /* What Discord shows now: the running game's title, play mode and start time. False when no
    game runs or nothing can be shown. It ignores the setting; player_app_discord_tick checks
    that. */

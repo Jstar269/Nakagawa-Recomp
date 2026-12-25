@@ -424,6 +424,7 @@ typedef enum { FLOW_NONE = 0, FLOW_BUILD, FLOW_BUILT, FLOW_BUILD_PARTS, FLOW_CON
                FLOW_SETTINGS_UPDATES, FLOW_SETTINGS_UPDATE_FAILED,
                FLOW_SETTINGS_UPDATE_NO_KEY, FLOW_SETTINGS_UPDATE_REFUSED,
                FLOW_SETTINGS_UPDATE_DISTRUSTED, FLOW_SETTINGS_UPDATE_AGAIN,
+               FLOW_SETTINGS_UPDATE_INSTALL_FAILED,
                FLOW_SETTINGS_ACCESSIBILITY, FLOW_SETTINGS_ACE, FLOW_SETTINGS_ACE_OFF,
                FLOW_SETTINGS_ACE_TITLE,
                FLOW_SETTINGS_REPORT, FLOW_SETTINGS_REPORT_NO_PYTHON, FLOW_SETTINGS_REFRESH,
@@ -674,6 +675,8 @@ static const DistrustedUpdate k_distrusted[] = {
      "The release's checksum file and GitHub's own checksum for the download don't match, so Nakagawa "
      "didn't download it. Try again later."}};
 static const DistrustedUpdate *g_update_distrusted;
+/* FLOW_SETTINGS_UPDATE_INSTALL_FAILED with a download that changed or is gone. */
+static bool g_update_download_gone = false;
 static const char k_no_fonts_summary[] =
     "None of the 18 PSP fonts is your PSP's original yet, so games show a stand-in that looks different.";
 
@@ -724,7 +727,8 @@ static PlayerUiAction draw_settings_case(NkUi *ui, FlowCase which) {
             ? PLAYER_UI_SETTINGS_PAGE_PROBLEM_REPORT
         : which == FLOW_SETTINGS_UPDATES || which == FLOW_SETTINGS_UPDATE_FAILED ||
           which == FLOW_SETTINGS_UPDATE_NO_KEY || which == FLOW_SETTINGS_UPDATE_REFUSED ||
-          which == FLOW_SETTINGS_UPDATE_DISTRUSTED || which == FLOW_SETTINGS_UPDATE_AGAIN
+          which == FLOW_SETTINGS_UPDATE_DISTRUSTED || which == FLOW_SETTINGS_UPDATE_AGAIN ||
+          which == FLOW_SETTINGS_UPDATE_INSTALL_FAILED
             ? PLAYER_UI_SETTINGS_PAGE_UPDATES
         : PLAYER_UI_SETTINGS_PAGE_MAIN;
     settings.resolution = "2x (960x544)";
@@ -756,6 +760,7 @@ static PlayerUiAction draw_settings_case(NkUi *ui, FlowCase which) {
         settings.enhanced_tab = g_enhanced_tab;
         settings.enhanced_tab_chosen = &g_enhanced_tab_chosen;
         settings.texpack_row = title;
+        settings.render_scale_value = title ? "Library (2x)" : NULL;
         settings.texpack_chosen = false;
         settings.texpack_value =
             g_enhanced_texpack_value != NULL ? g_enhanced_texpack_value : "None";
@@ -952,7 +957,7 @@ static PlayerUiAction draw_settings_case(NkUi *ui, FlowCase which) {
     settings.current_version = NK_PLAYER_VERSION;
     if (which == FLOW_SETTINGS_UPDATES || which == FLOW_SETTINGS_UPDATE_NO_KEY ||
         which == FLOW_SETTINGS_UPDATE_REFUSED || which == FLOW_SETTINGS_UPDATE_DISTRUSTED ||
-        which == FLOW_SETTINGS_UPDATE_AGAIN) {
+        which == FLOW_SETTINGS_UPDATE_AGAIN || which == FLOW_SETTINGS_UPDATE_INSTALL_FAILED) {
         /* A newer pre-release with its Windows ZIP, as the check found it. */
         settings.update_step = PLAYER_UI_UPDATE_AVAILABLE;
         settings.update_version = "0.1.1";
@@ -999,6 +1004,15 @@ static PlayerUiAction draw_settings_case(NkUi *ui, FlowCase which) {
         settings.update_error_title = state->title;
         settings.update_error_message = state->message;
         settings.update_distrusted = true;
+    }
+    if (which == FLOW_SETTINGS_UPDATE_INSTALL_FAILED) {
+        settings.update_step = PLAYER_UI_UPDATE_FAILED;
+        settings.update_failed_step = PLAYER_UI_UPDATE_INSTALLING;
+        settings.update_folder = g_update_download_gone ? "" : "C:/synthetic/data/downloads";
+        settings.update_error_title = NK_UI_STR(UPDATE_TITLE_INSTALL_FAILED);
+        settings.update_error_message =
+            "C:/synthetic/new-version.partial is in the way and Nakagawa did not make it. "
+            "Delete it, then try again.";
     }
     if (which == FLOW_SETTINGS_UPDATE_FAILED) {
         settings.update_step = PLAYER_UI_UPDATE_FAILED;
@@ -1460,9 +1474,10 @@ static PlayerUiAction draw_page_case(NkUi *ui, FlowCase which) {
         fixture.compatibility_known_issues = k_compatibility_cases[1].known_issues;
         fixture.compatibility_category = "Playable";
         fixture.disc_check_note = "Disc check: its disc ID is a retail disc's, but its "
-                                  "contents match no dump of it in the disc list. A damaged "
-                                  "dump does that as well as a changed copy; dump the disc "
-                                  "again and check it to tell which.";
+                                  "contents match no dump of it in the disc list. The list "
+                                  "covers UMDs, not PlayStation Store copies. If you dumped "
+                                  "this from a UMD, the dump may be damaged or changed; dump "
+                                  "the disc again and check it.";
         fixture.ace_shown = true;
         fixture.ace_label = enhanced ? "Play mode: Enhanced" : "Play mode: Authentic";
         fixture.ace_in_effect = enhanced;
@@ -5220,6 +5235,8 @@ static void test_settings_pages(void) {
          "with the library Authentic the graphics preset row still steps the preset"},
         {FLOW_SETTINGS_ACE_TITLE, PLAYER_UI_ID_SETTINGS_ACE_MODE,
          PLAYER_UI_SETTINGS_CYCLE_PLAY_MODE, "a game's Enhanced page steps its play mode"},
+        {FLOW_SETTINGS_ACE_TITLE, PLAYER_UI_ID_SETTINGS_TITLE_RENDER_SCALE,
+         PLAYER_UI_SETTINGS_STEP_RENDER_SCALE, "a game's Render scale row steps its own scale"},
         {FLOW_SETTINGS_ACE_TITLE, PLAYER_UI_ID_SETTINGS_TEXPACK_CHOOSE,
          PLAYER_UI_SETTINGS_CHOOSE_TEXPACK, "Texture pack folder opens its picker"},
         {FLOW_SETTINGS_ACE_TITLE, PLAYER_UI_ID_SETTINGS_BACK, PLAYER_UI_SETTINGS_BACK,
@@ -5253,6 +5270,8 @@ static void test_settings_pages(void) {
          "an update that may not be the project's offers Check again"},
         {FLOW_SETTINGS_UPDATE_AGAIN, PLAYER_UI_ID_UPDATE_DOWNLOAD, PLAYER_UI_SETTINGS_DOWNLOAD_UPDATE,
          "a refused release found again still offers Download"},
+        {FLOW_SETTINGS_UPDATE_INSTALL_FAILED, PLAYER_UI_ID_UPDATE_INSTALL,
+         PLAYER_UI_SETTINGS_INSTALL_UPDATE, "a failed install can be started again"},
         {FLOW_SETTINGS, PLAYER_UI_ID_SETTINGS_PROBLEM_REPORT,
          PLAYER_UI_SETTINGS_OPEN_PROBLEM_REPORT, "Problem report opens its page"},
         {FLOW_SETTINGS_REPORT, PLAYER_UI_ID_REPORT_CREATE, PLAYER_UI_SETTINGS_CREATE_REPORT,
@@ -5349,6 +5368,7 @@ static void test_settings_pages(void) {
                                      FLOW_SETTINGS_UPDATES, FLOW_SETTINGS_UPDATE_FAILED,
                                      FLOW_SETTINGS_UPDATE_NO_KEY, FLOW_SETTINGS_UPDATE_REFUSED,
                                      FLOW_SETTINGS_UPDATE_DISTRUSTED, FLOW_SETTINGS_UPDATE_AGAIN,
+                                     FLOW_SETTINGS_UPDATE_INSTALL_FAILED,
                                      FLOW_SETTINGS_ACCESSIBILITY, FLOW_SETTINGS_ACE,
                                      FLOW_SETTINGS_ACE_OFF, FLOW_SETTINGS_ACE_TITLE,
                                      FLOW_SETTINGS_REPORT, FLOW_SETTINGS_REPORT_NO_PYTHON};
@@ -5754,6 +5774,20 @@ static void test_settings_pages(void) {
                              NK_UI_EV_NAV, NK_UI_DIR_RIGHT);
         CHECK(settings_op_is(step, PLAYER_UI_SETTINGS_SET_PLAY_MODE) && step.choice_index == 1,
               "Right on a game's Play mode (Library) sets Authentic, the mode after");
+        /* A game's own render scale (#3391), after the Picture tab's parts: either way steps it. */
+        step = enhanced_send(FLOW_SETTINGS_ACE_TITLE, PLAYER_UI_ID_SETTINGS_TITLE_RENDER_SCALE,
+                             NK_UI_EV_NAV, NK_UI_DIR_RIGHT);
+        CHECK(settings_op_is(step, PLAYER_UI_SETTINGS_STEP_RENDER_SCALE) && step.choice_index == 1,
+              "Right on a game's Render scale steps it on");
+        step = enhanced_send(FLOW_SETTINGS_ACE_TITLE, PLAYER_UI_ID_SETTINGS_TITLE_RENDER_SCALE,
+                             NK_UI_EV_NAV, NK_UI_DIR_LEFT);
+        CHECK(settings_op_is(step, PLAYER_UI_SETTINGS_STEP_RENDER_SCALE) && step.choice_index == -1,
+              "Left on a game's Render scale steps it back");
+        g_enhanced_focus_id = PLAYER_UI_ID_SETTINGS_TITLE_RENDER_SCALE;
+        CHECK(enhanced_panel_reads(FLOW_SETTINGS_ACE_TITLE, 1280, 720, "Render scale", "Library (2x)",
+                                   NK_UI_STR(SETTINGS_TITLE_RENDER_SCALE_EXPLANATION), NULL, true),
+              "focusing a game's Render scale shows its value and what it changes");
+        g_enhanced_focus_id = 0u;
         g_enhanced_tab = PLAYER_UI_ENHANCED_GROUP_MOTION;
         CHECK(settings_op_is(activate_flow_button(PLAYER_UI_ID_SETTINGS_PACING,
                                                   FLOW_SETTINGS_ACE),
@@ -7097,6 +7131,18 @@ static void test_settings_pages(void) {
               strstr(dump, "\"OPEN RELEASE PAGE\"") != NULL &&
               strstr(dump, "\"CHECK AGAIN\"") != NULL && strstr(dump, "\"INSTALL\"") == NULL,
           "a download refused for its checksum file offers the release page and Check again");
+    /* #5567: a failed install whose download is still good offers Install again; one whose
+       download is gone does not. */
+    CHECK(flow_case_fits(FLOW_SETTINGS_UPDATE_INSTALL_FAILED, 960, 540, dump, sizeof(dump)) &&
+              strstr(dump, "\"INSTALL\"") != NULL && strstr(dump, "\"CHECK AGAIN\"") != NULL &&
+              strstr(dump, "\"OPEN FOLDER\"") != NULL && strstr(dump, "\"BACK\"") != NULL,
+          "a failed install offers Install, Check again and Open folder");
+    g_update_download_gone = true;
+    CHECK(flow_case_fits(FLOW_SETTINGS_UPDATE_INSTALL_FAILED, 960, 540, dump, sizeof(dump)) &&
+              strstr(dump, "\"INSTALL\"") == NULL && strstr(dump, "\"OPEN FOLDER\"") == NULL &&
+              strstr(dump, "\"CHECK AGAIN\"") != NULL,
+          "a failed install without its download offers only Check again");
+    g_update_download_gone = false;
     for (size_t i = 0u; i < sizeof(k_distrusted) / sizeof(k_distrusted[0]); ++i) {
         static const int sizes[][2] = {{960, 540}, {1280, 720}};
         g_update_distrusted = &k_distrusted[i];
@@ -9525,6 +9571,8 @@ static void test_enhanced_walk_at_every_text_size(void) {
                 }
                 if (tab == PLAYER_UI_ENHANCED_GROUP_PICTURE &&
                     pages[g] == FLOW_SETTINGS_ACE_TITLE) {
+                    stops[count] = PLAYER_UI_ID_SETTINGS_TITLE_RENDER_SCALE;
+                    names[count++] = "Render scale";
                     stops[count] = PLAYER_UI_ID_SETTINGS_TEXPACK_CHOOSE;
                     names[count++] = "Texture pack folder (Experimental)";
                 }
@@ -16373,6 +16421,8 @@ static int capture_screens(const char *directory) {
             {FLOW_SETTINGS_UPDATE_NO_KEY, "settings-update-no-key", PLAYER_UI_ID_UPDATE_PAGE},
             {FLOW_SETTINGS_UPDATE_REFUSED, "settings-update-refused", PLAYER_UI_ID_UPDATE_CHECK},
             {FLOW_SETTINGS_UPDATE_DISTRUSTED, "settings-update-distrusted", PLAYER_UI_ID_UPDATE_CHECK},
+            {FLOW_SETTINGS_UPDATE_INSTALL_FAILED, "settings-update-install-failed",
+             PLAYER_UI_ID_UPDATE_INSTALL},
             {FLOW_SETTINGS_ACCESSIBILITY, "settings-accessibility",
              PLAYER_UI_ID_SETTINGS_INTERFACE_SIZE},
             {FLOW_CONTROLLER, "controller", PLAYER_UI_ID_CONTROLLER_BUTTON(0u)},
