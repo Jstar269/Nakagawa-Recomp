@@ -48,10 +48,14 @@ const uint8_t *sr_pgd_block(SrPgd *p, SrPgdReadAt read, void *source, uint32_t i
 uint32_t sr_pgd_block_len(const SrPgd *p, uint32_t index);
 void sr_pgd_free(SrPgd *p);
 #ifdef SR_HLE_THREAD_SELFTEST
+/* Test-only: an empty view, block size 0, which the caller owns and frees as any other view with
+ * sr_pgd_free. NULL when there is no memory. */
 SrPgd *sr_pgd_test_zero_view(void);
 /* Test-only: open PSP-EDAT files with these keys instead of the built-in tables (NULL restores
  * them), so a selftest builds its fixtures with values it made up. */
 void sr_pgd_test_use_keys(const struct NkKeystore *keys);
+/* Test-only: while none is not 0, sr_pgd_keys_available reports that this build has no keys. */
+void sr_pgd_test_no_keys(int none);
 #endif
 
 #endif
