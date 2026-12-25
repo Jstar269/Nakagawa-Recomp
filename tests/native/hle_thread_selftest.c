@@ -12983,7 +12983,7 @@ static void http_test_calls(const char *title, uint32_t id, const uint32_t want[
  * is told it was cancelled, ends everything and unloads the modules. Then the player tries again. */
 static void test_go_online_twice_without_network(void) {
     enum { LOAD = 0x1579a159u, UNLOAD = 0x64d50c56u, DIALOG = 0x4db1e739u, UPDATE = 0x91e70e35u, STATUS = 0x6332aa39u,
-           SHUTDOWN = 0xf88155f6u, PARAM = 0x09034800u, STEPS = 24 };
+           SHUTDOWN = 0xf88155f6u, PARAM = 0x09034800u };
     static const struct { uint32_t nid, a0; const char *what; } start[] = {
         { 0xf3370e61u, 0u, "sceNetResolverInit" }, { 0xe2f91f9bu, 0x1800u, "sceNetApctlInit" },
         { LOAD, 4u, "the URI module" }, { LOAD, 5u, "the HTTP header module" }, { LOAD, 6u, "the HTTP module" },
@@ -13017,7 +13017,7 @@ static void test_go_online_twice_without_network(void) {
         for (uint32_t off = 0; off < 0x44u; off += 4u) MEM_W32(PARAM + off, 0u);
         MEM_W32(PARAM, 0x44u);
         uint32_t status = net_call(DIALOG, PARAM, 0, 0, 0, 0) == 0u ? 1u : 0xffffffffu;
-        for (int step = 0; step < STEPS && status != 3u && status != 0xffffffffu; step++) {
+        for (int step = 0; step < 24 && status != 3u && status != 0xffffffffu; step++) {
             sr_display_advance_vcount(1u);
             (void)net_call(UPDATE, 1u, 0, 0, 0, 0);
             status = net_call(STATUS, 0, 0, 0, 0, 0);
