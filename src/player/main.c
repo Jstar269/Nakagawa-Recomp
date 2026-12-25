@@ -694,8 +694,11 @@ static void player_open_next_dropped_disc(PlayerApp *app) {
    (nothing waits to open later). During build tools setup even the first image
    or a long-path refusal waits for the library. */
 static void player_finish_drop(PlayerApp *app) {
-    /* No file came, or its files wait behind the ones that already do. */
-    if (!player_app_drop_finish(app)) return;
+    /* No file came, or its files wait behind the ones that already do. A batch the Controls page
+       kept back opens with this drop, which may leave the page. */
+    const bool opens = player_app_drop_finish(app);
+    const bool kept_back = !opens && player_app_drop_kept_by_controls(app);
+    if (!opens && !kept_back) return;
     if (app->active_view == VIEW_PREREQ_CONSENT || app->active_view == VIEW_PREREQ_PROGRESS) return;
     if (app->wizard.is_extracting || app->psn_conversion_active) {
         player_app_drop_discard(app, "a game is being set up");
@@ -703,6 +706,9 @@ static void player_finish_drop(PlayerApp *app) {
     }
     player_app_drop_show_refusal(app);
     player_open_next_dropped_disc(app);
+    /* No file of that batch is a disc image: the library says so. */
+    if (kept_back && app->active_view == VIEW_CONTROLLER_SETTINGS &&
+        app->drop_next >= app->drop_count) player_app_set_view(app, VIEW_LIBRARY);
 }
 
 /* Where a picker opens (player_app_picker_start_folder). SDL keeps reading

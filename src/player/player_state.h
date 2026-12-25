@@ -2238,7 +2238,8 @@ const char *player_build_tool_missing_text(NkHostKind host, const char *tool,
 void player_app_set_folder_open_error(PlayerApp *app, const char *path, const char *reason);
 /* Dropped files (#2007). player_app_drop_begin starts a drop, player_app_drop_add adds each
    file, and player_app_drop_finish closes it. The first file starts a new batch; while files of
-   the last batch wait, it joins that one and its files wait behind them (#5909). A drop without a
+   the last batch wait, it joins that one and its files wait behind them (#5909), but one that
+   waits already is not added twice. A drop without a
    file, such as a drag that leaves the window again, changes nothing. player_app_drop_finish is
    true when the caller opens the first file now; false when no file came, or the files joined a
    batch, which the library opens in turn. A lone file is returned as it is, whatever it
@@ -2255,6 +2256,10 @@ void player_app_set_folder_open_error(PlayerApp *app, const char *path, const ch
 void player_app_drop_begin(PlayerApp *app);
 void player_app_drop_add(PlayerApp *app, const char *path);
 bool player_app_drop_finish(PlayerApp *app);
+/* After a finish that was false: whether the files joined a batch of which none has opened yet, on
+   the Controls page. That page can keep the first drop back to say that a change was not saved
+   (#5915), and then the next drop opens the batch, as a drop on any page does. */
+bool player_app_drop_kept_by_controls(const PlayerApp *app);
 bool player_app_drop_take(PlayerApp *app, char *out, size_t out_size);
 /* Says why a lone dropped file whose path is too long opened nothing; a no-op otherwise.
    Call it once after player_app_drop_finish, when a worker does not own the game's files. */

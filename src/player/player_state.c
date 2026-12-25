@@ -6944,6 +6944,10 @@ void player_app_drop_add(PlayerApp *app, const char *path) {
     if (!app->drop_active) player_app_drop_begin(app);
     if (app->drop_new == 0u) player_app_drop_first_file(app);
     app->drop_new++;
+    /* Dropped again because the first time seemed to do nothing: it waits already. */
+    for (size_t i = app->drop_next; app->drop_joined && i < app->drop_count; ++i) {
+        if (strcmp(app->drop_paths[i], path) == 0) return;
+    }
     app->drop_seen++;
     if (strlen(path) >= sizeof(app->drop_paths[0])) {
         if (app->drop_too_long++ == 0u) {
@@ -7036,6 +7040,11 @@ bool player_app_drop_finish(PlayerApp *app) {
     /* Nothing to open: the summary shows where the user already is. */
     app->drop_notice_visible = kept == 0 && app->active_view == VIEW_LIBRARY;
     return !app->drop_joined;
+}
+
+bool player_app_drop_kept_by_controls(const PlayerApp *app) {
+    return app && !app->drop_active && app->active_view == VIEW_CONTROLLER_SETTINGS &&
+           app->drop_new > 0u && app->drop_joined && app->drop_opened == 0u && app->drop_next == 0u;
 }
 
 void player_app_drop_discard(PlayerApp *app, const char *reason) {

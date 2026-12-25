@@ -5954,6 +5954,35 @@ static void test_a_new_drop_keeps_the_waiting_files(void) {
     assert(!player_app_drop_finish(app));
     assert(strstr(app->drop_notice, "Skipped long_game.iso") != NULL);
     assert(player_app_drop_take(app, path, sizeof(path)) && strcmp(path, "/drops/6.iso") == 0);
+
+    /* The Controls page kept a drop back because a change was not saved: the next drop opens that
+       batch, in the order the files came. A drag without a file does not, nor does another page's
+       waiting batch, nor one that has begun to open.
+       Failing before: the next drop waited behind the first, and the page could not be left so. */
+    app->active_view = VIEW_CONTROLLER_SETTINGS;
+    player_app_drop_add(app, "/drops/7.iso");
+    assert(player_app_drop_finish(app) && !player_app_drop_kept_by_controls(app));
+    player_app_drop_begin(app);
+    assert(!player_app_drop_finish(app) && !player_app_drop_kept_by_controls(app));
+    player_app_drop_add(app, "/drops/8.iso");
+    assert(!player_app_drop_kept_by_controls(app));
+    assert(!player_app_drop_finish(app) && player_app_drop_kept_by_controls(app));
+    app->active_view = VIEW_PREREQ_CONSENT;
+    assert(!player_app_drop_kept_by_controls(app));
+    app->active_view = VIEW_CONTROLLER_SETTINGS;
+    assert(player_app_drop_take(app, path, sizeof(path)) && strcmp(path, "/drops/7.iso") == 0);
+    assert(!player_app_drop_kept_by_controls(app));
+    player_app_drop_add(app, "/drops/9.iso");
+    assert(!player_app_drop_finish(app) && !player_app_drop_kept_by_controls(app));
+    /* The same file again waits once, and one file alone stays the lone file it was. */
+    player_app_drop_add(app, "/drops/9.iso");
+    assert(!player_app_drop_finish(app) && app->drop_count - app->drop_next == 2u);
+    drop_open_all(app);
+    for (int again = 0; again < 2; again++) {
+        player_app_drop_add(app, "/drops/notes.txt");
+        assert(player_app_drop_finish(app) == !again || player_app_drop_kept_by_controls(app));
+    }
+    assert(app->drop_seen == 1u && app->drop_count == 1u && app->drop_notice[0] == '\0');
     free(app);
     printf("[PLAYER_STATE_TEST] a new drop keeps the files that wait PASS\n");
 }
