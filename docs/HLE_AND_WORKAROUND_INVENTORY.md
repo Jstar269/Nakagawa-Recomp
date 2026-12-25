@@ -813,8 +813,10 @@ Semantic handler census: **661** handlers across **30** API families, covering *
   - Limitation: worker ExitThread status and WaitThreadEnd/ReferThreadStatus outcomes are covered for four values; main/launcher teardown, callbacks during exit, and other thread roles are not established
   - Evidence: docs/HARDWARE_ORACLE.md (PSP-THREAD-EXIT-001: ED-X77, ED-X00, ED-XNEG, and ED-XERR)
 - **`h_FreeFpl`** (`sceKernel`): `sceKernelFreeFpl` (0xf6414a71)
-  - Limitation: valid block frees and resulting free counts are covered; invalid, unaligned, repeated, or foreign-pool frees and waiter ordering are not established by the cited cells
+  - Limitation: valid block frees, resulting free counts and the recorded refusals are covered; that every address with bit 31 set answers as 0xDEADBEEF does is inferred; an address inside a block or in another pool (0x800201B6 here, as recorded for a VPL), a kernel address together with an unknown pool, and waiter ordering are not established by the cited cells
   - Evidence: docs/HARDWARE_ORACLE.md (PSP-HLE-KERNEL-STATUS-001: fpl-free-a, fpl-free-b, and status after free)
+  - Evidence: PSPAutotests tests/threads/fpl/free.expected (49ed32cd5890d3817d18d253fa7ea95b7faa8279, recorded on a PSP): an address that is no held block 0x800201B6, 0xDEADBEEF 0x800200D3, an unknown pool 0x8002019D
+  - Evidence: tests/native/hle_thread_selftest.c:test_pool_free_of_a_bad_pointer
 - **`h_FreeMemoryBlock`** (`sceKernel`): `sceKernelFreeMemoryBlock` (0x50f61d8a)
   - Limitation: releases UIDs created by the modeled Low allocation path; invalid-UID result is source-tested but not hardware measured
 - **`h_FreePartitionMemory`** (`sceKernel`): `sceKernelFreePartitionMemory` (0xb6d61d02)
@@ -827,8 +829,10 @@ Semantic handler census: **661** handlers across **30** API families, covering *
   - Evidence: PSPAutotests tests/threads/tls/free.expected (a free answers 0 and a second free 0; NULL, invalid and deleted ids 0x800201D0; a waiting thread receives the freed block)
   - Evidence: tests/native/hle_thread_selftest.c:test_wb_tlspl_vpl_cells
 - **`h_FreeVpl`** (`sceKernel`): `sceKernelFreeVpl` (0xb736e9ff)
-  - Limitation: valid frees under the measured pool accounting are covered; invalid IDs/addresses, misalignment, arbitrary fragmentation/coalescing, and zero-size allocation behavior are not established
+  - Limitation: valid frees under the measured pool accounting and the recorded refusals are covered; that every address with bit 31 set answers as 0xDEADBEEF does is inferred; an address that is not word-aligned (0x800201B6 here; the recording's source says that the PSP crashes), arbitrary fragmentation/coalescing, and zero-size allocation behavior are not established
   - Evidence: docs/HARDWARE_ORACLE.md (PSP-B1-01: VPL pool accounting, allocation placement, and free sequence)
+  - Evidence: PSPAutotests tests/threads/vpl/free.expected (49ed32cd5890d3817d18d253fa7ea95b7faa8279, recorded on a PSP): an address that is no held block of the pool 0x800201B6, 0xDEADBEEF 0x800200D3 even with an unknown pool, an unknown pool 0x8002019C
+  - Evidence: tests/native/hle_thread_selftest.c:test_pool_free_of_a_bad_pointer
 - **`h_GetBlockHeadAddr`** (`sceKernel`): `sceKernelGetBlockHeadAddr` (0x9d9a5ba1)
   - Limitation: returns a live block's base and 0 for a freed, zero or unknown UID, as recorded; block placement itself follows the runtime allocator, whose Low, High, LowAligned and HighAligned placement in the user partition follows the PSP-3000 measurements PSP-KERNEL-PARTITION-001, -002 and -003 (fragmented free memory included); LowAligned's 256-byte minimum and where an alignment of 0x1000000 places a block are inferred, not measured (sceKernelAllocPartitionMemory stays unreviewed)
   - Evidence: PSPAutotests tests/sysmem/partition.expected at 2ed7c9c5 (Get deleted, NULL and invalid all 00000000)
@@ -914,8 +918,12 @@ Semantic handler census: **661** handlers across **30** API families, covering *
   - Evidence: docs/HARDWARE_ORACLE.md (PSP-MUTEX-001: mutex-interrupt-context)
   - Evidence: tests/native/hle_thread_selftest.c:test_lock_mutex_cb_refused_in_vblank_subintr
 - **`h_MaxFreeMemSize`** (`sceKernel`): `sceKernelMaxFreeMemSize` (0xa291f107)
-  - Limitation: the result is the larger of the span below the lowest live thread stack and the biggest freed block; only the unchanged-after-stack-free case is measured, so the absolute value at boot, the kernel's block-header and alignment accounting, and the value with several free blocks are not measured (#341)
+  - Limitation: the result is the largest of the span below the lowest live High block or thread stack, the biggest freed block and the biggest gap above that High block or stack, in whole 256-byte slots; only the unchanged-after-stack-free case is measured, so the absolute value at boot, the kernel's block-header and alignment accounting, and the value with several free blocks are not measured (#341)
   - Evidence: docs/HARDWARE_ORACLE.md (PSP-MODULE-START-001: after the module_start thread's 0x40000-byte stack is freed, sceKernelMaxFreeMemSize does not change, because the stack of the thread module_start created sits directly below the freed range)
+  - Evidence: tests/native/hle_thread_selftest.c:test_largest_free_size_is_given
+  - Evidence: tests/native/hle_thread_selftest.c:test_low_block_takes_a_gap_above_a_live_high_block
+  - Evidence: tests/native/hle_thread_selftest.c:test_random_blocks_and_largest_free_size
+  - Evidence: tests/native/hle_thread_selftest.c:test_gaps_keep_to_the_partition
   - Evidence: tests/native/hle_thread_selftest.c:test_partition_ends_at_lowest_live_stack
   - Evidence: tests/native/hle_thread_selftest.c:test_max_free_unchanged_after_top_stack_deleted
   - Evidence: tests/native/hle_thread_selftest.c:test_partition_spans_the_whole_user_partition
@@ -1023,9 +1031,11 @@ Semantic handler census: **661** handlers across **30** API families, covering *
   - Evidence: tests/native/hle_thread_selftest.c:test_rotate_equal_priority_yields_to_peers
   - Evidence: tests/native/sched_selftest.c:test_rotate_ready_queue_moves_head_behind_peers
 - **`h_SelfStopUnloadModule`** (`sceKernel`): `sceKernelSelfStopUnloadModule` (0xd675ebb8)
-  - Limitation: only (0, 0, NULL) and (1, 0, NULL) from a started helper's own thread are reproduced: module_stop runs once with length zero and a null pointer, the caller does not resume, and address lookup returns 0x8002012e after unload. For (0, 4, argp past RAM) the PSP ran module_stop with a substituted pointer and unloaded; the runtime refuses the span with 0x80000103 and preserves the module (#2397). Other first-argument and argument-block forms, a call from the module_start thread, sibling threads, no stop entry and a nonzero module_stop return remain unmeasured (#341)
+  - Limitation: the measured (0, 0, NULL) and (1, 0, NULL) and the recorded argument-block forms are reproduced: module_stop runs once, the caller does not resume, and address lookup returns 0x8002012e after unload. For (0, 4, argp past RAM) the PSP ran module_stop with a substituted pointer and unloaded; the runtime refuses the span with 0x80000103 and preserves the module (#2397). A negative module_stop result follows uOFW; it, a call from the module_start thread, sibling threads and no stop entry remain unmeasured (#341)
   - Evidence: docs/HARDWARE_ORACLE.md (PSP-HLE-SELFSTOP-001: self-stop-arg0, self-stop-arg1)
+  - Evidence: PSPAutotests tests/modules/selfunload/selfunload.expected (the calling thread ends with the first argument, 0x1234 or 0x800200D2 for -1; module_stop returning 1 answers 0x80020136 and 2 answers 0x80020138, and the module stays)
   - Evidence: tests/native/hle_thread_selftest.c:test_self_stop_unload_measured_forms
+  - Evidence: tests/native/hle_thread_selftest.c:test_runtime_placed_modules
 - **`h_SendMbx`** (`sceKernel`): `sceKernelSendMbx` (0xe9b3061e)
   - Limitation: invalid-message-pointer error class unmeasured; interrupt-context placement unmeasured (#339, #341)
 - **`h_SendMsgPipe`** (`sceKernel`): `sceKernelSendMsgPipe` (0x876dbfad)
@@ -1728,15 +1738,21 @@ Semantic handler census: **661** handlers across **30** API families, covering *
 - **`h_UmdWaitDriveStat`** (`sceUmd`): `sceUmdWaitDriveStat` (0x8ef08fce)
   - Limitation: the recorded codes and waits are reproduced; the drive states a disc swap passes through are not modelled (#341)
   - Evidence: PSPAutotests tests/umd/api/api.expected (a stat with no valid bit 0x80010016, checked first; dispatch or interrupts disabled 0x800201A7; an already satisfied wait 0; a cancel 0x800201A9)
+  - Evidence: PSPAutotests tests/umd/wait/wait.expected and tests/umd/callbacks/umd.expected (a wait ends when any of its states is true; 0xFF returns 0 on the deactivated drive; recorded through sceUmdWaitDriveStatCB)
   - Evidence: tests/native/hle_thread_selftest.c:test_wc_umd_wait_drive_stat
+  - Evidence: tests/native/hle_thread_selftest.c:test_wc_umd_wait_any_state
 - **`h_UmdWaitDriveStatCB`** (`sceUmd`): `sceUmdWaitDriveStatCB` (0x4a9e5e29)
   - Limitation: as sceUmdWaitDriveStatWithTimer; a cancel from inside the callback answering 0x800201A8 is not modelled (#341)
   - Evidence: PSPAutotests tests/umd/api/api.expected (as sceUmdWaitDriveStatWithTimer, with callbacks serviced; a cancel during a callback 0x800201A9)
+  - Evidence: PSPAutotests tests/umd/wait/wait.expected and tests/umd/callbacks/umd.expected (a wait ends when any of its states is true; 0xFF returns 0 on the deactivated drive; recorded through sceUmdWaitDriveStatCB)
   - Evidence: tests/native/hle_thread_selftest.c:test_wc_umd_wait_drive_stat
+  - Evidence: tests/native/hle_thread_selftest.c:test_wc_umd_wait_any_state
 - **`h_UmdWaitDriveStatWithTimer`** (`sceUmd`): `sceUmdWaitDriveStatWithTimer` (0x56202973)
   - Limitation: as sceUmdWaitDriveStat; the timeout rounding follows the recorded buckets, not a measured rule (#341)
   - Evidence: PSPAutotests tests/umd/api/api.expected (as sceUmdWaitDriveStat; a timeout of 0 waits until cancelled; timeouts of 5 to 200 us end after about 250 us with 0x800201A8)
+  - Evidence: PSPAutotests tests/umd/wait/wait.expected and tests/umd/callbacks/umd.expected (a wait ends when any of its states is true; 0xFF returns 0 on the deactivated drive; recorded through sceUmdWaitDriveStatCB)
   - Evidence: tests/native/hle_thread_selftest.c:test_wc_umd_wait_drive_stat
+  - Evidence: tests/native/hle_thread_selftest.c:test_wc_umd_wait_any_state
 - **`h_DlgGetStatus`** (`sceUtility`): `sceUtilitySavedataGetStatus` (0x8874dbe0)
   - Limitation: this savedata GetStatus covers one measured sequence only: with no InitStart of any utility dialog in the process, GetStatus, Update(1), GetStatus, ShutdownStart, GetStatus, ShutdownStart and GetStatus are called in that order and its four calls in the sequence (the first call, and the calls after Update(1), after the first ShutdownStart and after the second) each return 0x80110005 (WRONG_TYPE); PSP-HLE-UTILITY-NONE-001 recorded that on one PSP-3000 (system software 6.61) in one launch from the XMB context (boot 115), and the selftest reaches the state by a synthetic reset, not a fresh process; the record measures nothing after an InitStart, so every result the handler returns then (in the INIT, RUNNING, FINISHED and SHUTDOWN states and at NONE after use) and their timing are unmeasured by it and not reviewed here; it does not measure the game context either, in which the runtime starts its programs, or the answer once another dialog kind holds the slot, so both are unmeasured for this handler; the sequence's other calls belong to separate handlers, reviewed on the same cell for their own calls only (#2807)
   - Evidence: docs/HARDWARE_ORACLE.md (PSP-HLE-UTILITY-NONE-001: utility-none-savedata)

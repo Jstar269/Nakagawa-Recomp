@@ -1136,20 +1136,20 @@ static void dump_fb_fmt(const char *path, uint32_t fbaddr, int fmt, uint32_t str
  * both CONFORMS). Nothing downstream runs on that path -- no thread blocks on
  * VBLANK_WAIT_OBJ and scheduler virtual time is untouched.
  *
- * Still NOT modelled, and deliberately so: the interrupt-context split, where
- * sceDisplayWaitVblank succeeds with 1 (L323) while sceDisplayWaitVblankStart
- * returns ILLEGAL_CONTEXT (L325). Those cells are `NOT RUN` against this runtime
- * in docs/PSP_INTR_WAITS_MATRIX.md and belong to the interrupt-context work.
+ * The interrupt-context split: in an interrupt handler sceDisplayWaitVblank[CB] returns 1
+ * (L323, L324: display_wait_vblank_in_interrupt) while the WaitVblankStart forms return
+ * ILLEGAL_CONTEXT (L325, L326, L328, L330: hle_wait_refused).
  * The callback variants below use the same measured wait split, while the
  * scheduler keeps servicing callbacks until a delivered VBLANK satisfies it. */
 static uint32_t h_DisplayWaitVblankStart(CpuState *s) {
     (void)s;
     if (ge_log_on()) fprintf(stderr, "HLE: WaitVblankStart (vcount=%u)\n", s_vcount);
-    if (!sched_wait_permitted()) {
+    const uint32_t refused = hle_wait_refused();
+    if (refused) {
         /* Both flip-wait skips fall back here when waiting is forbidden. Reaching the call
          * ends the caller's pad measurement even though it never enters sched_vblank_block. */
         sr_enhancement_update_waits();
-        return SCE_KERNEL_ERROR_CAN_NOT_WAIT;
+        return refused;
     }
     sched_wait_vblank_start();
     return 0;
@@ -1217,7 +1217,8 @@ static uint32_t display_wait_vblank_start_periods(uint32_t periods, int callback
          * tests/display/vblankmulti.expected adds -1 and 0x80000000: the count is a signed int. */
         return 0x800001feu;
     }
-    if (!sched_wait_permitted()) return SCE_KERNEL_ERROR_CAN_NOT_WAIT;
+    const uint32_t refused = hle_wait_refused();
+    if (refused) return refused;
     if (sched_current_uid() == 0u) return SCE_KERNEL_ERROR_CAN_NOT_WAIT;
     for (uint32_t period = 0; period < periods; period++) {
         if (!callbacks) sched_wait_vblank_start();
@@ -1234,9 +1235,21 @@ static uint32_t h_DisplayWaitVblankStartMultiCB(CpuState *s) {
     return display_wait_vblank_start_periods(A0, 1);
 }
 
+/* sceDisplayWaitVblank[CB] in an interrupt handler: 1 (waits.expected L323, L324). The recording
+ * was made in a VBLANK handler, so inside the vblank interval, where a thread gets 1 too. A GE
+ * signal handler can also run outside the interval; the PSP's answer there is not measured, so
+ * the run stops by name instead of reporting a wait that did not happen. */
+static uint32_t display_wait_vblank_in_interrupt(const char *name) {
+    if (ge_signal_handler_running() && !sched_display_is_vblank())
+        return hle_unmodelled_stop(name, "called outside the vblank interval while a GE signal "
+                                         "handler runs has no measured result");
+    return 1u;
+}
+
 static uint32_t h_DisplayWaitVblank(CpuState *s) {
     (void)s;
     if (ge_log_on()) fprintf(stderr, "HLE: WaitVblank (vcount=%u)\n", s_vcount);
+    if (sched_servicing_interrupts()) return display_wait_vblank_in_interrupt("sceDisplayWaitVblank");
     if (!sched_wait_permitted()) return SCE_KERNEL_ERROR_CAN_NOT_WAIT;
     /* 1 when the caller was already inside the interval and did not block. */
     return (uint32_t)sched_wait_vblank();
@@ -1244,13 +1257,15 @@ static uint32_t h_DisplayWaitVblank(CpuState *s) {
 
 static uint32_t h_DisplayWaitVblankStartCB(CpuState *s) {
     (void)s;
-    if (!sched_wait_permitted()) return SCE_KERNEL_ERROR_CAN_NOT_WAIT;
+    const uint32_t refused = hle_wait_refused();
+    if (refused) return refused;
     int result = sched_wait_vblank_cb(1);
     return result < 0 ? SCE_KERNEL_ERROR_CAN_NOT_WAIT : 0u;
 }
 
 static uint32_t h_DisplayWaitVblankCB(CpuState *s) {
     (void)s;
+    if (sched_servicing_interrupts()) return display_wait_vblank_in_interrupt("sceDisplayWaitVblankCB");
     if (!sched_wait_permitted()) return SCE_KERNEL_ERROR_CAN_NOT_WAIT;
     int result = sched_wait_vblank_cb(0);
     return result < 0 ? SCE_KERNEL_ERROR_CAN_NOT_WAIT : (uint32_t)result;

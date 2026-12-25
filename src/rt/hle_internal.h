@@ -125,8 +125,9 @@ typedef struct { uint32_t nid, target; } LateImportEntry;
 /* Partition metadata is kernel-owned. sceKernelGetBlockHeadAddr returns the first
  * caller-usable byte, so keep bookkeeping host-side: retail newlib immediately
  * writes malloc chunk metadata at the start of its UserSbrk block. */
-/* `high` marks a High block (sceKernelAllocMemoryBlock placement 1): it lives in the top-down
- * arena the thread stacks share (sched_partition_alloc_high) and goes back there when freed. */
+/* `high` marks a High block (sceKernelAllocMemoryBlock placement 1), or a Low block in a gap between
+ * High blocks (hle.c partition_gap_alloc_low): it lives in the top-down arena the thread stacks
+ * share (sched_partition_alloc_high) and goes back there when freed. */
 /* `part5` marks a block of partition 5, the volatile region (volatile_part_alloc). */
 typedef struct { uint32_t uid, addr, size, slot_size, prev, next; int high, part5; } Block;
 /* How many live partition blocks this runtime can record. A host table, not a PSP limit: a PSP
@@ -335,9 +336,10 @@ typedef struct {
     int host_served;
     uint32_t gp;
     const SrModuleCode *code;
-    /* The kernel's record of a guest-placed module, filled from its ELF and the loader's
-     * relocated image when it was placed (sceKernelQueryModuleInfo). has_info is 0 for a
-     * module placed any other way, which then has no such record. */
+    /* The kernel's record of a module whose image the runtime loaded, guest-placed or at its
+     * fixed address, filled from its ELF and the loader's relocated image
+     * (sceKernelQueryModuleInfo). has_info is 0 when there is no image or its headers are
+     * incomplete; the start-thread fields hold what the image declares either way. */
     int has_info;
     SrMainModuleRecord info;
 } LoadedModule;
@@ -359,6 +361,8 @@ typedef struct {
     uint32_t alloc_uid;
     int started;
     const SrModuleCode *code;   /* translation bound at base (guest-placed images only) */
+    int has_info;               /* LoadedModule.has_info and .info of a fixed-address image */
+    SrMainModuleRecord info;
 } PrxImage;
 #define SR_VAR_EXPORT_MAX 1024u
 #define SR_VAR_LINK_MAX 4096u
@@ -1198,6 +1202,7 @@ extern uint32_t sr_last_alloc_addr;
 void user_partition_init(void);
 extern Block s_blocks[HLE_MAX_PARTITION_BLOCKS];
 uint32_t user_partition_top(void);
+uint32_t partition_gap_bytes(uint32_t *largest);
 extern int s_nblocks;
 extern HleMemoryBlock s_memory_blocks[HLE_MAX_MEMORY_BLOCKS];
 extern FreeBlock s_free_blocks[HLE_MAX_FREE_BLOCKS];
@@ -1248,6 +1253,7 @@ void sreg_note_placeholder_read(int node, const char *caller);
 extern uint32_t s_ctrl_sampling_mode;
 extern uint32_t s_ctrl_sampling_cycle;
 __attribute__((format(printf, 2, 3))) uint32_t hle_unmodelled_stop(const char *import_name, const char *fmt, ...);
+uint32_t hle_wait_refused(void);   /* 0 when a call may wait here, else the PSP's refusal (hle.c) */
 const char *hle_import_name(uint32_t nid);
 unsigned hle_import_stop_issue(const char *import_name);
 int guest_cstr(uint32_t addr, char *out, int max);
@@ -1283,6 +1289,7 @@ size_t vpl_slot_count(void);
 VplPool *vpl_slot(size_t index);
 VplPool *vpl_new_slot(void);
 void vpl_table_reset(void);
+void tlspl_table_reset(void);   /* drops every thread-local pool; the caller resets the partition */
 void vpl_release(VplPool *p);
 VplPool *vpl_lookup(uint32_t uid);
 extern TlsplPool s_tlspls[TLSPL_MAX];
@@ -1301,6 +1308,10 @@ extern char s_loadexec_program_path[256];
 LoadedModule *find_loaded_module(uint32_t uid);
 LoadedModule *alloc_loaded_module_slot(void);
 void retire_loaded_module(LoadedModule *mod);
+int hle_module_release(LoadedModule *mod);
+int hle_module_release_failed_start(LoadedModule *mod);
+void hle_unlinked_import_forget_locked(uint32_t nid);
+void hle_unlinked_imports_reset(void);
 extern uint32_t s_last_prx_entry;
 extern uint32_t s_last_prx_stop;
 extern uint32_t s_last_prx_base;
@@ -1321,6 +1332,7 @@ void unload_prx_image(uint32_t base);
 int prx_image_bounds(uint32_t base, uint32_t *start_out, uint32_t *end_out);
 extern uint32_t s_psmfplayer_lib_version;
 int load_prx_image(const char *host_path, uint32_t base, const char *name);
+void module_info_from_image(LoadedModule *mod);
 int loadexec_module_file_matches_translation(const char *file);
 uint32_t load_module_by_guest_path(const char *path, uint32_t option);
 uint32_t h_ok(CpuState *s);
@@ -1588,7 +1600,8 @@ void ge_finish_release_owner(uint32_t owner);
 /* GE signal handlers (hle_route.c): run the signal function of callback `cbid` as
  * signal_func(id, signal_arg, a2), or stop the run by name where this runtime cannot take it.
  * Returns 1 when it ran and the run goes on, 0 after a stop. ge_signal_handler_running() is 1
- * while one runs (on any thread: a handler that blocks lets others run). */
+ * while one runs. The handler runs as an interrupt episode, so a thread it readies runs only
+ * after it: the caller makes that switch (hle_ge.c ge_signal_take_switch). */
 int ge_signal_callback_run(CpuState *s, uint32_t cbid, uint32_t behaviour, uint32_t id, uint32_t a2);
 int ge_signal_handler_running(void);
 int ge_finish_masked_pending(void);
@@ -1732,7 +1745,6 @@ uint32_t sr_alloc_block_at(uint32_t addr, uint32_t size, const char *name);
 extern CallbackEntry *s_callbacks;
 extern size_t s_callbacks_len;
 /* Callback dispatch passes in progress; the table is compacted only at 0 (hle_kernel_thread.c). */
-extern int s_callback_dispatch_depth;
 int sr_callback_find_in_table(uint32_t uid);
 void hle_register_osk_handlers(void);
 int sr_callback_table_unregister(uint32_t uid);

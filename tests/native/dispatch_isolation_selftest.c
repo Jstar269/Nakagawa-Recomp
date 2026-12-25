@@ -2703,6 +2703,18 @@ static void set_boot_event_file(const char *path) {
 #endif
 }
 
+/* The stop events in the file: the player names a run's end from them. */
+static int boot_event_file_stops(const char *path) {
+    static const char stop[] = "BOOT_EVENT phase=stop ";
+    char line[256];
+    int stops = 0;
+    FILE *events = fopen(path, "rb");
+    if (!events) return 0;
+    while (fgets(line, sizeof line, events)) stops += strncmp(line, stop, sizeof stop - 1u) == 0;
+    fclose(events);
+    return stops;
+}
+
 static void test_null_code_pointer_is_not_the_offset0_function(const char *self_path) {
     sr_mem_init();
     sr_exec_span_reset();
@@ -2921,7 +2933,19 @@ static void test_null_code_pointer_is_not_the_offset0_function(const char *self_
 /* The outer caller's site: jal HOSTRET_INTERP_RET ; nop. Only the recursive check runs it. */
 #define HOSTRET_OUTER_CALL_PC (HOSTRET_EXEC_START + 0x50u)
 #define HOSTRET_OUTER_RESUME (HOSTRET_OUTER_CALL_PC + 8u)   /* addiu v1, v1, 0x100 ; jr t1 ; nop */
-#define HOSTRET_EXEC_END     (HOSTRET_EXEC_START + 0x68u)
+/* #5913: an interpreted caller of the stray body: jal HOSTRET_STRAY_ENTRY ; nop. */
+#define HOSTRET_STRAY_CALL_PC (HOSTRET_EXEC_START + 0x70u)
+/* #5913: an interpreted caller of a native body with a frame: jal HOSTRET_FRAME_ENTRY ; nop.
+ * Its callee returns past the span or to code that stops: HOSTRET_FRAME_BAD (no instruction),
+ * HOSTRET_FRAME_NULL (jr zero ; nop) or HOSTRET_PAST_INTERP.
+ * HOSTRET_LOST_CALL_PC calls a native body that loses its call: jal HOSTRET_LOST_ENTRY ; nop. */
+#define HOSTRET_FRAME_ENTRY   0x00670050u
+#define HOSTRET_LOST_ENTRY    0x00670060u
+#define HOSTRET_FRAME_CALL_PC (HOSTRET_EXEC_START + 0x80u)
+#define HOSTRET_FRAME_BAD     (HOSTRET_EXEC_START + 0x90u)
+#define HOSTRET_FRAME_NULL    (HOSTRET_EXEC_START + 0xa0u)
+#define HOSTRET_LOST_CALL_PC  (HOSTRET_EXEC_START + 0xb0u)
+#define HOSTRET_EXEC_END      (HOSTRET_EXEC_START + 0xc0u)
 
 static void hostret_aot_body(CpuState *s) {
     s->r[2] = 0x11u;
@@ -2930,6 +2954,26 @@ static void hostret_aot_body(CpuState *s) {
 
 static void hostret_stray_body(CpuState *s) {
     SR_AOT_RETURN_CAPTURE(s, PROBE_RA);
+}
+
+/* A native caller with a stack frame, whose callee returns to an address that is no live call's
+ * resume. The frame is live again there, so the interpreted caller's boundary runs that address as
+ * the frame's continuation (sr_aot_return_boundary_end, unwinding 3), which stops. */
+static uint32_t hostret_frame_target;
+
+static void hostret_frame_body(CpuState *s) {
+    s->r[29] -= 0x10u;
+    s->r[31] = HOSTRET_RESUME;
+    if (sr_aot_return_boundary_begin(s, HOSTRET_RESUME, HOSTRET_CALL_PC, 1u)) return;
+    SR_AOT_RETURN_CAPTURE(s, hostret_frame_target);
+    if (sr_aot_return_boundary_end(s)) return;
+    s->r[3] += 1u;
+}
+
+/* A body that ends its caller's boundary: that end is AOT_RETURN_TRACKING_CORRUPT, whose fatal
+ * flow records no stop of its own. */
+static void hostret_lost_body(CpuState *s) {
+    (void)sr_aot_return_boundary_end(s);
 }
 
 /* A computed TAIL transfer out of a native body (emit_tail_transfer, resume form). */
@@ -2993,12 +3037,16 @@ static void hostret_setup(void) {
     own_synthetic_aot_word(HOSTRET_TAIL_ENTRY);
     own_synthetic_aot_word(HOSTRET_CALLER_ENTRY);
     own_synthetic_aot_word(HOSTRET_PAST_ENTRY);
+    own_synthetic_aot_word(HOSTRET_FRAME_ENTRY);
+    own_synthetic_aot_word(HOSTRET_LOST_ENTRY);
     own_synthetic_aot_word(PROBE_RA);
     sr_register(HOSTRET_AOT_ENTRY, hostret_aot_body);
     sr_register(HOSTRET_STRAY_ENTRY, hostret_stray_body);
     sr_register(HOSTRET_TAIL_ENTRY, hostret_tail_body);
     sr_register(HOSTRET_CALLER_ENTRY, hostret_caller_body);
     sr_register(HOSTRET_PAST_ENTRY, hostret_past_o_body);
+    sr_register(HOSTRET_FRAME_ENTRY, hostret_frame_body);
+    sr_register(HOSTRET_LOST_ENTRY, hostret_lost_body);
     sr_register(PROBE_RA, interp_handoff_body);
     MEM_W32(HOSTRET_INTERP, 0x24021234u);
     MEM_W32(HOSTRET_INTERP + 4u, 0x03e00008u);
@@ -3017,6 +3065,15 @@ static void hostret_setup(void) {
     MEM_W32(HOSTRET_OUTER_RESUME, 0x24630100u);
     MEM_W32(HOSTRET_OUTER_RESUME + 4u, 0x01200008u);
     MEM_W32(HOSTRET_OUTER_RESUME + 8u, 0x00000000u);
+    MEM_W32(HOSTRET_STRAY_CALL_PC, 0x0c000000u | ((HOSTRET_STRAY_ENTRY >> 2) & 0x03ffffffu));
+    MEM_W32(HOSTRET_STRAY_CALL_PC + 4u, 0x00000000u);
+    MEM_W32(HOSTRET_FRAME_CALL_PC, 0x0c000000u | ((HOSTRET_FRAME_ENTRY >> 2) & 0x03ffffffu));
+    MEM_W32(HOSTRET_FRAME_CALL_PC + 4u, 0x00000000u);
+    MEM_W32(HOSTRET_FRAME_BAD, 0xffffffffu);
+    MEM_W32(HOSTRET_FRAME_NULL, 0x00000008u);
+    MEM_W32(HOSTRET_FRAME_NULL + 4u, 0x00000000u);
+    MEM_W32(HOSTRET_LOST_CALL_PC, 0x0c000000u | ((HOSTRET_LOST_ENTRY >> 2) & 0x03ffffffu));
+    MEM_W32(HOSTRET_LOST_CALL_PC + 4u, 0x00000000u);
     CHECK(sr_exec_span_register(HOSTRET_EXEC_START, HOSTRET_EXEC_END),
           "host-return executable span registration failed");
 }
@@ -3037,6 +3094,136 @@ static int run_host_tail_return_child(void) {
     dispatch_from_host(&s, HOSTRET_TAIL_ENTRY);
     return s.r[2] == 0x1234u && s.flow_kind == SR_FLOW_NONE &&
            sr_aot_return_boundary_top == NULL ? 0 : 98;
+}
+
+/* The stops of the linked-call tracking itself. Each native body breaks the tracking one way and
+ * goes on as a generated body does. */
+#define TRACKING_AOT_ENTRY  0x00672000u   /* 0x10 apart, in tracking_stops' order */
+#define TRACKING_EXEC_START 0x00672100u   /* 0x10 apart: jal the body ; nop */
+
+/* A call ends that nothing began: its caller's record is gone at the caller's own end. */
+static void tracking_lost_body(CpuState *s) {
+    s->pc = s->r[31];
+    (void)sr_aot_return_boundary_end(s);
+}
+
+/* The record on top belongs to another CPU state. */
+static void tracking_other_state_body(CpuState *s) {
+    static CpuState other;
+    CHECK(!sr_aot_return_boundary_begin(&other, PROBE_RA, PROBE_PC, 1u), "the call did not begin");
+    (void)sr_aot_return_boundary_end(s);
+}
+
+/* A callback ends the interrupted code's call. */
+static void tracking_scope_pop_body(CpuState *s) {
+    SrAotReturnBoundaryScope scope;
+    sr_aot_return_boundary_scope_begin(&scope);
+    (void)sr_aot_return_boundary_end(s);
+    (void)sr_aot_return_boundary_scope_end(s, &scope, "synthetic callback");
+}
+
+/* A callback returns with a call of its own still open. */
+static void tracking_scope_corrupt_body(CpuState *s) {
+    SrAotReturnBoundaryScope scope;
+    sr_aot_return_boundary_scope_begin(&scope);
+    CHECK(!sr_aot_return_boundary_begin(s, PROBE_RA, PROBE_PC, 1u), "the call did not begin");
+    (void)sr_aot_return_boundary_scope_end(s, &scope, "synthetic callback");
+}
+
+/* A full record stack that cannot grow: twice its capacity is past any allocation. The enclosing
+ * call then misses the record the stop discarded, which is the same stop. */
+static void tracking_unavailable_body(CpuState *s) {
+    SrAotReturnBoundaryStack full = { 0 };
+    full.depth = full.capacity = SIZE_MAX / 2u + 1u;
+    sr_aot_return_boundary_stack_swap(&full);
+    CHECK(sr_aot_return_boundary_begin(s, PROBE_RA, PROBE_PC, 1u), "a full record stack grew");
+    CHECK(sr_aot_return_boundary_end(s), "the enclosing call went on after a stop");
+    sr_aot_return_boundary_stack_swap(&full);
+}
+
+static const struct {
+    RecompFn body;
+    const char *event;
+} tracking_stops[] = {
+    { tracking_lost_body, "boundary=aot-return-tracking-corrupt issue=1034\n" },
+    { tracking_other_state_body, "boundary=aot-return-tracking-corrupt issue=1034\n" },
+    { tracking_scope_pop_body, "boundary=aot-return-scope-pop issue=1034\n" },
+    { tracking_scope_corrupt_body, "boundary=aot-return-scope-corrupt issue=1034\n" },
+    { tracking_unavailable_body, "boundary=aot-return-tracking-unavailable issue=1034\n" },
+};
+
+/* The stop events in the file, and whether the first one ends in `want`. */
+static int tracking_stop_events(const char *path, const char *want, int *first_is) {
+    static const char stop[] = "BOOT_EVENT phase=stop reason=semantic-boundary ";
+    char line[256];
+    int stops = 0;
+    *first_is = 0;
+    FILE *events = fopen(path, "rb");
+    if (!events) return 0;
+    while (fgets(line, sizeof line, events)) {
+        if (strncmp(line, stop, sizeof stop - 1u) != 0) continue;
+        if (stops++ == 0) *first_is = strcmp(line + sizeof stop - 1u, want) == 0;
+    }
+    fclose(events);
+    return stops;
+}
+
+enum { TRACKING_STOPS = sizeof tracking_stops / sizeof tracking_stops[0] };
+
+/* Child: stop n under a translated host entry, or under an interpreted jal (n + TRACKING_STOPS).
+ * The run ends with status 1, here or where the interpreter's call finds the fatal flow. */
+static int run_tracking_stop_child(uint32_t n) {
+    sr_exec_span_reset();
+    for (uint32_t i = 0; i < TRACKING_STOPS; i++) {
+        const uint32_t entry = TRACKING_AOT_ENTRY + i * 0x10u;
+        own_synthetic_aot_word(entry);
+        sr_register(entry, tracking_stops[i].body);
+        MEM_W32(TRACKING_EXEC_START + i * 0x10u, 0x0c000000u | ((entry >> 2) & 0x03ffffffu));
+        MEM_W32(TRACKING_EXEC_START + i * 0x10u + 4u, 0x00000000u);
+    }
+    if (!sr_exec_span_register(TRACKING_EXEC_START, TRACKING_EXEC_START + TRACKING_STOPS * 0x10u))
+        return 97;
+    CpuState s = nullptr_state(PROBE_PC);
+    s.r[31] = SR_HOST_RETURN_PC;
+    const int result = n >= TRACKING_STOPS
+        ? dispatch_try(&s, TRACKING_EXEC_START + (n - TRACKING_STOPS) * 0x10u)
+        : dispatch_call_try(&s, TRACKING_AOT_ENTRY + n * 0x10u, SR_HOST_RETURN_PC);
+    return result == SR_GUEST_INTERP_FLOW_FATAL && s.flow_kind == SR_FLOW_FATAL &&
+           g_failures == 0 ? 1 : 98;
+}
+
+static void test_tracking_stops_reach_the_launcher_by_name(const char *self_path) {
+    char event_path[512];
+    snprintf(event_path, sizeof event_path, "%s.tracking-events.txt", self_path);
+    for (uint32_t i = 0; i < 2u * TRACKING_STOPS; i++) {
+        const int interpreted = i >= TRACKING_STOPS;
+        const char *event = tracking_stops[i % TRACKING_STOPS].event;
+        char mode[40];
+        snprintf(mode, sizeof mode, "--tracking-stop-child=%u", (unsigned)i);
+        remove(event_path);
+        set_boot_event_file(event_path);
+        const int child = run_dispatch_child(self_path, mode);
+        set_boot_event_file("");
+        int first_is = 0;
+        const int stops = tracking_stop_events(event_path, event, &first_is);
+        /* The first event is the stop's name. An interpreted caller's dispatch may add its own. */
+        CHECK(child == 1 && first_is && (interpreted || stops == 1),
+              "stop %u under %s caller: status=%d, %d stop event(s), the first is%s %s",
+              (unsigned)(i % TRACKING_STOPS), interpreted ? "an interpreted" : "a translated",
+              child, stops, first_is ? "" : " not", event);
+    }
+
+    /* A resume that finds another body than its frame names. */
+    remove(event_path);
+    set_boot_event_file(event_path);
+    const int child_status = run_dispatch_child(self_path, "--resume-fault-child");
+    set_boot_event_file("");
+    int first_is = 0;
+    const int stops = tracking_stop_events(event_path, "boundary=resume-fault issue=2172\n",
+                                           &first_is);
+    CHECK(child_status == 1 && stops == 1 && first_is,
+          "a resume fault was not recorded by name (status=%d stops=%d)", child_status, stops);
+    remove(event_path);
 }
 
 static void test_host_entries_return_through_the_host_return_address(const char *self_path) {
@@ -3067,6 +3254,85 @@ static void test_host_entries_return_through_the_host_return_address(const char 
           "a host-entered body that returned past the host was accepted (result=%d flow=%u)",
           result, s.flow_kind);
     sr_cpu_clear_flow(&s);
+
+    /* #5913: the same bad return under an interpreted caller is one stop with one name. The
+     * interpreter hands the fatal flow on, and its dispatch recorded that as a second stop,
+     * invalid-control-flow, which was the name left at the end. */
+    remove(event_path);
+    set_boot_event_file(event_path);
+    s = hostret_state();
+    result = dispatch_try(&s, HOSTRET_STRAY_CALL_PC);
+    CHECK(result == SR_GUEST_INTERP_FLOW_FATAL && s.flow_kind == SR_FLOW_FATAL &&
+              s.flow_target == PROBE_RA && sr_aot_return_boundary_top == NULL,
+          "a bad return under an interpreted caller did not stop (result=%d flow=%u target=0x%08x)",
+          result, s.flow_kind, s.flow_target);
+    CHECK(boot_event_file_stops(event_path) == 1 &&
+              boot_event_file_names(event_path, "boundary=aot-return-target-mismatch issue=1034"),
+          "one bad return recorded %d stops", boot_event_file_stops(event_path));
+    /* Two separate stops are both seen, the second one with the same target too. */
+    sr_cpu_clear_flow(&s);
+    s = hostret_state();
+    result = dispatch_try(&s, HOSTRET_STRAY_CALL_PC);
+    CHECK(result < 0 && boot_event_file_stops(event_path) == 2,
+          "a second, separate bad return left %d stops", boot_event_file_stops(event_path));
+    sr_cpu_clear_flow(&s);
+    /* And a stop of another kind after a named one keeps its own name. */
+    s = hostret_state();
+    result = dispatch_try(&s, HOSTRET_EXEC_END + 0x100u);
+    set_boot_event_file("");
+    CHECK(result == SR_GUEST_INTERP_NOT_EXECUTABLE && boot_event_file_stops(event_path) == 3 &&
+              boot_event_file_names(event_path, "boundary=target-not-executable issue=308"),
+          "a later stop was not recorded under its own name (result=%d stops=%d)", result,
+          boot_event_file_stops(event_path));
+    remove(event_path);
+
+    /* A native caller with a frame: the bad return runs the frame's continuation, which stops and
+     * names the stop before the fatal flow goes on to the interpreted caller. That is one stop too. */
+    static const struct { uint32_t target, flow_target; const char *event; } frame_stops[] = {
+        { HOSTRET_EXEC_END + 0x100u, HOSTRET_EXEC_END + 0x100u,
+          "boundary=target-not-executable issue=308" },
+        { HOSTRET_FRAME_BAD, HOSTRET_FRAME_BAD, "boundary=unsupported-interpreter-form issue=308" },
+        { HOSTRET_FRAME_NULL, HOSTRET_FRAME_NULL, "boundary=null-code-pointer issue=" },
+        { HOSTRET_PAST_INTERP, HOSTRET_OUTER_RESUME,
+          "boundary=aot-return-target-mismatch issue=1034" },
+    };
+    for (size_t i = 0; i < sizeof frame_stops / sizeof frame_stops[0]; i++) {
+        hostret_frame_target = frame_stops[i].target;
+        set_boot_event_file(event_path);
+        s = hostret_state();
+        /* A live call around it all, where HOSTRET_PAST_INTERP returns to: past its own call. */
+        s.r[11] = HOSTRET_OUTER_RESUME;
+        CHECK(!sr_aot_return_boundary_begin(&s, HOSTRET_OUTER_RESUME, HOSTRET_OUTER_CALL_PC, 1u),
+              "the enclosing call did not begin");
+        result = dispatch_try(&s, HOSTRET_FRAME_CALL_PC);
+        CHECK(sr_aot_return_boundary_end(&s), "the enclosing call went on after a stop");
+        set_boot_event_file("");
+        CHECK(result == SR_GUEST_INTERP_FLOW_FATAL && s.flow_kind == SR_FLOW_FATAL &&
+                  s.flow_target == frame_stops[i].flow_target && s.r[3] == 0u &&
+                  sr_aot_return_boundary_top == NULL,
+              "a bad return into a live frame did not stop (target=0x%08x result=%d flow=%u "
+              "flow_target=0x%08x)",
+              hostret_frame_target, result, s.flow_kind, s.flow_target);
+        CHECK(boot_event_file_stops(event_path) == 1 &&
+                  boot_event_file_names(event_path, frame_stops[i].event),
+              "a bad return into a live frame recorded %d stops, not one with %s",
+              boot_event_file_stops(event_path), frame_stops[i].event);
+        sr_cpu_clear_flow(&s);
+        remove(event_path);
+    }
+    /* A later flow with another target is recorded once, under its own name and not the last. */
+    set_boot_event_file(event_path);
+    s = hostret_state();
+    result = dispatch_try(&s, HOSTRET_LOST_CALL_PC);
+    set_boot_event_file("");
+    CHECK(result == SR_GUEST_INTERP_FLOW_FATAL && s.flow_target == HOSTRET_LOST_ENTRY &&
+              boot_event_file_stops(event_path) == 1 &&
+              boot_event_file_names(event_path,
+                                    "boundary=aot-return-tracking-corrupt issue=1034"),
+          "a lost call was not recorded once under its own name (result=%d stops=%d)", result,
+          boot_event_file_stops(event_path));
+    sr_cpu_clear_flow(&s);
+    remove(event_path);
 
     /* Interpreted body (an AOT gap at the entry): the same return, at the call boundary. */
     s = hostret_state();
@@ -3285,6 +3551,15 @@ int main(int argc, char **argv) {
         SR_AOT_RETURN_CAPTURE(&s, 0u);
         return 99; /* fail-open: generated code returned to address 0 */
     }
+    if (argc == 2 && strncmp(argv[1], "--tracking-stop-child=", 22) == 0)
+        return run_tracking_stop_child((uint32_t)strtoul(argv[1] + 22, NULL, 10));
+    if (argc == 2 && strcmp(argv[1], "--resume-fault-child") == 0) {
+        CpuState s = nullptr_state(PROBE_PC);
+        const SrResumeFrame frame = { .body = PROBE_RA, .pc = PROBE_RA };
+        sr_resume_request = &frame;
+        (void)sr_resume_take(&s, PROBE_PC);
+        return 99; /* fail-open: the wrong body took the frame */
+    }
     if (argc == 2 && strcmp(argv[1], "--null-callback-child") == 0) {
         sr_exec_span_reset();
         own_synthetic_aot_word(0u);
@@ -3335,6 +3610,7 @@ int main(int argc, char **argv) {
     test_dispatch_profiles_no_stale_pc();
     test_mem_watch_reports_overlapping_stores();
     test_null_code_pointer_is_not_the_offset0_function(argv[0]);
+    test_tracking_stops_reach_the_launcher_by_name(argv[0]);
     test_host_entries_return_through_the_host_return_address(argv[0]);
 
     if (g_failures != 0) {
