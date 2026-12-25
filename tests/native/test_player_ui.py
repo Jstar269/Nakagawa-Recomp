@@ -1541,7 +1541,7 @@ class PlayerUiDesignTokenTests(unittest.TestCase):
     DEFINE_SOURCES = ("src/ui/nk_ui_theme.h", "src/ui/nk_ui_waves.h")
     # WCAG large text is 24 px, or 18.66 px (14 pt) bold; these slots count as bold.
     BOLD_FONTS = {"NK_UI_FONT_BODY_SEMIBOLD", "NK_UI_FONT_DISPLAY_BOLD"}
-    TARGETS = {"text": 4.5, "large_text": 3.0, "focus": 3.0, "edge": 3.0}
+    TARGETS = {"text": 4.5, "large_text": 3.0, "focus": 4.5, "edge": 3.0}
     # Pairs drawn today below their target. The owner decides what changes; until then each
     # is pinned at its measured ratio, so a better or a worse colour fails here.
     KNOWN_SHORTFALLS = {
@@ -1748,6 +1748,29 @@ class PlayerUiDesignTokenTests(unittest.TestCase):
             self.assertIn(key, measured, f"known shortfall no longer listed in the record: {key}")
             self.assertEqual(round(measured[key][0], 2), ratio,
                              f"{key} ({reason}) measures {measured[key][0]:.2f}:1, recorded {ratio}:1")
+
+    def test_the_game_dialogs_cursor_meets_the_focus_target(self) -> None:
+        """#4573: the game's own dialogs, save list and keyboard draw their cursor as an edge in
+        the focus colour round an accent fill, on their own panel. It meets the ring's 4.5:1 on
+        each panel, the keyboard's see-through one over a white game picture included."""
+        theme = self.theme_values()
+        source = _c_code("src/rt/gpu_sdl3vk/ace_ui.c")
+        edges = re.findall(r"border_rgba = high_contrast \? theme->paper : theme->(\w+);", source)
+        self.assertEqual(sorted(edges), ["focus"] * 3 + ["line_strong"] * 3,
+                         "three cursors (key, button, row) and the edges round three panels")
+        focus = wcag_luminance(self.rgba(theme["focus"])[:3])
+        dialog = re.search(r"style\.fill_rgba = theme->(\w+);", _c_function_body(source, "dialog_panel_begin"))
+        keyboard = re.search(r"panel_style\.fill_rgba = faded\(theme->(\w+), ([0-9.]+)f\);",
+                             _c_function_body(source, "keyboard_layout"))
+        self.assertIsNotNone(dialog, "the dialogs' panel fill")
+        self.assertIsNotNone(keyboard, "the keyboard's panel fill")
+        assert dialog and keyboard
+        alpha = float(keyboard.group(2))
+        over_white = [c * alpha + 255.0 * (1.0 - alpha) for c in self.rgba(theme[keyboard.group(1)])[:3]]
+        for what, ground in (("a dialog's panel", self.rgba(theme[dialog.group(1)])[:3]),
+                             ("the keyboard's panel over a white picture", over_white),
+                             ("a key beside it", self.rgba(theme["surface_high"])[:3])):
+            self.assertGreaterEqual(wcag_contrast(focus, wcag_luminance(ground)), self.TARGETS["focus"], what)
 
     def test_disc_id_art_caption_and_overlay_footnotes_meet_the_text_target(self) -> None:
         """#4543: a game card's disc ID, the art placeholder's caption and the in-game overlay's
@@ -5451,6 +5474,42 @@ class NativePlayerUiTests(unittest.TestCase):
                 self.assertEqual([view for view, _ in self.screens(run)],
                                  ["settings", "online_settings"])
                 self.assert_nothing_on(run)
+
+    @staticmethod
+    def settings_sentences(run: dict[str, object]) -> list[str]:
+        """What the line above the main Settings page's prompt bar said, each time it changed,
+        without the empty line of the first frame, before anything has focus."""
+        said = re.findall(r"^\[PLAYER_UI_TEST\] settings_help text=(.*?)\r?$", str(run["stdout"]), re.M)
+        return said[1:] if said and not said[0] else said
+
+    def test_next_ui_settings_says_what_the_row_does(self) -> None:
+        """#4546: the main Settings page says in one sentence what the row the player is at does.
+        It follows the arrow keys, a controller and the mouse, a key takes over from a mouse that
+        rests on a row, and the page's buttons, which are no settings, say nothing. Under touch,
+        which shows no focus, it is empty until a row is touched and then stays with it."""
+        catalog = (ROOT / "src/ui/nk_ui_text.h").read_text(encoding="utf-8")
+        rows = dict(re.findall(r'^#define NK_UI_EN_SETTINGS_HELP_(\w+) "(.*)"$', catalog, re.M))
+        self.assertEqual(len(set(rows.values())), len(rows), "no two rows share a sentence")
+        self.assertGreaterEqual(len(rows), 15)
+        focus = self.SETTINGS_FOCUS
+        run = self.next_ui_run("settings", (
+            "WAIT_LAID_OUT=5000", "KEY_DOWN", "WAIT_MS=60", "PAD_DPAD_DOWN", "WAIT_MS=60",
+            f"MOUSE_ON={focus['launcher_music']}", "WAIT_MS=60", "KEY_DOWN", "WAIT_MS=60",
+            f"MOUSE_ON={focus['save_backups_up']}", "WAIT_MS=60") + self.TO_SETTINGS_BUTTONS +
+            ("WAIT_MS=200",))
+        self.assertEqual(self.settings_sentences(run)[:7], [
+            rows["RESOLUTION"], rows["VSYNC"], rows["GAME_FULLSCREEN"], rows["LAUNCHER_MUSIC"],
+            rows["SCALING"], rows["SAVE_BACKUPS"], rows["PLAY_MODE"]])
+        self.assertEqual(self.settings_sentences(run)[-1], "", "a page button says nothing")
+        # The tap at the prompt bar's empty left end makes touch the active input.
+        touched = self.next_ui_run("settings", (
+            "WAIT_LAID_OUT=5000", "MOUSE_MOVE=100,692", "TOUCH_DOWN", "TOUCH_UP", "WAIT_MS=200",
+            f"MOUSE_ON={focus['vsync']}", "TOUCH_DOWN", "TOUCH_UP", "WAIT_MS=200",
+            f"MOUSE_ON={focus['music_volume_up']}", "TOUCH_DOWN", "TOUCH_UP", "WAIT_MS=200"))
+        said = self.settings_sentences(touched)
+        self.assertEqual(said[0], rows["RESOLUTION"], "before the first touch, focus names the row")
+        self.assertEqual([said[1], said[-1]], ["", rows["MUSIC_VOLUME"]])
+        self.assertIn(rows["VSYNC"], said)
 
     def press_then_change_page(self, start_view: str, press: int, change: tuple[str, ...],
                                release: int, *, env: dict[str, str] | None = None,

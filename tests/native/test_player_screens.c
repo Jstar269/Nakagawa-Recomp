@@ -11123,7 +11123,8 @@ static void test_online_play_picker_rows(void) {
                        2026-11-20: the own row's note was under its ring). */
                     if (reachable &&
                         ring_crosses_other_text(draw, controls[c], rect,
-                                                NK_UI_FOCUS_RING_GAP + NK_UI_FOCUS_RING_WIDTH)) {
+                                                NK_UI_FOCUS_RING_GAP + NK_UI_FOCUS_RING_WIDTH +
+                                                NK_UI_FOCUS_RING_EDGE)) {
                         fprintf(stderr, "  with focus on %08X\n", (unsigned)controls[c]);
                         ring_clear = false;
                     }
@@ -13780,13 +13781,377 @@ static void test_settings_main_rows_stay_level(int w, int h, int pct) {
     }
 }
 
+/* What the line above the prompt bar says in this frame, "" for nothing. */
+static const char *settings_help_text(const NkUiDrawList *draw) {
+    static char words[512];
+    (void)draw_text_of(draw, PLAYER_UI_ID_SETTINGS_HELP, words, sizeof(words));
+    return words;
+}
+
+static const NkUiDrawList *settings_main_frame(NkUi *ui, const PlayerUiSettingsModel *model) {
+    nk_ui_begin(ui, 0.0);
+    (void)player_ui_screen_settings(ui, model);
+    return end_frame(ui);
+}
+
+static void push_pointer_to(NkUi *ui, float x, float y, bool down) {
+    NkUiEvent event = {0};
+    event.type = NK_UI_EV_POINTER;
+    event.x = x;
+    event.y = y;
+    event.down = down;
+    nk_ui_push_event(ui, &event);
+}
+
+/* Every control of the main page's rows, and its own row's sentence in the catalog. */
+static const struct {
+    NkUiId control;
+    const char *sentence;
+} k_settings_help[] = {
+    {PLAYER_UI_ID_SETTINGS_RESOLUTION, NK_UI_STR(SETTINGS_HELP_RESOLUTION)},
+    {PLAYER_UI_ID_SETTINGS_VSYNC, NK_UI_STR(SETTINGS_HELP_VSYNC)},
+    {PLAYER_UI_ID_SETTINGS_FULLSCREEN, NK_UI_STR(SETTINGS_HELP_GAME_FULLSCREEN)},
+    {PLAYER_UI_ID_SETTINGS_SCALING, NK_UI_STR(SETTINGS_HELP_SCALING)},
+    {PLAYER_UI_ID_SETTINGS_ACE_OPEN, NK_UI_STR(SETTINGS_HELP_PLAY_MODE)},
+    {PLAYER_UI_ID_SETTINGS_SAVE_BACKUPS_DOWN, NK_UI_STR(SETTINGS_HELP_SAVE_BACKUPS)},
+    {PLAYER_UI_ID_SETTINGS_SAVE_BACKUPS_UP, NK_UI_STR(SETTINGS_HELP_SAVE_BACKUPS)},
+    {PLAYER_UI_ID_SETTINGS_VOLUME_DOWN, NK_UI_STR(SETTINGS_HELP_GAME_VOLUME)},
+    {PLAYER_UI_ID_SETTINGS_VOLUME_UP, NK_UI_STR(SETTINGS_HELP_GAME_VOLUME)},
+    {PLAYER_UI_ID_SETTINGS_LAUNCHER_FULLSCREEN, NK_UI_STR(SETTINGS_HELP_LAUNCHER_FULLSCREEN)},
+    {PLAYER_UI_ID_SETTINGS_ACCESSIBILITY, NK_UI_STR(SETTINGS_HELP_ACCESSIBILITY)},
+    {PLAYER_UI_ID_SETTINGS_UI_SOUNDS, NK_UI_STR(SETTINGS_HELP_MENU_SOUNDS)},
+    {PLAYER_UI_ID_SETTINGS_CONTROLLER, NK_UI_STR(SETTINGS_HELP_CONTROLS)},
+    {PLAYER_UI_ID_SETTINGS_UPDATES, NK_UI_STR(SETTINGS_HELP_UPDATES)},
+    {PLAYER_UI_ID_SETTINGS_LAUNCHER_MUSIC, NK_UI_STR(SETTINGS_HELP_LAUNCHER_MUSIC)},
+    {PLAYER_UI_ID_SETTINGS_MUSIC_VOLUME_DOWN, NK_UI_STR(SETTINGS_HELP_MUSIC_VOLUME)},
+    {PLAYER_UI_ID_SETTINGS_MUSIC_VOLUME_UP, NK_UI_STR(SETTINGS_HELP_MUSIC_VOLUME)},
+    {PLAYER_UI_ID_SETTINGS_GAME_MUSIC, NK_UI_STR(SETTINGS_HELP_GAME_PAGE_MUSIC)},
+};
+
+/* Whether the line's text on screen is this catalog sentence: a wrapped line is drawn with its
+   breaks, so white space counts as one space. */
+static bool settings_help_is(const char *drawn, const char *sentence) {
+    for (;;) {
+        const bool gap_a = *drawn == ' ' || *drawn == '\n';
+        const bool gap_b = *sentence == ' ' || *sentence == '\n';
+        if (gap_a != gap_b) return false;
+        while (*drawn == ' ' || *drawn == '\n') ++drawn;
+        while (*sentence == ' ' || *sentence == '\n') ++sentence;
+        if (*drawn != *sentence) return false;
+        if (*drawn == '\0') return true;
+        ++drawn;
+        ++sentence;
+    }
+}
+
+/* #4546: at w x h with pct text the line above the prompt bar names what each row of the main
+   Settings page does. The rows are the ones the page lays out (its row boxes, one per id step),
+   not a list kept here: a row added without its own sentence fails. Each row's control pins it
+   to its sentence in the catalog (k_settings_help). With and without the
+   display rate's advice and a warning over the page, every row is in view whole at rest, the
+   sentence shows whole between the page and the prompt bar, and the line keeps its height. */
+static void test_settings_main_help(int w, int h, int pct) {
+    enum { ROW_STEPS = 0x100 / 4 };
+    static const char *const notices[] = {
+        NULL, NULL, "The settings could not be saved. Check that the disk is not full and try again."};
+    const NkUiId body = NK_UI_ID(NK_UI_ID_SCREEN_SETTINGS, 0x000020u);
+    const NkUiId prompts = NK_UI_ID(NK_UI_ID_SCREEN_SETTINGS, 0x000040u);
+    const NkUiId strip = NK_UI_ID(NK_UI_ID_SCREEN_SETTINGS, 0x000060u);
+    const NkUiId row_base = NK_UI_ID(NK_UI_ID_SCREEN_SETTINGS, 0x000100u);
+    for (int variant = 0; variant < 3; ++variant) {
+        NkUiTextBackend text = screen_test_text_backend();
+        PlayerUiSettingsModel model;
+        char said[ROW_STEPS][512];
+        NkUiRect rows[ROW_STEPS];
+        NkUiRect page = {0}, line = {0}, bar = {0};
+        NkUiPrefs prefs = {0};
+        size_t count = 0u;
+        NkUi *ui = settings_main_ui(w, h, pct, &model, &text, NULL);
+        CHECK(ui != NULL, "create the Settings page for its rows' sentences");
+        if (ui == NULL) return;
+        prefs.reduce_motion = true;
+        model.display_refresh_hz = variant == 1 ? 144.0 : 60.0;
+        model.notice = notices[variant];
+        for (int frame = 0; frame < 3; ++frame) (void)settings_main_frame(ui, &model);
+        CHECK(nk_ui_element_rect(ui, body, &page) && nk_ui_element_rect(ui, strip, &line) &&
+                  nk_ui_element_rect(ui, prompts, &bar) && line.y >= page.y + page.h &&
+                  line.y + line.h <= bar.y,
+              "the sentence's line lies between the page and the prompt bar");
+        for (uint32_t k = 0u; k < ROW_STEPS; ++k) {
+            NkUiRect at = {0};
+            bool clipped = true;
+            NkUiRect drawn = {0};
+            NkUiRect after = {0};
+            const NkUiDrawList *draw;
+            if (!nk_ui_element_rect(ui, row_base + k * 4u, &at) || at.h <= 0.0f) continue;
+            if (!rect_inside(at, page)) {
+                fprintf(stderr, "FAIL: %dx%d at %d%%, variant %d: row %u is not in view at rest\n", w, h,
+                        pct, variant, (unsigned)k);
+                ++failures;
+                continue;
+            }
+            /* The pointer over the row's name, not its button: the next frame says it. */
+            push_pointer_to(ui, at.x + 4.0f, at.y + at.h * 0.5f, false);
+            draw = settings_main_frame(ui, &model);
+            (void)snprintf(said[count], sizeof(said[count]), "%s", settings_help_text(draw));
+            rows[count] = at;
+            if (said[count][0] == '\0') {
+                fprintf(stderr, "FAIL: %dx%d at %d%%: row %u says nothing\n", w, h, pct, (unsigned)k);
+                ++failures;
+            }
+            bool pinned = false;
+            for (size_t c = 0u; c < sizeof(k_settings_help) / sizeof(k_settings_help[0]); ++c) {
+                NkUiRect control = {0};
+                if (!nk_ui_element_rect(ui, k_settings_help[c].control, &control) ||
+                    !rect_inside(control, at)) {
+                    continue;
+                }
+                pinned = true;
+                if (!settings_help_is(said[count], k_settings_help[c].sentence)) {
+                    fprintf(stderr, "FAIL: row %u says \"%s\", not \"%s\"\n", (unsigned)k, said[count],
+                            k_settings_help[c].sentence);
+                    ++failures;
+                }
+            }
+            if (!pinned) {
+                fprintf(stderr, "FAIL: row %u has no control in k_settings_help\n", (unsigned)k);
+                ++failures;
+            }
+            for (size_t other = 0u; other < count; ++other) {
+                if (strcmp(said[other], said[count]) == 0) {
+                    fprintf(stderr, "FAIL: row %u shares \"%s\" with another row\n", (unsigned)k, said[count]);
+                    ++failures;
+                }
+            }
+            CHECK(drawn_text_rect(ui, draw, w, PLAYER_UI_ID_SETTINGS_HELP, &drawn, &clipped) && !clipped &&
+                      rect_inside(drawn, line) && strstr(said[count], "\xE2\x80\xA6") == NULL,
+                  "the sentence shows whole, wrapped inside its line");
+            CHECK(nk_ui_element_rect(ui, strip, &after) && after.y == line.y && after.h == line.h,
+                  "the line keeps its place and height whichever sentence it shows");
+            ++count;
+        }
+        CHECK(count >= 15u, "the page lays out its rows where this test looks for them");
+        /* A key ends the pointer's say: from here focus names the row, in the frame it moves. */
+        for (int column = 0; column < 2; ++column) {
+            size_t named = 0u;
+            nk_ui_focus(ui, column == 0 ? PLAYER_UI_ID_SETTINGS_RESOLUTION : PLAYER_UI_ID_SETTINGS_VOLUME_UP);
+            (void)settings_main_frame(ui, &model);
+            nk_ui_scroll_to(ui, body, 0.0f);
+            (void)settings_main_frame(ui, &model);
+            for (int step = 0; step < 12; ++step) {
+                const NkUiDrawList *draw;
+                const char *expected = "";
+                NkUiRect control = {0};
+                NkUiScrollState scroll = {0};
+                push_nav(ui, NK_UI_DIR_DOWN);
+                draw = settings_main_frame(ui, &model);
+                (void)nk_ui_scroll_state(ui, body, &scroll);
+                CHECK(nk_ui_element_rect(ui, nk_ui_focused(ui), &control), "a move lands on a control");
+                control.y += scroll.offset;
+                for (size_t r = 0u; r < count; ++r) {
+                    if (rect_inside(control, rows[r])) {
+                        expected = said[r];
+                        ++named;
+                    }
+                }
+                if (strcmp(settings_help_text(draw), expected) != 0) {
+                    fprintf(stderr, "FAIL: %dx%d at %d%%: focus on 0x%X says \"%s\", not \"%s\"\n", w, h, pct,
+                            (unsigned)nk_ui_focused(ui), settings_help_text(draw), expected);
+                    ++failures;
+                }
+            }
+            CHECK(named >= 5u, "Down walks the card's rows");
+        }
+        /* Both buttons of a level row count as its row. */
+        for (size_t c = 0u; c < sizeof(k_settings_help) / sizeof(k_settings_help[0]); ++c) {
+            const char *shown;
+            nk_ui_focus(ui, k_settings_help[c].control);
+            shown = settings_help_text(settings_main_frame(ui, &model));
+            if (nk_ui_focused(ui) != k_settings_help[c].control ||
+                !settings_help_is(shown, k_settings_help[c].sentence)) {
+                fprintf(stderr, "FAIL: %dx%d at %d%%: focus on 0x%X says \"%s\", not \"%s\"\n", w, h, pct,
+                        (unsigned)k_settings_help[c].control, shown, k_settings_help[c].sentence);
+                ++failures;
+            }
+        }
+        nk_ui_scroll_to(ui, body, 0.0f);
+        (void)settings_main_frame(ui, &model);
+        /* Touch shows no focus, so the line is empty until a row is touched, then keeps that
+           row's sentence, also after the finger is gone, until another row is touched. */
+        prefs.touch = true;
+        nk_ui_set_prefs(ui, &prefs);
+        nk_ui_focus(ui, PLAYER_UI_ID_SETTINGS_RESOLUTION);
+        CHECK(settings_help_text(settings_main_frame(ui, &model))[0] == '\0', "touch: no row touched yet, no sentence");
+        for (size_t r = 1u; count >= 3u && r < 3u; ++r) {
+            NkUiEvent leave = {0};
+            const NkUiDrawList *draw;
+            leave.type = NK_UI_EV_POINTER_LEAVE;
+            push_pointer_to(ui, rows[r].x + rows[r].w - 8.0f, rows[r].y + rows[r].h * 0.5f, true);
+            (void)settings_main_frame(ui, &model);
+            push_pointer_to(ui, rows[r].x + rows[r].w - 8.0f, rows[r].y + rows[r].h * 0.5f, false);
+            nk_ui_push_event(ui, &leave);
+            for (int frame = 0; frame < 2; ++frame) draw = settings_main_frame(ui, &model);
+            CHECK(strcmp(settings_help_text(draw), said[r]) == 0, "touch: the line stays with the row last touched");
+        }
+        /* The player opens another page and comes back: no row of this visit was touched yet. */
+        model.page = PLAYER_UI_SETTINGS_PAGE_ACCESSIBILITY;
+        for (int frame = 0; frame < 2; ++frame) (void)settings_main_frame(ui, &model);
+        model.page = PLAYER_UI_SETTINGS_PAGE_MAIN;
+        for (int frame = 0; frame < 2; ++frame) {
+            CHECK(settings_help_text(settings_main_frame(ui, &model))[0] == '\0',
+                  "touch: back on the page, the line is empty until a row is touched");
+        }
+        nk_ui_destroy(ui);
+    }
+}
+
+/* #4546: a row scrolled out of the page, under the line or under the top bar, does not answer
+   for a pointer that is over them. A long warning makes the page scroll past both edges. */
+static void test_settings_help_pointer_keeps_to_the_page(void) {
+    const NkUiId body = NK_UI_ID(NK_UI_ID_SCREEN_SETTINGS, 0x000020u);
+    const NkUiId row_base = NK_UI_ID(NK_UI_ID_SCREEN_SETTINGS, 0x000100u);
+    NkUiTextBackend text = screen_test_text_backend();
+    PlayerUiSettingsModel model;
+    char notice[1024] = "";
+    NkUiRect page = {0};
+    NkUiScrollState scroll = {0};
+    bool above = false;
+    bool below = false;
+    NkUi *ui = settings_main_ui(960, 540, 150, &model, &text, NULL);
+    CHECK(ui != NULL, "create the Settings page for the pointer at its edges");
+    if (ui == NULL) return;
+    while (strlen(notice) + 64u < sizeof(notice)) {
+        strcat(notice, "The settings could not be saved. ");
+    }
+    model.notice = notice;
+    nk_ui_focus(ui, PLAYER_UI_ID_SETTINGS_DONE);
+    for (int frame = 0; frame < 3; ++frame) (void)settings_main_frame(ui, &model);
+    CHECK(nk_ui_element_rect(ui, body, &page) && nk_ui_scroll_state(ui, body, &scroll),
+          "the page is laid out");
+    for (float offset = 0.0f; offset <= scroll.max_offset; offset += 8.0f) {
+        nk_ui_scroll_to(ui, body, offset);
+        for (int frame = 0; frame < 2; ++frame) (void)settings_main_frame(ui, &model);
+        for (uint32_t k = 0u; k < 0x100u / 4u; ++k) {
+            NkUiRect at = {0};
+            if (!nk_ui_element_rect(ui, row_base + k * 4u, &at) || at.h <= 0.0f) continue;
+            for (int edge = 0; edge < 2; ++edge) {
+                const float y = edge == 0 ? page.y - 2.0f : page.y + page.h + 2.0f;
+                if (y <= at.y || y >= at.y + at.h) continue;
+                *(edge == 0 ? &above : &below) = true;
+                push_pointer_to(ui, at.x + 4.0f, y, false);
+                CHECK(settings_help_text(settings_main_frame(ui, &model))[0] == '\0',
+                      "a row scrolled out of the page says nothing for a pointer past its edge");
+            }
+        }
+    }
+    CHECK(above && below, "rows were scrolled past both edges of the page");
+    nk_ui_destroy(ui);
+}
+
+/* Whether any piece of the ring round control `id` is cut by a list's or a page's edge. */
+static bool ring_is_cut(const NkUiDrawList *draw, NkUiId id) {
+    bool drawn = false;
+    for (uint32_t i = 0u; draw != NULL && i < draw->ncmd; ++i) {
+        const NkUiDrawCmd *cmd = &draw->cmd[i];
+        if (cmd->kind != NK_UI_DRAW_BORDER || cmd->element_id != id) continue;
+        drawn = true;
+        if (cmd->clip[0] > cmd->bounds[0] || cmd->clip[1] > cmd->bounds[1] ||
+            cmd->clip[2] < cmd->bounds[2] || cmd->clip[3] < cmd->bounds[3]) {
+            return true;
+        }
+    }
+    return !drawn;
+}
+
+/* #4573: the ring's dark edge reaches 1 px further than the accent. Walking a page from its
+   top to its end and back, the ring shows whole on every control: the first and last rows of
+   a list, the library's tiles and the page's own buttons. */
+static void test_focus_ring_shows_whole(void) {
+    static const FlowCase pages[] = {FLOW_SETTINGS, FLOW_SETTINGS_ACE, FLOW_SETTINGS_ONLINE,
+                                     FLOW_SETTINGS_ONLINE_PLAY_SERVERS, FLOW_PAGE_CHEATS};
+    static const struct { int w, h, pct; } sizes[] = {{1280, 720, 100}, {960, 540, 150}, {640, 480, 150}};
+    const int saved = g_flow_text_size_pct;
+    for (size_t s = 0; s < sizeof(sizes) / sizeof(sizes[0]); ++s) {
+        const int w = sizes[s].w, h = sizes[s].h;
+        g_flow_text_size_pct = sizes[s].pct;
+        for (size_t p = 0; p < sizeof(pages) / sizeof(pages[0]); ++p) {
+            NkUi *ui = NULL;
+            NkUiPrefs prefs = {0};
+            size_t walked = 0u;
+            (void)flow_case_layout(pages[p], w, h, &ui);
+            if (ui == NULL) continue;
+            prefs.reduce_motion = true;
+            nk_ui_set_prefs(ui, &prefs);
+            for (int step = 0; step < 80; ++step) {
+                const NkUiDrawList *draw = NULL;
+                const NkUiId before = nk_ui_focused(ui);
+                push_nav(ui, step < 40 ? NK_UI_DIR_DOWN : NK_UI_DIR_UP);
+                for (int frame = 0; frame < 3; ++frame) draw = flow_case_redraw(ui, pages[p], w, h);
+                const NkUiId now = nk_ui_focused(ui);
+                if (now != before) ++walked;
+                if (now != 0u && ring_is_cut(draw, now)) {
+                    fprintf(stderr, "FAIL: %dx%d at %d%%, page %d: the ring round 0x%X is cut\n", w, h,
+                            sizes[s].pct, (int)pages[p], (unsigned)now);
+                    ++failures;
+                }
+            }
+            CHECK(walked >= 4u, "the walk moves through the page's controls");
+            nk_ui_destroy(ui);
+        }
+    }
+    g_flow_text_size_pct = saved;
+    {
+        static const struct { int w, h; } windows[] = {{1280, 720}, {1280, 800}, {960, 540}, {640, 480}};
+        NkUiTextBackend text = screen_test_text_backend();
+        NkUiConfig config = {0};
+        config.host = NK_UI_HOST_LAUNCHER;
+        config.text = &text;
+        for (size_t s = 0; s < sizeof(windows) / sizeof(windows[0]); ++s) {
+            NkUiViewport vp = launcher_viewport(windows[s].w, windows[s].h, 1.0f);
+            const NkUiScale scale = nk_ui_scale_for_viewport(&vp);
+            PlayerUiLibraryModel model = {0};
+            NkUiPrefs prefs = {0};
+            NkUi *ui = screen_ui_create(&config);
+            CHECK(ui != NULL, "create the library's ring test");
+            if (ui == NULL) continue;
+            nk_ui_set_viewport(ui, &vp);
+            prefs.reduce_motion = true;
+            nk_ui_set_prefs(ui, &prefs);
+            model.titles = k_titles;
+            model.title_count = sizeof(k_titles) / sizeof(k_titles[0]);
+            model.logical_width = scale.logical_w;
+            model.logical_height = scale.logical_h;
+            model.page_size = player_ui_library_page_size(scale.logical_w, scale.logical_h, &model.columns);
+            for (size_t t = 0u; t < model.title_count && t < model.page_size; ++t) {
+                const NkUiDrawList *draw = NULL;
+                const NkUiId tile = PLAYER_UI_ID_LIBRARY_ITEM((NkUiId)t);
+                nk_ui_focus(ui, tile);
+                for (int frame = 0; frame < 3; ++frame) {
+                    nk_ui_begin(ui, 0.0);
+                    (void)player_ui_screen_library(ui, &model);
+                    draw = end_frame(ui);
+                }
+                if (nk_ui_focused(ui) == tile && ring_is_cut(draw, tile)) {
+                    fprintf(stderr, "FAIL: %dx%d: the ring round library tile %u is cut\n",
+                            windows[s].w, windows[s].h, (unsigned)t);
+                    ++failures;
+                }
+            }
+            nk_ui_destroy(ui);
+        }
+    }
+}
+
 /* #4530: a switch takes the place of a button and changes nothing else about the page. Every
    row, control, caption line and page button of the main Settings page, and the heading, sit
    where origin/main put them when VSync, the fullscreen rows, Menu sounds and the music rows
    were buttons, and the page opens at the same scroll position with the same length to scroll.
    The numbers are origin/main's own (9726b8647): its tree, built with this file's text backend
    and settings_main_ui's model, focus on Resolution, four frames; rects in device pixels
-   (x0, y0, x1, y1), a text's from its drawn run. */
+   (x0, y0, x1, y1), a text's from its drawn run. Two things changed since (#4546): with 150%
+   text "Launcher fullscreen (F11)" takes the empty room beside its switch instead of a second
+   line, so the rows under it sit higher; and the page scrolls further, by the height of the
+   line above the prompt bar and the 8 px that show the last buttons' focus ring. */
 typedef struct { NkUiId id; int x0, y0, x1, y1; } SettingsMainPlace;
 #define SETTINGS_MAIN_PLACES 50
 static const struct {
@@ -13794,7 +14159,7 @@ static const struct {
     float max_scroll;
     SettingsMainPlace at[SETTINGS_MAIN_PLACES];
 } k_settings_main_places[] = {
-    {1280, 720, 100, 105.0f, {
+    {1280, 720, 100, 143.0f, {
         {0x63001000u, 120, 96, 248, 128}, {0x63001001u, 120, 132, 708, 153}, {0x63000024u, 120, 169, 632, 649},
         {0x63000025u, 648, 169, 1160, 649}, {0x63001010u, 140, 185, 166, 199}, {0x63001020u, 668, 185, 785, 199},
         {0x63000100u, 140, 207, 612, 241}, {0x63000108u, 140, 249, 612, 283}, {0x6300010Cu, 140, 291, 612, 325},
@@ -13813,7 +14178,7 @@ static const struct {
         {0x00451Du, 760, 665, 859, 709}, {0x004550u, 871, 665, 1005, 709}, {0x004553u, 120, 725, 268, 769},
         {0x004554u, 280, 725, 379, 769}, {0x004529u, 391, 725, 518, 769},
     }},
-    {960, 540, 100, 105.0f, {
+    {960, 540, 100, 143.0f, {
         {0x63001000u, 90, 72, 190, 96}, {0x63001001u, 90, 99, 552, 115}, {0x63000024u, 90, 127, 474, 487},
         {0x63000025u, 486, 127, 870, 487}, {0x63001010u, 105, 139, 125, 149}, {0x63001020u, 501, 139, 591, 149},
         {0x63000100u, 105, 155, 459, 181}, {0x63000108u, 105, 187, 459, 212}, {0x6300010Cu, 105, 218, 459, 244},
@@ -13832,43 +14197,43 @@ static const struct {
         {0x00451Du, 586, 499, 662, 532}, {0x004550u, 671, 499, 776, 532}, {0x004553u, 90, 544, 205, 577},
         {0x004554u, 214, 544, 291, 577}, {0x004529u, 300, 544, 398, 577},
     }},
-    {960, 540, 150, 191.0f, {
-        {0x63001000u, 90, 72, 234, 108}, {0x63001001u, 90, 111, 762, 135}, {0x63000024u, 90, 147, 474, 551},
-        {0x63000025u, 486, 147, 870, 551}, {0x63001010u, 105, 159, 137, 175}, {0x63001020u, 501, 159, 645, 175},
+    {960, 540, 150, 208.0f, {
+        {0x63001000u, 90, 72, 234, 108}, {0x63001001u, 90, 111, 762, 135}, {0x63000024u, 90, 147, 474, 527},
+        {0x63000025u, 486, 147, 870, 527}, {0x63001010u, 105, 159, 137, 175}, {0x63001020u, 501, 159, 645, 175},
         {0x63000100u, 105, 181, 459, 206}, {0x63000108u, 105, 212, 459, 238}, {0x6300010Cu, 105, 244, 459, 269},
         {0x63000110u, 105, 275, 459, 301}, {0x63000130u, 105, 307, 459, 332}, {0x63000144u, 105, 338, 459, 364},
-        {0x63000114u, 501, 181, 855, 206}, {0x63000118u, 501, 212, 855, 262}, {0x6300011Cu, 501, 268, 855, 293},
-        {0x63000120u, 501, 299, 855, 325}, {0x63000124u, 501, 331, 855, 356}, {0x63000128u, 501, 362, 855, 388},
-        {0x63000138u, 501, 394, 855, 419}, {0x6300013Cu, 501, 425, 855, 451}, {0x63000140u, 501, 457, 855, 482},
+        {0x63000114u, 501, 181, 855, 206}, {0x63000118u, 501, 212, 855, 238}, {0x6300011Cu, 501, 244, 855, 269},
+        {0x63000120u, 501, 275, 855, 301}, {0x63000124u, 501, 307, 855, 332}, {0x63000128u, 501, 338, 855, 364},
+        {0x63000138u, 501, 370, 855, 395}, {0x6300013Cu, 501, 401, 855, 427}, {0x63000140u, 501, 433, 855, 458},
         {0x004501u, 264, 181, 459, 206}, {0x004503u, 264, 212, 459, 238}, {0x004504u, 264, 244, 459, 269},
         {0x004505u, 264, 275, 459, 301}, {0x004541u, 264, 307, 459, 332}, {0x0045BAu, 264, 338, 289, 364},
         {0x0045BBu, 346, 338, 371, 364}, {0x004506u, 660, 181, 685, 206}, {0x004507u, 742, 181, 767, 206},
-        {0x00450Au, 660, 224, 855, 250}, {0x00452Cu, 660, 268, 855, 293}, {0x004508u, 660, 299, 855, 325},
-        {0x00450Bu, 660, 331, 855, 356}, {0x004520u, 660, 362, 855, 388}, {0x004557u, 660, 394, 855, 419},
-        {0x004558u, 660, 425, 685, 451}, {0x004559u, 742, 425, 767, 451}, {0x00455Eu, 660, 457, 855, 482},
-        {0x63001021u, 501, 488, 726, 510}, {0x63001022u, 501, 516, 614, 538}, {0x00450Cu, 90, 563, 149, 596},
-        {0x00450Du, 158, 563, 345, 596}, {0x00450Eu, 354, 563, 533, 596}, {0x00451Au, 542, 563, 737, 596},
-        {0x00451Du, 746, 563, 845, 596}, {0x004550u, 90, 608, 229, 641}, {0x004553u, 238, 608, 393, 641},
-        {0x004554u, 402, 608, 501, 641}, {0x004529u, 510, 608, 641, 641},
+        {0x00450Au, 723, 212, 855, 238}, {0x00452Cu, 660, 244, 855, 269}, {0x004508u, 660, 275, 855, 301},
+        {0x00450Bu, 660, 307, 855, 332}, {0x004520u, 660, 338, 855, 364}, {0x004557u, 660, 370, 855, 395},
+        {0x004558u, 660, 401, 685, 427}, {0x004559u, 742, 401, 767, 427}, {0x00455Eu, 660, 433, 855, 458},
+        {0x63001021u, 501, 464, 726, 486}, {0x63001022u, 501, 492, 614, 514}, {0x00450Cu, 90, 539, 149, 572},
+        {0x00450Du, 158, 539, 345, 572}, {0x00450Eu, 354, 539, 533, 572}, {0x00451Au, 542, 539, 737, 572},
+        {0x00451Du, 746, 539, 845, 572}, {0x004550u, 90, 584, 229, 617}, {0x004553u, 238, 584, 393, 617},
+        {0x004554u, 402, 584, 501, 617}, {0x004529u, 510, 584, 641, 617},
     }},
     {640, 480, 150, 0.0f, {
-        {0x63001000u, 60, 48, 160, 72}, {0x63001001u, 60, 74, 522, 90}, {0x63000024u, 60, 98, 316, 368},
-        {0x63000025u, 324, 98, 580, 368}, {0x63001010u, 70, 106, 90, 117}, {0x63001020u, 334, 106, 424, 117},
+        {0x63001000u, 60, 48, 160, 72}, {0x63001001u, 60, 74, 522, 90}, {0x63000024u, 60, 98, 316, 352},
+        {0x63000025u, 324, 98, 580, 352}, {0x63001010u, 70, 106, 90, 117}, {0x63001020u, 334, 106, 424, 117},
         {0x63000100u, 70, 121, 306, 138}, {0x63000108u, 70, 142, 306, 159}, {0x6300010Cu, 70, 163, 306, 180},
         {0x63000110u, 70, 184, 306, 201}, {0x63000130u, 70, 205, 306, 222}, {0x63000144u, 70, 226, 306, 243},
-        {0x63000114u, 334, 121, 570, 138}, {0x63000118u, 334, 142, 570, 175}, {0x6300011Cu, 334, 179, 570, 196},
-        {0x63000120u, 334, 200, 570, 217}, {0x63000124u, 334, 221, 570, 238}, {0x63000128u, 334, 242, 570, 259},
-        {0x63000138u, 334, 263, 570, 280}, {0x6300013Cu, 334, 284, 570, 301}, {0x63000140u, 334, 305, 570, 322},
+        {0x63000114u, 334, 121, 570, 138}, {0x63000118u, 334, 142, 570, 159}, {0x6300011Cu, 334, 163, 570, 180},
+        {0x63000120u, 334, 184, 570, 201}, {0x63000124u, 334, 205, 570, 222}, {0x63000128u, 334, 226, 570, 243},
+        {0x63000138u, 334, 247, 570, 264}, {0x6300013Cu, 334, 268, 570, 285}, {0x63000140u, 334, 289, 570, 306},
         {0x004501u, 176, 121, 306, 138}, {0x004503u, 176, 142, 306, 159}, {0x004504u, 176, 163, 306, 180},
         {0x004505u, 176, 184, 306, 201}, {0x004541u, 176, 205, 306, 222}, {0x0045BAu, 176, 226, 192, 243},
         {0x0045BBu, 230, 226, 246, 243}, {0x004506u, 440, 121, 456, 138}, {0x004507u, 494, 121, 510, 138},
-        {0x00450Au, 440, 150, 570, 167}, {0x00452Cu, 440, 179, 570, 196}, {0x004508u, 440, 200, 570, 217},
-        {0x00450Bu, 440, 221, 570, 238}, {0x004520u, 440, 242, 570, 259}, {0x004557u, 440, 263, 570, 280},
-        {0x004558u, 440, 284, 456, 301}, {0x004559u, 494, 284, 510, 301}, {0x00455Eu, 440, 305, 570, 322},
-        {0x63001021u, 334, 326, 484, 340}, {0x63001022u, 334, 344, 409, 359}, {0x00450Cu, 60, 376, 100, 398},
-        {0x00450Du, 106, 376, 234, 398}, {0x00450Eu, 240, 376, 363, 398}, {0x00451Au, 369, 376, 502, 398},
-        {0x00451Du, 508, 376, 576, 398}, {0x004550u, 60, 406, 155, 428}, {0x004553u, 161, 406, 267, 428},
-        {0x004554u, 273, 406, 341, 428}, {0x004529u, 347, 406, 436, 428},
+        {0x00450Au, 478, 142, 570, 159}, {0x00452Cu, 440, 163, 570, 180}, {0x004508u, 440, 184, 570, 201},
+        {0x00450Bu, 440, 205, 570, 222}, {0x004520u, 440, 226, 570, 243}, {0x004557u, 440, 247, 570, 264},
+        {0x004558u, 440, 268, 456, 285}, {0x004559u, 494, 268, 510, 285}, {0x00455Eu, 440, 289, 570, 306},
+        {0x63001021u, 334, 310, 484, 324}, {0x63001022u, 334, 328, 409, 343}, {0x00450Cu, 60, 360, 100, 382},
+        {0x00450Du, 106, 360, 234, 382}, {0x00450Eu, 240, 360, 363, 382}, {0x00451Au, 369, 360, 502, 382},
+        {0x00451Du, 508, 360, 576, 382}, {0x004550u, 60, 390, 155, 412}, {0x004553u, 161, 390, 267, 412},
+        {0x004554u, 273, 390, 341, 412}, {0x004529u, 347, 390, 436, 412},
     }},
 };
 
@@ -14762,6 +15127,12 @@ static void test_settings_main_page_keeps_its_shape(void) {
     test_settings_main_rows_stay_level(960, 540, 100);
     test_settings_switch_held_press(960, 540, 100, false);
     test_settings_main_keeps_main_layout();
+    for (size_t i = 0; i < sizeof(sizes) / sizeof(sizes[0]); ++i) {
+        test_settings_main_help(sizes[i].w, sizes[i].h, sizes[i].pct);
+    }
+    test_settings_main_help(960, 540, 100);
+    test_settings_help_pointer_keeps_to_the_page();
+    test_focus_ring_shows_whole();
     for (size_t i = 0; i < sizeof(sizes) / sizeof(sizes[0]); ++i) {
         test_settings_main_walk_back_keeps_the_row(sizes[i].w, sizes[i].h, sizes[i].pct);
         test_settings_switch_held_cue(sizes[i].w, sizes[i].h, sizes[i].pct);
