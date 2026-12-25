@@ -276,6 +276,13 @@ void     ge_set_twin_refusal_report(void (*report)(void)) { (void)report; }
 /* --- Extracted-data preparation stub (hle.c seam; the gate never scans) --- */
 int sr_host_data_prepare(void) { return 4; /* SR_DATA_STATE_DISABLED */ }
 size_t sr_host_data_entry_count(void) { return 0u; }
+/* The launcher's game title (hle.c reads it as UTF-8): the gate opens no window, so it is unset. */
+int sr_utf8_env_alloc(const wchar_t *name, char **value_out, int *present_out) {
+    (void)name;
+    *value_out = NULL;
+    *present_out = 0;
+    return 1;
+}
 
 /* --- Perf stubs (perf.c) --- */
 void     sr_perf_init(void) {}

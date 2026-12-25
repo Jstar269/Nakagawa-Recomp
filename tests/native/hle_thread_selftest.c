@@ -20084,6 +20084,33 @@ static uint32_t msg_ui_frame(CpuState *cpu, uint32_t pad) {
 
 static uint32_t msg_ui_pressed(void) { return MEM_R32(UTILITY_MSG_PARAM_ADDR + 0x240u); }
 
+/* A long message takes the live stick from the pad sample, also in a game that reads only the
+ * buttons, and the title reads neither (#5931).
+ * MUTANT: sr_ctrl_sample does not feed sr_dialog_ui_scroll_held -- the text stays. */
+static void test_long_message_stick(void) {
+    static const DialogUiLines lines = { 0, 14, 60 };
+    CpuState cpu;
+    sr_hle_init();
+    sr_hle_test_osk_slot_reset();
+    s_test_dialog_host = 1;
+    s_test_gui_on = 1;
+    msg_ui_block(0x2c4u, 0x10u, "A long message.");
+    expect(msg_ui_open(&cpu) == 2u && sr_msgdialog_overlay_active(), "long message: opens");
+    sr_dialog_ui_msg_lines(&lines);
+    sr_dialog_ui_drawn(1);
+    (void)msg_ui_frame(&cpu, 0u);
+    s_test_gui_ly = 255u;
+    expect(msg_ui_frame(&cpu, 0u) == 2u && sr_dialog_ui_msg_top() == 1, "long message: the stick scrolls it");
+    s_test_gui_ly = 128u;
+    expect(msg_ui_frame(&cpu, NK_PSP_BTN_DOWN_BIT) == 2u && sr_dialog_ui_msg_top() == 2 &&
+               sr_msgdialog_overlay_view()->cursor == 0,
+           "long message: Down scrolls it and leaves the cursor");
+    sr_msgdialog_overlay_abandon();
+    s_test_gui_on = 0;
+    s_test_dialog_host = 0;
+    sr_hle_test_osk_slot_reset();
+}
+
 static void test_msg_dialog_in_window(void) {
     CpuState cpu;
     const MsgDialogOverlay *view = sr_msgdialog_overlay_view();
@@ -22258,6 +22285,7 @@ void gui_dialog_render_test_keys(void);
 void gui_dialog_render_test_stop(void);
 void ace_ui_test_scrim_only(int enabled);
 void sdl3vk_dialog_test_fail_submit(void);
+int sdl3vk_dialog_test_point(int target, float *x, float *y);
 
 static void dialog_render_key(SDL_Keycode key) {
     SDL_Event ev = {0};
@@ -22300,6 +22328,13 @@ static bool dialog_render_raster_question_mark(void *user, int font, int px, uin
     return dialog_render_raster(user, font, px, glyph, out);
 }
 
+/* A text engine without one character, which only one message has (#5931). */
+static bool dialog_render_raster_no_hash(void *user, int font, int px, uint32_t glyph,
+                                         NkUiGlyphBitmap *out) {
+    if (glyph == '#') return false;
+    return dialog_render_raster(user, font, px, glyph, out);
+}
+
 /* After a question that could not be shown whole, an ordinary question and a save list are drawn
  * and wait for the person as before. */
 static void dialog_render_later_dialogs(CpuState *cpu, const uint32_t *pixels) {
@@ -22338,15 +22373,113 @@ static void dialog_render_later_dialogs(CpuState *cpu, const uint32_t *pixels) {
     sdt_root_end(root, old);
 }
 
+/* One message the display can or cannot show never decides the next (#5931): 12 lines, 60 lines
+ * and no text wait and are answered by the person; a character the fonts lack closes its own
+ * question alone. After each an ordinary question and a save list are drawn and wait.
+ * MUTANT: gui_dialog_draw_result latches for every result but DRAWN -- the next question is
+ * answered at once. MUTANT: dialog_track requires a line of a question without text. */
+static void dialog_render_then_next(CpuState *cpu, const char *message, int shown) {
+    static uint32_t pixels[480u * 272u];
+    sr_hle_test_osk_slot_reset();
+    msg_ui_block(0x2c4u, 0x10u, message);
+    expect(msg_ui_open(cpu) == 2u && sr_msgdialog_overlay_active(), "renderer next: the message opens");
+    expect(sdl3vk_present_rgba(pixels) == 1, "renderer next: its frame is presented");
+    expect(sr_msgdialog_overlay_active() == shown && !sr_dialog_ui_draw_failed(),
+           "renderer next: a message that shows waits, and none fails the display");
+    if (shown) {
+        /* Cross on Yes reads a long message to its end before it answers. */
+        int presses = 0;
+        for (; presses < 20 && sr_msgdialog_overlay_active(); presses++) {
+            gui_dialog_render_test_keys();
+            dialog_render_key(SDLK_RETURN);
+            dialog_render_drain_keys();
+            expect(sdl3vk_present_rgba(pixels) == 1, "renderer next: the message is presented again");
+        }
+        expect(presses >= 1 && (strlen(message) < 400u ? presses == 1 : presses > 2),
+               "renderer next: Yes is taken at the end of the message, not before");
+    }
+    expect(msg_ui_frame(cpu, 0u) == 2u && msg_ui_pressed() == (shown ? 1u : 2u),
+           "renderer next: the person's Yes, or No for the question nobody saw");
+    sr_hle_test_osk_slot_reset();
+
+    dialog_render_later_dialogs(cpu, pixels);
+}
+
+/* Six saves and a toast in a 480x272 window (#5931): the list is drawn whole and waits, and so do
+ * the dialogs after it.
+ * MUTANT: the toast's room is not taken from the list's rows -- its panel leaves the window. */
+void gui_dialog_render_test_toast(const char *text);
+static void dialog_render_list_under_toast(CpuState *cpu) {
+    static const char root[] = HLE_BUILD_ROOT "/hle_dialog_toast";
+    static const char *const listed[] = { "SLOT1", "SLOT2", "SLOT3", "SLOT4", "SLOT5", "SLOT6", NULL };
+    static uint32_t pixels[480u * 272u];
+    int count = 0, w = 0, h = 0;
+    SDL_Window **windows = SDL_GetWindows(&count);
+    expect(windows && count == 1 && SDL_SetWindowSize(windows[0], 480, 272) && SDL_SyncWindow(windows[0]) &&
+               sdl3vk_poll() && SDL_GetWindowSizeInPixels(windows[0], &w, &h) && w == 480 && h == 272,
+           "renderer toast: the window is small");
+    SDL_free(windows);
+    /* A present right after a resize may ask for another while the swapchain follows. */
+    for (int again = 0; again < 5 && sdl3vk_present_rgba(pixels) != 1; again++) { }
+    char *old = sdt_root_begin(root);
+    sr_hle_test_register_iofilemgr();
+    for (int i = 0; listed[i]; i++)
+        expect(sdt_plant_list(root, listed[i], "ONE", (time_t)(1100000000 + i)),
+               "renderer toast: synthetic save planted");
+    gui_dialog_render_test_toast("Saved");
+    sr_hle_test_osk_slot_reset();
+    sdt_list(4u /* LISTLOAD */, 1u /* FIRSTLIST */, "", listed);
+    expect(sd_ui_open(cpu) == 2u && sdl3vk_present_rgba(pixels) == 1 && sr_savelist_overlay_active() &&
+               !sr_dialog_ui_draw_failed(),
+           "renderer toast: a list of six saves under a toast is shown and waits");
+    sr_savelist_overlay_abandon();
+    sr_hle_test_osk_slot_reset();
+    sdt_root_end(root, old);
+    dialog_render_later_dialogs(cpu, pixels);
+    gui_dialog_render_test_toast("");
+}
+
+static int test_dialog_renderer_next(void) {
+    char lines[2][512] = { "", "" };
+    for (int i = 1; i <= 60; i++)
+        snprintf(lines[1] + strlen(lines[1]), 16u, "Row %02d%s", i, i < 60 ? "\n" : "?");
+    for (int i = 1; i <= 12; i++)
+        snprintf(lines[0] + strlen(lines[0]), 16u, "Rule %02d%s", i, i < 12 ? "\n" : "?");
+    if (!sdl3vk_init("Synthetic long messages")) {
+        fprintf(stderr, "SKIP message dialog renderer: SDL3/Vulkan window unavailable\n");
+        return 77;
+    }
+    NkUiTextBackend text = nk_ui_text_fixed();
+    text.raster = dialog_render_raster_no_hash;
+    if (!gui_dialog_render_test_start(&text)) {
+        sdl3vk_shutdown();
+        return 1;
+    }
+    CpuState cpu;
+    sr_hle_init();
+    sr_dialog_ui_reset_draw_failed();
+    s_test_gui_on = 1;
+    s_test_dialog_host = 1;
+    dialog_render_then_next(&cpu, lines[0], 1);
+    dialog_render_then_next(&cpu, lines[1], 1);
+    dialog_render_then_next(&cpu, "", 1);
+    dialog_render_then_next(&cpu, "Use item #4?", 0);
+    dialog_render_list_under_toast(&cpu);
+    gui_dialog_render_test_stop();
+    sdl3vk_shutdown();
+    fprintf(stderr, "dialog-renderer msg-next: %d checks, %d failures\n", s_checks, s_failures);
+    return s_failures ? 1 : 0;
+}
+
 /* Use the actual queue and present path, including input polled by the first present and
  * delivered to the dialog afterward. An unread Yes never reaches buttonPressed. */
 static int test_message_dialog_renderer(const char *which) {
     static uint32_t pixels[480u * 272u];
     const int no_glyphs = strcmp(which, "msg-no-glyphs") == 0;
     const int partial_glyphs = strcmp(which, "msg-partial-glyphs") == 0;
-    const int truncated = strcmp(which, "msg-truncated") == 0;
+    if (strcmp(which, "msg-next") == 0) return test_dialog_renderer_next();
     const int complete = strcmp(which, "msg-success") == 0;
-    if (!no_glyphs && !partial_glyphs && !truncated && !complete) return 2;
+    if (!no_glyphs && !partial_glyphs && !complete) return 2;
     if (!sdl3vk_init("Synthetic message dialog")) {
         fprintf(stderr, "SKIP message dialog renderer: SDL3/Vulkan window unavailable\n");
         return 77;
@@ -22364,8 +22497,7 @@ static int test_message_dialog_renderer(const char *which) {
     sr_dialog_ui_reset_draw_failed();
     s_test_gui_on = 1;
     s_test_dialog_host = 1;
-    msg_ui_block(0x2c4u, 0x10u, truncated ? "1\n2\n3\n4\n5\n6\n7\n8\n9\n10\nHidden question?"
-                                           : "Delete this data?");
+    msg_ui_block(0x2c4u, 0x10u, "Delete this data?");
     expect(msg_ui_open(&cpu) == 2u && sr_msgdialog_overlay_active(),
            "renderer message: a default-Yes question opens");
     gui_dialog_render_test_keys();
@@ -22382,8 +22514,8 @@ static int test_message_dialog_renderer(const char *which) {
         dialog_render_drain_keys();
     } else {
         gui_dialog_render_test_keys();
-        expect(!sr_dialog_ui_active() && !sr_dialog_ui_draw_failed(),
-               "renderer message: an unreadable question is abandoned, and only it");
+        expect(!sr_dialog_ui_active() && sr_dialog_ui_draw_failed(),
+               "renderer message: fonts that cannot draw Yes and No fail the display");
         expect(gui_pause_busy_reason() == 0, "renderer message: unreadable question releases pause");
         s_test_gui_buttons = NK_PSP_BTN_START_BIT;
         sr_ctrl_sample();
@@ -22395,10 +22527,102 @@ static int test_message_dialog_renderer(const char *which) {
            complete ? "renderer message: a fresh Return after the full present answers Yes"
                     : "renderer message: the unreadable question returns No like Circle");
     sr_hle_test_osk_slot_reset();
-    if (truncated) dialog_render_later_dialogs(&cpu, pixels);
     gui_dialog_render_test_stop();
     sdl3vk_shutdown();
     fprintf(stderr, "dialog-renderer %s: %d checks, %d failures\n", which, s_checks, s_failures);
+    return s_failures ? 1 : 0;
+}
+
+static void dialog_render_finger(SDL_EventType type, float x, float y) {
+    SDL_Event ev = {0};
+    ev.type = type;
+    ev.tfinger.touchID = 1;
+    ev.tfinger.fingerID = 1;
+    ev.tfinger.x = x;
+    ev.tfinger.y = y;
+    expect(SDL_PushEvent(&ev), "renderer touch: finger queued");
+}
+
+/* A save deleted with one finger (#5933), from SDL's events over what the presenter drew to the
+ * Memory Stick: the third save of three, No, the save again, then Yes. A finger that was down on
+ * the spot before its question came up answers nothing. */
+static int test_dialog_touch_renderer(void) {
+    static const char root[] = HLE_BUILD_ROOT "/hle_dialog_touch";
+    static const char *const listed[] = { "SLOT1", "SLOT2", "SLOT3", NULL };
+    static uint32_t pixels[480u * 272u];
+    if (!sdl3vk_init("Synthetic dialog by touch")) {
+        fprintf(stderr, "SKIP dialog touch: SDL3/Vulkan window unavailable\n");
+        return 77;
+    }
+    NkUiTextBackend text = nk_ui_text_fixed();
+    text.raster = dialog_render_raster;
+    if (!gui_dialog_render_test_start(&text)) {
+        sdl3vk_shutdown();
+        return 1;
+    }
+    char *old = sdt_root_begin(root);
+    char slot[3][600];
+    for (int i = 0; i < 3; i++) {
+        snprintf(slot[i], sizeof(slot[i]), "%s/PSP/SAVEDATA/NKLIST%s/DATA.BIN", root, listed[i]);
+        expect(sdt_plant_list(root, listed[i], "ONE", (time_t)(1100000000 + i)), "renderer touch: save planted");
+    }
+    CpuState cpu;
+    sr_hle_init();
+    sr_hle_test_register_iofilemgr();
+    sr_hle_test_osk_slot_reset();
+    sr_dialog_ui_reset_draw_failed();
+    s_test_gui_on = 1;
+    s_test_dialog_host = 1;
+    sdt_list(6u /* LISTDELETE */, 1u /* FIRSTLIST */, "", listed);
+    expect(sd_ui_open(&cpu) == 2u && sr_savelist_overlay_active(), "renderer touch: LISTDELETE opens");
+    gui_dialog_render_test_keys();
+    const SaveListOverlay *list = sr_savelist_overlay_view();
+    float x = 0.0f, y = 0.0f, yes_x = 0.0f, yes_y = 0.0f;
+    expect(!sdl3vk_dialog_test_point(DIALOG_TAP_ROW + 2, &x, &y), "renderer touch: nothing to tap before a present");
+    expect(sdl3vk_present_rgba(pixels) == 1 && sdl3vk_dialog_test_point(DIALOG_TAP_ROW + 2, &x, &y),
+           "renderer touch: the presented list has a third row to tap");
+    expect(list->page == 3, "renderer touch: the list hears how many rows the present showed");
+    for (int round = 0; round < 2; round++) {
+        dialog_render_finger(SDL_EVENT_FINGER_DOWN, x, y);
+        dialog_render_drain_keys();
+        expect(list->status == SAVELIST_OVERLAY_OPEN, "renderer touch: a finger down chooses nothing yet");
+        dialog_render_finger(SDL_EVENT_FINGER_UP, x, y);
+        dialog_render_drain_keys();
+        expect(list->status == SAVELIST_OVERLAY_CONFIRM && list->cursor == 2,
+               "renderer touch: the lift asks about the third save");
+        if (round) dialog_render_finger(SDL_EVENT_FINGER_DOWN, yes_x, yes_y);
+        expect(sdl3vk_present_rgba(pixels) == 1 && sdl3vk_dialog_test_point(DIALOG_TAP_YES, &yes_x, &yes_y),
+               "renderer touch: the presented question has a Yes to tap");
+        if (round) {
+            dialog_render_finger(SDL_EVENT_FINGER_UP, yes_x, yes_y);
+            dialog_render_drain_keys();
+            expect(list->status == SAVELIST_OVERLAY_CONFIRM,
+                   "renderer touch: a finger down before the question was shown answers nothing");
+            break;
+        }
+        float no_x = 0.0f, no_y = 0.0f;
+        expect(sdl3vk_dialog_test_point(DIALOG_TAP_NO, &no_x, &no_y), "renderer touch: and a No");
+        dialog_render_finger(SDL_EVENT_FINGER_DOWN, no_x, no_y);
+        dialog_render_finger(SDL_EVENT_FINGER_UP, no_x, no_y);
+        dialog_render_drain_keys();
+        expect(list->status == SAVELIST_OVERLAY_OPEN && nk_platform_file_exists(slot[2]),
+               "renderer touch: No goes back to the saves");
+        expect(sdl3vk_present_rgba(pixels) == 1, "renderer touch: the saves are shown again");
+    }
+    dialog_render_finger(SDL_EVENT_FINGER_DOWN, yes_x, yes_y);
+    dialog_render_finger(SDL_EVENT_FINGER_UP, yes_x, yes_y);
+    dialog_render_drain_keys();
+    expect(!sr_dialog_ui_active(), "renderer touch: Yes takes the choice");
+    expect(sd_ui_frame(&cpu, 0u) == 2u && sd_ui_frame(&cpu, 0u) == 3u && MEM_R32(SDT_PARAM + 0x1cu) == 0u,
+           "renderer touch: following Updates finish");
+    expect(nk_platform_file_exists(slot[0]) && nk_platform_file_exists(slot[1]) &&
+               !nk_platform_file_exists(slot[2]),
+           "renderer touch: the third save is gone, and only that one");
+    sr_hle_test_osk_slot_reset();
+    sdt_root_end(root, old);
+    gui_dialog_render_test_stop();
+    sdl3vk_shutdown();
+    fprintf(stderr, "dialog-renderer touch: %d checks, %d failures\n", s_checks, s_failures);
     return s_failures ? 1 : 0;
 }
 
@@ -22483,7 +22707,7 @@ static int test_dialog_renderer(const char *which) {
         dialog_render_drain_keys();
     }
     if (!deletes) {
-        expect(!sr_dialog_ui_active() && sr_dialog_ui_draw_failed() == terminal,
+        expect(!sr_dialog_ui_active() && sr_dialog_ui_draw_failed(),
                "renderer dialog: losing the confirmation abandons the dialog");
         expect(gui_pause_busy_reason() == (terminal ? SR_PAUSE_REFUSED_STOPPING : 0),
                "renderer dialog: pause reports the renderer stop after terminal loss");
@@ -22730,6 +22954,117 @@ static void test_savedata_list_acts_on_what_it_showed(void) {
     sdt_root_end(root, old);
 }
 
+/* A LISTSAVE list opened while something other than a folder has SLOT1's name, so the row is shown
+ * as unavailable, and a whole save holding "OLD" that is back there before the person says Yes to
+ * the overwrite. Returns 1 when all of that is in place and the question is answered. */
+static int sdt_save_onto_unavailable_row(CpuState *cpu, const char *root) {
+    static const char *const listed[] = { "SLOT1", NULL };
+    const SaveListOverlay *view = sr_savelist_overlay_view();
+    char base[512], slot[600];
+    snprintf(base, sizeof(base), "%s/PSP/SAVEDATA", root);
+    snprintf(slot, sizeof(slot), "%s/NKLISTSLOT1", base);
+    nk_platform_remove_tree(slot, NULL);
+    nk_platform_mkdir_p(base);
+    int ok = sdt_write(slot, "HELD", 4u);
+    sdt_list(5u /* LISTSAVE */, 1u, "SLOT1", listed);
+    sd_ui_save_text("NEW");
+    ok = sd_ui_open(cpu) == 2u && view->count == 1 && !strcmp(view->rows[0].when, "Unavailable") && ok;
+    ok = remove(slot) == 0 && sdt_plant_list(root, "SLOT1", "OLD", (time_t)1100000000) && ok;
+    sd_ui_choose_yes(cpu);
+    return ok;
+}
+
+/* #5893: the person saves to a row shown as unavailable, and the save there can be read by then.
+ * They were never shown what is in it, so the version the new save replaces is kept as a copy.
+ * MUTANT: pass the row's `exists` (-1) on as "held a save" -- no copy is kept. */
+static void test_savedata_list_unavailable_row_keeps_the_save(void) {
+    static const char root[] = HLE_BUILD_ROOT "/hle_savedata_list_unavailable";
+    char *old = sdt_root_begin(root);
+    char slot[512], data[600], kept[600], prev[600], text[64];
+    CpuState cpu;
+    sr_hle_init();
+    sr_hle_test_register_iofilemgr();
+    sr_hle_test_osk_slot_reset();
+    s_osk_test_pulse = 0u;
+    s_test_dialog_host = 1;
+    snprintf(slot, sizeof(slot), "%s/PSP/SAVEDATA/NKLISTSLOT1", root);
+    snprintf(data, sizeof(data), "%s/DATA.BIN", slot);
+    snprintf(kept, sizeof(kept), "%s/.nakagawa-kept-replaced-DATA.BIN", slot);
+    snprintf(prev, sizeof(prev), "%s/.nakagawa-prev-DATA.BIN", slot);
+
+    sr_savedata_test_fault(SDT_FAULT_ONCE, 1 << 30);           /* count the steps, fail none */
+    expect(sdt_save_onto_unavailable_row(&cpu, root) && sd_ui_frame(&cpu, 0u) == 3u &&
+               MEM_R32(SDT_PARAM + 0x1cu) == 0u && sdt_read(data, text, sizeof(text)) &&
+               !strcmp(text, "NEW"),
+           "a LISTSAVE onto a row shown as unavailable saves once the save can be read again");
+    expect(sdt_read(kept, text, sizeof(text)) && !strcmp(text, "OLD"),
+           "and the save it replaces, which the person was never shown, is kept as a copy");
+    const int total = sr_savedata_test_fault_ops();
+    sr_savedata_test_fault(SDT_FAULT_OFF, 0);
+    sr_hle_test_osk_slot_reset();
+
+    /* The host refuses every change from step k on. A copy that cannot be made refuses the save:
+     * whatever k is, the old bytes are still there, and under their own name after a refusal. */
+    int ran = 0, whole = 0;
+    for (int k = 1; k <= total; k++) {
+        char live[64], copy[64], before[64];
+        sr_savedata_test_fault(SDT_FAULT_FROM, k);
+        const int answered = sdt_save_onto_unavailable_row(&cpu, root) && sd_ui_frame(&cpu, 0u) == 3u;
+        const uint32_t result = MEM_R32(SDT_PARAM + 0x1cu);
+        sr_savedata_test_fault(SDT_FAULT_OFF, 0);
+        sr_hle_test_osk_slot_reset();
+        /* A LOAD settles what the stopped SAVE left, as the game's next call does. */
+        const int loads = sdt_list_load(0u, "SLOT1", NULL) == 0u;
+        const int has_live = sdt_read(data, live, sizeof(live));
+        const int has_copy = sdt_read(kept, copy, sizeof(copy)) && !strcmp(copy, "OLD");
+        const int has_prev = sdt_read(prev, before, sizeof(before)) && !strcmp(before, "OLD");
+        const int ok = answered && loads && has_live &&
+                       (!strcmp(live, "OLD") || (result == 0u && (has_copy || has_prev)));
+        if (!ok) printf("  step %d of %d: result 0x%08x, the old save is lost\n", k, total, (unsigned)result);
+        sr_hle_test_osk_slot_reset();
+        ran++;
+        whole += ok;
+    }
+    expect(total > 10 && ran == total && whole == total,
+           "a host that stops the SAVE at any step never loses the save behind an unavailable row");
+
+    s_test_dialog_host = 0;
+    sr_hle_test_osk_slot_reset();
+    sdt_root_end(root, old);
+}
+
+/* #5869: savedata mode 7 (LISTALLDELETE) opens the PSP's own screen for deleting saves, which is not
+ * there yet. The call is taken, shows and deletes nothing, and finishes CANCELLED (result 1, as the
+ * other list modes; UNMEASURED), with or without a person at the window. saveName names a save, so a
+ * mode 7 treated as a delete would remove it.
+ * MUTANT: leave mode 7 to savedata_dispatch's refusal -- the result is 0x80110300. */
+static void test_savedata_delete_screen_cancels(void) {
+    static const char root[] = HLE_BUILD_ROOT "/hle_savedata_delete_screen";
+    static const char *const listed[] = { "SLOT1", "SLOT2", NULL };
+    char *old = sdt_root_begin(root);
+    CpuState cpu;
+    sr_hle_init();
+    sr_hle_test_register_iofilemgr();
+    sr_hle_test_osk_slot_reset();
+    s_osk_test_pulse = 0u;
+    expect(sdt_plant_list(root, "SLOT3", "THREE", (time_t)1300000000) &&
+               sdt_plant_list(root, "SLOT1", "ONE", (time_t)1100000000) &&
+               sdt_plant_list(root, "SLOT2", "TWO", (time_t)1500000000) && sd_ui_stick_intact(root),
+           "three dated list saves can be planted");
+    for (int person = 0; person < 2; person++) {
+        s_test_dialog_host = person;
+        sdt_list(7u /* LISTALLDELETE */, 1u, "SLOT1", listed);
+        expect(sd_ui_open(&cpu) == 2u && !sr_savelist_overlay_active() && !sr_msgdialog_overlay_active(),
+               "the screen for deleting saves (mode 7) is taken and shows nothing");
+        (void)sd_ui_frame(&cpu, NK_PSP_BTN_CROSS_BIT);
+        expect(sd_ui_finished_cancelled(&cpu) && sd_ui_stick_intact(root),
+               "it finishes CANCELLED, as when a player leaves it, and no save is deleted");
+        sr_hle_test_osk_slot_reset();
+    }
+    s_test_dialog_host = 0;
+    sdt_root_end(root, old);
+}
+
 /* #1387: listing times are the same on every host. A save's time is its PARAM.SFO's
  * modification time; created, accessed and modified all carry it; and it is shown in the
  * console's time zone (here +9:00, no daylight saving), never the host's. 1000000000 is
@@ -22939,8 +23274,9 @@ static void test_savedata_listing_time_extremes(void) {
     sdt_root_end(root, old);
 }
 
-/* A PARAM.SFO holding only SAVEDATA_PARAMS, whose first byte is the encryption mode. */
-static int sdt_plant_sfo(const char *root, const char *leaf, uint8_t crypt_mode) {
+/* A PARAM.SFO, spelled `name`, holding only SAVEDATA_PARAMS, whose first byte is the encryption
+ * mode. */
+static int sdt_plant_sfo_as(const char *root, const char *leaf, const char *name, uint8_t crypt_mode) {
     uint8_t b[180];
     memset(b, 0, sizeof(b));
     memcpy(b, "\0PSF", 4);
@@ -22954,9 +23290,28 @@ static int sdt_plant_sfo(const char *root, const char *leaf, uint8_t crypt_mode)
     b[52] = crypt_mode;
     char dir[512], path[600];
     snprintf(dir, sizeof(dir), "%s/PSP/SAVEDATA/%s", root, leaf);
-    snprintf(path, sizeof(path), "%s/PARAM.SFO", dir);
+    snprintf(path, sizeof(path), "%s/%s", dir, name);
     nk_platform_mkdir_p(dir);
     return sdt_write(path, b, sizeof(b));
+}
+
+static int sdt_plant_sfo(const char *root, const char *leaf, uint8_t crypt_mode) {
+    return sdt_plant_sfo_as(root, leaf, "PARAM.SFO", crypt_mode);
+}
+
+/* Runs the savedata request in SDT_PARAM and returns its result. *said is 1 when the log says
+ * "savedata: LOAD refused: <folder><reason>", the whole sentence to its line end (#4509). */
+static uint32_t sdt_refused_load(const char *folder, const char *reason, int *said) {
+    char log[4096] = "", want[1024];
+    FILE *capture = NULL;
+    int saved = -1;
+    const int capturing = hle_data_stderr_capture_begin(&capture, &saved);
+    const uint32_t result = sr_savedata_execute(SDT_PARAM);
+    if (capturing) hle_data_stderr_capture_end(capture, saved, log, sizeof(log));
+    fputs(log, stderr);
+    snprintf(want, sizeof(want), "savedata: LOAD refused: %s%s\n", folder, reason);
+    *said = capturing && count_occurrences(log, want) == 1 && count_occurrences(log, " refused: ") == 1;
+    return result;
 }
 
 /* #1387: the secure modes store unencrypted files, and a save a PSP encrypted is refused,
@@ -22983,6 +23338,16 @@ static void test_savedata_encrypted_save_refused(void) {
                    MEM_R32(SDT_PARAM + 0x7cu) == 0x1234u,
                "a load of an encrypted save is refused with LOAD_DATA_BROKEN and writes nothing");
     }
+    /* The log's reason says what this project does not do. MUTANT: the sentence before #4474,
+     * which said who holds the keys. */
+    int said = 0;
+    sdt_param(2u /* LOAD */, "NKSECURE", "SLOT", "DATA.BIN");
+    expect(sdt_refused_load(dir, " is an encrypted save (SAVEDATA_PARAMS mode 0x41); this project does "
+                                 "not implement save encryption, so the save is left unchanged",
+                            &said) == 0x80110306u && said,
+           "a refused load of an encrypted save logs its mode and that save encryption is not implemented");
+    expect(sdt_read(path, text, sizeof(text)) && !strcmp(text, "CIPHER"),
+           "the refused loads leave the encrypted save as it is");
     sdt_param(3u /* SAVE */, "NKSECURE", "SLOT", "DATA.BIN");
     fd_guest_copy(SDT_BUF, "OVER", 4u);
     MEM_W32(SDT_PARAM + 0x7cu, 4u);
@@ -23023,6 +23388,12 @@ static void test_savedata_encrypted_save_refused(void) {
         memset(SR_HOST_LINEAR(SDT_BUF), 0xee, 0x100u);
         expect(sr_savedata_execute(SDT_PARAM) == 0x80110306u && MEM_R8(SDT_BUF) == 0xeeu,
                "a load beside an unreadable PARAM.SFO is refused and writes nothing");
+        snprintf(dir, sizeof(dir), "%s/PSP/SAVEDATA/NKDAMAGEDSLOT", root);
+        expect(sdt_refused_load(dir, " has a PARAM.SFO that cannot be read, so the save may be encrypted; "
+                                     "it is left exactly as it is", &said) == 0x80110306u && said,
+               "a refused load beside an unreadable PARAM.SFO logs that the save may be encrypted");
+        expect(sdt_read(path, text, sizeof(text)) && !strcmp(text, "MAYBE-CIPHER"),
+               "the refused loads leave that save as it is");
         sdt_param(3u, "NKDAMAGED", "SLOT", "DATA.BIN");
         fd_guest_copy(SDT_BUF, "OVER", 4u);
         MEM_W32(SDT_PARAM + 0x7cu, 4u);
@@ -23038,6 +23409,51 @@ static void test_savedata_encrypted_save_refused(void) {
         expect(s_test_toasts == toasts + 2u &&
                    strstr(s_test_toast_text, "NKDAMAGEDSLOT is a PSP save") != NULL,
                "a save with an unreadable PARAM.SFO is said once in the game too");
+    }
+
+    /* #5893: a copy to a case-sensitive host can spell the file "param.sfo", alone or beside a
+     * PARAM.SFO of its own. The save is protected when any of them is marked encrypted. On a host
+     * that ignores case the second file written replaces the first, and it is the encrypted one.
+     * MUTANT: savedata_crypt_mode reads "PARAM.SFO" alone -- the first two saves are replaced,
+     * erased and deleted. */
+    {
+        static const struct { const char *save, *plain, *crypt; } spelled[] = {
+            { "LOWER", NULL, "param.sfo" }, { "BOTHLOW", "PARAM.SFO", "param.sfo" },
+            { "BOTHCAP", "param.sfo", "PARAM.SFO" } };
+        for (size_t i = 0; i < sizeof(spelled) / sizeof(spelled[0]); i++) {
+            char leaf[64], what[160];
+            snprintf(leaf, sizeof(leaf), "NKCASE%s", spelled[i].save);
+            snprintf(path, sizeof(path), "%s/PSP/SAVEDATA/%s/DATA.BIN", root, leaf);
+            const int planted = sdt_plant(root, leaf, "DATA.BIN", "CIPHER") &&
+                (!spelled[i].plain || sdt_plant_sfo_as(root, leaf, spelled[i].plain, 0u)) &&
+                sdt_plant_sfo_as(root, leaf, spelled[i].crypt, 0x41u);
+            sdt_param(3u /* SAVE */, "NKCASE", spelled[i].save, "DATA.BIN");
+            fd_guest_copy(SDT_BUF, "OVER", 4u);
+            MEM_W32(SDT_PARAM + 0x7cu, 4u);
+            const uint32_t saved = sr_savedata_execute(SDT_PARAM);
+            sdt_param(20u /* ERASE */, "NKCASE", spelled[i].save, "DATA.BIN");
+            const uint32_t erased = sr_savedata_execute(SDT_PARAM);
+            sdt_param(10u /* DELETE */, "NKCASE", spelled[i].save, "");
+            const uint32_t deleted = sr_savedata_execute(SDT_PARAM);
+            sdt_param(2u /* LOAD */, "NKCASE", spelled[i].save, "DATA.BIN");
+            const uint32_t loaded = sr_savedata_execute(SDT_PARAM);
+            snprintf(what, sizeof(what), "an encrypted save marked by %s%s is never replaced, erased, "
+                     "deleted or loaded", spelled[i].crypt, spelled[i].plain ? " beside a plain one" : "");
+            expect(planted && saved == 0x80110385u && erased == 0x80110321u && deleted == 0x80110345u &&
+                       loaded == 0x80110306u && sdt_loaded()[0] == 0 &&
+                       sdt_read(path, text, sizeof(text)) && !strcmp(text, "CIPHER"), what);
+        }
+        /* A plain save spelled that way is still an ordinary one. */
+        snprintf(path, sizeof(path), "%s/PSP/SAVEDATA/NKCASEPLAIN/DATA.BIN", root);
+        expect(sdt_plant(root, "NKCASEPLAIN", "DATA.BIN", "PLAIN") &&
+                   sdt_plant_sfo_as(root, "NKCASEPLAIN", "param.sfo", 0u),
+               "an unencrypted save with a param.sfo can be planted");
+        sdt_param(2u, "NKCASE", "PLAIN", "DATA.BIN");
+        expect(sr_savedata_execute(SDT_PARAM) == 0u && !strcmp(sdt_loaded(), "PLAIN"),
+               "an unencrypted save whose file is called param.sfo loads");
+        sdt_param(10u, "NKCASE", "PLAIN", "");
+        expect(sr_savedata_execute(SDT_PARAM) == 0u && !nk_platform_file_exists(path),
+               "and it can be deleted");
     }
     (void)dir;
     sdt_root_end(root, old);
@@ -23206,6 +23622,70 @@ static void sdt_unlink_link(const char *path) {
 #else
     unlink(path);
 #endif
+}
+
+/* #5628: ERASE and ERASESECURE with an empty file name. For a save that exists a PSP answers 0 and
+ * keeps every file (pspautotests tests/utility/savedata/deleteemptyfilename, revision bf18b62c,
+ * recorded on a PSP); the save there is one a PSP encrypts (secureversion, revision ae2a89c4).
+ * With no save the answer stays RW_NO_DATA (NODATA-001, measured with a name). UNMEASURED: a save
+ * whose PARAM.SFO is missing or cannot be read. */
+static void test_savedata_erase_without_a_name(void) {
+    static const char root[] = HLE_BUILD_ROOT "/hle_savedata_erase_noname";
+    static const struct { const char *save; int sfo; uint8_t crypt_mode; uint32_t result; const char *what; } cells[] = {
+        { "PLAIN", 1, 0u, 0u, "ERASE of an empty name in a save answers 0 (PSP: deleteemptyfilename)" },
+        { "CRYPT", 1, 0x41u, 0u, "ERASE of an empty name in an encrypted save answers 0 (PSP: deleteemptyfilename)" },
+        { "NOSFO", 0, 0u, 0x80110327u, "ERASE of an empty name in a save without PARAM.SFO stays RW_NO_DATA (UNMEASURED)" },
+        { "TORN", 2, 0u, 0x80110327u, "ERASE of an empty name beside an unreadable PARAM.SFO stays RW_NO_DATA (UNMEASURED)" },
+    };
+    static const uint32_t modes[] = { 20u /* ERASE */, 19u /* ERASESECURE */ };
+    static const char *const members[] = { "DATA.BIN", "OTHER.BIN", "PARAM.SFO" };
+    char *old = sdt_root_begin(root);
+    sr_hle_init();
+    sr_hle_test_register_iofilemgr();
+    const unsigned toasts = s_test_toasts;
+    for (size_t c = 0; c < sizeof(cells) / sizeof(cells[0]); c++) {
+        char leaf[32], path[600];
+        uint8_t before[3][256], after[256];
+        size_t len[3];
+        snprintf(leaf, sizeof(leaf), "NKNONAME%s", cells[c].save);
+        snprintf(path, sizeof(path), "%s/PSP/SAVEDATA/%s/PARAM.SFO", root, leaf);
+        expect(sdt_plant(root, leaf, "DATA.BIN", "FIRST") && sdt_plant(root, leaf, "OTHER.BIN", "SECOND") &&
+                   (cells[c].sfo != 1 || sdt_plant_sfo(root, leaf, cells[c].crypt_mode)) &&
+                   (cells[c].sfo != 2 || sdt_write(path, "\0PSFtorn", 8u)),
+               "a save with two data files is planted");
+        for (int pass = 0; pass < 3; pass++) {
+            if (pass) {
+                sdt_param(modes[pass - 1], "NKNONAME", cells[c].save, "");
+                expect(sr_savedata_execute(SDT_PARAM) == cells[c].result, cells[c].what);
+            }
+            for (size_t m = 0; m < 3; m++) {
+                snprintf(path, sizeof(path), "%s/PSP/SAVEDATA/%s/%s", root, leaf, members[m]);
+                FILE *f = fopen(path, "rb");
+                const size_t n = f ? fread(after, 1, sizeof(after), f) : 0u;
+                if (f) fclose(f);
+                if (!pass) {
+                    memcpy(before[m], after, n);
+                    len[m] = n;
+                    expect(n > 0u || (m == 2 && !cells[c].sfo), "the planted file can be read");
+                } else {
+                    expect((f != NULL) == (len[m] > 0u) && n == len[m] && !memcmp(before[m], after, n),
+                           "ERASE of an empty name keeps every file of the save, byte for byte");
+                }
+            }
+        }
+    }
+    expect(s_test_toasts == toasts, "ERASE of an empty name refuses nothing, so the player is told nothing");
+    for (size_t i = 0; i < 2; i++) {
+        sdt_param(modes[i], "NKNONAME", "MISSING", "");
+        expect(sr_savedata_execute(SDT_PARAM) == 0x80110327u,
+               "ERASE of an empty name in a save that does not exist is RW_NO_DATA");
+        sdt_param(modes[i], "NKNONAME", "PLAIN", "../X.BIN");
+        expect(sr_savedata_execute(SDT_PARAM) == 0x80110327u,
+               "ERASE of a name that is not a plain file name is still RW_NO_DATA");
+        sdt_param(modes[i], "NKNONAME", "PLAIN", ".nakagawa-x");
+        expect(sr_savedata_execute(SDT_PARAM) == 0x80110327u, "ERASE of a reserved name is still RW_NO_DATA");
+    }
+    sdt_root_end(root, old);
 }
 
 /* A Memory Stick with no save yet, a save directory without its PARAM.SFO, one with only its
@@ -24470,8 +24950,6 @@ static void test_savedata_nested_outputs(void) {
     expect(sr_savedata_execute(SDT_PARAM) == 0x801103c8u, "SIZES refuses an msFree block past the arena");
     sdt_param(23u, "NKNEST", "SLOT", "");
     expect(sr_savedata_execute(SDT_PARAM) == 0x80110300u, "an unknown savedata mode is refused, not a success");
-    sdt_param(7u /* LISTALLDELETE */, "NKNEST", "SLOT", "");
-    expect(sr_savedata_execute(SDT_PARAM) == 0x80110300u, "LISTALLDELETE, not implemented, is refused");
     sdt_root_end(root, old);
 }
 
@@ -24499,6 +24977,68 @@ static uint32_t sdt_sizes_slot1(void) {
     fd_guest_copy(SDT_BLOBS + 16u, "SLOT1", 6u);
     MEM_W32(SDT_PARAM + 0x5d4u, SDT_BLOBS);
     return sr_savedata_execute(SDT_PARAM);
+}
+
+/* A SceUtilitySavedataUsedDataInfo: clusters, KB and text, then the 32 KB cluster's KB and text,
+ * each text zero-filled to its 8 bytes. */
+static int sdt_used_space_is(uint32_t info, uint32_t clusters, const char *text) {
+    char field[8] = { 0 };
+    memcpy(field, text, strlen(text) < 8u ? strlen(text) : 8u);
+    return MEM_R32(info) == clusters && MEM_R32(info + 4u) == clusters * 32u &&
+           getsize_guest_bytes_are(info + 8u, field) && MEM_R32(info + 16u) == clusters * 32u &&
+           getsize_guest_bytes_are(info + 20u, field);
+}
+
+/* SIZES of <NKSIZES><save> through msData, and of a save to be made with `size` bytes of data
+ * through usedData. Both output blocks and the words after them are preset to 0x5a. */
+static uint32_t sdt_sizes_of(const char *save, uint32_t size) {
+    sdt_param(8u /* SIZES */, "NKSIZES", "OTHER", "NEW.BIN");
+    memset(SR_HOST_LINEAR(SDT_BLOBS), 0x5a, 0x200u);
+    fd_guest_copy(SDT_BLOBS + 0u, "NKSIZES", 8u);
+    fd_guest_copy(SDT_BLOBS + 16u, save, (uint32_t)strlen(save) + 1u);
+    MEM_W32(SDT_PARAM + 0x7cu, size);
+    MEM_W32(SDT_PARAM + 0x5d4u, SDT_BLOBS);
+    MEM_W32(SDT_PARAM + 0x5d8u, SDT_BLOBS + 0x100u);
+    return sr_savedata_execute(SDT_PARAM);
+}
+
+/* #5624: the used space SIZES reports, for the save that exists (msData) and for the one to be
+ * made (usedData). The first case is pspautotests tests/utility/savedata/sizes (revision
+ * 071a2a6f, recorded on a PSP): a save made with MAKEDATASECURE and WRITEDATA, 16 bytes each. */
+static void test_savedata_sizes_used_space(void) {
+    static const char root[] = HLE_BUILD_ROOT "/hle_savedata_sizes";
+    const uint32_t made = SDT_BLOBS + 0x100u;
+    char *old = sdt_root_begin(root);
+    sr_hle_init();
+    sr_hle_test_register_iofilemgr();
+    sdt_param(13u /* MAKEDATASECURE */, "NKSIZES", "ABC", "DATA.BIN");
+    MEM_W32(SDT_PARAM + 0x7cu, 16u);
+    expect(sr_savedata_execute(SDT_PARAM) == 0u, "MAKEDATASECURE makes the save to be sized");
+    sdt_param(18u /* WRITEDATA */, "NKSIZES", "ABC", "OTHER.BIN");
+    MEM_W32(SDT_PARAM + 0x7cu, 16u);
+    expect(sr_savedata_execute(SDT_PARAM) == 0u, "WRITEDATA adds a second file to it");
+
+    /* MUTANT: the folder's cluster is not counted -- 3 clusters, "96 KB", for msData. */
+    expect(sdt_sizes_of("ABC", 16u) == 0u && sdt_used_space_is(SDT_BLOBS + 36u, 4u, "128 KB"),
+           "SIZES of a save with three small files is 4 clusters and \"128 KB\" (PSP: sizes)");
+    expect(sdt_used_space_is(made, 3u, "96 KB"),
+           "SIZES of a save to be made with 16 bytes is 3 clusters and \"96 KB\" (PSP: sizes)");
+    expect(MEM_R32(SDT_BLOBS + 64u) == 0x5a5a5a5au && MEM_R32(made + 28u) == 0x5a5a5a5au,
+           "SIZES writes nothing after either used-space block");
+
+    /* A save that does not exist has no folder to count. The zeroed block is PPSSPP's. */
+    expect(sdt_sizes_of("NONE", 16u) == 0x801103c7u && sdt_used_space_is(SDT_BLOBS + 36u, 0u, "") &&
+               sdt_used_space_is(made, 3u, "96 KB"),
+           "SIZES of a save that does not exist is SIZES_NO_DATA with no used space, and still "
+           "sizes the save to be made");
+
+    /* From 1 MB up (UNMEASURED, rounded up as PPSSPP does), and the longest text the field takes. */
+    expect(sdt_sizes_of("ABC", 0x100000u) == 0u && sdt_used_space_is(made, 34u, "2 MB"),
+           "SIZES of a save to be made with 1 MB rounds its text up to \"2 MB\"");
+    expect(sdt_sizes_of("ABC", 0x3fef0000u) == 0u && sdt_used_space_is(made, 32736u, "1023 MB") &&
+               MEM_R32(made + 28u) == 0x5a5a5a5au,
+           "the longest size text, \"1023 MB\", fits its field with the NUL");
+    sdt_root_end(root, old);
 }
 
 static void test_savedata_directory_read_error(void) {
@@ -24556,8 +25096,9 @@ static void test_savedata_directory_read_error(void) {
 
     /* SIZES: listing 1 of the save is the one that counts its files. */
     sr_savedata_test_dir_read_error(NULL, 0, 0);
-    expect(sdt_sizes_slot1() == 0u && MEM_R32(SDT_BLOBS + 36u) == 3u,
-           "SIZES with no read error counts the save's three clusters");
+    expect(sdt_sizes_slot1() == 0u && MEM_R32(SDT_BLOBS + 36u) == 4u,
+           "SIZES with no read error counts a cluster for each of the save's three files and one "
+           "for its folder");
     sr_savedata_test_dir_read_error("NKRDERRSLOT1", 1, 3);
     expect(sdt_sizes_slot1() == 0x801103c5u && MEM_R32(SDT_BLOBS + 36u) == 0x5a5a5a5au,
            "SIZES whose file listing fails partway is SIZES_ACCESS_ERROR, not a smaller size");
@@ -86437,7 +86978,8 @@ static int hle_selftest_main(int argc, char **argv) {
 
 #ifdef SR_GUI_DIALOG_RENDER_SELFTEST
     if (argc == 3 && strcmp(argv[1], "--dialog-renderer") == 0) {
-        const int result = strncmp(argv[2], "msg-", 4) == 0 ? test_message_dialog_renderer(argv[2])
+        const int result = strcmp(argv[2], "touch") == 0 ? test_dialog_touch_renderer()
+                         : strncmp(argv[2], "msg-", 4) == 0 ? test_message_dialog_renderer(argv[2])
                                                           : test_dialog_renderer(argv[2]);
         free(g_mem_base);
         return result;
@@ -86833,6 +87375,7 @@ static int hle_selftest_main(int argc, char **argv) {
     test_savedata_older_parameter_versions();
     test_msg_dialog_answer_field();
     test_msg_dialog_in_window();
+    test_long_message_stick();
     test_gamedata_install_notice_in_window();
     test_msg_dialog_abort_sequence();
     test_msg_dialog_abort_without_update();
@@ -86846,10 +87389,13 @@ static int hle_selftest_main(int argc, char **argv) {
     test_savedata_list_in_window();
     test_dialog_draw_failure_releases_pad_and_pause();
     test_savedata_list_acts_on_what_it_showed();
+    test_savedata_list_unavailable_row_keeps_the_save();
+    test_savedata_delete_screen_cancels();
     test_savedata_listing_times();
     test_savedata_listing_time_extremes();
     test_savedata_encrypted_save_refused();
     test_savedata_host_out_of_memory_reading_sfo();
+    test_savedata_erase_without_a_name();
     test_savedata_empty_stick_and_broken_saves();
     test_savedata_save_respects_the_card();
     test_savedata_shared_stick_beyond_2gb();
@@ -86858,6 +87404,7 @@ static int hle_selftest_main(int argc, char **argv) {
     test_savedata_recovery_refused_named();
     test_savedata_refused_names_kept_apart();
     test_savedata_nested_outputs();
+    test_savedata_sizes_used_space();
     test_savedata_directory_read_error();
     test_utility_dialog_measured_states();
     test_osk_nested_ranges();

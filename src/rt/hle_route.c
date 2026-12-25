@@ -1681,6 +1681,13 @@ void sr_ctrl_sample(void) {
      * lets one dialog run at a time, so one press cannot answer two. */
     const int dialog_took_sample = sr_dialog_ui_active();
     sr_dialog_ui_pad(scripted_keys, pulses);
+    if (sr_dialog_ui_msg_scrolls()) {
+        /* A long message moves with the stick too (#5931), also in a game that reads none. */
+        uint8_t stick_x = lx, stick_y = ly;
+        if (route_stick) stick_y = route_ly;
+        else if (s_ctrl_sampling_mode != 1u && gui_on()) gui_analog(&stick_x, &stick_y);
+        sr_dialog_ui_scroll_held(buttons, stick_y);
+    }
     /* The keyboard owns every sample taken while it is open, including the one whose press
      * confirms or cancels it: that press closed the dialog and must not reach the title as a
      * START or CIRCLE. Masking the pad while the keyboard is open is a project choice, not yet
