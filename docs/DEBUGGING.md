@@ -1167,7 +1167,7 @@ for the drawing), and a person answers them:
   chooses it, as a tap opens a game in the launcher; an overwrite or a delete is still asked about.
   A tap acts as the finger lifts from the thing it went down on, on the picture in the window: a
   finger that slid off, or was down before that picture, does nothing, and nor does a tap beside. A
-  drag scrolls a list longer than its six rows, and the cursor stays among the rows shown. A mouse
+  drag scrolls a list longer than the rows shown, and the cursor stays among the rows shown. A mouse
   click answers nothing.
 - **A choice acts on the list as it was shown.** If the game rewrites its parameter block or
   its save list while the list is open, the dialog finishes cancelled and nothing is loaded,
