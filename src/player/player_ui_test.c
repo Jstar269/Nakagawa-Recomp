@@ -1300,9 +1300,10 @@ void player_ui_test_report_frame(int frame_number, const PlayerApp *app,
        reads back exactly. A UI regression run refuses the feature's actions unless
        NK_UI_TEST_ACH_DIR names its answers (#4760), and this is where a test reads what it did. */
     static char last_achievements_status[sizeof(app->achievements_status)];
-    if (strcmp(last_achievements_status, app->achievements_status) != 0) {
+    const char *achievements_line = player_app_achievements_status_line(app);
+    if (strcmp(last_achievements_status, achievements_line) != 0) {
         snprintf(last_achievements_status, sizeof(last_achievements_status), "%s",
-                 app->achievements_status);
+                 achievements_line);
         /* One call for the whole line: the request's own thread prints its line meanwhile, and
            between two pieces it cut the status short or off (#5518). */
         char status_hex[2u * sizeof(app->achievements_status) + 1u] = "";

@@ -5256,6 +5256,23 @@ const char *player_launch_achievements_block(const PlayerLaunchWork *work) {
                                      player_game_has_timing_package(&work->game));
 }
 
+void player_app_set_achievements_start_status(PlayerApp *app, const char *text) {
+    if (!app) return;
+    snprintf(app->achievements_start_status, sizeof(app->achievements_start_status), "%s",
+             text ? text : "");
+}
+
+const char *player_app_achievements_status_line(const PlayerApp *app) {
+    if (!app) return "";
+    return app->achievements_start_status[0] ? app->achievements_start_status
+                                             : app->achievements_status;
+}
+
+void player_app_achievements_start_over(PlayerApp *app) {
+    if (app && !app->is_game_running && !app->launch_pending)
+        player_app_set_achievements_start_status(app, NULL);
+}
+
 /* ---- RetroAchievements badge pictures (#1316) ------------------------------------------- */
 
 size_t player_ach_badge_find(const PlayerAchBadgeSlot *slots, size_t slot_count,

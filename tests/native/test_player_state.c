@@ -39380,6 +39380,42 @@ int main(int argc, char **argv) {
             test_achievement_badges_two_games_in_one_run();
             test_achievement_badge_cache();
 
+            /* #5729: why one start earns nothing is shown while it starts and runs, and goes when
+               that game ends or never starts. The account's line is under it all along. */
+            for (int reason = 0; reason < 3; reason++) {
+                memset(&block_work, 0, sizeof(block_work));
+                player_app_settings_init_default(&block_work.settings);
+                if (reason == 0) {
+                    snprintf(block_work.game.disc_id, sizeof(block_work.game.disc_id), "UCUS98701");
+                } else if (reason == 1) {
+                    block_work.settings.cheats = true;
+                } else {
+                    snprintf(block_work.game.enhancement_package_id,
+                             sizeof(block_work.game.enhancement_package_id), "synthetic-60");
+                }
+                const char *why = player_launch_achievements_block(&block_work);
+                assert(why != NULL);
+                for (int runs = 0; runs < 2; runs++) {
+                    player_app_init(s_app2);
+                    snprintf(s_app2->achievements_status, sizeof(s_app2->achievements_status),
+                             "Signed in.");
+                    player_app_set_achievements_start_status(s_app2, why);
+                    s_app2->launch_pending = true;
+                    player_app_achievements_start_over(s_app2);
+                    assert(strcmp(player_app_achievements_status_line(s_app2), why) == 0);
+                    s_app2->launch_pending = false;
+                    if (runs) {
+                        s_app2->is_game_running = true;
+                        player_app_achievements_start_over(s_app2);
+                        assert(strcmp(player_app_achievements_status_line(s_app2), why) == 0);
+                        player_app_stop_game(s_app2);
+                        assert(!s_app2->is_game_running);
+                    }
+                    player_app_achievements_start_over(s_app2);
+                    assert(strcmp(player_app_achievements_status_line(s_app2), "Signed in.") == 0);
+                }
+            }
+
             player_app_init(s_app2);
             assert(player_app_achievements_block(s_app2, -1) == NULL);
             s_app2->game_count = 2;

@@ -1391,6 +1391,9 @@ struct PlayerApp {
     uint32_t achievements_unlocked;
     uint32_t achievements_points_unlocked;
     uint32_t achievements_points_total;
+    /* What one start has to say, such as why it earns nothing. It is shown in place of
+       achievements_status, which stays the account's, and goes when that start is over (#5729). */
+    char achievements_start_status[192];
 
     /* Native core state */
     NkLibrary library;
@@ -4015,6 +4018,12 @@ void player_app_close_achievements_sign_in(PlayerApp *app);
  * player_launch_achievements_block for the launch about to start. */
 const char *player_app_achievements_block(const PlayerApp *app, int game_index);
 const char *player_launch_achievements_block(const PlayerLaunchWork *work);
+/* The status line's two kinds (#5729): what the current start says (NULL: nothing any more), and
+ * the line to show, which is the start's while it has one and the account's otherwise. */
+void player_app_set_achievements_start_status(PlayerApp *app, const char *text);
+const char *player_app_achievements_status_line(const PlayerApp *app);
+/* Each frame: with no game running or starting, the start's line goes, however it ended. */
+void player_app_achievements_start_over(PlayerApp *app);
 /* Whether the reason is the game itself (#5659), so nothing the user does would load a set. */
 bool player_app_achievements_unsupported(const PlayerApp *app, int game_index);
 /* What Discord shows now: the running game's title, play mode and start time. False when no
