@@ -64081,6 +64081,162 @@ static uint32_t selftest_msgpipe_cancel(uint32_t uid, uint32_t sendp, uint32_t r
     return sr_syscall(&cpu, NID_SCE_KERNEL_CANCEL_MSG_PIPE);
 }
 
+/* What one direction of a zero-buffer pipe has seen: the bytes the sending side was told it sent, in
+ * order, against the bytes in the receiving side's memory and the counts that side was told. */
+typedef struct { uint32_t buffer[2], result[2], claimed[2]; } SelftestPipeSide;
+static int selftest_pipe_every_byte_once(const SelftestPipeSide *from, const SelftestPipeSide *to) {
+    uint8_t sent[64], got[64];
+    uint32_t sent_count = 0u, got_count = 0u;
+    for (int i = 0; i < 2; i++) {
+        for (uint32_t k = 0; k < from->claimed[i]; k++) sent[sent_count++] = MEM_R8(from->buffer[i] + k);
+        /* 0xEE is no sent byte: nothing may be written past the count, and nothing left out before it. */
+        for (uint32_t k = 0; k < 24u; k++) {
+            uint8_t byte = MEM_R8(to->buffer[i] + k);
+            if ((byte != 0xeeu) != (k < to->claimed[i])) return 0;
+            if (k < to->claimed[i]) got[got_count++] = byte;
+        }
+    }
+    return sent_count == got_count && memcmp(sent, got, sent_count) == 0;
+}
+
+/* On a pipe without a buffer a poll takes its bytes from the threads that wait, and those count them as
+ * moved. Two threads wait with 4 and 3 bytes; a poll of 1 to 9 bytes meets them, then an ASAP poll moves
+ * whatever is left. In every case, for both wait modes of both sides, each byte sent is received once. */
+static void test_msgpipe_no_buffer_poll_loses_no_byte(void) {
+    const uint32_t name = 0x08030000u, info = 0x08050000u;
+    for (int combo = 0; combo < 8 * 9; combo++) {
+        const int poll_sends = combo & 1;
+        const uint32_t poll_mode = (combo >> 1) & 1u, waiter_mode = (combo >> 2) & 1u;
+        const uint32_t size = 1u + (uint32_t)combo / 8u, offered = 7u;
+        const uint32_t refused = poll_sends ? 0x800201b3u : 0x800201b4u;
+        const uint32_t nid = poll_sends ? NID_SCE_KERNEL_TRY_SEND_MSG_PIPE
+                                        : NID_SCE_KERNEL_TRY_RECEIVE_MSG_PIPE;
+        SelftestPipeSide polls = {{0x08010000u, 0x08010100u}, {0x08040000u, 0x08040004u}, {0u, 0u}};
+        SelftestPipeSide waits = {{0x08020000u, 0x08020100u}, {0x08040008u, 0x0804000cu}, {0u, 0u}};
+        const SelftestPipeSide *from = poll_sends ? &polls : &waits, *to = poll_sends ? &waits : &polls;
+        char what[160];
+        snprintf(what, sizeof what, "no-buffer pipe, try %s %u bytes, mode %u, two waiting threads in mode %u",
+                 poll_sends ? "send" : "receive", size, poll_mode, waiter_mode);
+
+        reset_fixture(); sr_hle_init();
+        title_hle_write_cstr(name, "nobuffer");
+        for (uint32_t i = 0; i < 2u; i++)
+            for (uint32_t k = 0; k < 24u; k++) {
+                MEM_W8(from->buffer[i] + k, (uint8_t)(1u + 32u * i + k));
+                MEM_W8(to->buffer[i] + k, 0xeeu);
+            }
+        TCB *main_t = fixture_thread(0x221u, TH_RUNNING, 32);
+        main_t->started = 1;
+        const int main_idx = (int)(main_t - s_tcb);
+        s_cur = main_idx;
+        const uint32_t pipe = selftest_msgpipe_create(name, 0u, 0u);
+        expect((int32_t)pipe > 0, what);
+        if ((int32_t)pipe <= 0) { s_cur = -1; continue; }
+        SelftestMsgPipeWaiterCtx waiter[2] = {{.wait_mode = waiter_mode}, {.wait_mode = waiter_mode}};
+        for (uint32_t i = 0; i < 2u; i++) {
+            selftest_msgpipe_waiter_start_sized(&waiter[i], 0x222u + i, 48, pipe, waits.buffer[i], 4u - i,
+                                                waits.result[i], !poll_sends, 0);
+            expect(!waiter[i].returned && waiter[i].tcb->state == TH_WAIT_OBJ, what);
+        }
+
+        CpuState cpu;
+        s_cur = main_idx;
+        MEM_W32(polls.result[0], 0x539u);
+        msgpipe_setup(&cpu, pipe, polls.buffer[0], size, poll_mode, polls.result[0]);
+        uint32_t rc = sr_syscall(&cpu, nid);
+        const int served = poll_mode == 1u || size <= offered;
+        expect(rc == (served ? 0u : refused), what);
+        polls.claimed[0] = rc == 0u ? MEM_R32(polls.result[0]) : 0u;
+        for (int i = 0; i < 2; i++) waits.claimed[i] = MEM_R32(waits.result[i]);
+        if (served) {
+            expect(polls.claimed[0] == (size < offered ? size : offered), what);
+        } else {
+            /* A refusal leaves both threads waiting for all their bytes. */
+            MEM_W32(info, MSGPIPE_SELFTEST_INFO_SIZE);
+            expect(waits.claimed[0] == 0u && waits.claimed[1] == 0u &&
+                   selftest_msgpipe_refer(pipe, info) == 0u &&
+                   MEM_R32(info + (poll_sends ? 52u : 48u)) == 2u, what);
+            /* The refused poll leaves the count alone, as on a pipe with a buffer (tryreceive.expected). */
+            expect(MEM_R32(polls.result[0]) == 0x539u, what);
+        }
+        expect(selftest_pipe_every_byte_once(from, to), what);
+
+        /* One byte more than what is left now, beside threads that are served in part or have ended. */
+        uint32_t left = 0u;
+        for (uint32_t i = 0; i < 2u; i++)
+            if (waiter[i].tcb->state == TH_WAIT_OBJ) left += 4u - i - waits.claimed[i];
+        msgpipe_setup(&cpu, pipe, polls.buffer[1], left + 1u, 0u, polls.result[1]);
+        expect(sr_syscall(&cpu, nid) == refused && MEM_R32(waits.result[0]) == waits.claimed[0] &&
+               MEM_R32(waits.result[1]) == waits.claimed[1] && selftest_pipe_every_byte_once(from, to), what);
+
+        msgpipe_setup(&cpu, pipe, polls.buffer[1], 16u, 1u, polls.result[1]);
+        /* Nobody left: the count is written as 0 beside the error (PPSSPP v2.0 too, not measured). */
+        MEM_W32(polls.result[1], 0x539u);
+        rc = sr_syscall(&cpu, nid);
+        polls.claimed[1] = MEM_R32(polls.result[1]);
+        expect(polls.claimed[1] == left && rc == (left ? 0u : refused), what);
+        uint32_t moved = 0u;
+        for (int i = 0; i < 2; i++) {
+            if (waiter[i].tcb->state == TH_READY) selftest_msgpipe_waiter_resume(&waiter[i]);
+            expect(waiter[i].returned && waiter[i].ret == 0u, what);
+            moved += waits.claimed[i] = MEM_R32(waits.result[i]);
+        }
+        expect(selftest_pipe_every_byte_once(from, to) && (waiter_mode == 1u || moved == offered), what);
+
+        s_cur = main_idx;
+        memset(&cpu, 0, sizeof cpu); cpu.r[4] = pipe;
+        (void)sr_syscall(&cpu, NID_SCE_KERNEL_DELETE_MSG_PIPE);
+        for (int i = 0; i < 2; i++) sr_coro_destroy(waiter[i].tcb->coro);
+        s_cur = -1;
+    }
+}
+
+/* A blocking all-or-nothing call takes what is there before it waits. With a time limit of 0 it does not
+ * wait, and it still says how many bytes it moved, as a call does whose time runs out later. */
+static void test_msgpipe_no_buffer_time_limit_reports_moved_bytes(void) {
+    const uint32_t name = 0x08030000u, limit = 0x08050000u;
+    for (int sends = 0; sends < 2; sends++) {
+        SelftestPipeSide call = {{0x08010000u, 0x08010100u}, {0x08040000u, 0u}, {0u, 0u}};
+        SelftestPipeSide wait = {{0x08020000u, 0x08020100u}, {0x08040008u, 0u}, {0u, 0u}};
+        const SelftestPipeSide *from = sends ? &call : &wait, *to = sends ? &wait : &call;
+        reset_fixture(); sr_hle_init();
+        title_hle_write_cstr(name, "nobuffer");
+        for (uint32_t i = 0; i < 2u; i++)
+            for (uint32_t k = 0; k < 24u; k++) {
+                MEM_W8(from->buffer[i] + k, (uint8_t)(1u + k));
+                MEM_W8(to->buffer[i] + k, 0xeeu);
+            }
+        TCB *main_t = fixture_thread(0x231u, TH_RUNNING, 32);
+        main_t->started = 1;
+        const int main_idx = (int)(main_t - s_tcb);
+        s_cur = main_idx;
+        const uint32_t pipe = selftest_msgpipe_create(name, 0u, 0u);
+        expect((int32_t)pipe > 0, "time-limit fixture creates a pipe without a buffer");
+        if ((int32_t)pipe <= 0) { s_cur = -1; continue; }
+        SelftestMsgPipeWaiterCtx waiter = {0};
+        selftest_msgpipe_waiter_start_sized(&waiter, 0x232u, 48, pipe, wait.buffer[0], 4u, wait.result[0],
+                                            !sends, 0);
+        CpuState cpu;
+        s_cur = main_idx;
+        MEM_W32(limit, 0u);
+        msgpipe_wait_setup(&cpu, pipe, call.buffer[0], 6u, 0u, call.result[0], limit);
+        expect(sr_syscall(&cpu, sends ? NID_SCE_KERNEL_SEND_MSG_PIPE : NID_SCE_KERNEL_RECEIVE_MSG_PIPE) ==
+                   SCE_KERNEL_ERROR_WAIT_TIMEOUT && waiter.tcb->state == TH_READY,
+               "a time limit of 0 ends a call the waiting thread serves only in part");
+        call.claimed[0] = MEM_R32(call.result[0]);
+        wait.claimed[0] = MEM_R32(wait.result[0]);
+        expect(call.claimed[0] == 4u && wait.claimed[0] == 4u && selftest_pipe_every_byte_once(from, to),
+               sends ? "a send whose time limit is 0 reports the bytes the receiver got"
+                     : "a receive whose time limit is 0 reports the bytes it got");
+        selftest_msgpipe_waiter_finish(&waiter, pipe);
+        s_cur = main_idx;
+        memset(&cpu, 0, sizeof cpu); cpu.r[4] = pipe;
+        (void)sr_syscall(&cpu, NID_SCE_KERNEL_DELETE_MSG_PIPE);
+        sr_coro_destroy(waiter.tcb->coro);
+        s_cur = -1;
+    }
+}
+
 /* Issue #1381: sceKernelCancelMsgPipe and sceKernelReferMsgPipeStatus through
  * production dispatch. Two blocked senders and one blocked receiver share a
  * half-full pipe; Refer reports them, Cancel releases all three with
@@ -92451,6 +92607,8 @@ static int hle_selftest_main(int argc, char **argv) {
 
     if (argc > 1 && strcmp(argv[1], "--msgpipe-rendezvous") == 0) {
         test_msgpipe_rendezvous();
+        test_msgpipe_no_buffer_poll_loses_no_byte();
+        test_msgpipe_no_buffer_time_limit_reports_moved_bytes();
         fprintf(stderr, "msgpipe-rendezvous: %d checks, %d failures\n", s_checks, s_failures);
         free(g_mem_base);
         return s_failures ? 1 : 0;
@@ -93179,6 +93337,8 @@ static int hle_selftest_main(int argc, char **argv) {
     test_sas_mix_psp_sas_003_pitch_cells();
     test_sas_pcm_voice_follows_a_low_pitch();
     test_msgpipe_rendezvous();
+    test_msgpipe_no_buffer_poll_loses_no_byte();
+    test_msgpipe_no_buffer_time_limit_reports_moved_bytes();
     test_msgpipe_safety();
     test_msgpipe_failed_call_result_word();
     test_msgpipe_blocking();
