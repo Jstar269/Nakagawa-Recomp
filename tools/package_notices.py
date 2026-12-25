@@ -106,7 +106,7 @@ def notice_file_name(record: dict[str, Any]) -> str:
 
 
 #: Set to 1 by the Make targets that build for this computer (player, the package compile).
-#: The release staging runs copy_build_assets.ps1 and stage_runtime_dlls.py itself, without it.
+#: The release staging runs tools/copy_build_assets.ps1 and stage_runtime_dlls.py itself, without it.
 LOCAL_BUILD_ENV = "NK_LOCAL_BUILD_NOTICES"
 
 

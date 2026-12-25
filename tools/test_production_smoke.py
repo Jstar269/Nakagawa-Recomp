@@ -4608,7 +4608,7 @@ class TestSanitizedBringup(unittest.TestCase):
         self.assertEqual((decrypted / "EBOOT.elf").read_bytes(), program)
         self.assertEqual((decrypted / "sealed.prx").read_bytes(), module)
         self.assertEqual(sorted(path.name for path in decrypted.iterdir()),
-                         ["EBOOT.elf", "sealed.prx"])
+                         ["EBOOT.elf", "EBOOT.elf.source", "sealed.prx", "sealed.prx.source"])
         self.assertEqual(self.last_build_module_files["sealed.prx"], module)
         self.assertEqual(sorted(path.name for path in iso_path.parent.iterdir()), disc_folder)
         self.assertIn("The disc check decrypted 2 of 2 encrypted file(s) on this disc.", printed)
@@ -4733,7 +4733,8 @@ class TestSanitizedBringup(unittest.TestCase):
         self.assertIn("EBOOT.elf [FIRMWARE_OUT_OF_SCOPE]", refusals[0])
         self.assertIn("The disc check decrypted 1 of 2 encrypted file(s) on this disc.", printed)
         decrypted = work_root / "work" / "user-data" / "titles" / "ULUS99998" / "decrypted"
-        self.assertEqual(sorted(path.name for path in decrypted.iterdir()), ["sealed.prx"])
+        self.assertEqual(sorted(path.name for path in decrypted.iterdir()),
+                         ["sealed.prx", "sealed.prx.source"])
         self.assertEqual((decrypted / "sealed.prx").read_bytes(), module)
         nk_cli.validate_bringup_report(report)
 

@@ -551,7 +551,7 @@ class TestPackageNotices(unittest.TestCase):
         self.assertIn("LICENSE_TEXT_DRIFT", str(ctx.exception))
 
     def _run_notices(self, toolchain_root: Path, *, local_build: bool) -> tuple[int, str, str]:
-        """The command copy_build_assets.ps1 runs, with or without what the Make targets set."""
+        """The command tools/copy_build_assets.ps1 runs, with or without what the Make targets set."""
         stdout, stderr = StringIO(), StringIO()
         with mock.patch.dict(os.environ), \
                 mock.patch.object(package_notices, "resolve_toolchain_root", return_value=toolchain_root), \
