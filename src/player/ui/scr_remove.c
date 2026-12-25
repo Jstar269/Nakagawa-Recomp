@@ -297,7 +297,8 @@ PlayerUiAction player_ui_screen_saves(NkUi *ui, const PlayerUiSavesModel *model)
                        size);
     } else {
         (void)snprintf(text, sizeof(text), NK_UI_STR(REMOVE_SAVES_EMPTY_FORMAT),
-                       NK_UI_STR(REMOVE_SAVES_EMPTY));
+                       model->saves_unsure ? NK_UI_STR(REMOVE_SAVES_EMPTY_UNSURE)
+                                           : NK_UI_STR(REMOVE_SAVES_EMPTY));
     }
     nk_ui_text_role(ui, FLOW_ID_LEAD, nk_ui_frame_text(ui, text), NK_UI_TYPE_BODY_S,
                     theme->muted);

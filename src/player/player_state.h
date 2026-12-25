@@ -1692,6 +1692,7 @@ struct PlayerApp {
      * player wrote it), or an empty string. Shown on the Library screen. */
     char library_notice[448];
     bool save_backup_failed;   /* one library notice for the latest launch */
+    char saves_left_out[NK_MAX_PATH]; /* the odd stick entry the log named last, so once each */
     /* The earlier data folders of a Linux or macOS install are in use and the new one exists too
      * (#324, nk_data_layout_notice): both named, for the whole run, or an empty string. Shown on
      * the Library screen. */
@@ -2132,6 +2133,16 @@ typedef struct {
     uint64_t bytes;          /* the size of all of them */
     uint64_t own_bytes;      /* the size of its own ones: what Remove with saves deletes */
     size_t unclaimed_count;  /* units on the stick no library game claims */
+    /* Of those, the saves that may be this game's all the same: nothing records which saves this
+       game made (its build is older than that record), so no save is ruled out. 0 otherwise. */
+    size_t unsure_count;
+    /* Entries on the stick that are no saves Nakagawa can use (a link, a name such as "notes.",
+       names that differ only in capitals): how many there are, and the first as text to show.
+       With left_out_own it is one of this game's saves, and nothing that needs a backup of
+       them works until it is gone. */
+    size_t left_out_count;
+    bool left_out_own;
+    char left_out[NK_MAX_PATH];
     char problem[160];       /* why the units could not be read ("SAVES_CLAIMS_DAMAGED"), or "" */
     PlayerSaveUnitsProblemKind problem_kind;
     char recovery_path[NK_MAX_PATH * 2]; /* the whole path of a failed swap recovery, or "" */
@@ -3257,8 +3268,9 @@ typedef struct {
     NkLaunchDataRootStatus data_root_status;
     char package_error[2048];
     char data_root_reason[1024];
-    char save_backup_error[256];
+    char save_backup_error[NK_MAX_PATH + 256];
     bool save_backup_redirected;
+    size_t save_backup_unsure; /* saves on the shared stick that may be this game's, not backed up */
     /* The play mode the session runs in (Authentic, Enhanced or Ace). */
     PlayerPlayMode play_mode;
     /* The shared stick's first move (#2744): the player's version for the layout record, the

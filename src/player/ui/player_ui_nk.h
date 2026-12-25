@@ -1997,6 +1997,7 @@ typedef struct {
     size_t title_index;
     NkHostKind host;
     bool has_saves;             /* false: Back up saves is off */
+    bool saves_unsure;          /* without saves: some there may be this game's all the same */
     uint64_t saves_bytes;
     const PlayerUiSavesRow *rows;   /* this page of backups, newest first */
     size_t row_count;           /* up to PLAYER_UI_SAVES_ROW_CAP */
@@ -2015,7 +2016,8 @@ typedef struct {
                                    each ("PSP/SAVEDATA/ULUS10001DATA00 · 120 KB"), or NULL */
     size_t unit_count;          /* lines in units, up to PLAYER_UI_SAVES_UNIT_CAP */
     size_t units_more;          /* the game's saves there not listed */
-    const char *units_note;     /* how many saves there belong to no game, or NULL */
+    const char *units_note;     /* how many saves there belong to no known game, and what was
+                                   left out, or NULL */
     const char *const *refused; /* the saves the last run could not use (#4850), by folder name,
                                    each with Set this save aside, or NULL */
     size_t refused_count;       /* names in refused, up to PLAYER_UI_SAVES_UNIT_CAP */

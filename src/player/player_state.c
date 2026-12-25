@@ -9121,6 +9121,9 @@ void player_launch_work_release(PlayerLaunchWork *work) {
     work->save_backup_library_count = 0u;
 }
 
+/* The automatic backup's line for a game whose own saves cannot be told from others' (#5945). */
+#define SAVE_BACKUP_UNSURE_FORMAT "%lu saves on the shared Memory Stick are no known game's and are " \
+    "not in this backup: nothing records which saves this game made"
 static void player_save_backup_before_launch(PlayerLaunchWork *work);
 static const char save_backup_redirected[] =
     "This launch uses a different save folder from the game's Saves page.";
@@ -9359,6 +9362,7 @@ void player_launch_work_run(PlayerLaunchWork *work) {
     work->failed_step = PLAYER_LAUNCH_STEP_NONE;
     work->result = NK_OK;
     work->save_backup_error[0] = '\0';
+    work->save_backup_unsure = 0u;
     work->save_backup_redirected = false;
     if (!package_root) {
         if (nk_platform_get_app_data_dir(default_root, sizeof(default_root))) {
@@ -9519,6 +9523,9 @@ void player_launch_work_run(PlayerLaunchWork *work) {
     } else if (work->save_backup_redirected) {
         fprintf(stderr, "[PLAYER] SAVE_BACKUP_SKIPPED: %s: %s\n",
                 game->disc_id, save_backup_redirected);
+    } else if (work->save_backup_unsure > 0u) {
+        fprintf(stderr, "[PLAYER] SAVE_BACKUP_UNSURE: %s: " SAVE_BACKUP_UNSURE_FORMAT "\n",
+                game->disc_id, (unsigned long)work->save_backup_unsure);
     }
 
     printf("[PLAYER] Spawning runtime: %s (ISO: %s)\n", session->executable_path, session->iso_path);
@@ -9860,6 +9867,9 @@ bool player_app_launch_finish(PlayerApp *app, PlayerLaunchWork *work) {
     } else if (work->save_backup_redirected) {
         player_dev_log_add(app, "saves", "SAVE_BACKUP_SKIPPED: %s: %s",
                            work->game.disc_id, save_backup_redirected);
+    } else if (work->save_backup_unsure > 0u) {
+        player_dev_log_add(app, "saves", "SAVE_BACKUP_UNSURE: %s: " SAVE_BACKUP_UNSURE_FORMAT,
+                           work->game.disc_id, (unsigned long)work->save_backup_unsure);
     }
     if (work->failed_step == PLAYER_LAUNCH_STEP_PACKAGE) {
         player_app_set_error(app, "RUNTIME_PACKAGE_NOT_READY", "Game not ready",
@@ -14360,6 +14370,55 @@ static NkMemstickOwnershipResult player_stick_read_units(const PlayerStickLibrar
     return result;
 }
 
+/* The first of the title's own saves the reader had to leave out, or NULL. */
+static const NkMemstickOwnedUnit *player_stick_own_left_out(const NkMemstickGameUnits *units) {
+    for (size_t i = 0; i < units->left_out_count; ++i) {
+        if (units->left_out[i].rules) return &units->left_out[i];
+    }
+    return NULL;
+}
+
+/* Whether a backup of the title's units is one of all its saves: false, with the sentence in
+   error, when one of them had to be left out. */
+static bool player_stick_backup_whole(const NkMemstickGameUnits *units, char *error,
+                                      size_t error_size) {
+    const NkMemstickOwnedUnit *own = player_stick_own_left_out(units);
+    if (!own) return true;
+    player_saves_error(error, error_size, NK_UI_STR(ADAPTER_SAVES_LEFT_OUT_OWN_FORMAT), own->path);
+    return false;
+}
+
+/* The saves no game claims, when they may be the title's: no record names a save it made. */
+static size_t player_stick_unsure(const NkMemstickGameUnits *units) {
+    static const char savedata[] = "PSP/SAVEDATA/";
+    size_t count = 0u;
+    for (size_t i = 0; !units->names_recorded && i < units->unclaimed_count; ++i) {
+        const char *path = units->unclaimed[i].path;
+        size_t at = 0u;
+        if (units->unclaimed[i].kind != NK_MEMSTICK_UNIT_TREE) continue;   /* a save is a folder */
+        while (savedata[at] && nk_ascii_lower((unsigned char)path[at]) ==
+                                   nk_ascii_lower((unsigned char)savedata[at])) ++at;
+        if (!savedata[at]) ++count;
+    }
+    return count;
+}
+
+/* One log line names the entries no game claims that were left out, until they change. */
+static void player_stick_log_left_out(PlayerApp *app, const NkMemstickGameUnits *units) {
+    const char *first = NULL;
+    size_t count = 0u;
+    for (size_t i = 0; i < units->left_out_count; ++i) {
+        if (units->left_out[i].rules) continue;
+        if (!first) first = units->left_out[i].path;
+        ++count;
+    }
+    if (!first || strcmp(first, app->saves_left_out) == 0) return;
+    snprintf(app->saves_left_out, sizeof(app->saves_left_out), "%s", first);
+    player_dev_log_add(app, "saves", "SAVES_ENTRY_LEFT_OUT: %s on the shared stick is a link, or its "
+                       "name cannot be a save's; %lu such in all, and no game is known to use them",
+                       first, (unsigned long)count);
+}
+
 /* The READY stick for the title: its paths, the stick lock when `lock` (no wait), and the
    title's units, read under that lock. False with a sentence in error ending in `tail`, and the
    refusal's code in *code_out when given. log_app, when given, gets the reader's detail. */
@@ -14415,6 +14474,7 @@ static bool player_stick_open_library(PlayerApp *log_app, const PlayerStickLibra
         player_stick_close(stick);
         return false;
     }
+    if (log_app) player_stick_log_left_out(log_app, &stick->units);
     return true;
 }
 
@@ -14479,6 +14539,7 @@ typedef struct {
     char spelling[NK_MAX_PATH];
     bool is_dir;
     unsigned found;
+    unsigned skipped;   /* entries of that name that are no plain file or folder */
 } PlayerStickLookup;
 
 static bool player_stick_lookup_entry(const char *name, bool is_dir, void *ctx) {
@@ -14491,10 +14552,16 @@ static bool player_stick_lookup_entry(const char *name, bool is_dir, void *ctx) 
     return true;
 }
 
+static bool player_stick_lookup_skipped(const char *name, void *ctx) {
+    PlayerStickLookup *lookup = (PlayerStickLookup *)ctx;
+    if (nk_ascii_casecmp(name, lookup->name) == 0) ++lookup->skipped;
+    return true;
+}
+
 /* `relative` under the stick as the stick spells each part that is there (ASCII case aside, as
    FAT compares names), the rest as given, in out. *exists and *is_dir say what its last part is.
-   False when a part above the last is a file, a folder holds the name twice or an entry it cannot
-   account for (a link), or a folder cannot be listed. */
+   False when a part above the last is a file, a folder holds the name twice or as a link, or a
+   folder cannot be listed. Another name's link beside it is no reason to refuse. */
 static bool player_stick_resolve(const char *stick, const char *relative, char *out,
                                  size_t out_size, bool *exists, bool *is_dir) {
     char host[NK_MAX_PATH * 2];
@@ -14523,9 +14590,9 @@ static bool player_stick_resolve(const char *stick, const char *relative, char *
         memset(&lookup, 0, sizeof(lookup));
         lookup.name = part;
         if (present) {
-            size_t skipped = 0u;
-            if (!nk_platform_list_dir_counted(host, player_stick_lookup_entry, &lookup, &skipped) ||
-                skipped != 0u || lookup.found > 1u) {
+            if (!nk_platform_list_dir_report_skipped(host, player_stick_lookup_entry,
+                                                     player_stick_lookup_skipped, &lookup) ||
+                lookup.skipped != 0u || lookup.found > 1u) {
                 return false;
             }
             if (lookup.found == 1u) {
@@ -14948,6 +15015,7 @@ static PlayerSavesResult player_saves_zip_stick(PlayerApp *app, const GameRecord
     const char **paths;
     PlayerSavesResult result;
     if (out_path && out_size) out_path[0] = '\0';
+    if (!player_stick_backup_whole(&stick->units, error, error_size)) return PLAYER_SAVES_FAILED;
     if (count == 0u) return PLAYER_SAVES_NOTHING;
     if (count > SIZE_MAX / sizeof(*paths) ||
         !(paths = (const char **)malloc(count * sizeof(*paths)))) {
@@ -15003,8 +15071,9 @@ static void player_save_backup_before_launch_stick(PlayerLaunchWork *work) {
                                    error_size)) {
         return;
     }
+    work->save_backup_unsure = player_stick_unsure(&stick.units);
     count = stick.units.unit_count;
-    if (count > 0u) {
+    if (player_stick_backup_whole(&stick.units, error, error_size) && count > 0u) {
         if (count > SIZE_MAX / sizeof(*paths) ||
             !(paths = (const char **)malloc(count * sizeof(*paths)))) {
             player_saves_error(error, error_size,
@@ -15211,7 +15280,7 @@ static size_t player_list_save_units(const PlayerApp *app, int game_index, Playe
         bool shared = unit->owner == NK_MEMSTICK_OWNER_SHARED;
         summary->bytes += bytes;
         if (shared) summary->shared_count++;
-        else summary->own_bytes += bytes;
+        else if (unit->owner == NK_MEMSTICK_OWNER_OWN) summary->own_bytes += bytes;
         if (out && written < cap) {
             snprintf(out[written].path, sizeof(out[written].path), "%s", unit->path);
             out[written].bytes = bytes;
@@ -15221,6 +15290,14 @@ static size_t player_list_save_units(const PlayerApp *app, int game_index, Playe
     }
     summary->unit_count = stick.units.unit_count;
     summary->unclaimed_count = stick.units.unclaimed_count;
+    summary->unsure_count = player_stick_unsure(&stick.units);
+    summary->left_out_count = stick.units.left_out_count;
+    if (stick.units.left_out_count > 0u) {
+        const NkMemstickOwnedUnit *own = player_stick_own_left_out(&stick.units);
+        summary->left_out_own = own != NULL;
+        memcpy(summary->left_out, own ? own->path : stick.units.left_out[0].path,
+               sizeof(summary->left_out));
+    }
     player_stick_close(&stick);
     return written;
 }
@@ -15471,7 +15548,7 @@ static PlayerSavesResult player_saves_restore_stick(PlayerApp *app, int game_ind
         memcpy(units[count].path, unit, strlen(unit) + 1u);
         ++count;
     }
-    /* What each unit meets on the stick: nothing (written), the title's own or an unclaimed unit
+    /* What each unit meets on the stick: nothing (written), a unit only the title uses or an unclaimed one
        (replaced, the old one to Kept copies), or another game's or a shared one (not written). */
     for (size_t i = 0; i < count; ++i) {
         PlayerRestoreUnit *unit = &units[i];
@@ -15491,7 +15568,7 @@ static PlayerSavesResult player_saves_restore_stick(PlayerApp *app, int game_ind
             continue;
         }
         mine = player_stick_find(stick.units.units, stick.units.unit_count, unit->stick_path);
-        if ((mine && mine->owner == NK_MEMSTICK_OWNER_OWN) ||
+        if ((mine && mine->owner != NK_MEMSTICK_OWNER_SHARED) ||
             (!mine && player_stick_find(stick.units.unclaimed, stick.units.unclaimed_count,
                                         unit->stick_path))) {
             unit->write = unit->replace = true;

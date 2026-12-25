@@ -16205,6 +16205,203 @@ static void test_remove_stick_notice(const char *disc, bool shared, bool unclaim
     stick_fixture_free(&s);
 }
 
+/* A backup of game `index` on the shared stick, which must succeed: its path in `out`. */
+static void stick_test_back_up(PlayerApp *app, int index, const char *stamp, char *out,
+                               size_t out_size) {
+    char error[NK_MAX_PATH * 2 + 512] = "";
+    PlayerSavesResult result = player_app_back_up_saves(
+        app, index, stamp, PLAYER_SAVE_BACKUP_MANUAL, out, out_size, error, sizeof(error));
+    if (result != PLAYER_SAVES_DONE) fprintf(stderr, "backup %s: %s\n", stamp, error);
+    assert(result == PLAYER_SAVES_DONE);
+}
+
+/* #5945: every save a game made is in its backup, or the page says that it can't know, and
+   removing one game never deletes a save another one uses.
+   Failing before: the brought-in save was only the second game's, so it was missing from the
+   first game's backup and went with the second; and nothing said that saves are unaccounted for. */
+static void test_saves_two_games_use_and_unrecorded_ones(void) {
+    StickFixture s;
+    PlayerSaveUnitSummary summary;
+    NkMemstickPlanUnit offer;
+    char error[NK_MAX_PATH * 2 + 512];
+    char backup[NK_MAX_PATH];
+    stick_fixture_make(&s, "SVO05945");
+    /* The first game has no claims record, as a build of v0.0.4 leaves it: STRAY00001 may be its. */
+    assert(player_app_list_save_units(s.app, 0, NULL, 0u, &summary) == 0u);
+    assert(!summary.problem[0] && summary.unclaimed_count == 1u && summary.unsure_count == 1u);
+    /* A plain file there is no save, so it is not one that may be the game's. */
+    stick_test_file(s.paths.stick, "PSP/SAVEDATA/desktop.ini", "a desktop's own file");
+    (void)player_app_list_save_units(s.app, 0, NULL, 0u, &summary);
+    assert(summary.unclaimed_count == 2u && summary.unsure_count == 1u);
+    {
+        char desktop[NK_MAX_PATH * 3];
+        stick_test_path(desktop, sizeof(desktop), s.paths.stick, "PSP/SAVEDATA/desktop.ini");
+        assert(nk_remove_utf8(desktop) == 0);
+    }
+    /* With a record that names a save, the others are not its. A record of files alone says
+       nothing about saves. */
+    {
+        NkMemstickClaims claims;
+        char file[NK_MAX_PATH];
+        bool added = false;
+        assert(nk_memstick_claims_init(&claims, "SVO05945") &&
+               nk_memstick_claims_file(s.paths.saves, "SVO05945", file));
+        assert(nk_memstick_claims_add_path(&claims, "PSP/COMMON/SVO.CFG", &added) ==
+               NK_MEMSTICK_CLAIMS_OK);
+        assert(nk_memstick_claims_write_file(file, &claims, NULL) == NK_MEMSTICK_CLAIMS_OK);
+        (void)player_app_list_save_units(s.app, 0, NULL, 0u, &summary);
+        assert(summary.unsure_count == 1u);
+        assert(nk_memstick_claims_add_game_name(&claims, "SVONAME", &added) ==
+               NK_MEMSTICK_CLAIMS_OK);
+        assert(nk_memstick_claims_write_file(file, &claims, NULL) == NK_MEMSTICK_CLAIMS_OK);
+        (void)player_app_list_save_units(s.app, 0, NULL, 0u, &summary);
+        assert(summary.unsure_count == 0u && summary.unclaimed_count == 1u);
+        nk_memstick_claims_free(&claims);
+    }
+    /* Its old folder gets the save the second game already has on the stick, and Bring in finds
+       the same bytes there. */
+    stick_test_file(s.f.saves, "PSP/SAVEDATA/RMV01305DATA00/DATA.BIN", "other's");
+    assert(player_app_bring_in_offer(s.app, 0, &offer) == NK_MEMSTICK_COLLISION_COPIED);
+    assert(strcmp(offer.name, "RMV01305DATA00") == 0 &&
+           offer.decision == NK_MEMSTICK_PLAN_DEDUPLICATE);
+    assert(player_app_bring_in(s.app, 0, &offer) == NK_MEMSTICK_COLLISION_COPIED);
+    stick_test_back_up(s.app, 0, "20261223-100000", backup, sizeof(backup));
+    assert(stick_test_zip_text(backup, "PSP/SAVEDATA/RMV01305DATA00/DATA.BIN", "other's"));
+    stick_test_back_up(s.app, 1, "20261223-100000", backup, sizeof(backup));
+    assert(stick_test_zip_text(backup, "PSP/SAVEDATA/RMV01305DATA00/DATA.BIN", "other's"));
+    /* Removing the second game with its saves leaves the one the first game uses. */
+    assert(player_app_remove_game_and_data(s.app, 1, PLAYER_REMOVE_ALSO_SAVES, error,
+                                           sizeof(error)));
+    assert(s.app->game_count == 1);
+    assert(stick_test_has_text(s.paths.stick, "PSP/SAVEDATA/RMV01305DATA00/DATA.BIN", "other's"));
+    stick_test_back_up(s.app, 0, "20261223-100100", backup, sizeof(backup));
+    assert(stick_test_zip_text(backup, "PSP/SAVEDATA/RMV01305DATA00/DATA.BIN", "other's"));
+    /* Now only the first game uses it: a restore puts its backup back, the replaced one kept. */
+    char kept[NK_MAX_PATH];
+    stick_test_file(s.paths.stick, "PSP/SAVEDATA/RMV01305DATA00/DATA.BIN", "played on");
+    error[0] = '\0';
+    assert(player_app_restore_saves(s.app, 0, backup, "20261223-100200", kept, sizeof(kept),
+                                    error, sizeof(error)) == PLAYER_SAVES_DONE);
+    assert(!strstr(error, "RMV01305DATA00") && kept[0]);
+    assert(stick_test_has_text(s.paths.stick, "PSP/SAVEDATA/RMV01305DATA00/DATA.BIN", "other's"));
+    assert(stick_test_has_text(kept, "PSP/SAVEDATA/RMV01305DATA00/DATA.BIN", "played on"));
+    /* It did not put the save there, so its removal keeps it too. */
+    assert(player_app_remove_game_and_data(s.app, 0, PLAYER_REMOVE_ALSO_SAVES, error,
+                                           sizeof(error)));
+    assert(stick_test_missing(s.paths.stick, s.own));
+    assert(stick_test_has_text(s.paths.stick, "PSP/SAVEDATA/RMV01305DATA00/DATA.BIN", "other's"));
+    stick_fixture_free(&s);
+    printf("PASS: saves: a save two games use is in both backups and stays, and unrecorded saves "
+           "are counted as unsure\n");
+}
+
+#if !defined(_WIN32) && !defined(_WIN64)
+/* #5945: a link and a name with a dot at its end leave every game's saves working and are named;
+   only the game whose own save is the odd one is refused, by that name.
+   Failing before: each action of every game refused with SAVES_STICK_UNREADABLE and no name.
+   POSIX only: Windows makes neither such a name nor, without rights, a link. */
+static void test_saves_odd_stick_entry(void) {
+    StickFixture s;
+    PlayerSaveUnitSummary summary;
+    char error[NK_MAX_PATH * 2 + 512];
+    char backup[NK_MAX_PATH], kept[NK_MAX_PATH], added[72];
+    char pick[NK_MAX_PATH * 2], link_path[NK_MAX_PATH * 3], own_data[64];
+    stick_fixture_make(&s, "SVN05945");
+    snprintf(own_data, sizeof(own_data), "%s/DATA.BIN", s.own);
+    stick_test_file(s.paths.stick, "notes.", "a note");
+    stick_test_path(link_path, sizeof(link_path), s.paths.stick, "PSP/SAVEDATA/LINKED01");
+    assert(symlink(s.f.saves, link_path) == 0);
+
+    assert(player_app_list_save_units(s.app, 0, NULL, 0u, &summary) == 0u);
+    assert(!summary.problem[0] && summary.unit_count == 2u && summary.left_out_count == 2u &&
+           !summary.left_out_own && summary.left_out[0]);
+    /* Back up, Restore and Add a save work, and the log names the entry once. */
+    size_t named = dev_log_count(s.app, "SAVES_ENTRY_LEFT_OUT");
+    stick_test_back_up(s.app, 0, "20261223-110000", backup, sizeof(backup));
+    assert(stick_test_zip_text(backup, own_data, "own old") &&
+           stick_test_zip_count(backup, "PSP/SAVEDATA/SHARED01/") == 2u &&
+           stick_test_zip_count(backup, "notes.") == 0u &&
+           stick_test_zip_count(backup, "PSP/SAVEDATA/LINKED01") == 0u);
+    stick_test_file(s.paths.stick, own_data, "changed");
+    assert(player_app_restore_saves(s.app, 0, backup, "20261223-110100", kept, sizeof(kept),
+                                    error, sizeof(error)) == PLAYER_SAVES_DONE);
+    assert(stick_test_has_text(s.paths.stick, own_data, "own old"));
+    removal_test_path(pick, sizeof(pick), native_test_get_root(), "pick5945", NULL, NULL);
+    stick_test_file(pick, "SVN05945NEW0/PARAM.SFO", "PSF added");
+    stick_test_path(pick, sizeof(pick), native_test_get_root(), "pick5945/SVN05945NEW0");
+    assert(player_app_add_save(s.app, 0, pick, false, false, "20261223-110200", added,
+                               sizeof(added), error, sizeof(error)) == PLAYER_SAVES_DONE);
+    assert(stick_test_has_text(s.paths.stick, "PSP/SAVEDATA/SVN05945NEW0/PARAM.SFO", "PSF added"));
+    assert(dev_log_count(s.app, "SAVES_ENTRY_LEFT_OUT") == named + 1u);
+
+    /* Onto a name that is a link itself, Add a save and Restore refuse by name and leave the link
+       and what it leads to alone. */
+    stick_test_path(pick, sizeof(pick), native_test_get_root(), "pick5945/LINKED01");
+    stick_test_file(pick, "PARAM.SFO", "PSF onto a link");
+    assert(player_app_add_save(s.app, 0, pick, true, true, "20261223-110210", added,
+                               sizeof(added), error, sizeof(error)) == PLAYER_SAVES_FAILED);
+    assert(strstr(error, "No save was added.") != NULL);
+    {
+        const char *const unit = "PSP/SAVEDATA/LINKED01";
+        char source[NK_MAX_PATH * 2], crafted[NK_MAX_PATH * 2];
+        removal_test_path(source, sizeof(source), native_test_get_root(), "src5945", NULL, NULL);
+        stick_test_file(source, "PSP/SAVEDATA/LINKED01/DATA.BIN", "from a backup");
+        stick_test_backup(&s, source, &unit, 1u, "20261223-110220", crafted, sizeof(crafted));
+        assert(player_app_restore_saves(s.app, 0, crafted, "20261223-110230", kept, sizeof(kept),
+                                        error, sizeof(error)) == PLAYER_SAVES_FAILED);
+        assert(strstr(error, unit) != NULL);
+        (void)nk_platform_remove_tree(source, NULL);
+    }
+    assert(nk_platform_path_missing(s.f.saves) == false &&
+           stick_test_missing(s.f.saves, "PARAM.SFO") && stick_test_missing(s.f.saves, "DATA.BIN"));
+
+    /* A second spelling of one of its saves: the first game is refused by name and nothing of it
+       goes, and the other game still backs up. */
+    stick_test_file(s.paths.stick, "PSP/SAVEDATA/svn05945new0/PARAM.SFO", "PSF twice");
+    (void)player_app_list_save_units(s.app, 0, NULL, 0u, &summary);
+    assert(!summary.problem[0] && summary.left_out_own &&
+           nk_ascii_casecmp(summary.left_out, "PSP/SAVEDATA/SVN05945NEW0") == 0);
+    assert(player_app_back_up_saves(s.app, 0, "20261223-110300", PLAYER_SAVE_BACKUP_MANUAL,
+                                    backup, sizeof(backup), error, sizeof(error)) ==
+           PLAYER_SAVES_FAILED);
+    assert(strstr(error, summary.left_out) != NULL);
+    assert(!player_app_remove_game_and_data(s.app, 0, PLAYER_REMOVE_ALSO_SAVES, error,
+                                            sizeof(error)));
+    assert(strstr(error, summary.left_out) != NULL && s.app->game_count == 2);
+    assert(stick_test_has_text(s.paths.stick, own_data, "own old"));
+    stick_test_back_up(s.app, 1, "20261223-110300", backup, sizeof(backup));
+    assert(stick_test_zip_text(backup, "PSP/SAVEDATA/RMV01305DATA00/DATA.BIN", "other's"));
+    stick_test_path(link_path, sizeof(link_path), s.paths.stick, "PSP/SAVEDATA/svn05945new0");
+    assert(nk_platform_remove_tree(link_path, NULL));
+
+    /* A link inside a save: that game is refused with the link's own name. */
+    char inside[80];
+    snprintf(inside, sizeof(inside), "%s/LINK.BIN", s.own);
+    stick_test_path(link_path, sizeof(link_path), s.paths.stick, inside);
+    assert(symlink(s.f.saves, link_path) == 0);
+    assert(player_app_back_up_saves(s.app, 0, "20261223-110400", PLAYER_SAVE_BACKUP_MANUAL,
+                                    backup, sizeof(backup), error, sizeof(error)) ==
+           PLAYER_SAVES_FAILED);
+    assert(strstr(error, inside) != NULL);
+    stick_test_back_up(s.app, 1, "20261223-110400", backup, sizeof(backup));
+    assert(nk_remove_utf8(link_path) == 0);
+
+    /* Remove with saves works again and leaves what it does not know. */
+    assert(player_app_remove_game_and_data(s.app, 0, PLAYER_REMOVE_ALSO_SAVES, error,
+                                           sizeof(error)));
+    assert(stick_test_missing(s.paths.stick, s.own) &&
+           stick_test_missing(s.paths.stick, "PSP/SAVEDATA/SVN05945NEW0"));
+    assert(stick_test_has_text(s.paths.stick, "notes.", "a note"));
+    assert(!stick_test_missing(s.paths.stick, "PSP/SAVEDATA/LINKED01"));
+    assert(stick_test_has_text(s.paths.stick, "PSP/SAVEDATA/SHARED01/DATA.BIN", "shared"));
+    removal_test_path(pick, sizeof(pick), native_test_get_root(), "pick5945", NULL, NULL);
+    (void)nk_platform_remove_tree(pick, NULL);
+    stick_fixture_free(&s);
+    printf("PASS: saves: an odd entry on the shared stick is named and left out, and only its own "
+           "game is refused\n");
+}
+#endif
+
 /* #2744: while the saves are being moved (MOVING), Back up and Open save folder still use the
    old folder, and Restore, Add a save and Remove with saves refuse by name; a damaged record
    refuses every action by its code. */
@@ -34120,6 +34317,37 @@ static void test_automatic_launch_save_backups_shared_stick(const char *self) {
     assert(stick_test_zip_count(list[0].path, "PSP/SAVEDATA/TEST05555") == 0u);
     puts("AUTO_SAVE_BACKUP shared stick: the title's units only PASS");
 
+    /* #5945: a save no game is known to have made may be this one's while nothing records its
+       saves. The backup does not guess: it leaves the save out and says so in the log. */
+    assert(dev_log_count(app, "SAVE_BACKUP_UNSURE") == 0u);
+    stick_test_file(paths.stick, "PSP/SAVEDATA/NAMED0001/DATA.BIN", "made by an old build");
+    saves_test_launch(app, paths.stick);
+    assert(!app->save_backup_failed && dev_log_count(app, "SAVE_BACKUP_UNSURE") == 1u);
+    assert(saves_test_entries_containing(backups, "-before-launch") == 2u);
+    removal_test_path(marker, sizeof(marker), paths.stick, "PSP/SAVEDATA/NAMED0001", NULL, NULL);
+    assert(nk_platform_remove_tree(marker, NULL));
+    puts("AUTO_SAVE_BACKUP shared stick: saves of an unknown game are logged PASS");
+
+#if !defined(_WIN32) && !defined(_WIN64)
+    /* #5945: one of the title's own saves behind a link would be missing from the backup, so the
+       backup fails by its name and makes no snapshot; the game still starts. */
+    {
+        char linked[NK_MAX_PATH * 3], unit[64];
+        snprintf(unit, sizeof(unit), "PSP/SAVEDATA/%sLINK", entry.disc_id);
+        stick_test_path(linked, sizeof(linked), paths.stick, unit);
+        assert(symlink(scratch, linked) == 0);
+        stick_test_file(paths.stick, own_file, "changed beside a link");
+        size_t failed_before = dev_log_count(app, "SAVE_BACKUP_FAILED");
+        saves_test_launch(app, paths.stick);
+        assert(app->save_backup_failed && dev_log_contains(app, unit));
+        assert(dev_log_count(app, "SAVE_BACKUP_FAILED") == failed_before + 1u);
+        assert(saves_test_entries_containing(backups, "-before-launch") == 2u);
+        assert(nk_remove_utf8(linked) == 0);
+        stick_test_file(paths.stick, own_file, "second");
+        puts("AUTO_SAVE_BACKUP shared stick: the title's own odd save refuses the backup PASS");
+    }
+#endif
+
     /* Nothing of the title's changed: no snapshot. Another game's save changed: still none. */
     saves_test_launch(app, paths.stick);
     assert(!app->save_backup_failed);
@@ -34752,6 +34980,10 @@ int main(int argc, char **argv) {
     test_saves_change_nothing_without_a_whole_backup();
 #endif
     test_saves_on_a_ready_shared_stick();
+    test_saves_two_games_use_and_unrecorded_ones();
+#if !defined(_WIN32) && !defined(_WIN64)
+    test_saves_odd_stick_entry();
+#endif
     test_remove_stick_notice("SVS03511", true, false);
     test_remove_stick_notice("SVU03511", false, true);
     test_remove_stick_notice("SVZ03511", false, false);

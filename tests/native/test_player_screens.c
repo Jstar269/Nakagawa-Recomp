@@ -17875,6 +17875,21 @@ static void test_saves_dialog(void) {
         saves.unit_count = 0u;
         saves.units_more = 0u;
         saves.units_note = NULL;
+        /* #5945: a game whose saves were never recorded is not said to have none. */
+        const bool had_saves = saves.has_saves;
+        saves.has_saves = false;
+        for (int unsure = 0; unsure < 2; ++unsure) {
+            saves.saves_unsure = unsure != 0;
+            nk_ui_begin(ui, 0.0);
+            (void)player_ui_screen_saves(ui, &saves);
+            (void)end_frame(ui);
+            (void)dump_frame(ui, dump, sizeof(dump));
+            CHECK(dump_says(dump, NK_UI_EN_REMOVE_SAVES_EMPTY) == !unsure &&
+                      dump_says(dump, NK_UI_EN_REMOVE_SAVES_EMPTY_UNSURE) == (unsure != 0),
+                  "the Saves card says it can't tell instead of naming no saves");
+        }
+        saves.saves_unsure = false;
+        saves.has_saves = had_saves;
     }
     /* #4850: only a save the last run could not use has Set this save aside, on its own row with
        the reason above; it asks first. The kept copies need no shared stick to be listed. */
