@@ -2039,8 +2039,8 @@ static int fat_read(const char *path, char *out, size_t cap) {
     return 1;
 }
 
-/* SDMC has no replacing rename IPC. Each automatic list overwrite still keeps exactly one
- * copy per member, the version just before (as the PC keeps), not one more copy per save. */
+/* Automatic list overwrites keep what the PC keeps on SDMC too: the first version they replaced
+ * and the newest three (#6008), not one more copy per save. */
 static void check_fat_list_overwrites(const char *root) {
     char slot[1200], kept[1300], text[32];
     snprintf(slot, sizeof(slot), "%s" FAT_SLOT, root);
@@ -2048,17 +2048,20 @@ static void check_fat_list_overwrites(const char *root) {
     CHECK(make_dir(root), "FAT stick root");
     unsetenv("SR_SAVEDATA_LIST_SELECT");
     CHECK(run_save(root, "DATA.BIN", "ONE") == 0, "FAT SAVE before the list overwrites");
-    static const char *const again[] = { "UNO", "DOS", "TRES", "CUATRO" };
+    static const char *const again[] = { "UNO", "DOS", "TRES", "CUATRO", "CINCO" };
     for (size_t i = 0; i < sizeof(again) / sizeof(again[0]); i++)
         CHECK(run_fat_listsave(root, again[i]) == 0, "FAT automatic LISTSAVE %s", again[i]);
-    CHECK(run_load(root, "DATA.BIN", text, sizeof(text)) == 0 && !strcmp(text, "CUATRO"),
+    CHECK(run_load(root, "DATA.BIN", text, sizeof(text)) == 0 && !strcmp(text, "CINCO"),
           "FAT LOAD after the list overwrites returns the last one (%s)", text);
-    CHECK(fat_read(kept, text, sizeof(text)) && !strcmp(text, "TRES"),
+    CHECK(fat_read(kept, text, sizeof(text)) && !strcmp(text, "ONE"),
+          "FAT keeps the first version a list overwrite replaced (%s)", text);
+    snprintf(kept, sizeof(kept), "%s/.nakagawa-kept-replaced.5-DATA.BIN", slot);
+    CHECK(fat_read(kept, text, sizeof(text)) && !strcmp(text, "CUATRO"),
           "FAT keeps the version just before the last list overwrite (%s)", text);
-    CHECK(fat_count(slot, ".nakagawa-kept-") == fat_count(slot, ".nakagawa-kept-replaced-") &&
-              fat_count(slot, ".nakagawa-kept-replaced-DATA.BIN") == 1,
-          "FAT list overwrites keep one replaced copy per member (%d kept, %d replaced)",
-          fat_count(slot, ".nakagawa-kept-"), fat_count(slot, ".nakagawa-kept-replaced-"));
+    CHECK(fat_count(slot, ".nakagawa-kept-") == 8 && fat_count(slot, ".nakagawa-kept-replaced") == 8 &&
+              fat_count(slot, ".nakagawa-kept-replaced.2-") == 0,
+          "FAT list overwrites keep four replaced copies of both members (%d kept, %d replaced)",
+          fat_count(slot, ".nakagawa-kept-"), fat_count(slot, ".nakagawa-kept-replaced"));
 }
 
 /* The save lock: a second operation while one holds it is refused, and runs once it is free. */

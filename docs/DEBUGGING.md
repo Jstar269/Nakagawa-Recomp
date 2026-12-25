@@ -1182,7 +1182,7 @@ waits: a hidden window (`SR_WINDOW_HIDDEN`), a headless or offscreen presenter, 
 `SR_PADSCRIPT`, `SR_PAD`, `SR_EXIT_AT_VBLANK`, `SR_PAUSE_SCRIPT`, `SR_RECORD` or `SR_REPLAY`
 set. There the message dialog is answered with its
 default button, `LISTLOAD` and `LISTSAVE` take the row the cursor starts on (a `LISTSAVE` over a
-save keeps the replaced version), and a `LISTDELETE` cancels unless `SR_SAVEDATA_LIST_SELECT`
+save keeps the replaced version: the first such copy and the newest three stay), and a `LISTDELETE` cancels unless `SR_SAVEDATA_LIST_SELECT`
 names a row; one with no save list has `saveName`'s save as its one row, so it deletes that
 save only when `SR_SAVEDATA_LIST_SELECT` names it
 ([#3473](https://github.com/Jstar269/nakagawa-recomp/issues/3473)). `SR_DIALOG_UI=1` shows the dialogs in such a run too, and a route then answers them
@@ -3110,8 +3110,8 @@ retail title is private: keep it out of the repository and every upload.
    could not be made for want of memory: the same chip then says "Out of graphics memory" once per run, and the run
    prints `RENDER_NOTICE: gpu_memory is shown over the picture until hidden` (#3783).
    The runtime also says some refusals the game is told about only by a PSP error (a refused save, a protected
-   disc file it could not read) in a short message in the game window's top-right toast, for 3 s (`gui_toast`,
-   #4850, #4948, #4939). Each prints `TOAST: shown: <caption>: <text>`, or
+   disc file it could not read), and a kept copy of a save it deleted, in a short message in the game window's
+   top-right toast, for 3 s (`gui_toast`, #4850, #4948, #4939, #6008). Each prints `TOAST: shown: <caption>: <text>`, or
    `TOAST: not shown (<reason>): <caption>: <text>` in a window that draws no in-game message (GDI, offscreen) or
    cannot make the in-game UI.
 5. Check what the GPU renderer hands to the software rasterizer: while the GPU GE runs, `gegpu_fallback_counts`

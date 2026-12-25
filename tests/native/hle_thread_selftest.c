@@ -21573,6 +21573,7 @@ static void test_savedata_getsize_free_space(void) {
  * under the build directory. The list rules follow PPSSPP SavedataParam::SetPspParam and
  * PSPSaveDialog::Init (revision c9e2afb6) as the behaviour reference. */
 extern void sr_savedata_test_fault(int mode, int at);
+extern void sr_savedata_test_dir_read_error(const char *leaf, int listing, int after);
 extern int sr_savedata_test_fault_ops(void);
 extern void sr_savedata_test_mtime(const char *name, int64_t when);
 extern uint64_t sr_savedata_guest_rtc_tick(void);
@@ -21696,6 +21697,37 @@ static int sdt_kept_copies(const char *dir, const char *member) {
     }
     closedir(d);
     return n;
+}
+
+/* The numbers of one member's copies of versions a save replaced unseen (#6008), bit n for number
+ * n: ".nakagawa-kept-replaced-<member>" is 1, ".nakagawa-kept-replaced.<n>-<member>" is n. */
+static unsigned sdt_replaced_set(const char *dir, const char *member) {
+    unsigned set = 0;
+    for (unsigned i = 1; i < 32u; i++) {
+        char path[700], number[8] = "";
+        if (i > 1u) snprintf(number, sizeof(number), ".%u", i);
+        snprintf(path, sizeof(path), "%s/.nakagawa-kept-replaced%s-%s", dir, number, member);
+        if (nk_platform_file_exists(path)) set |= 1u << i;
+    }
+    return set;
+}
+
+/* 1 when some file of the save directory whose name ends in "-DATA.BIN", a copy kept or a previous
+ * version not yet settled, holds `text`. */
+static int sdt_copy_holds(const char *dir, const char *text) {
+    int found = 0;
+    DIR *d = opendir(dir);
+    if (!d) return 0;
+    struct dirent *de;
+    while (!found && (de = readdir(d)) != NULL) {
+        char path[900], got[64];
+        const size_t len = strlen(de->d_name);
+        if (len < 9u || strcmp(de->d_name + len - 9u, "-DATA.BIN") != 0) continue;
+        snprintf(path, sizeof(path), "%s/%s", dir, de->d_name);
+        found = sdt_read(path, got, sizeof(got)) && !strcmp(got, text);
+    }
+    closedir(d);
+    return found;
 }
 
 static void sdt_param(uint32_t mode, const char *game, const char *save, const char *file) {
@@ -21881,21 +21913,27 @@ static void test_savedata_list_selection(void) {
     expect(sr_savedata_execute(SDT_PARAM) == 0u && sdt_read(path, text, sizeof(text)) &&
                !strcmp(text, "UNO") && sdt_read(kept, text, sizeof(text)) && !strcmp(text, "ONE"),
            "an automatic LISTSAVE over an existing save keeps the replaced version");
-    /* Each automatic overwrite supersedes the last: the slot keeps one copy per member, the
-     * version just before, so repeated saving never fills the kept names (which made every
-     * later SAVE to the slot fail). */
-    for (int i = 0; i < 3; i++) {
-        static const char *const again[] = { "DOS", "TRES", "CUATRO" };
+    /* The first copy and the newest three stay (#6008), so repeated saving never fills the kept
+     * names (which made every later SAVE to the slot fail) and never replaces the first one. */
+    static const char *const again[] = { "DOS", "TRES", "CUATRO", "CINCO", "SEIS" };
+    for (int i = 0; i < 5; i++) {
         sdt_list(5u, 0u /* NAME */, "SLOT1", save_list);
         fd_guest_copy(SDT_BUF, again[i], (uint32_t)strlen(again[i]));
         MEM_W32(SDT_PARAM + 0x7cu, (uint32_t)strlen(again[i]));
         expect(sr_savedata_execute(SDT_PARAM) == 0u, "a repeated automatic LISTSAVE succeeds");
+        if (i == 2)
+            expect(sdt_replaced_set(slot1, "DATA.BIN") == 0x1eu && sdt_copy_holds(slot1, "UNO") &&
+                       sdt_copy_holds(slot1, "DOS") && sdt_copy_holds(slot1, "TRES"),
+                   "four automatic LISTSAVEs keep the four versions they replaced");
     }
-    expect(sdt_read(path, text, sizeof(text)) && !strcmp(text, "CUATRO") &&
-               sdt_read(kept, text, sizeof(text)) && !strcmp(text, "TRES"),
-           "repeated automatic LISTSAVEs keep the version just before the last one");
-    expect(sdt_kept_copies(slot1, "DATA.BIN") == 1 && sdt_kept_copies(slot1, "PARAM.SFO") == 1,
-           "repeated automatic LISTSAVEs keep one copy of each member, not one per save");
+    expect(sdt_read(path, text, sizeof(text)) && !strcmp(text, "SEIS") &&
+               sdt_read(kept, text, sizeof(text)) && !strcmp(text, "ONE") &&
+               sdt_copy_holds(slot1, "TRES") && sdt_copy_holds(slot1, "CUATRO") &&
+               sdt_copy_holds(slot1, "CINCO"),
+           "repeated automatic LISTSAVEs keep the first version they replaced and the newest three");
+    expect(sdt_replaced_set(slot1, "DATA.BIN") == 0x72u && sdt_replaced_set(slot1, "PARAM.SFO") == 0x72u &&
+               sdt_kept_copies(slot1, "DATA.BIN") == 4 && sdt_kept_copies(slot1, "PARAM.SFO") == 4,
+           "and no other copy, the same numbers for every member");
 
     /* Outside the list modes "<>" is the empty save name, not some existing save. */
     sdt_list(0u /* AUTOLOAD */, 0u, "<>", listed);
@@ -23027,6 +23065,166 @@ static void test_savedata_list_unavailable_row_keeps_the_save(void) {
     }
     expect(total > 10 && ran == total && whole == total,
            "a host that stops the SAVE at any step never loses the save behind an unavailable row");
+
+    s_test_dialog_host = 0;
+    sr_hle_test_osk_slot_reset();
+    sdt_root_end(root, old);
+}
+
+/* A LISTSAVE of `text` onto SLOT1's row, shown as unavailable while its save stands aside, and the
+ * same save with all its copies back before the person says Yes. 1 when all of that is in place. */
+static int sdt_save_onto_held_row(CpuState *cpu, const char *root, const char *text) {
+    static const char *const listed[] = { "SLOT1", NULL };
+    const SaveListOverlay *view = sr_savelist_overlay_view();
+    char slot[600], aside[600];
+    snprintf(slot, sizeof(slot), "%s/PSP/SAVEDATA/NKLISTSLOT1", root);
+    snprintf(aside, sizeof(aside), "%s/PSP/NKASIDE", root);
+    int ok = rename(slot, aside) == 0 && sdt_write(slot, "HELD", 4u);
+    sdt_list(5u /* LISTSAVE */, 1u, "SLOT1", listed);
+    sd_ui_save_text(text);
+    ok = sd_ui_open(cpu) == 2u && view->count == 1 && !strcmp(view->rows[0].when, "Unavailable") && ok;
+    ok = remove(slot) == 0 && rename(aside, slot) == 0 && ok;
+    sd_ui_choose_yes(cpu);
+    ok = sd_ui_frame(cpu, 0u) == 3u && ok;
+    sr_hle_test_osk_slot_reset();
+    return ok;
+}
+
+/* SLOT1 holding `live` and nothing else, or also the copies 1 to 4 of earlier unseen saves ("OLD",
+ * "TWO", "THREE" and "FOUR"), a K copy, and a name that only looks like a numbered copy. */
+static int sdt_plant_kept_slot(const char *root, const char *slot, const char *live, int copies) {
+    static const char *const held[] = { "OLD", "TWO", "THREE", "FOUR" };
+    char path[700];
+    nk_platform_remove_tree(slot, NULL);
+    int ok = sdt_plant_list(root, "SLOT1", live, (time_t)1100000000);
+    if (!copies) return ok;
+    for (unsigned i = 0; i < 4u; i++) {
+        char number[8] = "";
+        if (i) snprintf(number, sizeof(number), ".%u", i + 1u);
+        snprintf(path, sizeof(path), "%s/.nakagawa-kept-replaced%s-DATA.BIN", slot, number);
+        ok = sdt_write(path, held[i], strlen(held[i])) && ok;
+        snprintf(path, sizeof(path), "%s/.nakagawa-kept-replaced%s-PARAM.SFO", slot, number);
+        ok = sdt_write(path, "SFO", 3u) && ok;
+    }
+    snprintf(path, sizeof(path), "%s/.nakagawa-kept-0-DATA.BIN", slot);
+    ok = sdt_write(path, "ASIDE", 5u) && ok;
+    snprintf(path, sizeof(path), "%s/.nakagawa-kept-replaced.02-DATA.BIN", slot);
+    return sdt_write(path, "OTHER", 5u) && ok;
+}
+
+/* #6008: a save the person was never shown stays, whatever is saved after it. Each save onto a row
+ * shown as unavailable keeps the version it replaces under a number of its own, and at the limit
+ * the first copy and the newest three stay: the one between them goes, and the person is told.
+ * MUTANT: a copy replaces the one before -- "OLD" is in no file after the second save.
+ * MUTANT: the limit deletes the lowest number -- "OLD" is gone after the fifth.
+ * MUTANT: nothing is said when a copy is deleted -- no toast. */
+static void test_savedata_kept_copies_stay(void) {
+    static const char root[] = HLE_BUILD_ROOT "/hle_savedata_kept_copies";
+    static const int modes[] = { SDT_FAULT_ONCE, SDT_FAULT_FROM, SDT_FAULT_EFFECT };
+    char *old = sdt_root_begin(root);
+    char slot[600], data[700], text[64];
+    CpuState cpu;
+    sr_hle_init();
+    sr_hle_test_register_iofilemgr();
+    sr_hle_test_osk_slot_reset();
+    s_osk_test_pulse = 0u;
+    s_test_dialog_host = 1;
+    snprintf(slot, sizeof(slot), "%s/PSP/SAVEDATA/NKLISTSLOT1", root);
+    snprintf(data, sizeof(data), "%s/DATA.BIN", slot);
+
+    const unsigned toasts = s_test_toasts;
+    expect(sdt_plant_kept_slot(root, slot, "OLD", 0) && sdt_save_onto_held_row(&cpu, root, "NEW") &&
+               sdt_save_onto_held_row(&cpu, root, "NEW2") && sdt_read(data, text, sizeof(text)) &&
+               !strcmp(text, "NEW2"),
+           "two saves onto a row shown as unavailable both save");
+    expect(sdt_copy_holds(slot, "OLD") && sdt_copy_holds(slot, "NEW"),
+           "and both versions they replaced are still there");
+    expect(sdt_replaced_set(slot, "DATA.BIN") == 0x6u && sdt_replaced_set(slot, "PARAM.SFO") == 0x6u,
+           "each save's data file and PARAM.SFO are kept under the same number");
+
+    /* Below the limit and at it, the host refuses step k, or everything from k on, or does k and
+     * reports a failure. A LOAD then settles what is left, as the game's next call does. */
+    for (int limit = 0; limit < 2; limit++) {
+        const char *const before = limit ? "FIVE" : "NEW";
+        expect(sdt_plant_kept_slot(root, slot, limit ? "FIVE" : "OLD", limit) &&
+                   (limit || sdt_save_onto_held_row(&cpu, root, "NEW")),
+               "a slot with kept copies can be planted");
+        sr_savedata_test_fault(SDT_FAULT_ONCE, 1 << 30);       /* count the steps, fail none */
+        expect(sdt_save_onto_held_row(&cpu, root, "LAST"), "one more save onto the row saves");
+        const int total = sr_savedata_test_fault_ops();
+        sr_savedata_test_fault(SDT_FAULT_OFF, 0);
+        int whole = 0, ran = 0;
+        for (size_t m = 0; m < sizeof(modes) / sizeof(modes[0]); m++) {
+            for (int k = 1; k <= total; k++) {
+                int ok = sdt_plant_kept_slot(root, slot, limit ? "FIVE" : "OLD", limit) &&
+                         (limit || sdt_save_onto_held_row(&cpu, root, "NEW"));
+                sr_savedata_test_fault(modes[m], k);
+                ok = sdt_save_onto_held_row(&cpu, root, "LAST") && ok;
+                sr_savedata_test_fault(SDT_FAULT_OFF, 0);
+                ok = sdt_list_load(0u, "SLOT1", NULL) == 0u && sdt_read(data, text, sizeof(text)) && ok;
+                sr_hle_test_osk_slot_reset();
+                const int saved = !strcmp(text, "LAST");
+                ok = ok && (saved || !strcmp(text, before)) && sdt_copy_holds(slot, "OLD") &&
+                     (!saved || sdt_copy_holds(slot, before)) && sdt_live_bookkeeping(slot) == 0;
+                if (limit)
+                    ok = ok && sdt_copy_holds(slot, "THREE") && sdt_copy_holds(slot, "FOUR") &&
+                         (saved || sdt_copy_holds(slot, "TWO"));
+                /* A process that stopped goes on with the number it began. */
+                if (modes[m] == SDT_FAULT_FROM && saved)
+                    ok = ok && sdt_replaced_set(slot, "DATA.BIN") == sdt_replaced_set(slot, "PARAM.SFO");
+                if (!ok) printf("  limit %d mode %d step %d of %d: \"%s\" is live, copies %x and %x\n",
+                                limit, modes[m], k, total, text, sdt_replaced_set(slot, "DATA.BIN"),
+                                sdt_replaced_set(slot, "PARAM.SFO"));
+                ran++;
+                whole += ok;
+            }
+        }
+        expect(total > 10 && ran == 3 * total && whole == ran,
+               limit ? "at the limit a host that stops the save at any step never loses the first copy "
+                       "or the newest ones"
+                     : "a host that stops the second save at any step never loses either version");
+    }
+
+    /* A listing of the folder that fails partway is no listing: nothing is deleted by a short one. */
+    int read_ok = 1, short_reads = 0;
+    for (int listing = 0; listing < 8; listing++) {
+        for (int after = 0; after < 14; after += 3) {
+            int ok = sdt_plant_kept_slot(root, slot, "FIVE", 1);
+            sr_savedata_test_dir_read_error("NKLISTSLOT1", listing, after);
+            ok = sdt_save_onto_held_row(&cpu, root, "LAST") && ok;
+            sr_savedata_test_dir_read_error(NULL, 0, 0);
+            ok = sdt_list_load(0u, "SLOT1", NULL) == 0u && sdt_read(data, text, sizeof(text)) && ok;
+            sr_hle_test_osk_slot_reset();
+            ok = ok && sdt_copy_holds(slot, "OLD") && sdt_copy_holds(slot, "THREE") &&
+                 sdt_copy_holds(slot, "FOUR") && (!strcmp(text, "FIVE") || sdt_copy_holds(slot, "FIVE"));
+            if (!ok) printf("  listing %d fails after %d reads: \"%s\" is live, copies %x\n", listing, after,
+                            text, sdt_replaced_set(slot, "DATA.BIN"));
+            short_reads += sdt_copy_holds(slot, "TWO");
+            read_ok = read_ok && ok;
+        }
+    }
+    expect(read_ok && short_reads > 0,
+           "a listing that fails partway deletes neither the first copy nor a newest one");
+
+    /* The limit without a fault: copy 2 goes, 1 and the newest three stay, and it is said. */
+    const unsigned said = s_test_toasts;
+    expect(sdt_plant_kept_slot(root, slot, "FIVE", 1) && sdt_save_onto_held_row(&cpu, root, "LAST") &&
+               sdt_replaced_set(slot, "DATA.BIN") == 0x3au && sdt_replaced_set(slot, "PARAM.SFO") == 0x3au &&
+               sdt_copy_holds(slot, "OLD") && !sdt_copy_holds(slot, "TWO") && sdt_copy_holds(slot, "FIVE"),
+           "a fifth unseen save deletes the second copy and keeps the first and the newest three");
+    expect(s_test_toasts == said + 1u && !strcmp(s_test_toast_head, "Kept save copy deleted") &&
+               !strcmp(s_test_toast_text, "NKLISTSLOT1 had too many kept copies. The first and the newest "
+                                          "three are still there."),
+           "and the person is told once, by the save's folder name");
+    expect(sdt_copy_holds(slot, "ASIDE") && sdt_copy_holds(slot, "OTHER"),
+           "a file kept for another reason, or with a name of another form, is not counted or deleted");
+    expect(said > toasts, "the faulted saves at the limit said it too");
+    const unsigned quiet = s_test_toasts;
+    expect(sdt_plant_kept_slot(root, slot, "OLD", 0) && sdt_save_onto_held_row(&cpu, root, "A") &&
+               sdt_save_onto_held_row(&cpu, root, "B") && sdt_save_onto_held_row(&cpu, root, "C") &&
+               sdt_save_onto_held_row(&cpu, root, "D") && sdt_replaced_set(slot, "DATA.BIN") == 0x1eu &&
+               s_test_toasts == quiet,
+           "four unseen saves keep all four versions and say nothing");
 
     s_test_dialog_host = 0;
     sr_hle_test_osk_slot_reset();
@@ -24957,7 +25155,6 @@ static void test_savedata_nested_outputs(void) {
  * seam fails one listing of one directory after a few reads, as a host read error (EIO) on a
  * flaky disk or card would; the save folders are synthetic. What a PSP returns for a Memory
  * Stick it cannot read is UNMEASURED; the codes are each mode's access error. */
-extern void sr_savedata_test_dir_read_error(const char *leaf, int listing, int after);
 
 static uint32_t sdt_list_rows(uint32_t max) {
     sdt_param(11u /* LIST */, "NKRDERR", "", "");
@@ -87390,6 +87587,7 @@ static int hle_selftest_main(int argc, char **argv) {
     test_dialog_draw_failure_releases_pad_and_pause();
     test_savedata_list_acts_on_what_it_showed();
     test_savedata_list_unavailable_row_keeps_the_save();
+    test_savedata_kept_copies_stay();
     test_savedata_delete_screen_cancels();
     test_savedata_listing_times();
     test_savedata_listing_time_extremes();
