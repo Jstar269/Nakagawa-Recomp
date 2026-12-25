@@ -889,6 +889,7 @@ static void test_ended_streams_and_lobby_come_back(void) {
     NkAdhocRelayClient *cb = nk_relay_client_create(&cfg);
     CHECK(ca != NULL && cb != NULL, "come back: clients created");
     if (!ca || !cb) return;
+    nk_relay_client_set_name_mark(ca, true);
     NkAdhocTransport *a = nk_relay_client_transport(ca), *b = nk_relay_client_transport(cb);
     static const uint8_t mac_a[6] = {0x02, 0xc0, 0, 0, 0, 1}, mac_b[6] = {0x02, 0xc0, 0, 0, 0, 2};
     static const uint8_t grp[8] = {'C', 'O', 'M', 'E', 'B', 'A', 'C', 'K'};
@@ -968,6 +969,11 @@ static void test_ended_streams_and_lobby_come_back(void) {
     NkLobbyEvent ev[8];
     CHECK(pump_take(&srv, a, b, a, ev, 8) == 1u && ev[0].kind == NK_LOBBY_CONNECT_BSSID,
           "come back: the lobby answers the join after the new login");
+    unsigned marked = 0u;
+    for (size_t j = 0u; j < sizeof srv.peers / sizeof srv.peers[0]; j++)
+        marked += srv.peers[j].logged_in && memcmp(srv.peers[j].mac, mac_a, 6) == 0 &&
+                  strcmp((const char *)srv.peers[j].nick, "PlayerA  ") == 0;
+    CHECK(marked == 1u, "come back: the new login has Nakagawa's mark on the name, like the first (#5842)");
     pump_rounds(&srv, a, b, 20);
     CHECK(pdp_roundtrip(&srv, b, pb, mac_a, 0x1100u, a, pa, "fourth") == NK_NET_OK,
           "come back: A's PDP stream is open again after the lobby");
@@ -1497,6 +1503,13 @@ static void test_numeric_address_that_cannot_connect(void) {
               "no network: the reason is kept (got '%s')", nk_relay_client_last_error(c));
         CHECK(t->ops->scan(t) == NK_NET_DEAD && t->ops->connect(t, grp) == NK_NET_DEAD,
               "no network: a scan and a join are refused");
+#ifndef _WIN32
+        /* #5661: logging in again fails the same way, and says so. */
+        nk_relay_client_advance_clock_for_test(3000u);
+        CHECK(nk_relay_client_reconnect(c) == NK_NET_DEAD && nk_relay_client_lobby_dead(c) &&
+                  strcmp(nk_relay_client_last_error(c), reason) == 0,
+              "no network: a new login that can't connect is no login (got '%s')", nk_relay_client_last_error(c));
+#endif
         CHECK(t->ops->pdp_open(t, 0x3300u) == NK_NET_DEAD && t->ops->ptp_listen(t, 0x3301u, 1) == NK_NET_DEAD &&
                   t->ops->ptp_open(t, 0x3302u, mac, 0x3303u) == NK_NET_CONNECTION_REFUSED,
               "no network: no socket opens");

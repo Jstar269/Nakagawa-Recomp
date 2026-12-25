@@ -17,7 +17,7 @@ import shutil
 import sys
 import tarfile
 import tempfile
-from typing import Any, Callable, Iterator
+from typing import Any, Callable, Generator
 from urllib.parse import urljoin, urlsplit
 import zipfile
 
@@ -247,7 +247,7 @@ def _check_download_cancel(cancelled: CancelCheck | None) -> None:
         raise PrerequisiteFetchError("INSTALL_CANCELLED: download cancelled by the user.")
 
 
-def _response_blocks(opener, request, cancelled: CancelCheck | None) -> Iterator[Any]:
+def _response_blocks(opener, request, cancelled: CancelCheck | None) -> Generator[Any, None, None]:
     """One request: yields the answer's headers, then its body in blocks.
 
     The network calls run on a daemon thread, because a name lookup, a connection or a read can

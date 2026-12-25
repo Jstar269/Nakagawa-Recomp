@@ -288,8 +288,9 @@ class TitleCodegenPlanTests(unittest.TestCase):
                 os.utime(path, ns=(made, made))
 
             def steps() -> tuple[dict[str, float], str]:
-                return title_codegen_plan._compile_steps(
+                found: tuple[dict[str, float], str] = title_codegen_plan._compile_steps(
                     build, build / "game", fonts, began, began + 100 * second)
+                return found
 
             # Nothing linked: the list, the program and the fonts are an earlier build's.
             for name in ("link-objects.rsp", "game", "project-font/old.pgf"):
@@ -2462,7 +2463,8 @@ class CompileObjectReuseTests(unittest.TestCase):
 
         def recorded_store(reuse) -> int:
             events.append("store")
-            return store(reuse)
+            stored: int = store(reuse)
+            return stored
 
         def make_ended() -> None:
             events.append("linked" if (self.root / "one" / "out.txt").is_file() else "not linked")

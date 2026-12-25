@@ -6117,7 +6117,7 @@ class NativePlayerUiTests(unittest.TestCase):
         on: dict[str, object] = {
             "nickname": "Player", "nickname_asked": True, "online_play": True,
             "online_play_server": "socom.cc", "online_play_consent": "socom.cc",
-            "online_play_consent_card": 2}
+            "online_play_consent_card": 2, "online_play_update_check": True}
         status = '<prometheus usercount="1"><game name="ULUS10100" usercount="4"/></prometheus>'
         with tempfile.TemporaryDirectory(prefix=".adhoc-status-", dir=ROOT) as tmp:
             (Path(tmp) / "www.socom.cc").write_text(status, encoding="utf-8")
@@ -14897,7 +14897,7 @@ class NativePlayerUiTests(unittest.TestCase):
                 screens, _ = self.add_build_run(*events)
                 self.assertEqual(screens[-1], self.ADD_BUILD_VIEW, "the question stays")
 
-    ONLINE_UPDATE_VIEW = ("library", "16")  # PLAYER_UI_ROUTE_ONLINE_UPDATE
+    ONLINE_UPDATE_VIEW = ("library", "18")  # PLAYER_UI_ROUTE_ONLINE_UPDATE
     ONLINE_UPDATE_UPDATE, ONLINE_UPDATE_PLAY = str(0x441A), str(0x441B)
     ONLINE_ON: dict[str, object] = {
         "nickname": "Player", "nickname_asked": True, "online_play": True,
