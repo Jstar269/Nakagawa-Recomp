@@ -369,7 +369,7 @@ the page while it copies, and **Cancel** stops it.
 - A damaged ZIP, one with a file name that would leave its folder, one made for another game, or one that doesn't fit in
   the free space is refused before anything changes. A pack you already added stays as it was.
 - Each game has one pack. Adding another ZIP replaces the last one once the new copy is complete and checked, and
-  choosing a folder deletes the copy.
+  choosing a folder deletes the copy. Choosing the copy's own folder in **Texture pack folder** changes nothing.
 - **Remove texture pack** deletes Nakagawa's copy. The ZIP you picked is never changed or deleted. Removing the game
   from the library deletes the copy too, and the Remove page lists its size.
 - A pack isn't changed while a game runs: stop the game first. One that finishes copying then waits until you stop it.

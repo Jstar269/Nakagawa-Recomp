@@ -237,8 +237,8 @@ void player_app_init(PlayerApp *app) {
         fprintf(stderr, "[PLAYER] DISC_IMPORT_FAILED: %s\n", app->library_notice);
     }
     {
-        /* A texture pack's copy a crash left, up to 4 GB (#4081). One another window is making
-           now stays. */
+        /* A texture pack's copy a crash left, up to 4 GB (#4081). One that another window makes,
+           checks or keeps until its game stops is that window's: the folder is taken then. */
         char inbox[NK_MAX_PATH];
         if (player_texpack_zip_inbox(inbox, sizeof(inbox)) &&
             !player_stage_clear_inbox(inbox)) {
@@ -4551,12 +4551,28 @@ static bool texpack_zip_in_use(PlayerApp *app, const char *key) {
     return true;
 }
 
+/* Whether `path` names the title's copy, whose path `zip` gets, or the folder it is in, by whatever
+   name. */
+static bool texpack_zip_same_pack(const char *key, const char *path, char zip[NK_MAX_PATH]) {
+    char folder[NK_MAX_PATH], real[NK_MAX_PATH], chosen[NK_MAX_PATH];
+    return path && texpack_zip_path(key, folder, zip) &&
+           nk_platform_real_path(path, chosen, sizeof(chosen)) &&
+           ((nk_platform_real_path(folder, real, sizeof(real)) &&
+             nk_platform_compare_file_names(real, chosen) == 0) ||
+            (nk_platform_real_path(zip, real, sizeof(real)) &&
+             nk_platform_compare_file_names(real, chosen) == 0));
+}
+
 bool player_app_set_title_pack(PlayerApp *app, int game_index, const char *path) {
     if (!app || game_index < 0 || game_index >= app->game_count) return false;
     PlayerTitlePlay entry;
     if (!title_play_entry(app, game_index, &entry)) return false;
     const bool had_zip = player_app_title_pack_from_zip(app, entry.key);
     if (texpack_zip_in_use(app, entry.key)) return false;
+    /* A pack's folder is read from the textures.zip in it, so the folder of the title's own copy is
+       that copy again: the choice stays the copy, which would otherwise be deleted as the old pack. */
+    char own[NK_MAX_PATH];
+    if (had_zip && texpack_zip_same_pack(entry.key, path, own)) path = own;
     PlayerTexturePackInfo info;
     char message[512];
     if (!player_texture_pack_inspect(path, entry.key, &info)) {
@@ -4796,19 +4812,9 @@ static void texpack_zip_copy_progress(void *ctx, uint64_t copied, int64_t expect
         copy->job->progress(copy->job->ctx, copied, expected);
 }
 
-bool player_texpack_zip_run(const PlayerTexpackZipJob *job, char copy_path[NK_MAX_PATH],
-                            PlayerTexpackZipError *error) {
+static bool texpack_zip_copy_and_check(const PlayerTexpackZipJob *job, char copy_path[NK_MAX_PATH],
+                                       PlayerTexpackZipError *error) {
     char words[256] = "";
-    copy_path[0] = '\0';
-    if (error) memset(error, 0, sizeof(*error));
-    if (!job || !job->source || !job->source[0] || !job->disc_id || !job->disc_id[0] ||
-        !job->dest_dir || !job->dest_dir[0] || !job->copy) {
-        return texpack_zip_refuse(error, NK_UI_STR(TEXPACK_ZIP_UNREADABLE), NULL);
-    }
-    if (texpack_zip_job_cancelled((void *)job)) return false;
-    /* A copy a crash left would keep its name taken. */
-    if (!player_stage_clear_inbox(job->dest_dir))
-        return texpack_zip_refuse(error, NK_UI_STR(TEXPACK_ZIP_BUSY), NULL);
     TexpackZipCopyCtx ctx = { .job = job };
     const PlayerStageImportOptions options = {
         .max_bytes = UINT64_MAX,   /* the progress report bounds it, with its own sentence */
@@ -4835,6 +4841,29 @@ bool player_texpack_zip_run(const PlayerTexpackZipJob *job, char copy_path[NK_MA
                                  error)) return true;
     (void)nk_remove_utf8(copy_path);
     copy_path[0] = '\0';
+    return false;
+}
+
+bool player_texpack_zip_run(const PlayerTexpackZipJob *job, char copy_path[NK_MAX_PATH],
+                            PlayerStageInbox **inbox, PlayerTexpackZipError *error) {
+    copy_path[0] = '\0';
+    *inbox = NULL;
+    if (error) memset(error, 0, sizeof(*error));
+    if (!job || !job->source || !job->source[0] || !job->disc_id || !job->disc_id[0] ||
+        !job->dest_dir || !job->dest_dir[0] || !job->copy) {
+        return texpack_zip_refuse(error, NK_UI_STR(TEXPACK_ZIP_UNREADABLE), NULL);
+    }
+    if (texpack_zip_job_cancelled((void *)job)) return false;
+    /* Emptied too: a copy a crash left would keep its name taken. */
+    bool in_use;
+    *inbox = player_stage_take_inbox(job->dest_dir, &in_use);
+    if (!*inbox) {
+        return texpack_zip_refuse(error, in_use ? NK_UI_STR(TEXPACK_ZIP_BUSY)
+                                                : NK_UI_STR(TEXPACK_ZIP_NOT_SAVED), NULL);
+    }
+    if (texpack_zip_copy_and_check(job, copy_path, error)) return true;
+    player_stage_release_inbox(*inbox);
+    *inbox = NULL;
     return false;
 }
 

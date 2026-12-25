@@ -1719,13 +1719,20 @@ typedef struct {
     bool fonts;
 } StageImportSweep;
 
+/* The lock files an inbox can hold: a running copy's, and the window's that took the inbox. */
+#define STAGE_INBOX_LOCK ".inbox.lock"
+
+static bool stage_import_lock_name(const char *name) {
+    return strcmp(name, ".import.lock") == 0 || strcmp(name, STAGE_INBOX_LOCK) == 0;
+}
+
 static bool stage_import_sweep_entry(const char *name, bool is_dir, void *ctx) {
     const StageImportSweep *sweep = (const StageImportSweep *)ctx;
     size_t len = strlen(name);
     bool temp = name[0] == '.' && len > 5u && strcmp(name + len - 4, ".tmp") == 0;
     /* An inbox (the fonts', a texture pack's) holds only unpublished copies, including a copy left by
      * a crash during font-cache import. The same lock guards consumption. */
-    if (!is_dir && (temp || (sweep->fonts && strcmp(name, ".import.lock") != 0))) {
+    if (!is_dir && (temp || (sweep->fonts && !stage_import_lock_name(name)))) {
         char path[NK_MAX_PATH];
         if (stage_title_join(path, sizeof(path), sweep->dir, name)) (void)nk_remove_utf8(path);
     }
@@ -1733,14 +1740,13 @@ static bool stage_import_sweep_entry(const char *name, bool is_dir, void *ctx) {
 }
 
 static bool stage_import_left_entry(const char *name, bool is_dir, void *ctx) {
-    if (!is_dir && strcmp(name, ".import.lock") != 0) *(bool *)ctx = true;
+    if (!is_dir && !stage_import_lock_name(name)) *(bool *)ctx = true;
     return true;
 }
 
-bool player_stage_clear_inbox(const char *dir) {
+static bool stage_inbox_empty(const char *dir) {
     char lock_path[NK_MAX_PATH];
     PlayerStageLock lock;
-    if (nk_platform_path_missing(dir)) return true;
     if (!stage_title_join(lock_path, sizeof(lock_path), dir, ".import.lock") ||
         stage_lock_acquire(dir, lock_path, &lock) != 1) return false;
     StageImportSweep sweep = { dir, true };
@@ -1749,6 +1755,41 @@ bool player_stage_clear_inbox(const char *dir) {
               nk_platform_list_dir(dir, stage_import_left_entry, &left);
     stage_lock_release(&lock);
     return ok && !left;
+}
+
+struct PlayerStageInbox {
+    PlayerStageLock lock;
+    char lock_path[NK_MAX_PATH];   /* the lock points here until it is released */
+};
+
+PlayerStageInbox *player_stage_take_inbox(const char *dir, bool *in_use) {
+    *in_use = false;
+    PlayerStageInbox *inbox = (PlayerStageInbox *)calloc(1, sizeof(*inbox));
+    if (!inbox) return NULL;
+    if (!nk_platform_mkdir_p_private(dir) ||
+        !stage_title_join(inbox->lock_path, sizeof(inbox->lock_path), dir, STAGE_INBOX_LOCK)) {
+        free(inbox);
+        return NULL;
+    }
+    int taken = stage_lock_acquire(dir, inbox->lock_path, &inbox->lock);
+    if (taken == 1 && stage_inbox_empty(dir)) return inbox;
+    *in_use = taken >= 0;
+    player_stage_release_inbox(inbox);
+    return NULL;
+}
+
+void player_stage_release_inbox(PlayerStageInbox *inbox) {
+    if (!inbox) return;
+    stage_lock_release(&inbox->lock);
+    free(inbox);
+}
+
+bool player_stage_clear_inbox(const char *dir) {
+    bool in_use;
+    if (nk_platform_path_missing(dir)) return true;
+    PlayerStageInbox *inbox = player_stage_take_inbox(dir, &in_use);
+    player_stage_release_inbox(inbox);
+    return inbox != NULL;
 }
 
 static bool stage_import_cancelled(const PlayerStageImportOptions *options) {

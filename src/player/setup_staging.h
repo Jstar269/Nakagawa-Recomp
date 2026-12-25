@@ -161,10 +161,17 @@ typedef struct PlayerStageImportLease PlayerStageImportLease;
  * excludes recovery by another launcher until it is released. */
 bool player_stage_finish_import(PlayerStageImportLease *lease, bool committed);
 bool player_stage_recover_imports(const char *library_path);
-/* Empties a folder that player_stage_import_stream_verified copies into and nothing else uses:
- * what a copy stopped by a crash left there. Takes that copy's lock, so a copy running in another
- * window is left alone. True when the folder is empty or missing; false when it is in use or a
- * file could not be removed. */
+/* A folder that player_stage_import_stream_verified copies into and nothing else uses, taken for one
+ * job: from before its copy until the copied file has gone to its place or is deleted. The copy's own
+ * lock ends with the copy, and a copy still to be checked or used would then be a crash's leftover to
+ * any other window. The hold ends with the process, so a crash never keeps it. */
+typedef struct PlayerStageInbox PlayerStageInbox;
+/* Takes the folder, made when it is missing, and empties it of what a crash left. NULL when it can't
+ * be had, with *in_use set when another job has it or a file in it could not be removed. */
+PlayerStageInbox *player_stage_take_inbox(const char *dir, bool *in_use);
+void player_stage_release_inbox(PlayerStageInbox *inbox);
+/* Empties such a folder, unless a job has it. True when it is empty or missing; false when it is in
+ * use or a file could not be removed. */
 bool player_stage_clear_inbox(const char *dir);
 #ifdef NK_PLAYER_STATE_TEST_SEAMS
 void player_stage_test_crash_import(PlayerStageImportLease *lease);

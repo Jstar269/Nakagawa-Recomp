@@ -26380,6 +26380,39 @@ static size_t test_zip_put(uint8_t *out, size_t at, uint32_t value, size_t bytes
     return at + bytes;
 }
 
+/* A stored entry's header: the one before its bytes, or the one in the central directory. */
+static size_t test_zip_put_entry(uint8_t *out, size_t at, bool central, const char *name,
+                                 uint32_t crc, uint32_t size, uint32_t offset) {
+    at = test_zip_put(out, at, central ? 0x02014b50u : 0x04034b50u, 4u);
+    if (central) at = test_zip_put(out, at, 20u, 2u);
+    at = test_zip_put(out, at, 10u, 2u);
+    at = test_zip_put(out, at, 0u, 4u);            /* flags, stored */
+    at = test_zip_put(out, at, 0x00210000u, 4u);   /* 1980-01-01 */
+    at = test_zip_put(out, at, crc, 4u);
+    at = test_zip_put(out, at, size, 4u);
+    at = test_zip_put(out, at, size, 4u);
+    at = test_zip_put(out, at, (uint32_t)strlen(name), 2u);
+    at = test_zip_put(out, at, 0u, 2u);
+    if (central) {
+        at = test_zip_put(out, at, 0u, 4u);        /* comment, disk */
+        at = test_zip_put(out, at, 0u, 2u);
+        at = test_zip_put(out, at, 0u, 4u);
+        at = test_zip_put(out, at, offset, 4u);
+    }
+    memcpy(out + at, name, strlen(name));
+    return at + strlen(name);
+}
+
+static size_t test_zip_put_end(uint8_t *out, size_t at, size_t count, size_t central, size_t end) {
+    at = test_zip_put(out, at, 0x06054b50u, 4u);
+    at = test_zip_put(out, at, 0u, 4u);
+    at = test_zip_put(out, at, (uint32_t)count, 2u);
+    at = test_zip_put(out, at, (uint32_t)count, 2u);
+    at = test_zip_put(out, at, (uint32_t)(end - central), 4u);
+    at = test_zip_put(out, at, (uint32_t)central, 4u);
+    return test_zip_put(out, at, 0u, 2u);
+}
+
 /* Writes the files, then `empty` empty files named in digits. */
 static void test_zip_write(const char *path, const TestZipFile *files, size_t count, size_t empty) {
     const size_t total = count + empty;
@@ -26399,42 +26432,37 @@ static void test_zip_write(const char *path, const TestZipFile *files, size_t co
             const size_t size = i < count ? files[i].size : 0u;
             const uint32_t crc = size ? nk_zip_crc32(0u, files[i].data, size) : 0u;
             if (pass == 0) offsets[i] = (uint32_t)at;
-            at = test_zip_put(out, at, pass == 0 ? 0x04034b50u : 0x02014b50u, 4u);
-            if (pass == 1) at = test_zip_put(out, at, 20u, 2u);
-            at = test_zip_put(out, at, 10u, 2u);
-            at = test_zip_put(out, at, 0u, 4u);            /* flags, stored */
-            at = test_zip_put(out, at, 0x00210000u, 4u);   /* 1980-01-01 */
-            at = test_zip_put(out, at, crc, 4u);
-            at = test_zip_put(out, at, (uint32_t)size, 4u);
-            at = test_zip_put(out, at, (uint32_t)size, 4u);
-            at = test_zip_put(out, at, (uint32_t)strlen(name), 2u);
-            at = test_zip_put(out, at, 0u, 2u);
-            if (pass == 1) {
-                at = test_zip_put(out, at, 0u, 4u);        /* comment, disk */
-                at = test_zip_put(out, at, 0u, 2u);
-                at = test_zip_put(out, at, 0u, 4u);
-                at = test_zip_put(out, at, offsets[i], 4u);
-            }
-            memcpy(out + at, name, strlen(name));
-            at += strlen(name);
+            at = test_zip_put_entry(out, at, pass == 1, name, crc, (uint32_t)size, offsets[i]);
             if (pass == 0 && size) {
                 memcpy(out + at, files[i].data, size);
                 at += size;
             }
         }
     }
-    const size_t end = at;
-    at = test_zip_put(out, at, 0x06054b50u, 4u);
-    at = test_zip_put(out, at, 0u, 4u);
-    at = test_zip_put(out, at, (uint32_t)total, 2u);
-    at = test_zip_put(out, at, (uint32_t)total, 2u);
-    at = test_zip_put(out, at, (uint32_t)(end - central), 4u);
-    at = test_zip_put(out, at, (uint32_t)central, 4u);
-    at = test_zip_put(out, at, 0u, 2u);
+    at = test_zip_put_end(out, at, total, central, at);
     assert(at == cap);
     write_binary_file(path, out, cap);
     free(offsets);
     free(out);
+}
+
+/* textures.ini and a stored file of `size` bytes, a hole on disk, with a wrong checksum. */
+static void test_zip_write_hole(const char *path, const char *ini, uint32_t size) {
+    const size_t ini_size = strlen(ini);
+    const uint32_t ini_crc = nk_zip_crc32(0u, ini, ini_size);
+    uint8_t part[512];
+    size_t at = test_zip_put_entry(part, 0u, false, "textures.ini", ini_crc, (uint32_t)ini_size, 0u);
+    assert(at + ini_size + 64u < sizeof(part));
+    memcpy(part + at, ini, ini_size);
+    const size_t big = at + ini_size;
+    const size_t head = test_zip_put_entry(part, big, false, "big.bin", 1u, size, 0u);
+    FILE *file = nk_fopen_utf8(path, "wb");
+    assert(file && fwrite(part, 1u, head, file) == head && fseek(file, (long)size, SEEK_CUR) == 0);
+    const size_t central = head + size;
+    at = test_zip_put_entry(part, 0u, true, "textures.ini", ini_crc, (uint32_t)ini_size, 0u);
+    at = test_zip_put_entry(part, at, true, "big.bin", 1u, size, (uint32_t)big);
+    at = test_zip_put_end(part, at, 2u, central, central + at);
+    assert(fwrite(part, 1u, at, file) == at && fclose(file) == 0);
 }
 
 static size_t test_png_chunk(uint8_t *out, size_t at, const char *kind, const uint8_t *data,
@@ -26474,6 +26502,7 @@ typedef struct {
     unsigned cancel_after;   /* cancelled once progress was reported this many times */
     unsigned reports;
     int64_t claim_bytes;     /* the size the "provider" reports (0: the file's own) */
+    bool second_start;       /* another Nakagawa starts once the copy was checked */
 } TestTexpackZip;
 
 static TestTexpackZip g_texpack_zip;
@@ -26525,6 +26554,7 @@ static bool test_texpack_zip_count(const char *name, bool is_dir, void *ctx) {
    the inbox. */
 static bool test_texpack_zip_add(PlayerApp *app, const char *source, PlayerTexpackZipError *error) {
     char inbox[NK_MAX_PATH], copy[NK_MAX_PATH];
+    PlayerStageInbox *held;
     unsigned left = 0u;
     assert(player_texpack_zip_inbox(inbox, sizeof(inbox)));
     assert(player_app_texpack_zip_ask(app) && app->texpack_zip.request_picker);
@@ -26539,9 +26569,26 @@ static bool test_texpack_zip_add(PlayerApp *app, const char *source, PlayerTexpa
     app->active_view = VIEW_ACE_SETTINGS;
     player_app_texpack_zip_begin(app);
     assert(!player_app_texpack_zip_ask(app));   /* one at a time */
-    const bool ran = player_texpack_zip_run(&job, copy, error);
-    assert(ran == (copy[0] != '\0'));
+    const bool ran = player_texpack_zip_run(&job, copy, &held, error);
+    assert(ran == (copy[0] != '\0') && ran == (held != NULL));
+    if (ran && g_texpack_zip.second_start) {
+        /* Another Nakagawa starts while the checked copy waits. It neither deletes the copy nor
+           adds a pack of its own, and says why. */
+        PlayerApp *second = (PlayerApp *)calloc(1, sizeof(PlayerApp));
+        char late[NK_MAX_PATH];
+        PlayerStageInbox *none;
+        PlayerTexpackZipError busy;
+        assert(second);
+        player_app_init(second);
+        free(second);
+        assert(nk_platform_file_exists(copy));
+        assert(!player_texpack_zip_run(&job, late, &none, &busy) && !none && !late[0] &&
+               strcmp(busy.message, "Another Nakagawa window is adding a texture pack. Try again "
+                                    "when it has finished.") == 0);
+        assert(nk_platform_file_exists(copy));
+    }
     const bool added = player_app_texpack_zip_end(app, ran ? copy : NULL, error);
+    player_stage_release_inbox(held);
     assert(!app->texpack_zip.busy);
     assert(nk_platform_list_dir(inbox, test_texpack_zip_count, &left) && left == 0u);
     return added;
@@ -26711,6 +26758,14 @@ static void test_texture_pack_zip(void) {
     test_zip_write(other, odd, 1u, 0u);
     test_texpack_zip_refused(app, other, "This texture pack can't be used: ");
 
+    /* A file over the 64 MiB the runtime reads is left unread: its damage refuses no pack. One of
+       64 MiB is read. The file is sparse and its checksum wrong. */
+    for (unsigned over = 0u; over <= 1u; ++over) {
+        test_zip_write_hole(other, ini, (64u << 20) + over);
+        const bool good_pack = player_texpack_zip_check(other, "TEST95011", NULL, NULL, &error);
+        assert(good_pack == (over == 1u));
+    }
+
     /* The space it needs, before it is taken, with both sizes. */
     g_texpack_zip.free_bytes = 3u << 20;
     g_texpack_zip.claim_bytes = 5 << 20;
@@ -26748,12 +26803,24 @@ static void test_texture_pack_zip(void) {
         assert(player_texpack_zip_check(other, "TEST95011", NULL, NULL, NULL) && !copy[0]);
     }
 
-    /* What a crash left in the inbox does not stop the next one, and goes. */
+    /* What a crash left in the inbox goes at the next start, */
     assert(player_texpack_zip_inbox(inbox, sizeof(inbox)));
     test_content_uri_path(path, inbox, "pack.zip");
     write_text_file(path, "half a pack");
-    /* Another pack takes the old one's place. */
+    {
+        PlayerApp *next = (PlayerApp *)calloc(1, sizeof(PlayerApp));
+        assert(next);
+        player_app_init(next);
+        free(next);
+        assert(!nk_platform_file_exists(path));
+    }
+    /* and does not stop the next one. */
+    write_text_file(path, "half a pack");
+    /* Another pack takes the old one's place, also when a second Nakagawa starts meanwhile.
+       Failing before: that start deleted the checked copy, and the card blamed the disk. */
+    g_texpack_zip.second_start = true;
     assert(test_texpack_zip_add(app, other, &error));
+    g_texpack_zip.second_start = false;
     assert(nk_disc_file_identity(other, NULL, digest, NULL, NULL) &&
            nk_disc_file_identity(installed, NULL, copied, NULL, NULL) && strcmp(digest, copied) == 0);
 
@@ -26776,6 +26843,21 @@ static void test_texture_pack_zip(void) {
     assert(!player_app_texpack_zip_can_end(app, true) && player_app_texpack_zip_can_end(app, false));
     app->active_view = VIEW_ACE_SETTINGS;
     assert(player_app_texpack_zip_can_end(app, true));
+
+    /* The copy's own folder, by any of its names, is the same pack: the choice stays the copy.
+       Failing before: the copy was deleted as the old pack, and the choice pointed at nothing. */
+    {
+        char round_about[NK_MAX_PATH];
+        const int n = snprintf(round_about, sizeof(round_about), "%s%c.", place_dir, sep);
+        assert(n > 0 && (size_t)n < sizeof(round_about));
+        const char *const names[] = {place_dir, round_about, installed};
+        for (size_t i = 0; i < sizeof(names) / sizeof(names[0]); ++i) {
+            assert(player_app_set_title_pack(app, 0, names[i]));
+            assert(nk_platform_file_exists(installed) &&
+                   strcmp(player_settings_title_pack(&app->settings, "TEST95011"), installed) == 0 &&
+                   player_app_title_pack_info(app, 0)->ok);
+        }
+    }
 
     /* A folder takes the copy's place, and Remove then leaves that folder alone. */
     assert(player_app_set_title_pack(app, 0, folder));

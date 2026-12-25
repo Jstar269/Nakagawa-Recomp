@@ -1187,11 +1187,19 @@ typedef struct {
     char disc_id[PLAYER_DISC_ID_KEY_LEN];
     char dir[NK_MAX_PATH];
     char copy[NK_MAX_PATH];
+    PlayerStageInbox *inbox;  /* kept while `copy` is there */
     PlayerTexpackZipError error;
 } PlayerTexpackZipWork;
 
 /* Only the main thread owns the pointer; the worker owns the rest until it publishes DONE. */
 static PlayerTexpackZipWork *s_texpack_zip;
+
+/* `drop` deletes a finished copy that no game takes. */
+static void texpack_zip_work_free(PlayerTexpackZipWork *work, bool drop) {
+    if (drop && work->ok) (void)nk_remove_utf8(work->copy);
+    player_stage_release_inbox(work->inbox);
+    free(work);
+}
 
 static bool texpack_zip_work_cancelled(void *ctx) {
     return SDL_GetAtomicInt(&((PlayerTexpackZipWork *)ctx)->cancelled) != 0;
@@ -1224,11 +1232,9 @@ static int SDLCALL texpack_zip_worker(void *ctx) {
         .progress = texpack_zip_work_progress,
         .ctx = work,
     };
-    work->ok = player_texpack_zip_run(&job, work->copy, &work->error);
-    if (!SDL_CompareAndSwapAtomicInt(&work->state, CONTENT_IMPORT_RUNNING, CONTENT_IMPORT_DONE)) {
-        if (work->ok) (void)nk_remove_utf8(work->copy);
-        free(work);
-    }
+    work->ok = player_texpack_zip_run(&job, work->copy, &work->inbox, &work->error);
+    if (!SDL_CompareAndSwapAtomicInt(&work->state, CONTENT_IMPORT_RUNNING, CONTENT_IMPORT_DONE))
+        texpack_zip_work_free(work, true);
     return 0;
 }
 
@@ -1269,12 +1275,11 @@ static void texpack_zip_poll(PlayerApp *app) {
     SDL_WaitThread(work->thread, NULL);
     s_texpack_zip = NULL;
     if (cancelled) {
-        if (work->ok) (void)nk_remove_utf8(work->copy);
         (void)player_app_texpack_zip_end(app, NULL, NULL);
     } else if (player_app_texpack_zip_end(app, work->ok ? work->copy : NULL, &work->error)) {
         printf("[PLAYER] Texture pack added from a .zip.\n");
     }
-    free(work);
+    texpack_zip_work_free(work, cancelled);
 }
 
 static void texpack_zip_shutdown(void) {
@@ -1290,8 +1295,7 @@ static void texpack_zip_shutdown(void) {
         return;
     }
     SDL_WaitThread(thread, NULL);
-    if (work->ok) (void)nk_remove_utf8(work->copy);
-    free(work);
+    texpack_zip_work_free(work, true);
 }
 
 static void player_take_texpack_zip_pick(PlayerApp *app, unsigned nav_serial) {

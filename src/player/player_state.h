@@ -2823,7 +2823,7 @@ bool player_texture_pack_inspect(const char *path, const char *disc_id,
  * the title's Texture pack part is set On. Returns whether it was stored. Removing forgets the
  * folder (the folder itself is untouched) and returns the part to the library's. A pack added from a
  * .zip (below) is Nakagawa's own copy: Remove deletes it, and so does choosing another pack, once
- * that one is stored. While a game runs, which may be reading it, both are refused with a card. */
+ * that one is stored. Choosing the copy's own folder changes nothing: it is the same pack. While a game runs, which may be reading it, both are refused with a card. */
 bool player_app_set_title_pack(PlayerApp *app, int game_index, const char *path);
 void player_app_clear_title_pack(PlayerApp *app, int game_index);
 /* The same for the title whose Enhanced page is open; nothing for the library's page. */
@@ -2873,10 +2873,12 @@ typedef struct {
     void (*progress)(void *ctx, uint64_t copied, int64_t expected); /* optional */
     void *ctx;
 } PlayerTexpackZipJob;
-/* True: the checked copy is at copy_path, for player_app_texpack_zip_end. False: nothing is left,
- * and *error says why unless the job was cancelled. */
+/* True: the checked copy is at copy_path, for player_app_texpack_zip_end, and *inbox keeps its folder
+ * for this window: release it (player_stage_release_inbox) once the copy was moved or deleted, not
+ * before, or another window that starts deletes it. False: nothing is left or kept, and *error says
+ * why unless the job was cancelled. */
 bool player_texpack_zip_run(const PlayerTexpackZipJob *job, char copy_path[NK_MAX_PATH],
-                            PlayerTexpackZipError *error);
+                            PlayerStageInbox **inbox, PlayerTexpackZipError *error);
 /* The library index of the game the running copy is for, or -1 when it has left the library. */
 int player_app_texpack_zip_title(const PlayerApp *app);
 void player_app_texpack_zip_begin(PlayerApp *app);
