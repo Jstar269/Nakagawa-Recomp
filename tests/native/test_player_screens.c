@@ -19043,8 +19043,8 @@ static void test_update_question(void) {
               "only a button answers, Yes with 1 and No with 0");
     }
     CHECK(dump_says(dump, "Tell me when a newer version is out?"), "the question");
-    CHECK(dump_says(dump, "Nakagawa asks GitHub once each time it starts. You can change this in "
-                          "Settings > Updates."), "and what Yes does");
+    CHECK(dump_says(dump, "Nakagawa checks GitHub when it starts. You can turn this off in Settings."),
+          "and what Yes does");
     NkUiRect yes, no;
     CHECK(nk_ui_element_rect(ui, PLAYER_UI_ID_UPDATE_QUESTION_YES, &yes) &&
               nk_ui_element_rect(ui, PLAYER_UI_ID_UPDATE_QUESTION_NO, &no) &&
@@ -19061,7 +19061,21 @@ static void test_update_question(void) {
                                                  labels[b]), "the question's buttons are whole");
         }
         CHECK(flow_case_text_holds(FLOW_PAGE_UPDATE_QUESTION, sizes[i].w, sizes[i].h, FLOW_ID_LEAD,
-                                   "Updates."), "its text is there to the last word");
+                                   "Settings."), "its text is there to the last word");
+        /* Its lines, as first laid out: each a whole run inside the window. */
+        NkUi *page = NULL;
+        const NkUiDrawList *draw = flow_case_layout(FLOW_PAGE_UPDATE_QUESTION, sizes[i].w, sizes[i].h, &page);
+        uint32_t lines = 0u, cut = 0u;
+        for (uint32_t c = 0u; draw != NULL && c < draw->ncmd; ++c) {
+            const NkUiDrawCmd *cmd = &draw->cmd[c];
+            if (cmd->kind != NK_UI_DRAW_TEXT || cmd->element_id != FLOW_ID_LEAD) continue;
+            ++lines;
+            if (!command_shows(cmd) || memcmp(cmd->clip, cmd->bounds, sizeof(cmd->clip)) != 0 ||
+                cmd->bounds[0] < 0 || cmd->bounds[1] < 0 || cmd->bounds[2] > sizes[i].w ||
+                cmd->bounds[3] > sizes[i].h) ++cut;
+        }
+        CHECK(lines > 0u && cut == 0u, "its text is whole without scrolling");
+        if (page != NULL) nk_ui_destroy(page);
     }
     g_flow_text_size_pct = saved;
 }
