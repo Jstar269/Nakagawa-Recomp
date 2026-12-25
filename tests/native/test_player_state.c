@@ -19456,11 +19456,13 @@ static void versioned_release_fixture(char *out, size_t size, const char *releas
 
 /* What v0.0.4 added to settings.json: every value differs from the default, so one the reader
    drops or resets shows. */
-static void test_v004_settings(const PlayerSettings *settings) {
-    static const char server[] = "relay.example.invalid";
-    assert(settings->online_play);
-    assert(strcmp(settings->online_play_server, server) == 0);
-    assert(strcmp(settings->online_play_consent, server) == 0);
+static void test_v004_settings(const PlayerApp *app) {
+    const PlayerSettings *settings = &app->settings;
+    assert(strcmp(settings->online_play_server, "relay.example.invalid") == 0);
+    /* Saved on, but the card v0.0.4 showed named less than today's (#5842): Online play is off until
+       the player answers again, and asking stays due after a save. */
+    assert(!settings->online_play && settings->online_play_consent[0] == '\0');
+    assert(app->online_play_ask_again);
     assert(settings->online_play_port_offset == 12345u);
     assert(settings->online_reports && settings->developer_mode);
     /* Saved on, but before news had a consent of its own (test_news_consent). */
@@ -19530,7 +19532,7 @@ static void test_preview_settings(PlayerApp *app, const char *release, int patch
             assert(strcmp(settings->title_packs[0].key, "TEST80003") == 0);
             assert(strcmp(settings->title_packs[0].path, "//fixtures.invalid/synthetic-fixtures/texture-pack") == 0);
         }
-        if (patch >= 4) test_v004_settings(settings);
+        if (patch >= 4) test_v004_settings(app);
         if (pass == 0u) {
             assert(versioned_bytes_equal(path, original, original_size));
             assert(player_app_save_settings(app, path) == NK_OK);
