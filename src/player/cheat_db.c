@@ -506,8 +506,9 @@ static bool ensure_parent_dir(const char *file_path) {
     return nk_platform_mkdir_p_private(dir);
 }
 
+/* `wait`: the caller is a worker, so the move may wait for a program that holds the file (#5900). */
 static NkCheatDbStatus write_atomic(const char *dest_path, const char *bytes, size_t size,
-                                    bool overwrite, char *error, size_t error_size) {
+                                    bool overwrite, bool wait, char *error, size_t error_size) {
     char tmp[NK_MAX_PATH + 32];
     uint64_t nonce;
     FILE *f;
@@ -528,8 +529,8 @@ static NkCheatDbStatus write_atomic(const char *dest_path, const char *bytes, si
     ok = fwrite(bytes, 1u, size, f) == size && nk_platform_sync_file(f);
     if (fclose(f) != 0) ok = false;
     if (ok) {
-        int moved = overwrite ? nk_replace_wait_utf8(tmp, dest_path)
-                              : nk_rename_wait_utf8(tmp, dest_path);
+        int moved = overwrite ? (wait ? nk_replace_wait_utf8 : nk_rename_utf8)(tmp, dest_path)
+                              : (wait ? nk_rename_wait_utf8 : nk_rename_noreplace_utf8)(tmp, dest_path);
         if (!overwrite && moved == 1) {
             (void)nk_remove_utf8(tmp);
             return fail(NK_CHEAT_DB_EXISTS, error, error_size,
@@ -580,7 +581,7 @@ NkCheatDbStatus nk_cheat_db_download(PackageHttpOpen transport, void *transport_
         status = fail(NK_CHEAT_DB_CANCELLED, error, error_size, "canceled");
     }
     if (status == NK_CHEAT_DB_OK) {
-        status = write_atomic(dest_path, body, size, overwrite, error, error_size);
+        status = write_atomic(dest_path, body, size, overwrite, true, error, error_size);
     }
     free(body);
     return status;
@@ -634,7 +635,7 @@ NkCheatDbStatus nk_cheat_db_import_file(const char *source_path, const char *des
     (void)nk_cheat_db_turn_off(body, used);
     status = nk_cheat_db_check_text(body, used, counts, error, error_size);
     if (status == NK_CHEAT_DB_OK) {
-        status = write_atomic(dest_path, body, used, overwrite, error, error_size);
+        status = write_atomic(dest_path, body, used, overwrite, true, error, error_size);
     }
     free(body);
     return status;
@@ -839,7 +840,7 @@ bool nk_cheat_panel_set(NkCheatPanel *panel, size_t index, bool on, char *error,
     length = nk_cheats_choices_text(panel->set, panel->on, panel->count, NULL, 0u);
     text = (char *)malloc(length + 1u);
     if (!text || nk_cheats_choices_text(panel->set, panel->on, panel->count, text, length + 1u) != length ||
-        write_atomic(panel->choices, text, length, true, status, sizeof(status)) != NK_CHEAT_DB_OK) {
+        write_atomic(panel->choices, text, length, true, false, status, sizeof(status)) != NK_CHEAT_DB_OK) {
         free(text);
         memcpy(panel->on, was, panel->count);
         free(was);

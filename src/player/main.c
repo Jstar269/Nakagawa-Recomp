@@ -10890,6 +10890,7 @@ static int player_shutdown(PlayerRun *run) {
     /* Closing: a package check still hashing stops at its next read, so the
        window does not hang until every startup check is done. */
     SDL_SetAtomicInt(&s_player_closing, 1);
+    nk_platform_end_move_waits(true);
     player_ui_test_package_gate_release();
     player_ui_nk_stop_older_saves(run->next_ui);
     run->outdated_scan_job = player_outdated_scan_poll(app, run->outdated_scan_job, true);
