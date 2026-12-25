@@ -2607,6 +2607,113 @@ class AndroidBuildWiringTests(unittest.TestCase):
                     if last == "OK (skipped=1)":
                         self.assertIn("must run without a skip", done.stderr)
 
+    def test_the_emulator_job_plays_the_built_apk_and_export_and_blocks_nothing(self) -> None:
+        """#4972: android_emulator starts the APK android_build built and imports the game its export
+        route built with it. It runs where android_build does, but only nightly and on a manual run,
+        after it succeeded, and no aggregate reads it (docs/CI.md, "Android emulator smoke")."""
+        blocks = _ci_job_blocks()
+        build, smoke = blocks["android_build"], blocks["android_emulator"]
+        text = "\n".join(smoke)
+        nightly = "(github.event_name == 'schedule' || github.event_name == 'workflow_dispatch')"
+        self.assertEqual(_job_if(smoke), f"{_job_if(build)} && needs.android_build.result == 'success' && {nightly}")
+        self.assertIn("    needs: [classify, android_build]", smoke)
+        self.assertIn("    runs-on: ubuntu-26.04", smoke)
+        self.assertIn("    timeout-minutes: 45", smoke)
+        self.assertNotIn("continue-on-error", text)
+        for reader in ("\n".join(blocks["ci_required"]), "\n".join(blocks["ci_quick"]),
+                       (ROOT / "tools" / "ci_required.py").read_text(encoding="utf-8")):
+            self.assertNotIn("android_emulator", reader)
+        # The export route writes the payload, the artifact carries it and the smoke reads it.
+        route = _named_step("\n".join(build), "Run the Build for Android export route")
+        self.assertIn("NK_ANDROID_SMOKE_DIR: >-", route)
+        self.assertIn("format('{0}/android-smoke', runner.temp) || '' }}", route)
+        keep = _named_step("\n".join(build), "Keep the exported test game for the emulator smoke")
+        for step in (route, keep):
+            self.assertIn("github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'", step)
+        self.assertIn("path: ${{ runner.temp }}/android-smoke", keep)
+        apk = "\n".join(_required(_ci_step(build, "Keep the debug APK for installing on a phone"), "APK upload"))
+        for upload, download, path, argument in (
+                (apk, "Fetch the debug APK", "apk", '--apk "$RUNNER_TEMP/apk/app-debug.apk"'),
+                (keep, "Fetch the exported test game", "android-smoke", '--payload "$RUNNER_TEMP/android-smoke"')):
+            with self.subTest(step=download):
+                name = _matched(re.search(r"(?m)^          name: (\S+)$", upload)).group(0)
+                step = _named_step(text, download)
+                self.assertIn(name, step)
+                self.assertIn(f"path: ${{{{ runner.temp }}}}/{path}", step)
+                self.assertIn(argument, text)
+        # Without this rule the runner's user cannot open /dev/kvm, and -accel on stops the emulator.
+        kvm = _named_step(text, "Let the runner's user open KVM")
+        self.assertIn('KERNEL=="kvm", GROUP="kvm", MODE="0666"', kvm)
+        self.assertIn("| sudo tee /etc/udev/rules.d/", kvm)
+        self.assertLess(kvm.index("udevadm control --reload-rules"), kvm.index("udevadm trigger --name-match=kvm"))
+        play = _step_script(_named_step(text, "Import and play the test game in the app"))
+        self.assertLess(text.index(kvm), text.index("Import and play the test game in the app"))
+        self.assertIn("tools/android_test_runner.py app-smoke", play)
+        self.assertIn('exit "$status"', play)
+        # Its limit ends before the job's, so the log and the screens are kept then too.
+        self.assertIn("        timeout-minutes: 35\n", _named_step(text, "Import and play the test game in the app"))
+        # The log and the screens are kept from a failed run too.
+        self.assertIn("if: ${{ !cancelled() }}", _named_step(text, "Keep the smoke's logs and screens"))
+
+    def test_the_emulator_image_runs_the_apps_android_and_its_pins_are_documented(self) -> None:
+        """The image is the Android version the app is compiled for, a Google APIs one, since only
+        those translate arm64 code; CI.md names each package with the revision the job expects."""
+        install = _step_script(_named_step("\n".join(_ci_job_blocks()["android_emulator"]),
+                                           "Install the emulator and its Android 17 image"))
+        platform = self._pinned()["platform"]
+        self.assertIn(f'image="system-images;{platform};google_apis;x86_64"', install)
+        revisions = dict(re.findall(r"(?m)^((?:platform-tools|emulator|system-images/\S+)) ([0-9.]+)$", install))
+        self.assertEqual(set(revisions), {"platform-tools", "emulator", f"system-images/{platform}/google_apis/x86_64"})
+        section = _markdown_section((ROOT / "docs" / "CI.md").read_text(encoding="utf-8"),
+                                    "### Android emulator smoke")
+        for folder, revision in revisions.items():
+            with self.subTest(package=folder):
+                self.assertIn(f"`{folder.replace('/', ';')}` revision {revision}", " ".join(section.split()))
+
+    def test_the_emulator_job_warns_about_another_revision_and_goes_on(self) -> None:
+        """The install step run with stand-ins for the SDK's tools, on an image that sets XDG_CONFIG_HOME
+        as GitHub's do. The avdmanager stand-in puts the device where command-line tools 20.0 do, and the
+        next step must get the same folder, or its emulator does not know the device."""
+        bash, reason = _step_bash()
+        if bash is None:
+            self.skipTest(reason)
+        script = _step_script(_named_step("\n".join(_ci_job_blocks()["android_emulator"]),
+                                          "Install the emulator and its Android 17 image"))
+        revisions = dict(re.findall(r"(?m)^((?:platform-tools|emulator|system-images/\S+)) ([0-9.]+)$", script))
+        for newer in (None, "emulator"):
+            with self.subTest(newer=newer), tempfile.TemporaryDirectory(prefix="emulator step ") as tmp:
+                root = Path(tmp)
+                for folder, revision in revisions.items():
+                    (root / folder).mkdir(parents=True)
+                    (root / folder / "source.properties").write_text(
+                        f"Pkg.Desc=x\nPkg.Revision={'99.0' if folder == newer else revision}\n", encoding="utf-8")
+                tools = root / "cmdline-tools" / "latest" / "bin"
+                tools.mkdir(parents=True)
+                for tool, body in (("sdkmanager", "exit 0"), ("avdmanager", (
+                        'avds="${XDG_CONFIG_HOME:-$HOME}/.android/avd"\n'
+                        '[ ! -d "${ANDROID_AVD_HOME:-}" ] || avds=$ANDROID_AVD_HOME\n'
+                        'mkdir -p "$avds/nk-smoke.avd"\n'
+                        "printf '%s\\n' hw.lcd.width=320 disk.dataPartition.size=6G abi.type=x86_64 "
+                        '> "$avds/nk-smoke.avd/config.ini"'))):
+                    (tools / tool).write_text(f"#!/bin/sh\n{body}\n", encoding="utf-8", newline="\n")
+                    (tools / tool).chmod(0o755)
+                (root / ".config").mkdir()
+                github_env = root / "github_env"
+                github_env.touch()
+                env = {**os.environ, "ANDROID_HOME": _bash_path(tmp), "HOME": _bash_path(tmp),
+                       "XDG_CONFIG_HOME": _bash_path(root / ".config"), "GITHUB_ENV": _bash_path(github_env)}
+                env.pop("ANDROID_AVD_HOME", None)
+                done = subprocess.run([bash, "--noprofile", "--norc", "-e", "-c", script], capture_output=True, text=True,
+                                      env=env, timeout=60)
+                self.assertEqual(done.returncode, 0, done.stdout + done.stderr)
+                [config] = root.rglob("config.ini")
+                self.assertEqual(github_env.read_text(encoding="utf-8").strip(),
+                                 f"ANDROID_AVD_HOME={_bash_path(config.parent.parent)}")
+                self.assertEqual("::warning::" in done.stdout, newer is not None, done.stdout)
+                self.assertEqual(sorted(config.read_text(encoding="utf-8").split()), sorted([
+                    "abi.type=x86_64", "hw.lcd.width=1280", "hw.lcd.height=720", "hw.lcd.density=160",
+                    "hw.keyboard=yes", "disk.dataPartition.size=4G"]))
+
     def test_ci_required_reads_the_android_build(self) -> None:
         required_job = "\n".join(_ci_job_blocks()["ci_required"])
         self.assertRegex(required_job, r"needs: \[[^\]]*\bandroid_build\b[^\]]*\]")
@@ -6817,6 +6924,8 @@ class CiRunHarness(unittest.TestCase):
     #: back a pull request's or a landing batch's verdict (c_coverage, docs/CI.md "Coverage").
     NIGHTLY = frozenset({"c_coverage"})
     NIGHTLY_EVENTS = frozenset({"schedule", "workflow_dispatch"})
+    #: The same for a job that also waits for another job's files (docs/CI.md, "Android emulator smoke").
+    NIGHTLY |= {"android_emulator"}
     LIGHT = QUICK | LIGHT_ONLY
     FULL = QUICK | FULL_ONLY
     JOBS = QUICK | LIGHT_ONLY | frozenset(QUICK_ROUTED) | FULL_ONLY | HEAVY | NIGHTLY

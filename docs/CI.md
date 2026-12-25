@@ -80,6 +80,9 @@ where it ran before:
 - The profile-zero steps' `python3` is the job's CPython 3.15.3, not the runner image's own;
   `guest_fixtures` keeps that Python setup.
 
+The nightly schedule and a manual run start one job more than that sum says, the Android emulator smoke
+(`android_emulator`, [described below](#android-emulator-smoke)).
+
 The jobs:
 
 | Job | Before (run 42270920833) | Now |
@@ -97,6 +100,7 @@ The jobs:
 | `windows_runtime` | 6 parts, 4.2-9.7 min (4.5-12.0 in run 42258417250) | 6 groups of parts since #3166, medians 8.9-13.3 min over 21 completed full runs (measured 2026-11-27 to 2026-11-28: smoke-ladder-fuzz 10.9, player 10.0, homebrew 10.2, routes 13.3, cosim 8.9, selftests 11.3), against 9.3-13.6 expected (smoke-ladder-fuzz 13.1, player 10.1, homebrew 10.5, cosim 9.3, selftests 12.4, each the sum of its steps' medians, about half a minute under a whole job; routes at its measured 13.6). Before #3166, 4 groups, 8.1-13.9 min in run 43055225113 (smoke 8.1, routes 13.9, selftests 9.3, ladder-fuzz 9.7), medians 7.3-25.0 min over the 20 full runs of 2026-11-25 to 2026-11-26 (smoke 25.0, selftests 20.1, routes 13.6, ladder-fuzz 7.3) |
 | `windows_installer` | — | 1 `windows-2025` job on installer and Windows-runtime routes; reuses the Windows player package artifact |
 | `android_build` ("Android launcher build") | not present | 1 job, added later |
+| `android_emulator` ("Android emulator smoke (informational)") | not present | 1 job, added later, on the nightly schedule and a manual run only, after `android_build` (not required, a hosted runner; [Android emulator smoke](#android-emulator-smoke)) |
 | `ci_required` | 1 job | unchanged on a full run; does not run on a quick one |
 | `quick_checks` ("Generated files and repository lints") | not present | 1 job, on a quick run only ([Quick and full checks](#quick-and-full-checks)) |
 | `ci_quick` ("CI quick checks") | not present | 1 job, on a quick run only, where it stands in for `ci_required` |
@@ -843,8 +847,7 @@ regenerates the file in the same pull request
 ([`ANDROID_DEVELOPMENT.md`](ANDROID_DEVELOPMENT.md#dependency-verification)), and the new key
 starts a new entry. `AndroidGradleDependencyStoreTests` in `tools/test_public_ci_wiring.py` pins the
 strict mode, the key, the save rule and the file's form. No title is
-bundled and nothing runs: running needs a device or an emulator
-([`ANDROID_DEVELOPMENT.md`](ANDROID_DEVELOPMENT.md)). The APK is kept for 14 days as the
+bundled and this job runs nothing of the app: the nightly [emulator smoke](#android-emulator-smoke) does. The APK is kept for 14 days as the
 artifact `nakagawa-android-arm64-debug`, for installing on a device
 ([Test on a device](ANDROID_DEVELOPMENT.md#test-on-a-device)). The repository keeps no Gradle wrapper
 jar or scripts, as it keeps no other generated executable (#1100).
@@ -874,13 +877,17 @@ turns a missing input into a failure instead of a `NOT_RUN` skip, and each step 
 unittest's bare `OK`. `AndroidApkLicenceTextTests` compares every licence text in the APK, byte for
 byte, with the project's root documents and with the SDL3_ttf texts of the pinned checkout Gradle
 fetched (`NK_ANDROID_DEPS_DIR`, [#4644](https://github.com/Jstar269/nakagawa-recomp/issues/4644)).
+It also requires the OFL text beside each font the APK carries: the project fonts, by the list in
+`build.gradle.kts`, and the UI fonts ([#4645](https://github.com/Jstar269/nakagawa-recomp/issues/4645)).
 `AndroidPackageExportRouteTests` runs Build for Android's export route end to end
 (`tools/nk_cli.py build-package --target android`,
 [#4977](https://github.com/Jstar269/nakagawa-recomp/issues/4977)): a source-owned title built with
 the pinned NDK against the APK's `libSDL3.so` and written to the folder the phone imports, then
 exported again for a copy of the APK whose `libSDL3.so` differs, which must relink. The step names
 the pinned NDK in `ANDROID_NDK_HOME`, because the runner image's own value names another version
-and the build looks there first. Neither check runs anything on a device.
+and the build looks there first. Neither check runs anything on a device. On the nightly schedule and
+a manual run the step also leaves its game and export (`NK_ANDROID_SMOKE_DIR`) for the
+[emulator smoke](#android-emulator-smoke), as an artifact kept for one day.
 
 The full-tree pre-commit run retains the publication audit and the Betterleaks
 current-tree scan. The commit-stage hook runs Betterleaks v2 in filesystem mode
@@ -1159,6 +1166,57 @@ configuration, in its own tree: `-O3` under the top-level `-Wall -Wextra -Werror
 the default build type does not, and such a break went unseen until #3134. That step compiles and
 links only; it runs no test from the Release tree. Consumer ISO compatibility on Linux is not supported
 (#306); these checks do not establish PSP hardware acceptance or interactive desktop presentation.
+
+### Android emulator smoke
+
+The `android_emulator` job ([#4972](https://github.com/Jstar269/nakagawa-recomp/issues/4972)) starts the
+Android app. It takes the arm64 debug APK `android_build` built and the source-owned test game its export
+route built with it, and runs `tools/android_test_runner.py app-smoke` on an emulator:
+
+1. It installs the APK, puts the game into the library through `run-as`, and copies the export's two
+   folders to `files/package-import` with `adb push`, as
+   [the developer route](ANDROID_DEVELOPMENT.md#build-the-package-on-the-pc-experimental) does.
+2. It starts the launcher and presses Enter until the launcher logs that it asks to add the build
+   (`[PLAYER] ADD_BUILD_ASKED`), checks that the screen isn't one flat colour, then chooses **Add**.
+3. It requires the launcher to start the game (`TITLE_START`), the game's `BOOT_EVENT phase=first_frame`,
+   the same record the app takes for a frame, and the game's own end with code 0, read by the launcher.
+
+Every step waits for a state with a time limit. A crash or an "isn't responding" report of either process, a
+launcher process that ended, a named stop, or a limit that ran out fails the job. The last log lines about
+the app come first and the reason last; the whole log and the screens are the artifact
+`android-smoke-evidence` (14 days).
+
+**What it runs on.** The APK is arm64-v8a only. An emulator needs a processor of its image's own kind to use
+[hardware acceleration](https://developer.android.com/studio/run/emulator-acceleration), so there were three ways:
+
+| Way | Proves | Costs |
+| --- | --- | --- |
+| **x86_64 image on an x86_64 runner, arm64 code translated by the image (chosen)** | The APK as shipped, a real export with its arm64 check, both processes and the import | Translated code: a processor-specific fault of a real device can stay unseen, and speed means nothing |
+| arm64 image on a hosted arm64 runner | The arm64 code on an arm64 processor | Not possible today: GitHub's staff said in January 2025 that [nested virtualization is not available on that runner](https://github.com/orgs/community/discussions/148648), and without it the emulator is far too slow |
+| An x86_64 debug build for this test | Java and the launcher at full speed | A second native build of another APK; the inbox check takes arm64 libraries only, so the import could not be tested |
+
+[GitHub's x86_64 Linux runners offer KVM](https://github.blog/changelog/2024-04-02-github-actions-hardware-accelerated-android-virtualization-now-available/)
+after the udev rule the job writes. Google's
+[Google APIs images translate arm64 apps](https://android-developers.googleblog.com/2020/03/run-arm-apps-on-android-emulator.html);
+the plain ones don't. The project had already run its arm64 demos that way
+([Run in the emulator](ANDROID_DEVELOPMENT.md#run-in-the-emulator)), and they drew with the emulator's software
+Vulkan (SwiftShader), so the first frame is required. If a later image cannot draw, the job fails and names
+the runtime's own stop, such as `window-unavailable`; it never passes on a start without a frame.
+
+**The packages.** The job was written for these: `system-images;android-37.2;google_apis;x86_64` revision 8,
+`emulator` revision 37.3.10 and `platform-tools` revision 37.0.3. `sdkmanager` installs only a package's newest
+revision, so a newer one leaves a warning in the run summary that names both, and the job goes on.
+
+**When.** It runs on the nightly schedule and on a manual run, which the classifier gives the full matrix
+whatever changed, never on a pull request, a merge group or a push, and `ci_required` doesn't read it. It has
+no `continue-on-error`, so a failure shows red on the job and on the nightly run. Its limit is 45 minutes, and the
+play step's own 35, so the logs of a run that hangs are kept. It
+hasn't run yet: its times, whether the packages (about 9 GB installed) and the device's data fit the runner's
+disk, and whether it is steady enough to be more than informational, are unmeasured. The install step prints
+the free space before and after.
+
+**What it doesn't cover.** Android's file picker, touch, sound, a controller, saves, the pause menu, a real
+device and a real game.
 
 ### GCC 16 canary
 

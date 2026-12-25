@@ -34,6 +34,7 @@ import re
 import shutil
 import struct
 import subprocess
+import tarfile
 import tempfile
 import textwrap
 import types
@@ -143,6 +144,9 @@ def _unconditional_definitions(text: str, variable: str) -> set[str]:
 
 # The licence texts the APK carries, which the app unpacks to <files>/assets/licenses (#4541).
 APK_LICENCE_DIR = "assets/app/assets/licenses/"
+# The project's replacement PSP fonts and the UI fonts in the APK, each beside its OFL text (#4645).
+APK_FONT_DIR = "assets/app/font/"
+APK_UI_FONT_DIR = "assets/app/assets/fonts/ui/"
 # Those of the SDL3 and SDL3_ttf builds the APK bundles: (path in the pinned checkout, name in the APK).
 DEPS_LICENCE_TEXTS = (
     ("SDL_ttf/LICENSE.txt", "SDL_ttf-LICENSE.txt"),
@@ -481,6 +485,58 @@ def apk_licence_problems(apk: Path, expected: Mapping[str, bytes | None]) -> lis
                                 if text.startswith(data) else f"{name}: not the expected text")
         problems.extend(f"{name}: not a licence text the build stages"
                         for name in sorted(set(found) - set(expected)))
+    return problems
+
+
+def apk_project_fonts() -> list[str]:
+    """The project fonts the APK ships: build.gradle.kts's projectFonts, which
+    test_the_apk_ships_the_project_fonts_where_the_launch_reads_them holds to the Makefile's own set."""
+    listed = re.search(r"val projectFonts: List<String> = listOf\((.*?)\)",
+                       (ROOT / APK_GRADLE).read_text(encoding="utf-8"), flags=re.S)
+    return re.findall(r'"(nk[a-z0-9]+)"', listed.group(1)) if listed else []
+
+
+def apk_font_licence_problems(apk: Path, fonts: Iterable[str]) -> list[str]:
+    """What is wrong with the OFL texts beside the fonts the APK carries (#4645). Each project font
+    named, and any other the APK holds, has one <name>-OFL.txt with the whole licence text of every
+    source its own manifest (<name>.json) records. Each UI font folder has its OFL.txt, byte for
+    byte the repository's."""
+    problems: list[str] = []
+    with zipfile.ZipFile(apk) as archive:
+        members = archive.namelist()
+
+        def one(name: str) -> bytes | None:
+            """The one member of this name, or None once its problem is named."""
+            data = archive.read(name) if members.count(name) == 1 else b""
+            if not data:
+                problems.append(f"{name}: empty" if name in members and members.count(name) == 1
+                                else f"{name}: {members.count(name)} entries")
+            return data or None
+
+        shipped = {name[len(APK_FONT_DIR):-len(".pgf")] for name in members
+                   if name.startswith(APK_FONT_DIR) and name.endswith(".pgf")}
+        for font in sorted({*fonts, *shipped}):
+            text = one(f"{APK_FONT_DIR}{font}-OFL.txt")
+            record = one(f"{APK_FONT_DIR}{font}.json")
+            if text is None or record is None:
+                continue
+            manifest = json.loads(record)
+            for source in (manifest, manifest.get("fallback")):
+                if source and not source["license"]["license_text"].strip():
+                    problems.append(f"{APK_FONT_DIR}{font}.json: records no licence text")
+                elif source and (source["license"]["license_text"].replace("\r\n", "\n")
+                                 not in text.decode("utf-8").replace("\r\n", "\n")):
+                    problems.append(f"{APK_FONT_DIR}{font}-OFL.txt: not the whole licence of "
+                                    f"{source['license']['family']}")
+        ui = ROOT / "assets" / "fonts" / "ui"
+        folders = {path.parent.relative_to(ui).as_posix() for path in ui.rglob("*.ttf")}
+        folders |= {name[len(APK_UI_FONT_DIR):].rpartition("/")[0] for name in members
+                    if name.startswith(APK_UI_FONT_DIR) and name.endswith((".ttf", ".otf"))}
+        for folder in sorted(folders):
+            text = one(f"{APK_UI_FONT_DIR}{folder}/OFL.txt")
+            source_text = ui / folder / "OFL.txt"
+            if text is not None and not (source_text.is_file() and source_text.read_bytes() == text):
+                problems.append(f"{APK_UI_FONT_DIR}{folder}/OFL.txt: not the expected text")
     return problems
 
 
@@ -1096,15 +1152,22 @@ class AndroidAppContractTests(unittest.TestCase):
                 problems = apk_gradle_problems(gradle.rstrip("\n") + "\n" + before + exclusion + "\n", others)
                 self.assertTrue(any(problem.startswith(f"{APK_GRADLE}:{number + offset}:")
                                     for problem in problems), (number + offset, problems))
-        # What a real comment holds does not run, in either style; a string holds no comment.
-        for label, addition in (
-                ("a line comment", "// " + exclusion + "\n"),
-                ("a block comment", "/* " + exclusion + " */\n"),
-                ("a block comment over lines", "/*\n" + exclusion + "\n*/\n"),
-                ("a block comment after a string", 'val a = "//" /* ' + exclusion + " */\n"),
+        # What a real comment holds does not run, in either style; a string holds no comment. The '*/'
+        # in the glob would end a block comment early, so those hold an exclusion without one (#4770),
+        # which is a problem when it does run.
+        plain = 'tasks.named<Sync>("stageBundledAssets") { exclude("LICENSE") }'
+        problems = apk_gradle_problems(gradle.rstrip("\n") + "\n" + plain + "\n", others)
+        self.assertTrue(any(problem.startswith(f"{APK_GRADLE}:{number}:") for problem in problems), problems)
+        for label, addition, code in (
+                ("a line comment", "// " + exclusion + "\n", []),
+                ("a block comment", "/* " + plain + " */\n", []),
+                ("a block comment over lines", "/*\n" + plain + "\n*/\n", []),
+                ("a block comment after a string", 'val a = "//" /* ' + plain + " */\n", ['val a = "//"']),
                 ("a block comment after a line comment on an earlier line",
-                 "// a /* b\n/* " + exclusion + " */\n")):
+                 "// a /* b\n/* " + plain + " */\n", [])):
             with self.subTest(label):
+                # One whole comment: nothing of the exclusion, nor a stray end, is left as code.
+                self.assertEqual([line.strip() for _, line in _gradle_code_lines(addition)], code)
                 self.assertEqual(apk_gradle_problems(gradle.rstrip("\n") + "\n" + addition, others), [])
         # The wiring commented out in either style is named missing; the same line is accepted
         # next to a comment or string that holds comment starts.
@@ -1213,6 +1276,69 @@ class AndroidAppContractTests(unittest.TestCase):
         swapped = {**complete, "NOTICE.md": complete["CREDITS.md"]}
         self.assertEqual(apk_licence_problems(apk(swapped), complete), ["NOTICE.md: not the expected text"])
 
+    def test_the_apk_font_check_names_each_missing_ofl_text(self) -> None:
+        """#4645: an APK without the OFL texts of the fonts it carries passed the APK check, and only
+        the source check saw it. apk_font_licence_problems on a constructed APK passes a complete one
+        and names the text that is missing, cut short or another font's, for the project fonts
+        (build.gradle.kts's list and any other the APK holds) and the UI fonts."""
+        fonts = apk_project_fonts()
+        self.assertEqual(len(fonts), len(set(fonts)))
+        self.assertTrue({"nkjpn", "nkkr", "nkltn"} <= set(fonts), fonts)
+        texts = {name: (ROOT / name).read_text(encoding="utf-8") for name in (
+            "tests/fixtures/fonts/liberation/OFL.txt", "assets/fonts/ui/geist/OFL.txt")}
+        liberation, geist = texts.values()
+        ui = ROOT / "assets" / "fonts" / "ui"
+        complete: dict[str, bytes] = {}
+        for font in fonts:
+            # As make project-fonts writes them: nkltn is drawn from two sources, both licensed in one file.
+            two = font == "nkltn"
+            record: dict[str, Any] = {"license": {"family": "Geist" if two else "Liberation Serif",
+                                                  "license_text": geist if two else liberation}}
+            if two:
+                record["fallback"] = {"license": {"family": "Liberation Sans", "license_text": liberation}}
+            complete[f"{APK_FONT_DIR}{font}.pgf"] = b"a font"
+            complete[f"{APK_FONT_DIR}{font}.json"] = json.dumps(record).encode()
+            complete[f"{APK_FONT_DIR}{font}-OFL.txt"] = (
+                f"Geist:\n\n{geist}\n\nLiberation Sans:\n\n{liberation}" if two else liberation).encode()
+        for path in ui.rglob("*"):
+            if path.is_file():
+                complete[APK_UI_FONT_DIR + path.relative_to(ui).as_posix()] = (
+                    path.read_bytes() if path.name == "OFL.txt" else b"a font")
+        with tempfile.TemporaryDirectory(prefix="nk-apk-fonts-") as scratch:
+
+            def problems(members: Mapping[str, bytes]) -> list[str]:
+                path = Path(scratch) / "app.apk"
+                with zipfile.ZipFile(path, "w") as archive:
+                    for name, data in members.items():
+                        archive.writestr(name, data)
+                return apk_font_licence_problems(path, fonts)
+
+            self.assertEqual(problems(complete), [])
+            ofl = [name for name in complete if name.endswith("OFL.txt")]
+            self.assertEqual(len(ofl), len(fonts) + len(list(ui.rglob("OFL.txt"))))
+            for name in ofl:
+                with self.subTest(missing=name):
+                    self.assertEqual(problems({key: value for key, value in complete.items() if key != name}),
+                                     [f"{name}: 0 entries"])
+            # A listed font that is gone altogether is named too, not passed over with its .pgf.
+            self.assertEqual(
+                problems({key: value for key, value in complete.items()
+                          if not re.fullmatch(re.escape(f"{APK_FONT_DIR}nkkr") + r"(\.pgf|\.json|-OFL\.txt)", key)}),
+                [f"{APK_FONT_DIR}nkkr-OFL.txt: 0 entries", f"{APK_FONT_DIR}nkkr.json: 0 entries"])
+            nkltn_ofl = f"{APK_FONT_DIR}nkltn-OFL.txt"
+            geist_ui = f"{APK_UI_FONT_DIR}geist/OFL.txt"
+            for changed, expected in (
+                    ({nkltn_ofl: b""}, [f"{nkltn_ofl}: empty"]),
+                    ({nkltn_ofl: geist.encode()}, [f"{nkltn_ofl}: not the whole licence of Liberation Sans"]),
+                    ({nkltn_ofl: complete[nkltn_ofl].replace(b"\n", b"\r\n")}, []),
+                    ({geist_ui: complete[geist_ui][:-9]}, [f"{geist_ui}: not the expected text"]),
+                    # A font the Gradle list lacks, or a new UI font folder, needs its text too.
+                    ({f"{APK_FONT_DIR}nknew.pgf": b"a font", f"{APK_FONT_DIR}nknew.json": complete[
+                        f"{APK_FONT_DIR}nkkr.json"]}, [f"{APK_FONT_DIR}nknew-OFL.txt: 0 entries"]),
+                    ({f"{APK_UI_FONT_DIR}new/New.ttf": b"a font"}, [f"{APK_UI_FONT_DIR}new/OFL.txt: 0 entries"])):
+                with self.subTest(expected=expected):
+                    self.assertEqual(problems({**complete, **changed}), expected)
+
     def test_the_export_route_and_the_apk_licence_check_never_pass_on_nothing_when_required(self) -> None:
         """#4644, #4977: hosted CI runs both on the APK it builds, with NK_ANDROID_EXPORT_REQUIRED=1, so a
         lost APK, NDK or SDL3_ttf checkout fails the step instead of reporting NOT_RUN. Without the
@@ -1249,6 +1375,14 @@ class AndroidAppContractTests(unittest.TestCase):
             self.assertEqual((len(result.failures), result.errors, result.skipped), (1, [], []))
             self.assertIn(f"{ANDROID_EXPORT_REQUIRED}=1: {ANDROID_DEPS_DIR} names no pinned SDL3_ttf checkout",
                           result.failures[0][1])
+            # An APK with every licence text and no font's still fails, on the fonts (#4645).
+            with zipfile.ZipFile(apk, "w") as archive:
+                for name, text in apk_expected_licence_texts(None).items():
+                    archive.writestr(APK_LICENCE_DIR + name, b"a text" if text is None else text)
+            result, _ = _run_alignment_case(*licence, {ANDROID_EXPORT_APK: str(apk), ANDROID_DEPS_DIR: "",
+                                                       ANDROID_EXPORT_REQUIRED: ""})
+            self.assertEqual((len(result.failures), result.errors, result.skipped), (1, [], []))
+            self.assertIn("nkjpn-OFL.txt: 0 entries", result.failures[0][1])
 
     @staticmethod
     def _sdl_orientation_request(hint: str, resizable: bool) -> str:
@@ -2690,6 +2824,168 @@ SCRATCH = runner.DEVICE_SCRATCH_ROOT
 DEVICE = f"{SCRATCH}/nk-test"
 
 
+class FakeEmulator:
+    """adb and an emulator with the app, as far as app-smoke asks (#4972). It answers in the forms adb
+    and Android print, and its launcher follows the player's own steps, seen on the desktop player:
+    Enter opens the only game, Enter asks to add its build with Cancel in focus, Tab moves to Add."""
+
+    DISC = "ULUS99998"
+
+    def __init__(self, *, boots: bool = True, abis: str = "x86_64,arm64-v8a", installed: bool = False,
+                 tar_loses: str = "", tar_fails: bool = False, launcher: str = "", title: str = "", deaf_presses: int = 0,
+                 covered: bool = False, adb_hangs: bool = False) -> None:
+        self.boots, self.abis, self.installed, self.tar_loses = boots, abis, installed, tar_loses
+        self.launcher, self.title, self.deaf_presses, self.covered = launcher, title, deaf_presses, covered
+        self.adb_hangs, self.tar_fails = adb_hangs, tar_fails
+        self.late: tuple[float, dict[str, bytes]] = (0.0, {})  # what exec-in was fed, and when it is written
+        self.now = 0.0
+        self.private: dict[str, bytes] = {}
+        self.pushed: list[str] = []
+        self.keys: list[str] = []
+        self.log: list[tuple[str, str, str]] = []  # (buffer, tag, text)
+        self.page = "library"
+        self.focus = "cancel"
+        self.launcher_runs = False
+
+    def pause(self, seconds: float) -> None:
+        self.now += seconds
+
+    @staticmethod
+    def picture(*, drawn: bool) -> bytes:
+        width, height = 8, 8
+        pixels = [bytes((20, 24, 32, 255))] * (width * height)
+        if drawn:
+            pixels[4 * width + 4] = b"\xff" * 4
+        return struct.pack("<IIII", width, height, 1, 1) + b"".join(pixels)
+
+    def say(self, text: str, tag: str = "nakagawa", buffer: str = "main") -> None:
+        self.log.append((buffer, tag, text))
+
+    def start(self) -> str:
+        if self.launcher == "crash":
+            self.say(f"pid: 4242, tid: 4260, name: SDLThread  >>> {runner.APP_ID} <<<", "DEBUG", "crash")
+        elif self.launcher == "hang":
+            self.say(f"ANR in {runner.APP_ID} ({runner.LAUNCHER})", "ActivityManager", "system")
+        elif self.launcher != "silent":
+            self.launcher_runs = True
+            self.say("[PLAYER] Log file: player-output.txt (earlier ones beside it, up to 4)")
+        return f"Starting: Intent {{ cmp={runner.LAUNCHER} }}\nStatus: ok\nWaitTime: 9000\nComplete\n"
+
+    def press(self, key: str) -> None:
+        self.keys.append(key)
+        if self.covered:
+            self.covered = key != "BACK"
+        elif self.launcher == "deaf" or not self.launcher_runs:
+            return
+        elif self.deaf_presses:
+            self.deaf_presses -= 1
+        elif self.page == "question" and key == "TAB":
+            self.focus = "add"
+        elif key == "ENTER":
+            if self.page == "library":
+                self.page = "title"
+            elif self.page == "title":
+                self.page, self.focus = "question", "cancel"
+                self.say(f"[PLAYER] ADD_BUILD_ASKED disc_id={self.DISC} replace=0")
+            elif self.focus == "cancel" or self.launcher == "refuses":
+                self.page = "title"
+            else:
+                self.page = "playing"
+                self.play()
+
+    def play(self) -> None:
+        title = "nakagawa-title"
+        self.say("TITLE_START library=/data/user/0/app/files/Nakagawa/packages/ULUS99998/libgame.so args=7")
+        if self.title == "not loaded":
+            return self.say("TITLE_LIBRARY_LOAD_FAILED library=libgame.so: the runtime did not start")
+        self.say("BOOT_EVENT phase=guest_start mode=scheduler entry=0x08810000", title)
+        if self.title == "crash":
+            return self.say(f"name: SDLThread  >>> {runner.APP_ID}:title <<<", "DEBUG", "crash")
+        if self.title == "no window":
+            return self.say("BOOT_EVENT phase=stop reason=semantic-boundary boundary=window-unavailable", title)
+        if self.title == "black":
+            return None
+        drawn = {"black by the processor": "cpu nonzero_pixels=0 total_pixels=130560",
+                 "drawn by the processor": "cpu nonzero_pixels=9 total_pixels=130560"}
+        self.say("BOOT_EVENT phase=first_frame source=" + drawn.get(self.title, "gpu presented=1"), title)
+        if self.title == "endless":
+            return None
+        code = 3 if self.title == "code 3" else 0
+        self.say(f"[PLAYER] Game process exited with code {code} (ran for 434 ms)")
+        if self.title == "takes the launcher along":
+            self.launcher_runs = False
+        return None
+
+    def run(self, command: list[str], **kwargs: Any) -> subprocess.CompletedProcess[bytes]:
+        assert command[0] == "adb-test" and kwargs["timeout"] > 0, command  # no adb call without a bound
+        status, answer = self.answer(command[1:], kwargs)
+        return subprocess.CompletedProcess(command, status, answer.encode() if isinstance(answer, str) else answer, b"")
+
+    def unpacked(self, data: bytes) -> dict[str, bytes]:
+        files = {}
+        with tarfile.open(fileobj=io.BytesIO(data)) as tar:
+            for member in tar.getmembers():
+                stream = tar.extractfile(member)
+                assert stream is not None, member.name
+                if member.name != self.tar_loses:
+                    files[member.name] = stream.read()
+        return files
+
+    def answer(self, args: list[str], kwargs: dict[str, Any]) -> tuple[int, str | bytes]:
+        if args[0] == "logcat":
+            if "-c" in args:
+                buffer = args[args.index("-b") + 1]
+                self.log = [entry for entry in self.log if entry[0] != buffer]
+                return 0, ""
+            buffers = args[args.index("-b") + 1].split(",")
+            tags = [tag.split(":")[0] for tag in args[args.index("-s") + 1:]] if "-s" in args else None
+            return 0, "".join(f"12-24 03:20:00.000  4242  4260 I {tag}: {text}\n" for buffer, tag, text in self.log
+                              if buffer in buffers and (tags is None or tag in tags))
+        if args[0] == "install":
+            if self.adb_hangs:
+                raise subprocess.TimeoutExpired(args, kwargs["timeout"])
+            return 0, "Success\n"
+        if args[0] == "push":
+            self.pushed.append(args[2])
+            return 0, ""
+        if args[0] == "exec-in":
+            # adb ends once the input is sent; the device's command goes on and its status is lost.
+            self.late = (self.now + 3, self.unpacked(kwargs["input"]))
+            return 0, ""
+        if args[0] == "exec-out":
+            return 0, b"\x89PNG" if "-p" in args else self.picture(drawn=self.launcher != "flat")
+        assert args[0] == "shell" and len(args) == 2, args
+        words = args[1].split()
+        if words[:3] == ["run-as", runner.APP_ID, "tar"]:
+            if self.tar_fails:
+                return 1, "tar: write error: No space left on device"
+            self.private.update(self.unpacked(kwargs["input"]))
+            return 0, ""
+        if words[0] == "getprop":
+            return 0, {"sys.boot_completed": "1" if self.boots else "", "ro.product.cpu.abilist": self.abis}.get(
+                words[1], "17") + "\n"
+        if words[0] == "pm":
+            listed = ["package:android"] + ([f"package:{runner.APP_ID}"] if self.installed else [])
+            return 0, "\n".join(name for name in listed if words[-1] in name) + "\n"
+        if words[:3] == ["run-as", runner.APP_ID, "sha256sum"]:
+            if self.now >= self.late[0]:
+                self.private.update(self.late[1])
+            data = self.private.get(words[3].removeprefix("files/"))
+            return (1, "") if data is None else (0, f"{hashlib.sha256(data).hexdigest()}  {words[3]}\n")
+        if words[0] == "am":
+            return 0, self.start()
+        if words[0] == "pidof":
+            return (0, "4242\n") if self.launcher_runs else (1, "")
+        if words[0] == "input":
+            self.press(words[2].removeprefix("KEYCODE_"))
+            return 0, ""
+        if words[0] == "dumpsys":
+            window = "com.android.documentsui/.picker.PickActivity" if self.covered else runner.LAUNCHER
+            return 0, f"  mCurrentFocus=Window{{1a2b3c u0 {window}}}\n"
+        assert "mkdir" in words, words
+        return 0, ""
+
+
 class AndroidDeviceTestRunnerTests(unittest.TestCase):
     """tools/android_test_runner.py, the CTest emulator that runs the native tests on a device."""
 
@@ -2772,6 +3068,155 @@ class AndroidDeviceTestRunnerTests(unittest.TestCase):
         self.assertEqual(calls[1], ["adb-test", "shell", f"chmod 755 {DEVICE}/bin/test_x"])
         self.assertTrue(calls[2][2].endswith(f"{DEVICE}/bin/test_x --check"))
         self.assertIn(f"cd {DEVICE}/work &&", calls[2][2])
+
+    # -- app-smoke (#4972): the app itself on an emulator, here on a fake one -------------------
+
+    def _payload(self) -> Path:
+        """A payload as the export route's test writes one, from a small PC data folder and export."""
+        user, export = self.tmp / "user", self.tmp / "export"
+        (user / "experimental" / FakeEmulator.DISC).mkdir(parents=True)
+        (user / "experimental" / FakeEmulator.DISC / "profile.json").write_text("{}", encoding="utf-8")
+        (user / "library.json").write_text(json.dumps({"schema_version": 1, "games": [
+            {"disc_id": FakeEmulator.DISC, "iso_path": "/pc/game.iso", "is_experimental": True},
+            {"disc_id": "TEST00001", "iso_path": "/pc/other.iso"}]}), encoding="utf-8")
+        for folder, name in (("packages", "package.json"), ("title-input-identities", "title-input-identity.json")):
+            (export / folder / FakeEmulator.DISC).mkdir(parents=True)
+            (export / folder / FakeEmulator.DISC / name).write_text("{}", encoding="utf-8")
+        (self.tmp / "pc.iso").write_bytes(b"a disc image")
+        payload = self.tmp / "payload"
+        runner.write_smoke_payload(payload, user, export, self.tmp / "pc.iso", FakeEmulator.DISC)
+        return payload
+
+    def _smoke(self, device: FakeEmulator, payload: Path) -> tuple[int, str, str]:
+        """app-smoke's exit status and output against the fake emulator, on its clock."""
+        apk = self.tmp / "app-debug.apk"
+        apk.write_bytes(b"an apk")
+        out, err = io.StringIO(), io.StringIO()
+        with mock.patch.dict(os.environ, {"NK_ADB": "adb-test"}), \
+                mock.patch.object(runner.subprocess, "run", device.run), \
+                mock.patch.object(runner, "time", types.SimpleNamespace(
+                    monotonic=lambda: device.now, sleep=device.pause)), \
+                contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+            status = runner.main(["app-smoke", "--apk", str(apk), "--payload", str(payload),
+                                  "--artifacts", str(self.tmp / "artifacts")])
+        return status, out.getvalue(), err.getvalue()
+
+    def test_the_payload_puts_one_game_and_its_export_where_the_app_reads_them(self) -> None:
+        payload = self._payload()
+        self.assertEqual(sorted(path.relative_to(payload).as_posix() for path in payload.rglob("*") if path.is_file()),
+                         ["Nakagawa/config/settings.json", "Nakagawa/experimental/ULUS99998/profile.json",
+                          "Nakagawa/game.iso", "Nakagawa/library.json",
+                          "package-import/packages/ULUS99998/package.json",
+                          "package-import/title-input-identities/ULUS99998/title-input-identity.json", "smoke.json"])
+        library = json.loads((payload / "Nakagawa" / "library.json").read_text(encoding="utf-8"))
+        self.assertEqual(library["games"], [{"disc_id": "ULUS99998", "is_experimental": True, "iso_path":
+                                             f"/data/user/0/{runner.APP_ID}/files/Nakagawa/game.iso"}])
+        # A question of the first start would take the smoke's Enter, and some begin on Yes. The launcher
+        # keeps each answer as <name>_asked, so a new question fails here until the payload answers it.
+        settings = json.loads((payload / "Nakagawa" / "config" / "settings.json").read_text(encoding="utf-8"))
+        kept = (ROOT / "src" / "player" / "player_state.c").read_text(encoding="utf-8")
+        questions = set(re.findall(r'\\"(\w+_asked)\\": %s', kept))
+        self.assertLessEqual({"nickname_asked", "update_question_asked"}, questions)
+        self.assertEqual({name: settings.get(name) for name in questions}, dict.fromkeys(questions, True))
+        self.assertNotIn("check_updates_at_start", settings)
+
+    def test_app_smoke_imports_plays_and_sees_the_first_frame(self) -> None:
+        """The whole route, with a launcher that is slow to take the first presses, a file picker that
+        came up over it, and the build's question, which starts on Cancel."""
+        for name, options in (("as expected", {}), ("slow launcher", {"deaf_presses": 2}),
+                              ("another window over the launcher", {"covered": True}),
+                              ("a picture without a graphics card", {"title": "drawn by the processor"})):
+            with self.subTest(name):
+                shutil.rmtree(self.tmp / "payload", True)
+                for folder in ("user", "export"):
+                    shutil.rmtree(self.tmp / folder, True)
+                device = FakeEmulator(**options)
+                payload = self._payload()
+                status, out, err = self._smoke(device, payload)
+                self.assertEqual((status, err), (0, ""), out)
+                self.assertIn("the game drew its first frame", out)
+                self.assertIn("PASS: the game ended by itself with code 0", out)
+                # The game reached the private folder as the app's user, the export the inbox.
+                self.assertEqual(device.private["Nakagawa/game.iso"], b"a disc image")
+                self.assertEqual(device.pushed, [
+                    f"/sdcard/Android/data/{runner.APP_ID}/files/package-import/packages/",
+                    f"/sdcard/Android/data/{runner.APP_ID}/files/package-import/title-input-identities/"])
+                self.assertEqual(device.keys[-2:], ["TAB", "ENTER"])
+                self.assertEqual("BACK" in device.keys, "covered" in options)
+                self.assertEqual({path.name for path in (self.tmp / "artifacts").iterdir()},
+                                 {"launcher.png", "last-screen.png", "logcat.txt"})
+
+    def test_app_smoke_fails_by_name_and_shows_the_last_log_lines(self) -> None:
+        """Each way the app can fail ends the smoke with exit status 2, the reason last, and the log's
+        last lines before it; a wait ends at its bound."""
+        cases: tuple[tuple[dict[str, Any], str], ...] = (
+            ({"boots": False}, "no started Android within 600 s"),
+            ({"abis": "x86_64"}, "this device runs x86_64, not the APK's arm64-v8a"),
+            ({"installed": True}, "is already installed"),
+            ({"tar_loses": "Nakagawa/game.iso"}, "Nakagawa/game.iso did not reach the app's folder whole"),
+            ({"tar_fails": True}, "failed (1): tar: write error: No space left on device"),
+            ({"launcher": "silent"}, "no line of the player in the log within 180 s"),
+            ({"launcher": "crash"}, "the app crashed:"),
+            ({"launcher": "hang"}, "the app stopped answering:"),
+            ({"launcher": "deaf"}, "it never asked to add the build"),
+            ({"launcher": "flat"}, "no drawn launcher (the screen has one colour) within 15 s"),
+            ({"launcher": "refuses"}, "the build was not added"),
+            ({"title": "crash"}, "the app crashed:"),
+            ({"title": "not loaded"}, "the app stopped by name: "),
+            ({"title": "no window"}, "boundary=window-unavailable"),
+            ({"title": "black"}, "no first frame of the game within 180 s"),
+            ({"title": "black by the processor"}, "no first frame of the game within 180 s"),
+            ({"title": "endless"}, "no end of the game in the launcher's log within 120 s"),
+            ({"title": "code 3"}, "the game ended with code 3"),
+            ({"title": "takes the launcher along"}, "the launcher process 4242 ended"),
+            ({"adb_hangs": True}, "gave no answer in 600 s"),
+        )
+        payload = self._payload()
+        for options, reason in cases:
+            with self.subTest(**options):
+                status, out, err = self._smoke(FakeEmulator(**options), payload)
+                self.assertEqual(status, 2, out + err)
+                self.assertNotIn("PASS", out)
+                self.assertIn(reason, err)
+                self.assertIn("the last log lines about the app:", err)
+                self.assertGreater(err.rindex(reason), err.index("the last log lines about the app:"))
+                if "title" in options:
+                    self.assertIn("TITLE_START library=", err)
+
+    def test_a_flat_or_malformed_screen_is_no_picture(self) -> None:
+        self.assertTrue(runner.flat_picture(FakeEmulator.picture(drawn=False)))
+        self.assertFalse(runner.flat_picture(FakeEmulator.picture(drawn=True)))
+        for raw in (b"", b"\x00" * 16, FakeEmulator.picture(drawn=True)[:-1]):
+            with self.subTest(size=len(raw)), self.assertRaises(runner.RunnerError):
+                runner.flat_picture(raw)
+
+    def test_the_lines_app_smoke_waits_for_are_the_apps_own(self) -> None:
+        """A line the smoke reads that the app no longer writes would only show as a bound reached on a
+        nightly run, so each is held to its source here, with the names of the folders it writes."""
+        java = ANDROID / "app" / "src" / "main" / "java" / "io" / "github" / "jstar269" / "nakagawa"
+        sources = {
+            java / "LauncherActivity.java": (f'"{runner.TITLE_START_LINE}"', f'getExternalFilesDir("{runner.INBOX_FOLDER}")'),
+            java / "NakagawaHost.java": (f'TAG = "{runner.LOG_TAGS[0]}"', '"BUNDLED_FILES_UNPACK_FAILED ',
+                                         f'"{runner.PLAYER_FOLDER}"'),
+            java / "TitleActivity.java": ('"TITLE_LIBRARY_LOAD_FAILED ', '"TITLE_ACTIVITY refused ', '"TITLE_MAIN_NOT_RUN '),
+            ANDROID / "app" / "src" / "main" / "cpp" / "nk_android_title.c": (f'"{runner.LOG_TAGS[1]}"',),
+            ROOT / "src" / "core" / "nk_platform_posix.c": (f'"{runner.PLAYER_LINE}Log file: ',),
+            ROOT / "src" / "player" / "player_state.c": (f'"{runner.QUESTION_LINE}%s', f'"{runner.EXIT_LINE}%d'),
+            ROOT / "src" / "player" / "player_state.h": ("#define NK_PLAYER_SETTINGS_SCHEMA_VERSION 2\n",),
+            ROOT / "src" / "rt" / "gui.c": ('"BOOT_EVENT phase=stop ',),
+        }
+        for path, texts in sources.items():
+            text = path.read_text(encoding="utf-8")
+            for wanted in texts:
+                with self.subTest(source=path.name, text=wanted):
+                    self.assertIn(wanted, text)
+        self.assertIn(f'applicationId = "{runner.APP_ID}"', (ROOT / APK_GRADLE).read_text(encoding="utf-8"))
+        # The first-frame record is the one the app itself takes for a frame (TitleLibrary.Startup), but for
+        # a black picture drawn by the processor, which the app takes and the smoke doesn't.
+        library = (java / "TitleLibrary.java").read_text(encoding="utf-8")
+        self.assertIn("phase=first_frame source=(gpu presented=1|cpu nonzero_pixels=[0-9]+ total_pixels=[0-9]+)", library)
+        self.assertEqual(runner.FIRST_FRAME.pattern.replace("(?:", "(").replace("=[1-9][0-9]*", "=[0-9]+"),
+                         "BOOT_EVENT phase=first_frame source=(gpu presented=1|cpu nonzero_pixels=[0-9]+ total_pixels=[0-9]+)")
 
     def test_cmake_wires_the_runner_as_the_cross_compiling_emulator(self) -> None:
         cmake = (ROOT / "CMakeLists.txt").read_text(encoding="utf-8")
@@ -3706,6 +4151,8 @@ class AndroidPackageExportTests(unittest.TestCase):
 # #4977), which turns a missing input of this route or of the APK licence check into a failure.
 ANDROID_EXPORT_APK = "NK_ANDROID_EXPORT_APK"
 ANDROID_EXPORT_REQUIRED = "NK_ANDROID_EXPORT_REQUIRED"
+# Where the export route leaves its game and first export for tools/android_test_runner.py app-smoke.
+ANDROID_SMOKE_DIR = "NK_ANDROID_SMOKE_DIR"
 
 
 def _export_not_run(case: unittest.TestCase, reason: str) -> NoReturn:
@@ -3765,6 +4212,9 @@ class AndroidPackageExportRouteTests(unittest.TestCase):
         self.assertTrue((export / f"{route.DISC_ID}{nk_cli.ANDROID_FILE_SUFFIX}").is_file(),
                         (built.stdout + built.stderr)[-4000:])
         self.assertEqual([path.name for path in package.rglob("*.dll")], [])
+        # The emulator smoke plays this export (#4972): the nightly job passes it on.
+        if smoke := os.environ.get(ANDROID_SMOKE_DIR):
+            runner.write_smoke_payload(Path(smoke), fixture.user_root, export, fixture.iso_path, route.DISC_ID)
         document = json.loads((package / "package.json").read_text(encoding="utf-8"))
         library = package / document["executable"]["path"]
         with zipfile.ZipFile(apk) as archive:
@@ -3810,7 +4260,8 @@ ANDROID_DEPS_DIR = "NK_ANDROID_DEPS_DIR"
 
 
 class AndroidApkLicenceTextTests(unittest.TestCase):
-    """A built APK carries every licence text, byte for byte (#4541). It runs only when
+    """A built APK carries every licence text, byte for byte (#4541), and the OFL text of every font it
+    carries (#4645). It runs only when
     NK_ANDROID_EXPORT_APK names an APK built from this checkout (`gradle -p android assembleDebug
     -Pnk.abis=arm64-v8a`) and skips otherwise; hosted CI's android_build job runs it on the APK it
     builds (#4644). It needs only the APK, so a host without the NDK still runs it. The SDL3_ttf
@@ -3827,6 +4278,7 @@ class AndroidApkLicenceTextTests(unittest.TestCase):
                       "texts would be checked present and not empty only")
         expected = apk_expected_licence_texts(Path(deps) if deps else None)
         self.assertEqual(apk_licence_problems(Path(apk), expected), [])
+        self.assertEqual(apk_font_licence_problems(Path(apk), apk_project_fonts()), [])
 
 
 # Compile the real activity callbacks with a controllable UI queue and a real run file.
