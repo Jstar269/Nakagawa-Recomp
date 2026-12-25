@@ -221,7 +221,8 @@ no built-in value.
   `sign_param_sfo` are not ported); a file that is not a header and whole blocks, one over 64 MiB, and modes 3 and 5
   without a game key are refused; the key stream and the hash run in parts of 2 KiB; hashes are compared in full; a
   missing key fails by name; and what is derived from keys is wiped.
-- Evidence: Yakumo-derived, not PSP-measured. `tests/native/savecrypt_selftest.c` uses keys made up in the test.
+- Evidence: Yakumo-derived, not PSP-measured. `tests/native/savecrypt_selftest.c` uses keys made up in the test;
+  its encrypting side, which exists only there, follows the upstream's `encrypt_data` and `sign_param_sfo`.
 
 ## Restoration source
 

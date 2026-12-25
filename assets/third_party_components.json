@@ -859,7 +859,8 @@
         ],
         "source_paths": [
           "src/core/nk_psp_savecrypt.c",
-          "src/core/nk_psp_savecrypt.h"
+          "src/core/nk_psp_savecrypt.h",
+          "tests/native/savecrypt_selftest.c"
         ],
         "note": "The mode logic in src/core/nk_psp_savecrypt.c and .h is translated from Yakumo profiles/mhp3rd/host/save_data/savedata_crypto.cpp and savedata_crypto.hpp, without its key values (src/core/PROVENANCE.md). Only a selftest compiles the files today; the runtime and the player will when a save is read with them (#2577).",
         "license_texts": [

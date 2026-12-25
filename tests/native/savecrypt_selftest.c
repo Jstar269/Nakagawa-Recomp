@@ -1,13 +1,16 @@
-/* SPDX-License-Identifier: GPL-3.0-or-later
- * Copyright (C) 2026 the Nakagawa Recomp authors
- *
+/* SPDX-License-Identifier: GPL-3.0-or-later */
+/* SPDX-License-Identifier: MIT */
+/* Copyright (C) 2026 the Nakagawa Recomp authors */
+/*
  * savecrypt_selftest.c - what reading a save that a PSP encrypted stands on (#2577, stage 2).
  *
  * First the ground: AES, CBC and CMAC against their published vectors, and the KIRK passes 4 and 7.
  * Then the three save modes, on keys made up here: no PSP key is in this file, and no save from a
- * PSP. The side that encrypts and signs exists only in this test, and is made from single AES blocks
- * and AES_CMAC instead of the unit's own passes, so that the two check each other. Whether both agree with
- * a PSP is a measurement still to come (stage 3).
+ * PSP. The side that encrypts and signs exists only in this test. It follows encrypt_data and
+ * sign_param_sfo of the source that nk_psp_savecrypt.h names (Yakumo, MIT, Copyright (c) 2026 PSPRecomp
+ * contributors, Copyright (c) 2026 Yakumo contributors; the licence text is in nk_psp_savecrypt.c), but
+ * is made from single AES blocks and AES_CMAC instead of the unit's own passes, so that the two check
+ * each other's steps. Whether that source agrees with a PSP is a measurement still to come (stage 3).
  */
 #include <stdint.h>
 #include <stdio.h>
