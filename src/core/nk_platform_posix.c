@@ -1388,6 +1388,24 @@ void nk_platform_file_change_identity(const char *path, uint64_t *changed, uint6
     if (file_id) *file_id = (uint64_t)data.st_ino;
 }
 
+bool nk_platform_file_clock_past(uint64_t changed) {
+    for (int pauses = 0; pauses <= 100; pauses++) {
+        struct timespec stamp;
+        const struct timespec pause = {0, 1000000L};
+        /* Linux stamps a change with its coarse clock, which moves once a tick. */
+#if defined(CLOCK_REALTIME_COARSE)
+        if (clock_gettime(CLOCK_REALTIME_COARSE, &stamp) != 0) return false;
+#else
+        if (clock_gettime(CLOCK_REALTIME, &stamp) != 0) return false;
+#endif
+        const uint64_t now = (uint64_t)stamp.tv_sec * 1000000000ull + (uint64_t)stamp.tv_nsec;
+        if (now > changed) return true;
+        if (changed - now > 100000000u) return false;
+        nanosleep(&pause, NULL);
+    }
+    return false;
+}
+
 bool nk_platform_get_legacy_app_data_dir(char *out_path, size_t max_len) {
     (void)out_path;
     (void)max_len;

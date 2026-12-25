@@ -1142,6 +1142,9 @@ bool nk_disc_source_stamp(const char *path, NkDiscSourceStamp *out) {
     if (out->size < 0 || !file_modified_time(path, &out->modified)) return false;
     /* A field the file system does not report stays 0 (see nk_platform.h). */
     nk_platform_file_change_identity(path, &out->changed, &out->volume, &out->file_id);
+    /* A file changed a moment ago: past its clock tick, so that no change made while it is
+       read can leave this stamp (#5967). */
+    (void)nk_platform_file_clock_past(out->changed);
     return true;
 }
 

@@ -2661,6 +2661,19 @@ void nk_platform_file_change_identity(const char *path, uint64_t *changed, uint6
     CloseHandle(handle);
 }
 
+bool nk_platform_file_clock_past(uint64_t changed) {
+    for (int pauses = 0; pauses <= 100; pauses++) {
+        FILETIME stamp;
+        /* The clock NTFS stamps a change with, in the same 100 ns units. */
+        GetSystemTimeAsFileTime(&stamp);
+        const uint64_t now = ((uint64_t)stamp.dwHighDateTime << 32) | stamp.dwLowDateTime;
+        if (now > changed) return true;
+        if (changed - now > 1000000u) return false;
+        Sleep(1);
+    }
+    return false;
+}
+
 void nk_platform_terminate_process(NkProcessHandle *process) {
     if (!process) return;
     if (process->job_handle) {
