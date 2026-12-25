@@ -7076,6 +7076,16 @@ static void selftest_menu_over_a_running_game(void) {
     assert(!gui_running_menu_is_open() && !s_rt.claimed && !s_rt.pages_open);
     assert(s_rt.repeats == repeats + 1u && s_rt.records == records && s_running.list == NULL);
 
+    /* Closed by the pad's Guide button, which lays nothing out: the still picture is shown again too. */
+    assert(gui_running_menu_open(SR_PAUSE_SRC_USER));
+    running_test_run(160u, 0u);
+    assert(gui_running_menu_is_open() && !s_running.owed);
+    repeats = s_rt.repeats;
+    records = s_rt.records;
+    s_pause_resume = 1;
+    running_test_run(16u, 0u);
+    assert(!gui_running_menu_is_open() && s_rt.repeats == repeats + 1u && s_rt.records == records);
+
     /* A menu that cannot be drawn closes instead of keeping the input unseen. */
     s_rt.record_fails = 1;
     assert(gui_running_menu_open(SR_PAUSE_SRC_USER));
