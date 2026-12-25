@@ -106,6 +106,8 @@ Roadmap items decided with the table:
 
 * **C toolchain on Linux:** use the distribution's gcc, make and SDL3/Vulkan development packages,
   with guided install commands in the player. The project ships and downloads nothing for them.
+  Where the system's own files are read-only (SteamOS, Fedora Silverblue), the player names an Ubuntu 24.04 container
+  that the user makes with distrobox ([steps](SETUP.md#build-games-on-a-read-only-system), Experimental, #4057).
 * **Python on Linux:** the builder and `pyproject.toml` accept CPython 3.14 and 3.15
   (`src/player/package_builder.c`, `requires-python`). 3.15 stays the default. Widen further only to
   what the tool suite actually passes on, and only after the full suite runs green on that version.
