@@ -1782,6 +1782,7 @@
     "tools/build_profile.py",
     "tools/build_public_export.py",
     "tools/capture_native_screenshots.py",
+    "tools/check_online_services.py",
     "tools/ci_paths.py",
     "tools/ci_required.py",
     "tools/ci_test_shards.py",
