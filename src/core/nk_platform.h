@@ -58,9 +58,15 @@ int nk_rename_utf8(const char *from, const char *to);
  * Returns 0 when moved, 1 when `to` already exists (`from` is left where it is), -1 on any other
  * failure. Win32: MoveFileExW without MOVEFILE_REPLACE_EXISTING. POSIX: link() and then unlink()
  * of `from`; on a Linux file system without hard links, renameat2 with RENAME_NOREPLACE; with
- * neither the move is refused (-1), never done by a rename that could replace. Directories
- * work on Win32 and where Linux's RENAME_NOREPLACE is available. */
+ * neither a file's move is refused (-1), never done by a rename that could replace. A directory
+ * is then moved by rename(), which can only take the place of an empty directory. */
 int nk_rename_noreplace_utf8(const char *from, const char *to);
+
+/* The same move for a finished folder. On Windows a folder cannot be moved while any program has
+ * a file in it open, as a virus scanner has for a moment after it was written, so the move is
+ * tried again for up to three seconds (#5571). Not for the UI thread. Elsewhere an open file
+ * blocks no move, and it is tried once. */
+int nk_rename_wait_utf8(const char *from, const char *to);
 
 /* Filesystem and path utilities (all paths in UTF-8) */
 char nk_platform_path_separator(void);
@@ -153,7 +159,8 @@ typedef bool (*NkDirSizedFn)(const NkDirSizedEntry *entry, void *ctx);
 bool nk_platform_list_dir_sized(const char *dir, NkDirSizedFn fn, NkDirFileFn skipped_name,
                                 void *ctx);
 /* Flush f's buffered bytes and have the operating system put them on the disk
- * (fflush, then FlushFileBuffers or fsync). False when either fails. */
+ * (fflush, then FlushFileBuffers or fsync). False when either fails, or when an earlier write
+ * or flush of f did. */
 bool nk_platform_sync_file(FILE *f);
 /* Fill out with n bytes from the operating system's random source (rand_s, which uses
  * RtlGenRandom, on Win32; /dev/urandom on POSIX). False when the source cannot be read. */
@@ -730,6 +737,10 @@ typedef struct {
 
 /* Last-write time of an open regular file, in Unix seconds and nanoseconds. */
 bool nk_platform_file_write_time(FILE *file, NkFileWriteTime *out);
+/* Gives an open file that last-write time. Call it after the last write to `file`, which would
+ * move the time again. False when the host or the file system does not take it. It flushes the
+ * file first; nk_platform_sync_file afterwards still reports a flush that failed here. */
+bool nk_platform_set_file_write_time(FILE *file, NkFileWriteTime when);
 
 /* Open the file at `path` for reading in binary mode and, while the stream stays
  * open, keep other programs from changing it where the platform can. Windows:
@@ -987,6 +998,12 @@ typedef enum {
 
 NkHostKind nk_platform_host_kind(void);
 
+/* Whether nobody can write to this folder because its file system is read-only, rather than
+   for want of permission: true for /usr on a Linux system that is updated as one image, where
+   the usual package install does not work. False when the folder is missing or the host
+   does not say (Windows). */
+bool nk_platform_folder_is_read_only(const char *path);
+
 /* What kind of device this is, beside which system it runs (#5109): a Steam Deck is a Linux PC
    and a TV box runs Android, but neither is used like a desk computer. Decided once, from what
    the system reports locally (nothing is sent anywhere), by nk_device_form_from's rule below,
@@ -1186,9 +1203,10 @@ bool nk_platform_harden_library_search(void);
 /* Give a GUI program usable stdout and stderr. Win32 (a -mwindows program has no console):
    standard handles it was started with are kept; otherwise the streams go to the parent
    terminal's console when there is one, else to `fallback_log_name` in the NK_PATH_LOGS
-   folder, rewritten each run. Both streams are then unbuffered, since the Windows CRT has no
-   line buffering (#1303). POSIX streams already reach the terminal or the launcher's log:
-   nothing changes, except on Android, where they reach only the system log
+   folder, rewritten each run, or added to while another process still writes to it (#5590).
+   Both streams are then unbuffered, since the Windows CRT has no line buffering (#1303).
+   POSIX streams already reach the terminal or the launcher's log: nothing changes, except on
+   Android, where they reach only the system log
    (nk_platform_host_startup): a process there that the launcher gave no run log (the launcher
    itself) also copies them to `fallback_log_name` in the NK_PATH_LOGS folder, keeping the
    earlier runs' files beside it (nk_platform_rotate_log_files) and setting the file aside

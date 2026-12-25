@@ -1654,6 +1654,14 @@ _register_campaign_probe(
         "hprm-remote-second", "hprm-headphone-second", "hprm-microphone-second",
     )},
 )
+# hle-hprm-keys (213, probe_hle_measure.c): #5678's calls that SDL and other PSPDEV libraries make.
+_register_campaign_probe(
+    "hle-hprm-keys", "PSP-HLE-HPRM-002",
+    {"hk-exist": 3, "hk-key-0": 3, "hk-peek-latch-0": 6, "hk-read-latch-0": 6, "hk-read-latch-1": 6,
+     "hk-key-1": 3, "hk-peek-latch-1": 6, "hk-read-latch-2": 6, "hk-peek-latch-2": 6,
+     "hk-power-tick": 4, "hk-random-seed-0": 8, "hk-random-seed-5489": 8, "hk-random-seed-max": 8,
+     **{f"hk-matrix-{kind}": 5 for kind in range(13)}},
+)
 _register_campaign_probe(
     "hle-ctrl-latch", "PSP-HLE-CTRL-LATCH-001",
     {"latch-read-initial": 4, "latch-peek-initial": 4, "latch-poll-window": 6,

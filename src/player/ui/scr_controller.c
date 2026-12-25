@@ -211,6 +211,11 @@ static void controller_row(NkUi *ui, const PlayerUiControllerModel *model, size_
                          (capturing ? NK_UI_BUTTON_PRIMARY : 0u))) {
         *result = controller_op(PLAYER_UI_CONTROLLER_REBIND, control);
     }
+    access_row(ui, PLAYER_UI_ID_CONTROLLER_BUTTON(control), name,
+               capturing ? (model->keyboard ? NK_UI_STR(CONTROLLER_PRESS_A_KEY)
+                                            : NK_UI_STR(CONTROLLER_PRESS_A_BUTTON))
+                         : safe_text(model->bindings[control], NK_UI_STR(CONTROLLER_NONE)),
+               NULL);
     nk_ui_end_container(ui);
 }
 
@@ -243,6 +248,8 @@ static void controller_stepper(NkUi *ui, uint32_t k, const char *value, float wi
     if (nk_ui_button(ui, down, NK_UI_STR(CONTROLLER_DECREASE),
         NK_UI_BUTTON_SMALL)) *result = controller_op(down_op, 0u);
     if (nk_ui_button(ui, up, NK_UI_STR(CONTROLLER_INCREASE), NK_UI_BUTTON_SMALL)) *result = controller_op(up_op, 0u);
+    access_row(ui, down, value, NULL, NK_UI_STR(SHARED_ACCESS_DECREASE));
+    access_row(ui, up, value, NULL, NK_UI_STR(SHARED_ACCESS_INCREASE));
     nk_ui_end_container(ui);
 }
 
@@ -284,6 +291,9 @@ static void controller_stick_choice(NkUi *ui, const PlayerUiControllerModel *mod
                              NK_UI_BUTTON_SMALL | NK_UI_BUTTON_GROW)) {
                 *result = controller_op(PLAYER_UI_CONTROLLER_STICK, 0u);
             }
+            access_row(ui, PLAYER_UI_ID_CONTROLLER_STICK, NK_UI_STR(CONTROLLER_PSP_STICK),
+                       model->stick_right ? NK_UI_STR(CONTROLLER_RIGHT_STICK)
+                                          : NK_UI_STR(CONTROLLER_LEFT_STICK), NULL);
             nk_ui_end_container(ui);
         }
     }
@@ -708,6 +718,7 @@ static void controller_aim_switch(NkUi *ui, uint32_t k, const char *name, bool o
     if (nk_ui_toggle(ui, id, NULL, on, NK_UI_BUTTON_GROW | NK_UI_BUTTON_ROW)) {
         *result = controller_op(op, 0u);
     }
+    nk_ui_access_set(ui, id, name);
     controller_aim_row_end(ui, k, name, width - cell_width - NK_UI_SPACE_3);
 }
 
@@ -720,6 +731,8 @@ static void controller_aim_stepper(NkUi *ui, uint32_t k, const char *value, NkUi
     if (!controller_aim_row_begin(ui, k, cell_width)) return;
     if (nk_ui_button(ui, down, NK_UI_STR(CONTROLLER_DECREASE), flags)) *result = controller_op(down_op, 0u);
     if (nk_ui_button(ui, up, NK_UI_STR(CONTROLLER_INCREASE), flags)) *result = controller_op(up_op, 0u);
+    access_row(ui, down, value, NULL, NK_UI_STR(SHARED_ACCESS_DECREASE));
+    access_row(ui, up, value, NULL, NK_UI_STR(SHARED_ACCESS_INCREASE));
     controller_aim_row_end(ui, k, value, width - cell_width - NK_UI_SPACE_3);
 }
 
@@ -858,6 +871,19 @@ PlayerUiAction player_ui_screen_controller(NkUi *ui, const PlayerUiControllerMod
         {NK_UI_PROMPT_ACT_MOVE, NK_UI_STR(CONTROLLER_MOVE)}, {NK_UI_PROMPT_ACT_CONFIRM, NK_UI_STR(CONTROLLER_CHANGE)},
         {NK_UI_PROMPT_ACT_BACK, NK_UI_STR(CONTROLLER_BACK_TO_SETTINGS)}
     };
+    /* A pad's buttons are tried on this page, so its Back is held. */
+    static const NkUiPromptItem prompts_pad[] = {
+        {NK_UI_PROMPT_ACT_MOVE, NK_UI_STR(CONTROLLER_MOVE)}, {NK_UI_PROMPT_ACT_CONFIRM, NK_UI_STR(CONTROLLER_CHANGE)},
+        {NK_UI_PROMPT_ACT_BACK, NK_UI_STR(CONTROLLER_HOLD_TO_GO_BACK)}
+    };
+    /* While a control waits: a pad's button is taken as its new one, B among them; the
+       keyboard's Esc, or a pad's press where a key is waited for, ends the wait. */
+    static const NkUiPromptItem prompts_waiting_pad[] = {
+        {NK_UI_PROMPT_ACT_CONFIRM, NK_UI_STR(CONTROLLER_CHANGE)}, {NK_UI_PROMPT_ACT_BACK, NK_UI_STR(CONTROLLER_CHANGE)}
+    };
+    static const NkUiPromptItem prompts_waiting[] = {
+        {NK_UI_PROMPT_ACT_BACK, NK_UI_STR(CONTROLLER_CANCEL)}
+    };
     static const NkUiPromptItem prompts_calibrating[] = {
         {NK_UI_PROMPT_ACT_CONFIRM, NK_UI_STR(CONTROLLER_SELECT)}, {NK_UI_PROMPT_ACT_BACK, NK_UI_STR(CONTROLLER_CANCEL)}
     };
@@ -868,6 +894,9 @@ PlayerUiAction player_ui_screen_controller(NkUi *ui, const PlayerUiControllerMod
     PlayerUiAction result = action(PLAYER_UI_ACTION_NONE, 0u, PLAYER_UI_PRIMARY_NONE);
     bool aiming;
     bool calibrating;
+    bool pad;
+    const NkUiPromptItem *shown = prompts;
+    size_t shown_count = 3u;
     bool tall = false;
     ControllerColumns columns;
     NkUiLayout layout;
@@ -910,9 +939,19 @@ PlayerUiAction player_ui_screen_controller(NkUi *ui, const PlayerUiControllerMod
         else controller_mapping(ui, model, &columns, tall, &result);
         nk_ui_end_container(ui);
     }
-    nk_ui_prompt_bar(ui, PAD_ID_PROMPTS, "",
-                     aiming ? prompts_aim : calibrating ? prompts_calibrating : prompts,
-                     calibrating ? 2u : 3u);
+    pad = nk_ui_prompt_style(ui) != NK_UI_PROMPT_KEYCAPS && !nk_ui_touch_input(ui);
+    if (aiming) {
+        shown = prompts_aim;
+    } else if (calibrating) {
+        shown = prompts_calibrating;
+        shown_count = 2u;
+    } else if (model->capturing >= 0) {
+        shown = pad && !model->keyboard ? prompts_waiting_pad : prompts_waiting;
+        shown_count = pad && !model->keyboard ? 2u : 1u;
+    } else if (pad) {
+        shown = prompts_pad;
+    }
+    nk_ui_prompt_bar(ui, PAD_ID_PROMPTS, "", shown, shown_count);
     nk_ui_end_container(ui);
     return result;
 }

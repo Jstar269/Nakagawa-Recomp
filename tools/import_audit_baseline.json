@@ -426,6 +426,12 @@
     "name": "sceKernelMemcpy",
     "status": "partial"
   },
+  "0x1910b327": {
+    "classification": "dedicated",
+    "handler": "h_HprmPeekCurrentKey",
+    "name": "sceHprmPeekCurrentKey",
+    "status": "partial"
+  },
   "0x191cdeff": {
     "classification": "controlled_unsupported",
     "handler": "h_ControlledUnsupported",
@@ -2460,6 +2466,12 @@
     "classification": "dedicated",
     "handler": "h_NetAdhocPtpRecv",
     "name": "sceNetAdhocPtpRecv",
+    "status": "partial"
+  },
+  "0x8c1009b2": {
+    "classification": "dedicated",
+    "handler": "h_AudioOutput",
+    "name": "sceAudioOutput",
     "status": "partial"
   },
   "0x8c1e027d": {
