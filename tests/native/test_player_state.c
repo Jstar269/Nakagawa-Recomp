@@ -9487,7 +9487,8 @@ static const char *const k_translator_files[] = {
     "tools/gen_nidnames.py", "tools/host_stubs.py", "tools/imports.py",
     "tools/lowering_plan.py", "tools/miss_seeds.py", "tools/nid_name_proof.py",
     "tools/prx_reloc_model.py", "tools/prxload.py", "tools/psp_import_table.py",
-    "tools/title_manifest.py", "tools/codegen.py", "tools/title_codegen_plan.py",
+    "tools/timing_package.py", "tools/title_manifest.py", "tools/codegen.py",
+    "tools/title_codegen_plan.py",
 };
 #define TRANSLATOR_FILE_COUNT (sizeof(k_translator_files) / sizeof(k_translator_files[0]))
 

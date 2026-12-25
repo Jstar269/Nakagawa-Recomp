@@ -121,7 +121,8 @@ ANALYZER_SOURCES = (
     "analyze.py", "analyze_cfg.py", "build_profile.py", "code_capture.py", "codegen_hst_stubs.py",
     "compat_overrides.py", "elf_bounds.py", "enhancement_package.py", "entry_frame_balance.py",
     "gen_nidnames.py", "host_stubs.py", "imports.py", "lowering_plan.py", "miss_seeds.py",
-    "nid_name_proof.py", "prx_reloc_model.py", "prxload.py", "psp_import_table.py", "title_manifest.py",
+    "nid_name_proof.py", "prx_reloc_model.py", "prxload.py", "psp_import_table.py", "timing_package.py",
+    "title_manifest.py",
 )
 
 
@@ -1454,7 +1455,7 @@ def nan_trap_enabled(environment: Mapping[str, str] | None = None) -> bool:
 
 AOT_ENHANCEMENT_PACKAGE_EPOCH = "aot-enhancement-package-v1"
 #: The planner epoch of a version 2 package (timing_package.TIMING_PACKAGE_EPOCH; a test compares the
-#: copies). The planner's own bytes are in no key, so a changed plan has to change this.
+#: copies). The planner's bytes are in ANALYZER_SOURCES too; a changed plan still changes this.
 AOT_TIMING_PACKAGE_EPOCH = "aot-enhancement-package-v2"
 AOT_LLVM_BACKEND_EPOCH = "aot-llvm-backend-v1"
 

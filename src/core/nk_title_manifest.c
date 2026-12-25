@@ -7958,7 +7958,8 @@ static const char * const PACKAGE_ANALYZER_SOURCES[] = {
     "codegen_hst_stubs.py", "compat_overrides.py", "elf_bounds.py",
     "enhancement_package.py", "entry_frame_balance.py", "gen_nidnames.py", "host_stubs.py",
     "imports.py", "lowering_plan.py", "miss_seeds.py", "nid_name_proof.py",
-    "prx_reloc_model.py", "prxload.py", "psp_import_table.py", "title_manifest.py",
+    "prx_reloc_model.py", "prxload.py", "psp_import_table.py", "timing_package.py",
+    "title_manifest.py",
 };
 
 /* The digest package_cache.analyzer_sources_sha256 gives: SHA-256 over each source's name, NUL,

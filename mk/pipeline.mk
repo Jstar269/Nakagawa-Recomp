@@ -40,7 +40,8 @@ CODEGEN_SOURCES := $(addprefix tools/,codegen.py \
 	analyze.py analyze_cfg.py build_profile.py code_capture.py codegen_hst_stubs.py \
 	compat_overrides.py elf_bounds.py enhancement_package.py entry_frame_balance.py \
 	gen_nidnames.py host_stubs.py imports.py lowering_plan.py miss_seeds.py \
-	nid_name_proof.py prx_reloc_model.py prxload.py psp_import_table.py)
+	nid_name_proof.py prx_reloc_model.py prxload.py psp_import_table.py \
+	timing_package.py)
 
 ifeq ($(NK_AOT_PREGENERATED),1)
 $(BUILD_DIR)/$(GAME_NAME)_recomp.c $(BUILD_DIR)/$(GAME_NAME)_recomp_funcs.h:
