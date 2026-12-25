@@ -15431,28 +15431,50 @@ static bool player_removal_record_line(const char *root, const char *head, char 
            player_stick_join(games, leaf, save->aside, sizeof(save->aside));
 }
 
+/* Whether a save of the record is at path. A unit lies on the stick, where a link could lead anywhere,
+   so none is followed. The other names are fixed: a link on their way, such as games/ on a bigger
+   drive, is one the person made and the removal went through, and a rename moves a link as itself. */
+static bool player_removal_save_at(const PlayerRemovedSave *save, char *path) {
+    uint64_t bytes;
+    const NkEntryKind kind = save->unit ? player_swap_entry(path, strlen(save->base) + 1u)
+                                        : nk_platform_inspect_entry(path, &bytes);
+    return kind == NK_ENTRY_DIRECTORY || kind == (save->unit ? NK_ENTRY_FILE : NK_ENTRY_OTHER);
+}
+
+/* Whether the folders on the way to a unit are folders as far as they exist, so that making the rest
+   makes nothing outside the stick. */
+static bool player_removal_way_ok(const PlayerRemovedSave *save, char *path) {
+    uint64_t bytes;
+    if (!save->unit) return true;
+    for (char *p = path + strlen(save->base) + 1u; *p; ++p) {
+        if (*p != nk_platform_path_separator()) continue;
+        *p = '\0';
+        const NkEntryKind kind = nk_platform_inspect_entry(path, &bytes);
+        *p = nk_platform_path_separator();
+        if (kind == NK_ENTRY_MISSING) return true;
+        if (kind != NK_ENTRY_DIRECTORY) return false;
+    }
+    return true;
+}
+
 /* One save of the record back to its place, when it is not there. */
 static bool player_removal_put_back(const char *root, PlayerRemovedSave *save) {
     char parent[NK_MAX_PATH * 2], left[NK_MAX_PATH * 2];
-    const size_t start = strlen(save->base) + 1u;
     char *aside = save->aside;
-    if (save->unit && player_swap_entry(aside, start) != NK_ENTRY_DIRECTORY &&
-        player_swap_entry(aside, start) != NK_ENTRY_FILE &&
+    if (save->unit && !player_removal_save_at(save, aside) &&
         !nk_platform_path_missing(save->apart)) aside = save->apart;
-    const NkEntryKind old = player_swap_entry(aside, start);
-    const bool there = old == NK_ENTRY_DIRECTORY || (save->unit && old == NK_ENTRY_FILE);
+    const bool there = player_removal_save_at(save, aside);
     if (!nk_platform_path_missing(save->live)) {
-        const NkEntryKind current = player_swap_entry(save->live, start);
         if (there)
             fprintf(stderr, "[PLAYER] Save recovery: kept the live save. Old copy: %s\n", aside);
         else if (save->unit && player_path_parent_folder(save->aside, left, sizeof(left)))
             player_saves_drop_empty(root, left);
-        return current == NK_ENTRY_DIRECTORY || (save->unit && current == NK_ENTRY_FILE);
+        return player_removal_save_at(save, save->live);
     }
     /* A removal that went on without the saves may have taken the folder they were in. */
     if (!there || !player_path_parent_folder(save->live, parent, sizeof(parent)) ||
-        !nk_platform_mkdir_p(parent) ||
-        player_swap_entry(save->live, start) != NK_ENTRY_MISSING ||
+        !player_removal_way_ok(save, save->live) || !nk_platform_mkdir_p(parent) ||
+        !nk_platform_path_missing(save->live) ||
         player_saves_rename(aside, save->live) != 0 || !player_saves_sync_dir(parent)) {
         if (aside != save->aside) memcpy(save->aside, aside, strlen(aside) + 1u);
         return false;
@@ -15462,12 +15484,14 @@ static bool player_removal_put_back(const char *root, PlayerRemovedSave *save) {
     return true;
 }
 
-/* A removal stopped while it moved saves: each goes back to its place. where: what to check. */
+/* A removal stopped while it moved saves: each goes back to its place, also when one before it
+   can't. A line that can't be read ends it: the record is damaged. where: what to check first. */
 static bool player_removal_recover(const char *root, char *record, const char *disc_id,
                                    PlayerSaveUnitSummary *summary, char *where, size_t size) {
     char disc[NK_MAX_PATH];
     PlayerRemovedSave *save = (PlayerRemovedSave *)malloc(sizeof(*save));
     char *line = strchr(record, '\n');
+    bool left = false;
     bool ok = save != NULL && line != NULL;
     if (ok) *line++ = '\0';
     ok = ok && player_removal_record_disc(record, disc, sizeof(disc));
@@ -15477,16 +15501,19 @@ static bool player_removal_recover(const char *root, char *record, const char *d
         else if (disc_id && strcmp(disc, disc_id) == 0)
             summary->problem_kind = PLAYER_SAVE_UNITS_RECOVERY_OLD;
     }
-    while (ok && *line) {
-        char *next = strchr(line, '\n');
+    for (char *next; ok && *line; line = next) {
+        next = strchr(line, '\n');
         if (next) *next++ = '\0';
-        ok = player_removal_record_line(root, record, line, save);
-        if (!ok) break;
-        ok = (!save->unit || player_app_saves_place(NULL) == PLAYER_SAVES_SHARED_STICK) &&
-             player_removal_put_back(root, save);
-        if (!ok) snprintf(where, size, "%s", save->aside);
-        line = next ? next : line + strlen(line);
+        else next = line + strlen(line);
+        if (!player_removal_record_line(root, record, line, save)) {
+            ok = false;
+        } else if ((save->unit && player_app_saves_place(NULL) != PLAYER_SAVES_SHARED_STICK) ||
+                   !player_removal_put_back(root, save)) {
+            if (!left) snprintf(where, size, "%s", save->aside);
+            left = true;
+        }
     }
+    ok = ok && !left;
     free(save);
     return ok;
 }
@@ -16119,7 +16146,8 @@ static bool player_removal_record(const char *saves, const char *units_aside,
         used += (size_t)n;
         /* Only what the recovery reads as these very places. */
         ok = player_removal_record_line(saves, head, line, check) &&
-             strcmp(check->live, item->live) == 0 && strcmp(check->aside, item->aside) == 0;
+             strcmp(check->live, item->live) == 0 && strcmp(check->aside, item->aside) == 0 &&
+             player_removal_save_at(check, check->live);
     }
     ok = ok && strchr(text, '\n') != NULL && player_swap_write(saves, text, marker);
     free(text);
@@ -16127,10 +16155,12 @@ static bool player_removal_record(const char *saves, const char *units_aside,
     return ok;
 }
 
-/* The end of that record. With saves back in their places, those are on the disk first. False: it
-   is still there, and the next recovery would put the saves back. */
-static bool player_removal_record_end(const PlayerSavesAside *items, size_t count,
-                                      const char *marker) {
+/* The end of that record, on the disk before the first save is deleted: after a power cut it must
+   not be back and put a half deleted save in its place. With saves back in their places, those
+   are on the disk first. False: it may still be there, and the next recovery would put the saves
+   back. */
+static bool player_removal_record_end(const char *saves, const PlayerSavesAside *items,
+                                      size_t count, const char *marker) {
     char parent[NK_MAX_PATH * 2], last[NK_MAX_PATH * 2] = "";
     for (size_t i = 0; i < count; ++i) {
         if (items[i].moved || !player_path_parent_folder(items[i].live, parent, sizeof(parent)) ||
@@ -16139,7 +16169,7 @@ static bool player_removal_record_end(const PlayerSavesAside *items, size_t coun
         memcpy(last, parent, sizeof(last));
     }
     player_swap_finish(marker);
-    return nk_platform_path_missing(marker);
+    return nk_platform_path_missing(marker) && player_saves_sync_dir(saves);
 }
 
 /* A removal deletes a title's saves together or not at all (#4947). A save a program has open
@@ -16336,7 +16366,7 @@ static bool player_saves_remove_all(PlayerApp *app, const struct PlayerStick *st
     moved = try_only
         ? player_saves_try_aside(items, count, units_aside, &refused, &drive_full)
         : player_saves_set_aside(items, count, units_aside, &refused, &drive_full);
-    if (recorded && !player_removal_record_end(items, count, marker) &&
+    if (recorded && !player_removal_record_end(paths.saves, items, count, marker) &&
         moved == PLAYER_SAVES_ASIDE_ALL) {
         /* The next recovery would look for these saves, so they are not deleted. */
         moved = player_saves_put_back(items, count);
