@@ -444,6 +444,11 @@ class LoweringTests(unittest.TestCase):
                                      f"codegen.{name} has HST sites the LLVM backend accepts")
 
 
+#: What lets LLVM join a multiply and an add in IR: a fast-math mark on an operation, or the
+#: intrinsics that ask for it.
+JOINS = r"\bf(?:mul|add|sub|neg)\b[^\n]*\b(?:contract|fast)\b|llvm\.(?:fmuladd|fma)\b"
+
+
 class CodegenIntegrationTests(unittest.TestCase):
     """codegen.py run end to end over the cosimulation's source-owned guest."""
 
@@ -562,6 +567,16 @@ class CodegenIntegrationTests(unittest.TestCase):
         for line in codegen_llvm.layout_asserts():
             self.assertIn(line, main_c)
 
+    def test_no_module_lets_the_compiler_join_a_multiply_and_an_add(self):
+        # #5863: arm64 has an operation that rounds once for both, and in the last compile Clang
+        # uses it wherever the IR allows it, whatever -ffp-contract says there. Today a function
+        # with FPU or VFPU instructions stays in C, so this guards a later lowering of them.
+        modules = self.files("llvm", "*.ll")
+        self.assertTrue(modules)
+        for name, text in modules.items():
+            code = "\n".join(line.split(";", 1)[0] for line in text.splitlines())
+            self.assertEqual(re.findall(JOINS, code), [], name)
+
     @unittest.skipIf(llvm_tool("opt") is None, "SKIP: LLVM opt is not installed")
     def test_every_chunk_module_passes_the_verifier(self):
         for name, text in self.files("llvm", "*.ll").items():
@@ -677,6 +692,15 @@ class RuntimeAbiTests(unittest.TestCase):
             with self.subTest(name=name):
                 self.assertIn(name, signatures)
                 self.assertEqual(signatures[name], str(codegen_llvm.ABI_FUNCTIONS[name]))
+
+    @unittest.skipIf(llvm_tool("clang") is None, "SKIP: Clang is not installed")
+    def test_the_runtime_flags_keep_the_marks_out_of_the_shim(self):
+        # The shim's bitcode is compiled with RECOMP_FLAGS (mk/pipeline.mk), which carry the flag.
+        source = "float f(float a, float b, float c) { return a * b + c; }\n"
+        self.assertTrue(re.findall(JOINS, _compile_ir(source)))
+        self.assertEqual(re.findall(JOINS, _compile_ir(source, ["-ffp-contract=off"])), [])
+        shim = ROOT.joinpath("src/rt/llvm_abi.c").read_text(encoding="ascii")
+        self.assertEqual(re.findall(JOINS, _compile_ir(shim, ["-ffp-contract=off"])), [])
 
     @unittest.skipIf(shutil.which(os.environ.get("CC", "gcc")) is None, "SKIP: no C compiler")
     def test_layout_asserts_hold_for_recomp_h(self):

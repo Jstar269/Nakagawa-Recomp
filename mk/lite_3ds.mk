@@ -78,7 +78,7 @@ LITE_ARCH := -march=armv6k -mtune=mpcore -mfpu=vfp -mfloat-abi=hard -mtp=soft
 # Initial gu-cube capacities from PC stack observations and ARM frame sizes.
 # The device log measures the actual high-water marks.
 LITE_STACK_BYTES := 393216
-LITE_CFLAGS := $(LITE_ARCH) -Os -fno-strict-aliasing -fstack-clash-protection -ffunction-sections -fdata-sections \
+LITE_CFLAGS := $(LITE_ARCH) -Os -fno-strict-aliasing $(FP_CONTRACT_FLAG) -fstack-clash-protection -ffunction-sections -fdata-sections \
 	-fstack-usage -fcallgraph-info=su \
 	-D__3DS__ -DSR_LITE_COMPACT_MEMORY -DSR_PUBLIC_SAFE -DSR_FLIGHT_RECORDER_LINKED \
 	-DSR_LITE_CORO_STACK_BYTES=$(LITE_STACK_BYTES) -DSR_LITE_MAIN_STACK_BYTES=$(LITE_STACK_BYTES) \

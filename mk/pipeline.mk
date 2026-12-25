@@ -95,6 +95,11 @@ $(BUILD_DIR)/$(GAME_NAME)_recomp.o: $(BUILD_DIR)/$(GAME_NAME)_recomp.c src/rt/re
 # its macros expand to). Each chunk's IR is linked with only the shim functions it
 # uses, internalized as the C chunks' static inline helpers are; llvm-link verifies the
 # input and the linked module, and Clang compiles the result at RECOMP_OPT.
+#
+# Rounding (#5863): in the last step Clang joins a multiply and an add only where the IR
+# allows it (a `contract` or `fast` mark, or llvm.fmuladd), and -ffp-contract there changes
+# nothing. So FP_CONTRACT_FLAG acts in LLVM_RECOMP_FLAGS, which keeps the marks out of the
+# shim's bitcode, and tools/codegen_llvm.py writes none (tools/test_codegen_llvm.py).
 LLVM_RECOMP_FLAGS = $(filter-out -ftrack-macro-expansion=0,$(RECOMP_FLAGS))
 LLVM_ABI_BC := $(BUILD_DIR)/llvm_abi.bc
 $(LLVM_ABI_BC): src/rt/llvm_abi.c src/rt/llvm_abi.h src/rt/recomp.h $(TRACE_STAMP) $(RECOMP_PROFILE_STAMP)

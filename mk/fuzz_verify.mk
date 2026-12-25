@@ -36,7 +36,7 @@ vfpu_fuzz_validate_synthetic:
 	"$(PYTHON)" tools/vfpu_fuzz_gen.py --require-synthetic "$(VFPU_FUZZ_H)"
 
 $(BUILD_DIR)/vfpu_fuzz.o: src/rt/vfpu_fuzz.c $(VFPU_FUZZ_H) src/rt/recomp.h
-	$(CC) -O0 -fno-strict-aliasing -Isrc/rt -I$(BUILD_DIR) -DSR_SDL3VK $(DEPFLAGS) -c src/rt/vfpu_fuzz.c -o $@
+	$(CC) -O0 -fno-strict-aliasing $(FP_CONTRACT_FLAG) -Isrc/rt -I$(BUILD_DIR) -DSR_SDL3VK $(DEPFLAGS) -c src/rt/vfpu_fuzz.c -o $@
 
 # Two-phase build (same rationale as `all`): `pipeline` must generate the chunk
 # .c files before this target is parsed, or CHUNK_OBJS ($(wildcard)) resolves empty
