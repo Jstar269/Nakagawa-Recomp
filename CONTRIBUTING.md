@@ -397,8 +397,8 @@ class that starts make still runs when the change touches a file a parse of the 
 A changed file under `src/` or `tests/native/` selects the test modules whose text names it, their own or a
 `tools/` helper's they import. A few modules are not selected whole (`SOURCE_TEST_EXCLUSIONS` in
 `tools/contrib_check.py`), because their paths are samples or because they take long. Of these, each class
-that names the file still runs, unless `SAMPLE_PATH_CLASSES` lists it. A module left out for its time is
-printed with the readers left to hosted CI.
+that names the file still runs, unless `SAMPLE_PATH_CLASSES` lists it. A name outside a class selects nothing.
+Such a module, and one left out for its time, is printed as not run whole here.
 
 Two kinds of quick test run for a file they do not name: one that lists its folder (`TREE_READER_TESTS`), and,
 for a file that another source includes, one that names that source and starts a compiler, if it is measured

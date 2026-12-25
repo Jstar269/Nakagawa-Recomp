@@ -1435,6 +1435,16 @@ class QuickSelectionTests(unittest.TestCase):
         units = {unit for lane in quick.plan.shards for unit in lane} | set(quick.left)
         self.assertIn("test_native_gate_stub_link", units)
 
+    def test_a_module_left_out_for_its_time_takes_no_other_modules_place(self) -> None:
+        """The three paths of 155e3a43b0d6, where the quick checks failed in test_provenance_mode. Failing before:
+        the whole of test_production_smoke, which contrib-check only names, was planned in its place."""
+        quick = ci_test_shards.quick_selection(
+            ["src/player/package_builder.c", "src/player/setup_staging.c", "tests/native/test_package_builder.c"],
+            ci_test_shards.load_weight_data())
+        planned = {unit for lane in quick.plan.shards for unit in lane}
+        self.assertIn("test_provenance_mode", planned)
+        self.assertNotIn("test_production_smoke.TestSanitizedBringup", planned | set(quick.left))
+
     def test_the_cli_prints_lanes_and_names_what_it_leaves_out(self) -> None:
         with tempfile.TemporaryDirectory() as scratch:
             changed = Path(scratch) / "changed.txt"

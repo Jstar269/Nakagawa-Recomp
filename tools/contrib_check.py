@@ -55,6 +55,7 @@ from __future__ import annotations
 
 import argparse
 import ast
+import contextlib
 import fnmatch
 from collections.abc import Mapping
 from concurrent.futures import Future, ThreadPoolExecutor, wait
@@ -548,7 +549,7 @@ SAMPLE_PATH_CLASSES: dict[str, tuple[str, ...]] = {
 
 #: The ``SOURCE_TEST_EXCLUSIONS`` modules left out for their time, not because their paths are samples:
 #: a change that one reads leaves the rest of it to hosted CI, and the run says so
-#: (``hosted_tree_readers``).
+#: (``modules_left_to_hosted``).
 HOSTED_FOR_TIME = ("tools.test_production_smoke",)
 
 #: Changed paths that select a ``tools/test_*.py`` module which reads a ``src/`` or ``tests/native/``
@@ -2003,7 +2004,8 @@ def _excluded_module_classes(paths: list[str], root: Path | None = None) -> set[
 
     The exclusion is about the module: one class of ``tools.test_production_smoke`` checks
     ``ge_gpu.c`` in a tenth of a second, and leaving it out with the rest hid its failure through
-    several reviews.  A name at module scope selects nothing: which class uses it is not known."""
+    several reviews.  A name at module scope selects nothing: which class uses it is not known, so
+    the run names the module (``modules_left_to_hosted``)."""
     active_root = ROOT if root is None else root
     targets = _source_targets(paths)
     entries: set[str] = set()
@@ -2021,6 +2023,18 @@ def _excluded_module_classes(paths: list[str], root: Path | None = None) -> set[
         entries.update(f"{module_name}.{scope}" for scope, found in scopes.items()
                        if scope != MODULE_SCOPE and scope not in samples and found & targets)
     return entries
+
+
+def _excluded_modules_naming(paths: list[str], root: Path) -> set[str]:
+    """The ``SOURCE_TEST_EXCLUSIONS`` modules that name a changed file outside a class."""
+    targets = _source_targets(paths)
+    found: set[str] = set()
+    for module_name, module_path, text in _test_module_texts(root) if targets else ():
+        if module_name in SOURCE_TEST_EXCLUSIONS:
+            with contextlib.suppress(SyntaxError, ValueError):  # _excluded_module_classes runs such a module
+                if _module_source_scopes(root, module_path, text).get(MODULE_SCOPE, frozenset()) & targets:
+                    found.add(module_name)
+    return found
 
 
 #: The most measured seconds (``tools/ci_test_weights.json``) of a module that a change selects only
@@ -2458,12 +2472,21 @@ def _python_test_modules_without_sources(paths: list[str], *, documents: bool = 
 
 
 def hosted_tree_readers(paths: list[str], modules: list[str]) -> list[str]:
-    """The ``TREE_READER_HOSTED_ONLY`` modules a ``src/`` or ``tests/native/`` change leaves to hosted CI,
-    and the ``HOSTED_FOR_TIME`` ones that read a changed file: every one that *modules* (the local
-    selection) does not run whole."""
+    """The ``TREE_READER_HOSTED_ONLY`` modules a ``src/`` or ``tests/native/`` change leaves to hosted CI:
+    every one that *modules* (the local selection) does not run whole.  Hosted CI's quick checks add them
+    (``ci_test_shards.contrib_check_selection``), so what ``modules_left_to_hosted`` names stays out: the whole
+    of ``tools.test_production_smoke`` would push other modules past their time budget."""
     if not any(_normalise_repo_path(path).startswith(SOURCE_TEST_ROOTS) for path in paths):
         return []
-    return sorted((set(TREE_READER_HOSTED_ONLY) | _hosted_for_time(paths, ROOT)) - set(modules))
+    return sorted(set(TREE_READER_HOSTED_ONLY) - set(modules))
+
+
+def modules_left_to_hosted(paths: list[str], modules: list[str], root: Path | None = None) -> list[str]:
+    """The ``SOURCE_TEST_EXCLUSIONS`` modules that read a changed file and that *modules* does not run whole:
+    the ``HOSTED_FOR_TIME`` ones, and one that names the file outside a class, which selects nothing."""
+    active_root = ROOT if root is None else root
+    return sorted((_hosted_for_time(paths, active_root) | _excluded_modules_naming(paths, active_root))
+                  - set(modules))
 
 
 def _run(label: str, command: list[str], *, timeout: int, expected_banner: str = "") -> Gate:
@@ -3316,6 +3339,9 @@ def run(base: str) -> list[Gate]:
     for module, classes in narrowed.items():
         print(f"  {module}: NARROWED locally to the classes that name a changed file or always run "
               f"(hosted CI runs the whole module): {', '.join(classes)}")
+    left = modules_left_to_hosted(paths, modules)
+    if left:
+        print("  modules that read a changed file, not run whole here: " + ", ".join(left))
     left = hosted_tree_readers(paths, modules)
     if left:
         print("  tree readers left to hosted CI: " + ", ".join(left))

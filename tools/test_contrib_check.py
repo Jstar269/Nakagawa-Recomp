@@ -748,14 +748,31 @@ class TestSourceFileTestSelection(unittest.TestCase):
                 self.assertLessEqual(contrib_check._module_weight(module, data), 15)
 
     def test_a_module_left_out_for_its_time_is_named(self) -> None:
-        """A change it reads, itself or through a helper, leaves it to hosted CI in the output."""
+        """A change it reads, itself or through a helper, leaves it to hosted CI in the output, but does not
+        add it to the quick checks (test_a_module_left_out_for_its_time_takes_no_other_modules_place)."""
         self.assertLessEqual(set(contrib_check.HOSTED_FOR_TIME), set(contrib_check.SOURCE_TEST_EXCLUSIONS))
         for path in ("src/rt/gpu_sdl3vk/ge_gpu.c", "src/rt/hle_power.c"):
             with self.subTest(path=path):
                 chosen = contrib_check.python_test_modules([path])
-                self.assertIn("tools.test_production_smoke", contrib_check.hosted_tree_readers([path], chosen))
-        self.assertNotIn("tools.test_production_smoke", contrib_check.hosted_tree_readers(
+                self.assertIn("tools.test_production_smoke", contrib_check.modules_left_to_hosted([path], chosen))
+                self.assertNotIn("tools.test_production_smoke", contrib_check.hosted_tree_readers([path], chosen))
+        self.assertNotIn("tools.test_production_smoke", contrib_check.modules_left_to_hosted(
             ["src/rt/gpu_sdl3vk/ge_gpu.c"], ["tools.test_production_smoke"]))
+
+    def test_an_excluded_module_naming_a_file_outside_a_class_is_named(self) -> None:
+        body = "class T(unittest.TestCase):\n    def test_it(self):\n        self.assertTrue(USED)\n"
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "src" / "rt").mkdir(parents=True)
+            (root / "tools").mkdir()
+            for name in ("a.c", "b.c"):
+                (root / "src" / "rt" / name).write_text("", encoding="utf-8")
+            for name in ("test_lint_docs", "test_other"):  # the first is in SOURCE_TEST_EXCLUSIONS
+                (root / "tools" / f"{name}.py").write_text(
+                    f'import unittest\nUSED = "src/rt/a.c"\n\n\n{body}', encoding="utf-8")
+            self.assertEqual(contrib_check.modules_left_to_hosted(["src/rt/a.c"], [], root), ["tools.test_lint_docs"])
+            self.assertEqual(contrib_check.modules_left_to_hosted(["src/rt/b.c"], [], root), [])
+            self.assertEqual(contrib_check.modules_left_to_hosted(["src/rt/a.c"], ["tools.test_lint_docs"], root), [])
 
     def test_selection_stays_focused_on_affected_modules(self) -> None:
         all_test_modules = list((ROOT / "tools").glob("test_*.py"))
@@ -835,12 +852,17 @@ class TestSourceFileTestSelection(unittest.TestCase):
         out = io.StringIO()
         with contextlib.ExitStack() as stack:
             stack.enter_context(mock.patch.object(contrib_check, "changed_paths", return_value=["src/rt/zz_new.c"]))
+            # What reads a changed file and is not run whole has a line of its own.
+            stack.enter_context(mock.patch.object(
+                contrib_check, "modules_left_to_hosted", return_value=["tools.test_production_smoke"]))
             for name in ("ruff_gate", "unit_gate", "c_gate", "markdown_gate", "docs_gate", "purity_gate"):
                 stack.enter_context(mock.patch.object(contrib_check, name, return_value=gate))
             stack.enter_context(mock.patch.object(contrib_check, "publication_gate", return_value=[gate]))
             stack.enter_context(redirect_stdout(out))
             contrib_check.run("HEAD")
         self.assertIn("  tree readers left to hosted CI: " + ", ".join(hosted) + "\n", out.getvalue())
+        self.assertIn("  modules that read a changed file, not run whole here: tools.test_production_smoke\n",
+                      out.getvalue())
 
     def test_every_tree_reader_is_declared_or_hosted_only(self) -> None:
         """A module that globs a src/ or tests/native/ folder is selected by a TREE_READER_TESTS key
