@@ -5913,6 +5913,7 @@ static int player_prepare_build_package(PlayerApp *app, int index, bool outdated
         SDL_Delay(200);
         uint64_t now = SDL_GetTicks();
         player_app_poll_package_build(app, now);
+        if (app->build_session.is_building) player_app_update_build_awake(app);
         const PackageBuildSession *session = &app->build_session;
         float fraction = base + span * player_prepare_build_fraction(session);
         if (fraction < last_fraction) fraction = last_fraction; /* a failed stage reads 0 */

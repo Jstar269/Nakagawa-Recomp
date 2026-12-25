@@ -192,6 +192,7 @@ bool nk_platform_available_disk_bytes(const char *path, uint64_t *available) {
 #if !defined(__ANDROID__)
 #if defined(NK_PLAYER_STATE_TEST_SEAMS)
 void *(*g_nk_platform_test_awake_symbol)(const char *library, const char *name);
+int g_nk_platform_test_awake_answer_ms;
 #endif
 
 typedef void (*AwakeFn)(void);
@@ -225,9 +226,12 @@ static AwakeFn awake_symbol(const char *library, const char *name) {
 #define AWAKE_UINT32 ((int)'u')
 #define AWAKE_FD ((int)'h')
 #define AWAKE_END 0
-#define AWAKE_SYSTEM_BUS 1
-/* No service that works needs this long; one that hangs holds the launcher's window for it. */
+/* No service that works needs this long: then the next one is asked. */
 #define AWAKE_REPLY_MS 1000
+/* libdbus waits without end for a bus that takes a connection and says nothing. */
+#define AWAKE_ANSWER_MS 10000
+/* Where the D-Bus specification has the system bus. */
+#define AWAKE_SYSTEM_BUS "unix:path=/var/run/dbus/system_bus_socket"
 
 typedef struct {
     const char *name, *message;
@@ -240,7 +244,6 @@ typedef struct {
     void (*error_free)(AwakeDbusError *);
     void *(*open_private)(const char *, AwakeDbusError *);
     uint32_t (*bus_register)(void *, AwakeDbusError *);
-    void *(*bus_get_private)(int, AwakeDbusError *);
     void (*set_exit_on_disconnect)(void *, uint32_t);
     void (*set_change_sigpipe)(uint32_t);
     void (*close)(void *);
@@ -261,7 +264,6 @@ static bool awake_dbus_load(AwakeDbus *dbus) {
         {"dbus_error_free", &dbus->error_free},
         {"dbus_connection_open_private", &dbus->open_private},
         {"dbus_bus_register", &dbus->bus_register},
-        {"dbus_bus_get_private", &dbus->bus_get_private},
         {"dbus_connection_set_exit_on_disconnect", &dbus->set_exit_on_disconnect},
         {"dbus_connection_set_change_sigpipe", &dbus->set_change_sigpipe},
         {"dbus_connection_close", &dbus->close},
@@ -297,15 +299,22 @@ static const struct {
 };
 #define AWAKE_GNOME_SUSPEND 4u
 
-/* The request held now. */
+/* The thread that asks, holds the request and gives it back. It runs only while there is something
+   to do or to hold, and it alone uses what is above the lock. */
 static struct {
     AwakeDbus dbus;
     void *session;     /* the session bus's connection, with the desktop's cookie, or NULL */
     size_t desktop;
     uint32_t cookie;
     int logind;        /* logind's lock, or -1 */
-    bool held;
+    /* Where the buses are, or "": written before the thread starts. */
+    char session_bus[NK_MAX_PATH + 32], system_bus[NK_MAX_PATH + 32];
+    /* Under the lock. */
+    bool running, wanted, held, refused;
+    struct timespec asked;     /* when `wanted` became true */
 } s_awake_linux;
+static pthread_mutex_t s_awake_lock = PTHREAD_MUTEX_INITIALIZER;
+static pthread_cond_t s_awake_changed = PTHREAD_COND_INITIALIZER;
 
 static void awake_linux_close(const AwakeDbus *dbus, void *bus) {
     if (!bus) return;
@@ -339,21 +348,44 @@ static bool awake_linux_ask_desktop(const AwakeDbus *dbus, void *bus, size_t des
     return ok;
 }
 
-/* The session bus where the session says it is. libdbus alone could start one. */
-static void *awake_linux_session_bus(const AwakeDbus *dbus) {
-    char address[NK_MAX_PATH + 32];
-    const char *given = getenv("DBUS_SESSION_BUS_ADDRESS"), *runtime = getenv("XDG_RUNTIME_DIR");
+/* Whether an address leads to sockets on this PC alone. Other kinds connect over the network (tcp:)
+   or start a program (unixexec:, autolaunch:). */
+static bool awake_linux_local(const char *address) {
+    for (;;) {
+        if (strncmp(address, "unix:", 5u) != 0) return false;
+        address = strchr(address, ';');
+        if (!address) return true;
+        ++address;
+    }
+}
+
+/* A bus's address: the one the session gives, else the usual one, or "" for none that is taken. */
+static void awake_linux_address(char *out, size_t size, const char *given, const char *usual) {
+    if (!given || !given[0]) given = usual;
+    const int n = awake_linux_local(given) ? snprintf(out, size, "%s", given) : -1;
+    if (n < 0 || (size_t)n >= size) out[0] = '\0';
+}
+
+/* The environment is read where it may change, on the launcher's own thread. */
+static void awake_linux_find_buses(void) {
+    const char *runtime = getenv("XDG_RUNTIME_DIR");
+    char usual[NK_MAX_PATH + 32];
+    const int n = runtime && runtime[0] == '/'
+        ? snprintf(usual, sizeof(usual), "unix:path=%s/bus", runtime) : -1;
+    if (n < 0 || (size_t)n >= sizeof(usual)) usual[0] = '\0';
+    awake_linux_address(s_awake_linux.session_bus, sizeof(s_awake_linux.session_bus),
+                        getenv("DBUS_SESSION_BUS_ADDRESS"), usual);
+    awake_linux_address(s_awake_linux.system_bus, sizeof(s_awake_linux.system_bus),
+                        getenv("DBUS_SYSTEM_BUS_ADDRESS"), AWAKE_SYSTEM_BUS);
+}
+
+/* A connection of our own to a bus. Only where it is known to be: libdbus alone could start one. */
+static void *awake_linux_bus(const AwakeDbus *dbus, const char *address) {
     AwakeDbusError error;
     void *bus;
-    if (!given || !given[0]) {
-        const int n = runtime && runtime[0] == '/'
-            ? snprintf(address, sizeof(address), "unix:path=%s/bus", runtime) : -1;
-        if (n <= 0 || (size_t)n >= sizeof(address)) return NULL;
-        given = address;
-    }
-    if (strstr(given, "autolaunch:")) return NULL;
+    if (!address[0]) return NULL;
     dbus->error_init(&error);
-    bus = dbus->open_private(given, &error);
+    bus = dbus->open_private(address, &error);
     if (bus) dbus->set_exit_on_disconnect(bus, 0u);
     if (bus && !dbus->bus_register(bus, &error)) {
         awake_linux_close(dbus, bus);
@@ -371,9 +403,8 @@ static int awake_linux_ask_logind(const AwakeDbus *dbus) {
     AwakeDbusError error;
     int fd = -1;
     dbus->error_init(&error);
-    bus = dbus->bus_get_private(AWAKE_SYSTEM_BUS, &error);
+    bus = awake_linux_bus(dbus, s_awake_linux.system_bus);
     if (bus) {
-        dbus->set_exit_on_disconnect(bus, 0u);
         call = dbus->new_call("org.freedesktop.login1", "/org/freedesktop/login1",
                               "org.freedesktop.login1.Manager", "Inhibit");
     }
@@ -396,34 +427,26 @@ static int awake_linux_ask_logind(const AwakeDbus *dbus) {
     return fd;
 }
 
-static bool awake_linux_on(void) {
-    AwakeDbus *dbus = &s_awake_linux.dbus;
-    if (s_awake_linux.held) return true;
+static bool awake_linux_ask(void) {
+    const AwakeDbus *dbus = &s_awake_linux.dbus;
     s_awake_linux.logind = -1;
-    s_awake_linux.session = NULL;
-    if (!awake_dbus_load(dbus)) return false;
-    dbus->set_change_sigpipe(0u);
-    s_awake_linux.session = awake_linux_session_bus(dbus);
-    for (size_t i = 0u; s_awake_linux.session && !s_awake_linux.held &&
+    s_awake_linux.session = awake_linux_bus(dbus, s_awake_linux.session_bus);
+    for (size_t i = 0u; s_awake_linux.session &&
                         i < sizeof(k_awake_desktops) / sizeof(k_awake_desktops[0]); ++i) {
         s_awake_linux.desktop = i;
-        s_awake_linux.held = awake_linux_ask_desktop(dbus, s_awake_linux.session, i,
-                                                     &s_awake_linux.cookie);
+        if (awake_linux_ask_desktop(dbus, s_awake_linux.session, i, &s_awake_linux.cookie))
+            return true;
     }
-    if (s_awake_linux.held) return true;
     awake_linux_close(dbus, s_awake_linux.session);
     s_awake_linux.session = NULL;
     s_awake_linux.logind = awake_linux_ask_logind(dbus);
-    s_awake_linux.held = s_awake_linux.logind >= 0;
-    return s_awake_linux.held;
+    return s_awake_linux.logind >= 0;
 }
 
 /* The desktop is told, and the connection it was asked on is closed, which ends the request even
    when it does not listen. */
-static bool awake_linux_off(void) {
+static void awake_linux_give_back(void) {
     const AwakeDbus *dbus = &s_awake_linux.dbus;
-    if (!s_awake_linux.held) return true;
-    s_awake_linux.held = false;
     if (s_awake_linux.session) {
         const size_t i = s_awake_linux.desktop;
         void *call = dbus->new_call(k_awake_desktops[i].service, k_awake_desktops[i].path,
@@ -440,10 +463,76 @@ static bool awake_linux_off(void) {
     }
     if (s_awake_linux.logind >= 0) (void)close(s_awake_linux.logind);
     s_awake_linux.logind = -1;
+}
+
+/* Does what is wanted now, whatever was wanted when it began: an answer that comes after the build
+   ended is given back at once, and one that a second build waits for is kept for it. */
+static void *awake_linux_thread(void *unused) {
+    (void)unused;
+    pthread_mutex_lock(&s_awake_lock);
+    while (s_awake_linux.wanted || s_awake_linux.held) {
+        if (s_awake_linux.wanted && s_awake_linux.held) {
+            pthread_cond_wait(&s_awake_changed, &s_awake_lock);
+        } else if (s_awake_linux.held) {
+            s_awake_linux.held = false;
+            pthread_mutex_unlock(&s_awake_lock);
+            awake_linux_give_back();
+            pthread_mutex_lock(&s_awake_lock);
+        } else {
+            pthread_mutex_unlock(&s_awake_lock);
+            const bool held = awake_linux_ask();
+            pthread_mutex_lock(&s_awake_lock);
+            s_awake_linux.held = held;
+            if (!held) {
+                s_awake_linux.refused = s_awake_linux.wanted;
+                s_awake_linux.wanted = false;
+            }
+        }
+    }
+    s_awake_linux.running = false;
+    pthread_mutex_unlock(&s_awake_lock);
+    return NULL;
+}
+
+/* Under the lock. False when there is no libdbus or no thread. */
+static bool awake_linux_start(void) {
+    pthread_t thread;
+    if (!awake_dbus_load(&s_awake_linux.dbus)) return false;
+    s_awake_linux.dbus.set_change_sigpipe(0u);
+    awake_linux_find_buses();
+    if (pthread_create(&thread, NULL, awake_linux_thread, NULL) != 0) return false;
+    (void)pthread_detach(thread);
     return true;
 }
 
-static bool awake_linux(bool on) { return on ? awake_linux_on() : awake_linux_off(); }
+static bool awake_linux_too_long(void) {
+    int limit_ms = AWAKE_ANSWER_MS;
+    struct timespec now;
+#if defined(NK_PLAYER_STATE_TEST_SEAMS)
+    if (g_nk_platform_test_awake_answer_ms > 0) limit_ms = g_nk_platform_test_awake_answer_ms;
+#endif
+    if (clock_gettime(CLOCK_MONOTONIC, &now) != 0) return false;
+    return (int64_t)(now.tv_sec - s_awake_linux.asked.tv_sec) * 1000 +
+           (now.tv_nsec - s_awake_linux.asked.tv_nsec) / 1000000 >= limit_ms;
+}
+
+static NkAwake awake_linux(bool on) {
+    NkAwake answer = NK_AWAKE_NO;
+    pthread_mutex_lock(&s_awake_lock);
+    if (on && !s_awake_linux.refused) {
+        if (!s_awake_linux.wanted) (void)clock_gettime(CLOCK_MONOTONIC, &s_awake_linux.asked);
+        s_awake_linux.wanted = true;
+        if (!s_awake_linux.running) s_awake_linux.running = awake_linux_start();
+        if (s_awake_linux.held) answer = NK_AWAKE_YES;
+        else if (s_awake_linux.running && !awake_linux_too_long()) answer = NK_AWAKE_ASKING;
+    }
+    /* A no was told, or the request is over: the next one is new. */
+    s_awake_linux.refused = false;
+    if (answer == NK_AWAKE_NO) s_awake_linux.wanted = false;
+    pthread_cond_signal(&s_awake_changed);
+    pthread_mutex_unlock(&s_awake_lock);
+    return answer;
+}
 #endif
 
 #if defined(__APPLE__) || defined(NK_PLAYER_STATE_TEST_SEAMS)
@@ -453,7 +542,7 @@ static bool awake_linux(bool on) { return on ? awake_linux_on() : awake_linux_of
 #define AWAKE_MAC_UTF8 0x08000100u     /* kCFStringEncodingUTF8 */
 
 /* An assertion against idle sleep of the system; the display may still sleep. */
-static bool awake_mac(bool on) {
+static NkAwake awake_mac(bool on) {
     static uint32_t held_id;
     static bool held;
     const void *(*make_string)(const void *, const char *, uint32_t);
@@ -461,38 +550,46 @@ static bool awake_mac(bool on) {
     int (*create)(const void *, uint32_t, const void *, uint32_t *);
     int (*give_back)(uint32_t);
     AwakeFn fn[4];
-    if (on == held) return true;
+    if (on == held) return held ? NK_AWAKE_YES : NK_AWAKE_NO;
     fn[0] = awake_symbol(AWAKE_CORE_FOUNDATION, "CFStringCreateWithCString");
     fn[1] = awake_symbol(AWAKE_CORE_FOUNDATION, "CFRelease");
     fn[2] = awake_symbol(AWAKE_IOKIT, "IOPMAssertionCreateWithName");
     fn[3] = awake_symbol(AWAKE_IOKIT, "IOPMAssertionRelease");
-    if (!fn[0] || !fn[1] || !fn[2] || !fn[3]) return false;
+    if (!fn[0] || !fn[1] || !fn[2] || !fn[3]) return NK_AWAKE_NO;
     memcpy(&make_string, &fn[0], sizeof(fn[0]));
     memcpy(&release, &fn[1], sizeof(fn[1]));
     memcpy(&create, &fn[2], sizeof(fn[2]));
     memcpy(&give_back, &fn[3], sizeof(fn[3]));
     if (!on) {
         held = false;
-        return give_back(held_id) == 0;
+        return give_back(held_id) == 0 ? NK_AWAKE_NO : NK_AWAKE_YES;
     }
     const void *type = make_string(NULL, "PreventUserIdleSystemSleep", AWAKE_MAC_UTF8);
     const void *name = make_string(NULL, AWAKE_WHO ": " AWAKE_WHY, AWAKE_MAC_UTF8);
     held = type && name && create(type, AWAKE_MAC_LEVEL_ON, name, &held_id) == 0;
     if (type) release(type);
     if (name) release(name);
-    return held;
+    return held ? NK_AWAKE_YES : NK_AWAKE_NO;
 }
 #endif
 
 #if defined(NK_PLAYER_STATE_TEST_SEAMS)
-bool nk_platform_test_keep_awake(bool mac, bool on) { return mac ? awake_mac(on) : awake_linux(on); }
+NkAwake nk_platform_test_keep_awake(bool mac, bool on) {
+    return mac ? awake_mac(on) : awake_linux(on);
+}
+
+bool nk_platform_test_awake_busy(void) {
+    pthread_mutex_lock(&s_awake_lock);
+    const bool busy = s_awake_linux.running;
+    pthread_mutex_unlock(&s_awake_lock);
+    return busy;
+}
 #endif
 #endif
 
-bool nk_platform_keep_awake(bool on) {
+NkAwake nk_platform_keep_awake(bool on) {
 #if defined(__ANDROID__)
-    (void)on;
-    return true;   /* BuildService holds the wake lock (player_host_build_state) */
+    return on ? NK_AWAKE_YES : NK_AWAKE_NO;   /* BuildService holds the wake lock (player_host_build_state) */
 #elif defined(__APPLE__)
     return awake_mac(on);
 #else

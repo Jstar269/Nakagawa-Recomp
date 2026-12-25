@@ -165,9 +165,11 @@ bool nk_platform_available_disk_bytes(const char *path, uint64_t *available) {
     return true;
 }
 
-bool nk_platform_keep_awake(bool on) {
+NkAwake nk_platform_keep_awake(bool on) {
     /* No ES_DISPLAY_REQUIRED: the screen may go dark. ES_CONTINUOUS alone takes the request back. */
-    return SetThreadExecutionState(on ? ES_CONTINUOUS | ES_SYSTEM_REQUIRED : ES_CONTINUOUS) != 0;
+    const bool done =
+        SetThreadExecutionState(on ? ES_CONTINUOUS | ES_SYSTEM_REQUIRED : ES_CONTINUOUS) != 0;
+    return done == on ? NK_AWAKE_YES : NK_AWAKE_NO;
 }
 
 #define TREE_PATH_CAP 32768u

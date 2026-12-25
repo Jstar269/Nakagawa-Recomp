@@ -24,7 +24,8 @@
  * tests assert those literals. */
 #define NK_ENV_REGISTRY(X) \
     X("ATRAC3P_FIXTURE", "path", "unset: the fixture test is skipped", "atrac3p_selftest.c", "Directory holding stream.bin and meta.txt that the ATRAC3+ self-test decodes as an extra fixture.") \
-    X("DBUS_SESSION_BUS_ADDRESS", "system", "set by the host; the bus socket in XDG_RUNTIME_DIR when unset", "core/nk_platform_posix.c", "Linux session bus. The launcher asks the desktop on it to keep the PC awake while it builds, and starts no bus when there is none.") \
+    X("DBUS_SESSION_BUS_ADDRESS", "system", "set by the host; the bus socket in XDG_RUNTIME_DIR when unset", "core/nk_platform_posix.c", "Linux session bus, where the desktop is asked to keep the PC awake while the launcher builds. Only a unix: address is used, so no network and no new program.") \
+    X("DBUS_SYSTEM_BUS_ADDRESS", "system", "unset: the system bus's usual socket", "core/nk_platform_posix.c", "Linux system bus, where logind is asked to keep the PC awake while the launcher builds. Like the session bus, only a unix: address is used.") \
     X("FUZZ_CONSTRAINT", "string", "unset (finite floats only)", "vfpu_fuzz.c", "The value allow_nan_inf makes the VFPU fuzzer also generate NaN and infinity operands.") \
     X("FUZZ_SEED", "number", "unset (seed from argv or built-in value)", "vfpu_fuzz.c", "Seeds the random generator of the VFPU fuzz test tool; parsed with strtoul base 0 and overrides the argument.") \
     X("FUZZ_TRIALS", "number", "200 (or first command-line argument)", "vfpu_fuzz.c", "Sets the number of random trials run by the VFPU fuzz test program.") \

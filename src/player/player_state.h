@@ -1332,10 +1332,10 @@ struct PlayerApp {
     SetupWizardState wizard;
     PlayerPackageBuildPreflight package_build_preflight;
     PackageBuildSession build_session;
-    /* The stretch the system is kept awake for (player_app_update_build_awake), and whether the
-       system took the request, so only one it took is given back. */
+    /* The stretch the system is kept awake for (player_app_update_build_awake), and where its
+       request stands, so only one that holds, or may yet, is given back. */
     bool build_awake;
-    bool build_awake_granted;
+    NkAwake build_awake_request;
     bool build_awake_refusal_said;  /* the log says once that the PC may sleep */
     bool asking_cancel;  /* the question over the build or build tools progress card */
     /* The build session whose failure or cancellation has been shown, so the
@@ -3822,13 +3822,14 @@ void player_app_cancel_package_build(PlayerApp *app);
 /* Keep the PC awake while it builds (#5855): one request from the first build or tools download
    until nothing builds, a cancelled build's process has ended, and the queue starts no next game
    by itself. The player loop calls it once per pass, after the queue's step, always on the
-   main thread. The first refused request is one log line; the next ones are not said again. */
+   main thread, and it never waits for the system's answer. The first refused request is one log
+   line; the next ones are not said again. */
 void player_app_update_build_awake(PlayerApp *app);
 /* The player closes, or an unattended set-up is over: give the request back whatever runs. */
 void player_app_end_build_awake(PlayerApp *app);
 #if defined(NK_PLAYER_STATE_TEST_SEAMS)
 /* Test seam: the request itself, nk_platform_keep_awake unless a test counts it. */
-extern bool (*g_player_state_test_keep_awake)(bool on);
+extern NkAwake (*g_player_state_test_keep_awake)(bool on);
 #endif
 /* Back and the visible Cancel button on either build flow card. */
 void player_app_back_from_build(PlayerApp *app);

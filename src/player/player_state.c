@@ -21719,7 +21719,7 @@ void player_app_rebuild_queue_step(PlayerApp *app) {
 }
 
 #if defined(NK_PLAYER_STATE_TEST_SEAMS)
-bool (*g_player_state_test_keep_awake)(bool on) = nk_platform_keep_awake;
+NkAwake (*g_player_state_test_keep_awake)(bool on) = nk_platform_keep_awake;
 #define player_keep_awake g_player_state_test_keep_awake
 #else
 #define player_keep_awake nk_platform_keep_awake
@@ -21743,9 +21743,9 @@ static bool player_rebuild_queue_goes_on(const PlayerApp *app) {
 void player_app_end_build_awake(PlayerApp *app) {
     if (!app || !app->build_awake) return;
     app->build_awake = false;
-    if (app->build_awake_granted && !player_keep_awake(false))
+    if (app->build_awake_request != NK_AWAKE_NO && player_keep_awake(false) != NK_AWAKE_NO)
         fprintf(stderr, "[PLAYER] The request to keep this PC awake could not be taken back.\n");
-    app->build_awake_granted = false;
+    app->build_awake_request = NK_AWAKE_NO;
 }
 
 void player_app_update_build_awake(PlayerApp *app) {
@@ -21754,12 +21754,12 @@ void player_app_update_build_awake(PlayerApp *app) {
                     app->prerequisite_job_started;
     if (!building) {
         if (!player_rebuild_queue_goes_on(app)) player_app_end_build_awake(app);
-        return;
+        if (!app->build_awake) return;
     }
-    if (app->build_awake) return;
+    if (app->build_awake && app->build_awake_request != NK_AWAKE_ASKING) return;
     app->build_awake = true;
-    app->build_awake_granted = player_keep_awake(true);
-    if (!app->build_awake_granted && !app->build_awake_refusal_said) {
+    app->build_awake_request = player_keep_awake(true);
+    if (app->build_awake_request == NK_AWAKE_NO && !app->build_awake_refusal_said) {
         app->build_awake_refusal_said = true;
         fprintf(stderr, "[PLAYER] This PC could not be kept awake; it may sleep during the build.\n");
     }

@@ -257,18 +257,28 @@ int64_t nk_platform_get_file_size(const char *path);
 /* Bytes this user can still write on the volume holding `path`, an existing file or
  * directory. False, leaving *available alone, when the volume cannot be asked. */
 bool nk_platform_available_disk_bytes(const char *path, uint64_t *available);
+/* Where a request to stay awake stands: there is none, or nothing took it; nobody answered yet; or
+ * it holds. */
+typedef enum { NK_AWAKE_NO = 0, NK_AWAKE_ASKING, NK_AWAKE_YES } NkAwake;
 /* Ask the system not to sleep by itself (on), or take that back (off). The display may still go
- * dark. Win32 ties the request to the calling thread, so one thread that outlives the request
- * makes both calls. Linux asks the desktop (GNOME's session manager, or the request Plasma and
- * Xfce share), else logind; each may take a second to answer. macOS takes a power assertion. The
- * request ends with this process on every host. True on Android, where the app's build service
- * already holds the processor awake. False when nothing took the request. */
-bool nk_platform_keep_awake(bool on);
+ * dark. Never waits for an answer. While it says NK_AWAKE_ASKING, ask again now and then: the
+ * request is the same one. Once NK_AWAKE_NO was the answer, the next "on" is a new request. An "off"
+ * may come at any time, also before the answer, and says NK_AWAKE_YES only when the system refused
+ * to take the request back.
+ * Win32 ties the request to the calling thread, so one thread that outlives the request makes all
+ * calls. Linux asks the desktop (GNOME's session manager, or the request Plasma and Xfce share),
+ * else logind, on a thread of its own, and no answer in ten seconds is a no. macOS takes a power
+ * assertion. The request ends with this process on every host. Android always says yes: the app's
+ * build service already holds the processor awake. */
+NkAwake nk_platform_keep_awake(bool on);
 #ifdef NK_PLAYER_STATE_TEST_SEAMS
 /* Test seams, which nk_platform_posix.c alone has: the function `name` of a system library, in
- * place of the real one, and either host's request on any POSIX host. */
+ * place of the real one, either host's request on any POSIX host, how long an answer may take, and
+ * whether Linux's thread still has something to do or to hold. */
 extern void *(*g_nk_platform_test_awake_symbol)(const char *library, const char *name);
-bool nk_platform_test_keep_awake(bool mac, bool on);
+extern int g_nk_platform_test_awake_answer_ms;
+NkAwake nk_platform_test_keep_awake(bool mac, bool on);
+bool nk_platform_test_awake_busy(void);
 #endif
 /* Create a directory and its missing parents. False when it is not there afterwards; the OS
  * error (nk_platform_last_os_error) is then the one that stopped it. */
