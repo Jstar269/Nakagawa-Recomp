@@ -22,11 +22,12 @@
  *   - Non-blocking Winsock2 or POSIX sockets pumped by the caller, with no thread, no select and
  *     no status log. Each connection's bytes are queued, bounded, and written as the peer reads.
  *   - Refused where PPSSPP accepts: a source outside loopback and the served subnet (before any
- *     byte is read); a connection over the bounds of nk_adhoc_lan_host.h; a MAC already logged in
- *     (PPSSPP logs it and accepts it); a group-address (multicast) MAC; a nickname with a control
- *     byte (below 0x20, or 0x7F) before its first zero byte; a client that stays over the lobby
- *     packet rate for NkLanHostLimits.flood_ms (what is over waits, unread, until then). Each closes the connection, as PPSSPP's logout_user
- *     closes the stream for the requests it refuses.
+ *     byte is read); a connection over the bounds of nk_adhoc_lan_host.h; a MAC already logged in,
+ *     bytes 1 to 5 compared (PPSSPP logs it and accepts it); a group-address (multicast) MAC; a
+ *     nickname with a control byte (below 0x20, or 0x7F) before its first zero byte; a client that
+ *     stays over the lobby packet rate for NkLanHostLimits.flood_ms (what is over waits, unread,
+ *     until then). Each closes the connection, as PPSSPP's logout_user closes the stream for the
+ *     requests it refuses.
  *   - The peer id in CONNECT and DISCONNECT is a number the host gives each login (never 0, never
  *     two live players alike) where PPSSPP sends the client's IP address, which several consoles
  *     on one device share.
@@ -34,7 +35,7 @@
  *   - CHAT is read and dropped: the project's client shows no chat, so the host relays none.
  *   - The idle timeout runs on the host's own clock, which advances at most LAN_HOST_CLOCK_STEP_MS
  *     per pump: a host that stalls (a paused game, a slow frame) does not count the stall as its
- *     peers' silence.
+ *     peers' silence. What they sent meanwhile is read at the usual rate (#5664).
  *   - Left out: the product-code overrides (game_product_override), the status log and the
  *     shutdown chat message.
  *
@@ -77,6 +78,8 @@ static int host_sock_err(void) { return WSAGetLastError(); }
 static bool host_would_block(int err) {
     return err == WSAEWOULDBLOCK || err == WSAEINPROGRESS || err == WSAEALREADY;
 }
+#  define HOST_ERR_ADDR_NOT_HERE WSAEADDRNOTAVAIL
+#  define HOST_ERR_ADDR_IN_USE WSAEADDRINUSE
 static void host_close_sock(HostSock fd) {
     if (fd != HOST_BAD_SOCK) closesocket(fd);
 }
@@ -105,15 +108,18 @@ static long host_recv(HostSock fd, uint8_t *p, size_t n) {
     const int want = n > 0x7fffffffu ? 0x7fffffff : (int)n;
     return (long)recv(fd, (char *)p, want, 0);
 }
-/* Each IPv4 interface that is up and not loopback, with its netmask (host order). */
-static void host_list_ipv4(void (*fn)(uint32_t address, uint32_t mask, void *ctx), void *ctx) {
-    if (!host_net_ref()) return;
+/* Each IPv4 interface that is up and not loopback, with its netmask (host order). False when the
+ * system does not give the list. */
+static bool host_list_ipv4(void (*fn)(uint32_t address, uint32_t mask, void *ctx), void *ctx) {
+    if (!host_net_ref()) return false;
+    bool listed = false;
     const SOCKET s = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
     if (s != INVALID_SOCKET) {
         INTERFACE_INFO list[32];
         DWORD bytes = 0u;
         if (WSAIoctl(s, SIO_GET_INTERFACE_LIST, NULL, 0u, list, (DWORD)sizeof list, &bytes, NULL,
                      NULL) == 0) {
+            listed = true;
             const DWORD count = bytes / (DWORD)sizeof list[0];
             for (DWORD i = 0u; i < count && i < 32u; i++) {
                 if (!(list[i].iiFlags & IFF_UP) || (list[i].iiFlags & IFF_LOOPBACK)) continue;
@@ -124,6 +130,7 @@ static void host_list_ipv4(void (*fn)(uint32_t address, uint32_t mask, void *ctx
         closesocket(s);
     }
     host_net_unref();
+    return listed;
 }
 #else
 #  include <errno.h>
@@ -143,9 +150,16 @@ typedef int HostSock;
 #  else
 #    define HOST_SEND_FLAGS 0
 #  endif
+/* With the time the device was suspended where the system has such a clock (Linux and Android), as
+ * GetTickCount64 has it on Windows: a suspend is a pause of the host like any other. */
+#  ifdef CLOCK_BOOTTIME
+#    define HOST_CLOCK CLOCK_BOOTTIME
+#  else
+#    define HOST_CLOCK CLOCK_MONOTONIC
+#  endif
 static uint64_t host_now_ms(void) {
     struct timespec ts;
-    if (clock_gettime(CLOCK_MONOTONIC, &ts) != 0) return 0u;
+    if (clock_gettime(HOST_CLOCK, &ts) != 0) return 0u;
     return (uint64_t)ts.tv_sec * UINT64_C(1000) + (uint64_t)(ts.tv_nsec / 1000000L);
 }
 static int host_sock_err(void) { return errno; }
@@ -153,6 +167,8 @@ static bool host_would_block(int err) {
     return err == EAGAIN || err == EWOULDBLOCK || err == EINPROGRESS || err == EALREADY ||
            err == EINTR;
 }
+#  define HOST_ERR_ADDR_NOT_HERE EADDRNOTAVAIL
+#  define HOST_ERR_ADDR_IN_USE EADDRINUSE
 static void host_close_sock(HostSock fd) {
     if (fd != HOST_BAD_SOCK) (void)close(fd);
 }
@@ -174,9 +190,9 @@ static long host_send(HostSock fd, const uint8_t *p, size_t n) {
     return (long)send(fd, p, n, HOST_SEND_FLAGS);
 }
 static long host_recv(HostSock fd, uint8_t *p, size_t n) { return (long)recv(fd, p, n, 0); }
-static void host_list_ipv4(void (*fn)(uint32_t address, uint32_t mask, void *ctx), void *ctx) {
+static bool host_list_ipv4(void (*fn)(uint32_t address, uint32_t mask, void *ctx), void *ctx) {
     struct ifaddrs *all = NULL;
-    if (getifaddrs(&all) != 0) return;
+    if (getifaddrs(&all) != 0) return false;
     for (const struct ifaddrs *i = all; i; i = i->ifa_next) {
         if (!i->ifa_addr || !i->ifa_netmask || i->ifa_addr->sa_family != AF_INET) continue;
         if (!(i->ifa_flags & IFF_UP) || (i->ifa_flags & IFF_LOOPBACK)) continue;
@@ -186,6 +202,7 @@ static void host_list_ipv4(void (*fn)(uint32_t address, uint32_t mask, void *ctx
         fn((uint32_t)ntohl(a.sin_addr.s_addr), (uint32_t)ntohl(m.sin_addr.s_addr), ctx);
     }
     freeifaddrs(all);
+    return true;
 }
 #endif
 
@@ -318,6 +335,7 @@ struct NkLanHost {
     uint64_t rx_moved;    /* bytes moved inside receive buffers since start */
 #ifdef NK_LAN_HOST_TEST_HOOKS
     uint64_t ptp_bytes_queued;
+    uint64_t paused_ms;   /* added to the real clock by nk_lan_host_pause_for_test */
 #endif
     NkLanHostStats st;
     uint32_t logged[WHY_COUNT];
@@ -376,8 +394,24 @@ static void addr_collect(uint32_t address, uint32_t mask, void *ctx) {
 size_t nk_lan_host_local_addresses(NkLanHostAddress *out, size_t cap) {
     if (!out || cap == 0u) return 0u;
     AddrList list = {out, cap, 0u};
-    host_list_ipv4(addr_collect, &list);
+    (void)host_list_ipv4(addr_collect, &list);
     return list.n;
+}
+
+typedef struct AddrFind {
+    uint32_t address;
+    bool found;
+} AddrFind;
+
+static void addr_find(uint32_t address, uint32_t mask, void *ctx) {
+    AddrFind *find = (AddrFind *)ctx;
+    (void)mask;
+    if (address == find->address) find->found = true;
+}
+
+bool nk_lan_host_address_missing(uint32_t address) {
+    AddrFind find = {address, false};
+    return host_list_ipv4(addr_find, &find) && !find.found;
 }
 
 /* ---- logging and counting ------------------------------------------------------------------ */
@@ -777,7 +811,9 @@ static uint32_t new_player_id(NkLanHost *h) {
 
 /* login_user_data: the product code (nine characters A-Z or 0-9), then the MAC (neither all ones
  * nor all zero), then the nickname, in PPSSPP's order; then this project's rules: no group MAC,
- * no MAC another player holds. A login that fails any closes the connection. */
+ * no MAC another player holds. Two MACs that differ only in the first byte count as one, as they
+ * do in the games' runtime (hle_network.c, is_mac_match), which could not tell the two players
+ * apart (#5063). A login that fails any closes the connection. */
 static void host_login(NkLanHost *h, int pi, const uint8_t *pkt) {
     Player *p = &h->players[pi];
     char product[NK_RELAY_PRODUCT_LEN + 1u];
@@ -790,7 +826,7 @@ static void host_login(NkLanHost *h, int pi, const uint8_t *pkt) {
     for (unsigned i = 0u; i < NK_LAN_HOST_MAX_LOBBY && ok; i++) {
         const Player *o = &h->players[i];
         if ((int)i != pi && o->state == LOBBY_PLAYER && !o->link.closing &&
-            memcmp(o->mac, mac, NK_RELAY_MAC_LEN) == 0)
+            memcmp(o->mac + 1, mac + 1, NK_RELAY_MAC_LEN - 1u) == 0)
             ok = false;
     }
     if (!ok) {
@@ -1382,9 +1418,13 @@ static void sweep(NkLanHost *h, uint64_t now) {
 
 /* ---- the host ------------------------------------------------------------------------------ */
 
-static HostSock open_listener(uint32_t addr, uint16_t port) {
+/* On failure the system's error is in *sys_err. */
+static HostSock open_listener(uint32_t addr, uint16_t port, int *sys_err) {
     HostSock fd = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
-    if (fd == HOST_BAD_SOCK) return HOST_BAD_SOCK;
+    if (fd == HOST_BAD_SOCK) {
+        *sys_err = host_sock_err();
+        return HOST_BAD_SOCK;
+    }
     s_listeners_opened++;
     host_listen_opts(fd);
     struct sockaddr_in sa;
@@ -1396,6 +1436,7 @@ static HostSock open_listener(uint32_t addr, uint16_t port) {
      * is busy); the bounds above decide what stays. */
     if (bind(fd, (struct sockaddr *)&sa, (socklen_t)sizeof sa) != 0 || listen(fd, 128) != 0 ||
         !host_sock_setup(fd)) {
+        *sys_err = host_sock_err();
         host_close_sock(fd);
         return HOST_BAD_SOCK;
     }
@@ -1475,12 +1516,21 @@ NkLanHost *nk_lan_host_start(const NkLanHostConfig *cfg, char *err, size_t err_c
         return NULL;
     }
     h->net_ref = 1;
-    h->lobby_fd = open_listener(addr, cfg->any_port_for_test ? 0u : lobby_port);
+    int sys_err = 0;
+    h->lobby_fd = open_listener(addr, cfg->any_port_for_test ? 0u : lobby_port, &sys_err);
     if (h->lobby_fd != HOST_BAD_SOCK)
-        h->data_fd = open_listener(addr, cfg->any_port_for_test ? 0u : data_port);
+        h->data_fd = open_listener(addr, cfg->any_port_for_test ? 0u : data_port, &sys_err);
     if (h->lobby_fd == HOST_BAD_SOCK || h->data_fd == HOST_BAD_SOCK) {
-        set_err(err, err_cap, "cannot listen on %s port %u: another program may be using it",
-                cfg->address, (unsigned)(h->lobby_fd == HOST_BAD_SOCK ? lobby_port : data_port));
+        const unsigned port = h->lobby_fd == HOST_BAD_SOCK ? lobby_port : data_port;
+        if (sys_err == HOST_ERR_ADDR_NOT_HERE)
+            set_err(err, err_cap, "cannot listen on %s: this device does not have that address now",
+                    cfg->address);
+        else if (sys_err == HOST_ERR_ADDR_IN_USE)
+            set_err(err, err_cap, "cannot listen on %s port %u: another program may be using it",
+                    cfg->address, port);
+        else
+            set_err(err, err_cap, "cannot listen on %s port %u: the system refused it (error %d)",
+                    cfg->address, port, sys_err);
         nk_lan_host_stop(h);
         return NULL;
     }
@@ -1508,7 +1558,10 @@ void nk_lan_host_stop(NkLanHost *h) {
 
 void nk_lan_host_pump(NkLanHost *h) {
     if (!h) return;
-    const uint64_t real = host_now_ms();
+    uint64_t real = host_now_ms();
+#ifdef NK_LAN_HOST_TEST_HOOKS
+    real += h->paused_ms;
+#endif
     uint64_t step = real >= h->last_real_ms ? real - h->last_real_ms : 0u;
     if (step > LAN_HOST_CLOCK_STEP_MS) step = LAN_HOST_CLOCK_STEP_MS;
     h->last_real_ms = real;
@@ -1579,6 +1632,10 @@ void nk_lan_host_work_for_test(const NkLanHost *h, NkLanHostWorkForTest *out) {
 bool nk_lan_host_stream_input_done_for_test(size_t buffered, size_t needed) {
     const Link l = {.rx_off = 8u, .rx_len = 8u + buffered, .rx_need = needed};
     return stream_input_done(&l);
+}
+
+void nk_lan_host_pause_for_test(NkLanHost *h, uint32_t ms) {
+    if (h) h->paused_ms += ms;
 }
 #endif
 
