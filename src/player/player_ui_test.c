@@ -1822,6 +1822,9 @@ void player_ui_test_prepare_app(PlayerUiTest *t, PlayerApp *app) {
         snprintf(app->achievements_status, sizeof(app->achievements_status), "%s",
                  "Sign in to connect.");
     }
+    /* One line of a session's event file, as if a game had just written it. */
+    const char *event_line = getenv("NK_UI_TEST_SESSION_EVENT");
+    if (t->mode && event_line) player_app_consume_render_path_line(app, event_line);
     const char *tools = getenv("NK_UI_TEST_TOOLS");
     if (t->mode && tools && strcmp(tools, "progress-after-library") != 0 &&
         player_app_prereq_begin(app, 0, false, true) &&

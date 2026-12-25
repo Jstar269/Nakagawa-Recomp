@@ -305,17 +305,24 @@ preset that sets it), sets the preset back to **Custom**, which uses your settin
 
 The Graphics preset and Play mode stay above six tabs on Settings > Enhanced and on a game's **Enhanced options**
 page: **Picture** (Texture filtering, Widescreen, Sharper enlarging, Texture pack, Full 32-bit colour, Supersampling,
-Smooth far textures, Texture scaling, Smart 2D filter, 32-bit depth and Crisp system text), **Motion** (Smooth motion and Frame
-pacing), **Sound** (Clean pitched sound and Unclipped sound), **Controls** (Stick dead zone), **On-screen** (Speed
+Smooth far textures, Texture scaling, Smart 2D filter, 32-bit depth, Crisp system text and HDR output), **Motion** (Smooth motion, Low
+latency and Frame pacing), **Sound** (Clean pitched sound and Unclipped sound), **Controls** (Stick dead zone), **On-screen** (Speed
 readout and Game badge), and **Advanced** (Finer patches, Wider culling, Loading speed, Late pad sampling and Soft
 shadows). Each option is one row: move between rows with Up and Down, change the focused row's value with Left and
 Right, or click the value you want. A panel on the right gives the focused option's value, description and caveats.
 On a game's page, inherited values are shown as `Library (value)` in muted text and an override is highlighted.
-Ace-only options carry a tag; options that cannot apply as the page stands stay visible but dimmed, with the reason
-in the panel. A game's **Texture pack folder** and **Remove texture pack** rows are the last rows of Picture.
+Ace-only and Experimental options carry a tag; options that cannot apply as the page stands stay visible but dimmed,
+with the reason in the panel. A game's **Texture pack folder** and **Remove texture pack** rows are the last rows of Picture.
 
 **Widescreen** shows more of a game's 3D scene on a screen wider than 16:9. Objects a game skips off screen can pop
 in at the edges. With **Smooth motion** on, Widescreen is unavailable.
+
+**HDR output** (Experimental) shows a game's normal picture on an HDR display, with white at the brightness you
+choose. Turn HDR on in your system's display settings first; without it the option has no effect, and its panel says so after a game has run.
+
+**Low latency** (Experimental) skips a frame when finished frames stay in line for the display, so what you see
+follows your input sooner. It needs **VSync** and a graphics driver that tells when a frame was shown; after a game has run without one,
+the option's panel says that it has no effect.
 
 To speed up silent disc reads, open **Advanced > Loading speed** and choose **Automatic**. Choose it on the library
 page for all games or on a game's page for that game. Enhanced and Ace can both use it. Loading speed defaults

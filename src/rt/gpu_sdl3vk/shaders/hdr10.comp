@@ -1,0 +1,48 @@
+#version 450
+/* SPDX-License-Identifier: GPL-3.0-or-later */
+/* Copyright (C) 2026 the Nakagawa Recomp authors */
+/* hdr10.comp - the last step of an HDR10 present (gpu_sdl3vk/hdr_pass.c, #2298): the finished SDR
+ * picture, sRGB-encoded, as BT.2020 primaries under the SMPTE ST 2084 (PQ) curve, white at
+ * push.nits. Every colour keeps its place below that white: nothing is brightened, stretched or
+ * tone-mapped.
+ *
+ * The result is the 32 bits of an A2B10G10R10 or A2R10G10B10 texel in an R32_UINT image, which
+ * every device can write and which copies to a swapchain image of either format bit for bit. */
+layout(local_size_x = 8, local_size_y = 8) in;
+layout(set = 0, binding = 0, rgba8) uniform readonly image2D picture;
+layout(set = 0, binding = 1, r32ui) uniform writeonly uimage2D encoded;
+layout(push_constant) uniform Push {
+    float nits;       /* the luminance of SDR white, in cd/m2 */
+    uint red_high;    /* 1: A2R10G10B10 (red in bits 20 to 29); 0: A2B10G10R10 (blue there) */
+} push;
+
+/* IEC 61966-2-1: the encoding the SDR swapchain's SRGB_NONLINEAR colour space names. */
+vec3 srgb_to_linear(vec3 c) {
+    return mix(pow((c + 0.055) / 1.055, vec3(2.4)), c / 12.92, lessThanEqual(c, vec3(0.04045)));
+}
+
+/* ITU-R BT.2087: linear BT.709 to linear BT.2020, a column per BT.709 primary. */
+const mat3 BT709_TO_BT2020 = mat3(0.6274, 0.0691, 0.0164,
+                                  0.3293, 0.9195, 0.0880,
+                                  0.0433, 0.0114, 0.8956);
+
+/* SMPTE ST 2084's inverse EOTF, from luminance in units of 10000 cd/m2. */
+vec3 pq(vec3 y) {
+    const float m1 = 2610.0 / 16384.0;
+    const float m2 = 2523.0 / 32.0;
+    const float c1 = 3424.0 / 4096.0;
+    const float c2 = 2413.0 / 128.0;
+    const float c3 = 2392.0 / 128.0;
+    vec3 p = pow(y, vec3(m1));
+    return pow((c1 + c2 * p) / (1.0 + c3 * p), vec3(m2));
+}
+
+void main() {
+    ivec2 at = ivec2(gl_GlobalInvocationID.xy);
+    if (any(greaterThanEqual(at, imageSize(encoded)))) return;
+    vec3 linear = BT709_TO_BT2020 * srgb_to_linear(imageLoad(picture, at).rgb);
+    uvec3 code = uvec3(clamp(pq(max(linear, 0.0) * push.nits / 10000.0), 0.0, 1.0) * 1023.0 + 0.5);
+    uint high = push.red_high != 0u ? code.r : code.b;
+    uint low = push.red_high != 0u ? code.b : code.r;
+    imageStore(encoded, at, uvec4(3u << 30 | high << 20 | code.g << 10 | low));
+}
