@@ -938,6 +938,65 @@ static void pause_test_allow_pad(SDL_JoystickID id) {
 #define PAUSE_CHECK(cond, ...) do { if (!(cond)) { \
     fprintf(stderr, "pause_input_selftest: " __VA_ARGS__); fputc('\n', stderr); ok = 0; } } while (0)
 
+/* #2576: a joystick SDL has no layout for is nothing to the game, and a controller once
+ * gamecontrollerdb.txt has a line for it: its buttons, hat and axes reach the game as any other
+ * pad's do. Without the file it stays nothing. */
+static void pause_test_mapped_joystick(int *passed) {
+    int ok = *passed;
+    const char *path = "selftest_gamecontrollerdb.txt";
+    char line[256], guid[33], diag[160] = "";
+    SDL_VirtualJoystickDesc desc;
+    SDL_INIT_INTERFACE(&desc);
+    desc.type = SDL_JOYSTICK_TYPE_UNKNOWN;
+    desc.vendor_id = 0x1234;
+    desc.product_id = 0x5679;
+    desc.naxes = 3;
+    desc.nbuttons = 6;
+    desc.nhats = 1;
+    desc.name = "Nakagawa selftest unknown joystick";
+    SDL_JoystickID id = SDL_AttachVirtualJoystick(&desc);
+    SDL_Joystick *joy = id ? SDL_OpenJoystick(id) : NULL;
+    PAUSE_CHECK(joy != NULL, "no virtual joystick: %s", SDL_GetError());
+    if (joy) {
+        pause_test_allow_pad(id);
+        (void)remove(path);
+        PAUSE_CHECK(pad_mappings_load(path) == 0, "a missing gamecontrollerdb.txt loaded something");
+        SDL_SetJoystickVirtualButton(joy, 3, true);
+        PAUSE_CHECK(!(pause_test_sample() & NK_PSP_BTN_CROSS_BIT) && !s_pad && !SDL_IsGamepad(id),
+                    "a joystick with no layout played");
+        SDL_SetJoystickVirtualButton(joy, 3, false);
+        SDL_GUIDToString(SDL_GetJoystickGUID(joy), guid, sizeof(guid));
+        snprintf(line, sizeof(line), "%s,Selftest,a:b3,b:b0,dpup:h0.1,leftx:a1,lefty:a0~,"
+                                     "lefttrigger:a2,platform:%s,", guid, SDL_GetPlatform());
+        PAUSE_CHECK(nk_pad_mappings_save(path, line, diag, sizeof(diag)) == NK_OK, "no file: %s", diag);
+        PAUSE_CHECK(pad_mappings_load(path) == 1, "its line was not taken");
+        (void)remove(path);
+        SDL_SetJoystickVirtualAxis(joy, 2, -32768);
+        (void)pause_test_sample();
+        PAUSE_CHECK(s_pad && SDL_GetGamepadID(s_pad) == id, "the joystick is no controller yet");
+        SDL_SetJoystickVirtualButton(joy, 3, true);
+        PAUSE_CHECK(pause_test_sample() & NK_PSP_BTN_CROSS_BIT, "its bottom button is not Cross");
+        SDL_SetJoystickVirtualButton(joy, 3, false);
+        SDL_SetJoystickVirtualHat(joy, 0, SDL_HAT_UP);
+        SDL_SetJoystickVirtualAxis(joy, 1, 32767);
+        SDL_SetJoystickVirtualAxis(joy, 0, -32768);
+        const uint32_t moved = pause_test_sample();
+        uint8_t lx = 0, ly = 0;
+        sdl3vk_analog(&lx, &ly);
+        PAUSE_CHECK((moved & NK_PSP_BTN_UP_BIT) && !(moved & (NK_PSP_BTN_CROSS_BIT | NK_PSP_BTN_LTRIGGER_BIT)),
+                    "its hat, or a trigger at rest, reads as %#x", (unsigned)moved);
+        PAUSE_CHECK(lx > 240 && ly > 240, "its stick reads %u, %u", (unsigned)lx, (unsigned)ly);
+        SDL_SetJoystickVirtualAxis(joy, 2, 32767);
+        PAUSE_CHECK(pause_test_sample() & NK_PSP_BTN_LTRIGGER_BIT, "its trigger is not L");
+        SDL_CloseJoystick(joy);
+    }
+    if (id) SDL_DetachVirtualJoystick(id);
+    (void)pause_test_sample();
+    (void)sdl3vk_take_pause_request();
+    PAUSE_CHECK(s_pad == NULL, "the unplugged joystick stayed open");
+    *passed = ok;
+}
+
 int sdl3vk_pause_input_selftest(void) {
     int ok = 1;
     if (!SDL_InitSubSystem(SDL_INIT_GAMEPAD)) {
@@ -1204,6 +1263,7 @@ int sdl3vk_pause_input_selftest(void) {
     }
     PAUSE_CHECK(s_pad == NULL, "the removed pad stayed open");
     PAUSE_CHECK(sdl3vk_take_pause_request() == SDL3VK_PAUSE_REQUEST_PAD_LOST, "losing the pad did not ask for the pause");
+    pause_test_mapped_joystick(&ok);
 
     /* Moving to the background pauses the guest and treats the window as minimized (#3444). */
     SDL_Event bg;
@@ -3775,9 +3835,25 @@ static int sdl3vk_lifecycle_selftest(void) {
     s_pad_filter_on = 1;
     s_pad_filter_count = 0;
     pause_test_allow_pad(id);
+    /* The settings folder's gamecontrollerdb.txt is read as a game starts (#2576). */
+    static const char pad_guid[] = "03000000341200007a56000000000000";
+    char pads[NK_MAX_PATH], pad_line[128], pad_diag[160] = "";
+    snprintf(pad_line, sizeof(pad_line), "%s,Startup,a:b3,platform:%s,", pad_guid, SDL_GetPlatform());
+    const bool pads_ready = nk_platform_set_app_data_dir_override("startup_pads") &&
+        nk_platform_mkdir_p("startup_pads/config") &&
+        nk_pad_mappings_path(pads, sizeof(pads)) == NK_OK &&
+        nk_pad_mappings_save(pads, pad_line, pad_diag, sizeof(pad_diag)) == NK_OK;
     const int started = sdl3vk_init("Nakagawa GPU lifecycle selftest");
     int startup_ok = 1;
+    if (pads_ready) (void)remove(pads);
+    (void)nk_platform_set_app_data_dir_override(NULL);
     if (started) {
+        char *mapping = SDL_GetGamepadMappingForGUID(SDL_StringToGUID(pad_guid));
+        if (!pads_ready || !mapping) {
+            fprintf(stderr, "touch startup selftest: init did not read gamecontrollerdb.txt: %s\n", pad_diag);
+            startup_ok = 0;
+        }
+        SDL_free(mapping);
         if (!s_pad || SDL_GetGamepadID(s_pad) != id || !sdl3vk_touch_routed()) {
             fprintf(stderr, "touch startup selftest: init did not select the virtual controller with touch enabled\n");
             startup_ok = 0;

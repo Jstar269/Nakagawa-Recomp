@@ -394,7 +394,8 @@ decode falls back to the project-drawn geometric form, which tests and SDL-free 
 - **Controller** (a pad connected or was the last used): its D-pad for MOVE and its own face buttons, picked from the
   label SDL reports on the south button, never from the pad's name: A south gives the Xbox-style set, B south (A
   east) the Switch-style set, a cross the PlayStation-style set, and anything else the neutral position dots.
-  Confirm and back follow position (south confirms), so a pad with A east shows B for confirm. The chip names the
+  Confirm and back follow position (south confirms), so a pad with A east shows B for confirm. With the confirm
+  button on east (`NkUiPrefs.confirm_east`) the two change places, and so do their glyphs (`nk_ui_prompt_face`). The chip names the
   pad the way a player would: XBOX-STYLE CONTROLLER, NINTENDO-STYLE CONTROLLER, PLAYSTATION-STYLE CONTROLLER, or
   CONTROLLER for the neutral set.
 - **Touch** (a tap or a pen press was the last input: SDL's mouse events from `SDL_TOUCH_MOUSEID` or
@@ -1107,7 +1108,7 @@ its place, so one input never drives two controls and every mapping can be saved
 ("PSP Cross now uses B (Circle), not A (Cross)."), calling the PSP's control PSP because a PlayStation pad has a
 Cross of its own; a control left with nothing (the chosen one had no input to give) is named in `error` so
 it can be bound next. Nothing a player does here can take the launcher's own keys and
-buttons, which are fixed: the arrows, Enter and Esc, and the pad's D-pad, south and east buttons.
+buttons, which no mapping changes: the arrows, Enter and Esc, and the pad's D-pad, south and east buttons.
 
 With KEYBOARD (#1299) the rows show each control's keys by their names on a US keyboard (`KEYS · GLOBAL MAPPING`),
 the waiting control shows `Press a key…`, and the next key pressed is its key; Esc or a controller press stops the
@@ -1116,6 +1117,32 @@ keys, which the runtime keeps) is refused and the status line says why in `error
 the stick's four keys (UP, DOWN, LEFT, RIGHT; I, K, J and L by default) as rows like the buttons', where a held key
 pushes that axis to its edge in game, then the keys Nakagawa keeps. Under the card, beside BACK, MOUSE AIM: OFF or
 MOUSE AIM: ON says whether the mouse moves that stick too; the card has no room for it at the largest text size.
+
+With CONTROLLER shown, the same row has MENU SELECT: BOTTOM or MENU SELECT: RIGHT (#2576). It
+chooses which of the pad's two buttons selects in the launcher and in the in-game menu; the other one goes back, here
+when held too. It is a setting of the launcher (`confirm_button` in `settings.json`, `south` or `east`, handed to a game
+as `SR_CONFIRM_BUTTON`) and no part of a mapping, so RESET TO DEFAULTS and a game's own mapping leave it, and the status
+line says that games keep their own buttons: the PSP's dialogs and on-screen keyboard follow the PSP's own setting. The
+prompts name the new buttons at once, the press that made the change counts once, and a remote and the keyboard never
+change.
+
+A controller SDL has no layout for is a joystick to SDL and does nothing (#2576). While one with at least four buttons
+is connected, the status line says "A connected controller isn't recognized. Set it up to use it." and SET UP THIS
+CONTROLLER stands before it. With none, and the controller in use set up here earlier, the button is SET UP AGAIN. It
+opens a 720 px dialog card, as a calibration step does: `SET UP A CONTROLLER, 3 OF 21` in the eyebrow, what to press in
+`TITLE`, a lead, a bar of the steps done, one line kept for the note ("Now let go." in `ready`; "That one is already
+used. Try a different one." or "That wasn't a stick. Push the stick itself." in `error`), a `CAPTION` that says what can
+skip and cancel, then CANCEL, the first focus, and SKIP. The bottom and the right button have no SKIP: without them the
+menus could be neither used nor left. The controller being set up moves nothing on the page; the keyboard, the mouse,
+touch and another controller do. Once those two are answered, the bottom one held for a second skips and the right one
+held cancels, whichever of them MENU SELECT names: the note says so ("Keep holding to skip.") and the caption is
+"Hold the bottom button to skip, or the right one to cancel." Before that the caption names the other inputs and the
+minute's wait, and says "This controller doesn't work here yet." only for one SDL has no layout for. The launcher lets
+go of what it holds as the setup begins and ends, so the first press after it counts. Esc, another page, unplugging it and a minute without a press end it and write
+nothing. An input counts once it is let go and the axes are still, so a trigger that also presses a button is its axis,
+and a button that also moves an axis is the button (`InputPadSetup` in `src/player/input_settings.h`). The layout goes to
+SDL at once and into `<config>/gamecontrollerdb.txt` as one line, in place of an older line of the same controller; the
+launcher and a game read that file at start, and only when there is one.
 
 MOUSE AIM (#1791) opens the mouse aiming settings, which replace the cards with a 720 px dialog card as a calibration
 step does: the mapping they belong to in the eyebrow (`MOUSE AIMING · GLOBAL MAPPING`), a lead that says the mouse

@@ -61,6 +61,27 @@ void nk_ui_input_reset(NkUiInput *input) {
     input->pointer_down = false;
 }
 
+size_t nk_ui_input_set_confirm_east(NkUiInput *input, bool east, NkUiEvent *out, size_t cap) {
+    static const NkUiInputButton swapped[2] = {NK_UI_BTN_CONFIRM, NK_UI_BTN_BACK};
+    size_t used = 0u;
+    size_t i;
+    if (input == NULL || input->confirm_east == east) {
+        return 0u;
+    }
+    for (i = 0u; i < 2u; ++i) {
+        const NkUiInputButton button = swapped[i];
+        if (input->down[button]) {
+            const int device = input->down_device[button];
+            used += nk_ui_input_button(input, button, false, device,
+                                       input->have_device && input->last_device == device
+                                           ? input->last_family : NK_UI_PAD_NEUTRAL,
+                                       0.0, out != NULL ? out + used : NULL, cap - used);
+        }
+    }
+    input->confirm_east = east;
+    return used;
+}
+
 static NkUiEvent nk_ui_input_make_event(NkUiEventType type, int device, NkUiPadFamily family) {
     NkUiEvent event;
     memset(&event, 0, sizeof(event));

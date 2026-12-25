@@ -2341,6 +2341,41 @@ static int test_glyph_goldens(void) {
     return 1;
 }
 
+/* #2576: with confirm on the pad's east button, each prompt names the button that does it now,
+   by what the pad prints there; keys, and every other action, keep theirs. */
+static int test_prompts_with_confirm_on_the_east_button(void) {
+    static const struct { NkUiPromptStyle style; const char *confirm; const char *back; } cases[] = {
+        {NK_UI_PROMPT_LETTERS_A_SOUTH, "input-prompts/xbox_button_b.png",
+         "input-prompts/xbox_button_a.png"},
+        {NK_UI_PROMPT_LETTERS_A_EAST, "input-prompts/switch_button_a.png",
+         "input-prompts/switch_button_b.png"},
+        {NK_UI_PROMPT_SHAPES, "input-prompts/playstation_button_circle.png",
+         "input-prompts/playstation_button_cross.png"},
+        {NK_UI_PROMPT_KEYCAPS, "input-prompts/kbd_enter.png", "input-prompts/kbd_escape.png"},
+    };
+    size_t i;
+    int action;
+    for (i = 0u; i < sizeof(cases) / sizeof(cases[0]); ++i) {
+        const NkUiPromptStyle style = cases[i].style;
+        const char *confirm = nk_ui_prompt_asset_name(
+            style, nk_ui_prompt_face(style, NK_UI_PROMPT_ACT_CONFIRM, true));
+        const char *back = nk_ui_prompt_asset_name(
+            style, nk_ui_prompt_face(style, NK_UI_PROMPT_ACT_BACK, true));
+        CHECK(strcmp(confirm, cases[i].confirm) == 0 && strcmp(back, cases[i].back) == 0,
+              "the prompts follow the swap");
+    }
+    CHECK(nk_ui_prompt_face(NK_UI_PROMPT_NEUTRAL, NK_UI_PROMPT_ACT_CONFIRM, true) ==
+              NK_UI_PROMPT_ACT_BACK, "an unknown pad's dots mark the east button");
+    for (action = 0; action < NK_UI_PROMPT_ACT_COUNT; ++action) {
+        CHECK(nk_ui_prompt_face(NK_UI_PROMPT_SHAPES, (NkUiPromptAction)action, false) ==
+                  (NkUiPromptAction)action, "without the swap a prompt is its own button");
+        CHECK(action <= NK_UI_PROMPT_ACT_BACK ||
+              nk_ui_prompt_face(NK_UI_PROMPT_SHAPES, (NkUiPromptAction)action, true) ==
+                  (NkUiPromptAction)action, "the swap moves Confirm and Back only");
+    }
+    return 1;
+}
+
 /* ------------------------------------------------------------------ */
 /* SDL translation                                                      */
 /* ------------------------------------------------------------------ */
@@ -2372,6 +2407,121 @@ static SDL_Event pad_button(Uint8 button, bool down) {
 
 static size_t tr(NkUiSdlInput *s, const SDL_Event *e, double t) {
     return nk_ui_sdl_input_translate(s, (const union SDL_Event *)e, t, g_out, NK_UI_INPUT_MAX_EVENTS);
+}
+
+/* #2576: the confirm button setting. East confirms and south goes back; keys, the system's Back
+   and a remote's OK key stay; and the press that changed the setting counts once. */
+static int test_sdl_confirm_button(void) {
+    NkUiSdlInput s;
+    SDL_Event e;
+    size_t n;
+    nk_ui_sdl_input_init(&s);
+    CHECK(!s.input.confirm_east && !nk_ui_sdl_input_confirm_east(&s), "south confirms by default");
+
+    /* South confirms, and the page it confirms on makes east the confirm button. */
+    e = pad_button(SDL_GAMEPAD_BUTTON_SOUTH, true);
+    n = tr(&s, &e, 1.0);
+    CHECK(n == 2u && g_out[1].type == NK_UI_EV_ACTIVATE && g_out[1].down, "south confirms");
+    n = nk_ui_input_set_confirm_east(&s.input, true, g_out, NK_UI_INPUT_MAX_EVENTS);
+    CHECK(n == 1u && g_out[0].type == NK_UI_EV_ACTIVATE && !g_out[0].down && g_out[0].device == 41,
+          "the change lets go of the press that made it");
+    CHECK(nk_ui_input_set_confirm_east(&s.input, true, g_out, NK_UI_INPUT_MAX_EVENTS) == 0u,
+          "the same choice again changes nothing");
+    e = pad_button(SDL_GAMEPAD_BUTTON_SOUTH, false);
+    CHECK(tr(&s, &e, 1.1) == 0u, "its release is neither a Back nor a second Confirm");
+
+    e = pad_button(SDL_GAMEPAD_BUTTON_EAST, true);
+    n = tr(&s, &e, 1.2);
+    CHECK(n == 1u && g_out[0].type == NK_UI_EV_ACTIVATE && g_out[0].down, "east confirms now");
+    e = pad_button(SDL_GAMEPAD_BUTTON_EAST, false);
+    n = tr(&s, &e, 1.3);
+    CHECK(n == 1u && g_out[0].type == NK_UI_EV_ACTIVATE && !g_out[0].down, "and lets go");
+    e = pad_button(SDL_GAMEPAD_BUTTON_SOUTH, true);
+    n = tr(&s, &e, 1.4);
+    CHECK(n == 1u && g_out[0].type == NK_UI_EV_BACK, "south goes back now");
+    CHECK(nk_ui_sdl_input_face(&s, 41u, SDL_GAMEPAD_BUTTON_SOUTH) == SDL_GAMEPAD_BUTTON_EAST &&
+              nk_ui_sdl_input_face(&s, 41u, SDL_GAMEPAD_BUTTON_EAST) == SDL_GAMEPAD_BUTTON_SOUTH &&
+              nk_ui_sdl_input_face(&s, 41u, SDL_GAMEPAD_BUTTON_WEST) == SDL_GAMEPAD_BUTTON_WEST,
+          "a host reads the two buttons the same way");
+
+    /* Changed back with Back held: the held button confirms nothing, and works anew. */
+    CHECK(nk_ui_input_set_confirm_east(&s.input, false, g_out, NK_UI_INPUT_MAX_EVENTS) == 0u,
+          "a held Back has no release to tell");
+    e = pad_button(SDL_GAMEPAD_BUTTON_SOUTH, false);
+    CHECK(tr(&s, &e, 1.5) == 0u, "its release confirms nothing");
+    e = pad_button(SDL_GAMEPAD_BUTTON_SOUTH, true);
+    n = tr(&s, &e, 1.6);
+    CHECK(n == 1u && g_out[0].type == NK_UI_EV_ACTIVATE, "south confirms again at its next press");
+    e = pad_button(SDL_GAMEPAD_BUTTON_SOUTH, false);
+    (void)tr(&s, &e, 1.7);
+
+    /* The keyboard and the system's Back are no pad. */
+    e = key_event(SDLK_RETURN, true, false, 0);
+    (void)tr(&s, &e, 2.0);
+    CHECK(nk_ui_input_set_confirm_east(&s.input, true, g_out, NK_UI_INPUT_MAX_EVENTS) == 1u &&
+              !g_out[0].down, "an Enter that made the change is let go too");
+    e = key_event(SDLK_RETURN, false, false, 0);
+    CHECK(tr(&s, &e, 2.05) == 0u, "and its release is no press");
+    e = key_event(SDLK_RETURN, true, false, 0);
+    n = tr(&s, &e, 2.1);
+    CHECK(n == 1u && g_out[0].type == NK_UI_EV_ACTIVATE && g_out[0].down, "Enter still confirms");
+    e = key_event(SDLK_RETURN, false, false, 0);
+    (void)tr(&s, &e, 2.15);
+    e = key_event(SDLK_ESCAPE, true, false, 0);
+    n = tr(&s, &e, 2.2);
+    CHECK(n == 1u && g_out[0].type == NK_UI_EV_BACK, "Esc still goes back");
+    e = key_event(SDLK_ESCAPE, false, false, 0);
+    (void)tr(&s, &e, 2.3);
+    e = key_event(SDLK_AC_BACK, true, false, 0);
+    n = tr(&s, &e, 2.4);
+    CHECK(n == 1u && g_out[0].type == NK_UI_EV_BACK, "so does the system's Back");
+    e = key_event(SDLK_AC_BACK, false, false, 0);
+    (void)tr(&s, &e, 2.5);
+
+    /* A remote, which SDL reports as a pad with no stick and no hat, and a pad beside it. */
+    if (!SDL_InitSubSystem(SDL_INIT_GAMEPAD)) {
+        printf("SKIP the remote's OK key: no SDL gamepad subsystem: %s\n", SDL_GetError());
+        return 1;
+    }
+    {
+        SDL_VirtualJoystickDesc desc;
+        SDL_JoystickID remote;
+        SDL_JoystickID full;
+        SDL_Gamepad *remote_pad;
+        SDL_Gamepad *full_pad;
+        SDL_INIT_INTERFACE(&desc);
+        desc.type = SDL_JOYSTICK_TYPE_GAMEPAD;
+        desc.nbuttons = SDL_GAMEPAD_BUTTON_COUNT;
+        desc.button_mask = (1u << SDL_GAMEPAD_BUTTON_COUNT) - 1u;
+        desc.name = "Focus test remote";
+        remote = SDL_AttachVirtualJoystick(&desc);
+        desc.naxes = SDL_GAMEPAD_AXIS_COUNT;
+        desc.axis_mask = (1u << SDL_GAMEPAD_AXIS_COUNT) - 1u;
+        desc.name = "Focus test pad";
+        full = SDL_AttachVirtualJoystick(&desc);
+        remote_pad = remote != 0u ? SDL_OpenGamepad(remote) : NULL;
+        full_pad = full != 0u ? SDL_OpenGamepad(full) : NULL;
+        CHECK(remote_pad != NULL && full_pad != NULL, "two virtual pads");
+        e = pad_button(SDL_GAMEPAD_BUTTON_SOUTH, true);
+        e.gbutton.which = remote;
+        n = tr(&s, &e, 3.0);
+        CHECK(n == 2u && g_out[1].type == NK_UI_EV_ACTIVATE, "a remote's OK key still confirms");
+        CHECK(!nk_ui_sdl_input_confirm_east(&s), "and the prompts show its own keys");
+        e.type = SDL_EVENT_GAMEPAD_BUTTON_UP;
+        e.gbutton.down = false;
+        (void)tr(&s, &e, 3.1);
+        e = pad_button(SDL_GAMEPAD_BUTTON_SOUTH, true);
+        e.gbutton.which = full;
+        n = tr(&s, &e, 3.2);
+        CHECK(n == 2u && g_out[1].type == NK_UI_EV_BACK, "an open controller follows the choice");
+        CHECK(nk_ui_sdl_input_confirm_east(&s), "and so do its prompts");
+        SDL_CloseGamepad(remote_pad);
+        SDL_CloseGamepad(full_pad);
+        SDL_DetachVirtualJoystick(remote);
+        SDL_DetachVirtualJoystick(full);
+    }
+    SDL_QuitSubSystem(SDL_INIT_GAMEPAD);
+    return 1;
 }
 
 static int test_sdl_translation(void) {
@@ -2964,7 +3114,7 @@ static int test_sdl_translation(void) {
 
 static int run_sdl_leg(void) {
 #ifdef NK_UI_WITH_SDL3
-    if (!test_sdl_translation()) {
+    if (!test_sdl_translation() || !test_sdl_confirm_button()) {
         return 1;
     }
     puts("nk_ui SDL input translation passed");
@@ -3010,7 +3160,7 @@ int main(int argc, char **argv) {
         !test_prompt_style_follows_device() || !test_touch_input() ||
         !test_utf8() || !test_label_table() || !test_prompt_bounds() ||
         !test_prompt_shapes_fallback() || !test_prompt_labels() || !test_prompt_images() ||
-        !test_glyph_goldens()) {
+        !test_prompts_with_confirm_on_the_east_button() || !test_glyph_goldens()) {
         return 1;
     }
     puts("nk_ui focus graph, input model, label table, prompt glyph goldens and images passed");

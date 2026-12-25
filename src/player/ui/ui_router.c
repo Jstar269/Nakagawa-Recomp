@@ -183,6 +183,7 @@ void player_ui_apply_display(NkUi *ui, NkUiViewport *viewport, const PlayerUiDis
     prefs.reduce_motion = display->reduce_motion;
     prefs.high_contrast_focus = display->high_contrast_focus;
     prefs.prompt_style = prompt_style;
+    prefs.confirm_east = display->confirm_east;
     prefs.touch = display->touch;
     nk_ui_set_prefs(ui, &prefs);
 }

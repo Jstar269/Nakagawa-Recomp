@@ -2974,6 +2974,8 @@ class NativePlayerUiTests(unittest.TestCase):
                 "scratch": str(scratch),
                 "portable_marker_moved": marker_moved.is_set(),
                 "profile_exists": profile.is_file(),
+                "pad_mappings": next((path.read_text(encoding="utf-8")
+                                      for path in scratch.rglob("gamecontrollerdb.txt")), None),
                 "profile_text": profile.read_text(encoding="utf-8") if profile.is_file() else "",
                 "stdout": completed.stdout,
                 "wall_seconds": wall_seconds,
@@ -9088,6 +9090,220 @@ class NativePlayerUiTests(unittest.TestCase):
                                    "WAIT_MS=150"))
         self.assertEqual(self.screens(out), self.screens(direct),
                          "the library behind Settings asks nothing")
+
+    # A made-up controller SDL has no layout for, one step of its setup after another: buttons 1,
+    # 2, 0 and 3, the hat, the shoulders, two triggers that rest at an end, Select and Start, two
+    # sticks (the left one upside down), then no stick clicks and no Home button.
+    @staticmethod
+    def joy_press(button: int) -> tuple[str, ...]:
+        return (f"JOY_DOWN={button}", f"JOY_UP={button}", "WAIT_MS=260")
+
+    @staticmethod
+    def joy_push(axis: int, value: int, rest: int = 0) -> tuple[str, ...]:
+        return (f"JOY_AXIS={axis}:{value}", f"JOY_AXIS={axis}:{rest}", "WAIT_MS=260")
+
+    # From the Controls page's first button up to the offer beside CONTROLLER and KEYBOARD.
+    TO_PAD_SETUP = ("WAIT_MS=100", "KEY_UP", "KEY_RIGHT", "KEY_RIGHT", "WAIT_MS=60")
+
+    @staticmethod
+    def pad_setup_states(run: dict[str, object]) -> list[str]:
+        frames = run["frames"]
+        assert isinstance(frames, list)
+        return [state for state, _ in itertools.groupby(frame["pad_setup"] for frame in frames)]
+
+    def test_next_ui_sets_up_a_controller_sdl_does_not_know(self) -> None:
+        """#2576: a controller with no known layout does nothing, and the Controls page offers to
+        set it up: its presses answer the steps, the keyboard skips what it lacks, the layout is
+        saved, and the controller then works at once. Failing before: nothing said why it was
+        dead."""
+        steps = self.joy_press(1) + self.joy_press(2) + self.joy_press(0) + self.joy_press(3)
+        for bit in (1, 4, 8, 2):
+            steps += (f"JOY_HAT={bit}", "JOY_HAT=0", "WAIT_MS=260")
+        steps += self.joy_press(4) + self.joy_press(5)
+        steps += self.joy_push(2, 32767, -32768) + self.joy_push(5, 32767, -32768)
+        steps += self.joy_press(8) + self.joy_press(9)
+        steps += self.joy_push(0, 32767) + self.joy_push(1, -32768)
+        steps += self.joy_push(3, 32767) + self.joy_push(4, 32767)
+        run = self.next_ui_run(
+            "controller", ("JOY_PLUG=1", "JOY_AXIS=2:-32768", "JOY_AXIS=5:-32768") +
+            self.TO_PAD_SETUP + ("KEY_RETURN", "WAIT_MS=1400") + steps +
+            ("KEY_RIGHT", "KEY_RETURN", "WAIT_MS=60", "KEY_RETURN", "WAIT_MS=60", "KEY_RETURN",
+             "WAIT_MS=200",
+             # It is a controller now: its hat moves the focus, and its right button, held, goes back.
+             "JOY_HAT=4", "JOY_HAT=0", "JOY_DOWN=2", "WAIT_MS=1300", "JOY_UP=2", "WAIT_MS=100"),
+            timeout=60)
+        frames = run["frames"]
+        assert isinstance(frames, list)
+        stdout = str(run["stdout"])
+        self.assertIn("A controller with no known layout is connected", stdout)
+        offers = [offer for offer, _ in itertools.groupby(f["pad_setup_offer"] for f in frames)]
+        self.assertEqual(offers[-2:], ["1", "2"], "then it can be set up again")
+        self.assertEqual([f["pad_connected"] for f in frames if f["pad_setup"] == "2:0"][0], "0")
+        states = self.pad_setup_states(run)
+        self.assertEqual([state for state in states if state.startswith("2:")],
+                         [f"2:{step}" for step in range(21)], "each input answered one step")
+        self.assertIn("A controller's layout is saved in gamecontrollerdb.txt", stdout)
+        self.assertEqual(frames[-1]["pad_connected"], "1")
+        self.assertEqual([view for view, _ in self.screens(run)], ["controller", "settings"])
+        lines = str(run["pad_mappings"]).splitlines()
+        self.assertEqual(len(lines), 1, lines)
+        self.assertRegex(lines[0], r"^[0-9a-f]{32},Player UI test joystick,"
+                         r"a:b1,b:b2,x:b0,y:b3,dpup:h0\.1,dpdown:h0\.4,dpleft:h0\.8,dpright:h0\.2,"
+                         r"leftshoulder:b4,rightshoulder:b5,lefttrigger:a2,righttrigger:a5,"
+                         r"back:b8,start:b9,leftx:a0,lefty:a1~,rightx:a3,righty:a4,platform:\w+,$")
+
+        # The next start reads the file, with a comment and a broken line a person left in it.
+        again = self.next_ui_run(
+            "controller", ("JOY_PLUG=1", "WAIT_MS=100", "JOY_HAT=4", "JOY_HAT=0", "WAIT_MS=100"),
+            config_files={"gamecontrollerdb.txt": f"# mine\nnot a mapping\n{lines[0]}\n"})
+        frames = again["frames"]
+        assert isinstance(frames, list)
+        self.assertIn("1 controller layout(s) from gamecontrollerdb.txt", str(again["stdout"]))
+        self.assertIn("gamecontrollerdb.txt line 2 is not used", str(again["stderr"]))
+        self.assertEqual((frames[-1]["pad_connected"], frames[-1]["pad_setup_offer"]), ("1", "2"))
+        self.assertEqual(len(self.focus_trail(again)), 2, "its D-pad moved the focus")
+
+    @staticmethod
+    def setup_stop_lines(run: dict[str, object]) -> list[str]:
+        """What the setup page said skips and cancels, each time it changed."""
+        return re.findall(r"^\[PLAYER_UI_TEST\] next_ui_pad_setup_stop (.*?)\r?$", str(run["stdout"]), re.M)
+
+    def known_pad(self) -> dict[str, str]:
+        """gamecontrollerdb.txt with a layout for the made-up controller, whose GUID SDL makes."""
+        begin = ("JOY_PLUG=1",) + self.TO_PAD_SETUP + ("KEY_RETURN", "WAIT_MS=1400")
+        run = self.next_ui_run("controller", begin + self.joy_press(1) + self.joy_press(2) +
+                               ("KEY_RIGHT",) + ("KEY_RETURN", "WAIT_MS=40") * 19 + ("WAIT_MS=100",))
+        fields = str(run["pad_mappings"]).strip().split(",")
+        self.assertEqual(fields[2:4], ["a:b1", "b:b2"], fields)
+        self.assertEqual(self.setup_stop_lines(run), [
+            "This controller doesn't work here yet. To cancel, use the keyboard, mouse or touch, or wait a minute.",
+            "Hold the bottom button to skip, or the right one to cancel."])
+        buttons = "a:b1,b:b2,dpup:h0.1,dpdown:h0.4,dpleft:h0.8,dpright:h0.2"
+        return {"gamecontrollerdb.txt": f"{fields[0]},{fields[1]},{buttons},{fields[-2]},\n"}
+
+    # The same way as TO_PAD_SETUP, and the press on "Set up again", with the controller alone.
+    JOY_SET_UP_AGAIN = ("JOY_PLUG=1", "WAIT_MS=100", "JOY_HAT=1", "JOY_HAT=0", "JOY_HAT=2", "JOY_HAT=0",
+                        "JOY_HAT=2", "JOY_HAT=0", "WAIT_MS=60", "JOY_DOWN=1", "JOY_UP=1",
+                        "WAIT_MS=1400")
+    # From wherever the focus is to the first binding, which the bottom button then waits for.
+    JOY_BIND_FIRST = ("WAIT_MS=200", "JOY_HAT=4", "JOY_HAT=0", "WAIT_MS=60", "JOY_DOWN=1", "JOY_UP=1",
+                      "WAIT_MS=100")
+
+    def test_next_ui_pad_setup_with_the_controller_alone(self) -> None:
+        """#2576: "Set up again" pressed with the controller itself. It cancels with its right
+        button held, and finishes with its bottom one held for the Home button it lacks; Esc ends it
+        too. After each the first press counts. Failing before: that press was lost, because the
+        launcher never saw the one that started the setup let go, and without a keyboard a
+        controller that lacks a button could not finish."""
+        known = self.known_pad()
+        begin = self.JOY_SET_UP_AGAIN
+        two = self.joy_press(1) + self.joy_press(2)
+        answers = two + self.joy_press(0) + self.joy_press(3)
+        for bit in (1, 4, 8, 2):
+            answers += (f"JOY_HAT={bit}", "JOY_HAT=0", "WAIT_MS=260")
+        for button in range(4, 10):
+            answers += self.joy_press(button)
+        for axis in (0, 1, 3, 4):
+            answers += self.joy_push(axis, 32767)
+        answers += self.joy_press(10) + self.joy_press(11)
+        for name, events, last in (
+                ("Esc", ("KEY_ESCAPE",), "2:0"),
+                # Held on after it cancelled, the button goes nowhere back.
+                ("cancel", two + ("JOY_DOWN=2", "WAIT_MS=2600", "JOY_UP=2"), "3:2"),
+                ("skip", answers + ("JOY_DOWN=1", "WAIT_MS=1300", "JOY_UP=1", "WAIT_MS=260"), "3:21")):
+            with self.subTest(end=name):
+                run = self.next_ui_run("controller", begin + events + self.JOY_BIND_FIRST,
+                                       config_files=known, timeout=60)
+                frames = run["frames"]
+                assert isinstance(frames, list)
+                states = self.pad_setup_states(run)
+                self.assertEqual(states[-2:], [last, "0:0"], states)
+                self.assertEqual(self.setup_stop_lines(run)[0],
+                                 "To cancel, use the keyboard, mouse or touch, or wait a minute.",
+                                 "it did work here until now")
+                self.assertEqual([view for view, _ in self.screens(run)], ["controller"])
+                self.assertEqual(frames[-1]["controller_capturing"], "1",
+                                 "the first press after the setup counts")
+                line = str(run["pad_mappings"]).strip()
+                if name == "skip":
+                    self.assertIn("leftstick:b10,rightstick:b11,platform:", line)
+                else:
+                    self.assertEqual(line, known["gamecontrollerdb.txt"].strip(), "nothing is written")
+
+    def test_next_ui_pad_setup_stops_and_leaves_no_file(self) -> None:
+        """#2576: Esc, a click on another page and unplugging the controller each end the setup,
+        and nothing is written. Without such a controller there is no offer, and without a file
+        nothing about one in the log."""
+        begin = ("JOY_PLUG=1",) + self.TO_PAD_SETUP + ("KEY_RETURN", "WAIT_MS=1200")
+        begin += self.joy_press(1)
+        for end, view in ((("KEY_ESCAPE",), "controller"), (("JOY_PLUG=0",), "controller"),
+                          (("KEY_Q",), "about"), (("KEY_RETURN",), "controller")):
+            with self.subTest(end=end):
+                run = self.next_ui_run("controller", begin + end + ("WAIT_MS=150",))
+                frames = run["frames"]
+                assert isinstance(frames, list)
+                self.assertIn("2:1", self.pad_setup_states(run))
+                self.assertEqual(frames[-1]["pad_setup"], "0:0")
+                if view == "controller":
+                    self.assertEqual(frames[-1]["view"], view)
+                self.assertIsNone(run["pad_mappings"])
+        none = self.next_ui_run("controller", ("WAIT_MS=100",))
+        frames = none["frames"]
+        assert isinstance(frames, list)
+        self.assertEqual({f["pad_setup_offer"] for f in frames}, {"0"})
+        self.assertNotIn("gamecontrollerdb", str(none["stdout"]) + str(none["stderr"]))
+
+    # From the Controls page's first button to the one that names the menus' select button.
+    TO_CONFIRM_BUTTON = ("PAD_DPAD_DOWN",) * 7 + ("WAIT_MS=100",)
+
+    def test_next_ui_confirm_button_is_chosen_with_the_controller_alone(self) -> None:
+        """#2576: on the Controls page the controller chooses which of its buttons selects. The
+        press that changes it counts once, its long hold and release go nowhere, and from then
+        on the right button selects and the bottom one goes back, saved for the next start.
+        Failing before: there was no such button, and the bottom one always selected."""
+        changed = self.next_ui_run(
+            "controller", ("WAIT_MS=100",) + self.TO_CONFIRM_BUTTON +
+            ("PAD_SOUTH_HOLD", "WAIT_MS=1400", "PAD_SOUTH_UP", "WAIT_MS=100"))
+        self.assertEqual([view for view, _ in self.screens(changed)], ["controller"],
+                         "the bottom button held through the change is no held Back")
+        settings = changed["settings"]
+        assert isinstance(settings, dict)
+        self.assertEqual(settings.get("confirm_button"), "east", "changed once, and saved")
+        round_trip = self.next_ui_run(
+            "controller", ("WAIT_MS=100",) + self.TO_CONFIRM_BUTTON +
+            ("PAD_SOUTH_HOLD", "WAIT_MS=50", "PAD_SOUTH_UP", "WAIT_MS=50",
+             # The bottom button goes back when held, as the right one did.
+             "PAD_SOUTH_HOLD", "WAIT_MS=1400", "PAD_SOUTH_UP", "WAIT_MS=100",
+             # The right one selects: Settings' Controls row opens the page again, and changes
+             # the choice back.
+             "PAD_EAST", "WAIT_MS=100") + self.TO_CONFIRM_BUTTON +
+            ("PAD_EAST_HOLD", "WAIT_MS=1400", "PAD_EAST_UP", "WAIT_MS=100"))
+        self.assertEqual([view for view, _ in self.screens(round_trip)],
+                         ["controller", "settings", "controller"])
+        settings = round_trip["settings"]
+        assert isinstance(settings, dict)
+        self.assertEqual(settings.get("confirm_button"), "south")
+
+    def test_next_ui_confirm_button_from_the_saved_settings(self) -> None:
+        """#2576: a start with the right button chosen: it selects and the bottom one goes back
+        from the first page on, Start still opens Settings, and the keyboard is as it was."""
+        east: dict[str, object] = {"confirm_button": "east"}
+        pad = self.next_ui_run(
+            "library", ("WAIT_MS=600", "PAD_EAST", "WAIT_MS=300", "PAD_SOUTH", "WAIT_MS=300",
+                        "PAD_START", "WAIT_MS=100", "PAD_SOUTH", "WAIT_MS=100"),
+            library_titles=1, settings=east)
+        keys = self.next_ui_run(
+            "library", ("WAIT_MS=600", "KEY_RETURN", "WAIT_MS=300", "KEY_ESCAPE", "WAIT_MS=300",
+                        "KEY_S", "WAIT_MS=100", "KEY_ESCAPE", "WAIT_MS=100"),
+            library_titles=1, settings=east)
+        self.assertEqual(self.screens(pad), self.screens(keys))
+        self.assertGreater(len(self.screens(pad)), 4, self.screens(pad))
+        # The first run's setup, before anyone could choose: the bottom button goes on.
+        wizard = self.next_ui_run("wizard", ("WAIT_MS=100", "PAD_SOUTH", "WAIT_MS=150"))
+        enter = self.next_ui_run("wizard", ("WAIT_MS=100", "KEY_RETURN", "WAIT_MS=150"))
+        self.assertEqual(self.screens(wizard), self.screens(enter))
+        self.assertEqual(wizard["frames"][-1]["wizard_step"],  # type: ignore[index]
+                         enter["frames"][-1]["wizard_step"])  # type: ignore[index]
 
     def test_next_ui_controls_page_goes_back_when_b_is_held(self) -> None:
         """B held for a second is the pad's way out of the Controls page. Held for less, or

@@ -41,8 +41,9 @@ uint32_t nk_ui_repeat_interval_ms(const NkUiRepeatConfig *config, NkUiRepeatRate
 /* Input model                                                          */
 /* ------------------------------------------------------------------ */
 
-/* Logical buttons every device maps onto. Confirm is positional SOUTH, Back is EAST,
-   Options is WEST and Details is NORTH, whatever the pad prints on them. */
+/* Logical buttons every device maps onto. On a pad they are positions, whatever it prints on
+   them: Confirm is SOUTH and Back is EAST, or the other way round with
+   nk_ui_input_set_confirm_east; Options is WEST and Details is NORTH. */
 typedef enum {
     NK_UI_BTN_UP = 0,
     NK_UI_BTN_DOWN,
@@ -119,12 +120,20 @@ typedef struct {
     int pad_ids[NK_UI_INPUT_MAX_PADS];       /* connected pads, oldest first */
     NkUiPadFamily pad_families[NK_UI_INPUT_MAX_PADS];
     size_t pad_count;
+    bool confirm_east;         /* a pad's east button confirms and its south one goes back */
 } NkUiInput;
 
 void nk_ui_input_init(NkUiInput *input);
 void nk_ui_input_set_repeat_rate(NkUiInput *input, NkUiRepeatRate rate);
 /* Releases everything held (focus loss, pad removed): no stale repeat survives. */
 void nk_ui_input_reset(NkUiInput *input);
+/* Which face button of a pad confirms in Nakagawa's own menus: south (false, the default) or
+   east; the other one goes back (#2576). Keys, the system's Back and a remote's keys stay as
+   they are. When the choice changes, a Confirm or Back held down is let go: a pad's button does
+   the other job from now on, so the release still to come must not end, and a stuck press must
+   not swallow, a press made after the change. Writes the NK_UI_EV_ACTIVATE release of a held
+   Confirm. */
+size_t nk_ui_input_set_confirm_east(NkUiInput *input, bool east, NkUiEvent *out, size_t cap);
 
 /* Every function below writes at most `cap` events to `out` and returns the count.
    Presses carry down=true. Releases are reported only for NK_UI_EV_ACTIVATE (down=false),
@@ -256,6 +265,12 @@ typedef enum {
     NK_UI_PROMPT_ACT_COUNT
 } NkUiPromptAction;
 
+/* The action whose glyph is the button that does `action` now: with confirm on the pad's east
+   button (NkUiPrefs.confirm_east) CONFIRM and BACK change places, in every style but the
+   keyboard's. */
+NkUiPromptAction nk_ui_prompt_face(NkUiPromptStyle style, NkUiPromptAction action,
+                                   bool confirm_east);
+
 /* The text drawn inside the glyph (a letter or a key name), or NULL when the glyph is
    pure geometry. The strings are static. */
 const char *nk_ui_prompt_text(NkUiPromptStyle style, NkUiPromptAction action);
@@ -280,8 +295,8 @@ typedef struct {
 
 /* The embedded Kenney glyph (nk_ui_assets.h name, "input-prompts/<file>.png")
    for a style and action, or NULL for NK_UI_PROMPT_NEUTRAL, which keeps its
-   project-drawn dots. Confirm and back follow the button position, as the
-   input model does: confirm is the south button, so a pad with A east shows B. */
+   project-drawn dots. CONFIRM is the south button and BACK the east one, so a pad
+   with A east shows B for CONFIRM; nk_ui_prompt_face gives the button to ask for. */
 const char *nk_ui_prompt_asset_name(NkUiPromptStyle style, NkUiPromptAction action);
 
 /* Every glyph image a host can hand nk_ui_set_prompt_images. */
@@ -336,6 +351,14 @@ void nk_ui_sdl_input_set_event_origin(NkUiSdlInput *state, float x, float y);
 /* Converts an SDL_GetGamepadButtonLabel value (an SDL_GamepadButtonLabel) to the
    project vocabulary. Unknown values give NK_UI_LABEL_UNKNOWN. */
 NkUiButtonLabel nk_ui_sdl_button_label(int sdl_gamepad_button_label);
+/* The face button whose job `sdl_button` (an SDL_GamepadButton) of the pad `which` does in the
+   menus: SOUTH confirms and EAST goes back, so with confirm on the east button the two change
+   places (nk_ui_input_set_confirm_east). Any other button is itself, and so are the two of a
+   remote, which SDL reports as a pad with no sticks and no hat. For a host that answers a button
+   before the UI sees it. */
+int nk_ui_sdl_input_face(const NkUiSdlInput *state, uint32_t which, int sdl_button);
+/* NkUiPrefs.confirm_east for the device in use: the choice, unless a remote is that device. */
+bool nk_ui_sdl_input_confirm_east(const NkUiSdlInput *state);
 /* Translates one SDL_Event. Returns the number of events written to out (zero for an
    event this layer does not use, an OS key repeat, or the fullscreen keys F11 and
    Alt+Enter, which stay with the host). Without SDL3 it always returns zero. */

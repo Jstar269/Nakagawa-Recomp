@@ -1705,6 +1705,7 @@ void player_app_settings_init_default(PlayerSettings *settings) {
     settings->master_volume = 80;
     settings->reduce_motion_choice = PLAYER_SYSTEM_CHOICE_AUTO;
     settings->high_contrast_choice = PLAYER_SYSTEM_CHOICE_AUTO;
+    settings->confirm_east = false;
     settings->interface_size_pct = 0;
     settings->text_size_pct = 100;
     settings->ui_sounds = false;
@@ -2547,6 +2548,12 @@ NkResult player_app_load_settings(PlayerApp *app, const char *file_path) {
     (void)player_system_choice_parse(
         nk_json_get_string(nk_json_obj_get(root, "high_contrast_focus")),
         &app->settings.high_contrast_choice);
+    /* A file from before the setting has no key; that, and a word this build does not know,
+       keep the south button. */
+    {
+        const char *confirm = nk_json_get_string(nk_json_obj_get(root, "confirm_button"));
+        app->settings.confirm_east = confirm != NULL && strcmp(confirm, "east") == 0;
+    }
     {
         int64_t size_val = 0;
         if (nk_json_get_int64(nk_json_obj_get(root, "interface_size"), &size_val) &&
@@ -2992,6 +2999,8 @@ NkResult player_app_save_settings(const PlayerApp *app, const char *file_path) {
             player_system_choice_key(app->settings.reduce_motion_choice));
     fprintf(f, "  \"high_contrast_focus\": \"%s\",\n",
             player_system_choice_key(app->settings.high_contrast_choice));
+    fprintf(f, "  \"confirm_button\": \"%s\",\n",
+            app->settings.confirm_east ? "east" : "south");
     fprintf(f, "  \"interface_size\": %d,\n",
             interface_size_valid(app->settings.interface_size_pct)
                 ? app->settings.interface_size_pct : 0);
@@ -3666,6 +3675,12 @@ void player_app_cycle_high_contrast_focus(PlayerApp *app) {
     if (!app) return;
     app->settings.high_contrast_choice =
         player_system_choice_next(app->settings.high_contrast_choice);
+    maybe_persist_settings(app);
+}
+
+void player_app_toggle_confirm_button(PlayerApp *app) {
+    if (!app) return;
+    app->settings.confirm_east = !app->settings.confirm_east;
     maybe_persist_settings(app);
 }
 
@@ -10157,6 +10172,8 @@ void player_app_apply_settings_to_session(const PlayerSettings *settings,
         ? NK_HIGH_CONTRAST_FOCUS_ON
         : settings->high_contrast_choice == PLAYER_SYSTEM_CHOICE_OFF ? NK_HIGH_CONTRAST_FOCUS_OFF
                                                                      : NK_HIGH_CONTRAST_FOCUS_SYSTEM;
+    config->confirm_button = settings->confirm_east ? NK_CONFIRM_BUTTON_EAST
+                                                    : NK_CONFIRM_BUTTON_SOUTH;
 }
 
 /* The NK_INPUT_PROFILE path `game` launches with, written to `out`; `out` is

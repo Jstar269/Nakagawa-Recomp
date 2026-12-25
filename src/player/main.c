@@ -1435,7 +1435,8 @@ static bool player_controls_buttons_shown(const PlayerApp *app) {
     return app->active_view == VIEW_CONTROLLER_SETTINGS &&
            !input_settings_is_capturing(&app->input_settings) &&
            !input_settings_is_calibrating(&app->input_settings) &&
-           !input_settings_aim_is_open(&app->input_settings);
+           !input_settings_aim_is_open(&app->input_settings) &&
+           !input_settings_pad_setup_active(&app->input_settings);
 }
 
 /* Back, from Escape or the controller's East button: one ladder of views, so a
@@ -1449,6 +1450,8 @@ static void player_go_back(PlayerApp *app, SDL_Window *window, bool *running,
     } else if (app->active_view == VIEW_CONTROLLER_SETTINGS) {
         if (from_keyboard && input_settings_is_capturing(&app->input_settings)) {
             input_settings_cancel_capture(&app->input_settings);
+        } else if (input_settings_pad_setup_active(&app->input_settings)) {
+            input_settings_pad_setup_cancel(&app->input_settings);
         } else if (input_settings_is_calibrating(&app->input_settings)) {
             input_settings_cancel_calibration(&app->input_settings);
         } else if (input_settings_aim_is_open(&app->input_settings)) {
@@ -1530,6 +1533,12 @@ static const SDL_Event *player_back_as_escape(const PlayerApp *app, const Player
     escape->key.down = escape->type == SDL_EVENT_KEY_DOWN;
     escape->key.repeat = key && event->key.repeat;
     return escape;
+}
+
+/* Whether a pad button event is of the button that goes back: East, or South with confirm on the
+   east button (#2576). */
+static bool player_pad_goes_back(const PlayerUiNk *next_ui, const SDL_Event *event) {
+    return player_ui_nk_pad_face(next_ui, event) == SDL_GAMEPAD_BUTTON_EAST;
 }
 
 static bool player_dispatch_ui_event(PlayerApp *app, PlayerUiNk *next_ui,
@@ -1728,25 +1737,25 @@ static bool player_dispatch_ui_event(PlayerApp *app, PlayerUiNk *next_ui,
         /* The Controls page is open, drawn or not: a pad's buttons are tried there. B keeps its
            own meaning in the calibration and the mouse aiming settings, below. */
         if (use_next_ui && app->active_view == VIEW_CONTROLLER_SETTINGS &&
-            (event->gbutton.button != SDL_GAMEPAD_BUTTON_EAST ||
+            (!player_pad_goes_back(next_ui, event) ||
              player_controls_buttons_shown(app))) {
-            if (event->gbutton.button == SDL_GAMEPAD_BUTTON_EAST) {
+            if (player_pad_goes_back(next_ui, event)) {
                 nk_pad_hold_press(&s_pad_back_hold, event->gbutton.which, SDL_GetTicks());
             }
             return player_ui_nk_try_pad_button(next_ui, event);
         }
-        if (use_next_ui && !(event->gbutton.button == SDL_GAMEPAD_BUTTON_EAST &&
+        if (use_next_ui && !(player_pad_goes_back(next_ui, event) &&
                              !player_view_is_library(app->active_view))) {
             return player_ui_nk_handle_event(next_ui, event);
         }
-        if (event->gbutton.button == SDL_GAMEPAD_BUTTON_EAST &&
+        if (player_pad_goes_back(next_ui, event) &&
             !player_view_is_library(app->active_view)) {
             player_go_back(app, window, running, false);
         }
         return true;
     case SDL_EVENT_GAMEPAD_BUTTON_UP:
         if (event->gbutton.button == SDL_GAMEPAD_BUTTON_BACK) s_pad_select_held = false;
-        if (event->gbutton.button == SDL_GAMEPAD_BUTTON_EAST) s_pad_back_hold.down = false;
+        if (player_pad_goes_back(next_ui, event)) s_pad_back_hold.down = false;
         if (use_next_ui) return player_ui_nk_handle_event(next_ui, event);
         return false;
     case SDL_EVENT_FINGER_MOTION:
@@ -3622,6 +3631,20 @@ static void player_ui_controller_apply(PlayerApp *app, PlayerUiControllerOp op,
         case PLAYER_UI_CONTROLLER_TOGGLE_TOUCH_PAD:
             input_settings_toggle_touch_pad(input);
             break;
+        case PLAYER_UI_CONTROLLER_TOGGLE_CONFIRM:
+            player_app_toggle_confirm_button(app);
+            /* The button held for Back is the other one now. */
+            s_pad_back_hold.down = false;
+            input_settings_set_note(input, app->settings.confirm_east
+                                               ? NK_UI_STR(ADAPTER_CONTROL_MENU_SELECT_RIGHT)
+                                               : NK_UI_STR(ADAPTER_CONTROL_MENU_SELECT_BOTTOM));
+            break;
+        case PLAYER_UI_CONTROLLER_SETUP_SKIP:
+            (void)input_settings_pad_setup_skip(input);
+            break;
+        case PLAYER_UI_CONTROLLER_SETUP_CANCEL:
+            input_settings_pad_setup_cancel(input);
+            break;
         case PLAYER_UI_CONTROLLER_CALIBRATION_FINISH:
             (void)input_settings_finish_calibration_extremes(input);
             break;
@@ -3631,6 +3654,7 @@ static void player_ui_controller_apply(PlayerApp *app, PlayerUiControllerOp op,
         case PLAYER_UI_CONTROLLER_CALIBRATION_CANCEL:
             input_settings_cancel_calibration(input);
             break;
+        case PLAYER_UI_CONTROLLER_SETUP_START:   /* player_pad_setup_begin, which has the joystick */
         case PLAYER_UI_CONTROLLER_NONE:
         default:
             break;
@@ -3690,6 +3714,8 @@ static bool player_ui_action_names_game(const PlayerUiAction *action) {
     }
 }
 
+static void player_pad_setup_begin(PlayerRun *run);
+
 static void player_ui_nk_apply_action(PlayerRun *run, PlayerApp *app,
                                      const PlayerUiAction *action) {
     int index;
@@ -3729,6 +3755,10 @@ static void player_ui_nk_apply_action(PlayerRun *run, PlayerApp *app,
         return;
     }
     if (action->kind == PLAYER_UI_ACTION_CONTROLLER) {
+        if ((PlayerUiControllerOp)action->primary == PLAYER_UI_CONTROLLER_SETUP_START) {
+            player_pad_setup_begin(run);
+            return;
+        }
         player_ui_controller_apply(app, (PlayerUiControllerOp)action->primary,
                                    action->title_index);
         return;
@@ -6867,6 +6897,10 @@ struct PlayerRun {
     bool applied_launcher_fullscreen;
     bool launcher_handoff_attempted;
     SDL_Gamepad *gamepad;
+    /* A controller SDL has no layout for (#2576): the one the Controls page offers to set up,
+       and while it is set up, the open joystick. */
+    SDL_JoystickID setup_offered;
+    SDL_Joystick *setup_joystick;
     NkAch *achievements;
     /* The bridge is entered from this thread and from the guest-memory channel's frame service
        (player_ach_serve_frame); achievements_lock is the lock it was given, and it also guards
@@ -9614,6 +9648,195 @@ static void player_pad_event(PlayerRun *run, const SDL_Event *event) {
     }
 }
 
+/* ---- Controllers SDL has no layout for (#2576) ---- */
+
+static const char *player_pad_mapping_add(void *user, const char *line) {
+    (void)user;
+    return SDL_AddGamepadMapping(line) < 0 ? SDL_GetError() : NULL;
+}
+
+/* The layouts the Controls page wrote, and those a person put in the file themselves. */
+static void player_pad_mappings_load(void) {
+    char path[NK_MAX_PATH];
+    if (nk_pad_mappings_path(path, sizeof(path)) != NK_OK) return;
+    const int taken = nk_pad_mappings_load(path, SDL_GetPlatform(), player_pad_mapping_add, NULL,
+                                           stderr, "[PLAYER] ");
+    if (taken > 0) printf("[PLAYER] %d controller layout(s) from " NK_PAD_MAPPINGS_FILE "\n", taken);
+}
+
+static void player_pad_guid(SDL_JoystickID id, char out[33]) {
+    SDL_GUIDToString(SDL_GetJoystickGUIDForID(id), out, 33);
+}
+
+/* A joystick SDL has no layout for that could be a controller: some devices that are none, such
+   as a keyboard's extra keys, are joysticks to the system too. */
+#define PLAYER_PAD_SETUP_MIN_BUTTONS 4
+static bool player_pad_is_unknown(SDL_JoystickID id) {
+    if (SDL_IsGamepad(id)) return false;
+    /* A UI test never sees a joystick of the machine it runs on. */
+    if (PLAYER_UI_TEST_BUILD && !SDL_IsJoystickVirtual(id)) return false;
+    SDL_Joystick *joystick = SDL_OpenJoystick(id);
+    if (!joystick) return false;
+    const bool controller = SDL_GetNumJoystickButtons(joystick) >= PLAYER_PAD_SETUP_MIN_BUTTONS;
+    SDL_CloseJoystick(joystick);
+    return controller;
+}
+
+/* What the Controls page offers: to set up a controller with no layout, or, with none of those,
+   to set up again the one in use when its layout came from the page. */
+static void player_pad_setup_offer(PlayerRun *run) {
+    InputSettingsState *input = &run->app.input_settings;
+    const SDL_JoystickID before = run->setup_offered;
+    int count = 0;
+    SDL_JoystickID *ids = SDL_GetJoysticks(&count);
+    run->setup_offered = 0;
+    input->pad_setup_offer = INPUT_PAD_SETUP_OFFER_NONE;
+    for (int i = 0; ids && i < count && !run->setup_offered; i++) {
+        if (player_pad_is_unknown(ids[i])) run->setup_offered = ids[i];
+    }
+    SDL_free(ids);
+    if (run->setup_offered) {
+        input->pad_setup_offer = INPUT_PAD_SETUP_OFFER_NEW;
+        if (run->setup_offered != before) {
+            printf("[PLAYER] A controller with no known layout is connected; Settings > Controls sets it up\n");
+        }
+    } else if (run->gamepad) {
+        char path[NK_MAX_PATH], guid[33];
+        player_pad_guid(SDL_GetGamepadID(run->gamepad), guid);
+        if (nk_pad_mappings_path(path, sizeof(path)) == NK_OK &&
+            nk_pad_mappings_has(path, guid, SDL_GetPlatform())) {
+            run->setup_offered = SDL_GetGamepadID(run->gamepad);
+            input->pad_setup_offer = INPUT_PAD_SETUP_OFFER_AGAIN;
+        }
+    }
+}
+
+/* As it begins and as it ends: the releases of what the controller holds went to the setup, or
+   will, and a button the launcher believes is down would swallow its next press. */
+static void player_pad_setup_close(PlayerRun *run) {
+    player_ui_nk_let_go(run->next_ui);
+    s_pad_select_held = false;
+    s_pad_back_hold.down = false;
+    input_settings_pad_setup_cancel(&run->app.input_settings);
+    if (run->setup_joystick) SDL_CloseJoystick(run->setup_joystick);
+    run->setup_joystick = NULL;
+}
+
+static void player_pad_setup_begin(PlayerRun *run) {
+    if (!run || !run->setup_offered) return;
+    InputSettingsState *input = &run->app.input_settings;
+    char guid[33];
+    player_pad_setup_close(run);
+    SDL_Joystick *joystick = SDL_OpenJoystick(run->setup_offered);
+    player_pad_guid(run->setup_offered, guid);
+    if (!joystick ||
+        !input_settings_pad_setup_start(input, guid, SDL_GetJoystickName(joystick),
+                                        SDL_GetNumJoystickAxes(joystick),
+                                        SDL_GetNumJoystickButtons(joystick),
+                                        SDL_GetNumJoystickHats(joystick))) {
+        if (joystick) SDL_CloseJoystick(joystick);
+        input_settings_set_note(input, NK_UI_STR(ADAPTER_CONTROL_SETUP_FAILED));
+        input->note_error = true;
+        return;
+    }
+    run->setup_joystick = joystick;
+    input->pad_setup.known = SDL_IsGamepad(run->setup_offered);
+    for (int i = 0; i < SDL_GetNumJoystickAxes(joystick); i++)
+        input_settings_pad_setup_axis(input, i, SDL_GetJoystickAxis(joystick, i));
+    for (int i = 0; i < SDL_GetNumJoystickButtons(joystick); i++)
+        input_settings_pad_setup_button(input, i, SDL_GetJoystickButton(joystick, i));
+    for (int i = 0; i < SDL_GetNumJoystickHats(joystick); i++)
+        input_settings_pad_setup_hat(input, i, SDL_GetJoystickHat(joystick, i));
+}
+
+/* True when the event was the setup's: an input of the controller being set up, which is no
+   press for the launcher, also when SDL already has a layout for it. */
+static bool player_pad_setup_event(PlayerRun *run, const SDL_Event *event) {
+    InputSettingsState *input = &run->app.input_settings;
+    if (event->type == SDL_EVENT_JOYSTICK_ADDED || event->type == SDL_EVENT_JOYSTICK_REMOVED) {
+        if (event->type == SDL_EVENT_JOYSTICK_REMOVED && run->setup_joystick &&
+            event->jdevice.which == SDL_GetJoystickID(run->setup_joystick)) {
+            player_pad_setup_close(run);
+            input_settings_set_note(input, NK_UI_STR(ADAPTER_CONTROL_SETUP_GONE));
+            input->note_error = true;
+        }
+        player_pad_setup_offer(run);
+        return false;
+    }
+    if (event->type == SDL_EVENT_GAMEPAD_ADDED || event->type == SDL_EVENT_GAMEPAD_REMOVED) {
+        player_pad_setup_offer(run);   /* player_pad_event has chosen the controller by now */
+        return false;
+    }
+    if (!run->setup_joystick || !input_settings_pad_setup_active(input)) return false;
+    const SDL_JoystickID id = SDL_GetJoystickID(run->setup_joystick);
+    switch (event->type) {
+    case SDL_EVENT_JOYSTICK_AXIS_MOTION:
+        if (event->jaxis.which != id) return false;
+        input_settings_pad_setup_axis(input, event->jaxis.axis, event->jaxis.value);
+        return true;
+    case SDL_EVENT_JOYSTICK_BUTTON_DOWN:
+    case SDL_EVENT_JOYSTICK_BUTTON_UP:
+        if (event->jbutton.which != id) return false;
+        input_settings_pad_setup_button(input, event->jbutton.button, event->jbutton.down);
+        return true;
+    case SDL_EVENT_JOYSTICK_HAT_MOTION:
+        if (event->jhat.which != id) return false;
+        input_settings_pad_setup_hat(input, event->jhat.hat, event->jhat.value);
+        return true;
+    case SDL_EVENT_GAMEPAD_BUTTON_DOWN:
+    case SDL_EVENT_GAMEPAD_BUTTON_UP: return event->gbutton.which == id;
+    case SDL_EVENT_GAMEPAD_AXIS_MOTION: return event->gaxis.which == id;
+    default: return false;
+    }
+}
+
+/* Every step is answered: SDL takes the layout at once (the controller then connects as any
+   other does), and the file keeps it for the next start and for games. */
+static void player_pad_setup_finish(PlayerRun *run) {
+    InputSettingsState *input = &run->app.input_settings;
+    char line[NK_PAD_MAPPING_LINE_MAX], path[NK_MAX_PATH], note[320];
+    char why[160] = "there is no settings folder";
+    const bool made = input_settings_pad_setup_line(input, SDL_GetPlatform(), line, sizeof(line)) &&
+                      SDL_AddGamepadMapping(line) >= 0;
+    if (!made) {
+        fprintf(stderr, "[PLAYER] The controller's layout was refused: %s\n", SDL_GetError());
+        snprintf(note, sizeof(note), "%s", NK_UI_STR(ADAPTER_CONTROL_SETUP_FAILED));
+    }
+    const bool saved = made && nk_pad_mappings_path(path, sizeof(path)) == NK_OK &&
+                       nk_pad_mappings_save(path, line, why, sizeof(why)) == NK_OK;
+    if (saved) {
+        printf("[PLAYER] A controller's layout is saved in " NK_PAD_MAPPINGS_FILE "\n");
+        snprintf(note, sizeof(note), "%s", NK_UI_STR(ADAPTER_CONTROL_SETUP_DONE));
+    } else if (made) {
+        fprintf(stderr, "[PLAYER] " NK_PAD_MAPPINGS_FILE " is not saved: %s\n", why);
+        snprintf(note, sizeof(note), NK_UI_STR(ADAPTER_CONTROL_SETUP_NOT_SAVED), why);
+    }
+    player_pad_setup_close(run);
+    input_settings_set_note(input, note);
+    input->note_error = !saved;
+    /* SDL's event for the controller it knows now brings the next offer (player_pad_setup_event). */
+}
+
+/* Once a frame. Leaving the page, by any way out, ends it. */
+static void player_frame_pad_setup(PlayerRun *run) {
+    InputSettingsState *input = &run->app.input_settings;
+    if (!run->setup_joystick) return;
+    if (!input_settings_pad_setup_active(input) || run->app.active_view != VIEW_CONTROLLER_SETTINGS) {
+        player_pad_setup_close(run);
+        return;
+    }
+    input_settings_pad_setup_tick(input, (int)(run->frame_delta_ms < 100u ? run->frame_delta_ms : 100u));
+    if (!input_settings_pad_setup_active(input)) {
+        player_pad_setup_close(run);   /* its right button was held */
+    } else if (input->pad_setup.stage == INPUT_PAD_SETUP_DONE) {
+        player_pad_setup_finish(run);
+    } else if (input->pad_setup.stage == INPUT_PAD_SETUP_TIMED_OUT) {
+        player_pad_setup_close(run);
+        input_settings_set_note(input, NK_UI_STR(ADAPTER_CONTROL_SETUP_TIMED_OUT));
+        input->note_error = true;
+    }
+}
+
 /* Whether a pad button event comes from a device that is not the selected one. */
 static bool player_pad_button_is_stale(const PlayerRun *run, const SDL_Event *event) {
     if (event->type != SDL_EVENT_GAMEPAD_BUTTON_DOWN && event->type != SDL_EVENT_GAMEPAD_BUTTON_UP)
@@ -9625,7 +9848,9 @@ static bool player_pad_button_is_stale(const PlayerRun *run, const SDL_Event *ev
 /* Select a controller, start the background jobs and draw the first frame. */
 static void player_loop_start(PlayerRun *run) {
     PlayerApp *app = &run->app;
+    player_pad_mappings_load();
     player_pad_rescan(run, 0);
+    player_pad_setup_offer(run);
     player_package_status_queue_all(app, run->package_status_requested,
                                    run->package_status_force_requested);
     run->last_package_cache_generation =
@@ -9887,6 +10112,7 @@ static void player_frame_events(PlayerRun *run) {
                with a controller attached. */
             if (event.type == SDL_EVENT_GAMEPAD_ADDED || event.type == SDL_EVENT_GAMEPAD_REMOVED)
                 player_pad_event(run, &event);
+            if (player_pad_setup_event(run, &event)) continue;
             /* A press or release queued by a device that lost the selection (a remote the
                controller just replaced) is dropped: it is no one's input now (#4517). */
             if (!player_pad_button_is_stale(run, &event) &&
@@ -10379,6 +10605,7 @@ static void player_frame_game_session(PlayerRun *run) {
     }
 
     player_frame_controls_back(run);
+    player_frame_pad_setup(run);
 
     /* Live input sampling for controller settings monitor (#357) */
     if (run->gamepad) {
@@ -10583,6 +10810,7 @@ static int player_shutdown(PlayerRun *run) {
         SDL_CloseGamepad(run->gamepad);
         run->gamepad = NULL;
     }
+    player_pad_setup_close(run);
     player_ui_test_destroy_target(&run->ui_test, run->renderer);
     player_ui_nk_destroy(run->next_ui);
     SDL_DestroyRenderer(run->renderer);

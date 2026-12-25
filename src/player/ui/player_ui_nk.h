@@ -1195,7 +1195,8 @@ typedef enum {
     PLAYER_UI_CONTROLLER_PAGE_CALIBRATE_REST,      /* step 1: leave the stick alone */
     PLAYER_UI_CONTROLLER_PAGE_CALIBRATE_EXTREMES,  /* step 2: move it to its limits */
     PLAYER_UI_CONTROLLER_PAGE_CALIBRATE_RESULT,    /* step 3: accept or cancel */
-    PLAYER_UI_CONTROLLER_PAGE_AIM                  /* the mouse aiming settings (#1791) */
+    PLAYER_UI_CONTROLLER_PAGE_AIM,                 /* the mouse aiming settings (#1791) */
+    PLAYER_UI_CONTROLLER_PAGE_SETUP                /* a controller SDL has no layout for (#2576) */
 } PlayerUiControllerPage;
 
 /* What a controller settings control asks for (PLAYER_UI_ACTION_CONTROLLER).
@@ -1229,7 +1230,12 @@ typedef enum {
     PLAYER_UI_CONTROLLER_AIM_SMOOTHING_UP,
     PLAYER_UI_CONTROLLER_AIM_INVERT_X,       /* left and right swap */
     PLAYER_UI_CONTROLLER_AIM_INVERT_Y,       /* up and down swap */
-    PLAYER_UI_CONTROLLER_TOGGLE_TOUCH_PAD
+    PLAYER_UI_CONTROLLER_TOGGLE_TOUCH_PAD,
+    PLAYER_UI_CONTROLLER_TOGGLE_CONFIRM,     /* the pad button that selects in the menus (#2576) */
+    /* Setting up a controller SDL has no layout for (#2576) */
+    PLAYER_UI_CONTROLLER_SETUP_START,
+    PLAYER_UI_CONTROLLER_SETUP_SKIP,         /* it has no such button */
+    PLAYER_UI_CONTROLLER_SETUP_CANCEL
 } PlayerUiControllerOp;
 
 #define PLAYER_UI_CONTROLLER_BUTTONS 14u   /* INPUT_CONTROL_DIGITAL_COUNT */
@@ -1271,6 +1277,18 @@ typedef struct {
     bool offer_scope;               /* a game is selected, so the choice is offered */
     bool offer_touch_pad;           /* the host has an on-screen pad */
     bool touch_pad_on;
+    bool confirm_east;              /* the pad's east button selects in Nakagawa's menus */
+    /* A controller SDL has no layout for (#2576): what the mapping page offers, and on the setup
+       page the step it is on. */
+    const char *setup_offer;        /* the button's label, or NULL */
+    const char *setup_step;         /* "Set up a controller, 3 of 21" */
+    const char *setup_title;        /* "Press the bottom button" */
+    const char *setup_lead;
+    const char *setup_note;         /* why the last press was not taken, or "Now let go", or NULL */
+    bool setup_note_error;
+    const char *setup_how_to_stop;  /* what skips and cancels on this step */
+    bool setup_can_skip;
+    float setup_fraction;           /* 0-1 of the steps */
     const char *status;             /* a binding's note, a load or save problem, or the pad */
     bool status_error;              /* status is something to fix */
     const char *deadzone;           /* "Dead zone 9%" */
@@ -1753,6 +1771,10 @@ enum {
     PLAYER_UI_ID_CONTROLLER_AIM_INVERT_Y = 0x4635u,
     PLAYER_UI_ID_CONTROLLER_AIM_DONE = 0x4636u,
     PLAYER_UI_ID_CONTROLLER_TOUCH_PAD = NK_UI_ID(NK_UI_ID_SCREEN_CONTROLS, 0x34u),
+    PLAYER_UI_ID_CONTROLLER_CONFIRM = NK_UI_ID(NK_UI_ID_SCREEN_CONTROLS, 0x3Au),
+    PLAYER_UI_ID_CONTROLLER_SETUP = NK_UI_ID(NK_UI_ID_SCREEN_CONTROLS, 0x3Bu),
+    PLAYER_UI_ID_CONTROLLER_SETUP_SKIP = NK_UI_ID(NK_UI_ID_SCREEN_CONTROLS, 0x3Cu),
+    PLAYER_UI_ID_CONTROLLER_SETUP_CANCEL = NK_UI_ID(NK_UI_ID_SCREEN_CONTROLS, 0x3Du),
     PLAYER_UI_ID_CONTROLLER_GLYPH_BASE = 0x4640u,    /* + the control, 0-18; not focusable */
     PLAYER_UI_ID_DEVELOPER_LOG_COPY = 0x4701u,
     PLAYER_UI_ID_DEVELOPER_LOG_SAVE = 0x4702u,
@@ -2214,6 +2236,7 @@ typedef struct {
     int interface_size_pct;    /* NkUiViewport.ui_scale_pct: 0 follows the display */
     int text_size_pct;         /* NkUiViewport.text_size_pct: 100, 125 or 150 (0 is 100) */
     bool touch;                /* NkUiPrefs.touch: the last press was a touch */
+    bool confirm_east;         /* NkUiPrefs.confirm_east: a pad's east button confirms */
 } PlayerUiDisplay;
 
 /* Gives the design system the launcher's display settings and the prompt
@@ -2388,10 +2411,16 @@ void player_ui_nk_hold_sticks(PlayerUiNk *player, bool hold);
 /* A pad button pressed while the Controls page is open, where a pad's buttons are tried: as
    player_ui_nk_handle_event, but it changes no section, opens no Settings and goes nowhere back. */
 bool player_ui_nk_try_pad_button(PlayerUiNk *player, const union SDL_Event *event);
+/* The button whose job a pad button event's button does (nk_ui_sdl_input_face): East goes back
+   and South confirms, whichever of the two the player chose to confirm with (#2576). */
+int player_ui_nk_pad_face(const PlayerUiNk *player, const union SDL_Event *event);
 /* A pad was opened (connected) or went away: the prompt glyphs and the top
    bar's input chip follow it. `which` is the SDL joystick id. NULL player is a
    no-op. */
 void player_ui_nk_note_gamepad(PlayerUiNk *player, uint32_t which, bool connected);
+/* Lets go of everything the launcher holds as pressed, for a host that keeps the releases from it
+   (the controller setup, #2576): the next press of the same button counts. */
+void player_ui_nk_let_go(PlayerUiNk *player);
 /* A key or pad press the player answers itself, before this UI sees it (a shortcut, or
    Esc or B leaving a page): it ends touch input as any press does, so the focus ring shows
    again (#4629). The system's Back keeps touch. NULL player is a no-op. */

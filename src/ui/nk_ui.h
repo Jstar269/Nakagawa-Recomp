@@ -329,6 +329,9 @@ typedef struct {
     bool high_contrast_focus;
     bool reduce_motion;
     NkUiPromptStyle prompt_style;
+    /* A pad's east button confirms and its south one goes back (nk_ui_input_set_confirm_east):
+       the prompts for the two name each other's button. */
+    bool confirm_east;
     NkUiRepeatRate repeat;
     /* The last press was a touch (nk_ui_input_touch_active): the prompt bar draws its
        actions as buttons to tap, with no keys or pad buttons, and no focus ring is drawn

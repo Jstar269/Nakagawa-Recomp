@@ -520,6 +520,10 @@ typedef struct {
        and player_app_high_contrast_focus, which resolve AUTO. */
     PlayerSystemChoice reduce_motion_choice;
     PlayerSystemChoice high_contrast_choice;
+    /* A pad's east button selects in Nakagawa's menus and its south one goes back:
+       "confirm_button" in settings.json, "south" (the default) or "east" (#2576). A game's
+       buttons and the PSP's own dialogs never follow it. */
+    bool confirm_east;
     int interface_size_pct; /* 0 = automatic (the display's scale), or 100, 125, 150, 200 */
     int text_size_pct;      /* 100 Standard, 125 Large, 150 Larger: the type only */
     bool ui_sounds;       /* launcher move/confirm/back sounds; off by default */
@@ -2662,6 +2666,7 @@ void player_app_toggle_vsync(PlayerApp *app);
  * (100%), Large (125%) and Larger (150%). Each change is saved. */
 void player_app_cycle_reduce_motion(PlayerApp *app);
 void player_app_cycle_high_contrast_focus(PlayerApp *app);
+void player_app_toggle_confirm_button(PlayerApp *app);
 void player_app_cycle_interface_size(PlayerApp *app);
 void player_app_cycle_text_size(PlayerApp *app);
 /* "Standard", "Large" or "Larger" for a text size; "Standard" for anything else. */

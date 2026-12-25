@@ -1835,8 +1835,17 @@ Keyboard controls mirror a PSP layout: `X` = Cross/confirm, `Z` = Circle/back, `
 `S` = Triangle, `Q`/`W` = L/R, Enter = Start, Shift = Select, and arrow keys = D-pad. The analog stick is
 `I` (up), `K` (down), `J` (left) and `L` (right); the arrow keys do not move it.
 SDL3 gamepads use the south/east/west/north face buttons as Cross/Circle/Square/Triangle.
+In Nakagawa's own menus the bottom (south) button selects and the right (east) one goes back; **Menu select** in
+**Settings** > **Controller and keyboard** swaps the two there. Games and the PSP's own dialogs don't change.
+A controller that SDL has no layout for does nothing at first. Connect it, open the same page and choose **Set up this
+controller**: Nakagawa asks for its buttons, triggers and sticks one by one, and you skip what it lacks. After the first
+two buttons the controller can do that itself: hold the bottom button to skip, or the right one to cancel. The layout is
+kept in `gamecontrollerdb.txt` in the settings folder and works in the launcher and in games; **Set up again** replaces
+it. The file has SDL's own mapping format, so you can add lines from elsewhere: a line that can't be used is named in
+the log, and a file over 4 MB is not read.
 Short presses are latched until one PSP controller sample consumes them, so normal taps work
-even while a frame is slow.
+even while a frame is slow. On Windows, Settings shows an Xbox Elite Series 2 on a USB cable as
+"Xbox One Controller", because Windows gives Nakagawa the same ID for it as for other Xbox One controllers.
 
 The full `make verify` command needs external trace data that is not in the repository. Missing `CODEGEN_ORACLE`, `MICROTEST_MODULE`, or `MICROTEST_ORACLE` inputs report `NOT_RUN` with a non-zero result. The hardware differential gate is optional: with neither `PSP_HARDWARE_TRACE` nor `LOCAL_COSIM_TRACE` it reports `NOT_RUN` without changing the result, supplying only one fails, and a matching pair reports `STRICT_V2_AGREEMENT` from the traces' own tier metadata, which is not device attestation. Legacy v1 and `PPSSPP_CORROBORATIVE` traces are corroborative only for hardware evidence.
 

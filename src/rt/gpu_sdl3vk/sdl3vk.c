@@ -147,6 +147,17 @@ static void pad_rescan(SDL_JoystickID removed) {
     SDL_free(ids);
 }
 
+/* The layouts of controllers SDL does not know (#2576), which the launcher's Controls page or the
+ * player put in gamecontrollerdb.txt. With no file no mapping function of SDL is called. */
+static const char *pad_mapping_add(void *user, const char *line) {
+    (void)user;
+    return SDL_AddGamepadMapping(line) < 0 ? SDL_GetError() : NULL;
+}
+
+static int pad_mappings_load(const char *path) {
+    return nk_pad_mappings_load(path, SDL_GetPlatform(), pad_mapping_add, NULL, stderr, "sdl3vk: ");
+}
+
 static VkInstance       s_inst;
 static VkSurfaceKHR     s_surf;
 static VkPhysicalDevice s_pdev;
@@ -2342,6 +2353,10 @@ int sdl3vk_init(const char *title) {
     touch_apply_setting();
 
     sdl3vk_init_input_profile();
+    /* A scripted run reads no file of the player's, as with the input profile. */
+    char mappings[NK_MAX_PATH];
+    if (!nk_input_profile_padscript_active() && nk_pad_mappings_path(mappings, sizeof(mappings)) == NK_OK)
+        (void)pad_mappings_load(mappings);
     pad_rescan(0);
     touch_pad_follow_pad();
     fprintf(stderr, "sdl3vk: init ok (%ux%u swapchain, fmt %d, gamepad=%s)\n",

@@ -366,6 +366,7 @@ void nk_overlay_host_open(NkOverlayHost *host, NkOverlayOpenReason reason, uint3
        went to the game's input while it ran. A pad it left closed sends no input, so it is
        not one (#4981); the pad in use is told last, so the prompts follow it. */
     nk_ui_sdl_input_init(&host->input);
+    (void)nk_ui_input_set_confirm_east(&host->input.input, nk_overlay_confirm_east(), NULL, 0u);
     pads = SDL_GetGamepads(&count);
     for (int i = 0; pads != NULL && i < count; ++i) {
         if (pads[i] != pad_in_use && SDL_GetGamepadFromID(pads[i]) != NULL) {
@@ -446,6 +447,11 @@ bool nk_overlay_system_choice(const char *choice, bool system) {
     return system;
 }
 
+bool nk_overlay_confirm_east(void) {
+    const char *choice = getenv("SR_CONFIRM_BUTTON");
+    return choice != NULL && strcmp(choice, "east") == 0;
+}
+
 bool nk_overlay_host_draw(NkOverlayHost *host, SDL_Renderer *renderer, float display_scale,
                           float pixels_per_point, const NkOverlayCanvas *canvas,
                           NkOverlayModel *model, NkOverlayAction *action) {
@@ -477,6 +483,7 @@ bool nk_overlay_host_draw(NkOverlayHost *host, SDL_Renderer *renderer, float dis
     scale = nk_ui_scale_for_viewport(&host->viewport);
     memset(&prefs, 0, sizeof(prefs));
     prefs.prompt_style = nk_ui_input_prompt_style(&host->input.input);
+    prefs.confirm_east = nk_ui_sdl_input_confirm_east(&host->input);
     /* The player's choice, or with it on Automatic the system's setting as it is now. The system
        is asked only then: on Android that is a Java call, which this stack may not make (#5951). */
     const char *motion = getenv("SR_REDUCE_MOTION");
