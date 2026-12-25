@@ -768,6 +768,142 @@ class LibraryBuildTests(unittest.TestCase):
         self.assertEqual(rows[0]["status"], 1)
         self.assertFalse(target.exists(), "a failed decrypt must not leave a reusable final output")
 
+    def test_decrypt_disc_saves_only_a_usable_file(self) -> None:
+        """#5957: an engine that says "ok" and gives a wrong file leaves nothing behind."""
+        from nk_core import iso_inspect
+        encrypted = self.discs / "wrong-output.iso"
+        create_test_iso_with_executables(encrypted, b"~PSP" + b"\0" * 60, disc_id="TEST70068")
+        module = [{"kind": "encrypted", "name": "LIB.PRX",
+                   "members": [["PSP_GAME", "SYSDIR", "EBOOT.BIN"]]}]
+        folder = self.data / "titles" / "TEST70068" / "decrypted"
+        for wrong in (b"not a program", b"", b"\x7fELF" + b"\0" * 60):
+            with self.subTest(wrong=wrong), mock.patch.object(
+                    iso_inspect, "list_disc_module_candidates", return_value=module):
+                rows = decrypt_tool.decrypt_disc(
+                    encrypted, self.data, "TEST70068",
+                    runner=lambda _source, out, wrong=wrong: (out.write_bytes(wrong) * 0, "ok"))
+                self.assertEqual([(row["name"], row["status"], row["code"]) for row in rows],
+                                 [("EBOOT.elf", -1, "VALIDATION_FAILURE"),
+                                  ("LIB.PRX", -1, "VALIDATION_FAILURE")])
+                self.assertIn("wasn't saved", rows[0]["message"])
+                self.assertEqual(list(folder.iterdir()), [])
+
+    def test_a_file_that_comes_while_the_engine_runs_is_kept(self) -> None:
+        """#5957: the look before a decryption that takes seconds said the name was free."""
+        encrypted = self.discs / "late-file.iso"
+        create_test_iso_with_executables(encrypted, b"~PSP" + b"\0" * 60, disc_id="TEST70072")
+        folder = self.data / "titles" / "TEST70072" / "decrypted"
+        target = folder / "EBOOT.elf"
+        usable = build_plain_mips_elf() + b"mine"
+        no_links = mock.patch.object(os, "link", side_effect=OSError("no hard links here"))
+        for mine, expected, links in (
+                (b"MINE", (-1, "OUTPUT_EXISTS", None), contextlib.nullcontext()),
+                (usable, (0, None, True), contextlib.nullcontext()),
+                (b"MINE", (-1, "OUTPUT_EXISTS", None), no_links)):
+            target.unlink(missing_ok=True)
+
+            def runner(_source: Path, out: Path, mine: bytes = mine) -> tuple[int, str]:
+                target.write_bytes(mine)
+                out.write_bytes(build_plain_mips_elf())
+                return 0, "ok"
+
+            with self.subTest(mine=mine, links=links), links:
+                (row,) = decrypt_tool.decrypt_disc(
+                    encrypted, self.data, "TEST70072", runner=runner)
+                self.assertEqual((row["status"], row["code"], row.get("kept")), expected)
+                self.assertEqual(target.read_bytes(), mine)
+                self.assertEqual(list(folder.iterdir()), [target])
+        # A drive without hard links still gets the decrypted file.
+        target.unlink()
+        with no_links:
+            (row,) = decrypt_tool.decrypt_disc(
+                encrypted, self.data, "TEST70072",
+                runner=lambda _source, out: (out.write_bytes(build_plain_mips_elf()) * 0, "ok"))
+        self.assertEqual(row["status"], 0)
+        self.assertEqual(target.read_bytes(), build_plain_mips_elf())
+        self.assertEqual(list(folder.iterdir()), [target])
+
+    def test_a_link_to_a_missing_file_is_kept_and_nothing_is_decrypted(self) -> None:
+        """#5957: the link is the person's, whatever became of the file it names."""
+        encrypted = self.discs / "dangling.iso"
+        create_test_iso_with_executables(encrypted, b"~PSP" + b"\0" * 60, disc_id="TEST70073")
+        target = self.data / "titles" / "TEST70073" / "decrypted" / "EBOOT.elf"
+        target.parent.mkdir(parents=True)
+        try:
+            target.symlink_to(self.root / "missing.elf")
+        except OSError as exc:
+            self.skipTest(f"no symbolic links here: {exc}")
+        runner = mock.Mock(side_effect=AssertionError("nothing to decrypt"))
+        (row,) = decrypt_tool.decrypt_disc(encrypted, self.data, "TEST70073", runner=runner)
+        self.assertEqual((row["status"], row["code"]), (-1, "OUTPUT_EXISTS"))
+        self.assertTrue(target.is_symlink())
+
+    def test_inspect_keeps_my_own_file_and_says_why_it_cannot_be_used(self) -> None:
+        """#5957: a file in the title's folder is never overwritten, usable or not."""
+        import nk_cli
+        encrypted = self.discs / "own-file.iso"
+        create_test_iso_with_executables(encrypted, b"~PSP" + b"\0" * 60, disc_id="TEST70069")
+        target = self.data / "titles" / "TEST70069" / "decrypted" / "EBOOT.elf"
+        target.parent.mkdir(parents=True)
+        decrypt = decrypt_tool.decrypt_disc
+
+        def with_runner(iso: Path, data: Path, disc_id: str, _tool: object) -> list[dict]:
+            def runner(_source: Path, destination: Path) -> tuple[int, str]:
+                destination.write_bytes(build_plain_mips_elf())
+                return 0, "ok"
+            rows: list[dict] = decrypt(iso, data, disc_id, runner=runner)
+            return rows
+
+        for mine, why in ((b"my own file", "it isn't a working PSP program"),
+                          (b"", "it is empty")):
+            target.write_bytes(mine)
+            stderr = io.StringIO()
+            with self.subTest(mine=mine), \
+                    mock.patch.object(decrypt_tool, "decrypt_disc", side_effect=with_runner), \
+                    contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(stderr), \
+                    mock.patch.object(sys, "argv", ["nk_cli.py", "inspect", str(encrypted),
+                                                    "--root", str(self.data)]):
+                nk_cli.main()
+                self.assertEqual(target.read_bytes(), mine)
+                self.assertIn("EBOOT.elf [OUTPUT_EXISTS]", stderr.getvalue())
+                self.assertIn(why, stderr.getvalue())
+
+    def test_no_decrypt_decrypts_nothing_and_the_report_says_so(self) -> None:
+        """#5957: the bring-up ran its own disc check, whatever --no-decrypt said."""
+        from test_psp_decrypt import CC, seal_with_builtin_table, tiny_elf
+        if not CC:
+            self.skipTest("TOOLCHAIN_MISSING: no C compiler on PATH")
+        create_test_iso_with_executables(
+            self.discs / "sealed.iso", seal_with_builtin_table(tiny_elf(b"NK5957")),
+            disc_id="TEST70070")
+        with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
+            self.assertEqual(library_build.main([
+                str(self.discs), "--user-data-root", str(self.data), "--work-dir", str(self.work),
+                "--no-decrypt"]), 0)
+        self.assertEqual(list(self.data.glob("titles/*/decrypted/*")), [])
+        manifest = self.manifest(self.data)
+        record = self.by_source(manifest)["sealed.iso"]
+        self.assertEqual((record["outcome"], record["failure_class"]),
+                         ("BUILD_FAILED", "EXECUTABLE_UNSUPPORTED"))
+        self.assertIs(manifest["settings"]["decrypt"], False)
+        self.assertNotIn("decrypt_step", record)
+        markdown = (self.data / "library-build.md").read_text(encoding="utf-8")
+        self.assertIn("This run decrypted nothing (--no-decrypt).", markdown)
+        log = next(self.work.rglob("bringup-stdout.log")).read_text(encoding="utf-8")
+        self.assertIn("Nothing on this disc was decrypted (--no-decrypt).", log)
+        # The closing line tells the same story: no check ran, so it names none.
+        self.assertIn("EXECUTABLE_UNSUPPORTED", log)
+        self.assertNotIn("disc check", log)
+        self.assertIn("run this again without --no-decrypt", log)
+
+    def test_a_run_without_decryption_drops_an_earlier_decryption_result(self) -> None:
+        self.disc("fail-test70071.iso", "TEST70071")
+        first = self.build(decrypt=lambda *_args: []).run()
+        self.assertIn("decrypt_step", first["titles"][0])
+        self.assertNotIn("decrypted nothing", library_build.render_markdown(first))
+        second = self.build(retry_failed=True).run()
+        self.assertNotIn("decrypt_step", second["titles"][0])
+
     def test_decrypt_input_staging_is_under_the_per_title_data_folder(self) -> None:
         encrypted = self.discs / "staged-input.iso"
         create_test_iso_with_executables(
@@ -803,8 +939,11 @@ class LibraryBuildTests(unittest.TestCase):
              "members": [["PSP_GAME", "SYSDIR", "EBOOT.BIN"]]},
         ]
 
-        def runner(_source: Path, destination: Path) -> tuple[int, str]:
-            destination.write_bytes(b"decrypted")
+        def runner(source: Path, destination: Path) -> tuple[int, str]:
+            # A PRX with no usable e_entry is a working module and not a working program.
+            destination.write_bytes(
+                build_plain_mips_elf() if source.name.startswith("EBOOT.elf")
+                else build_plain_mips_elf(e_type=0xFFA0, vaddr=0, entry=0xFFFFFFFF))
             return 0, "ok"
 
         with mock.patch.object(iso_inspect, "list_disc_module_candidates",
@@ -905,7 +1044,9 @@ class LibraryBuildTests(unittest.TestCase):
         }, disc_id="TEST70062")
 
         def runner(source: Path, destination: Path) -> tuple[int, str]:
-            destination.write_bytes(source.read_bytes())
+            # A usable module, then the bytes that tell the two apart.
+            destination.write_bytes(build_plain_mips_elf(e_type=0xFFA0, vaddr=0)
+                                    + source.read_bytes())
             return 0, "ok"
 
         rows = decrypt_tool.decrypt_disc(disc, self.data, "TEST70062", runner=runner)

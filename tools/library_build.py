@@ -47,6 +47,7 @@ import argparse
 from collections import Counter
 import concurrent.futures
 from datetime import datetime, timezone
+import functools
 import hashlib
 import json
 import os
@@ -194,7 +195,7 @@ class DiscDecryption:
 
 
 def bringup_command(iso: Path, user_data_root: Path, work_dir: Path,
-                    launch_timeout_seconds: int) -> list[str]:
+                    launch_timeout_seconds: int, *, decrypt: bool = True) -> list[str]:
     return [
         sys.executable, str(NK_CLI), "bringup", str(iso),
         "--user-data-root", str(user_data_root),
@@ -202,6 +203,7 @@ def bringup_command(iso: Path, user_data_root: Path, work_dir: Path,
         "--report", str(work_dir / "bringup.json"),
         "--sweep-progress-report", str(work_dir / "bringup-progress.json"),
         "--launch-timeout", str(launch_timeout_seconds),
+        *([] if decrypt else ["--no-decrypt"]),
     ]
 
 
@@ -307,7 +309,7 @@ class LibraryBuild:
                  retry_failed: bool = False, limit: int | None = None,
                  identify_disc: Callable[[Path], dict[str, Any]] = identify,
                  decrypt: Callable[[Path, Path, str], list[dict]] | None = None,
-                 command: Callable[[Path, Path, Path, int], list[str]] = bringup_command,
+                 command: Callable[[Path, Path, Path, int], list[str]] | None = None,
                  log: Callable[[str], None] = print,
                  pause_poll_seconds: float = PAUSE_POLL_SECONDS,
                  dat: disc_verify.RedumpDat | None = None, verify_only: bool = False,
@@ -325,7 +327,8 @@ class LibraryBuild:
         self.limit = limit
         self.identify_disc = identify_disc
         self.decrypt = decrypt
-        self.command = command
+        # Without the disc check here, the bring-up must not run its own either (#5957).
+        self.command = command or functools.partial(bringup_command, decrypt=decrypt is not None)
         self.log = log
         self.pause_poll_seconds = pause_poll_seconds
         self.dat = dat
@@ -566,6 +569,7 @@ class LibraryBuild:
                                "source_commit": self.commit,
                                "decrypt": self.decrypt is not None,
                            }})
+            record.pop("decrypt_step", None)  # an earlier run's; this one may decrypt nothing
         self.write_manifest()
         iso = self.disc_root / record["source"]
         started = time.monotonic()
@@ -738,6 +742,8 @@ def render_markdown(manifest: dict[str, Any]) -> str:
         "",
         f"Discs: {len(titles)}. Started {manifest['started_at']}, updated {manifest['updated_at']}.",
         f"Data folder: `{manifest['user_data_root']}`.",
+        *(["This run decrypted nothing (--no-decrypt)."]
+          if (manifest.get("settings") or {}).get("decrypt") is False else []),
         "",
         "## Outcomes",
         "",
@@ -854,7 +860,8 @@ def main(argv: list[str] | None = None) -> int:
                         help="A file of source keys (one disc path per line, relative to the disc "
                              "folder): build only those discs and keep every other record as it is")
     parser.add_argument("--no-decrypt", action="store_true",
-                        help="Skip the disc check that decrypts each disc's executable and modules")
+                        help="Decrypt nothing: use only decrypted files that are already in the "
+                             "data folder")
     parser.add_argument("--redump-dat", type=Path, default=None,
                         help="A Redump PSP datafile (.dat or Redump's zip) to import into the "
                              "data folder first; without it, the data folder's imported list "

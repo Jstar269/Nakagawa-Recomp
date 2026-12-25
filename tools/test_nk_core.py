@@ -329,12 +329,12 @@ class NkCoreTests(unittest.TestCase):
         # Failing before: an encrypted program stopped bring-up with a bare failure code, a
         # running game that hit the launch limit read as an unexplained failure, and the
         # decryption message said Nakagawa does not decrypt games (the player does).
-        def summary(failure_class: str, **extra: object) -> str:
+        def summary(failure_class: str, *, no_decrypt: bool = False, **extra: object) -> str:
             report: dict[str, Any] = {
                 "preflight_checks": [], "failure_class": failure_class,
                 "issue_numbers": [308], "reached_stage": "inspect"}
             report.update(extra)
-            text: str = nk_cli._bringup_human_summary(report)
+            text: str = nk_cli._bringup_human_summary(report, no_decrypt=no_decrypt)
             return text
 
         decrypt = summary("GUEST_MODULE_DECRYPTION_REQUIRED")
@@ -345,6 +345,13 @@ class NkCoreTests(unittest.TestCase):
             self.assertNotIn("--decrypt-with-disc-check", text)
             self.assertNotIn("open this disc in the player", text)
             self.assertIn("named above", text)
+            self.assertIn("--user-data-root", text)
+        # With --no-decrypt no check ran and nothing is named above (#5957).
+        for failure_class in ("EXECUTABLE_UNSUPPORTED", "GUEST_MODULE_DECRYPTION_REQUIRED"):
+            text = summary(failure_class, no_decrypt=True)
+            self.assertNotIn("disc check", text)
+            self.assertNotIn("named above", text)
+            self.assertIn("decrypted nothing (--no-decrypt)", text)
             self.assertIn("--user-data-root", text)
         running = summary("LAUNCH_TIMEOUT", reached_stage="launch",
                           presentation={"frame_submissions": 310})

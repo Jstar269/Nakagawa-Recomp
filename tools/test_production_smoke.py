@@ -4228,6 +4228,7 @@ class TestSanitizedBringup(unittest.TestCase):
         package_build=None,
         data_root: Path | None = None,
         decrypt_with_disc_check: bool = False,
+        no_decrypt: bool = False,
         printed: list[str] | None = None,
     ):
         work_dir = work_root / "work"
@@ -4258,6 +4259,8 @@ class TestSanitizedBringup(unittest.TestCase):
             args.user_data_root = str(data_root)
         if decrypt_with_disc_check:
             args.decrypt_with_disc_check = True
+        if no_decrypt:
+            args.no_decrypt = True
 
         class FakeProcess:
             returncode = 0
@@ -4282,6 +4285,7 @@ class TestSanitizedBringup(unittest.TestCase):
             return completed
 
         def fake_package_build(build_args, stage_observer=None):
+            self.last_build_args = build_args
             self.last_build_module_dir = build_args.module_dir
             # The bring-up removes its staged module copies when it ends: keep what
             # the package build was given.
@@ -4646,6 +4650,59 @@ class TestSanitizedBringup(unittest.TestCase):
                 mock.patch.object(nk_cli, "cmd_bringup", return_value=0) as bringup:
             self.assertEqual(nk_cli.main(), 0)
         bringup.assert_called_once()
+
+    def test_no_decrypt_reaches_the_package_step_and_the_module_stop(self):
+        """--no-decrypt decrypts nothing at any step, and the stop names no check (#5957).
+
+        A disc with a plain program goes on past the inspection, so its package build has a
+        disc check of its own to leave out."""
+        from test_psp_decrypt import CC, seal_with_builtin_table
+        if not CC:
+            self.skipTest("TOOLCHAIN_MISSING: no C compiler on PATH")
+        case = self.root / "no-decrypt-package-case"
+        case.mkdir()
+        program = bytes(build_synthetic_iso_elf())
+        iso_path = case / "plain-boot.iso"
+        create_test_iso_with_executables(
+            iso_path, seal_with_builtin_table(program), program,
+            disc_id="ULUS99998", title="Synthetic Plain Boot")
+        work_root = self.root / "no-decrypt-package"
+        printed: list[str] = []
+        status, report = self._run_module_fixture(
+            iso_path, work_root, no_decrypt=True, printed=printed)
+        self.assertEqual((status, report["failure_class"]), (0, "NONE"), (report, printed))
+        self.assertIs(self.last_build_args.no_decrypt, True)
+        user_data = work_root / "work" / "user-data"
+        program_file = user_data / "titles" / "ULUS99998" / "decrypted" / "EBOOT.elf"
+
+        def preflight(no_decrypt: bool) -> None:
+            st = nk_cli._PackageBuild(
+                args=argparse.Namespace(user_data_root=user_data, iso_path=None,
+                                        no_decrypt=no_decrypt),
+                stage_observer=None, reporter=nk_cli._BuildProgressReporter(None, None))
+            st.disc_id, st.register_local_identity = "ULUS99998", False
+            with mock.patch.object(sys, "stderr", io.StringIO()), \
+                    contextlib.suppress(nk_cli.PackageBuildError):
+                nk_cli._package_preflight(st)
+
+        preflight(no_decrypt=True)
+        self.assertFalse(program_file.exists())
+        preflight(no_decrypt=False)  # the same disc, checked: there was something to decrypt
+        self.assertEqual(program_file.read_bytes(), program)
+
+        module_iso = case / "sealed-module.iso"
+        create_test_iso_with_modules(
+            module_iso, program,
+            sysdir_modules={"sealed.prx": seal_with_builtin_table(
+                bytes(build_synthetic_decrypted_prx()))},
+            usrdir_modules={}, disc_id="ULUS99998", title="Synthetic Sealed Module")
+        printed = []
+        status, report = self._run_module_fixture(
+            module_iso, self.root / "no-decrypt-module", no_decrypt=True, printed=printed)
+        self.assertEqual((status, report["failure_class"]),
+                         (1, "GUEST_MODULE_DECRYPTION_REQUIRED"))
+        self.assertIn("this run decrypted nothing (--no-decrypt)", printed[-1])
+        self.assertNotIn("named above", "\n".join(printed))
 
     def test_a_plain_copy_already_there_is_used_and_kept(self):
         """A plain program the user placed in the title's folder is not replaced (#5127)."""
