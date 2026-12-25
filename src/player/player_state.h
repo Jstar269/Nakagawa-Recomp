@@ -2236,6 +2236,9 @@ void player_saves_test_fail_rename(unsigned nth);
 /* The same, but the nth rename and every one after it fail, as a crash at that point would
    leave the folders. */
 void player_saves_test_fail_renames_from(unsigned nth);
+/* The nth rename, and with all_after every later one, is carried out and reported as failed, as a
+   network drive does that loses the answer; 0 turns it off. */
+void player_saves_test_lose_rename_replies(unsigned nth, bool all_after);
 /* While set, the swap record stays when a swap ends, as a stop before its removal leaves it. */
 void player_saves_test_fail_swap_finish(bool fails);
 /* As if Nakagawa stopped at the nth rename: it and every later one fail, and the record of the

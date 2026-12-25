@@ -13479,9 +13479,11 @@ static bool player_saves_path_too_long(const char *folder, const char *entry, ch
 static unsigned s_saves_rename_calls;
 static unsigned s_saves_rename_fail_at;
 static bool s_saves_rename_fail_after;
+static bool s_saves_rename_done;    /* the one that fails was carried out */
 
 void player_saves_test_fail_rename(unsigned nth) {
     s_saves_rename_fail_at = nth;
+    s_saves_rename_done = false;
     s_saves_rename_fail_after = false;
     s_saves_rename_calls = 0;
 }
@@ -13489,6 +13491,12 @@ void player_saves_test_fail_rename(unsigned nth) {
 void player_saves_test_fail_renames_from(unsigned nth) {
     player_saves_test_fail_rename(nth);
     s_saves_rename_fail_after = nth != 0u;
+}
+
+void player_saves_test_lose_rename_replies(unsigned nth, bool all_after) {
+    player_saves_test_fail_rename(nth);
+    s_saves_rename_fail_after = all_after;
+    s_saves_rename_done = nth != 0u;
 }
 
 static bool s_saves_swap_finish_fails;
@@ -13511,6 +13519,8 @@ static int player_saves_move(const char *from, const char *to, bool replace) {
         if (s_saves_rename_calls == s_saves_rename_fail_at ||
             (s_saves_rename_fail_after && s_saves_rename_calls > s_saves_rename_fail_at)) {
             s_saves_stopped = s_saves_stop;
+            if (s_saves_rename_done)
+                (void)(replace ? nk_rename_utf8(from, to) : nk_rename_noreplace_locked_utf8(from, to));
             return -1;
         }
     }
@@ -15328,7 +15338,10 @@ static bool player_swap_part(const char *marker, unsigned n, char *out, size_t s
 }
 
 /* Puts the recovery record on the disk whole, or not at all. The caller holds the stick's lock. */
-static bool player_swap_write(const char *root, const char *text, const char *marker) {
+/* unconfirmed, when not NULL: a record that was written, but that the drive didn't confirm, stays and
+   sets it. The result is false then too. */
+static bool player_swap_write(const char *root, const char *text, const char *marker,
+                              bool *unconfirmed) {
     char temp[NK_MAX_PATH * 2];
     if (!player_saves_free_path(temp, sizeof(temp), marker, ".part", 1u, PLAYER_SWAP_PARTS)) return false;
     FILE *file = nk_fopen_utf8(temp, "wbx");
@@ -15340,7 +15353,8 @@ static bool player_swap_write(const char *root, const char *text, const char *ma
         return false;
     }
     if (player_saves_sync_dir(root)) return true;
-    player_swap_finish(marker);
+    if (unconfirmed) *unconfirmed = true;
+    else player_swap_finish(marker);
     return false;
 }
 
@@ -15358,7 +15372,7 @@ static bool player_swap_begin(const char *root, bool shared, const char *live, c
     if (!player_swap_live(relative, shared, target, sizeof(target)) ||
         !player_path_within(live, root) || strlen(live) <= offset ||
         strcmp(live + offset, target) != 0 ||
-        !player_swap_write(root, relative, marker)) return false;
+        !player_swap_write(root, relative, marker, NULL)) return false;
     if (player_saves_rename(live, aside) != 0) {
         player_swap_finish(marker);
         return false;
@@ -16147,6 +16161,14 @@ typedef enum {
     PLAYER_SAVES_ASIDE_LEFT        /* the same, but a save could not go back (its moved is set) */
 } PlayerSavesAsideResult;
 
+/* Whether a rename that failed was carried out all the same: a network drive can lose the answer.
+   `to` was free before it, so the save being there and gone from `from` settles it. */
+static bool player_saves_moved_anyway(const char *from, const char *to) {
+    uint64_t bytes;
+    const NkEntryKind kind = nk_platform_inspect_entry(to, &bytes);
+    return kind != NK_ENTRY_UNKNOWN && kind != NK_ENTRY_MISSING && nk_platform_path_missing(from);
+}
+
 /* Moves `live` to `aside`, making the folder it goes into. False: *os_error is why, or 0. */
 static bool player_saves_move_to(const char *live, const char *aside, int *os_error) {
     char parent[NK_MAX_PATH * 2];
@@ -16155,6 +16177,8 @@ static bool player_saves_move_to(const char *live, const char *aside, int *os_er
     if (player_saves_aside_mkdir(parent)) {
         if (!nk_platform_path_missing(aside)) return false;
         if (player_saves_aside_rename(live, aside) == 0) return true;
+        *os_error = nk_platform_last_os_error();
+        return player_saves_moved_anyway(live, aside);
     }
     *os_error = nk_platform_last_os_error();
     return false;
@@ -16191,7 +16215,8 @@ static PlayerSavesAsideResult player_saves_put_back(PlayerSavesAside *items, siz
     while (count-- > 0u) {
         if (!items[count].moved) continue;
         if (nk_platform_path_missing(items[count].live) &&
-            player_saves_publish(items[count].aside, items[count].live) == 0) {
+            (player_saves_publish(items[count].aside, items[count].live) == 0 ||
+             player_saves_moved_anyway(items[count].aside, items[count].live))) {
             items[count].moved = false;
         } else {
             result = PLAYER_SAVES_ASIDE_LEFT;
@@ -16200,12 +16225,26 @@ static PlayerSavesAsideResult player_saves_put_back(PlayerSavesAside *items, siz
     return result;
 }
 
-/* Records every save a removal is about to move, so that one that stops with a save out of its
-   place has it put back at the next start. A record that can't be made stops nothing: the drive
-   may be full, which is why the removal goes on without a backup (#5807). */
+/* The empty folders of units that are not in them go, from the inside out. Only empty ones: a save
+   that is in one after all, such as one a drive moved and said it hadn't, stays (#4947). */
+static void player_saves_drop_units(const char *saves, const char *units_aside,
+                                    const PlayerSavesAside *items, size_t count) {
+    char unit[NK_MAX_PATH * 2], parent[NK_MAX_PATH * 2];
+    for (size_t i = 0; i < count; ++i) {
+        if (items[i].unit && (items[i].apart || !items[i].moved) &&
+            player_stick_join(units_aside, items[i].unit, unit, sizeof(unit)) &&
+            player_path_parent_folder(unit, parent, sizeof(parent)))
+            player_saves_drop_empty(saves, parent);
+    }
+}
+
+/* Records every save a removal is about to move, or has aside, so that one that stops with a save out
+   of its place has it put back at the next start. A record that can't be made stops nothing: the
+   drive may be full, which is why the removal goes on without a backup (#5807). One that was made
+   but not confirmed stays, with *unconfirmed (player_swap_write). */
 static bool player_removal_record(const char *saves, const char *units_aside,
                                   const PlayerSavesAside *items, size_t count, char *marker,
-                                  size_t marker_size) {
+                                  size_t marker_size, bool *unconfirmed) {
     const char sep = nk_platform_path_separator();
     PlayerRemovedSave *check = (PlayerRemovedSave *)malloc(sizeof(*check));
     char *text = (char *)malloc(PLAYER_SWAP_RECORD_MAX);
@@ -16223,7 +16262,7 @@ static bool player_removal_record(const char *saves, const char *units_aside,
     for (size_t i = 0; ok && i < count; ++i) {
         const PlayerSavesAside *item = &items[i];
         int n;
-        if (nk_platform_path_missing(item->live)) continue;
+        if (nk_platform_path_missing(item->moved ? item->aside : item->live)) continue;
         leaf = strrchr(item->aside, sep);
         if (item->unit) n = snprintf(line, sizeof(line), "unit %u %s", item->twin, item->unit);
         else n = snprintf(line, sizeof(line), "%s %s",
@@ -16236,11 +16275,12 @@ static bool player_removal_record(const char *saves, const char *units_aside,
         memcpy(text + used, line, (size_t)n + 1u);
         used += (size_t)n;
         /* Only what the recovery reads as these very places. */
+        char *const aside = item->unit && item->apart ? check->apart : check->aside;
         ok = player_removal_record_line(saves, head, line, check) &&
-             strcmp(check->live, item->live) == 0 && strcmp(check->aside, item->aside) == 0 &&
-             player_removal_save_at(check, check->live);
+             strcmp(check->live, item->live) == 0 && strcmp(aside, item->aside) == 0 &&
+             player_removal_save_at(check, item->moved ? aside : check->live);
     }
-    ok = ok && strchr(text, '\n') != NULL && player_swap_write(saves, text, marker);
+    ok = ok && strchr(text, '\n') != NULL && player_swap_write(saves, text, marker, unconfirmed);
     free(text);
     free(check);
     return ok;
@@ -16250,8 +16290,9 @@ static bool player_removal_record(const char *saves, const char *units_aside,
    not be back and put a half deleted save in its place. With saves back in their places, those
    are on the disk first. False: it may still be there, and the next recovery would put the saves
    back. */
-static bool player_removal_record_end(const char *saves, const PlayerSavesAside *items,
-                                      size_t count, const char *marker) {
+static bool player_removal_record_end(const char *saves, const char *units_aside,
+                                      const PlayerSavesAside *items, size_t count,
+                                      const char *marker) {
     char parent[NK_MAX_PATH * 2], last[NK_MAX_PATH * 2] = "";
     for (size_t i = 0; i < count; ++i) {
         if (items[i].moved || !player_path_parent_folder(items[i].live, parent, sizeof(parent)) ||
@@ -16261,11 +16302,7 @@ static bool player_removal_record_end(const char *saves, const PlayerSavesAside 
     }
     /* The empty folders of units that are back go while the record still stands: after a stop here
        the next start clears them, and without a record nothing would. */
-    for (size_t i = 0; i < count; ++i) {
-        if (items[i].unit && !items[i].apart && !items[i].moved &&
-            player_path_parent_folder(items[i].aside, parent, sizeof(parent)))
-            player_saves_drop_empty(saves, parent);
-    }
+    player_saves_drop_units(saves, units_aside, items, count);
 #if defined(NK_SAVES_TEST_SEAMS)
     if (g_player_saves_test_watch_disk) g_player_saves_test_watch_disk("cleared", saves);
 #endif
@@ -16329,7 +16366,8 @@ static PlayerSavesAsideResult player_saves_try_aside(PlayerSavesAside *items, si
         *refused = i;
         if (!player_saves_move_one_aside(&items[i], units_aside, drive_full))
             return PLAYER_SAVES_ASIDE_PUT_BACK;
-        if (player_saves_publish(items[i].aside, items[i].live) != 0) {
+        if (player_saves_publish(items[i].aside, items[i].live) != 0 &&
+            !player_saves_moved_anyway(items[i].aside, items[i].live)) {
             items[i].moved = true;
             return PLAYER_SAVES_ASIDE_LEFT;
         }
@@ -16436,7 +16474,7 @@ static bool player_saves_remove_all(PlayerApp *app, const struct PlayerStick *st
     PlayerSavesNamed names = {0u, 0u};
     bool units_left = false;
     bool drive_full = false;
-    bool unconfirmed = false;      /* the drive didn't confirm the moves or the record's end */
+    bool unconfirmed = false;      /* the drive didn't confirm the record, the moves or its end */
     bool ok = false;
     PlayerSavesAsideResult moved;
     *stayed_shared = 0u;
@@ -16498,23 +16536,36 @@ static bool player_saves_remove_all(PlayerApp *app, const struct PlayerStick *st
     const bool locked = placed && !stick && player_stick_take_lock(&paths, &lock, &lock_io);
     const bool recorded = (stick || locked) && units_aside[0] &&
                           player_removal_record(paths.saves, units_aside, items, count, marker,
-                                                sizeof(marker));
-    if (!recorded && count > 0u)
+                                                sizeof(marker), &unconfirmed);
+    if (!recorded && !unconfirmed && count > 0u)
         player_dev_log_add(app, "saves", "%s: the saves are moved without a recovery record",
                            plan->disc_id);
-    moved = try_only
-        ? player_saves_try_aside(items, count, units_aside, &refused, &drive_full)
-        : player_saves_set_aside(items, count, units_aside, &refused, &drive_full);
+    if (unconfirmed) {
+        /* A drive that takes a record and doesn't confirm it wouldn't confirm the moves either, so
+           none is made: after a stop their record could be missing. */
+        player_swap_finish(marker);
+        moved = PLAYER_SAVES_ASIDE_PUT_BACK;
+    } else {
+        moved = try_only
+            ? player_saves_try_aside(items, count, units_aside, &refused, &drive_full)
+            : player_saves_set_aside(items, count, units_aside, &refused, &drive_full);
+    }
     if (!try_only && moved == PLAYER_SAVES_ASIDE_ALL &&
         !player_removal_moves_synced(placed ? paths.saves : "", items, count)) {
         moved = player_saves_put_back(items, count);
         refused = 0u;
         unconfirmed = true;
     }
-    if (recorded && !player_removal_record_end(paths.saves, items, count, marker) &&
+    if (recorded && !player_removal_record_end(paths.saves, units_aside, items, count, marker) &&
         moved == PLAYER_SAVES_ASIDE_ALL) {
-        /* The next recovery would look for these saves, so they are not deleted. */
+        /* The next recovery could look for these saves, so they are not deleted. They go back under a
+           record again, confirmed or not, so that a stop on the way still has them put back. */
+        bool again = false;
+        if (nk_platform_path_missing(marker))
+            (void)player_removal_record(paths.saves, units_aside, items, count, marker,
+                                        sizeof(marker), &again);
         moved = player_saves_put_back(items, count);
+        (void)player_removal_record_end(paths.saves, units_aside, items, count, marker);
         refused = 0u;
         unconfirmed = true;
     }
@@ -16524,7 +16575,7 @@ static bool player_saves_remove_all(PlayerApp *app, const struct PlayerStick *st
             units_left = units_left || (items[i].moved && !items[i].apart);
         }
         if (units_left) player_saves_note_left(app, left, sizeof(left), &names, units_aside);
-        else if (on_stick > 0u) (void)nk_platform_remove_tree(units_aside, NULL);
+        else if (on_stick > 0u) player_saves_drop_units(paths.saves, units_aside, items, on_stick);
         for (size_t i = 0; i < count; ++i) {
             if (items[i].moved && items[i].apart)
                 player_saves_note_left(app, left, sizeof(left), &names, items[i].aside);
@@ -16557,7 +16608,7 @@ static bool player_saves_remove_all(PlayerApp *app, const struct PlayerStick *st
     }
     if (try_only) {
         /* Only the empty folders a unit went into are left there. */
-        if (on_stick > 0u) (void)nk_platform_remove_tree(units_aside, NULL);
+        if (on_stick > 0u) player_saves_drop_units(paths.saves, units_aside, items, on_stick);
         ok = true;
         goto done;
     }
