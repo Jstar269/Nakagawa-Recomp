@@ -2335,7 +2335,7 @@ Nakagawa players be counted in the servers' public status lists, holds no ID and
 name longer than 30 bytes goes without it, and Local play never sends it. If you turned Online play on
 in a version whose card did not name the mark and the player count, it reads as off until you select **TURN ON** again.
 The build ID is the same for everyone whose game one version of Nakagawa built. The server gets it with the login and
-hands it to the others in the room, and Nakagawa players see only others with the same one. If you turned Online play
+hands it to the others in the room. Players who send one see each other only if it's the same. If you turned Online play
 on with v0.1.0, whose card did not name it, Online play stays on and the build ID is not sent until you select
 **TURN ON** on the new card. The switch **Play with PSP and PPSSPP players**, on by default, turned off leaves only
 players with the same build ID ([the rule, and the servers that cannot carry it](ONLINE_FEATURES.md#same-game-in-a-room)).

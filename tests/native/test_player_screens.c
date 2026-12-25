@@ -6183,7 +6183,9 @@ static void test_settings_pages(void) {
         g_local_play_card_line = local ? "This device joins the room hosted at 192.168.1.20." : NULL;
         CHECK(flow_case_fits(FLOW_SETTINGS_ONLINE_PLAY_CARD, 1280, 1600, dump, sizeof(dump)) &&
                   dump_says(dump, "build ID") &&
-                  dump_says(dump, "see each other only if") &&
+                  dump_says(dump, "Players who send one see each other only if it's the same.") &&
+                  dump_says(dump, "A player whose game is paused stays in the room. While the hosting device's "
+                                  "game is paused, the room waits.") == local &&
                   (local || (dump_says(dump, "how many people are playing") &&
                              dump_says(dump, "Then the build ID isn't sent.") == g_online_play_already_on &&
                              dump_says(dump, "Online play is off until you choose TURN ON.") == !g_online_play_already_on)) &&
@@ -6192,6 +6194,17 @@ static void test_settings_pages(void) {
               "each consent card names the build ID and says what NOT NOW does");
         CHECK(!dump_says(dump, "60 FPS") && !dump_says(dump, "cheats"),
               "no consent card names a setting that no login sends");
+        /* Both sentences whole in the narrow window, at both text sizes, wherever a line breaks. */
+        static const char *const told[] = {"Players who", "same.", "stays in", "waits."};
+        const int saved_text = g_flow_text_size_pct;
+        for (int pct = 100; pct <= 150 && (state & 6) == 0; pct += 50) {
+            g_flow_text_size_pct = pct;
+            CHECK(flow_case_text_whole(FLOW_SETTINGS_ONLINE_PLAY_CARD, 640, 480,
+                                       local ? FLOW_ID_CARD : PLAYER_UI_ID_ONLINE_PLAY_CONSENT_TEXT, told,
+                                       local ? 4u : 2u),
+                  "who sees whom, and what a pause does, can be read whole at 640 x 480");
+        }
+        g_flow_text_size_pct = saved_text;
     }
     g_cross_play_waits = true;
     CHECK(dump_flow_case_sized(FLOW_SETTINGS_ONLINE, 1280, 1000, dump, sizeof(dump)) &&
