@@ -3645,6 +3645,18 @@ class ObjectCacheTests(unittest.TestCase):
                                       compiler="gcc:2"))
         self.assertRegex(base, r"^[0-9a-f]{64}$")
 
+    def test_a_folder_name_that_is_not_utf8_has_a_key(self) -> None:
+        # Python hands such a name over with its bytes escaped ("surrogateescape").
+        def key(folder: bytes) -> str:
+            name = folder.decode("utf-8", errors="surrogateescape")
+            command = package_cache.parse_compile_command(f"gcc -I/{name}/inc -c a.c -o /b/a.o")
+            assert command is not None
+            return str(package_cache.object_cache_key(
+                command, compiler_identity_text="gcc:1", build_dir="/b", preprocessed=b"int x;\n"))
+
+        self.assertEqual(key(b"jos\xe9"), key(b"jos\xe9"))
+        self.assertNotEqual(key(b"jos\xe9"), key(b"jos\xe8"))
+
     def test_store_fetch_prune_and_clear_touch_only_cached_objects(self) -> None:
         with tempfile.TemporaryDirectory() as scratch:
             root = Path(scratch) / "objects"
@@ -4065,6 +4077,35 @@ class CodeCaptureBuildRouteTests(unittest.TestCase):
                                         "CODEGEN_USER_ARGS": seen["user_args"]})
         self.assertEqual(json.loads(shown.stdout),
                          [f"--code-capture={path.as_posix()}" for path in captures])
+
+    def test_a_capture_path_the_quotes_cannot_carry_is_refused_by_name(self) -> None:
+        # #5959 review: inside the recipe's quotes a double quote ends them and a backtick runs a
+        # command, so neither passes, with or without a space. No file is made: Windows takes no
+        # double quote in a name.
+        name = "code_capture_08a10000_0123456789abcdef.nkcap"
+        base = Path("/nk-synthetic")
+        with mock.patch.object(title_codegen_plan, "_windows_short_path", return_value=None):
+            for folder in ('Jane "D" Doe', "Jane `id` Doe", 'Jane"D', "Jane`id`"):
+                with self.subTest(folder=folder), \
+                        self.assertRaises(title_codegen_plan.PackageRouteError) as refused:
+                    nk_cli._bringup_make_safe_captures([base / folder / name])
+                self.assertEqual(refused.exception.code, "PACKAGE_UNSUPPORTED_PATH")
+            # The capture's own name is checked too: quotes carry the folder's space, not this.
+            for own in ("code&capture.nkcap", 'code"capture.nkcap', "code`capture.nkcap"):
+                with self.subTest(name=own), \
+                        self.assertRaises(title_codegen_plan.PackageRouteError) as refused:
+                    nk_cli._bringup_make_safe_captures([base / "Jane Doe" / own])
+                self.assertEqual(refused.exception.code, "PACKAGE_UNSUPPORTED_PATH")
+            spaced = base / "Jane Doe" / name
+            self.assertEqual(nk_cli._bringup_make_safe_captures([spaced]), [spaced])
+
+    def test_a_backtick_folder_with_a_short_name_is_named_by_it(self) -> None:
+        name = "code_capture_08a10000_0123456789abcdef.nkcap"
+        short = Path("/nk-synthetic/JANEDO~1")
+        with mock.patch.object(title_codegen_plan, "_windows_short_path", return_value=short):
+            self.assertEqual(
+                nk_cli._bringup_make_safe_captures([Path("/nk-synthetic/Jane `D` Doe") / name]),
+                [short / name])
 
     def test_a_title_without_captures_builds_exactly_as_before(self) -> None:
         stock = nk_cli._package_codegen_options(self.MANIFEST, dict(os.environ))

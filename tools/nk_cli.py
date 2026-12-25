@@ -8276,6 +8276,10 @@ def _bringup_capture_stop(launch_output: str | None) -> str | None:
     return names[-1] if names else None
 
 
+# Between the quotes a name with a space gets, a double quote ends them and a backtick runs a command.
+_CAPTURE_PATH_SHELL_CHARS = '"`'
+
+
 def _bringup_make_safe_captures(captures: list[Path]) -> list[Path]:
     """``captures`` named so the Make recipes can carry them.
 
@@ -8284,15 +8288,19 @@ def _bringup_make_safe_captures(captures: list[Path]) -> list[Path]:
     would be split into a truncated path and a stray argument. Such a folder is named by its
     Windows 8.3 short form, as the planner names a spaced input directory it reads in place.
     Where there is none, a name with only spaces stays, and _code_captures_in_codegen_args
-    quotes it; any other is refused by name (title_codegen_plan.PackageRouteError,
-    PACKAGE_UNSUPPORTED_PATH). The runtime names a capture code_capture_<target>_<hash>.nkcap;
-    a file in the folder whose own name is not safe is refused the same way."""
+    quotes it; any other, one with a double quote or a backtick included, is refused by name
+    (title_codegen_plan.PackageRouteError, PACKAGE_UNSUPPORTED_PATH). The runtime names a capture
+    code_capture_<target>_<hash>.nkcap; a file in the folder whose own name is not safe is
+    refused the same way."""
     import title_codegen_plan
+
+    def unquotable(name: str) -> bool:
+        return any(char in _CAPTURE_PATH_SHELL_CHARS for char in name)
 
     named: dict[Path, Path] = {}
     result = []
     for path in captures:
-        if not title_codegen_plan._make_unsafe(path.as_posix()):
+        if not (title_codegen_plan._make_unsafe(path.as_posix()) or unquotable(path.as_posix())):
             result.append(path)
             continue
         title_codegen_plan._require_make_safe(Path(path.name), "code capture")
@@ -8305,7 +8313,14 @@ def _bringup_make_safe_captures(captures: list[Path]) -> list[Path]:
                 if title_codegen_plan._make_unsafe(path.parent.as_posix().replace(" ", "")):
                     raise
                 named[path.parent] = path.parent
-        result.append(named[path.parent] / path.name)
+        safe = named[path.parent] / path.name
+        if unquotable(safe.as_posix()):
+            raise title_codegen_plan.PackageRouteError(
+                "PACKAGE_UNSUPPORTED_PATH",
+                f"code-capture folder or file {safe.as_posix()!r} has a double quote or a backtick "
+                "in its name, which the Make recipes cannot quote; move it to a location without them",
+            )
+        result.append(safe)
     return result
 
 
