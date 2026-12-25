@@ -16184,6 +16184,47 @@ static void test_saves_on_a_ready_shared_stick(void) {
            "the title's units, and a held stick lock refuses each write\n");
 }
 
+/* #6008: the copies the game keeps beside a save it replaced unseen (src/rt/savedata.c), the first
+   and the numbered ones, are part of that save: Back up holds them all, and Remove with saves backs
+   them up and deletes them with it. */
+static void test_saves_kept_copies_go_with_their_save(void) {
+    static const char *const copies[] = {".nakagawa-kept-replaced-DATA.BIN",
+                                         ".nakagawa-kept-replaced.2-DATA.BIN",
+                                         ".nakagawa-kept-replaced.5-DATA.BIN"};
+    StickFixture s;
+    StickTestFind find;
+    char error[NK_MAX_PATH * 2 + 512], backup[NK_MAX_PATH * 2], relative[160];
+    stick_fixture_make(&s, "SVS06008");
+    for (size_t i = 0; i < sizeof(copies) / sizeof(copies[0]); ++i) {
+        snprintf(relative, sizeof(relative), "%s/%s", s.own, copies[i]);
+        stick_test_file(s.paths.stick, relative, copies[i]);
+    }
+    assert(player_app_back_up_saves(s.app, 0, "20261225-100000", PLAYER_SAVE_BACKUP_MANUAL, backup,
+                                    sizeof(backup), error, sizeof(error)) == PLAYER_SAVES_DONE);
+    for (size_t i = 0; i < sizeof(copies) / sizeof(copies[0]); ++i) {
+        snprintf(relative, sizeof(relative), "%s/%s", s.own, copies[i]);
+        assert(stick_test_zip_text(backup, relative, copies[i]));
+    }
+    assert(player_app_remove_game_and_data(s.app, 0, PLAYER_REMOVE_ALSO_SAVES, error, sizeof(error)));
+    assert(stick_test_missing(s.paths.stick, s.own));
+    memset(&find, 0, sizeof(find));
+    find.text = "-before-remove";
+    assert(nk_platform_list_dir(s.backups, stick_test_find_named, &find));
+    size_t holding = 0u;
+    for (size_t i = 0; i < find.found; ++i) {
+        removal_test_path(backup, sizeof(backup), s.backups, find.names[i], NULL, NULL);
+        if (stick_test_zip_count(backup, s.own) == 0u) continue;
+        ++holding;
+        for (size_t j = 0; j < sizeof(copies) / sizeof(copies[0]); ++j) {
+            snprintf(relative, sizeof(relative), "%s/%s", s.own, copies[j]);
+            assert(stick_test_zip_text(backup, relative, copies[j]));
+        }
+    }
+    assert(holding >= 1u);
+    stick_fixture_free(&s);
+    printf("PASS: saves: the kept copies beside a save are backed up and removed with it\n");
+}
+
 /* #3511: another game's own save stays even when there are no shared or unclaimed
    saves to report. Use a separate title for each case so its backups start empty. */
 static void test_remove_stick_notice(const char *disc, bool shared, bool unclaimed) {
@@ -33910,6 +33951,7 @@ int main(int argc, char **argv) {
     test_saves_change_nothing_without_a_whole_backup();
 #endif
     test_saves_on_a_ready_shared_stick();
+    test_saves_kept_copies_go_with_their_save();
     test_remove_stick_notice("SVS03511", true, false);
     test_remove_stick_notice("SVU03511", false, true);
     test_remove_stick_notice("SVZ03511", false, false);

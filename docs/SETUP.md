@@ -314,6 +314,14 @@ runs out, a game that saves gets the PSP's "no free space" error and shows its o
 longer need from the folder, or free up space on the drive, then save again. A game sees at most 2 GB, because
 some games misread a larger stick as full, so the free space a game shows can be less than there really is.
 
+**A save you were never shown.** A game's save list can show a save as "Unavailable" when it can't be read at that
+moment. If you save there anyway, Nakagawa keeps the old save beside the new one, in the same folder under
+`PSP/SAVEDATA`: files named `.nakagawa-kept-replaced-<file>`, then `.nakagawa-kept-replaced.2-<file>` and so on. The
+files with one number belong to one save. The first copy and the newest three stay. When there are more, one between
+them is deleted, and the game window says so. To get a save back, close the game, back up the folder, and give the
+files of one number their old names. Backups and **Remove from library** treat the copies as part of the save
+([#6008](https://github.com/Jstar269/nakagawa-recomp/issues/6008)).
+
 **One game at a time.** A game holds the stick while it runs. Starting another game, from this or
 another copy of Nakagawa that uses the same data folder, stops with `STICK_IN_USE` and names the game
 that is running when it can: close it, then start the other. While a game holds the stick, the Saves page does not
