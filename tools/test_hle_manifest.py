@@ -1763,6 +1763,9 @@ class LiveManifestTests(unittest.TestCase):
                 [
                     "tests/native/hle_thread_selftest.c:test_umd_io_console_model",
                     "docs/HARDWARE_ORACLE.md (PSP-UMDIO-001: io-dopen-0000..0005)",
+                    "PSPAutotests tests/io/directory/directory.expected (recorded on a PSP): a missing folder, named "
+                    "relative to the current one, answers 0x80010002",
+                    "tests/native/hle_thread_selftest.c:test_ms0_unified_namespace",
                 ],
             ),
             0x27EB27B8: (

@@ -9881,6 +9881,36 @@ static void test_ms0_unified_namespace(void) {
         }
     }
 
+    /* #5973: a missing folder is not found, 0x80010002, by a full name and by one relative to the
+     * current folder. PSPAutotests tests/io/directory/directory.expected, first line, recorded on a
+     * PSP: sceIoDopen of FakeDir by a relative name. sceIoChdir hands the code on; a PSP's own code
+     * there is not recorded. A name that is a file is not a missing folder.
+     * MUTANT: answer 0x80010014 for a missing folder -- every name below fails.
+     * MUTANT: answer 0x80010002 for a missing folder on every device -- the disc0: name fails. */
+    {
+        static const char missing[][32] = {"ms0:/FakeDir", "ms0:/FakeDir/", "ms0:/TESTDIR/FakeDir",
+                                           "ms0:/FakeDir/SUB", "fatms0:/FakeDir", "FakeDir"};
+        fd_guest_copy(0x09181000u, "ms0:/TESTDIR", sizeof("ms0:/TESTDIR"));
+        expect(sr_hle_test_io_chdir(&(CpuState){.r = {[4] = 0x09181000u}}) == 0u,
+               "the current folder is TESTDIR on the Memory Stick");
+        for (size_t i = 0; i < sizeof(missing) / sizeof(missing[0]); i++) {
+            fd_guest_copy(0x09181000u, missing[i], sizeof(missing[i]));
+            expect(sr_hle_test_io_dopen(&(CpuState){.r = {[4] = 0x09181000u}}) == 0x80010002u &&
+                       sr_hle_test_io_chdir(&(CpuState){.r = {[4] = 0x09181000u}}) == 0x80010002u,
+                   "sceIoDopen and sceIoChdir of a missing Memory Stick folder answer not found");
+        }
+        fd_guest_copy(0x09181000u, "ms0:/TESTDIR/UNIFIED.TXT", sizeof("ms0:/TESTDIR/UNIFIED.TXT"));
+        const uint32_t of_file = sr_hle_test_io_dopen(&(CpuState){.r = {[4] = 0x09181000u}});
+        expect((of_file & 0x80000000u) != 0u && of_file != 0x80010002u,
+               "sceIoDopen of a file is refused, but not as a missing folder");
+        fd_guest_copy(0x09181000u, "disc0:/FakeDir", sizeof("disc0:/FakeDir"));
+        expect(sr_hle_test_io_dopen(&(CpuState){.r = {[4] = 0x09181000u}}) == 0x80010014u,
+               "a missing disc folder keeps its answer, which no record covers");
+        fd_guest_copy(0x09181000u, "ms0:/", sizeof("ms0:/"));
+        expect(sr_hle_test_io_chdir(&(CpuState){.r = {[4] = 0x09181000u}}) == 0u,
+               "the current folder is the Memory Stick's top folder again");
+    }
+
     fd_guest_copy(PATH2_ADDR, file_guest2, sizeof(file_guest2));
     memset(&cpu, 0, sizeof cpu);
     cpu.r[4] = PATH_ADDR;
@@ -33146,7 +33176,7 @@ static void test_archive_mode_preserves_loose_routes(void) {
         expect(hle_archive_route_stat_result(paths[4], &archive_size) == 0u &&
                    archive_size == strlen("savedata-route"),
                "the disc's own name of that file has its stat and size");
-        expect(loose_dopen == archive_dopen && loose_dopen == 0x80010014u,
+        expect(loose_dopen == archive_dopen && loose_dopen == 0x80010002u,
                "the save-data directory on the Memory Stick is not the disc's in either mode");
         expect(hle_archive_route_open_result("ms0:/data/menu/archive-only.to") ==
                    0x80010002u,
@@ -33434,7 +33464,7 @@ static void test_extracted_data_prepares_before_guest_and_lookup_never_builds(vo
         expect(hle_archive_route_open_result(file) == 0x80010002u &&
                    hle_archive_route_stat_result(file, NULL) == 0x80010002u,
                "a missing Memory Stick file is not found, though the disc has one of that name");
-        expect(hle_archive_route_dopen_result(folder) == 0x80010014u,
+        expect(hle_archive_route_dopen_result(folder) == 0x80010002u,
                "a missing Memory Stick folder doesn't list the disc's files");
     }
     hle_archive_set_path(&cpu, dir_path_addr, "disc0:/");

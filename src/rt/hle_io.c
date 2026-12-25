@@ -1015,7 +1015,7 @@ static uint32_t vfs_overlay_merge_dir_posix(const char *guest_path, SrVfsDirList
                         "inside the configured Memory Stick root (%s)\n",
                 guest_path, sr_cd_status_name(st));
         fflush(stderr);
-        return 0x80010014u; /* SCE_KERNEL_ERROR_ERRNO_FILE_NOT_FOUND, as on Win32 */
+        return 0x80010014u; /* SCE_KERNEL_ERROR_ERRNO_NOT_A_DIRECTORY, as on Win32 */
     }
     dir = fdopendir(dir_fd);
     if (!dir) {
@@ -1123,7 +1123,7 @@ static uint32_t vfs_overlay_merge_dir(const char *guest_path, SrVfsDirList *list
                         "sceIoDopen: refusing '%s': host directory resolves outside the "
                         "configured Memory Stick root\n", guest_path);
                 fflush(stderr);
-                rc = 0x80010014u; /* SCE_KERNEL_ERROR_ERRNO_FILE_NOT_FOUND */
+                rc = 0x80010014u; /* SCE_KERNEL_ERROR_ERRNO_NOT_A_DIRECTORY */
             } else {
                 WIN32_FIND_DATAW fd;
                 HANDLE h_find = FindFirstFileW(pattern, &fd);
@@ -1284,7 +1284,7 @@ static uint32_t h_io_dopen_path(const char *path) {
              * directory index merely because its directory probe failed. */
             if (iso_lookup(path, &iso_lba, &iso_size) == 0) {
                 hle_dirfd_release_descriptor(i);
-                return 0x80010014u; /* SCE_KERNEL_ERROR_ERRNO_FILE_NOT_FOUND */
+                return 0x80010014u; /* SCE_KERNEL_ERROR_ERRNO_NOT_A_DIRECTORY */
             }
         }
     }
@@ -1375,7 +1375,10 @@ static uint32_t h_io_dopen_path(const char *path) {
      * representable children opens and reads back zero entries. */
     if (!d->list.exists) {
         hle_dirfd_release_descriptor(i);
-        return 0x80010014u; /* SCE_KERNEL_ERROR_ERRNO_FILE_NOT_FOUND */
+        /* On the Memory Stick a missing folder is ENOENT: PSPAutotests
+         * tests/io/directory/directory.expected, recorded on a PSP (#5973). Elsewhere no record
+         * covers it, or a name that is a file in an archive, and the answer stays ENOTDIR. */
+        return sr_ms0_device_path(path) ? 0x80010002u : 0x80010014u;
     }
     if (d->list.skipped != 0u) {
         nk_guest_log(
