@@ -518,6 +518,8 @@ static void title_achievements_card(NkUi *ui, const PlayerUiTitleModel *model, f
             for (size_t i = 0; i < model->achievement_count && i < TITLE_ACH_ROWS_MAX; i++)
                 title_achievement_row(ui, i, &model->achievement_rows[i], inner);
             nk_ui_register_button(ui, TITLE_ID_ACHIEVEMENTS_LIST, NK_UI_BUTTON_READS);
+            /* The rows' words are their own, so the list says what it is (#5749). */
+            nk_ui_access_set(ui, TITLE_ID_ACHIEVEMENTS_LIST, NK_UI_STR(SETTINGS_ACHIEVEMENTS));
             nk_ui_focus_ring(ui, TITLE_ID_ACHIEVEMENTS_LIST, NK_UI_RADIUS_CONTROL);
             nk_ui_end_container(ui);
         }

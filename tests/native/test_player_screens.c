@@ -185,10 +185,33 @@ static void fail_on_duplicate_id(void *user, const NkUiLayoutError *error) {
 static const NkUi *g_ended_ui;
 static bool g_ended_ok;
 
+/* Every control of every frame drawn here has words for a screen reader (#2748, #5916), in each
+   state a test puts a page in, so a page or a state no list names is looked at too. That the
+   words are its own is test_every_control_has_words_for_a_screen_reader's to say. */
+static void check_controls_have_words(const NkUi *ui) {
+    static NkUiId said[32];
+    static size_t said_count;
+    NkUiAccessItem item;
+    for (size_t i = 0u; nk_ui_access_item(ui, i, &item); ++i) {
+        char word[8];
+        bool again = false;
+        if (item.role == NK_UI_ACCESS_TEXT || nk_ui_access_words(ui, i, word, sizeof(word)) > 0u) {
+            continue;
+        }
+        for (size_t k = 0u; k < said_count; ++k) again = again || said[k] == item.id;
+        if (again) continue; /* each control is named once, not once a frame */
+        if (said_count < sizeof(said) / sizeof(said[0])) said[said_count++] = item.id;
+        fprintf(stderr, "FAIL: control %08X has no words for a screen reader (%s:%d)\n",
+                (unsigned)item.id, __FILE__, __LINE__);
+        ++failures;
+    }
+}
+
 static const NkUiDrawList *end_frame(NkUi *ui) {
     const NkUiDrawList *draw = nk_ui_end(ui);
     g_ended_ui = ui;
     g_ended_ok = draw != NULL;
+    if (draw != NULL) check_controls_have_words(ui);
     return draw;
 }
 
@@ -477,7 +500,9 @@ typedef enum { FLOW_NONE = 0, FLOW_BUILD, FLOW_BUILT, FLOW_BUILD_PARTS, FLOW_CON
                FLOW_PAGE_TITLE_ACH_256,
                FLOW_PAGE_TITLE_INBOX,
                /* #4212: an Android game's page with Choose exported file, or its working line. */
-               FLOW_PAGE_TITLE_ANDROID_FILE } FlowCase;
+               FLOW_PAGE_TITLE_ANDROID_FILE,
+               /* The end of the pages, those that stand past FLOW_COUNT included. */
+               FLOW_END } FlowCase;
 
 /* Which notice state FLOW_PAGE_TITLE_INBOX draws (0: the steps; 1 to 7: the others). */
 static int g_inbox_case = 0;
@@ -20623,6 +20648,8 @@ static void test_screen_reader_words(void) {
         {FLOW_SETTINGS, PLAYER_UI_ID_SETTINGS_VOLUME_UP, "Game volume, 80%, Increase"},
         {FLOW_CONTROLLER_KEYS, PLAYER_UI_ID_CONTROLLER_BUTTON(9u), "Circle, Z"},
         {FLOW_PAGE_ABOUT, PLAYER_UI_ID_TAB_ABOUT, "About, shown"},
+        /* A game's list of achievements, which the keyboard and a controller scroll (#5916). */
+        {FLOW_PAGE_TITLE_ACH_256, NK_UI_ID(NK_UI_ID_SCREEN_TITLE, 0x00008Du), "Achievements"},
         {FLOW_ERROR_REASON_591, PLAYER_UI_ID_ERROR_RETRY, "Try again"},
         {FLOW_NICKNAME_FIRST, PLAYER_UI_ID_NICKNAME_KEY_BASE, "1"},
         {FLOW_NICKNAME_FULL, PLAYER_UI_ID_NICKNAME_KEY_BASE, "1, unavailable"},
@@ -20643,7 +20670,8 @@ static void test_screen_reader_words(void) {
    the same, and the focused control is in the list. */
 static void test_every_control_has_words_for_a_screen_reader(void) {
     static char words[96][512];
-    for (int which = FLOW_BUILD; which < FLOW_COUNT; ++which) {
+    for (int which = FLOW_BUILD; which < FLOW_END; ++which) {
+        if (which == FLOW_COUNT || which == FLOW_FAILED_FRAME) continue; /* no pages */
         /* The on-screen keyboard's keys are single characters, some of them signs. */
         const bool keyboard = which == FLOW_NICKNAME_FIRST || which == FLOW_NICKNAME_FULL ||
                               which == FLOW_NICKNAME_REFUSED || which == FLOW_RA_PASSWORD ||
