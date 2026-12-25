@@ -190,7 +190,11 @@ Enabled with `SR_GPU_GE=1`. Implementation:
   transform-mode triangle draw prints that window's counts as
   `GESTAT-TNL f=N taken=N cpu=N: clear=N flat=N ... backend=N`, every reason in that order.
   `ge-tnl-census-selftest` drives one draw per reason through ge.c and checks the line over two
-  windows. Left:
+  windows. The bound counts the T&L's float rounding (`tnl_row_err`), which is pixels wide where a
+  large translation is added and taken away again (#5437): the box a draw is offered with, and so
+  its write-back, holds every vertex, and a draw whose rounding could cross a clip or grid limit
+  keeps ge.c's T&L. The same selftest checks both on random draws, and the `far-world` parity cell
+  compares guest VRAM. Left:
   texgen, flat shading, specular light by default, sprites, lines, points, clipped draws, and
   devices that flush fp32 subnormals.
 - `ge_powf`, the specular and powered-diffuse power, is one text in ge.c and `psp_tnl.vert`
@@ -764,8 +768,9 @@ presents and compare with the rule.
 
 - `SR_GPU_GE=1` — enable the GPU rasterizer (SDL3 build only). The runtime's default is off,
   but the player sets it for every launch, so a player run always has it on.
-- `SR_GPU_SCALE=1..4` — the integer render scale (`SR_RESOLUTION_SCALE` is the other spelling);
-  default 1. See [Render scale and render targets read as textures](#render-scale-and-render-targets-read-as-textures-2052).
+- `SR_GPU_SCALE=1..4` — the integer render scale the renderer starts with (`SR_RESOLUTION_SCALE` is the
+  other spelling); default 1. An Enhanced or Ace run can change it from the pause menu
+  (`gegpu_set_render_scale`, `docs/ENHANCEMENT_CONTRACT.md` 10.25). See [Render scale and render targets read as textures](#render-scale-and-render-targets-read-as-textures-2052).
 - `SR_GPU_NORTT=1` — read every render target used as a texture back through guest VRAM at 1x,
   instead of binding the target image (debug bisect).
 - `SR_GPU_LOG=1` — one line per flush (reason, batches, verts, target).
