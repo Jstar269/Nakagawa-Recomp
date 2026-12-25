@@ -259,9 +259,17 @@ int64_t nk_platform_get_file_size(const char *path);
 bool nk_platform_available_disk_bytes(const char *path, uint64_t *available);
 /* Ask the system not to sleep by itself (on), or take that back (off). The display may still go
  * dark. Win32 ties the request to the calling thread, so one thread that outlives the request
- * makes both calls. True on Android, where the app's build service already holds the processor
- * awake. False when the host refuses, or on Linux and macOS, which have no request here. */
+ * makes both calls. Linux asks the desktop (GNOME's session manager, or the request Plasma and
+ * Xfce share), else logind; each may take a second to answer. macOS takes a power assertion. The
+ * request ends with this process on every host. True on Android, where the app's build service
+ * already holds the processor awake. False when nothing took the request. */
 bool nk_platform_keep_awake(bool on);
+#if defined(NK_PLAYER_STATE_TEST_SEAMS) && !defined(_WIN32)
+/* Test seams: the function `name` of a system library, in place of the real one, and either
+ * host's request on any POSIX host. */
+extern void *(*g_nk_platform_test_awake_symbol)(const char *library, const char *name);
+bool nk_platform_test_keep_awake(bool mac, bool on);
+#endif
 /* Create a directory and its missing parents. False when it is not there afterwards; the OS
  * error (nk_platform_last_os_error) is then the one that stopped it. */
 bool nk_platform_mkdir_p(const char *dir_path);

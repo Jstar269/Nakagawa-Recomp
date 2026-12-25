@@ -36,6 +36,8 @@
 #include <sys/stat.h>
 #include <sys/statvfs.h>
 #include <dirent.h>
+#include <dlfcn.h>
+#include <stdint.h>
 #include <sys/types.h>
 #include <sys/utsname.h>
 #include <sys/wait.h>
@@ -48,10 +50,8 @@
 #define NK_RENAME_NOREPLACE 1u
 #if defined(__ANDROID__)
 #include <android/log.h>
-#include <dlfcn.h>
 #include <jni.h>
 #include <pthread.h>
-#include <stdint.h>
 #endif
 
 extern char **environ;
@@ -183,12 +183,320 @@ bool nk_platform_available_disk_bytes(const char *path, uint64_t *available) {
     return true;
 }
 
+/* ---- Keeping the PC awake (#5855) ----
+
+   Both ways below use libraries the system has, by name and only while a request is made or held:
+   without them the answer is no. What holds a request ends with this process, so a launcher that
+   is killed never leaves the PC awake: on Linux the bus connections and logind's descriptor, on
+   macOS the assertion. */
+#if !defined(__ANDROID__)
+#if defined(NK_PLAYER_STATE_TEST_SEAMS)
+void *(*g_nk_platform_test_awake_symbol)(const char *library, const char *name);
+#endif
+
+typedef void (*AwakeFn)(void);
+
+/* The function `name` of `library`, or NULL. The library stays loaded, as SDL's own use of it does. */
+static AwakeFn awake_symbol(const char *library, const char *name) {
+    AwakeFn fn = NULL;
+    void *found;
+#if defined(NK_PLAYER_STATE_TEST_SEAMS)
+    if (g_nk_platform_test_awake_symbol) {
+        found = g_nk_platform_test_awake_symbol(library, name);
+        memcpy(&fn, &found, sizeof(fn));
+        return fn;
+    }
+#endif
+    void *handle = dlopen(library, RTLD_NOW | RTLD_LOCAL);
+    if (!handle) return NULL;
+    found = dlsym(handle, name);
+    memcpy(&fn, &found, sizeof(fn));
+    return fn;
+}
+
+/* Who asks and why: the desktop can show both in its power menu. */
+#define AWAKE_WHO "Nakagawa Recomp"
+#define AWAKE_WHY "Building a game"
+
+#if !defined(__APPLE__) || defined(NK_PLAYER_STATE_TEST_SEAMS)
+/* libdbus-1, by its public interface: its error struct, and the value types used here. */
+#define AWAKE_DBUS "libdbus-1.so.3"
+#define AWAKE_STRING ((int)'s')
+#define AWAKE_UINT32 ((int)'u')
+#define AWAKE_FD ((int)'h')
+#define AWAKE_END 0
+#define AWAKE_SYSTEM_BUS 1
+/* No service that works needs this long; one that hangs holds the launcher's window for it. */
+#define AWAKE_REPLY_MS 1000
+
+typedef struct {
+    const char *name, *message;
+    unsigned dummy1 : 1, dummy2 : 1, dummy3 : 1, dummy4 : 1, dummy5 : 1;
+    void *padding1;
+} AwakeDbusError;
+
+typedef struct {
+    void (*error_init)(AwakeDbusError *);
+    void (*error_free)(AwakeDbusError *);
+    void *(*open_private)(const char *, AwakeDbusError *);
+    uint32_t (*bus_register)(void *, AwakeDbusError *);
+    void *(*bus_get_private)(int, AwakeDbusError *);
+    void (*set_exit_on_disconnect)(void *, uint32_t);
+    void (*set_change_sigpipe)(uint32_t);
+    void (*close)(void *);
+    void (*unref)(void *);
+    void (*flush)(void *);
+    uint32_t (*send)(void *, void *, uint32_t *);
+    void *(*send_and_block)(void *, void *, int, AwakeDbusError *);
+    void *(*new_call)(const char *, const char *, const char *, const char *);
+    void (*set_auto_start)(void *, uint32_t);
+    uint32_t (*append)(void *, int, ...);
+    uint32_t (*get)(void *, AwakeDbusError *, int, ...);
+    void (*message_unref)(void *);
+} AwakeDbus;
+
+static bool awake_dbus_load(AwakeDbus *dbus) {
+    const struct { const char *name; void *slot; } symbols[] = {
+        {"dbus_error_init", &dbus->error_init},
+        {"dbus_error_free", &dbus->error_free},
+        {"dbus_connection_open_private", &dbus->open_private},
+        {"dbus_bus_register", &dbus->bus_register},
+        {"dbus_bus_get_private", &dbus->bus_get_private},
+        {"dbus_connection_set_exit_on_disconnect", &dbus->set_exit_on_disconnect},
+        {"dbus_connection_set_change_sigpipe", &dbus->set_change_sigpipe},
+        {"dbus_connection_close", &dbus->close},
+        {"dbus_connection_unref", &dbus->unref},
+        {"dbus_connection_flush", &dbus->flush},
+        {"dbus_connection_send", &dbus->send},
+        {"dbus_connection_send_with_reply_and_block", &dbus->send_and_block},
+        {"dbus_message_new_method_call", &dbus->new_call},
+        {"dbus_message_set_auto_start", &dbus->set_auto_start},
+        {"dbus_message_append_args", &dbus->append},
+        {"dbus_message_get_args", &dbus->get},
+        {"dbus_message_unref", &dbus->message_unref},
+    };
+    for (size_t i = 0u; i < sizeof(symbols) / sizeof(symbols[0]); ++i) {
+        const AwakeFn fn = awake_symbol(AWAKE_DBUS, symbols[i].name);
+        if (!fn) return false;
+        memcpy(symbols[i].slot, &fn, sizeof(fn));
+    }
+    return true;
+}
+
+/* The desktops' own request, which keeps the PC from sleeping and lets the screen go dark. */
+static const struct {
+    const char *service, *path, *interface, *take_back;
+    bool gnome;
+} k_awake_desktops[] = {
+    /* GNOME, Cinnamon and MATE; flag 4 is "suspending the session or computer". */
+    {"org.gnome.SessionManager", "/org/gnome/SessionManager", "org.gnome.SessionManager",
+     "Uninhibit", true},
+    /* KDE Plasma and Xfce. */
+    {"org.freedesktop.PowerManagement", "/org/freedesktop/PowerManagement/Inhibit",
+     "org.freedesktop.PowerManagement.Inhibit", "UnInhibit", false},
+};
+#define AWAKE_GNOME_SUSPEND 4u
+
+/* The request held now. */
+static struct {
+    AwakeDbus dbus;
+    void *session;     /* the session bus's connection, with the desktop's cookie, or NULL */
+    size_t desktop;
+    uint32_t cookie;
+    int logind;        /* logind's lock, or -1 */
+    bool held;
+} s_awake_linux;
+
+static void awake_linux_close(const AwakeDbus *dbus, void *bus) {
+    if (!bus) return;
+    dbus->close(bus);
+    dbus->unref(bus);
+}
+
+static bool awake_linux_ask_desktop(const AwakeDbus *dbus, void *bus, size_t desktop,
+                                    uint32_t *cookie) {
+    const char *who = AWAKE_WHO, *why = AWAKE_WHY;
+    const uint32_t no_window = 0u, suspend = AWAKE_GNOME_SUSPEND;
+    void *call = dbus->new_call(k_awake_desktops[desktop].service, k_awake_desktops[desktop].path,
+                                k_awake_desktops[desktop].interface, "Inhibit");
+    void *reply = NULL;
+    AwakeDbusError error;
+    bool ok = call != NULL;
+    dbus->error_init(&error);
+    if (ok) {
+        /* A desktop that isn't running is not started for this. */
+        dbus->set_auto_start(call, 0u);
+        ok = k_awake_desktops[desktop].gnome
+            ? dbus->append(call, AWAKE_STRING, &who, AWAKE_UINT32, &no_window, AWAKE_STRING, &why,
+                           AWAKE_UINT32, &suspend, AWAKE_END)
+            : dbus->append(call, AWAKE_STRING, &who, AWAKE_STRING, &why, AWAKE_END);
+    }
+    if (ok) reply = dbus->send_and_block(bus, call, AWAKE_REPLY_MS, &error);
+    ok = reply && dbus->get(reply, &error, AWAKE_UINT32, cookie, AWAKE_END);
+    if (reply) dbus->message_unref(reply);
+    if (call) dbus->message_unref(call);
+    dbus->error_free(&error);
+    return ok;
+}
+
+/* The session bus where the session says it is. libdbus alone could start one. */
+static void *awake_linux_session_bus(const AwakeDbus *dbus) {
+    char address[NK_MAX_PATH + 32];
+    const char *given = getenv("DBUS_SESSION_BUS_ADDRESS"), *runtime = getenv("XDG_RUNTIME_DIR");
+    AwakeDbusError error;
+    void *bus;
+    if (!given || !given[0]) {
+        const int n = runtime && runtime[0] == '/'
+            ? snprintf(address, sizeof(address), "unix:path=%s/bus", runtime) : -1;
+        if (n <= 0 || (size_t)n >= sizeof(address)) return NULL;
+        given = address;
+    }
+    if (strstr(given, "autolaunch:")) return NULL;
+    dbus->error_init(&error);
+    bus = dbus->open_private(given, &error);
+    if (bus) dbus->set_exit_on_disconnect(bus, 0u);
+    if (bus && !dbus->bus_register(bus, &error)) {
+        awake_linux_close(dbus, bus);
+        bus = NULL;
+    }
+    dbus->error_free(&error);
+    return bus;
+}
+
+/* logind's "idle" lock, for a session without such a desktop. Not first: Plasma also keeps the
+   screen on for it. Not "sleep": that would refuse a person's own Sleep. */
+static int awake_linux_ask_logind(const AwakeDbus *dbus) {
+    const char *what = "idle", *who = AWAKE_WHO, *why = AWAKE_WHY, *mode = "block";
+    void *call = NULL, *reply = NULL, *bus;
+    AwakeDbusError error;
+    int fd = -1;
+    dbus->error_init(&error);
+    bus = dbus->bus_get_private(AWAKE_SYSTEM_BUS, &error);
+    if (bus) {
+        dbus->set_exit_on_disconnect(bus, 0u);
+        call = dbus->new_call("org.freedesktop.login1", "/org/freedesktop/login1",
+                              "org.freedesktop.login1.Manager", "Inhibit");
+    }
+    if (call) {
+        dbus->set_auto_start(call, 0u);
+        if (dbus->append(call, AWAKE_STRING, &what, AWAKE_STRING, &who, AWAKE_STRING, &why,
+                         AWAKE_STRING, &mode, AWAKE_END))
+            reply = dbus->send_and_block(bus, call, AWAKE_REPLY_MS, &error);
+    }
+    if (reply && !dbus->get(reply, &error, AWAKE_FD, &fd, AWAKE_END)) fd = -1;
+    if (reply) dbus->message_unref(reply);
+    if (call) dbus->message_unref(call);
+    awake_linux_close(dbus, bus);
+    dbus->error_free(&error);
+    /* No build process may inherit it: the lock lasts as long as its last copy. */
+    if (fd >= 0 && fcntl(fd, F_SETFD, FD_CLOEXEC) != 0) {
+        (void)close(fd);
+        fd = -1;
+    }
+    return fd;
+}
+
+static bool awake_linux_on(void) {
+    AwakeDbus *dbus = &s_awake_linux.dbus;
+    if (s_awake_linux.held) return true;
+    s_awake_linux.logind = -1;
+    s_awake_linux.session = NULL;
+    if (!awake_dbus_load(dbus)) return false;
+    dbus->set_change_sigpipe(0u);
+    s_awake_linux.session = awake_linux_session_bus(dbus);
+    for (size_t i = 0u; s_awake_linux.session && !s_awake_linux.held &&
+                        i < sizeof(k_awake_desktops) / sizeof(k_awake_desktops[0]); ++i) {
+        s_awake_linux.desktop = i;
+        s_awake_linux.held = awake_linux_ask_desktop(dbus, s_awake_linux.session, i,
+                                                     &s_awake_linux.cookie);
+    }
+    if (s_awake_linux.held) return true;
+    awake_linux_close(dbus, s_awake_linux.session);
+    s_awake_linux.session = NULL;
+    s_awake_linux.logind = awake_linux_ask_logind(dbus);
+    s_awake_linux.held = s_awake_linux.logind >= 0;
+    return s_awake_linux.held;
+}
+
+/* The desktop is told, and the connection it was asked on is closed, which ends the request even
+   when it does not listen. */
+static bool awake_linux_off(void) {
+    const AwakeDbus *dbus = &s_awake_linux.dbus;
+    if (!s_awake_linux.held) return true;
+    s_awake_linux.held = false;
+    if (s_awake_linux.session) {
+        const size_t i = s_awake_linux.desktop;
+        void *call = dbus->new_call(k_awake_desktops[i].service, k_awake_desktops[i].path,
+                                    k_awake_desktops[i].interface, k_awake_desktops[i].take_back);
+        if (call) {
+            dbus->set_auto_start(call, 0u);
+            if (dbus->append(call, AWAKE_UINT32, &s_awake_linux.cookie, AWAKE_END) &&
+                dbus->send(s_awake_linux.session, call, NULL))
+                dbus->flush(s_awake_linux.session);
+            dbus->message_unref(call);
+        }
+        awake_linux_close(dbus, s_awake_linux.session);
+        s_awake_linux.session = NULL;
+    }
+    if (s_awake_linux.logind >= 0) (void)close(s_awake_linux.logind);
+    s_awake_linux.logind = -1;
+    return true;
+}
+
+static bool awake_linux(bool on) { return on ? awake_linux_on() : awake_linux_off(); }
+#endif
+
+#if defined(__APPLE__) || defined(NK_PLAYER_STATE_TEST_SEAMS)
+#define AWAKE_CORE_FOUNDATION "/System/Library/Frameworks/CoreFoundation.framework/CoreFoundation"
+#define AWAKE_IOKIT "/System/Library/Frameworks/IOKit.framework/IOKit"
+#define AWAKE_MAC_LEVEL_ON 255u        /* kIOPMAssertionLevelOn */
+#define AWAKE_MAC_UTF8 0x08000100u     /* kCFStringEncodingUTF8 */
+
+/* An assertion against idle sleep of the system; the display may still sleep. */
+static bool awake_mac(bool on) {
+    static uint32_t held_id;
+    static bool held;
+    const void *(*make_string)(const void *, const char *, uint32_t);
+    void (*release)(const void *);
+    int (*create)(const void *, uint32_t, const void *, uint32_t *);
+    int (*give_back)(uint32_t);
+    AwakeFn fn[4];
+    if (on == held) return true;
+    fn[0] = awake_symbol(AWAKE_CORE_FOUNDATION, "CFStringCreateWithCString");
+    fn[1] = awake_symbol(AWAKE_CORE_FOUNDATION, "CFRelease");
+    fn[2] = awake_symbol(AWAKE_IOKIT, "IOPMAssertionCreateWithName");
+    fn[3] = awake_symbol(AWAKE_IOKIT, "IOPMAssertionRelease");
+    if (!fn[0] || !fn[1] || !fn[2] || !fn[3]) return false;
+    memcpy(&make_string, &fn[0], sizeof(fn[0]));
+    memcpy(&release, &fn[1], sizeof(fn[1]));
+    memcpy(&create, &fn[2], sizeof(fn[2]));
+    memcpy(&give_back, &fn[3], sizeof(fn[3]));
+    if (!on) {
+        held = false;
+        return give_back(held_id) == 0;
+    }
+    const void *type = make_string(NULL, "PreventUserIdleSystemSleep", AWAKE_MAC_UTF8);
+    const void *name = make_string(NULL, AWAKE_WHO ": " AWAKE_WHY, AWAKE_MAC_UTF8);
+    held = type && name && create(type, AWAKE_MAC_LEVEL_ON, name, &held_id) == 0;
+    if (type) release(type);
+    if (name) release(name);
+    return held;
+}
+#endif
+
+#if defined(NK_PLAYER_STATE_TEST_SEAMS)
+bool nk_platform_test_keep_awake(bool mac, bool on) { return mac ? awake_mac(on) : awake_linux(on); }
+#endif
+#endif
+
 bool nk_platform_keep_awake(bool on) {
-    (void)on;
 #if defined(__ANDROID__)
+    (void)on;
     return true;   /* BuildService holds the wake lock (player_host_build_state) */
+#elif defined(__APPLE__)
+    return awake_mac(on);
 #else
-    return false;  /* logind and the desktops take it over D-Bus, which the player does not link */
+    return awake_linux(on);
 #endif
 }
 

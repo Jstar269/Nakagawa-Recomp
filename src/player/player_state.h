@@ -1336,6 +1336,7 @@ struct PlayerApp {
        system took the request, so only one it took is given back. */
     bool build_awake;
     bool build_awake_granted;
+    bool build_awake_refusal_said;  /* the log says once that the PC may sleep */
     bool asking_cancel;  /* the question over the build or build tools progress card */
     /* The build session whose failure or cancellation has been shown, so the
        main loop shows it once and the user can leave the card (#1277). */
@@ -3821,7 +3822,7 @@ void player_app_cancel_package_build(PlayerApp *app);
 /* Keep the PC awake while it builds (#5855): one request from the first build or tools download
    until nothing builds, a cancelled build's process has ended, and the queue starts no next game
    by itself. The player loop calls it once per pass, after the queue's step, always on the
-   main thread. A refused request is one log line per stretch. */
+   main thread. The first refused request is one log line; the next ones are not said again. */
 void player_app_update_build_awake(PlayerApp *app);
 /* The player closes, or an unattended set-up is over: give the request back whatever runs. */
 void player_app_end_build_awake(PlayerApp *app);

@@ -21759,8 +21759,10 @@ void player_app_update_build_awake(PlayerApp *app) {
     if (app->build_awake) return;
     app->build_awake = true;
     app->build_awake_granted = player_keep_awake(true);
-    if (!app->build_awake_granted)
+    if (!app->build_awake_granted && !app->build_awake_refusal_said) {
+        app->build_awake_refusal_said = true;
         fprintf(stderr, "[PLAYER] This PC could not be kept awake; it may sleep during the build.\n");
+    }
 }
 
 bool player_app_rebuild_card(const PlayerApp *app, const GameRecord *game,
