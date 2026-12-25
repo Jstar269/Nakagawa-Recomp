@@ -40,9 +40,9 @@ Rules (finding codes)
 ---------------------
 
 (a) Protected definitions. A protected path is anything under
-``.github/workflows/`` or ``.github/actions/``, the CI tools named in
+``.github/workflows/``, ``.github/actions/`` or ``.github/markdownlint/``, the CI tools named in
 ``PROTECTED_EXTRA``, every gate configuration file named in ``GATE_CONFIG_NAMES``
-wherever it stands, and every ``tools/`` file a default-branch workflow names
+or by ``GATE_CONFIG_NAME_PREFIXES`` wherever it stands, and every ``tools/`` file a default-branch workflow names
 outside a comment, except a test module (``_is_test_module``: a ``test_*.py``
 file under ``tools/``). A head whose copy differs from the default branch's is
 
@@ -314,7 +314,9 @@ def producers_for(repository: str | None, repository_id: str | None) -> tuple[Pr
     )
 
 
-PROTECTED_PREFIXES = (".github/workflows/", ".github/actions/")
+# .github/markdownlint/ is what the hosted Markdown lint installs and runs. The whole folder counts: npm reads
+# more there than the two files it holds, such as an npm-shrinkwrap.json in place of the lock file, or .npmrc.
+PROTECTED_PREFIXES = (".github/workflows/", ".github/actions/", ".github/markdownlint/")
 
 # Gate code that decides what runs or what passes, protected even where no
 # workflow line names it: the classifier and aggregate, test sharding, the
@@ -329,9 +331,6 @@ PROTECTED_EXTRA = frozenset({
     # Decides which provenance producer this verifier judges (producers_for).
     "tools/provenance_mode.py",
     "tools/requirements-lock.txt",
-    # What the hosted Markdown lint installs and runs.
-    ".github/markdownlint/package.json",
-    ".github/markdownlint/package-lock.json",
 }) | frozenset({
     # The publication gate's own code. Only the publication audit refuses a file that is outside the
     # publication profile and is not implementation (game data, a key, a private path). It runs twice: in
@@ -368,6 +367,9 @@ PROTECTED_EXTRA = frozenset({
 # with ``--config``, and Betterleaks does not scan the file it loads, so a filter, prefilter or disabled rule added
 # there could hide a secret, in that file too; an ignore file would do the same once a scan names it.
 GATE_CONFIG_NAMES = frozenset({"osv-scanner.toml", ".betterleaks.toml", ".betterleaksignore", ".gitleaksignore"})
+# markdownlint-cli2 takes settings from a file of these names, with any suffix it knows, in every folder it
+# lints. They can turn each rule off, and a .cjs or .mjs one is code that it runs.
+GATE_CONFIG_NAME_PREFIXES = (".markdownlint-cli2.", ".markdownlint.")
 
 # A tools/ path standing on its own, not the tail of a longer path such as an
 # installed copy (``$dir/source/tools/nk_cli.py``) or a module name.
@@ -1100,6 +1102,8 @@ def protected_paths(trusted: dict[str, str], candidate: dict[str, str], workflow
     paths |= PROTECTED_EXTRA
     paths |= {path for path in set(trusted) | set(candidate) if _shadows_stdlib(path)}
     paths |= {path for path in set(trusted) | set(candidate) if path.rsplit("/", 1)[-1] in GATE_CONFIG_NAMES}
+    paths |= {path for path in set(trusted) | set(candidate)
+              if path.rsplit("/", 1)[-1].startswith(GATE_CONFIG_NAME_PREFIXES)}
     for text in workflow_texts:
         paths |= _workflow_named_tools(text, trusted)
     return paths

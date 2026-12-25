@@ -900,6 +900,23 @@ class ProtectedPathTests(unittest.TestCase):
                                  [{"path": path, "kind": "added"}])
         self.assertNotIn("tools/osv-scanner.toml.md", ctv.protected_paths({}, {"tools/osv-scanner.toml.md": "x"}, []))
 
+    def test_the_markdown_lints_program_and_settings_are_protected_changes(self) -> None:
+        """npm reads more in .github/markdownlint/ than package.json and the lock file, and markdownlint-cli2 reads
+        settings, code among them, in every folder. Failing-before (#5979): an npm-shrinkwrap.json without hashes,
+        an .npmrc or a docs/.markdownlint-cli2.cjs came with no CI_CHANGE_UNAPPROVED."""
+        folder = ".github/markdownlint/"
+        trusted = {folder + "package.json": "1", folder + "package-lock.json": "1", ".markdownlint-cli2.jsonc": "1"}
+        for path in (*trusted, folder + "npm-shrinkwrap.json", folder + ".npmrc", folder + "node_modules/a/b.mjs",
+                     "docs/.markdownlint-cli2.cjs", "docs/deep/.markdownlint-cli2.yaml", ".markdownlint.json",
+                     "docs/.markdownlint.mjs"):
+            with self.subTest(path=path):
+                candidate = trusted | {path: "3"}
+                paths = ctv.protected_paths(trusted, candidate, [])
+                self.assertEqual(ctv.protected_changes(trusted, candidate, trusted, paths),
+                                 [{"path": path, "kind": "modified" if path in trusted else "added"}])
+        for path in ("docs/markdownlint.json", "docs/a.markdownlint.json", ".github/markdownlint.md"):
+            self.assertNotIn(path, ctv.protected_paths({}, {path: "x"}, []))
+
     def test_a_betterleaks_configuration_or_ignore_file_is_a_protected_change(self) -> None:
         """The Betterleaks hook and Hygiene's history scan load .betterleaks.toml with --config, so a filter,
         prefilter or disabled rule added there hides a pull request's own secret from both. Failing-before: no

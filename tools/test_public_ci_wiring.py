@@ -7599,8 +7599,20 @@ class MarkdownlintByHashTests(unittest.TestCase):
         for name, entry in entries.items():
             with self.subTest(package=name):
                 self.assertRegex(entry.get("integrity", ""), r"\Asha512-[A-Za-z0-9+/]{86}==\Z")
-                self.assertRegex(entry.get("resolved", ""), r"\Ahttps://registry\.npmjs\.org/[^?#]+\.tgz\Z")
+                called = name.rpartition("node_modules/")[2]
+                # The entry's own package at its own version, and not another one with that one's hash.
+                self.assertEqual(entry.get("resolved"), f"https://registry.npmjs.org/{called}/-/"
+                                                        f"{called.rpartition('/')[2]}-{entry['version']}.tgz")
+                self.assertNotIn("name", entry)
                 self.assertNotIn("link", entry)
+
+    def test_the_folder_holds_these_two_files_only(self) -> None:
+        # npm would take an npm-shrinkwrap.json in place of the lock file, and settings from an .npmrc.
+        if not (ROOT / ".git").exists():
+            self.skipTest("SKIP: needs this checkout's Git index")
+        tracked = subprocess.run(["git", "-C", str(ROOT), "ls-files", "-z", "--", self.FOLDER],
+                                 check=True, capture_output=True, text=True).stdout.split("\0")
+        self.assertEqual(tracked, [f"{self.FOLDER}/package-lock.json", f"{self.FOLDER}/package.json", ""])
 
     def test_ci_and_the_container_install_from_the_lock_file_only(self) -> None:
         dockerfile = (ROOT / ".devcontainer" / "Dockerfile").read_text(encoding="utf-8")
@@ -7619,7 +7631,8 @@ class MarkdownlintByHashTests(unittest.TestCase):
     def test_a_change_of_either_file_needs_approval_and_runs_the_lint(self) -> None:
         for name in ("package.json", "package-lock.json"):
             with self.subTest(file=name):
-                self.assertIn(f"{self.FOLDER}/{name}", ci_trust_verdict.PROTECTED_EXTRA)
+                path = f"{self.FOLDER}/{name}"
+                self.assertIn(path, ci_trust_verdict.protected_paths({}, {path: "x"}, []))
                 self.assertEqual(ci_paths.classify([f"{self.FOLDER}/{name}"])["run_markdown"], "true")
 
     def test_the_version_stands_in_package_json_only(self) -> None:
