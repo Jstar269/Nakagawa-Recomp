@@ -199,8 +199,9 @@ The jobs:
   (reproducible builds, and `RealProbeTests`, which run the script's uninstall-data and upgrade
   delete routines on temp folders with junctions, symbolic links and a read-only file, and its path
   compare on the 8.3 short and long spellings of one folder) fail instead of skipping. It then builds
-  `Setup.exe` and runs `tools/verify_installer.py`, which installs, uninstalls and checks an upgrade
-  in place over an older synthetic release, then repeats the build and compares both SHA-256 values.
+  `Setup.exe` and runs `tools/verify_installer.py`, which installs, uninstalls, checks an upgrade
+  in place over an older synthetic release and exercises the optional Desktop shortcut, then repeats
+  the build and compares both SHA-256 values.
   With `--start-disc` (a synthetic disc from `showcase.py stage-iso`) that tool also starts the player it
   installed (#5733): `--version`, `--help` and `--stage-only`, without a window, from the install folder and
   from a copy below a name with a space and accented letters. The player's environment is made from nothing,

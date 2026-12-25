@@ -487,11 +487,11 @@ same package with the same `SOURCE_DATE_EPOCH` give the same bytes, from any fol
 
 **Never run the installer check, or the owner checks below, on a PC or Windows account that holds real Nakagawa
 data.** `tools/verify_installer.py` says why in its own warning: it plants and removes marker files in the real
-`%LOCALAPPDATA%\Nakagawa` folders, and it writes the real per-user uninstall entry and Start-menu shortcut while it
-runs. Owner check 4 below deletes those folders outright. Use a throwaway Windows user account, Windows Sandbox or
-a virtual machine that has never held a Nakagawa install or data. Copy `$SetupExe`, the unpacked package `$Stage`
-and a checkout of `$CandidateSha` there, and install Python and the pinned Inno Setup for that user only. Then run
-the check from the checkout:
+`%LOCALAPPDATA%\Nakagawa` folders, and it writes the real per-user uninstall entry, Start-menu shortcut and Desktop
+shortcut while it runs. Owner check 4 below deletes those folders outright. Use a throwaway Windows user account,
+Windows Sandbox or a virtual machine that has never held a Nakagawa install or data. Copy `$SetupExe`, the unpacked
+package `$Stage` and a checkout of `$CandidateSha` there, and install Python and the pinned Inno Setup for that user
+only. Then run the check from the checkout:
 
 ```powershell
 # In the throwaway account, Windows Sandbox or virtual machine only: never where real Nakagawa data lives.
@@ -504,10 +504,19 @@ taskbar identity and the HKCU-only uninstall entry back, then uninstalls and che
 the marker files were not touched. It then checks an upgrade in place: it builds an older synthetic release (this
 package plus files a newer release dropped) with the pinned compiler, installs it, adds files and changes one
 installed file, runs `$SetupExe` over it, and requires the folder to equal this package's `SHA256SUMS.txt` plus
-exactly the added and changed files. It refuses to run where a `Nakagawa Recomp` Start-menu shortcut or the
-installer's uninstall entry already exists. The delete routines themselves (the uninstall box's and the
-upgrade's) are checked on temporary folders with junctions, symbolic links and a read-only file by
-`RealProbeTests` in `tools/test_installer.py`, which the hosted `windows_installer` job runs.
+exactly the added and changed files. It also checks the optional Desktop shortcut, against a second copy that it makes
+up: with the task selected, Setup stops when a Desktop shortcut of that name starts the other copy; without the task,
+that shortcut stays as it is through an install and its uninstall. The upgrade then selects the task with no such
+shortcut there: Setup makes one that starts the installed player, and the uninstall removes it. The check refuses to
+run where a `Nakagawa Recomp` shortcut in the Start menu or on the Desktop, or the installer's uninstall entry,
+already exists. The delete routines themselves (the uninstall box's and the upgrade's) are checked on temporary folders
+with junctions, symbolic links and a read-only file by `RealProbeTests` in `tools/test_installer.py`, which the hosted
+`windows_installer` job runs.
+
+The check removes only what it or its Setup made. A shortcut of that name that appears while it runs is left there and
+named, and the check fails. After a check that was interrupted, look for the shortcut in the Start menu and on the
+Desktop and for the uninstall entry, or throw the environment away: Setup can go on for a moment after Ctrl+C, and a
+closed window cleans up nothing.
 
 Before publishing a release that carries the installer, the owner does these checks with the release candidate's
 `Setup.exe`, in the same throwaway account, Windows Sandbox or virtual machine (they need the uninstall page, which a
