@@ -1097,7 +1097,8 @@ carries it), **refused** (a capture names it and writes nothing) or **host only*
 | Interrupt and dispatch masks, rotation cursor, stack arena | `src/rt/sched.c:431`, `:438`, `:460` to `:463` | held (`SCHD`) |
 | Alarms, DMA channel, semantic waits (message pipes) | `s_alarms`, `src/rt/sched.c:2817`; `s_xfer_obj`, `:3854`; `s_wait_invocations`, `:424` | refused |
 | Nested host-to-guest calls | `s_frames`, `src/rt/nested_frames.c:52` | refused |
-| Object identifiers and the user partition | `s_uid`, `src/rt/hle.c:335`; `s_heap`, `:353`; `s_blocks`, `:424`; `s_free_blocks`, `:467` | held (`KERN`) |
+| Object identifiers | `s_uid`, `src/rt/hle.c:335` | held (`KERN`) |
+| User partition | `s_heap`, `src/rt/hle.c:353`; `s_blocks`, `:424`; `s_free_blocks`, `:467` | refused once memory was allocated |
 | Semaphores, event flags, mutexes, lightweight mutexes, mailboxes, message pipes | `s_sync_chunks`, `src/rt/hle.c:4247`; `s_mbx_table`, `:4181`; `s_mutexes`, `:4309`; `s_msg_pipes`, `:4146`; waiters, `src/rt/hle_kernel_sync.c:1329`, `:1799` | refused |
 | Memory pools and blocks, thread-local pools, the volatile lock | `s_fpl_table`, `src/rt/hle.c:2476`; `s_memory_blocks`, `src/rt/hle_kernel_memory.c:15`; `s_tlspls`, `:1172`; `s_volatile_locked`, `:1448` | refused |
 | Callbacks, VTimers, interrupt handlers | `s_callbacks`, `src/rt/hle.c:3179`; `s_vtimers`, `:3395`; `g_vbl`, `src/rt/hle_kernel_interrupt.c:109` | refused |
