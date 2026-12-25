@@ -1572,7 +1572,8 @@ OVERLAY_IMPORT_NID = 0x79D1C3FA      # sceKernelDcacheWritebackAll
 class OverlaySpec:
     """One source-owned overlay module identity."""
 
-    def __init__(self, ident: int, export_nid: int, seed: int) -> None:
+    def __init__(self, ident: int, export_nid: int, seed: int,
+                 stub_section: str = ".sceStub.text") -> None:
         self.ident = ident
         self.letter = "abc"[ident - 1]
         self.file_name = f"overlay_{self.letter}.prx"
@@ -1580,6 +1581,7 @@ class OverlaySpec:
         self.guest_path = f"disc0:/PSP_GAME/USRDIR/{self.file_name}"
         self.export_nid = export_nid
         self.seed = seed
+        self.stub_section = stub_section
 
     def mix(self) -> int:
         x = (2 * self.seed) & 0xFFFFFFFF
@@ -1599,7 +1601,8 @@ class OverlaySpec:
 OVERLAYS = (
     OverlaySpec(1, 0x0E4E0A01, 0x00012345),
     OverlaySpec(2, 0x0E4E0B02, 0x00023456),
-    OverlaySpec(3, 0x0E4E0C03, 0x00034567),
+    # One retail toolchain gives each imported library a stub section of its own (#6071).
+    OverlaySpec(3, 0x0E4E0C03, 0x00034567, stub_section=".sceStub.text.UtilsForUser"),
 )
 
 
@@ -1746,7 +1749,7 @@ def build_overlay_prx(spec: OverlaySpec) -> bytes:
     records.append((OVERLAY_FNPTR_OFF, relocation_info(R_MIPS_32, 1, 0)))
     relocation_bytes = b"".join(struct.pack("<II", *record) for record in records)
 
-    tokens = ["", ".text", ".sceStub.text", ".rodata.sceModuleInfo", ".lib.ent",
+    tokens = ["", ".text", spec.stub_section, ".rodata.sceModuleInfo", ".lib.ent",
               ".lib.stub", ".rodata.sceNid", ".data", ".bss", ".rel.sceModule", ".shstrtab"]
     name_offsets: dict[str, int] = {}
     cursor = 0
@@ -1766,7 +1769,7 @@ def build_overlay_prx(spec: OverlaySpec) -> bytes:
     sections = [
         bytes(40),
         section(".text", 1, 6, 0, OVERLAY_TEXT_FILE_OFFSET, OVERLAY_STUB_OFF),
-        section(".sceStub.text", 1, 6, OVERLAY_STUB_OFF,
+        section(spec.stub_section, 1, 6, OVERLAY_STUB_OFF,
                 OVERLAY_TEXT_FILE_OFFSET + OVERLAY_STUB_OFF, 8),
         section(".rodata.sceModuleInfo", 1, 2, OVERLAY_MODINFO_OFF,
                 OVERLAY_TEXT_FILE_OFFSET + OVERLAY_MODINFO_OFF, 52),

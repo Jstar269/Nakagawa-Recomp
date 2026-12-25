@@ -38,11 +38,11 @@ if _TOOLS_DIRECTORY not in sys.path:
 import build_profile
 import code_capture
 from analyze import (
-    analyze, Elf, in_ranges, exec_ranges, resolve_extra_spans, span_index,
+    analyze, Elf, in_ranges, exec_ranges, import_stub_placement, resolve_extra_spans, span_index,
     canonical_cfg_gate, canonical_cfg_json, canonical_cfg_report,
     check_code_overlay, code_overlay_elf, code_overlay_layout, data_section_words,
     is_code_overlay, is_fixed_overlay, static_coverage, branch_kind, BRANCH_UNCOND,
-    is_cond_branch, is_jal_pc_read, seeds_in_analysis, spans_without, _gpr_writes,
+    is_cond_branch, is_jal_pc_read, merge_spans, seeds_in_analysis, spans_without, _gpr_writes,
 )
 from codegen_hst_stubs import HST_CUSTOM_STUBS
 from host_stubs import HST_SIMPLE_STUBS
@@ -6187,6 +6187,27 @@ def import_stub_test(elf, impmap):
     return is_stub
 
 
+def module_stub_ranges(elf, impmap, ranges, name):
+    """A guest module's code ranges with its import stubs in them, and the stubs that need an
+    entry of their own: a stub is one by the module's import table, whatever its section is
+    called (#6071, analyze.import_stub_placement). A stub that can get no body is named here.
+    ``ranges`` comes back unchanged for a module whose stubs lie in its named code sections."""
+    outside, spans, homeless = import_stub_placement(elf, impmap, ranges)
+    name_homeless_stubs(name, impmap, homeless)
+    if spans:
+        ranges = merge_spans([span for span in ranges if span[0] < span[1]] + spans,
+                             drop_empty=True)
+    return ranges, outside
+
+
+def name_homeless_stubs(name, impmap, homeless):
+    """One line per import stub that gets no body, by its library and NID."""
+    for a, reason in homeless:
+        library, nid = impmap[a]
+        sys.stderr.write(f"codegen: IMPORT_STUB_WITHOUT_BODY: {name}@0x{a:08x} {library} "
+                         f"0x{nid:08x}: {reason}; a call to it stops the game by name\n")
+
+
 def variable_import_sites(elf):
     """An image's variable imports (tools/imports.py) and the sites the runtime linker
     patches, {address: kind}. An image with no import table imports none."""
@@ -6352,6 +6373,12 @@ def translate_runtime_module(index, module_path, profile=None, cfg_gate=False, s
     except ImportTableError as exc:
         sys.stderr.write(f"codegen: {format_boundary(exc, module_path)}\n")
         return 1
+    try:
+        impmap = primary_import_map(elf, label=name)
+    except ImportTableError as exc:
+        sys.stderr.write(f"codegen: {format_boundary(exc, module_path)}\n")
+        return 1
+    ranges, table_stubs = module_stub_ranges(elf, impmap, ranges, name)
     known = {a for a in analyzed if in_ranges(a, ranges)}
     non_code = discovery.get("non_code", {})
     non_code_words = discovery.get("non_code_words", frozenset())
@@ -6369,11 +6396,7 @@ def translate_runtime_module(index, module_path, profile=None, cfg_gate=False, s
                 sys.stderr.write(
                     f"CFG_GATE runtime-module {finding['code']}: {finding['message']}\n")
             return 1
-    try:
-        impmap = primary_import_map(elf, label=name)
-    except ImportTableError as exc:
-        sys.stderr.write(f"codegen: {format_boundary(exc, module_path)}\n")
-        return 1
+    known.update(table_stubs)
     try:
         module.var_imports, var_sites = variable_import_sites(elf)
     except ImportTableError as exc:
@@ -8220,6 +8243,10 @@ def _translate(argv):
         return 1
     ADDRESS_SPACE = AddressSpace(patched=main_var_sites)
     is_stub = import_stub_test(elf, impmap)
+    # The executable's entries are the analysis's; a stub outside its ranges is only named.
+    outside, _spans, homeless = import_stub_placement(elf, impmap, ranges)
+    name_homeless_stubs("executable", impmap,
+                        homeless + [(a, "it lies in no executable range") for a in outside])
 
     emitted = []
     stubbed = []
@@ -8345,7 +8372,18 @@ def _translate(argv):
     for extra_elf_path, extra_base in extra_elfs:
         sys.stderr.write(f"Processing extra ELF: {extra_elf_path} @ 0x{extra_base:08x}\n")
         extra_elf = Elf(extra_elf_path, base=extra_base)
-        extra_ranges = exec_ranges(extra_elf)
+        extra_impmap = {}
+        if extra_elf.reloc is not None or extra_elf.sec(".rodata.sceModuleInfo") is not None:
+            try:
+                from imports import parse_imports
+                extra_impmap = parse_imports(extra_elf)
+            except ImportTableError as e:
+                sys.stderr.write(f"codegen: {format_boundary(e, extra_elf_path)}\n")
+                return 1
+            except Exception as e:
+                sys.stderr.write(f"warning: import table parse failed for {extra_elf_path}: {e}\n")
+        extra_ranges, extra_table_stubs = module_stub_ranges(
+            extra_elf, extra_impmap, exec_ranges(extra_elf), os.path.basename(extra_elf_path))
         if cfg_gate:
             for lo, hi in extra_ranges:
                 if hi <= lo:
@@ -8400,16 +8438,7 @@ def _translate(argv):
                 f"{len(extra_report['unowned_executable'])} unowned words recorded"
             )
 
-        extra_impmap = {}
-        if extra_elf.reloc is not None or extra_elf.sec(".rodata.sceModuleInfo") is not None:
-            try:
-                from imports import parse_imports
-                extra_impmap = parse_imports(extra_elf)
-            except ImportTableError as e:
-                sys.stderr.write(f"codegen: {format_boundary(e, extra_elf_path)}\n")
-                return 1
-            except Exception as e:
-                sys.stderr.write(f"warning: import table parse failed for {extra_elf_path}: {e}\n")
+        extra_known.update(extra_table_stubs)
 
         try:
             extra_var_imports, extra_var_sites = variable_import_sites(extra_elf)
