@@ -17,6 +17,7 @@ import stat
 import subprocess
 import sys
 import tempfile
+import time
 import types
 import unittest
 from typing import Any, Callable, Iterator, cast
@@ -151,7 +152,17 @@ def _build_both_tools(root: Path) -> None:
             tool = module.find_or_build_tool(root)
         # Another process that still builds would change the tool under this one's reads.
         for _ in range(20):
-            if tool.read_bytes() != TOOL_BYTES:
+            for attempts_left in range(20, -1, -1):
+                try:
+                    data = tool.read_bytes()
+                    break
+                except PermissionError:
+                    # Windows can refuse Python's open() while another process is still renaming
+                    # the finished tool into place.
+                    if not attempts_left:
+                        raise
+                    time.sleep(0.05)
+            if data != TOOL_BYTES:
                 raise AssertionError(f"{tool.name} is not whole")
 
 
@@ -4396,23 +4407,25 @@ class HelperToolTests(unittest.TestCase):
         self.assertEqual(list(self.tools.glob("*/*")), [])
 
     def test_a_refused_rename_takes_the_other_commands_tool_or_tries_again(self) -> None:
-        """Windows refuses to replace a running program, and to rename a file a scanner holds."""
-        replace = os.replace
+        """Windows refuses to rename onto a finished tool, and to rename a file a scanner holds."""
+        rename = os.rename
 
         def another_was_first(source, target):
             Path(target).write_bytes(b"theirs")
-            raise PermissionError
+            raise refusal
 
-        with mock.patch.object(package_cache.os, "replace", side_effect=another_was_first):
-            self.assertEqual(self.find(user=self.user).read_bytes(), b"theirs")
+        for key, refusal in (("a", PermissionError), ("d", FileExistsError)):
+            with self.subTest(refusal=refusal), \
+                    mock.patch.object(package_cache.os, "rename", side_effect=another_was_first):
+                self.assertEqual(self.find(key * 64, self.user).read_bytes(), b"theirs")
         with mock.patch.object(package_cache.time, "sleep"):
-            with mock.patch.object(package_cache.os, "replace",
-                                   side_effect=[PermissionError, mock.DEFAULT], wraps=replace):
+            with mock.patch.object(package_cache.os, "rename",
+                                   side_effect=[PermissionError, mock.DEFAULT], wraps=rename):
                 self.assertEqual(self.find("b" * 64, self.user).read_bytes(), b"tool")
-            with mock.patch.object(package_cache.os, "replace", side_effect=PermissionError):
+            with mock.patch.object(package_cache.os, "rename", side_effect=PermissionError):
                 with self.assertRaises(PermissionError):
                     self.find("c" * 64, self.user)
-        self.assertEqual(len(list(self.tools.glob("*/*"))), 2)
+        self.assertEqual(len(list(self.tools.glob("*/*"))), 3)
 
 
 class PackageOptimizationTests(unittest.TestCase):

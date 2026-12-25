@@ -2728,7 +2728,13 @@ def find_or_build_helper_tool(name: str, key: str, repository_root: Path | str,
         build(work, built)
         for attempts_left in range(20, -1, -1):
             try:
-                os.replace(built, tool)
+                # Not os.replace: on Windows a process that opens the tool while it is replaced is
+                # refused. A tool that is there already is the finished one, and rename keeps it.
+                # Elsewhere rename replaces it, which is fine: both were made from the same sources,
+                # and whoever has the old one open keeps it.
+                os.rename(built, tool)
+                break
+            except FileExistsError:
                 break
             except PermissionError:
                 # Windows: another command put the same tool there and runs it, or a scanner
