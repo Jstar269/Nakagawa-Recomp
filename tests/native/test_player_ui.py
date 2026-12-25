@@ -13666,7 +13666,13 @@ class NativePlayerUiTests(unittest.TestCase):
         # With 60 FPS off, PLAY starts enabled and one Down reaches Play mode.
         ace = {"mode": "ace", "logic_60": "off"}
         settings = {"text_size": 125, "title_play": {"TEST00006": ace}}
-        down = ("WAIT_MS=300", "KEY_RETURN", "WAIT_MS=300", "KEY_DOWN", "WAIT_MS=300")
+        # Until the background check has found the package ready, PLAY is disabled and Play mode
+        # is not on the page, so the first key waits for that result and each later one for a
+        # frame laid out after the one before. The check is held back past the fixed waits this
+        # test had, as a busy PC does by itself (#4933).
+        down = ("WAIT_PACKAGE_STATUS=OK,60000", "WAIT_LAID_OUT=5000", "KEY_RETURN",
+                "WAIT_LAID_OUT=5000", "KEY_DOWN", "WAIT_LAID_OUT=5000")
+        slow_check = {"NK_UI_TEST_PACKAGE_STATUS_WORKER_DELAY_MS": "1200"}
         with tempfile.TemporaryDirectory(prefix=".title-focus-", dir=ROOT) as tmp:
             for activate in (False, True):
                 with self.subTest(activate=activate):
@@ -13674,7 +13680,8 @@ class NativePlayerUiTests(unittest.TestCase):
                     events = down + (("KEY_RETURN", "WAIT_MS=4000") if activate else ())
                     run = self.next_ui_run(
                         "ready", events, width=1280, height=720, screenshot_path=shot,
-                        post_build_ready=True, wait_background=True, settings=settings)
+                        post_build_ready=True, wait_background=True, settings=settings,
+                        env_extra=slow_check)
                     self.assertEqual(self.focus_trail(run)[-2:],
                                      [self.TITLE_PRIMARY, self.TITLE_PLAY_MODE])
                     frames = run["frames"]
@@ -13710,9 +13717,9 @@ class NativePlayerUiTests(unittest.TestCase):
         # this test is about: Up from Play mode reaches one of its buttons before PLAY.
         fonts = {str(0x200E), str(0x200F)}  # PLAYER_UI_ID_TITLE_FONT_NOTE_GET / _HIDE
         run = self.next_ui_run(
-            "ready", down + ("KEY_RETURN", "WAIT_MS=300", "KEY_UP", "WAIT_MS=300"),
+            "ready", down + ("KEY_RETURN", "WAIT_LAID_OUT=5000", "KEY_UP", "WAIT_LAID_OUT=5000"),
             width=1280, height=720, post_build_ready=True, wait_background=True,
-            settings=settings)
+            settings=settings, env_extra=slow_check)
         trail = self.focus_trail(run)
         self.assertEqual(self.play_badges(run, "TEST00006"),
                          [("Ace", "Ace"), ("none", "Library default")])
@@ -14277,6 +14284,39 @@ class NativePlayerUiTests(unittest.TestCase):
         self.assertEqual(toggled["selected_disc"], "TEST00006", toggled)
         self.assertGreaterEqual(int(toggled["titles_pending"]) + int(toggled["titles_unclaimed"]),
                                 1, f"the culling build's result counted as checked: {toggled}")
+
+    def test_next_ui_title_page_names_an_unused_package_file(self) -> None:
+        """#4965: a package file the player cannot use is named on its game's page while the game
+        still opens and is not blocked; the game beside it, with a good package, has no line."""
+        run = self.next_ui_run(
+            "ready", ("WAIT_MS=300", "KEY_RETURN", "WAIT_MS=300", *self.DOWN_PAST_FONTS,
+                      "KEY_RETURN", "WAIT_MS=200"),
+            post_build_ready=True, wait_background=True,
+            enhancement_packages={"TEST00006": "another-title"})
+        lines = re.findall(r"next_ui_package_notice disc=(\S+) line=(.+?)\r?$",
+                           str(run["stdout"]), re.M)
+        self.assertEqual(lines[-1:], [("TEST00006", "Its enhancement package is for another game. "
+                                       "The game plays without it.")], run["stdout"])
+        self.assertEqual(self.enhancement_tags(run, "TEST00006")[-1:], ["none"], run["stdout"])
+
+    def test_next_ui_enhanced_page_says_which_switches_the_game_lacks(self) -> None:
+        """#4964: a game in Ace whose own package has no culling and no soft shadows keeps both
+        rows on its Enhanced options page, each with the reason in place of its description."""
+        run = self.next_ui_run(
+            "ready", ("WAIT_MS=300", "KEY_RETURN", "WAIT_MS=300", *self.DOWN_PAST_FONTS,
+                      *(("KEY_RETURN", "WAIT_MS=200") * 2),   # Authentic -> Enhanced -> Ace
+                      "KEY_DOWN", "WAIT_MS=80", "KEY_LEFT", "WAIT_MS=80", "KEY_RETURN", "WAIT_MS=300"),
+            post_build_ready=True, wait_background=True,
+            settings={"title_play": {"TEST00006": {"mode": "authentic"}}},
+            enhancement_packages={"TEST00006": "display-smoke-v1"})
+        pages = self.enhanced_pages(run)
+        self.assertTrue(pages, run["stdout"])
+        page = pages[-1]
+        self.assertEqual((page["title"], page["mode"]), ("TEST00006", "Ace"))
+        self.assertIn("cull", page)
+        self.assertIn("shadow", page)
+        self.assertEqual(page["cull_missing"], catalog_text("ADAPTER_PART_CULL_NOT_IN_GAME"))
+        self.assertEqual(page["shadow_missing"], catalog_text("ADAPTER_PART_SHADOW_NOT_IN_GAME"))
 
     def test_next_ui_play_line_names_an_unusable_culling_package(self) -> None:
         """Contract 11.3.6 (#2302): with Wider culling on in an Ace launch, a culling package the
@@ -16298,6 +16338,8 @@ class PlayerUiStringSourceTests(unittest.TestCase):
         # The overlay host's errors are stderr diagnostics for gui.c, never drawn on a page.
         "src/rt/overlay/overlay_host.c",
         "src/player/ui/love_all_credits.c",
+        # Names of Windows' functions and a stderr diagnostic: a screen reader's words are nk_ui's.
+        "src/player/ui/player_ui_access.c",
         "src/player/ui/player_ui_art.c",
         "src/player/ui/player_ui_at3.c",
         # The mixer reports errors and state tokens to the adapter, which owns screen copy.
@@ -16314,7 +16356,7 @@ class PlayerUiStringSourceTests(unittest.TestCase):
         "src/ui/nk_ui_ttf.c",
     })
     TEXT_SINKS = frozenset({
-        "nk_ui_badge", "nk_ui_button", "nk_ui_button_between", "nk_ui_button_width",
+        "nk_ui_access_add", "nk_ui_access_set", "nk_ui_badge", "nk_ui_button", "nk_ui_button_between", "nk_ui_button_width",
         "nk_ui_caps", "nk_ui_draw_add_text", "nk_ui_draw_add_text_centered",
         "nk_ui_draw_add_text_spaced", "nk_ui_eyebrow", "nk_ui_frame_text",
         "nk_ui_hero", "nk_ui_label", "nk_ui_prompt_bar", "nk_ui_status_pill",

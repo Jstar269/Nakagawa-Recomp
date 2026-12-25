@@ -211,6 +211,11 @@ static void controller_row(NkUi *ui, const PlayerUiControllerModel *model, size_
                          (capturing ? NK_UI_BUTTON_PRIMARY : 0u))) {
         *result = controller_op(PLAYER_UI_CONTROLLER_REBIND, control);
     }
+    access_row(ui, PLAYER_UI_ID_CONTROLLER_BUTTON(control), name,
+               capturing ? (model->keyboard ? NK_UI_STR(CONTROLLER_PRESS_A_KEY)
+                                            : NK_UI_STR(CONTROLLER_PRESS_A_BUTTON))
+                         : safe_text(model->bindings[control], NK_UI_STR(CONTROLLER_NONE)),
+               NULL);
     nk_ui_end_container(ui);
 }
 
@@ -243,6 +248,8 @@ static void controller_stepper(NkUi *ui, uint32_t k, const char *value, float wi
     if (nk_ui_button(ui, down, NK_UI_STR(CONTROLLER_DECREASE),
         NK_UI_BUTTON_SMALL)) *result = controller_op(down_op, 0u);
     if (nk_ui_button(ui, up, NK_UI_STR(CONTROLLER_INCREASE), NK_UI_BUTTON_SMALL)) *result = controller_op(up_op, 0u);
+    access_row(ui, down, value, NULL, NK_UI_STR(SHARED_ACCESS_DECREASE));
+    access_row(ui, up, value, NULL, NK_UI_STR(SHARED_ACCESS_INCREASE));
     nk_ui_end_container(ui);
 }
 
@@ -284,6 +291,9 @@ static void controller_stick_choice(NkUi *ui, const PlayerUiControllerModel *mod
                              NK_UI_BUTTON_SMALL | NK_UI_BUTTON_GROW)) {
                 *result = controller_op(PLAYER_UI_CONTROLLER_STICK, 0u);
             }
+            access_row(ui, PLAYER_UI_ID_CONTROLLER_STICK, NK_UI_STR(CONTROLLER_PSP_STICK),
+                       model->stick_right ? NK_UI_STR(CONTROLLER_RIGHT_STICK)
+                                          : NK_UI_STR(CONTROLLER_LEFT_STICK), NULL);
             nk_ui_end_container(ui);
         }
     }
@@ -708,6 +718,7 @@ static void controller_aim_switch(NkUi *ui, uint32_t k, const char *name, bool o
     if (nk_ui_toggle(ui, id, NULL, on, NK_UI_BUTTON_GROW | NK_UI_BUTTON_ROW)) {
         *result = controller_op(op, 0u);
     }
+    nk_ui_access_set(ui, id, name);
     controller_aim_row_end(ui, k, name, width - cell_width - NK_UI_SPACE_3);
 }
 
@@ -720,6 +731,8 @@ static void controller_aim_stepper(NkUi *ui, uint32_t k, const char *value, NkUi
     if (!controller_aim_row_begin(ui, k, cell_width)) return;
     if (nk_ui_button(ui, down, NK_UI_STR(CONTROLLER_DECREASE), flags)) *result = controller_op(down_op, 0u);
     if (nk_ui_button(ui, up, NK_UI_STR(CONTROLLER_INCREASE), flags)) *result = controller_op(up_op, 0u);
+    access_row(ui, down, value, NULL, NK_UI_STR(SHARED_ACCESS_DECREASE));
+    access_row(ui, up, value, NULL, NK_UI_STR(SHARED_ACCESS_INCREASE));
     controller_aim_row_end(ui, k, value, width - cell_width - NK_UI_SPACE_3);
 }
 

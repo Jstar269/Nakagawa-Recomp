@@ -538,17 +538,18 @@ def _build_prx(demo: dict[str, object], out_dir: Path) -> Path:
     return prx
 
 
-def _build_loadexec_prx(out_dir: Path, target: str, define: str) -> Path:
+def _build_loadexec_prx(out_dir: Path, target: str, define: str, *more: str) -> Path:
     """Build one side of the LoadExec chain from the shared PSPSDK source."""
     source_dir = ROOT / "tests" / "fixtures" / "showcase" / "ge_scene"
     out_dir.mkdir(parents=True, exist_ok=True)
     makefile = _host_path((ROOT / "tests" / "fixtures" / "showcase" / "Makefile").resolve())
     host_out = _host_path(out_dir.resolve())
     host_source = _host_path(source_dir.resolve())
+    defines = " ".join(f"-D{name}" for name in (define, *more))
     command = (
         "export PSPDEV=/usr/local/pspdev; export PATH=\"$PSPDEV/bin:$PATH\"; "
         f"make -B -f '{makefile}' -C '{host_out}' CC=psp-gcc VPATH='{host_source}' "
-        f"TARGET='{target}' SHOWCASE_DEFINES='-D{define}'"
+        f"TARGET='{target}' SHOWCASE_DEFINES='{defines}'"
     )
     if define == "NK_LOAD_EXEC_B":
         exports = out_dir / "loadexec_b_exports.exp"
@@ -573,9 +574,15 @@ def _build_loadexec_prx(out_dir: Path, target: str, define: str) -> Path:
 
 
 def loadexec_smoke() -> None:
-    """Build and run project-owned A -> package-local B through production HLE."""
+    """Build and run project-owned A -> package-local B through production HLE, with B declared
+    on the Memory Stick and on the game's disc."""
     _check_pspdev()
-    root = BUILD_ROOT / "loadexec"
+    _loadexec_smoke_leg("ms0", "ms0:/PSP/GAME/NAKAGAWA/LOADEXEC_B.PRX")
+    _loadexec_smoke_leg("disc", "disc0:/PSP_GAME/USRDIR/LOADEXEC_B.PRX", "NK_LOAD_EXEC_DISC")
+
+
+def _loadexec_smoke_leg(leg: str, guest_path: str, *program_a_defines: str) -> None:
+    root = BUILD_ROOT / "loadexec" / leg
     program_dir = root / "program-a"
     module_dir = root / "program-b"
     manifest_path = root / "title.json"
@@ -591,7 +598,7 @@ def loadexec_smoke() -> None:
         "required": True,
         "role": "guest-prx",
         "placement": "runtime",
-        "guest_path": "ms0:/PSP/GAME/NAKAGAWA/LOADEXEC_B.PRX",
+        "guest_path": guest_path,
     }]
     manifest["filesystem"]["memory_stick_root"] = "build/showcase/loadexec/package/memstick"
     manifest["profile_zero"]["source_program"]["source_files"] = [
@@ -605,7 +612,8 @@ def loadexec_smoke() -> None:
     manifest_path.parent.mkdir(parents=True, exist_ok=True)
     manifest_path.write_text(json.dumps(manifest, indent=2) + "\n", encoding="utf-8")
 
-    program_a = _build_loadexec_prx(program_dir, "loadexec_a", "NK_LOAD_EXEC_A")
+    program_a = _build_loadexec_prx(program_dir, "loadexec_a", "NK_LOAD_EXEC_A",
+                                     *program_a_defines)
     program_b = _build_loadexec_prx(module_dir, "loadexec_b", "NK_LOAD_EXEC_B")
     base = int(manifest["executable"]["base"])
     manifest["executable"]["entry"] = validate_psp_prx(program_a, base)
@@ -640,12 +648,14 @@ def loadexec_smoke() -> None:
     if not executable.is_file() or not image.is_file() or not packaged_module.is_file():
         raise ShowcaseError("LoadExec package is missing its executable, image, or B module")
 
-    # Mirror B into the package's virtual Memory Stick tree so the path named by A
-    # is also present in the package filesystem used by the smoke.
+    # Mirror a B on the Memory Stick into the package's virtual Memory Stick tree so the
+    # path named by A is also present in the package filesystem used by the smoke.
     memory_stick_root = package_dir / "memstick"
-    package_guest_path = memory_stick_root / "PSP" / "GAME" / "NAKAGAWA" / "LOADEXEC_B.PRX"
-    package_guest_path.parent.mkdir(parents=True, exist_ok=True)
-    shutil.copyfile(packaged_module, package_guest_path)
+    memory_stick_root.mkdir(parents=True, exist_ok=True)
+    if guest_path.startswith("ms0:/"):
+        package_guest_path = memory_stick_root / guest_path.removeprefix("ms0:/")
+        package_guest_path.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copyfile(packaged_module, package_guest_path)
 
     driver_command = [
         str(executable), "--image", str(image), f"0x{base:08x}",
@@ -671,7 +681,7 @@ def loadexec_smoke() -> None:
         raise ShowcaseError(f"LoadExec did not clear program A's guest RAM:\n{output[-4000:]}")
     if "DRIVER_EXPECT_U32 addr=0x09900000 got=0x4c454d42 expected=0x4c454d42 status=PASS" not in output:
         raise ShowcaseError(f"LoadExec argv marker was not written by B:\n{output[-4000:]}")
-    print("SHOWCASE_LOAD_EXEC: PASS project-built A -> package-local B; argv forwarded; no sockets")
+    print(f"SHOWCASE_LOAD_EXEC: PASS {leg}: project-built A -> package-local B; argv forwarded; no sockets")
 
 
 def validate_psp_prx(path: Path, base: int) -> int:

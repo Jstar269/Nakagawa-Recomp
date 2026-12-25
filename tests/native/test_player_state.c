@@ -792,13 +792,48 @@ static uint64_t fixture_change_value(const char *path) {
 #endif
 }
 
+/* Set the write time of the file at `path` to `seconds` after 1970. */
+static void fixture_set_write_time(const char *path, uint32_t seconds) {
+#if defined(_WIN32) || defined(_WIN64)
+    WCHAR wide[32768];
+    assert(MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, path, -1, wide, 32768) > 0);
+    HANDLE handle = CreateFileW(wide, FILE_WRITE_ATTRIBUTES, FILE_SHARE_READ, NULL, OPEN_EXISTING,
+                                FILE_ATTRIBUTE_NORMAL, NULL);
+    assert(handle != INVALID_HANDLE_VALUE);
+    const uint64_t ticks = (UINT64_C(11644473600) + seconds) * 10000000u;
+    FILETIME modified = {(DWORD)ticks, (DWORD)(ticks >> 32)};
+    assert(SetFileTime(handle, NULL, NULL, &modified));
+    assert(CloseHandle(handle));
+#else
+    struct timespec times[2] = {{(time_t)seconds, 0}, {(time_t)seconds, 0}};
+    assert(utimensat(AT_FDCWD, path, times, 0) == 0);
+#endif
+}
+
+#if !defined(_WIN32) && !defined(_WIN64)
+/* Bring the bytes just written to the file system before its write time is put back: one that
+ * writes them out later would set the time again. */
+static void fixture_sync_file(const char *path) {
+    int file = open(path, O_RDONLY | O_CLOEXEC);
+    assert(file >= 0);
+    assert(fsync(file) == 0);
+    assert(close(file) == 0);
+}
+#endif
+
+/* 2000-01-01 UTC, a write time every file system can hold. */
+#define FIXTURE_WRITE_SECONDS 946684800u
+
 /* Rewrite *path* with *bytes* and put the write timestamp back to the value the
  * file had on entry, so the (size, write timestamp) half of the package
  * identity is provably unchanged and only the platform change value can
  * differ. *bytes* must have exactly the current length of the file. Returns
  * false when the host cannot restore the timestamp exactly, which the caller
  * asserts rather than tolerating: the point of the probe is that the bytes on
- * disk really are indistinguishable in size and write time. */
+ * disk really are indistinguishable in size and write time. File systems keep
+ * times in steps of up to two seconds, and the time a new file reports need not
+ * be one of them, so the caller first gives the file a whole, even second with
+ * fixture_set_write_time (#4791). */
 static bool rewrite_preserving_size_and_mtime(const char *path, const char *bytes) {
     assert(strlen(bytes) == (size_t)fixture_file_size(path));
 #if defined(_WIN32) || defined(_WIN64)
@@ -828,6 +863,7 @@ static bool rewrite_preserving_size_and_mtime(const char *path, const char *byte
     struct stat before;
     if (stat(path, &before) != 0) return false;
     write_text_file(path, bytes);
+    fixture_sync_file(path);
     struct timespec times[2];
     times[0] = before.st_atim;
     times[1] = before.st_mtim;
@@ -4977,6 +5013,16 @@ static void test_platform_seam_answers_for_this_host(void) {
     /* #5057: Android has no xdg-open; its card names no Linux program. */
     assert(strstr(player_folder_open_failure_hint(NK_HOST_ANDROID), "xdg") == NULL);
     assert(strstr(player_folder_open_failure_hint(NK_HOST_ANDROID), "Android") != NULL);
+    /* #4057: only Linux has the container route, and only where its system is read-only. */
+    assert(strstr(player_build_tool_missing_text(NK_HOST_LINUX, "gcc", true), "distrobox") != NULL);
+    assert(strstr(player_build_tool_missing_text(NK_HOST_LINUX, "gcc", false), "needs GCC") != NULL);
+    assert(strstr(player_build_tool_missing_text(NK_HOST_LINUX, "make", false),
+                  "needs GNU Make") != NULL);
+    assert(strstr(player_build_tool_missing_text(NK_HOST_LINUX, "python", false),
+                  "needs Python") != NULL);
+    assert(strstr(player_build_tool_missing_text(NK_HOST_MACOS, "gcc", true), "distrobox") == NULL);
+    assert(player_build_tool_missing_text(NK_HOST_ANDROID, "python", true) == NULL);
+    assert(player_build_tool_missing_text(NK_HOST_WINDOWS, "gcc", true) == NULL);
     {
         char message[1024];
         player_launcher_unavailable_message_for_host(NK_HOST_WINDOWS, "", false,
@@ -7490,23 +7536,16 @@ static void test_android_package_import_validates_before_publish(void) {
     snprintf(path, sizeof(path), "%s/completion-manifest.json", package);
     /* Make the inbox write time explicitly different from the just-installed
        copy while the bytes still match. */
-#if defined(_WIN32) || defined(_WIN64)
-    WCHAR wide[32768];
-    assert(MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, path, -1, wide, 32768) > 0);
-    HANDLE clock_file = CreateFileW(wide, FILE_WRITE_ATTRIBUTES, FILE_SHARE_READ,
-                                    NULL, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL);
-    assert(clock_file != INVALID_HANDLE_VALUE);
-    FILETIME old = {0xD53E8000u, 0x01BF53EBu}; /* 2000-01-01 UTC */
-    assert(SetFileTime(clock_file, NULL, NULL, &old));
-    assert(CloseHandle(clock_file));
-#else
-    const struct timespec old[2] = {{0, UTIME_OMIT}, {946684800, 0}};
-    assert(utimensat(AT_FDCWD, path, old, 0) == 0);
-#endif
+    fixture_set_write_time(path, FIXTURE_WRITE_SECONDS);
+    fixture_set_write_time(image, FIXTURE_WRITE_SECONDS);
+    char report_file[NK_MAX_PATH + 96];
+    snprintf(report_file, sizeof(report_file), "%s/build-report.json", package);
+    fixture_set_write_time(report_file, FIXTURE_WRITE_SECONDS);
     assert_android_inbox_probe(inbox, destination, &game, save, NK_ANDROID_INBOX_SAME);
     /* The completion JSON's formatting is immaterial. */
     FILE *append = nk_fopen_utf8(path, "ab");
     assert(append && fputc('\n', append) != EOF && fclose(append) == 0);
+    fixture_set_write_time(path, FIXTURE_WRITE_SECONDS + 2u);
     NkAndroidInboxReport same = assert_android_inbox_probe(inbox, destination, &game, save,
                                                            NK_ANDROID_INBOX_SAME);
     assert(same.installed_plays && same.stamp_ok);
@@ -13422,6 +13461,19 @@ static void test_git_snapshot_sees_a_second_change(void) {
     printf("[PLAYER_STATE_TEST] the git-clean snapshot sees a change to a dirty file PASS\n");
 }
 
+#if defined(NK_PLAYER_STATE_TEST_SEAMS) && !defined(_WIN32) && !defined(_WIN64) && \
+    !defined(__ANDROID__)
+static bool folder_is_writable(const char *path) {
+    (void)path;
+    return false;
+}
+#if defined(__linux__)
+static bool usr_is_read_only(const char *path) {
+    return strcmp(path, "/usr") == 0;
+}
+#endif
+#endif
+
 static void test_package_build_lifecycle(const char *self_executable) {
     assert(self_executable && self_executable[0]);
     char sep = nk_platform_path_separator();
@@ -13665,14 +13717,35 @@ static void test_package_build_lifecycle(const char *self_executable) {
     /* gcc alone: the card names make and the package that provides it, and says
        nothing is downloaded here. It used to say only that Linux build-tool
        installation was in the works, even with every tool installed. */
+#ifdef NK_PLAYER_STATE_TEST_SEAMS
+    package_builder_folder_read_only = folder_is_writable;
+#endif
     assert(!player_app_rebuild_package(rebuild_app, 0));
     assert(rebuild_app->active_view == VIEW_ERROR);
     assert(strcmp(rebuild_app->last_error.error_code, "BUILD_TOOLCHAIN_MISSING") == 0);
-    assert(strstr(rebuild_app->last_error.message, "make was not found on PATH") != NULL);
+    assert(strstr(rebuild_app->last_error.message, "needs GNU Make") != NULL);
     assert(strstr(rebuild_app->last_error.message, "build-essential") != NULL);
-    assert(strstr(rebuild_app->last_error.message, "downloads build tools only on Windows") != NULL);
+    assert(strstr(rebuild_app->last_error.message, "BUILD_TOOLCHAIN_MISSING") == NULL);
+    assert(strstr(rebuild_app->last_error.details, "make was not found on PATH") != NULL);
+    assert(strstr(rebuild_app->last_error.details, "downloads build tools only on Windows") != NULL);
     assert(strstr(rebuild_app->last_error.message, "in the works") == NULL);
     assert(!rebuild_app->build_session.is_building);
+#ifdef NK_PLAYER_STATE_TEST_SEAMS
+#if defined(__linux__)
+    /* #4057: where the system's own files are read-only (SteamOS, Fedora Silverblue) the
+       card sends the person to a container, not to packages they cannot install. */
+    package_builder_folder_read_only = usr_is_read_only;
+    rebuild_app->active_view = VIEW_LIBRARY;
+    assert(!player_app_rebuild_package(rebuild_app, 0));
+    assert(strcmp(rebuild_app->last_error.error_code, "BUILD_TOOLCHAIN_MISSING") == 0);
+    assert(strcmp(rebuild_app->last_error.message,
+                  player_build_tool_missing_text(NK_HOST_LINUX, "make", true)) == 0);
+    assert(strstr(rebuild_app->last_error.message, "build-essential") == NULL);
+    assert(strstr(rebuild_app->last_error.details, "distrobox enter nakagawa") != NULL);
+    assert(!rebuild_app->build_session.is_building);
+#endif
+    package_builder_folder_read_only = nk_platform_folder_is_read_only;
+#endif
     snprintf(tool_path, sizeof(tool_path), "%s%cmake", host_tools, sep);
     write_text_file(tool_path, "fixture\n");
     rebuild_app->last_error.error_code[0] = '\0';
@@ -18367,7 +18440,6 @@ static void psn_test_meddle_progress(uint64_t done, uint64_t total, void *userda
     {
         struct stat before;
         struct stat after;
-        struct timespec times[2];
         int last;
         assert(stat(m->path, &before) == 0);
         file = nk_fopen_utf8(m->path, "r+b");
@@ -18378,9 +18450,8 @@ static void psn_test_meddle_progress(uint64_t done, uint64_t total, void *userda
         assert(fseek(file, -1L, SEEK_END) == 0);
         assert(fputc(last ^ 0x5A, file) != EOF);
         assert(fclose(file) == 0);
-        times[0] = before.st_atim;
-        times[1] = before.st_mtim;
-        assert(utimensat(AT_FDCWD, m->path, times, 0) == 0);
+        fixture_sync_file(m->path);
+        fixture_set_write_time(m->path, FIXTURE_WRITE_SECONDS);
         assert(stat(m->path, &after) == 0);
         assert(after.st_size == before.st_size &&
                after.st_mtim.tv_sec == before.st_mtim.tv_sec &&
@@ -20932,6 +21003,7 @@ static void test_psn_package_imports_as_its_iso(void) {
         meddle.path = pbp_path;
         meddle.image_bytes = iso_len;
         meddling.userdata = &meddle;
+        fixture_set_write_time(pbp_path, FIXTURE_WRITE_SECONDS);
         assert(player_psn_package_inspect(pbp_path, &again, code, sizeof(code), message,
                                           sizeof(message)));
         converted_ok = player_psn_package_convert(&again, &meddling, code, sizeof(code),
@@ -23492,6 +23564,176 @@ static void test_play_mode_load_settings(void) {
     free(app);
     printf("PASS: short loads are off by default, read and saved at both levels, and only Ace "
            "launches them\n");
+}
+
+/* What a game's page says about the packages added for it (#4964, #4965; contract 9.8, 9.9 and
+ * 10.5): a switch works only in a game whose own package declares it, two packages that change
+ * the same instruction are never built together, and a file that is not used is named. */
+static void write_title_package(const char *folder, const char *leaf, const char *id,
+                                const char *fields) {
+    char path[900], text[1024];
+    snprintf(path, sizeof(path), "%s%c%s", folder, nk_platform_path_separator(), leaf);
+    assert(snprintf(text, sizeof(text), "{\"id\": \"%s\", \"target_title_id\": \"fixture-title\"%s}",
+                    id, fields) < (int)sizeof(text));
+    write_text_file(path, text);
+}
+
+static void remove_title_package(const char *folder, const char *leaf) {
+    char path[900];
+    snprintf(path, sizeof(path), "%s%c%s", folder, nk_platform_path_separator(), leaf);
+    assert(remove(path) == 0);
+}
+
+static void test_title_package_switches_and_notices(void) {
+    char sep = nk_platform_path_separator();
+    char cache_root[512], root[700], folder[760], settings[800];
+    char notice[PLAYER_PACKAGE_NOTICE_CAP];
+    assert(nk_platform_get_path(NK_PATH_CACHE, cache_root, sizeof(cache_root)));
+    snprintf(root, sizeof(root), "%s%ctitle_packages_probe", cache_root, sep);
+    snprintf(folder, sizeof(folder), "%s%cenhancements", root, sep);
+    snprintf(settings, sizeof(settings), "%s%csettings.json", root, sep);
+    assert(nk_platform_mkdir_p(folder));
+    PlayerApp *app = (PlayerApp *)calloc(1, sizeof(PlayerApp));
+    PlayerApp *back = (PlayerApp *)calloc(1, sizeof(PlayerApp));
+    assert(app && back);
+    player_app_settings_init_default(&app->settings);
+    assert(strlen(root) < sizeof(app->runtime_root) && strlen(settings) < sizeof(app->settings_path));
+    memcpy(app->runtime_root, root, strlen(root) + 1u);
+    memcpy(app->settings_path, settings, strlen(settings) + 1u);
+    /* Two games with a package each: only the first one's declares Ace parts. */
+    app->game_count = 3;
+    for (int i = 0; i < 3; i++) {
+        snprintf(app->games[i].disc_id, sizeof(app->games[i].disc_id), "TEST9600%d", i + 1);
+        snprintf(app->games[i].title_id, sizeof(app->games[i].title_id), "fixture-title");
+    }
+    write_title_package(folder, "test96001-60hz.json", "one-60hz",
+                        ", \"ace_parts\": {\"load\": {\"sites\": []},"
+                        " \"soft_shadows\": {\"textures\": []}}");
+    write_title_package(folder, "test96002-60hz.json", "two-60hz", "");
+    player_app_refresh_title_enhancements(app);
+    /* Outside Ace the page already says "Available only in Ace". */
+    assert(!player_app_title_part_missing(app, 1, PLAYER_PART_SHADOW)[0]);
+    for (int i = 0; i < 2; i++) {
+        for (int step = 0; step < 3; step++) player_app_cycle_title_play_mode(app, i);
+        assert(player_app_title_play_mode(app, i) == PLAYER_PLAY_ACE);
+    }
+    assert(!player_app_title_part_missing(app, 0, PLAYER_PART_SHADOW)[0]);
+    assert(strstr(player_app_title_part_missing(app, 1, PLAYER_PART_SHADOW), "no soft shadows"));
+    assert(strstr(player_app_title_part_missing(app, 0, PLAYER_PART_CULL), "no culling package"));
+    assert(!player_app_title_part_missing(app, 1, PLAYER_PART_FILTERING)[0]);
+    assert(player_app_title_can_choose_short_waits(app, 0));
+    assert(!player_app_title_can_choose_short_waits(app, 1));
+    /* The same switch in two games keeps one value for each, also after a restart. */
+    player_app_cycle_title_part(app, 0, PLAYER_PART_SHADOW);
+    assert(player_app_title_part(app, 0, PLAYER_PART_SHADOW) == 1 &&
+           player_app_title_part(app, 1, PLAYER_PART_SHADOW) == -1);
+    assert(player_app_save_settings(app, settings) == NK_OK &&
+           player_app_load_settings(back, settings) == NK_OK);
+    const PlayerTitlePlay *one = player_settings_title_play(&back->settings, "TEST96001");
+    const PlayerTitlePlay *two = player_settings_title_play(&back->settings, "TEST96002");
+    assert(one && one->part[PLAYER_PART_SHADOW] == 1 && two && two->part[PLAYER_PART_SHADOW] == -1);
+
+    /* The culling package beside the timing package: usable together, or not together when they
+       name one site id or one instruction. */
+    static const char k_timing[] =
+        ", \"sites\": [{\"id\": \"T1\", \"function\": \"fixture_step\", \"insn_offset\": 8}],"
+        " \"ace_parts\": {\"load\": {\"sites\": [{\"id\": \"L1\", \"function\": \"fixture_load\","
+        " \"insn_offset\": 4}]}},"
+        " \"update_boundary\": {\"function\": \"fixture_frame\", \"insn_offset\": 0}%s";
+    static const char k_cull[] =
+        ", \"category\": \"guest_memory_code_hook\","
+        " \"sites\": [{\"id\": \"%s\", \"function\": \"%s\", \"insn_offset\": %d}]%s";
+    static const char k_map_a[] = ", \"site_map\": {\"fixture_step\": \"0x00001000\"}";
+    static const struct {
+        const char *id, *function;
+        int offset;
+        const char *timing_map, *cull_map;
+        bool clash;
+    } cases[] = {
+        {"C1", "fixture_camera", 8, "", "", false},
+        {"C1", "fixture_step", 12, "", "", false},
+        {"T1", "fixture_camera", 8, "", "", true},
+        {"C1", "fixture_step", 8, "", "", true},
+        {"C1", "fixture_load", 4, "", "", true},
+        {"C1", "fixture_frame", 0, "", "", true},
+        /* Published packages: one address under two names, and one name at two addresses. */
+        {"C1", "fixture_camera", 4, k_map_a,
+         ", \"site_map\": {\"fixture_camera\": \"0x00001004\"}", true},
+        {"C1", "fixture_step", 8, k_map_a,
+         ", \"site_map\": {\"fixture_step\": \"0x00002000\"}", false},
+    };
+    player_app_cycle_title_part(app, 0, PLAYER_PART_CULL);
+    assert(player_app_title_part(app, 0, PLAYER_PART_CULL) == 1);
+    for (size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); i++) {
+        char fields[700];
+        snprintf(fields, sizeof(fields), k_timing, cases[i].timing_map);
+        write_title_package(folder, "test96001-60hz.json", "one-60hz", fields);
+        snprintf(fields, sizeof(fields), k_cull, cases[i].id, cases[i].function, cases[i].offset,
+                 cases[i].cull_map);
+        write_title_package(folder, "test96001-cull.json", "one-cull", fields);
+        player_app_refresh_title_enhancements(app);
+        if (app->title_enhancements[0].cull_conflict != cases[i].clash) {
+            fprintf(stderr, "FAIL: package clash case %zu\n", i);
+        }
+        assert(app->title_enhancements[0].cull_conflict == cases[i].clash);
+        /* Failing before: the clashing pair was selected, and its build could only fail. */
+        assert(strcmp(app->games[0].enhancement_package_id,
+                      cases[i].clash ? "one-60hz" : "one-60hz+one-cull") == 0);
+        assert((player_app_title_cull_problem(app, 0)[0] != '\0') == cases[i].clash);
+        assert((player_app_title_part_missing(app, 0, PLAYER_PART_CULL)[0] != '\0') ==
+               cases[i].clash);
+        /* Each package still works without the other. */
+        player_app_set_title_60hz(app, 0, false);
+        assert(strcmp(app->games[0].enhancement_package_id, "one-cull") == 0 &&
+               !player_app_title_cull_problem(app, 0)[0]);
+        player_app_set_title_60hz(app, 0, true);
+        player_app_title_package_notice(app, 0, notice, sizeof(notice));
+        assert(notice[0] == '\0');
+    }
+
+    /* A broken package beside a good one: the good game is untouched, the other says why and
+       still plays without it. Failing before: only a game already in Ace said so. */
+    write_title_package(folder, "test96003-60hz.json", "three-60hz", ", \"oops\"");
+    player_app_refresh_title_enhancements(app);
+    assert(app->title_enhancements[0].available && !app->title_enhancements[2].available);
+    assert(!app->games[2].enhancement_package_id[0] && !player_app_title_60hz_blocked(app, 2));
+    player_app_title_package_notice(app, 2, notice, sizeof(notice));
+    assert(strcmp(notice, "Its enhancement package is not valid JSON. "
+                          "The game plays without it.") == 0);
+
+    /* Files Nakagawa does not read: named for their own game only. A symbol map beside a private
+       package, another kind of file and another game's file are not named. */
+    write_title_package(folder, "test96002-tweak.json", "tweak", "");
+    write_title_package(folder, "TEST96002-camera.JSON", "camera", "");
+    write_title_package(folder, "test96002-60hz.symbols.json", "symbols", "");
+    write_title_package(folder, "test96002-notes.txt", "notes", "");
+    write_title_package(folder, "test96009-tweak.json", "other", "");
+    player_app_refresh_title_enhancements(app);
+    player_app_title_package_notice(app, 1, notice, sizeof(notice));
+    assert(strcmp(notice, "TEST96002-camera.JSON in the enhancements folder is not used. For this "
+                          "game, Nakagawa reads only test96002-60hz.json and test96002-cull.json. "
+                          "1 more file for this game is not used either.") == 0);
+    player_app_title_package_notice(app, 0, notice, sizeof(notice));
+    assert(notice[0] == '\0');
+    /* A change on the page reads the folder again. */
+    remove_title_package(folder, "TEST96002-camera.JSON");
+    player_app_set_title_60hz(app, 1, false);
+    player_app_title_package_notice(app, 1, notice, sizeof(notice));
+    assert(strncmp(notice, "test96002-tweak.json ", 21) == 0 && !strstr(notice, "more file"));
+
+    static const char *const files[] = {
+        "test96001-60hz.json", "test96001-cull.json", "test96002-60hz.json", "test96003-60hz.json",
+        "test96002-tweak.json", "test96002-60hz.symbols.json", "test96002-notes.txt",
+        "test96009-tweak.json"
+    };
+    for (size_t i = 0; i < sizeof(files) / sizeof(files[0]); i++) remove_title_package(folder, files[i]);
+    remove(settings);
+    (void)test_rmdir(folder);
+    (void)test_rmdir(root);
+    free(back);
+    free(app);
+    puts("PASS: a game's switches follow its own package, clashing packages are never built "
+         "together, and unused package files are named");
 }
 
 static void test_auto_load_player_path(void) {
@@ -30840,23 +31082,8 @@ static void memstick_join(char *out, size_t size, const char *base, const char *
     }
 }
 
-/* Set the write time of the file at `path` to `seconds` after 1970. */
 static void memstick_age_path(const char *path, uint32_t seconds) {
-#if defined(_WIN32) || defined(_WIN64)
-    WCHAR wide[NK_MAX_PATH + 96];
-    assert(MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, path, -1, wide,
-                               (int)(sizeof(wide) / sizeof(wide[0]))) > 0);
-    HANDLE handle = CreateFileW(wide, FILE_WRITE_ATTRIBUTES, FILE_SHARE_READ, NULL, OPEN_EXISTING,
-                                FILE_ATTRIBUTE_NORMAL, NULL);
-    assert(handle != INVALID_HANDLE_VALUE);
-    const uint64_t ticks = (UINT64_C(11644473600) + seconds) * 10000000u;
-    FILETIME modified = {(DWORD)ticks, (DWORD)(ticks >> 32)};
-    assert(SetFileTime(handle, NULL, NULL, &modified));
-    assert(CloseHandle(handle));
-#else
-    struct timespec times[2] = {{(time_t)seconds, 0}, {(time_t)seconds, 0}};
-    assert(utimensat(AT_FDCWD, path, times, 0) == 0);
-#endif
+    fixture_set_write_time(path, seconds);
 }
 
 /* A file whose write time is `seconds` after 1970, so the move's newer-copy rule is fixed. */
@@ -33735,6 +33962,7 @@ int main(int argc, char **argv) {
     test_play_mode_stick_settings();
     test_play_mode_load_settings();
     test_auto_load_player_path();
+    test_title_package_switches_and_notices();
     test_play_mode_ssaa_settings();
     test_ssaa_guard();
     test_play_mode_mips_settings();
@@ -40226,6 +40454,7 @@ int main(int argc, char **argv) {
         write_runtime_package_fixture(validation_root, cached_disc_id,
                                       "synthetic-allegrex-v1", SR_CPUSTATE_ABI_VERSION,
                                       "synthetic-allegrex-v1.exe", FIXTURE_SHA256, NULL);
+        fixture_set_write_time(executable, FIXTURE_WRITE_SECONDS);
         NkRuntimePackageInfo pinned_entry_info;
         NkRuntimePackageStatus pinned_entry_status = nk_launch_validate_runtime_package(
             validation_root, &game, &pinned_entry_info, reason, sizeof(reason));
@@ -42591,8 +42820,8 @@ int main(int argc, char **argv) {
            this host has a 3.14 or 3.15 interpreter in a standard location. */
         assert(!player_app_start_package_build(capp, 0));
         assert(strcmp(capp->last_error.error_code, "BUILD_TOOLCHAIN_MISSING") == 0);
-        assert(strstr(capp->last_error.message, "was not found on PATH") != NULL);
-        assert(strstr(capp->last_error.message, "downloads build tools only on Windows") != NULL);
+        assert(strstr(capp->last_error.details, "was not found on PATH") != NULL);
+        assert(strstr(capp->last_error.details, "downloads build tools only on Windows") != NULL);
         assert(strstr(capp->last_error.message, "in the works") == NULL);
         assert(strstr(capp->last_error.message, "#") == NULL);
         assert(capp->prerequisites.phase != PLAYER_PREREQ_CONSENT);

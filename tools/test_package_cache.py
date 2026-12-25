@@ -2745,7 +2745,8 @@ class PackageCacheTests(unittest.TestCase):
         manifest["game_name"] = "synthetic"
         package_dir, key, _cache = self._runtime_v3_package("android-stamps")
         self._write_build_outputs(package_dir)
-        stamps = (f".flight-identity-{'0' * 40}-none", ".recomp-trace-0")
+        stamps = (f".flight-identity-{'0' * 40}-none", ".recomp-trace-0", ".app-identity-title",
+                  ".a-stamp-no-list-names")
         for name in stamps:
             self.assertTrue((package_dir / name).is_file(), name)
         nk_cli._package_validate(types.SimpleNamespace(
@@ -2787,6 +2788,8 @@ class PackageCacheTests(unittest.TestCase):
             ".codegen-profile-12345678": "stamp",
             f".flight-identity-{'0' * 40}-none": "stamp",
             ".recomp-trace-0": "stamp",
+            ".app-identity-title": "stamp",
+            ".a-stamp-no-list-names": "stamp",
         }.items():
             (package_dir / name).write_text(text, encoding="utf-8")
         staged_inputs = package_dir / "staged-inputs"
@@ -2799,7 +2802,7 @@ class PackageCacheTests(unittest.TestCase):
         (package_dir / "SDL3.dll").write_bytes(b"runtime dll")
         modules = package_dir / "modules"
         modules.mkdir()
-        for name in ("guest.prx", "STAGE.MAP", "overlay.d", "boot.o", "title.rc", "menu.c"):
+        for name in ("guest.prx", "STAGE.MAP", "overlay.d", "boot.o", "title.rc", "menu.c", ".dot.prx"):
             (modules / name).write_bytes(b"guest module " + name.encode())
         assets = package_dir / "assets"
         assets.mkdir()
@@ -2826,7 +2829,7 @@ class PackageCacheTests(unittest.TestCase):
 
         self.assertGreater(removed, 0)
         self.assertTrue(valid, reason)
-        for name in ("guest.prx", "STAGE.MAP", "overlay.d", "boot.o", "title.rc", "menu.c"):
+        for name in ("guest.prx", "STAGE.MAP", "overlay.d", "boot.o", "title.rc", "menu.c", ".dot.prx"):
             self.assertTrue((package_dir / "modules" / name).is_file(),
                             f"guest module {name} was removed as a build output")
         self.assertTrue((package_dir / "assets" / "font.rsp").is_file())
@@ -2838,7 +2841,8 @@ class PackageCacheTests(unittest.TestCase):
             "synthetic_recomp.d", "synthetic.map", "link-objects.rsp",
             "synthetic_recomp_opt.mk", "synthetic_recomp_funcs.h", "synthetic_imports.toml",
             "synthetic_recomp_coverage.json", "codegen_profile.json",
-            "runtime_profile.json", ".codegen-profile-12345678",
+            "runtime_profile.json", ".codegen-profile-12345678", ".app-identity-title",
+            ".a-stamp-no-list-names",
         ):
             self.assertFalse((package_dir / name).exists(), name)
         self.assertFalse((package_dir / "staged-inputs").exists())
