@@ -3575,7 +3575,7 @@ static void test_ge_long_lines(void) {
         {"across-to-the-left", 2040.0f, 100.5f, -2040.0f, 100.5f, 0, 0, 511},
         {"sloped", -2040.0f, 60.25f, 480.0f, 110.75f, 0, 0, 479},
         {"down", 200.5f, -2040.0f, 200.5f, 250.0f, 0, 0, 249},
-        {"up", 200.5f, 2040.0f, 200.5f, 20.0f, 0, 21, 271},   /* ends before it leaves pixel 20's diamond (#3340) */
+        {"up", 200.5f, 2040.0f, 200.5f, 20.25f, 0, 21, 271},   /* ends before it leaves pixel 20's diamond (#3340) */
         {"scissor", -2040.0f, 100.5f, 2040.0f, 100.5f, 1, 100, 399},
         {"off-screen", -2040.0f, 100.5f, -3.0f, 100.5f, 0, 0, -1},
     };
