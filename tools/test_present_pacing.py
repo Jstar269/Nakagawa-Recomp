@@ -9,12 +9,15 @@ submission inside one slot is dropped. It already takes the host clock as an arg
 ``--pacing-bench`` mode of ``SR_GUI_PRESENT_SELFTEST`` drives it with a fake clock and a fake
 present, with no window, GPU or wall clock.
 
-The cases are producers, not displays: the game presents on its own VBLANK, so a host display
-refreshing at 60.000 Hz or 144 Hz never reaches this rule, and a faster display repeats a frame.
+The cases are producers, not displays, and the cap they meet is the PSP's 59.94 Hz: the game
+presents on its own VBLANK, and a faster display repeats a frame. An Enhanced or Ace run that
+follows a screen near 60 Hz takes that screen's rate for the cap and the limiter alike (#5856);
+that rate is not measured here.
 A producer at or under the cap must present every frame; a faster producer must be held to the
 cap without a burst. A stall may hold one frame, and the recovery gap says whether the rule
 came back at once. The scheduler's own frame limiter (``vblank_pace`` in ``src/rt/sched.c``)
-paces the guest to 59.94 Hz and is measured by the scheduler selftest, not here.
+paces the guest, to 59.94 Hz unless it follows such a screen, and is measured by the scheduler
+selftest, not here.
 
 The build is the sources of ``make gui-present-selftest`` against a small timer header, so the
 suite also runs on a host with no SDL3.
@@ -142,8 +145,9 @@ class PresentPacingTests(unittest.TestCase):
         self.assert_no_burst(case)
         self.assert_worst_gap(case, 2.0 * self.period_ms(case) + 1.0)
 
-    def test_one_late_frame_returns_to_the_grid_and_moves_its_phase(self) -> None:
-        """The rule re-anchors the slot grid on the late frame, so the next gap is short."""
+    def test_one_late_frame_returns_to_the_grid(self) -> None:
+        """The grid keeps its phase over one late frame, and the producer is back on its own
+        times, so the next gap is short."""
         case = "late_frame"
         self.assert_rate_is_the_cap(case, "rate_after_stall")
         self.assertGreaterEqual(self.cases[case]["stall_gap_ms"], 40.0)

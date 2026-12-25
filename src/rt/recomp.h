@@ -2767,9 +2767,11 @@ typedef struct SrPauseHost {
      * once), whether or not backgrounded() showed them in between; the scheduler drops one
      * reported while a pause is open, which covers it. A period is [start_ns, end_ns) on the
      * host monotonic clock the scheduler reads (SDL_GetTicksNS with SDL3, CLOCK_MONOTONIC or the
-     * performance counter without), and never begins before the end of the poll before it,
-     * because the game ran until then. The scheduler excludes the union of these intervals and of every held pump (#4335) from guest
-     * time, so a period that overlaps a hold is counted once (#4515). */
+     * performance counter without). One that a single poll took never begins before the end of the
+     * poll before it, because the game ran until then. A trip over two polls is reported by the
+     * second and begins at the edge the first one took. The scheduler excludes the union of these
+     * intervals and of every held pump (#4335) from guest time, so a period that overlaps a hold is
+     * counted once (#4515), and nothing before its last read of the clock (sched.c). */
     unsigned (*take_away_periods)(SrAwayPeriod *out, unsigned cap);
     /* A host pump the window system holds (#4335, sched_host_pump_held): audio_hold stops the
      * output device where it is, from inside the held pump, and audio_release restarts it once

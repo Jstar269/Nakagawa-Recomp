@@ -187,7 +187,8 @@ something on the PSP side reads them.
 
 When the game shows a finished frame it calls `sceDisplaySetFrameBuf` (`h_DisplaySetFrameBuf`
 in `hle_display.c`). The frame is presented at once or at the next vblank (`sr_vblank_tick()`); either
-way `display_present_active()` hands it to `gui_present()` in `src/rt/gui.c`. `gui_present()` paces output to the PSP's 59.94 Hz display rate, then asks the
+way `display_present_active()` hands it to `gui_present()` in `src/rt/gui.c`. `gui_present()` paces output to the PSP's 59.94 Hz display rate,
+or in an Enhanced or Ace run that follows a screen near 60 Hz to that screen's, then asks the
 Vulkan backend for the frame: `gegpu_present()` in `ge_gpu.c` finds the GPU image for that
 framebuffer and `sdl3vk_present_image_ex()` in `src/rt/gpu_sdl3vk/sdl3vk.c` copies it to the
 window's swapchain. A frame the CPU drew directly into memory takes the software path instead:

@@ -247,8 +247,9 @@ static void nk_ui_ttf_close_instance(NkUiTtf *ttf, NkUiTtfInstance *instance) {
 
 /* Reads a font registered with nk_ui_ttf_add_font_deferred, then drops every instance whose
    chain holds it, so the next use links its face. A file that cannot be read now (removed or
-   damaged after start-up) is reported once by name and not tried again: the characters only it
-   has then draw as missing, as they would with no such fallback. */
+   damaged after start-up) is reported by name and refused until nk_ui_ttf_allow_deferred lets it
+   be tried again: until then the characters only it has draw as missing, as they would with no
+   such fallback. */
 static bool nk_ui_ttf_read_deferred(NkUiTtf *ttf, int font) {
     NkUiTtfFile *file = &ttf->files[font];
     size_t size = 0;
