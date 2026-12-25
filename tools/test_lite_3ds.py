@@ -364,6 +364,42 @@ int main(void) {
             )
             subprocess.run([str(exe)], check=True)
 
+    def test_preemption_timer_runs_above_the_scheduler(self) -> None:
+        # Threads of equal priority on one core of the 3DS never interrupt each other, and there a
+        # smaller number is the stronger priority. The function as written, over a libctru stand-in.
+        assert CC is not None
+        code = (ROOT / "src/rt/sched.c").read_text(encoding="utf-8")
+        start = code.index("static int32_t s_sched_thread_priority;")
+        timer = code[start:code.index("\n}\n", start) + 3]
+        body = code[code.index("static int SDLCALL sched_preempt_timer_main("):]
+        self.assertIn("sched_preempt_timer_above_scheduler();", body[:body.index("while (!s_preempt_timer_quit)")])
+        harness = r"""
+#include <assert.h>
+#include <stdint.h>
+#include <stdio.h>
+typedef int32_t s32;
+typedef int32_t Result;
+typedef uint32_t Handle;
+#define CUR_THREAD_HANDLE 0xFFFF8000u
+#define R_FAILED(r) ((r) < 0)
+static s32 asked;
+static Handle asked_for;
+static Result svcSetThreadPriority(Handle thread, s32 priority) { asked_for = thread; asked = priority; return 0; }
+""" + timer + r"""
+int main(void) {
+    s_sched_thread_priority = 0x19;
+    sched_preempt_timer_above_scheduler();
+    assert(asked_for == CUR_THREAD_HANDLE && asked == 0x18);
+    return 0;
+}
+"""
+        with tempfile.TemporaryDirectory() as scratch:
+            src = Path(scratch) / "timer.c"
+            exe = Path(scratch) / ("timer.exe" if os.name == "nt" else "timer")
+            src.write_text(harness, encoding="utf-8")
+            subprocess.run([CC, "-std=c11", "-Wall", "-Wextra", "-Werror", str(src), "-o", str(exe)], check=True)
+            subprocess.run([str(exe)], check=True)
+
     def test_every_failing_exit_reaches_the_stop_screen(self) -> None:
         code = (ROOT / "src/platform/n3ds/lite_main.c").read_text(encoding="utf-8")
 
@@ -374,6 +410,8 @@ int main(void) {
         self.assertIn("lite_show_stop(reason);", body("static int fail_start("))
         self.assertIn("lite_stop_if_failed(result);", body("_Noreturn void __wrap_exit("))
         self.assertIn("lite_stop_if_failed(result);", body("_Noreturn void __wrap__Exit("))
+        # An immediate exit runs no exit handler, so it ends the scheduler's timer thread itself.
+        self.assertIn("sched_preempt_timer_stop();", body("_Noreturn void __wrap__Exit("))
         main = body("int main(void)")
         self.assertIn('lite_show_stop("LITE_SD_LOG_UNAVAILABLE");', main)
         self.assertIn('fail_start("LITE_NEW_3DS_REQUIRED")', main)

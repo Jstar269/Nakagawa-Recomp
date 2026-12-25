@@ -34,22 +34,44 @@
 #endif
 
 #include <SDL3/SDL.h>
+#include <stdlib.h>   /* before the atexit macro below, which only sched.c's own call may meet */
 static uint64_t g_test_host_ns;
 static uint64_t test_host_ns(void);
 static void sched_selftest_delay_precise(uint64_t ns);
 static bool sched_selftest_set_priority(SDL_ThreadPriority priority);
+static int sched_selftest_atexit(void (*handler)(void));
 #define SDL_DelayPrecise sched_selftest_delay_precise
 #define SDL_SetCurrentThreadPriority sched_selftest_set_priority
+#define atexit sched_selftest_atexit
 #define SR_SCHED_TEST_DISPLAY_MATH
 #include "sched.c"   /* white-box: statics (s_tcb, s_ntcb, s_last_pick, ...) visible */
 #undef SDL_DelayPrecise
 #undef SDL_SetCurrentThreadPriority
+#undef atexit
+
+/* The exit handler sched.c registers; recorded, not run at this program's end. */
+static void (*g_exit_handler)(void);
+static int g_exit_handlers;
+static int sched_selftest_atexit(void (*handler)(void)) {
+    g_exit_handler = handler;
+    g_exit_handlers++;
+    return 0;
+}
 
 /* Every priority request sched.c makes, by thread; the request itself is not passed on. */
 static SDL_AtomicInt g_prio_high_calls;
 static SDL_AtomicInt g_prio_other_calls;
 static SDL_AtomicInt g_prio_recorded;
 static SDL_ThreadID g_prio_first_thread, g_prio_second_thread;
+/* SDL runs a thread's TLS destructors as the thread ends: the one way to see a thread go. This one
+ * takes its time, so a caller that did not wait for the thread reads the count too early. */
+static SDL_TLSID g_prio_thread_tls;
+static SDL_AtomicInt g_prio_threads_ended;
+static void SDLCALL prio_thread_ended(void *unused) {
+    (void)unused;
+    SDL_Delay(100);
+    SDL_AddAtomicInt(&g_prio_threads_ended, 1);
+}
 static bool sched_selftest_set_priority(SDL_ThreadPriority priority) {
     if (priority != SDL_THREAD_PRIORITY_HIGH) {
         SDL_AddAtomicInt(&g_prio_other_calls, 1);
@@ -58,6 +80,7 @@ static bool sched_selftest_set_priority(SDL_ThreadPriority priority) {
     const int n = SDL_AddAtomicInt(&g_prio_high_calls, 1);
     if (n == 0) g_prio_first_thread = SDL_GetCurrentThreadID();
     else if (n == 1) g_prio_second_thread = SDL_GetCurrentThreadID();
+    if (!SDL_IsMainThread()) (void)SDL_SetTLS(&g_prio_thread_tls, &g_prio_threads_ended, prio_thread_ended);
     SDL_AddAtomicInt(&g_prio_recorded, 1);   /* after the ID: a reader that sees it sees the ID */
     return true;
 }
@@ -2286,8 +2309,9 @@ static void test_preempt_timer_hands_cpu_to_stronger_due_thread(void) {
 /* #1296: the paced scheduler's thread and the preemption timer's thread each ask for high host
  * priority; a turbo run asks for none. MUTANT: drop the raise in sched_preempt_timer_start --
  * no request from this thread. MUTANT: drop it in sched_preempt_timer_main -- no second thread
- * asks. The timer thread this starts stays parked on its condition (no deadline is published
- * while the mode is restored to OFF), so main() runs this case last. */
+ * asks. The timer's thread ends before the program does, also while a deadline is far away; on the
+ * 3DS a timer left running writes to memory the program has given back. MUTANT: drop the
+ * SDL_WaitThread in sched_preempt_timer_stop, or the atexit in sched_preempt_timer_start. */
 static void test_paced_host_threads_ask_for_high_priority(void) {
     const int saved_pace = s_pace_on;
     s_pace_on = 0;
@@ -2306,11 +2330,24 @@ static void test_paced_host_threads_ask_for_high_priority(void) {
            "the scheduler's own thread asks for high priority");
     expect(g_prio_first_thread != g_prio_second_thread,
            "the preemption timer's thread asks for itself");
+    expect(g_exit_handlers == 1 && g_exit_handler == sched_preempt_timer_stop,
+           "a started timer registers its own end with atexit");
     SDL_LockMutex(s_preempt_timer_mutex);
+    s_preempt_timer_at_ns = SDL_GetTicksNS() + 60000000000ull;   /* a minute away */
+    SDL_SignalCondition(s_preempt_timer_cond);
+    SDL_UnlockMutex(s_preempt_timer_mutex);
+    SDL_Delay(20);   /* most likely inside its timed wait now; every other place ends the same way */
+    expect(SDL_GetAtomicInt(&g_prio_threads_ended) == 0, "the timer's thread runs until it is stopped");
+    const uint64_t stop_at = SDL_GetTicksNS();
+    sched_preempt_timer_stop();
+    expect(SDL_GetAtomicInt(&g_prio_threads_ended) == 1,
+           "the timer's thread has ended when sched_preempt_timer_stop returns");
+    expect(SDL_GetTicksNS() - stop_at < 5000000000ull, "the stop does not wait for a far deadline");
+    sched_preempt_timer_stop();
+    expect(SDL_GetAtomicInt(&g_prio_threads_ended) == 1, "a second stop does nothing");
     s_preempt_timer_at_ns = UINT64_MAX;
     s_preempt_timer_published = UINT64_MAX;
     s_preempt_timer_mode = SCHED_PREEMPT_TIMER_OFF;
-    SDL_UnlockMutex(s_preempt_timer_mutex);
     s_pace_on = saved_pace;
 }
 
@@ -9178,7 +9215,7 @@ int main(int argc, char **argv) {
     test_pause_s20_reads_that_move_the_floor();
     test_pause_away_reads_only_the_reported_periods();
     test_loadexec_retires_scheduler_world();
-    test_paced_host_threads_ask_for_high_priority();   /* last: leaves a parked timer thread */
+    test_paced_host_threads_ask_for_high_priority();
 
     fprintf(stderr, "sched_selftest: title config \"%s\" (valid=0x%x)\n",
             sr_title_config()->source_id, sr_title_config()->valid);
