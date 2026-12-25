@@ -13047,6 +13047,45 @@ class NativePlayerUiTests(unittest.TestCase):
         self.assertNotIn("PICK_DROPPED", str(run["stderr"]))
         self.assertEqual(frames[-1]["error"], "SOURCE_NOT_FOUND")
 
+    def test_a_disc_waits_for_the_question_about_newer_versions(self) -> None:
+        """#5909: the question about newer versions opens by itself over the library, here as a game
+        ends. A disc chosen in a file window that was open before it is looked at after its answer.
+        Back is an answer: it is saved before the disc's card opens, so the question does not come
+        back.
+        Failing before: the question counted as a page the player went to, and the disc was dropped."""
+        iso = str(ROOT / "build" / "synthetic-missing-disc.iso")
+        run, focus, _, saved = self.update_question_run(
+            "KEY_O", "WAIT_MS=1200", "GAME_EXIT=0", "WAIT_MS=300", f"PICK_FILE={iso}", "WAIT_MS=300",
+            "ASSERT_VIEW=library", "KEY_ESCAPE", "WAIT_MS=400",
+            env_extra={"NK_UI_TEST_GAME_RUNNING": "TEST00005"})
+        frames = run["frames"]
+        assert isinstance(frames, list)
+        self.assertIn(("1", self.UPDATE_QUESTION_VIEW[1]),
+                      [(f["picker"], f["next_route"]) for f in frames],
+                      "the question opened while the file window was open")
+        self.assertNotIn("PICK_DROPPED", str(run["stderr"]))
+        self.assertEqual((focus, saved[0]), ([self.UPDATE_QUESTION_YES], True))
+        self.assertEqual(self.screens(run)[-3:],
+                         [self.UPDATE_QUESTION_VIEW, self.LIBRARY_VIEW, ("error", "1")])
+        self.assertEqual(frames[-1]["error"], "SOURCE_NOT_FOUND")
+
+    def test_a_dropped_disc_waits_for_an_open_question(self) -> None:
+        """#5909: the first of two dropped discs is closed, and "Add this game build?" is asked over the
+        library. The second disc's card opens after the answer. Opened at once, it would end the
+        question with Cancel."""
+        run = self.next_ui_run(
+            "library", ("WAIT_MS=500", "DROP_BEGIN", "DROP_FILE=Z:/dropped/first.iso",
+                        "DROP_FILE=Z:/dropped/second.iso", "DROP_COMPLETE", "WAIT_MS=100",
+                        "ASSERT_VIEW=error", "ASK_ADD_BUILD=import", "KEY_ESCAPE", "WAIT_MS=300",
+                        "ASSERT_VIEW=library", "KEY_ESCAPE", "WAIT_MS=300"),
+            wait_background=True, library_titles=1, timeout=120.0)
+        frames = run["frames"]
+        assert isinstance(frames, list)
+        self.assertIn(("1", self.ADD_BUILD_VIEW[1]),
+                      [(f["drop_pending"], f["next_route"]) for f in frames],
+                      "the second disc waits behind the question")
+        self.assertEqual((frames[-1]["view"], frames[-1]["drop_pending"]), ("error", "0"))
+
     def test_a_disc_pick_survives_the_end_of_a_builds_check(self) -> None:
         """#5909: Add disc is pressed while a finished build is still being checked, and the check ends
         before the player chooses. The library is then another view and the same page."""

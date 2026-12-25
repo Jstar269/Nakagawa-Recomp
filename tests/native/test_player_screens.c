@@ -3319,7 +3319,8 @@ static void test_router(void) {
        player goes to another page: not for a question or a page the launcher opened. */
     {
         const PlayerUiRoute questions[] = {PLAYER_UI_ROUTE_REBUILD, PLAYER_UI_ROUTE_ADD_BUILD,
-                                           PLAYER_UI_ROUTE_STOP, PLAYER_UI_ROUTE_LEAVE};
+                                           PLAYER_UI_ROUTE_STOP, PLAYER_UI_ROUTE_LEAVE,
+                                           PLAYER_UI_ROUTE_UPDATE_QUESTION};
         unsigned at;
         CHECK(nk_ui_router_replace(router, PLAYER_UI_ROUTE_LIBRARY), "router goes to the Library");
         at = nk_ui_router_generation(router);

@@ -2286,8 +2286,8 @@ void player_ui_nk_cancel_save_pick(PlayerUiNk *player, PlayerApp *app);
 /* Where the player is in its screens, for a file picker's request to remember (0 with no
    launcher): it moves when the player goes to another page. See player_app_pick_begin. */
 unsigned player_ui_nk_nav_serial(const PlayerUiNk *player);
-/* A question is open over the page, or opens on the next frame: a picked or waiting disc comes
-   after its answer. */
+/* A question is open over the page, opens on the next frame, or has an answer that is not noted
+   yet: a picked or waiting disc comes after its answer. */
 bool player_ui_nk_question_open(const PlayerUiNk *player, const PlayerApp *app);
 /* RetroAchievements' SIGN IN (#1316): hands the sign-in form's username and password to the one
    sign-in request (player_ui_sign_in_take: the form's password is wiped whatever the result). */

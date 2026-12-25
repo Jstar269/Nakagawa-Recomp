@@ -3606,8 +3606,10 @@ bool player_ui_nk_save_pick_waits(const PlayerUiNk *player, const PlayerApp *app
 }
 
 bool player_ui_nk_question_open(const PlayerUiNk *player, const PlayerApp *app) {
+    /* Back takes "Tell me when a newer version is out?" down before the next frame notes the answer:
+       a card opened in between would lose it, and the question would come back. */
     return player && (nk_ui_route_is_question(nk_ui_router_current(player->router)) ||
-                      player_app_add_build_asked(app));
+                      player->update_question_pushed || player_app_add_build_asked(app));
 }
 
 unsigned player_ui_nk_nav_serial(const PlayerUiNk *player) {
