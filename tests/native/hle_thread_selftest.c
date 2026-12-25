@@ -55078,6 +55078,44 @@ static void test_atrac_every_sample_5685(void) {
         tk_close(id);
     }
 }
+/* Loops that start and end in the middle of a frame, with and without a trailer, a seek before and behind
+ * the loop end, and a loop count that changes. */
+static void test_atrac_every_loop_sample_5634(void) {
+    static const char *const what[2][3] = {
+        {"#5634: every sample of a looped whole ATRAC3+ track", "#5634: every sample of a looped halfway ATRAC3+ track",
+         "#5634: every sample of a looped streamed ATRAC3+ track"},
+        {"#5634: every sample of a looped whole ATRAC3 track", "#5634: every sample of a looped halfway ATRAC3 track",
+         "#5634: every sample of a looped streamed ATRAC3 track"}};
+    tks_reset();
+    for (unsigned r = 0; r < 24u; r++) {
+        const uint32_t at3 = r & 1u, ch = 1u + (r >> 1u & 1u), trailer = r >> 2u & 1u, how = r / 8u, spf = at3 ? 1024u : 2048u;
+        const uint32_t samples = TKS_FRAMES * spf - (at3 ? 1093u : 2416u);
+        const TksTrack t = tks_build(at3, ch, at3 ? 1024u : 0x800u, 0u, 5333, trailer ? 11111 : (int)samples - 1);
+        const uint32_t id = tks_open(&t, how);
+        /* A pass ends with the call that passes the loop end. */
+        const uint32_t pass_end = trailer ? ((uint32_t)t.end + t.lead) / spf * spf + spf - t.lead : t.samples;
+        uint32_t pos = 0u, heard = 0u;
+        int loops = 2, ok = id < 8u && t.samples == samples && tks_reference(&t, 0u);
+        if (how == TKS_STREAM && trailer) ok = ok && tk_call(TK_SECOND_SET, id, TK_FILE, t.size, 0u) == 0u;
+        ok = ok && tk_call(TK_SET_LOOP, id, 2u, 0u, 0u) == 0u && tks_play(id, &t, &pos, &loops, 99u, &heard) &&
+             heard == 2u * (pass_end - 5333u) + t.samples;
+        /* Behind the loop end the call plays on, then loops; before the start the track runs into the loop. */
+        static const uint32_t seeks[] = {12345u, 1234u};
+        for (unsigned s = 0; ok && s < 2u; s++) {
+            loops = 1;
+            pos = seeks[s];
+            heard = 0u;
+            ok = tk_call(TK_SET_LOOP, id, 1u, 0u, 0u) == 0u && tks_seek(id, &t, pos) &&
+                 tks_play(id, &t, &pos, &loops, 2u, &heard);
+            loops += 1;   /* one loop more, set while it plays */
+            ok = ok && tk_call(TK_SET_LOOP, id, (uint32_t)loops, 0u, 0u) == 0u &&
+                 tks_play(id, &t, &pos, &loops, 99u, &heard) && pos == t.samples && loops == 0;
+        }
+        expect(ok && s_tks_loud, what[at3][how]);
+        tk_close(id);
+    }
+}
+
 /* getremainframe.expected, a halfway buffer: the frames from the next one to be returned on. And
  * getsoundsample.expected: loop points count from the first real sample, below 0 included. */
 static void test_atrac3plus_queries_5685(void) {
@@ -88151,6 +88189,7 @@ static int hle_selftest_main(int argc, char **argv) {
     test_atrac_start_rules_5685();
     test_atrac3plus_queries_5685();
     test_atrac_every_sample_5685();
+    test_atrac_every_loop_sample_5634();
     test_atrac_second_buffer_5686();
     test_at3_set_data_delay_2048_1096();
     test_atrac_set_entry_points_1379();
