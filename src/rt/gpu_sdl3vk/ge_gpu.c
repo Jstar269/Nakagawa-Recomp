@@ -5743,17 +5743,20 @@ static uint64_t tex_xs_idle_bytes(uint64_t now) {
     return s_xs_idle_bytes;
 }
 
+static uint64_t tex_retire_copy_bytes(void);
 static int tex_retire_collect(void);
 
 /* Whether `need` more bytes fit the budget and `spare` beside it. A texture evicted from the cache
  * still counts its copy until it is destroyed (tex_entry_free), and a present destroys one step of
- * them. So when the budget is short, those the GPU has finished with go first, a step at a time, only
- * until `need` fits (#5937). Nothing waits: one a recording can still sample keeps counting. */
+ * them. So when the budget is short, the oldest step goes now (#5937), if those the GPU has finished
+ * with hold enough in all. Never more than one step: destroying textures blocks this thread
+ * (TEX_EVICT_STEP), and the next draw or present takes the next one. Nothing waits: one a recording
+ * can still sample keeps counting. */
 static int tex_xs_fits(uint64_t need, uint64_t spare) {
     const uint64_t room = nk_tex_scale_config()->budget_bytes + spare;
-    while (nk_tex_scale_budget_used() + need > room)
-        if (!tex_retire_collect()) return 0;
-    return 1;
+    if (nk_tex_scale_budget_used() + need <= room) return 1;
+    if (nk_tex_scale_budget_used() + need > room + tex_retire_copy_bytes()) return 0;
+    return tex_retire_collect() && nk_tex_scale_budget_used() + need <= room;
 }
 
 /* The budget is short of `need` bytes for entry `keep`'s copy: free idle copies, the longest
@@ -5918,6 +5921,16 @@ static int s_selftest_tex_evict_drain_fail = 0;
 typedef struct { uint64_t after; TexEnt e; } TexRetired;
 static TexRetired s_tex_retired[TEX_RETIRE_MAX];   /* oldest first: `after` never falls */
 static int s_tex_retired_n;
+
+/* Budget bytes the scaled copies of the retired textures hold that no recording can still sample. */
+static uint64_t tex_retire_copy_bytes(void) {
+    if (!s_tex_retired_n) return 0;
+    submit_poll_done();
+    uint64_t bytes = 0;
+    for (int i = 0; i < s_tex_retired_n && s_tex_retired[i].after <= s_submit_done; i++)
+        bytes += s_tex_retired[i].e.xs.bytes;
+    return bytes;
+}
 
 /* Destroy the oldest retired step, if no recording can still sample it, and return how many
  * textures went. Nothing waits. */
