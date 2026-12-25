@@ -50,9 +50,12 @@ static uint32_t h_WlanOn(CpuState *s) {
 }
 
 /* sceNetEtherNtostr(const unsigned char *mac, char *name): format the six-byte
- * hardware address locally. This does not require a host network stack. */
+ * hardware address locally. This does not require a host network stack. It returns the text's
+ * length, 0x11: pspautotests tests/net/primary/ether.expected (recorded on a PSP, rev
+ * 49ed32cd5890d3817d18d253fa7ea95b7faa8279; corroborative, not measured by this project), also
+ * after sceNetTerm. A NULL pointer writes nothing on the PSP and returns 0x09d40000 there, which
+ * is no error code; the 0 here is the project's own. */
 static uint32_t h_NetEtherNtostr(CpuState *s) {
-    (void)s;
     uint32_t mac = A0, out = A1;
     if (!mac || !out || !sr_guest_span_readable(mac, 6u) ||
         !sr_guest_span_writable(out, 18u))
@@ -63,7 +66,7 @@ static uint32_t h_NetEtherNtostr(CpuState *s) {
              MEM_R8(mac + 3u), MEM_R8(mac + 4u), MEM_R8(mac + 5u));
     for (uint32_t i = 0; i < sizeof text; i++)
         MEM_W8(out + i, (uint8_t)text[i]);
-    return out;
+    return sizeof text - 1u;
 }
 
 /* ---- The sceNet core library with no network (#341). Nakagawa has no network stack and opens
@@ -2834,15 +2837,21 @@ static uint32_t h_NetAdhocPtpOpen(CpuState *s) {
         saddr[i] = MEM_R8(smac_ptr + i);
         daddr[i] = MEM_R8(dmac_ptr + i);
     }
+    /* A source address that is not the console's own is refused and makes no socket: pspautotests
+     * tests/net/adhoc/ptp.expected, PtpOpen "Other mac" (recorded on a PSP, rev
+     * 70e72391e95b4b5bf6cd7ffd7e0259f52abf9a99; corroborative, not measured by this project). What
+     * a PSP answers for its own address with only byte 0 changed is UNMEASURED, so that is
+     * accepted (is_mac_match). The recording has no such row for PtpListen. */
+    uint8_t self_mac[6];
     if (!s_adhocctl.inited || is_zero_mac(saddr) || (saddr[0] & 1u) != 0u ||
-        is_zero_mac(daddr) || (daddr[0] & 1u) != 0u)
+        is_zero_mac(daddr) || (daddr[0] & 1u) != 0u ||
+        (adhoc_local_mac(self_mac) && !is_mac_match(self_mac, saddr)))
         return SCE_NET_ADHOC_ERROR_INVALID_ADDR;
     if (sport == 0xffffu || dport == 0u || dport == 0xffffu) return SCE_NET_ADHOC_ERROR_INVALID_PORT;
     if (sport != 0u && adhoc_ptp_port_in_use(sport, 0, daddr, dport))
         return SCE_NET_ADHOC_ERROR_PORT_IN_USE;
     if (sport == 0u) sport = adhoc_alloc_ephemeral_port(1);
     if (sport == 0u) return SCE_NET_ADHOC_ERROR_SOCKET_ID_NOT_AVAIL;
-    uint8_t self_mac[6];
     if (!adhoc_local_mac(self_mac)) return SCE_NET_ERROR_INTERNAL;
     int free_idx = -1;
     for (int i = 0; i < ADHOC_MAX_SOCKETS; i++) {

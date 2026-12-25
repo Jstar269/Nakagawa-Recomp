@@ -1558,6 +1558,22 @@ uint32_t mpeg_avc_decode(uint32_t mpegAddr, uint32_t auAddr, uint32_t frameWidth
             fprintf(stderr, "MpegAvcDecode #%d buf=0x%" PRIx32 " fw=%" PRIu32 " pts=%lld dec=%d frames=%d\n",
                     n, buffer, width, (long long)ctx->videoPts, gotFrame, ctx->h264Frames);
     }
+    /* The decoder took the access unit and asks for more input before it gives a picture: not an
+     * error, 0 with init 0 (#5854).  MEASURED for sceMpegAvcDecodeYCbCr only (PSP-MPEG-001,
+     * PSP-3000 firmware 6.61, 2026-10-31: the first call after the decoder starts returned 0 with
+     * init 0).  No record in this repository covers this call: it follows its sister by analogy and
+     * is PPSSPP-derived, not PSP-measured (hrydgard/ppsspp caa91b54b53585811b0fd84405ea04aec72a952b,
+     * Core/HLE/sceMpeg.cpp, sceMpegAvcDecode).  The error stays for a decoder that failed (below
+     * 0), one drained at the end of the stream, and a call with no access unit owed a picture. */
+    if (gotFrame == 0 && !ctx->streamEnded && ctx->h264Frames < ctx->h264Units) {
+        static int noted;
+        if (!noted) {
+            noted = 1;
+            fprintf(stderr, "HLE: PPSSPP-derived, not PSP-measured: sceMpegAvcDecode returns 0 with no "
+                            "picture while the decoder waits for more of the movie\n");
+        }
+        return 0;
+    }
     return gotFrame > 0 ? 0 : SCE_MPEG_ERROR_NO_DATA;
 }
 /* sceMpegAvcDecodeDetail(mpeg, detail), MEASURED on a PSP-3000 (6.61, 2026-10-31, PSP-MPEG-001,
@@ -2538,19 +2554,68 @@ uint32_t mpeg_atrac_decode(uint32_t mpegAddr, uint32_t auAddr, uint32_t bufferAd
     }
     return 0;
 }
-/* sceMpegAvcDecodeStop(mpeg, frameWidth, buffer, status): no picture is left to give, so the
- * status word is 0.  An unusable buffer or status address, then a handle no context has, is
- * refused with -1 and nothing is written (hrydgard/ppsspp
- * caa91b54b53585811b0fd84405ea04aec72a952b, Core/HLE/sceMpeg.cpp, sceMpegAvcDecodeStop;
- * PPSSPP-derived, not PSP-measured).  The buffer is never written here; it is checked as the
- * display destination it names, through any VRAM view. */
+/* sceMpegAvcDecodeStop(mpeg, frameWidth, buffer*, status*): hands over a picture the decoder still
+ * owes for an access unit the game took, with status 1; with none owed the status is 0 and no
+ * buffer is written (#5854).
+ * The measured part: after sceMpegAvcDecodeStopYCbCr had taken the held picture, this call returned
+ * 0 with status 0 (PSP-MPEG-001).  The handover is JPCSP-derived, not PSP-measured (jpcsp/jpcsp
+ * 00ac4d6daedd89c0492093ae83fb0d3d819af414, src/jpcsp/HLE/modules/sceMpeg.java,
+ * sceMpegAvcDecodeStop): the status is the number of pictures and the argument holds the address of
+ * the buffer's address, as in sceMpegAvcDecode.  sceMpegAvcDecodeStopYCbCr was measured to do both.
+ * One picture is handed over in a call: a second destination is not modeled.
+ * As in sceMpegAvcDecodeStopYCbCr the decoder is drained only once the whole stream was fed.  A
+ * context on the YCbCr path (ycbcrLag) keeps its held picture for its own calls.
+ * An unusable buffer or status address, then a handle no context has, is refused with -1 and
+ * nothing is written (hrydgard/ppsspp caa91b54b53585811b0fd84405ea04aec72a952b,
+ * Core/HLE/sceMpeg.cpp, sceMpegAvcDecodeStop; PPSSPP-derived, not PSP-measured).  With a picture
+ * owed, a destination that cannot take the whole of it is refused with a status of 0 before the
+ * decoder is asked: nothing is written and the decoder keeps the picture. */
 uint32_t mpeg_avc_decode_stop(uint32_t mpegAddr, uint32_t frameWidth, uint32_t bufferAddr, uint32_t statusAddr) {
-    (void)frameWidth;
     if (!bufferAddr || !sr_guest_span_writable_any_view(bufferAddr, 1u) ||
         !statusAddr || !sr_guest_span_writable(statusAddr, 4u))
         return (uint32_t)-1;
-    if (!mpeg_find(mpegAddr)) return (uint32_t)-1;
-    MEM_W32(statusAddr, 0);   /* no frames left */
+    Mpeg *ctx = mpeg_find(mpegAddr);
+    if (!ctx) return (uint32_t)-1;
+    MEM_W32(statusAddr, 0);
+#ifdef SR_SDL3VK
+    if (!ctx->h264Init || ctx->h264 < 0 || ctx->ycbcrLag || ctx->h264Frames >= ctx->h264Units) return 0;
+    uint32_t width, height;
+    if (!video_geometry(ctx, frameWidth, &width, &height))
+        return mpeg_contract_error("sceMpegAvcDecodeStop", "missing or unsupported stream geometry", SCE_MPEG_ERROR_INVALID_VALUE);
+    const uint32_t buffer = !(bufferAddr & 3u) && sr_guest_span_readable(bufferAddr, 4u) ? MEM_R32(bufferAddr) : 0u;
+    const uint32_t bytes = video_buffer_bytes(width, height, ctx->pixelMode);
+    if (!buffer || (buffer & 3u) || !bytes || !sr_guest_span_writable_any_view(buffer, bytes))
+        return mpeg_contract_error("sceMpegAvcDecodeStop", "invalid destination span", SCE_MPEG_ERROR_INVALID_VALUE);
+    SrH264FrameTarget target;
+    SrH264FrameInfo info;
+    memset(&target, 0, sizeof(target));
+    target.kind = SR_H264_TARGET_GUEST;
+    target.guest_buffer = buffer;
+    target.frame_width = (int)width;
+    target.pixel_mode = ctx->pixelMode;
+    if (sr_h264_frame_ex(ctx->h264, ctx->streamEnded, &target, &info) <= 0) {
+        if (ctx->streamEnded) ctx->h264Units = ctx->h264Frames;   /* drained: no picture will come */
+        return 0;
+    }
+    ctx->h264Frames++;
+    ctx->picDelivered++;
+    if (info.width > 0 && info.height > 0 &&
+        info.delivered_format >= SR_H264_PIXEL_5650 && info.delivered_format <= SR_H264_PIXEL_8888)
+        sr_movie_note_picture(ctx->guestAddr, buffer, width,
+                              (uint32_t)(info.delivered_format - SR_H264_PIXEL_5650),
+                              (uint32_t)info.width, (uint32_t)info.height);
+    sr_psmf_av_note_video_delivery(buffer, bytes, -1, 0);   /* the call names no access unit */
+    sr_video_frame_note(buffer, bytes);
+    MEM_W32(statusAddr, 1u);
+    static int noted;
+    if (!noted) {
+        noted = 1;
+        fprintf(stderr, "HLE: JPCSP-derived, not PSP-measured: sceMpegAvcDecodeStop hands over the picture "
+                        "the decoder still held\n");
+    }
+#else
+    (void)frameWidth;
+#endif
     return 0;
 }
 

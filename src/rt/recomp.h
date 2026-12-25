@@ -2475,10 +2475,14 @@ extern unsigned long g_ge_pixels;
 extern unsigned long g_tex_samples, g_tex_nonzero;
 extern unsigned long g_mpeg_put, g_mpeg_getavc, g_mpeg_avcdec, g_mpeg_nodata;
 uint32_t ge_framebuffer(void);
-/* Last word written for GE command `cmd` (0..0xFF). Callers validate the index first
- * (sceGeGetCmd returns SCE_KERNEL_ERROR_INVALID_VALUE); an out-of-range index yields 0,
- * which is indistinguishable from a stored GE_NOP word. */
+/* The 24 data bits last written for GE command `cmd` (0..0xFF); sceGeGetCmd adds the command byte.
+ * Callers validate the index first (sceGeGetCmd returns 0x80000102); an out-of-range index yields
+ * 0, which is indistinguishable from stored data of 0. */
 uint32_t ge_get_cmd(uint32_t cmd);
+/* The matrix sceGeGetMtx names by `type` (PSPSDK pspge.h PspMatrixType: bones 0 to 7, then these)
+ * as 24-bit float words. Returns the number of words, 12 or 16, or 0 for a type that names none. */
+enum { GE_MTX_WORLD = 8, GE_MTX_VIEW = 9, GE_MTX_PROJECTION = 10, GE_MTX_TEXGEN = 11 };
+uint32_t ge_get_matrix(uint32_t type, uint32_t words[16]);
 
 /* Host presenter front-end (src/rt/gui.c). gui_init selects the interactive window or the explicit
  * offscreen sink; gui_present accepts a frame from sceDisplaySetFrameBuf and samples live input.
@@ -2920,12 +2924,14 @@ int sr_vblank_quantum_due(void);
 int sched_clock_deterministic(void);
 /* Fast forward (docs/ENHANCEMENT_CONTRACT.md section 10.15). While the game window's keys ask
  * for it (ace_ff_requested(), ace.h) in an Enhanced or Ace run on the paced clock, guest time,
- * VBLANKs and timed waits run SCHED_FAST_FORWARD_SPEED times as fast as the host clock, and the
+ * VBLANKs and timed waits run at the chosen multiple of the host clock's rate, and the
  * host audio device is given no audio. It is off during the pause and in an online room
  * (ace_online_room, ace.h), and it never runs in an Authentic run or under the deterministic or
  * turbo clocks: there the keys change nothing and pacing is as before. The scheduler applies a
  * change at its next VBLANK. */
-#define SCHED_FAST_FORWARD_SPEED 3u
+#define SCHED_FAST_FORWARD_SPEED 3u   /* the default; SR_FAST_FORWARD_SPEED chooses MIN to MAX */
+#define SCHED_FAST_FORWARD_MIN 2u
+#define SCHED_FAST_FORWARD_MAX 8u
 /* 1 while guest time runs fast. */
 int sched_fast_forward_on(void);
 /* The speed guest time runs at: 1, or the fast-forward speed. */
