@@ -677,6 +677,17 @@ class ToolchainArchiveTests(unittest.TestCase):
             self.assertEqual(result.returncode, 3, result.stdout + result.stderr)
             self.assertIn("usr/evil: outside ", result.stdout)
             self.assertEqual(list(outside.iterdir()), [])
+            # Folders that are not there yet, and an entry whose own name is a link, to a file or to nothing.
+            (outside / "kept").write_bytes(b"kept")
+            (target / "file").symlink_to(outside / "kept")
+            (target / "nothing").symlink_to(outside / "new")
+            for name in ("usr/new/deep/evil", "file", "nothing"):
+                with self.subTest(name=name):
+                    self._tar(archive, (tarfile.TarInfo(name), b"x"))
+                    result = self.unpack(archive, target)
+                    self.assertEqual(result.returncode, 3, result.stdout + result.stderr)
+                    self.assertEqual([path.name for path in outside.iterdir()], ["kept"])
+                    self.assertEqual((outside / "kept").read_bytes(), b"kept")
 
     def test_a_size_past_the_limits_is_refused_before_it_is_written(self) -> None:
         end = bytes(1024)

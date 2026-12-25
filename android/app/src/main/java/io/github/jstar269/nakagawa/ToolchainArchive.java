@@ -13,7 +13,9 @@ import java.io.RandomAccessFile;
 import java.nio.channels.FileChannel;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
+import java.nio.file.InvalidPathException;
 import java.nio.file.LinkOption;
+import java.nio.file.Path;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.HashSet;
@@ -63,9 +65,8 @@ final class ToolchainArchive {
 
     /** As {@link #unpack(InputStream, File)}, telling {@code progress} (if not null) after each file. */
     static int unpack(InputStream in, File target, Progress progress) throws IOException {
-        File root = target.getCanonicalFile();
-        if (!root.isDirectory() && !root.mkdirs()) throw new IOException("cannot create " + root);
-        return walk(in, root, progress);
+        if (!target.isDirectory() && !target.mkdirs()) throw new IOException("cannot create " + target);
+        return walk(in, target.toPath().toRealPath().toFile(), progress);
     }
 
     /** The number of files {@code in} holds, read and checked as {@link #unpack} does, writing nothing. */
@@ -188,12 +189,25 @@ final class ToolchainArchive {
         return trimmed;
     }
 
+    /**
+     * Where the entry goes in {@code root}, itself a real path. What is there already of its path is
+     * resolved with toRealPath, not getCanonicalFile, which on Windows can keep a link as it is; the
+     * rest is what unpacking makes. A link that leads out of the folder, or nowhere, is refused.
+     */
     private static File resolve(File root, String name, String relative) throws IOException {
-        File file = new File(root, relative).getCanonicalFile();
-        if (!file.getPath().startsWith(root.getPath() + File.separator)) {
-            throw new IOException(name + ": outside " + root);
+        try {
+            Path folder = root.toPath();
+            Path file = folder.resolve(relative).normalize();
+            if (file.startsWith(folder) && !file.equals(folder)) {
+                Path there = file;
+                while (!Files.exists(there, LinkOption.NOFOLLOW_LINKS)) there = there.getParent();
+                Path real = there.toRealPath();
+                if (real.startsWith(folder)) return real.resolve(there.relativize(file)).toFile();
+            }
+        } catch (InvalidPathException e) {
+            throw new IOException(name + ": not a file name here", e);
         }
-        return file;
+        throw new IOException(name + ": outside " + root);
     }
 
     private static String ustarName(byte[] header) throws IOException {
