@@ -113,7 +113,8 @@
  *    resolution, like any upscaler: a readback returns the PSP's value where the device
  *    image holds it (a nearest-filtered 1:1 sprite, hook_sprite) and the top-left device
  *    sample elsewhere (ENHANCEMENT_CONTRACT.md, section 10.3). An Enhanced or Ace run can
- *    change the scale while the game is paused (gegpu_set_render_scale, #3391).
+ *    change the scale from its pause menu, in a room while the game goes on
+ *    (gegpu_set_render_scale, #3391, #5853).
  *  - Host twin (32-bit colour, #2050; the launch line's twin=on, with SR_GPU_TWIN_COLOR
  *    as the developer override): every target and depth surface gets a second,
  *    host-only image. The authentic chain (the images guest VRAM is read from and committed

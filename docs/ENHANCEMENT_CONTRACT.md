@@ -3018,9 +3018,9 @@ run has no row, and the renderer refuses the change (`gegpu_set_render_scale` in
 - **What the guest sees.** What it sees in any run at the scale in force (section 10.3): above 1x a present commits
   the top-left device pixel of each guest pixel. The change itself writes no guest memory. A surface the GPU drew and
   the game has not read yet is carried across, and a read after the change gives the bytes a read before it would
-  have. Guest logic, the generated code, the package key and the guest timing model are unchanged; the game is paused
-  while it happens. In a room the menu lies over the running game (#5853), and the change is made between two of the
-  game's time slices, on the thread that draws: no guest code runs during it, and the game sees one long frame.
+  have. Guest logic, the generated code, the package key and the guest timing model are unchanged. No guest code runs
+  while it happens. In a pause the game stands anyway. In a room the menu lies over the running game (#5853): there the
+  change is made between two of the game's time slices, on the thread that draws, and the game sees one long frame.
 - **How it is done.** Everything queued finishes first. Then every object whose size follows the scale is made new
   beside the one in use: the render targets and depth buffers with their host twins, Fill's wing canvases, the
   snapshot images, the staging and readback buffers and, on the interlock path, the shader-depth buffer. Each
@@ -3092,7 +3092,8 @@ one strip instead (`line_strip` in `src/rt/gpu_sdl3vk/ge_gpu.c`). Section 11.3.1
   (a plotted pixel), one with an end more than 4096 pixels off, and one whose depth leaves 16 bits.
 - **At 1x**, in Authentic and in Enhanced, no line changes. At 1x the run reports the part unavailable ("the render
   scale is 1x"). A change of the render scale in the pause menu (section 10.25) turns the part on above 1x, and off at 1x
-  ("the render scale was changed to 1x"); the pause menu's list of parts and the report follow. Supersampling at a render scale of 1 (section 10.21) keeps the squares too.
+  ("the render scale was changed to 1x"); the pause menu's list of parts and the report follow. Supersampling at a
+  render scale of 1 (section 10.21) keeps the squares too.
 - **Cost.** 10,000 lines on lavapipe at scale 4, lines and device readback together, with the part off and on: opaque
   separate lines 132 and 46 ms, opaque chains 84 and 52 ms, blended 5650 lines on the interlock path 183 and 102 ms
   (chains 120 and 104 ms). On the snapshot path blended chains take 927 and 749 ms, and blended separate lines 449 and
