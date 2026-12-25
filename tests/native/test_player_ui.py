@@ -12810,7 +12810,7 @@ class NativePlayerUiTests(unittest.TestCase):
             width=960, height=540,
             settings={"text_size": 150, "nickname": "Player", "nickname_asked": True,
                       "online_play": True, "online_play_server": "socom.cc",
-                      "online_play_consent": "socom.cc"})
+                      "online_play_consent": "socom.cc", "online_play_consent_card": 2})
         scrolls = self.card_scrolls(run)
         first, last = scrolls[0][0], scrolls[-1][0]
         self.assertNotEqual(first, last, f"the editor opened: {scrolls}")
@@ -13055,6 +13055,9 @@ class NativePlayerUiTests(unittest.TestCase):
     # A game the user added has Build for Android under PLAY (#4915), one Down before those;
     # the samples have none.
     DOWN_TO_ANDROID = DOWN_TO_PLAY_MODE
+    # Down until Play mode, or Enhanced options, has the focus, whatever stands above it.
+    TO_PLAY_MODE = (f"KEY_DOWN_TO={TITLE_PLAY_MODE},12",)
+    DOWN_TO_OPTIONS = (f"KEY_DOWN_TO={TITLE_PLAY_OPTIONS},12",)
     TO_PLAY_OPTIONS = ("KEY_RIGHT", "WAIT_MS=80")
     # A library default of Enhanced, every part named (a part the block leaves out is off).
     LIBRARY_ENHANCED = {"enhanced": {"default": "enhanced", "af": "16", "text": "on",
@@ -14379,7 +14382,7 @@ class NativePlayerUiTests(unittest.TestCase):
         """#4965: a package file the player cannot use is named on its game's page while the game
         still opens and is not blocked; the game beside it, with a good package, has no line."""
         run = self.next_ui_run(
-            "ready", ("WAIT_MS=300", "KEY_RETURN", "WAIT_MS=300", *self.DOWN_PAST_FONTS,
+            "ready", ("WAIT_MS=300", "KEY_RETURN", "WAIT_MS=300", *self.TO_PLAY_MODE,
                       "KEY_RETURN", "WAIT_MS=200"),
             post_build_ready=True, wait_background=True,
             enhancement_packages={"TEST00006": "another-title"})
@@ -14393,9 +14396,9 @@ class NativePlayerUiTests(unittest.TestCase):
         """#4964: a game in Ace whose own package has no culling and no soft shadows keeps both
         rows on its Enhanced options page, each with the reason in place of its description."""
         run = self.next_ui_run(
-            "ready", ("WAIT_MS=300", "KEY_RETURN", "WAIT_MS=300", *self.DOWN_PAST_FONTS,
+            "ready", ("WAIT_MS=300", "KEY_RETURN", "WAIT_MS=300", *self.TO_PLAY_MODE,
                       *(("KEY_RETURN", "WAIT_MS=200") * 2),   # Authentic -> Enhanced -> Ace
-                      "KEY_DOWN", "WAIT_MS=80", "KEY_LEFT", "WAIT_MS=80", "KEY_RETURN", "WAIT_MS=300"),
+                      *self.DOWN_TO_OPTIONS, "KEY_RETURN", "WAIT_MS=300"),
             post_build_ready=True, wait_background=True,
             settings={"title_play": {"TEST00006": {"mode": "authentic"}}},
             enhancement_packages={"TEST00006": "display-smoke-v1"})

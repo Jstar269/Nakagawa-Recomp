@@ -287,6 +287,22 @@ int player_ui_test_next_event(const char *script, size_t *cursor,
         event->user.timestamp = timeout;
         return 1;
     }
+    /* KEY_DOWN_TO=<control id>,<most presses>: Down, one press a laid-out frame, until that
+       control has the focus. It names the control a test needs, so a control the page gains
+       above it does not change the test; without it in reach the run fails by name. */
+    if (strncmp(token, "KEY_DOWN_TO=", 12) == 0) {
+        char *comma = strchr(token + 12, ',');
+        uint64_t id = 0, most = 0;
+        if (!comma) return -1;
+        *comma = '\0';
+        if (!player_ui_test_parse_positive_u64(token + 12, &id) || id > UINT32_MAX ||
+            !player_ui_test_parse_positive_u64(comma + 1, &most) || most > 64u) return -1;
+        event->type = SDL_EVENT_USER;
+        event->user.code = PLAYER_UI_TEST_ACTION_KEY_DOWN_TO;
+        event->user.windowID = (Uint32)id;
+        event->user.timestamp = most;
+        return 1;
+    }
     /* WAIT_DISC_CHECK=<timeout ms>: until no disc check runs or waits, and a frame drawn after
        the last one ended is laid out, so the check's library synchronization has been read
        and drawn. The check hashes the image on a worker; a fixed wait raced a slow one. */
@@ -2303,10 +2319,36 @@ void player_ui_test_step_script(PlayerUiTest *t, PlayerApp *app, SDL_Window *win
     }
     if (!ui_test_block_script && !t->quit_queued && *running) {
     SDL_Event scripted_event;
+    size_t step_start = t->event_cursor;
     int next_event = player_ui_test_next_event(
         t->events, &t->event_cursor, &scripted_event);
     if (next_event > 0) {
         t->script_step++;
+        if (scripted_event.type == SDL_EVENT_USER &&
+            scripted_event.user.code == PLAYER_UI_TEST_ACTION_KEY_DOWN_TO) {
+            uint32_t wanted = scripted_event.user.windowID;
+            uint32_t focus = g_ui_test_next_ui != NULL
+                ? player_ui_nk_test_focus(g_ui_test_next_ui) : 0u;
+            if (focus != wanted && t->down_presses < scripted_event.user.timestamp) {
+                /* Press once, wait for a frame laid out after it and read this step again. */
+                size_t cursor = 0;
+                t->down_presses++;
+                t->event_cursor = step_start;
+                t->wait_layout_frame = t->frame;
+                t->wait_deadline = ui_test_now + 5000u;
+                t->waiting_for_layout = true;
+                (void)player_ui_test_next_event("KEY_DOWN", &cursor, &scripted_event);
+            } else {
+                if (focus != wanted) {
+                    fprintf(stderr, "[PLAYER_UI_TEST] key_down_to result=FAIL wanted=%u "
+                                    "focus=%u presses=%u\n", wanted, focus, t->down_presses);
+                    t->failed = true;
+                    t->quit_queued = true;
+                    *running = false;
+                }
+                t->down_presses = 0u;
+            }
+        }
         if (scripted_event.type == SDL_EVENT_USER &&
             scripted_event.user.code == PLAYER_UI_TEST_ACTION_JOB_RESULT) {
             /* Deliver Enter as the synthetic worker reports its result. */
