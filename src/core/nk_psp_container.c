@@ -716,7 +716,8 @@ static int disc_dir_find(NkPspCtx *ctx, const NkPsarSource *disc, uint32_t dir_l
     }
     uint64_t offset = (uint64_t)dir_lba * NK_DISC_SECTOR;
     if (offset > disc->size || dir_size > disc->size - offset)
-        return nk_psp_fail(ctx, NK_PSP_ERR_INPUT, NULL,
+        /* A strict caller tells a damaged image from one whose bytes cannot be read. */
+        return nk_psp_fail(ctx, strict ? NK_PSP_ERR_FORMAT : NK_PSP_ERR_INPUT, NULL,
                            "the disc image could not be read (it is truncated or unreadable)");
     dir = (uint8_t *)malloc(dir_size);
     if (dir == NULL) {
@@ -823,18 +824,15 @@ static int disc_lookup(NkPspCtx *ctx, const NkPsarSource *disc,
 /* Metadata only. Locate the fixed updater extent without reading its contents
  * or admitting the path to disc-member decryption. */
 int nk_disc_updater_extent(NkPspCtx *ctx, const NkPsarSource *disc,
-                           uint64_t *offset, uint32_t *length)
+                           int *found, uint64_t *offset, uint32_t *length)
 {
     static const char *const parts[] = {"PSP_GAME", "SYSDIR", "UPDATE", "DATA.BIN"};
     static const size_t lengths[] = {8, 6, 6, 8};
     uint32_t lba = 0;
-    int found = 0;
-    if (!ctx || !disc || !disc->read_at || !offset || !length) return NK_PSP_ERR_INTERNAL;
-    int rc = disc_lookup(ctx, disc, parts, lengths, 4, &found, &lba, length, 1);
-    /* Only a successful search with a missing component means no updater. */
-    if (rc == NK_PSP_ERR_INPUT) return NK_PSP_ERR_FORMAT;
-    if (rc != NK_PSP_OK) return rc;
-    if (!found) return NK_PSP_ERR_INPUT;
+    if (!ctx || !disc || !disc->read_at || !found || !offset || !length) return NK_PSP_ERR_INTERNAL;
+    /* Every extent is checked against the image first, so NK_PSP_ERR_INPUT is a failed read. */
+    int rc = disc_lookup(ctx, disc, parts, lengths, 4, found, &lba, length, 1);
+    if (rc != NK_PSP_OK || !*found) return rc;
     *offset = (uint64_t)lba * NK_DISC_SECTOR;
     if (*offset > disc->size || *length > disc->size - *offset) return NK_PSP_ERR_FORMAT;
     return NK_PSP_OK;

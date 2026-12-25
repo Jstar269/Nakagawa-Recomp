@@ -10,6 +10,7 @@
 #include "nk_ui_widgets.h"
 #include "scr_shared.h"
 
+#include <math.h>
 #include <stdio.h>
 #include <string.h>
 
@@ -118,9 +119,19 @@ void scr_input_guide_box(NkUi *ui, NkUiId base, const PlayerUiInputGuide *guide,
     nk_ui_end_container(ui);
 }
 
-/* Opens the shared frame and the dialog card; returns the card's inner width,
-   or 0 when nothing was opened (then nothing must be closed). */
-float scr_flow_begin(NkUi *ui, float width, float height, float card_width) {
+/* The tallest the card may be: the room between the bars. */
+float scr_flow_room(float height) {
+    return height - NK_UI_TOP_BAR_HEIGHT - NK_UI_PROMPT_BAR_HEIGHT - 2.0f * NK_UI_SPACE_4;
+}
+
+/* The least room for a card with a foot: in a shorter window its text would be left with a
+   few lines, so the card scrolls whole there, buttons and all. */
+#define FLOW_FOOT_ROOM 400.0f
+
+/* Whether the card being drawn has a foot of its own. Pages are drawn from one thread. */
+static bool s_flow_footed;
+
+static float flow_begin(NkUi *ui, float width, float height, float card_width, bool footed) {
     NkUiLayout layout;
     float card;
     (void)nk_ui_waves_element(ui, FLOW_ID_WAVES, (NkUiRect){0.0f, 0.0f, width, height}, 0u);
@@ -141,11 +152,13 @@ float scr_flow_begin(NkUi *ui, float width, float height, float card_width) {
     }
     card = width - 2.0f * NK_UI_GUTTER_NARROW;
     if (card > card_width) card = card_width;
+    s_flow_footed = footed && scr_flow_room(height) >= FLOW_FOOT_ROOM;
     /* The card fits its content up to the room between the bars; a taller one
        scrolls there (SCR_PAGE_BODY_SCROLLS) instead of covering them. */
-    if (!nk_ui_dialog_begin_scroll(
-            ui, FLOW_ID_CARD, card,
-            height - NK_UI_TOP_BAR_HEIGHT - NK_UI_PROMPT_BAR_HEIGHT - 2.0f * NK_UI_SPACE_4)) {
+    if (!(s_flow_footed
+              ? nk_ui_dialog_begin_footed(ui, FLOW_ID_FRAME, FLOW_ID_CARD, card,
+                                          scr_flow_room(height))
+              : nk_ui_dialog_begin_scroll(ui, FLOW_ID_CARD, card, scr_flow_room(height)))) {
         nk_ui_end_container(ui);
         nk_ui_end_container(ui);
         return 0.0f;
@@ -153,7 +166,83 @@ float scr_flow_begin(NkUi *ui, float width, float height, float card_width) {
     return card - 56.0f;
 }
 
+/* Opens the shared frame and the dialog card; returns the card's inner width,
+   or 0 when nothing was opened (then nothing must be closed). */
+float scr_flow_begin(NkUi *ui, float width, float height, float card_width) {
+    return flow_begin(ui, width, height, card_width, false);
+}
+
+/* scr_flow_begin for a card whose buttons stay in view under what scrolls (#4817). The page
+   opens the foot once, with scr_flow_foot, before its buttons, and ends that container before
+   scr_flow_end. A card without a foot is for text that has its own scrolling box, or buttons
+   that lead the card. */
+float scr_flow_begin_footed(NkUi *ui, float width, float height, float card_width) {
+    return flow_begin(ui, width, height, card_width, true);
+}
+
+bool scr_flow_foot(NkUi *ui) {
+    const NkUiLayout column = layout_make(NK_UI_LAYOUT_COLUMN, sizing_grow(), sizing_fit(),
+                                          NK_UI_DIALOG_GAP);
+    return s_flow_footed ? nk_ui_dialog_foot(ui, FLOW_ID_FOOT)
+                         : nk_ui_begin_container(ui, FLOW_ID_FOOT, &column, NULL);
+}
+
+/* A column that holds a card whose long text (`text`) scrolls in its own box between the title
+   and the buttons. The text's room comes from the last layout (scr_flow_text_max); in a card's
+   first frame there is none, so the column is held to the card's room and the layout itself
+   shrinks the box, the only part that can give way. The first frame then has the buttons where
+   the next ones do (#4837). Only for a card that draws `text`: without it the column would be held
+   in every frame, and what runs past it could not be scrolled to. Ends with
+   nk_ui_end_container. */
+bool scr_flow_fit_begin(NkUi *ui, NkUiId text, float height) {
+    NkUiLayout column = layout_make(NK_UI_LAYOUT_COLUMN, sizing_grow(), sizing_fit(),
+                                    NK_UI_DIALOG_GAP);
+    NkUiScrollState state;
+    if (!nk_ui_scroll_state(ui, text, &state)) {
+        column.height.max = scr_flow_room(height) - NK_UI_DIALOG_PAD_TOP - NK_UI_DIALOG_PAD_BOTTOM;
+    }
+    return nk_ui_begin_container(ui, FLOW_ID_FIT, &column, NULL);
+}
+
+/* The most a card's scrolling text may take: what the card, at most the room between the bars,
+   leaves after its other lines and buttons, as the last layout measured them (the card's
+   content less the text's own height). No limit before a first layout, whose column
+   (scr_flow_fit_begin) sets it. Never under three lines of `role`, so a window too small for
+   that scrolls the card too. */
+float scr_flow_text_max(NkUi *ui, NkUiId text, float height, NkUiTypeRole role) {
+    const NkUiTextStyle style = nk_ui_type(role, 0u);
+    const float least = 3.0f * nk_ui_line_height(ui, &style);
+    NkUiScrollState card;
+    NkUiScrollState box;
+    float room;
+    if (!nk_ui_scroll_state(ui, text, &box) || !nk_ui_scroll_state(ui, FLOW_ID_CARD, &card)) {
+        return 0.0f;
+    }
+    room = scr_flow_room(height) - (card.viewport + card.max_offset - box.viewport);
+    return room > least ? floorf(room) : least;
+}
+
+/* Page Up and Page Down (the pad's triggers) that the page has no use for scroll its card a view
+   less one line, so all of a card can be read by keyboard or controller though its text takes
+   no focus. */
+static void flow_card_pages(NkUi *ui) {
+    const NkUiTextStyle body = nk_ui_type(NK_UI_TYPE_BODY_S, 0u);
+    const float line = nk_ui_line_height(ui, &body);
+    NkUiScrollState card;
+    NkUiNavDir page;
+    float offset;
+    if (!nk_ui_scroll_state(ui, FLOW_ID_CARD, &card) || card.max_offset <= 0.5f) return;
+    offset = card.offset;
+    while (nk_ui_take_event(ui, NK_UI_EV_PAGE, &page)) {
+        const float step = card.viewport > 2.0f * line ? card.viewport - line : line;
+        offset += page == NK_UI_DIR_RIGHT ? step : -step;
+    }
+    offset = fmaxf(0.0f, fminf(offset, card.max_offset));
+    if (fabsf(offset - card.offset) >= 0.5f) nk_ui_scroll_to(ui, FLOW_ID_CARD, offset);
+}
+
 void scr_flow_end(NkUi *ui, const char *hint, const NkUiPromptItem *prompts, size_t count) {
+    flow_card_pages(ui);
     nk_ui_end_container(ui); /* card */
     nk_ui_end_container(ui); /* body */
     nk_ui_prompt_bar(ui, FLOW_ID_PROMPTS, hint, prompts, count);

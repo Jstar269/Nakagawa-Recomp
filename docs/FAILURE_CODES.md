@@ -117,7 +117,9 @@ message and code, and puts both in the developer log.
 | `KEY_REQUIRED` | decrypt, player | The file needs a key the built-in table does not carry; `nk_decrypt` names the entry. |
 | `MALFORMED_INPUT` | decrypt, player | The encrypted container is malformed. |
 | `OUTPUT_EXISTS` | decrypt, player | A file is already where the decrypted copy would go. |
-| `PSAR_FONT_CACHE_CONFLICT` | decrypt, player | The existing cache is invalid or a slot contains different bytes. Check existing imports before retrying. |
+| `PSAR_FONT_CACHE_CONFLICT` | decrypt, player | A slot of the existing cache contains different bytes. Check existing imports before retrying. |
+| `PSAR_FONT_CACHE_DAMAGED` | decrypt, player | The existing cache is damaged: its list is malformed, a listed font is missing or does not match the list, or a font's name in the cache is a folder, a link or a file of an impossible size. Nothing was changed. Remove the imported fonts, then retry. |
+| `PSAR_FONT_CACHE_UNREADABLE` | decrypt, player | A file of the existing cache is there but could not be read. Nothing was changed; try again. |
 | `PSAR_FONT_DECODE` | decrypt, player | An encrypted block failed authentication, uses an unsupported recipe or the font stream is invalid. |
 | `PSAR_FONT_FIRMWARE_CONFLICT` | decrypt, player | A prior firmware folder at this version does not have matching copies of the requested fonts. |
 | `PSAR_FONT_FORMAT` | decrypt, player | A disc directory record, PBP, archive, record or declared size is malformed, truncated or outside the supported bounds. |
@@ -126,7 +128,7 @@ message and code, and puts both in the developer log.
 | `PSAR_FONT_NAME` | decrypt, player | A record name is unsafe, ambiguous, duplicated or resembles a system font without matching it exactly. |
 | `PSAR_FONT_NONE` | decrypt, player | No named font passed both the PGF and script checks. |
 | `PSAR_FONT_NO_UPDATER` | decrypt, player | The disc lookup found no updater file at the required path. |
-| `PSAR_FONT_READ_FAILED` | decrypt, player | The selected file could not be opened or sized. |
+| `PSAR_FONT_READ_FAILED` | decrypt, player | The selected file could not be opened, or a read of it failed part way. |
 | `PSAR_FONT_RECOVERY_REQUIRED` | decrypt, player | No new fonts were committed. Retry the import to recover unlisted files. If recovery still fails, check the cache and its pending record. |
 | `PSAR_FONT_VERSION` | decrypt, player | The archive revision or declared updater version is missing, unsafe or unsupported. The import reads updaters up to version 3.52; try a disc with version 3.52 or older. |
 | `PSAR_FONT_WRITE_FAILED` | decrypt, player | A folder, lock, recovery, staging or publication step failed before the cache manifest was committed. Check the message before retrying. |
@@ -490,6 +492,7 @@ Do not rename, remove or rewrite modules in the original image.
 | `UPDATE_CHECKSUM_WRONG_FILE` | player | The release's checksum file is for another file than this system's download. |
 | `UPDATE_DOWNLOAD_CANCELLED` | player | The update download was cancelled. |
 | `UPDATE_DOWNLOAD_REMOVED` | player | The checked download is no longer in its folder. |
+| `UPDATE_GITHUB_REFUSED` | player | GitHub answered with an error, such as HTTP 403 or 429 after too many requests from one address, or a server error. Try again later. |
 | `UPDATE_HASH_MISMATCH` | player | The download did not match the release's SHA-256, when it arrived or when it was checked again at Install. Nakagawa deletes it; when it cannot, the message does not say so. Nothing is installed. |
 | `UPDATE_INCOMPLETE_DOWNLOAD` | player | The download is not the size the release lists. |
 | `UPDATE_INSTALLED_BY_SETUP` | player | This copy was installed with Setup, so it updates by running the new release's Setup. |
@@ -500,7 +503,7 @@ Do not rename, remove or rewrite modules in the original image.
 | `UPDATE_INSTALL_LEFTOVER_IN_USE` | player | An interrupted install's unpack folder could not be removed; something has it open. |
 | `UPDATE_INSTALL_MOVE_FAILED` | player | The new version could not be moved into place. |
 | `UPDATE_INSTALL_NOT_WRITABLE` | player | The install folder is not writable. |
-| `UPDATE_INSTALL_PATH` | player | The folder for the new version has too long a path. |
+| `UPDATE_INSTALL_PATH` | player | The path of the new version's folder, or of a file in it, is too long. |
 | `UPDATE_NO_RELEASES` | player | GitHub lists no release. |
 | `UPDATE_NO_SIGNING_KEY` | player | This build does not carry both update signing keys, so it fetches no update. |
 | `UPDATE_NO_WINDOWS_ZIP` | player | The release has no download for this system (the Windows ZIP, or the Linux archive; the code keeps its first name). |

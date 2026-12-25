@@ -44,7 +44,7 @@ The rows include **Developer mode**, **Discord status** in a build that can show
 **Local play**, **Download cover art** where covers can be downloaded, **Show news** in a build that can load the
 news, **Cheats**, **Achievements** where it can run, and **Cheat database**. Where covers can't be downloaded (a build
 with no HTTPS client, or Linux without a libcurl the player can use), a **Download cover art** stored as On stays on
-the page, so it can be turned off, and says so. The page says "Turn on online features in Settings."
+the page, so it can be turned off, and says so. The page says "Turn on each online feature in its row below."
 Where RetroAchievements can run, it instead says "RetroAchievements stays off until you turn it on and agree to
 what is sent." When **Achievements** is on, the page shows the account row and skips the hint.
 

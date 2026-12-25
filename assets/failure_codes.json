@@ -398,6 +398,20 @@
         "player"
       ]
     },
+    "PSAR_FONT_CACHE_DAMAGED": {
+      "stage": "decrypt",
+      "in": [
+        "decrypt",
+        "player"
+      ]
+    },
+    "PSAR_FONT_CACHE_UNREADABLE": {
+      "stage": "decrypt",
+      "in": [
+        "decrypt",
+        "player"
+      ]
+    },
     "PSAR_FONT_DECODE": {
       "stage": "decrypt",
       "in": [
@@ -2108,6 +2122,12 @@
       ]
     },
     "UPDATE_DOWNLOAD_REMOVED": {
+      "stage": "host",
+      "in": [
+        "player"
+      ]
+    },
+    "UPDATE_GITHUB_REFUSED": {
       "stage": "host",
       "in": [
         "player"
