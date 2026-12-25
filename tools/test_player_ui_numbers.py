@@ -36,6 +36,16 @@ class PlayerUiIdSourceTests(unittest.TestCase):
             steps.append((found[1], number))
         return steps
 
+    def test_no_scripted_step_picks_a_number(self) -> None:
+        """Only the first step has a number and the rest count on, so two branches that each add a
+        step cannot take the same one. Failing before: every step had a number, and six branches
+        chose -20261230."""
+        header = (ROOT / "src" / "player" / "player_ui_test.h").read_text(encoding="utf-8")
+        first = self.scripted_steps(header)[0]
+        self.assertLess(first[1], -1000000, "the steps stay far below the player's own event codes")
+        picked = re.findall(r"^\s*(PLAYER_UI_TEST_ACTION_\w+)\s*=", header, re.M)
+        self.assertEqual(picked, [first[0]], "leave the number of a new step out: it counts on")
+
     @staticmethod
     def shared_step_numbers(steps: list[tuple[str, int]]) -> list[str]:
         first: dict[int, str] = {}
