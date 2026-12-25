@@ -2028,6 +2028,7 @@ typedef struct {
     uint64_t bytes;          /* the size of all of them */
     uint64_t own_bytes;      /* the size of its own ones: what Remove with saves deletes */
     size_t unclaimed_count;  /* units on the stick no library game claims */
+    bool part_unread;        /* a part of the units could not be read, so bytes is not all of it */
     char problem[160];       /* why the units could not be read ("SAVES_CLAIMS_DAMAGED"), or "" */
     PlayerSaveUnitsProblemKind problem_kind;
     char recovery_path[NK_MAX_PATH * 2]; /* the whole path of a failed swap recovery, or "" */
@@ -2066,6 +2067,9 @@ bool player_disc_keys_load(struct NkKeystore *keys, bool module, char *error, si
  * when the saves folder has no layout record (PLAYER_SAVES_OLD_FOLDER), and while the first move
  * runs; Bring In reads it on a READY stick. */
 bool player_app_save_folder(const GameRecord *game, char *out, size_t out_size);
+/* The space the saves in `folder` take, in *bytes: 0 and true when it is missing or holds no
+   data. False when a part of them could not be read; *bytes is then what could be. */
+bool player_app_measure_saves(const char *folder, uint64_t *bytes);
 /* Where the Saves page works now (PlayerSavesPlace above). For REFUSED, *code (when given) is
    the record's code; otherwise NULL. */
 PlayerSavesPlace player_app_saves_place(const char **code);

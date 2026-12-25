@@ -1655,6 +1655,8 @@ static NkMemstickCollisionResult unit_publish(const char *source, const uint8_t 
     } else {
         /* A virus scanner may still have a file of the new copy open. */
         int renamed = nk_rename_wait_utf8(copy, target);
+        /* A folder needs no hard link there (nk_rename_noreplace_utf8); a loose file does. */
+        if (renamed == -1 && !tree) renamed = nk_rename_noreplace_locked_utf8(copy, target);
         if (renamed == 0) {
             if (!tree) (void)nk_platform_remove_empty_dir(scratch);
             bool synced = nk_platform_sync_dir(parent) && nk_platform_sync_dir(migration);
@@ -2714,7 +2716,7 @@ static NkMemstickCollisionResult move_write(const char *directory, const char *t
     }
     if (ok) {
         int renamed = replace ? nk_rename_utf8(temporary, target)
-                              : nk_rename_noreplace_utf8(temporary, target);
+                              : nk_rename_noreplace_locked_utf8(temporary, target);
         ok = renamed == 0 && nk_platform_sync_dir(directory);
     }
     if (named) (void)nk_remove_utf8(temporary);

@@ -14691,6 +14691,108 @@ static void test_tree_tally_keeps_what_it_can_read(void) {
            rolled_back ? "" : " (failed-walk case skipped)");
 }
 
+/* #5948: a save folder with an entry the listing cannot size gives what could be read and says
+   that it is not all, so the Saves page does not take it for an empty one. On Windows that entry
+   is a file whose name has no UTF-8 form, which ended the listing, and the sizes are also read
+   from a drive that gives files no ID. */
+static void test_saves_not_read_whole_are_not_missing(void) {
+    char root[NK_MAX_PATH], save[NK_MAX_PATH * 2];
+    uint64_t bytes = 9u;
+    removal_test_path(root, sizeof(root), native_test_get_root(), "unread5948", NULL, NULL);
+    assert(player_app_measure_saves(root, &bytes) && bytes == 0u);
+    removal_test_path(save, sizeof(save), root, "PSP", "SAVEDATA", NULL);
+    assert(nk_platform_mkdir_p(save));
+    assert(player_app_measure_saves(root, &bytes) && bytes == 0u);
+#if defined(_WIN32) || defined(_WIN64)
+    {
+        WCHAR odd[NK_MAX_PATH * 2];
+        int length = MultiByteToWideChar(CP_UTF8, 0, save, -1, odd, NK_MAX_PATH * 2 - 16);
+        assert(length > 0);
+        odd[length - 1] = nk_platform_path_separator();
+        wcscpy(odd + length, L"ODD\xD800.BIN");
+        HANDLE file = CreateFileW(odd, GENERIC_WRITE, 0, NULL, CREATE_ALWAYS,
+                                  FILE_ATTRIBUTE_NORMAL, NULL);
+        assert(file != INVALID_HANDLE_VALUE && CloseHandle(file));
+    }
+#else
+    {
+        char odd[NK_MAX_PATH * 3];
+        removal_test_path(odd, sizeof(odd), save, "ODD.BIN", NULL, NULL);
+        assert(mkfifo(odd, 0600) == 0);
+    }
+#endif
+    assert(!player_app_measure_saves(root, &bytes) && bytes == 0u);
+    removal_test_tree(save, "DATA.BIN", 7);
+    assert(!player_app_measure_saves(root, &bytes) && bytes == 7u);
+    assert(nk_platform_remove_tree(root, NULL));
+#if (defined(_WIN32) || defined(_WIN64)) && defined(NK_PLAYER_STATE_TEST_SEAMS)
+    nk_platform_test_set_no_file_ids(true);
+    removal_test_tree(save, "DATA.BIN", 7);
+    removal_test_tree(root, "TOP.BIN", 5);
+    assert(player_app_measure_saves(root, &bytes) && bytes == 12u);
+    /* More than one batch of the listing. */
+    for (int i = 0; i < 900; ++i) {
+        char name[64];
+        snprintf(name, sizeof(name), "%040d.BIN", i);
+        removal_test_tree(save, name, 1);
+    }
+    assert(player_app_measure_saves(root, &bytes) && bytes == 912u);
+    nk_platform_test_set_no_file_ids(false);
+    assert(player_app_measure_saves(root, &bytes) && bytes == 912u);
+    assert(nk_platform_remove_tree(root, NULL));
+#endif
+    printf("PASS: saves that could not be read whole are told apart from no saves\n");
+}
+
+#if defined(__linux__) && defined(NK_PLAYER_STATE_TEST_SEAMS)
+/* #5948: a btrfs subvolume has another device number than the folder it is in, as a mounted
+   drive has. Only the drive's top folder, which the mount table names, is refused. */
+static void test_subvolume_is_not_a_drive(void) {
+    char root[NK_MAX_PATH], folder[NK_MAX_PATH * 2], table[NK_MAX_PATH * 2];
+    char real[NK_MAX_PATH * 2], resolved[NK_MAX_PATH * 2], lines[NK_MAX_PATH * 6];
+    char escaped[NK_MAX_PATH * 4];
+    NkVolumeKind kind;
+    bool is_root = true;
+    removal_test_path(root, sizeof(root), native_test_get_root(), "volume5948", NULL, NULL);
+    removal_test_path(folder, sizeof(folder), root, "a sub\\vol", NULL, NULL);
+    removal_test_path(table, sizeof(table), root, "mountinfo", NULL, NULL);
+    assert(nk_platform_mkdir_p(folder) && nk_platform_real_path(folder, real, sizeof(real)));
+
+    nk_platform_test_set_other_device(real, NULL);
+    assert(nk_platform_volume_info(folder, &kind, &is_root, resolved, sizeof(resolved)) && !is_root);
+    assert(nk_launch_memstick_root_verdict(NK_MEMSTICK_ROOT_EXPLICIT, true, kind, is_root) ==
+           NK_MEMSTICK_ROOT_ALLOWED);
+    /* The system's own list names /proc, which is mounted. */
+    assert(nk_platform_volume_info("/proc", &kind, &is_root, resolved, sizeof(resolved)) && is_root);
+
+    /* Mounted there: the list writes a space and a backslash as \040 and \134. */
+    char *out = escaped;
+    for (const char *in = real; *in; ++in) {
+        if (*in == ' ' || *in == '\\') out += sprintf(out, "\\%03o", (unsigned)*in);
+        else *out++ = *in;
+    }
+    *out = '\0';
+    nk_platform_test_set_other_device(real, table);
+    snprintf(lines, sizeof(lines), "22 1 0:42 / / rw - btrfs /dev/x rw\n"
+             "23 22 0:43 / %s rw,relatime shared:1 - btrfs /dev/x rw\n", escaped);
+    write_text_file(table, lines);
+    assert(nk_platform_volume_info(folder, &kind, &is_root, resolved, sizeof(resolved)) && is_root);
+    /* A longer and a shorter mount point are other folders. */
+    snprintf(lines, sizeof(lines), "22 1 0:42 / %.*s rw - btrfs /dev/x rw\n"
+             "23 22 0:43 / %s2 rw - btrfs /dev/x rw\n", (int)strlen(escaped) - 1, escaped, escaped);
+    write_text_file(table, lines);
+    assert(nk_platform_volume_info(folder, &kind, &is_root, resolved, sizeof(resolved)) && !is_root);
+    /* With no list to ask, it stays refused. */
+    write_text_file(table, "");
+    assert(nk_platform_volume_info(folder, &kind, &is_root, resolved, sizeof(resolved)) && is_root);
+    assert(nk_remove_utf8(table) == 0);
+    assert(nk_platform_volume_info(folder, &kind, &is_root, resolved, sizeof(resolved)) && is_root);
+    nk_platform_test_set_other_device(NULL, NULL);
+    assert(nk_platform_remove_tree(root, NULL));
+    printf("PASS: a subvolume is a folder, and a mount point is the top of a drive\n");
+}
+#endif
+
 #if defined(_WIN32) || defined(_WIN64)
 /* Walkthrough blocker #4: Remove from library on a package cache deeper than
    MAX_PATH. The player has no long-path manifest and a default Windows install
@@ -15888,8 +15990,20 @@ static void test_saves_on_a_ready_shared_stick(void) {
         assert(shared || strcmp(units[i].path, s.own) == 0);
         assert(units[i].shared == shared && units[i].bytes > 0u);
     }
+    assert(!summary.part_unread);
     assert(player_app_list_save_units(app, 1, units, 8u, &summary) == 2u &&
            summary.unit_count == 2u && summary.shared_count == 1u);
+#if !defined(_WIN32) && !defined(_WIN64)
+    {
+        /* #5948: a save with a part that can't be read is still listed, and the summary says so. */
+        char odd[NK_MAX_PATH * 3];
+        removal_test_path(odd, sizeof(odd), s.paths.stick, s.own, "ODD.BIN", NULL);
+        assert(mkfifo(odd, 0600) == 0);
+        assert(player_app_list_save_units(app, 0, units, 8u, &summary) == 2u);
+        assert(summary.part_unread && summary.bytes > 0u && !summary.problem[0]);
+        assert(nk_remove_utf8(odd) == 0);
+    }
+#endif
 
     /* A held stick lock refuses a write at once, by name, and changes nothing. */
     assert(nk_platform_file_lock_acquire(&lock, s.paths.lock, 0u));
@@ -33840,6 +33954,10 @@ int main(int argc, char **argv) {
     test_tree_helpers_walk_a_deep_tree();
     test_hard_links_count_once();
     test_tree_tally_keeps_what_it_can_read();
+    test_saves_not_read_whole_are_not_missing();
+#if defined(__linux__) && defined(NK_PLAYER_STATE_TEST_SEAMS)
+    test_subvolume_is_not_a_drive();
+#endif
 #if defined(_WIN32) || defined(_WIN64)
     test_remove_tree_deeper_than_max_path();
 #endif

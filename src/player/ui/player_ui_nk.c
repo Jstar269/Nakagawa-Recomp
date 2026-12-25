@@ -351,6 +351,7 @@ struct PlayerUiNk {
     NkUiId saves_focus;                 /* focus to give next frame, or 0 */
     bool saves_waiting_pick;            /* Add a save opened the folder picker */
     bool saves_has;
+    bool saves_part_unread;
     uint64_t saves_bytes;
     PlayerSaveBackup saves_list[PLAYER_UI_SAVES_LIST_CAP];
     size_t saves_list_count;
@@ -3182,6 +3183,7 @@ static void player_ui_saves_reload(PlayerUiNk *player, const PlayerApp *app, int
     PlayerSaveUnitSummary summary;
     size_t listed;
     player->saves_has = false;
+    player->saves_part_unread = false;
     player->saves_bytes = 0u;
     player->saves_unit_count = 0u;
     player->saves_units_more = 0u;
@@ -3223,6 +3225,7 @@ static void player_ui_saves_reload(PlayerUiNk *player, const PlayerApp *app, int
             player->saves_has = true;
             player->saves_bytes = summary.bytes;
         }
+        player->saves_part_unread = summary.part_unread || summary.problem[0] != '\0';
         /* The game's kept copies from the first move, under their own heading. */
         size_t kept_total = 0u;
         player->saves_kept_count = player_app_list_kept_copies(
@@ -3232,6 +3235,7 @@ static void player_ui_saves_reload(PlayerUiNk *player, const PlayerApp *app, int
         player->saves_kept_more = kept_total > player->saves_kept_count
             ? kept_total - player->saves_kept_count : 0u;
     } else if (summary.place == PLAYER_SAVES_REFUSED) {
+        player->saves_part_unread = true;
         if (summary.problem_kind != PLAYER_SAVE_UNITS_PROBLEM_OTHER &&
             summary.recovery_path[0] != '\0') {
             const char *format = NK_UI_STR(REMOVE_SAVES_RECOVERY_UNKNOWN_FORMAT);
@@ -3245,10 +3249,10 @@ static void player_ui_saves_reload(PlayerUiNk *player, const PlayerApp *app, int
             (void)snprintf(player->saves_units_problem, sizeof(player->saves_units_problem),
                            NK_UI_STR(REMOVE_SAVES_UNITS_PROBLEM_FORMAT), summary.problem);
         }
-    } else if (player_app_save_folder(&app->games[index], folder, sizeof(folder)) &&
-               !nk_platform_path_missing(folder) && nk_platform_tree_size(folder, NULL, &bytes) &&
-               bytes > 0u) {
-        player->saves_has = true;
+    } else if (player_app_save_folder(&app->games[index], folder, sizeof(folder))) {
+        /* Back up stays on for a folder that was not read whole: it names the save it can't read. */
+        player->saves_part_unread = !player_app_measure_saves(folder, &bytes);
+        player->saves_has = bytes > 0u || player->saves_part_unread;
         player->saves_bytes = bytes;
     }
     NkMemstickCollisionResult offer = player_app_bring_in_offer(app, index, &player->saves_bring_in);
@@ -6898,6 +6902,7 @@ bool player_ui_nk_render(PlayerUiNk *player, PlayerApp *app,
             model.host = nk_platform_host_kind();
             model.has_saves = player->saves_has;
             model.saves_bytes = player->saves_bytes;
+            model.saves_part_unread = player->saves_part_unread;
             model.rows = player->saves_rows;
             model.row_count = player_ui_saves_page_rows(player);
             model.first_row = player->saves_first;

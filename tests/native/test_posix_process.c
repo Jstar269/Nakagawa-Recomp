@@ -45,6 +45,7 @@ int main(void) {
 #endif
 
 #include "nk_launch.h"
+#include "nk_memstick_layout.h"
 #include "nk_platform.h"
 
 /* The checks below spawn and wait inside assert(): keep them in every build. */
@@ -651,6 +652,8 @@ static void exec_failure_subtest(void) {
 #endif
 
 static bool s_refuse_noreplace;
+/* What the refused calls answer: by default what Linux gives for a file system without them. */
+static int s_refused_link = EPERM, s_refused_rename = EINVAL;
 
 #if defined(__linux__) && defined(SYS_renameat2)
 /* The platform code's link() and syscall(): this program's own definitions come before libc's, so
@@ -658,7 +661,7 @@ static bool s_refuse_noreplace;
 int link(const char *from, const char *to) {
     static int (*next)(const char *, const char *);
     if (s_refuse_noreplace) {
-        errno = EPERM;
+        errno = s_refused_link;
         return -1;
     }
     if (!next) *(void **)&next = dlsym(RTLD_NEXT, "link");
@@ -675,7 +678,7 @@ long syscall(long number, ...) {
     for (int i = 0; i < 5; i++) a[i] = va_arg(args, long);
     va_end(args);
     if (s_refuse_noreplace && number == SYS_renameat2) {
-        errno = EINVAL;
+        errno = s_refused_rename;
         return -1;
     }
     if (!next) *(void **)&next = dlsym(RTLD_NEXT, "syscall");
@@ -733,10 +736,138 @@ static void folder_move_subtest(void) {
     assert(rmdir(root) == 0);
 }
 
+#if defined(__linux__) && defined(SYS_renameat2)
+static void drive_write(const char *path, const char *text) {
+    FILE *file = fopen(path, "wb");
+    assert(file && fputs(text, file) >= 0 && fclose(file) == 0);
+}
+
+static void drive_expect(const char *path, const char *text) {
+    char read[64];
+    FILE *file = fopen(path, "rb");
+    assert(file);
+    size_t length = fread(read, 1u, sizeof(read) - 1u, file);
+    assert(fclose(file) == 0);
+    read[length] = '\0';
+    assert(strcmp(read, text) == 0);
+}
+
+/* The first move of the saves in `saves`, as a start makes it under the stick lock. */
+static void drive_first_move(const char *saves) {
+    NkMemstickPaths paths;
+    NkFileLock lock;
+    char error[512] = "";
+    assert(nk_memstick_layout_paths(saves, &paths));
+    assert(nk_platform_file_lock_acquire(&lock, paths.lock, 20000u));
+    NkMemstickSharedResult ready = nk_memstick_open_shared(saves, NULL, NULL, error, sizeof(error));
+    if (ready == NK_MEMSTICK_SHARED_NEEDS_PLAN) {
+        NkMemstickSavePlan plan;
+        assert(nk_memstick_plan_stock_legacy(saves, NULL, 0u, NULL, 0u, &plan));
+        ready = nk_memstick_prepare_shared(saves, &plan, "test", error, sizeof(error));
+        nk_memstick_save_plan_free(&plan);
+    }
+    if (ready != NK_MEMSTICK_SHARED_READY)
+        printf("[POSIX_PROCESS_TEST] first move: %d %s\n", (int)ready, error);
+    fflush(stdout);
+    nk_platform_file_lock_release(&lock);
+    assert(ready == NK_MEMSTICK_SHARED_READY);
+}
+
+/* #5948: on a drive with neither hard links nor a no-replace rename the first move could not
+ * write its plan, so no game started, even without old saves. Under the stick lock a file moves
+ * there with a check and a plain rename, which replaces nothing, and only when both calls said
+ * that the drive does not have them. */
+static void drive_without_links_subtest(void) {
+    printf("[POSIX_PROCESS_TEST] Subtest: the first move on a drive without hard links\n");
+    fflush(stdout);
+    char root[NK_MAX_PATH], from[NK_MAX_PATH + 16], to[NK_MAX_PATH + 16];
+    char path[NK_MAX_PATH + 96];
+    scratch_root(root, sizeof(root), "nk-no-links");
+    snprintf(from, sizeof(from), "%s/new", root);
+    snprintf(to, sizeof(to), "%s/place", root);
+    s_refuse_noreplace = true;
+
+    drive_write(from, "new");
+    drive_write(to, "kept");
+    assert(nk_rename_noreplace_locked_utf8(from, to) == 1);
+    drive_expect(to, "kept");
+    drive_expect(from, "new");
+    assert(unlink(to) == 0 && symlink("nowhere", to) == 0);
+    assert(nk_rename_noreplace_locked_utf8(from, to) == 1 && unlink(to) == 0);
+
+    /* Any other answer from either call is a failure, and no plain rename follows it. */
+    const struct { int link, rename; } failures[] = {
+        {EIO, EINVAL}, {EACCES, EINVAL}, {ENOSPC, EINVAL}, {EPERM, EIO}, {EPERM, EPERM}};
+    for (size_t i = 0; i < sizeof(failures) / sizeof(failures[0]); i++) {
+        s_refused_link = failures[i].link;
+        s_refused_rename = failures[i].rename;
+        assert(nk_rename_noreplace_locked_utf8(from, to) == -1);
+        assert(nk_platform_path_missing(to));
+        drive_expect(from, "new");
+    }
+    const struct { int link, rename; } unsupported[] = {
+        {EPERM, EINVAL}, {ENOSYS, ENOSYS}, {EOPNOTSUPP, EOPNOTSUPP}};
+    for (size_t i = 0; i < sizeof(unsupported) / sizeof(unsupported[0]); i++) {
+        s_refused_link = unsupported[i].link;
+        s_refused_rename = unsupported[i].rename;
+        assert(nk_rename_noreplace_utf8(from, to) == -1 && nk_platform_path_missing(to));
+        assert(nk_rename_noreplace_locked_utf8(from, to) == 0 && nk_platform_path_missing(from));
+        drive_expect(to, "new");
+        assert(rename(to, from) == 0);
+    }
+    s_refused_link = EPERM;
+    s_refused_rename = EINVAL;
+    assert(unlink(from) == 0);
+
+    /* No old saves, then an old save folder and a loose file, moved by two starts at once. */
+    for (int saved = 0; saved < 2; saved++) {
+        char saves[NK_MAX_PATH + 16];
+        snprintf(saves, sizeof(saves), "%s/saves%d", root, saved);
+        assert(mkdir(saves, 0700) == 0);
+        if (saved) {
+            snprintf(path, sizeof(path), "%s/TEST05948/PSP/SAVEDATA/TEST05948DATA", saves);
+            assert(nk_platform_mkdir_p(path));
+            snprintf(path, sizeof(path), "%s/TEST05948/PSP/SAVEDATA/TEST05948DATA/DATA.BIN", saves);
+            drive_write(path, "progress");
+            snprintf(path, sizeof(path), "%s/TEST05948/PSP/SAVEDATA/LOOSE.BIN", saves);
+            drive_write(path, "loose");
+        }
+        pid_t starts[2];
+        fflush(stdout);
+        for (int i = 0; i < 2; i++) {
+            starts[i] = fork();
+            assert(starts[i] >= 0);
+            if (starts[i] == 0) {
+                drive_first_move(saves);
+                _exit(0);
+            }
+        }
+        for (int i = 0; i < 2; i++) {
+            int status = -1;
+            assert(waitpid(starts[i], &status, 0) == starts[i]);
+            assert(WIFEXITED(status) && WEXITSTATUS(status) == 0);
+        }
+        if (saved) {
+            snprintf(path, sizeof(path), "%s/Memory Stick/PSP/SAVEDATA/TEST05948DATA/DATA.BIN", saves);
+            drive_expect(path, "progress");
+            snprintf(path, sizeof(path), "%s/Memory Stick/PSP/SAVEDATA/LOOSE.BIN", saves);
+            drive_expect(path, "loose");
+            snprintf(path, sizeof(path), "%s/TEST05948/PSP/SAVEDATA/LOOSE.BIN", saves);
+            drive_expect(path, "loose");
+        }
+    }
+    s_refuse_noreplace = false;
+    assert(nk_platform_remove_tree(root, NULL));
+}
+#endif
+
 int main(int argc, char **argv) {
     if (argc >= 2 && strncmp(argv[1], "--child-", 8) == 0) return child_main(argc, argv);
     assert(nk_platform_get_executable_path(s_self, sizeof(s_self)));
     folder_move_subtest();
+#if defined(__linux__) && defined(SYS_renameat2)
+    drive_without_links_subtest();
+#endif
 
     struct timespec t0, t1;
 

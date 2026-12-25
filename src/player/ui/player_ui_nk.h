@@ -1983,6 +1983,7 @@ typedef struct {
     NkHostKind host;
     bool has_saves;             /* false: Back up saves is off */
     uint64_t saves_bytes;
+    bool saves_part_unread;     /* some saves could not be read: no size and no "no saves" */
     const PlayerUiSavesRow *rows;   /* this page of backups, newest first */
     size_t row_count;           /* up to PLAYER_UI_SAVES_ROW_CAP */
     size_t first_row;           /* the page's first backup, from 0 (the newest) */

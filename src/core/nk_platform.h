@@ -61,6 +61,13 @@ int nk_rename_utf8(const char *from, const char *to);
  * neither a file's move is refused (-1), never done by a rename that could replace. A directory
  * is then moved by rename(), which can only take the place of an empty directory. */
 int nk_rename_noreplace_utf8(const char *from, const char *to);
+/* The same move for a folder that only Nakagawa writes, while the caller holds the lock every
+ * Nakagawa takes to write there (the stick lock). A file system that has neither hard links nor a
+ * no-replace rename (some shared folders of virtual machines, some FUSE file systems) says so for
+ * both; a file is then moved by rename() after a check that `to` is not there. The lock is what
+ * keeps `to` from appearing in between, so never call this without it. After any other error the
+ * move is refused (-1). Win32: the same as nk_rename_noreplace_utf8. */
+int nk_rename_noreplace_locked_utf8(const char *from, const char *to);
 
 /* The same move for a finished folder. On Windows a folder cannot be moved while any program has
  * a file in it open, as a virus scanner has for a moment after it was written, so the move is
@@ -154,8 +161,9 @@ typedef struct {
 typedef bool (*NkDirSizedFn)(const NkDirSizedEntry *entry, void *ctx);
 /* nk_platform_list_dir_report_skipped for a walk that adds up sizes, with no call
    per file. A symlink or a junction is a NK_DIR_ENTRY_LINK, never followed; any
-   other reparse point, a cloud file not on this computer and any other kind of
-   entry go to skipped_name (required). */
+   other reparse point, a cloud file not on this computer, any other kind of
+   entry and, unlike that walk, a name with no UTF-8 form go to skipped_name
+   (required). */
 bool nk_platform_list_dir_sized(const char *dir, NkDirSizedFn fn, NkDirFileFn skipped_name,
                                 void *ctx);
 /* Flush f's buffered bytes and have the operating system put them on the disk
@@ -197,10 +205,18 @@ typedef enum {
  * another volume is mounted on), its kind comes from GetDriveTypeW, the same query the drive
  * scan makes, and an empty card reader raises no system dialog. POSIX: the kind is
  * NK_VOLUME_NOT_CHECKED, and a folder is a volume's top folder when it is "/" or a mount point
- * (its device differs from its parent's). False, with nothing set, when the path does not
- * exist or cannot be resolved. */
+ * (its device differs from its parent's and, on Linux, the mount table names it, so a btrfs
+ * subvolume inside a drive is an ordinary folder). False, with nothing set, when the path does
+ * not exist or cannot be resolved. */
 bool nk_platform_volume_info(const char *path, NkVolumeKind *kind, bool *is_volume_root,
                              char *resolved, size_t resolved_size);
+#if defined(NK_PLAYER_STATE_TEST_SEAMS)
+/* Test seam, Win32 only: the listing levels that give file IDs fail, as on a drive without them. */
+void nk_platform_test_set_no_file_ids(bool refuse);
+/* Test seam, POSIX only: `path` counts as on another device than its parent, and the mount table
+ * is read from `mount_table` (NULL: the system's). NULL for both turns it off. */
+void nk_platform_test_set_other_device(const char *path, const char *mount_table);
+#endif
 /* The space the regular files under path take (path itself when it is a file):
  * each file once, however many names (hard links) it has there (#4557). Built on
  * nk_platform_list_dir_sized, so the sizes come from the listing. A symlink,
@@ -227,6 +243,8 @@ typedef struct {
     bool want_links;
     /* Every name met: what a copy of the trees writes, links not kept. */
     uint64_t name_bytes;
+    /* Entries the listings could not size (skipped_name of nk_platform_list_dir_sized). */
+    size_t unsized;
     NkTreeName *names;
     size_t count, capacity;
 } NkTreeTally;

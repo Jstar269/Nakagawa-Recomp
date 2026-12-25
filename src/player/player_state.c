@@ -12857,6 +12857,23 @@ bool player_app_save_folder(const GameRecord *game, char *out, size_t out_size) 
     return true;
 }
 
+static void player_saves_measured_file(uint64_t bytes, uint32_t walks, bool every_name, void *ctx) {
+    (void)walks;
+    (void)every_name;
+    *(uint64_t *)ctx += bytes;
+}
+
+bool player_app_measure_saves(const char *folder, uint64_t *bytes) {
+    NkTreeTally tally;
+    if (!bytes) return false;
+    *bytes = 0u;
+    memset(&tally, 0, sizeof(tally));
+    bool whole = nk_platform_tree_tally(&tally, folder, NULL, 0u) && tally.unsized == 0u;
+    nk_platform_tree_tally_files(&tally, player_saves_measured_file, bytes);
+    nk_platform_tree_tally_free(&tally);
+    return whole;
+}
+
 bool player_app_save_backup_folder(const GameRecord *game, char *out, size_t out_size) {
     char data[NK_MAX_PATH];
     char sep = nk_platform_path_separator();
@@ -14111,15 +14128,14 @@ static const NkMemstickOwnedUnit *player_stick_find(const NkMemstickOwnedUnit *u
     return NULL;
 }
 
-static uint64_t player_stick_unit_bytes(const char *stick, const NkMemstickOwnedUnit *unit) {
+/* The unit's size; *unread is set when a part of it could not be read. */
+static uint64_t player_stick_unit_bytes(const char *stick, const NkMemstickOwnedUnit *unit,
+                                        bool *unread) {
     char host[NK_MAX_PATH * 2];
     uint64_t bytes = 0u;
-    if (!player_stick_join(stick, unit->path, host, sizeof(host))) return 0u;
-    if (unit->kind == NK_MEMSTICK_UNIT_FILE) {
-        int64_t size = nk_platform_get_file_size(host);
-        return size > 0 ? (uint64_t)size : 0u;
-    }
-    return nk_platform_tree_size(host, NULL, &bytes) ? bytes : 0u;
+    if (!player_stick_join(stick, unit->path, host, sizeof(host)) ||
+        !player_app_measure_saves(host, &bytes)) *unread = true;
+    return bytes;
 }
 
 typedef struct {
@@ -14836,7 +14852,7 @@ size_t player_app_list_save_units(const PlayerApp *app, int game_index, PlayerSa
     }
     for (size_t i = 0; i < stick.units.unit_count; ++i) {
         const NkMemstickOwnedUnit *unit = &stick.units.units[i];
-        uint64_t bytes = player_stick_unit_bytes(stick.paths.stick, unit);
+        uint64_t bytes = player_stick_unit_bytes(stick.paths.stick, unit, &summary->part_unread);
         bool shared = unit->owner == NK_MEMSTICK_OWNER_SHARED;
         summary->bytes += bytes;
         if (shared) summary->shared_count++;
