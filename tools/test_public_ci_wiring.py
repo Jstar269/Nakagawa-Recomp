@@ -22,7 +22,7 @@ import textwrap
 import tomllib
 import unittest
 from types import ModuleType
-from typing import ClassVar, NamedTuple, TypeGuard, TypeVar, TypedDict
+from typing import Any, ClassVar, NamedTuple, TypeGuard, TypeVar, TypedDict
 from collections.abc import Callable, Mapping, Sequence
 from unittest import mock
 from xml.etree import ElementTree
@@ -3676,7 +3676,10 @@ class PublicExportJobTests(unittest.TestCase):
     )
     MARKDOWN_STEPS = {
         "Set up Node.js": 'node-version: "26.15.1"',
-        "Lint repository Markdown": "run: npx --yes markdownlint-cli2@0.25.0",
+        "Install markdownlint from its lock file":
+            "run: npm ci --prefix .github/markdownlint --ignore-scripts --no-audit --no-fund",
+        "Lint repository Markdown":
+            "run: node .github/markdownlint/node_modules/markdownlint-cli2/markdownlint-cli2-bin.mjs",
     }
     MARKDOWN_CONDITION = "if: ${{ !cancelled() && needs.classify.outputs.run_markdown == 'true' }}"
     # The steps of the former profile_zero_fixture job, in guest_fixtures after its checkout and
@@ -7571,6 +7574,61 @@ class MergeQueueDependencyReviewWiringTests(unittest.TestCase):
         noted = re.search(r"# The pinned (v\S+) reads both refs from the merge_group payload", self.text)
         assert pinned is not None and noted is not None
         self.assertEqual(noted.group(1), pinned.group(1))
+
+
+class MarkdownlintByHashTests(unittest.TestCase):
+    """#5979: what markdownlint is made of comes by hash, and its version stands in one place."""
+
+    FOLDER = ".github/markdownlint"
+
+    def _json(self, name: str) -> dict[str, Any]:
+        loaded: dict[str, Any] = json.loads((ROOT / self.FOLDER / name).read_text(encoding="utf-8"))
+        return loaded
+
+    def test_the_lock_file_holds_a_hash_for_every_package(self) -> None:
+        # npm ci installs a package whose entry has no hash, so npm itself does not check this.
+        package, lock = self._json("package.json"), self._json("package-lock.json")
+        self.assertEqual(lock["lockfileVersion"], 3)
+        entries = dict(lock["packages"])
+        root = entries.pop("")
+        self.assertEqual(list(package["dependencies"]), ["markdownlint-cli2"])
+        self.assertEqual(root["dependencies"], package["dependencies"])
+        self.assertEqual(entries["node_modules/markdownlint-cli2"]["version"],
+                         package["dependencies"]["markdownlint-cli2"])
+        self.assertGreater(len(entries), 1)
+        for name, entry in entries.items():
+            with self.subTest(package=name):
+                self.assertRegex(entry.get("integrity", ""), r"\Asha512-[A-Za-z0-9+/]{86}==\Z")
+                self.assertRegex(entry.get("resolved", ""), r"\Ahttps://registry\.npmjs\.org/[^?#]+\.tgz\Z")
+                self.assertNotIn("link", entry)
+
+    def test_ci_and_the_container_install_from_the_lock_file_only(self) -> None:
+        dockerfile = (ROOT / ".devcontainer" / "Dockerfile").read_text(encoding="utf-8")
+        texts = {path.name: path.read_text(encoding="utf-8")
+                 for path in sorted((ROOT / ".github" / "workflows").glob("*.yml"))}
+        texts["Dockerfile"] = dockerfile
+        fetches = {name: re.findall(r"^[^#\n]*?\b((?:npm|npx|yarn|pnpm|corepack) [\w-].*)$", text, re.MULTILINE)
+                   for name, text in texts.items()}
+        self.assertEqual({name: found for name, found in fetches.items() if found}, {
+            "ci.yml": [f"npm ci --prefix {self.FOLDER} --ignore-scripts --no-audit --no-fund"],
+            "Dockerfile": ["npm ci --prefix /opt/markdownlint --ignore-scripts --no-audit --no-fund"],
+        })
+        self.assertIn(f"COPY {self.FOLDER}/package.json {self.FOLDER}/package-lock.json /opt/markdownlint/\n",
+                      dockerfile)
+
+    def test_a_change_of_either_file_needs_approval_and_runs_the_lint(self) -> None:
+        for name in ("package.json", "package-lock.json"):
+            with self.subTest(file=name):
+                self.assertIn(f"{self.FOLDER}/{name}", ci_trust_verdict.PROTECTED_EXTRA)
+                self.assertEqual(ci_paths.classify([f"{self.FOLDER}/{name}"])["run_markdown"], "true")
+
+    def test_the_version_stands_in_package_json_only(self) -> None:
+        pages = [ROOT / ".devcontainer" / "Dockerfile", ROOT / "Makefile", *ROOT.glob("*.md"),
+                 *(ROOT / ".github").rglob("*.yml"), *(ROOT / ".github").glob("*.md"),
+                 *(ROOT / "docs").glob("*.md"), *(ROOT / "mk").glob("*.mk"), *(ROOT / "tools").glob("*.py")]
+        second = [path.relative_to(ROOT).as_posix() for path in pages
+                  if re.search(r"markdownlint(?:-cli2)?@v?[0-9]", path.read_text(encoding="utf-8"))]
+        self.assertEqual(second, [], f"the version belongs in {self.FOLDER}/package.json alone")
 
 
 class ThirdPartyActionPinTests(unittest.TestCase):

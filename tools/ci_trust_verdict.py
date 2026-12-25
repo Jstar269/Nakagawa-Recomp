@@ -329,6 +329,9 @@ PROTECTED_EXTRA = frozenset({
     # Decides which provenance producer this verifier judges (producers_for).
     "tools/provenance_mode.py",
     "tools/requirements-lock.txt",
+    # What the hosted Markdown lint installs and runs.
+    ".github/markdownlint/package.json",
+    ".github/markdownlint/package-lock.json",
 }) | frozenset({
     # The publication gate's own code. Only the publication audit refuses a file that is outside the
     # publication profile and is not implementation (game data, a key, a private path). It runs twice: in

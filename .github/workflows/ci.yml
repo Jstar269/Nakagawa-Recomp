@@ -393,9 +393,14 @@ jobs:
         with:
           node-version: "26.15.1"
 
+      # The version stands in package.json only; the lock file beside it holds the hash of every package.
+      - name: Install markdownlint from its lock file
+        if: ${{ !cancelled() && needs.classify.outputs.run_markdown == 'true' }}
+        run: npm ci --prefix .github/markdownlint --ignore-scripts --no-audit --no-fund
+
       - name: Lint repository Markdown
         if: ${{ !cancelled() && needs.classify.outputs.run_markdown == 'true' }}
-        run: npx --yes markdownlint-cli2@0.25.0
+        run: node .github/markdownlint/node_modules/markdownlint-cli2/markdownlint-cli2-bin.mjs
 
   # Public-export candidate audit (#293/#294), in its own job so it overlaps the all-files
   # hygiene checks instead of running after them (#735 item 5). It is a separate required

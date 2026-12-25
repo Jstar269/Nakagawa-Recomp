@@ -246,3 +246,6 @@ keystore.properties
 /android/gradlew.bat
 /android/gradle/wrapper/gradle-wrapper.jar
 /android/.kotlin/
+
+# What npm ci installs (.github/markdownlint/).
+node_modules/
