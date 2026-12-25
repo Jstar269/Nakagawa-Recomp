@@ -3476,9 +3476,10 @@ static int gui_pause_compose_base(int cw, int ch, SDL_PixelFormat format, int w,
 }
 
 /* Whether the cutout lies elsewhere than where the base keeps clear of it. A phone turned from one
- * landscape to the other keeps its size, so no size event says so (#5939). */
+ * landscape to the other keeps its size, so no size event says so (#5939). The plain notice takes
+ * the base's surface for its own, so what is asked is the place last composed for, not the surface. */
 static int gui_pause_cutout_moved(void) {
-    if (!s_pause_base) return 0;
+    if (!s_pause_base_w) return 0;
     const Sdl3VkInsets now = sdl3vk_present_inset(s_pause_base_w, s_pause_base_h);
     return now.left != s_pause_base_inset.left || now.top != s_pause_base_inset.top ||
            now.right != s_pause_base_inset.right || now.bottom != s_pause_base_inset.bottom;
@@ -4194,8 +4195,10 @@ SrPauseFrame gui_pause_frame(void) {
     if (wait_ms) sdl3vk_wait_events(wait_ms);
     if (!sdl3vk_poll()) return gui_pause_quit();
     if (s_pause_resume) return SR_PAUSE_FRAME_RESUME;
-    /* The poll above read the cutout again. */
-    if (!s_pause_base_dirty && gui_pause_cutout_moved()) {
+    /* The poll above read the cutout again. Asked unless the whole picture is to be drawn anyway:
+     * the one image leaves the base dirty for good, and a picture that can't be drawn yet keeps
+     * its wait. */
+    if (!(s_pause_dirty && s_pause_base_dirty) && gui_pause_cutout_moved()) {
         s_pause_dirty = 1;
         s_pause_base_dirty = 1;
         s_pause_next_ns = 0;
@@ -7537,6 +7540,7 @@ static int pause_test_compose(int w, int h, int rgba) {
         s_pause_base_dirty = 1;
     }
     if (s_pause_base_dirty) {
+        assert(gui_pause_compose_base(w, h, SDL_PIXELFORMAT_RGBA32, w, h));
         assert(SDL_FillSurfaceRect(s_pause_base, NULL, SDL_MapSurfaceRGBA(s_pause_base, 0, 0, 200, 255)));
         s_pause_base_dirty = 0;
         s_pause_base_upload = 1;
@@ -7550,8 +7554,9 @@ static int pause_test_compose_plain(int w, int h, int rgba) {
     s_pf.plains++;
     gui_pause_free_canvas();
     if (!s_pf.plain_draws) return 0;
-    s_pause_surface = SDL_CreateSurface(w, h, SDL_PIXELFORMAT_RGBA32);
-    assert(s_pause_surface);
+    assert(gui_pause_compose_base(w, h, SDL_PIXELFORMAT_RGBA32, w, h));
+    s_pause_surface = s_pause_base;   /* as the real one: no base is left */
+    s_pause_base = NULL;
     return SDL_FillSurfaceRect(s_pause_surface, NULL,
                                SDL_MapSurfaceRGBA(s_pause_surface, 9, 9, 9, 255));
 }
@@ -7587,6 +7592,45 @@ static void pause_test_press(SDL_EventType type, SDL_Keycode key, int button) {
         ev.gbutton.down = true;
     }
     s_pf.sink(&ev, s_pf.sink_user);
+}
+
+/* A phone turned to its other side while paused (#5939): each of the three pictures is drawn once
+ * more, beside the strip where it is now, and not again until the next turn.
+ * Failing before: only the layers followed; the one image and the plain notice stayed as they were. */
+static void selftest_pause_pictures_follow_the_cutout(void) {
+    static const Sdl3VkInsets side[] = { { 0, 0, 2, 0 }, { 2, 0, 0, 0 }, { 0, 0, 2, 0 } };
+    enum { LAYERS, ONE_IMAGE, PLAIN, PICTURES };
+    const int sdl3 = s_sdl3;
+    s_sdl3 = 1;
+    for (int picture = 0; picture < PICTURES; picture++) {
+        s_stub_inset = side[1];
+        pause_test_open();
+        if (picture == ONE_IMAGE) s_pf.layers_result = -1;
+        if (picture == PLAIN) s_pf.menu_draws = 0;
+        assert(pause_test_run(20) == 0u && s_pause_one_image == (picture != LAYERS) &&
+               s_pause_plain == (picture == PLAIN));
+        for (size_t i = 0; i < sizeof(side) / sizeof(side[0]); i++) {
+            const unsigned drawn = s_pf.menus + s_pf.plains, shown = s_pf.layers + s_pf.ones;
+            s_stub_inset = side[i];
+            assert(pause_test_run(20) == 0u);
+            assert(s_pf.menus + s_pf.plains == drawn + 1u);
+            assert(s_pf.layers + s_pf.ones == shown + 20u);
+            assert(s_pause_base_inset.left == side[i].left && s_pause_base_inset.right == side[i].right);
+        }
+        /* Turned while the window can show nothing: one look, then the usual wait between two. */
+        s_pf.extent = 0;
+        s_stub_inset = side[1];
+        assert(gui_pause_frame() == SR_PAUSE_FRAME_CONTINUE);
+        const uint64_t later = SDL_GetTicksNS() + 3600000000000u;
+        s_pause_next_ns = later;
+        assert(gui_pause_frame() == SR_PAUSE_FRAME_CONTINUE && s_pause_next_ns == later);
+        gui_pause_leave();
+    }
+    s_stub_inset = (Sdl3VkInsets){ 0, 0, 0, 0 };
+    s_pause_host = NULL;
+    s_pause_host_tried = 0;
+    s_sdl3 = sdl3;
+    printf("gui_present_selftest: a turned phone while paused PASS\n");
 }
 
 /* The pause always shows something or lets the game go on.
@@ -8246,6 +8290,7 @@ int main(int argc, char **argv) {
     selftest_menu_over_a_running_game();
     selftest_runtime_toast();
     selftest_pause_menu_fallbacks();
+    selftest_pause_pictures_follow_the_cutout();
 #endif
     return 0;
 }

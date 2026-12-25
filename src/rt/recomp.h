@@ -2778,6 +2778,10 @@ typedef struct SrPauseHost {
     int (*game_goes_on)(void);
     int (*menu_open)(SrPauseSource source);
     void (*menu_frame)(void);
+    /* 1 while an online session is open (sr_hle_net_online_session): a pause the player going to
+     * another window asked for just before it (SR_PAUSE_SRC_FOCUS_LOST, #5865) is then dropped,
+     * without a menu. NULL: never. */
+    int (*online_session)(void);
 } SrPauseHost;
 extern const SrPauseHost *sr_sched_pause_host;
 /* The window's pause presenter (src/rt/gui.c, C9b). gui_pause_presenter is 1 when the

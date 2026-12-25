@@ -6860,24 +6860,39 @@ static SrPauseFrame sched_pause_script_frame(uint64_t deadline_ns) {
     return host_now_ns() >= deadline_ns ? SR_PAUSE_FRAME_RESUME : SR_PAUSE_FRAME_CONTINUE;
 }
 
+/* The request opens no pause after all: the running thread gets its slice back. */
+static void sched_pause_drop_request(void) {
+    s_pause_requested = 0;
+    s_pause_requested_duration_ms = 0;
+    s_pause_script_timed = 0;
+    atomic_store_explicit(&sr_timeslice, TIMESLICE, memory_order_relaxed);
+}
+
+/* Going to another window never stops an online session (#5865). The window asks when it makes the
+ * request; one may have opened since. */
+static int sched_pause_not_in_session(SrPauseSource source) {
+    return source == SR_PAUSE_SRC_FOCUS_LOST && sr_sched_pause_host &&
+           sr_sched_pause_host->online_session && sr_sched_pause_host->online_session();
+}
+
 static int sched_pause_run(void) {
+    if (s_pause_requested && sched_pause_not_in_session(s_pause_source)) {
+        sched_pause_drop_request();
+        fprintf(stderr, "SR_PAUSE: dropped reason=online_session source=%s vcount=%u\n",
+                sched_pause_source_name(s_pause_source), (unsigned)sr_display_vcount());
+        fflush(stderr);
+    }
     /* A pause asked for before the game went into its room: the menu opens over the game. */
     if (s_pause_requested && sched_pause_check(s_pause_source) == SR_PAUSE_ACCEPTED &&
         sched_pause_game_goes_on(s_pause_source)) {
-        s_pause_requested = 0;
-        s_pause_requested_duration_ms = 0;
-        s_pause_script_timed = 0;
-        atomic_store_explicit(&sr_timeslice, TIMESLICE, memory_order_relaxed);
+        sched_pause_drop_request();
         (void)sched_pause_open_menu_over_game(s_pause_source);
     }
     const SrPauseVerdict verdict = s_pause_requested ? sched_pause_check(s_pause_source)
                                                     : SR_PAUSE_ACCEPTED;
     if (verdict != SR_PAUSE_ACCEPTED) {
         sched_pause_log_refusal(s_pause_source, verdict);
-        s_pause_requested = 0;
-        s_pause_requested_duration_ms = 0;
-        s_pause_script_timed = 0;
-        atomic_store_explicit(&sr_timeslice, TIMESLICE, memory_order_relaxed);
+        sched_pause_drop_request();
         s_pause_exit_reason = verdict == SR_PAUSE_REFUSED_STOPPING
             ? SR_PAUSE_EXIT_STOP : SR_PAUSE_EXIT_NONE;
         if (s_pause_exit_reason == SR_PAUSE_EXIT_STOP) return s_pause_exit_reason;

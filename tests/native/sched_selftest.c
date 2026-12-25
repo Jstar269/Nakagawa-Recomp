@@ -7376,6 +7376,62 @@ static void test_pause_s11b_menu_over_a_running_game(void) {
     sr_sched_pause_host = NULL;
 }
 
+/* S11c (#5865): Pause in background asks while no online session is open, and one opens before the
+ * pause does. The request is dropped: no pause, and no menu over the game either, in a room or not.
+ * The player's request and a lost controller stay as S11b has them, and a pause for another reason
+ * still opens afterwards.
+ *
+ * MUTANT: drop sched_pause_not_in_session from sched_pause_run -- the game stops in the session.
+ * MUTANT: ask it for every source -- the player's request is lost. */
+static int g_session_test_open;
+static int session_test_open(void) { return g_session_test_open; }
+
+static void test_pause_s11c_another_window_in_an_online_session(void) {
+    static const SrPauseSource sources[] = { SR_PAUSE_SRC_FOCUS_LOST, SR_PAUSE_SRC_USER, SR_PAUSE_SRC_PAD_LOST };
+    SrPauseHost host = s_pause_test_host;
+    host.game_goes_on = room_test_goes_on;
+    host.menu_open = room_test_menu_open;
+    host.menu_frame = room_test_menu_frame;
+    host.backgrounded = room_test_away;
+    host.drain = room_test_drain;
+    host.online_session = session_test_open;
+    g_room_test_menu_fails = 0;
+    for (size_t i = 0; i < 3u; i++) {
+        for (int where = 0; where < 4; where++) {   /* no session, a session, a room in it, and away in that */
+            pause_test_reset(1, 2000u);
+            s_vbl_next_us = UINT64_MAX;
+            sr_sched_pause_host = &host;
+            g_test_gui_on = 1;
+            g_session_test_open = g_room_test_in_room = g_room_test_away = 0;
+            g_room_test_opens = 0;
+            expect(sched_pause_request(sources[i]) == SR_PAUSE_ACCEPTED && sched_pause_pending(),
+                   "S11c asked for before the session");
+            g_session_test_open = where > 0;
+            g_room_test_in_room = where > 1;
+            g_room_test_away = where > 2;
+            const int focus = sources[i] == SR_PAUSE_SRC_FOCUS_LOST;
+            const int stops = where == 3 || (focus ? where == 0 : where < 2);
+            const int menu = !focus && where > 1;
+            expect(sched_pause_run() == (stops ? SR_PAUSE_EXIT_RESUME : SR_PAUSE_EXIT_NONE) &&
+                       s_pause_count == (unsigned)stops && g_pause_test_audio_enters == (unsigned)stops,
+                   focus ? "S11c another window never stops an online session"
+                         : "S11c the player's request and a lost controller pause outside a room alone");
+            expect(g_pause_test_enters == (unsigned)(stops && where < 3) && g_room_test_opens == (unsigned)menu,
+                   focus ? "S11c and opens no menu over it" : "S11c in a room they open the menu over the game");
+            expect(!sched_pause_pending() &&
+                       atomic_load_explicit(&sr_timeslice, memory_order_relaxed) == TIMESLICE,
+                   "S11c nothing is pending and the thread has its slice back");
+        }
+    }
+    /* A dropped request leaves the next one alone. */
+    g_session_test_open = g_room_test_in_room = 0;
+    expect(sched_pause_request(SR_PAUSE_SRC_FOCUS_LOST) == SR_PAUSE_ACCEPTED &&
+               sched_pause_run() == SR_PAUSE_EXIT_RESUME && s_pause_count == 2u,
+           "S11c after the session another window pauses again");
+    g_test_gui_on = 0;
+    sr_sched_pause_host = NULL;
+}
+
 static void pause_collect_turbo_sequence(int include_pause, uint64_t times[50], uint64_t vblanks[50]) {
     pause_test_reset(0, 2000u);
     s_clock_epoch_ns = 1000000u;
@@ -9294,6 +9350,7 @@ int main(int argc, char **argv) {
     test_pause_s10_stop_hook_wins();
     test_pause_s11_refusal_verdicts();
     test_pause_s11b_menu_over_a_running_game();
+    test_pause_s11c_another_window_in_an_online_session();
     test_pause_s12_turbo_sequence_is_unchanged();
     test_pause_s13_repeated_pauses_accumulate();
     test_pause_s14_idle_vblank_request_enters_before_guest_resumes();

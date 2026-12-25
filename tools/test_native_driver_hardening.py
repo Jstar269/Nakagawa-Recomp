@@ -280,6 +280,7 @@ int gui_running_menu_is_open(void) {{ return g_running_menu; }}
 /* No ad hoc session (hle_network.c), so no room, but for the "pause_host" mode. */
 static int g_in_room = 0;
 int sr_net_in_room(void) {{ return g_in_room; }}
+int sr_hle_net_online_session(void) {{ return 0; }}
 /* No window to quit and no GE capture to finish (gui.c, ge.c): nothing stops a scheduler run. */
 int gui_stop_requested(void) {{ return 0; }}
 int gui_quit_requested(void) {{ return 0; }}
@@ -844,8 +845,9 @@ int main(int argc, char **argv) {{
         if (result != 0) return result;
         const SrPauseHost *host = sr_sched_pause_host;
         if (!host || host->menu_open != gui_running_menu_open ||
-            host->menu_frame != gui_running_menu_frame || !host->game_goes_on) {{
-            fprintf(stderr, "the pause host lacks the menu over a running game\\n");
+            host->menu_frame != gui_running_menu_frame || !host->game_goes_on ||
+            host->online_session != sr_hle_net_online_session) {{
+            fprintf(stderr, "the pause host lacks the menu over a running game or the online session\\n");
             return 138;
         }}
         for (int i = 0; i < 4; i++) {{
