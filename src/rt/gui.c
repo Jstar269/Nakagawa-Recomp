@@ -473,6 +473,18 @@ static void gui_pause_render_scale(int scale) {
         : strcmp(err, GEGPU_RESCALE_AUTHENTIC) == 0 ? NK_UI_STR(OVERLAY_SETTINGS_RENDER_SCALE_ORIGINAL)
                                                     : NK_UI_STR(OVERLAY_SETTINGS_RENDER_SCALE_FAILED);
 }
+
+/* Whether the launcher that started this run keeps the row's choice: the desktop one does, from the
+ * event file it names, unless it started the run in Performance mode (#5339). The Android app does not
+ * read the event yet. */
+static bool gui_pause_render_scale_saved(void) {
+#ifdef __ANDROID__
+    return false;
+#else
+    const char *events = getenv("SR_BOOT_EVENT_FILE"), *not_kept = getenv("SR_RENDER_SCALE_NOT_KEPT");
+    return events && events[0] && !(not_kept && not_kept[0] && strcmp(not_kept, "0") != 0);
+#endif
+}
 #endif
 
 /* Output slots sit on a host-time grid one period apart, its phase set by the first present.
@@ -3703,17 +3715,6 @@ static void gui_pause_texdump(int on) {
     }
     snprintf(s_pause_texdump_note, sizeof s_pause_texdump_note, "Not started: %s.", err);
     fprintf(stderr, "TEX_DUMP: refused (%s)\n", err);
-}
-
-/* Whether the launcher that started this run keeps the row's choice: the desktop one does, from the
- * event file it names. The Android app does not read the event yet. */
-static bool gui_pause_render_scale_saved(void) {
-#ifdef __ANDROID__
-    return false;
-#else
-    const char *events = getenv("SR_BOOT_EVENT_FILE");
-    return events && events[0];
-#endif
 }
 
 /* SR_TEX_DUMP=1 starts the dump with the run, as the row does once the game is paused, so the
@@ -7088,7 +7089,17 @@ static void selftest_render_scale_row_wiring(const char *self) {
     assert(!fgets(line, sizeof(line), f));
     fclose(f);
 
+    /* The row says "Saved for this game" only when the launcher keeps it: not in Performance mode. */
+    static const struct { const char *not_kept; bool saved; } keeps[] = {
+        {NULL, true}, {"0", true}, {"", true}, {"1", false}
+    };
+    for (size_t i = 0; i < sizeof keeps / sizeof keeps[0]; i++) {
+        selftest_dialog_env("SR_RENDER_SCALE_NOT_KEPT", keeps[i].not_kept);
+        assert(gui_pause_render_scale_saved() == keeps[i].saved);
+    }
+    selftest_dialog_env("SR_RENDER_SCALE_NOT_KEPT", NULL);
     selftest_dialog_env("SR_BOOT_EVENT_FILE", NULL);
+    assert(!gui_pause_render_scale_saved());
     (void)remove(path);
 }
 

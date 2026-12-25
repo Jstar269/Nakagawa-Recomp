@@ -492,7 +492,7 @@ typedef struct {
     int stick_counts;          /* the square stick dead zone the title's catalog entry declares
                                   (NkTitleEntry.analog_dead_zone_counts), 0 when none */
     int render_scale;          /* the render scale the session runs at, when on: the title's own,
-                                  else player_settings_enhanced_render_scale */
+                                  else player_settings_enhanced_render_scale; 1 in Performance mode */
     bool ssaa_lowered;         /* Supersampling 4x was chosen, without 4x anyway, at a render scale
                                   of 3x or 4x: part[PLAYER_PART_SSAA] is 2 (player_ssaa_factor) */
 } PlayerPlayResolved;
@@ -2848,8 +2848,9 @@ void player_play_resolve(const PlayerSettings *settings, const char *disc_id,
 /* The render scale an Enhanced or Ace session runs at: 1x in Performance mode, else the graphics
  * preset's where one is chosen, else the Resolution row's (player_session_apply_graphics_preset). */
 int player_settings_enhanced_render_scale(const PlayerSettings *settings);
-/* The render scale a title's Enhanced and Ace sessions draw at: its own (PlayerTitlePlay), else the
- * library's. `own`, when not NULL, is whether it has one. */
+/* The render scale chosen for a title's Enhanced and Ace sessions: its own (PlayerTitlePlay), else the
+ * library's. They draw at it unless Performance mode holds them at 1x (player_play_resolve). `own`, when
+ * not NULL, is whether it has one. */
 int player_settings_title_render_scale(const PlayerSettings *settings, const char *disc_id, bool *own);
 /* The Render scale row of a title's Enhanced page: `step` above 0 goes on from Library through 1x to
  * 4x and round, below 0 the other way. Does nothing on the library's page. */

@@ -333,6 +333,7 @@ static int write_launch_environment_probe(void) {
     const char *experimental_60hz = getenv("SR_EXPERIMENTAL_60HZ");
     const char *developer_mode = getenv("SR_DEVELOPER_MODE");
     const char *reduce_motion = getenv("SR_REDUCE_MOTION");
+    const char *scale_not_kept = getenv("SR_RENDER_SCALE_NOT_KEPT");
     const char *ace = getenv("SR_ACE");
     const char *ace_load_auto = getenv("SR_ACE_LOAD_AUTO");
     const char *ace_report = getenv("SR_ACE_REPORT");
@@ -380,6 +381,7 @@ static int write_launch_environment_probe(void) {
                      "SR_EXPERIMENTAL_60HZ=%s\n"
                      "SR_DEVELOPER_MODE=%s\n"
                      "SR_REDUCE_MOTION=%s\n"
+                     "SR_RENDER_SCALE_NOT_KEPT=%s\n"
                      "SR_ACE=%s\n"
                      "SR_ACE_LOAD_AUTO=%s\n"
                      "SR_ACE_REPORT=%s\n"
@@ -423,6 +425,7 @@ static int write_launch_environment_probe(void) {
                      experimental_60hz ? experimental_60hz : "<unset>",
                      developer_mode ? developer_mode : "<unset>",
                      reduce_motion ? reduce_motion : "<unset>",
+                     scale_not_kept ? scale_not_kept : "<unset>",
                      ace ? ace : "<unset>",
                      ace_load_auto ? ace_load_auto : "<unset>",
                      ace_report ? ace_report : "<unset>",
@@ -922,6 +925,7 @@ static void test_no_iso_child_environment(const char *test_executable,
     assert(strstr(observed, "SR_EXPERIMENTAL_60HZ=0\n") != NULL);
     assert(strstr(observed, "SR_DEVELOPER_MODE=0\n") != NULL);
     assert(strstr(observed, "SR_REDUCE_MOTION=system\n") != NULL);
+    assert(strstr(observed, "SR_RENDER_SCALE_NOT_KEPT=0\n") != NULL); /* always told (#5339) */
     assert(strcmp(session.config.nickname, NK_NICKNAME_DEFAULT) == 0);
     assert(strstr(observed, "SR_NICKNAME=Player\n") != NULL);
     assert(strstr(observed, "poisoned-parent-nickname") == NULL);
@@ -991,6 +995,7 @@ static void test_no_iso_child_environment(const char *test_executable,
              "fixture-60hz");
     session.config.developer_mode = true;
     session.config.reduce_motion = NK_REDUCE_MOTION_OFF;
+    session.config.render_scale_not_kept = true;
     /* The nickname the player chose reaches the child as SR_NICKNAME (#2197). */
     snprintf(session.config.nickname, sizeof(session.config.nickname), "%s",
              "Kaz \xE3\x83\x8A");
@@ -1037,6 +1042,7 @@ static void test_no_iso_child_environment(const char *test_executable,
     assert(strstr(observed, "SR_EXPERIMENTAL_60HZ=1\n") != NULL);
     assert(strstr(observed, "SR_DEVELOPER_MODE=1\n") != NULL);
     assert(strstr(observed, "SR_REDUCE_MOTION=off\n") != NULL);
+    assert(strstr(observed, "SR_RENDER_SCALE_NOT_KEPT=1\n") != NULL);
     assert(strstr(observed, "SR_NICKNAME=Kaz \xE3\x83\x8A\n") != NULL);
     assert(strstr(observed, "SR_ADHOC_ENABLED=1\n") != NULL);
     assert(strstr(observed, "SR_ADHOC_SERVER=socom.cc\n") != NULL);
@@ -1270,6 +1276,7 @@ static void test_no_iso_child_environment(const char *test_executable,
     session.config.online_play_server[0] = '\0';
     session.config.developer_mode = false;
     session.config.reduce_motion = NK_REDUCE_MOTION_SYSTEM;
+    session.config.render_scale_not_kept = false;
     /* The acceptance checkpoint is evidence: an Enhanced or Ace line refuses to launch it. */
     session.config.headless_accept_presented_frames = 3u;
     assert(nk_launch_start(&session) != NK_OK);

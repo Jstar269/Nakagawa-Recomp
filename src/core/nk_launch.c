@@ -2765,7 +2765,7 @@ static NkResult launch_start_child(NkLaunchSession *session) {
     }
     snprintf(env_tables, sizeof(env_tables), "PSP_VFPU_TABLES=assets%cvfpu", sep);
 
-    const char *envp[64];
+    const char *envp[72];
     int env_count = 0;
     /* An empty value masks an inherited ISO for staged sessions with no ISO. */
     snprintf(env_iso, sizeof(env_iso), "PSP_ISO=%s", session->iso_path);
@@ -2931,6 +2931,8 @@ static NkResult launch_start_child(NkLaunchSession *session) {
         envp[env_count++] = env_adhoc_off_file;
         envp[env_count++] = env_local_play_host;
     }
+    envp[env_count++] = session->config.render_scale_not_kept ? "SR_RENDER_SCALE_NOT_KEPT=1"
+                                                              : "SR_RENDER_SCALE_NOT_KEPT=0";
     /* The overlay resolves Automatic against the system as it draws, just like the launcher. */
     envp[env_count++] = session->config.reduce_motion == NK_REDUCE_MOTION_ON ? "SR_REDUCE_MOTION=on"
         : session->config.reduce_motion == NK_REDUCE_MOTION_OFF ? "SR_REDUCE_MOTION=off"

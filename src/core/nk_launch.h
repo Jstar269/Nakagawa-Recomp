@@ -76,6 +76,8 @@ enum {
 /* Typed runtime provider configuration */
 typedef struct {
     int resolution_scale;
+    bool render_scale_not_kept; /* exports SR_RENDER_SCALE_NOT_KEPT=1: a scale picked in the pause menu
+                                   is for this run only, and its row doesn't say it is saved (#5339) */
     int present_scaling;  /* NK_PRESENT_SCALING_*; prepare_session defaults to SHARP */
     int present_upscale;  /* NK_PRESENT_UPSCALE_*; prepare_session defaults to OFF */
     int fps_cap; /* -1 = PSP scanout pacing, 0 = uncapped host presentation */

@@ -1104,12 +1104,14 @@ graphics work, graphics memory, processor work and launcher work. The Enhanced o
 is an overlay: it stores only `performance_mode` in the settings file and never writes a choice it holds, so turning it
 off brings every choice back. While it is on:
 
-- every session, Authentic included, draws at 1x, and each listed Enhanced option is off, a game's own choice and the
-  preset's included;
+- every session, Authentic included, starts at 1x, and each listed Enhanced option is off, a game's own choice and the
+  preset's included. A render scale picked in the pause menu holds until the game closes and is not kept, and the row
+  there does not say it is;
 - the launcher runs as with MOTION on, without background pictures, launcher music, menu sounds or game page music, and
   downloads no covers (covers already on the device stay);
 - the held rows still show and change the player's choice. On the Settings page they read, for example, `ON (HELD)`, and
-  the page's line says why; on the other pages the option's sentence says so.
+  the page's line says why; on the other pages the option's sentence says so. A game's own Render scale reads
+  `3x (held)`, and the panel says that games stay at 1x.
 
 CRISP SYSTEM TEXT, the SPEED READOUT, the GAME BADGE and LOADING SPEED stay as set, because they cost a running game
 next to nothing. Ace's own options and its 60 FPS game logic stay too, and the page says that they can slow a game down.

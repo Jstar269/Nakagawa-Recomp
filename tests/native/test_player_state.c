@@ -24691,6 +24691,15 @@ static void test_play_mode_depth_settings(void) {
            "Enhanced and Ace launches carry depth=32 only when it is on\n");
 }
 
+/* The running game's pause menu picked `scale`: its line, and the launcher's next look at the file. */
+static void player_keep_scale_line(PlayerApp *app, int scale) {
+    char line[NK_RENDER_SCALE_EVENT_LINE_MAX];
+    FILE *f = nk_fopen_utf8(app->boot_event_file_path, "ab");
+    assert(nk_render_scale_event_format(scale, line, sizeof(line)) > 0u);
+    assert(f && fprintf(f, "%s\n", line) > 0 && fclose(f) == 0);
+    (void)player_app_child_window_ready(app);
+}
+
 /* A title's own render scale (#3391): none in a fresh file, so its Enhanced and Ace sessions draw at
  * the library's (the graphics preset's, or the Resolution row's); its own wins over both, survives a
  * save and a load, and lowers plain 4x supersampling by the scale it names; a value that is no render
@@ -24807,6 +24816,46 @@ static void test_play_mode_render_scale(void) {
         assert((t ? t->render_scale : 0) == k_picks[i].own);
     }
     assert(player_settings_title_render_scale(&app->settings, "TEST98101", NULL) == 3);
+
+    /* Performance mode (#5339) holds every scale at 1x and stores or deletes none: a game with its own
+       (TEST98101, 3x), one that follows the Resolution row (TEST98103, 2x), and one that follows a preset.
+       Its pause menu's choices are for that run only, whatever the mode is by then.
+       Failing before: the first ran at 3x, and picking 1x in the pause menu deleted its 3x. */
+    static const struct { const char *disc; int own, chosen; } k_held[] = {
+        {"TEST98101", 3, 3}, {"TEST98103", 0, 2}
+    };
+    for (size_t i = 0; i < sizeof(k_held) / sizeof(k_held[0]); i++) {
+        for (int preset = 0; preset < 2; preset++) {
+            app->settings.graphics_preset = preset ? PLAYER_PRESET_ULTRA : PLAYER_PRESET_CUSTOM;
+            const int chosen = k_held[i].own ? k_held[i].own : preset ? 4 : k_held[i].chosen;
+            const PlayerSettings before = app->settings;
+            player_play_resolve(&app->settings, k_held[i].disc, &r);
+            assert(r.on && r.render_scale == chosen);
+            player_app_toggle_performance_mode(app);
+            player_play_resolve(&app->settings, k_held[i].disc, &r);
+            assert(r.on && r.render_scale == 1 && !r.ssaa_lowered);
+            assert(player_settings_title_render_scale(&app->settings, k_held[i].disc, &own) == chosen &&
+                   own == (k_held[i].own != 0));
+            snprintf(app->launch_session.disc_id, sizeof(app->launch_session.disc_id), "%s", k_held[i].disc);
+            app->launch_session.config.render_scale_not_kept = true;
+            for (int scale = NK_RENDER_SCALE_MAX; scale >= 1; scale--) player_keep_scale_line(app, scale);
+            player_app_toggle_performance_mode(app);
+            player_keep_scale_line(app, 2);
+            assert(memcmp(&before, &app->settings, sizeof(before)) == 0);
+            player_play_resolve(&app->settings, k_held[i].disc, &r);
+            assert(r.render_scale == chosen);
+        }
+    }
+    /* The other way round: a game that started without the mode keeps its choices, as its pause menu says,
+       and they are told from the library's 2x, not from the 1x the mode holds now. */
+    app->settings.graphics_preset = PLAYER_PRESET_CUSTOM;
+    app->launch_session.config.render_scale_not_kept = false;
+    player_app_toggle_performance_mode(app);
+    player_keep_scale_line(app, 1);
+    assert(player_settings_title_render_scale(&app->settings, "TEST98103", &own) == 1 && own);
+    player_keep_scale_line(app, 2);
+    assert(player_settings_title_render_scale(&app->settings, "TEST98103", &own) == 2 && !own);
+    player_app_toggle_performance_mode(app);
     assert(nk_remove_utf8(app->boot_event_file_path) == 0);
     remove(path);
     free(back);
@@ -25610,6 +25659,7 @@ static void test_performance_mode(void) {
             assert(player_settings_enhanced_render_scale(&app->settings) == 1);
             assert(config.present_upscale == NK_PRESENT_UPSCALE_OFF && !config.texpack_dir[0]);
             assert(config.reduce_motion == NK_REDUCE_MOTION_ON);
+            assert(config.render_scale_not_kept && !plain_config.render_scale_not_kept);
             assert(!player_app_ui_sounds_on(app) && !player_app_launcher_music_on(app) &&
                    !player_app_launcher_game_music_on(app) && !player_app_cover_downloads_on(app) &&
                    player_app_reduce_motion(app));
