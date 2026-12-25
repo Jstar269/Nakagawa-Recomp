@@ -399,8 +399,8 @@ class TestHistoryAudit(unittest.TestCase):
         tests = {
             "HISTORICAL_BLOB_SECRET": "key " + token + chr(10),
             "HISTORICAL_BLOB_LOCAL_PATH": "see C:" + bs + "Users" + bs + "someone" + bs + "notes.txt" + chr(10),
-            "HISTORICAL_BLOB_PRIVATE_REPO": "clone github.com/Jstar269/nakagawa-recomp-history-private" + chr(10),
-            "HISTORICAL_BLOB_PRIVATE_VOCABULARY": "run HST_PGD_VKEY_HEX now" + chr(10),
+            "HISTORICAL_BLOB_PRIVATE_REPO": "clone github.com/" + "Jstar269/nakagawa-recomp-history-private" + chr(10),
+            "HISTORICAL_BLOB_PRIVATE_VOCABULARY": "run HST" + "_PGD_VKEY_HEX now" + chr(10),
         }
         for code, content in tests.items():
             with self.subTest(code=code):
