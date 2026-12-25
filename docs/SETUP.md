@@ -2095,6 +2095,57 @@ engine, the public reference for the format (lineage in
 [`src/core/PROVENANCE.md`](../src/core/PROVENANCE.md)). It is PPSSPP-derived, not measured on a
 PSP, and the log says so once per run, at the first VBLANK that applies a cheat.
 
+### Mods: your own files in place of the disc's
+
+A mod or a fan translation can replace a game's data files without a change to the disc image
+([#6047](https://github.com/Jstar269/nakagawa-recomp/issues/6047)). This is Experimental, and the launcher has no list of
+mods yet: two environment variables, set before the launcher or the game starts, turn mods on. With `SR_MODS` unset
+or empty, nothing here runs and the disc is read as before.
+
+- `SR_MODS_DIR` is the folder that holds the game's mods.
+- `SR_MODS` names the mods that are on, by folder name, with `/` between them and the uppermost first:
+  `Better text/New music`.
+
+**What a mod looks like.** A mod is a folder that holds files under the same paths as on the disc:
+
+```text
+<SR_MODS_DIR>/Better text/PSP_GAME/USRDIR/text/menu.bin
+<SR_MODS_DIR>/Better text/README.txt                      (not looked at)
+```
+
+Upper and lower case do not count. What lies beside `PSP_GAME` in the mod's folder is left alone, and so are files whose
+name starts with a dot, `Thumbs.db` and `desktop.ini`. A file may be shorter or longer than the disc's. When two mods hold
+the same file, the upper one's is used, and the log says so.
+
+**Never share a game's own files.** A mod you pass on must hold only what its author made. The game's files belong to its
+publisher, a changed copy of one included, and this project neither hosts nor links them.
+
+**A mod is used whole or left out whole**, with the reason in the log on a line that starts `DISC_MODS:` and, in the
+game's window, in a message. The game starts either way. A mod is left out when one of its files
+
+- is not on this disc, or can't be read;
+- is a link, or has a name that no disc file can have;
+- replaces a program (`PSP_GAME/SYSDIR`, a PRX or another ELF file) or `PARAM.SFO`: Nakagawa has translated the game's
+  programs already, so a changed one would not run;
+- is protected (PGD) while the disc's is not, or the other way round;
+- is also rewritten by an enhancement package that is on, such as the game's 60 FPS one;
+- is 2 GiB or larger, or replaces a file the disc keeps in several pieces, under two names, or, for an `.xb` archive, that
+  the runtime reads from the game's unpacked data (`SR_DATAROOT`).
+
+**What the game sees** is a rebuilt disc. A file that fits in the sectors of the disc's file keeps its place, with
+zeros after its last byte. A longer one gets new sectors after the end of the disc. The folders on the disc name the new
+sizes and places, so a path, a folder's list, a sector name (`sce_lbn`) and the raw UMD device all give the same bytes.
+One case can't work: a game that keeps sector numbers of its own, in its program or in a file, does not find a file that
+moved. It goes on reading the disc's file there, and the log says so once for that file. Keep such a file no longer than
+the disc's sectors for it.
+
+**Leave the folder alone while the game runs.** A file that is changed or removed then fails its reads, and a message
+names the mod. The game never gets the disc's bytes in its place, because it may have read a part of the file already.
+
+**Some starts run without mods**, and the log and a message say why: Online play and Local play, because there everyone
+plays the original game; recordings, replays and save states, because they have to work without a folder beside them; and
+acceptance runs.
+
 ### Public synthetic verification routes
 
 These routes verify the toolchain and the pipeline without any proprietary game

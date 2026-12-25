@@ -272,6 +272,8 @@ Created in this repository. The code moved out of a sal063-lineage file, so the 
 - `rt/mp3_bridge.c` and `rt/mp3_bridge.h`: GPL-3.0-or-later, project-authored frame
   wrapper over minimp3 (CC0, LOCAL DELTA, `src/rt/minimp3/PROVENANCE.md`). They contain
   no PPSSPP code.
+- `rt/iso_mods.c` (#6047): GPL-3.0-or-later, project-authored from ECMA-119 and this
+  project's own reader. It contains no PPSSPP code.
 - `rt/cheats.c` and `rt/cheats.h` (#2639): GPL-3.0-or-later, project-authored. They bind
   the cheat reader and applier to a run (the switch, the file, guest memory, the translated
   code, the pad and the marker) and contain no PPSSPP code. The reader and applier they

@@ -50,6 +50,18 @@ int iso_read(uint32_t lba, uint32_t offset, void *dst, uint32_t bytes) {
     return -1;
 }
 
+void iso_mods_state(IsoModsState *out) { *out = (IsoModsState){0}; }
+
+int iso_mods_lost(char *mod, size_t size) {
+    (void)mod; (void)size;
+    return 0;
+}
+
+int iso_mods_keep_disc_file(const char *usrdir_path) {
+    (void)usrdir_path;
+    return 1;
+}
+
 uint32_t iso_physical_lba(uint32_t lba_or_token) {
     (void)lba_or_token;
     return 0;

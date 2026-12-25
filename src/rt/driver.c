@@ -994,6 +994,7 @@ have_image:;
         driver_run_teardown();
         return driver_run_end(2, "no presenter could open the game window");
     }
+    sr_mods_start();
     /* An acceptance launch ends the scheduler once its requested frames were presented; a
      * quit or a finished GE capture ends it the same way, at a scheduler boundary. */
     if (use_sched) {

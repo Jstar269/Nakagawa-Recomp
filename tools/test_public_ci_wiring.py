@@ -1064,7 +1064,7 @@ class PublicCiWiringTests(unittest.TestCase):
         }
         self.assertEqual(public_backends, {
             "src/rt/pgf_public.c", "src/rt/pgd.c",
-            "src/rt/iso_public.c", "src/rt/iso_dir_walk.c", "src/rt/audio_sdl3.c",
+            "src/rt/iso_public.c", "src/rt/iso_dir_walk.c", "src/rt/iso_mods.c", "src/rt/audio_sdl3.c",
         })
         private_backends = set(RETIRED_PRIVATE_BACKENDS)
         for path in sorted(private_backends):

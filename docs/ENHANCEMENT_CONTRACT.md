@@ -1060,7 +1060,7 @@ fixed when it is built, and no launcher starts it. Before the runtime reads any 
 `SR_ACE=off` and the other play-mode variables above, the GPU GE (`SR_GPU_GE=1`, which every launch exports), native
 resolution and frame rate with vblank pacing on (`SR_NOVBPACE` removed, as a normal launch removes it), both
 upscalers off, the retired part switches empty, and online play, cheats and developer mode off. It also clears
-`SR_GPU_SCALE`, which the runtime reads before `SR_RESOLUTION_SCALE`. A variable the environment set to another value
+`SR_GPU_SCALE`, which the runtime reads before `SR_RESOLUTION_SCALE`, and `SR_MODS`, the player's own mods (#6047). A variable the environment set to another value
 is replaced, and one `LITE_PROFILE: <name> ignored` line names it, never its value; one `LITE_PROFILE: on` line
 follows. A Lite run is therefore Authentic whatever it inherits. The rest of what the launcher exports is left as
 inherited: host preferences, the console's nickname and time zone, the online-play and cheat details the fixed

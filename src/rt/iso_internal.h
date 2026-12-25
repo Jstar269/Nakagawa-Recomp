@@ -61,6 +61,7 @@ typedef struct {
     NkIsoExtent child, joliet_child;
     NkIsoExtent *sections;
     size_t count, capacity;
+    uint64_t record, joliet_record; /* where the entry stands in the image; 0 = none of that kind */
     bool rr_name, supplementary;
 } IsoMember;
 
@@ -89,6 +90,26 @@ bool iso_system_use(const uint8_t *r, bool root_dot, bool dot, NkIsoRockRidge *r
 bool iso_add_section(IsoMember *m, NkIsoExtent part, bool more);
 void iso_primary_name(const char *original, char *out);
 
+/* Under ISO_LOCK, by a path from the disc's root: a copy of the file's entry, whose sections stay
+ * the reader's, and a folder's entries until the next call. iso_forget_folders drops what the
+ * reader keeps of the folders it has read. */
+bool iso_find_file(const char *path, IsoMember *out);
+const IsoDirectory *iso_find_folder(const char *path);
+void iso_forget_folders(void);
+
+/* iso_mods.c, under ISO_LOCK. The reader asks iso_mods_active first, so a run without mods reads as
+ * it did before there were any. */
+extern int iso_mods_active;
+void iso_mods_load(void);
+void iso_mods_clear(void);
+/* iso_read's answer for physical sectors. */
+int iso_mods_read(uint32_t lba, uint32_t offset, uint8_t *dst, uint32_t bytes);
+/* Puts the new places and sizes into directory bytes read from position `at` of the image. */
+void iso_mods_patch(uint64_t at, uint8_t *dst, uint32_t bytes);
+/* Where the disc ends, in bytes: after the new sectors. */
+uint64_t iso_mods_end(uint64_t file_size);
+int nk_iso_reader_read(NkIsoReader *reader, uint32_t lba, uint64_t offset, void *dst, uint32_t bytes);
+
 uint16_t iso_volume_sequence(const uint8_t *p);
 bool iso_refuse(const char *reason);
 bool iso_span(const NkIsoReader *reader, NkIsoExtent extent);
@@ -99,9 +120,7 @@ NkResult iso_read_directory(NkIsoReader *reader, uint32_t dir_lba, uint32_t dir_
 #ifndef ISO_PUBLIC_IMPL
 #define nk_iso_volume_sequence iso_volume_sequence
 #define nk_iso_refuse iso_refuse
-#define nk_iso_span iso_span
 #define nk_iso_joliet_name iso_joliet_name
-#define nk_iso_read_directory iso_read_directory
 #endif
 
 bool iso_load_tree(IsoDirectory *dir, NkIsoExtent extent, bool joliet, const char *path);

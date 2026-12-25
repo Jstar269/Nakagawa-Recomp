@@ -38,13 +38,18 @@ void iso_unlock(void) { pthread_mutex_unlock(&s_iso_lock); }
 
 uint16_t iso_volume_sequence(const uint8_t *p) { return nk_iso_volume_sequence(p); }
 bool iso_refuse(const char *reason) { return nk_iso_refuse(reason); }
-bool iso_span(const NkIsoReader *reader, NkIsoExtent extent) { return nk_iso_span(reader, extent); }
+bool iso_span(const NkIsoReader *reader, NkIsoExtent extent) {
+    const uint64_t start = (uint64_t)extent.lba * SECTOR_SIZE, end = iso_mods_end(reader->file_size);
+    return nk_iso_span(reader, extent) || (iso_mods_active && start <= end && extent.size <= end - start);
+}
 bool iso_joliet_name(const uint8_t *p, size_t bytes, char *out, size_t cap) {
     return nk_iso_joliet_name(p, bytes, out, cap);
 }
 NkResult iso_read_directory(NkIsoReader *reader, uint32_t dir_lba, uint32_t dir_size,
                             uint8_t **out_buf) {
-    return nk_iso_read_directory(reader, dir_lba, dir_size, out_buf);
+    const NkResult result = nk_iso_read_directory(reader, dir_lba, dir_size, out_buf);
+    if (result == NK_OK && iso_mods_active) iso_mods_patch((uint64_t)dir_lba * SECTOR_SIZE, *out_buf, dir_size);
+    return result;
 }
 
 /* The longest PSP_ISO path the reader takes, terminator included. The launcher's own paths
@@ -83,9 +88,14 @@ IsoMember *iso_append(IsoDirectory *dir) {
 static IsoMap *s_maps;
 static size_t s_map_count;
 
-static void iso_clear_image(void) {
+void iso_forget_folders(void) {
     iso_dir_free(&s_dir);
     s_dir_valid = false;
+}
+
+static void iso_clear_image(void) {
+    iso_mods_clear();
+    iso_forget_folders();
     s_joliet = (NkIsoExtent){0};
     s_susp_skip = -1;
     for (size_t i = 0; i < s_map_count; i++) free(s_maps[i].sections);
@@ -109,7 +119,7 @@ static bool iso_token(const IsoMember *member, uint32_t *out) {
         }
     }
     if (s_map_count >= SIZE_MAX / sizeof(IsoMap) || s_map_count >= UINT32_MAX ||
-        UINT32_MAX - s_map_count <= s_reader->file_size / SECTOR_SIZE)
+        UINT32_MAX - s_map_count <= iso_mods_end(s_reader->file_size) / SECTOR_SIZE)
         return nk_iso_refuse("ISO_TOKEN_RANGE");
     IsoMap *maps = realloc(s_maps, (s_map_count + 1) * sizeof(IsoMap));
     if (!maps) return nk_iso_refuse("ISO_NO_MEMORY");
@@ -130,6 +140,12 @@ const IsoMap *iso_map(uint32_t token) {
     return index < s_map_count ? &s_maps[index] : NULL;
 }
 
+/* A read of the disc's sectors: the image's own, or with mods the rebuilt disc's. */
+static int iso_read_sectors(uint32_t lba, uint32_t offset, uint8_t *dst, uint32_t bytes) {
+    return iso_mods_active ? iso_mods_read(lba, offset, dst, bytes)
+                           : nk_iso_reader_read(s_reader, lba, offset, dst, bytes);
+}
+
 static int iso_read_map(const IsoMap *map, uint32_t offset, uint8_t *dst, uint32_t bytes) {
     if (offset >= map->size) return 0;
     if (bytes > map->size - offset) bytes = map->size - offset;
@@ -142,7 +158,7 @@ static int iso_read_map(const IsoMap *map, uint32_t offset, uint8_t *dst, uint32
         }
         uint32_t n = part.size - offset;
         if (n > bytes - done) n = bytes - done;
-        int got = nk_iso_reader_read(s_reader, part.lba, offset, dst + done, n);
+        int got = iso_read_sectors(part.lba, offset, dst + done, n);
         if (got < 0) return -1;
         done += (uint32_t)got;
         if ((uint32_t)got < n) break;
@@ -274,6 +290,7 @@ static int iso_init_locked(void) {
     }
     strncpy(s_current_iso_path, iso_env, sizeof(s_current_iso_path) - 1);
     s_current_iso_path[sizeof(s_current_iso_path) - 1] = '\0';
+    iso_mods_load();
     return 0;
 }
 
@@ -432,6 +449,9 @@ static bool iso_merge_joliet(IsoDirectory *dir, IsoDirectory *extra) {
             if (iso_primary_matches(p, j->info.name) || iso_alternate_matches(p, j->info.name)) {
                 if (p->info.is_dir && j->info.is_dir && !p->joliet_child.size)
                     p->joliet_child = j->joliet_child;
+                if (k < primary && !p->info.is_dir && !j->info.is_dir && p->info.lba == j->info.lba &&
+                    p->info.size == j->info.size)
+                    p->joliet_record = j->record;
                 taken = true;
                 break;
             }
@@ -447,6 +467,7 @@ static bool iso_merge_joliet(IsoDirectory *dir, IsoDirectory *extra) {
              * names unless the primary lost length or substituted characters. */
             bool shortened = strlen(name) < strlen(j->info.name) || strpbrk(name, "_~");
             memcpy(match->alternate, j->info.name, sizeof(match->alternate));
+            match->joliet_record = j->record;
             if (!match->rr_name && shortened) memcpy(name, j->info.name, sizeof(match->info.name));
         } else {
             IsoMember *entry = iso_append(dir);
@@ -540,6 +561,19 @@ static bool iso_resolve(const char *path, IsoMember **file) {
     return !file && iso_directory(path, primary, joliet);
 }
 
+bool iso_find_file(const char *path, IsoMember *out) {
+    char copy[sizeof(s_dir_path)];
+    IsoMember *found;
+    if (!iso_normalize_path(path, copy, sizeof(copy)) || !iso_resolve(copy, &found)) return false;
+    *out = *found;
+    return true;
+}
+
+const IsoDirectory *iso_find_folder(const char *path) {
+    char copy[sizeof(s_dir_path)];
+    return iso_normalize_path(path, copy, sizeof(copy)) && iso_resolve(copy, NULL) ? &s_dir : NULL;
+}
+
 int iso_lookup(const char *guest_path, uint32_t *out_lba, uint32_t *out_size) {
     if (!guest_path || !out_lba || !out_size) return -1;
 
@@ -566,7 +600,7 @@ int iso_lookup(const char *guest_path, uint32_t *out_lba, uint32_t *out_size) {
     /* An extent names sectors of the open image, so with no image it is not-found too. */
     uint32_t lba, size;
     if (iso_parse_sector_extent(norm_path, &lba, &size)) {
-        if (!nk_iso_span(s_reader, (NkIsoExtent){lba, size})) {
+        if (!iso_span(s_reader, (NkIsoExtent){lba, size})) {
             nk_iso_refuse("ISO_EXTENT_RANGE");
             ISO_UNLOCK();
             return -1;
@@ -607,7 +641,7 @@ int iso_read(uint32_t lba, uint32_t offset, void *dst, uint32_t bytes) {
         rc = -1;
     } else {
         rc = map ? iso_read_map(map, offset, dst, bytes)
-                 : nk_iso_reader_read(s_reader, lba, offset, dst, bytes);
+                 : iso_read_sectors(lba, offset, dst, bytes);
         if (rc < 0) nk_iso_refuse("ISO_EXTENT_READ");
     }
     ISO_UNLOCK();
@@ -623,7 +657,7 @@ int iso_sector_count(uint32_t *out_sectors) {
         ISO_UNLOCK();
         return -1;
     }
-    uint64_t sectors = nk_iso_reader_file_size(s_reader) / 2048u;
+    uint64_t sectors = iso_mods_end(nk_iso_reader_file_size(s_reader)) / 2048u;
     ISO_UNLOCK();
     if (sectors == 0u || sectors > UINT32_MAX) return -1;
     *out_sectors = (uint32_t)sectors;

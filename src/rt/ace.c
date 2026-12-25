@@ -727,6 +727,7 @@ static const struct { const char *name, *value; } k_ace_lite_fixed[] = {
     {"SR_SMART_2D", ""},
     {"SR_ADHOC_ENABLED", "0"},         /* offline: no online play */
     {"SR_CHEATS", "0"},
+    {"SR_MODS", ""},                   /* no mod folder on this device yet (iso_mods.c) */
     {"SR_DEVELOPER_MODE", "0"},
 };
 

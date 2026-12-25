@@ -2656,6 +2656,10 @@ int      gui_dialog_host(void);
  * a run that cannot show it (hidden, headless, the GDI or offscreen presenter, no UI) says so in
  * one TOAST: line per message. Four messages wait at most; a fifth passes over the oldest. */
 void     gui_toast(const char *head, const char *text);
+/* Reads the mods SR_MODS names and says why one is not used (hle_io.c, iso_mods.c). Called once,
+ * after gui_init and before the game's first instruction. */
+#define SR_MODS_OFF_HEAD "Mods are off"
+void     sr_mods_start(void);
 /* 1 while this game's ad hoc session is connected to Online play or Local play: `what`, something
  * that would change the game, must not be switched on then (#5841). The refusal is logged by that
  * name and the player is told. 0, with nothing said, otherwise (hle_network.c). */

@@ -55,6 +55,7 @@ FIXED = {
     "SR_SMART_2D": "",
     "SR_ADHOC_ENABLED": "0",
     "SR_CHEATS": "0",
+    "SR_MODS": "",
     "SR_DEVELOPER_MODE": "0",
 }
 
@@ -99,7 +100,8 @@ LEFT_ALONE = {
 
 # Fixed although the launcher never writes it: the runtime reads SR_GPU_SCALE before
 # SR_RESOLUTION_SCALE, so an inherited one would undo native resolution.
-FIXED_BEYOND_LAUNCHER = ("SR_GPU_SCALE",)
+# SR_MODS (#6047) is read by hand-started runs only: the launcher has no list of mods yet.
+FIXED_BEYOND_LAUNCHER = ("SR_GPU_SCALE", "SR_MODS")
 
 # A "NAME=..." literal or format names an export; a bare "NAME" written into envp removes it.
 EXPORT_RE = re.compile(r'"(SR_[A-Z0-9_]+)=')

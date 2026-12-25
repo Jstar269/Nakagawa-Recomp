@@ -1229,6 +1229,7 @@ static void disc_image_clearerr(FILE *f) {
 #define clearerr               disc_image_clearerr
 #include "iso_public.c"
 #include "iso_dir_walk.c"
+#include "iso_mods.c"
 #undef clearerr
 #undef ferror
 #undef fread
@@ -1240,6 +1241,8 @@ static void disc_image_clearerr(FILE *f) {
 #undef iso_lookup
 #undef iso_init
 #undef s_reader
+
+int iso_init(void) { return s_disc_image_enabled ? disc_image_init() : -1; }
 
 int iso_sector_extent_path(const char *guest_path, char *out, size_t out_size) {
     if (s_disc_image_enabled) return disc_image_sector_extent_path(guest_path, out, out_size);
@@ -6963,6 +6966,196 @@ static void test_io_split_file_of_a_disc_image(void) {
     hle_test_env_restore("PSP_ISO", previous);
 }
 
+/* #6047: a mod folder's files through the guest's own calls. The disc holds PSP_GAME/USRDIR/SHORT.BIN
+ * (sector 30, 100 bytes) and LONG.BIN (sector 31, 2048 bytes); the mod makes LONG.BIN 5000 bytes
+ * long, which moves it to sector 40, and leaves SHORT.BIN alone. The game stats, lists, opens, seeks and
+ * reads it, by sector name, through the block device and with a queued read, and finds one file.
+ * MUTANT: iso_physical_lba or sceIoGetstat gives the old sector -- the sector name reads the disc's bytes.
+ * MUTANT: iso_sector_count leaves the new sectors out -- the block device ends before the file.
+ * MUTANT: io_iso_read says nothing of a lost file -- the player never learns why the game stops. */
+#define DISC_MODS_ROOT HLE_BUILD_ROOT "/hle_disc_mods"
+enum { DISC_MODS_NEW_BYTES = 5000, DISC_MODS_NEW_LBA = 40 };
+
+static uint8_t disc_mods_byte(uint32_t i) { return (uint8_t)(i * 7u + (i >> 8) * 3u + 1u); }
+
+static int disc_mods_write(const char *path, const uint8_t *data, size_t size) {
+    FILE *f = fopen(path, "wb");
+    const size_t written = f && size ? fwrite(data, 1u, size, f) : 0u;
+    return f && fclose(f) == 0 && written == size;
+}
+
+static int disc_mods_image(const char *path) {
+    enum { DIRECTORY = 2 };
+    static uint8_t image[DISC_IMAGE_SECTORS * 2048];
+    static const struct { const char *name; uint32_t at, child; } folders[] = {
+        { "PSP_GAME", 20u, 21u }, { "USRDIR", 21u, 22u },
+    };
+    memset(image, 0, sizeof(image));
+    uint8_t *volume = image + 16u * 2048u;
+    volume[0] = 1u;
+    memcpy(volume + 1, "CD001\1", 6);
+    (void)disc_image_record(volume + 156, "", 1u, 20u, 2048u, DIRECTORY, NULL, 0u);
+    memcpy(image + 17u * 2048u, "\xff" "CD001\1", 7);
+    uint8_t *p = NULL;
+    for (uint32_t at = 20u; at < 23u; at++) {
+        p = image + at * 2048u;
+        p = disc_image_record(p, "", 1u, at, 2048u, DIRECTORY, NULL, 0u);
+        p = disc_image_record(p, "\1", 1u, at > 20u ? at - 1u : at, 2048u, DIRECTORY, NULL, 0u);
+        if (at < 22u)
+            (void)disc_image_record(p, folders[at - 20u].name, strlen(folders[at - 20u].name),
+                                    folders[at - 20u].child, 2048u, DIRECTORY, NULL, 0u);
+    }
+    p = disc_image_record(p, "LONG.BIN;1", 10u, 31u, 2048u, 0u, NULL, 0u);
+    (void)disc_image_record(p, "SHORT.BIN;1", 11u, 30u, 100u, 0u, NULL, 0u);
+    memset(image + 30u * 2048u, 'S', 100u);
+    memset(image + 31u * 2048u, 'L', 2048u);
+    return disc_mods_write(path, image, sizeof(image));
+}
+
+static int disc_mods_guest_holds(uint32_t addr, uint32_t from, uint32_t bytes) {
+    for (uint32_t i = 0; i < bytes; i++)
+        if (MEM_R8(addr + i) != disc_mods_byte(from + i)) return 0;
+    return 1;
+}
+
+/* A start of the game with these mods: the messages it shows, the newest text in s_test_toast_text. */
+static unsigned disc_mods_start(const char *image, const char *mods) {
+    hle_test_setenv("PSP_ISO", NULL);
+    (void)disc_image_init();
+    hle_test_setenv("PSP_ISO", image);
+    hle_test_setenv("SR_MODS", mods);
+    const unsigned before = s_test_toasts;
+    s_test_toast_head[0] = s_test_toast_text[0] = '\0';
+    sr_mods_start();
+    return s_test_toasts - before;
+}
+
+static void test_io_disc_mods(void) {
+    enum { DST = 0x09018000u };
+    static const char image[] = HLE_BUILD_ROOT "/hle_disc_mods.iso";
+    static const char usrdir[] = DISC_MODS_ROOT "/better text/PSP_GAME/USRDIR";
+    static const char mod_file[] = DISC_MODS_ROOT "/better text/PSP_GAME/USRDIR/LONG.BIN";
+    static const char guest[] = "disc0:/PSP_GAME/USRDIR/LONG.BIN";
+    static uint8_t data[DISC_MODS_NEW_BYTES];
+    char *previous = hle_test_env_save("PSP_ISO");
+    CpuState cpu;
+    sr_hle_init();
+    sr_hle_test_register_iofilemgr();
+    nk_platform_remove_tree(DISC_MODS_ROOT, NULL);
+    for (uint32_t i = 0; i < sizeof(data); i++) data[i] = disc_mods_byte(i);
+    const int ready = nk_platform_mkdir_p(usrdir) && nk_platform_mkdir_p(DISC_MODS_ROOT "/empty") &&
+                      disc_mods_image(image) && disc_mods_write(mod_file, data, sizeof(data));
+    expect(ready, "disc mods: the disc and the mod are written");
+    hle_test_setenv("SR_MODS_DIR", DISC_MODS_ROOT);
+    s_disc_image_enabled = ready;
+
+    /* What the player is told at the start. */
+    expect(disc_mods_start(image, NULL) == 0u && iso_reader == NULL,
+           "disc mods: without SR_MODS a start says nothing and does not open the image early");
+    hle_test_setenv("SR_ADHOC_ENABLED", "1");
+    expect(disc_mods_start(image, "better text") == 1u && strcmp(s_test_toast_head, "Mods are off") == 0 &&
+               strstr(s_test_toast_text, "Online play or Local play") != NULL,
+           "disc mods: with Online play on the start says that the game runs without mods, and why");
+    hle_test_setenv("SR_ADHOC_ENABLED", NULL);
+    expect(ms_cell_path_call(MS_CELL_GETSTAT, guest, 0u) == 0u && MEM_R32(MS_CELL_STAT + 8u) == 2048u,
+           "disc mods: with Online play on the game finds the disc's file");
+    hle_test_setenv("SR_RECORD", "x.pad");
+    expect(disc_mods_start(image, "better text") == 1u && strstr(s_test_toast_text, "records or replays") != NULL,
+           "disc mods: so does a recording");
+    hle_test_setenv("SR_RECORD", NULL);
+    expect(disc_mods_start(image, "empty/better text") == 1u && strcmp(s_test_toast_head, "Mod left out") == 0 &&
+               strcmp(s_test_toast_text, "empty: it holds no file under PSP_GAME.") == 0,
+           "disc mods: a mod that is left out is named with its reason");
+    expect(disc_mods_start(image, "empty/better text/gone") == 1u &&
+               strcmp(s_test_toast_text, "2 mods can't be used. The log says why.") == 0,
+           "disc mods: two of them are one message");
+    expect(disc_mods_start(image, "better text") == 0u, "disc mods: a mod that is used needs no message");
+
+    /* One file, whichever way the game asks. */
+    expect(ms_cell_path_call(MS_CELL_GETSTAT, guest, 0u) == 0u && MEM_R32(MS_CELL_STAT + 8u) == DISC_MODS_NEW_BYTES &&
+               MEM_R32(MS_CELL_STAT + 64u) == DISC_MODS_NEW_LBA,
+           "disc mods: sceIoGetstat gives the new size and the new first sector");
+    fd_guest_copy(MS_CELL_PATH, "disc0:/PSP_GAME/USRDIR", sizeof("disc0:/PSP_GAME/USRDIR"));
+    memset(&cpu, 0, sizeof(cpu));
+    cpu.r[4] = MS_CELL_PATH;
+    const uint32_t dir = sr_hle_test_io_dopen(&cpu);
+    int listed = 0;
+    MEM_W32(0x09180000u + 0x158u, 0u);
+    for (int guard = 0; guard < 8; guard++) {
+        memset(&cpu, 0, sizeof(cpu));
+        cpu.r[4] = dir;
+        cpu.r[5] = 0x09180000u;
+        if (sr_hle_test_io_dread(&cpu) != 1u) break;
+        if (MEM_R8(0x09180000u + 0x58u) == 'L') listed = MEM_R32(0x09180000u + 8u) == DISC_MODS_NEW_BYTES;
+    }
+    expect(listed, "disc mods: sceIoDread lists the new size");
+    memset(&cpu, 0, sizeof(cpu));
+    cpu.r[4] = dir;
+    (void)sr_hle_test_io_dclose(&cpu);
+
+    static const char *const names[] = { guest, "disc0:/sce_lbn0x28_size0x1388" };
+    for (size_t i = 0; ready && i < 2u; i++) {
+        const uint32_t fd = ms_cell_path_call(MS_CELL_OPEN, names[i], 1u);
+        uint32_t high = 0u;
+        const int opened = fd >= 3u && fd < 64u;
+        expect(opened, "disc mods: the file opens by its path and by its sector name");
+        if (!opened) continue;
+        expect(ms_cell_seek64(fd, 0, 2u, &high) == DISC_MODS_NEW_BYTES && high == 0u,
+               "disc mods: a seek to the end finds the new size");
+        expect(ms_cell_ioctl(fd, 0x01020006u, 0u, 0u, MS_CELL_IOCTL_OUT, 4u) == 0u &&
+                   MEM_R32(MS_CELL_IOCTL_OUT) == DISC_MODS_NEW_LBA,
+               "disc mods: the start-sector ioctl gives the new sector");
+        (void)ms_cell_seek64(fd, 1000, 0u, &high);
+        expect(ms_cell_fd_call(MS_CELL_READ, fd, DST, 6000u) == DISC_MODS_NEW_BYTES - 1000u &&
+                   disc_mods_guest_holds(DST, 1000u, DISC_MODS_NEW_BYTES - 1000u),
+               "disc mods: a read gives the mod's bytes and stops at the new end");
+        (void)ms_cell_seek64(fd, 2000, 0u, &high);
+        memset(SR_HOST_LINEAR(DST), 0, 512u);
+        expect(ms_cell_fd_call(MS_CELL_READ_ASYNC, fd, DST, 500u) == 0u &&
+                   ms_cell_wait_async(fd, MS_CELL_BACK) == 0u && MEM_R32(MS_CELL_BACK) == 500u &&
+                   disc_mods_guest_holds(DST, 2000u, 500u),
+               "disc mods: a queued read gives the same bytes");
+        expect(ms_cell_fd_call(MS_CELL_CLOSE, fd, 0u, 0u) == 0u, "disc mods: the file closes");
+    }
+    const uint32_t raw = ms_cell_path_call(MS_CELL_OPEN, "umd0:", 1u);
+    expect(raw >= 3u && raw < 64u && ms_cell_fd_call(MS_CELL_LSEEK32, raw, DISC_MODS_NEW_LBA + 1u, 0u) ==
+               DISC_MODS_NEW_LBA + 1u && ms_cell_fd_call(MS_CELL_READ, raw, DST, 5u) == 2u &&
+               disc_mods_guest_holds(DST, 2048u, DISC_MODS_NEW_BYTES - 2048u) &&
+               MEM_R8(DST + DISC_MODS_NEW_BYTES - 2048u) == 0u,
+           "disc mods: the block device reads the new sectors and ends after them");
+    (void)ms_cell_fd_call(MS_CELL_LSEEK32, raw, 31u, 0u);
+    expect(ms_cell_fd_call(MS_CELL_READ, raw, DST, 1u) == 1u && MEM_R8(DST) == 'L' && MEM_R8(DST + 2047u) == 'L',
+           "disc mods: the old sector still holds the disc's bytes");
+
+    /* The mod goes while the file is open: an I/O error, never the disc's bytes. */
+    const uint32_t fd = ms_cell_path_call(MS_CELL_OPEN, guest, 1u);
+    uint32_t high = 0u;
+    data[0] ^= 1u;
+    expect(disc_mods_write(mod_file, data, 700u), "disc mods: the mod's file changes while the game runs");
+    const unsigned before = s_test_toasts;
+    memset(SR_HOST_LINEAR(DST), '?', 64u);
+    expect(ms_cell_fd_call(MS_CELL_READ, fd, DST, 64u) == 0x80010005u && MEM_R8(DST) == '?' &&
+               ms_cell_seek64(fd, 0, 1u, &high) == 0u,
+           "disc mods: a read of a changed file is an I/O error, and the position stays");
+    (void)ms_cell_fd_call(MS_CELL_LSEEK32, raw, DISC_MODS_NEW_LBA, 0u);
+    expect(ms_cell_fd_call(MS_CELL_READ, raw, DST, 1u) == 0x80010005u, "disc mods: the block device says the same");
+    expect(s_test_toasts == before + 1u && strcmp(s_test_toast_head, "Mod file missing") == 0 &&
+               strcmp(s_test_toast_text, "better text was changed or removed while the game runs. Start the game "
+                                         "again.") == 0,
+           "disc mods: the player is told once, with the mod's name");
+    (void)ms_cell_fd_call(MS_CELL_CLOSE, fd, 0u, 0u);
+    (void)ms_cell_fd_call(MS_CELL_CLOSE, raw, 0u, 0u);
+
+    hle_test_setenv("SR_MODS", NULL);
+    hle_test_setenv("SR_MODS_DIR", NULL);
+    hle_test_setenv("PSP_ISO", NULL);
+    (void)disc_image_init();
+    s_disc_image_enabled = 0;
+    expect(remove(image) == 0, "disc mods: the reader has closed the image");
+    nk_platform_remove_tree(DISC_MODS_ROOT, NULL);
+    hle_test_env_restore("PSP_ISO", previous);
+}
+
 /* sceIoAssign / sceIoUnassign through the production syscall path. WipEout Pure's Memory
  * Stick insert handler assigns "fatms0:" to "msstor0p1:" through "fatms0:" read/write, and
  * its eject handler unassigns it; before these handlers both NIDs were unregistered and the
@@ -8293,6 +8486,7 @@ static void test_fd_namespace(void) {
     test_io_memory_stick_cells_through_syscall();
     test_io_ioctl_disc0_seek_range_and_position();
     test_io_split_file_of_a_disc_image();
+    test_io_disc_mods();
     test_io_ioctl_pgd();
     test_io_pgd_resetup_and_block_failure();
     test_npdrm_edata_setup();
@@ -85562,6 +85756,7 @@ static void test_cheats_refused_for_the_whole_run(void) {
  * reads why once per try; a stock run joins as before, and nothing can switch cheats on or fast
  * forward the game while it is in the room.
  * MUTANT: adhoc_stock_only_refusal returns NULL -- the refused runs connect or open the listeners.
+ * MUTANT: adhoc_stock_only_refusal does not ask for mods -- the run whose mods are on connects.
  * MUTANT: adhoc_stock_only_try always shows the message -- the polls of one try each show it.
  * MUTANT: sr_cheats_set_hardcore asks nothing -- the cheats apply in the session.
  * MUTANT: adhocctl_start sets no lobby group -- fast forward works in the room.
@@ -85720,6 +85915,25 @@ static void test_online_play_is_stock_only(void) {
     cheats_tick(1);
     sr_cheats_set_hardcore(1);
     stock_only_expect_refused("cheats applied, then stopped", watch, spec);
+    /* A run with Online play on takes no mod (iso_mods.c). One whose mods are on all the same, because
+     * the variable was set later, stays offline too. */
+    static const char mods_image[] = HLE_BUILD_ROOT "/stock_only_mods.iso";
+    const uint8_t mod_byte = 1u;
+    char *image_before = hle_test_env_save("PSP_ISO");
+    s_disc_image_enabled = nk_platform_mkdir_p(DISC_MODS_ROOT "/a/PSP_GAME/USRDIR") && disc_mods_image(mods_image) &&
+                           disc_mods_write(DISC_MODS_ROOT "/a/PSP_GAME/USRDIR/SHORT.BIN", &mod_byte, 1u);
+    hle_test_setenv("SR_MODS_DIR", DISC_MODS_ROOT);
+    cheats_start(NULL, path);
+    expect(s_disc_image_enabled && disc_mods_start(mods_image, "a") == 0u, "stock only: a mod is on");
+    stock_only_expect_refused("mods on", watch, spec);
+    hle_test_setenv("SR_MODS", NULL);
+    hle_test_setenv("SR_MODS_DIR", NULL);
+    hle_test_setenv("PSP_ISO", NULL);
+    (void)disc_image_init();
+    s_disc_image_enabled = 0;
+    hle_test_env_restore("PSP_ISO", image_before);
+    nk_platform_remove_tree(DISC_MODS_ROOT, NULL);
+    (void)remove(mods_image);
     adh_p2_close_listener(watch);
     adh_p2_close_listener(spare);
 

@@ -281,6 +281,7 @@ void ge_capture_exit_set_deferred(int deferred) {{ (void)deferred; }}
 void sr_texdump_exit_finish(void) {{}}
 /* No cheat file is loaded (sr_cheats_init is gui.c's), so the run's end has no hold counts. */
 void sr_cheats_run_end(void) {{}}
+void sr_mods_start(void) {{}}
 int (*sr_sched_stop_requested)(void) = NULL;
 const SrPauseHost *sr_sched_pause_host = NULL;
 void sr_audio_pause_enter(void) {{}}
@@ -1031,7 +1032,8 @@ int main(int argc, char **argv) {{
                 encoding="ascii",
             )
             build_harness(lite_title, ["-DSR_LITE_COMPACT_MEMORY", "-include", str(layout)],
-                          str(RT_DIR / "iso_public.c"), str(RT_DIR / "iso_dir_walk.c"))
+                          str(RT_DIR / "iso_public.c"), str(RT_DIR / "iso_dir_walk.c"),
+                          str(RT_DIR / "iso_mods.c"))
             self.check_lite_disc_load(lite, lite_title, tmpdir, sample_img)
 
             # 1. Valid seed trace

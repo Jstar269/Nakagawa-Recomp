@@ -3202,6 +3202,10 @@ int sr_enhancement_file_register(const char *disc_path, const uint8_t stock_sha2
     entry->data = data;
     entry->size = size;
     entry->served = 0;
+    if (!iso_mods_keep_disc_file(entry->key)) {   /* its stock bytes are the disc's */
+        s_enhancement_file_count--;
+        return 0;
+    }
     if (!s_enhancement_report_registered) {
         s_enhancement_report_registered = 1;
         sr_at_process_end(hle_enhancement_report);

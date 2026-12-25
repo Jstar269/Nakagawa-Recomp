@@ -875,6 +875,7 @@ def verify(build_dir: Path, mode: str = "aot") -> int:
         "sr_coro.o",
         "iso_public.o",
         "iso_dir_walk.o",
+        "iso_mods.o",
         "pgd.o",
         "mpeg.o",
         "pgf_public.o",

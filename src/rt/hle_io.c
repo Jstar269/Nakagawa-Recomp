@@ -823,6 +823,42 @@ void hle_io_release_thread(uint32_t thread_uid) {
     }
 }
 
+/* Mods of the disc's files (iso_mods.c, #6047), before the game's first instruction: the image
+ * opens here when mods are asked for, so their files are checked before anything is read, and
+ * the player learns why one is not used. Without SR_MODS nothing happens, and the image opens at the
+ * game's first use of it as before. */
+void sr_mods_start(void) {
+    const char *asked = getenv("SR_MODS");
+    if (!asked || !asked[0] || iso_init() != 0) return;
+    IsoModsState mods;
+    iso_mods_state(&mods);
+    char text[192];
+    if (mods.off == ISO_MODS_OFF_ONLINE) {
+        gui_toast(SR_MODS_OFF_HEAD, "With Online play or Local play on, everyone plays the original game.");
+    } else if (mods.off) {
+        gui_toast(SR_MODS_OFF_HEAD, "This start records or replays the game, so it runs without mods.");
+    } else if (mods.failed) {
+        gui_toast(SR_MODS_OFF_HEAD, "The disc's folders can't all be read, so the game runs without mods.");
+    } else if (mods.left_out > 1u) {
+        snprintf(text, sizeof(text), "%u mods can't be used. The log says why.", mods.left_out);
+        gui_toast("Mods left out", text);
+    } else if (mods.left_out) {
+        /* A reason is short; a folder's name can be any length. */
+        if (strlen(mods.first_left_out) > 60u) snprintf(text, sizeof(text), "%s.", mods.first_reason);
+        else snprintf(text, sizeof(text), "%s: %s.", mods.first_left_out, mods.first_reason);
+        gui_toast("Mod left out", text);
+    }
+}
+
+/* A read that failed because a mod's file is not the one the game started with. */
+static void io_mod_lost_note(void) {
+    char mod[256], text[192];
+    if (!iso_mods_lost(mod, sizeof(mod))) return;
+    snprintf(text, sizeof(text), "%s was changed or removed while the game runs. Start the game again.",
+             strlen(mod) > 60u ? "A mod" : mod);
+    gui_toast("Mod file missing", text);
+}
+
 /* iso_read for the read loops above: from the bytes fetched ahead when they cover the request. */
 static int io_iso_read(uint32_t lba, uint32_t offset, void *dst, uint32_t bytes) {
     const IoDiscFetch *fetch = s_io_disc_serving;
@@ -831,7 +867,9 @@ static int io_iso_read(uint32_t lba, uint32_t offset, void *dst, uint32_t bytes)
         memcpy(dst, fetch->data + (offset - fetch->offset), bytes);
         return (int)bytes;
     }
-    return iso_read(lba, offset, dst, bytes);
+    const int got = iso_read(lba, offset, dst, bytes);
+    if (got < 0) io_mod_lost_note();
+    return got;
 }
 
 /* Only a guest thread on its own coroutine, with interrupts and dispatch enabled, can wait. */

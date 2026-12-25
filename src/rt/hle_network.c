@@ -1357,6 +1357,9 @@ static void adhoc_log_ppsspp_tier_once(void) {
 static const char *adhoc_stock_only_refusal(void) {
     if (g_timing_package_on) return "60 FPS game logic is on";
     if (sr_cheats_used()) return "cheats are on";
+    IsoModsState mods;   /* the mods themselves stay off with SR_ADHOC_ENABLED=1; this is the second lock */
+    iso_mods_state(&mods);
+    if (mods.files) return "mods are on";
     return NULL;
 }
 #endif

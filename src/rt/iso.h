@@ -40,4 +40,31 @@ typedef struct IsoDirEntry {
 /* Return one cached child of a directory.  1=entry, 0=end, -1=invalid/not a directory. */
 int iso_list(const char *guest_path, uint32_t index, IsoDirEntry *out);
 
+/* A mod folder's files in place of the disc's (#6047, iso_mods.c). They are read when the image
+ * opens. After that every call above answers for the disc with those files on it. */
+typedef enum {
+    ISO_MODS_OFF_NOT,
+    ISO_MODS_OFF_ONLINE,       /* Online play or Local play is on */
+    ISO_MODS_OFF_RECORDING,
+    ISO_MODS_OFF_STATES,
+    ISO_MODS_OFF_ACCEPTANCE,
+} IsoModsOff;
+
+typedef struct {
+    int asked;                 /* SR_MODS names mods */
+    IsoModsOff off;            /* the run takes none of them */
+    int failed;                /* the disc's folders could not be read for them: none is used */
+    unsigned mods, files;      /* in use */
+    unsigned left_out;         /* mods left out, whole */
+    unsigned overruled;        /* files of a mod that an upper mod has too */
+    char first_left_out[256];  /* the first mod left out, and why */
+    const char *first_reason;
+} IsoModsState;
+
+void iso_mods_state(IsoModsState *out);
+/* 1 and the mod's name, once, when a read failed because a mod's file was changed or taken away. */
+int iso_mods_lost(char *mod, size_t size);
+/* No mod may replace this file, named below PSP_GAME/USRDIR. Asked before the image opens. */
+int iso_mods_keep_disc_file(const char *usrdir_path);
+
 #endif

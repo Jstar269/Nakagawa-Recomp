@@ -1455,6 +1455,7 @@ set(NK_RUNTIME_SOURCES
     src/rt/sr_coro.c
     src/rt/iso_public.c
     src/rt/iso_dir_walk.c
+    src/rt/iso_mods.c
     src/rt/pgd.c
     src/core/nk_psp_crypto.c
     src/core/nk_psp_keystore.c
