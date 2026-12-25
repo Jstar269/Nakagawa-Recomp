@@ -934,49 +934,61 @@ static size_t t_waiting(TSock fd) {
 #endif
 }
 
-/* The same with a player that reads slowly: the host and the system hold much for it when the switch goes on, and
- * none of it goes out after that. */
-static void test_go_offline_drops_what_waits(void) {
-    Rig r;
-    if (!rig_start(&r, NULL)) return;
-    Raw a, b, pa, pb;
-    CHECK(raw_login(&r, &a, MAC_A, "Sender", PRODUCT, 0u) && raw_login(&r, &b, MAC_B, "Reader", PRODUCT, 0u),
-          "offline, slow reader: both log in");
-    raw_data(&r, &pa, NK_RELAY_INIT_PDP, MAC_A, 0x5000u, NULL, 0u, 0u, 0);
-    raw_data(&r, &pb, NK_RELAY_INIT_PDP, MAC_B, 0x5000u, NULL, 0u, 0u, 4096);
-    SPIN_UNTIL(&r, stats(&r).data_conns == 2u, 1000u);
-    static uint8_t block[NK_RELAY_PDP_MAX];
-    size_t given = 0u;
-    for (unsigned i = 0u; i < 60u; i++) {
-        if (!raw_pdp_send(&r, &pa, MAC_B, 0x5000u, block, sizeof block)) break;
-        given += NK_RELAY_PDP_HEADER_SIZE + sizeof block;
+/* The same with a player that reads slowly, and reads on only when the host is gone: until then the system holds
+ * what the host sent it. A host that stops by itself leaves it there, so the player still gets all of it. After
+ * Go offline none of it goes out. */
+static void test_a_slow_player_at_the_end(void) {
+    for (int offline = 0; offline < 2; offline++) {
+        const char *what = offline ? "slow player, offline" : "slow player, normal end";
+        /* Offline as much as fits; else what any system takes from the host at once. */
+        const unsigned blocks = offline ? 60u : 6u;
+        Rig r;
+        if (!rig_start(&r, NULL)) return;
+        Raw a, b, pa, pb;
+        CHECK(raw_login(&r, &a, MAC_A, "Sender", PRODUCT, 0u) && raw_login(&r, &b, MAC_B, "Reader", PRODUCT, 0u),
+              "%s: both log in", what);
+        raw_data(&r, &pa, NK_RELAY_INIT_PDP, MAC_A, 0x5000u, NULL, 0u, 0u, 0);
+        raw_data(&r, &pb, NK_RELAY_INIT_PDP, MAC_B, 0x5000u, NULL, 0u, 0u, 4096);
+        SPIN_UNTIL(&r, stats(&r).data_conns == 2u, 1000u);
+        static uint8_t block[NK_RELAY_PDP_MAX];
+        size_t given = 0u;
+        for (unsigned i = 0u; i < blocks; i++) {
+            if (!raw_pdp_send(&r, &pa, MAC_B, 0x5000u, block, sizeof block)) break;
+            given += NK_RELAY_PDP_HEADER_SIZE + sizeof block;
+        }
+        rig_spin(&r, 50u);
+        const size_t arrived = t_waiting(pb.fd), told = t_waiting(b.fd);
+        CHECK(arrived < given / 2u, "%s: much of it waits on the host's side (%u of %u arrived)", what,
+              (unsigned)arrived, (unsigned)given);
+        nk_offline_force_for_test(offline != 0);
+        nk_lan_host_stop(r.h);
+        r.h = NULL;
+        size_t got = 0u;
+        int closed = 0;
+        const uint64_t end = test_now_ms() + 2000u;
+        while (!closed && test_now_ms() < end) {
+            static char bytes[65536];
+            const long n = (long)recv(pb.fd, bytes, sizeof bytes, 0);
+            if (n > 0) got += (size_t)n;
+            else if (n == 0 || !t_would_block()) closed = 1;
+            else test_sleep_ms(1u);
+        }
+        nk_offline_force_for_test(false);
+        CHECK(closed, "%s: its connection ends", what);
+        if (offline) {
+            CHECK(got <= arrived, "%s: %u bytes went out after the switch", what,
+                  (unsigned)(got > arrived ? got - arrived : 0u));
+            CHECK(t_waiting(b.fd) <= told, "%s: the lobby says nothing more", what);
+        } else {
+            CHECK(got == given, "%s: the player gets everything (%u of %u bytes)", what, (unsigned)got,
+                  (unsigned)given);
+        }
+        raw_close(&pa);
+        raw_close(&pb);
+        raw_close(&a);
+        raw_close(&b);
+        rig_stop(&r);
     }
-    rig_spin(&r, 50u);
-    const size_t arrived = t_waiting(pb.fd), told = t_waiting(b.fd);
-    CHECK(arrived < given / 2u, "offline, slow reader: much of it waits on the host's side (%u of %u arrived)",
-          (unsigned)arrived, (unsigned)given);
-    nk_offline_force_for_test(true);
-    nk_lan_host_stop(r.h);
-    r.h = NULL;
-    size_t got = 0u;
-    int closed = 0;
-    for (int i = 0; i < 600 && !closed; i++) {
-        static char bytes[65536];
-        const long n = (long)recv(pb.fd, bytes, sizeof bytes, 0);
-        if (n > 0) got += (size_t)n;
-        else if (n == 0 || !t_would_block()) closed = 1;
-        else test_sleep_ms(1u);
-    }
-    nk_offline_force_for_test(false);
-    CHECK(closed, "offline, slow reader: its connection ends");
-    CHECK(got <= arrived, "offline, slow reader: %u bytes went out after the switch",
-          (unsigned)(got > arrived ? got - arrived : 0u));
-    CHECK(t_waiting(b.fd) <= told, "offline, slow reader: the lobby says nothing more");
-    raw_close(&pa);
-    raw_close(&pb);
-    raw_close(&a);
-    raw_close(&b);
-    rig_stop(&r);
 }
 
 /* One player connects from one port to three listeners: these are three sockets, and none replaces
@@ -3217,7 +3229,7 @@ int main(void) {
     test_back_with_a_short_socket();
     test_a_waiting_login_is_no_flood();
     test_go_offline_ends_at_once();
-    test_go_offline_drops_what_waits();
+    test_a_slow_player_at_the_end();
     test_one_port_to_three_listeners();
     test_reopened_socket_order();
     test_leaving_is_bounded();
