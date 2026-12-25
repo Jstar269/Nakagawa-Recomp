@@ -299,6 +299,9 @@ struct PlayerUiNk {
     char pad_aim[32];            /* "Mouse aim: Off" (#1791) */
     char pad_aim_speed[32];      /* "Speed 100%" */
     char pad_aim_smoothing[32];  /* "Smoothing 0%" */
+    char pad_second[40];         /* "Second stick: Off" (#1791) */
+    char pad_second_buttons[PLAYER_UI_CONTROLLER_STICK_KEYS][64]; /* "Up: Triangle" */
+    char pad_second_points[2][32];   /* "Dead zone 30%", "Press at 50%" */
     char pad_live[PLAYER_UI_CONTROLLER_LIVE_LINES][96];
     PlayerView last_view;   /* the view drawn last, for the focus a Settings page returns to */
     unsigned press_screen;  /* the screen a pointer press can still finish on */
@@ -2404,14 +2407,43 @@ static PlayerUiAction player_ui_render_controller(PlayerUiNk *player, PlayerApp 
     model.aim = player->pad_aim;
     model.aim_speed = player->pad_aim_speed;
     model.aim_smoothing = player->pad_aim_smoothing;
+    model.aim_buttons = input->profile.aim.second_stick;
+    /* The second stick's buttons (#1791). */
+    model.second_stick_left = model.stick_right;
+    model.second_stick_for_mouse = input_settings_aim_is_open(input);
+    snprintf(player->pad_second, sizeof(player->pad_second), NK_UI_STR(ADAPTER_CONTROL_SECOND_STICK),
+             input_settings_second_stick_on(input) ? NK_UI_STR(ADAPTER_CONTROL_ON)
+                                                   : NK_UI_STR(ADAPTER_CONTROL_OFF));
+    model.second_stick = player->pad_second;
+    for (size_t d = 0u; d < PLAYER_UI_CONTROLLER_STICK_KEYS; ++d) {
+        static const char *const directions[PLAYER_UI_CONTROLLER_STICK_KEYS] = {
+            NK_UI_STR(CONTROLLER_UP), NK_UI_STR(CONTROLLER_DOWN), NK_UI_STR(CONTROLLER_LEFT),
+            NK_UI_STR(CONTROLLER_RIGHT)
+        };
+        const char *button = input_settings_second_stick_button(input, (NkPspStickDir)d);
+        snprintf(player->pad_second_buttons[d], sizeof(player->pad_second_buttons[d]),
+                 NK_UI_STR(ADAPTER_CONTROL_SECOND_STICK_BUTTON), directions[d],
+                 button != NULL ? button : NK_UI_STR(ADAPTER_CONTROL_NO_PSP_BUTTON));
+        model.second_buttons[d] = player->pad_second_buttons[d];
+    }
+    snprintf(player->pad_second_points[0], sizeof(player->pad_second_points[0]),
+             NK_UI_STR(ADAPTER_CONTROL_DEAD_ZONE),
+             player_ui_axis_percent(input->profile.second_stick.deadzone));
+    snprintf(player->pad_second_points[1], sizeof(player->pad_second_points[1]),
+             NK_UI_STR(ADAPTER_CONTROL_SECOND_STICK_PRESS),
+             player_ui_axis_percent(input->profile.second_stick.threshold));
+    model.second_deadzone = player->pad_second_points[0];
+    model.second_press = player->pad_second_points[1];
     if (input_settings_pad_setup_active(input)) {
         player_ui_pad_setup_model(player, input, &model);
         model.logical_width = scale.logical_w;
         model.logical_height = scale.logical_h;
         return player_ui_screen_controller(player->ui, &model);
     }
-    if (!input_settings_is_calibrating(input) && input_settings_aim_is_open(input)) {
-        model.page = PLAYER_UI_CONTROLLER_PAGE_AIM;
+    if (!input_settings_is_calibrating(input) &&
+        (input_settings_aim_is_open(input) || input_settings_second_stick_is_open(input))) {
+        model.page = input_settings_second_stick_is_open(input)
+                         ? PLAYER_UI_CONTROLLER_PAGE_SECOND_STICK : PLAYER_UI_CONTROLLER_PAGE_AIM;
         model.logical_width = scale.logical_w;
         model.logical_height = scale.logical_h;
         return player_ui_screen_controller(player->ui, &model);
@@ -2859,6 +2891,8 @@ static PlayerUiAction player_ui_render_flow(PlayerUiNk *player, PlayerApp *app,
 #define PLAYER_UI_CONTROLLER_AIM_SCREEN 4u
 /* Then setting up a controller SDL has no layout for (#2576). */
 #define PLAYER_UI_CONTROLLER_SETUP_SCREEN 5u
+/* And the second stick's buttons (#1791). */
+#define PLAYER_UI_CONTROLLER_SECOND_SCREEN 6u
 typedef char player_ui_aim_screen_follows_the_calibration_steps[
     PLAYER_UI_CONTROLLER_AIM_SCREEN > (unsigned)CALIBRATION_STAGE_RESULT ? 1 : -1];
 
@@ -2883,6 +2917,8 @@ static unsigned player_ui_flow_screen(const PlayerApp *app) {
                 ? PLAYER_UI_CONTROLLER_SETUP_SCREEN
                 : input_settings_is_calibrating(&app->input_settings)
                 ? (unsigned)input_settings_get_calibration_stage(&app->input_settings)
+                : input_settings_second_stick_is_open(&app->input_settings)
+                    ? PLAYER_UI_CONTROLLER_SECOND_SCREEN
                 : input_settings_aim_is_open(&app->input_settings)
                     ? PLAYER_UI_CONTROLLER_AIM_SCREEN
                     : (unsigned)CALIBRATION_STAGE_INACTIVE;
@@ -2969,12 +3005,14 @@ static void player_ui_flow_focus(PlayerUiNk *player, const PlayerApp *app) {
             case VIEW_CONTROLLER_SETTINGS: {
                 /* Each calibration step is a screen of its own; the mapping
                    opens on the first button, or on Calibrate after a step. The
-                   mouse aiming settings (#1791) open on their switch, and the
-                   mapping after them on the button that opened them. */
+                   mouse aiming settings (#1791) open on their switch, the second
+                   stick's buttons on the first direction, and what they were opened
+                   from on the button that opened them. */
                 GuidedCalibrationStage stage =
                     input_settings_is_calibrating(&app->input_settings)
                         ? input_settings_get_calibration_stage(&app->input_settings)
                         : CALIBRATION_STAGE_INACTIVE;
+                const unsigned base = (unsigned)VIEW_CONTROLLER_SETTINGS * 64u + 1u;
                 bool aiming = stage == CALIBRATION_STAGE_INACTIVE &&
                               input_settings_aim_is_open(&app->input_settings);
                 focus = input_settings_pad_setup_active(&app->input_settings)
@@ -2982,7 +3020,14 @@ static void player_ui_flow_focus(PlayerUiNk *player, const PlayerApp *app) {
                     : stage == CALIBRATION_STAGE_REST ? PLAYER_UI_ID_CONTROLLER_CALIBRATION_CANCEL
                     : stage != CALIBRATION_STAGE_INACTIVE
                         ? PLAYER_UI_ID_CONTROLLER_CALIBRATION_PRIMARY
+                    : stage == CALIBRATION_STAGE_INACTIVE &&
+                            input_settings_second_stick_is_open(&app->input_settings)
+                        ? (NkUiId)(PLAYER_UI_ID_CONTROLLER_SECOND_BUTTONS + 1u)
+                    : aiming && player->flow_screen == base + PLAYER_UI_CONTROLLER_SECOND_SCREEN
+                        ? PLAYER_UI_ID_CONTROLLER_AIM_BUTTONS
                     : aiming ? PLAYER_UI_ID_CONTROLLER_AIM_TOGGLE
+                    : player->flow_screen == screen + PLAYER_UI_CONTROLLER_SECOND_SCREEN
+                        ? PLAYER_UI_ID_CONTROLLER_SECOND_OPEN
                     : player->flow_screen == screen + PLAYER_UI_CONTROLLER_AIM_SCREEN
                         ? PLAYER_UI_ID_CONTROLLER_AIM_OPEN
                     : player->flow_screen > screen &&

@@ -1220,7 +1220,16 @@ Calibration replaces the cards with a 720 px dialog card per step: rest (a progr
 (FINISH) and result (ACCEPT), each with its live numbers. The numbers, here and under LIVE INPUT, are those of the
 stick chosen as the PSP's. While rest and range read the sticks these move no focus; the D-pad and the keyboard do.
 Esc or East cancels a step and returns to CALIBRATE STICK.
-Every page, the mouse aiming settings included, fits 960 x 540.
+Every page, the mouse aiming settings and the second stick's buttons included, fits 960 x 540.
+
+With CONTROLLER shown, SECOND STICK (#1791) sits in the same place, `SECOND STICK: OFF` until a direction has a button.
+It opens the same kind of dialog card: for each of Up, Down, Left and Right a PSP button chosen with < and > (none, the
+D-pad, then the others; Home and Hold are not offered), and one row with the dead zone (from 5%) and the point a
+direction presses at (to 70%, which a stick pushed to a corner still reaches both ways), in steps of 5%. The second
+stick is the one that does not move the PSP stick, and the lead names it. In the mouse aiming settings the button beside
+DONE says what the mouse does, `MOUSE MOVES THE STICK` or `MOUSE PRESSES BUTTONS`; with buttons, CHOOSE BUTTONS opens
+this page over those settings, and so does the switch while no button is chosen. DONE, Esc and East return to where the
+page was opened from.
 
 ### Developer log (built)
 

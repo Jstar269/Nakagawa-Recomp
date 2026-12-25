@@ -139,6 +139,11 @@ bool nk_launch_runtime_reads_wide_shape(const char *executable_path) {
     return launch_runtime_names(executable_path, "wide" "shape");
 }
 
+/* The profile member's name, in the runtime's profile reader (nk_input_profile.c). */
+bool nk_launch_runtime_reads_second_stick(const char *executable_path) {
+    return launch_runtime_names(executable_path, "second_" "stick");
+}
+
 /* The cheat file a launch with cheats on names (#2639): the one the session names, else
    <user_data_root>/cheats/<DISC>.ini with the disc ID as the package folders spell it
    (ULUS12345), or, when that file does not exist, <user_data_root>/cheats/cheat.db if that

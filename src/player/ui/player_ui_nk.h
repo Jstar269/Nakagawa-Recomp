@@ -1200,6 +1200,7 @@ typedef enum {
     PLAYER_UI_CONTROLLER_PAGE_CALIBRATE_EXTREMES,  /* step 2: move it to its limits */
     PLAYER_UI_CONTROLLER_PAGE_CALIBRATE_RESULT,    /* step 3: accept or cancel */
     PLAYER_UI_CONTROLLER_PAGE_AIM,                 /* the mouse aiming settings (#1791) */
+    PLAYER_UI_CONTROLLER_PAGE_SECOND_STICK,        /* the second stick's buttons (#1791) */
     PLAYER_UI_CONTROLLER_PAGE_SETUP                /* a controller SDL has no layout for (#2576) */
 } PlayerUiControllerPage;
 
@@ -1234,6 +1235,17 @@ typedef enum {
     PLAYER_UI_CONTROLLER_AIM_SMOOTHING_UP,
     PLAYER_UI_CONTROLLER_AIM_INVERT_X,       /* left and right swap */
     PLAYER_UI_CONTROLLER_AIM_INVERT_Y,       /* up and down swap */
+    PLAYER_UI_CONTROLLER_AIM_TARGET,         /* the mouse moves the stick, or presses buttons */
+    /* The second stick's buttons (#1791): opened with the controller buttons shown, beside Back,
+       and from the mouse aiming settings, where Done returns to. */
+    PLAYER_UI_CONTROLLER_SECOND_OPEN,
+    PLAYER_UI_CONTROLLER_SECOND_DONE,
+    PLAYER_UI_CONTROLLER_SECOND_PREVIOUS,    /* the direction .title_index's previous button */
+    PLAYER_UI_CONTROLLER_SECOND_NEXT,
+    PLAYER_UI_CONTROLLER_SECOND_DEADZONE_DOWN,
+    PLAYER_UI_CONTROLLER_SECOND_DEADZONE_UP,
+    PLAYER_UI_CONTROLLER_SECOND_PRESS_DOWN,
+    PLAYER_UI_CONTROLLER_SECOND_PRESS_UP,
     PLAYER_UI_CONTROLLER_TOGGLE_TOUCH_PAD,
     PLAYER_UI_CONTROLLER_TOGGLE_CONFIRM,     /* the pad button that selects in the menus (#2576) */
     /* Setting up a controller SDL has no layout for (#2576) */
@@ -1305,6 +1317,15 @@ typedef struct {
     const char *aim_smoothing;      /* "Smoothing 0%" */
     bool aim_invert_x;              /* left and right are swapped */
     bool aim_invert_y;              /* up and down are swapped */
+    bool aim_buttons;               /* the mouse presses the second stick's buttons instead */
+    /* The second stick (#1791): the controller buttons' button that opens its page, and on the
+       page each direction's button, up, down, left and right, and its two points */
+    const char *second_stick;       /* "Second stick: Off" */
+    bool second_stick_left;         /* the second stick is the controller's left one */
+    bool second_stick_for_mouse;    /* opened from the mouse aiming settings */
+    const char *second_buttons[PLAYER_UI_CONTROLLER_STICK_KEYS]; /* "Up: Triangle" */
+    const char *second_deadzone;    /* "Dead zone 30%" */
+    const char *second_press;       /* "Press at 50%" */
     /* The live input, and on a calibration page its numbers */
     const char *live[PLAYER_UI_CONTROLLER_LIVE_LINES];
     size_t live_count;
@@ -1781,6 +1802,15 @@ enum {
     PLAYER_UI_ID_CONTROLLER_SETUP_SKIP = NK_UI_ID(NK_UI_ID_SCREEN_CONTROLS, 0x3Cu),
     PLAYER_UI_ID_CONTROLLER_SETUP_CANCEL = NK_UI_ID(NK_UI_ID_SCREEN_CONTROLS, 0x3Du),
     PLAYER_UI_ID_CONTROLLER_GLYPH_BASE = 0x4640u,    /* + the control, 0-18; not focusable */
+    PLAYER_UI_ID_CONTROLLER_SECOND_OPEN = 0x4660u,   /* the controller buttons' SECOND STICK (#1791) */
+    PLAYER_UI_ID_CONTROLLER_SECOND_BUTTONS = 0x4661u, /* + a direction * 2, + 0 previous, 1 next */
+    PLAYER_UI_ID_CONTROLLER_SECOND_DEADZONE_DOWN = 0x4669u,
+    PLAYER_UI_ID_CONTROLLER_SECOND_DEADZONE_UP = 0x466Au,
+    PLAYER_UI_ID_CONTROLLER_SECOND_PRESS_DOWN = 0x466Bu,
+    PLAYER_UI_ID_CONTROLLER_SECOND_PRESS_UP = 0x466Cu,
+    PLAYER_UI_ID_CONTROLLER_SECOND_DONE = 0x466Du,
+    PLAYER_UI_ID_CONTROLLER_AIM_TARGET = 0x466Eu,    /* the aiming page's last row: what the mouse does */
+    PLAYER_UI_ID_CONTROLLER_AIM_BUTTONS = 0x466Fu,   /* and, for buttons, which */
     PLAYER_UI_ID_DEVELOPER_LOG_COPY = 0x4701u,
     PLAYER_UI_ID_DEVELOPER_LOG_SAVE = 0x4702u,
     PLAYER_UI_ID_DEVELOPER_LOG_CLOSE = 0x4703u,

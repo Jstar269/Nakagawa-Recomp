@@ -9421,6 +9421,9 @@ void player_launch_work_run(PlayerLaunchWork *work) {
         snprintf(session->config.input_profile_path,
                  sizeof(session->config.input_profile_path), "%s",
                  work->input_profile_path);
+        player_fit_input_profile_to_runtime(session->executable_path, game->disc_id,
+                                            session->config.input_profile_path,
+                                            sizeof(session->config.input_profile_path));
     }
     session->config.headless_accept_presented_frames =
         work->headless_accept_presented_frames;
@@ -10379,6 +10382,24 @@ static NkResult player_resolve_input_profile(PlayerApp *app, const GameRecord *g
 
     snprintf(out, out_size, "%s", path);
     return NK_OK;
+}
+
+void player_fit_input_profile_to_runtime(const char *executable_path, const char *disc_id,
+                                         char *path, size_t path_size) {
+    char plain[NK_MAX_PATH] = {0};
+    char diag[NK_INPUT_DIAGNOSTIC_MAX_LEN] = {0};
+    NkResult written;
+    if (!path || !path[0] || nk_launch_runtime_reads_second_stick(executable_path)) return;
+    written = input_settings_write_profile_without_second_stick(path, disc_id, plain, sizeof(plain),
+                                                                diag, sizeof(diag));
+    if (written != NK_OK) {
+        printf("[PLAYER] %s was built before the second stick's buttons existed, and its mapping "
+               "could not be written without them: %s\n", disc_id, diag);
+    } else if (plain[0]) {
+        snprintf(path, path_size, "%s", plain);
+        printf("[PLAYER] %s was built before the second stick's buttons existed: it starts without "
+               "them. Rebuild the game to use them.\n", disc_id);
+    }
 }
 
 NkResult player_app_apply_input_profile_to_session(PlayerApp *app, const GameRecord *game) {

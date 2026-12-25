@@ -2711,7 +2711,7 @@ static void test_stick_keys(void) {
     nk_input_profile_init_default(&def);
 
     /* The schema this adds, and the version it first appears in. */
-    assert(NK_INPUT_PROFILE_SCHEMA_VERSION == 7);
+    assert(NK_INPUT_PROFILE_SCHEMA_VERSION == 8);
     assert(NK_INPUT_PROFILE_STICK_KEYS_SCHEMA_VERSION == 4);
     assert(def.schema_version == NK_INPUT_PROFILE_SCHEMA_VERSION);
 
@@ -3730,6 +3730,180 @@ static void test_touch_pad_schema(void) {
     printf("[INPUT_PROFILE_TEST] Subtest 20 PASSED!\n");
 }
 
+/* #1791 layer 1: the second stick's buttons. The "second_stick" member (schema 8) round-trips,
+ * older files load with none and cannot carry it, a bad one refuses the mapping, and
+ * nk_second_stick_buttons presses and lets go where it says. */
+static void second_stick_refused(const char *saved, const char *from, const char *to, const char *why) {
+    static char text[65536];
+    char diag[NK_INPUT_DIAGNOSTIC_MAX_LEN];
+    NkInputProfile parsed;
+    const char *at = strstr(saved, from);
+    assert(at != NULL);
+    snprintf(text, sizeof(text), "%.*s%s%s", (int)(at - saved), saved, to, at + strlen(from));
+    assert(nk_input_profile_parse_json(&parsed, text, strlen(text), diag, sizeof(diag)) != NK_OK);
+    assert(strstr(diag, why) != NULL);
+    assert(!nk_input_profile_uses_second_stick(&parsed));
+}
+
+/* The text a save of `profile` writes. */
+static void second_stick_text(const NkInputProfile *profile, char *text, size_t text_size) {
+    const char *path = SR_SELFTEST_BUILD_ROOT "/test_second_stick_text.json";
+    char diag[NK_INPUT_DIAGNOSTIC_MAX_LEN];
+    assert(nk_input_profile_save(profile, path, diag, sizeof(diag)) == NK_OK);
+    FILE *file = fopen(path, "rb");
+    assert(file != NULL);
+    size_t size = fread(text, 1, text_size - 1u, file);
+    fclose(file);
+    text[size] = '\0';
+    remove(path);
+}
+
+static void test_second_stick(void) {
+    printf("[INPUT_PROFILE_TEST] Subtest 21: the second stick's buttons (schema 8, #1791)...\n");
+    char diag[NK_INPUT_DIAGNOSTIC_MAX_LEN];
+    static char saved[65536];
+    const char *path = SR_SELFTEST_BUILD_ROOT "/test_second_stick.json";
+    NkInputProfile def, profile, parsed;
+    nk_input_profile_init_default(&def);
+
+    /* Off by default, and a mapping that does not use it is written as before. */
+    assert(NK_INPUT_PROFILE_SECOND_STICK_SCHEMA_VERSION == 8);
+    assert(!nk_input_profile_uses_second_stick(&def) && !def.aim.second_stick);
+    assert(def.second_stick.deadzone == NK_SECOND_STICK_DEFAULT_DEADZONE &&
+           def.second_stick.threshold == NK_SECOND_STICK_DEFAULT_THRESHOLD);
+    assert(nk_input_profile_save(&def, path, diag, sizeof(diag)) == NK_OK);
+    assert(nk_user_data_file_version(path, NK_INPUT_PROFILE_MAX_FILE_BYTES) == 6);
+    second_stick_text(&def, saved, sizeof(saved));
+    assert(strstr(saved, "second_stick") == NULL);
+
+    /* Each part alone is enough to need the schema, and comes back from the file. */
+    for (int part = 0; part < NK_PSP_STICK_DIR_COUNT + 3; part++) {
+        profile = def;
+        if (part < NK_PSP_STICK_DIR_COUNT) profile.second_stick.control[part] = NK_PSP_BTN_SELECT + 1;
+        else if (part == NK_PSP_STICK_DIR_COUNT) profile.second_stick.deadzone = 0;
+        else if (part == NK_PSP_STICK_DIR_COUNT + 1) profile.second_stick.threshold = 32767;
+        else profile.aim.second_stick = true;
+        assert(nk_input_profile_save(&profile, path, diag, sizeof(diag)) == NK_OK);
+        assert(nk_user_data_file_version(path, NK_INPUT_PROFILE_MAX_FILE_BYTES) == 8);
+        assert(nk_input_profile_load(&parsed, path, diag, sizeof(diag)) == NK_OK);
+        assert(memcmp(&parsed.second_stick, &profile.second_stick, sizeof(parsed.second_stick)) == 0);
+        assert(parsed.aim.second_stick == profile.aim.second_stick);
+        nk_input_profile_clear_second_stick(&parsed);
+        assert(!nk_input_profile_uses_second_stick(&parsed));
+    }
+    /* One disc's is enough for the document, and the global mapping does not take it on. */
+    {
+        static NkInputProfileFile doc;
+        nk_input_profile_file_init_default(&doc);
+        assert(nk_input_profile_file_set_title(&doc, "TEST80001", &profile, diag, sizeof(diag)) == NK_OK);
+        assert(nk_input_profile_file_needs_schema(&doc) == 8);
+        assert(nk_input_profile_needs_schema(&doc.global) == 6);
+        assert(nk_input_profile_file_save(&doc, path, diag, sizeof(diag)) == NK_OK);
+        assert(nk_input_profile_file_load(&doc, path, diag, sizeof(diag)) == NK_OK);
+        assert(!nk_input_profile_uses_second_stick(&doc.global) &&
+               nk_input_profile_uses_second_stick(&doc.title[0]));
+    }
+
+    profile.second_stick.control[NK_PSP_STICK_UP] = NK_PSP_BTN_TRIANGLE + 1;
+    profile.second_stick.control[NK_PSP_STICK_LEFT] = NK_PSP_BTN_LEFT + 1;
+    profile.aim.mouse = true;
+    remove(path);
+    second_stick_text(&profile, saved, sizeof(saved));
+    second_stick_refused(saved, "\"up\": \"triangle\"", "\"up\": \"home\"", "home");
+    second_stick_refused(saved, "\"up\": \"triangle\"", "\"up\": \"hold\"", "hold");
+    second_stick_refused(saved, "\"up\": \"triangle\"", "\"up\": \"jump\"", "jump");
+    second_stick_refused(saved, "\"up\": \"triangle\"", "\"up\": 3", "must be a string");
+    second_stick_refused(saved, "\"up\": \"triangle\"", "\"upp\": \"triangle\"", "upp");
+    second_stick_refused(saved, "\"deadzone\": 9831", "\"deadzone\": 16384", "below the threshold");
+    second_stick_refused(saved, "\"deadzone\": 9831", "\"deadzone\": -1", "deadzone");
+    second_stick_refused(saved, "\"threshold\": 16384", "\"threshold\": 40000", "threshold");
+    second_stick_refused(saved, "\"threshold\": 16384", "\"threshold\": 1.5", "threshold");
+    second_stick_refused(saved, "\"second_stick\": true", "\"second_stick\": 1", "must be boolean");
+    profile.aim.second_stick = false;
+    second_stick_text(&profile, saved, sizeof(saved));
+    second_stick_refused(saved, "\"schema_version\": 8", "\"schema_version\": 7", "cannot carry second_stick");
+    {
+        /* The mouse's part alone, under the old version. */
+        NkInputProfile mouse = def;
+        mouse.aim.second_stick = true;
+        second_stick_text(&mouse, saved, sizeof(saved));
+        char *own = strstr(saved, "\"second_stick\": {");
+        assert(own != NULL);
+        char *end = strstr(own, "},");
+        assert(end != NULL);
+        memmove(own, end + 2, strlen(end + 2) + 1u);
+        assert(nk_input_profile_parse_json(&parsed, saved, strlen(saved), diag, sizeof(diag)) == NK_OK);
+        assert(parsed.aim.second_stick);
+        second_stick_refused(saved, "\"schema_version\": 8", "\"schema_version\": 7",
+                             "unknown aim member 'second_stick'");
+    }
+
+    /* The presses: one per direction, two on a diagonal, none within the dead zone. */
+    static const int push[NK_PSP_STICK_DIR_COUNT][2] = {{0, -1}, {0, 1}, {-1, 0}, {1, 0}};
+    static const NkPspButton target[NK_PSP_STICK_DIR_COUNT] = {
+        NK_PSP_BTN_TRIANGLE, NK_PSP_BTN_CROSS, NK_PSP_BTN_LTRIGGER, NK_PSP_BTN_RTRIGGER};
+    NkSecondStick cfg = def.second_stick;
+    NkSecondStickState state;
+    uint32_t bit[NK_PSP_STICK_DIR_COUNT];
+    memset(&state, 0, sizeof(state));
+    for (int d = 0; d < NK_PSP_STICK_DIR_COUNT; d++) {
+        assert(nk_second_stick_buttons(&cfg, &state, push[d][0] * 32767, push[d][1] * 32767, 0u) == 0u);
+        bit[d] = nk_psp_button_bitmask(target[d]);
+    }
+    for (int d = 0; d < NK_PSP_STICK_DIR_COUNT; d++) cfg.control[d] = (uint8_t)(target[d] + 1);
+    for (int d = 0; d < NK_PSP_STICK_DIR_COUNT; d++) {
+        const int x = push[d][0], y = push[d][1];
+        memset(&state, 0, sizeof(state));
+        /* Not at the threshold, but past it; still held down to the dead zone, and let go in it. */
+        assert(nk_second_stick_buttons(&cfg, &state, x * 16384, y * 16384, 0u) == 0u);
+        assert(nk_second_stick_buttons(&cfg, &state, x * 16385, y * 16385, 0u) == bit[d]);
+        assert(nk_second_stick_buttons(&cfg, &state, x * 16000, y * 16000, 0u) == bit[d]);
+        assert(nk_second_stick_buttons(&cfg, &state, x * 9832, y * 9832, 0u) == bit[d]);
+        assert(nk_second_stick_buttons(&cfg, &state, x * 9831, y * 9831, 0u) == 0u);
+        assert(nk_second_stick_buttons(&cfg, &state, x * 16000, y * 16000, 0u) == 0u);
+        /* Every neighbour as well, and straight across to the other side. */
+        for (int n = 0; n < NK_PSP_STICK_DIR_COUNT; n++) {
+            if ((n < 2) == (d < 2)) continue;
+            assert(nk_second_stick_buttons(&cfg, &state, (x + push[n][0]) * 23170,
+                                           (y + push[n][1]) * 23170, 0u) == (bit[d] | bit[n]));
+        }
+        assert(nk_second_stick_buttons(&cfg, &state, -x * 32768, -y * 32768, 0u) == bit[d ^ 1]);
+    }
+    /* A reset lets go, and the push that is still there presses nothing until it was centred. */
+    memset(&state, 0, sizeof(state));
+    assert(nk_second_stick_buttons(&cfg, &state, 32767, 0, 0u) == bit[NK_PSP_STICK_RIGHT]);
+    nk_second_stick_state_reset(&state);
+    assert(nk_second_stick_buttons(&cfg, &state, 32767, 0, 0u) == 0u);
+    assert(nk_second_stick_buttons(&cfg, &state, 0, 32767, 0u) == 0u);
+    assert(nk_second_stick_buttons(&cfg, &state, 9831, -9831, 0u) == 0u);
+    assert(nk_second_stick_buttons(&cfg, &state, 32767, 0, 0u) == bit[NK_PSP_STICK_RIGHT]);
+
+    /* The d-pad never says two opposite ways: what is held already wins, and it comes back. */
+    cfg.control[NK_PSP_STICK_LEFT] = NK_PSP_BTN_LEFT + 1;
+    cfg.control[NK_PSP_STICK_RIGHT] = NK_PSP_BTN_RIGHT + 1;
+    cfg.control[NK_PSP_STICK_UP] = NK_PSP_BTN_UP + 1;
+    cfg.control[NK_PSP_STICK_DOWN] = NK_PSP_BTN_LEFT + 1;
+    memset(&state, 0, sizeof(state));
+    assert(nk_second_stick_buttons(&cfg, &state, 32767, 0, NK_PSP_BTN_LEFT_BIT) == 0u);
+    assert(nk_second_stick_buttons(&cfg, &state, 32767, 0, 0u) == NK_PSP_BTN_RIGHT_BIT);
+    assert(nk_second_stick_buttons(&cfg, &state, 32767, 0, NK_PSP_BTN_RIGHT_BIT) == NK_PSP_BTN_RIGHT_BIT);
+    assert(nk_second_stick_buttons(&cfg, &state, 23170, -23170, NK_PSP_BTN_LEFT_BIT) == NK_PSP_BTN_UP_BIT);
+    assert(nk_second_stick_buttons(&cfg, &state, 23170, -23170, NK_PSP_BTN_DOWN_BIT) == NK_PSP_BTN_RIGHT_BIT);
+    assert(nk_second_stick_buttons(&cfg, &state, 23170, 23170, 0u) == 0u);
+    assert(nk_second_stick_buttons(NULL, &state, 32767, 0, 0u) == 0u);
+    assert(nk_second_stick_buttons(&cfg, NULL, 32767, 0, 0u) == 0u);
+
+    /* The second stick is the one that does not drive the nub. */
+    NkHostGamepadAxis ax, ay;
+    nk_second_stick_axes(&def, &ax, &ay);
+    assert(ax == NK_HOST_AXIS_RIGHTX && ay == NK_HOST_AXIS_RIGHTY);
+    profile = def;
+    profile.axes[NK_PSP_AXIS_ANALOG_X].host_axis = NK_HOST_AXIS_RIGHTX;
+    nk_second_stick_axes(&profile, &ax, &ay);
+    assert(ax == NK_HOST_AXIS_LEFTX && ay == NK_HOST_AXIS_LEFTY);
+    printf("[INPUT_PROFILE_TEST] Subtest 21 PASSED!\n");
+}
+
 static void test_versioned_profile_files(void) {
     printf("[INPUT_PROFILE_TEST] Versioned files: earlier players' profiles load, migrate "
            "and keep a backup; a newer one is kept...\n");
@@ -4206,6 +4380,7 @@ int main(void) {
     test_mouse_aim();
     test_mouse_buttons();
     test_touch_pad_schema();
+    test_second_stick();
     test_versioned_profile_files();
     test_saved_strings_read_back();
 

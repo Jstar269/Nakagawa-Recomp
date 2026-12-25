@@ -9253,8 +9253,8 @@ class NativePlayerUiTests(unittest.TestCase):
                          [focus["calibrate"], focus["calibration_cancel"], focus["calibrate"]],
                          "the rest step opens on Cancel and Esc returns to Calibrate stick")
 
-        # Down from Calibrate stick reaches Back, at the right end of the button
-        # row; the mapping choice is next to it and Reset to defaults is first.
+        # Down from Calibrate stick reaches Second stick, beside Back at the right end of the
+        # button row; the mapping choice is next to it and Reset to defaults is first.
         scope = self.next_ui_run(
             "controller",
             ("WAIT_MS=100",) + self.TO_CALIBRATE + ("KEY_DOWN", "KEY_LEFT", "KEY_RETURN",
@@ -9263,7 +9263,7 @@ class NativePlayerUiTests(unittest.TestCase):
         frames = scope["frames"]
         assert isinstance(frames, list)
         self.assertEqual(self.focus_trail(scope)[-3:],
-                         [focus["calibrate"], focus["back"], focus["scope"]])
+                         [focus["calibrate"], self.SECOND_FOCUS["open"], focus["scope"]])
         self.assertEqual(frames[0]["input_scope"], "global")
         self.assertEqual(frames[-1]["input_scope"], "TEST00005")
         self.assertEqual(frames[-1]["input_titles"], "1")
@@ -9285,9 +9285,10 @@ class NativePlayerUiTests(unittest.TestCase):
             kept = {"NK_INPUT_PROFILE": str(Path(tmp) / "input_profile.json")}
             to_row = ("WAIT_MS=100",) + self.TO_CALIBRATE + ("KEY_DOWN",)
             self.next_ui_run("controller", to_row + ("KEY_LEFT", "KEY_RETURN", "WAIT_MS=100",
-                                                     "KEY_RIGHT", "KEY_RETURN", "WAIT_MS=100"),
+                                                     "KEY_RIGHT", "KEY_RIGHT", "KEY_RETURN",
+                                                     "WAIT_MS=100"),
                              env_extra=kept)
-            opened = self.next_ui_run("controller", to_row + ("KEY_RETURN", "WAIT_MS=100",
+            opened = self.next_ui_run("controller", to_row + ("KEY_RIGHT", "KEY_RETURN", "WAIT_MS=100",
                                                               "KEY_RETURN", "WAIT_MS=100"),
                                       env_extra=kept)
         frames = opened["frames"]
@@ -9305,7 +9306,7 @@ class NativePlayerUiTests(unittest.TestCase):
 
         back = self.next_ui_run(
             "controller",
-            ("WAIT_MS=100",) + self.TO_CALIBRATE + ("KEY_DOWN", "KEY_RETURN", "WAIT_MS=100"),
+            ("WAIT_MS=100",) + self.TO_CALIBRATE + ("KEY_DOWN", "KEY_RIGHT", "KEY_RETURN", "WAIT_MS=100"),
         )
         self.assertEqual([view for view, _ in self.screens(back)], ["controller", "settings"])
         self.assertEqual(self.focus_trail(back)[-1], self.SETTINGS_FOCUS["controller"],
@@ -9316,7 +9317,8 @@ class NativePlayerUiTests(unittest.TestCase):
         # leaves without saving.
         unwritable = {"NK_INPUT_PROFILE": str(PLAYER_EXE / "input_profile.json")}
         rebind_and_back = (("WAIT_MS=100", "KEY_DOWN", "KEY_RETURN", "PAD_SOUTH", "WAIT_MS=100",
-                            "KEY_UP") + self.TO_CALIBRATE + ("KEY_DOWN", "KEY_RETURN", "WAIT_MS=100"))
+                            "KEY_UP") + self.TO_CALIBRATE +
+                           ("KEY_DOWN", "KEY_RIGHT", "KEY_RETURN", "WAIT_MS=100"))
         stay = self.next_ui_run("controller", rebind_and_back, env_extra=unwritable)
         frames = stay["frames"]
         assert isinstance(frames, list)
@@ -10014,6 +10016,99 @@ class NativePlayerUiTests(unittest.TestCase):
                          {"mouse": True, "sensitivity": 100, "invert_x": False, "invert_y": True,
                           "smoothing": 0},
                          "the switch and the last row's switch both answer at 150% text")
+
+    # The second stick's buttons (#1791): their button, and the page's controls.
+    SECOND_FOCUS = {
+        "open": str(0x4660), "up_previous": str(0x4661), "up_next": str(0x4662),
+        "right_next": str(0x4668), "deadzone_up": str(0x466A), "press_up": str(0x466C),
+        "done": str(0x466D), "aim_target": str(0x466E), "aim_buttons": str(0x466F),
+    }
+
+    @staticmethod
+    def second_trail(run: dict[str, object]) -> list[tuple[str, str, str]]:
+        """(view, second_open, aim_open) as the frames show them, with repeats collapsed."""
+        frames = run["frames"]
+        assert isinstance(frames, list)
+        trail: list[tuple[str, str, str]] = []
+        for frame in frames:
+            state = (frame["view"], frame["second_open"], frame["aim_open"])
+            if not trail or trail[-1] != state:
+                trail.append(state)
+        return trail
+
+    def test_next_ui_second_stick_buttons_with_keyboard_and_controller(self) -> None:
+        """#1791: the second stick's directions get PSP buttons from the player. With CONTROLLER
+        shown, SECOND STICK beside Back opens the page: a button for each direction and the two
+        points, each change in the input profile at once. The mouse aiming settings lead to the
+        same page once the mouse presses buttons. Done, Esc and B return to where it was opened."""
+        second = self.SECOND_FOCUS
+        # From the first binding: the stick card is to the right, and Down from its last control
+        # reaches SECOND STICK or Back: Right then Left ends on SECOND STICK from either.
+        to_button = ("WAIT_MS=100",) + ("KEY_RIGHT",) * 2 + ("KEY_DOWN",) * 7 + (
+            "KEY_RIGHT", "KEY_LEFT", "WAIT_MS=100")
+        fresh = self.next_ui_run("controller", to_button)
+        frames = fresh["frames"]
+        assert isinstance(frames, list)
+        self.assertEqual(self.focus_trail(fresh)[-1], second["open"])
+        self.assertEqual((frames[-1]["second_stick"], frames[-1]["second_points"],
+                          frames[-1]["aim_buttons"]), ("0,0,0,0", "9831,16384", "0"),
+                         "a new profile gives the second stick no button")
+
+        # Up: > twice is the D-pad's down. Right: < once is Select, the last of the list. Then
+        # the dead zone up one step, the press point up one step, and Done.
+        keys = self.next_ui_run(
+            "controller",
+            to_button + ("KEY_RETURN", "WAIT_MS=100", "KEY_RETURN", "KEY_RETURN", "KEY_DOWN",
+                         "KEY_DOWN", "KEY_DOWN", "KEY_LEFT", "KEY_RETURN", "KEY_DOWN", "KEY_RIGHT",
+                         "KEY_RETURN", "KEY_RIGHT", "KEY_RIGHT", "KEY_RETURN", "KEY_DOWN",
+                         "WAIT_MS=100", "KEY_RETURN", "WAIT_MS=100"))
+        self.assertEqual(self.second_trail(keys),
+                         [("controller", "0", "0"), ("controller", "1", "0"),
+                          ("controller", "0", "0")])
+        trail = self.focus_trail(keys)
+        self.assertEqual(trail[trail.index(second["up_next"]) - 1], second["open"],
+                         "the page opens on the first direction")
+        self.assertEqual(trail[-1], second["open"], "Done returns to the button that opened it")
+        self.assertEqual(self.saved_profile(keys)["second_stick"],
+                         {"up": "down", "down": "none", "left": "none", "right": "select",
+                          "deadzone": 11469, "threshold": 18022},
+                         "every change is in the input profile, with no Save step")
+
+        # Esc closes the page and keeps Controls; so does B, which then has to be held to leave.
+        escaped = self.next_ui_run("controller", to_button + (
+            "KEY_RETURN", "WAIT_MS=100", "KEY_RETURN", "WAIT_MS=100", "KEY_ESCAPE", "WAIT_MS=100"))
+        self.assertEqual(self.second_trail(escaped)[-2:],
+                         [("controller", "1", "0"), ("controller", "0", "0")])
+        self.assertEqual(self.focus_trail(escaped)[-1], second["open"])
+        self.assertEqual(self.saved_profile(escaped)["second_stick"]["up"], "up")  # type: ignore[index]
+        pad_to_button = tuple(step.replace("KEY_", "PAD_DPAD_") for step in to_button)
+        pad = self.next_ui_run("controller", pad_to_button + (
+            "PAD_SOUTH", "WAIT_MS=100", "PAD_SOUTH", "WAIT_MS=100", "PAD_EAST", "WAIT_MS=100",
+            "PAD_EAST_HOLD", "WAIT_MS=1400", "PAD_EAST_UP", "WAIT_MS=100"))
+        self.assertEqual(self.second_trail(pad),
+                         [("controller", "0", "0"), ("controller", "1", "0"),
+                          ("controller", "0", "0"), ("settings", "0", "0")])
+
+        # The mouse: its settings' last button makes it press buttons. None is chosen yet, so the
+        # page opens to choose them, over the settings it returns to.
+        aim_open = ("WAIT_MS=100", "KEY_UP", "KEY_RETURN", "WAIT_MS=100", "KEY_DOWN",
+                    "KEY_RIGHT", "KEY_RIGHT", "KEY_DOWN", "KEY_DOWN", "KEY_DOWN", "KEY_DOWN",
+                    "KEY_RIGHT", "KEY_LEFT", "WAIT_MS=100", "KEY_RETURN", "WAIT_MS=100")
+        mouse = self.next_ui_run(
+            "controller",
+            aim_open + ("KEY_RETURN",) + ("KEY_DOWN",) * 5 +
+            ("KEY_RIGHT", "WAIT_MS=100", "KEY_RETURN", "WAIT_MS=100", "KEY_RETURN", "WAIT_MS=100",
+             "KEY_ESCAPE", "WAIT_MS=100"),
+            settings={"text_size": 150}, width=960, height=540)
+        self.assertEqual(self.second_trail(mouse)[-3:],
+                         [("controller", "0", "1"), ("controller", "1", "1"),
+                          ("controller", "0", "1")],
+                         "the buttons open over the mouse aiming settings and close back to them")
+        self.assertIn(second["aim_target"], self.focus_trail(mouse))
+        self.assertEqual(self.focus_trail(mouse)[-1], second["aim_buttons"])
+        saved = self.saved_profile(mouse)
+        self.assertEqual((saved["aim"]["mouse"], saved["aim"]["second_stick"],  # type: ignore[index]
+                          saved["second_stick"]["up"]), (True, True, "up"))  # type: ignore[index]
 
     def test_next_ui_settings_opens_controls_and_esc_returns(self) -> None:
         """Settings > Controls opens the next UI's controller page; Esc comes back.

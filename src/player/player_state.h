@@ -3291,6 +3291,12 @@ void player_app_discard_launch_request(PlayerApp *app);
 void player_app_apply_settings_to_session(const PlayerSettings *settings,
                                           NkRuntimeConfig *config);
 
+/* The mapping a game built before the second stick (#1791) can read. Its runtime refuses a profile
+ * that uses the second stick and would start on the default keys and buttons, so when the profile
+ * at `path` does, `path` becomes a copy for this disc without it, and a log line says so. */
+void player_fit_input_profile_to_runtime(const char *executable_path, const char *disc_id,
+                                         char *path, size_t path_size);
+
 /**
  * Copy the effective host input mapping for `game` into the prepared session's
  * runtime configuration as the NK_INPUT_PROFILE path the child will load.

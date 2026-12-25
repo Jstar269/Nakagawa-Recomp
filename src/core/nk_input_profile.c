@@ -219,6 +219,12 @@ const char *nk_psp_button_name(NkPspButton btn) {
     return "unknown";
 }
 
+/* The second_stick object's direction members, by NkPspStickDir. */
+static const char *const kSecondStickMembers[NK_PSP_STICK_DIR_COUNT] = {
+    [NK_PSP_STICK_UP] = "up", [NK_PSP_STICK_DOWN] = "down",
+    [NK_PSP_STICK_LEFT] = "left", [NK_PSP_STICK_RIGHT] = "right",
+};
+
 NkPspButton nk_psp_button_from_name(const char *name) {
     if (!name) return (NkPspButton)-1;
     for (size_t i = 0; i < sizeof(kPspButtons) / sizeof(kPspButtons[0]); i++) {
@@ -575,6 +581,7 @@ void nk_input_profile_init_default(NkInputProfile *profile) {
     profile->aim.invert_x = false;
     profile->aim.invert_y = false;
     profile->aim.smoothing = 0;
+    nk_input_profile_clear_second_stick(profile);
 
     /* Navigation bindings matching player/main.c */
     profile->nav_bindings[NK_NAV_ACTION_CONFIRM].primary.type = NK_BINDING_HOST_BUTTON;
@@ -911,6 +918,22 @@ NkResult nk_input_profile_validate(
     if (profile->aim.smoothing > NK_AIM_SMOOTHING_MAX) {
         diag_set(diag_buf, diag_buf_sz, "aim smoothing %d out of range [0, %d]",
                  profile->aim.smoothing, NK_AIM_SMOOTHING_MAX);
+        return NK_ERROR_GENERIC;
+    }
+
+    for (int d = 0; d < NK_PSP_STICK_DIR_COUNT; d++) {
+        const int control = profile->second_stick.control[d];
+        if (control != 0 && !nk_second_stick_can_press((NkPspButton)(control - 1))) {
+            diag_set(diag_buf, diag_buf_sz, "second_stick '%s' names no PSP button it can press",
+                     kSecondStickMembers[d]);
+            return NK_ERROR_GENERIC;
+        }
+    }
+    if (profile->second_stick.deadzone < 0 || profile->second_stick.threshold < 1 ||
+        profile->second_stick.deadzone >= profile->second_stick.threshold) {
+        diag_set(diag_buf, diag_buf_sz,
+                 "second_stick deadzone %d must be 0 or more and below the threshold %d",
+                 profile->second_stick.deadzone, profile->second_stick.threshold);
         return NK_ERROR_GENERIC;
     }
 
@@ -1464,7 +1487,7 @@ static bool parse_aim_whole(const JsonNode *aim, const char *key, int lo, int hi
     return true;
 }
 
-static bool parse_aim_node(const JsonNode *aim, NkAimConfig *out,
+static bool parse_aim_node(const JsonNode *aim, int doc_version, NkAimConfig *out,
                            char *diag_buf, size_t diag_buf_sz) {
     if (aim->type != JSON_OBJECT) {
         diag_set(diag_buf, diag_buf_sz, "'aim' must be an object");
@@ -1474,7 +1497,9 @@ static bool parse_aim_node(const JsonNode *aim, NkAimConfig *out,
         const char *key = aim->u.obj.members[i].key;
         if (strcmp(key, "mouse") != 0 && strcmp(key, "sensitivity") != 0 &&
             strcmp(key, "invert_x") != 0 && strcmp(key, "invert_y") != 0 &&
-            strcmp(key, "smoothing") != 0) {
+            strcmp(key, "smoothing") != 0 &&
+            (strcmp(key, "second_stick") != 0 ||
+             doc_version < NK_INPUT_PROFILE_SECOND_STICK_SCHEMA_VERSION)) {
             diag_set(diag_buf, diag_buf_sz, "unknown aim member '%s'", key);
             return false;
         }
@@ -1482,6 +1507,7 @@ static bool parse_aim_node(const JsonNode *aim, NkAimConfig *out,
     int sensitivity = out->sensitivity;
     int smoothing = out->smoothing;
     if (!parse_aim_bool(aim, "mouse", &out->mouse, diag_buf, diag_buf_sz) ||
+        !parse_aim_bool(aim, "second_stick", &out->second_stick, diag_buf, diag_buf_sz) ||
         !parse_aim_bool(aim, "invert_x", &out->invert_x, diag_buf, diag_buf_sz) ||
         !parse_aim_bool(aim, "invert_y", &out->invert_y, diag_buf, diag_buf_sz) ||
         !parse_aim_whole(aim, "sensitivity", NK_AIM_SENSITIVITY_MIN, NK_AIM_SENSITIVITY_MAX,
@@ -1492,6 +1518,49 @@ static bool parse_aim_node(const JsonNode *aim, NkAimConfig *out,
     }
     out->sensitivity = (int16_t)sensitivity;
     out->smoothing = (uint8_t)smoothing;
+    return true;
+}
+
+/* The optional "second_stick" object (schema 8): a PSP button's name or "none" for each of
+ * "up", "down", "left" and "right", and the whole numbers "deadzone" and "threshold". A member
+ * left out keeps its default; nk_input_profile_validate checks the values together. */
+static bool parse_second_stick_node(const JsonNode *node, NkSecondStick *out,
+                                    char *diag_buf, size_t diag_buf_sz) {
+    if (node->type != JSON_OBJECT) {
+        diag_set(diag_buf, diag_buf_sz, "'second_stick' must be an object");
+        return false;
+    }
+    for (size_t i = 0; i < node->u.obj.count; i++) {
+        const char *key = node->u.obj.members[i].key;
+        const JsonNode *value = node->u.obj.members[i].val;
+        int dir = 0;
+        while (dir < NK_PSP_STICK_DIR_COUNT && strcmp(key, kSecondStickMembers[dir]) != 0) dir++;
+        if (dir < NK_PSP_STICK_DIR_COUNT) {
+            if (!value || value->type != JSON_STRING) {
+                diag_set(diag_buf, diag_buf_sz, "second_stick '%s' must be a string", key);
+                return false;
+            }
+            const int btn = (int)nk_psp_button_from_name(value->u.str_val);
+            if (nk_ascii_casecmp(value->u.str_val, "none") != 0 &&
+                (btn < 0 || !nk_second_stick_can_press((NkPspButton)btn))) {
+                diag_set(diag_buf, diag_buf_sz, "second_stick '%s' can't press '%s'", key,
+                         value->u.str_val);
+                return false;
+            }
+            out->control[dir] = (uint8_t)(btn < 0 ? 0 : btn + 1);
+        } else if (strcmp(key, "deadzone") == 0 || strcmp(key, "threshold") == 0) {
+            if (!value || value->type != JSON_NUMBER || !value->u.num.is_integer ||
+                value->u.num.num_val < 0 || value->u.num.num_val > 32767) {
+                diag_set(diag_buf, diag_buf_sz,
+                         "second_stick '%s' must be a whole number from 0 to 32767", key);
+                return false;
+            }
+            *(key[0] == 'd' ? &out->deadzone : &out->threshold) = (int16_t)value->u.num.num_val;
+        } else {
+            diag_set(diag_buf, diag_buf_sz, "unknown second_stick member '%s'", key);
+            return false;
+        }
+    }
     return true;
 }
 
@@ -1729,7 +1798,23 @@ static bool parse_mapping_node(
             nk_input_profile_init_default(out);
             return false;
         }
-        if (!parse_aim_node(aim, &out->aim, diag_buf, diag_buf_sz)) {
+        if (!parse_aim_node(aim, doc_version, &out->aim, diag_buf, diag_buf_sz)) {
+            nk_input_profile_init_default(out);
+            return false;
+        }
+    }
+
+    /* The second stick (schema 8). Absent: it presses nothing. */
+    JsonNode *second = obj_get(node, "second_stick");
+    if (second) {
+        if (doc_version < NK_INPUT_PROFILE_SECOND_STICK_SCHEMA_VERSION) {
+            diag_set(diag_buf, diag_buf_sz,
+                     "schema_version %d cannot carry second_stick (introduced in %d)",
+                     doc_version, NK_INPUT_PROFILE_SECOND_STICK_SCHEMA_VERSION);
+            nk_input_profile_init_default(out);
+            return false;
+        }
+        if (!parse_second_stick_node(second, &out->second_stick, diag_buf, diag_buf_sz)) {
             nk_input_profile_init_default(out);
             return false;
         }
@@ -2228,8 +2313,22 @@ static void write_mapping_body(FILE *f, const NkInputProfile *profile, int inden
 
     if (profile->touch_pad_off) fprintf(f, "%s\"touch_pad\": false,\n", pad);
 
+    /* The second stick (schema 8), only in a document that uses it. */
+    if (nk_input_profile_uses_second_stick(profile)) {
+        fprintf(f, "%s\"second_stick\": {\n", pad);
+        for (int d = 0; d < NK_PSP_STICK_DIR_COUNT; d++) {
+            const int control = profile->second_stick.control[d];
+            fprintf(f, "%s\"%s\": \"%s\",\n", pad2, kSecondStickMembers[d],
+                    control ? nk_psp_button_name((NkPspButton)(control - 1)) : "none");
+        }
+        fprintf(f, "%s\"deadzone\": %d,\n", pad2, profile->second_stick.deadzone);
+        fprintf(f, "%s\"threshold\": %d\n", pad2, profile->second_stick.threshold);
+        fprintf(f, "%s},\n", pad);
+    }
+
     /* Mouse aiming (schema 5). */
     fprintf(f, "%s\"aim\": {\n", pad);
+    if (profile->aim.second_stick) fprintf(f, "%s\"second_stick\": true,\n", pad2);
     fprintf(f, "%s\"mouse\": %s,\n", pad2, profile->aim.mouse ? "true" : "false");
     fprintf(f, "%s\"sensitivity\": %d,\n", pad2, profile->aim.sensitivity);
     fprintf(f, "%s\"invert_x\": %s,\n", pad2, profile->aim.invert_x ? "true" : "false");
@@ -2238,13 +2337,19 @@ static void write_mapping_body(FILE *f, const NkInputProfile *profile, int inden
     fprintf(f, "%s}\n", pad);
 }
 
+int nk_input_profile_needs_schema(const NkInputProfile *profile) {
+    if (nk_input_profile_uses_second_stick(profile)) return NK_INPUT_PROFILE_SECOND_STICK_SCHEMA_VERSION;
+    return profile && profile->touch_pad_off ? NK_INPUT_PROFILE_TOUCH_PAD_SCHEMA_VERSION
+                                             : NK_INPUT_PROFILE_MOUSE_BUTTONS_SCHEMA_VERSION;
+}
+
 int nk_input_profile_file_needs_schema(const NkInputProfileFile *doc) {
-    bool pad_off = doc && doc->global.touch_pad_off;
+    int needs = nk_input_profile_needs_schema(doc ? &doc->global : NULL);
     for (int i = 0; doc && i < doc->title_count; i++) {
-        if (doc->title[i].touch_pad_off) pad_off = true;
+        const int title = nk_input_profile_needs_schema(&doc->title[i]);
+        if (title > needs) needs = title;
     }
-    return pad_off ? NK_INPUT_PROFILE_TOUCH_PAD_SCHEMA_VERSION
-                   : NK_INPUT_PROFILE_MOUSE_BUTTONS_SCHEMA_VERSION;
+    return needs;
 }
 
 /**
@@ -2677,6 +2782,76 @@ uint32_t nk_input_profile_key_buttons(const NkInputProfile *profile, int key) {
         }
     }
     return mask;
+}
+
+bool nk_second_stick_can_press(NkPspButton btn) {
+    return (int)btn >= 0 && (int)btn < NK_PSP_BTN_COUNT && btn != NK_PSP_BTN_HOME &&
+           btn != NK_PSP_BTN_HOLD;
+}
+
+void nk_input_profile_clear_second_stick(NkInputProfile *profile) {
+    if (!profile) return;
+    profile->aim.second_stick = false;
+    memset(&profile->second_stick, 0, sizeof(profile->second_stick));
+    profile->second_stick.deadzone = NK_SECOND_STICK_DEFAULT_DEADZONE;
+    profile->second_stick.threshold = NK_SECOND_STICK_DEFAULT_THRESHOLD;
+}
+
+bool nk_input_profile_uses_second_stick(const NkInputProfile *profile) {
+    if (!profile) return false;
+    const NkSecondStick *second = &profile->second_stick;
+    for (int d = 0; d < NK_PSP_STICK_DIR_COUNT; d++) {
+        if (second->control[d]) return true;
+    }
+    return profile->aim.second_stick || second->deadzone != NK_SECOND_STICK_DEFAULT_DEADZONE ||
+           second->threshold != NK_SECOND_STICK_DEFAULT_THRESHOLD;
+}
+
+void nk_second_stick_axes(const NkInputProfile *profile, NkHostGamepadAxis *x, NkHostGamepadAxis *y) {
+    bool nub_on_right = false;
+    for (int i = 0; profile && i < NK_PSP_AXIS_COUNT; i++) {
+        if (profile->axes[i].host_axis == NK_HOST_AXIS_RIGHTX ||
+            profile->axes[i].host_axis == NK_HOST_AXIS_RIGHTY) nub_on_right = true;
+    }
+    if (x) *x = nub_on_right ? NK_HOST_AXIS_LEFTX : NK_HOST_AXIS_RIGHTX;
+    if (y) *y = nub_on_right ? NK_HOST_AXIS_LEFTY : NK_HOST_AXIS_RIGHTY;
+}
+
+void nk_second_stick_state_reset(NkSecondStickState *state) {
+    if (!state) return;
+    state->held = 0u;
+    state->wait_centre = true;
+}
+
+uint32_t nk_second_stick_buttons(const NkSecondStick *cfg, NkSecondStickState *state, int32_t x,
+                                 int32_t y, uint32_t others) {
+    static const uint32_t opposites[2] = {NK_PSP_BTN_LEFT_BIT | NK_PSP_BTN_RIGHT_BIT,
+                                          NK_PSP_BTN_UP_BIT | NK_PSP_BTN_DOWN_BIT};
+    if (!cfg || !state) return 0u;
+    const int32_t travel[NK_PSP_STICK_DIR_COUNT] = {
+        [NK_PSP_STICK_UP] = -y, [NK_PSP_STICK_DOWN] = y,
+        [NK_PSP_STICK_LEFT] = -x, [NK_PSP_STICK_RIGHT] = x,
+    };
+    uint32_t buttons = 0u;
+    bool centred = true;
+    for (int d = 0; d < NK_PSP_STICK_DIR_COUNT; d++) {
+        if (travel[d] > cfg->deadzone) centred = false;
+    }
+    if (centred) state->wait_centre = false;
+    for (int d = 0; d < NK_PSP_STICK_DIR_COUNT; d++) {
+        const uint8_t bit = (uint8_t)(1u << d);
+        const int32_t past = state->held & bit ? cfg->deadzone : cfg->threshold;
+        if (state->wait_centre || travel[d] <= past) {
+            state->held &= (uint8_t)~bit;
+            continue;
+        }
+        state->held |= bit;
+        if (cfg->control[d]) buttons |= nk_psp_button_bitmask((NkPspButton)(cfg->control[d] - 1));
+    }
+    for (int i = 0; i < 2; i++) {
+        if (((buttons | others) & opposites[i]) == opposites[i]) buttons &= ~opposites[i];
+    }
+    return buttons;
 }
 
 uint32_t nk_input_profile_eval_navigation(

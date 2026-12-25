@@ -699,6 +699,101 @@ static void test_mouse_aim_settings(void) {
  * it opens and closes, it is the keyboard and mouse's to reset, and what it sets
  * is what a launched game is handed and what moves that game's stick.
  * -------------------------------------------------------------------------- */
+/* The second stick's buttons on the Controls page (#1791). */
+static void test_second_stick_page(void) {
+    printf("[INPUT_SETTINGS_TEST] Second stick page: choosing, steps, reset, a game's own (#1791)...\n");
+    InputSettingsState state;
+    char diag[NK_INPUT_DIAGNOSTIC_MAX_LEN];
+    char path[512];
+    snprintf(path, sizeof(path), "%s/second_stick_profile.json", native_test_get_root());
+    remove(path);
+    input_settings_init(&state);
+    snprintf(state.profile_path, sizeof(state.profile_path), "%s", path);
+
+    /* None at first; > goes through every button a direction may press, once, and round to none. */
+    assert(!input_settings_second_stick_on(&state) &&
+           input_settings_second_stick_button(&state, NK_PSP_STICK_UP) == NULL);
+    uint32_t seen = 0u;
+    for (int i = 0; i < NK_PSP_BTN_COUNT - 2; i++) {
+        assert(input_settings_step_second_stick_button(&state, NK_PSP_STICK_UP, 1));
+        const int control = state.profile.second_stick.control[NK_PSP_STICK_UP];
+        assert(control > 0 && nk_second_stick_can_press((NkPspButton)(control - 1)));
+        assert((seen & (1u << control)) == 0u);
+        seen |= 1u << control;
+        assert(strcmp(input_settings_second_stick_button(&state, NK_PSP_STICK_UP),
+                      input_settings_control_name(control - 1)) == 0);
+        /* < goes back to where it was. */
+        assert(input_settings_step_second_stick_button(&state, NK_PSP_STICK_UP, -1) &&
+               input_settings_step_second_stick_button(&state, NK_PSP_STICK_UP, 1) &&
+               state.profile.second_stick.control[NK_PSP_STICK_UP] == control);
+    }
+    assert(input_settings_second_stick_on(&state) && state.dirty);
+    assert(input_settings_step_second_stick_button(&state, NK_PSP_STICK_UP, 1) &&
+           !input_settings_second_stick_on(&state));
+    assert(!input_settings_step_second_stick_button(&state, (NkPspStickDir)4, 1) &&
+           !input_settings_step_second_stick_button(NULL, NK_PSP_STICK_UP, 1));
+
+    /* The two points, in steps of 5%, never touch, and a corner still presses both ways. */
+    int steps = 0;
+    while (input_settings_step_second_stick_deadzone(&state, 1)) steps++;
+    assert(steps == 3 && state.profile.second_stick.deadzone * 100 / 32767 == 45);
+    assert(!input_settings_step_second_stick_threshold(&state, -1));
+    while (input_settings_step_second_stick_threshold(&state, 1)) {}
+    assert(state.profile.second_stick.threshold * 100 / 32767 == 70 &&
+           state.profile.second_stick.threshold < 23170);
+    assert(input_settings_step_second_stick_deadzone(&state, 1));
+    while (input_settings_step_second_stick_deadzone(&state, -1)) {}
+    assert(state.profile.second_stick.deadzone * 100 / 32767 == 5);
+    while (input_settings_step_second_stick_threshold(&state, -1)) {}
+    assert(state.profile.second_stick.threshold * 100 / 32767 == 10);
+    assert(nk_input_profile_validate(&state.profile, diag, sizeof(diag)) == NK_OK);
+    /* Back up the same way, onto the defaults. */
+    for (int i = 0; i < 8; i++) assert(input_settings_step_second_stick_threshold(&state, 1));
+    for (int i = 0; i < 5; i++) assert(input_settings_step_second_stick_deadzone(&state, 1));
+    assert(!nk_input_profile_uses_second_stick(&state.profile));
+
+    /* The mouse on the buttons opens them while none is chosen, and only then. */
+    input_settings_open_aim(&state);
+    input_settings_toggle_aim_second_stick(&state);
+    assert(state.profile.aim.second_stick && input_settings_second_stick_is_open(&state) &&
+           input_settings_aim_is_open(&state));
+    assert(input_settings_step_second_stick_button(&state, NK_PSP_STICK_LEFT, 1));
+    input_settings_close_second_stick(&state);
+    assert(!input_settings_second_stick_is_open(&state) && input_settings_aim_is_open(&state));
+    input_settings_toggle_aim_second_stick(&state);
+    input_settings_toggle_aim_second_stick(&state);
+    assert(state.profile.aim.second_stick && !input_settings_second_stick_is_open(&state));
+
+    /* Written with the mapping, and read back by a new run; the page opens on the mapping. */
+    input_settings_open_second_stick(&state);
+    assert(input_settings_flush(&state) == NK_OK && !input_settings_second_stick_is_open(&state));
+    InputSettingsState again;
+    input_settings_init(&again);
+    assert(input_settings_load(&again, path) == NK_OK);
+    assert(again.profile.second_stick.control[NK_PSP_STICK_LEFT] == NK_PSP_BTN_UP + 1 &&
+           again.profile.aim.second_stick);
+
+    /* One game's own: it starts from the global one, and its changes stay its own. */
+    assert(input_settings_set_scope(&again, "TEST00005"));
+    assert(input_settings_step_second_stick_button(&again, NK_PSP_STICK_RIGHT, 1));
+    assert(input_settings_set_scope(&again, NULL));
+    assert(again.profile.second_stick.control[NK_PSP_STICK_RIGHT] == 0);
+    assert(input_settings_resolve_for_disc(&again, "TEST00005", diag, sizeof(diag))
+               ->second_stick.control[NK_PSP_STICK_RIGHT] == NK_PSP_BTN_UP + 1);
+
+    /* The controller's defaults clear the second stick, the keyboard and mouse's what the mouse
+       does; neither touches the other's. */
+    input_settings_set_device(&again, INPUT_DEVICE_KEYBOARD);
+    input_settings_reset_device_to_defaults(&again);
+    assert(!again.profile.aim.second_stick && input_settings_second_stick_on(&again));
+    again.profile.aim.second_stick = true;
+    input_settings_set_device(&again, INPUT_DEVICE_CONTROLLER);
+    input_settings_reset_device_to_defaults(&again);
+    assert(again.profile.aim.second_stick && !input_settings_second_stick_on(&again));
+    remove(path);
+    printf("[INPUT_SETTINGS_TEST] Second stick page PASSED!\n");
+}
+
 static void test_mouse_aim_page(void) {
     printf("[INPUT_SETTINGS_TEST] Mouse aiming page: steps, open and close, reset, handoff (#1791)...\n");
     InputSettingsState state;
@@ -3097,6 +3192,7 @@ int main(void) {
     test_reset_to_defaults();
     test_mouse_aim_settings();
     test_mouse_aim_page();
+    test_second_stick_page();
     test_save_load_roundtrip();
     test_sr_padscript_semantics_untouched();
     test_env_clearing_consistency();

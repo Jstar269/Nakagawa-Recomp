@@ -485,6 +485,10 @@ typedef enum { FLOW_NONE = 0, FLOW_BUILD, FLOW_BUILT, FLOW_BUILD_PARTS, FLOW_CON
                /* Mouse aiming (#1791): its settings off and at their defaults, on with the
                   widest value every row can show, and the keyboard keys with aiming on. */
                 FLOW_CONTROLLER_AIM, FLOW_CONTROLLER_AIM_ON, FLOW_CONTROLLER_KEYS_AIM_ON,
+               /* The mouse pressing buttons, and the second stick's buttons (#1791): at their
+                  defaults, and a game's own with the widest value every row can show. */
+               FLOW_CONTROLLER_AIM_BUTTONS, FLOW_CONTROLLER_SECOND, FLOW_CONTROLLER_SECOND_ON,
+               FLOW_CONTROLLER_SECOND_MOUSE,
                FLOW_PAGE_ACE_OFFER,
                /* The library's Back question (#5343), at its longest. */
                FLOW_PAGE_LEAVE, FLOW_PAGE_ADD_BUILD, FLOW_PAGE_UPDATE_QUESTION,
@@ -1142,12 +1146,16 @@ static PlayerUiAction draw_controller_case(NkUi *ui, FlowCase which) {
     PlayerUiControllerModel pad;
     /* The keyboard keys: a game's own with Start waiting, or the global ones with aiming on. */
     bool keys = which == FLOW_CONTROLLER_KEYS || which == FLOW_CONTROLLER_KEYS_AIM_ON;
-    bool aim_page = which == FLOW_CONTROLLER_AIM || which == FLOW_CONTROLLER_AIM_ON;
+    bool aim_page = which == FLOW_CONTROLLER_AIM || which == FLOW_CONTROLLER_AIM_ON ||
+                    which == FLOW_CONTROLLER_AIM_BUTTONS;
+    bool second_page = which == FLOW_CONTROLLER_SECOND || which == FLOW_CONTROLLER_SECOND_ON ||
+                       which == FLOW_CONTROLLER_SECOND_MOUSE;
     memset(&pad, 0, sizeof(pad));
     pad.page = which == FLOW_CALIBRATE_REST ? PLAYER_UI_CONTROLLER_PAGE_CALIBRATE_REST
         : which == FLOW_CALIBRATE_EXTREMES ? PLAYER_UI_CONTROLLER_PAGE_CALIBRATE_EXTREMES
         : which == FLOW_CALIBRATE_RESULT ? PLAYER_UI_CONTROLLER_PAGE_CALIBRATE_RESULT
         : aim_page ? PLAYER_UI_CONTROLLER_PAGE_AIM
+        : second_page ? PLAYER_UI_CONTROLLER_PAGE_SECOND_STICK
         : PLAYER_UI_CONTROLLER_PAGE_MAPPING;
     for (size_t i = 0u; i < PLAYER_UI_CONTROLLER_BUTTONS; ++i) {
         pad.names[i] = k_pad_names[i];
@@ -1175,6 +1183,14 @@ static PlayerUiAction draw_controller_case(NkUi *ui, FlowCase which) {
     pad.aim = "Mouse aim: Off";
     pad.aim_speed = "Speed 100%";
     pad.aim_smoothing = "Smoothing 0%";
+    /* And the second stick with no button. */
+    pad.second_stick = "Second stick: Off";
+    pad.second_buttons[0] = "Up: None";
+    pad.second_buttons[1] = "Down: None";
+    pad.second_buttons[2] = "Left: None";
+    pad.second_buttons[3] = "Right: None";
+    pad.second_deadzone = "Dead zone 30%";
+    pad.second_press = "Press at 50%";
     pad.live[0] = "Stick  -32768,  32767";
     pad.live[1] = "PSP      0, 255  moving";
     pad.live[2] = "Triggers L 32767  R 0";
@@ -1208,7 +1224,20 @@ static PlayerUiAction draw_controller_case(NkUi *ui, FlowCase which) {
         pad.aim = "Mouse aim: On";
         pad.aim_on = true;
         pad.status = "Choose a control, then press its key. Changes save as you make them.";
-    } else if (which == FLOW_CONTROLLER_AIM_ON) {
+    } else if (which == FLOW_CONTROLLER_SECOND_ON || which == FLOW_CONTROLLER_SECOND_MOUSE) {
+        pad.scope = "TEST00005 only";
+        pad.scope_title = true;
+        pad.second_stick = "Second stick: On";
+        pad.second_stick_left = which == FLOW_CONTROLLER_SECOND_ON;
+        pad.second_stick_for_mouse = pad.keyboard = which == FLOW_CONTROLLER_SECOND_MOUSE;
+        pad.second_buttons[0] = "Up: L trigger (L1)";
+        pad.second_buttons[1] = "Down: R trigger (R1)";
+        pad.second_buttons[2] = "Left: D-pad right";
+        pad.second_buttons[3] = "Right: R trigger (R1)";
+        pad.second_deadzone = "Dead zone 65%";
+        pad.second_press = "Press at 70%";
+    } else if (which == FLOW_CONTROLLER_AIM_ON || which == FLOW_CONTROLLER_AIM_BUTTONS) {
+        pad.aim_buttons = which == FLOW_CONTROLLER_AIM_BUTTONS;
         /* A game's own mapping with every row at its widest: the top speed and smoothing
            (NK_AIM_SENSITIVITY_MAX, NK_AIM_SMOOTHING_MAX) and both directions inverted. */
         pad.keyboard = true;
@@ -2198,7 +2227,8 @@ static PlayerUiAction draw_flow_case(NkUi *ui, FlowCase which) {
         return player_ui_screen_error(ui, &error);
     }
     if (which == FLOW_CONTROLLER_AIM || which == FLOW_CONTROLLER_AIM_ON ||
-        which == FLOW_CONTROLLER_KEYS_AIM_ON) {
+        which == FLOW_CONTROLLER_KEYS_AIM_ON ||
+        (which >= FLOW_CONTROLLER_AIM_BUTTONS && which <= FLOW_CONTROLLER_SECOND_MOUSE)) {
         return draw_controller_case(ui, which);
     }
     if (which >= FLOW_PAGE_LIBRARY) return draw_page_case(ui, which);
@@ -7388,6 +7418,7 @@ static void test_controller_back_prompt(void) {
         {FLOW_CONTROLLER_KEYS, NK_UI_PROMPT_LETTERS_A_SOUTH, "\"CANCEL\""},
         {FLOW_CONTROLLER_KEYS, NK_UI_PROMPT_KEYCAPS, "\"CANCEL\""},
         {FLOW_CONTROLLER_AIM, NK_UI_PROMPT_LETTERS_A_SOUTH, "\"BACK TO THE KEYS\""},
+        {FLOW_CONTROLLER_SECOND, NK_UI_PROMPT_LETTERS_A_SOUTH, "\"BACK TO CONTROLS\""},
         {FLOW_CALIBRATE_REST, NK_UI_PROMPT_LETTERS_A_SOUTH, "\"CANCEL\""}
     };
     static char dump[CASE_DUMP_CAP];
@@ -7876,9 +7907,13 @@ static void test_controller_touch_pad(void) {
                   flow_focus_after_moves(FLOW_CONTROLLER_GAME, pad_id, left, 1u) ==
                       PLAYER_UI_ID_CONTROLLER_SHOW_KEYBOARD,
               "Left and Right do not move between Keyboard and the touch pad");
-        CHECK(flow_focus_after_moves(FLOW_CONTROLLER_GAME, PLAYER_UI_ID_CONTROLLER_CALIBRATE, down,
-                                     1u) == PLAYER_UI_ID_CONTROLLER_BACK,
-              "Down from Calibrate no longer reaches Back with the touch pad button shown");
+        {
+            NkUiId below = flow_focus_after_moves(FLOW_CONTROLLER_GAME,
+                                                  PLAYER_UI_ID_CONTROLLER_CALIBRATE, down, 1u);
+            CHECK(below == PLAYER_UI_ID_CONTROLLER_BACK || below == PLAYER_UI_ID_CONTROLLER_SECOND_OPEN,
+                  "Down from Calibrate no longer reaches the second stick button or Back with the "
+                  "touch pad button shown");
+        }
         CHECK(flow_case_shows(FLOW_CONTROLLER_GAME, 960, 540, "Quit to library, then Settings > Controls.") == !on,
               "the touch pad hint does not show exactly when the pad is Off");
     }
@@ -8580,6 +8615,146 @@ static void test_controller_mouse_aim(void) {
                                        "MOUSE AIM: ON", NULL, NULL) &&
                       hint_bar_whole(FLOW_CONTROLLER_KEYS, w, h) &&
                       hint_bar_whole(FLOW_CONTROLLER_KEYS_AIM_ON, w, h),
+                  message);
+        }
+    }
+    g_flow_text_size_pct = saved_text_size_pct;
+}
+
+/* The second stick's buttons (#1791): the controller buttons' own page, also reached from the
+   mouse aiming settings, where the mouse can press them instead of moving the stick. */
+static void test_controller_second_stick(void) {
+    static char dump[CASE_DUMP_CAP];
+    static const struct { NkUiId id; PlayerUiControllerOp op; const char *what; } points[] = {
+        {PLAYER_UI_ID_CONTROLLER_SECOND_DEADZONE_DOWN, PLAYER_UI_CONTROLLER_SECOND_DEADZONE_DOWN,
+         "minus makes the second stick's dead zone smaller"},
+        {PLAYER_UI_ID_CONTROLLER_SECOND_DEADZONE_UP, PLAYER_UI_CONTROLLER_SECOND_DEADZONE_UP,
+         "plus makes the second stick's dead zone larger"},
+        {PLAYER_UI_ID_CONTROLLER_SECOND_PRESS_DOWN, PLAYER_UI_CONTROLLER_SECOND_PRESS_DOWN,
+         "minus lets a direction press earlier"},
+        {PLAYER_UI_ID_CONTROLLER_SECOND_PRESS_UP, PLAYER_UI_CONTROLLER_SECOND_PRESS_UP,
+         "plus lets a direction press later"},
+        {PLAYER_UI_ID_CONTROLLER_SECOND_DONE, PLAYER_UI_CONTROLLER_SECOND_DONE,
+         "Done closes the second stick's buttons"}
+    };
+    static const FlowCase pages[] = {FLOW_CONTROLLER_SECOND, FLOW_CONTROLLER_SECOND_ON,
+                                     FLOW_CONTROLLER_SECOND_MOUSE};
+    static const char *const words[][8] = {
+        {"SECOND STICK \xC2\xB7 GLOBAL MAPPING", "controller's right stick", "Up: None", "Down: None",
+         "Left: None", "Right: None", "Dead zone 30%", "Press at 50%"},
+        {"SECOND STICK \xC2\xB7 TEST00005 ONLY", "controller's left stick", "Up: L trigger (L1)",
+         "Down: R trigger (R1)", "Left: D-pad right", "Right: R trigger (R1)", "Dead zone 65%",
+         "Press at 70%"},
+        {"SECOND STICK \xC2\xB7 TEST00005 ONLY", "The mouse and the", "Up: L trigger (L1)",
+         "Down: R trigger (R1)", "Left: D-pad right", "Right: R trigger (R1)", "Dead zone 65%",
+         "Press at 70%"}
+    };
+    static const char *const aim_words[] = {
+        "In a game, the mouse", "starts.", "Speed 1000%", "Invert up and down", "DONE",
+        "MOUSE PRESSES BUTTONS", "CHOOSE BUTTONS"
+    };
+    static const struct { int w; int h; } sizes[] = {
+        {1280, 720}, {960, 540}, {1366, 705}, {853, 480}, {1920, 1080}
+    };
+    static const int text_sizes[] = {100, 125, 150};
+    static const NkUiNavDir down[] = {NK_UI_DIR_DOWN, NK_UI_DIR_DOWN, NK_UI_DIR_DOWN,
+                                      NK_UI_DIR_DOWN, NK_UI_DIR_DOWN};
+    static const NkUiNavDir right[] = {NK_UI_DIR_RIGHT, NK_UI_DIR_RIGHT};
+    int saved_text_size_pct = g_flow_text_size_pct;
+    NkUiId at;
+
+    CHECK(controller_op_is(activate_flow_button(PLAYER_UI_ID_CONTROLLER_SECOND_OPEN, FLOW_CONTROLLER),
+                           PLAYER_UI_CONTROLLER_SECOND_OPEN, 0u),
+          "the controller buttons' second stick button opens its page");
+    CHECK(activate_flow_button(PLAYER_UI_ID_CONTROLLER_SECOND_OPEN, FLOW_CONTROLLER_KEYS_AIM_ON).kind ==
+              PLAYER_UI_ACTION_NONE,
+          "the keyboard keys have no second stick button");
+    for (size_t p = 0u; p < sizeof(pages) / sizeof(pages[0]); ++p) {
+        for (size_t d = 0u; d < PLAYER_UI_CONTROLLER_STICK_KEYS; ++d) {
+            const NkUiId id = (NkUiId)(PLAYER_UI_ID_CONTROLLER_SECOND_BUTTONS + d * 2u);
+            CHECK(controller_op_is(activate_flow_button(id, pages[p]),
+                                   PLAYER_UI_CONTROLLER_SECOND_PREVIOUS, d) &&
+                      controller_op_is(activate_flow_button(id + 1u, pages[p]),
+                                       PLAYER_UI_CONTROLLER_SECOND_NEXT, d),
+                  "each direction's < and > choose its button");
+        }
+        for (size_t i = 0u; i < sizeof(points) / sizeof(points[0]); ++i) {
+            CHECK(controller_op_is(activate_flow_button(points[i].id, pages[p]), points[i].op, 0u),
+                  points[i].what);
+        }
+        CHECK(activate_flow_button(PLAYER_UI_ID_CONTROLLER_RESET, pages[p]).kind ==
+                  PLAYER_UI_ACTION_NONE,
+              "the second stick's buttons replace the cards and their controls");
+    }
+    /* The mouse aiming settings say what the mouse does, and offer the buttons once it presses. */
+    CHECK(controller_op_is(activate_flow_button(PLAYER_UI_ID_CONTROLLER_AIM_TARGET, FLOW_CONTROLLER_AIM),
+                           PLAYER_UI_CONTROLLER_AIM_TARGET, 0u) &&
+              controller_op_is(activate_flow_button(PLAYER_UI_ID_CONTROLLER_AIM_TARGET,
+                                                    FLOW_CONTROLLER_AIM_BUTTONS),
+                               PLAYER_UI_CONTROLLER_AIM_TARGET, 0u) &&
+              controller_op_is(activate_flow_button(PLAYER_UI_ID_CONTROLLER_AIM_BUTTONS,
+                                                    FLOW_CONTROLLER_AIM_BUTTONS),
+                               PLAYER_UI_CONTROLLER_SECOND_OPEN, 0u) &&
+              activate_flow_button(PLAYER_UI_ID_CONTROLLER_AIM_BUTTONS, FLOW_CONTROLLER_AIM).kind ==
+                  PLAYER_UI_ACTION_NONE,
+          "the mouse moves the stick or presses buttons, and only then are they offered");
+    CHECK(dump_flow_case(FLOW_CONTROLLER_AIM, dump, sizeof(dump)) &&
+              dump_has_element(dump, PLAYER_UI_ID_CONTROLLER_AIM_TARGET, "TEXT",
+                               "MOUSE MOVES THE STICK", NULL, NULL),
+          "by default the mouse moves the stick");
+
+    /* Down goes row by row to Done; Left and Right stay in a row, also across the two points. */
+    for (unsigned n = 1u; n < PLAYER_UI_CONTROLLER_STICK_KEYS; ++n) {
+        at = flow_focus_after_moves(FLOW_CONTROLLER_SECOND, PLAYER_UI_ID_CONTROLLER_SECOND_BUTTONS,
+                                    down, n);
+        CHECK(at == (NkUiId)(PLAYER_UI_ID_CONTROLLER_SECOND_BUTTONS + n * 2u),
+              "Down goes to the next direction");
+    }
+    CHECK(flow_focus_after_moves(FLOW_CONTROLLER_SECOND, PLAYER_UI_ID_CONTROLLER_SECOND_BUTTONS,
+                                 down, 4u) == PLAYER_UI_ID_CONTROLLER_SECOND_DEADZONE_DOWN &&
+              flow_focus_after_moves(FLOW_CONTROLLER_SECOND, PLAYER_UI_ID_CONTROLLER_SECOND_BUTTONS,
+                                     down, 5u) == PLAYER_UI_ID_CONTROLLER_SECOND_DONE &&
+              flow_focus_after_moves(FLOW_CONTROLLER_SECOND,
+                                     PLAYER_UI_ID_CONTROLLER_SECOND_DEADZONE_DOWN, right, 2u) ==
+                  PLAYER_UI_ID_CONTROLLER_SECOND_PRESS_DOWN,
+          "Down goes on through the two points to Done, and Right from one point to the other");
+    at = flow_focus_after_moves(FLOW_CONTROLLER, PLAYER_UI_ID_CONTROLLER_SECOND_OPEN, right, 1u);
+    CHECK(at == PLAYER_UI_ID_CONTROLLER_BACK, "the second stick button is beside Back");
+
+    for (size_t t = 0u; t < sizeof(text_sizes) / sizeof(text_sizes[0]); ++t) {
+        g_flow_text_size_pct = text_sizes[t];
+        for (size_t s = 0u; s < sizeof(sizes) / sizeof(sizes[0]); ++s) {
+            const int w = sizes[s].w, h = sizes[s].h;
+            char message[200];
+            for (size_t p = 0u; p < sizeof(pages) / sizeof(pages[0]); ++p) {
+                (void)snprintf(message, sizeof(message),
+                               "the second stick's page %u fits a %d x %d window at %d%% text",
+                               (unsigned)p, w, h, text_sizes[t]);
+                CHECK(flow_case_fits(pages[p], w, h, dump, sizeof(dump)) && hint_bar_whole(pages[p], w, h),
+                      message);
+                for (size_t i = 0u; i < sizeof(words[p]) / sizeof(words[p][0]); ++i) {
+                    (void)snprintf(message, sizeof(message),
+                                   "the second stick's page %u shows \"%s\" at %d x %d, %d%% text",
+                                   (unsigned)p, words[p][i], w, h, text_sizes[t]);
+                    CHECK(flow_case_shows(pages[p], w, h, words[p][i]), message);
+                }
+                CHECK(flow_case_shows(pages[p], w, h, "starts."), "the lead is not cut short");
+            }
+            for (size_t i = 0u; i < sizeof(aim_words) / sizeof(aim_words[0]); ++i) {
+                (void)snprintf(message, sizeof(message),
+                               "the mouse pressing buttons shows \"%s\" at %d x %d, %d%% text",
+                               aim_words[i], w, h, text_sizes[t]);
+                CHECK(flow_case_shows(FLOW_CONTROLLER_AIM_BUTTONS, w, h, aim_words[i]), message);
+            }
+            (void)snprintf(message, sizeof(message),
+                           "the controller buttons fit a %d x %d window at %d%% text with the second "
+                           "stick button and Back whole", w, h, text_sizes[t]);
+            CHECK(flow_case_fits(FLOW_CONTROLLER_AIM_BUTTONS, w, h, dump, sizeof(dump)) &&
+                      hint_bar_whole(FLOW_CONTROLLER_AIM_BUTTONS, w, h) &&
+                      flow_case_fits(FLOW_CONTROLLER_GAME, w, h, dump, sizeof(dump)) &&
+                      dump_has_element(dump, PLAYER_UI_ID_CONTROLLER_SECOND_OPEN, "TEXT",
+                                       "SECOND STICK: OFF", NULL, NULL) &&
+                      dump_has_element(dump, PLAYER_UI_ID_CONTROLLER_BACK, "TEXT", "BACK", NULL, NULL),
                   message);
         }
     }
@@ -17171,6 +17346,9 @@ static int capture_screens(const char *directory) {
              PLAYER_UI_ID_CONTROLLER_CALIBRATION_PRIMARY},
             {FLOW_CALIBRATE_RESULT, "controller-calibrate-result",
              PLAYER_UI_ID_CONTROLLER_CALIBRATION_PRIMARY},
+            {FLOW_CONTROLLER_AIM_BUTTONS, "controller-mouse-buttons", PLAYER_UI_ID_CONTROLLER_AIM_BUTTONS},
+            {FLOW_CONTROLLER_SECOND_ON, "controller-second-stick",
+             PLAYER_UI_ID_CONTROLLER_SECOND_BUTTONS + 1u},
             {FLOW_DEVLOG, "developer-log", PLAYER_UI_ID_DEVELOPER_LOG_CLOSE},
             /* #2245 and #2151: the fullest Enhanced page, and with the render notice. */
             {FLOW_PAGE_TITLE_ENHANCED, "title-enhanced-full", PLAYER_UI_ID_TITLE_PRIMARY},
@@ -23702,6 +23880,7 @@ int main(int argc, char **argv) {
     test_controller_and_developer_log_pages();
     test_controller_keyboard_page();
     test_controller_mouse_aim();
+    test_controller_second_stick();
     test_build_cache_up_down_reach_every_control();
     test_controller_confirm_button();
     test_controller_setup_page();

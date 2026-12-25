@@ -1496,13 +1496,14 @@ static bool s_pad_select_held;
 /* B on the Controls page's buttons: a short press is only shown there, a held one goes back. */
 static NkPadHold s_pad_back_hold;
 
-/* The Controls page itself, not a calibration step, the mouse aiming settings or a control
-   waiting to be bound: there B has its own meaning. */
+/* The Controls page itself, not a calibration step, the mouse aiming settings, the second stick's
+   buttons or a control waiting to be bound: there B has its own meaning. */
 static bool player_controls_buttons_shown(const PlayerApp *app) {
     return app->active_view == VIEW_CONTROLLER_SETTINGS &&
            !input_settings_is_capturing(&app->input_settings) &&
            !input_settings_is_calibrating(&app->input_settings) &&
            !input_settings_aim_is_open(&app->input_settings) &&
+           !input_settings_second_stick_is_open(&app->input_settings) &&
            !input_settings_pad_setup_active(&app->input_settings);
 }
 
@@ -1521,6 +1522,8 @@ static void player_go_back(PlayerApp *app, SDL_Window *window, bool *running,
             input_settings_pad_setup_cancel(&app->input_settings);
         } else if (input_settings_is_calibrating(&app->input_settings)) {
             input_settings_cancel_calibration(&app->input_settings);
+        } else if (input_settings_second_stick_is_open(&app->input_settings)) {
+            input_settings_close_second_stick(&app->input_settings);
         } else if (input_settings_aim_is_open(&app->input_settings)) {
             /* The mouse aiming settings (#1791) go back to the keys they opened from. */
             input_settings_close_aim(&app->input_settings);
@@ -3686,6 +3689,25 @@ static void player_ui_controller_apply(PlayerApp *app, PlayerUiControllerOp op,
             break;
         case PLAYER_UI_CONTROLLER_AIM_INVERT_Y:
             (void)input_settings_toggle_aim_invert(input, NK_PSP_AXIS_ANALOG_Y);
+            break;
+        /* The second stick's buttons (#1791), written the same way. */
+        case PLAYER_UI_CONTROLLER_AIM_TARGET: input_settings_toggle_aim_second_stick(input); break;
+        case PLAYER_UI_CONTROLLER_SECOND_OPEN: input_settings_open_second_stick(input); break;
+        case PLAYER_UI_CONTROLLER_SECOND_DONE: input_settings_close_second_stick(input); break;
+        case PLAYER_UI_CONTROLLER_SECOND_PREVIOUS:
+        case PLAYER_UI_CONTROLLER_SECOND_NEXT:
+            (void)input_settings_step_second_stick_button(
+                input, (NkPspStickDir)control, op == PLAYER_UI_CONTROLLER_SECOND_NEXT ? 1 : -1);
+            break;
+        case PLAYER_UI_CONTROLLER_SECOND_DEADZONE_DOWN:
+        case PLAYER_UI_CONTROLLER_SECOND_DEADZONE_UP:
+            (void)input_settings_step_second_stick_deadzone(
+                input, op == PLAYER_UI_CONTROLLER_SECOND_DEADZONE_UP ? 1 : -1);
+            break;
+        case PLAYER_UI_CONTROLLER_SECOND_PRESS_DOWN:
+        case PLAYER_UI_CONTROLLER_SECOND_PRESS_UP:
+            (void)input_settings_step_second_stick_threshold(
+                input, op == PLAYER_UI_CONTROLLER_SECOND_PRESS_UP ? 1 : -1);
             break;
         case PLAYER_UI_CONTROLLER_BACK:
         case PLAYER_UI_CONTROLLER_CLOSE:

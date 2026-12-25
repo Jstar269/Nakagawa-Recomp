@@ -2570,6 +2570,14 @@ static uint32_t       s_claim_saved_pulse, s_claim_saved_pad_pulse;
 static float          s_mouse_fx, s_mouse_fy;
 static NkAimState     s_aim_state;
 static bool           s_mouse_captured;
+/* The second stick's buttons (#1791): what the controller's stick and the mouse hold, the pad the
+ * stick is of, and the buttons of the last poll, so a new one is also a pulse. */
+static NkSecondStickState s_second_stick, s_second_mouse;
+static SDL_JoystickID s_second_pad;
+static uint32_t       s_second_buttons;
+/* The window lost the focus and did not get it back: the pointer is not the game's, and a mouse
+ * that only passes over the window aims at nothing. */
+static bool           s_window_unfocused;
 /* The mouse buttons the game has seen pressed (#1791), one bit per NK_HOST_KEY_MOUSE_* key:
  * set by a press the game had the input for, cleared by its release (wherever it went) and by
  * a focus loss, so a click made for a menu or the overlay is never held for the game, and no
@@ -2969,6 +2977,36 @@ static void touch_pad_watch_controller(const NkInputProfile *prof, const int16_t
     if (used && !s_app_background) touch_pad_controller_used();
 }
 
+/* The buttons the second stick holds in this poll (#1791), beside `others`, the ones every other
+ * input holds. `axes` are the controller's, NULL without one; `mouse_x` and `mouse_y` are the
+ * mouse's deflection of a nub, -127 to 127. A script (no profile) and the on-screen keyboard get
+ * none. A stick that is pushed while the focus goes, while the keyboard is open or as another
+ * controller takes over presses nothing until it was back in the middle. */
+static uint32_t second_stick_poll(const NkInputProfile *profile, const int16_t *axes, int mouse_x,
+                                  int mouse_y, uint32_t others) {
+    const SDL_JoystickID pad = axes && s_pad ? SDL_GetGamepadID(s_pad) : 0;
+    uint32_t now = 0u;
+    if (pad != s_second_pad || s_text_claim) nk_second_stick_state_reset(&s_second_stick);
+    s_second_pad = pad;
+    if (profile && !s_text_claim) {
+        if (axes) {
+            NkHostGamepadAxis x, y;
+            nk_second_stick_axes(profile, &x, &y);
+            now = nk_second_stick_buttons(&profile->second_stick, &s_second_stick, axes[x], axes[y], others);
+        }
+        /* A press with the stick is play with the controller (#5860), as its buttons are. */
+        if ((now & ~s_second_buttons) && !s_app_background) touch_pad_controller_used();
+        now |= nk_second_stick_buttons(&profile->second_stick, &s_second_mouse, mouse_x * 32767 / 127,
+                                       mouse_y * 32767 / 127, others | now);
+    } else {
+        memset(&s_second_mouse, 0, sizeof s_second_mouse);
+    }
+    /* A new press is a pulse too, so one shorter than the time between two reads still counts. */
+    if (!s_claim_sink) s_button_pulse |= now & ~s_second_buttons;
+    s_second_buttons = now;
+    return now;
+}
+
 int sdl3vk_touch_pad_setting(const char *value) {
     return !(value && (strcmp(value, "0") == 0 || SDL_strcasecmp(value, "off") == 0));
 }
@@ -3246,6 +3284,7 @@ static void poll_input_on_this_stack(void *arg) {
                 if (!s_claim_sink) nk_input_gate_claim(&s_gate);
                 s_mouse_held = 0;
                 aim_reset();
+                nk_second_stick_state_reset(&s_second_stick);
                 away_in_poll = 1;
                 away_since_ns = ev.common.timestamp > last_poll_end_ns ? ev.common.timestamp
                                                                        : last_poll_end_ns;
@@ -3317,7 +3356,10 @@ static void poll_input_on_this_stack(void *arg) {
             aim_reset();
             nk_touch_controls_init(&s_touch);
             s_mouse_held = 0;
+            nk_second_stick_state_reset(&s_second_stick);
+            s_window_unfocused = true;
             break;
+        case SDL_EVENT_WINDOW_FOCUS_GAINED: s_window_unfocused = false; break;
         case SDL_EVENT_MOUSE_BUTTON_UP: {
             /* A release counts wherever the press went, so no click stays held. A tap or a pen
              * lifting is not a mouse button letting go. */
@@ -3479,6 +3521,8 @@ static void poll_input_on_this_stack(void *arg) {
                             sdl3vk_map_key(key_prof, (int)SDL_SCANCODE_TAB) == 0u);
 
     uint8_t lx = 128, ly = 128;
+    int16_t pad_axes[NK_HOST_AXIS_COUNT];
+    int second_x = 0, second_y = 0;      /* the mouse, where it moves the second stick */
     s_pad_present = s_pad != NULL;
     if (s_pad) {
         bool host_buttons[NK_HOST_BUTTON_COUNT];
@@ -3490,6 +3534,7 @@ static void poll_input_on_this_stack(void *arg) {
         for (int i = 0; i < NK_HOST_AXIS_COUNT; i++) {
             host_axes[i] = SDL_GetGamepadAxis(s_pad, (SDL_GamepadAxis)i);
         }
+        memcpy(pad_axes, host_axes, sizeof pad_axes);
         uint32_t pad_buttons = 0;
         const NkInputProfile *prof = padscript_active() ? NULL : sdl3vk_get_input_profile();
         sdl3vk_map_gamepad(prof, host_buttons, host_axes, &pad_buttons, &lx, &ly);
@@ -3516,12 +3561,17 @@ static void poll_input_on_this_stack(void *arg) {
      * or while the overlay has the input. */
     {
         const NkInputProfile *aim_prof = padscript_active() ? NULL : sdl3vk_get_input_profile();
-        const bool aim_on = aim_prof && aim_prof->aim.mouse && !s_claim_sink;
+        const bool aim_on = aim_prof && aim_prof->aim.mouse && !s_claim_sink && !s_window_unfocused;
         aim_set_capture(aim_on);
-        if (aim_on) {
-            (void)aim_poll(&aim_prof->aim, &lx, &ly);
-        } else {
+        if (!aim_on) {
             aim_reset();
+        } else if (aim_prof->aim.second_stick) {
+            uint8_t mx = 128, my = 128;
+            (void)aim_poll(&aim_prof->aim, &mx, &my);
+            second_x = (int)mx - 128;
+            second_y = (int)my - 128;
+        } else {
+            (void)aim_poll(&aim_prof->aim, &lx, &ly);
         }
     }
     /* Touch controls (#3444 stage 5, #360): the buttons every finger holds, and the touch stick
@@ -3538,6 +3588,7 @@ static void poll_input_on_this_stack(void *arg) {
             ly = touch_ly;
         }
     }
+    b |= second_stick_poll(key_prof, s_pad ? pad_axes : NULL, second_x, second_y, b);
     s_raw_buttons = b;
     s_raw_lx = lx; s_raw_ly = ly;
     nk_input_gate_apply(&s_gate, &b, &s_button_pulse, &lx, &ly);
@@ -6614,6 +6665,7 @@ static void shutdown_on_this_stack(void *unused) {
     pump_remove_hold_observers();
     if (s_win)         { SDL_DestroyWindow(s_win); s_win = NULL; }
     s_mouse_captured = false;                      /* the window took its grab with it */
+    s_window_unfocused = false;                    /* the next window tells its own focus */
     s_mouse_held = 0;                              /* and no click outlives it */
     memset(s_text_keys, 0, sizeof s_text_keys);
     if (s_sdl_subsystems) {

@@ -36045,6 +36045,49 @@ static int run_player_state_test(int argc, char **argv) {
         assert(player_app_apply_input_profile_to_session(mapped, &tennis) == NK_OK);
         assert(nk_user_data_file_version(profile_path, NK_INPUT_PROFILE_MAX_FILE_BYTES) == 7);
 
+        /* #1791: the same for the second stick, schema 8. A disc whose mapping does not use it
+         * gets a file it can read, and a game built before the second stick gets its own mapping
+         * without it instead of one it refuses, which would lose the player's own buttons. */
+        mapped->input_settings.profile.second_stick.control[NK_PSP_STICK_UP] = NK_PSP_BTN_TRIANGLE + 1;
+        assert(input_settings_save(&mapped->input_settings, NULL) == NK_OK);
+        assert(nk_user_data_file_version(global_profile, NK_INPUT_PROFILE_MAX_FILE_BYTES) == 8);
+        assert(player_app_apply_input_profile_to_session(mapped, &boxing) == NK_OK);
+        assert(nk_user_data_file_version(profile_path, NK_INPUT_PROFILE_MAX_FILE_BYTES) == 6);
+        remove(profile_path);
+        assert(player_app_apply_input_profile_to_session(mapped, &tennis) == NK_OK);
+        assert(nk_user_data_file_version(profile_path, NK_INPUT_PROFILE_MAX_FILE_BYTES) == 8);
+        {
+            static const char *const runtimes[] = {"..second_stick..", "a runtime built before it"};
+            char exe[NK_MAX_PATH];
+            char fitted[NK_MAX_PATH];
+            snprintf(exe, sizeof(exe), "%s/second_stick_runtime.bin", run_scratch_root());
+            for (int old = 0; old < 2; ++old) {
+                FILE *f = fopen(exe, "wb");
+                assert(f != NULL && fputs(runtimes[old], f) >= 0 && fclose(f) == 0);
+                snprintf(fitted, sizeof(fitted), "%s", profile_path);
+                player_fit_input_profile_to_runtime(exe, tennis.disc_id, fitted, sizeof(fitted));
+                assert(nk_input_profile_load(&handed, fitted, diag, sizeof(diag)) == NK_OK);
+                assert(nk_user_data_file_version(fitted, NK_INPUT_PROFILE_MAX_FILE_BYTES) == (old ? 7 : 8));
+                assert(nk_input_profile_uses_second_stick(&handed) == !old);
+                assert(handed.touch_pad_off);
+                assert(handed.psp_buttons[NK_PSP_BTN_CROSS].primary.index == NK_HOST_BUTTON_LEFT_STICK);
+            }
+            /* The global file, when the disc has no mapping of its own: the player's file stays. */
+            snprintf(fitted, sizeof(fitted), "%s", global_profile);
+            player_fit_input_profile_to_runtime(exe, tennis.disc_id, fitted, sizeof(fitted));
+            assert(strcmp(fitted, global_profile) != 0);
+            assert(nk_user_data_file_version(global_profile, NK_INPUT_PROFILE_MAX_FILE_BYTES) == 8);
+            /* A mapping without the second stick, and no file at all, are handed on as they are. */
+            snprintf(fitted, sizeof(fitted), "%s", global_profile);
+            player_fit_input_profile_to_runtime(exe, boxing.disc_id, fitted, sizeof(fitted));
+            assert(strcmp(fitted, global_profile) == 0);
+            snprintf(fitted, sizeof(fitted), "%s/no_such_profile.json", run_scratch_root());
+            snprintf(before, sizeof(before), "%s", fitted);
+            player_fit_input_profile_to_runtime(exe, boxing.disc_id, fitted, sizeof(fitted));
+            assert(strcmp(fitted, before) == 0);
+            remove(exe);
+        }
+
         remove(profile_path);
         remove(global_profile);
         free(mapped);

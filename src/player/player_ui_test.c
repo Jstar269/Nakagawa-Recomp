@@ -1317,6 +1317,7 @@ void player_ui_test_report_frame(int frame_number, const PlayerApp *app,
            "input_scope=%s input_titles=%d input_notice=%d "
            "input_device=%s start_key=%d key_note=%d "
            "aim_open=%d aim_mouse=%d aim_speed=%d aim_smoothing=%d aim_invert=%d%d "
+           "aim_buttons=%d second_open=%d second_stick=%d,%d,%d,%d second_points=%d,%d "
            "selected_experimental=%d selected_prepared=%d selected_staged=%d "
            "selected_runtime=%d selected_package_status=%d "
            "selected_package_check_failed=%d games=%d "
@@ -1382,6 +1383,14 @@ void player_ui_test_report_frame(int frame_number, const PlayerApp *app,
            (int)app->input_settings.profile.aim.smoothing,
            app->input_settings.profile.aim.invert_x ? 1 : 0,
            app->input_settings.profile.aim.invert_y ? 1 : 0,
+           app->input_settings.profile.aim.second_stick ? 1 : 0,
+           input_settings_second_stick_is_open(&app->input_settings) ? 1 : 0,
+           (int)app->input_settings.profile.second_stick.control[0],
+           (int)app->input_settings.profile.second_stick.control[1],
+           (int)app->input_settings.profile.second_stick.control[2],
+           (int)app->input_settings.profile.second_stick.control[3],
+           (int)app->input_settings.profile.second_stick.deadzone,
+           (int)app->input_settings.profile.second_stick.threshold,
            selected && selected->is_experimental ? 1 : 0,
            selected && selected->is_prepared ? 1 : 0,
            selected && selected->assets_staged ? 1 : 0,

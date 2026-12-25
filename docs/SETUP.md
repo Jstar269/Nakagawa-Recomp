@@ -1856,6 +1856,9 @@ two buttons the controller can do that itself: hold the bottom button to skip, o
 kept in `gamecontrollerdb.txt` in the settings folder and works in the launcher and in games; **Set up again** replaces
 it. The file has SDL's own mapping format, so you can add lines from elsewhere: a line that can't be used is named in
 the log, and a file over 4 MB is not read.
+**Second stick** on that page gives each direction of the stick that doesn't move the PSP stick a PSP button; it is off at
+first. With **Keyboard** shown, **Mouse aim** lets the mouse move the PSP stick or press those same buttons. The game
+then keeps the pointer until you pause it with Esc or F1. A game built before this must be rebuilt to use the buttons.
 Short presses are latched until one PSP controller sample consumes them, so normal taps work
 even while a frame is slow. On Windows, Settings shows an Xbox Elite Series 2 on a USB cable as
 "Xbox One Controller", because Windows gives Nakagawa the same ID for it as for other Xbox One controllers.

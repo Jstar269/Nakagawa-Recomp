@@ -268,6 +268,15 @@ void nk_overlay_describe_controls(NkOverlayControls *out, const NkInputProfile *
                 name_add(&controller, source_name(&profile->psp_buttons[b].primary, set));
                 name_add(&controller, source_name(&profile->psp_buttons[b].secondary, set));
             }
+            /* The second stick's directions (#1791) press buttons too. */
+            for (b = 0; b < NK_PSP_STICK_DIR_COUNT; ++b) {
+                const int control = profile->second_stick.control[b];
+                NkHostGamepadAxis axis;
+                if (control == 0 ||
+                    (nk_psp_button_bitmask((NkPspButton)(control - 1)) & spec->bits) == 0u) continue;
+                nk_second_stick_axes(profile, &axis, NULL);
+                name_add(&controller, axis_stick_name(axis));
+            }
         }
         out->rows[r].psp = spec->psp;
         out->rows[r].keyboard = names_store(out, &keyboard);

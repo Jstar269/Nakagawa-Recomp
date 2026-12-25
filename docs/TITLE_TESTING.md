@@ -84,7 +84,7 @@ does not attempt either operation.
 `assets/input_profiles/standard-gamepad.json` is the public default mapping. It is
 the runtime's own built-in gamepad default written out in the schema-2 profile format,
 and the route stages it into the sandbox config folder for the run. The player now
-saves `<config>/input_profile.json` at schema 6, or 7 when it turns the touch pad off. Schema 3 added `keyboard_bindings`
+saves `<config>/input_profile.json` at schema 6, 7 when it turns the touch pad off, or 8 when it uses the second stick. Schema 3 added `keyboard_bindings`
 ([#1299](https://github.com/Jstar269/nakagawa-recomp/issues/1299)), and schema 4 adds
 the analog stick's four directions to that list (`stick_up`, `stick_down`,
 `stick_left`, `stick_right`, with the same `primary` and `secondary` keys). A schema 2
@@ -96,6 +96,10 @@ and aiming is off under `SR_PADSCRIPT`, where a script drives the pad. In the pl
 Schema 6 lets `keyboard_bindings` name the mouse buttons (`mouse:left`, `mouse:middle`,
 `mouse:right`, `mouse:x1` and `mouse:x2`) like keys, for buttons and stick directions alike; no
 default binds one, and a schema 1 to 5 file cannot name one.
+Schema 8 adds an optional `second_stick` member to each mapping: a PSP button's name or `none` for `up`, `down`, `left`
+and `right` of the controller stick that does not drive the nub, `deadzone` and `threshold` (0 to 32767, the dead zone
+below the threshold), and `second_stick` in `aim`, with which mouse movement presses those buttons instead of moving the
+nub. A direction presses past the threshold and lets go within the dead zone. Under `SR_PADSCRIPT` it presses nothing.
 
 Rules the validator enforces, in addition to the runtime parser's:
 

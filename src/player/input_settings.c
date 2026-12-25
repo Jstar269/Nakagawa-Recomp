@@ -510,6 +510,7 @@ void input_settings_set_device(InputSettingsState *state, InputSettingsDevice de
     if (device != INPUT_DEVICE_KEYBOARD) device = INPUT_DEVICE_CONTROLLER;
     input_settings_cancel_capture(state);
     state->aim_open = false;
+    state->second_stick_open = false;
     state->device = device;
 }
 
@@ -680,10 +681,40 @@ bool input_settings_toggle_scope(InputSettingsState *state, const char *disc_id)
 }
 
 bool input_settings_file_newer_than_mapping(const InputSettingsState *state) {
-    if (!state || !state->profile_path[0] || state->has_load_diagnostic ||
-        state->file.global.touch_pad_off) return false;
+    if (!state || !state->profile_path[0] || state->has_load_diagnostic) return false;
     return nk_user_data_file_version(state->profile_path, NK_INPUT_PROFILE_MAX_FILE_BYTES) >
-           NK_INPUT_PROFILE_MOUSE_BUTTONS_SCHEMA_VERSION;
+           nk_input_profile_needs_schema(&state->file.global);
+}
+
+/* Writes `mapping` as <config>/input_profiles/<disc_id>.json. */
+static NkResult write_disc_profile(const NkInputProfile *mapping, const char *disc_id,
+                                   char *out_path, size_t out_path_sz,
+                                   char *diag_buf, size_t diag_buf_sz) {
+    char config_dir[1024] = {0};
+    if (!nk_platform_get_path(NK_PATH_CONFIG, config_dir, sizeof(config_dir))) {
+        snprintf(diag_buf, diag_buf_sz, "per-user config directory is unavailable");
+        return NK_ERROR_IO;
+    }
+    char sep = nk_platform_path_separator();
+    char dir[sizeof(config_dir) + 32];
+    int written = snprintf(dir, sizeof(dir), "%s%c%s", config_dir, sep, "input_profiles");
+    if (written <= 0 || (size_t)written >= sizeof(dir)) {
+        snprintf(diag_buf, diag_buf_sz, "per-title profile path is too long");
+        return NK_ERROR_IO;
+    }
+    if (!nk_platform_dir_exists(dir) && !nk_platform_mkdir_p(dir)) {
+        snprintf(diag_buf, diag_buf_sz, "could not create '%s'", dir);
+        return NK_ERROR_IO;
+    }
+
+    written = snprintf(out_path, out_path_sz, "%s%c%s.json", dir, sep, disc_id);
+    if (written <= 0 || (size_t)written >= out_path_sz) {
+        out_path[0] = '\0';
+        snprintf(diag_buf, diag_buf_sz, "per-title profile path is too long");
+        return NK_ERROR_IO;
+    }
+
+    return nk_input_profile_save(mapping, out_path, diag_buf, diag_buf_sz);
 }
 
 NkResult input_settings_write_disc_profile(
@@ -711,31 +742,43 @@ NkResult input_settings_write_disc_profile(
         return NK_ERROR_GENERIC;
     }
 
-    char config_dir[1024] = {0};
-    if (!nk_platform_get_path(NK_PATH_CONFIG, config_dir, sizeof(config_dir))) {
-        snprintf(diag_buf, diag_buf_sz, "per-user config directory is unavailable");
-        return NK_ERROR_IO;
-    }
-    char sep = nk_platform_path_separator();
-    char dir[sizeof(config_dir) + 32];
-    int written = snprintf(dir, sizeof(dir), "%s%c%s", config_dir, sep, "input_profiles");
-    if (written <= 0 || (size_t)written >= sizeof(dir)) {
-        snprintf(diag_buf, diag_buf_sz, "per-title profile path is too long");
-        return NK_ERROR_IO;
-    }
-    if (!nk_platform_dir_exists(dir) && !nk_platform_mkdir_p(dir)) {
-        snprintf(diag_buf, diag_buf_sz, "could not create '%s'", dir);
-        return NK_ERROR_IO;
-    }
+    return write_disc_profile(effective, disc_id, out_path, out_path_sz, diag_buf, diag_buf_sz);
+}
 
-    written = snprintf(out_path, out_path_sz, "%s%c%s.json", dir, sep, disc_id);
-    if (written <= 0 || (size_t)written >= out_path_sz) {
-        out_path[0] = '\0';
-        snprintf(diag_buf, diag_buf_sz, "per-title profile path is too long");
-        return NK_ERROR_IO;
+NkResult input_settings_write_profile_without_second_stick(
+    const char *profile_path,
+    const char *disc_id,
+    char *out_path,
+    size_t out_path_sz,
+    char *diag_buf,
+    size_t diag_buf_sz
+) {
+    if (!profile_path || !out_path || out_path_sz == 0) return NK_ERROR_GENERIC;
+    out_path[0] = '\0';
+    if (!nk_input_profile_disc_id_safe(disc_id)) {
+        snprintf(diag_buf, diag_buf_sz, "disc ID '%s' cannot name a per-title profile file",
+                 disc_id ? disc_id : "");
+        return NK_ERROR_GENERIC;
     }
-
-    return nk_input_profile_save(effective, out_path, diag_buf, diag_buf_sz);
+    NkInputProfileFile *doc = (NkInputProfileFile *)malloc(sizeof(*doc));
+    if (!doc) {
+        snprintf(diag_buf, diag_buf_sz, "out of memory");
+        return NK_ERROR_GENERIC;
+    }
+    NkResult res = nk_input_profile_file_load(doc, profile_path, diag_buf, diag_buf_sz);
+    if (res == NK_ERROR_FILE_NOT_FOUND) {   /* nothing was ever saved: the defaults */
+        free(doc);
+        return NK_OK;
+    }
+    const NkInputProfile *effective =
+        res == NK_OK ? nk_input_profile_file_resolve(doc, disc_id, diag_buf, diag_buf_sz) : NULL;
+    if (effective && nk_input_profile_uses_second_stick(effective)) {
+        NkInputProfile plain = *effective;
+        nk_input_profile_clear_second_stick(&plain);
+        res = write_disc_profile(&plain, disc_id, out_path, out_path_sz, diag_buf, diag_buf_sz);
+    }
+    free(doc);
+    return res;
 }
 
 static bool sources_equal(const NkBindingSource *a, const NkBindingSource *b) {
@@ -934,6 +977,7 @@ NkResult input_settings_flush(InputSettingsState *state) {
     if (input_settings_is_calibrating(state)) input_settings_cancel_calibration(state);
     /* The page opens on the mapping the next time, not on the mouse aiming settings. */
     state->aim_open = false;
+    state->second_stick_open = false;
     if (!state->dirty && !state->unsaved) return NK_OK;
     return input_settings_save(state, NULL);
 }
@@ -1226,6 +1270,89 @@ void input_settings_close_aim(InputSettingsState *state) {
 
 bool input_settings_aim_is_open(const InputSettingsState *state) {
     return state != NULL && state->aim_open;
+}
+
+/* A direction's button is one of these, in this order, after none. */
+static const uint8_t k_second_stick_buttons[] = {
+    NK_PSP_BTN_UP, NK_PSP_BTN_DOWN, NK_PSP_BTN_LEFT, NK_PSP_BTN_RIGHT,
+    NK_PSP_BTN_CROSS, NK_PSP_BTN_CIRCLE, NK_PSP_BTN_SQUARE, NK_PSP_BTN_TRIANGLE,
+    NK_PSP_BTN_LTRIGGER, NK_PSP_BTN_RTRIGGER, NK_PSP_BTN_START, NK_PSP_BTN_SELECT
+};
+
+bool input_settings_second_stick_on(const InputSettingsState *state) {
+    for (int d = 0; state && d < NK_PSP_STICK_DIR_COUNT; d++) {
+        if (state->profile.second_stick.control[d]) return true;
+    }
+    return false;
+}
+
+bool input_settings_step_second_stick_button(InputSettingsState *state, NkPspStickDir dir, int step) {
+    const int count = (int)sizeof(k_second_stick_buttons) + 1;
+    int at = 0;
+    if (!state || (int)dir < 0 || (int)dir >= NK_PSP_STICK_DIR_COUNT || step == 0) return false;
+    uint8_t *control = &state->profile.second_stick.control[dir];
+    /* 0 is none, and i + 1 the list's button i. */
+    while (*control && at + 1 < count && *control != k_second_stick_buttons[at++] + 1) {}
+    at = (at + (step > 0 ? 1 : count - 1)) % count;
+    *control = (uint8_t)(at == 0 ? 0 : k_second_stick_buttons[at - 1] + 1);
+    state->dirty = true;
+    return true;
+}
+
+const char *input_settings_second_stick_button(const InputSettingsState *state, NkPspStickDir dir) {
+    if (!state || (int)dir < 0 || (int)dir >= NK_PSP_STICK_DIR_COUNT ||
+        !state->profile.second_stick.control[dir]) return NULL;
+    return input_settings_control_name(state->profile.second_stick.control[dir] - 1);
+}
+
+/* The next multiple of the step above or below `value`, in percent of the stick's travel. */
+static bool step_second_stick_travel(InputSettingsState *state, int16_t *value, int step, int lowest,
+                                     int highest) {
+    const int size = INPUT_SECOND_STICK_STEP_PERCENT;
+    const int now = *value * 100 / 32767;
+    int next = step > 0 ? (now / size + 1) * size : (now + size - 1) / size * size - size;
+    if (next < lowest || next > highest || step == 0) return false;
+    *value = (int16_t)((next * 32767 + 99) / 100);
+    state->dirty = true;
+    return true;
+}
+
+bool input_settings_step_second_stick_deadzone(InputSettingsState *state, int step) {
+    if (!state) return false;
+    return step_second_stick_travel(state, &state->profile.second_stick.deadzone, step,
+                                    INPUT_SECOND_STICK_STEP_PERCENT,
+                                    (state->profile.second_stick.threshold - 1) * 100 / 32767 -
+                                        INPUT_SECOND_STICK_STEP_PERCENT + 1);
+}
+
+bool input_settings_step_second_stick_threshold(InputSettingsState *state, int step) {
+    if (!state) return false;
+    return step_second_stick_travel(state, &state->profile.second_stick.threshold, step,
+                                    state->profile.second_stick.deadzone * 100 / 32767 + 1,
+                                    INPUT_SECOND_STICK_THRESHOLD_MAX_PERCENT);
+}
+
+void input_settings_toggle_aim_second_stick(InputSettingsState *state) {
+    if (!state) return;
+    state->profile.aim.second_stick = !state->profile.aim.second_stick;
+    state->dirty = true;
+    if (state->profile.aim.second_stick && !input_settings_second_stick_on(state)) {
+        input_settings_open_second_stick(state);
+    }
+}
+
+void input_settings_open_second_stick(InputSettingsState *state) {
+    if (!state) return;
+    input_settings_cancel_capture(state);
+    state->second_stick_open = true;
+}
+
+void input_settings_close_second_stick(InputSettingsState *state) {
+    if (state) state->second_stick_open = false;
+}
+
+bool input_settings_second_stick_is_open(const InputSettingsState *state) {
+    return state != NULL && state->second_stick_open;
 }
 
 bool input_settings_start_calibration(InputSettingsState *state) {

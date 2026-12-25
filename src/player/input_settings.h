@@ -286,6 +286,9 @@ typedef struct {
     /* The Controls page shows the mouse aiming settings in place of the keyboard keys
      * (#1791): input_settings_open_aim to input_settings_close_aim. */
     bool aim_open;
+    /* It shows the second stick's buttons (#1791), opened from the controller buttons or, over
+     * aim_open, from the mouse aiming settings. */
+    bool second_stick_open;
 
     /* The connected pad's family, whose words the binding words and notes use
      * (input_settings_set_pad_names): neutral until the Controls page sets it. */
@@ -381,7 +384,8 @@ const NkInputProfile *input_settings_resolve_for_disc(
 );
 
 /* Whether the profile file on disk has a newer schema than the global mapping needs: another
- * mapping turns the touch pad off, or an earlier player wrote every file that way. False when the
+ * mapping turns the touch pad off or uses the second stick, or an earlier player wrote every file
+ * that way. False when the
  * file did not load, since its mapping is then not the one held here. */
 bool input_settings_file_newer_than_mapping(const InputSettingsState *state);
 
@@ -396,6 +400,19 @@ bool input_settings_file_newer_than_mapping(const InputSettingsState *state);
  */
 NkResult input_settings_write_disc_profile(
     const InputSettingsState *state,
+    const char *disc_id,
+    char *out_path,
+    size_t out_path_sz,
+    char *diag_buf,
+    size_t diag_buf_sz
+);
+
+/* For a game built before the second stick (#1791), which refuses a profile that uses it and
+ * would start on the default keys and buttons: writes disc_id's mapping of the profile at
+ * `profile_path`, without the second stick, to the file above. NK_OK with `out_path` empty when
+ * that mapping does not use it. Touches files only, so the launch worker may call it. */
+NkResult input_settings_write_profile_without_second_stick(
+    const char *profile_path,
     const char *disc_id,
     char *out_path,
     size_t out_path_sz,
@@ -613,7 +630,7 @@ bool input_settings_feed_capture_key(InputSettingsState *state, int key);
 /**
  * @brief Reset the bindings of the device being edited to defaults, keeping the
  * other device's: the keyboard keys (buttons and stick) and the mouse aiming
- * settings, or the controller mapping and calibration.
+ * settings, or the controller mapping, calibration and second stick.
  */
 void input_settings_reset_device_to_defaults(InputSettingsState *state);
 
@@ -743,6 +760,33 @@ void input_settings_close_aim(InputSettingsState *state);
  * @brief True while the Controls page shows the mouse aiming settings.
  */
 bool input_settings_aim_is_open(const InputSettingsState *state);
+
+/* The second stick (#1791). True when one of its directions has a button. */
+bool input_settings_second_stick_on(const InputSettingsState *state);
+
+/* The next (`step` > 0) or previous button for a direction: none, the D-pad, then the rest,
+ * round and round. HOME and HOLD are not offered. */
+bool input_settings_step_second_stick_button(InputSettingsState *state, NkPspStickDir dir, int step);
+
+/* The words of a direction's button, or NULL when it has none. */
+const char *input_settings_second_stick_button(const InputSettingsState *state, NkPspStickDir dir);
+
+/* The page's steps for the dead zone and for the point a direction presses at: 5% each, the
+ * dead zone from 5% and always below the press point, which goes to 70%: a stick pushed to a
+ * corner still reaches that both ways. False at an end. */
+#define INPUT_SECOND_STICK_STEP_PERCENT 5
+#define INPUT_SECOND_STICK_THRESHOLD_MAX_PERCENT 70
+bool input_settings_step_second_stick_deadzone(InputSettingsState *state, int step);
+bool input_settings_step_second_stick_threshold(InputSettingsState *state, int step);
+
+/* The mouse presses the second stick's buttons, or moves the PSP stick. With no button chosen
+ * yet, the buttons open to choose them. */
+void input_settings_toggle_aim_second_stick(InputSettingsState *state);
+
+/* The second stick's buttons on the Controls page, over what they were opened from. */
+void input_settings_open_second_stick(InputSettingsState *state);
+void input_settings_close_second_stick(InputSettingsState *state);
+bool input_settings_second_stick_is_open(const InputSettingsState *state);
 
 /**
  * @brief Start guided calibration workflow for analog stick and triggers (#357).

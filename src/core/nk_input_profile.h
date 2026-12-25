@@ -90,9 +90,14 @@ static inline bool nk_pad_hold_due(NkPadHold *hold, uint32_t selected_id, uint64
  * on-screen touch pad off (#4239). A schema 1 to 6 file still loads with the pad on, and
  * cannot carry "touch_pad": an older build would ignore it silently, and the newer
  * schema_version keeps that build from saving over the file and dropping the choice.
- * A document that turns no pad off is written as schema 6, which says all of it, so a game
- * built by v0.0.3 or v0.0.4 still reads it (#5727): nk_input_profile_file_needs_schema. */
-#define NK_INPUT_PROFILE_SCHEMA_VERSION 7
+ * Schema 8 adds the optional "second_stick" member to every mapping, and "second_stick" to
+ * "aim": the PSP buttons the controller's second stick presses, and whether mouse movement
+ * presses them too (#1791). A schema 1 to 7 file still loads with neither, and cannot carry
+ * them: a build that knows no second stick refuses the name.
+ * A document is written as the lowest schema that says all of it, 6 when it turns no pad off
+ * and gives the second stick no button, so a game built by v0.0.3 or v0.0.4 still reads it
+ * (#5727): nk_input_profile_file_needs_schema. */
+#define NK_INPUT_PROFILE_SCHEMA_VERSION 8
 #define NK_INPUT_PROFILE_MIN_SCHEMA_VERSION 1
 /* The schema that introduced each optional member. */
 #define NK_INPUT_PROFILE_PER_TITLE_SCHEMA_VERSION 2
@@ -101,6 +106,7 @@ static inline bool nk_pad_hold_due(NkPadHold *hold, uint32_t selected_id, uint64
 #define NK_INPUT_PROFILE_AIM_SCHEMA_VERSION 5 /* first version with the aim member */
 #define NK_INPUT_PROFILE_MOUSE_BUTTONS_SCHEMA_VERSION 6 /* first version with mouse buttons */
 #define NK_INPUT_PROFILE_TOUCH_PAD_SCHEMA_VERSION 7 /* first version with the touch_pad member */
+#define NK_INPUT_PROFILE_SECOND_STICK_SCHEMA_VERSION 8 /* first version with the second_stick members */
 /* The largest profile file the loader reads. A newer schema_version than this
  * build's is refused with NK_ERROR_NEWER_SCHEMA and the save path will not
  * replace it; an older file is kept as <file>.v<n>.bak by the first save. */
@@ -244,8 +250,9 @@ typedef struct {
     int index; /* NkHostGamepadButton or NkHostGamepadAxis */
     /* A stick direction's own threshold (1-32767), or 0 for the profile's
      * trigger_threshold. Written "+rightx@20000". Mouse movement as a direction
-     * ("mouse:+x@4") is reserved for #1791 and refused until it is supported; the
-     * mouse buttons are keys (NK_HOST_KEY_MOUSE_*), bound in keyboard_bindings. */
+     * ("mouse:+x@4") is refused: it presses buttons through the second stick's
+     * directions (NkSecondStick, #1791). The mouse buttons are keys
+     * (NK_HOST_KEY_MOUSE_*), bound in keyboard_bindings. */
     int16_t threshold;
 } NkBindingSource;
 
@@ -346,6 +353,7 @@ typedef struct {
     bool invert_x;
     bool invert_y;         /* mouse up pushes the nub up unless inverted */
     uint8_t smoothing;     /* 0 = raw, up to NK_AIM_SMOOTHING_MAX: share of the last poll kept */
+    bool second_stick;     /* the movement presses the second stick's buttons, not the nub (schema 8) */
 } NkAimConfig;
 
 /* The smoothing carried from one poll to the next, in 1/256 mouse counts. */
@@ -353,6 +361,32 @@ typedef struct {
     int32_t sx;
     int32_t sy;
 } NkAimState;
+
+/**
+ * The second stick (#1791, layer 1): the controller stick that does not drive the nub presses
+ * one PSP button per direction, beside whatever button already presses it. It only makes
+ * ordinary PSP presses, so the game stays authentic, and it is off until a direction has a
+ * button.
+ *
+ * A direction presses its button once the stick is pushed past `threshold` that way, and lets
+ * go once it is back within `deadzone`, so a stick held near one of them presses once and not
+ * again and again. Two neighbouring directions press together on a diagonal. The travel is the
+ * raw axis, 0 to 32767.
+ */
+#define NK_SECOND_STICK_DEFAULT_DEADZONE 9831   /* 30% */
+#define NK_SECOND_STICK_DEFAULT_THRESHOLD 16384 /* 50% */
+
+typedef struct {
+    uint8_t control[NK_PSP_STICK_DIR_COUNT]; /* the PSP button + 1 (NkPspButton), 0: none */
+    int16_t deadzone;                        /* 0 to 32766, below the threshold */
+    int16_t threshold;                       /* 1 to 32767 */
+} NkSecondStick;
+
+/* What one source (the stick, or the mouse) holds from one poll to the next. */
+typedef struct {
+    uint8_t held;       /* one bit per NkPspStickDir */
+    bool wait_centre;   /* nothing presses until the source was within the dead zone once */
+} NkSecondStickState;
 
 /**
  * Versioned host input profile.
@@ -373,6 +407,7 @@ typedef struct {
     NkKeyBinding stick_keys[NK_PSP_STICK_DIR_COUNT]; /* host keys that push the analog stick (schema 4) */
     NkAimConfig aim; /* mouse aiming (schema 5) */
     bool touch_pad_off; /* the Android on-screen touch pad is off (schema 7; older files: on) */
+    NkSecondStick second_stick; /* the second stick's buttons (schema 8; older files: none) */
 } NkInputProfile;
 
 /**
@@ -600,10 +635,13 @@ NkResult nk_input_profile_file_parse_json(
 );
 
 /**
- * The schema_version a save writes `doc` with: NK_INPUT_PROFILE_TOUCH_PAD_SCHEMA_VERSION when a
- * mapping turns the touch pad off, else NK_INPUT_PROFILE_MOUSE_BUTTONS_SCHEMA_VERSION.
+ * The schema_version a save writes `doc` with (nk_input_profile_needs_schema: one mapping): NK_INPUT_PROFILE_SECOND_STICK_SCHEMA_VERSION when a
+ * mapping uses the second stick (nk_input_profile_uses_second_stick), else
+ * NK_INPUT_PROFILE_TOUCH_PAD_SCHEMA_VERSION when one turns the touch pad off, else
+ * NK_INPUT_PROFILE_MOUSE_BUTTONS_SCHEMA_VERSION.
  */
 int nk_input_profile_file_needs_schema(const NkInputProfileFile *doc);
+int nk_input_profile_needs_schema(const NkInputProfile *profile);
 
 /**
  * @brief Save a whole profile document atomically (write to .tmp then rename).
@@ -769,6 +807,39 @@ bool nk_aim_apply(
     int32_t dy,
     uint8_t *lx,
     uint8_t *ly
+);
+
+/* Whether a direction of the second stick may press this PSP button: every one but HOME and
+ * HOLD, which are the system's. */
+bool nk_second_stick_can_press(NkPspButton btn);
+
+/* True when the mapping says anything about the second stick that is not the default, the
+ * mouse's use of it included. nk_input_profile_clear_second_stick puts the defaults back. */
+bool nk_input_profile_uses_second_stick(const NkInputProfile *profile);
+void nk_input_profile_clear_second_stick(NkInputProfile *profile);
+
+/* The host axes of the stick that does not drive the nub: the left one when either of the nub's
+ * axes is on the right stick, else the right one. */
+void nk_second_stick_axes(const NkInputProfile *profile, NkHostGamepadAxis *x, NkHostGamepadAxis *y);
+
+/* Lets go of everything. Nothing presses again until the source was back in the middle: after a
+ * focus loss or another controller, a stick still pushed is no new press. */
+void nk_second_stick_state_reset(NkSecondStickState *state);
+
+/**
+ * @brief The PSP buttons one poll of the second stick holds.
+ *
+ * `x` and `y` are the source's travel, -32768 to 32767, right and down positive. `others` are
+ * the PSP buttons every other input holds: a PSP's d-pad can't be pressed left and right, or up
+ * and down, at once, so a d-pad direction whose opposite is held is left out here. With a NULL
+ * `cfg` or `state` nothing is held.
+ */
+uint32_t nk_second_stick_buttons(
+    const NkSecondStick *cfg,
+    NkSecondStickState *state,
+    int32_t x,
+    int32_t y,
+    uint32_t others
 );
 
 /**
