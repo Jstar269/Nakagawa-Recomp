@@ -214,11 +214,6 @@ typedef struct {
     int      has_unwind_jmp;     /* 1 when jump buffer is valid */
     int      hle_depth;          /* HLE execution depth when suspended */
     SrAotReturnBoundaryStack aot_return_boundary_stack; /* native return frames owned by this fiber */
-    int      rt_phase;           /* runtime phase (perf.h) when suspended: attribution
-                                  * must follow the RUNNING context, not the last one
-                                  * to touch the global, or a blocking syscall's tag
-                                  * would be blamed for the code that ran next */
-    int      exec_tier;          /* execution-share tier (perf.h SrExecTier) when suspended */
     int      is_cb_wait;         /* 1 when thread is in callback-aware wait */
     int      guest_delay;        /* 1 while blocked in sceKernelDelayThread[CB]'s own delay
                                   * (sched_delay_thread_current); 0 for a runtime-internal delay */
@@ -283,7 +278,16 @@ typedef struct {
     SrResumeFrame *resume_frames; /* owned; freed with the coroutine */
     uint32_t resume_count;
     int      resume_pending;      /* its coroutine has not run since the load */
+    int      rt_phase;           /* runtime phase (perf.h) when suspended: attribution
+                                  * must follow the RUNNING context, not the last one
+                                  * to touch the global, or a blocking syscall's tag
+                                  * would be blamed for the code that ran next */
+    int      exec_tier;          /* execution-share tier (perf.h SrExecTier) when suspended */
 } TCB;
+/* The comparison of a loaded process with an uninterrupted one leaves out these last fields, the
+ * host's, by their place (DIRECT_THREAD_HOST_BYTES, display_smoke/generate.py). */
+_Static_assert(sizeof(void *) != 8u || offsetof(TCB, resume_frames) == sizeof(TCB) - 24u,
+               "the resume frames and the performance counters' fields are the thread record's last");
 
 static TCB      s_tcb[MAXTHREADS];
 
@@ -5000,6 +5004,16 @@ void sched_preempt_parked(SrParkWait kind, uint64_t word0, uint64_t word1) {
     t->park_words[0] = word0;
     t->park_words[1] = word1;
     sched_preempt();
+    t->park_wait = SR_PARK_NONE;
+}
+
+void sched_delay_parked(uint64_t usec, SrParkWait kind, uint64_t word0, uint64_t word1) {
+    if (s_cur < 0) return;
+    TCB *t = &s_tcb[s_cur];
+    t->park_wait = kind;
+    t->park_words[0] = word0;
+    t->park_words[1] = word1;
+    sched_delay_current(usec);
     t->park_wait = SR_PARK_NONE;
 }
 

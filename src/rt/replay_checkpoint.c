@@ -353,6 +353,44 @@ static void stream_vblank(uint32_t vcount) {
     fflush(s_stream_fp);
 }
 
+/* ---- SR_REPLAY_CHECKPOINT_IMAGE: the process's own variables, for a test ---------------------- */
+
+/* "<frame>:<file>": at that frame's VBLANK, this executable's .data and .bss as they stand. A direct
+ * save state's gate compares a loaded run's with an uninterrupted run's, symbol by symbol, which shows
+ * a field that a walk forgot (display_smoke/generate.py). Read once; -1 not yet, 0 off, 1 on. */
+static int s_image_on = -1;
+static uint32_t s_image_frame;
+static const char *s_image_path;
+
+#if defined(__linux__) && !defined(__ANDROID__)
+extern char __data_start[], _end[];   /* the linker's */
+static int image_write(FILE *fp) {
+    const size_t len = (size_t)((uintptr_t)_end - (uintptr_t)__data_start);
+    return fwrite(__data_start, 1u, len, fp) == len;
+}
+#else
+static int image_write(FILE *fp) { (void)fp; return 0; }
+#endif
+
+static void image_vblank(uint32_t vcount) {
+    if (s_image_on < 0) {
+        const char *value = getenv("SR_REPLAY_CHECKPOINT_IMAGE");
+        char *end = NULL;
+        const unsigned long frame = value ? strtoul(value, &end, 10) : 0ul;
+        s_image_on = value != NULL && end != value && *end == ':' && end[1] != '\0';
+        s_image_frame = (uint32_t)frame;
+        s_image_path = s_image_on ? end + 1 : NULL;
+    }
+    if (!s_image_on || vcount != s_image_frame) return;
+    FILE *fp = fopen(s_image_path, "wb");
+    const int written = fp != NULL && image_write(fp);
+    if ((fp && fclose(fp) != 0) || !written) {
+        fprintf(stderr, "SR_REPLAY_CHECKPOINT_IMAGE: cannot write '%s' on this system\n", s_image_path);
+        fflush(stderr);
+        exit(1);
+    }
+}
+
 /* ---- SR_RECORD / SR_REPLAY ------------------------------------------------------------- */
 
 #define REC_DISC_LEN 16u /* the nkstate disc ID field: 15 characters and a terminator */
@@ -1350,6 +1388,7 @@ int sr_savestate_mode(void) {
 void sr_replay_checkpoint_vblank(uint32_t vcount) {
     s_ckpt_taken = 0; /* the guest ran since the last call */
     if (s_stream_on != 0) stream_vblank(vcount);
+    if (s_image_on != 0) image_vblank(vcount);
     if (s_rr == RR_UNREAD) rr_setup();
     if (s_rr != RR_OFF || s_ss_on) rr_vblank(vcount);
     if (s_ss_on) ss_vblank(vcount);

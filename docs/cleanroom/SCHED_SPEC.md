@@ -609,4 +609,5 @@ rationale, per the reading rule in §0.
 | `sched_preempt_answer` | §3.2 | `sched_preempt` as a handler's last act: the answer stays with the thread while a stronger one runs, so a save state can hold a thread there. Project decision. |
 | `sched_preempt_parked` | §3.2 | The same where the handler goes on afterwards: names the wait and its two words, as `sched_park_next_block` does for a block. Project decision. |
 | `sr_sched_state_detach` | §3.2 | The one detach hook whose object's table a direct save state holds; a wait record with another refuses the state. Project decision. |
+| `sched_delay_parked` | §3.2 | `sched_delay_current` with such a wait and its words: a blocking sound output waits this way. Project decision. |
 | `sched_parked_words` | §3.2 | Those words of the current thread, left where they are. Project decision. |

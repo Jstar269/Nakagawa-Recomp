@@ -51,6 +51,7 @@ from __future__ import annotations
 
 import argparse
 from collections import Counter
+from collections.abc import Callable
 from concurrent.futures import ThreadPoolExecutor
 import ctypes
 import hashlib
@@ -3108,6 +3109,12 @@ def savestate_smoke(build_dir: Path) -> int:
 #   sender, stronger     fills two message pipes, one with a buffer and one without, and sets the bits
 #                        of an event flag, every wait with a limit
 #   receiver, stronger   empties the pipes and waits for the flag, with and without callbacks and limits
+#   player, strongest    mixes a looping sample, a noise and a compressed voice (SAS), hands each grain
+#                        to a sound channel and waits until it may hand over the next
+#   speaker, strongest   does the same with what is in that buffer, on the second output, through each
+#                        of its three interfaces in turn
+#   caller, weaker       makes every call a state may hold that no other thread makes, on objects of
+#                        its own, and a helper thread or two that it changes, releases and ends
 #
 # The ticker, waiter, sleeper, joiner and receiver own a callback each, which main notifies once a
 # frame, and the sender more often for all but the sleeper. It runs in the owner's next or
@@ -3123,7 +3130,7 @@ DIRECT_BUILD_STEM = "display-smoke-direct"
 DIRECT_FRAMES = 60
 DIRECT_LOG = 0x08A00000            # per frame, DIRECT_LOG_BYTES: every answer the guest got (_direct_code)
 DIRECT_LOG_BYTES = 128
-DIRECT_DATA_VADDR = 0x2000
+DIRECT_DATA_VADDR = 0x6000
 DIRECT_LISTS = 0x08B00000          # set-up list, frame list, vertices, pad buffers
 DIRECT_FRAMES_DONE = 0x08B00800
 DIRECT_FRAME_LIST = DIRECT_LISTS + 0x200
@@ -3132,6 +3139,13 @@ DIRECT_PAD = DIRECT_LISTS + 0x600  # the peeked samples, those main reads, the t
 DIRECT_PAD_READ = DIRECT_PAD + 0x80
 DIRECT_PAD_TICKER = DIRECT_PAD + 0xC0
 DIRECT_PEEKED = 8
+DIRECT_MIXER = DIRECT_LISTS + 0x1000   # the mixer's core, a grain of DIRECT_GRAIN samples, its two sources
+DIRECT_GRAIN_BUFFER = DIRECT_LISTS + 0x2000
+DIRECT_SAMPLE = DIRECT_LISTS + 0x3000
+DIRECT_VAG = DIRECT_LISTS + 0x3400
+DIRECT_GRAIN = 512
+DIRECT_INFO = DIRECT_LISTS + 0x3800    # what the caller's queries write
+DIRECT_CALLER_GRAIN = DIRECT_LISTS + 0x4000
 DIRECT_SHOWN_STEP = 0x80000        # main shows FRAMEBUFFER and, every other frame, this far behind it
 DIRECT_DEPTH_OFFSET = 0x110000     # the depth surface's offset in VRAM
 DIRECT_MODE_NORMAL, DIRECT_MODE_NOT_HELD, DIRECT_MODE_PAD_WAIT, DIRECT_MODE_STALLED_LIST, DIRECT_MODE_LONG_CALLBACK = \
@@ -3159,8 +3173,62 @@ DIRECT_IMPORTS = (
                           ("sceKernelReceiveMsgPipe", 0x74829B76), ("sceKernelReceiveMsgPipeCB", 0xFBFA697D),
                           ("sceKernelTrySendMsgPipe", 0x884C9F90), ("sceKernelTryReceiveMsgPipe", 0xDF52098F),
                           ("sceKernelCreateVpl", 0x56C039B5))),
+    ("sceAudio", (("sceAudioChReserve", 0x5EC81C55), ("sceAudioOutputBlocking", 0x136CAF51),
+                  ("sceAudioOutputPannedBlocking", 0x13F592BC), ("sceAudioGetChannelRestLength", 0xB011922F),
+                  ("sceAudioOutput2Reserve", 0x01562BA3), ("sceAudioOutput2OutputBlocking", 0x2D53F36E),
+                  ("sceAudioOutput2GetRestSample", 0x647CEF33))),
+    ("sceSasCore", (("__sceSasInit", 0x42778A9F), ("__sceSasCore", 0xA3589D81), ("__sceSasSetVoice", 0x99944089),
+                    ("__sceSasSetVoicePCM", 0xE1CD9561), ("__sceSasSetNoise", 0xB7660A23),
+                    ("__sceSasSetPitch", 0xAD84D37F), ("__sceSasSetVolume", 0x440CA7D8),
+                    ("__sceSasSetADSR", 0x019B25EB), ("__sceSasSetKeyOn", 0x76F01ACA),
+                    ("__sceSasSetKeyOff", 0xA0CF2FA4), ("__sceSasGetEndFlag", 0x68A46B95),
+                    ("__sceSasGetEnvelopeHeight", 0x74AE582A))),
     ("sceCtrl", (("sceCtrlSetSamplingMode", 0x1F4011E6), ("sceCtrlPeekBufferPositive", 0x3A622550),
                  ("sceCtrlReadBufferPositive", 0x1F803938))),
+)
+# The calls only the caller thread and the speaker make, so that the guest calls every import a state holds.
+DIRECT_IMPORTS += (
+    ("sceDisplay", (("sceDisplayGetMode", 0xDEA197D4), ("sceDisplayWaitVblank", 0x36CDFADE),
+        ("sceDisplayGetVcount", 0x9C6EAAD7), ("sceDisplayGetFramePerSec", 0xDBA6C4C4),
+        ("sceDisplayIsVblank", 0x4D4E10EC), ("sceDisplayGetCurrentHcount", 0x773DD3A3),
+        ("sceDisplayGetAccumulatedHcount", 0x210EAB3A))),
+    ("sceGe_user", (("sceGeListUpdateStallAddr", 0xE0D68148), ("sceGeEdramGetAddr", 0xE47E40E4),
+        ("sceGeEdramGetSize", 0x1F6752AD))),
+    ("ThreadManForUser", (("sceKernelExitThread", 0xAA73C935), ("sceKernelGetThreadId", 0x293B45B8),
+        ("sceKernelGetThreadCurrentPriority", 0x94AA61EE), ("sceKernelGetSystemTimeWide", 0x82BC5777),
+        ("sceKernelExitDeleteThread", 0x809CE29B), ("sceKernelDeleteThread", 0x9FA03CD3),
+        ("sceKernelTerminateThread", 0x616403BA), ("sceKernelTerminateDeleteThread", 0x383F7BCC),
+        ("sceKernelCancelWakeupThread", 0xFCCFAD26), ("sceKernelDelaySysClockThread", 0xBD123D9E),
+        ("sceKernelDelaySysClockThreadCB", 0x1181E963), ("sceKernelReleaseWaitThread", 0x2C34E053),
+        ("sceKernelChangeThreadPriority", 0x71BC9871), ("sceKernelChangeCurrentThreadAttr", 0xEA748E31),
+        ("sceKernelGetThreadExitStatus", 0x3B183E26), ("sceKernelReferThreadStatus", 0x17C1684E),
+        ("sceKernelReferThreadRunStatus", 0xFFC36A14), ("sceKernelCheckThreadStack", 0xD13BDE95),
+        ("sceKernelGetThreadStackFreeSize", 0x52089CA1), ("sceKernelDeleteSema", 0x28B6489C),
+        ("sceKernelPollSema", 0x58B1F937), ("sceKernelCancelSema", 0x8FFDF9A2),
+        ("sceKernelReferSemaStatus", 0xBC6FEBC5), ("sceKernelDeleteCallback", 0xEDBA5844),
+        ("sceKernelCancelCallback", 0xBA4051D6), ("sceKernelReferCallbackStatus", 0x730ED8BC),
+        ("sceKernelDeleteEventFlag", 0xEF9E4C70), ("sceKernelClearEventFlag", 0x812346E4),
+        ("sceKernelCancelEventFlag", 0xCD203292), ("sceKernelPollEventFlag", 0x30FD48F0),
+        ("sceKernelReferEventFlagStatus", 0xA66B0120), ("sceKernelDeleteMsgPipe", 0xF0B7DA1C),
+        ("sceKernelReferMsgPipeStatus", 0x33BE4024))),
+    ("sceCtrl", (("sceCtrlSetSamplingCycle", 0x6A2774F3),)),
+    ("LoadExecForUser", (("sceKernelRegisterExitCallback", 0x4AC57943),)),
+    ("sceAudio", (("sceAudioChRelease", 0x6FC46853), ("sceAudioOutput", 0x8C1009B2),
+        ("sceAudioOutputPanned", 0xE2D56B2D), ("sceAudioChangeChannelConfig", 0x95FD0C2D),
+        ("sceAudioGetChannelRestLen", 0xE9D97901), ("sceAudioChangeChannelVolume", 0xB7E1D8E7),
+        ("sceAudioSetChannelDataLen", 0xCB2E439E), ("sceAudioSRCChReserve", 0x38553111),
+        ("sceAudioSRCChRelease", 0x5C37C0AE), ("sceAudioSRCOutputBlocking", 0xE0727056),
+        ("sceAudioOutput2Release", 0x43196845), ("sceAudioOutput2ChangeLength", 0x63F2889C))),
+    ("sceVaudio", (("sceVaudioChReserve", 0x03B6807D), ("sceVaudioChRelease", 0x67585DFD),
+        ("sceVaudioOutputBlocking", 0x8986295E))),
+    ("sceSasCore", (("__sceSasCoreWithMix", 0x50A14DFC), ("__sceSasSetADSRmode", 0x9EC3676A),
+        ("__sceSasRevType", 0x33D4AB37), ("__sceSasRevParam", 0x267A6DD2), ("__sceSasGetPauseFlag", 0x2C8E6AB3),
+        ("__sceSasSetSL", 0x5F9529F6), ("__sceSasSetPause", 0x787D04D5), ("__sceSasSetSimpleADSR", 0xCBCD4F79),
+        ("__sceSasRevEVOL", 0xD5A229C9), ("__sceSasRevVON", 0xF983B186), ("__sceSasGetOutputmode", 0xE175EF66),
+        ("__sceSasSetOutputmode", 0xE855BF76), ("__sceSasSetGrain", 0xD1E0A01E), ("__sceSasGetGrain", 0xBD11B7C2),
+        ("__sceSasSetSteepWave", 0xD5EBBBCD), ("__sceSasSetTrianglarWave", 0xA232CBE6),
+        ("__sceSasSetVoiceATRAC3", 0x4AA9EAD6), ("__sceSasConcatenateATRAC3", 0x7497EA85),
+        ("__sceSasUnsetATRAC3", 0xF6107F00), ("__sceSasGetAllEnvelopeHeights", 0x07F58C24))),
 )
 V0, S2 = 2, 18
 
@@ -3233,7 +3301,7 @@ def _direct_data() -> tuple[bytes, dict[str, int], tuple[_PrxSection, ...], list
     table's text words are relocated by the caller's stub offset) and its size in memory."""
     names = bytearray()
     offsets: dict[str, int] = {}
-    for text in ("worker", "ticker", "waiter", "sleeper", "joiner", "child", "sender", "receiver", *(library for library, _ in DIRECT_IMPORTS)):
+    for text in ("worker", "ticker", "waiter", "sleeper", "joiner", "child", "sender", "receiver", "player", "speaker", "caller", *(library for library, _ in DIRECT_IMPORTS)):
         offsets[text] = MODULE_INFO_SIZE + len(names)
         names += text.encode("ascii") + b"\0"
     libstub = (MODULE_INFO_SIZE + len(names) + 3) & ~3
@@ -3247,7 +3315,11 @@ def _direct_data() -> tuple[bytes, dict[str, int], tuple[_PrxSection, ...], list
                                   *(f"{owner}_callback" for owner in DIRECT_CALLBACK_OWNERS),
                                   "sender_id", "receiver_id", "flag", "pipe", "direct_pipe", "sent", "send_sum",
                                   "send_moved", "send_timeout", "receive_sum", "receive_moved", "receive_timeout",
-                                  "main_moved", "main_word", *(f"send_{word}" for word in range(12)),
+                                  "player_id", "speaker_id", "caller_id", "call_sum", "own", "own_thread",
+                                  "feed_sum", "feed_moved", *(f"feed_{word}" for word in range(11)),
+                                  "clock", "clock_high", "channel", "turn", "player_sum", "speaker_sum",
+                                  "main_moved", "main_word", *(f"main_word_{word}" for word in range(1, 15)),
+                                  *(f"send_{word}" for word in range(12)),
                                   *(f"receive_{word}" for word in range(8)))):
         offsets[name] = end + 4 * index
     data = bytearray(end)
@@ -3273,7 +3345,7 @@ def _direct_data() -> tuple[bytes, dict[str, int], tuple[_PrxSection, ...], list
         _PrxSection(".rodata.sceNid", 1, 2, nids, config - nids, 4),
         _PrxSection(".data", 1, 3, config, end - config, 4),
     )
-    return bytes(data), offsets, sections, relocations, end + 256
+    return bytes(data), offsets, sections, relocations, end + 512
 
 
 def _direct_code(at: dict[str, int]) -> _Assembler:
@@ -3362,7 +3434,8 @@ def _direct_code(at: dict[str, int]) -> _Assembler:
     asm.call("sceKernelCreateVpl", _i(0x09, ZERO, A3, 0x1000))
     asm.label("threads")
     for name, priority in (("worker", 0x30), ("ticker", 0x18), ("waiter", 0x14), ("sleeper", 0x16),
-                           ("joiner", 0x17), ("sender", 0x19), ("receiver", 0x15)):
+                           ("joiner", 0x17), ("sender", 0x19), ("receiver", 0x15),
+                           ("player", 0x11), ("speaker", 0x12), ("caller", 0x1C)):
         asm.li(A0, BASE + DIRECT_DATA_VADDR + at[name])
         asm.la(A1, name)
         asm.emit(_i(0x09, ZERO, A2, priority), _i(0x09, ZERO, A3, 0x1000))
@@ -3446,17 +3519,22 @@ def _direct_code(at: dict[str, int]) -> _Assembler:
         asm.call("sceKernelNotifyCallback", _r(S0, ZERO, A1, 0, 0x21))
     asm.emit(_i(0x23, S1, T0, shared("callback_sum")), _i(0x23, S1, T1, shared("join_sum")),
              _i(0x2B, S2, T0, 56), _i(0x2B, S2, T1, 60))
-    # The flag, then a word into the pipe and one out of it, each only if that needs no wait: what they
+    # The flag, then a word into the pipe and up to 15 out of it, if that needs no wait: what they
     # answer and move, and the sender's and the receiver's sums: 64 to 84.
     asm.emit(_i(0x23, S1, A0, shared("flag")))
     asm.call("sceKernelSetEventFlag", _i(0x09, ZERO, A1, 1))
     asm.emit(_i(0x2B, S1, S0, shared("main_word")))
-    for call, answer in (("sceKernelTrySendMsgPipe", 64), ("sceKernelTryReceiveMsgPipe", 72)):
-        pipe_call(call, "pipe", "main_word", 4, 0, "main_moved", None)
+    for call, answer, size, mode in (("sceKernelTrySendMsgPipe", 64, 4, 0), ("sceKernelTryReceiveMsgPipe", 72, 60, 1)):
+        pipe_call(call, "pipe", "main_word", size, mode, "main_moved", None)   # out of it: all there is
         asm.emit(_i(0x23, S1, T0, shared("main_moved")), _r(V0, T0, V0, 0, 0x21), _i(0x2B, S2, V0, answer),
                  _i(0x23, S1, T0, shared("main_word")), _i(0x2B, S2, T0, answer + 4))
     asm.emit(_i(0x23, S1, T0, shared("send_sum")), _i(0x23, S1, T1, shared("receive_sum")),
              _i(0x2B, S2, T0, 80), _i(0x2B, S2, T1, 84))
+    # The two sound threads' sums: 88 and 92.
+    asm.emit(_i(0x23, S1, T0, shared("player_sum")), _i(0x23, S1, T1, shared("speaker_sum")),
+             _i(0x2B, S2, T0, 88), _i(0x2B, S2, T1, 92))
+    asm.emit(_i(0x23, S1, T0, shared("call_sum")), _i(0x23, S1, T1, shared("feed_sum")),
+             _i(0x2B, S2, T0, 96), _i(0x2B, S2, T1, 100))   # the caller's and the feeder's
     asm.li(A0, FRAMEBUFFER)
     asm.emit(_i(0x0C, S0, T0, 1), _r(ZERO, T0, T0, DIRECT_SHOWN_STEP.bit_length() - 1, 0x00), _r(A0, T0, A0, 0, 0x21))
     asm.emit(_i(0x09, ZERO, A1, STRIDE), _i(0x09, ZERO, A2, PIXEL_FORMAT))
@@ -3616,7 +3694,9 @@ def _direct_code(at: dict[str, int]) -> _Assembler:
             ("sceKernelReceiveMsgPipe", "direct_pipe", 16, 0, 0), ("sceKernelReceiveMsgPipeCB", "direct_pipe", 8, 1, 3000),
             ("sceKernelReceiveMsgPipe", "pipe", 28, 0, 0), ("sceKernelReceiveMsgPipeCB", "direct_pipe", 12, 0, 0),
             ("sceKernelWaitEventFlag", "flag", 1, 0x21, 1000), ("sceKernelWaitEventFlagCB", "flag", 3, 0x20, 0),
-            ("sceKernelWaitEventFlag", "flag", 1, 0x21, 0), ("sceKernelWaitEventFlagCB", "flag", 2, 0x21, 2000)):
+            ("sceKernelWaitEventFlag", "flag", 1, 0x21, 0), ("sceKernelWaitEventFlagCB", "flag", 2, 0x21, 2000),
+            # Nobody sets that bit, and the pipe seldom holds as much: callbacks cut both waits short.
+            ("sceKernelWaitEventFlagCB", "flag", 8, 0x21, 7000), ("sceKernelReceiveMsgPipeCB", "pipe", 32, 0, 9000)):
         asm.emit(_i(0x09, ZERO, T0, limit), _i(0x2B, S1, T0, shared("receive_timeout")))
         if pipe == "flag":   # the bits, the mode (1: any of them, 0x20: take them) and where the bits go
             asm.emit(_i(0x23, S1, A0, shared("flag")), _i(0x09, ZERO, A1, size), _i(0x09, ZERO, A2, mode),
@@ -3629,6 +3709,229 @@ def _direct_code(at: dict[str, int]) -> _Assembler:
         asm.branch(0x05, T2, ZERO, "receive_end")
     asm.branch(0x04, ZERO, ZERO, "receive")
     asm.label("receive_end")
+    asm.move(V0, ZERO)
+    asm.epilogue(S1)
+
+    def mixer(call: str, *arguments: int) -> None:
+        """A call on the mixer's core: a1 to a3 and t0 to t3 take the arguments."""
+        for register, value in zip((A1, A2, A3, T0, T1, T2, T3), arguments, strict=False):
+            asm.li(register, value & 0xFFFFFFFF)
+        asm.li(A0, DIRECT_MIXER)
+        asm.call(call)
+
+    # player: 400 samples of a ramp that wraps, and eight blocks of a compressed voice that loops.
+    asm.label("player")
+    asm.prologue(S1)
+    shared_base(S1)
+    asm.li(T0, DIRECT_SAMPLE)
+    asm.emit(_i(0x09, T0, T1, 800), _r(ZERO, ZERO, T2, 0, 0x21))
+    asm.label("ramp")
+    asm.emit(_i(0x29, T0, T2, 0), _i(0x09, T2, T2, 977), _i(0x09, T0, T0, 2))
+    asm.branch(0x05, T0, T1, "ramp")
+    asm.li(T0, DIRECT_VAG)
+    for block in range(8):
+        flags = {0: 6, 7: 3}.get(block, 0)
+        for word in range(4):
+            value = (0x9E3779B9 * (4 * block + word + 1)) & 0xFFFFFFFF
+            asm.li(T1, value if word else value & 0xFFFF0000 | flags << 8 | (block % 5) << 4 | 3)
+            asm.emit(_i(0x2B, T0, T1, 16 * block + 4 * word))
+    asm.emit(_i(0x09, ZERO, A0, -1), _i(0x09, ZERO, A1, DIRECT_GRAIN))
+    asm.call("sceAudioChReserve", _r(ZERO, ZERO, A2, 0, 0x21))
+    asm.emit(_i(0x2B, S1, V0, shared("channel")))
+    mixer("__sceSasInit", DIRECT_GRAIN, 32, 0, 44100)
+    mixer("__sceSasSetVoicePCM", 0, DIRECT_SAMPLE, 400, 100)
+    mixer("__sceSasSetPitch", 0, 0xB77)   # neither is a whole step per grain
+    mixer("__sceSasSetADSR", 0, 15, 90000, 3000, 100, 20000)
+    mixer("__sceSasSetVolume", 0, 0xC00, -0x800, 0, 0)
+    mixer("__sceSasSetNoise", 1, 0x20)
+    mixer("__sceSasSetVolume", 1, 0x400, 0x300, 0, 0)
+    mixer("__sceSasSetVoice", 2, DIRECT_VAG, 128, 1)
+    mixer("__sceSasSetPitch", 2, 0xD35)
+    for voice in (1, 2):
+        mixer("__sceSasSetKeyOn", voice)
+    asm.label("play")
+    asm.emit(_i(0x23, S1, T0, shared("turn")), _i(0x09, T0, T0, 1), _i(0x2B, S1, T0, shared("turn")),
+             _i(0x0C, T0, T0, 3))
+    asm.emit(_i(0x09, ZERO, T1, 1))
+    asm.branch(0x05, T0, T1, "no_key_on")
+    mixer("__sceSasSetKeyOn", 0)
+    asm.label("no_key_on")
+    asm.emit(_i(0x23, S1, T0, shared("turn")), _i(0x0C, T0, T0, 3), _i(0x09, ZERO, T1, 3))
+    asm.branch(0x05, T0, T1, "no_key_off")
+    mixer("__sceSasSetKeyOff", 0)
+    asm.label("no_key_off")
+    for call in ("sceAudioOutputPannedBlocking", "sceAudioOutputBlocking"):
+        mixer("__sceSasCore", DIRECT_GRAIN_BUFFER)
+        panned = call == "sceAudioOutputPannedBlocking"
+        asm.emit(_i(0x23, S1, A0, shared("channel")), _i(0x09, ZERO, A1, 0x5000))
+        asm.li(A3 if panned else A2, DIRECT_GRAIN_BUFFER)
+        asm.call(call, _i(0x09, ZERO, A2, 0x3000) if panned else 0)
+        add_answer("player_sum")
+        asm.call("sceAudioGetChannelRestLength", _i(0x23, S1, A0, shared("channel")))
+        add_answer("player_sum")
+        mixer("__sceSasGetEnvelopeHeight", 0)
+        add_answer("player_sum")
+        mixer("__sceSasGetEndFlag")
+        add_answer("player_sum")
+    asm.emit(_i(0x23, S1, T2, shared("stop")))
+    asm.branch(0x04, T2, ZERO, "play")
+    asm.move(V0, ZERO)
+    asm.epilogue(S1)
+
+    # speaker: reserve, four blocks, let it play out, release; through Output2, SRC and Vaudio.
+    asm.label("speaker")
+    asm.prologue(S1)
+    shared_base(S1)
+    asm.label("speak")
+    for reserve, arguments, output, release in (
+            ("sceAudioOutput2Reserve", (1000,), "sceAudioOutput2OutputBlocking", "sceAudioOutput2Release"),
+            ("sceAudioSRCChReserve", (512, 44100, 2), "sceAudioSRCOutputBlocking", "sceAudioSRCChRelease"),
+            ("sceVaudioChReserve", (576, 44100, 2), "sceVaudioOutputBlocking", "sceVaudioChRelease")):
+        for register, value in zip((A0, A1, A2), arguments, strict=False):
+            asm.li(register, value)
+        asm.call(reserve)
+        add_answer("speaker_sum")
+        for block in range(4):
+            asm.li(A1, DIRECT_GRAIN_BUFFER)
+            asm.call(output, _i(0x09, ZERO, A0, 0x2000 - 0x400 * block))
+            add_answer("speaker_sum")
+        if reserve == "sceAudioOutput2Reserve":
+            asm.call("sceAudioOutput2ChangeLength", _i(0x09, ZERO, A0, 900))
+            add_answer("speaker_sum")
+        asm.label(f"drain_{release}")
+        asm.call("sceKernelDelayThread", _i(0x09, ZERO, A0, 4000))
+        asm.call("sceAudioOutput2GetRestSample")
+        add_answer("speaker_sum")
+        asm.branch(0x05, V0, ZERO, f"drain_{release}")
+        asm.call(release)
+        add_answer("speaker_sum")
+        asm.emit(_i(0x23, S1, T2, shared("stop")))
+        asm.branch(0x05, T2, ZERO, "speak_end")
+    asm.branch(0x04, ZERO, ZERO, "speak")
+    asm.label("speak_end")
+    asm.move(V0, ZERO)
+    asm.epilogue(S1)
+
+    # helper(arglen, argp): waits until it is released or ended; gone(): ends and deletes itself.
+    asm.label("helper")
+    asm.prologue()
+    asm.li(A0, 500000)
+    asm.call("sceKernelDelayThread")
+    asm.call("sceKernelExitThread", _i(0x09, ZERO, A0, 7))
+    asm.label("gone")
+    asm.prologue()
+    asm.call("sceKernelExitDeleteThread", _i(0x09, ZERO, A0, 3))
+
+    # feeder: 40 bytes into the caller's pipe of 48, 16 of them taken, then 44 out of it.
+    asm.label("feeder")
+    asm.prologue(S1)
+    shared_base(S1)
+    pipe_call("sceKernelSendMsgPipe", "own", "send_0", 40, 0, "feed_moved", None)
+    add_answer("feed_sum", "feed_moved")
+    pipe_call("sceKernelReceiveMsgPipe", "own", "feed_0", 44, 0, "feed_moved", None)
+    add_answer("feed_sum", "feed_moved", "feed_0", "feed_10")
+    asm.call("sceKernelDelayThread", _i(0x09, ZERO, A0, 400))   # so that it goes on inside those calls
+    asm.move(V0, ZERO)
+    asm.epilogue(S1)
+
+    # caller: a table of calls. An argument is a number, "name" (that shared word), "&name" (its
+    # address), "'name" (a string) or "code:name"; "own = call" keeps the answer, and "size" says how
+    # long the record is that the call is to write at DIRECT_INFO.
+    info, mixed = DIRECT_INFO, DIRECT_CALLER_GRAIN
+    thread_calls = (("own_thread = sceKernelCreateThread", "'caller", "code:helper", 0x1A, 0x1000, 0, 0),
+                    ("sceKernelStartThread", "own_thread", 0, 0))
+    groups = (
+        (("sceDisplayGetMode", info, info + 4, info + 8), ("sceDisplayWaitVblank",), ("sceDisplayGetVcount",),
+         ("sceDisplayGetFramePerSec",), ("sceDisplayIsVblank",), ("sceDisplayGetCurrentHcount",),
+         ("sceDisplayGetAccumulatedHcount",), ("sceGeListUpdateStallAddr", 0, 0), ("sceGeEdramGetAddr",),
+         ("sceGeEdramGetSize",), ("sceKernelGetThreadId",), ("sceKernelGetThreadCurrentPriority",),
+         ("sceKernelGetSystemTimeWide",), ("sceCtrlSetSamplingCycle", 0), ("sceKernelCheckThreadStack",),
+         ("sceKernelGetThreadStackFreeSize", 0), ("sceKernelCancelWakeupThread", 0),
+         ("sceKernelChangeCurrentThreadAttr", 0, 0), ("sceKernelDelaySysClockThread", "&clock"),
+         ("sceKernelDelaySysClockThreadCB", "&clock")),
+        (*thread_calls, ("sceKernelReferThreadStatus", "own_thread", info, "size 104"),
+         ("sceKernelReferThreadRunStatus", "own_thread", info, "size 44"),
+         ("sceKernelChangeThreadPriority", "own_thread", 0x19), ("sceKernelReleaseWaitThread", "own_thread"),
+         ("sceKernelGetThreadExitStatus", "own_thread"), ("sceKernelDeleteThread", "own_thread"),
+         *thread_calls, ("sceKernelTerminateThread", "own_thread"), ("sceKernelGetThreadExitStatus", "own_thread"),
+         ("sceKernelTerminateDeleteThread", "own_thread"), *thread_calls,
+         ("sceKernelTerminateDeleteThread", "own_thread"),
+         ("own_thread = sceKernelCreateThread", "'caller", "code:gone", 0x1A, 0x1000, 0, 0),
+         ("sceKernelStartThread", "own_thread", 0, 0), ("sceKernelGetThreadExitStatus", "own_thread")),
+        (("own = sceKernelCreateSema", "'caller", 0, 2, 9, 0), ("sceKernelPollSema", "own", 1),
+         ("sceKernelReferSemaStatus", "own", info, "size 56"), ("sceKernelCancelSema", "own", 5, info),
+         ("sceKernelPollSema", "own", 4), ("sceKernelDelayThread", 900), ("sceKernelPollSema", "own", 4),
+         ("sceKernelDeleteSema", "own"), ("sceKernelPollSema", "own", 1)),
+        (("own = sceKernelCreateCallback", "'caller", "code:callback", 7),
+         ("sceKernelRegisterExitCallback", "own"), ("sceKernelNotifyCallback", "own", 2),
+         ("sceKernelReferCallbackStatus", "own", info, "size 56"), ("sceKernelDelayThread", 900),
+         ("sceKernelCancelCallback", "own"), ("sceKernelGetCallbackCount", "own"),
+         ("sceKernelNotifyCallback", "own", 3), ("sceKernelCheckCallback",), ("sceKernelDeleteCallback", "own")),
+        (("own = sceKernelCreateEventFlag", "'caller", 0, 0x35, 0), ("sceKernelClearEventFlag", "own", 0x31),
+         ("sceKernelPollEventFlag", "own", 0x11, 0x20, info), ("sceKernelDelayThread", 900),
+         ("sceKernelReferEventFlagStatus", "own", info, "size 52"),
+         ("sceKernelCancelEventFlag", "own", 0x42, info), ("sceKernelPollEventFlag", "own", 0x42, 0, info),
+         ("sceKernelDeleteEventFlag", "own"), ("sceKernelPollEventFlag", "own", 1, 0, info)),
+        (("own = sceKernelCreateMsgPipe", "'caller", 2, 0, 48, 0),
+         ("sceKernelTrySendMsgPipe", "own", "&send_0", 28, 0, info), ("sceKernelDelayThread", 900),
+         ("sceKernelReferMsgPipeStatus", "own", info, "size 56"),
+         ("sceKernelTryReceiveMsgPipe", "own", mixed, 12, 0, info),
+         # The feeder, stronger, waits for room and then for more than there is: the next two calls end those.
+         ("own_thread = sceKernelCreateThread", "'caller", "code:feeder", 0x1B, 0x1000, 0, 0),
+         ("sceKernelStartThread", "own_thread", 0, 0), ("sceKernelTryReceiveMsgPipe", "own", mixed, 16, 0, info),
+         ("sceKernelTrySendMsgPipe", "own", "&send_0", 4, 0, info),
+         ("sceKernelTerminateDeleteThread", "own_thread"), ("sceKernelDeleteMsgPipe", "own"),
+         ("sceKernelReferMsgPipeStatus", "own", info, "size 56")),
+        # The first call is on the player's channel, which is busy while the player waits.
+        (("sceAudioSetChannelDataLen", "channel", DIRECT_GRAIN),
+         ("sceAudioChReserve", 2, 256, 0), ("sceAudioChangeChannelConfig", 2, 0x10),
+         ("sceAudioSetChannelDataLen", 2, 128), ("sceAudioChangeChannelVolume", 2, 0x1000, 0x2000),
+         ("sceAudioOutput", 2, 0x3000, mixed), ("sceAudioGetChannelRestLen", 2), ("sceKernelDelayThread", 3000),
+         ("sceAudioGetChannelRestLen", 2), ("sceAudioOutputPanned", 2, -1, 0x800, mixed),
+         ("sceKernelDelayThread", 900), ("sceAudioChRelease", 2)),
+        *(tuple((call, DIRECT_MIXER, *arguments) for call, *arguments in calls) for calls in (
+            (("__sceSasSetGrain", DIRECT_GRAIN), ("__sceSasGetGrain",), ("__sceSasSetOutputmode", 0),
+             ("__sceSasGetOutputmode",), ("__sceSasRevType", -1), ("__sceSasRevParam", 0x40, 0x20),
+             ("__sceSasRevEVOL", 0x200, 0x300), ("__sceSasRevVON", 1, 0), ("__sceSasSetNoise", 3, 0x11),
+             ("__sceSasSetADSRmode", 3, 1, 0, 0, 0, 0), ("__sceSasSetSimpleADSR", 3, 0x80FF, 0x1FC0),
+             ("__sceSasSetSL", 3, 0x20000000), ("__sceSasSetVolume", 3, 0x300, 0x200, 0, 0),
+             ("__sceSasSetKeyOn", 3), ("__sceSasCoreWithMix", mixed, 0x800, 0x700),
+             ("__sceSasSetPause", 8, 1), ("__sceSasGetPauseFlag",), ("__sceSasGetAllEnvelopeHeights", info)),
+            (("__sceSasSetPause", 8, 0), ("__sceSasSetKeyOff", 3), ("__sceSasSetSteepWave", 4, 1),
+             ("__sceSasSetTrianglarWave", 4, 1), ("__sceSasSetVoiceATRAC3", 4, 0),
+             ("__sceSasConcatenateATRAC3", 4, info, 0), ("__sceSasUnsetATRAC3", 4)))),
+    )
+    asm.label("caller")
+    asm.prologue(S1)
+    shared_base(S1)
+    asm.emit(_i(0x09, ZERO, T0, 700), _i(0x2B, S1, T0, shared("clock")))
+    asm.label("calls")
+    for group in groups:
+        for call, *arguments in group:
+            if arguments and str(arguments[-1]).startswith("size "):
+                asm.li(T0, info)
+                asm.emit(_i(0x09, ZERO, T1, int(arguments.pop()[5:])), _i(0x2B, T0, T1, 0))
+            for register, value in zip((A0, A1, A2, A3, T0, T1, T2, T3), arguments, strict=False):
+                if isinstance(value, int):
+                    asm.li(register, value & 0xFFFFFFFF)
+                elif value[0] == "&":
+                    asm.emit(_i(0x09, S1, register, shared(value[1:])))
+                elif value[0] == "'":
+                    asm.li(register, BASE + DIRECT_DATA_VADDR + at[value[1:]])
+                elif value.startswith("code:"):
+                    asm.la(register, value[5:])
+                else:
+                    asm.emit(_i(0x23, S1, register, shared(value)))
+            keep, _, name = call.rpartition(" = ")
+            asm.call(name)
+            if keep:
+                asm.emit(_i(0x2B, S1, V0, shared(keep)))
+            add_answer("call_sum")
+        asm.call("sceKernelDelayThread", _i(0x09, ZERO, A0, 700))
+        asm.emit(_i(0x23, S1, T2, shared("stop")))
+        asm.branch(0x05, T2, ZERO, "calls_end")
+    asm.branch(0x04, ZERO, ZERO, "calls")
+    asm.label("calls_end")
     asm.move(V0, ZERO)
     asm.epilogue(S1)
 
@@ -3785,15 +4088,19 @@ def _direct_stream(path: Path) -> dict[int, str]:
     return {int(line.split()[2].removeprefix("frame=")): line for line in lines if line.startswith("NKCKPT v=1 ")}
 
 
-# The points passed over after DIRECT_POINTS_FRAME, and the calls a thread must have been saved in.
-DIRECT_POINTS_FRAME = 7
-DIRECT_POINTS = (2, 9, 18, 48, 56, 72)
+# Where a state is asked for, as a frame and how many possible points after it are passed over, and the
+# calls a thread must have been saved in at one of them.
+DIRECT_POINTS = ((9, 2), (9, 5), (9, 15), (9, 24), (9, 47), (12, 45), (15, 3), (19, 16), (19, 41), (20, 9),
+                 (22, 14), (26, 2))
 DIRECT_WAITS = frozenset((
-    "sceDisplayWaitVblankStart", "sceKernelDelayThread", "sceKernelDelayThreadCB", "sceKernelSignalSema",
-    "sceKernelSleepThread", "sceKernelSleepThreadCB", "sceKernelWaitSema", "sceKernelWaitSemaCB",
-    "sceKernelWakeupThread", "sceKernelStartThread", "sceKernelWaitThreadEnd",
-    "sceKernelWaitThreadEndCB", "sceKernelSetEventFlag", "sceKernelWaitEventFlag", "sceKernelWaitEventFlagCB",
-    "sceKernelSendMsgPipe", "sceKernelSendMsgPipeCB", "sceKernelReceiveMsgPipe", "sceKernelReceiveMsgPipeCB"))
+    "sceAudioOutput2OutputBlocking", "sceAudioOutputBlocking", "sceAudioOutputPannedBlocking",
+    "sceAudioSRCOutputBlocking", "sceDisplayWaitVblank", "sceDisplayWaitVblankStart",
+    "sceKernelDelaySysClockThread", "sceKernelDelaySysClockThreadCB", "sceKernelDelayThread",
+    "sceKernelDelayThreadCB", "sceKernelReceiveMsgPipe", "sceKernelReceiveMsgPipeCB", "sceKernelReleaseWaitThread",
+    "sceKernelSendMsgPipe", "sceKernelSendMsgPipeCB", "sceKernelSetEventFlag", "sceKernelSignalSema",
+    "sceKernelSleepThread", "sceKernelSleepThreadCB", "sceKernelStartThread", "sceKernelTrySendMsgPipe",
+    "sceKernelWaitEventFlag", "sceKernelWaitEventFlagCB", "sceKernelWaitSema", "sceKernelWaitSemaCB",
+    "sceKernelWaitThreadEnd", "sceKernelWaitThreadEndCB", "sceKernelWakeupThread", "sceVaudioOutputBlocking"))
 
 
 def _direct_waits(payload: bytes) -> set[str]:
@@ -3806,6 +4113,88 @@ def _direct_waits(payload: bytes) -> set[str]:
         if count:
             found.add(names.get(struct.unpack_from("<I", payload, at - 12)[0], ""))
     return found - {""}
+
+
+# The process's own variables, a loaded run's against an uninterrupted one's (SR_REPLAY_CHECKPOINT_IMAGE):
+# the one check that sees a field a walk forgot and the guest cannot show. Two identical runs give the
+# words that differ anyway, addresses and host clocks. What differs beyond them is one of these, each
+# the host's: it decides nothing the guest can observe. A new name here needs its reason.
+DIRECT_IMAGE_AFTER = 4         # frames after the request: a loaded process has read its switches again by then
+DIRECT_THREAD_HOST_BYTES = 24  # sched.c: the resume frames a load gave a thread, and what it is timed as
+DIRECT_HOST_ONLY = {
+    "counters of performance and drawing work": (
+        "g_ge_pixels", "s_fb_direct_accesses", "s_ge_ms_acc", "s_stat", "s_exec", "s_stats", "s_offscreen_frames",
+        "s_hm_flips", "spun", "sr_rt_phase", "sr_exec_tier"),
+    "Ace Mode's switch, decided at its first use; a state refuses Ace Mode": ("s_twin_mode",),
+    "traces for a developer": ("g_dtrace", "g_dtrace_idx"),
+    "caches, filled again as they are asked": ("s_lookup_cache", "s_ge_state_serial"),
+    "host clocks and pacing": (
+        "s_vbl_latch_ns", "s_vbl_next_ns", "s_last_vblank_ns", "s_clock_epoch_ns", "s_host_pump_ns",
+        "s_host_pump_entry_host_ns", "s_host_pump_entry_pace_ns", "s_host_pump_entry_raw_ns", "s_det_pace_next_ns",
+        "s_det_pace_rem", "s_present_next_ns", "s_last_ns"),
+    "the host's sound device and its queue, which starts empty (the whole file)": ("audio_sdl3.c",),
+    "the picture the host showed last": ("s_shown_scanout",),
+    "the checkpoint stream, which counts from the run's start": (
+        "s_ckpt", "s_ckpt_taken_vcount", "s_ckpt_line", "visit"),
+    "whether the depth surface is written back, as a loaded run's extra first checkpoint makes it": (
+        "s_zbuf_guest_dirty", "g_sr_vram_read_pending"),
+    "the save and the load themselves": (
+        "s_config", "s_direct_path", "s_direct_load", "s_ss_at", "s_ss_at_count", "s_ss_at_next", "s_asked_vcount",
+        "s_ran", "s_skip", "refs", "s_frames", "s_resume", "sr_import_note", "sr_sched_state_point",
+        "sr_sched_state_restore", "s_image_path"),
+}
+
+
+def _direct_image_symbols(executable: Path) -> list[tuple[int, int, str]]:
+    """(offset in the image, size, name) of each variable, by the linker's own table, but for the host's own
+    (DIRECT_HOST_ONLY). In the table's order a file's name comes before its own symbols."""
+    listing = subprocess.run(["nm", "-a", "-p", "-S", str(executable)], check=True, capture_output=True,
+                             text=True).stdout
+    host_only = {name for names in DIRECT_HOST_ONLY.values() for name in names}
+    rows = [line.split() for line in listing.splitlines()]
+    start = next(int(row[0], 16) for row in rows if row[-1] == "__data_start")
+    found, file = [], ""
+    for row in rows:
+        if row[-2] == "a":
+            file = row[-1]
+        elif len(row) == 4 and row[2] in "bBdD" and int(row[0], 16) >= start:
+            name = re.sub(r"\.\d+$", "", row[3])
+            if name in host_only or name.endswith("noted"):   # said once on stderr
+                continue
+            if row[2] in "BD" or file not in host_only:
+                found.append((int(row[0], 16) - start, int(row[1], 16), name))
+    return found
+
+
+def direct_image_differences(symbols: list[tuple[int, int, str]], plain: bytes, same: bytes, loaded: bytes,
+                             gone: Callable[[int], bool]) -> list[str]:
+    """The variables that differ in the loaded run and not between the two identical runs (``plain``,
+    ``same``). ``gone`` says of a thread's id whether the thread was deleted before the save: its record
+    keeps old registers until it is cleared for the next thread."""
+    found = []
+    for offset, size, name in symbols:
+        ours, theirs, again = (image[offset:offset + size] for image in (plain, loaded, same))
+        if ours == theirs:
+            continue
+        record = size // 128 if name == "s_tcb" else 0
+        for at in range(0, size, 8):
+            if record and (at % record >= record - DIRECT_THREAD_HOST_BYTES
+                           or gone(struct.unpack_from("<I", ours, at - at % record)[0])):
+                continue
+            if ours[at:at + 8] != theirs[at:at + 8] and ours[at:at + 8] == again[at:at + 8]:
+                found.append(f"{name}+{at}")
+                break
+    return found
+
+
+def _direct_gone(segments: dict[str, bytes]) -> Callable[[int], bool]:
+    """Of an id: one handed out before that state, of a thread that it does not hold. The CPU segment is a
+    count, then per thread its uid and registers; the KERN segment begins with the next id."""
+    cpu = segments["CPU "]
+    size = (len(cpu) - 4) // struct.unpack_from("<I", cpu)[0]
+    alive = {struct.unpack_from("<I", cpu, at)[0] for at in range(4, len(cpu), size)}
+    following = struct.unpack_from("<I", segments["KERN"])[0]
+    return lambda uid: uid < following and uid not in alive
 
 
 def direct_state_smoke(build_dir: Path, plain_build_dir: Path | None = None) -> int:
@@ -3908,21 +4297,39 @@ def direct_state_smoke(build_dir: Path, plain_build_dir: Path | None = None) -> 
 
         # The same from other places of the program. Two saves meet few of the calls a thread can wait
         # in, so these pass over that many possible points first, and together they must have met each.
-        def from_point(skip: int) -> tuple[set[str], str, str]:
-            folder = temp / f"point{skip}"
+        # On Linux each also compares the two processes' own variables.
+        symbols = _direct_image_symbols(executable) if sys.platform == "linux" else None
+
+        def from_point(point: tuple[int, int]) -> tuple[set[str], str, str]:
+            frame, skip = point
+            folder = temp / f"point{frame}-{skip}"
             folder.mkdir()
-            code, out = _direct_run(build_dir, SR_SAVESTATE_DIR=str(folder), SR_SAVESTATE_AT=str(DIRECT_POINTS_FRAME),
-                                    SR_DIRECT_STATE_SKIP=str(skip), **on)
+            images = [folder / name for name in ("plain", "same", "loaded")]
+
+            def run(path: Path, **values: str) -> tuple[int, str]:
+                image = {"SR_REPLAY_CHECKPOINT_IMAGE": f"{frame + DIRECT_IMAGE_AFTER}:{path}"} if symbols else {}
+                return _direct_run(build_dir, SR_REPLAY_CHECKPOINTS=f"{path}.ckpt", **image, **values, **on)
+
+            asked = {"SR_SAVESTATE_DIR": str(folder), "SR_SAVESTATE_AT": str(frame), "SR_DIRECT_STATE_SKIP": str(skip)}
+            code, out = run(images[0], **asked)
             saved = re.search(r"^DIRECTSTATE_SAVED frame=(\d+) ", out, re.MULTILINE)
             if code or not saved:
-                return set(), f"the run that passes over {skip} points saved nothing (exit {code})", out
+                return set(), f"the run asked at {point} saved nothing (exit {code})", out
+            if symbols:
+                run(images[1], **asked)
             path = folder / DIRECT_FILE
-            code, out = _direct_run(build_dir, SR_REPLAY_CHECKPOINTS=str(folder / "loaded.ckpt"),
-                                    SR_LOADSTATE=str(path), **on)
+            code, out = run(images[2], SR_LOADSTATE=str(path))
             if code or not same_after(int(saved[1]), folder / "loaded.ckpt", plain):
-                return set(), f"the state saved after {skip} points does not continue (exit {code})", out
-            frames = next(segment for segment in nkstate.parse(path.read_bytes()).segments if segment.tag == "FRMS")
-            return _direct_waits(frames.payload), "", out
+                return set(), f"the state saved at {point} does not continue (exit {code})", out
+            segments = {segment.tag: segment.payload for segment in nkstate.parse(path.read_bytes()).segments}
+            if symbols:
+                differing = direct_image_differences(symbols, *(name.read_bytes() for name in images),
+                                                     _direct_gone(segments))
+                for name in images:
+                    name.unlink()
+                if differing:
+                    return set(), f"a load from {point} leaves other values in {', '.join(differing[:12])}", out
+            return _direct_waits(segments["FRMS"]), "", out
 
         met: set[str] = set()
         for waits, wrong, out in pool.map(from_point, DIRECT_POINTS):
@@ -4033,7 +4440,8 @@ def direct_state_smoke(build_dir: Path, plain_build_dir: Path | None = None) -> 
             need(code == 1 and "DIRECTSTATE_REFUSED reason=no-resume-points " in out,
                  "a program with no resume points was taken", out)
     print(f"DISPLAY_SMOKE_DIRECT_STATE status=PASS saved={first},{second} checkpoints={len(plain)} "
-          f"load_refusals={len(refusals) + 1} save_refusals={len(holds) + (plain_build_dir is not None)}")
+          f"load_refusals={len(refusals) + 1} save_refusals={len(holds) + (plain_build_dir is not None)} "
+          f"images={len(DIRECT_POINTS) if symbols else 'NOT_RUN(linux_only)'}")
     return 0
 
 

@@ -108,6 +108,60 @@ static const uint32_t k_held_imports[] = {
     0xfbfa697du, /* sceKernelReceiveMsgPipeCB */
     0xdf52098fu, /* sceKernelTryReceiveMsgPipe */
     0x33be4024u, /* sceKernelReferMsgPipeStatus */
+    0x5ec81c55u, /* sceAudioChReserve */
+    0x6fc46853u, /* sceAudioChRelease */
+    0x136caf51u, /* sceAudioOutputBlocking */
+    0x13f592bcu, /* sceAudioOutputPannedBlocking */
+    0x8c1009b2u, /* sceAudioOutput */
+    0xe2d56b2du, /* sceAudioOutputPanned */
+    0x95fd0c2du, /* sceAudioChangeChannelConfig */
+    0xb011922fu, /* sceAudioGetChannelRestLength */
+    0xe9d97901u, /* sceAudioGetChannelRestLen */
+    0xb7e1d8e7u, /* sceAudioChangeChannelVolume */
+    0xcb2e439eu, /* sceAudioSetChannelDataLen */
+    0x38553111u, /* sceAudioSRCChReserve */
+    0x5c37c0aeu, /* sceAudioSRCChRelease */
+    0xe0727056u, /* sceAudioSRCOutputBlocking */
+    0x03b6807du, /* sceVaudioChReserve */
+    0x67585dfdu, /* sceVaudioChRelease */
+    0x8986295eu, /* sceVaudioOutputBlocking */
+    0x01562ba3u, /* sceAudioOutput2Reserve */
+    0x2d53f36eu, /* sceAudioOutput2OutputBlocking */
+    0x43196845u, /* sceAudioOutput2Release */
+    0x63f2889cu, /* sceAudioOutput2ChangeLength */
+    0x647cef33u, /* sceAudioOutput2GetRestSample */
+    0x68a46b95u, /* __sceSasGetEndFlag */
+    0xa3589d81u, /* __sceSasCore */
+    0x50a14dfcu, /* __sceSasCoreWithMix */
+    0x76f01acau, /* __sceSasSetKeyOn */
+    0xa0cf2fa4u, /* __sceSasSetKeyOff */
+    0x42778a9fu, /* __sceSasInit */
+    0x99944089u, /* __sceSasSetVoice */
+    0xad84d37fu, /* __sceSasSetPitch */
+    0x440ca7d8u, /* __sceSasSetVolume */
+    0x019b25ebu, /* __sceSasSetADSR */
+    0x9ec3676au, /* __sceSasSetADSRmode */
+    0x33d4ab37u, /* __sceSasRevType */
+    0x74ae582au, /* __sceSasGetEnvelopeHeight */
+    0x267a6dd2u, /* __sceSasRevParam */
+    0x2c8e6ab3u, /* __sceSasGetPauseFlag */
+    0x5f9529f6u, /* __sceSasSetSL */
+    0x787d04d5u, /* __sceSasSetPause */
+    0xb7660a23u, /* __sceSasSetNoise */
+    0xcbcd4f79u, /* __sceSasSetSimpleADSR */
+    0xd5a229c9u, /* __sceSasRevEVOL */
+    0xf983b186u, /* __sceSasRevVON */
+    0xe175ef66u, /* __sceSasGetOutputmode */
+    0xe855bf76u, /* __sceSasSetOutputmode */
+    0xd1e0a01eu, /* __sceSasSetGrain */
+    0xbd11b7c2u, /* __sceSasGetGrain */
+    0xd5ebbbcdu, /* __sceSasSetSteepWave */
+    0xa232cbe6u, /* __sceSasSetTrianglarWave */
+    0xe1cd9561u, /* __sceSasSetVoicePCM */
+    0x4aa9ead6u, /* __sceSasSetVoiceATRAC3 */
+    0x7497ea85u, /* __sceSasConcatenateATRAC3 */
+    0xf6107f00u, /* __sceSasUnsetATRAC3 */
+    0x07f58c24u, /* __sceSasGetAllEnvelopeHeights */
 };
 
 static uint32_t s_other_nid;      /* the first import called outside the list */
@@ -155,6 +209,11 @@ static const struct {
     {0x74829b76u, SR_PARK_PIPE_MOVED}, /* sceKernelReceiveMsgPipe */
     {0xfbfa697du, SR_PARK_PIPE_MOVED}, /* sceKernelReceiveMsgPipeCB */
     {0xdf52098fu, SR_PARK_PIPE_MOVED}, /* sceKernelTryReceiveMsgPipe */
+    {0x136caf51u, SR_PARK_SOUND},    /* sceAudioOutputBlocking */
+    {0x13f592bcu, SR_PARK_SOUND},    /* sceAudioOutputPannedBlocking */
+    {0xe0727056u, SR_PARK_SOUND},    /* sceAudioSRCOutputBlocking */
+    {0x8986295eu, SR_PARK_SOUND},    /* sceVaudioOutputBlocking */
+    {0x2d53f36eu, SR_PARK_SOUND},    /* sceAudioOutput2OutputBlocking */
 };
 
 static int import_continues(uint32_t nid, SrParkWait wait) {
@@ -184,6 +243,9 @@ static void finish_import(CpuState *s, uint32_t nid) {
     case SR_PARK_PIPE_MOVED:
         result = hle_msg_pipe_restored(s, nid == 0x876dbfadu || nid == 0x7c41f2c2u,
                                        nid == 0x7c41f2c2u || nid == 0xfbfa697du);
+        break;
+    case SR_PARK_SOUND:
+        result = hle_sound_wait_restored();
         break;
     case SR_PARK_DELAY_CB:
         result = hle_delay_cb_restored();
@@ -418,6 +480,7 @@ static Walk s_sched_walk = {sched_state_walk};
 static Walk s_kernel_walk = {hle_kernel_state_walk};
 static Walk s_sync_walk = {hle_sync_state_walk};
 static Walk s_callback_walk = {hle_callback_state_walk};
+static Walk s_sound_walk = {hle_sound_state_walk};
 static Walk s_ctrl_walk = {hle_ctrl_state_walk};
 static Walk s_display_walk = {hle_display_state_walk};
 static Walk s_ge_walk = {ge_state_walk};
@@ -432,6 +495,7 @@ static const NkStateExporter k_exporters[] = {
     {"KERN", "kernel object ids", 1u, walk_save, walk_load, &s_kernel_walk},
     {"SYNC", "semaphores, event flags and message pipes", 1u, walk_save, walk_load, &s_sync_walk},
     {"CALB", "callbacks", 1u, walk_save, walk_load, &s_callback_walk},
+    {"SOND", "sound channels and the mixer", 1u, walk_save, walk_load, &s_sound_walk},
     {"CTRL", "pad", 1u, walk_save, walk_load, &s_ctrl_walk},
     {"DISP", "display", 1u, walk_save, walk_load, &s_display_walk},
     {"GE  ", "GE registers and depth", 1u, walk_save, walk_load, &s_ge_walk},
@@ -471,7 +535,8 @@ static int save_possible(char *detail, size_t cap) {
                  name ? name : "an import", s_other_nid, s_other_vcount);
         return 0;
     }
-    return hle_kernel_state_quiet(detail, cap) && hle_ctrl_state_quiet(detail, cap) && ge_state_quiet(detail, cap);
+    return hle_kernel_state_quiet(detail, cap) && hle_ctrl_state_quiet(detail, cap) && ge_state_quiet(detail, cap) &&
+           hle_sound_state_possible(detail, cap);
 }
 
 static void save_at_point(void) {

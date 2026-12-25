@@ -954,7 +954,7 @@ three forms (`TCB.park_wait`, `SrParkWait` in `src/rt/state_direct.h`):
 - the handler still has work: it wrote what its locals hold beside the thread's registers with
   `sched_park_next_block`, and its code from after the block on is a function that a restored thread
   enters too (`hle_sema_wait_restored`, `hle_delay_cb_restored`, `hle_thread_end_wait_restored`,
-  `hle_event_flag_wait_restored`, `hle_msg_pipe_restored`).
+  `hle_event_flag_wait_restored`, `hle_msg_pipe_restored`, `hle_sound_wait_restored`).
 
 `k_import_waits` in `src/rt/state_direct.c` lists the imports of the first and third form; the second is
 open to every held import. A thread in any other wait is refused by name. The innermost call record must have entered the import's own
@@ -1118,7 +1118,7 @@ carries it), **refused** (a capture names it and writes nothing) or **host only*
 | GE registers, matrices, palette memory, the ends of the scissor and the drawing region as written, immediate-mode window, depth surface | `ge`, `src/rt/ge.c:211`; `s_ge_command`, `:220`; `s_scissor_end` and `s_region_end`, `src/rt/ge.c`; `s_zbuf`, `:1140`; `s_imm_win`, `:8508` | held (`GE`), software renderer only |
 | GE list queue and callbacks | `s_ge_lists`, `src/rt/hle_route.c:2758`; `s_ge_cb`, `:2247` | held (`GELQ`) with no list in flight; a live list is refused |
 | Pad: sample ring, latch cursor, sampling mode and cycle, the buttons last handed to the guest | `s_ctrl_ring`, `src/rt/hle_input.c:167` to `:187`; `s_ctrl_handed_btn`, `src/rt/hle_input.c` | held (`CTRL`) |
-| Audio channels, SAS voices and noise seed | `s_audio_len`, `src/rt/hle_audio.c:44`; `s_vq_frames`, `:199`; `s_sasv`, `:1080` | refused |
+| Sound channels with the queue the guest sees, the mixer's voices (SAS) and noise seed | `s_audio_len`, `s_vq_frames` and `s_sasv`, `src/rt/hle_audio.c` | held (`SOND`); refused while the second output converts another sample rate |
 | ATRAC and MP3 decoders, with their history | `s_atrac`, `src/rt/hle_audio_codec.c:57`; `s_mp3`, `:1939`; `Atrac3pBridge`, `src/rt/atrac3p_bridge.c:24`; `Mp3Bridge`, `src/rt/mp3_bridge.c:29` | refused |
 | Video decoders and players | `s_mpeg`, `src/rt/mpeg.c:236`; `s_psmf_players`, `src/rt/hle_mpeg.c:56`; `s_vc`, `src/rt/hle_videocodec.c:295`; `s_ff`, `src/rt/h264_ffmpeg.c:58` | refused |
 | Utility dialogs, savedata, on-screen keyboard | `s_utility_slot`, `src/rt/hle.c:3082`; `s_list_open`, `src/rt/savedata.c:3735`; `s_session`, `src/rt/osk_overlay.c:351` | refused |
@@ -1146,8 +1146,8 @@ can be taken once the row is held: a request waits up to 60 VBLANKs for that mom
 | Asynchronous reads | the request: operation, order, result, callback | to do | the same |
 | UMD state | drive state, callback, change permission | to do | always |
 | Modules loaded while running | module records, export links, the code bound to an address | to do | when no module start or stop is running |
-| Sound channels | reservation, format, volume, frames still queued | to do | always; the host's own queue starts empty |
-| The guest's mixer (SAS) | voices, envelopes, sample history, noise seed | to do | between two mixer calls |
+| Sound channels | reservation, format, volume, frames still queued | held at 44100 Hz | always; the host's own queue starts empty |
+| The guest's mixer (SAS) | voices, envelopes, sample history, noise seed | held | always: a mixer call never waits |
 | ATRAC | the stream window, and the decoder's history inside its library | to do | between two decodes |
 | Clock (RTC) | the epoch the guest clock counts from | to do | always |
 | Vulkan renderer | targets, depth and caches on the graphics card | to do | after a flush, once written back to VRAM |
@@ -1172,11 +1172,13 @@ GE holds is written back to VRAM first, as before any CPU read.
 **One list of fields.** Each subsystem states its fields once, in a walk that both saves and loads (`SrStateIo`), and
 `nkstate_restore` checks that every loaded segment saves back to the same bytes. A walk also refuses a value the
 runtime would use as an index and could not have saved, because the hashes find damage and not a file somebody made.
-Neither notices a field the walk leaves out. That is what the comparison with an uninterrupted run is for:
-`display-smoke-direct-state` compares every later checkpoint, and its guest logs in RAM what the held imports answer,
-so it fails when the whole `KERN`, `CTRL`, `DISP`, `GE` or `GELQ` walk is missing. A single field can still slip by it,
-one that matters only at a moment its save points do not meet. After changing a walk, compare the `.data` and `.bss` of
-the two processes at the same VBLANK too. Only host addresses, host clocks, caches and counters may differ.
+Neither notices a field the walk leaves out. Two comparisons with an uninterrupted run are for that, both in
+`display-smoke-direct-state`. Its guest calls every import on the list (a test compares the two) and logs in RAM what
+each answers, and every later checkpoint has to be the same. On Linux the gate also compares the two processes' own
+`.data` and `.bss` at the same VBLANK, variable by variable (`SR_REPLAY_CHECKPOINT_IMAGE`): only addresses, host clocks
+and the variables that `DIRECT_HOST_ONLY` in the generator lists with a reason may differ. What it cannot see is state
+on the host's heap, such as a message pipe's bytes; only the guest shows that. A new row's walk therefore needs guest
+code that makes its state matter.
 
 ### HLE boundary
 

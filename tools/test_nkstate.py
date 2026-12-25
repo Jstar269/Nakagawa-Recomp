@@ -343,7 +343,7 @@ class DirectStateImportListTest(unittest.TestCase):
     """Direct save states (#2146): the imports whose state a segment holds, ``src/rt/state_direct.c``.
 
     A wrong NID there would let a state miss something without a word, so each one is the import its
-    comment names, and the route's guest calls only listed ones but for the one that must be refused.
+    comment names, and the route's guest calls every listed one and one that must be refused.
     """
 
     SOURCE = (ROOT / "src" / "rt" / "state_direct.c").read_text(encoding="utf-8")
@@ -377,18 +377,24 @@ class DirectStateImportListTest(unittest.TestCase):
             "SEMA": ["sceKernelWaitSema", "sceKernelWaitSemaCB"],
             "JOIN": ["sceKernelWaitThreadEnd", "sceKernelWaitThreadEndCB"],
             "EVF": ["sceKernelWaitEventFlag", "sceKernelWaitEventFlagCB"],
+            "SOUND": ["sceAudioOutput2OutputBlocking", "sceAudioOutputBlocking", "sceAudioOutputPannedBlocking",
+                      "sceAudioSRCOutputBlocking", "sceVaudioOutputBlocking"],
             "PIPE": sorted(name + form for name in pipe for form in ("", "CB")),
             "PIPE_MOVED": sorted([name + form for name in pipe for form in ("", "CB")]
                                  + ["sceKernelTrySendMsgPipe", "sceKernelTryReceiveMsgPipe"])})
         cases = {nid: name for nid, _, name in rows}
         self.assertEqual(cases, {nid: self.held().get(nid) for nid in cases})
 
-    def test_the_guest_calls_one_import_a_state_does_not_hold(self) -> None:
+    def test_the_guest_calls_every_listed_import_and_one_more(self) -> None:
+        """An import that nothing calls stands on reading its handler alone."""
         generator = (ROOT / "tests" / "fixtures" / "display_smoke" / "generate.py").read_text(encoding="utf-8")
-        table = generator.split("DIRECT_IMPORTS = (", 1)[1].split("\n)\n", 1)[0]
-        called = {nid.lower(): name for name, nid in re.findall(r'\("(\w+)", (0x[0-9A-F]{8})\)', table)}
-        self.assertEqual(called, {nid: self.NAMES.get(nid) for nid in called})
-        self.assertEqual([name for nid, name in called.items() if nid not in self.held()], ["sceKernelCreateVpl"])
+        tables = [part.split("\n)\n", 1)[0] for part in re.split(r"^DIRECT_IMPORTS \+?= \(", generator, flags=re.MULTILINE)[1:]]
+        self.assertEqual(len(tables), 2)
+        imported = {nid.lower(): name for name, nid in re.findall(r'\("(\w+)", (0x[0-9A-F]{8})\)', "".join(tables))}
+        self.assertEqual(imported, {nid: self.NAMES.get(nid) for nid in imported})
+        self.assertEqual(sorted(set(imported.values()) ^ set(self.held().values())), ["sceKernelCreateVpl"])
+        code = generator.split("def _direct_code(", 1)[1].split("\ndef ", 1)[0]
+        self.assertEqual([name for name in imported.values() if not re.search(rf'(?:"| = ){name}"', code)], [])
 
 
 class CheckpointTest(unittest.TestCase):

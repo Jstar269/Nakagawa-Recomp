@@ -1941,8 +1941,8 @@ What stage 1 does not do, by design or not yet:
 
 `SR_DIRECT_STATE=1` makes the same variables save and load the running guest itself: loading replays
 nothing. It is a developer switch for programs that stay inside what a direct state holds today, which
-is little more than threads, semaphores, event flags, message pipes, callbacks, the display, the GE's
-software renderer and the pad. The player does not offer it, and a program that opens a file, plays sound
+is threads, semaphores, event flags, message pipes, callbacks, sound at 44100 Hz, the display, the GE's
+software renderer and the pad. The player does not offer it, and a program that opens a file, decodes music
 or allocates memory is refused by name. The
 program must be translated with resume points:
 
