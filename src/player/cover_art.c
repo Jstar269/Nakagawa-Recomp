@@ -280,7 +280,7 @@ static bool write_file_atomic(const char *dest_path, const uint8_t *bytes, size_
     if (!f) return false;
     bool ok = fwrite(bytes, 1u, size, f) == size && nk_platform_sync_file(f);
     if (fclose(f) != 0) ok = false;
-    if (ok) ok = nk_rename_utf8(tmp, dest_path) == 0;
+    if (ok) ok = nk_replace_wait_utf8(tmp, dest_path) == 0;
     if (!ok) (void)nk_remove_utf8(tmp);
     return ok;
 }
