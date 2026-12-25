@@ -125,6 +125,20 @@ def upgrade_problems(package_dir: Path, dest: Path) -> list[str]:
     return problems
 
 
+#: Every function that starts a program, from the help of Inno Setup ``PROGRAM_START_VERSION`` (ISHelp/isxfunc.xml
+#: and, for the last one, the preprocessor's ISHelp/ispp.xml). A new Inno Setup may add one: read its help again.
+PROGRAM_START_VERSION = "7.1.1"
+PROGRAM_START_FUNCTIONS = (
+    "Exec", "ExecAsOriginalUser", "ExecWithNativeSysDir",
+    "ExecAndLogOutput", "ExecAndLogOutputWithNativeSysDir",
+    "ExecAndCaptureOutput", "ExecAndCaptureOutputWithNativeSysDir",
+    "ShellExec", "ShellExecAsOriginalUser",
+    "ExecAndGetFirstLine",
+)
+#: A call of one of them in a lowered script. Whole names only: ``NotExec(`` and ``ExecuteStep(`` are others.
+_PROGRAM_START = rf"\b({'|'.join(name.lower() for name in PROGRAM_START_FUNCTIONS)})\s*\("
+
+
 def egress_findings(script_text: str) -> list[str]:
     """Names in an Inno script that reach the network. A deterministic text test, like the repo's other egress tests.
 
@@ -137,7 +151,7 @@ def egress_findings(script_text: str) -> list[str]:
              "powershell", "pwsh", "curl", "bitsadmin", "certutil", "invoke-webrequest", "iwr ")
     findings = [f"INSTALLER_NETWORK_CALL: {name}" for name in names if name in lowered]
     for pattern, label in (
-        (r"\b(?:exec|shellexec|shellexecasoriginaluser)\s*\(", "exec_call"),
+        (_PROGRAM_START, "exec_call"),
         (r"\.\s*(?:run|exec)\s*\(", "shell_run_or_exec"),
     ):
         for match in re.finditer(pattern, lowered):
@@ -150,7 +164,7 @@ def egress_findings(script_text: str) -> list[str]:
     code = _code_section(lowered)
     for scheme in sorted(set(re.findall(r"\b(https?|ftp)://", code))):
         findings.append(f"INSTALLER_NETWORK_CALL: {scheme}:// in [Code]")
-    for match in re.finditer(r"\b((?:shell)?exec(?:asoriginaluser)?)\s*\(([^;]*)", code):
+    for match in re.finditer(rf"{_PROGRAM_START}([^;]*)", code):
         tools = sorted({tool for tool in _DOWNLOAD_TOOLS if re.search(rf"\b{tool}\b", match.group(2))})
         if tools:
             findings.append(f"INSTALLER_NETWORK_CALL: {match.group(1)}({', '.join(tools)})")

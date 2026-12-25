@@ -117,6 +117,38 @@ class InstallerScriptTests(unittest.TestCase):
         shown = "[Setup]\nAppPublisherURL=https://example.invalid\n[Code]\nbegin\nend;\n"
         self.assertEqual(verify_installer.egress_findings(shown), [])
 
+    def test_the_egress_check_sees_every_function_that_starts_a_program(self):
+        """#5395: ExecAsOriginalUser( was no finding, whatever program it started.
+
+        The names are those of Inno Setup's own help (verify_installer.PROGRAM_START_FUNCTIONS)."""
+        names = ("Exec", "ExecAsOriginalUser", "ExecWithNativeSysDir", "ExecAndLogOutput",
+                 "ExecAndLogOutputWithNativeSysDir", "ExecAndCaptureOutput", "ExecAndCaptureOutputWithNativeSysDir",
+                 "ShellExec", "ShellExecAsOriginalUser", "ExecAndGetFirstLine")
+        self.assertEqual(sorted(verify_installer.PROGRAM_START_FUNCTIONS), sorted(names))
+        for name in names:
+            with self.subTest(name=name):
+                found = f"INSTALLER_NETWORK_CALL: exec_call({name.lower()}()"
+                start = f"[Code]\nbegin\n  {name}('unknown.exe', '', '', SW_HIDE, ewNoWait, R);\nend;\n"
+                self.assertEqual(verify_installer.egress_findings(start), [found])
+                # Pascal reads a name in any case, and a space or a line break before the bracket.
+                self.assertEqual(len(verify_installer.egress_findings(f"[Code]\n{name.upper()}\n  ('a.exe');\n")), 1)
+                self.assertEqual(verify_installer.egress_findings(_code(self.text) + start), [found])
+                # A download tool among the arguments is named with the function that starts it.
+                tool = f"[Code]\nbegin\n  {name}('wget.exe', '', '', SW_HIDE, ewNoWait, R);\nend;\n"
+                self.assertIn(f"INSTALLER_NETWORK_CALL: {name.lower()}(wget)", verify_installer.egress_findings(tool))
+
+    def test_the_egress_check_leaves_names_that_only_look_alike(self):
+        for snippet in ("NotExec('a.exe');", "MyShellExec('a.exe');", "ExecuteStep(1);", "ExecutableName('a');",
+                        "ExecAsOriginalUserAllowed(1);", "ExecAndLogOutputs(1);", "Last_Exec(1);", "ShellExecute2(1);",
+                        "Exec := 1;", "Log('ExecAsOriginalUser is not used');", "ExpandConstant('{app}');"):
+            with self.subTest(snippet=snippet):
+                self.assertEqual(verify_installer.egress_findings(f"[Code]\nbegin\n  {snippet}\nend;\n"), [])
+
+    def test_the_program_start_list_is_of_the_pinned_inno_setup(self):
+        self.assertEqual(verify_installer.PROGRAM_START_VERSION, _lock()["version"],
+                         "read the new version's ISHelp/isxfunc.xml and ispp.xml for functions that start a program, "
+                         "then update PROGRAM_START_FUNCTIONS and PROGRAM_START_VERSION")
+
     def test_the_app_id_is_the_one_the_verifier_and_upgrades_rely_on(self):
         # The script takes the AppId from the build's identity (#3395); a default build's is the
         # one every released installer has used, which upgrades in place depend on.
