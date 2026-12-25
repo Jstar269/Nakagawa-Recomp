@@ -914,8 +914,12 @@ Semantic handler census: **661** handlers across **30** API families, covering *
   - Evidence: docs/HARDWARE_ORACLE.md (PSP-MUTEX-001: mutex-interrupt-context)
   - Evidence: tests/native/hle_thread_selftest.c:test_lock_mutex_cb_refused_in_vblank_subintr
 - **`h_MaxFreeMemSize`** (`sceKernel`): `sceKernelMaxFreeMemSize` (0xa291f107)
-  - Limitation: the result is the larger of the span below the lowest live thread stack and the biggest freed block; only the unchanged-after-stack-free case is measured, so the absolute value at boot, the kernel's block-header and alignment accounting, and the value with several free blocks are not measured (#341)
+  - Limitation: the result is the largest of the span below the lowest live High block or thread stack, the biggest freed block and the biggest gap above that High block or stack, in whole 256-byte slots; only the unchanged-after-stack-free case is measured, so the absolute value at boot, the kernel's block-header and alignment accounting, and the value with several free blocks are not measured (#341)
   - Evidence: docs/HARDWARE_ORACLE.md (PSP-MODULE-START-001: after the module_start thread's 0x40000-byte stack is freed, sceKernelMaxFreeMemSize does not change, because the stack of the thread module_start created sits directly below the freed range)
+  - Evidence: tests/native/hle_thread_selftest.c:test_largest_free_size_is_given
+  - Evidence: tests/native/hle_thread_selftest.c:test_low_block_takes_a_gap_above_a_live_high_block
+  - Evidence: tests/native/hle_thread_selftest.c:test_random_blocks_and_largest_free_size
+  - Evidence: tests/native/hle_thread_selftest.c:test_gaps_keep_to_the_partition
   - Evidence: tests/native/hle_thread_selftest.c:test_partition_ends_at_lowest_live_stack
   - Evidence: tests/native/hle_thread_selftest.c:test_max_free_unchanged_after_top_stack_deleted
   - Evidence: tests/native/hle_thread_selftest.c:test_partition_spans_the_whole_user_partition
