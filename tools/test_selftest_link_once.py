@@ -255,6 +255,7 @@ class HleSelftestLinkOnceTests(unittest.TestCase):
         """Failing-before (#5963): under the global .SECONDARY make took the missing executable for
         current, linked nothing and reported success."""
         title = ("hle-title-selftest-one", "HLE_TITLE_CONFIG=fixture-a")
+        extra: tuple[str, ...]
         for name, extra, executable in (
             ("deleted", ("-j4",), "hle_thread_selftest.exe"),
             ("deleted-title", ("-j4", *title), "hle_title_production_selftest_fixture-a.exe"),
