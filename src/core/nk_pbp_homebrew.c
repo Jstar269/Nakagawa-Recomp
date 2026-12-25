@@ -1924,8 +1924,11 @@ NkPbpHomebrewUnread nk_pbp_homebrew_unread_folder(const char *iso_path, const ch
     if (hb_state(seeded) != HB_MISSING || hb_state(record_path) != HB_MISSING ||
         hb_state(root) != HB_MISSING)
         return NK_PBP_HB_UNREAD_ANY;
+    /* A removal that could not write the library afterwards leaves an entry whose folder in discs/
+       is gone. Where a folder that is gone was can't be told, so it may have been an import's. */
     return hb_image_is_homebrew(iso_path) == -1 && hb_parent(iso_path, discs, sizeof(discs)) &&
-           hb_image_in_data(discs) ? NK_PBP_HB_UNREAD_ANY : NK_PBP_HB_UNREAD_NONE;
+           (hb_state(discs) == HB_MISSING || hb_image_in_data(discs)) ? NK_PBP_HB_UNREAD_ANY
+                                                                      : NK_PBP_HB_UNREAD_NONE;
 }
 
 bool nk_pbp_homebrew_import_present(const char *iso_path)

@@ -20820,10 +20820,33 @@ static void test_homebrew_import_that_cannot_be_read_keeps_its_saves(void) {
     assert(nk_platform_remove_tree(path, NULL) && nk_remove_utf8(one.entry.iso_path) == 0);
     unread_import_remove(&s, &two, UNREAD_UNSURE);
 
+    /* Version 1 is removed with its disc copy and without its saves, and library.json can't be
+       written: its card stays, and its import's whole folder is gone.
+       Failing before: the folder's place in the data folder could no longer be told, so version 1
+       counted as a program that has no folder. */
+    char error[NK_MAX_PATH * 2 + 512], blocker[NK_MAX_PATH + 8], discs[NK_MAX_PATH];
+    program[84] ^= 1u;
+    unread_import_make(&one, cool, "Cool 1", program);
+    program[84] ^= 1u;
+    assert(nk_library_save(&s.app->library, s.app->library.library_path) == NK_OK);
+    snprintf(blocker, sizeof(blocker), "%s.tmp", s.app->library.library_path);
+    assert(nk_platform_mkdir_p(blocker));
+    assert(!player_app_remove_game_and_data(
+        s.app, player_app_find_game_by_disc_id(s.app, one.entry.disc_id),
+        PLAYER_REMOVE_ALSO_DISC_COPY, error, sizeof(error)));
+    assert(strstr(error, "could not be taken out of the library") != NULL);
+    assert(nk_platform_remove_tree(blocker, NULL));
+    snprintf(discs, sizeof(discs), "%s", one.entry.iso_path);
+    *strrchr(discs, nk_platform_path_separator()) = '\0';
+    assert(nk_platform_path_missing(discs) &&
+           player_app_find_game_by_disc_id(s.app, one.entry.disc_id) >= 0);
+    unread_import_remove(&s, &two, UNREAD_UNSURE);
+
     /* A damaged program with a folder of another name has no say, nor has one that was added
        before Nakagawa kept such a folder and so never played from one, nor a disc image that is
        no import. */
     assert(nk_library_remove(&s.app->library, one.entry.disc_id) == NK_OK);
+    assert(nk_library_save(&s.app->library, s.app->library.library_path) == NK_OK);
     program[84] ^= 7u;
     unread_import_make(&other, warm, "Warm", program);
     unread_import_path(&other, ".ms0", path, sizeof(path));
