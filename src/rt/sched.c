@@ -309,11 +309,12 @@ static uint64_t s_pause_requested_duration_ms;
 static int s_pause_script_timed;
 static uint64_t s_pause_total_ns;
 static uint64_t s_pause_count;
-/* #4515: an away period whose background and foreground edges came in one
- * host poll, so the scheduler never saw the background level. On Android this
- * is the usual case: SDL blocks inside its event pump while the app is paused
- * and then delivers both edges together. Every clock read leaves the period
- * out until the next scheduler boundary turns it into one ordinary hold. */
+/* #4515, #5929: an away period that no pause covered: its background and
+ * foreground edges came in one host poll, so the scheduler never saw the
+ * background level, or the level showed and the guest could not be switched
+ * out (dispatch suspended) before a poll that SDL held until the return. Every
+ * clock read leaves the period out until the next scheduler boundary turns it
+ * into one ordinary hold. */
 static uint64_t s_away_pending_ns;
 /* The away periods the presenter reported while a host event pump was open
  * (s_host_pump_depth). Whether the pump was held, and when it began and ended, decide how
@@ -2360,6 +2361,10 @@ static void pace_setup(void) {
                 s_pace_on, e ? e : "<unset>");
     fflush(stderr);
     s_clock_epoch_ns = pace_ns();
+    /* Guest time begins here, so a player who left while the game was still starting and comes
+     * back later loses no host time from before it: the clock would run backwards (#5929). */
+    const uint64_t epoch_raw_ns = host_raw_ns();
+    if (epoch_raw_ns > s_away_floor_ns) s_away_floor_ns = epoch_raw_ns;
     s_vbl_next_ns = s_clock_epoch_ns;
     s_vbl_period_rem = 0;
     s_vtime_period_rem = 0;

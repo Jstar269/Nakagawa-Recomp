@@ -1228,16 +1228,18 @@ int sdl3vk_pause_input_selftest(void) {
     PAUSE_CHECK(sdl3vk_take_pause_request() == SDL3VK_PAUSE_REQUEST_NONE,
                 "a second background event asked for a second pause");
     bg.type = SDL_EVENT_DID_ENTER_FOREGROUND;
+    bg.common.timestamp = 0;   /* SDL_PushEvent wrote the first event's time into it */
+    SDL_Delay(1);
     SDL_PushEvent(&bg);
     (void)pause_test_sample();
     PAUSE_CHECK(sdl3vk_window_minimized() == 0,
                 "returning to foreground left window minimized");
     PAUSE_CHECK(!sdl3vk_app_backgrounded(), "foreground left the background hold set");
-    PAUSE_CHECK(pause_test_take_periods(NULL, 0) == 0,
-                "a background seen in its own poll was also reported as missed time");
+    PAUSE_CHECK(pause_test_take_periods(NULL, 0) == 1,
+                "a trip whose background showed between two polls was not reported once");
 
-    /* #4515: both edges in one poll, as Android delivers a Home trip once SDL's blocking pump
-     * returns. The background state never shows, so the time away is reported, once. It runs
+    /* #4515: both edges queued in one poll, on a system whose SDL queues them (Android's does not:
+     * app_edges_selftest). The background state never shows, so the time away is reported, once. It runs
      * from the later of the background event and the end of the last poll to the foreground
      * event. */
     const uint64_t left_ns = SDL_GetTicksNS();
@@ -2682,6 +2684,294 @@ static int sdl3vk_held_pump_watch_selftest(void) {
     if (ok) printf("held_pump_watch_selftest: OK\n");
     return ok;
 }
+
+/* ---- the app left and came back, as Android's SDL tells it (#5929); no Vulkan needed ---------
+ * SDL's own entry points send the events: SDL_SendAppEvent calls the watches with the time 0 and
+ * queues nothing. A hidden window stands in for the game's, so the window's real watch takes them.
+ * MUTANT: drop app_edge_watch from pump_hold_watch -- nothing is seen and every case fails. */
+static void app_test_leave(void) {
+    SDL_OnApplicationWillEnterBackground();
+    SDL_OnApplicationDidEnterBackground();
+}
+static void app_test_return(void) {
+    SDL_OnApplicationWillEnterForeground();
+    SDL_OnApplicationDidEnterForeground();
+}
+
+#define APP_TEST_AWAY_MS 20u
+#define APP_TEST_AWAY_NS (APP_TEST_AWAY_MS * 1000000ull)
+static uint64_t s_app_test_back_ns;   /* just before the return is sent */
+
+/* Android's pump while the app is away: the edges come inside it, with the wait between them. */
+static void app_test_trip(void) {
+    app_test_leave();
+    SDL_Delay(APP_TEST_AWAY_MS);
+    s_app_test_back_ns = SDL_GetTicksNS();
+    app_test_return();
+}
+static void app_test_trip_quick(void) {
+    app_test_leave();
+    app_test_return();
+}
+static void app_test_two_trips(void) {
+    app_test_trip();
+    SDL_Delay(APP_TEST_AWAY_MS);
+    app_test_trip();
+}
+static void app_test_leave_and_close(void) {
+    SDL_Event quit;
+    SDL_zero(quit);
+    quit.type = SDL_EVENT_QUIT;
+    app_test_leave();
+    SDL_Delay(APP_TEST_AWAY_MS);
+    (void)SDL_PushEvent(&quit);
+}
+
+/* One poll with `inside` run in its pump; 0 when the window is asked to close. */
+static int app_test_poll(void (*inside)(void)) {
+    int quit = 0;
+    s_pump_test_inside_fn = inside;
+    poll_input(&quit);
+    s_pump_test_inside_fn = NULL;
+    return !quit;
+}
+
+static int SDLCALL app_test_leave_elsewhere(void *unused) {
+    (void)unused;
+    SDL_OnApplicationDidEnterBackground();
+    return 0;
+}
+
+static void app_test_queue_edge(Uint32 type, uint64_t ns) {
+    SDL_Event ev;
+    SDL_zero(ev);
+    ev.type = type;
+    ev.common.timestamp = ns;
+    (void)SDL_PushEvent(&ev);
+}
+
+#define APP_CHECK(cond, ...) do { if (!(cond)) { \
+    fprintf(stderr, "app_edges_selftest: " __VA_ARGS__); fputc('\n', stderr); ok = 0; } } while (0)
+
+static int sdl3vk_app_edges_selftest(void) {
+    int ok = 1;
+    if (!SDL_InitSubSystem(SDL_INIT_VIDEO)) {
+        printf("app_edges_selftest: SKIP: SDL video unavailable: %s\n", SDL_GetError());
+        return 1;
+    }
+    SDL_Window *const w = SDL_CreateWindow("app edges selftest", 64, 64, SDL_WINDOW_HIDDEN);
+    if (!w) {
+        printf("app_edges_selftest: SKIP: no SDL window: %s\n", SDL_GetError());
+        SDL_QuitSubSystem(SDL_INIT_VIDEO);
+        return 1;
+    }
+    SDL_Window *const saved_win = s_win;
+    s_win = w;
+    SrAwayPeriod p[40];
+    (void)app_test_poll(NULL);   /* installs the watch */
+    (void)sdl3vk_take_pause_request();
+    (void)sdl3vk_take_away_periods(p, 40u);
+    APP_CHECK(s_pump_watch_added, "the window's watch was not added");
+
+    /* Android's usual trip: the pump that sees the app leave returns, the next one waits. The
+     * game may go on in between (a game with thread switching off), so the trip is reported. */
+    const uint64_t before_ns = SDL_GetTicksNS();
+    app_test_leave();
+    const uint64_t left_ns = SDL_GetTicksNS();
+    APP_CHECK(!SDL_HasEvents(SDL_EVENT_TERMINATING, SDL_EVENT_DID_ENTER_FOREGROUND),
+              "SDL queued the background events; this check must send them to the watch alone");
+    (void)app_test_poll(NULL);
+    APP_CHECK(sdl3vk_app_backgrounded() && sdl3vk_window_minimized() && s_surface_lost &&
+              sdl3vk_take_pause_request() == SDL3VK_PAUSE_REQUEST_BACKGROUND,
+              "leaving the app did not start the pause");
+    APP_CHECK(sdl3vk_take_away_periods(p, 40u) == 0u, "a trip was reported before its end");
+    SDL_Delay(APP_TEST_AWAY_MS);
+    const uint64_t back_ns = SDL_GetTicksNS();
+    app_test_return();
+    (void)app_test_poll(NULL);
+    unsigned n = sdl3vk_take_away_periods(p, 40u);
+    APP_CHECK(!sdl3vk_app_backgrounded() && !sdl3vk_window_minimized() && n == 1u &&
+              p[0].start_ns >= before_ns && p[0].start_ns <= left_ns && p[0].end_ns >= back_ns &&
+              p[0].end_ns <= SDL_GetTicksNS(),
+              "a trip over two polls gave %u period(s), not one from the leaving to the return", n);
+
+    /* The whole trip inside one pump, and two of them: the time between the two is not away. */
+    (void)app_test_poll(app_test_trip);
+    n = sdl3vk_take_away_periods(p, 40u);
+    APP_CHECK(!sdl3vk_app_backgrounded() && n == 1u && p[0].end_ns >= s_app_test_back_ns &&
+              p[0].end_ns - p[0].start_ns >= APP_TEST_AWAY_NS &&
+              sdl3vk_take_pause_request() == SDL3VK_PAUSE_REQUEST_NONE,
+              "a trip inside one poll gave %u period(s) (want one, and no request left)", n);
+    (void)app_test_poll(app_test_two_trips);
+    n = sdl3vk_take_away_periods(p, 40u);
+    APP_CHECK(!sdl3vk_app_backgrounded() && n == 2u &&
+              p[1].start_ns - p[0].end_ns >= APP_TEST_AWAY_NS && p[1].start_ns > p[0].end_ns,
+              "two trips in one poll gave %u period(s), not two with the gap between them", n);
+
+    /* A return that never came: the next one ends the one trip that began first. */
+    app_test_leave();
+    const uint64_t first_ns = SDL_GetTicksNS();
+    (void)app_test_poll(NULL);
+    SDL_OnApplicationWillEnterForeground();
+    (void)app_test_poll(NULL);
+    APP_CHECK(sdl3vk_app_backgrounded(), "the app counted as back before it was in front");
+    app_test_leave();
+    SDL_Delay(APP_TEST_AWAY_MS);
+    app_test_return();
+    (void)app_test_poll(NULL);
+    n = sdl3vk_take_away_periods(p, 40u);
+    APP_CHECK(!sdl3vk_app_backgrounded() && n == 1u && p[0].start_ns <= first_ns &&
+              p[0].end_ns - p[0].start_ns >= APP_TEST_AWAY_NS,
+              "leaving twice with one return gave %u period(s), not one from the first", n);
+
+    /* Closed while away, in the poll that saw the app leave and in a later one: the hold ends,
+     * nothing is drawn, and the time away is reported once.
+     * MUTANT: return s_app_background alone from sdl3vk_app_backgrounded -- the hold never ends. */
+    for (int later = 0; later < 2; later++) {
+        int open;
+        if (later) {
+            app_test_leave();
+            open = app_test_poll(NULL);
+            SDL_Event quit;
+            SDL_zero(quit);
+            quit.type = SDL_EVENT_QUIT;
+            SDL_Delay(APP_TEST_AWAY_MS);
+            (void)SDL_PushEvent(&quit);
+            APP_CHECK(open && sdl3vk_app_backgrounded(), "the app was not away before it was closed");
+            open = app_test_poll(NULL);
+        } else {
+            open = app_test_poll(app_test_leave_and_close);
+        }
+        n = sdl3vk_take_away_periods(p, 40u);
+        APP_CHECK(!open && !sdl3vk_app_backgrounded() && sdl3vk_window_minimized() && n == 1u &&
+                  p[0].end_ns - p[0].start_ns >= APP_TEST_AWAY_NS,
+                  "closed while away (%s): open=%d held=%d periods=%u (want 0, 0, 1)",
+                  later ? "a later poll" : "the same poll", open, sdl3vk_app_backgrounded(), n);
+        (void)app_test_poll(NULL);
+        APP_CHECK(sdl3vk_take_away_periods(p, 40u) == 0u, "the time away was reported twice");
+        s_quit_requested = 0;
+        app_test_return();
+        (void)app_test_poll(NULL);
+        APP_CHECK(!sdl3vk_app_backgrounded() && sdl3vk_take_away_periods(p, 40u) == 0u,
+                  "a return after the close reported the time away again");
+        (void)sdl3vk_take_pause_request();
+    }
+
+    /* Leaving with the pause menu open: the menu stays, no second pause is asked for, and it gets
+     * no key pressed while away, only the ones before and after. */
+    PauseTestSink sink = {0, 0, 0, 0};
+    sdl3vk_set_input_claim(pause_test_sink, &sink);
+    pause_test_key(SDLK_ESCAPE, false);
+    SDL_Delay(1);
+    app_test_leave();
+    SDL_Delay(1);
+    pause_test_back(false);
+    SDL_Delay(1);
+    (void)app_test_poll(NULL);
+    APP_CHECK(sdl3vk_app_backgrounded() && sdl3vk_input_claimed() && sink.escapes == 1 &&
+              sdl3vk_take_pause_request() == SDL3VK_PAUSE_REQUEST_NONE,
+              "leaving with the menu open: it got %d Back presses (want 1), or a pause was asked for",
+              sink.escapes);
+    pause_test_back(false);
+    SDL_Delay(1);
+    app_test_return();
+    SDL_Delay(1);
+    pause_test_back(false);
+    (void)app_test_poll(NULL);
+    APP_CHECK(!sdl3vk_app_backgrounded() && sdl3vk_input_claimed() && sink.escapes == 2 &&
+              sdl3vk_take_away_periods(p, 40u) == 1u,
+              "the menu has %d Back presses after the return (want 2)", sink.escapes);
+    sdl3vk_set_input_claim(NULL, NULL);
+
+    /* And with a game's keyboard dialog open: Back pressed while away does not cancel it. */
+    Sdl3VkKeyEvent key;
+    sdl3vk_set_text_claim(1);
+    app_test_leave();
+    SDL_Delay(1);
+    pause_test_back(false);
+    (void)app_test_poll(NULL);
+    APP_CHECK(sdl3vk_app_backgrounded() && sdl3vk_take_key_events(&key, 1) == 0,
+              "a key pressed while away reached the game's dialog");
+    app_test_return();
+    (void)app_test_poll(NULL);
+    APP_CHECK(!sdl3vk_app_backgrounded() && sdl3vk_take_away_periods(p, 40u) == 1u,
+              "the trip with a dialog open was not reported once");
+    sdl3vk_set_text_claim(0);
+    (void)sdl3vk_take_pause_request();
+
+    /* An SDL that also queues the events: the watch and the queue give one trip, also when a
+     * later event is read before the queued copies.
+     * MUTANT: drop the s_app_edge_taken_ns check -- the copies are a second trip. */
+    const uint64_t t = SDL_GetTicksNS();
+    pause_test_key(SDLK_A, false);
+    app_test_queue_edge(SDL_EVENT_WILL_ENTER_BACKGROUND, t + 1u);
+    app_test_queue_edge(SDL_EVENT_DID_ENTER_FOREGROUND, t + 2u);
+    app_test_queue_edge(SDL_EVENT_DID_ENTER_BACKGROUND, t + 3u);
+    SDL_Delay(1);
+    (void)app_test_poll(NULL);
+    APP_CHECK(sdl3vk_app_backgrounded(), "the second of two queued trips was lost");
+    app_test_queue_edge(SDL_EVENT_DID_ENTER_FOREGROUND, 0u);
+    (void)app_test_poll(NULL);
+    (void)sdl3vk_take_away_periods(p, 40u);
+    pause_test_key(SDLK_A, false);
+    app_test_queue_edge(SDL_EVENT_WILL_ENTER_BACKGROUND, s_poll_end_ns + 1u);
+    app_test_queue_edge(SDL_EVENT_DID_ENTER_FOREGROUND, s_poll_end_ns + 2u);
+    (void)app_test_poll(NULL);
+    n = sdl3vk_take_away_periods(p, 40u);
+    APP_CHECK(!sdl3vk_app_backgrounded() && n == 1u, "a trip told twice gave %u period(s)", n);
+
+    /* The events may come on another thread; only the next poll acts on them. */
+    SDL_Thread *const other = SDL_CreateThread(app_test_leave_elsewhere, "app edge sender", NULL);
+    APP_CHECK(other != NULL, "could not start the sending thread: %s", SDL_GetError());
+    if (other) SDL_WaitThread(other, NULL);
+    APP_CHECK(!s_app_background, "the watch changed the presenter from another thread");
+    (void)app_test_poll(NULL);
+    APP_CHECK(!other || sdl3vk_app_backgrounded(), "an event from another thread was lost");
+    app_test_return();
+    (void)app_test_poll(NULL);
+    (void)sdl3vk_take_away_periods(p, 40u);
+
+    /* More trips than the record holds: the state after the last one is right, and no time away
+     * is lost. */
+    uint64_t away_ns = 0;
+    for (int i = 0; i < 40; i++) {
+        app_test_leave();
+        const uint64_t from = SDL_GetTicksNS();
+        SDL_DelayNS(100000u);
+        away_ns += SDL_GetTicksNS() - from;
+        app_test_return();
+    }
+    (void)app_test_poll(NULL);
+    n = sdl3vk_take_away_periods(p, 40u);
+    uint64_t told_ns = 0;
+    for (unsigned i = 0; i < n; i++) told_ns += p[i].end_ns - p[i].start_ns;
+    APP_CHECK(!sdl3vk_app_backgrounded() && n == APP_EDGE_CAP / 2u && told_ns >= away_ns,
+              "40 trips without a poll: %u periods, %llu of %llu ns away", n,
+              (unsigned long long)told_ns, (unsigned long long)away_ns);
+    for (int i = 0; i < 40; i++) app_test_trip_quick();
+    app_test_leave();
+    (void)app_test_poll(NULL);
+    APP_CHECK(sdl3vk_app_backgrounded(), "leaving after more trips than the record holds was lost");
+
+    app_edges_reset();
+    pump_remove_hold_observers();
+    s_win = saved_win;
+    SDL_DestroyWindow(w);
+    (void)sdl3vk_take_away_periods(p, 40u);
+    nk_input_gate_init(&s_gate);
+    s_pause_request = SDL3VK_PAUSE_REQUEST_NONE;
+    s_app_background = 0;
+    s_app_away_since_ns = 0;
+    s_surface_lost = 0;
+    s_surface_proven = 0;
+    s_button_pulse = s_pad_pulse = 0;
+    SDL_FlushEvents(SDL_EVENT_FIRST, SDL_EVENT_LAST);
+    SDL_QuitSubSystem(SDL_INIT_VIDEO);
+    if (ok) printf("app_edges_selftest: OK\n");
+    return ok;
+}
+#undef APP_CHECK
+
 /* ---- touch controls selftest (#3444 stage 5, #360); no Vulkan needed --------------------
  * Drives the real event path (poll_input) with pushed finger events. A desktop build routes no
  * finger to the touch controls, so a tap on the Cross zone presses nothing. With the routing
@@ -4027,8 +4317,8 @@ static int sdl3vk_surface_selftest(void) {
         cases++;
     }
 
-    /* (b) No window surface: the app is in the background (SDL's own events, as SDL sends them on
-     * Android), or the surface was lost before those events arrived and the platform has none to
+    /* (b) No window surface: the app is in the background (SDL's own events, sent as SDL sends
+     * them on Android, to the watch alone), or the surface was lost before those events arrived and the platform has none to
      * make a new one from. Presents are not shown and nothing is terminal; on the return the
      * surface is replaced and the next present is shown. */
     for (int c = 0; ok && c < 2; c++) {
@@ -4043,10 +4333,9 @@ static int sdl3vk_surface_selftest(void) {
         for (int rep = 0; ok && rep < 2; rep++) {
             const uint64_t surf0 = s_surface_gen, sc0 = sdl3vk_swapchain_generation();
             const uint64_t busy0 = sdl3vk_present_busy_count();
-            int pushed = 1, reached = 1, got;
+            int reached = 1, got;
             if (c == 0) {
-                pushed = surface_test_push(SDL_EVENT_WILL_ENTER_BACKGROUND) &&
-                         surface_test_push(SDL_EVENT_DID_ENTER_BACKGROUND);
+                app_test_leave();
                 got = sdl3vk_present_rgba(px);
             } else {
                 s_no_window_surface_fault = 1;
@@ -4063,8 +4352,7 @@ static int sdl3vk_surface_selftest(void) {
             const uint64_t held_surfaces = s_surface_gen - surf0;
             const int held_marked = s_surface_withheld;   /* the line marking the start was printed */
             if (c == 0) {
-                pushed &= surface_test_push(SDL_EVENT_WILL_ENTER_FOREGROUND) &&
-                          surface_test_push(SDL_EVENT_DID_ENTER_FOREGROUND);
+                app_test_return();
             } else {
                 s_no_window_surface_fault = 0;
             }
@@ -4074,17 +4362,17 @@ static int sdl3vk_surface_selftest(void) {
             const int after = surface_test_warm(px);
             const int want_got = c == 0 ? SDL3VK_PRESENT_DISPLAY_BUSY : -1;
             const uint64_t want_busy = c == 0 ? 4u : 3u;
-            if (!warm || !pushed || !reached || got != want_got || !busy || busy_n != want_busy ||
+            if (!warm || !reached || got != want_got || !busy || busy_n != want_busy ||
                 held_terminal || held_surfaces != 0 || back != 1 || surfaces != 1 || chains == 0 ||
                 !after || sdl3vk_renderer_terminal() || s_terminal_lines != 0 || !held_marked ||
                 s_surface_withheld) {
-                fprintf(stderr, "surface: '%s' (round %d): warm=%d pushed=%d reached=%d first "
+                fprintf(stderr, "surface: '%s' (round %d): warm=%d reached=%d first "
                                 "present=%d (want %d) later presents not shown=%d, %llu counted "
                                 "(want %llu) terminal=%d surfaces made with none %llu (want 0) "
                                 "present on return=%d (want 1) surfaces replaced %llu (want 1) "
                                 "swapchains made %llu (want >0) later shown=%d terminal lines %u "
                                 "held back marked %d then %d (want 1 then 0)\n",
-                        name, rep + 1, warm, pushed, reached, got, want_got, busy,
+                        name, rep + 1, warm, reached, got, want_got, busy,
                         (unsigned long long)busy_n, (unsigned long long)want_busy, held_terminal,
                         (unsigned long long)held_surfaces, back, (unsigned long long)surfaces,
                         (unsigned long long)chains, after, s_terminal_lines, held_marked,
@@ -4551,17 +4839,14 @@ static int sdl3vk_surface_selftest(void) {
         const int verr0 = sdl3vk_validation_error_count();
         const int warm = surface_test_warm(px);
         const uint64_t surf0 = s_surface_gen;
-        int r[6] = {0, 0, 0, 0, 0, 0}, seq_ok = 0, unproven = 0, pushed = 1;
+        int r[6] = {0, 0, 0, 0, 0, 0}, seq_ok = 0, unproven = 0;
         if (c == 0) {
             s_pstep_fault = PSTEP_ACQUIRE;
             s_pstep_fault_result = VK_ERROR_SURFACE_LOST_KHR;
             r[0] = sdl3vk_present_rgba(px);
             s_pstep_fault = PSTEP_NONE;
             unproven = !s_surface_proven;   /* the replacement has shown nothing yet */
-            pushed = surface_test_push(SDL_EVENT_WILL_ENTER_BACKGROUND) &&
-                     surface_test_push(SDL_EVENT_DID_ENTER_BACKGROUND) &&
-                     surface_test_push(SDL_EVENT_WILL_ENTER_FOREGROUND) &&
-                     surface_test_push(SDL_EVENT_DID_ENTER_FOREGROUND);
+            app_test_trip_quick();
             r[1] = sdl3vk_present_rgba(px);
             r[2] = surface_test_warm(px);
             seq_ok = r[0] == -1 && unproven && r[1] == 1 && r[2] == 1;
@@ -4595,12 +4880,12 @@ static int sdl3vk_surface_selftest(void) {
         const int verrors = sdl3vk_validation_error_count() - verr0;
         sdl3vk_shutdown();
         const int live = lifecycle_live_objects();
-        if (!warm || !pushed || !seq_ok || terminal || lines != 0 || surfaces != 2 ||
+        if (!warm || !seq_ok || terminal || lines != 0 || surfaces != 2 ||
             verrors != 0 || live != 0) {
-            fprintf(stderr, "surface: '%s': warm=%d pushed=%d presents %d %d %d %d %d %d (want "
+            fprintf(stderr, "surface: '%s': warm=%d presents %d %d %d %d %d %d (want "
                             "%s) replacement unproven=%d (want 1) terminal=%d in %u line(s) "
                             "(want 0) surfaces replaced %llu (want 2), %d validation error(s), "
-                            "%d object(s) alive after shutdown\n", name, warm, pushed, r[0],
+                            "%d object(s) alive after shutdown\n", name, warm, r[0],
                     r[1], r[2], r[3], r[4], r[5],
                     c == 0 ? "-1 1 1, rest 0" : "1 2 1 2 1 1", unproven, terminal, lines,
                     (unsigned long long)surfaces, verrors, live);
@@ -4639,7 +4924,7 @@ static int sdl3vk_surface_selftest(void) {
                      surface_test_push(SDL_EVENT_DID_ENTER_BACKGROUND) &&
                      surface_test_push(SDL_EVENT_WILL_ENTER_FOREGROUND) &&
                      surface_test_push(SDL_EVENT_DID_ENTER_FOREGROUND);
-            polled = sdl3vk_poll();   /* the pause loop's poll reads the four events */
+            polled = sdl3vk_poll();   /* the pause loop's poll reads the four events, queued here */
             s_surface_create_fault = c == 0;
             s_surface_support_fault = c == 1;
             int w2 = 0, h2 = 0;
@@ -5710,6 +5995,11 @@ static int sdl3vk_capture_selftest_body(void) {
     /* ---- the registered watch and SDL's live-resize expose (#4335); no Vulkan needed ---- */
     if (!sdl3vk_held_pump_watch_selftest()) {
         fprintf(stderr, "gpu capture selftest: held pump watch selftest failed\n");
+        return 1;
+    }
+    /* ---- the app left and came back, through the watch (#5929); no Vulkan needed ---- */
+    if (!sdl3vk_app_edges_selftest()) {
+        fprintf(stderr, "gpu capture selftest: app edges selftest failed\n");
         return 1;
     }
     /* ---- touch controls (#3444 stage 5); no Vulkan needed -------------------------- */

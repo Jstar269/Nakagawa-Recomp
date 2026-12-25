@@ -394,7 +394,10 @@ go on decides the transition:
   `SDL_EVENT_DID_ENTER_FOREGROUND`), or on Android while SDL holds no native window, a present
   returns `SDL3VK_PRESENT_DISPLAY_BUSY`; one line marks when frames start being held back, naming
   why (the background, no window surface, or a minimized window), and one when presenting
-  resumes, and shutdown prints how many were held back. A swapchain rebuild (a suboptimal or
+  resumes, and shutdown prints how many were held back. SDL gives those events to event watches
+  only and queues none of them, so the window's watch records them and the poll acts on the record
+  (#5929); an app closed while away gets no foreground event, so the game's hold ends with the
+  quit. A swapchain rebuild (a suboptimal or
   out-of-date result, such as a rotation, or a present that was not enqueued) that finds the
   surface lost, at its capabilities query or at `vkCreateSwapchainKHR`, marks it lost the same
   way instead of turning the renderer terminal; the next present replaces it. A new surface that
@@ -484,6 +487,12 @@ validation layer on, and expects no leaked object and no validation error from e
 - a failure at each checked present step, through a one-shot present-step fault seam, and the
   two faults above the renderer goes on from (a capture buffer that cannot be made, a suboptimal
   present whose rebuild finds a minimized window).
+
+`sdl3vk_app_edges_selftest` (inside `gpu-capture-selftest`, no Vulkan needed) sends the background
+and foreground events through SDL's own entry points, which reach the watch alone: a trip over two
+polls and inside one, two trips in one poll, a missing return, closing while away, leaving with the
+pause menu or a keyboard dialog open, events told twice, sent by another thread, and more than the
+record holds.
 
 `sdl3vk_surface_selftest` (also inside `gpu-capture-selftest`) checks the window-surface cases
 with the validation layer on: a surface lost at the acquire and at the present, twice each in

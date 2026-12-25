@@ -576,13 +576,14 @@ enum {
     SDL3VK_PAUSE_REQUEST_BACKGROUND = 3 /* the app moved to the background */
 };
 int sdl3vk_take_pause_request(void);
-/* Unlike a pause request, this survives polling and an overlay's input claim. */
+/* Unlike a pause request, this survives polling and an overlay's input claim. 0 once the app is
+ * closed (a quit event), also in the background: no foreground event comes then. */
 int sdl3vk_app_backgrounded(void);
-/* The periods the app spent away when the background and foreground events came in one poll
- * (Android delivers both once SDL's blocking pump returns), so sdl3vk_app_backgrounded() never
- * showed them. Each is [start_ns, end_ns) in SDL_GetTicksNS time, the clock the scheduler reads
- * with SDL3: from the later of the background event and the end of the previous poll (the game
- * ran until then) to the foreground event. Fills out[0..cap) and returns how many; each is
+/* The periods the app spent away, whether the background and foreground events came in one poll or
+ * in two (Android's SDL holds the pump in between), or up to a quit in the background. Each is
+ * [start_ns, end_ns) in SDL_GetTicksNS time, the clock the scheduler reads with SDL3: from the
+ * later of the background event and the end of the previous poll (the game ran until then) to the
+ * foreground event or the poll that saw the quit. Fills out[0..cap) and returns how many; each is
  * returned once. */
 unsigned sdl3vk_take_away_periods(SrAwayPeriod *out, unsigned cap);
 

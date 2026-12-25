@@ -244,10 +244,12 @@ static uint64_t s_present_busy_surface = 0;  /* the window had no surface (Andro
  * s_app_background: SDL reported the app in the background (SDL_EVENT_WILL_ENTER_BACKGROUND or
  * SDL_EVENT_DID_ENTER_BACKGROUND) and not yet back (SDL_EVENT_DID_ENTER_FOREGROUND); no present
  * is shown meanwhile. SDL sends those events on Android and iOS only, so on the desktop both
- * stay 0 unless a surface is lost. */
+ * stay 0 unless a surface is lost. s_app_away_since_ns: when it left, while that time is still to
+ * be reported; 0 otherwise. */
 static int      s_surface_lost = 0;
 static int      s_app_background = 0;
-/* Only the scheduler knows which part of each period a held pump covers. Keep the
+static uint64_t s_app_away_since_ns = 0;
+/* Only the scheduler knows which part of each period a held pump or a pause covers. Keep the
  * endpoints of every pair until taken, including both sides of every foreground gap. */
 static SrAwayPeriod *s_away_periods;
 static size_t s_away_period_n, s_away_period_cap, s_away_period_next;
@@ -3198,13 +3200,91 @@ static bool SDLCALL pump_hold_message(void *userdata, MSG *msg) {
 #endif
 
 /* The thread that pumps the window's events, the runtime thread, recorded before the watch is
- * added. SDL calls a watch on whichever thread pushes an event, so the watch acts only on this
- * one: there it runs inside a pump, where no guest thread runs (the runtime host-thread audit,
- * docs/ARCHITECTURE.md). An event another thread pushes is left alone, whatever it is. */
+ * added. SDL calls a watch on whichever thread pushes an event, so the hold watch acts only on
+ * this one: there it runs inside a pump, where no guest thread runs (the runtime host-thread audit,
+ * docs/ARCHITECTURE.md). Of an event another thread pushes, only the app's background and
+ * foreground edges are taken, into a locked record. */
 static SDL_ThreadID s_pump_thread;
+
+/* ---- the app left and came back (#5929) ------------------------------------------------------
+ * SDL gives the four background and foreground events to event watches only, with the time 0, and
+ * never queues them (SDL 3.4.22, SDL_SendAppEvent, src/events/SDL_events.c:2006-2025). So the
+ * window's watch takes them, with the time it gets them, and the poll acts on the record.
+ *
+ * On Android the Java UI thread only hands SDL a note (nativePause, src/core/android/
+ * SDL_android.c:1562). SDL sends the events later, from the thread that pumps
+ * (Android_PumpEvents, src/video/android/SDL_androidevents.c:214): the runtime thread. The pump
+ * that sees the app leave returns once, and the next one blocks until the app is back or closed,
+ * so the two edges come in two polls or in one. Another system may send them from a thread of its
+ * own, so the record has a lock, and the watch does nothing but write to it.
+ *
+ * The record holds the edges the poll has not taken, in turn: left, back, left, ... Of a run of
+ * the same edge only the first counts, so WILL_ and DID_ENTER_BACKGROUND are one. */
+enum { APP_EDGE_NONE, APP_EDGE_LEFT, APP_EDGE_BACK };
+typedef struct AppEdge {
+    uint64_t ns;
+    int kind;
+} AppEdge;
+#define APP_EDGE_CAP 64u   /* even */
+static SDL_SpinLock s_app_edge_lock;
+static AppEdge s_app_edges[APP_EDGE_CAP];
+static unsigned s_app_edge_head, s_app_edge_n;
+static int s_app_edge_last;             /* the last edge recorded, taken or not */
+static uint64_t s_app_edge_taken_ns;    /* the poll's own: the latest edge it took */
+
+static void app_edge_record(int kind, uint64_t ns) {
+    SDL_LockSpinlock(&s_app_edge_lock);
+    if (kind != s_app_edge_last) {
+        if (kind == APP_EDGE_LEFT && s_app_edge_n + 2u > APP_EDGE_CAP) {
+            /* Full of trips no poll has taken: join this one to the last. The state and the end
+             * stay right, and no game ran between two trips that came in one pump. */
+            s_app_edge_n--;
+        } else {
+            s_app_edges[(s_app_edge_head + s_app_edge_n++) % APP_EDGE_CAP] = (AppEdge){ns, kind};
+        }
+        s_app_edge_last = kind;
+    }
+    SDL_UnlockSpinlock(&s_app_edge_lock);
+}
+
+/* The watch's part. SDL_PushEvent hands a watch a stamped event, SDL_SendAppEvent the time 0. */
+static bool app_edge_watch(const SDL_Event *ev) {
+    int kind;
+    switch (ev->type) {
+    case SDL_EVENT_WILL_ENTER_BACKGROUND:
+    case SDL_EVENT_DID_ENTER_BACKGROUND: kind = APP_EDGE_LEFT; break;
+    case SDL_EVENT_DID_ENTER_FOREGROUND: kind = APP_EDGE_BACK; break;
+    default: return false;
+    }
+    app_edge_record(kind, ev->common.timestamp ? ev->common.timestamp : SDL_GetTicksNS());
+    return true;
+}
+
+/* The oldest recorded edge, when it came by `until_ns`. */
+static bool app_edge_take(uint64_t until_ns, AppEdge *out) {
+    bool took = false;
+    SDL_LockSpinlock(&s_app_edge_lock);
+    if (s_app_edge_n && s_app_edges[s_app_edge_head].ns <= until_ns) {
+        *out = s_app_edges[s_app_edge_head];
+        s_app_edge_head = (s_app_edge_head + 1u) % APP_EDGE_CAP;
+        s_app_edge_n--;
+        took = true;
+    }
+    SDL_UnlockSpinlock(&s_app_edge_lock);
+    return took;
+}
+
+static void app_edges_reset(void) {
+    SDL_LockSpinlock(&s_app_edge_lock);
+    s_app_edge_head = s_app_edge_n = 0u;
+    s_app_edge_last = APP_EDGE_NONE;
+    SDL_UnlockSpinlock(&s_app_edge_lock);
+    s_app_edge_taken_ns = 0;
+}
 
 static bool SDLCALL pump_hold_watch(void *userdata, SDL_Event *ev) {
     (void)userdata;
+    if (app_edge_watch(ev)) return true;
     if (SDL_GetCurrentThreadID() != s_pump_thread) return true;
     if (ev->type == SDL_EVENT_WINDOW_EXPOSED && ev->window.data1 == 1 && s_win &&
         ev->window.windowID == SDL_GetWindowID(s_win))
@@ -3285,70 +3365,95 @@ static void pump_held_release_input(void) {
     s_mouse_held = pump_held_mouse_buttons(s_mouse_held, down);
 }
 
+/* The app went to the background (#360, #3444). Android destroys the window's surface there: pause
+ * the guest, audio and clock so nothing keeps running invisibly, and replace the surface once the
+ * app returns. The time away begins at the event, but never before the last poll ended, because
+ * the game ran until then. */
+static void app_left(uint64_t ns) {
+    s_keyboard.width = 0;
+    nk_touch_controls_init(&s_touch);
+    if (!s_app_background) {
+        pause_request_latch(SDL3VK_PAUSE_REQUEST_BACKGROUND);
+        if (!s_claim_sink) nk_input_gate_claim(&s_gate);
+        s_mouse_held = 0;
+        aim_reset();
+        s_app_away_since_ns = ns > s_poll_end_ns ? ns : s_poll_end_ns;
+    }
+    s_app_background = 1;
+    s_surface_lost = 1;
+    s_surface_proven = 1;
+}
+
+/* Reports the time away, once: until the return, or until the app was closed while away. */
+static void app_away_report(uint64_t until_ns) {
+    const uint64_t since_ns = s_app_away_since_ns;
+    s_app_away_since_ns = 0;
+    if (!since_ns || until_ns <= since_ns) return;
+    if (s_away_period_n == s_away_period_cap) {
+        const size_t cap = s_away_period_cap ? 2u * s_away_period_cap : 16u;
+        SrAwayPeriod *more = cap <= SIZE_MAX / sizeof(*more)
+            ? realloc(s_away_periods, cap * sizeof(*more)) : NULL;
+        if (!more) {
+            terminal_line("sdl3vk: cannot store the app's away periods; the renderer is terminal\n");
+            s_renderer_terminal = 1;
+            s_quit_requested = 1;
+            return;
+        }
+        s_away_periods = more;
+        s_away_period_cap = cap;
+    }
+    s_away_periods[s_away_period_n++] = (SrAwayPeriod){since_ns, until_ns};
+}
+
+/* The app is back. Every trip is reported, also one whose background state showed between two
+ * polls: a game with thread switching off cannot be paused there, and its next poll is held until
+ * the return. The scheduler drops what an open pause covers (#4515, #5929). */
+static void app_returned(uint64_t ns) {
+    if (!s_app_background) return;
+    if (!s_claim_sink) nk_input_gate_release(&s_gate, s_raw_buttons, s_raw_lx, s_raw_ly);
+    app_away_report(ns);
+    s_app_background = 0;
+    if (s_pause_request == SDL3VK_PAUSE_REQUEST_BACKGROUND)
+        s_pause_request = SDL3VK_PAUSE_REQUEST_NONE;
+}
+
+/* Acts on the recorded edges up to `until_ns`, in order. */
+static void app_edges_apply(uint64_t until_ns) {
+    AppEdge e;
+    while (app_edge_take(until_ns, &e)) {
+        if (e.ns > s_app_edge_taken_ns) s_app_edge_taken_ns = e.ns;
+        if (e.kind == APP_EDGE_LEFT) app_left(e.ns);
+        else app_returned(e.ns);
+    }
+}
+
+/* An edge from the queue: SDL 3.4 queues none, so this is one an SDL pushed as an ordinary event.
+ * The watch saw it first, unless it could not be added; an edge the record already gave is not
+ * taken twice. */
+static void app_edge_from_queue(int kind, uint64_t ns) {
+    if (ns <= s_app_edge_taken_ns) return;
+    if (kind == APP_EDGE_LEFT) app_left(ns);
+    else app_returned(ns);
+}
+
 static void poll_input_on_this_stack(void *arg) {
     int *quit = (int *)arg;
     SDL_Event ev;
-    /* A background edge seen in this poll, and when the app left: the event's time, but never
-     * before the last poll ended, because the game ran until then. Events queued while the game
-     * did not poll (the app returned before this poll began) keep their own times. */
-    const uint64_t last_poll_end_ns = s_poll_end_ns;
-    int away_in_poll = 0;
-    uint64_t away_since_ns = 0;
     pump_begin();
     sdl3vk_refresh_cutout();
     while (SDL_PollEvent(&ev)) {
+        app_edges_apply(ev.common.timestamp);   /* the edges before this event, so it meets the right state */
         back_key_as_escape(&ev);
         if (ev.type == SDL_EVENT_WINDOW_FOCUS_LOST) osk_key_reset();
         /* Device bookkeeping and quit are the window's own, claimed or not. */
         switch (ev.type) {
         case SDL_EVENT_QUIT: s_quit_requested = 1; break;
-        /* Android destroys the window's surface in the background (#360, #3444): pause the
-         * guest, audio and clock so nothing keeps running invisibly, and replace the surface
-         * once the app returns to the foreground. */
         case SDL_EVENT_WILL_ENTER_BACKGROUND:
         case SDL_EVENT_DID_ENTER_BACKGROUND:
-            s_keyboard.width = 0;
-            nk_touch_controls_init(&s_touch);
-            if (!s_app_background) {
-                pause_request_latch(SDL3VK_PAUSE_REQUEST_BACKGROUND);
-                if (!s_claim_sink) nk_input_gate_claim(&s_gate);
-                s_mouse_held = 0;
-                aim_reset();
-                away_in_poll = 1;
-                away_since_ns = ev.common.timestamp > last_poll_end_ns ? ev.common.timestamp
-                                                                       : last_poll_end_ns;
-            }
-            s_app_background = 1;
-            s_surface_lost = 1;
-            s_surface_proven = 1;
+            app_edge_from_queue(APP_EDGE_LEFT, ev.common.timestamp);
             break;
         case SDL_EVENT_DID_ENTER_FOREGROUND:
-            if (s_app_background && !s_claim_sink)
-                nk_input_gate_release(&s_gate, s_raw_buttons, s_raw_lx, s_raw_ly);
-            /* Both edges in this poll: Android's usual return, after SDL's pump blocked while
-             * the app was paused. Nothing outside saw the background state, so report how long
-             * the app was away; the scheduler holds for that long (#4515). */
-            if (s_app_background && away_in_poll && ev.common.timestamp > away_since_ns) {
-                if (s_away_period_n == s_away_period_cap) {
-                    const size_t cap = s_away_period_cap ? 2u * s_away_period_cap : 16u;
-                    SrAwayPeriod *more = cap <= SIZE_MAX / sizeof(*more)
-                        ? realloc(s_away_periods, cap * sizeof(*more)) : NULL;
-                    if (!more) {
-                        terminal_line("sdl3vk: cannot store the app's away periods; the renderer is terminal\n");
-                        s_renderer_terminal = 1;
-                        s_quit_requested = 1;
-                    } else {
-                        s_away_periods = more;
-                        s_away_period_cap = cap;
-                    }
-                }
-                if (s_away_period_n < s_away_period_cap)
-                    s_away_periods[s_away_period_n++] = (SrAwayPeriod){away_since_ns, ev.common.timestamp};
-            }
-            away_in_poll = 0;
-            s_app_background = 0;
-            if (s_pause_request == SDL3VK_PAUSE_REQUEST_BACKGROUND)
-                s_pause_request = SDL3VK_PAUSE_REQUEST_NONE;
+            app_edge_from_queue(APP_EDGE_BACK, ev.common.timestamp);
             break;
         case SDL_EVENT_WINDOW_DISPLAY_CHANGED:
         case SDL_EVENT_DISPLAY_CURRENT_MODE_CHANGED:
@@ -3516,6 +3621,10 @@ static void poll_input_on_this_stack(void *arg) {
         default: break;
         }
     }
+    app_edges_apply(UINT64_MAX);
+    /* Closed while away: SDL sends no return, so the time away ends here, and with it the hold
+     * (sdl3vk_app_backgrounded). */
+    if (s_quit_requested && s_app_background) app_away_report(SDL_GetTicksNS());
     pump_end();
 
     int key_count = 0;
@@ -3733,7 +3842,9 @@ int sdl3vk_take_pause_request(void) {
     return request;
 }
 
-int sdl3vk_app_backgrounded(void) { return s_app_background; }
+/* Not once the app is closed: no return comes then, and a hold that waited for one would keep the
+ * game from its own exit, whose time limit counts guest time (sr_exit_request_stop_due). */
+int sdl3vk_app_backgrounded(void) { return s_app_background && !s_quit_requested; }
 
 unsigned sdl3vk_take_away_periods(SrAwayPeriod *out, unsigned cap) {
     const size_t left = s_away_period_n - s_away_period_next;
@@ -6725,6 +6836,8 @@ static void shutdown_on_this_stack(void *unused) {
     s_surface_lost = 0;
     s_swapchain_resize_pending = 0;
     s_app_background = 0;
+    s_app_away_since_ns = 0;
+    app_edges_reset();
     free(s_away_periods);
     s_away_periods = NULL;
     s_away_period_n = s_away_period_cap = s_away_period_next = 0;
