@@ -1092,8 +1092,42 @@ bool nk_ui_dialog_begin_scroll(NkUi *ui, NkUiId id, float width, float max_heigh
     if (max_height > 0.0f) {
         layout.height.max = max_height;
         layout.scroll = true;
+        layout.scroll_bar = true;
     }
     return nk_ui_begin_modal(ui, id, &layout, &style);
+}
+
+/* The part of the gap between a card's text and its foot that scrolls with the text: room for
+   the ring of a control that ends it. The rest is the foot's, so text the edge cuts keeps off
+   the buttons. */
+#define DIALOG_FOOT_GAP_IN NK_UI_FOCUS_RING_OUTSET
+
+bool nk_ui_dialog_begin_footed(NkUi *ui, NkUiId id, NkUiId body, float width, float max_height) {
+    const NkUiTheme *theme = nk_ui_theme(ui);
+    NkUiLayout card = nk_ui_column(nk_ui_fixed(width), nk_ui_fit(), 0.0f);
+    NkUiLayout layout = nk_ui_column(nk_ui_grow(), nk_ui_fit(), NK_UI_DIALOG_GAP);
+    NkUiStyle style = nk_ui_fill(theme->surface_raised, theme->line_strong, NK_UI_RADIUS_DIALOG);
+    card.height.max = max_height;
+    if (!nk_ui_begin_modal(ui, id, &card, &style)) {
+        return false;
+    }
+    nk_ui_pad(&layout, NK_UI_DIALOG_PAD_TOP, NK_UI_DIALOG_PAD_RIGHT, DIALOG_FOOT_GAP_IN,
+              NK_UI_DIALOG_PAD_LEFT);
+    layout.scroll = true;
+    layout.scroll_bar = true;
+    if (!nk_ui_begin_container(ui, body, &layout, NULL)) {
+        nk_ui_end_container(ui);
+        return false;
+    }
+    return true;
+}
+
+bool nk_ui_dialog_foot(NkUi *ui, NkUiId id) {
+    NkUiLayout layout = nk_ui_column(nk_ui_grow(), nk_ui_fit(), NK_UI_DIALOG_GAP);
+    nk_ui_end_container(ui); /* the body */
+    nk_ui_pad(&layout, NK_UI_DIALOG_GAP - DIALOG_FOOT_GAP_IN, NK_UI_DIALOG_PAD_RIGHT,
+              NK_UI_DIALOG_PAD_BOTTOM, NK_UI_DIALOG_PAD_LEFT);
+    return nk_ui_begin_container(ui, id, &layout, NULL);
 }
 
 float nk_ui_progress_sweep_offset(float travel, double phase_s) {
