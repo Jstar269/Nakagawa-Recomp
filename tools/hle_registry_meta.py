@@ -679,6 +679,70 @@ HANDLER_METADATA: dict[str, HandlerMetadata] = {
         ],
         "limitation": "PPSSPP-derived, not PSP-measured, and logged once: 0; no certificate or cookie is loaded, because no connection is ever made",
     },
+    "h_HttpEnableCache": {
+        "status": "partial",
+        "evidence": [
+            "tests/native/hle_thread_selftest.c:test_http_without_network",
+            "PPSSPP Core/HLE/sceHttp.cpp (6711a8bba8c5b0f33b1d25eb3bb8e8ee0bab2655)",
+        ],
+        "limitation": "PPSSPP-derived, not PSP-measured, and logged once: 0 for a live template or connection; any other id stops by name",
+    },
+    "h_HttpDisableCache": {
+        "status": "partial",
+        "evidence": [
+            "tests/native/hle_thread_selftest.c:test_http_without_network",
+            "PPSSPP Core/HLE/sceHttp.cpp (6711a8bba8c5b0f33b1d25eb3bb8e8ee0bab2655)",
+        ],
+        "limitation": "PPSSPP-derived, not PSP-measured, and logged once: 0 for a live template or connection; any other id stops by name",
+    },
+    "h_HttpEnableAuth": {
+        "status": "partial",
+        "evidence": [
+            "tests/native/hle_thread_selftest.c:test_http_without_network",
+            "PPSSPP Core/HLE/sceHttp.cpp (6711a8bba8c5b0f33b1d25eb3bb8e8ee0bab2655)",
+        ],
+        "limitation": "PPSSPP-derived, not PSP-measured, and logged once: 0 for a live template or connection; any other id stops by name",
+    },
+    "h_HttpDisableAuth": {
+        "status": "partial",
+        "evidence": [
+            "tests/native/hle_thread_selftest.c:test_http_without_network",
+            "PPSSPP Core/HLE/sceHttp.cpp (6711a8bba8c5b0f33b1d25eb3bb8e8ee0bab2655)",
+        ],
+        "limitation": "PPSSPP-derived, not PSP-measured, and logged once: 0 for a live template or connection; any other id stops by name",
+    },
+    "h_HttpInitCache": {
+        "status": "partial",
+        "evidence": [
+            "tests/native/hle_thread_selftest.c:test_http_without_network",
+            "PPSSPP Core/HLE/sceHttp.cpp (6711a8bba8c5b0f33b1d25eb3bb8e8ee0bab2655)",
+        ],
+        "limitation": "PPSSPP-derived, not PSP-measured, and logged once: 0; nothing is prepared or saved, because no connection is ever made",
+    },
+    "h_HttpEndCache": {
+        "status": "partial",
+        "evidence": [
+            "tests/native/hle_thread_selftest.c:test_http_without_network",
+            "PPSSPP Core/HLE/sceHttp.cpp (6711a8bba8c5b0f33b1d25eb3bb8e8ee0bab2655)",
+        ],
+        "limitation": "PPSSPP-derived, not PSP-measured, and logged once: 0; nothing is prepared or saved, because no connection is ever made",
+    },
+    "h_HttpSaveSystemCookie": {
+        "status": "partial",
+        "evidence": [
+            "tests/native/hle_thread_selftest.c:test_http_without_network",
+            "PPSSPP Core/HLE/sceHttp.cpp (6711a8bba8c5b0f33b1d25eb3bb8e8ee0bab2655)",
+        ],
+        "limitation": "PPSSPP-derived, not PSP-measured, and logged once: 0; nothing is prepared or saved, because no connection is ever made",
+    },
+    "h_HttpsInitWithPath": {
+        "status": "partial",
+        "evidence": [
+            "tests/native/hle_thread_selftest.c:test_http_without_network",
+            "PPSSPP Core/HLE/sceHttp.cpp (6711a8bba8c5b0f33b1d25eb3bb8e8ee0bab2655)",
+        ],
+        "limitation": "PPSSPP-derived, not PSP-measured, and logged once: 0; nothing is prepared or saved, because no connection is ever made",
+    },
     "h_HttpLoadSystemCookie": {
         "status": "partial",
         "evidence": [

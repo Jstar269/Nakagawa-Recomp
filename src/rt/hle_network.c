@@ -4750,8 +4750,10 @@ static uint32_t h_NetAdhocMatchingGetPoolStat(CpuState *s) {
  * PPSSPP-derived, not PSP-measured (hrydgard/ppsspp 6711a8bba8c5b0f33b1d25eb3bb8e8ee0bab2655,
  * Core/HLE/sceHttp.cpp and sceSsl.cpp, the function of the same name): the calls that report through
  * http_derived_note. The public headers psphttp.h and pspssl.h give their arguments and document 0 as
- * success; sceHttpsDisableOption is in neither, so its one argument is PPSSPP's as well. sceSslInit, sceHttpsInit, the certificate, option and cookie calls only prepare what a
- * connection would use, and none is ever made, so nothing a game sees later depends on them.
+ * success; sceHttpsDisableOption and sceHttpsInitWithPath are in neither, so their arguments are PPSSPP's as
+ * well. sceSslInit, sceHttpsInit, the certificate, option, cookie, cache and sign-in calls only prepare what
+ * a connection would use, and none is ever made, so nothing a game sees later depends on them.
+ * sceHttpsEnableOption has no public reference and stays a named stop.
  *
  * sceHttpGetNetworkPspError stays a registered refusal. The rest of both libraries has no handler and stops
  * the run by name. */
@@ -4780,7 +4782,7 @@ static HttpObject s_http[HTTP_KINDS][HTTP_OBJECTS];
 static int s_http_inited, s_ssl_inited;
 
 static void http_derived_note(const char *name) {
-    static const char *noted[32];
+    static const char *noted[48];
     size_t i = 0;
     while (i < sizeof noted / sizeof noted[0] && noted[i]) if (noted[i++] == name) return;
     if (i < sizeof noted / sizeof noted[0]) noted[i] = name;
@@ -5004,6 +5006,10 @@ static uint32_t h_HttpEnableCookie(CpuState *s) { return http_switch(s, "sceHttp
 static uint32_t h_HttpDisableCookie(CpuState *s) { return http_switch(s, "sceHttpDisableCookie"); }
 static uint32_t h_HttpEnableKeepAlive(CpuState *s) { return http_switch(s, "sceHttpEnableKeepAlive"); }
 static uint32_t h_HttpDisableKeepAlive(CpuState *s) { return http_switch(s, "sceHttpDisableKeepAlive"); }
+static uint32_t h_HttpEnableCache(CpuState *s) { return http_switch(s, "sceHttpEnableCache"); }
+static uint32_t h_HttpDisableCache(CpuState *s) { return http_switch(s, "sceHttpDisableCache"); }
+static uint32_t h_HttpEnableAuth(CpuState *s) { return http_switch(s, "sceHttpEnableAuth"); }
+static uint32_t h_HttpDisableAuth(CpuState *s) { return http_switch(s, "sceHttpDisableAuth"); }
 static uint32_t h_HttpEnableRedirect(CpuState *s) { return http_switch(s, "sceHttpEnableRedirect"); }
 static uint32_t h_HttpDisableRedirect(CpuState *s) { return http_switch(s, "sceHttpDisableRedirect"); }
 
@@ -5016,7 +5022,12 @@ static uint32_t h_HttpsInit(CpuState *s) { (void)s; return http_prepare("sceHttp
 static uint32_t h_HttpsEnd(CpuState *s) { (void)s; return http_prepare("sceHttpsEnd"); }
 static uint32_t h_HttpsLoadDefaultCert(CpuState *s) { (void)s; return http_prepare("sceHttpsLoadDefaultCert"); }
 static uint32_t h_HttpsDisableOption(CpuState *s) { (void)s; return http_prepare("sceHttpsDisableOption"); }
+static uint32_t h_HttpsInitWithPath(CpuState *s) { (void)s; return http_prepare("sceHttpsInitWithPath"); }
 static uint32_t h_HttpLoadSystemCookie(CpuState *s) { (void)s; return http_prepare("sceHttpLoadSystemCookie"); }
+/* No connection was made, so there is no new cookie to save. */
+static uint32_t h_HttpSaveSystemCookie(CpuState *s) { (void)s; return http_prepare("sceHttpSaveSystemCookie"); }
+static uint32_t h_HttpInitCache(CpuState *s) { (void)s; return http_prepare("sceHttpInitCache"); }
+static uint32_t h_HttpEndCache(CpuState *s) { (void)s; return http_prepare("sceHttpEndCache"); }
 
 /* sceSslInit(int poolSize) and sceSslEnd(void). PPSSPP-derived, not PSP-measured (http_derived_note): 0;
  * Init again 0x80435020, with a size below 1 0x804351fe, End without Init 0x80435001. */
@@ -5262,7 +5273,15 @@ void hle_register_unregistered_import_network_2(void) {
     sr_hle_register(0xc7ef2559u, "sceHttpDisableKeepAlive", h_HttpDisableKeepAlive);
     sr_hle_register(0x0809c831u, "sceHttpEnableRedirect", h_HttpEnableRedirect);
     sr_hle_register(0x1a0ebb69u, "sceHttpDisableRedirect", h_HttpDisableRedirect);
+    sr_hle_register(0x59e6d16fu, "sceHttpEnableCache", h_HttpEnableCache);
+    sr_hle_register(0xccbd167au, "sceHttpDisableCache", h_HttpDisableCache);
+    sr_hle_register(0x9fc5f10du, "sceHttpEnableAuth", h_HttpEnableAuth);
+    sr_hle_register(0xae948feeu, "sceHttpDisableAuth", h_HttpDisableAuth);
+    sr_hle_register(0xa6800c34u, "sceHttpInitCache", h_HttpInitCache);
+    sr_hle_register(0x78b54c09u, "sceHttpEndCache", h_HttpEndCache);
     sr_hle_register(0xf1657b22u, "sceHttpLoadSystemCookie", h_HttpLoadSystemCookie);
+    sr_hle_register(0x76d1363bu, "sceHttpSaveSystemCookie", h_HttpSaveSystemCookie);
+    sr_hle_register(0x68ab0f86u, "sceHttpsInitWithPath", h_HttpsInitWithPath);
     sr_hle_register(0xe4d21302u, "sceHttpsInit", h_HttpsInit);
     sr_hle_register(0xf9d8eb63u, "sceHttpsEnd", h_HttpsEnd);
     sr_hle_register(0x87797bddu, "sceHttpsLoadDefaultCert", h_HttpsLoadDefaultCert);

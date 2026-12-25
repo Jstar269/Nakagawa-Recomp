@@ -12978,6 +12978,66 @@ static void http_test_calls(const char *title, uint32_t id, const uint32_t want[
     if (req < 0x80000000u) (void)net_call(NID_HTTP_DEL_REQ, req, 0, 0, 0, 0);
 }
 
+/* #5679: going online in LittleBigPlanet, in the order the issue gives, with no connection. The game loads
+ * and starts the network libraries, prepares sceSsl, sceHttp and sceHttps, opens the connection dialog,
+ * is told it was cancelled, ends everything and unloads the modules. Then the player tries again. */
+static void test_go_online_twice_without_network(void) {
+    enum { LOAD = 0x1579a159u, UNLOAD = 0x64d50c56u, DIALOG = 0x4db1e739u, UPDATE = 0x91e70e35u, STATUS = 0x6332aa39u,
+           SHUTDOWN = 0xf88155f6u, PARAM = 0x09034800u, STEPS = 24 };
+    static const struct { uint32_t nid, a0; const char *what; } start[] = {
+        { 0xf3370e61u, 0u, "sceNetResolverInit" }, { 0xe2f91f9bu, 0x1800u, "sceNetApctlInit" },
+        { LOAD, 4u, "the URI module" }, { LOAD, 5u, "the HTTP header module" }, { LOAD, 6u, "the HTTP module" },
+        { LOAD, 7u, "the SSL module" }, { 0x957ecbe2u, 0x28000u, "sceSslInit" }, { 0xab1abe07u, 0x40000u, "sceHttpInit" },
+        { 0xe4d21302u, 0u, "sceHttpsInit" }, { 0x87797bddu, 0u, "sceHttpsLoadDefaultCert" },
+        { 0xb3faf831u, 1u, "sceHttpsDisableOption" }, { 0xf1657b22u, 0u, "sceHttpLoadSystemCookie" },
+    }, end[] = {
+        { 0xf9d8eb63u, 0u, "sceHttpsEnd" }, { 0xd1c8945eu, 0u, "sceHttpEnd" }, { 0x191cdeffu, 0u, "sceSslEnd" },
+        { 0xb3edd0ecu, 0u, "sceNetApctlTerm" }, { 0x6138194au, 0u, "sceNetResolverTerm" }, { 0xa9ed66b9u, 0u, "sceNetInetTerm" },
+        { 0x281928a9u, 0u, "sceNetTerm" }, { UNLOAD, 7u, "the SSL module" }, { UNLOAD, 6u, "the HTTP module" },
+        { UNLOAD, 5u, "the HTTP header module" }, { UNLOAD, 4u, "the URI module" }, { UNLOAD, 3u, "the Inet module" },
+        { UNLOAD, 1u, "the common module" },
+    };
+    extern void sr_hle_test_partition_reset(void);
+    const uint32_t loaded_end = s_fixture_loaded_end;
+    char what[128];
+    reset_fixture();
+    s_fixture_loaded_end = 0x08a00000u;
+    sr_hle_test_partition_reset();
+    sr_hle_init();
+    sr_hle_loadexec_reset_guest_state();
+    s_test_dialog_host = 0;
+    const uint32_t stops = sr_hle_test_unmodelled_stops();
+    for (int attempt = 1; attempt <= 2; attempt++) {
+        expect(resolver_test_start_inet_stack(), "online: the common and Inet modules load and start");
+        for (size_t i = 0; i < sizeof start / sizeof start[0]; i++) {
+            const uint32_t result = net_call(start[i].nid, start[i].a0, i == 1u ? 0x30u : 0u, 0u, 0u, 0u);
+            snprintf(what, sizeof what, "online, attempt %d: %s succeeds", attempt, start[i].what);
+            expect(result == 0u, what);
+        }
+        for (uint32_t off = 0; off < 0x44u; off += 4u) MEM_W32(PARAM + off, 0u);
+        MEM_W32(PARAM, 0x44u);
+        uint32_t status = net_call(DIALOG, PARAM, 0, 0, 0, 0) == 0u ? 1u : 0xffffffffu;
+        for (int step = 0; step < STEPS && status != 3u && status != 0xffffffffu; step++) {
+            sr_display_advance_vcount(1u);
+            (void)net_call(UPDATE, 1u, 0, 0, 0, 0);
+            status = net_call(STATUS, 0, 0, 0, 0, 0);
+        }
+        snprintf(what, sizeof what, "online, attempt %d: the connection dialog says it was cancelled", attempt);
+        expect(status == 3u && MEM_R32(PARAM + 0x1cu) == 1u && net_call(SHUTDOWN, 0, 0, 0, 0, 0) == 0u, what);
+        sr_display_advance_vcount(1u);
+        expect(net_call(STATUS, 0, 0, 0, 0, 0) == 0u, "online: the dialog closes");
+        for (size_t i = 0; i < sizeof end / sizeof end[0]; i++) {
+            const uint32_t result = net_call(end[i].nid, end[i].a0, 0u, 0u, 0u, 0u);
+            snprintf(what, sizeof what, "online, attempt %d: %s ends", attempt, end[i].what);
+            expect(result == 0u, what);
+        }
+        expect(sr_hle_test_unmodelled_stops() == stops, "online: nothing on the way stops the run");
+    }
+    sr_hle_loadexec_reset_guest_state();
+    s_fixture_loaded_end = loaded_end;
+    sr_hle_test_partition_reset();
+}
+
 static void test_http_without_network(void) {
     enum {
         BAD = HTTP_BAD_ID, NONE = 0x80431025u, UNSENT = 0x80431065u,
@@ -13026,6 +13086,10 @@ static void test_http_without_network(void) {
                            strstr(log, "PPSSPP-derived, not PSP-measured: sceHttpsInit") != NULL),
                "Http: the calls no PSP recording covers say so once");
     }
+    static const uint32_t prepared[] = { 0xa6800c34u, 0x78b54c09u, 0x76d1363bu, 0x68ab0f86u };
+    for (size_t i = 0; i < sizeof prepared / sizeof prepared[0]; i++)
+        expect(net_call(prepared[i], 0x1000u, 0, 0, 0, 0) == 0u,
+               "Http: the cache, the cookie save and sceHttpsInitWithPath return 0");
     expect(net_call(NID_SSL_END, 0, 0, 0, 0, 0) == 0x80435001u && net_call(NID_SSL_INIT, 0, 0, 0, 0, 0) == 0x804351feu,
            "Http: sceSslEnd without Init and sceSslInit with size 0 return PPSSPP's errors");
 
@@ -13091,6 +13155,15 @@ static void test_http_without_network(void) {
     const uint32_t numbered = net_call(NID_HTTP_REQ_URL, net_call(NID_HTTP_CONN_URL, t9, HTTP_NUMBER, 0, 0, 0), 0, HTTP_PATH, 0, 0);
     expect(net_call(0x0dafa58fu, t9, 0, 0, 0, 0) == 0u && net_call(0x1a0ebb69u, c[0], 0, 0, 0, 0) == 0u,
            "Http: EnableCookie on a template and DisableRedirect on a connection return 0");
+    static const uint32_t switches[] = { 0x59e6d16fu, 0xccbd167au, 0x9fc5f10du, 0xae948feeu };
+    for (size_t i = 0; i < sizeof switches / sizeof switches[0]; i++) {
+        stops = sr_hle_test_unmodelled_stops();
+        expect(net_call(switches[i], t9, 0, 0, 0, 0) == 0u && net_call(switches[i], c[0], 0, 0, 0, 0) == 0u &&
+                   sr_hle_test_unmodelled_stops() == stops,
+               "Http: the cache and sign-in switches take a template or a connection");
+        (void)net_call(switches[i], 0u, 0, 0, 0, 0);
+        expect(sr_hle_test_unmodelled_stops() == stops + 1u, "Http: and stop by name for another id");
+    }
     stops = sr_hle_test_unmodelled_stops();
     (void)net_call(NID_HTTP_SEND, numbered, 0, 0, 0, 0);
     (void)net_call(0x0dafa58fu, numbered, 0, 0, 0, 0);
@@ -88742,6 +88815,7 @@ static int hle_selftest_main(int argc, char **argv) {
     test_named_refusals();
     test_net_offline_utilities();
     test_http_without_network();
+    test_go_online_twice_without_network();
     test_net_core_without_network();
     test_net_inet_lifecycle_without_network(0);
     test_net_resolver_lifecycle_without_network(0);

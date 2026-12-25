@@ -1803,6 +1803,12 @@
     "name": "sceNetApctlDelHandler",
     "status": "partial"
   },
+  "0x59e6d16f": {
+    "classification": "dedicated",
+    "handler": "h_HttpEnableCache",
+    "name": "sceHttpEnableCache",
+    "status": "partial"
+  },
   "0x5a014ce0": {
     "classification": "controlled_unsupported",
     "handler": "h_ControlledUnsupported",
@@ -2080,6 +2086,12 @@
     "name": "__sceSasGetEndFlag",
     "status": "unreviewed"
   },
+  "0x68ab0f86": {
+    "classification": "dedicated",
+    "handler": "h_HttpsInitWithPath",
+    "name": "sceHttpsInitWithPath",
+    "status": "partial"
+  },
   "0x68da9e36": {
     "classification": "dedicated",
     "handler": "h_DelayThreadCB",
@@ -2298,6 +2310,12 @@
     "name": "sceMpegRingbufferQueryPackNum",
     "status": "unreviewed"
   },
+  "0x76d1363b": {
+    "classification": "dedicated",
+    "handler": "h_HttpSaveSystemCookie",
+    "name": "sceHttpSaveSystemCookie",
+    "status": "partial"
+  },
   "0x76f01aca": {
     "classification": "dedicated",
     "handler": "h_SasSetKeyOn",
@@ -2356,6 +2374,12 @@
     "classification": "dedicated",
     "handler": "h_HttpEnableKeepAlive",
     "name": "sceHttpEnableKeepAlive",
+    "status": "partial"
+  },
+  "0x78b54c09": {
+    "classification": "dedicated",
+    "handler": "h_HttpEndCache",
+    "name": "sceHttpEndCache",
     "status": "partial"
   },
   "0x7945ecda": {
@@ -3078,6 +3102,12 @@
     "name": "sceKernelDeleteThread",
     "status": "partial"
   },
+  "0x9fc5f10d": {
+    "classification": "dedicated",
+    "handler": "h_HttpEnableAuth",
+    "name": "sceHttpEnableAuth",
+    "status": "partial"
+  },
   "0xa0229362": {
     "classification": "controlled_unsupported",
     "handler": "h_ControlledUnsupported",
@@ -3232,6 +3262,12 @@
     "name": "sceKernelReferEventFlagStatus",
     "status": "partial"
   },
+  "0xa6800c34": {
+    "classification": "dedicated",
+    "handler": "h_HttpInitCache",
+    "name": "sceHttpInitCache",
+    "status": "partial"
+  },
   "0xa6bab2e9": {
     "classification": "dedicated",
     "handler": "h_KernelStdout",
@@ -3351,6 +3387,12 @@
     "handler": "h_Mp3GetMPEGVersion",
     "name": "sceMp3GetMPEGVersion",
     "status": "unreviewed"
+  },
+  "0xae948fee": {
+    "classification": "dedicated",
+    "handler": "h_HttpDisableAuth",
+    "name": "sceHttpDisableAuth",
+    "status": "partial"
   },
   "0xaee7404d": {
     "classification": "dedicated",
@@ -3898,6 +3940,12 @@
     "name": "sceNetGetMallocStat",
     "refusal_error": "0x80010086",
     "status": "controlled_unsupported"
+  },
+  "0xccbd167a": {
+    "classification": "dedicated",
+    "handler": "h_HttpDisableCache",
+    "name": "sceHttpDisableCache",
+    "status": "partial"
   },
   "0xcd203292": {
     "classification": "dedicated",
