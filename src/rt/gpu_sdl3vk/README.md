@@ -579,6 +579,14 @@ the effect shows 1x detail at any render scale. Those reads include:
 - a read through the 0x04200000 or 0x04600000 view of VRAM (below);
 - a read of a target whose CPU writes could not be copied into its image.
 
+Such a read of the target being drawn is decoded once, before the draw, where `ge.c` reads guest VRAM
+while it draws. So a primitive goes to `ge.c`, for the `texture` reason, when the texels it samples
+share a byte with the pixels it draws, or with those of earlier primitives drawn since that decode
+(`tex_own_forced`, #5780). Each side counts its rows by its own stride and format, a swizzled texture
+in whole 16-byte by 8-row blocks. Texels beside the pixels, or anywhere else in VRAM, stay on the GPU,
+and so does a target read in its own format, which binds a copy of its image. `rtt-own-format` in
+`gpu-coherence-selftest` compares these with `ge.c`; no PSP measurement is involved.
+
 The PSP maps its 2 MiB of VRAM four times. Measured with CPU loads and stores
 (`docs/HARDWARE_ORACLE.md`, `PSP-VRAM-MIRROR-001`): the 0x04000000 and 0x04400000 views read each
 offset where it is, the 0x04200000 view reads offset `o` at `o ^ 0x2040`, and the 0x04600000 view

@@ -802,7 +802,7 @@ NkSavedataEvent nk_savedata_event_parse(const char *line, char *name, size_t nam
 
 static const char *const k_render_effect_names[NK_RENDER_EFFECT_COUNT] = {
     "stencil", "color_test", "logic_op", "write_mask", "ram_fb", "wide_stride", "mips", "line",
-    "point"
+    "point", "texture"
 };
 
 const char *nk_render_effect_name(NkRenderEffect effect) {
