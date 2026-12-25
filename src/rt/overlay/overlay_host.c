@@ -521,6 +521,7 @@ static const NkUiDrawList *host_frame(NkOverlayHost *host, int pixel_w, int pixe
             layouts >= HOST_SETTLE_FRAMES || nk_ui_scroll_settled(host->ui)) {
             return list;
         }
+        nk_ui_last_frame_unseen(host->ui);
     }
 }
 

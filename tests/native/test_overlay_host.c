@@ -155,6 +155,8 @@ static void test_a_built_frame_takes_input_without_a_renderer(void) {
     nk_overlay_host_close(g_host);
 }
 
+static void set_test_env(const char *name, const char *value);
+
 static const NkUiDrawList *build_small(void) {
     float density = 0.0f;
     return nk_overlay_host_build(g_host, 960, 544, 2.0f, 2.0f, &g_model, &g_last, &density);
@@ -172,13 +174,30 @@ static bool drawn_whole(const NkUiDrawList *list, NkUiId id, int *top) {
     return false;
 }
 
+/* Where control `id`'s edge and its focus ring lie in `list`, top and bottom. */
+static bool edges_of(const NkUiDrawList *list, NkUiId id, int out[2]) {
+    bool found = false;
+    for (uint32_t i = 0u; list != NULL && i < list->ncmd; ++i) {
+        const NkUiDrawCmd *cmd = &list->cmd[i];
+        if (cmd->element_id != id || cmd->kind != NK_UI_DRAW_BORDER) continue;
+        if (!found || cmd->bounds[1] < out[0]) out[0] = cmd->bounds[1];
+        if (!found || cmd->bounds[3] > out[1]) out[1] = cmd->bounds[3];
+        found = true;
+    }
+    return found;
+}
+
 /* 960 x 544 at 200 % (#6056): the first picture after Back already has the menu scrolled to the entry it
-   goes back to, where it stays. It was an empty card, scrolled past the menu's end. */
+   goes back to, where it stays, and the focus ring around it: with motion on, the ring glided there from its
+   place in a layout that was never shown. It was an empty card, scrolled past the menu's end. */
 static void test_the_first_picture_of_a_page_has_its_focus(void) {
     const NkOverlayModel model = g_model;
     static NkOverlayControls controls;
     int first = -1;
     int later = -2;
+    int ring[2] = {0, 0};
+    int ring_at_rest[2] = {1, 1};
+    set_test_env("SR_REDUCE_MOTION", "off");
     nk_overlay_describe_controls(&controls, NULL, NK_UI_PAD_NEUTRAL);
     g_model.controls = controls.rows;
     g_model.control_count = controls.count;
@@ -199,13 +218,24 @@ static void test_the_first_picture_of_a_page_has_its_focus(void) {
     CHECK(key(SDLK_ESCAPE), "small: esc");
     (void)build_small();
     CHECK(nk_overlay_host_screen(g_host) == NK_OVERLAY_SCREEN_MENU, "small: back in the menu");
-    CHECK(drawn_whole(build_small(), NK_OVERLAY_ID_CONTROLS, &first),
-          "small: the first picture shows the entry in focus");
-    for (int frame = 0; frame < 4; ++frame) (void)build_small();
+    {
+        const NkUiDrawList *list = build_small();
+        CHECK(drawn_whole(list, NK_OVERLAY_ID_CONTROLS, &first),
+              "small: the first picture shows the entry in focus");
+        CHECK(edges_of(list, NK_OVERLAY_ID_CONTROLS, ring), "small: and its ring");
+    }
+    for (int frame = 0; frame < 20; ++frame) {   /* longer than the ring glides */
+        SDL_DelayNS(15000000u);
+        (void)build_small();
+    }
+    CHECK(edges_of(build_small(), NK_OVERLAY_ID_CONTROLS, ring_at_rest) &&
+              ring[0] == ring_at_rest[0] && ring[1] == ring_at_rest[1],
+          "small: the ring is around its entry at once");
     CHECK(drawn_whole(build_small(), NK_OVERLAY_ID_CONTROLS, &later) && first == later,
           "small: and shows it where it stays");
     nk_overlay_host_close(g_host);
     g_model = model;
+    set_test_env("SR_REDUCE_MOTION", NULL);
 }
 
 static void test_menu_to_settings_and_back(void) {
@@ -760,8 +790,6 @@ static void test_a_replaced_remote_is_not_heard(void) {
    canvas the pages are laid out for exactly the window's logical size, on both sides of it.
    Failing-before: the canvas, its sides rounded, made the first 719.7 units high, so Settings
    took its compact layout (#4621 review). */
-static void set_test_env(const char *name, const char *value);
-
 typedef struct {
     int frame_x0, frame_y0, frame_x1, frame_y1;   /* the box the pages drew in, base excluded */
     double changed_ms;                            /* one changed menu frame: base, pages, flush */

@@ -672,6 +672,9 @@ bool nk_ui_floating_over(const NkUi *ui, NkUiRect rect);
    (nk_ui_scroll_in_motion) and none waits for the next frame to bring the focus into view
    (a move, or a layout that moved the focused control). Read after nk_ui_end. */
 bool nk_ui_scroll_settled(const NkUi *ui);
+/* The host shows the next frame in place of the last one. The focus ring is then drawn where that one
+   puts it: it does not glide there from a place nobody saw. */
+void nk_ui_last_frame_unseen(NkUi *ui);
 /* Focuses control id. Id 0 drops the focus, and what the active scope
    remembers, so the frame ends on the scope's default control. The control is
    brought into view, except on a page that is opening (nk_ui_open_page). */

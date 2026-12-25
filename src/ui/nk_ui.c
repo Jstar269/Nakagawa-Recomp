@@ -1974,6 +1974,10 @@ void nk_ui_focus_ring(NkUi *ui, NkUiId id, float corner_radius) {
     }
 }
 
+void nk_ui_last_frame_unseen(NkUi *ui) {
+    if (ui != NULL) ++ui->ring_generation; /* a new ring, which Clay shows at once */
+}
+
 const NkUiTheme *nk_ui_theme(const NkUi *ui) {
     return ui != NULL ? &ui->theme : nk_ui_theme_n1();
 }
