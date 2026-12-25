@@ -1410,6 +1410,14 @@ class RemovalPackageCheckWiringSourceTests(unittest.TestCase):
         recover = source.split("static void player_package_status_recover_lost_handoff(", 1)[1]
         self.assertIn("handoff_failed)) return;", recover.split("\n}", 1)[0])
 
+    def test_a_factory_reset_does_not_wait_for_a_removal_or_a_declined_copy(self) -> None:
+        """Both can take minutes, so a pressed Reset gives the card at once (#5921 and #5531
+        joined). Failing-before: neither branch alone knew the other's jobs."""
+        source = (ROOT / "src" / "player" / "main.c").read_text(encoding="utf-8")
+        busy = source.split("static bool player_factory_reset_busy(", 1)[1].split("\n}", 1)[0]
+        for job in ("run->removal_job", "s_import_discard"):
+            self.assertIn(job, busy)
+
 
 class LauncherControllerSelectionWiringSourceTests(unittest.TestCase):
     """#4287 with #4481: the launcher chooses a controller over a remote and labels the pad it

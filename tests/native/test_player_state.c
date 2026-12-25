@@ -16630,51 +16630,109 @@ static void test_removal_says_when_the_card_stays(void) {
     printf("PASS: remove game and data says when the card could not be removed\n");
 }
 
-/* #5921: Remove with saves meets a build folder that cannot be deleted. The saves are deleted
- * last, so they are all still there. A file open without delete sharing is such a folder on
- * Windows, a folder that may not be written elsewhere (root may, so that is NOT_RUN).
+/* Both places of a fixture's saves, with their files. */
+static void removal_test_saves_are_there(const RemovalFixture *f) {
+    char file[NK_MAX_PATH * 2];
+    removal_test_path(file, sizeof(file), f->saves, "SAVE.BIN", NULL, NULL);
+    assert(nk_platform_file_exists(file));
+    removal_test_path(file, sizeof(file), f->memstick, "DATA.BIN", NULL, NULL);
+    assert(nk_platform_file_exists(file));
+}
+
+/* #5921: Remove with saves meets a folder that cannot be deleted: the package, which goes first,
+ * or a disc copy that stopped part way, which goes after the extracted files that hold the Memory
+ * Stick folder. The saves are deleted last, so they are all still there. A file open without
+ * delete sharing is such a folder on Windows, a folder that may not be written elsewhere (root
+ * may, so that is NOT_RUN).
  *
- * Failing before: the saves were deleted first, and then the removal stopped. */
+ * Failing before: the saves were deleted first, and then the removal stopped.
+ * MUTANT: keep no child in the first pass -- the late folder's case loses the Memory Stick folder. */
 static void test_removal_that_stops_keeps_the_saves(void) {
-    RemovalFixture f;
-    char error[NK_MAX_PATH + 256];
-#if defined(_WIN32) || defined(_WIN64)
-    char held_path[NK_MAX_PATH * 2];
-#else
+    static const char *const discs[] = {"RMVE05921", "RMVL05921"};
+#if !defined(_WIN32) && !defined(_WIN64)
     if (geteuid() == 0) {
-        note_case_not_run("a build folder that cannot be deleted: root deletes any");
+        note_case_not_run("a folder that cannot be deleted: root deletes any");
         return;
     }
 #endif
-    removal_fixture_make(&f, "RMVE05921");
-    PlayerApp *app = removal_test_app(&f, "RMVE05921");
+    for (int late = 0; late < 2; ++late) {
+        RemovalFixture f;
+        char error[NK_MAX_PATH + 256];
+        removal_fixture_make(&f, discs[late]);
+        const char *stuck = late ? f.staging : f.package;
+        PlayerApp *app = removal_test_app(&f, discs[late]);
 #if defined(_WIN32) || defined(_WIN64)
-    removal_test_path(held_path, sizeof(held_path), f.package, "package.json", NULL, NULL);
-    FILE *held = fopen(held_path, "rb");
-    assert(held != NULL);
+        char held_path[NK_MAX_PATH * 2];
+        removal_test_path(held_path, sizeof(held_path), stuck, late ? "partial.bin" : "package.json",
+                          NULL, NULL);
+        FILE *held = fopen(held_path, "rb");
+        assert(held != NULL);
 #else
-    /* One descriptor for both changes, so they apply to the folder made here. */
-    int package_fd = open(f.package, O_RDONLY | O_DIRECTORY);
-    assert(package_fd >= 0 && fchmod(package_fd, 0500) == 0);
+        /* One descriptor for both changes, so they apply to the folder made here. */
+        int stuck_fd = open(stuck, O_RDONLY | O_DIRECTORY);
+        assert(stuck_fd >= 0 && fchmod(stuck_fd, 0500) == 0);
 #endif
-    assert(!player_app_remove_game_and_data(app, 0, PLAYER_REMOVE_ALSO_SAVES, error,
-                                            sizeof(error)));
-    assert(strstr(error, "could not be deleted") != NULL);
-    assert(app->game_count == 2 && nk_platform_dir_exists(f.package));
-    assert(nk_platform_dir_exists(f.saves) && nk_platform_dir_exists(f.memstick));
+        assert(!player_app_remove_game_and_data(app, 0, PLAYER_REMOVE_ALSO_SAVES, error,
+                                                sizeof(error)));
+        assert(strstr(error, "could not be deleted") != NULL);
+        assert(app->game_count == 2 && nk_platform_dir_exists(stuck));
+        assert(nk_platform_dir_exists(f.package) == !late);
+        removal_test_saves_are_there(&f);
 #if defined(_WIN32) || defined(_WIN64)
-    fclose(held);
+        fclose(held);
 #else
-    assert(fchmod(package_fd, 0700) == 0 && close(package_fd) == 0);
+        assert(fchmod(stuck_fd, 0700) == 0 && close(stuck_fd) == 0);
 #endif
-    /* Tried again from its card, it all goes, the emptied disc folder too. */
-    assert(player_app_remove_game_and_data(app, 0, PLAYER_REMOVE_ALSO_SAVES, error,
-                                           sizeof(error)));
-    assert(!nk_platform_dir_exists(f.package) && !nk_platform_dir_exists(f.saves) &&
-           !nk_platform_dir_exists(f.games) && app->game_count == 1);
-    remove(app->library.library_path);
-    free(app);
+        /* Tried again from its card, it all goes, the emptied disc folder too. */
+        assert(player_app_remove_game_and_data(app, 0, PLAYER_REMOVE_ALSO_SAVES, error,
+                                               sizeof(error)));
+        assert(!nk_platform_dir_exists(f.package) && !nk_platform_dir_exists(f.saves) &&
+               !nk_platform_dir_exists(f.games) && !nk_platform_dir_exists(f.staging) &&
+               app->game_count == 1);
+        remove(app->library.library_path);
+        free(app);
+    }
     printf("PASS: a removal with saves that stops part way keeps the saves\n");
+}
+
+/* Ends a removal once the disc copy that stopped part way has gone but for the saves in it, the
+ * last thing before the saves. */
+static bool removal_test_stop_before_the_saves(void *context, PlayerRemovalPhase phase,
+                                               uint32_t files, int percent) {
+    (void)phase;
+    (void)files;
+    (void)percent;
+    return nk_platform_file_exists((const char *)context);
+}
+
+/* The order of both changes together (#5921, #5531), on any host and as any user: a removal that
+ * is stopped when everything Nakagawa made is gone has touched no place of the saves, the disc
+ * copy that stopped part way included (#5614), and the next one takes them. */
+static void test_removal_stopped_before_the_saves_keeps_them(void) {
+    RemovalFixture f;
+    PlayerRemovalWork work;
+    char error[NK_MAX_PATH + 512], partial[NK_MAX_PATH * 2], held[NK_MAX_PATH * 2];
+    removal_fixture_make(&f, "RMVS05921");
+    removal_test_path(partial, sizeof(partial), f.staging, "partial.bin", NULL, NULL);
+    removal_test_path(held, sizeof(held), f.staging, "memstick", NULL, NULL);
+    removal_test_tree(held, "HELD.BIN", 3u);
+    removal_test_path(held, sizeof(held), f.staging, "memstick", "HELD.BIN", NULL);
+    PlayerApp *app = removal_test_app(&f, "RMVS05921");
+    assert(player_app_removal_begin(app, 0, PLAYER_REMOVE_ALSO_SAVES, &work, error, sizeof(error)));
+    work.step = removal_test_stop_before_the_saves;
+    work.step_context = partial;
+    player_removal_work_run(&work);
+    assert(!player_app_removal_finish(app, &work, error, sizeof(error)));
+    assert(strstr(error, "Choose Remove again") != NULL && app->game_count == 2);
+    assert(!nk_platform_dir_exists(f.package) && !nk_platform_file_exists(partial));
+    removal_test_saves_are_there(&f);
+    assert(nk_platform_file_exists(held));
+    assert(player_app_remove_game_and_data(app, 0, PLAYER_REMOVE_ALSO_SAVES, error, sizeof(error)));
+    assert(!nk_platform_dir_exists(f.saves) && !nk_platform_dir_exists(f.games) &&
+           !nk_platform_dir_exists(f.staging) && app->game_count == 1);
+    removal_test_drop_library(app);
+    free(app);
+    printf("PASS: a removal stopped before the saves keeps them, and the next takes them\n");
 }
 
 #define REMOVAL_MANY_FOLDERS 40
@@ -16765,7 +16823,7 @@ static void test_removal_of_many_files_stops_and_resumes(void) {
     assert(nk_library_load(disk, app->library.library_path) == NK_OK);
     assert(nk_library_find_by_disc_id(disk, "RMVM05531") != NULL);
     /* The saves go last (#5921), so they are all there, and their backup is too. */
-    assert(nk_platform_dir_exists(f.saves) && nk_platform_dir_exists(f.memstick));
+    removal_test_saves_are_there(&f);
     PlayerSaveBackup backups[4];
     size_t total = 0u;
     assert(player_app_list_save_backups(app, 0, backups, 4u, &total) > 0u);
@@ -16779,6 +16837,7 @@ static void test_removal_of_many_files_stops_and_resumes(void) {
     assert(player_app_removal_finish(app, &work, error, sizeof(error)));
     assert(probe.last >= (uint32_t)(REMOVAL_MANY_FOLDERS * REMOVAL_MANY_FILES) - 700u);
     assert(app->game_count == 1 && nk_platform_path_missing(f.games));
+    assert(nk_platform_path_missing(f.saves));
     assert(nk_platform_path_missing(f.package) && nk_platform_file_exists(f.iso));
     assert(nk_library_load(disk, app->library.library_path) == NK_OK);
     assert(nk_library_find_by_disc_id(disk, "RMVM05531") == NULL);
@@ -20954,6 +21013,10 @@ static void test_canceled_conversion_puts_the_disc_back(const PlayerPsnPackage *
         /* And every field not named above. */
         assert(memcmp(back, &shown, sizeof(shown)) == 0);
     }
+
+    /* Without a conversion there is nothing to put back: the card stays as it is. */
+    player_app_psn_conversion_finish(app);
+    assert(app->active_view == cards[2] && memcmp(&app->inspecting_game, &shown, sizeof(shown)) == 0);
 
     /* The card's disc is gone (the picked file's import took it): the library, and what the
        cancel says is on it. */
@@ -29613,6 +29676,12 @@ static void test_content_uri_preserve_original(bool changed) {
     snprintf(app->library.entries[0].source_image_path, sizeof(app->library.entries[0].source_image_path), "%s", path);
     assert(nk_library_save(&app->library, NULL) == NK_OK);
     PlayerRemovalPlan plan;
+    if (changed) {
+        /* Another size tells it apart without reading it. */
+        write_text_file(path, "abcd");
+        assert(player_app_plan_game_removal(app, 0, &plan) && plan.imported_discs[1][0] == '\0');
+        write_text_file(path, "abd");
+    }
     assert(player_app_plan_game_removal(app, 0, &plan));
     /* A file with no write record is never named. One written over in place at the same size
        can only be told by reading it all, which the plan never does (#5531): it is named, and
@@ -29622,6 +29691,8 @@ static void test_content_uri_preserve_original(bool changed) {
         char error[NK_MAX_PATH + 512];
         assert(player_app_remove_game_and_data(app, 0, 0u, error, sizeof(error)));
         assert(strstr(app->library_notice, "Rewritten.iso was not deleted") != NULL);
+        /* What the removal's own copy of the app logged is in the player's log. */
+        assert(dev_log_contains(app, "The imported disc copy could not be deleted."));
         assert(app->game_count == 1);
     } else {
         assert(player_app_remove_game(app, 0));
@@ -34139,6 +34210,7 @@ int main(int argc, char **argv) {
     test_removal_takes_the_android_import_record();
     test_removal_says_when_the_card_stays();
     test_removal_that_stops_keeps_the_saves();
+    test_removal_stopped_before_the_saves_keeps_them();
     test_removal_of_many_files_stops_and_resumes();
     test_removal_without_a_library_file_deletes_nothing();
     test_error_card_names_its_own_image();
@@ -43570,6 +43642,18 @@ int main(int argc, char **argv) {
         for (size_t i = 0; i < 4u; ++i) assert(nk_platform_file_exists(marks[i]));
         reset->build_session.stop_pending = false;
 
+#if defined(_WIN32) || defined(_WIN64)
+        /* #5921: nor while the Python install's worker runs, whose flag a new consent card has
+           cleared. Only Windows has that worker; the poll reads its "done" and not the handle. */
+        memset(&reset->last_error, 0, sizeof(reset->last_error));
+        reset->bootstrap_session.thread_handle = reset;
+        assert(!reset->prerequisite_job_started);
+        assert(!player_app_factory_reset(reset, "20261029-010203"));
+        assert(strcmp(reset->last_error.error_code, "FACTORY_RESET_BUSY") == 0);
+        assert(!reset->factory_reset_done);
+        reset->bootstrap_session.thread_handle = NULL;
+#endif
+
         /* #5921: the event loop's own workers. While a measurement of a folder's size still
            runs, a pressed Reset waits, with no card; once it has ended the reset may go. */
         memset(&reset->last_error, 0, sizeof(reset->last_error));
@@ -43592,6 +43676,16 @@ int main(int argc, char **argv) {
                PLAYER_FACTORY_RESET_NONE);
         assert(strcmp(reset->last_error.error_code, "FACTORY_RESET_BUSY") == 0 &&
                !reset->request_factory_reset);
+        /* The next Reset has a wait of its own.
+           MUTANT: keep factory_reset_waiting_since_ms -- the card again, at once. */
+        player_app_set_view(reset, VIEW_CONFIRM_FACTORY_RESET);
+        reset->request_factory_reset = true;
+        assert(player_app_factory_reset_step(reset, false, true,
+                                             200u + PLAYER_FACTORY_RESET_WAIT_MS) ==
+               PLAYER_FACTORY_RESET_WAIT);
+        assert(player_app_factory_reset_step(reset, false, false,
+                                             300u + PLAYER_FACTORY_RESET_WAIT_MS) ==
+               PLAYER_FACTORY_RESET_GO);
         /* A job that takes minutes: the card at once. Leaving the page: no reset, no card. */
         memset(&reset->last_error, 0, sizeof(reset->last_error));
         player_app_set_view(reset, VIEW_CONFIRM_FACTORY_RESET);
