@@ -130,6 +130,7 @@ float scr_flow_room(float height) {
 
 /* Whether the card being drawn has a foot of its own. Pages are drawn from one thread. */
 static bool s_flow_footed;
+static float s_flow_room; /* what nk_ui_dialog_begin_footed was given */
 
 static float flow_begin(NkUi *ui, float width, float height, float card_width, bool footed) {
     NkUiLayout layout;
@@ -153,6 +154,7 @@ static float flow_begin(NkUi *ui, float width, float height, float card_width, b
     card = width - 2.0f * NK_UI_GUTTER_NARROW;
     if (card > card_width) card = card_width;
     s_flow_footed = footed && scr_flow_room(height) >= FLOW_FOOT_ROOM;
+    s_flow_room = scr_flow_room(height);
     /* The card fits its content up to the room between the bars; a taller one
        scrolls there (SCR_PAGE_BODY_SCROLLS) instead of covering them. */
     if (!(s_flow_footed
@@ -183,7 +185,7 @@ float scr_flow_begin_footed(NkUi *ui, float width, float height, float card_widt
 bool scr_flow_foot(NkUi *ui) {
     const NkUiLayout column = layout_make(NK_UI_LAYOUT_COLUMN, sizing_grow(), sizing_fit(),
                                           NK_UI_DIALOG_GAP);
-    return s_flow_footed ? nk_ui_dialog_foot(ui, FLOW_ID_FOOT)
+    return s_flow_footed ? nk_ui_dialog_foot(ui, FLOW_ID_FOOT, s_flow_room)
                          : nk_ui_begin_container(ui, FLOW_ID_FOOT, &column, NULL);
 }
 

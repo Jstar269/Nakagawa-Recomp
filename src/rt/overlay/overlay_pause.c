@@ -12,7 +12,8 @@
    In a room the game goes on behind the menu (model->running, #5853): the menu says so,
    RESUME is BACK TO GAME, and VRAM VIEWER is off with the reason.
    The controls page lists what drives each PSP control, read from the bindings the game
-   is using. */
+   is using. Its rows are read, not chosen: BACK stays in view under them, and up and down scroll
+   a list taller than the card. */
 
 #include "nk_overlay.h"
 #include "nk_ui_text.h"
@@ -26,6 +27,7 @@
 #define MENU_ID_DISC MENU_ID(0x001003u)
 #define MENU_ID_ACTIONS MENU_ID(0x001004u)
 #define MENU_ID_HEAD MENU_ID(0x001005u)
+#define MENU_ID_FOOT MENU_ID(0x001007u)
 #define MENU_ID_ACE MENU_ID(0x001006u)      /* Ace Mode's caption */
 #define MENU_ID_ACE_LINE MENU_ID(0x001040u) /* + line, below MENU_ACE_LINES: a caption on more than one */
 #define MENU_ID_ACE_LINE_SPAN 0x20u
@@ -47,11 +49,6 @@ static const char *nonempty(const char *text) {
     return text != NULL && text[0] != '\0' ? text : NULL;
 }
 
-/* The dialog card's padding above and below its content and the gap between its
-   children (nk_ui_dialog_begin_scroll). */
-#define MENU_CARD_PAD_Y (NK_UI_DIALOG_PAD_TOP + NK_UI_DIALOG_PAD_BOTTOM)
-#define MENU_CARD_GAP NK_UI_DIALOG_GAP
-
 /* How many lines Ace Mode's caption takes at `inner`: one when it fits there as
    it is, else its words as a list wrapped between its items (nk_ui_list_line). */
 static int menu_ace_lines(NkUi *ui, const NkOverlayModel *model, float inner) {
@@ -67,8 +64,9 @@ static int menu_ace_lines(NkUi *ui, const NkOverlayModel *model, float inner) {
 
 /* How tall the menu card lays out at its full spacing: the heading (with the
    game's name on as many lines as it takes, two at most, and the caption on
-   `ace_lines`) over the entries. */
-static float menu_full_height(NkUi *ui, const NkOverlayModel *model, float inner, int ace_lines) {
+   `ace_lines`) over the entries, and `foot` (NULL for none), two lines at most, under them. */
+static float menu_full_height(NkUi *ui, const NkOverlayModel *model, float inner, int ace_lines,
+                              const char *foot) {
     const NkUiTheme *theme = nk_ui_theme(ui);
     NkUiTextStyle eyebrow = nk_ui_type(NK_UI_TYPE_EYEBROW, theme->muted);
     NkUiTextStyle title = nk_ui_type(NK_UI_TYPE_TITLE, theme->paper);
@@ -79,11 +77,13 @@ static float menu_full_height(NkUi *ui, const NkOverlayModel *model, float inner
     float head = nk_ui_line_height(ui, &eyebrow) + NK_UI_SPACE_1 +
                  title_lines * nk_ui_line_height(ui, &title);
     float entries = model->developer ? 5.0f : 3.0f; /* those under RESUME */
+    const NkUiDialogSpace card = nk_ui_dialog_space(nk_overlay_card_room(model));
     if (nonempty(model->disc_id) != NULL) head += NK_UI_SPACE_1 + nk_ui_line_height(ui, &data);
+    if (foot != NULL) head += card.gap + 2.0f * nk_ui_type(NK_UI_TYPE_FOOTNOTE, 0u).line_height;
     if (ace_lines > 0) {
         head += NK_UI_SPACE_1 + (float)ace_lines * nk_ui_line_height(ui, &caption);
     }
-    return MENU_CARD_PAD_Y + head + MENU_CARD_GAP + NK_UI_SPACE_2 +
+    return card.top + card.bottom + head + card.gap + NK_UI_SPACE_2 +
            NK_UI_CONTROL_HEIGHT_LARGE + entries * (NK_UI_SPACE_3 + NK_UI_CONTROL_HEIGHT);
 }
 
@@ -96,9 +96,10 @@ static int menu_compact_ace_lines(NkUi *ui, const NkOverlayModel *model, float r
     NkUiTextStyle title = nk_ui_type(NK_UI_TYPE_TITLE, theme->paper);
     NkUiTextStyle data = nk_ui_type(NK_UI_TYPE_DATA, theme->muted);
     NkUiTextStyle caption = nk_ui_type(NK_UI_TYPE_CAPTION, theme->muted);
+    const NkUiDialogSpace card = nk_ui_dialog_space(room);
     float line = nk_ui_line_height(ui, &caption);
-    float rest = MENU_CARD_PAD_Y + nk_ui_line_height(ui, &eyebrow) + nk_ui_line_height(ui, &title) +
-                 MENU_CARD_GAP + NK_UI_CONTROL_HEIGHT;
+    float rest = card.top + card.bottom + nk_ui_line_height(ui, &eyebrow) +
+                 nk_ui_line_height(ui, &title) + card.gap + NK_UI_CONTROL_HEIGHT;
     int lines;
     if (nonempty(model->disc_id) != NULL) rest += nk_ui_line_height(ui, &data);
     lines = line > 0.0f && room > rest ? (int)((room - rest) / line) : 0;
@@ -113,13 +114,17 @@ NkOverlayAction nk_overlay_page_menu(NkUi *ui, NkOverlayState *state, const NkOv
     };
     const NkUiTheme *theme = nk_ui_theme(ui);
     NkOverlayAction result = nk_overlay_action(NK_OVERLAY_ACT_NONE, 0);
+    /* Said in the prompt bar, or where that has no room for it, at the end of the card. */
+    const char *hint = model->running ? NK_UI_STR(OVERLAY_MENU_HINT_RUNNING) : "";
+    const char *foot = nk_ui_prompt_bar_hint_fits(ui, hint, prompts, sizeof(prompts) / sizeof(prompts[0]))
+                           ? NULL : hint;
     float inner = nk_overlay_page_begin(ui, model, 480.0f);
     bool compact;
     uint32_t entry_size;
     int ace_lines;
     if (inner <= 0.0f) return result;
     ace_lines = menu_ace_lines(ui, model, inner);
-    compact = menu_full_height(ui, model, inner, ace_lines) > nk_overlay_card_room(model);
+    compact = menu_full_height(ui, model, inner, ace_lines, foot) > nk_overlay_card_room(model);
     if (compact) {
         int room = menu_compact_ace_lines(ui, model, nk_overlay_card_room(model));
         if (ace_lines > room) ace_lines = room;
@@ -204,10 +209,11 @@ NkOverlayAction nk_overlay_page_menu(NkUi *ui, NkOverlayState *state, const NkOv
             nk_ui_end_container(ui);
         }
     }
+    if (foot != NULL) nk_ui_text_role(ui, MENU_ID_FOOT, foot, NK_UI_TYPE_FOOTNOTE, theme->muted);
     if (result.kind == NK_OVERLAY_ACT_NONE && nk_ui_take_event(ui, NK_UI_EV_BACK, NULL)) {
         result = nk_overlay_action(NK_OVERLAY_ACT_RESUME, 0);
     }
-    nk_overlay_page_end(ui, model->running ? NK_UI_STR(OVERLAY_MENU_HINT_RUNNING) : "", prompts, sizeof(prompts) / sizeof(prompts[0]));
+    nk_overlay_page_end(ui, foot == NULL ? hint : "", prompts, sizeof(prompts) / sizeof(prompts[0]));
     return result;
 }
 
@@ -215,15 +221,24 @@ NkOverlayAction nk_overlay_page_menu(NkUi *ui, NkOverlayState *state, const NkOv
 #define CONTROLS_PSP_WIDTH 96.0f
 #define CONTROLS_CELL_GAP NK_UI_SPACE_3
 
+/* The least a binding's cell has with two tables side by side: a pad's longest names in one
+   line. A card without that much shows one table, and scrolls (#6056). */
+#define CONTROLS_CELL_MIN_WIDTH 120.0f
+
+/* How wide the keyboard and controller cells are: they share what the PSP column leaves. */
+static float controls_cell_width(float table_width) {
+    return (table_width - CONTROLS_PSP_WIDTH - 2.0f * CONTROLS_CELL_GAP) / 2.0f;
+}
+
 /* One mapping table `table_width` px wide: a header row and one row per control,
-   hairlines between. The keyboard and controller cells share what the PSP column
-   leaves; their text does not wrap, so it is cut to that share, never past it. */
+   hairlines between. A binding longer than its cell goes on in the next line, so every one can be
+   read; its row grows with it. */
 static void controls_table(NkUi *ui, NkUiId id, const NkOverlayControlRow *rows, size_t count,
                            float row_height, float table_width) {
     const NkUiTheme *theme = nk_ui_theme(ui);
     NkUiLayout table = nk_overlay_layout(NK_UI_LAYOUT_COLUMN, nk_overlay_grow(), nk_overlay_fit(),
                                          0.0f);
-    float cell_width = (table_width - CONTROLS_PSP_WIDTH - 2.0f * CONTROLS_CELL_GAP) / 2.0f;
+    float cell_width = controls_cell_width(table_width);
     static const char *const heads[3] = {
         NK_UI_STR(OVERLAY_CONTROLS_HEAD_PSP), NK_UI_STR(OVERLAY_CONTROLS_HEAD_KEYBOARD),
         NK_UI_STR(OVERLAY_CONTROLS_HEAD_CONTROLLER)
@@ -233,11 +248,12 @@ static void controls_table(NkUi *ui, NkUiId id, const NkOverlayControlRow *rows,
     for (i = 0; i <= count; ++i) {
         NkUiId row_id = (NkUiId)(id + 1u + (NkUiId)i * 8u);
         NkUiLayout row = nk_overlay_layout(NK_UI_LAYOUT_ROW, nk_overlay_grow(),
-                                           nk_overlay_fixed(i == 0u ? 30.0f : row_height),
+                                           i == 0u ? nk_overlay_fixed(30.0f) : nk_overlay_fit(),
                                            CONTROLS_CELL_GAP);
         const char *cells[3];
         int c;
         row.align_y = NK_UI_ALIGN_CENTER;
+        if (i > 0u) row.height.min = row_height;
         if (i == 0u) {
             cells[0] = heads[0];
             cells[1] = heads[1];
@@ -252,8 +268,8 @@ static void controls_table(NkUi *ui, NkUiId id, const NkOverlayControlRow *rows,
         if (!nk_ui_begin_container(ui, row_id, &row, NULL)) continue;
         for (c = 0; c < 3; ++c) {
             NkUiLayout cell = nk_overlay_layout(NK_UI_LAYOUT_ROW,
-                                                c == 0 ? nk_overlay_fixed(CONTROLS_PSP_WIDTH)
-                                                       : nk_overlay_grow(),
+                                                nk_overlay_fixed(c == 0 ? CONTROLS_PSP_WIDTH
+                                                                        : cell_width),
                                                 nk_overlay_fit(), 0.0f);
             if (!nk_ui_begin_container(ui, (NkUiId)(row_id + 1u + (NkUiId)c), &cell, NULL)) {
                 continue;
@@ -266,8 +282,8 @@ static void controls_table(NkUi *ui, NkUiId id, const NkOverlayControlRow *rows,
             } else {
                 NkUiTextStyle data = nk_ui_type(NK_UI_TYPE_DATA,
                                                 c == 1 ? theme->muted : theme->paper);
-                nk_ui_text(ui, (NkUiId)(row_id + 4u + (NkUiId)c),
-                           nk_ui_text_clamp(ui, cells[c], &data, cell_width, 1), &data);
+                data.wrap = true;
+                nk_ui_text(ui, (NkUiId)(row_id + 4u + (NkUiId)c), cells[c], &data);
             }
             nk_ui_end_container(ui);
         }
@@ -278,23 +294,28 @@ static void controls_table(NkUi *ui, NkUiId id, const NkOverlayControlRow *rows,
 
 NkOverlayAction nk_overlay_page_controls(NkUi *ui, NkOverlayState *state,
                                          const NkOverlayModel *model) {
-    static const NkUiPromptItem prompts[] = {
-        {NK_UI_PROMPT_ACT_CONFIRM, NK_UI_STR(OVERLAY_PROMPT_SELECT)},
-        {NK_UI_PROMPT_ACT_BACK, NK_UI_STR(OVERLAY_PROMPT_BACK)}
-    };
     const NkUiTheme *theme = nk_ui_theme(ui);
+    const bool tight = nk_overlay_card_room(model) < NK_UI_DIALOG_TIGHT_BELOW;
     NkOverlayAction result = nk_overlay_action(NK_OVERLAY_ACT_NONE, 0);
     float height = model->logical_height > 80.0f ? model->logical_height : 800.0f;
     size_t count = model->controls != NULL ? model->control_count : 0u;
-    /* Short windows put the list in two tables side by side so the card fits. */
-    bool split = height < 720.0f && count > 6u;
-    float row_height = split ? 34.0f : 38.0f;
+    /* Short windows put the list in two tables side by side so the card fits, where both have
+       room. */
+    bool split = height < 720.0f && count > 6u &&
+                 controls_cell_width((nk_overlay_page_width(model, 880.0f) - NK_UI_SPACE_6) / 2.0f) >=
+                     CONTROLS_CELL_MIN_WIDTH;
+    float row_height = tight ? 26.0f : height < 720.0f ? 34.0f : 38.0f;
+    bool back = false;
     float inner;
     if (count > NK_OVERLAY_MAX_CONTROL_ROWS) count = NK_OVERLAY_MAX_CONTROL_ROWS;
-    inner = nk_overlay_page_begin(ui, model, split ? 880.0f : 640.0f);
+    inner = nk_overlay_page_begin_footed(ui, model, split ? 880.0f : 640.0f);
     if (inner <= 0.0f) return result;
     nk_ui_eyebrow(ui, CONTROLS_ID_EYEBROW, NK_OVERLAY_STR(model, OVERLAY_CONTROLS_EYEBROW));
-    nk_ui_text_role(ui, CONTROLS_ID_TITLE, NK_UI_STR(OVERLAY_CONTROLS_TITLE), NK_UI_TYPE_TITLE, theme->paper);
+    /* The line above names the page too: a tight card gives the title's room to the list. */
+    if (!tight) {
+        nk_ui_text_role(ui, CONTROLS_ID_TITLE, NK_UI_STR(OVERLAY_CONTROLS_TITLE), NK_UI_TYPE_TITLE,
+                        theme->paper);
+    }
     if (count == 0u) {
         nk_ui_text_role(ui, CONTROLS_ID_NOTE, NK_UI_STR(OVERLAY_CONTROLS_NONE),
                         NK_UI_TYPE_BODY, theme->muted);
@@ -317,10 +338,13 @@ NkOverlayAction nk_overlay_page_controls(NkUi *ui, NkOverlayState *state,
         foot.wrap = true;
         nk_ui_text(ui, CONTROLS_ID_FOOT, NK_UI_STR(OVERLAY_CONTROLS_FOOT), &foot);
     }
-    if (nk_ui_button(ui, NK_OVERLAY_ID_CONTROLS_BACK, NK_UI_STR(OVERLAY_BUTTON_BACK), 0u) ||
-        nk_ui_take_event(ui, NK_UI_EV_BACK, NULL)) {
+    if (nk_overlay_page_foot(ui, model)) {
+        back = nk_ui_button(ui, NK_OVERLAY_ID_CONTROLS_BACK, NK_UI_STR(OVERLAY_BUTTON_BACK), 0u);
+        nk_ui_end_container(ui);
+    }
+    if (back || nk_ui_take_event(ui, NK_UI_EV_BACK, NULL)) {
         nk_overlay_go(state, NK_OVERLAY_SCREEN_MENU, NK_OVERLAY_ID_CONTROLS);
     }
-    nk_overlay_page_end(ui, "", prompts, sizeof(prompts) / sizeof(prompts[0]));
+    nk_overlay_page_end_read(ui);
     return result;
 }

@@ -155,6 +155,59 @@ static void test_a_built_frame_takes_input_without_a_renderer(void) {
     nk_overlay_host_close(g_host);
 }
 
+static const NkUiDrawList *build_small(void) {
+    float density = 0.0f;
+    return nk_overlay_host_build(g_host, 960, 544, 2.0f, 2.0f, &g_model, &g_last, &density);
+}
+
+/* The words of control `id` are in `list` with no edge cutting them; `top` is where. */
+static bool drawn_whole(const NkUiDrawList *list, NkUiId id, int *top) {
+    for (uint32_t i = 0u; list != NULL && i < list->ncmd; ++i) {
+        const NkUiDrawCmd *cmd = &list->cmd[i];
+        if (cmd->element_id == id && cmd->kind == NK_UI_DRAW_TEXT) {
+            *top = cmd->bounds[1];
+            return memcmp(cmd->clip, cmd->bounds, sizeof(cmd->clip)) == 0;
+        }
+    }
+    return false;
+}
+
+/* 960 x 544 at 200 % (#6056): the first picture after Back already has the menu scrolled to the entry it
+   goes back to, where it stays. It was an empty card, scrolled past the menu's end. */
+static void test_the_first_picture_of_a_page_has_its_focus(void) {
+    const NkOverlayModel model = g_model;
+    static NkOverlayControls controls;
+    int first = -1;
+    int later = -2;
+    nk_overlay_describe_controls(&controls, NULL, NK_UI_PAD_NEUTRAL);
+    g_model.controls = controls.rows;
+    g_model.control_count = controls.count;
+    nk_overlay_host_open(g_host, NK_OVERLAY_OPEN_USER, 0u);
+    CHECK(drawn_whole(build_small(), NK_OVERLAY_ID_RESUME, &first), "small: the menu opens on RESUME");
+    for (int i = 0; i < 2; ++i) {
+        CHECK(key(SDLK_DOWN), "small: down");
+        for (int frame = 0; frame < 3; ++frame) (void)build_small();
+    }
+    CHECK(key(SDLK_RETURN), "small: enter");
+    (void)build_small();
+    CHECK(nk_overlay_host_screen(g_host) == NK_OVERLAY_SCREEN_CONTROLS, "small: Controls opens");
+    CHECK(drawn_whole(build_small(), NK_OVERLAY_ID_CONTROLS_BACK, &first), "small: BACK is there at once");
+    for (int i = 0; i < 12; ++i) {
+        (void)key(SDLK_DOWN);
+        (void)build_small();
+    }
+    CHECK(key(SDLK_ESCAPE), "small: esc");
+    (void)build_small();
+    CHECK(nk_overlay_host_screen(g_host) == NK_OVERLAY_SCREEN_MENU, "small: back in the menu");
+    CHECK(drawn_whole(build_small(), NK_OVERLAY_ID_CONTROLS, &first),
+          "small: the first picture shows the entry in focus");
+    for (int frame = 0; frame < 4; ++frame) (void)build_small();
+    CHECK(drawn_whole(build_small(), NK_OVERLAY_ID_CONTROLS, &later) && first == later,
+          "small: and shows it where it stays");
+    nk_overlay_host_close(g_host);
+    g_model = model;
+}
+
 static void test_menu_to_settings_and_back(void) {
     size_t card_pixels = 0;
     int x, y;
@@ -1291,6 +1344,7 @@ int main(int argc, char **argv) {
     memset(&g_model, 0, sizeof(g_model));
     g_model.title_name = "Overlay Host Fixture";
     g_model.disc_id = "TEST00001";
+    test_the_first_picture_of_a_page_has_its_focus();
     test_menu_to_settings_and_back();
     test_f1_resumes_and_queue_is_dropped();
     test_render_device_reset_drops_the_textures();

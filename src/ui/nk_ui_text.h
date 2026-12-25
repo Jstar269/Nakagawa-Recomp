@@ -1620,6 +1620,7 @@ NkUiTextBackend nk_ui_text_fixed(void);
 /* In-game overlay pages (src/rt/overlay, #2953). The runtime resolves these through the
  * shared UI core it already links, never through the launcher. */
 #define NK_UI_EN_OVERLAY_PROMPT_MOVE "Move"
+#define NK_UI_EN_OVERLAY_PROMPT_SCROLL "Scroll"
 #define NK_UI_EN_OVERLAY_PROMPT_SELECT "Select"
 #define NK_UI_EN_OVERLAY_PROMPT_CHANGE "Change"
 #define NK_UI_EN_OVERLAY_PROMPT_BACK "Back"

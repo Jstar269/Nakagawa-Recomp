@@ -269,6 +269,7 @@ typedef struct {
     bool open;
     NkOverlayScreen screen;
     NkUiId restore_focus;         /* focused on the next frame, then cleared */
+    bool turned;                  /* another page is up: the next frame shows it from its top */
     NkOverlayVramView vram;       /* the VRAM viewer's window */
 } NkOverlayState;
 
@@ -336,12 +337,23 @@ NkUiLayout nk_overlay_layout(NkUiLayoutDirection direction, NkUiSizing width,
    bar (nk_overlay_card_room): a page taller than that scrolls inside its card
    instead of being centred past both edges and over the prompt bar. */
 float nk_overlay_page_begin(NkUi *ui, const NkOverlayModel *model, float card_width);
+/* The same page for a card whose buttons stay in view under what scrolls: for text or a table
+   above the buttons that alone take the focus. The page opens the foot once, before its
+   buttons, with nk_overlay_page_foot, and ends that container before nk_overlay_page_end. An up
+   or down move that finds no button scrolls the text. */
+float nk_overlay_page_begin_footed(NkUi *ui, const NkOverlayModel *model, float card_width);
+bool nk_overlay_page_foot(NkUi *ui, const NkOverlayModel *model);
+/* The inner width such a card of at most card_width px gets, before it is opened. */
+float nk_overlay_page_width(const NkOverlayModel *model, float card_width);
 /* The most height a page's card has, in logical px: the window less the prompt
    bar and the page's margins above and below the card. */
 float nk_overlay_card_room(const NkOverlayModel *model);
 /* Closes the card and the page, then draws the prompt bar. */
 void nk_overlay_page_end(NkUi *ui, const char *hint, const NkUiPromptItem *prompts,
                          size_t count);
+/* The same for a page that is read, with BACK as its only button: there is no control to move
+   between, so while the card has more than it shows, up and down scroll it and the bar says so. */
+void nk_overlay_page_end_read(NkUi *ui);
 /* The status line over a card's title: marker, a space, then the text, in caps; cut to 159
    bytes on a whole UTF-8 sequence. A muted eyebrow without a marker is nk_ui_eyebrow. */
 void nk_overlay_eyebrow(NkUi *ui, NkUiId id, const char *marker, const char *text,

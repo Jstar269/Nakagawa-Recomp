@@ -660,6 +660,10 @@ void nk_ui_set_layout_debug(NkUi *ui, bool enabled);
    this after nk_ui_end, so it does not turn the panel on again. */
 bool nk_ui_layout_debug(const NkUi *ui);
 NkUiId nk_ui_focused(const NkUi *ui);
+/* The up or down move of this frame's nk_ui_begin that found no control that way, else
+   NK_UI_DIR_NONE. A card whose words scroll above its buttons scrolls by it, so the arrow keys
+   and a D-pad reach them too, not only the wheel, a drag and the right stick (#6056). */
+NkUiNavDir nk_ui_move_ended(const NkUi *ui);
 /* Whether something floats over rect (logical px) in the last frame: it declared a modal card
    (nk_ui_begin_modal), or an overlay (nk_ui_begin_overlay) laid out over any part of rect.
    Read after nk_ui_end. */

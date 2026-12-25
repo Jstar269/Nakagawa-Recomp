@@ -40,17 +40,26 @@ static void dialog_text(NkUi *ui, const char *title, const char *body, float inn
     nk_ui_text(ui, DIALOG_ID_BODY, body, &body_style);
 }
 
-static bool actions_begin(NkUi *ui) {
+/* The buttons, in the card's foot: in view under words that scroll. */
+static bool actions_begin(NkUi *ui, const NkOverlayModel *model) {
     NkUiLayout row = nk_overlay_layout(NK_UI_LAYOUT_ROW, nk_overlay_fit(), nk_overlay_fit(),
                                        NK_UI_SPACE_3);
+    if (!nk_overlay_page_foot(ui, model)) return false;
     row.padding_top = NK_UI_SPACE_1;
-    return nk_ui_begin_container(ui, DIALOG_ID_ACTIONS, &row, NULL);
+    if (nk_ui_begin_container(ui, DIALOG_ID_ACTIONS, &row, NULL)) return true;
+    nk_ui_end_container(ui);
+    return false;
+}
+
+static void actions_end(NkUi *ui) {
+    nk_ui_end_container(ui); /* the row */
+    nk_ui_end_container(ui); /* the foot */
 }
 
 NkOverlayAction nk_overlay_page_quit(NkUi *ui, NkOverlayState *state, const NkOverlayModel *model) {
     const NkUiTheme *theme = nk_ui_theme(ui);
     NkOverlayAction result = nk_overlay_action(NK_OVERLAY_ACT_NONE, 0);
-    float inner = nk_overlay_page_begin(ui, model, 560.0f);
+    float inner = nk_overlay_page_begin_footed(ui, model, 560.0f);
     bool go_back = false;
     if (inner <= 0.0f) return result;
     if (model->saving) {
@@ -59,13 +68,13 @@ NkOverlayAction nk_overlay_page_quit(NkUi *ui, NkOverlayState *state, const NkOv
                            theme->warning);
         dialog_text(ui, NK_UI_STR(OVERLAY_QUIT_SAVING_TITLE), NK_OVERLAY_STR(model, OVERLAY_QUIT_SAVING_BODY),
                     inner);
-        if (actions_begin(ui)) {
+        if (actions_begin(ui, model)) {
             if (nk_ui_button(ui, NK_OVERLAY_ID_RESUME, NK_OVERLAY_STR(model, OVERLAY_BUTTON_RESUME),
                              NK_UI_BUTTON_PRIMARY)) {
                 result = nk_overlay_action(NK_OVERLAY_ACT_RESUME, 0);
             }
             if (nk_ui_button(ui, NK_OVERLAY_ID_QUIT_STAY, NK_UI_STR(OVERLAY_BUTTON_BACK), 0u)) go_back = true;
-            nk_ui_end_container(ui);
+            actions_end(ui);
         }
     } else {
         char title[192];
@@ -77,7 +86,7 @@ NkOverlayAction nk_overlay_page_quit(NkUi *ui, NkOverlayState *state, const NkOv
         nk_overlay_eyebrow(ui, DIALOG_ID_EYEBROW, DIALOG_MARK_TRIANGLE, NK_UI_STR(OVERLAY_QUIT_EYEBROW),
                            theme->warning);
         dialog_text(ui, title, NK_UI_STR(OVERLAY_QUIT_BODY), inner);
-        if (actions_begin(ui)) {
+        if (actions_begin(ui, model)) {
             if (nk_ui_button(ui, NK_OVERLAY_ID_QUIT_STAY, NK_UI_STR(OVERLAY_QUIT_STAY), NK_UI_BUTTON_PRIMARY)) {
                 result = nk_overlay_action(NK_OVERLAY_ACT_RESUME, 0);
             }
@@ -85,7 +94,7 @@ NkOverlayAction nk_overlay_page_quit(NkUi *ui, NkOverlayState *state, const NkOv
                              NK_UI_BUTTON_DANGER | NK_UI_BUTTON_NOT_DEFAULT)) {
                 result = nk_overlay_action(NK_OVERLAY_ACT_QUIT, 0);
             }
-            nk_ui_end_container(ui);
+            actions_end(ui);
         }
     }
     if (go_back || (result.kind == NK_OVERLAY_ACT_NONE &&
@@ -101,7 +110,7 @@ NkOverlayAction nk_overlay_page_pad_lost(NkUi *ui, NkOverlayState *state,
                                          const NkOverlayModel *model) {
     const NkUiTheme *theme = nk_ui_theme(ui);
     NkOverlayAction result = nk_overlay_action(NK_OVERLAY_ACT_NONE, 0);
-    float inner = nk_overlay_page_begin(ui, model, 560.0f);
+    float inner = nk_overlay_page_begin_footed(ui, model, 560.0f);
     if (inner <= 0.0f) return result;
     if (model->pad_connected) {
         nk_overlay_eyebrow(ui, DIALOG_ID_EYEBROW, DIALOG_MARK_DOT,
@@ -113,7 +122,7 @@ NkOverlayAction nk_overlay_page_pad_lost(NkUi *ui, NkOverlayState *state,
                            NK_OVERLAY_STR(model, OVERLAY_PAD_LOST_EYEBROW), theme->warning);
         dialog_text(ui, NK_UI_STR(OVERLAY_PAD_LOST_TITLE), NK_OVERLAY_STR(model, OVERLAY_PAD_LOST_BODY), inner);
     }
-    if (actions_begin(ui)) {
+    if (actions_begin(ui, model)) {
         if (nk_ui_button(ui, NK_OVERLAY_ID_PAD_RESUME, NK_OVERLAY_STR(model, OVERLAY_BUTTON_RESUME),
                          NK_UI_BUTTON_PRIMARY)) {
             result = nk_overlay_action(NK_OVERLAY_ACT_RESUME, 0);
@@ -121,7 +130,7 @@ NkOverlayAction nk_overlay_page_pad_lost(NkUi *ui, NkOverlayState *state,
         if (nk_ui_button(ui, NK_OVERLAY_ID_PAD_MENU, NK_OVERLAY_STR(model, OVERLAY_PAD_LOST_MENU), 0u)) {
             nk_overlay_go(state, NK_OVERLAY_SCREEN_MENU, 0u);
         }
-        nk_ui_end_container(ui);
+        actions_end(ui);
     }
     /* Back goes to the menu, never into the game: a paused game stays paused. */
     if (result.kind == NK_OVERLAY_ACT_NONE && nk_ui_take_event(ui, NK_UI_EV_BACK, NULL)) {

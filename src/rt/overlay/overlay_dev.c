@@ -41,7 +41,9 @@
 #define PROFILE_ID_NOTE PROFILE_ID(0x007006u)
 #define PROFILE_ID_EMPTY PROFILE_ID(0x007007u)
 #define PROFILE_ID_ROW PROFILE_ID(0x007100u)    /* + 4 per row */
-#define PROFILE_ID_ROW_SPAN 0x100u
+#define PROFILE_ID_ROW_SPAN 0x80u
+#define PROFILE_ID_VALUE PROFILE_ID(0x007180u)  /* + 1 per row */
+#define PROFILE_ID_VALUE_SPAN 0x80u
 #define PROFILE_ID_BAR PROFILE_ID(0x007200u)    /* + 8 per bar, + part */
 #define PROFILE_ID_BAR_SPAN 0x800u
 
@@ -49,8 +51,15 @@
 #define DEV_PICTURE_W 480.0f
 #define DEV_PICTURE_H 272.0f
 #define DEV_COLUMN_W 340.0f
+/* A card too narrow for both gives the rows what their longest value needs and the picture
+   the rest. */
+#define DEV_COLUMN_MIN_W 276.0f
+#define DEV_PICTURE_ROOM_W 240.0f
+#define DEV_PICTURE_MIN_W 96.0f
 #define PROFILE_GRAPH_H 48.0f
 #define PROFILE_BAR_W 8.0f
+#define PROFILE_LABEL_W 120.0f
+#define PROFILE_ROW_H 18.0f
 
 static const uint32_t k_formats[] = {0u, 1u, 2u, 3u, NK_OVERLAY_VRAM_DEPTH16};
 #define FORMAT_COUNT (sizeof(k_formats) / sizeof(k_formats[0]))
@@ -297,6 +306,8 @@ NkOverlayAction nk_overlay_page_vram(NkUi *ui, NkOverlayState *state, const NkOv
     bool moved = false;
     float inner;
     float picture;
+    float column;
+    float gap;
     char text[96];
     int change;
     bool captures = vram != NULL && vram->captures != NULL && vram->capture_count > 0u;
@@ -325,14 +336,18 @@ NkOverlayAction nk_overlay_page_vram(NkUi *ui, NkOverlayState *state, const NkOv
     }
     inner = nk_overlay_page_begin(ui, model, 920.0f);
     if (inner <= 0.0f) return result;
-    picture = inner - DEV_COLUMN_W - NK_UI_SPACE_6;
+    gap = inner >= DEV_COLUMN_W + NK_UI_SPACE_6 + DEV_PICTURE_ROOM_W ? NK_UI_SPACE_6 : NK_UI_SPACE_3;
+    column = inner - gap - DEV_PICTURE_ROOM_W;
+    if (column > DEV_COLUMN_W) column = DEV_COLUMN_W;
+    if (column < DEV_COLUMN_MIN_W) column = DEV_COLUMN_MIN_W;
+    picture = inner - column - gap;
     if (picture > DEV_PICTURE_W) picture = DEV_PICTURE_W;
-    if (picture < 240.0f) picture = 240.0f;
+    if (picture < DEV_PICTURE_MIN_W) picture = DEV_PICTURE_MIN_W;
     nk_ui_eyebrow(ui, DEV_ID_EYEBROW, NK_UI_STR(OVERLAY_DEV_EYEBROW));
     nk_ui_text_role(ui, DEV_ID_TITLE, NK_UI_STR(OVERLAY_VRAM_TITLE), NK_UI_TYPE_TITLE, theme->paper);
     {
         NkUiLayout body = nk_overlay_layout(NK_UI_LAYOUT_ROW, nk_overlay_grow(), nk_overlay_fit(),
-                                            NK_UI_SPACE_6);
+                                            gap);
         if (nk_ui_begin_container(ui, DEV_ID_BODY, &body, NULL)) {
             NkUiLayout rows = nk_overlay_layout(NK_UI_LAYOUT_COLUMN, nk_overlay_grow(),
                                                 nk_overlay_fit(), NK_UI_SPACE_1);
@@ -481,19 +496,16 @@ static void profile_bar(NkUi *ui, size_t index, const float *parts) {
 
 NkOverlayAction nk_overlay_page_profile(NkUi *ui, NkOverlayState *state,
                                         const NkOverlayModel *model) {
-    static const NkUiPromptItem prompts[] = {
-        {NK_UI_PROMPT_ACT_CONFIRM, NK_UI_STR(OVERLAY_PROMPT_SELECT)},
-        {NK_UI_PROMPT_ACT_BACK, NK_UI_STR(OVERLAY_PROMPT_BACK)}
-    };
     const NkUiTheme *theme = nk_ui_theme(ui);
     const NkOverlayProfile *profile = model->profile;
     NkOverlayAction result = nk_overlay_action(NK_OVERLAY_ACT_NONE, 0);
     size_t rows = profile != NULL ? profile->row_count : 0u;
     size_t bars = profile != NULL ? profile->bar_count : 0u;
+    bool back = false;
     float inner;
     if (rows > NK_OVERLAY_PROFILE_ROWS) rows = NK_OVERLAY_PROFILE_ROWS;
     if (bars > NK_OVERLAY_PROFILE_BARS) bars = NK_OVERLAY_PROFILE_BARS;
-    inner = nk_overlay_page_begin(ui, model, 760.0f);
+    inner = nk_overlay_page_begin_footed(ui, model, 760.0f);
     if (inner <= 0.0f) return result;
     nk_ui_eyebrow(ui, PROFILE_ID_EYEBROW, NK_OVERLAY_STR(model, OVERLAY_DEV_EYEBROW));
     nk_ui_text_role(ui, PROFILE_ID_TITLE, NK_UI_STR(OVERLAY_PROFILE_TITLE), NK_UI_TYPE_TITLE, theme->paper);
@@ -507,19 +519,30 @@ NkOverlayAction nk_overlay_page_profile(NkUi *ui, NkOverlayState *state,
             for (size_t i = 0; i < rows; ++i) {
                 NkUiId id = (NkUiId)(PROFILE_ID_ROW + (NkUiId)i * 4u);
                 NkUiLayout row = nk_overlay_layout(NK_UI_LAYOUT_ROW, nk_overlay_grow(),
-                                                   nk_overlay_fixed(18.0f), NK_UI_SPACE_3);
-                NkUiLayout cell = nk_overlay_layout(NK_UI_LAYOUT_ROW, nk_overlay_fixed(120.0f),
-                                                    nk_overlay_fit(), 0.0f);
+                                                   nk_overlay_fit(), NK_UI_SPACE_3);
+                NkUiLayout cell = nk_overlay_layout(NK_UI_LAYOUT_ROW,
+                                                    nk_overlay_fixed(PROFILE_LABEL_W),
+                                                    nk_overlay_fixed(PROFILE_ROW_H), 0.0f);
+                float value_w = inner - PROFILE_LABEL_W - NK_UI_SPACE_3;
+                NkUiTextStyle value = nk_ui_type(NK_UI_TYPE_DATA, theme->paper);
                 const NkOverlayProfileRow *r = &profile->rows[i];
                 row.align_y = NK_UI_ALIGN_CENTER;
+                row.height.min = PROFILE_ROW_H;
+                cell.align_y = NK_UI_ALIGN_CENTER;
+                value.wrap = true;
                 if (!nk_ui_begin_container(ui, id, &row, NULL)) continue;
                 if (nk_ui_begin_container(ui, (NkUiId)(id + 1u), &cell, NULL)) {
                     nk_ui_text_role(ui, (NkUiId)(id + 2u), r->label != NULL ? r->label : "",
                                     NK_UI_TYPE_BODY_S, theme->muted);
                     nk_ui_end_container(ui);
                 }
-                nk_ui_text_role(ui, (NkUiId)(id + 3u), r->value != NULL ? r->value : "",
-                                NK_UI_TYPE_DATA, theme->paper);
+                /* A value longer than what the label leaves goes on in the next line. */
+                cell.width = nk_overlay_fixed(value_w > 1.0f ? value_w : 1.0f);
+                cell.height = nk_overlay_fit();
+                if (nk_ui_begin_container(ui, (NkUiId)(PROFILE_ID_VALUE + (NkUiId)i), &cell, NULL)) {
+                    nk_ui_text(ui, (NkUiId)(id + 3u), r->value != NULL ? r->value : "", &value);
+                    nk_ui_end_container(ui);
+                }
                 nk_ui_end_container(ui);
             }
             nk_ui_end_container(ui);
@@ -547,10 +570,13 @@ NkOverlayAction nk_overlay_page_profile(NkUi *ui, NkOverlayState *state,
         note.wrap = true;
         nk_ui_text(ui, PROFILE_ID_NOTE, profile->note, &note);
     }
-    if (nk_ui_button(ui, NK_OVERLAY_ID_PROFILE_BACK, NK_UI_STR(OVERLAY_BUTTON_BACK), 0u) ||
-        nk_ui_take_event(ui, NK_UI_EV_BACK, NULL)) {
+    if (nk_overlay_page_foot(ui, model)) {
+        back = nk_ui_button(ui, NK_OVERLAY_ID_PROFILE_BACK, NK_UI_STR(OVERLAY_BUTTON_BACK), 0u);
+        nk_ui_end_container(ui);
+    }
+    if (back || nk_ui_take_event(ui, NK_UI_EV_BACK, NULL)) {
         nk_overlay_go(state, NK_OVERLAY_SCREEN_MENU, NK_OVERLAY_ID_PROFILE);
     }
-    nk_overlay_page_end(ui, "", prompts, sizeof(prompts) / sizeof(prompts[0]));
+    nk_overlay_page_end_read(ui);
     return result;
 }

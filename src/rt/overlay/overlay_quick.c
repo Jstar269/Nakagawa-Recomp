@@ -27,12 +27,16 @@
 /* Under QUICK_COMPACT_BELOW logical pixels high (the Controls page's split rule), every row
    fits: rows are 48 px with a one-line description, on a wider card so the line holds, and
    QUICK_ROW_GAP_COMPACT apart, so all seven rows of an Enhanced run fit a 960x600 window above the
-   prompt bar (test_overlay_screens checks it). */
+   prompt bar (test_overlay_screens checks it). A description that needs more lines gets them:
+   its row grows and is never cut. */
 #define QUICK_COMPACT_BELOW 720.0f
 #define QUICK_ROW_HEIGHT_COMPACT 48.0f
 #define QUICK_ROW_GAP_COMPACT 2.0f
 #define QUICK_CARD_WIDTH 640.0f
 #define QUICK_CARD_WIDTH_COMPACT 880.0f
+/* In a card with less inner width than this, a description beside the widest control would be a
+   narrow column many lines tall: it goes under both, across the row (#6056). */
+#define QUICK_STACKED_BELOW 580.0f
 #define QUICK_SEGMENT_HEIGHT 30.0f
 #define QUICK_TRACK_RADIUS 9.0f
 
@@ -61,33 +65,64 @@ static NkUiTextStyle row_description_style(const NkUiTheme *theme) {
     return style;
 }
 
-/* Opens a settings row: focusable, filled while focused, with its label and
-   description on the left. Returns true when opened; the caller adds the control
-   and closes it with nk_ui_end_container. */
+/* How the page's rows are laid out in the window it has. */
+typedef enum {
+    ROWS_ROOMY,   /* the label over its description, the control beside them */
+    ROWS_COMPACT, /* the same, in lower rows */
+    ROWS_STACKED  /* the label and the control, the description under both */
+} RowForm;
+
+static void row_description(NkUi *ui, unsigned row, const char *description) {
+    NkUiTextStyle style = row_description_style(nk_ui_theme(ui));
+    nk_ui_text(ui, part_id(row, 2u), nk_ui_frame_text(ui, description), &style);
+}
+
+/* Opens a settings row: focusable, filled while focused, with its label and, unless stacked,
+   its description on the left. Returns true when opened; the caller adds the control
+   and closes it with row_end. */
 static bool row_begin(NkUi *ui, NkUiId id, unsigned row, const char *label,
-                      const char *description, float text_width, bool compact) {
+                      const char *description, RowForm form) {
     const NkUiTheme *theme = nk_ui_theme(ui);
-    NkUiLayout layout = nk_overlay_layout(NK_UI_LAYOUT_ROW, nk_overlay_grow(),
-                                          nk_overlay_fixed(compact ? QUICK_ROW_HEIGHT_COMPACT
-                                                                   : QUICK_ROW_HEIGHT),
+    const bool compact = form != ROWS_ROOMY;
+    NkUiLayout layout = nk_overlay_layout(NK_UI_LAYOUT_ROW, nk_overlay_grow(), nk_overlay_fit(),
                                           NK_UI_SPACE_4);
     NkUiLayout text = nk_overlay_layout(NK_UI_LAYOUT_COLUMN, nk_overlay_grow(),
                                         nk_overlay_fit(), 2.0f);
+    layout.height.min = compact ? QUICK_ROW_HEIGHT_COMPACT : QUICK_ROW_HEIGHT;
     layout.align_y = NK_UI_ALIGN_CENTER;
     layout.padding_left = layout.padding_right = NK_UI_SPACE_4;
     layout.padding_top = layout.padding_bottom = compact ? NK_UI_SPACE_1 : NK_UI_SPACE_2;
-    if (!nk_overlay_row_open(ui, id, &layout)) return false;
+    if (form == ROWS_STACKED) {
+        NkUiLayout head = nk_overlay_layout(NK_UI_LAYOUT_ROW, nk_overlay_grow(), nk_overlay_fit(),
+                                            NK_UI_SPACE_3);
+        layout.direction = NK_UI_LAYOUT_COLUMN;
+        layout.align_y = NK_UI_ALIGN_START;
+        layout.gap = NK_UI_SPACE_1;
+        layout.padding_left = layout.padding_right = NK_UI_SPACE_3;
+        head.align_y = NK_UI_ALIGN_CENTER;
+        if (!nk_overlay_row_open(ui, id, &layout)) return false;
+        if (!nk_ui_begin_container(ui, part_id(row, 4u), &head, NULL)) {
+            nk_ui_end_container(ui);
+            return false;
+        }
+    } else if (!nk_overlay_row_open(ui, id, &layout)) {
+        return false;
+    }
     if (nk_ui_begin_container(ui, part_id(row, 0u), &text, NULL)) {
         NkUiTextStyle label_style = row_label_style(theme);
-        NkUiTextStyle description_style = row_description_style(theme);
         nk_ui_text(ui, part_id(row, 1u), label, &label_style);
-        nk_ui_text(ui, part_id(row, 2u),
-                   nk_ui_text_clamp(ui, description, &description_style, text_width,
-                                    compact ? 1 : 2),
-                   &description_style);
+        if (form != ROWS_STACKED) row_description(ui, row, description);
         nk_ui_end_container(ui);
     }
     return true;
+}
+
+static void row_end(NkUi *ui, unsigned row, const char *description, RowForm form) {
+    if (form == ROWS_STACKED) {
+        nk_ui_end_container(ui); /* the label and the control */
+        row_description(ui, row, description);
+    }
+    nk_ui_end_container(ui);
 }
 
 /* The segmented control: a ground-filled track with one segment per option; the
@@ -141,13 +176,13 @@ static void segmented(NkUi *ui, unsigned row, NkUiId first_option, const char *c
 /* A toggle row: Confirm flips it; right turns it on and left off, and a direction that
    matches the value changes nothing. The action carries 1 for on, 0 for off. */
 static void toggle_row(NkUi *ui, NkUiId id, unsigned row, const char *label,
-                       const char *description, float text_width, bool compact, bool on,
+                       const char *description, RowForm form, bool on,
                        NkOverlayActionKind kind, NkOverlayAction *result) {
     bool focused = nk_ui_button_focused(ui, id);
     NkUiNavDir dir = NK_UI_DIR_NONE;
-    if (row_begin(ui, id, row, label, description, text_width, compact)) {
+    if (row_begin(ui, id, row, label, description, form)) {
         nk_ui_toggle_content(ui, id, NULL, on, false);
-        nk_ui_end_container(ui);
+        row_end(ui, row, description, form);
     }
     switch (nk_overlay_row_input(ui, id, focused, &dir)) {
     case NK_OVERLAY_ROW_STEP:
@@ -167,14 +202,14 @@ static void toggle_row(NkUi *ui, NkUiId id, unsigned row, const char *label,
 /* A segmented row: left and right step along the options and stop at the ends; Confirm
    steps on, wrapping to the first. The action carries the new option's index. */
 static void segmented_row(NkUi *ui, NkUiId id, unsigned row, const char *label,
-                          const char *description, float text_width, bool compact,
+                          const char *description, RowForm form,
                           const char *const *options, int count, int chosen,
                           NkOverlayActionKind kind, NkOverlayAction *result) {
     bool focused = nk_ui_button_focused(ui, id);
     NkUiNavDir dir = NK_UI_DIR_NONE;
-    if (row_begin(ui, id, row, label, description, text_width, compact)) {
+    if (row_begin(ui, id, row, label, description, form)) {
         segmented(ui, row, (NkUiId)(id + 1u), options, count, chosen, focused);
-        nk_ui_end_container(ui);
+        row_end(ui, row, description, form);
     }
     switch (nk_overlay_row_input(ui, id, focused, &dir)) {
     case NK_OVERLAY_ROW_STEP: {
@@ -214,6 +249,8 @@ NkOverlayAction nk_overlay_page_settings(NkUi *ui, NkOverlayState *state,
     bool compact = model->logical_height > 0.0f && model->logical_height < QUICK_COMPACT_BELOW;
     float inner = nk_overlay_page_begin(ui, model,
                                         compact ? QUICK_CARD_WIDTH_COMPACT : QUICK_CARD_WIDTH);
+    const RowForm form = inner < QUICK_STACKED_BELOW ? ROWS_STACKED
+                         : compact ? ROWS_COMPACT : ROWS_ROOMY;
     if (inner <= 0.0f) return result;
     for (int i = 0; i < NK_OVERLAY_SCALING_COUNT; ++i) scalings[i] = nk_overlay_scaling_label(i);
     nk_ui_eyebrow(ui, QUICK_ID_EYEBROW, NK_OVERLAY_STR(model, OVERLAY_SETTINGS_EYEBROW));
@@ -221,20 +258,20 @@ NkOverlayAction nk_overlay_page_settings(NkUi *ui, NkOverlayState *state,
     {
         NkUiLayout rows = nk_overlay_layout(NK_UI_LAYOUT_COLUMN, nk_overlay_grow(),
                                             nk_overlay_fit(),
+                                            form == ROWS_STACKED ? NK_UI_SPACE_2 :
                                             compact ? QUICK_ROW_GAP_COMPACT : NK_UI_SPACE_1);
         if (nk_ui_begin_container(ui, QUICK_ID_ROWS, &rows, NULL)) {
             /* The rows' part ids (the second argument) keep the numbers the first three rows
                had before fullscreen and frame pacing joined, so a page without the new rows
-               lays out exactly as it did. The label column leaves room for the widest
-               control. */
+               lays out exactly as it did. */
             if (model->fullscreen > 0) {
                 toggle_row(ui, NK_OVERLAY_ID_FULLSCREEN, 3u, NK_UI_STR(OVERLAY_SETTINGS_FULLSCREEN),
                            NK_UI_STR(OVERLAY_SETTINGS_FULLSCREEN_DESCRIPTION),
-                           inner - 180.0f, compact, model->fullscreen == 2,
+                           form, model->fullscreen == 2,
                            NK_OVERLAY_ACT_SET_FULLSCREEN, &result);
             }
             segmented_row(ui, NK_OVERLAY_ID_SCALING, 0u, NK_UI_STR(OVERLAY_SETTINGS_SCALING),
-                          NK_UI_STR(OVERLAY_SETTINGS_SCALING_DESCRIPTION), inner - 300.0f, compact, scalings,
+                          NK_UI_STR(OVERLAY_SETTINGS_SCALING_DESCRIPTION), form, scalings,
                           NK_OVERLAY_SCALING_COUNT, scaling, NK_OVERLAY_ACT_SET_SCALING, &result);
             /* The render scale (ge_gpu.h), in an Enhanced or Ace run on the Vulkan renderer: a
                refused change says what the player can do. The option's index is the scale less one. */
@@ -249,7 +286,7 @@ NkOverlayAction nk_overlay_page_settings(NkUi *ui, NkOverlayState *state,
                         ? NK_UI_STR(OVERLAY_SETTINGS_RENDER_SCALE_SAVED_DESCRIPTION)
                         : NK_UI_STR(OVERLAY_SETTINGS_RENDER_SCALE_DESCRIPTION);
                 segmented_row(ui, NK_OVERLAY_ID_RENDER_SCALE, 6u, NK_UI_STR(OVERLAY_SETTINGS_RENDER_SCALE),
-                              description, inner - 300.0f, compact, render_scales,
+                              description, form, render_scales,
                               NK_OVERLAY_RENDER_SCALE_MAX, scale - 1, NK_OVERLAY_ACT_SET_RENDER_SCALE, &pick);
                 if (pick.kind != NK_OVERLAY_ACT_NONE)
                     result = nk_overlay_action(pick.kind, pick.value + 1);
@@ -258,17 +295,17 @@ NkOverlayAction nk_overlay_page_settings(NkUi *ui, NkOverlayState *state,
                 int pacing = model->pacing - 1 < NK_OVERLAY_PACING_COUNT
                     ? model->pacing - 1 : NK_OVERLAY_PACING_PSP;
                 segmented_row(ui, NK_OVERLAY_ID_PACING, 4u, NK_UI_STR(OVERLAY_SETTINGS_PACING),
-                              NK_UI_STR(OVERLAY_SETTINGS_PACING_DESCRIPTION), inner - 300.0f, compact, pacings,
+                              NK_UI_STR(OVERLAY_SETTINGS_PACING_DESCRIPTION), form, pacings,
                               NK_OVERLAY_PACING_COUNT, pacing,
                               NK_OVERLAY_ACT_SET_PACING, &result);
             }
             toggle_row(ui, NK_OVERLAY_ID_HUD, 1u, NK_UI_STR(OVERLAY_SETTINGS_HUD),
-                       NK_UI_STR(OVERLAY_SETTINGS_HUD_DESCRIPTION), inner - 180.0f, compact, model->hud_on,
+                       NK_UI_STR(OVERLAY_SETTINGS_HUD_DESCRIPTION), form, model->hud_on,
                        NK_OVERLAY_ACT_SET_HUD, &result);
             /* The Enhanced speed readout (src/rt/ace.h), in an Enhanced or Ace run that can draw it. */
             if (model->ace_readout > 0) {
                 toggle_row(ui, NK_OVERLAY_ID_READOUT, 2u, NK_UI_STR(OVERLAY_SETTINGS_READOUT),
-                           NK_UI_STR(OVERLAY_SETTINGS_READOUT_DESCRIPTION), inner - 180.0f, compact,
+                           NK_UI_STR(OVERLAY_SETTINGS_READOUT_DESCRIPTION), form,
                            model->ace_readout == 2, NK_OVERLAY_ACT_SET_READOUT, &result);
             }
             /* The texture dump (ge_gpu.h), in an Enhanced or Ace run on the Vulkan renderer: a
@@ -298,7 +335,7 @@ NkOverlayAction nk_overlay_page_settings(NkUi *ui, NkOverlayState *state,
                     description = status;
                 }
                 toggle_row(ui, NK_OVERLAY_ID_TEXDUMP, 5u, NK_UI_STR(OVERLAY_SETTINGS_TEXDUMP), description,
-                           inner - 180.0f, compact, model->texdump == 2,
+                           form, model->texdump == 2,
                            NK_OVERLAY_ACT_SET_TEXDUMP, &result);
             }
             nk_ui_end_container(ui);

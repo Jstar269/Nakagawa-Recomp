@@ -450,6 +450,10 @@ bool nk_overlay_system_choice(const char *choice, bool system) {
     return system;
 }
 
+/* The most layouts one picture takes: a page's first brings the focused control into view for
+   the one after it, and that one's own place can move it once more. */
+#define HOST_SETTLE_FRAMES 3
+
 /* One laid-out frame of the open pages for an image of pixel_w x pixel_h; NULL when it could
    not be laid out. */
 static const NkUiDrawList *host_frame(NkOverlayHost *host, int pixel_w, int pixel_h,
@@ -461,7 +465,6 @@ static const NkUiDrawList *host_frame(NkOverlayHost *host, int pixel_w, int pixe
     NkUiEvent repeats[8];
     size_t repeat_count;
     const NkUiDrawList *list;
-    NkOverlayScreen before;
     double now_s;
     host->viewport.pixel_w = pixel_w;
     host->viewport.pixel_h = pixel_h;
@@ -497,21 +500,28 @@ static const NkUiDrawList *host_frame(NkOverlayHost *host, int pixel_w, int pixe
         model->logical_height = canvas->logical_h;
     }
     model->pad_connected = nk_ui_input_pad_connected(&host->input.input);
-    before = host->state.screen;
-    nk_ui_begin(host->ui, now_s);
-    {
-        NkOverlayAction chosen = nk_overlay_frame(host->ui, &host->state, model);
+    for (int layouts = 1;; ++layouts) {
+        const NkOverlayScreen before = host->state.screen;
+        const bool opening = host->page_frames < 2;
+        NkOverlayAction chosen;
+        nk_ui_begin(host->ui, now_s);
+        chosen = nk_overlay_frame(host->ui, &host->state, model);
         if (action != NULL) *action = chosen;
+        list = nk_ui_end(host->ui);
+        /* Focus moves by the rectangles of the frame before, so a page needs two frames
+           drawn before it can be navigated, and a focus to give back lands on the next. */
+        if (host->state.screen != before) {
+            host->page_frames = 0;
+            return list;
+        }
+        if (host->page_frames < 2) ++host->page_frames;
+        /* A page that opens is not shown before it has scrolled to its focus: its first picture
+           would have the focused entry below the card's edge (#6056). */
+        if (!opening || list == NULL || chosen.kind != NK_OVERLAY_ACT_NONE ||
+            layouts >= HOST_SETTLE_FRAMES || nk_ui_scroll_settled(host->ui)) {
+            return list;
+        }
     }
-    list = nk_ui_end(host->ui);
-    /* Focus moves by the rectangles of the frame before, so a page needs two frames
-       drawn before it can be navigated, and a focus to give back lands on the next. */
-    if (host->state.screen != before) {
-        host->page_frames = 0;
-    } else if (host->page_frames < 2) {
-        ++host->page_frames;
-    }
-    return list;
 }
 
 bool nk_overlay_host_draw(NkOverlayHost *host, SDL_Renderer *renderer, float display_scale,

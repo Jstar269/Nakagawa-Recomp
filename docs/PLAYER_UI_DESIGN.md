@@ -1286,7 +1286,9 @@ step says the privacy promise once. The left rail below is a design that is not 
   `line_strong` edge, radius 16, 26/28/22 px padding, 14 px gap.
 - The card (`nk_ui_dialog_begin`, also every flow card and the in-game overlay's) is a Clay floating element,
   centred on the area it opens in: it moves nothing on the page, draws over it, and takes the pointer, so nothing
-  under it is hovered or clicked (`test_modal_card_floats`).
+  under it is hovered or clicked (`test_modal_card_floats`). Held to less than 260 px of height, it takes 14 px
+  above and 12 px below its content and an 8 px gap instead (`nk_ui_dialog_space`), so the room goes to the words and
+  the buttons.
 - Order: a status eyebrow in its colour with marker ("▲ CONTROLLER DISCONNECTED · GAME PAUSED"), a `TITLE` that says
   what happened in plain words, a `BODY` `muted` paragraph that says what to do, an optional detail box (ground
   fill, `line`, radius 10, `DATA` lines for paths or codes), then the button row: the recommended action first as
@@ -1303,6 +1305,14 @@ step says the privacy promise once. The left rail below is a design that is not 
 Drawn by the runtime over the frozen game frame under the `scrim` while the game is paused
 (`src/rt/overlay/`, hosted by the pause presenter in `src/rt/gui.c`). No top bar and no waves: one card centred
 16 px from the edges, and the prompt bar along the bottom. The card is the error dialog's (`nk_ui_dialog_begin`).
+
+A game's window opens at 960 x 544 pixels, which is 480 x 272 logical px at a 200 % display scale, so every page must
+work there with a keyboard or a pad's D-pad alone (#6056). A page taller than its card scrolls, never shrinks its text. On a page
+that is read (Controls, Profile and the two dialogs) the buttons stay in view under what scrolls, and an up or down
+move that finds no button scrolls it; the prompt bar then says SCROLL on the first two. Another page opens at its
+top, already scrolled to its focus in its first picture. `test_a_small_window_reaches_everything` in
+`tests/native/test_overlay_screens.c` walks every page at 100, 150 and 200 % and requires each text whole at some step
+and the control in focus whole at every step.
 
 - Menu (480 px card): `GAME PAUSED` eyebrow in `muted`, the game's name in `TITLE` (two lines at most, else
   "Paused"), the disc ID in `DATA` `muted`, then a full-width column of buttons: RESUME (primary, 52 px, the
@@ -1321,11 +1331,13 @@ Drawn by the runtime over the frozen game frame under the `scrim` while the game
   Vulkan renderer; its description says what it saves, or why the last start was refused, and while it is on how
   many files it has saved, why it stopped when it did, and how many textures that change every frame it no longer
   saves. A `FOOTNOTE` says the changes apply now and last until the game closes; the player's Settings keep the
-  saved values. BACK. With all seven rows in a 960 x 600 window BACK starts below the card's edge; focusing it scrolls
+  saved values. A description takes as many lines as it needs; in a card narrower than 580 px inside, it goes under
+  the label and the control, across the row. BACK. With all seven rows in a 960 x 600 window BACK starts below the card's edge; focusing it scrolls
   to it, and Esc goes back from any row.
-- Controls (640 px, or 880 px in two side-by-side tables when the window is under 720 px high and there are more
-  than six rows): a PSP / KEYBOARD / CONTROLLER header in `EYEBROW` and 38 px rows (34 px when split) with `line`
-  dividers; an unbound control shows an em dash. The rows describe the mapping in force: the window's own key
+- Controls (640 px, or 880 px in two side-by-side tables when the window is under 720 px high, there are more
+  than six rows and each binding's cell keeps 120 px): a PSP / KEYBOARD / CONTROLLER header in `EYEBROW` and 38 px rows
+  (34 px in a window under 720 px high, 26 px in a card under 260 px, which leaves out the title the eyebrow already
+  gives) with `line` dividers; a binding longer than its cell goes on in the next line, and an unbound control shows an em dash. The rows describe the mapping in force: the window's own key
   table and the input profile, with the pad's buttons named for its family (A, B, X, Y and LB for an Xbox-style
   pad, Cross and L1 for a PlayStation-style one, the position for an unknown pad), the prompt bar's rule. A
   `FOOTNOTE` points at the player's Settings for remapping. BACK.
@@ -1342,7 +1354,8 @@ Drawn by the runtime over the frozen game frame under the `scrim` while the game
   pad is back, `● CONTROLLER CONNECTED · GAME PAUSED` in `ready`. RESUME (primary) and PAUSE MENU.
 - In a room of Online play or Local play the game goes on behind these pages (#5853). They lie over its moving
   picture, under the same `scrim`, and say `GAME STILL RUNNING` instead of `GAME PAUSED`. RESUME is BACK TO GAME,
-  PAUSE MENU is MENU, and the menu's prompt bar says "The game keeps running while you're in a room." An entry that
+  PAUSE MENU is MENU, and the menu's prompt bar says "The game keeps running while you're in a room." (at the end of
+  the card, where the bar has no room for it). An entry that
   needs a paused game is disabled and says so in its label: `VRAM VIEWER · NOT IN A ROOM`.
 - Input: Esc and the pad's east face button go back a page and resume from the menu; F1 and the pad's Start
   resume from any page. Guide resumes from anywhere. The back action on the controller dialog goes to the menu,
@@ -1539,14 +1552,14 @@ The gates:
    1280 x 800, 1920 x 1200 at 150% and 960 x 600, from synthetic fixture titles only. Compare them with the
    design boards before review.
 4. The in-game overlay's pages have their own gates: `mingw32-make nk-ui-overlay-screens-selftest` (flow, focus,
-   fit at those three sizes, and `tests/fixtures/nk_ui/overlay.golden`; rewrite it with
+   fit at those three sizes and at 960 x 544 at 100, 150 and 200%, and `tests/fixtures/nk_ui/overlay.golden`; rewrite it with
    `build/test_overlay_screens --write-goldens`) and `mingw32-make nk-ui-overlay-host-selftest` (the runtime host on
    SDL3_ttf, the bundled fonts and real key events). `mingw32-make nk-ui-overlay-screens-capture
-   NK_UI_CAPTURE_DIR=<dir>` saves every overlay page, the developer pages included, at those three sizes, drawn as
+   NK_UI_CAPTURE_DIR=<dir>` saves every overlay page, the developer pages included, at all six, drawn as
    the overlay host draws them, for review by eye.
    - The Controls page lays its rows out in two tables side by side on a window under 720 px tall, so all ten
-     show at once. One scrolling list would hide rows that a controller reaches only by focusing them, and the
-     rows are read, not chosen.
+     show at once. A window too narrow for both shows one, which up and down scroll: the rows are read, not chosen, so
+     none takes the focus.
 
 ## Loose ends in the code
 
