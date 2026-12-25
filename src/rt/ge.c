@@ -9998,6 +9998,9 @@ static int ge_state_in_range(void) {
     const int scissor[] = {ge.scis_x1, ge.scis_y1, ge.scis_x2, ge.scis_y2};
     for (size_t i = 0; i < sizeof scissor / sizeof scissor[0]; i++)
         if (scissor[i] < 0 || scissor[i] > 0x3FF) return 0;
+    const int right = ge.scis_x2, bottom = ge.scis_y2;
+    ge_bound_drawing(s_scissor_end, s_region_end);
+    if (ge.scis_x2 != right || ge.scis_y2 != bottom) return 0;
     if (ge.tex_fmt > 0xFu || ge.tex_max_level > 7u) return 0;
     for (size_t i = 0; i < sizeof ge.tex_mip_wlog2; i++)
         if (ge.tex_mip_wlog2[i] > 0xFu || ge.tex_mip_hlog2[i] > 0xFu) return 0;
@@ -10011,6 +10014,8 @@ void ge_state_walk(SrStateIo *io) {
     SR_STATE_FIELD(io, ge);
     SR_STATE_FIELD(io, s_ge_command);
     SR_STATE_FIELD(io, s_ge_inited);
+    SR_STATE_FIELD(io, s_scissor_end);   /* the ends as written; ge has the nearer of the two */
+    SR_STATE_FIELD(io, s_region_end);
     SR_STATE_FIELD(io, s_clut_last_bytes);
     SR_STATE_FIELD(io, s_clut_max_bytes);
     SR_STATE_FIELD(io, s_ge_finish_id);

@@ -1104,7 +1104,7 @@ carries it), **refused** (a capture names it and writes nothing) or **host only*
 | Loaded modules, their images and export links | `s_loaded_modules`, `src/rt/hle.c:2622`; `s_late_imports`, `:156` | refused |
 | Open files, folders, asynchronous operations, the disc drive's timing, the running figure of the Memory Stick's free space | `s_fds`, `src/rt/hle.c:3722`; `s_dirfds`, `:3723`; `s_io_disc_fetches`, `src/rt/hle_io.c:721`; `s_ms_running`, `src/rt/hle_io.c` | refused |
 | Display: scanout, pending latch, VCOUNT | `s_display_active`, `src/rt/hle_display.c:60`; `s_vcount`, `src/rt/hle_route.c:1751` | held (`DISP`) |
-| GE registers, matrices, palette memory, immediate-mode window, depth surface | `ge`, `src/rt/ge.c:211`; `s_ge_command`, `:220`; `s_zbuf`, `:1140`; `s_imm_win`, `:8508` | held (`GE`), software renderer only |
+| GE registers, matrices, palette memory, the ends of the scissor and the drawing region as written, immediate-mode window, depth surface | `ge`, `src/rt/ge.c:211`; `s_ge_command`, `:220`; `s_scissor_end` and `s_region_end`, `src/rt/ge.c`; `s_zbuf`, `:1140`; `s_imm_win`, `:8508` | held (`GE`), software renderer only |
 | GE list queue and callbacks | `s_ge_lists`, `src/rt/hle_route.c:2758`; `s_ge_cb`, `:2247` | held (`GELQ`) with no list in flight; a live list is refused |
 | Pad: sample ring, latch cursor, sampling mode and cycle, the buttons last handed to the guest | `s_ctrl_ring`, `src/rt/hle_input.c:167` to `:187`; `s_ctrl_handed_btn`, `src/rt/hle_input.c` | held (`CTRL`) |
 | Audio channels, SAS voices and noise seed | `s_audio_len`, `src/rt/hle_audio.c:44`; `s_vq_frames`, `:199`; `s_sasv`, `:1080` | refused |

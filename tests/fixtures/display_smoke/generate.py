@@ -3261,17 +3261,19 @@ def _direct_code(at: dict[str, int]) -> _Assembler:
     asm.emit(_i(0x09, ZERO, A1, DISPLAY_WIDTH))
     asm.call("sceDisplaySetMode", _i(0x09, ZERO, A2, DISPLAY_HEIGHT))
     # Set once: an RGBA target, its depth surface, blending half and half, depth test "greater or
-    # equal", through-mode vertices of a colour and a 16-bit position.
+    # equal", through-mode vertices of a colour and a 16-bit position. The drawing region ends inside
+    # the sprites. Each frame's list sends the scissor again and not the region, whose end must hold.
+    scissor_end = 0xD5000000 | (DISPLAY_HEIGHT - 1) << 10 | (DISPLAY_WIDTH - 1)
     store_list(DIRECT_LISTS, [
         0x9C000000, 0x9D040000 | STRIDE, 0xD2000000 | PIXEL_FORMAT,
         0x9E000000 | DIRECT_DEPTH_OFFSET, 0x9F040000 | STRIDE,
-        0xD4000000, 0xD5000000 | (DISPLAY_HEIGHT - 1) << 10 | (DISPLAY_WIDTH - 1),
+        0x15000000, 0x16000000 | 149 << 10 | 319, 0xD4000000, scissor_end,
         0xD6000000, 0xD700FFFF, 0x23000001, 0xDE000007, 0xE7000000,
         0x21000001, 0xDF0000AA, 0xE0808080, 0xE17F7F7F,
         0x12000000 | 1 << 23 | 7 << 2 | 2 << 7, 0x50000001, 0x0F000000, 0x0C000000,
     ])
     store_list(DIRECT_FRAME_LIST, [
-        0x10000000 | (DIRECT_VERTICES >> 24) << 16, 0x01000000 | (DIRECT_VERTICES & 0xFFFFFF),
+        scissor_end, 0x10000000 | (DIRECT_VERTICES >> 24) << 16, 0x01000000 | (DIRECT_VERTICES & 0xFFFFFF),
         0x04000000 | 6 << 16 | 2, 0x0F000000, 0x0C000000,
     ])
     asm.li(A0, DIRECT_LISTS)
