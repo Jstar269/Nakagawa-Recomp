@@ -380,11 +380,11 @@ endif
 endif
 # NK_APP_IDENTITY_KEY ("" for a default build) is what the identity stamps in mk/pipeline.mk
 # hold, so a changed identity rebuilds the player and the version resources.
-# The extracted HST archive tree has a title-specific extracted-data census
-# (HST: 56,672 files). The generic build has no census (0 = disabled); a
-# title-configured build carries the expectation via runtime_bindings
-# (expected_data_file_count) validated from the title manifest. See
-# tools/title_manifest.py, tools/title_runtime_config.py and docs/PORTING.md C-2.
+# An extracted-data file-count census is title data, not a Makefile define. The
+# generic build has no census (0 = disabled); a title manifest may set one through
+# runtime_bindings.expected_data_file_count, validated from the manifest. The
+# checked-in HST manifest sets none. See tools/title_manifest.py,
+# tools/title_runtime_config.py and docs/PORTING.md C-2.
 LDFLAGS ?= $(SDL3_LDFLAGS) $(if $(VULKAN_SDK),-L"$(VULKAN_SDK)/Lib" -L"$(VULKAN_SDK)/lib",)
 # Optional per-package linker map. Kept separate from LDFLAGS so package builds
 # can request it without replacing the SDK/library search paths.
