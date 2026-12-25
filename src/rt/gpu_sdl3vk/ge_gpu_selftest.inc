@@ -11756,6 +11756,7 @@ int gegpu_selftest_init_left(void) {
     n += s_dpool_tex != VK_NULL_HANDLE; n += s_dpool_fix != VK_NULL_HANDLE; n += s_tnl_dpool != VK_NULL_HANDLE;
     n += s_dpool_rmw != VK_NULL_HANDLE; n += s_rmw_zbuf != VK_NULL_HANDLE; n += s_rmw_zbuf_mem != VK_NULL_HANDLE;
     n += s_vs != VK_NULL_HANDLE; n += s_fs != VK_NULL_HANDLE; n += s_fs_rmw != VK_NULL_HANDLE;
+    n += s_fs_nokill != VK_NULL_HANDLE;
     n += s_vs_tnl != VK_NULL_HANDLE; n += s_snapimg != VK_NULL_HANDLE; n += s_snapimg_mem != VK_NULL_HANDLE;
     n += s_snap_view != VK_NULL_HANDLE; n += s_dst_set != VK_NULL_HANDLE; n += s_white != VK_NULL_HANDLE;
     n += s_white_mem != VK_NULL_HANDLE; n += s_white_view != VK_NULL_HANDLE; n += s_white_smp != VK_NULL_HANDLE;
@@ -16980,6 +16981,619 @@ static int coherence_run_pipeline_clear_prewarm(int warm, int retry) {
         ok &= passed;
     }
     return ok;
+}
+
+/* kill-variants (#2578): the discard-free pipelines of SR_GPU_KILL_VARIANTS=1.
+ *  - The rule against ge.c: for every function, reference and mask of the alpha test,
+ *    alpha_test_may_fail is 1 exactly when ge_alpha_test_compare rejects some alpha.
+ *  - The module: no instruction of it ends a fragment.
+ *  - The border of every test, drawn: each cell is one PSP state on one side of it. It draws with the
+ *    switch off and on, and both frames must be the same bytes and equal ge.c's; the pipelines it used
+ *    must be of the kind the cell names, and a cell whose test drops pixels must really drop some, or
+ *    it would prove nothing. at-ge-0 (GEQUAL, reference 0) must also equal the untested draw.
+ * The case turns the switch on and off itself, so it runs whatever SR_GPU_KILL_VARIANTS says. */
+enum { KV_KEEPS, KV_DROPS, KV_COULD };   /* no kill possible; kills some here; could, kills none here */
+static int coherence_run_kill_variants(void) {
+    const char *name = "kill-variants";
+    unsigned long wrong = 0;
+    for (uint32_t func = 0; func < 8u; func++)
+        for (uint32_t mask = 0; mask < 256u; mask++)
+            for (uint32_t ref = 0; ref < 256u; ref++) {
+                const uint32_t atest = func | ref << 8 | mask << 16;
+                int rejects = 0;
+                for (int a = 0; a < 256 && !rejects; a++) rejects = !ge_alpha_test_compare(atest, a);
+                if (alpha_test_may_fail(atest) == rejects) continue;
+                if (!wrong++)
+                    fprintf(stderr, "gpu coherence selftest [%s]: FAIL alpha test %06x: ge.c rejects %d, the rule "
+                            "says %d\n", name, atest, rejects, alpha_test_may_fail(atest));
+            }
+    if (wrong) return 0;
+
+    static const struct { struct gr_cell c; int kind; } k_cells[] = {
+#define KV_SPRITE GR_K_SPRITE, 3u, GR_T_8888, GR_D_PATTERN, 0u, 0x9aff7f20u
+#define KV_XTRI GR_K_XTRI, 3u, GR_T_8888, GR_D_PATTERN, 0u, 0x9aff7f20u
+        { {"untested",      KV_SPRITE, {0xdbff8007u}}, KV_KEEPS },                 /* the test is off */
+        { {"at-ge-0",       KV_SPRITE, {0x22000001u, 0xdbff0007u}}, KV_KEEPS },
+        { {"at-ge-1",       KV_SPRITE, {0x22000001u, 0xdbff0107u}}, KV_COULD },
+        { {"at-ge-80",      KV_SPRITE, {0x22000001u, 0xdbff8007u}}, KV_DROPS },
+        { {"at-ge-masked0", KV_SPRITE, {0x22000001u, 0xdb0ff007u}}, KV_KEEPS },
+        { {"at-always",     KV_SPRITE, {0x22000001u, 0xdbff8001u}}, KV_KEEPS },
+        { {"at-never",      KV_SPRITE, {0x22000001u, 0xdbff8000u}}, KV_DROPS },
+        { {"at-gt-0",       KV_SPRITE, {0x22000001u, 0xdbff8006u}}, KV_DROPS },
+        { {"at-lt-ff",      KV_SPRITE, {0x22000001u, 0xdb80ff04u}}, KV_DROPS },
+        { {"at-le-ff",      KV_SPRITE, {0x22000001u, 0xdbffff05u}}, KV_KEEPS },
+        { {"at-le-fe",      KV_SPRITE, {0x22000001u, 0xdbff8005u}}, KV_DROPS },
+        { {"at-eq-nomask",  KV_SPRITE, {0x22000001u, 0xdb008002u}}, KV_KEEPS },
+        { {"at-ne-nomask",  KV_SPRITE, {0x22000001u, 0xdb008003u}}, KV_DROPS },
+        { {"at-never-565",  GR_K_SPRITE, 0u, GR_T_8888, GR_D_PATTERN, 0u, 0x9aff7f20u,
+                            {0x22000001u, 0xdbff8000u}}, KV_DROPS },
+        { {"ct-always",     KV_SPRITE, {0x27000001u, 0xd8000001u, 0xd9800000u, 0xda800000u}}, KV_KEEPS },
+        { {"ct-equal",      KV_SPRITE, {0x27000001u, 0xd8000002u, 0xd9800000u, 0xda800000u}}, KV_DROPS },
+        { {"ct-notequal",   KV_SPRITE, {0x27000001u, 0xd8000003u, 0xd9800000u, 0xda800000u}}, KV_DROPS },
+        { {"ct-never",      KV_SPRITE, {0x27000001u, 0xd8000000u, 0xd9800000u, 0xda800000u}}, KV_DROPS },
+        { {"st-always",     KV_SPRITE, {0x24000001u, 0xdcff8001u, 0xdd040000u}}, KV_KEEPS },
+        { {"st-ge-keep",    KV_SPRITE, {0x24000001u, 0xdcff8007u, 0xdd040000u}}, KV_DROPS },
+        { {"st-ge-invert",  KV_SPRITE, {0x24000001u, 0xdcff8007u, 0xdd040003u}}, KV_KEEPS },
+        { {"st-never-keep", KV_SPRITE, {0x24000001u, 0xdcff8000u, 0xdd040000u}}, KV_DROPS },
+        { {"st-never-zero", KV_SPRITE, {0x24000001u, 0xdcff8000u, 0xdd040001u}}, KV_KEEPS },
+        { {"lo-xor",        KV_SPRITE, {0x28000001u, 0xe6000006u}}, KV_COULD },
+        { {"clear",         GR_K_CLEAR, 3u, GR_T_8888, GR_D_PATTERN, 0u, 0x5ac3a50fu,
+                            {0xd3000701u, 0x22000001u, 0xdbff8000u}}, KV_KEEPS },   /* clear skips the alpha test */
+        /* Transform mode: every fragment's depth is 32768. */
+        { {"zr-full",       KV_XTRI, {0x1e000000u, 0xd6000000u, 0xd700ffffu}}, KV_KEEPS },
+        { {"zr-min-1",      KV_XTRI, {0x1e000000u, 0xd6000001u, 0xd700ffffu}}, KV_COULD },
+        { {"zr-max-fffe",   KV_XTRI, {0x1e000000u, 0xd6000000u, 0xd700fffeu}}, KV_COULD },
+        { {"zr-below",      KV_XTRI, {0x1e000000u, 0xd6000000u, 0xd7007fffu}}, KV_DROPS },
+        { {"zr-above",      KV_XTRI, {0x1e000000u, 0xd6008001u, 0xd700ffffu}}, KV_DROPS },
+        { {"zr-clear-below", KV_XTRI, {0xd3000301u, 0xd6000000u, 0xd7007fffu}}, KV_DROPS },
+        { {"zr-through",    KV_SPRITE, {0xd6000000u, 0xd7007fffu}}, KV_KEEPS },      /* through mode has no range */
+#undef KV_SPRITE
+#undef KV_XTRI
+    };
+    const char *env = getenv("SR_GPU_KILL_VARIANTS");
+    char keep[16] = "";
+    if (env) snprintf(keep, sizeof keep, "%s", env);
+    GeState saved = *s_ge;
+    uint32_t blocks = 0x08700000u, tex[GR_T_COUNT];
+    for (uint32_t t = 0; t < (uint32_t)GR_T_COUNT; t++) {
+        tex[t] = blocks;
+        blocks += (gr_texture(t, (uint8_t *)SR_HOST(blocks)) + 15u) & ~15u;
+    }
+    gr_clut((uint8_t *)SR_HOST(blocks));
+    uint32_t untested[GR_N];
+    memset(untested, 0, sizeof untested);
+    int ok = pcache_set_env("SR_GPU_KILL_VARIANTS", "1");
+    prewarm_stop();            /* its worker reads the module released below */
+    pcache_drop_pipelines();   /* so the census counts this case's own pipelines */
+    kill_variants_release();
+    kill_variants_init();
+    if (!s_kill_variants) {
+        fprintf(stderr, "gpu coherence selftest [%s]: FAIL the discard-free module was not made\n", name);
+        ok = 0;
+    }
+    const size_t words = sizeof(k_frag_spv) / sizeof(k_frag_spv[0]);
+    uint32_t *w = (uint32_t *)malloc(sizeof(k_frag_spv));
+    if (w) memcpy(w, k_frag_spv, sizeof(k_frag_spv));
+    const int kills = w ? spv_count_kills(w, words) : -1, dropped = w ? spv_drop_kills(w, words) : -1;
+    if (kills < 1 || dropped != kills || spv_count_kills(w, words) != 0) {
+        fprintf(stderr, "gpu coherence selftest [%s]: FAIL the module holds %d discards, %d were left out, %d "
+                "remain\n", name, kills, dropped, w ? spv_count_kills(w, words) : -1);
+        ok = 0;
+    }
+    if (w) w[SPV_HEADER_WORDS] &= 0xFFFFu;   /* an instruction of no words: refused, never walked */
+    if (w && spv_count_kills(w, words) != -1) ok = 0;
+    free(w);
+    unsigned free_cells = 0;
+    for (size_t i = 0; ok && i < sizeof(k_cells) / sizeof(k_cells[0]); i++) {
+        const struct gr_cell *c = &k_cells[i].c;
+        const int kind = k_cells[i].kind;
+        uint32_t ref[GR_N], off[GR_N], on[GR_N];
+        unsigned long long fell = 0, fell_on = 0;
+        int sync = 0, sync_on = 0;
+        const int had = s_kill_variants;
+        int done = gr_vk_draw(c, 0, tex, blocks, ref, &fell, &sync);
+        s_kill_variants = 0;
+        done = done && gr_vk_draw(c, 1, tex, blocks, off, &fell, &sync);
+        s_kill_variants = had;
+        const unsigned long long free0 = s_cnt_nokill_draws, kill0 = s_cnt_kill_draws;
+        done = done && gr_vk_draw(c, 1, tex, blocks, on, &fell_on, &sync_on);
+        const unsigned long long free_n = s_cnt_nokill_draws - free0, kill_n = s_cnt_kill_draws - kill0;
+        if (i == 0) memcpy(untested, on, sizeof untested);
+        /* A batch the interlock draws has its own module and is counted as neither. */
+        const int rmw = s_dst_interlock && (c->w[0] == 0x24000001u || c->w[0] == 0x28000001u);
+        const int kind_ok = rmw ? !free_n && !kill_n : kind == KV_KEEPS ? free_n && !kill_n : kill_n && !free_n;
+        unsigned differ = 0, off_differ = 0, held = 0;
+        for (uint32_t p = 0; p < GR_N; p++) {
+            differ += on[p] != off[p];
+            off_differ += on[p] != ref[p];
+            held += ref[p] == (c->psm == 3u ? gr_dst(c, p) : (uint32_t)(uint16_t)gr_dst(c, p));
+        }
+        const int same = strcmp(c->name, "at-ge-0") != 0 || !memcmp(untested, on, sizeof untested);
+        if (!done || sync != GEGPU_SYNC_OK || sync_on != GEGPU_SYNC_OK || fell || fell_on || differ ||
+            off_differ || !kind_ok || !same || (kind == KV_DROPS && !held)) {
+            fprintf(stderr, "gpu coherence selftest [%s/%s]: FAIL drawn=%d sync=%d,%d fallback=%llu,%llu; %u of %u "
+                    "pixels differ from the switch off, %u from ge.c; %u kept the background; batches without a "
+                    "discard %llu, with one %llu (want %s)%s\n", name, c->name, done, sync, sync_on, fell, fell_on,
+                    differ, GR_N, off_differ, held, free_n, kill_n,
+                    rmw ? "neither: the interlock" : kind == KV_KEEPS ? "without" : "with",
+                    same ? "" : "; it is not the untested draw's frame");
+            ok = 0;
+        }
+        free_cells += free_n != 0;
+    }
+    int census = 0;
+    for (int i = 0; i < s_pipe_n; i++) census += s_pipes[i].key.nokill;
+    if (ok && (!census || (unsigned long)census != s_cnt_nokill_pipes)) {
+        fprintf(stderr, "gpu coherence selftest [%s]: FAIL %d pipelines carry the discard-free key, %lu were counted\n",
+                name, census, s_cnt_nokill_pipes);
+        ok = 0;
+    }
+    /* Back to the environment's own choice, with no pipeline left that names the released module. */
+    pcache_drop_pipelines();
+    kill_variants_release();
+    ok = pcache_set_env("SR_GPU_KILL_VARIANTS", env ? keep : NULL) && ok;
+    kill_variants_init();
+    *s_ge = saved;
+    coherence_reset_targets();
+    ge_set_gpu_hooks(&k_hooks);
+    if (ok)
+        printf("gpu coherence selftest: PASS %-22s %u states, %u without a discard through %d pipelines, frames "
+               "equal to the switch off and to ge.c; %d discards left out of the module\n", name,
+               (unsigned)(sizeof(k_cells) / sizeof(k_cells[0])), free_cells, census, dropped);
+    return ok;
+}
+
+/* One picture of the start-up check through ge.c: its PSP state as a list, with the check's texture and
+ * destination, into px (RGBA8). The window's x and y are 0 in the 4x4 dither matrix, as the check's. */
+static int startup_ge_c(int cell, uint32_t px[GR_N]) {
+    static const struct gr_cell k_cells[START_CELLS] = {
+#define ST_SPRITE(psm) GR_K_SPRITE, psm, GR_T_8888, GR_D_PATTERN, 0u, 0xffffffffu
+        {"texture", ST_SPRITE(3u), {0u}},
+        {"dither",  ST_SPRITE(0u), {0x20000001u}},
+        {"alpha",   ST_SPRITE(3u), {0x22000001u, 0xdb000000u | START_ATEST}},
+        {"depth",   ST_SPRITE(3u), {0x23000001u, 0xde000007u, 0xe7000000u}},
+        {"blend",   ST_SPRITE(3u), {0x21000001u, 0xdf000032u}},
+        {"stencil", ST_SPRITE(3u), {0x24000001u, 0xdc000000u | START_STEST, 0xdd000000u | START_SOP, 0x21000001u}},
+#undef ST_SPRITE
+    };
+    const struct gr_cell *c = &k_cells[cell];
+    const uint32_t list = 0x08600000u, vtx = 0x08604000u, tex_at = 0x08700000u, fb = 0x04000000u + GR_FB_OFFSET;
+    uint32_t tex[GR_T_COUNT] = { 0 };
+    tex[GR_T_8888] = tex_at;
+    coherence_reset_targets();
+    coherence_reset_depths();
+    uint16_t *zbuf = ge_zbuf_ptr();
+    if (!zbuf || ge_zbuf_stride() != GR_STRIDE) return 0;
+    for (uint32_t i = 0; i < GR_N; i++) {
+        const uint32_t x = GR_WX + i % GR_WW, y = GR_WY + i / GR_WW, at = y * GR_STRIDE + x;
+        const uint32_t d = fb_pack(start_dst((uint32_t)cell * GR_N + i), c->psm);
+        MEM_W32(tex_at + i * 4u, start_texel(i));
+        if (c->psm == 3u) MEM_W32(fb + at * 4u, d);
+        else MEM_W16(fb + at * 2u, (uint16_t)d);
+        zbuf[at] = i % GR_WW < GR_WW / 2u ? 65535u : 0u;
+    }
+    ge_zbuf_note_external_write();
+    (void)gr_vertices(c, (uint32_t *)SR_HOST(vtx));
+    (void)gr_list(c, vtx, tex, 0u, (uint32_t *)SR_HOST(list));
+    ge_set_gpu_hooks(NULL);
+    const int done = ge_run_list(list, 0) == 0;
+    ge_set_gpu_hooks(&k_hooks);
+    for (uint32_t i = 0; i < GR_N; i++) {
+        const uint32_t at = (GR_WY + i / GR_WW) * GR_STRIDE + GR_WX + i % GR_WW;
+        px[i] = fb_unpack(c->psm == 3u ? MEM_R32(fb + at * 4u) : (uint32_t)MEM_R16(fb + at * 2u), c->psm);
+    }
+    return done;
+}
+
+/* startup-check (#2578): the pictures SR_GPU_STARTUP_CHECK compares with are ge.c's, pixel for pixel;
+ * this device draws them; one changed pixel in any of them is found, by that picture's name; the check
+ * leaves guest VRAM, the caches and the counters as they were; and an unknown value of the switch checks
+ * nothing and says so. `--startup-check fail` (gegpu_selftest_startup_fail) is the way back. */
+static int coherence_run_startup_check(void) {
+    const char *name = "startup-check";
+    _Static_assert(START_W == GR_WW && START_H == GR_WH, "a picture of the check is a raster cell's window");
+    const char *env = getenv("SR_GPU_STARTUP_CHECK");
+    char keep[16] = "";
+    if (env) snprintf(keep, sizeof keep, "%s", env);
+    int ok = 1;
+    if (!ge_zbuf_ptr() || ge_zbuf_stride() != GR_STRIDE) {   /* a first list gives ge.c the cells' depth surface */
+        const struct gr_cell seed = {"seed", GR_K_CLEAR, 3u, GR_T_8888, GR_D_PATTERN, 0u, 0u, {0xd3000701u}};
+        const uint32_t none[GR_T_COUNT] = { 0 };
+        uint32_t px[GR_N];
+        unsigned long long fell = 0;
+        int sync = 0;
+        ok = gr_vk_draw(&seed, 0, none, 0u, px, &fell, &sync);
+    }
+    GeState saved = *s_ge;
+    for (int cell = 0; ok && cell < START_CELLS; cell++) {
+        uint32_t px[GR_N];
+        unsigned bad = 0, drawn = 0;
+        ok = startup_ge_c(cell, px);
+        for (uint32_t i = 0; ok && i < GR_N; i++) {
+            const uint32_t at = (uint32_t)cell * GR_N + i, want = start_expect(at);
+            drawn += px[i] != start_dst(at);
+            if (px[i] != want && !bad++)
+                fprintf(stderr, "gpu coherence selftest [%s/%s]: pixel %u: ge.c drew %08x, the check expects %08x\n",
+                        name, k_start_names[cell], i, px[i], want);
+        }
+        const int tests = cell == START_ALPHA || cell == START_DEPTH || cell == START_STENCIL;
+        if (!ok || bad || !drawn || (tests && drawn == GR_N)) {
+            fprintf(stderr, "gpu coherence selftest [%s/%s]: FAIL %u of %u pixels differ from ge.c, which drew %u\n",
+                    name, k_start_names[cell], bad, GR_N, drawn);
+            ok = 0;
+        }
+    }
+    *s_ge = saved;
+    coherence_reset_targets();
+
+    const uint64_t vram0 = nk_pcache_fnv1a64(0, SR_HOST(0x04000000u), 0x00200000u);
+    const GeGpuReplayStats stats0 = s_replay_stats;
+    const GeGpuCpuProfileStats prof0 = s_cpu_profile_stats;
+    const uint64_t serial0 = s_submit_serial;
+    const unsigned long made0 = s_pcache_creates, submits0 = s_cnt_submit;
+    const int pipes0 = s_pipe_n, texs0 = s_tex_n;
+    double best = 0.0;
+    ok = pcache_set_env("SR_GPU_STARTUP_CHECK", "1") && ok;
+    for (int run = 0; ok && run < 3; run++) {
+        const uint64_t t0 = SDL_GetTicksNS();
+        const int good = startup_check();
+        const double ms = (double)(SDL_GetTicksNS() - t0) / 1e6;
+        if (!run || ms < best) best = ms;
+        if (!good || !strstr(s_selftest_start_line, "6 pictures are right")) {
+            fprintf(stderr, "gpu coherence selftest [%s]: FAIL this device's pictures: %s", name, s_selftest_start_line);
+            ok = 0;
+        }
+    }
+    for (int cell = 0; ok && cell < START_CELLS; cell++) {
+        s_selftest_start_corrupt = cell * (int)GR_N + 37 + 1;
+        const int good = startup_check();
+        s_selftest_start_corrupt = 0;
+        char want[64];
+        snprintf(want, sizeof want, "draws wrongly (%s: 1 of 64 pixels)", k_start_names[cell]);
+        if (good || !strstr(s_selftest_start_line, want)) {
+            fprintf(stderr, "gpu coherence selftest [%s/%s]: FAIL one wrong pixel gave %d: %s", name,
+                    k_start_names[cell], good, s_selftest_start_line);
+            ok = 0;
+        }
+    }
+    if (ok && (!pcache_set_env("SR_GPU_STARTUP_CHECK", "maybe") || !startup_check() ||
+               !strstr(s_selftest_start_line, "refused"))) {
+        fprintf(stderr, "gpu coherence selftest [%s]: FAIL an unknown value: %s", name, s_selftest_start_line);
+        ok = 0;
+    }
+    ok = pcache_set_env("SR_GPU_STARTUP_CHECK", env ? keep : NULL) && ok;
+    if (vram0 != nk_pcache_fnv1a64(0, SR_HOST(0x04000000u), 0x00200000u) || memcmp(&stats0, &s_replay_stats, sizeof stats0) ||
+        memcmp(&prof0, &s_cpu_profile_stats, sizeof prof0) || serial0 != s_submit_serial || made0 != s_pcache_creates ||
+        submits0 != s_cnt_submit || pipes0 != s_pipe_n || texs0 != s_tex_n) {
+        fprintf(stderr, "gpu coherence selftest [%s]: FAIL the check changed guest VRAM, a cache or a counter\n", name);
+        ok = 0;
+    }
+    if (ok)
+        printf("gpu coherence selftest: PASS %-22s %d pictures equal ge.c's and this device's, a wrong pixel found in "
+               "each, nothing else changed; %.1f ms\n", name, START_CELLS, best);
+    return ok;
+}
+
+/* `--startup-check fail`: gegpu_init has refused this device on a pretended wrong picture. The renderer
+ * must have said so in one line, hold no object and leave ge.c without hooks, so the software renderer
+ * draws the run: a list drawn now lands in guest VRAM. gui.c reports the failed init as the software GE
+ * and shows its notice, as for any renderer that did not start. With the switch off the same device
+ * starts and says nothing of the check. */
+int gegpu_selftest_startup_fail(int started) {
+    const int held = gegpu_selftest_init_left();
+    const int hooks = ge_get_gpu_hooks() != NULL;
+    const int said = strstr(s_selftest_start_line, "SR_GPU_STARTUP_CHECK=fail") != NULL &&
+                     strstr(s_selftest_start_line, "drawn in software") != NULL;
+    /* gr_vk_draw's own steps, without the hooks it puts back */
+    const struct gr_cell c = {"software", GR_K_CLEAR, 3u, GR_T_8888, GR_D_PATTERN, 0u, 0x5ac3a50fu, {0xd3000701u}};
+    const uint32_t none[GR_T_COUNT] = { 0 }, list = 0x08600000u, vtx = 0x08604000u;
+    (void)gr_vertices(&c, (uint32_t *)SR_HOST(vtx));
+    (void)gr_list(&c, vtx, none, 0u, (uint32_t *)SR_HOST(list));
+    unsigned drawn = 0;
+    if (ge_run_list(list, 0) == 0)
+        for (uint32_t i = 0; i < GR_N; i++)
+            drawn += MEM_R32(0x04000000u + GR_FB_OFFSET + ((GR_WY + i / GR_WW) * GR_STRIDE + GR_WX + i % GR_WW) * 4u) == c.vcol;
+    s_selftest_start_line[0] = 0;
+    const int off = pcache_set_env("SR_GPU_STARTUP_CHECK", "0") && gegpu_init() && !s_selftest_start_line[0];
+    gegpu_shutdown();
+    if (started || held || hooks || !said || drawn != GR_N || !off) {
+        fprintf(stderr, "gpu coherence selftest: FAIL startup-fail started=%d, objects held=%d, hooks set=%d, the line "
+                "said=%d, the software renderer drew %u of %u pixels, starts with the check off=%d\n", started, held,
+                hooks, said, drawn, GR_N, off);
+        return 0;
+    }
+    puts("gpu coherence selftest: PASS startup-fail a pretended wrong picture left the run to the software renderer, "
+         "with one line; with the check off the device starts");
+    return 1;
+}
+
+/* ---- pipelines made ahead (SR_GPU_PREWARM=1, #2578) --------------------------------------------
+ *   pipeline-prewarm-cold    no list yet: a scene makes its pipelines as its draws need them, and the
+ *                            frames' hash goes to DIR/cache/gegpu/prewarm-frames.txt. Shutdown writes the list.
+ *   pipeline-prewarm-warm    the worker makes the listed pipelines; once it is done the same scene must
+ *                            make none on this thread, take every one, and give the same frames.
+ *   pipeline-prewarm-exit    exit() while the worker makes a pipeline: it is joined before older exit handlers run.
+ *   pipeline-prewarm-reject  every kind of refused list, the switches, a key of each field out of range, and
+ *                            a scene drawn while the worker stands in the middle of its first pipeline: the
+ *                            draws make their own without waiting. */
+
+/* Part of the blend matrix, and two stencil cells: on the interlock path they take its pipelines, one
+ * with the depth test in the pipeline and one with it in the shader. *hash: every frame read back. */
+static int prewarm_scene(int blends, uint64_t *hash) {
+    static const struct gr_cell k_cells[2] = {
+        {"st-keep", GR_K_SPRITE, 3u, GR_T_8888, GR_D_PATTERN, 0u, 0x9aff7f20u, {0x24000001u, 0xdcff8007u, 0xdd040000u}},
+        {"st-keep-z", GR_K_SPRITE, 3u, GR_T_8888, GR_D_PATTERN, 0u, 0x9aff7f20u,
+         {0x24000001u, 0xdcff8007u, 0xdd040000u, 0x23000001u, 0xe7000000u}},
+    };
+    uint32_t tex[GR_T_COUNT] = { 0 };
+    tex[GR_T_8888] = 0x08700000u;
+    (void)gr_texture(GR_T_8888, (uint8_t *)SR_HOST(0x08700000u));
+    *hash = 0;
+    int ok = !blends || pcache_scene(1u, hash);
+    GeState saved = *s_ge;
+    for (int i = 0; ok && i < 2; i++) {
+        uint32_t px[GR_N];
+        unsigned long long fell = 0;
+        int sync = 0;
+        ok = gr_vk_draw(&k_cells[i], 1, tex, 0u, px, &fell, &sync) && sync == GEGPU_SYNC_OK && !fell;
+        *hash = nk_pcache_fnv1a64(*hash, px, sizeof px);
+    }
+    *s_ge = saved;
+    coherence_reset_targets();
+    return ok;
+}
+
+/* The worker has left every job of the list: 1, or 0 after 60 seconds. */
+static int prewarm_wait_done(void) {
+    for (int ms = 0; ms < 60000; ms += 2) {
+        int open = 0;
+        for (int i = 0; i < s_prewarm_n; i++) {
+            const int st = atomic_load(&s_prewarm_jobs[i].state);
+            open += st == PREWARM_QUEUED || st == PREWARM_MAKING;
+        }
+        if (!open) return 1;
+        SDL_Delay(2);
+    }
+    return 0;
+}
+
+static int prewarm_ref_path(char *out, size_t n) {
+    char ref[4200];
+    if (!pcache_ref_path(ref, sizeof ref)) return 0;
+    const size_t dir = strlen(ref) - strlen("cold-frames.txt");
+    return snprintf(out, n, "%.*sprewarm-frames.txt", (int)dir, ref) < (int)n;
+}
+
+static int coherence_run_prewarm(int warm) {
+    const char *name = warm ? "pipeline-prewarm-warm" : "pipeline-prewarm-cold";
+    char ref[4200];
+    if (!s_prewarm || !prewarm_ref_path(ref, sizeof ref) || (s_prewarm_n > 0) != warm) {
+        fprintf(stderr, "gpu coherence selftest [%s]: FAIL prewarm on=%d with %d keys (run with --pipeline-cache DIR "
+                        "--prewarm 1, cold and then warm)\n", name, s_prewarm, s_prewarm_n);
+        return 0;
+    }
+    if (warm && !prewarm_wait_done()) {
+        fprintf(stderr, "gpu coherence selftest [%s]: FAIL the worker did not finish\n", name);
+        return 0;
+    }
+    const unsigned long creates0 = s_pcache_creates;
+    const uint64_t ns0 = s_pcache_create_ns;
+    uint64_t hash = 0;
+    if (!prewarm_scene(1, &hash)) {
+        fprintf(stderr, "gpu coherence selftest [%s]: FAIL the scene did not run\n", name);
+        return 0;
+    }
+    const unsigned long creates = s_pcache_creates - creates0;
+    const double ms = (double)(s_pcache_create_ns - ns0) / 1e6;
+    unsigned long long cold_hash = hash;
+    unsigned long cold = creates;
+    FILE *f = nk_fopen_utf8(ref, warm ? "r" : "w");
+    int io = f && (warm ? fscanf(f, "%llx %lu", &cold_hash, &cold) == 2
+                        : fprintf(f, "%016llx %lu\n", (unsigned long long)hash, creates) > 0);
+    if (f) io = fclose(f) == 0 && io;
+    const int rmw = s_rmw_pipe_n[0] && s_rmw_pipe_n[1];
+    const int right = warm ? !creates && s_prewarm_used == cold && !s_prewarm_late
+                           : creates > 0 && !s_prewarm_used && !s_prewarm_late;
+    if (!io || !right || cold_hash != hash || rmw != (s_dst_interlock && !s_depth32)) {
+        fprintf(stderr, "gpu coherence selftest [%s]: FAIL the draws made %lu pipelines and took %lu made ahead (%lu "
+                        "came first); the cold run made %lu; frames %016llx against %016llx; interlock pipelines %d and "
+                        "%d; reference file %s\n", name, creates, s_prewarm_used, s_prewarm_late, cold,
+                (unsigned long long)hash, cold_hash, s_rmw_pipe_n[0], s_rmw_pipe_n[1], io ? "ok" : "failed");
+        return 0;
+    }
+    if (warm)
+        printf("gpu coherence selftest: PASS %-22s the draws made no pipeline and took %lu made ahead, frames identical "
+               "to the cold run\n", name, s_prewarm_used);
+    else
+        printf("gpu coherence selftest: PASS %-22s the draws made %lu pipelines in %.1f ms, frames %016llx\n", name,
+               creates, ms, (unsigned long long)hash);
+    return 1;
+}
+
+/* Opens the list again over `file` (NULL: as it is) with no pipeline left but the clear's. */
+static int prewarm_reopen(const uint8_t *file, size_t n) {
+    const char *why = NULL;
+    prewarm_close(0);
+    pcache_drop_pipelines();
+    for (int m = 0; m < 2; m++) {
+        for (int i = 0; i < s_rmw_pipe_n[m]; i++) vkDestroyPipeline(s_dev, s_rmw_pipes[m][i].pipe, NULL);
+        s_rmw_pipe_n[m] = 0;
+    }
+    if (file && !nk_pcache_write_file(s_prewarm_path, file, n, &why)) return 0;
+    prewarm_open();
+    return 1;
+}
+
+static int prewarm_reject_cell(const char *cell, const uint8_t *file, size_t n, int want_on, int want_discard,
+                               uint64_t want_hash) {
+    const unsigned long discards0 = s_prewarm_discards;
+    uint64_t hash = 0;
+    const int opened = file || !want_discard ? prewarm_reopen(file, n) : 0;
+    const unsigned long creates0 = s_pcache_creates;
+    const int drew = opened && prewarm_scene(0, &hash);
+    if (!drew || s_prewarm != want_on || s_prewarm_n || s_prewarm_thread || s_pcache_creates == creates0 ||
+        s_prewarm_discards - discards0 != (unsigned long)want_discard || hash != want_hash) {
+        fprintf(stderr, "gpu coherence selftest [pipeline-prewarm-reject]: FAIL %s: drew %d, on %d (want %d), %d keys, "
+                        "%lu pipelines made by draws, discarded %lu (want %d), frames %016llx (want %016llx)\n", cell, drew,
+                s_prewarm, want_on, s_prewarm_n, s_pcache_creates - creates0, s_prewarm_discards - discards0,
+                want_discard, (unsigned long long)hash, (unsigned long long)want_hash);
+        return 0;
+    }
+    printf("gpu coherence selftest: PASS %-24s %-22s the run went on\n", "pipeline-prewarm-reject", cell);
+    return 1;
+}
+
+/* Every field one past its last value, and the pairs no run uses. */
+static int prewarm_ranges_ok(void) {
+    const PrewarmRec zero = { .key = { .zfunc = VK_COMPARE_OP_ALWAYS, .cmask = 15u } };
+    static const struct { uint8_t at, top; } k_field[] = {
+        { offsetof(PrewarmRec, key.blend_on), 1 }, { offsetof(PrewarmRec, key.srcf), 14 },
+        { offsetof(PrewarmRec, key.dstf), 14 },    { offsetof(PrewarmRec, key.eq), 4 },
+        { offsetof(PrewarmRec, key.cull), 3 },     { offsetof(PrewarmRec, key.ztest), 1 },
+        { offsetof(PrewarmRec, key.zwrite), 1 },   { offsetof(PrewarmRec, key.zfunc), 7 },
+        { offsetof(PrewarmRec, key.cmask), 15 },   { offsetof(PrewarmRec, key.tnl), 1 },
+        { offsetof(PrewarmRec, key.azero), 1 },    { offsetof(PrewarmRec, key.zbias), 2 },
+        { offsetof(PrewarmRec, key.nokill), 1 },   { offsetof(PrewarmRec, rmw), 2 },
+    };
+    _Static_assert(sizeof k_field / sizeof k_field[0] == sizeof(PrewarmRec), "every byte of a record has its range");
+    int ok = prewarm_rec_valid(&zero);
+    for (size_t i = 0; i < sizeof k_field / sizeof k_field[0]; i++)
+        for (int v = 0; v < 256; v++) {
+            PrewarmRec r = zero;
+            ((uint8_t *)&r)[k_field[i].at] = (uint8_t)v;
+            if (prewarm_rec_valid(&r) == (v <= k_field[i].top)) continue;
+            fprintf(stderr, "gpu coherence selftest [pipeline-prewarm-reject]: FAIL byte %zu of a key takes %d\n", i, v);
+            ok = 0;
+        }
+    PrewarmRec r = zero;
+    r.key.zbias = 1u; r.key.zwrite = 1u; ok = ok && !prewarm_rec_valid(&r);
+    r = zero; r.rmw = 1u; r.key.blend_on = 1u; ok = ok && !prewarm_rec_valid(&r);
+    r = zero; r.rmw = 1u; r.key.nokill = 1u;   ok = ok && !prewarm_rec_valid(&r);
+    return ok;
+}
+
+static int coherence_run_prewarm_reject(void) {
+    const char *name = "pipeline-prewarm-reject";
+    uint64_t small = 0, hash = 0, want = 0;
+    if (!s_prewarm || !prewarm_ranges_ok() || !prewarm_scene(1, &want) || !prewarm_scene(0, &small) || s_pipe_n < 4) {
+        fprintf(stderr, "gpu coherence selftest [%s]: FAIL prewarm is off (run with --pipeline-cache DIR --prewarm 1), "
+                        "a key's range is wrong or the scene did not run\n", name);
+        return 0;
+    }
+    PrewarmRec recs[64];
+    uint32_t count = 0;
+    /* The first key is one the scene draws with (entry 0 is gegpu_init's clear): the held worker makes it. */
+    for (int i = 0; i < s_pipe_n && count < 60u; i++) count = prewarm_put(recs, count, &s_pipes[(i + 1) % s_pipe_n].key, 0);
+    for (int m = 0; m < 2; m++)
+        for (int i = 0; i < s_rmw_pipe_n[m] && count < 64u; i++) count = prewarm_put(recs, count, &s_rmw_pipes[m][i].key, 1 + m);
+    const uint32_t rec = (uint32_t)sizeof(PrewarmRec);
+    size_t n = 0, on = 0, sn = 0, wn = 0, bn = 0;
+    NkPcacheKey other = s_pcache_key, shaders = s_pcache_key;
+    other.driver_version += 1u;
+    shaders.shader_set ^= 1u;
+    uint8_t *good = nk_pkeys_pack(&s_pcache_key, recs, rec, count, &n);
+    uint8_t *driver = nk_pkeys_pack(&other, recs, rec, count, &on);
+    uint8_t *set = nk_pkeys_pack(&shaders, recs, rec, count, &sn);
+    uint8_t *wide = nk_pkeys_pack(&s_pcache_key, recs, rec + 1u, count / 2u, &wn);
+    PrewarmRec saved = recs[1];
+    recs[1].key.cull = 200u;
+    uint8_t *range = nk_pkeys_pack(&s_pcache_key, recs, rec, count, &bn);
+    recs[1] = saved;
+    uint8_t *old = good ? (uint8_t *)malloc(n) : NULL, *corrupt = good ? (uint8_t *)malloc(n) : NULL;
+    static const uint8_t foreign[96] = { 'P', 'K', 3, 4 };
+    int ok = good && driver && set && wide && range && old && corrupt;
+    if (ok) {
+        memcpy(old, good, n);
+        nk_pcache_put32(old + 8, NK_PKEYS_SCHEMA - 1u);
+        memcpy(corrupt, good, n);
+        corrupt[n - 1] ^= 1u;
+        ok = prewarm_reject_cell("foreign file", foreign, sizeof foreign, 1, 1, small) &&
+             prewarm_reject_cell("cut file", good, n - 1u, 1, 1, small) &&
+             prewarm_reject_cell("old schema", old, n, 1, 1, small) &&
+             prewarm_reject_cell("corrupt data", corrupt, n, 1, 1, small) &&
+             prewarm_reject_cell("another driver", driver, on, 1, 1, small) &&
+             prewarm_reject_cell("other shaders", set, sn, 1, 1, small) &&
+             prewarm_reject_cell("another key size", wide, wn, 1, 1, small) &&
+             prewarm_reject_cell("key out of range", range, bn, 1, 1, small);
+        const char *why = NULL;
+        ok = ok && nk_pcache_write_file(s_prewarm_path, good, n, &why);   /* a good list the switches must not read */
+        ok = ok && pcache_set_env("SR_GPU_NO_PREWARM", "1") &&
+             prewarm_reject_cell("SR_GPU_NO_PREWARM=1", NULL, 0, 0, 0, small);
+        ok = pcache_set_env("SR_GPU_NO_PREWARM", NULL) && ok;
+        ok = ok && pcache_set_env("SR_GPU_PREWARM", "0") && prewarm_reject_cell("switch off", NULL, 0, 0, 0, small);
+        ok = pcache_set_env("SR_GPU_PREWARM", "1") && ok;
+    }
+    /* The worker stands in MAKING while the scene draws: this thread claims the rest and waits for nothing. */
+    if (ok) {
+        atomic_store(&s_selftest_prewarm_hold, 1);
+        ok = prewarm_reopen(NULL, 0) && s_prewarm_thread;
+        for (int ms = 0; ok && ms < 10000 && atomic_load(&s_selftest_prewarm_hold) != 2; ms++) SDL_Delay(1);
+        const unsigned long creates0 = s_pcache_creates;
+        const int drew = ok && atomic_load(&s_selftest_prewarm_hold) == 2 && prewarm_scene(1, &hash);
+        const unsigned long creates = s_pcache_creates - creates0;
+        const int held = atomic_load(&s_selftest_prewarm_hold) == 2;
+        prewarm_stop();
+        if (!drew || !held || hash != want || s_prewarm_used || s_prewarm_late != creates || !creates || s_prewarm_made != 1) {
+            fprintf(stderr, "gpu coherence selftest [%s]: FAIL draws before the worker: drew %d, worker held %d, %lu "
+                            "pipelines made, %lu taken, %lu came first, the worker made %d, frames %016llx (want %016llx)\n",
+                    name, drew, held, creates, s_prewarm_used, s_prewarm_late, s_prewarm_made,
+                    (unsigned long long)hash, (unsigned long long)want);
+            ok = 0;
+        } else {
+            printf("gpu coherence selftest: PASS %-24s %-22s %lu draws made their own pipeline and waited for none\n",
+                   name, "draws before the worker", creates);
+        }
+    }
+    /* And the good list loads again: each refusal above was for its own reason. */
+    if (ok) {
+        ok = prewarm_reopen(good, n) && prewarm_wait_done() && prewarm_scene(1, &hash) && hash == want &&
+             (uint32_t)s_prewarm_n == count && s_prewarm_used > 0 && !s_prewarm_late;
+        if (!ok) fprintf(stderr, "gpu coherence selftest [%s]: FAIL the good list did not load again\n", name);
+        else printf("gpu coherence selftest: PASS %-24s %-22s loaded again, %d keys, %lu taken\n", name, "good file",
+                    s_prewarm_n, s_prewarm_used);
+    }
+    free(corrupt); free(old); free(range); free(wide); free(set); free(driver); free(good);
+    return ok;
+}
+
+/* A run that ends by exit() with the worker inside a pipeline: this handler was registered before the
+ * worker's own, as gui_shutdown and the driver's exit code are, so it runs after it and must find no worker. */
+static int s_prewarm_exit_armed;
+static void prewarm_exit_check(void) {
+    if (!s_prewarm_exit_armed) return;   /* the case failed before its exit(), and said so */
+    const int running = s_prewarm_thread != NULL;
+    if (running) fprintf(stderr, "gpu coherence selftest [pipeline-prewarm-exit]: FAIL the worker still runs when the "
+                                 "exit handlers before its own run\n");
+    else printf("gpu coherence selftest: PASS %-24s %-22s the worker was joined first\n", "pipeline-prewarm-exit", "exit()");
+    fflush(NULL);
+    if (running) abort();   /* a failed status; exit(0) goes on otherwise */
+}
+
+static int coherence_run_prewarm_exit(void) {
+    const char *name = "pipeline-prewarm-exit";
+    uint64_t hash = 0;
+    if (!s_prewarm || s_prewarm_n || !prewarm_scene(1, &hash) || s_pipe_n < 2) {
+        fprintf(stderr, "gpu coherence selftest [%s]: FAIL the scene did not run, or prewarm is off or found a list (run "
+                        "with --prewarm 1 and a --pipeline-cache DIR no run has used)\n", name);
+        return 0;
+    }
+    PrewarmRec recs[8];
+    uint32_t count = 0;
+    /* Entry 0 is gegpu_init's clear, which is there already. */
+    for (int i = 1; i < s_pipe_n && count < 8u; i++) count = prewarm_put(recs, count, &s_pipes[i].key, 0);
+    size_t n = 0;
+    uint8_t *good = nk_pkeys_pack(&s_pcache_key, recs, (uint32_t)sizeof(PrewarmRec), count, &n);
+    atomic_store(&s_selftest_prewarm_hold, 1);
+    int held = good && atexit(prewarm_exit_check) == 0 && prewarm_reopen(good, n) && s_prewarm_thread;
+    free(good);
+    for (int ms = 0; held && ms < 10000 && atomic_load(&s_selftest_prewarm_hold) != 2; ms++) SDL_Delay(1);
+    if (held && atomic_load(&s_selftest_prewarm_hold) == 2) {
+        s_prewarm_exit_armed = 1;
+        exit(0);   /* a failure in prewarm_exit_check still fails the run */
+    }
+    fprintf(stderr, "gpu coherence selftest [%s]: FAIL no worker stands in a pipeline\n", name);
+    prewarm_stop();
+    return 0;
 }
 
 /* Clears through all-or-nothing pixel masks, one per framebuffer format: the GPU draws them
@@ -22329,6 +22943,12 @@ static int coherence_selftest_cases(void) {
         if (strcmp(only, "pipeline-cache-warm") == 0) return coherence_run_pipeline_cache(1);
         if (strcmp(only, "pipeline-cache-reject") == 0) return coherence_run_pipeline_cache_reject();
         if (strcmp(only, "pipeline-minmax") == 0) return coherence_run_pipeline_minmax();
+        if (strcmp(only, "kill-variants") == 0) return coherence_run_kill_variants();
+        if (strcmp(only, "startup-check") == 0) return coherence_run_startup_check();
+        if (strcmp(only, "pipeline-prewarm-cold") == 0) return coherence_run_prewarm(0);
+        if (strcmp(only, "pipeline-prewarm-warm") == 0) return coherence_run_prewarm(1);
+        if (strcmp(only, "pipeline-prewarm-reject") == 0) return coherence_run_prewarm_reject();
+        if (strcmp(only, "pipeline-prewarm-exit") == 0) return coherence_run_prewarm_exit();
         if (strcmp(only, "pipeline-clear-prewarm-cold") == 0) return coherence_run_pipeline_clear_prewarm(0, 0);
         if (strcmp(only, "pipeline-clear-prewarm-warm") == 0) return coherence_run_pipeline_clear_prewarm(1, 0);
         if (strcmp(only, "pipeline-clear-prewarm-retry") == 0) return coherence_run_pipeline_clear_prewarm(0, 1);
@@ -22493,6 +23113,8 @@ static int coherence_selftest_cases(void) {
     if (!coherence_run_psp_sample_points()) ok = 0;
     if (!coherence_run_psp_raster()) ok = 0;
     if (!coherence_run_psp_dxt()) ok = 0;
+    if (!coherence_run_kill_variants()) ok = 0;   /* #2578 */
+    if (!coherence_run_startup_check()) ok = 0;
     if (!coherence_run_clear_masks()) ok = 0;
     if (!coherence_run_sprite_scaled()) ok = 0;
     if (!coherence_run_uv_edge_clamp()) ok = 0;

@@ -218,7 +218,8 @@ Enabled with `SR_GPU_GE=1`. Implementation:
   flush + guest-VRAM writeback. Hooks defined in `src/rt/ge_shared.h`.
 - `pipeline_cache.h` — the on-disk Vulkan pipeline cache (#2149): the file's header (GPU,
   driver, pipeline cache UUID and shader set), its checks, and the atomic write. `ge_gpu.c`
-  loads it at start and saves it at exit; `pipeline_cache_selftest.c` checks every refusal.
+  loads it at start and saves it at exit; `pipeline_cache_selftest.c` checks every refusal. The list of
+  pipeline keys `SR_GPU_PREWARM=1` keeps beside it has the same header and checks.
 - `shaders/psp.vert`, `shaders/psp.frag` — compiled by glslc (`GLSLC` in the Makefile)
   into `psp_{vert,frag}.inc` at build time.
 - `shaders/psp_tnl.vert` — the GPU transform-and-lighting vertex stage (`SR_GPU_TNL=1`, #318), a GLSL
@@ -845,6 +846,36 @@ presents and compare with the rule.
   (on by default; `on` or `1` keep it, any other value is refused). One start line says
   whether the file was loaded, absent or discarded and why; one exit line says whether it was
   saved and how long pipeline creation took.
+- `SR_GPU_KILL_VARIANTS=1` — discard-free pipelines (#2578), off by default; unset it to go back. A
+  shader that may discard keeps many GPUs from finishing the depth test before it runs, so a batch
+  whose PSP state can drop no pixel is drawn with a module that has no discard. `frag_may_kill` decides
+  from the state alone: the depth range is the whole 0-65535 or the draw is in through mode; the alpha
+  test is off or passes every alpha (ALWAYS, GEQUAL 0, LEQUAL the mask, EQUAL under an empty mask);
+  there is no color test and no logic operation; and the stencil test is off, ALWAYS, or stores on a
+  fail. The module is the embedded `psp_frag.inc` with each `OpKill` replaced by `OpUnreachable` at
+  start, so it needs no shader file of its own. The interlock variant (`psp_frag_rmw.inc`) has none:
+  the batches it draws keep their discards. The picture is the same bytes either way
+  (`gpu-coherence-selftest`, `kill-variants` and the whole suite with the switch on). One start line
+  and one exit line give the counts.
+- `SR_GPU_STARTUP_CHECK=1` — the start-up check (#2578), off by default; unset it or set `0` to skip
+  it. Before the first frame the GPU draws six 16x4 pictures into an image of the check's own (a
+  texture, the dither onto a 5650 target, the alpha test, the depth test, a fixed-function blend, and a
+  stencil test with a blend on this run's destination-read path) and each is compared with what `ge.c`
+  gives: equal, or within 2 per channel for the fixed-function blend. When one differs the renderer
+  prints one line, does not start, and the run goes on with the software renderer and the notice it
+  shows for any renderer that did not start. A good device logs one line with the time. `fail` pretends
+  a wrong picture; another value is refused and nothing is checked. The check touches no guest memory,
+  cache or counter; one that cannot run says so and decides nothing.
+- `SR_GPU_PREWARM=1` — pipelines made ahead (#2578), off by default; `SR_GPU_NO_PREWARM=1` keeps it off
+  whatever this says. The keys of the pipelines a title used are kept in
+  `gegpu-<vendor>-<device>-<disc ID>.vkpk` beside the pipeline cache, behind the same header and checks
+  (GPU, driver, shader set, size, checksum) and a schema of its own, and every field of every key is
+  checked before use. At the next start one low-priority worker thread makes them while the game loads. A
+  draw takes a finished pipeline, and makes its own when the worker has not finished it: it never waits.
+  The renderer's shutdown and a run that ends by `exit()` join the worker before anything it uses goes
+  (`docs/ARCHITECTURE.md`, "Runtime host-thread audit"). A refused list is one line and a new list at exit. It needs the pipeline cache. A new `PipeKey` field
+  needs its range in `prewarm_rec_valid`, which a static assertion asks for. One start line and one
+  exit line give the counts.
 - `SR_VIDEO=gdi` — Phase-0 fallback to the classic GDI window.
 - `SR_VULKAN_VALIDATION=1` — enable the `VK_LAYER_KHRONOS_validation` messenger (fail-closed
   if the layer is requested but missing). `gpu-coherence-selftest` fails a leg in which the layer

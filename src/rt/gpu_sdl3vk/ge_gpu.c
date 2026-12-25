@@ -291,6 +291,8 @@ typedef struct {
     uint8_t azero;                         /* 1: alpha blend factors ZERO, ZERO (stores 0) */
     uint8_t zbias;                         /* depth=32 only: a test that writes no depth leans toward
                                               passing, 1 up (GEQUAL), 2 down (LEQUAL); 0 otherwise */
+    uint8_t nokill;                        /* 1: the fragment module without a discard (#2578); set as the
+                                              batch is recorded (kill_variant_key), never in Batch.key */
 } PipeKey;
 
 typedef struct {
@@ -769,6 +771,7 @@ static VkDescriptorSetLayout s_dlayout;
 static VkDescriptorPool s_dpool_tex, s_dpool_fix;
 static VkPipelineLayout s_playout;
 static VkShaderModule s_vs, s_fs;
+static VkShaderModule s_fs_nokill = VK_NULL_HANDLE;   /* SR_GPU_KILL_VARIANTS=1 only (kill_variants_init) */
 static VkShaderModule s_vs_tnl;
 static VkDescriptorSetLayout s_tnl_dlayout;   /* set 1: the slot's GeTnlParams arena */
 static VkDescriptorPool s_tnl_dpool;
@@ -2552,18 +2555,155 @@ static PipeKey pipe_clear_key(uint32_t clear_mode, uint32_t rgb_bits, int write_
     };
 }
 
+/* ---- discard-free pipelines (SR_GPU_KILL_VARIANTS=1, #2578) ----------------------------------
+ *
+ * Every pipeline's fragment module holds psp.frag's four discards, and a module that may discard
+ * keeps many GPUs from finishing the depth test and write before the shader, also for the draws
+ * whose state can never take one. With the switch on, such a draw (frag_may_kill says which) uses a
+ * second module with no discard in it. Any other value of the switch, and none, keeps every
+ * pipeline as it was: nothing here is made.
+ *
+ * The second module is the embedded one with each OpKill replaced by OpUnreachable, which tells the
+ * driver's compiler that the branch is never taken, so the test in front of it can go too. Both are
+ * one-word block terminators, so nothing else in the module moves. A specialization constant would
+ * leave the discard in the module and rely on each driver to remove it. The interlock variant
+ * (psp_frag_rmw) orders its tests in its own way and has no such module.
+ *
+ * Stamps: one start line and one exit line, printed only with the switch on. */
+enum { SPV_OP_KILL = 252, SPV_OP_UNREACHABLE = 255, SPV_OP_TERMINATE_INVOCATION = 4416,
+       SPV_OP_DEMOTE_TO_HELPER = 5380, SPV_HEADER_WORDS = 5 };
+static int s_kill_variants = 0;
+static unsigned long s_cnt_nokill_pipes = 0;   /* pipelines made without a discard */
+static unsigned long long s_cnt_nokill_draws = 0, s_cnt_kill_draws = 0;   /* recorded with and without one */
+
+/* The instructions of module `w` (`n` words) that end a fragment; -1 when it is not well formed. */
+static int spv_count_kills(const uint32_t *w, size_t n) {
+    int kills = 0;
+    if (n < SPV_HEADER_WORDS || w[0] != 0x07230203u) return -1;
+    for (size_t i = SPV_HEADER_WORDS; i < n; ) {
+        const uint32_t op = w[i] & 0xFFFFu, words = w[i] >> 16;
+        if (!words || words > n - i) return -1;
+        kills += op == SPV_OP_KILL || op == SPV_OP_TERMINATE_INVOCATION || op == SPV_OP_DEMOTE_TO_HELPER;
+        i += words;
+    }
+    return kills;
+}
+
+/* Replaces every OpKill of the well-formed module `w` with OpUnreachable; how many it replaced. */
+static int spv_drop_kills(uint32_t *w, size_t n) {
+    int dropped = 0;
+    for (size_t i = SPV_HEADER_WORDS; i < n; i += w[i] >> 16)
+        if (w[i] == ((1u << 16) | SPV_OP_KILL)) {
+            w[i] = (1u << 16) | SPV_OP_UNREACHABLE;
+            dropped++;
+        }
+    return dropped;
+}
+
+/* Makes the module when the switch asks for it. A module that cannot be made is said once, and the
+ * run keeps the ordinary pipelines. */
+static void kill_variants_init(void) {
+    const char *v = getenv("SR_GPU_KILL_VARIANTS");
+    s_kill_variants = 0;
+    s_cnt_nokill_pipes = 0;
+    s_cnt_nokill_draws = s_cnt_kill_draws = 0;
+    if (!v || strcmp(v, "1") != 0) return;
+    const size_t n = sizeof(k_frag_spv) / sizeof(k_frag_spv[0]);
+    const char *why = NULL;
+    uint32_t *w = (uint32_t *)malloc(sizeof(k_frag_spv));
+    int dropped = 0;
+    if (!w) {
+        why = "out of memory";
+    } else {
+        memcpy(w, k_frag_spv, sizeof(k_frag_spv));
+        if (spv_count_kills(w, n) <= 0) why = "the fragment shader has no discard to leave out";
+        else if ((dropped = spv_drop_kills(w, n)) == 0 || spv_count_kills(w, n) != 0)
+            why = "the fragment shader ends fragments in a way this build does not know";
+    }
+    if (!why) {
+        VkShaderModuleCreateInfo smc = { .sType = VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO };
+        smc.codeSize = sizeof(k_frag_spv); smc.pCode = w;
+        if (vkCreateShaderModule(s_dev, &smc, NULL, &s_fs_nokill) != VK_SUCCESS) {
+            s_fs_nokill = VK_NULL_HANDLE;
+            why = "the driver refused the shader";
+        }
+    }
+    free(w);
+    s_kill_variants = why == NULL;
+    if (why) fprintf(stderr, "gegpu: discard-free pipelines: unavailable (%s): running without them\n", why);
+    else fprintf(stderr, "gegpu: discard-free pipelines: on (SR_GPU_KILL_VARIANTS=1, %d discards left out)\n", dropped);
+}
+
+static void kill_variants_release(void) {
+    if (s_kill_variants)
+        fprintf(stderr, "gegpu: discard-free pipelines: exit (%lu pipelines, %llu batches without a discard, "
+                "%llu with one)\n", s_cnt_nokill_pipes, s_cnt_nokill_draws, s_cnt_kill_draws);
+    if (s_fs_nokill) vkDestroyShaderModule(s_dev, s_fs_nokill, NULL);
+    s_fs_nokill = VK_NULL_HANDLE;
+    s_kill_variants = 0;
+}
+
+/* Can ge.c's alpha test `atest` (ge_alpha_test_compare: value OP reference, both under the mask)
+ * reject some alpha 0-255? It cannot for ALWAYS, for GEQUAL against 0, for LEQUAL against the mask
+ * itself (the largest masked value), and for EQUAL under an empty mask. */
+static int alpha_test_may_fail(uint32_t atest) {
+    const uint32_t mask = (atest >> 16) & 0xFFu, ref = (atest >> 8) & mask;
+    switch (atest & 7u) {
+        case 1u: return 0;
+        case 2u: return mask != 0u;
+        case 7u: return ref != 0u;
+        case 5u: return ref != mask;
+        default: return 1;
+    }
+}
+
+/* Can the fragment shader discard a fragment of a draw with these constants, whatever its vertices
+ * and texels are? Decided from the PSP state alone, test by test in ge.c's order; anything not
+ * proven harmless answers 1.
+ *  - Depth range (ge.c zrange_ok, transform mode, clear mode too): harmless only over the whole
+ *    0-65535. With depth=32 a leaning depth test (PipeKey.zbias) may carry the depth past the ends.
+ *  - Alpha test (alpha_test), outside clear mode: alpha_test_may_fail.
+ *  - Color test (color_test), outside clear mode: F_CTEST is set for every function but ALWAYS.
+ *  - Stencil test (stencil_test_pass): a fragment that fails it is dropped only when the
+ *    stencil-fail op keeps the stencil (op 0); any other op stores.
+ *  - Logic operations never drop a fragment, but such a batch reads its destination in a way of its
+ *    own and keeps the ordinary module.
+ * The depth test is the pipeline's in both modules. */
+static int frag_may_kill(const PushPC *pc, const PipeKey *k) {
+    const uint32_t flags = (uint32_t)pc->cfg[0] >> 8;
+    if ((flags & F_PERSP) && (pc->cfg[2] > 0 || pc->cfg[3] < 65535 || k->zbias)) return 1;
+    if (!(flags & F_CLEAR)) {
+        if (alpha_test_may_fail((uint32_t)pc->cfg[1])) return 1;
+        if (flags & F_CTEST) return 1;
+    }
+    if ((flags & F_STENCIL) && ((uint32_t)pc->bl[2] & 7u) != 1u && ((uint32_t)pc->bl[3] & 7u) == 0u) return 1;
+    if (((uint32_t)pc->bl[0] >> 28) & 1u) return 1;   /* BL_LOGIC */
+    return 0;
+}
+
+/* The key batch state (`key`, `pc`) is recorded with, and the count of the choice. */
+static PipeKey kill_variant_key(const PipeKey *key, const PushPC *pc) {
+    PipeKey k = *key;
+    if (!s_kill_variants) return k;
+    k.nokill = (uint8_t)!frag_may_kill(pc, key);
+    if (k.nokill) s_cnt_nokill_draws++;
+    else s_cnt_kill_draws++;
+    return k;
+}
+
 /* `rmw`: the RMW variant (#2109): psp_frag_rmw with the write mask as its specialization
  * constant, no colour attachment, the depth-only pass and the storage-image set 2. 1 tests depth
  * in the pipeline, early; 2 (a shader-depth run) leaves the pipeline's depth test off and gives
- * the shader the depth function and write as specialization constants. */
-static VkPipeline pipe_create(const PipeKey *k, int rmw) {
-    uint64_t profile_started = cpu_profile_now();
+ * the shader the depth function and write as specialization constants. This one only calls the
+ * driver: it reads objects gegpu_init made and writes no renderer state, so the start-up check may use
+ * it beside the renderer's caches and counters. */
+static VkResult pipe_make(const PipeKey *k, int rmw, VkPipelineCache cache, VkPipeline *out) {
     VkPipelineShaderStageCreateInfo st[2] = {
         { .sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO },
         { .sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO },
     };
     st[0].stage = VK_SHADER_STAGE_VERTEX_BIT;   st[0].module = k->tnl ? s_vs_tnl : s_vs; st[0].pName = "main";
-    st[1].stage = VK_SHADER_STAGE_FRAGMENT_BIT; st[1].module = rmw ? s_fs_rmw : s_fs; st[1].pName = "main";
+    st[1].stage = VK_SHADER_STAGE_FRAGMENT_BIT; st[1].module = rmw ? s_fs_rmw : k->nokill ? s_fs_nokill : s_fs; st[1].pName = "main";
     /* psp.frag constant_id 0 k_cmask, 1 k_zfunc (-1: the pipeline tests depth), 2 k_zwrite */
     typedef struct { int32_t cmask, zfunc; VkBool32 zwrite; } RmwConsts;
     RmwConsts rmw_consts = { (int32_t)k->cmask, -1, VK_FALSE };
@@ -2662,6 +2802,12 @@ static VkPipeline pipe_create(const PipeKey *k, int rmw) {
     pci.pColorBlendState = &cb; pci.pDynamicState = &dn;
     pci.layout = rmw ? s_playout_rmw : s_playout; pci.renderPass = rmw ? s_rp_rmw : s_rp;
 
+    return vkCreateGraphicsPipelines(s_dev, cache, 1, &pci, NULL, out);
+}
+
+/* pipe_make through the open cache, counted and timed. */
+static VkPipeline pipe_create(const PipeKey *k, int rmw) {
+    uint64_t profile_started = cpu_profile_now();
     VkPipeline p = VK_NULL_HANDLE;
     uint64_t perf_started = sr_perf_now_ns();
     const uint64_t create_started = SDL_GetTicksNS();
@@ -2675,7 +2821,7 @@ static VkPipeline pipe_create(const PipeKey *k, int rmw) {
 #ifdef SR_GPU_COHERENCE_SELFTEST
         s_selftest_pipeline_create_fail ? (s_selftest_pipeline_create_fail = 0, VK_ERROR_OUT_OF_HOST_MEMORY) :
 #endif
-        vkCreateGraphicsPipelines(s_dev, cache, 1, &pci, NULL, &p);
+        pipe_make(k, rmw, cache, &p);
     s_pcache_create_ns += SDL_GetTicksNS() - create_started;
     if (r == VK_SUCCESS) {
         s_pcache_creates++;
@@ -2741,6 +2887,251 @@ static void pipe_index_free(PipeIndex *ix) {
     ix->slot = NULL; ix->cap = ix->used = 0;
 }
 
+/* ---- pipelines made ahead (SR_GPU_PREWARM=1, #2578) -------------------------------------------
+ *
+ * The pipeline cache makes a pipeline quick to build again, but the first draw that needs one still
+ * waits for that build. With the switch on, the keys of the pipelines this title used are kept beside
+ * the cache (nk_pkeys_*, one list per device and SR_DISC_ID), and at the next start one worker thread
+ * makes them while the game loads.
+ *
+ *   SR_GPU_PREWARM     1: on. Anything else, or unset: off, and no list is read or written.
+ *   SR_GPU_NO_PREWARM  1: off, whatever SR_GPU_PREWARM says.
+ *
+ * The hand-over: each job has one atomic state. The worker claims a queued job (QUEUED to MAKING),
+ * makes its pipeline and publishes it (DONE, release). A draw that misses the pipeline table looks for
+ * its key here: a DONE pipeline is taken into the table, a QUEUED job is claimed away from the worker,
+ * and for one still MAKING the draw makes its own, as without the switch. Neither side ever waits; the
+ * worker's late pipeline is destroyed at shutdown, after the join.
+ *
+ * Vulkan's rules (the registry's externsync marks, 1.3.275): vkCreateGraphicsPipelines may run on two
+ * threads with one VkPipelineCache unless the cache was made with EXTERNALLY_SYNCHRONIZED
+ * (VUID-vkCreateGraphicsPipelines-pipelineCache-02876); this one is not. Destroying the cache needs
+ * external synchronization, and so do the modules, layouts and render passes the worker reads:
+ * gegpu_shutdown joins it first. A run that ends by exit() joins it in prewarm_open's atexit handler.
+ *
+ * The list is data from a file. After the header's checks (pipeline_cache.h) every field of every key
+ * is checked (prewarm_rec_valid), and one bad key refuses the list. A refused list is one line, never
+ * an error; the run then writes its own. A key this run has no use for (another destination-read path,
+ * no GPU T&L, no discard-free module, 16-bit depth) is not made, and stays in the list. */
+enum { PREWARM_QUEUED, PREWARM_MAKING, PREWARM_DONE, PREWARM_FAILED, PREWARM_TAKEN };
+/* One record of the list. `rmw` is pipe_make's: 0 the ordinary pipeline, 1 and 2 the interlock's. */
+typedef struct { PipeKey key; uint8_t rmw; } PrewarmRec;
+_Static_assert(sizeof(PrewarmRec) == sizeof(PipeKey) + 1u, "a record has no padding: it is written as bytes");
+_Static_assert(sizeof(PipeKey) == 13u, "a new PipeKey field needs its range in prewarm_rec_valid");
+typedef struct { PrewarmRec rec; atomic_int state; VkPipeline pipe; } PrewarmJob;
+static int s_prewarm = 0;                      /* on: the list is written at shutdown */
+static PrewarmJob *s_prewarm_jobs = NULL;      /* the loaded list, in its order */
+static int s_prewarm_n = 0;
+static SDL_Thread *s_prewarm_thread = NULL;
+static atomic_int s_prewarm_stop;              /* the worker leaves before its next job */
+static uint64_t s_prewarm_ns = 0;              /* the worker's: read after the join */
+static int s_prewarm_made = 0;
+static unsigned long s_prewarm_used = 0;       /* pipelines draws took */
+static unsigned long s_prewarm_late = 0;       /* draws that came first and made their own */
+static unsigned long s_prewarm_discards = 0;   /* lists refused (selftest) */
+static char s_prewarm_path[4096];
+#ifdef SR_GPU_COHERENCE_SELFTEST
+static atomic_int s_selftest_prewarm_hold;     /* 1: the worker stands in MAKING; it answers with 2 */
+#endif
+
+static int prewarm_rec_valid(const PrewarmRec *r) {
+    const PipeKey *k = &r->key;
+    if (k->blend_on > 1u || k->ztest > 1u || k->zwrite > 1u || k->tnl > 1u || k->azero > 1u || k->nokill > 1u) return 0;
+    if (k->srcf > VK_BLEND_FACTOR_SRC_ALPHA_SATURATE || k->dstf > VK_BLEND_FACTOR_SRC_ALPHA_SATURATE) return 0;
+    if (k->eq > VK_BLEND_OP_MAX || k->zfunc > VK_COMPARE_OP_ALWAYS || k->cull > VK_CULL_MODE_FRONT_AND_BACK) return 0;
+    if (k->cmask > 15u || k->zbias > 2u || (k->zbias && k->zwrite) || r->rmw > 2u) return 0;
+    return !r->rmw || (!k->blend_on && !k->nokill);     /* rmw_refuses, kill_variant_key */
+}
+
+/* Can this run draw with the pipeline? What pipe_make would need is there, and a draw may ask for it. */
+static int prewarm_rec_useful(const PrewarmRec *r) {
+    if (r->rmw && (!s_dst_interlock || (r->rmw == 2 && s_depth32))) return 0;
+    if (r->key.tnl && !s_vs_tnl) return 0;
+    if (r->key.nokill && !s_kill_variants) return 0;
+    return !r->key.zbias || s_depth32;
+}
+
+static int SDLCALL prewarm_worker(void *unused) {
+    (void)unused;
+    (void)SDL_SetCurrentThreadPriority(SDL_THREAD_PRIORITY_LOW);
+    const uint64_t started = SDL_GetTicksNS();
+    for (int i = 0; i < s_prewarm_n && !atomic_load_explicit(&s_prewarm_stop, memory_order_acquire); i++) {
+        PrewarmJob *j = &s_prewarm_jobs[i];
+        int want = PREWARM_QUEUED;
+        if (!atomic_compare_exchange_strong(&j->state, &want, PREWARM_MAKING)) continue;
+#ifdef SR_GPU_COHERENCE_SELFTEST
+        if (atomic_load(&s_selftest_prewarm_hold) == 1) {
+            atomic_store(&s_selftest_prewarm_hold, 2);
+            while (atomic_load(&s_selftest_prewarm_hold) == 2) SDL_Delay(1);
+        }
+#endif
+        const int ok = pipe_make(&j->rec.key, j->rec.rmw, s_pcache, &j->pipe) == VK_SUCCESS;
+        if (!ok) j->pipe = VK_NULL_HANDLE;
+        s_prewarm_made += ok;
+        atomic_store_explicit(&j->state, ok ? PREWARM_DONE : PREWARM_FAILED, memory_order_release);
+    }
+    s_prewarm_ns = SDL_GetTicksNS() - started;
+    return 0;
+}
+
+/* The pipeline made ahead for this key, now the caller's, or VK_NULL_HANDLE: the caller makes it. */
+static VkPipeline prewarm_take(const PipeKey *k, int rmw) {
+    for (int i = 0; i < s_prewarm_n; i++) {
+        PrewarmJob *j = &s_prewarm_jobs[i];
+        if (j->rec.rmw != rmw || memcmp(&j->rec.key, k, sizeof *k) != 0) continue;
+        int want = PREWARM_QUEUED;
+        if (atomic_compare_exchange_strong_explicit(&j->state, &want, PREWARM_TAKEN, memory_order_acquire,
+                                                    memory_order_acquire) || want == PREWARM_MAKING) {
+            s_prewarm_late++;
+            return VK_NULL_HANDLE;
+        }
+        if (want != PREWARM_DONE) return VK_NULL_HANDLE;   /* only this thread leaves DONE */
+        const VkPipeline p = j->pipe;
+        j->pipe = VK_NULL_HANDLE;
+        atomic_store_explicit(&j->state, PREWARM_TAKEN, memory_order_relaxed);
+        s_prewarm_used++;
+        return p;
+    }
+    return VK_NULL_HANDLE;
+}
+
+/* Joins the worker: at most the one pipeline it is making is waited for. Also an atexit handler
+ * (prewarm_open), so it does nothing without a worker. */
+static void prewarm_stop(void) {
+    if (!s_prewarm_thread) return;
+    atomic_store_explicit(&s_prewarm_stop, 1, memory_order_release);
+#ifdef SR_GPU_COHERENCE_SELFTEST
+    atomic_store(&s_selftest_prewarm_hold, 0);
+#endif
+    SDL_WaitThread(s_prewarm_thread, NULL);
+    s_prewarm_thread = NULL;
+}
+
+/* Reads the list and starts the worker. After pcache_open, whose key and folder it shares, and after
+ * the last step of gegpu_init that can fail. */
+static void prewarm_open(void) {
+    const char *on = getenv("SR_GPU_PREWARM"), *no = getenv("SR_GPU_NO_PREWARM");
+    s_prewarm = 0;
+    s_prewarm_n = s_prewarm_made = 0;
+    s_prewarm_ns = 0;
+    s_prewarm_used = s_prewarm_late = 0;
+    if (!on || strcmp(on, "1") != 0 || (no && strcmp(no, "1") == 0)) return;
+    char name[96];
+    if (!s_pcache) {
+        fprintf(stderr, "gegpu: pipeline prewarm: unavailable (the pipeline cache is off): running without it\n");
+        return;
+    }
+    const size_t dir = strlen(s_pcache_path) - strlen(s_pcache_name);
+    if (!nk_pkeys_file_name(&s_pcache_key, getenv("SR_DISC_ID"), name, sizeof name) ||
+        snprintf(s_prewarm_path, sizeof s_prewarm_path, "%.*s%s", (int)dir, s_pcache_path, name) >=
+            (int)sizeof s_prewarm_path) {
+        fprintf(stderr, "gegpu: pipeline prewarm: unavailable (the list's path is too long): running without it\n");
+        return;
+    }
+    s_prewarm = 1;
+    uint8_t *buf = NULL;
+    const uint8_t *recs = NULL;
+    size_t n = 0;
+    uint32_t count = 0;
+    const char *why = "unknown";
+    int have = nk_pcache_read_file_max(s_prewarm_path, &buf, &n, &why, (size_t)NK_PCACHE_HEADER + NK_PKEYS_MAX_DATA) &&
+               nk_pkeys_check(buf, n, &s_pcache_key, (uint32_t)sizeof(PrewarmRec), &recs, &count, &why);
+    if (have && count) {
+        s_prewarm_jobs = (PrewarmJob *)calloc(count, sizeof *s_prewarm_jobs);
+        if (!s_prewarm_jobs) { have = 0; why = "out of memory"; }
+    }
+    int useful = 0;
+    for (uint32_t i = 0; have && i < count; i++) {
+        PrewarmJob *j = &s_prewarm_jobs[i];
+        memcpy(&j->rec, recs + (size_t)i * sizeof(PrewarmRec), sizeof(PrewarmRec));
+        if (!prewarm_rec_valid(&j->rec)) { have = 0; why = "a key in it is out of range"; break; }
+        /* The clear pipeline gegpu_init made is there already. */
+        const int make = prewarm_rec_useful(&j->rec) &&
+                         (j->rec.rmw || pipe_index_find(&s_pipe_idx, s_pipes, s_pipe_n, &j->rec.key) < 0);
+        atomic_init(&j->state, make ? PREWARM_QUEUED : PREWARM_TAKEN);
+        useful += make;
+    }
+    free(buf);
+    if (!have) {
+        free(s_prewarm_jobs);
+        s_prewarm_jobs = NULL;
+        if (strcmp(why, "none yet") == 0) {
+            fprintf(stderr, "gegpu: pipeline prewarm: none yet (%s): this run writes it\n", name);
+        } else {
+            s_prewarm_discards++;
+            fprintf(stderr, "gegpu: pipeline prewarm: discarded %s (%s): this run writes a new one\n", name, why);
+        }
+        return;
+    }
+    s_prewarm_n = (int)count;
+    /* A stop that calls exit() (a refused replay does) runs the exit code of the graphics driver's
+     * libraries before gui_shutdown, which was registered first, and the worker must be out of the
+     * driver by then. The driver is loaded here, so this handler runs before that code. */
+    static int s_exit_joins;
+    if (useful && !s_exit_joins) s_exit_joins = atexit(prewarm_stop) == 0;
+    if (useful && s_exit_joins) {
+        atomic_store(&s_prewarm_stop, 0);
+        s_prewarm_thread = SDL_CreateThread(prewarm_worker, "nk-prewarm", NULL);
+    }
+    fprintf(stderr, "gegpu: pipeline prewarm: %u keys (%s), %d pipelines %s\n", count, name, useful,
+            !useful || s_prewarm_thread ? "to make ahead" : "not made ahead: no thread");
+}
+
+/* Adds a record to the list being written; its new length. */
+static uint32_t prewarm_put(PrewarmRec *out, uint32_t n, const PipeKey *k, int rmw) {
+    if (n >= NK_PKEYS_MAX) return n;
+    out[n].key = *k;
+    out[n].rmw = (uint8_t)rmw;
+    return n + 1u;
+}
+
+/* Stops the worker, writes the list back when `save` and this run used a key it did not hold, prints
+ * the exit line and frees what no draw took. The device must be idle; the pipeline tables must still
+ * hold this run's pipelines. */
+static void prewarm_close(int save) {
+    prewarm_stop();
+    if (!s_prewarm) return;
+    char result[96] = "list not saved";
+    PrewarmRec *recs = save ? (PrewarmRec *)malloc(NK_PKEYS_MAX * sizeof *recs) : NULL;
+    if (recs) {
+        /* This run's keys first, then the loaded ones it did not use: a short run forgets nothing. */
+        uint32_t n = 0;
+        for (int i = 0; i < s_pipe_n; i++) n = prewarm_put(recs, n, &s_pipes[i].key, 0);
+        for (int m = 0; m < 2; m++)
+            for (int i = 0; i < s_rmw_pipe_n[m]; i++) n = prewarm_put(recs, n, &s_rmw_pipes[m][i].key, 1 + m);
+        const uint32_t used = n;
+        int known = 0;
+        for (int i = 0; i < s_prewarm_n; i++) {
+            const PrewarmRec *r = &s_prewarm_jobs[i].rec;
+            uint32_t u = 0;
+            while (u < used && memcmp(&recs[u], r, sizeof *r) != 0) u++;
+            if (u < used) known++;
+            else n = prewarm_put(recs, n, &r->key, r->rmw);
+        }
+        const char *why = "out of memory";
+        size_t fn = 0;
+        if ((uint32_t)known == used) {
+            snprintf(result, sizeof result, "list unchanged, %d keys", s_prewarm_n);
+        } else {
+            uint8_t *file = nk_pkeys_pack(&s_pcache_key, recs, (uint32_t)sizeof(PrewarmRec), n, &fn);
+            if (file && nk_pcache_write_file(s_prewarm_path, file, fn, &why))
+                snprintf(result, sizeof result, "list saved, %u keys", n);
+            else
+                snprintf(result, sizeof result, "list not saved: %s", why);
+            free(file);
+        }
+    }
+    free(recs);
+    fprintf(stderr, "gegpu: pipeline prewarm: exit (%d pipelines made ahead in %.1f ms, %lu used, %lu wanted before "
+            "they were made; %s)\n", s_prewarm_made, (double)s_prewarm_ns / 1e6, s_prewarm_used, s_prewarm_late, result);
+    for (int i = 0; i < s_prewarm_n; i++)
+        if (s_prewarm_jobs[i].pipe) vkDestroyPipeline(s_dev, s_prewarm_jobs[i].pipe, NULL);
+    free(s_prewarm_jobs);
+    s_prewarm_jobs = NULL;
+    s_prewarm_n = 0;
+    s_prewarm = 0;
+}
+
 static VkPipeline pipe_get(const PipeKey *k) {
     uint64_t profile_started = cpu_profile_now();
     /* Fixed-function MIN and MAX ignore both RGB factors. Share the Vulkan
@@ -2773,8 +3164,10 @@ static VkPipeline pipe_get(const PipeKey *k) {
         s_pipe_cap = cap;
     }
     if (!pipe_index_reserve(&s_pipe_idx, s_pipes, s_pipe_n)) return VK_NULL_HANDLE;
-    VkPipeline p = pipe_create(k, 0);
+    VkPipeline p = prewarm_take(k, 0);
+    if (!p) p = pipe_create(k, 0);
     if (!p) return VK_NULL_HANDLE;
+    s_cnt_nokill_pipes += k->nokill;
     s_pipes[s_pipe_n].key = *k; s_pipes[s_pipe_n].pipe = p;
     pipe_index_put(&s_pipe_idx, k, s_pipe_n);
     s_pipe_n++;
@@ -2795,7 +3188,8 @@ static VkPipeline pipe_get_rmw(const PipeKey *k, int zshader) {
         s_rmw_pipe_cap[m] = cap;
     }
     if (!pipe_index_reserve(&s_rmw_pipe_idx[m], s_rmw_pipes[m], s_rmw_pipe_n[m])) return VK_NULL_HANDLE;
-    VkPipeline p = pipe_create(k, 1 + m);
+    VkPipeline p = prewarm_take(k, 1 + m);
+    if (!p) p = pipe_create(k, 1 + m);
     if (!p) return VK_NULL_HANDLE;
     s_rmw_pipes[m][s_rmw_pipe_n[m]].key = *k; s_rmw_pipes[m][s_rmw_pipe_n[m]].pipe = p;
     pipe_index_put(&s_rmw_pipe_idx[m], k, s_rmw_pipe_n[m]);
@@ -3594,7 +3988,8 @@ static void record_range(Target *t, const RangeRec *r, int twin) {
     BatchCommandState batch_state = {0};
     for (uint32_t i = b0; i < b1; i++) {
         const Batch *b = &r->arr[i];
-        VkPipeline p = rmw ? pipe_get_rmw(&b->key, r->zshader) : pipe_get(&b->key);
+        const PipeKey pkey = rmw ? b->key : kill_variant_key(&b->key, &b->pc);
+        VkPipeline p = rmw ? pipe_get_rmw(&pkey, r->zshader) : pipe_get(&pkey);
         if (!p) {
             /* Not expected once the cache grows; say so rather than dropping silently. */
             static int pipe_drop_reported = 0;
@@ -11973,6 +12368,349 @@ int gegpu_set_render_scale(int scale, char *err, size_t err_cap) {
     return 1;
 }
 
+/* ---- the start-up check (SR_GPU_STARTUP_CHECK, #2578) ----------------------------------------
+ *
+ * Six small draws into images of its own, before the first frame, each compared with what ge.c's
+ * arithmetic gives for the same state: a texture, the dither onto a 5650 target, the alpha test, the
+ * depth test, a fixed-function blend, and a stencil test with a blend that read the destination the way
+ * this run does (the interlock or the snapshot). They use the renderer's own shaders, layouts and
+ * pipe_make. A picture that differs is a GPU or driver that draws games wrongly: gegpu_init then fails,
+ * which gui.c answers with the software renderer and its notice over the picture.
+ *
+ *   SR_GPU_STARTUP_CHECK  1: check. fail: check, and treat a good result as a wrong one (the test of
+ *                         the way back). Unset, empty or 0: no check. Anything else is refused.
+ *
+ * It reads and writes no guest memory, takes no pipeline from the cache and puts none in it, and
+ * leaves every counter as it was. A check that cannot run (no memory, a failed submit) says so and
+ * decides nothing: the run goes on with the GPU. gpu-coherence-selftest's startup-check case draws the
+ * same states through ge.c and holds startup_expect to its result. */
+enum { START_TEXTURE, START_DITHER, START_ALPHA, START_DEPTH, START_BLEND, START_STENCIL, START_CELLS };
+enum { START_W = 16, START_H = 4, START_ROWS = START_H * START_CELLS, START_PX = START_W * START_ROWS };
+#define START_ATEST (7u | (0x80u << 8) | (0xFFu << 16))      /* GEQUAL 0x80 */
+#define START_STEST (7u | (0x80u << 8) | (0xFFu << 16))      /* reference 0x80 GEQUAL the stencil */
+#define START_SOP   (3u << 16)                               /* keep on a fail, invert on a pass */
+#define START_Z     32768.0f
+#define START_BLEND_BOUND 2   /* fixed-function blending rounds, ge.c truncates: blend-parity-ff's bound */
+static const char *const k_start_names[START_CELLS] = {
+    "texture", "dither", "alpha test", "depth test", "blend", "stencil test"
+};
+/* The PSP SDK's default dither matrix. */
+static const int8_t k_start_dith[4][4] = { { -4, 0, -3, 1 }, { 2, -2, 3, -1 }, { -3, 1, -4, 0 }, { 3, -1, 2, -2 } };
+#ifdef SR_GPU_COHERENCE_SELFTEST
+static int s_selftest_start_corrupt = 0;       /* pixel + 1 of the read picture to change; 0: none */
+static char s_selftest_start_line[256];        /* the check's last line */
+#endif
+
+static uint32_t start_fmt(int cell) { return cell == START_DITHER ? 0u : 3u; }
+
+static uint32_t start_hash(uint32_t i) {
+    i = (i ^ 61u) ^ (i >> 16); i *= 9u; i ^= i >> 4; i *= 0x27d4eb2du;
+    return i ^ (i >> 15);
+}
+/* Texel i of the 16x4 texture. No colour plus its dither is a multiple of 4: psp.frag truncates to the
+ * 5650 lattice, and a value a rounding error below such a step would fall one step, which is no fault. */
+static uint32_t start_texel(uint32_t i) {
+    uint32_t t = start_hash(0x5A00u + i);
+    for (int c = 0; c < 3; c++)
+        if ((((t >> (8 * c)) + (uint32_t)(int)k_start_dith[(i / START_W) & 3u][i & 3u]) & 3u) == 0u) t ^= 1u << (8 * c);
+    return t;
+}
+/* What pixel i of the whole picture holds before the draws, in the target's format. */
+static uint32_t start_dst(uint32_t i) {
+    const uint32_t fmt = start_fmt((int)(i / (START_W * START_H)));
+    return fb_unpack(fb_pack(start_hash(0xD500u + i), fmt), fmt);
+}
+
+/* ge.c's result for pixel i: shade(), then put_px_rgba_tested() and compose_px_rgba(). The target
+ * keeps its alpha, the stencil, except under the stencil test. */
+static uint32_t start_expect(uint32_t i) {
+    const int cell = (int)(i / (START_W * START_H));
+    const uint32_t x = i % START_W, y = i / START_W, fmt = start_fmt(cell);
+    const uint32_t t = start_texel(i % (START_W * START_H)), d = start_dst(i);
+    const int a = (int)(t >> 24);
+    int stencil = (int)(d >> 24);
+    if (cell == START_ALPHA && !ge_alpha_test_compare(START_ATEST, a)) return d;
+    if (cell == START_DEPTH && x < START_W / 2) return d;    /* 32768 GEQUAL 65535 fails */
+    if (cell == START_STENCIL) {
+        if (stencil > 0x80) return d;
+        stencil = ~stencil & 0xFF;
+    }
+    uint32_t out = (uint32_t)stencil << 24;
+    for (int c = 0; c < 3; c++) {
+        const int sc = (int)((t >> (8 * c)) & 0xFFu), dc = (int)((d >> (8 * c)) & 0xFFu);
+        int v = sc;
+        if (cell == START_BLEND || cell == START_STENCIL)   /* source alpha, 1 - source alpha */
+            v = ge_clamp8((((2 * sc + 1) * (2 * a + 1)) >> 10) + (((2 * dc + 1) * (2 * (255 - a) + 1)) >> 10));
+        if (cell == START_DITHER) v = ge_clamp8(v + k_start_dith[y & 3u][x & 3u]);
+        out |= (uint32_t)v << (8 * c);
+    }
+    return fmt == 3u ? out : fb_unpack(fb_pack(out, fmt), fmt);
+}
+
+/* What build_state makes of the cell's PSP state: the pipeline key and the push constants. */
+static void start_state(int cell, PipeKey *k, PushPC *pc) {
+    const uint32_t rgb = VK_COLOR_COMPONENT_R_BIT | VK_COLOR_COMPONENT_G_BIT | VK_COLOR_COMPONENT_B_BIT;
+    uint32_t flags = F_TEX | F_RGBA | F_NEAREST | (start_fmt(cell) << F_FMT_SHIFT);
+    memset(k, 0, sizeof *k);
+    memset(pc, 0, sizeof *pc);
+    k->cmask = (uint8_t)rgb;
+    k->zfunc = VK_COMPARE_OP_ALWAYS;
+    pc->cfg[1] = cell == START_ALPHA ? (int32_t)START_ATEST : 1;
+    pc->cfg[3] = 65535;
+    pc->texsize[0] = START_W; pc->texsize[1] = START_H;
+    pc->bl[1] = 1;
+    if (cell == START_DITHER) {
+        flags |= F_DITHER;
+        for (int row = 0; row < 4; row++)
+            for (int c = 0; c < 4; c++)
+                pc->dith[row] = (int32_t)((uint32_t)pc->dith[row] | (uint32_t)(uint8_t)k_start_dith[row][c] << (8 * c));
+    } else if (cell == START_DEPTH) {
+        k->ztest = k->zwrite = 1;
+        k->zfunc = VK_COMPARE_OP_GREATER_OR_EQUAL;
+    } else if (cell == START_BLEND) {
+        k->blend_on = 1;
+        k->srcf = VK_BLEND_FACTOR_SRC_ALPHA; k->dstf = VK_BLEND_FACTOR_ONE_MINUS_SRC_ALPHA;
+        k->eq = VK_BLEND_OP_ADD;
+    } else if (cell == START_STENCIL) {
+        flags |= F_STENCIL | F_SHBLEND;
+        k->cmask = (uint8_t)(rgb | VK_COLOR_COMPONENT_A_BIT);
+        pc->bl[0] = 2 | (3 << 8);
+        pc->bl[2] = (int32_t)START_STEST;
+        pc->bl[3] = (int32_t)START_SOP;
+    }
+    pc->cfg[0] = (int32_t)(3u | (flags << 8));              /* REPLACE */
+    /* With SR_GPU_KILL_VARIANTS=1 the check covers the discard-free module too. */
+    k->nokill = (uint8_t)(s_kill_variants && cell != START_STENCIL && !frag_may_kill(pc, k));
+}
+
+typedef struct {
+    VkImage tex, col, dep, snap; VkDeviceMemory tex_m, col_m, dep_m, snap_m;
+    VkImageView tex_v, col_v, dep_v, snap_v;
+    VkBuffer up, vb, back; VkDeviceMemory up_m, vb_m, back_m;
+    void *up_p, *vb_p, *back_p;
+    VkFramebuffer fb, fb_rmw;
+    VkDescriptorSet tex_set, snap_set, rmw_set;
+    VkPipeline pipe[START_CELLS];
+    VkCommandBuffer cmd; VkFence fence;
+} StartObjs;
+
+static void start_draw(const StartObjs *o, int cell, VkPipelineLayout layout) {
+    PipeKey k; PushPC pc;
+    start_state(cell, &k, &pc);
+    vkCmdBindPipeline(o->cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, o->pipe[cell]);
+    vkCmdPushConstants(o->cmd, layout, VK_SHADER_STAGE_FRAGMENT_BIT, 0, sizeof pc, &pc);
+    vkCmdDraw(o->cmd, 6, 1, (uint32_t)cell * 6u, 0);
+}
+
+/* What both passes set: the PSP canvas as the viewport, the picture as the scissor, the vertices and
+ * the sets. Sets 0 and 3 (texture, palette) and the snapshot's 2 are identically defined layouts. */
+static void start_pass(const StartObjs *o, int rmw) {
+    const VkPipelineLayout layout = rmw ? s_playout_rmw : s_playout;
+    VkRenderPassBeginInfo rbi = { .sType = VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO };
+    rbi.renderPass = rmw ? s_rp_rmw : s_rp;
+    rbi.framebuffer = rmw ? o->fb_rmw : o->fb;
+    rbi.renderArea.extent.width = START_W; rbi.renderArea.extent.height = START_ROWS;
+    vkCmdBeginRenderPass(o->cmd, &rbi, VK_SUBPASS_CONTENTS_INLINE);
+    const VkViewport vp = { 0, 0, (float)FB_W, (float)FB_H, 0.0f, 1.0f };
+    const float zero[4] = { 0 };
+    const VkDeviceSize at = 0;
+    vkCmdSetViewport(o->cmd, 0, 1, &vp);
+    vkCmdSetScissor(o->cmd, 0, 1, &rbi.renderArea);
+    vkCmdSetBlendConstants(o->cmd, zero);
+    vkCmdBindVertexBuffers(o->cmd, 0, 1, &o->vb, &at);
+    vkCmdBindDescriptorSets(o->cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, layout, 0, 1, &o->tex_set, 0, NULL);
+    vkCmdBindDescriptorSets(o->cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, layout, 2, 1,
+                            rmw ? &o->rmw_set : &o->snap_set, 0, NULL);
+    vkCmdBindDescriptorSets(o->cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, layout, 3, 1, &o->tex_set, 0, NULL);
+}
+
+/* Draws the picture; 1 with its pixels in o->back_p, 0 when something could not be made or run. */
+static int start_render(StartObjs *o) {
+    const VkImageUsageFlags dst = VK_IMAGE_USAGE_TRANSFER_DST_BIT, smp = VK_IMAGE_USAGE_SAMPLED_BIT;
+    const VkFormat rgba = VK_FORMAT_R8G8B8A8_UNORM;
+    if (!make_image(START_W, START_H, rgba, dst | smp, &o->tex, &o->tex_m) ||
+        !make_image(START_W, START_ROWS, rgba, dst | smp, &o->snap, &o->snap_m) ||
+        !make_image(START_W, START_ROWS, rgba, dst | smp | VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT |
+                    VK_IMAGE_USAGE_TRANSFER_SRC_BIT | (s_dst_interlock ? VK_IMAGE_USAGE_STORAGE_BIT : 0u),
+                    &o->col, &o->col_m) ||
+        !make_image(START_W, START_ROWS, s_depth_fmt, VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT, &o->dep,
+                    &o->dep_m) ||
+        !make_view(o->tex, rgba, VK_IMAGE_ASPECT_COLOR_BIT, &o->tex_v) ||
+        !make_view(o->snap, rgba, VK_IMAGE_ASPECT_COLOR_BIT, &o->snap_v) ||
+        !make_view(o->col, rgba, VK_IMAGE_ASPECT_COLOR_BIT, &o->col_v) ||
+        !make_view(o->dep, s_depth_fmt, VK_IMAGE_ASPECT_DEPTH_BIT, &o->dep_v) ||
+        !make_buffer((START_W * START_H + START_PX) * 4u, VK_BUFFER_USAGE_TRANSFER_SRC_BIT, &o->up, &o->up_m, &o->up_p) ||
+        !make_buffer(6u * START_CELLS * sizeof(GpuVert), VK_BUFFER_USAGE_VERTEX_BUFFER_BIT, &o->vb, &o->vb_m, &o->vb_p) ||
+        !make_buffer(START_PX * 4u, VK_BUFFER_USAGE_TRANSFER_DST_BIT, &o->back, &o->back_m, &o->back_p))
+        return 0;
+    /* These sets go back to their pools before a target or a palette asks for one. */
+    o->tex_set = make_dst_descriptor(o->tex_v, s_dpool_fix);   /* a nearest, clamping sampler */
+    o->snap_set = make_dst_descriptor(o->snap_v, s_dpool_fix);
+    if (s_dst_interlock) o->rmw_set = make_rmw_descriptor(o->col_v);
+    if (!o->tex_set || !o->snap_set || (s_dst_interlock && !o->rmw_set)) return 0;
+    VkFramebufferCreateInfo fbc = { .sType = VK_STRUCTURE_TYPE_FRAMEBUFFER_CREATE_INFO };
+    const VkImageView views[2] = { o->col_v, o->dep_v };
+    fbc.renderPass = s_rp; fbc.attachmentCount = 2; fbc.pAttachments = views;
+    fbc.width = START_W; fbc.height = START_ROWS; fbc.layers = 1;
+    VKC(vkCreateFramebuffer(s_dev, &fbc, NULL, &o->fb));
+    if (s_dst_interlock) {
+        fbc.renderPass = s_rp_rmw; fbc.attachmentCount = 1; fbc.pAttachments = &views[1];
+        VKC(vkCreateFramebuffer(s_dev, &fbc, NULL, &o->fb_rmw));
+    }
+    GpuVert *v = (GpuVert *)o->vb_p;
+    for (int cell = 0; cell < START_CELLS; cell++) {
+        PipeKey k; PushPC pc;
+        start_state(cell, &k, &pc);
+        for (int c = 0; c < cell && !o->pipe[cell]; c++) {   /* cells of one key share a pipeline */
+            PipeKey kc;
+            start_state(c, &kc, &pc);
+            if (!memcmp(&k, &kc, sizeof k)) o->pipe[cell] = o->pipe[c];
+        }
+        if (!o->pipe[cell])
+            VKC(pipe_make(&k, cell == START_STENCIL && s_dst_interlock, VK_NULL_HANDLE, &o->pipe[cell]));
+        static const uint8_t corner[6][2] = { { 0, 0 }, { 1, 0 }, { 0, 1 }, { 1, 0 }, { 1, 1 }, { 0, 1 } };
+        for (int i = 0; i < 6; i++) {
+            const float u = (float)(corner[i][0] * START_W), w = (float)(corner[i][1] * START_H);
+            *v++ = (GpuVert){ .x = u, .y = w + (float)(cell * START_H), .z = START_Z, .rw = 1.0f, .u = u, .v = w,
+                              .fog = 1.0f, .rgba = 0xFFFFFFFFu, .box = { 1.0f, 1.0f, 0.0f, 0.0f } };
+        }
+    }
+    uint32_t *px = (uint32_t *)o->up_p;
+    for (uint32_t i = 0; i < START_W * START_H; i++) *px++ = start_texel(i);
+    for (uint32_t i = 0; i < START_PX; i++) *px++ = start_dst(i);
+
+    VkCommandBufferAllocateInfo cbi = { .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO };
+    cbi.commandPool = s_pool; cbi.level = VK_COMMAND_BUFFER_LEVEL_PRIMARY; cbi.commandBufferCount = 1;
+    VKC(vkAllocateCommandBuffers(s_dev, &cbi, &o->cmd));
+    VkFenceCreateInfo fci = { .sType = VK_STRUCTURE_TYPE_FENCE_CREATE_INFO };
+    VKC(vkCreateFence(s_dev, &fci, NULL, &o->fence));
+    VkCommandBufferBeginInfo bi = { .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO };
+    bi.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
+    VKC(vkBeginCommandBuffer(o->cmd, &bi));
+
+    const VkImageAspectFlags ca = VK_IMAGE_ASPECT_COLOR_BIT;
+    VkImageLayout tl = VK_IMAGE_LAYOUT_UNDEFINED, sl = tl, cl = tl, dl = tl;
+    VkBufferImageCopy cp = { .imageSubresource = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1 },
+                             .imageExtent = { START_W, START_H, 1 } };
+    to_layout(o->cmd, o->tex, ca, &tl, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
+    to_layout(o->cmd, o->snap, ca, &sl, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
+    to_layout(o->cmd, o->col, ca, &cl, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
+    vkCmdCopyBufferToImage(o->cmd, o->up, o->tex, tl, 1, &cp);
+    cp.bufferOffset = START_W * START_H * 4u;
+    cp.imageExtent.height = START_ROWS;
+    vkCmdCopyBufferToImage(o->cmd, o->up, o->snap, sl, 1, &cp);   /* no cell overlaps another: one snapshot */
+    vkCmdCopyBufferToImage(o->cmd, o->up, o->col, cl, 1, &cp);
+    to_layout(o->cmd, o->tex, ca, &tl, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
+    to_layout(o->cmd, o->snap, ca, &sl, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
+    to_layout(o->cmd, o->col, ca, &cl, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL);
+    to_layout(o->cmd, o->dep, VK_IMAGE_ASPECT_DEPTH_BIT, &dl, VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL);
+    start_pass(o, 0);
+    /* The depth cell's left half lies nearer than the draw, its right half farther. */
+    for (uint32_t half = 0; half < 2u; half++) {
+        const VkClearAttachment clr = { VK_IMAGE_ASPECT_DEPTH_BIT, 0, { .depthStencil = { half ? 0.0f : 1.0f, 0 } } };
+        const VkClearRect rect = { { { (int32_t)(half * START_W / 2u), 0 }, { START_W / 2u, START_ROWS } }, 0, 1 };
+        vkCmdClearAttachments(o->cmd, 1, &clr, 1, &rect);
+    }
+    for (int cell = 0; cell < START_CELLS; cell++)
+        if (cell != START_STENCIL || !s_dst_interlock) start_draw(o, cell, s_playout);
+    vkCmdEndRenderPass(o->cmd);
+    cl = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;   /* s_rp's final layout */
+    if (s_dst_interlock) {
+        to_layout(o->cmd, o->col, ca, &cl, VK_IMAGE_LAYOUT_GENERAL);
+        start_pass(o, 1);
+        start_draw(o, START_STENCIL, s_playout_rmw);
+        vkCmdEndRenderPass(o->cmd);
+    }
+    to_layout(o->cmd, o->col, ca, &cl, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL);
+    cp.bufferOffset = 0;
+    vkCmdCopyImageToBuffer(o->cmd, o->col, cl, o->back, 1, &cp);
+    VkMemoryBarrier host = { .sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER };
+    host.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT; host.dstAccessMask = VK_ACCESS_HOST_READ_BIT;
+    vkCmdPipelineBarrier(o->cmd, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_HOST_BIT, 0, 1, &host, 0, NULL, 0, NULL);
+    VKC(vkEndCommandBuffer(o->cmd));
+    VkSubmitInfo si = { .sType = VK_STRUCTURE_TYPE_SUBMIT_INFO };
+    si.commandBufferCount = 1; si.pCommandBuffers = &o->cmd;
+    VKC(vkQueueSubmit(s_queue, 1, &si, o->fence));
+    VKC(vkWaitForFences(s_dev, 1, &o->fence, VK_TRUE, UINT64_MAX));
+    return 1;
+}
+
+static void start_free(StartObjs *o) {
+    (void)vkDeviceWaitIdle(s_dev);
+    for (int c = 0; c < START_CELLS; c++) {
+        int shared = 0;
+        for (int e = 0; e < c; e++) shared |= o->pipe[e] == o->pipe[c];
+        if (!shared && o->pipe[c]) vkDestroyPipeline(s_dev, o->pipe[c], NULL);
+    }
+    if (o->fence) vkDestroyFence(s_dev, o->fence, NULL);
+    if (o->cmd) vkFreeCommandBuffers(s_dev, s_pool, 1, &o->cmd);
+    if (o->fb) vkDestroyFramebuffer(s_dev, o->fb, NULL);
+    if (o->fb_rmw) vkDestroyFramebuffer(s_dev, o->fb_rmw, NULL);
+    if (o->tex_set) vkFreeDescriptorSets(s_dev, s_dpool_fix, 1, &o->tex_set);
+    if (o->snap_set) vkFreeDescriptorSets(s_dev, s_dpool_fix, 1, &o->snap_set);
+    if (o->rmw_set) vkFreeDescriptorSets(s_dev, s_dpool_rmw, 1, &o->rmw_set);
+    const VkImageView views[4] = { o->tex_v, o->col_v, o->dep_v, o->snap_v };
+    const VkImage imgs[4] = { o->tex, o->col, o->dep, o->snap };
+    const VkBuffer bufs[3] = { o->up, o->vb, o->back };
+    const VkDeviceMemory mems[7] = { o->tex_m, o->col_m, o->dep_m, o->snap_m, o->up_m, o->vb_m, o->back_m };
+    for (int i = 0; i < 4; i++) if (views[i]) vkDestroyImageView(s_dev, views[i], NULL);
+    for (int i = 0; i < 4; i++) if (imgs[i]) vkDestroyImage(s_dev, imgs[i], NULL);
+    for (int i = 0; i < 3; i++) if (bufs[i]) vkDestroyBuffer(s_dev, bufs[i], NULL);
+    for (int i = 0; i < 7; i++) if (mems[i]) vkFreeMemory(s_dev, mems[i], NULL);
+}
+
+/* Runs the check SR_GPU_STARTUP_CHECK asks for. 0: the GPU draws wrongly, and gegpu_init must fail. */
+static int startup_check(void) {
+    const char *v = getenv("SR_GPU_STARTUP_CHECK");
+    if (!v || !v[0] || strcmp(v, "0") == 0) return 1;
+    const int pretend = strcmp(v, "fail") == 0;
+    char line[256];
+    int good = 1;
+    if (!pretend && strcmp(v, "1") != 0) {
+        snprintf(line, sizeof line, "gegpu: start-up check: refused (SR_GPU_STARTUP_CHECK=%s: the values are 1, 0 "
+                 "and fail): not run\n", v);
+    } else {
+        const uint64_t started = SDL_GetTicksNS();
+        StartObjs o;
+        memset(&o, 0, sizeof o);
+        const int ran = start_render(&o);
+        unsigned wrong[START_CELLS] = { 0 };
+        int first = -1;
+        for (uint32_t i = 0; ran && i < START_PX; i++) {
+            const int cell = (int)(i / (START_W * START_H));
+            uint32_t got = ((const uint32_t *)o.back_p)[i];
+#ifdef SR_GPU_COHERENCE_SELFTEST
+            if (s_selftest_start_corrupt == (int)i + 1) got ^= 0x00001000u;
+#endif
+            const uint32_t want = start_expect(i);
+            int off = (got >> 24) != (want >> 24);
+            for (int c = 0; c < 3; c++)
+                off |= abs((int)((got >> (8 * c)) & 0xFFu) - (int)((want >> (8 * c)) & 0xFFu)) >
+                       (cell == START_BLEND ? START_BLEND_BOUND : 0);
+            wrong[cell] += (unsigned)off;
+            if (off && first < 0) first = cell;
+        }
+        start_free(&o);
+        const double ms = (double)(SDL_GetTicksNS() - started) / 1e6;
+        good = !ran || (first < 0 && !pretend);
+        if (!ran)
+            snprintf(line, sizeof line, "gegpu: start-up check: could not run: going on with the GPU, unchecked\n");
+        else if (first >= 0)
+            snprintf(line, sizeof line, "gegpu: start-up check: this GPU draws wrongly (%s: %u of %d pixels): the game "
+                     "is drawn in software\n", k_start_names[first], wrong[first], START_W * START_H);
+        else if (pretend)
+            snprintf(line, sizeof line, "gegpu: start-up check: a wrong picture is pretended (SR_GPU_STARTUP_CHECK=fail): "
+                     "the game is drawn in software\n");
+        else
+            snprintf(line, sizeof line, "gegpu: start-up check: %d pictures are right (%.1f ms)\n", START_CELLS, ms);
+    }
+    fputs(line, stderr);
+#ifdef SR_GPU_COHERENCE_SELFTEST
+    memcpy(s_selftest_start_line, line, sizeof line);
+#endif
+    return good;
+}
+
 #ifdef SR_GPU_COHERENCE_SELFTEST
 #include "ge_gpu_selftest.inc"
 #endif
@@ -12431,6 +13169,7 @@ static int gegpu_init_parts(void) {
     VKC(vkCreateShaderModule(s_dev, &smc, NULL, &s_vs));
     smc.codeSize = sizeof(k_frag_spv); smc.pCode = k_frag_spv;
     VKC(vkCreateShaderModule(s_dev, &smc, NULL, &s_fs));
+    kill_variants_init();
     if (s_dst_interlock) {
         smc.codeSize = sizeof(k_frag_rmw_spv); smc.pCode = k_frag_rmw_spv;
         VKC(vkCreateShaderModule(s_dev, &smc, NULL, &s_fs_rmw));
@@ -12541,14 +13280,17 @@ static int gegpu_init_parts(void) {
         return 0;
     }
 #endif
+    /* The last step that can fail (#2578), before the pipeline cache opens. */
+    if (!startup_check()) return 0;
     /* Last, so a failed init leaves no query pool and the switch off. */
     if (sr_perf_gpu_timestamps_requested()) (void)ts_setup(vi.queue_family);
     /* Open the driver cache before creating any pipelines. */
     pcache_open((VkPhysicalDevice)vi.physical);
     /* The unmasked color, alpha and depth clear uses this regular pipeline (#2361).
      * Create it before guest lists run so their first clear need not compile it. */
-    const PipeKey clear_key = pipe_clear_key(0x701u,
+    PipeKey clear_key = pipe_clear_key(0x701u,
         VK_COLOR_COMPONENT_R_BIT | VK_COLOR_COMPONENT_G_BIT | VK_COLOR_COMPONENT_B_BIT, 1);
+    clear_key.nokill = (uint8_t)s_kill_variants;   /* a clear sprite passes no test (kill_variant_key) */
     if (!pipe_get(&clear_key))
         fprintf(stderr, "gegpu: clear pipeline warmup failed; first use will retry\n");
     s_readback_commit_failures = 0;
@@ -12562,6 +13304,7 @@ static int gegpu_init_parts(void) {
     if (s_ace_af) ace_confirm(ACE_FEATURE_AF);       /* ... the one that filters */
     if (s_depth32) ace_confirm(ACE_FEATURE_DEPTH);   /* ... and the one that tests at 32 bits */
     s_ready = 1;
+    prewarm_open();
     ge_set_gpu_hooks(&k_hooks);
     fprintf(stderr, "gegpu: full GPU GE active (persistent targets, %s, states it cannot draw go to the "
                     "software rasterizer, counted by reason)\n",
@@ -12628,8 +13371,9 @@ void gegpu_shutdown(void) {
                         "while a picture was held stayed GE frames; %llu notes dropped\n",
                 s_cnt_movie_present_tex, s_cnt_movie_present_target, s_cnt_movie_tex, s_cnt_movie_present_ge,
                 (unsigned long long)sr_movie_dropped());
-    /* The device is idle: every pipeline this run made is in the cache. A lost device's cache is
-     * not kept, as the pipelines that lost it may be in it; the file stays as it was. */
+    /* The device is idle: every pipeline this run made is in the cache. A lost device's cache and key
+     * list are not kept, as the pipelines that lost it may be in them; the files stay as they were. */
+    prewarm_close(!lost);  /* first: its worker uses the cache */
     pcache_close(!lost);
     if (s_ts_on) {
         /* The device is idle: the recordings still marked in flight have their times too. */
@@ -12705,6 +13449,7 @@ static void gegpu_release(void) {
         s_rmw_pipe_n[m] = s_rmw_pipe_cap[m] = 0;
         pipe_index_free(&s_rmw_pipe_idx[m]);
     }
+    kill_variants_release();
     if (s_fs_rmw) vkDestroyShaderModule(s_dev, s_fs_rmw, NULL);
     s_fs_rmw = VK_NULL_HANDLE;
 
