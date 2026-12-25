@@ -3,12 +3,69 @@
 
 # Nakagawa Recomp v0.1.0 Release Notes
 
-Status: DRAFT. v0.1.0 is not released. This draft records the player stability policy and the Linux archive's
-status; the full change list and release qualification are tracked in [#2752](https://github.com/Jstar269/Nakagawa-Recomp/issues/2752).
-For the published release, see the [v0.0.4 release notes](RELEASE_NOTES_v0.0.4.md).
-The evidence the release must publish has its own unfilled form, the [v0.1.0 release evidence](RELEASE_EVIDENCE_v0.1.0.md).
+Status: CURRENT. These are the notes of v0.1.0, the first full release of Nakagawa Recomp. Its release page names the
+exact commit.
 
-Nakagawa is a work in progress, and v0.1.0 is an early release.
+Nakagawa is a work in progress. One retail game is playable so far, Hot Shots Tennis: Get a Grip. Most others are
+untested or stop early ([which games work](COMPATIBILITY.md#title-compatibility)). You bring your own game.
+
+New here? [Your first game on Windows](FIRST_GAME.md) covers every step. To try Nakagawa without a game, pick one of
+the two demos under **Test this PC**.
+
+## What's new since v0.0.4
+
+### Saves
+
+- Your desktop games now share one Memory Stick, as they do on a PSP. Nakagawa copies your old saves there and keeps
+  the originals ([how that works](#your-saves-on-desktop)).
+- Before you play, Nakagawa backs up that game's saves if they changed. It keeps five versions. Change the number or
+  turn it off in **Settings > Game > Auto save backups**.
+- The shared Memory Stick holds up to 32 GB if your drive has the room, and saving stays quick with many files on it.
+- Your saves and button settings survive a stopped move or a failed write.
+- On Windows, opening a file that another program is using no longer empties it.
+- If you close Nakagawa while a game is running, it warns you first. Close it again to quit, and you lose what the game
+  hasn't saved.
+
+### Games
+
+- More games can read their protected data files, and signed homebrew can be added.
+- On Windows, you can build games when your user folder's name has accents, foreign letters, an apostrophe or
+  brackets, such as `José` or `O'Brien`.
+- Compressed textures show the right colours. Red and blue were swapped.
+- Homebrew made with SDL 2 or SDL 3 opens its screen instead of stopping there.
+- After a game with an Ace package first plays, its page offers **Try Ace**.
+- With **Widescreen** on (in Enhanced and Ace), **Picture shape** follows your window (**Adaptive**) or stays at 16:9,
+  21:9 or 32:9.
+- Moving or resizing the game window on Windows pauses the game. It goes on where it stopped.
+- **Settings > PSP fonts > Get fonts from a game disc** (Experimental) takes the PSP's own fonts from a game disc that
+  has them, so you don't need a PSP to copy them. Select the disc in your library first.
+
+### The player
+
+- There is now an installer for Windows, `nakagawa-recomp-0.1.0-windows-x64-setup.exe`, beside the ZIP. It holds the
+  same files, needs no administrator rights, and adds Nakagawa to the Start menu. It uses the same library, saves and
+  settings as a normal ZIP copy ([about the installer](SETUP.md#windows-installer-setupexe)).
+- Button names match what is printed on your controller.
+- On the first start, Nakagawa asks once if it should tell you about new versions. You can change this in **Settings >
+  Updates**. Android doesn't ask yet.
+- The player rests while its window is out of sight, and your screen can sleep.
+- Two new switches in **Settings > Online and developer**, both off by default: **Discord status** shows the game you
+  play in Discord on Windows, and **Show news** loads project news.
+
+### More platforms
+
+- [Android](#android-arm64-experimental) and [Linux](#linux-x64-archive-experimental) are Experimental.
+
+## Updating from v0.0.4 or earlier
+
+Download v0.1.0 by hand: older players can't install it for you. Close your game and the player, back up your data, and
+extract the new ZIP into a new folder. A normal Windows copy finds your library, saves and settings. A portable copy
+needs a few [more steps](FIRST_GAME.md#8-update-without-leaving-your-data-behind) before you start the new player.
+
+Then choose **Rebuild all** in the library for the games an older version built. Keep the old folder and your backup
+until you have checked your saves.
+
+Used Online play before? Turn it on again once. Its page tells you what's new.
 
 ## Optional features
 
@@ -17,7 +74,8 @@ it on. New in v0.1.0: Local play, the **Cheats** panel on a game's page, and an 
 Tennis.
 
 - **Ace for Hot Shots Tennis** plays a match at about 60 FPS instead of 30, in one test on a quiet Windows PC
-  ([what was measured](COMPATIBILITY.md#ace-mode-what-was-measured)). Choose Ace on the game's page.
+  ([what was measured](COMPATIBILITY.md#ace-mode-what-was-measured)). Choose Ace on the game's page. The game's
+  messages no longer miss button presses. The launcher asks you to rebuild the game once to get this.
 - **Ace for LittleBigPlanet** is Experimental and works with disc version 2.00 only. It has not been measured at
   60 FPS.
 - **Texture packs** (Experimental) replace a game's textures in Enhanced and Ace, once you choose a pack
@@ -27,25 +85,27 @@ Tennis.
 - **Fast forward:** in Enhanced and Ace, hold Tab or press F9.
 - **Cheats** (Experimental) come from a CWCheat file you supply, or from a community database you choose to download
   ([how](SETUP.md#cheats-cwcheat-files)).
-- **Online play** lets games use the PSP's ad hoc multiplayer over the internet through a community server. The
-  connection is not encrypted ([how](ONLINE_FEATURES.md#online-play)).
+- **Online play** (Experimental) lets games use the PSP's ad hoc multiplayer over the internet through a community
+  server. The connection is not encrypted ([how](ONLINE_FEATURES.md#online-play)).
 - **Local play** (Experimental) joins devices on one home network, with no internet server
   ([how](ONLINE_FEATURES.md#local-play)).
+- **Fair rooms:** Nakagawa goes online only with the original game. Turn off 60 FPS and cheats for a game, then start
+  it again before you join a room. Rebuild games from v0.0.4 first. Players on other programs aren't checked.
+- **Nakagawa mark:** Online play adds an invisible mark to your name, so that Nakagawa players can be counted. It holds
+  no ID, but the server and other players there can tell that you use Nakagawa.
+- **Who is playing:** with Online play on, the library shows how many people are playing on your server, if the server
+  says so. Not on Android yet.
 
 ## Checking your download
 
 These steps are for the Windows ZIP, `nakagawa-recomp-0.1.0-windows-x64.zip`.
 
-<!-- Release day (owner): these steps describe an unsigned Windows build, which is what the project can make today.
-If the v0.1.0 binaries are Authenticode-signed, the build attestations no longer match the signed files
-(RELEASE_SIGNING.md, "What the attestations cover"): rewrite the SmartScreen paragraph here and in FIRST_GAME.md
-section 3, and step 3 below, before publishing.
-Delete this comment before the notes are packaged or published. -->
+For the installer, do step 1 before you run it: download its own `.sha256` file, and put
+`nakagawa-recomp-0.1.0-windows-x64-setup.exe` in place of the ZIP's name in the check. Steps 2 and 3 are for the ZIP only.
+The installer has no publisher signature either, so the same warning and the same rules apply.
 
-The project has no Windows code-signing certificate today
-([#1284](https://github.com/Jstar269/Nakagawa-Recomp/issues/1284)), so unless that changes before the release,
-`nakagawa_player.exe` has no publisher signature, and Windows may warn you the first time you run it. Do the checks
-below first. [Your first game](FIRST_GAME.md#3-extract-and-start) says when it is safe to go on past the warning. If
+The Windows files aren't code-signed yet ([#1284](https://github.com/Jstar269/Nakagawa-Recomp/issues/1284)). So Windows
+may warn you the first time you run `nakagawa_player.exe`. Do the checks below first. [Your first game](FIRST_GAME.md#3-extract-and-start) says when it is safe to go on past the warning. If
 Windows or your antivirus reports a threat, stop and don't run the file, even if the checks below pass.
 
 To open PowerShell in a folder, open that folder in File Explorer, type `powershell` in the address bar and press
@@ -112,8 +172,8 @@ not run yet.
 
 3. With the [GitHub CLI](https://cli.github.com/), check that each file under `bin\` was built by this
    repository's release workflow. Each file carries a signed build attestation. The GitHub CLI needs you to sign
-   in once first (`gh auth login`). You need the full 40-character commit that v0.1.0 was built from, the
-   **Full source commit** in the [v0.1.0 release evidence](RELEASE_EVIDENCE_v0.1.0.md#the-files-tested). The
+   in once first (`gh auth login`). You need the full 40-character commit that v0.1.0 was built from, which the
+   [release page](https://github.com/Jstar269/Nakagawa-Recomp/releases/tag/v0.1.0) names. The
    `v0.1.0` tag on GitHub should point to the same commit. Don't use the newest commit on `main`. If you can't find
    a full 40-character commit there, or the tag points to a different one, stop here. In the first line of the
    check below, replace everything between the single quotes, including the angle brackets, with that commit, and
@@ -121,10 +181,6 @@ not run yet.
    `bin\`, hidden files included. Its last line starts with `PASSED` only when it could list every file there,
    there is at least one, and every one of them verified. Otherwise it starts with `FAILED` and says why, naming
    each file that did not verify:
-
-   <!-- Release day (owner): fill the release evidence's "Full source commit" row and check that the v0.1.0 tag points to
-   the same commit before publishing; nothing else guarantees that the release names it. Delete this comment before
-   the notes are packaged or published. -->
 
    ```powershell
    $Commit = '<the full 40-character commit>'
@@ -152,27 +208,27 @@ not run yet.
 If any check fails, don't run the file. Report it privately, as [`SECURITY.md`](../SECURITY.md#report-a-vulnerability)
 describes.
 
-**Signed checksum file, if published.** Today the repository holds none of the project's update-signing public keys
-([`RELEASE_SIGNING.md`](RELEASE_SIGNING.md#the-public-keys-in-the-build)), so there is no key to check a signature
-against. If the v0.1.0 release page also lists `nakagawa-recomp-0.1.0-windows-x64.zip.sha256.minisig` and
-`nakagawa-recomp-0.1.0-windows-x64.zip.sha256.minisig2`, they are signatures of the checksum file from step 1, one
-with each update-signing key. You can check them with minisign 2.0.0 or later against `assets/update_signing_key.pub`
-and `assets/update_signing_key_pq.pub` at the commit from step 3, with the two commands in step 3 of
-[Sign a release](RELEASE_SIGNING.md#sign-a-release). These commands do not print `PASSED`: a check succeeds when
-minisign reports the signature verified and shows the trusted comment
-`nakagawa-recomp 0.1.0 windows-x64 zip checksum` that Sign a release gives both signatures. If either check fails,
-don't run the file.
+**Signed checksum file.** This check is optional. The release page also lists two signatures of the checksum file from
+step 1: `nakagawa-recomp-0.1.0-windows-x64.zip.sha256.minisig` and
+`nakagawa-recomp-0.1.0-windows-x64.zip.sha256.minisig2`. Check both with minisign 2.0.0 or later and the two public keys
+`assets/update_signing_key.pub` and `assets/update_signing_key_pq.pub` at the commit from step 3. Step 3 of
+[Sign a release](RELEASE_SIGNING.md#sign-a-release) has the two commands. The key IDs are
+`440C913138A3D6DF` and `B728FF192CAD4F90`.
+
+These commands do not print `PASSED`: a check succeeds when minisign reports the signature verified and shows the
+trusted comment `nakagawa-recomp 0.1.0 windows-x64 zip checksum`. If either check fails, don't run the file.
 
 ## Android ARM64 (Experimental)
 
 The APK includes only the launcher, with no games or demos. You need an ARM64 device with Android 11 or later
 and Vulkan 1.1. To try a PSP game you own, build it on a PC with the Android Native Development Kit (NDK).
 
-1. Install the signed ARM64 APK from this release's assets if it is available. Check its SHA-256 against
-   the adjacent checksum first. Do not uninstall an existing copy to get around an update error.
+1. Install the signed ARM64 APK from this release's assets. Check its SHA-256 against
+   the checksum next to it first. Do not uninstall an existing copy to get around an update error.
    A newer APK with the same app ID and signing certificate keeps your saves and local backups when installed as
    an update. An APK signed with a different key cannot update that installation. Keep the old app and its data
-   if Android refuses the update.
+   if Android refuses the update. The app's signing certificate has this SHA-256 fingerprint:
+   `F1:C6:F0:FA:A5:4A:F8:A3:6B:35:4E:C9:33:11:21:AD:6D:E0:3C:4D:7B:5F:84:03:DA:47:E3:18:15:AB:F3:8C`.
 2. On your PC, add your disc image to Nakagawa. On the game's page in the desktop version for this release, choose
    **Build for Android (Experimental)** if it is offered. Choose **Choose APK**, pick the same APK you installed on
    your device, then select **Build** or **Build again**, whichever is shown.
@@ -185,70 +241,61 @@ and Vulkan 1.1. To try a PSP game you own, build it on a PC with the Android Nat
 The app asks **Add this game build?** each time before it adds a build. Choose **Add** for a file you exported
 yourself; **Cancel** changes nothing.
 
-With a debug build of the app, four retail games have started from unchanged PC exports on one device (a Pixel 11
-Pro Fold) and reached their first screens. None of the four was played beyond those screens in this test, so
-gameplay from an unchanged PC export remains unverified. The one title screen measured ran at about 12 frames per
-second ([#4578](https://github.com/Jstar269/Nakagawa-Recomp/issues/4578)); gameplay speed remains unmeasured in
-these four tests.
+In a test of a development build on one device (a Pixel 11 Pro Fold), four games started and reached their first screens. The test went no
+further. Games may be slow: the one title screen measured ran at about 12 frames per second
+([#4578](https://github.com/Jstar269/Nakagawa-Recomp/issues/4578)).
 
-The Experimental Android game runtime shows an on-screen pad with matching touch zones. It is on by default and
-hides while a game controller is connected. To turn it off, open **Settings > Controls** and choose
-**On-screen touch pad**. This does not add games to the launcher APK.
+Games show a touch pad on the screen, with a Pause button that opens the pause menu. The pad hides while a controller is
+connected. To turn it off, open **Settings > Controls** and choose **On-screen touch pad**. A game stays paused while
+the app is in the background.
 
 [Online play](ONLINE_FEATURES.md#online-play) on Android is Experimental and off by default. To try it, go to
-**Settings > Online and developer > Online play** and choose a server. The connection is unencrypted.
+**Settings > Online and developer > Online play**, choose a server and then **Turn on**. The connection is unencrypted.
 
-In the Experimental Android app, if the save-folder picker can't open, choose **Back** and try **Add a save**
-again. The **Saves** page does not offer a desktop save-folder button.
+To add a save you already have, choose **Saves > Add a save** and pick the one folder that contains the save's
+PARAM.SFO, not the whole SAVEDATA folder. If the folder picker doesn't open, choose **Back** and try again. The app can't
+copy saves or backups back to a PC.
 
-In the Experimental Android app, **Saves > Add a save** can ask Android's folder picker for one save folder.
-Choose the folder that contains the save's PARAM.SFO, not the whole SAVEDATA folder.
-Local backups stay inside the app: there is no in-app export to a PC. The
-[Android handheld walkthrough](ANDROID_DEVELOPMENT.md#play-on-an-android-handheld-experimental) covers the two
-transfer folders, controller and touch controls, how to quit, and what to keep before changing installs.
+The [Android handheld walkthrough](ANDROID_DEVELOPMENT.md#play-on-an-android-handheld-experimental) covers copying the
+exported file, controllers and touch controls, how to quit, and what to keep before you change installs.
 
-## Linux x64 archive (Experimental, if published)
+## Linux x64 archive (Experimental)
 
-One title has been imported, built and run through its scripted route from a test build of the archive, on Ubuntu
-24.04 under WSL 2, without a display or a graphics card
-([the run](https://github.com/Jstar269/Nakagawa-Recomp/issues/306#issuecomment-7543291576)). Nobody has yet reported a
-real window, a graphics card, sound, a controller or the Steam Deck; the checklist in
-[Linux x64 archive](SETUP.md#linux-x64-archive-experimental) says what to try
-([#306](https://github.com/Jstar269/Nakagawa-Recomp/issues/306)).
+The Linux version has been tested only without a display or a graphics card
+([the run](https://github.com/Jstar269/Nakagawa-Recomp/issues/306#issuecomment-7543291576)). Nobody has yet reported on a
+real desktop or a Steam Deck. The checklist in [Linux x64 archive](SETUP.md#linux-x64-archive-experimental) says what to
+try, and [#306](https://github.com/Jstar269/Nakagawa-Recomp/issues/306) is the place to tell us.
 
-1. If the release includes `nakagawa-recomp-<version>-linux-x64.tar.gz`, check it against its `.sha256`.
+1. Download `nakagawa-recomp-0.1.0-linux-x64.tar.gz` and check it against its `.sha256`.
    Extract it to a new folder on a Linux filesystem. In a desktop session, run `bin/nakagawa_player`
    from that folder. Use the player archive, not GitHub's source archive or a workflow bundle.
 2. This route needs x86_64 Linux, glibc 2.39 or newer and a working Vulkan 1.1-capable driver and loader.
-   The archive includes SDL3 and SDL3_ttf. To build a game, you also need the host's CPython 3.14 or 3.15,
-   GCC and Make; the player does not download them on Linux. See the
-   [Linux player notes](LINUX_DEVELOPMENT.md#the-player-on-linux).
+   To build a game, you also need CPython 3.14 or 3.15, GCC, Make and the Vulkan headers and loader library; the
+   player does not download them on Linux ([what you need](SETUP.md#linux-x64-archive-experimental)).
 3. Add your own disc, choose **Build game**, then **Play** when the package is ready. If the game opens
-   behind the launcher, switch to the game window in your desktop session. If the controller sends
-   **Guide** to the game, it opens the pause menu; the Android on-screen game pad is not available on Linux.
+   behind the launcher, switch to the game window in your desktop session. The pause menu works only in games built
+   on a system that has the SDL3_ttf development files.
    Save in the game before quitting to the library. For existing saves, keep a separate copy first and see
    [where your data lives](SETUP.md#switching-to-the-new-data-folder).
 
-There is no installer. **Check for updates** uses your system's libcurl. **Download** appears only when this build and
-the new release both carry the project's update signatures; otherwise the page links to the release on GitHub.
+There is no installer for Linux. **Check for updates** uses your system's libcurl. **Download** appears only when this
+build and the new release both carry the project's update signatures; otherwise the page links to the release on
+GitHub.
 **Install** (Experimental) unpacks the checked archive into a new folder beside the running copy with the system's
 tar. It has not been tried on a real Linux desktop.
 
-A Linux x64 archive does not cover ARM Linux or establish that any specific handheld can play a game.
+The archive is for x64 PCs, not ARM Linux.
 
 ## Your saves on desktop
 
 On desktop, games run from a built package share one Memory Stick by default. The first such launch copies old
 per-game saves to `saves/Memory Stick` and leaves the originals in place. Standard saves go in `PSP/SAVEDATA` there.
 When old folders contain different versions of the same save, the library summarizes which versions stayed
-active and which were kept. It names up to three conflicts and shows a count for the rest if there is room.
-The game's Saves page lists its kept copies.
-**Cancel** stops the launch and returns to the library. The next launch using the same shared Memory Stick
-can resume from a verified checkpoint or plan the copy again if the old saves changed. If you need the old
-saves, choose **Back to library** on the error card instead of starting without them.
-If you choose **Start without these saves**, Nakagawa retries the copy and keeps the originals in place.
-It tries to skip the listed folders, but a folder that becomes readable or no longer blocks the copy can
-still be copied.
+active and which were kept. The game's Saves page lists its kept copies.
+While the saves are being copied, **Cancel** stops the launch and returns to the library; the next launch carries on
+with the copy. If you need the old saves, choose **Back to library** on the error card instead of starting without them.
+If you choose **Start without these saves**, Nakagawa retries the copy without the listed folders where
+it can and keeps the originals in place.
 
 **Before going back to v0.0.4 or earlier**, close both players and back up your entire `saves` folder.
 The older player normally reads its per-game folders; it will not pick up new progress from the shared stick.
@@ -265,22 +312,19 @@ different version of that same save, a successful import keeps the active versio
 version in `Kept copies`.
 If the option isn't offered, keep the old folder and your backup.
 
-Android still uses per-game folders. A custom `SR_MEMSTICK` skips the move. See
+Android still uses per-game folders. If you set your own Memory Stick folder with `SR_MEMSTICK`, nothing is moved. See
 [Your saves and the shared Memory Stick](SETUP.md#your-saves-the-shared-memory-stick) for folder locations
 and recovery steps ([#2744](https://github.com/Jstar269/Nakagawa-Recomp/issues/2744)).
 
 If the first copy stops, the player gives more specific advice for common causes, such as not enough space or
-a save record it can't read. If a folder list is too long for the card, **Copy details** includes the list.
+a save record it can't read.
 
 On Windows, the usual profile is shared between versions even if you extract the new ZIP into a separate program
 folder. A portable copy has its own data folder; follow the [portable update steps](FIRST_GAME.md#8-update-without-leaving-your-data-behind).
 
-- After removing a game with its saves, the library leaves out the shared and unclaimed save counts if both
-  are zero.
 - If a path is too long for the first save copy, the player names that problem and points to the recovery steps.
   **Start without these saves**, when offered, tries to leave those folders out of the copy and keeps the originals.
-- On Windows, a game can now rename a save file it is still using. If the new name belongs to a file the game
-  also has open, the rename is refused and both files stay as they were.
+- Fixed: on Windows, a game can rename a save file it is still using.
 - If a save problem stops your first game from starting, the first-game guide explains what to do: choose
   **Copy details** while the error card is open, then choose **Back to library**, and keep your original save
   folders and your backup.
@@ -293,33 +337,51 @@ folder. A portable copy has its own data folder; follow the [portable update ste
 - A queued game build continues in the background after the tools install. If the build tools download fails
   while games are queued, choose **Retry download** on the **Build tools could not be installed** card and agree
   to the download again; the queued builds then continue in the background.
-- If a queued build would open a start-error card while the setup wizard is open, the queue pauses, setup stays on
-  screen, and the error appears when you return to the library.
+- If a queued build can't start while the setup wizard is open, you see the error when you return to the library.
 
 ## Launching and troubleshooting
 
-- For recognized network stops reported by older game packages, the error card and its known-issue link name the
-  same issue.
 - A game built with v0.0.4 or earlier doesn't read the choices from the **Cheats** panel. With cheats on and choices
   saved for that game, it won't start until you rebuild its package or turn cheats off.
+- A game built with v0.0.4 keeps your own buttons and Enhanced options after the update. A fixed **Picture shape** works
+  once you rebuild it.
 - After you unpack a new ZIP into a new folder, a Steam shortcut still starts the old copy. Close Steam, then
   choose **Add to Steam** once on the game's page in the new copy: it updates the shortcut instead of adding a
   second one.
 
 ## Controls and graphics
 
-- Controller settings can name an Xbox Elite Series 2 when SDL doesn't provide a specific name and the
-  controller reports matching IDs.
+- Controller settings recognize more Xbox Elite Series 2 controllers by name.
+- **Guide** can't be assigned to a PSP button.
 - Graphics presets are off until you choose one, and a preset applies only when a game plays in Enhanced or Ace.
-- If the runtime reports an FSR 1 refusal with a reason the player doesn't recognize, graphics settings show a
-  generic refusal notice while the affected FSR 1 preset remains selected. The refusal does not change your
-  selection.
 
 ## Known issues
 
+- **Build for Android on a PC fails when your Windows user folder has a space or a letter like Ł in its
+  name** ([#5728](https://github.com/Jstar269/Nakagawa-Recomp/issues/5728)).
+- **LittleBigPlanet's online part doesn't work yet.** Choosing it can end the game with "Game stopped early". Save first
+  ([#5679](https://github.com/Jstar269/Nakagawa-Recomp/issues/5679)).
+- **Pausing an online match for 30 seconds or more ends it for you.** Use **Quit to library** to get out
+  ([#5954](https://github.com/Jstar269/Nakagawa-Recomp/issues/5954)).
+- **Hot Shots Tennis can't unlock achievements yet.** Its page says so
+  ([#5659](https://github.com/Jstar269/Nakagawa-Recomp/issues/5659)).
+- **Smooth motion can slow a handheld down and make the sound drop out,** as seen on one Android handheld. It is off by
+  default, so leave it off there ([#5721](https://github.com/Jstar269/Nakagawa-Recomp/issues/5721)).
 - **Sound reverb isn't played yet.** A game that turns on the PSP's sound reverb keeps running, and you hear its
   sound without the echo. The log says `SAS_REVERB_UNMODELED` once per run
   ([#3413](https://github.com/Jstar269/Nakagawa-Recomp/issues/3413)).
+- **Removing a large game can take up to 40 seconds,** and the page doesn't react meanwhile, as seen on Android. Wait,
+  and don't press buttons ([#5531](https://github.com/Jstar269/Nakagawa-Recomp/issues/5531)).
+- **The Remove card's size can be too small.** It leaves out the imported copy of the disc that Remove also deletes
+  ([#5412](https://github.com/Jstar269/Nakagawa-Recomp/issues/5412)).
+- **A game that prints messages without end can fill your disk.** If a game hangs, close it
+  ([#3750](https://github.com/Jstar269/Nakagawa-Recomp/issues/3750)).
+- **On Android, the keyboard can cover a game's text:** the name you are typing
+  ([#5527](https://github.com/Jstar269/Nakagawa-Recomp/issues/5527)), or a message where there is nothing to type
+  ([#5513](https://github.com/Jstar269/Nakagawa-Recomp/issues/5513)). Closing the keyboard should show it.
+- **On Android, an import that is cut off can leave a large copy behind** that uses storage. If the app is
+  closed in the middle of **Replace and play**, the game may have no build until you import one again
+  ([#5414](https://github.com/Jstar269/Nakagawa-Recomp/issues/5414)).
 
 ## Player stability policy
 
@@ -327,20 +389,13 @@ The [player stability policy](RUNTIME_PACKAGING_ARCHITECTURE.md#7-per-user-data-
 sets out what users and later releases can rely on
 ([#2745](https://github.com/Jstar269/Nakagawa-Recomp/issues/2745)):
 
-- **Shortcuts and scripts.** Stable user-facing flags, including `--launch-title` and `--user-data-root`, and the
-  listed user-facing environment variables keep their meaning through at least one published release of notice
-  before removal or repurposing. The release notes announce the change and name its replacement.
+- **Shortcuts and scripts.** The command-line options and environment variables the policy lists for users, such as
+  `--launch-title` and `--user-data-root`, don't change or go away without at least one release of notice. The release
+  notes announce the change and its replacement.
 - **User files.** The policy lists each format's version, migration, refusal and backup rules for settings,
   library entries, controls, PSP system settings, saves, manifests, enhancement declarations, built game packages,
   cheats and texture packs. The previous supported format remains readable through a removal notice release,
   including its existing migration on read.
-- **Release files.** A change to the release asset naming convention also gets at least one published release of
-  notice; that release keeps the existing convention for its own version. Published assets remain immutable.
-  The policy also documents user-data locations, version tags and update signing.
-- **Developer controls.** QA, capture, hidden and test flags have explicit classes. They may change without the
-  notice period for stable user-facing options; the policy separately identifies developer-only variables.
+- **Release files.** The names of the download files don't change without at least one release of notice.
 - **Save states.** Save states are bound to the exact build that wrote them and are not a stable format. They are
   not offered by the v0.1.0 player, and the policy does not promise to carry them across a rebuild or update.
-
-The policy's classes and notice period are set out in the runtime packaging architecture
-([#2745](https://github.com/Jstar269/Nakagawa-Recomp/issues/2745)). This entry records that policy without changing it.

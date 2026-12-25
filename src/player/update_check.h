@@ -232,6 +232,10 @@ bool nk_update_check(const NkUpdateTarget *target, PackageHttpOpen transport,
                      void *transport_context, const char *current_version,
                      NkUpdateCheckResult *result, NkUpdateError *error);
 
+/* False where nk_update_check with the native transport is UPDATE_PLATFORM_UNSUPPORTED
+   (Android), so the player does not offer the check there (#5840). Connects to nothing. */
+bool nk_update_check_supported(void);
+
 typedef struct {
     char sha256[65];
     uint64_t size_bytes;
@@ -250,8 +254,9 @@ bool nk_update_download(PackageHttpOpen transport, void *transport_context,
                         NkUpdateArchiveIdentity *out_identity, NkUpdateError *error);
 
 /* Whether code (NkUpdateError.code) says the release's files may not be the project's own:
-   UPDATE_SIGNATURE_INVALID, UPDATE_SIGNATURE_UNKNOWN_KEY or UPDATE_HASH_MISMATCH. Its text
-   tells the player not to download it by hand, so the player offers no release page then. */
+   UPDATE_SIGNATURE_INVALID, UPDATE_SIGNATURE_UNKNOWN_KEY, UPDATE_HASH_MISMATCH or
+   UPDATE_CHECKSUM_CONFLICT. The player then offers no release page for that release
+   (player_update_release_refused). */
 bool nk_update_error_distrusts_release(const char *code);
 
 /* Whether an install that failed with code leaves a download that was checked again, so the

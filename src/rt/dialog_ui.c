@@ -261,21 +261,35 @@ void sr_dialog_ui_drawn(int drawn) {
     sr_dialog_ui_abandon("the in-game UI pass drew no dialog");
 }
 
-void sr_dialog_ui_abandon(const char *why) {
-    const int had_msg = sr_msgdialog_overlay_active();
-    const int had_list = sr_savelist_overlay_active();
+/* Close the open dialog without the person's answer. */
+static void dialog_close_unanswered(int had_msg, int had_list) {
     if (had_msg) {
         if (sr_msgdialog_overlay_view()->yesno && !s_msg_no_cancel) {
             /* Hand Update the same buttonPressed value as Circle. This host fallback has
              * no PSP measurement (#3714). */
             sr_msgdialog_overlay_key(MSGDIALOG_KEY_CANCEL);
-            fprintf(stderr, "sceUtilityMsgDialog: presenter failed; answered NO as Circle (UNMEASURED)\n");
+            fprintf(stderr, "sceUtilityMsgDialog: question not shown; answered NO as Circle (UNMEASURED)\n");
         } else {
             sr_msgdialog_overlay_abandon();
         }
         s_msg_no_cancel = 0;
     }
     if (had_list) sr_savelist_overlay_abandon();
+}
+
+void sr_dialog_ui_not_whole(void) {
+    const int had_msg = sr_msgdialog_overlay_active();
+    const int had_list = sr_savelist_overlay_active();
+    if (!had_msg && !had_list) return;
+    dialog_close_unanswered(had_msg, had_list);
+    fprintf(stderr, "DIALOG_UI: the open %s could not be shown whole; answering only this one\n",
+            had_list ? "save list" : "message dialog");
+}
+
+void sr_dialog_ui_abandon(const char *why) {
+    const int had_msg = sr_msgdialog_overlay_active();
+    const int had_list = sr_savelist_overlay_active();
+    dialog_close_unanswered(had_msg, had_list);
     if (!s_draw_failed) {
         s_draw_failed = 1;
         if (had_msg || had_list) {

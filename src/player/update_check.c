@@ -951,6 +951,10 @@ done:
     return ok;
 }
 
+bool nk_update_check_supported(void) {
+    return package_builder_native_transport() != NULL;
+}
+
 bool nk_update_check(const NkUpdateTarget *target, PackageHttpOpen transport,
                      void *transport_context, const char *current_version,
                      NkUpdateCheckResult *result, NkUpdateError *error) {
@@ -1121,7 +1125,8 @@ bool nk_update_download(PackageHttpOpen transport, void *transport_context,
 bool nk_update_error_distrusts_release(const char *code) {
     return code && (strcmp(code, "UPDATE_SIGNATURE_INVALID") == 0 ||
                     strcmp(code, "UPDATE_SIGNATURE_UNKNOWN_KEY") == 0 ||
-                    strcmp(code, "UPDATE_HASH_MISMATCH") == 0);
+                    strcmp(code, "UPDATE_HASH_MISMATCH") == 0 ||
+                    strcmp(code, "UPDATE_CHECKSUM_CONFLICT") == 0);
 }
 
 bool nk_update_error_leaves_checked_download(const char *code) {

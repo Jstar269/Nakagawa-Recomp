@@ -672,6 +672,12 @@ bool package_http_open_following(PackageHttpGetOnce get_once, void *get_context,
                                  const PackageHttpOptions *options, const char *url,
                                  const char *allowed_hosts, PackageHttpResponse *response);
 
+/* The same rule for the following GET above: an answer that is neither a redirect nor 200 comes
+   back too, with true, for the caller to read. */
+bool package_http_open_following_any(PackageHttpGetOnce get_once, void *get_context,
+                                     const PackageHttpOptions *options, const char *url,
+                                     const char *allowed_hosts, PackageHttpResponse *response);
+
 /* The same client for the single request of the native entry point above: url
    must be allowed, no redirect is followed, and whatever status answers comes back, with
    true, for the caller to read (final_url is url). */
@@ -760,6 +766,12 @@ typedef struct {
     char staging_path[NK_MAX_PATH];
     PackagePrerequisite item;
 } PackageBootstrapSession;
+
+/* Puts the finished tree at staged_dir in final_dir's place. The old tree is moved to
+ * "<final_dir>.old" and removed only once the new one is in place; when that fails it comes
+ * back, so there is always one of the two (#5571). An older one a stop left there is put back
+ * first. False leaves staged_dir where it is. */
+bool package_builder_replace_tree(const char *staged_dir, const char *final_dir);
 
 /* Windows-only install of the pinned embedded CPython ("cpython-embed-amd64") into
  * <data_root>/prerequisites/python on a worker thread: it downloads and verifies the

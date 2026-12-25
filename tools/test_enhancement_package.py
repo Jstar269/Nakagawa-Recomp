@@ -5793,10 +5793,14 @@ class TestAltGateStaticChecks(unittest.TestCase):
                 "leaf": self.LEAF, "other": self.OTHER}
 
     def _package(self, words: dict[int, int], sha256: str, *, alternates: list[str] | None = None,
-                 extra_sites: list[dict[str, Any]] | None = None) -> dict[str, Any]:
+                 extra_sites: list[dict[str, Any]] | None = None,
+                 site_keys: dict[str, Any] | None = None) -> dict[str, Any]:
         site = {"id": "ALT", "function": "caller", "insn_offset": self.SITE - self.CALLER,
                 "stock_digest": compute_stock_words_digest([words[self.SITE]]), "transform": "gate_30hz_alt",
                 "alternates": alternates if alternates is not None else ["tick1", "tick2"]}
+        site.update(site_keys or {})
+        if site["transform"] != "gate_30hz_alt":
+            del site["alternates"]
         return {
             "schema_version": 1, "id": "synth.alt", "display_name": "Synthetic alternate gate",
             "version": "1.0.0", "category": "timing_frame_presentation",
@@ -5931,7 +5935,8 @@ class TestAltGateStaticChecks(unittest.TestCase):
                 _addiu(V0, V0, 1), _sw(V0, 0x1B0, S1), _move(A0, S1), _jal(t1), NOP, _jal(t2), _move(A0, S1),
                 _lw(S1, 8, SP), _lw(RA, 12, SP), JR_RA, _addiu(SP, SP, 16)]
 
-    def _site_statement(self, tmp: Path, name: str, with_package: bool) -> str:
+    def _site_statement(self, tmp: Path, name: str, with_package: bool,
+                        site_keys: dict[str, Any] | None = None) -> str:
         """Generate the fixture with the package (or without, the Authentic build) and return the
         site's statement: from the jal's trace hook to the end of its call."""
         words = self._words(target=self._run_target(), table=[])
@@ -5939,7 +5944,8 @@ class TestAltGateStaticChecks(unittest.TestCase):
         args = []
         if with_package:
             pkg_path = tmp / f"{name}.json"
-            pkg_path.write_text(json.dumps(self._package(words, hashlib.sha256(elf).hexdigest())), encoding="utf-8")
+            pkg_path.write_text(json.dumps(self._package(words, hashlib.sha256(elf).hexdigest(),
+                                                         site_keys=site_keys)), encoding="utf-8")
             (tmp / f"{name}.symbols.json").write_text(
                 json.dumps({k: f"0x{v:08x}" for k, v in self._symbols().items()}), encoding="utf-8")
             args = [f"--enhancement-package={pkg_path}"]
@@ -5950,7 +5956,9 @@ class TestAltGateStaticChecks(unittest.TestCase):
         lines = b"\n".join(files.values()).decode("utf-8").splitlines()
         at = next(i for i, line in enumerate(lines) if f"sr_begin(s, 0x{self.SITE:08x}u" in line)
         if with_package:
-            end = next(i for i in range(at, len(lines)) if lines[i] == "    } }")
+            # The alternate gate and a gate with runs_on_press end with a block; a plain gate does not.
+            closing = ("    } }", "    }")
+            end = next(i for i in range(at, len(lines)) if lines[i] in closing)
         else:
             end = next(i for i in range(at, len(lines)) if "sr_aot_return_boundary_end" in lines[i])
         return "\n".join(lines[at:end + 1])
@@ -6056,6 +6064,182 @@ class TestAltGateStaticChecks(unittest.TestCase):
             # Toggle on, per visit: updates 0-3 alternate; after the gap at 4-5 update 6 is stock;
             # update 7's two visits both take the alternates; after the gap at 9, update 10 is stock.
             self.assertEqual(part(out, "on"), expect("on", "SASA" "SAAS" "SASA"))
+
+    @unittest.skipUnless(GCC, "TOOLCHAIN_MISSING: needs a host C compiler")
+    def test_follows_gate_runs_the_gates_inside_the_gated_function(self) -> None:
+        """#5612: the shipped guide site (S1084) gates a function that itself reaches gated
+        statements through virtual calls. A gate_30hz_alt site keeps a phase of its own, so when a
+        scene began on an odd update every stock call fell on an update the inner gates skip: an
+        inner count never moved, and the window that waits for it never took a press. With the
+        shipped site's options the inner gate runs with the stock call whatever update the site is
+        first reached on, and after every gap."""
+        shipped = json.loads((ROOT / "assets" / "enhancements" / "ucus98701-60hz.json").read_text("utf-8"))
+        shipped_site = next(site for site in shipped["sites"] if site["id"] == "S1084")
+        keys = {key: shipped_site[key] for key in ("follows_gate",) if key in shipped_site}
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            tmp = Path(tmp_dir)
+            statement = self._site_statement(tmp, "inner", with_package=True, site_keys=keys)
+            callees = list(dict.fromkeys(re.findall(r"(\w+)\(s\); SR_TAIL_DRAIN", statement)))
+            self.assertEqual(len(callees), 3, statement)
+            harness = tmp / "inner.c"
+            harness.write_text(
+                "#include \"recomp.h\"\n"
+                "#undef SR_TAIL_DRAIN\n#define SR_TAIL_DRAIN(s) ((void)0)\n"
+                "#define sr_aot_return_boundary_begin(s, r, c, k) 0\n"
+                "#define sr_aot_return_boundary_end(s) 0\n"
+                "int nk_enhancement_on(void) { return 1; }\n"
+                "uint32_t nk_enhancement_updates;\n"
+                "static inline int nk_enhancement_gate_30hz(void) "
+                "{ return (nk_enhancement_updates & 1u) == 0u; }\n"
+                "/* The gated function: its own work, then a gated unit step (an inner count). */\n"
+                f"static void {callees[0]}(CpuState *s) {{ (void)s; putchar(nk_enhancement_gate_30hz() "
+                "? 'C' : 's'); }\n"
+                f"static void {callees[1]}(CpuState *s) {{ (void)s; putchar('-'); }}\n"
+                f"static void {callees[2]}(CpuState *s) {{ (void)s; }}\n"
+                f"static void site(CpuState *s) {{\n{statement}\n}}\n"
+                "int main(int argc, char **argv) {\n"
+                "    CpuState st; CpuState *s = &st; memset(&st, 0, sizeof st);\n"
+                "    if (argc != 3) return 2;\n"
+                "    nk_enhancement_updates = (uint32_t)atoi(argv[1]) - 1u;\n"
+                "    for (const char *u = argv[2]; *u; u++) {\n"
+                "        nk_enhancement_updates++;\n"
+                "        if (*u == '1') site(s); else putchar(' ');\n"
+                "    }\n"
+                "    putchar('\\n');\n"
+                "    return 0;\n"
+                "}\n", encoding="utf-8")
+            exe = tmp / "inner.exe"
+            assert GCC is not None, "skipUnless(GCC) runs this test only with a compiler"
+            built = _run([GCC, "-std=gnu11", "-Wall", "-Werror", "-Wno-unused-function",
+                          "-Wno-misleading-indentation", "-Wno-unused-variable",
+                          f"-I{ROOT / 'src' / 'rt'}", "-o", str(exe), str(harness)],
+                         capture_output=True, text=True)
+            self.assertEqual(built.returncode, 0, built.stderr)
+
+            def run(first: int, updates: str) -> str:
+                return _run([str(exe), str(first), updates], check=True, capture_output=True,
+                            text=True).stdout.rstrip("\n")
+
+            # C: the stock call with the inner gate open, s: the stock call with it shut, -: the alternates.
+            self.assertEqual(run(100, "1" * 8), "C-C-C-C-")
+            self.assertEqual(run(101, "1" * 8), "sC-C-C-C")
+            self.assertEqual(run(100, "1110111"), "C-C C-C")
+            self.assertEqual(run(101, "1110111"), "sC- sC-")
+
+    def test_runs_on_press_refusals(self) -> None:
+        plain = {"transform": "gate_30hz"}
+        cases: tuple[tuple[str, dict[str, Any], str], ...] = (
+            ("another transform", {"transform": "gate_30hz_hold", "runs_on_press": True},
+             "runs_on_press belongs only to gate_30hz, gate_30hz_alt"),
+            ("false", {**plain, "runs_on_press": False}, "runs_on_press must be true"),
+            ("one", {**plain, "runs_on_press": 1}, "runs_on_press must be true"),
+            ("flag alone", {**plain, "press_flag_offset": 4}, "belongs only to a site with runs_on_press"),
+            ("negative flag", {**plain, "runs_on_press": True, "press_flag_offset": -1}, "a byte offset in"),
+            ("flag too far", {**plain, "runs_on_press": True, "press_flag_offset": 65537}, "a byte offset in"),
+            ("follows_gate on a plain gate", {**plain, "follows_gate": True}, "belongs only to gate_30hz_alt"),
+            ("follows_gate false", {"follows_gate": False}, "follows_gate must be true"),
+            ("flag not a number", {**plain, "runs_on_press": True, "press_flag_offset": True}, "a byte offset in"),
+        )
+        words = self._words()
+        for name, keys, why in cases:
+            with self.subTest(name), self.assertRaisesRegex(EnhancementPackageError, re.escape(why)):
+                validate_package(self._package(words, "a" * 64, site_keys=keys))
+        validate_package(self._package(words, "a" * 64, site_keys={"runs_on_press": True}))
+        jalr = {"id": "J", "function": "caller", "insn_offset": self.SITE - self.CALLER, "word_count": 1,
+                "transform": "gate_30hz", "runs_on_press": True}
+        with self.assertRaisesRegex(EnhancementPackageError, "with runs_on_press takes a jal"):
+            enhancement_package.plan_site_rewrite(jalr, _r(25, 0, RA, 0, 0x09))
+        with self.assertRaisesRegex(EnhancementPackageError, "with runs_on_press takes a jal"):
+            enhancement_package.plan_site_rewrite(jalr, _addiu(V0, V0, 1))
+
+    #: The two gated calls of the shipped Hot Shots Tennis package whose functions act on a button
+    #: press: the guide's talk (S1084) and the speech panel's typing (S0568).
+    _HST_PRESS_SITES = ("S0568", "S1084")
+
+    @unittest.skipUnless(GCC, "TOOLCHAIN_MISSING: needs a host C compiler")
+    def test_a_press_reaches_the_shipped_gated_message_calls_in_every_update(self) -> None:
+        """#5600: a title that computes its button edges once per update shows a press in that update
+        only, so a gated function that acts on it lost every press on an update its gate skipped.
+
+        Each site takes its transform and options from the shipped Hot Shots Tennis package. The
+        emitted statement runs over a schedule of updates; the gated function takes a press when it
+        runs in the update that shows it. Without a press the schedule is the plain gate's. With one,
+        in an even or an odd update, once or at every even interval, no press is lost, and the
+        updates after it keep the gate's phase. A flag the package names (a button repeat) does the
+        same. Toggle off, the call is made in every update."""
+        shipped = json.loads((ROOT / "assets" / "enhancements" / "ucus98701-60hz.json").read_text("utf-8"))
+        for site_id in self._HST_PRESS_SITES:
+            shipped_site = next(site for site in shipped["sites"] if site["id"] == site_id)
+            keys = {key: shipped_site[key] for key in
+                    ("transform", "follows_gate", "runs_on_press", "press_flag_offset") if key in shipped_site}
+            with self.subTest(site=site_id), tempfile.TemporaryDirectory() as tmp_dir:
+                tmp = Path(tmp_dir)
+                statement = self._site_statement(tmp, "press", with_package=True, site_keys=keys)
+                callees = list(dict.fromkeys(re.findall(r"(\w+)\(s\); SR_TAIL_DRAIN", statement)))
+                self.assertTrue(callees, statement)
+                stubs = f"static void {callees[0]}(CpuState *s) {{ (void)s; ran = 1; }}\n" + "".join(
+                    f"static void {fn}(CpuState *s) {{ (void)s; }}\n" for fn in callees[1:])
+                harness = tmp / "press.c"
+                harness.write_text(
+                    "#include \"recomp.h\"\n"
+                    "#undef SR_TAIL_DRAIN\n#define SR_TAIL_DRAIN(s) ((void)0)\n"
+                    "#define sr_aot_return_boundary_begin(s, r, c, k) 0\n"
+                    "#define sr_aot_return_boundary_end(s) 0\n"
+                    "static int on, ran, press, flag;\nstatic uint32_t flag_at;\n"
+                    "static uint8_t guest_byte(uint32_t a) { flag_at = a; return (uint8_t)flag; }\n"
+                    "#undef MEM_R8\n#define MEM_R8(a) guest_byte(a)\n"
+                    "int nk_enhancement_on(void) { return on; }\n"
+                    "uint32_t nk_enhancement_updates;\n"
+                    "static inline int nk_enhancement_gate_30hz(void) "
+                    "{ return (nk_enhancement_updates & 1u) == 0u; }\n"
+                    "int sr_enhancement_pad_press(void) { return press; }\n"
+                    f"{stubs}"
+                    f"static void site(CpuState *s) {{\n{statement}\n}}\n"
+                    "int main(int argc, char **argv) {\n"
+                    "    /* on, the first update's number, then one character per update: . P(ress) F(lag) */\n"
+                    "    CpuState st; CpuState *s = &st; memset(&st, 0, sizeof st);\n"
+                    "    if (argc != 4) return 2;\n"
+                    "    on = atoi(argv[1]); nk_enhancement_updates = (uint32_t)atoi(argv[2]) - 1u;\n"
+                    "    for (const char *u = argv[3]; *u; u++) {\n"
+                    "        nk_enhancement_updates++; press = *u == 'P'; flag = *u == 'F'; ran = 0;\n"
+                    "        s->r[4] = 0x1000u; site(s); putchar(ran ? 'S' : '-');\n"
+                    "    }\n"
+                    "    printf(\" %u\\n\", (unsigned)flag_at);\n"
+                    "    return 0;\n"
+                    "}\n", encoding="utf-8")
+                exe = tmp / "press.exe"
+                assert GCC is not None, "skipUnless(GCC) runs this test only with a compiler"
+                built = _run([GCC, "-std=gnu11", "-Wall", "-Werror", "-Wno-unused-function",
+                              "-Wno-misleading-indentation", "-Wno-unused-variable",
+                              f"-I{ROOT / 'src' / 'rt'}", "-o", str(exe), str(harness)],
+                             capture_output=True, text=True)
+                self.assertEqual(built.returncode, 0, built.stderr)
+
+                def run(toggle: int, first: int, updates: str, exe: Path = exe) -> tuple[str, int]:
+                    done = _run([str(exe), str(toggle), str(first), updates],
+                                check=True, capture_output=True, text=True)
+                    made, at = done.stdout.split()
+                    return made, int(at)
+
+                for first in (100, 101):
+                    plain = run(1, first, "." * 24)[0]
+                    # An alternate gate makes its call on the first update it is reached on, too.
+                    even = "S-" * 12 if first % 2 == 0 else "-S" * 12
+                    self.assertEqual(plain, even if site_id == "S0568" else "S" + even[1:])
+                    for events in ("....P" + "." * 19, "...P" + "." * 20, "...P...P...P...P...P....",
+                                   "....P...P...P...P...P...", "PP" + "." * 22):
+                        made = run(1, first, events)[0]
+                        self.assertEqual([made[i] for i, e in enumerate(events) if e == "P"],
+                                         ["S"] * events.count("P"), f"a press was lost: {events} -> {made}")
+                        self.assertEqual([m for m, e in zip(made, events, strict=True) if e != "P"],
+                                         [p for p, e in zip(plain, events, strict=True) if e != "P"],
+                                         "the press run moved the gate's phase")
+                    flagged, at = run(1, first, "...F....F..." + "." * 12)
+                    if "press_flag_offset" in keys:
+                        self.assertEqual((flagged[3], flagged[8], at), ("S", "S", 0x1000 + keys["press_flag_offset"]))
+                    else:
+                        self.assertEqual((flagged, at), (plain, 0))
+                    self.assertEqual(run(0, first, "..P.F.")[0], "S" * 6)
 
 
 class TestClipXWiden(unittest.TestCase):
@@ -7209,8 +7393,8 @@ class TestPublishedPackages(_SynthTimingElfFixture):
     _SHIPPED_PACKAGE_PINS = {
         "ucus98701-60hz.json": (
             "hst.timing.native_60hz",
-            "815665ad03ba40875d1a231815653825853d08132b2cd7c70c02e74298a5cc82",
-            "434f184c88dae29a0de4ad82a611d62766d7d780f50f5f1250930fc691bc137c",
+            "999a6b5903041938ccf627508ff9c13cd63a485c7dd42e1abebc861fdef728d6",
+            "97d3a281b12349ec6732f4d6db5935da8d5eda7cf3f373adb4fd910fbc170024",
         ),
         "ucus98744-60hz.json": (
             "lbp.timing.native_60hz",
