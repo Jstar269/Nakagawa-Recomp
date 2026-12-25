@@ -2560,6 +2560,11 @@ class TestNetworkEgressAllowlist(unittest.TestCase):
         for host in (STEAM_ART_API_HOST, STEAM_ART_IMAGE_HOST):
             self.assertIn(f"`{host}`", network_use)
             self.assertIn(host, consent)
+        # Both hosts get the program's name with every request, so the page and the guide name it.
+        agents = re.findall(r'#define NK_STEAM_ART_USER_AGENT "([^"]+)"', header)
+        self.assertEqual(len(agents), 1)
+        self.assertIn(agents[0], consent)
+        self.assertIn(f"`{agents[0]}`", network_use)
 
     def test_achievements_name_only_the_retroachievements_server(self) -> None:
         header = (REPO_ROOT / "src" / "core" / "nk_achievements.h").read_text(encoding="utf-8")

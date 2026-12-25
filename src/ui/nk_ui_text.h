@@ -948,7 +948,7 @@ NkUiTextBackend nk_ui_text_fixed(void);
 #define NK_UI_EN_SETTINGS_STEAM_ART_DATA_HEADING "What is sent"
 #define NK_UI_EN_SETTINGS_STEAM_ART_SEND_SEARCH "To www.steamgriddb.com: your API key, the title or disc ID you search for, and which game and kind of picture you choose. You see the search text first and can change it."
 #define NK_UI_EN_SETTINGS_STEAM_ART_SEND_PICTURE "To cdn2.steamgriddb.com: a request for each picture you pick. Your key isn't sent there."
-#define NK_UI_EN_SETTINGS_STEAM_ART_SEND_IP "Like any website, both see your IP address."
+#define NK_UI_EN_SETTINGS_STEAM_ART_SEND_IP "Both also get this program's name, NakagawaRecomp/SteamArtwork, and see your IP address."
 #define NK_UI_EN_SETTINGS_STEAM_ART_NOT_SENT "Nothing is sent or loaded until you ask for it. Your games, saves and Steam account are never sent."
 #define NK_UI_EN_SETTINGS_STEAM_ART_KEY "API key"
 #define NK_UI_EN_SETTINGS_STEAM_ART_KEY_HINT "Make a free key on steamgriddb.com, in your profile preferences. It shows as stars here."

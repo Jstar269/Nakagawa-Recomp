@@ -2430,9 +2430,10 @@ and each named `NakagawaRecomp/SteamArtwork`:
   thumbnail is loaded.
 
 Your key goes with the first two, in the `Authorization` header, never in an address, and never to
-`cdn2.steamgriddb.com`. SteamGridDB sees your IP address as any web host does. No game file, save, path or Steam
-account is sent. A redirect is refused, and so is a picture address on any other host. An answer is at most 1 MiB,
-a picture at most 8 MiB, 4096 pixels a side and 8,388,608 pixels in all. **Cancel** drops the request on its way.
+`cdn2.steamgriddb.com`. Both also get this program's name, `NakagawaRecomp/SteamArtwork`, and see your IP address. No
+game file, save, path or Steam account is sent. A redirect is refused, and so is a picture address on any
+other host. An answer is at most 1 MiB, a picture at most 8 MiB, 4096 pixels a side and 8,388,608 pixels in all.
+**Cancel** drops the request on its way.
 On Windows the key is kept in Windows Credential Manager once you turn the setting on; a key you typed before that
 is gone when Nakagawa closes. A new key takes the place of the one kept there, also while the setting is off. The
 page says that your key is kept only when Credential Manager gives it back. Elsewhere Nakagawa has no key store, so it
