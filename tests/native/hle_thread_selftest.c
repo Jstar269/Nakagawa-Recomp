@@ -47103,12 +47103,15 @@ static void test_ge_region_end_beside_bounding_box_and_replay(void) {
     /* A through sprite inside the region, drawn unless BJUMP skips it. */
     gpc_vertex(4, 0xff00ff00u, 16.0f, 8.0f, 0.0f);
     gpc_vertex(5, 0xff00ff00u, 20.0f, 10.0f, 0.0f);
-    for (int beyond = 0; beyond < 2; beyond++) {
-        /* A box at pixels x 48..56, y 8..16: right of the region's end, inside the scissor or not. */
+    for (int c = 0; c < 4; c++) {
+        /* A box at pixels x 48..56, y 8..16, right of the region's end, or at x 8..16, y 16..24, below it;
+         * inside the scissor or not. */
+        const int beyond = c & 1, below = c >> 1;
         for (uint32_t k = 0; k < 3u; k++)
-            gpc_vertex(k, 0u, k == 1u ? 0.75f : 0.5f, k == 2u ? 0.0f : -0.5f, 0.0f);
+            gpc_vertex(k, 0u, (k == 1u ? 0.75f : 0.5f) - (below ? 1.25f : 0.0f),
+                       (k == 2u ? 0.0f : -0.5f) + (below ? 0.5f : 0.0f), 0.0f);
         const uint32_t words[] = {
-            small, beyond ? 0xd5007c1bu : 0xd5000000u | GPC_FULL, 0x07000003u, 0x09000000u | (end & 0x00ffffffu),
+            small, !beyond ? 0xd5000000u | GPC_FULL : below ? 0xd500283fu : 0xd5007c1bu, 0x07000003u, 0x09000000u | (end & 0x00ffffffu),
             0x12000000u | GPC_THROUGH | GPC_VC, 0x01000000u | ((GPC_VTX + 64u) & 0x00ffffffu),
         };
         expect(GPC_DRAW(words, GPC_SPRITE) == (beyond ? 0u : 8u),
