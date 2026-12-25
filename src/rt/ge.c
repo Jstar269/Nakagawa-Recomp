@@ -4444,13 +4444,13 @@ static void ge_time_transfer(uint32_t src, uint64_t bytes) {
     s_ge_run_clk += (edram ? GE_T_XFER_EDRAM_CLK : GE_T_XFER_RAM_CLK) * (double)bytes;
 }
 
-/* One triangle into the current target, or, during a wing pass (s_wing), into that wing
- * canvas: a host-only draw, so it charges no GE time and leaves guest depth alone. */
 static long long tri_corner16(float v, float rw) {
     if (s_raster_mutant == GE_RASTER_MUTANT_SNAP_HALF) return (long long)floorf(v * 16.0f + 0.5f);
     return (long long)ge_corner16(v, rw);
 }
 
+/* One triangle into the current target, or, during a wing pass (s_wing), into that wing
+ * canvas: a host-only draw, so it charges no GE time and leaves guest depth alone. */
 static void raster_tri(const Vtx *A, const Vtx *B, const Vtx *C, int persp) {
     if (vtx_nonfinite(A, B, C)) return;
     const int wing = s_wing != NULL;

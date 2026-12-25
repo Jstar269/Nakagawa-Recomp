@@ -17353,6 +17353,30 @@ static int coherence_run_corner_grid(void) {
                         drawn ? "" : " (the draw did not reach the target)");
                 ok = 0;
             }
+    /* The texel of a sprite's extra column (unmeasured: this pins the choice, the same on both renderers). From
+     * 12.5625 with u 1 at one texel per pixel, column x shows texel x - 12. */
+    for (uint32_t i = 0; i < 16u; i++) ((uint32_t *)SR_HOST(TNLP_IDX))[i] = 0xff000001u + i;
+    for (int route = 0; route < 2; route++) {
+        TnlpList L = { (uint32_t *)SR_HOST(TNLP_LIST), 0 };
+        unsigned long long taken = 0;
+        static const float v[2][5] = { { 1.0f, 0.0f, 12.5625f, 4.0f, 0.0f }, { 9.0f, 1.0f, 20.5625f, 8.0f, 0.0f } };
+        corner_begin(&L);
+        TNLP_W(&L, 0x1E, 1);
+        TNLP_W(&L, 0xC2, 0); TNLP_W(&L, 0xC3, 3);
+        TNLP_W(&L, 0xA0, TNLP_IDX); TNLP_W(&L, 0xA8, ((TNLP_IDX >> 8) & 0x000F0000u) | 16u); TNLP_W(&L, 0xB8, 4);
+        TNLP_W(&L, 0xC6, 0); TNLP_W(&L, 0xC7, 0x101); TNLP_W(&L, 0xC8, 0); TNLP_W(&L, 0xC9, 0x103);
+        TNLP_W(&L, 0xCB, 0);
+        TNLP_W(&L, 0x12, 3u | (3u << 7) | (1u << 23));
+        memcpy(SR_HOST(TNLP_VTX), v, sizeof v);
+        const int drawn = corner_draw(&L, 6u, 2u, route, &taken);
+        for (uint32_t x = 11u; x < 22u; x++) {
+            const uint32_t want = x >= 12u && x < 21u ? x - 11u : 0u, got = fb[4u * TNLP_STRIDE + x] & 0xFFu;
+            if (drawn && got == want) continue;
+            fprintf(stderr, "gpu coherence selftest [corner-grid]: extra column on %s: column %u holds %u, want %u%s\n",
+                    routes[route], x, got, want, drawn ? "" : " (the draw did not reach the target)");
+            ok = 0;
+        }
+    }
     *s_ge = saved;
     coherence_reset_targets();
     if (s_vs_tnl && !tnl_cells) {

@@ -272,8 +272,15 @@ static inline int ge_vtx_finite(const GeVtx *v) {
  *   - A pixel is lit when its centre is not before the left or top edge and lies before the right or bottom
  *     one, except that the left edge of a sprite still lights a pixel whose centre it is one sixteenth past
  *     (ge_sprite_columns).
- * Not measured: a corner with a w other than 1. It keeps floor(16 x + 0.375), taken from PPSSPP, and such a
- * sprite keeps its whole-pixel corners. Both renderers, psp_tnl.vert and motion_tap.c follow this. */
+ * Not measured:
+ *   - a corner with a w other than 1. It keeps floor(16 x + 0.375), taken from PPSSPP, and such a sprite keeps
+ *     its whole-pixel corners;
+ *   - the corners of a curved patch, drawn here as triangles with this rule;
+ *   - 2D drawn as transform-mode triangles through an orthographic projection. A PSP's matrix product and the
+ *     texel it samples there are not in the record. Here about half of the whole-pixel corners fall a hair
+ *     short, are cut to a sixteenth beside their pixel and take the texture with them: the same pixels are
+ *     lit, but a 1:1 texture with linear filtering gets softer there (ge.c's sprites keep it exact).
+ * Both renderers, psp_tnl.vert and motion_tap.c follow this. */
 
 /* `from_centre`, the position times the viewport's scale, is added to the viewport's centre with 16
  * significant bits, which cuts it off (towards the centre) at the last bit of the larger of the two, and the

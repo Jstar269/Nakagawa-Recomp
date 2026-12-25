@@ -2432,6 +2432,81 @@ static void test_ge_corner_mesh(void) {
         }
 }
 
+/* The other ways to the rasterizer take the same rule: a triangle cut by the near plane (its corners keep w 1),
+ * and a curved patch, which is this file's choice, not a measurement. The left edge at 12.53 goes to 12.5625 with
+ * w 1, past the centre of column 12; rounded down alone it would light that column. */
+static void test_ge_corner_routes(void) {
+    static const float ident44[16] = { 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1 };
+    static const uint8_t corner[6] = { 0, 1, 2, 2, 1, 3 };
+    const float left = (12.53f - 32.0f) / 32.0f, right = (52.0f - 32.0f) / 32.0f;
+    for (int patch = 0; patch < 2; patch++) {
+        memset(SR_HOST(RSB_FB), 0, 512u * 33u * 4u);
+        rsb_begin(512u, 512u, 479u);
+        W(0x1C, 1u);                                 /* the near plane cuts */
+        corner_viewport(32.0f, 16.0f, 2048.0f, 2048.0f, 32.0f, 16.0f);
+        wide_matrix(0x3E, ident44, 16);
+        const uint32_t at = s_wide_vc;
+        if (patch) {                                 /* rows 16 to 28 */
+            for (int k = 0; k < 16; k++)
+                rsb_vtx(CORNER_COLOR, k % 4 == 3 ? right : left + (right - left) * (float)(k % 4) / 3.0f,
+                        0.75f * (float)(k / 4) / 3.0f, 0.0f);
+            W(0x36, 0x0101u);                        /* one step each way */
+            W(0x37, 0u);                             /* as triangles */
+            W(0x01, at & 0x00FFFFFFu);
+            W(0x05, 0x0404u);
+        } else {                                     /* rows 4 to 28, cut at row 16 */
+            for (int k = 0; k < 6; k++)
+                rsb_vtx(CORNER_COLOR, (corner[k] & 1u) ? right : left, corner[k] >= 2u ? 0.75f : -0.75f,
+                        corner[k] >= 2u ? 0.0f : -2.0f);
+            W(0x01, at & 0x00FFFFFFu);
+            W(0x04, (3u << 16) | 6u);
+        }
+        rsb_end("corner_routes");
+        uint32_t bad = 0;
+        for (uint32_t i = 0; i < 512u * 33u; i++) {
+            const uint32_t x = i % 512u, y = i / 512u;
+            bad += ((rsb_fb(i) & 0x00FFFFFFu) != 0u) != (x >= 13u && x < 52u && y >= 16u && y < 28u);
+        }
+        if (bad) {
+            fprintf(stderr, "corner_routes: %s: %u pixels differ\n", patch ? "patch" : "near cut", (unsigned)bad);
+            expect(0, "corner_routes", "a cut triangle and a patch follow the corner rule");
+        }
+    }
+    /* With the position further from the centre than the centre is from 0, its last bit is the one that counts. */
+    expect(line_end_grid(1500.03f, 1000.046875f) == 2500.0f, "corner_routes", "the larger operand sets the last bit");
+}
+
+/* The texel of a sprite's extra column (unmeasured, so this only pins the choice): the sprite's own line read at
+ * the pixel's centre. From 12.5625 with u 1 at one texel per pixel, column x shows texel x - 12. */
+static void test_ge_corner_extra_column(void) {
+    const uint32_t tex = 0x08150000u;
+    for (uint32_t i = 0; i < 16u; i++) {
+        const uint32_t texel = 0xff000001u + i;
+        memcpy(SR_HOST(tex + 4u * i), &texel, 4);
+    }
+    memset(SR_HOST(RSB_FB), 0, 512u * 33u * 4u);
+    rsb_begin(512u, 512u, 479u);
+    W(0x1E, 1u);
+    W(0xC2, 0u); W(0xC3, 3u);
+    W(0xA0, tex & 0x00FFFFFFu); W(0xA8, ((tex >> 8) & 0x000F0000u) | 16u); W(0xB8, 4u);
+    W(0xC6, 0u); W(0xC7, 0x101u); W(0xC8, 0u); W(0xC9, 0x103u); W(0xCB, 0u);
+    const float v[2][5] = { { 1.0f, 0.0f, 12.5625f, 4.0f, 0.0f }, { 9.0f, 1.0f, 20.5625f, 8.0f, 0.0f } };
+    const uint32_t at = s_wide_vc;
+    memcpy(SR_HOST(at), v, sizeof v);
+    s_wide_vc += sizeof v;
+    W(0x12, 3u | (3u << 7) | (1u << 23));            /* float texture and position, through */
+    W(0x01, at & 0x00FFFFFFu);
+    W(0x04, (6u << 16) | 2u);
+    rsb_end("corner_extra_column");
+    for (uint32_t x = 11u; x < 22u; x++) {
+        const uint32_t want = x >= 12u && x < 21u ? x - 11u : 0u, got = rsb_fb(4u * 512u + x) & 0xFFu;
+        if (got == want) continue;
+        fprintf(stderr, "corner_extra_column: column %u holds %u, want %u\n", (unsigned)x, (unsigned)got,
+                (unsigned)want);
+        expect(0, "corner_extra_column", "each column shows the texel at its centre");
+    }
+}
+
 /* Rectangles on whole pixels keep their pixels: in through mode, and through the 480x272 orthographic
  * projection games use, whose float arithmetic puts a corner a hair beside its pixel. */
 static void test_ge_corner_whole_pixels(void) {
@@ -6417,6 +6492,8 @@ int main(int argc, char **argv) {
     test_ge_raster_stride_bounds();
     test_ge_corner_cells();
     test_ge_corner_mesh();
+    test_ge_corner_routes();
+    test_ge_corner_extra_column();
     test_ge_corner_whole_pixels();
     test_ge_aa_lines();
     build_lists();

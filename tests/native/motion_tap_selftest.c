@@ -682,6 +682,50 @@ static void cell_tie(void) {
     motion_tap_frame_free(fb);
 }
 
+/* Transform mode with w 1 (#5832), off the grid on both sides of the viewport's centre (240, 136): a corner is
+ * cut towards the centre, so those left of and above it go to the sixteenth above, the others to the one below. */
+static void w1_clip(GeMotionVtx *v, float x, float y) {
+    set_clip(v, (x - 240.0f) / 240.0f, (136.0f - y) / 136.0f, 0.0f, 1.0f);
+}
+
+static void cell_w1(void) {
+    static const float tri[3][2] = { { 100.03f, 50.03f }, { 300.03f, 60.03f }, { 110.03f, 200.03f } };
+    static const float want[3][2] = { { 100.0625f, 50.0625f }, { 300.0f, 60.0625f }, { 110.0625f, 200.0f } };
+    Draw a[2], b[2];
+    a[0] = draw_any(3, 3, 6, 0);
+    a[1] = draw_any(6, 2, 7, 0);
+    b[0] = a[0];
+    b[1] = a[1];
+    for (int c = 0; c < 3; c++) {              /* halfway each corner is at `tri` */
+        w1_clip(&a[0].v[c], tri[c][0] - 4.0f, tri[c][1] - 2.0f);
+        w1_clip(&b[0].v[c], tri[c][0] + 4.0f, tri[c][1] + 2.0f);
+    }
+    /* Halfway from (100.53, 50.53) to (300.53, 200.53). The left edge goes to 100.5625, one sixteenth past the
+     * centre of column 100, which it still lights; the top edge at 50.5625 does not light row 50. */
+    w1_clip(&a[1].v[0], 96.53f, 48.53f);
+    w1_clip(&a[1].v[1], 296.53f, 198.53f);
+    w1_clip(&b[1].v[0], 104.53f, 52.53f);
+    w1_clip(&b[1].v[1], 304.53f, 202.53f);
+    MotionTapFrame *fa = frame(a, 2), *fb = frame(b, 2);
+    MotionBuild *m = builder();
+    MotionBuiltVert out[3];
+    CHECK(plan(m, fa, fb) == 1 && motion_build_result(m)->built == 2, "w1: both are built (why %#x)",
+          (unsigned)motion_build_result(m)->why);
+    CHECK(motion_build_prim(m, 0, 0.5f, out, NULL) == MOTION_ITEM_BUILT, "w1: the triangle is built");
+    for (int c = 0; c < 3; c++)
+        CHECK(out[c].x == want[c][0] && out[c].y == want[c][1] && out[c].rw == 1.0f,
+              "w1: triangle corner %d is (%.9g, %.9g), want (%.9g, %.9g)", c, (double)out[c].x, (double)out[c].y,
+              (double)want[c][0], (double)want[c][1]);
+    CHECK(motion_build_prim(m, 1, 0.5f, out, NULL) == MOTION_ITEM_BUILT, "w1: the sprite is built");
+    CHECK(out[0].x == 100.0f && out[0].y == 51.0f && out[1].x == 300.0f && out[1].y == 200.0f,
+          "w1: the sprite covers (%g, %g) to (%g, %g), want (100, 51) to (300, 200)", (double)out[0].x,
+          (double)out[0].y, (double)out[1].x, (double)out[1].y);
+    CHECK(check_t1("w1", m, fb) == 2, "w1: both are checked at t = 1");
+    motion_build_free(m);
+    motion_tap_frame_free(fa);
+    motion_tap_frame_free(fb);
+}
+
 /* ---- gates ------------------------------------------------------------------------------------ */
 
 static Draw indexed_tri(uint32_t serial, float x) {
@@ -1674,6 +1718,7 @@ int main(void) {
     cell_strip();
     cell_morph();
     cell_tie();
+    cell_w1();
     cell_index_gate();
     cell_sprite();
     cell_fog();
