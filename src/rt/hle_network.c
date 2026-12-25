@@ -50,9 +50,12 @@ static uint32_t h_WlanOn(CpuState *s) {
 }
 
 /* sceNetEtherNtostr(const unsigned char *mac, char *name): format the six-byte
- * hardware address locally. This does not require a host network stack. */
+ * hardware address locally. This does not require a host network stack. It returns the text's
+ * length, 0x11: pspautotests tests/net/primary/ether.expected (recorded on a PSP, rev
+ * 49ed32cd5890d3817d18d253fa7ea95b7faa8279; corroborative, not measured by this project), also
+ * after sceNetTerm. A NULL pointer writes nothing on the PSP and returns 0x09d40000 there, which
+ * is no error code; the 0 here is the project's own. */
 static uint32_t h_NetEtherNtostr(CpuState *s) {
-    (void)s;
     uint32_t mac = A0, out = A1;
     if (!mac || !out || !sr_guest_span_readable(mac, 6u) ||
         !sr_guest_span_writable(out, 18u))
@@ -63,7 +66,7 @@ static uint32_t h_NetEtherNtostr(CpuState *s) {
              MEM_R8(mac + 3u), MEM_R8(mac + 4u), MEM_R8(mac + 5u));
     for (uint32_t i = 0; i < sizeof text; i++)
         MEM_W8(out + i, (uint8_t)text[i]);
-    return out;
+    return sizeof text - 1u;
 }
 
 /* ---- The sceNet core library with no network (#341). Nakagawa has no network stack and opens
@@ -554,6 +557,15 @@ static uint32_t h_NetApctlDelHandler(CpuState *s) {
 #define ADHOCCTL_PARAM_WRITE_SIZE 146u
 #define ADHOC_PUMP_INTERVAL_US 2000u
 #define ADHOC_POLL_WAIT_STEP_US 1000u
+/* One step of a blocking PDP or PTP call or a poll. An interrupt handler has no thread to delay, so
+ * on a virtual clock the loop around this would never end; what a PSP answers there is not
+ * measured, so the run stops by name. */
+static void adhoc_poll_wait(void) {
+    if (sched_servicing_interrupts())
+        (void)hle_unmodelled_stop("sceNetAdhoc", "blocking call from an interrupt handler has no "
+                                                 "measured result");
+    sched_delay_current(ADHOC_POLL_WAIT_STEP_US);
+}
 
 /* The id type a game passes to sceNetAdhocctlInit before it shares its Game Sharing version with
  * another console, with the product "000000001": PPSSPP rev 3bc60270 Core/HLE/proAdhoc.h names
@@ -2693,7 +2705,7 @@ static uint32_t h_NetAdhocPdpRecv(CpuState *s) {
             rc = SCE_NET_ADHOC_ERROR_TIMEOUT;
             break;
         }
-        sched_delay_current(ADHOC_POLL_WAIT_STEP_US);
+        adhoc_poll_wait();
         cur = adhoc_live_slot(id, mod_gen, sock_gen);
         if (!cur) { rc = SCE_NET_ADHOC_ERROR_SOCKET_DELETED; break; }
     }
@@ -2765,7 +2777,7 @@ static uint32_t ptp_poll_connect_blocking(int id, uint32_t timeout, uint32_t fla
         if (sk->state == ADHOC_PTP_STATE_CLOSED) return SCE_NET_ADHOC_ERROR_CONNECTION_REFUSED;
         if (flag & ADHOC_F_NONBLOCK) return SCE_NET_ADHOC_ERROR_WOULD_BLOCK;
         if (sched_vtime_us() >= deadline) return SCE_NET_ADHOC_ERROR_TIMEOUT;
-        sched_delay_current(ADHOC_POLL_WAIT_STEP_US);
+        adhoc_poll_wait();
         sk = adhoc_live_slot(id, mod_gen, sock_gen);
         if (!sk) return SCE_NET_ADHOC_ERROR_SOCKET_DELETED;
     }
@@ -2837,15 +2849,21 @@ static uint32_t h_NetAdhocPtpOpen(CpuState *s) {
         saddr[i] = MEM_R8(smac_ptr + i);
         daddr[i] = MEM_R8(dmac_ptr + i);
     }
+    /* A source address that is not the console's own is refused and makes no socket: pspautotests
+     * tests/net/adhoc/ptp.expected, PtpOpen "Other mac" (recorded on a PSP, rev
+     * 70e72391e95b4b5bf6cd7ffd7e0259f52abf9a99; corroborative, not measured by this project). What
+     * a PSP answers for its own address with only byte 0 changed is UNMEASURED, so that is
+     * accepted (is_mac_match). The recording has no such row for PtpListen. */
+    uint8_t self_mac[6];
     if (!s_adhocctl.inited || is_zero_mac(saddr) || (saddr[0] & 1u) != 0u ||
-        is_zero_mac(daddr) || (daddr[0] & 1u) != 0u)
+        is_zero_mac(daddr) || (daddr[0] & 1u) != 0u ||
+        (adhoc_local_mac(self_mac) && !is_mac_match(self_mac, saddr)))
         return SCE_NET_ADHOC_ERROR_INVALID_ADDR;
     if (sport == 0xffffu || dport == 0u || dport == 0xffffu) return SCE_NET_ADHOC_ERROR_INVALID_PORT;
     if (sport != 0u && adhoc_ptp_port_in_use(sport, 0, daddr, dport))
         return SCE_NET_ADHOC_ERROR_PORT_IN_USE;
     if (sport == 0u) sport = adhoc_alloc_ephemeral_port(1);
     if (sport == 0u) return SCE_NET_ADHOC_ERROR_SOCKET_ID_NOT_AVAIL;
-    uint8_t self_mac[6];
     if (!adhoc_local_mac(self_mac)) return SCE_NET_ERROR_INTERNAL;
     int free_idx = -1;
     for (int i = 0; i < ADHOC_MAX_SOCKETS; i++) {
@@ -2993,7 +3011,7 @@ static uint32_t h_NetAdhocPtpAccept(CpuState *s) {
         if (child_th != NK_NET_AGAIN) return SCE_NET_ADHOC_ERROR_DISCONNECTED;
         if (flag & ADHOC_F_NONBLOCK) return SCE_NET_ADHOC_ERROR_WOULD_BLOCK;
         if (sched_vtime_us() >= deadline) return SCE_NET_ADHOC_ERROR_TIMEOUT;
-        sched_delay_current(ADHOC_POLL_WAIT_STEP_US);
+        adhoc_poll_wait();
         sk = adhoc_live_slot(id, mod_gen, sock_gen);
         if (!sk) return SCE_NET_ADHOC_ERROR_SOCKET_DELETED;
     }
@@ -3096,7 +3114,7 @@ static uint32_t h_NetAdhocPtpSend(CpuState *s) {
             if (total_sent == 0u) rc = SCE_NET_ADHOC_ERROR_TIMEOUT;
             break;
         }
-        sched_delay_current(ADHOC_POLL_WAIT_STEP_US);
+        adhoc_poll_wait();
         sk = adhoc_live_slot(id, mod_gen, sock_gen);
         if (!sk) { rc = SCE_NET_ADHOC_ERROR_SOCKET_DELETED; break; }
     }
@@ -3160,7 +3178,7 @@ static uint32_t h_NetAdhocPtpRecv(CpuState *s) {
         }
         if (flag & ADHOC_F_NONBLOCK) { rc = SCE_NET_ADHOC_ERROR_WOULD_BLOCK; break; }
         if (sched_vtime_us() >= deadline) { rc = SCE_NET_ADHOC_ERROR_TIMEOUT; break; }
-        sched_delay_current(ADHOC_POLL_WAIT_STEP_US);
+        adhoc_poll_wait();
         sk = adhoc_live_slot(id, mod_gen, sock_gen);
         if (!sk) { rc = SCE_NET_ADHOC_ERROR_SOCKET_DELETED; break; }
     }
@@ -3379,7 +3397,7 @@ static uint32_t h_NetAdhocPollSocket(CpuState *s) {
         if (res < 0) { out_rc = exc; break; }
         if (res > 0 || (nonblock & ADHOC_F_NONBLOCK)) { out_rc = (uint32_t)res; break; }
         if (sched_vtime_us() >= deadline) { out_rc = SCE_NET_ADHOC_ERROR_TIMEOUT; break; }
-        sched_delay_current(ADHOC_POLL_WAIT_STEP_US);
+        adhoc_poll_wait();
         if (s_adhoc.gen != mod_gen || !s_adhoc.inited) {
             out_rc = SCE_NET_ADHOC_ERROR_SOCKET_DELETED;
             break;

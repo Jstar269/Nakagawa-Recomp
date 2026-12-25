@@ -424,6 +424,59 @@ class RecorderBundleTests(unittest.TestCase):
         self.assertEqual(exit_bundle["refusals"]["count"], 1)
         flight_diff.validate_bundle(exit_bundle)
 
+    def test_an_enhanced_line_keeps_its_fixed_shape_and_passes_the_checker(self):
+        """#5913: wideshape=21:9 was stored as 21?9, which the bundle's own checker refuses.
+
+        The line is the longest one ace.c's key table can format, so every key and character the
+        runtime writes goes through the recorder. A character outside them never reaches the file."""
+        ace_c = (SRC_RT / "ace.c").read_text(encoding="utf-8")
+        table = re.search(r"\} k_ace_keys\[\] = \{(.*?)\n\};", ace_c, re.S)
+        assert table is not None
+        rows = re.findall(r'\{"([a-z0-9]+)", ACE_KEY_\w+, [01], "([^"]+)"\}', table.group(1))
+        self.assertIn(("wideshape", "21:9"), rows)
+        line = "v1" + "".join(f";{name}={value}" for name, value in rows)
+
+        def dump(tmp: str, name: str, text: str) -> tuple[dict, str]:
+            source = (
+                '#include "flight_recorder.h"\n'
+                "int main(void) {\n"
+                "    sr_flight_init();\n"
+                f"    sr_flight_set_enhancements({json.dumps(text)});\n"
+                "    sr_flight_exit(0u);\n"
+                "    return 0;\n"
+                "}\n"
+            )
+            bundle, raw, _ = self._build_and_dump(
+                Path(tmp), name, [f'-DSR_BUILD_ID="{FAKE_COMMIT}"'], source=source)
+            return bundle, raw
+
+        with scratch_dir.TemporaryDirectory() as tmp:
+            bundle, _ = dump(tmp, "shape", line)
+            odd, raw = dump(tmp, "odd", 'v1;wideshape=2"1\t9\n')
+        self.assertEqual(bundle["runtime"]["enhancements"], {"ace": line})
+        flight_diff.validate_bundle(bundle)
+        self.assertEqual(odd["runtime"]["enhancements"], {"ace": "v1;wideshape=2?1?9?"})
+        self.assertNotIn("\\", raw)
+
+    def test_the_first_fatal_record_stays_the_reason(self):
+        """#5913: a stop that is recorded again on its way out keeps its first record."""
+        source = (
+            '#include "flight_recorder.h"\n'
+            "int main(void) {\n"
+            "    sr_flight_init();\n"
+            "    sr_flight_fatal(SR_FLIGHT_KIND_FATAL_DISPATCH, 0x08900100u, 0x08a00500u, 0x08900108u);\n"
+            "    sr_flight_fatal(SR_FLIGHT_KIND_FATAL_HOST, 0x08900200u, 0x08900208u, 0u);\n"
+            "    return 0;\n"
+            "}\n"
+        )
+        with scratch_dir.TemporaryDirectory() as tmp:
+            bundle, _, _ = self._build_and_dump(
+                Path(tmp), "first_fatal", [f'-DSR_BUILD_ID="{FAKE_COMMIT}"'], source=source,
+                classes="fatal", limit=8)
+        self.assertEqual([event["arg1"] for event in bundle["events"]], [0x08A00500])
+        self.assertEqual((bundle["terminal"]["kind"], bundle["terminal"]["arg0"]), (13, 0x08A00500))
+        flight_diff.validate_bundle(bundle)
+
     def test_source_date_epoch_and_build_id_are_recorded(self):
         with scratch_dir.TemporaryDirectory() as tmp:
             bundle, raw, _ = self._build_and_dump(

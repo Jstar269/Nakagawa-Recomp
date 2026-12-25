@@ -755,10 +755,36 @@ bool player_app_game_has_runtime(const PlayerApp *app, const GameRecord *game) {
     return player_runtime_available(status, game, player_package_root(app, game));
 }
 
+/* The same disc ID and the same image: its hash when both records have one, else its file. A
+   translation shares its retail disc's ID and is another game. */
+static bool player_game_same_image(const GameRecord *a, const GameRecord *b) {
+    if (strcmp(a->disc_id, b->disc_id) != 0) return false;
+    if (a->content_sha1[0] && b->content_sha1[0]) {
+        return strcmp(a->content_sha1, b->content_sha1) == 0;
+    }
+    return strcmp(a->iso_path, b->iso_path) == 0;
+}
+
+/* The games whose last start stopped, copied before games[] is read again. NULL for none. */
+static GameRecord *player_games_with_a_stop(const PlayerApp *app, int *count) {
+    *count = 0;
+    int stopped = 0;
+    for (int i = 0; i < app->game_count; i++) stopped += app->games[i].last_startup_stop[0] != '\0';
+    if (stopped == 0) return NULL;
+    GameRecord *kept = (GameRecord *)malloc((size_t)stopped * sizeof(*kept));
+    if (!kept) return NULL;
+    for (int i = 0; i < app->game_count; i++) {
+        if (app->games[i].last_startup_stop[0]) kept[(*count)++] = app->games[i];
+    }
+    return kept;
+}
+
 void player_app_sync_library(PlayerApp *app) {
     if (!app) return;
     player_app_runtime_package_cache_invalidate(app);
     memset(app->cover_art_state, 0, sizeof(app->cover_art_state));
+    int stopped_count = 0;
+    GameRecord *stopped = player_games_with_a_stop(app, &stopped_count);
     app->game_count = 0;
     for (int i = 0; i < app->library.count && i < MAX_LIBRARY_GAMES; i++) {
         app->games[i] = app->library.entries[i];
@@ -774,6 +800,19 @@ void player_app_sync_library(PlayerApp *app) {
         }
         if (!already_present) app->games[app->game_count++] = app->showcase_games[i];
     }
+    /* The library file never holds the reason a start stopped, and a record stored from
+       games[] may hold an old one: only the list just replaced knows it (#5913). */
+    for (int i = 0; i < app->game_count; i++) {
+        GameRecord *game = &app->games[i];
+        game->last_startup_stop[0] = '\0';
+        for (int j = 0; j < stopped_count; j++) {
+            if (!player_game_same_image(game, &stopped[j])) continue;
+            memcpy(game->last_startup_stop, stopped[j].last_startup_stop,
+                   sizeof(game->last_startup_stop));
+            break;
+        }
+    }
+    free(stopped);
     if (app->game_count <= 0) {
         app->selected_game_index = -1;
     } else {
@@ -1533,6 +1572,10 @@ static const int k_part_wideshape_values[] = {
 };
 static const char *const k_part_wideshape_labels[] = {"Adaptive", "16:9", "21:9", "32:9"};
 static const char *const k_part_wideshape_words[] = {"adaptive", "16:9", "21:9", "32:9"};
+/* 0 is 3x: a settings file written before the part has no word for it, which reads as 0. */
+static const int k_part_ffspeed_values[] = {2, 0, 4, 5, 6, 8};
+static const char *const k_part_ffspeed_labels[] = {"2x", "3x", "4x", "5x", "6x", "8x"};
+static const char *const k_part_ffspeed_words[] = {"2", "3", "4", "5", "6", "8"};
 
 static const PlayerEnhancedPartInfo k_enhanced_parts[PLAYER_PART_COUNT] = {
     {"af", "Texture filtering",
@@ -1646,6 +1689,9 @@ static const PlayerEnhancedPartInfo k_enhanced_parts[PLAYER_PART_COUNT] = {
     {"wideshape", "Picture shape",
      "Sets how wide the extra view gets. Adaptive follows your window.",
      4, k_part_wideshape_values, k_part_wideshape_labels, k_part_wideshape_words, ACE_WIDE_SHAPE_ADAPTIVE, false},
+    /* Presentation speed (#2579, contract 10.15): the guest's clock keeps its own time. */
+    {"ffspeed", NK_UI_STR(ADAPTER_FAST_FORWARD_SPEED), NK_UI_STR(ADAPTER_FAST_FORWARD_DESCRIPTION),
+     6, k_part_ffspeed_values, k_part_ffspeed_labels, k_part_ffspeed_words, 0, false},
 };
 
 const PlayerEnhancedPartInfo *player_enhanced_part(int part) {
@@ -3164,7 +3210,7 @@ void player_app_cycle_present_scaling(PlayerApp *app, int direction) {
    section 10.11, #2280) is on in Ultra and left to the library in every other preset. No row
    sets frame pacing, Smooth motion, Widescreen, texture filtering, sound, the readout, the
    badge, Finer patches (which changes GE timing, section 11.3.7), Short loads (which changes
-   guest timing, section 11.3.10), a texture pack (the title's own, 11.3.4), Soft shadows
+   guest timing, section 11.3.10), the fast-forward speed (10.15), a texture pack (the title's own, 11.3.4), Soft shadows
    (the title's own declared shadows, 11.3.13), Texture scaling or the Smart 2D filter (both
    reach the guest and stay off by default, 11.3.3) or 32-bit depth (it reaches the guest and
    stays off by default, 11.3.12): those stay the library's and each game's own
@@ -3176,7 +3222,7 @@ void player_app_cycle_present_scaling(PlayerApp *app, int direction) {
     X(SAS, -1) X(TESS, -1) X(CULL, -1) X(UPSCALE, (upscale)) X(STICK, -1) X(LOAD, -1)    \
     X(TWIN, (twin)) X(SSAA, -1) X(MIPS, -1) X(TEXPACK, -1)                                \
     X(PAD, -1) X(SHADOW, -1) X(PEAK, -1) X(TEXSCALE, -1) X(SMART2D, -1) X(DEPTH, -1)      \
-    X(WIDE_SHAPE, -1)
+    X(WIDE_SHAPE, -1) X(FF_SPEED, -1)
 #define PRESET_PART_SET(part, value) [PLAYER_PART_##part] = value,
 #define PRESET_PART_ONE(part, value) + 1
 #define PRESET_PARTS(text, upscale, twin) {PRESET_PART_LIST(PRESET_PART_SET, text, upscale, twin)}
@@ -4543,6 +4589,8 @@ bool player_play_launch_line(const PlayerPlayResolved *play, char *out, size_t c
             p == PLAYER_PART_DEPTH || p == PLAYER_PART_SSAA || p == PLAYER_PART_TEXPACK ||
             p == PLAYER_PART_SHADOW || p == PLAYER_PART_TEXSCALE || p == PLAYER_PART_SMART2D ||
             p == PLAYER_PART_WIDE_SHAPE || p == PLAYER_PART_CULL) continue;
+        /* The fast-forward speed travels as SR_FAST_FORWARD_SPEED (player_play_fast_forward_speed). */
+        if (p == PLAYER_PART_FF_SPEED) continue;
         /* Unclipped sound comes after ssaa, before texpack, below. */
         if (p == PLAYER_PART_PEAK) continue;
         /* A missing mips is off (contract 11.3.8): the key is written only when the part is on,
@@ -4641,6 +4689,11 @@ int player_play_present_upscale(const PlayerPlayResolved *play) {
                                                                      : NK_PRESENT_UPSCALE_OFF;
 }
 
+int player_play_fast_forward_speed(const PlayerPlayResolved *play) {
+    const int chosen = play && play->on ? play->part[PLAYER_PART_FF_SPEED] : 0;
+    return chosen ? chosen : 3;
+}
+
 /* The launcher's copy of the line holds every line the runtime accepts and no more: one size,
    ACE_SPEC_MAX, checked here in the C99 form because the core cannot include src/rt/ace.h. */
 typedef char player_ace_spec_is_ace_spec_max_check
@@ -4661,6 +4714,7 @@ void player_play_config_session(const PlayerSettings *settings, const char *disc
     }
     /* Sharper enlarging (#2122): nk_launch exports it as SR_PRESENT_UPSCALE. */
     config->present_upscale = player_play_present_upscale(&play);
+    config->fast_forward_speed = player_play_fast_forward_speed(&play);
     /* The texture pack (11.3.4): its folder, which nk_launch exports as SR_TEX_REPLACE only while
        the line carries texpack=on. */
     {
@@ -8363,6 +8417,45 @@ bool player_app_report_url(const PlayerApp *app, int game_index, const ErrorStat
     return player_report_discussion_url(&facts, profile, user, host, out, out_size);
 }
 
+bool player_app_open_problem_report(PlayerApp *app, bool job_running, PlayerReportGame *start) {
+    memset(start, 0, sizeof(*start));
+    if (app->selected_game_index >= 0 && app->selected_game_index < app->game_count) {
+        const GameRecord *game = &app->games[app->selected_game_index];
+        snprintf(start->disc_id, sizeof(start->disc_id), "%s", game->disc_id);
+        snprintf(start->title_name, sizeof(start->title_name), "%s", game->title_name);
+    }
+    player_app_set_view(app, VIEW_PROBLEM_REPORT);
+    app->report_next_waiting = job_running &&
+        (strcmp(start->disc_id, app->report.game.disc_id) != 0 ||
+         strcmp(start->title_name, app->report.game.title_name) != 0);
+    if (app->report_next_waiting) app->report_next = *start;
+    return !job_running;
+}
+
+void player_app_begin_problem_report(PlayerApp *app, const PlayerReportGame *start, bool create) {
+    const PlayerReportGame game = *start;   /* start may be app->report.game */
+    if (!create) memset(&app->report, 0, sizeof(app->report));
+    else app->report.message[0] = '\0';
+    app->report.game = game;
+    app->report.phase = create ? PLAYER_REPORT_CREATING : PLAYER_REPORT_PREVIEWING;
+}
+
+bool player_app_finish_problem_report(PlayerApp *app, const PlayerReportState *result,
+                                      bool created, PlayerReportGame *start) {
+    const PlayerReportGame game = app->report.game;
+    app->report = *result;
+    app->report.game = game;
+    if (app->active_view != VIEW_PROBLEM_REPORT) app->report_next_waiting = false;
+    return !created && player_app_next_problem_report(app, start);
+}
+
+bool player_app_next_problem_report(PlayerApp *app, PlayerReportGame *start) {
+    if (!app->report_next_waiting) return false;
+    app->report_next_waiting = false;
+    *start = app->report_next;
+    return true;
+}
+
 const char *player_plain_reason(const char *text) {
     if (!text) return "";
     const char *p = text;
@@ -8375,6 +8468,34 @@ const char *player_plain_reason(const char *text) {
         return p + 2;
     }
     return text;
+}
+
+/* The dispatcher and interpreter boundaries (dispatch_semantic_boundary_name in
+   src/rt/recomp.c), and the stops of the AOT linked-call return checks and of a resume there. */
+static const char *const k_processor_stops[] = {
+    "target-not-executable", "misaligned-control-target", "incomplete-executable-span",
+    "unsupported-interpreter-form", "invalid-guest-memory-access",
+    "misaligned-guest-memory-access", "invalid-control-flow", "interpreter-rejection",
+    "null-code-pointer", "null-data-pointer", "aot-return-target-mismatch",
+    "aot-return-tracking-corrupt", "aot-return-tracking-unavailable", "aot-return-scope-corrupt",
+    "aot-return-scope-pop", "resume-fault",
+};
+
+/* One stop has one name, the stop event's. The runtime's log line spells some of them its own way
+   (AOT_RETURN_TARGET_MISMATCH for aot-return-target-mismatch): every name read from the log goes
+   through here. A name that no stop event carries keeps the log's spelling. */
+static void player_stop_name_from_log(char *name) {
+    for (size_t i = 0; i < sizeof(k_processor_stops) / sizeof(k_processor_stops[0]); i++) {
+        const char *event = k_processor_stops[i];
+        size_t n = 0;
+        while (event[n] && (name[n] == event[n] || (name[n] == '_' && event[n] == '-') ||
+                            (name[n] >= 'A' && name[n] <= 'Z' && name[n] - 'A' + 'a' == event[n]))) {
+            n++;
+        }
+        if (event[n] || name[n]) continue;
+        memcpy(name, event, n);
+        return;
+    }
 }
 
 const char *player_runtime_stop_feature(const char *boundary) {
@@ -8391,14 +8512,6 @@ const char *player_runtime_stop_feature(const char *boundary) {
         {"scenet", "online features"},
         {"scehttp", "online features"},
     };
-    /* The dispatcher and interpreter boundaries (dispatch_semantic_boundary_name
-       in src/rt/recomp.c), and the AOT linked-call return check there. */
-    static const char *const processor[] = {
-        "target-not-executable", "misaligned-control-target", "incomplete-executable-span",
-        "unsupported-interpreter-form", "invalid-guest-memory-access",
-        "misaligned-guest-memory-access", "invalid-control-flow", "interpreter-rejection",
-        "null-code-pointer", "null-data-pointer", "aot-return-target-mismatch",
-    };
     static const char import_prefix[] = "unsupported-import-";
     if (!boundary) return "a system feature";
     if (strncmp(boundary, import_prefix, sizeof(import_prefix) - 1u) == 0) {
@@ -8411,8 +8524,8 @@ const char *player_runtime_stop_feature(const char *boundary) {
         return "a system feature";
     }
     if (strncmp(boundary, "host-fiber-stack-", 17) == 0) return "a processor feature";
-    for (size_t i = 0; i < sizeof(processor) / sizeof(processor[0]); i++) {
-        if (strcmp(boundary, processor[i]) == 0) return "a processor feature";
+    for (size_t i = 0; i < sizeof(k_processor_stops) / sizeof(k_processor_stops[0]); i++) {
+        if (strcmp(boundary, k_processor_stops[i]) == 0) return "a processor feature";
     }
     return "a system feature";
 }
@@ -8578,16 +8691,15 @@ void player_app_set_game_stop_error(PlayerApp *app, const char *code,
         }
         app->last_error.retry = PLAYER_ERROR_RETRY_RESTART_GAME;
     }
-    /* What Report this game names: the boundary only in the alphabet the
-       boot-event parser accepts, so it can never carry a path. */
+    /* What Report this game names: the whole boundary or none of it. A code is a letter and
+       then letters, digits, '_' and '-' (as player_startup_stop_line reads it), so it can never
+       carry a path, an address or a sentence. */
     if (strcmp(code, "RUNTIME_SEMANTIC_BOUNDARY") == 0 && boundary) {
-        size_t n = 0;
-        while (boundary[n] && n + 1u < sizeof(app->last_error.stop_boundary) &&
-               ((boundary[n] >= 'a' && boundary[n] <= 'z') ||
-                (boundary[n] >= '0' && boundary[n] <= '9') || boundary[n] == '-')) {
-            n++;
-        }
-        if (boundary[n] == '\0') {
+        static const char letters[] = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz";
+        size_t n = strspn(boundary, "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz"
+                                    "0123456789_-");
+        if (strspn(boundary, letters) > 0u && boundary[n] == '\0' &&
+            n < sizeof(app->last_error.stop_boundary)) {
             memcpy(app->last_error.stop_boundary, boundary, n);
             app->last_error.stop_boundary[n] = '\0';
         }
@@ -10320,6 +10432,7 @@ static bool player_startup_reason_line(const char *line, char *code, size_t capa
     if (!n || n >= capacity || (name[n] && name[n] != ':' && name[n] != ';')) return false;
     memcpy(code, name, n);
     code[n] = '\0';
+    player_stop_name_from_log(code);
     return true;
 }
 
@@ -10346,7 +10459,10 @@ static bool player_read_semantic_stop(const char *path, char *boundary,
         if (!chunk_at_start) continue;
         if (!at_line_start && !feof(events)) continue;
         if (!player_semantic_stop_line(line, boundary, boundary_size, issue_number)) continue;
+        /* The first stop is the reason (#5913). Packages built before the runtime kept one
+           name per stop wrote a second line for the same stop on its way out. */
         found = true;
+        break;
     }
     fclose(events);
     return found;

@@ -402,18 +402,27 @@ static uint32_t msg_pipe_transfer(MsgPipe *p, int is_send, uint32_t buffer, uint
     return 0u;
 }
 
+/* Whether a pipe call is refused for its arguments. Such a call leaves the caller's result word
+ * as it was: pspautotests tests/threads/msgpipe send, trysend, receive and tryreceive.expected
+ * (PSP-recorded, bytes=1337) for an unknown pipe, a wait mode above 1, a negative size and a size
+ * above the buffer's. A call that waits and times out writes 0 there, as before. */
+static int msg_pipe_call_refused(uint32_t uid, uint32_t size, uint32_t wait_mode) {
+    const MsgPipe *p = msg_pipe_find(uid);
+    return !p || wait_mode > 1u || (int32_t)size < 0 || (p->capacity && size > p->capacity);
+}
+
 static uint32_t h_TrySendMsgPipe(CpuState *s) {
     /* a0=uid, a1=source, a2=size, a3=waitMode, t0=resultSize. */
     uint32_t resultp = stack_arg(s, 0);
     /* Issue #178: preflight the complete writable resultSize span BEFORE any
      * write, so an invalid result pointer is rejected with no side effect
      * instead of being silently no-op'd mid-send.  Historical semantics are
-     * preserved: resultSize is zeroed before the pipe lookup, but only once
+     * preserved: resultSize is zeroed before the transfer, but only once
      * its span has been validated. */
     if (resultp && !sr_guest_span_writable(resultp, 4u))
         return SCE_KERNEL_ERROR_ILLEGAL_ADDR;
     uint32_t saved_result = resultp ? MEM_R32(resultp) : 0u;
-    if (resultp) MEM_W32(resultp, 0);
+    if (resultp && !msg_pipe_call_refused(A0, A2, A3)) MEM_W32(resultp, 0);
     MsgPipe *p = msg_pipe_find(A0);
     if (!p) return SCE_KERNEL_ERROR_UNKNOWN_MPPID;
     /* Measured on a PSP-3000, firmware 6.61 (PSP-B3-01, docs/HARDWARE_ORACLE.md):
@@ -466,11 +475,15 @@ static uint32_t h_TryReceiveMsgPipe(CpuState *s) {
     uint32_t resultp = stack_arg(s, 0);
     /* Issue #178: preflight the complete writable resultSize span BEFORE any
      * write (see h_TrySendMsgPipe).  Historical semantics are preserved:
-     * resultSize is zeroed before the pipe lookup, but only once its span has
+     * resultSize is zeroed before the transfer, but only once its span has
      * been validated. */
     if (resultp && !sr_guest_span_writable(resultp, 4u))
         return SCE_KERNEL_ERROR_ILLEGAL_ADDR;
-    if (resultp) MEM_W32(resultp, 0);
+    /* tryreceive.expected (as above): a poll for all of its bytes that finds too few leaves the
+     * word alone too (0x800201B4, bytes=1337), and one that gets them writes it itself. The
+     * partial mode writes 0. No recording covers an unwritable destination: it still writes 0. */
+    const int polls_for_all = A3 == 0u && A2 != 0u && sr_guest_span_writable(A1, A2);
+    if (resultp && !polls_for_all && !msg_pipe_call_refused(A0, A2, A3)) MEM_W32(resultp, 0);
     MsgPipe *p = msg_pipe_find(A0);
     if (!p) return SCE_KERNEL_ERROR_UNKNOWN_MPPID;
     /* Measured (PSP-B3-01): wait mode 2 is ILLEGAL_MODE (0x80020195). */
@@ -534,7 +547,7 @@ static uint32_t msg_pipe_blocking_common(CpuState *s, int is_send, int is_cb) {
     uint32_t toptr = stack_arg(s, 1);
     if (resultp && !sr_guest_span_writable(resultp, 4u))
         return SCE_KERNEL_ERROR_ILLEGAL_ADDR;
-    if (resultp) MEM_W32(resultp, 0u);
+    if (resultp && !msg_pipe_call_refused(A0, A2, A3)) MEM_W32(resultp, 0u);
     MsgPipe *p = msg_pipe_find(A0);
     if (!p) return SCE_KERNEL_ERROR_UNKNOWN_MPPID;
     if (toptr && !sr_guest_span_writable(toptr, 4u))
@@ -582,6 +595,7 @@ static uint32_t msg_pipe_blocking_common(CpuState *s, int is_send, int is_cb) {
     }
 
     uint32_t cur_thid = sched_current_uid();
+    if (sched_servicing_interrupts()) return SCE_KERNEL_ERROR_ILLEGAL_CONTEXT;
     if (!cur_thid) return SCE_KERNEL_ERROR_CAN_NOT_WAIT;
     SrWaitHandle waiter_scope = sched_wait_begin(uid, end_time, is_cb,
                                                  msg_pipe_detach_invocation);
@@ -1049,6 +1063,7 @@ static uint32_t receive_mbx_common(CpuState *s, int is_cb) {
     if (!sched_wait_permitted()) return SCE_KERNEL_ERROR_CAN_NOT_WAIT;
 
     uint32_t cur_thid = sched_current_uid();
+    if (sched_servicing_interrupts()) return SCE_KERNEL_ERROR_ILLEGAL_CONTEXT;
     if (cur_thid == 0) return SCE_KERNEL_ERROR_CAN_NOT_WAIT;
     {
         uint32_t stop = mbx_add_waiter(m, cur_thid, pmsg, 0);
@@ -1559,6 +1574,7 @@ static uint32_t h_WaitSema(CpuState *s) {
     if (toptr && !sr_guest_span_writable(toptr, 4u)) return SCE_KERNEL_ERROR_ILLEGAL_ADDR;
     if (hle_log_on())
         fprintf(stderr, "HLE: WaitSema uid=0x%x count=%d need=%d (from 0x%x)\n", uid, m->count, need, sched_current_uid());
+    if (m->count < need && (err = hle_wait_refused()) != 0u) return err;
     /* The deadline is fixed by the first block; a wake that finds the count taken
      * by another thread re-waits only for what is left, and a released waiter that
      * resumes after the deadline times out instead of starting a fresh full wait. */
@@ -1627,6 +1643,7 @@ static uint32_t h_WaitSemaCB(CpuState *s) {
     if (toptr && !sr_guest_span_writable(toptr, 4u)) return SCE_KERNEL_ERROR_ILLEGAL_ADDR;
     if (hle_log_on())
         fprintf(stderr, "HLE: WaitSemaCB uid=0x%x count=%d need=%d (from 0x%x)\n", uid, m->count, need, sched_current_uid());
+    if (m->count < need && (err = hle_wait_refused()) != 0u) return err;
 
     sched_vtime_refresh();
     uint64_t start = sched_vtime_us();
@@ -2124,6 +2141,10 @@ static int lwmutex_acquire_timeout(uint32_t wa, int count, int blocking, uint32_
             return LWMUTEX_TAKEN;
         }
         if (!blocking) return LWMUTEX_BUSY;
+        if (sched_servicing_interrupts()) {   /* no thread to park (hle_wait_refused) */
+            if (wake_out) *wake_out = SCE_KERNEL_ERROR_ILLEGAL_CONTEXT;
+            return LWMUTEX_WAKE_RESULT;
+        }
         if (is_cb && sr_thread_has_pending_callbacks(cur)) {
             sr_thread_dispatch_callbacks();
             continue;   /* the mutex may have changed while the callbacks ran */
@@ -2222,19 +2243,13 @@ static uint32_t h_LockLwMutex(CpuState *s) {
     return h_lwmutex_lock_common(s, 0);
 }
 
-/* The callback-capable wait is unmeasured until the callback wait probe has
- * measured it. Keep a distinct registered owner so the measured blocking
- * lock cells cannot implicitly graduate the CB import. PPSSPP-derived, not
- * PSP-measured: hrydgard/ppsspp 3bc60270eae3069f13dfbfdb7292a7e1375de6f6,
- * Core/HLE/sceKernelMutex.cpp, sceKernelLockLwMutexCB waits with callback
- * processing on; logged once per run. */
-static int s_lock_lwmutex_cb_noted;
+/* Keep a distinct registered owner so the measured blocking lock cells cannot
+ * implicitly graduate the CB import. Waiting with callback processing on is
+ * derived from PPSSPP (hrydgard/ppsspp 3bc60270eae3069f13dfbfdb7292a7e1375de6f6,
+ * Core/HLE/sceKernelMutex.cpp, sceKernelLockLwMutexCB); PSPAutotests
+ * tests/threads/lwmutex/callbacks.expected (e37443a6, recorded on a PSP, not
+ * by this project) shows a pending callback run before the lock blocks. */
 static uint32_t h_LockLwMutexCB(CpuState *s) {
-    if (!s_lock_lwmutex_cb_noted) {
-        s_lock_lwmutex_cb_noted = 1;
-        fprintf(stderr, "HLE: PPSSPP-derived, not PSP-measured: sceKernelLockLwMutexCB "
-                        "runs the thread's callbacks while it waits\n");
-    }
     return h_lwmutex_lock_common(s, 1);
 }
 
@@ -2987,8 +3002,8 @@ static uint32_t h_WaitEventFlag(CpuState *s) {
      * object lookup keeps its precedence too, and an already-satisfied pattern is
      * consumed normally. Only a pattern that does not match yet is a genuine wait.
      * A rejected call writes no outBits and consumes no pattern. (L74/L75) */
-    if (!sr_evf_matches(m->pattern, bits, mode) && !sched_wait_permitted())
-        return SCE_KERNEL_ERROR_CAN_NOT_WAIT;
+    if (!sr_evf_matches(m->pattern, bits, mode) && (rc = hle_wait_refused()) != 0u)
+        return rc;
     /* Measured (PSP-B2-01): a second waiter on a single-wait flag
      * (attr without 0x200) is rejected at once with 0x800201B0, leaving its
      * timeout and outBits untouched. */
@@ -3065,8 +3080,8 @@ static uint32_t h_WaitEventFlagCB(CpuState *s) {
     /* Same ordering as the non-CB form, and ahead of the clock sample and callback
      * loop so a rejected call leaves both untouched. ILLEGAL_MODE still wins (L82/L83);
      * an already-set pattern still returns 0. (L84/L85) */
-    if (!sr_evf_matches(m->pattern, bits, mode) && !sched_wait_permitted())
-        return SCE_KERNEL_ERROR_CAN_NOT_WAIT;
+    if (!sr_evf_matches(m->pattern, bits, mode) && (rc = hle_wait_refused()) != 0u)
+        return rc;
     /* Measured (PSP-B2-01): same single-wait rejection as the non-CB
      * form; a rejected call touches neither the timeout nor outBits. */
     if (!sr_evf_matches(m->pattern, bits, mode) && !(m->attr & 0x200u) &&

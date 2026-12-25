@@ -48,6 +48,8 @@ static SDL_Mutex *sched_selftest_create_mutex(void);
 static int sched_selftest_nice(void);
 #define getpriority(which, who) sched_selftest_nice()
 #endif
+static void sched_selftest_signal(SDL_Condition *cond);
+#define SDL_SignalCondition sched_selftest_signal
 #define SR_SCHED_TEST_DISPLAY_MATH
 #include "sched.c"   /* white-box: statics (s_tcb, s_ntcb, s_ready_back, ...) visible */
 #undef SDL_DelayPrecise
@@ -70,6 +72,14 @@ static int sched_selftest_nice(void) {
     return -1;
 }
 #endif
+#undef SDL_SignalCondition
+
+/* Every wake sched.c sends the preemption timer's thread. */
+static SDL_AtomicInt g_timer_signals;
+static void sched_selftest_signal(SDL_Condition *cond) {
+    if (cond == s_preempt_timer_cond) SDL_AddAtomicInt(&g_timer_signals, 1);
+    SDL_SignalCondition(cond);
+}
 
 /* Every priority request sched.c makes, by thread; the request itself is not passed on. */
 static SDL_AtomicInt g_prio_high_calls;
@@ -372,6 +382,12 @@ uint32_t sr_newlib_malloc(uint32_t size, uint32_t guest_ra) {
 }
 
 static uint32_t s_test_uid_next = 0x110u;
+/* The VBLANK handler readies g_test_handler_wake_at_obj's waiters on every wake_at-th call. */
+static int g_test_handler_wake_at;
+static uint32_t g_test_handler_wake_at_obj;
+/* ...and on the resume_at-th call it resumes g_irt_uid. */
+static int g_test_handler_resume_at;
+static uint32_t g_irt_uid;
 uint32_t sr_alloc_uid(void) {
     while (s_test_uid_next == 0u || s_test_uid_next == SR_ROLE_UID_NONE) s_test_uid_next++;
     return s_test_uid_next++;
@@ -399,6 +415,10 @@ void dispatch(CpuState *s, uint32_t target) {
             sched_wake(g_test_handler_wake_obj);
             g_test_handler_wake_obj = 0;
         }
+        if (g_test_handler_wake_at && g_test_handler_calls % g_test_handler_wake_at == 0)
+            sched_wake(g_test_handler_wake_at_obj);
+        if (g_test_handler_resume_at && (int)g_test_handler_calls == g_test_handler_resume_at)
+            (void)sched_resume_thread(g_irt_uid);
         /* A handler that returns with the I-bit clear (CpuSuspendIntr, no resume). */
         if (g_test_handler_mask_at && g_test_handler_calls == g_test_handler_mask_at)
             (void)sched_suspend_interrupts();
@@ -2324,6 +2344,185 @@ static void test_a_run_nothing_can_wake_names_how_it_ends(void) {
     reset_sched();
 }
 
+/* #5926: when every thread has an untimed wait, an enabled VBLANK handler of the game can still
+ * ready one, so the run goes on for a fixed number of guest VBLANKs on which a handler ran and no
+ * thread became ready; then it ends by name as before. The same on every clock the runtime counts.
+ * MUTANT: leave handler_can_wake out of unwakeable -- the first case ends as a deadlock.
+ * MUTANT: drop the limit -- the case with a handler that does nothing never ends. */
+enum { VHW_HANDLER = 0x09331000u };
+static unsigned g_vhw_woken;
+static uint32_t g_vhw_alarm_us;
+static void vhw_body(CpuState *s) {
+    (void)s;
+    if (s_cur < 0) { s->r[2] = 0u; return; }   /* the alarm's handler: wakes nobody, no re-arm */
+    if (g_vhw_alarm_us) (void)sched_alarm_set(g_vhw_alarm_us, VHW_HANDLER + 0x10u, 0u);
+    for (int i = 0; i < 3; i++) {
+        sched_block_on(END_OBJECT);
+        g_vhw_woken++;
+    }
+}
+
+static int vhw_run(int det_clock, uint32_t handler, int wake_at) {
+    reset_sched();
+    s_det_clock = det_clock;
+    g_test_body = vhw_body;
+    g_vhw_woken = 0u;
+    g_test_vblank_handler = handler;
+    g_test_handler_wake_at = wake_at;
+    g_test_handler_wake_at_obj = END_OBJECT;
+    const int rc = sched_run(END_ENTRY, 0u, 0u);
+    g_test_handler_wake_at = 0;
+    s_det_clock = 0;
+    return rc;
+}
+
+static void test_a_vblank_handler_may_still_wake_a_waiting_thread(void) {
+    for (int det = 0; det < 2; det++) {
+        int rc = vhw_run(det, VHW_HANDLER, 1);
+        expect(rc == 0 && g_vhw_woken == 3u && sched_classify_end().kind == SCHED_END_THREADS_ENDED,
+               "a thread only a VBLANK handler signals runs on each time, and the run ends clean");
+        rc = vhw_run(det, VHW_HANDLER, SCHED_IDLE_HANDLER_VBLANK_LIMIT - 1);
+        expect(rc == 0 && g_vhw_woken == 3u,
+               "a handler that signals just inside the limit wakes its thread, and each wake "
+               "starts the count again");
+
+        rc = vhw_run(det, VHW_HANDLER, 0);
+        const uint64_t end_us = s_vtime_us;
+        expect(rc == SCHED_RUN_GUEST_DEADLOCK && g_vhw_woken == 0u &&
+                   g_test_handler_calls == SCHED_IDLE_HANDLER_VBLANK_LIMIT,
+               "a VBLANK handler that wakes nobody: a deadlock by name, after the limit");
+        rc = vhw_run(det, VHW_HANDLER, 0);
+        expect(rc == SCHED_RUN_GUEST_DEADLOCK && s_vtime_us == end_us &&
+                   g_test_handler_calls == SCHED_IDLE_HANDLER_VBLANK_LIMIT,
+               "a second run ends at the same guest time, after the same VBLANKs");
+
+        /* An alarm that readies nobody passes on the way: the handler still gets its VBLANKs, and
+         * the run still ends when it wakes nobody either. */
+        g_vhw_alarm_us = 10u * 16684u;
+        rc = vhw_run(det, VHW_HANDLER, SCHED_IDLE_HANDLER_VBLANK_LIMIT - 1);
+        expect(rc == 0 && g_vhw_woken == 3u,
+               "an alarm that wakes nobody does not end the run ahead of the VBLANK handler");
+        rc = vhw_run(det, VHW_HANDLER, 0);
+        expect(rc == SCHED_RUN_GUEST_DEADLOCK && g_vhw_woken == 0u &&
+                   g_test_handler_calls >= SCHED_IDLE_HANDLER_VBLANK_LIMIT &&
+                   g_test_handler_calls <= SCHED_IDLE_HANDLER_VBLANK_LIMIT + 1u,
+               "and does not add to the handler's limit (a pass can deliver two VBLANKs)");
+        g_vhw_alarm_us = 0u;
+
+        rc = vhw_run(det, 0u, 0);
+        expect(rc == SCHED_RUN_GUEST_DEADLOCK && s_vbl_count <= 2u,
+               "with no enabled handler the deadlock ends the run at once, as before");
+    }
+
+    reset_sched();
+    s_tcb[mk(0x3480u, TH_WAIT_OBJ, 32)].wait_obj = END_OBJECT;
+    s_tcb[0].wake = SCHED_WAIT_FOREVER;
+    expect(sched_classify_idle().unwakeable, "an untimed object wait alone is unwakeable");
+    g_test_vblank_handler = VHW_HANDLER;
+    expect(!sched_classify_idle().unwakeable, "an enabled VBLANK handler may still wake it");
+    s_interrupts_enabled = 0;
+    expect(sched_classify_idle().unwakeable, "not with the CPU's interrupts off");
+    s_interrupts_enabled = 1;
+    s_cpu->flow_kind = SR_FLOW_FATAL;
+    expect(sched_classify_idle().unwakeable, "not after a handler stopped the run");
+    s_cpu->flow_kind = 0u;
+    s_tcb[0].state = TH_DORMANT;
+    expect(sched_classify_idle().unwakeable, "a handler keeps no run alive once no thread waits");
+    reset_sched();
+}
+
+/* A virtual clock's jump that ends a suspended thread's delay leaves it ready and still suspended
+ * (#4083). Nothing can resume it, so the run is a GUEST_DEADLOCK with a failure status, whether or
+ * not another thread waits for it, on the turbo and the deterministic clock alike.
+ * MUTANT: count only the wait states in sched_classify_end -- the run with no other thread reads
+ * as ended and returns 0. */
+enum { SUSPENDED_ENTRY = 0x09330100u };
+static int g_susp_join;
+static void end_suspended_body(CpuState *s) {
+    (void)s;
+    if (s_tcb[s_cur].entry == SUSPENDED_ENTRY) {
+        sched_delay_current(19005u);
+        return;
+    }
+    const uint32_t uid = sched_create_thread(SUSPENDED_ENTRY, 16, 0);
+    sched_start_thread(uid, 0, 0);
+    sched_preempt();                       /* the stronger thread runs and starts its delay */
+    (void)sched_suspend_thread(uid);
+    if (g_susp_join) sched_block_on(uid);
+}
+
+static void test_a_suspended_thread_nothing_resumes_is_a_deadlock(void) {
+    const int saved_det = s_det_clock;
+    for (int i = 0; i < 4; i++) {
+        reset_sched();
+        begin_clock_fixture(0, 0u);
+        s_det_clock = i & 1;
+        g_susp_join = i >> 1;
+        g_test_body = end_suspended_body;
+        const int rc = sched_run(END_ENTRY, 0u, 0u);
+        const SchedEndState end = sched_classify_end();
+        s_host_ns_fn = NULL;
+        const int idx = index_of_uid(0x111u);
+        expect(idx >= 0 && s_tcb[idx].state == TH_READY && s_tcb[idx].suspended,
+               "the jump ends the suspended thread's delay");
+        expect(rc == SCHED_RUN_GUEST_DEADLOCK && end.kind == SCHED_END_DEADLOCK &&
+                   end.waiting == 1 + g_susp_join,
+               g_susp_join ? "a thread waiting for a suspended thread's end is a GUEST_DEADLOCK"
+                           : "a suspended thread nothing can resume is a GUEST_DEADLOCK");
+    }
+    s_det_clock = saved_det;
+}
+
+/* The idle rules of #4083 and #5926 together: a thread that is ready but suspended waits for a
+ * resume, which a VBLANK or an alarm handler may make, the first within its limit.
+ * MUTANT: count only the wait states in sched_classify_idle -- the suspended thread's run ends as a
+ *   deadlock before a handler resumes it. */
+enum { IRT_ROOT = 0x09350000u, IRT_SUSPENDED = 0x09350100u, IRT_ALARM = 0x09350200u,
+       IRT_VBLANK_US = 16684u };
+static int g_irt_done, g_irt_alarms, g_irt_alarm_resumes;
+static void irt_suspended_body(CpuState *s) {
+    if (s_cur < 0) {
+        g_irt_alarms++;
+        if (g_irt_alarm_resumes) (void)sched_resume_thread(g_irt_uid);
+        s->r[2] = 0u;
+        return;
+    }
+    if (s_tcb[s_cur].entry == IRT_SUSPENDED) { g_irt_done = 1; return; }
+    g_irt_uid = sched_create_thread(IRT_SUSPENDED, 60, 0);
+    sched_start_thread(g_irt_uid, 0, 0);
+    (void)sched_suspend_thread(g_irt_uid);
+    if (g_irt_alarm_resumes) (void)sched_alarm_set(5u * IRT_VBLANK_US, IRT_ALARM, 0u);
+}
+static int irt_run(int det, uint32_t handler, int resume_at) {
+    reset_sched();
+    s_det_clock = det;
+    g_test_body = irt_suspended_body;
+    g_irt_done = g_irt_alarms = 0;
+    g_test_vblank_handler = handler;
+    g_test_handler_resume_at = resume_at;
+    const int rc = sched_run(IRT_ROOT, 0u, 0u);
+    g_test_handler_resume_at = 0;
+    s_det_clock = 0;
+    return rc;
+}
+
+static void test_a_handler_may_resume_a_suspended_thread(void) {
+    for (int det = 0; det < 2; det++) {
+        g_irt_alarm_resumes = 0;
+        int rc = irt_run(det, VHW_HANDLER, 3);
+        expect(rc == 0 && g_irt_done, "a VBLANK handler may still resume the only thread left");
+        rc = irt_run(det, VHW_HANDLER, 0);
+        expect(rc == SCHED_RUN_GUEST_DEADLOCK && !g_irt_done &&
+                   g_test_handler_calls == SCHED_IDLE_HANDLER_VBLANK_LIMIT,
+               "a handler that resumes nobody: a deadlock by name, after the limit");
+        g_irt_alarm_resumes = 1;
+        rc = irt_run(det, 0u, 0);
+        expect(rc == 0 && g_irt_alarms == 1 && g_irt_done, "and so may an alarm's handler");
+        g_irt_alarm_resumes = 0;
+    }
+    reset_sched();
+}
+
 static void test_deadlock_records_the_boot_event(void) {
     const char *path = "sched_selftest_deadlock.events";
     const char *prior = getenv("SR_BOOT_EVENT_FILE");
@@ -2521,6 +2720,66 @@ static void test_paced_host_threads_ask_for_high_priority(void) {
     g_prio_refuse = 0;
     s_host_long_sleep = 0;
     s_pace_on = saved_pace;
+}
+
+/* Wait, at most 5 s, until the timer thread sleeps for `at_ns`. */
+static int timer_thread_sleeps_for(uint64_t at_ns) {
+    const uint64_t give_up = SDL_GetTicksNS() + 5000000000ull;
+    for (;;) {
+        SDL_LockMutex(s_preempt_timer_mutex);
+        const int asleep = s_preempt_timer_asleep_for_ns == at_ns;
+        SDL_UnlockMutex(s_preempt_timer_mutex);
+        if (asleep || SDL_GetTicksNS() >= give_up) return asleep;
+        SDL_Delay(1);
+    }
+}
+
+/* #4665: the timer thread that the case above left parked is woken for a deadline before the one it
+ * sleeps for, and not each time two threads take turns, one of them with a stronger waiter.
+ * MUTANT: compare with the last published deadline -- every turn back to the weak thread wakes it.
+ * MUTANT: never signal -- the first deadline is not taken up, nor is the earlier one. */
+static void test_taking_turns_does_not_wake_the_timer_thread(void) {
+    reset_sched();
+    s_pace_on = 1;
+    s_clock_epoch_ns = 0;
+    s_host_ns_fn = NULL;
+    const int waiter = mk(0x311u, TH_WAIT_DELAY, 16);
+    const int weak = mk(0x312u, TH_READY, 32), strong = mk(0x313u, TH_READY, 10);
+    const uint64_t far_us = SDL_GetTicksNS() / 1000u + 3600000000ull;   /* an hour ahead */
+    s_tcb[waiter].wake = far_us;
+    s_preempt_timer_spent = 0;
+    s_preempt_timer_mode = SCHED_PREEMPT_TIMER_THREAD;
+    expect(timer_thread_sleeps_for(UINT64_MAX), "the timer thread is parked with no deadline");
+    s_cur = weak;
+    sched_preempt_timer_arm();
+    const uint64_t far_ns = s_preempt_timer_published;
+    expect(far_ns != UINT64_MAX && timer_thread_sleeps_for(far_ns),
+           "the first deadline wakes the parked timer thread, which sleeps for it");
+    const int before = SDL_GetAtomicInt(&g_timer_signals);
+    for (int i = 0; i < 100; i++) {
+        s_cur = strong;
+        sched_preempt_timer_arm();
+        s_cur = weak;
+        sched_preempt_timer_arm();
+        sched_preempt_timer_spend();
+        sched_preempt_timer_arm();
+    }
+    expect(SDL_GetAtomicInt(&g_timer_signals) == before && s_preempt_timer_at_ns == far_ns,
+           "100 turns and slice ends keep the deadline without waking the timer thread");
+    atomic_store_explicit(&sr_preempt_due, 0, memory_order_relaxed);
+    s_tcb[waiter].wake = SDL_GetTicksNS() / 1000u + 20000u;
+    sched_preempt_timer_arm();
+    const uint64_t give_up = SDL_GetTicksNS() + 5000000000ull;
+    while (!atomic_load_explicit(&sr_preempt_due, memory_order_relaxed) && SDL_GetTicksNS() < give_up)
+        SDL_Delay(1);
+    expect(SDL_GetAtomicInt(&g_timer_signals) == before + 1 &&
+               atomic_load_explicit(&sr_preempt_due, memory_order_relaxed) == 1,
+           "an earlier deadline wakes it, and it ends the slice then");
+    expect(timer_thread_sleeps_for(UINT64_MAX), "the timer thread parks again");
+    s_preempt_timer_mode = SCHED_PREEMPT_TIMER_OFF;
+    s_preempt_timer_published = UINT64_MAX;
+    atomic_store_explicit(&sr_preempt_due, 0, memory_order_relaxed);
+    reset_sched();
 }
 
 static void test_preempt_point_hands_cpu_over_inside_an_hle_call(void) {
@@ -6988,6 +7247,79 @@ static void test_turbo_jump_services_a_vtimer_deadline(void) {
     expect(g_vtj_resumed, "turbo jump: the waiter it released resumes instead of a deadlock stop");
 }
 
+/* The virtual clock's idle jump can land on a timer whose handler readies nobody (#4083): a VTimer
+ * that ticks every 3 ms while one thread is in a 19,005 us delay, one waits for that thread's end,
+ * one sleeps with callbacks and one waits for a VBLANK with callbacks. The delay and the VBLANK are
+ * still ahead, so the scheduler goes round again and both waits end at their own time.
+ * MUTANT: end the run when the pick after the jump finds nobody -- the second tick ends it, with
+ * the delay unfinished and no VBLANK seen by its waiter. */
+enum { TJ_ROOT = 0x09380000u, TJ_DELAY = 0x09380100u, TJ_SLEEP = 0x09380200u,
+       TJ_VBLANK = 0x09380300u, TJ_TICK_US = 3000u, TJ_DELAY_US = 19005u };
+static uint32_t g_tj_delay_uid;
+static uint64_t g_tj_from, g_tj_delay_end;
+static unsigned g_tj_vblanks;
+static int g_tj_joined;
+static void tj_tick(uint32_t uid) {
+    (void)uid;
+    g_vtj_calls++;
+    g_vtj_deadline += TJ_TICK_US;
+}
+static void time_jump_body(CpuState *s) {
+    (void)s;
+    switch (s_tcb[s_cur].entry) {
+    case TJ_DELAY:
+        g_tj_from = s_vtime_us;
+        sched_delay_current(TJ_DELAY_US);
+        g_tj_delay_end = s_vtime_us;
+        return;
+    case TJ_SLEEP:
+        (void)sched_thread_sleep_cb();
+        return;
+    case TJ_VBLANK:
+        while (!g_tj_joined && sched_wait_vblank_cb(1) == 0) g_tj_vblanks++;
+        return;
+    default:
+        break;
+    }
+    static const uint32_t entries[] = { TJ_DELAY, TJ_SLEEP, TJ_VBLANK };
+    for (int i = 0; i < 3; i++) {
+        const uint32_t uid = sched_create_thread(entries[i], 30, 0);
+        if (i == 0) g_tj_delay_uid = uid;
+        sched_start_thread(uid, 0, 0);
+    }
+    g_vtj_deadline = s_vtime_us + TJ_TICK_US;
+    sched_block_on(g_tj_delay_uid);
+    g_tj_joined = 1;
+}
+static int time_jump_stop(void) { return g_tj_joined; }
+
+static void test_time_jump_to_a_tick_that_wakes_nobody_goes_on(void) {
+    const int saved_det = s_det_clock;
+    for (int det = 0; det <= 1; det++) {
+        reset_sched();
+        begin_clock_fixture(0, 0u);
+        s_det_clock = det;
+        g_vtj_calls = g_tj_vblanks = 0;
+        g_tj_joined = 0;
+        g_tj_delay_end = 0;
+        g_vtj_deadline = SCHED_WAIT_FOREVER;
+        sched_set_vtimer_hooks(vtj_next_deadline, vtj_list_due, tj_tick);
+        g_test_body = time_jump_body;
+        sr_sched_stop_requested = time_jump_stop;
+        const int rc = sched_run(TJ_ROOT, 0u, 0u);
+        sr_sched_stop_requested = NULL;
+        sched_set_vtimer_hooks(NULL, NULL, NULL);
+        s_host_ns_fn = NULL;
+        expect(rc == 0 && g_tj_joined && g_tj_delay_end >= g_tj_from + TJ_DELAY_US,
+               det ? "deterministic jump: a tick that wakes nobody does not end the run before a delay"
+                   : "turbo jump: a tick that wakes nobody does not end the run before a delay");
+        expect(g_vtj_calls >= 5u && g_tj_vblanks >= 1u,
+               det ? "deterministic jump: the ticks go on and the VBLANK reaches its waiter"
+                   : "turbo jump: the ticks go on and the VBLANK reaches its waiter");
+    }
+    s_det_clock = saved_det;
+}
+
 /* sr_yield's turbo jump for a lone runner stops at a GE completion as it does at an alarm, a
  * VTimer or a transfer: with a sleeper 100 ms out and a list finishing 15 ms out, guest time goes
  * to the completion, not past it.
@@ -9263,6 +9595,72 @@ static void test_fast_forward_paces_the_guest_clock(void) {
     g_ace_on = ace_was;
 }
 
+/* #2579: SR_FAST_FORWARD_SPEED chooses the speed the keys turn on, 2 to 8, and 3 without it. Guest
+ * time is continuous where it starts and stops, whatever the speed; an Authentic run and the
+ * deterministic and turbo clocks have none; automatic loading speed keeps its own.
+ * MUTANT: use SCHED_FAST_FORWARD_SPEED in vblank_pace -- every speed but 3 fails.
+ * MUTANT: do not clamp -- 1, 9 and -4 run at those speeds. */
+static void test_fast_forward_speed_is_a_setting(void) {
+    static const struct { const char *text; int number; uint32_t speed; } cells[] = {
+        {NULL, 1, 3u}, {"", 1, 3u}, {"2", 1, 2u}, {"5", 1, 5u}, {"8", 1, 8u}, {"1", 1, 2u},
+        {"0", 1, 2u}, {"-4", 1, 2u}, {"9", 1, 8u}, {"99999999999999999999", 1, 8u},
+        {"fast", 0, 3u}, {"4x", 0, 3u},
+    };
+    const int ace_was = g_ace_on;
+    for (size_t i = 0; i < sizeof cells / sizeof cells[0]; i++) {
+        uint32_t speed = 0u;
+        expect(sched_ff_speed_parse(cells[i].text, &speed) == cells[i].number &&
+                   speed == cells[i].speed,
+               "fast-forward speed: a number goes to the nearest of 2 to 8, anything else to 3");
+        pause_test_set_env("SR_FAST_FORWARD_SPEED", cells[i].text);
+        sched_ff_setup();
+        pause_test_set_env("SR_FAST_FORWARD_SPEED", NULL);
+        expect(s_ff_setting == cells[i].speed, "fast-forward speed: read from the environment");
+
+        reset_sched();
+        ff_reset();
+        begin_clock_fixture(1, 0u);
+        disable_vblank_sources();
+        s_det_clock = 0;
+        g_ace_on = 1;
+        set_host_us(1000u);
+        ace_ff_hold(1);
+        const uint64_t before = pace_ns();
+        s_vbl_next_ns = 0u;                 /* overdue: no wait at the switch */
+        vblank_pace();
+        expect(sched_fast_forward_speed() == speed && pace_ns() == before,
+               "fast-forward speed: guest time is continuous where it starts");
+        g_test_host_ns += 7000000u;
+        expect(pace_ns() == before + 7000000ull * speed,
+               "fast-forward speed: guest time runs that many times the host clock");
+        const uint64_t at_stop = pace_ns();
+        ace_ff_hold(0);
+        s_vbl_next_ns = 0u;
+        vblank_pace();
+        expect(sched_fast_forward_speed() == 1u && pace_ns() == at_stop,
+               "fast-forward speed: guest time is continuous where it stops");
+    }
+
+    s_ff_setting = 5u;
+    for (int i = 0; i < 3; i++) {           /* Authentic, the deterministic clock, the turbo clock */
+        reset_sched();
+        ff_reset();
+        begin_clock_fixture(i != 2, 0u);
+        disable_vblank_sources();
+        g_ace_on = i != 0;
+        s_det_clock = i == 1;
+        ace_ff_hold(1);
+        vblank_pace();
+        expect(sched_fast_forward_speed() == 1u,
+               "fast-forward speed: none in Authentic or on the deterministic or turbo clock");
+        s_det_clock = 0;
+    }
+    ff_reset();
+    s_ff_setting = SCHED_FAST_FORWARD_SPEED;
+    s_host_ns_fn = NULL;
+    g_ace_on = ace_was;
+}
+
 /* S19 (#4657): the away hold of #4515 with fast forward on. Both lifecycle edges come in one poll
  * while guest time runs SCHED_FAST_FORWARD_SPEED times the host clock. The guest clock stands where
  * the game left it, not the time away times the speed on: the read before the boundary leaves the
@@ -9963,11 +10361,15 @@ int main(int argc, char **argv) {
     test_stop_raised_in_a_pause_resumes_no_thread();
     test_module_start_thread_uses_declared_parameters();
     test_a_run_nothing_can_wake_names_how_it_ends();
+    test_a_vblank_handler_may_still_wake_a_waiting_thread();
+    test_a_suspended_thread_nothing_resumes_is_a_deadlock();
+    test_a_handler_may_resume_a_suspended_thread();
     test_deadlock_records_the_boot_event();
     test_module_start_thread_create_failure_stops_by_name();
     test_module_start_thread_is_deleted_on_return();
     test_paced_vtime_is_host_anchored();
     test_fast_forward_paces_the_guest_clock();
+    test_fast_forward_speed_is_a_setting();
     test_pause_s19_away_hold_at_fast_forward_speed();
     test_auto_load_clock_gates_and_stops();
     test_preempt_timer_deadline_is_a_host_time_after_fast_forward();
@@ -10033,6 +10435,7 @@ int main(int argc, char **argv) {
     test_ge_timing_completion_is_an_idle_wake_source();
     test_alarm_table_capacity_and_reset();
     test_turbo_jump_services_a_vtimer_deadline();
+    test_time_jump_to_a_tick_that_wakes_nobody_goes_on();
     test_turbo_yield_jump_stops_at_a_ge_completion();
 
     /* Player pause: each case maps to the mutation in the reviewed contract. */
@@ -10076,7 +10479,8 @@ int main(int argc, char **argv) {
     test_pause_away_reads_only_the_reported_periods();
     test_loadexec_retires_scheduler_world();
     test_long_sleep_needs_the_granted_priority();
-    test_paced_host_threads_ask_for_high_priority();   /* last: leaves a parked timer thread */
+    test_paced_host_threads_ask_for_high_priority();   /* near the end: leaves a parked timer thread */
+    test_taking_turns_does_not_wake_the_timer_thread();   /* uses that thread, and parks it again */
 
     fprintf(stderr, "sched_selftest: title config \"%s\" (valid=0x%x)\n",
             sr_title_config()->source_id, sr_title_config()->valid);

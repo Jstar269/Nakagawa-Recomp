@@ -105,6 +105,10 @@ In short: 8 GB of RAM is the minimum and 16 GB is recommended. The details below
   and Ace without an Ace package for the game. Rebuild older game packages to enable Automatic. They keep
   their other enhancements when launched. Sound, player input or a pause returns the game to normal speed.
   **Off** is the default. **Short waits (Ace)** uses the loading waits declared by a game's Ace package.
+- **Fast forward speed.** Under **Settings > Enhanced > Advanced**, choose how fast a game runs while you hold `Tab` or
+  turn fast forward on with `F9`: 2x, 3x (the default), 4x, 5x, 6x or 8x, for the library or for one game. Fast forward
+  works in Enhanced and Ace. A PC that cannot keep up runs as fast as it can. Game packages built before this setting stay at
+  3x until you rebuild them. A directly started runtime reads `SR_FAST_FORWARD_SPEED`.
 - **Texture scaling and the Smart 2D filter.** Two parts of Enhanced and Ace, off by default and in no graphics
   preset: Settings > Enhanced offers **Texture scaling** (2x to 6x, or Off) and **Smart 2D filter** (On or Off), for
   the library or for one game. Texture scaling draws each texture from a larger copy made with xBRZ. The Smart 2D
@@ -2758,7 +2762,9 @@ credentials in free text, and game-derived details can remain. Keep the ZIP and 
 relevant lines after reviewing them and removing private details.
 
 In the launcher, **Settings > Problem report** previews the entries and their sizes, with a count for entries
-that do not fit on the card. **Create the report** writes the ZIP; **Open folder** opens its containing folder. The launcher runs the command above with the
+that do not fit on the card. The page names the game the report is about. Opened for another game while a report
+runs, it lets that one finish: a file list then gives way to the new game's, and a written ZIP stays on the page with
+**Start next report** beside it. **Create the report** writes the ZIP; **Open folder** opens its containing folder. The launcher runs the command above with the
 Python of its build tools: the release ZIP's own, or the one the player downloaded. A copy from the release ZIP uses no
 other Python, even one on `PATH`; a player built from source also tries `PYTHON` and `PATH`. With none it shows the
 command to run yourself instead of failing quietly. Creating

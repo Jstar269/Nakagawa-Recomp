@@ -104,6 +104,12 @@ static uint32_t h_ExitThread(CpuState *s) {
      * exit is part of normal boot teardown, not a libc failure. The exemption is a ROLE
      * test, not a UID-number test: a build with no launcher binding exempts nothing, so
      * an ordinary thread cannot inherit the exemption by its allocated number. */
+    /* A GE signal handler runs in interrupt context (hle_route.c): there is no thread to end. */
+    if (ge_signal_handler_running()) {
+        const char *name = s_exit_delete_request ? "sceKernelExitDeleteThread" : "sceKernelExitThread";
+        s_exit_delete_request = 0;
+        return hle_unmodelled_stop(name, "called while a GE signal handler runs has no measured result");
+    }
     int death_wish = sr_libc_death_wish;
     uint32_t uid = sched_current_uid();
     if (sched_uid_is_root(uid) || sched_uid_is_launcher(uid)) {
@@ -166,7 +172,8 @@ static uint32_t delay_thread_for_usec(uint64_t usec) {
  * without yielding to an equal-priority ready thread and without dispatching
  * pending callbacks. Context check (CAN_NOT_WAIT) still precedes. (L2/L3) */
 static uint32_t h_DelayThread(CpuState *s) {
-    if (!sched_wait_permitted()) return SCE_KERNEL_ERROR_CAN_NOT_WAIT;
+    const uint32_t refused = hle_wait_refused();
+    if (refused) return refused;
     if (A0 == 0) return 0;
     return delay_thread_for_usec(A0);
 }
@@ -175,7 +182,8 @@ static uint32_t h_DelayThread(CpuState *s) {
  * without yielding to an equal-priority ready thread, and dispatches pending
  * callbacks (exactly once). Context check (CAN_NOT_WAIT) still precedes. (L6/L7) */
 static uint32_t h_DelayThreadCBForUsec(uint64_t usec) {
-    if (!sched_wait_permitted()) return SCE_KERNEL_ERROR_CAN_NOT_WAIT;  /* L6/L7 */
+    const uint32_t refused = hle_wait_refused();   /* L6/L7, L318 */
+    if (refused) return refused;
     uint32_t thread_uid = sched_current_uid();
     if (usec == 0) {
         /* Zero delay stays non-blocking: visit each callback slot present at entry at most
@@ -224,7 +232,8 @@ static uint32_t h_ReadSysClockDelay(uint32_t addr, uint64_t *usec_out) {
  * microseconds, so $a1 is not an argument of either call. */
 static uint32_t h_DelaySysClockThread(CpuState *s) {
     (void)s;
-    if (!sched_wait_permitted()) return SCE_KERNEL_ERROR_CAN_NOT_WAIT;
+    const uint32_t refused = hle_wait_refused();
+    if (refused) return refused;
     uint64_t usec;
     uint32_t result = h_ReadSysClockDelay(A0, &usec);
     if (result != 0u) return result;
@@ -233,7 +242,8 @@ static uint32_t h_DelaySysClockThread(CpuState *s) {
 
 static uint32_t h_DelaySysClockThreadCB(CpuState *s) {
     (void)s;
-    if (!sched_wait_permitted()) return SCE_KERNEL_ERROR_CAN_NOT_WAIT;
+    const uint32_t refused = hle_wait_refused();
+    if (refused) return refused;
     uint64_t usec;
     uint32_t result = h_ReadSysClockDelay(A0, &usec);
     if (result != 0u) return result;
@@ -421,8 +431,10 @@ static uint32_t h_SleepThread(CpuState *s) {
         static int n=0;
         if (n++<8) fprintf(stderr, "SLEEP uid=0x%x\n", uid);
     }
-    if (!sched_current_has_pending_wakeup() && !sched_wait_permitted())
-        return SCE_KERNEL_ERROR_CAN_NOT_WAIT;
+    if (!sched_current_has_pending_wakeup()) {
+        const uint32_t refused = hle_wait_refused();
+        if (refused) return refused;
+    }
     return sched_thread_sleep();   /* 0, or WAIT_RELEASE from ReleaseWaitThread */
 }
 static uint32_t h_SleepThreadCB(CpuState *s) {
@@ -432,8 +444,10 @@ static uint32_t h_SleepThreadCB(CpuState *s) {
         static int n=0;
         if (n++<8) fprintf(stderr, "SLEEP_CB uid=0x%x\n", uid);
     }
-    if (!sched_current_has_pending_wakeup() && !sched_wait_permitted())
-        return SCE_KERNEL_ERROR_CAN_NOT_WAIT;
+    if (!sched_current_has_pending_wakeup()) {
+        const uint32_t refused = hle_wait_refused();
+        if (refused) return refused;
+    }
     return sched_thread_sleep_cb();   /* 0, or WAIT_RELEASE from ReleaseWaitThread */
 }
 static uint32_t h_WakeupThread(CpuState *s) {
@@ -602,10 +616,9 @@ static uint32_t h_ResumeDispatchThread(CpuState *s) {
 size_t s_callbacks_cap;
 
 /* Drop the deleted (unused) slots from the table, keeping the live callbacks in creation order.
- * Only between dispatch passes: a pass in progress holds slot indices (the once-pass visits the
- * slots below the length it captured), so no index may shift under it. */
+ * It may run while a callback is on the stack, and a thread may end inside a callback, so no
+ * dispatch pass holds a slot index across one (#5797). */
 static void sr_callback_table_compact(void) {
-    if (s_callback_dispatch_depth != 0) return;
     size_t kept = 0;
     for (size_t i = 0; i < s_callbacks_len; i++) {
         if (!s_callbacks[i].used) continue;
@@ -668,23 +681,26 @@ static int sr_thread_dispatch_callbacks_once(uint32_t thread_uid) {
     CpuState *cpu = sr_cpu_for_callbacks();
     if (!cpu) return 0;
 
-    /* This non-blocking caller gets one slot-order pass over the table length captured before
-     * guest code runs. Re-read each slot after the preceding callback because dispatch may
-     * realloc the table. Re-notifications of visited slots and newly appended slots wait for
-     * the next pump. */
-    const size_t slot_limit = s_callbacks_len;
+    /* This non-blocking caller gets one pass, in creation order, over the callbacks that exist
+     * before guest code runs. A body may create and delete callbacks, which moves the table and
+     * its slots, so the pass keeps its place by UID: UIDs rise with creation. Re-notifications
+     * of visited callbacks and new callbacks wait for the next pump. */
+    uint32_t last_uid = 0u;
+    for (size_t i = 0; i < s_callbacks_len; i++)
+        if (s_callbacks[i].used) last_uid = s_callbacks[i].uid;
     int total_dispatched = 0;
-    s_callback_dispatch_depth++;   /* the pass holds slot indices: no compaction until it ends */
-    for (size_t i = 0; i < slot_limit; i++) {
+    for (uint32_t visited_uid = 0u;;) {
         uint32_t selected_uid = 0u;
-        if (i < s_callbacks_len && s_callbacks[i].used &&
-            s_callbacks[i].owner_thread_uid == thread_uid && s_callbacks[i].pending) {
-            selected_uid = s_callbacks[i].uid;
+        for (size_t i = 0; i < s_callbacks_len && selected_uid == 0u; i++) {
+            const CallbackEntry *cb = &s_callbacks[i];
+            if (cb->used && cb->owner_thread_uid == thread_uid && cb->pending &&
+                cb->uid > visited_uid && cb->uid <= last_uid)
+                selected_uid = cb->uid;
         }
-        if (selected_uid != 0u)
-            total_dispatched += sr_thread_dispatch_callback_uid(thread_uid, cpu, selected_uid);
+        if (selected_uid == 0u) break;
+        visited_uid = selected_uid;
+        total_dispatched += sr_thread_dispatch_callback_uid(thread_uid, cpu, selected_uid);
     }
-    if (s_callback_dispatch_depth > 0) s_callback_dispatch_depth--;   /* a reset may have run */
     return total_dispatched;
 }
 /* h_NotifyCallback: 0xc11ba8c4 — synchronously dispatch a registered callback entry from

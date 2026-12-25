@@ -27,10 +27,6 @@ the runtime HLE sources, `tools/hle_sources.py`). Regenerate with `python tools/
 - implemented: **72**
 - controlled-unsupported: **0**
 
-Open-owner counts:
-
-- #341: 12
-
 ## Census
 
 | API | disposition | owner | classification | status | handler | nid |
@@ -57,7 +53,7 @@ Open-owner counts:
 | `sceIoWaitAsyncCB` | implemented | - | dedicated | partial | `h_IoWaitAsyncCB` | `0x35dbd746` |
 | `sceIoWrite` | implemented | - | dedicated | partial | `h_IoWrite` | `0x42ec03ac` |
 | `sceKernelAllocateFpl` | implemented | - | dedicated | partial | `h_AllocateFpl` | `0xd979e9bf` |
-| `sceKernelAllocateFplCB` | implemented | #341 | dedicated | unreviewed | `h_AllocateFplCB` | `0xe7282cb6` |
+| `sceKernelAllocateFplCB` | implemented | - | dedicated | partial | `h_AllocateFplCB` | `0xe7282cb6` |
 | `sceKernelAllocateVpl` | implemented | - | dedicated | partial | `h_AllocateVpl` | `0xbed27435` |
 | `sceKernelAllocateVplCB` | implemented | - | dedicated | partial | `h_AllocateVplCB` | `0xec0a693f` |
 | `sceKernelCancelReceiveMbx` | implemented | - | dedicated | partial | `h_CancelReceiveMbx` | `0x87d4dd36` |
@@ -65,8 +61,8 @@ Open-owner counts:
 | `sceKernelCpuSuspendIntr` | implemented | - | dedicated | partial | `h_CpuSuspendIntr` | `0x092968f4` |
 | `sceKernelCreateMbx` | implemented | - | dedicated | partial | `h_CreateMbx` | `0x8125221d` |
 | `sceKernelCreateTlspl` | implemented | - | dedicated | partial | `h_CreateTlspl` | `0x8daff657` |
-| `sceKernelDelaySysClockThread` | implemented | #341 | dedicated | unreviewed | `h_DelaySysClockThread` | `0xbd123d9e` |
-| `sceKernelDelaySysClockThreadCB` | implemented | #341 | dedicated | unreviewed | `h_DelaySysClockThreadCB` | `0x1181e963` |
+| `sceKernelDelaySysClockThread` | implemented | - | dedicated | partial | `h_DelaySysClockThread` | `0xbd123d9e` |
+| `sceKernelDelaySysClockThreadCB` | implemented | - | dedicated | partial | `h_DelaySysClockThreadCB` | `0x1181e963` |
 | `sceKernelDelayThread` | implemented | - | dedicated | partial | `h_DelayThread` | `0xceadeb47` |
 | `sceKernelDelayThreadCB` | implemented | - | dedicated | partial | `h_DelayThreadCB` | `0x68da9e36` |
 | `sceKernelDeleteMbx` | implemented | - | dedicated | partial | `h_DeleteMbx` | `0x86255ada` |
@@ -75,35 +71,35 @@ Open-owner counts:
 | `sceKernelFreeTlspl` | implemented | - | dedicated | partial | `h_FreeTlspl` | `0x4a719fb2` |
 | `sceKernelGetTlsAddr` | implemented | - | dedicated | partial | `h_GetTlsAddr` | `0xfa835cde` |
 | `sceKernelLockLwMutex` | implemented | - | dedicated | partial | `h_LockLwMutex` | `0xbea46419` |
-| `sceKernelLockLwMutexCB` | implemented | #341 | dedicated | unreviewed | `h_LockLwMutexCB` | `0x1fc64e09` |
+| `sceKernelLockLwMutexCB` | implemented | - | dedicated | partial | `h_LockLwMutexCB` | `0x1fc64e09` |
 | `sceKernelLockMutex` | implemented | - | dedicated | partial | `h_LockMutex` | `0xb011b11f` |
 | `sceKernelLockMutexCB` | implemented | - | dedicated | partial | `h_LockMutexCB` | `0x5bf4dd27` |
 | `sceKernelPollMbx` | implemented | - | dedicated | partial | `h_PollMbx` | `0x0d81716a` |
 | `sceKernelReceiveMbx` | implemented | - | dedicated | partial | `h_ReceiveMbx` | `0x18260574` |
 | `sceKernelReceiveMbxCB` | implemented | - | dedicated | partial | `h_ReceiveMbxCB` | `0xf3986382` |
 | `sceKernelReceiveMsgPipe` | implemented | - | dedicated | partial | `h_ReceiveMsgPipe` | `0x74829b76` |
-| `sceKernelReceiveMsgPipeCB` | implemented | #341 | dedicated | unreviewed | `h_ReceiveMsgPipeCB` | `0xfbfa697d` |
+| `sceKernelReceiveMsgPipeCB` | implemented | - | dedicated | partial | `h_ReceiveMsgPipeCB` | `0xfbfa697d` |
 | `sceKernelReferMbxStatus` | implemented | - | dedicated | partial | `h_ReferMbxStatus` | `0xa8e8c846` |
 | `sceKernelReferTlsplStatus` | implemented | - | dedicated | partial | `h_ReferTlsplStatus` | `0x721067f3` |
 | `sceKernelRegisterSubIntrHandler` | implemented | - | dedicated | partial | `h_RegisterSubIntr` | `0xca04a2b9` |
 | `sceKernelResumeDispatchThread` | implemented | - | dedicated | partial | `h_ResumeDispatchThread` | `0x27e22ec2` |
 | `sceKernelSendMbx` | implemented | - | dedicated | partial | `h_SendMbx` | `0xe9b3061e` |
 | `sceKernelSendMsgPipe` | implemented | - | dedicated | partial | `h_SendMsgPipe` | `0x876dbfad` |
-| `sceKernelSendMsgPipeCB` | implemented | #341 | dedicated | unreviewed | `h_SendMsgPipeCB` | `0x7c41f2c2` |
+| `sceKernelSendMsgPipeCB` | implemented | - | dedicated | partial | `h_SendMsgPipeCB` | `0x7c41f2c2` |
 | `sceKernelSleepThread` | implemented | - | dedicated | partial | `h_SleepThread` | `0x9ace131e` |
-| `sceKernelSleepThreadCB` | implemented | #341 | dedicated | unreviewed | `h_SleepThreadCB` | `0x82826f70` |
-| `sceKernelStartModule` | implemented | #341 | dedicated | unreviewed | `h_StartModule` | `0x50f0c1ec` |
-| `sceKernelStopModule` | implemented | #341 | dedicated | unreviewed | `h_StopModule_Trace` | `0xd1ff982a` |
+| `sceKernelSleepThreadCB` | implemented | - | dedicated | partial | `h_SleepThreadCB` | `0x82826f70` |
+| `sceKernelStartModule` | implemented | - | dedicated | partial | `h_StartModule` | `0x50f0c1ec` |
+| `sceKernelStopModule` | implemented | - | dedicated | partial | `h_StopModule_Trace` | `0xd1ff982a` |
 | `sceKernelSuspendDispatchThread` | implemented | - | dedicated | partial | `h_SuspendDispatchThread` | `0x3ad58b8c` |
 | `sceKernelTerminateThread` | implemented | - | dedicated | partial | `h_TerminateThread` | `0x616403ba` |
 | `sceKernelTryAllocateFpl` | implemented | - | dedicated | partial | `h_TryAllocateFpl` | `0x623ae665` |
 | `sceKernelVolatileMemLock` | implemented | - | dedicated | partial | `h_VolatileMemLock` | `0x3e0271d3` |
 | `sceKernelWaitEventFlag` | implemented | - | dedicated | partial | `h_WaitEventFlag` | `0x402fcf22` |
-| `sceKernelWaitEventFlagCB` | implemented | #341 | dedicated | unreviewed | `h_WaitEventFlagCB` | `0x328c546a` |
+| `sceKernelWaitEventFlagCB` | implemented | - | dedicated | partial | `h_WaitEventFlagCB` | `0x328c546a` |
 | `sceKernelWaitSema` | implemented | - | dedicated | partial | `h_WaitSema` | `0x4e3a1105` |
-| `sceKernelWaitSemaCB` | implemented | #341 | dedicated | unreviewed | `h_WaitSemaCB` | `0x6d212bac` |
+| `sceKernelWaitSemaCB` | implemented | - | dedicated | partial | `h_WaitSemaCB` | `0x6d212bac` |
 | `sceKernelWaitThreadEnd` | implemented | - | dedicated | partial | `h_WaitThreadEnd` | `0x278c0df5` |
-| `sceKernelWaitThreadEndCB` | implemented | #341 | dedicated | unreviewed | `h_WaitThreadEndCB` | `0x840e8133` |
+| `sceKernelWaitThreadEndCB` | implemented | - | dedicated | partial | `h_WaitThreadEndCB` | `0x840e8133` |
 | `sceUmdWaitDriveStat` | implemented | - | dedicated | partial | `h_UmdWaitDriveStat` | `0x8ef08fce` |
 | `sceUmdWaitDriveStatCB` | implemented | - | dedicated | partial | `h_UmdWaitDriveStatCB` | `0x4a9e5e29` |
 | `sceUmdWaitDriveStatWithTimer` | implemented | - | dedicated | partial | `h_UmdWaitDriveStatWithTimer` | `0x56202973` |

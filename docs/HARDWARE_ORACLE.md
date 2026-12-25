@@ -2418,6 +2418,38 @@ One console is one data point; see §11. Nothing here closes issue #70
   - In all four the other 12 words of M200 kept the sentinel and C000 was unchanged: at `.t` and `.q` both forms
     read two source lanes and write four, as at `.p`.
 
+- **PSP-3000 run of a module-result test program (2026-12-25)**: PSP-3000 on custom firmware 6.61, operator-declared
+  model, XMB context, one run, no hang. The program is not one of this harness's cases: it loads a helper module whose
+  `module_start` and `module_stop` return the value it asks for, and keeps a weak import (attribute `0x0009`) of an
+  export of that helper. Neither the program nor its raw output is in this repository.
+
+  | Evidence id | Covers | Not covered | Outcome (2026-12-25) |
+  | --- | --- | --- | --- |
+  | `PSP-HLE-MODULE-RESULT-001` | results 1, 2, `0xffffffff` and `0x80001234` of `module_start` and of `module_stop`; a call into the module after its start failed; a second load of the same file | starting the second copy while the first one runs; the game context; an import that is not weak; another console | MEASURED (one run) |
+
+  | `module_start` returned | `sceKernelStartModule` | status word |
+  | --- | --- | --- |
+  | 1 | 0 | 1 |
+  | 2 | 2 | 2 |
+  | `0xffffffff`, `0x80001234` | `0x800200d2` | `0x800200d2` |
+
+  The module is gone each time, and a later stop or unload of its UID answers `0x8002012e`. The import stub is back in
+  its unlinked form (`0x0000054c`, `0x00000000`), as it was before the first load. A call through it answers
+  `0x8002013a`, and the program goes on.
+
+  | `module_stop` returned | `sceKernelStopModule` | status word |
+  | --- | --- | --- |
+  | 1 | `0x80020136` | 1 |
+  | 2 | 2 | 2 |
+  | `0xffffffff`, `0x80001234` | `0x800200d2` | `0x800200d2` |
+
+  The module stays and can be called, and `sceKernelUnloadModule` answers `0x80020138`. The same file can be loaded a
+  second time and gets a UID of its own. Once `module_stop` returns 0, the stop and the unload work.
+
+  The runtime gives the same answers. It links an import by its NID and does not write the stub's words, so only the
+  call shows the unlinked state. A second load of the same file is still refused with `0x80020002`; that is the
+  runtime's own limit ([#704](https://github.com/Jstar269/nakagawa-recomp/issues/704)), not a PSP answer.
+
 - **PSP-3000 single-case run of `hle-module-nostart` (2026-12-08)**: PSP-3000 6.61 measurement. Firmware 6.61
   (`pspver` reports 6.6.0 in the XMB context), PSPLink v3.2.1, operator-declared model PSP-3000, XMB context, one
   launch on its own boot (boot 302) at `ef9efd3df`, 18 records and the done record, all PASS, teardown PASS, no

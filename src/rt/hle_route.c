@@ -2705,8 +2705,15 @@ static void ge_finish_callback_now(CpuState *s, uint32_t cbid, uint32_t finish_i
  *     record holds the list base). Under a version set to 0x02000010 or lower, 0: uofw f7b06231
  *     src/kd/ge/ge.c _sceGeListInterrupt (MIT, reference only), UNMEASURED; the caller chooses
  *     (hle_ge.c ge_list_run).
- * The PSP runs the handler in the GE interrupt; here it runs on the thread that ran the list, as
- * the finish callback does. So this runtime takes one only where an interrupt could be taken and
+ * The PSP runs the handler in the GE interrupt, and a thread it readies runs only after the
+ * interrupt: uofw f7b06231 (MIT, reference only, UNMEASURED) calls the signal function from the GE
+ * interrupt (src/kd/ge/ge.c _sceGeListInterrupt, sceKernelCallSubIntrHandler), and its interrupt
+ * manager asks for another thread's context only where the outermost interrupt returns
+ * (src/kd/interruptman/start.S, the hook at mod_0400). The finish callback of the same interrupt
+ * gets the interrupt-context code from a GE wait on a PSP (pspautotests tests/gpu/ge/intrsuspend).
+ * Here it runs on the host stack of the thread that ran the list, but as an interrupt episode
+ * (sched_interrupt_handler_enter): no thread switch and no other interrupt before it returns, and a
+ * call that would wait is refused as in any interrupt handler (hle.c hle_wait_refused). This runtime takes one only where an interrupt could be taken and
  * no GE interrupt handler is running: with the CPU's interrupts enabled, outside an interrupt
  * handler, outside a finish callback and its waiting completions, and outside another signal
  * handler (one at a time, so a handler is never entered from inside one and the host never
@@ -2755,7 +2762,9 @@ int ge_signal_callback_run(CpuState *s, uint32_t cbid, uint32_t behaviour, uint3
                 cbid, behaviour, id, fn, arg, a2);
     s_ge_signal_depth = 1;
     s_ge_signal_owner = owner;
+    const SrSchedHandlerFrame frame = sched_interrupt_handler_enter();
     ge_call_guest(s, fn, id, arg, a2);
+    sched_interrupt_handler_leave(frame);
     s_ge_signal_depth = 0;
     return s->flow_kind != SR_FLOW_FATAL;
 }

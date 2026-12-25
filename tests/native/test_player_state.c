@@ -3174,6 +3174,38 @@ static void test_report_this_game(void) {
         assert(strstr(url, "player_state_report_link") == NULL);
         assert(player_app_report_url(app, 0, &app->last_error, "v0.0.2-dev", url, sizeof(url)));
         assert(strstr(url, "player_state_report_link") == NULL && strstr(url, "%5C") == NULL);
+        /* #5913: the reason reaches the link however the runtime spells it. */
+        const ErrorState card = app->last_error;
+        static const char *const codes[] = {
+            "PGD_SETUP_UNAVAILABLE", "VRAM_DEPTH_BIT6_UNRESOLVED", "aot-return-target-mismatch"
+        };
+        for (size_t c = 0; c < sizeof(codes) / sizeof(codes[0]); ++c) {
+            char stopped[128];
+            snprintf(stopped, sizeof(stopped), "stopped at %s", codes[c]);
+            player_app_set_game_stop_error(app, "RUNTIME_SEMANTIC_BOUNDARY", codes[c], 0u, 9,
+                                           9000u, "TEST00042", run_log);
+            assert(player_app_report_url(app, 0, &app->last_error, "v0.0.2-dev", url, sizeof(url)));
+            assert(report_query_value(url, "title", value, sizeof(value)));
+            assert(strstr(value, stopped) != NULL);
+        }
+        /* A path, a name, an address or a text without an end is no code: none of it is taken. */
+        char endless[200];
+        memset(endless, 'A', sizeof(endless) - 1u);
+        endless[sizeof(endless) - 1u] = '\0';
+        const char *const refused[] = {
+            RP_HOME RP_SEP "PGD_SETUP", "PGD_SETUP_UNAVAILABLE at " RP_HOME, "PGD_SETUP/x",
+            "C:", "Synthetic Example", "someone@example.invalid", "192.0.2.7", "0x08801234",
+            "08801234", "_PGD", "PGD_SETUP\n", "PGD\xC3\x89", "", endless
+        };
+        for (size_t c = 0; c < sizeof(refused) / sizeof(refused[0]); ++c) {
+            player_app_set_game_stop_error(app, "RUNTIME_SEMANTIC_BOUNDARY", refused[c], 0u, 9,
+                                           9000u, "TEST00042", run_log);
+            assert(app->last_error.stop_boundary[0] == '\0');
+            assert(player_app_report_url(app, 0, &app->last_error, "v0.0.2-dev", url, sizeof(url)));
+            assert(report_query_value(url, "title", value, sizeof(value)));
+            assert(strcmp(value, "Report Fixture (TEST00042): RUNTIME_SEMANTIC_BOUNDARY") == 0);
+        }
+        app->last_error = card;
         /* A user name that is also part of the game's own title is still redacted. */
         PlayerReportFacts named = from_card;
         named.title_name = "Synthetic Example Tennis";
@@ -23294,7 +23326,7 @@ static void test_play_mode_settings(void) {
                                       "\"smooth\": \"off\", \"sas\": \"off\", "
                                       "\"tess\": \"off\", \"cull\": \"off\", \"upscale\": \"off\", "
                                       "\"stick\": \"off\", \"load\": \"off\", \"twin\": \"off\", \"ssaa\": \"off\", "
-                                      "\"mips\": \"off\", \"texpack\": \"off\", \"pad\": \"off\", \"shadow\": \"off\", \"peak\": \"off\", \"texscale\": \"off\", \"smart2d\": \"off\", \"depth\": \"off\", \"wideshape\": \"adaptive\"},") != NULL);
+                                      "\"mips\": \"off\", \"texpack\": \"off\", \"pad\": \"off\", \"shadow\": \"off\", \"peak\": \"off\", \"texscale\": \"off\", \"smart2d\": \"off\", \"depth\": \"off\", \"wideshape\": \"adaptive\", \"ffspeed\": \"3\"},") != NULL);
         assert(strstr(saved, "\"TEST90001\": {\"mode\": \"library\", \"af\": \"8\", "
                              "\"notice\": \"off\"}") != NULL);
         assert(strstr(saved, "\"TEST90002\": {\"mode\": \"library\", \"logic_60\": \"off\"}")
@@ -23659,7 +23691,7 @@ static void test_play_mode_sas_settings(void) {
         assert(saved && strstr(saved, "\"smooth\": \"off\", \"sas\": \"sinc\", "
                                       "\"tess\": \"off\", \"cull\": \"off\", \"upscale\": \"off\", "
                                       "\"stick\": \"off\", \"load\": \"off\", \"twin\": \"off\", \"ssaa\": \"off\", "
-                                      "\"mips\": \"off\", \"texpack\": \"off\", \"pad\": \"off\", \"shadow\": \"off\", \"peak\": \"off\", \"texscale\": \"off\", \"smart2d\": \"off\", \"depth\": \"off\", \"wideshape\": \"adaptive\"}") != NULL);
+                                      "\"mips\": \"off\", \"texpack\": \"off\", \"pad\": \"off\", \"shadow\": \"off\", \"peak\": \"off\", \"texscale\": \"off\", \"smart2d\": \"off\", \"depth\": \"off\", \"wideshape\": \"adaptive\", \"ffspeed\": \"3\"}") != NULL);
         assert(strstr(saved, "\"TEST92001\": {\"mode\": \"library\", \"sas\": \"off\"}") != NULL);
         free(saved);
     }
@@ -23687,7 +23719,7 @@ static void test_play_mode_sas_settings(void) {
         assert(saved && strstr(saved, "\"smooth\": \"off\", \"sas\": \"off\", "
                                       "\"tess\": \"off\", \"cull\": \"off\", \"upscale\": \"off\", "
                                       "\"stick\": \"off\", \"load\": \"off\", \"twin\": \"off\", \"ssaa\": \"off\", "
-                                      "\"mips\": \"off\", \"texpack\": \"off\", \"pad\": \"off\", \"shadow\": \"off\", \"peak\": \"off\", \"texscale\": \"off\", \"smart2d\": \"off\", \"depth\": \"off\", \"wideshape\": \"adaptive\"}") != NULL);
+                                      "\"mips\": \"off\", \"texpack\": \"off\", \"pad\": \"off\", \"shadow\": \"off\", \"peak\": \"off\", \"texscale\": \"off\", \"smart2d\": \"off\", \"depth\": \"off\", \"wideshape\": \"adaptive\", \"ffspeed\": \"3\"}") != NULL);
         assert(strstr(saved, "\"TEST92001\": {\"mode\": \"library\", \"sas\": \"sinc\"}") != NULL);
         free(saved);
     }
@@ -23755,7 +23787,7 @@ static void test_play_mode_cull_settings(void) {
         char *saved = read_text_file(path);
         assert(saved && strstr(saved, "\"cull\": \"on\", \"upscale\": \"off\", "
                                       "\"stick\": \"off\", \"load\": \"off\", \"twin\": \"off\", \"ssaa\": \"off\", "
-                                      "\"mips\": \"off\", \"texpack\": \"off\", \"pad\": \"off\", \"shadow\": \"off\", \"peak\": \"off\", \"texscale\": \"off\", \"smart2d\": \"off\", \"depth\": \"off\", \"wideshape\": \"adaptive\"}") != NULL);
+                                      "\"mips\": \"off\", \"texpack\": \"off\", \"pad\": \"off\", \"shadow\": \"off\", \"peak\": \"off\", \"texscale\": \"off\", \"smart2d\": \"off\", \"depth\": \"off\", \"wideshape\": \"adaptive\", \"ffspeed\": \"3\"}") != NULL);
         free(saved);
     }
     memset(back, 0, sizeof(*back));
@@ -23843,7 +23875,7 @@ static void test_play_mode_shadow_settings(void) {
     assert(player_app_save_settings(app, path) == NK_OK);
     {
         char *saved = read_text_file(path);
-        assert(saved && strstr(saved, "\"texpack\": \"off\", \"pad\": \"off\", \"shadow\": \"soft\", \"peak\": \"off\", \"texscale\": \"off\", \"smart2d\": \"off\", \"depth\": \"off\", \"wideshape\": \"adaptive\"}") != NULL);
+        assert(saved && strstr(saved, "\"texpack\": \"off\", \"pad\": \"off\", \"shadow\": \"soft\", \"peak\": \"off\", \"texscale\": \"off\", \"smart2d\": \"off\", \"depth\": \"off\", \"wideshape\": \"adaptive\", \"ffspeed\": \"3\"}") != NULL);
         assert(strstr(saved, "\"TEST93001\": {\"mode\": \"ace\", \"shadow\": \"off\"}") != NULL);
         free(saved);
     }
@@ -23972,7 +24004,7 @@ static void test_play_mode_peak_settings(void) {
     assert(player_app_save_settings(app, path) == NK_OK);
     {
         char *saved = read_text_file(path);
-        assert(saved && strstr(saved, "\"pad\": \"off\", \"shadow\": \"off\", \"peak\": \"limit\", \"texscale\": \"off\", \"smart2d\": \"off\", \"depth\": \"off\", \"wideshape\": \"adaptive\"}") != NULL);
+        assert(saved && strstr(saved, "\"pad\": \"off\", \"shadow\": \"off\", \"peak\": \"limit\", \"texscale\": \"off\", \"smart2d\": \"off\", \"depth\": \"off\", \"wideshape\": \"adaptive\", \"ffspeed\": \"3\"}") != NULL);
         assert(strstr(saved, "\"TEST97001\": {\"mode\": \"library\", \"peak\": \"off\"}") != NULL);
         free(saved);
     }
@@ -24069,7 +24101,7 @@ static void test_play_mode_stick_settings(void) {
         char *saved = read_text_file(path);
         assert(saved && strstr(saved, "\"cull\": \"off\", \"upscale\": \"off\", \"stick\": \"on\", "
                                       "\"load\": \"off\", \"twin\": \"off\", \"ssaa\": \"off\", "
-                                      "\"mips\": \"off\", \"texpack\": \"off\", \"pad\": \"off\", \"shadow\": \"off\", \"peak\": \"off\", \"texscale\": \"off\", \"smart2d\": \"off\", \"depth\": \"off\", \"wideshape\": \"adaptive\"}") != NULL);
+                                      "\"mips\": \"off\", \"texpack\": \"off\", \"pad\": \"off\", \"shadow\": \"off\", \"peak\": \"off\", \"texscale\": \"off\", \"smart2d\": \"off\", \"depth\": \"off\", \"wideshape\": \"adaptive\", \"ffspeed\": \"3\"}") != NULL);
         free(saved);
     }
 
@@ -24233,7 +24265,7 @@ static void test_play_mode_load_settings(void) {
         char *saved = read_text_file(path);
         assert(saved && strstr(saved, "\"cull\": \"off\", \"upscale\": \"off\", \"stick\": \"off\", "
                                       "\"load\": \"fast\", \"twin\": \"off\", \"ssaa\": \"off\", "
-                                      "\"mips\": \"off\", \"texpack\": \"off\", \"pad\": \"off\", \"shadow\": \"off\", \"peak\": \"off\", \"texscale\": \"off\", \"smart2d\": \"off\", \"depth\": \"off\", \"wideshape\": \"adaptive\"}") != NULL);
+                                      "\"mips\": \"off\", \"texpack\": \"off\", \"pad\": \"off\", \"shadow\": \"off\", \"peak\": \"off\", \"texscale\": \"off\", \"smart2d\": \"off\", \"depth\": \"off\", \"wideshape\": \"adaptive\", \"ffspeed\": \"3\"}") != NULL);
         assert(strstr(saved, "\"TEST95001\": {\"mode\": \"ace\", \"load\": \"off\"}") != NULL);
         free(saved);
     }
@@ -24586,7 +24618,7 @@ static void test_play_mode_ssaa_settings(void) {
     assert(player_app_save_settings(app, path) == NK_OK);
     {
         char *saved = read_text_file(path);
-        assert(saved && strstr(saved, "\"load\": \"off\", \"twin\": \"off\", \"ssaa\": \"2\", \"mips\": \"off\", \"texpack\": \"off\", \"pad\": \"off\", \"shadow\": \"off\", \"peak\": \"off\", \"texscale\": \"off\", \"smart2d\": \"off\", \"depth\": \"off\", \"wideshape\": \"adaptive\"}") != NULL);
+        assert(saved && strstr(saved, "\"load\": \"off\", \"twin\": \"off\", \"ssaa\": \"2\", \"mips\": \"off\", \"texpack\": \"off\", \"pad\": \"off\", \"shadow\": \"off\", \"peak\": \"off\", \"texscale\": \"off\", \"smart2d\": \"off\", \"depth\": \"off\", \"wideshape\": \"adaptive\", \"ffspeed\": \"3\"}") != NULL);
         assert(strstr(saved, "\"ssaa\": \"4\"}") != NULL && strstr(saved, "\"ssaa\": \"off\"}") != NULL);
         free(saved);
     }
@@ -24810,7 +24842,7 @@ static void test_play_mode_mips_settings(void) {
         char *saved = read_text_file(path);
         assert(saved && strstr(saved, "\"cull\": \"off\", \"upscale\": \"off\", \"stick\": \"off\", "
                                       "\"load\": \"off\", \"twin\": \"off\", \"ssaa\": \"off\", \"mips\": \"on\", "
-                                      "\"texpack\": \"off\", \"pad\": \"off\", \"shadow\": \"off\", \"peak\": \"off\", \"texscale\": \"off\", \"smart2d\": \"off\", \"depth\": \"off\", \"wideshape\": \"adaptive\"}") != NULL);
+                                      "\"texpack\": \"off\", \"pad\": \"off\", \"shadow\": \"off\", \"peak\": \"off\", \"texscale\": \"off\", \"smart2d\": \"off\", \"depth\": \"off\", \"wideshape\": \"adaptive\", \"ffspeed\": \"3\"}") != NULL);
         assert(strstr(saved, "\"TEST95001\": {\"mode\": \"enhanced\", \"mips\": \"off\"}") != NULL);
         free(saved);
     }
@@ -24978,7 +25010,7 @@ static void test_play_mode_texscale_settings(void) {
     assert(player_app_save_settings(app, path) == NK_OK);
     {
         char *saved = read_text_file(path);
-        assert(saved && strstr(saved, "\"shadow\": \"off\", \"peak\": \"off\", \"texscale\": \"4\", \"smart2d\": \"on\", \"depth\": \"off\", \"wideshape\": \"adaptive\"}") != NULL);
+        assert(saved && strstr(saved, "\"shadow\": \"off\", \"peak\": \"off\", \"texscale\": \"4\", \"smart2d\": \"on\", \"depth\": \"off\", \"wideshape\": \"adaptive\", \"ffspeed\": \"3\"}") != NULL);
         assert(strstr(saved, "\"texscale\": \"6\", \"smart2d\": \"off\"}") != NULL &&
                strstr(saved, "\"texscale\": \"off\", \"smart2d\": \"off\"}") != NULL &&
                strstr(saved, "\"TEST97006\": {\"mode\": \"library\", \"texscale\": \"off\"}") != NULL);
@@ -25175,7 +25207,7 @@ static void test_play_mode_depth_settings(void) {
     assert(player_app_save_settings(app, path) == NK_OK);
     {
         char *saved = read_text_file(path);
-        assert(saved && strstr(saved, "\"texscale\": \"off\", \"smart2d\": \"off\", \"depth\": \"32\", \"wideshape\": \"adaptive\"}") != NULL);
+        assert(saved && strstr(saved, "\"texscale\": \"off\", \"smart2d\": \"off\", \"depth\": \"32\", \"wideshape\": \"adaptive\", \"ffspeed\": \"3\"}") != NULL);
         assert(strstr(saved, "\"TEST98001\": {\"mode\": \"library\", \"depth\": \"off\"}") != NULL);
         free(saved);
     }
@@ -25270,6 +25302,50 @@ static void test_play_mode_depth_settings(void) {
         assert(back->settings.enhanced.part[PLAYER_PART_WIDE_SHAPE] == ACE_WIDE_SHAPE_ADAPTIVE);
         player_play_resolve(&back->settings, "TEST99002", &r);
         assert(player_play_launch_line(&r, line, sizeof(line)) && strstr(line, "wideshape=") == NULL);
+    }
+
+    /* Fast forward speed (#2579): 3x in a fresh file, in one without the key and for a word this
+       build does not know; read and saved at both levels, the title's value wins; it reaches the
+       launch as its own setting, never on the line, and an Authentic run has the default. */
+    {
+        memset(app, 0, sizeof(*app));
+        player_app_settings_init_default(&app->settings);
+        assert(strcmp(player_enhanced_part_label(PLAYER_PART_FF_SPEED,
+                          app->settings.enhanced.part[PLAYER_PART_FF_SPEED]), "3x") == 0);
+        app->settings.enhanced.library = PLAYER_PLAY_ENHANCED;
+        player_app_enhanced_page_set_part(app, PLAYER_PART_FF_SPEED, 2);   /* 2x, 3x, 4x */
+        assert(app->settings.enhanced.part[PLAYER_PART_FF_SPEED] == 4);
+        app->game_count = 1;
+        snprintf(app->games[0].disc_id, sizeof(app->games[0].disc_id), "TEST99001");
+        for (int i = 0; i < 2; i++)   /* library -> 2x -> 3x */
+            player_app_cycle_title_part(app, 0, PLAYER_PART_FF_SPEED);
+        assert(player_app_title_part(app, 0, PLAYER_PART_FF_SPEED) == 0);
+        assert(player_app_save_settings(app, path) == NK_OK);
+        {
+            char *saved = read_text_file(path);
+            assert(saved && strstr(saved, "\"ffspeed\": \"4\"}") != NULL);
+            assert(strstr(saved, "\"TEST99001\": {\"mode\": \"library\", \"ffspeed\": \"3\"}") != NULL);
+            free(saved);
+        }
+        memset(back, 0, sizeof(*back));
+        assert(player_app_load_settings(back, path) == NK_OK);
+        player_play_config_session(&back->settings, "TEST99001", false, false, config, &r);
+        assert(r.on && config->fast_forward_speed == 3 && strstr(config->ace_spec, "ffspeed") == NULL);
+        player_play_config_session(&back->settings, "TEST99002", false, false, config, &r);
+        assert(r.on && config->fast_forward_speed == 4 && strstr(config->ace_spec, "ffspeed") == NULL);
+        player_play_config_session(&back->settings, "TEST99002", false, true, config, &r);
+        assert(!r.on && config->fast_forward_speed == 3);   /* the acceptance run is Authentic */
+        static const char *const older[] = {"", ", \"ffspeed\": \"7\"", ", \"ffspeed\": \"off\""};
+        for (size_t i = 0; i < sizeof(older) / sizeof(older[0]); i++) {
+            char text[160];
+            snprintf(text, sizeof(text), "{\"schema_version\": 2, \"enhanced\": {\"default\": "
+                                         "\"enhanced\"%s}}", older[i]);
+            write_text_file(path, text);
+            memset(back, 0, sizeof(*back));
+            assert(player_app_load_settings(back, path) == NK_OK);
+            player_play_config_session(&back->settings, "TEST99002", false, false, config, &r);
+            assert(r.on && config->fast_forward_speed == 3);
+        }
     }
     remove(path);
     (void)test_rmdir(root);
@@ -25456,7 +25532,7 @@ static void test_play_mode_pad_settings(void) {
     {
         char *saved = read_text_file(path);
         assert(saved && strstr(saved, "\"mips\": \"off\", \"texpack\": \"off\", \"pad\": \"late\", "
-                                      "\"shadow\": \"off\", \"peak\": \"off\", \"texscale\": \"off\", \"smart2d\": \"off\", \"depth\": \"off\", \"wideshape\": \"adaptive\"}") != NULL);
+                                      "\"shadow\": \"off\", \"peak\": \"off\", \"texscale\": \"off\", \"smart2d\": \"off\", \"depth\": \"off\", \"wideshape\": \"adaptive\", \"ffspeed\": \"3\"}") != NULL);
         assert(strstr(saved, "\"TEST92001\": {\"mode\": \"ace\", \"pad\": \"off\"}") != NULL);
         free(saved);
     }
@@ -25537,7 +25613,7 @@ static void test_play_mode_tess_settings(void) {
         assert(saved && strstr(saved, "\"sas\": \"off\", \"tess\": \"4\", \"cull\": \"off\", "
                                       "\"upscale\": \"off\", \"stick\": \"off\", \"load\": \"off\", "
                                       "\"twin\": \"off\", \"ssaa\": \"off\", "
-                                      "\"mips\": \"off\", \"texpack\": \"off\", \"pad\": \"off\", \"shadow\": \"off\", \"peak\": \"off\", \"texscale\": \"off\", \"smart2d\": \"off\", \"depth\": \"off\", \"wideshape\": \"adaptive\"}") != NULL);
+                                      "\"mips\": \"off\", \"texpack\": \"off\", \"pad\": \"off\", \"shadow\": \"off\", \"peak\": \"off\", \"texscale\": \"off\", \"smart2d\": \"off\", \"depth\": \"off\", \"wideshape\": \"adaptive\", \"ffspeed\": \"3\"}") != NULL);
         assert(strstr(saved, "\"TEST93001\": {\"mode\": \"library\", \"tess\": \"off\"}") != NULL);
         assert(strstr(saved, "\"TEST93002\": {\"mode\": \"ace\", \"tess\": \"2\"}") != NULL);
         free(saved);
@@ -26554,7 +26630,7 @@ static void test_play_mode_twin_settings(void) {
         char *saved = read_text_file(path);
         assert(saved && strstr(saved, "\"upscale\": \"off\", \"stick\": \"off\", "
                                       "\"load\": \"off\", \"twin\": \"on\", \"ssaa\": \"off\", "
-                                      "\"mips\": \"off\", \"texpack\": \"off\", \"pad\": \"off\", \"shadow\": \"off\", \"peak\": \"off\", \"texscale\": \"off\", \"smart2d\": \"off\", \"depth\": \"off\", \"wideshape\": \"adaptive\"}") != NULL);
+                                      "\"mips\": \"off\", \"texpack\": \"off\", \"pad\": \"off\", \"shadow\": \"off\", \"peak\": \"off\", \"texscale\": \"off\", \"smart2d\": \"off\", \"depth\": \"off\", \"wideshape\": \"adaptive\", \"ffspeed\": \"3\"}") != NULL);
         assert(strstr(saved, "\"TEST92001\": {\"mode\": \"library\", \"twin\": \"off\"}") != NULL);
         free(saved);
     }
@@ -26581,7 +26657,7 @@ static void test_play_mode_twin_settings(void) {
         char *saved = read_text_file(path);
         assert(saved && strstr(saved, "\"upscale\": \"off\", \"stick\": \"off\", "
                                       "\"load\": \"off\", \"twin\": \"off\", \"ssaa\": \"off\", "
-                                      "\"mips\": \"off\", \"texpack\": \"off\", \"pad\": \"off\", \"shadow\": \"off\", \"peak\": \"off\", \"texscale\": \"off\", \"smart2d\": \"off\", \"depth\": \"off\", \"wideshape\": \"adaptive\"}") != NULL);
+                                      "\"mips\": \"off\", \"texpack\": \"off\", \"pad\": \"off\", \"shadow\": \"off\", \"peak\": \"off\", \"texscale\": \"off\", \"smart2d\": \"off\", \"depth\": \"off\", \"wideshape\": \"adaptive\", \"ffspeed\": \"3\"}") != NULL);
         assert(strstr(saved, "\"TEST92001\": {\"mode\": \"library\", \"twin\": \"on\"}") != NULL);
         free(saved);
     }
@@ -26991,7 +27067,7 @@ static void test_play_mode_upscale_settings(void) {
         assert(saved && strstr(saved, "\"sas\": \"off\", \"tess\": \"off\", \"cull\": \"off\", "
                                       "\"upscale\": \"fsr1\", \"stick\": \"off\", \"load\": \"off\", "
                                       "\"twin\": \"off\", \"ssaa\": \"off\", "
-                                      "\"mips\": \"off\", \"texpack\": \"off\", \"pad\": \"off\", \"shadow\": \"off\", \"peak\": \"off\", \"texscale\": \"off\", \"smart2d\": \"off\", \"depth\": \"off\", \"wideshape\": \"adaptive\"}") != NULL);
+                                      "\"mips\": \"off\", \"texpack\": \"off\", \"pad\": \"off\", \"shadow\": \"off\", \"peak\": \"off\", \"texscale\": \"off\", \"smart2d\": \"off\", \"depth\": \"off\", \"wideshape\": \"adaptive\", \"ffspeed\": \"3\"}") != NULL);
         assert(strstr(saved, "\"TEST94001\": {\"mode\": \"library\", \"upscale\": \"off\", \"twin\": \"off\"}") != NULL);
         free(saved);
     }
@@ -28806,6 +28882,134 @@ static void test_pending_play_follows_its_image(void) {
     player_app_sync_library(app);
     assert(player_app_take_launch_request(app, false) == -1);
     free(app);
+}
+
+/* #5913: a sync of the library kept nothing of why a game's last start stopped, so its page looked
+   ready again as soon as a disc check ended. The reason stays with its own image: a translation
+   that shares the disc ID never takes it, and another image in the same file's place starts clean. */
+static void test_last_stop_survives_a_library_sync(void) {
+    PlayerApp *app = steam_test_app();
+    strcpy(app->games[1].iso_path, "retail.iso");
+    strcpy(app->games[2].iso_path, "translation.iso");
+    assert(strcmp(app->games[1].disc_id, app->games[2].disc_id) == 0);
+    strcpy(app->games[1].last_startup_stop, "PGD_SETUP_UNAVAILABLE");
+    /* The two records change places, and the first is a copy made before its stop. */
+    app->library.entries[0] = app->games[2];
+    app->library.entries[1] = app->games[1];
+    app->library.entries[1].last_startup_stop[0] = '\0';
+    app->library.count = 2;
+    player_app_sync_library(app);
+    assert(app->games[0].last_startup_stop[0] == '\0');
+    assert(strcmp(app->games[1].last_startup_stop, "PGD_SETUP_UNAVAILABLE") == 0);
+
+    /* The disc check fills in the hash of a file that had none. Until then the file decides, so
+       the translation still does not take the reason. */
+    app->games[1].content_sha1[0] = '\0';
+    player_app_sync_library(app);
+    assert(app->games[0].last_startup_stop[0] == '\0');
+    assert(app->games[1].content_sha1[0] != '\0');
+    assert(strcmp(app->games[1].last_startup_stop, "PGD_SETUP_UNAVAILABLE") == 0);
+    /* The same image from another folder is still that game. */
+    strcpy(app->library.entries[1].iso_path, "moved.iso");
+    player_app_sync_library(app);
+    assert(strcmp(app->games[1].last_startup_stop, "PGD_SETUP_UNAVAILABLE") == 0);
+
+    /* A new start cleared the reason: an old copy in the library does not bring it back. */
+    strcpy(app->library.entries[1].last_startup_stop, "PGD_SETUP_UNAVAILABLE");
+    app->games[1].last_startup_stop[0] = '\0';
+    player_app_sync_library(app);
+    assert(app->games[1].last_startup_stop[0] == '\0');
+
+    /* Another image under the same name is another game. */
+    strcpy(app->games[1].last_startup_stop, "PGD_SETUP_UNAVAILABLE");
+    memset(app->library.entries[1].content_sha1, 'e', 40u);
+    player_app_sync_library(app);
+    assert(app->games[1].last_startup_stop[0] == '\0');
+    free(app);
+    printf("[PLAYER_STATE_TEST] a game's last stop survives a library sync, for its own image PASS\n");
+}
+
+/* #5913: the Problem report page belongs to one game and names it. Opened for another game while a
+   job runs, it neither shows the first game's report as the new one's nor drops the job. */
+static void test_problem_report_page_belongs_to_its_game(void) {
+    PlayerApp *app = steam_test_app();
+    PlayerReportGame start;
+    PlayerReportState result;
+    strcpy(app->games[0].title_name, "Synthetic Game A");
+    strcpy(app->games[1].title_name, "Synthetic Game B");
+
+    /* A's page starts A's listing. */
+    app->selected_game_index = 0;
+    assert(player_app_open_problem_report(app, false, &start));
+    assert(app->active_view == VIEW_PROBLEM_REPORT);
+    assert(strcmp(start.title_name, "Synthetic Game A") == 0 &&
+           strcmp(start.disc_id, app->games[0].disc_id) == 0);
+    player_app_begin_problem_report(app, &start, false);
+    assert(app->report.phase == PLAYER_REPORT_PREVIEWING);
+    assert(strcmp(app->report.game.title_name, "Synthetic Game A") == 0);
+
+    /* B's page while A's listing runs: the job goes on under A's name, and B is next. */
+    app->selected_game_index = 1;
+    assert(!player_app_open_problem_report(app, true, &start));
+    assert(app->report.phase == PLAYER_REPORT_PREVIEWING);
+    assert(strcmp(app->report.game.title_name, "Synthetic Game A") == 0);
+    assert(app->report_next_waiting &&
+           strcmp(app->report_next.title_name, "Synthetic Game B") == 0);
+    /* Back on A's page nothing waits; B's page again makes B next. */
+    app->selected_game_index = 0;
+    assert(!player_app_open_problem_report(app, true, &start) && !app->report_next_waiting);
+    app->selected_game_index = 1;
+    assert(!player_app_open_problem_report(app, true, &start) && app->report_next_waiting);
+    /* A's listing ends: B's starts at once, whatever is selected by then. */
+    memset(&result, 0, sizeof(result));
+    result.phase = PLAYER_REPORT_PREVIEWED;
+    result.file_count = 1;
+    app->selected_game_index = 2;
+    assert(player_app_finish_problem_report(app, &result, false, &start));
+    assert(strcmp(start.title_name, "Synthetic Game B") == 0 && !app->report_next_waiting);
+    player_app_begin_problem_report(app, &start, false);
+    assert(strcmp(app->report.game.title_name, "Synthetic Game B") == 0 &&
+           app->report.file_count == 0);
+
+    /* The ZIP is written for the game the page names. */
+    assert(!player_app_finish_problem_report(app, &result, false, &start));
+    assert(app->report.phase == PLAYER_REPORT_PREVIEWED &&
+           strcmp(app->report.game.title_name, "Synthetic Game B") == 0);
+    start = app->report.game;
+    player_app_begin_problem_report(app, &start, true);
+    assert(app->report.phase == PLAYER_REPORT_CREATING && app->report.file_count == 1);
+
+    /* A ZIP that was asked for ends with a word: its result stays, and the next game is offered. */
+    app->selected_game_index = 0;
+    assert(!player_app_open_problem_report(app, true, &start));
+    result.phase = PLAYER_REPORT_DONE;
+    strcpy(result.path, "report.zip");
+    assert(!player_app_finish_problem_report(app, &result, true, &start));
+    assert(app->report.phase == PLAYER_REPORT_DONE && strcmp(app->report.path, "report.zip") == 0);
+    assert(strcmp(app->report.game.title_name, "Synthetic Game B") == 0);
+    assert(app->report_next_waiting &&
+           strcmp(app->report_next.title_name, "Synthetic Game A") == 0);
+    /* The offer is taken: the page starts for the game it named, not for the selection. */
+    app->selected_game_index = 2;
+    assert(player_app_next_problem_report(app, &start));
+    assert(strcmp(start.title_name, "Synthetic Game A") == 0 && !app->report_next_waiting);
+    assert(!player_app_next_problem_report(app, &start));
+
+    /* A page that was left starts nothing. */
+    player_app_begin_problem_report(app, &start, false);
+    app->selected_game_index = 1;
+    assert(!player_app_open_problem_report(app, true, &start));
+    player_app_set_view(app, VIEW_SETTINGS);
+    result.phase = PLAYER_REPORT_PREVIEWED;
+    assert(!player_app_finish_problem_report(app, &result, false, &start));
+    assert(!app->report_next_waiting);
+    /* With no game at all the report is a general one and names none. */
+    app->selected_game_index = -1;
+    assert(player_app_open_problem_report(app, false, &start) && start.disc_id[0] == '\0' &&
+           start.title_name[0] == '\0');
+    free(app);
+    printf("[PLAYER_STATE_TEST] the problem report page names its game, and a running report is "
+           "never dropped PASS\n");
 }
 
 static void test_launch_title_names_one_game(void) {
@@ -34682,6 +34886,8 @@ int main(int argc, char **argv) {
     test_automatic_launch_save_backups(self_executable);
     test_automatic_launch_save_backups_shared_stick(self_executable);
     test_pending_play_follows_its_image();
+    test_last_stop_survives_a_library_sync();
+    test_problem_report_page_belongs_to_its_game();
     test_launch_title_names_one_game();
     test_android_export_follows_its_host_and_image();
     test_add_to_steam_outcomes();
@@ -42425,9 +42631,13 @@ int main(int argc, char **argv) {
             {NK4442_STOP "unsupported-import-scenetinetinit issue=4323",
              "unsupported-import-scenetinetinit", 4323u, 4323u},
             {NK4442_STOP "synthetic-new-boundary issue=9001", "synthetic-new-boundary", 0u, 9001u},
+            /* The first stop is the reason (#5913); the report lists the later one too. */
             {NK4442_STOP "synthetic-new-boundary issue=9001|"
              NK4442_STOP "unsupported-import-scenetadhocinit issue=308",
-             "unsupported-import-scenetadhocinit", 1139u, 1139u},
+             "synthetic-new-boundary", 0u, 9001u},
+            {NK4442_STOP "aot-return-target-mismatch issue=1034|"
+             NK4442_STOP "invalid-control-flow issue=308",
+             "aot-return-target-mismatch", 0u, 1034u},
         };
 #undef NK4442_STOP
         set_environment_value("NK_REPEAT_LAUNCH_STOP_REASON", "stop-events");
@@ -42717,6 +42927,39 @@ int main(int argc, char **argv) {
         /* Final recovery launch: the session is never stuck. */
         set_environment_value("NK_REPEAT_LAUNCH_EXIT_CODE", "0");
         repeat_launch_and_settle(rep, first_index, 11000, 12000, memstick1);
+
+        /* One stop has one name: the log spells it in capitals and the event does not. With both,
+           and with the log line alone, the card has the title of a stop while starting and the
+           event's name. */
+        set_environment_value("NK_REPEAT_LAUNCH_STOP_REASON", "stop-events");
+        set_environment_value("NK_REPEAT_LAUNCH_EXIT_CODE", "9");
+        static const struct { const char *log, *event; } spelled_stops[] = {
+            {"AOT_RETURN_TARGET_MISMATCH", "aot-return-target-mismatch"},
+            {"AOT_RETURN_TRACKING_CORRUPT", "aot-return-tracking-corrupt"},
+            {"AOT_RETURN_TRACKING_UNAVAILABLE", "aot-return-tracking-unavailable"},
+            {"AOT_RETURN_SCOPE_CORRUPT", "aot-return-scope-corrupt"},
+            {"AOT_RETURN_SCOPE_POP", "aot-return-scope-pop"},
+            {"RESUME_FAULT", "resume-fault"},
+        };
+        for (size_t i = 0; i < 2u * (sizeof(spelled_stops) / sizeof(spelled_stops[0])); ++i) {
+            const char *log = spelled_stops[i / 2u].log;
+            const char *event = spelled_stops[i / 2u].event;
+            char lines[256];
+            snprintf(lines, sizeof(lines), "SEMANTIC_BOUNDARY: %s: synthetic detail%s%s", log,
+                     i % 2u ? "" : "|BOOT_EVENT phase=stop reason=semantic-boundary boundary=",
+                     i % 2u ? "" : event);
+            set_environment_value("NK_REPEAT_LAUNCH_STOP_EVENTS", lines);
+            assert(player_app_launch_game(rep, first_index));
+            assert(nk_launch_wait(&rep->launch_session, 10000) == 9);
+            assert(player_app_monitor_game_session(rep, 12000));
+            assert(strcmp(rep->last_error.error_code, "RUNTIME_SEMANTIC_BOUNDARY") == 0);
+            assert(strcmp(rep->last_error.title, "This game needs something Nakagawa can't do yet") == 0);
+            assert(strcmp(rep->last_error.stop_boundary, event) == 0);
+            assert(strstr(rep->last_error.boundary_text, event) != NULL);
+            assert(strstr(rep->last_error.message, "a processor feature") != NULL);
+            assert(strcmp(rep->games[first_index].last_startup_stop, event) == 0);
+        }
+        set_environment_value("NK_REPEAT_LAUNCH_EXIT_CODE", "0");
 
         /* A raw diagnostic can also be the last line before the child ends. */
         set_environment_value("NK_REPEAT_LAUNCH_STOP_REASON", "stop-events");

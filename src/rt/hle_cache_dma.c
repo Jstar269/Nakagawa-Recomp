@@ -87,8 +87,7 @@ static void dcache_all_notify_gpu(void) {
 
 /* Keep the HLE ownership boundary aligned with the hardware cells. These
  * wrappers currently share the same coherent-memory implementation; the
- * writeback-invalidate and I-cache NIDs remain unreviewed until their own
- * cells are measured. */
+ * I-cache NIDs remain unreviewed until their own cells are measured. */
 static uint32_t h_DcacheWritebackAll(CpuState *s) {
     dcache_all_notify_gpu();
     return h_cache_invalidate_all_common(s);
@@ -124,7 +123,8 @@ static uint32_t h_DcacheRangeMaintenance(CpuState *s) {
     return h_cache_invalidate_range_common(s);
 }
 
-/* Unmeasured on PSP, so kept apart from the measured range handler above. */
+/* Kept apart from the range handler above: PSPAutotests tests/misc/dcache.expected records a size
+ * with the top bit set as 0x80000104 for this call, and this handler answers 0 (#2807). */
 static uint32_t h_DcacheWritebackInvalidateRange(CpuState *s) {
     dcache_range_notify_gpu(A0, A1);
     return h_cache_invalidate_range_common(s);

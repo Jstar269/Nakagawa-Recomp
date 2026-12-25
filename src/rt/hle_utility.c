@@ -1697,6 +1697,7 @@ void sr_hle_loadexec_reset_guest_state(void) {
         unload_prx_image(s_prx_images[0].base);
     memset(s_loaded_modules, 0, sizeof(s_loaded_modules));
     s_nloaded_modules = 0;
+    hle_unlinked_imports_reset();
     s_deferred_self_stop_uid = 0u;
     s_deferred_self_stop_thread_uid = 0u;
     s_last_prx_base = s_last_prx_entry = s_last_prx_stop = 0u;
@@ -1718,6 +1719,7 @@ void sr_hle_loadexec_reset_guest_state(void) {
 
     fpl_table_reset();
     vpl_table_reset();
+    tlspl_table_reset();
     hle_sync_reset();
     mbx_table_reset();
     mutex_reset_all();
@@ -1726,7 +1728,6 @@ void sr_hle_loadexec_reset_guest_state(void) {
     s_callbacks = NULL;
     s_callbacks_len = 0u;
     s_callbacks_cap = 0u;
-    s_callback_dispatch_depth = 0;
     memset(s_memstick_callbacks, 0, sizeof(s_memstick_callbacks));
     s_memstick_callback_count = 0u;
     s_exit_cb_uid = 0u;

@@ -2127,6 +2127,12 @@ static PlayerUiAction player_ui_render_settings(PlayerUiNk *player, PlayerApp *a
     if (model.page == PLAYER_UI_SETTINGS_PAGE_PROBLEM_REPORT) {
         const PlayerReportState *report = &app->report;
         model.report_step = (PlayerUiReportStep)report->phase;
+        model.report_game = report->game.title_name[0] ? report->game.title_name
+                          : report->game.disc_id[0] ? report->game.disc_id : NULL;
+        if (app->report_next_waiting) {
+            model.report_next_game = app->report_next.title_name[0] ? app->report_next.title_name
+                                                                    : app->report_next.disc_id;
+        }
         model.report_command = report->command;
         model.report_message = report->message;
         snprintf(player->report_path, sizeof(player->report_path), "%s", report->path);
@@ -2149,6 +2155,14 @@ static PlayerUiAction player_ui_render_settings(PlayerUiNk *player, PlayerApp *a
                 reported_more = more;
                 printf("[PLAYER_UI_TEST] next_ui_report_more lines=%zu total=%zu more=%zu\n",
                        model.report_line_count, model.report_file_total, more);
+                fflush(stdout);
+            }
+            /* The game the page names, on every new step of its report. */
+            static int reported_step = -1;
+            if ((int)model.report_step != reported_step) {
+                reported_step = (int)model.report_step;
+                printf("[PLAYER_UI_TEST] next_ui_report_game step=%d game=%s\n", reported_step,
+                       model.report_game ? model.report_game : "none");
                 fflush(stdout);
             }
         }

@@ -161,8 +161,10 @@ custom-firmware-only imports are refused later, when code generation reads the p
 ## Homebrew corpus
 
 The public homebrew corpus ([#2144](https://github.com/Jstar269/nakagawa-recomp/issues/2144)) lists
-five PSPSDK samples. Three ship in the pinned PSPDEV release; `savedata-utility` and `utility-osk` come from a pinned
-commit of the PSPSDK repository, because the release leaves them out. Build a guest ELF with the installed release:
+five PSPSDK samples and one SDL program of this project's own
+([#5678](https://github.com/Jstar269/nakagawa-recomp/issues/5678)). Three samples ship in the pinned PSPDEV release;
+`savedata-utility` and `utility-osk` come from a pinned commit of the PSPSDK repository, because the release leaves
+them out. Build a guest ELF with the installed release:
 
 ```sh
 python tools/homebrew_corpus.py build gu-cube --pspdev /usr/local/pspdev --out build/cube.elf
@@ -207,9 +209,10 @@ expected background. It pauses the running sample once and requires a drawn paus
 
 The table shows the results recorded in the corpus manifest.
 
-| Program | PSPSDK sample | Smoke checks | Recorded result |
+| Program | Source | Smoke checks | Recorded result |
 | :--- | :--- | :--- | :--- |
 | `gu-cube` | `gu/cube` | first_frame, nonblank_frame | pass |
+| `sdl-rect` | [`sdl-rect`](../tests/fixtures/homebrew_corpus/sdl-rect/main.c) (project) | first_frame, nonblank_frame | unmeasured |
 | `controller-basic` | `controller/basic` | first_frame, scripted_input | unmeasured |
 | `audio-polyphonic` | `audio/polyphonic` | first_frame, audio_output | unmeasured |
 | `savedata-utility` | `savedata/utility` | first_frame, scripted_input, save_round_trip | unmeasured |

@@ -630,6 +630,11 @@ static void audio_regular_volume(uint32_t ch, int *left, int *right) {
     *right = (int)s_audio_volR[ch];
 }
 
+/* The host stereo copy of the block an output hands over. One for every output: nothing between
+ * filling it and the push can yield to another guest thread. */
+#define AUDIO_OUTPUT_BLOCK 65536u
+static int16_t s_output_lr[AUDIO_OUTPUT_BLOCK * 2u];
+
 /* `ch` is a regular channel the caller checked (audio_regular_output_refusal) or the
  * Output2/SRC slot 8; anything else is refused here too, before any state is read. A blocking
  * output waits out the queue below; a non-blocking one (sceAudioOutputPanned) never waits and is
@@ -664,8 +669,8 @@ static uint32_t audio_output_mode(CpuState *s, uint32_t ch, uint32_t buf, int vo
 
     if (ch < AUDIO_OUTPUT2_CHANNEL) audio_regular_volume(ch, &voll, &volr);
     if (audio_stat_on()) audio_note_buf(ch, buf);
-    if (buf && n > 0 && n <= 65536) {
-        static int16_t lr[65536 * 2];
+    if (buf && n > 0 && n <= AUDIO_OUTPUT_BLOCK) {
+        int16_t *const lr = s_output_lr;
         for (uint32_t i = 0; i < n; i++) {
             if (mono) { int16_t v = (int16_t)MEM_R16(buf + i * 2); lr[i*2] = v; lr[i*2+1] = v; }
             else { lr[i*2] = (int16_t)MEM_R16(buf + i * 4); lr[i*2+1] = (int16_t)MEM_R16(buf + i * 4 + 2); }
@@ -784,6 +789,74 @@ static uint32_t h_AudioRestLen(CpuState *s) {
     return q > 0 ? (uint32_t)q : 0u;
 }
 
+/* sceAudioOneshotOutput(ch, samples, format, leftvol, rightvol, buf): plays one buffer on a channel
+ * nobody reserved, and returns the channel at once. PSPAutotests tests/audio/blocking/oneshot.expected
+ * at 49ed32cd5890d3817d18d253fa7ea95b7faa8279 (recorded on a PSP; corroborative, not measured by this
+ * project) gives every code below, channel 7 for a negative channel with all of them free, and
+ * the channel for sample counts of 1, 63, 100 and 65536, for a second call while the first buffer
+ * plays and for a NULL buffer. The channel stays unreserved, so its reserved length,
+ * format and volumes are not touched and audio_output_mode(), which plays a reservation, is not used.
+ *
+ * DEVIATION: the recording reads a rest length of 0x3c0 (960) right after 1024 samples; here it is
+ * 1024, the whole buffer. PSP-HLE-AUDIO-REST-001 saw both F and F - 64 after a blocking output, so the
+ * 64 samples depend on when the call is made, and no rule for them is measured.
+ *
+ * UNMEASURED: which code a call with two faults gets, an unreadable buffer (refused as in the other
+ * outputs), whether a second buffer follows the first (it does here) or replaces it, the automatic
+ * choice while some channels are taken: here the highest one neither reserved nor playing, and a count
+ * above 65536, the largest recorded. This project takes such a count and queues it at once in blocks of
+ * 65536; what does not fit the host mixer's queue (four such blocks) is dropped there with a log line. */
+static uint32_t h_AudioOneshotOutput(CpuState *s) {
+    const int32_t samples = (int32_t)A1;
+    const uint32_t format = A2, left = A3, right = stack_arg(s, 0), buf = stack_arg(s, 1);
+    int32_t ch = (int32_t)A0;
+    if (left > 0xFFFFu || right > 0xFFFFu) return SCE_AUDIO_ERROR_INVALID_VOL;
+    if (ch >= 8 || (ch >= 0 && s_audio_ch[ch])) return SCE_AUDIO_ERROR_INVALID_CH;
+    if (samples <= 0) return SCE_AUDIO_ERROR_INVALID_SIZE;
+    if (format != PSP_AUDIO_FORMAT_STEREO && format != PSP_AUDIO_FORMAT_MONO)
+        return SCE_AUDIO_ERROR_INVALID_FORMAT;
+    if (ch < 0) {
+        for (ch = 7; ch >= 0; ch--)
+            if (!s_audio_ch[ch] && hle_audio_queued(ch) <= 0) break;
+        if (ch < 0) return SCE_AUDIO_ERROR_NOT_FOUND;
+    }
+    if (!buf) return (uint32_t)ch;
+
+    const int mono = format == PSP_AUDIO_FORMAT_MONO;
+    const uint32_t frame_bytes = mono ? 2u : 4u;
+    uint32_t bytes = 0;
+    if (!sr_size_mul_ok((uint32_t)samples, frame_bytes, &bytes) || !sr_guest_span_readable(buf, bytes)) {
+        static int noted;
+        if (!noted) {
+            noted = 1;
+            fprintf(stderr, "HLE: sceAudioOneshotOutput refused a buffer that cannot be read, 0x%08x "
+                            "(0x%08x, not PSP-measured)\n", buf, (unsigned)SCE_KERNEL_ERROR_ILLEGAL_ADDR);
+        }
+        return SCE_KERNEL_ERROR_ILLEGAL_ADDR;
+    }
+    if (audio_stat_on()) audio_note_buf((uint32_t)ch, buf);
+    /* The whole buffer is queued here, so it needs no hold ahead of it (audio_host_hold_prime): the
+     * silence would count as this channel's sound, which has no reserved length to tell them apart. */
+    for (uint32_t done = 0; done < (uint32_t)samples;) {
+        int16_t *const lr = s_output_lr;
+        const uint32_t left_over = (uint32_t)samples - done;
+        const uint32_t n = left_over < AUDIO_OUTPUT_BLOCK ? left_over : AUDIO_OUTPUT_BLOCK;
+        for (uint32_t i = 0; i < n; i++) {
+            const uint32_t frame = buf + (done + i) * frame_bytes;
+            lr[i * 2u] = (int16_t)MEM_R16(frame);
+            lr[i * 2u + 1u] = mono ? lr[i * 2u] : (int16_t)MEM_R16(frame + 2u);
+        }
+        audio_auto_load_output(ch, lr, NULL, n, (int)left, (int)right);
+        const uint64_t out_started = sr_perf_now_ns();
+        sr_videorec_audio(ch, lr, (int)n, (int)left, (int)right, sched_vtime_us());
+        if (!sched_fast_forward_on()) sr_audio_push(ch, lr, (int)n, (int)left, (int)right);
+        audio_vq_pushed(ch, (int)n);
+        if (out_started) sr_perf_audio_output(out_started, n);
+        done += n;
+    }
+    return (uint32_t)ch;
+}
+
 /* Keep the executable audio contract harness on the exact production NID
  * mapping. The Output2 family is registered by hle_register_output2_audio_handlers(),
  * which both the harness and the production branch of sr_hle_init call. */
@@ -795,6 +868,7 @@ void hle_register_regular_audio_handlers(void) {
     sr_hle_register(0x13f592bc, "sceAudioOutputPannedBlocking", h_AudioOutputPannedBlocking);
     sr_hle_register(0x8c1009b2, "sceAudioOutput", h_AudioOutput);
     sr_hle_register(0xe2d56b2d, "sceAudioOutputPanned", h_AudioOutputPanned);
+    sr_hle_register(0x41efade7, "sceAudioOneshotOutput", h_AudioOneshotOutput);
     sr_hle_register(0x95fd0c2d, "sceAudioChangeChannelConfig", h_AudioChangeChannelConfig);
     sr_hle_register(0xb011922f, "sceAudioGetChannelRestLength", h_AudioRestLen);
     /* sceAudioGetChannelRestLen (#2361) shares the handler. Measured on a PSP-3000
