@@ -192,8 +192,8 @@ static int s_ssaa4_kept = 0;   /* the run started with 4x at a render scale of 3
 #define PIPE_CACHE_INITIAL 192   /* growable: the state key space is not bounded by a constant */
 #define MAX_TEX    1024
 /* Colour targets held at once. A title that draws to more distinct buffers in a frame than this
- * evicts one per switch, round robin, and each eviction writes the target back, drains the GPU
- * and makes and seeds a new image: LittleBigPlanet's levels draw a chain of eight 128x128 tiles
+ * evicts one per switch, round robin, and each eviction writes the target back, takes its slot for
+ * the new one (target_rekey) and seeds it: LittleBigPlanet's levels draw a chain of eight 128x128 tiles
  * (four at 0x158000-0x158600, four at 0x198000-0x198600) besides its two display buffers, ten
  * in all, which a cache of eight turned into four evictions a frame. Slots are made only when a
  * title uses them, so the cost is only the memory of the targets a title really draws to. */
@@ -211,7 +211,7 @@ _Static_assert(MAX_TGT <= ACE_HUD_SLOTS, "every target slot has its Ace HUD list
  * providing one. Nothing CPU-visible relies on the cap either: target and depth readback,
  * dirty-edge reads, block-transfer blits and the shared-staging upload fallback close the
  * open chain (cmd_begin) and wait on their own fence; capture materialization and every
- * destruction (texture eviction, target, depth image, framebuffer) drain all slots;
+ * destruction (texture eviction, target, depth image) drain all slots;
  * presentation closes the chain before its readback submit (target_prepare_present). The
  * per-slot vertex arena and upload ring flush on their own capacity checks and are
  * rewritten only after their slot's fence. The legacy cap of 8 cost a submit, and a fence
@@ -459,6 +459,9 @@ typedef struct Target {
     VkImageLayout layout;
     VkDescriptorSet set[TEX_FILTER_VARIANTS]; /* sampled by TFLT min/mag pair for RTT + blit src */
     DepthEnt *dep;
+    /* A draw at this address has taken `dep`. An evicted slot keeps `dep`, for its framebuffers, but until
+     * then it is the depth of the target it held before (gegpu_present). */
+    int dep_drawn;
     VkFramebuffer fb;                      /* for (this color, this->dep) */
     /* The interlock path (#2109, s_dst_interlock only): the image as set 2 of the RMW pipelines
      * (a storage image in GENERAL), and a depth-only framebuffer for (this->dep). */
@@ -951,6 +954,7 @@ static uint32_t s_ssaa_test_dim = 0;
 /* gegpu_selftest_init_fail: gegpu_init fails at its last step that can fail. */
 static int s_selftest_init_fail = 0;
 static int s_selftest_pipeline_create_fail = 0;   /* fail the next pipeline creation */
+static uint64_t s_selftest_pipeline_create_ns = 0;   /* not 0: how long the next creation took */
 /* tex-make-fail, target-image-fail: this many of the next image memory allocations fail, as
  * vkAllocateMemory out of memory. */
 static int s_selftest_alloc_fail = 0;
@@ -1095,6 +1099,7 @@ static unsigned long s_cnt_target_made = 0;    /* target images made (target_col
  * target's write-back that a target takes (target_write_back_reaches_others). The rest are seeds. */
 static unsigned long s_cnt_patch = 0;
 static unsigned long s_cnt_target_rekeyed = 0; /* targets that took another stride or format in place */
+static unsigned long s_cnt_target_evicted = 0; /* targets whose slot another address took in place */
 static unsigned long s_cnt_tex_evict_failed = 0;   /* lookups a full cache could not evict for */
 static unsigned long s_cnt_target_kept = 0;        /* targets kept: their GPU pixels could not be written back */
 static unsigned long s_cnt_fallback_refused = 0;   /* software fallbacks the GPU's pixels could not be handed to */
@@ -2303,6 +2308,8 @@ static unsigned long s_pcache_discards = 0;     /* files refused at open (selfte
 static unsigned long s_pcache_creates = 0;      /* pipelines created this run... */
 static unsigned long s_pcache_through = 0;      /* ...of them, created with the open cache's handle */
 static uint64_t s_pcache_create_ns = 0;         /* ...and the time vkCreateGraphicsPipelines took */
+static unsigned long s_pcache_slow = 0;         /* in play, creations longer than a display period (#4076)... */
+static uint64_t s_pcache_slowest_ns = 0;        /* ...and the longest creation */
 
 /* SR_GPU_PIPELINE_CACHE: 1 on, 0 off, -1 refused. */
 static int pcache_mode_parse(const char *v) {
@@ -2340,6 +2347,8 @@ static void pcache_open(VkPhysicalDevice pdev) {
     s_pcache_creates = 0;
     s_pcache_through = 0;
     s_pcache_create_ns = 0;
+    s_pcache_slow = 0;
+    s_pcache_slowest_ns = 0;
     s_pcache_name[0] = s_pcache_path[0] = 0;
     const char *mv = getenv("SR_GPU_PIPELINE_CACHE");
     const int mode = pcache_mode_parse(mv);
@@ -2470,9 +2479,10 @@ static void pcache_close(int save) {
             free(file);
         }
     }
-    fprintf(stderr, "gegpu: pipeline cache: exit (%s, %s; %lu pipelines created in %.1f ms)\n",
+    fprintf(stderr, "gegpu: pipeline cache: exit (%s, %s; %lu pipelines created in %.1f ms, the longest %.1f ms, "
+            "%lu in play longer than a display period)\n",
             s_pcache_loaded ? "started from the file" : "started empty", result, s_pcache_creates,
-            (double)s_pcache_create_ns / 1e6);
+            (double)s_pcache_create_ns / 1e6, (double)s_pcache_slowest_ns / 1e6, s_pcache_slow);
     free(data);
     vkDestroyPipelineCache(s_dev, s_pcache, NULL);
     s_pcache = VK_NULL_HANDLE;
@@ -2488,6 +2498,24 @@ static PipeKey pipe_clear_key(uint32_t clear_mode, uint32_t rgb_bits, int write_
         .cmask = ((clear_mode & 0x100u) ? rgb_bits : 0u)
                | ((clear_mode & 0x200u) && write_alpha ? VK_COLOR_COMPONENT_A_BIT : 0u),
     };
+}
+
+/* One vkCreateGraphicsPipelines call took `ns`. The guest's thread waits for it, so one longer than
+ * a display period is a late frame, and it is said by name (#4076): a run's log then shows the cause
+ * of the stall without SR_PERF_FRAMES. Each pipeline is created once, but a cold cache on a slow driver
+ * can still be slow for many: the first PIPE_SLOW_LINES are said, and the exit line counts them all. One
+ * gegpu_init makes is waited for before the game starts, and is no late frame. */
+#define PIPE_SLOW_LINES 32u
+static void pipe_note_create(const PipeKey *k, int rmw, uint64_t ns) {
+    s_pcache_create_ns += ns;
+    if (ns > s_pcache_slowest_ns) s_pcache_slowest_ns = ns;
+    if (!s_ready || ns <= (uint64_t)SR_DISPLAY_PERIOD_US * 1000u) return;
+    if (++s_pcache_slow > PIPE_SLOW_LINES) return;
+    char key[2u * sizeof(*k) + 1u];
+    for (size_t i = 0; i < sizeof(*k); i++) snprintf(key + 2u * i, 3u, "%02x", ((const uint8_t *)k)[i]);
+    fprintf(stderr, "gegpu: creating a pipeline took %.1f ms, longer than a display period (%.1f ms): the game "
+            "waited for it (key %s, interlock %d)%s\n", (double)ns / 1e6, (double)SR_DISPLAY_PERIOD_US / 1e3, key, rmw,
+            s_pcache_slow == PIPE_SLOW_LINES ? "; later ones are only counted" : "");
 }
 
 /* `rmw`: the RMW variant (#2109): psp_frag_rmw with the write mask as its specialization
@@ -2614,7 +2642,11 @@ static VkPipeline pipe_create(const PipeKey *k, int rmw) {
         s_selftest_pipeline_create_fail ? (s_selftest_pipeline_create_fail = 0, VK_ERROR_OUT_OF_HOST_MEMORY) :
 #endif
         vkCreateGraphicsPipelines(s_dev, cache, 1, &pci, NULL, &p);
-    s_pcache_create_ns += SDL_GetTicksNS() - create_started;
+    uint64_t create_ns = SDL_GetTicksNS() - create_started;
+#ifdef SR_GPU_COHERENCE_SELFTEST
+    if (s_selftest_pipeline_create_ns) { create_ns = s_selftest_pipeline_create_ns; s_selftest_pipeline_create_ns = 0; }
+#endif
+    pipe_note_create(k, rmw, create_ns);
     if (r == VK_SUCCESS) {
         s_pcache_creates++;
         if (cache != VK_NULL_HANDLE && cache == s_pcache) s_pcache_through++;   /* the handle the call took */
@@ -3900,7 +3932,7 @@ static void stats_emit(int final) {
     fprintf(stderr, "GEGPU stats: submits=%lu batches=%llu verts=%llu avg_batches=%.2f "
             "tris=%lu spr=%lu lines=%lu points=%lu point_splits=%llu nonfinite=%lu tnl[prims=%lu tris=%lu] rtt=%lu snap=%lu "
             "present[gpu=%lu cpu=%lu] upload=%lu readback=%lu texup=%lu dirty=%lu xferblit=%lu "
-            "targets[made=%lu rekeyed=%lu] pipes=%d texs=%d "
+            "targets[made=%lu rekeyed=%lu evicted=%lu] pipes=%d texs=%d "
             "shadow[invalidations=%llu checks=%llu hits=%llu misses=%llu bytes=%llu avoided=%llu required=%llu] "
             "movie[tex=%lu present_tex=%lu present_target=%lu present_ge_held=%lu dropped=%llu] final=%d\n",
             s_cnt_submit, (unsigned long long)s_cnt_batches, (unsigned long long)s_cnt_verts,
@@ -3908,7 +3940,8 @@ static void stats_emit(int final) {
             s_cnt_tri, s_cnt_spr, s_cnt_line, s_cnt_point, s_cnt_point_splits, s_cnt_nonfinite, s_cnt_tnl_prims, s_cnt_tnl_tris,
             s_cnt_rtt, s_cnt_snap,
             s_cnt_present_gpu, s_cnt_present_cpu, s_cnt_upload, s_cnt_readback, s_cnt_texup,
-            s_cnt_dirty, s_cnt_xferblit, s_cnt_target_made, s_cnt_target_rekeyed, s_pipe_n, s_tex_n,
+            s_cnt_dirty, s_cnt_xferblit, s_cnt_target_made, s_cnt_target_rekeyed,
+            s_cnt_target_evicted, s_pipe_n, s_tex_n,
             (unsigned long long)s_cnt_tex_invalidations,
             (unsigned long long)s_cnt_shadow_checks, (unsigned long long)s_cnt_shadow_hits,
             (unsigned long long)s_cnt_shadow_misses, (unsigned long long)s_cnt_shadow_bytes,
@@ -4810,16 +4843,16 @@ static Target *target_find_by_fba(uint32_t fba) {
 }
 
 /* Queued batches may sample `t` (a render-to-texture read binds its descriptor set and image):
- * they are recorded before it is freed. submit_pending drops them even when it fails, so no
- * batch is left naming the freed set. */
-static void target_submit_before_destroy(Target *t) {
+ * they are recorded before its slot holds another target's pixels. submit_pending drops them even
+ * when it fails, so no batch is left that would sample those. */
+static void target_submit_before_rekey(Target *t) {
     if (!s_nbatch && !s_nwbatch) return;
     if (!submit_pending())
-        fprintf(stderr, "gegpu: the queued batches did not submit before target 0x%06x was freed: "
-                "they are dropped\n", t->fba);
+        fprintf(stderr, "gegpu: the queued batches did not submit before target 0x%06x was "
+                "replaced: they are dropped\n", t->fba);
 }
 
-/* `t` is about to be freed or re-made, but its GPU pixels, newer than guest VRAM, could not be
+/* `t`'s slot is about to be re-keyed, but its GPU pixels, newer than guest VRAM, could not be
  * written back (target_readback failed): it is kept as it is, its pixels still the only copy, and
  * the caller makes no new target. Said once, then counted. */
 static Target *target_kept_unsynced(const Target *t, const char *why) {
@@ -4829,6 +4862,8 @@ static Target *target_kept_unsynced(const Target *t, const char *why) {
     return NULL;
 }
 
+/* The slot for a new target: an empty one, or the least recently used target's once its pixels are in
+ * guest VRAM and the batches that sample it are recorded. That slot stays used, for target_rekey. */
 static Target *target_slot_acquire(void) {
     for (int i = 0; i < MAX_TGT; i++)
         if (!s_tgts[i].used) return &s_tgts[i];
@@ -4843,26 +4878,30 @@ static Target *target_slot_acquire(void) {
         s_cur = NULL;
     }
     if (!old) return NULL;
-    target_submit_before_destroy(old);
+    target_submit_before_rekey(old);
     if (!target_readback(old)) return target_kept_unsynced(old, "its slot was taken");
-    target_destroy(old);
     return old;
 }
 
-/* The GE draws at `t`'s address with another stride or format (#3288): one buffer drawn two ways in a
- * frame, as a glow pass draws its smaller 8888 copies over the 5650 back buffer before the frame. The
- * caller has brought guest VRAM up to date with `t`'s pixels and recorded the batches that sample it.
- * Every target image is the same size and format, so the slot keeps its image, views, descriptor sets,
- * framebuffers and twin, and only what describes its pixels starts again, as for a new target: it is
- * seeded from guest VRAM in the new format by the caller (target_upload). Freeing it and making
- * another drained the device and made every one of those Vulkan objects again, several times a frame. */
-static void target_rekey(Target *t, uint32_t stride, uint32_t fmt) {
+/* `t`'s slot becomes the target at (fba, stride, fmt): the GE draws at its address with another stride
+ * or format (#3288: a glow pass draws its smaller 8888 copies over the 5650 back buffer before the
+ * frame), or the slot was evicted for another address (#3752). The caller has brought guest VRAM up to
+ * date with `t`'s pixels and recorded the batches that sample it. Every target image is the same size
+ * and format, so the slot keeps its image, views, descriptor sets, framebuffers and twin, and only what
+ * describes its pixels starts again, as for a new target: it is seeded from guest VRAM at the new key by
+ * the caller (target_upload). Nothing waits: the seed is recorded on the queue after all earlier work
+ * that samples or presents the image. Freeing the target and making another drained the device and made
+ * every one of those Vulkan objects again, several times a frame. */
+static void target_rekey(Target *t, uint32_t fba, uint32_t stride, uint32_t fmt) {
     /* Ace smooth motion's HUD boxes are per slot: the re-keyed target starts with none. */
     ace_hud_forget((int)(t - s_tgts));
     /* A presentation copy still in flight holds pixels of the old format: it must not commit. */
     readback_discard_target(t);
     if (s_snap_src == t) s_snap_src = NULL;
     if (s_tsnap_src == t) s_tsnap_src = NULL;
+    s_flushgen++;                          /* the state template may name the image as its texture */
+    if (t->fba != fba) t->dep_drawn = 0;   /* `dep` holds another picture's depth until a draw takes one */
+    t->fba = fba;
     t->stride = stride;
     t->fmt = fmt;
     t->gpu_valid = 0;
@@ -4873,7 +4912,6 @@ static void target_rekey(Target *t, uint32_t stride, uint32_t fmt) {
     t->mv_pixels = 0;
     t->mv_clock = 0;
     t->mv_closed = 0;
-    s_cnt_target_rekeyed++;
 }
 
 static Target *target_color_acquire(uint32_t fba, uint32_t stride, uint32_t fmt, int seed_from_vram) {
@@ -4890,13 +4928,19 @@ static Target *target_color_acquire(uint32_t fba, uint32_t stride, uint32_t fmt,
     if (t && (t->stride != stride || t->fmt != fmt)) {
         if (!target_readback(t)) return target_kept_unsynced(t, "it was re-made at another stride or format");
         if (t == s_cur) { submit_pending(); s_cur = NULL; }
-        else target_submit_before_destroy(t);
-        target_rekey(t, stride, fmt);
+        else target_submit_before_rekey(t);
+        target_rekey(t, fba, stride, fmt);
+        s_cnt_target_rekeyed++;
     }
 
     if (!t) {
         t = target_slot_acquire();
         if (!t) return NULL;
+    }
+    if (t->used && t->fba != fba) {
+        target_rekey(t, fba, stride, fmt);
+        s_cnt_target_evicted++;
+    } else if (!t->used) {
         memset(t, 0, sizeof(*t));
         s_cnt_target_made++;
         t->fba = fba; t->stride = stride; t->fmt = fmt; t->used = 1;
@@ -5166,6 +5210,41 @@ fail:
     return NULL;
 }
 
+/* Framebuffers a target gave up for another depth surface, each kept until every recording that may
+ * use it has finished on the GPU, as evicted textures are (s_tex_retired). A frame that moves its
+ * targets between depth surfaces, or evicts targets that do not share one, does it at every switch. */
+#define FB_RETIRE_MAX 64
+typedef struct { uint64_t after; VkFramebuffer fb; } FbRetired;
+static FbRetired s_fb_retired[FB_RETIRE_MAX];      /* oldest first: `after` never falls */
+static int s_fb_retired_n;
+
+static void fb_retire_collect(void) {
+    int n = 0;
+    while (n < s_fb_retired_n && s_fb_retired[n].after <= s_submit_done)
+        vkDestroyFramebuffer(s_dev, s_fb_retired[n++].fb, NULL);
+    s_fb_retired_n -= n;
+    if (n) memmove(s_fb_retired, s_fb_retired + n, (size_t)s_fb_retired_n * sizeof(s_fb_retired[0]));
+}
+
+/* Retire `t`'s framebuffers. Only a full list waits, and only for the recordings its older half
+ * needs. Returns 0, `t` unchanged, when that wait failed. */
+static int target_framebuffers_retire(Target *t) {
+    VkFramebuffer *const fbs[4] = { &t->fb, &t->tfb, &t->fb_rmw, &t->tfb_rmw };
+    submit_poll_done();
+    fb_retire_collect();
+    if (s_fb_retired_n > FB_RETIRE_MAX - 4) {
+        if (!cmd_wait_serial(s_fb_retired[FB_RETIRE_MAX / 2 - 1].after, GEGPU_BOUNDARY_LIFETIME)) return 0;
+        fb_retire_collect();
+    }
+    for (int i = 0; i < 4; i++) {
+        if (!*fbs[i]) continue;
+        s_fb_retired[s_fb_retired_n].after = s_submit_serial + (s_cmd_slot ? 1u : 0u);
+        s_fb_retired[s_fb_retired_n++].fb = *fbs[i];
+        *fbs[i] = VK_NULL_HANDLE;
+    }
+    return 1;
+}
+
 static Target *target_acquire(void) {
     if (!is_vram(s_ge->fbp)) return NULL;    /* render-to-RAM: software path owns it */
     uint32_t fba = vram_off(s_ge->fbp);
@@ -5183,14 +5262,7 @@ static Target *target_acquire(void) {
     DepthEnt *d = depth_acquire(zba, zstride);
     if (!d) return NULL;
     if (t->dep != d || !t->fb || (s_twin && !t->tfb && t->timg && d->timg)) {
-        if (t->fb || t->tfb) {
-            if (!cmd_drain(GEGPU_BOUNDARY_LIFETIME)) return NULL;
-            if (t->fb) vkDestroyFramebuffer(s_dev, t->fb, NULL);
-            if (t->tfb) vkDestroyFramebuffer(s_dev, t->tfb, NULL);
-            if (t->fb_rmw) vkDestroyFramebuffer(s_dev, t->fb_rmw, NULL);
-            if (t->tfb_rmw) vkDestroyFramebuffer(s_dev, t->tfb_rmw, NULL);
-            t->fb = t->tfb = t->fb_rmw = t->tfb_rmw = VK_NULL_HANDLE;
-        }
+        if (!target_framebuffers_retire(t)) return NULL;
         VkImageView views[2] = { t->view, d->view };
         VkFramebufferCreateInfo fbc = { .sType = VK_STRUCTURE_TYPE_FRAMEBUFFER_CREATE_INFO };
         fbc.renderPass = s_rp; fbc.attachmentCount = 2; fbc.pAttachments = views;
@@ -5228,6 +5300,7 @@ static Target *target_acquire(void) {
             if (!made) twin_off_for_run("a twin framebuffer");
         }
     }
+    t->dep_drawn = 1;
     t->lru = s_lru++;
     return t;
 }
@@ -9016,6 +9089,7 @@ typedef struct {
     int stencil_enable; uint32_t stencil_test, stencil_op;
     int fog_enable; uint32_t fog_color;
     uint32_t fbfmt;
+    uint32_t fbp;   /* the texture read depends on it: a target samples its own snapshot (#3752) */
     uint32_t fbw;   /* build_state bounds the scissor by the stride (#2193) */
     int dither_enable; int8_t dith[4][4];
     int logic_op_enable; uint32_t logic_op;   /* BL_LOGIC (#3285) */
@@ -9056,6 +9130,7 @@ static void snap_fill(StateSnap *o, int persp, int sprite) {
     o->stencil_test = g->stencil_test; o->stencil_op = g->stencil_op;
     o->fog_enable = g->fog_enable; o->fog_color = g->fog_color;
     o->fbfmt = g->fbfmt;
+    o->fbp = g->fbp;
     o->fbw = g->fbw;
     o->dither_enable = g->dither_enable;
     memcpy(o->dith, g->dith, sizeof(o->dith));
@@ -11238,10 +11313,12 @@ int gegpu_present(uint32_t fbaddr, int fmt, uint32_t stride) {
     /* Keyed by the shown image: gui.c takes the HUD mask by the image it shows, which is the
      * twin (or its supersampling resolve) while the twin is shown. The authentic depth matches it:
      * the shown image is at the render scale (s_tscale == s_scale without supersampling). */
-    if (g_ace_hud_on)
-        ace_hud_present((int)(t - s_tgts), shown, t->dep ? t->dep->img : VK_NULL_HANDLE,
-                        t->dep ? t->dep->layout : VK_IMAGE_LAYOUT_UNDEFINED, (int)SCL_W, (int)SCL_H,
-                        t->dep ? t->dep->hud_zgen : 0u);
+    if (g_ace_hud_on) {
+        const DepthEnt *dep = t->dep_drawn ? t->dep : NULL;
+        ace_hud_present((int)(t - s_tgts), shown, dep ? dep->img : VK_NULL_HANDLE,
+                        dep ? dep->layout : VK_IMAGE_LAYOUT_UNDEFINED, (int)SCL_W, (int)SCL_H,
+                        dep ? dep->hud_zgen : 0u);
+    }
     int show_w = DRAW_W * present_scale(t), show_h = FB_H * present_scale(t);
     VkImage wide = wide_compose(t, fbaddr, &show_w, &show_h);
     int pr = sdl3vk_present_image_ex((void *)(wide ? wide : shown), show_w, show_h);
@@ -12569,6 +12646,7 @@ static void gegpu_release(void) {
     for (int i = 0; i < s_tex_retired_n; i++) tex_entry_free(&s_tex_retired[i].e);
     s_tex_retired_n = 0;
     s_submit_done = s_submit_serial;   /* the device is idle: every retired copy can go */
+    fb_retire_collect();
     tex_xs_retire_collect();
     tex_hm_shutdown();
     if (s_glyphs_asked) {
