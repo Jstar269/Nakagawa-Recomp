@@ -242,7 +242,8 @@ typedef enum {
     PLAYER_UI_ANDROID_OP_BUILD,          /* build for the APK chosen (also Build again) */
     PLAYER_UI_ANDROID_OP_STOP,           /* stop the build for Android */
     PLAYER_UI_ANDROID_OP_OPEN_FOLDER,    /* show the export's folder */
-    PLAYER_UI_ANDROID_OP_CHECK_AGAIN     /* the NDK screen: look for the NDK and build again */
+    PLAYER_UI_ANDROID_OP_CHECK_AGAIN,    /* the NDK screen: look for the NDK and build again */
+    PLAYER_UI_ANDROID_OP_MORE            /* the result card: show or hide the export's folder */
 } PlayerUiAndroidOp;
 
 /* What a nickname editor control asks for (PLAYER_UI_ACTION_NICKNAME, #2197). */
@@ -556,7 +557,7 @@ typedef enum {
     PLAYER_UI_WIZARD_ACCEPT_FONTS,       /* confirm the fonts step and continue */
     PLAYER_UI_WIZARD_CYCLE_RESOLUTION,
     PLAYER_UI_WIZARD_IMPORT_FONTS,       /* open the font folder picker */
-    PLAYER_UI_WIZARD_REMOVE_FONTS,
+    PLAYER_UI_WIZARD_REMOVE_FONTS,       /* ask, as Settings > PSP fonts does */
     PLAYER_UI_WIZARD_FINISH,             /* save to the library, and launch when ready */
     PLAYER_UI_WIZARD_GO_TO_LIBRARY,
     PLAYER_UI_WIZARD_TOGGLE_DEVELOPER,
@@ -633,6 +634,7 @@ typedef struct {
     const char *font_message;
     PlayerUiNoteKind font_message_kind;
     const char *font_summary;       /* how many of the PSP fonts are the user's own */
+    bool font_imports_present;      /* there is an imported font to remove */
     bool fonts_all_own;
     /* Ready */
     bool runtime_ready;
@@ -721,9 +723,11 @@ typedef enum {
     PLAYER_UI_SETTINGS_PAGE_REMOVE_TOOLS,
     PLAYER_UI_SETTINGS_PAGE_BUILD_CACHE,
     PLAYER_UI_SETTINGS_PAGE_FONTS,
+    PLAYER_UI_SETTINGS_PAGE_REMOVE_FONTS, /* the question, over PSP fonts or the wizard (#5592) */
     PLAYER_UI_SETTINGS_PAGE_UPDATES,      /* VIEW_UPDATES: check for updates */
     PLAYER_UI_SETTINGS_PAGE_FACTORY_RESET, /* VIEW_CONFIRM_FACTORY_RESET */
     PLAYER_UI_SETTINGS_PAGE_ACCESSIBILITY, /* VIEW_ACCESSIBILITY_SETTINGS */
+    PLAYER_UI_SETTINGS_PAGE_PERFORMANCE,   /* VIEW_SETTINGS with PlayerApp.performance_page */
     PLAYER_UI_SETTINGS_PAGE_ACE,           /* VIEW_ACE_SETTINGS */
     PLAYER_UI_SETTINGS_PAGE_PROBLEM_REPORT, /* VIEW_PROBLEM_REPORT */
     PLAYER_UI_SETTINGS_PAGE_ONLINE_PLAY_CARD,   /* VIEW_ONLINE_PLAY_CARD: the consent card */
@@ -777,7 +781,9 @@ typedef enum {
     PLAYER_UI_SETTINGS_IMPORT_FONTS,       /* the folder picker, then the import */
     PLAYER_UI_SETTINGS_IMPORT_DISC_FONTS,  /* read the selected added disc's updater */
     PLAYER_UI_SETTINGS_TOGGLE_FONT_DETAILS,
-    PLAYER_UI_SETTINGS_REMOVE_FONTS,       /* remove the imported fonts */
+    PLAYER_UI_SETTINGS_REMOVE_FONTS,       /* ask whether to remove the imported fonts (#5592) */
+    PLAYER_UI_SETTINGS_KEEP_FONTS,         /* that question's Cancel */
+    PLAYER_UI_SETTINGS_CONFIRM_REMOVE_FONTS, /* its Remove fonts */
     PLAYER_UI_SETTINGS_CHECK_UPDATES,      /* open Updates and ask GitHub now */
     PLAYER_UI_SETTINGS_OPEN_UPDATES,       /* open Updates as it is (the library notice) */
     PLAYER_UI_SETTINGS_TOGGLE_UPDATE_AT_START,
@@ -790,6 +796,8 @@ typedef enum {
     PLAYER_UI_SETTINGS_FACTORY_RESET,      /* move the user data aside and start afresh */
     PLAYER_UI_SETTINGS_PSP_FONTS,          /* find a connected PSP's fonts and import them */
     PLAYER_UI_SETTINGS_OPEN_ACCESSIBILITY,
+    PLAYER_UI_SETTINGS_OPEN_PERFORMANCE,     /* Settings > Performance mode (#5339) */
+    PLAYER_UI_SETTINGS_TOGGLE_PERFORMANCE,
     PLAYER_UI_SETTINGS_CYCLE_INTERFACE_SIZE, /* Automatic, 100, 125, 150, 200% */
     PLAYER_UI_SETTINGS_CYCLE_HIGH_CONTRAST,  /* Automatic, On, Off */
     PLAYER_UI_SETTINGS_CYCLE_TEXT_SIZE,      /* Standard, Large, Larger (100, 125, 150%) */
@@ -973,6 +981,13 @@ typedef struct {
     int save_backup_keep;
     bool game_music;          /* Game page music: the open page's own clip */
     bool launcher_fullscreen;
+    /* Performance mode (#5339): whether it is on, so a row whose choice it holds says so, and
+       what its page lists: the names of the Enhanced parts it turns off, by what that saves. */
+    bool performance_mode;
+    bool resolution_native;   /* Resolution is 1x: Performance mode holds nothing there */
+    const char *performance_gpu;
+    const char *performance_gpu_memory;
+    const char *performance_cpu;
     /* Accessibility (VIEW_ACCESSIBILITY_SETTINGS): each setting's word, whether it
        is in effect, and what Automatic follows now */
     const char *interface_size;         /* "Automatic" or "125%" */
@@ -1144,6 +1159,7 @@ typedef struct {
     /* Bundled project licence documents present on disk (LICENSE, NOTICE.md, CREDITS.md),
        and the open document's lines when page == PLAYER_UI_SETTINGS_PAGE_LICENSE_DOC (#4642). */
     bool bundled_license_docs[PLAYER_UI_LICENSE_DOC_COUNT];
+    bool notices_from_about;    /* Back leaves the notices for About, not Settings */
     PlayerUiLicenseDoc license_doc_kind;
     const char *const *license_doc_lines;
     size_t license_doc_line_count;
@@ -1157,6 +1173,7 @@ typedef struct {
     const char *reset_folders[PLAYER_UI_RESET_FOLDERS];
     size_t reset_folder_count;
     int font_own_count;
+    bool font_imports_present;      /* there is an imported font to remove */
     const char *font_disc_title;    /* the selected added disc, or NULL */
     bool font_details;
     /* The display the launcher is on, in Hz; 0 when unknown (no advisory then) */
@@ -1585,6 +1602,7 @@ enum {
     PLAYER_UI_ID_ANDROID_STOP = 0x4484u,
     PLAYER_UI_ID_ANDROID_OPEN_FOLDER = 0x4485u,
     PLAYER_UI_ID_ANDROID_CHECK_AGAIN = 0x4486u,
+    PLAYER_UI_ID_ANDROID_MORE = 0x4487u,            /* Show more: the export's folder */
     PLAYER_UI_ID_TITLE_CHEATS = 0x2023u,            /* Cheats (#2639) */
     PLAYER_UI_ID_CHEATS_SWITCH = 0x4461u,           /* the panel's Cheats: On / Off */
     PLAYER_UI_ID_CHEATS_BACK = 0x4462u,
@@ -1629,7 +1647,7 @@ enum {
     PLAYER_UI_ID_SETTINGS_DEVELOPER_LOG = 0x4516u,
     PLAYER_UI_ID_SETTINGS_BACK = 0x4517u,
     PLAYER_UI_ID_SETTINGS_LICENSE_TEXTS = 0x4518u,
-    PLAYER_UI_ID_SETTINGS_CONFIRM_REMOVE = 0x4519u,
+    PLAYER_UI_ID_SETTINGS_CONFIRM_REMOVE = 0x4519u,  /* the build tools' and the fonts' */
     PLAYER_UI_ID_SETTINGS_BUILD_CACHE = 0x451Au,
     PLAYER_UI_ID_SETTINGS_SHARE_LIBRARIES = 0x451Bu,
     PLAYER_UI_ID_SETTINGS_CLEAR_LIBRARIES = 0x451Cu,
@@ -1722,6 +1740,7 @@ enum {
     PLAYER_UI_ID_CHEAT_DB_DOWNLOAD = 0x45B7u,
     PLAYER_UI_ID_CHEAT_DB_IMPORT = 0x45B8u,
     PLAYER_UI_ID_CHEAT_DB_CONFIRM = 0x45B9u,
+    PLAYER_UI_ID_SETTINGS_HELP = 0x45C8u,             /* the row's sentence above the prompts; not focusable */
     PLAYER_UI_ID_SETTINGS_SAVE_BACKUPS_DOWN = 0x45BAu,
     PLAYER_UI_ID_SETTINGS_SAVE_BACKUPS_UP = 0x45BBu,
     PLAYER_UI_ID_SETTINGS_IMPORT_DISC_FONTS = 0x45BCu,
@@ -1729,6 +1748,8 @@ enum {
     PLAYER_UI_ID_SETTINGS_DOC_LICENSE = 0x45BEu,      /* notices: open bundled LICENSE (#4642) */
     PLAYER_UI_ID_SETTINGS_DOC_NOTICE = 0x45BFu,       /* notices: open bundled NOTICE.md */
     PLAYER_UI_ID_SETTINGS_DOC_CREDITS = 0x45C1u,      /* notices: open bundled CREDITS.md */
+    PLAYER_UI_ID_SETTINGS_PERFORMANCE = 0x45E2u,      /* Settings: opens Performance mode */
+    PLAYER_UI_ID_SETTINGS_PERFORMANCE_TOGGLE = 0x45E3u, /* that page's switch */
     PLAYER_UI_ID_CONTROLLER_BUTTON_BASE = 0x4600u,   /* + the control, 0-18 */
     PLAYER_UI_ID_CONTROLLER_DEADZONE_DOWN = 0x4621u,
     PLAYER_UI_ID_CONTROLLER_DEADZONE_UP = 0x4622u,
@@ -2040,8 +2061,8 @@ PlayerUiAction player_ui_screen_steam(NkUi *ui, const PlayerUiSteamModel *model)
 
 /* Build for Android (#3956, Experimental): what it makes and that nothing is sent, the
    Nakagawa APK chosen (Choose APK), Build and Back; while it builds, what it is doing and
-   Stop build; once built, the export's folder, how to get it onto the phone and Open
-   folder; a failure in words, with the build's log. Without the NDK the dialog is one
+   Stop build; once built, Open folder, the three steps onto the phone and, behind Show
+   more, the export's folder; a failure in words, with the build's log. Without the NDK the dialog is one
    screen saying how to install it, with Check again and Back. */
 typedef enum {
     PLAYER_UI_ANDROID_CHOOSE = 0,   /* nothing built yet: choose the APK, then Build */
@@ -2060,6 +2081,7 @@ typedef struct {
     unsigned parts_done;        /* BUILDING: compile parts, when parts_total is not 0 */
     unsigned parts_total;
     const char *folder;         /* READY: the export's folder */
+    bool more;                  /* READY: the folder shows (Show more) */
     const char *problem;        /* FAILED: what the build said */
     const char *log_path;       /* FAILED: the build's log, or NULL */
     const char *blocked;        /* why Build can't start now, or NULL */

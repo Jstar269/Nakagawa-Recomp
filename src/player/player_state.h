@@ -512,6 +512,9 @@ typedef struct {
     /* PLAYER_PRESET_*: the graphics preset chosen (#2150), for Enhanced and Ace sessions
        only. Editing a row it sets makes it Custom. */
     int graphics_preset;
+    /* Performance mode (#5339), "performance_mode" in settings.json: an overlay that holds the
+       extras off while it is on. The choices it holds stay as the player made them. */
+    bool performance_mode;
     int fps_cap;          /* -1 = PSP scanout, 0 = uncapped host presentation */
     int master_volume;    /* 0..100 */
     /* Launcher accessibility (Settings > Accessibility). Reduce motion holds the
@@ -1082,6 +1085,7 @@ typedef struct {
     /* How many of the eighteen PSP fonts are the user's own, in plain words, and that count. */
     char font_summary[160];
     int font_own_count;
+    bool font_imports_present; /* there is an import to remove (nk_font_has_imports) */
 } SetupWizardState;
 
 /* A file the player turns into a private ISO once, on its conversion worker,
@@ -1287,7 +1291,8 @@ typedef enum {
     PLAYER_COVER_UNCHECKED = 0,
     PLAYER_COVER_CACHED,
     PLAYER_COVER_FETCHING,
-    PLAYER_COVER_UNAVAILABLE
+    PLAYER_COVER_UNAVAILABLE,
+    PLAYER_COVER_HELD   /* not on this device, and Performance mode downloads none (#5339) */
 } PlayerCoverArtState;
 
 struct PlayerApp {
@@ -1300,7 +1305,9 @@ struct PlayerApp {
         char detail[256];   /* a refusal's code and reason, shown small beneath it */
         char installed[16]; /* YYYY-MM-DD the installed database was written; "" when none */
         bool status_ok;     /* the result line is a success */
-        bool status_seen;   /* the page was open when the result came */
+        bool status_seen;   /* the page has shown the result */
+        bool confirm_waiting; /* a database was found or a file chosen: the page asks about it */
+        unsigned installs;  /* databases installed in this run: a game's page counts again */
         bool replace;
         bool download_available;
         bool picking;
@@ -1373,8 +1380,8 @@ struct PlayerApp {
     bool achievements_signed_in;
     /* A sign-in is on its way (main.c copies it each frame): the sign-in form's SIGN IN waits. */
     bool achievements_sign_in_pending;
-    /* Leaving the sign-in form while its sign-in is on its way abandons it: main.c ends the
-       request and drops its answer, so nothing is stored and nobody is signed in. */
+    /* The sign-in form was left while a sign-in was on its way: if it was the form's own, main.c
+       ends the request and drops its answer, so nothing is stored and nobody is signed in. */
     bool achievements_sign_in_abandoned;
     /* --view=achievements-sign-in shows the form as AGREE leaves it without turning the switch
        on: never saved, and SIGN IN is refused while it is set. A real AGREE clears it. */
@@ -1605,7 +1612,12 @@ struct PlayerApp {
     /* Settings > PSP fonts was opened from a game's page (its font note's Get fonts from my
        PSP), so Back goes to that page rather than to Settings. Any other view clears it. */
     bool fonts_page_from_title;
+    /* The third-party notices were opened from About, so Back goes there. Any other view clears it. */
+    bool notices_from_about;
     bool fonts_page_details;
+    /* "Remove the imported fonts?" is up, over the PSP fonts page or the wizard's fonts step
+       (#5592). The view under it stays, so an answer goes back to it as it was. */
+    bool asking_remove_fonts;
     /* The build whose written card shows its output lines (its session_generation; 0 for
        none), so the next build's card starts with them hidden (#5357). */
     uint64_t build_details_generation;
@@ -1677,6 +1689,8 @@ struct PlayerApp {
     char drop_long_name[96]; /* the first of them, by its file name */
     bool drop_long_pending;  /* a lone file was refused for its path; player_app_drop_show_refusal says so */
     bool drop_active;        /* between player_app_drop_begin and player_app_drop_finish */
+    bool drop_held;          /* dropped over the nickname question, which goes first (#4650) */
+    PlayerView drop_held_view; /* the view it was dropped on, where it opens afterwards */
     char drop_notice[512];
     bool drop_notice_visible; /* the library has shown it; leaving the library clears it */
     /* What a start that opens the launcher ignored on its command line (an unknown option, or a
@@ -1761,6 +1775,9 @@ struct PlayerApp {
     NkFsr1Refusal fsr1_session_refusal;
     int twin_session_preset;         /* only a preset that requested full colour for this launch */
     NkTwinRefusal twin_session_refusal;
+    int scale_session_preset;        /* only a preset that asked for more than 1x for this launch */
+    int scale_session_asked;         /* the render scale it asked for */
+    bool performance_page;           /* VIEW_SETTINGS shows its Performance mode page (#5339) */
     uint16_t render_effects;
     char render_effects_text[384];
     uint16_t render_effects_hidden;
@@ -1796,6 +1813,10 @@ struct PlayerApp {
        client that sends it (player_app_discord_tick). */
     char running_title[NK_MAX_TITLE_LEN];
     PlayerPlayMode running_play_mode;
+    /* The game that runs, or is starting, took its settings with Online play or Local play on,
+       and was not told to stop (player_app_launch_begin). */
+    bool running_online_play;
+    bool running_local_play;
     int64_t running_start_ms;      /* Unix time in milliseconds */
     NkDiscordClient discord;
     bool discord_ready;            /* discord is initialised */
@@ -2606,8 +2627,43 @@ void player_app_cycle_graphics_preset(PlayerApp *app, int direction);
    Authentic session, or Custom, leaves `config` as it is. */
 void player_session_apply_graphics_preset(const PlayerSettings *settings, bool enhanced,
                                           NkRuntimeConfig *config);
-/* The library's value for an Enhanced part as an Enhanced or Ace session uses it: the chosen
-   preset's where it sets the part, else the library's own (settings->enhanced.part). */
+/* Performance mode (#5339): one switch for slower devices. While it is on every session,
+   Authentic included, draws at 1x, the Enhanced parts player_performance_part_saving names are off
+   for every game (a game's own choice and the preset's included), and the launcher holds its
+   motion, background pictures, music and sounds and downloads no covers. It changes no other
+   setting: what a session or the launcher uses is resolved from the choices and this switch, so
+   turning it off brings back every choice, one made meanwhile included. It removes optional work
+   only: the game's timing, frame pacing, VSync and window stay, and so do Ace's own parts and its
+   60 FPS game logic. */
+typedef enum {
+    PLAYER_SPARES_NOTHING = 0,  /* Performance mode leaves the part as the player set it */
+    PLAYER_SPARES_GPU,
+    PLAYER_SPARES_GPU_MEMORY,
+    PLAYER_SPARES_CPU,
+    PLAYER_SPARES_COUNT
+} PlayerPerformanceSaving;
+/* What turning an Enhanced part off saves, as Settings > Performance mode lists it. A part this
+   build adds is held off, as graphics work, until it is named here. */
+PlayerPerformanceSaving player_performance_part_saving(int part);
+/* The names of the parts that save `saving`, "A, B and C" in the parts' order. False, with out
+   empty, when there is none or it does not fit. */
+bool player_performance_part_names(PlayerPerformanceSaving saving, char *out, size_t cap);
+/* Performance mode is on and holds this part off. */
+bool player_settings_performance_holds_part(const PlayerSettings *settings, int part);
+/* The Resolution row's scale as a session without a preset runs it. */
+int player_settings_render_scale(const PlayerSettings *settings);
+void player_app_toggle_performance_mode(PlayerApp *app);
+/* Settings > Performance mode, a page of VIEW_SETTINGS; any change of view closes it. */
+void player_app_open_performance_page(PlayerApp *app);
+/* The launcher's extras as they are in effect: the player's choice, off in Performance mode. */
+bool player_app_ui_sounds_on(const PlayerApp *app);
+bool player_app_launcher_music_on(const PlayerApp *app);
+bool player_app_launcher_game_music_on(const PlayerApp *app);
+/* Covers may be downloaded. Covers already on this device show whenever the setting is on. */
+bool player_app_cover_downloads_on(const PlayerApp *app);
+/* The library's value for an Enhanced part: the chosen preset's where it sets the part, else the
+   library's own (settings->enhanced.part). A session also applies Performance mode
+   (player_play_resolve); the pages show this value, the choice it holds. */
 int player_settings_library_part(const PlayerSettings *settings, int part);
 void player_app_set_fps_cap(PlayerApp *app, int cap);
 void player_app_cycle_fps_cap(PlayerApp *app, int direction);
@@ -2782,8 +2838,8 @@ const PlayerTitlePlay *player_settings_title_play(const PlayerSettings *settings
  * the pages and the log agree. */
 void player_play_resolve(const PlayerSettings *settings, const char *disc_id,
                          PlayerPlayResolved *out);
-/* The render scale an Enhanced or Ace session runs at: the graphics preset's where one is chosen,
- * else the Resolution row's (player_session_apply_graphics_preset). */
+/* The render scale an Enhanced or Ace session runs at: 1x in Performance mode, else the graphics
+ * preset's where one is chosen, else the Resolution row's (player_session_apply_graphics_preset). */
 int player_settings_enhanced_render_scale(const PlayerSettings *settings);
 /* The supersampling factor a launch uses for the part's value `value` at `render_scale`: 0, 2 or
  * 4. Plain 4x at a render scale of PLAYER_SSAA_GUARD_SCALE or more is 2 (about 16 times the
@@ -3565,6 +3621,11 @@ bool player_app_fonts_import_from_psp_roots(PlayerApp *app, const char *const *r
    .pgf files to the device and choose them, and no PC is named (#4034). */
 const char *player_psp_fonts_not_found_text(NkHostKind host);
 bool player_app_fonts_remove_imports(PlayerApp *app);
+/* Remove imported fonts asks first (#5592): the question, whether it is up, and its answer. Only
+   an answer of true removes the fonts. */
+void player_app_ask_remove_fonts(PlayerApp *app);
+bool player_app_asking_remove_fonts(const PlayerApp *app);
+void player_app_answer_remove_fonts(PlayerApp *app, bool remove);
 void player_app_refresh_font_status(PlayerApp *app);
 
 /* Package build actions */
@@ -3903,7 +3964,13 @@ bool player_app_apply_android_export_outcome(PlayerApp *app);
    ("ANDROID_NDK_MISSING: ..."); *rest (optional) gets the plain sentence after it. NULL, *rest
    the whole message, when the message starts with no code the player knows. */
 const char *player_android_export_code(const char *message, const char **rest);
+/* The third-party notices with the build tools there are, read from disk now; false, with an
+   error card, when they cannot be read. A device that never builds shows its documents alone. */
 bool player_app_open_prerequisite_about(PlayerApp *app);
+/* The same from About, where Back and the error card's button then return. */
+bool player_app_open_notices_from_about(PlayerApp *app);
+/* Back on the notices: an open document closes, else the page they were opened from shows. */
+void player_app_close_notices(PlayerApp *app);
 /* Asks the main loop to open the downloaded tools' licence texts folder. Asks
    nothing, and returns false, when the per-user data folder can't be found. */
 bool player_app_request_open_folder(PlayerApp *app, const char *path);

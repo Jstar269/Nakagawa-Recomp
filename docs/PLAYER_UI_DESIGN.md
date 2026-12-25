@@ -63,8 +63,8 @@ record, or when a pair falls below its [contrast](#contrast) target and is not a
 | `paper` | `#F5F7FA` | primary text |
 | `muted` | `#9AA4B2` | secondary text (7.6:1 on the ground) |
 | `dim` | `#6B7684` | disabled text, disabled switch knobs and footnotes (4.2:1, not for body text) |
-| `accent_dark` | `#6B9FF0` | the brand blue, the website's dark accent: focus ring, primary button, active tab rule, toggles, sliders, progress; as a ring 7.2:1 on the ground, 6.7:1 on `surface_raised`, 6.1:1 on `surface_high`, 3.7:1 on the scrim over a white frame, 4.4:1 over the brightest wave |
-| `focus` | `#6B9FF0` | the focus ring (`nk_ui_focus_ring` draws this field); the same value as `accent_dark`, kept as its own field |
+| `accent_dark` | `#6B9FF0` | the brand blue, the website's dark accent: focus ring, primary button, active tab rule, toggles, sliders, progress; as a ring 7.2:1 against its dark edge, whatever is under it (see [Focus](#focus)) |
+| `focus` | `#6B9FF0` | the focus ring (`nk_ui_focus_ring` draws this field); the same value as `accent_dark`, kept as its own field; its dark edge is `surface`, 19.2:1 on a white picture |
 | `ink` | `#10151C` | text on an accent fill (6.8:1 on `accent_dark`) |
 | `accent_hover` | `#8FB8F2` | primary button under the pointer, the website's mark blue (ink on it 9.0:1) |
 | `accent_pressed` | `#4F86DC` | pressed primary button (ink on it 5.0:1) |
@@ -142,9 +142,27 @@ Labels, chips and eyebrows are drawn in caps (`nk_ui_caps`); the words stay sent
 ### Focus
 
 - The ring is drawn by the core outside the focused element, so the layout never moves when focus moves: 3 px
-  `accent_dark`, 3 px gap, radius = the element's radius + 6. It is a Clay floating element on the control, drawn
-  over everything else and clipped like the control, so a control half scrolled out of a list shows half a ring
+  `focus`, 3 px gap, radius = the element's radius + 6, and a dark edge: the gap and 1 px outside the accent are filled
+  with `surface`. It is drawn as Clay floating elements on the control, over everything else and clipped like the control, so a control half scrolled out of a list shows half a ring
   (`test_focus_ring_floats` in `tests/native/test_nk_ui_core.c`).
+- The dark edge keeps the ring at 4.5:1 or more on any ground (#4573). It is counted by what touches what:
+  - The accent touches only its dark edge, inside and outside: 7.2:1 on a wave, a panel, a picture or anything else.
+  - On a light picture the edge must also stand out from the picture: 19.2:1 on white.
+  - On a black picture or a panel the edge disappears and the accent is seen against the ground: 7.8:1 on black,
+    6.7:1 on `surface_raised`, 6.1:1 on `surface_high`.
+
+  Past the edge, the brightest wave is 4.4:1 from the accent, and on a middle grey neither colour alone reaches 4.5:1;
+  there the ring is told by its own two colours. The ring reaches 7 px out, inside the 8 px
+  (`NK_UI_FOCUS_RING_OUTSET`) that a scroll shows around a control. At every scale the edge,
+  the accent and the gap are each a whole number of device pixels, at least one, counted from the control's drawn edge.
+  The gap therefore never covers the control's own edge, and a primary button, which has the accent's own colour, never
+  joins its ring; at half size, 640x480, the three are 1, 2 and 1 pixels, the whole 8 px. `test_focus_ring_contrast` in
+  `tests/native/test_launcher_secret.c` computes the figures from the colours of every launcher theme and checks the
+  edge and the gap round a primary button at eight window sizes, at every width from 640 to 1279 and at every display
+  scale from 100 to 400 %; `test_focus_ring_shows_whole` in
+  `tests/native/test_player_screens.c` checks lists' first and last rows and the library's tiles. The game's own
+  dialogs, save list and keyboard (`ace_ui.c`) draw no ring: the
+  chosen button, row or key has an accent fill and edge on their own panel, at least 4.5:1 over a white picture.
 - The ring is one element whichever control has it, so when focus moves Clay sees it change parent and eases it
   across over `NK_UI_MOTION_FAST`. A control that was not on screen in the last frame, a new page's, gets a new ring
   at once rather than one flying in from the last page (`test_focus_ring_moves`).
@@ -195,8 +213,11 @@ the innermost first, each to show what the one inside it shows of the control. A
 it, such as its card (`nk_ui_focus_shows`): focus moved to it then shows the whole element where it fits, else the
 control and as much of the element above it as fits. What lies above a page's first
 control takes no focus, so a move or Tab to that control shows the page's top with it when both fit, and Up from there,
-whether it leaves the page or finds nothing, scrolls the page to its top (#5337). A click shows the control alone, so
-it stays under the pointer. A move is judged on the layout
+whether it leaves the page or finds nothing, scrolls the page to its top (#5337). A click never moves a page whose
+control is whole in view, though the ring around it is cut (`nk_ui_focus_press`), and a layout that moves the control
+after it, as a card that appears above does, is followed so the control stays under the pointer (#4833), or whole in
+view where the same layout made the view too short for that (a window or text size change); a control the
+edge cuts is shown alone. A move is judged on the layout
 before it, and a page that describes its focused control changes height with the focus, so the two layouts after a
 focus change bring the focused control into view again where they put it (`NK_UI_FOCUS_REVEAL_FRAMES`). Later, a
 page can still change shape under the focused control on its own (a card appears above it, or a library refresh
@@ -205,6 +226,16 @@ view is scrolled back into view, focus unchanged, while one the user scrolled aw
 When the focused control itself goes (a card replaced or removed under it) or turns off, focus falls back to the
 page's default control, else its first one that is not destructive, and that control is scrolled into view as a
 move would scroll it.
+
+A page opens at its top, its first line in view, whichever control its first focus is on (#4817): when the page
+changes, the player calls `nk_ui_open_page`, which puts every container at its top and leaves the first focus where
+it is, below the edge or not, until the user moves or presses. Coming back to a page is the exception: the control the
+user left it by is scrolled into view (`nk_ui_focus_return`). What goes on below the edge shows a scroll bar, a card
+page's card included. A card page whose buttons would lie under the edge keeps them in a foot that does not scroll
+(`scr_flow_begin_footed`, `scr_flow_foot`), and Down takes each row of the card, cut off or not, before the foot. The
+running build's card is the one page that opens elsewhere: it follows its newest line of output.
+Page Up and Page Down (the pad's triggers) scroll a card page's card where the page has no other use for them.
+
 The pad's right stick scrolls without moving focus, up to 1200 px a second in proportion to the push
 (`NK_UI_EV_SCROLL`): the innermost container around the focused control that has room that way, or the largest one on
 the screen when the focus is in none that scrolls, and never a page behind a card. The next move brings the focus back
@@ -265,7 +296,7 @@ not from constants. At a larger text size:
   would not fit beside it (the tab names the page);
 - the prompt bar's hint ends in an ellipsis in the room the prompts leave;
 - a page body (Library, title page, Settings, About) or a flow card taller than the room between the bars scrolls
-  there, and a control taking focus scrolls into view. The title page's body scrolls at any text size, because what
+  there, over the card's foot where it has one, and a control taking focus scrolls into view. The title page's body scrolls at any text size, because what
   a game's page shows varies (#2245); the screen tests check that its fullest form scrolls at 1280x720 with the
   prompt bar whole.
 
@@ -564,7 +595,9 @@ untested one included, has no such line. Building stays possible (#5355).
 One action row on the column's left edge has 52 px buttons (the primary action, PLAY when
 the package is ready, STARTING… while the launch starts, STOP GAME while a game runs, PLAY MODE beside it
 for a game with Ace, then SAVES (the
-[Saves](#saves-built) dialog), CHEATS for a disc the user added (the [Cheats](#cheats-built) dialog) and BACK), and the WHAT TO EXPECT card. A game nothing is known about (no record, no words, no tier) has no card: one `BODY_S` `muted`
+[Saves](#saves-built) dialog), CHEATS for a disc the user added (the [Cheats](#cheats-built) dialog) and BACK) and,
+last and 44 px, BUILD FOR ANDROID (EXPERIMENTAL) on a PC (the [Build for Android](#build-for-android-built) dialog),
+which shows there without scrolling (#4915), and the WHAT TO EXPECT card. A game nothing is known about (no record, no words, no tier) has no card: one `BODY_S` `muted`
 line right under the action row says "No test results yet. This game may not start.", except while the game runs
 (#4320). The card's eyebrow carries a player tier chip (PERFECT and PLAYABLE `ready`, IN-GAME
 and MENU `info`, TITLE SCREEN `warning`, WON'T BOOT `error`; no chip for a result without a tier). Below it come
@@ -582,8 +615,7 @@ original game as released ([ENHANCEMENT_CONTRACT.md](ENHANCEMENT_CONTRACT.md#9-d
 section 9). When the switch is saved on but the package is gone, the card stays and says why in `error`, and the
 primary action reads ENHANCEMENT UNAVAILABLE. A package file for this game that is not used has one `BODY_S` `warning`
 line at the end of the card, which says why; it never blocks the game (#4965). Under the cards, one row that wraps at a larger text size: ADD TO
-STEAM (the [Add to Steam](#add-to-steam-built) dialog), BUILD FOR ANDROID (EXPERIMENTAL) (the
-[Build for Android](#build-for-android-built) dialog, on a PC), REPORT A PROBLEM, and REMOVE FROM LIBRARY (a `DANGER`
+STEAM (the [Add to Steam](#add-to-steam-built) dialog), REPORT A PROBLEM, and REMOVE FROM LIBRARY (a `DANGER`
 button). ADD TO STEAM, BUILD FOR ANDROID and REMOVE FROM LIBRARY are for a disc the user added and are left off the showcase demos;
 ADD TO STEAM is also left off a disc whose ID is not letters, digits, `-` and `_`, which a shortcut cannot name.
 REMOVE FROM LIBRARY is also left off while that game starts or runs, a package builds or a disc is being copied.
@@ -746,7 +778,7 @@ only that sentence in `warning` and BACK. Back closes the card. Prompt bar: MOVE
 
 ### Build for Android (built)
 
-BUILD FOR ANDROID (EXPERIMENTAL) on the title page, after ADD TO STEAM, opens a flow card, 640 px wide, over it
+BUILD FOR ANDROID (EXPERIMENTAL) on the title page, last in the action row, opens a flow card, 640 px wide, over it
 (#3956). It is offered for a disc the user added, on a PC; the Android app has no such button. The build is
 [`nk_cli.py build-package --target android`](ANDROID_DEVELOPMENT.md#build-the-package-on-the-pc-experimental), the
 stock package only, written to `<user data>/exports/android/<DISC_ID>`. The eyebrow is BUILD FOR ANDROID
@@ -771,8 +803,10 @@ the library when the game has left it. The build never shows the PC build's card
 or joins the build queue; a build tools download it needs comes first, and the build for Android starts when it ends.
 When it is written, a card leads the dialog, right under the game's name and in place of the line about what the
 build makes, so its steps are on screen at 150 % text in the minimum window: ANDROID BUILD READY in `LABEL_S`
-`ready`, the export's folder in `DATA`, how to put it on the device (copy its `.nkandroid` file there and choose
-Choose exported file on the game's page, then Import and play), and a small OPEN FOLDER button, which then has the focus. The APK box and the buttons follow it. A refusal is one `warning` line with what the build said, then
+`ready`, OPEN FOLDER (`PRIMARY`, which then has the focus) and SHOW MORE, then three numbered `BODY_S` steps (copy
+the `.nkandroid` file to the device, open the game there, use Choose exported file and then Import and play). SHOW
+MORE adds the export's folder, whole, in `DATA`, and becomes SHOW LESS (#5359). The APK box follows, and the row of
+buttons stays in the card's foot. A refusal is one `warning` line over the buttons with what the build said, then
 where its log is (`logs/build_<DISC_ID>_android.log`), with BUILD focused to try again.
 
 Without the Android NDK (`ANDROID_NDK_MISSING`, or `ANDROID_NDK_UNUSABLE` for one that doesn't run) the card is one
@@ -785,7 +819,7 @@ BACK.
 
 CHEATS on the title page, between SAVES and BACK, opens a flow card, 720 px wide, over it (#2639). The button is
 there for a disc the user added, not for the showcase demos, and reads "CHEATS (2 ON)" while the Cheats setting is on
-and a start would apply cheats. The eyebrow is CHEATS with an `accent_dark` diamond, then the game's name in `TITLE`
+and a start would apply cheats. The eyebrow is CHEATS (EXPERIMENTAL) with an `accent_dark` diamond, then the game's name in `TITLE`
 and one `BODY_S` `muted` line saying where the list is from ("From your file cheats/*DISC_ID*.ini.", or the cheat
 database) and that a change applies the next time the game starts; a game with no cheat file gets where to put one
 instead. A `warning` line follows when the file or the saved choices cannot be used. The next `BODY_S` line says
@@ -884,16 +918,33 @@ an ON track turns `accent_pressed` and an OFF track's edge turns `muted`; the re
 switch colours and draws the 4 px white focus ring between 2 px black keylines. Touch hides the focus ring.
 Choices with more states, including Automatic, keep their buttons.
 
-The SETTINGS tab (#1302) has two cards. GAME contains Resolution, VSync, Game fullscreen, Scaling, Play mode
-and Auto save backups (Off or 1–20 backups per game). LAUNCHER AND SOUND contains Game volume, Launcher
+The SETTINGS tab (#1302) has two cards. GAME contains Resolution, VSync, Game fullscreen, Scaling, Play mode,
+Auto save backups (Off or 1–20 backups per game) and Performance mode. LAUNCHER AND SOUND contains Game volume, Launcher
 fullscreen, Accessibility, Menu sounds, Controls, Check for updates, Launcher music, Music volume and Game page
 music, then the controller and saves folder captions. CHECK FOR UPDATES opens the Updates card and asks GitHub
 (see [network use](SETUP.md#network-use)). Left and Right go to the row beside in the other card, which each
 row names (`nk_ui_focus_beside`): a name that wraps at a larger text size sets the two cards' rows unevenly, and
 the page may have scrolled that row out of view, yet the move never lands on the row above or on the top bar.
+A switch leaves most of its cell empty, so its name takes that room before it wraps.
+
+A line between the page and the prompt bar says in one sentence what the row the player is at does (#4546), in
+`BODY_S` `muted` on `surface_raised`, as wide as the cards. The page's heading sentence already says that game settings
+apply the next time a game starts, so a row's sentence says when only where that is not plain (Game volume, in the
+launcher's card). The sentence is that of the row with focus; a pointer that moves over a row, its name included,
+shows that row's until it leaves or a key or pad press ends its say (`nk_ui_pointer_at`). It changes at once, with no
+animation. The page's own buttons and the tabs say nothing. Under touch, which shows no focus, the line is empty until
+a row is touched and then keeps that row's sentence until the player leaves the page. The line is always as tall as
+its tallest sentence at the current width and text size, so the page never moves when the sentence changes. Each row
+passes its sentence to `settings_row` or `settings_level_row`; `test_settings_main_help` in
+`tests/native/test_player_screens.c` finds the rows on the laid-out page and fails for one with no sentence or with
+one that is not its control's in the catalog, and for a row the line pushes out of view.
+
 Below the cards are DONE (saves and returns to the Library), ONLINE AND DEVELOPER,
 THIRD-PARTY NOTICES and BUILD TOOLS AND CACHE (#1306: the share libraries switch, CLEAR SHARED LIBRARY CACHE and
 REMOVE BUILD TOOLS); the online options, the notices, build tools and cache and the removal check are dialog cards.
+REMOVE IMPORTED FONTS (#5592), a `DANGER` button on PSP fonts and on the setup wizard's fonts step, opens one shared
+question: what goes, that it can be imported again, and CANCEL (focused) beside REMOVE FONTS. Back is CANCEL. An answer
+returns to the same page or step. The button is disabled while no font is imported.
 A warning about the settings file or the launcher window (#4796) shows on every Settings page while its cause stands
 (#4797). On Android the online options name Online play ONLINE PLAY (EXPERIMENTAL) (#5043); a server host too wide
 for the button beside that name goes into the row's sentence.
@@ -1040,10 +1091,30 @@ say affected frames used normal scaling, since another size can still work. Full
 failures name the missing colour/depth copy capability, failed startup or failed extra-buffer
 allocation (by the GPU or the software renderer, including a GPU refusal followed by a software
 fallback) and say native colour is used; a reason this launcher does not know still says Full
-32-bit colour could not be used. When both fail, both complete messages appear as
+32-bit colour could not be used. When the GPU renderer does not start, the software renderer draws
+at 1x, and the panel names the scale the preset asked for; without Vulkan FSR 1 did not run either.
+When several fail, every complete message appears as
 paragraphs in the existing wrapping and scrolling detail panel. These are session notes, never
 edits to the saved preset, and a fresh launch clears them. A title's explicit off switch and
 Authentic mode suppress a refusal note for an unrequested part.
+
+PERFORMANCE MODE (#5339) opens a page of its own with one switch and the list of what it turns off, by what that saves:
+graphics work, graphics memory, processor work and launcher work. The Enhanced options in the list come from
+`player_performance_part_saving`, which also decides what is held, so the page and the launch cannot disagree. The mode
+is an overlay: it stores only `performance_mode` in the settings file and never writes a choice it holds, so turning it
+off brings every choice back. While it is on:
+
+- every session, Authentic included, draws at 1x, and each listed Enhanced option is off, a game's own choice and the
+  preset's included;
+- the launcher runs as with MOTION on, without background pictures, launcher music, menu sounds or game page music, and
+  downloads no covers (covers already on the device stay);
+- the held rows still show and change the player's choice. On the Settings page they read, for example, `ON (HELD)`, and
+  the page's line says why; on the other pages the option's sentence says so.
+
+CRISP SYSTEM TEXT, the SPEED READOUT, the GAME BADGE and LOADING SPEED stay as set, because they cost a running game
+next to nothing. Ace's own options and its 60 FPS game logic stay too, and the page says that they can slow a game down.
+VSync, frame pacing, scaling and the window are not extras and do not change.
+
 Left and Right change a focused value, while Q and E or the controller shoulders switch Enhanced tabs. Every change is saved as it is made. Below a 680 px tall window the `SETTINGS` heading is left out (the tab names the
 page). At 960 x 540 with 100% text both cards open whole and the page buttons under them come into view as the
 page scrolls (moving focus to them scrolls it); a larger text size also scrolls the cards' last rows. The proposed whole-Settings tabbed layout below remains a design that is not built:
@@ -1077,7 +1148,8 @@ cheat database. Nothing was changed."), `muted` while a download or a check runs
 `CAPTION` `muted` line under it ("Detail: CHEAT_DB_NOT_A_DATABASE: ..."), never part of the explanation. The consent
 text sits right above the buttons it is about. The row is DOWNLOAD (the primary action, the default focus), USE MY OWN
 FILE and BACK, left to right; where the build cannot download, USE MY OWN FILE is the primary one. A result is not
-repeated on the next visit to the page. The confirmation page (source, maintainer and licence, then DOWNLOAD or IMPORT
+repeated on the next visit to the page; one that arrives while another view covers the page, and the question about
+a source found or a file chosen meanwhile, wait until the page shows. The confirmation page (source, maintainer and licence, then DOWNLOAD or IMPORT
 and CANCEL) keeps CANCEL as the default focus.
 
 ### Controller settings (built)
@@ -1329,9 +1401,8 @@ wording, do not exist yet.
 - Aim for 4.5:1 for small text. Over the brightest wave, `muted` reaches 4.6:1 in Standard and 4.5:1 in the
   Wave theme. Love All uses `paper` for its credits note to meet the target in both. See [Contrast](#contrast)
   for the Standard theme's measured pairs and known shortfalls.
-- Focus ring 7.2:1 on the ground, at least 6.1:1 on any surface, 4.4:1 over the brightest wave point and 3.7:1 on
-  the scrim over a white game frame; high-contrast focus for any background, from Settings > Accessibility or a
-  Windows contrast theme.
+- Focus ring 7.2:1 against its dark edge on any ground, and that edge 19.2:1 on a white picture (see
+  [Focus](#focus)); a stronger high-contrast ring from Settings > Accessibility or a Windows contrast theme.
 - Targets are at least 44 px high, except small controls (`NK_UI_BUTTON_SMALL`, 34 px at 100% text). A control
   is small by one rule: it acts on one row or item of a list, pages a list, or is a secondary button beside a
   card's main actions or on a notice. A screen's or card's main actions are at least 44 px high, as are the value buttons of
@@ -1374,7 +1445,7 @@ for the launcher (see [`ACCESSIBILITY.md`](../ACCESSIBILITY.md#what-we-aim-for))
 | --- | --- | --- |
 | Normal text | 4.5:1 | every role under 24 px, or under 18.66 px (14 pt) in a bold face |
 | Large text | 3:1 | 24 px and up, or 18.66 px and up in a bold face; the test counts Geist SemiBold and Chakra Petch Bold as bold |
-| Focus indicator | 3:1 | the ring against what is around it |
+| Focus indicator | 4.5:1 | the ring against what it touches; WCAG asks 3:1 |
 | Selection edge | 3:1 | the edge that marks a current value without the accent, against what is around it |
 
 Sizes are logical px at the 100% text size; a larger text size only makes text larger. A pair's kind comes from the
@@ -1383,8 +1454,7 @@ smallest role the record lists for it, so a pair used for both headings and capt
 How the backgrounds are measured:
 
 - A colour with alpha is composited over what it is drawn on before measuring, channel by channel in sRGB bytes
-  as `nk_ui_composite_luminance` does. The worst case is used: `art_scrim` under a badge over a white picture, and
-  `scrim` over a white game frame under the in-game overlay.
+  as `nk_ui_composite_luminance` does. The worst case is used: `art_scrim` under a badge over a white picture.
 - Text on the ground can sit over the waves or the library backdrop. Their brightness is capped at a luminance of
   `NK_UI_WAVES_LUMINANCE_MAX` (`nk_ui_waves_compute_cap`, `nk_ui_backdrop_scrim`), so the record measures the
   ground pairs a second time against a background of exactly that luminance (`wave_limit`).
@@ -1517,7 +1587,7 @@ It calculates contrast for the listed pairs and checks that:
 
 Colours are `#RRGGBB`, or `#RRGGBBAA` when not opaque. In `backgrounds`, `colour` names a colour above, `over`
 composites it over another colour, and `luminance` names the metric that gives a background by its luminance alone.
-In `pairs`, `kind` `text` lists the type `roles` drawn there; `focus` and `edge` are held to 3:1.
+In `pairs`, `kind` `text` lists the type `roles` drawn there; `focus` is held to 4.5:1 and `edge` to 3:1.
 
 <!-- player-ui-tokens -->
 ```json
@@ -1609,7 +1679,8 @@ In `pairs`, `kind` `text` lists the type `roles` drawn there; `focus` and `edge`
     {"name": "NK_UI_RADIUS_PILL", "source": "src/ui/nk_ui_theme.h", "value": 999, "role": "radius: fully round ends, clamped to half the height"},
     {"name": "NK_UI_BORDER_HAIRLINE", "source": "src/ui/nk_ui_theme.h", "value": 1, "role": "edge width, px"},
     {"name": "NK_UI_FOCUS_RING_WIDTH", "source": "src/ui/nk_ui_theme.h", "value": 3, "role": "focus ring width, px"},
-    {"name": "NK_UI_FOCUS_RING_GAP", "source": "src/ui/nk_ui_theme.h", "value": 3, "role": "gap between an element and its ring, px"},
+    {"name": "NK_UI_FOCUS_RING_GAP", "source": "src/ui/nk_ui_theme.h", "value": 3, "role": "gap between an element and its ring, in the ring's edge colour, px"},
+    {"name": "NK_UI_FOCUS_RING_EDGE", "source": "src/ui/nk_ui_theme.h", "value": 1, "role": "the ring's dark edge outside the accent, px"},
     {"name": "NK_UI_FOCUS_HC_RING_WIDTH", "source": "src/ui/nk_ui_theme.h", "value": 4, "role": "high-contrast white ring width, px"},
     {"name": "NK_UI_FOCUS_HC_KEYLINE", "source": "src/ui/nk_ui_theme.h", "value": 2, "role": "high-contrast black keyline width, px"},
     {"name": "NK_UI_FOCUS_RING_OUTSET", "source": "src/ui/nk_ui_theme.h", "value": 8, "role": "how far the wider ring reaches outside its control; a scroll into view shows this much around it, px"},
@@ -1694,7 +1765,7 @@ In `pairs`, `kind` `text` lists the type `roles` drawn there; `focus` and `edge`
     {"name": "accent_pressed_fill", "colour": "accent_pressed", "role": "pressed primary button"},
     {"name": "log_box", "colour": "log_box_build", "role": "the build and developer log boxes"},
     {"name": "badge_over_white_art", "colour": "art_scrim", "over": "#FFFFFF", "role": "a badge over the brightest possible title art"},
-    {"name": "scrim_over_white_frame", "colour": "scrim", "over": "#FFFFFF", "role": "the in-game overlay's scrim over a white game frame"},
+    {"name": "white_picture", "colour": "hc_ring_white", "role": "the brightest possible picture beside a focus ring"},
     {"name": "art_tint_0", "colour": "art_tint_0", "role": "a title's art panel"},
     {"name": "art_tint_1", "colour": "art_tint_1", "role": "a title's art panel"},
     {"name": "art_tint_2", "colour": "art_tint_2", "role": "a title's art panel"},
@@ -1750,11 +1821,10 @@ In `pairs`, `kind` `text` lists the type `roles` drawn there; `focus` and `edge`
     {"text": "muted", "on": "art_tint_1", "kind": "text", "roles": ["MICRO"], "where": "the art placeholder's caption"},
     {"text": "muted", "on": "art_tint_2", "kind": "text", "roles": ["MICRO"], "where": "the art placeholder's caption"},
     {"text": "muted", "on": "art_tint_3", "kind": "text", "roles": ["MICRO"], "where": "the art placeholder's caption"},
-    {"text": "focus", "on": "ground", "kind": "focus", "where": "the ring around a control on the page (nk_ui_focus_ring)"},
-    {"text": "focus", "on": "wave_limit", "kind": "focus", "where": "the ring over the brightest waves or backdrop allowed"},
-    {"text": "focus", "on": "panel", "kind": "focus", "where": "the ring around a control in a card, dialog or bar"},
-    {"text": "focus", "on": "control", "kind": "focus", "where": "the ring beside a focused or hovered neighbour"},
-    {"text": "focus", "on": "scrim_over_white_frame", "kind": "focus", "where": "the overlay's ring where it meets the scrim over a white game frame"},
+    {"text": "focus", "on": "ground", "kind": "focus", "where": "the ring against its dark edge, on any ground (nk_ui_focus_ring)"},
+    {"text": "surface", "on": "white_picture", "kind": "focus", "where": "the ring's dark edge against the brightest picture"},
+    {"text": "focus", "on": "panel", "kind": "focus", "where": "the ring where its edge disappears into a card or bar; the chosen button or row of the game's dialogs (ace_ui.c)"},
+    {"text": "focus", "on": "control", "kind": "focus", "where": "the ring where its edge disappears into a control; the chosen key beside its neighbours (ace_ui.c)"},
     {"text": "hc_ring_white", "on": "hc_keyline", "kind": "focus", "where": "the high-contrast ring between its keylines (nk_ui_focus_ring)"},
     {"text": "muted", "on": "off_track", "kind": "edge", "where": "OFF switch knob"},
     {"text": "accent_pressed", "on": "pressed", "kind": "edge", "where": "a held ON switch's track"},

@@ -1557,7 +1557,7 @@ Available options:
 - `--user-data-root <path>`: Override the target per-user data directory (default: `%LOCALAPPDATA%`, then `%APPDATA%`, under `Nakagawa\data` on Windows; `~/Library/Application Support/Nakagawa/data` on macOS; `$XDG_DATA_HOME/Nakagawa/data` or `~/.local/share/Nakagawa/data` on other POSIX systems, or an earlier install's own folder, as **Where your data lives** says).
 - `--json`: Emit a machine-readable report of the outcome for each file, and of each slot's status.
 
-The import copies each accepted file into the per-user cache and writes `manifest.json` with `schema_version: 2` and an ISO 8601 UTC `import_time`. Generic files remain in `files`; indexed Latin files are listed in `latin_indices` with their index, size, SHA-256, user source, and reader version. The originals are not touched. Re-importing is idempotent, and entries not changed by the new run are retained:
+The import copies each accepted file into the per-user cache and writes `manifest.json` with `schema_version: 2` and an ISO 8601 UTC `import_time`. Generic files remain in `files`; indexed Latin files are listed in `latin_indices` with their index, size, SHA-256, user source, and reader version. The originals are not touched. Each font is written through to the disk before the manifest names it. When a listed font gets new bytes, its entry names them too (`next_size`, `next_sha256`) until the import ends, so a crash in between leaves a font that the manifest still vouches for. After a crash the entry keeps both until a later import. A removal takes a font out of the manifest before it deletes the file. Imports and removals, in the player and on the command line, hold `.font-cache.lock` in the cache folder, so only one runs at a time. Re-importing is idempotent, and entries not changed by the new run are retained. An import stops and changes nothing when `manifest.json` is there but can't be read (try again) or is damaged (remove the imported fonts, then import them again):
 
 ```text
 <user data>/fonts/v2/
@@ -1586,7 +1586,7 @@ To verify that system fonts are in place:
 3. **Player settings:** **Settings > PSP fonts** shows whether games use your fonts, stand-ins or a mixture. **Show details** lists the files and their fallbacks. **Get fonts from a game disc** starts the [Experimental updater import](#your-own-firmware). The existing options are under **Other ways**.
    - **GET FONTS FROM MY PSP** imports the fonts straight from a PSP connected by USB. It finds the PSP's system storage shown as a USB drive (a `font` folder at the drive's root, next to its `kd` and `vsh` folders; see [Copying the fonts from your PSP](#copying-the-fonts-from-your-psp)), or the `NAKAGAWA/fonts` folder that Nakagawa Font Copy fills on the Memory Stick. It looks at the root of every fixed or removable drive on Windows, in each folder of `/Volumes` on macOS, and in `/media`, `/media/<name>`, `/run/media/<name>` and `/mnt` elsewhere. It only lists folders, and nothing leaves the computer. When it finds no PSP, the page says what to do.
    - **CHOOSE FONT FILES** opens a file picker; the import reads every `.pgf` file in the folder of the files you pick.
-   - **REMOVE IMPORTED FONTS** removes the imports.
+   - **REMOVE IMPORTED FONTS** asks first, then removes the imports. It is off while there is nothing to remove.
 
    Each button reports its outcome on that page. The setup wizard has no fonts step: its steps are Welcome, Developer, Game and Verify, so import your fonts on this Settings page after it. The page works with a keyboard, a mouse or a controller.
 4. **Game page:** when a game starts in Authentic and any of the 18 fonts is a stand-in or a replacement, its page says "Text uses stand-in fonts. For the original look, get the fonts from your PSP." with **GET FONTS FROM MY PSP**, which opens **Settings > PSP fonts** and looks for a connected PSP, and **HIDE**, which hides the line for that game for good. On Android the first button is **CHOOSE FONT FILES**, which opens **Settings > PSP fonts** and its file picker. The game starts either way.
@@ -1848,7 +1848,7 @@ The full `make verify` command needs external trace data that is not in the repo
 
 ### Cheats (CWCheat files)
 
-Cheats are off unless you turn them on ([#2639](https://github.com/Jstar269/nakagawa-recomp/issues/2639)).
+**Experimental.** Cheats are off unless you turn them on ([#2639](https://github.com/Jstar269/nakagawa-recomp/issues/2639)).
 The project ships no cheats: you supply the file, as text in the CWCheat format that PPSSPP's
 per-game cheat files and `cheat.db` use, or you ask the player to download a community database
 (below).
@@ -1906,18 +1906,25 @@ so it is never applied in part. The panel's own **Cheats: On / Off** is the same
 one in Settings, and a line says what a start will apply: nothing while the setting is off, or
 how many cheats while it is on. A change applies the next time the game starts.
 
-What you choose is remembered for that game in a small text file beside the cheat files, and
-your cheat file is never rewritten:
+What you choose is remembered for that game in a small text file beside the cheat files, one for
+your own cheat file and one for the database, and your cheat file is never rewritten:
 
 ```text
-<user data>/cheats/<DISC_ID>.choices      for example  <user data>/cheats/ULUS12345.choices
+<user data>/cheats/<DISC_ID>.own.choices      for your own file, for example  ULUS12345.own.choices
+<user data>/cheats/<DISC_ID>.db.choices       for the database, for example   ULUS12345.db.choices
 ```
 
+- A change in one list leaves the other's choices alone: add your own file, change it and remove
+  it again, and the cheats you turned on in the database's list are still on.
+- Older versions kept one file for both, `<DISC_ID>.choices`. A list without a file of its own
+  still reads it. It is never changed, and an older version you go back to reads only that file, so
+  it has the choices it saved last.
 - Until you change a cheat in the panel there is no such file, and the cheat file's own `_C0`
   and `_C1` decide, as described under **The file** below.
 - Once it exists, a cheat is on only when the file names it, whatever its `_C` line says. A
   choice names a cheat by its name and its code lines, so a cheat whose codes you edit is a
-  new cheat and starts off. Delete the file to go back to the cheat file's own `_C` lines.
+  new cheat and starts off. Delete the file, and an older version's `<DISC_ID>.choices` if there
+  is one, to go back to the cheat file's own `_C` lines.
 - The launcher passes it to the game as `SR_CHEATS_CHOICES` (empty when the game has none). A
   choices file that cannot be read whole refuses every cheat by name, on a `CHEATS:` line,
   rather than guess which were on; the panel says so and saves new choices at your next change.
@@ -1937,7 +1944,7 @@ recompiler translated, and an address in a game whose image is not where a PSP h
   to read one file you name instead of the game's own (the file must exist). Neither is saved.
 
 The launcher then starts the game with `SR_CHEATS=1`, `SR_CHEATS_FILE=<the file>` and
-`SR_CHEATS_CHOICES=<the game's choices file, when it has one>`. It exports all three for every
+`SR_CHEATS_CHOICES=<the choices file for that list, when it has one>`. It exports all three for every
 game it starts (`SR_CHEATS=0` and empty names while cheats are off), so a value left in your
 environment never turns cheats on. With cheats off the runtime opens no
 cheat file and writes nothing.
@@ -2462,7 +2469,10 @@ one top folder, or loses a file its `SHA256SUMS.txt` lists, and removes what it 
 The new version finds your library, saves and settings in the per-user folders by default. In portable mode,
 follow the [copy and verification steps](#portable-mode-portabletxt) before removing the old version.
 The player checks when asked or at startup if **Check at start** is on. The Updates page shows manual check
-errors. Failures returned by the startup check worker go to the developer log.
+errors. Failures returned by the startup check worker go to the developer log. A finished download stays on
+the Updates page until Nakagawa closes: opening the page again checks GitHub and hashes the file, and **INSTALL**
+stays while the file is as it was verified and no newer release is out. If that check fails, the
+failure goes to the developer log and the download stays.
 
 On Linux (Experimental until it has run on a real Linux desktop) the check and the download make the same
 requests to the same hosts through the system's libcurl, which the player loads when the first request is made
