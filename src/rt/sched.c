@@ -894,9 +894,9 @@ int sched_partition_alloc_high(uint32_t size, uint32_t ceiling, uint32_t *base_o
 
 /* The same with the block's low address rounded down to `align` (a power of two; 1 for none), the
  * HighAligned (4) rule measured by PSP-KERNEL-PARTITION-001: (top - size) rounded down. A range
- * that holds the block only unaligned is passed over for the next lower one: inferred, not measured
- * (the measurement had one free range). The block never starts below its range, which would put it
- * over memory in use. */
+ * that holds the block only unaligned is passed over for the next lower one, and of several ranges
+ * that hold it the highest is taken, not the best fit (PSP-KERNEL-PARTITION-003, measured). The
+ * block never starts below its range, which would put it over memory in use. */
 int sched_partition_alloc_high_aligned(uint32_t size, uint32_t align, uint32_t ceiling,
                                        uint32_t *base_out) {
     if (!s_stack_allocator_ready) stack_ranges_reset();
@@ -5305,10 +5305,11 @@ int sched_reset_for_loadexec(void) {
     s_pause_script_timed = 0;
     s_pause_total_ns = 0u;
     s_pause_count = 0u;
-    s_away_pending_ns = 0u;
     sched_away_clear();
     /* The guest clock (s_vtime_us, s_clock_epoch_ns) goes on in the next program, so s_away_floor_ns
-     * does too: a period reported after the reset takes back no clock read before it (#4719). */
+     * does too: a period reported after the reset takes back no clock read before it (#4719).
+     * s_away_pending_ns stays as well: the next program's first pause boundary takes out the time
+     * still owed, which the next clock read would otherwise count as guest time (#5426). */
     s_pause_exit_reason = SR_PAUSE_EXIT_NONE;
     memset(s_pause_refusal_reported, 0, sizeof(s_pause_refusal_reported));
     s_pause_clock_regression_reported = 0;

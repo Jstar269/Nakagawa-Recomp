@@ -1075,7 +1075,7 @@ static bool zip_sync_file(FILE *f) {
 }
 
 /* Each folder from path's own up to and including `top` keeps its new entry
-   on the disk (POSIX fsync on the folder; nothing to do on Win32). */
+   on the disk (nk_platform_sync_dir). */
 static bool zip_sync_folders(const char *path, size_t top_length) {
     char folder[NK_ZIP_MAX_NAME_BYTES + 4096];
     size_t n = strlen(path);

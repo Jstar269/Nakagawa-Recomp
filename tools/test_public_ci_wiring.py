@@ -19,10 +19,11 @@ import subprocess
 import sys
 import tempfile
 import textwrap
+import tomllib
 import unittest
 from types import ModuleType
 from typing import ClassVar, NamedTuple, TypeGuard, TypeVar, TypedDict
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from unittest import mock
 from xml.etree import ElementTree
 
@@ -736,7 +737,7 @@ class PublicCiWiringTests(unittest.TestCase):
         step = "\n".join(_ci_step(
             native_tools,
             "Run native core test suite (hostile parsers, catalog, launch resolution, POSIX process)") or [])
-        self.assertIn("run: NK_REQUIRE_SDL3=1 make CC=gcc native-core-tests", step)
+        self.assertIn('run: NK_REQUIRE_SDL3=1 make -j"$(nproc)" CC=gcc native-core-tests', step)
         make = shutil.which("mingw32-make") or shutil.which("make")
         if not make:
             self.skipTest("GNU Make is required for the behavioural check")
@@ -871,7 +872,7 @@ class PublicCiWiringTests(unittest.TestCase):
         """#3523: native_tools runs the parser selftests under clang UBSan in trap mode so
         pointer-overflow on NULL + 0 (not trapped by gcc UBSan) is caught in CI."""
         native_tools = _ci_job_blocks()["native_tools"]
-        deps = _ci_step(native_tools, "Install native test dependencies")
+        deps = _ci_step(native_tools, "Key the native apt packages")
         self.assertIsNotNone(deps)
         assert deps is not None
         self.assertRegex("\n".join(deps), r"\bclang\b")
@@ -1000,7 +1001,7 @@ class PublicCiWiringTests(unittest.TestCase):
         self.assertLess(sdl_step, player_step)
         self.assertLess(showcase_step, stage_step)
         self.assertIn("-DBUILD_PLAYER=ON", native_tools)
-        self.assertIn('cmake --build "$player_build" --parallel 2', native_tools)
+        self.assertIn('cmake --build "$player_build" --parallel "$(nproc)"', native_tools)
         self.assertIn('ctest --test-dir "$player_build" --output-on-failure', native_tools)
         self.assertIn('"$player_build/nakagawa_player" --help', native_tools)
         self.assertIn('grep -Fq "Usage: nakagawa_player"', native_tools)
@@ -1139,8 +1140,6 @@ class PublicCiWiringTests(unittest.TestCase):
             self.skipTest(reason)
 
         jobs = _ci_job_blocks()
-        workflow = ROOT / ".github" / "workflows" / "ci.yml"
-        workflow_hash = hashlib.sha256(workflow.read_bytes()).hexdigest()[:16]
         version = "3.4.22"
         commit = "4efb4a0d95e8187a77f2574d197e6843e483c5bf"
         tools = textwrap.dedent("""\
@@ -1160,16 +1159,21 @@ class PublicCiWiringTests(unittest.TestCase):
                 github_env = Path(tmp) / "env"
                 github_output = Path(tmp) / "output"
                 env = dict(os.environ, LC_ALL="C", GITHUB_ENV=_bash_path(github_env),
-                           GITHUB_OUTPUT=_bash_path(github_output))
+                           GITHUB_OUTPUT=_bash_path(github_output), NK_APT_PACKAGES="clang cmake",
+                           RUNNER_TEMP=_bash_path(tmp))
                 result = subprocess.run(
                     [*shell, script], cwd=ROOT, env=env,
                     capture_output=True, text=True, timeout=30, check=False,
                 )
                 self.assertEqual(result.returncode, 0, result.stderr)
-                self.assertEqual(github_env.read_text(encoding="utf-8").splitlines(),
-                                 [f"SDL3_VERSION={version}", f"SDL3_COMMIT={commit}"])
-                self.assertEqual(github_output.read_text(encoding="utf-8").splitlines(),
-                                 [f"key=sdl3-{version}-{commit}-gcc13.3.0-cmake3.31.6-{workflow_hash}"])
+                exported = github_env.read_text(encoding="utf-8").splitlines()
+                self.assertEqual(exported[:2], [f"SDL3_VERSION={version}", f"SDL3_COMMIT={commit}"])
+                self.assertEqual(len(exported), 3)
+                recipe = (Path(tmp) / "build-sdl3.sh").read_bytes()
+                recipe_hash = hashlib.sha256(b"clang cmake\n" + recipe).hexdigest()[:16]
+                published = f"sdl3-v2-{version}-{commit}-gcc13.3.0-cmake3.31.6-{recipe_hash}"
+                self.assertEqual(exported[2], f"NK_SDL3_KEY={published}")
+                self.assertEqual(github_output.read_text(encoding="utf-8").splitlines(), [f"key={published}"])
 
                 directory = Path(tmp) / "directory"
                 directory.mkdir()
@@ -1190,7 +1194,7 @@ class PublicCiWiringTests(unittest.TestCase):
                     capture_output=True, text=True, timeout=30, check=False,
                 )
                 self.assertEqual(result.returncode, 65, result.stderr)
-                self.assertFalse(failed_output.exists(), "a failed workflow hash must not publish a cache key")
+                self.assertFalse(failed_output.exists(), "a failed recipe hash must not publish a cache key")
 
     def test_workflow_run_scalar_preserves_comments_and_heredoc_payload(self) -> None:
         job = textwrap.dedent("""\
@@ -2005,11 +2009,11 @@ _NATIVE_SERIAL_GATES = {
     "Run import-coverage and fake-success audit gate": "run: python tools/import_audit_gate.py",
     "Run provenance record and disposition gap check": "run: python tools/provenance_record_gap.py --check",
     "Compile host-neutral runtime objects on Linux":
-        "run: make GAME_NAME=ci BUILD_DIR=build/portable-check CC=gcc portable-core-objects",
+        'run: make -j"$(nproc)" GAME_NAME=ci BUILD_DIR=build/portable-check CC=gcc portable-core-objects',
     "Check 32-bit format specifier portability across portable core":
         "run: python tools/format_portability_check.py",
     "Run native core test suite (hostile parsers, catalog, launch resolution, POSIX process)":
-        "run: NK_REQUIRE_SDL3=1 make CC=gcc native-core-tests",
+        'run: NK_REQUIRE_SDL3=1 make -j"$(nproc)" CC=gcc native-core-tests',
     "Run the parser mutation fuzzers under ASan and UBSan":
         'run: make CC=gcc BUILD_ROOT="$RUNNER_TEMP/fuzz-parsers-build" FUZZ_ITERS=5000 fuzz-parsers',
     "Run the parser selftests under clang UBSan (trap mode)":
@@ -2056,7 +2060,7 @@ _NATIVE_SERIAL_GATES = {
     "Configure, build, and test CMake Linux player": 'ctest --test-dir "$player_build" --output-on-failure',
     "Build the CMake Linux Release configuration": "-DBUILD_PLAYER=ON -DCMAKE_BUILD_TYPE=Release",
     "Build the CMake Linux player against the bootstrapped SDL3":
-        'cmake --build "$bootstrap_build" --parallel 2 --target SDL3-shared nakagawa_player',
+        'cmake --build "$bootstrap_build" --parallel "$(nproc)" --target SDL3-shared nakagawa_player',
     "Run the pinned gu-cube player smoke":
         "python -m unittest -v tools.test_homebrew_corpus.CorpusRuntimeSmokeTests.test_gu_cube_runtime_smoke",
     "Build and run the Linux showcase headlessly": "make CC=gcc showcase-linux",
@@ -2098,6 +2102,7 @@ _NATIVE_SERIAL_GATES = {
 _NATIVE_EVERY_PART = (
     "Check out repository",
     "Set up Python",
+    "Key the native apt packages",
     "Restore the native apt package cache",
     "Install native test dependencies",
     "Key the pinned SDL3 install",
@@ -2110,9 +2115,16 @@ _NATIVE_EVERY_PART = (
     "Select the lavapipe Vulkan ICD",
     "Create build directory",
 )
-# Steps with their own condition: the cache-miss library builds (every part) and the
+# Steps with their own condition: the cache-miss library builds (every part), the main-only
+# save of the apt archives (core) and the
 # showcase evidence upload, which can only fire in the part that ran the showcase.
 _NATIVE_OWN_CONDITION = {
+    "Keep only this run's apt archives for the main save":
+        "if: needs.classify.outputs.save_compiler_cache == 'true' && matrix.part == 'core' && "
+        "runner.environment == 'github-hosted'",
+    "Save the native apt packages from a main run":
+        "if: needs.classify.outputs.save_compiler_cache == 'true' && matrix.part == 'core' && "
+        "runner.environment == 'github-hosted' && steps.apt-archives.outputs.key != ''",
     "Build pinned SDL3 for headless Linux runtime": "if: steps.sdl3-cache.outputs.cache-hit != 'true'",
     "Build pinned SDL3_ttf with vendored FreeType and HarfBuzz":
         "if: steps.sdl3-ttf-cache.outputs.cache-hit != 'true'",
@@ -2199,7 +2211,7 @@ class NativeToolsPartitionTests(unittest.TestCase):
                          'cmake -S . -B "$release_build" -G Ninja',
                          "-DCMAKE_C_COMPILER=gcc -DCMAKE_PREFIX_PATH=/usr/local",
                          "-DBUILD_PLAYER=ON -DCMAKE_BUILD_TYPE=Release",
-                         'cmake --build "$release_build" --parallel 2'):
+                         'cmake --build "$release_build" --parallel "$(nproc)"'):
             self.assertIn(required, step)
         self.assertNotIn("continue-on-error", step)
         self.assertNotIn("nakagawa-cmake-player", step)
@@ -2223,7 +2235,7 @@ class NativeToolsPartitionTests(unittest.TestCase):
                          'cmake -S . -B "$bootstrap_build" -G Ninja',
                          "-DCMAKE_C_COMPILER=gcc -DBUILD_PLAYER=ON -DNK_BOOTSTRAP_SDL3=ON",
                          "-DCMAKE_DISABLE_FIND_PACKAGE_SDL3=ON -DCMAKE_DISABLE_FIND_PACKAGE_SDL3_ttf=ON",
-                         'cmake --build "$bootstrap_build" --parallel 2 --target SDL3-shared nakagawa_player'):
+                         'cmake --build "$bootstrap_build" --parallel "$(nproc)" --target SDL3-shared nakagawa_player'):
             self.assertIn(required, step)
         self.assertNotIn("CMAKE_PREFIX_PATH", step)
         self.assertNotIn("continue-on-error", step)
@@ -2276,11 +2288,10 @@ class NativeToolsPartitionTests(unittest.TestCase):
                         'export PKG_CONFIG_PATH="/usr/local/lib/pkgconfig${PKG_CONFIG_PATH:+:$PKG_CONFIG_PATH}"'):
             self.assertIn(setting, step)
         self.assertNotIn("continue-on-error", step)
-        apt = _uncommented("\n".join(_required(self.steps["Install native test dependencies"], "missing apt step")))
+        apt = _uncommented("\n".join(_required(self.steps["Key the native apt packages"], "missing apt list")))
         for package in ("libegl-dev", "libegl-mesa0", "libgl-dev", "libgl1-mesa-dri", "libgles-dev", "libgles2"):
             self.assertIn(package, apt.split())
-        sdl = _uncommented("\n".join(_required(self.steps["Build pinned SDL3 for headless Linux runtime"],
-                                              "missing SDL3 build")))
+        sdl = _uncommented("\n".join(_required(self.steps["Key the pinned SDL3 install"], "missing SDL3 options")))
         for option in ("SDL_OFFSCREEN", "SDL_OPENGL", "SDL_OPENGLES"):
             self.assertIn(f"-D{option}=ON", sdl)
 
@@ -2383,7 +2394,7 @@ class NativeToolsPartitionTests(unittest.TestCase):
                          [_NATIVE_OWN_CONDITION["Upload the Linux showcase smoke evidence on failure"]])
         # The setup the GPU and route steps read: Xvfb, lavapipe and the Vulkan tools from apt,
         # the pinned SDL3, PSPDEV, the recorded lavapipe ICD and the build directory.
-        apt = "\n".join(_required(self.steps["Install native test dependencies"], "missing apt step"))
+        apt = "\n".join(_required(self.steps["Key the native apt packages"], "missing apt list"))
         for package in ("libvulkan-dev", "mesa-vulkan-drivers", "vulkan-tools", "vulkan-validationlayers",
                         "xauth", "xvfb"):
             self.assertRegex(apt, rf"(?<![\w-]){re.escape(package)}(?![\w-])", package)
@@ -2955,6 +2966,210 @@ class AndroidGradleDependencyStoreTests(unittest.TestCase):
         self.assertIn('echo "attempts=$attempt" >> "$GITHUB_OUTPUT"', helper)
 
 
+class NativeCacheKeyTests(unittest.TestCase):
+    """#5445: the apt, SDL3 and SDL3_ttf caches are keyed on what determines their content, only a
+    run on main saves the apt archives, and the Linux builds use every core.
+
+    The keys used to hash the whole of ci.yml, so any edit to it made every job rebuild both
+    libraries and save the packages again, once per pull request."""
+
+    JOBS = ("quick_c_compile", "quick_player_ui", "native_tools", "c_coverage")
+    APT_STEP, SDL_STEP, TTF_STEP = (
+        "Key the native apt packages", "Key the pinned SDL3 install", "Key the pinned SDL3_ttf install")
+    RESTORE = "Restore the native apt package cache"
+    TRIM = "Keep only this run's apt archives for the main save"
+    SAVE = "Save the native apt packages from a main run"
+    RECIPES = {SDL_STEP: "build-sdl3.sh", TTF_STEP: "build-sdl3-ttf.sh"}
+    TOOLS = "gcc() { echo 13.3.0; }\ncmake() { echo 'cmake version 3.31.6'; }\n"
+
+    def setUp(self) -> None:
+        self.blocks = _ci_job_blocks()
+        self.native = self.blocks["native_tools"]
+
+    def _step(self, name: str, job: str = "native_tools") -> str:
+        return "\n".join(_required(_ci_step(self.blocks[job], name), f"{job} lost the step {name!r}"))
+
+    def _script(self, name: str) -> str:
+        step = _named_step("\n".join(self.native), name)
+        # Only an explicit bash gets pipefail, without which a failed hash would publish an empty one.
+        self.assertEqual(_step_fields(step).get("shell"), "bash", name)
+        return _step_script(step)
+
+    def _keys(self, *edits: tuple[str, str, str]) -> dict[str, str]:
+        """The key each step publishes, run in order in an empty folder, after ``edits``: (step, old, new)."""
+        bash, reason = _step_bash()
+        if bash is None:
+            self.skipTest(reason)
+        keys: dict[str, str] = {}
+        with tempfile.TemporaryDirectory(prefix="cache keys ") as tmp:
+            exported: dict[str, str] = {}
+            for name in (self.APT_STEP, self.SDL_STEP, self.TTF_STEP):
+                script = self._script(name)
+                for step, old, new in edits:
+                    if step == name:
+                        self.assertEqual(script.count(old), 1, f"{name}: {old!r}")
+                        script = script.replace(old, new)
+                github_env, output = Path(tmp) / f"{len(keys)}.env", Path(tmp) / f"{len(keys)}.out"
+                workdir = Path(tmp) / f"{len(keys)}.empty"
+                workdir.mkdir()
+                result = subprocess.run(
+                    [bash, "--noprofile", "--norc", "-eo", "pipefail", "-c", self.TOOLS + script], cwd=workdir,
+                    env={**os.environ, **exported, "LC_ALL": "C", "GITHUB_ENV": _bash_path(github_env),
+                         "GITHUB_OUTPUT": _bash_path(output), "RUNNER_TEMP": _bash_path(tmp)},
+                    capture_output=True, text=True, timeout=30, check=False)
+                self.assertEqual(result.returncode, 0, f"{name}: {result.stderr}")
+                for line in github_env.read_text(encoding="utf-8").splitlines():
+                    variable, _, value = line.partition("=")
+                    exported[variable] = value
+                line, = output.read_text(encoding="utf-8").splitlines()
+                self.assertTrue(line.startswith("key="), line)
+                keys[name] = line[len("key="):]
+        return keys
+
+    def test_no_cache_key_hashes_a_workflow_file(self) -> None:
+        for path in sorted((ROOT / ".github").rglob("*.yml")):
+            text = _uncommented(path.read_text(encoding="utf-8"))
+            with self.subTest(path=path.name):
+                self.assertNotRegex(text, r"hashFiles\([^)]*\.github/")
+                self.assertNotRegex(text, r"sha256sum[^\n|]*\.github/workflows")
+
+    def test_each_key_changes_with_its_content_and_with_nothing_else(self) -> None:
+        # The steps run in an empty folder, so no key can depend on the workflow file.
+        base = self._keys()
+        self.assertEqual(base, self._keys())
+        self.assertEqual(len(set(base.values())), 3)
+        for step in self.RECIPES:
+            self.assertIn("-gcc13.3.0-cmake3.31.6-", base[step])
+        everything = {self.APT_STEP, self.SDL_STEP, self.TTF_STEP}
+        libraries = {self.SDL_STEP, self.TTF_STEP}
+        for step, old, new, changed in (
+            (self.APT_STEP, " xvfb", " xvfb libwayland-dev", everything),
+            (self.SDL_STEP, "SDL3_VERSION=3.4.22", "SDL3_VERSION=3.4.23", libraries),
+            (self.SDL_STEP, "SDL3_COMMIT=4efb4a0d", "SDL3_COMMIT=00000000", libraries),
+            (self.SDL_STEP, "-DSDL_X11=ON", "-DSDL_X11=OFF", libraries),
+            # A change to the build outside its options, and a rebuild asked for by hand.
+            (self.SDL_STEP, '\ncmake -S "$RUNNER_TEMP/SDL" ', '\nCFLAGS=-O0 cmake -S "$RUNNER_TEMP/SDL" ', libraries),
+            (self.SDL_STEP, "sdl3-v2-", "sdl3-v3-", libraries),
+            (self.TTF_STEP, "--init --depth 1", "--init --recursive", {self.TTF_STEP}),
+            (self.TTF_STEP, "SDL3_TTF_COMMIT=a1ce3670", "SDL3_TTF_COMMIT=00000000", {self.TTF_STEP}),
+            (self.TTF_STEP, "-DSDLTTF_HARFBUZZ=ON", "-DSDLTTF_HARFBUZZ=OFF", {self.TTF_STEP}),
+        ):
+            with self.subTest(step=step, new=new):
+                keys = self._keys((step, old, new))
+                self.assertEqual({name for name in base if keys[name] != base[name]}, changed)
+
+    def test_the_steps_take_their_content_only_from_what_the_keys_hash(self) -> None:
+        for job in self.JOBS:
+            with self.subTest(job=job):
+                install = _uncommented(self._step("Install native test dependencies", job))
+                self.assertIn('read -ra packages <<< "${NK_APT_PACKAGES:?}"', install)
+                self.assertRegex(install, r'(?m) nk-apt-install "\$\{packages\[@\]\}"$')
+                job_text = "\n".join(self.blocks[job])
+                for key_step, build_step, commit in (
+                    (self.SDL_STEP, "Build pinned SDL3 for headless Linux runtime", "SDL3_COMMIT"),
+                    (self.TTF_STEP, "Build pinned SDL3_ttf with vendored FreeType and HarfBuzz", "SDL3_TTF_COMMIT"),
+                ):
+                    # The build step runs the hashed recipe and adds nothing to it.
+                    fields = _step_fields(_named_step(job_text, build_step))
+                    self.assertEqual(set(fields), {"if", "run"})
+                    self.assertEqual(fields["run"], f'bash "$RUNNER_TEMP/{self.RECIPES[key_step]}"')
+                    head = f"""cat > "$RUNNER_TEMP/{self.RECIPES[key_step]}" <<'RECIPE'\n"""
+                    recipe = _step_script(_named_step(job_text, key_step)).partition(head)[2].partition("RECIPE\n")[0]
+                    self.assertTrue(recipe.startswith("set -euo pipefail\noptions=(\n"), recipe)
+                    self.assertIn('"${options[@]}"', recipe)
+                    self.assertIn(f'fetch --depth 1 origin "${commit}"', recipe)
+                    self.assertEqual(re.findall(r"(?m)^(\w+)=\S+ ", recipe), ["DESTDIR"],
+                                     "a build setting belongs in the options, not in front of a command")
+                # A variable set for the whole job would reach the library builds but not their keys.
+                self.assertNotRegex(_uncommented(job_text),
+                                    r"(?m)^\s+(?:CC|CXX|C(?:XX|PP)?FLAGS|LDFLAGS|CMAKE_\w+)\s*:")
+
+    def test_only_a_main_run_saves_the_apt_archives(self) -> None:
+        ci = _workflow_text("ci.yml")
+        for job in self.JOBS:
+            with self.subTest(job=job):
+                restore = self._step(self.RESTORE, job)
+                self.assertRegex(restore, r"uses: actions/cache/restore@[0-9a-f]{40} # v\d")
+                self.assertIn("key: ${{ steps.apt-key.outputs.key }}", restore)
+                self.assertIn("            ${{ steps.apt-key.outputs.key }}-\n", restore)
+        # actions/cache (without /restore) saves in its post step on every event.
+        self.assertNotRegex(ci, r"uses: actions/cache@[0-9a-f]{40}[^\n]*\n(?:\s+with:\n)?\s+path:[^\n]*apt-archives")
+        saves = [(job, line) for job, lines in self.blocks.items() for line in lines
+                 if "name: " + self.SAVE in line or "name: " + self.TRIM in line]
+        self.assertEqual([job for job, _ in saves], ["native_tools", "native_tools"])
+        save = self._step(self.SAVE)
+        self.assertRegex(save, r"uses: actions/cache/save@[0-9a-f]{40} # v\d")
+        self.assertIn("key: ${{ steps.apt-archives.outputs.key }}", save)
+        for step in (self._step(self.TRIM), save):
+            condition, = re.findall(r"(?m)^\s+if: (.*)$", step)
+            # tools/test_ci_paths.py proves this output false for every pull request and landing batch.
+            self.assertTrue(condition.startswith("needs.classify.outputs.save_compiler_cache == 'true' && "), condition)
+            self.assertNotIn("||", condition)
+            # The pool's image already has the packages, so a run there would save a smaller set.
+            for environment, main, saved in (
+                ("github-hosted", "true", True), ("self-hosted", "true", False), ("github-hosted", "false", False),
+            ):
+                with self.subTest(step=step.splitlines()[0].strip(), environment=environment, main=main):
+                    self.assertIs(_actions_eval(condition, {
+                        "needs": {"classify": {"outputs": {"save_compiler_cache": main}}},
+                        "matrix": {"part": "core"}, "runner": {"environment": environment},
+                        "steps": {"apt-archives": {"outputs": {"key": "apt-x"}}}}), saved)
+        path = "path: ${{ runner.temp }}/apt-archives"
+        self.assertIn(path, save)
+        self.assertIn(path, self._step(self.RESTORE))
+
+    def test_the_main_save_keeps_the_installed_archives_and_skips_an_unchanged_set(self) -> None:
+        bash, reason = _step_bash()
+        if bash is None:
+            self.skipTest(reason)
+        # Archives are named package_version_arch.deb; only cmake 2 and xvfb 1 are installed.
+        stubs = textwrap.dedent("""\
+            dpkg-deb() { local name="${!#}"; name="${name%.deb}"; echo "${name//_/ }"; }
+            dpkg-query() { case "${!#}" in cmake:amd64) printf 2 ;; xvfb:all) printf 1 ;; *) return 1 ;; esac; }
+        """)
+        script = stubs + self._script(self.TRIM)
+
+        def run(names: Sequence[str], restored: str) -> tuple[list[str], str]:
+            with tempfile.TemporaryDirectory(prefix="apt archives ") as tmp:
+                archives = Path(tmp) / "apt-archives"
+                archives.mkdir()
+                for name in names:
+                    (archives / name).touch()
+                output = Path(tmp) / "out"
+                output.touch()
+                result = subprocess.run(
+                    [bash or "", "--noprofile", "--norc", "-eo", "pipefail", "-c", script],
+                    env={**os.environ, "RUNNER_TEMP": _bash_path(Path(tmp)), "GITHUB_OUTPUT": _bash_path(output),
+                         "PACKAGES_KEY": "apt-x", "RESTORED_KEY": restored},
+                    capture_output=True, text=True, timeout=60, check=False)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                return sorted(path.name for path in archives.iterdir()), output.read_text(encoding="utf-8").strip()
+
+        current = ["cmake_2_amd64.deb", "xvfb_1_all.deb"]
+        kept, first = run([*current, "cmake_1_amd64.deb", "dropped_1_amd64.deb"], "")
+        self.assertEqual(kept, current)
+        self.assertRegex(first, r"^key=apt-x-[0-9a-f]{16}$")
+        self.assertEqual(run(current, first[len("key="):]), (current, ""), "an unchanged set must not be saved")
+        self.assertEqual(run(current, "apt-x-0123456789abcdef"), (current, first))
+        self.assertNotEqual(run(["cmake_2_amd64.deb"], "")[1], first, "the key must name the archives")
+        self.assertEqual(run([], ""), ([], ""), "nothing to save")
+
+    def test_the_linux_builds_use_every_core(self) -> None:
+        ci = _uncommented(_workflow_text("ci.yml"))
+        builds = re.findall(r"cmake --build [^\n]*", ci)
+        self.assertGreaterEqual(len(builds), 13)
+        for build in builds:
+            self.assertIn('--parallel "$(nproc)"', build)
+        for name, target in (
+            ("Compile host-neutral runtime objects on Linux", "portable-core-objects"),
+            ("Run native core test suite (hostile parsers, catalog, launch resolution, POSIX process)",
+             "native-core-tests"),
+        ):
+            with self.subTest(target=target):
+                command, = re.findall(rf"(?m)^\s+run: (.*\b{target})$", self._step(name))
+                self.assertIn('make -j"$(nproc)" ', command)
+
+
 class WindowsCompilerCacheTests(unittest.TestCase):
     """#735 item 2: Windows compiles go through a compiler cache that only main writes.
 
@@ -3048,9 +3263,10 @@ class WindowsCompilerCacheTests(unittest.TestCase):
         for step in (self.trim, self.save):
             self.assertIn(_WINDOWS_MAIN_SAVE_CONDITION, " ".join(line.strip() for line in step.splitlines()))
         self.assertIn('ccache --evict-older-than "${age}s"', self.trim)
-        # The other save is the Android job's Gradle dependency store (AndroidGradleDependencyStoreTests).
-        self.assertEqual(_workflow_text("ci.yml").count("uses: actions/cache/save@"), 2,
-                         "the compiler cache and the Gradle dependency store are the only saves")
+        # The others are the Android job's Gradle dependency store (AndroidGradleDependencyStoreTests)
+        # and the native apt archives (NativeCacheKeyTests).
+        self.assertEqual(_workflow_text("ci.yml").count("uses: actions/cache/save@"), 3,
+                         "the compiler cache, the Gradle dependency store and the apt archives are the only saves")
         self.assertIn(
             "save_compiler_cache: ${{ steps.paths.outputs.save_compiler_cache }}",
             "\n".join(_ci_job_blocks()["classify"]),
@@ -3069,7 +3285,8 @@ class WindowsCompilerCacheTests(unittest.TestCase):
         self.assertNotRegex(ci, r"uses: actions/cache@[0-9a-f]{40}[^\n]*\n(?:\s+with:\n)?\s+path:[^\n]*ccache")
         self.assertNotRegex(ci, r"uses: actions/cache@[0-9a-f]{40}[^\n]*\n(?:\s+with:\n)?\s+path:[^\n]*gradle")
         writes = {"windows_runtime": [self.TRIM, self.SAVE],
-                  "android_build": [AndroidGradleDependencyStoreTests.SAVE]}
+                  "android_build": [AndroidGradleDependencyStoreTests.SAVE],
+                  "native_tools": [NativeCacheKeyTests.SAVE]}
         for job, lines in _ci_job_blocks().items():
             step = None
             for line in lines:
@@ -3564,28 +3781,107 @@ class PublicExportJobTests(unittest.TestCase):
         self.assertIn("    timeout-minutes: 35", hygiene)
 
     def test_betterleaks_history_scan_is_bounded_to_this_change(self) -> None:
-        """A pull request is scanned only for the commits it adds; never with `git log --all`.
-
-        The checkout fetches every branch (fetch-depth: 0), and Betterleaks' default log
-        options are `--all`, so one unrelated branch's finding failed every pull request.
-        Pushes and other events scan all history reachable from HEAD.
-        """
+        for name in ("Run shared all-files checks", "Locate the pinned Betterleaks binary"):
+            self.assertIn("PRE_COMMIT_HOME: ${{ runner.temp }}/pre-commit",
+                          "\n".join(_ci_step(self.blocks["hygiene"], name) or []))
         step = _ci_step(self.blocks["hygiene"], "Scan reachable sanitized Git history with Betterleaks")
         self.assertIsNotNone(step)
-        text = "\n".join(step or [])
+        step_text = "\n".join(step or [])
+        self.assertIn("BASE_SHA: ${{ github.event.pull_request.base.sha }}", step_text)
+        self.assertIn("revision=HEAD", step_text)
+        self.assertIn('if [ -n "$BASE_SHA" ]; then\n            revision="${BASE_SHA}..HEAD"', step_text)
+        options = " ".join((*betterleaks_canary.DETECTION_ONLY, *betterleaks_canary.HISTORY_OPTIONS))
         scans = [line.strip() for line in step or [] if '"$BETTERLEAKS_BIN" git .' in line]
-        self.assertEqual(len(scans), 2, text)
-        self.assertTrue(all("--log-opts=" in scan for scan in scans),
-                        "a bare `git .` scan defaults to `git log --all`")
-        self.assertFalse(any("--all" in scan for scan in scans))
-        self.assertIn("BASE_SHA: ${{ github.event.pull_request.base.sha }}", text)
-        self.assertIn('if [ -n "$BASE_SHA" ]; then', text)
-        # The canary proves a merge-only value is found with these exact log options, and
-        # `git log -p` gives a merge commit no patch without `--diff-merges`.
-        options = betterleaks_canary.HISTORY_LOG_OPTIONS
-        self.assertIn("--diff-merges=first-parent", options)
-        self.assertIn(f'--log-opts="{options} ${{BASE_SHA}}..HEAD"', scans[0])
-        self.assertIn(f'--log-opts="{options} HEAD"', scans[1])
+        self.assertEqual(scans, [
+            f'"$BETTERLEAKS_BIN" git . --config .betterleaks.toml {options} --revision="$revision" 2>&1 | tee "$log"',
+        ])
+        self.assertIn("--no-allow-signatures", scans[0].split())
+        self.assertIn("--git-max-blob-mib=100", scans[0].split())
+
+    def test_betterleaks_history_scan_fails_when_content_is_skipped_over_a_limit(self) -> None:
+        """Betterleaks v2 skips a blob over its size limit, or a commit over its tree limits, with a warning, and
+        still reports no leaks with exit 0. Failing-before: the step ran the scanner alone, so a token in a skipped
+        blob passed."""
+        step = _ci_step(self.blocks["hygiene"], "Scan reachable sanitized Git history with Betterleaks")
+        step_text = "\n".join(step or [])
+        self.assertIn('          log="$RUNNER_TEMP/betterleaks-history.log"\n', step_text)
+        self.assertIn("          set -euo pipefail\n", step_text)
+        self.assertIn(
+            f"          if grep -F -q '{betterleaks_canary.LIMIT_SKIP}' \"$log\"; then\n"
+            '            echo "::error::Betterleaks skipped Git content over a size limit, so the history scan is '
+            'incomplete"\n'
+            "            exit 1\n"
+            "          fi",
+            step_text,
+        )
+        self.assertLess(step_text.index('| tee "$log"'), step_text.index("if grep -F -q"))
+
+    def test_betterleaks_hook_scans_supplied_files_without_provider_requests(self) -> None:
+        config = (ROOT / ".pre-commit-config.yaml").read_text(encoding="utf-8")
+        entry = re.search(r"(?m)^        entry: betterleaks (.*)$", config)
+        self.assertIsNotNone(entry)
+        assert entry is not None
+        options = " ".join(betterleaks_canary.DETECTION_ONLY)
+        self.assertEqual(entry[1], f"fs --config .betterleaks.toml {options}")
+        self.assertIn("--no-allow-signatures", entry[1].split())
+        self.assertIn("        pass_filenames: true\n        stages: [pre-commit]", config[entry.end():])
+
+    def _run_history_scan(self, scanner: str, base_sha: str = "") -> tuple[subprocess.CompletedProcess[str], str]:
+        """Run the history step's own script as the runner does, with a stub scanner; also return its arguments."""
+        bash, reason = _step_bash()
+        if bash is None:
+            self.skipTest(reason)
+        step = _named_step("\n".join(self.blocks["hygiene"]), "Scan reachable sanitized Git history with Betterleaks")
+        self.assertEqual(_step_fields(step)["shell"], "bash")
+        with tempfile.TemporaryDirectory() as tmp:
+            scratch = Path(tmp)
+            stub = scratch / "betterleaks"
+            stub.write_bytes(f'#!/usr/bin/env bash\nprintf "%s\\n" "$*" > "$NK_TEST_ARGS"\n{scanner}\n'.encode())
+            stub.chmod(0o755)
+            script = scratch / "step.sh"
+            script.write_bytes(_step_script(step).encode("utf-8"))
+            arguments = scratch / "arguments"
+            env = os.environ | {"BASE_SHA": base_sha, "BETTERLEAKS_BIN": _bash_path(stub),
+                                "RUNNER_TEMP": _bash_path(scratch), "NK_TEST_ARGS": _bash_path(arguments)}
+            done = subprocess.run(
+                [bash, "--noprofile", "--norc", "-eo", "pipefail", _bash_path(script)], cwd=scratch, env=env,
+                capture_output=True, text=True, encoding="utf-8", timeout=60, check=False)
+            return done, arguments.read_text(encoding="utf-8") if arguments.is_file() else ""
+
+    def test_betterleaks_history_step_passes_only_on_a_complete_clean_scan(self) -> None:
+        """The scan's output goes through tee, so without pipefail the step would end with tee's exit code.
+        Failing-before: with `set +o pipefail` ahead of the scan a leak exited 0 and every test passed."""
+        for base_sha, revision in (("", "HEAD"), ("abc123", "abc123..HEAD")):
+            with self.subTest(base_sha=base_sha):
+                done, arguments = self._run_history_scan("echo 'INF no leaks found' >&2", base_sha)
+                self.assertEqual(done.returncode, 0, done.stdout + done.stderr)
+                self.assertIn("no leaks found", done.stdout)
+                self.assertIn(f"--revision={revision}", arguments.split())
+        for label, scanner in {
+            "leak": "echo 'WRN leaks found: 1' >&2; exit 1",
+            "scanner error": "echo 'FTL unable to load config' >&2; exit 2",
+            "size-limit warning": f"echo 'WRN {betterleaks_canary.LIMIT_SKIP}' >&2",
+        }.items():
+            with self.subTest(label=label):
+                done, arguments = self._run_history_scan(scanner)
+                self.assertTrue(arguments, "the stub scanner did not run")
+                self.assertNotEqual(done.returncode, 0, done.stdout + done.stderr)
+
+    def test_hygiene_runs_its_scanner_checks_from_the_protected_canary(self) -> None:
+        """A pull request can change a test module without a CI-change approval, so one that Hygiene ran could alter
+        the job for the steps after it, and a test there could skip unseen. Failing-before: Hygiene ran two classes
+        of this module before its Markdown lint, and with BETTERLEAKS_BIN blank they skipped and the step passed."""
+        hygiene = _uncommented("\n".join(self.blocks["hygiene"]))
+        self.assertNotRegex(hygiene, r"unittest|pytest|\btest_\w+")
+        step = _named_step(hygiene, "Run Betterleaks synthetic canaries")
+        self.assertEqual(_step_fields(step), {
+            "shell": "bash", "run": 'python tools/betterleaks_canary.py --betterleaks "$BETTERLEAKS_BIN"'})
+        canary = "tools/betterleaks_canary.py"
+        self.assertIn(canary, ci_trust_verdict.protected_paths({canary: "x"}, {}, [_workflow_text("ci.yml")]))
+        # Only the locate step sets the binary, so no later step can blank it.
+        self.assertEqual([line.strip() for line in _uncommented(_workflow_text("ci.yml")).splitlines()
+                          if re.search(r"\bBETTERLEAKS_BIN\s*[:=]", line)],
+                         ['echo "BETTERLEAKS_BIN=$betterleaks_bin" >> "$GITHUB_ENV"'])
 
     def test_pre_commit_bootstrap_uses_a_hash_locked_closure(self) -> None:
         step = _ci_step(self.blocks["hygiene"], "Install pre-commit")
@@ -3936,6 +4232,7 @@ class CoverageWiringTests(unittest.TestCase):
     C_SETUP_STEPS = (
         "Check out repository",
         "Set up Python",
+        "Key the native apt packages",
         "Restore the native apt package cache",
         "Install native test dependencies",
         "Key the pinned SDL3 install",
@@ -4065,7 +4362,7 @@ class CoverageWiringTests(unittest.TestCase):
         # The native gates run unprofiled: no instrumented build, no upload in their job.
         self.assertNotIn("--coverage", "\n".join(native))
         self.assertNotIn("codecov", "\n".join(native))
-        self.assertIn("make CC=gcc native-core-tests", "\n".join(_ci_step(
+        self.assertIn('make -j"$(nproc)" CC=gcc native-core-tests', "\n".join(_ci_step(
             native, "Run native core test suite (hostile parsers, catalog, launch resolution, POSIX process)") or []))
         # It runs when native_tools does, and only on the nightly schedule or a manual run: the
         # Trusted CI verdict waits for the whole CI run, which this job would outlast.
@@ -6044,8 +6341,11 @@ class AptInstallHelperTests(unittest.TestCase):
         self.assertLess(lint_text.index(invocation), lint_text.index("python tools/format_portability_check.py"))
         self.assertIn("set -euo pipefail", lint_text)
         self.assertNotIn("continue-on-error", lint_text)
-        self.assertIn(f"{invocation} build-essential", native_text)
-        self.assertIn("libc6-dev-i386", native_text)
+        self.assertIn(f'{invocation} "${{packages[@]}}"', native_text)
+        self.assertIn('read -ra packages <<< "${NK_APT_PACKAGES:?}"', native_text)
+        listed = "\n".join(_ci_step(blocks["native_tools"], "Key the native apt packages") or []).split()
+        self.assertIn("build-essential", listed)
+        self.assertIn("libc6-dev-i386", listed)
         self.assertIn("set -euo pipefail", native_text)
 
     # A line that runs apt itself, outside a comment: apt-get, or apt with an install or index command.
@@ -7082,6 +7382,7 @@ class QuickTierJobTests(CiRunHarness):
     SETUP_STEPS = (
         "Check out repository",
         "Set up Python",
+        "Key the native apt packages",
         "Restore the native apt package cache",
         "Install native test dependencies",
         "Key the pinned SDL3 install",
@@ -7173,8 +7474,8 @@ class QuickTierJobTests(CiRunHarness):
         self.assertEqual(quick, full)
         build = _folded_run(_ci_step(self.blocks["quick_c_compile"],
                                      "Build every CMake target in the default and Release configurations") or [])
-        self.assertIn('cmake --build "$player_build" --parallel 4', build)
-        self.assertIn('cmake --build "$release_build" --parallel 4', build)
+        self.assertIn('cmake --build "$player_build" --parallel "$(nproc)"', build)
+        self.assertIn('cmake --build "$release_build" --parallel "$(nproc)"', build)
         self.assertIn("set -euo pipefail", build)
         self.assertNotIn("--target", build)
 
@@ -7353,11 +7654,14 @@ class CodeqlJavaLegTests(unittest.TestCase):
         return step
 
     def _run(self, copy: Sequence[str], *, checkout: Sequence[str] = CHECKOUT, untracked: Sequence[str] = (),
+             links: Sequence[tuple[str, str]] = (),
              ) -> tuple[subprocess.CompletedProcess[str], list[str]]:
         """Run the step's own script where the job runs it; return what it left there.
 
         The working directory is a checkout that tracks ``checkout``, holding ``copy``
-        under codeql-source/ and ``untracked`` beside it, neither known to git.
+        under codeql-source/ and ``untracked`` beside it, neither known to git. Each of
+        ``links`` is a symbolic link in the copy: its path there, and what it points to,
+        relative to the link's own folder.
         """
         bash, reason = _step_bash()
         if bash is None:
@@ -7393,6 +7697,13 @@ class CodeqlJavaLegTests(unittest.TestCase):
                 write(relative)
             for relative in copy:
                 write(f"codeql-source/{relative}")
+            for relative, target in links:
+                link = root / "codeql-source" / relative
+                link.parent.mkdir(parents=True, exist_ok=True)
+                try:
+                    link.symlink_to(target, target_is_directory=(link.parent / target).is_dir())
+                except OSError as error:  # Windows without the right to make one
+                    self.skipTest(f"this host cannot make a symbolic link: {error}")
             step = Path(temporary) / "step.sh"
             step.write_text(script, encoding="utf-8", newline="\n")
             done = subprocess.run([bash, _bash_path(step)], cwd=root, env=env, capture_output=True, text=True,
@@ -7468,6 +7779,33 @@ class CodeqlJavaLegTests(unittest.TestCase):
             ],
         )
         self.assertIn("kept 3 Java sources and Android manifests, removed 16 other files of the copy", done.stdout)
+
+    def test_symbolic_links_in_the_copy_are_never_kept(self) -> None:
+        """#5170: a symlinked Java source, Android manifest and directory are taken out of the
+        copy, though each leads to a file the step keeps. Failing-before (mutants): keeping a
+        symlinked file of either name, or never unlinking a symlinked directory."""
+        example = "android/app/src/main/java/io/example"
+        done, left = self._run(
+            [f"{example}/Main.java"],
+            links=[(f"{example}/Linked.java", "Main.java"),
+                   (f"{example}/AndroidManifest.xml", "Main.java"),
+                   ("android/app/src/main/java/io/linked", "example")])
+        self.assertEqual(done.returncode, 0, done.stderr)
+        self.assertEqual(
+            left,
+            [
+                "codeql-source/",
+                "codeql-source/android/",
+                "codeql-source/android/app/",
+                "codeql-source/android/app/src/",
+                "codeql-source/android/app/src/main/",
+                "codeql-source/android/app/src/main/java/",
+                "codeql-source/android/app/src/main/java/io/",
+                f"codeql-source/{example}/",
+                f"codeql-source/{example}/Main.java",
+            ],
+        )
+        self.assertIn("kept 1 Java sources and Android manifests, removed 2 other files of the copy", done.stdout)
 
     def test_a_copy_with_nothing_to_analyse_fails_the_leg(self) -> None:
         # The checkout's own Java sources do not count: they are not the candidate's.
@@ -7911,6 +8249,37 @@ class ClusterFuzzLiteWiringTests(unittest.TestCase):
         self.assertIn("  workflow_dispatch:", on_text)
         self.assertIn("mode: ${{ github.event_name == 'pull_request' && 'code-change' || 'batch' }}", self.text)
 
+    def test_a_hang_ends_at_a_step_limit_and_fails_the_check(self) -> None:
+        """#5444: a hung artifact lookup in `Build fuzzers` ran to the job's old 20-minute limit."""
+        block = "\n".join(_workflow_job_blocks("clusterfuzzlite.yml")["nk-json"])
+        steps = {name: _named_step(block, name) for name in re.findall(r"(?m)^ {6}- name: (.+)$", block)}
+        self.assertEqual(len(steps), len(re.findall(r"(?m)^ {6}- ", block)), "every step has a name")
+        limits = {}
+        for name, step in steps.items():
+            found = re.findall(r"(?m)^ {8}timeout-minutes: (\d+)$", step)
+            self.assertEqual(len(found), 1, f"{name}: expected one step-level timeout-minutes")
+            limits[name] = int(found[0])
+        self.assertEqual(limits, {"Build fuzzers": 6, "Run changed-code fuzzing": 8})
+        job_limits = [int(value) for value in re.findall(r"(?m)^ {4}timeout-minutes: (\d+)$", block)]
+        self.assertEqual(job_limits, [16])
+        self.assertGreaterEqual(job_limits[0], sum(limits.values()))
+        # The fuzzing step's limit leaves room for the longest configured run.
+        seconds = re.findall(r"(?m)^ {10}fuzz-seconds: .*&& (\d+) \|\| (\d+) \}\}$", block)
+        self.assertEqual(len(seconds), 1)
+        self.assertGreater(limits["Run changed-code fuzzing"] * 60, max(int(value) for value in seconds[0]))
+        # A limit that is reached must turn the check red.
+        self.assertNotIn("continue-on-error", self.text)
+        self.assertNotIn("dry-run", self.text)
+
+    def test_the_build_skips_the_coverage_lookup(self) -> None:
+        # Nothing here uploads a coverage report, so the lookup can only find nothing or hang.
+        # It would choose between targets, and there is one: a second one reopens the choice.
+        block = "\n".join(_workflow_job_blocks("clusterfuzzlite.yml")["nk-json"])
+        self.assertIn("\n          keep-unaffected-fuzz-targets: true\n", _named_step(block, "Build fuzzers"))
+        self.assertNotRegex(self.text, r"(?m)^\s*(mode|sanitizer): .*coverage")
+        build = (ROOT / ".clusterfuzzlite" / "build.sh").read_text(encoding="utf-8")
+        self.assertEqual(re.findall(r'-o "\$OUT/([^"]+)"', build), ["nk_json_fuzzer"])
+
     def test_the_check_is_not_a_trust_verdict_producer(self) -> None:
         # A pull request that does not start it must not be left waiting on it.
         verdict = (ROOT / "tools" / "ci_trust_verdict.py").read_text(encoding="utf-8")
@@ -8313,8 +8682,7 @@ class BetterleaksAllowlistTests(unittest.TestCase):
 
     filter_body: ClassVar[str]
 
-    # Built from pieces so this file itself holds no scanner-shaped literal.
-    ALLOWED = "libadler." + "1951" + "c218" + ".prx"
+    ALLOWED = betterleaks_canary.PLAYER_STATE_ALLOWED
 
     CLAUSE = re.compile(
         r'\(attributes\["path"\] == "(?P<path>[^"]+)" &&\s*'
@@ -8345,37 +8713,9 @@ class BetterleaksAllowlistTests(unittest.TestCase):
                                   "rule": "generic-api-key",
                                   "secret": '"' + self.ALLOWED + '"'}])
 
-    @staticmethod
-    def _betterleaks() -> str | None:
-        home = Path(os.environ.get("PRE_COMMIT_HOME", Path.home() / ".cache" / "pre-commit"))
-        for name in ("betterleaks", "betterleaks.exe"):
-            for path in home.glob(f"*/golangenv-*/bin/{name}"):
-                return str(path)
-        return None
-
-    def test_scanner_allows_the_value_and_still_catches_another(self) -> None:
-        scanner = self._betterleaks()
-        if scanner is None:
-            self.skipTest("the pinned Betterleaks binary is not installed (pre-commit has not run here)")
-        line = '    assert(strcmp(key, "{}") == 0);\n'
-        with tempfile.TemporaryDirectory() as tmp:
-            target = Path(tmp) / "tests" / "native" / "test_player_state.c"
-            target.parent.mkdir(parents=True)
-            config = Path(tmp) / ".betterleaks.toml"
-            config.write_text((ROOT / ".betterleaks.toml").read_text(encoding="utf-8"), encoding="utf-8")
-
-            def scan(value: str) -> int:
-                target.write_text(line.format(value), encoding="utf-8")
-                return subprocess.run([scanner, "dir", ".", "--config", str(config), "--no-color"],
-                                      cwd=tmp, capture_output=True, text=True, timeout=120).returncode
-
-            self.assertEqual(scan(self.ALLOWED), 0, "the allowed value must pass")
-            self.assertNotEqual(scan("libadler." + "7e3a" + "90d4" + ".prx"), 0,
-                                "a different value at the same path must still be caught")
-
 
 class BetterleaksCanaryExitCodeTests(unittest.TestCase):
-    """tools/betterleaks_canary.py: a positive canary passes only on a detection.
+    """tools/betterleaks_canary.py: a positive canary passes only on a detection, a negative one only on a clean scan.
 
     Betterleaks exits 1 for leaks found and also for a fatal error (a config that does
     not load, a git target that is not a repository). With exit 1 as the positive
@@ -8383,31 +8723,79 @@ class BetterleaksCanaryExitCodeTests(unittest.TestCase):
     """
 
     FAKE = "fake-betterleaks"
+    #: The pinned binary's default inline allow markers.
+    SCANNER_ALLOW_MARKERS = ("betterleaks" + ":allow", "gitleaks" + ":allow")
 
     @staticmethod
-    def _fake_scanner(*, broken_rule_config: bool):
+    def _fake_scanner(*, broken_rule_config: bool, fails: Callable[[list[str]], bool] | None = None,
+                      skips_over_limit: Callable[[list[str]], bool] | None = None,
+                      limit_message: str = "skipped Git content over a limit", loads_any_config: bool = False,
+                      allows_player_state_path: bool = False):
         """A stand-in that answers each canary scan as a working scanner would.
 
         It mirrors the pinned binary's codes: a leak exits with --exit-code (default 1),
         a clean scan exits 0, and a config that fails to load exits 1 whatever
-        --exit-code says.
+        --exit-code says. Like the binary, it drops a finding on a line carrying an
+        allow marker unless the command passes --no-allow-signatures. A command
+        ``fails`` selects ends in a scanner error (exit 1), and one ``skips_over_limit``
+        selects logs the binary's size-limit warning and otherwise answers as usual.
+        A blob over --git-max-blob-mib in the over-limit repository is skipped with
+        ``limit_message``. ``loads_any_config`` accepts a config that is not TOML, and
+        ``allows_player_state_path`` drops every finding in the player-state test.
         """
         import betterleaks_canary
 
         real_run = subprocess.run
-        clean_targets = {("dir", "tools/test_history_audit.py"), ("git", ".")}
+        clean_targets = {("fs", "tools/test_history_audit.py"), ("git", ".")}
+
+        def marked(command: list[str], cwd: object) -> bool:
+            path = Path(str(cwd or ".")) / command[2]
+            return (command[1] == "fs" and "--no-allow-signatures" not in command and path.is_file()
+                    and any(marker.encode() in path.read_bytes()
+                            for marker in BetterleaksCanaryExitCodeTests.SCANNER_ALLOW_MARKERS))
+
+        def loads(config: Path) -> bool:
+            try:
+                tomllib.loads(config.read_text(encoding="utf-8"))
+            except tomllib.TOMLDecodeError:
+                return loads_any_config
+            return True
+
+        def allowed(command: list[str], cwd: object) -> bool:
+            if command[1:3] != ["fs", betterleaks_canary.PLAYER_STATE_TEST]:
+                return False
+            text = (Path(str(cwd)) / command[2]).read_text(encoding="utf-8")
+            return allows_player_state_path or betterleaks_canary.PLAYER_STATE_ALLOWED in text
+
+        def over_limit(command: list[str]) -> bool:
+            limit = next((int(part.partition("=")[2]) for part in command
+                          if part.startswith("--git-max-blob-mib=")), 64)
+            blob = Path(command[2]) / "over-limit.txt"
+            return command[1] == "git" and blob.is_file() and blob.stat().st_size > limit << 20
 
         def fake_run(command, *args, **kwargs):
             if not command or command[0] != BetterleaksCanaryExitCodeTests.FAKE:
                 return real_run(command, *args, **kwargs)
             mode, target = command[1], command[2]
             config = Path(command[command.index("--config") + 1])
-            if broken_rule_config and config != betterleaks_canary.CONFIG:
+            if not loads(config) or (broken_rule_config and config != betterleaks_canary.CONFIG):
                 return subprocess.CompletedProcess(command, 1, None, "FTL unable to load config\n")
-            if (mode, target) in clean_targets or (mode == "git" and Path(target).name == "ignored-repo"):
-                return subprocess.CompletedProcess(command, 0, None, "")
+            if fails is not None and fails(command):
+                return subprocess.CompletedProcess(command, 1, None, "FTL failed to scan Git repository\n")
+            if over_limit(command):
+                return subprocess.CompletedProcess(command, 0, None, f"WRN {limit_message}\n")
+            log = ""
+            if skips_over_limit is not None and skips_over_limit(command):
+                log = 'WRN skipped Git content over a limit content="blob size 70000000 exceeds limit 67108864"\n'
+            cwd = kwargs.get("cwd")
+            if marked(command, cwd) or allowed(command, cwd) or (mode, target) in clean_targets or (
+                mode == "git" and (Path(target).name == "ignored-repo" or
+                                   (Path(target).name == "merge-only-repo" and
+                                    betterleaks_canary.HISTORY_MERGES not in command))
+            ):
+                return subprocess.CompletedProcess(command, 0, None, log)
             leak_exit = int(command[command.index("--exit-code") + 1]) if "--exit-code" in command else 1
-            return subprocess.CompletedProcess(command, leak_exit, None, "WRN leaks found: 1\n")
+            return subprocess.CompletedProcess(command, leak_exit, None, log + "WRN leaks found: 1\n")
 
         return mock.patch.object(betterleaks_canary.subprocess, "run", side_effect=fake_run)
 
@@ -8418,8 +8806,7 @@ class BetterleaksCanaryExitCodeTests(unittest.TestCase):
             self.assertEqual(betterleaks_canary.run(self.FAKE), 0)
 
     def test_history_canary_scans_only_what_head_reaches(self) -> None:
-        """A bare `git .` scan defaults to `git log --all`, and the CI checkout fetches
-        every branch, so one unrelated branch's finding failed every pull request."""
+        """The CI checkout fetches other branches, so pin the canary's revision."""
         import betterleaks_canary
 
         commands: list[list[str]] = []
@@ -8429,9 +8816,114 @@ class BetterleaksCanaryExitCodeTests(unittest.TestCase):
                         if call.args and call.args[0] and call.args[0][0] == self.FAKE]
         checkout = [command for command in commands if command[1:3] == ["git", "."]]
         self.assertEqual(len(checkout), 1, commands)
-        options = [part for part in checkout[0] if part.startswith("--log-opts=")]
-        self.assertEqual(options, [f"--log-opts={betterleaks_canary.HISTORY_LOG_OPTIONS} HEAD"])
-        self.assertFalse(any("--all" in part for part in checkout[0]))
+        options = [part for part in checkout[0]
+                   if part.startswith(("--include=", "--git-max-blob-mib=", "--revision="))]
+        self.assertEqual(options, [*betterleaks_canary.HISTORY_OPTIONS, "--revision=HEAD"])
+        for command in commands:
+            self.assertTrue(set(betterleaks_canary.DETECTION_ONLY).issubset(command))
+
+    def test_a_scanner_error_fails_a_canary_that_expects_no_leaks(self) -> None:
+        """A canary that expects a clean scan passes only on exit 0. Failing-before: the fake scanner failed only
+        positive canaries, so a guard that let a scanner error pass where no leak was expected passed every test."""
+        import betterleaks_canary
+
+        negatives: dict[str, Callable[[list[str]], bool]] = {
+            "deliberate-history-audit-fixture": lambda command: command[1:3] == ["fs", "tools/test_history_audit.py"],
+            "ignored-untracked-history": lambda command: (
+                command[1] == "git" and Path(command[2]).name == "ignored-repo"),
+            "merge-only-secret-without-merge-patches": lambda command: (
+                command[1] == "git" and Path(command[2]).name == "merge-only-repo"
+                and betterleaks_canary.HISTORY_MERGES not in command),
+            "sanitized-history": lambda command: command[1:3] == ["git", "."],
+        }
+        for label, fails in negatives.items():
+            with (self.subTest(label=label), self._fake_scanner(broken_rule_config=False, fails=fails),
+                  contextlib.redirect_stdout(io.StringIO())):
+                with self.assertRaisesRegex(RuntimeError,
+                                            rf"^{re.escape(label)}: expected exit 0, got 1 \(a scanner error"):
+                    betterleaks_canary.run(self.FAKE)
+
+    def test_content_skipped_over_a_size_limit_fails_the_canary(self) -> None:
+        """Betterleaks skips content over a size limit with only a warning, and the scan still exits as if it were
+        complete. Failing-before: the canary read the exit code alone, so a skipped blob read as scanned."""
+        import betterleaks_canary
+
+        skipped: dict[str, Callable[[list[str]], bool]] = {
+            "sanitized-history": lambda command: command[1:3] == ["git", "."],
+            "merge-only-secret-reachable-history": lambda command: (
+                command[1] == "git" and Path(command[2]).name == "merge-only-repo"
+                and betterleaks_canary.HISTORY_MERGES in command and "--revision=HEAD" in command),
+        }
+        for label, skips in skipped.items():
+            with (self.subTest(label=label), self._fake_scanner(broken_rule_config=False, skips_over_limit=skips),
+                  contextlib.redirect_stdout(io.StringIO())):
+                with self.assertRaisesRegex(RuntimeError,
+                                            rf"^{re.escape(label)}: the scanner skipped content over a size limit"):
+                    betterleaks_canary.run(self.FAKE)
+
+    def test_a_reworded_size_limit_warning_fails_the_canary(self) -> None:
+        """The canary and the hosted history scan find a skipped blob only by the scanner's warning text.
+        Failing-before: no canary made the scanner print it, so an upgrade that reworded it disabled both checks
+        and passed."""
+        with (self._fake_scanner(broken_rule_config=False, limit_message="omitted a Git blob above the maximum"),
+              contextlib.redirect_stdout(io.StringIO())):
+            with self.assertRaisesRegex(RuntimeError, r"^over-limit-blob-warning: the scanner did not log"):
+                betterleaks_canary.run(self.FAKE)
+
+    def test_a_config_that_does_not_load_must_be_a_scanner_error(self) -> None:
+        """Failing-before: only a unit test that skips without the binary checked this."""
+        with (self._fake_scanner(broken_rule_config=False, loads_any_config=True),
+              contextlib.redirect_stdout(io.StringIO())):
+            with self.assertRaisesRegex(RuntimeError, r"^config-that-does-not-load: expected a scanner error"):
+                betterleaks_canary.run(self.FAKE)
+
+    def test_the_player_state_exception_must_not_cover_another_value(self) -> None:
+        """Failing-before: only a unit test that skips without the binary checked this."""
+        with (self._fake_scanner(broken_rule_config=False, allows_player_state_path=True),
+              contextlib.redirect_stdout(io.StringIO())):
+            with self.assertRaisesRegex(RuntimeError, r"^player-state-path-new-value: expected exit 99, got 0"):
+                betterleaks_canary.run(self.FAKE)
+
+    def test_an_inline_allow_marker_cannot_hide_a_canary_secret(self) -> None:
+        """Betterleaks drops a finding whose line carries an allow marker unless --no-allow-signatures is given.
+        Failing-before: no scan passed the flag and no canary planted a marker, so a commit could mark its own
+        secret allowed."""
+        import betterleaks_canary
+
+        self.assertIn("--no-allow-signatures", betterleaks_canary.DETECTION_ONLY)
+        self.assertEqual(betterleaks_canary.ALLOW_MARKERS, self.SCANNER_ALLOW_MARKERS)
+        output = io.StringIO()
+        with self._fake_scanner(broken_rule_config=False), contextlib.redirect_stdout(output):
+            self.assertEqual(betterleaks_canary.run(self.FAKE), 0)
+        for tool in ("betterleaks", "gitleaks"):
+            self.assertIn(f"inline-allow-marker-{tool}: PASS", output.getvalue())
+        honoured = tuple(flag for flag in betterleaks_canary.DETECTION_ONLY if flag != "--no-allow-signatures")
+        with (mock.patch.object(betterleaks_canary, "DETECTION_ONLY", honoured),
+              self._fake_scanner(broken_rule_config=False), contextlib.redirect_stdout(io.StringIO())):
+            with self.assertRaisesRegex(RuntimeError, r"^inline-allow-marker-betterleaks: expected exit 99, got 0"):
+                betterleaks_canary.run(self.FAKE)
+
+    def test_only_linked_checkout_allows_external_git_objects(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            for linked in (False, True):
+                with self.subTest(linked=linked):
+                    checkout = Path(tmp) / ("linked" if linked else "standalone")
+                    checkout.mkdir()
+                    git_metadata = checkout / ".git"
+                    if linked:
+                        git_metadata.write_text("gitdir: linked-worktree\n", encoding="utf-8")
+                    else:
+                        git_metadata.mkdir()
+                    with (
+                        mock.patch.object(betterleaks_canary, "ROOT", checkout),
+                        self._fake_scanner(broken_rule_config=False) as scanner,
+                        contextlib.redirect_stdout(io.StringIO()),
+                    ):
+                        self.assertEqual(betterleaks_canary.run(self.FAKE), 0)
+                    history = [call.args[0] for call in scanner.call_args_list
+                               if call.args[0][:3] == [self.FAKE, "git", "."]]
+                    self.assertEqual(len(history), 1)
+                    self.assertEqual("--allow-external-objects" in history[0], linked)
 
     def test_config_that_does_not_load_fails_the_positive_canary(self) -> None:
         import betterleaks_canary
@@ -8439,22 +8931,6 @@ class BetterleaksCanaryExitCodeTests(unittest.TestCase):
         with self._fake_scanner(broken_rule_config=True), contextlib.redirect_stdout(io.StringIO()):
             with self.assertRaisesRegex(RuntimeError, r"fixture-secondary-rule: .*got 1 \(a scanner error"):
                 betterleaks_canary.run(self.FAKE)
-
-    def test_pinned_scanner_config_error_is_not_a_detection(self) -> None:
-        import betterleaks_canary
-
-        scanner = BetterleaksAllowlistTests._betterleaks()
-        if scanner is None:
-            self.skipTest("the pinned Betterleaks binary is not installed (pre-commit has not run here)")
-        with tempfile.TemporaryDirectory() as tmp:
-            target = Path(tmp) / "canary.txt"
-            target.write_text("nothing secret here\n", encoding="utf-8")
-            broken = Path(tmp) / "broken.toml"
-            broken.write_text("[[rules]\nid =\n", encoding="utf-8")
-            result = betterleaks_canary._scan(scanner, "dir", str(target), config=broken)
-            self.assertNotIn(result.returncode, (0, betterleaks_canary.LEAKS_FOUND_EXIT))
-            with self.assertRaisesRegex(RuntimeError, "a scanner error"):
-                betterleaks_canary._require("broken-config", result, leaks=True)
 
 
 if __name__ == "__main__":

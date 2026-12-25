@@ -129,6 +129,10 @@ typedef struct {
        NK_RELAY_PORT_OFFSET (10000, PPSSPP's) as prepare_session leaves it. A value past 65535
        keeps online play off for the launch. */
     uint32_t online_play_port_offset;
+    /* The nickname this launch sends to the server gets Nakagawa's mark (#5842): Online play only,
+       never Local play, whose room's address is online_play_server too. Always exported as
+       SR_ADHOC_NAME_MARK, 0 unless online play is on for the launch. */
+    bool online_play_name_mark;
     /* Local play (#4085): when this device hosts, its address and subnet prefix
        ("192.168.1.20/24"), and online_play_server is that address. Always exported as
        SR_LOCAL_PLAY_HOST, empty unless online play is on for this launch and the address is
@@ -317,6 +321,10 @@ bool nk_launch_package_dir_name(const NkGameEntry *game, char *out, size_t out_s
 /* Install a stock arm64 PC package for an existing library entry. */
 bool nk_launch_import_android_package(const char *inbox, const char *user_data_root,
                                       const NkGameEntry *game, char *reason, size_t reason_size);
+/* Replace that entry's installed package with the inbox's once it passes the same check
+   (nk_title_manifest_replace_android_package, #4498). */
+bool nk_launch_replace_android_package(const char *inbox, const char *user_data_root,
+                                       const NkGameEntry *game, char *reason, size_t reason_size);
 
 /* Validate the v1 package discovered for a concrete player library entry: the
  * authentic package, or the enhanced build game->enhancement_package_id names.
@@ -459,6 +467,9 @@ bool nk_launch_runtime_reads_cheats(const char *executable_path);
 /* The same for the Cheats panel's saved choices: false for a package built before them, which
  * nk_launch_start refuses to start with cheats on and choices saved for the title. */
 bool nk_launch_runtime_reads_cheat_choices(const char *executable_path);
+/* The same for the picture shape on the SR_ACE line (wideshape=, #4966): a runtime built before it
+ * refuses the whole line, so its game would run with no Enhanced option at all (#5727). */
+bool nk_launch_runtime_reads_wide_shape(const char *executable_path);
 /* The cheat file a launch with cheats on reads for a title when the session names none:
  * <user_data_root>/cheats/<DISC>.ini, or cheats/cheat.db when the title has no file of its own
  * and a database is there. The path of the title's own file is given when neither exists.

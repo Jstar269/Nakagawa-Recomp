@@ -59,6 +59,15 @@ def _section(text: str, name: str) -> str:
     return match.group(1) if match else ""
 
 
+def _program_starts(script: str) -> list[str]:
+    """The calls that start a program: Exec, ShellExec and every longer name Inno Setup has for them."""
+    return re.findall(r"(?i)\b(?:Shell)?Exec\w*\s*\(", script)
+
+
+def _files_lines(text: str) -> list[str]:
+    return [line for line in _code(_section(text, "Files")).splitlines() if line.strip()]
+
+
 class InstallerScriptTests(unittest.TestCase):
     """Rules the script keeps; each is a promise in the design (docs and issue #2208)."""
 
@@ -132,12 +141,26 @@ class InstallerScriptTests(unittest.TestCase):
         script = _code(self.text)
         self.assertIsNone(re.search(r"(?im)^\s*\[run\]", script), "Setup must have no [Run] section")
         self.assertIsNone(re.search(r"(?i)\bpostinstall\b", script), "Setup must have no postinstall flag")
+        self.assertEqual(_program_starts(script), [], "Setup must start no program from [Code]")
+
+    def test_every_exec_function_of_inno_setup_counts_as_a_program_start(self):
+        # #5395: ExecAsOriginalUser( is not Exec(, so a pattern for the short name alone misses it.
+        for name in ("Exec", "ExecAsOriginalUser", "ExecAndLogOutput", "ExecAndCaptureOutput", "ShellExec",
+                     "ShellExecAsOriginalUser"):
+            with self.subTest(name=name):
+                launch = f"  if CurStep = ssDone then\n    {name}(ExpandConstant('{{app}}\\bin\\{{#AppExe}}'), '');\n"
+                self.assertEqual(_program_starts(_code(self.text) + launch), [f"{name}("])
+        self.assertEqual(_program_starts("ExpandConstant('{app}'); Executable := ''; NotExec('');"), [])
 
     def test_the_files_are_the_package_and_get_deterministic_times(self):
-        files = [line for line in _section(self.text, "Files").splitlines() if line.strip()]
-        self.assertEqual(len(files), 1)
+        files = _files_lines(self.text)
+        self.assertEqual(len(files), 2)
         self.assertTrue(files[0].startswith('Source: "{#PackageDir}\\*"'))
-        self.assertIn("touch", files[0].split("Flags:")[1])
+        # Everything but the list, then the list: an interrupted upgrade keeps the previous install's (#5578).
+        self.assertIn(f'Excludes: "\\{build_installer.SUMS_NAME}"', files[0])
+        self.assertTrue(files[1].startswith(f'Source: "{{#PackageDir}}\\{build_installer.SUMS_NAME}"'))
+        for line in files:
+            self.assertIn("touch", line.split("Flags:")[1])
         self.assertEqual(_directive(self.text, "TouchDate"), "{#TouchDate}")
         self.assertEqual(_directive(self.text, "TouchTime"), "{#TouchTime}")
         self.assertEqual(_directive(self.text, "TimeStampsInUTC"), "yes")
@@ -300,6 +323,13 @@ class UninstallRuleTests(unittest.TestCase):
         self.assertLess(body.index("Result := True;"), body.index("if FindFirst(Path, Found) then"))
         self.assertNotIn("Result := False", body)
         self.assertIn("Result := (Found.Attributes and FILE_ATTRIBUTE_REPARSE_POINT) <> 0;", body)
+
+    def test_the_uninstall_page_shows_the_heading_for_this_install(self):
+        # RealProbeTests runs UninstallHeading itself; this pins what the page hands it.
+        init = self.text[self.text.index("function InitializeUninstall"):]
+        self.assertIn("Heading.Caption := UninstallHeading(ExpandConstant('{app}'), UserDataRoot);", init)
+        # Without this a folder named R&D is shown as RD, with the D underlined.
+        self.assertIn("Heading.ShowAccelChar := False;", init)
 
     def test_an_uninstall_while_the_player_runs_changes_nothing(self):
         # Inno's uninstaller does not close programs (measured: a silent uninstall left the locked player behind
@@ -942,6 +972,42 @@ class RealCompilerTests(unittest.TestCase):
             self.assertNotEqual(later["sha256"], digests[0])
 
 
+@unittest.skipUnless(_RUN_COMPILER_TESTS, _NO_COMPILER)
+class RealInterruptedUpgradeTests(unittest.TestCase):
+    """The script's own ``[Files]`` lines in a Setup that only copies: no uninstall entry, shortcut or ``[Code]``."""
+
+    def test_an_interrupted_upgrade_keeps_the_previous_list_until_every_file_is_copied(self):
+        with tempfile.TemporaryDirectory(prefix="nk-installer-interrupt-") as temp:
+            root = Path(temp)
+            package = root / "package"
+            _player_package(package)
+            script = root / "copy-only.iss"
+            script.write_text(
+                "[Setup]\nAppName=Nakagawa copy-only test\nAppVersion=1\nDefaultDirName={autopf}\\" "nakagawa-copy-only-test\n"
+                "PrivilegesRequired=lowest\nUninstallable=no\nCloseApplications=no\nOutputBaseFilename=copy-only\n"
+                "[Files]\n" + "\n".join(_files_lines(SCRIPT.read_text(encoding="utf-8"))) + "\n", encoding="utf-8")
+            compiled = subprocess.run([str(build_installer.find_iscc()), "/Q", f"/DPackageDir={package}", f"/O{root}",
+                                       str(script)], capture_output=True, text=True, timeout=120, check=False)
+            self.assertEqual(compiled.returncode, 0, compiled.stdout + compiled.stderr)
+
+            app = root / "app"
+            player = app / "bin" / "nakagawa_player.exe"
+            player.parent.mkdir(parents=True)
+            for path in (player, app / "LICENSE", app / build_installer.SUMS_NAME):
+                path.write_bytes(b"previous")
+            command = [str(root / "copy-only.exe"), "/VERYSILENT", "/SUPPRESSMSGBOXES", "/CURRENTUSER", "/NORESTART",
+                       "/SP-", f"/DIR={app}"]
+            # On Windows an open file cannot be replaced, so Setup stops at the player with other files copied.
+            with player.open("rb"):
+                stopped = subprocess.run(command, timeout=120, check=False)
+            self.assertNotEqual(stopped.returncode, 0)
+            self.assertEqual((app / "LICENSE").read_bytes(), b"licence")
+            self.assertEqual((app / build_installer.SUMS_NAME).read_bytes(), b"previous")
+
+            self.assertEqual(subprocess.run(command, timeout=120, check=False).returncode, 0)
+            self.assertEqual(verify_installer.compare_installed(package, app), [])
+
+
 def _junction(target: Path, link: Path) -> None:
     import _winapi  # Windows only; a junction needs no privilege, unlike a symbolic link
     # The repository's mypy run checks with Linux's stubs, which lack this Windows-only function.
@@ -1040,6 +1106,22 @@ class RealProbeTests(unittest.TestCase):
         self.assertFalse((data / "config").exists())
         self.assertEqual(out.read_text(encoding="utf-8").splitlines(), ["ProbePlayer/RetroAchievements 1 0"])
 
+    def test_the_uninstall_page_names_the_folder_that_stays(self):
+        out = self.root / "heading.txt"
+        app = self.root / "app"
+        root = self.root / "local" / "Nakagawa"
+        (app / "bin").mkdir(parents=True)
+        (app / "bin" / "portable.txt").touch()  # the marker alone: no data was kept there yet
+        self.run_probe("heading", APP=app, ROOT=root, OUT=out)
+        self.assertEqual(out.read_text(encoding="utf-8"),
+                         f"This removes the program. Your imported games, saves and settings stay in {root} unless you "
+                         "tick the box below.")
+        (app / "bin" / "data").mkdir()
+        self.run_probe("heading", APP=app, ROOT=root, OUT=out)
+        self.assertEqual(out.read_text(encoding="utf-8"),
+                         f"This removes the program. Your games, saves and settings in {app / 'bin' / 'data'} stay. "
+                         f"The box below is only about those in {root}.")
+
     def same_path(self, a: str, b: str) -> str:
         out = self.root / "samepath.txt"
         out.unlink(missing_ok=True)
@@ -1079,6 +1161,8 @@ class RealProbeTests(unittest.TestCase):
         (base / "data" / "library" / "deep" / "save.bin").write_bytes(b"save")
         (base / "other").mkdir()
         (base / "other" / "untouched.txt").write_text("not a data folder", encoding="utf-8")
+        (base / "saves-backup-20261222-101112").mkdir()  # what a factory reset leaves beside the folder it moved
+        (base / "saves-backup-20261222-101112" / "save.bin").write_bytes(b"backup")
         return base
 
     def test_the_data_delete_removes_junctions_as_links_and_read_only_files(self):
@@ -1092,6 +1176,9 @@ class RealProbeTests(unittest.TestCase):
         read_only = base / "saves" / "slot.bin"
         read_only.write_bytes(b"slot")
         os.chmod(read_only, 0o444)
+        portable = self.root / "local" / "Nakagawa portable" / "bin" / "data" / "saves" / "save.bin"
+        portable.parent.mkdir(parents=True)  # a data root of its own, beside the default one
+        portable.write_bytes(b"portable")
         self.run_probe("userdata", ROOT=base)
         for name in ("config", "data", "logs", "saves"):
             with self.subTest(name):
@@ -1100,6 +1187,8 @@ class RealProbeTests(unittest.TestCase):
         self.assertEqual(cache_kept.read_text(encoding="utf-8"), "keep me")
         self.assertEqual(kept.read_text(encoding="utf-8"), "keep me")
         self.assertEqual((base / "other" / "untouched.txt").read_text(encoding="utf-8"), "not a data folder")
+        self.assertEqual((base / "saves-backup-20261222-101112" / "save.bin").read_bytes(), b"backup")
+        self.assertEqual(portable.read_bytes(), b"portable")
 
     def test_the_data_delete_removes_symbolic_links_as_links(self):
         base = self._data_root()

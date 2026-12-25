@@ -35,6 +35,23 @@ static bool control(uint32_t cp) {
     return cp < 0x20 || (cp >= 0x7f && cp <= 0x9f);
 }
 
+/* Invisible format characters that reorder or hide text (#5061): the bidirectional embeddings,
+ * overrides and isolates, the zero-width space and the byte-order mark. A headline is plain
+ * text, so none of them has a use there. */
+static bool format_char(uint32_t cp) {
+    return cp == 0x200b || (cp >= 0x202a && cp <= 0x202e) || (cp >= 0x2066 && cp <= 0x2069) ||
+           cp == 0xfeff;
+}
+
+/* The same characters written as UTF-8 bytes, not as a \u escape. */
+static bool format_bytes(const unsigned char *p, size_t left) {
+    if (left < 3u) return false;
+    if (p[0] == 0xef && p[1] == 0xbb && p[2] == 0xbf) return true;
+    if (p[0] != 0xe2) return false;
+    if (p[1] == 0x80) return p[2] == 0x8b || (p[2] >= 0xaa && p[2] <= 0xae);
+    return p[1] == 0x81 && p[2] >= 0xa6 && p[2] <= 0xa9;
+}
+
 /* Check every string, even keys and future fields. Do this before the JSON
  * reader turns an escaped NUL into the end of a C string. The reader checks
  * UTF-8, raw C0 characters inside strings and the rest of the JSON grammar. */
@@ -42,13 +59,14 @@ static bool clean_strings(const char *text, size_t size) {
     for (size_t i = 0; i < size; ++i) {
         unsigned char c = (unsigned char)text[i];
         if (c == 0 || c == 0x7f ||
-            (c == 0xc2 && i + 1 < size && (unsigned char)text[i + 1] <= 0x9f))
+            (c == 0xc2 && i + 1 < size && (unsigned char)text[i + 1] <= 0x9f) ||
+            format_bytes((const unsigned char *)text + i, size - i))
             return false;
         if (c == '\\') {
             uint32_t cp;
             size_t consumed;
             if (nk_json_decode_escape(text + i + 1, size - i - 1, &cp, &consumed) ||
-                control(cp)) return false;
+                control(cp) || format_char(cp)) return false;
             i += consumed;
         }
     }
@@ -122,9 +140,12 @@ static bool field(const NkJsonNode *obj, const char *key, char *dst, size_t size
 static NkNewsStatus parse_feed(const NkJsonNode *root, NkNewsFeed *out) {
     const char *format = nk_json_get_string(nk_json_obj_get(root, "format"));
     const NkJsonNode *items = nk_json_obj_get(root, "items");
+    const NkJsonNode *schema = nk_json_obj_get(root, "schema_version");
     int64_t version;
-    if (!format || strcmp(format, "nakagawa-news") ||
-        !nk_json_get_int64(nk_json_obj_get(root, "schema_version"), &version))
+    /* A version past 64 bits is not a number the reader holds, so the file is invalid, not a
+     * newer version (#5061): nk_json_get_int64 returns the clamped value. */
+    if (!format || strcmp(format, "nakagawa-news") || !nk_json_get_int64(schema, &version) ||
+        schema->u.num.integer_overflow)
         return NK_NEWS_INVALID;
     if (version != 1) return NK_NEWS_VERSION;
     if (!nk_json_is_array(items)) return NK_NEWS_INVALID;

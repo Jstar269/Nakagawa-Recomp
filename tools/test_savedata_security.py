@@ -194,6 +194,9 @@ int32_t sr_savedata_console_offset_minutes(void) { return 0; }
 /* src/rt/replay_checkpoint.c gates user-file writes while a save state loads (#2146); no load
  * runs here. */
 void sr_savestate_user_write(const char *what) { (void)what; }
+/* src/rt/gui.c says a refused save in a short in-game toast (#4850, #4948); nothing is drawn
+ * here. */
+void gui_toast(const char *head, const char *text) { (void)head; (void)text; }
 /* src/rt/sched.c supplies the preemption timer's flag, its edge inside a long call and the
  * driver's stop check (#1296). The stub stands for the stronger thread that edge runs: it notes,
  * the first time, what the SAVE had published by then, keeps that thread due again when
@@ -2151,6 +2154,9 @@ int32_t sr_savedata_console_offset_minutes(void) { return 0; }
 /* src/rt/replay_checkpoint.c gates user-file writes while a save state loads (#2146); no load
  * runs here. */
 void sr_savestate_user_write(const char *what) { (void)what; }
+/* src/rt/gui.c says a refused save in a short in-game toast (#4850, #4948); nothing is drawn
+ * here. */
+void gui_toast(const char *head, const char *text) { (void)head; (void)text; }
 
 /* LIST can ignore a plain file only if its attributes can be read. */
 static const wchar_t *denied_attributes;

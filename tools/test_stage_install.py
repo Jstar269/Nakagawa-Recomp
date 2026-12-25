@@ -1008,6 +1008,40 @@ class LinuxInstallTests(unittest.TestCase):
                                     r"libSDL3\.so\.0 staging collision: libSDL3\.so\.0 is a directory"):
             stage()
 
+    def test_a_libcurl_beside_the_player_is_refused(self):
+        """#5169: the player's $ORIGIN run path finds a libcurl in bin/ before the host's, so neither the
+        manifest written at staging nor the release check (--verify-runtime-manifest) accepts one, whatever
+        it holds. A closure cannot reach one either: libcurl has no licence record to stage it under."""
+        dest = self.root / "install"
+        stage_install.stage_install(dest, self.player, repo=self.repo)
+        bin_dir = dest / "bin"
+        stage_runtime_dlls.verify_runtime_manifest(bin_dir)
+        curl = synthetic_elf(soname="libcurl.so.4", needed=("libc.so.6",))
+        for name, data in (("libcurl.so.4", curl), ("libcurl-gnutls.so.4", curl),
+                           ("libcurl.so.4.8.0", curl), ("LIBCURL.SO.4", b"not a library")):
+            with self.subTest(name=name):
+                (bin_dir / name).write_bytes(data)
+                for check in (stage_runtime_dlls.verify_runtime_manifest, stage_runtime_dlls.write_runtime_manifest):
+                    with self.assertRaisesRegex(stage_runtime_dlls.RuntimeManifestError,
+                                                rf"RUNTIME_HOST_ONLY_LIBRARY: {re.escape(name)} is in "):
+                        check(bin_dir)
+                (bin_dir / name).unlink()
+        self._link(bin_dir / "libcurl.so.4", self.libs / self.sdl3_file)
+        with self.assertRaisesRegex(stage_runtime_dlls.RuntimeManifestError, "RUNTIME_HOST_ONLY_LIBRARY"):
+            stage_runtime_dlls.verify_runtime_manifest(bin_dir)
+        (bin_dir / "libcurl.so.4").unlink()
+        # A companion whose name only starts like the library's is another file: a notice or a
+        # debug file is not a runtime binary, so both steps accept it as before.
+        for name in ("libcurl.so.4.LICENSE", "libcurl.so.txt", "libcurl.so.debug", "libcurl.software"):
+            with self.subTest(companion=name):
+                (bin_dir / name).write_text("companion\n", encoding="utf-8")
+                try:
+                    stage_runtime_dlls.write_runtime_manifest(bin_dir)
+                    stage_runtime_dlls.verify_runtime_manifest(bin_dir)
+                finally:
+                    (bin_dir / name).unlink()
+        stage_runtime_dlls.verify_runtime_manifest(bin_dir)
+
     def test_the_manifest_records_each_elf_file_by_its_own_kind(self):
         """Verification checks an ELF entry's recorded kind against the file's DT_SONAME, refuses a kind no
         binary has, and a damaged ELF file is a named manifest error."""
@@ -1433,24 +1467,75 @@ class LinuxInstallTests(unittest.TestCase):
         self.assertEqual(victim.read_bytes(), b"another program's file")
         self.assertTrue(link.is_symlink())
 
+    @unittest.skipUnless(stage_install.ENTRY_FOLDER_HANDLES,
+                         "this host opens no folder relative to another, so the write goes by path")
+    def test_a_folder_swapped_for_a_link_after_the_check_gets_nothing(self):
+        """#4348: the link check and the write were separate steps on paths.
+
+        The seam runs the real check, then swaps a folder on the way for a link to a folder outside
+        the data folder, as another process of the same user could between the two steps.
+        """
+        outside = self.root / "outside"
+        outside.mkdir()
+        real_check = stage_install._refuse_entry_links
+        cases = {
+            # The folder exists at the check and is renamed away, a link taking its name.
+            "existing applications folder": (lambda: self._entry().parent.mkdir(parents=True),
+                                             lambda: self._entry().parent.rename(self.root / "moved")),
+            # The folder is missing at the check and a link appears before it is made.
+            "missing applications folder": (lambda: Path(self.data).mkdir(parents=True), lambda: None),
+            "icon size folder": (lambda: self._icon().parent.mkdir(parents=True),
+                                 lambda: shutil.rmtree(self._icon().parent.parent)),
+        }
+        for name, (prepare, clear) in cases.items():
+            with self.subTest(folder=name):
+                self.data = self.root / f"xdg {name}"
+                target = self._icon() if name.startswith("icon") else self._entry()
+                swapped = target.parent.parent if name.startswith("icon") else target.parent
+                prepare()
+
+                def check_then_swap(base: Path, path: Path, clear=clear, swapped=swapped) -> None:
+                    real_check(base, path)
+                    clear()
+                    self._link(swapped, outside, folder=True)
+
+                with mock.patch.object(stage_install, "_refuse_entry_links", side_effect=check_then_swap), \
+                        self.assertRaisesRegex(stage_install.InstallError, "INSTALL_DESKTOP_ENTRY_LINK"):
+                    stage_install._write_entry_file(Path(self.data), target, b"[Desktop Entry]\n")
+                self.assertEqual(self._tree(outside), {})
+                self.assertTrue(swapped.is_symlink())
+                swapped.unlink()
+
     def test_the_entry_is_replaced_whole_and_leaves_no_temporary_file(self):
         dest = self._unpacked_archive()
         self.assertEqual(self._run_main("--dest", str(dest), "--add-desktop-entry")[0], 0)
         first = self._entry().read_bytes()
         real_replace = os.replace
-        seen: list[tuple[str, str]] = []
+        seen: list[tuple[int, str]] = []
 
-        def replace(source, target):
+        def replace(source, target, *, src_dir_fd=None, dst_dir_fd=None):
             # The new bytes are complete in the same folder before the name changes hands.
-            seen.append((Path(source).parent.as_posix(), Path(target).name))
-            self.assertEqual(Path(target).read_bytes() if Path(target).name.endswith(".desktop") else first, first)
-            return real_replace(source, target)
+            self.assertEqual(src_dir_fd, dst_dir_fd)
+            if dst_dir_fd is None:
+                self.assertEqual(Path(source).parent, Path(target).parent)
+                seen.append((Path(target).parent.stat().st_ino, Path(target).name))
+                old = Path(target).read_bytes() if Path(target).name.endswith(".desktop") else first
+            else:
+                self.assertEqual(Path(target).name, target)
+                seen.append((os.fstat(dst_dir_fd).st_ino, target))
+                if target.endswith(".desktop"):
+                    with os.fdopen(os.open(target, os.O_RDONLY, dir_fd=dst_dir_fd), "rb") as stream:
+                        old = stream.read()
+                else:
+                    old = first
+            self.assertEqual(old, first)
+            return real_replace(source, target, src_dir_fd=src_dir_fd, dst_dir_fd=dst_dir_fd)
 
         with mock.patch.object(stage_install.os, "replace", side_effect=replace):
             self.assertEqual(self._run_main("--dest", str(dest), "--add-desktop-entry",
                                             "--arguments=--fullscreen")[0], 0)
-        self.assertEqual(seen, [(self._icon().parent.as_posix(), self._icon().name),
-                                (self._entry().parent.as_posix(), self._entry().name)])
+        self.assertEqual(seen, [(self._icon().parent.stat().st_ino, self._icon().name),
+                                (self._entry().parent.stat().st_ino, self._entry().name)])
         self.assertNotEqual(self._entry().read_bytes(), first)
         for folder in (self._entry().parent, self._icon().parent):
             self.assertEqual([path.name for path in folder.iterdir() if path.name.endswith(".tmp")], [])
@@ -2672,6 +2757,20 @@ class UninstallTests(unittest.TestCase):
         self.assertTrue((self.dest / stage_install.MARKER).is_file())
         self.assertEqual(sorted(Path(kept).name for kept in summary["kept"]),
                          ["data", "portable.txt"])
+
+    def test_portable_data_stays_when_the_marker_was_set_aside(self):
+        """#5576: docs/SETUP.md says to set portable.txt aside to leave portable mode. The uninstall
+        then took bin/ whole, with the saves in it."""
+        save = self.dest / "bin" / "data" / "saves" / "UCUS00000.sav"
+        save.parent.mkdir(parents=True)
+        save.write_bytes(b"save")
+        planned = stage_install.uninstall(self.dest, dry_run=True)
+        self.assertEqual([Path(kept).name for kept in planned["kept"]], ["data"])
+        summary = stage_install.uninstall(self.dest)
+        self.assertEqual(save.read_bytes(), b"save")
+        self.assertEqual([Path(kept).name for kept in summary["kept"]], ["data"])
+        self.assertFalse((self.dest / "bin" / "nakagawa_player.exe").exists())
+        self.assertTrue((self.dest / stage_install.MARKER).is_file())
 
     def test_portable_keep_names_follow_host_case_rules(self):
         current = self.dest / "bin"

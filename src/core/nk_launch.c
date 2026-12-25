@@ -134,6 +134,11 @@ bool nk_launch_runtime_reads_cheat_choices(const char *executable_path) {
     return launch_runtime_names(executable_path, "SR_CHEATS_" "CHOICES");
 }
 
+/* The key's own name, in the runtime's table of the line's keys (src/rt/ace.c). */
+bool nk_launch_runtime_reads_wide_shape(const char *executable_path) {
+    return launch_runtime_names(executable_path, "wide" "shape");
+}
+
 /* The cheat file a launch with cheats on names (#2639): the one the session names, else
    <user_data_root>/cheats/<DISC>.ini with the disc ID as the package folders spell it
    (ULUS12345), or, when that file does not exist, <user_data_root>/cheats/cheat.db if that
@@ -1333,8 +1338,9 @@ bool nk_launch_package_dir_name(const NkGameEntry *game, char *out, size_t out_s
                                               out, out_size);
 }
 
-bool nk_launch_import_android_package(const char *inbox, const char *user_data_root,
-                                      const NkGameEntry *game, char *reason, size_t reason_size) {
+static bool launch_android_package(const char *inbox, const char *user_data_root,
+                                   const NkGameEntry *game, bool replace, char *reason,
+                                   size_t reason_size) {
     if (!game || !memchr(game->iso_path, '\0', sizeof(game->iso_path)) ||
         nk_platform_path_is_device(game->iso_path) || game->enhancement_package_id[0] ||
         game->is_sample || game->is_showcase_package) {
@@ -1342,10 +1348,21 @@ bool nk_launch_import_android_package(const char *inbox, const char *user_data_r
             "An Android package requires a stock library disc with a valid source path.");
         return false;
     }
-    return nk_title_manifest_import_android_package(
+    return (replace ? nk_title_manifest_replace_android_package
+                    : nk_title_manifest_import_android_package)(
         inbox, user_data_root, game->disc_id, game->title_id, game->is_experimental,
         game->selected_executable, game->disc_version, game->iso_path,
         SR_CPUSTATE_ABI_VERSION, reason, reason_size);
+}
+
+bool nk_launch_import_android_package(const char *inbox, const char *user_data_root,
+                                      const NkGameEntry *game, char *reason, size_t reason_size) {
+    return launch_android_package(inbox, user_data_root, game, false, reason, reason_size);
+}
+
+bool nk_launch_replace_android_package(const char *inbox, const char *user_data_root,
+                                       const NkGameEntry *game, char *reason, size_t reason_size) {
+    return launch_android_package(inbox, user_data_root, game, true, reason, reason_size);
 }
 
 NkRuntimePackageStatus nk_launch_validate_runtime_package(
@@ -2808,6 +2825,12 @@ static NkResult launch_start_child(NkLaunchSession *session) {
     envp[env_count++] = env_vsync;
     envp[env_count++] = env_fs;
     envp[env_count++] = env_fullscreen;
+    /* A game the player starts needs its window: with no presenter to open one, the runtime
+       stops by name before the game starts (#5083) rather than run with nothing on screen. A
+       headless acceptance launch keeps its own refusal. Always exported, so an inherited value
+       cannot change it. */
+    envp[env_count++] = session->config.headless_accept_presented_frames > 0u
+        ? "SR_WINDOW_REQUIRED=0" : "SR_WINDOW_REQUIRED=1";
     /* The display the game window opens on, windowed or fullscreen: the one that
        holds the launcher window. Always exported, so an inherited value cannot
        move the window; empty when the launcher does not know its display. */
@@ -2870,6 +2893,9 @@ static NkResult launch_start_child(NkLaunchSession *session) {
         snprintf(env_local_play_host, sizeof(env_local_play_host), "SR_LOCAL_PLAY_HOST=%s",
                  hosting ? session->config.local_play_host : "");
         envp[env_count++] = env_adhoc_enabled;
+        /* Nakagawa's mark on the name (#5842): never for a game that hosts Local play. */
+        envp[env_count++] = adhoc_ok && session->config.online_play_name_mark && !hosting
+            ? "SR_ADHOC_NAME_MARK=1" : "SR_ADHOC_NAME_MARK=0";
         envp[env_count++] = env_adhoc_server;
         envp[env_count++] = env_adhoc_offset;
         envp[env_count++] = env_adhoc_off_file;

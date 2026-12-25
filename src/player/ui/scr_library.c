@@ -33,7 +33,7 @@
 #define LIBRARY_ID_ROW_BASE_SPAN 0x20u
 /* Disc verification on the library: an added image's check, its progress and
    Cancel, or a check that could not finish and Hide, in the heading row. A
-   card's Verified retail, Modified disc or Unknown dump is its badge. */
+   card's Verified retail, Unlisted copy or Unknown dump is its badge. */
 #define LIBRARY_ID_VERIFY LIBRARY_ID(0x000400u)
 #define LIBRARY_ID_VERIFY_SPAN 0x100u
 #define LIBRARY_ID_VERIFY_TEXT ((NkUiId)(LIBRARY_ID_VERIFY + 1u))
@@ -79,6 +79,8 @@
 #define LIBRARY_HEADING_ROW_HEIGHT NK_UI_CONTROL_HEIGHT_SMALL /* its FIND, SORT and pager buttons */
 /* The library notice under the heading (two NK_UI_TYPE_BODY lines) and its gap. */
 #define LIBRARY_ID_NOTICE LIBRARY_ID(0x000026u)
+#define LIBRARY_ID_PLAYERS LIBRARY_ID(0x000027u) /* how many people play online */
+#define LIBRARY_ID_PLAYERS_TEXT LIBRARY_ID(0x000028u)
 #define LIBRARY_NOTICE_ROW_HEIGHT (44.0f + NK_UI_SPACE_4)
 
 /* The library's side margin. Past LIBRARY_MAX_WIDTH of content the margins
@@ -489,7 +491,7 @@ static PlayerUiAction library_empty(NkUi *ui, bool with_icon, NkHostKind host) {
         if (pc) {
             nk_ui_text_role(ui, LIBRARY_ID_EMPTY_NOTE,
                             NK_UI_STR(LIBRARY_DROP_DISC_HINT),
-                            NK_UI_TYPE_CAPTION, theme->dim);
+                            NK_UI_TYPE_CAPTION, theme->muted);
         }
         nk_ui_end_container(ui);
     }
@@ -521,6 +523,10 @@ static bool library_demo_card(NkUi *ui, NkUiId id, const PlayerUiTitle *title, f
     if (!nk_ui_begin_container(ui, id, &layout, &style)) return false;
     if (focused) nk_ui_focus_ring(ui, id, NK_UI_RADIUS_TILE);
     activated = nk_ui_take_activation(ui, id);
+    access_row(ui, id, safe_text(title->title, NK_UI_STR(LIBRARY_DEMO_FALLBACK)),
+               title->library_status,
+               title->render_notice != NULL && title->render_notice[0] != '\0'
+                   ? NK_UI_STR(LIBRARY_GRAPHICS_NOTE) : NULL);
     {
         /* The art panel, flush with the card's left edge. */
         NkUiLayout art = layout_make(NK_UI_LAYOUT_ROW, sizing_fixed(LIBRARY_DEMO_ART_WIDTH),
@@ -650,19 +656,20 @@ static PlayerUiAction library_demos(NkUi *ui, const PlayerUiLibraryModel *model,
     return result;
 }
 
-/* Whether the heading row holds the LIBRARY heading beside everything else it
-   shows (count, FIND, SORT, the update notice, the rebuild line and the pager)
-   in `room` across. */
-static bool library_heading_fits(NkUi *ui, const PlayerUiLibraryModel *model,
-                                 const char *count_text, bool has_games, size_t page_count,
-                                 float room) {
+/* The width of the heading row: LIBRARY when asked for, and everything beside it (the count, how many
+   people play online when `players` is not NULL, FIND, SORT, the update notice, the rebuild line and
+   the pager). */
+static float library_heading_row_width(NkUi *ui, const PlayerUiLibraryModel *model,
+                                       const char *count_text, bool has_games, size_t page_count,
+                                       bool with_heading, const char *players) {
     NkUiTextStyle heading = nk_ui_type(NK_UI_TYPE_DISPLAY, 0u);
     NkUiTextStyle caption = nk_ui_type(NK_UI_TYPE_CAPTION, 0u);
     NkUiTextStyle label = nk_ui_type(NK_UI_TYPE_LABEL_S, 0u);
     uint32_t small = NK_UI_BUTTON_SMALL;
     /* The heading, the count and the spacer, with the gaps after them. */
-    float used = nk_ui_text_width(ui, NK_UI_STR(LIBRARY_HEADING), &heading) + NK_UI_SPACE_4 +
-                 nk_ui_text_width(ui, count_text, &caption) + NK_UI_SPACE_4;
+    float used = nk_ui_text_width(ui, count_text, &caption) + NK_UI_SPACE_4;
+    if (with_heading) used += nk_ui_text_width(ui, NK_UI_STR(LIBRARY_HEADING), &heading) + NK_UI_SPACE_4;
+    if (players != NULL) used += nk_ui_text_width(ui, players, &caption) + NK_UI_SPACE_4;
     if (has_games && !model->find_open) {
         used += NK_UI_SPACE_4 + nk_ui_button_width(ui, NK_UI_STR(LIBRARY_FIND), small);
     }
@@ -697,7 +704,7 @@ static bool library_heading_fits(NkUi *ui, const PlayerUiLibraryModel *model,
                                  &label) +
                 NK_UI_SPACE_3 + nk_ui_button_width(ui, NK_UI_STR(LIBRARY_NEXT), small);
     }
-    return used <= room;
+    return used;
 }
 
 /* A path can differ beyond the tile's text width. Show it whole for the card under
@@ -818,13 +825,31 @@ PlayerUiAction player_ui_screen_library(NkUi *ui,
         }
         /* Heading row: the screen name, its count, and the pager when needed. */
         layout = layout_make(NK_UI_LAYOUT_ROW, sizing_grow(), sizing_fit(), NK_UI_SPACE_4);
+        /* The heading's height also where it is left out, so that no card moves with it. */
+        layout.height.min = library_heading_row_height(nk_ui_text_scale(ui));
         layout.align_y = NK_UI_ALIGN_END;
         if (nk_ui_begin_container(ui, LIBRARY_ID_HEAD, &layout, NULL)) {
+            const float room = width - 2.0f * gutter;
+            char players[96];
+            /* How many people play online now (#5842). It stands beside the count and takes no
+               height, so no card moves when the server answers; without room for it, a game's page
+               still says how many play that game. */
+            bool with_players = model->online_players > 0u && !model->find_open;
+            if (with_players && model->online_nakagawa >= PLAYER_UI_NAKAGAWA_PLAYERS_MIN) {
+                (void)snprintf(players, sizeof(players), NK_UI_STR(LIBRARY_PLAYERS_NAKAGAWA_FORMAT),
+                               model->online_players, model->online_nakagawa);
+            } else {
+                (void)snprintf(players, sizeof(players), NK_UI_STR(LIBRARY_PLAYERS_FORMAT),
+                               model->online_players);
+            }
+            with_players = with_players &&
+                library_heading_row_width(ui, model, count_text, has_games, page_count, false,
+                                          players) <= room;
             /* The LIBRARY tab names the page too, so when the row's controls and
                the heading do not fit across it (a larger text size), the heading
                is left out, as Settings leaves its own out of a short window. */
-            if (library_heading_fits(ui, model, count_text, has_games, page_count,
-                                     width - 2.0f * gutter)) {
+            if (library_heading_row_width(ui, model, count_text, has_games, page_count, true,
+                                          with_players ? players : NULL) <= room) {
                 nk_ui_text_role(ui, LIBRARY_ID_HEADING, NK_UI_STR(LIBRARY_HEADING), NK_UI_TYPE_DISPLAY,
                                 theme->paper);
             }
@@ -836,6 +861,12 @@ PlayerUiAction player_ui_screen_library(NkUi *ui,
                     NkUiTextStyle text = nk_ui_type(NK_UI_TYPE_CAPTION, theme->muted);
                     text.wrap = false;
                     nk_ui_text(ui, LIBRARY_ID_COUNT_TEXT, count_text, &text);
+                    nk_ui_end_container(ui);
+                }
+                if (with_players && nk_ui_begin_container(ui, LIBRARY_ID_PLAYERS, &count_box, NULL)) {
+                    NkUiTextStyle text = nk_ui_type(NK_UI_TYPE_CAPTION, theme->paper);
+                    text.wrap = false;
+                    nk_ui_text(ui, LIBRARY_ID_PLAYERS_TEXT, players, &text);
                     nk_ui_end_container(ui);
                 }
             }

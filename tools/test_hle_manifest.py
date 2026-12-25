@@ -982,7 +982,7 @@ class LiveManifestTests(unittest.TestCase):
                 "io-seek-ms-*, io-seek-umd-*",
                 ["test_io_memory_stick_cells_through_syscall", "test_io_ioctl_disc0_seek_range_and_position"],
                 (
-                    "PSP-HLE-IO-SEEK-001 only", "0x80020325", "0x80010005", "writes only the low out word",
+                    "PSP-HLE-IO-SEEK-001 and PSP-HLE-IO-OPEN-001 only", "0x80020325", "0x80010005", "writes only the low out word",
                     "boot 156", "59520eb0", "runtime checks", "PPSSPP-derived", "sceIoIoctlAsync",
                 ),
             ),
@@ -1005,6 +1005,8 @@ class LiveManifestTests(unittest.TestCase):
                     evidence,
                     [
                         f"docs/HARDWARE_ORACLE.md ({record_id}: {cells_text})",
+                        *(["docs/HARDWARE_ORACLE.md (PSP-HLE-IO-OPEN-001: io-ioctl-ms-*)"]
+                          if handler == "h_IoIoctl" else []),
                         *(f"tests/native/hle_thread_selftest.c:{cell}" for cell in cells),
                     ],
                 )
@@ -1445,9 +1447,9 @@ class LiveManifestTests(unittest.TestCase):
                 self.assertIn(note, source)
         self.assertRegex(source, r"(?m)^    test_sas_core_with_mix_reports_each_refusal_once\(\);$")
         # The record also names these handlers, or the probe calls them. They stay unreviewed: the mixer's
-        # values differ from the record (no key-on delay, no in-between sample, the PCM pitch, the rounding
-        # of a negative volume) and the document publishes no SetVoice, SetVoicePCM or SetPitch answer. The
-        # selftest prints each difference as a named deviation.
+        # values differ from the record (no key-on delay, no in-between sample, the rounding of a negative
+        # volume) and the document publishes no SetVoice, SetVoicePCM or SetPitch answer. The selftest
+        # prints each difference as a named deviation.
         for nid, name, handler in (
             (0x99944089, "__sceSasSetVoice", "h_SasSetVoice"),
             (0xAD84D37F, "__sceSasSetPitch", "h_SasSetPitch"),
@@ -1461,9 +1463,11 @@ class LiveManifestTests(unittest.TestCase):
                 self.assertEqual(self.regs[nid]["status"], "unreviewed")
         for deviation in (
             "KNOWN DEVIATION -0x1000 volume", "KNOWN DEVIATION %s starts with %u zero samples",
-            "KNOWN DEVIATION %s plays no in-between sample", "KNOWN DEVIATION %s rises %d per output sample",
+            "KNOWN DEVIATION %s plays no in-between sample",
         ):
             self.assertIn(deviation, source)
+        # A PCM voice's pitch below 0x1000 is no deviation since #5633: the selftest asserts the cell.
+        self.assertIn('expect(per_sample == 4, "sas-mix-p-pcm-0800-g*', source)
         self.assertRegex(source, r"(?m)^#define SAS_MIX_INVERTED[ \t]+0xf901u")
 
     def test_iofilemgr_sweep_imports_have_named_production_handlers(self) -> None:
@@ -1769,6 +1773,7 @@ class LiveManifestTests(unittest.TestCase):
                     "docs/HARDWARE_ORACLE.md (PSP-IO-EOF-001: io-eof-seek-negative, io-eof-seek-negative-rdonly, io-eof-write-past, io-eof-read-past)",
                     "docs/HARDWARE_ORACLE.md (PSP-HLE-IO-SEEK-001: io-seek-flash-*)",
                     "docs/HARDWARE_ORACLE.md (PSP-HLE-IO-SEEK-002: io-edge-flash-*)",
+                    "docs/HARDWARE_ORACLE.md (PSP-HLE-IO-OPEN-001: io-seek-*, io-flash-font-*)",
                     "docs/HARDWARE_ORACLE.md (PSP-IO-EOF-002: umd-eof-raw-seek-past)",
                     "tests/native/hle_thread_selftest.c:test_flash0_font_device",
                     "tests/native/hle_thread_selftest.c:test_umd_block_device_sectors",
@@ -1784,6 +1789,7 @@ class LiveManifestTests(unittest.TestCase):
                     "docs/HARDWARE_ORACLE.md (PSP-IO-EOF-001: io-eof-missing)",
                     "docs/HARDWARE_ORACLE.md (PSP-HLE-IO-SEEK-001: io-seek-ms-*)",
                     "docs/HARDWARE_ORACLE.md (PSP-HLE-IO-SEEK-002: io-edge-ms-*)",
+                    "docs/HARDWARE_ORACLE.md (PSP-HLE-IO-OPEN-001: io-open-*)",
                     "tests/native/hle_thread_selftest.c:test_ms0_unified_namespace",
                     "tests/native/hle_thread_selftest.c:test_io_memory_stick_cells_through_syscall",
                 ],
@@ -3319,7 +3325,8 @@ class EvidenceTierTests(unittest.TestCase):
         self.assertEqual(
             sorted(t["id"] for t in document["tests"] if t.get("hardware_evidence") == "MEASURED"),
             [
-                "PSP-ALARM-001", "PSP-AUDIO-001", "PSP-CACHE-001", "PSP-CPU-TIMING-001",
+                "PSP-ALARM-001", "PSP-AUDIO-001", "PSP-CACHE-001", "PSP-CPU-EDGES-001",
+                "PSP-CPU-TIMING-001",
                 "PSP-DISPLAY-001",
                 "PSP-DISPLAY-002", "PSP-DISPLAY-003", "PSP-DISPLAY-004", "PSP-DMAC-001",
                 "PSP-DMAC-002",
@@ -3332,15 +3339,17 @@ class EvidenceTierTests(unittest.TestCase):
                 "PSP-GE-XFER-MIRROR-001",
                 "PSP-HLE-ADHOCCTL-SWITCH-001", "PSP-HLE-AUDIO-REST-001", "PSP-HLE-AUDIO-SRC-001",
                 "PSP-HLE-CTRL-LATCH-001",
-                "PSP-HLE-GE-EDRAM-001", "PSP-HLE-HPRM-001", "PSP-HLE-INTR-001", "PSP-HLE-IO-SEEK-001",
-                "PSP-HLE-IO-SEEK-002", "PSP-HLE-IO-TRUNC-001", "PSP-HLE-ISSUES-001",
+                "PSP-HLE-GE-EDRAM-001", "PSP-HLE-HPRM-001", "PSP-HLE-HPRM-002", "PSP-HLE-INTR-001",
+                "PSP-HLE-IO-OPEN-001",
+                "PSP-HLE-IO-SEEK-001", "PSP-HLE-IO-SEEK-002", "PSP-HLE-IO-TRUNC-001", "PSP-HLE-ISSUES-001",
                 "PSP-HLE-KERNEL-STATUS-001", "PSP-HLE-KERNEL-STATUS-002", "PSP-HLE-MODULE-NOSTART-001",
                 "PSP-HLE-NICKNAME-001",
                 "PSP-HLE-POWER-001", "PSP-HLE-POWER-002", "PSP-HLE-SAVEDATA-GETSIZE-001",
                 "PSP-HLE-SELFSTOP-001", "PSP-HLE-STDIO-001", "PSP-HLE-SYSPARAM-001",
                 "PSP-HLE-TIMER-ORDER-001", "PSP-HLE-UTILITY-NONE-001", "PSP-HLE-VTIMER-001", "PSP-HLE-VTIMER-002",
                 "PSP-HLE-VTIMER-003", "PSP-INTR-CAUSE-001", "PSP-IO-001", "PSP-IO-EOF-001", "PSP-IO-EOF-002", "PSP-KERNEL-001",
-                "PSP-KERNEL-002", "PSP-KERNEL-MISC-001", "PSP-KERNEL-PARTITION-001", "PSP-KERNEL-SEM-001",
+                "PSP-KERNEL-002", "PSP-KERNEL-MISC-001", "PSP-KERNEL-PARTITION-001",
+                "PSP-KERNEL-PARTITION-002", "PSP-KERNEL-PARTITION-003", "PSP-KERNEL-SEM-001",
                 "PSP-KERNEL-STATUS-001",
                 "PSP-LLSC-001",
                 "PSP-MODULE-START-001", "PSP-MUTEX-001", "PSP-REGISTRY-001", "PSP-SAFE-SCALAR-001", "PSP-SAS-002", "PSP-SAS-003",

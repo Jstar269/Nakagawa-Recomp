@@ -17,7 +17,11 @@ attached to the release beside it:
 - `nakagawa-recomp-<version>-windows-x64.zip.sha256.minisig`, made with the Ed25519 key;
 - `nakagawa-recomp-<version>-windows-x64.zip.sha256.minisig2`, made with the SLH-DSA key.
 
-The ZIP itself is not signed directly; its SHA-256 is in the signed file.
+The ZIP itself is not signed directly; its SHA-256 is in the signed file. A release with the Linux archive
+signs its checksum file, `nakagawa-recomp-<version>-linux-x64.tar.gz.sha256`, the same way, with both keys
+(`.tar.gz.sha256.minisig` and `.tar.gz.sha256.minisig2`): the Linux player checks it exactly as the Windows
+player checks the ZIP's before it downloads and installs an update
+([#5102](https://github.com/Jstar269/Nakagawa-Recomp/issues/5102)).
 
 **Why two.** The player needs both signatures to hold (#3949). A forger must then break Ed25519 *and* SLH-DSA.
 SLH-DSA rests only on SHA-256, so a future quantum computer that breaks Ed25519 does not let anyone sign an
@@ -44,8 +48,10 @@ When the user selects **DOWNLOAD**, the player (`src/player/update_check.c`):
 6. fetches the ZIP and keeps it only if its SHA-256 matches, and matches GitHub's own digest of the asset when
    GitHub lists one.
 
-Any failure stops the download with a card in plain words and leaves the release page open to the user:
-`UPDATE_NO_SIGNING_KEY` (this build lacks a key), `UPDATE_SIGNATURE_MISSING` (the release lacks one or both
+Any failure stops the download with a card in plain words. The card offers the release page, except when
+the signature is wrong or made with an unknown key, the ZIP does not match its SHA-256, or the signed checksum and
+GitHub's own disagree: the player does not send anyone to a release it has a reason to distrust. The signature
+codes: `UPDATE_NO_SIGNING_KEY` (this build lacks a key), `UPDATE_SIGNATURE_MISSING` (the release lacks one or both
 signatures; a release signed only the Ed25519 way is refused), `UPDATE_SIGNATURE_UNREADABLE` (a signature file
 is not in its minisign form, or the two are swapped), `UPDATE_SIGNATURE_UNKNOWN_KEY` (signed with another key)
 and `UPDATE_SIGNATURE_INVALID` (the checksum file or the trusted comment was changed). The player checks the
@@ -71,9 +77,10 @@ commit carry the same keys. A file that is there but is not a minisign public ke
 ("is not a minisign public key"; for the SLH-DSA file the Makefile says "is not a minisign 2 SLH-DSA public
 key"), and so does one file without the other ("committed together or not at all").
 
-Until the owner commits both files, the build carries no key. Such a player still checks for updates and shows
-the newer version, but says "This build can't check update signatures" and offers only the release page; a
-download it is asked for fails with `UPDATE_NO_SIGNING_KEY` before any request. There is no placeholder key:
+Both files are in the repository since v0.1.0. A build without them, as v0.0.4 and earlier are, carries no key.
+Such a player still checks for updates and shows the newer version, but says "This build can't check update
+signatures" and offers only the release page; a download it is asked for fails with `UPDATE_NO_SIGNING_KEY`
+before any request. There is no placeholder key:
 each file holds the owner's real public key or does not exist.
 
 `mingw32-make --no-print-directory native-core-tests` runs `test_update_check`, which, when the files are
@@ -139,6 +146,9 @@ After the package step in [`PREVIEW_RELEASE.md`](PREVIEW_RELEASE.md#recreate-the
    Expected: a verified message and the trusted comment from each.
 4. Attach the `.sha256`, the `.sha256.minisig` and the `.sha256.minisig2` to the release next to the ZIP. Do
    not change the `.sha256` after signing, not even its line ends: both signatures cover its exact bytes.
+5. With the Linux archive, repeat steps 1 to 4 for `nakagawa-recomp-<version>-linux-x64.tar.gz.sha256`, with
+   the trusted comment `nakagawa-recomp <version> linux-x64 tar.gz checksum`, and attach its three files next
+   to the archive.
 
 ## Replace a key
 
@@ -149,11 +159,11 @@ old one.
 - **Planned change.** Make the new key pair as above and commit the new `.pub`. The first release built with
   the new key is signed with the **old** key, so installed players can download it; every release after it is
   signed with the new key. Players older than that release see "Signed with another key" for later releases
-  and are sent to the release page, so keep the changeover release as the newest one for a while before
+  and get no link to the release page, so keep the changeover release as the newest one for a while before
   publishing the next.
 - **Lost key or password.** Make a new key pair, commit it and sign the next release with it. Installed players
-  refuse that release ("Signed with another key") and offer its release page, so users download it by hand once.
-  Say so in the release notes.
+  refuse that release ("Signed with another key") and don't offer its release page, so users have to download it by
+  hand once, from the project's page on GitHub. Say so in the release notes and where users are told of releases.
 - **Leaked key.** Do the same as for a lost key, and also publish a security advisory naming the leaked key ID.
   A leaked key alone does not let anyone sign an update the player accepts, because the other key's signature
   is still needed; replace it anyway, before the other key could leak too. Players built with the leaked key
@@ -164,7 +174,7 @@ old one.
 
 This is a separate signature. The minisign signatures above protect the player's update download.
 An Authenticode signature is what Windows reads: it names the publisher in the file's Properties and in
-SmartScreen. v0.0.1, v0.0.2, v0.0.3 and v0.0.4 ship without one; the release notes explain the SmartScreen prompt. The procedure below
+SmartScreen. Releases through v0.1.0 lack that signature. The release notes explain the SmartScreen prompt. The procedure below
 applies once the maintainer has a code-signing certificate. It signs on the maintainer's machine:
 no certificate, key or password is in the repository, CI or a script argument.
 
@@ -242,8 +252,8 @@ The Android app is released as an APK
 signing key: a third key, apart from the two minisign keys, made and kept the same way. Android reads
 the APK's signature, not minisign's: it installs only a signed APK, and it installs an update only
 when the update is signed with the certificate of the installed copy. The in-app update check does
-not apply on Android: the app has no network permission
-([`AGENTS.md`](../AGENTS.md#5-private-and-public-boundaries)), so an update is installed by hand or
+not work on Android yet: the app has no HTTPS client for it
+([permissions](ANDROID_DEVELOPMENT.md#permissions-5103)), so an update is installed by hand or
 through a tool such as Obtainium, which reads the release's assets and checks the same certificate.
 
 **The same certificate signs every release, forever.** An APK signed with another key does not

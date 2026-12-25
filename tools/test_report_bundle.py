@@ -9,6 +9,7 @@ import ast
 import datetime as dt
 import json
 import os
+import re
 from pathlib import Path
 import socket
 import subprocess
@@ -121,6 +122,47 @@ class RedactionTests(unittest.TestCase):
         # Short names are redacted only when they occupy a whole non-alphanumeric token.
         short = rb.Identity(user_names=("ab",), host_names=("xy",))
         self.assertEqual(rb.redact_text("a cab ab; host xy", short), "a cab <user>; host <host>")
+
+    def test_sound_device_names_on_audio_lines(self) -> None:
+        """The game log names the sound device, which often carries its owner's name. Whatever the
+        name holds, only <device> is left of it, and the rest of the line stays."""
+        name = 'Headphones (Synth\'s "Best" [Pods] \u00e9\u3042)'
+        changed = "audio: the system's default output changed"
+        cases = {
+            f'audio: playing on "{name}" (the system\'s default output)\nsay "hi"':
+                'audio: playing on "<device>" (the system\'s default output)\nsay "hi"',
+            f'{changed}: now playing on "{name}" (was "Old {name}")\r\nnext':
+                f'{changed}: now playing on "<device>" (was "<device>")\r\nnext',
+            f'{changed}: now playing on "{name}"\n': f'{changed}: now playing on "<device>"\n',
+            f'{changed} to a device SDL does not name (was "{name}")':
+                f'{changed} to a device SDL does not name (was "<device>")',
+            'audio: playing on "Synth\'s Pods': 'audio: playing on "<device>"',
+            'my_audio: "kept"': 'my_audio: "kept"',
+        }
+        for text, expected in cases.items():
+            with self.subTest(text=text):
+                self.assertEqual(rb.redact_text(text, IDENTITY), expected)
+        self.assertEqual(rb.redact_text('audio: on "x"', rb.Identity(user_names=("device",))),
+                         'audio: on "<device>"')
+
+    def test_shared_name_vectors(self) -> None:
+        """#5038, #4648: the vectors in tests/native/test_player_state.c (k_report_name_vectors),
+        which Copy details and the report link pass too: one name rule for both redactors, and
+        the redaction's own <path>, <user> and <host> kept whatever the names are."""
+        source = (ROOT / "tests/native/test_player_state.c").read_text(encoding="utf-8")
+        table = re.search(r"k_report_name_vectors\[\] = \{\n(.*?)\n\};", source, re.S)
+        assert table is not None
+        literal = r'"(?:[^"\\]|\\.)*"'
+        rows = re.findall(r"^\s*\{(%s), (%s), (%s), (%s)\},$" % ((literal,) * 4),
+                          table.group(1), re.M)
+        self.assertEqual(len(rows), len(table.group(1).splitlines()))
+        self.assertGreaterEqual(len(rows), 9)
+        for row in rows:
+            user, host, text, expected = (ast.literal_eval(item) for item in row)
+            identity = rb.Identity(user_names=(user,) if user else (),
+                                   host_names=(host,) if host else ())
+            with self.subTest(user=user, host=host, text=text):
+                self.assertEqual(rb.redact_text(text, identity), expected)
 
     def test_sensitive_json_values_are_removed_regardless_of_container_shape(self) -> None:
         marker = "SYNTHETIC-" + "REDACTION-MARKER"
@@ -427,6 +469,75 @@ class BundleTests(unittest.TestCase):
             for info in archive.infolist():
                 self.assertNotIn(b"synthetic nickname 7", archive.read(info).lower(), info.filename)
 
+    def test_no_file_holds_a_name_that_is_not_plain_ascii(self) -> None:
+        """JSON escapes such a name, and the escaped text hid only a part of it. Every file is
+        checked as written and, when it is JSON, with its strings and keys decoded."""
+        for name in ("J\u00fcrgen", "Andr\u00e9", "\u00dcrsula", "\u674e", "\u674e\u660e",
+                     "\u0418\u0432\u0430\u043d", "O'Brien", "Ren\u00e9 O'Neil"):
+            for home in (f"C:{BS}{USERS}{BS}{name}", f"/{HOMEDIR}/{name}", f"D:{BS}Profiles{BS}{name}"):
+                with self.subTest(name=name, home=home), tempfile.TemporaryDirectory() as temporary:
+                    fx = Fixture(Path(temporary))
+                    sep = "/" if home.startswith("/") else BS
+                    below = f"{home}{sep}Games"
+                    said = {"detail": f"first line\n{name}: {below}", below: "key", name: [name, below]}
+                    for escaped in (True, False):
+                        # A log line can quote JSON; there it is text, not values.
+                        quoted = json.dumps({"by": name, below: [name, below]}, ensure_ascii=escaped)
+                        lines = f"user {name}, {below}\n{quoted}\n"
+                        for log in ("game-TEST00001-last.txt", "game-TEST00001-prev.txt",
+                                    "player-output.txt", "developer-log.txt"):
+                            (fx.logs / log).write_text(lines, encoding="utf-8")
+                        (fx.config / "settings.json").write_text(
+                            json.dumps(said, ensure_ascii=escaped), encoding="utf-8")
+                        (fx.logs / "flight-recorder.json").write_text(json.dumps(
+                            {"build": below, "by": f"line\n{name}", name: 1, below: 2},
+                            ensure_ascii=escaped), encoding="utf-8")
+                        for doctor in (json.dumps(said, indent=2, ensure_ascii=escaped),
+                                       f"no JSON: {name} {below} {quoted}"):
+                            plan = rb.build_plan(
+                                fx.inputs(title_name=f"Title for {name}", build_commit="abc123"),
+                                rb.Identity(home_dirs=(home,), user_names=(name,), host_names=(f"{name}-PC",)),
+                                ROOT, now=NOW, doctor=lambda _root, text=doctor: text,
+                                gpu=lambda who=name: [f"GPU of {who}"], memory=lambda: None)
+                            self.assertEqual(len(plan.entries), 8)
+                            for entry in plan.entries:
+                                self.assert_hides(name, entry)
+                    settings = json.loads(next(e.data for e in plan.entries if e.arcname == "settings/settings.json"))
+                    self.assertEqual(settings, {"detail": f"first line\n<user>: ~{sep}Games",
+                                                f"~{sep}Games": "key", "<user>": ["<user>", f"~{sep}Games"]})
+
+    def assert_hides(self, name: str, entry: rb.BundleEntry) -> None:
+        """Neither the name nor a part of it is in the file: a part is what an escape left over."""
+        text = entry.data.decode("utf-8")
+        shown = [text]
+        if entry.arcname.endswith(".json") or text.startswith("{"):
+            shown.append(json.dumps(json.loads(text), ensure_ascii=False))
+        parts = [name, json.dumps(name)[1:-1], *re.findall(r"[A-Za-z]{3,}", name)]
+        parts += [f"{BS}u{ord(char):04x}" for char in name if ord(char) > 127]
+        for form in shown:
+            for part in parts:
+                self.assertNotIn(part.lower(), form.lower(), msg=entry.arcname)
+
+    def test_a_sound_device_and_an_account_with_other_letters_in_one_json_text(self) -> None:
+        """The device rule reads a line's quotes and the name rules read JSON's escapes, both in the
+        same text: as a log quotes it, and as values."""
+        name, device = "J\u00fcrgen", "Zo\u00eb's B\u00f6xen"
+        who = rb.Identity(user_names=(name,))
+        said = {"by": name, "log": f'audio: playing on "{device}" (the system\'s default output)'}
+        for escaped in (True, False):
+            with self.subTest(escaped=escaped):
+                shown = rb.redact_text(json.dumps(said, ensure_ascii=escaped), who)
+                self.assertIn('"by": "<user>"', shown)
+                self.assertIn("<device>", shown)
+                for part in ("rgen", "Zo", "xen", "00fc", "00eb", "00f6", "\u00fc", "\u00eb", "\u00f6"):
+                    self.assertNotIn(part, shown)
+        self.assertEqual(rb._redact_json(said, who), {
+            "by": "<user>", "log": 'audio: playing on "<device>" (the system\'s default output)'})
+
+    def test_keys_that_become_equal_are_all_kept(self) -> None:
+        self.assertEqual(rb._redact_json({"D:/one": 1, "E:/two": 2, "F:/three": [None, 2.5, True]}, IDENTITY),
+                         {"<path>": 1, "<path> (2)": 2, "<path> (3)": [None, 2.5, True]})
+
     def test_flight_recorder_summary_has_sizes_not_contents(self) -> None:
         plan = build(self.fx.inputs())
         with self.written(plan) as archive:
@@ -445,6 +556,35 @@ class BundleTests(unittest.TestCase):
                        "Title id: TEST00001", "Region: US", "package built; game staged",
                        "logs/game-TEST00001-last.txt", "Made: 2026-11-02 12:30:44Z"):
             self.assertIn(needle, about)
+
+    def test_about_keeps_its_own_words_whatever_the_account_is_called(self) -> None:
+        """#4648: about.txt's own words stay when the account or machine is named like one of
+        them; the values it quotes are still redacted."""
+        identity = rb.Identity(user_names=("game", "user"), host_names=("name",))
+        plan = rb.build_plan(self.fx.inputs(), identity, ROOT, now=NOW, doctor=no_doctor,
+                             gpu=lambda: ["game GPU"], memory=lambda: None)
+        about = next(e for e in plan.entries if e.arcname == "about.txt").data.decode()
+        self.assertIn("your account name as <user> and this PC's\n", about)
+        self.assertIn("name as <host>. Game files, saves, dumps, traces and keys", about)
+        self.assertIn("Title name: ", about)
+        self.assertIn("GPU and driver: <user> GPU\n", about)
+
+    def test_about_redacts_each_value_it_quotes(self) -> None:
+        """#4648: about.txt redacts value by value, so a name in any of them is masked."""
+        identity = rb.Identity(user_names=("alice",), host_names=())
+        given = self.fx.inputs()
+        inputs = rb.ReportInputs(given.user_data_root, given.logs_dir, given.config_dir,
+                                 title_id="alice", title_name="alice", region="alice")
+        entries = [rb.BundleEntry("logs/alice.txt", b"", note="kept by alice")]
+        with mock.patch.object(rb.platform, "platform", return_value="OS alice"), \
+                mock.patch.object(rb.platform, "processor", return_value="CPU alice"):
+            about = rb.build_about(inputs, entries, ROOT, NOW, lambda: ["GPU alice"], lambda: None,
+                                   lambda text: rb.redact_text(text, identity))
+        for line in ("OS: OS <user>\n", "CPU: CPU <user>\n", "GPU and driver: GPU <user>\n",
+                     "Title id: <user>\n", "Title name: <user>\n", "Region: <user>\n",
+                     "  logs/<user>.txt  (0 bytes)  kept by <user>\n"):
+            self.assertIn(line, about)
+        self.assertNotIn("alice", about)
 
     def test_preview_lists_exactly_what_is_written(self) -> None:
         plan = build(self.fx.inputs())

@@ -277,6 +277,9 @@ int32_t sr_savedata_console_offset_minutes(void) { return 0; }
 /* src/rt/replay_checkpoint.c gates user-file writes while a save state loads (#2146); no load
  * runs here. */
 void sr_savestate_user_write(const char *what) { (void)what; }
+/* src/rt/gui.c says a refused save in a short in-game toast (#4850, #4948); nothing is drawn
+ * here. */
+void gui_toast(const char *head, const char *text) { (void)head; (void)text; }
 
 #define RZ 64
 #define RZ_FILL 0xAA

@@ -69,6 +69,14 @@ void nk_ui_sdlr_reset(NkUiSdlr *renderer);
    A box entirely outside the viewport is skipped. */
 bool nk_ui_sdlr_render(NkUiSdlr *renderer, const NkUiDrawList *list);
 
+/* Draws the list on a transparent target that this backend alone draws into and that keeps
+   its pixels between calls, as the pause menu's canvas does (#5041). The first call clears
+   the target and draws everything. A later one clears and draws only where the list differs
+   from the one before, and leaves the pixels a whole draw would. After a failed call, a new
+   scale, another target size, an image or a text left out or nk_ui_sdlr_reset the next call draws everything. The result
+   and the renderer's state are as for nk_ui_sdlr_render. */
+bool nk_ui_sdlr_render_changes(NkUiSdlr *renderer, const NkUiDrawList *list);
+
 typedef struct {
     uint32_t atlas_pages;     /* pages alive now */
     uint32_t atlas_glyphs;    /* glyph entries cached now, including empty ones */
@@ -83,6 +91,7 @@ typedef struct {
     uint32_t image_uploads;   /* image textures created, ever */
     uint32_t images_failed;   /* image commands left out for want of a texture, ever */
     uint32_t device_resets;   /* nk_ui_sdlr_reset calls, ever */
+    uint64_t changes_px;      /* pixels the last nk_ui_sdlr_render_changes cleared and drew */
 } NkUiSdlrStats;
 
 void nk_ui_sdlr_get_stats(const NkUiSdlr *renderer, NkUiSdlrStats *out);

@@ -131,7 +131,8 @@ typedef struct {
     char title[96];
     char message[512];
     /* The transport's own words for a request that got no answer (a TLS failure, a timeout),
-       or "": for the developer log, never for the page. */
+       the status of one GitHub refused ("HTTP 403") or a proxy's sign-in stopped (HTTP 407), or
+       "": for the developer log, never for the page. */
     char detail[160];
 } NkUpdateError;
 
@@ -227,25 +228,50 @@ bool nk_update_expected_sha256(const NkUpdateRelease *release, const NkUpdateSig
 /* Asks GitHub for the latest full release (NK_UPDATE_RELEASES_URL) and compares it, for
    target (NULL: nk_update_host_target()), with current_version. A NULL transport is the
    native one: where there is none the check is UPDATE_PLATFORM_UNSUPPORTED, and where the
-   host's HTTPS client is missing (Linux without libcurl) it is UPDATE_TRANSPORT_MISSING. */
+   host's HTTPS client is missing (Linux without libcurl) it is UPDATE_TRANSPORT_MISSING.
+   GitHub answering with an error is UPDATE_GITHUB_REFUSED, here and in nk_update_download;
+   UPDATE_OFFLINE is only for GitHub not reached. */
 bool nk_update_check(const NkUpdateTarget *target, PackageHttpOpen transport,
                      void *transport_context, const char *current_version,
                      NkUpdateCheckResult *result, NkUpdateError *error);
 
+/* False where nk_update_check with the native transport is UPDATE_PLATFORM_UNSUPPORTED
+   (Android), so the player does not offer the check there (#5840). Connects to nothing. */
+bool nk_update_check_supported(void);
+
+typedef struct {
+    char sha256[65];
+    uint64_t size_bytes;
+} NkUpdateArchiveIdentity;
+
 /* Downloads the release's file for its target (release->zip_name) into downloads_dir and
    verifies it: the checksum file and its two signatures first (nk_update_expected_sha256,
    with keys; NULL asks for nothing and fails with UPDATE_NO_SIGNING_KEY), then the file.
-   On success out_zip_path names the verified file; on any failure nothing is left behind.
+   On success out_zip_path names the verified file and out_identity, if supplied, receives
+   the authenticated digest and checked size. On any failure nothing is left behind.
    progress may cancel by returning false. */
 bool nk_update_download(PackageHttpOpen transport, void *transport_context,
                         const NkUpdateRelease *release, const NkUpdateSigningKeys *keys,
                         const char *downloads_dir, PackageDownloadContinue progress,
                         void *progress_context, char *out_zip_path, size_t out_zip_path_size,
-                        NkUpdateError *error);
+                        NkUpdateArchiveIdentity *out_identity, NkUpdateError *error);
+
+/* Whether code (NkUpdateError.code) says the release's files may not be the project's own:
+   UPDATE_SIGNATURE_INVALID, UPDATE_SIGNATURE_UNKNOWN_KEY, UPDATE_HASH_MISMATCH or
+   UPDATE_CHECKSUM_CONFLICT. The player then offers no release page for that release
+   (player_update_release_refused). */
+bool nk_update_error_distrusts_release(const char *code);
+
+/* Whether an install that failed with code leaves a download that was checked again, so the
+   player may install it again or show its folder to unpack by hand. False when the file changed, is gone
+   (UPDATE_DOWNLOAD_REMOVED) or could not be read (UPDATE_INSTALL_ARCHIVE_UNVERIFIED). */
+bool nk_update_error_leaves_checked_download(const char *code);
 
 /* The folder Install unpacks zip_name into: beside the running version's folder
-   when the player runs from a release ZIP's bin folder (exe_dir), otherwise in
-   downloads_dir. The folder is named after the ZIP without ".zip". */
+   when the player runs from a release folder's bin folder (exe_dir: <install>/bin, with
+   the Windows ZIP's START HERE.txt in <install>, or on Linux the SHA256SUMS.txt every
+   release folder holds), otherwise in downloads_dir. The folder is named after the
+   release file without ".zip" (the Windows ZIP) or ".tar.gz" (the Linux archive). */
 bool nk_update_install_folder(const char *exe_dir, const char *downloads_dir,
                               const char *zip_name, char *out, size_t out_size);
 
@@ -271,14 +297,42 @@ bool nk_update_portable_install_folder(const char *exe_dir, const char *zip_name
    UPDATE_INSTALL_LEFTOVER. Any host. */
 bool nk_update_claim_staging(const char *staging, NkUpdateError *error);
 
-/* Unpacks the verified ZIP into target_dir, which must not exist yet: first into
+/* Unpacks the verified release file into target_dir, which must not exist yet: first into
    "<target_dir>.partial" (nk_update_claim_staging), then checks that every file the
-   release's SHA256SUMS.txt lists arrived, removes the staging mark, then renames it into
-   place. Until that rename the running version's folder is untouched, so an interrupted
-   install leaves it working. log_path takes the unpacker's output. Windows only
-   (Windows' own tar.exe unpacks). */
+   release's SHA256SUMS.txt lists arrived, then renames it into place. Until that rename
+   the running version's folder is untouched, so an interrupted install leaves it working.
+   A nonempty log_path takes the unpacker's output.
+   The file is hashed again first and compared with identity (nk_update_download's), and what
+   was hashed is what is unpacked. One that no longer matches is refused with
+   UPDATE_HASH_MISMATCH and deleted; when it cannot be deleted the message says only that it
+   may have been tampered with. A missing one is UPDATE_DOWNLOAD_REMOVED, one that cannot be
+   read UPDATE_INSTALL_ARCHIVE_UNVERIFIED.
+   Windows: Windows' own tar.exe (System32) unpacks the ZIP, which is held open
+   so that nothing can change it meanwhile; the staging folder, its mark removed, becomes
+   target_dir.
+   Linux (#5102): the system's tar (/usr/bin/tar, then /bin/tar; never a PATH lookup)
+   unpacks a sealed snapshot that matches the download's identity, using a fixed environment.
+   The archive's files sit under one folder named like target_dir's last
+   component. Before anything in it is read, staging must hold only its mark and that
+   folder, and nothing under it may be a link (symbolic or hard), a device, a pipe or a
+   socket, else UPDATE_INSTALL_INCOMPLETE; bin/nakagawa_player must be a program.
+   That folder then becomes target_dir and the staging folder, holding only its mark, is
+   removed. The unpacker's arguments are nk_update_unpack_argv's. Elsewhere
+   UPDATE_PLATFORM_UNSUPPORTED. */
 bool nk_update_install(const char *zip_path, const char *target_dir, const char *log_path,
-                       NkUpdateError *error);
+                       const NkUpdateArchiveIdentity *identity, NkUpdateError *error);
+/* The unpacker's command line for nk_update_install, NULL-terminated in argv: tar_path, the
+   options, then -xf archive_arg -C staging. archive_arg receives the archive's path as tar
+   must read it. On Linux (#5102) the options are --no-same-owner and --no-same-permissions,
+   so GNU tar never applies the archive's owners, nor its setuid, setgid and sticky bits, even
+   when Nakagawa runs as root; and a relative archive path gets a "./" first, so a colon
+   before its first "/" is never read as another computer's file (host:file). argv keeps the
+   pointers it is given (tar_path may be filled in later). False when archive_arg is too
+   small or an argument is missing. */
+#define NK_UPDATE_UNPACK_ARGV_MAX 8
+bool nk_update_unpack_argv(const char *tar_path, const char *archive, const char *staging,
+                           char *archive_arg, size_t archive_arg_size,
+                           const char *argv[NK_UPDATE_UNPACK_ARGV_MAX]);
 /* Whether the running player was put in place by the Windows installer (Setup.exe):
    exe_dir is <install>/bin and Inno's uninstaller "unins000.exe" sits in <install>.
    Such a copy updates by running the new release's Setup.exe, which upgrades it in
@@ -292,7 +346,9 @@ bool nk_update_installed_by_setup(const char *exe_dir);
    page for such a copy, so this is reached only if something starts a step anyway. Returns false and
    clears error otherwise. */
 bool nk_update_refuse_for_setup_copy(const char *exe_dir, NkUpdateError *error);
-/* Whether nk_update_install can work on this host: Windows only. */
+/* Whether nk_update_install can work on this host: Windows and, Experimental until it
+   has run on a real Linux desktop (#5102), Linux x86-64, the hosts with a release file to
+   unpack. */
 bool nk_update_install_supported(void);
 /* Whether the Settings page offers Download on this host: Windows and Linux, where the
    verified file lands in a folder the player can open. Where Install is not supported the

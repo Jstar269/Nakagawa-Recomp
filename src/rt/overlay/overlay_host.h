@@ -83,7 +83,9 @@ NkOverlayCanvas nk_overlay_canvas_for(int window_w, int window_h, float display_
    image nk_overlay_canvas_for picked for the window (canvas that image): the pages then choose
    their layout by the window's logical size, not by the image's, whose sides are rounded to
    whole pixels, so a page picks the layout it would in the window, on either side of a
-   breakpoint (#4621). The model's logical size is filled in here. Returns false when the
+   breakpoint (#4621). The renderer's target belongs to the host, which clears it on the first
+   frame, keeps it, and draws again only where a page changed (#5041): nothing else may draw on
+   it while it is bound. The model's logical size is filled in here. Returns false when the
    frame could not be drawn; *action is the person's choice this frame. */
 bool nk_overlay_host_draw(NkOverlayHost *host, struct SDL_Renderer *renderer,
                           float display_scale, float pixels_per_point,
@@ -113,7 +115,8 @@ void nk_overlay_fonts_destroy(NkOverlayFonts *fonts);
    and the memory count. */
 unsigned nk_overlay_font_sets_open(void);
 
-/* The controller family the controls page names buttons for. */
+/* The family of the pad the controls page names buttons for: the one the game has open,
+   which it selects by the launcher's rule, so both Controls pages name one pad (#5091). */
 NkUiPadFamily nk_overlay_host_pad_family(const NkOverlayHost *host);
 
 /* The page that is up (NK_OVERLAY_SCREEN_MENU while closed) and the VRAM viewer's window,

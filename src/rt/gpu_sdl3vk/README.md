@@ -154,7 +154,11 @@ Enabled with `SR_GPU_GE=1`. Implementation:
   content hash (CLUT RAM + format word included for CLUT4/CLUT8). Decode goes through
   `ge_decode_tex_rgba()` in ge.c — the exact software sampler path — so swizzle/CLUT
   behaviour is reference-correct by construction. 1024 entries (`MAX_TEX`); when the cache is
-  full, `tex_evict_lru` evicts the least recently used quarter, oldest first.
+  full, `tex_evict_lru` evicts the 8 least recently used (`TEX_EVICT_STEP`), oldest first, and
+  destroys them once the GPU has finished with them. Destroying a texture blocks the thread that
+  runs the game's threads, so at most 8 go at one draw (#1296). Up to 64 (`TEX_RETIRE_MAX`)
+  can wait for the GPU; the recording that holds back half of them is submitted early, so an
+  eviction seldom waits.
 - Invalidation is the content hash ("hash on use", PPSSPP-style). Render-to-texture
   works because texturing from VRAM forces a flush+writeback first, then the hash
   sees the new pixels.
@@ -186,7 +190,11 @@ Enabled with `SR_GPU_GE=1`. Implementation:
   transform-mode triangle draw prints that window's counts as
   `GESTAT-TNL f=N taken=N cpu=N: clear=N flat=N ... backend=N`, every reason in that order.
   `ge-tnl-census-selftest` drives one draw per reason through ge.c and checks the line over two
-  windows. Left:
+  windows. The bound counts the T&L's float rounding (`tnl_row_err`), which is pixels wide where a
+  large translation is added and taken away again (#5437): the box a draw is offered with, and so
+  its write-back, holds every vertex, and a draw whose rounding could cross a clip or grid limit
+  keeps ge.c's T&L. The same selftest checks both on random draws, and the `far-world` parity cell
+  compares guest VRAM. Left:
   texgen, flat shading, specular light by default, sprites, lines, points, clipped draws, and
   devices that flush fp32 subnormals.
 - `ge_powf`, the specular and powered-diffuse power, is one text in ge.c and `psp_tnl.vert`
@@ -455,9 +463,11 @@ go on decides the transition:
   driver ends the run with status 2 before the game starts. A list that kept growing on every
   read, with no `B8G8R8A8_UNORM` or `R8G8B8A8_UNORM` pair in the part read, is not known to be
   unusable (`sdl3vk_display_unsettled`, not `sdl3vk_display_unsupported`), but it ends the same
-  way: no window, a named stop, status 2. While the game runs, the renderer turns terminal, and
-  the run stops the same way. Every such stop is named `display-unsupported`, and the launcher's
-  card says the game can't be shown on this display and to try HDR off or another display.
+  way: no window, a named stop, status 2. While the game runs, the renderer turns terminal and
+  the run stops at the same named stop, then shuts down in order as a closed window does, so the
+  run ends with status 0: status 2 belongs to the refusal at the start only. Every such stop is
+  named `display-unsupported`, and the launcher's card says the game can't be shown on this
+  display and to try HDR off or another display.
 - An armed capture's readback buffer is made before the acquire, so a failure to make it fails
   the capture and nothing else.
 - The present that turns the renderer terminal prints one line naming why
@@ -758,8 +768,9 @@ presents and compare with the rule.
 
 - `SR_GPU_GE=1` — enable the GPU rasterizer (SDL3 build only). The runtime's default is off,
   but the player sets it for every launch, so a player run always has it on.
-- `SR_GPU_SCALE=1..4` — the integer render scale (`SR_RESOLUTION_SCALE` is the other spelling);
-  default 1. See [Render scale and render targets read as textures](#render-scale-and-render-targets-read-as-textures-2052).
+- `SR_GPU_SCALE=1..4` — the integer render scale the renderer starts with (`SR_RESOLUTION_SCALE` is the
+  other spelling); default 1. An Enhanced or Ace run can change it from the pause menu
+  (`gegpu_set_render_scale`, `docs/ENHANCEMENT_CONTRACT.md` 10.25). See [Render scale and render targets read as textures](#render-scale-and-render-targets-read-as-textures-2052).
 - `SR_GPU_NORTT=1` — read every render target used as a texture back through guest VRAM at 1x,
   instead of binding the target image (debug bisect).
 - `SR_GPU_LOG=1` — one line per flush (reason, batches, verts, target).
