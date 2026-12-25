@@ -509,6 +509,9 @@ typedef enum {
     SDL3VK_KEY_DOWN,
     SDL3VK_KEY_LEFT,
     SDL3VK_KEY_RIGHT,
+    SDL3VK_KEY_HOME,
+    SDL3VK_KEY_END,
+    SDL3VK_KEY_SELECT,     /* a key the profile sets to Cross */
     SDL3VK_KEY_ENTER,
     SDL3VK_KEY_ESCAPE,
     SDL3VK_KEY_TAB,
@@ -525,7 +528,8 @@ typedef struct {
     uint64_t field;        /* CELL only, identifies the field on screen */
 } Sdl3VkKeyEvent;
 
-/* Only the OSK interprets the active profile's keyboard bindings as pad actions. */
+/* Only the OSK interprets the active profile's keyboard bindings as pad actions, and only for
+ * keys that type nothing. */
 enum { SDL3VK_TEXT_NONE, SDL3VK_TEXT_DIALOG, SDL3VK_TEXT_OSK };
 void sdl3vk_set_text_claim(int mode);
 /* The rows of the PSP frame, y0 (inclusive) to y1 (exclusive), that a system screen keyboard
