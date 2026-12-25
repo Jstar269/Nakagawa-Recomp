@@ -224,7 +224,7 @@ set, so a new subpackage cannot ship undiscoverable either:
 | `pspsdk_compare.py` | Deterministic comparison of PSPSDK declarations and Nakagawa HLE metadata. |
 | `pspsdk_sync.py` | Extract the pinned PSPSDK declarations and compare them with the HLE metadata. |
 | `psp_readiness.py` | Report local verification and PSP-oracle readiness without touching inputs. |
-| `psp_issue_matrix.py` | Generate a machine-readable classification matrix for every open GitHub issue. |
+| `psp_issue_matrix.py` | Generate a machine-readable classification matrix for every open GitHub issue from `assets/issue_routing.json`. For use by hand; `psp_readiness.py --run-focused` runs its test. |
 | `pspdev_lock.py` | Validate and report the pinned PSPDEV source/toolchain lock. |
 | `pspdev_probe.py` | Produce bounded local PSPDEV tool identity evidence without changing the lock. |
 | `validate_assets.py` | Cross-examine extracted assets against their golden references. |
@@ -250,7 +250,6 @@ set, so a new subpackage cannot ship undiscoverable either:
 | `make_app_icon.py` | Draw the app icon, `assets/brand/nakagawa.ico`, from the N1 mark SVG at seven sizes; `--check` reports a stale icon. |
 | `stage_install.py` | Stage a runnable player install (bin/, source/, icon) outside the build tree and write its desktop shortcut: a Windows `.lnk`, or on Linux a per-user `.desktop` entry and icon under `$XDG_DATA_HOME`. |
 | `build_profile.py` | Hash and record the build identities the native build depends on. |
-| `build_graph_snapshot.py` | Read-only snapshot of the current Make build graph. |
 | `record_toolchain.py` | Record observed live toolchain identities using the doctor's detection functions. |
 | `vulkan_sdk.py` | Vulkan SDK validation and discovery shared by the workspace doctor. |
 | `library_build.py` | Build every disc in a folder into one player data folder, with a per-title manifest, keyed by disc ID and image hash and checked against Redump's PSP list (the bundled one, or the data folder's import). |
@@ -269,7 +268,7 @@ set, so a new subpackage cannot ship undiscoverable either:
 | `public_candidate.py` | Materialize and audit an exact-ref public-safe source candidate. |
 | `public_export.py` | Single authoritative public export generator. |
 | `build_public_export.py` | Dry-runnable fresh public export generator and public-export gate verifier. |
-| `sync_drift_check.py` | Fail-closed reconciliation between a public-safe export and the public repository. |
+| `sync_drift_check.py` | Fail-closed reconciliation between a public-safe export and the public repository. For use by hand on the private side, since it needs an export of the private archive; `make check` runs its test. |
 | `provenance_ledger.py` | Build and validate the explicit public provenance ledger. |
 | `provenance_refresh.py` | Generate the public provenance controls with the hosted attestation logic. |
 | `admit_paths.py` | Admit new public paths in one command: derive each class, write the private admission and policy-delta records, build the clean candidate and run `admit-new-reviewed`, then print the push and the one refresh still to run; `--merge-profile` resolves a conflict on the profile, ledger or export in any merge mode. |
@@ -278,7 +277,7 @@ set, so a new subpackage cannot ship undiscoverable either:
 | `modified_file_notice_audit.py` | Check the explicit notices recorded in the inherited-file manifest. |
 | `history_audit.py` | Non-destructive full-history secret, proprietary-material and privacy audit. |
 | `betterleaks_canary.py` | Exercise the pinned Betterleaks policy with synthetic, non-secret canaries. |
-| `gen_key_scrub_spec.py` | Generate a history-rewrite replacement spec that purges key constants. |
+| `gen_key_scrub_spec.py` | Generate a history-rewrite replacement spec that purges key constants. For use by hand, when a key has to leave the history; `verify_key_scrub.py` checks the result with the same encodings. |
 | `verify_key_scrub.py` | Check whether any key-handling constant is still reachable in Git history. |
 | `generate_sbom.py` | Generate SPDX and CycloneDX software-bill-of-materials artifacts for a release. |
 | `verify_sbom.py` | Verify dependency locks, the release manifest and the generated SBOM artifacts. |
@@ -299,7 +298,6 @@ set, so a new subpackage cannot ship undiscoverable either:
 | `ci_required.py` | Evaluate the stable aggregate status for the path-gated CI workflow. |
 | `ci_test_shards.py` | Deterministic cost-weighted partition of the Python test modules into CI shards; weights in `tools/ci_test_weights.json`. |
 | `ci_trust_verdict.py` | Post the `Trusted CI verdict` status for a pull-request head: judges required CI jobs by producer and refuses unapproved CI changes (#373). |
-| `portability_inventory.py` | Public-safe portability inventory of the native runtime and build. |
 | `tree_lint.py` | Report tracked files that no other tracked file names; `--check` enforces the reference ratchet. |
 | `purity_gate.py` | Fail on PSP user-RAM address literals in `src/rt/` outside title config, self-tests, NIDs and its reviewed allowlist. |
 
@@ -522,7 +520,6 @@ in issue #317. The measured result snapshot is in
 | `test_generate_benchmarks.py` | Tests for the benchmark generator: read-only, bounded and atomic. |
 | `test_lint_docs.py` | Offline deterministic tests for the documentation freshness linter, including this index. |
 | `test_mem_debug.py` | Unit tests for the interactive memory and CPU-state tool. |
-| `test_portability_inventory.py` | Tests for the public portability inventory. |
 | `test_production_smoke.py` | Regressions for the source-owned full-production smoke guest. |
 | `test_shader_embed.py` | Tests for deterministic checked-in Vulkan shader provenance. |
 | `test_soak_audit.py` | Contract tests for the soak run auditor. |
@@ -616,7 +613,6 @@ in issue #317. The measured result snapshot is in
 | Module | Purpose |
 | --- | --- |
 | `test_native_core_build.py` | Checks the native-core-tests dry run: every test binary it shows being linked is run after its link and every binary run is linked, one compile per flag set. |
-| `test_build_graph_snapshot.py` | Tests for the read-only build graph snapshot. |
 | `test_build_system_parity.py` | Machine-checkable parity between the Makefile and the CMake build. |
 | `test_ci_paths.py` | Path-gated CI classification tests. |
 | `test_ci_required.py` | Required-CI status evaluation tests. |

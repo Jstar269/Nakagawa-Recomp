@@ -3911,7 +3911,6 @@ class MachinePortabilityTests(unittest.TestCase):
         # These name the bare file on purpose: a file-name comparison, a scratch file in a
         # temporary folder, and the assertions that the root path has no rule left.
         allowed = frozenset({
-            "tools/portability_inventory.py",
             "tools/test_progress_evidence.py",
             "tools/test_publish_audit.py",
             "tools/test_build_truth.py",

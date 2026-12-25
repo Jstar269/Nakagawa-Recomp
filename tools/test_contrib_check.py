@@ -3167,7 +3167,7 @@ class TestUnitGateScalesWithSelectedWork(unittest.TestCase):
 
         weights = ci_test_shards.load_weight_data().weights
         names = ("test_hle_manifest", "test_dispatch_call_boundary", "test_build_truth",
-                 "test_portability_inventory", "test_psp_oracle", "test_native_host_backends")
+                 "test_verification_ledger", "test_psp_oracle", "test_native_host_backends")
         calls: list[tuple[tuple[str, ...], int]] = []
 
         def fake_run(command, **kwargs):
