@@ -60,6 +60,7 @@
 #define TITLE_ID_RENDER_TEXT TITLE_ID(0x000074u)
 #define TITLE_ID_LOCAL_PLAY TITLE_ID(0x000075u) /* Local play: this game hosts the room */
 #define TITLE_ID_WONT_BOOT_BUILD TITLE_ID(0x000076u)
+#define TITLE_ID_PLAYERS TITLE_ID(0x000077u) /* how many people play this game online */
 #define TITLE_ID_FONT_NOTE TITLE_ID(0x000078u)
 #define TITLE_ID_FONT_EYEBROW TITLE_ID(0x000079u)
 #define TITLE_ID_FONT_TEXT TITLE_ID(0x00007Au)
@@ -942,6 +943,14 @@ PlayerUiAction player_ui_screen_title(NkUi *ui,
             if (model->local_play_line != NULL && model->local_play_line[0] != '\0') {
                 nk_ui_text_role(ui, TITLE_ID_LOCAL_PLAY, model->local_play_line, NK_UI_TYPE_BODY_S,
                                 theme->accent_dark);
+            }
+            /* How many people play this game online now (#5842). */
+            if (model->online_players > 0u) {
+                char line[NK_MAX_TITLE_LEN + 64u];
+                (void)snprintf(line, sizeof(line), NK_UI_STR(TITLE_PLAYERS_FORMAT),
+                               model->online_players,
+                               safe_text(model->title->title, NK_UI_STR(TITLE_UNTITLED_GAME)));
+                nk_ui_text_role(ui, TITLE_ID_PLAYERS, line, NK_UI_TYPE_BODY_S, theme->paper);
             }
             /* Rated as not starting (#5355): building stays possible, so the page says right
                above the build button that the game may not start up yet. */

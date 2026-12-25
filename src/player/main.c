@@ -1552,6 +1552,10 @@ static bool player_dispatch_ui_event(PlayerApp *app, PlayerUiNk *next_ui,
         if (player_app_close_request_batch_claim(
                 close_request_handled_in_batch) &&
             player_confirm_quit(window, app)) {
+            /* Closing the window on the question about newer versions is No (#5840). */
+            if (player_ui_nk_update_question_open(next_ui)) {
+                player_app_update_question_answer(app, false);
+            }
             *running = false;
         }
         return true;
@@ -1897,7 +1901,7 @@ static void player_ui_wizard_apply(PlayerApp *app, PlayerUiWizardOp op) {
 #define NK_PLAYER_BUILD_COMMIT ""
 #endif
 
-/* The version a report names: "v0.0.4", with the source commit when the
+/* The version a report names: "v0.1.0", with the source commit when the
    build knows it. */
 static const char *player_report_version(void) {
     static char version[64];
@@ -2761,6 +2765,130 @@ static void player_online_play_list_shutdown(void) {
     s_adhoc_list_job = NULL;
 }
 
+/* How many people are playing (#5842). While the library or a game's page is open and Online play's
+   card said so, a worker asks the selected server when it is due (NkAdhocCountBoard).
+   Turning Online play off or starting a game ends the request on its way and drops what came. That
+   is no failure of the server, which keeps its usual wait and its last count. The worker shares
+   its job, as About news' does; closing the player waits a second for it at most. */
+typedef struct {
+    SDL_AtomicInt refs;
+    SDL_AtomicInt stop;         /* Online play went off, a game starts, or the player closes */
+    SDL_AtomicInt done;         /* result and report are the worker's until this is set */
+    PackageHttpOpen transport;  /* NULL: the native one */
+    PackageHttpCancel *cancel;
+    const NkAdhocStatusSource *source;
+    uint64_t started_ms;
+    NkAdhocStatusResult result;
+    NkAdhocStatusReport report;
+} PlayerCountJob;
+
+static NkAdhocCountBoard s_count_board;
+static PlayerCountJob *s_count_job;
+
+static void player_counts_release(PlayerCountJob *job) {
+    if (!SDL_AtomicDecRef(&job->refs)) return;
+    package_http_cancel_destroy(job->cancel);
+    free(job);
+}
+
+static bool player_counts_keep_going(void *context) {
+    PlayerCountJob *job = (PlayerCountJob *)context;
+    return !SDL_GetAtomicInt(&job->stop) &&
+           SDL_GetTicks() - job->started_ms < NK_ADHOC_STATUS_TIMEOUT_MS;
+}
+
+static int SDLCALL player_counts_thread(void *context) {
+    PlayerCountJob *job = (PlayerCountJob *)context;
+    job->result = nk_adhoc_status_fetch(job->transport, NULL, job->cancel,
+                                        !SDL_GetAtomicInt(&job->stop), job->source,
+                                        player_counts_keep_going, job, &job->report);
+    SDL_SetAtomicInt(&job->done, 1);
+    player_counts_release(job);
+    return 0;
+}
+
+static void player_counts_stop(void) {
+    if (!s_count_job) return;
+    SDL_SetAtomicInt(&s_count_job->stop, 1);
+    package_http_cancel(s_count_job->cancel);
+}
+
+/* A game that starts or runs has the connection to itself. */
+static bool player_counts_game(const PlayerApp *app) {
+    return app->launch_pending || app->is_game_running;
+}
+
+/* Each pass: takes the answer that came, and ends a request that is too slow or no longer wanted. */
+static void player_counts_poll(PlayerApp *app) {
+    PlayerCountJob *job = s_count_job;
+    if (!player_app_online_counts_allowed(app) && app->online_counts) {
+        player_counts_stop();
+        nk_adhoc_counts_clear(&s_count_board);
+        app->online_counts = NULL;
+    }
+    if (!job) return;
+    if (!SDL_GetAtomicInt(&job->done)) {
+        if (player_counts_game(app)) player_counts_stop();
+        else if (!player_counts_keep_going(job)) package_http_cancel(job->cancel);
+        return;
+    }
+    if (!SDL_GetAtomicInt(&job->stop)) {
+        const bool ok = job->result == NK_ADHOC_STATUS_OK;
+        if (!ok) {
+            player_dev_log_add(app, "online play", "player count from %s: %s", job->source->host,
+                               nk_adhoc_status_result_name(job->result));
+        }
+        nk_adhoc_counts_answer(&s_count_board, job->source, ok ? &job->report : NULL,
+                               SDL_GetTicks());
+    }
+    s_count_job = NULL;
+    player_counts_release(job);
+}
+
+/* The library or a game's page is on screen. */
+static void player_counts_page(PlayerApp *app) {
+    const NkAdhocStatusSource *source;
+    PlayerCountJob *job;
+    SDL_Thread *thread = NULL;
+    const uint64_t now = SDL_GetTicks();
+    if (!player_app_online_counts_allowed(app)) return;
+    nk_adhoc_counts_select(&s_count_board, app->settings.online_play_server, now);
+    app->online_counts = &s_count_board;
+    if (s_count_job || player_counts_game(app)) return; /* one worker at a time */
+    source = nk_adhoc_counts_ask(&s_count_board, now);
+    if (!source) return;
+    job = (PlayerCountJob *)calloc(1u, sizeof(*job));
+    if (job) {
+        job->transport = player_ui_test_adhoc_status_transport();
+        job->cancel = package_http_cancel_create();
+        job->source = source;
+        job->started_ms = now;
+        SDL_SetAtomicInt(&job->refs, 2);
+        thread = SDL_CreateThread(player_counts_thread, "nakagawa-counts", job);
+        if (!thread) {
+            SDL_SetAtomicInt(&job->refs, 1);
+            player_counts_release(job);
+        }
+    }
+    if (!thread) {
+        player_dev_log_add(app, "online play", "player count: couldn't start the request");
+        return;
+    }
+    SDL_DetachThread(thread);
+    s_count_job = job;
+}
+
+static void player_counts_shutdown(PlayerApp *app) {
+    player_counts_stop();
+    /* The request ends within a moment. A worker still inside the TLS library while the process
+       exits can crash it (seen on Linux), so it gets up to a second. */
+    for (int i = 0; s_count_job && i < 100 && !SDL_GetAtomicInt(&s_count_job->done); i++)
+        SDL_Delay(10u);
+    if (s_count_job) player_counts_release(s_count_job);
+    s_count_job = NULL;
+    app->online_counts = NULL;
+}
+
 /* The picker's row: the shipped servers, then the list's. */
 static const char *player_online_play_row_host(const PlayerApp *app, int row) {
     size_t presets = nk_adhoc_server_preset_count();
@@ -2831,6 +2959,7 @@ static void player_online_play_open_page(PlayerApp *app) {
     app->online_play_notice[0] = '\0';
     app->online_play_console_note[0] = '\0';
     player_online_play_read_console_id(app);
+    if (player_app_online_play_ask_again(app)) return; /* the card says something new */
     player_app_set_view(app, VIEW_ONLINE_PLAY_SETTINGS);
 }
 
@@ -3750,6 +3879,16 @@ static void player_ui_nk_apply_action(PlayerRun *run, PlayerApp *app,
         player_app_add_build_answer(app, action->choice_index == 1);
         return;
     }
+    if (action->kind == PLAYER_UI_ACTION_UPDATE_QUESTION) {
+        const bool yes = action->choice_index == 1;
+        player_app_update_question_answer(app, yes);
+        /* The check at start, now. A check already made in this run keeps its result. */
+        if (yes && app->update.phase == PLAYER_UPDATE_IDLE) {
+            app->update.from_start = true;
+            player_update_start(app, PLAYER_UPDATE_JOB_CHECK);
+        }
+        return;
+    }
     if (action->kind == PLAYER_UI_ACTION_OPEN_BUILD_INPUT_FOLDER) {
         const char *path = app->package_build_preflight.action_folder;
         if (action->title_index < (size_t)app->game_count && path[0]) {
@@ -3902,6 +4041,10 @@ static void player_render_active_ui(PlayerRun *run, PlayerUiNk *next_ui, PlayerA
      * frame that is still visible after applying the action. */
     if (drawn && player_view_is_library(app->active_view) && player_ui_nk_about_open(next_ui))
         player_news_start(app);
+    if (drawn && player_view_is_library(app->active_view) && player_run_window_seen(run) &&
+        player_ui_nk_player_counts_open(next_ui)) {
+        player_counts_page(app);
+    }
     if (!drawn) {
         /* The launcher draws every view (player_ui_nk_draws_view); a frame it
            could not draw is cleared. */
@@ -8725,9 +8868,11 @@ static void player_apply_test_view(PlayerApp *app, const char *test_view) {
             player_app_set_view(app, VIEW_LIBRARY);
         } else if (strcmp(test_view, "library") == 0) {
             player_app_set_view(app, VIEW_LIBRARY);
-        } else if (strcmp(test_view, "nickname-prompt") == 0) {
+        } else if (strcmp(test_view, "nickname-prompt") == 0 ||
+                   strcmp(test_view, "first-start") == 0) {
             /* The library under the first-launch nickname prompt (#2197), which shows
-               while the settings have not answered it. */
+               while the settings have not answered it; first-start also asks the question
+               about newer versions after it (#5840). */
             player_app_set_view(app, VIEW_LIBRARY);
         } else if (strcmp(test_view, "experimental-library") == 0) {
             /* In-memory synthetic card for rendered UI regression; it is never
@@ -9565,6 +9710,7 @@ static void player_frame_begin(PlayerRun *run) {
     player_update_poll(app);
     player_news_poll(app);
     player_online_play_list_poll(app);
+    player_counts_poll(app);
     player_cheat_db_poll(app);
     player_report_poll(app);
     player_ui_test_report_update_phase(&run->ui_test, app);
@@ -10403,6 +10549,7 @@ static int player_shutdown(PlayerRun *run) {
     player_update_shutdown();
     player_news_shutdown(app);
     player_online_play_list_shutdown();
+    player_counts_shutdown(app);
     player_cheat_db_shutdown();
     player_report_shutdown();
     player_app_close_license_document(app);
@@ -10518,12 +10665,23 @@ int main(int argc, char *argv[]) {
         player_ui_test_apply_motion(&run.ui_test, &run.app);
         /* A --screenshot, --view or scripted run shows the page it names
            (tools/capture_native_screenshots.py), so the first-launch nickname prompt
-           (#2197) stays down for it, in memory only; --view=nickname-prompt asks for it. */
-        if ((run.screenshot_path != NULL || run.test_view != NULL ||
-             player_ui_test_active(&run.ui_test)) &&
+           (#2197) stays down for it, in memory only; --view=nickname-prompt asks for it. So
+           does the question about newer versions (#5840), which --view=first-start asks for
+           after the prompt; a run without a window never asks it, nor does a player that has
+           no way to check (Android). */
+        const bool first_start =
+            run.test_view != NULL && strcmp(run.test_view, "first-start") == 0;
+        const bool named_page = run.screenshot_path != NULL || run.test_view != NULL ||
+                                player_ui_test_active(&run.ui_test);
+        if (named_page && !first_start &&
             !(run.test_view != NULL && strcmp(run.test_view, "nickname-prompt") == 0)) {
             run.app.nickname_prompt_held = true;
         }
+        run.app.update_question_held =
+            (!first_start && (named_page || run.app.launch_headless ||
+                              player_host_dialogs_hidden())) ||
+            !nk_update_check_supported() ||
+            (PLAYER_UI_TEST_BUILD && getenv("NK_UI_TEST_NO_UPDATE_CHECK") != NULL);
         run.app.window_width = run.override_w;
         run.app.window_height = run.override_h;
         player_cli_notice(&cli, run.app.cli_notice, sizeof(run.app.cli_notice));
