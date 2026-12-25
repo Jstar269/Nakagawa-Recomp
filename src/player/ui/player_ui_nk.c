@@ -1432,7 +1432,7 @@ static void player_ui_fill_enhanced(PlayerUiNk *player, const PlayerApp *app,
             snprintf(player->title_render_scale, sizeof(player->title_render_scale),
                      held ? NK_UI_STR(SETTINGS_PERFORMANCE_HELD_FORMAT) : "%s", value);
             model->render_scale_value = player->title_render_scale;
-            if (held) model->render_scale_note = NK_UI_STR(SETTINGS_PRESET_HELD);
+            if (held) model->render_scale_note = NK_UI_STR(SETTINGS_TITLE_RENDER_SCALE_HELD);
         }
         model->texpack_value = player->texpack_value;
         model->texpack_sentence = player->texpack_sentence;

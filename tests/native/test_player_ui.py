@@ -8697,8 +8697,8 @@ class NativePlayerUiTests(unittest.TestCase):
         self.assertIn("|ssaa=4x|", page, "the row keeps the player's choice")
         self.assertIn("|ssaa_sentence=Performance mode keeps this off.", page)
         self.assertEqual(self.preset_lines(run)[-1],
-                         {"value": "Ultra", "note": "Performance mode is on. Games stay at 1x, and "
-                                                    "the extras it holds stay off."})
+                         {"value": "Ultra", "note": "Performance mode is on. It keeps games at 1x and "
+                                                    "turns off this preset's extras that cost speed."})
 
     def test_next_ui_a_page_over_performance_mode_goes_back_to_it(self) -> None:
         """#5339: Back from the developer log, opened from Settings > Performance mode, goes back to
