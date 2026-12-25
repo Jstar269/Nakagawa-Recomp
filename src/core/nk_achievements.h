@@ -299,9 +299,17 @@ size_t nk_ach_copy_pending_unlocks(const NkAch *ach, NkAchPendingUnlock *out, si
  * record or tag, a full queue, or a queue that already holds another account's records. */
 bool nk_ach_restore_pending_unlock(NkAch *ach, const NkAchPendingUnlock *unlock,
                                    const char *owner_tag);
+/* Drops the waiting records of one game (its RA hash) and returns how many: for a game whose
+ * achievements cannot be right in this player (#5693). Every other game's stay. A record whose
+ * request is already on its way stays too: its answer settles it, or a later call drops it. */
+size_t nk_ach_drop_pending_game(NkAch *ach, const char *game_hash);
 /* The tag of the account the waiting records belong to; false when none waits. */
 bool nk_ach_copy_pending_owner(const NkAch *ach, char out[NK_ACH_ACCOUNT_TAG_SIZE]);
+/* Sends the first waiting record that is due, one at a time. */
 void nk_ach_replay_pending_unlocks(NkAch *ach, uint64_t now_ms);
+/* Whether nk_ach_replay_pending_unlocks would send a record now, for a caller that has to look at
+ * the records first (#5693). */
+bool nk_ach_replay_due(NkAch *ach, uint64_t now_ms);
 
 /* The queue file. All integers are little-endian.
  *   0   8 bytes  "NKRAQ001"

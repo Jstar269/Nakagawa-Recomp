@@ -132,6 +132,7 @@ static uint32_t s_hle_write_addr;
 static uint8_t s_hle_write_value;
 static uint32_t s_hle_reenter_nid;
 static int s_hle_fail_flow;   /* the HLE stand-in's guest callback fails */
+static uint32_t s_hle_wrong_v0;   /* bits a control flips in the HLE stand-in's return value */
 
 int sr_import_call(CpuState *s, uint32_t nid, uint32_t stub_pc);
 
@@ -153,7 +154,7 @@ uint32_t sr_syscall(CpuState *s, uint32_t nid) {
         s->flow_kind = SR_FLOW_FATAL;
         s->flow_target = nid;
     }
-    return s_syscall_canned;
+    return s_syscall_canned ^ s_hle_wrong_v0;
 }
 
 /* ---- harness ---------------------------------------------------------------------- */
@@ -578,6 +579,67 @@ static void cosim_fixture(CpuState *s, uint32_t export_addr) {
     s->r[4] = COSIM_A0;
 }
 
+static void setup_same(CpuState *s) { cosim_fixture(s, EXP_SAME); }
+
+static void setup_vram(CpuState *s) {
+    cosim_fixture(s, EXP_VRAM);
+    MEM_W8(COSIM_VRAM_A, 0x11u);
+    MEM_W8(COSIM_VRAM_B, 0x00u);
+    s_vram_page_commits = 0u;
+    s_vram_truth_addr = COSIM_VRAM_A;
+    s_vram_truth_value = 0x22u;
+    g_sr_vram_read_pending = 1;
+    s_hle_write_addr = COSIM_VRAM_B;
+    s_hle_write_value = 0x55u;
+}
+
+static void setup_reenter(CpuState *s) {
+    cosim_fixture(s, EXP_SAME);
+    CHECK(sr_domain_bind_nid(SR_DOMAIN_MEDIA, NID_PAIR2) == 0, "bind the inner pair");
+    CHECK(sr_import_register_export(NID_PAIR2, EXP_SAME) == 0, "register the inner export");
+    s_hle_reenter_nid = NID_PAIR2;
+}
+
+/* Run one pair that must MATCH. A comparison that cannot fail proves nothing (#3911), so the
+ * same case first runs with a wrong HLE return value and with a wrong HLE store, and each must
+ * be a DIFF that names it. This is the only place a MATCH is accepted:
+ * tools/test_domain_mode.py refuses one anywhere else. */
+static int cosim_expect_match(const char *name, void (*setup)(CpuState *s), CpuState *s,
+                              SrCosimResult *r) {
+    setup(s);
+    s_hle_wrong_v0 = 1u;
+    sr_import_call(s, NID_PAIR, STUB_PC);
+    s_hle_wrong_v0 = 0u;
+    sr_domain_cosim_last_result(r);
+    const int caught_v0 = r->outcome == SR_COSIM_OUTCOME_DIFF &&
+        r->first_kind == SR_COSIM_DIFF_V0 && r->guest_v0 == s_syscall_canned &&
+        r->hle_v0 == (s_syscall_canned ^ 1u);
+    CHECK(caught_v0, "cosim control %s: a wrong return value is not reported (outcome %d kind %d)",
+          name, (int)r->outcome, (int)r->first_kind);
+
+    setup(s);
+    const uint8_t right = s_hle_write_value;
+    s_hle_write_value ^= 1u;
+    sr_import_call(s, NID_PAIR, STUB_PC);
+    sr_domain_cosim_last_result(r);
+    const int caught_store = r->outcome == SR_COSIM_OUTCOME_DIFF &&
+        r->first_kind == SR_COSIM_DIFF_MEMORY && r->first_addr == SR_PHYS(s_hle_write_addr) &&
+        r->guest_byte == right && r->hle_byte == (uint8_t)(right ^ 1u) && r->diff_bytes == 1u;
+    CHECK(caught_store, "cosim control %s: a wrong store is not reported (outcome %d kind %d)",
+          name, (int)r->outcome, (int)r->first_kind);
+    if (caught_v0 && caught_store)
+        printf("cosim control %s: wrong return value caught, wrong store caught\n", name);
+
+    setup(s);
+    const int rc = sr_import_call(s, NID_PAIR, STUB_PC);
+    sr_domain_cosim_last_result(r);
+    CHECK(r->outcome == SR_COSIM_OUTCOME_MATCH && sr_domain_cosim_match_count() == 1u,
+          "%s: equal effects must MATCH (outcome %d, first 0x%08x g 0x%02x h 0x%02x, %u bytes)",
+          name, (int)r->outcome, r->first_addr, (unsigned)r->guest_byte, (unsigned)r->hle_byte,
+          r->diff_bytes);
+    return rc;
+}
+
 static void test_cosim_dual_run(void) {
     CpuState s;
     SrCosimResult r;
@@ -608,18 +670,13 @@ static void test_cosim_dual_run(void) {
     MEM_W32(EXP_INTERP_J + 4u, 0u);                          /* nop */
 
     /* MATCH: both lanes run from the same input, the HLE lane is kept. */
-    cosim_fixture(&s, EXP_SAME);
-    rc = sr_import_call(&s, NID_PAIR, STUB_PC);
-    sr_domain_cosim_last_result(&r);
+    rc = cosim_expect_match("same-effects", setup_same, &s, &r);
     CHECK(s_export_ran == 1, "COSIM must run the guest export once (ran %d)", s_export_ran);
     CHECK(s_syscall_calls == 1u && rc == (int)s_syscall_canned,
           "COSIM must run the HLE lane once and return its value");
     CHECK(s_syscall_last_a0 == COSIM_A0,
           "the HLE lane must see the input a0, not the guest lane's (got 0x%08x)",
           s_syscall_last_a0);
-    CHECK(r.outcome == SR_COSIM_OUTCOME_MATCH && sr_domain_cosim_match_count() == 1u,
-          "equal effects must MATCH (outcome %d, kind %d, bytes %u)", (int)r.outcome,
-          (int)r.first_kind, r.diff_bytes);
     CHECK(MEM_R8(COSIM_DATA) == 0xA5u, "the HLE lane's write is what the guest keeps");
     CHECK(MEM_R8(COSIM_SP - 16u) == 0u,
           "the guest lane's dead-stack write is rolled back (0x%02x)", MEM_R8(COSIM_SP - 16u));
@@ -658,22 +715,8 @@ static void test_cosim_dual_run(void) {
      * store pulls the renderer's byte into its kept page, the rollback puts the
      * stale byte back unseen, and the comparison reports a byte neither lane
      * wrote. */
-    cosim_fixture(&s, EXP_VRAM);
-    MEM_W8(COSIM_VRAM_A, 0x11u);
-    MEM_W8(COSIM_VRAM_B, 0x00u);
-    s_vram_page_commits = 0u;
-    s_vram_truth_addr = COSIM_VRAM_A;
-    s_vram_truth_value = 0x22u;
-    g_sr_vram_read_pending = 1;
-    s_hle_write_addr = COSIM_VRAM_B;
-    s_hle_write_value = 0x55u;
-    rc = sr_import_call(&s, NID_PAIR, STUB_PC);
-    sr_domain_cosim_last_result(&r);
+    rc = cosim_expect_match("vram-stores", setup_vram, &s, &r);
     CHECK(s_export_ran == 1 && rc == (int)s_syscall_canned, "the VRAM pair runs both lanes");
-    CHECK(r.outcome == SR_COSIM_OUTCOME_MATCH,
-          "equal VRAM stores MATCH while the renderer holds newer bytes (outcome %d, first "
-          "0x%08x g 0x%02x h 0x%02x, %u bytes)", (int)r.outcome, r.first_addr,
-          (unsigned)r.guest_byte, (unsigned)r.hle_byte, r.diff_bytes);
     CHECK(MEM_R8(COSIM_VRAM_A) == 0x22u && MEM_R8(COSIM_VRAM_B) == 0x55u,
           "after COSIM the host VRAM holds the renderer's byte and the HLE lane's store "
           "(A 0x%02x B 0x%02x)", MEM_R8(COSIM_VRAM_A), MEM_R8(COSIM_VRAM_B));
@@ -920,18 +963,11 @@ static void test_cosim_dual_run(void) {
 
     /* A cosim call inside the HLE lane of another is counted, not compared,
      * and leaves the outer call's result alone. */
-    cosim_fixture(&s, EXP_SAME);
-    CHECK(sr_domain_bind_nid(SR_DOMAIN_MEDIA, NID_PAIR2) == 0, "bind the inner pair");
-    CHECK(sr_import_register_export(NID_PAIR2, EXP_SAME) == 0, "register the inner export");
-    s_hle_reenter_nid = NID_PAIR2;
-    rc = sr_import_call(&s, NID_PAIR, STUB_PC);
-    sr_domain_cosim_last_result(&r);
+    rc = cosim_expect_match("inner-call", setup_reenter, &s, &r);
     CHECK(s_syscall_calls == 2u && sr_domain_cosim_not_compared_count() == 1u,
           "the inner cosim call runs HLE only and counts as not compared (%u calls)",
           s_syscall_calls);
-    CHECK(r.nid == NID_PAIR && r.outcome == SR_COSIM_OUTCOME_MATCH,
-          "the outer result survives the inner call (nid 0x%08x outcome %d)", r.nid,
-          (int)r.outcome);
+    CHECK(r.nid == NID_PAIR, "the outer result survives the inner call (nid 0x%08x)", r.nid);
     sr_domain_cosim_release();
 }
 
