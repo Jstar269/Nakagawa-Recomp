@@ -823,6 +823,7 @@ typedef enum {
 
 typedef struct {
     unsigned latest;               /* the request now waiting; older ones are dropped */
+    bool open;                     /* its picker is on screen, or its reply was not taken yet */
     unsigned serial;               /* the request the held reply answers */
     PlayerPickReplyState state;
     char path[NK_MAX_PATH];
@@ -3417,6 +3418,9 @@ bool player_app_content_flow_current(const PlayerApp *app, PlayerView view,
    it was asked on, nav_serial being player_ui_nk_nav_serial (0 with no launcher). A newer
    request of the same kind replaces it. */
 unsigned player_app_pick_begin(PlayerApp *app, PlayerPickKind kind, unsigned nav_serial);
+/* The same picker is asked for while it is still open (#5923). Android shows one at a time, so
+   none is opened and its number stays: its answer now counts for the screen that asked last. */
+void player_app_pick_ask_again(PlayerApp *app, PlayerPickKind kind, unsigned nav_serial);
 /* A picker answered request `serial`, and the player is now at nav_serial. True once, when
    it is still the latest request of its kind and the screen that asked is still showing.
    Otherwise false: the answer is dropped, with a log line saying why, and must not be used. */
@@ -3490,6 +3494,27 @@ void player_app_content_import_progress(PlayerApp *app, bool font, int percent);
 /* The copy ended: its line goes. One that was cancelled leaves the disc card when the disc that
    card was for went with the new pick, as there is nothing left on it to add. */
 void player_app_content_import_end(PlayerApp *app, bool cancelled);
+/* The copy ended, however it did: the line above goes (in_setup: it stood on the setup's disc
+   step). left: the player left the page it belonged to, which then says that it was canceled. */
+void player_app_content_import_line_end(PlayerApp *app, bool font, bool in_setup, bool left);
+/* The card of a disc picked here may open by itself over what the player sees: no question, sign-in,
+   running setup or other card would be lost under it. A disc's own card gives way to it: Choose
+   another disc asks from there. */
+bool player_app_card_may_open(const PlayerApp *app);
+/* So may a card about something else (an exported file that can't be added), which must not hide a
+   disc's card either, nor drop a copied disc that is not added yet: Esc on it goes to the library. */
+bool player_app_failure_may_open(const PlayerApp *app);
+/* A picked disc whose copy ended, or that waits for one to end, for the page it was picked on
+   (view, step and content_flow_serial then) (#5923). */
+typedef enum {
+    PLAYER_IMPORT_OPENS = 0,  /* its card opens now */
+    PLAYER_IMPORT_WAITS,      /* until the library shows again and asks nothing */
+    PLAYER_IMPORT_LEFT        /* the setup that asked for it was left: it is dropped */
+} PlayerImportPlace;
+PlayerImportPlace player_app_content_import_place(const PlayerApp *app, PlayerView view,
+                                                  WizardStep step, unsigned serial);
+/* Fonts were picked while a disc is copied: the fonts page says that they come next. */
+void player_app_note_fonts_wait(PlayerApp *app);
 void player_app_wizard_back(PlayerApp *app);
 void player_app_wizard_cancel(PlayerApp *app);
 void player_app_wizard_reset_extraction(PlayerApp *app);

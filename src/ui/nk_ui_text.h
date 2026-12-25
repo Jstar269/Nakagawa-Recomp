@@ -1055,6 +1055,7 @@ NkUiTextBackend nk_ui_text_fixed(void);
 #define NK_UI_EN_SETTINGS_PSP_FONTS_EXPERIMENTAL "Experimental. Imports only fonts from the selected disc's updater."
 #define NK_UI_EN_SETTINGS_PSP_FONTS_DISC_FORMAT "Selected disc: %s"
 #define NK_UI_EN_SETTINGS_PSP_FONTS_SELECT_DISC "Select a game disc in your library first."
+#define NK_UI_EN_SETTINGS_PSP_FONTS_AFTER_COPY "Your fonts are added when the disc you picked has been copied."
 /* A failed "Get fonts from a game disc": the next step, by the import's status (#5215). */
 #define NK_UI_EN_SETTINGS_PSP_FONTS_FAILED_RETRY "A font import didn't finish, so no fonts were added. Try again. If it keeps happening, report it with the reason below."
 #define NK_UI_EN_SETTINGS_PSP_FONTS_FAILED_WRITE "Couldn't save the fonts. Check that this device has free space and that Nakagawa can write to its data folder, then try again."

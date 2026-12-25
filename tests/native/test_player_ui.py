@@ -4433,6 +4433,239 @@ class NativePlayerUiTests(unittest.TestCase):
         self.assertIn("DISC_PICKER_FAILED: the file picker could not open: No portal is available",
                       str(run["stderr"]))
 
+    # A picked document whose provider is slow (#5923): its copy runs until CONTENT_RELEASE.
+    DOCUMENT = "content://com.example/document/"
+    CARD = ("WAIT_VIEW=supported|experimental|error,15000", "WAIT_LAID_OUT=5000")
+    # From the library: the first game's page with Choose exported file in focus, and the PSP fonts
+    # page with its Choose font files.
+    TO_EXPORTED_FILE = ("KEY_RETURN", "WAIT_MS=500", "KEY_LEFT", "WAIT_MS=200")
+    TO_FONT_FILES = ("KEY_S", "WAIT_VIEW=settings,5000", "WAIT_LAID_OUT=5000", *("KEY_DOWN",) * 6,
+                     *("KEY_RIGHT",) * 2, "KEY_RETURN", "WAIT_VIEW=psp_fonts,5000", "WAIT_MS=100",
+                     "KEY_RIGHT", "WAIT_MS=100")
+
+    def slow_document_run(self, *events: str, view: str = "library", titles: int = 1,
+                          own_root: bool = True, slow: str = "",
+                          **env: str) -> tuple[dict[str, object], list[str]]:
+        """The run, and the text of each page it drew. Documents first.iso (TEST00002), second.iso
+        (TEST00003) and broken.iso are on offer, with an Android game's page and package inbox. The
+        document named by slow stays so until CONTENT_RELEASE=<it>. own_root False: the data is in
+        the run's default folder, the only one a factory reset moves."""
+        sys.path.insert(0, str(ROOT / "tools"))
+        from test_iso_parity import create_test_iso
+
+        with tempfile.TemporaryDirectory(prefix=".slow-document-", dir=ROOT) as tmp:
+            scratch = Path(tmp)
+            (scratch / "inbox").mkdir()
+            (scratch / "hold").write_bytes(b"")
+            for name, disc_id in (("first", "TEST00002"), ("second", "TEST00003")):
+                create_test_iso(scratch / f"{name}.iso", disc_id=disc_id, title=f"The {name} game",
+                                volume_id="TEST00001")
+            (scratch / "broken.iso").write_bytes(b"synthetic, not a disc image")
+            (scratch / "broken.nkandroid").write_bytes(b"synthetic, not an exported file")
+            (scratch / "ltn0.pgf").write_bytes(b"synthetic, not a font")
+            if slow:
+                (scratch / f"{slow}.hold").write_bytes(b"")
+            run = self.run_player(
+                view, ("WAIT_MS=1000", *events), wait_background=True, library_titles=titles,
+                timeout=120.0, dedicated_data_root=own_root,
+                env_extra={"NK_UI_TEST_ANDROID_TITLE": "1", "NK_UI_TEST_PAGE_TEXT": "1",
+                           "NK_UI_TEST_CONTENT_DIR": str(scratch),
+                           "NK_UI_TEST_CONTENT_HOLD": str(scratch / "hold"),
+                           "NK_UI_TEST_PACKAGE_INBOX": str(scratch / "inbox"), **env})
+        left = [name for files in ("dedicated_files", "default_profile_files")
+                for name in run[files]  # type: ignore[attr-defined]
+                if name.endswith((".iso", ".tmp"))]
+        self.assertEqual(left, [], "no copy stays that no game uses")
+        return run, [" ".join(text.split()) for text in re.findall(
+            r"^\[PLAYER_UI_TEST\] page_text (.*)$", str(run["stdout"]), re.MULTILINE)]
+
+    def last_frame(self, run: dict[str, object]) -> dict[str, str]:
+        frames = run["frames"]
+        assert isinstance(frames, list)
+        return frames[-1]
+
+    def test_the_last_picked_disc_wins_over_the_one_being_copied(self) -> None:
+        """#5923: a disc is picked by mistake and the right one while the first is still copied. The
+        first copy is cancelled and the second disc's card opens, whether the answer comes during
+        the copy or after it, when the copy ended under the open picker. A picker closed with
+        nothing chosen leaves the first disc its card.
+        Failing before: the first disc's card opened and the second pick was forgotten."""
+        first = ("KEY_O", "WAIT_MS=100", f"PICK_FILE={self.DOCUMENT}first.iso", "WAIT_MS=300",
+                 "KEY_O", "WAIT_MS=100")
+        second = f"PICK_FILE={self.DOCUMENT}second.iso"
+        for name, answer, expected in (
+                ("during the copy", (second, "WAIT_MS=300", "CONTENT_RELEASE"), "TEST00003"),
+                ("after it", ("CONTENT_RELEASE", "WAIT_MS=1000", second), "TEST00003"),
+                ("nothing chosen", ("CONTENT_RELEASE", "WAIT_MS=1000", "PICK_CANCEL"), "TEST00002")):
+            with self.subTest(answer=name):
+                run, texts = self.slow_document_run(*first, *answer, *self.CARD)
+                self.assertIn(expected, texts[-1], run["stderr"])
+                other = "TEST00002" if expected == "TEST00003" else "TEST00003"
+                self.assertFalse(any(other in text for text in texts), "only one card opens")
+
+    def test_a_second_tap_while_the_disc_picker_is_open_changes_nothing(self) -> None:
+        """#5923: Android opens one file picker at a time. A double tap on Add a disc opens one, no
+        card says it did not open, and the disc then chosen is used.
+        Failing before: the card came at once and the chosen disc was ignored.
+
+        The same with Choose exported file on a game's page, whose picker's refusal has a card of
+        its own."""
+        run, texts = self.slow_document_run(
+            "CONTENT_RELEASE", "KEY_O", "KEY_O", "WAIT_MS=200", "ASSERT_VIEW=library",
+            f"PICK_FILE={self.DOCUMENT}first.iso", *self.CARD)
+        self.assertNotIn("DISC_PICKER_FAILED", str(run["stderr"]))
+        self.assertNotIn("PICK_DROPPED", str(run["stderr"]))
+        self.assertEqual(self.last_frame(run)["view"], "supported", run["stderr"])
+        self.assertIn("TEST00002", texts[-1])
+
+        exported, _ = self.slow_document_run(
+            *self.TO_EXPORTED_FILE, "KEY_RETURN", "KEY_RETURN", "WAIT_MS=300", "ASSERT_VIEW=library",
+            f"PICK_FILE={self.DOCUMENT}broken.nkandroid", "WAIT_MS=300", "ASSERT_VIEW=library",
+            "CONTENT_RELEASE", *self.CARD)
+        self.assertNotIn("The file picker could not open", str(exported["stderr"]))
+        self.assertNotIn("PICK_DROPPED", str(exported["stderr"]))
+        self.assertEqual(self.last_frame(exported)["error"], "ANDROID_FILE_FAILED",
+                         "the chosen file is used")
+
+    def test_a_copy_goes_on_while_another_page_is_open(self) -> None:
+        """#5923: Settings is opened while a picked disc is copied. The copy goes on, nothing opens
+        over Settings, and back in the library its card comes: the disc's, or why it can't be used.
+        Failing before: opening Settings ended the copy without a word."""
+        for document, view in (("first.iso", "supported"), ("missing.iso", "error")):
+            with self.subTest(document=document):
+                run, texts = self.slow_document_run(
+                    "KEY_O", "WAIT_MS=100", f"PICK_FILE={self.DOCUMENT}{document}", "WAIT_MS=300",
+                    "KEY_S", "WAIT_VIEW=settings,5000", "CONTENT_RELEASE", "WAIT_MS=1000",
+                    "ASSERT_VIEW=settings", "KEY_ESCAPE", *self.CARD)
+                self.assertEqual(self.last_frame(run)["view"], view, run["stderr"])
+                self.assertFalse(any("Copying the picked file" in text for text in texts[-1:]))
+
+    def test_fonts_picked_during_a_disc_copy_come_after_it(self) -> None:
+        """#5923: the disc's copy goes on while the PSP fonts page is open, so fonts picked there
+        wait for it. The page says so, and they are imported before the disc's card is seen.
+        Failing before: opening Settings ended the disc's copy."""
+        font = ROOT / "build" / "synthetic-picked-font" / "ltn0.pgf"
+        run, texts = self.slow_document_run(
+            "KEY_O", "WAIT_MS=100", f"PICK_FILE={self.DOCUMENT}first.iso", "WAIT_MS=300",
+            *self.TO_FONT_FILES, "KEY_RETURN", "WAIT_MS=100", f"PICK_FILE={font}",
+            "WAIT_MS=300", "CONTENT_RELEASE", "WAIT_MS=1000", "ASSERT_VIEW=psp_fonts", "KEY_ESCAPE",
+            "WAIT_VIEW=settings,5000", "KEY_ESCAPE", *self.CARD)
+        waits = "Your fonts are added when the disc you picked has been copied."
+        self.assertTrue(any(waits in text for text in texts), texts[-1])
+        stdout = str(run["stdout"])
+        self.assertLess(0, stdout.find("pick_taken what=fonts"), stdout)
+        self.assertLess(stdout.find("pick_taken what=fonts"), stdout.find("pick_taken what=disc"))
+        self.assertIn("TEST00002", texts[-1])
+
+    def test_fonts_that_waited_for_a_disc_survive_every_page(self) -> None:
+        """#5923: slow fonts are picked during a disc's copy and the player goes back to the library.
+        The disc's card opens and is closed while the fonts are copied: they are still taken, and
+        the fonts page says what became of them. A disc picked meanwhile comes after them, and the
+        library says that it is coming.
+        Failing before: the font import belonged to the card it started under and ended with it."""
+        run, texts = self.slow_document_run(
+            "KEY_O", "WAIT_MS=100", f"PICK_FILE={self.DOCUMENT}first.iso", "WAIT_MS=300",
+            *self.TO_FONT_FILES, "KEY_RETURN", "WAIT_MS=100", f"PICK_FILE={self.DOCUMENT}ltn0.pgf",
+            "WAIT_MS=300", "KEY_ESCAPE", "WAIT_VIEW=settings,5000", "KEY_ESCAPE",
+            "WAIT_VIEW=library,5000", "CONTENT_RELEASE", *self.CARD, "WAIT_MS=300", "KEY_ESCAPE",
+            "WAIT_VIEW=library,5000", "WAIT_MS=300", "KEY_O", "WAIT_MS=100",
+            f"PICK_FILE={self.DOCUMENT}second.iso", "WAIT_MS=500", "ASSERT_VIEW=library",
+            "CONTENT_RELEASE=ltn0.pgf", *self.CARD, "KEY_ESCAPE", "WAIT_VIEW=library,5000",
+            *self.TO_FONT_FILES, "WAIT_LAID_OUT=5000", slow="ltn0.pgf")
+        stdout = str(run["stdout"])
+        self.assertEqual(re.findall(r"pick_taken what=(\w+)", stdout), ["disc", "fonts", "disc"])
+        self.assertIn("FONT_NOT_IMPORTED: ltn0.pgf", str(run["stderr"]))
+        self.assertIn("No font was imported from 1 font file.", texts[-1])
+        between = texts[max(i for i, text in enumerate(texts) if "TEST00002" in text) + 1:
+                        min(i for i, text in enumerate(texts) if "TEST00003" in text)]
+        self.assertTrue(any("Copying the picked file..." in text for text in between), between)
+
+    def test_cancel_copying_drops_the_disc_that_waits_and_leaves_the_fonts(self) -> None:
+        """#4917 with #5923: a disc picked while slow fonts are copied waits for them, and the library
+        shows its line. Cancel copying drops that disc: its line goes, no card opens later, and the
+        fonts are still taken."""
+        run, texts = self.slow_document_run(
+            "KEY_O", "WAIT_MS=100", f"PICK_FILE={self.DOCUMENT}first.iso", "WAIT_MS=300",
+            *self.TO_FONT_FILES, "KEY_RETURN", "WAIT_MS=100", f"PICK_FILE={self.DOCUMENT}ltn0.pgf",
+            "WAIT_MS=300", "KEY_ESCAPE", "WAIT_VIEW=settings,5000", "KEY_ESCAPE",
+            "WAIT_VIEW=library,5000", "CONTENT_RELEASE", *self.CARD, "WAIT_MS=300", "KEY_ESCAPE",
+            "WAIT_VIEW=library,5000", "WAIT_MS=300", "KEY_O", "WAIT_MS=100",
+            f"PICK_FILE={self.DOCUMENT}second.iso", "WAIT_MS=500", "WAIT_LAID_OUT=5000",
+            f"MOUSE_ON={self.IMPORT_CANCEL}", "WAIT_MS=60", "MOUSE_DOWN", "WAIT_MS=60", "MOUSE_UP",
+            "WAIT_MS=300", "CONTENT_RELEASE=ltn0.pgf", "WAIT_MS=1500", "ASSERT_VIEW=library",
+            slow="ltn0.pgf")
+        self.assertEqual(re.findall(r"pick_taken what=(\w+)", str(run["stdout"])), ["disc", "fonts"])
+        self.assertFalse(any("TEST00003" in text for text in texts), "the dropped disc's card")
+        self.assertTrue(any("CANCEL COPYING" in text.upper() for text in texts), texts[-3:])
+        self.assertNotIn("Copying the picked file", texts[-1])
+
+    def test_a_copy_ended_by_leaving_the_setup_step_says_so(self) -> None:
+        """#5923: Back in the setup ends the copy that its disc step started. Next shows the step
+        again: the copy's line is gone and it says that the import was canceled.
+        Failing before: "Copying the picked file..." stayed on the step."""
+        run, texts = self.slow_document_run(
+            "KEY_RETURN", "WAIT_MS=100", "KEY_RETURN", "WAIT_MS=100", "KEY_RETURN", "WAIT_MS=100",
+            "KEY_RETURN", "WAIT_MS=100", f"PICK_FILE={self.DOCUMENT}first.iso", "WAIT_MS=300",
+            "KEY_ESCAPE", "WAIT_MS=300", "KEY_RETURN", "WAIT_MS=300", "WAIT_LAID_OUT=5000",
+            view="empty", titles=0)
+        self.assertEqual(self.last_frame(run)["wizard_step"], "select_game", run["stdout"])
+        self.assertTrue(any("Copying the picked file" in text for text in texts))
+        self.assertNotIn("Copying the picked file", texts[-1])
+        self.assertIn("Import canceled.", texts[-1])
+
+    def test_an_exported_file_that_fails_says_so_on_another_page(self) -> None:
+        """#5923: the exported file picked on a game's page can't be added. The card comes on
+        whatever page the player is by then, but a question about another game is answered first.
+        Failing before: nothing was said once the game's page was left."""
+        pick = (*self.TO_EXPORTED_FILE, "KEY_RETURN", "WAIT_MS=200",
+                f"PICK_FILE={self.DOCUMENT}broken.nkandroid", "WAIT_MS=300", "KEY_ESCAPE",
+                "WAIT_MS=200")
+        settings, _ = self.slow_document_run(
+            *pick, "KEY_S", "WAIT_VIEW=settings,5000", "CONTENT_RELEASE", *self.CARD)
+        asked, _ = self.slow_document_run(
+            *pick, "KEY_RIGHT", "WAIT_MS=200", "ASK_ADD_BUILD=import", "WAIT_MS=200",
+            "CONTENT_RELEASE", "WAIT_MS=1000", "ASSERT_VIEW=library", "KEY_ESCAPE", *self.CARD,
+            titles=2)
+        for run in (settings, asked):
+            self.assertEqual((self.last_frame(run)["view"], self.last_frame(run)["error"]),
+                             ("error", "ANDROID_FILE_FAILED"), run["stderr"])
+
+    def test_an_exported_file_that_fails_ends_no_other_import(self) -> None:
+        """#5923: the card about the exported file waits while it would end fonts being copied on the
+        fonts page, or hide the card of a disc that was copied. Then it comes.
+        Failing before: it opened at once. The fonts were cancelled, and Esc on it dropped the
+        copied disc."""
+        pick = (*self.TO_EXPORTED_FILE, "KEY_RETURN", "WAIT_MS=200",
+                f"PICK_FILE={self.DOCUMENT}broken.nkandroid", "WAIT_MS=300", "KEY_ESCAPE",
+                "WAIT_MS=200")
+        fonts, _ = self.slow_document_run(
+            *pick, *self.TO_FONT_FILES, "KEY_RETURN", "WAIT_MS=100",
+            f"PICK_FILE={self.DOCUMENT}ltn0.pgf", "WAIT_MS=300", "CONTENT_RELEASE", "WAIT_MS=1000",
+            "ASSERT_VIEW=psp_fonts", "CONTENT_RELEASE=ltn0.pgf", *self.CARD, slow="ltn0.pgf")
+        self.assertIn("pick_taken what=fonts", str(fonts["stdout"]))
+
+        disc, texts = self.slow_document_run(
+            *pick, "KEY_O", "WAIT_MS=100", f"PICK_FILE={self.DOCUMENT}first.iso", "WAIT_MS=300",
+            "CONTENT_RELEASE", "WAIT_VIEW=supported,15000", "CONTENT_RELEASE=broken.nkandroid",
+            "WAIT_MS=1000", "ASSERT_VIEW=supported", "KEY_ESCAPE", "WAIT_VIEW=error,5000",
+            "WAIT_LAID_OUT=5000", slow="broken.nkandroid")
+        self.assertTrue(any("TEST00002" in text for text in texts))
+        for run in (fonts, disc):
+            self.assertEqual((self.last_frame(run)["view"], self.last_frame(run)["error"]),
+                             ("error", "ANDROID_FILE_FAILED"), run["stderr"])
+
+    def test_a_factory_reset_keeps_no_copied_disc_that_waits(self) -> None:
+        """#5923: a disc's copy ended while Settings was open, so its card still waits. A factory
+        reset forgets the copy before it moves the data aside.
+        Failing with that step taken out: the backup folder kept a disc that no game uses."""
+        run, _ = self.slow_document_run(
+            "KEY_O", "WAIT_MS=100", f"PICK_FILE={self.DOCUMENT}first.iso", "WAIT_MS=300",
+            "KEY_S", "WAIT_VIEW=settings,5000", "WAIT_LAID_OUT=5000", "CONTENT_RELEASE",
+            "WAIT_MS=1000", *self.TO_SETTINGS_BUTTONS, "KEY_DOWN", *("KEY_RIGHT",) * 3, "KEY_RETURN",
+            "WAIT_VIEW=confirm_factory_reset,5000", "WAIT_MS=100", "KEY_RIGHT", "WAIT_MS=50",
+            "KEY_RETURN", "WAIT_MS=300", own_root=False)
+        self.assertIn("[PLAYER] Factory reset: moved", str(run["stdout"]), run["stderr"])
+
     def test_a_font_pick_of_several_documents_reaches_the_import_whole(self) -> None:
         """#4031: Android's picker answers Choose font files with several content://
         documents, and the launcher imported only the first. The regression build answers
@@ -13073,6 +13306,30 @@ class NativePlayerUiTests(unittest.TestCase):
         self.assertIn("PICK_DROPPED: a late program file picker reply was not used",
                       str(late["stderr"]))
         self.assertNotIn("Chosen program files", str(late["stdout"]))
+
+    def test_leaving_the_card_ends_the_copy_of_the_games_own_files(self) -> None:
+        """#4871 with #5923: a disc's copy goes on while other pages are open, but the copy of a
+        game's own files belongs to its card. Back on the card ends it: nothing is placed, and no
+        card opens for the files as if they were a disc."""
+        sys.path.insert(0, str(ROOT / "tools"))
+        from test_iso_parity import (build_plain_mips_elf, build_psp_container,
+                                     create_test_iso_with_executables)
+
+        with tempfile.TemporaryDirectory(prefix=".picked-document-", dir=ROOT) as tmp:
+            scratch = Path(tmp)
+            create_test_iso_with_executables(scratch / "game.iso", build_psp_container(),
+                                             disc_id="ULUS99998", title="Needs Files")
+            (scratch / "eboot.ELF").write_bytes(build_plain_mips_elf())
+            (scratch / "eboot.ELF.hold").write_bytes(b"")
+            run = self.run_player(
+                "library", ("WAIT_MS=1000", "KEY_O", "PICK_FILE=content://com.example/document/game.iso",
+                            "WAIT_VIEW=experimental,15000", "WAIT_LAID_OUT=5000", "KEY_RIGHT",
+                            "WAIT_MS=100", "KEY_RETURN", "WAIT_MS=200",
+                            "PICK_FILES=content://com.example/document/eboot.ELF", "WAIT_MS=500",
+                            "KEY_ESCAPE", "WAIT_VIEW=library,5000", "WAIT_MS=1000", "ASSERT_VIEW=library"),
+                wait_background=True, library_titles=1, timeout=120.0, env_extra=self.content_env(scratch))
+        self.assertTrue(any("CANCEL COPYING" in text.upper() for text in self.page_texts(run)))
+        self.assertIn("[PLAYER] Chosen program files: 0 of 1 added, stopped.", str(run["stdout"]))
 
     # The title page's ENHANCEMENTS card (player_ui_nk.h), as the frame records print them.
     TITLE_PLAY_MODE = str(0x200A)

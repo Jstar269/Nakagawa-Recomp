@@ -323,6 +323,8 @@ typedef struct {
     SDL_AtomicInt percent;
     bool font;
     bool ok;
+    bool line_shown;  /* its progress line is on the page */
+    bool waited;      /* fonts that waited for another copy: no page's end cancels them */
     PlayerView origin;
     WizardStep wizard_step;
     unsigned flow_serial;
@@ -354,6 +356,8 @@ typedef struct {
 /* Only the main thread owns the job pointer. The worker owns the stream
  * and the result until it publishes completion. */
 static PlayerContentImport *s_content_import;
+/* A disc's copy that ended, until its card can open (player_app_content_import_place). */
+static PlayerContentImport *s_import_ready;
 
 static bool content_import_cancelled(void *ctx) {
     PlayerContentImport *job = (PlayerContentImport *)ctx;
@@ -560,7 +564,25 @@ static void content_import_start_program_files(PlayerApp *app, PlayerFontPick *f
     player_app_input_files_done(app, &refused, true);
 }
 
+/* The last disc the player picked, until no copy runs (#5923), and the page it was picked on. */
+typedef struct {
+    char *path;
+    PlayerView view;
+    WizardStep step;
+    unsigned flow_serial;
+} PlayerNextDisc;
+static PlayerNextDisc s_next_disc;
+
+/* Everything that waits for the library: a copy that ended, and a disc not yet copied. */
+static void content_import_forget_waiting(void) {
+    if (s_import_ready) content_import_release(s_import_ready);
+    s_import_ready = NULL;
+    SDL_free(s_next_disc.path);
+    memset(&s_next_disc, 0, sizeof(s_next_disc));
+}
+
 static void content_import_shutdown(void) {
+    content_import_forget_waiting();
     PlayerContentImport *job = s_content_import;
     if (!job) return;
     SDL_Thread *thread = job->thread;
@@ -608,49 +630,123 @@ static void player_take_picked_file(PlayerApp *app, const char *selected_path) {
     player_inspect_picked_file(app, selected_path);
 }
 
-static void content_import_poll(PlayerApp *app) {
-    PlayerContentImport *job = s_content_import;
-    if (!job) {
-        /* A Cancel pressed as the copy ended is not the next copy's. */
-        app->content_import_cancel_requested = false;
+/* The last disc picked wins: the one being copied is cancelled, and its worker removes the half
+   copy, as after a Cancel. The new one starts when that has ended (content_import_start_next). */
+static void content_import_pick_disc(PlayerApp *app, const char *path) {
+    char *copy = SDL_strdup(path);
+    if (!copy) {
+        content_import_refused(app, false, "Out of memory retaining the picked file.");
         return;
     }
-    bool current = player_app_content_flow_current(app, job->origin, job->wizard_step,
-                                                  job->flow_serial);
-    const bool cancel = app->content_import_cancel_requested;
-    app->content_import_cancel_requested = false;
-    if (!current || cancel) SDL_SetAtomicInt(&job->cancelled, 1);
-    if (SDL_GetAtomicInt(&job->state) != CONTENT_IMPORT_DONE) {
-        if (!content_import_cancelled(job)) {
-            player_app_content_import_progress(app, job->font, SDL_GetAtomicInt(&job->percent));
-        } else {
-            player_app_content_import_end(app, cancel);
+    if (s_content_import && !s_content_import->font) {
+        SDL_SetAtomicInt(&s_content_import->cancelled, 1);
+    }
+    content_import_forget_waiting();
+    s_next_disc = (PlayerNextDisc){ copy, app->active_view, app->wizard.step,
+                                    app->content_flow_serial };
+}
+
+static void content_import_start_next(PlayerApp *app) {
+    if (!s_next_disc.path) return;
+    const bool setup = s_next_disc.view == VIEW_SETUP_WIZARD;
+    if (s_content_import) {
+        /* Behind a font import, which has its line on its own page only. */
+        if (s_content_import->font &&
+            (setup ? player_app_content_flow_current(app, s_next_disc.view, s_next_disc.step,
+                                                     s_next_disc.flow_serial)
+                   : player_view_is_library(app->active_view))) {
+            player_app_content_import_progress(app, false, -1);
         }
         return;
     }
+    const PlayerImportPlace place = player_app_content_import_place(
+        app, s_next_disc.view, s_next_disc.step, s_next_disc.flow_serial);
+    if (place == PLAYER_IMPORT_WAITS) return;
+    player_app_content_import_line_end(app, false, setup, place == PLAYER_IMPORT_LEFT);
+    char *path = s_next_disc.path;
+    s_next_disc.path = NULL;
+    if (place == PLAYER_IMPORT_OPENS) {
+        player_take_picked_file(app, path);
+    } else {
+        player_app_pick_dropped(app, PLAYER_PICK_DISC, "the screen that asked for it was left");
+    }
+    SDL_free(path);
+}
+
+/* The copy goes on while the player opens other pages (#5923). Only leaving the setup, or the page
+   of a font import, ends it, and that page then says so. Fonts that waited for a disc's copy were
+   promised on the fonts page and may start on any other, so they go on to their end. */
+static void content_import_poll(PlayerApp *app) {
+    PlayerContentImport *job = s_content_import;
+    const bool cancel = app->content_import_cancel_requested;
+    app->content_import_cancel_requested = false;
+    const bool dropped = cancel && s_next_disc.path;
+    if (dropped) {
+        /* The line stood for the disc that waits, too. */
+        player_app_content_import_line_end(app, false, s_next_disc.view == VIEW_SETUP_WIZARD, false);
+        SDL_free(s_next_disc.path);
+        memset(&s_next_disc, 0, sizeof(s_next_disc));
+    }
+    if (!job) return;
+    if (cancel && !(dropped && job->font)) SDL_SetAtomicInt(&job->cancelled, 1);
+    const bool current = player_app_content_flow_current(app, job->origin, job->wizard_step,
+                                                         job->flow_serial);
+    const bool setup = job->origin == VIEW_SETUP_WIZARD;
+    const bool left = !current && (job->font ? !job->waited : setup || job->program_files);
+    if (left) SDL_SetAtomicInt(&job->cancelled, 1);
+    const bool cancelled = content_import_cancelled(job);
+    const bool done = SDL_GetAtomicInt(&job->state) == CONTENT_IMPORT_DONE;
+    /* A cancelled copy that makes room for the next disc keeps the line, without its percent. */
+    if (done || (cancelled && !s_next_disc.path)) {
+        if (job->line_shown) player_app_content_import_line_end(app, job->font, setup, left);
+        job->line_shown = false;
+        if (cancel) player_app_content_import_end(app, true);
+    } else if (current || (!left && (job->font || player_view_is_library(app->active_view)))) {
+        player_app_content_import_progress(app, job->font,
+                                           cancelled ? -1 : SDL_GetAtomicInt(&job->percent));
+        job->line_shown = true;
+    }
+    if (!done) return;
     SDL_WaitThread(job->thread, NULL);
     s_content_import = NULL;
-    player_app_content_import_end(app, cancel);
     if (job->program_files) {
         printf("[PLAYER] Chosen program files: %d of %d added%s.\n", job->program_result.placed,
                job->program_files->picked, job->program_result.stopped ? ", stopped" : "");
         player_app_input_files_done(app, &job->program_result, current);
-    } else if (current && !content_import_cancelled(job)) {
-        if (job->font) {
-            player_ui_test_report_pick_taken("fonts");
-            (void)player_app_note_font_import(app, job->ok ? &job->font_result : NULL, job->error);
-        } else if (!app->wizard.is_extracting && !app->psn_conversion_active) {
-            if (job->ok) {
-                app->pending_content_import = job->lease;
-                job->lease = NULL;
-                snprintf(app->pending_content_path, sizeof(app->pending_content_path), "%s", job->path);
-                memset(&app->inspecting_game, 0, sizeof(app->inspecting_game));
-                player_inspect_picked_file(app, job->path);
-                player_app_content_import_inspected(app);
-            } else {
-                content_import_refused(app, false, job->error);
-            }
-        }
+        content_import_release(job);
+        return;
+    }
+    if (!cancelled && !job->font) {
+        s_import_ready = job;
+        return;
+    }
+    if (!cancelled) {
+        player_ui_test_report_pick_taken("fonts");
+        (void)player_app_note_font_import(app, job->ok ? &job->font_result : NULL, job->error);
+    }
+    content_import_release(job);
+}
+
+/* The copied disc's card, or why it can't be used. Not while another disc is being picked: that
+   one may take its place. */
+static void content_import_show_ready(PlayerApp *app, bool picker_open) {
+    PlayerContentImport *job = s_import_ready;
+    if (!job || picker_open) return;
+    const PlayerImportPlace place = player_app_content_import_place(
+        app, job->origin, job->wizard_step, job->flow_serial);
+    if (place == PLAYER_IMPORT_WAITS) return;
+    s_import_ready = NULL;
+    if (place == PLAYER_IMPORT_LEFT) {
+        player_app_content_import_line_end(app, false, true, true);
+    } else if (job->ok) {
+        app->pending_content_import = job->lease;
+        job->lease = NULL;
+        snprintf(app->pending_content_path, sizeof(app->pending_content_path), "%s", job->path);
+        memset(&app->inspecting_game, 0, sizeof(app->inspecting_game));
+        player_inspect_picked_file(app, job->path);
+        player_app_content_import_inspected(app);
+    } else {
+        content_import_refused(app, false, job->error);
     }
     content_import_release(job);
 }
@@ -659,6 +755,8 @@ static void content_import_poll(PlayerApp *app) {
  * path, including encoded URIs longer than any local pathname. */
 static void *s_disc_pick;
 static void *s_font_pick;
+/* The font pick had to wait for another copy; the main thread's own (#5923). */
+static bool s_font_pick_waited;
 static char s_pick_allocation_failed;
 
 /* The disc picker's reply with the number of the request it answers (player_app_pick_begin),
@@ -668,18 +766,25 @@ static char s_pick_allocation_failed;
 typedef struct {
     unsigned serial;
     bool failed;   /* the picker could not open (#5055): path holds SDL's reason */
+    bool cancelled; /* it was closed with nothing chosen */
     char path[1];
 } PlayerPickedDisc;
 static SDL_SpinLock s_disc_pick_lock;
 static unsigned s_disc_pick_latest;
 static unsigned s_disc_pick_failed_serial;
+/* From the request until its reply is taken; the main thread's own (#5923). */
+static bool s_disc_picker_open;
 
+/* path NULL: the picker was closed with nothing chosen. */
 static void player_queue_picked_disc(unsigned serial, const char *path, bool failed) {
+    const bool cancelled = !path;
+    if (cancelled) path = "";
     size_t size = strlen(path) + 1u;
     PlayerPickedDisc *copy = (PlayerPickedDisc *)malloc(offsetof(PlayerPickedDisc, path) + size);
     if (copy) {
         copy->serial = serial;
         copy->failed = failed;
+        copy->cancelled = cancelled;
         memcpy(copy->path, path, size);
     }
     SDL_LockSpinlock(&s_disc_pick_lock);
@@ -705,20 +810,24 @@ static void SDLCALL on_file_dialog_callback(void *userdata, const char * const *
     if (!filelist) {
         const char *reason = SDL_GetError();
         player_queue_picked_disc((unsigned)(uintptr_t)userdata, reason ? reason : "", true);
-    } else if (filelist[0]) {
+    } else {
         player_queue_picked_disc((unsigned)(uintptr_t)userdata, filelist[0], false);
     }
 }
 
 static void player_take_disc_pick(PlayerApp *app, unsigned nav_serial) {
-    if (s_content_import) return;
     SDL_LockSpinlock(&s_disc_pick_lock);
     void *taken = SDL_SetAtomicPointer(&s_disc_pick, NULL);
     const unsigned failed_serial = s_disc_pick_failed_serial;
     SDL_UnlockSpinlock(&s_disc_pick_lock);
     if (!taken) return;
+    s_disc_picker_open = false;
     const bool failed = taken == &s_pick_allocation_failed;
     PlayerPickedDisc *picked = failed ? NULL : (PlayerPickedDisc *)taken;
+    if (picked && picked->cancelled) {
+        free(picked);
+        return;
+    }
     /* Only the answer to the latest request, while the screen that asked is showing. */
     if (!player_app_pick_accept(app, PLAYER_PICK_DISC, failed ? failed_serial : picked->serial,
                                 nav_serial)) {
@@ -736,7 +845,7 @@ static void player_take_disc_pick(PlayerApp *app, unsigned nav_serial) {
     }
     char *path = picked->path;
     if (player_stage_is_content_uri(path) || strlen(path) < NK_MAX_PATH) {
-        player_take_picked_file(app, path);
+        content_import_pick_disc(app, path);
     } else if (!app->wizard.is_extracting && !app->psn_conversion_active) {
         player_show_picked_refusal(
             app, "DISC_PATH_TOO_LONG", "Disc not added",
@@ -781,8 +890,14 @@ static const char *player_picker_start(const PlayerApp *app) {
         ? s_picker_start : NULL;
 }
 
-/* The request's number goes to the dialog as its userdata and comes back with the reply. */
+/* The request's number goes to the dialog as its userdata and comes back with the reply. 0: the
+   picker is still open, or its reply waits, so no other one opens (#5923). */
 static unsigned player_begin_disc_pick(PlayerApp *app, const PlayerUiNk *ui) {
+    if (s_disc_picker_open) {
+        player_app_pick_ask_again(app, PLAYER_PICK_DISC, player_ui_nk_nav_serial(ui));
+        return 0u;
+    }
+    s_disc_picker_open = true;
     unsigned serial = player_app_pick_begin(app, PLAYER_PICK_DISC, player_ui_nk_nav_serial(ui));
     SDL_LockSpinlock(&s_disc_pick_lock);
     s_disc_pick_latest = serial;
@@ -817,9 +932,17 @@ static void on_font_files_dialog_callback(void *userdata, const char *const *fil
 }
 
 static void player_take_font_pick(PlayerApp *app) {
-    if (s_content_import) return;
+    if (s_content_import) {
+        if (SDL_GetAtomicPointer(&s_font_pick)) {
+            s_font_pick_waited = true;
+            if (!s_content_import->font) player_app_note_fonts_wait(app);
+        }
+        return;
+    }
     void *taken = SDL_SetAtomicPointer(&s_font_pick, NULL);
     if (!taken) return;
+    const bool waited = s_font_pick_waited;
+    s_font_pick_waited = false;
     if (taken == &s_pick_allocation_failed) {
         content_import_refused(app, true, "Out of memory retaining the picked fonts.");
         return;
@@ -828,6 +951,7 @@ static void player_take_font_pick(PlayerApp *app) {
     char folder[NK_MAX_PATH];
     if (player_stage_is_content_uri(pick->paths[0])) {
         content_import_start(app, NULL, pick);
+        if (s_content_import) s_content_import->waited = waited;
         return;
     } else if (player_path_parent_folder(pick->paths[0], folder, sizeof(folder))) {
         player_ui_test_report_pick_taken("fonts");
@@ -1027,7 +1151,15 @@ static void SDLCALL on_android_file_dialog_callback(void *userdata, const char *
     }
 }
 
+/* 0: the picker is still open, or its reply waits, so no other one opens (#5923). */
 static unsigned player_begin_android_file_pick(PlayerApp *app, const PlayerUiNk *ui) {
+    SDL_LockSpinlock(&s_android_file_reply_lock);
+    const bool open = s_android_file_reply.open;
+    SDL_UnlockSpinlock(&s_android_file_reply_lock);
+    if (open) {
+        player_app_pick_ask_again(app, PLAYER_PICK_ANDROID_FILE, player_ui_nk_nav_serial(ui));
+        return 0u;
+    }
     unsigned serial = player_app_pick_begin(app, PLAYER_PICK_ANDROID_FILE,
                                             player_ui_nk_nav_serial(ui));
     SDL_LockSpinlock(&s_android_file_reply_lock);
@@ -1110,8 +1242,6 @@ typedef struct {
     SDL_AtomicInt cancelled;
     SDL_AtomicInt percent;
     bool ok;
-    unsigned nav_serial;      /* the page the file was picked on */
-    PlayerView origin;
     char uri[NK_MAX_PATH];
     char disc_id[NK_MAX_DISC_ID_LEN];
     char inbox[NK_MAX_PATH];
@@ -1121,6 +1251,8 @@ typedef struct {
 
 /* Only the main thread owns the pointer; the worker owns the rest until it publishes DONE. */
 static PlayerAndroidFileWork *s_android_file;
+/* Why the last exported file was not added, until its card can open. */
+static char s_android_file_failure[256];
 
 static bool android_file_work_cancelled(void *ctx) {
     return SDL_GetAtomicInt(&((PlayerAndroidFileWork *)ctx)->cancelled) != 0;
@@ -1173,10 +1305,11 @@ static void android_file_refused(PlayerApp *app, const char *sentence) {
 }
 
 /* The picked document, for the game the page asked for (app->android_file.disc_id). */
-static void android_file_start(PlayerApp *app, const char *uri, unsigned nav_serial) {
+static void android_file_start(PlayerApp *app, const char *uri) {
     char root[NK_MAX_PATH];
     const char sep = nk_platform_path_separator();
     const char *inbox = nk_platform_android_package_inbox();
+    if (!inbox) inbox = player_ui_test_package_inbox();
     if (s_android_file || app->android_file.busy) return;
     if (!inbox || !inbox[0]) {
         android_file_refused(app, NK_UI_STR(ANDROID_FILE_NO_INBOX));
@@ -1198,8 +1331,6 @@ static void android_file_start(PlayerApp *app, const char *uri, unsigned nav_ser
     memcpy(work->uri, uri, strlen(uri) + 1u);
     memcpy(work->inbox, inbox, strlen(inbox) + 1u);
     (void)snprintf(work->disc_id, sizeof(work->disc_id), "%s", app->android_file.disc_id);
-    work->nav_serial = nav_serial;
-    work->origin = app->active_view;
     SDL_SetAtomicInt(&work->percent, -1);
     work->thread = SDL_CreateThread(android_file_worker, "android-file", work);
     if (!work->thread) {
@@ -1211,7 +1342,30 @@ static void android_file_start(PlayerApp *app, const char *uri, unsigned nav_ser
     player_app_android_file_begin(app);
 }
 
-static void android_file_poll(PlayerApp *app, unsigned nav_serial) {
+/* Leaving the page now would lose a pick (#5923): a copy ends with it, or the disc picker's answer
+   counts for it only. */
+static bool content_import_needs_page(const PlayerApp *app) {
+    const PlayerContentImport *job = s_content_import ? s_content_import : s_import_ready;
+    if (s_disc_picker_open) return true;
+    if (job && !job->waited && (job->font || job->origin == VIEW_SETUP_WIZARD) &&
+        player_app_content_flow_current(app, job->origin, job->wizard_step, job->flow_serial)) {
+        return true;
+    }
+    return s_next_disc.path && s_next_disc.view == VIEW_SETUP_WIZARD &&
+           player_app_content_flow_current(app, s_next_disc.view, s_next_disc.step,
+                                           s_next_disc.flow_serial);
+}
+
+/* Its card opens on whatever page the player is by then (#5923), once it hides no other card or
+   question and ends no other import. */
+static void android_file_show_failure(PlayerApp *app) {
+    if (!s_android_file_failure[0] || content_import_needs_page(app) ||
+        !player_app_failure_may_open(app)) return;
+    android_file_refused(app, s_android_file_failure);
+    s_android_file_failure[0] = '\0';
+}
+
+static void android_file_poll(PlayerApp *app) {
     PlayerAndroidFileWork *work = s_android_file;
     if (!work) return;
     if (SDL_GetAtomicInt(&work->state) != CONTENT_IMPORT_DONE) {
@@ -1224,8 +1378,9 @@ static void android_file_poll(PlayerApp *app, unsigned nav_serial) {
     player_app_android_file_end(app, work->ok && !cancelled);
     if (work->ok) {
         printf("[PLAYER] Exported file unpacked into the package inbox.\n");
-    } else if (!cancelled && work->nav_serial == nav_serial && work->origin == app->active_view) {
-        android_file_refused(app, work->error[0] ? work->error : NK_UI_STR(ANDROID_FILE_UNREADABLE));
+    } else if (!cancelled) {
+        (void)snprintf(s_android_file_failure, sizeof(s_android_file_failure), "%s",
+                       work->error[0] ? work->error : NK_UI_STR(ANDROID_FILE_UNREADABLE));
     } else {
         fprintf(stderr, "[PLAYER] ANDROID_FILE_FAILED: %s\n", work->error);
     }
@@ -1257,7 +1412,7 @@ static void player_take_android_file_pick(PlayerApp *app, unsigned nav_serial) {
     if (state == PLAYER_PICK_REPLY_NONE) return;
     if (!player_app_pick_accept(app, PLAYER_PICK_ANDROID_FILE, serial, nav_serial)) return;
     if (state == PLAYER_PICK_REPLY_PICKED) {
-        android_file_start(app, text, nav_serial);
+        android_file_start(app, text);
     } else if (state == PLAYER_PICK_REPLY_FAILED) {
         fprintf(stderr, "[PLAYER] The file picker could not open: %s\n", text);
         player_app_set_error_with_details(
@@ -10141,28 +10296,29 @@ static void player_frame_requests(PlayerRun *run) {
        no window handle and must stay free of platform dialog calls, so the
        request is serviced here. */
     if (app->request_file_picker) {
-        if (!player_ui_test_active(&run->ui_test)) {
-            app->request_file_picker = false;
-            trigger_file_picker(run->window, app, player_begin_disc_pick(app, run->next_ui));
+        const unsigned serial = player_begin_disc_pick(app, run->next_ui);
+        app->request_file_picker = false;
+        if (!serial) {
+            /* The one on screen answers. */
+        } else if (player_ui_test_active(&run->ui_test)) {
+            /* The UI test's picker stays open until its script answers it, as a dialog does. */
+            player_ui_test_open_picker(on_file_dialog_callback, (void *)(uintptr_t)serial, true);
         } else {
-            /* The UI test's picker stays open until its script answers it, as a dialog does:
-               the request is numbered when first seen and the answer carries the number. */
-            static unsigned s_test_disc_serial;
-            if (!s_test_disc_serial) s_test_disc_serial = player_begin_disc_pick(app, run->next_ui);
-            if (player_ui_test_answer_picker(on_file_dialog_callback,
-                                             (void *)(uintptr_t)s_test_disc_serial)) {
-                app->request_file_picker = false;
-                s_test_disc_serial = 0u;
-            }
+            trigger_file_picker(run->window, app, serial);
         }
     }
+    player_ui_test_answer_open_picker();
     if (!app->wizard.is_extracting && !app->psn_conversion_active &&
         (player_view_is_library(app->active_view) ||
          (app->active_view == VIEW_SETUP_WIZARD && app->wizard.step == WIZARD_STEP_SELECT_GAME))) {
         player_app_finish_content_import(app, false);
     }
-    content_import_poll(app);
+    /* The answer first: a copy that ended while Android showed the picker must not open its card
+       before the disc picked there takes its place (#5923). */
     player_take_disc_pick(app, player_ui_nk_nav_serial(run->next_ui));
+    content_import_poll(app);
+    content_import_start_next(app);
+    content_import_show_ready(app, s_disc_picker_open);
     /* A held drop, or the rest of a batch, when the library is showing again. */
     if (player_view_is_library(app->active_view) && !app->drop_active &&
         (app->drop_long_pending || app->drop_next < app->drop_count)) {
@@ -10222,21 +10378,15 @@ static void player_frame_requests(PlayerRun *run) {
     }
     player_take_apk_pick(app, player_ui_nk_nav_serial(run->next_ui));
     if (app->android_file.request_picker) {
-        if (!player_ui_test_active(&run->ui_test)) {
-            app->android_file.request_picker = false;
-            trigger_android_file_picker(run->window, app,
-                                        player_begin_android_file_pick(app, run->next_ui));
+        const unsigned serial = player_begin_android_file_pick(app, run->next_ui);
+        app->android_file.request_picker = false;
+        if (!serial) {
+            /* The one on screen answers. */
+        } else if (player_ui_test_active(&run->ui_test)) {
+            player_ui_test_open_picker(on_android_file_dialog_callback,
+                                       (void *)(uintptr_t)serial, false);
         } else {
-            /* The UI test's PICK_FILE answers it, through the same hand-off. */
-            static unsigned s_test_android_file_serial;
-            if (!s_test_android_file_serial) {
-                s_test_android_file_serial = player_begin_android_file_pick(app, run->next_ui);
-            }
-            if (player_ui_test_answer_picker(on_android_file_dialog_callback,
-                                             (void *)(uintptr_t)s_test_android_file_serial)) {
-                app->android_file.request_picker = false;
-                s_test_android_file_serial = 0u;
-            }
+            trigger_android_file_picker(run->window, app, serial);
         }
     }
     player_take_android_file_pick(app, player_ui_nk_nav_serial(run->next_ui));
@@ -10261,7 +10411,8 @@ static void player_frame_requests(PlayerRun *run) {
         }
     }
     player_take_input_files_pick(app, player_ui_nk_nav_serial(run->next_ui));
-    android_file_poll(app, player_ui_nk_nav_serial(run->next_ui));
+    android_file_poll(app);
+    android_file_show_failure(app);
     if (app->request_texpack_folder_picker) {
         if (!player_ui_test_active(&run->ui_test)) {
             app->request_texpack_folder_picker = false;
@@ -10629,6 +10780,7 @@ static void player_frame_render(PlayerRun *run) {
             if (!local || strftime(stamp, sizeof(stamp), "%Y%m%d-%H%M%S", local) == 0) {
                 snprintf(stamp, sizeof(stamp), "%lld", (long long)now);
             }
+            content_import_forget_waiting();
             if (player_app_factory_reset(app, stamp) &&
                 nk_platform_credential_store_available() && !player_ach_credential_delete()) {
                 const char *message = "Your RetroAchievements sign-in token could not be removed.";

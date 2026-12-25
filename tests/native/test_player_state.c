@@ -9246,6 +9246,8 @@ static void test_android_build_is_added_only_after_a_yes(void) {
            and a file that has just replaced the build the question was about. */
         for (int end = 0; end < 4; ++end) {
             app->active_view = end == 1 || end == 2 ? PLAYER_VIEW_READY_LIBRARY : VIEW_LIBRARY;
+            snprintf(app->android_file.disc_id, sizeof(app->android_file.disc_id), "%s",
+                     app->games[0].disc_id);
             player_app_request_launch(app, 0);
             assert(player_app_add_build_asked(app));
             if (end < 2) player_app_set_error(app, "SYNTHETIC", "Synthetic", "Synthetic", "Back", VIEW_LIBRARY);
@@ -30481,6 +30483,116 @@ static void test_android_file_job(void) {
     player_app_android_file_end(app, true);
     assert(!app->android_file.busy && app->android_file.finished_serial == 1u);
     assert(player_app_android_file_ask(app, 0));
+
+    /* #5923: "Add this game build?" about one game stays when another game's file was copied, and
+       closes when its own was.
+       Failing before: any file that was copied closed it. */
+    for (int own = 0; own < 2; ++own) {
+        player_app_ask_add_build(app, own, false);
+        assert(strcmp(app->android_file.disc_id, "AAAA00001") == 0);
+        player_app_android_file_end(app, false);
+        assert(app->add_build_ask.visible);
+        player_app_android_file_end(app, true);
+        assert(app->add_build_ask.visible == (own == 1));
+    }
+    free(app);
+}
+
+/* #5923: a picked disc's copy ends in many ways and in many places.
+ *
+ * Failing before: these functions did not exist. The copy's line stayed on the setup's disc step
+ * and on the fonts page after a cancel, a copy ended with the page, and a second request took the
+ * number of a picker that was still open. */
+static void test_disc_copy_line_and_place(void) {
+    printf("[PLAYER_STATE_TEST] Subtest: a picked disc's copy, its line and its card\n");
+    fflush(stdout);
+    PlayerApp *app = (PlayerApp *)calloc(1, sizeof(PlayerApp));
+    assert(app != NULL);
+    /* Cancelled at 42 %, replaced or done: no line stays. A page that was left says why. */
+    for (int left = 0; left < 2; ++left) {
+        const char *said = left ? "Import canceled." : "";
+        app->active_view = VIEW_LIBRARY;
+        player_app_content_import_progress(app, false, 42);
+        assert(strstr(app->content_import_notice, "42%"));
+        player_app_content_import_line_end(app, false, false, left != 0);
+        assert(app->content_import_notice[0] == '\0');
+        app->active_view = VIEW_SETUP_WIZARD;
+        player_app_content_import_progress(app, false, 42);
+        player_app_content_import_line_end(app, false, true, left != 0);
+        assert(app->content_import_notice[0] == '\0');
+        assert(strcmp(app->wizard.status_message, said) == 0);
+        app->active_view = VIEW_PSP_FONTS;
+        player_app_content_import_progress(app, true, 42);
+        assert(strstr(app->wizard.font_message, "42%"));
+        player_app_content_import_line_end(app, true, false, left != 0);
+        assert(strcmp(app->wizard.font_message, said) == 0);
+    }
+
+    /* Fonts picked meanwhile come next, and the page says so. */
+    player_app_note_fonts_wait(app);
+    assert(strstr(app->wizard.font_message, "when the disc you picked has been copied"));
+
+    /* The card opens in the library, or where the disc was picked; it waits under Settings, a card,
+       a question or a running setup. */
+    app->active_view = VIEW_LIBRARY;
+    const unsigned flow = app->content_flow_serial;
+#define PLACE() player_app_content_import_place(app, VIEW_LIBRARY, WIZARD_STEP_WELCOME, flow)
+    assert(PLACE() == PLAYER_IMPORT_OPENS);
+    player_app_set_view(app, VIEW_SETTINGS);
+    assert(PLACE() == PLAYER_IMPORT_WAITS && player_app_card_may_open(app));
+    player_app_set_error(app, "SYNTHETIC", "Synthetic", "Synthetic", "Back", VIEW_LIBRARY);
+    assert(PLACE() == PLAYER_IMPORT_WAITS && !player_app_card_may_open(app));
+    player_app_set_view(app, VIEW_ACHIEVEMENTS_SIGN_IN);
+    assert(!player_app_card_may_open(app));
+    player_app_set_view(app, VIEW_LIBRARY);
+    assert(PLACE() == PLAYER_IMPORT_OPENS);
+    app->add_build_ask.visible = true;
+    assert(PLACE() == PLAYER_IMPORT_WAITS);
+    app->add_build_ask.visible = false;
+    app->wizard.is_extracting = true;
+    assert(PLACE() == PLAYER_IMPORT_WAITS);
+    app->wizard.is_extracting = false;
+#undef PLACE
+    /* A disc's card gives way to a disc chosen from it, but not to the card about an exported file,
+       which also waits while a copied disc is not added yet, on whatever page of the setup. */
+    const PlayerView cards[] = {VIEW_SUPPORTED_TITLE, VIEW_EXPERIMENTAL_TITLE, VIEW_UNSUPPORTED_TITLE};
+    assert(player_app_failure_may_open(app));
+    for (size_t i = 0; i < sizeof(cards) / sizeof(cards[0]); ++i) {
+        player_app_set_view(app, cards[i]);
+        assert(player_app_content_import_place(app, cards[i], WIZARD_STEP_WELCOME,
+                                               app->content_flow_serial) == PLAYER_IMPORT_OPENS);
+        assert(!player_app_failure_may_open(app));
+    }
+    player_app_set_view(app, VIEW_SETTINGS);
+    assert(player_app_failure_may_open(app));
+    app->active_view = VIEW_SETUP_WIZARD;
+    app->pending_content_import = (PlayerStageImportLease *)app; /* only asked whether there is one */
+    assert(!player_app_failure_may_open(app));
+    app->pending_content_import = NULL;
+    assert(player_app_failure_may_open(app));
+    /* One the setup asked for ends with that step. */
+    app->active_view = VIEW_SETUP_WIZARD;
+    app->wizard.step = WIZARD_STEP_SELECT_GAME;
+    const unsigned setup = app->content_flow_serial;
+    assert(player_app_content_import_place(app, VIEW_SETUP_WIZARD, WIZARD_STEP_SELECT_GAME, setup) ==
+           PLAYER_IMPORT_OPENS);
+    player_app_wizard_cancel(app);
+    assert(player_app_content_import_place(app, VIEW_SETUP_WIZARD, WIZARD_STEP_SELECT_GAME, setup) ==
+           PLAYER_IMPORT_LEFT);
+
+    /* A second tap while the picker is open: the same number, for the page that asked last. */
+    const unsigned asked = player_app_pick_begin(app, PLAYER_PICK_DISC, 3u);
+    player_app_pick_ask_again(app, PLAYER_PICK_DISC, 5u);
+    assert(app->pick_serial == asked);
+    assert(player_app_pick_accept(app, PLAYER_PICK_DISC, asked, 5u));
+    /* The exported file's picker is open until its reply is taken, whatever that is. */
+    PlayerPickReply reply = {0};
+    assert(!reply.open);
+    (void)player_pick_reply_begin(&reply, 7u);
+    assert(reply.open && player_pick_reply_put(&reply, 7u, PLAYER_PICK_REPLY_CANCELLED, NULL));
+    assert(reply.open);
+    assert(player_pick_reply_take(&reply, NULL, NULL, 0u) == PLAYER_PICK_REPLY_CANCELLED);
+    assert(!reply.open);
     free(app);
 }
 
@@ -44072,6 +44184,7 @@ int main(int argc, char **argv) {
     test_replaced_pick_again_card_opens_no_picker();
     test_missing_file_to_add_says_so();
     test_android_file_job();
+    test_disc_copy_line_and_place();
     test_android_file_job_refuses_a_disc();
     assert(test_content_uri_import_verified(NULL));
 
