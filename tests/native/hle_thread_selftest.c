@@ -15661,7 +15661,7 @@ static void lp_twin_main_fn(CpuState *cpu) {
         (void)adh(0xc7c1fc57u /* GetPdpStat */, ADH_P2_LEN, 0u, 0u);
         nk_lan_host_stats(s_lp_twin_host, &st);
         if (st.closed_bad_login > refused) after++;
-        adh_p2_usleep(1000ul);
+        net_test_sleep_ms(1u);
     }
     expect(s_test_toasts == 0u, "same address: nothing is said before the game asks");
     expect(adh(ADH_NID_CREATE, adh_name(0, "LOCALGRP"), 0u, 0u) == 0u && s_test_toasts == 1u &&
