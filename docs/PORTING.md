@@ -277,7 +277,8 @@ make GAME_NAME=mygame GAME_ELF=... GAME_BASE=... GAME_ENTRY=... \
 ```
 
 - `NK_PORT_SOURCES` lists the C files, from anywhere. They are compiled with the runtime's flags and linked into the
-  game's executable. Each needs a file name of its own, and a path can't hold a space.
+  game's executable. A pattern such as `../my-port/*.c` stands for the files it finds. Each file needs a name of its
+  own (capital letters don't count as a difference), and a path can't hold a space.
 - `NK_PORT_API` is the version of [`src/rt/nk_port.h`](../src/rt/nk_port.h) the files were written for. The build stops
   before it compiles anything when this Nakagawa offers another one, or when a file is missing.
 
@@ -298,16 +299,18 @@ int nk_port_start(const NkPort *port) {
 }
 ```
 
-A listener hears when a module or a code overlay of the game comes and goes, when a movie is made or deleted, and when
-the game starts another program in its place. It is told afterwards, on the thread that runs the game, so it has to be
-quick. **The events are read-only:** a listener gets a copy of plain values, with no pointer into the game's memory
-and no way to answer. C code can still reach any memory of its own program, so build with `NK_PORT_CHECK=1` while you
-write a port: that build compares the game's memory around each call and ends the run with `PORT_WROTE_GUEST_MEMORY`
-when the port changed it.
+A listener hears when a module or a code overlay of the game comes and goes, and when a movie is made or deleted. It
+is told afterwards, on the thread that runs the game, so it has to be quick. **The events are read-only:** a listener
+gets a copy of plain values, with no pointer into the game's memory and no way to answer. C code can still reach any
+memory of its own program, so build with `NK_PORT_CHECK=1` while you write a port: that build compares the game's
+memory, video memory included, around each call and ends the run with `PORT_WROTE_GUEST_MEMORY` when the port changed
+it.
 
 What a port should know:
 
 - `nk_port.h` is the only header offered. The runtime's other headers and functions change without notice.
+- Only a run with `--sched` or `--gui` starts a port. A direct run of the program ends with `PORT_NEEDS_SCHEDULER`.
+- Leave the two variables out when you run a self-test target: those programs don't link with them set.
 - A build with a port's own code doesn't go online or into Local play
   ([Only the original game goes online](ONLINE_FEATURES.md)). Its log says `PORT_CODE` at the start.
 - `nk_cli.py build-package`, `title_codegen_plan.py --package` and with them the player refuse the two variables for now

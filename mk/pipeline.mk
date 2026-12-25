@@ -121,9 +121,22 @@ $(BUILD_DIR)/%.o: src/rt/gpu_sdl3vk/%.c src/rt/recomp.h $(RUNTIME_PROFILE_STAMP)
 $(BUILD_DIR)/%.o: src/core/%.c $(RUNTIME_PROFILE_STAMP)
 	$(CC) $(CFLAGS) $(DEPFLAGS) -c $< -o $@
 
-# A port's own C files (NK_PORT_SOURCES, mk/runtime_sources.mk), one object each.
+# A port's own C files (NK_PORT_SOURCES, mk/runtime_sources.mk), one object each. The object has the
+# file's name without its folder, so the files of the last build are recorded and every object depends
+# on a stamp that is written again when they change: another port's start.c, however old, never passes
+# for the one compiled before. The record itself has no rule, or make would rebuild it as a makefile.
+ifneq ($(NK_PORT_FILES),)
+NK_PORT_RECORD := $(BUILD_DIR)/port-sources.record
+NK_PORT_STAMP := $(BUILD_DIR)/port-sources.stamp
+NK_PORT_RECORDED :=
+-include $(NK_PORT_RECORD)
+.PHONY: NK_PORT_FILES_CHANGED
+$(NK_PORT_STAMP): $(if $(call nk_command_stale,$(NK_PORT_RECORDED),$(abspath $(NK_PORT_FILES)),$(NK_PORT_RECORD)),NK_PORT_FILES_CHANGED)
+	$(call nk_record_command,$(NK_PORT_RECORD),NK_PORT_RECORDED,$(abspath $(NK_PORT_FILES)))
+	$(call nk_record_command,$(NK_PORT_STAMP),NK_PORT_STAMPED,$(abspath $(NK_PORT_FILES)))
+endif
 define NK_PORT_RULE
-$(BUILD_DIR)/port_$(basename $(notdir $(1))).o: $(1) src/rt/nk_port.h $(RUNTIME_PROFILE_STAMP)
+$(BUILD_DIR)/port_$(basename $(notdir $(1))).o: $(1) $(NK_PORT_STAMP) src/rt/nk_port.h $(RUNTIME_PROFILE_STAMP)
 	$$(CC) $$(CFLAGS) $$(DEPFLAGS) -c $$< -o $$@
 endef
 $(foreach file,$(NK_PORT_FILES),$(eval $(call NK_PORT_RULE,$(file))))

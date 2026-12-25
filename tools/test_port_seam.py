@@ -44,14 +44,20 @@ static unsigned s_moved;
 void sr_coro_call_on_thread_stack(void (*fn)(void *arg), void *arg) { s_moved++; fn(arg); }
 int main(int argc, char **argv) {
     if (argc > 1 && strcmp(argv[1], "tool") == 0) return 0;   /* a run that starts no game */
-    g_mem = (uint8_t *)calloc(1u, SR_GUEST_RAM_SIZE);
-    if (!g_mem) return 77;
+    uint8_t *arena = (uint8_t *)calloc(1u, SR_GUEST_ARENA_SIZE);   /* laid out as sr_mem_init does */
+    if (!arena) return 77;
+    g_mem = arena + SR_RAM_BASE;
+    if (argc > 1 && strcmp(argv[1], "direct") == 0) { nk_port_refuse_direct_run(); return 2; }
     const int started = nk_port_run_start();
     if (started != 0) return 40 + started;
     nk_port_event(NK_PORT_MODULE_LOADED, 0x08900000u, 0x4000u, "libexample.prx");
     nk_port_event(NK_PORT_MOVIE_CREATED, 0x08a00000u, 0u, NULL);
-    nk_port_event(NK_PORT_PROGRAM_REPLACED, 0x08804000u, 0u,
-                  "disc0:/PSP_GAME/USRDIR/A_LONG_FOLDER_NAME/ANOTHER_LONG_FOLDER/SECOND.PRX");
+    for (int i = 2; i < argc; i++) nk_port_event(NK_PORT_CODE_BOUND, 0x08804000u, 0u, argv[i]);
+    if (argc > 1) {
+        char accents[80] = "xxxxx";   /* 30 characters of two bytes, so a cut at 63 bytes halves one */
+        for (int i = 0; i < 30; i++) strcat(accents, "\xc3\xa9");
+        nk_port_event(NK_PORT_CODE_BOUND, 0x08804000u, 0u, strcat(accents, ".prx"));
+    }
     printf("moved %u, memory %u\n", s_moved, (unsigned)g_mem[16]);
     return 0;
 }
@@ -71,7 +77,7 @@ static void first(const NkPortEvent *event, void *user) {
     printf("late listen %d\n", s_kept->listen(first, 0));
     memset(mine, 0xff, sizeof *mine);
 #ifdef WRITES
-    g_mem[16] = 7;
+    g_mem[(long)(WRITES) - 0x08000000l] = 7;   /* a guest address */
 #endif
 }
 static void second(const NkPortEvent *event, void *user) {
@@ -85,6 +91,15 @@ int nk_port_start(const NkPort *port) {
     printf("start api %u\n", (unsigned)port->api);
 #ifdef REFUSES
     return 3;
+#endif
+#ifdef WRITES_AT_START
+    g_mem[4] = 7;
+#endif
+#ifdef MANY
+    int joined = 0;
+    for (int i = 0; i < NK_PORT_LISTENERS_MAX + 1; i++) joined += port->listen(second, 0);
+    printf("joined %d\n", joined);
+    return 0;
 #endif
     if (!port->listen(first, (void *)"a") || !port->listen(second, 0) || port->listen(0, 0)) return 1;
     return 0;
@@ -107,11 +122,11 @@ class PortFiles(unittest.TestCase):
 
 @unittest.skipUnless(MAKE, "TOOLCHAIN_MISSING: no make on PATH")
 class PortMakeTests(PortFiles):
-    def make(self, *assignments: str) -> tuple[int, str]:
-        """What `make compile` would run for a title, without running it."""
+    def make(self, *assignments: str, goal: str = "compile", only_say: bool = True) -> tuple[int, str]:
+        """`make compile` for a title, by default only what it would run."""
         environment = {key: value for key, value in os.environ.items() if not key.startswith("NK_PORT_")}
         done = subprocess.run(
-            [str(MAKE), "-n", "compile", "GAME_NAME=synthetic", "GAME_ELF=synthetic.elf",
+            [str(MAKE), *(["-n"] if only_say else []), goal, "GAME_NAME=synthetic", "GAME_ELF=synthetic.elf",
              f"BUILD_ROOT={(self.root / 'build').as_posix()}", *assignments],
             cwd=ROOT, capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=300,
             env=environment)
@@ -121,6 +136,7 @@ class PortMakeTests(PortFiles):
         """Before anything is compiled, so nobody waits for a game's build to hear it."""
         port = self.write("my_port.c", PORT).as_posix()
         twin = self.write("other/my_port.c", PORT).as_posix()
+        capital = self.write("third/My_Port.c", PORT).as_posix()
         header = self.write("my_port.h", "").as_posix()
         version = package_version()
         for assignments, named in (
@@ -129,7 +145,10 @@ class PortMakeTests(PortFiles):
             ((f"NK_PORT_API={version}",), "NK_PORT_SOURCES_MISSING"),
             ((f"NK_PORT_SOURCES={port}x.c", f"NK_PORT_API={version}"), "NK_PORT_SOURCE_NOT_FOUND"),
             ((f"NK_PORT_SOURCES={header}", f"NK_PORT_API={version}"), "NK_PORT_SOURCE_NOT_C"),
+            ((f"NK_PORT_SOURCES={self.root.as_posix()}/none/*.c", f"NK_PORT_API={version}"), "NK_PORT_SOURCE_NOT_FOUND"),
+            ((f"NK_PORT_SOURCES={self.root.as_posix()}/my_port*", f"NK_PORT_API={version}"), "NK_PORT_SOURCE_NOT_C"),
             ((f"NK_PORT_SOURCES={port} {twin}", f"NK_PORT_API={version}"), "NK_PORT_SOURCES_SAME_NAME"),
+            ((f"NK_PORT_SOURCES={port} {capital}", f"NK_PORT_API={version}"), "NK_PORT_SOURCES_SAME_NAME"),
         ):
             with self.subTest(assignments=[item.split("=")[0] for item in assignments], named=named):
                 status, said = self.make(*assignments)
@@ -162,6 +181,52 @@ class PortMakeTests(PortFiles):
         network = next(line for line in compiled if line.endswith("/hle_network.o"))
         self.assertIn(f"-DNK_PORT_API={package_version()}", network)
         self.assertNotIn("NK_PORT_CHECK", ported)
+        status, checked = self.make(f"NK_PORT_SOURCES={port}", f"NK_PORT_API={package_version()}", "NK_PORT_CHECK=1")
+        self.assertEqual(status, 0, checked[-2000:])
+        for name in ("nk_port.o", "port_my_port.o"):
+            line = next(line for line in checked.splitlines() if line.endswith(f"/{name}"))
+            self.assertIn("-DNK_PORT_CHECK", line)
+
+    def test_a_pattern_stands_for_every_file_it_finds(self) -> None:
+        """Failing before: only the first file was compiled, into an object named port_*.o."""
+        self.write("port/start.c", PORT)
+        self.write("port/zz_more.c", "int more;\n")
+        status, said = self.make(f"NK_PORT_SOURCES={self.root.as_posix()}/port/*.c", f"NK_PORT_API={package_version()}")
+        self.assertEqual(status, 0, said[-2000:])
+        self.assertEqual(re.findall(r" -c \S+/port/(\w+)\.c -o \S+/port_(\w+)\.o", said),
+                         [("start", "start"), ("zz_more", "zz_more")])
+        names = linked(self.root / "build" / "synthetic").split()
+        self.assertEqual([name for name in names if name.startswith("port_")], ["port_start.o", "port_zz_more.o"])
+
+    @unittest.skipUnless(CC, "TOOLCHAIN_MISSING: no C compiler on PATH")
+    def test_the_object_is_always_the_code_that_was_asked_for(self) -> None:
+        """Really compiled. A changed file is compiled again, and so is a file of the same name in
+        another folder, although it is older than the object there. Unchanged files are not.
+
+        Failing before: the other folder's file was "up to date" and the old port stayed."""
+        first = self.write("a/start.c", 'const char *const port_text = "the first port";\n')
+        other = self.write("b/start.c", 'const char *const port_text = "the other port";\n')
+        os.utime(other, (1_700_000_000, 1_700_000_000))
+        built = self.root / "build" / "synthetic" / "port_start.o"
+
+        def compile_port(source: Path) -> int:
+            status, said = self.make(f"NK_PORT_SOURCES={source.as_posix()}", f"NK_PORT_API={package_version()}",
+                                     f"CC={Path(str(CC)).stem}", goal=built.as_posix(), only_say=False)
+            self.assertEqual(status, 0, said[-2000:])
+            return sum(line.endswith("/port_start.o") and " -c " in line for line in said.splitlines())
+
+        self.assertEqual(compile_port(first), 1)
+        self.assertIn(b"the first port", built.read_bytes())
+        self.assertEqual(compile_port(first), 0, "nothing changed")
+        self.assertEqual(compile_port(other), 1)
+        self.assertIn(b"the other port", built.read_bytes())
+        self.assertEqual(compile_port(first), 1)
+        self.assertIn(b"the first port", built.read_bytes())
+        first.write_text('const char *const port_text = "a changed port";\n', encoding="utf-8")
+        later = built.stat().st_mtime + 5
+        os.utime(first, (later, later))
+        self.assertEqual(compile_port(first), 1)
+        self.assertIn(b"a changed port", built.read_bytes())
 
 
 def linked(folder: Path) -> str:
@@ -175,10 +240,10 @@ class PortEventTests(unittest.TestCase):
         header = (ROOT / "src" / "rt" / "nk_port.h").read_text(encoding="utf-8")
         listed = header[header.index("typedef enum {"):header.index("} NkPortEventKind;")]
         kinds = re.findall(r"^    (NK_PORT_\w+)", listed, re.MULTILINE)
-        self.assertEqual(len(kinds), 9)
+        self.assertEqual(len(kinds), 8)
         source = [text for _, text in hle_sources.sources()]
         source += [(ROOT / "src" / "rt" / f"{name}.c").read_text(encoding="utf-8")
-                   for name in ("driver", "guest_interp", "mpeg")]
+                   for name in ("guest_interp", "mpeg")]
         places = {
             "NK_PORT_MODULE_LOADED": "sr_flight_prx_load(image, 0u",
             "NK_PORT_MODULE_UNLOADED": "unload_prx_image(mod->image_base);",
@@ -188,7 +253,6 @@ class PortEventTests(unittest.TestCase):
             "NK_PORT_MOVIE_DELETED": "mpeg_audio_close(",
             "NK_PORT_PLAYER_CREATED": "MEM_W32(A0, A0);",
             "NK_PORT_PLAYER_DELETED": "psmf_media_reset(p);",
-            "NK_PORT_PROGRAM_REPLACED": "sr_hle_loadexec_boot_module(request.guest_path",
         }
         self.assertEqual(sorted(places), sorted(kinds))
         for kind, work in places.items():
@@ -229,18 +293,21 @@ class PortRuntimeTests(PortFiles):
         reads what the runtime said. The start function runs once, and listeners join only there."""
         built = self.build()
         self.assertEqual(built.returncode, 0, built.stderr)
-        run = self.run_port()
+        exact, longer = "a" * 59 + ".prx", "disc0:/PSP_GAME/USRDIR/A_LONG_FOLDER_NAME/ANOTHER_LONG_FOLDER/SECOND.PRX"
+        run = self.run_port("game", exact, "b" + exact, longer)
         self.assertEqual(run.returncode, 0, run.stderr)
         size = re.findall(r"^second \d+ (\d+) ", run.stdout, re.MULTILINE)
         self.assertEqual(len(set(size)), 1)
-        # A name that is too long keeps its end, where the file is.
-        replaced = "disc0:/PSP_GAME/USRDIR/A_LONG_FOLDER_NAME/ANOTHER_LONG_FOLDER/SECOND.PRX"[-63:]
+        # A name that is too long keeps its end, where the file is, from a whole character on.
+        self.assertEqual((len(exact), len(longer) > 63), (63, True))
+        told = [exact, exact, longer[-63:], "\u00e9" * 29 + ".prx"]
         self.assertEqual(run.stdout.splitlines(), [
             f"start api {package_version()}",
             "first a 1 08900000 4000 libexample.prx", "late listen 0", f"second 1 {size[0]} libexample.prx",
             "first a 5 08a00000 0 ", "late listen 0", f"second 5 {size[0]} ",
-            f"first a 9 08804000 0 {replaced}", "late listen 0", f"second 9 {size[0]} {replaced}",
-            "moved 7, memory 0"])
+            *(line for name in told for line in (
+                f"first a 3 08804000 0 {name}", "late listen 0", f"second 3 {size[0]} {name}")),
+            "moved 13, memory 0"])
         self.assertIn("PORT_CODE: this build has a port's own code", run.stderr)
 
     def test_a_run_that_starts_no_game_runs_no_port(self) -> None:
@@ -252,8 +319,19 @@ class PortRuntimeTests(PortFiles):
         self.assertEqual(driver.count("nk_port_run_start("), 1)
         call = driver.index("nk_port_run_start(")
         self.assertLess(driver.index("(void)sr_audio_init();"), call)
-        self.assertRegex(driver[call:], r"\A[^;]*;\n#endif\n        for \(;;\) \{\n"
+        self.assertRegex(driver[call:], r"\A[^{]*\{\n            driver_run_teardown\(\);\n            return driver_run_end"
+                                        r"\(2, [^;]*;\n        \}\n#endif\n        for \(;;\) \{\n"
                                         r"            sr_driver_boot_event\(\"BOOT_EVENT phase=guest_start mode=scheduler")
+
+    def test_a_direct_run_ends_by_name(self) -> None:
+        """A run without the scheduler can't start a port, so it doesn't start the game without it."""
+        self.assertEqual(self.build().returncode, 0)
+        run = self.run_port("direct")
+        self.assertEqual((run.returncode, run.stdout), (2, ""))
+        self.assertIn("PORT_NEEDS_SCHEDULER: ", run.stderr)
+        driver = (ROOT / "src" / "rt" / "driver.c").read_text(encoding="utf-8")
+        self.assertRegex(driver, r"\n    \} else \{\n#ifdef NK_PORT_API\n(?:        /\*.*\*/\n)?        nk_port_refuse_direct_run"
+                                 r"\(\);\n        driver_run_teardown\(\);\n        return driver_run_end\(2, ")
 
     def test_a_port_that_refuses_ends_the_run_by_name(self) -> None:
         self.assertEqual(self.build("-DREFUSES").returncode, 0)
@@ -265,14 +343,27 @@ class PortRuntimeTests(PortFiles):
     def test_the_check_build_stops_a_port_that_writes_to_the_game(self) -> None:
         """A C program can reach any memory of its process, so the author's build looks: with
         NK_PORT_CHECK a write to guest memory from a listener ends the run and says where."""
-        self.assertEqual(self.build("-DWRITES", "-DNK_PORT_CHECK").returncode, 0)
+        for where in ("0x08000010", "0x0bffffff", "0x04000000", "0x041fffff", "0x00010000", "0x00013fff"):
+            with self.subTest(where=where):
+                self.assertEqual(self.build(f"-DWRITES={where}", "-DNK_PORT_CHECK").returncode, 0)
+                run = self.run_port()
+                self.assertEqual(run.returncode, 1)
+                self.assertIn(f"PORT_WROTE_GUEST_MEMORY: the port's code changed guest memory at {where} "
+                              "during an event", run.stderr)
+                self.assertNotIn("second", run.stdout, "it stops at the listener that wrote")
+        self.assertEqual(self.build("-DWRITES_AT_START", "-DNK_PORT_CHECK").returncode, 0)
         run = self.run_port()
         self.assertEqual(run.returncode, 1)
-        self.assertIn("PORT_WROTE_GUEST_MEMORY: the port's code changed guest memory at offset 0x00000010 "
-                      "during an event", run.stderr)
-        self.assertNotIn("second", run.stdout, "it stops at the listener that wrote")
+        self.assertIn("changed guest memory at 0x08000004 during nk_port_start", run.stderr)
         self.assertEqual(self.build("-DNK_PORT_CHECK").returncode, 0)
         self.assertEqual(self.run_port().returncode, 0, "a port that only reads passes the check")
+
+    def test_there_is_room_for_eight_listeners(self) -> None:
+        self.assertEqual(self.build("-DMANY").returncode, 0)
+        run = self.run_port()
+        self.assertEqual(run.returncode, 0, run.stderr)
+        self.assertIn("\njoined 8\n", run.stdout)
+        self.assertEqual(run.stdout.count("second 1 "), 8)
 
     def test_the_header_refuses_another_version_and_a_port_without_a_start(self) -> None:
         other = self.build(api=package_version() + 1)
@@ -334,6 +425,8 @@ class PortPackageTests(unittest.TestCase):
             ({"NK_PORT_SOURCES": "my_port.c"}, "NK_PORT_SOURCES"),
             ({"NK_PORT_API": "1"}, "NK_PORT_API"),
             ({"MAKEFLAGS": "-j4 -- NK_PORT_SOURCES=my_port.c"}, "NK_PORT_SOURCES"),
+            ({"GNUMAKEFLAGS": "NK_PORT_SOURCES=my_port.c NK_PORT_API=1"}, "NK_PORT_SOURCES"),
+            ({"GNUMAKEFLAGS": "-j4 NK_PORT_API=1", "MAKEFLAGS": "-j4"}, "NK_PORT_API"),
             ({"NK_PORT_SOURCES": " ", "MAKEFLAGS": "-j4"}, None),
             ({}, None),
         ):

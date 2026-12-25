@@ -1038,7 +1038,10 @@ have_image:;
 #ifdef NK_PORT_API
         /* A port's own code (nk_port.h) starts here, once: every check of the start has passed and the
          * game's first thread runs next. A replacement program (LoadExec) doesn't start it again. */
-        if (nk_port_run_start() != 0) return driver_run_end(2, "the port's own code refused to start");
+        if (nk_port_run_start() != 0) {
+            driver_run_teardown();
+            return driver_run_end(2, "the port's own code refused to start");
+        }
 #endif
         for (;;) {
             sr_driver_boot_event("BOOT_EVENT phase=guest_start mode=scheduler entry=0x%08x", entry);
@@ -1109,10 +1112,15 @@ have_image:;
             sr_driver_boot_event("BOOT_EVENT phase=loadexec_restart entry=0x%08x args=%u",
                                  next_entry, request.arglen);
             entry = next_entry;
-            NK_PORT_EVENT(NK_PORT_PROGRAM_REPLACED, entry, 0u, request.guest_path);
             sr_hle_loadexec_release(&request);
         }
     } else {
+#ifdef NK_PORT_API
+        /* A direct run would play the game without its port and say nothing. */
+        nk_port_refuse_direct_run();
+        driver_run_teardown();
+        return driver_run_end(2, "a port's own code needs a run with the scheduler");
+#endif
         const char *boot_path = getenv("SR_BOOT_PATH");
         if (boot_path && boot_path[0]) {
             /* The block begins at r[5]; start the direct entry below it so its

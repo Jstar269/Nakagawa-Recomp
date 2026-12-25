@@ -28,25 +28,35 @@ static int port_listen(NkPortListener listener, void *user) {
 #ifdef NK_PORT_CHECK
 /* `make NK_PORT_CHECK=1`, for a port's author: guest memory is compared around each call into the
  * port. It costs a copy of guest memory each time, so it is no part of an ordinary build. */
-static uint8_t *s_before;
+static struct { uint32_t address, bytes; uint8_t *before; } s_checked[] = {
+    { SR_RAM_BASE, SR_GUEST_RAM_SIZE, NULL },
+    { SR_VRAM_CPU_BASE, 0x00200000u, NULL },   /* video memory; its other views show the same bytes */
+    { 0x00010000u, 0x00004000u, NULL },        /* the scratchpad */
+};
+#define CHECKED_COUNT (sizeof s_checked / sizeof s_checked[0])
 
 static void check_before(void) {
-    if (!s_before) s_before = (uint8_t *)malloc(SR_GUEST_RAM_SIZE);
-    if (!s_before) {
-        fprintf(stderr, "PORT_CHECK_UNAVAILABLE: no memory for a copy of guest memory\n");
-        exit(2);
+    for (size_t i = 0; i < CHECKED_COUNT; i++) {
+        if (!s_checked[i].before) s_checked[i].before = (uint8_t *)malloc(s_checked[i].bytes);
+        if (!s_checked[i].before) {
+            fprintf(stderr, "PORT_CHECK_UNAVAILABLE: no memory for a copy of guest memory\n");
+            exit(2);
+        }
+        memcpy(s_checked[i].before, SR_HOST(s_checked[i].address), s_checked[i].bytes);
     }
-    memcpy(s_before, g_mem, SR_GUEST_RAM_SIZE);
 }
 
 static void check_after(const char *where) {
-    if (memcmp(s_before, g_mem, SR_GUEST_RAM_SIZE) == 0) return;
-    uint32_t at = 0u;
-    while (s_before[at] == g_mem[at]) at++;
-    fprintf(stderr, "PORT_WROTE_GUEST_MEMORY: the port's code changed guest memory at offset 0x%08x during "
-                    "%s; the events are read-only\n", (unsigned)at, where);
-    fflush(stderr);
-    exit(1);
+    for (size_t i = 0; i < CHECKED_COUNT; i++) {
+        const uint8_t *now = SR_HOST(s_checked[i].address);
+        if (memcmp(s_checked[i].before, now, s_checked[i].bytes) == 0) continue;
+        uint32_t at = 0u;
+        while (s_checked[i].before[at] == now[at]) at++;
+        fprintf(stderr, "PORT_WROTE_GUEST_MEMORY: the port's code changed guest memory at 0x%08x during %s; "
+                        "the events are read-only\n", (unsigned)(s_checked[i].address + at), where);
+        fflush(stderr);
+        exit(1);
+    }
 }
 #else
 static void check_before(void) {}
@@ -72,6 +82,11 @@ int nk_port_run_start(void) {
     return result;
 }
 
+void nk_port_refuse_direct_run(void) {
+    fprintf(stderr, "PORT_NEEDS_SCHEDULER: this build has a port's own code, and only a run with --sched or "
+                    "--gui can start it; the game doesn't start\n");
+}
+
 typedef struct { NkPortListener listener; void *user; NkPortEvent event; } PortCall;
 
 static void run_listener(void *call) {
@@ -88,7 +103,11 @@ void nk_port_event(NkPortEventKind kind, uint32_t address, uint32_t bytes, const
     event.bytes = bytes;
     if (name) {
         const size_t length = strlen(name), room = sizeof event.name - 1u;
-        snprintf(event.name, sizeof event.name, "%s", length > room ? name + (length - room) : name);
+        if (length > room) {
+            name += length - room;
+            while (((unsigned char)*name & 0xC0u) == 0x80u) name++;   /* the rest of a cut character */
+        }
+        snprintf(event.name, sizeof event.name, "%s", name);
     }
     for (unsigned i = 0; i < s_listener_count; i++) {
         /* A copy each: what one listener does to it, the next one doesn't see. */

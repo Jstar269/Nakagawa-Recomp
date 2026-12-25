@@ -10,7 +10,12 @@
  * The events are read-only. A listener gets a copy of plain values: no pointer into guest memory, no
  * registers and no way to answer, so nothing it does with an event reaches the game. The runtime's
  * other headers can be included, as they can in any C program, but they are not offered here and
- * change without notice; a build with NK_PORT_CHECK=1 stops a listener that writes to guest memory.
+ * change without notice; a build with NK_PORT_CHECK=1 stops a port that writes to guest memory (main
+ * memory, video memory and the scratchpad) from its start function or a listener.
+ *
+ * A saved state is loaded by playing the run again from its start, so a port hears the events of
+ * that replay again. When the game starts another program in its place (sceKernelLoadExec), no event
+ * says so yet, and what the first program had can be gone without its own.
  */
 #ifndef NK_PORT_H
 #define NK_PORT_H
@@ -32,10 +37,7 @@ typedef enum {
     NK_PORT_MOVIE_CREATED,       /* sceMpegCreate made a movie decoder; address is its handle's */
     NK_PORT_MOVIE_DELETED,       /* by sceMpegDelete, by sceMpegFinish or by a create at its place */
     NK_PORT_PLAYER_CREATED,      /* scePsmfPlayerCreate made a movie player */
-    NK_PORT_PLAYER_DELETED,
-    NK_PORT_PROGRAM_REPLACED     /* the game started another program in its place (sceKernelLoadExec):
-                                  * address is its entry, name the end of its path, and what the first
-                                  * one had is gone, told one by one or not */
+    NK_PORT_PLAYER_DELETED
 } NkPortEventKind;
 
 /* What happened, told after the runtime has done it. */
@@ -44,8 +46,8 @@ typedef struct {
     uint32_t kind;               /* NkPortEventKind; skip one you don't know */
     uint32_t address;            /* guest address of what the kind names */
     uint32_t bytes;              /* how much guest memory it covers; 0 when that says nothing */
-    char name[64];               /* the module's or overlay's file name, its last 63 bytes when it is
-                                  * longer; empty for movies */
+    char name[64];               /* the module's or overlay's file name in UTF-8; of a longer one the end,
+                                  * at most 63 bytes, from a whole character on; empty for movies */
 } NkPortEvent;
 
 /* Called on the thread that runs the game, inside the call that made the event, so keep it short.
@@ -62,13 +64,16 @@ typedef struct {
 #define NK_PORT_LISTENERS_MAX 8
 
 /* The port writes this one. It runs once, right before the game's first thread, and never in a run
- * that doesn't start the game. Anything but 0 ends the run by name. */
+ * that doesn't start the game. Anything but 0 ends the run by name. Only a run with the scheduler
+ * (--sched or --gui, as the game is played) can start a port: a direct run of the program ends with
+ * PORT_NEEDS_SCHEDULER before the game's first instruction. */
 int nk_port_start(const NkPort *port);
 
 /* ---- the runtime's side; not for a port ------------------------------------------------------- */
 
 #ifdef NK_PORT_API
 int nk_port_run_start(void);     /* driver.c: 0, or what nk_port_start gave */
+void nk_port_refuse_direct_run(void); /* driver.c: says why a run without the scheduler ends */
 void nk_port_event(NkPortEventKind kind, uint32_t address, uint32_t bytes, const char *name);
 #define NK_PORT_EVENT(kind, address, bytes, name) nk_port_event((kind), (address), (bytes), (name))
 #else

@@ -1385,13 +1385,18 @@ def _package_option_value(arguments: str, option: str) -> str | None:
     return None
 
 
+def _make_flags(environment: Mapping[str, str]) -> str:
+    """Make's flags in an environment. GNU make reads GNUMAKEFLAGS first, so MAKEFLAGS decides."""
+    return f"{environment.get('GNUMAKEFLAGS', '')} {environment.get('MAKEFLAGS', '')}"
+
+
 def _locate_make_codegen_input(
     environment: Mapping[str, str], variable: str, option: str
 ) -> tuple[str, str] | None:
     value = environment.get(variable, "").strip()
     if value:
         return variable, value
-    for token in environment.get("MAKEFLAGS", "").split():
+    for token in reversed(_make_flags(environment).split()):
         name, separator, value = token.partition("=")
         if separator and name == variable and value.strip():
             return f"MAKEFLAGS {variable}", value.strip()
@@ -1481,7 +1486,7 @@ def enhancement_declaration_fingerprint(declaration: Mapping[str, Any]) -> str:
 def _package_make_variable(environment: Mapping[str, str], name: str) -> str:
     """A command-line Make assignment overrides the inherited environment."""
     prefix = f"{name}="
-    assignments = re.findall(r"(?:\\\s|[^\s])+", environment.get("MAKEFLAGS", ""))
+    assignments = re.findall(r"(?:\\\s|[^\s])+", _make_flags(environment))
     for token in reversed(assignments):
         if token.startswith(prefix):
             return re.sub(r"\\(\s)", r"\1", token[len(prefix):])

@@ -4243,6 +4243,7 @@ class TestEnhancementBuildPackageWiring(unittest.TestCase):
             {"ENHANCEMENT_PACKAGE": str(path)},
             {"CODEGEN_USER_ARGS": f"--static-verify --enhancement-package={path}"},
             {"MAKEFLAGS": f"-j3 ENHANCEMENT_PACKAGE={path}"},
+            {"GNUMAKEFLAGS": f"-j3 ENHANCEMENT_PACKAGE={path}"},
         ):
             for explicit in (None, path):
                 with self.subTest(environment=environment, explicit=explicit):
