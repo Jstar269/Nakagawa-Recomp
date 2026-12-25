@@ -34,6 +34,8 @@ struct SrPgd {
 #ifdef SR_HLE_THREAD_SELFTEST
 static const NkKeystore *s_test_keys;
 void sr_pgd_test_use_keys(const NkKeystore *keys) { s_test_keys = keys; }
+static int s_test_no_keys;
+void sr_pgd_test_no_keys(int none) { s_test_no_keys = none; }
 #endif
 
 static uint32_t pgd_le32(const uint8_t *b) {
@@ -41,6 +43,9 @@ static uint32_t pgd_le32(const uint8_t *b) {
 }
 
 int sr_pgd_keys_available(void) {
+#ifdef SR_HLE_THREAD_SELFTEST
+    if (s_test_no_keys) return 0;
+#endif
     for (size_t i = 0; i < nk_psp_builtin_value_count; ++i) {
         const NkPspBuiltinValue *v = &nk_psp_builtin_values[i];
         if (!strcmp(v->name, NK_PSP_PGD_DNAS_KEY)) return v->len == 16 && v->bytes;
@@ -227,7 +232,6 @@ int sr_pgd_selftest(void) {
 
 #ifdef SR_HLE_THREAD_SELFTEST
 SrPgd *sr_pgd_test_zero_view(void) {
-    static SrPgd zero;
-    return &zero;
+    return calloc(1, sizeof(SrPgd));
 }
 #endif
