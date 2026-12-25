@@ -5364,7 +5364,7 @@ class NativePlayerUiTests(unittest.TestCase):
         "launcher_music": str(0x4557), "music_volume_down": str(0x4558),
         "music_volume_up": str(0x4559),
         "save_backups_down": str(0x45BA), "save_backups_up": str(0x45BB),
-        "performance": str(0x45C2), "performance_toggle": str(0x45C3),
+        "performance": str(0x45E2), "performance_toggle": str(0x45E3),
     }
     # From Resolution, Down passes VSync, fullscreen, scaling, Play mode, Auto save backups and
     # Performance mode before entering the button row at Third-party notices.
