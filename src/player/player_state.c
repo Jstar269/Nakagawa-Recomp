@@ -6466,9 +6466,11 @@ bool player_app_plan_game_removal(const PlayerApp *app, int game_index,
                                     data_root, "games", staging, "memstick") && ok;
         }
     }
+    bool record_missing = false;
     if (have_saves) {
         PlayerSaveUnitSummary units;
         (void)player_app_list_save_units(app, game_index, NULL, 0u, &units);
+        record_missing = units.record_missing;
         if (units.place == PLAYER_SAVES_SHARED_STICK) {
             /* On a READY shared stick (#2744) the old per-game folder is only read and stays;
                the saves that go are the game's own units on the stick. A stick whose units
@@ -6483,6 +6485,11 @@ bool player_app_plan_game_removal(const PlayerApp *app, int game_index,
         }
     }
     player_removal_measure(plan);
+    /* A stick without its record (#5943): a removal with saves is refused, so none is offered. */
+    if (record_missing) {
+        plan->has_saves = false;
+        plan->saves_bytes = 0u;
+    }
     return ok;
 }
 
@@ -9489,8 +9496,9 @@ static bool player_stick_reason_names(const char *reason, const char *code) {
 }
 
 /* The shared stick's refusals of a start (#2744), each on its own card, with the code and the
-   named reason in the details. None names a path: saves paths stay out of the card, stdout
-   and stderr. Cancel of the first move goes back to the library with no card. */
+   named reason in the details. Saves paths stay out of the details, stdout and stderr, and of
+   every card but the two whose remedy is in a folder: a missing record and a stick that cannot
+   be written (#5943). Cancel of the first move goes back to the library with no card. */
 static bool player_app_stick_start_failure(PlayerApp *app, const PlayerLaunchWork *work) {
     const char *reason = app->launch_session.last_error;
     if (player_launch_code_is(reason, "SAVES_MOVE_CANCELLED")) {
@@ -9523,6 +9531,7 @@ static bool player_app_stick_start_failure(PlayerApp *app, const PlayerLaunchWor
         return true;
     }
     if (!player_launch_code_is(reason, "SAVES_NOT_MOVED") &&
+        !player_launch_code_is(reason, "SAVES_STICK_NOT_WRITABLE") &&
         strncmp(reason, "SAVES_LAYOUT_", sizeof("SAVES_LAYOUT_") - 1u) != 0 &&
         strncmp(reason, "MIGRATION_", sizeof("MIGRATION_") - 1u) != 0) return false;
     const char *folders = app->launch_session.stick_move_folders;
@@ -9558,12 +9567,25 @@ static bool player_app_stick_start_failure(PlayerApp *app, const PlayerLaunchWor
     const char *title = NK_UI_STR(ERROR_SAVES_NOT_MOVED_TITLE);
     if (!folders[0]) {
         const char *text = NK_UI_STR(ERROR_SAVES_NOT_MOVED_MESSAGE);
+        NkMemstickPaths paths;
+        char named[sizeof(message)];
+        if (!nk_memstick_layout_resolve_paths(&paths)) memset(&paths, 0, sizeof(paths));
         if (player_stick_reason_names(reason, "SAVES_LAYOUT_NEWER")) {
             title = NK_UI_STR(ERROR_SAVES_LAYOUT_NEWER_TITLE);
             text = NK_UI_STR(ERROR_SAVES_LAYOUT_NEWER_MESSAGE);
         } else if (player_stick_reason_names(reason, "SAVES_LAYOUT_DAMAGED")) {
             title = NK_UI_STR(ERROR_SAVES_LAYOUT_DAMAGED_TITLE);
             text = NK_UI_STR(ERROR_SAVES_LAYOUT_DAMAGED_MESSAGE);
+        } else if (player_stick_reason_names(reason, "SAVES_LAYOUT_RECORD_MISSING")) {
+            title = NK_UI_STR(ERROR_SAVES_LAYOUT_DAMAGED_TITLE);
+            snprintf(named, sizeof(named), NK_UI_STR(ERROR_SAVES_RECORD_MISSING_MESSAGE_FORMAT),
+                     paths.saves);
+            text = named;
+        } else if (player_stick_reason_names(reason, "SAVES_STICK_NOT_WRITABLE")) {
+            title = NK_UI_STR(ERROR_SAVES_NOT_WRITABLE_TITLE);
+            snprintf(named, sizeof(named), NK_UI_STR(ERROR_SAVES_NOT_WRITABLE_MESSAGE_FORMAT),
+                     paths.stick);
+            text = named;
         } else if (player_stick_reason_names(reason, "MIGRATION_NO_SPACE")) {
             title = NK_UI_STR(ERROR_SAVES_NO_SPACE_TITLE);
             text = NK_UI_STR(ERROR_SAVES_NO_SPACE_MESSAGE);
@@ -13863,6 +13885,16 @@ static void player_saves_place_refusal(PlayerSavesPlace place, const char *code,
                            "Try again when the move is done. %s", tail);
         return;
     }
+    if (code &&
+        strcmp(code, nk_memstick_layout_result_code(NK_MEMSTICK_LAYOUT_RECORD_MISSING)) == 0) {
+        NkMemstickPaths paths;
+        char missing[NK_MAX_PATH + 256];
+        if (!nk_memstick_layout_resolve_paths(&paths)) memset(&paths, 0, sizeof(paths));
+        snprintf(missing, sizeof(missing), NK_UI_STR(REMOVE_SAVES_RECORD_MISSING_FORMAT),
+                 paths.saves);
+        player_saves_error(error, error_size, "%s: %s %s", code, tail, missing);
+        return;
+    }
     if (code && strcmp(code, nk_memstick_layout_result_code(NK_MEMSTICK_LAYOUT_NEWER)) == 0) {
         why = "a newer version of Nakagawa set up the shared Memory Stick, so use that version";
     } else if (code &&
@@ -14839,6 +14871,8 @@ size_t player_app_list_save_units(const PlayerApp *app, int game_index, PlayerSa
     summary->place = player_app_saves_place(&code);
     if (summary->place == PLAYER_SAVES_REFUSED) {
         snprintf(summary->problem, sizeof(summary->problem), "%s", code ? code : "");
+        summary->record_missing = strcmp(summary->problem, nk_memstick_layout_result_code(
+                                             NK_MEMSTICK_LAYOUT_RECORD_MISSING)) == 0;
         return 0u;
     }
     if (summary->place != PLAYER_SAVES_SHARED_STICK || !app || game_index < 0 ||

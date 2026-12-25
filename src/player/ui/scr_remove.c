@@ -219,10 +219,12 @@ PlayerUiAction player_ui_screen_saves(NkUi *ui, const PlayerUiSavesModel *model)
     char size[32];
     size_t shown;
     size_t reach;
+    bool explained;
     bool blocked;
     if (ui == NULL || model == NULL) return result;
     theme = nk_ui_theme(ui);
-    blocked = model->blocked != NULL && model->blocked[0] != '\0';
+    explained = model->blocked != NULL && model->blocked[0] != '\0';
+    blocked = explained || model->unusable;
     shown = model->rows != NULL ? model->row_count : 0u;
     if (shown > PLAYER_UI_SAVES_ROW_CAP) shown = PLAYER_UI_SAVES_ROW_CAP;
     /* The pages reach only the backups listed: Older stops at the last of them. */
@@ -245,9 +247,12 @@ PlayerUiAction player_ui_screen_saves(NkUi *ui, const PlayerUiSavesModel *model)
         (void)snprintf(text, sizeof(text), NK_UI_STR(REMOVE_SAVES_EMPTY_FORMAT),
                        NK_UI_STR(REMOVE_SAVES_EMPTY));
     }
-    nk_ui_text_role(ui, FLOW_ID_LEAD, nk_ui_frame_text(ui, text), NK_UI_TYPE_BODY_S,
-                    theme->muted);
-    if (blocked) {
+    /* Saves that can't be used are not "no saves": units_problem says what is wrong. */
+    if (!model->unusable) {
+        nk_ui_text_role(ui, FLOW_ID_LEAD, nk_ui_frame_text(ui, text), NK_UI_TYPE_BODY_S,
+                        theme->muted);
+    }
+    if (explained) {
         nk_ui_text_role(ui, FLOW_ID_NOTICE, model->blocked, NK_UI_TYPE_BODY_S, theme->warning);
     }
     if (model->ask != PLAYER_UI_SAVES_ASK_NONE && !blocked) {

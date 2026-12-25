@@ -366,6 +366,7 @@ struct PlayerUiNk {
     char saves_ask_name[72];
     bool saves_ask_other_name;          /* the save's foreign name was confirmed (#2744) */
     PlayerSavesPlace saves_place;
+    bool saves_record_missing;  /* a shared stick without its record: nothing is offered (#5943) */
     char saves_unit_text[PLAYER_UI_SAVES_UNIT_CAP][NK_MAX_PATH + 64];
     const char *saves_units[PLAYER_UI_SAVES_UNIT_CAP];
     size_t saves_unit_count;
@@ -3194,6 +3195,7 @@ static void player_ui_saves_reload(PlayerUiNk *player, const PlayerApp *app, int
     /* A READY shared stick (#2744): the game's saves are its units there. */
     listed = player_app_list_save_units(app, index, units, PLAYER_UI_SAVES_UNIT_CAP, &summary);
     player->saves_place = summary.place;
+    player->saves_record_missing = summary.record_missing;
     if (summary.place == PLAYER_SAVES_SHARED_STICK) {
         for (size_t i = 0u; i < listed; ++i) {
             char size[24];
@@ -3245,6 +3247,10 @@ static void player_ui_saves_reload(PlayerUiNk *player, const PlayerApp *app, int
                 format = NK_UI_STR(REMOVE_SAVES_RECOVERY_SHARED_FORMAT);
             (void)snprintf(player->saves_units_problem, sizeof(player->saves_units_problem),
                            format, summary.recovery_path);
+        } else if (summary.record_missing &&
+                   nk_platform_get_path(NK_PATH_SAVES, folder, sizeof(folder))) {
+            (void)snprintf(player->saves_units_problem, sizeof(player->saves_units_problem),
+                           NK_UI_STR(REMOVE_SAVES_RECORD_MISSING_FORMAT), folder);
         } else {
             (void)snprintf(player->saves_units_problem, sizeof(player->saves_units_problem),
                            NK_UI_STR(REMOVE_SAVES_UNITS_PROBLEM_FORMAT), summary.problem);
@@ -3314,6 +3320,7 @@ static void player_ui_saves_status(PlayerUiNk *player, PlayerUiNoteKind kind, co
 }
 
 static NkUiId player_ui_saves_initial_focus(const PlayerUiNk *player) {
+    if (player->saves_record_missing) return PLAYER_UI_ID_SAVES_BACK;
     if (player->saves_bring_in.name[0]) return PLAYER_UI_ID_SAVES_BRING_IN;
     return player->saves_has ? PLAYER_UI_ID_SAVES_BACK_UP : PLAYER_UI_ID_SAVES_ADD;
 }
@@ -3733,7 +3740,7 @@ static void player_ui_saves_op(PlayerUiNk *player, PlayerApp *app, int index, un
     char error[NK_MAX_PATH + 160];
     char text[sizeof(player->saves_status)];
     PlayerSavesResult result;
-    bool blocked = player_app_saves_blocker(app, index) != NULL;
+    bool blocked = player_app_saves_blocker(app, index) != NULL || player->saves_record_missing;
     error[0] = '\0';
     if (op == PLAYER_UI_SAVES_OPEN_FOLDER) {
         if (out_action != NULL) {
@@ -6927,6 +6934,7 @@ bool player_ui_nk_render(PlayerUiNk *player, PlayerApp *app,
                 model.kept_more = player->saves_kept_more;
             }
             model.units_problem = player->saves_units_problem;
+            model.unusable = player->saves_record_missing;
             model.status = player->saves_status;
             model.status_kind = player->saves_status_kind;
             model.blocked = blocked;

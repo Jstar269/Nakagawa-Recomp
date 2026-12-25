@@ -319,6 +319,10 @@ another copy of Nakagawa that uses the same data folder, stops with `STICK_IN_US
 that is running when it can: close it, then start the other. While a game holds the stick, the Saves page does not
 change it either.
 
+**Copying your saves to another computer.** Copy the whole `saves` folder, not only `Memory Stick`. When
+`nakagawa-saves.json` is missing beside it, no game starts and the Saves page changes nothing: both name the
+folder the file belongs in.
+
 **The first start copies your saves.** The first time a built game starts, Nakagawa copies the saves
 from the old per-game folders onto the shared stick before the game starts. The start screen shows
 "Moving your saves to the shared Memory Stick" and how many saves are copied. **Cancel** stops

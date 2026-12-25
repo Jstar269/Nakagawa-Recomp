@@ -59,6 +59,10 @@
  *   <saves> is changed, so returning to the newer player finds everything as it was.
  * - A record that cannot be opened or read (another program holds it, a read error) is
  *   SAVES_LAYOUT_IO and is never replaced: its version is unknown.
+ * - No record beside a stick (only <saves>/Memory Stick was copied here, or the record is lost) is
+ *   SAVES_LAYOUT_RECORD_MISSING: the stick holds saves this folder cannot account for, so no game
+ *   starts and the old per-game folders are not used in their place. Without a stick, no record
+ *   means only that the move has never run.
  * - A record that is read whole but is not a valid version-1 record (empty, not JSON, a member
  *   out of range, larger than NK_MEMSTICK_LAYOUT_MAX_BYTES) is SAVES_LAYOUT_DAMAGED: it is kept
  *   and never replaced, and no game starts. Nothing rebuilds it on its own.
@@ -145,7 +149,7 @@ extern "C" {
 
 typedef enum {
     NK_MEMSTICK_LAYOUT_OK = 0,
-    /* There is no record: the move has never run on this saves folder. */
+    /* There is no record and no stick: the move has never run on this saves folder. */
     NK_MEMSTICK_LAYOUT_ABSENT,
     /* SAVES_LAYOUT_NEWER: a later player wrote the record. */
     NK_MEMSTICK_LAYOUT_NEWER,
@@ -154,7 +158,9 @@ typedef enum {
     /* SAVES_LAYOUT_IO: the record could not be read or written, or memory ran out. */
     NK_MEMSTICK_LAYOUT_IO,
     /* SAVES_LAYOUT_INVALID: the caller passed a layout or name this module refuses. */
-    NK_MEMSTICK_LAYOUT_INVALID
+    NK_MEMSTICK_LAYOUT_INVALID,
+    /* SAVES_LAYOUT_RECORD_MISSING: a stick is there, but its record is not. */
+    NK_MEMSTICK_LAYOUT_RECORD_MISSING
 } NkMemstickLayoutResult;
 
 typedef enum {
