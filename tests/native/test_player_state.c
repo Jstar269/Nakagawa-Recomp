@@ -17317,7 +17317,7 @@ typedef struct {
     const char *root;
     const char *error;
     size_t left;                   /* folders a removal left */
-    size_t named;                  /* those the message names */
+    size_t named;                  /* those the card names */
 } SavesTestLeft;
 
 static bool saves_test_left_folder(const char *name, bool is_dir, void *ctx) {
@@ -17337,11 +17337,17 @@ static bool saves_test_left_folder(const char *name, bool is_dir, void *ctx) {
     return true;
 }
 
-/* #5807: with no room for the folders, each save left aside has a place of its own. The message
-   names six and counts the others, and the developer log has them all.
-   Failing before: the message named six and did not say that there were more. */
+/* #5807: with no room for the folders, each save left aside has a place of its own. The card
+   names six and counts the others, and the developer log has them all: with a saves folder as
+   long as a default one, and with one so long that six paths don't fit.
+   Failing before: the card's text stopped at 511 characters, in the middle of a path. */
 static void test_saves_ready_stick_removal_counts_the_saves_it_does_not_name(void) {
-    for (unsigned deleting = 0u; deleting < 2u; ++deleting) {
+    static const size_t saves_lengths[] = {90u, 340u};
+    char deep[NK_MAX_PATH];
+    for (unsigned pass = 0u; pass < 4u; ++pass) {
+        const unsigned deleting = pass % 2u;
+        const bool long_folder = pass >= 2u;
+        const size_t saves_length = saves_lengths[pass / 2u];
         StickFixture s;
         SavesTestLeft seen = {0};
         char error[PLAYER_ERROR_DETAILS_MAX];
@@ -17349,11 +17355,21 @@ static void test_saves_ready_stick_removal_counts_the_saves_it_does_not_name(voi
         const char *const start = deleting ? "The saves were removed, but "
                                            : "Not all saves could be deleted, so the game wasn't "
                                              "removed. Some are now in ";
-        const char *const end = deleting ? " and 3 more couldn't be deleted. Delete it yourself, "
+        const char *const end = deleting ? " more couldn't be deleted. Delete it yourself, "
                                            "then remove the game again. A full backup was made "
                                            "first."
-                                         : " and 2 more. A full backup was made first.";
+                                         : " more. A full backup was made first.";
+        /* "<deep>/saves" has that many characters, in names no longer than a file system takes. */
+        size_t used = (size_t)snprintf(deep, sizeof(deep), "%s%c", native_test_get_root(),
+                                       nk_platform_path_separator());
+        const size_t wanted = saves_length - strlen("/saves");
+        assert(used < wanted && wanted < sizeof(deep));
+        for (size_t i = 0; used < wanted; ++i, ++used)
+            deep[used] = i % 60u == 59u && used + 1u < wanted ? nk_platform_path_separator() : 'd';
+        deep[used] = '\0';
+        assert(nk_platform_mkdir_p(deep) && nk_platform_set_app_data_dir_override(deep));
         stick_fixture_make(&s, "SVN05807");
+        assert(strlen(s.f.saves_root) == saves_length);
         for (unsigned i = 1u; i < 9u; ++i) {
             snprintf(save, sizeof(save), "PSP/SAVEDATA/SVN05807DATA0%u/DATA.BIN", i);
             stick_test_file(s.paths.stick, save, "own more");
@@ -17371,6 +17387,11 @@ static void test_saves_ready_stick_removal_counts_the_saves_it_does_not_name(voi
         player_saves_test_fail_remove(0u);
         saves_test_aside_errors(0, 0, 0);
         assert(s.app->game_count == 2 && nk_platform_dir_exists(s.f.package));
+        /* What the card draws, given the reason as the launcher gives it (main.c). */
+        player_app_set_error(s.app, "REMOVE_FAILED", "The game was not removed", error,
+                             "Back to library", VIEW_LIBRARY);
+        assert(strcmp(s.app->last_error.message, error) == 0);
+        snprintf(error, sizeof(error), "%s", s.app->last_error.message);
         assert(strncmp(error, start, strlen(start)) == 0);
         assert(strlen(error) > strlen(end) &&
                strcmp(error + strlen(error) - strlen(end), end) == 0);
@@ -17378,7 +17399,11 @@ static void test_saves_ready_stick_removal_counts_the_saves_it_does_not_name(voi
         seen.root = s.f.saves_root;
         seen.error = error;
         assert(nk_platform_list_dir(s.f.saves_root, saves_test_left_folder, &seen));
-        assert(seen.left == (deleting ? 9u : 8u) && seen.named == 6u);
+        assert(seen.left == (deleting ? 9u : 8u));
+        assert(long_folder ? seen.named > 0u && seen.named < 6u : seen.named == 6u);
+        char more[32];
+        snprintf(more, sizeof(more), " and %lu more", (unsigned long)(seen.left - seen.named));
+        assert(strstr(error, more) != NULL);
         for (size_t i = 0; i < seen.left; ++i) {
             SavesTestFirst first = {"-remove-", ""};
             char path[NK_MAX_PATH * 2];
@@ -17389,6 +17414,7 @@ static void test_saves_ready_stick_removal_counts_the_saves_it_does_not_name(voi
         }
         assert(saves_test_entries_containing(s.f.saves_root, "-remove-") == 0u);
         stick_fixture_free(&s);
+        assert(nk_platform_set_app_data_dir_override(NULL));
     }
     printf("PASS: saves: a removal counts the saves left aside that its message does not name\n");
 }

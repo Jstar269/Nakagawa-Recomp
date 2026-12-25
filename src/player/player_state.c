@@ -14538,19 +14538,31 @@ static struct PlayerStick *player_saves_remove_stick_open(PlayerApp *app, int ga
     return stick;
 }
 
-/* "A, B and 3 more" into a bounded note. */
-static void player_saves_name_note(char *note, size_t note_size, size_t *named, const char *name) {
-    size_t used = strlen(note);
-    if (*named < 6u) {
-        (void)snprintf(note + used, note_size - used, "%s%s", *named ? ", " : "", name);
+/* "A, B and 3 more" into a bounded note: the first six names, or fewer when no more fit whole. */
+typedef struct {
+    size_t count;                  /* every name given */
+    size_t named;                  /* those in the note */
+} PlayerSavesNamed;
+
+#define PLAYER_SAVES_NOTE_MORE_MAX sizeof(" and 18446744073709551615 more")
+
+static void player_saves_name_note(char *note, size_t note_size, PlayerSavesNamed *names,
+                                   const char *name) {
+    const size_t used = strlen(note);
+    if (names->named == names->count && names->named < 6u &&
+        used + strlen(name) + sizeof(", ") + PLAYER_SAVES_NOTE_MORE_MAX <= note_size) {
+        (void)snprintf(note + used, note_size - used, "%s%s", names->named ? ", " : "", name);
+        ++names->named;
     }
-    ++*named;
+    ++names->count;
 }
 
-static void player_saves_name_note_end(char *note, size_t note_size, size_t named) {
-    size_t used = strlen(note);
-    if (named > 6u) {
-        (void)snprintf(note + used, note_size - used, " and %lu more", (unsigned long)(named - 6u));
+static void player_saves_name_note_end(char *note, size_t note_size,
+                                       const PlayerSavesNamed *names) {
+    const size_t used = strlen(note);
+    if (names->count > names->named) {
+        (void)snprintf(note + used, note_size - used, "%s%lu more", names->named ? " and " : "",
+                       (unsigned long)(names->count - names->named));
     }
 }
 
@@ -14688,11 +14700,13 @@ static void player_saves_no_aside_name(PlayerApp *app, const PlayerSavesAside *i
 }
 
 /* Adds a place where a removal left saves: the card names the first six and counts the rest, the
-   log has a line for each. */
-static void player_saves_note_left(PlayerApp *app, char *note, size_t note_size, size_t *named,
-                                   const char *path) {
-    player_saves_name_note(note, note_size, named, path);
-    player_dev_log_add(app, "saves", "the removal left saves in %s", path);
+   log has a line for each. The save's own name comes first there, as a line is cut at its end. */
+static void player_saves_note_left(PlayerApp *app, char *note, size_t note_size,
+                                   PlayerSavesNamed *names, const char *path) {
+    const char *leaf = strrchr(path, nk_platform_path_separator());
+    player_saves_name_note(note, note_size, names, path);
+    player_dev_log_add(app, "saves", "the removal left saves in %s: %s", leaf ? leaf + 1 : path,
+                       path);
 }
 
 /* The title's shared units and the unclaimed ones stay. Its own ones move aside outside the
@@ -14711,11 +14725,12 @@ static bool player_saves_remove_all(PlayerApp *app, const struct PlayerStick *st
         (PlayerSavesAside *)calloc(unit_count + PLAYER_REMOVAL_PATH_CAP, sizeof(*items));
     char base[NK_MAX_PATH + 96];
     char units_aside[NK_MAX_PATH + 128] = "";
-    char left[NK_MAX_PATH * 6] = "";
+    /* The rest is for the sentences around the names, so the card has all of its text. */
+    char left[PLAYER_ERROR_DETAILS_MAX - 256] = "";
     size_t on_stick;
     size_t count = 0u;
     size_t refused = 0u;
-    size_t named = 0u;
+    PlayerSavesNamed names = {0u, 0u};
     bool units_left = false;
     bool drive_full = false;
     bool ok = false;
@@ -14769,13 +14784,13 @@ static bool player_saves_remove_all(PlayerApp *app, const struct PlayerStick *st
         for (size_t i = 0; i < on_stick; ++i) {
             units_left = units_left || (items[i].moved && !items[i].apart);
         }
-        if (units_left) player_saves_note_left(app, left, sizeof(left), &named, units_aside);
+        if (units_left) player_saves_note_left(app, left, sizeof(left), &names, units_aside);
         else if (on_stick > 0u) (void)nk_platform_remove_tree(units_aside, NULL);
         for (size_t i = 0; i < count; ++i) {
             if (items[i].moved && items[i].apart)
-                player_saves_note_left(app, left, sizeof(left), &named, items[i].aside);
+                player_saves_note_left(app, left, sizeof(left), &names, items[i].aside);
         }
-        player_saves_name_note_end(left, sizeof(left), named);
+        player_saves_name_note_end(left, sizeof(left), &names);
         if (moved == PLAYER_SAVES_ASIDE_LEFT) {
             player_saves_error(error, error_size, "Not all saves could be deleted, so the game "
                                "wasn't removed. Some are now in %s.%s", left, backup_note);
@@ -14792,13 +14807,13 @@ static bool player_saves_remove_all(PlayerApp *app, const struct PlayerStick *st
         goto done;
     }
     if (on_stick > 0u && !player_saves_remove_tree(units_aside))
-        player_saves_note_left(app, left, sizeof(left), &named, units_aside);
+        player_saves_note_left(app, left, sizeof(left), &names, units_aside);
     for (size_t i = 0; i < count; ++i) {
         if (items[i].moved && items[i].apart && !player_saves_remove_tree(items[i].aside))
-            player_saves_note_left(app, left, sizeof(left), &named, items[i].aside);
+            player_saves_note_left(app, left, sizeof(left), &names, items[i].aside);
     }
-    if (named > 0u) {
-        player_saves_name_note_end(left, sizeof(left), named);
+    if (names.count > 0u) {
+        player_saves_name_note_end(left, sizeof(left), &names);
         player_saves_error(error, error_size, "The saves were removed, but %s couldn't be deleted. "
                            "Delete it yourself, then remove the game again.%s", left, backup_note);
         player_dev_log_add(app, "saves", "removal stopped: saves moved aside could not be deleted");
@@ -15061,7 +15076,7 @@ static PlayerSavesResult player_saves_restore_stick(PlayerApp *app, int game_ind
     size_t capacity = 0u;
     size_t to_write = 0u;
     size_t written = 0u;
-    size_t skipped = 0u;
+    PlayerSavesNamed skipped = {0u, 0u};
     char skipped_note[400] = "";
     char base[NK_MAX_PATH + 96];
     char staging[NK_MAX_PATH + 128];
@@ -15152,9 +15167,9 @@ static PlayerSavesResult player_saves_restore_stick(PlayerApp *app, int game_ind
         }
         player_saves_name_note(skipped_note, sizeof(skipped_note), &skipped, unit->path);
     }
-    player_saves_name_note_end(skipped_note, sizeof(skipped_note), skipped);
+    player_saves_name_note_end(skipped_note, sizeof(skipped_note), &skipped);
     if (to_write == 0u) {
-        if (skipped > 0u) {
+        if (skipped.count > 0u) {
             player_saves_error(error, error_size, "Nothing was restored: every save in the backup "
                                "is another game's or shared with one (%s).", skipped_note);
         } else {
@@ -15280,7 +15295,7 @@ static PlayerSavesResult player_saves_restore_stick(PlayerApp *app, int game_ind
     if (kept && kept_size && moved_any) snprintf(kept, kept_size, "%s", kept_dir);
     if (written < to_write) goto done;
     if (error && error_size) error[0] = '\0';
-    if (skipped > 0u) {
+    if (skipped.count > 0u) {
         player_saves_error(error, error_size, "Not restored, because another game uses them or "
                            "they are shared: %s.", skipped_note);
     }
@@ -15291,7 +15306,7 @@ static PlayerSavesResult player_saves_restore_stick(PlayerApp *app, int game_ind
                            "in Kept copies.", used ? " " : "");
     }
     player_dev_log_add(app, "saves", "restored %s onto the shared stick: %lu written, %lu not "
-                       "written%s%s", name, (unsigned long)written, (unsigned long)skipped,
+                       "written%s%s", name, (unsigned long)written, (unsigned long)skipped.count,
                        moved_any ? "; the replaced ones are in " : "", moved_any ? kept_dir : "");
     result = PLAYER_SAVES_DONE;
 done:

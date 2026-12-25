@@ -393,7 +393,7 @@ typedef enum { FLOW_NONE = 0, FLOW_BUILD, FLOW_BUILT, FLOW_BUILD_PARTS, FLOW_CON
                FLOW_PROGRESS, FLOW_CANCEL_BUILD, FLOW_CANCEL_DOWNLOAD,
                FLOW_ERROR, FLOW_ERROR_LONG, FLOW_ERROR_REASON_591,
                FLOW_ERROR_REASON_2047, FLOW_ERROR_SENTENCE_PATH,
-               FLOW_ERROR_SENTENCE_PATH_DETAILS, FLOW_WIZ_WELCOME, FLOW_WIZ_CHOOSE,
+               FLOW_ERROR_SENTENCE_PATH_DETAILS, FLOW_ERROR_SENTENCE_2047, FLOW_WIZ_WELCOME, FLOW_WIZ_CHOOSE,
                FLOW_WIZ_BAD_DISC, FLOW_WIZ_CHOSEN,
                FLOW_WIZ_COPYING, FLOW_WIZ_VERIFY, FLOW_WIZ_EXPERIMENTAL, FLOW_WIZ_FONTS,
                FLOW_WIZ_READY, FLOW_WIZ_STAGED, FLOW_WIZ_OPTIONS, FLOW_WIZ_BLOCKED,
@@ -2237,6 +2237,19 @@ static PlayerUiAction draw_flow_case(NkUi *ui, FlowCase which) {
                         "build is running, delete this lock file, then try again: "
                         ERROR_SENTENCE_PATH;
         error.details = which == FLOW_ERROR_SENTENCE_PATH_DETAILS ? "Synthetic details." : NULL;
+        error.recovery_label = "Back to library";
+        error.logical_width = g_flow_width;
+        error.logical_height = g_flow_height;
+        return player_ui_screen_error(ui, &error);
+    }
+    if (which == FLOW_ERROR_SENTENCE_2047) {
+        /* #5807: the sentence names the folders a removal left saves in, as long as the card's
+           text can be. Synthetic text, no real folder. */
+        PlayerUiErrorModel error;
+        memset(&error, 0, sizeof(error));
+        error.badge = "Problem";
+        error.title = "The game was not removed";
+        error.message = error_long_reason(2047u);
         error.recovery_label = "Back to library";
         error.logical_width = g_flow_width;
         error.logical_height = g_flow_height;
@@ -13050,6 +13063,27 @@ static void test_error_card_sentence_keeps_a_long_path(void) {
     g_flow_text_size_pct = 100;
 }
 
+/* #5807: a sentence as long as the card's text can be is drawn whole, and its last words are read
+   by scrolling the card and by Page Down. */
+static void test_error_card_keeps_a_long_sentence(void) {
+    static const struct { int w; int h; } sizes[] = {{1280, 720}, {960, 540}, {640, 480}};
+    static const int text_sizes[] = {100, 150};
+    static const char *const words[] = {ERROR_REASON_END};
+    for (size_t t = 0u; t < sizeof(text_sizes) / sizeof(text_sizes[0]); ++t) {
+        g_flow_text_size_pct = text_sizes[t];
+        for (size_t s = 0u; s < sizeof(sizes) / sizeof(sizes[0]); ++s) {
+            char what[160];
+            (void)snprintf(what, sizeof(what), "a sentence of 2,047 bytes, %d x %d window, %d%% text",
+                           sizes[s].w, sizes[s].h, text_sizes[t]);
+            CHECK(flow_case_text_whole(FLOW_ERROR_SENTENCE_2047, sizes[s].w, sizes[s].h,
+                                       FLOW_ID_CARD, words, 1u), what);
+            CHECK(error_card_paged_shows(FLOW_ERROR_SENTENCE_2047, sizes[s].w, sizes[s].h,
+                                         ERROR_REASON_END), what);
+        }
+    }
+    g_flow_text_size_pct = 100;
+}
+
 /* The error card `which` in a width x height window at the test's text size, laid out for
    `frames` frames a sixtieth of a second apart with `focus` (when not 0) focused before the
    first: the card as a person sees it once it has settled. The caller destroys *out_ui. */
@@ -22126,6 +22160,7 @@ int main(int argc, char **argv) {
     test_error_details_fit_the_minimum_window();
     test_error_card_keeps_a_long_reason();
     test_error_card_sentence_keeps_a_long_path();
+    test_error_card_keeps_a_long_sentence();
     test_error_card_details_take_the_room();
     test_error_card_focus_ring_settles();
     test_error_card_hint_shows_whole();

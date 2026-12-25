@@ -1956,7 +1956,7 @@ static void player_ui_open_report_link(PlayerApp *app, PlayerUiActionKind kind,
 
 /* Copy details: the error card's report goes to the clipboard and nowhere else. */
 static void player_ui_copy_error_details(PlayerApp *app) {
-    char report[PLAYER_ERROR_DETAILS_MAX + 4096];
+    char report[PLAYER_ERROR_DETAILS_MAX * 2 + 4096]; /* the sentence and the details */
     (void)player_app_format_error_report(app, player_report_version(), report, sizeof(report));
     bool copied = report[0] && SDL_SetClipboardText(report);
     player_ui_test_report_copied_details(copied, report);

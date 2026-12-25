@@ -853,7 +853,7 @@ typedef enum {
 typedef struct {
     char error_code[48]; /* PACKAGE_REBUILD_NOT_INCOMPATIBLE is 32 characters */
     char title[128];
-    char message[512];
+    char message[PLAYER_ERROR_DETAILS_MAX]; /* it can name six folders (#5807) */
     char details[PLAYER_ERROR_DETAILS_MAX];
     /* Copy details only, never drawn on the card: where the by-hand steps for this card are
        ("" for none). The report prints it as its "Steps:" line. */
