@@ -1509,6 +1509,20 @@ class TriggerPolicySchemaTests(unittest.TestCase):
         with self.assertRaises(flight_diff.FlightDiffError):
             flight_diff.validate_bundle(bundle)
 
+    def test_every_recorder_kind_has_its_name_and_class_here(self):
+        """The C enum, the names this tool prints and the class table agree, the last kind included."""
+        header = (ROOT / "src" / "rt" / "flight_recorder.h").read_text(encoding="utf-8")
+        kinds = {int(value): name.lower().replace("_", "-") for name, value in
+                 re.findall(r"^\s*SR_FLIGHT_KIND_(\w+) = (\d+)u", header, re.M)}
+        self.assertEqual(kinds, flight_diff.EVENT_KIND_NAMES)
+        last = re.search(r"SR_FLIGHT_KIND_LAST = SR_FLIGHT_KIND_(\w+)", header)
+        assert last is not None
+        self.assertEqual(kinds[max(kinds)], last.group(1).lower().replace("_", "-"))
+        self.assertEqual([kind for kind in kinds if flight_diff._kind_class(kind) is None], [])
+        schema = json.loads(flight_diff.SCHEMA_PATH.read_text(encoding="utf-8"))
+        checkpoint = schema["properties"]["recorder"]["properties"]["triggers"]["properties"]["checkpoint"]
+        self.assertEqual(checkpoint["properties"]["kind"]["maximum"], max(kinds))
+
     def test_trigger_policy_rejects_kinds_it_cannot_record(self):
         for case, triggers, classes in (
             ("watch class disabled", v7_triggers("watch"), ["sched"]),

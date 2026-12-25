@@ -13,6 +13,7 @@
  * and questions, one press per pad sample and the cancel rule are new here.
  */
 #include "dialog_ui.h"
+#include "../ui/nk_ui_text.h"
 
 #include <stdio.h>
 #include <string.h>
@@ -52,9 +53,9 @@ void savelist_overlay_open(SaveListOverlay *l, SaveListMode mode, const SaveList
 /* The question a choice must pass first, or NULL when Cross chooses at once: loading changes
  * nothing on the Memory Stick, and neither does saving to a row that holds no save. */
 static const char *savelist_question(const SaveListOverlay *l) {
-    if (l->mode == SAVELIST_MODE_DELETE) return "Delete this save data?";
+    if (l->mode == SAVELIST_MODE_DELETE) return NK_UI_STR(RUNTIME_SAVES_ASK_DELETE);
     if (l->mode == SAVELIST_MODE_SAVE && l->rows[l->cursor].exists)
-        return "Overwrite this save data?";
+        return NK_UI_STR(RUNTIME_SAVES_ASK_OVERWRITE);
     return NULL;
 }
 

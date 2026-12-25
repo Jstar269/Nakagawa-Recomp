@@ -14,6 +14,7 @@
 
 #include "perf.h"
 #include "../core/nk_shared_helpers.h"
+#include "../ui/nk_ui_text.h"
 
 #include <inttypes.h>
 #if defined(__ANDROID__)
@@ -1730,8 +1731,9 @@ int sr_perf_hud_updates_text(char *out, size_t cap) {
     const uint64_t now = monotonic_now_ns();
     if (now < s_hud_start_ns) return 0;
     const uint64_t elapsed_ms = (now - s_hud_start_ns) / 1000000u;
-    int n = snprintf(out, cap, "Updates begun %" PRIu64 "  %" PRIu64 ".%03u s",
-                     sample - 1u, elapsed_ms / 1000u, (unsigned)(elapsed_ms % 1000u));
+    int n = snprintf(out, cap, NK_UI_STR(RUNTIME_HUD_UPDATES),
+                     (unsigned long long)(sample - 1u), (unsigned long long)(elapsed_ms / 1000u),
+                     (unsigned)(elapsed_ms % 1000u));
     return n > 0 && (size_t)n < cap;
 }
 #endif
@@ -2693,29 +2695,30 @@ unsigned sr_perf_live_rows(const SrPerfLiveInterval *iv, SrPerfLiveRow *rows, un
     double seconds = (double)iv->wall_ns / 1000000000.0;
     uint64_t sched_total = 0;
     for (unsigned i = 0; i < SR_PERF_SCHED_STATE_COUNT; i++) sched_total += iv->sched_ns[i];
-    live_row(&rows[0], "Frame", "%.1f game fps  %.1f ms per present",
+    live_row(&rows[0], NK_UI_STR(RUNTIME_LIVE_FRAME), NK_UI_STR(RUNTIME_LIVE_FRAME_VALUE),
              (double)iv->new_frames / seconds,
              iv->presents ? ms(iv->wall_ns) / (double)iv->presents : 0.0);
-    live_row(&rows[1], "Guest/host", "cpu %u%%  ge wait %u%%  present %u%%  idle %u%%",
+    live_row(&rows[1], NK_UI_STR(RUNTIME_LIVE_SPLIT), NK_UI_STR(RUNTIME_LIVE_SPLIT_VALUE),
              live_pct(iv->cpu_ns, iv->wall_ns), live_pct(iv->ge_wait_ns, iv->wall_ns),
              live_pct(iv->present_ns, iv->wall_ns), live_pct(iv->idle_ns, iv->wall_ns));
-    live_row(&rows[2], "Residency", "aot %u%%  interpreter %u%%",
+    live_row(&rows[2], NK_UI_STR(RUNTIME_LIVE_RESIDENCY), NK_UI_STR(RUNTIME_LIVE_RESIDENCY_VALUE),
              live_pct(iv->aot_ns, iv->wall_ns), live_pct(iv->interp_ns, iv->wall_ns));
-    live_row(&rows[3], "Transitions", "%llu to interpreter  %llu to aot",
+    live_row(&rows[3], NK_UI_STR(RUNTIME_LIVE_TRANSITIONS), NK_UI_STR(RUNTIME_LIVE_TRANSITIONS_VALUE),
              (unsigned long long)iv->aot_to_interp, (unsigned long long)iv->interp_to_aot);
     if (sched_total)
-        live_row(&rows[4], "Scheduler", "run %u%%  ready %u%%  blocked %u%%  idle %u%%",
+        live_row(&rows[4], NK_UI_STR(RUNTIME_LIVE_SCHEDULER), NK_UI_STR(RUNTIME_LIVE_SCHEDULER_VALUE),
                  live_pct(iv->sched_ns[SR_PERF_SCHED_RUNNING], sched_total),
                  live_pct(iv->sched_ns[SR_PERF_SCHED_RUNNABLE], sched_total),
                  live_pct(iv->sched_ns[SR_PERF_SCHED_BLOCKED], sched_total),
                  live_pct(iv->sched_ns[SR_PERF_SCHED_IDLE], sched_total));
     else
-        live_row(&rows[4], "Scheduler", "no thread states recorded");
-    live_row(&rows[5], "GE CPU", "%.1f ms  %llu gpu draws", ms(iv->ge_cpu_ns),
+        live_row(&rows[4], NK_UI_STR(RUNTIME_LIVE_SCHEDULER), NK_UI_STR(RUNTIME_LIVE_SCHEDULER_NONE));
+    live_row(&rows[5], NK_UI_STR(RUNTIME_LIVE_GE_CPU), NK_UI_STR(RUNTIME_LIVE_GE_CPU_VALUE), ms(iv->ge_cpu_ns),
              (unsigned long long)iv->gpu_draws);
-    live_row(&rows[6], "Vulkan", "submit %.1f wait %.1f pipeline %.1f readback %.1f ms",
+    live_row(&rows[6], NK_UI_STR(RUNTIME_LIVE_VULKAN), NK_UI_STR(RUNTIME_LIVE_VULKAN_VALUE),
              ms(iv->vk_submit_ns), ms(iv->vk_wait_ns), ms(iv->vk_pipeline_ns),
              ms(iv->vk_readback_ns));
-    live_row(&rows[7], "Audio", "%llu underruns", (unsigned long long)iv->audio_underruns);
+    live_row(&rows[7], NK_UI_STR(RUNTIME_LIVE_AUDIO), NK_UI_STR(RUNTIME_LIVE_AUDIO_VALUE),
+             (unsigned long long)iv->audio_underruns);
     return SR_PERF_LIVE_ROWS;
 }

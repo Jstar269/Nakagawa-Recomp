@@ -28,6 +28,7 @@
 #include "nk_platform.h"
 #include "../../core/nk_display_size.h"
 #include "../../core/nk_shared_helpers.h"
+#include "../../ui/nk_ui_text.h"
 #include "../perf.h"
 #include "../fbcap_policy.h"
 #include "../fbcap.h"
@@ -396,7 +397,7 @@ void sdl3vk_set_savestate_key_cb(void (*cb)(void)) {
 }
 
 const char *sdl3vk_logic_notice_text(char *out, size_t cap, unsigned rate) {
-    if (out && cap) snprintf(out, cap, "60 FPS logic: %u/s - SLOWED", rate);
+    if (out && cap) snprintf(out, cap, NK_UI_STR(RUNTIME_HUD_LOGIC_SLOWED), rate);
     return out;
 }
 
@@ -4366,14 +4367,14 @@ static void draw_profile_hud(SDL_Renderer *ren, int w, int h, double game_fps, d
     unsigned count;
 
     SDL_SetRenderDrawColor(ren, 240, 240, 240, 255);
-    snprintf(line, sizeof(line), "Profile  %.1f game fps  %.1f VBlanks/frame  %.1f Hz", game_fps,
+    snprintf(line, sizeof(line), NK_UI_STR(RUNTIME_HUD_PROFILE), game_fps,
              per_frame, vblank_hz);
     SDL_RenderDebugText(ren, 12, y, line);
     y += 16.0f;
     count = sr_perf_live_rows(newest, rows, SR_PERF_LIVE_ROWS);
     SDL_SetRenderDrawColor(ren, 200, 206, 214, 255);
     if (!count) {
-        SDL_RenderDebugText(ren, 12, y, "Collecting: an interval closes every second");
+        SDL_RenderDebugText(ren, 12, y, NK_UI_STR(RUNTIME_HUD_PROFILE_COLLECTING));
         y += 14.0f;
     }
     for (unsigned i = 0; i < count; i++) {
@@ -4382,8 +4383,8 @@ static void draw_profile_hud(SDL_Renderer *ren, int w, int h, double game_fps, d
         y += 14.0f;
     }
     if (sr_perf_top_transitions(0, &top, 1)) {
-        snprintf(line, sizeof(line), "%-11s 0x%08X x%llu %s", "Hot PC", (unsigned)top.pc,
-                 (unsigned long long)top.count, top.reason);
+        snprintf(line, sizeof(line), "%-11s 0x%08X x%llu %s", NK_UI_STR(RUNTIME_HUD_PROFILE_HOT_PC),
+                 (unsigned)top.pc, (unsigned long long)top.count, top.reason);
         SDL_RenderDebugText(ren, 12, y, line);
     }
 
@@ -4486,19 +4487,19 @@ static int draw_hud_overlay(VkCommandBuffer cmd, PresentFrame *f, VkImage dst_im
         int audio_active = s_audio_active_cb ? (s_audio_active_cb() ? 1 : 0) : -1;
         char line[64];
         SDL_SetRenderDrawColor(s_hud_ren, 240, 240, 240, 255);
-        snprintf(line, sizeof(line), "Game FPS:  %.1f", game_fps);
+        snprintf(line, sizeof(line), NK_UI_STR(RUNTIME_HUD_GAME_FPS), game_fps);
         SDL_RenderDebugText(s_hud_ren, 12, 10, line);
 
         if (per_frame > 0.0)
-            snprintf(line, sizeof(line), "Per frame: %.1f VBlanks", per_frame);
+            snprintf(line, sizeof(line), NK_UI_STR(RUNTIME_HUD_PER_FRAME), per_frame);
         else
-            snprintf(line, sizeof(line), "Per frame: -");
+            snprintf(line, sizeof(line), NK_UI_STR(RUNTIME_HUD_PER_FRAME_NONE));
         SDL_RenderDebugText(s_hud_ren, 12, 10 + step, line);
 
-        snprintf(line, sizeof(line), "Presents:  %.1f/s", presents);
+        snprintf(line, sizeof(line), NK_UI_STR(RUNTIME_HUD_PRESENTS), presents);
         SDL_RenderDebugText(s_hud_ren, 12, 10 + 2 * step, line);
 
-        snprintf(line, sizeof(line), "VBlank:    %.1f Hz", vblank_hz);
+        snprintf(line, sizeof(line), NK_UI_STR(RUNTIME_HUD_VBLANK), vblank_hz);
         SDL_RenderDebugText(s_hud_ren, 12, 10 + 3 * step, line);
 
         if (audio_active > 0) {
@@ -4506,8 +4507,10 @@ static int draw_hud_overlay(VkCommandBuffer cmd, PresentFrame *f, VkImage dst_im
         } else {
             SDL_SetRenderDrawColor(s_hud_ren, 200, 200, 200, 255);
         }
-        snprintf(line, sizeof(line), "Audio:     %s",
-                 audio_active > 0 ? "Active" : (audio_active == 0 ? "Inactive" : "Unknown"));
+        snprintf(line, sizeof(line), NK_UI_STR(RUNTIME_HUD_AUDIO),
+                 audio_active > 0 ? NK_UI_STR(RUNTIME_HUD_AUDIO_ACTIVE)
+                                  : (audio_active == 0 ? NK_UI_STR(RUNTIME_HUD_AUDIO_INACTIVE)
+                                                       : NK_UI_STR(RUNTIME_HUD_AUDIO_UNKNOWN)));
         SDL_RenderDebugText(s_hud_ren, 12, 10 + 4 * step, line);
     }
     if (show_updates) draw_hud_updates(hud_w, profile ? 158 : 90, updates);

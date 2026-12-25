@@ -4,7 +4,8 @@
 /* The overlay's dialogs, in the error-dialog form (docs/PLAYER_UI_DESIGN.md, Error
    dialogs): a status eyebrow, a title that says what happened, what to do, and the
    buttons with the recommended action first. Quit asks before ending the run and
-   refuses while the game is saving; a lost controller pauses the game and says so. */
+   refuses while the game is saving; a lost controller pauses the game and says so. Mark a
+   problem asks what went wrong, then says whether the host noted it (#3404). */
 
 #include "nk_overlay.h"
 #include "nk_ui_text.h"
@@ -18,6 +19,9 @@
 #define DIALOG_ID_TITLE DIALOG_ID(0x004002u)
 #define DIALOG_ID_BODY DIALOG_ID(0x004003u)
 #define DIALOG_ID_ACTIONS DIALOG_ID(0x004004u)
+#define DIALOG_ID_CHOICES DIALOG_ID(0x004005u)
+#define DIALOG_ID_CHOICE_ROW DIALOG_ID(0x004010u)    /* + row */
+#define DIALOG_ID_CHOICE_ROW_SPAN 0x8u
 
 #define DIALOG_MARK_TRIANGLE "\xE2\x96\xB2"
 #define DIALOG_MARK_DOT "\xE2\x97\x8F"
@@ -121,6 +125,76 @@ NkOverlayAction nk_overlay_page_pad_lost(NkUi *ui, NkOverlayState *state,
     /* Back keeps the game paused: it goes to the menu, never into the game. */
     if (result.kind == NK_OVERLAY_ACT_NONE && nk_ui_take_event(ui, NK_UI_EV_BACK, NULL)) {
         nk_overlay_go(state, NK_OVERLAY_SCREEN_MENU, 0u);
+    }
+    nk_overlay_page_end(ui, "", k_dialog_prompts,
+                        sizeof(k_dialog_prompts) / sizeof(k_dialog_prompts[0]));
+    return result;
+}
+
+/* What went wrong, two choices to a row so the card stays short. A choice asks the host for a
+   mark; the page then says whether the host wrote it, never before. */
+static bool mark_choices(NkUi *ui, int *kind) {
+    static const char *const labels[NK_OVERLAY_MARK_COUNT] = {
+        NK_UI_STR(OVERLAY_MARK_SOUND), NK_UI_STR(OVERLAY_MARK_PICTURE),
+        NK_UI_STR(OVERLAY_MARK_CONTROLS), NK_UI_STR(OVERLAY_MARK_OTHER)
+    };
+    NkUiLayout column = nk_overlay_layout(NK_UI_LAYOUT_COLUMN, nk_overlay_grow(), nk_overlay_fit(),
+                                          NK_UI_SPACE_3);
+    NkUiLayout row = nk_overlay_layout(NK_UI_LAYOUT_ROW, nk_overlay_grow(), nk_overlay_fit(),
+                                       NK_UI_SPACE_3);
+    bool chosen = false;
+    column.padding_top = NK_UI_SPACE_1;
+    if (!nk_ui_begin_container(ui, DIALOG_ID_CHOICES, &column, NULL)) return false;
+    for (int first = 0; first < NK_OVERLAY_MARK_COUNT; first += 2) {
+        if (!nk_ui_begin_container(ui, DIALOG_ID_CHOICE_ROW + (NkUiId)(first / 2), &row, NULL)) continue;
+        for (int i = first; i < first + 2 && i < NK_OVERLAY_MARK_COUNT; ++i) {
+            if (nk_ui_button(ui, NK_OVERLAY_ID_MARK_KIND + (NkUiId)i, labels[i], NK_UI_BUTTON_GROW)) {
+                *kind = i;
+                chosen = true;
+            }
+        }
+        nk_ui_end_container(ui);
+    }
+    nk_ui_end_container(ui);
+    return chosen;
+}
+
+NkOverlayAction nk_overlay_page_mark(NkUi *ui, NkOverlayState *state, const NkOverlayModel *model) {
+    const NkUiTheme *theme = nk_ui_theme(ui);
+    NkOverlayAction result = nk_overlay_action(NK_OVERLAY_ACT_NONE, 0);
+    const bool marked = state->marked;
+    float inner = nk_overlay_page_begin(ui, model, 560.0f);
+    bool go_back = false;
+    int kind = NK_OVERLAY_MARK_OTHER;
+    if (inner <= 0.0f) return result;
+    if (!marked) {
+        nk_ui_eyebrow(ui, DIALOG_ID_EYEBROW, NK_UI_STR(OVERLAY_MARK_EYEBROW));
+        dialog_text(ui, NK_UI_STR(OVERLAY_MARK_TITLE), NK_UI_STR(OVERLAY_MARK_BODY), inner);
+        if (mark_choices(ui, &kind)) {
+            result = nk_overlay_action(NK_OVERLAY_ACT_MARK_PROBLEM, kind);
+            state->marked = true;
+            nk_overlay_go(state, NK_OVERLAY_SCREEN_MARK, NK_OVERLAY_ID_MARK_RESUME);
+        }
+    } else if (model->mark_written) {
+        nk_overlay_eyebrow(ui, DIALOG_ID_EYEBROW, DIALOG_MARK_DOT, NK_UI_STR(OVERLAY_MARK_DONE_EYEBROW),
+                           theme->ready);
+        dialog_text(ui, NK_UI_STR(OVERLAY_MARK_DONE_TITLE), NK_UI_STR(OVERLAY_MARK_DONE_BODY), inner);
+    } else {
+        nk_overlay_eyebrow(ui, DIALOG_ID_EYEBROW, DIALOG_MARK_TRIANGLE,
+                           NK_UI_STR(OVERLAY_MARK_FAILED_EYEBROW), theme->warning);
+        dialog_text(ui, NK_UI_STR(OVERLAY_MARK_FAILED_TITLE), NK_UI_STR(OVERLAY_MARK_FAILED_BODY), inner);
+    }
+    if (actions_begin(ui)) {
+        if (marked && nk_ui_button(ui, NK_OVERLAY_ID_MARK_RESUME, NK_UI_STR(OVERLAY_BUTTON_RESUME),
+                                   NK_UI_BUTTON_PRIMARY)) {
+            result = nk_overlay_action(NK_OVERLAY_ACT_RESUME, 0);
+        }
+        if (nk_ui_button(ui, NK_OVERLAY_ID_MARK_BACK, NK_UI_STR(OVERLAY_BUTTON_BACK), 0u)) go_back = true;
+        nk_ui_end_container(ui);
+    }
+    if (go_back || (result.kind == NK_OVERLAY_ACT_NONE &&
+                    nk_ui_take_event(ui, NK_UI_EV_BACK, NULL))) {
+        nk_overlay_go(state, NK_OVERLAY_SCREEN_MENU, NK_OVERLAY_ID_MARK);
     }
     nk_overlay_page_end(ui, "", k_dialog_prompts,
                         sizeof(k_dialog_prompts) / sizeof(k_dialog_prompts[0]));

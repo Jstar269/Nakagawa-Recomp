@@ -39,6 +39,7 @@
 #include "ace.h"             /* Ace Mode: crisp keyboard; refused by the acceptance checkpoint */
 #include "cheats.h"          /* the user's cheats: read at start, their marker drawn (#2639) */
 #include "replay_checkpoint.h" /* save states: F2, and who paces the run (#2146) */
+#include "../ui/nk_ui_text.h"  /* the words drawn over the game (#2953) */
 #include "ge_shared.h"       /* the software renderer's twin rows (#2050) and the VRAM viewer's
                                 decoders (#314) */
 #ifdef SR_SDL3VK
@@ -81,6 +82,7 @@ bool nk_overlay_system_choice(const char *choice, bool system);
 #include <stdlib.h>
 #include <stdio.h>
 #include <string.h>
+#include <time.h>
 
 #define PSP_W NK_PSP_DISPLAY_WIDTH
 #define PSP_H NK_PSP_DISPLAY_HEIGHT
@@ -451,6 +453,49 @@ static int pause_display_act(NkOverlayAction action, int (*set_fullscreen)(int o
         return 0;
     }
 }
+
+/* "Mark a problem here" on the pause menu (#3404): one line in the run log, which the local problem
+ * report lists first (tools/nk_core/report_bundle.py reads this format), and one event in the flight
+ * recorder when it records the present class. utc is the PC's clock, run_ms the host time since the
+ * run started and vblank the guest frame shown. The line holds nothing else, and nothing is sent.
+ * Returns 0 when the line could not be written: the page then says so. */
+#define PAUSE_MARK_FORMAT \
+    "SR_MARK: problem=%s utc=%04d-%02d-%02dT%02d:%02d:%02dZ run_ms=%llu vblank=%u mode=%s\n"
+
+static int pause_mark_write(FILE *log, int kind, uint32_t vblank) {
+    static const struct { const char *word; uint32_t event; } kinds[NK_OVERLAY_MARK_COUNT] = {
+        { "audio", SR_FLIGHT_MARK_AUDIO }, { "video", SR_FLIGHT_MARK_VIDEO },
+        { "input", SR_FLIGHT_MARK_INPUT }, { "other", SR_FLIGHT_MARK_OTHER }
+    };
+    static const char *const modes[] = { "authentic", "enhanced", "ace" };
+    const uint32_t mode = !g_ace_on ? 0u : ace_effective()->tier == ACE_TIER_ACE ? 2u : 1u;
+    const uint64_t run_ms = SDL_GetTicksNS() / 1000000u;
+    const time_t now = time(NULL);
+    struct tm utc;
+    if (kind < 0 || kind >= NK_OVERLAY_MARK_COUNT) kind = NK_OVERLAY_MARK_OTHER;
+#ifdef _WIN32
+    if (gmtime_s(&utc, &now) != 0) return 0;
+#else
+    if (!gmtime_r(&now, &utc)) return 0;
+#endif
+    if (fprintf(log, PAUSE_MARK_FORMAT, kinds[kind].word, utc.tm_year + 1900, utc.tm_mon + 1, utc.tm_mday,
+                utc.tm_hour, utc.tm_min, utc.tm_sec, (unsigned long long)run_ms, (unsigned)vblank,
+                modes[mode]) <= 0 || fflush(log) != 0) return 0;
+    SR_FLIGHT_RECORD_CLASS(SR_FLIGHT_CLASS_PRESENT, SR_FLIGHT_KIND_PROBLEM_MARK, kinds[kind].event,
+                           vblank, (uint32_t)run_ms, mode);
+    return 1;
+}
+
+/* The last "Mark a problem here" reached the log (the page says which it was). */
+static int s_pause_mark_written;
+
+/* Marks the problem the person chose and returns 1, or returns 0 for any other action. The log is
+ * passed in, so the selftest reads what a choice writes. */
+static int pause_mark_act(NkOverlayAction action, FILE *log, uint32_t vblank) {
+    if (action.kind != NK_OVERLAY_ACT_MARK_PROBLEM) return 0;
+    s_pause_mark_written = pause_mark_write(log, action.value, vblank);
+    return 1;
+}
 #endif
 
 #ifdef SR_SDL3VK
@@ -572,10 +617,9 @@ typedef struct {
 static MemoryNotice s_memory_notice;
 
 static void memory_notice_words(const char **head, const char **text, const char **hint) {
-    *head = "Out of graphics memory";
-    *text = "The graphics card ran out of memory, so some of the game is drawn in software and may "
-            "run slower. A lower render scale may help.";
-    *hint = "Esc or Guide opens the menu and hides this";
+    *head = NK_UI_STR(RUNTIME_MEMORY_NOTICE_HEAD);
+    *text = NK_UI_STR(RUNTIME_MEMORY_NOTICE_TEXT);
+    *hint = NK_UI_STR(RUNTIME_NOTICE_HINT_MENU);
 }
 
 /* Whether the memory notice may be drawn now: there is one, this run can draw it, the person has
@@ -886,22 +930,19 @@ static int render_notice_words(NkRenderFallback fallback, const char **head, con
                                const char **hint) {
     switch (fallback) {
     case NK_RENDER_FALLBACK_GDI_PRESENTER:
-        *head = "Drawn in software";
-        *text = "Vulkan did not start on this PC, so the game is drawn in software and may run "
-                "slower. Updating the graphics driver may help.";
-        *hint = "F1 hides this";
+        *head = NK_UI_STR(RUNTIME_RENDER_NOTICE_HEAD);
+        *text = NK_UI_STR(RUNTIME_RENDER_NOTICE_NO_VULKAN);
+        *hint = NK_UI_STR(RUNTIME_NOTICE_HINT_F1);
         return 1;
     case NK_RENDER_FALLBACK_SOFTWARE_GE:
-        *head = "Drawn in software";
-        *text = "The GPU renderer did not start, so the game is drawn in software and "
-                "may run slower. Updating the graphics driver may help.";
-        *hint = "Esc or Guide opens the menu and hides this";
+        *head = NK_UI_STR(RUNTIME_RENDER_NOTICE_HEAD);
+        *text = NK_UI_STR(RUNTIME_RENDER_NOTICE_NO_GPU);
+        *hint = NK_UI_STR(RUNTIME_NOTICE_HINT_MENU);
         return 1;
     case NK_RENDER_FALLBACK_VULKAN_CPU:
-        *head = "Drawn in software";
-        *text = "Vulkan is running on the CPU. The game may run slower. Selecting a graphics card "
-                "or updating its driver may help.";
-        *hint = "Esc or Guide opens the menu and hides this";
+        *head = NK_UI_STR(RUNTIME_RENDER_NOTICE_HEAD);
+        *text = NK_UI_STR(RUNTIME_RENDER_NOTICE_CPU);
+        *hint = NK_UI_STR(RUNTIME_NOTICE_HINT_MENU);
         return 1;
     case NK_RENDER_FALLBACK_NONE:
     case NK_RENDER_FALLBACK_COUNT:
@@ -1002,8 +1043,8 @@ typedef struct {
     unsigned char dim[PAUSE_NOTICE_LINES_MAX];   /* the hint: drawn in a quieter grey */
 } PauseNotice;
 
-static const char *const k_pause_notice_head = "The game is paused, but the menu can't open.";
-static const char *const k_pause_notice_hint = "Esc, F1 or Guide resumes the game.";
+static const char *const k_pause_notice_head = NK_UI_STR(RUNTIME_PAUSE_NO_MENU);
+static const char *const k_pause_notice_hint = NK_UI_STR(RUNTIME_PAUSE_NO_MENU_HINT);
 
 /* The host's reason as a sentence the debug font can draw: a capital first letter and a full stop,
  * each character outside printable ASCII shown as the '?' the font would draw for it (one for a
@@ -1678,22 +1719,24 @@ static void gui_host_toast_begin(void) {
     s_host_toast_detail[0] = '\0';
     gui_host_toast_badge_drop();
     if (s_host_toast_is_completed)
-        snprintf(s_host_toast_detail, sizeof s_host_toast_detail, "Every achievement unlocked");
+        snprintf(s_host_toast_detail, sizeof s_host_toast_detail,
+                 NK_UI_STR(RUNTIME_TOAST_COMPLETED_DETAIL));
     if (s_host_toast_is_loaded) {
         snprintf(s_host_toast_game_title, sizeof s_host_toast_game_title, "%s", loaded.title);
         s_host_toast_loaded_empty = loaded.total == 0u;
         if (loaded.total == 0u)
             snprintf(s_host_toast_detail, sizeof s_host_toast_detail,
-                     "This game has no achievements");
+                     NK_UI_STR(RUNTIME_TOAST_LOADED_NONE));
         else
-            snprintf(s_host_toast_detail, sizeof s_host_toast_detail, "%u of %u unlocked",
+            snprintf(s_host_toast_detail, sizeof s_host_toast_detail, NK_UI_STR(RUNTIME_TOAST_LOADED_COUNT),
                      (unsigned)loaded.unlocked, (unsigned)loaded.total);
     }
     if (!s_host_toast_is_unlock) return;
     if (s_host_toast_unlock.has_points)
         snprintf(s_host_toast_detail, sizeof s_host_toast_detail, "%u %s",
                  (unsigned)s_host_toast_unlock.points,
-                 s_host_toast_unlock.points == 1u ? "point" : "points");
+                 s_host_toast_unlock.points == 1u ? NK_UI_STR(RUNTIME_TOAST_POINT)
+                                                  : NK_UI_STR(RUNTIME_TOAST_POINTS));
     (void)gui_host_toast_badge_start(s_host_toast_unlock.badge);
 }
 
@@ -1839,7 +1882,7 @@ static int gui_ace_ui_pass(const Sdl3VkUiPass *p) {
         double left = (double)(ACE_NOTICE_NS - (now - s_ace_first_frame_ns)) / 1e9;
         double shown = (double)(now - s_ace_first_frame_ns) / 1e9;
         f.notice_head = ace_tier_name();
-        f.notice = s_ace_words[0] ? s_ace_words : "On";
+        f.notice = s_ace_words[0] ? s_ace_words : NK_UI_STR(RUNTIME_ENHANCED_ON);
         /* It eases in and out over NK_UI_MOTION_BASE, or cuts with Reduce motion. */
         f.notice_alpha = 1.0f;
         if (!f.reduce_motion) {
@@ -1873,20 +1916,20 @@ static int gui_ace_ui_pass(const Sdl3VkUiPass *p) {
          * of its achievements are unlocked, with the drawn trophy. Anything else: "Host
          * notification" over the message as it came. */
         if (s_host_toast_is_unlock) {
-            f.host_toast_head = "Achievement unlocked";
+            f.host_toast_head = NK_UI_STR(RUNTIME_TOAST_UNLOCKED);
             f.host_toast = s_host_toast_unlock.title;
             f.host_toast_detail = s_host_toast_detail;
             f.host_toast_badge = s_host_toast_has_badge ? &s_host_toast_badge : NULL;
             f.host_toast_unlock = 1;
         } else if (s_host_toast_is_completed) {
-            f.host_toast_head = "Set completed";
+            f.host_toast_head = NK_UI_STR(RUNTIME_TOAST_COMPLETED);
             f.host_toast = s_host_toast_game_title;
             f.host_toast_detail = s_host_toast_detail;
             f.host_toast_unlock = 1;
         } else if (s_host_toast_is_loaded) {
             /* A set with no achievements activates none: its caption only names the service. */
-            f.host_toast_head = s_host_toast_loaded_empty ? "RetroAchievements"
-                                                          : "Achievements active";
+            f.host_toast_head = s_host_toast_loaded_empty ? NK_UI_STR(RUNTIME_TOAST_SERVICE)
+                                                          : NK_UI_STR(RUNTIME_TOAST_LOADED);
             f.host_toast = s_host_toast_game_title;
             f.host_toast_detail = s_host_toast_detail;
             f.host_toast_unlock = 1;
@@ -3606,7 +3649,7 @@ static void gui_pause_decode_vram(void) {
     if (!view || !view->chosen) return;
     if (!s_pause_vram_px) s_pause_vram_px = (uint32_t *)malloc(capacity * sizeof(uint32_t));
     if (!s_pause_vram_px) {
-        s_pause_vram.note = "Out of memory for the decoded window.";
+        s_pause_vram.note = NK_UI_STR(RUNTIME_VRAM_NO_MEMORY);
         return;
     }
     window.addr = view->view.addr;
@@ -3623,22 +3666,20 @@ static void gui_pause_decode_vram(void) {
         result = ge_vram_view_decode(view->source == NK_OVERLAY_VRAM_TEXTURE, &window,
                                      s_pause_vram_px, capacity, &width, &height);
     if (result == GE_VRAM_VIEW_TEXTURE_REFUSED) {
-        s_pause_vram.note = "The bound texture cannot be read now: it is outside guest memory, "
-                            "larger than 512 pixels, or a GE capture is running.";
+        s_pause_vram.note = NK_UI_STR(RUNTIME_VRAM_TEXTURE_REFUSED);
         return;
     }
     if (result == GE_VRAM_VIEW_CAPTURE_TEXTURE) {
-        s_pause_vram.note = "This texture is swizzled, uses a palette or is compressed: decode it "
-                            "from the capture's files with nk_cli vram.";
+        s_pause_vram.note = NK_UI_STR(RUNTIME_VRAM_CAPTURE_TEXTURE);
         return;
     }
     if (result == GE_VRAM_VIEW_CAPTURE_LOST) {
-        s_pause_vram.note = "This capture's image file is missing, or changed since it was written.";
+        s_pause_vram.note = NK_UI_STR(RUNTIME_VRAM_CAPTURE_LOST);
         return;
     }
     if (result != GE_VRAM_VIEW_SHOWN) {
-        s_pause_vram.note = view->capture > 0 ? "This window cannot be shown from the capture."
-                                              : "This window cannot be read now.";
+        s_pause_vram.note = view->capture > 0 ? NK_UI_STR(RUNTIME_VRAM_CAPTURE_WINDOW)
+                                              : NK_UI_STR(RUNTIME_VRAM_WINDOW);
         return;
     }
     s_pause_vram_image.width = width;
@@ -3670,7 +3711,8 @@ static void gui_pause_describe_profile(void) {
         if (!sr_perf_top_transitions(direction, &top, 1)) continue;
         snprintf(s_pause_profile_top[direction], sizeof(s_pause_profile_top[direction]),
                  "0x%08X x%llu %s", (unsigned)top.pc, (unsigned long long)top.count, top.reason);
-        p->rows[p->row_count].label = direction ? "Back to AOT" : "To interpreter";
+        p->rows[p->row_count].label = direction ? NK_UI_STR(RUNTIME_PROFILE_TO_AOT)
+                                                : NK_UI_STR(RUNTIME_PROFILE_TO_INTERPRETER);
         p->rows[p->row_count].value = s_pause_profile_top[direction];
         p->row_count++;
     }
@@ -3685,10 +3727,9 @@ static void gui_pause_describe_profile(void) {
         p->bars[p->bar_count][NK_OVERLAY_PROFILE_IDLE] = (float)((double)iv->idle_ns / wall);
         p->bar_count++;
     }
-    p->note = rows ? "The last closed second; the transition PCs cover the whole run. In "
-                     "developer mode F3 shows these rows live."
-          : was_on ? "Resume for a second: the counters close an interval each second."
-                   : "The counters start now. Resume the game, then pause again.";
+    p->note = rows ? NK_UI_STR(RUNTIME_PROFILE_NOTE)
+          : was_on ? NK_UI_STR(RUNTIME_PROFILE_NOTE_WAIT)
+                   : NK_UI_STR(RUNTIME_PROFILE_NOTE_START);
 }
 
 /* The Settings page's Dump textures row (ge_gpu.h, gegpu_texdump_start): on writes the textures
@@ -3709,11 +3750,11 @@ static void gui_pause_texdump(int on) {
     if (unavailable) {
         snprintf(err, sizeof err, "%s", unavailable);
     } else if (!sr_texdump_folder_for_run(dir, sizeof dir)) {
-        snprintf(err, sizeof err, "this run has no user data folder or disc ID");
+        snprintf(err, sizeof err, "%s", NK_UI_STR(RUNTIME_TEXDUMP_NO_FOLDER));
     } else if (gegpu_texdump_start(dir, err, sizeof err)) {
         return;
     }
-    snprintf(s_pause_texdump_note, sizeof s_pause_texdump_note, "Not started: %s.", err);
+    snprintf(s_pause_texdump_note, sizeof s_pause_texdump_note, NK_UI_STR(RUNTIME_TEXDUMP_REFUSED), err);
     fprintf(stderr, "TEX_DUMP: refused (%s)\n", err);
 }
 
@@ -3724,6 +3765,14 @@ static void gui_texdump_at_start(void) {
     const char *v = getenv("SR_TEX_DUMP");
     if (v && strcmp(v, "1") == 0) gui_pause_texdump(1);
 }
+
+/* A mark is for the launcher's problem report, which a one-game Lite build does not have and the
+ * Android app cannot make: the menu offers no mark there. */
+#if defined(SR_LITE_PROFILE) || defined(__ANDROID__)
+#define PAUSE_CAN_MARK false
+#else
+#define PAUSE_CAN_MARK true
+#endif
 
 /* Carries out what the person chose on a page. */
 static void gui_pause_act(NkOverlayAction action) {
@@ -3770,6 +3819,10 @@ static void gui_pause_act(NkOverlayAction action) {
         break;
     case NK_OVERLAY_ACT_SET_RENDER_SCALE:
         gui_pause_render_scale(action.value);
+        s_pause_dirty = 1;
+        break;
+    case NK_OVERLAY_ACT_MARK_PROBLEM:
+        (void)pause_mark_act(action, stderr, sr_display_vcount());
         s_pause_dirty = 1;
         break;
     default:
@@ -3840,6 +3893,8 @@ static int gui_pause_compose(int w, int h, int rgba) {
         model.texdump = gegpu_texdump_row();
         model.texdump_note = s_pause_texdump_note;
         gegpu_texdump_status(&model.texdump_saved, &model.texdump_changing, &model.texdump_stopped);
+        model.can_mark = PAUSE_CAN_MARK;
+        model.mark_written = s_pause_mark_written != 0;
         model.saving = sr_savedata_pause_busy() != 0;
         model.controls = s_pause_controls.rows;
         model.control_count = s_pause_controls.count;
@@ -4431,6 +4486,90 @@ static void selftest_pause_display_rows(void) {
     assert(!pause_display_act(act, selftest_set_fullscreen));
     assert(s_selftest_fullscreen_calls == 2);
     assert(present_cap() == PRESENT_CAP_SCANOUT);
+}
+
+/* "Mark a problem here" (#3404): one choice is one log line with the time, the frame, the play mode
+ * and what went wrong, and one recorder event when the recorder takes the present class. */
+#if defined(SR_FLIGHT_RECORDER_LINKED) && !defined(SR_FLIGHT_RECORDER_STANDALONE)
+#define SELFTEST_MARK_EVENTS 1
+static int s_selftest_mark_class;
+static int s_selftest_mark_events;
+static uint32_t s_selftest_mark_args[4];
+int sr_flight_class_enabled(uint32_t event_class) {
+    return s_selftest_mark_class && event_class == SR_FLIGHT_CLASS_PRESENT;
+}
+void sr_flight_record(uint32_t event_class, uint32_t kind, uint32_t arg0, uint32_t arg1,
+                      uint32_t arg2, uint32_t arg3) {
+    assert(event_class == SR_FLIGHT_CLASS_PRESENT && kind == SR_FLIGHT_KIND_PROBLEM_MARK);
+    s_selftest_mark_events++;
+    s_selftest_mark_args[0] = arg0;
+    s_selftest_mark_args[1] = arg1;
+    s_selftest_mark_args[2] = arg2;
+    s_selftest_mark_args[3] = arg3;
+}
+#endif
+
+#define SELFTEST_ACE_REST \
+    "af=0;text=off;readout=off;notice=off;wide=off;smooth=off;sas=off;tess=off;twin=off"
+
+static void selftest_pause_mark(const char *argv0) {
+    static const struct { int kind; const char *word; const char *ace; const char *mode; } cases[] = {
+        { NK_OVERLAY_MARK_SOUND, "audio", NULL, "authentic" },
+        { NK_OVERLAY_MARK_PICTURE, "video", "v1;" SELFTEST_ACE_REST, "enhanced" },
+        { NK_OVERLAY_MARK_CONTROLS, "input", "v1;tier=ace;" SELFTEST_ACE_REST, "ace" },
+        { NK_OVERLAY_MARK_OTHER, "other", NULL, "authentic" },
+        { NK_OVERLAY_MARK_COUNT, "other", NULL, "authentic" },
+        { -1, "other", NULL, "authentic" },
+    };
+    char path[1024];
+    FILE *log;
+    assert((size_t)snprintf(path, sizeof(path), "%s.mark.log", argv0) < sizeof(path));
+    for (size_t i = 0; i < 2u * sizeof(cases) / sizeof(cases[0]); i++) {
+        const size_t c = i / 2u;
+        const uint32_t frame = 1234u + (uint32_t)i;
+        const uint64_t before = SDL_GetTicksNS() / 1000000u;
+        char line[256], rest[256], word[16], mode[16];
+        int year, month, day, hour, minute, second, end = 0;
+        unsigned long long run_ms;
+        unsigned vblank;
+        g_ace_on = 0;
+        if (cases[c].ace) assert(ace_init_spec(cases[c].ace, NULL));
+#ifdef SELFTEST_MARK_EVENTS
+        s_selftest_mark_class = (int)(i % 2u);
+        s_selftest_mark_events = 0;
+#endif
+        /* The choice as the page sends it. An action of another kind writes and says nothing. */
+        NkOverlayAction act = { NK_OVERLAY_ACT_SET_HUD, cases[c].kind };
+        log = fopen(path, "w");
+        s_pause_mark_written = 0;
+        assert(log && !pause_mark_act(act, log, frame) && !s_pause_mark_written);
+        act.kind = NK_OVERLAY_ACT_MARK_PROBLEM;
+        assert(pause_mark_act(act, log, frame) && s_pause_mark_written);
+        fclose(log);
+        g_ace_on = 0;
+        log = fopen(path, "r");
+        assert(log && fgets(line, sizeof(line), log) && !fgets(rest, sizeof(rest), log));
+        /* A log that takes no more writes is said, never taken for a mark. */
+        assert(pause_mark_act(act, log, frame) && !s_pause_mark_written);
+        fclose(log);
+        assert(sscanf(line, "SR_MARK: problem=%15s utc=%4d-%2d-%2dT%2d:%2d:%2dZ run_ms=%llu vblank=%u "
+                            "mode=%15s%n", word, &year, &month, &day, &hour, &minute, &second, &run_ms,
+                      &vblank, mode, &end) == 10);
+        assert(strcmp(line + end, "\n") == 0);
+        assert(strcmp(word, cases[c].word) == 0 && strcmp(mode, cases[c].mode) == 0);
+        assert(vblank == frame && run_ms >= before && run_ms <= SDL_GetTicksNS() / 1000000u);
+        assert(year >= 2026 && month >= 1 && month <= 12 && day >= 1 && day <= 31 && hour <= 23 &&
+               minute <= 59 && second <= 60);
+#ifdef SELFTEST_MARK_EVENTS
+        assert(s_selftest_mark_events == (int)(i % 2u));
+        if (s_selftest_mark_events) {
+            assert(s_selftest_mark_args[0] == (c < 4u ? (uint32_t)c + 1u : SR_FLIGHT_MARK_OTHER));
+            assert(s_selftest_mark_args[1] == frame && s_selftest_mark_args[2] == (uint32_t)run_ms);
+            assert(s_selftest_mark_args[3] == (cases[c].ace ? (uint32_t)c : 0u));
+        }
+#endif
+    }
+    (void)remove(path);
 }
 
 #ifdef SR_SDL3VK
@@ -7229,6 +7368,7 @@ int main(int argc, char **argv) {
 
     selftest_pacing_changes_while_running();
     selftest_pause_display_rows();
+    selftest_pause_mark(argv[0]);
 #ifdef SR_SDL3VK
     selftest_pause_notice_layout_and_paint(argv[0]);
     selftest_host_paced();

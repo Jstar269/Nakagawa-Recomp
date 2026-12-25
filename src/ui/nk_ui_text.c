@@ -105,7 +105,7 @@ static bool nk_ui_text_fixed_raster(void *user, int font, int px, uint32_t glyph
     if (out != NULL) {
         memset(out, 0, sizeof(*out));
     }
-    return false;
+    return true; /* every glyph is blank */
 }
 
 NkUiTextBackend nk_ui_text_fixed(void) {
