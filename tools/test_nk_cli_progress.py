@@ -8,6 +8,7 @@ from typing import Any
 
 import argparse
 import contextlib
+import errno
 import io
 import json
 import os
@@ -1120,7 +1121,8 @@ class NkCliProgressTests(unittest.TestCase):
         from test_iso_parity import build_plain_mips_elf
 
         refusal = nk_doctor_checks.linux_build_library_gaps(
-            {}, sdl3_gap=lambda: "SDL3 dependency is missing.", vulkan_gaps=lambda _environ: (False, True))
+            {}, sdl3_gap=lambda: "SDL3 dependency is missing.", vulkan_gaps=lambda _environ: (False, True),
+            system_read_only=lambda: False)
         assert refusal is not None
         went_on = title_codegen_plan.PackageRouteError("PACKAGE_INVALID_GAME_NAME", "the planner went on")
         with tempfile.TemporaryDirectory(prefix="nk_cli_libs_test_") as tmpdir:
@@ -1140,6 +1142,7 @@ class NkCliProgressTests(unittest.TestCase):
                     "--game-elf", str(elf), "--output-dir", str(output), *argv_extra,
                 ])
             self.assertFalse(output.exists())
+        self.probed_environ = probes.call_args.args[0] if probes.called else {}
         return status, stderr.getvalue(), probes.called, later.called, refusal
 
     def test_the_planner_refuses_a_linux_build_without_the_development_files_by_name(self) -> None:
@@ -1169,7 +1172,8 @@ class NkCliProgressTests(unittest.TestCase):
         def gaps(sdl3: str | None, vulkan: tuple[bool, bool]) -> str:
             """The refusal, or an empty string when the build may go on."""
             refusal = nk_doctor_checks.linux_build_library_gaps(
-                {}, sdl3_gap=lambda: sdl3, vulkan_gaps=lambda _environ: vulkan)
+                {}, sdl3_gap=lambda: sdl3, vulkan_gaps=lambda _environ: vulkan,
+                system_read_only=lambda: False)
             self.assertIsInstance(refusal, (str, type(None)))
             return str(refusal) if refusal is not None else ""
 
@@ -1184,6 +1188,39 @@ class NkCliProgressTests(unittest.TestCase):
         self.assertNotIn("Vulkan", only_sdl3)
         everything = gaps("missing", (False, False))
         self.assertLessEqual(len(everything) - len("BUILD_LIBRARIES_MISSING: "), 400)
+
+    def test_a_read_only_linux_system_is_sent_to_a_container_for_its_libraries(self) -> None:
+        """#4057: SteamOS or Fedora Silverblue cannot add a distribution package in place."""
+        def gaps(sdl3: str | None, vulkan: tuple[bool, bool]) -> str | None:
+            refusal = nk_doctor_checks.linux_build_library_gaps(
+                {}, sdl3_gap=lambda: sdl3, vulkan_gaps=lambda _environ: vulkan,
+                system_read_only=lambda: True)
+            self.assertIsInstance(refusal, (str, type(None)))
+            return str(refusal) if refusal is not None else None
+
+        self.assertIsNone(gaps(None, (True, True)))
+        refusal = gaps("missing", (False, False))
+        assert refusal is not None
+        for words in ("SDL3's development files", "Vulkan's headers and loader library",
+                      "distrobox", "Build games on a read-only system", "docs/SETUP.md"):
+            self.assertIn(words, refusal)
+        for words in ("libvulkan-dev", "libsdl3-dev"):
+            self.assertNotIn(words, refusal)
+        self.assertLessEqual(len(refusal) - len("BUILD_LIBRARIES_MISSING: "), 400)
+
+    @unittest.skipUnless(sys.platform.startswith("linux"), "asks Linux's own file systems")
+    def test_a_read_only_system_is_told_from_a_folder_this_user_may_not_write(self) -> None:
+        with tempfile.TemporaryDirectory() as folder:
+            self.assertFalse(nk_doctor_checks.linux_system_read_only(folder))
+            self.assertFalse(nk_doctor_checks.linux_system_read_only(folder + "/missing"))
+            with patch("os.statvfs") as mount:
+                mount.return_value.f_flag = os.ST_RDONLY
+                self.assertTrue(nk_doctor_checks.linux_system_read_only(folder))
+            # A read-only btrfs subvolume has no mount flag: only the write check's error tells.
+            for error, read_only in ((errno.EROFS, True), (errno.EACCES, False)):
+                with patch("ctypes.CDLL") as library, patch("ctypes.get_errno", return_value=error):
+                    library.return_value.access.return_value = -1
+                    self.assertIs(nk_doctor_checks.linux_system_read_only(folder), read_only)
 
     def test_the_linux_library_check_does_not_run_on_another_host_or_for_android(self) -> None:
         import title_codegen_plan
@@ -1364,8 +1401,10 @@ class NkCliProgressTests(unittest.TestCase):
         self.assertEqual(tuple(command[4:-1:2]), evals)
         self.assertEqual(command[-1], "nk-vulkan-build-probe")
         # The build's environment as it is (VULKAN_SDK, CC, LDFLAGS are Make's to read), in
-        # the folder whose Makefile the build runs.
-        self.assertEqual(kwargs["env"], environ)
+        # the folder whose Makefile the build runs. Only the language is set: the answer is read
+        # from the linker's English words.
+        self.assertEqual(kwargs["env"], {**environ, "LC_ALL": "C", "LANGUAGE": ""})
+        self.assertNotIn("LC_ALL", environ)
         self.assertEqual(Path(kwargs["cwd"]), ROOT)
         self.assertEqual(probe("NK_VULKAN_HEADER=found\n" + linked, environ, defined,
                                make_command="gmake"), (True, True))
@@ -1461,8 +1500,74 @@ class NkCliProgressTests(unittest.TestCase):
                 patch.object(title_codegen_plan.os, "environ", planner_environ), \
                 patch.object(nk_doctor_checks, "linux_build_library_gaps",
                              return_value=None) as gaps:
-            title_codegen_plan._refuse_missing_build_libraries("host", "gmake")
-        gaps.assert_called_once_with(planner_environ, make_command="gmake")
+            title_codegen_plan._refuse_missing_build_libraries("host", "gmake", "/nk/python3.14")
+        # With the Python the build hands Make: a Linux system may have no `python` command.
+        gaps.assert_called_once_with({**planner_environ, "PYTHON": "/nk/python3.14"},
+                                     make_command="gmake")
+
+    def test_the_planner_checks_the_libraries_with_its_own_python(self) -> None:
+        self._planner_library_check(["--check-build-libraries", "--python-command", "/nk/python3.14"])
+        self.assertEqual(self.probed_environ["PYTHON"], "/nk/python3.14")
+
+    @unittest.skipUnless(sys.platform.startswith("linux"),
+                         "LINUX_ONLY: the Vulkan probe runs the Linux build's own Make and compiler")
+    def test_the_real_library_check_needs_no_python_command(self) -> None:
+        """Ubuntu 24.04 has no `python` command. Make runs its tools with $(PYTHON), so without
+        the planner's Python every new game build was refused."""
+        import shutil
+        import title_codegen_plan
+
+        with self._loader_stand_in() as environ:
+            commands = Path(environ["VULKAN_SDK"]) / "commands"
+            commands.mkdir()
+            for folder in environ["PATH"].split(os.pathsep):
+                for tool in Path(folder).glob("*"):
+                    if tool.name not in ("python", "python3") and not (commands / tool.name).is_symlink():
+                        (commands / tool.name).symlink_to(tool)
+            environ["PATH"] = str(commands)
+            self.assertIsNone(shutil.which("python", path=environ["PATH"]))
+            with patch.dict(os.environ, environ, clear=True), \
+                    patch.object(nk_doctor_checks, "linux_sdl3_gap", return_value=None):
+                title_codegen_plan._refuse_missing_build_libraries("host", None, sys.executable)
+
+    @unittest.skipUnless(sys.platform.startswith("linux"),
+                         "LINUX_ONLY: the Vulkan probe runs the Linux build's own Make and compiler")
+    def test_the_real_vulkan_probe_reads_a_translated_linker(self) -> None:
+        """binutils prints in the desktop's language. The compiler here is the real one, its words
+        put into German unless the caller asks for the C locale, as gettext decides it."""
+        with self._loader_stand_in() as environ:
+            compiler = Path(environ["VULKAN_SDK"]) / "gcc"
+            compiler.write_text(
+                "#!/bin/sh\n"
+                f"real='{environ.get('CC') or 'gcc'}'\n"
+                'if [ "$LC_ALL" = C ] && [ -z "$LANGUAGE" ]; then exec $real "$@"; fi\n'
+                "$real \"$@\" 2>&1 | "
+                "sed 's/: reference to /: Referenz auf /; s/: definition of /: Definition von /'\n",
+                encoding="ascii")
+            compiler.chmod(0o755)
+            environ.update(CC=str(compiler), LC_ALL="de_DE.UTF-8", LANGUAGE="de", PYTHON=sys.executable)
+            self.assertEqual(nk_doctor_checks.linux_vulkan_gaps(environ), (True, True))
+
+    @contextlib.contextmanager
+    def _loader_stand_in(self):
+        """An environment whose VULKAN_SDK holds a stand-in header and loader library."""
+        import shutil
+
+        compiler = os.environ.get("CC") or "gcc"
+        if shutil.which("make") is None or shutil.which(compiler) is None:
+            self.skipTest("TOOLCHAIN_MISSING: the Vulkan probe needs make and a C compiler")
+        with tempfile.TemporaryDirectory(prefix="nk_cli_vulkan_test_") as tmpdir:
+            sdk = Path(tmpdir)
+            (sdk / "lib").mkdir()
+            (sdk / "include" / "vulkan").mkdir(parents=True)
+            (sdk / "include" / "vulkan" / "vulkan.h").write_text("/* scratch */\n", encoding="ascii")
+            subprocess.run([compiler, "-shared", "-fPIC", "-x", "c", "-", "-o",
+                            str(sdk / "lib" / "libvulkan_nk_4053.so")],
+                           input="void *vkGetInstanceProcAddr(void *i, const char *n) "
+                                 "{ (void)i; (void)n; return 0; }\n", text=True, check=True)
+            environ = {name: value for name, value in os.environ.items()
+                       if name not in {"PYTHON", "LDFLAGS", "CFLAGS"}}
+            yield {**environ, "VULKAN_SDK": str(sdk), "LIBS": "-lvulkan_nk_4053 -lm"}
 
     @unittest.skipUnless(sys.platform.startswith("linux"),
                          "LINUX_ONLY: the Vulkan probe runs the Linux build's own Make and compiler")

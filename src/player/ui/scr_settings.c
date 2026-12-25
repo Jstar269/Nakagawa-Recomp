@@ -67,6 +67,7 @@ static bool settings_storage_row(NkUi *ui, NkUiId row_id, NkUiId id, const char 
                         NK_UI_TYPE_BODY_S, nk_ui_theme(ui)->muted);
         nk_ui_spacer(ui, row_id + 2u, sizing_grow(), sizing_fixed(1.0f));
         activated = nk_ui_button_between(ui, id, button, NK_UI_BUTTON_SMALL, up, down);
+        access_row(ui, id, line, NULL, button);
         nk_ui_end_container(ui);
     }
     return activated;
@@ -101,6 +102,7 @@ static bool settings_row(NkUi *ui, uint32_t k, NkUiId button, const char *name,
     pressed = value == NULL || button == PLAYER_UI_ID_SETTINGS_LAUNCHER_MUSIC
         ? nk_ui_toggle(ui, button, value, on, flags)
         : nk_ui_button(ui, button, value, flags);
+    access_row(ui, button, name, value, NULL);
     nk_ui_end_container(ui);
     return pressed;
 }
@@ -123,6 +125,7 @@ static void settings_level_row(NkUi *ui, uint32_t k, const char *name, const cha
             nk_ui_end_container(ui);
         }
         if (nk_ui_button(ui, down, NK_UI_STR(SETTINGS_DECREASE), NK_UI_BUTTON_SMALL)) *result = settings_op(down_op);
+        access_row(ui, down, name, value, NK_UI_STR(SHARED_ACCESS_DECREASE));
         cell.width = sizing_fixed(52.0f);
         cell.align_x = NK_UI_ALIGN_CENTER;
         if (nk_ui_begin_container(ui, base + 3u, &cell, NULL)) {
@@ -130,6 +133,7 @@ static void settings_level_row(NkUi *ui, uint32_t k, const char *name, const cha
             nk_ui_end_container(ui);
         }
         if (nk_ui_button(ui, up, NK_UI_STR(SETTINGS_INCREASE), NK_UI_BUTTON_SMALL)) *result = settings_op(up_op);
+        access_row(ui, up, name, value, NK_UI_STR(SHARED_ACCESS_INCREASE));
     }
     nk_ui_end_container(ui);
 }
@@ -882,11 +886,21 @@ static void settings_updates(NkUi *ui, const PlayerUiSettingsModel *model, float
                     break;
                 case PLAYER_UI_UPDATE_IDLE:
                 case PLAYER_UI_UPDATE_CURRENT:
-                case PLAYER_UI_UPDATE_FAILED:
+                case PLAYER_UI_UPDATE_FAILED: {
+                    /* A failed install leaves the checked ZIP, to install again or to
+                       unpack by hand. */
+                    const bool still_downloaded = step == PLAYER_UI_UPDATE_FAILED &&
+                        model->update_failed_step == PLAYER_UI_UPDATE_INSTALLING &&
+                        model->update_folder && model->update_folder[0];
+                    if (still_downloaded &&
+                        nk_ui_button(ui, PLAYER_UI_ID_UPDATE_INSTALL, NK_UI_STR(SETTINGS_INSTALL),
+                                     NK_UI_BUTTON_PRIMARY)) {
+                        *result = settings_op(PLAYER_UI_SETTINGS_INSTALL_UPDATE);
+                    }
                     if (nk_ui_button(ui, PLAYER_UI_ID_UPDATE_CHECK,
                                      step == PLAYER_UI_UPDATE_IDLE ? NK_UI_STR(SETTINGS_CHECK_FOR_UPDATES)
                                                                    : NK_UI_STR(SETTINGS_CHECK_AGAIN),
-                                     NK_UI_BUTTON_PRIMARY)) {
+                                     still_downloaded ? 0u : NK_UI_BUTTON_PRIMARY)) {
                         *result = settings_op(PLAYER_UI_SETTINGS_CHECK_UPDATES);
                     }
                     /* A refused download still has its release page, where the
@@ -897,14 +911,12 @@ static void settings_updates(NkUi *ui, const PlayerUiSettingsModel *model, float
                         nk_ui_button(ui, PLAYER_UI_ID_UPDATE_PAGE, NK_UI_STR(SETTINGS_OPEN_RELEASE_PAGE), 0u)) {
                         *result = settings_op(PLAYER_UI_SETTINGS_OPEN_RELEASE_PAGE);
                     }
-                    /* A failed install leaves the checked ZIP to unpack by hand. */
-                    if (step == PLAYER_UI_UPDATE_FAILED &&
-                        model->update_failed_step == PLAYER_UI_UPDATE_INSTALLING &&
-                        model->update_folder && model->update_folder[0] &&
+                    if (still_downloaded &&
                         nk_ui_button(ui, PLAYER_UI_ID_UPDATE_FOLDER, NK_UI_STR(SETTINGS_OPEN_FOLDER), 0u)) {
                         *result = settings_op(PLAYER_UI_SETTINGS_OPEN_UPDATE_FOLDER);
                     }
                     break;
+                }
                 default:
                     break;
             }
@@ -1114,6 +1126,10 @@ static bool settings_enhanced_row_begin(NkUi *ui, NkUiId id, const char *name, c
     name_style.wrap = false;
     if (name_limit < 40.0f) name_limit = 40.0f;
     nk_ui_register_button_between(ui, id, flags, up, down);
+    /* The whole name, and in a blank row too: focus can stand on it. */
+    nk_ui_access_set(ui, id, name);
+    if (experimental) nk_ui_access_add(ui, id, NK_UI_STR(ADAPTER_EXPERIMENTAL));
+    nk_ui_access_add(ui, id, tag);
     if (!nk_ui_begin_container(ui, id, &row, &style)) return false;
     if (focused) nk_ui_focus_ring(ui, id, NK_UI_RADIUS_CONTROL);
     if (!blank) {
@@ -1223,6 +1239,7 @@ static bool settings_enhanced_step_row(NkUi *ui, NkUiId id, const char *name, co
                                      blank, height)) {
         return false;
     }
+    nk_ui_access_add(ui, id, value);
     if (!blank) *step = settings_enhanced_stepper(ui, id, value, box_width, false, false);
     nk_ui_end_container(ui);
     focused = nk_ui_button_focused(ui, id);
@@ -1369,6 +1386,15 @@ static bool settings_enhanced_part_row(NkUi *ui, const PlayerUiSettingsModel *mo
                                      blank, height)) {
         return false;
     }
+    if (toggle) {
+        nk_ui_access_switch(ui, id, row->stored_on);
+    } else {
+        nk_ui_access_add(ui, id, settings_enhanced_part_label(row, title, selected));
+    }
+    if (row->disabled) {
+        nk_ui_access_dim(ui, id);
+        nk_ui_access_add(ui, id, row->disabled_reason);
+    }
     if (blank) {
         /* nothing: see settings_enhanced_row_blank */
     } else if (toggle) {
@@ -1440,6 +1466,8 @@ static bool settings_enhanced_action_row(NkUi *ui, NkUiId id, const char *name,
         return false;
     }
     focused = nk_ui_button_focused(ui, id);
+    nk_ui_access_add(ui, id, value);
+    nk_ui_access_add(ui, id, action);
     if (blank) {
         nk_ui_end_container(ui);
         if (nk_ui_take_activation(ui, id)) *result = settings_op(op);
@@ -2169,6 +2197,7 @@ static void settings_ace(NkUi *ui, const PlayerUiSettingsModel *model, float inn
         first_row = PLAYER_UI_ID_SETTINGS_TEXPACK_CHOOSE;
     }
     ++tab_rows[PLAYER_UI_ENHANCED_GROUP_MOTION];
+    if (model->render_scale_value != NULL) ++tab_rows[PLAYER_UI_ENHANCED_GROUP_PICTURE];
     if (model->texpack_row) {
         tab_rows[PLAYER_UI_ENHANCED_GROUP_PICTURE] += model->texpack_chosen ? 2 : 1;
     }
@@ -2364,6 +2393,31 @@ static void settings_ace(NkUi *ui, const PlayerUiSettingsModel *model, float inn
                             }
                             if (step != 0 || activated) {
                                 *result = settings_op(PLAYER_UI_SETTINGS_TOGGLE_PACING);
+                            }
+                            settings_enhanced_list_added(&placed, id, focused);
+                        }
+                        if (active_group == PLAYER_UI_ENHANCED_GROUP_PICTURE &&
+                            model->render_scale_value != NULL) {
+                            const NkUiId id = PLAYER_UI_ID_SETTINGS_TITLE_RENDER_SCALE;
+                            int step = 0;
+                            bool activated = false;
+                            bool focused;
+                            settings_enhanced_list_divider(ui, &placed);
+                            focused = settings_enhanced_step_row(
+                                ui, id, NK_UI_STR(SETTINGS_TITLE_RENDER_SCALE), model->render_scale_value,
+                                row_width, box_width, placed.listed == 0 ? active_tab_id : 0u, 0u,
+                                settings_enhanced_row_blank(ui, &window, placed.listed, id),
+                                row_height, &step, &activated);
+                            if (focused) {
+                                settings_enhanced_control_detail(
+                                    &detail, NK_UI_STR(SETTINGS_TITLE_RENDER_SCALE), model->render_scale_value,
+                                    NK_UI_STR(SETTINGS_TITLE_RENDER_SCALE_EXPLANATION), NULL,
+                                    NK_UI_STR(SETTINGS_THIS_GAME));
+                                have_detail = true;
+                            }
+                            if (step != 0 || activated) {
+                                *result = settings_op(PLAYER_UI_SETTINGS_STEP_RENDER_SCALE);
+                                result->choice_index = step < 0 ? -1 : 1;
                             }
                             settings_enhanced_list_added(&placed, id, focused);
                         }
@@ -2628,6 +2682,9 @@ static bool settings_online_play_row(NkUi *ui, NkUiId id, const char *name, cons
                           : focused || nk_ui_hovered(ui, id) ? theme->surface_high : 0u;
     }
     nk_ui_register_button_between(ui, id, 0u, up, down);
+    access_row(ui, id, name, host, chip);
+    if (current) nk_ui_access_add(ui, id, NK_UI_STR(SETTINGS_CURRENT));
+    nk_ui_access_add(ui, id, note);
     if (!nk_ui_begin_container(ui, id, &row, &style)) return false;
     if (focused) nk_ui_focus_ring(ui, id, NK_UI_RADIUS_CONTROL);
     if (!blank) {
@@ -2680,6 +2737,7 @@ static bool settings_online_play_port(NkUi *ui, const char *label, NkUiId up, Nk
         NkUiLayout blank = layout_make(NK_UI_LAYOUT_ROW, sizing_fixed(rect.w),
                                        sizing_fixed(height), 0.0f);
         nk_ui_register_button_between(ui, id, 0u, up, down);
+        nk_ui_access_set(ui, id, label);
         if (nk_ui_begin_container(ui, id, &blank, NULL)) nk_ui_end_container(ui);
         return settings_online_play_take(ui, id);
     }
@@ -3617,6 +3675,8 @@ static void settings_dialog(NkUi *ui, const PlayerUiSettingsModel *model, float 
                             NK_UI_TYPE_BODY, theme->paper);
             nk_ui_text_role(ui, SET_ID_TEXT + 0x782u, nickname_line, NK_UI_TYPE_BODY_S,
                             theme->paper);
+            nk_ui_text_role(ui, SET_ID_TEXT + 0x792u, NK_UI_STR(SETTINGS_ONLINE_CONSENT_NAME_MARK),
+                            NK_UI_TYPE_BODY_S, theme->paper);
             nk_ui_text_role(ui, SET_ID_TEXT + 0x783u,
                             NK_UI_STR(SETTINGS_ONLINE_CONSENT_GAME_ID),
                             NK_UI_TYPE_BODY_S, theme->paper);
@@ -3648,6 +3708,10 @@ static void settings_dialog(NkUi *ui, const PlayerUiSettingsModel *model, float 
                             model->online_play_list_downloadable
                                 ? NK_UI_STR(SETTINGS_ONLINE_CONSENT_SERVER_LIST_FETCH)
                                 : NK_UI_STR(SETTINGS_ONLINE_CONSENT_SERVER_LIST_SHIPPED),
+                            NK_UI_TYPE_BODY_S, theme->paper);
+            /* Also where this player can't ask now (no libcurl, say): the answer still holds on
+               the day it can (#5842). */
+            nk_ui_text_role(ui, SET_ID_TEXT + 0x791u, NK_UI_STR(SETTINGS_ONLINE_CONSENT_PLAYER_COUNT),
                             NK_UI_TYPE_BODY_S, theme->paper);
             nk_ui_text_role(ui, SET_ID_TEXT + 0x78Bu,
                             NK_UI_STR(SETTINGS_ONLINE_CONSENT_UNSHARED_DATA),

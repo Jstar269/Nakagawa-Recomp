@@ -128,7 +128,10 @@ ahead of time without a load address and laid out only when the game loads it
   entry with no argument, and an entry that ends with `sceKernelExitDeleteThread` has
   ended: its exit status is the status word (uOFW, not measured). Stop keeps the image and export authority loaded. Unload
   unbinds dispatch/fetch authority and stale code, unlinks exports and imports, and
-  frees the image. PSP-3000 measurement #1106
+  frees the image. When two resident modules export one NID, each keeps its own
+  registration: a second provider that is only loaded, fails to start or unloads leaves
+  the running one linked (#5333). Of two started providers the later loaded one answers,
+  which is not measured. PSP-3000 measurement #1106
   shows module-owned waiters and kernel objects can survive unload, so they remain
   intact; a ready/running continuation into the image is refused with a named
   synthetic `NOT_IMPLEMENTED` result. `sceKernelSelfStopUnloadModule` runs the same
@@ -321,6 +324,9 @@ two can be compared call by call (#2148). The check is the `SR_MODE_COSIM` lane 
 - **Scope.** COSIM is off by default and is selected only through the C API, so only the
   synthetic selftest (`domain-mode-selftest`) runs it. Running it on a title needs a build
   with `--lle-import-seam` and started-module exports in the registry, which is not done.
+  Every selftest case that must match first runs with a wrong HLE return value and a wrong HLE
+  store. Both must be reported as differences, and the output says so (`cosim control`);
+  `tools/test_domain_mode.py` refuses a match accepted without them (#3911).
   A match proves only the compared call with those inputs. A difference is evidence for fixing the
   handler or for moving the library to LLE, not a hardware result.
 

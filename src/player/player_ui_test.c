@@ -2000,6 +2000,28 @@ bool player_ui_test_fail_report_thread_create(void) {
     return flag != NULL && flag[0] == '1';
 }
 
+/* NK_UI_TEST_UPDATE_BLOCK_INSTALL=1: a folder that is not Nakagawa's stands where the downloaded
+   file would unpack, until the install that meets it has failed. */
+static void player_ui_test_block_install(const PlayerApp *app) {
+    const char *flag = getenv("NK_UI_TEST_UPDATE_BLOCK_INSTALL");
+    const char *zip = app->update.zip_path;
+    const char *end = strstr(zip, ".tar.gz");
+    char folder[NK_MAX_PATH];
+    bool done;
+    if (flag == NULL || flag[0] != '1' ||
+        (app->update.phase != PLAYER_UPDATE_DOWNLOADED && app->update.phase != PLAYER_UPDATE_FAILED)) {
+        return;
+    }
+    if (end == NULL) end = strstr(zip, ".zip");
+    done = end != NULL && snprintf(folder, sizeof(folder), "%.*s.partial", (int)(end - zip), zip) <
+                              (int)sizeof(folder);
+    if (done) {
+        done = app->update.phase == PLAYER_UPDATE_DOWNLOADED ? nk_platform_mkdir_p(folder)
+                                                             : nk_platform_remove_empty_dir(folder);
+    }
+    if (!done) fprintf(stderr, "[PLAYER_UI_TEST] the install could not be blocked or unblocked\n");
+}
+
 void player_ui_test_report_update_phase(const PlayerUiTest *t, const PlayerApp *app) {
     static PlayerUpdatePhase reported = PLAYER_UPDATE_IDLE;
     static PlayerReportPhase reported_report = PLAYER_REPORT_IDLE;
@@ -2029,6 +2051,7 @@ void player_ui_test_report_update_phase(const PlayerUiTest *t, const PlayerApp *
                app->update.zip_path[0] ? app->update.zip_path : "none",
                app->update.install_dir[0] ? app->update.install_dir : "none");
         fflush(stdout);
+        player_ui_test_block_install(app);
         /* NK_UI_TEST_UPDATE_CHANGE_ZIP=append or remove: what happens to the downloaded file
            between its check and Install. */
         const char *change = getenv("NK_UI_TEST_UPDATE_CHANGE_ZIP");
@@ -3440,6 +3463,48 @@ static bool player_adhoc_list_test_open(void *context, const char *url, const ch
 
 PackageHttpOpen player_ui_test_adhoc_list_transport(void) {
     return player_adhoc_list_test_open;
+}
+
+/* NK_UI_TEST_ADHOC_STATUS_READ_MS: a server that takes this long for each 16 bytes. The close says
+   how much of the file was read, so a test sees whether the player ended the request. */
+static bool player_adhoc_status_test_read(void *context, unsigned char *buffer, size_t capacity,
+                                          size_t *bytes_read) {
+    const char *slow = getenv("NK_UI_TEST_ADHOC_STATUS_READ_MS");
+    if (slow) {
+        SDL_Delay((Uint32)strtoul(slow, NULL, 10));
+        if (capacity > 16u) capacity = 16u;
+    }
+    return player_update_test_read(context, buffer, capacity, bytes_read);
+}
+
+static void player_adhoc_status_test_close(void *context) {
+    PlayerUpdateTestResponse *response = (PlayerUpdateTestResponse *)context;
+    printf("[PLAYER_UI_TEST] adhoc_status_closed whole=%d\n", feof(response->file) ? 1 : 0);
+    fflush(stdout);
+    player_update_test_close(context);
+}
+
+/* The servers' player counts (#5842): NK_UI_TEST_ADHOC_STATUS_DIR holds one made-up status file per
+   host, named as the host. A host without one does not answer; nothing goes online. */
+static bool player_adhoc_status_test_open(void *context, const char *url, const char *allowed_hosts,
+                                          PackageHttpResponse *out) {
+    const char *dir = getenv("NK_UI_TEST_ADHOC_STATUS_DIR");
+    char path[NK_MAX_PATH];
+    (void)context;
+    printf("[PLAYER_UI_TEST] adhoc_status_request=%s\n", url ? url : "(none)");
+    fflush(stdout);
+    if (!package_builder_url_allowed(url, allowed_hosts) || !dir || !dir[0]) return false;
+    if (snprintf(path, sizeof(path), "%s/%s", dir, allowed_hosts) >= (int)sizeof(path) ||
+        !nk_platform_file_exists(path) || !player_ui_test_file_response(path, url, out)) {
+        return false;
+    }
+    out->read = player_adhoc_status_test_read;
+    out->close = player_adhoc_status_test_close;
+    return true;
+}
+
+PackageHttpOpen player_ui_test_adhoc_status_transport(void) {
+    return player_adhoc_status_test_open;
 }
 
 /* NK_UI_TEST_ADHOC_LIST_NO_TRANSPORT: the player starts as a build with no HTTPS transport does
