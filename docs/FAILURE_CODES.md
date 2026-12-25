@@ -492,6 +492,7 @@ Do not rename, remove or rewrite modules in the original image.
 | `UPDATE_CHECKSUM_WRONG_FILE` | player | The release's checksum file is for another file than this system's download. |
 | `UPDATE_DOWNLOAD_CANCELLED` | player | The update download was cancelled. |
 | `UPDATE_DOWNLOAD_REMOVED` | player | The checked download is no longer in its folder. |
+| `UPDATE_GITHUB_REFUSED` | player | GitHub answered with an error, such as HTTP 403 or 429 after too many requests from one address, or a server error. Try again later. |
 | `UPDATE_HASH_MISMATCH` | player | The download did not match the release's SHA-256, when it arrived or when it was checked again at Install. Nakagawa deletes it; when it cannot, the message does not say so. Nothing is installed. |
 | `UPDATE_INCOMPLETE_DOWNLOAD` | player | The download is not the size the release lists. |
 | `UPDATE_INSTALLED_BY_SETUP` | player | This copy was installed with Setup, so it updates by running the new release's Setup. |
@@ -502,7 +503,7 @@ Do not rename, remove or rewrite modules in the original image.
 | `UPDATE_INSTALL_LEFTOVER_IN_USE` | player | An interrupted install's unpack folder could not be removed; something has it open. |
 | `UPDATE_INSTALL_MOVE_FAILED` | player | The new version could not be moved into place. |
 | `UPDATE_INSTALL_NOT_WRITABLE` | player | The install folder is not writable. |
-| `UPDATE_INSTALL_PATH` | player | The folder for the new version has too long a path. |
+| `UPDATE_INSTALL_PATH` | player | The path of the new version's folder, or of a file in it, is too long. |
 | `UPDATE_NO_RELEASES` | player | GitHub lists no release. |
 | `UPDATE_NO_SIGNING_KEY` | player | This build does not carry both update signing keys, so it fetches no update. |
 | `UPDATE_NO_WINDOWS_ZIP` | player | The release has no download for this system (the Windows ZIP, or the Linux archive; the code keeps its first name). |
