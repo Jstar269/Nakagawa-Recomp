@@ -2724,6 +2724,20 @@ class UninstallTests(unittest.TestCase):
         self.assertEqual(sorted(Path(kept).name for kept in summary["kept"]),
                          ["data", "portable.txt"])
 
+    def test_portable_data_stays_when_the_marker_was_set_aside(self):
+        """#5576: docs/SETUP.md says to set portable.txt aside to leave portable mode. The uninstall
+        then took bin/ whole, with the saves in it."""
+        save = self.dest / "bin" / "data" / "saves" / "UCUS00000.sav"
+        save.parent.mkdir(parents=True)
+        save.write_bytes(b"save")
+        planned = stage_install.uninstall(self.dest, dry_run=True)
+        self.assertEqual([Path(kept).name for kept in planned["kept"]], ["data"])
+        summary = stage_install.uninstall(self.dest)
+        self.assertEqual(save.read_bytes(), b"save")
+        self.assertEqual([Path(kept).name for kept in summary["kept"]], ["data"])
+        self.assertFalse((self.dest / "bin" / "nakagawa_player.exe").exists())
+        self.assertTrue((self.dest / stage_install.MARKER).is_file())
+
     def test_portable_keep_names_follow_host_case_rules(self):
         current = self.dest / "bin"
         old = self.dest / "bin.old"

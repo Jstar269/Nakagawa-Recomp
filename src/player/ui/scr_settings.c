@@ -692,7 +692,7 @@ static void settings_updates(NkUi *ui, const PlayerUiSettingsModel *model, float
                                nk_ui_text_clamp(ui, model->update_notes, &text, inner - 32.0f, 4),
                                &text);
                 }
-                if (model->update_page_url && model->update_page_url[0]) {
+                if (!model->update_distrusted && model->update_page_url && model->update_page_url[0]) {
                     nk_ui_text_role(ui, SET_ID_TEXT + 0xD5u, model->update_page_url,
                                     NK_UI_TYPE_CAPTION, theme->dim);
                 }
@@ -851,7 +851,8 @@ static void settings_updates(NkUi *ui, const PlayerUiSettingsModel *model, float
                                      NK_UI_BUTTON_PRIMARY)) {
                         *result = settings_op(PLAYER_UI_SETTINGS_DOWNLOAD_UPDATE);
                     }
-                    if (nk_ui_button(ui, PLAYER_UI_ID_UPDATE_PAGE, NK_UI_STR(SETTINGS_OPEN_RELEASE_PAGE),
+                    if (!model->update_distrusted &&
+                        nk_ui_button(ui, PLAYER_UI_ID_UPDATE_PAGE, NK_UI_STR(SETTINGS_OPEN_RELEASE_PAGE),
                                      model->update_can_download ? 0u : NK_UI_BUTTON_PRIMARY)) {
                         *result = settings_op(PLAYER_UI_SETTINGS_OPEN_RELEASE_PAGE);
                     }
@@ -889,7 +890,7 @@ static void settings_updates(NkUi *ui, const PlayerUiSettingsModel *model, float
                         *result = settings_op(PLAYER_UI_SETTINGS_CHECK_UPDATES);
                     }
                     /* A refused download still has its release page, where the
-                       user can download it by hand, unless the refusal says not to. */
+                       user can download it by hand, unless its files were refused. */
                     if (step == PLAYER_UI_UPDATE_FAILED && !model->update_distrusted &&
                         model->update_failed_step == PLAYER_UI_UPDATE_DOWNLOADING &&
                         model->update_page_url && model->update_page_url[0] &&
@@ -3616,6 +3617,8 @@ static void settings_dialog(NkUi *ui, const PlayerUiSettingsModel *model, float 
                             NK_UI_TYPE_BODY, theme->paper);
             nk_ui_text_role(ui, SET_ID_TEXT + 0x782u, nickname_line, NK_UI_TYPE_BODY_S,
                             theme->paper);
+            nk_ui_text_role(ui, SET_ID_TEXT + 0x792u, NK_UI_STR(SETTINGS_ONLINE_CONSENT_NAME_MARK),
+                            NK_UI_TYPE_BODY_S, theme->paper);
             nk_ui_text_role(ui, SET_ID_TEXT + 0x783u,
                             NK_UI_STR(SETTINGS_ONLINE_CONSENT_GAME_ID),
                             NK_UI_TYPE_BODY_S, theme->paper);
@@ -3647,6 +3650,10 @@ static void settings_dialog(NkUi *ui, const PlayerUiSettingsModel *model, float 
                             model->online_play_list_downloadable
                                 ? NK_UI_STR(SETTINGS_ONLINE_CONSENT_SERVER_LIST_FETCH)
                                 : NK_UI_STR(SETTINGS_ONLINE_CONSENT_SERVER_LIST_SHIPPED),
+                            NK_UI_TYPE_BODY_S, theme->paper);
+            /* Also where this player can't ask now (no libcurl, say): the answer still holds on
+               the day it can (#5842). */
+            nk_ui_text_role(ui, SET_ID_TEXT + 0x791u, NK_UI_STR(SETTINGS_ONLINE_CONSENT_PLAYER_COUNT),
                             NK_UI_TYPE_BODY_S, theme->paper);
             nk_ui_text_role(ui, SET_ID_TEXT + 0x78Bu,
                             NK_UI_STR(SETTINGS_ONLINE_CONSENT_UNSHARED_DATA),

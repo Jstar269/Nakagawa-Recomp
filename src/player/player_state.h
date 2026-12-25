@@ -589,6 +589,9 @@ typedef struct {
     /* Ask GitHub for a newer version once each time the player starts. Off until
        the user turns it on (AGENTS.md section 5; the button needs no switch). */
     bool check_updates_at_start;
+    /* "Tell me when a newer version is out?" was answered, or the switch above was used
+       (#5840), so the question is asked once. Missing in a file reads as not asked. */
+    bool update_question_asked;
     /* Discord status (#2259): while a game runs, the Discord app on this PC shows its title,
        play mode and elapsed time. Off by default (owner decision 2026-11-08); it cannot be
        turned on while the build has no Discord application ID (nk_discord_available). */
@@ -646,8 +649,15 @@ typedef struct {
     char zip_path[NK_MAX_PATH];
     NkUpdateArchiveIdentity archive_identity;
     char install_dir[NK_MAX_PATH];
+    /* The release whose files were refused (nk_update_error_distrusts_release), by its tag,
+       until a download of it passes the check or the player closes. Never saved. */
+    char refused_tag[sizeof(((NkUpdateRelease *)0)->tag)];
     NkUpdateError error;
 } PlayerUpdateState;
+
+/* Whether the release the Updates page shows is the refused one: the page then offers no
+   release page and no address, while Download and Check again stay. */
+bool player_update_release_refused(const PlayerUpdateState *update);
 
 /* Settings > Problem report (#1849): `python tools/nk_cli.py report` writes a redacted
    bundle on this PC. The page lists what it would contain, then writes it on a click.
@@ -1397,6 +1407,10 @@ struct PlayerApp {
        page's last notice (what changed and when it applies), empty when none. */
     char online_play_card_server[NK_ADHOC_SERVER_MAX_LEN + 1u];
     char online_play_notice[256];
+    /* The settings file's answer to the card is from before PLAYER_ONLINE_PLAY_CARD: Online play
+       read as off, and the next visit to its page opens the card (player_app_online_play_ask_again).
+       Saved with the settings, in later sessions too, until the card was shown. */
+    bool online_play_ask_again;
     /* The picker's list (main.c): PPSSPP's, downloaded this session only with Online play on,
        else the copy shipped with the player; and where it came from. Kept in memory only. */
     NkAdhocServerList online_play_list;
@@ -1404,6 +1418,9 @@ struct PlayerApp {
     bool online_play_list_live;     /* the downloaded list, not the shipped copy */
     bool online_play_list_downloadable; /* this build has a transport for it (main.c, at start) */
     bool online_play_list_busy;     /* a download is running */
+    /* What the server said of how many people play (main.c, #5842); NULL while Online play is
+       off or its card did not say so. */
+    const NkAdhocCountBoard *online_counts;
     /* The console ID the page shows (main.c reads it on opening the page), and the last
        New console ID's result. */
     char online_play_console_id[24];
@@ -1427,6 +1444,9 @@ struct PlayerApp {
     /* A named boundary before first_frame, while the title process can still be alive. */
     char startup_stop[sizeof(((GameRecord *)0)->last_startup_stop)];
     bool startup_stop_open_page;
+    /* The last SEMANTIC_BOUNDARY code before the first frame. The runtime writes such a line for
+       an error it returns to the game too, so it names the stop only once the run has failed. */
+    char startup_reason[sizeof(((GameRecord *)0)->last_startup_stop)];
     bool stalled_game_notice_visible;
     bool stalled_game_notice_dismissed;
     bool stalled_game_notice_raise_requested;
@@ -1621,6 +1641,9 @@ struct PlayerApp {
        or scripted run shows the page it names. Memory only: nickname_asked and settings.json
        are left as they are. */
     bool nickname_prompt_held;
+    /* The same for the question about newer versions (#5840), also where this player cannot
+       check for updates. */
+    bool update_question_held;
     /* Why the library shows no saved games although library.json exists (a newer
      * player wrote it), or an empty string. Shown on the Library screen. */
     char library_notice[192];
@@ -1835,7 +1858,7 @@ typedef enum {
     PLAYER_REMOVAL_KIND_COUNT
 } PlayerRemovalKind;
 
-/* The fixed paths (eleven folders and the import record, twelve at most) and the
+/* The fixed paths (thirteen folders and the import record, fourteen at most) and the
    title's enhanced builds, one folder per variant left in packages/. */
 #define PLAYER_REMOVAL_PATH_CAP 32
 
@@ -2291,7 +2314,7 @@ typedef struct {
     const char *title_name;
     const char *disc_id;
     const char *disc_version;
-    const char *version;      /* "v0.0.4 (commit 3efc890)" */
+    const char *version;      /* "v0.1.0 (commit 3efc890)" */
     const char *platform;     /* player_platform_name() */
     const char *problem;      /* the named boundary or stop code; "" from a title page */
 } PlayerReportFacts;
@@ -3590,6 +3613,11 @@ void player_app_rebuild_banner_dismiss(PlayerApp *app);
    taken: the answer returns false and the prompt stays. */
 bool player_app_nickname_prompt_visible(const PlayerApp *app);
 bool player_app_nickname_prompt_answer(PlayerApp *app, const char *nickname);
+/* "Tell me when a newer version is out?" (#5840): asked once, on the library, after the
+   nickname prompt; not while a game or a build runs, nor when Check at start is on. Yes turns
+   Check at start on; the caller then starts the check. Anything else leaves it off. */
+bool player_app_update_question_visible(const PlayerApp *app);
+void player_app_update_question_answer(PlayerApp *app, bool yes);
 /* Settings > Nickname: saves a new nickname at once. A value nk_nickname_valid
    refuses changes nothing and returns false, so the old nickname stays. */
 bool player_app_set_nickname(PlayerApp *app, const char *nickname);
@@ -3952,12 +3980,15 @@ void player_app_close_achievements_sign_in(PlayerApp *app);
  * decision 2026-11-20): an unlock is earned only in the game as released. Cheats on (the stored
  * switch or this session's --cheats) or a launch with the title's 60 FPS game-logic package,
  * which changes the game's speed, turn it off for that launch: no achievement set is loaded and
- * no frame is evaluated. The text says so in the UI. Presentation-only parts (filtering,
+ * no frame is evaluated. So does a title file that loads the game below PSP user memory, where an
+ * achievement's PSP addresses are not the game's (#5659). The text says so in the UI. Presentation-only parts (filtering,
  * upscaling, widescreen, smooth motion, frame pacing) change nothing the game computes and do
  * not. player_app_achievements_block answers for the title the library shows,
  * player_launch_achievements_block for the launch about to start. */
 const char *player_app_achievements_block(const PlayerApp *app, int game_index);
 const char *player_launch_achievements_block(const PlayerLaunchWork *work);
+/* Whether the reason is the game itself (#5659), so nothing the user does would load a set. */
+bool player_app_achievements_unsupported(const PlayerApp *app, int game_index);
 /* What Discord shows now: the running game's title, play mode and start time. False when no
    game runs or nothing can be shown. It ignores the setting; player_app_discord_tick checks
    that. */
@@ -3973,6 +4004,13 @@ void player_app_set_developer_mode(PlayerApp *app, bool on);
    player_app_set_online_play(app, true) opens the card for the chosen server; false turns
    Online play off at once and, while a game runs, ends its connection (SR_ADHOC_OFF_FILE). */
 void player_app_set_online_play(PlayerApp *app, bool on);
+/* The version of what the Online play card says is sent. It goes up when the card names something
+   new, and an answer to an older card no longer counts. 2: Nakagawa's mark on the name
+   and the player count (#5842). */
+#define PLAYER_ONLINE_PLAY_CARD 2
+/* Opens the card for the server in use when the answer on file is to an older card. True once,
+   then false, in later sessions too; false when there is nothing new to ask. */
+bool player_app_online_play_ask_again(PlayerApp *app);
 /* Opens the consent card for `server` (host[:lobby[,data]]). A server the relay codec
    refuses is refused here, with a notice, and no card opens. */
 bool player_app_open_online_play_card(PlayerApp *app, const char *server);
@@ -3985,6 +4023,9 @@ void player_app_online_play_not_now(PlayerApp *app);
 bool player_app_set_online_play_port_offset(PlayerApp *app, const char *text);
 /* Whether the settings let a game launched now connect: on, with consent for the server. */
 bool player_app_online_play_consented(const PlayerSettings *settings);
+/* Whether the server may be asked how many people play (#5842): Online play is on, and this build
+   can ask. */
+bool player_app_online_counts_allowed(const PlayerApp *app);
 /* Local play (#4085, Experimental): a home network's devices play together, one hosting the
    room (src/core/nk_adhoc_lan_host.h) and the others joining it by its address. Its consent
    card (VIEW_ONLINE_PLAY_CARD with local_play_card set) is the only way to turn it on and names
@@ -4028,7 +4069,8 @@ void player_dev_log_add(PlayerApp *app, const char *source, const char *fmt, ...
 size_t player_dev_log_count(const PlayerApp *app);
 const char *player_dev_log_line(const PlayerApp *app, size_t index); /* 0 = oldest */
 /* Replaces the profile path (both slash styles, case-insensitive) with
-   %USERPROFILE% and the user name, as a whole word, with <user>. profile or
+   %USERPROFILE%, the user name, as a whole word, with <user>, and the sound
+   device names quoted on an "audio:" line with <device>. profile or
    user may be NULL or empty. Returns false when out was too small (out is
    still terminated). */
 bool player_dev_log_redact(const char *in, const char *profile, const char *user,
