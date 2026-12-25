@@ -1736,15 +1736,16 @@ HANDLER_METADATA: dict[str, HandlerMetadata] = {
         "status": "partial",
         "evidence": [
             "docs/HARDWARE_ORACLE.md (PSP-HLE-SELFSTOP-001: self-stop-arg0, self-stop-arg1)",
+            "PSPAutotests tests/modules/selfunload/selfunload.expected (the calling thread ends with the first argument, 0x1234 or 0x800200D2 for -1; module_stop returning 1 answers 0x80020136 and 2 answers 0x80020138, and the module stays)",
             "tests/native/hle_thread_selftest.c:test_self_stop_unload_measured_forms",
+            "tests/native/hle_thread_selftest.c:test_runtime_placed_modules",
         ],
-        "limitation": "only (0, 0, NULL) and (1, 0, NULL) from a started helper's own thread "
-        "are reproduced: module_stop runs once with length zero and a null pointer, the caller "
-        "does not resume, and address lookup returns 0x8002012e after unload. For (0, 4, argp past RAM) "
+        "limitation": "the measured (0, 0, NULL) and (1, 0, NULL) and the recorded argument-block forms are "
+        "reproduced: module_stop runs once, the caller does not resume, and address lookup returns "
+        "0x8002012e after unload. For (0, 4, argp past RAM) "
         "the PSP ran module_stop with a substituted pointer and unloaded; the runtime refuses the span "
-        "with 0x80000103 and preserves the module (#2397). Other first-argument and argument-block forms, "
-        "a call from the module_start thread, sibling threads, no stop entry and a nonzero module_stop "
-        "return remain unmeasured (#341)",
+        "with 0x80000103 and preserves the module (#2397). A negative module_stop result follows uOFW; it, "
+        "a call from the module_start thread, sibling threads and no stop entry remain unmeasured (#341)",
     },
     "h_LoadExecForUser_362A956B": {
         "status": "partial",
@@ -3156,7 +3157,9 @@ HANDLER_METADATA: dict[str, HandlerMetadata] = {
         "status": "partial",
         "evidence": [
             "PSPAutotests tests/umd/api/api.expected (a stat with no valid bit 0x80010016, checked first; dispatch or interrupts disabled 0x800201A7; an already satisfied wait 0; a cancel 0x800201A9)",
+            "PSPAutotests tests/umd/wait/wait.expected and tests/umd/callbacks/umd.expected (a wait ends when any of its states is true; 0xFF returns 0 on the deactivated drive; recorded through sceUmdWaitDriveStatCB)",
             "tests/native/hle_thread_selftest.c:test_wc_umd_wait_drive_stat",
+            "tests/native/hle_thread_selftest.c:test_wc_umd_wait_any_state",
         ],
         "limitation": "the recorded codes and waits are reproduced; the drive states a disc swap passes through are not modelled (#341)",
     },
@@ -3164,7 +3167,9 @@ HANDLER_METADATA: dict[str, HandlerMetadata] = {
         "status": "partial",
         "evidence": [
             "PSPAutotests tests/umd/api/api.expected (as sceUmdWaitDriveStat; a timeout of 0 waits until cancelled; timeouts of 5 to 200 us end after about 250 us with 0x800201A8)",
+            "PSPAutotests tests/umd/wait/wait.expected and tests/umd/callbacks/umd.expected (a wait ends when any of its states is true; 0xFF returns 0 on the deactivated drive; recorded through sceUmdWaitDriveStatCB)",
             "tests/native/hle_thread_selftest.c:test_wc_umd_wait_drive_stat",
+            "tests/native/hle_thread_selftest.c:test_wc_umd_wait_any_state",
         ],
         "limitation": "as sceUmdWaitDriveStat; the timeout rounding follows the recorded buckets, not a measured rule (#341)",
     },
@@ -3172,7 +3177,9 @@ HANDLER_METADATA: dict[str, HandlerMetadata] = {
         "status": "partial",
         "evidence": [
             "PSPAutotests tests/umd/api/api.expected (as sceUmdWaitDriveStatWithTimer, with callbacks serviced; a cancel during a callback 0x800201A9)",
+            "PSPAutotests tests/umd/wait/wait.expected and tests/umd/callbacks/umd.expected (a wait ends when any of its states is true; 0xFF returns 0 on the deactivated drive; recorded through sceUmdWaitDriveStatCB)",
             "tests/native/hle_thread_selftest.c:test_wc_umd_wait_drive_stat",
+            "tests/native/hle_thread_selftest.c:test_wc_umd_wait_any_state",
         ],
         "limitation": "as sceUmdWaitDriveStatWithTimer; a cancel from inside the callback answering 0x800201A8 is not modelled (#341)",
     },
