@@ -4,7 +4,7 @@
 // Copyright (C) 2026 the Nakagawa Recomp authors
 // Derived from sal063/PSP-recompilation-project (GPL-2.0-or-later)
 // Translates src/rt/ge.c's transform and lighting (decode_model_vtx skinning, transform_model_vtx_clip,
-// light_vertex, project_cvtx) and ge_gpu.c's put_vert into GLSL.
+// light_vertex, project_corner_cvtx) and ge_gpu.c's put_vert into GLSL.
 // Modified by Nakagawa Recomp contributors, 2026-10-31.
 // See NOTICE.md for upstream lineage and modification provenance.
 // Derived from PPSSPP (https://github.com/hrydgard/ppsspp), GPL-2.0-or-later
@@ -15,8 +15,8 @@
  * (ge_shared.h GeTnlVtx) and the PRIM's parameter record (GeTnlParams) and computes the same
  * values: skinning (decode_model_vtx), world, view and projection, fog and texture coordinates
  * (transform_model_vtx_clip), light_vertex (its specular and powered-diffuse power with ge_powf,
- * the same text as ge.c's), the perspective divide and viewport (project_cvtx)
- * and the backend's vertex capture (put_vert: the 28.4 snap and the colour clamp). ge.c offers
+ * the same text as ge.c's), the perspective divide and viewport
+ * (project_corner_cvtx) and the backend's vertex capture (put_vert: the 28.4 snap and the colour clamp). ge.c offers
  * a PRIM here only when no vertex can be clipped, dropped or non-finite, so there is no
  * acceptance step.
  *
@@ -75,7 +75,8 @@ layout(location = 0) noperspective out vec2  v_uv;
 layout(location = 1) noperspective out float v_rw;
 layout(location = 2) noperspective out float v_fog;
 layout(location = 3) noperspective out vec4  v_color;
-layout(location = 4) flat out vec4 v_uvbox;
+layout(location = 4) flat out uvec4 v_uvbox;
+layout(location = 6) flat out vec2 v_vtxa;
 
 precise gl_Position;
 
@@ -415,9 +416,20 @@ vec4 mat44(int at, vec3 p) {
     return vec4(ox, oy, oz, ow);
 }
 
-/* ge_gpu.c snap16: floorf(v * 16 + 0.375) / 16. */
-float snap16(float v) {
-    precise float s = floor(v * 16.0 + 0.375) * 0.0625;
+/* ge_shared.h ge_corner_snap: a sixteenth of a pixel, rounded down when 1/w is 1. */
+float corner_snap(float v, float rw) {
+    precise float s = floor(v * 16.0 + (rw == 1.0 ? 0.0 : 0.375)) * 0.0625;
+    return s;
+}
+
+/* ge_shared.h line_end_grid. `bit` is 2^(e - 142) for the larger operand's exponent field e, and `per` its
+ * inverse. ge.c offers no PRIM whose corners lie outside 8 to 4088 (tnl_corners_ok), so the larger operand is
+ * at least 4 and both are normal numbers. */
+float line_end_grid(float from_centre, float centre) {
+    uint e = floatBitsToUint(max(abs(from_centre), abs(centre))) >> 23;
+    float bit = uintBitsToFloat((e - 15u) << 23), per = uintBitsToFloat((269u - e) << 23);
+    precise float cut = trunc(from_centre * per) * bit;
+    precise float s = floor((cut + centre) * 16.0) * 0.0625;
     return s;
 }
 
@@ -525,17 +537,22 @@ void main() {
         r = clamp8(int(sr)); g = clamp8(int(sg)); b = clamp8(int(sb)); a = clamp8(la);
     }
 
-    /* project_cvtx */
+    /* project_corner_cvtx */
     float inv_w = div_rn(1.0, clip.w);
     precise float ndcx = clip.x * inv_w, ndcy = clip.y * inv_w, ndcz = clip.z * inv_w;
     precise float sx = ndcx * pf(P_VP + 0) + pf(P_VP + 3) - pf(P_OFF + 0);
     precise float sy = ndcy * pf(P_VP + 1) + pf(P_VP + 4) - pf(P_OFF + 1);
+    if (inv_w == 1.0) {
+        precise float fx = clip.x * pf(P_VP + 0), fy = clip.y * pf(P_VP + 1);
+        sx = line_end_grid(fx, pf(P_VP + 3)) - pf(P_OFF + 0);
+        sy = line_end_grid(fy, pf(P_VP + 4)) - pf(P_OFF + 1);
+    }
     precise float szr = ndcz * pf(P_VP + 2) + pf(P_VP + 5);
     float sz = szr < 0.0 ? 0.0 : szr > 65535.0 ? 65535.0 : szr;
     precise float uw = u * inv_w, vw = tv * inv_w;
 
     /* put_vert, then psp.vert */
-    float x = snap16(sx), y = snap16(sy);
+    float x = corner_snap(sx, inv_w), y = corner_snap(sy, inv_w);
     gl_Position = vec4(x * (1.0 / 256.0) - 1.0,
                        y * (1.0 / 136.0) - 1.0,
                        sz * (1.0 / 65535.0),
@@ -545,5 +562,6 @@ void main() {
     v_fog   = fog;
     v_color = vec4(div_rn(float(clamp8(r)), 255.0), div_rn(float(clamp8(g)), 255.0),
                    div_rn(float(clamp8(b)), 255.0), div_rn(float(clamp8(a)), 255.0));
-    v_uvbox = vec4(1.0, 1.0, 0.0, 0.0);   /* transform mode: no edge clamp (psp.vert) */
+    v_uvbox = floatBitsToUint(vec4(1.0, 1.0, 0.0, 0.0));   /* transform mode: no edge clamp (psp.vert) */
+    v_vtxa  = vec2(0.0);   /* read only for a level of detail per fragment, which never comes here */
 }
