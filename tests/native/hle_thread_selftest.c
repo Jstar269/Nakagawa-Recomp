@@ -23075,6 +23075,21 @@ static int sdt_plant_sfo(const char *root, const char *leaf, uint8_t crypt_mode)
     return sdt_plant_sfo_as(root, leaf, "PARAM.SFO", crypt_mode);
 }
 
+/* Runs the savedata request in SDT_PARAM and returns its result. *said is 1 when the log says
+ * "savedata: LOAD refused: <folder><reason>", the whole sentence to its line end (#4509). */
+static uint32_t sdt_refused_load(const char *folder, const char *reason, int *said) {
+    char log[4096] = "", want[1024];
+    FILE *capture = NULL;
+    int saved = -1;
+    const int capturing = hle_data_stderr_capture_begin(&capture, &saved);
+    const uint32_t result = sr_savedata_execute(SDT_PARAM);
+    if (capturing) hle_data_stderr_capture_end(capture, saved, log, sizeof(log));
+    fputs(log, stderr);
+    snprintf(want, sizeof(want), "savedata: LOAD refused: %s%s\n", folder, reason);
+    *said = capturing && count_occurrences(log, want) == 1 && count_occurrences(log, " refused: ") == 1;
+    return result;
+}
+
 /* #1387: the secure modes store unencrypted files, and a save a PSP encrypted is refused,
  * never handed back as ciphertext, replaced or deleted. */
 static void test_savedata_encrypted_save_refused(void) {
@@ -23099,6 +23114,16 @@ static void test_savedata_encrypted_save_refused(void) {
                    MEM_R32(SDT_PARAM + 0x7cu) == 0x1234u,
                "a load of an encrypted save is refused with LOAD_DATA_BROKEN and writes nothing");
     }
+    /* The log's reason says what this project does not do. MUTANT: the sentence before #4474,
+     * which said who holds the keys. */
+    int said = 0;
+    sdt_param(2u /* LOAD */, "NKSECURE", "SLOT", "DATA.BIN");
+    expect(sdt_refused_load(dir, " is an encrypted save (SAVEDATA_PARAMS mode 0x41); this project does "
+                                 "not implement save encryption, so the save is left unchanged",
+                            &said) == 0x80110306u && said,
+           "a refused load of an encrypted save logs its mode and that save encryption is not implemented");
+    expect(sdt_read(path, text, sizeof(text)) && !strcmp(text, "CIPHER"),
+           "the refused loads leave the encrypted save as it is");
     sdt_param(3u /* SAVE */, "NKSECURE", "SLOT", "DATA.BIN");
     fd_guest_copy(SDT_BUF, "OVER", 4u);
     MEM_W32(SDT_PARAM + 0x7cu, 4u);
@@ -23139,6 +23164,12 @@ static void test_savedata_encrypted_save_refused(void) {
         memset(SR_HOST_LINEAR(SDT_BUF), 0xee, 0x100u);
         expect(sr_savedata_execute(SDT_PARAM) == 0x80110306u && MEM_R8(SDT_BUF) == 0xeeu,
                "a load beside an unreadable PARAM.SFO is refused and writes nothing");
+        snprintf(dir, sizeof(dir), "%s/PSP/SAVEDATA/NKDAMAGEDSLOT", root);
+        expect(sdt_refused_load(dir, " has a PARAM.SFO that cannot be read, so the save may be encrypted; "
+                                     "it is left exactly as it is", &said) == 0x80110306u && said,
+               "a refused load beside an unreadable PARAM.SFO logs that the save may be encrypted");
+        expect(sdt_read(path, text, sizeof(text)) && !strcmp(text, "MAYBE-CIPHER"),
+               "the refused loads leave that save as it is");
         sdt_param(3u, "NKDAMAGED", "SLOT", "DATA.BIN");
         fd_guest_copy(SDT_BUF, "OVER", 4u);
         MEM_W32(SDT_PARAM + 0x7cu, 4u);
@@ -23367,6 +23398,70 @@ static void sdt_unlink_link(const char *path) {
 #else
     unlink(path);
 #endif
+}
+
+/* #5628: ERASE and ERASESECURE with an empty file name. For a save that exists a PSP answers 0 and
+ * keeps every file (pspautotests tests/utility/savedata/deleteemptyfilename, revision bf18b62c,
+ * recorded on a PSP); the save there is one a PSP encrypts (secureversion, revision ae2a89c4).
+ * With no save the answer stays RW_NO_DATA (NODATA-001, measured with a name). UNMEASURED: a save
+ * whose PARAM.SFO is missing or cannot be read. */
+static void test_savedata_erase_without_a_name(void) {
+    static const char root[] = HLE_BUILD_ROOT "/hle_savedata_erase_noname";
+    static const struct { const char *save; int sfo; uint8_t crypt_mode; uint32_t result; const char *what; } cells[] = {
+        { "PLAIN", 1, 0u, 0u, "ERASE of an empty name in a save answers 0 (PSP: deleteemptyfilename)" },
+        { "CRYPT", 1, 0x41u, 0u, "ERASE of an empty name in an encrypted save answers 0 (PSP: deleteemptyfilename)" },
+        { "NOSFO", 0, 0u, 0x80110327u, "ERASE of an empty name in a save without PARAM.SFO stays RW_NO_DATA (UNMEASURED)" },
+        { "TORN", 2, 0u, 0x80110327u, "ERASE of an empty name beside an unreadable PARAM.SFO stays RW_NO_DATA (UNMEASURED)" },
+    };
+    static const uint32_t modes[] = { 20u /* ERASE */, 19u /* ERASESECURE */ };
+    static const char *const members[] = { "DATA.BIN", "OTHER.BIN", "PARAM.SFO" };
+    char *old = sdt_root_begin(root);
+    sr_hle_init();
+    sr_hle_test_register_iofilemgr();
+    const unsigned toasts = s_test_toasts;
+    for (size_t c = 0; c < sizeof(cells) / sizeof(cells[0]); c++) {
+        char leaf[32], path[600];
+        uint8_t before[3][256], after[256];
+        size_t len[3];
+        snprintf(leaf, sizeof(leaf), "NKNONAME%s", cells[c].save);
+        snprintf(path, sizeof(path), "%s/PSP/SAVEDATA/%s/PARAM.SFO", root, leaf);
+        expect(sdt_plant(root, leaf, "DATA.BIN", "FIRST") && sdt_plant(root, leaf, "OTHER.BIN", "SECOND") &&
+                   (cells[c].sfo != 1 || sdt_plant_sfo(root, leaf, cells[c].crypt_mode)) &&
+                   (cells[c].sfo != 2 || sdt_write(path, "\0PSFtorn", 8u)),
+               "a save with two data files is planted");
+        for (int pass = 0; pass < 3; pass++) {
+            if (pass) {
+                sdt_param(modes[pass - 1], "NKNONAME", cells[c].save, "");
+                expect(sr_savedata_execute(SDT_PARAM) == cells[c].result, cells[c].what);
+            }
+            for (size_t m = 0; m < 3; m++) {
+                snprintf(path, sizeof(path), "%s/PSP/SAVEDATA/%s/%s", root, leaf, members[m]);
+                FILE *f = fopen(path, "rb");
+                const size_t n = f ? fread(after, 1, sizeof(after), f) : 0u;
+                if (f) fclose(f);
+                if (!pass) {
+                    memcpy(before[m], after, n);
+                    len[m] = n;
+                    expect(n > 0u || (m == 2 && !cells[c].sfo), "the planted file can be read");
+                } else {
+                    expect((f != NULL) == (len[m] > 0u) && n == len[m] && !memcmp(before[m], after, n),
+                           "ERASE of an empty name keeps every file of the save, byte for byte");
+                }
+            }
+        }
+    }
+    expect(s_test_toasts == toasts, "ERASE of an empty name refuses nothing, so the player is told nothing");
+    for (size_t i = 0; i < 2; i++) {
+        sdt_param(modes[i], "NKNONAME", "MISSING", "");
+        expect(sr_savedata_execute(SDT_PARAM) == 0x80110327u,
+               "ERASE of an empty name in a save that does not exist is RW_NO_DATA");
+        sdt_param(modes[i], "NKNONAME", "PLAIN", "../X.BIN");
+        expect(sr_savedata_execute(SDT_PARAM) == 0x80110327u,
+               "ERASE of a name that is not a plain file name is still RW_NO_DATA");
+        sdt_param(modes[i], "NKNONAME", "PLAIN", ".nakagawa-x");
+        expect(sr_savedata_execute(SDT_PARAM) == 0x80110327u, "ERASE of a reserved name is still RW_NO_DATA");
+    }
+    sdt_root_end(root, old);
 }
 
 /* A Memory Stick with no save yet, a save directory without its PARAM.SFO, one with only its
@@ -24660,6 +24755,68 @@ static uint32_t sdt_sizes_slot1(void) {
     return sr_savedata_execute(SDT_PARAM);
 }
 
+/* A SceUtilitySavedataUsedDataInfo: clusters, KB and text, then the 32 KB cluster's KB and text,
+ * each text zero-filled to its 8 bytes. */
+static int sdt_used_space_is(uint32_t info, uint32_t clusters, const char *text) {
+    char field[8] = { 0 };
+    memcpy(field, text, strlen(text) < 8u ? strlen(text) : 8u);
+    return MEM_R32(info) == clusters && MEM_R32(info + 4u) == clusters * 32u &&
+           getsize_guest_bytes_are(info + 8u, field) && MEM_R32(info + 16u) == clusters * 32u &&
+           getsize_guest_bytes_are(info + 20u, field);
+}
+
+/* SIZES of <NKSIZES><save> through msData, and of a save to be made with `size` bytes of data
+ * through usedData. Both output blocks and the words after them are preset to 0x5a. */
+static uint32_t sdt_sizes_of(const char *save, uint32_t size) {
+    sdt_param(8u /* SIZES */, "NKSIZES", "OTHER", "NEW.BIN");
+    memset(SR_HOST_LINEAR(SDT_BLOBS), 0x5a, 0x200u);
+    fd_guest_copy(SDT_BLOBS + 0u, "NKSIZES", 8u);
+    fd_guest_copy(SDT_BLOBS + 16u, save, (uint32_t)strlen(save) + 1u);
+    MEM_W32(SDT_PARAM + 0x7cu, size);
+    MEM_W32(SDT_PARAM + 0x5d4u, SDT_BLOBS);
+    MEM_W32(SDT_PARAM + 0x5d8u, SDT_BLOBS + 0x100u);
+    return sr_savedata_execute(SDT_PARAM);
+}
+
+/* #5624: the used space SIZES reports, for the save that exists (msData) and for the one to be
+ * made (usedData). The first case is pspautotests tests/utility/savedata/sizes (revision
+ * 071a2a6f, recorded on a PSP): a save made with MAKEDATASECURE and WRITEDATA, 16 bytes each. */
+static void test_savedata_sizes_used_space(void) {
+    static const char root[] = HLE_BUILD_ROOT "/hle_savedata_sizes";
+    const uint32_t made = SDT_BLOBS + 0x100u;
+    char *old = sdt_root_begin(root);
+    sr_hle_init();
+    sr_hle_test_register_iofilemgr();
+    sdt_param(13u /* MAKEDATASECURE */, "NKSIZES", "ABC", "DATA.BIN");
+    MEM_W32(SDT_PARAM + 0x7cu, 16u);
+    expect(sr_savedata_execute(SDT_PARAM) == 0u, "MAKEDATASECURE makes the save to be sized");
+    sdt_param(18u /* WRITEDATA */, "NKSIZES", "ABC", "OTHER.BIN");
+    MEM_W32(SDT_PARAM + 0x7cu, 16u);
+    expect(sr_savedata_execute(SDT_PARAM) == 0u, "WRITEDATA adds a second file to it");
+
+    /* MUTANT: the folder's cluster is not counted -- 3 clusters, "96 KB", for msData. */
+    expect(sdt_sizes_of("ABC", 16u) == 0u && sdt_used_space_is(SDT_BLOBS + 36u, 4u, "128 KB"),
+           "SIZES of a save with three small files is 4 clusters and \"128 KB\" (PSP: sizes)");
+    expect(sdt_used_space_is(made, 3u, "96 KB"),
+           "SIZES of a save to be made with 16 bytes is 3 clusters and \"96 KB\" (PSP: sizes)");
+    expect(MEM_R32(SDT_BLOBS + 64u) == 0x5a5a5a5au && MEM_R32(made + 28u) == 0x5a5a5a5au,
+           "SIZES writes nothing after either used-space block");
+
+    /* A save that does not exist has no folder to count. The zeroed block is PPSSPP's. */
+    expect(sdt_sizes_of("NONE", 16u) == 0x801103c7u && sdt_used_space_is(SDT_BLOBS + 36u, 0u, "") &&
+               sdt_used_space_is(made, 3u, "96 KB"),
+           "SIZES of a save that does not exist is SIZES_NO_DATA with no used space, and still "
+           "sizes the save to be made");
+
+    /* From 1 MB up (UNMEASURED, rounded up as PPSSPP does), and the longest text the field takes. */
+    expect(sdt_sizes_of("ABC", 0x100000u) == 0u && sdt_used_space_is(made, 34u, "2 MB"),
+           "SIZES of a save to be made with 1 MB rounds its text up to \"2 MB\"");
+    expect(sdt_sizes_of("ABC", 0x3fef0000u) == 0u && sdt_used_space_is(made, 32736u, "1023 MB") &&
+               MEM_R32(made + 28u) == 0x5a5a5a5au,
+           "the longest size text, \"1023 MB\", fits its field with the NUL");
+    sdt_root_end(root, old);
+}
+
 static void test_savedata_directory_read_error(void) {
     static const char root[] = HLE_BUILD_ROOT "/hle_savedata_dir_read";
     static const char *const any[] = { "<>", NULL };
@@ -24715,8 +24872,9 @@ static void test_savedata_directory_read_error(void) {
 
     /* SIZES: listing 1 of the save is the one that counts its files. */
     sr_savedata_test_dir_read_error(NULL, 0, 0);
-    expect(sdt_sizes_slot1() == 0u && MEM_R32(SDT_BLOBS + 36u) == 3u,
-           "SIZES with no read error counts the save's three clusters");
+    expect(sdt_sizes_slot1() == 0u && MEM_R32(SDT_BLOBS + 36u) == 4u,
+           "SIZES with no read error counts a cluster for each of the save's three files and one "
+           "for its folder");
     sr_savedata_test_dir_read_error("NKRDERRSLOT1", 1, 3);
     expect(sdt_sizes_slot1() == 0x801103c5u && MEM_R32(SDT_BLOBS + 36u) == 0x5a5a5a5au,
            "SIZES whose file listing fails partway is SIZES_ACCESS_ERROR, not a smaller size");
@@ -87011,6 +87169,7 @@ static int hle_selftest_main(int argc, char **argv) {
     test_savedata_listing_time_extremes();
     test_savedata_encrypted_save_refused();
     test_savedata_host_out_of_memory_reading_sfo();
+    test_savedata_erase_without_a_name();
     test_savedata_empty_stick_and_broken_saves();
     test_savedata_save_respects_the_card();
     test_savedata_shared_stick_beyond_2gb();
@@ -87019,6 +87178,7 @@ static int hle_selftest_main(int argc, char **argv) {
     test_savedata_recovery_refused_named();
     test_savedata_refused_names_kept_apart();
     test_savedata_nested_outputs();
+    test_savedata_sizes_used_space();
     test_savedata_directory_read_error();
     test_utility_dialog_measured_states();
     test_osk_nested_ranges();
