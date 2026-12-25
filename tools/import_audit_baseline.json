@@ -760,6 +760,12 @@
     "name": "sceUtilityMsgDialogInitStart",
     "status": "partial"
   },
+  "0x2bcec83e": {
+    "classification": "dedicated",
+    "handler": "h_HprmLatch",
+    "name": "sceHprmPeekLatch",
+    "status": "partial"
+  },
   "0x2beb1569": {
     "classification": "dedicated",
     "handler": "h_PsmfBreak",
@@ -1228,6 +1234,12 @@
     "classification": "dedicated",
     "handler": "h_WaitEventFlag",
     "name": "sceKernelWaitEventFlag",
+    "status": "partial"
+  },
+  "0x40d2f9f0": {
+    "classification": "dedicated",
+    "handler": "h_HprmLatch",
+    "name": "sceHprmReadLatch",
     "status": "partial"
   },
   "0x40f1469c": {

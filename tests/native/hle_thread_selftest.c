@@ -11820,9 +11820,22 @@ static void test_named_refusals(void) {
     memset(&cpu, 0, sizeof cpu);
     cpu.r[4] = MAC_ADDR;
     cpu.r[5] = TEXT_ADDR;
-    expect(sr_syscall(&cpu, NID_NET_ETHER_NTOSTR) == TEXT_ADDR &&
+    expect(sr_syscall(&cpu, NID_NET_ETHER_NTOSTR) == 0x11u &&
                strcmp((const char *)SR_HOST(TEXT_ADDR), "01:23:45:67:89:ab") == 0,
            "sceNetEtherNtostr formats a bounded MAC string without a network stack");
+    /* pspautotests net/primary/ether.expected (recorded on a PSP): "6 bytes" and "All zeros". */
+    static const struct { uint8_t mac[6]; const char *text; } recorded[] = {
+        {{0xabu, 0xcdu, 0x12u, 0x34u, 0x65u, 0x43u}, "ab:cd:12:34:65:43"},
+        {{0u, 0u, 0u, 0u, 0u, 0u}, "00:00:00:00:00:00"},
+    };
+    for (size_t i = 0; i < sizeof recorded / sizeof recorded[0]; i++) {
+        memcpy(SR_HOST(MAC_ADDR), recorded[i].mac, 6u);
+        cpu.r[4] = MAC_ADDR;
+        cpu.r[5] = TEXT_ADDR;
+        expect(sr_syscall(&cpu, NID_NET_ETHER_NTOSTR) == 0x11u &&
+                   strcmp((const char *)SR_HOST(TEXT_ADDR), recorded[i].text) == 0,
+               "ether.expected: sceNetEtherNtostr returns 0x11, the length of the text it writes");
+    }
 }
 
 /* sceKernelReferSystemStatus(SceKernelSystemStatus *status): PSP-3000, firmware 6.61 (PR #1003 head
@@ -14249,6 +14262,14 @@ static void adh_p2_loop_main_fn(CpuState *cpu) {
            adh(0x157e6225u /* PtpClose */, (uint32_t)ptp_srv, 0u, 0u) == 0u,
            "adhoc loopnet: PtpClose closes both child and listener");
     (void)t0->ops->ptp_close(t0, p0_cli);
+
+    /* pspautotests net/adhoc/ptp.expected (recorded on a PSP), PtpOpen "Other mac": another
+     * console's address as the source is 0x80410702 and makes no socket. */
+    MEM_W32(ADH_P2_LEN, 0u);
+    expect(adh_call_full(0x877f6d66u /* PtpOpen */, cpu->r[29], ADH_P2_PEER_MAC, 0x2345u,
+                         ADH_P2_PEER_MAC, 0x2345u, 1024u, 200000u, 5u, 0u) == 0x80410702u &&
+               adh(0xb9685118u /* GetPtpStat */, ADH_P2_LEN, 0u, 0u) == 0u && MEM_R32(ADH_P2_LEN) == 0u,
+           "ptp.expected \"Other mac\": PtpOpen refuses another console's address and makes no socket");
 
     /* Client-initiated PTP (PtpOpen + PtpConnect). */
     int p0_lsn = t0->ops->ptp_listen(t0, 0x4002u, 4);
@@ -38173,6 +38194,25 @@ static void test_hprm_current_key(void) {
            "sceHprmPeekCurrentKey refuses a NULL output (UNMEASURED)");
 }
 
+/* PSP-HLE-HPRM-002 hk-peek-latch-* and hk-read-latch-* (#5680, 2026-12-23, PSP-3000, no remote
+ * plugged in), in the probe's order: peek, read, read, peek, read, peek. */
+static void test_hprm_latches(void) {
+    enum { PEEK = 0x2bcec83e, READ = 0x40d2f9f0 };
+    static const uint32_t order[] = {PEEK, READ, READ, PEEK, READ, PEEK};
+    const uint32_t out = 0x08900000u;
+    int ok = 1;
+    for (size_t i = 0; i < sizeof order / sizeof order[0]; i++) {
+        for (uint32_t w = 0; w < 5u; w++) MEM_W32(out + w * 4u, 0xa5a5a5a5u);
+        ok &= td24b_dispatch4(order[i], out, 0u, 0u, 0u) == 0u;
+        for (uint32_t w = 0; w < 4u; w++) ok &= MEM_R32(out + w * 4u) == 0u;
+        ok &= MEM_R32(out + 16u) == 0xa5a5a5a5u;
+    }
+    expect(ok, "PSP-HLE-HPRM-002 hk-peek-latch, hk-read-latch: both return 0 and write four words, all 0");
+    expect(td24b_dispatch4(PEEK, 0u, 0u, 0u, 0u) == 0x800200d3u &&
+               td24b_dispatch4(READ, 0u, 0u, 0u, 0u) == 0x800200d3u,
+           "sceHprmPeekLatch and sceHprmReadLatch refuse a NULL output (UNMEASURED)");
+}
+
 /* #1287: the interrupt manager's sub-interrupt answers, measured on a PSP by pspautotests
  * tests/intr/registersub.expected, releasesub.expected and enablesub.expected at
  * f573fe8c9122a8ff5db4f030d74557bed644b4e0. Each table is the expected file's column of codes
@@ -38522,6 +38562,7 @@ static void test_td24b_cheap_hle_batch(void) {
            "sceHprmIsMicrophoneExist returns to the measured default when the model reattaches it");
 
     test_hprm_current_key();
+    test_hprm_latches();
 
     /* scePowerIsLowBattery (0xd3075926): the modeled battery is full, so the default is not low (0);
      * the answer follows the battery model. The PSPSDK header leaves the return encoding undocumented. */
@@ -47392,12 +47433,16 @@ static void test_ge_guest_sentinel(void) {
 
     memset(&cpu, 0, sizeof(cpu));
     cpu.r[4] = 0x01u; /* GE_VADDR: last vertex pointer written by the source-owned list */
-    expect(sr_syscall(&cpu, NID_SCE_GE_GET_CMD) == ((vtx_base + 0x100u) & 0x00ffffffu),
-           "sceGeGetCmd returns the last executed 24-bit command value");
+    expect(sr_syscall(&cpu, NID_SCE_GE_GET_CMD) == (0x01000000u | ((vtx_base + 0x100u) & 0x00ffffffu)),
+           "sceGeGetCmd returns the last executed command word, its command byte included");
     memset(&cpu, 0, sizeof(cpu));
     cpu.r[4] = 0x100u;
-    expect(sr_syscall(&cpu, NID_SCE_GE_GET_CMD) == 0x800001feu,
-           "sceGeGetCmd rejects a command index outside the 8-bit command register range");
+    expect(sr_syscall(&cpu, NID_SCE_GE_GET_CMD) == 0x80000102u,
+           "get.expected \"Too high\": sceGeGetCmd(256) is 0x80000102");
+    memset(&cpu, 0, sizeof(cpu));
+    cpu.r[4] = 0xffffffffu;
+    expect(sr_syscall(&cpu, NID_SCE_GE_GET_CMD) == 0x80000102u,
+           "get.expected \"Too low\": sceGeGetCmd(-1) is 0x80000102");
 
     /* 5. Pixel & Boundary assertions */
     uint32_t *fb = (uint32_t *)SR_HOST(fb_base);
@@ -48955,7 +49000,7 @@ static void test_ge_enqueue_refuses_misaligned_addresses(void) {
     MEM_W32(dl + 4u, 0x0f000000u);   /* FINISH */
     MEM_W32(dl + 8u, 0x0c000000u);   /* END */
     const uint32_t first = gsw_call(NID_SCE_GE_LIST_ENQUEUE, dl, 0u, 0xffffffffu, 0u);
-    expect(first == 0x35000000u && gsw_call(NID_SCE_GE_GET_CMD, 0xcdu, 0u, 0u, 0u) == 0x11u,
+    expect(first == 0x35000000u && gsw_call(NID_SCE_GE_GET_CMD, 0xcdu, 0u, 0u, 0u) == 0xcd000011u,
            "an aligned list runs to its END and takes the first slot's id");
 
     MEM_W32(dl + 16u, 0xcd000022u);  /* FOG1 0x22: the guest has not released this word */
@@ -48963,7 +49008,7 @@ static void test_ge_enqueue_refuses_misaligned_addresses(void) {
     MEM_W32(dl + 24u, 0x0c000000u);
     expect(gsw_call(NID_SCE_GE_LIST_ENQUEUE, dl + 16u, dl + 18u, 0xffffffffu, 0u) == 0x80000103u,
            "sceGeListEnQueue with a stall address that is not word-aligned is 0x80000103");
-    expect(gsw_call(NID_SCE_GE_GET_CMD, 0xcdu, 0u, 0u, 0u) == 0x11u,
+    expect(gsw_call(NID_SCE_GE_GET_CMD, 0xcdu, 0u, 0u, 0u) == 0xcd000011u,
            "the refused list ran no command past its misaligned stall address");
     expect(gsw_call(NID_SCE_GE_LIST_ENQUEUE, dl + 18u, 0u, 0xffffffffu, 0u) == 0x80000103u,
            "sceGeListEnQueue with a list address that is not word-aligned is 0x80000103");
@@ -49034,7 +49079,7 @@ static void test_ge_enqueue_busy_uses_the_paused_resume_address(void) {
     MEM_W32(dl + 12u, 0x0f000000u);   /* FINISH */
     MEM_W32(dl + 16u, 0x0c000000u);   /* END */
     const uint32_t a = gsw_call(NID_SCE_GE_LIST_ENQUEUE, dl, dl + 8u, 0xffffffffu, 0u);
-    expect(a == 0x35000000u && gsw_call(NID_SCE_GE_GET_CMD, 0xcdu, 0u, 0u, 0u) == 0x12u &&
+    expect(a == 0x35000000u && gsw_call(NID_SCE_GE_GET_CMD, 0xcdu, 0u, 0u, 0u) == 0xcd000012u &&
                gsw_call(NID_SCE_GE_LIST_SYNC, a, 1u, 0u, 0u) == 3u,
            "paused duplicate: the list runs two commands and stalls at dl+8");
     expect(gsw_call(NID_SCE_GE_BREAK, 0u, 0u, 0u, 0u) == a &&
@@ -49045,19 +49090,19 @@ static void test_ge_enqueue_busy_uses_the_paused_resume_address(void) {
     expect(gsw_call(NID_SCE_GE_LIST_ENQUEUE, (dl + 8u) | 0x40000000u, 0u, 0xffffffffu, 0u) ==
                0x80000021u,
            "paused duplicate: the resume address through the uncached mirror is BUSY too");
-    expect(gsw_call(NID_SCE_GE_GET_CMD, 0xcdu, 0u, 0u, 0u) == 0x12u &&
+    expect(gsw_call(NID_SCE_GE_GET_CMD, 0xcdu, 0u, 0u, 0u) == 0xcd000012u &&
                gsw_call(NID_SCE_GE_LIST_SYNC, 0x35000040u, 1u, 0u, 0u) == 0x80000100u,
            "paused duplicate: the refusals ran no command and took no slot");
     const uint32_t b = gsw_call(NID_SCE_GE_LIST_ENQUEUE, dl, 0u, 0xffffffffu, 0u);
     expect(b == 0x35000040u && gsw_call(NID_SCE_GE_LIST_SYNC, b, 1u, 0u, 0u) == 1u &&
-               gsw_call(NID_SCE_GE_GET_CMD, 0xcdu, 0u, 0u, 0u) == 0x12u,
+               gsw_call(NID_SCE_GE_GET_CMD, 0xcdu, 0u, 0u, 0u) == 0xcd000012u,
            "paused duplicate: the original enqueue address no longer matches; it queues behind "
            "the paused list without running");
     expect(gsw_call(NID_SCE_GE_CONTINUE, 0u, 0u, 0u, 0u) == 0u &&
                gsw_call(NID_SCE_GE_LIST_UPDATE_STALL_ADDR, a, 0u, 0u, 0u) == 0u &&
                gsw_call(NID_SCE_GE_LIST_SYNC, a, 1u, 0u, 0u) == 0u &&
                gsw_call(NID_SCE_GE_LIST_SYNC, b, 1u, 0u, 0u) == 0u &&
-               gsw_call(NID_SCE_GE_GET_CMD, 0xcdu, 0u, 0u, 0u) == 0x13u,
+               gsw_call(NID_SCE_GE_GET_CMD, 0xcdu, 0u, 0u, 0u) == 0xcd000013u,
            "paused duplicate: once continued and released both lists run to their END");
     sr_hle_test_ge_lists_reset();
 
@@ -49075,6 +49120,42 @@ static void test_ge_enqueue_busy_uses_the_paused_resume_address(void) {
            "paused after FINISH: the refusal took no slot");
     sr_hle_test_ge_lists_reset();
     sr_hle_test_set_compiled_sdk_version(0u);
+}
+
+/* pspautotests tests/gpu/ge/get.expected (recorded on a PSP, rev
+ * 49ed32cd5890d3817d18d253fa7ea95b7faa8279), "sceGeGetCmd: Set a bunch of values ... All match":
+ * a list writes 0x1337nn to every state command nn below, and each reads back as the whole word.
+ * The ranges leave out what draws, jumps, loads or moves data, as the recording does. */
+static void test_ge_get_cmd_reads_whole_words(void) {
+    static const uint8_t ranges[][2] = {
+        {0x00, 0x02}, {0x10, 0x10}, {0x12, 0x28}, {0x2c, 0x33}, {0x36, 0x38}, {0x42, 0x4d},
+        {0x50, 0x51}, {0x53, 0x58}, {0x5b, 0xb5}, {0xb8, 0xc3}, {0xc5, 0xd0}, {0xd2, 0xe9},
+        {0xeb, 0xec}, {0xee, 0xee}, {0xf0, 0xf6}, {0xf8, 0xf9},
+    };
+    const uint32_t dl = 0x08927000u;
+    reset_fixture();
+    sr_hle_init();
+    sr_hle_test_ge_lists_reset();
+    for (int pass = 0; pass < 2; pass++) {   /* the values, then 0 again, as the recording ends */
+        const uint32_t data = pass == 0 ? 0x133700u : 0u;
+        unsigned mismatches = 0u;
+        uint32_t at = dl;
+        for (size_t i = 0; i < sizeof ranges / sizeof ranges[0]; i++)
+            for (uint32_t n = ranges[i][0]; n <= ranges[i][1]; n++, at += 4u)
+                MEM_W32(at, (n << 24) | (data ? data | n : 0u));
+        MEM_W32(at, 0x0f000000u);        /* FINISH */
+        MEM_W32(at + 4u, 0x0c000000u);   /* END */
+        const uint32_t qid = gsw_call(NID_SCE_GE_LIST_ENQUEUE, dl, 0u, 0xffffffffu, 0u);
+        expect(gsw_call(NID_SCE_GE_LIST_SYNC, qid, 0u, 0u, 0u) == 0u,
+               "get.expected: the list that sets every state command runs to its end");
+        for (size_t i = 0; i < sizeof ranges / sizeof ranges[0]; i++)
+            for (uint32_t n = ranges[i][0]; n <= ranges[i][1]; n++)
+                mismatches += gsw_call(NID_SCE_GE_GET_CMD, n, 0u, 0u, 0u) !=
+                              ((n << 24) | (data ? data | n : 0u));
+        expect(mismatches == 0u,
+               "get.expected \"All match\": sceGeGetCmd reads every state command back as its whole word");
+    }
+    sr_hle_test_ge_lists_reset();
 }
 
 /* A SIGNAL whose behaviour is JUMP (0x10), CALL (0x11), RET (0x12) or their relative (0x13,
@@ -49114,13 +49195,13 @@ static void test_ge_signal_jump_call_ret(void) {
     const uint32_t a = gsw_call(NID_SCE_GE_LIST_ENQUEUE, ml, 0u, 0xffffffffu, 0u);
     expect((a & 0xff000000u) == 0x35000000u && gsw_call(NID_SCE_GE_LIST_SYNC, a, 1u, 0u, 0u) == 0u,
            "a list that SIGNAL-CALLs a sub-list runs to its own END");
-    expect(gsw_call(NID_SCE_GE_GET_CMD, 0xcdu, 0u, 0u, 0u) == 0x22u,
+    expect(gsw_call(NID_SCE_GE_GET_CMD, 0xcdu, 0u, 0u, 0u) == 0xcd000022u,
            "SIGNAL CALL runs the called list (uofw _sceGeListInterrupt)");
-    expect(gsw_call(NID_SCE_GE_GET_CMD, 0xceu, 0u, 0u, 0u) == 0x33u,
+    expect(gsw_call(NID_SCE_GE_GET_CMD, 0xceu, 0u, 0u, 0u) == 0xce000033u,
            "SIGNAL JUMP continues at its target, not after its END");
-    expect(gsw_call(NID_SCE_GE_GET_CMD, 0xcfu, 0u, 0u, 0u) == 0x11u,
+    expect(gsw_call(NID_SCE_GE_GET_CMD, 0xcfu, 0u, 0u, 0u) == 0xcf000011u,
            "SIGNAL RET returns to the word after the caller's END");
-    expect(gsw_call(NID_SCE_GE_GET_CMD, 0x10u, 0u, 0u, 0u) == 0x080000u,
+    expect(gsw_call(NID_SCE_GE_GET_CMD, 0x10u, 0u, 0u, 0u) == 0x10080000u,
            "SIGNAL RET restores the caller's BASE");
 
     /* Relative CALL (from the SIGNAL word), and a hardware CALL/RET inside the callee: the
@@ -49138,9 +49219,9 @@ static void test_ge_signal_jump_call_ret(void) {
     MEM_W32(hw + 4u, 0x0b000000u);              /* hardware RET */
     const uint32_t b = gsw_call(NID_SCE_GE_LIST_ENQUEUE, ml2, 0u, 0xffffffffu, 0u);
     expect(gsw_call(NID_SCE_GE_LIST_SYNC, b, 1u, 0u, 0u) == 0u &&
-               gsw_call(NID_SCE_GE_GET_CMD, 0xceu, 0u, 0u, 0u) == 0x66u &&
-               gsw_call(NID_SCE_GE_GET_CMD, 0xcdu, 0u, 0u, 0u) == 0x55u &&
-               gsw_call(NID_SCE_GE_GET_CMD, 0xcfu, 0u, 0u, 0u) == 0x44u,
+               gsw_call(NID_SCE_GE_GET_CMD, 0xceu, 0u, 0u, 0u) == 0xce000066u &&
+               gsw_call(NID_SCE_GE_GET_CMD, 0xcdu, 0u, 0u, 0u) == 0xcd000055u &&
+               gsw_call(NID_SCE_GE_GET_CMD, 0xcfu, 0u, 0u, 0u) == 0xcf000044u,
            "SIGNAL RCALL is relative to the SIGNAL, and a hardware CALL/RET nests inside it");
 
     /* The stack holds SceGeListArgs.numStacks entries. With none, a CALL is the driver's
@@ -49217,7 +49298,7 @@ static void test_ge_signal_jump_call_ret(void) {
             const uint32_t h = gsw_call(NID_SCE_GE_LIST_ENQUEUE, hl, 0u, cbid, 0u);
             if (sr_hle_test_unmodelled_stops() != stops + 1u ||
                 gsw_call(NID_SCE_GE_LIST_SYNC, h, 1u, 0u, 0u) == 0u ||
-                gsw_call(NID_SCE_GE_GET_CMD, 0xcdu, 0u, 0u, 0u) != 0u)
+                gsw_call(NID_SCE_GE_GET_CMD, 0xcdu, 0u, 0u, 0u) != 0xcd000000u)
                 handler_stops_ok = 0;
         }
     }
@@ -49243,7 +49324,7 @@ static void test_ge_signal_jump_call_ret(void) {
                                         with_null_cb ? id_none : 0xffffffffu, 0u);
             if (sr_hle_test_unmodelled_stops() != stops ||
                 gsw_call(NID_SCE_GE_LIST_SYNC, h, 1u, 0u, 0u) != 0u ||
-                gsw_call(NID_SCE_GE_GET_CMD, 0xcdu, 0u, 0u, 0u) != 0xbbu)
+                gsw_call(NID_SCE_GE_GET_CMD, 0xcdu, 0u, 0u, 0u) != 0xcd0000bbu)
                 no_handler_runs_on = 0;
         }
     }
@@ -49384,13 +49465,13 @@ static void test_ge_signal_handler_dispatch(void) {
             snprintf(msg, sizeof msg, "SIGNAL 0x%02x, compiled SDK 0x%08x: %s", behaviour, sdks[v],
                      behaviour == 1u ? "the list waits at the SIGNAL while the handler runs (marker A only)"
                                      : "the list has run on past the END when the handler runs (marker B)");
-            expect(s_gsh_mark_in == (behaviour == 1u ? 0xaau : 0xbbu) &&
+            expect(s_gsh_mark_in == (behaviour == 1u ? 0xcd0000aau : 0xcd0000bbu) &&
                        s_gsh_mark_out == s_gsh_mark_in, msg);
             snprintf(msg, sizeof msg, "SIGNAL 0x%02x, compiled SDK 0x%08x: the list finishes, the marker "
                      "after the SIGNAL is written and the finish callback runs once, after the handler",
                      behaviour, sdks[v]);
             expect(gsw_call(NID_SCE_GE_LIST_SYNC, qid, 1u, 0u, 0u) == 0u &&
-                       gsw_call(NID_SCE_GE_GET_CMD, 0xcdu, 0u, 0u, 0u) == 0xbbu &&
+                       gsw_call(NID_SCE_GE_GET_CMD, 0xcdu, 0u, 0u, 0u) == 0xcd0000bbu &&
                        s_gsh_fin_calls == 1u && s_gsh_fin_id == 0x5678u &&
                        s_gsh_fin_seq > s_gsh_last_sig_seq, msg);
         }
@@ -49419,7 +49500,7 @@ static void test_ge_signal_handler_dispatch(void) {
                      "as (0x1234, signal_arg, after-END address) when the stall passes the SIGNAL, the list "
                      "stalls there and runs on through two more stall updates to its finish callback",
                      behaviour, capture_sdk ? "0x06060110" : "none set");
-            expect(held == 0u && at_signal == 1u && stalled_after_signal == 3u && marker_b == 0xbbu &&
+            expect(held == 0u && at_signal == 1u && stalled_after_signal == 3u && marker_b == 0xcd0000bbu &&
                        sr_hle_test_unmodelled_stops() == stops && s_gsh_sig_calls == 1u &&
                        s_gsh_id[0] == 0x1234u && s_gsh_arg == GSH_SIG_ARG && s_gsh_a2 == GSH_LIST + 12u &&
                        gsw_call(NID_SCE_GE_LIST_SYNC, qid, 1u, 0u, 0u) == 0u && s_gsh_fin_calls == 1u &&
@@ -49469,7 +49550,7 @@ static void test_ge_signal_handler_dispatch(void) {
         for (uint32_t i = 0; i < 20u; i++) if (s_gsh_id[i] != i) in_order = 0;
         expect(sr_hle_test_unmodelled_stops() == stops && s_gsh_sig_calls == 20u && in_order &&
                    gsw_call(NID_SCE_GE_LIST_SYNC, qid, 1u, 0u, 0u) == 0u &&
-                   gsw_call(NID_SCE_GE_GET_CMD, 0xcdu, 0u, 0u, 0u) == 19u &&
+                   gsw_call(NID_SCE_GE_GET_CMD, 0xcdu, 0u, 0u, 0u) == 0xcd000013u &&
                    s_gsh_fin_calls == 1u && s_gsh_fin_seq > s_gsh_last_sig_seq,
                "twenty CONTINUE SIGNALs call twenty handlers in list order, past the 8-call queue, "
                "and the finish callback runs after the last");
@@ -49558,7 +49639,7 @@ static void test_ge_list_call_ret_faults_and_long_runs(void) {
     uint32_t id = gsw_call(NID_SCE_GE_LIST_ENQUEUE, cl, 0u, 0xffffffffu, 0u);
     expect(sr_hle_test_unmodelled_stops() == stops + 1u &&
                gsw_call(NID_SCE_GE_LIST_SYNC, id, 1u, 0u, 0u) != 0u &&
-               gsw_call(NID_SCE_GE_GET_CMD, 0xcdu, 0u, 0u, 0u) == 0u,
+               gsw_call(NID_SCE_GE_GET_CMD, 0xcdu, 0u, 0u, 0u) == 0xcd000000u,
            "a CALL with the GE call stack full stops the run by name, and the list does not run on");
     sr_hle_test_ge_lists_reset();
     (void)ge_take_signal_fault(NULL, 0);
@@ -49576,7 +49657,7 @@ static void test_ge_list_call_ret_faults_and_long_runs(void) {
     id = gsw_call(NID_SCE_GE_LIST_ENQUEUE, rl, 0u, 0xffffffffu, 0u);
     expect(sr_hle_test_unmodelled_stops() == stops + 1u &&
                gsw_call(NID_SCE_GE_LIST_SYNC, id, 1u, 0u, 0u) != 0u &&
-               gsw_call(NID_SCE_GE_GET_CMD, 0xcdu, 0u, 0u, 0u) == 0u,
+               gsw_call(NID_SCE_GE_GET_CMD, 0xcdu, 0u, 0u, 0u) == 0xcd000000u,
            "a RET with an empty GE call stack stops the run by name, and the list does not run on");
     sr_hle_test_ge_lists_reset();
     (void)ge_take_signal_fault(NULL, 0);
@@ -49594,7 +49675,7 @@ static void test_ge_list_call_ret_faults_and_long_runs(void) {
     id = gsw_call(NID_SCE_GE_LIST_ENQUEUE, ll, 0u, 0xffffffffu, 0u);
     expect(sr_hle_test_unmodelled_stops() == stops &&
                gsw_call(NID_SCE_GE_LIST_SYNC, id, 1u, 0u, 0u) == 0u &&
-               gsw_call(NID_SCE_GE_GET_CMD, 0xcdu, 0u, 0u, 0u) == 0xccu,
+               gsw_call(NID_SCE_GE_GET_CMD, 0xcdu, 0u, 0u, 0u) == 0xcd0000ccu,
            "a list of more than 2^20 commands with no stall address runs on to its END");
     sr_hle_test_ge_lists_reset();
     (void)ge_take_signal_fault(NULL, 0);
@@ -49715,9 +49796,9 @@ static void test_ge_signal_depth_origin_stall(void) {
     const uint32_t a = gsw_call(NID_SCE_GE_LIST_ENQUEUE, m3, 0u, 0xffffffffu, 0u);
     expect(sr_hle_test_unmodelled_stops() == stops &&
                gsw_call(NID_SCE_GE_LIST_SYNC, a, 1u, 0u, 0u) == 0u &&
-               gsw_call(NID_SCE_GE_GET_CMD, 0xcdu, 0u, 0u, 0u) == 0x99u &&
-               gsw_call(NID_SCE_GE_GET_CMD, 0xceu, 0u, 0u, 0u) == 0x88u &&
-               gsw_call(NID_SCE_GE_GET_CMD, 0xcfu, 0u, 0u, 0u) == 0x77u,
+               gsw_call(NID_SCE_GE_GET_CMD, 0xcdu, 0u, 0u, 0u) == 0xcd000099u &&
+               gsw_call(NID_SCE_GE_GET_CMD, 0xceu, 0u, 0u, 0u) == 0xce000088u &&
+               gsw_call(NID_SCE_GE_GET_CMD, 0xcfu, 0u, 0u, 0u) == 0xcf000077u,
            "a SIGNAL CALL one hardware CALL deep: SIGNAL RET restores the caller's depth");
 
     /* The same lists with an unpaired hardware RET first in the callee: the callee's stack is
@@ -49731,7 +49812,7 @@ static void test_ge_signal_depth_origin_stall(void) {
     const uint32_t a2 = gsw_call(NID_SCE_GE_LIST_ENQUEUE, m3, 0u, 0xffffffffu, 0u);
     expect(sr_hle_test_unmodelled_stops() == stops + 1u &&
                gsw_call(NID_SCE_GE_LIST_SYNC, a2, 1u, 0u, 0u) != 0u &&
-               gsw_call(NID_SCE_GE_GET_CMD, 0xcdu, 0u, 0u, 0u) == 0u,
+               gsw_call(NID_SCE_GE_GET_CMD, 0xcdu, 0u, 0u, 0u) == 0xcd000000u,
            "an unpaired hardware RET at a SIGNAL CALL's floor stops the run by name");
     sr_hle_test_ge_lists_reset();
 
@@ -49754,8 +49835,8 @@ static void test_ge_signal_depth_origin_stall(void) {
     const uint32_t b = gsw_call(NID_SCE_GE_LIST_ENQUEUE, m4, 0u, 0xffffffffu, 0u);
     expect(sr_hle_test_unmodelled_stops() == stops &&
                gsw_call(NID_SCE_GE_LIST_SYNC, b, 1u, 0u, 0u) == 0u &&
-               gsw_call(NID_SCE_GE_GET_CMD, 0xcdu, 0u, 0u, 0u) == 0xa1u &&
-               gsw_call(NID_SCE_GE_GET_CMD, 0xceu, 0u, 0u, 0u) == 0xa2u,
+               gsw_call(NID_SCE_GE_GET_CMD, 0xcdu, 0u, 0u, 0u) == 0xcd0000a1u &&
+               gsw_call(NID_SCE_GE_GET_CMD, 0xceu, 0u, 0u, 0u) == 0xce0000a2u,
            "SIGNAL OCALL and OJUMP are relative to the offset register, without BASE");
 
     /* SIGNAL RET restores the caller's BASE register itself, not only the value sceGeGetCmd
@@ -49776,7 +49857,7 @@ static void test_ge_signal_depth_origin_stall(void) {
     MEM_W32(wrong + 4u, 0x0b000000u);
     const uint32_t c = gsw_call(NID_SCE_GE_LIST_ENQUEUE, m5, 0u, 0xffffffffu, 0u);
     expect(gsw_call(NID_SCE_GE_LIST_SYNC, c, 1u, 0u, 0u) == 0u &&
-               gsw_call(NID_SCE_GE_GET_CMD, 0xcfu, 0u, 0u, 0u) == 0xb3u,
+               gsw_call(NID_SCE_GE_GET_CMD, 0xcfu, 0u, 0u, 0u) == 0xcf0000b3u,
            "SIGNAL RET restores BASE for the caller's later addressing");
 
     /* A JUMP to an address that is not word-aligned, or not readable, is the driver's address
@@ -49818,8 +49899,8 @@ static void test_ge_signal_depth_origin_stall(void) {
            "a list stalled on the END of its SIGNAL CALL waits there");
     expect(gsw_call(NID_SCE_GE_LIST_UPDATE_STALL_ADDR, f, m7 + 24u, 0u, 0u) == 0u &&
                gsw_call(NID_SCE_GE_LIST_SYNC, f, 1u, 0u, 0u) == 0u &&
-               gsw_call(NID_SCE_GE_GET_CMD, 0xcdu, 0u, 0u, 0u) == 0xc2u &&
-               gsw_call(NID_SCE_GE_GET_CMD, 0xcfu, 0u, 0u, 0u) == 0xc1u,
+               gsw_call(NID_SCE_GE_GET_CMD, 0xcdu, 0u, 0u, 0u) == 0xcd0000c2u &&
+               gsw_call(NID_SCE_GE_GET_CMD, 0xcfu, 0u, 0u, 0u) == 0xcf0000c1u,
            "a SIGNAL CALL split by a stall between it and its END still calls when resumed");
     sr_hle_test_ge_lists_reset();
 }
@@ -50982,12 +51063,12 @@ static void test_ge_enqueue_busy_while_drawing(void) {
     memset(&cpu, 0, sizeof(cpu));
     const uint32_t qid = ge_tim_enqueue(&cpu, GE_TIM_DL);
     expect(ge_tim_sync(&cpu, NID_SCE_GE_LIST_SYNC, qid, 1u) == 2u && s_ge_tim_calls == 0u &&
-               ge_tim_sync(&cpu, NID_SCE_GE_GET_CMD, 0xcdu, 0u) == 0x31u,
+               ge_tim_sync(&cpu, NID_SCE_GE_GET_CMD, 0xcdu, 0u) == 0xcd000031u,
            "drawing duplicate: the list ran to its END and is still drawing");
     MEM_W32(GE_TIM_DL, 0xcd000032u);                                  /* FOG1 0x32 */
     expect(ge_tim_enqueue(&cpu, GE_TIM_DL) == 0x80000021u,
            "drawing duplicate: its address is BUSY (0x80000021) before the completion");
-    expect(ge_tim_sync(&cpu, NID_SCE_GE_GET_CMD, 0xcdu, 0u) == 0x31u && s_ge_tim_calls == 0u &&
+    expect(ge_tim_sync(&cpu, NID_SCE_GE_GET_CMD, 0xcdu, 0u) == 0xcd000031u && s_ge_tim_calls == 0u &&
                ge_tim_sync(&cpu, NID_SCE_GE_LIST_SYNC, qid, 1u) == 2u,
            "drawing duplicate: the refusal ran no command and completed nothing");
     s_vtime_us = 1100u;
@@ -50996,7 +51077,7 @@ static void test_ge_enqueue_busy_while_drawing(void) {
            "drawing duplicate: the list completes once its drawing time has passed");
     const uint32_t again = ge_tim_enqueue(&cpu, GE_TIM_DL);
     expect((again & 0xff000000u) == 0x35000000u &&
-               ge_tim_sync(&cpu, NID_SCE_GE_GET_CMD, 0xcdu, 0u) == 0x32u,
+               ge_tim_sync(&cpu, NID_SCE_GE_GET_CMD, 0xcdu, 0u) == 0xcd000032u,
            "drawing duplicate: after the completion the same address enqueues and runs");
     s_vtime_us = 1200u;
     scheduler_service_pending();
@@ -86849,6 +86930,7 @@ static int hle_selftest_main(int argc, char **argv) {
     test_ge_enqueue_refuses_misaligned_addresses();
     test_ge_enqueue_busy_on_active_list();
     test_ge_enqueue_busy_uses_the_paused_resume_address();
+    test_ge_get_cmd_reads_whole_words();
     test_ge_signal_jump_call_ret();
     test_ge_signal_handler_dispatch();
     test_ge_list_call_ret_faults_and_long_runs();

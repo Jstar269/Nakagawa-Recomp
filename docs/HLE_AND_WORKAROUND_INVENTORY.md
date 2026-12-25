@@ -43,20 +43,16 @@ handler that `PROFILE_ZERO_UNREVIEWED_IMPORTS` in `tools/hle_registry_meta.py` d
 list, and when an entry there is no longer imported or no longer `unreviewed`. That list
 names #341 on every entry and only shrinks: reviewing a handler retires its entries.
 
-Every other dedicated handler that stays `unreviewed` has a line in `UNREVIEWED_REASONS` in the
-same file, which says what its review still needs
-([#2807](https://github.com/Jstar269/nakagawa-recomp/issues/2807)).
-
 <!-- BEGIN GENERATED HLE STATUS CENSUS -->
 ### HLE Semantic Status Census
 
-Registered NIDs: **732** (dedicated **684**, fake_success **3**, controlled_unsupported **45**).
-Semantic handler census: **661** handlers across **30** API families, covering **691** handler-associated NID registrations.
+Registered NIDs: **734** (dedicated **686**, fake_success **3**, controlled_unsupported **45**).
+Semantic handler census: **662** handlers across **30** API families, covering **693** handler-associated NID registrations.
 
 | Semantic Status | Handlers | NID Registrations |
 | :--- | :---: | :---: |
 | `complete` | 14 | 23 |
-| `partial` | 606 | 621 |
+| `partial` | 607 | 623 |
 | `compatibility` | 1 | 1 |
 | `controlled_unsupported` | 3 | 7 |
 | `unreviewed` | 37 | 39 |
@@ -73,7 +69,7 @@ Semantic handler census: **661** handlers across **30** API families, covering *
 | `sceDmac` | 0 | 2 | 0 | 0 | 0 | 2 | 2 |
 | `sceFont` | 0 | 18 | 0 | 0 | 0 | 18 | 18 |
 | `sceGe` | 2 | 12 | 0 | 0 | 0 | 14 | 14 |
-| `sceHprm` | 0 | 4 | 0 | 0 | 0 | 4 | 4 |
+| `sceHprm` | 0 | 5 | 0 | 0 | 0 | 5 | 6 |
 | `sceImpose` | 0 | 2 | 0 | 0 | 0 | 2 | 2 |
 | `sceIo` | 2 | 31 | 0 | 0 | 1 | 34 | 34 |
 | `sceKernel` | 3 | 180 | 0 | 0 | 8 | 191 | 209 |
@@ -93,7 +89,7 @@ Semantic handler census: **661** handlers across **30** API families, covering *
 | `sceVaudio` | 0 | 3 | 0 | 0 | 0 | 3 | 3 |
 | `sceVideocodec` | 0 | 10 | 0 | 0 | 0 | 10 | 10 |
 | `sceWlan` | 0 | 2 | 0 | 0 | 0 | 2 | 3 |
-| **Total** | **14** | **606** | **1** | **3** | **37** | **661** | **691** |
+| **Total** | **14** | **607** | **1** | **3** | **37** | **662** | **693** |
 
 #### Complete Handlers (Evidence-Backed)
 
@@ -646,6 +642,10 @@ Semantic handler census: **661** handlers across **30** API families, covering *
   - Limitation: reports the modeled accessory state, 0 by default as measured twice on the oracle console; the accessory state during that run was not recorded, so the value with a remote attached is not measured
   - Evidence: docs/HARDWARE_ORACLE.md (PSP-HLE-HPRM-001: hprm-remote-first, hprm-remote-second)
   - Evidence: tests/native/hle_thread_selftest.c:test_td24b_cheap_hle_batch
+- **`h_HprmLatch`** (`sceHprm`): `sceHprmPeekLatch` (0x2bcec83e), `sceHprmReadLatch` (0x40d2f9f0)
+  - Limitation: measured with no remote plugged in, the only state the runtime has; the answer to an output that cannot be written is not measured
+  - Evidence: docs/HARDWARE_ORACLE.md (PSP-HLE-HPRM-002: hk-peek-latch-*, hk-read-latch-*)
+  - Evidence: tests/native/hle_thread_selftest.c:test_hprm_latches
 - **`h_HprmPeekCurrentKey`** (`sceHprm`): `sceHprmPeekCurrentKey` (0x1910b327)
   - Limitation: measured with no remote plugged in, the only state the runtime has; the answer to an output that cannot be written is not measured
   - Evidence: docs/HARDWARE_ORACLE.md (PSP-HLE-HPRM-002: hk-key-*)
@@ -2040,7 +2040,7 @@ Semantic handler census: **661** handlers across **30** API families, covering *
   - Evidence: PSP #4323 case 205 (PSP-3000, 6.61, WLAN on, Resolver first): Term before the first Init returns 0
   - Evidence: PSPAutotests tests/net/adhoc/apctlinit and tests/net/inet/offline (e37443a681c6a4d562f32b6b48e1f4e36cd69c97, source and expected captures): Term after Init returns 0 and Term again returns 0, with no handler left added
 - **`h_NetEtherNtostr`** (`sceNet`): `sceNetEtherNtostr` (0x89360950)
-  - Limitation: formats a readable six-byte MAC address into the bounded 18-byte lowercase text form without a network stack and returns the text address; the return value (PPSSPP treats the call as void), invalid pointer precedence and the complete text domain are not hardware measured
+  - Limitation: formats a readable six-byte MAC address into the bounded 18-byte lowercase text form without a network stack and returns its length, 0x11, which pspautotests net/primary/ether.expected records on a PSP (corroborative, not measured by this project); invalid pointer precedence and the complete text domain are not hardware measured
   - Evidence: tests/native/hle_thread_selftest.c:test_named_refusals
 - **`h_NetGetLocalEtherAddr`** (`sceNet`): `sceNetGetLocalEtherAddr` (0x0bf0a3ae)
   - Limitation: always 0x80410180, because no ad hoc group and no access point connection ever starts with no network; the address a PSP returns once one has started is not modelled; the answer before sceNetInit is UNMEASURED

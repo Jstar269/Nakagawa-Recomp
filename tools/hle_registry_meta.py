@@ -2096,7 +2096,7 @@ HANDLER_METADATA: dict[str, HandlerMetadata] = {
         "evidence": [
             "tests/native/hle_thread_selftest.c:test_named_refusals",
         ],
-        "limitation": "formats a readable six-byte MAC address into the bounded 18-byte lowercase text form without a network stack and returns the text address; the return value (PPSSPP treats the call as void), invalid pointer precedence and the complete text domain are not hardware measured",
+        "limitation": "formats a readable six-byte MAC address into the bounded 18-byte lowercase text form without a network stack and returns its length, 0x11, which pspautotests net/primary/ether.expected records on a PSP (corroborative, not measured by this project); invalid pointer precedence and the complete text domain are not hardware measured",
     },
     "h_IoDopen": {
         "status": "partial",
@@ -3703,6 +3703,14 @@ HANDLER_METADATA: dict[str, HandlerMetadata] = {
         "evidence": [
             "docs/HARDWARE_ORACLE.md (PSP-HLE-HPRM-002: hk-key-*)",
             "tests/native/hle_thread_selftest.c:test_hprm_current_key",
+        ],
+        "limitation": "measured with no remote plugged in, the only state the runtime has; the answer to an output that cannot be written is not measured",
+    },
+    "h_HprmLatch": {
+        "status": "partial",
+        "evidence": [
+            "docs/HARDWARE_ORACLE.md (PSP-HLE-HPRM-002: hk-peek-latch-*, hk-read-latch-*)",
+            "tests/native/hle_thread_selftest.c:test_hprm_latches",
         ],
         "limitation": "measured with no remote plugged in, the only state the runtime has; the answer to an output that cannot be written is not measured",
     },
