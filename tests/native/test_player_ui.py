@@ -6150,7 +6150,8 @@ class NativePlayerUiTests(unittest.TestCase):
     def test_next_ui_local_play_says_this_device_lost_its_hosting_address(self) -> None:
         """#5662: a launcher started with Local play set to host at an address this device does
         not have says so on Local play's row and on a game's page. Joining at that address, or
-        hosting without its consent, says neither."""
+        hosting without its consent, says neither, and so does a machine with no address to host
+        at, such as one with Wi-Fi off: there the address did not change."""
         # A link-local address, so Local play takes it, from the 256 that no device may pick
         # (RFC 3927, section 2.1), so this machine does not have it.
         address = "169.254.0.77"
@@ -6171,7 +6172,9 @@ class NativePlayerUiTests(unittest.TestCase):
                              if line.startswith(prefix)]
                     self.assertTrue(pages, run["stdout"])
                     drawn = " ".join(pages[-1].split())
-                    self.assertEqual(sentence in drawn, gone, drawn)
+                    found = re.search(r"^\[PLAYER_UI_TEST\] hosting_addresses=(\d+)", str(run["stdout"]), re.M)
+                    assert found is not None
+                    self.assertEqual(sentence in drawn, gone and int(found[1]) > 0, drawn)
 
     def test_next_ui_online_play_list_entry_needs_its_card(self) -> None:
         """#1139, maintainer decision of 2026-11-20: PPSSPP's downloaded server list may name

@@ -17542,7 +17542,8 @@ static void test_adhoc_turned_off_in_launcher(void) {
 /* ---- Online play turned off after the lobby is gone: the data streams end too (#1139) ------ */
 /* The lobby can be lost while a game's data streams still run (they use their own connections to
  * the relay). Turning Online play off must end those as well, and no socket may open after it.
- * (a) a PDP socket's stream, (b) a live PTP stream the game is sending on, (c) new sockets. */
+ * (a) a PDP socket's stream, (b) a live PTP stream the game is sending on, (c) new sockets,
+ * (d) the new login that the next scan makes after a lost lobby. */
 static int s_offd_case;
 static int s_offd_done;
 
@@ -17716,6 +17717,23 @@ static void offd_main_fn(CpuState *cpu) {
         if (accepted >= 0) tp->ops->ptp_close(tp, accepted);
         if (peer_lsn >= 0) tp->ops->ptp_close(tp, peer_lsn);
         if (ptp > 0) (void)adh(0x157e6225u /* PtpClose */, (uint32_t)ptp, 0u, 0u);
+    } else if (s_offd_case == 3) {
+        /* (d) The game scans in the 250 ms between two looks for the launcher's file. */
+        offd_kill_lobby(cpu);
+        for (int w = 0; w < 400; w++) d3_step(cpu);
+        const int lobbies = off_active_peers();
+        nk_relay_client_advance_clock_for_test(3000u); /* past the pause before a new login */
+        offd_turn_off();
+        const uint32_t scan = adh(ADH_NID_SCAN, 0u, 0u, 0u);
+        int most = lobbies;
+        for (int w = 0; w < 300; w++) {
+            tp->ops->pump(tp);
+            d3_step(cpu);
+            if (off_active_peers() > most) most = off_active_peers();
+        }
+        snprintf(msg, sizeof(msg), "offd.d: a scan right after the turn-off makes no new login "
+                                   "(rc=0x%08x lobby connections %d, at most %d)", scan, lobbies, most);
+        expect(s_adh_events >= 2u && lobbies == 0 && most == 0, msg);
     } else {
         /* (c) Lobby lost, then turned off, with no socket open: nothing opens after it. */
         const int peer_lsn = tp->ops->ptp_listen(tp, 0x5301u, 4);
@@ -17767,7 +17785,7 @@ static void test_adhoc_turned_off_ends_data_streams(void) {
 #endif
     static char path[512];
     snprintf(path, sizeof(path), "%s/hle_adhoc_online_off_data.marker", HLE_BUILD_ROOT);
-    for (int c = 0; c < 3; c++) {
+    for (int c = 0; c < 4; c++) {
         (void)remove(path);
         AdhP2MiniRelay srv;
         expect(mr_start(&srv), "offd: mini relay started");

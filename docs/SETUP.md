@@ -2395,9 +2395,9 @@ speaks this protocol can join the room. **Host here** names this device's next p
 IPv4 address; there is no broadcast discovery. The host listens on that address only, never on
 every interface, and only while the hosting game's ad hoc session runs; it accepts only loopback and
 private or link-local devices inside that address's subnet, at most 16 players, with bounded
-buffers, rates and timeouts, and it never opens an outbound connection. A player whose game stays
-paused for more than 15 seconds leaves the room; while the hosting game is paused, or in the
-background on Android, the room waits with its ports open, since the host's clock advances only
+buffers, rates and timeouts, and it never opens an outbound connection. A player who
+pauses stays in the room; on Android, a game that is in the background for more than 15 seconds
+leaves it. While the hosting game is paused, or in the background on Android, the room waits with its ports open, since the host's clock advances only
 while its game runs. Local play and Online play are never on together: turning either on turns the
 other off. Turning Local play off ends a running game's room the same way as Online play's turn-off,
 through a file the launcher writes; if that file can't be written, the switch says that the running

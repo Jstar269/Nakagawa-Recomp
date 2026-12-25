@@ -630,7 +630,8 @@ static int adhoc_parse_port_offset(uint16_t *out) {
 /* Turning Online play off in the launcher while a game runs (#1139). The launcher names a file in
  * SR_ADHOC_OFF_FILE when it starts a game with Online play on, and creates that file when the user
  * turns Online play off. While the relay is in use the lobby pump, the socket pump and each socket
- * open look for it, at most every 250 ms of host time; once it exists adhoc_apply_turn_off ends
+ * open look for it, at most every 250 ms of host time, and a new login after a lost lobby always
+ * does; once it exists adhoc_apply_turn_off ends
  * every connection (the lobby and each data stream, even after the lobby was lost), the lobby-lost
  * path below tells the game if it had not been told, and no new connection is made in this run.
  * Log lines name it. */
@@ -1109,6 +1110,9 @@ static void adhoc_note_reopened(void) {
  * way (isAdhocctlNeedLogin, Core/HLE/sceNetAdhoc.cpp:2791 and 3269). The game's sockets stay. */
 static void adhocctl_reconnect_lobby(void) {
     if (!s_adhoc_relay_client || !nk_relay_client_lobby_dead(s_adhoc_relay_client)) return;
+#ifndef __3DS__
+    s_adhoc_off_next_ms = 0u; /* a new login always looks: none goes out after the turn-off */
+#endif
     adhoc_apply_turn_off();
     if (nk_relay_client_reconnect(s_adhoc_relay_client) != NK_NET_OK) return;
     adhocctl_set_lobby_group(0);

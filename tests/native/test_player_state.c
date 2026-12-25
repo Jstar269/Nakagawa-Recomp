@@ -4144,6 +4144,17 @@ static void test_local_play_says_when_its_address_is_gone(void) {
     assert(player_app_local_play_address_gone_text(app, true) == NULL);
     assert(dev_log_count(app, ip_text) == 0u);
     player_app_check_local_play_address(app);
+    {
+        /* On a machine with no network the address did not change: there is none, and nothing that
+           turning Local play off and on could offer. */
+        NkLanHostAddress other;
+        if (nk_lan_host_local_addresses(&other, 1u) == 0u) {
+            assert(!app->local_play_address_gone && dev_log_count(app, ip_text) == 0u);
+            free(app);
+            printf("[PLAYER_STATE_TEST] Local play on a device without a network says nothing PASS\n");
+            return;
+        }
+    }
     assert(app->local_play_address_gone);
     text = player_app_local_play_address_gone_text(app, true);
     assert(text != NULL && strcmp(text, NK_UI_STR(SETTINGS_LOCAL_PLAY_ADDRESS_GONE)) == 0);
@@ -27328,7 +27339,12 @@ static void test_online_start_update_check(void) {
     app->settings.online_play = true;
     snprintf(app->settings.online_play_server, sizeof(app->settings.online_play_server), "socom.cc");
     snprintf(app->settings.online_play_consent, sizeof(app->settings.online_play_consent), "socom.cc");
+    /* The library's question about newer versions stays shut over a launch that waits. */
+    app->settings.nickname_asked = true;
+    app->settings.update_question_asked = app->settings.check_updates_at_start = false;
+    assert(player_app_update_question_visible(app));
     player_app_request_launch(app, 0);
+    assert(!player_app_update_question_visible(app));
     assert(player_app_online_start_step(app, now) == PLAYER_ONLINE_START_WAIT);
     assert(app->active_view == VIEW_ONLINE_PLAY_CARD && app->request_launch);
     assert(strcmp(app->online_play_card_server, "socom.cc") == 0);

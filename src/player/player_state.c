@@ -5809,14 +5809,16 @@ const char *player_app_local_play_blocked_text(const PlayerApp *app) {
 void player_app_check_local_play_address(PlayerApp *app) {
     uint32_t ip = 0u;
     unsigned prefix = 0u;
+    NkLanHostAddress other;
     bool was_gone;
     if (!app) return;
     was_gone = app->local_play_address_gone;
-    /* A joining address has no prefix: it is another device's. */
+    /* A joining address has no prefix: it is another device's. With no address to host at, as with
+       Wi-Fi off, this one has not changed, and turning Local play off and on would find none. */
     app->local_play_address_gone =
         player_app_local_play_consented(&app->settings) &&
         nk_relay_parse_ipv4_prefix(app->settings.local_play_address, &ip, &prefix) &&
-        nk_lan_host_address_missing(ip);
+        nk_lan_host_address_missing(ip) && nk_lan_host_local_addresses(&other, 1u) != 0u;
     if (app->local_play_address_gone && !was_gone) {
         player_dev_log_add(app, "settings", "local play can't host: this device no longer has %s",
                            app->settings.local_play_address);

@@ -973,6 +973,21 @@ static void test_ended_streams_and_lobby_come_back(void) {
     for (size_t j = 0u; j < sizeof srv.peers / sizeof srv.peers[0]; j++)
         marked += srv.peers[j].logged_in && memcmp(srv.peers[j].mac, mac_a, 6) == 0 &&
                   strcmp((const char *)srv.peers[j].nick, "PlayerA  ") == 0;
+    /* It is lost again at once: no new login before two seconds, so that a game that asks all the
+     * time does not hammer someone else's server. */
+    for (size_t j = 0u; j < sizeof srv.peers / sizeof srv.peers[0]; j++) {
+        if (!srv.peers[j].active || memcmp(srv.peers[j].mac, mac_a, 6) != 0) continue;
+        t_close(srv.peers[j].fd);
+        srv.peers[j].fd = T_INV;
+        srv.peers[j].active = 0;
+    }
+    pump_rounds(&srv, a, b, 20);
+    CHECK(nk_relay_client_lobby_dead(ca) && nk_relay_client_reconnect(ca) == NK_NET_DEAD,
+          "come back: a new login right after a lost one is refused");
+    nk_relay_client_advance_clock_for_test(3000u);
+    CHECK(nk_relay_client_reconnect(ca) == NK_NET_OK && a->ops->connect(a, grp) == NK_NET_OK &&
+              pump_take(&srv, a, b, a, ev, 8) == 1u && ev[0].kind == NK_LOBBY_CONNECT_BSSID,
+          "come back: two seconds later it goes through");
     CHECK(marked == 1u, "come back: the new login has Nakagawa's mark on the name, like the first (#5842)");
     pump_rounds(&srv, a, b, 20);
     CHECK(pdp_roundtrip(&srv, b, pb, mac_a, 0x1100u, a, pa, "fourth") == NK_NET_OK,

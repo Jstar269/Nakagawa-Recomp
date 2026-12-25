@@ -74,8 +74,10 @@ typedef struct NkLanHostLimits {
                                  * client sends a PING every 5 s, so one that stops for up to 15 s
                                  * stays, as the Local play card says */
     uint32_t slow_ms;           /* [30000] a peer that reads none of the bytes queued to it for
-                                 * this long is disconnected; longer than idle_ms, so a paused
-                                 * player's sockets stay as long as the player does */
+                                 * this long is disconnected. A paused player still answers but
+                                 * reads little (#5661): it stays in the room, and when others keep
+                                 * sending it a lot, its data connections end after this time. A
+                                 * PDP socket opens again by itself, a PTP stream does not */
     uint32_t ptp_accept_ms;     /* [10000] a PTP connect not accepted in this time is refused */
     uint32_t flood_ms;          /* [60000] what is over a rate below waits, unread, for the next
                                  * second; a connection over it in every second for this long is

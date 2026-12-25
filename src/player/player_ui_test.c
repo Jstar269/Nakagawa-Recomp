@@ -1424,6 +1424,7 @@ void player_ui_test_report_frame(int frame_number, const PlayerApp *app,
 
 /* ---- The seam main.c calls (player_ui_test.h). Each moved here from main.c unchanged. ---- */
 
+#include "nk_adhoc_lan_host.h"
 #include "nk_platform.h"
 #include "nk_psp_keystore.h"
 #include "nk_title_manifest.h"
@@ -1971,6 +1972,12 @@ void player_ui_test_begin_first_frame(PlayerUiTest *t) {
     t->first_frame_started_ns = t->mode ? SDL_GetTicksNS() : 0;
     t->first_frame_validation_count = t->mode
         ? player_app_ui_test_validation_calls() : 0;
+    if (t->mode) {
+        /* Whether this machine could host Local play at all: a page says less where it can't. */
+        NkLanHostAddress mine[NK_LAN_HOST_MAX_ADDRESSES];
+        printf("[PLAYER_UI_TEST] hosting_addresses=%zu\n",
+               nk_lan_host_local_addresses(mine, NK_LAN_HOST_MAX_ADDRESSES));
+    }
 }
 
 void player_ui_test_end_first_frame(PlayerUiTest *t, const PlayerApp *app,

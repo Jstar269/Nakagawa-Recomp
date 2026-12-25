@@ -2198,6 +2198,7 @@ enum {
     T_CURLOPT_WRITEFUNCTION = 20011,
     T_CURLOPT_HEADERFUNCTION = 20079,
     T_CURLINFO_RESPONSE_CODE = 0x200002,
+    T_CURLINFO_HTTP_CONNECTCODE = 0x200016,
     T_CURLINFO_CONTENT_LENGTH_DOWNLOAD_T = 0x60000F,
     T_CURLPROTO_HTTPS = 2,
     T_CURLE_PARTIAL_FILE = 18,
@@ -2222,6 +2223,7 @@ typedef struct {
     int result;            /* the code the transfer ends with; 0: success */
     const char *trailer;   /* a header line that arrives after the body */
     bool stall;            /* no byte ever arrives */
+    long tunnel;           /* what a proxy answered to the request for a tunnel; 0: no proxy */
 } FakeCurlAnswer;
 
 typedef struct {
@@ -2362,6 +2364,8 @@ static int fake_curl_easy_getinfo(void *easy, int info, ...) {
     va_start(args, info);
     if (info == T_CURLINFO_RESPONSE_CODE) {
         *va_arg(args, long *) = g_curl.code;
+    } else if (info == T_CURLINFO_HTTP_CONNECTCODE) {
+        *va_arg(args, long *) = g_curl.answer ? g_curl.answer->tunnel : 0;
     } else if (info == T_CURLINFO_CONTENT_LENGTH_DOWNLOAD_T) {
         long long *announced = va_arg(args, long long *);
         if (g_curl.no_length_info) code = T_CURLE_UNKNOWN_OPTION;
@@ -3006,6 +3010,30 @@ static void test_curl_failures(const PackageCurlApi *api) {
     assert(response.failure && strcmp(response.failure, T_TLS_FAILURE_WORDS) == 0);
     assert(response.http_status == 0 && response.refused == NULL && response.read == NULL);
     assert_curl_idle();
+    /* A proxy that asks for a sign-in refuses the tunnel, which libcurl reports as an error and no
+       status of the request (#5666): the card names the proxy, and the caller gets the 407. Any
+       other answer of a proxy is no connection. */
+    {
+        static const long tunnels[] = {407, 403, 0};
+        for (size_t i = 0; i < sizeof(tunnels) / sizeof(tunnels[0]); i++) {
+            const bool asks = tunnels[i] == 407;
+            fake_curl_reset();
+            answer = fake_curl_answer(NULL, NULL);
+            answer->result = T_CURLE_OPERATION_TIMEDOUT;
+            answer->tunnel = tunnels[i];
+            assert(!nk_update_check(&k_linux, curl_transport_open, &transport, "0.0.1", &result,
+                                    &error));
+            assert(strcmp(error.code, asks ? "UPDATE_PROXY_SIGN_IN" : "UPDATE_OFFLINE") == 0);
+            assert_curl_idle();
+            fake_curl_reset();
+            answer = fake_curl_answer(NULL, NULL);
+            answer->result = T_CURLE_OPERATION_TIMEDOUT;
+            answer->tunnel = tunnels[i];
+            assert(!curl_transport_open(&transport, url, UPDATE_HOSTS, &response));
+            assert(response.http_status == (asks ? 407 : 0) && response.failure != NULL);
+            assert_curl_idle();
+        }
+    }
     /* The answer stops after its headers (a timeout): the read fails, it does not end. */
     fake_curl_reset();
     answer = fake_curl_answer(OK_HEADERS, "[");

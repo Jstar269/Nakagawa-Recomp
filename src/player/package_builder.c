@@ -1061,7 +1061,7 @@ static bool http_open_hops(PackageHttpGetOnce get_once, void *get_context,
         if (!get_once(get_context, followed->final_url, user_agent, hop)) {
             refused = hop->refused;
             failure = hop->failure;
-            failed_status = 0;
+            failed_status = hop->status;    /* 0, or a proxy's 407 */
             memset(hop, 0, sizeof(*hop));   /* no answer: nothing to close */
             break;
         }
@@ -1595,6 +1595,7 @@ enum {
     NK_CURLOPT_WRITEFUNCTION = 20011,
     NK_CURLOPT_HEADERFUNCTION = 20079,
     NK_CURLINFO_RESPONSE_CODE = 0x200002,
+    NK_CURLINFO_HTTP_CONNECTCODE = 0x200016,
     NK_CURLINFO_CONTENT_LENGTH_DOWNLOAD_T = 0x60000F,
     NK_CURLPROTO_HTTPS = 2,
     NK_CURLPAUSE_CONT = 0,
@@ -2023,7 +2024,11 @@ static bool curl_request_open(const PackageCurlClient *client, const char *url,
     if (request->done && request->result != 0) {
         /* No answer: no connection, a timeout, or a certificate libcurl did not accept. */
         const char *words = request->result > 0 ? api->easy_strerror(request->result) : NULL;
+        long tunnel = 0;
         hop->failure = words && words[0] ? words : "libcurl ended the request without an answer";
+        /* A proxy that asks for a sign-in refuses the tunnel: its answer is not the request's (#5666). */
+        if (api->easy_getinfo(request->easy, NK_CURLINFO_HTTP_CONNECTCODE, &tunnel) == 0 && tunnel == 407)
+            hop->status = 407;
         curl_request_free(request);
         return false;
     }
