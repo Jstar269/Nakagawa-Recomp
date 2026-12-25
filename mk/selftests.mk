@@ -1114,7 +1114,9 @@ HLE_THREAD_SELFTEST_DRY_RUN := $(findstring n,$(firstword -$(MAKEFLAGS)))
 HLE_THREAD_SELFTEST_MISSING = $(filter-out $(wildcard $(HLE_THREAD_SELFTEST_EXTRA_FILES)),$(HLE_THREAD_SELFTEST_EXTRA_FILES))
 HLE_THREAD_SELFTEST_LINK_OBJS := $(if $(HLE_THREAD_SELFTEST_DRY_RUN),$(filter-out $(HLE_THREAD_SELFTEST_MISSING),$(HLE_THREAD_SELFTEST_OBJS)),$(HLE_THREAD_SELFTEST_OBJS))
 -include $(HLE_THREAD_SELFTEST_BIN).link-record
-ifneq ($(or $(call nk_command_stale,$(HLE_THREAD_SELFTEST_RECORDED),$(HLE_THREAD_SELFTEST_SIGNATURE),$(HLE_THREAD_SELFTEST_BIN).link-record),$(HLE_THREAD_SELFTEST_MISSING)),)
+# A deleted executable is forced too: under the global .SECONDARY (mk/public_targets.mk) Make
+# skips a missing prerequisite while the .recorded file that needs it is current (#5963).
+ifneq ($(or $(call nk_command_stale,$(HLE_THREAD_SELFTEST_RECORDED),$(HLE_THREAD_SELFTEST_SIGNATURE),$(HLE_THREAD_SELFTEST_BIN).link-record),$(HLE_THREAD_SELFTEST_MISSING),$(if $(wildcard $(HLE_THREAD_SELFTEST_BIN)),,no-executable)),)
 $(HLE_THREAD_SELFTEST_BIN) $(HLE_THREAD_SELFTEST_BIN).recorded: FORCE
 endif
 
@@ -1168,7 +1170,10 @@ HLE_TITLE_SELFTEST_HEADER := $(HLE_TITLE_SELFTEST_DIR)/sr_title_config.h
 HLE_TITLE_SELFTEST_CONFIG_ARG := $(if $(strip $(HLE_TITLE_MANIFEST)),--manifest $(strip $(HLE_TITLE_MANIFEST)),)
 HLE_TITLE_SELFTEST_EXE := $(BUILD_DIR)/hle_title_production_selftest_$(HLE_TITLE_CONFIG).exe
 
-hle-title-selftest:
+# The generic configuration's sub-make builds and runs the thread selftest's executable, so that
+# executable is built here first. Named beside hle-thread-selftest under -j, the two would else
+# link one file at once, and run at once in the one scratch folder the harness uses (#5963).
+hle-title-selftest: hle-thread-selftest-build $(filter hle-thread-selftest,$(MAKECMDGOALS))
 	$(MAKE) --no-print-directory hle-title-selftest-one HLE_TITLE_CONFIG=generic HLE_TITLE_MANIFEST=
 	$(MAKE) --no-print-directory hle-title-selftest-one HLE_TITLE_CONFIG=fixture-a HLE_TITLE_MANIFEST=assets/titles/pspdev-phase5.json
 	$(MAKE) --no-print-directory hle-title-selftest-one HLE_TITLE_CONFIG=fixture-b HLE_TITLE_MANIFEST=assets/titles/synthetic.json
@@ -1199,7 +1204,7 @@ endif
 HLE_TITLE_SELFTEST_LINK = $(CC) $(HLE_TITLE_SELFTEST_CFLAGS) $(LDFLAGS) $(LD_GC_SECTIONS) $(REPRODUCIBLE_LINK_FLAG) -o $(HLE_TITLE_SELFTEST_EXE) @$(HLE_TITLE_SELFTEST_OBJ_DIR)/link.rsp $(LIBS)
 HLE_TITLE_SELFTEST_SIGNATURE = $(HLE_TITLE_SELFTEST_LINK) $(RUNTIME_PROFILE_HASH) $(HLE_TITLE_SELFTEST_INPUTS)
 -include $(HLE_TITLE_SELFTEST_EXE).link-record
-ifneq ($(call nk_command_stale,$(HLE_TITLE_SELFTEST_RECORDED),$(HLE_TITLE_SELFTEST_SIGNATURE),$(HLE_TITLE_SELFTEST_EXE).link-record),)
+ifneq ($(or $(call nk_command_stale,$(HLE_TITLE_SELFTEST_RECORDED),$(HLE_TITLE_SELFTEST_SIGNATURE),$(HLE_TITLE_SELFTEST_EXE).link-record),$(if $(wildcard $(HLE_TITLE_SELFTEST_EXE)),,no-executable)),)
 $(HLE_TITLE_SELFTEST_EXE) $(HLE_TITLE_SELFTEST_EXE).recorded: FORCE
 endif
 
