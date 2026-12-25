@@ -18996,6 +18996,104 @@ static void test_waiting_games_outlive_a_damaged_library(PlayerApp *app) {
     printf("[PLAYER_STATE_TEST] waiting games outlive a damaged library PASS\n");
 }
 
+/* A queue entry's image, as its file holds it: FNV-1a of the image's path. */
+static uint64_t queued_image(const char *path) {
+    uint64_t hash = 0xcbf29ce484222325ULL;
+    for (; *path; path++) hash = (hash ^ (unsigned char)*path) * 0x100000001b3ULL;
+    return hash;
+}
+
+/* #5983: two images of one disc ID, an original and a fan translation, wait for a rebuild each
+ * while library.json and its backup are damaged. Adding one again lets go of that one alone.
+ *
+ * Failing before: the other image left the queue at the next step, though it was not back. */
+static void test_images_of_one_disc_id_come_back_one_by_one(PlayerApp *app) {
+    char first[NK_MAX_PATH - 1], second[NK_MAX_PATH - 1], third[NK_MAX_PATH - 1];
+    char path[NATIVE_TEST_PATH_MAX + 64], bak[NATIVE_TEST_PATH_MAX + 64];
+    char queue_path[MAX_PATH_LEN];
+    char queued[512];
+    NkGameEntry entry;
+    const PlayerRebuildQueue *queue = &app->rebuild_queue;
+    versioned_path(path, sizeof(path), "library.json");
+    versioned_path(bak, sizeof(bak), "library.json.bak");
+    versioned_path(first, sizeof(first), "first-image.iso");
+    versioned_path(second, sizeof(second), "second-image.iso");
+    versioned_path(third, sizeof(third), "third-image.iso");
+    write_text_file(first, "first");
+    write_text_file(second, "second");
+    write_text_file(third, "third");
+    seed_entry(&entry, "TEST55983", "Synthetic Disc");
+    snprintf(queued, sizeof(queued),
+             "{\"format\":\"nakagawa-rebuild-queue\",\"schema_version\":4,\"titles\":["
+             "{\"disc_id\":\"TEST55983\",\"kind\":\"rebuild\",\"state\":\"pending\","
+             "\"variant\":\"one\",\"image\":\"%016llx\"},"
+             "{\"disc_id\":\"TEST55983\",\"kind\":\"rebuild\",\"state\":\"pending\","
+             "\"variant\":\"two\",\"image\":\"%016llx\"}]}\n",
+             (unsigned long long)queued_image(first), (unsigned long long)queued_image(second));
+    for (int again = 0; again < 2; again++) {
+        /* The second time the images come back in the other order. */
+        const char *back = again ? second : first, *waits = again ? first : second;
+        damaged_library_with_a_queue(app, path, bak, queued, queue_path, sizeof(queue_path));
+        const uint64_t waiting = queued_image(waits);
+        const int at = again ? 0 : 1;
+        snprintf(entry.iso_path, sizeof(entry.iso_path), "%s", back);
+        assert(player_app_add_game(app, &entry));
+        assert(!queue->entries[1 - at].awaits_game && queue->entries[at].awaits_game);
+        player_app_rebuild_queue_step(app);
+        player_app_rebuild_queue_step(app);
+        assert(queue->active && queue->count == 2 && queue->entries[at].image == waiting &&
+               queue->entries[1 - at].state == PLAYER_REBUILD_FAILED &&   /* no such package */
+               queue->entries[at].state == PLAYER_REBUILD_PENDING &&
+               queue->entries[at].awaits_game);
+        assert(queue_file_has(queue_path, "\"pending\""));
+
+        /* The same file once more, and another game, after the first one left the queue: still
+           nothing has come back for the other image. */
+        memmove(&app->rebuild_queue.entries[0], &app->rebuild_queue.entries[at],
+                sizeof(app->rebuild_queue.entries[0]));
+        app->rebuild_queue.count = 1;
+        assert(player_app_add_game(app, &entry));
+        NkGameEntry other;
+        seed_entry(&other, "TEST55984", "Synthetic Other");
+        assert(player_app_add_game(app, &other));
+        player_app_rebuild_queue_step(app);
+        assert(queue->active && queue->count == 1 && queue->entries[0].image == waiting &&
+               queue->entries[0].awaits_game);
+
+        /* Then the other image is back too, and its turn comes. */
+        snprintf(entry.iso_path, sizeof(entry.iso_path), "%s", waits);
+        assert(player_app_add_game(app, &entry));
+        assert(!queue->entries[0].awaits_game);
+        player_app_rebuild_queue_step(app);
+        assert(!queue->active && queue->entries[0].state == PLAYER_REBUILD_FAILED);
+        assert(player_app_count_games_with_disc_id(app, "TEST55983") == 2);
+    }
+
+    /* A file that is neither image: nothing tells which one it stands for, so both go, as one
+       game added again from another file does. */
+    damaged_library_with_a_queue(app, path, bak, queued, queue_path, sizeof(queue_path));
+    snprintf(entry.iso_path, sizeof(entry.iso_path), "%s", third);
+    assert(player_app_add_game(app, &entry));
+    player_app_rebuild_queue_step(app);
+    assert(queue->count == 0);
+
+    /* An entry without an image, from Rebuild all, builds the first card of the disc ID, so that
+       file is its own, and the other image is still waited for. */
+    damaged_library_with_a_queue(app, path, bak, queued, queue_path, sizeof(queue_path));
+    app->rebuild_queue.entries[0].image = 0u;
+    assert(player_app_add_game(app, &entry));
+    assert(!queue->entries[0].awaits_game && queue->entries[1].awaits_game);
+
+    versioned_remove(first);
+    versioned_remove(second);
+    versioned_remove(third);
+    versioned_remove(queue_path);
+    versioned_remove(path);
+    versioned_remove(bak);
+    memset(app, 0, sizeof(*app));
+    printf("[PLAYER_STATE_TEST] images of one disc ID come back one by one PASS\n");
+}
+
 static void test_versioned_user_data(void) {
     assert(nk_platform_file_exists("tests/fixtures/user_data/v0.0.1/library.json") &&
            "run from the repository root");
@@ -19018,6 +19116,7 @@ static void test_versioned_user_data(void) {
     test_versioned_library(app);
     test_unreadable_library_says_so_and_keeps_the_queue(app);
     test_waiting_games_outlive_a_damaged_library(app);
+    test_images_of_one_disc_id_come_back_one_by_one(app);
     free(app);
     test_news_consent();
 }

@@ -212,7 +212,9 @@ void player_app_note_library_load(PlayerApp *app, NkResult load_result) {
 
 static bool player_saves_recover(char *error, size_t error_size);
 static void player_rebuild_queue_await_games(PlayerApp *app);
-static void player_rebuild_queue_game_is_back(PlayerApp *app);
+static void player_rebuild_queue_images_are_back(PlayerApp *app);
+static void player_rebuild_queue_game_is_back(PlayerApp *app, const char *disc_id,
+                                              const char *iso_path);
 
 void player_app_init(PlayerApp *app) {
     if (!app) return;
@@ -1046,6 +1048,7 @@ bool player_app_add_game(PlayerApp *app, const GameRecord *game) {
        of the same size) and must not lend it its staged files. */
     GameRecord merged = *game;
     const GameRecord *replaced = nk_library_find_replaced(&app->library, game);
+    const bool readded = replaced != NULL;   /* its card is still there: it isn't one come back */
     if (replaced) player_merge_readded_game(replaced, &merged);
     game = &merged;
 
@@ -1081,11 +1084,16 @@ bool player_app_add_game(PlayerApp *app, const GameRecord *game) {
        get their tiers and a copy of the same image is found to be one. */
     if (save_res == NK_OK) {
         /* The commit read the file again, so the library is what it holds now. */
+        player_rebuild_queue_images_are_back(app);
         if (app->library_not_loaded) {
             player_app_note_library_load(app, NK_OK);
             player_rebuild_queue_await_games(app);
+            for (int i = 0; i < app->game_count; i++)
+                player_rebuild_queue_game_is_back(app, app->games[i].disc_id,
+                                                  app->games[i].iso_path);
+        } else if (!readded) {
+            player_rebuild_queue_game_is_back(app, game->disc_id, game->iso_path);
         }
-        player_rebuild_queue_game_is_back(app);
         if (player_app_content_import_matches(app, game->iso_path) ||
             player_app_content_import_matches(app, game->source_image_path)) {
             player_app_finish_content_import(app, true);
@@ -20085,15 +20093,30 @@ static void player_rebuild_queue_await_games(PlayerApp *app) {
     }
 }
 
-/* A game that is in the library again is waited for no more. When it came back from another
-   file than the one that was queued, the queue has nothing to build for it, and its page
-   offers Add to queue again. */
-static void player_rebuild_queue_game_is_back(PlayerApp *app) {
+/* An entry whose own image is in the library again is waited for no more. */
+static void player_rebuild_queue_images_are_back(PlayerApp *app) {
     PlayerRebuildQueue *queue = &app->rebuild_queue;
     for (int i = 0; i < queue->count; i++) {
         PlayerRebuildEntry *entry = &queue->entries[i];
-        if (entry->awaits_game && player_app_find_game_by_disc_id(app, entry->disc_id) >= 0)
+        if (entry->awaits_game && player_rebuild_entry_game(app, entry) >= 0)
             entry->awaits_game = false;
+    }
+}
+
+/* This image came into the library. When no entry has it, the game came back from another file
+   than the one that was queued: the queue has nothing to build for it, and its page offers Add
+   to queue again. An entry with this image is the one that is back, and another image of the
+   same disc ID is still waited for (#5983). */
+static void player_rebuild_queue_game_is_back(PlayerApp *app, const char *disc_id,
+                                              const char *iso_path) {
+    PlayerRebuildQueue *queue = &app->rebuild_queue;
+    const uint64_t image = player_rebuild_image_key(iso_path);
+    for (int i = 0; i < queue->count; i++) {
+        if (strcmp(queue->entries[i].disc_id, disc_id) == 0 &&
+            (!queue->entries[i].image || queue->entries[i].image == image)) return;
+    }
+    for (int i = 0; i < queue->count; i++) {
+        if (strcmp(queue->entries[i].disc_id, disc_id) == 0) queue->entries[i].awaits_game = false;
     }
 }
 
@@ -21071,7 +21094,7 @@ void player_app_rebuild_queue_step(PlayerApp *app) {
        drop that check (#4558). A library that did not load can't say which games
        are gone, so none is dropped below (#5584); nor is there anything to do while
        only games to be added again wait. */
-    player_rebuild_queue_game_is_back(app);
+    player_rebuild_queue_images_are_back(app);
     if (queue->paused || queue->held || app->library_not_loaded ||
         player_rebuild_queue_awaits_all(app) ||
         app->build_session.is_building ||
