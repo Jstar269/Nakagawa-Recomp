@@ -608,10 +608,6 @@ uint64_t fsr3_pass_memory_bytes(const Fsr3Pass *p) {
     return p ? p->memory_bytes : 0;
 }
 
-const Fsr3Host *fsr3_pass_host(const Fsr3Pass *p) {
-    return &p->host;
-}
-
 /* --- recording -------------------------------------------------------------------------------- */
 
 /* Every earlier compute or transfer write, before every later compute or transfer access. */
