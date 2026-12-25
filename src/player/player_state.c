@@ -5210,6 +5210,23 @@ void player_app_close_achievements_sign_in(PlayerApp *app) {
     player_app_set_view(app, VIEW_ONLINE_SETTINGS);
 }
 
+bool player_app_ask_achievements_sign_out(PlayerApp *app, size_t unsent) {
+    if (!app || unsent == 0u) return false;
+    app->achievements_unsent = unsent;
+    app->achievements_sign_out_asked = true;
+    return true;
+}
+
+void player_app_refresh_achievements_sign_out(PlayerApp *app, size_t unsent) {
+    if (!app || !app->achievements_sign_out_asked) return;
+    app->achievements_unsent = unsent;
+    if (!app->achievements_signed_in) app->achievements_sign_out_asked = false;
+}
+
+void player_app_close_achievements_sign_out(PlayerApp *app) {
+    if (app) app->achievements_sign_out_asked = false;
+}
+
 /* Whether the game runs with its memory somewhere a PSP does not have it (#5659): its title file
    loads its image below PSP user memory, at the module's link addresses. It is the layout
    cheats_layout (src/rt/cheats.c) tells apart by the same limit, and the base read here is the one
@@ -5256,6 +5273,12 @@ uint32_t player_ach_unsupported_wait_ms(uint32_t last_ms, uint64_t failed_read_m
     if (failed_read_ms <= 1000u) return 0u;
     if (last_ms == 0u) return 30000u;
     return last_ms >= 300000u ? 600000u : last_ms * 2u;
+}
+
+bool player_app_achievements_need_play(const PlayerApp *app, int game_index) {
+    return app && game_index >= 0 && game_index < app->game_count &&
+           app->achievements_store_available &&
+           !player_app_achievements_unsupported(app, game_index);
 }
 
 const char *player_launch_achievements_block(const PlayerLaunchWork *work) {
@@ -6793,6 +6816,7 @@ void player_app_set_view(PlayerApp *app, PlayerView view) {
     if (app->active_view != view) {
         app->content_flow_serial++;
         app->asking_cancel = false;
+        app->achievements_sign_out_asked = false;
     }
     /* The summary of dropped files is for the library, once: it goes when the library is
        left after showing it, and not while more dropped images still wait to open. */

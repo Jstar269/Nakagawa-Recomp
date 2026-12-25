@@ -154,7 +154,8 @@ Windows build shows the switch.
 - **What you see.** With the switch on and Discord running, your Discord profile shows
   "Playing" under the project's Discord application name, the game's title on the first line, the
   play mode (Authentic, Enhanced or Ace) on the second and the time since the game started. Turning
-  the switch off, ending the game or closing the player clears it.
+  the switch off, ending the game or closing the player clears it. A game started from its Steam
+  shortcut or with `--launch-title` sets no status yet (#5660).
 - **Application ID.** The project's Discord application ID is one constant,
   `NK_DISCORD_APPLICATION_ID` in `src/player/discord_presence.h`. It is public, not a secret. An
   empty or malformed value fails closed: the build cannot show Discord status, and the player never
@@ -178,6 +179,11 @@ RetroAchievements permits recompilations and decompilations to use existing sets
 without prior approval. Its policy for Hardcore support is still under development and has no announced
 release date. [RetroAchievements announcement, December 6, 2026](https://retroachievements.org/forums/topic/38675?comment=453458).
 
+- **Not from Steam yet.** A game has achievements only when you start it with **Play** in the player. One started
+  from its Steam shortcut, or with `--launch-title` from another launcher, loads no set and unlocks nothing. On
+  Windows, the only system with achievements so far, the **Add to Steam** page says so. The log of each such start
+  says so too while **Achievements** is on. Neither says it for a game that can't have any with **Play** either
+  ([#5660](https://github.com/Jstar269/nakagawa-recomp/issues/5660)).
 - **Settings > Online and developer** has an **Achievements** switch, off by default. Turning it on shows a consent
   screen that names `retroachievements.org` and `media.retroachievements.org` and lists what is sent:
   the user name and its token, the password once at sign-in, the game hash, the unlocks, the Rich Presence text
@@ -208,8 +214,8 @@ release date. [RetroAchievements announcement, December 6, 2026](https://retroac
   only once it decodes, written to a temporary `.part` file, put on the disk and then renamed; a kept
   picture is read from there instead of asked for again, and one that no longer decodes is deleted and
   asked for again. A `.part` file a crash left is deleted when the player next starts RetroAchievements.
-  Signing out (the account row's button in Settings > Online and developer, which reads **RetroAchievements:**
-  and the account name) deletes the folder (the pictures say which games were played). Turning the switch off
+  **Sign out** (the **RetroAchievements** row's button in Settings > Online and developer; the account name is
+  beside it) deletes the folder (the pictures say which games were played). Turning the switch off
   fetches nothing more and leaves the folder as it is: the next sign-out deletes it, a factory
   reset moves it aside with the rest of the data folder, and it can be deleted by hand at any time.
   The folder is not tied to an account: when the token in Windows Credential Manager is replaced or
@@ -253,9 +259,10 @@ release date. [RetroAchievements announcement, December 6, 2026](https://retroac
   request up), and one left from an earlier run. The queue holds at most 4,096 records. With no
   definite answer (no connection, a busy server) a record waits 30 seconds; a record the server refuses
   by its own error leaves the queue and is reported; a refused account keeps every record until the next
-  sign-in. Each unlock is sent once in a session: one the game earns again while its saved record is
-  on its way, or after the server awarded that record, gets the server's answer to the record instead
-  of a second request, and a saved record waits while the game's own request for it is on its way.
+  sign-in. **Sign out** discards the records, so while any wait it first asks, with their number, and
+  **Stay signed in** keeps them (#5595). Each unlock is sent once in a session: one the game earns again while
+  its saved record is on its way, or after the server awarded that record, gets the server's answer to the record
+  instead of a second request, and a saved record waits while the game's own request for it is on its way.
   The game's title page shows its core achievements under **RetroAchievements · Casual**:
   how many are unlocked and the points earned of the total, with a bar, then one row each, the
   unlocked first, each with its badge (or the drawn icon), title, description and its points as a
