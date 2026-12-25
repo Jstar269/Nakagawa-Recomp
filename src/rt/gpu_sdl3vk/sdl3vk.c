@@ -213,13 +213,36 @@ static VkResult s_present_fault_result = VK_SUCCESS;
  * VK_SUCCESS. One-shot; PSTEP_NONE is disarmed. */
 enum { PSTEP_NONE, PSTEP_FRAME_WAIT, PSTEP_ACQUIRE, PSTEP_IMAGE_WAIT, PSTEP_RESET_CMD,
        PSTEP_BEGIN_CMD, PSTEP_END_CMD, PSTEP_RESET_FENCE, PSTEP_SUBMIT, PSTEP_CAP_ALLOC,
-       PSTEP_PRESENT };
+       PSTEP_PRESENT, PSTEP_OVL_SUBMIT, PSTEP_OVL_WAIT };
 static int      s_pstep_fault = PSTEP_NONE;
 static VkResult s_pstep_fault_result = VK_SUCCESS;
+
+/* A lost device (#5857), described at sdl3vk_device_lost_at. s_device_lost: the renderer is
+ * terminal because the device was lost, and sdl3vk_device_restart may still make it again; it
+ * says so only while s_renderer_terminal is set. s_loss_made_up: a fault seam, not the driver,
+ * supplied the VK_ERROR_DEVICE_LOST being reported, so the real device still works. */
+static int      s_device_lost = 0;
+static int      s_loss_made_up = 0;
+static unsigned s_device_losses = 0;        /* since init */
+static char     s_loss_text[256];           /* the last loss: the step that saw it, the last work */
+static const char *s_last_work = NULL;      /* what the last queue submission held, and its size */
+static unsigned s_last_work_ops = 0;
+static uint64_t s_last_work_n = 0;          /* submissions noted since init */
+
+int sdl3vk_device_lost(void) { return s_renderer_terminal && s_device_lost; }
+
+void sdl3vk_device_lost_made_up(void) { s_loss_made_up = 1; }
+
+void sdl3vk_note_gpu_work(const char *what, unsigned ops) {
+    s_last_work = what;
+    s_last_work_ops = ops;
+    s_last_work_n++;
+}
 
 static int pstep_skips(int step) {
     if (s_pstep_fault != step || s_pstep_fault_result >= 0) return 0;
     s_pstep_fault = PSTEP_NONE;
+    if (s_pstep_fault_result == VK_ERROR_DEVICE_LOST) s_loss_made_up = 1;
     return 1;
 }
 
@@ -307,6 +330,44 @@ static void terminal_line(const char *fmt, ...) {
     s_terminal_lines++;
 }
 
+/* The one answer to VK_ERROR_DEVICE_LOST (#5857): the presenter, the GE's renderer (ge_gpu.c) and
+ * the passes drawn with the presenter's device (device_proc_addr) all report here, with the step
+ * that saw it. The renderer is terminal until sdl3vk_device_restart makes the graphics again, or
+ * for good. The line names the last work given to the device, so a draw of ours that loses it is
+ * not hidden by the restart. A second report of the same loss says nothing.
+ *
+ * On a lost device all work counts as finished: nothing waits for it, and every object may be
+ * destroyed (Vulkan 1.1, "Lost Device": for whether a resource is in use, VK_ERROR_DEVICE_LOST is
+ * VK_SUCCESS). A made-up loss leaves a working device with work on it, so that work is waited for
+ * here, once: from then on both look the same. */
+void sdl3vk_device_lost_at(const char *step) {
+    const int made_up = s_loss_made_up;
+    s_loss_made_up = 0;
+    if (sdl3vk_device_lost()) return;
+    if (made_up && s_dev) (void)vkDeviceWaitIdle(s_dev);
+    s_renderer_terminal = 1;
+    s_device_lost = 1;
+    s_device_losses++;
+    if (s_last_work)
+        snprintf(s_loss_text, sizeof s_loss_text, "%s failed with VK_ERROR_DEVICE_LOST; the last work "
+                 "given to the graphics card was %s (%u operation(s), submission %llu)", step, s_last_work,
+                 s_last_work_ops, (unsigned long long)s_last_work_n);
+    else
+        snprintf(s_loss_text, sizeof s_loss_text, "%s failed with VK_ERROR_DEVICE_LOST; no work was given "
+                 "to the graphics card", step);
+    terminal_line("sdl3vk: %s; the renderer is terminal\n", s_loss_text);
+    fflush(stderr);
+}
+
+unsigned sdl3vk_device_losses(void) { return s_device_losses; }
+const char *sdl3vk_device_loss_text(void) { return s_loss_text; }
+
+/* Whether a Vulkan call failed; a lost device is reported under the call's name. */
+static int vk_failed(VkResult r, const char *call) {
+    if (r == VK_ERROR_DEVICE_LOST) sdl3vk_device_lost_at(call);
+    return r != VK_SUCCESS;
+}
+
 void sdl3vk_present_fault_inject(int vk_result) {
     s_present_fault_armed = 1;
     s_present_fault_result = (VkResult)vk_result;
@@ -315,7 +376,7 @@ void sdl3vk_present_fault_inject(int vk_result) {
 #ifdef SR_GUI_DIALOG_RENDER_SELFTEST
 void sdl3vk_dialog_test_fail_submit(void) {
     s_pstep_fault = PSTEP_SUBMIT;
-    s_pstep_fault_result = VK_ERROR_DEVICE_LOST;
+    s_pstep_fault_result = VK_ERROR_OUT_OF_DEVICE_MEMORY;   /* terminal for good, as no restart answers it */
 }
 #endif
 
@@ -523,6 +584,7 @@ static uint32_t find_mem_type(uint32_t bits, VkMemoryPropertyFlags want) {
  * terminal (#1377). */
 static int wait_present_frame(PresentFrame *f) {
     if (!f->submitted) return 1;
+    if (sdl3vk_device_lost()) return 0;   /* what the frame drew or copied is lost with it */
     uint64_t wait_started = sr_perf_now_ns();
     const uint64_t ace_from = g_ace_on ? SDL_GetTicksNS() : 0u;
     VkResult r = PSTEP_VK(PSTEP_FRAME_WAIT, vkWaitForFences(s_dev, 1, &f->fence, VK_TRUE, UINT64_MAX));
@@ -532,9 +594,10 @@ static int wait_present_frame(PresentFrame *f) {
         sr_perf_vulkan_wait(wait_started, 0);
         sr_perf_present_wait(wait_started);
     }
-    if (r != VK_SUCCESS) {
-        terminal_line("sdl3vk: present frame fence wait failed: %d; the renderer is terminal\n",
-                      (int)r);
+    if (vk_failed(r, "the present frame's vkWaitForFences")) {
+        if (!sdl3vk_device_lost())
+            terminal_line("sdl3vk: present frame fence wait failed: %d; the renderer is terminal\n",
+                          (int)r);
         s_renderer_terminal = 1;
         return 0;
     }
@@ -543,8 +606,8 @@ static int wait_present_frame(PresentFrame *f) {
         uint64_t v[2];
         uint32_t q = (uint32_t)(f - s_frame) * 2u;
         f->ts_written = 0;
-        if (vkGetQueryPoolResults(s_dev, s_pts_pool, q, 2u, sizeof v, v, sizeof v[0],
-                                  VK_QUERY_RESULT_64_BIT) == VK_SUCCESS) {
+        if (!vk_failed(vkGetQueryPoolResults(s_dev, s_pts_pool, q, 2u, sizeof v, v, sizeof v[0],
+                                             VK_QUERY_RESULT_64_BIT), "vkGetQueryPoolResults")) {
             const uint64_t ns = (uint64_t)((double)(((v[1] & s_pts_mask) - (v[0] & s_pts_mask)) &
                                                     s_pts_mask) * s_pts_period_ns);
             s_pts_timed++;
@@ -567,9 +630,10 @@ static int poll_present_frame(PresentFrame *f) {
     VkResult r = s_fence_status_fn ? s_fence_status_fn(s_dev, f->fence)
                                    : vkGetFenceStatus(s_dev, f->fence);
     if (r == VK_NOT_READY) return 0;
-    if (r != VK_SUCCESS) {
-        terminal_line("sdl3vk: present frame fence status failed: %d; the renderer is terminal\n",
-                      (int)r);
+    if (vk_failed(r, "the present frame's vkGetFenceStatus")) {
+        if (!sdl3vk_device_lost())
+            terminal_line("sdl3vk: present frame fence status failed: %d; the renderer is terminal\n",
+                          (int)r);
         s_renderer_terminal = 1;
         return -1;
     }
@@ -737,10 +801,11 @@ static int wait_swapchain_unused(void) {
     if (!wait_all_present_frames()) {
         fprintf(stderr, "sdl3vk: a present frame's fence wait failed; the swapchain is kept\n");
     } else {
+        if (s_idle_fault_result == VK_ERROR_DEVICE_LOST) s_loss_made_up = 1;
         VkResult r = s_idle_fault_result != VK_SUCCESS ? s_idle_fault_result
                                                        : vkQueueWaitIdle(s_queue);
         s_idle_fault_result = VK_SUCCESS;
-        if (r == VK_SUCCESS) return 1;
+        if (!vk_failed(r, "vkQueueWaitIdle")) return 1;
         fprintf(stderr, "sdl3vk: vkQueueWaitIdle failed: %d; the swapchain is kept\n", (int)r);
     }
     s_renderer_terminal = 1;
@@ -1200,6 +1265,8 @@ static int create_swapchain(void) {
         const int surface_lost = cr == VK_ERROR_SURFACE_LOST_KHR;
         if (surface_lost)
             fprintf(stderr, "sdl3vk: vkCreateSwapchainKHR found the surface lost\n");
+        else if (cr == VK_ERROR_DEVICE_LOST)
+            sdl3vk_device_lost_at("vkCreateSwapchainKHR");
         else
             terminal_line("sdl3vk: vkCreateSwapchainKHR failed: %d; the renderer is terminal\n",
                           (int)cr);
@@ -2095,29 +2162,24 @@ static void sdl3vk_set_app_identity(void) {
         fprintf(stderr, "sdl3vk: SDL app metadata could not be set: %s\n", SDL_GetError());
 }
 
-int sdl3vk_init(const char *title) {
-    s_init_steps = 0;
-    s_init_found_device = 0;
-    s_display_unsupported = 0;   /* this init's own surface decides them (#4545) */
+/* Set while sdl3vk_device_restart makes the graphics again for a window already open. A driver on
+ * its way back can be missing from the list while a slower graphics card, or a software one, is
+ * there already: for the first tries (s_restart_card_waits) a card of a lower kind than the one the
+ * run had (s_card_rank, a device_type_rank) is not taken. */
+static int s_restarting = 0;
+static int s_restart_card_waits = 0;
+static int s_card_rank = -1;
+
+/* Everything of the presenter that is Vulkan's, for the window already open: the instance, the
+ * surface, the graphics card picked among those there now, the device, the frame ring and the
+ * swapchain. sdl3vk_init makes it once, and sdl3vk_device_restart again after a lost device. 0 at
+ * the first step that fails, with what the steps before it made still held (vulkan_stop). */
+static int vulkan_start(void) {
+    s_display_unsupported = 0;   /* this start's own surface decides them (#4545) */
     s_display_unsettled = 0;
     memset(&s_feature_support, 0, sizeof(s_feature_support));
     s_requested_af = 0;
     s_interlock_asked = false;
-    sdl3vk_set_app_identity();
-    /* Android (#3220): Back is the game's pause, not the end of the run. Untrapped, a Back that
-     * reaches SDL's onBackPressed lets the system finish TitleActivity, and the game ends
-     * unsaved. Only Android reads this hint. */
-    (void)SDL_SetHint(SDL_HINT_ANDROID_TRAP_BACK_BUTTON, "1");
-    INIT_OK(SDL_Init(SDL_INIT_VIDEO | SDL_INIT_GAMEPAD), "sdl3vk: SDL_Init failed: %s\n", SDL_GetError());
-    s_sdl_subsystems = 1;
-    /* SR_WINDOW_HIDDEN=1: the same presenter (Vulkan swapchain, keyboard, frame capture) with
-     * a window nobody sees, for headless routes. It is never raised or put in front. */
-    const char *hidden_env = getenv("SR_WINDOW_HIDDEN");
-    s_window_hidden = hidden_env && hidden_env[0] && strcmp(hidden_env, "0") != 0;
-    INIT_OK((s_win = sdl3vk_create_window(title)) != NULL,
-            "sdl3vk: SDL_CreateWindow failed: %s\n", SDL_GetError());
-    sdl3vk_apply_window_mode();
-
     Uint32 next = 0;
     {
         const char *val = getenv("SR_VULKAN_VALIDATION");
@@ -2217,6 +2279,10 @@ int sdl3vk_init(const char *title) {
             s_pdev = cand[pick]; s_qfam = cand_qfam[pick];
             fprintf(stderr, "sdl3vk: device %d of %u presentable: %s\n", pick + 1, nc,
                     device_type_name(cand_type[pick]));
+            const int rank = device_type_rank(cand_type[pick]);
+            INIT_OK(!s_restart_card_waits || rank <= s_card_rank,
+                    "sdl3vk: the graphics card of before is not back yet\n");
+            s_card_rank = rank;
         }
     }
     INIT_OK(s_pdev != VK_NULL_HANDLE, "sdl3vk: no usable Vulkan device\n");
@@ -2228,15 +2294,6 @@ int sdl3vk_init(const char *title) {
         s_cpu_device = pp.deviceType == VK_PHYSICAL_DEVICE_TYPE_CPU;
         s_max_image_dim = pp.limits.maxImageDimension2D;
         s_pdev_api_version = pp.apiVersion;
-    }
-    {
-        const char *scaling = getenv("SR_PRESENT_SCALING");
-        s_scaling = sdl3vk_parse_present_scaling(scaling);
-        if (s_scaling < 0) {
-            fprintf(stderr, "sdl3vk: unknown SR_PRESENT_SCALING '%s' (sharp, integer or bilinear); "
-                            "using sharp\n", scaling);
-            s_scaling = SDL3VK_SCALING_SHARP;
-        }
     }
 
     float prio = 1.0f;
@@ -2481,9 +2538,49 @@ int sdl3vk_init(const char *title) {
         INIT_VK(vkBindImageMemory(s_dev,f->fbimg,f->fbimg_mem,0));
     }
 
-    s_swapchain_in_init = 1;
-    INIT_OK(create_swapchain(), "sdl3vk: no swapchain for the new window\n");
+    if (s_restarting) {
+        /* A window that is minimized, or whose surface went again, has no swapchain now: the
+         * next present makes it (surface_ready). */
+        INIT_OK(surface_ready() >= 0, "sdl3vk: no swapchain for the window\n");
+    } else {
+        s_swapchain_in_init = 1;
+        INIT_OK(create_swapchain(), "sdl3vk: no swapchain for the new window\n");
+        s_swapchain_in_init = 0;
+    }
+    return 1;
+
+fail:
     s_swapchain_in_init = 0;
+    return 0;
+}
+
+int sdl3vk_init(const char *title) {
+    s_init_steps = 0;
+    s_init_found_device = 0;
+    sdl3vk_set_app_identity();
+    /* Android (#3220): Back is the game's pause, not the end of the run. Untrapped, a Back that
+     * reaches SDL's onBackPressed lets the system finish TitleActivity, and the game ends
+     * unsaved. Only Android reads this hint. */
+    (void)SDL_SetHint(SDL_HINT_ANDROID_TRAP_BACK_BUTTON, "1");
+    INIT_OK(SDL_Init(SDL_INIT_VIDEO | SDL_INIT_GAMEPAD), "sdl3vk: SDL_Init failed: %s\n", SDL_GetError());
+    s_sdl_subsystems = 1;
+    /* SR_WINDOW_HIDDEN=1: the same presenter (Vulkan swapchain, keyboard, frame capture) with
+     * a window nobody sees, for headless routes. It is never raised or put in front. */
+    const char *hidden_env = getenv("SR_WINDOW_HIDDEN");
+    s_window_hidden = hidden_env && hidden_env[0] && strcmp(hidden_env, "0") != 0;
+    INIT_OK((s_win = sdl3vk_create_window(title)) != NULL,
+            "sdl3vk: SDL_CreateWindow failed: %s\n", SDL_GetError());
+    sdl3vk_apply_window_mode();
+    if (!vulkan_start()) goto fail;
+    {
+        const char *scaling = getenv("SR_PRESENT_SCALING");
+        s_scaling = sdl3vk_parse_present_scaling(scaling);
+        if (s_scaling < 0) {
+            fprintf(stderr, "sdl3vk: unknown SR_PRESENT_SCALING '%s' (sharp, integer or bilinear); "
+                            "using sharp\n", scaling);
+            s_scaling = SDL3VK_SCALING_SHARP;
+        }
+    }
 
     /* The launcher always says, so a run it starts is a developer run only when its setting
      * is on; a run started by hand is one when SR_DEVELOPER_MODE is set and not 0. */
@@ -2505,7 +2602,6 @@ int sdl3vk_init(const char *title) {
 fail:
     /* Release exactly what the steps above created, in reverse order, so a caller that falls
      * back to another presenter (gui_init's GDI window) holds no SDL or Vulkan object. */
-    s_swapchain_in_init = 0;
     sdl3vk_shutdown();
     return 0;
 }
@@ -3804,6 +3900,34 @@ uint32_t sdl3vk_missing_features(bool gpu_ge_asked, bool gpu_tnl_asked) {
                                                s_requested_af, s_interlock_asked) : 0u;
 }
 
+/* The passes that draw with the presenter's device (the in-game UI, smooth motion, FSR 1, Anime4K)
+ * load their calls through get_instance_proc_addr below. The two waits they make get these: a lost
+ * device is reported as every other is (sdl3vk_device_lost_at), and is not waited for. */
+static VKAPI_ATTR VkResult VKAPI_CALL device_wait_idle(VkDevice dev) {
+    if (sdl3vk_device_lost()) return VK_ERROR_DEVICE_LOST;
+    const VkResult r = vkDeviceWaitIdle(dev);
+    (void)vk_failed(r, "a drawing pass's vkDeviceWaitIdle");
+    return r;
+}
+
+static VKAPI_ATTR VkResult VKAPI_CALL queue_wait_idle(VkQueue queue) {
+    if (sdl3vk_device_lost()) return VK_ERROR_DEVICE_LOST;
+    const VkResult r = vkQueueWaitIdle(queue);
+    (void)vk_failed(r, "a drawing pass's vkQueueWaitIdle");
+    return r;
+}
+
+static VKAPI_ATTR PFN_vkVoidFunction VKAPI_CALL device_proc_addr(VkDevice dev, const char *name) {
+    if (name && strcmp(name, "vkDeviceWaitIdle") == 0) return (PFN_vkVoidFunction)device_wait_idle;
+    if (name && strcmp(name, "vkQueueWaitIdle") == 0) return (PFN_vkVoidFunction)queue_wait_idle;
+    return vkGetDeviceProcAddr(dev, name);
+}
+
+static VKAPI_ATTR PFN_vkVoidFunction VKAPI_CALL instance_proc_addr(VkInstance inst, const char *name) {
+    if (name && strcmp(name, "vkGetDeviceProcAddr") == 0) return (PFN_vkVoidFunction)device_proc_addr;
+    return vkGetInstanceProcAddr(inst, name);
+}
+
 int sdl3vk_get_vk(Sdl3VkInfo *out) {
     if (!s_dev || !out) return 0;
     out->instance = (void *)s_inst;
@@ -3812,7 +3936,7 @@ int sdl3vk_get_vk(Sdl3VkInfo *out) {
     out->queue    = (void *)s_queue;
     out->queue_family = s_qfam;
     out->denorm_preserve_f32 = s_denorm_preserve_f32;
-    out->get_instance_proc_addr = (void *)vkGetInstanceProcAddr;
+    out->get_instance_proc_addr = (void *)instance_proc_addr;
     out->dst_read = s_dst_read;
     out->device_extensions = s_dev_extensions;
     out->device_features = s_dev_features;
@@ -4200,7 +4324,7 @@ static int cap_probe_resolve(int block) {
         } else {
             VkResult st = vkGetFenceStatus(s_dev, f->fence);
             if (st == VK_NOT_READY) return 0;
-            if (st != VK_SUCCESS) {
+            if (vk_failed(st, "the picture probe's vkGetFenceStatus")) {
                 s_probe_frame = NULL;
                 sr_capture_probe_drop("readback fence status failed");
                 return 1;
@@ -4976,7 +5100,7 @@ static int present_common(VkImage src, int srcw, int srch, const uint32_t *uploa
     const int movie = s_present_movie;   /* for this present only, whatever happens to it */
     s_present_movie = 0;
     if (s_renderer_terminal) {
-        if (s_ui_done) s_ui_done(0, 1);
+        if (s_ui_done) s_ui_done(0, !s_device_lost);
         sr_capture_fail("renderer is terminal");
         return -1;
     }
@@ -5076,7 +5200,7 @@ static int present_common(VkImage src, int srcw, int srch, const uint32_t *uploa
             goto fail;
         }
         if (ar != VK_SUCCESS && ar != VK_SUBOPTIMAL_KHR) {
-            if (ar == VK_ERROR_DEVICE_LOST) s_renderer_terminal = 1;
+            (void)vk_failed(ar, "vkAcquireNextImageKHR");
             why = "swapchain acquire failed"; goto fail;
         }
         const VkFence image_fence = present_image_claim(idx, f);
@@ -5088,15 +5212,17 @@ static int present_common(VkImage src, int srcw, int srch, const uint32_t *uploa
                 sr_perf_vulkan_wait(wait_started, 0);
                 sr_perf_present_wait(wait_started);
             }
-            if (iw != VK_SUCCESS) { why = "swapchain image fence wait failed"; goto fail_acquired; }
+            if (vk_failed(iw, "the swapchain image's vkWaitForFences")) {
+                why = "swapchain image fence wait failed"; goto fail_acquired;
+            }
         }
 
         VkCommandBufferBeginInfo bi = { .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO };
         bi.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
-        if (PSTEP_VK(PSTEP_RESET_CMD, vkResetCommandBuffer(cmd, 0)) != VK_SUCCESS) {
+        if (vk_failed(PSTEP_VK(PSTEP_RESET_CMD, vkResetCommandBuffer(cmd, 0)), "the present's vkResetCommandBuffer")) {
             why = "vkResetCommandBuffer failed"; goto fail_acquired;
         }
-        if (PSTEP_VK(PSTEP_BEGIN_CMD, vkBeginCommandBuffer(cmd, &bi)) != VK_SUCCESS) {
+        if (vk_failed(PSTEP_VK(PSTEP_BEGIN_CMD, vkBeginCommandBuffer(cmd, &bi)), "the present's vkBeginCommandBuffer")) {
             why = "vkBeginCommandBuffer failed"; goto fail_acquired;
         }
         f->ts_written = 0;
@@ -5286,7 +5412,7 @@ static int present_common(VkImage src, int srcw, int srch, const uint32_t *uploa
         if (s_pts_pool)
             vkCmdWriteTimestamp(cmd, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, s_pts_pool,
                                 (uint32_t)(f - s_frame) * 2u + 1u);
-        if (PSTEP_VK(PSTEP_END_CMD, vkEndCommandBuffer(cmd)) != VK_SUCCESS) {
+        if (vk_failed(PSTEP_VK(PSTEP_END_CMD, vkEndCommandBuffer(cmd)), "the present's vkEndCommandBuffer")) {
             why = "vkEndCommandBuffer failed"; goto fail_acquired;
         }
         f->ts_written = s_pts_pool != VK_NULL_HANDLE;
@@ -5300,16 +5426,17 @@ static int present_common(VkImage src, int srcw, int srch, const uint32_t *uploa
         si.pCommandBuffers = &cmd;
         si.signalSemaphoreCount = 1;
         si.pSignalSemaphores = &s_swap_sem_done[idx];
-        if (PSTEP_VK(PSTEP_RESET_FENCE, vkResetFences(s_dev, 1, &f->fence)) != VK_SUCCESS) {
+        if (vk_failed(PSTEP_VK(PSTEP_RESET_FENCE, vkResetFences(s_dev, 1, &f->fence)), "the present's vkResetFences")) {
             why = "vkResetFences failed"; goto fail_acquired;
         }
         uint64_t perf_submit_started = sr_perf_now_ns();
-        if (PSTEP_VK(PSTEP_SUBMIT, vkQueueSubmit(s_queue, 1, &si, f->fence)) != VK_SUCCESS) {
+        if (vk_failed(PSTEP_VK(PSTEP_SUBMIT, vkQueueSubmit(s_queue, 1, &si, f->fence)), "the present's vkQueueSubmit")) {
             why = "vkQueueSubmit failed"; goto fail_acquired;
         }
         if (perf_submit_started) sr_perf_vulkan_submit(perf_submit_started);
         if (sr_perf_enabled) sr_perf_present_submit();
         present_frame_submitted(f);
+        sdl3vk_note_gpu_work("a presented game frame", 1u);
         if (pass_ran) pass_submission = f->serial;
         f->source = upload ? VK_NULL_HANDLE : src;
         if (cap_in_submit)
@@ -5335,6 +5462,7 @@ static int present_common(VkImage src, int srcw, int srch, const uint32_t *uploa
         if (s_present_fault_armed) {
             s_present_fault_armed = 0;
             pr = s_present_fault_result;
+            if (pr == VK_ERROR_DEVICE_LOST) s_loss_made_up = 1;
             int fake_presented = 0;
             const char *fake_why = NULL;
             PresentDisposition fd = classify_present(pr, &fake_presented, &fake_why);
@@ -5420,7 +5548,7 @@ static int present_common(VkImage src, int srcw, int srch, const uint32_t *uploa
 
         case PRESENT_TERMINAL:
             presented = 0;
-            s_renderer_terminal = 1;
+            sdl3vk_device_lost_at("vkQueuePresentKHR");
             /* Device lost: leaves affected execution state unreliable.
              * Latch terminal state and do NOT attempt normal per-frame renderer recovery. */
             why = disp_why;
@@ -5478,7 +5606,8 @@ static int present_common(VkImage src, int srcw, int srch, const uint32_t *uploa
             sr_capture_publish_recorded(s_cap.map, s_cap_w * 4u, s_cap_order);
     }
     if (pass_ran && s_show_done) s_show_done(1, pass_submission);
-    if ((ui_ran || s_renderer_terminal) && s_ui_done) s_ui_done(1, s_renderer_terminal);
+    if ((ui_ran || s_renderer_terminal) && s_ui_done)
+        s_ui_done(1, s_renderer_terminal && !s_device_lost);
     return 1;
 
 display_busy:
@@ -5502,7 +5631,8 @@ fail:
         terminal_line("sdl3vk: %s; the renderer is terminal\n", why ? why : "present failed");
     sr_capture_fail(why);
     if (pass_ran && s_show_done) s_show_done(-1, pass_submission);
-    if ((ui_ran || s_renderer_terminal) && s_ui_done) s_ui_done(0, s_renderer_terminal);
+    if ((ui_ran || s_renderer_terminal) && s_ui_done)
+        s_ui_done(0, s_renderer_terminal && !s_device_lost);
     return -1;
 fail_quit:
     sr_capture_fail(why);
@@ -5581,7 +5711,7 @@ int sdl3vk_present_held(void) {
 
 int sdl3vk_wait_image(void *vk_image) {
     VkImage image=(VkImage)vk_image;
-    if(!image)return 1;
+    if(!image||sdl3vk_device_lost())return 1;   /* a lost device uses nothing any more */
     for(int i=0;i<PRESENT_FRAMES;i++)
         if(s_frame[i].submitted&&s_frame[i].source==image&&!wait_present_frame(&s_frame[i]))
             return 0;
@@ -5939,10 +6069,14 @@ static int overlay_upload(const void *px, int pitch) {
     si.commandBufferCount = 1;
     si.pCommandBuffers = &s_cmd;
     if (vkResetFences(s_dev, 1, &s_fence) != VK_SUCCESS) return 0;
-    if (vkQueueSubmit(s_queue, 1, &si, s_fence) != VK_SUCCESS) return 0;
-    if (vkWaitForFences(s_dev, 1, &s_fence, VK_TRUE, UINT64_MAX) != VK_SUCCESS) {
+    if (vk_failed(PSTEP_VK(PSTEP_OVL_SUBMIT, vkQueueSubmit(s_queue, 1, &si, s_fence)),
+                  "the pause menu upload's vkQueueSubmit")) return 0;
+    sdl3vk_note_gpu_work("a pause menu upload", 1u);
+    if (vk_failed(PSTEP_VK(PSTEP_OVL_WAIT, vkWaitForFences(s_dev, 1, &s_fence, VK_TRUE, UINT64_MAX)),
+                  "the pause menu upload's vkWaitForFences")) {
         /* The upload may still be running: s_cmd and s_fence cannot be reused (#1377). */
-        fprintf(stderr, "sdl3vk: pause overlay upload fence wait failed; the renderer is terminal\n");
+        if (!sdl3vk_device_lost())
+            fprintf(stderr, "sdl3vk: pause overlay upload fence wait failed; the renderer is terminal\n");
         s_renderer_terminal = 1;
         return 0;
     }
@@ -6018,14 +6152,16 @@ int sdl3vk_present_overlay_scaled(const void *px, int pitch, int iw, int ih) {
      * reports it again and the swapchain is rebuilt there. A lost device is terminal; any
      * other failed acquire acquired nothing. */
     if (ar != VK_SUCCESS && ar != VK_SUBOPTIMAL_KHR) {
-        if (ar == VK_ERROR_DEVICE_LOST) s_renderer_terminal = 1;
+        (void)vk_failed(ar, "the pause menu's vkAcquireNextImageKHR");
         return -1;
     }
     /* From here to the submit a failure leaves the image acquired and f->sem_acq to be
      * signalled, as in present_common: the renderer is terminal (#1377). */
     const char *fail_why = NULL;
     const VkFence image_fence = present_image_claim(idx, f);
-    if (image_fence && vkWaitForFences(s_dev, 1, &image_fence, VK_TRUE, UINT64_MAX) != VK_SUCCESS)
+    if (image_fence &&
+        vk_failed(PSTEP_VK(PSTEP_IMAGE_WAIT, vkWaitForFences(s_dev, 1, &image_fence, VK_TRUE, UINT64_MAX)),
+                  "the pause menu's swapchain image vkWaitForFences"))
         fail_why = "swapchain image fence wait failed";
 
     VkCommandBuffer cmd = f->cmd;
@@ -6034,7 +6170,8 @@ int sdl3vk_present_overlay_scaled(const void *px, int pitch, int iw, int ih) {
     if (!fail_why && vkResetCommandBuffer(cmd, 0) != VK_SUCCESS) fail_why = "vkResetCommandBuffer failed";
     if (!fail_why && vkBeginCommandBuffer(cmd, &bi) != VK_SUCCESS) fail_why = "vkBeginCommandBuffer failed";
     if (fail_why) {
-        fprintf(stderr, "sdl3vk: pause overlay: %s; the renderer is terminal\n", fail_why);
+        if (!sdl3vk_device_lost())
+            fprintf(stderr, "sdl3vk: pause overlay: %s; the renderer is terminal\n", fail_why);
         s_renderer_terminal = 1;
         return -1;
     }
@@ -6071,13 +6208,17 @@ int sdl3vk_present_overlay_scaled(const void *px, int pitch, int iw, int ih) {
     si.signalSemaphoreCount = 1;
     si.pSignalSemaphores = &s_swap_sem_done[idx];
     if (!fail_why && vkResetFences(s_dev, 1, &f->fence) != VK_SUCCESS) fail_why = "vkResetFences failed";
-    if (!fail_why && vkQueueSubmit(s_queue, 1, &si, f->fence) != VK_SUCCESS) fail_why = "vkQueueSubmit failed";
+    if (!fail_why && vk_failed(PSTEP_VK(PSTEP_SUBMIT, vkQueueSubmit(s_queue, 1, &si, f->fence)),
+                               "the pause menu's vkQueueSubmit"))
+        fail_why = "vkQueueSubmit failed";
     if (fail_why) {
-        fprintf(stderr, "sdl3vk: pause overlay: %s; the renderer is terminal\n", fail_why);
+        if (!sdl3vk_device_lost())
+            fprintf(stderr, "sdl3vk: pause overlay: %s; the renderer is terminal\n", fail_why);
         s_renderer_terminal = 1;
         return -1;
     }
     present_frame_submitted(f);
+    sdl3vk_note_gpu_work("a pause menu frame", 1u);
     f->source = VK_NULL_HANDLE;
 
     VkPresentInfoKHR pi = { .sType = VK_STRUCTURE_TYPE_PRESENT_INFO_KHR };
@@ -6123,6 +6264,8 @@ int sdl3vk_present_overlay_scaled(const void *px, int pitch, int iw, int ih) {
         s_surface_lost = 1;
         return surface_ready() > 0 ? 2 : -1;
     case PRESENT_TERMINAL:
+        sdl3vk_device_lost_at("the pause menu's vkQueuePresentKHR");
+        return -1;
     case PRESENT_UNCLASSIFIED:
     default:
         s_renderer_terminal = 1;
@@ -6499,9 +6642,14 @@ static int overlay_upload_layers(const void *base_px, int base_pitch,
     si.commandBufferCount = 1;
     si.pCommandBuffers = &s_cmd;
     if (vkResetFences(s_dev, 1, &s_fence) != VK_SUCCESS) return 0;
-    if (vkQueueSubmit(s_queue, 1, &si, s_fence) != VK_SUCCESS) return 0;
-    if (vkWaitForFences(s_dev, 1, &s_fence, VK_TRUE, UINT64_MAX) != VK_SUCCESS) {
-        fprintf(stderr, "sdl3vk: pause overlay layer upload fence wait failed; the renderer is terminal\n");
+    if (vk_failed(PSTEP_VK(PSTEP_OVL_SUBMIT, vkQueueSubmit(s_queue, 1, &si, s_fence)),
+                  "the pause menu upload's vkQueueSubmit")) return 0;
+    sdl3vk_note_gpu_work("a pause menu upload", 1u);
+    if (vk_failed(PSTEP_VK(PSTEP_OVL_WAIT, vkWaitForFences(s_dev, 1, &s_fence, VK_TRUE, UINT64_MAX)),
+                  "the pause menu upload's vkWaitForFences")) {
+        if (!sdl3vk_device_lost())
+            fprintf(stderr, "sdl3vk: pause overlay layer upload fence wait failed; the renderer is "
+                            "terminal\n");
         s_renderer_terminal = 1;
         return 0;
     }
@@ -6593,12 +6741,14 @@ int sdl3vk_present_overlay_layers(const void *base_px, int base_pitch,
         return surface_ready() > 0 ? 2 : -1;
     }
     if (ar != VK_SUCCESS && ar != VK_SUBOPTIMAL_KHR) {
-        if (ar == VK_ERROR_DEVICE_LOST) s_renderer_terminal = 1;
+        (void)vk_failed(ar, "the pause menu's vkAcquireNextImageKHR");
         return -1;
     }
     const char *fail_why = NULL;
     const VkFence image_fence = present_image_claim(idx, f);
-    if (image_fence && vkWaitForFences(s_dev, 1, &image_fence, VK_TRUE, UINT64_MAX) != VK_SUCCESS)
+    if (image_fence &&
+        vk_failed(PSTEP_VK(PSTEP_IMAGE_WAIT, vkWaitForFences(s_dev, 1, &image_fence, VK_TRUE, UINT64_MAX)),
+                  "the pause menu's swapchain image vkWaitForFences"))
         fail_why = "swapchain image fence wait failed";
 
     VkCommandBuffer cmd = f->cmd;
@@ -6607,7 +6757,8 @@ int sdl3vk_present_overlay_layers(const void *base_px, int base_pitch,
     if (!fail_why && vkResetCommandBuffer(cmd, 0) != VK_SUCCESS) fail_why = "vkResetCommandBuffer failed";
     if (!fail_why && vkBeginCommandBuffer(cmd, &bi) != VK_SUCCESS) fail_why = "vkBeginCommandBuffer failed";
     if (fail_why) {
-        fprintf(stderr, "sdl3vk: pause overlay: %s; the renderer is terminal\n", fail_why);
+        if (!sdl3vk_device_lost())
+            fprintf(stderr, "sdl3vk: pause overlay: %s; the renderer is terminal\n", fail_why);
         s_renderer_terminal = 1;
         return -1;
     }
@@ -6644,13 +6795,17 @@ int sdl3vk_present_overlay_layers(const void *base_px, int base_pitch,
     si.signalSemaphoreCount = 1;
     si.pSignalSemaphores = &s_swap_sem_done[idx];
     if (!fail_why && vkResetFences(s_dev, 1, &f->fence) != VK_SUCCESS) fail_why = "vkResetFences failed";
-    if (!fail_why && vkQueueSubmit(s_queue, 1, &si, f->fence) != VK_SUCCESS) fail_why = "vkQueueSubmit failed";
+    if (!fail_why && vk_failed(PSTEP_VK(PSTEP_SUBMIT, vkQueueSubmit(s_queue, 1, &si, f->fence)),
+                               "the pause menu's vkQueueSubmit"))
+        fail_why = "vkQueueSubmit failed";
     if (fail_why) {
-        fprintf(stderr, "sdl3vk: pause overlay: %s; the renderer is terminal\n", fail_why);
+        if (!sdl3vk_device_lost())
+            fprintf(stderr, "sdl3vk: pause overlay: %s; the renderer is terminal\n", fail_why);
         s_renderer_terminal = 1;
         return -1;
     }
     present_frame_submitted(f);
+    sdl3vk_note_gpu_work("a pause menu frame", 1u);
     f->source = VK_NULL_HANDLE;
     s_ovl_layer_valid = 1;
     s_ovl_layer_composed = 1;
@@ -6693,12 +6848,202 @@ int sdl3vk_present_overlay_layers(const void *base_px, int base_pitch,
         s_surface_lost = 1;
         return surface_ready() > 0 ? 2 : -1;
     case PRESENT_TERMINAL:
+        sdl3vk_device_lost_at("the pause menu's vkQueuePresentKHR");
+        return -1;
     case PRESENT_UNCLASSIFIED:
     default:
         s_renderer_terminal = 1;
         fprintf(stderr, "sdl3vk: pause overlay present failed: %s\n", why ? why : "terminal");
         return -1;
     }
+}
+
+/* Releases what vulkan_start and the presenter made on it, in reverse creation order (each child
+ * before its parent), and clears every handle; it acts only on what exists. The window, SDL and the
+ * input stay. After a lost device nothing is waited for. */
+static void vulkan_stop(void) {
+    sdl3vk_overlay_release();
+    if (s_dev && !sdl3vk_device_lost()) {
+        (void)wait_all_present_frames();
+        /* Presentation-engine ownership is not covered by a submit fence.  A queue-idle
+         * at final teardown is therefore still required before destroying the swapchain;
+         * unlike vkDeviceWaitIdle this does not stall unrelated device queues. A failed wait
+         * is reported; teardown goes on, as nothing else can be done. A device already lost is
+         * not waited for: nothing on it is in use any more (sdl3vk_device_lost_at). */
+        VkResult idle = vkQueueWaitIdle(s_queue);
+        if (idle != VK_SUCCESS)
+            fprintf(stderr, "sdl3vk: shutdown vkQueueWaitIdle failed: %d\n", (int)idle);
+    }
+    shown_stop();   /* its thread waits on the swapchain, of a lost device too */
+    destroy_swapchain();
+    destroy_present_semaphores();
+    s_swap_n = 0;
+    memset(s_swap_img_fence, 0, sizeof(s_swap_img_fence));
+    if (s_hud_ren)  { SDL_DestroyRenderer(s_hud_ren); s_hud_ren = NULL; }
+    if (s_hud_surf) { SDL_DestroySurface(s_hud_surf); s_hud_surf = NULL; }
+    s_hud_fmt = VK_FORMAT_UNDEFINED;
+    /* Every frame was waited above, so an in-flight probe is published, not lost; one this
+     * renderer can no longer finish is dropped without a result. */
+    if (s_dev && !sdl3vk_device_lost()) (void)cap_probe_resolve(0);
+    s_probe_frame = NULL;
+    sr_capture_probe_drop("renderer shut down");
+    sr_capture_set_probe_resolver(NULL);
+    cap_free_buffer(&s_cap);
+    cap_free_buffer(&s_probe);
+    prescale_free();
+    /* A recorded picture no VBLANK has written yet goes to the recorder before its buffer goes. */
+    if (s_rec_pending) {
+        if (s_dev && !sdl3vk_device_lost()) sr_videorec_resolve_pending();
+        else sr_videorec_frame_pending(NULL);
+        s_rec_pending = NULL;
+    }
+    for (int i = 0; i < PRESENT_FRAMES; i++) cap_free_buffer(&s_rec_buf[i]);
+    rec_image_free(&s_rec_target);
+    rec_image_free(&s_rec_pre);
+    for (int i = PRESENT_FRAMES - 1; i >= 0; i--) {
+        PresentFrame *f = &s_frame[i];
+        if (f->fbimg)       vkDestroyImage(s_dev, f->fbimg, NULL);
+        if (f->fbimg_mem)   vkFreeMemory(s_dev, f->fbimg_mem, NULL);
+        if (f->hud_staging_map) vkUnmapMemory(s_dev, f->hud_staging_mem);
+        if (f->hud_staging)     vkDestroyBuffer(s_dev, f->hud_staging, NULL);
+        if (f->hud_staging_mem) vkFreeMemory(s_dev, f->hud_staging_mem, NULL);
+        if (f->staging_map) vkUnmapMemory(s_dev, f->staging_mem);
+        if (f->staging)     vkDestroyBuffer(s_dev, f->staging, NULL);
+        if (f->staging_mem) vkFreeMemory(s_dev, f->staging_mem, NULL);
+        if (f->sem_acq)     vkDestroySemaphore(s_dev, f->sem_acq, NULL);
+        if (f->fence)       vkDestroyFence(s_dev, f->fence, NULL);
+        memset(f, 0, sizeof(*f));   /* its command buffer is freed with the pool */
+    }
+    s_frame_cursor = 0;
+    s_present_completed = s_present_submitted;   /* no submission is left to wait for */
+    if (s_pts_pool)    vkDestroyQueryPool(s_dev, s_pts_pool, NULL);
+    s_pts_pool = VK_NULL_HANDLE;
+    if (s_fence)       vkDestroyFence(s_dev, s_fence, NULL);
+    if (s_pool)        vkDestroyCommandPool(s_dev, s_pool, NULL);
+    if (s_dev)         vkDestroyDevice(s_dev, NULL);
+    s_fence = VK_NULL_HANDLE;
+    s_cmd = VK_NULL_HANDLE;
+    s_pool = VK_NULL_HANDLE;
+    s_queue = VK_NULL_HANDLE;
+    s_dev = VK_NULL_HANDLE;
+    s_pdev = VK_NULL_HANDLE;
+    s_cpu_device = false;
+    memset(&s_feature_support, 0, sizeof(s_feature_support));
+    s_requested_af = 0;
+    s_interlock_asked = false;
+    if (s_surf)        vkDestroySurfaceKHR(s_inst, s_surf, NULL);
+    s_surf = VK_NULL_HANDLE;
+    s_surf_window = NULL;
+    if (s_validation_msgr && s_validation_destroy) {
+        s_validation_destroy(s_inst, s_validation_msgr, NULL);
+        s_validation_msgr = VK_NULL_HANDLE;
+    }
+    s_validation_destroy = NULL;
+    if (s_inst) {
+        vkDestroyInstance(s_inst, NULL);
+        s_inst = VK_NULL_HANDLE;
+    }
+    android_requests_reset();   /* the frame rate was asked of the surface that is gone */
+}
+
+/* ---- the graphics again after a lost device (#5857) ----------------------------------------
+ * A driver that restarts (an update, a crash, a graphics card taken away) loses the device and all
+ * that was made on it. sdl3vk_device_restart lets the users of the device give their objects back,
+ * releases the presenter's, and makes them all again: one try at once, then at most one a second,
+ * RESTART_TRIES in all. The count starts over only after the graphics worked for RESTART_PROVEN_NS,
+ * so a driver that loses the device again at once (a draw of ours it cannot do) ends the tries. */
+#define RESTART_TRIES 10u
+#define RESTART_CARD_WAITS 5u      /* tries that only take a card as good as the one before */
+#define RESTART_INTERVAL_NS UINT64_C(1000000000)
+#define RESTART_PROVEN_NS UINT64_C(30000000000)
+static unsigned s_restart_tries = 0;        /* since the graphics last proved themselves */
+static uint64_t s_restart_try_ns = 0;       /* when the last try began, 0 before the first */
+static uint64_t s_restart_done_ns = 0;      /* when the last one succeeded */
+/* The lifecycle selftest's clock scale: the interval between two tries, and how many of the coming
+ * tries fail as a driver that is not back yet fails them. */
+static uint64_t s_restart_interval_ns = RESTART_INTERVAL_NS;
+static unsigned s_restart_fail_tries = 0;
+
+/* Until the next try may begin: the window's events are taken, and the time stands still for a
+ * window in the background or without a surface, where no try could succeed. 0: the window was
+ * closed. */
+static int restart_wait(void) {
+    for (;;) {
+        int quit = 0;
+        poll_input(&quit);
+        if (quit) return 0;
+        const uint64_t now = SDL_GetTicksNS();
+        const uint64_t due = s_restart_try_ns ? s_restart_try_ns + s_restart_interval_ns : 0u;
+        const int away = window_surface_absent();
+        if (!away && now >= due) return 1;
+        uint64_t left_ms = now < due ? (due - now + 999999u) / 1000000u : 100u;
+        sdl3vk_wait_events(left_ms > 100u ? 100u : (uint32_t)left_ms);
+    }
+}
+
+typedef struct { const Sdl3VkDeviceUsers *users; int result; } RestartCall;
+
+static void restart_on_this_stack(void *arg) {
+    RestartCall *call = (RestartCall *)arg;
+    const uint64_t began = SDL_GetTicksNS();
+    /* Presses made while the picture stands still are answers to nothing the player saw: they reach
+     * neither the game nor a dialog. */
+    const uint32_t pulse = s_button_pulse, pad_pulse = s_pad_pulse;
+    const int keys = s_key_count;
+    if (s_restart_done_ns && began - s_restart_done_ns >= RESTART_PROVEN_NS) s_restart_tries = 0;
+    call->result = -1;
+    for (;;) {
+        call->users->release();
+        vulkan_stop();
+        if (s_restart_tries >= RESTART_TRIES) {
+            s_device_lost = 0;   /* terminal for good */
+            fprintf(stderr, "sdl3vk: the graphics could not be restarted in %u tries; the renderer "
+                            "stays terminal (%s)\n", RESTART_TRIES, s_loss_text);
+            break;
+        }
+        if (!restart_wait()) { call->result = 0; break; }
+        s_restart_tries++;
+        s_restart_try_ns = SDL_GetTicksNS();
+        fprintf(stderr, "sdl3vk: restarting the graphics (try %u of %u)\n", s_restart_tries,
+                RESTART_TRIES);
+        s_renderer_terminal = 0;
+        s_terminal_reported = 0;
+        s_device_lost = 0;
+        s_surface_lost = 0;
+        s_surface_proven = 1;
+        s_swapchain_resize_pending = 0;
+        s_last_work = NULL;
+        s_restarting = 1;
+        s_restart_card_waits = s_restart_tries <= RESTART_CARD_WAITS;
+        if (s_restart_fail_tries) { s_restart_fail_tries--; s_init_steps = 0; s_init_fault_step = 1; }
+        const int started = vulkan_start();
+        s_restarting = s_restart_card_waits = 0;
+        if (started && call->users->make() && !s_renderer_terminal) {
+            s_restart_done_ns = SDL_GetTicksNS();
+            fprintf(stderr, "sdl3vk: the graphics were restarted in %llu ms (try %u of %u)\n",
+                    (unsigned long long)((s_restart_done_ns - began) / 1000000u), s_restart_tries,
+                    RESTART_TRIES);
+            call->result = 1;
+            break;
+        }
+        s_renderer_terminal = 1;
+        s_device_lost = 1;
+        fprintf(stderr, "sdl3vk: try %u of %u did not bring the graphics back\n", s_restart_tries,
+                RESTART_TRIES);
+    }
+    s_button_pulse = pulse;
+    s_pad_pulse = pad_pulse;
+    if (s_key_count > keys) s_key_count = keys;
+    fflush(stderr);
+}
+
+/* Taking the window's events reaches Java on Android, and this can run on a guest coroutine, so all
+ * of it runs on the thread stack, as the shutdown does (sr_coro_call_on_thread_stack). */
+int sdl3vk_device_restart(const Sdl3VkDeviceUsers *users) {
+    RestartCall call = { users, -1 };
+    if (!users || !s_win || !sdl3vk_device_lost()) return -1;
+    sr_coro_call_on_thread_stack(restart_on_this_stack, &call);
+    return call.result;
 }
 
 /* The self-tests (capture, input profile, pause input, lifecycle) live in sdl3vk_selftest.inc; they
@@ -6736,87 +7081,9 @@ static void shutdown_on_this_stack(void *unused) {
                 (unsigned long long)s_present_busy_surface);
         s_present_busy_surface = 0;
     }
-    sdl3vk_overlay_release();
-    if (s_dev) {
-        (void)wait_all_present_frames();
-        /* Presentation-engine ownership is not covered by a submit fence.  A queue-idle
-         * at final teardown is therefore still required before destroying the swapchain;
-         * unlike vkDeviceWaitIdle this does not stall unrelated device queues. A failed wait
-         * (a lost device) is reported; teardown goes on, as nothing else can be done. */
-        VkResult idle = vkQueueWaitIdle(s_queue);
-        if (idle != VK_SUCCESS)
-            fprintf(stderr, "sdl3vk: shutdown vkQueueWaitIdle failed: %d\n", (int)idle);
-    }
-    shown_stop();
-    destroy_swapchain();
-    destroy_present_semaphores();
-    s_swap_n = 0;
-    memset(s_swap_img_fence, 0, sizeof(s_swap_img_fence));
-    if (s_hud_ren)  { SDL_DestroyRenderer(s_hud_ren); s_hud_ren = NULL; }
-    if (s_hud_surf) { SDL_DestroySurface(s_hud_surf); s_hud_surf = NULL; }
-    s_hud_fmt = VK_FORMAT_UNDEFINED;
-    /* Every frame was waited above, so an in-flight probe is published, not lost; one this
-     * renderer can no longer finish is dropped without a result. */
-    if (s_dev) (void)cap_probe_resolve(0);
-    s_probe_frame = NULL;
-    sr_capture_probe_drop("renderer shut down");
-    sr_capture_set_probe_resolver(NULL);
-    cap_free_buffer(&s_cap);
-    cap_free_buffer(&s_probe);
-    prescale_free();
-    /* A recorded picture no VBLANK has written yet goes to the recorder before its buffer goes. */
-    if (s_rec_pending) {
-        if (s_dev) sr_videorec_resolve_pending();
-        else sr_videorec_frame_pending(NULL);
-        s_rec_pending = NULL;
-    }
-    for (int i = 0; i < PRESENT_FRAMES; i++) cap_free_buffer(&s_rec_buf[i]);
-    rec_image_free(&s_rec_target);
-    rec_image_free(&s_rec_pre);
+    vulkan_stop();
     s_rec_w = s_rec_h = 0;
-    for (int i = PRESENT_FRAMES - 1; i >= 0; i--) {
-        PresentFrame *f = &s_frame[i];
-        if (f->fbimg)       vkDestroyImage(s_dev, f->fbimg, NULL);
-        if (f->fbimg_mem)   vkFreeMemory(s_dev, f->fbimg_mem, NULL);
-        if (f->hud_staging_map) vkUnmapMemory(s_dev, f->hud_staging_mem);
-        if (f->hud_staging)     vkDestroyBuffer(s_dev, f->hud_staging, NULL);
-        if (f->hud_staging_mem) vkFreeMemory(s_dev, f->hud_staging_mem, NULL);
-        if (f->staging_map) vkUnmapMemory(s_dev, f->staging_mem);
-        if (f->staging)     vkDestroyBuffer(s_dev, f->staging, NULL);
-        if (f->staging_mem) vkFreeMemory(s_dev, f->staging_mem, NULL);
-        if (f->sem_acq)     vkDestroySemaphore(s_dev, f->sem_acq, NULL);
-        if (f->fence)       vkDestroyFence(s_dev, f->fence, NULL);
-        memset(f, 0, sizeof(*f));   /* its command buffer is freed with the pool */
-    }
-    s_frame_cursor = 0;
-    if (s_pts_pool)    vkDestroyQueryPool(s_dev, s_pts_pool, NULL);
-    s_pts_pool = VK_NULL_HANDLE;
     s_pts_timed = s_pts_ns = 0;
-    if (s_fence)       vkDestroyFence(s_dev, s_fence, NULL);
-    if (s_pool)        vkDestroyCommandPool(s_dev, s_pool, NULL);
-    if (s_dev)         vkDestroyDevice(s_dev, NULL);
-    s_fence = VK_NULL_HANDLE;
-    s_cmd = VK_NULL_HANDLE;
-    s_pool = VK_NULL_HANDLE;
-    s_queue = VK_NULL_HANDLE;
-    s_dev = VK_NULL_HANDLE;
-    s_pdev = VK_NULL_HANDLE;
-    s_cpu_device = false;
-    memset(&s_feature_support, 0, sizeof(s_feature_support));
-    s_requested_af = 0;
-    s_interlock_asked = false;
-    if (s_surf)        vkDestroySurfaceKHR(s_inst, s_surf, NULL);
-    s_surf = VK_NULL_HANDLE;
-    s_surf_window = NULL;
-    if (s_validation_msgr && s_validation_destroy) {
-        s_validation_destroy(s_inst, s_validation_msgr, NULL);
-        s_validation_msgr = VK_NULL_HANDLE;
-    }
-    s_validation_destroy = NULL;
-    if (s_inst) {
-        vkDestroyInstance(s_inst, NULL);
-        s_inst = VK_NULL_HANDLE;
-    }
     if (s_pad)         { SDL_CloseGamepad(s_pad); s_pad = NULL; }
     touch_pad_follow_pad();
     pump_remove_hold_observers();
@@ -6831,6 +7098,14 @@ static void shutdown_on_this_stack(void *unused) {
     s_renderer_terminal = 0;
     s_terminal_reported = 0;
     s_terminal_lines = 0;
+    s_device_lost = 0;
+    s_loss_made_up = 0;
+    s_device_losses = 0;
+    s_loss_text[0] = '\0';
+    s_last_work = NULL;
+    s_last_work_n = 0;
+    s_restart_tries = 0;
+    s_restart_try_ns = s_restart_done_ns = 0;
     s_swap_extent_zero_fault = 0;
     s_swap_want_wider_fault = 0;
     s_surface_lost = 0;
@@ -6851,7 +7126,6 @@ static void shutdown_on_this_stack(void *unused) {
     s_withheld_from = 0;
     s_swap_surface_lost_fault = SWAP_LOST_NONE;
     s_surface_gen = 0;
-    android_requests_reset();
     s_no_window_surface_fault = 0;
     s_surface_create_fault = 0;
     s_surface_support_fault = 0;

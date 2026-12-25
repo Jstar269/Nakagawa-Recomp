@@ -260,6 +260,7 @@ int gui_display_refused(void) {{ return g_display_refused; }}
 /* #5083: no presenter could open the window a launch needed (the "window_refused" mode sets it). */
 static int g_window_refused = 0;
 int gui_window_refused(void) {{ return g_window_refused; }}
+unsigned gui_graphics_losses(const char **last) {{ if (last) *last = ""; return 0u; }}
 /* Headless title-acceptance seam (gui.c, sched.c): this harness never requests an acceptance launch. */
 int gui_headless_acceptance_requested(void) {{ return 0; }}
 int gui_headless_acceptance_ready(void) {{ return 0; }}

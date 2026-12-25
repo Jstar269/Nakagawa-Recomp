@@ -155,7 +155,19 @@ enum {
      * (bits 0-7) and SR_FLIGHT_WATCH_KNOWN (bit 8: every watched byte it covers had a known
      * earlier value, so this is a change rather than the first write the recorder saw), and
      * arg3 is the stored value. A store that rewrites the same bytes records nothing. */
-    SR_FLIGHT_KIND_WATCH_CHANGE = 31u
+    SR_FLIGHT_KIND_WATCH_CHANGE = 31u,
+    /* The graphics device was lost (present class, #5857). arg0 numbers the loss in this run and
+     * arg1 is what became of it (SR_FLIGHT_GRAPHICS_*): one event before the restart is tried, one
+     * after. The step that saw the loss and the last work are named on stderr. */
+    SR_FLIGHT_KIND_GRAPHICS_LOST = 32u,
+    SR_FLIGHT_KIND_LAST = SR_FLIGHT_KIND_GRAPHICS_LOST
+};
+
+/* arg1 of SR_FLIGHT_KIND_GRAPHICS_LOST. */
+enum {
+    SR_FLIGHT_GRAPHICS_LOST = 0u,
+    SR_FLIGHT_GRAPHICS_RESTARTED = 1u,
+    SR_FLIGHT_GRAPHICS_GIVEN_UP = 2u
 };
 
 enum { SR_FLIGHT_WATCH_KNOWN = 1u << 8 };

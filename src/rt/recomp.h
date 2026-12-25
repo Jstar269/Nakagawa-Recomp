@@ -2693,6 +2693,9 @@ int      gui_stop_requested(void);
 /* 1 once the person asked to quit, whether or not the stop is due yet: a run the scheduler hands
  * back after that (a LoadExec from the guest's exit callback) is not continued. */
 int      gui_quit_requested(void);
+/* How often the window's graphics device was lost in this run (#5857), and the last loss in words
+ * ("" before the first), for the crash report. */
+unsigned gui_graphics_losses(const char **last);
 /* Releases the presenter, the SR_PERF summary first; idempotent. The driver calls it once the
  * scheduler returns, and gui_init registers it with atexit for a run that ends otherwise. */
 void     gui_shutdown(void);

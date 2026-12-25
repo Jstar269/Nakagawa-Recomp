@@ -10735,9 +10735,10 @@ static unsigned s_twin_identity_failures = 0;
 static int s_twin_identity_checking = 0;
 
 static void twin_identity_check(const char *when) {
-    if (!s_twin || s_twin_identity_checking) return;
+    if (!s_twin || s_twin_identity_checking || sdl3vk_device_lost()) return;   /* nothing left to read */
     const int compare = s_tscale == s_scale && !s_twin_color;   /* else only the in-step check */
     s_twin_identity_checking = 1;
+    const unsigned before = s_twin_identity_failures;
     const size_t px = (size_t)SCL_W * SCL_H;
     uint32_t *a = (uint32_t *)malloc(px * 4u), *b = (uint32_t *)malloc(px * 4u);
     if (!a || !b) { free(a); free(b); s_twin_identity_failures++; s_twin_identity_checking = 0; return; }
@@ -10800,6 +10801,8 @@ static void twin_identity_check(const char *when) {
             fprintf(stderr, "gpu coherence selftest [twin identity]: %s (%s): twin of depth 0x%06x differs\n",
                     when, s_twin_case, d->zba);
     }
+    /* The device-lost cell can lose the device in one of the reads above: nothing was compared. */
+    if (sdl3vk_device_lost()) s_twin_identity_failures = before;
     free(a); free(b);
     s_twin_identity_checking = 0;
 }
@@ -19932,6 +19935,123 @@ static int coherence_run_submit_fail(void) {
     return 1;
 }
 
+/* device-lost (#5857): the graphics device is lost while the GE draws, while it waits for its work,
+ * while it reads a picture back, while it makes an image and while the presenter shows its picture.
+ * The loss is reported once, nothing more is recorded, a CPU read of a picture that is gone ends
+ * neither the run nor waits, and after the restart (the production one: gegpu_shutdown,
+ * sdl3vk_device_restart, gegpu_init) the second frame shows and leaves in guest VRAM what a run
+ * without a loss does. Then twice in a row, and a GE that cannot start again. Run it under the
+ * validation layer (`--validation`), which reports an object of the old device that is used or left. */
+#define LOST_BASE (0x04000000u | 0x00140000u)
+#define LOST_PICTURE "gpu_device_lost_selftest.ppm"
+
+/* One frame of a game: the twin scene (sampled and copied render targets, blending, dither), then a
+ * screen drawn over a CPU-written background, shown, drawn over and read by the CPU. *hash covers
+ * guest VRAM of all of them, the scene's shown images and the picture given to the window. 0 when a
+ * step failed. */
+static int lost_frame(uint64_t *hash) {
+    const uint32_t vaddr = 0x00101000u, sprites = PARITY_GRID * PARITY_GRID;
+    TwinRun run = {0};
+    uint64_t h = 0xcbf29ce484222325ull;
+    int ok = twin_run_scene(&run);
+    for (int i = 0; ok && i < 3; i++) {
+        h = twin_hash(&run.ref.vram[i], sizeof run.ref.vram[i], h);
+        h = twin_hash(&run.ref.shown[i], sizeof run.ref.shown[i], h);
+    }
+    twin_run_free(&run);
+    parity_vertices(vaddr, sprites);
+    parity_fill_background(LOST_BASE);
+    ge_run_list(parity_list(LOST_BASE, vaddr, 2u | (3u << 4), PARITY_FIXA, PARITY_FIXB, sprites, 0), 0);
+    (void)sr_capture_arm(LOST_PICTURE);
+    if (gegpu_present(LOST_BASE, 3, 512u) != GEGPU_PRESENT_SHOWN || sr_capture_result() != 1) ok = 0;
+    FILE *f = fopen(LOST_PICTURE, "rb");
+    int c, bytes = 0;
+    while (f && (c = fgetc(f)) != EOF) { h ^= (uint64_t)c; h *= 0x100000001b3ull; bytes++; }
+    if (f) fclose(f);
+    (void)remove(LOST_PICTURE);
+    if (!bytes) ok = 0;
+    GeGpuFbDescriptor desc = { .addr = LOST_BASE, .format = 3, .stride = 512u, .width = 480, .height = FB_H };
+    if (gegpu_sync_guest_fb(&desc) == GEGPU_SYNC_FAILED) ok = 0;
+    h = twin_hash(SR_HOST(LOST_BASE), FB_W * FB_H * 4u, h);
+    /* Drawn over once more, and read by the CPU before anything else brings it back. */
+    ge_run_list(parity_list(LOST_BASE, vaddr, 2u | (3u << 4), PARITY_FIXA, PARITY_FIXB, sprites, 0), 0);
+    for (uint32_t i = 0; i < sprites; i++) {
+        const uint32_t x = PARITY_ORIGIN + 4u * (i % PARITY_GRID), y = PARITY_ORIGIN + 4u * (i / PARITY_GRID);
+        const uint32_t read = MEM_R32(LOST_BASE + (y * FB_W + x) * 4u);
+        h = twin_hash(&read, sizeof read, h);
+    }
+    *hash = h;
+    return ok;
+}
+
+static unsigned s_lost_make_fails;   /* the coming gegpu_init calls of the restart that fail */
+static void lost_release(void) { gegpu_shutdown(); }
+static int lost_make(void) {
+    if (s_lost_make_fails) {
+        s_lost_make_fails--;
+        s_selftest_lose = LOSE_IMAGE_MEMORY;   /* the new device is lost inside gegpu_init */
+    }
+    return gegpu_init();
+}
+static const Sdl3VkDeviceUsers k_lost_users = { lost_release, lost_make };
+
+static int coherence_run_device_lost(void) {
+    static const struct { const char *name; int at; } cells[] = {
+        { "submit of draws", LOSE_SUBMIT },         { "wait for one submission", LOSE_SLOT_WAIT },
+        { "wait for all submissions", LOSE_DRAIN_WAIT },
+        { "submit of the shown picture's readback", LOSE_PRESENT_SUBMIT },
+        { "wait for a picture's readback", LOSE_READBACK_WAIT },
+        { "look at a picture's readback", LOSE_READBACK_POLL },
+        { "memory of an image", LOSE_IMAGE_MEMORY }, { "the window's present", -1 },
+    };
+    const char *name = "device-lost";
+    uint64_t want = 0, got = 0;
+    if (!lost_frame(&want) || !lost_frame(&got) || want != got) {
+        fprintf(stderr, "gpu coherence selftest [%s]: FAIL the frame without a loss is not the same twice\n",
+                name);
+        return 0;
+    }
+    const int ncells = (int)(sizeof cells / sizeof cells[0]);
+    for (int i = 0; i <= ncells; i++) {
+        const int twice = i == ncells;   /* the last round: two losses in a row, the second in the restart */
+        const char *what = twice ? "twice in a row" : cells[i].name;
+        const unsigned losses = sdl3vk_device_losses();
+        const int at = twice ? LOSE_SUBMIT : cells[i].at;
+        if (at < 0) sdl3vk_present_fault_inject(VK_ERROR_DEVICE_LOST);
+        else s_selftest_lose = at;
+        int shown = 0;
+        for (int k = 0; k < 4 && !sdl3vk_device_lost(); k++) shown = lost_frame(&got);
+        const int armed = s_selftest_lose;
+        s_selftest_lose = LOSE_NOWHERE;
+        const int lost = sdl3vk_device_lost();
+        const unsigned long submits = s_replay_stats.queue_submits;
+        /* A whole frame of the game while the device is gone: drawn, read and shown by nobody. */
+        const int dead = lost_frame(&got);
+        const int submitted = s_replay_stats.queue_submits != submits;
+        const unsigned reported = sdl3vk_device_losses() - losses;
+        s_lost_make_fails = twice ? 1u : 0u;
+        const int back = sdl3vk_device_restart(&k_lost_users);
+        /* The first draw is in the very state of the last one: it must not take that one's set. */
+        if (back == 1)
+            ge_run_list(parity_list(LOST_BASE, 0x00101000u, 2u | (3u << 4), PARITY_FIXA, PARITY_FIXB,
+                                    PARITY_GRID * PARITY_GRID, 0), 0);
+        uint64_t first = 0, second = 0;
+        const int f1 = back == 1 && lost_frame(&first), f2 = back == 1 && lost_frame(&second);
+        if (armed || !lost || shown || dead || submitted || reported != 1u || back != 1 || !f1 || !f2 ||
+            second != want) {
+            fprintf(stderr, "gpu coherence selftest [%s]: FAIL %s: reached=%d lost=%d that frame ok=%d, a frame "
+                    "without a device ok=%d submitted=%d, reported %u time(s), restart=%d, frames after it "
+                    "ok=%d,%d, the second %s a run without a loss\n", name, what, !armed, lost, shown, dead,
+                    submitted, reported, back, f1, f2, second == want ? "equals" : "DIFFERS from");
+            return 0;
+        }
+    }
+    printf("gpu coherence selftest: PASS %s %d places that lose the device, and twice in a row: the second "
+           "frame after the restart equals a run without a loss (scale=%d twin=%d dst_read=%s)\n", name, ncells,
+           s_scale, s_twin, s_dst_interlock ? "interlock" : "snapshot");
+    return 1;
+}
+
 /* ---- GPU pixels kept through failed boundaries, depth slots, texture keys (audit 2026-11-17) --
  *
  * Each failed boundary is injected by refusing every new recording (s_cmd_failed) for one call,
@@ -21489,6 +21609,7 @@ static int coherence_selftest_cases(void) {
         if (strcmp(only, "xfer-cpu-writes") == 0) return coherence_run_xfer_cpu_writes();
         if (strcmp(only, "readback-zbuf") == 0) return coherence_run_readback_zbuf();
         if (strcmp(only, "submit-fail") == 0) return coherence_run_submit_fail();
+        if (strcmp(only, "device-lost") == 0) return coherence_run_device_lost();
         if (strcmp(only, "target-keep-unsynced") == 0) return coherence_run_target_keep_unsynced();
         if (strcmp(only, "fallback-refused") == 0) return coherence_run_fallback_refused();
         if (strcmp(only, "depth-init-fail") == 0) return coherence_run_depth_init_fail();

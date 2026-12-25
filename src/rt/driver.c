@@ -222,6 +222,12 @@ static LONG WINAPI sr_crash_filter(EXCEPTION_POINTERS *ep) {
         fprintf(stderr, "hi=0x%08x  lo=0x%08x  fcr31=0x%08x\n", s_cpu->hi, s_cpu->lo, s_cpu->fcr31);
     }
 
+    const char *graphics_loss = "";
+    const unsigned graphics_losses = gui_graphics_losses(&graphics_loss);
+    if (graphics_losses)
+        fprintf(stderr, "\nGraphics device lost %u time(s) in this run; the last: %s\n", graphics_losses,
+                graphics_loss);
+
     fprintf(stderr, "\n=== END CRASH REPORT ===\n");
     fflush(stderr);
 
