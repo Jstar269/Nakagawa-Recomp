@@ -2650,6 +2650,8 @@ class AndroidBuildWiringTests(unittest.TestCase):
         self.assertLess(text.index(kvm), text.index("Import and play the test game in the app"))
         self.assertIn("tools/android_test_runner.py app-smoke", play)
         self.assertIn('exit "$status"', play)
+        # Its limit ends before the job's, so the log and the screens are kept then too.
+        self.assertIn("        timeout-minutes: 35\n", _named_step(text, "Import and play the test game in the app"))
         # The log and the screens are kept from a failed run too.
         self.assertIn("if: ${{ !cancelled() }}", _named_step(text, "Keep the smoke's logs and screens"))
 

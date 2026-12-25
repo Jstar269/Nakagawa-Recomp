@@ -3841,7 +3841,10 @@ jobs:
             disk.dataPartition.size=4G >> "$config"
           df -h "$HOME" "$ANDROID_HOME"
 
+      # Its own limit, a minute above what the program's waits add up to: past the job's, the next step
+      # would not run and its logs would be lost.
       - name: Import and play the test game in the app
+        timeout-minutes: 35
         run: |
           set -euo pipefail
           mkdir -p "$RUNNER_TEMP/smoke-evidence"

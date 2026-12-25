@@ -1209,7 +1209,8 @@ revision, so a newer one leaves a warning in the run summary that names both, an
 
 **When.** It runs on the nightly schedule and on a manual run, which the classifier gives the full matrix
 whatever changed, never on a pull request, a merge group or a push, and `ci_required` doesn't read it. It has
-no `continue-on-error`, so a failure shows red on the job and on the nightly run. Its limit is 45 minutes. It
+no `continue-on-error`, so a failure shows red on the job and on the nightly run. Its limit is 45 minutes, and the
+play step's own 35, so the logs of a run that hangs are kept. It
 hasn't run yet: its times, whether the packages (about 9 GB installed) and the device's data fit the runner's
 disk, and whether it is steady enough to be more than informational, are unmeasured. The install step prints
 the free space before and after.

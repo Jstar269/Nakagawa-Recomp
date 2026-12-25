@@ -241,7 +241,7 @@ QUESTION_LINE = "[PLAYER] ADD_BUILD_ASKED disc_id="
 TITLE_START_LINE = "TITLE_START library="
 EXIT_LINE = "[PLAYER] Game process exited with code "
 FIRST_FRAME = re.compile(r"BOOT_EVENT phase=first_frame source="
-                         r"(?:gpu presented=1|cpu nonzero_pixels=[0-9]+ total_pixels=[0-9]+)")
+                         r"(?:gpu presented=1|cpu nonzero_pixels=[1-9][0-9]* total_pixels=[0-9]+)")
 # Lines that end the smoke at once: the runtime's named stop, and a title that did not start.
 STOP_LINES = ("BOOT_EVENT phase=stop ", "SEMANTIC_BOUNDARY: ", "TITLE_LIBRARY_LOAD_FAILED ",
               "TITLE_ACTIVITY refused ", "TITLE_MAIN_NOT_RUN ", "BUNDLED_FILES_UNPACK_FAILED ")
@@ -293,7 +293,7 @@ def flat_picture(raw: bytes) -> bool:
     width, height = struct.unpack_from("<II", raw)
     if width < 4 or height < 4 or len(raw) != 16 + width * height * 4:
         raise RunnerError(f"the screen capture is not {width}x{height} RGBA: {len(raw)} bytes")
-    seen = set()
+    seen: set[bytes] = set()
     for y in range(height // 4, height * 3 // 4, max(1, height // 90)):
         row = raw[16 + (y * width + width // 4) * 4: 16 + (y * width + width * 3 // 4) * 4]
         seen.update(row[i:i + 3] for i in range(0, len(row), 4))

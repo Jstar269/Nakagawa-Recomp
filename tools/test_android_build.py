@@ -1325,12 +1325,12 @@ class AndroidAppContractTests(unittest.TestCase):
                 problems({key: value for key, value in complete.items()
                           if not re.fullmatch(re.escape(f"{APK_FONT_DIR}nkkr") + r"(\.pgf|\.json|-OFL\.txt)", key)}),
                 [f"{APK_FONT_DIR}nkkr-OFL.txt: 0 entries", f"{APK_FONT_DIR}nkkr.json: 0 entries"])
-            two = f"{APK_FONT_DIR}nkltn-OFL.txt"
+            nkltn_ofl = f"{APK_FONT_DIR}nkltn-OFL.txt"
             geist_ui = f"{APK_UI_FONT_DIR}geist/OFL.txt"
             for changed, expected in (
-                    ({two: b""}, [f"{two}: empty"]),
-                    ({two: geist.encode()}, [f"{two}: not the whole licence of Liberation Sans"]),
-                    ({two: complete[two].replace(b"\n", b"\r\n")}, []),
+                    ({nkltn_ofl: b""}, [f"{nkltn_ofl}: empty"]),
+                    ({nkltn_ofl: geist.encode()}, [f"{nkltn_ofl}: not the whole licence of Liberation Sans"]),
+                    ({nkltn_ofl: complete[nkltn_ofl].replace(b"\n", b"\r\n")}, []),
                     ({geist_ui: complete[geist_ui][:-9]}, [f"{geist_ui}: not the expected text"]),
                     # A font the Gradle list lacks, or a new UI font folder, needs its text too.
                     ({f"{APK_FONT_DIR}nknew.pgf": b"a font", f"{APK_FONT_DIR}nknew.json": complete[
@@ -2869,7 +2869,7 @@ class FakeEmulator:
         elif self.launcher != "silent":
             self.launcher_runs = True
             self.say("[PLAYER] Log file: player-output.txt (earlier ones beside it, up to 4)")
-        return "Starting: Intent { cmp=" + runner.LAUNCHER + " }\nStatus: ok\nWaitTime: 9000\nComplete\n"
+        return f"Starting: Intent {{ cmp={runner.LAUNCHER} }}\nStatus: ok\nWaitTime: 9000\nComplete\n"
 
     def press(self, key: str) -> None:
         self.keys.append(key)
@@ -2905,7 +2905,9 @@ class FakeEmulator:
             return self.say("BOOT_EVENT phase=stop reason=semantic-boundary boundary=window-unavailable", title)
         if self.title == "black":
             return None
-        self.say("BOOT_EVENT phase=first_frame source=gpu presented=1", title)
+        drawn = {"black by the processor": "cpu nonzero_pixels=0 total_pixels=130560",
+                 "drawn by the processor": "cpu nonzero_pixels=9 total_pixels=130560"}
+        self.say("BOOT_EVENT phase=first_frame source=" + drawn.get(self.title, "gpu presented=1"), title)
         if self.title == "endless":
             return None
         code = 3 if self.title == "code 3" else 0
@@ -3122,7 +3124,8 @@ class AndroidDeviceTestRunnerTests(unittest.TestCase):
         """The whole route, with a launcher that is slow to take the first presses, a file picker that
         came up over it, and the build's question, which starts on Cancel."""
         for name, options in (("as expected", {}), ("slow launcher", {"deaf_presses": 2}),
-                              ("another window over the launcher", {"covered": True})):
+                              ("another window over the launcher", {"covered": True}),
+                              ("a picture without a graphics card", {"title": "drawn by the processor"})):
             with self.subTest(name):
                 shutil.rmtree(self.tmp / "payload", True)
                 for folder in ("user", "export"):
@@ -3162,6 +3165,7 @@ class AndroidDeviceTestRunnerTests(unittest.TestCase):
             ({"title": "not loaded"}, "the app stopped by name: "),
             ({"title": "no window"}, "boundary=window-unavailable"),
             ({"title": "black"}, "no first frame of the game within 180 s"),
+            ({"title": "black by the processor"}, "no first frame of the game within 180 s"),
             ({"title": "endless"}, "no end of the game in the launcher's log within 120 s"),
             ({"title": "code 3"}, "the game ended with code 3"),
             ({"title": "takes the launcher along"}, "the launcher process 4242 ended"),
@@ -3207,10 +3211,11 @@ class AndroidDeviceTestRunnerTests(unittest.TestCase):
                 with self.subTest(source=path.name, text=wanted):
                     self.assertIn(wanted, text)
         self.assertIn(f'applicationId = "{runner.APP_ID}"', (ROOT / APK_GRADLE).read_text(encoding="utf-8"))
-        # The first-frame record is the one the app itself takes for a frame (TitleLibrary.Startup).
+        # The first-frame record is the one the app itself takes for a frame (TitleLibrary.Startup), but for
+        # a black picture drawn by the processor, which the app takes and the smoke doesn't.
         library = (java / "TitleLibrary.java").read_text(encoding="utf-8")
         self.assertIn("phase=first_frame source=(gpu presented=1|cpu nonzero_pixels=[0-9]+ total_pixels=[0-9]+)", library)
-        self.assertEqual(runner.FIRST_FRAME.pattern.replace("(?:", "("),
+        self.assertEqual(runner.FIRST_FRAME.pattern.replace("(?:", "(").replace("=[1-9][0-9]*", "=[0-9]+"),
                          "BOOT_EVENT phase=first_frame source=(gpu presented=1|cpu nonzero_pixels=[0-9]+ total_pixels=[0-9]+)")
 
     def test_cmake_wires_the_runner_as_the_cross_compiling_emulator(self) -> None:
