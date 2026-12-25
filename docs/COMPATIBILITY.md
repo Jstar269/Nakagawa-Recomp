@@ -44,16 +44,15 @@ LittleBigPlanet has an Experimental Ace package.
 level, and nothing past the start of that level has been checked. Its Ace package is off by default, and the version
 that ships hasn't been measured at 60 updates a second ([what is known](#title-compatibility)).
 
-**Linux** x64 is Experimental. No release up to v0.0.4 has a Linux player; a later one may carry an
+**Linux** x64 is Experimental. v0.1.0 is the first release with a Linux player, as an
 Experimental archive ([install and what to check](SETUP.md#linux-x64-archive-experimental)), and the player also
 builds from source. Hosted CI builds the runtime and the player on Linux and smoke-tests them without a display; a
 window, sound and controllers on a real Linux desktop are unreported
 ([#306](https://github.com/Jstar269/Nakagawa-Recomp/issues/306)). The **Steam Deck** is untested, and SteamOS ships
-no compiler, which building a game on Linux needs ([#4057](https://github.com/Jstar269/Nakagawa-Recomp/issues/4057)).
+no compiler, which building a game on Linux needs. An Experimental route builds games
+[in a container](SETUP.md#build-games-on-a-read-only-system) there, with no device result yet
+([#4057](https://github.com/Jstar269/Nakagawa-Recomp/issues/4057)).
 Wine and Proton aren't supported platforms ([details](SETUP.md#wine-and-proton)).
-
-**Next:** `main` is the development line toward v0.1.0, and the
-[v0.1.0 milestone](https://github.com/Jstar269/Nakagawa-Recomp/milestone/3) lists the work planned for it.
 
 ### Videos
 
@@ -162,15 +161,37 @@ custom-firmware-only imports are refused later, when code generation reads the p
 ## Homebrew corpus
 
 The public homebrew corpus ([#2144](https://github.com/Jstar269/nakagawa-recomp/issues/2144)) lists
-three PSPSDK samples shipped in the pinned PSPDEV release. Build a guest ELF with the installed release:
+five PSPSDK samples. Three ship in the pinned PSPDEV release; `savedata-utility` and `utility-osk` come from a pinned
+commit of the PSPSDK repository, because the release leaves them out. Build a guest ELF with the installed release:
 
 ```sh
 python tools/homebrew_corpus.py build gu-cube --pspdev /usr/local/pspdev --out build/cube.elf
 ```
 
 Use a new output path for each build. The tool checks the sample's source hashes and builds from a temporary
-copy. The [corpus provenance](../tests/fixtures/homebrew_corpus/PROVENANCE.md) records the source pins, licences
-and the deferred savedata sample.
+copy. The [corpus provenance](../tests/fixtures/homebrew_corpus/PROVENANCE.md) records the source pins and licences.
+
+`smoke` takes programs the whole way: it builds each one, imports its `EBOOT.PBP` as a user would, builds the
+package and runs it in the native player in a hidden window. It needs Linux with the native player build
+dependencies, a Vulkan device and a display such as Xvfb. `fetch` is the only command that uses the network, and
+only those two programs need it:
+
+```sh
+python tools/homebrew_corpus.py fetch --sources build/homebrew-sources
+xvfb-run -a python tools/homebrew_corpus.py smoke --pspdev /usr/local/pspdev \
+  --sources build/homebrew-sources --work build/homebrew-smoke
+```
+
+Name programs after `smoke` to run only those. Each run must last its set number of VBlanks (four to six seconds)
+and present a frame. A program's other checks are: a picture that isn't blank; a scripted press that the program
+reads and that changes a picture that stood still before it; sound in the device mix; and a save that is written,
+stored and loaded back with the same size and first four bytes. The result goes to `result.json` in the work
+folder. A failure names its stage and its boundary, such as an import that is missing or a refusal code. An entry
+recorded as `KNOWN_FAIL` names its issue and the boundary it stops at. It is still run and shown, and the command
+fails if the entry passes or stops somewhere else. `BLOCKED` (exit status 2) means that the computer lacks something
+the smoke needs, such as a Vulkan driver that can open the game window.
+
+No hosted job runs `smoke` yet.
 
 The Linux native CI routes part exercises `gu-cube`. With the pinned PSPDEV tools, the native player build
 dependencies, Xvfb and a Vulkan device installed, run the same check offline:
@@ -188,18 +209,22 @@ The table shows the results recorded in the corpus manifest.
 
 | Program | PSPSDK sample | Smoke checks | Recorded result |
 | :--- | :--- | :--- | :--- |
-| `gu-cube` | `gu/cube` | first_frame, nonblank_frame | unmeasured |
+| `gu-cube` | `gu/cube` | first_frame, nonblank_frame | pass |
 | `controller-basic` | `controller/basic` | first_frame, scripted_input | unmeasured |
 | `audio-polyphonic` | `audio/polyphonic` | first_frame, audio_output | unmeasured |
+| `savedata-utility` | `savedata/utility` | first_frame, scripted_input, save_round_trip | unmeasured |
+| `utility-osk` | `utility/osk` | first_frame, nonblank_frame | unmeasured |
 
-All three guest ELFs built from the pinned PSPDEV release on Ubuntu WSL at `8027a094c`
+The first three guest ELFs built from the pinned PSPDEV release on Ubuntu WSL at `8027a094c`
 ([build record in PR #2957](https://github.com/Jstar269/nakagawa-recomp/pull/2957)). At that revision, `gu-cube`
 passed hosted Linux CI with 120 accepted presents
 ([CI job for PR #2957](https://github.com/Jstar269/nakagawa-recomp/actions/runs/45262935674/job/138021471023#step:50:1)).
 A local `controller-basic` run at `753fa4bb` showed the expected neutral and held-Cross glyphs with 159 accepted
 presents in each case ([controller run in PR #2997](https://github.com/Jstar269/nakagawa-recomp/pull/2997)).
-Audio smoke is unmeasured. The manifest still records all three results as unmeasured because its schema has no
-evidence field yet.
+On 2026-12-23, all five programs passed `smoke` in a local Ubuntu 24.04 container with a software Vulkan device
+(lavapipe). A local run doesn't make a pass. A pass needs a hosted run, named in the manifest with its commit,
+its environment, its checks and the CI step that repeats it. Only `gu-cube` has one: the nightly run at `7edfd673c`
+([CI job](https://github.com/Jstar269/Nakagawa-Recomp/actions/runs/51032626811/job/157560599655)).
 
 ## Title compatibility
 
@@ -428,7 +453,7 @@ usually stop at a named point. SAS reverb logs a warning and lets the game conti
 | Filesystem & Disc I/O (ISO9660, XB archives, VFS) | Partially works | A project-authored C reader for ISO9660 discs (`src/player/iso_reader.c`, `nk_iso_extract_game`) and a project-authored XB archive extractor (`src/core/nk_xb.c`). A title manifest can name several loose-content folders, each with its own guest mount point and priority, and those folders drive how the ISO is staged ([#289](https://github.com/Jstar269/nakagawa-recomp/issues/289)); for the flagship game this is checked only on the private route. The runtime has Experimental support for Joliet names, Rock Ridge alternate names and link metadata, and multi-extent files ([#4918](https://github.com/Jstar269/nakagawa-recomp/issues/4918)). It lists symbolic links but refuses to follow them. The runtime reads validated `.xb` archive members directly, without unpacking them first ([#475](https://github.com/Jstar269/nakagawa-recomp/pull/475), [#298](https://github.com/Jstar269/nakagawa-recomp/issues/298)). | [#289](https://github.com/Jstar269/nakagawa-recomp/issues/289), [#298](https://github.com/Jstar269/nakagawa-recomp/issues/298) |
 | Encrypted executables & DRM (PGD / amctrl) | Partially works | For UMD disc images, the player decrypts the encrypted `EBOOT.BIN` and disc modules on your PC with built-in game tables taken from PPSSPP ([#1494](https://github.com/Jstar269/nakagawa-recomp/pull/1494)), into `<user data>/titles/<DISC_ID>/decrypted/`, and checks that each one is a valid ELF32/MIPS program first. A file it can't decrypt stops as `ENCRYPTED_EXECUTABLE` or `ENCRYPTED_MODULE` with a named reason; a plain copy you put in that folder under its disc file name or manifest module name is used instead and never replaced. The separate Experimental font importer does not change game decryption. The game route refuses firmware by tag, by form and, in a disc image, by path ([how](SETUP.md#encrypted-executables)). Built-in decryption was first added in [#548](https://github.com/Jstar269/nakagawa-recomp/pull/548) and [#550](https://github.com/Jstar269/nakagawa-recomp/pull/550), removed in [#1187](https://github.com/Jstar269/nakagawa-recomp/pull/1187), and is back since [#1494](https://github.com/Jstar269/nakagawa-recomp/pull/1494). A PSN release of a UMD game (`EBOOT.PBP` holding an NPUMDIMG disc image) is converted once into `<user data>/discs/<DISC_ID>/<DISC_ID>.iso` and then decrypted the same way; PSOne Classics are refused as `PSONE_CLASSIC_UNSUPPORTED`. PGD-protected data files on your own disc image are decrypted in memory while the game runs, with the key the game supplies, and nothing decrypted is written out. This runs automatically, with no setting ([#4908](https://github.com/Jstar269/Nakagawa-Recomp/issues/4908)); it follows PPSSPP and has not been compared with a PSP. PSP-EDAT data files (`.EDAT`, such as PSN add-on content) are decrypted the same way, in memory and with no setting, from your disc image or the game's Memory Stick folder; one bound to a console stops by name ([#5124](https://github.com/Jstar269/Nakagawa-Recomp/issues/5124), [how](SETUP.md#encrypted-executables)). Other PSN (NPDRM) packages and console-bound PGD aren't decrypted ([#308](https://github.com/Jstar269/nakagawa-recomp/issues/308)). | [#308](https://github.com/Jstar269/nakagawa-recomp/issues/308) |
 | Package building & Runtime launch (Native player) | Partially works | The player finds, checks and starts the runtime packages in `<user data>/packages/<DISC_ID>/`, and the display smoke fixture (`display-smoke-v1`). The library's **BUILD PACKAGE** button (or `tools/nk_cli.py build-package <disc_id>`) builds a package with live progress and a cancel button (PR [#465](https://github.com/Jstar269/nakagawa-recomp/pull/465)), and the build report names every part the package still can't handle, including PGD-protected data ([#308](https://github.com/Jstar269/nakagawa-recomp/issues/308)). Every package builds with the public backends ([#473](https://github.com/Jstar269/nakagawa-recomp/pull/473)), and building and playing your own disc works end to end in the player ([#487](https://github.com/Jstar269/nakagawa-recomp/pull/487)). A catalogued, non-experimental title whose developer runtime can be found starts without a package ([#483](https://github.com/Jstar269/nakagawa-recomp/pull/483)). A raw ISO with no title manifest takes the same steps: adding it writes a local Experimental title profile (`src/player/main.c`), and the build uses the C toolchain the release ZIP carries (a player built from source downloads it after you agree, or uses one you installed). In the whole-library run of 2026-10-31, 753 of 755 images built; in the one hidden first launch each got, with no input, 389 were still running when it ended, 259 stopped at a named limit and 105 ended without naming a cause ([whole library](#whole-library), [#308](https://github.com/Jstar269/nakagawa-recomp/issues/308)). | [#296](https://github.com/Jstar269/nakagawa-recomp/issues/296), [#297](https://github.com/Jstar269/nakagawa-recomp/issues/297), [#308](https://github.com/Jstar269/nakagawa-recomp/issues/308) |
-| Host platform support (OS) | Partially works | Windows 11 x64 is fully supported with SDL3 and Vulkan. Linux x64 is Experimental: no published release has carried a Linux player yet, a release may carry an Experimental archive ([install and what to check](SETUP.md#linux-x64-archive-experimental)), and the player also builds from source. Hosted CI builds the runtime and the installed player and smoke-tests them without a display; a window, sound and controllers on a real Linux desktop are unreported ([#306](https://github.com/Jstar269/nakagawa-recomp/issues/306)). The Steam Deck is untested ([#4057](https://github.com/Jstar269/nakagawa-recomp/issues/4057)). Android ARM64 is Experimental: the launcher builds locally for arm64-v8a and x86_64, and hosted CI builds only the arm64-v8a launcher APK; no published release has carried an APK yet ([#4004](https://github.com/Jstar269/nakagawa-recomp/issues/4004)). Packages built on a PC have started on one phone, but gameplay from them is unverified and there is no supported-device list yet ([`ANDROID_DEVELOPMENT.md`](ANDROID_DEVELOPMENT.md), [#360](https://github.com/Jstar269/nakagawa-recomp/issues/360)). macOS on Apple Silicon ([#329](https://github.com/Jstar269/nakagawa-recomp/issues/329)) is not supported. | [#306](https://github.com/Jstar269/nakagawa-recomp/issues/306), [#329](https://github.com/Jstar269/nakagawa-recomp/issues/329), [#360](https://github.com/Jstar269/nakagawa-recomp/issues/360), [#4004](https://github.com/Jstar269/nakagawa-recomp/issues/4004), [#4057](https://github.com/Jstar269/nakagawa-recomp/issues/4057) |
+| Host platform support (OS) | Partially works | Windows 11 x64 is fully supported with SDL3 and Vulkan. Linux x64 is Experimental: v0.1.0 is the first release with a Linux player, as an Experimental archive ([install and what to check](SETUP.md#linux-x64-archive-experimental)), and the player also builds from source. Hosted CI builds the runtime and the installed player and smoke-tests them without a display; a window, sound and controllers on a real Linux desktop are unreported ([#306](https://github.com/Jstar269/nakagawa-recomp/issues/306)). The Steam Deck is untested ([#4057](https://github.com/Jstar269/nakagawa-recomp/issues/4057)). Android ARM64 is Experimental: the launcher builds locally for arm64-v8a and x86_64, and hosted CI builds only the arm64-v8a launcher APK; v0.1.0 is the first release with an APK ([#4004](https://github.com/Jstar269/nakagawa-recomp/issues/4004)). Packages built on a PC have started on one phone, but gameplay from them is unverified and there is no supported-device list yet ([`ANDROID_DEVELOPMENT.md`](ANDROID_DEVELOPMENT.md), [#360](https://github.com/Jstar269/nakagawa-recomp/issues/360)). macOS on Apple Silicon ([#329](https://github.com/Jstar269/nakagawa-recomp/issues/329)) is not supported. | [#306](https://github.com/Jstar269/nakagawa-recomp/issues/306), [#329](https://github.com/Jstar269/nakagawa-recomp/issues/329), [#360](https://github.com/Jstar269/nakagawa-recomp/issues/360), [#4004](https://github.com/Jstar269/nakagawa-recomp/issues/4004), [#4057](https://github.com/Jstar269/nakagawa-recomp/issues/4057) |
 
 ### Experimental disc reader limits ([#4918](https://github.com/Jstar269/nakagawa-recomp/issues/4918))
 

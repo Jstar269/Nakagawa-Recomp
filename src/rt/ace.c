@@ -530,6 +530,7 @@ static uint64_t s_rate_vblanks[ACE_RATE_COUNT];
 static uint64_t s_limited_windows;       /* PC LIMITED or GPU LIMITED */
 static uint64_t s_gpu_limited_windows;   /* of those, GPU LIMITED */
 static int s_ff_running;   /* ace_note_fast_forward: set by the scheduler, not by a run reset */
+static int s_online_room;   /* ace_online_room: set by the network code, not by a run reset */
 static AcePace s_pace;
 static AcePaceStats s_pace_stats;
 static uint32_t s_pace_vcount;
@@ -953,7 +954,7 @@ void ace_stick_sample(uint8_t *lx, uint8_t *ly, int host_counts) {
 int nk_ace_load_fast(const char *site, uint32_t pc) {
     if (!g_ace_on || s_eff.load != ACE_LOAD_FAST) return 0;
     s_confirmed[ACE_FEATURE_LOAD] = 1;   /* a declared wait was reached with the part on */
-    if (s_load_paced) return 0;          /* the guard fired: the stock call runs */
+    if (s_load_paced || s_online_room) return 0; /* the guard fired, or in a room: the stock call runs */
     if (!s_load_update_skipped) {
         s_load_update_skipped = 1;
         if (++s_load_run > s_load_run_max) s_load_run_max = s_load_run;
@@ -2103,4 +2104,13 @@ static int s_ff_toggle;
 
 void ace_ff_hold(int on) { s_ff_hold = on != 0; }
 void ace_ff_toggle(void) { s_ff_toggle = !s_ff_toggle; }
-int ace_ff_requested(void) { return s_ff_hold || s_ff_toggle; }
+int ace_ff_requested(void) { return !s_online_room && (s_ff_hold || s_ff_toggle); }
+
+void ace_online_room(int in_room) {
+    in_room = in_room != 0;
+    if (in_room == s_online_room) return;
+    s_online_room = in_room;
+    if (g_ace_on)
+        fprintf(stderr, "ACE_MODE: %s\n", in_room ? "in an online room: no fast forward and no skipped load waits"
+                                                  : "left the online room: fast forward and fast loads work again");
+}

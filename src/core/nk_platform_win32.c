@@ -112,6 +112,19 @@ int nk_rename_noreplace_utf8(const char *from, const char *to) {
     return error == ERROR_ALREADY_EXISTS || error == ERROR_FILE_EXISTS ? 1 : -1;
 }
 
+int nk_rename_wait_utf8(const char *from, const char *to) {
+    const ULONGLONG start = GetTickCount64();
+    for (;;) {
+        SetLastError(ERROR_SUCCESS);
+        const int moved = nk_rename_noreplace_utf8(from, to);
+        const DWORD error = GetLastError();
+        if (moved != -1 || (error != ERROR_ACCESS_DENIED && error != ERROR_SHARING_VIOLATION &&
+                            error != ERROR_LOCK_VIOLATION) ||
+            GetTickCount64() - start >= 3000u) return moved;
+        Sleep(50);
+    }
+}
+
 bool nk_platform_file_exists(const char *path) {
     if (!path || !*path) return false;
     WCHAR wpath[32768];
@@ -2720,6 +2733,11 @@ const char *nk_platform_android_package_inbox(void) {
 
 NkHostKind nk_platform_host_kind(void) {
     return NK_HOST_WINDOWS;
+}
+
+bool nk_platform_folder_is_read_only(const char *path) {
+    (void)path;
+    return false;
 }
 
 NkDeviceForm nk_platform_device_form(void) {
