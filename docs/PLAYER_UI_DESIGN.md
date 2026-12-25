@@ -1446,8 +1446,8 @@ The gates:
    `nk_ui_child_id`). Ids follow one scheme (`src/ui/nk_ui.h`): a screen makes its ids with its own macro over
    `NK_UI_ID(screen, offset)`, the screen's byte coming from the table there, so two screens never collide; a run of
    ids made by adding to a base declares `<BASE>_SPAN`, and nothing else may fall inside it; ids that several screens
-   name are `PLAYER_UI_ID_*` in screen 0x00. `PlayerUiIdSourceTests` in `tests/native/test_player_ui.py` checks the
-   table, the ranges and the spans, and the screen tests fail on any id Clay reports twice in one frame.
+   name are `PLAYER_UI_ID_*` in screen 0x00. `tools/test_player_ui_numbers.py` checks the table, the ranges
+   and the spans, and the screen tests fail on any id Clay reports twice in one frame.
 2. `mingw32-make nk-ui-player-screens-selftest` compares the draw-list dumps in `tests/fixtures/nk_ui/*.golden` and runs
    the layout checks (ring outside the focused card, centred labels, grid gaps). After an intended change, run
    `build/test_player_screens --write-goldens` and say in the pull request why each golden changed.

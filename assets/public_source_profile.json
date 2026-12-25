@@ -2138,6 +2138,7 @@
     "tools/test_platform_seam.py",
     "tools/test_player_package_determinism.py",
     "tools/test_player_package_route.py",
+    "tools/test_player_ui_numbers.py",
     "tools/test_pngcmp.py",
     "tools/test_policy_sync.py",
     "tools/test_portability_inventory.py",
