@@ -764,6 +764,8 @@ static void test_last_message(bool quit, bool reopen) {
             ta->ops->logout(ta);
             CHECK(ta->ops->login(ta, MAC_A, "PlayerA", PRODUCT) == NK_NET_OK, "%s: A is back at once", what);
             rig_spin(&r, 30u);
+            /* The host has read that the old login ended; on a busy machine the new one comes later. */
+            SPIN_UNTIL(&r, stats(&r).players == 2u || nk_relay_client_lobby_dead(r.c[0]), 5000u);
             CHECK(stats(&r).players == 2u && !nk_relay_client_lobby_dead(r.c[0]) &&
                       stats(&r).closed_bad_login == 0u,
                   "%s: a player who comes back at once is not taken for another one", what);
@@ -2698,7 +2700,18 @@ static void test_close_with_unread(void) {
         rig_spin(&r, 20u);
         static uint8_t blocks[12u * DRAIN_FRAME];
         for (size_t i = 0u; i < sizeof blocks; i++) blocks[i] = drain_byte(i);
+#ifdef _WIN32
+        NkLanHostWorkForTest work;
+        nk_lan_host_work_for_test(r.h, &work);
+        const uint64_t queued = work.ptp_bytes_queued;
+#endif
         CHECK(raw_send(&r, &snd, blocks, sizeof blocks), "close with unread: A sends its last blocks");
+#ifdef _WIN32
+        /* Windows throws away what the host has received but not read when A's reset comes, and
+         * Linux keeps it. So the host reads the blocks first here; B still reads nothing. */
+        SPIN_UNTIL(&r, (nk_lan_host_work_for_test(r.h, &work),
+                        work.ptp_bytes_queued - queued >= sizeof blocks), 5000u);
+#endif
         raw_close(&snd);
         SPIN_UNTIL(&r, stats(&r).data_conns < 3u, 2000u);
         rig_spin(&r, 20u);

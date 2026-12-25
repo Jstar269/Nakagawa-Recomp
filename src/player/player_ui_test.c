@@ -331,6 +331,18 @@ int player_ui_test_next_event(const char *script, size_t *cursor,
         event->user.timestamp = timeout;
         return 1;
     }
+    /* WAIT_ONLINE_CHECK=<timeout ms>: after CHECK NOW, until every line of Check online features
+       has its answer and a frame drawn after the last one is laid out. How long a server takes
+       to refuse differs by system: Windows needs two seconds for a closed port on this PC. */
+    if (strncmp(token, "WAIT_ONLINE_CHECK=", 18) == 0) {
+        uint64_t timeout = 0;
+        if (!player_ui_test_parse_positive_u64(token + 18, &timeout) ||
+            timeout > UINT32_MAX) return -1;
+        event->type = SDL_EVENT_USER;
+        event->user.code = PLAYER_UI_TEST_ACTION_WAIT_ONLINE_CHECK;
+        event->user.timestamp = timeout;
+        return 1;
+    }
     /* PRESENT_FAILS=<n>: SDL refuses to present the next n frames the launcher draws, as a
        window's frame can be refused (player_ui_nk_present); 0 ends the refusals. */
     if (strncmp(token, "PRESENT_FAILS=", 14) == 0) {
@@ -2310,6 +2322,26 @@ void player_ui_test_step_script(PlayerUiTest *t, PlayerApp *app, SDL_Window *win
             ui_test_block_script = true;
         }
     }
+    if (t->waiting_for_online_check) {
+        bool idle = !app->online_check.running && !app->online_check.start_requested;
+        for (int i = 0; i < PLAYER_ONLINE_CHECK_COUNT; i++) {
+            if (app->online_check.lines[i].state == PLAYER_ONLINE_CHECK_READY) idle = false;
+        }
+        if (!idle) t->wait_layout_frame = t->frame;
+        if (idle && t->frame > t->wait_layout_frame && g_ui_test_next_ui != NULL &&
+            player_ui_nk_test_laid_out(g_ui_test_next_ui)) {
+            printf("[PLAYER_UI_TEST] wait_online_check result=PASS frame=%d\n", t->frame);
+            t->waiting_for_online_check = false;
+        } else if (ui_test_now >= t->wait_deadline) {
+            fprintf(stderr, "[PLAYER_UI_TEST] wait_online_check result=FAIL running=%d frame=%d\n",
+                    app->online_check.running ? 1 : 0, t->frame);
+            t->failed = true;
+            t->quit_queued = true;
+            *running = false;
+        } else {
+            ui_test_block_script = true;
+        }
+    }
     if (t->waiting_for_outdated_scan) {
         const bool applied = app->outdated.scanned && !app->outdated.scan_running &&
                              !app->outdated.scan_requested;
@@ -2653,6 +2685,11 @@ void player_ui_test_step_script(PlayerUiTest *t, PlayerApp *app, SDL_Window *win
             t->wait_layout_frame = t->frame;
             t->wait_deadline = ui_test_now + scripted_event.user.timestamp;
             t->waiting_for_disc_check = true;
+        } else if (scripted_event.type == SDL_EVENT_USER &&
+                   scripted_event.user.code == PLAYER_UI_TEST_ACTION_WAIT_ONLINE_CHECK) {
+            t->wait_layout_frame = t->frame;
+            t->wait_deadline = ui_test_now + scripted_event.user.timestamp;
+            t->waiting_for_online_check = true;
         } else if (scripted_event.type == SDL_EVENT_USER &&
                    scripted_event.user.code == PLAYER_UI_TEST_ACTION_PRESENT_FAILS) {
             player_ui_nk_test_fail_presents(scripted_event.user.windowID);
@@ -3503,7 +3540,7 @@ static void player_update_test_close(void *context) {
    as a native transport reports it: "unreachable" (no answer), "cut" (the body ends a byte
    before its declared length), "wrong-content" (a web page in the file's place), "too-large"
    (1 GiB announced) and "other-host" (the bytes come from another address); "stall" answers
-   only after 30 seconds, and "http-404" and the like answer with that HTTP error. An unknown
+   only after 30 seconds, "stall-long" after two minutes, and both then say stall_over, and "http-404" and the like answer with that HTTP error. An unknown
    name is an unreachable host, and is reported. */
 static bool player_ui_test_file_response(const char *path, const char *url,
                                          PackageHttpResponse *out) {
@@ -3513,8 +3550,11 @@ static bool player_ui_test_file_response(const char *path, const char *url,
     const bool wrong = failure && strcmp(failure, "wrong-content") == 0;
     const bool large = failure && strcmp(failure, "too-large") == 0;
     const bool other = failure && strcmp(failure, "other-host") == 0;
-    if (failure && strcmp(failure, "stall") == 0) {
-        SDL_Delay(30000u);
+    const bool long_stall = failure && strcmp(failure, "stall-long") == 0;
+    if (long_stall || (failure && strcmp(failure, "stall") == 0)) {
+        SDL_Delay(long_stall ? 120000u : 30000u);
+        printf("[PLAYER_UI_TEST] stall_over\n");
+        fflush(stdout);
         return false;
     }
     if (failure && strncmp(failure, "http-", 5) == 0) {
@@ -3913,7 +3953,7 @@ static bool player_ach_test_request(void *options, const char *url, const char *
     if (post && hold != NULL && SDL_AddAtomicInt(&posts, 1) + 1 == atoi(hold)) {
         /* NK_UI_TEST_ACH_HOLD_FOR_FORM=n holds only the n-th POST's fake answer, until the sign-in
            form was really shown and left n times. */
-        const uint64_t expired = SDL_GetTicks() + 10000u;
+        const uint64_t expired = SDL_GetTicks() + 60000u;
         while (SDL_GetAtomicInt(&s_ui_test_ach_form) < 2 * atoi(hold)) {
             if (SDL_GetTicks() >= expired) return false;
             SDL_Delay(1u);

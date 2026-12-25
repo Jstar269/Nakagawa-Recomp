@@ -823,6 +823,8 @@ def compute_effective_timeout(
       - WAIT_UPDATE=<phase>,<timeout_ms>: waits until the update phase is <phase>, by its
         "update=" name (available, downloaded, installed, failed, idle, ...); the run fails,
         naming the phase it last saw, when timeout_ms passes first.
+      - WAIT_ONLINE_CHECK=<timeout_ms>: after CHECK NOW, waits until every line of Check
+        online features has its answer and that is drawn.
       - WAIT_NEWS=<ready or failed>,<timeout_ms>: waits for the news worker's result.
       - WAIT_REPORT=<phase>,<timeout_ms>: waits for the Problem report phase number.
       - WAIT_MUSIC=<state>,<timeout_ms>: waits until the launcher music is in <state>, by
@@ -849,7 +851,7 @@ def compute_effective_timeout(
                 effective += int(ev.split("=", 1)[1]) / 1000.0
             except ValueError:
                 pass
-        elif ev.startswith("WAIT_OUTDATED_SCAN="):
+        elif ev.startswith(("WAIT_OUTDATED_SCAN=", "WAIT_ONLINE_CHECK=")):
             try:
                 effective += int(ev.split("=", 1)[1]) / 1000.0
             except ValueError:
@@ -5882,8 +5884,9 @@ class NativePlayerUiTests(unittest.TestCase):
                              self.achievements_said(run),
                              "the release on AGREE AND TURN ON is not taken as a click (#4832)")
 
-    # A window tall enough that the Online play card's buttons are on screen.
-    TALL = {"width": 1920, "height": 1080}
+    # A window tall enough that the whole of Online and developer options is on screen, on Windows too, where
+    # the page has the Discord and Achievements rows more.
+    TALL = {"width": 1920, "height": 1400}
 
     def test_next_ui_each_switch_these_tests_aim_at_works(self) -> None:
         """#4758: the tests that release a held click on a consent control would pass just as
@@ -6000,7 +6003,7 @@ class NativePlayerUiTests(unittest.TestCase):
                  f"MOUSE_ON={0x45B7}", "WAIT_MS=60", "MOUSE_DOWN", "KEY_RETURN",
                  "WAIT_VIEW=cheat_db_confirm,5000", "WAIT_LAID_OUT=5000",
                  f"MOUSE_ON={0x45B9}", "WAIT_MS=60", "MOUSE_UP", "WAIT_MS=600"),
-                env_extra=env,
+                env_extra=env, **self.TALL,
             )
             self.assertIn("cheat_db_confirm", [view for view, _ in self.screens(run)])
             self.assertEqual(self.screens(run)[-1][0], "cheat_db_confirm",
@@ -9266,6 +9269,9 @@ class NativePlayerUiTests(unittest.TestCase):
                          "WAIT_MS=100", "MOUSE_WHEEL=-8", "WAIT_MS=300", "WAIT_LAID_OUT=5000", f"MOUSE_ON={0x45C2}", "WAIT_MS=60",
                          "MOUSE_DOWN", "WAIT_MS=60", "MOUSE_UP", "WAIT_VIEW=online_check,5000",
                          "WAIT_LAID_OUT=5000")
+    # CHECK NOW, until the page has every answer (the player's own limit is 20 seconds); the rest
+    # is for a request that should not come.
+    ONLINE_CHECK_NOW = ("KEY_RETURN", "WAIT_ONLINE_CHECK=60000", "WAIT_MS=300")
     ONLINE_CHECK_NAMES = ("Online play (Experimental)", "Cover art", "Cheat database",
                           "Achievements", "News", "Update check")
     ONLINE_CHECK_ALL_ON = {"download_cover_art": True, "cheats": True,
@@ -9318,12 +9324,12 @@ class NativePlayerUiTests(unittest.TestCase):
                    "NK_UI_TEST_NEWS_FILE": str(folder / "news.json")}
 
     def online_check_run(self, settings: dict[str, object], env: dict[str, str],
-                         steps: tuple[str, ...] = ("KEY_RETURN", "WAIT_MS=1500"),
+                         steps: tuple[str, ...] = ONLINE_CHECK_NOW,
                          ) -> dict[str, object]:
         seed = self.ONLINE_CHECK_DATABASE if settings.get("cheat_db_downloaded") else None
         return self.next_ui_run("online-settings", self.ONLINE_CHECK_OPEN + steps,
                                 settings=settings, env_extra=env, wait_background=True,
-                                cheat_db_seed=seed)
+                                cheat_db_seed=seed, width=1280, height=1400)
 
     def test_next_ui_online_check_with_everything_off_sends_nothing(self) -> None:
         """#4759: with no feature on, CHECK NOW lists each as off and makes no request."""
@@ -9383,7 +9389,7 @@ class NativePlayerUiTests(unittest.TestCase):
                 with self.subTest(own_file=seed is not None):
                     run = self.next_ui_run(
                         "online-settings",
-                        self.ONLINE_CHECK_OPEN + ("KEY_RETURN", "WAIT_MS=1500"),
+                        self.ONLINE_CHECK_OPEN + self.ONLINE_CHECK_NOW,
                         settings={"cheats": True}, env_extra=env, cheat_db_seed=seed,
                         wait_background=True)
                     self.assertEqual(self.online_requests(run), [])
@@ -9398,7 +9404,7 @@ class NativePlayerUiTests(unittest.TestCase):
                    "KEY_RETURN", "WAIT_VIEW=cheat_db_confirm,5000", "WAIT_LAID_OUT=5000",
                    "KEY_UP", "KEY_RETURN", "WAIT_VIEW=cheat_db,5000", "WAIT_LAID_OUT=5000",
                    "KEY_ESCAPE", "WAIT_VIEW=online_settings,5000")
-                + self.ONLINE_CHECK_OPEN + ("KEY_RETURN", "WAIT_MS=1500"),
+                + self.ONLINE_CHECK_OPEN + self.ONLINE_CHECK_NOW,
                 settings={"cheats": True}, env_extra=env, wait_background=True)
             database = "cheat_db_get url=" + env["NK_UI_TEST_CHEAT_DB_URL"]
             self.assertEqual(self.online_requests(run), [source_list, database] * 2)
@@ -9455,7 +9461,7 @@ class NativePlayerUiTests(unittest.TestCase):
                 with self.subTest(failure=failure):
                     run = self.next_ui_run(
                         "online-settings",
-                        self.ONLINE_CHECK_OPEN + ("KEY_RETURN", "WAIT_MS=1500"),
+                        self.ONLINE_CHECK_OPEN + self.ONLINE_CHECK_NOW,
                         settings=self.ONLINE_CHECK_ALL_ON, cheat_db_seed=kept,
                         env_extra={**env, "NK_UI_TEST_HTTP_FAILURE": failure},
                         wait_background=True)
@@ -9469,9 +9475,8 @@ class NativePlayerUiTests(unittest.TestCase):
         """#4759: a server that never answers ends at the time limit with its own line, CANCEL
         ends the check at once, and closing the player does not wait for the request."""
         with self.online_check_answers() as env:
-            env["NK_UI_TEST_HTTP_FAILURE"] = "stall"
+            env["NK_UI_TEST_HTTP_FAILURE"] = "stall-long"
             settings = {"download_cover_art": True, "cheats": True, "cheat_db_downloaded": True}
-            began = time.monotonic()
             late = self.online_check_run(
                 settings, {**env, "NK_UI_TEST_ONLINE_CHECK_LIMIT_MS": "400"})
             for name in ("Cover art", "Cheat database"):
@@ -9483,8 +9488,9 @@ class NativePlayerUiTests(unittest.TestCase):
             self.assertEqual(self.online_check_lines(cancelled)["Cover art"][-1], "Canceled|")
             closed = self.online_check_run(settings, env, ("KEY_RETURN", "WAIT_MS=300"))
             self.assertEqual(self.online_check_lines(closed)["Cover art"][-1], "Checking…|")
-            self.assertLess(time.monotonic() - began, 29.0,
-                            "no run waited for a request that takes 30 seconds")
+            for run in (late, cancelled, closed):
+                self.assertNotIn("stall_over", str(run["stdout"]),
+                                 "no run waited for the request that takes two minutes")
 
     def test_next_ui_online_check_says_go_offline(self) -> None:
         """#4759, #4959: while Go offline is on the page says so, each feature that is on reads
@@ -9595,7 +9601,7 @@ class NativePlayerUiTests(unittest.TestCase):
                 (folder / "gameid.json").write_bytes(answer)
                 run = self.next_ui_run(
                     "settings", self.achievements_sign_in_steps() + self.ONLINE_CHECK_OPEN +
-                    ("KEY_RETURN", "WAIT_MS=1000"), env_extra=env)
+                    self.ONLINE_CHECK_NOW, env_extra=env, **self.TALL)
                 requests = self.online_requests(run)
                 self.assertEqual(len(requests), 2, requests)
                 self.assertRegex(requests[1], r"\Aach_request method=POST "

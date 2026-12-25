@@ -1455,7 +1455,10 @@ static void test_offline_drops_what_waits(int way, bool ptp) {
             lobby = t_drain(f.lobby, late, lobby, sizeof late, &lobby_closed);
             test_sleep_ms(1u);
         }
-        CHECK(lobby_closed && lobby == told, "%s: the lobby ends with no word after the switch (%u bytes of %u)",
+        /* Going offline ends the connection with a reset (sock_close_fd). Windows then throws away
+         * what this side had received but not read, and Linux keeps it, so fewer bytes than had
+         * arrived are right too. More would have been sent after the switch. */
+        CHECK(lobby_closed && lobby <= told, "%s: the lobby ends with no word after the switch (%u bytes of %u)",
               what, (unsigned)lobby, (unsigned)told);
         nk_offline_force_for_test(false);
     }

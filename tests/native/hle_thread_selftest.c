@@ -16636,6 +16636,15 @@ static void mr_send_stale_join_reply(adh_p2_sock_t fd) {
     mr_send(fd, bp, sizeof(bp));
 }
 
+/* After a reset Linux gives the error once and then the end; Windows gives the error every time. */
+static bool mr_would_block(void) {
+#ifdef _WIN32
+    return WSAGetLastError() == WSAEWOULDBLOCK;
+#else
+    return errno == EAGAIN || errno == EWOULDBLOCK || errno == EINTR;
+#endif
+}
+
 static void mr_pump_once(AdhP2MiniRelay *r) {
     for (;;) {
         adh_p2_sock_t c = accept(r->lobby_lsn, NULL, NULL);
@@ -16685,7 +16694,7 @@ static void mr_pump_once(AdhP2MiniRelay *r) {
         while (p->rx_len < sizeof(p->rx)) {
             int n = recv(p->fd, (char *)(p->rx + p->rx_len), (int)(sizeof(p->rx) - p->rx_len), 0);
             if (n > 0) { p->rx_len += (size_t)n; p->heard_ms = sr_host_monotonic_ms(); }
-            else { if (n == 0) closed = 1; break; }
+            else { if (n == 0 || !mr_would_block()) closed = 1; break; }
         }
         const int silence_limit = atomic_load(&r->silence_limit_ms);
         if (silence_limit && sr_host_monotonic_ms() - p->heard_ms >= (uint64_t)silence_limit) {

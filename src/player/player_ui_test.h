@@ -87,6 +87,7 @@ enum {
     PLAYER_UI_TEST_ACTION_WINDOW_MINIMIZED = -20261221,
     PLAYER_UI_TEST_ACTION_PRESENT_FAILS = -20261222,
     PLAYER_UI_TEST_ACTION_WAIT_DISC_CHECK = -20261223,
+    PLAYER_UI_TEST_ACTION_WAIT_ONLINE_CHECK = -20261238,
     PLAYER_UI_TEST_ACTION_QUEUE_BEHIND_BUILD_CHECK = -20261224,
     PLAYER_UI_TEST_ACTION_SYNC_DURING_BUILD_CHECK = -20261225,
     PLAYER_UI_TEST_ACTION_BUILD_RUNNING_CARD = -20261228,
@@ -161,6 +162,9 @@ typedef struct PlayerUiTest {
     /* WAIT_DISC_CHECK: until no disc check runs or waits and a frame after the last one
        ended is laid out; wait_layout_frame is the frame count when one last ran */
     bool waiting_for_disc_check;
+    /* WAIT_ONLINE_CHECK: until CHECK NOW was taken, no line is still checking, and a frame
+       after that is laid out; wait_layout_frame as for WAIT_DISC_CHECK */
+    bool waiting_for_online_check;
     bool waiting_for_music;      /* WAIT_MUSIC: until the launcher music is in a state */
     int wait_music_state;        /* the PlayerUiMusicState that ends the wait */
     int wait_layout_frame;       /* the frame count when WAIT_LAID_OUT began */
