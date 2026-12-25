@@ -16584,6 +16584,14 @@ typedef struct {
 } SavesTestAsideErrors;
 static SavesTestAsideErrors s_saves_test_aside_errors;
 
+static void saves_test_set_os_error(int os_error) {
+#if defined(_WIN32) || defined(_WIN64)
+    SetLastError((DWORD)os_error);
+#else
+    errno = os_error;
+#endif
+}
+
 static bool saves_test_refuse_aside(const char *path, bool folder) {
     const char *mine = strstr(path, "-remove-");
     const bool inside = mine && strstr(mine, "PSP") != NULL;
@@ -16591,11 +16599,7 @@ static bool saves_test_refuse_aside(const char *path, bool folder) {
                                            : s_saves_test_aside_errors.apart)
                                  : inside ? s_saves_test_aside_errors.folder : 0;
     if (os_error == 0) return false;
-#if defined(_WIN32) || defined(_WIN64)
-    SetLastError((DWORD)os_error);
-#else
-    errno = os_error;
-#endif
+    saves_test_set_os_error(os_error);
     return true;
 }
 
@@ -18915,6 +18919,14 @@ static void test_saves_removal_move_that_only_says_it_failed(void) {
    again. Failing before: the whole folder went. */
 static char s_saves_test_retaken[NK_MAX_PATH * 2];
 
+/* The save is gone by the time it moves: nothing moved, whatever its old place looks like. */
+static bool saves_test_save_vanishes(const char *path, bool folder) {
+    if (folder || !s_saves_test_retaken[0] || !strstr(path, "SVN04947DATA00")) return false;
+    assert(nk_platform_remove_tree(s_saves_test_retaken, NULL));
+    s_saves_test_retaken[0] = '\0';
+    return true;
+}
+
 static bool saves_test_move_and_retake(const char *path, bool folder) {
     if (folder || !s_saves_test_retaken[0] || !strstr(path, "SVN04947DATA00")) return false;
     assert(nk_rename_utf8(s_saves_test_retaken, path) == 0);
@@ -18938,42 +18950,76 @@ static void test_saves_removal_deletes_only_empty_folders(void) {
     stick_test_path(live, sizeof(live), hidden, s_saves_test_units[0]);
     assert(stick_test_has_text(live, "DATA.BIN", "whole") && stick_test_has_text(live, "MORE.BIN", "too"));
     assert(nk_platform_remove_tree(hidden, NULL));
+
+    stick_test_path(s_saves_test_retaken, sizeof(s_saves_test_retaken), r.s.paths.stick,
+                    s_saves_test_units[0]);
+    g_player_saves_test_refuse_aside = saves_test_save_vanishes;
+    assert(!player_app_remove_game_and_data(
+        r.s.app, 0, PLAYER_REMOVE_ALSO_SAVES | PLAYER_REMOVE_WITHOUT_BACKUP, error, sizeof(error)));
+    g_player_saves_test_refuse_aside = NULL;
+    assert(strstr(error, "\"SVN04947DATA00\" couldn't be deleted, so nothing was removed.") == error);
+    assert(saves_test_removal_whole(&r) == 1u && saves_test_removal_hidden(&r, NULL, 0u) == 0u);
     saves_test_removal_free(&r);
     printf("PASS: saves: a removal that is called off deletes only empty folders\n");
 }
 
 /* #4947: the drive doesn't confirm that the record is gone, so the saves go back, under a record again.
    A stop on the way has them back at the next start; failing before: they stayed in a hidden folder.
-   And when one can't go back, the card names where it is, not the drive. */
+   When one can't go back, the card names where it is, not the drive. A way back that is done and says
+   it failed is one. In a game's own folder, on the shared stick, and on a drive that had room for a
+   part of the units' folder only. */
+typedef enum {
+    SAVES_TEST_BACK_STOP, SAVES_TEST_BACK_FAILS, SAVES_TEST_BACK_NO_REPLY,
+    SAVES_TEST_BACK_NEVER          /* a stop at the last save that moves aside */
+} SavesTestBack;
+
 static struct {
     unsigned saves, ends;          /* the saves the try moved, and the records that ended */
-    bool stop;
+    SavesTestBack back;
+    bool full;
 } s_saves_test_back;
 
 static bool saves_test_count_asides(const char *path, bool folder) {
-    (void)path;
-    if (!folder && s_saves_test_back.ends == 0u) ++s_saves_test_back.saves;
+    if (!folder) {
+        if (s_saves_test_back.ends == 0u) ++s_saves_test_back.saves;
+    } else if (s_saves_test_back.full && strstr(path, "-remove-")) {
+        char part[NK_MAX_PATH * 2];
+        snprintf(part, sizeof(part), "%s", path);
+        char *end = strchr(strstr(part, "-remove-"), nk_platform_path_separator());
+        if (end) *end = '\0';
+        assert(nk_platform_mkdir_p(part));
+        saves_test_set_os_error(SAVES_TEST_FULL);
+        return true;
+    }
     return false;
 }
 
 /* The second record that ends is the removal's own: the sync right after it fails, and then the first
-   way back is a stop, or the last way back fails. */
+   way back is a stop, the last one fails, or none of them has its answer. */
 static void saves_test_refuse_the_end(const char *step, const char *path) {
+    const bool never = s_saves_test_back.back == SAVES_TEST_BACK_NEVER;
     (void)path;
-    if (strcmp(step, "end") != 0 || ++s_saves_test_back.ends != 2u) return;
+    if (strcmp(step, "end") != 0 || ++s_saves_test_back.ends != (never ? 1u : 2u)) return;
+    if (never) {
+        player_saves_test_stop_at_rename(s_saves_test_back.saves);
+        return;
+    }
     player_saves_test_fail_sync_dir(1u);
-    if (s_saves_test_back.stop) player_saves_test_stop_at_rename(1u);
-    else player_saves_test_fail_rename(s_saves_test_back.saves);
+    if (s_saves_test_back.back == SAVES_TEST_BACK_STOP) player_saves_test_stop_at_rename(1u);
+    else if (s_saves_test_back.back == SAVES_TEST_BACK_FAILS)
+        player_saves_test_fail_rename(s_saves_test_back.saves);
+    else player_saves_test_lose_rename_replies(1u, true);
 }
 
 static void test_saves_removal_goes_back_under_a_record(void) {
-    for (unsigned mode = 0u; mode < 4u; ++mode) {
-        const bool shared = (mode & 1u) != 0u, stop = (mode & 2u) != 0u;
+    for (unsigned mode = 0u; mode < 12u; ++mode) {
+        const bool shared = mode % 3u != 0u;
         SavesTestRemoval r;
         char error[PLAYER_ERROR_DETAILS_MAX], hidden[NK_MAX_PATH * 2] = "";
         saves_test_removal_make(&r, shared);
         memset(&s_saves_test_back, 0, sizeof(s_saves_test_back));
-        s_saves_test_back.stop = stop;
+        s_saves_test_back.back = (SavesTestBack)(mode / 3u);
+        s_saves_test_back.full = mode % 3u == 2u;
         g_player_saves_test_refuse_aside = saves_test_count_asides;
         g_player_saves_test_watch_disk = saves_test_refuse_the_end;
         assert(!player_app_remove_game_and_data(
@@ -18983,19 +19029,32 @@ static void test_saves_removal_goes_back_under_a_record(void) {
         player_saves_test_stop_at_rename(0u);
         player_saves_test_fail_sync_dir(0u);
         assert(s_saves_test_back.saves >= 2u);
-        assert(saves_test_removal_hidden(&r, hidden, sizeof(hidden)) != 0u);
-        if (stop) {
-            assert(saves_test_removal_whole(&r) == 0u && nk_platform_file_exists(r.marker));
+        const unsigned left = saves_test_removal_hidden(&r, hidden, sizeof(hidden));
+        if (s_saves_test_back.back == SAVES_TEST_BACK_STOP ||
+            s_saves_test_back.back == SAVES_TEST_BACK_NEVER) {
+            assert(left != 0u && nk_platform_file_exists(r.marker));
+            assert(s_saves_test_back.back == SAVES_TEST_BACK_NEVER ||
+                   saves_test_removal_whole(&r) == 0u);
+            if (s_saves_test_back.back == SAVES_TEST_BACK_NEVER && s_saves_test_back.full) {
+                /* A real stop leaves that part of the units' folder; this one had cleared it. */
+                char *own = strstr(hidden, "-SVN04947DATA");
+                assert(own);
+                *own = '\0';
+                assert(nk_platform_mkdir_p(hidden));
+            }
             saves_test_next_start();
             assert(saves_test_removal_whole(&r) == 2u &&
                    saves_test_removal_hidden(&r, NULL, 0u) == 0u);
-        } else {
+        } else if (s_saves_test_back.back == SAVES_TEST_BACK_FAILS) {
             /* On the stick the one that stays can be another of the game's saves. */
-            assert(shared || saves_test_removal_whole(&r) == 1u);
+            assert(left == 1u && (shared || saves_test_removal_whole(&r) == 1u));
             assert(strstr(error, "Not all saves could be deleted, so the game wasn't removed. "
                                  "Some are now in ") == error &&
                    strstr(error, hidden) && !strstr(error, "The drive"));
             assert(nk_platform_remove_tree(hidden, NULL));
+        } else {
+            assert(left == 0u && saves_test_removal_whole(&r) == 2u);
+            assert(strstr(error, "The drive didn't confirm the change, ") == error);
         }
         assert(nk_platform_path_missing(r.marker));
         saves_test_removal_free(&r);

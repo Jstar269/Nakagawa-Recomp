@@ -15560,8 +15560,9 @@ static bool player_removal_put_back(const char *root, PlayerRemovedSave *save) {
         if (aside != save->aside) memcpy(save->aside, aside, strlen(aside) + 1u);
         return false;
     }
-    if (save->unit && aside == save->aside &&
-        player_path_parent_folder(aside, left, sizeof(left))) player_saves_drop_empty(root, left);
+    /* Also for one that went beside the folder: a full drive can have made a part of it. */
+    if (save->unit && player_path_parent_folder(save->aside, left, sizeof(left)))
+        player_saves_drop_empty(root, left);
     return true;
 }
 
