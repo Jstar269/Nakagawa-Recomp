@@ -3538,6 +3538,30 @@
       }
     },
     {
+      "path": "src/core/nk_psp_savecrypt.c",
+      "classification": "upstream_derived",
+      "evidence": {
+        "source": "docs/provenance/IMPLEMENTATION_PROVENANCE.json",
+        "record_id": "savecrypt_yakumo_2577_20261225",
+        "evidence_tier": "N",
+        "upstream": "documented upstream family",
+        "license": "MIT",
+        "modification_status": "modified_or_translated; see trusted record"
+      }
+    },
+    {
+      "path": "src/core/nk_psp_savecrypt.h",
+      "classification": "upstream_derived",
+      "evidence": {
+        "source": "docs/provenance/IMPLEMENTATION_PROVENANCE.json",
+        "record_id": "savecrypt_yakumo_2577_20261225",
+        "evidence_tier": "N",
+        "upstream": "documented upstream family",
+        "license": "MIT",
+        "modification_status": "modified_or_translated; see trusted record"
+      }
+    },
+    {
       "path": "src/core/nk_psp_sha1.c",
       "classification": "upstream_derived",
       "evidence": {
@@ -14169,6 +14193,18 @@
       }
     },
     {
+      "path": "tests/native/savecrypt_selftest.c",
+      "classification": "upstream_derived",
+      "evidence": {
+        "source": "docs/provenance/IMPLEMENTATION_PROVENANCE.json",
+        "record_id": "savecrypt_yakumo_2577_20261225",
+        "evidence_tier": "N",
+        "upstream": "documented upstream family",
+        "license": "MIT",
+        "modification_status": "modified_or_translated; see trusted record"
+      }
+    },
+    {
       "path": "tests/native/sched_selftest.c",
       "classification": "project_authored_attested",
       "evidence": {
@@ -17127,6 +17163,18 @@
         "evidence_tier": "S",
         "upstream": "documented upstream family",
         "license": "Zlib",
+        "modification_status": "upstream-third-party record; byte-identical or LOCAL DELTA status is not recorded here"
+      }
+    },
+    {
+      "path": "third_party/licenses/Yakumo.txt",
+      "classification": "upstream_derived",
+      "evidence": {
+        "source": "docs/provenance/IMPLEMENTATION_PROVENANCE.json",
+        "record_id": "license-text-yakumo-20261225",
+        "evidence_tier": "S",
+        "upstream": "documented upstream family",
+        "license": "MIT",
         "modification_status": "upstream-third-party record; byte-identical or LOCAL DELTA status is not recorded here"
       }
     },
