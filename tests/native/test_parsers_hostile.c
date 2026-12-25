@@ -3688,10 +3688,11 @@ static void test_iso_stage_escapes_non_ascii_names(const char *test_dir) {
     StageDataFile longest = { most, "longest" };
     /* The name fits every host, but Windows without long paths takes 259 characters for the
      * whole path: there the member is refused for its path, with nothing written. */
-    size_t used = (size_t)snprintf(probe, sizeof(probe), "%s%cstage_non_ascii_longest%cDATA%c",
-                                   test_dir, sep, sep, sep);
-    for (size_t i = 0; i < 85; i++)
-        used += (size_t)snprintf(probe + used, sizeof(probe) - used, "%%B1");
+    char stored[85 * 3 + 1];
+    for (size_t i = 0; i < 85; i++) memcpy(stored + i * 3u, "%B1", 3);
+    stored[85 * 3] = '\0';
+    snprintf(probe, sizeof(probe), "%s%cstage_non_ascii_longest%cDATA%c%s", test_dir, sep, sep,
+             sep, stored);
     const bool path_fits = !nk_platform_path_exceeds_limit(probe, false);
     stage_data_files(test_dir, "non_ascii_longest", &longest, 1, roots,
                      path_fits ? NK_OK : NK_ERROR_PATH_TOO_LONG, host_root, sizeof(host_root),
@@ -3714,7 +3715,7 @@ static void test_iso_stage_escapes_non_ascii_names(const char *test_dir) {
     char deep_root[4000];
     build_stage_data_iso_test(iso_path, &longest, 1);
     snprintf(host_root, sizeof(host_root), "%s%cstage_deep", test_dir, sep);
-    used = (size_t)snprintf(deep_root, sizeof(deep_root), "%s", host_root);
+    size_t used = (size_t)snprintf(deep_root, sizeof(deep_root), "%s", host_root);
     while (used < 3850u) {
         used += (size_t)snprintf(deep_root + used, sizeof(deep_root) - used, "%cdddddddddddddddd",
                                  sep);
