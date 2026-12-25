@@ -796,6 +796,16 @@ typedef struct {
     char disc_id[NK_MAX_DISC_ID_LEN];  /* the game the request or the running job is for */
 } PlayerAndroidFile;
 
+/* A texture pack's .zip (#4081): a game's Enhanced page asks main.c for the file picker, and a
+   worker copies the picked file and checks the copy. One at a time. */
+typedef struct {
+    bool request_picker;               /* the page asked for the picker; main.c clears it */
+    bool busy;                         /* a copy is made, checked or waits for its game to stop */
+    bool cancel;                       /* the page asked to stop it */
+    int percent;                       /* of the copy, 100 while it is checked; -1: size not known */
+    char key[PLAYER_DISC_ID_KEY_LEN];  /* the game the request or the running copy is for */
+} PlayerTexpackZip;
+
 /* The host's file pickers answer when the user is done, which can be after the player moved on
    (SDL cannot cancel a dialog). Each request therefore gets a number and remembers the screen
    it was asked on; a reply that is not the latest request's, or whose screen was left, is
@@ -804,6 +814,7 @@ typedef enum {
     PLAYER_PICK_DISC = 0,      /* Add disc, Choose another disc, the wizard's Choose */
     PLAYER_PICK_APK,           /* Build for Android > Choose APK */
     PLAYER_PICK_ANDROID_FILE,  /* an Android game's page > Choose exported file (#4212) */
+    PLAYER_PICK_TEXPACK_ZIP,   /* a game's Enhanced page > Add a texture pack (.zip) (#4081) */
     PLAYER_PICK_KIND_COUNT
 } PlayerPickKind;
 
@@ -1349,6 +1360,7 @@ struct PlayerApp {
     PlayerPrerequisiteState prerequisites;
     PlayerAndroidExport android_export;
     PlayerAndroidFile android_file;
+    PlayerTexpackZip texpack_zip;
     PackageBootstrapSession bootstrap_session;
     bool prerequisite_job_started;
     bool prerequisite_fetcher_started;
@@ -1874,10 +1886,11 @@ typedef enum {
     PLAYER_REMOVAL_PACKAGE = 0,
     PLAYER_REMOVAL_BUILD_CACHE,
     PLAYER_REMOVAL_EXTRACTED,
+    PLAYER_REMOVAL_TEXPACK,      /* the pack added from a .zip (#4081), never a folder the player chose */
     PLAYER_REMOVAL_KIND_COUNT
 } PlayerRemovalKind;
 
-/* The fixed paths (thirteen folders and the import record, fourteen at most) and the
+/* The fixed paths (thirteen folders, the import record and the texture pack, fifteen at most) and the
    title's enhanced builds, one folder per variant left in packages/. */
 #define PLAYER_REMOVAL_PATH_CAP 32
 
@@ -2048,6 +2061,9 @@ extern void (*g_player_state_test_after_live_read)(PlayerApp *app);
 /* Test seam: the first move's step callback of a start whose caller sets none (a start
    through player_app_launch_game), so a test can change an old folder during the copy. */
 extern bool (*g_player_state_test_stick_move_step)(void *context, size_t done, size_t total);
+/* Test seam: the folder of a portable copy, whose packs settings.json keeps relative (#6037), in
+   place of the running program's; NULL turns it off. */
+void player_test_set_portable_folder(const char *folder);
 #endif
 
 #if defined(NK_SAVES_TEST_SEAMS)
@@ -2865,7 +2881,9 @@ bool player_texture_pack_inspect(const char *path, const char *disc_id,
 /* A title's texture pack (its Enhanced page). Choosing reads the pack first: one that fails is
  * refused with a TEXTURE_PACK_REFUSED message and nothing changes; one that reads is stored and
  * the title's Texture pack part is set On. Returns whether it was stored. Removing forgets the
- * folder (the folder itself is untouched) and returns the part to the library's. */
+ * folder (the folder itself is untouched) and returns the part to the library's. A pack added from a
+ * .zip (below) is Nakagawa's own copy: Remove deletes it, and so does choosing another pack, once
+ * that one is stored. Choosing the copy's own folder changes nothing: it is the same pack. While a game runs, which may be reading it, both are refused with a card. */
 bool player_app_set_title_pack(PlayerApp *app, int game_index, const char *path);
 void player_app_clear_title_pack(PlayerApp *app, int game_index);
 /* The same for the title whose Enhanced page is open; nothing for the library's page. */
@@ -2880,6 +2898,59 @@ void player_app_cancel_texpack_pick(PlayerApp *app);
  * from the library meanwhile takes nothing (and the developer log says so). */
 bool player_app_take_texpack_pick(PlayerApp *app, const char *path);
 void player_app_clear_enhanced_page_pack(PlayerApp *app);
+
+/* A texture pack's .zip, added inside the player (#4081). The archive is copied whole to
+ * <data>/texture-packs/<disc ID>/textures.zip and read there in place, never unpacked: one file to
+ * replace, count and delete. The copy is made and checked under <data>/imports/texture-pack and
+ * renamed over the old pack only when it is good. */
+/* Whether the title's pack is that copy. */
+bool player_app_title_pack_from_zip(const PlayerApp *app, const char *disc_id);
+/* The open title page asks for a .zip: main.c opens the file picker. False while one is added. */
+bool player_app_texpack_zip_ask(PlayerApp *app);
+/* The folder the copy is made and checked in. */
+bool player_texpack_zip_inbox(char *out, size_t cap);
+/* What a refusal says: a sentence for the player, and the reader's own code and words. */
+typedef struct {
+    char message[384];
+    char details[384];
+} PlayerTexpackZipError;
+/* Reads the archive at `path` as the runtime will, for the title `disc_id`, then every file's
+ * CRC-32. False with *error filled, or untouched when it was cancelled. */
+bool player_texpack_zip_check(const char *path, const char *disc_id, bool (*cancelled)(void *ctx),
+                              void *ctx, PlayerTexpackZipError *error);
+/* What the worker runs once a .zip was picked. `copy` reads `source` (a content:// URI, or a file
+ * path on a host that has none) into a checked private file in dest_dir and names it in out_path. */
+typedef bool (*PlayerTexpackZipCopyFn)(const char *source, const char *dest_dir,
+                                       const PlayerStageImportOptions *options, char *out_path,
+                                       size_t out_path_size, char *error, size_t error_size);
+typedef struct {
+    const char *source;
+    const char *disc_id;
+    const char *dest_dir;              /* player_texpack_zip_inbox */
+    PlayerTexpackZipCopyFn copy;
+    bool (*free_bytes)(const char *path, uint64_t *available); /* NULL: the volume's own */
+    bool (*cancelled)(void *ctx);      /* optional */
+    void (*progress)(void *ctx, uint64_t copied, int64_t expected); /* optional */
+    void *ctx;
+} PlayerTexpackZipJob;
+/* True: the checked copy is at copy_path, for player_app_texpack_zip_end, and *inbox keeps its folder
+ * for this window: release it (player_stage_release_inbox) once the copy was moved or deleted, not
+ * before, or another window that starts deletes it. False: nothing is left or kept, and *error says
+ * why unless the job was cancelled. */
+bool player_texpack_zip_run(const PlayerTexpackZipJob *job, char copy_path[NK_MAX_PATH],
+                            PlayerStageInbox **inbox, PlayerTexpackZipError *error);
+/* The library index of the game the running copy is for, or -1 when it has left the library. */
+int player_app_texpack_zip_title(const PlayerApp *app);
+void player_app_texpack_zip_begin(PlayerApp *app);
+void player_app_texpack_zip_progress(PlayerApp *app, int percent);
+/* Whether a finished job can end now. No game may run: it could be reading the old pack, and Windows
+ * replaces no open file. A refusal (`refused`) also waits for the page or the library, so that its
+ * card interrupts nothing else. */
+bool player_app_texpack_zip_can_end(const PlayerApp *app, bool refused);
+/* The job ended. With copy_path, the checked copy becomes the pack of the game it was picked for
+ * (deleted when that game has left the library) and true is returned; with an error, a card shows it. */
+bool player_app_texpack_zip_end(PlayerApp *app, const char *copy_path,
+                                const PlayerTexpackZipError *error);
 /* The pack of the title whose page is open, as last read, or NULL when it has none. */
 const PlayerTexturePackInfo *player_app_title_pack_info(const PlayerApp *app, int game_index);
 /* <user_root>/ace/<disc ID>.json: the runtime's per-run report for that disc. */

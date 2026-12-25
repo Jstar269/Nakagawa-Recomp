@@ -166,6 +166,22 @@ typedef struct PlayerStageImportLease PlayerStageImportLease;
  * excludes recovery by another launcher until it is released. */
 bool player_stage_finish_import(PlayerStageImportLease *lease, bool committed);
 bool player_stage_recover_imports(const char *library_path);
+/* A folder that player_stage_import_stream_verified copies into as PLAYER_STAGE_INBOX_COPY (its
+ * `save_as`), taken for one job: from before its copy until the copied file has gone to its place or is
+ * deleted. The copy's own lock ends with the copy, and a copy still to be checked or used would then be
+ * a crash's leftover to any other window. The hold ends with the process, so a crash never keeps it.
+ * Only the copy, by its name, is ever deleted there: a player may keep a file in the folder (#6036). */
+#define PLAYER_STAGE_INBOX_COPY "nakagawa-temporary-copy.zip"
+typedef struct PlayerStageInbox PlayerStageInbox;
+/* Takes the folder, made when it is missing, and deletes the copy a crash left. NULL when it can't
+ * be had, with *in_use set when another job has it or that copy could not be removed. */
+PlayerStageInbox *player_stage_take_inbox(const char *dir, bool *in_use);
+void player_stage_release_inbox(PlayerStageInbox *inbox);
+/* Deletes the copy a crash left in such a folder, unless a job has it. True when no copy is there;
+ * false when the folder is in use or the copy could not be removed. */
+bool player_stage_clear_inbox(const char *dir);
+/* Whether `path` is the copy in such a folder, whole or still being written, by whatever name. */
+bool player_stage_is_inbox_copy(const char *dir, const char *path);
 #ifdef NK_PLAYER_STATE_TEST_SEAMS
 void player_stage_test_crash_import(PlayerStageImportLease *lease);
 #endif
@@ -177,6 +193,8 @@ typedef struct {
     uint64_t max_bytes;
     int64_t expected_bytes;
     bool keep_digest;
+    /* The copy's file name in the folder instead of the picked file's; NULL keeps that. */
+    const char *save_as;
     PlayerStageImportLease **lease;
     const char *library_path;
     bool (*cancelled)(void *ctx);
