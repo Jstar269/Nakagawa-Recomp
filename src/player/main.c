@@ -7669,7 +7669,8 @@ static void player_achievements_drop_unsupported(PlayerRun *run, uint64_t now_ms
         if (!run->achievements_unsupported_hash[0] ||
             strcmp(run->achievements_unsupported_iso, game->iso_path) != 0) {
             const uint64_t read_from_ms = SDL_GetTicks();
-            if (!nk_ach_psp_hash_iso(game->iso_path, run->achievements_unsupported_hash)) {
+            if (player_ui_test_disc_fails_slowly() ||
+                !nk_ach_psp_hash_iso(game->iso_path, run->achievements_unsupported_hash)) {
                 const uint64_t took_ms = SDL_GetTicks() - read_from_ms;
                 if (took_ms > slowest_failure_ms) slowest_failure_ms = took_ms;
                 continue;
@@ -7689,6 +7690,7 @@ static void player_achievements_drop_unsupported(PlayerRun *run, uint64_t now_ms
         player_ach_unsupported_wait_ms(run->achievements_unsupported_wait_ms, slowest_failure_ms);
     /* Counted from the end of the look: a read that fails slowly can outlast the wait. */
     run->achievements_unsupported_check_ms = SDL_GetTicks() + run->achievements_unsupported_wait_ms;
+    player_ui_test_report_unsupported_look(run->achievements_unsupported_wait_ms);
 }
 
 /* Sends the saved unlock that is due. The look comes right before each send, on whatever schedule
@@ -7777,7 +7779,7 @@ static void player_achievements_collect_events(PlayerRun *run) {
                     nk_ach_display_name(username, app->achievements_account,
                                         sizeof app->achievements_account);
                     player_achievements_rest_status(
-                        run, app->is_game_running && !run->guest_memory_channel_active
+                        run, player_app_restart_would_track(app) && !run->guest_memory_channel_active
                                  ? "Signed in. Restart this game to start tracking."
                                  : "Signed in.");
                     run->achievements_unsupported_check_ms = 0u;

@@ -5270,6 +5270,13 @@ bool player_app_achievements_unsupported(const PlayerApp *app, int game_index) {
            achievements_game_moved(&app->games[game_index]);
 }
 
+bool player_app_restart_would_track(const PlayerApp *app) {
+    if (!app || !app->is_game_running) return false;
+    const int index = player_app_find_built_game(app, app->launch_session.disc_id,
+                                                 app->running_iso_path);
+    return index >= 0 && !player_app_achievements_block(app, index);
+}
+
 uint32_t player_ach_unsupported_wait_ms(uint32_t last_ms, uint64_t failed_read_ms) {
     if (failed_read_ms <= 1000u) return 0u;
     if (last_ms == 0u) return 30000u;

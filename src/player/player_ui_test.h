@@ -260,6 +260,11 @@ void player_ui_test_delay_screenshot(void);
 /* The raw NK_UI_TEST_SLOW_START_MS setting, or NULL. */
 const char *player_ui_test_slow_start_text(void);
 void player_ui_test_slow_start(const PlayerUiTestLaunch *launch);
+/* Stands for a drive that does not answer (#6031): while NK_UI_TEST_ACH_SLOW_DISCS=<n> has some
+   left, the read of an unsupported game's disc image takes more than a second and fails. */
+bool player_ui_test_disc_fails_slowly(void);
+/* A look for unsupported games' saved unlocks ended, and none comes before wait_ms. */
+void player_ui_test_report_unsupported_look(uint32_t wait_ms);
 /* The launch worker starts: whether the launcher held no music stream then. */
 void player_ui_test_report_launch_worker(bool launcher_audio_closed);
 /* The frame loop dropped a UI action the expose redraw held, because its game or page was
@@ -415,6 +420,8 @@ static inline const char *player_ui_test_slow_start_text(void) { return NULL; }
 static inline void player_ui_test_slow_start(const PlayerUiTestLaunch *launch) {
     (void)launch;
 }
+static inline bool player_ui_test_disc_fails_slowly(void) { return false; }
+static inline void player_ui_test_report_unsupported_look(uint32_t wait_ms) { (void)wait_ms; }
 static inline void player_ui_test_report_launch_worker(bool launcher_audio_closed) {
     (void)launcher_audio_closed;
 }

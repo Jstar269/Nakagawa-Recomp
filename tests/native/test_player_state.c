@@ -39433,6 +39433,23 @@ int main(int argc, char **argv) {
             assert(player_app_achievements_unsupported(s_app2, 0));
             assert(!player_app_achievements_unsupported(s_app2, 1));
             assert(!player_app_achievements_unsupported(s_app2, -1));
+            /* #6031: only a game that would track after a restart is worth one. */
+            snprintf(s_app2->launch_session.disc_id, sizeof(s_app2->launch_session.disc_id),
+                     "TEST00007");
+            assert(!player_app_restart_would_track(s_app2));   /* no game runs */
+            s_app2->is_game_running = true;
+            assert(player_app_restart_would_track(s_app2));
+            s_app2->settings.cheats = true;
+            assert(!player_app_restart_would_track(s_app2));
+            s_app2->settings.cheats = false;
+            snprintf(s_app2->launch_session.disc_id, sizeof(s_app2->launch_session.disc_id),
+                     "UCUS98701");
+            assert(!player_app_restart_would_track(s_app2));
+            snprintf(s_app2->launch_session.disc_id, sizeof(s_app2->launch_session.disc_id),
+                     "TEST00008");
+            assert(!player_app_restart_would_track(s_app2));   /* not in the library */
+            s_app2->launch_session.disc_id[0] = '\0';
+            s_app2->is_game_running = false;
             /* A disc image that is missing fails at once: the next send is looked at too. */
             assert(player_ach_unsupported_wait_ms(0u, 0u) == 0u);
             assert(player_ach_unsupported_wait_ms(30000u, 1000u) == 0u);
