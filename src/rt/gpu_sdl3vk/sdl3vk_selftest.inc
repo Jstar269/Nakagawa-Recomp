@@ -3626,9 +3626,25 @@ static int sdl3vk_lifecycle_selftest(void) {
     s_pad_filter_on = 1;
     s_pad_filter_count = 0;
     pause_test_allow_pad(id);
+    /* The settings folder's gamecontrollerdb.txt is read as a game starts (#2576). */
+    static const char pad_guid[] = "03000000341200007a56000000000000";
+    char pads[NK_MAX_PATH], pad_line[128], pad_diag[160] = "";
+    snprintf(pad_line, sizeof(pad_line), "%s,Startup,a:b3,platform:%s,", pad_guid, SDL_GetPlatform());
+    const bool pads_ready = nk_platform_set_app_data_dir_override("startup_pads") &&
+        nk_platform_mkdir_p("startup_pads/config") &&
+        nk_pad_mappings_path(pads, sizeof(pads)) == NK_OK &&
+        nk_pad_mappings_save(pads, pad_line, pad_diag, sizeof(pad_diag)) == NK_OK;
     const int started = sdl3vk_init("Nakagawa GPU lifecycle selftest");
     int startup_ok = 1;
+    if (pads_ready) (void)remove(pads);
+    (void)nk_platform_set_app_data_dir_override(NULL);
     if (started) {
+        char *mapping = SDL_GetGamepadMappingForGUID(SDL_StringToGUID(pad_guid));
+        if (!pads_ready || !mapping) {
+            fprintf(stderr, "touch startup selftest: init did not read gamecontrollerdb.txt: %s\n", pad_diag);
+            startup_ok = 0;
+        }
+        SDL_free(mapping);
         if (!s_pad || SDL_GetGamepadID(s_pad) != id || !sdl3vk_touch_routed()) {
             fprintf(stderr, "touch startup selftest: init did not select the virtual controller with touch enabled\n");
             startup_ok = 0;

@@ -9584,7 +9584,12 @@ static void player_pad_setup_offer(PlayerRun *run) {
     }
 }
 
+/* As it begins and as it ends: the releases of what the controller holds went to the setup, or
+   will, and a button the launcher believes is down would swallow its next press. */
 static void player_pad_setup_close(PlayerRun *run) {
+    player_ui_nk_let_go(run->next_ui);
+    s_pad_select_held = false;
+    s_pad_back_hold.down = false;
     input_settings_pad_setup_cancel(&run->app.input_settings);
     if (run->setup_joystick) SDL_CloseJoystick(run->setup_joystick);
     run->setup_joystick = NULL;
@@ -9608,6 +9613,7 @@ static void player_pad_setup_begin(PlayerRun *run) {
         return;
     }
     run->setup_joystick = joystick;
+    input->pad_setup.known = SDL_IsGamepad(run->setup_offered);
     for (int i = 0; i < SDL_GetNumJoystickAxes(joystick); i++)
         input_settings_pad_setup_axis(input, i, SDL_GetJoystickAxis(joystick, i));
     for (int i = 0; i < SDL_GetNumJoystickButtons(joystick); i++)
@@ -9693,7 +9699,9 @@ static void player_frame_pad_setup(PlayerRun *run) {
         return;
     }
     input_settings_pad_setup_tick(input, (int)(run->frame_delta_ms < 100u ? run->frame_delta_ms : 100u));
-    if (input->pad_setup.stage == INPUT_PAD_SETUP_DONE) {
+    if (!input_settings_pad_setup_active(input)) {
+        player_pad_setup_close(run);   /* its right button was held */
+    } else if (input->pad_setup.stage == INPUT_PAD_SETUP_DONE) {
         player_pad_setup_finish(run);
     } else if (input->pad_setup.stage == INPUT_PAD_SETUP_TIMED_OUT) {
         player_pad_setup_close(run);

@@ -1131,7 +1131,11 @@ opens a 720 px dialog card, as a calibration step does: `SET UP A CONTROLLER, 3 
 used. Try a different one." or "That wasn't a stick. Push the stick itself." in `error`), a `CAPTION` that says what can
 skip and cancel, then CANCEL, the first focus, and SKIP. The bottom and the right button have no SKIP: without them the
 menus could be neither used nor left. The controller being set up moves nothing on the page; the keyboard, the mouse,
-touch and another controller do. Esc, another page, unplugging it and a minute without a press end it and write
+touch and another controller do. Once those two are answered, the bottom one held for a second skips and the right one
+held cancels, whichever of them MENU SELECT names: the note says so ("Keep holding to skip.") and the caption is
+"Hold the bottom button to skip, or the right one to cancel." Before that the caption names the other inputs and the
+minute's wait, and says "This controller doesn't work here yet." only for one SDL has no layout for. The launcher lets
+go of what it holds as the setup begins and ends, so the first press after it counts. Esc, another page, unplugging it and a minute without a press end it and write
 nothing. An input counts once it is let go and the axes are still, so a trigger that also presses a button is its axis,
 and a button that also moves an axis is the button (`InputPadSetup` in `src/player/input_settings.h`). The layout goes to
 SDL at once and into `<config>/gamecontrollerdb.txt` as one line, in place of an older line of the same controller; the

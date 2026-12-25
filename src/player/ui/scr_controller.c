@@ -817,8 +817,8 @@ static void controller_aim(NkUi *ui, const PlayerUiControllerModel *model, float
 }
 
 /* Setting up a controller SDL has no layout for (#2576), one input a step: what to press, why the
-   last press was not taken, and Skip and Cancel. The controller being set up can't use them, so
-   the note says what can. */
+   last press was not taken, and Skip and Cancel. The controller being set up can't move to them,
+   so a line says what skips and cancels. */
 static void controller_setup(NkUi *ui, const PlayerUiControllerModel *model, float width,
                              PlayerUiAction *result) {
     const NkUiTheme *theme = nk_ui_theme(ui);
@@ -854,7 +854,7 @@ static void controller_setup(NkUi *ui, const PlayerUiControllerModel *model, flo
     }
     text = nk_ui_type(NK_UI_TYPE_CAPTION, theme->muted);
     nk_ui_text(ui, PAD_ID_TEXT + 0x61u,
-               nk_ui_text_clamp(ui, NK_UI_STR(CONTROLLER_SETUP_HOW_TO_STOP), &text, inner, 2), &text);
+               nk_ui_text_clamp(ui, safe_text(model->setup_how_to_stop, ""), &text, inner, 2), &text);
     row = layout_make(NK_UI_LAYOUT_ROW, sizing_fit(), sizing_fit(), NK_UI_SPACE_3);
     row.padding_top = NK_UI_SPACE_1;
     if (nk_ui_begin_container(ui, FLOW_ID_ACTIONS, &row, NULL)) {

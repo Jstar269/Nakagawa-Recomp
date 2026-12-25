@@ -1411,6 +1411,8 @@ static void pad_setup_enter(InputPadSetup *setup, InputPadSetupStage stage) {
     setup->stage = stage;
     setup->stage_ms = 0;
     setup->still_ms = 0;
+    setup->held_step = -1;
+    setup->held_ms = 0;
     memcpy(setup->axis_still, setup->axis, sizeof(setup->axis_still));
 }
 
@@ -1529,13 +1531,51 @@ static InputPadSource pad_setup_found(const InputPadSetup *setup) {
     return source;
 }
 
-static void pad_setup_next_step(InputPadSetup *setup) {
-    setup->note = INPUT_PAD_SETUP_NOTE_NONE;
-    setup->idle_ms = 0;
-    setup->step++;
+static void pad_setup_listen_or_end(InputPadSetup *setup) {
+    setup->skipped = false;
     pad_setup_read_rest(setup);
     pad_setup_enter(setup, setup->step >= INPUT_PAD_STEP_COUNT ? INPUT_PAD_SETUP_DONE
                                                               : INPUT_PAD_SETUP_LISTEN);
+}
+
+static void pad_setup_count_step(InputPadSetup *setup) {
+    setup->note = INPUT_PAD_SETUP_NOTE_NONE;
+    setup->idle_ms = 0;
+    setup->step++;
+}
+
+static void pad_setup_next_step(InputPadSetup *setup) {
+    pad_setup_count_step(setup);
+    pad_setup_listen_or_end(setup);
+}
+
+/* Whether the input a step was answered with is down, and was not when this step began. */
+static bool pad_setup_is_down(const InputPadSetup *setup, InputPadStep step) {
+    const InputPadSource *source = &setup->source[step];
+    const int i = source->index;
+    if (source->kind == INPUT_PAD_SOURCE_NONE) return false;
+    if (source->kind == INPUT_PAD_SOURCE_BUTTON) return setup->button[i] && !setup->button_rest[i];
+    if (source->kind == INPUT_PAD_SOURCE_HAT) {
+        return (setup->hat[i] & source->hat_bit) != 0 && (setup->hat_rest[i] & source->hat_bit) == 0;
+    }
+    const int push = setup->axis[i] - setup->axis_rest[i];
+    if (setup->axis_restless[i] || pad_setup_abs(push) < PAD_SETUP_USED) return false;
+    return source->kind == INPUT_PAD_SOURCE_AXIS_PLUS ? push > 0
+         : source->kind == INPUT_PAD_SOURCE_AXIS_MINUS ? push < 0 : true;
+}
+
+/* The bottom or the right button held alone, once both are answered: the step it was held for long
+ * enough, or -1. */
+static int pad_setup_tick_hold(InputPadSetup *setup, int delta_ms) {
+    int held = -1;
+    if (setup->step > INPUT_PAD_STEP_EAST && !setup->skipped) {
+        const bool south = pad_setup_is_down(setup, INPUT_PAD_STEP_SOUTH);
+        const bool east = pad_setup_is_down(setup, INPUT_PAD_STEP_EAST);
+        if (south != east) held = south ? INPUT_PAD_STEP_SOUTH : INPUT_PAD_STEP_EAST;
+    }
+    setup->held_ms = held == setup->held_step ? setup->held_ms + delta_ms : 0;
+    setup->held_step = held;
+    return held >= 0 && setup->held_ms >= (int)NK_PAD_HOLD_MS ? held : -1;
 }
 
 bool input_settings_pad_setup_start(InputSettingsState *state, const char *guid, const char *name,
@@ -1662,6 +1702,10 @@ static void pad_setup_tick_let_go(InputPadSetup *setup) {
         return;
     }
     if (setup->still_ms < PAD_SETUP_STILL_MS && setup->stage_ms < PAD_SETUP_STILL_MAX_MS) return;
+    if (setup->skipped) {
+        pad_setup_listen_or_end(setup);
+        return;
+    }
     const InputPadSource source = pad_setup_found(setup);
     if (source.kind != INPUT_PAD_SOURCE_NONE && !pad_setup_taken(setup, &source)) {
         setup->source[setup->step] = source;
@@ -1682,7 +1726,19 @@ void input_settings_pad_setup_tick(InputSettingsState *state, int delta_ms) {
     setup->still_ms += delta_ms;
     setup->idle_ms += delta_ms;
     if (setup->stage == INPUT_PAD_SETUP_REST) pad_setup_tick_rest(setup);
-    else if (setup->stage == INPUT_PAD_SETUP_LET_GO) pad_setup_tick_let_go(setup);
+    else if (setup->stage == INPUT_PAD_SETUP_LET_GO) {
+        const int held = pad_setup_tick_hold(setup, delta_ms);
+        if (held == INPUT_PAD_STEP_EAST) {
+            input_settings_pad_setup_cancel(state);
+            return;
+        }
+        if (held == INPUT_PAD_STEP_SOUTH) {
+            pad_setup_count_step(setup);
+            setup->held_step = -1;
+            setup->skipped = true;
+        }
+        pad_setup_tick_let_go(setup);
+    }
     if (pad_setup_hears(setup) && setup->idle_ms >= INPUT_PAD_SETUP_IDLE_MS) {
         pad_setup_enter(setup, INPUT_PAD_SETUP_TIMED_OUT);
     }
@@ -1691,7 +1747,8 @@ void input_settings_pad_setup_tick(InputSettingsState *state, int delta_ms) {
 bool input_settings_pad_setup_can_skip(const InputSettingsState *state) {
     return state && (state->pad_setup.stage == INPUT_PAD_SETUP_LISTEN ||
                      state->pad_setup.stage == INPUT_PAD_SETUP_LET_GO) &&
-           state->pad_setup.step > INPUT_PAD_STEP_EAST;
+           state->pad_setup.step > INPUT_PAD_STEP_EAST &&
+           state->pad_setup.step < INPUT_PAD_STEP_COUNT;
 }
 
 bool input_settings_pad_setup_skip(InputSettingsState *state) {

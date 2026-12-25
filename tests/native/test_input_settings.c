@@ -1278,6 +1278,93 @@ static void test_pad_setup_held_and_idle(void) {
     input_settings_pad_setup_cancel(&state);
 }
 
+/* #2576: the controller alone skips and cancels once its bottom and right button are answered: held
+ * for a second, one skips a step and the other ends the setup. Before that, holding them does
+ * nothing and the minute without an answer ends it. Failing before: a controller without a Home
+ * button could not finish. */
+static void test_pad_setup_hold_skips_and_cancels(void) {
+    static InputSettingsState state;
+    InputPadSetup *setup = &state.pad_setup;
+    printf("[INPUT_SETTINGS_TEST] The bottom button held skips, the right one cancels...\n");
+    input_settings_init(&state);
+    assert(input_settings_pad_setup_start(&state, "0300", "Pad", 2, 6, 1));
+    pad_wait(&state, 1200);
+    pad_press(&state, 1);
+    /* The right button is not known yet: the bottom one held is only a button already used. */
+    input_settings_pad_setup_button(&state, 1, true);
+    pad_wait(&state, 3000);
+    assert(setup->step == INPUT_PAD_STEP_EAST && setup->held_step == -1);
+    input_settings_pad_setup_button(&state, 1, false);
+    pad_wait(&state, 200);
+    assert(setup->step == INPUT_PAD_STEP_EAST && setup->note == INPUT_PAD_SETUP_NOTE_TAKEN);
+    pad_wait(&state, INPUT_PAD_SETUP_IDLE_MS + 100);
+    assert(setup->stage == INPUT_PAD_SETUP_TIMED_OUT);
+
+    assert(input_settings_pad_setup_start(&state, "0300", "Pad", 2, 6, 1));
+    pad_wait(&state, 1200);
+    pad_press(&state, 1);
+    pad_press(&state, 2);
+    /* Let go too early it is a button already used, as before. */
+    input_settings_pad_setup_button(&state, 1, true);
+    pad_wait(&state, 800);
+    assert(setup->step == INPUT_PAD_STEP_WEST && setup->held_step == INPUT_PAD_STEP_SOUTH);
+    input_settings_pad_setup_button(&state, 1, false);
+    pad_wait(&state, 200);
+    assert(setup->step == INPUT_PAD_STEP_WEST && setup->note == INPUT_PAD_SETUP_NOTE_TAKEN);
+    /* Held on, it skips one step only, and letting it go is no answer to the next. */
+    input_settings_pad_setup_button(&state, 1, true);
+    pad_wait(&state, 5000);
+    assert(setup->step == INPUT_PAD_STEP_NORTH && setup->stage == INPUT_PAD_SETUP_LET_GO);
+    assert(setup->held_step == -1 && setup->note == INPUT_PAD_SETUP_NOTE_NONE);
+    input_settings_pad_setup_button(&state, 1, false);
+    pad_wait(&state, 200);
+    assert(setup->step == INPUT_PAD_STEP_NORTH && setup->stage == INPUT_PAD_SETUP_LISTEN);
+    assert(setup->note == INPUT_PAD_SETUP_NOTE_NONE);
+    PAD_IS(&state, INPUT_PAD_STEP_WEST, NONE, 0);
+    /* Any other button held is that step's answer. */
+    input_settings_pad_setup_button(&state, 3, true);
+    pad_wait(&state, 3000);
+    assert(setup->step == INPUT_PAD_STEP_NORTH);
+    input_settings_pad_setup_button(&state, 3, false);
+    pad_wait(&state, 200);
+    PAD_IS(&state, INPUT_PAD_STEP_NORTH, BUTTON, 3);
+    /* The two together ask for nothing. */
+    input_settings_pad_setup_button(&state, 1, true);
+    input_settings_pad_setup_button(&state, 2, true);
+    pad_wait(&state, 3000);
+    assert(setup->step == INPUT_PAD_STEP_DPAD_UP);
+    input_settings_pad_setup_button(&state, 1, false);
+    input_settings_pad_setup_button(&state, 2, false);
+    pad_wait(&state, 200);
+    /* The last step skipped: every step is answered once the button is let go. */
+    pad_skip_to(&state, INPUT_PAD_STEP_GUIDE);
+    input_settings_pad_setup_button(&state, 1, true);
+    pad_wait(&state, 1200);
+    assert(setup->step == INPUT_PAD_STEP_COUNT && setup->stage == INPUT_PAD_SETUP_LET_GO);
+    assert(!input_settings_pad_setup_can_skip(&state) && !input_settings_pad_setup_skip(&state));
+    input_settings_pad_setup_button(&state, 1, false);
+    pad_wait(&state, 200);
+    assert(setup->stage == INPUT_PAD_SETUP_DONE);
+
+    /* The two may be a hat or an axis on an odd controller. */
+    assert(input_settings_pad_setup_start(&state, "0300", "Pad", 2, 4, 1));
+    pad_wait(&state, 1200);
+    const PadMove both[] = {{'a', 0, 32767, 60}, {'a', 0, 0, 200}, {'h', 0, 2, 60}, {'h', 0, 0, 200}};
+    PAD_PLAY(&state, both);
+    assert(setup->step == INPUT_PAD_STEP_WEST);
+    const PadMove skip[] = {{'a', 0, 32767, 1200}, {'a', 0, 0, 200}};
+    PAD_PLAY(&state, skip);
+    assert(setup->step == INPUT_PAD_STEP_NORTH && setup->stage == INPUT_PAD_SETUP_LISTEN);
+    const PadMove other_way[] = {{'a', 0, -32768, 1200}, {'a', 0, 0, 200}};
+    PAD_PLAY(&state, other_way);
+    PAD_IS(&state, INPUT_PAD_STEP_NORTH, AXIS_MINUS, 0);
+    input_settings_pad_setup_hat(&state, 0, 2u);
+    pad_wait(&state, 900);
+    assert(input_settings_pad_setup_active(&state) && setup->held_step == INPUT_PAD_STEP_EAST);
+    pad_wait(&state, 200);
+    assert(!input_settings_pad_setup_active(&state));
+}
+
 /* -----------------------------------------------------------------------------
  * 9. Guided Calibration and Resting/Extreme Transform Math
  * -------------------------------------------------------------------------- */
@@ -2672,6 +2759,7 @@ int main(void) {
     test_pad_setup_whole_controller();
     test_pad_setup_axes();
     test_pad_setup_held_and_idle();
+    test_pad_setup_hold_skips_and_cancels();
     test_per_title_scope_and_atomic_save();
     test_hostile_profile_files();
     test_unreadable_profile_is_kept();

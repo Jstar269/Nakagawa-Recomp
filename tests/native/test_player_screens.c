@@ -1079,6 +1079,7 @@ static bool g_flow_confirm_east;
 static const char *g_flow_setup_offer;
 static const char *g_flow_setup_title;
 static const char *g_flow_setup_lead;
+static const char *g_flow_setup_how_to_stop;
 static bool g_flow_setup_first;
 
 /* The Android touch pad button on the Controls page (#4239): -1 not offered (a desktop host),
@@ -1191,6 +1192,7 @@ static PlayerUiAction draw_controller_case(NkUi *ui, FlowCase which) {
         pad.setup_step = "Set up a controller, 21 of 21";
         pad.setup_title = g_flow_setup_title;
         pad.setup_lead = g_flow_setup_lead;
+        pad.setup_how_to_stop = g_flow_setup_how_to_stop;
         pad.setup_can_skip = !g_flow_setup_first;
         pad.setup_note = g_flow_setup_first ? NULL : NK_UI_EN_CONTROLLER_SETUP_TAKEN;
         pad.setup_note_error = !g_flow_setup_first;
@@ -7622,10 +7624,17 @@ static void test_controller_setup_page(void) {
             g_flow_setup_title = steps[i].title;
             g_flow_setup_lead = steps[i].lead;
             g_flow_setup_first = i < 2u;
-            CHECK(flow_case_fits(FLOW_CONTROLLER, 960, 540, dump, sizeof(dump)) &&
-                      dump_holds_words(dump, steps[i].title) && dump_holds_words(dump, steps[i].lead) &&
-                      dump_holds_words(dump, NK_UI_EN_CONTROLLER_SETUP_HOW_TO_STOP),
-                  steps[i].title);
+            /* A new controller, then one that is set up again. */
+            for (int again = 0; again <= (g_flow_setup_first ? 1 : 0); ++again) {
+                g_flow_setup_how_to_stop = !g_flow_setup_first ? NK_UI_EN_CONTROLLER_SETUP_HOLD
+                    : again ? NK_UI_EN_CONTROLLER_SETUP_HOW_TO_STOP_AGAIN
+                            : NK_UI_EN_CONTROLLER_SETUP_HOW_TO_STOP;
+                CHECK(flow_case_fits(FLOW_CONTROLLER, 960, 540, dump, sizeof(dump)) &&
+                          dump_holds_words(dump, steps[i].title) &&
+                          dump_holds_words(dump, steps[i].lead) &&
+                          dump_holds_words(dump, g_flow_setup_how_to_stop),
+                      steps[i].title);
+            }
         }
         g_flow_setup_title = NULL;
     }

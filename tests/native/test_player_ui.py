@@ -8934,6 +8934,73 @@ class NativePlayerUiTests(unittest.TestCase):
         self.assertEqual((frames[-1]["pad_connected"], frames[-1]["pad_setup_offer"]), ("1", "2"))
         self.assertEqual(len(self.focus_trail(again)), 2, "its D-pad moved the focus")
 
+    @staticmethod
+    def setup_stop_lines(run: dict[str, object]) -> list[str]:
+        """What the setup page said skips and cancels, each time it changed."""
+        return re.findall(r"^\[PLAYER_UI_TEST\] next_ui_pad_setup_stop (.*?)\r?$", str(run["stdout"]), re.M)
+
+    def known_pad(self) -> dict[str, str]:
+        """gamecontrollerdb.txt with a layout for the made-up controller, whose GUID SDL makes."""
+        begin = ("JOY_PLUG=1",) + self.TO_PAD_SETUP + ("KEY_RETURN", "WAIT_MS=1400")
+        run = self.next_ui_run("controller", begin + self.joy_press(1) + self.joy_press(2) +
+                               ("KEY_RIGHT",) + ("KEY_RETURN", "WAIT_MS=40") * 19 + ("WAIT_MS=100",))
+        fields = str(run["pad_mappings"]).strip().split(",")
+        self.assertEqual(fields[2:4], ["a:b1", "b:b2"], fields)
+        self.assertEqual(self.setup_stop_lines(run), [
+            "This controller doesn't work here yet. To cancel, use the keyboard, mouse or touch, or wait a minute.",
+            "Hold the bottom button to skip, or the right one to cancel."])
+        buttons = "a:b1,b:b2,dpup:h0.1,dpdown:h0.4,dpleft:h0.8,dpright:h0.2"
+        return {"gamecontrollerdb.txt": f"{fields[0]},{fields[1]},{buttons},{fields[-2]},\n"}
+
+    # The same way as TO_PAD_SETUP, and the press on "Set up again", with the controller alone.
+    JOY_SET_UP_AGAIN = ("JOY_PLUG=1", "WAIT_MS=100", "JOY_HAT=1", "JOY_HAT=0", "JOY_HAT=2", "JOY_HAT=0",
+                        "JOY_HAT=2", "JOY_HAT=0", "WAIT_MS=60", "JOY_DOWN=1", "JOY_UP=1",
+                        "WAIT_MS=1400")
+    # From wherever the focus is to the first binding, which the bottom button then waits for.
+    JOY_BIND_FIRST = ("WAIT_MS=200", "JOY_HAT=4", "JOY_HAT=0", "WAIT_MS=60", "JOY_DOWN=1", "JOY_UP=1",
+                      "WAIT_MS=100")
+
+    def test_next_ui_pad_setup_with_the_controller_alone(self) -> None:
+        """#2576: "Set up again" pressed with the controller itself. It cancels with its right
+        button held, and finishes with its bottom one held for the Home button it lacks; Esc ends it
+        too. After each the first press counts. Failing before: that press was lost, because the
+        launcher never saw the one that started the setup let go, and without a keyboard a
+        controller that lacks a button could not finish."""
+        known = self.known_pad()
+        begin = self.JOY_SET_UP_AGAIN
+        two = self.joy_press(1) + self.joy_press(2)
+        answers = two + self.joy_press(0) + self.joy_press(3)
+        for bit in (1, 4, 8, 2):
+            answers += (f"JOY_HAT={bit}", "JOY_HAT=0", "WAIT_MS=260")
+        for button in range(4, 10):
+            answers += self.joy_press(button)
+        for axis in (0, 1, 3, 4):
+            answers += self.joy_push(axis, 32767)
+        answers += self.joy_press(10) + self.joy_press(11)
+        for name, events, last in (
+                ("Esc", ("KEY_ESCAPE",), "2:0"),
+                # Held on after it cancelled, the button goes nowhere back.
+                ("cancel", two + ("JOY_DOWN=2", "WAIT_MS=2600", "JOY_UP=2"), "3:2"),
+                ("skip", answers + ("JOY_DOWN=1", "WAIT_MS=1300", "JOY_UP=1", "WAIT_MS=260"), "3:21")):
+            with self.subTest(end=name):
+                run = self.next_ui_run("controller", begin + events + self.JOY_BIND_FIRST,
+                                       config_files=known, timeout=60)
+                frames = run["frames"]
+                assert isinstance(frames, list)
+                states = self.pad_setup_states(run)
+                self.assertEqual(states[-2:], [last, "0:0"], states)
+                self.assertEqual(self.setup_stop_lines(run)[0],
+                                 "To cancel, use the keyboard, mouse or touch, or wait a minute.",
+                                 "it did work here until now")
+                self.assertEqual([view for view, _ in self.screens(run)], ["controller"])
+                self.assertEqual(frames[-1]["controller_capturing"], "1",
+                                 "the first press after the setup counts")
+                line = str(run["pad_mappings"]).strip()
+                if name == "skip":
+                    self.assertIn("leftstick:b10,rightstick:b11,platform:", line)
+                else:
+                    self.assertEqual(line, known["gamecontrollerdb.txt"].strip(), "nothing is written")
+
     def test_next_ui_pad_setup_stops_and_leaves_no_file(self) -> None:
         """#2576: Esc, a click on another page and unplugging the controller each end the setup,
         and nothing is written. Without such a controller there is no offer, and without a file

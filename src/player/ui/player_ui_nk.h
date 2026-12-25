@@ -1277,6 +1277,7 @@ typedef struct {
     const char *setup_lead;
     const char *setup_note;         /* why the last press was not taken, or "Now let go", or NULL */
     bool setup_note_error;
+    const char *setup_how_to_stop;  /* what skips and cancels on this step */
     bool setup_can_skip;
     float setup_fraction;           /* 0-1 of the steps */
     const char *status;             /* a binding's note, a load or save problem, or the pad */
@@ -2386,6 +2387,9 @@ int player_ui_nk_pad_face(const PlayerUiNk *player, const union SDL_Event *event
    bar's input chip follow it. `which` is the SDL joystick id. NULL player is a
    no-op. */
 void player_ui_nk_note_gamepad(PlayerUiNk *player, uint32_t which, bool connected);
+/* Lets go of everything the launcher holds as pressed, for a host that keeps the releases from it
+   (the controller setup, #2576): the next press of the same button counts. */
+void player_ui_nk_let_go(PlayerUiNk *player);
 /* A key or pad press the player answers itself, before this UI sees it (a shortcut, or
    Esc or B leaving a page): it ends touch input as any press does, so the focus ring shows
    again (#4629). The system's Back keeps touch. NULL player is a no-op. */

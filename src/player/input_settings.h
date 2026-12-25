@@ -128,6 +128,9 @@ typedef enum {
  * A step's input counts once it is let go, so a button that also moves an axis, or a trigger that
  * also presses a button, is told apart by everything it did. An axis is read against where it
  * rests: a trigger may rest at an end, and a stick may rest beside its middle.
+ *
+ * Once the bottom and the right button are answered, holding the bottom one for NK_PAD_HOLD_MS
+ * skips a step and holding the right one cancels, so the controller alone can finish and leave it.
  */
 #define INPUT_PAD_SETUP_MAX_AXES 32
 #define INPUT_PAD_SETUP_MAX_BUTTONS 128
@@ -221,6 +224,10 @@ typedef struct {
     int used_button;                /* the first one this step pressed, or -1 */
     int used_hat;                   /* the first hat this step moved, or -1, and to where */
     int used_hat_bit;
+    int held_step;                  /* the button held down now, SOUTH to skip or EAST to cancel, or -1 */
+    int held_ms;
+    bool skipped;                   /* by holding: the next step listens once it is let go */
+    bool known;                     /* SDL has a layout for it already: it works in the menus */
     InputPadSource source[INPUT_PAD_STEP_COUNT];
     InputPadSetupNote note;
     char guid[40];

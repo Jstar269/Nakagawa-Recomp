@@ -2208,13 +2208,28 @@ static void player_ui_pad_setup_model(PlayerUiNk *player, const InputSettingsSta
     model->setup_step = player->pad_status;
     model->setup_fraction = (float)setup->step / (float)INPUT_PAD_STEP_COUNT;
     model->setup_can_skip = input_settings_pad_setup_can_skip(input);
+    /* The controller can skip and cancel itself once the menus' two buttons are known. */
+    model->setup_how_to_stop = setup->step > INPUT_PAD_STEP_EAST ? NK_UI_STR(CONTROLLER_SETUP_HOLD)
+        : setup->known ? NK_UI_STR(CONTROLLER_SETUP_HOW_TO_STOP_AGAIN)
+                       : NK_UI_STR(CONTROLLER_SETUP_HOW_TO_STOP);
     if (setup->stage == INPUT_PAD_SETUP_LET_GO) {
-        model->setup_note = NK_UI_STR(CONTROLLER_SETUP_LET_GO);
+        model->setup_note = setup->held_step == INPUT_PAD_STEP_SOUTH ? NK_UI_STR(CONTROLLER_SETUP_KEEP_HOLDING_SKIP)
+            : setup->held_step == INPUT_PAD_STEP_EAST ? NK_UI_STR(CONTROLLER_SETUP_KEEP_HOLDING_CANCEL)
+                                                      : NK_UI_STR(CONTROLLER_SETUP_LET_GO);
     } else if (setup->note != INPUT_PAD_SETUP_NOTE_NONE) {
         model->setup_note = setup->note == INPUT_PAD_SETUP_NOTE_TAKEN ? NK_UI_STR(CONTROLLER_SETUP_TAKEN)
                                                                      : NK_UI_STR(CONTROLLER_SETUP_NO_STICK);
         model->setup_note_error = true;
     }
+#ifdef NK_PLAYER_UI_REGRESSION_TEST
+    {
+        static const char *reported;
+        if (reported != model->setup_how_to_stop) {
+            reported = model->setup_how_to_stop;
+            printf("[PLAYER_UI_TEST] next_ui_pad_setup_stop %s\n", reported);
+        }
+    }
+#endif
 }
 
 /* The controller settings model, from the player's input_settings state. */
@@ -4470,6 +4485,22 @@ void player_ui_nk_note_gamepad(PlayerUiNk *player, uint32_t which, bool connecte
     event.type = connected ? SDL_EVENT_GAMEPAD_ADDED : SDL_EVENT_GAMEPAD_REMOVED;
     event.gdevice.which = (SDL_JoystickID)which;
     (void)player_ui_nk_handle_event(player, &event);
+}
+
+void player_ui_nk_let_go(PlayerUiNk *player) {
+    NkUiEvent stopped[NK_UI_INPUT_MAX_EVENTS];
+    NkUiSdlInput *input;
+    size_t count;
+    if (player == NULL || !player->ready) return;
+    input = &player->input;
+    /* The right stick's push is the one state the UI keeps itself. */
+    count = nk_ui_input_scroll(&input->input, 0.0f, input->input.scroll_device,
+                               nk_ui_input_last_family(&input->input), stopped,
+                               sizeof(stopped) / sizeof(stopped[0]));
+    for (size_t i = 0u; i < count; ++i) nk_ui_push_event(player->ui, &stopped[i]);
+    nk_ui_input_reset(&input->input);
+    input->stick_x = input->stick_y = 0.0f;
+    input->trigger_down[0] = input->trigger_down[1] = false;
 }
 
 void player_ui_nk_note_host_press(PlayerUiNk *player, const SDL_Event *event) {
