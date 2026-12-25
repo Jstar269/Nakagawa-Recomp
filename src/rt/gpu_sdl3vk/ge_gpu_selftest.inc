@@ -10123,7 +10123,9 @@ static int tnlp_run(const TnlCell *c, int mode, TnlpOut *out, unsigned long long
     ge_tnl_set_enabled(-1);
     if (mode) {
         GeGpuFbDescriptor desc = { .addr = fb, .format = 3, .stride = TNLP_STRIDE, .width = 480, .height = FB_H };
-        if (gegpu_sync_guest_fb(&desc) != GEGPU_SYNC_OK) return 0;
+        /* No target: a last triangle that ge.c drew left the whole picture in guest VRAM. */
+        const int sync = gegpu_sync_guest_fb(&desc);
+        if (sync != GEGPU_SYNC_OK && sync != GEGPU_SYNC_NO_TARGET) return 0;
         if (s_nbatch && !submit_pending()) return 0;
         /* Only this fixture's depth surface: ge.c has one depth mirror, and reading an earlier
          * fixture's surface back into it would overwrite this one's. */
