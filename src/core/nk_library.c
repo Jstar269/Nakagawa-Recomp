@@ -161,9 +161,16 @@ static void library_drop_stale_records_of_file(NkLibrary *lib, int keep) {
     }
 }
 
-/* nk_library_add_or_update, and with fresh set nk_library_add_fresh. */
+static bool library_text_is_utf8(const char *text) {
+    return !text || nk_json_validate_utf8((const uint8_t *)text, strlen(text));
+}
+
+/* nk_library_add_or_update, and with fresh set nk_library_add_fresh. A game whose paths are not
+ * UTF-8, as a Linux folder name can be, is refused: library.json could not name its file. */
 static NkResult library_put(NkLibrary *lib, const NkGameEntry *entry, bool fresh) {
     if (!lib || !entry || entry->disc_id[0] == '\0') return NK_ERROR_GENERIC;
+    if (!library_text_is_utf8(entry->iso_path) || !library_text_is_utf8(entry->source_image_path) ||
+        !library_text_is_utf8(entry->prepared_root)) return NK_ERROR_IO;
 
     int index = library_index_for_entry(lib, entry);
     if (index >= 0) {
@@ -256,8 +263,11 @@ NkResult nk_library_remove_by_key(NkLibrary *lib, const char *disc_id,
  * when last is true (the object's final member). Every control
  * character is escaped, so the reader (which refuses raw control characters)
  * reads back what was written. The value is streamed, so no escape ever cuts it
- * to fit a buffer: a field of quotes or control characters is written whole. */
+ * to fit a buffer: a field of quotes or control characters is written whole.
+ * The reader refuses a file with a byte that is not UTF-8, and with it every
+ * game, so a value that is not UTF-8 has a '?' for each byte outside ASCII. */
 static void write_json_string_value(FILE *f, const char *key, const char *src, bool last) {
+    const bool utf8 = library_text_is_utf8(src);
     fprintf(f, "      \"%s\": \"", key);
     for (size_t i = 0; src && src[i]; i++) {
         unsigned char c = (unsigned char)src[i];
@@ -273,7 +283,7 @@ static void write_json_string_value(FILE *f, const char *key, const char *src, b
         } else if (c < 0x20) {
             fprintf(f, "\\u%04x", (unsigned)c);
         } else {
-            fputc((int)c, f);
+            fputc(c < 0x80 || utf8 ? (int)c : '?', f);
         }
     }
     fputs(last ? "\"\n" : "\",\n", f);
