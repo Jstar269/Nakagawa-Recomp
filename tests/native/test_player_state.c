@@ -27021,8 +27021,12 @@ static bool test_texpack_zip_copy(const char *source, const char *dest_dir,
 }
 
 static bool test_texpack_zip_count(const char *name, bool is_dir, void *ctx) {
-    (void)is_dir;
-    if (strcmp(name, ".import.lock") != 0 && strncmp(name, "mine", 4u) != 0) ++*(unsigned *)ctx;
+    /* A name that only holds the copy's name is a player's file here, and so is a folder. */
+    const bool players = is_dir || strncmp(name, "mine", 4u) == 0 ||
+                         (strstr(name, PLAYER_STAGE_INBOX_COPY) != NULL &&
+                          strcmp(name, PLAYER_STAGE_INBOX_COPY) != 0 &&
+                          strcmp(name, "." PLAYER_STAGE_INBOX_COPY ".tmp") != 0);
+    if (strcmp(name, ".import.lock") != 0 && !players) ++*(unsigned *)ctx;
     return true;
 }
 
@@ -27461,7 +27465,68 @@ static void test_texture_pack_zip(void) {
         assert(!player_texpack_zip_run(&job, copy, &held, &error) && !held && !copy[0]);
         assert(strcmp(error.message, "This .zip has a file name that isn't safe to use.") == 0 &&
                nk_platform_file_exists(path));
+        /* So is a half written copy, and either in another spelling. */
+        char round_about[NK_MAX_PATH];
+        assert(remove(path) == 0);
+        test_zip_write(writing, good, 3u, 0u);
+        for (int i = 0; i < 2; ++i) {
+            const char *there = i ? path : writing;
+            const char *name = i ? PLAYER_STAGE_INBOX_COPY : "." PLAYER_STAGE_INBOX_COPY ".tmp";
+            if (i) assert(nk_rename_utf8(writing, path) == 0);
+            const int n = snprintf(round_about, sizeof(round_about), "%s%c.%c%s", inbox, sep, sep, name);
+            assert(n > 0 && (size_t)n < sizeof(round_about));
+            const char *const spelled[] = {there, round_about};
+            for (size_t k = 0; k < 2u; ++k) {
+                PlayerTexpackZipJob again = job;
+                again.source = spelled[k];
+                assert(!player_texpack_zip_run(&again, copy, &held, &error) && !held && !copy[0]);
+                assert(strcmp(error.message, "This .zip has a file name that isn't safe to use.") == 0 &&
+                       nk_platform_file_exists(there));
+            }
+        }
+        assert(remove(path) == 0);
     }
+    /* A file whose name only starts or ends like the copy's is the player's too. */
+    {
+        static const char *const names[] = {PLAYER_STAGE_INBOX_COPY ".old", "my " PLAYER_STAGE_INBOX_COPY,
+                                            "." PLAYER_STAGE_INBOX_COPY ".tmp.old",
+                                            "." PLAYER_STAGE_INBOX_COPY};
+        char named[NK_MAX_PATH];
+        PlayerApp *next = (PlayerApp *)calloc(1, sizeof(PlayerApp));
+        assert(next);
+        for (size_t i = 0; i < sizeof(names) / sizeof(names[0]); ++i) {
+            test_content_uri_path(named, inbox, names[i]);
+            write_text_file(named, "mine");
+        }
+        player_app_init(next);
+        free(next);
+        assert(test_texpack_zip_add(app, mine, &error));
+        for (size_t i = 0; i < sizeof(names) / sizeof(names[0]); ++i) {
+            test_content_uri_path(named, inbox, names[i]);
+            assert(nk_platform_file_exists(named) && remove(named) == 0);
+        }
+    }
+    /* Something else under the copy's name, or the name it is written as, stops every pack. The card
+       names it, and it stays. Failing before: "Choose a file with a different name.", which can't help. */
+    for (int i = 0; i < 2; ++i) {
+        const char *there = i ? writing : path;
+        char inner[NK_MAX_PATH];
+        assert(nk_platform_mkdir_p(there));
+        test_content_uri_path(inner, there, "mine.txt");
+        write_text_file(inner, "mine");
+        test_texpack_zip_refused(app, mine, there);
+        assert(nk_platform_file_exists(inner));
+        test_texpack_zip_refused(app, mine, " is in the way and Nakagawa did not make it. Delete it, "
+                                            "then try again.");
+        assert(nk_platform_remove_tree(there, NULL));
+#if !defined(_WIN32)
+        assert(symlink(mine_bad, there) == 0);
+        test_texpack_zip_refused(app, mine, " is in the way and Nakagawa did not make it. Delete it, "
+                                            "then try again.");
+        assert(nk_platform_file_exists(mine_bad) && !nk_platform_path_missing(there) && remove(there) == 0);
+#endif
+    }
+    assert(test_texpack_zip_add(app, mine, &error));
     assert(remove(mine) == 0 && remove(mine_bad) == 0);
     /* A crash's copy does not stop the next one. */
     write_text_file(path, "half a pack");

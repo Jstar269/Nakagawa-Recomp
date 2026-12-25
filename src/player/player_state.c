@@ -5238,7 +5238,14 @@ bool player_texpack_zip_run(const PlayerTexpackZipJob *job, char copy_path[NK_MA
         return texpack_zip_refuse(error, in_use ? NK_UI_STR(TEXPACK_ZIP_BUSY)
                                                 : NK_UI_STR(TEXPACK_ZIP_NOT_SAVED), NULL);
     }
-    if (texpack_zip_copy_and_check(job, copy_path, error)) return true;
+    char in_the_way[NK_MAX_PATH];
+    if (player_stage_inbox_blocked(job->dest_dir, in_the_way)) {
+        char message[sizeof(error->message)];
+        snprintf(message, sizeof(message), NK_UI_STR(UPDATE_INSTALL_LEFTOVER_BODY), in_the_way);
+        (void)texpack_zip_refuse(error, message, NULL);
+    } else if (texpack_zip_copy_and_check(job, copy_path, error)) {
+        return true;
+    }
     player_stage_release_inbox(*inbox);
     *inbox = NULL;
     return false;

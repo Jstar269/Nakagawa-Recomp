@@ -1888,6 +1888,13 @@ bool player_stage_clear_inbox(const char *dir) {
     return inbox != NULL;
 }
 
+bool player_stage_inbox_blocked(const char *dir, char path[NK_MAX_PATH]) {
+    return (stage_title_join(path, NK_MAX_PATH, dir, PLAYER_STAGE_INBOX_COPY) &&
+            !nk_platform_path_missing(path)) ||
+           (stage_title_join(path, NK_MAX_PATH, dir, "." PLAYER_STAGE_INBOX_COPY ".tmp") &&
+            !nk_platform_path_missing(path));
+}
+
 bool player_stage_is_inbox_copy(const char *dir, const char *path) {
     char copy[NK_MAX_PATH], temp[NK_MAX_PATH];
     return (stage_title_join(copy, sizeof(copy), dir, PLAYER_STAGE_INBOX_COPY) &&

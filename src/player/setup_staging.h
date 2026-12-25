@@ -180,6 +180,10 @@ void player_stage_release_inbox(PlayerStageInbox *inbox);
 /* Deletes the copy a crash left in such a folder, unless a job has it. True when no copy is there;
  * false when the folder is in use or the copy could not be removed. */
 bool player_stage_clear_inbox(const char *dir);
+/* Whether something else lies in a taken folder under the copy's name, or the name it is written as, so
+ * that no copy can be made: a folder, a link or, on Windows, a file in another spelling. The sweep left
+ * it, so Nakagawa did not make it. `path` gets its full path. */
+bool player_stage_inbox_blocked(const char *dir, char path[NK_MAX_PATH]);
 /* Whether `path` is the copy in such a folder, whole or still being written, by whatever name. */
 bool player_stage_is_inbox_copy(const char *dir, const char *path);
 #ifdef NK_PLAYER_STATE_TEST_SEAMS
