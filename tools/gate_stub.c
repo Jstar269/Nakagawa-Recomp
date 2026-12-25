@@ -258,7 +258,6 @@ void     gui_pause_leave(void) {}
 /* Nor a menu over a running game (recomp.h). */
 int      gui_running_menu_open(int source) { (void)source; return 0; }
 void     gui_running_menu_frame(void) {}
-int      gui_running_menu_is_open(void) { return 0; }
 /* No network code, so never in a room or an online session (hle_network.c). */
 int      sr_net_in_room(void) { return 0; }
 int      sr_hle_net_online_session(void) { return 0; }

@@ -275,8 +275,6 @@ SrPauseFrame gui_pause_frame(void) {{ return SR_PAUSE_FRAME_RESUME; }}
 void gui_pause_leave(void) {{}}
 int gui_running_menu_open(SrPauseSource source) {{ (void)source; return 0; }}
 void gui_running_menu_frame(void) {{}}
-static int g_running_menu = 0;
-int gui_running_menu_is_open(void) {{ return g_running_menu; }}
 /* No ad hoc session (hle_network.c), so no room, but for the "pause_host" mode. */
 static int g_in_room = 0;
 int sr_net_in_room(void) {{ return g_in_room; }}
@@ -835,7 +833,7 @@ int main(int argc, char **argv) {{
 
     if (strcmp(mode, "pause_host") == 0) {{
         /* #5853: with a presenter the scheduler's host has the menu over a running game, and the
-         * game goes on in a room and until that menu closes, and stands otherwise. */
+         * game goes on in a room, and only there: a menu left open after it asks for a pause. */
         if (argc < 3) return 137;
         g_pause_presenter = 1;
         char *argv_fake[] = {{
@@ -850,12 +848,9 @@ int main(int argc, char **argv) {{
             fprintf(stderr, "the pause host lacks the menu over a running game or the online session\\n");
             return 138;
         }}
-        for (int i = 0; i < 4; i++) {{
-            g_in_room = i & 1;
-            g_running_menu = i >> 1;
-            if (!host->game_goes_on() != (i == 0)) {{
-                fprintf(stderr, "game_goes_on is wrong: in a room %d, menu open %d\\n",
-                        g_in_room, g_running_menu);
+        for (g_in_room = 0; g_in_room < 2; g_in_room++) {{
+            if (!host->game_goes_on() != !g_in_room) {{
+                fprintf(stderr, "game_goes_on is wrong: in a room %d\\n", g_in_room);
                 return 139;
             }}
         }}

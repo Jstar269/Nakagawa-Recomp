@@ -923,7 +923,7 @@ The SETTINGS tab (#1302) has two cards. GAME contains Resolution, VSync, Game fu
 Auto save backups (Off or 1–20 backups per game), Performance mode and Pause in background (#5865,
 `pause_in_background` in `settings.json`, off by default, not shown on Android). The last opens the pause menu when the
 player goes to another window, one on a second screen included, but never while the game is in an Online or Local
-play session, in a room or looking for one. LAUNCHER AND SOUND contains Game volume, Launcher fullscreen,
+play session, in a room or looking for one; when that ends and the player is still away, it opens then. LAUNCHER AND SOUND contains Game volume, Launcher fullscreen,
 Accessibility, Menu sounds, Controls, Check for updates, Launcher music, Music volume and Game page music, then
 the controller and saves folder captions. CHECK FOR UPDATES opens the Updates card and asks GitHub
 (see [network use](SETUP.md#network-use)). Left and Right go to the row beside in the other card, which each

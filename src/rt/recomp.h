@@ -2792,10 +2792,10 @@ int          gui_pause_busy_reason(void);
 void         gui_pause_enter(void);
 SrPauseFrame gui_pause_frame(void);
 void         gui_pause_leave(void);
-/* The same menu over a running game (SrPauseHost.menu_open and menu_frame), and whether it is open. */
+/* The same menu over a running game (SrPauseHost.menu_open and menu_frame).
+ * menu_frame asks for a pause in the menu's place once sr_net_in_room answers 0. */
 int          gui_running_menu_open(SrPauseSource source);
 void         gui_running_menu_frame(void);
-int          gui_running_menu_is_open(void);
 /* A player quit request notifies the guest's registered exit callback (src/rt/hle.c, #1392).
  * sr_exit_request_quit returns 1 while the guest has its bounded window to call
  * sceKernelExitGame, 0 when the player should exit now; sr_exit_request_expired is 1 once that

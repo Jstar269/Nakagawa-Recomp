@@ -72,10 +72,6 @@ static void driver_peak_stats_to_ace(void) {
     ace_set_peak_stats(pushes, frames, limited, min_gain);
 }
 
-/* In a room the menu opens over the running game (#5853). A room that ends while the menu is open
- * forces no pause: the game goes on until the player closes the menu. */
-static int driver_game_goes_on(void) { return sr_net_in_room() || gui_running_menu_is_open(); }
-
 /* The window's overlay callbacks join once gui_init has a presenter that can draw it. */
 static SrPauseHost s_driver_pause_host = {
     .audio_enter = sr_audio_pause_enter,
@@ -1008,7 +1004,7 @@ have_image:;
         s_driver_pause_host.enter = gui_pause_enter;
         s_driver_pause_host.frame = gui_pause_frame;
         s_driver_pause_host.leave = gui_pause_leave;
-        s_driver_pause_host.game_goes_on = driver_game_goes_on;
+        s_driver_pause_host.game_goes_on = sr_net_in_room;   /* the menu over the running game (#5853) */
         s_driver_pause_host.menu_open = gui_running_menu_open;
         s_driver_pause_host.menu_frame = gui_running_menu_frame;
         s_driver_pause_host.online_session = sr_hle_net_online_session;
