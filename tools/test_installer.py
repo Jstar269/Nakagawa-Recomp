@@ -124,7 +124,8 @@ class InstallerScriptTests(unittest.TestCase):
         The names are those of Inno Setup's own help (verify_installer.PROGRAM_START_FUNCTIONS)."""
         names = ("Exec", "ExecAsOriginalUser", "ExecWithNativeSysDir", "ExecAndLogOutput",
                  "ExecAndLogOutputWithNativeSysDir", "ExecAndCaptureOutput", "ExecAndCaptureOutputWithNativeSysDir",
-                 "ShellExec", "ShellExecAsOriginalUser", "ExecAndGetFirstLine")
+                 "ShellExec", "ShellExecAsOriginalUser", "ExecAndGetFirstLine",
+                 "RegisterServer", "UnregisterServer")  # these two start regsvr32.exe
         self.assertEqual(sorted(verify_installer.PROGRAM_START_FUNCTIONS), sorted(names))
         for name in names:
             with self.subTest(name=name):
@@ -141,6 +142,7 @@ class InstallerScriptTests(unittest.TestCase):
     def test_the_egress_check_leaves_names_that_only_look_alike(self):
         for snippet in ("NotExec('a.exe');", "MyShellExec('a.exe');", "ExecuteStep(1);", "ExecutableName('a');",
                         "ExecAsOriginalUserAllowed(1);", "ExecAndLogOutputs(1);", "Last_Exec(1);", "ShellExecute2(1);",
+                        "RegisterServerName('a');", "PreregisterServer(1);",
                         "Exec := 1;", "Log('ExecAsOriginalUser is not used');", "ExpandConstant('{app}');"):
             with self.subTest(snippet=snippet):
                 self.assertEqual(verify_installer.egress_findings(f"[Code]\nbegin\n  {snippet}\nend;\n"), [])
@@ -148,6 +150,7 @@ class InstallerScriptTests(unittest.TestCase):
     def test_the_program_start_list_is_of_the_pinned_inno_setup(self):
         self.assertEqual(verify_installer.PROGRAM_START_VERSION, _lock()["version"],
                          "read the new version's ISHelp/isxfunc.xml and ispp.xml for functions that start a program, "
+                         "and look for CreateProcess in its Projects/Src, "
                          "then update PROGRAM_START_FUNCTIONS and PROGRAM_START_VERSION")
 
     def test_the_app_id_is_the_one_the_verifier_and_upgrades_rely_on(self):

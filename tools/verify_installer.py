@@ -131,7 +131,8 @@ def upgrade_problems(package_dir: Path, dest: Path) -> list[str]:
 
 
 #: Every function that starts a program, from the help of Inno Setup ``PROGRAM_START_VERSION`` (ISHelp/isxfunc.xml
-#: and, for the last one, the preprocessor's ISHelp/ispp.xml). A new Inno Setup may add one: read its help again.
+#: and, for ``ExecAndGetFirstLine``, the preprocessor's ISHelp/ispp.xml). The last two start regsvr32.exe; their help
+#: does not say so, Inno's source does (Projects/Src/Setup.RegDLL.pas). A new Inno Setup may add one: look again.
 PROGRAM_START_VERSION = "7.1.1"
 PROGRAM_START_FUNCTIONS = (
     "Exec", "ExecAsOriginalUser", "ExecWithNativeSysDir",
@@ -139,6 +140,7 @@ PROGRAM_START_FUNCTIONS = (
     "ExecAndCaptureOutput", "ExecAndCaptureOutputWithNativeSysDir",
     "ShellExec", "ShellExecAsOriginalUser",
     "ExecAndGetFirstLine",
+    "RegisterServer", "UnregisterServer",
 )
 #: A call of one of them in a lowered script. Whole names only: ``NotExec(`` and ``ExecuteStep(`` are others.
 _PROGRAM_START = rf"\b({'|'.join(name.lower() for name in PROGRAM_START_FUNCTIONS)})\s*\("
