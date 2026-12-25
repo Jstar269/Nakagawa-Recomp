@@ -212,7 +212,7 @@ NkUiTextBackend nk_ui_text_fixed(void);
 #define NK_UI_EN_ADD_BUILD_CANCEL "Cancel"
 #define NK_UI_EN_ADD_BUILD_ADD "Add"
 #define NK_UI_EN_UPDATE_QUESTION_TITLE "Tell me when a newer version is out?"
-#define NK_UI_EN_UPDATE_QUESTION_BODY "Nakagawa asks GitHub once each time it starts. You can change this in Settings > Updates."
+#define NK_UI_EN_UPDATE_QUESTION_BODY "Nakagawa checks GitHub when it starts. You can turn this off in Settings."
 #define NK_UI_EN_UPDATE_QUESTION_YES "Yes"
 #define NK_UI_EN_UPDATE_QUESTION_NO "No"
 #define NK_UI_EN_LEAVE_FULL_SCREEN "Leave fullscreen"

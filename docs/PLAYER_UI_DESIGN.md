@@ -621,8 +621,8 @@ an installed build never asks, and no setting turns the question off. Prompt bar
 
 Asked once, over the library, after the nickname prompt (#5840; when it opens:
 [`ONLINE_FEATURES.md`](ONLINE_FEATURES.md#update-check)). The Stop game card's shape: the title "Tell me when a newer
-version is out?", one `BODY_S` line in `paper` ("Nakagawa asks GitHub once each time it starts. You can change this in
-Settings > Updates."), then YES (primary, the first focus) and NO. Back and closing the window are NO. Another view
+version is out?", one `BODY_S` line in `paper` ("Nakagawa checks GitHub when it starts. You can turn this off in
+Settings."), then YES (primary, the first focus) and NO. Back and closing the window are NO. Another view
 over the library takes the question down unanswered, and it comes back with the library. A press made before the card
 was drawn does not answer it. Prompt bar: MOVE, SELECT, NO.
 

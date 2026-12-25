@@ -83,7 +83,8 @@ already are.
   When on, the player asks once at start. A newer version shows one quiet "Version x is out" button on the
   library; a failure is not shown, only logged in the developer log.
 - **The question** "Tell me when a newer version is out?" (#5840) opens once on the library, after the nickname
-  prompt on a first start, and once after an update from a version that did not ask it. Yes turns Check at start on
+  prompt on a first start, and once after an update from a version that did not ask it. Under it stands "Nakagawa
+  checks GitHub when it starts. You can turn this off in Settings." Yes turns Check at start on
   and checks right away. No, Back and closing the window leave it off. Nothing connects before the answer.
   `update_question_asked` in `settings.json` records that it was answered, or that Check at start was used. It does
   not open while Check at start is on, while a game or a build runs, or where the player cannot check for updates
