@@ -1484,6 +1484,8 @@ static void player_go_back(PlayerApp *app, SDL_Window *window, bool *running,
         player_app_close_enhanced_page(app);
     } else if (app->active_view == VIEW_DEVELOPER_LOG) {
         player_app_close_developer_log(app);
+    } else if (app->active_view == VIEW_ERROR) {
+        player_app_error_back(app);
     } else if (!player_view_is_library(app->active_view)) {
         player_app_set_view(app, VIEW_LIBRARY);
     } else if (from_keyboard) {
@@ -3944,9 +3946,9 @@ static void player_ui_nk_apply_action(PlayerRun *run, PlayerApp *app,
         return;
     }
     if (action->kind == PLAYER_UI_ACTION_ERROR_RETRY) {
-        /* Restart game or Try again: the same launch and build the Library
-           runs. A game that has left the library returns there. */
-        if (!player_app_retry_from_error(app)) player_app_set_view(app, VIEW_LIBRARY);
+        /* Restart game or Try again: the same launch and build the Library runs. What it
+           shows stays: a new card, or the one that says the game has left the library. */
+        (void)player_app_retry_from_error(app);
         return;
     }
     if (action->kind == PLAYER_UI_ACTION_ERROR_COPY) {

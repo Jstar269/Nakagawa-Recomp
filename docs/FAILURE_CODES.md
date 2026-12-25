@@ -440,7 +440,7 @@ Do not rename, remove or rewrite modules in the original image.
 | `HOMEBREW_KEPT_COPY_NOT_DELETED` | player | **Delete kept copy** could not remove a homebrew program's kept copy; the message says why. |
 | `INSTALL_CANCELLED` | player | The prerequisite install was cancelled. |
 | `INTERNAL_ERROR` | decrypt, disc, player | A C engine returned a result it has no name for. This is a defect in Nakagawa. |
-| `LIBRARY_TITLE_NOT_FOUND` | player | A disc's add to the library reported success, but its title could not be found there afterward, so the game was not started. |
+| `LIBRARY_TITLE_NOT_FOUND` | player | A disc's add to the library reported success, but its title could not be found there afterward, so the game was not started. Also shown when **Try again** or **Restart game** on an error card is chosen after the game has left the library. |
 | `LIBRARY_WRITE_FAILED` | player | The library could not be saved. |
 | `LINK_OPEN_FAILED` | player | A web link could not be opened in the browser. |
 | `MANIFEST_INVALID` | player | A prerequisite's pinned download entry (URL, size or SHA-256) is invalid. |

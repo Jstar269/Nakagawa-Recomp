@@ -1900,9 +1900,12 @@ void player_ui_test_prepare_app(PlayerUiTest *t, PlayerApp *app) {
                      "TEST80009");
             (void)player_app_prereq_resume_build(app);
         } else {
+            /* Raised over PSP fonts, the card goes back there (#5556). */
+            bool fonts = app->active_view == VIEW_PSP_FONTS;
             player_app_set_error(app, t->error_code, t->error_code,
                                  "Synthetic UI regression error state.",
-                                 "Back to library", VIEW_LIBRARY);
+                                 fonts ? "Back" : "Back to library",
+                                 fonts ? VIEW_PSP_FONTS : VIEW_LIBRARY);
         }
     }
 }
