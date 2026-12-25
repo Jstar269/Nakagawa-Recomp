@@ -212,8 +212,11 @@ the innermost first, each to show what the one inside it shows of the control. A
 it, such as its card (`nk_ui_focus_shows`): focus moved to it then shows the whole element where it fits, else the
 control and as much of the element above it as fits. What lies above a page's first
 control takes no focus, so a move or Tab to that control shows the page's top with it when both fit, and Up from there,
-whether it leaves the page or finds nothing, scrolls the page to its top (#5337). A click shows the control alone, so
-it stays under the pointer. A move is judged on the layout
+whether it leaves the page or finds nothing, scrolls the page to its top (#5337). A click never moves a page whose
+control is whole in view, though the ring around it is cut (`nk_ui_focus_press`), and a layout that moves the control
+after it, as a card that appears above does, is followed so the control stays under the pointer (#4833), or whole in
+view where the same layout made the view too short for that (a window or text size change); a control the
+edge cuts is shown alone. A move is judged on the layout
 before it, and a page that describes its focused control changes height with the focus, so the two layouts after a
 focus change bring the focused control into view again where they put it (`NK_UI_FOCUS_REVEAL_FRAMES`). Later, a
 page can still change shape under the focused control on its own (a card appears above it, or a library refresh
@@ -222,6 +225,16 @@ view is scrolled back into view, focus unchanged, while one the user scrolled aw
 When the focused control itself goes (a card replaced or removed under it) or turns off, focus falls back to the
 page's default control, else its first one that is not destructive, and that control is scrolled into view as a
 move would scroll it.
+
+A page opens at its top, its first line in view, whichever control its first focus is on (#4817): when the page
+changes, the player calls `nk_ui_open_page`, which puts every container at its top and leaves the first focus where
+it is, below the edge or not, until the user moves or presses. Coming back to a page is the exception: the control the
+user left it by is scrolled into view (`nk_ui_focus_return`). What goes on below the edge shows a scroll bar, a card
+page's card included. A card page whose buttons would lie under the edge keeps them in a foot that does not scroll
+(`scr_flow_begin_footed`, `scr_flow_foot`), and Down takes each row of the card, cut off or not, before the foot. The
+running build's card is the one page that opens elsewhere: it follows its newest line of output.
+Page Up and Page Down (the pad's triggers) scroll a card page's card where the page has no other use for them.
+
 The pad's right stick scrolls without moving focus, up to 1200 px a second in proportion to the push
 (`NK_UI_EV_SCROLL`): the innermost container around the focused control that has room that way, or the largest one on
 the screen when the focus is in none that scrolls, and never a page behind a card. The next move brings the focus back
@@ -282,7 +295,7 @@ not from constants. At a larger text size:
   would not fit beside it (the tab names the page);
 - the prompt bar's hint ends in an ellipsis in the room the prompts leave;
 - a page body (Library, title page, Settings, About) or a flow card taller than the room between the bars scrolls
-  there, and a control taking focus scrolls into view. The title page's body scrolls at any text size, because what
+  there, over the card's foot where it has one, and a control taking focus scrolls into view. The title page's body scrolls at any text size, because what
   a game's page shows varies (#2245); the screen tests check that its fullest form scrolls at 1280x720 with the
   prompt bar whole.
 
@@ -581,7 +594,9 @@ untested one included, has no such line. Building stays possible (#5355).
 One action row on the column's left edge has 52 px buttons (the primary action, PLAY when
 the package is ready, STARTING… while the launch starts, STOP GAME while a game runs, PLAY MODE beside it
 for a game with Ace, then SAVES (the
-[Saves](#saves-built) dialog), CHEATS for a disc the user added (the [Cheats](#cheats-built) dialog) and BACK), and the WHAT TO EXPECT card. A game nothing is known about (no record, no words, no tier) has no card: one `BODY_S` `muted`
+[Saves](#saves-built) dialog), CHEATS for a disc the user added (the [Cheats](#cheats-built) dialog) and BACK) and,
+last and 44 px, BUILD FOR ANDROID (EXPERIMENTAL) on a PC (the [Build for Android](#build-for-android-built) dialog),
+which shows there without scrolling (#4915), and the WHAT TO EXPECT card. A game nothing is known about (no record, no words, no tier) has no card: one `BODY_S` `muted`
 line right under the action row says "No test results yet. This game may not start.", except while the game runs
 (#4320). The card's eyebrow carries a player tier chip (PERFECT and PLAYABLE `ready`, IN-GAME
 and MENU `info`, TITLE SCREEN `warning`, WON'T BOOT `error`; no chip for a result without a tier). Below it come
@@ -599,8 +614,7 @@ original game as released ([ENHANCEMENT_CONTRACT.md](ENHANCEMENT_CONTRACT.md#9-d
 section 9). When the switch is saved on but the package is gone, the card stays and says why in `error`, and the
 primary action reads ENHANCEMENT UNAVAILABLE. A package file for this game that is not used has one `BODY_S` `warning`
 line at the end of the card, which says why; it never blocks the game (#4965). Under the cards, one row that wraps at a larger text size: ADD TO
-STEAM (the [Add to Steam](#add-to-steam-built) dialog), BUILD FOR ANDROID (EXPERIMENTAL) (the
-[Build for Android](#build-for-android-built) dialog, on a PC), REPORT A PROBLEM, and REMOVE FROM LIBRARY (a `DANGER`
+STEAM (the [Add to Steam](#add-to-steam-built) dialog), REPORT A PROBLEM, and REMOVE FROM LIBRARY (a `DANGER`
 button). ADD TO STEAM, BUILD FOR ANDROID and REMOVE FROM LIBRARY are for a disc the user added and are left off the showcase demos;
 ADD TO STEAM is also left off a disc whose ID is not letters, digits, `-` and `_`, which a shortcut cannot name.
 REMOVE FROM LIBRARY is also left off while that game starts or runs, a package builds or a disc is being copied.
@@ -763,7 +777,7 @@ only that sentence in `warning` and BACK. Back closes the card. Prompt bar: MOVE
 
 ### Build for Android (built)
 
-BUILD FOR ANDROID (EXPERIMENTAL) on the title page, after ADD TO STEAM, opens a flow card, 640 px wide, over it
+BUILD FOR ANDROID (EXPERIMENTAL) on the title page, last in the action row, opens a flow card, 640 px wide, over it
 (#3956). It is offered for a disc the user added, on a PC; the Android app has no such button. The build is
 [`nk_cli.py build-package --target android`](ANDROID_DEVELOPMENT.md#build-the-package-on-the-pc-experimental), the
 stock package only, written to `<user data>/exports/android/<DISC_ID>`. The eyebrow is BUILD FOR ANDROID
@@ -788,8 +802,10 @@ the library when the game has left it. The build never shows the PC build's card
 or joins the build queue; a build tools download it needs comes first, and the build for Android starts when it ends.
 When it is written, a card leads the dialog, right under the game's name and in place of the line about what the
 build makes, so its steps are on screen at 150 % text in the minimum window: ANDROID BUILD READY in `LABEL_S`
-`ready`, the export's folder in `DATA`, how to put it on the device (copy its `.nkandroid` file there and choose
-Choose exported file on the game's page, then Import and play), and a small OPEN FOLDER button, which then has the focus. The APK box and the buttons follow it. A refusal is one `warning` line with what the build said, then
+`ready`, OPEN FOLDER (`PRIMARY`, which then has the focus) and SHOW MORE, then three numbered `BODY_S` steps (copy
+the `.nkandroid` file to the device, open the game there, use Choose exported file and then Import and play). SHOW
+MORE adds the export's folder, whole, in `DATA`, and becomes SHOW LESS (#5359). The APK box follows, and the row of
+buttons stays in the card's foot. A refusal is one `warning` line over the buttons with what the build said, then
 where its log is (`logs/build_<DISC_ID>_android.log`), with BUILD focused to try again.
 
 Without the Android NDK (`ANDROID_NDK_MISSING`, or `ANDROID_NDK_UNUSABLE` for one that doesn't run) the card is one

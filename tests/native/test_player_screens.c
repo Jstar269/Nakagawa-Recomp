@@ -485,6 +485,8 @@ typedef enum { FLOW_NONE = 0, FLOW_BUILD, FLOW_BUILT, FLOW_BUILD_PARTS, FLOW_CON
 
 /* Which notice state FLOW_PAGE_TITLE_INBOX draws (0: the steps; 1 to 7: the others). */
 static int g_inbox_case = 0;
+/* FLOW_PAGE_ANDROID_READY with Show more pressed. */
+static bool g_android_more = false;
 /* FLOW_PAGE_TITLE_ANDROID_FILE: the page while an exported file is being added. */
 static bool g_android_file_working = false;
 #define INBOX_CASES 8
@@ -532,6 +534,8 @@ static void test_achievements_card_and_sign_in(void);
 static unsigned g_online_play_card_ports[2] = {0u, 0u};
 /* The server editor with a refused Done, and why (FLOW_NICKNAME_REFUSED). */
 static const char *g_server_refused_reason = NULL;
+/* The editor that refused it: the server's (with the reason above), Local play's address, or the port offset. */
+static enum { REFUSED_SERVER, REFUSED_ADDRESS, REFUSED_PORT } g_refused_editor = REFUSED_SERVER;
 /* The notice on Settings > Build tools and cache, or NULL for the shared-library one. */
 static const char *g_build_cache_notice = NULL;
 /* The notice New console ID leaves on the Online play page (#1139), or NULL for none. */
@@ -1924,6 +1928,7 @@ static PlayerUiAction draw_page_case(NkUi *ui, FlowCase which) {
             android.stage = PLAYER_UI_ANDROID_READY;
             android.folder = "D:\\Games\\Nakagawa portable copy\\Nakagawa data\\exports"
                              "\\android\\TEST00005";
+            android.more = g_android_more;
         } else if (which == FLOW_PAGE_ANDROID_FAILED) {
             android.stage = PLAYER_UI_ANDROID_FAILED;
             android.problem = "the APK has no libSDL3.so for arm64-v8a, so the game can't be "
@@ -2051,6 +2056,8 @@ static PlayerUiAction draw_page_case(NkUi *ui, FlowCase which) {
 #define ERROR_SENTENCE_PATH \
     "C:/synthetic/work/nakagawa-data/cache/build-locks/" \
     "build-package-synthetic-title-0123456789.lock"
+/* The path the sentence ends with instead, when a test sets one. */
+static const char *g_error_sentence_path = NULL;
 
 static const char *error_long_reason(size_t bytes) {
     static char reasons[2][2100];
@@ -2105,8 +2112,11 @@ static PlayerUiAction draw_flow_case(NkUi *ui, FlowCase which) {
         nickname.keyboard = &keyboard;
         nickname.current = "Player";
         nickname.refused = which == FLOW_NICKNAME_REFUSED;
-        if (nickname.refused && g_server_refused_reason != NULL) {
+        if (nickname.refused && g_refused_editor == REFUSED_PORT) {
+            nickname.port_mode = true;
+        } else if (nickname.refused && g_server_refused_reason != NULL) {
             nickname.server_mode = true;
+            nickname.local_play_mode = g_refused_editor == REFUSED_ADDRESS;
             nickname.refused_reason = g_server_refused_reason;
         }
         nickname.logical_width = g_flow_width;
@@ -2262,12 +2272,15 @@ static PlayerUiAction draw_flow_case(NkUi *ui, FlowCase which) {
         /* #5404: the sentence itself ends with a path, on the narrow card and on the wider one
            a Details box gets. Synthetic text, no real folder. */
         PlayerUiErrorModel error;
+        static char sentence[640];
+        (void)snprintf(sentence, sizeof(sentence),
+                       "A synthetic lock could not be checked, so no files were removed. When no "
+                       "build is running, delete this lock file, then try again: %s",
+                       g_error_sentence_path != NULL ? g_error_sentence_path : ERROR_SENTENCE_PATH);
         memset(&error, 0, sizeof(error));
         error.badge = "Problem";
         error.title = "The build tools were not removed";
-        error.message = "A synthetic lock could not be checked, so no files were removed. When no "
-                        "build is running, delete this lock file, then try again: "
-                        ERROR_SENTENCE_PATH;
+        error.message = sentence;
         error.details = which == FLOW_ERROR_SENTENCE_PATH_DETAILS ? "Synthetic details." : NULL;
         error.recovery_label = "Back to library";
         error.logical_width = g_flow_width;
@@ -3692,6 +3705,13 @@ static bool flow_row_sentence_is_beside_button(FlowCase which, NkUiId button_id,
     return beside;
 }
 
+/* The dialog card of the page drawn last: the frame around a card with a foot, else the card,
+   which is then what scrolls. */
+static NkUiId flow_card_id(const NkUi *ui) {
+    NkUiRect frame;
+    return nk_ui_element_rect(ui, FLOW_ID_FRAME, &frame) ? FLOW_ID_FRAME : FLOW_ID_CARD;
+}
+
 static bool flow_case_has_scroll(FlowCase which, int width, int height) {
     NkUi *ui = NULL;
     NkUiScrollState state;
@@ -3701,6 +3721,9 @@ static bool flow_case_has_scroll(FlowCase which, int width, int height) {
     if (ui != NULL) nk_ui_destroy(ui);
     return scrolls;
 }
+
+static bool draw_list_rect_for_id(const NkUiDrawList *draw, NkUiId id, int out[4]);
+static bool flow_case_shows_whole(FlowCase which, int width, int height, const char *needle);
 
 /* #5337: in a window too short for the page, a controller goes down to where the page is
    scrolled and back up until Up moves no more: the page's own start (its title, its heading)
@@ -3753,6 +3776,380 @@ static void test_up_shows_the_top_of_the_page(void) {
         g_flow_width = 1280.0f;
         g_flow_height = 800.0f;
         if (ui != NULL) nk_ui_destroy(ui);
+    }
+    g_flow_text_size_pct = saved_text_size_pct;
+}
+
+/* The window and text sizes the opening pages are checked at. */
+static const struct { int w, h, pct; } k_opening_sizes[] = {
+    {1280, 720, 100}, {1280, 720, 125}, {1280, 720, 150},
+    {960, 540, 100}, {960, 540, 125}, {960, 540, 150}
+};
+
+/* The part of the page `draw` shows that scrolls as a whole: a card page's card, or a page's
+   body. The page before keeps its scroll state for a frame, so what was drawn decides. */
+static NkUiId page_scroller(const NkUi *ui, const NkUiDrawList *draw, NkUiScrollState *state) {
+    static const NkUiId ids[] = {
+        FLOW_ID_CARD, NK_UI_ID(NK_UI_ID_SCREEN_LIBRARY, 0x000020u),
+        NK_UI_ID(NK_UI_ID_SCREEN_TITLE, 0x000020u), NK_UI_ID(NK_UI_ID_SCREEN_ABOUT, 0x000020u),
+        NK_UI_ID(NK_UI_ID_SCREEN_SETTINGS, 0x000020u)
+    };
+    for (size_t i = 0u; i < sizeof(ids) / sizeof(ids[0]); ++i) {
+        for (uint32_t c = 0u; draw != NULL && c < draw->ncmd; ++c) {
+            if (draw->cmd[c].kind == NK_UI_DRAW_SCISSOR_START && draw->cmd[c].element_id == ids[i] &&
+                nk_ui_scroll_state(ui, ids[i], state)) {
+                return ids[i];
+            }
+        }
+    }
+    return 0u;
+}
+
+/* Whether the first line `id` draws is on the window whole; true when the page has no such text. */
+static bool first_line_whole(const NkUiDrawList *draw, NkUiId id) {
+    for (uint32_t i = 0u; draw != NULL && i < draw->ncmd; ++i) {
+        const NkUiDrawCmd *cmd = &draw->cmd[i];
+        if (cmd->kind != NK_UI_DRAW_TEXT || cmd->element_id != id) continue;
+        return cmd->clip[1] == cmd->bounds[1] && cmd->clip[3] == cmd->bounds[3];
+    }
+    return true;
+}
+
+/* #4817: every page opens at its top, whichever of its controls gets the first focus and
+   however far the page before it was scrolled (card pages share one card), on each of its
+   first frames. A page that goes on below the edge draws its scroll bar, and the buttons in a
+   card's foot are in view at rest. */
+static void test_every_page_opens_at_its_top(void) {
+    const int saved_text_size_pct = g_flow_text_size_pct;
+    for (size_t z = 0u; z < sizeof(k_opening_sizes) / sizeof(k_opening_sizes[0]); ++z) {
+        const int w = k_opening_sizes[z].w, h = k_opening_sizes[z].h;
+        const NkUiViewport viewport = launcher_viewport(w, h, 1.0f);
+        const NkUiScale scale = nk_ui_scale_for_viewport(&viewport);
+        g_flow_text_size_pct = k_opening_sizes[z].pct;
+        for (int which = FLOW_BUILD; which < FLOW_COUNT; ++which) {
+            const NkUiDrawList *draw;
+            NkUiScrollState page = {0.0f, 0.0f, 0.0f};
+            NkUiEvent last = {0};
+            NkUiId scroller = 0u, focus = 0u;
+            NkUi *ui = NULL;
+            const char *wrong = NULL;
+            int box[4];
+            /* The last control Tab reaches: the furthest one a page can open on. */
+            (void)flow_case_layout((FlowCase)which, w, h, &ui);
+            CHECK(ui != NULL, "lay the page out");
+            if (ui == NULL) continue;
+            g_flow_width = scale.logical_w;
+            g_flow_height = scale.logical_h;
+            last.type = NK_UI_EV_CYCLE;
+            last.dir = NK_UI_DIR_LEFT;
+            last.down = true;
+            nk_ui_push_event(ui, &last);
+            nk_ui_begin(ui, 0.0);
+            (void)draw_flow_case(ui, (FlowCase)which);
+            (void)end_frame(ui);
+            focus = nk_ui_focused(ui);
+            for (int from = 0; from < 2 && wrong == NULL; ++from) {
+                nk_ui_scroll_to(ui, FLOW_ID_CARD, 1.0e6f);
+                nk_ui_begin(ui, 0.0);
+                (void)draw_flow_case(ui, FLOW_SETTINGS_FONTS);
+                (void)end_frame(ui);
+                nk_ui_scroll_to(ui, FLOW_ID_CARD, 1.0e6f);
+                nk_ui_open_page(ui);
+                for (int frame = 0; frame < 5 && wrong == NULL; ++frame) {
+                    nk_ui_begin(ui, 0.0);
+                    if (frame == 0) nk_ui_focus(ui, from == 0 ? 0u : focus);
+                    (void)draw_flow_case(ui, (FlowCase)which);
+                    draw = end_frame(ui);
+                    scroller = page_scroller(ui, draw, &page);
+                    if (scroller != 0u && page.offset > 0.5f) wrong = "is scrolled";
+                    /* A running build's card follows its newest line of output instead
+                       (test_build_log_follows_newest_line). */
+                    else if (which != FLOW_BUILD && which != FLOW_BUILD_PARTS &&
+                             !first_line_whole(draw, FLOW_ID_TITLE)) wrong = "cuts its title";
+                    else if (scroller != 0u && page.max_offset > 0.5f &&
+                             !draw_list_rect_for_id(draw, nk_ui_child_id(scroller,
+                                                    NK_UI_SCROLLBAR_THUMB_PART), box)) {
+                        wrong = "goes on below the edge with no scroll bar";
+                    } else {
+                        NkUiRect foot, bar;
+                        if (nk_ui_element_rect(ui, FLOW_ID_FOOT, &foot) &&
+                            nk_ui_element_rect(ui, FLOW_ID_PROMPTS, &bar) &&
+                            foot.y + foot.h > bar.y + 0.5f) {
+                            wrong = "has its buttons past the edge";
+                        }
+                    }
+                    if (wrong != NULL) {
+                        fprintf(stderr, "  page %d at %d x %d, %d%% text, frame %d, focus %08X %s "
+                                "(%.1f of %.1f)\n", which, w, h, k_opening_sizes[z].pct, frame + 1,
+                                (unsigned)nk_ui_focused(ui), wrong, (double)page.offset,
+                                (double)page.max_offset);
+                    }
+                }
+                CHECK(wrong == NULL, "a page opens at its top, with a sign of what lies below");
+            }
+            g_flow_width = 1280.0f;
+            g_flow_height = 800.0f;
+            nk_ui_destroy(ui);
+        }
+    }
+    g_flow_text_size_pct = saved_text_size_pct;
+}
+
+/* Draws `which` for `frames` frames in `ui`, laid out before at width x height. */
+static const NkUiDrawList *flow_case_frames(NkUi *ui, FlowCase which, int width, int height,
+                                            int frames) {
+    const NkUiViewport viewport = launcher_viewport(width, height, 1.0f);
+    const NkUiScale scale = nk_ui_scale_for_viewport(&viewport);
+    const NkUiDrawList *draw = NULL;
+    g_flow_width = scale.logical_w;
+    g_flow_height = scale.logical_h;
+    for (int frame = 0; frame < frames; ++frame) {
+        nk_ui_begin(ui, 0.0);
+        (void)draw_flow_case(ui, which);
+        draw = end_frame(ui);
+    }
+    g_flow_width = 1280.0f;
+    g_flow_height = 800.0f;
+    return draw;
+}
+
+/* Whether the control `id` lies whole inside the card of the page drawn last. */
+static bool whole_in_card(const NkUi *ui, NkUiId id, NkUiRect *at, NkUiRect *card) {
+    return nk_ui_element_rect(ui, id, at) && nk_ui_element_rect(ui, flow_card_id(ui), card) &&
+           at->y >= card->y - 0.5f && at->y + at->h <= card->y + card->h + 0.5f;
+}
+
+/* Whether every line `id` draws is whole, from `top` to `bottom` on the window. */
+static bool text_whole_between(const NkUiDrawList *draw, NkUiId id, float top, float bottom) {
+    bool any = false;
+    for (uint32_t i = 0u; draw != NULL && i < draw->ncmd; ++i) {
+        const NkUiDrawCmd *cmd = &draw->cmd[i];
+        if (cmd->kind != NK_UI_DRAW_TEXT || cmd->element_id != id) continue;
+        any = true;
+        if (cmd->clip[1] != cmd->bounds[1] || cmd->clip[3] != cmd->bounds[3] ||
+            (float)cmd->bounds[1] < top - 1.0f || (float)cmd->bounds[3] > bottom + 1.0f) return false;
+    }
+    return any;
+}
+
+/* Why Done was refused is read whole as the editor stands, with what is typed and the keys: the
+   player who pressed Done must not have to scroll to learn why nothing happened (#4817). The
+   longest reason of each editor (nk_adhoc_relay.c). The title stays too, except over the
+   server's longest reason at 150% text. */
+static void test_refused_editor_shows_why(void) {
+    static const struct { const char *name, *reason; int editor; const char *last; } refused[] = {
+        {"nickname", NULL, REFUSED_SERVER, "count more."},
+        {"server", "a port is not a whole number from 1 to 65535 (host:lobby_port or "
+                   "host:lobby_port,data_port)", REFUSED_SERVER, "65535."},
+        {"Local play address", "it is not a home-network address (those start 10., 172.16. to 172.31., "
+                               "192.168. or 169.254.)", REFUSED_ADDRESS, "169.254.)."},
+        {"port offset", NULL, REFUSED_PORT, "65535."}
+    };
+    static const NkUiId whole[] = {
+        FLOW_ID_NICKNAME_FIELD, PLAYER_UI_ID_NICKNAME_KEY_BASE, PLAYER_UI_ID_NICKNAME_SAVE,
+        PLAYER_UI_ID_NICKNAME_SKIP
+    };
+    const int saved_text_size_pct = g_flow_text_size_pct;
+    for (size_t z = 0u; z < sizeof(k_opening_sizes) / sizeof(k_opening_sizes[0]); ++z) {
+        const int w = k_opening_sizes[z].w, h = k_opening_sizes[z].h;
+        const NkUiViewport viewport = launcher_viewport(w, h, 1.0f);
+        const float px = nk_ui_scale_for_viewport(&viewport).density;
+        g_flow_text_size_pct = k_opening_sizes[z].pct;
+        for (size_t e = 0u; e < sizeof(refused) / sizeof(refused[0]); ++e) {
+            static char dump[CASE_DUMP_CAP];
+            NkUiRect card = {0}, bar = {0};
+            const NkUiDrawList *draw;
+            const char *wrong = NULL;
+            NkUi *ui = NULL;
+            g_server_refused_reason = refused[e].reason;
+            g_refused_editor = refused[e].editor;
+            (void)flow_case_layout(FLOW_NICKNAME_REFUSED, w, h, &ui);
+            CHECK(ui != NULL, "lay the refused editor out");
+            if (ui == NULL) continue;
+            draw = flow_case_frames(ui, FLOW_NICKNAME_REFUSED, w, h, 3);
+            if (!nk_ui_element_rect(ui, flow_card_id(ui), &card) ||
+                !nk_ui_element_rect(ui, FLOW_ID_PROMPTS, &bar)) wrong = "has no card";
+            for (size_t i = 0u; i < sizeof(whole) / sizeof(whole[0]) && wrong == NULL; ++i) {
+                NkUiRect at;
+                if (!nk_ui_element_rect(ui, whole[i], &at) || at.y < card.y - 0.5f ||
+                    at.y + at.h > bar.y + 0.5f) wrong = "has its field or keys past the edge";
+            }
+            if (wrong == NULL && !text_whole_between(draw, FLOW_ID_NICKNAME_NOTE, card.y * px, bar.y * px)) {
+                wrong = "cuts why Done was refused";
+            }
+            if (wrong == NULL && (nk_ui_dump(ui, dump, sizeof(dump)) == 0u ||
+                                  strstr(dump, refused[e].last) == NULL)) {
+                wrong = "does not say all of why Done was refused";
+            }
+            if (wrong == NULL && !(refused[e].reason != NULL && refused[e].editor == REFUSED_SERVER &&
+                                   k_opening_sizes[z].pct == 150) &&
+                !first_line_whole(draw, FLOW_ID_TITLE)) wrong = "cuts its title";
+            if (wrong != NULL) {
+                fprintf(stderr, "  the refused %s editor at %d x %d, %d%% text %s\n", refused[e].name, w, h,
+                        k_opening_sizes[z].pct, wrong);
+            }
+            CHECK(wrong == NULL, "a refused Done says why, whole and in view, by the field and the keys");
+            nk_ui_destroy(ui);
+        }
+    }
+    g_server_refused_reason = NULL;
+    g_refused_editor = REFUSED_SERVER;
+    g_flow_text_size_pct = saved_text_size_pct;
+}
+
+/* The last control of every card page comes whole inside its card when the player goes to it,
+   however long the card's text is: an error card with no Details has nothing but the card
+   itself to scroll, as one whose sentence ends with a long path. */
+static void test_last_button_of_a_card_can_be_reached(void) {
+    static char path[361];
+    static const int path_lengths[] = {200, 360};
+    const int saved_text_size_pct = g_flow_text_size_pct;
+    for (size_t z = 0u; z < sizeof(k_opening_sizes) / sizeof(k_opening_sizes[0]); ++z) {
+        const int w = k_opening_sizes[z].w, h = k_opening_sizes[z].h;
+        const int extra = (int)(sizeof(path_lengths) / sizeof(path_lengths[0]));
+        g_flow_text_size_pct = k_opening_sizes[z].pct;
+        for (int which = FLOW_BUILD; which < FLOW_COUNT + extra; ++which) {
+            const FlowCase page = which < FLOW_COUNT ? (FlowCase)which : FLOW_ERROR_SENTENCE_PATH;
+            NkUiEvent last = {0};
+            NkUiRect at = {0}, card = {0};
+            NkUi *ui = NULL;
+            bool whole;
+            if (which >= FLOW_COUNT) {
+                const int length = path_lengths[which - FLOW_COUNT];
+                for (int i = 0; i < length; ++i) path[i] = i % 24 == 23 ? '/' : 'a';
+                path[length] = '\0';
+                g_error_sentence_path = path;
+            }
+            (void)flow_case_layout(page, w, h, &ui);
+            CHECK(ui != NULL, "lay the page out");
+            if (ui != NULL && nk_ui_element_rect(ui, FLOW_ID_CARD, &card)) {
+                last.type = NK_UI_EV_CYCLE;
+                last.dir = NK_UI_DIR_LEFT;
+                last.down = true;
+                nk_ui_push_event(ui, &last);
+                (void)flow_case_frames(ui, page, w, h, 8);
+                /* The top bar's controls, over the card, come last on some pages. */
+                for (int i = 0; i < 8 && nk_ui_element_rect(ui, nk_ui_focused(ui), &at) &&
+                                at.y + at.h <= NK_UI_TOP_BAR_HEIGHT; ++i) {
+                    nk_ui_push_event(ui, &last);
+                    (void)flow_case_frames(ui, page, w, h, 8);
+                }
+                whole = whole_in_card(ui, nk_ui_focused(ui), &at, &card);
+                if (!whole) {
+                    fprintf(stderr, "  page %d at %d x %d, %d%% text: control %08X at %.1f to %.1f, "
+                            "the card ends at %.1f\n", which, w, h, k_opening_sizes[z].pct,
+                            (unsigned)nk_ui_focused(ui), (double)at.y, (double)(at.y + at.h),
+                            (double)(card.y + card.h));
+                }
+                CHECK(whole, "the last button of a card can be brought whole inside it");
+            }
+            g_error_sentence_path = NULL;
+            nk_ui_destroy(ui);
+        }
+    }
+    g_flow_text_size_pct = saved_text_size_pct;
+}
+
+/* An account row pressed with the mouse, then larger text: the card's body gets shorter and its
+   rows move, and the row pressed is still in view. */
+static void test_pressed_row_stays_in_view_at_larger_text(void) {
+    const int saved_text_size_pct = g_flow_text_size_pct;
+    for (NkUiId row = 0u; row < 4u; ++row) {
+        const NkUiId id = PLAYER_UI_ID_STEAM_ACCOUNT_BASE + row;
+        NkUiViewport viewport = launcher_viewport(1280, 720, 1.0f);
+        NkUiEvent press = {0};
+        NkUiRect at = {0}, body = {0};
+        NkUi *ui = NULL;
+        g_flow_text_size_pct = 100;
+        (void)flow_case_layout(FLOW_PAGE_STEAM_ACCOUNTS, 1280, 720, &ui);
+        CHECK(ui != NULL && nk_ui_element_rect(ui, id, &at), "lay the accounts out");
+        if (ui == NULL) return;
+        press.type = NK_UI_EV_POINTER;
+        press.x = at.x + at.w * 0.5f;
+        press.y = at.y + at.h * 0.5f;
+        for (int down = 1; down >= 0; --down) {
+            press.down = down != 0;
+            nk_ui_push_event(ui, &press);
+            (void)flow_case_frames(ui, FLOW_PAGE_STEAM_ACCOUNTS, 1280, 720, 3);
+        }
+        CHECK(nk_ui_focused(ui) == id, "the press focuses the account");
+        g_flow_text_size_pct = viewport.text_size_pct = 150;
+        nk_ui_set_viewport(ui, &viewport);
+        (void)flow_case_frames(ui, FLOW_PAGE_STEAM_ACCOUNTS, 1280, 720, 8);
+        CHECK(nk_ui_focused(ui) == id && nk_ui_element_rect(ui, id, &at) &&
+                  nk_ui_element_rect(ui, FLOW_ID_CARD, &body) && at.y >= body.y - 0.5f &&
+                  at.y + at.h <= body.y + body.h + 0.5f,
+              "the account pressed is in view at the larger text");
+        nk_ui_destroy(ui);
+    }
+    g_flow_text_size_pct = saved_text_size_pct;
+}
+
+/* The pages whose text scrolls in a box of its own, and the two the box or the foot was made
+   for: the last button is where it stays from the first frame on, in view (#4837). */
+static void test_card_buttons_stay_put_as_the_page_opens(void) {
+    static const struct { FlowCase which; NkUiId button; } pages[] = {
+        {FLOW_SETTINGS_ONLINE_PLAY_CARD, PLAYER_UI_ID_ONLINE_PLAY_CHANGE_SERVER},
+        {FLOW_SETTINGS_ACHIEVEMENTS_CARD, PLAYER_UI_ID_ACHIEVEMENTS_NOT_NOW},
+        {FLOW_SETTINGS_ONLINE, PLAYER_UI_ID_SETTINGS_BACK},
+        {FLOW_ERROR_REASON_2047, PLAYER_UI_ID_ERROR_COPY},
+        {FLOW_SETTINGS_ACCESSIBILITY, PLAYER_UI_ID_SETTINGS_BACK},
+        {FLOW_SETTINGS_FONTS, PLAYER_UI_ID_SETTINGS_BACK}
+    };
+    const int saved_text_size_pct = g_flow_text_size_pct;
+    for (size_t z = 0u; z < sizeof(k_opening_sizes) / sizeof(k_opening_sizes[0]); ++z) {
+        const int w = k_opening_sizes[z].w, h = k_opening_sizes[z].h;
+        const NkUiViewport viewport = launcher_viewport(w, h, 1.0f);
+        const NkUiScale scale = nk_ui_scale_for_viewport(&viewport);
+        g_flow_text_size_pct = k_opening_sizes[z].pct;
+        for (size_t p = 0u; p < sizeof(pages) / sizeof(pages[0]); ++p) {
+            NkUiRect first = {0}, now = {0}, bar = {0};
+            NkUiScrollState card = {0.0f, 0.0f, 0.0f};
+            bool still = true;
+            NkUi *ui = NULL;
+            (void)flow_case_layout(FLOW_SETTINGS, w, h, &ui);
+            CHECK(ui != NULL, "lay the page before out");
+            if (ui == NULL) continue;
+            g_flow_width = scale.logical_w;
+            g_flow_height = scale.logical_h;
+            nk_ui_open_page(ui);
+            for (int frame = 0; frame < 5 && still; ++frame) {
+                nk_ui_begin(ui, 0.0);
+                if (frame == 0) nk_ui_focus(ui, pages[p].button);
+                (void)draw_flow_case(ui, pages[p].which);
+                (void)end_frame(ui);
+                still = nk_ui_element_rect(ui, pages[p].button, &now) &&
+                        nk_ui_element_rect(ui, FLOW_ID_PROMPTS, &bar) &&
+                        now.y + now.h <= bar.y && nk_ui_scroll_state(ui, FLOW_ID_CARD, &card) &&
+                        card.offset < 0.5f;
+                if (frame == 0) first = now;
+                /* The room a last layout gives is in whole px (scr_flow_text_max). */
+                still = still && fabsf(now.y - first.y) <= 1.0f;
+                if (!still) {
+                    fprintf(stderr, "  page %d at %d x %d, %d%% text: the button at %.1f in frame 1 "
+                            "is at %.1f in frame %d, the card scrolled %.1f\n", (int)pages[p].which,
+                            w, h, k_opening_sizes[z].pct, (double)first.y, (double)now.y,
+                            frame + 1, (double)card.offset);
+                }
+            }
+            CHECK(still, "a card's buttons are in place from its first frame");
+            g_flow_width = 1280.0f;
+            g_flow_height = 800.0f;
+            nk_ui_destroy(ui);
+        }
+    }
+    g_flow_text_size_pct = saved_text_size_pct;
+}
+
+/* The build tools question names the size of the download beside its buttons, in view at every
+   text size however many components it lists (#4817). */
+static void test_download_size_shows_with_its_buttons(void) {
+    const int saved_text_size_pct = g_flow_text_size_pct;
+    for (size_t z = 0u; z < sizeof(k_opening_sizes) / sizeof(k_opening_sizes[0]); ++z) {
+        g_flow_text_size_pct = k_opening_sizes[z].pct;
+        CHECK(flow_case_shows_whole(FLOW_CONSENT_FULL, k_opening_sizes[z].w, k_opening_sizes[z].h,
+                                    "TOTAL 612.0 MB ACROSS 35 COMPONENTS"),
+              "the build tools question shows the download's size as it opens");
     }
     g_flow_text_size_pct = saved_text_size_pct;
 }
@@ -10874,8 +11271,8 @@ static bool online_play_card_reads(int width, int height, int text_pct, bool mus
         page.type = NK_UI_EV_PAGE;
         page.down = true;
         page.dir = NK_UI_DIR_RIGHT;
-        stage = "Page Down";
         if (ok) {
+            stage = "Page Down";
             nk_ui_push_event(ui, &page);
             draw = flow_case_redraw(ui, FLOW_SETTINGS_ONLINE_PLAY_CARD, width, height);
             ok = nk_ui_scroll_state(ui, PLAYER_UI_ID_ONLINE_PLAY_CONSENT_TEXT, &state) &&
@@ -10883,14 +11280,14 @@ static bool online_play_card_reads(int width, int height, int text_pct, bool mus
                  draw_shows(draw, "NOT NOW");
         }
         page.dir = NK_UI_DIR_LEFT;
-        stage = "Page Up";
+        if (ok) stage = "Page Up";
         for (int i = 0; ok && i < 8; ++i) {
             nk_ui_push_event(ui, &page);
             draw = flow_case_redraw(ui, FLOW_SETTINGS_ONLINE_PLAY_CARD, width, height);
         }
         ok = ok && nk_ui_scroll_state(ui, PLAYER_UI_ID_ONLINE_PLAY_CONSENT_TEXT, &state) &&
              state.offset < 0.5f && draw_shows(draw, "Online play lets this game");
-        stage = "wheel";
+        if (ok) stage = "wheel";
         if (ok && nk_ui_element_rect(ui, PLAYER_UI_ID_ONLINE_PLAY_CONSENT_TEXT, &box)) {
             NkUiEvent wheel;
             memset(&wheel, 0, sizeof(wheel));
@@ -11032,7 +11429,7 @@ static bool online_play_console_button_stays_in_view(void) {
             draw = flow_case_redraw(ui, FLOW_SETTINGS_ONLINE_PLAY, 960, 540);
         }
         ok = draw_shows(draw, "New console ID made.") &&
-             nk_ui_element_rect(ui, FLOW_ID_CARD, &card) &&
+             nk_ui_element_rect(ui, flow_card_id(ui), &card) &&
              nk_ui_element_rect(ui, PLAYER_UI_ID_SETTINGS_CONSOLE_ID, &button) &&
              button.y >= card.y - 0.5f && button.y + button.h <= card.y + card.h + 0.5f;
         if (!ok) {
@@ -14861,7 +15258,9 @@ static const SwitchPagePlace k_switch_page_places[] = {
    switch (#4085), a row above them; 0x455C and 0x4565 sit lower again than on origin/main: the
    news switch (#4897) is a new row above them. Enhanced tab 0's rows 0x4544, 0x454C, 0x454F,
    0x4680-0x4682 and 0x4686-0x4688 sit one row lower too: the Picture shape row (#4966), shown
-   while Widescreen Fill is on, is a new row above them. Every other place is origin/main's. */
+   while Widescreen Fill is on, is a new row above them. At 150% Updates' version and release
+   lines, which main ran past the card's edge, wrap onto more lines above its row (#4817).
+   Every other place is origin/main's. */
     {FLOW_CONTROLLER_AIM_ON, -1, 1280, 720, 100, 0x00462Fu, 324, 277, 436, 321},
     {FLOW_CONTROLLER_AIM_ON, -1, 1280, 720, 100, 0x004634u, 324, 427, 436, 471},
     {FLOW_CONTROLLER_AIM_ON, -1, 1280, 720, 100, 0x004635u, 324, 477, 436, 521},
@@ -14982,7 +15381,7 @@ static const SwitchPagePlace k_switch_page_places[] = {
     {FLOW_SETTINGS_ONLINE, -1, 960, 540, 150, 0x60000021u, 195, 60, 765, 486},
     {FLOW_SETTINGS_ONLINE_PLAY, -1, 960, 540, 150, 0x00456Du, 228, 241, 430, 274},
     {FLOW_SETTINGS_ONLINE_PLAY, -1, 960, 540, 150, 0x60000021u, 195, 60, 765, 486},
-    {FLOW_SETTINGS_UPDATES, -1, 960, 540, 150, 0x004522u, 228, 347, 440, 380},
+    {FLOW_SETTINGS_UPDATES, -1, 960, 540, 150, 0x004522u, 228, 413, 440, 446},
     {FLOW_SETTINGS_UPDATES, -1, 960, 540, 150, 0x60000021u, 195, 60, 765, 486},
     {FLOW_SETTINGS_BUILD_CACHE, -1, 960, 540, 150, 0x00451Bu, 153, 241, 403, 274},
     {FLOW_SETTINGS_BUILD_CACHE, -1, 960, 540, 150, 0x60000021u, 120, 60, 840, 486},
@@ -15035,8 +15434,8 @@ static const SwitchPagePlace k_switch_page_places[] = {
     {FLOW_SETTINGS_ONLINE, -1, 640, 480, 150, 0x60000021u, 130, 40, 510, 444},
     {FLOW_SETTINGS_ONLINE_PLAY, -1, 640, 480, 150, 0x00456Du, 152, 177, 289, 199},
     {FLOW_SETTINGS_ONLINE_PLAY, -1, 640, 480, 150, 0x60000021u, 130, 40, 510, 444},
-    {FLOW_SETTINGS_UPDATES, -1, 640, 480, 150, 0x004522u, 152, 282, 296, 304},
-    {FLOW_SETTINGS_UPDATES, -1, 640, 480, 150, 0x60000021u, 130, 91, 510, 393},
+    {FLOW_SETTINGS_UPDATES, -1, 640, 480, 150, 0x004522u, 152, 304, 296, 326},
+    {FLOW_SETTINGS_UPDATES, -1, 640, 480, 150, 0x60000021u, 130, 69, 510, 415},
     {FLOW_SETTINGS_BUILD_CACHE, -1, 640, 480, 150, 0x00451Bu, 102, 167, 272, 189},
     {FLOW_SETTINGS_BUILD_CACHE, -1, 640, 480, 150, 0x60000021u, 80, 46, 560, 438},
     {FLOW_PAGE_CHEATS, -1, 640, 480, 150, 0x004461u, 154, 193, 238, 215},
@@ -15118,7 +15517,8 @@ static void test_switch_pages_keep_main_rows(void) {
         }
         NkUiRect rect = {0};
         int y0 = -1, y1 = -1;
-        if (ui && nk_ui_element_rect(ui, want->id, &rect)) {
+        const NkUiId id = ui && want->id == FLOW_ID_CARD ? flow_card_id(ui) : want->id;
+        if (ui && nk_ui_element_rect(ui, id, &rect)) {
             NkUiPixelRect p = nk_ui_round_rect(rect, density);
             y0 = p.y0;
             y1 = p.y1;
@@ -18634,14 +19034,14 @@ static void test_build_for_android_dialog(void) {
     (void)player_ui_screen_android(ui, &android);
     (void)end_frame(ui);
     (void)dump_frame(ui, dump, sizeof(dump));
-    CHECK(strstr(dump, "ANDROID BUILD READY") != NULL &&
-              /* The dump escapes each backslash. */
-              strstr(dump, "C:\\\\Nakagawa data\\\\exports\\\\android\\\\TEST00005") != NULL,
-          "the result card says the package is ready and where it is");
-    CHECK(dump_says(dump, "Copy the .nkandroid file from here to your device"),
+    /* The dump escapes each backslash. */
+    static const char shown_folder[] = "C:\\\\Nakagawa data\\\\exports\\\\android\\\\TEST00005";
+    CHECK(strstr(dump, "ANDROID BUILD READY") != NULL && strstr(dump, shown_folder) == NULL,
+          "the result card says the package is ready and keeps its folder behind Show more");
+    CHECK(dump_says(dump, "1. Copy the .nkandroid file to your device"),
           "the PC tells the player to copy the one exported file to the device");
     /* Over USB only the one file: the app cannot read folders copied that way (#5535). */
-    CHECK(dump_says(dump, "use Choose exported file, then Import and play.") &&
+    CHECK(dump_says(dump, "3. Use Choose exported file, then Import and play.") &&
               !dump_says(dump, "package-import") && !dump_says(dump, "folders"),
           "the result card says what to choose on the phone, and names no folder to copy");
     CHECK(strstr(dump, "BUILD AGAIN") != NULL, "a built game offers Build again");
@@ -18655,6 +19055,18 @@ static void test_build_for_android_dialog(void) {
     }
     action = activate_android_button(PLAYER_UI_ID_ANDROID_OPEN_FOLDER, &android);
     CHECK(android_op(action) == PLAYER_UI_ANDROID_OP_OPEN_FOLDER, "Open folder shows the export");
+    CHECK(android_default_focus(&android) == PLAYER_UI_ID_ANDROID_OPEN_FOLDER,
+          "and leads the card, with the focus");
+    action = activate_android_button(PLAYER_UI_ID_ANDROID_MORE, &android);
+    CHECK(android_op(action) == PLAYER_UI_ANDROID_OP_MORE, "Show more asks for the folder");
+    android.more = true;
+    nk_ui_begin(ui, 0.0);
+    (void)player_ui_screen_android(ui, &android);
+    (void)end_frame(ui);
+    (void)dump_frame(ui, dump, sizeof(dump));
+    CHECK(strstr(dump, shown_folder) != NULL && strstr(dump, "SHOW LESS") != NULL,
+          "with Show more the card names the folder, and offers Show less");
+    android.more = false;
 
     android.stage = PLAYER_UI_ANDROID_FAILED;
     android.problem = "the APK has no libSDL3.so for arm64-v8a.";
@@ -18707,14 +19119,15 @@ static void test_build_for_android_dialog(void) {
             CHECK(flow_case_fits(cases[i], 960, 540, dump, sizeof(dump)),
                   "Build for Android, its dialog and its results fit the 960 x 540 minimum window");
         }
-        CHECK(flow_case_text_holds(FLOW_PAGE_ANDROID_READY, 960, 540, FLOW_ID_DETAILS + 3u,
+        CHECK(flow_case_text_holds(FLOW_PAGE_ANDROID_READY, 960, 540, FLOW_ID_DETAILS + 6u,
                                    "then Import and play.") &&
                   flow_case_shows(FLOW_PAGE_ANDROID_NDK, 960, 540, "CHECK AGAIN"),
               "at 960 x 540 the copy steps and Check again are on screen");
     }
     {
         /* Review of #3996: at 125% and 150% text the copy steps and Open folder of the
-           result card are on screen as it opens, at the minimum window and at 1280 x 720. */
+           result card are on screen as it opens, at the minimum window and at 1280 x 720, and
+           so are the dialog's own buttons (#5359), with the folder shown too. */
         static const struct { int w; int h; } sizes[] = {{960, 540}, {1280, 720}};
         static const int pcts[] = {125, 150};
         const int saved = g_flow_text_size_pct;
@@ -18730,6 +19143,24 @@ static void test_build_for_android_dialog(void) {
                           flow_case_shows(FLOW_PAGE_ANDROID_READY, sizes[z].w, sizes[z].h,
                                           "OPEN FOLDER"),
                       message);
+                for (int more = 0; more < 2; ++more) {
+                    static const NkUiId buttons[] = {
+                        PLAYER_UI_ID_ANDROID_OPEN_FOLDER, PLAYER_UI_ID_ANDROID_MORE,
+                        PLAYER_UI_ID_ANDROID_CHOOSE, PLAYER_UI_ID_ANDROID_BUILD,
+                        PLAYER_UI_ID_ANDROID_BACK};
+                    const NkUiDrawList *draw;
+                    NkUi *page = NULL;
+                    bool shown = true;
+                    g_android_more = more != 0;
+                    draw = flow_case_layout(FLOW_PAGE_ANDROID_READY, sizes[z].w, sizes[z].h, &page);
+                    for (size_t b = 0u; b < sizeof(buttons) / sizeof(buttons[0]); ++b) {
+                        shown = shown && draw_button_on_screen(draw, buttons[b], sizes[z].w,
+                                                               sizes[z].h);
+                    }
+                    CHECK(shown, "every button of the result card is in view at larger text");
+                    nk_ui_destroy(page);
+                }
+                g_android_more = true; /* the folder below */
                 /* #4224: the export's folder and the APK name read in full, character for
                    character, however the card breaks them: compared exactly, from the runs
                    joined as drawn with every space kept. */
@@ -18742,6 +19173,7 @@ static void test_build_for_android_dialog(void) {
                           FLOW_PAGE_ANDROID_READY, sizes[z].w, sizes[z].h, FLOW_ID_ITEMS + 1u,
                           "nakagawa-android-arm64-synthetic-build-with-a-long-name.apk"),
                       "the result card shows the APK name in full");
+                g_android_more = false;
             }
         }
         /* Review of #4224 (round 2): at 150% text in an 800 x 480 or 1366 x 705 window the
@@ -18750,6 +19182,7 @@ static void test_build_for_android_dialog(void) {
         {
             static const struct { int w; int h; } narrow[] = {{800, 480}, {1366, 705}};
             g_flow_text_size_pct = 150;
+            g_android_more = true;
             for (size_t z = 0u; z < sizeof(narrow) / sizeof(narrow[0]); ++z) {
                 CHECK(flow_case_text_is(
                           FLOW_PAGE_ANDROID_READY, narrow[z].w, narrow[z].h,
@@ -18763,6 +19196,7 @@ static void test_build_for_android_dialog(void) {
                           "nakagawa-android-arm64-synthetic-build-with-a-long-name.apk"),
                       "the wrapped APK name reads exactly, every character in place");
             }
+            g_android_more = false;
         }
         g_flow_text_size_pct = saved;
     }
@@ -18890,6 +19324,7 @@ static void test_android_ready_card_deep_path_and_widths(void) {
         model.stage = PLAYER_UI_ANDROID_READY;
         model.apk_name = "nakagawa-android-arm64-synthetic-build-with-a-long-name.apk";
         model.folder = normal_folder;
+        model.more = true;
         for (size_t z = 0u; z < sizeof(sizes) / sizeof(sizes[0]); ++z) {
             AndroidTestScreen screen;
             const NkUiDrawList *draw;
@@ -18904,7 +19339,7 @@ static void test_android_ready_card_deep_path_and_widths(void) {
                 continue;
             }
             draw = android_test_frames(&screen, &model, 4);
-            card = find_command(draw, FLOW_ID_CARD, NK_UI_DRAW_RECTANGLE, 0u);
+            card = find_command(draw, flow_card_id(screen.ui), NK_UI_DRAW_RECTANGLE, 0u);
             details = find_command(draw, FLOW_ID_DETAILS, NK_UI_DRAW_RECTANGLE, 0u);
             rows = find_command(draw, FLOW_ID_ROWS, NK_UI_DRAW_RECTANGLE, 0u);
             density = screen.scale.density;
@@ -18925,7 +19360,9 @@ static void test_android_ready_card_deep_path_and_widths(void) {
                     if (cmd->kind != NK_UI_DRAW_TEXT ||
                         (cmd->element_id != FLOW_ID_DETAILS + 1u &&
                          cmd->element_id != FLOW_ID_DETAILS + 2u &&
-                         cmd->element_id != FLOW_ID_DETAILS + 3u)) {
+                         cmd->element_id != FLOW_ID_DETAILS + 3u &&
+                         cmd->element_id != FLOW_ID_DETAILS + 5u &&
+                         cmd->element_id != FLOW_ID_DETAILS + 6u)) {
                         continue;
                     }
                     any = true;
@@ -18954,19 +19391,24 @@ static void test_android_ready_card_deep_path_and_widths(void) {
         model.stage = PLAYER_UI_ANDROID_READY;
         model.apk_name = multiword_apk;
         model.folder = deep_folder;
+        model.more = true;
         if (!android_test_open(&screen, 1366, 705, 150)) {
             CHECK(false, "create the deep export path layout");
             return;
         }
         (void)android_test_frames(&screen, &model, 2);
         /* The player gives Open folder focus when the dialog opens on this stage
-           (player_ui_nk.c), which scrolls the card to show it. */
+           (player_ui_nk.c). It leads the card (#5359), so the card stays at its start. */
         nk_ui_focus(screen.ui, PLAYER_UI_ID_ANDROID_OPEN_FOLDER);
         draw = android_test_frames(&screen, &model, 4);
         CHECK(nk_ui_focused(screen.ui) == PLAYER_UI_ID_ANDROID_OPEN_FOLDER &&
                   nk_ui_scroll_state(screen.ui, FLOW_ID_CARD, &state) &&
-                  state.max_offset > 0.5f && state.offset > 0.5f,
-              "revealing Open folder on a 482-byte export path at 1366 x 705 150% starts the card below its first lines");
+                  state.max_offset > 0.5f && state.offset < 0.5f,
+              "Open folder is in view at the start of a card with a 482-byte export path");
+        android_test_push_page(screen.ui, NK_UI_DIR_RIGHT);
+        draw = android_test_frames(&screen, &model, 2);
+        CHECK(nk_ui_scroll_state(screen.ui, FLOW_ID_CARD, &state) && state.offset > 0.5f,
+              "Page Down scrolls the deep export path card");
         for (step = 0; step < 12; ++step) {
             if (nk_ui_scroll_state(screen.ui, FLOW_ID_CARD, &state) && state.offset < 0.5f) break;
             android_test_push_page(screen.ui, NK_UI_DIR_LEFT);
@@ -18975,8 +19417,20 @@ static void test_android_ready_card_deep_path_and_widths(void) {
         draw = android_test_frames(&screen, &model, 1);
         CHECK(nk_ui_scroll_state(screen.ui, FLOW_ID_CARD, &state) && state.offset < 0.5f,
               "Page Up scrolls the deep export path card back to its start");
-        CHECK(draw_text_is(draw, FLOW_ID_DETAILS + 2u, deep_folder),
-              "the deep export path's runs join to the exact path, every character in order");
+        {
+            /* Lines out of view are not drawn: the whole path shows a little further down. */
+            const float room = state.max_offset;
+            bool whole = false;
+            for (float at = 0.0f; at <= room && !whole; at += 8.0f) {
+                nk_ui_scroll_to(screen.ui, FLOW_ID_CARD, at);
+                draw = android_test_frames(&screen, &model, 1);
+                whole = draw_text_is(draw, FLOW_ID_DETAILS + 2u, deep_folder);
+            }
+            CHECK(whole,
+                  "the deep export path's runs join to the exact path, every character in order");
+            nk_ui_scroll_to(screen.ui, FLOW_ID_CARD, 0.0f);
+            draw = android_test_frames(&screen, &model, 1);
+        }
         {
             const NkUiDrawCmd *first = NULL;
             const NkUiTextRun *first_run = NULL;
@@ -19029,6 +19483,65 @@ static void test_android_ready_card_deep_path_and_widths(void) {
                   "after scrolling, every line of the multiword APK name stays inside its padded box, uncut");
         }
         nk_ui_destroy(screen.ui);
+    }
+}
+
+/* #4915: on the game page of a PC, Build for Android shows without scrolling, whether the page
+   offers PLAY or BUILD PACKAGE and with the ENHANCEMENTS card under it. It moves neither, and
+   Remove from library stays the page's last button. */
+static void test_title_shows_build_for_android(void) {
+    static const struct { int w, h; } sizes[] = {{960, 540}, {1280, 720}};
+    static const size_t games[] = {3u, 0u}; /* one to build, one ready to play */
+    for (size_t z = 0u; z < sizeof(sizes) / sizeof(sizes[0]); ++z) {
+        for (size_t g = 0u; g < sizeof(games) / sizeof(games[0]); ++g) {
+            NkUiRect primary[2], android = {0}, remove = {0}, steam = {0};
+            memset(primary, 0, sizeof(primary));
+            for (int offered = 0; offered < 2; ++offered) {
+                AndroidTestScreen screen;
+                PlayerUiTitle fixture = k_titles[games[g]];
+                PlayerUiTitleModel title;
+                const NkUiDrawList *draw = NULL;
+                fixture.can_remove = true;
+                fixture.can_add_to_steam = true;
+                fixture.can_build_for_android = offered != 0;
+                fixture.enhancement_shown = true;
+                fixture.enhancement_enabled = true;
+                if (!android_test_open(&screen, sizes[z].w, sizes[z].h, 100)) {
+                    CHECK(false, "create the game page");
+                    continue;
+                }
+                memset(&title, 0, sizeof(title));
+                title.title = &fixture;
+                title.title_index = games[g];
+                title.cheats_shown = true;
+                title.host = NK_HOST_WINDOWS;
+                title.logical_width = screen.scale.logical_w;
+                title.logical_height = screen.scale.logical_h;
+                for (int frame = 0; frame < 3; ++frame) {
+                    nk_ui_begin(screen.ui, 0.0);
+                    (void)player_ui_screen_title(screen.ui, &title);
+                    draw = end_frame(screen.ui);
+                }
+                CHECK(nk_ui_element_rect(screen.ui, PLAYER_UI_ID_TITLE_PRIMARY, &primary[offered]),
+                      "the page has its main button");
+                CHECK(draw_button_on_screen(draw, PLAYER_UI_ID_TITLE_ANDROID, sizes[z].w,
+                                            sizes[z].h) == (offered != 0),
+                      "Build for Android shows without scrolling where the page offers it");
+                if (offered) {
+                    CHECK(draw_shows(draw, "BUILD FOR ANDROID (EXPERIMENTAL)"),
+                          "and says it is Experimental");
+                    CHECK(nk_ui_element_rect(screen.ui, PLAYER_UI_ID_TITLE_ANDROID, &android) &&
+                              nk_ui_element_rect(screen.ui, PLAYER_UI_ID_TITLE_STEAM, &steam) &&
+                              nk_ui_element_rect(screen.ui, PLAYER_UI_ID_TITLE_REMOVE, &remove) &&
+                              android.y + android.h <= steam.y &&
+                              (remove.y > steam.y || remove.x > steam.x),
+                          "Remove from library stays last");
+                }
+                nk_ui_destroy(screen.ui);
+            }
+            CHECK(same_rect(primary[0], primary[1]),
+                  "Build for Android leaves PLAY and BUILD PACKAGE where they were");
+        }
     }
 }
 
@@ -23381,6 +23894,7 @@ int main(int argc, char **argv) {
     test_add_to_steam_dialog();
     test_build_for_android_dialog();
     test_android_ready_card_deep_path_and_widths();
+    test_title_shows_build_for_android();
     test_wizard_steps_match_the_route();
     test_wizard_chips_hold_their_words();
     test_outcome_lines_take_their_colour();
@@ -23420,6 +23934,12 @@ int main(int argc, char **argv) {
     test_build_log_follows_again_at_the_end();
     test_build_bar_shows_compiled_parts();
     test_up_shows_the_top_of_the_page();
+    test_every_page_opens_at_its_top();
+    test_card_buttons_stay_put_as_the_page_opens();
+    test_refused_editor_shows_why();
+    test_last_button_of_a_card_can_be_reached();
+    test_pressed_row_stays_in_view_at_larger_text();
+    test_download_size_shows_with_its_buttons();
     test_library_demos();
     test_library_render_notices();
     test_title_render_notice_full_text();
