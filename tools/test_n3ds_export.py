@@ -22,7 +22,7 @@ from unittest import mock
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 import nk_cli  # noqa: E402
-from nk_core import n3ds_export  # noqa: E402
+from nk_core import n3ds_export, plain_names  # noqa: E402
 import test_iso_parity  # noqa: E402
 import test_player_package_route as route  # noqa: E402
 from title_codegen_plan import PackageRouteError  # noqa: E402
@@ -268,7 +268,15 @@ class BuildSettingsTests(TemporaryFolderCase):
         names = {"source": root / "src/platform/n3ds/a.c", "rule": root / "mk/lite_3ds.mk",
                  "third_party": root / "third_party/clay/clay.h",
                  "sdl3": self.sdl3 / "lib/libSDL3.a", "header": self.sdl3 / "include/SDL3/SDL.h",
-                 "libctru": devkitpro / "libctru/lib/libctru.a"}
+                 "libctru": devkitpro / "libctru/lib/libctru.a",
+                 "C header": devkitpro / "devkitARM/arm-none-eabi/include/stdio.h",
+                 "C library": devkitpro / "devkitARM/arm-none-eabi/lib/armv6k/fpu/libc.a",
+                 "linker": devkitpro / "devkitARM/arm-none-eabi/bin/ld",
+                 "GCC's library": devkitpro / "devkitARM/lib/gcc/arm-none-eabi/1/libgcc.a",
+                 "compiler": devkitpro / "devkitARM/libexec/gcc/arm-none-eabi/1/cc1",
+                 "driver": devkitpro / "devkitARM/bin/arm-none-eabi-gcc",
+                 "driver on Windows": devkitpro / "devkitARM/bin/arm-none-eabi-gcc.exe",
+                 "packer": devkitpro / "tools/bin/3dsxtool"}
         for path in names.values():
             path.parent.mkdir(parents=True, exist_ok=True)
             path.write_bytes(b"old")
@@ -283,6 +291,38 @@ class BuildSettingsTests(TemporaryFolderCase):
                 now = n3ds_export.input_digest(root, toolchain)
                 self.assertNotEqual(now, last)
                 last = now
+
+    @unittest.skipUnless(WINDOWS, "only a build on Windows gives folders other names")
+    def test_a_folder_with_an_accent_has_one_name_in_every_build(self) -> None:
+        # The build folder keeps the name in its lists of headers: another one compiles all again.
+        user_root, programs = self.work / "Jos\u00e9", self.work / "ProgramData"
+        programs.mkdir()
+        work = n3ds_export.work_root(user_root, "TEST00001")
+        with mock.patch.dict(os.environ, {"ProgramData": str(programs)}), \
+                mock.patch.object(plain_names, "windows_short_path", return_value=None):
+            os.environ.pop("NK_BUILD_ROOT", None)
+            seen = []
+            for _build in range(2):
+                names = plain_names.PlainNames(kept_for=work)
+                self.addCleanup(names.close)
+                seen.append(nk_cli._n3ds_work_folder(user_root, "TEST00001", names))
+                self.assertTrue(os.path.samefile(seen[-1], work))
+                if not _build:  # the second build follows one that was stopped
+                    continue
+                names.close()
+            self.assertEqual(seen[0], seen[1])
+            self.assertFalse(plain_names.needs_plain_name(seen[0].as_posix()))
+            self.assertEqual(list(programs.iterdir()), [])
+
+            # A folder under that name that is not the builder's own is left alone.
+            foreign = programs / seen[0].relative_to(programs).parts[0]
+            write_files(foreign, ["theirs"])
+            names = plain_names.PlainNames(kept_for=work)
+            self.addCleanup(names.close)
+            other = nk_cli._n3ds_work_folder(user_root, "TEST00001", names)
+            self.assertFalse(other.is_relative_to(foreign))
+            self.assertTrue((foreign / "theirs").is_file())
+            names.close()
 
     def test_the_size_refusals_are_known_by_the_makefiles_own_words(self) -> None:
         makefile = (ROOT / "mk" / "lite_3ds.mk").read_text(encoding="utf-8")
@@ -423,7 +463,7 @@ class SdFolderTests(TemporaryFolderCase):
         files = sorted(path.relative_to(destination).as_posix()
                        for path in destination.rglob("*") if path.is_file())
         self.assertEqual(files, [
-            "files.json",
+            "nakagawa-export.json",
             "sd/3ds/TEST00001/TEST00001.3dsx",
             "sd/3ds/nakagawa-lite/TEST00001/disc.iso",
             "sd/3ds/nakagawa-lite/TEST00001/modules/m.prx",
@@ -455,6 +495,123 @@ class SdFolderTests(TemporaryFolderCase):
             with self.assertRaises(OSError):
                 n3ds_export.write_sd_folder(content, destination)
         self.assertTrue((destination / "sd/3ds/TEST00001/TEST00001.3dsx").is_file())
+
+    def test_a_stopped_swap_costs_no_save(self) -> None:
+        destination = self.work / "exports" / "TEST00001"
+        content = self.content()
+        save = "sd/3ds/nakagawa-lite/TEST00001/ms0/save"
+        moved = destination.with_name(".TEST00001.previous-7")
+        write_files(moved, [save])  # put there before the first export, so without its list
+        n3ds_export.write_sd_folder(content, destination)
+        self.assertTrue((destination / save).is_file())
+        self.assertEqual([path.name for path in destination.parent.iterdir()], ["TEST00001"])
+
+        # Now the user makes the folder again before the next build: every build keeps the old one.
+        os.replace(destination, moved)
+        write_files(destination, ["sd/new-save"])
+        for _build in range(3):
+            log: list[str] = []
+            n3ds_export.write_sd_folder(content, destination, log=log.append)
+            self.assertEqual(log, [f"N3DS_EARLIER_EXPORT_KEPT: {moved}"])
+            self.assertTrue((moved / save).is_file())
+            self.assertTrue((destination / "sd/new-save").is_file())
+            self.assertEqual({path.name for path in destination.parent.iterdir()},
+                             {"TEST00001", moved.name})
+
+    def test_a_half_deleted_export_is_never_put_back(self) -> None:
+        destination = self.work / "exports" / "TEST00001"
+        content = self.content()
+        n3ds_export.write_sd_folder(content, destination)
+
+        def stopped(folder: Path, **_options: object) -> None:
+            if ".previous-" in folder.name:
+                raise KeyboardInterrupt
+
+        with mock.patch.object(n3ds_export.shutil, "rmtree", side_effect=stopped), \
+                self.assertRaises(KeyboardInterrupt):
+            n3ds_export.write_sd_folder(content, destination)
+        previous = next(destination.parent.glob(".TEST00001.previous-*"))
+        self.assertTrue((destination / "sd/3ds/TEST00001/TEST00001.3dsx").is_file())
+        write_files(previous, ["sd/half"])
+        os.replace(destination, self.work / "card")  # the user moves the finished one away
+        n3ds_export.write_sd_folder(content, destination)
+        self.assertFalse((destination / "sd/half").exists())
+        self.assertEqual([path.name for path in destination.parent.iterdir()], ["TEST00001"])
+
+    def test_a_build_stopped_after_its_swap_leaves_nothing_for_long(self) -> None:
+        destination = self.work / "exports" / "TEST00001"
+        content = self.content()
+        n3ds_export.write_sd_folder(content, destination)
+        with mock.patch.object(n3ds_export.shutil, "rmtree", side_effect=KeyboardInterrupt), \
+                self.assertRaises(KeyboardInterrupt):
+            n3ds_export.write_sd_folder(content, destination)
+        self.assertEqual(len(list(destination.parent.glob(".TEST00001.previous-*"))), 1)
+        n3ds_export.write_sd_folder(content, destination)
+        self.assertEqual([path.name for path in destination.parent.iterdir()], ["TEST00001"])
+
+    def test_an_export_without_a_mark_is_not_deleted(self) -> None:
+        # The mark cannot be written, on a full disk for example.
+        destination = self.work / "exports" / "TEST00001"
+        content = self.content()
+        write_files(destination, ["sd/save"])
+        with mock.patch.object(n3ds_export.Path, "touch", side_effect=OSError(28, "full")):
+            n3ds_export.write_sd_folder(content, destination)
+        previous = next(destination.parent.glob(".TEST00001.previous-*"))
+        self.assertTrue((previous / "sd/save").is_file())
+        self.assertTrue((destination / "sd/save").is_file())
+
+    def test_an_emptied_export_folder_does_not_stop_the_next_build(self) -> None:
+        destination = self.work / "exports" / "TEST00001"
+        content = self.content()
+        application = destination / "sd/3ds/TEST00001/TEST00001.3dsx"
+        n3ds_export.write_sd_folder(content, destination)
+        os.replace(destination / "sd/3ds", self.work / "card")  # moved to the card, not copied
+        n3ds_export.write_sd_folder(content, destination)
+        self.assertTrue(application.is_file())
+        application.unlink()  # its folder stays, empty
+        n3ds_export.write_sd_folder(content, destination)
+        self.assertTrue(application.is_file())
+
+    def test_a_folder_in_the_place_of_a_new_file_is_named_and_kept(self) -> None:
+        destination = self.work / "exports" / "TEST00001"
+        content = self.content()
+        place = "sd/3ds/nakagawa-lite/TEST00001/program.bin"
+        for own in ("", "/kept"):
+            with self.subTest(own):
+                n3ds_export.write_sd_folder(content, destination)
+                (destination / place).unlink()
+                (destination / place).mkdir()
+                if own:
+                    write_files(destination, [place + own])
+                with self.refused("N3DS_EXPORT_FILE_IN_THE_WAY"):
+                    n3ds_export.write_sd_folder(content, destination)
+                self.assertTrue((destination / (place + own)).exists())
+                os.replace(destination, self.work / f"seen{len(own)}")
+
+    def test_a_deleted_list_makes_no_file_of_ours_the_users(self) -> None:
+        destination = self.work / "exports" / "TEST00001"
+        content = self.content()
+        n3ds_export.write_sd_folder(content, destination)
+        (destination / n3ds_export.EXPORT_LIST).unlink()
+        write_files(destination, ["sd/save"])
+        places = [place for _source, place in content.export_files()]
+        self.assertEqual(n3ds_export.users_own_size(destination, places), 1)
+        n3ds_export.write_sd_folder(content, destination)
+        self.assertTrue((destination / "sd/save").is_file())
+        self.assertEqual(n3ds_export.users_own(destination), [Path("sd/save")])
+
+    def test_a_read_only_save_leaves_no_old_export_behind(self) -> None:
+        destination = self.work / "exports" / "TEST00001"
+        content = self.content()
+        n3ds_export.write_sd_folder(content, destination)
+        save = destination / "sd/save"
+        write_files(destination, ["sd/save"])
+        save.chmod(0o444)
+        self.addCleanup(save.chmod, 0o644)
+        for _build in range(2):
+            n3ds_export.write_sd_folder(content, destination)
+            self.assertFalse(os.access(save, os.W_OK) and WINDOWS)
+            self.assertEqual([path.name for path in destination.parent.iterdir()], ["TEST00001"])
 
     def test_the_users_own_files_go_along_to_the_new_export(self) -> None:
         destination = self.work / "exports" / "TEST00001"
@@ -498,8 +655,10 @@ class SdFolderTests(TemporaryFolderCase):
         destination = self.work / "exports" / "TEST00001"
         content = self.content()
         n3ds_export.write_sd_folder(content, destination)
-        elsewhere, link = self.work / "elsewhere", destination / "sd" / "mine"
+        # In the place of a file of ours, so that its name alone does not tell.
+        elsewhere, link = self.work / "elsewhere", destination / "sd/3ds/TEST00001/TEST00001.3dsx"
         write_files(elsewhere, ["kept"])
+        link.unlink()
         if WINDOWS:
             import _winapi
 
@@ -535,12 +694,13 @@ class SdFolderTests(TemporaryFolderCase):
         content = self.content()
         n3ds_export.write_sd_folder(content, destination)
         leftover = destination.with_name(".TEST00001.previous-7")
-        write_files(leftover, ["files.json", "sd/open"])
+        write_files(leftover, ["sd/open"])
+        write_files(destination.parent, [".TEST00001.replaced-7"])
         with (leftover / "sd/open").open("rb"):
             n3ds_export.write_sd_folder(content, destination)
         self.assertTrue(leftover.is_dir())
         n3ds_export.write_sd_folder(content, destination)
-        self.assertFalse(leftover.exists())
+        self.assertEqual([path.name for path in destination.parent.iterdir()], ["TEST00001"])
 
     @unittest.skipUnless(WINDOWS, "only Windows keeps an open file in its folder")
     def test_the_route_waits_for_a_file_a_scanner_has_open(self) -> None:

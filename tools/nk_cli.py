@@ -8,7 +8,7 @@ from __future__ import annotations
 
 import argparse
 from collections import Counter
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Collection, Mapping
 from dataclasses import dataclass, replace as _dataclass_replace
 import contextlib
 import copy
@@ -5261,7 +5261,22 @@ def _n3ds_generated_code(st: Any, build_environment: dict[str, str]) -> tuple[in
     return 0, kept
 
 
-def _n3ds_make_safe_toolchain(toolchain: Any) -> Any:
+def _n3ds_plain_name(names: Any, folder: Path) -> Path:
+    """``folder`` by a name that make can read, the same one in every build of this disc.
+
+    The build folder keeps the names in its lists of headers, so a new one would compile all again.
+    """
+    import title_codegen_plan
+    from nk_core import plain_names
+
+    try:
+        named: Path = names.name(folder)
+    except plain_names.PlainNameError as exc:
+        raise title_codegen_plan.PackageRouteError("PACKAGE_UNSUPPORTED_PATH", str(exc)) from exc
+    return named
+
+
+def _n3ds_make_safe_toolchain(toolchain: Any, names: Any) -> Any:
     """The same tools by folder names that make can carry, or a refusal that names the folder.
 
     Make reads a space as the end of a name, and would go on without the library.
@@ -5269,8 +5284,7 @@ def _n3ds_make_safe_toolchain(toolchain: Any) -> Any:
     import title_codegen_plan
 
     def named(folder: Path, label: str) -> Path:
-        plain: Path = title_codegen_plan._require_make_safe(
-            title_codegen_plan._plain_name(folder), label)
+        plain: Path = title_codegen_plan._require_make_safe(_n3ds_plain_name(names, folder), label)
         return plain
 
     return _dataclass_replace(
@@ -5278,24 +5292,29 @@ def _n3ds_make_safe_toolchain(toolchain: Any) -> Any:
         sdl3=named(toolchain.sdl3, "The SDL3 folder"))
 
 
-def _n3ds_export_folder(st: Any, needed: int) -> Path:
-    """The folder the export goes to, if it is a real one and ``needed`` bytes fit beside it."""
+def _n3ds_export_folder(st: Any, needed: int, places: Collection[str] = ()) -> Path:
+    """The folder the export goes to, if it is a real one and ``needed`` bytes fit beside it.
+
+    ``places`` are the new export's files, once they are known (``n3ds_export.users_own``).
+    """
     destination = _require_package_directory(
         st.user_root, n3ds_export.export_root(st.user_root, st.disc_id), "3DS export")
-    needed += n3ds_export.users_own_size(destination)
+    needed += n3ds_export.users_own_size(destination, places)
     free = shutil.disk_usage(st.user_root).free
     if needed > free:
         raise PackageDiskFullError(_package_disk_space_message(needed, free))
     return destination
 
 
-def _n3ds_work_folder(user_root: Path, disc_id: str) -> Path:
+def _n3ds_work_folder(user_root: Path, disc_id: str, names: Any) -> Path:
     """The disc's 3DS build folder, by a name that make can carry."""
     import title_codegen_plan
 
     work: Path = n3ds_export.work_root(user_root, disc_id)
     _require_package_directory(user_root, work, "3DS build folder")
     work.mkdir(parents=True, exist_ok=True, mode=0o700)
+    if not os.environ.get("NK_BUILD_ROOT"):
+        work = _n3ds_plain_name(names, work)
     if title_codegen_plan._make_unsafe(work.as_posix()):
         work = title_codegen_plan._resolve_make_safe_build_root(work) / work.name
         work.mkdir(parents=True, exist_ok=True, mode=0o700)
@@ -5305,13 +5324,15 @@ def _n3ds_work_folder(user_root: Path, disc_id: str) -> Path:
 def _run_n3ds_export(st: Any) -> int:
     """Build for 3DS: generate, compile, check the size, then write the folder for the SD card."""
     import title_codegen_plan
+    from nk_core import plain_names
 
     reporter, disc_id = st.reporter, st.disc_id
-    toolchain = _n3ds_make_safe_toolchain(st.n3ds_toolchain)
+    names = plain_names.PlainNames(kept_for=n3ds_export.work_root(st.user_root, disc_id))
+    toolchain = _n3ds_make_safe_toolchain(st.n3ds_toolchain, names)
     n3ds_export.require_psp_ram(st.iso_path)
     # Asked before the long build, and again with the finished files.
     _n3ds_export_folder(st, Path(st.iso_path).stat().st_size)
-    work = _n3ds_work_folder(st.user_root, disc_id)
+    work = _n3ds_work_folder(st.user_root, disc_id, names)
     manifest = n3ds_export.title_for_disc(st.manifest, st.metadata.disc_id)
     build_environment = _runtime_build_environment()
     speed = getattr(st.args, "build_speed", None) or _BUILD_SPEED_DEFAULT
@@ -5377,8 +5398,9 @@ def _run_n3ds_export(st: Any) -> int:
         fonts=work / "project-font",
         modules=st.module_dir,
     )
-    destination = _n3ds_export_folder(st, content.size())
-    size = n3ds_export.write_sd_folder(content, destination, _replace_package_folder)
+    destination = _n3ds_export_folder(
+        st, content.size(), [place for _source, place in content.export_files()])
+    size = n3ds_export.write_sd_folder(content, destination, _replace_package_folder, reporter.log)
     message = (f"N3DS_EXPORT: {destination / 'sd'} ({size / 1_000_000:.0f} MB): copy the 3ds folder "
                "in it to the top of your console's SD card")
     if not reporter.is_json_stdout:

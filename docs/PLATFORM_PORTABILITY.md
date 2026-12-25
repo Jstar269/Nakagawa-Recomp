@@ -254,7 +254,10 @@ content is compared, not their file dates. The result is
 card. The folder holds the disc image, the fonts and everything in the table below except the
 saves and the log, which the console writes. It is replaced as a whole, and only when the
 build has passed every check. Files you put in it yourself, such as saves copied back from the
-console, are taken along to the new one; `files.json` beside `sd` lists what the build wrote.
+console, are taken along to the new one; `nakagawa-export.json` beside `sd` lists what the
+build wrote. If the computer went off while the folder was being replaced, the next build puts the
+last one back. If you have made the folder anew by then, the last one stays beside it as
+`.<DISC_ID>.previous-<number>`: the build log names it, and no build deletes it.
 Refusals have names ([failure codes](FAILURE_CODES.md)): a missing tool, a game that asks for the 64 MB of a
 later PSP, and a game whose program is too big are all refused before a file is written for
 the card. An enhanced or Ace build is refused too (`N3DS_EXPORT_STOCK_ONLY`).

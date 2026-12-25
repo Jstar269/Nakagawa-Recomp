@@ -22,7 +22,7 @@ Section 5).
 
 from __future__ import annotations
 
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Collection, Iterator, Mapping
 import contextlib
 from dataclasses import dataclass
 import filecmp
@@ -33,6 +33,7 @@ import os
 from pathlib import Path
 import re
 import shutil
+import stat
 import subprocess
 import time
 
@@ -57,7 +58,7 @@ _SHELL_TOOLS = ("sh", "awk", "cp", "cut", "grep", "mkdir", "mktemp", "rm", "rmdi
 _OUTER_BUILD = ("MAKEFLAGS", "GNUMAKEFLAGS", "MFLAGS", "MAKEFILES", "MAKELEVEL",
                 "CC", "CFLAGS", "LDFLAGS")
 #: The list of the files an export wrote, beside its ``sd`` folder.
-EXPORT_LIST = "files.json"
+EXPORT_LIST = "nakagawa-export.json"
 _COMPILED = re.compile(r' -c "([^"]+)" -o ')
 
 
@@ -172,19 +173,39 @@ def child_environment(toolchain: Toolchain, environ: Mapping[str, str]) -> dict[
     return environment
 
 
-def input_digest(root: Path, toolchain: Toolchain) -> str:
-    """One name for our sources and for the libraries that end up in the program.
+def _toolchain_inputs(toolchain: Toolchain) -> Iterator[tuple[Path, str]]:
+    """Every file outside our sources that decides what the program is, as its folder and name."""
+    for folder, parts in (
+        (toolchain.sdl3, ("include", "lib")),
+        (toolchain.devkitpro / "libctru", ("include", "lib")),
+        # The C library, GCC's own, the compiler's programs, and the assembler and the linker.
+        (toolchain.devkitpro / "devkitARM",
+         ("arm-none-eabi/include", "arm-none-eabi/lib", "arm-none-eabi/bin", "lib/gcc", "libexec")),
+    ):
+        for part in parts:
+            for path in sorted((folder / part).rglob("*")):
+                name = path.relative_to(folder).as_posix()
+                # The build compiles C only. The C++ headers are most of devkitARM's files.
+                if path.is_file() and not name.startswith("arm-none-eabi/include/c++/"):
+                    yield folder, name
+    for name in (*(_ARM_PREFIX + name for name in _ARM_TOOLS), *_HOST_TOOLS):
+        for program in (name, f"{name}.exe"):
+            if (toolchain.devkitpro / program).is_file():
+                yield toolchain.devkitpro, program
 
-    File dates cannot tell what changed: a release dates its files at the source commit.
+
+def input_digest(root: Path, toolchain: Toolchain) -> str:
+    """One name for our sources, the libraries in the program and the tools that build it.
+
+    File dates cannot tell what changed: a release dates its files at the source commit. Nor can
+    the compiler's version, which a new devkitARM can share with the last one.
     """
     digest = hashlib.sha256()
     digest.update(package_cache.source_tree_digest(root, ("src", "third_party")).encode("ascii"))
-    for folder in (toolchain.sdl3, toolchain.devkitpro / "libctru"):
-        for path in sorted(path for part in ("include", "lib")
-                           for path in (folder / part).rglob("*") if path.is_file()):
-            digest.update(path.relative_to(folder).as_posix().encode("utf-8") + b"\0")
-            with path.open("rb") as stream:
-                digest.update(hashlib.file_digest(stream, "sha256").digest())
+    for folder, name in _toolchain_inputs(toolchain):
+        digest.update(name.encode("utf-8") + b"\0")
+        with (folder / name).open("rb") as stream:
+            digest.update(hashlib.file_digest(stream, "sha256").digest())
     return digest.hexdigest()
 
 
@@ -338,6 +359,10 @@ class SdContent:
                  if path.is_file() and path.suffix in (".pgf", ".json", ".txt")]
         return rows
 
+    def export_files(self) -> list[tuple[Path, str]]:
+        """The same files, each with its place in the export folder."""
+        return [(source, f"sd/{place}") for source, place in self.files()]
+
     def size(self) -> int:
         return sum(source.stat().st_size for source, _place in self.files())
 
@@ -346,17 +371,18 @@ def _is_link(path: Path) -> bool:
     return path.is_symlink() or path.is_junction()
 
 
-def users_own(destination: Path) -> list[Path]:
+def users_own(destination: Path, places: Collection[str] = ()) -> list[Path]:
     """What an export folder holds that no export wrote: files, links and empty folders.
 
-    A save copied back from the console is the usual case. An export lists the files it wrote; in
-    a folder without that list everything counts as the user's.
+    A save copied back from the console is the usual case. An export lists the files it wrote.
+    Without that list, a file in one of ``places``, those of the new export, counts as an old
+    export's, and everything else as the user's.
     """
     try:
         written = {str(place) for place in
                    json.loads((destination / EXPORT_LIST).read_text(encoding="utf-8"))}
     except (OSError, ValueError, TypeError):
-        written = set()
+        written = set(places)
     own: list[Path] = []
 
     def visit(folder: Path) -> None:
@@ -364,7 +390,9 @@ def users_own(destination: Path) -> list[Path]:
             relative = path.relative_to(destination)
             if path.is_dir() and not _is_link(path) and any(path.iterdir()):
                 visit(path)
-            elif relative.as_posix() not in written and relative != Path(EXPORT_LIST):
+            # An export writes files only: a link or a folder in the place of one is the user's.
+            elif _is_link(path) or path.is_dir() or (
+                    relative.as_posix() not in written and relative != Path(EXPORT_LIST)):
                 own.append(relative)
 
     if destination.is_dir():
@@ -372,64 +400,95 @@ def users_own(destination: Path) -> list[Path]:
     return own
 
 
-def users_own_size(destination: Path) -> int:
+def users_own_size(destination: Path, places: Collection[str] = ()) -> int:
     """The bytes a new export needs for the files it takes along from the last one."""
-    return sum(path.stat().st_size for path in map(destination.joinpath, users_own(destination))
+    return sum(path.stat().st_size
+               for path in map(destination.joinpath, users_own(destination, places))
                if path.is_file())
 
 
-def _take_users_own(destination: Path, partial: Path) -> None:
+def _take_users_own(destination: Path, partial: Path, places: Collection[str]) -> None:
     """Copy the user's own files from the last export into the new one, each to the same place."""
-    for relative in users_own(destination):
+    for relative in users_own(destination, places):
         source, target = destination / relative, partial / relative
-        if _is_link(source) or target.exists():
+        folder = source.is_dir()
+        in_the_way = _is_link(source) or (target.exists() and not folder)
+        if not in_the_way:
+            try:
+                (target if folder else target.parent).mkdir(parents=True, exist_ok=True)
+            except (FileExistsError, NotADirectoryError):  # a folder in the place of a new file
+                in_the_way = True
+        if in_the_way:
             raise N3dsExportError(
                 "N3DS_EXPORT_FILE_IN_THE_WAY",
                 f"{source} isn't from Nakagawa. "
                 "Move it out of the export folder, then build again.",
             )
-        if source.is_dir():
-            target.mkdir(parents=True)
-        else:
-            target.parent.mkdir(parents=True, exist_ok=True)
+        if not folder:
             shutil.copy2(source, target)
 
 
-def _restore_stopped_swap(destination: Path) -> None:
+def _replaced_mark(previous: Path) -> Path:
+    """The empty file that says a folder moved aside is no longer needed.
+
+    It is written once the new export is in place with the user's files, before the old one is
+    deleted, and goes after it. A folder without one can hold the only copy of a save, because a
+    build was stopped in its swap. No build deletes such a folder.
+    """
+    return previous.with_name(previous.name.replace(".previous-", ".replaced-"))
+
+
+def _make_deletable(folder: Path) -> None:
+    """Clear the read-only flag that came along with a user's file; Windows would keep the file."""
+    for path in (folder, *folder.rglob("*")):
+        if not _is_link(path):
+            path.chmod(path.stat().st_mode | (stat.S_IRWXU if path.is_dir() else stat.S_IWUSR))
+
+
+def _restore_stopped_swap(destination: Path, move: Callable[[Path, Path], None]) -> None:
     """Put the last export back when a build was stopped between the two renames of its swap."""
-    # A half deleted one has no list any more, so it is never put back.
     whole = [folder for folder in destination.parent.glob(f".{destination.name}.previous-*")
-             if (folder / EXPORT_LIST).is_file()]
+             if not _replaced_mark(folder).exists()]
     if whole and not destination.exists():
-        os.replace(max(whole, key=lambda folder: folder.name), destination)
+        move(max(whole, key=lambda folder: folder.name), destination)
 
 
 def write_sd_folder(content: SdContent, destination: Path,
-                    move: Callable[[Path, Path], None] = os.replace) -> int:
+                    move: Callable[[Path, Path], None] = os.replace,
+                    log: Callable[[str], None] = lambda _line: None) -> int:
     """Write the export beside the last one and swap it in whole; returns its size in bytes.
 
     ``move`` renames a folder, and may try again while a virus scanner has a file in it open.
     """
     parent = destination.parent
     parent.mkdir(parents=True, exist_ok=True, mode=0o700)
-    _restore_stopped_swap(destination)
+    _restore_stopped_swap(destination, move)
     for leftover in parent.glob(f".{destination.name}.p*-*"):
+        if ".previous-" in leftover.name and not _replaced_mark(leftover).exists():
+            # The user made the folder again after a stopped swap.
+            log(f"N3DS_EARLIER_EXPORT_KEPT: {leftover}")
+            continue
         # One that a program still has open waits for the next build.
         with contextlib.suppress(OSError):
-            (leftover / EXPORT_LIST).unlink(missing_ok=True)
+            _make_deletable(leftover)
             shutil.rmtree(leftover)
+    for mark in parent.glob(f".{destination.name}.replaced-*"):
+        if not mark.with_name(mark.name.replace(".replaced-", ".previous-")).exists():
+            with contextlib.suppress(OSError):
+                mark.unlink()
     stamp = f"{time.time_ns():020}"
     partial = parent / f".{destination.name}.partial-{stamp}"
     previous = parent / f".{destination.name}.previous-{stamp}"
+    mark = _replaced_mark(previous)
     try:
-        rows = [(source, f"sd/{place}") for source, place in content.files()]
+        rows = content.export_files()
+        places = [place for _source, place in rows]
         for source, place in rows:
             target = partial / place
             target.parent.mkdir(parents=True, exist_ok=True)
             shutil.copyfile(source, target)
-        (partial / EXPORT_LIST).write_text(
-            json.dumps([place for _source, place in rows], indent=1) + "\n", encoding="utf-8")
-        _take_users_own(destination, partial)
+        (partial / EXPORT_LIST).write_text(json.dumps(places, indent=1) + "\n", encoding="utf-8")
+        _take_users_own(destination, partial, places)
         size = sum(path.stat().st_size for path in (partial / "sd").rglob("*") if path.is_file())
         if destination.exists():
             move(destination, previous)
@@ -439,9 +498,17 @@ def write_sd_folder(content: SdContent, destination: Path,
             if previous.exists():
                 move(previous, destination)
             raise
+        if previous.exists():
+            with contextlib.suppress(OSError):  # without its mark it is kept
+                mark.touch()
     finally:
         shutil.rmtree(partial, ignore_errors=True)
+    if not mark.exists():
+        return size
     with contextlib.suppress(OSError):
-        (previous / EXPORT_LIST).unlink(missing_ok=True)
+        _make_deletable(previous)
     shutil.rmtree(previous, ignore_errors=True)
+    if not previous.exists():
+        with contextlib.suppress(OSError):
+            mark.unlink()
     return size
