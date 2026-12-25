@@ -1366,6 +1366,15 @@ static void mem_now(double *ws_mib, double *peak_mib) {
 /* ------------------------------------------------------------------------------ open timing */
 
 #ifdef NK_TEXREPL_TEST_HOOKS
+/* The most a cell whose work is counted may take on the wall clock. The counts hold the work; this only
+ * ends a run whose steps have grown many times dearer, and leaves room for a host full of other builds:
+ * hosted runners stall for 3 s (#3607). */
+#define NK_WORK_BACKSTOP_SECONDS 30.0
+#ifndef NK_TEXREPL_TEST_HOOKS
+#error "build with -DNK_TEXREPL_TEST_HOOKS (mk/selftests.mk texrepl-selftest): the work cells count bytes and images"
+#endif
+extern unsigned long long nk_texrepl_test_png_bytes, nk_texrepl_test_evict_looks;   /* texrepl.c */
+
 /* Seconds on the host's monotonic clock. */
 static double mono_s(void) {
 #if defined(_WIN32)
@@ -3094,10 +3103,14 @@ static void test_png_work(void) {
         free(px);
         free(png);
     }
-    {   /* 5.6 million empty ancillary chunks before a good 1x1 image's data */
+    /* Empty ancillary chunks before a good 1x1 image's data: 20,000, then 5.6 million. The few come first: a
+     * walk from the start for each chunk ends there within a second and fails by its count, where with the
+     * many it would run for hours. */
+    int walked_once = 1;
+    for (int many = 0; many < 2 && walked_once; many++) {
         Bw one = { 0 }, pre = { 0 };
         png_chunk_out(&one, "aaaa", NULL, 0);
-        const size_t count = ((size_t)64 << 20) / 12u - 8u;
+        const size_t count = many ? ((size_t)64 << 20) / 12u - 8u : 20000u;
         pre.cap = count * 12u;
         pre.d = (uint8_t *)malloc(pre.cap);
         for (size_t i = 0; i < count; i++) memcpy(pre.d + i * 12u, one.d, 12u);
@@ -3107,10 +3120,16 @@ static void test_png_work(void) {
         uint8_t *png = png_with_idat(1, 1, 8, 0, &pre, z.d, z.n, &n);
         uint32_t *px = NULL;
         int w = 0, h = 0;
+        nk_texrepl_test_png_bytes = 0;
         const double t0 = wall_s();
         const int ok = nk_texrepl_decode_png(png, n, 0, &px, &w, &h, why, sizeof(why));
         const double t = wall_s() - t0;
-        CHECK(ok && w == 1 && h == 1 && t < 2.0, "%zu empty chunks before a 1x1 image: %d in %.2f s, '%s'", count, ok, t, why);
+        /* Every byte is read once: all but the 8-byte signature, then IHDR's width and height and the image
+         * data's Adler-32 as numbers. */
+        walked_once = nk_texrepl_test_png_bytes == n + 4u;
+        CHECK(ok && w == 1 && h == 1 && walked_once && t < NK_WORK_BACKSTOP_SECONDS,
+              "%zu empty chunks before a 1x1 image: %d in %.2f s, %llu bytes read of a file of %zu, '%s'", count, ok, t,
+              nk_texrepl_test_png_bytes, n, why);
         printf("png work: %zu empty chunks (%.0f MiB) checked in %.1f ms\n", count, n / 1048576.0, t * 1e3);
         free(px);
         free(png);
@@ -3239,7 +3258,8 @@ static void test_png_work(void) {
  * again is decoded after twice as many lookups each time, so 1,000 lookups cost it 10 decodes. Every
  * lookup is either a hit (a decode, or the image still held) or deferred.
  * Eviction takes the least recently used image from a list: 40,000 held 1x1 images all make room
- * for one at once, where a scan of every image for each would take 1.6 billion steps. A DEFLATE ZIP
+ * for one at once and each is looked at once, where a scan of every image for each would take 1.6
+ * billion looks. A DEFLATE ZIP
  * entry's read counts its packed bytes beside the file in decode_peak. */
 static void test_cache_churn(void) {
     char dir[512], path[600], err[256] = "";
@@ -3304,14 +3324,16 @@ static void test_cache_churn(void) {
                 held += lookup_unpin(p, id, 0);
             }
             const NkTexReplId bid = { 0x08910000u, 3u, 0x0101u, 0u, 0xffffffffu };
+            nk_texrepl_test_evict_looks = 0;
             const double t0 = wall_s();
             const int got = lookup_unpin(p, bid, 0);
             const double t = wall_s() - t0;
             NkTexReplStats st;
             nk_texrepl_stats(p, &st);
-            CHECK(held == (int)kN && got && st.evicted == kN && t < 0.25,
-                  "40,000 held, then one needing their room: %d held, %d, %llu evicted in %.3f s", held, got,
-                  (unsigned long long)st.evicted, t);
+            CHECK(held == (int)kN && got && st.evicted == kN && nk_texrepl_test_evict_looks == kN &&
+                      t < NK_WORK_BACKSTOP_SECONDS,
+                  "40,000 held, then one needing their room: %d held, %d, %llu evicted, %llu looked at in %.3f s", held,
+                  got, (unsigned long long)st.evicted, nk_texrepl_test_evict_looks, t);
             printf("cache churn: 40000 held 1x1 images evicted for one 200x200 in %.1f ms\n", t * 1e3);
             nk_texrepl_close(p);
         }
