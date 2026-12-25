@@ -2364,6 +2364,11 @@ class TestGoOffline(unittest.TestCase):
         self.assertIn('"SR_OFFLINE_FILE=%s", nk_offline_file()', launch)
         builder = (REPO_ROOT / "src/player/package_builder.c").read_text(encoding="utf-8")
         self.assertIn('"SR_OFFLINE_FILE=%s", nk_offline_file()', builder)
+        # Written is not told: the build tools' child gets the variables of this list.
+        fetch = builder.split("NkResult package_builder_start_prerequisite_fetch(", 1)[1]
+        told = re.search(r"const char \*envp\[\] = \{([^}]*)\}", fetch)
+        assert told is not None
+        self.assertIn("offline_env", re.findall(r"\w+", told.group(1)))
         self.assertIn('getenv("SR_OFFLINE_FILE")',
                       (REPO_ROOT / "src/core/nk_shared_helpers.c").read_text(encoding="utf-8"))
         # A paused game's own threads stand still, so the pause looks for it.
