@@ -239,6 +239,7 @@ typedef struct {
     const unsigned char *body;
     size_t size;
     bool reachable;
+    int http_status;         /* with reachable false: the error GitHub answered with, or 0 */
     bool misdeclared;        /* Content-Length says declared_length, not size */
     size_t declared_length;
 } FakeAnswer;
@@ -278,7 +279,10 @@ static bool fake_open(void *context, const char *url, const char *allowed_hosts,
     for (size_t i = 0; i < net->answer_count; i++) {
         const FakeAnswer *answer = &net->answers[i];
         if (strcmp(answer->url, url) != 0) continue;
-        if (!answer->reachable) return false;
+        if (!answer->reachable) {
+            response->http_status = answer->http_status;
+            return false;
+        }
         net->open = answer;
         net->offset = 0;
         memset(response, 0, sizeof(*response));
@@ -1634,6 +1638,36 @@ static void test_download(void) {
     assert(!nk_update_download(fake_open, &net, &release, &signer.keys, downloads, NULL, NULL,
                                zip, sizeof(zip), NULL, &error));
     assert(strcmp(error.code, "UPDATE_OFFLINE") == 0);
+    /* GitHub refuses one of the four files (#5568): never the offline card, nothing asked
+       after it and nothing kept. */
+    for (size_t refused = 0; refused < 4u; refused++) {
+        memset(&net, 0, sizeof(net));
+        add_answer(&net, release.checksum_url, k_good_checksum, strlen(k_good_checksum));
+        add_answer(&net, release.signature_url, good_sig, strlen(good_sig));
+        add_answer(&net, release.signature_pq_url, good_sig2, strlen(good_sig2));
+        add_answer(&net, release.zip_url, "hello", 5);
+        net.answers[refused].reachable = false;
+        net.answers[refused].http_status = 429;
+        assert(!nk_update_download(fake_open, &net, &release, &signer.keys, downloads, NULL,
+                                   NULL, zip, sizeof(zip), NULL, &error));
+        assert(strcmp(error.code, "UPDATE_GITHUB_REFUSED") == 0);
+        assert(strcmp(error.detail, "HTTP 429") == 0);
+        assert(net.request_count == refused + 1u && zip[0] == '\0');
+        assert_nothing_left(expected_zip);
+    }
+    /* The release file behind a proxy that asks for a sign-in: the offline card. */
+    memset(&net, 0, sizeof(net));
+    add_answer(&net, release.checksum_url, k_good_checksum, strlen(k_good_checksum));
+    add_answer(&net, release.signature_url, good_sig, strlen(good_sig));
+    add_answer(&net, release.signature_pq_url, good_sig2, strlen(good_sig2));
+    add_answer(&net, release.zip_url, "hello", 5);
+    net.answers[3].reachable = false;
+    net.answers[3].http_status = 407;
+    assert(!nk_update_download(fake_open, &net, &release, &signer.keys, downloads, NULL, NULL,
+                               zip, sizeof(zip), NULL, &error));
+    assert(strcmp(error.code, "UPDATE_OFFLINE") == 0 && zip[0] == '\0');
+    assert(strcmp(error.detail, "HTTP 407 (proxy sign-in)") == 0);
+    assert_nothing_left(expected_zip);
     /* The four failures after which the player offers no release page, and no other. */
     assert(nk_update_error_distrusts_release("UPDATE_SIGNATURE_INVALID"));
     assert(nk_update_error_distrusts_release("UPDATE_SIGNATURE_UNKNOWN_KEY"));
@@ -2710,7 +2744,7 @@ static void test_curl_check(const PackageCurlApi *api) {
     assert(nk_update_check(&k_linux, curl_transport_open, &transport, "0.0.1", &result, &error));
     assert_curl_idle();
     /* No full release yet: GitHub answers 404, which is "no releases", not a failure to
-       reach it. Any other refusal stays the offline card. */
+       reach it. Any other refusal says that GitHub refused (#5568). */
     fake_curl_reset();
     (void)fake_curl_answer("HTTP/1.1 404 Not Found\r\n\r\n", "{\"message\":\"Not Found\"}");
     assert(!nk_update_check(&k_linux, curl_transport_open, &transport, "0.0.1", &result,
@@ -2722,7 +2756,8 @@ static void test_curl_check(const PackageCurlApi *api) {
     (void)fake_curl_answer("HTTP/1.1 403 Forbidden\r\n\r\n", "{\"message\":\"rate limit\"}");
     assert(!nk_update_check(&k_linux, curl_transport_open, &transport, "0.0.1", &result,
                             &error));
-    assert(strcmp(error.code, "UPDATE_OFFLINE") == 0 && g_curl.requests == 1);
+    assert(strcmp(error.code, "UPDATE_GITHUB_REFUSED") == 0 && g_curl.requests == 1);
+    assert(strcmp(error.detail, "HTTP 403") == 0);
     assert_curl_idle();
     printf("[UPDATE_CHECK_TEST] check through libcurl: PASS\n");
 }
@@ -2844,19 +2879,30 @@ static void test_latest_release_choice(void) {
         }
     }
     /* On any host's one-request client: 404 is "no releases" (GitHub's answer while the
-       repository has no full release), every other refusal the offline card, each after
-       one request with its answer closed. */
+       repository has no full release), every other refusal the refused card (#5568), each
+       after one request with its answer closed. */
     {
-        static const int statuses[] = { 404, 403, 500, 304 };
+        static const int statuses[] = { 404, 403, 429, 500, 304 };
         for (size_t i = 0; i < sizeof(statuses) / sizeof(statuses[0]); i++) {
             memset(&script, 0, sizeof(script));
             script_hop(&script, statuses[i], NULL, "{\"message\":\"Not Found\"}");
             assert(!nk_update_check(&k_windows, following_open, &script, "0.0.1", &result,
                                     &error));
             assert(strcmp(error.code, statuses[i] == 404 ? "UPDATE_NO_RELEASES"
-                                                         : "UPDATE_OFFLINE") == 0);
+                                                         : "UPDATE_GITHUB_REFUSED") == 0);
+            if (statuses[i] != 404) {
+                assert(strstr(error.message, "GitHub answered") != NULL);
+                assert(strstr(error.message, "internet connection") == NULL);
+            }
             assert(script.requests == 1 && script.opened == 1 && script.closed == 1);
         }
+        /* A proxy that asks for a sign-in answers in GitHub's place: that is not reaching it. */
+        memset(&script, 0, sizeof(script));
+        script_hop(&script, 407, NULL, "proxy");
+        assert(!nk_update_check(&k_windows, following_open, &script, "0.0.1", &result, &error));
+        assert(strcmp(error.code, "UPDATE_OFFLINE") == 0);
+        assert(strcmp(error.detail, "HTTP 407 (proxy sign-in)") == 0);
+        assert(script.requests == 1 && script.opened == 1 && script.closed == 1);
     }
     printf("[UPDATE_CHECK_TEST] latest full release: PASS\n");
 }
@@ -3869,6 +3915,70 @@ static void test_install_listed_names(void) {
     printf("[UPDATE_CHECK_TEST] install listed names: PASS\n");
 }
 
+/* #5569: tar.exe unpacks a file whose path is past the system's limit, and the player then
+   cannot find it: the path is what is wrong, not a file the unpack left out. */
+static void test_install_path_past_the_system_limit(void) {
+    char sep = nk_platform_path_separator();
+    char archive[NATIVE_TEST_PATH_MAX + 32];
+    char target[NATIVE_TEST_PATH_MAX + 48];
+    char staging[NATIVE_TEST_PATH_MAX + 64];
+    char deep[260];
+    char name[96];
+    char sums[256];
+    static const char digest[] =
+        "0000000000000000000000000000000000000000000000000000000000000000";
+    static const unsigned char end[1024];
+    size_t used;
+    NkUpdateError error;
+    FILE *file;
+    snprintf(archive, sizeof(archive), "%s%cdeep.zip", native_test_get_root(), sep);
+    memset(name, 'n', sizeof(name) - 1u);
+    name[sizeof(name) - 1u] = '\0';
+    memcpy(name, "licenses/", 9u);
+    file = nk_fopen_utf8(archive, "wb");
+    assert(file);
+    snprintf(sums, sizeof(sums), "%s  bin/nakagawa_player.exe\r\n%s  %s\r\n", digest, digest, name);
+    tar_add(file, "bin/nakagawa_player.exe", "synthetic player\n");
+    tar_add(file, name, "synthetic notes\n");
+    tar_add(file, "SHA256SUMS.txt", sums);
+    assert(fwrite(end, 1, sizeof(end), file) == sizeof(end));
+    assert(fclose(file) == 0);
+
+    /* The staging folder and its mark fit under 260 characters; the listed name does not. */
+    used = (size_t)snprintf(deep, sizeof(deep), "%s%c", native_test_get_root(), sep);
+    assert(used < 200u);
+    memset(deep + used, 'd', 200u - used);
+    deep[200] = '\0';
+    snprintf(staging, sizeof(staging), "%s.partial%c%s", deep, sep, name);
+    if (!nk_platform_path_exceeds_limit(staging, false)) {
+        printf("[UPDATE_CHECK_TEST] install past the path limit: SKIP (this process has long paths)\n");
+        g_skipped++;
+        assert(nk_remove_utf8(archive) == 0);
+        return;
+    }
+    assert(!install_fixture(archive, deep, NULL, &error));
+    assert(strcmp(error.code, "UPDATE_INSTALL_PATH") == 0);
+    assert(strstr(error.message, "whose path is too long") != NULL);
+    assert(strstr(error.message, "Windows Security") == NULL);
+    snprintf(staging, sizeof(staging), "%s.partial", deep);
+    assert(nk_platform_path_missing(deep) && nk_platform_path_missing(staging));
+
+    /* A folder whose own files do not fit is the same card, before anything is made. */
+    memset(deep + 200, 'd', 40u);
+    deep[240] = '\0';
+    assert(!install_fixture(archive, deep, NULL, &error));
+    assert(strcmp(error.code, "UPDATE_INSTALL_PATH") == 0);
+    snprintf(staging, sizeof(staging), "%s.partial", deep);
+    assert(nk_platform_path_missing(staging));
+
+    /* The same archive in a shorter folder installs. */
+    snprintf(target, sizeof(target), "%s%cshort", native_test_get_root(), sep);
+    assert(install_fixture(archive, target, NULL, &error));
+    assert(nk_platform_remove_tree(target, NULL));
+    assert(nk_remove_utf8(archive) == 0);
+    printf("[UPDATE_CHECK_TEST] install past the path limit: PASS\n");
+}
+
 /* An unpack that tar.exe ends with an error names the tool's output file only when the
    player gave it one; with no log folder (NULL) no sentence points at output that was never
    kept (#5216). Either way the next step is to unpack the ZIP by hand. A ZIP that unpacks
@@ -4757,6 +4867,7 @@ int main(int argc, char **argv) {
     test_interrupted_install_staging();
 #if defined(_WIN32) || defined(_WIN64)
     test_install_listed_names();
+    test_install_path_past_the_system_limit();
     test_install_checks_the_zip_again();
     test_install_unpack_failures();
 #endif

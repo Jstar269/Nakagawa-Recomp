@@ -682,8 +682,11 @@ static void settings_updates(NkUi *ui, const PlayerUiSettingsModel *model, float
     }
     /* Where the next step would connect (#4959). An update already here can still be installed. */
     const uint32_t connects = model->go_offline ? NK_UI_BUTTON_DISABLED : 0u;
+    const bool install_again = step == PLAYER_UI_UPDATE_FAILED &&
+        model->update_failed_step == PLAYER_UI_UPDATE_INSTALLING &&
+        model->update_folder && model->update_folder[0];
     if (model->go_offline && !busy && step != PLAYER_UI_UPDATE_DOWNLOADED &&
-        step != PLAYER_UI_UPDATE_INSTALLED) {
+        step != PLAYER_UI_UPDATE_INSTALLED && !install_again) {
         (void)snprintf(lead, sizeof(lead), "%s", NK_UI_STR(SHARED_OFFLINE_REASON));
         lead_rgba = theme->warning;
     }
@@ -906,11 +909,18 @@ static void settings_updates(NkUi *ui, const PlayerUiSettingsModel *model, float
                     break;
                 case PLAYER_UI_UPDATE_IDLE:
                 case PLAYER_UI_UPDATE_CURRENT:
-                case PLAYER_UI_UPDATE_FAILED:
+                case PLAYER_UI_UPDATE_FAILED: {
+                    /* A failed install leaves the checked ZIP, to install again or to
+                       unpack by hand. */
+                    if (install_again &&
+                        nk_ui_button(ui, PLAYER_UI_ID_UPDATE_INSTALL, NK_UI_STR(SETTINGS_INSTALL),
+                                     NK_UI_BUTTON_PRIMARY)) {
+                        *result = settings_op(PLAYER_UI_SETTINGS_INSTALL_UPDATE);
+                    }
                     if (nk_ui_button(ui, PLAYER_UI_ID_UPDATE_CHECK,
                                      step == PLAYER_UI_UPDATE_IDLE ? NK_UI_STR(SETTINGS_CHECK_FOR_UPDATES)
                                                                    : NK_UI_STR(SETTINGS_CHECK_AGAIN),
-                                     NK_UI_BUTTON_PRIMARY | connects)) {
+                                     (install_again ? 0u : NK_UI_BUTTON_PRIMARY) | connects)) {
                         *result = settings_op(PLAYER_UI_SETTINGS_CHECK_UPDATES);
                     }
                     /* A refused download still has its release page, where the
@@ -921,14 +931,12 @@ static void settings_updates(NkUi *ui, const PlayerUiSettingsModel *model, float
                         nk_ui_button(ui, PLAYER_UI_ID_UPDATE_PAGE, NK_UI_STR(SETTINGS_OPEN_RELEASE_PAGE), 0u)) {
                         *result = settings_op(PLAYER_UI_SETTINGS_OPEN_RELEASE_PAGE);
                     }
-                    /* A failed install leaves the checked ZIP to unpack by hand. */
-                    if (step == PLAYER_UI_UPDATE_FAILED &&
-                        model->update_failed_step == PLAYER_UI_UPDATE_INSTALLING &&
-                        model->update_folder && model->update_folder[0] &&
+                    if (install_again &&
                         nk_ui_button(ui, PLAYER_UI_ID_UPDATE_FOLDER, NK_UI_STR(SETTINGS_OPEN_FOLDER), 0u)) {
                         *result = settings_op(PLAYER_UI_SETTINGS_OPEN_UPDATE_FOLDER);
                     }
                     break;
+                }
                 default:
                     break;
             }
@@ -2209,6 +2217,7 @@ static void settings_ace(NkUi *ui, const PlayerUiSettingsModel *model, float inn
         first_row = PLAYER_UI_ID_SETTINGS_TEXPACK_CHOOSE;
     }
     ++tab_rows[PLAYER_UI_ENHANCED_GROUP_MOTION];
+    if (model->render_scale_value != NULL) ++tab_rows[PLAYER_UI_ENHANCED_GROUP_PICTURE];
     if (model->texpack_row) {
         tab_rows[PLAYER_UI_ENHANCED_GROUP_PICTURE] += model->texpack_chosen ? 2 : 1;
     }
@@ -2404,6 +2413,31 @@ static void settings_ace(NkUi *ui, const PlayerUiSettingsModel *model, float inn
                             }
                             if (step != 0 || activated) {
                                 *result = settings_op(PLAYER_UI_SETTINGS_TOGGLE_PACING);
+                            }
+                            settings_enhanced_list_added(&placed, id, focused);
+                        }
+                        if (active_group == PLAYER_UI_ENHANCED_GROUP_PICTURE &&
+                            model->render_scale_value != NULL) {
+                            const NkUiId id = PLAYER_UI_ID_SETTINGS_TITLE_RENDER_SCALE;
+                            int step = 0;
+                            bool activated = false;
+                            bool focused;
+                            settings_enhanced_list_divider(ui, &placed);
+                            focused = settings_enhanced_step_row(
+                                ui, id, NK_UI_STR(SETTINGS_TITLE_RENDER_SCALE), model->render_scale_value,
+                                row_width, box_width, placed.listed == 0 ? active_tab_id : 0u, 0u,
+                                settings_enhanced_row_blank(ui, &window, placed.listed, id),
+                                row_height, &step, &activated);
+                            if (focused) {
+                                settings_enhanced_control_detail(
+                                    &detail, NK_UI_STR(SETTINGS_TITLE_RENDER_SCALE), model->render_scale_value,
+                                    NK_UI_STR(SETTINGS_TITLE_RENDER_SCALE_EXPLANATION), NULL,
+                                    NK_UI_STR(SETTINGS_THIS_GAME));
+                                have_detail = true;
+                            }
+                            if (step != 0 || activated) {
+                                *result = settings_op(PLAYER_UI_SETTINGS_STEP_RENDER_SCALE);
+                                result->choice_index = step < 0 ? -1 : 1;
                             }
                             settings_enhanced_list_added(&placed, id, focused);
                         }
