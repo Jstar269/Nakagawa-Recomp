@@ -777,6 +777,33 @@ class NkCliProgressTests(unittest.TestCase):
                     expected_diag or make_error,
                 )
 
+    def test_the_build_failure_names_makes_own_reason(self) -> None:
+        # #5959: Make writes the reason of its own stop after "***", which was skipped.
+        reason = "APP_IDENTITY_UNSUPPORTED_TARGET: an Android build takes its identity from Gradle"
+        first = nk_cli._first_build_diagnostic
+        for line, expected in (
+            (f"Makefile:365: *** {reason}.  Stop.", reason),
+            (f"C:/Program Files/Nakagawa/mk/pipeline.mk:39: *** {reason}.  Stop.", reason),
+            ("make: *** No rule to make target 'src/rt/x.c', needed by 'x.o'.  Stop.",
+             "No rule to make target 'src/rt/x.c', needed by 'x.o'"),
+            ("mingw32-make[1]: *** virtual memory exhausted.  Stop.", "virtual memory exhausted"),
+        ):
+            with self.subTest(line=line):
+                self.assertEqual(first(f"a.c:1:1: warning: unused\n{line}\n"), expected)
+                self.assertEqual(
+                    nk_cli._package_build_failure_message(line, 2, None),
+                    f"PACKAGE_BUILD_FAILED: {expected} (exit code 2)")
+                self.assertEqual(first(f"{line}\nb.c:2:3: error: bad\n"), "b.c:2:3: error: bad")
+        # Make's notes about a recipe that failed say no reason, and other programs are not Make.
+        for line in ("make: *** [Makefile:88: all] Error 2",
+                     "make[1]: *** [mk/pipeline.mk:12: x.o] Error 1",
+                     "make: *** Waiting for unfinished jobs....",
+                     "make: *** Deleting file 'x.o'",
+                     "some tool: *** all done"):
+            with self.subTest(line=line):
+                self.assertIsNone(first(line))
+        self.assertEqual(len(first("Makefile:1: *** " + "y" * 1000) or ""), 300)
+
     def test_package_compile_preserves_split_diagnostic_when_progress_stops(self) -> None:
         # When a child writes a diagnostic in two flushed halves with the progress folder
         # removed between them, deferring the progress notice until after Make exits keeps

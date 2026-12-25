@@ -2733,7 +2733,8 @@ def _current_package_cache_key(
         target=package_cache.compiler_target(environment, repository_root=ROOT),
         runtime_source_digest=package_cache.source_tree_digest(ROOT),
         compile_flags=package_cache.native_compile_flags(
-            public_safe=public_safe, environment=environment
+            public_safe=public_safe, environment=environment,
+            sdl3_ttf=package_cache.sdl3_ttf_available(environment, target=target),
         ),
         link_flags=environment.get("LDFLAGS", ""),
         sdl3_library_sha256=sdl3_library_sha256,
@@ -3371,16 +3372,28 @@ class _CompileProgressRelay:
 
 _BUILD_DIAGNOSTIC_MARKERS = ("error:", "cannot find", "undefined reference")
 
+# Make's own reason for a stop: "Makefile:365: *** reason.  Stop." from $(error), and
+# "make: *** No rule to make target ...". Not its notes that a recipe or another job ended.
+_MAKE_STOP_RE = re.compile(
+    r"(?:[^\s:]*make(?:\.exe)?(?:\[\d+\])?|.*(?:[Mm]akefile|\.mk):\d+): \*\*\* "
+    r"(?!\[|Waiting for unfinished jobs|Deleting )(.+)")
+
 
 def _first_build_diagnostic(output: str, limit: int = 300) -> str | None:
-    """Return the first compiler/linker diagnostic line, skipping Make noise and warnings."""
+    """The first compiler or linker error, or else Make's own reason for the stop."""
+    make_stop = None
     for raw in output.splitlines():
         line = raw.strip()
-        if not line or "***" in line or "warning:" in line:
+        if "***" in line:
+            stop = _MAKE_STOP_RE.match(line)
+            if make_stop is None and stop is not None:
+                make_stop = stop[1].removesuffix("  Stop.").removesuffix(".")
+            continue
+        if not line or "warning:" in line:
             continue
         if any(marker in line for marker in _BUILD_DIAGNOSTIC_MARKERS):
             return line[:limit].strip()
-    return None
+    return make_stop[:limit].strip() if make_stop else None
 
 
 def _package_build_failure_message(output: str, returncode: int, log_file: Path | None) -> str:
@@ -8285,31 +8298,51 @@ def _bringup_capture_stop(launch_output: str | None) -> str | None:
     return names[-1] if names else None
 
 
+# Between the quotes a name with a space gets, a double quote ends them and a backtick runs a command.
+_CAPTURE_PATH_SHELL_CHARS = '"`'
+
+
 def _bringup_make_safe_captures(captures: list[Path]) -> list[Path]:
     """``captures`` named so the Make recipes can carry them.
 
     CODEGEN_USER_ARGS reaches the codegen recipe unquoted (mk/pipeline.mk), so a capture
     folder under a data root with a space (a Windows profile folder whose user name has a space)
     would be split into a truncated path and a stray argument. Such a folder is named by its
-    Windows 8.3 short form, as the planner names a spaced input directory it reads in place;
-    with no safe form it is refused by name (title_codegen_plan.PackageRouteError,
-    PACKAGE_UNSUPPORTED_PATH). The runtime names a capture code_capture_<target>_<hash>.nkcap;
-    a file in the folder whose own name is not safe is refused the same way."""
+    Windows 8.3 short form, as the planner names a spaced input directory it reads in place.
+    Where there is none, a name with only spaces stays, and _code_captures_in_codegen_args
+    quotes it; any other, one with a double quote or a backtick included, is refused by name
+    (title_codegen_plan.PackageRouteError, PACKAGE_UNSUPPORTED_PATH). The runtime names a capture
+    code_capture_<target>_<hash>.nkcap; a file in the folder whose own name is not safe is
+    refused the same way."""
     import title_codegen_plan
+
+    def unquotable(name: str) -> bool:
+        return any(char in _CAPTURE_PATH_SHELL_CHARS for char in name)
 
     named: dict[Path, Path] = {}
     result = []
     for path in captures:
-        if not title_codegen_plan._make_unsafe(path.as_posix()):
+        if not (title_codegen_plan._make_unsafe(path.as_posix()) or unquotable(path.as_posix())):
             result.append(path)
             continue
+        title_codegen_plan._require_make_safe(Path(path.name), "code capture")
         if path.parent not in named:
-            named[path.parent] = title_codegen_plan._make_safe_directory(
-                path.parent, "code-capture folder"
+            try:
+                named[path.parent] = title_codegen_plan._make_safe_directory(
+                    path.parent, "code-capture folder"
+                )
+            except title_codegen_plan.PackageRouteError:
+                if title_codegen_plan._make_unsafe(path.parent.as_posix().replace(" ", "")):
+                    raise
+                named[path.parent] = path.parent
+        safe = named[path.parent] / path.name
+        if unquotable(safe.as_posix()):
+            raise title_codegen_plan.PackageRouteError(
+                "PACKAGE_UNSUPPORTED_PATH",
+                f"code-capture folder or file {safe.as_posix()!r} has a double quote or a backtick "
+                "in its name, which the Make recipes cannot quote; move it to a location without them",
             )
-        result.append(title_codegen_plan._require_make_safe(
-            named[path.parent] / path.name, "code capture"
-        ))
+        result.append(safe)
     return result
 
 
@@ -8361,13 +8394,15 @@ def _code_captures_in_codegen_args(captures: list[Path]):
     option in CODEGEN_USER_ARGS, the codegen argument route every package build reads and its
     cache key names. Each file is named, not the folder, so the key changes with the set of
     captures (a capture's name carries its target and a hash of its bytes) and a build of a
-    larger set is never served from the cache of a smaller one. A value the caller set is
-    kept, and it is restored afterwards."""
+    larger set is never served from the cache of a smaller one. A name with a space is quoted
+    for the recipe's shell. A value the caller set is kept, and it is restored afterwards."""
     if not captures:
         yield
         return
     previous = os.environ.get("CODEGEN_USER_ARGS")
-    added = " ".join(f"--code-capture={path.as_posix()}" for path in captures)
+    names = [path.as_posix() for path in captures]
+    added = " ".join(f'--code-capture="{name}"' if " " in name else f"--code-capture={name}"
+                     for name in names)
     os.environ["CODEGEN_USER_ARGS"] = f"{previous} {added}" if previous else added
     try:
         yield

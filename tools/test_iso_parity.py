@@ -59,6 +59,8 @@ def _is_compiler_target_query(command) -> bool:
     return bool(command) and any(
         isinstance(arg, str) and (
             arg in ("-dumpmachine", "-dumpfullversion") or arg.startswith("-print-prog-name=")
+            # The cache key also asks whether SDL3_ttf is installed (package_cache.sdl3_ttf_available).
+            or arg == "sdl3-ttf" or "SDL3_ttf/SDL_ttf.h" in arg
         )
         for arg in command
     )

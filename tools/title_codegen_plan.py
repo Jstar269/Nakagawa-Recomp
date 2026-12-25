@@ -795,10 +795,11 @@ def _run_compile_phase(
         cwd=cwd,
         env=env,
         capture_output=True,
-        # Make writes in the PC's code page. Every folder has a plain name here, so a byte that
-        # does not decode is in a text nothing below reads.
-        encoding=locale.getencoding(),
-        errors="replace",
+        # On Windows, Make writes in the PC's code page. Every folder has a plain name there, so a
+        # byte that does not decode is in a text nothing below reads. Elsewhere Make writes a
+        # folder's own bytes, whatever the locale is, and Python names files the same way (#5959).
+        encoding=locale.getencoding() if os.name == "nt" else sys.getfilesystemencoding(),
+        errors="replace" if os.name == "nt" else sys.getfilesystemencodeerrors(),
         check=False,
     )
     listing = planned.stdout if planned.returncode == 0 else ""
@@ -2253,6 +2254,7 @@ def _cache_key_for_build(
                 **os.environ,
                 **package_cache.package_optimization(),
             },
+            sdl3_ttf=package_cache.sdl3_ttf_available(target=target),
         ),
         link_flags=os.environ.get("LDFLAGS", ""),
         # An Android title library links the APK's libSDL3.so; the key names it (#3967).

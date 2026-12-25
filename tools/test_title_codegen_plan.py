@@ -2444,6 +2444,60 @@ class CompileObjectReuseTests(unittest.TestCase):
         self.assertEqual(returncode, 0, log)
         self.assertIn("OBJECT_CACHE: reused 2 of 2 objects", log)
 
+    def test_a_second_build_with_clang_reuses_its_objects(self) -> None:
+        if shutil.which("clang") is None:
+            self.skipTest("clang is not on PATH")
+        (self.root / "Makefile").write_text(
+            self.MAKEFILE.replace("\tgcc ", "\tclang "), encoding="utf-8", newline="\n")
+        returncode, log = self.compile("one")
+        self.assertEqual(returncode, 0, log)
+        self.assertIn("OBJECT_CACHE: stored 2 objects", log)
+        returncode, log = self.compile("two")
+        self.assertEqual(returncode, 0, log)
+        self.assertIn("OBJECT_CACHE: reused 2 of 2 objects", log)
+        self.assertEqual((self.root / "two" / "a.o").read_bytes(), (self.root / "one" / "a.o").read_bytes())
+        self.assertIn("shared.h", (self.root / "two" / "a.d").read_text(encoding="utf-8"))
+        (self.root / "shared.h").write_text("#define VALUE 3\n", encoding="utf-8")
+        returncode, log = self.compile("three")
+        self.assertEqual(returncode, 0, log)
+        self.assertIn("OBJECT_CACHE: reused 1 of 2 objects", log)
+
+    @unittest.skipIf(sys.platform == "win32", "SKIP: Windows gives such a folder a plain name")
+    def test_other_letters_in_a_folder_keep_progress_and_reuse_in_the_c_locale(self) -> None:
+        # A process of its own, because Python takes its locale when it starts. The second name is
+        # not UTF-8: Linux lets a folder have any bytes.
+        driver = self.root / "driver.py"
+        driver.write_text(
+            "import os, sys\n"
+            "from pathlib import Path\n"
+            f"sys.path.insert(0, {str(ROOT / 'tools')!r})\n"
+            "import title_codegen_plan as plan\n"
+            "from nk_core import package_cache\n"
+            "folder = Path.cwd()\n"
+            "for build in ('one', 'two'):\n"
+            "    name = (folder / build).as_posix()\n"
+            "    code = plan._run_compile_phase(\n"
+            "        sys.argv[1], env=dict(os.environ, BUILD_DIR=name, OPT='-O0', EXTRA=''), jobs=2,\n"
+            "        progress_file=folder / f'{build}.jsonl', build_dir=name, cwd=folder,\n"
+            "        object_cache=package_cache.ObjectCache(folder / 'cache'))\n"
+            "    assert code == 0, code\n", encoding="utf-8")
+        assert self.sh_env is not None
+        for name in ("jos\u00e9", os.fsdecode(b"jos\xe9")):
+            with self.subTest(name=ascii(name)):
+                folder = self.root / name
+                folder.mkdir()
+                for source in ("Makefile", "a.c", "b.c", "shared.h"):
+                    shutil.copyfile(self.root / source, folder / source)
+                done = subprocess.run(
+                    [sys.executable, str(driver), str(self.make)], cwd=folder, capture_output=True,
+                    text=True, errors="replace", check=False, env={**self.sh_env, "LC_ALL": "C"})
+                self.assertEqual(done.returncode, 0, done.stdout + done.stderr)
+                self.assertIn("OBJECT_CACHE: reused 0 of 2 objects", done.stdout)
+                self.assertIn("OBJECT_CACHE: reused 2 of 2 objects", done.stdout)
+                rows = (folder / "one.jsonl").read_text(encoding="utf-8").splitlines()
+                last = json.loads(rows[-1])
+                self.assertEqual((last["completed"], last["total"]), (2, 2))
+
     def test_system_libraries_use_their_own_cache_and_are_named(self) -> None:
         library = "nk_lib_0123456789abcdef"
         (self.root / f"{library}.c").write_text(
