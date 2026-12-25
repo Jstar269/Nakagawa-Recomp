@@ -1101,6 +1101,52 @@ class NativeHostExitSourceTests(unittest.TestCase):
         after_host = route.index("        return;\n    }\n", opened)
         self.assertIn("if (pause_bare_key_resumes(ev)) s_pause_resume = 1;", route[after_host:])
 
+    def test_both_pause_menus_show_every_row_of_the_page_model(self) -> None:
+        """The pause and the menu over a running game (#5853) show what gui_pause_model gives them.
+
+        No self-test builds that function, and a row whose lines a merge of gui.c drops is gone from
+        both menus without an error. So every field of NkOverlayModel is set there, once, but for those
+        the page host sets itself, and both menus take the model from there.
+        MUTANT: drop one model.render_scale line -- the first check names the field.
+        """
+        rt = ROOT / "src" / "rt"
+
+        def code(*parts: str) -> str:
+            text = rt.joinpath(*parts).read_text(encoding="utf-8")
+            return re.sub(r"/\*.*?\*/", "", text, flags=re.S)
+
+        header, host, gui = code("overlay", "nk_overlay.h"), code("overlay", "overlay_host.c"), code("gui.c")
+        end = header.index("} NkOverlayModel;")
+        members = header[header.rindex("typedef struct", 0, end):end].partition("{")[2]
+        fields = re.findall(r"(\w+)\s*(?:\[[^\]]*\]\s*)?;", members)
+        self.assertIn("render_scale", fields)
+        self.assertEqual(len(fields), members.count(";"), "a field of NkOverlayModel is not read here")
+
+        model = _function_body(gui, "static NkOverlayModel gui_pause_model(void) {")
+        for field in fields:
+            if re.search(rf"\bmodel->{field} = ", host):
+                continue   # the page host's own: the layout's size, and whether a pad is connected
+            with self.subTest(field=field):
+                given = re.findall(rf"\bmodel\.{field} = |&model\.{field}\b", model)
+                self.assertEqual(len(given), 1, f"gui_pause_model must set {field} once")
+        # The Render scale row (#3391): the scale in force, a refused change's note, and who keeps it.
+        for line in ("model.render_scale = gegpu_render_scale_row();",
+                     "model.render_scale_note = s_pause_render_scale_note;",
+                     "model.render_scale_saved = gui_pause_render_scale_saved();"):
+            self.assertIn(line, model)
+
+        for menu, head, show in (
+            ("the pause", "static int gui_pause_compose(int w, int h, int rgba) {", "nk_overlay_host_draw("),
+            ("the menu over a running game", "static const NkUiDrawList *gui_running_pages_build(float *density) {",
+             "nk_overlay_host_build("),
+        ):
+            with self.subTest(menu=menu):
+                pages = gui[gui.index(head):]
+                pages = pages[:pages.index("\n}\n")]
+                shown = pages.index(show)
+                self.assertIn("model = gui_pause_model();", pages[:shown])
+                self.assertIn("&model", pages[shown:pages.index(";", shown)])
+
 
 class NativeHostSetupGuardTests(unittest.TestCase):
     """The compiler gate covers only what compiles, and a failed setup cleans up after itself."""

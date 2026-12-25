@@ -7602,6 +7602,17 @@ static int coherence_run_smooth_lines(void) {
     }
     const int asked = g_ace_on && ace_requested()->lines;
     int ok = sml_check_scale(asked);
+    /* A run that starts above 1x: the renderer has said that the part runs, so the settle at the run's
+     * end keeps it. Asked before the changes below, each of which says it again.
+     * MUTANT: drop gegpu_init_parts' ace_set_lines_scale for a scale above 1x -- the part "did not run". */
+    if (ok && asked && s_scale > 1) {
+        ace_finish();
+        if (!ace_effective()->lines) {
+            fprintf(stderr, "gpu coherence selftest [smooth-lines]: a run started at %dx draws the strips, and its report "
+                    "says that the part did not run\n", s_scale);
+            ok = 0;
+        }
+    }
     if (ok && g_ace_on) ok = sml_check_live_scale(asked);
     if (ok) printf("gpu coherence selftest: PASS %-22s scale=%d, the part %s\n", "smooth-lines", s_scale,
                    asked && s_scale > 1 ? "draws strips" : asked ? "is on and draws squares" : "is off");
