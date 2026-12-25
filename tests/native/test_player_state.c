@@ -9710,7 +9710,11 @@ static void test_android_exported_file_replaces_an_installed_build(void) {
     chosen.installed_plays = false;
     assert(player_android_inbox_notice(&game, &game, &chosen, false, &notice) && notice.replace &&
            strcmp(notice.state, NK_UI_EN_TITLE_INBOX_REPAIR) == 0 && !notice.space[0]);
+    /* A folder that can't be read claims nothing, not even the space a copy took (#5902). */
     chosen.installed_plays = true;
+    chosen.result = NK_ANDROID_INBOX_UNREADABLE;
+    assert(chosen.inbox_bytes != 0u);
+    assert(!player_android_inbox_notice(&game, &game, &chosen, false, &notice) && !notice.space[0]);
     chosen.inbox_bytes = 0u;
     chosen.result = NK_ANDROID_INBOX_DIFFERENT;
     assert(player_android_inbox_notice(&game, &game, &chosen, false, &notice) && notice.replace &&
