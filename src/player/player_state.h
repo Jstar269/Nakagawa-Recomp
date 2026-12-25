@@ -200,6 +200,7 @@ typedef enum {
 
 typedef enum {
     PLAYER_ONLINE_CHECK_OFF = 0,        /* the feature is off: never contacted */
+    PLAYER_ONLINE_CHECK_NO_DATABASE,    /* off: Cheats is on, but DOWNLOAD fetched no database */
     PLAYER_ONLINE_CHECK_READY,          /* on, not checked yet */
     PLAYER_ONLINE_CHECK_RUNNING,
     PLAYER_ONLINE_CHECK_OK,
@@ -651,6 +652,10 @@ typedef struct {
        cheats/<DISC-ID>.ini in the user data folder, and the game shows a marker while any
        cheat is on (src/rt/cheats.h). Off by default; an optional "cheats" key in the file. */
     bool cheats;
+    /* The installed cheat database came with DOWNLOAD on its page, whose card names GitHub; an
+       import clears it. The optional key is "cheat_db_downloaded". Check online features asks
+       GitHub about the database only then (player_app_online_check_on). */
+    bool cheat_db_downloaded;
     /* The folder the last file picker picked from (Add disc, PSP fonts), where
        the next one opens. Empty on a first run: the pickers then open at the
        Desktop (player_app_picker_start_folder). */
@@ -4012,10 +4017,16 @@ void player_app_request_storage_sizes(PlayerApp *app, bool build, bool covers);
 /* Clear cached box art so covers can download again when viewed (#2632). */
 void player_app_refresh_cover_art_cache(PlayerApp *app);
 void player_app_toggle_download_cover_art(PlayerApp *app);
-/* Check online features (#4759). Whether the user has turned the feature on: the cheat database,
-   which has no switch of its own, counts as on while Cheats is on, and the update check while
-   Check at start is. */
+/* The cheat database was replaced: by DOWNLOAD (downloaded) or by the user's own file. Stored. */
+void player_app_cheat_db_replaced(PlayerApp *app, bool downloaded);
+/* Check online features (#4759). Whether the user has turned the feature on. The cheat database
+   has no switch of its own: it counts as on while Cheats is on and a database that DOWNLOAD
+   fetched is installed (cheat_db.installed), so nothing goes to GitHub before that button. The
+   update check is on while Check at start is. */
 bool player_app_online_check_on(const PlayerApp *app, PlayerOnlineCheckFeature feature);
+/* What the line of a feature that is not on says: PLAYER_ONLINE_CHECK_OFF or _NO_DATABASE. */
+PlayerOnlineCheckState player_app_online_check_off(const PlayerApp *app,
+                                                   PlayerOnlineCheckFeature feature);
 /* Every line back to Off or not checked yet, as the page opens and as a check starts. */
 void player_app_online_check_reset(PlayerApp *app);
 /* The line's name and its sentence, in plain words. */

@@ -651,7 +651,7 @@ not contacted. The code is in `src/player/main.c` (`player_online_check_start`).
 | --- | --- | --- |
 | Online play | Online play is on for the chosen server | One TCP connection to the server's lobby port, then one to its data port, each closed again. No login and no other byte (`nk_relay_probe`); the server sees this network's address, as the Online play card says. |
 | Cover art | **Download cover art** is on | The start of one cover that is the same for everyone (Patapon), so the request names no game of yours. |
-| Cheat database | **Cheats** is on (the database has no switch of its own) | The list of sources, then the start of the file it names first. The rest is not downloaded. |
+| Cheat database | **Cheats** is on and the installed database came with **DOWNLOAD** (`cheat_db_downloaded` in the settings); without one, or with a file of your own, it says **Off (download the database first)** and nothing is sent | The list of sources, then the start of the file it names first. The rest is not downloaded. |
 | Achievements | **Achievements** is on and a sign-in is stored; without one it says **Not signed in** and nothing is sent | RetroAchievements' look-up of a game by its hash, with a hash of 32 zeros. No name and no token, so it does not check the sign-in itself. |
 | News | **Show news** is on | The news request of About. |
 | Update check | **Check at start** is on | The request of **CHECK FOR UPDATES**. |

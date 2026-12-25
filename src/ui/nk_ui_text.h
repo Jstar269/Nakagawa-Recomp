@@ -864,6 +864,7 @@ NkUiTextBackend nk_ui_text_fixed(void);
 #define NK_UI_EN_SETTINGS_ONLINE_CHECK_UPDATES "Update check"
 #define NK_UI_EN_SETTINGS_ONLINE_CHECK_OFF "Off"
 #define NK_UI_EN_SETTINGS_ONLINE_CHECK_OFF_CHEATS "Off (Cheats is off)"
+#define NK_UI_EN_SETTINGS_ONLINE_CHECK_OFF_DATABASE "Off (download the database first)"
 #define NK_UI_EN_SETTINGS_ONLINE_CHECK_OFF_UPDATES "Off (Check at start is off)"
 #define NK_UI_EN_SETTINGS_ONLINE_CHECK_READY "Not checked yet"
 #define NK_UI_EN_SETTINGS_ONLINE_CHECK_RUNNING "Checking…"

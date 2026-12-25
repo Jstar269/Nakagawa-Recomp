@@ -1974,6 +1974,7 @@ static PlayerUiAction player_ui_render_settings(PlayerUiNk *player, PlayerApp *a
             case PLAYER_ONLINE_CHECK_OK: row->tone = PLAYER_UI_ONLINE_CHECK_GOOD; break;
             case PLAYER_ONLINE_CHECK_NOT_SIGNED_IN: row->tone = PLAYER_UI_ONLINE_CHECK_PLAIN; break;
             case PLAYER_ONLINE_CHECK_OFF:
+            case PLAYER_ONLINE_CHECK_NO_DATABASE:
             case PLAYER_ONLINE_CHECK_READY:
             case PLAYER_ONLINE_CHECK_RUNNING:
             case PLAYER_ONLINE_CHECK_UNAVAILABLE:

@@ -8584,8 +8584,11 @@ class NativePlayerUiTests(unittest.TestCase):
                          "WAIT_LAID_OUT=5000")
     ONLINE_CHECK_NAMES = ("Online play", "Cover art", "Cheat database", "Achievements", "News",
                           "Update check")
-    ONLINE_CHECK_ALL_ON = {"download_cover_art": True, "cheats": True, "online_news": True,
+    ONLINE_CHECK_ALL_ON = {"download_cover_art": True, "cheats": True,
+                           "cheat_db_downloaded": True, "online_news": True,
                            "news_area_version": 1, "check_updates_at_start": True}
+    # A cheat database as DOWNLOAD left it: the line needs the file and the saved mark.
+    ONLINE_CHECK_DATABASE = b"_S TEST-00002\n_C0 Kept\n"
 
     def online_check_lines(self, run: dict[str, object]) -> dict[str, list[str]]:
         """What each line of the page said, in order."""
@@ -8633,8 +8636,10 @@ class NativePlayerUiTests(unittest.TestCase):
     def online_check_run(self, settings: dict[str, object], env: dict[str, str],
                          steps: tuple[str, ...] = ("KEY_RETURN", "WAIT_MS=1500"),
                          ) -> dict[str, object]:
+        seed = self.ONLINE_CHECK_DATABASE if settings.get("cheat_db_downloaded") else None
         return self.next_ui_run("online-settings", self.ONLINE_CHECK_OPEN + steps,
-                                settings=settings, env_extra=env, wait_background=True)
+                                settings=settings, env_extra=env, wait_background=True,
+                                cheat_db_seed=seed)
 
     def test_next_ui_online_check_with_everything_off_sends_nothing(self) -> None:
         """#4759: with no feature on, CHECK NOW lists each as off and makes no request."""
@@ -8664,6 +8669,10 @@ class NativePlayerUiTests(unittest.TestCase):
             ):
                 with self.subTest(feature=name):
                     settings = {key: True, "news_area_version": 1}
+                    kept = None
+                    if key == "cheats":
+                        settings["cheat_db_downloaded"] = True
+                        kept = self.ONLINE_CHECK_DATABASE
                     opened = self.online_check_run(settings, env, ("WAIT_MS=300",))
                     self.assertEqual(self.online_requests(opened), [], "the page asks nothing")
                     self.assertEqual(self.online_check_lines(opened)[name], ["Not checked yet|"])
@@ -8676,7 +8685,42 @@ class NativePlayerUiTests(unittest.TestCase):
                     self.assertEqual(run["settings"], opened["settings"], "no setting changed")
                     self.assertEqual(run["data_folder_files"], opened["data_folder_files"],
                                      "nothing was installed or cached")
-                    self.assertIsNone(run["cheat_db_bytes"])
+                    self.assertEqual(run["cheat_db_bytes"], kept)
+
+    def test_next_ui_online_check_asks_github_for_no_database_before_its_download(self) -> None:
+        """#4759: Cheats names no server, so with Cheats on and no database, or with the user's own
+        file, CHECK NOW sends nothing and the line says why. After DOWNLOAD and its confirmation
+        the same page asks. Failing-before: Cheats alone sent two requests to GitHub."""
+        source_list = ("cheat_db_get url=https://raw.githubusercontent.com/Jstar269/"
+                       "nakagawa-recomp/main/assets/cheat_db_sources.json")
+        with self.online_check_answers() as env:
+            for seed in (None, self.ONLINE_CHECK_DATABASE):
+                with self.subTest(own_file=seed is not None):
+                    run = self.next_ui_run(
+                        "online-settings",
+                        self.ONLINE_CHECK_OPEN + ("KEY_RETURN", "WAIT_MS=1500"),
+                        settings={"cheats": True}, env_extra=env, cheat_db_seed=seed,
+                        wait_background=True)
+                    self.assertEqual(self.online_requests(run), [])
+                    self.assertEqual(self.online_check_lines(run)["Cheat database"],
+                                     ["Off (download the database first)|"])
+                    self.assertEqual(run["cheat_db_bytes"], seed)
+            run = self.next_ui_run(
+                "online-settings",
+                ("WAIT_LAID_OUT=5000",) + ("KEY_DOWN",) * (8 if os.name == "nt" else 7)
+                + self.DISCORD_ROW_DOWNS
+                + ("KEY_RETURN", "WAIT_VIEW=cheat_db,5000", "WAIT_LAID_OUT=5000",
+                   "KEY_RETURN", "WAIT_VIEW=cheat_db_confirm,5000", "WAIT_LAID_OUT=5000",
+                   "KEY_UP", "KEY_RETURN", "WAIT_VIEW=cheat_db,5000", "WAIT_LAID_OUT=5000",
+                   "KEY_ESCAPE", "WAIT_VIEW=online_settings,5000")
+                + self.ONLINE_CHECK_OPEN + ("KEY_RETURN", "WAIT_MS=1500"),
+                settings={"cheats": True}, env_extra=env, wait_background=True)
+            database = "cheat_db_get url=" + env["NK_UI_TEST_CHEAT_DB_URL"]
+            self.assertEqual(self.online_requests(run), [source_list, database] * 2)
+            self.assertEqual(self.online_check_lines(run)["Cheat database"][-1], "Working|")
+            saved = run["settings"]
+            assert isinstance(saved, dict)
+            self.assertIs(saved.get("cheat_db_downloaded"), True)
 
     def test_next_ui_online_check_update_line_reads_the_release_list(self) -> None:
         """#4759: the update check's line is there when Check at start is on; the check asks for
@@ -8720,7 +8764,7 @@ class NativePlayerUiTests(unittest.TestCase):
                          "Cheat database": f"{answer}|HTTP_404",
                          "News": f"{answer}|HTTP_404", "Update check": "Working|"},
         }
-        kept = b"_S TEST-00002\n_C0 Kept\n"
+        kept = self.ONLINE_CHECK_DATABASE
         with self.online_check_answers() as env:
             for failure, lines in expected.items():
                 with self.subTest(failure=failure):
@@ -8741,7 +8785,7 @@ class NativePlayerUiTests(unittest.TestCase):
         ends the check at once, and closing the player does not wait for the request."""
         with self.online_check_answers() as env:
             env["NK_UI_TEST_HTTP_FAILURE"] = "stall"
-            settings = {"download_cover_art": True, "cheats": True}
+            settings = {"download_cover_art": True, "cheats": True, "cheat_db_downloaded": True}
             began = time.monotonic()
             late = self.online_check_run(
                 settings, {**env, "NK_UI_TEST_ONLINE_CHECK_LIMIT_MS": "400"})
@@ -8756,6 +8800,24 @@ class NativePlayerUiTests(unittest.TestCase):
             self.assertEqual(self.online_check_lines(closed)["Cover art"][-1], "Checking…|")
             self.assertLess(time.monotonic() - began, 29.0,
                             "no run waited for a request that takes 30 seconds")
+
+    def test_next_ui_online_check_ends_when_the_page_is_left(self) -> None:
+        """#4759: leaving the page cancels the check. Opened again, the page starts afresh: past the
+        old check's time limit its line still says that nothing was checked. Failing-before,
+        without that half of player_online_check_tick: the old check still ran, and its end was
+        shown on the page opened anew."""
+        with self.online_check_answers() as env:
+            run = self.online_check_run(
+                {"download_cover_art": True},
+                {**env, "NK_UI_TEST_HTTP_FAILURE": "stall",
+                 "NK_UI_TEST_ONLINE_CHECK_LIMIT_MS": "2500"},
+                ("KEY_RETURN", "WAIT_MS=300", "KEY_ESCAPE", "WAIT_VIEW=online_settings,5000",
+                 "WAIT_LAID_OUT=5000", "KEY_RETURN", "WAIT_VIEW=online_check,5000",
+                 "WAIT_MS=3500"))
+        self.assertEqual([view for view, _ in self.screens(run)],
+                         ["online_settings", "online_check", "online_settings", "online_check"])
+        self.assertEqual(self.online_check_lines(run)["Cover art"],
+                         ["Not checked yet|", "Checking…|", "Not checked yet|"])
 
     def test_next_ui_online_check_connects_to_the_chosen_server_and_sends_nothing(self) -> None:
         """#4759: Online play's line connects to the server its card named, here one on this PC,

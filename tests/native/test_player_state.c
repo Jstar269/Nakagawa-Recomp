@@ -38646,6 +38646,7 @@ int main(int argc, char **argv) {
                 {"download_cover_art", s_app2->settings.download_cover_art},
                 {"achievements_enabled", s_app2->settings.achievements_enabled},
                 {"cheats", s_app2->settings.cheats},
+                {"cheat_db_downloaded", s_app2->settings.cheat_db_downloaded},
                 {"check_updates_at_start", s_app2->settings.check_updates_at_start},
                 {"discord_presence", s_app2->settings.discord_presence},
             };
@@ -39473,6 +39474,48 @@ int main(int argc, char **argv) {
             assert(saved && strstr(saved, "\"cheats\": false") != NULL &&
                    strstr(saved, "session-cheats") == NULL);
             free(saved);
+        }
+
+        /* #4759: the cheat database's line on Check online features. Cheats names no server, so
+           GitHub is asked only once DOWNLOAD, whose card names it, has installed a database.
+           Failing-before: Cheats alone, or a file of the user's own, turned the line on. */
+        {
+            const PlayerOnlineCheckFeature db = PLAYER_ONLINE_CHECK_CHEAT_DB;
+            write_text_file(test_settings_path, "{\"schema_version\": 2, \"cheats\": true}");
+            player_app_init(s_app2);
+            assert(player_app_load_settings(s_app2, test_settings_path) == NK_OK);
+            assert(strlen(test_settings_path) < sizeof(s_app2->settings_path));
+            memcpy(s_app2->settings_path, test_settings_path, strlen(test_settings_path) + 1u);
+            assert(!s_app2->settings.cheat_db_downloaded && !player_app_online_check_on(s_app2, db));
+            snprintf(s_app2->cheat_db.installed, sizeof(s_app2->cheat_db.installed), "2026-12-25");
+            assert(!player_app_online_check_on(s_app2, db));
+            player_app_online_check_reset(s_app2);
+            assert(s_app2->online_check.lines[db].state == PLAYER_ONLINE_CHECK_NO_DATABASE);
+            player_app_cheat_db_replaced(s_app2, true);
+            assert(player_app_online_check_on(s_app2, db));
+            player_app_init(s_app2);
+            assert(player_app_load_settings(s_app2, test_settings_path) == NK_OK);
+            assert(s_app2->settings.cheat_db_downloaded);
+            assert(!player_app_online_check_on(s_app2, db));   /* the file is gone */
+            snprintf(s_app2->cheat_db.installed, sizeof(s_app2->cheat_db.installed), "2026-12-25");
+            assert(player_app_online_check_on(s_app2, db));
+            s_app2->settings.cheats = false;
+            assert(!player_app_online_check_on(s_app2, db));
+            player_app_online_check_reset(s_app2);
+            assert(s_app2->online_check.lines[db].state == PLAYER_ONLINE_CHECK_OFF);
+            s_app2->settings.cheats = true;
+            assert(strlen(test_settings_path) < sizeof(s_app2->settings_path));
+            memcpy(s_app2->settings_path, test_settings_path, strlen(test_settings_path) + 1u);
+            player_app_cheat_db_replaced(s_app2, false);        /* USE MY OWN FILE */
+            assert(!player_app_online_check_on(s_app2, db));
+            player_app_init(s_app2);
+            assert(player_app_load_settings(s_app2, test_settings_path) == NK_OK);
+            assert(!s_app2->settings.cheat_db_downloaded);
+            write_text_file(test_settings_path,
+                            "{\"schema_version\": 2, \"cheat_db_downloaded\": 1}");
+            assert(player_app_load_settings(s_app2, test_settings_path) == NK_OK);
+            assert(!s_app2->settings.cheat_db_downloaded);
+            s_app2->settings_path[0] = '\0';
         }
 
         /* Opt-in cover art (#2632): off by default, persisted cleanly, toggleable, and

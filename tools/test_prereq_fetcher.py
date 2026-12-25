@@ -2622,6 +2622,7 @@ class TestNetworkEgressAllowlist(unittest.TestCase):
         """#4759: Check online features starts a worker only after its button, and only for a
         feature that is on: the Off answer comes before any transport is looked at."""
         main = (REPO_ROOT / "src" / "player" / "main.c").read_text(encoding="utf-8")
+        pstate = (REPO_ROOT / "src" / "player" / "player_state.c").read_text(encoding="utf-8")
         requests = [found.start() for found in
                     re.finditer(r"online_check\.start_requested = true;", main)]
         self.assertEqual(len(requests), 1)
@@ -2636,8 +2637,13 @@ class TestNetworkEgressAllowlist(unittest.TestCase):
                         start.index("SDL_CreateThread(player_online_check_thread"))
         prepare = main.split("static PlayerOnlineCheckState player_online_check_prepare(", 1)[1]
         self.assertTrue(prepare.split("{\n", 1)[1].startswith(
-            "    if (!player_app_online_check_on(app, job->feature)) "
-            "return PLAYER_ONLINE_CHECK_OFF;\n"))
+            "    if (!player_app_online_check_on(app, job->feature))\n"
+            "        return player_app_online_check_off(app, job->feature);\n"))
+        # The cheat database is asked only once its own DOWNLOAD installed one.
+        self.assertIn("return app->settings.cheats && app->settings.cheat_db_downloaded &&\n"
+                      "                   app->cheat_db.installed[0] != '\\0';\n", pstate)
+        marks = re.findall(r"player_app_cheat_db_replaced\(app, ([^;]+)\);", main)
+        self.assertEqual(marks, ["job->kind == PLAYER_CHEAT_DB_DOWNLOAD"])
         # Each request names a host the feature already has, never one of its own.
         check = main[main.index("/* Check online features (#4759): CHECK NOW on its page."):
                      main.index("static void player_online_check_shutdown(void) {")]

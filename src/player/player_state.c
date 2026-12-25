@@ -1735,6 +1735,7 @@ void player_app_settings_init_default(PlayerSettings *settings) {
     settings->achievements_enabled = false;
     settings->download_cover_art = false;
     settings->cheats = false;
+    settings->cheat_db_downloaded = false;
     settings->picker_folder[0] = '\0';
     settings->rebuild_prompt_version[0] = '\0';
     settings->developer_mode = false;
@@ -2713,6 +2714,11 @@ NkResult player_app_load_settings(PlayerApp *app, const char *file_path) {
     if (cheats_node && nk_json_get_bool(cheats_node, &cheats_val)) {
         app->settings.cheats = cheats_val;
     }
+    /* Only true counts: a file without the key, or an older version's, asks nothing (#4759). */
+    bool cheat_db_downloaded = false;
+    app->settings.cheat_db_downloaded =
+        nk_json_get_bool(nk_json_obj_get(root, "cheat_db_downloaded"), &cheat_db_downloaded) &&
+        cheat_db_downloaded;
 
     /* A folder that no longer fits is dropped, not cut short. */
     const char *picker_folder = nk_json_get_string(nk_json_obj_get(root, "picker_folder"));
@@ -3030,6 +3036,8 @@ NkResult player_app_save_settings(const PlayerApp *app, const char *file_path) {
     fprintf(f, "  \"download_cover_art\": %s,\n",
             app->settings.download_cover_art ? "true" : "false");
     fprintf(f, "  \"cheats\": %s,\n", app->settings.cheats ? "true" : "false");
+    fprintf(f, "  \"cheat_db_downloaded\": %s,\n",
+            app->settings.cheat_db_downloaded ? "true" : "false");
     player_settings_write_string(f, "picker_folder", app->settings.picker_folder);
     player_settings_write_string(f, "rebuild_prompt_version",
                                  app->settings.rebuild_prompt_version);
@@ -15635,12 +15643,20 @@ void player_app_toggle_download_cover_art(PlayerApp *app) {
     maybe_persist_settings(app);
 }
 
+void player_app_cheat_db_replaced(PlayerApp *app, bool downloaded) {
+    if (!app || app->settings.cheat_db_downloaded == downloaded) return;
+    app->settings.cheat_db_downloaded = downloaded;
+    maybe_persist_settings(app);
+}
+
 bool player_app_online_check_on(const PlayerApp *app, PlayerOnlineCheckFeature feature) {
     if (!app) return false;
     switch (feature) {
         case PLAYER_ONLINE_CHECK_ONLINE_PLAY: return player_app_online_play_consented(&app->settings);
         case PLAYER_ONLINE_CHECK_COVER_ART: return app->settings.download_cover_art;
-        case PLAYER_ONLINE_CHECK_CHEAT_DB: return app->settings.cheats;
+        case PLAYER_ONLINE_CHECK_CHEAT_DB:
+            return app->settings.cheats && app->settings.cheat_db_downloaded &&
+                   app->cheat_db.installed[0] != '\0';
         case PLAYER_ONLINE_CHECK_ACHIEVEMENTS: return app->settings.achievements_enabled;
         case PLAYER_ONLINE_CHECK_NEWS: return app->settings.online_news;
         case PLAYER_ONLINE_CHECK_UPDATES: return app->settings.check_updates_at_start;
@@ -15649,12 +15665,19 @@ bool player_app_online_check_on(const PlayerApp *app, PlayerOnlineCheckFeature f
     return false;
 }
 
+PlayerOnlineCheckState player_app_online_check_off(const PlayerApp *app,
+                                                   PlayerOnlineCheckFeature feature) {
+    return app && feature == PLAYER_ONLINE_CHECK_CHEAT_DB && app->settings.cheats
+               ? PLAYER_ONLINE_CHECK_NO_DATABASE : PLAYER_ONLINE_CHECK_OFF;
+}
+
 void player_app_online_check_reset(PlayerApp *app) {
     if (!app) return;
     for (int i = 0; i < PLAYER_ONLINE_CHECK_COUNT; i++) {
         PlayerOnlineCheckLine *line = &app->online_check.lines[i];
         line->state = player_app_online_check_on(app, (PlayerOnlineCheckFeature)i)
-                          ? PLAYER_ONLINE_CHECK_READY : PLAYER_ONLINE_CHECK_OFF;
+                          ? PLAYER_ONLINE_CHECK_READY
+                          : player_app_online_check_off(app, (PlayerOnlineCheckFeature)i);
         line->detail[0] = '\0';
     }
 }
@@ -15682,6 +15705,8 @@ const char *player_online_check_text(PlayerOnlineCheckFeature feature,
                    : feature == PLAYER_ONLINE_CHECK_UPDATES
                        ? NK_UI_STR(SETTINGS_ONLINE_CHECK_OFF_UPDATES)
                        : NK_UI_STR(SETTINGS_ONLINE_CHECK_OFF);
+        case PLAYER_ONLINE_CHECK_NO_DATABASE:
+            return NK_UI_STR(SETTINGS_ONLINE_CHECK_OFF_DATABASE);
         case PLAYER_ONLINE_CHECK_READY: return NK_UI_STR(SETTINGS_ONLINE_CHECK_READY);
         case PLAYER_ONLINE_CHECK_RUNNING: return NK_UI_STR(SETTINGS_ONLINE_CHECK_RUNNING);
         case PLAYER_ONLINE_CHECK_OK:

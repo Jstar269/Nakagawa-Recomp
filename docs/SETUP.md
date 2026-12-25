@@ -2404,7 +2404,9 @@ then the pinned file the list names (today
 `https://raw.githubusercontent.com/Saramagrean/CWCheat-Database-Plus-/<commit>/cheat.db`, about
 9 MB). GitHub, which runs that host, sees your IP address as any web host does. A redirect to a
 full `https://` address on that host is followed, at most five times for each request; any other
-redirect is refused. Nothing is uploaded, and nothing repeats on its own.
+redirect is refused. Nothing is uploaded, and nothing repeats on its own. **CHECK NOW** on **Check online
+features** asks for the same list and the start of the file only while **Cheats** is on and the database you have came
+from **DOWNLOAD**.
 
 **Show news** fetches a short list of project news from
 `https://raw.githubusercontent.com/Jstar269/nakagawa-recomp/main/assets/news.json`. The request is a GET

@@ -2573,6 +2573,8 @@ static void player_cheat_db_poll(PlayerApp *app) {
         }
     } else {
         player_cheat_db_say(app, job->result, &job->counts, job->error);
+        if (job->result == NK_CHEAT_DB_OK)
+            player_app_cheat_db_replaced(app, job->kind == PLAYER_CHEAT_DB_DOWNLOAD);
         app->cheat_db.status_seen = app->active_view == VIEW_CHEAT_DB ||
                                     app->active_view == VIEW_CHEAT_DB_BUSY ||
                                     app->active_view == VIEW_CHEAT_DB_CONFIRM;
@@ -3172,7 +3174,8 @@ static bool player_online_check_signed_in(void) {
    line's, and nothing is sent. */
 static PlayerOnlineCheckState player_online_check_prepare(const PlayerApp *app,
                                                           PlayerOnlineCheckJob *job) {
-    if (!player_app_online_check_on(app, job->feature)) return PLAYER_ONLINE_CHECK_OFF;
+    if (!player_app_online_check_on(app, job->feature))
+        return player_app_online_check_off(app, job->feature);
     switch (job->feature) {
         case PLAYER_ONLINE_CHECK_ONLINE_PLAY:
             return nk_adhoc_relay_parse_server(app->settings.online_play_server, job->host,
@@ -3215,6 +3218,7 @@ static PlayerOnlineCheckState player_online_check_prepare(const PlayerApp *app,
 static void player_online_check_start(PlayerApp *app) {
     const uint32_t limit = player_ui_test_online_check_limit_ms(PLAYER_ONLINE_CHECK_LIMIT_MS);
     if (app->online_check.running) return;
+    player_cheat_db_refresh_installed(app);
     player_app_online_check_reset(app);
     for (int i = 0; i < PLAYER_ONLINE_CHECK_COUNT; i++) {
         PlayerOnlineCheckLine *line = &app->online_check.lines[i];
@@ -3698,6 +3702,7 @@ static void player_ui_settings_apply(PlayerApp *app, PlayerUiSettingsOp op, size
             player_cheat_db_open(app);
             break;
         case PLAYER_UI_SETTINGS_OPEN_ONLINE_CHECK:
+            player_cheat_db_refresh_installed(app);
             player_app_online_check_reset(app);
             player_app_set_view(app, VIEW_ONLINE_CHECK);
             break;
