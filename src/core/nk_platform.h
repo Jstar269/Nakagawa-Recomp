@@ -785,9 +785,11 @@ void nk_platform_file_change_identity(const char *path, uint64_t *changed, uint6
 /* Change times move only with the system's clock tick (a few milliseconds, up
  * to 16 on Windows), so a second change in the tick of the first leaves the
  * same time. Returns once that clock is past `changed` (a change time from
- * nk_platform_file_change_identity): any later change on a local volume then
- * gets a new time. At once for 0 and for a file not changed just now; otherwise
- * it waits for the rest of that tick. False, without waiting, for a time more
+ * nk_platform_file_change_identity): any later change then gets a new time, on
+ * a local volume that keeps times as fine as that clock. One with coarser times
+ * (FAT two seconds, HFS+ one) can still give a change and its undoing the same
+ * time. At once for 0 and for a file not changed just now; otherwise it waits
+ * for the rest of that tick. False, without waiting, for a time more
  * than a tenth of a second ahead (another computer's clock, or this one was set
  * back), and after 100 pauses of about a millisecond. */
 bool nk_platform_file_clock_past(uint64_t changed);
