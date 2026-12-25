@@ -230,8 +230,12 @@ class ProcessTreeSamplingTests(unittest.TestCase):
 
     @unittest.skipUnless(sys.platform.startswith("linux"), "reads the live /proc of Linux")
     def test_a_live_child_is_sampled_on_linux(self) -> None:
-        with subprocess.Popen([sys.executable, "-c", "input()"], stdin=subprocess.PIPE) as child:
+        # Right after its exec the kernel reports a resident set of 0 pages: wait until the child is up.
+        with subprocess.Popen([sys.executable, "-c", "print(flush=True); input()"],
+                              stdin=subprocess.PIPE, stdout=subprocess.PIPE) as child:
             try:
+                assert child.stdout is not None
+                child.stdout.readline()
                 self.assertGreater(compiler_compare._process_tree_working_set(child.pid), 100_000)
             finally:
                 child.communicate(b"\n")
@@ -286,7 +290,8 @@ class FakeToolchain:
                 f"CC={assignments.get('CC', 'fake')}\n"
                 f"CFLAGS={cflags}\nGE_CFLAGS={assignments.get('GE_CFLAGS', '-O2')}\n"
                 f"LDFLAGS={ldflags}\nLIBS=-lm\n"
-                "RUNTIME_OPT=-O0\nRECOMP_OPT=-O0\nRECOMP_FLAGS=-O0\n"
+                f"RUNTIME_OPT={assignments.get('RUNTIME_OPT', '-O0')}\n"
+                f"RECOMP_OPT={assignments.get('RECOMP_OPT', '-O0')}\nRECOMP_FLAGS=-O0\n"
                 "CODEGEN_BACKEND=c\nCODEGEN_USER_ARGS=\nCOSIM_CODEGEN_ARGS=--stack-census\n"
                 "SDL3_DIR=C:/msys64/ucrt64\n",
                 0.001,
@@ -461,6 +466,14 @@ class CompilerCompareTests(unittest.TestCase):
         for command in info:
             self.assertIn(f"RUNTIME_OPT={runtime_opt}", command)
             self.assertIn(f"RECOMP_OPT={recomp_opt}", command)
+        # CFLAGS and RECOMP_FLAGS carry the levels too, so only the command shows that Make has them.
+        for name, target in compiler_compare.GATE_CHAIN:
+            with self.subTest(gate=name):
+                gates = [command for command in self.fake.commands if command[-1] == target]
+                self.assertTrue(gates)
+                for command in gates:
+                    self.assertIn(f"RUNTIME_OPT={runtime_opt}", command)
+                    self.assertIn(f"RECOMP_OPT={recomp_opt}", command)
         flags = dict(token.split("=", 1) for token in info[1] if "=" in token)
         self.assertEqual([word for word in flags["CFLAGS"].split() if word.startswith("-O")], [runtime_opt])
         self.assertEqual([word for word in flags["RECOMP_FLAGS"].split() if word.startswith("-O")], [recomp_opt])
