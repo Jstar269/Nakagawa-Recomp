@@ -22943,7 +22943,9 @@ static int coherence_selftest_cases(void) {
         if (strcmp(only, "pipeline-cache-warm") == 0) return coherence_run_pipeline_cache(1);
         if (strcmp(only, "pipeline-cache-reject") == 0) return coherence_run_pipeline_cache_reject();
         if (strcmp(only, "pipeline-minmax") == 0) return coherence_run_pipeline_minmax();
-        if (strcmp(only, "kill-variants") == 0) return coherence_run_kill_variants();
+        /* With a list of the other destination-read path, the worker must get past that path's keys: the
+         * case itself stops it early. */
+        if (strcmp(only, "kill-variants") == 0) return prewarm_wait_done() && coherence_run_kill_variants();
         if (strcmp(only, "startup-check") == 0) return coherence_run_startup_check();
         if (strcmp(only, "pipeline-prewarm-cold") == 0) return coherence_run_prewarm(0);
         if (strcmp(only, "pipeline-prewarm-warm") == 0) return coherence_run_prewarm(1);

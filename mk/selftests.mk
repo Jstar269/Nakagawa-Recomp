@@ -1535,6 +1535,8 @@ $(HIDDEN_WINDOW_TARGETS): export SR_WINDOW_HIDDEN ?= 1
 # which draws each PSP test on both sides of its border, on the snapshot path, where the stencil cells
 # take those pipelines too, runs alone there. pipeline-prewarm-cold, -warm and -reject run in that order over one
 # data root, and pipeline-prewarm-exit ends its process by exit() while the worker makes a pipeline.
+# Over the same list kill-variants runs on the other destination-read path, where the interlock's keys must be left
+# out, and device-lost, live-scale and live-scale-lost run with the worker at work.
 # startup-check holds the start-up check's pictures to ge.c's and to the
 # device's on both destination-read paths, and `--startup-check fail` its way back to the software
 # renderer. The pipeline
@@ -1866,8 +1868,12 @@ gpu-coherence-selftest: $(GPU_COHERENCE_BIN)
 	$(GPU_COHERENCE_RUN) --pipeline-cache $(BUILD_DIR)/pipeline_cache_test/prewarm --case pipeline-clear-prewarm-warm
 	$(GPU_COHERENCE_RUN) --case pipeline-clear-prewarm-retry
 	$(GPU_COHERENCE_RUN) --pipeline-cache $(BUILD_DIR)/pipeline_cache_test/ahead --prewarm 1 --case pipeline-prewarm-cold
+	$(GPU_COHERENCE_RUN) --dst-read snapshot --pipeline-cache $(BUILD_DIR)/pipeline_cache_test/ahead --prewarm 1 --case kill-variants
 	$(GPU_COHERENCE_RUN) --pipeline-cache $(BUILD_DIR)/pipeline_cache_test/ahead --prewarm 1 --case pipeline-prewarm-warm
 	$(GPU_COHERENCE_RUN) --pipeline-cache $(BUILD_DIR)/pipeline_cache_test/ahead --prewarm 1 --case pipeline-prewarm-reject
+	$(GPU_COHERENCE_RUN) --validation --pipeline-cache $(BUILD_DIR)/pipeline_cache_test/ahead --prewarm 1 --case device-lost
+	$(GPU_COHERENCE_RUN) --validation --kill-variants 1 --pipeline-cache $(BUILD_DIR)/pipeline_cache_test/ahead --prewarm 1 --live-scale-ref $(BUILD_DIR)/live_scale_ref --case live-scale
+	$(GPU_COHERENCE_RUN) --validation --kill-variants 1 --pipeline-cache $(BUILD_DIR)/pipeline_cache_test/ahead --prewarm 1 --case live-scale-lost
 	$(GPU_COHERENCE_RUN) --pipeline-cache $(BUILD_DIR)/pipeline_cache_test/ahead_exit --prewarm 1 --case pipeline-prewarm-exit
 	$(GPU_COHERENCE_RUN) --validation --dst-read snapshot --pipeline-cache $(BUILD_DIR)/pipeline_cache_test/ahead_snap --prewarm 1 --case pipeline-prewarm-cold
 	$(GPU_COHERENCE_RUN) --validation --dst-read snapshot --pipeline-cache $(BUILD_DIR)/pipeline_cache_test/ahead_snap --prewarm 1 --case pipeline-prewarm-warm
