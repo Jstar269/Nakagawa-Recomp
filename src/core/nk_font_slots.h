@@ -41,7 +41,7 @@ typedef enum NkFontSlot {
  * first size group and this file for the second. A project folder without it serves the first. */
 #define NK_FONT_PROJECT_LATIN_SMALL_FILE "nkltns.pgf"
 /* Each of the other fourteen Latin indices has a project face of its own style, named for its
- * ordinal: nkltn1.pgf to nkltn7.pgf and nkltn9.pgf to nkltn15.pgf (nk_font_project_latin_index_file).
+ * ordinal: nkltn1.pgf to nkltn7.pgf and nkltn9.pgf to nkltn15.pgf (kProjectLatinIndexFile in nk_font.c).
  * The regular sans-serif faces of the two sizes keep the two names above. */
 
 /* Firmware exposes sixteen separately named Latin PGFs. The first and second groups each
