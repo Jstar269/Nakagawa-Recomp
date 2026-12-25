@@ -32603,6 +32603,125 @@ static void test_title_config_data_census(void) {
     if (loose_root[0]) rmdir(loose_root);
 }
 
+/* Lists `folder` through sceIo: bit i of the result is set when names[i] was listed, and *others
+ * counts the entries that are none of them. */
+static unsigned hle_stored_name_listing(const char *folder, const char *const *names,
+                                        size_t count, unsigned *others) {
+    CpuState cpu;
+    const uint32_t entry_addr = 0x0910e000u;
+    unsigned seen = 0u;
+    *others = 0u;
+    hle_archive_set_path(&cpu, 0x0910b000u, folder);
+    uint32_t fd = sr_hle_test_io_dopen(&cpu);
+    expect(fd >= 3u && fd < 64u, "the folder opens for listing");
+    if (fd < 3u || fd >= 64u) return 0u;
+    for (unsigned reads = 0; reads < 32u; reads++) {
+        memset(&cpu, 0, sizeof(cpu));
+        cpu.r[4] = fd;
+        cpu.r[5] = entry_addr;
+        MEM_W32(entry_addr + 0x15cu, 0u);
+        if (sr_hle_test_io_dread(&cpu) != 1u) break;
+        const char *name = (const char *)SR_HOST_LINEAR(entry_addr + 0x58u);
+        size_t match = 0;
+        while (match < count && strcmp(name, names[match]) != 0) match++;
+        if (match < count) seen |= 1u << match;
+        else (*others)++;
+    }
+    memset(&cpu, 0, sizeof(cpu));
+    cpu.r[4] = fd;
+    expect(sr_hle_test_io_dclose(&cpu) == 0u, "the listing closes");
+    return seen;
+}
+
+/* #3572: setup stores a disc file whose name is not plain ASCII under an ASCII name made from the
+ * disc's bytes (tools/test_iso_parity.py stages the same names). Opening, sizing and listing it
+ * through sceIo use the disc's own bytes, with the extracted-data index and beside an archive. */
+static void test_loose_names_outside_ascii(void) {
+    /* The letters outside the escapes are small: beside an archive a file is found by its
+     * folded key, which a case-sensitive host matches only then. */
+    static const struct { const char *stored, *guest, *body; } files[] = {
+        { "%C3%89.dat", "\xC3\x89.dat", "nfc" },
+        { "%C3%A9.dat", "\xC3\xA9.dat", "small" },
+        { "e%CC%81.dat", "e\xCC\x81.dat", "nfd" },
+        { "%83%41.dat", "\x83" "A.dat", "pair-A" },
+        { "%83%61.dat", "\x83" "a.dat", "pair-a" },
+        { "%95%5C.dat", "\x95\\.dat", "pair-5c" },
+        { "%25c3%2589.dat", "%c3%89.dat", "looks-escaped" },
+        { "a%41.bin", "a%41.bin", "plain" },
+        { "%83%5C/in.dat", "\x83\\/in.dat", "in-folder" },
+        /* Put there under its own name, not by setup: still found. */
+        { "\xC3\xB1.dat", "\xC3\xB1.dat", "own-name" },
+    };
+    enum { FILES = sizeof(files) / sizeof(files[0]) };
+    char scratch[MAX_PATH], base[MAX_PATH], path[MAX_PATH * 2];
+    char *old_data = hle_archive_route_env_copy(getenv("SR_DATAROOT"));
+    char *old_loose = hle_archive_route_env_copy(getenv("SR_LOOSE_CONTENT_ROOTS"));
+    reset_fixture();
+    sr_hle_init();
+    expect(hle_scratch_root(scratch, sizeof scratch), "the stored-name fixture has a scratch root");
+    snprintf(base, sizeof base, "%s/stored_names_%lu", scratch, (unsigned long)getpid());
+    snprintf(path, sizeof path, "%s/names/%%83%%5C", base);
+    int made = nk_platform_mkdir_p(path);
+    for (size_t i = 0; i < FILES; i++) {
+        snprintf(path, sizeof path, "%s/names/%s", base, files[i].stored);
+        FILE *file = nk_fopen_utf8(path, "wb");
+        size_t size = strlen(files[i].body);
+        if (!file || fwrite(files[i].body, 1u, size, file) != size) made = 0;
+        if (file && fclose(file) != 0) made = 0;
+    }
+    expect(made, "the stored-name fixture was created");
+    hle_test_setenv("SR_DATAROOT", base);
+    hle_test_setenv("SR_LOOSE_CONTENT_ROOTS", NULL);
+    snprintf(path, sizeof path, "%s/pack.xb", base);
+    for (int archive = 0; archive < 2; archive++) {
+        static const uint8_t member[] = "member";
+        const HleXbEntry entry = { "names/member.dat", member, sizeof(member) - 1u };
+        if (archive) expect(hle_xb_write(path, &entry, 1u), "an archive joins the fixture");
+        sr_hle_test_data_reset(0);
+        expect(sr_host_data_prepare() == SR_DATA_TEST_STATE_READY, "the stored-name root is READY");
+        for (size_t i = 0; i < FILES; i++) {
+            char guest[128];
+            uint32_t size = 0;
+            snprintf(guest, sizeof guest, "disc0:/PSP_GAME/USRDIR/names/%s", files[i].guest);
+            expect(hle_archive_route_file_matches(guest, files[i].body),
+                   "a file opens under the disc's own name and holds its own bytes");
+            expect(hle_archive_route_stat_result(guest, &size) == 0u &&
+                       size == strlen(files[i].body), "sceIoGetstat finds it by the same name");
+        }
+        expect(hle_archive_route_open_result("disc0:/PSP_GAME/USRDIR/names/%25c3%2589.dat") ==
+                   0x80010002u, "a stored name is not a second name of its file");
+        expect(hle_archive_route_open_result("disc0:/PSP_GAME/USRDIR/names/%C3%A9.dat") ==
+                   0x80010002u, "a name that only looks stored opens no other file");
+
+        const char *names[FILES];
+        unsigned others = 0u;
+        for (size_t i = 0; i < FILES; i++) names[i] = i == 8u ? "\x83\\" : files[i].guest;
+        unsigned seen = hle_stored_name_listing("disc0:/PSP_GAME/USRDIR/names", names, FILES,
+                                                &others);
+        expect(seen == (1u << FILES) - 1u, "the listing gives every file the disc's own bytes");
+        expect(others == (archive ? 1u : 0u), "and names nothing else but the archive's member");
+        static const char *const inner[] = { "in.dat" };
+        seen = hle_stored_name_listing("disc0:/PSP_GAME/USRDIR/names/\x83\\", inner, 1u, &others);
+        expect(seen == 1u && others == 0u,
+               "a folder stored escaped lists its file under the disc's own name");
+    }
+    (void)nk_remove_utf8(path);
+    for (size_t i = 0; i < FILES; i++) {
+        snprintf(path, sizeof path, "%s/names/%s", base, files[i].stored);
+        (void)nk_remove_utf8(path);
+    }
+    static const char *const folders[] = { "/names/%83%5C", "/names", "" };
+    for (size_t i = 0; i < sizeof(folders) / sizeof(folders[0]); i++) {
+        snprintf(path, sizeof path, "%s%s", base, folders[i]);
+        (void)rmdir(path);
+    }
+    sr_hle_test_data_reset(0);
+    hle_archive_route_set_env("SR_DATAROOT", old_data);
+    hle_archive_route_set_env("SR_LOOSE_CONTENT_ROOTS", old_loose);
+    free(old_data);
+    free(old_loose);
+}
+
 static void test_archive_mode_preserves_loose_routes(void) {
     static const char *const paths[] = {
         "ms0:/PSP/SAVEDATA/NAKAGAWAGAMEDATA/GAMEDATA.BDL",
@@ -87407,6 +87526,7 @@ static int hle_selftest_main(int argc, char **argv) {
     test_direct_xb_malformed_archive_fails_closed();
     test_direct_xb_many_members_skip_loose_walk();
     test_host_data_scan_scaling();
+    test_loose_names_outside_ascii();
     test_archive_mode_preserves_loose_routes();
     test_unprepared_route_lookup_fails_closed_without_building();
     test_slow_enumeration_completes_before_guest_start();

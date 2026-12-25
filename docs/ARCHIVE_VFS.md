@@ -56,6 +56,20 @@ A PSP opens a folder of the disc with `sceIoOpen` and closes it with 0 (`PSP-UMD
 of the loose files or an archive does the same through `disc0:`. Every other call on that descriptor
 is unmeasured and stops at `IO_FOLDER_OPERATION`.
 
+## Names outside ASCII
+
+A host folds or normalizes bytes outside ASCII by its own rules, so two disc
+files could become one host file. Setup therefore stores such a file under an
+ASCII name made from the disc's bytes, for example `%83%41.DAT` for the bytes
+`83 41` and `.DAT`. `sr_vfs_host_name_from_disc` in `src/rt/asset_index.h`
+holds the rule, and `stage_host_name` in `tools/nk_core/iso_inspect.py` gives
+the same names. The rule can be turned back, so no list is kept: loose files
+open, stat and list under the disc's own bytes. Every other ASCII name is
+stored as it is, except one that reads as such a stored name (`%C3.DAT`), whose
+`%` is stored as `%25`. A name whose stored form is longer than 255 characters
+is refused before anything is written (`[STAGE_NAME_TOO_LONG]`). Members of an
+unpacked `.xb.d` folder keep the names the archive gave them.
+
 ## Startup boundary
 
 `sr_host_data_prepare` discovers archive files in the declared data root before
