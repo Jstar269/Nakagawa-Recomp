@@ -304,7 +304,7 @@ static uint32_t s_flight_last_kind;
  * (sr_flight_mark). Index 0 is unused. Only terminal paths record without the trigger check,
  * and no mark is taken after a terminal, so while a mark is valid these are the counts an
  * armed checkpoint mode would have seen. */
-static uint64_t s_flight_kind_recorded[SR_FLIGHT_KIND_WATCH_CHANGE + 1u];
+static uint64_t s_flight_kind_recorded[SR_FLIGHT_KIND_LAST + 1u];
 static int s_flight_init_state;
 /* Ace Mode's line for an enhanced run, else empty. It holds ACE_SPEC_MAX bytes, the size of every line
  * the runtime accepts (ace-selftest checks that the longest line the key table formats fits it), so a
@@ -431,7 +431,8 @@ static uint32_t kind_class(uint32_t kind) {
     if (kind >= SR_FLIGHT_KIND_PRX_LOAD && kind <= SR_FLIGHT_KIND_PRX_UNLOAD) return SR_FLIGHT_CLASS_PRX;
     if (kind == SR_FLIGHT_KIND_FAULT_EXCEPTION || kind == SR_FLIGHT_KIND_NAN_ORIGIN) return SR_FLIGHT_CLASS_FAULT;
     if (kind >= SR_FLIGHT_KIND_FATAL_BREAK && kind <= SR_FLIGHT_KIND_FATAL_HOST) return SR_FLIGHT_CLASS_FATAL;
-    if (kind == SR_FLIGHT_KIND_MEDIA_TEST_MILESTONE || kind == SR_FLIGHT_KIND_MEDIA_STREAM_REJECTED)
+    if (kind == SR_FLIGHT_KIND_MEDIA_TEST_MILESTONE || kind == SR_FLIGHT_KIND_MEDIA_STREAM_REJECTED ||
+        kind == SR_FLIGHT_KIND_MEDIA_CAPTION)
         return SR_FLIGHT_CLASS_MEDIA;
     if (kind >= SR_FLIGHT_KIND_GE_LIST_ENQUEUE && kind <= SR_FLIGHT_KIND_GE_FINISH_COMMAND) return SR_FLIGHT_CLASS_GE;
     if (kind == SR_FLIGHT_KIND_PRESENT_SET_FRAMEBUF || kind == SR_FLIGHT_KIND_PRESENT_FRAME)
@@ -509,7 +510,7 @@ static int trigger_configure(const char *spec, uint32_t classes, uint32_t limit)
         const char *second = first ? strchr(first + 1, ':') : NULL;
         uint32_t kind = 0u, occurrence = 0u, after = 0u;
         if (!first || !second ||
-            !parse_trigger_number(kind_text, first, 1u, SR_FLIGHT_KIND_WATCH_CHANGE, &kind) ||
+            !parse_trigger_number(kind_text, first, 1u, SR_FLIGHT_KIND_LAST, &kind) ||
             !parse_trigger_number(first + 1, second, 1u, UINT32_MAX, &occurrence) ||
             !parse_trigger_number(second + 1, end, 0u, limit - 1u, &after)) {
             fprintf(stderr, "SR_FLIGHT_TRIGGER: checkpoint:KIND:N:AFTER needs a known kind, an "
@@ -656,7 +657,7 @@ static uint64_t record_locked(uint32_t event_class, uint32_t kind, uint32_t arg0
     s_flight_recorded = sequence;
     s_flight_last_sequence = sequence;
     s_flight_last_kind = kind;
-    if (kind <= SR_FLIGHT_KIND_WATCH_CHANGE) s_flight_kind_recorded[kind]++;
+    if (kind <= SR_FLIGHT_KIND_LAST) s_flight_kind_recorded[kind]++;
     return sequence;
 }
 
@@ -779,7 +780,7 @@ int sr_flight_mark(SrFlightMark *out) {
     if (s_flight_init_state != 2) sr_flight_init();
     if (s_flight_classes == 0u || s_flight_trigger_count != 0u || s_flight_recorded == 0u) return 0;
     const uint32_t kind = s_flight_last_kind;
-    if (kind == 0u || kind > SR_FLIGHT_KIND_WATCH_CHANGE) return 0;
+    if (kind == 0u || kind > SR_FLIGHT_KIND_LAST) return 0;
     const uint32_t event_class = kind_class(kind);
     if (event_class == 0u || event_class == SR_FLIGHT_CLASS_FATAL || !(s_flight_classes & event_class)) return 0;
     const uint64_t occurrence = s_flight_kind_recorded[kind];

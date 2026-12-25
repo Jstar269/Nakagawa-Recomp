@@ -116,8 +116,14 @@ IsoMember *iso_append(IsoDirectory *dir) {
 
 static IsoMap *s_maps;
 static size_t s_map_count;
+static IsoOverlay s_overlay;   /* iso_set_overlay, under the lock */
 
 static void iso_clear_image(void) {
+    if (s_overlay) {
+        /* Its positions belong to the image that is going away. */
+        fprintf(stderr, "ISO_OVERLAY_DROPPED: the disc image changed, so its file patches are off\n");
+        s_overlay = NULL;
+    }
     for (size_t i = 0; i < ISO_KEPT_FOLDERS; i++) iso_folder_free(&s_folders[i]);
     s_joliet = (NkIsoExtent){0};
     s_susp_skip = -1;
@@ -163,6 +169,13 @@ const IsoMap *iso_map(uint32_t token) {
     return index < s_map_count ? &s_maps[index] : NULL;
 }
 
+/* A read of the image's own sectors, with the overlay's bytes laid over it. */
+static int iso_read_sectors(uint32_t lba, uint32_t offset, uint8_t *dst, uint32_t bytes) {
+    const int got = nk_iso_reader_read(s_reader, lba, offset, dst, bytes);
+    if (got > 0 && s_overlay) s_overlay((uint64_t)lba * SECTOR_SIZE + offset, dst, (uint32_t)got);
+    return got;
+}
+
 static int iso_read_map(const IsoMap *map, uint32_t offset, uint8_t *dst, uint32_t bytes) {
     if (offset >= map->size) return 0;
     if (bytes > map->size - offset) bytes = map->size - offset;
@@ -175,7 +188,7 @@ static int iso_read_map(const IsoMap *map, uint32_t offset, uint8_t *dst, uint32
         }
         uint32_t n = part.size - offset;
         if (n > bytes - done) n = bytes - done;
-        int got = nk_iso_reader_read(s_reader, part.lba, offset, dst + done, n);
+        int got = iso_read_sectors(part.lba, offset, dst + done, n);
         if (got < 0) return -1;
         done += (uint32_t)got;
         if ((uint32_t)got < n) break;
@@ -678,6 +691,12 @@ int iso_is_folder(const char *guest_path) {
     return found;
 }
 
+void iso_set_overlay(IsoOverlay overlay) {
+    ISO_LOCK();
+    s_overlay = overlay;
+    ISO_UNLOCK();
+}
+
 int iso_read(uint32_t lba, uint32_t offset, void *dst, uint32_t bytes) {
     if (!dst) return -1;
     if (bytes == 0) return 0;
@@ -697,7 +716,7 @@ int iso_read(uint32_t lba, uint32_t offset, void *dst, uint32_t bytes) {
         rc = -1;
     } else {
         rc = map ? iso_read_map(map, offset, dst, bytes)
-                 : nk_iso_reader_read(s_reader, lba, offset, dst, bytes);
+                 : iso_read_sectors(lba, offset, dst, bytes);
         if (rc < 0) nk_iso_refuse("ISO_EXTENT_READ");
     }
     ISO_UNLOCK();

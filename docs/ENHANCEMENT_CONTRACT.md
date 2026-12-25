@@ -526,6 +526,55 @@ need measurement at the new rate. Such a package uses the same build and runtime
 multiplies a finite `f32` element by three and rounds it to float32. A result outside the finite
 float32 range refuses the package. This transform is available only for initialised executable data sites.
 
+#### 9.6.1. Sparse File Patches (`byte_ranges`)
+
+A package of file patches lays its author's own bytes over parts of a disc file and leaves the rest of the file to the
+disc ([#3392](https://github.com/Jstar269/nakagawa-recomp/issues/3392)). It suits a translation: a few hundred
+kilobytes of text inside a large archive, without a rewritten copy of the archive. The idea was reported from pataport
+(GPL-3.0-or-later); this is the project's own implementation. The feature is Experimental: off by default, and with no
+switch in the launcher yet (section 11.3.14).
+
+- **The package.** Category `guest_memory_code_hook`, with the capability `disc_file_patch`, the usual `game_version`
+  and `executable_sha256`, `sites: []`, no hooks, and `data_files` whose entries are all `byte_ranges` file patches.
+  This is a narrow extension of the category: the declared bytes reach the guest only when it reads the file. The
+  package takes the build's one code-hook place (section 9.9), alone or beside a timing package.
+- **An entry** has an `id`; the file's whole `path` from the disc's root, under `PSP_GAME/USRDIR/`, compared without
+  case; `format: "byte_ranges"`; `stock_size`; `sha256`, the digest of the whole stock file; `patched_sha256`, the
+  digest of the whole file with the ranges laid over it; and `ranges`, each an `offset` and `bytes_hex` (lowercase).
+  Ranges come in rising order. They may touch, never overlap, and never reach past the file's end. Nothing is
+  inserted, removed or resized.
+- **Limits.** 128 files, 4,096 ranges and 8 MiB of replacement bytes a package, 1 MiB a range, a package file of at
+  most 32 MiB, and stock files of 2,147,483,647 bytes, one or all together.
+- **No game bytes.** The build reads the user's own copy of the file and refuses a payload that carries the game's
+  data: a range that begins or ends with a byte the file already has there, a range that holds eight of them in a row,
+  and a payload that holds a copy of 31 or more bytes from anywhere in that file. A window of fewer than four distinct
+  values (zeros, spaces) is filler and is not counted as a copy. The check sees that one file and exact copies only:
+  bytes taken from another file, or encoded some other way, are for the author and review to rule out.
+- **Drafting one.** `python tools/enhancement_package.py --file-patch <stock file> <edited copy> --disc-path
+  PSP_GAME/USRDIR/<file> --id <id>` prints the entry, with only the changed bytes in it.
+- **Building.** `build-package --code-hook-package <path>` checks the entry against the title's extracted files
+  (`--enhancement-data-root`): one file at that path, its size, both digests and the payload rule above. The generated
+  code holds the package's bytes and digests, and registers them whatever the launch line says.
+- **At start, with `files=patch`.** After the build's registrations and before any guest instruction, the runtime
+  finds every file on the disc image, streams it once and checks its size and both digests. All files pass or none is
+  patched. A refusal names the package, the file and the reason (`ENHANCEMENT_DATA_MISMATCH: package=<id> file=<id>
+  reason=<reason>`) and stops the run with status 1: a run that asked for the patches never goes on without them. So
+  does a launch line that asks for `files=patch` and is itself refused.
+- **What is refused at start:** `file_not_on_disc`, `file_in_several_extents`, `stock_size_mismatch`,
+  `stock_sha256_mismatch`, `patched_sha256_mismatch`, `read_failed`, `file_is_a_program` (an ELF, `~PSP` or `~SCE`
+  file), `file_is_encrypted` (a PGD file), `file_also_replaced_whole` (by a `csv` entry), `files_share_disc_sectors`
+  and `out_of_memory`.
+- **Reads.** The bytes are laid over what the runtime reads from the disc image (`iso_set_overlay`,
+  [`src/rt/iso.h`](../src/rt/iso.h)), by position in the image. Every route to the file therefore sees the same bytes:
+  synchronous, asynchronous and ioctl reads, bytes fetched ahead, raw sector reads, `sce_lbn` extents, fonts and
+  movies. Seeks and the file's size are unchanged, and the image itself is never written. An open that finds the file
+  outside the disc image (an extracted data root or an archive in its place) stops the run by name.
+- **At the end** `FILE_PATCH_REPORT: read=K/N` counts the files whose patched bytes the game read, and
+  `FILE_PATCH_NOT_READ` names each other one.
+- **Not supported yet:** a published form (section 5.1; both the validator and `--publish` refuse one), files split
+  into several extents, and members of an archive the runtime mounts itself. An archive the game opens as one disc
+  file works.
+
 #### Load-time store sites
 
 Some titles parse a table from disc at load time and store each field into RAM with its own instruction. Rescaling that store makes every later reader see the rescaled value, once per load, and it stays correct when the title loads again, because each load scales the value being stored. The store is the anchor: declare it as a `swc1` site (`count_x2`, `step_x0.5` or `probability_per_update_x0.5`) or as a `sw` site (`count_x2`), and give it `stock_values`.
@@ -641,7 +690,7 @@ each keeps its own category, digest and checks.
   slot of a rewritten call; a code-hook call whose delay slot is such a word, inside the span the enhancement
   package rewrites; a code-hook site whose rewrite keeps run-time state; a code-hook call to a function that a
   `gate_30hz_alt` site of the enhancement package lists as an alternate (on an alternate update that site calls the
-  alternate itself, so the hook would act only on the other updates); and a code-hook package with no sites. Codegen
+  alternate itself, so the hook would act only on the other updates); and a code-hook package with no sites, unless it holds file patches (section 9.6.1). Codegen
   refuses `--code-hook-package` without `--enhancement-package`.
 - **Before the build.** The player finds two of these refusals in the two declarations alone: a site id both packages
   use, and a code-hook site at an instruction that a 60 Hz site, an Ace part site or the `update_boundary` names. It
@@ -1016,10 +1065,11 @@ section 10.16), `stick` (the title's stick dead zone, 1 to 126, section 11.3.11)
 sections 10.15.1 and 11.3.10), `depth` (`32` or `off`, section 10.20), `ssaa` (`2`, `4` or `off`, section 10.21), `peak` (`limit` or `off`,
 section 10.22), `glyphs` (`on` or `off`, sections 10.13 and 11.3.5), `texpack` (`on` or `off`, section 11.3.4),
 `shadow` (`soft` or `off`, sections 10.23 and 11.3.13), `texscale` (`2` to `6` or `off`) and `smart2d` (`on` or
-`off`, both sections 10.10 and 11.3.3) and `cull` (`on` or `off`, section 11.3.6) are the other keys a
-line may leave out: a missing `mips`, `stick`, `load`, `depth`, `ssaa`, `peak`, `glyphs`, `texpack`, `shadow`,
-`texscale`, `smart2d` or
-`cull` is off by default, `stick=<counts>`, `load=fast`, `shadow=soft` and `cull=on` need `tier=ace` (`mips=on`, `depth=32`,
+`off`, both sections 10.10 and 11.3.3), `files` (`patch` or `off`, section 11.3.14),
+`captions` (`on` or `off`, section 10.25) and `cull` (`on` or `off`,
+section 11.3.6) are the other keys a line may leave out: a missing `mips`, `stick`, `load`, `depth`, `ssaa`, `peak`, `glyphs`, `texpack`, `shadow`,
+`texscale`, `smart2d`, `files`, `captions` or
+`cull` is off by default, `stick=<counts>`, `load=fast`, `shadow=soft`, `files=patch` and `cull=on` need `tier=ace` (`mips=on`, `depth=32`,
 `ssaa=2|4`, `peak=limit`, `glyphs=on`, `texpack=on`, `texscale=2..6` and `smart2d=on` do not), the launcher writes
 `;mips=on` for an Enhanced or Ace
 launch with that part on, `;load=fast`, `;shadow=soft` and `;cull=on` only for an Ace launch with that part on,
@@ -1029,9 +1079,9 @@ guard), `;peak=limit` for an Enhanced or Ace
 launch with the Unclipped sound part on, `;texpack=on` for an Enhanced or Ace
 launch with the Texture pack part on for a title that has a pack, and `;texscale=<factor>` and `;smart2d=on` for an
 Enhanced or Ace launch with the Texture scaling or the Smart 2D filter part on, and no launcher writes
-`glyphs` (section 11.3.5) yet: a line that carries it is written by hand. A line writes
+`glyphs` (section 11.3.5), `files` or `captions` yet: a line that carries one is written by hand. A line writes
 them only when on, in that order, `mips` right after `twin`, `shadow` after `texpack` (and after `pad`, below),
-`texscale` and then `smart2d` after `shadow`, and `cull` last, so a line with
+`texscale`, `smart2d`, `files` and then `captions` after `shadow`, and `cull` last, so a line with
 them off is the line without them, byte for byte. No environment variable switches a part the line carries:
 `SR_GLYPHS`, `SR_TEX_SCALE` and `SR_SMART_2D`, which once did, are retired, and a run started with one of them set to
 anything stops at once with a line that names the key (sections 10.10 and 10.13). The launcher exports all three
@@ -2992,6 +3042,55 @@ or off: it is a host-window fact, and it changes no guest byte, no capture and n
   stays the frame's. `gpu-capture-selftest` presents through a UI pass that paints the whole swapchain image and
   checks that the capture is the guest's frame, byte for byte the capture of a present without the pass.
 
+### 10.25. Movie Captions (`captions=on`)
+
+The user's own caption file, shown over a game's movies
+([#3401](https://github.com/Jstar269/nakagawa-recomp/issues/3401)): a translation of a movie that was never
+translated, or subtitles for one that has none. The idea was reported from Lord of Apocalypse Recompiled
+(GPL-3.0-or-later), which writes captions into the decoded picture; this is the project's own implementation, and it
+draws at presentation. The project ships no caption text.
+
+- **Key and off switch.** `captions=on` or `captions=off` on the launch line (section 10.1), an optional key in an
+  Enhanced or an Ace line: a line without it is off, and any other value refuses the line. `SR_MOVIE_CAPTIONS` names
+  the file and is read only with `captions=on`. No launcher writes the key yet: a line that carries it is written by
+  hand. **Status: Experimental.**
+- **The file** is UTF-8 text of at most 1 MiB. Its first line is `nakagawa-captions 1`; a line that begins with `#`
+  and an empty line say nothing.
+
+  ```text
+  nakagawa-captions 1
+  # the opening
+  movie <64 lowercase hex digits>
+  120 209 First line of words\nand a second one
+  240 300 The next caption
+  ```
+
+  `movie` gives the SHA-256 of the 2,048-byte PSMF header the game hands the decoder, which the player's own log prints (below). A cue is the first and the last decoded picture it covers, counted from 0, and its words: at most 240
+  bytes and three lines, with `\n` for a new line and `\\` for a backslash. A movie's cues come in rising order and do
+  not overlap. At most 256 movies and 8,192 cues.
+- **Finding a movie's digest.** With captions on, each movie prints `MOVIE_CAPTIONS: movie <digest> starts (<n> cues)`.
+- **A bad file is refused whole**, by line and reason and never by its words: `ACE_MODE: captions unavailable (the
+  caption file was refused: line 4: a cue starts before the one above it ends)`. The run goes on without captions.
+- **What is drawn.** The words in one chip at the bottom centre of the window, through the in-game UI
+  ([`src/rt/gpu_sdl3vk/ace_ui.h`](../src/rt/gpu_sdl3vk/ace_ui.h)), over the swapchain image. An open keyboard or
+  system dialog takes its place, and the render notice stays under it. A long line wraps, up to
+  six lines in all.
+- **When.** The decoders count the pictures they deliver, through `scePsmfPlayer`, `sceMpegAvcDecode` and the YCbCr
+  calls. A cue shows from the delivery of its first picture to the delivery of the first picture after its last, so it
+  can lead the picture on the screen by the frames the game holds back. It also goes when the movie's decoder is
+  closed or starts again, and two seconds after the last delivered picture, so a paused movie loses its caption until
+  it goes on.
+- **What never changes.** The decoded picture, guest memory, the guest's frame, captures and recordings, and every
+  guest-visible result: a run with captions differs from the same run without them on the swapchain image alone.
+- **Evidence.** The flight recorder's media class records each cue as it starts (kind 32: the cue's number in the
+  file, the picture and the decoder), never its words.
+- **Limits.** Words are drawn with the fonts of the in-game UI, so a character they lack has no picture. A game that runs its own PSMF player module and never gives `sceMpeg` the movie's header has no digest
+  to match, so it gets no captions. A movie that loops without its decoder being flushed keeps counting, so its
+  captions show the first time only. The captions need the Vulkan presenter; the GDI window shows none and says so.
+- **Tests.** `ace-selftest` checks the file format, each refusal and that a cue shows for its pictures alone.
+  `psmf-media-selftest` plays its synthetic movie with and without captions and compares guest memory.
+  `ace-ui-selftest` lays the chip out at every window size and checks that no pixel outside it changes.
+
 ## 11. Guest-Visible Items
 
 Sections 10.3, 10.6, 10.8, 10.11 and 10.22 describe host-only features: what the guest reads, in its registers, memory and timing, is the
@@ -4329,3 +4428,29 @@ The feature of section 10.23 (#1732). How it draws is described there; this entr
   Real cast shadows are a separate, scene-level layer (section 10.23, "Next layer").
 - **Tier:** Ace (one title). **Default:** off, and in no graphics preset.
 - **Nothing worse (section 11.2, item 4):** not shown. The tests are synthetic.
+
+#### 11.3.14. File Patches (`files=patch`, Not Yet Admitted)
+
+The feature of section 9.6.1 (#3392). How a package is made and checked is described there; this entry is what the
+guest can observe.
+
+- **Status: Experimental, not admitted under section 11.2.** Maintainer decision of 2026-12-07 on
+  [#3392](https://github.com/Jstar269/nakagawa-recomp/issues/3392): it ships as Experimental, for local packages
+  first. Owed: a library and a per-title setting (section 11.2, item 2) and the runs of item 4.
+- **Key and off switch.** `files=patch` or `files=off` on the launch line (section 10.1), an optional key: a line
+  without it reads as off, `files=patch` is refused unless the line carries `tier=ace`, and any other value refuses the
+  line. It is independent of 60 FPS game logic. No launcher writes it yet.
+- **Never silent.** A run with it on prints `ACE_MODE: files patch (...)` and `FILE_PATCH: <n> disc file(s) patched in
+  <n> place(s)`. With a build whose package patches nothing, the part is reported unavailable. A patch that cannot be
+  applied stops the run (section 9.6.1).
+- **What it changes:** the bytes the guest reads at the declared offsets of the declared files, and whatever the game
+  makes of them.
+- **VRAM bytes and readbacks:** not changed by the runtime; they differ where the game draws what it read.
+- **Timing:** the modelled drive time, asynchronous completion and media clocks are unchanged. Host time at start
+  grows by one read of each patched file, before the guest runs. A game that reads other text may take other paths.
+- **I/O speed:** unchanged in guest time.
+- **Tier:** Ace (one title). **Default:** off, and in no graphics preset.
+- **Nothing worse (section 11.2, item 4):** not shown. The tests are synthetic: `hle-thread-selftest` compares every
+  read near each edge with a file patched whole, by descriptor and by raw sector, and checks each refusal;
+  `test_enhancement_package` checks the package, the payload rule and the generated tables; and
+  `test_native_driver_hardening` checks that a refused patch ends the run before the guest starts.

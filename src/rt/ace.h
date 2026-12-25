@@ -28,7 +28,8 @@
  * tier=ace, and any other value refuses the line.
  * texscale (off, or the xBRZ factor 2 to 6) and smart2d (on or off) may be left out as well (10.10,
  * 11.3.3): a missing one, or texscale=off or smart2d=off, is off; neither needs tier=ace, and any
- * other value (texscale=1, texscale=7, smart2d=yes) refuses the line.
+ * other value (texscale=1, texscale=7, smart2d=yes) refuses the line. files (patch or off, 11.3.14)
+ * and captions (on or off, 10.25) may be left out too, and are off then; files=patch needs tier=ace.
  *
  * Off is authentic: every Ace branch in the runtime sits behind g_ace_on, which stays 0, so the
  * Vulkan device, every sampler, the guest shaders, the presents and the observation counters
@@ -40,7 +41,7 @@
  * lie within one 16-bit depth step; with peak=limit, only the host's sound: the guest's SAS bytes
  * stay the PSP's; with glyphs=on at a render scale of 2 to 4, the pixels of small text sprites in
  * the frames the guest keeps; with texscale=2..6 or smart2d=on, the pixels of textured draws in
- * those frames), and
+ * those frames; with files=patch, the bytes a package puts in the disc files the guest reads), and
  * the run says so ("ACE_MODE: on (...)" at start, an exit line, and the flight recorder's
  * runtime.enhancements block).
  *
@@ -86,6 +87,9 @@
 #define ACE_HAS_TEXSCALE 1      /* texscale=2..6: xBRZ copies of the textures a game draws (10.10, 11.3.3) */
 #define ACE_TEXSCALE_MAX 6      /* texscale's largest factor (tex_scale.h NK_TEX_SCALE_MAX) */
 #define ACE_HAS_SMART2D 1       /* smart2d=on: nearest sampling for 1:1 2D draws above 1x (10.10, 11.3.3) */
+
+#define ACE_HAS_FILES 1         /* files=patch: a package's byte ranges over disc files (11.3.14) */
+#define ACE_HAS_CAPTIONS 1      /* captions=on: the user's own captions over a game's movies (10.25) */
 
 typedef enum { ACE_WIDE_OFF = 0, ACE_WIDE_FILL = 1 } AceWide;
 /* Widescreen Fill picture shape (#4966, contract 10.8): 0 adaptive (follow the window),
@@ -142,6 +146,9 @@ typedef struct {
                         guest textures by (guest-visible, 10.10 and 11.3.3) */
     int smart2d;     /* smart2d=on: a textured draw that maps one texel to one pixel samples nearest at a
                         render scale above 1x (guest-visible, 10.10 and 11.3.3) */
+    int files;       /* files=patch: the build's package patches the disc files it names (guest-visible,
+                        11.3.14) */
+    int captions;    /* captions=on: the file SR_MOVIE_CAPTIONS names is shown over movies (host-only, 10.25) */
     int wide_shape;  /* AceWideShape (#4966): 0 adaptive (follow the window), else 16:9, 21:9 or 32:9 */
 } AceConfig;
 
@@ -168,6 +175,8 @@ typedef enum {
     ACE_FEATURE_SHADOW,
     ACE_FEATURE_TEXSCALE,
     ACE_FEATURE_SMART2D,
+    ACE_FEATURE_FILES,
+    ACE_FEATURE_CAPTIONS,
     ACE_FEATURE_COUNT
 } AceFeature;
 
@@ -262,6 +271,48 @@ void ace_confirm(AceFeature feature);
     "partial: more than 4096 widened matrices were in guest memory at once, later matrices were left alone"
 /* Matrix uses the culling hook left alone (its table was full): the report's cull_untracked. */
 void ace_set_cull_untracked(unsigned long n);
+/* ---- movie captions (captions=on, contract section 10.25) ------------------------------------
+ *
+ * The user's own caption file, read once at start, gives cues for movies. A movie is known by the
+ * SHA-256 of the 2048-byte PSMF header the game hands the decoder, and a cue by the numbers of the
+ * decoded pictures it covers, the first being 0. The presenter draws the words over the presented
+ * frame; no decoded picture and no guest byte changes. The file, UTF-8:
+ *
+ *     nakagawa-captions 1
+ *     # a comment
+ *     movie <64 lowercase hex digits>
+ *     <first picture> <last picture> <words>      \n in the words starts a new line, \\ is a \
+ *
+ * A movie's cues come in rising order and do not overlap. Anything else refuses the whole file.
+ * The decoders and the presenter call these on the one thread that runs the guest and presents. */
+#define ACE_CAPTIONS_FILE_MAX (1024u * 1024u)
+#define ACE_CAPTIONS_MOVIES_MAX 256u
+#define ACE_CAPTIONS_CUES_MAX 8192u
+#define ACE_CAPTION_WORDS_MAX 240u        /* bytes of one cue's words */
+#define ACE_CAPTION_LINES_MAX 3u
+/* A caption goes this long after the last decoded picture, so a movie the game dropped without a
+ * word leaves none behind. */
+#define ACE_CAPTION_STALE_NS 2000000000ull
+
+/* Reads a caption file's text. Returns 1, or 0 with nothing loaded and the line and the reason in
+ * `why` (never the file's words). A later call replaces the file; NULL drops it. */
+int ace_captions_load(const char *text, size_t length, char *why, size_t why_cap);
+/* The file SR_MOVIE_CAPTIONS names, for a run with captions=on: loads it, or names what is wrong
+ * and turns the feature off for the run. Does nothing for any other run. */
+void ace_captions_init(const char *path);
+/* 1 while a file is loaded: the decoders hash a header only then. */
+int ace_captions_on(void);
+/* Decoder `owner` (its guest address) starts the movie with this header digest. */
+void ace_captions_movie(uint32_t owner, const uint8_t header_sha256[32]);
+/* `owner` delivered its next picture. Returns the cue that starts showing with it, counted from 1
+ * over the whole file, or 0; *picture (when given) is the picture's number. */
+uint32_t ace_captions_picture(uint32_t owner, uint32_t *picture);
+/* `owner` is gone, or plays its movie again from the start (the next picture is number 0). */
+void ace_captions_forget(uint32_t owner);
+void ace_captions_rewind(uint32_t owner);
+/* The words to show at now_ns, or NULL. They stay valid until the next load. */
+const char *ace_captions_words(uint64_t now_ns);
+
 /* ---- soft shadows: the package's declaration (contract sections 10.23 and 11.3.13) ----------- */
 
 /* Textures one declaration may name. */

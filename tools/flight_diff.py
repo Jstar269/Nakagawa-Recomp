@@ -288,7 +288,7 @@ def _kind_class(kind: int) -> str | None:
         return "fault"
     if 11 <= kind <= 17:
         return "fatal"
-    if kind in (18, 19):
+    if kind in (18, 19, 32):
         return "media"
     if 20 <= kind <= 27:
         return "ge"
