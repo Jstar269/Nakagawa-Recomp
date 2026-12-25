@@ -30,7 +30,7 @@ import publication_policy
 import publish_audit
 import nk_cli
 import title_codegen_plan
-from nk_core import decrypt_tool, disc_expand_tool, package_cache
+from nk_core import decrypt_tool, disc_expand_tool, package_cache, plain_names
 from nk_doctor_checks import check_runtime_package_cache
 from nk_doctor_core import Report
 from makefile_text import read_makefile  # noqa: E402
@@ -4902,7 +4902,9 @@ class CodeCaptureBuildRouteTests(unittest.TestCase):
     def test_a_backtick_folder_with_a_short_name_is_named_by_it(self) -> None:
         name = "code_capture_08a10000_0123456789abcdef.nkcap"
         short = Path("/nk-synthetic/JANEDO~1")
-        with mock.patch.object(title_codegen_plan, "_windows_short_path", return_value=short):
+        # On Windows plain_names picks the name for a backtick, elsewhere title_codegen_plan does; both
+        # ask this function.
+        with mock.patch.object(plain_names, "windows_short_path", return_value=short):
             self.assertEqual(
                 nk_cli._bringup_make_safe_captures([Path("/nk-synthetic/Jane `D` Doe") / name]),
                 [short / name])
