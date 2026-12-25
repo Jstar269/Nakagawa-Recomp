@@ -3383,7 +3383,8 @@ static void tidy_set_aside(MoveTidy *tidy, const char *relative, const char *nam
     }
     if (!layout_join(tidy->paths->saves, relative, from) || !layout_join(from, name, source) ||
         !layout_join(tidy->aside, relative, to) || !layout_join(to, name, target) ||
-        !nk_platform_mkdir_p_private(to) || nk_rename_noreplace_utf8(source, target) != 0) return;
+        !nk_platform_mkdir_p_private(to) ||
+        nk_rename_noreplace_locked_utf8(source, target) != 0) return;
     (void)nk_platform_sync_dir(to);
     (void)nk_platform_sync_dir(from);
 }

@@ -18084,6 +18084,48 @@ static void test_saves_ready_stick_removal_asks_when_no_backup_can_be_made(void)
     printf("PASS: saves: a removal from the shared stick asks when no backup can be made\n");
 }
 
+#if defined(__linux__)
+/* A drive with neither hard links nor a no-replace rename (#5948): this program's own link() and
+   syscall() come before libc's, as in test_posix_process.c. */
+#include <dlfcn.h>
+#include <stdarg.h>
+#include <sys/syscall.h>
+#ifndef RTLD_NEXT
+#define RTLD_NEXT ((void *)-1L)
+#endif
+#if defined(SYS_renameat2)
+#define SAVES_TEST_PLAIN_DRIVE 1
+static bool s_saves_test_plain_drive;
+int link(const char *from, const char *to) {
+    static int (*next)(const char *, const char *);
+    if (s_saves_test_plain_drive) {
+        errno = EPERM;
+        return -1;
+    }
+    if (!next) *(void **)&next = dlsym(RTLD_NEXT, "link");
+    assert(next);
+    return next(from, to);
+}
+
+long syscall(long number, ...);
+long syscall(long number, ...) {
+    static long (*next)(long, ...);
+    long a[6];
+    va_list args;
+    va_start(args, number);
+    for (int i = 0; i < 6; ++i) a[i] = va_arg(args, long);
+    va_end(args);
+    if (s_saves_test_plain_drive && number == SYS_renameat2) {
+        errno = EINVAL;
+        return -1;
+    }
+    if (!next) *(void **)&next = dlsym(RTLD_NEXT, "syscall");
+    assert(next);
+    return next(number, a[0], a[1], a[2], a[3], a[4], a[5]);
+}
+#endif
+#endif
+
 /* The next start: a new launcher on the same folders. */
 static void saves_test_next_start(void) {
     PlayerApp *next = (PlayerApp *)calloc(1, sizeof(*next));
@@ -18100,10 +18142,11 @@ static void saves_test_write_record(const char *marker, const char *text) {
 /* #4947: Nakagawa or the PC stops while a removal has a save aside, in the try before anything is
    deleted or when the saves go. The next start puts every save back in its place, from the
    record that save-set-aside, a restore and Add a save use too. In a game's own folder, on the
-   shared stick, and on a drive with no room for the units' folder.
+   shared stick, on a drive with no room for the units' folder, and on one with neither hard
+   links nor a no-replace rename, where the record could not be written at first.
    Failing before: no record named them, so they stayed hidden beside their place. */
 static void test_saves_removal_that_stops_puts_the_saves_back(void) {
-    for (int mode = 0; mode < 3; ++mode) {
+    for (int mode = 0; mode < 4; ++mode) {
         StickFixture s = {0};
         const bool shared = mode > 0;
         char error[PLAYER_ERROR_DETAILS_MAX], games_root[NK_MAX_PATH], marker[NK_MAX_PATH * 2];
@@ -18126,6 +18169,9 @@ static void test_saves_removal_that_stops_puts_the_saves_back(void) {
         removal_test_path(games_root, sizeof(games_root), s.f.data_root, "games", NULL, NULL);
         stick_test_path(marker, sizeof(marker), s.f.saves_root, ".nakagawa-save-swap");
         saves_test_aside_errors(mode == 2 ? SAVES_TEST_FULL : 0, 0, 0);
+#ifdef SAVES_TEST_PLAIN_DRIVE
+        s_saves_test_plain_drive = mode == 3;
+#endif
         /* Renames 1 and 2 are the backups' names. */
         for (stop = 3u;; ++stop) {
             assert(stop < 40u);
@@ -18146,6 +18192,9 @@ static void test_saves_removal_that_stops_puts_the_saves_back(void) {
             assert(saves_test_entries_containing(games_root, "-remove-") == 0u);
         }
         saves_test_aside_errors(0, 0, 0);
+#ifdef SAVES_TEST_PLAIN_DRIVE
+        s_saves_test_plain_drive = false;
+#endif
         /* Two moves a save in the try, then one; every second stop of the try has one aside, and
            all of the others but the first have. */
         assert(stop == (shared ? 12u : 9u) && aside == (shared ? 5u : 3u));

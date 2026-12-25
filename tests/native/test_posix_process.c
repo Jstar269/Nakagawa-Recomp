@@ -752,6 +752,17 @@ static void drive_expect(const char *path, const char *text) {
     assert(strcmp(read, text) == 0);
 }
 
+typedef struct {
+    char name[128];
+} DriveFind;
+
+static bool drive_find_aside(const char *name, bool is_dir, void *ctx) {
+    DriveFind *find = (DriveFind *)ctx;
+    if (is_dir && strncmp(name, "set-aside-", 10u) == 0)
+        snprintf(find->name, sizeof(find->name), "%s", name);
+    return true;
+}
+
 /* The first move of the saves in `saves`, as a start makes it under the stick lock. */
 static void drive_first_move(const char *saves) {
     NkMemstickPaths paths;
@@ -765,6 +776,12 @@ static void drive_first_move(const char *saves) {
         assert(nk_memstick_plan_stock_legacy(saves, NULL, 0u, NULL, 0u, &plan));
         ready = nk_memstick_prepare_shared(saves, &plan, "test", error, sizeof(error));
         nk_memstick_save_plan_free(&plan);
+    }
+    if (ready == NK_MEMSTICK_SHARED_MOVING) {
+        bool complete = false;
+        assert(nk_memstick_savedata_move_resume(saves, 0u, &complete) ==
+               NK_MEMSTICK_COLLISION_COPIED && complete);
+        ready = nk_memstick_prepare_shared(saves, NULL, "test", error, sizeof(error));
     }
     if (ready != NK_MEMSTICK_SHARED_READY)
         printf("[POSIX_PROCESS_TEST] first move: %d %s\n", (int)ready, error);
@@ -781,7 +798,7 @@ static void drive_without_links_subtest(void) {
     printf("[POSIX_PROCESS_TEST] Subtest: the first move on a drive without hard links\n");
     fflush(stdout);
     char root[NK_MAX_PATH], from[NK_MAX_PATH + 16], to[NK_MAX_PATH + 16];
-    char path[NK_MAX_PATH + 96];
+    char path[NK_MAX_PATH + 256];
     scratch_root(root, sizeof(root), "nk-no-links");
     snprintf(from, sizeof(from), "%s/new", root);
     snprintf(to, sizeof(to), "%s/place", root);
@@ -854,6 +871,49 @@ static void drive_without_links_subtest(void) {
             drive_expect(path, "loose");
             snprintf(path, sizeof(path), "%s/TEST05948/PSP/SAVEDATA/LOOSE.BIN", saves);
             drive_expect(path, "loose");
+        }
+    }
+
+    /* #5944 there: the move stops part way and a file manager leaves files in the copy. The next
+       start sets them aside and goes on. Failing before: a file could not be moved aside there, so
+       every start was refused until it was deleted by hand. */
+    {
+        static const char *const strays[] = {"desktop.ini", "PSP/SAVEDATA/TEST05948DATA/.DS_Store"};
+        char saves[NK_MAX_PATH + 16], error[512] = "";
+        NkMemstickPaths paths;
+        NkFileLock lock;
+        NkMemstickSavePlan plan;
+        DriveFind aside = {{0}};
+        bool complete = true;
+        snprintf(saves, sizeof(saves), "%s/stray", root);
+        snprintf(path, sizeof(path), "%s/TEST05948/PSP/SAVEDATA/TEST05948DATA", saves);
+        assert(nk_platform_mkdir_p(path));
+        snprintf(path, sizeof(path), "%s/TEST05948/PSP/SAVEDATA/TEST05948DATA/DATA.BIN", saves);
+        drive_write(path, "progress");
+        assert(nk_memstick_layout_paths(saves, &paths));
+        assert(nk_platform_file_lock_acquire(&lock, paths.lock, 0u));
+        assert(nk_memstick_plan_stock_legacy(saves, NULL, 0u, NULL, 0u, &plan));
+        assert(nk_memstick_open_shared(saves, &plan, "test", error, sizeof(error)) ==
+               NK_MEMSTICK_SHARED_MOVING);
+        nk_memstick_save_plan_free(&plan);
+        assert(nk_memstick_savedata_move_resume(saves, 1u, &complete) ==
+               NK_MEMSTICK_COLLISION_COPIED);
+        nk_platform_file_lock_release(&lock);
+        assert(nk_platform_path_missing(paths.stick));
+        for (size_t i = 0; i < sizeof(strays) / sizeof(strays[0]); i++) {
+            snprintf(path, sizeof(path), "%s/%s", paths.staging, strays[i]);
+            drive_write(path, strays[i]);
+        }
+        drive_first_move(saves);
+        snprintf(path, sizeof(path), "%s/PSP/SAVEDATA/TEST05948DATA/DATA.BIN", paths.stick);
+        drive_expect(path, "progress");
+        assert(nk_platform_list_dir(paths.migration, drive_find_aside, &aside) && aside.name[0]);
+        for (size_t i = 0; i < sizeof(strays) / sizeof(strays[0]); i++) {
+            snprintf(path, sizeof(path), "%s/%s", paths.stick, strays[i]);
+            assert(nk_platform_path_missing(path));
+            snprintf(path, sizeof(path), "%s/%s/Memory Stick.moving/%s", paths.migration, aside.name,
+                     strays[i]);
+            drive_expect(path, strays[i]);
         }
     }
     s_refuse_noreplace = false;

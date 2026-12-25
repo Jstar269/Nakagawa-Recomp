@@ -15237,7 +15237,7 @@ static void player_swap_finish(const char *marker) {
         fprintf(stderr, "[PLAYER] Save recovery: could not clear %s\n", marker);
 }
 
-/* Puts the recovery record on the disk whole, or not at all. */
+/* Puts the recovery record on the disk whole, or not at all. The caller holds the stick's lock. */
 static bool player_swap_write(const char *root, const char *text, const char *marker) {
     char temp[NK_MAX_PATH * 2];
     if (!player_saves_free_path(temp, sizeof(temp), marker, ".part", 1u, 99u)) return false;
@@ -15245,7 +15245,7 @@ static bool player_swap_write(const char *root, const char *text, const char *ma
     if (!file) return false;
     bool ok = fprintf(file, "%s\n", text) > 0 && nk_platform_sync_file(file);
     if (fclose(file) != 0) ok = false;
-    if (!ok || nk_rename_noreplace_utf8(temp, marker) != 0) {
+    if (!ok || nk_rename_noreplace_locked_utf8(temp, marker) != 0) {
         (void)nk_remove_utf8(temp);
         return false;
     }
