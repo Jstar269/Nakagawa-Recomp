@@ -2101,7 +2101,7 @@ artifacts with their pinned version, size and SHA-256, and every file listed in
 its recorded size. A folder that fails the check is refused with
 `PREREQUISITE_BUNDLE_INVALID`, naming the first missing or changed file, and nothing is
 downloaded in its place: extract the release zip again into a short folder path. The player
-does not hash the bundled files, about 7,600 files and 700 MB, because that would hold BUILD
+does not hash the bundled files, about 4,200 files and 400 MB, because that would hold BUILD
 PACKAGE for seconds; packaging verifies them. **Settings → Third-party notices** then lists the
 bundled components; **Open license texts** opens `prereqs/notices`. **Remove build tools** never
 touches `prereqs/`.
@@ -2143,7 +2143,8 @@ The CPython entry also names the exact Windows build inputs for the libraries in
 (`bundled_sources`), and `source_notices` copies licence files out of the pinned sources for the
 packages whose binaries carry none. The player never downloads them. A release publishes them as one archive next to its zip, and
 the zip's bundled build tools leave out the GFDL-licensed manuals in `share/doc`, `share/info`
-and `share/man` while keeping every licence file; the policy is in
+and `share/man`, and the parts no game build uses, such as the C++ compiler, while keeping every
+licence file; the policy is in
 [`PREVIEW_RELEASE.md`](PREVIEW_RELEASE.md#bundled-prerequisite-licensing-policy).
 
 Archives are unpacked only after their hash matches, and every member must be a

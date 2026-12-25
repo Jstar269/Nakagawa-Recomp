@@ -6,6 +6,7 @@ from __future__ import annotations
 
 import argparse
 import errno
+from fnmatch import fnmatchcase
 import hashlib
 import io
 import json
@@ -16,7 +17,7 @@ import shutil
 import sys
 import tarfile
 import tempfile
-from typing import Any, Callable
+from typing import Any, Callable, Iterable
 from urllib.parse import urljoin, urlsplit
 import zipfile
 
@@ -905,17 +906,44 @@ def _install_artifacts(
 BUNDLE_RECORD = "installed.json"
 BUNDLE_INVENTORY = "bundle-inventory.txt"
 BUNDLE_TREES = ("msys64", "notices", "python")
-# What BUILD PACKAGE runs from the bundle; a bundle without them is useless.
+# What BUILD PACKAGE runs from the bundle; a bundle without them is useless. "*" is the GCC version.
 BUNDLE_REQUIRED_FILES = (
     "python/python.exe",
     "msys64/ucrt64/bin/gcc.exe",
     "msys64/ucrt64/bin/mingw32-make.exe",
+    "msys64/ucrt64/bin/windres.exe",
+    "msys64/ucrt64/lib/gcc/x86_64-w64-mingw32/*/cc1.exe",
+    "msys64/ucrt64/lib/gcc/x86_64-w64-mingw32/*/collect2.exe",
+    "msys64/ucrt64/x86_64-w64-mingw32/bin/as.exe",
+    "msys64/ucrt64/x86_64-w64-mingw32/bin/ld.exe",
 )
-# Release policy (#1285): the GFDL-licensed documentation in these folders
-# of every msys64 prefix is not needed to build and is not shipped in prereqs/. Every
-# package's licence and copying files stay in notices/, and the full upstream
-# documentation is in the corresponding-source archive.
-BUNDLE_STRIPPED_DOCUMENTATION = ("share/doc", "share/info", "share/man")
+# What the pinned packages carry and a game build never reads (#5987): (what, pattern) rows, each
+# pattern matched against a whole path below an msys64 prefix. Staging removes these files and
+# verify_bundle refuses a bundle that still lists one. No row takes a DLL or share/licenses: the
+# package records name the DLLs, and tools/package_notices.py accepts a compiler folder only with
+# its licences. The full packages are in the corresponding-source archive.
+BUNDLE_REMOVED = (
+    # Release policy (#1285): the GFDL-licensed manuals. Every package's licence and copying
+    # files, those kept only in share/doc included, are in notices/.
+    ("documentation", r"share/(doc|info|man)/.*"),
+    ("compiler messages in other languages", r"share/locale/.*"),
+    ("data for gdb, code generators and time zones", r"share/(?!licenses/).*"),
+    # A build finds these ten on PATH. The rest are second names of gcc (a ZIP has no links, so
+    # each is a full copy), g++, profiling tools, and the libraries' own command-line programs.
+    ("programs no build runs",
+     r"bin/(?!(ar|dlltool|gcc|mingw32-make|nm|objcopy|objdump|ranlib|strip|windres)\.exe$)(?!.*\.dll$).*"),
+    # gcc runs its own as and ld from this folder, and bin/ has the others.
+    ("second copies of binutils", r"x86_64-w64-mingw32/bin/(?!(as|ld)\.exe$).*"),
+    # The player, the runtime and the games are C, built without link-time optimisation.
+    ("C++ compiler", r"lib/gcc/.*/cc1plus\.exe|include/c\+\+/.*|lib/lib(std|sup)c\+\+[^/]*\.a"),
+    ("link-time optimiser", r"lib/gcc/.*/lto(1|-wrapper)\.exe"),
+    # A game links SDL3 and Vulkan through their import libraries, and no other package.
+    ("libraries no build links",
+     r"lib/lib(SDL3|SDL3_test|SDL3_ttf|iconv|z)\.a"
+     r"|lib/lib(asprintf|bfd|brotli[a-z]+|bz2|charset|ctf(-nobfd)?|edit|ffi|freetype"
+     r"|g(io|irepository|lib|module|object|thread)-2\.0|gmp(xx)?|gnumake-1|graphite2|harfbuzz(-[a-z]+)?"
+     r"|intl|isl|mpc|mpfr|opcodes|pcre2-[0-9a-z]+|png(16)?|sframe|zstd)(\.dll)?\.a"),
+)
 # Names the source file of every bundled artifact (see _source_notice).
 BUNDLE_SOURCE_NOTICE = "notices/SOURCES.txt"
 
@@ -951,34 +979,35 @@ def _materialize_links(root: Path) -> None:
                 shutil.copyfile(target, link)
 
 
-def _is_stripped_documentation(relative: str) -> bool:
-    parts = relative.split("/")
-    return (len(parts) > 4 and parts[0] == "msys64"
-            and "/".join(parts[2:4]) in BUNDLE_STRIPPED_DOCUMENTATION)
+def _removed_as(relative: str) -> str | None:
+    """The BUNDLE_REMOVED row that keeps this bundle path out of a release, or None."""
+    parts = relative.split("/", 2)
+    if len(parts) < 3 or parts[0] != "msys64":
+        return None
+    return next((what for what, pattern in BUNDLE_REMOVED if re.fullmatch(pattern, parts[2])), None)
 
 
-def _strip_documentation(root: Path) -> dict:
-    """Remove share/doc, share/info and share/man from every msys64 prefix of a staged bundle."""
-    msys = root / "msys64"
-    prefixes = sorted(path for path in msys.iterdir() if path.is_dir()) if msys.is_dir() else []
-    removed: list[str] = []
-    file_count = 0
-    removed_bytes = 0
-    for prefix in prefixes:
-        for relative in BUNDLE_STRIPPED_DOCUMENTATION:
-            folder = prefix / relative
-            if not folder.exists():
-                continue
-            name = folder.relative_to(root).as_posix()
-            if folder.is_symlink() or not folder.is_dir():
-                raise PrerequisiteFetchError(f"BUNDLE_PATH_REJECTED: {name} is not a folder.")
-            for directory, _dirnames, filenames in os.walk(folder):
-                for filename in filenames:
-                    file_count += 1
-                    removed_bytes += (Path(directory) / filename).stat().st_size
-            shutil.rmtree(folder)
-            removed.append(name)
-    return {"paths": removed, "file_count": file_count, "bytes": removed_bytes}
+def _remove_unused_files(root: Path) -> list[dict]:
+    """Remove the BUNDLE_REMOVED files of a staged bundle; what went, one entry per row."""
+    removed = {what: {"what": what, "file_count": 0, "bytes": 0} for what, _pattern in BUNDLE_REMOVED}
+    for relative in _bundle_files(root):
+        what = _removed_as(relative)
+        if what is None:
+            continue
+        path = root / relative
+        removed[what]["file_count"] += 1
+        removed[what]["bytes"] += path.stat().st_size
+        path.unlink()
+        for folder in path.parents:  # A folder this empties goes too.
+            if folder == root or any(folder.iterdir()):
+                break
+            folder.rmdir()
+    return [entry for entry in removed.values() if entry["file_count"]]
+
+
+def _missing_files(relatives: Iterable[str], required_files: tuple[str, ...]) -> list[str]:
+    names = list(relatives)
+    return [required for required in required_files if not any(fnmatchcase(name, required) for name in names)]
 
 
 def _is_link_or_junction(path: Path) -> bool:
@@ -1034,8 +1063,8 @@ def stage_bundle(
 
     Every artifact is downloaded into download_cache (or reused from it) and checked
     against its pinned size and SHA-256 before it is unpacked with the per-user
-    installer's own extraction rules. The GFDL-licensed documentation folders are
-    stripped, notices/SOURCES.txt names each artifact's pinned source file, and the
+    installer's own extraction rules. The files a build never reads (BUNDLE_REMOVED) are
+    removed, notices/SOURCES.txt names each artifact's pinned source file, and the
     result is verified again before returning. A manifest without a pinned source for
     every artifact is refused: the bundle never ships without its corresponding source.
     """
@@ -1059,16 +1088,15 @@ def stage_bundle(
     )
     shutil.rmtree(destination / ".staging", ignore_errors=True)
     _materialize_links(destination)
-    stripped = _strip_documentation(destination)
+    removed = _remove_unused_files(destination)
     by_id = {source["id"]: source for source in sources}
     copied = _stage_source_notices(manifest, by_id, destination, download_cache,
                                    progress=progress, retries=retries, allow_http=allow_http)
     for item_id, paths in copied.items():
         records[item_id]["notices"] = sorted(records[item_id]["notices"] + paths)
     _check_bundled_libraries(manifest, by_id, destination)
-    for required in required_files:
-        if not (destination / required).is_file():
-            raise PrerequisiteFetchError(f"BUNDLE_INCOMPLETE: the pinned artifacts do not provide {required}.")
+    for required in _missing_files(_bundle_files(destination), required_files):
+        raise PrerequisiteFetchError(f"BUNDLE_INCOMPLETE: the pinned artifacts do not provide {required}.")
     with (destination / BUNDLE_SOURCE_NOTICE).open("w", encoding="utf-8", newline="\n") as stream:
         stream.write(_source_notice(manifest_bytes, manifest, sources))
     entries = _bundle_inventory(destination)
@@ -1081,24 +1109,29 @@ def stage_bundle(
         "inventory": BUNDLE_INVENTORY,
         "file_count": len(entries),
         "unpacked_bytes": sum(size for _, size, _ in entries),
-        "stripped_documentation": stripped,
+        "removed": removed,
     }
     _write_install_record(destination / BUNDLE_RECORD, {
         "schema_version": 1,
         "bundle": bundle,
         "installed": records,
     })
-    return verify_bundle(manifest_path, destination)
+    return verify_bundle(manifest_path, destination, required_files=required_files)
 
 
-def verify_bundle(manifest_path: Path, bundle_root: Path) -> dict:
+def verify_bundle(
+    manifest_path: Path,
+    bundle_root: Path,
+    *,
+    required_files: tuple[str, ...] = BUNDLE_REQUIRED_FILES,
+) -> dict:
     """Check a staged or extracted bundle completely, file contents included.
 
     The record must name the manifest's exact bytes and hold exactly its ready
     artifacts with their pinned version, size and SHA-256; every inventory line must
     match its file's size and SHA-256; no file outside the inventory may exist
-    under python/, msys64/ or notices/; no stripped documentation folder may hold a
-    file; and notices/SOURCES.txt must name the manifest's pinned sources. Returns the
+    under python/, msys64/ or notices/; no listed file may be one BUNDLE_REMOVED leaves
+    out; every program a build runs must be there; and notices/SOURCES.txt must name the manifest's pinned sources. Returns the
     record's bundle section.
     """
     manifest_bytes = Path(manifest_path).read_bytes()
@@ -1141,10 +1174,13 @@ def verify_bundle(manifest_path: Path, bundle_root: Path) -> dict:
                 or not size_text.isdigit() or relative in listed):
             raise PrerequisiteFetchError(f"BUNDLE_INVALID: inventory line {number} is malformed.")
         listed[_check_bundle_path(relative)] = (digest, int(size_text))
-        if _is_stripped_documentation(relative):
-            raise PrerequisiteFetchError(f"BUNDLE_INVALID: {relative} is documentation the bundle does not ship.")
+        what = _removed_as(relative)
+        if what is not None:
+            raise PrerequisiteFetchError(f"BUNDLE_INVALID: the bundle does not ship {relative} ({what}).")
     if len(listed) != bundle.get("file_count") or sum(size for _, size in listed.values()) != bundle.get("unpacked_bytes"):
         raise PrerequisiteFetchError("BUNDLE_INVALID: the file inventory does not match its record.")
+    for required in _missing_files(listed, required_files):
+        raise PrerequisiteFetchError(f"BUNDLE_INCOMPLETE: the bundle does not hold {required}.")
     for relative, (digest, size) in listed.items():
         path = bundle_root / relative
         if not path.is_file() or path.is_symlink():

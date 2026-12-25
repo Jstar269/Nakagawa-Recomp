@@ -373,9 +373,6 @@ def release_layout_problems(release: Path, manifest: Path, path_value: str) -> l
         prereq_fetcher.verify_bundle(manifest, prereqs)
     except prereq_fetcher.PrerequisiteFetchError as error:
         problems.append(str(error))
-    problems.extend(f"RELEASE_BUNDLE_PROGRAM_MISSING: prereqs/{program}"
-                    for program in prereq_fetcher.BUNDLE_REQUIRED_FILES
-                    if not (prereqs / program).is_file())
     bundle = prereqs.resolve()
     for entry in filter(None, path_value.split(os.pathsep)):
         folder = Path(entry)
@@ -1041,7 +1038,8 @@ class TestReleaseLayoutRules(unittest.TestCase):
     Each case breaks one rule of a layout that passes and checks that the problem names it.
     """
 
-    PROGRAMS = ("ucrt64/bin/gcc.exe", "ucrt64/bin/mingw32-make.exe")
+    PROGRAMS = tuple(name.removeprefix("msys64/").replace("*", "1.0")
+                     for name in prereq_fetcher.BUNDLE_REQUIRED_FILES if name.startswith("msys64/"))
 
     def setUp(self) -> None:
         temporary = tempfile.TemporaryDirectory(prefix="nk-release-layout-")
@@ -1127,16 +1125,15 @@ class TestReleaseLayoutRules(unittest.TestCase):
         self.assertIn("BUNDLE_INVALID: msys64/ucrt64/bin/mingw32-make.exe is missing.", self.problems())
 
     def test_a_bundle_staged_from_another_manifest_is_refused(self) -> None:
-        other = self.write_manifest("other", ("ucrt64/bin/gcc.exe", "ucrt64/bin/mingw32-make.exe",
-                                              "ucrt64/bin/ld.exe"))
+        other = self.write_manifest("other", (*self.PROGRAMS, "ucrt64/bin/strip.exe"))
         self.assertEqual(self.problems(manifest=other),
                          ["BUNDLE_INVALID: the bundle was staged from a different manifest."])
 
     def test_a_bundle_without_a_program_build_package_runs_is_refused(self) -> None:
-        manifest = self.write_manifest("no-make", ("ucrt64/bin/gcc.exe",))
+        manifest = self.write_manifest("no-make", tuple(name for name in self.PROGRAMS if "make" not in name))
         release = self.lay_out("release-no-make", manifest)
         self.assertEqual(self.problems(release, manifest),
-                         ["RELEASE_BUNDLE_PROGRAM_MISSING: prereqs/msys64/ucrt64/bin/mingw32-make.exe"])
+                         ["BUNDLE_INCOMPLETE: the bundle does not hold msys64/ucrt64/bin/mingw32-make.exe."])
 
     def test_a_toolchain_outside_the_bundle_on_path_is_refused(self) -> None:
         outside = self.root / "msys64" / "ucrt64" / "bin"

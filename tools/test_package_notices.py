@@ -1179,14 +1179,14 @@ class BundledPrerequisiteNoticesTests(unittest.TestCase):
         for field, value in (("version", "1.18-1"), ("name", "mingw-w64-ucrt-x86_64-zlib")):
             with self.subTest(field=field):
                 bundle = self.stage_bundle()
-                verify_bundle(self.manifest, bundle)
+                verify_bundle(self.manifest, bundle, required_files=())
 
                 def change(installed, field=field, value=value):
                     installed[self.PACKAGE]["package"][field] = value
 
                 self.edit_record(bundle, change)
                 with self.assertRaises(PrerequisiteFetchError) as ctx:
-                    verify_bundle(self.manifest, bundle)
+                    verify_bundle(self.manifest, bundle, required_files=())
                 self.assertIn(f"the package record of {self.PACKAGE} does not name the pinned package",
                               str(ctx.exception))
 
@@ -1230,7 +1230,7 @@ class BundledPrerequisiteNoticesTests(unittest.TestCase):
         record_path.write_text(json.dumps(record), encoding="utf-8")
 
         with self.assertRaises(PrerequisiteFetchError) as ctx:
-            verify_bundle(self.manifest, bundle)
+            verify_bundle(self.manifest, bundle, required_files=())
         self.assertIn(f"msys64/ucrt64/bin/{self.DLL} is not the DLL {self.PACKAGE} installed",
                       str(ctx.exception))
 
