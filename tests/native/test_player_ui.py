@@ -5935,10 +5935,11 @@ class NativePlayerUiTests(unittest.TestCase):
         rows_below = (10 if os.name == "nt" else 9) + len(self.DISCORD_ROW_FOCUS)
         # Inside the window, but behind the page's foot: a click there would land on the foot, as
         # it did in the Windows runs of the Cancel test below.
-        hidden = self.next_ui_run("online-settings", laid_out + (f"MOUSE_ON={self.SETTINGS_CHEATS}",),
+        behind = 0x4563  # Download cover art
+        hidden = self.next_ui_run("online-settings", laid_out + (f"MOUSE_ON={behind}",),
                                   settings={"reduce_motion": True}, expect_failure=True, timeout=60,
                                   width=1280, height=720)
-        self.assertIn(f"MOUSE_ON control={self.SETTINGS_CHEATS} scrolled out of sight",
+        self.assertIn(f"MOUSE_ON control={behind} scrolled out of sight",
                       str(hidden["stderr"]))
 
         scroll = ("KEY_DOWN", "WAIT_MS=40") * rows_below + laid_out
@@ -14189,7 +14190,8 @@ class NativePlayerUiTests(unittest.TestCase):
             width=960, height=540,
             settings={"text_size": 150, "nickname": "Player", "nickname_asked": True,
                       "online_play": True, "online_play_server": "socom.cc",
-                      "online_play_consent": "socom.cc", "online_play_consent_card": 2})
+                      "online_play_consent": "socom.cc",
+                      "online_play_consent_card": self.CARD_VERSION})
         scrolls = self.card_scrolls(run)
         first, last = scrolls[0][0], scrolls[-1][0]
         self.assertNotEqual(first, last, f"the editor opened: {scrolls}")
@@ -15228,6 +15230,8 @@ class NativePlayerUiTests(unittest.TestCase):
                         f"Enter on Enhanced options opens them in the new mode: {modes}")
 
     TITLE_PLAY_ONLINE = str(0x2031)
+    # Down from PLAY: past Build for Android, where that starts a second line of PLAY's row.
+    TO_PLAY_ONLINE = (f"KEY_DOWN_TO={TITLE_PLAY_ONLINE},4",)
     ORIGINAL_GAME = "variant=none mode=Enhanced cheats=0"
 
     def play_online_run(self, events: tuple[str, ...], *, ad_hoc_play: int | None = 3,
@@ -15254,7 +15258,7 @@ class NativePlayerUiTests(unittest.TestCase):
         """#5842: the first Play online opens the consent card, and TURN ON starts the original
         game with no further press. NOT NOW comes back to the game's page and starts nothing.
         Failing before: the page had no such button, and TURN ON ended in Settings."""
-        reach = ("KEY_RETURN", "WAIT_LAID_OUT=5000", "KEY_DOWN", "WAIT_LAID_OUT=5000",
+        reach = ("KEY_RETURN", "WAIT_LAID_OUT=5000", *self.TO_PLAY_ONLINE, "WAIT_LAID_OUT=5000",
                  "KEY_RETURN", "WAIT_VIEW=online_play_card,10000", "WAIT_LAID_OUT=5000")
         run, started = self.play_online_run(
             (*reach, "KEY_LEFT", "WAIT_LAID_OUT=5000", "KEY_RETURN", "WAIT_MS=1500"))
@@ -15277,7 +15281,7 @@ class NativePlayerUiTests(unittest.TestCase):
         """#5842: CHANGE SERVER on the card Play online opened goes to the picker, and Escape or its
         BACK button comes back to the card with the game still waiting: TURN ON starts it. With
         either way out going to Settings instead, no card is there and nothing starts."""
-        reach = ("KEY_RETURN", "WAIT_LAID_OUT=5000", "KEY_DOWN", "WAIT_LAID_OUT=5000",
+        reach = ("KEY_RETURN", "WAIT_LAID_OUT=5000", *self.TO_PLAY_ONLINE, "WAIT_LAID_OUT=5000",
                  "KEY_RETURN", "WAIT_VIEW=online_play_card,10000", "WAIT_LAID_OUT=5000",
                  "KEY_RIGHT", "WAIT_LAID_OUT=5000", "KEY_RETURN",
                  "WAIT_VIEW=online_play_servers,5000", "WAIT_LAID_OUT=5000")
@@ -15297,7 +15301,7 @@ class NativePlayerUiTests(unittest.TestCase):
         address = "192.168.1.20/24"
         local = {"local_play": True, "local_play_address": address, "local_play_consent": address}
         prefix = "[PLAYER_UI_TEST] page_text "
-        reach = ("KEY_RETURN", "WAIT_LAID_OUT=5000", "KEY_DOWN", "WAIT_LAID_OUT=5000",
+        reach = ("KEY_RETURN", "WAIT_LAID_OUT=5000", *self.TO_PLAY_ONLINE, "WAIT_LAID_OUT=5000",
                  "KEY_RETURN", "WAIT_VIEW=online_play_card,10000", "WAIT_LAID_OUT=5000")
         for turn_on in (True, False):
             with self.subTest(turn_on=turn_on):
