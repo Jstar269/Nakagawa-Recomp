@@ -995,17 +995,20 @@ typedef struct {
     float card_top, card_bottom;
     float button_top, button_h;
     bool inner;
+    float view_h;   /* the page's height on the window */
+    float list_top; /* the inner list's */
 } ContextPage;
 
-static const ContextPage k_context_page = {-100.0f, 60.0f, 20.0f, 40.0f, false};
+static const ContextPage k_context_page = {-100.0f, 60.0f, 20.0f, 40.0f, false,
+                                           200.0f, -100.0f};
 static ContextPage g_context_page;
 
 static bool context_rect(void *user, NkUiId id, NkUiRect *rect) {
     const ContextPage *p = &g_context_page;
     (void)user;
     switch (id) {
-        case 300u: *rect = (NkUiRect){0.0f, 0.0f, 600.0f, 200.0f}; return true;
-        case 301u: *rect = (NkUiRect){0.0f, -100.0f, 600.0f, 400.0f}; return p->inner;
+        case 300u: *rect = (NkUiRect){0.0f, 0.0f, 600.0f, p->view_h}; return true;
+        case 301u: *rect = (NkUiRect){0.0f, p->list_top, 600.0f, 400.0f}; return p->inner;
         case 500u: *rect = (NkUiRect){0.0f, p->card_top, 600.0f, p->card_bottom - p->card_top}; return true;
         case 501u: *rect = (NkUiRect){10.0f, p->button_top, 150.0f, p->button_h}; return true;
         case 502u: *rect = (NkUiRect){170.0f, p->button_top, 150.0f, p->button_h}; return true;
@@ -1024,8 +1027,8 @@ static bool context_scroll(void *user, NkUiId id, float *scroll_y, float *conten
 
 static void context_frame(NkUiFocusGraph *g, bool named) {
     const ContextPage *p = &g_context_page;
-    NkUiFocusScroller page = {300u, {0.0f, 0.0f, 600.0f, 200.0f}, 0.0f, 400.0f, 600.0f, 1000.0f, 0u};
-    NkUiFocusScroller list = {301u, {0.0f, -100.0f, 600.0f, 400.0f}, 0.0f, 0.0f, 600.0f, 400.0f, 300u};
+    NkUiFocusScroller page = {300u, {0.0f, 0.0f, 600.0f, p->view_h}, 0.0f, 400.0f, 600.0f, 1000.0f, 0u};
+    NkUiFocusScroller list = {301u, {0.0f, p->list_top, 600.0f, 400.0f}, 0.0f, 0.0f, 600.0f, 400.0f, 300u};
     NkUiId in = p->inner ? 301u : 300u;
     nk_ui_focus_begin_frame(g);
     (void)nk_ui_focus_register_scroller(g, &page);
@@ -1111,13 +1114,147 @@ static int test_press_leaves_the_context(void) {
         CHECK(!nk_ui_focus_take_scroll(g, &r), "a press on a button in view scrolls nothing");
         context_frame(g, true);
     }
-    /* The page grows by 220 px above the button, which the last frame showed whole. */
+    /* The page grows by 220 px above the button, which the last frame showed whole: the page
+       scrolls by as much, so the button is where the pointer is (#4833). */
     g_context_page.card_top += 220.0f;
     g_context_page.card_bottom += 220.0f;
     g_context_page.button_top += 220.0f;
     context_frame(g, true);
-    CHECK(nk_ui_focus_take_scroll(g, &r) && r.scroller == 300u && r.scroll_y == 480.0f,
-          "a button that was in view under a hidden card top is followed");
+    CHECK(nk_ui_focus_take_scroll(g, &r) && r.scroller == 300u && r.scroll_y == 620.0f,
+          "a pressed button that was in view stays where it was on screen");
+    nk_ui_focus_graph_destroy(g);
+    return 1;
+}
+
+/* #4833: Back at the foot of a page, whole in view with its ring past the edge. A press, and
+   the release that follows, scroll nothing; a key that brings focus there shows the ring. A
+   button the edge cuts is brought into view by a press as before. */
+static int test_press_at_the_foot_moves_nothing(void) {
+    NkUiFocusGraph *g = nk_ui_focus_graph_create();
+    NkUiFocusScrollRequest r;
+    int frame;
+    CHECK(g != NULL, "create graph");
+    nk_ui_focus_set_reveal_margin(g, 6.0f);
+    g_context_page = k_context_page;
+    g_context_page.button_top = 160.0f; /* to 200, the page's edge */
+    context_frame(g, false);
+    for (int press = 0; press < 2; ++press) {
+        CHECK(nk_ui_focus_press(g, 502u) && nk_ui_focus_current(g) == 502u, "press Back");
+        for (frame = 0; frame < 3; ++frame) {
+            CHECK(!nk_ui_focus_take_scroll(g, &r), "a press on a control whole in view moves nothing");
+            context_frame(g, false);
+        }
+    }
+    CHECK(nk_ui_focus_set(g, 502u) && !nk_ui_focus_take_scroll(g, &r),
+          "nor does the page setting the focus where the press put it");
+    CHECK(nk_ui_focus_cycle(g, true) == 501u && nk_ui_focus_take_scroll(g, &r) &&
+              r.scroll_y == 406.0f,
+          "a key's move shows the control with its ring");
+    g_context_page.button_top = 170.0f;
+    context_frame(g, false);
+    while (nk_ui_focus_take_scroll(g, &r)) {
+    }
+    CHECK(nk_ui_focus_press(g, 502u) && nk_ui_focus_take_scroll(g, &r) && r.scroll_y == 416.0f,
+          "a press on a control the edge cuts still brings it into view");
+    nk_ui_focus_graph_destroy(g);
+    return 1;
+}
+
+/* A window or text size change: the view gets shorter in the same layout that moves the pressed
+   button in its content. Held where it was, the button would be past the edge, so it is
+   brought into view; where it still fits there, it is only held. The same with the button in
+   an inner list that moves with it. */
+static int test_press_stays_in_a_shrinking_view(void) {
+    for (int inner = 0; inner < 2; ++inner) {
+        static const struct { float view_h, to; } views[] = {{100.0f, 500.0f}, {190.0f, 410.0f}};
+        for (size_t v = 0u; v < sizeof(views) / sizeof(views[0]); ++v) {
+            NkUiFocusGraph *g = nk_ui_focus_graph_create();
+            NkUiFocusScrollRequest r;
+            float to = -1.0f;
+            CHECK(g != NULL, "create graph");
+            g_context_page = k_context_page;
+            g_context_page.inner = inner != 0;
+            g_context_page.button_top = 150.0f;
+            context_frame(g, false);
+            CHECK(nk_ui_focus_press(g, 502u), "press the button");
+            for (int frame = 0; frame < 4; ++frame) {
+                CHECK(!nk_ui_focus_take_scroll(g, &r), "a press on a button in view scrolls nothing");
+                context_frame(g, false);
+            }
+            g_context_page.view_h = views[v].view_h;
+            g_context_page.button_top += 10.0f;
+            g_context_page.list_top += 10.0f;
+            context_frame(g, false);
+            while (nk_ui_focus_take_scroll(g, &r)) {
+                if (r.scroller == 300u) to = r.scroll_y;
+            }
+            CHECK(to == views[v].to, "the pressed button is held, and whole in the shorter view");
+            nk_ui_focus_graph_destroy(g);
+        }
+    }
+    return 1;
+}
+
+/* #4817: a page that opens stays at its top wherever its first focus is, until the player
+   moves; one they return to shows the control they left it by. */
+static int test_a_page_opens_at_its_top(void) {
+    NkUiFocusGraph *g = nk_ui_focus_graph_create();
+    NkUiFocusScrollRequest r;
+    CHECK(g != NULL, "create graph");
+    list_frame(g, 0.0f);
+    nk_ui_focus_open_page(g);
+    CHECK(nk_ui_focus_set(g, 4u), "the page gives its first focus to row 4, below the edge");
+    for (int frame = 0; frame < 5; ++frame) {
+        CHECK(!nk_ui_focus_take_scroll(g, &r), "the page stays at its top");
+        list_frame(g, 0.0f);
+    }
+    CHECK(nk_ui_focus_current(g) == 4u, "row 4 has the focus");
+    CHECK(nk_ui_focus_move(g, NK_UI_DIR_UP) == 3u && nk_ui_focus_take_scroll(g, &r) &&
+              r.scroll_y > 0.0f, "the player's move scrolls to where it lands");
+    list_frame(g, 0.0f);
+    while (nk_ui_focus_take_scroll(g, &r)) {
+    }
+    nk_ui_focus_open_page(g);
+    CHECK(nk_ui_focus_set(g, 4u) && !nk_ui_focus_take_scroll(g, &r), "another page opens");
+    CHECK(nk_ui_focus_move(g, NK_UI_DIR_UP) == 3u && nk_ui_focus_take_scroll(g, &r),
+          "a move in the page's first frames scrolls too");
+    nk_ui_focus_open_page(g);
+    nk_ui_focus_page_returns(g);
+    CHECK(nk_ui_focus_set(g, 4u) && nk_ui_focus_take_scroll(g, &r) && r.scroll_y > 0.0f,
+          "a page the player returns to shows the control they left it by");
+    nk_ui_focus_graph_destroy(g);
+    return 1;
+}
+
+/* Rows (1 to 4, 40 px each, 10 px apart) in a card's scrolling body (100), 100 px tall, over
+   the card's own button (9) right under it: row 3 is cut at the body's edge and lies further
+   down the window than the button. */
+static void footed_frame(NkUiFocusGraph *g, float scroll_y) {
+    NkUiFocusScroller body = {100u, {0.0f, 0.0f, 400.0f, 100.0f}, 0.0f, scroll_y, 400.0f, 200.0f, 0u};
+    nk_ui_focus_begin_frame(g);
+    (void)nk_ui_focus_register_scroller(g, &body);
+    for (NkUiId id = 1u; id <= 4u; ++id) {
+        reg(g, id, 0.0f, 50.0f * (float)(id - 1u) - scroll_y, 200.0f, 40.0f,
+            id == 1u ? NK_UI_FOCUS_DEFAULT : 0u, NK_UI_SCOPE_ROOT, 100u);
+    }
+    reg(g, 9u, 0.0f, 96.0f, 200.0f, 40.0f, 0u, NK_UI_SCOPE_ROOT, 0u);
+    nk_ui_focus_end_frame(g);
+}
+
+static int test_down_takes_the_rows_before_the_foot(void) {
+    NkUiFocusGraph *g = nk_ui_focus_graph_create();
+    NkUiFocusScrollRequest r;
+    float scroll = 0.0f;
+    CHECK(g != NULL, "create graph");
+    footed_frame(g, scroll);
+    for (NkUiId want = 2u; want <= 4u; ++want) {
+        CHECK(nk_ui_focus_move(g, NK_UI_DIR_DOWN) == want, "Down takes each row in turn");
+        while (nk_ui_focus_take_scroll(g, &r)) scroll = r.scroll_y;
+        footed_frame(g, scroll);
+    }
+    CHECK(nk_ui_focus_move(g, NK_UI_DIR_DOWN) == 9u, "then the button under the card's body");
+    footed_frame(g, scroll);
+    CHECK(nk_ui_focus_move(g, NK_UI_DIR_UP) == 4u, "and Up comes back to the last row");
     nk_ui_focus_graph_destroy(g);
     return 1;
 }
@@ -2969,6 +3106,9 @@ int main(int argc, char **argv) {
         !test_pointer_only_and_named_neighbours() || !test_named_beside() ||
         !test_ragged_row() || !test_scroll_into_view() || !test_scroll_into_view_shows_the_ring() ||
         !test_focus_shows_its_context() || !test_press_leaves_the_context() ||
+        !test_press_at_the_foot_moves_nothing() ||
+        !test_press_stays_in_a_shrinking_view() || !test_a_page_opens_at_its_top() ||
+        !test_down_takes_the_rows_before_the_foot() ||
         !test_place_follows_the_layout() || !test_place_follows_a_moved_focus() ||
         !test_nested_scrollers() || !test_scroller_showing_no_control() ||
         !test_move_to_the_first_control_shows_the_top() ||

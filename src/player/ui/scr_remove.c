@@ -18,8 +18,9 @@
 #include <math.h>
 #include <stdio.h>
 
-/* English retains the existing control. A translated choice that needs more
-   room grows vertically and keeps its original action and focus ID. */
+/* A choice that fits is the ordinary control. One wider than the card, as at a larger text
+   size, breaks across lines and grows down, clear of the card's scroll bar, and keeps its
+   action and focus ID. */
 static bool remove_choice_button(NkUi *ui, NkUiId id, const char *label, float width) {
     NkUiLayout layout;
     NkUiStyle style;
@@ -27,7 +28,7 @@ static bool remove_choice_button(NkUi *ui, NkUiId id, const char *label, float w
     NkUiTextStyle text = nk_ui_type(nk_ui_button_role(0u), nk_ui_button_text_rgba(ui, 0u));
     bool focused;
     float min_height;
-    if (!NK_UI_ALTERNATE_CATALOG || nk_ui_button_width(ui, label, 0u) <= width) {
+    if (nk_ui_button_width(ui, label, 0u) <= width) {
         return nk_ui_button(ui, id, label, 0u);
     }
     nk_ui_button_configuration(ui, 0u, &layout, &style);
@@ -66,7 +67,7 @@ PlayerUiAction player_ui_screen_remove(NkUi *ui, const PlayerUiRemoveModel *mode
     size_t shown;
     if (ui == NULL || model == NULL) return result;
     theme = nk_ui_theme(ui);
-    inner = scr_flow_begin(ui, model->logical_width > 80.0f ? model->logical_width : 1280.0f,
+    inner = scr_flow_begin_footed(ui, model->logical_width > 80.0f ? model->logical_width : 1280.0f,
                        model->logical_height > 80.0f ? model->logical_height : 800.0f, 640.0f);
     if (inner <= 0.0f) return result;
     scr_flow_eyebrow(ui, FLOW_MARK_TRIANGLE, NK_UI_STR(REMOVE_HEADING), theme->warning);
@@ -177,7 +178,7 @@ PlayerUiAction player_ui_screen_remove(NkUi *ui, const PlayerUiRemoveModel *mode
                         NK_UI_TYPE_BODY_S,
                         model->delete_disc_copy ? theme->error : theme->muted);
     }
-    {
+    if (scr_flow_foot(ui)) {
         NkUiLayout row = layout_make(NK_UI_LAYOUT_ROW, sizing_fit(), sizing_fit(),
                                      NK_UI_SPACE_3);
         if (nk_ui_begin_container(ui, FLOW_ID_ACTIONS, &row, NULL)) {
@@ -196,6 +197,7 @@ PlayerUiAction player_ui_screen_remove(NkUi *ui, const PlayerUiRemoveModel *mode
             }
             nk_ui_end_container(ui);
         }
+        nk_ui_end_container(ui); /* the foot */
     }
     scr_flow_end(ui, "", prompts, 3u);
     return result;
@@ -498,7 +500,7 @@ PlayerUiAction player_ui_screen_steam(NkUi *ui, const PlayerUiSteamModel *model)
     blocked = model->blocked != NULL && model->blocked[0] != '\0';
     accounts = model->accounts != NULL ? model->account_count : 0u;
     if (accounts > PLAYER_UI_STEAM_ACCOUNT_CAP) accounts = PLAYER_UI_STEAM_ACCOUNT_CAP;
-    inner = scr_flow_begin(ui, model->logical_width > 80.0f ? model->logical_width : 1280.0f,
+    inner = scr_flow_begin_footed(ui, model->logical_width > 80.0f ? model->logical_width : 1280.0f,
                            model->logical_height > 80.0f ? model->logical_height : 800.0f,
                            640.0f);
     if (inner <= 0.0f) return result;
@@ -512,12 +514,15 @@ PlayerUiAction player_ui_screen_steam(NkUi *ui, const PlayerUiSteamModel *model)
         NkUiLayout row = layout_make(NK_UI_LAYOUT_ROW, sizing_fit(), sizing_fit(),
                                      NK_UI_SPACE_3);
         nk_ui_text_role(ui, FLOW_ID_NOTICE, model->blocked, NK_UI_TYPE_BODY_S, theme->warning);
-        if (nk_ui_begin_container(ui, FLOW_ID_ACTIONS, &row, NULL)) {
-            if (nk_ui_button(ui, PLAYER_UI_ID_STEAM_BACK, NK_UI_STR(REMOVE_BACK), 0u)) {
-                result = action(PLAYER_UI_ACTION_BACK, model->title_index,
-                                PLAYER_UI_PRIMARY_NONE);
+        if (scr_flow_foot(ui)) {
+            if (nk_ui_begin_container(ui, FLOW_ID_ACTIONS, &row, NULL)) {
+                if (nk_ui_button(ui, PLAYER_UI_ID_STEAM_BACK, NK_UI_STR(REMOVE_BACK), 0u)) {
+                    result = action(PLAYER_UI_ACTION_BACK, model->title_index,
+                                    PLAYER_UI_PRIMARY_NONE);
+                }
+                nk_ui_end_container(ui);
             }
-            nk_ui_end_container(ui);
+            nk_ui_end_container(ui); /* the foot */
         }
         scr_flow_end(ui, "", prompts, 3u);
         return result;
@@ -531,8 +536,12 @@ PlayerUiAction player_ui_screen_steam(NkUi *ui, const PlayerUiSteamModel *model)
         if (nk_ui_begin_container(ui, FLOW_ID_ROWS, &rows, &style)) {
             nk_ui_text_role(ui, FLOW_ID_ITEMS, nk_ui_caps(ui, NK_UI_STR(REMOVE_STEAM_STARTS)), NK_UI_TYPE_LABEL_S,
                             theme->muted);
-            nk_ui_text_role(ui, FLOW_ID_ITEMS + 1u, safe_text(model->command, ""),
-                            NK_UI_TYPE_DATA, theme->paper);
+            /* A folder in the command can be wider than the box: it breaks across lines. */
+            NkUiTextStyle command = nk_ui_type(NK_UI_TYPE_DATA, theme->paper);
+            command.wrap = true;
+            nk_ui_text(ui, FLOW_ID_ITEMS + 1u,
+                       nk_ui_text_break(ui, safe_text(model->command, ""), &command,
+                                        inner - rows.padding_left - rows.padding_right), &command);
             if (accounts == 1u) {
                 nk_ui_text_role(ui, FLOW_ID_ITEMS + 2u, nk_ui_caps(ui, NK_UI_STR(REMOVE_STEAM_ACCOUNT)),
                                 NK_UI_TYPE_LABEL_S, theme->muted);
@@ -574,7 +583,7 @@ PlayerUiAction player_ui_screen_steam(NkUi *ui, const PlayerUiSteamModel *model)
                         ? NK_UI_STR(REMOVE_STEAM_PORTABLE_NOTE)
                         : NK_UI_STR(REMOVE_STEAM_EXIT_NOTE),
                     NK_UI_TYPE_BODY_S, theme->muted);
-    {
+    if (scr_flow_foot(ui)) {
         NkUiLayout row = layout_make(NK_UI_LAYOUT_ROW, sizing_fit(), sizing_fit(),
                                      NK_UI_SPACE_3);
         NkUiFlowRow flow;
@@ -593,10 +602,14 @@ PlayerUiAction player_ui_screen_steam(NkUi *ui, const PlayerUiSteamModel *model)
             }
             nk_ui_flow_end(ui, &flow);
         }
-    }
-    if (model->status != NULL && model->status[0] != '\0') {
-        nk_ui_text_role(ui, FLOW_ID_STATUS, model->status, NK_UI_TYPE_BODY_S,
-                        note_rgba(theme, model->status_kind));
+        /* What the last add did, under the button that did it. */
+        if (model->status != NULL && model->status[0] != '\0') {
+            const NkUiTextStyle status = nk_ui_type(NK_UI_TYPE_BODY_S,
+                                                    note_rgba(theme, model->status_kind));
+            nk_ui_text(ui, FLOW_ID_STATUS, nk_ui_text_break(ui, model->status, &status, inner),
+                       &status);
+        }
+        nk_ui_end_container(ui); /* the foot */
     }
     scr_flow_end(ui, "", prompts, 3u);
     return result;
@@ -613,72 +626,68 @@ NkUiId player_ui_android_focus_for(PlayerUiAndroidStage stage) {
     }
 }
 
-/* The result card once built: where the export is, the steps to the phone, Open folder.
-   The folder is a path whose folder names may hold spaces, so it breaks after separators
-   and never at a space, which keeps every character visible (nk_ui_text_break_path); the
-   steps' phone path is a long run with no spaces and breaks after its separators
-   (nk_ui_text_break). Both wrap at the room the card has, so no part of either is drawn
-   past the card. `width` is the dialog card's inner width; the card's own 14 px padding
-   leaves `width - 28` for its text. */
+/* The result card once built (#5359): Open folder first, the three steps to the phone, and
+   behind Show more the export's folder, which can be long. The folder is a path whose folder
+   names may hold spaces, so it breaks after separators and never at a space, which keeps every
+   character visible (nk_ui_text_break_path), and wraps at the room the card has. `width` is
+   the dialog card's inner width; the card's own 14 px padding leaves `width - 28` for its
+   text. */
 static void android_ready_card(NkUi *ui, const NkUiTheme *theme, const PlayerUiAndroidModel *model,
                                PlayerUiAction *result, float width) {
+    static const char *const steps[] = {
+        NK_UI_STR(REMOVE_ANDROID_STEP_COPY), NK_UI_STR(REMOVE_ANDROID_STEP_OPEN),
+        NK_UI_STR(REMOVE_ANDROID_STEP_IMPORT)
+    };
+    static const NkUiId step_ids[] = {FLOW_ID_DETAILS + 3u, FLOW_ID_DETAILS + 5u,
+                                      FLOW_ID_DETAILS + 6u};
     NkUiLayout card = layout_make(NK_UI_LAYOUT_COLUMN, sizing_fixed(width), sizing_fit(), 6.0f);
     NkUiStyle style = scr_flow_box_style(theme, theme->surface);
     NkUiTextStyle folder = nk_ui_type(NK_UI_TYPE_DATA, theme->paper);
-    NkUiTextStyle steps = nk_ui_type(NK_UI_TYPE_BODY_S, theme->paper);
     float text_width = width - 2.0f * 14.0f;
     if (text_width < 120.0f) text_width = 120.0f;
     folder.wrap = true;
     card.padding_top = card.padding_bottom = 10.0f;
     card.padding_left = card.padding_right = 14.0f;
     if (nk_ui_begin_container(ui, FLOW_ID_DETAILS, &card, &style)) {
+        const char *more = model->more ? NK_UI_STR(REMOVE_ANDROID_SHOW_LESS)
+                                       : NK_UI_STR(REMOVE_ANDROID_SHOW_MORE);
         NkUiLayout row = layout_make(NK_UI_LAYOUT_ROW, sizing_fit(), sizing_fit(), NK_UI_SPACE_3);
+        NkUiFlowRow flow;
         nk_ui_text_role(ui, FLOW_ID_DETAILS + 1u, nk_ui_caps(ui, NK_UI_STR(REMOVE_ANDROID_READY)),
                         NK_UI_TYPE_LABEL_S, note_rgba(theme, PLAYER_UI_NOTE_DONE));
-        nk_ui_text(ui, FLOW_ID_DETAILS + 2u,
-                   nk_ui_text_break_path(ui, safe_text(model->folder, ""), &folder, text_width),
-                   &folder);
-        nk_ui_text(ui, FLOW_ID_DETAILS + 3u,
-                   nk_ui_text_break(ui, NK_UI_STR(REMOVE_ANDROID_STEPS), &steps, text_width),
-                   &steps);
-        if (nk_ui_begin_container(ui, FLOW_ID_DETAILS + 4u, &row, NULL)) {
+        if (nk_ui_flow_begin(ui, &flow, FLOW_ID_DETAILS + 4u, &row, text_width)) {
+            nk_ui_flow_item(ui, &flow, nk_ui_button_width(ui, NK_UI_STR(REMOVE_ANDROID_OPEN_FOLDER),
+                                                          NK_UI_BUTTON_PRIMARY));
             if (nk_ui_button(ui, PLAYER_UI_ID_ANDROID_OPEN_FOLDER,
-                             NK_UI_STR(REMOVE_ANDROID_OPEN_FOLDER), NK_UI_BUTTON_SMALL)) {
+                             NK_UI_STR(REMOVE_ANDROID_OPEN_FOLDER), NK_UI_BUTTON_PRIMARY)) {
                 *result = action(PLAYER_UI_ACTION_ANDROID, model->title_index,
                                  (PlayerUiPrimaryAction)PLAYER_UI_ANDROID_OP_OPEN_FOLDER);
             }
-            nk_ui_end_container(ui);
+            nk_ui_flow_item(ui, &flow, nk_ui_button_width(ui, more, NK_UI_BUTTON_NOT_DEFAULT));
+            if (nk_ui_button(ui, PLAYER_UI_ID_ANDROID_MORE, more, NK_UI_BUTTON_NOT_DEFAULT)) {
+                *result = action(PLAYER_UI_ACTION_ANDROID, model->title_index,
+                                 (PlayerUiPrimaryAction)PLAYER_UI_ANDROID_OP_MORE);
+            }
+            nk_ui_flow_end(ui, &flow);
+        }
+        for (size_t i = 0u; i < sizeof(steps) / sizeof(steps[0]); ++i) {
+            nk_ui_text_role(ui, step_ids[i], steps[i], NK_UI_TYPE_BODY_S, theme->paper);
+        }
+        if (model->more) {
+            nk_ui_text_role(ui, FLOW_ID_DETAILS + 7u, NK_UI_STR(REMOVE_ANDROID_FOLDER),
+                            NK_UI_TYPE_BODY_S, theme->muted);
+            nk_ui_text(ui, FLOW_ID_DETAILS + 2u,
+                       nk_ui_text_break_path(ui, safe_text(model->folder, ""), &folder, text_width),
+                       &folder);
         }
         nk_ui_end_container(ui);
     }
 }
 
-/* Page Up and Page Down (the pad's triggers) scroll the dialog's card a view less one
-   line, as on the consent cards and the developer log. On the result card with a deep
-   export path, focus on Open folder can settle the card below its first lines, and no
-   control above Open folder takes an Up focus move; this brings the card's start back.
-   The focused control stays focused. */
-static void android_card_scroll(NkUi *ui) {
-    NkUiTextStyle body = nk_ui_type(NK_UI_TYPE_BODY_S, 0u);
-    float line = nk_ui_line_height(ui, &body);
-    NkUiScrollState state;
-    NkUiNavDir page;
-    const bool known = nk_ui_scroll_state(ui, FLOW_ID_CARD, &state);
-    float offset = known ? state.offset : 0.0f;
-    const float start = offset;
-    while (nk_ui_take_event(ui, NK_UI_EV_PAGE, &page)) {
-        float step = known && state.viewport > 2.0f * line ? state.viewport - line : line;
-        offset += page == NK_UI_DIR_RIGHT ? step : -step;
-    }
-    if (known && offset > state.max_offset) offset = state.max_offset;
-    if (offset < 0.0f) offset = 0.0f;
-    if (known && fabsf(offset - start) >= 0.5f) nk_ui_scroll_to(ui, FLOW_ID_CARD, offset);
-}
-
 /* Build for Android (#3956, Experimental): what it makes and that nothing is sent, the APK
    chosen with Choose APK, then Build and Back. While it builds, what it is doing and Stop
-   build; once built, a card leading the dialog with the export's folder, how to copy it to
-   the phone and Open folder; after a failure, what the build said and where its log is. Without the NDK, one
+   build; once built, a card leading the dialog with Open folder and how to copy the export to
+   the phone; after a failure, what the build said and where its log is. Without the NDK, one
    screen says how to install it, with Check again and Back. Build holds focus once an APK is
    chosen, Choose APK before that. */
 PlayerUiAction player_ui_screen_android(NkUi *ui, const PlayerUiAndroidModel *model) {
@@ -698,11 +707,10 @@ PlayerUiAction player_ui_screen_android(NkUi *ui, const PlayerUiAndroidModel *mo
     has_apk = model->apk_name != NULL && model->apk_name[0] != '\0';
     building = model->stage == PLAYER_UI_ANDROID_BUILDING;
     blocked = model->blocked != NULL && model->blocked[0] != '\0';
-    inner = scr_flow_begin(ui, model->logical_width > 80.0f ? model->logical_width : 1280.0f,
-                           model->logical_height > 80.0f ? model->logical_height : 800.0f,
-                           640.0f);
+    inner = scr_flow_begin_footed(ui, model->logical_width > 80.0f ? model->logical_width : 1280.0f,
+                                  model->logical_height > 80.0f ? model->logical_height : 800.0f,
+                                  640.0f);
     if (inner <= 0.0f) return result;
-    android_card_scroll(ui);
     scr_flow_eyebrow(ui, FLOW_MARK_DIAMOND, NK_UI_STR(REMOVE_ANDROID_HEADING), theme->accent_dark);
     if (model->stage == PLAYER_UI_ANDROID_NDK_MISSING) {
         /* The one plain screen for a missing or wrong NDK: what is needed, that Nakagawa
@@ -723,7 +731,8 @@ PlayerUiAction player_ui_screen_android(NkUi *ui, const PlayerUiAndroidModel *mo
                             NK_UI_TYPE_BODY_S, theme->paper);
             nk_ui_end_container(ui);
         }
-        if (nk_ui_flow_begin(ui, &flow, FLOW_ID_ACTIONS, &row, inner)) {
+        const bool foot = scr_flow_foot(ui);
+        if (foot && nk_ui_flow_begin(ui, &flow, FLOW_ID_ACTIONS, &row, inner)) {
             nk_ui_flow_item(ui, &flow, nk_ui_button_width(ui, NK_UI_STR(REMOVE_ANDROID_CHECK_AGAIN),
                                                           NK_UI_BUTTON_PRIMARY));
             if (nk_ui_button(ui, PLAYER_UI_ID_ANDROID_CHECK_AGAIN,
@@ -737,6 +746,7 @@ PlayerUiAction player_ui_screen_android(NkUi *ui, const PlayerUiAndroidModel *mo
             }
             nk_ui_flow_end(ui, &flow);
         }
+        if (foot) nk_ui_end_container(ui);
         scr_flow_end(ui, "", prompts, 3u);
         return result;
     }
@@ -780,7 +790,21 @@ PlayerUiAction player_ui_screen_android(NkUi *ui, const PlayerUiAndroidModel *mo
         nk_ui_text_role(ui, FLOW_ID_NOTICE, NK_UI_STR(REMOVE_ANDROID_REPLACES), NK_UI_TYPE_BODY_S,
                         theme->warning);
     }
-    {
+    /* What the build said can be long, so it scrolls with the card. */
+    if (model->stage == PLAYER_UI_ANDROID_FAILED) {
+        (void)snprintf(text, sizeof(text), NK_UI_STR(REMOVE_ANDROID_FAILED_FORMAT),
+                       safe_text(model->problem, ""));
+        nk_ui_text_role(ui, FLOW_ID_STATUS, nk_ui_frame_text(ui, text), NK_UI_TYPE_BODY_S,
+                        note_rgba(theme, PLAYER_UI_NOTE_WARNING));
+        if (model->log_path != NULL && model->log_path[0] != '\0') {
+            (void)snprintf(text, sizeof(text), NK_UI_STR(REMOVE_ANDROID_LOG_FORMAT),
+                           model->log_path);
+            nk_ui_text_role(ui, FLOW_ID_DETAILS, nk_ui_frame_text(ui, text), NK_UI_TYPE_BODY_S,
+                            theme->muted);
+        }
+    }
+    const bool foot = scr_flow_foot(ui);
+    if (foot) {
         NkUiLayout row = layout_make(NK_UI_LAYOUT_ROW, sizing_fit(), sizing_fit(),
                                      NK_UI_SPACE_3);
         NkUiFlowRow flow;
@@ -841,18 +865,8 @@ PlayerUiAction player_ui_screen_android(NkUi *ui, const PlayerUiAndroidModel *mo
         }
         nk_ui_text_role(ui, FLOW_ID_DETAILS, NK_UI_STR(REMOVE_ANDROID_BUILDING_NOTE),
                         NK_UI_TYPE_BODY_S, theme->muted);
-    } else if (model->stage == PLAYER_UI_ANDROID_FAILED) {
-        (void)snprintf(text, sizeof(text), NK_UI_STR(REMOVE_ANDROID_FAILED_FORMAT),
-                       safe_text(model->problem, ""));
-        nk_ui_text_role(ui, FLOW_ID_STATUS, nk_ui_frame_text(ui, text), NK_UI_TYPE_BODY_S,
-                        note_rgba(theme, PLAYER_UI_NOTE_WARNING));
-        if (model->log_path != NULL && model->log_path[0] != '\0') {
-            (void)snprintf(text, sizeof(text), NK_UI_STR(REMOVE_ANDROID_LOG_FORMAT),
-                           model->log_path);
-            nk_ui_text_role(ui, FLOW_ID_DETAILS, nk_ui_frame_text(ui, text), NK_UI_TYPE_BODY_S,
-                            theme->muted);
-        }
     }
+    if (foot) nk_ui_end_container(ui);
     scr_flow_end(ui, "", prompts, 3u);
     return result;
 }
