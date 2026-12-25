@@ -2901,7 +2901,8 @@ static NkResult launch_start_child(NkLaunchSession *session) {
         envp[env_count++] = env_adhoc_off_file;
         envp[env_count++] = env_local_play_host;
     }
-    /* The overlay resolves Automatic against the system as it draws, just like the launcher. */
+    /* The overlay resolves Automatic against the system as it draws, just like the launcher. On
+       Android the launcher has already turned it into on or off (player_app_launch_begin). */
     envp[env_count++] = session->config.reduce_motion == NK_REDUCE_MOTION_ON ? "SR_REDUCE_MOTION=on"
         : session->config.reduce_motion == NK_REDUCE_MOTION_OFF ? "SR_REDUCE_MOTION=off"
         : "SR_REDUCE_MOTION=system";

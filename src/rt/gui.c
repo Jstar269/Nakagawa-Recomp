@@ -1781,9 +1781,11 @@ static int gui_ace_ui_pass(const Sdl3VkUiPass *p) {
         (void)sdl3vk_window_scales(&f.display_scale, &pixels_per_point);
     }
     f.now_s = (double)now / 1e9;
-    /* The same accessibility choices as the pause overlay. */
-    f.reduce_motion = nk_overlay_system_choice(getenv("SR_REDUCE_MOTION"),
-                                               nk_platform_prefers_reduced_motion());
+    /* The same accessibility choices as the pause overlay, the system asked only on Automatic. */
+    const char *motion = getenv("SR_REDUCE_MOTION");
+    f.reduce_motion = nk_overlay_system_choice(motion, false) ||
+                      (nk_overlay_system_choice(motion, true) &&
+                       nk_platform_prefers_reduced_motion());
     f.high_contrast = nk_overlay_system_choice(getenv("SR_HIGH_CONTRAST_FOCUS"),
                                                nk_platform_high_contrast());
     /* The readout steps aside while the developer HUD shows. A UI made only for the render

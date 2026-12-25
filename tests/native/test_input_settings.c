@@ -2277,6 +2277,112 @@ static bool touch_zones_equal(const NkTouchZone *a, const NkTouchZone *b) {
     return true;
 }
 
+/* Whether two zones overlap or come within `margin` of each other. */
+static bool touch_zones_meet(const NkTouchZone *a, const NkTouchZone *b, float margin) {
+    float dx, dy, reach = margin;
+    if (a->round && b->round) {
+        dx = a->cx - b->cx;
+        dy = a->cy - b->cy;
+        reach += a->r + b->r;
+    } else if (!a->round && !b->round) {
+        return a->x < b->x + b->w + margin && b->x < a->x + a->w + margin &&
+               a->y < b->y + b->h + margin && b->y < a->y + a->h + margin;
+    } else {
+        /* From the disc's middle to the nearest point of the rectangle. */
+        const NkTouchZone *disc = a->round ? a : b, *rect = a->round ? b : a;
+        dx = disc->cx < rect->x ? rect->x - disc->cx
+                                : disc->cx > rect->x + rect->w ? disc->cx - rect->x - rect->w : 0.0f;
+        dy = disc->cy < rect->y ? rect->y - disc->cy
+                                : disc->cy > rect->y + rect->h ? disc->cy - rect->y - rect->h : 0.0f;
+        reach += disc->r;
+    }
+    return dx * dx + dy * dy <= reach * reach;
+}
+
+/* The screen's edge and its shape (#5951). A finger in the last column or row (a coordinate of
+ * exactly 0 or 1) presses the zone there, and one that rolls out to the edge keeps it. No two
+ * zones overlap in a window of any shape, so Select is Select in each of its corners. */
+static void touch_edges_and_shapes(void) {
+    static const float sizes[][2] = {
+        {1920.0f, 1080.0f}, {2560.0f, 1440.0f}, {1280.0f, 720.0f}, {1280.0f, 800.0f},
+        {2560.0f, 1600.0f}, {1920.0f, 1200.0f}, {2400.0f, 1080.0f}, {2340.0f, 1080.0f},
+        {2152.0f, 2076.0f}, {2208.0f, 1840.0f}, {2048.0f, 1536.0f}, {480.0f, 272.0f},
+        {1080.0f, 1080.0f}, {1080.0f, 2400.0f},
+    };
+    for (size_t s = 0; s < sizeof(sizes) / sizeof(sizes[0]); s++) {
+        const float w = sizes[s][0], h = sizes[s][1], aspect = w / h;
+        const NkTouchArea whole = {0.0f, 0.0f, w, h};
+        NkTouchZone z[NK_TOUCH_ZONE_COUNT];
+        nk_touch_zones(&whole, z);
+        const float ly = z[NK_TOUCH_ZONE_L].cy / h;
+        const float lx = z[NK_TOUCH_ZONE_L].cx / w, rx = z[NK_TOUCH_ZONE_R].cx / w;
+        const float sel = z[NK_TOUCH_ZONE_SELECT].cx / w, sta = z[NK_TOUCH_ZONE_START].cx / w;
+        const struct { float x, y, from_x, from_y; uint32_t bit; const char *name; } at[] = {
+            {1.0f, ly, rx, ly, NK_PSP_BTN_RTRIGGER_BIT, "R at the right edge"},
+            {1.0f, 0.0f, rx, ly, NK_PSP_BTN_RTRIGGER_BIT, "R in the corner"},
+            {rx, 0.0f, rx, ly, NK_PSP_BTN_RTRIGGER_BIT, "R at the top edge"},
+            {0.0f, ly, lx, ly, NK_PSP_BTN_LTRIGGER_BIT, "L at the left edge"},
+            {0.0f, 0.0f, lx, ly, NK_PSP_BTN_LTRIGGER_BIT, "L in the corner"},
+            {lx, 0.0f, lx, ly, NK_PSP_BTN_LTRIGGER_BIT, "L at the top edge"},
+            {sel, 1.0f, sel, z[NK_TOUCH_ZONE_SELECT].cy / h, NK_PSP_BTN_SELECT_BIT, "Select at the bottom edge"},
+            {sta, 1.0f, sta, z[NK_TOUCH_ZONE_START].cy / h, NK_PSP_BTN_START_BIT, "Start at the bottom edge"},
+        };
+        for (size_t i = 0; i < sizeof(at) / sizeof(at[0]); i++) {
+            NkTouchControls tc;
+            nk_touch_controls_init(&tc);
+            nk_touch_controls_finger_down(&tc, 1, at[i].x, at[i].y, aspect);
+            touch_expect(&tc, at[i].bit, 128, 128, at[i].name);
+            nk_touch_controls_finger_down(&tc, 1, at[i].from_x, at[i].from_y, aspect);
+            touch_expect(&tc, at[i].bit, 128, 128, at[i].name);
+            nk_touch_controls_finger_motion(&tc, 1, at[i].x, at[i].y, aspect);
+            touch_expect(&tc, at[i].bit, 128, 128, at[i].name);
+        }
+        /* Select, half a pixel inside each of its corners. */
+        const NkTouchZone *q = &z[NK_TOUCH_ZONE_SELECT];
+        for (int c = 0; c < 4; c++) {
+            const float px = (c & 1) ? q->x + q->w - 0.5f : q->x + 0.5f;
+            const float py = (c & 2) ? q->y + q->h - 0.5f : q->y + 0.5f;
+            touch_probe_expect(&whole, w, h, px, py, NK_PSP_BTN_SELECT_BIT, 0xFFFFFFFFu,
+                               "a corner of Select", NK_TOUCH_ZONE_SELECT);
+        }
+        /* The stick, on a pad of any size: a drag of its radius is full deflection, and it is
+         * pressed in the middle of where it is drawn. */
+        q = &z[NK_TOUCH_ZONE_STICK];
+        NkTouchControls tc;
+        nk_touch_controls_init(&tc);
+        nk_touch_controls_finger_down(&tc, 1, q->cx / w, q->cy / h, aspect);
+        touch_expect(&tc, 0u, 128, 128, "the stick's middle");
+        nk_touch_controls_finger_motion(&tc, 1, (q->cx + 0.4f * q->r) / w, (q->cy - 0.4f * q->r) / h, aspect);
+        touch_expect(&tc, 0u, 179, 77, "0.4 of the stick's radius");
+        nk_touch_controls_finger_motion(&tc, 1, (q->cx + 1.01f * q->r) / w, q->cy / h, aspect);
+        touch_expect(&tc, 0u, 255, 128, "the stick's rim");
+    }
+    /* The right edge of an area that ends there, with a cutout on the left. */
+    {
+        const NkTouchArea area = {110.0f, 0.0f, 1810.0f, 1080.0f};
+        touch_probe_expect(&area, 1920.0f, 1080.0f, 1920.0f, 90.0f, NK_PSP_BTN_RTRIGGER_BIT,
+                           0xFFFFFFFFu, "R at the right edge beside a cutout", NK_TOUCH_ZONE_R);
+    }
+    /* Every shape from a phone held upright to a very wide one, in steps of 0.01. */
+    for (int k = 40; k <= 300; k++) {
+        const NkTouchArea unit = {0.0f, 0.0f, (float)k / 100.0f, 1.0f};
+        NkTouchZone z[NK_TOUCH_ZONE_COUNT];
+        nk_touch_zones(&unit, z);
+        for (int i = 0; i < NK_TOUCH_ZONE_COUNT; i++) {
+            assert(z[i].x >= -1.0e-5f && z[i].y >= -1.0e-5f && z[i].x + z[i].w <= unit.w + 1.0e-5f &&
+                   z[i].y + z[i].h <= 1.0f + 1.0e-5f);
+            for (int j = i + 1; j < NK_TOUCH_ZONE_COUNT; j++) {
+                const bool meet = touch_zones_meet(&z[i], &z[j], 0.001f);
+                if (meet) {
+                    printf("[INPUT_SETTINGS_TEST] touch zones %d and %d overlap at aspect %.2f\n",
+                           i, j, (double)unit.w);
+                }
+                assert(!meet);
+            }
+        }
+    }
+}
+
 /* Subtest 15 (#4211): every zone nk_touch_zones gives a painter, in a window's pixels, is pressed
  * exactly where it is drawn. For phones, a 16:9 screen, the PSP's shape and a 16:10 one, each
  * with no insets and with a display cutout or the system's gesture strips along its edges, a
@@ -2397,6 +2503,7 @@ static void test_touch_zones(void) {
         nk_touch_area_point(NULL, 1920.0f, 1080.0f, 0.25f, 0.75f, &x, &y, &aspect);
         assert(x == 0.25f && y == 0.75f && aspect == 1920.0f / 1080.0f);
     }
+    touch_edges_and_shapes();
     printf("[INPUT_SETTINGS_TEST] Subtest 15 PASSED!\n");
 }
 

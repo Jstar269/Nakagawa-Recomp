@@ -477,9 +477,12 @@ bool nk_overlay_host_draw(NkOverlayHost *host, SDL_Renderer *renderer, float dis
     scale = nk_ui_scale_for_viewport(&host->viewport);
     memset(&prefs, 0, sizeof(prefs));
     prefs.prompt_style = nk_ui_input_prompt_style(&host->input.input);
-    /* The player's choice, or with it on Automatic the system's setting as it is now. */
-    prefs.reduce_motion = nk_overlay_system_choice(getenv("SR_REDUCE_MOTION"),
-                                                   nk_platform_prefers_reduced_motion());
+    /* The player's choice, or with it on Automatic the system's setting as it is now. The system
+       is asked only then: on Android that is a Java call, which this stack may not make (#5951). */
+    const char *motion = getenv("SR_REDUCE_MOTION");
+    prefs.reduce_motion = nk_overlay_system_choice(motion, false) ||
+                          (nk_overlay_system_choice(motion, true) &&
+                           nk_platform_prefers_reduced_motion());
     prefs.high_contrast_focus = nk_overlay_system_choice(getenv("SR_HIGH_CONTRAST_FOCUS"),
                                                          nk_platform_high_contrast());
     nk_ui_set_prefs(host->ui, &prefs);

@@ -3172,6 +3172,56 @@ static int sdl3vk_touch_controls_selftest(void) {
                     !sdl3vk_touch_pad_setting("0") && !sdl3vk_touch_pad_setting("off") &&
                     !sdl3vk_touch_pad_setting("OFF"),
                     "SR_TOUCH_PAD is not read as 0 and off for off, anything else for on");
+
+        /* A finger in the last column or row (#5951): Android's positions have fractions and SDL
+         * divides them by the size less one, so there they lie a little past 0 or 1. The zone at
+         * that edge is pressed, and kept by a finger that rolls out to it; a strip along the edge
+         * still presses nothing. */
+        static const struct { float w, h; } edge_sizes[] = {
+            {1920.0f, 1080.0f}, {1280.0f, 800.0f}, {2400.0f, 1080.0f}, {2340.0f, 1080.0f}};
+        for (size_t i = 0; i < SDL_arraysize(edge_sizes); i++) {
+            const float w = edge_sizes[i].w, h = edge_sizes[i].h;
+            const NkTouchArea whole = {0.0f, 0.0f, w, h};
+            s_touch_test_window.w = w;
+            s_touch_test_window.h = h;
+            s_touch_test_window.area = whole;
+            nk_touch_zones(&whole, z);
+            const float right = (w - 0.1f) / (w - 1.0f), bottom = (h - 0.1f) / (h - 1.0f);
+            const struct { NkTouchZoneId zone; float x, y; const char *name; } at[] = {
+                {NK_TOUCH_ZONE_R, right, z[NK_TOUCH_ZONE_R].cy / h, "R past the right edge"},
+                {NK_TOUCH_ZONE_R, right, -0.001f, "R past the corner"},
+                {NK_TOUCH_ZONE_L, -0.001f, z[NK_TOUCH_ZONE_L].cy / h, "L past the left edge"},
+                {NK_TOUCH_ZONE_L, z[NK_TOUCH_ZONE_L].cx / w, -0.001f, "L past the top edge"},
+                {NK_TOUCH_ZONE_SELECT, z[NK_TOUCH_ZONE_SELECT].cx / w, bottom, "Select past the bottom edge"},
+                {NK_TOUCH_ZONE_START, z[NK_TOUCH_ZONE_START].cx / w, bottom, "Start past the bottom edge"},
+            };
+            for (size_t j = 0; j < SDL_arraysize(at); j++) {
+                const NkTouchZone *q = &z[at[j].zone];
+                touch_test_finger(SDL_EVENT_FINGER_DOWN, screen, 27, at[j].x, at[j].y);
+                (void)mbtn_test_sample(&lx, &ly);
+                seen = mbtn_test_sample(&lx, &ly);   /* held, not only the press's pulse */
+                TOUCH_CHECK(seen == q->buttons, "%s on %.0fx%.0f: a finger down there gave 0x%x",
+                            at[j].name, (double)w, (double)h, seen);
+                touch_test_finger(SDL_EVENT_FINGER_UP, screen, 27, at[j].x, at[j].y);
+                touch_test_finger(SDL_EVENT_FINGER_DOWN, screen, 28, q->cx / w, q->cy / h);
+                (void)mbtn_test_sample(&lx, &ly);
+                touch_test_finger(SDL_EVENT_FINGER_MOTION, screen, 28, at[j].x, at[j].y);
+                (void)mbtn_test_sample(&lx, &ly);
+                seen = mbtn_test_sample(&lx, &ly);
+                TOUCH_CHECK(seen == q->buttons, "%s on %.0fx%.0f: a held finger rolled there gave 0x%x",
+                            at[j].name, (double)w, (double)h, seen);
+                touch_test_finger(SDL_EVENT_FINGER_UP, screen, 28, at[j].x, at[j].y);
+                (void)mbtn_test_sample(&lx, &ly);
+            }
+            /* The same point of R, with a gesture strip along the right edge. */
+            s_touch_test_window.area.w = w - 66.0f;
+            touch_test_finger(SDL_EVENT_FINGER_DOWN, screen, 29, at[0].x, at[0].y);
+            seen = mbtn_test_sample(&lx, &ly);
+            TOUCH_CHECK(seen == 0, "a finger past the right edge pressed 0x%x through a strip on "
+                        "%.0fx%.0f", seen, (double)w, (double)h);
+            touch_test_finger(SDL_EVENT_FINGER_UP, screen, 29, at[0].x, at[0].y);
+            (void)mbtn_test_sample(&lx, &ly);
+        }
         memset(&s_touch_test_window, 0, sizeof s_touch_test_window);
     }
 
