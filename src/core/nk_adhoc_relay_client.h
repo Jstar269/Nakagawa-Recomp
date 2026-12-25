@@ -27,6 +27,25 @@ typedef struct NkAdhocRelayConfig {
 NkAdhocRelayClient *nk_relay_client_create(const NkAdhocRelayConfig *cfg);
 void nk_relay_client_destroy(NkAdhocRelayClient *client);
 
+/* Who plays with whom in a room (#4952): Nakagawa players whose games have one build, and, when cross_play
+ * is true, players without a room tag (a PSP, PPSSPP, an older Nakagawa). After this call, made while
+ * logged out, each login carries this game's room tag when `send` is true, and the client hides every
+ * player of a room who does not match (nk_room_tag_compare):
+ *  - The caller never hears of a hidden player: not of its coming, not of its leave. Nobody is
+ *    refused a room and nobody leaves one, so a room that plays goes on whoever comes.
+ *  - No data passes either way. Nothing goes to a hidden player, and what arrives reaches the game
+ *    only from a player the lobby has named and who matches. While a join is unanswered it waits for
+ *    the names; before the first join of a login no name is known and nothing is checked.
+ *  - The later player reads why. The lobby names every member to a joiner before it sends the
+ *    group's BSSID, so that event says, in `hidden`, why the first hidden member is hidden.
+ *  - Two tagged players compare the same two tags, so they hide each other. A player without a tag
+ *    cannot hide anybody: it has a silent member in its list until that one leaves.
+ *  - The tag and cross_play are fixed at the login. cross_play is not sent.
+ * A tag that is not sent is for cross_play false alone: the others take this player for one without a
+ * tag, so with cross_play true it hides nobody either, as a PSP does. With a NULL tag no tag is sent, and
+ * cross_play false then hides everybody. A client this was never called for sends none and hides nobody. */
+void nk_relay_client_set_room_tag(NkAdhocRelayClient *client, const NkRoomTag *tag, bool send, bool cross_play);
+
 NkAdhocTransport *nk_relay_client_transport(NkAdhocRelayClient *client);
 bool nk_relay_client_lobby_connected(const NkAdhocRelayClient *client);
 bool nk_relay_client_lobby_dead(const NkAdhocRelayClient *client);

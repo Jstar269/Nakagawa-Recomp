@@ -18,6 +18,7 @@
 #include "nk_library.h"
 #include "nk_iso.h"
 #include "nk_shared_helpers.h"
+#include "nk_title_manifest.h"
 #include "nk_font_slots.h"
 #include "../rt/prx_loader.h"
 #include "generated/nk_title_catalog.h"
@@ -132,6 +133,11 @@ bool nk_launch_runtime_reads_cheats(const char *executable_path) {
    cheat file and ignores the choices, so it would run a cheat the user turned off. */
 bool nk_launch_runtime_reads_cheat_choices(const char *executable_path) {
     return launch_runtime_names(executable_path, "SR_CHEATS_" "CHOICES");
+}
+
+/* And for "Play with PSP and PPSSPP players" (#4952): a runtime built before it plays with everyone. */
+static bool launch_runtime_reads_cross_play(const char *executable_path) {
+    return launch_runtime_names(executable_path, "SR_ADHOC_" "CROSS_PLAY");
 }
 
 /* The key's own name, in the runtime's table of the line's keys (src/rt/ace.c). */
@@ -1676,6 +1682,7 @@ NkResult nk_launch_prepare_session_with_declarations(
     session->config.ace_report_path[0] = '\0';
     snprintf(session->config.nickname, sizeof(session->config.nickname), "%s", NK_NICKNAME_DEFAULT);
     session->config.online_play_port_offset = NK_RELAY_PORT_OFFSET;
+    session->config.adhoc_cross_play = true;
 
     NkRuntimePackageInfo package_info;
     char package_error[1024] = "";
@@ -2063,6 +2070,26 @@ NkResult nk_launch_prepare_session_with_declarations(
 
     nk_title_catalog_snapshot_release(&title_snapshot);
     return NK_OK;
+}
+
+/* The build an online or Local play room compares (#4952): 16 hex digits of the SHA-256 of the package's build
+   identity, the four values that say which Nakagawa built it, so PC and Android packages of one
+   version agree. "unknown" for a game that is no package or whose package does not record them. */
+static void launch_adhoc_build(const NkLaunchSession *session, char out[17]) {
+    NkPackageBuildIdentity built;
+    NkSha256 ctx;
+    uint8_t digest[32];
+    snprintf(out, 17u, "unknown");
+    if (!session->package_launch ||
+        !nk_title_manifest_aot_package_build_identity(session->package_root, session->disc_id,
+                                                      session->enhancement_package_id, &built)) return;
+    nk_sha256_init(&ctx);
+    nk_sha256_update(&ctx, (const uint8_t *)built.runtime_source_digest, 64u);
+    nk_sha256_update(&ctx, (const uint8_t *)built.analyzer_sha256, 64u);
+    nk_sha256_update(&ctx, (const uint8_t *)built.codegen_sha256, 64u);
+    nk_sha256_update(&ctx, (const uint8_t *)built.planner_sha256, 64u);
+    nk_sha256_finish(&ctx, digest);
+    for (size_t i = 0u; i < 8u; i++) snprintf(out + 2u * i, 3u, "%02x", (unsigned)digest[i]);
 }
 
 /* The package owns its runtime. Separate a single complete Automatic token
@@ -2677,6 +2704,7 @@ static NkResult launch_start_child(NkLaunchSession *session) {
     char env_adhoc_offset[32];
     char env_adhoc_off_file[NK_MAX_PATH + 32];
     char env_local_play_host[sizeof(session->config.local_play_host) + 24];
+    char env_adhoc_build[40];
     char env_guest_memory_channel[NK_GUEST_MEMORY_CHANNEL_NAME_MAX + 32u];
     char env_cheats_file[NK_MAX_PATH + 24];
     char env_cheats_choices[NK_MAX_PATH + 24];
@@ -2735,7 +2763,7 @@ static NkResult launch_start_child(NkLaunchSession *session) {
     }
     snprintf(env_tables, sizeof(env_tables), "PSP_VFPU_TABLES=assets%cvfpu", sep);
 
-    const char *envp[64];
+    const char *envp[80];
     int env_count = 0;
     /* An empty value masks an inherited ISO for staged sessions with no ISO. */
     snprintf(env_iso, sizeof(env_iso), "PSP_ISO=%s", session->iso_path);
@@ -2864,6 +2892,15 @@ static NkResult launch_start_child(NkLaunchSession *session) {
                         nk_adhoc_relay_parse_server(session->config.online_play_server,
                                                     NULL, 0u, NULL, NULL);
         char off_path[NK_MAX_PATH];
+        /* With the switch off, a package built before it would let in those the player keeps out. It
+           is not started that way. */
+        if (adhoc_ok && !session->config.adhoc_cross_play &&
+            !launch_runtime_reads_cross_play(session->executable_path)) {
+            snprintf(session->last_error, sizeof(session->last_error),
+                     "\"Play with PSP and PPSSPP players\" is off, but this game's package was built before "
+                     "that switch existed and would ignore it. Rebuild the package, or turn the switch on.");
+            return NK_ERROR_GENERIC;
+        }
         snprintf(env_adhoc_enabled, sizeof(env_adhoc_enabled), "SR_ADHOC_ENABLED=%s",
                  adhoc_ok ? "1" : "0");
         snprintf(env_adhoc_server, sizeof(env_adhoc_server), "SR_ADHOC_SERVER=%s",
@@ -2900,6 +2937,15 @@ static NkResult launch_start_child(NkLaunchSession *session) {
         envp[env_count++] = env_adhoc_offset;
         envp[env_count++] = env_adhoc_off_file;
         envp[env_count++] = env_local_play_host;
+        char build[17] = "";
+        if (adhoc_ok) launch_adhoc_build(session, build);
+        snprintf(env_adhoc_build, sizeof(env_adhoc_build), "SR_ADHOC_BUILD=%s", build);
+        envp[env_count++] = env_adhoc_build;
+        envp[env_count++] = adhoc_ok && session->config.adhoc_room_tag ? "SR_ADHOC_ROOM_TAG=1"
+                                                                       : "SR_ADHOC_ROOM_TAG=0";
+        envp[env_count++] = !adhoc_ok ? "SR_ADHOC_CROSS_PLAY="
+                            : session->config.adhoc_cross_play ? "SR_ADHOC_CROSS_PLAY=1"
+                                                               : "SR_ADHOC_CROSS_PLAY=0";
     }
     /* The overlay resolves Automatic against the system as it draws, just like the launcher. */
     envp[env_count++] = session->config.reduce_motion == NK_REDUCE_MOTION_ON ? "SR_REDUCE_MOTION=on"

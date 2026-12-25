@@ -350,6 +350,9 @@ static int write_launch_environment_probe(void) {
     const char *adhoc_offset = getenv("SR_ADHOC_PORT_OFFSET");
     const char *adhoc_off_file = getenv("SR_ADHOC_OFF_FILE");
     const char *local_play_host = getenv("SR_LOCAL_PLAY_HOST");
+    const char *adhoc_build = getenv("SR_ADHOC_BUILD");
+    const char *cross_play = getenv("SR_ADHOC_CROSS_PLAY");
+    const char *room_tag = getenv("SR_ADHOC_ROOM_TAG");
     char nickname_utf8[512];
     const char *nickname = probe_env_utf8("SR_NICKNAME", nickname_utf8, sizeof(nickname_utf8));
     const char *cheats = getenv("SR_CHEATS");
@@ -398,6 +401,9 @@ static int write_launch_environment_probe(void) {
                      "SR_ADHOC_PORT_OFFSET=%s\n"
                      "SR_ADHOC_OFF_FILE=%s\n"
                      "SR_LOCAL_PLAY_HOST=%s\n"
+                     "SR_ADHOC_BUILD=%s\n"
+                     "SR_ADHOC_CROSS_PLAY=%s\n"
+                     "SR_ADHOC_ROOM_TAG=%s\n"
                      "SR_CHEATS=%s\n"
                      "SR_CHEATS_FILE=%s\n",
                      iso ? iso : "<unset>",
@@ -441,6 +447,9 @@ static int write_launch_environment_probe(void) {
                      adhoc_offset ? adhoc_offset : "<unset>",
                      adhoc_off_file ? adhoc_off_file : "<unset>",
                      local_play_host ? local_play_host : "<unset>",
+                     adhoc_build ? adhoc_build : "<unset>",
+                     cross_play ? cross_play : "<unset>",
+                     room_tag ? room_tag : "<unset>",
                      cheats ? cheats : "<unset>",
                      cheats_file ? cheats_file : "<unset>") >= 0;
     if (fprintf(f, "SR_CHEATS_CHOICES=%s\n", cheats_choices ? cheats_choices : "<unset>") < 0) ok = 0;
@@ -717,6 +726,15 @@ static void test_no_iso_child_environment(const char *test_executable,
     bool had_local_play_host;
     char *old_local_play_host = capture_environment_value("SR_LOCAL_PLAY_HOST", &had_local_play_host);
     set_environment_value("SR_LOCAL_PLAY_HOST", "192.168.77.5/24");
+    bool had_adhoc_build;
+    char *old_adhoc_build = capture_environment_value("SR_ADHOC_BUILD", &had_adhoc_build);
+    set_environment_value("SR_ADHOC_BUILD", "poisoned-build");
+    bool had_cross_play;
+    char *old_cross_play = capture_environment_value("SR_ADHOC_CROSS_PLAY", &had_cross_play);
+    set_environment_value("SR_ADHOC_CROSS_PLAY", "poisoned-switch");
+    bool had_room_tag;
+    char *old_room_tag = capture_environment_value("SR_ADHOC_ROOM_TAG", &had_room_tag);
+    set_environment_value("SR_ADHOC_ROOM_TAG", "1");
 
     /* The enhanced build launches or nothing does (docs/ENHANCEMENT_CONTRACT.md
        section 9): with no packages/<disc>-enhanced-<id>, neither the developer
@@ -1101,12 +1119,45 @@ static void test_no_iso_child_environment(const char *test_executable,
         assert(strstr(observed, "SR_ADHOC_ENABLED=1\n") != NULL);
         assert(strstr(observed, "SR_ADHOC_SERVER=192.168.1.20\n") != NULL);
         assert(strstr(observed, "SR_LOCAL_PLAY_HOST=192.168.1.20/24\n") != NULL);
+        /* The room tag's build (#4952), for Online play and Local play alike and for no other launch.
+           This session is no package, so its build is not known (test_player_state.c launches
+           packages). */
+        assert(strstr(observed, "SR_ADHOC_BUILD=unknown\n") != NULL);
+        /* "Play with PSP and PPSSPP players" (#4952): on as prepare_session leaves it, and off. */
+        assert(strstr(observed, "SR_ADHOC_CROSS_PLAY=1\n") != NULL);
+        /* The build is sent only when the answered card named it: not as prepare_session leaves it,
+           and an inherited 1 is masked. */
+        assert(strstr(observed, "SR_ADHOC_ROOM_TAG=0\n") != NULL);
+        session.config.adhoc_room_tag = true;
+        session.config.adhoc_cross_play = false;
         snprintf(session.config.local_play_host, sizeof(session.config.local_play_host), "%s",
                  "192.168.1.0/24");                                 /* the subnet, not a device */
         snprintf(session.config.online_play_server, sizeof(session.config.online_play_server),
                  "%s", "192.168.1.0");
         run_probe(&session, report_path, observed, sizeof(observed));
         assert(strstr(observed, "SR_LOCAL_PLAY_HOST=\n") != NULL);
+        assert(strstr(observed, "SR_ADHOC_CROSS_PLAY=0\n") != NULL);
+        assert(strstr(observed, "SR_ADHOC_ROOM_TAG=1\n") != NULL);
+        {
+            /* With the switch off a package built before it does not start; with it on, or with Online
+               play and Local play off, the switch keeps nothing from starting. */
+            char kept[NK_MAX_PATH + 8];
+            assert(snprintf(kept, sizeof(kept), "%s.kept", session.executable_path) < (int)sizeof(kept));
+            assert(rename(session.executable_path, kept) == 0);
+            write_file(session.executable_path, "an older runtime: it names SR_ADHOC_CROSS and SR_CHEATS_" "FILE");
+            for (int off = 0; off < 3; off++) {
+                session.config.adhoc_cross_play = off == 1;
+                session.config.online_play = off != 2;
+                session.last_error[0] = '\0';
+                assert(nk_launch_start(&session) != NK_OK);   /* the last two: it is no program */
+                assert((strstr(session.last_error, "\"Play with PSP and PPSSPP players\" is off, but this game's "
+                                                   "package was built before that switch existed") != NULL) == (off == 0));
+            }
+            assert(remove(session.executable_path) == 0 && rename(kept, session.executable_path) == 0);
+            session.config.adhoc_cross_play = false;
+            session.config.online_play = true;
+        }
+        session.config.adhoc_cross_play = true;
         snprintf(session.config.local_play_host, sizeof(session.config.local_play_host), "%s",
                  "8.8.8.8/24");                                     /* not a home network */
         snprintf(session.config.online_play_server, sizeof(session.config.online_play_server),
@@ -1121,6 +1172,10 @@ static void test_no_iso_child_environment(const char *test_executable,
         run_probe(&session, report_path, observed, sizeof(observed));
         assert(strstr(observed, "SR_ADHOC_ENABLED=0\n") != NULL);
         assert(strstr(observed, "SR_LOCAL_PLAY_HOST=\n") != NULL);
+        assert(strstr(observed, "SR_ADHOC_BUILD=\n") != NULL);
+        assert(strstr(observed, "SR_ADHOC_CROSS_PLAY=\n") != NULL);
+        assert(strstr(observed, "SR_ADHOC_ROOM_TAG=0\n") != NULL);
+        session.config.adhoc_room_tag = false;
         session.config.online_play = true;
         snprintf(session.config.online_play_server, sizeof(session.config.online_play_server),
                  "%s", "socom.cc");
@@ -1916,6 +1971,9 @@ static void test_no_iso_child_environment(const char *test_executable,
     free(old_adhoc_off);
     restore_environment_value("SR_ADHOC_OFF_FILE", old_adhoc_off_file, had_adhoc_off_file);
     restore_environment_value("SR_LOCAL_PLAY_HOST", old_local_play_host, had_local_play_host);
+    restore_environment_value("SR_ADHOC_BUILD", old_adhoc_build, had_adhoc_build);
+    restore_environment_value("SR_ADHOC_CROSS_PLAY", old_cross_play, had_cross_play);
+    restore_environment_value("SR_ADHOC_ROOM_TAG", old_room_tag, had_room_tag);
     free(old_adhoc_off_file);
     restore_environment_value("SR_CHEATS", old_cheats, had_cheats);
     restore_environment_value("SR_CHEATS_FILE", old_cheats_file, had_cheats_file);

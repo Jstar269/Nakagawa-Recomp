@@ -104,6 +104,103 @@ static void test_login(void) {
     CHECK(nk_relay_product_ok("ULJM05000") && nk_relay_product_ok("NPUH10000"), "A-Z0-9 x9");
 }
 
+/* The room tag (#4952): in LOGIN's nickname field after the name, so the packet keeps the one size a
+ * server reads and the name reads the same; a server that passes the field on hands it to the others. */
+static void test_room_tag(void) {
+    const NkRoomTag stock = {{1, 2, 3, 4, 5, 6, 7, 8}};
+    NkRoomTag got;
+    uint8_t plain[NK_LOBBY_LOGIN_SIZE], p[NK_LOBBY_LOGIN_SIZE];
+    CHECK(nk_lobby_login(plain, k_mac, "Player", "ULUS10000") == 144u, "login without a tag");
+    CHECK(!nk_room_tag_get(plain + 7, &got) && all_zero(got.build, 8u), "a plain login has no tag");
+    memcpy(p, plain, sizeof p);
+    nk_room_tag_put(p + 7, &stock);
+    CHECK(strcmp((const char *)p + 7, "Player") == 0 && memcmp(p, plain, 7u + 116u) == 0 &&
+              memcmp(p + 135, "ULUS10000", 9) == 0,
+          "the MAC, name and product code are as before");
+    CHECK(NK_ROOM_TAG_SIZE == 12u && memcmp(p + 7 + 116, "NKRT\1\2\3\4\5\6\7\10", 12u) == 0,
+          "the tag's 12 bytes, a mark and the build, end the field");
+    CHECK(nk_room_tag_get(p + 7, &got) && memcmp(got.build, stock.build, 8u) == 0, "the tag reads back");
+    for (unsigned i = 0u; i < 4u; i++) {
+        p[7u + 116u + i] ^= 0x20u;
+        CHECK(!nk_room_tag_get(p + 7, &got) && all_zero(got.build, 8u), "a damaged mark is no tag");
+        p[7u + 116u + i] ^= 0x20u;
+    }
+    /* Nakagawa's mark on the name (#5842) has at most 32 bytes: the two never touch. */
+    char marked[NK_RELAY_NICKNAME_LEN + 1u];
+    uint8_t m[NK_LOBBY_LOGIN_SIZE];
+    CHECK(NK_RELAY_MARKED_NAME_MAX < NK_RELAY_NICKNAME_LEN - NK_ROOM_TAG_SIZE &&
+              nk_relay_name_add_mark(marked, "a-name-of-thirty-characters-ok") &&
+              nk_lobby_login(m, k_mac, marked, "ULUS10000") == 144u, "a marked name logs in");
+    nk_room_tag_put(m + 7, &stock);
+    CHECK(strcmp((const char *)m + 7, marked) == 0 && nk_relay_name_has_mark((const char *)m + 7, strlen(marked)) &&
+              nk_room_tag_get(m + 7, &got), "and carries the mark and the tag");
+
+    /* The others' copy: the CONNECT notice. */
+    uint8_t notice[NK_LOBBY_S2C_CONNECT_SIZE] = {NK_LOBBY_CONNECT};
+    NkLobbyEvent member;
+    memcpy(notice + 1, p + 7, 128u);
+    CHECK(nk_lobby_parse(notice, sizeof notice, &member) == 139 && member.has_tag &&
+              memcmp(member.tag.build, stock.build, 8u) == 0 && strcmp(member.nickname, "Player") == 0,
+          "a member's notice gives its tag and its name");
+    memset(notice + 1 + 6, 0, 122u);
+    CHECK(nk_lobby_parse(notice, sizeof notice, &member) == 139 && !member.has_tag,
+          "one whose field was cut at the zero byte has none");
+
+    char name[129];
+    for (size_t len = 115u; len <= 128u; len++) {
+        memset(name, 'n', len);
+        name[len] = '\0';
+        (void)nk_lobby_login(p, k_mac, name, "ULUS10000");
+        nk_room_tag_put(p + 7, &stock);
+        CHECK(strlen((const char *)p + 7) == 115u && nk_room_tag_get(p + 7, &got) &&
+                  memcmp(p + 135, "ULUS10000", 9) == 0,
+              "a %u-byte name is cut to make room", (unsigned)len);
+    }
+    memset(name, 'n', 128);
+    memcpy(name + 113, "\xe3\x83\x8a", 3u); /* a character over bytes 113 to 115 */
+    (void)nk_lobby_login(p, k_mac, name, "ULUS10000");
+    nk_room_tag_put(p + 7, &stock);
+    CHECK(strlen((const char *)p + 7) == 113u, "no character is cut in two");
+    memset(name, 0x80, 128);
+    (void)nk_lobby_login(p, k_mac, name, "ULUS10000");
+    nk_room_tag_put(p + 7, &stock);
+    CHECK(strlen((const char *)p + 7) == 115u, "a name of no character keeps its bytes");
+    memset(name, 'n', 128);
+    memcpy(name + 116, "NKRT", 4u);
+    name[128] = '\0';
+    (void)nk_lobby_login(p, k_mac, name, "ULUS10000");
+    CHECK(!nk_room_tag_get(p + 7, &got), "a full-length name that spells the mark is no tag");
+
+    uint8_t build[8];
+    CHECK(nk_room_tag_parse_build("0123456789abcdef", build) && build[0] == 0x01 && build[7] == 0xef,
+          "16 hex digits are a build");
+    static const char *const bad[] = {"", "unknown", "0123456789abcde", "0123456789abcdef0",
+                                      "0123456789ABCDEF", "0123456789abcdeg"};
+    for (size_t i = 0; i < sizeof bad / sizeof bad[0]; i++)
+        CHECK(!nk_room_tag_parse_build(bad[i], build) && all_zero(build, 8u), "\"%s\" is no build", bad[i]);
+    CHECK(!nk_room_tag_parse_build(NULL, build), "NULL is no build");
+
+    NkRoomTag other = stock;
+    const NkRoomTag unknown = {{0}};
+    for (int cross_play = 0; cross_play < 2; cross_play++) {
+        const bool on = cross_play != 0;
+        other = stock;
+        CHECK(nk_room_tag_compare(&stock, &other, on) == NK_ROOM_MATCH, "the same build matches");
+        other.build[7]++;
+        CHECK(nk_room_tag_compare(&stock, &other, on) == NK_ROOM_OTHER_BUILD, "another build does not");
+        CHECK(nk_room_tag_compare(&stock, &unknown, on) == NK_ROOM_OTHER_BUILD &&
+                  nk_room_tag_compare(&unknown, &stock, on) == NK_ROOM_OTHER_BUILD &&
+                  nk_room_tag_compare(&unknown, &unknown, on) == NK_ROOM_OTHER_BUILD, "a build not known matches none");
+    }
+    /* A player with no tag plays with everybody, unless this player's switch, "Play with PSP and PPSSPP
+     * players", is off: then with nobody. */
+    CHECK(nk_room_tag_compare(NULL, NULL, true) == NK_ROOM_MATCH && nk_room_tag_compare(&stock, NULL, true) == NK_ROOM_MATCH &&
+              nk_room_tag_compare(NULL, &stock, true) == NK_ROOM_MATCH, "on: a player with no tag matches any");
+    CHECK(nk_room_tag_compare(&stock, NULL, false) == NK_ROOM_TAGGED_ONLY &&
+              nk_room_tag_compare(NULL, NULL, false) == NK_ROOM_TAGGED_ONLY, "off: no player with no tag");
+    CHECK(nk_room_tag_compare(NULL, &stock, false) == NK_ROOM_OTHER_BUILD, "off: nor one whose build this game can't compare");
+}
+
 static void test_lobby_requests(void) {
     uint8_t p[NK_LOBBY_CONNECT_SIZE];
     const uint8_t group[8] = {'A', 'B', 'C', 'D', '1', '2', '3', '4'};
@@ -538,6 +635,7 @@ static void test_own_server_forms_and_reasons(void) {
 int main(void) {
     test_sizes();
     test_login();
+    test_room_tag();
     test_lobby_requests();
     test_lobby_parse();
     test_name_mark();

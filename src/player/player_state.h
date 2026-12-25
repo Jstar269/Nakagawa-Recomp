@@ -551,9 +551,13 @@ typedef struct {
     /* The server the player chose TURN ON for on the consent card. Online play is on only
        while it names online_play_server: a server the card did not name never connects. */
     char online_play_consent[NK_ADHOC_SERVER_MAX_LEN + 1u];
+    uint32_t online_play_consent_card; /* the version of that card (PLAYER_ONLINE_PLAY_CARD) */
     /* Added to the game's ports on the wire (0-65535, default NK_RELAY_PORT_OFFSET).
        Players who want to play together need the same value. */
     uint32_t online_play_port_offset;
+    /* "Play with PSP and PPSSPP players" (#4952), for Online play and Local play: on by
+       default. Off, a game sees only Nakagawa players whose game has the same build. */
+    bool multiplayer_cross_play;
     /* Local play (#4085, Experimental): off by default. local_play_address names the room:
        "a.b.c.d/nn", this device's own address and subnet prefix, when it hosts; "a.b.c.d",
        the hosting device's address, when it joins. Local play is on only while
@@ -562,6 +566,7 @@ typedef struct {
     bool local_play;
     char local_play_address[PLAYER_LOCAL_PLAY_ADDRESS_MAX];
     char local_play_consent[PLAYER_LOCAL_PLAY_ADDRESS_MAX];
+    uint32_t local_play_consent_card; /* the version of that card; 0: before PLAYER_LOCAL_PLAY_CARD */
     /* The play modes (#2055): "enhanced" and the sparse "title_play" in settings.json,
        additions to schema version 2 as text_size is. A file without them is read from the
        development builds' "ace", "ace_titles" and "enhancement_60hz_discs"
@@ -1407,10 +1412,13 @@ struct PlayerApp {
        page's last notice (what changed and when it applies), empty when none. */
     char online_play_card_server[NK_ADHOC_SERVER_MAX_LEN + 1u];
     char online_play_notice[256];
-    /* The settings file's answer to the card is from before PLAYER_ONLINE_PLAY_CARD: Online play
-       read as off, and the next visit to its page opens the card (player_app_online_play_ask_again).
+    /* The settings file's answer to the card is from before PLAYER_ONLINE_PLAY_CARD: the next visit
+       to Online play's page opens the card (player_app_online_play_ask_again). Online play stays on
+       meanwhile, unless the answer is from before PLAYER_ONLINE_PLAY_CARD_OLDEST.
        Saved with the settings, in later sessions too, until the card was shown. */
     bool online_play_ask_again;
+    /* The same for Local play, whose card the next visit to Online and developer opens. */
+    bool local_play_ask_again;
     /* The picker's list (main.c): PPSSPP's, downloaded this session only with Online play on,
        else the copy shipped with the player; and where it came from. Kept in memory only. */
     NkAdhocServerList online_play_list;
@@ -1434,9 +1442,10 @@ struct PlayerApp {
     /* Local play's last notice (what changed and when it applies), shown as the Local play
        row's sentence on Online and developer; empty when none. */
     char local_play_notice[256];
-    /* Local play and the host (#5103): TURN ON asks the host for what Local play's sockets
-       need (main.c takes the ask, player_host_ask_local_network), and main.c keeps
-       local_network_refused as the host says, while Local play is on. */
+    /* The home network and the host (#5103): TURN ON for Local play, or for Online play with a
+       server on the home network, asks the host for what the sockets need (main.c takes the ask,
+       player_host_ask_local_network), and main.c keeps local_network_refused as the host says
+       while either is on (player_app_uses_local_network). */
     bool local_network_ask;
     bool local_network_refused;
     uint64_t launch_time_ms;
@@ -4005,12 +4014,21 @@ void player_app_set_developer_mode(PlayerApp *app, bool on);
    Online play off at once and, while a game runs, ends its connection (SR_ADHOC_OFF_FILE). */
 void player_app_set_online_play(PlayerApp *app, bool on);
 /* The version of what the Online play card says is sent. It goes up when the card names something
-   new, and an answer to an older card no longer counts. 2: Nakagawa's mark on the name
-   and the player count (#5842). */
-#define PLAYER_ONLINE_PLAY_CARD 2
+   new. 2 (v0.1.0): Nakagawa's mark on the name and the player count (#5842). 3: the game's build ID
+   (the room tag, #4952). An answer to a card from before OLDEST no longer counts; one to a later card
+   still does for what that card named, and nothing else is sent. */
+#define PLAYER_ONLINE_PLAY_CARD 3
+#define PLAYER_ONLINE_PLAY_CARD_OLDEST 2
+/* The same for the Local play card. 2: the game's build ID; v0.1.0 and before wrote no version. */
+#define PLAYER_LOCAL_PLAY_CARD 2
+/* Whether the login of a game launched now may carry its build ID: the answered card names it. */
+bool player_app_room_tag_allowed(const PlayerSettings *settings);
 /* Opens the card for the server in use when the answer on file is to an older card. True once,
    then false, in later sessions too; false when there is nothing new to ask. */
 bool player_app_online_play_ask_again(PlayerApp *app);
+/* The same for Local play: opens its card for the address in use, or for this device's when the
+   stored one is no longer its own. Local play stays on meanwhile. */
+bool player_app_local_play_ask_again(PlayerApp *app);
 /* Opens the consent card for `server` (host[:lobby[,data]]). A server the relay codec
    refuses is refused here, with a notice, and no card opens. */
 bool player_app_open_online_play_card(PlayerApp *app, const char *server);
@@ -4021,6 +4039,8 @@ bool player_app_online_play_turn_on(PlayerApp *app);
 void player_app_online_play_not_now(PlayerApp *app);
 /* Port offset (advanced): decimal digits only, 0 to 65535. Applies from the next game. */
 bool player_app_set_online_play_port_offset(PlayerApp *app, const char *text);
+/* Turns "Play with PSP and PPSSPP players" on or off (#4952). Applies from the next game. */
+void player_app_toggle_multiplayer_cross_play(PlayerApp *app);
 /* Whether the settings let a game launched now connect: on, with consent for the server. */
 bool player_app_online_play_consented(const PlayerSettings *settings);
 /* Whether the server may be asked how many people play (#5842): Online play is on, and this build
@@ -4051,11 +4071,18 @@ bool player_app_local_play_card_host(PlayerApp *app);
 bool player_app_local_play_turn_on(PlayerApp *app);
 /* Whether a game launched now uses Local play: on, with consent for the address. */
 bool player_app_local_play_consented(const PlayerSettings *settings);
-/* Whether TURN ON asked the host for Local play's network since the last call; clears the ask. */
+/* Whether a game launched now connects to the home network (#5103): Local play is on, or Online
+   play is on with a server there: a private, link-local or carrier-grade NAT IPv4 address, or a
+   name only the home network answers for (one that ends in .local, or has no dot). Any other
+   name may still lead there; only looking it up would tell, and the launcher looks up none. */
+bool player_app_uses_local_network(const PlayerSettings *settings);
+/* Whether TURN ON asked the host for the home network since the last call; clears the ask. */
 bool player_app_take_local_network_ask(PlayerApp *app);
 /* The sentence Local play's row shows while it is on and the host refuses its network
    (local_network_refused), else NULL. */
 const char *player_app_local_play_blocked_text(const PlayerApp *app);
+/* The same for Online play, while it is on with a server on the home network, else NULL. */
+const char *player_app_online_play_blocked_text(const PlayerApp *app);
 /* The wizard's options step: skipping keeps both switches off. */
 void player_app_wizard_skip_options(PlayerApp *app);
 

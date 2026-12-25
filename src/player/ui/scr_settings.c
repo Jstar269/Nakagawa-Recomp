@@ -2893,9 +2893,17 @@ static void settings_local_play_card(NkUi *ui, const PlayerUiSettingsModel *mode
     const NkUiTheme *theme = nk_ui_theme(ui);
     const NkUiTextStyle line_style = nk_ui_type(NK_UI_TYPE_BODY_S, 0u);
     const bool scrolls = settings_card_scroll(ui, FLOW_ID_CARD);
-    char data_line[sizeof(NK_UI_STR(SETTINGS_LOCAL_CONSENT_DATA_FORMAT)) + NK_NICKNAME_MAX_BYTES];
-    snprintf(data_line, sizeof(data_line), NK_UI_STR(SETTINGS_LOCAL_CONSENT_DATA_FORMAT),
-             safe_text(model->nickname, NK_NICKNAME_DEFAULT));
+    char data_line[sizeof(NK_UI_STR(SETTINGS_LOCAL_CONSENT_DATA_FORMAT)) +
+                   sizeof(NK_UI_STR(SETTINGS_LOCAL_CONSENT_DATA_NO_CROSS_PLAY_FORMAT)) +
+                   NK_NICKNAME_MAX_BYTES];
+    if (model->cross_play) {
+        snprintf(data_line, sizeof(data_line), NK_UI_STR(SETTINGS_LOCAL_CONSENT_DATA_FORMAT),
+                 safe_text(model->nickname, NK_NICKNAME_DEFAULT));
+    } else {
+        snprintf(data_line, sizeof(data_line),
+                 NK_UI_STR(SETTINGS_LOCAL_CONSENT_DATA_NO_CROSS_PLAY_FORMAT),
+                 safe_text(model->nickname, NK_NICKNAME_DEFAULT));
+    }
     scr_flow_eyebrow(ui, FLOW_MARK_DIAMOND, NK_UI_STR(SETTINGS_LOCAL_CONSENT_EYEBROW), theme->info);
     nk_ui_text_role(ui, FLOW_ID_TITLE, NK_UI_STR(SETTINGS_LOCAL_PLAY), NK_UI_TYPE_TITLE, theme->paper);
     nk_ui_text_role(ui, FLOW_ID_LEAD, NK_UI_STR(SETTINGS_LOCAL_CONSENT_LEAD), NK_UI_TYPE_BODY_S,
@@ -2924,7 +2932,9 @@ static void settings_local_play_card(NkUi *ui, const PlayerUiSettingsModel *mode
                         NK_UI_TYPE_BODY_S, theme->paper);
         nk_ui_text_role(ui, SET_ID_TEXT + 0x788u, NK_UI_STR(SETTINGS_LOCAL_CONSENT_PAUSE),
                         NK_UI_TYPE_BODY_S, theme->paper);
-        nk_ui_text_role(ui, SET_ID_TEXT + 0x78Cu, NK_UI_STR(SETTINGS_LOCAL_CONSENT_OPT_IN),
+        nk_ui_text_role(ui, SET_ID_TEXT + 0x78Cu,
+                        model->local_play_card_already_on ? NK_UI_STR(SETTINGS_LOCAL_CONSENT_ALREADY_ON)
+                                                          : NK_UI_STR(SETTINGS_LOCAL_CONSENT_OPT_IN),
                         NK_UI_TYPE_BODY_S, theme->paper);
         nk_ui_end_container(ui);
     }
@@ -3079,7 +3089,9 @@ static void settings_dialog(NkUi *ui, const PlayerUiSettingsModel *model, float 
            row; a host wider than that moves, whole, to the start of the row's sentence and
            the button reads "On", so no host is cut to an ellipsis (#1139). */
         const char *online_play_value = safe_text(model->online_play_row_value, NK_UI_STR(SETTINGS_OFF));
-        const char *online_play_sentence = SCR_ONLINE_PLAY_ROW_SENTENCE;
+        const char *online_play_about = safe_text(model->online_play_blocked,
+                                                  SCR_ONLINE_PLAY_ROW_SENTENCE);
+        const char *online_play_sentence = online_play_about;
         bool online_play_host_in_sentence = false;
         if (model->online_play && model->online_play_server && model->online_play_server[0]) {
             char label[320];
@@ -3088,7 +3100,7 @@ static void settings_dialog(NkUi *ui, const PlayerUiSettingsModel *model, float 
             if (nk_ui_button_width(ui, label, 0u) > (inner - 32.0f) * 0.5f) {
                 char sentence[512];
                 (void)snprintf(sentence, sizeof sentence, NK_UI_STR(SETTINGS_ONLINE_PLAY_ON_WITH_HOST_FORMAT),
-                               model->online_play_server, SCR_ONLINE_PLAY_ROW_SENTENCE);
+                               model->online_play_server, online_play_about);
                 const NkUiTextStyle sentence_style = nk_ui_type(NK_UI_TYPE_BODY_S, 0u);
                 online_play_value = NK_UI_STR(SETTINGS_ON);
                 /* Broken inside the host where it is wider than the row, as the Online play
@@ -3178,10 +3190,12 @@ static void settings_dialog(NkUi *ui, const PlayerUiSettingsModel *model, float 
             rows[row_count++] = (WizardRow){NK_UI_STR(SETTINGS_CHEAT_DB), NK_UI_STR(LIBRARY_OPEN), ""};
             /* The RetroAchievements row's button carries the account name, of any length, which
                widens the button column; while it shows, a sentence the column would cut goes
-               under its button at every text size instead of ending in an ellipsis. */
+               under its button at every text size instead of ending in an ellipsis. So does Online
+               play's when Android refuses its network (#5103): its end says where to allow it. */
             WizardColumn column = scr_wizard_column(ui, rows, row_count, inner - 32.0f,
                                                     model->achievements_enabled ||
-                                                        online_play_host_in_sentence);
+                                                        online_play_host_in_sentence ||
+                                                        model->online_play_blocked != NULL);
             SettingsOnlineNav nav = {{0u}, 0u, PLAYER_UI_ID_SETTINGS_BACK};
             if (online_play_host_in_sentence) column.stacked = true;
             if (model->developer_mode) nav.after = PLAYER_UI_ID_SETTINGS_DEVELOPER_LOG;
@@ -3189,6 +3203,7 @@ static void settings_dialog(NkUi *ui, const PlayerUiSettingsModel *model, float 
             if (discord_row) nav.order[nav.count++] = PLAYER_UI_ID_SETTINGS_DISCORD;
             nav.order[nav.count++] = PLAYER_UI_ID_SETTINGS_NICKNAME;
             nav.order[nav.count++] = PLAYER_UI_ID_SETTINGS_ONLINE_PLAY;
+            nav.order[nav.count++] = PLAYER_UI_ID_SETTINGS_CROSS_PLAY;
             nav.order[nav.count++] = PLAYER_UI_ID_SETTINGS_LOCAL_PLAY_TOGGLE;
             nav.order[nav.count++] = PLAYER_UI_ID_SETTINGS_COVER_ART;
             if (news_row) nav.order[nav.count++] = PLAYER_UI_ID_SETTINGS_NEWS;
@@ -3233,6 +3248,27 @@ static void settings_dialog(NkUi *ui, const PlayerUiSettingsModel *model, float 
                                  settings_online_play_name(model), online_play_value, online_play_sentence,
                                  model->online_play, inner - 32.0f, &column)) {
                 *result = settings_op(PLAYER_UI_SETTINGS_OPEN_ONLINE_PLAY);
+            }
+            column.down = settings_online_down(&nav, PLAYER_UI_ID_SETTINGS_CROSS_PLAY);
+            {
+                /* Whom Online play and Local play let in (#4952). Its long name would widen every
+                   row's button column, so it keeps out of that and has the full row, as Show news. */
+                char waits[sizeof(NK_UI_STR(SETTINGS_CROSS_PLAY_WAITS_FORMAT)) +
+                           sizeof(NK_UI_STR(SETTINGS_CROSS_PLAY_EXPLANATION))];
+                (void)snprintf(waits, sizeof(waits), NK_UI_STR(SETTINGS_CROSS_PLAY_WAITS_FORMAT),
+                               NK_UI_STR(SETTINGS_CROSS_PLAY_EXPLANATION));
+                const WizardRow cross_row = {NK_UI_STR(SETTINGS_CROSS_PLAY), settings_on_off(model->cross_play),
+                                             model->cross_play_waits ? waits
+                                                                     : NK_UI_STR(SETTINGS_CROSS_PLAY_EXPLANATION)};
+                WizardColumn cross = scr_wizard_column(ui, &cross_row, 1u, inner - 32.0f, false);
+                if (cross.cell < column.cell) cross.cell = column.cell;
+                cross.down = column.down;
+                cross.stacked = true;
+                if (scr_wizard_switch(ui, PLAYER_UI_ID_SETTINGS_CROSS_PLAY, SET_ID_TEXT + 0x61Cu,
+                                      cross_row.name, cross_row.sentence, model->cross_play,
+                                      inner - 32.0f, &cross)) {
+                    *result = settings_op(PLAYER_UI_SETTINGS_TOGGLE_CROSS_PLAY);
+                }
             }
             column.down = settings_online_down(&nav, PLAYER_UI_ID_SETTINGS_LOCAL_PLAY_TOGGLE);
             if (scr_wizard_switch(ui, PLAYER_UI_ID_SETTINGS_LOCAL_PLAY_TOGGLE, SET_ID_TEXT + 0x618u,
@@ -3517,7 +3553,8 @@ static void settings_dialog(NkUi *ui, const PlayerUiSettingsModel *model, float 
                             safe_text(model->online_play_status,
                                       NK_UI_STR(SETTINGS_ONLINE_PLAY_OFF_STATUS)),
                             NK_UI_TYPE_BODY_S,
-                            model->online_play ? theme->ready : theme->muted);
+                            model->online_play_blocked ? theme->warning
+                            : model->online_play       ? theme->ready : theme->muted);
             nk_ui_end_container(ui);
         }
         {
@@ -3622,6 +3659,8 @@ static void settings_dialog(NkUi *ui, const PlayerUiSettingsModel *model, float 
             nk_ui_text_role(ui, SET_ID_TEXT + 0x783u,
                             NK_UI_STR(SETTINGS_ONLINE_CONSENT_GAME_ID),
                             NK_UI_TYPE_BODY_S, theme->paper);
+            nk_ui_text_role(ui, SET_ID_TEXT + 0x793u, NK_UI_STR(SETTINGS_ONLINE_CONSENT_BUILD_ID),
+                            NK_UI_TYPE_BODY_S, theme->paper);
             nk_ui_text_role(ui, SET_ID_TEXT + 0x78Eu,
                             NK_UI_STR(SETTINGS_ONLINE_CONSENT_ROOM_NAME), NK_UI_TYPE_BODY_S,
                             theme->paper);
@@ -3638,6 +3677,11 @@ static void settings_dialog(NkUi *ui, const PlayerUiSettingsModel *model, float 
                             NK_UI_TYPE_BODY_S, theme->paper);
             nk_ui_text_role(ui, SET_ID_TEXT + 0x788u,
                             NK_UI_STR(SETTINGS_ONLINE_CONSENT_PEER_IP_VISIBILITY),
+                            NK_UI_TYPE_BODY_S, theme->paper);
+            nk_ui_text_role(ui, SET_ID_TEXT + 0x794u,
+                            model->cross_play
+                                ? NK_UI_STR(SETTINGS_ONLINE_CONSENT_SAME_GAME)
+                                : NK_UI_STR(SETTINGS_ONLINE_CONSENT_SAME_GAME_NO_CROSS_PLAY),
                             NK_UI_TYPE_BODY_S, theme->paper);
             nk_ui_text_role(ui, SET_ID_TEXT + 0x789u,
                             NK_UI_STR(SETTINGS_ONLINE_CONSENT_PUBLIC_STATUS),
@@ -3659,7 +3703,9 @@ static void settings_dialog(NkUi *ui, const PlayerUiSettingsModel *model, float 
                             NK_UI_STR(SETTINGS_ONLINE_CONSENT_UNSHARED_DATA),
                             NK_UI_TYPE_BODY_S, theme->paper);
             nk_ui_text_role(ui, SET_ID_TEXT + 0x78Cu,
-                            NK_UI_STR(SETTINGS_ONLINE_CONSENT_OPT_IN),
+                            model->online_play_card_already_on
+                                ? NK_UI_STR(SETTINGS_ONLINE_CONSENT_ALREADY_ON)
+                                : NK_UI_STR(SETTINGS_ONLINE_CONSENT_OPT_IN),
                             NK_UI_TYPE_BODY_S, theme->paper);
             nk_ui_end_container(ui);
         }

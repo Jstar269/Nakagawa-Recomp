@@ -29,6 +29,9 @@
  *   - 2026-11-20: a PDP socket whose queue is full leaves the rest of its stream unread instead
  *     of dropping datagrams; nk_relay_client_is_shut_down.
  *   - 2026-12-23: Nakagawa's mark on the login's nickname, taken off the names received (#5842).
+ *   - 2026-12-23: the room tag in the login (#4952).
+ *   - 2026-12-24: the client compares the room tags itself and hides every player who does not
+ *     match (#4952).
  */
 
 #ifndef _WIN32
@@ -144,6 +147,7 @@ static unsigned relay_counter_read(RelayCounter *c) {
 #define NK_RELAY_PTP_BACKLOG 8u
 #define NK_RELAY_PING_INTERVAL_MS UINT64_C(5000)
 #define NK_RELAY_MAX_ADDRS 8u
+#define NK_RELAY_ROOM_PLAYERS 64u /* a PSP group holds 16 */
 
 /* A lobby connect that has not ended after this long gives way to the next address, if one is
  * left: a server may drop the connections to one of its addresses without an answer, and the system
@@ -218,6 +222,14 @@ typedef struct RelayPtpSocket {
     size_t app_rx_cap;
 } RelayPtpSocket;
 
+/* A player the lobby named since the last join. */
+typedef struct RoomPlayer {
+    uint8_t mac[NK_RELAY_MAC_LEN];
+    uint32_t peer_id;
+    bool fits; /* matches this game: the only ones the caller hears of */
+    bool left;
+} RoomPlayer;
+
 struct NkAdhocRelayClient {
     NkAdhocTransport base; /* first so base casts cleanly */
     char host[NK_ADHOC_SERVER_MAX_LEN + 1u];
@@ -243,6 +255,19 @@ struct NkAdhocRelayClient {
     uint8_t mac[NK_RELAY_MAC_LEN];
     char nickname[NK_RELAY_NICKNAME_LEN + 1u];
     char product[NK_RELAY_PRODUCT_LEN + 1u];
+    bool has_room_tag;
+    bool sends_room_tag;
+    NkRoomTag room_tag;
+    /* The room rule (nk_relay_client_set_room_tag). */
+    bool room_rule;           /* somebody may be hidden */
+    unsigned joins_open;      /* joins sent that the lobby has not answered with a BSSID */
+    bool cross_play;          /* players without a tag may fit too */
+    bool wants_room;          /* the last join was not followed by a leave */
+    bool room_asked;          /* a join was sent since the login: from then on traffic is judged */
+    NkRoomMismatch mismatch;  /* why the first hidden member of the room being joined is hidden */
+    RoomPlayer players[NK_RELAY_ROOM_PLAYERS];
+    unsigned player_count;
+    unsigned hidden_logged;
 
     TcpChan lobby;
     uint64_t last_lobby_tx_ms;
@@ -727,6 +752,112 @@ static void queue_lobby_event(NkAdhocRelayClient *c, const NkLobbyEvent *ev) {
     c->ev_count++;
 }
 
+/* ---- the room rule (#4952, this project's own; nk_adhoc_relay_client.h) ---- */
+
+/* The game asked for a room, and the lobby has not yet named all who are in it. */
+static bool room_unanswered(const NkAdhocRelayClient *c) {
+    return c->room_rule && c->wants_room && c->joins_open > 0u;
+}
+
+static void room_forget(NkAdhocRelayClient *c) {
+    c->mismatch = NK_ROOM_MATCH;
+    c->player_count = 0u;
+}
+
+/* The player with this MAC: a hidden one, else one who fits, else NULL (the lobby has not named it since
+ * the last join). A MAC is compared as the HLE layer does (is_mac_match): without its first byte,
+ * which some games change. */
+static const RoomPlayer *room_player(const NkAdhocRelayClient *c, const uint8_t mac[NK_RELAY_MAC_LEN]) {
+    const RoomPlayer *found = NULL;
+    for (unsigned i = 0u; i < c->player_count; i++) {
+        if (memcmp(c->players[i].mac + 1, mac + 1, NK_RELAY_MAC_LEN - 1u) != 0) continue;
+        found = &c->players[i];
+        if (!found->fits) break;
+    }
+    return found;
+}
+
+/* Whether what this MAC sent reaches the game: once a room was asked for, only from a player the lobby
+ * has named and who matches, so one it has not named yet cannot slip through. */
+static bool room_hears(const NkAdhocRelayClient *c, const uint8_t mac[NK_RELAY_MAC_LEN]) {
+    if (!c->room_rule || !c->room_asked || memcmp(c->mac + 1, mac + 1, NK_RELAY_MAC_LEN - 1u) == 0) return true;
+    const RoomPlayer *const p = room_player(c, mac);
+    return p && p->fits;
+}
+
+/* Whether what the game sends to this MAC goes out: not to a hidden player. */
+static bool room_answers(const NkAdhocRelayClient *c, const uint8_t mac[NK_RELAY_MAC_LEN]) {
+    const RoomPlayer *const p = c->room_rule ? room_player(c, mac) : NULL;
+    return !p || p->fits;
+}
+
+/* The entry for a player the lobby has just named: a new one, or, when all are used, the place of the
+ * first who left, else of the first hidden one, whose data stays dropped as an unnamed player's. */
+static RoomPlayer *room_new_player(NkAdhocRelayClient *c) {
+    if (c->player_count < NK_RELAY_ROOM_PLAYERS) return &c->players[c->player_count++];
+    for (unsigned i = 0u; i < NK_RELAY_ROOM_PLAYERS; i++)
+        if (c->players[i].left) return &c->players[i];
+    for (unsigned i = 0u; i < NK_RELAY_ROOM_PLAYERS; i++)
+        if (!c->players[i].fits) return &c->players[i];
+    return &c->players[0];
+}
+
+/* A player came. False when the caller must not hear of it. */
+static bool room_player_came(NkAdhocRelayClient *c, NkLobbyEvent *ev) {
+    if (memcmp(ev->mac, c->mac, NK_RELAY_MAC_LEN) == 0) return true;
+    const NkRoomMismatch why = nk_room_tag_compare(c->has_room_tag ? &c->room_tag : NULL,
+                                                   ev->has_tag ? &ev->tag : NULL, c->cross_play);
+    /* Named before our BSSID, it was in the room first, and we are the one who reads why. */
+    if (c->mismatch == NK_ROOM_MATCH && room_unanswered(c)) c->mismatch = why;
+    RoomPlayer *p = NULL;
+    for (unsigned i = 0u; i < c->player_count && !p; i++)
+        if (memcmp(c->players[i].mac, ev->mac, NK_RELAY_MAC_LEN) == 0) p = &c->players[i];
+    const bool shown = p && p->fits && !p->left;
+    const uint32_t shown_id = p ? p->peer_id : 0u;
+    if (!p) p = room_new_player(c);
+    memcpy(p->mac, ev->mac, NK_RELAY_MAC_LEN);
+    p->peer_id = ev->peer_id;
+    p->fits = why == NK_ROOM_MATCH;
+    p->left = false;
+    if (p->fits) return true;
+    if (c->hidden_logged++ < 4u)
+        fprintf(stderr, "ad hoc relay client: a player's game does not match this one (reason %d), so this "
+                        "game does not see that player\n", (int)why);
+    /* It is back with other settings, and its leave was taken for somebody else's (room_player_left). */
+    ev->kind = NK_LOBBY_DISCONNECT;
+    ev->peer_id = shown_id;
+    return shown;
+}
+
+/* A player left. Several may share one peer id (a PPSSPP server sends the player's IP address), and
+ * then the leave is a hidden one's first: taken for a visible one's, it would end that one's game. */
+static bool room_player_left(NkAdhocRelayClient *c, uint32_t peer_id) {
+    RoomPlayer *gone = NULL;
+    for (unsigned i = 0u; i < c->player_count; i++) {
+        RoomPlayer *const p = &c->players[i];
+        if (!p->left && p->peer_id == peer_id && (!gone || !p->fits)) gone = p;
+    }
+    if (gone) gone->left = true;
+    return !gone || gone->fits;
+}
+
+/* What the lobby sent, under the room rule. False when the caller must not get the event. */
+static bool room_shows(NkAdhocRelayClient *c, NkLobbyEvent *ev) {
+    switch (ev->kind) {
+    case NK_LOBBY_CONNECT: return !c->room_rule || room_player_came(c, ev);
+    case NK_LOBBY_DISCONNECT: return !c->room_rule || room_player_left(c, ev->peer_id);
+    case NK_LOBBY_CONNECT_BSSID:
+        /* The end of the answer to the oldest open join, all its members already read. */
+        if (c->joins_open > 0u) c->joins_open--;
+        if (c->joins_open > 0u) room_forget(c); /* a join the game gave up, and its members */
+        else if (c->wants_room) c->in_group = 1;
+        ev->hidden = c->mismatch;
+        c->mismatch = NK_ROOM_MATCH;
+        return true;
+    default: return true;
+    }
+}
+
 static void free_pdp_queue(RelayPdpSocket *s) {
     for (unsigned i = 0u; i < s->count; i++) {
         PdpDatagram *d = &s->queue[(s->head + i) % NK_NET_PDP_QUEUE];
@@ -909,10 +1040,9 @@ static void parse_lobby_rx(NkAdhocRelayClient *c) {
             break;
         }
         chan_consume_rx(&c->lobby, (size_t)used);
-        if (ev.kind == NK_LOBBY_CONNECT_BSSID) c->in_group = 1;
         if (ev.kind == NK_LOBBY_SCAN_COMPLETE) c->scanning = 0;
         if (ev.kind == NK_LOBBY_CONNECT && c->name_mark) nk_relay_name_remove_mark(ev.nickname);
-        if (ev.kind != NK_LOBBY_CHAT) queue_lobby_event(c, &ev);
+        if (ev.kind != NK_LOBBY_CHAT && room_shows(c, &ev)) queue_lobby_event(c, &ev);
     }
 }
 
@@ -1008,6 +1138,8 @@ static bool open_data_chan(NkAdhocRelayClient *c, TcpChan *ch, NkRelayInit type,
  * delivered. A frame that does not parse, or one there is no memory to copy, ends the stream by
  * name (last error), and pdp_recv then answers NK_NET_DEAD. */
 static void parse_pdp_rx(NkAdhocRelayClient *c, RelayPdpSocket *s) {
+    /* A member may write as soon as it hears of us, before the lobby has named it to us. */
+    if (room_unanswered(c)) return;
     while (!s->chan.dead && s->chan.rx_len >= NK_RELAY_PDP_HEADER_SIZE &&
            s->count < NK_NET_PDP_QUEUE) {
         uint8_t src_mac[NK_RELAY_MAC_LEN];
@@ -1020,6 +1152,10 @@ static void parse_pdp_rx(NkAdhocRelayClient *c, RelayPdpSocket *s) {
         }
         const size_t total = NK_RELAY_PDP_HEADER_SIZE + (size_t)plen;
         if (s->chan.rx_len < total) break;
+        if (!room_hears(c, src_mac)) {
+            chan_consume_rx(&s->chan, total);
+            continue;
+        }
         const uint16_t app_port = nk_relay_port_in(wire_port, c->port_offset);
         uint8_t *copy = plen ? malloc(plen) : NULL;
         if (plen && !copy) {
@@ -1068,12 +1204,16 @@ static void pump_ptp_socket(NkAdhocRelayClient *c, int idx) {
     chan_pump_rx(&ps->chan);
 
     if (ps->state == PTP_STATE_LISTEN) {
-        while (ps->chan.rx_len >= NK_RELAY_PTP_CONNECT_SIZE) {
+        while (ps->chan.rx_len >= NK_RELAY_PTP_CONNECT_SIZE && !room_unanswered(c)) {
             const unsigned inflight = ps->pending_count + count_accepting_for(c, idx);
             if ((int)inflight >= ps->max_backlog) break;
             uint8_t peer_mac[NK_RELAY_MAC_LEN];
             uint16_t wire_pport = 0u;
             if (!nk_relay_parse_ptp_connect(ps->chan.rx, peer_mac, &wire_pport)) break;
+            if (!room_hears(c, peer_mac)) {
+                chan_consume_rx(&ps->chan, NK_RELAY_PTP_CONNECT_SIZE);
+                continue;
+            }
             const int child_idx = alloc_ptp_slot(c);
             if (child_idx < 0) break;
             chan_consume_rx(&ps->chan, NK_RELAY_PTP_CONNECT_SIZE);
@@ -1156,6 +1296,7 @@ static int rc_login(NkAdhocTransport *t, const uint8_t mac[NK_RELAY_MAC_LEN], co
     if (c->name_mark && nk_relay_name_add_mark(marked, nickname)) nickname = marked;
     uint8_t frame[NK_LOBBY_LOGIN_SIZE];
     if (nk_lobby_login(frame, mac, nickname, product) != NK_LOBBY_LOGIN_SIZE) return NK_NET_BAD_ARG;
+    if (c->sends_room_tag) nk_room_tag_put(frame + 1u + NK_RELAY_MAC_LEN, &c->room_tag);
     /* A client that was shut down stays down: its reason stays the last error. */
     if (c->shut_down) return NK_NET_DEAD;
 
@@ -1207,6 +1348,9 @@ static int rc_login(NkAdhocTransport *t, const uint8_t mac[NK_RELAY_MAC_LEN], co
     c->ev_head = 0u;
     c->ev_count = 0u;
     c->ev_dropped = 0u;
+    room_forget(c);
+    c->wants_room = c->room_asked = false;
+    c->joins_open = 0u;
     c->last_lobby_tx_ms = monotonic_ms();
     rc_pump(t);
     return NK_NET_OK;
@@ -1252,7 +1396,12 @@ static int rc_connect(NkAdhocTransport *t, const uint8_t group[NK_RELAY_GROUP_LE
     uint8_t frame[NK_LOBBY_CONNECT_SIZE];
     if (nk_lobby_connect(frame, group) != NK_LOBBY_CONNECT_SIZE) return NK_NET_BAD_ARG;
     const int rc = queue_lobby_cmd(c, frame, sizeof(frame));
-    if (rc == NK_NET_OK) c->scanning = 0;
+    if (rc == NK_NET_OK) {
+        c->scanning = 0;
+        room_forget(c);
+        c->wants_room = c->room_asked = true;
+        c->joins_open++;
+    }
     return rc;
 }
 
@@ -1261,6 +1410,7 @@ static int rc_disconnect(NkAdhocTransport *t) {
     uint8_t frame[NK_LOBBY_BARE_SIZE];
     if (nk_lobby_bare(frame, NK_LOBBY_DISCONNECT) != NK_LOBBY_BARE_SIZE) return NK_NET_BAD_ARG;
     const int rc = queue_lobby_cmd(c, frame, sizeof(frame));
+    c->wants_room = false;
     c->in_group = 0;
     c->scanning = 0;
     return rc;
@@ -1331,6 +1481,8 @@ static int rc_pdp_send(NkAdhocTransport *t, int handle, const uint8_t mac[NK_REL
     const uint16_t wire_port = nk_relay_port_out(port, c->port_offset);
     if (nk_relay_pdp_header(hdr, mac, wire_port, len) != NK_RELAY_PDP_HEADER_SIZE)
         return NK_NET_TOO_BIG;
+    /* To a hidden player it is lost, as a datagram to nobody is. */
+    if (!room_answers(c, mac)) return NK_NET_OK;
     if (s->chan.tx_len + sizeof(hdr) + (size_t)len > NK_RELAY_CHAN_MAX_BUF) return NK_NET_AGAIN;
     if (!buf_append(&s->chan.tx, &s->chan.tx_len, &s->chan.tx_cap, hdr, sizeof(hdr),
                     NK_RELAY_CHAN_MAX_BUF) ||
@@ -1444,6 +1596,7 @@ static int rc_ptp_open(NkAdhocTransport *t, uint16_t sport, const uint8_t dst[NK
     if (sport == 0u) sport = pick_ptp_port(c);
     if (sport == 0u) return NK_NET_NO_SLOT;
     if (ptp_stream_taken(c, sport, dst, dport)) return NK_NET_PORT_IN_USE;
+    if (!room_answers(c, dst)) return NK_NET_CONNECTION_REFUSED;
     const int slot = alloc_ptp_slot(c);
     if (slot < 0) return slot;
     RelayPtpSocket *ps = &c->ptp[slot];
@@ -1604,6 +1757,15 @@ void nk_relay_client_destroy(NkAdhocRelayClient *client) {
     if (client->wsa_started) WSACleanup();
 #endif
     free(client);
+}
+
+void nk_relay_client_set_room_tag(NkAdhocRelayClient *client, const NkRoomTag *tag, bool send, bool cross_play) {
+    if (!client) return;
+    client->has_room_tag = tag != NULL;
+    client->sends_room_tag = tag != NULL && send;
+    client->cross_play = cross_play;
+    client->room_rule = client->sends_room_tag || !cross_play;
+    if (tag) client->room_tag = *tag;
 }
 
 NkAdhocTransport *nk_relay_client_transport(NkAdhocRelayClient *client) {

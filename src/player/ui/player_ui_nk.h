@@ -853,7 +853,8 @@ typedef enum {
     PLAYER_UI_SETTINGS_OPEN_NEWS_LINK,           /* choice_index names the item */
     PLAYER_UI_SETTINGS_OPEN_DOC_LICENSE,         /* notices: open bundled LICENSE in-app (#4642) */
     PLAYER_UI_SETTINGS_OPEN_DOC_NOTICE,          /* notices: open bundled NOTICE.md in-app */
-    PLAYER_UI_SETTINGS_OPEN_DOC_CREDITS          /* notices: open bundled CREDITS.md in-app */
+    PLAYER_UI_SETTINGS_OPEN_DOC_CREDITS,         /* notices: open bundled CREDITS.md in-app */
+    PLAYER_UI_SETTINGS_TOGGLE_CROSS_PLAY         /* Play with PSP and PPSSPP players (#4952) */
 } PlayerUiSettingsOp;
 
 /* Settings > Enhanced: every PlayerEnhancedPart belongs to one visual group. The macro is the
@@ -1106,13 +1107,18 @@ typedef struct {
     const char *online_play_server;       /* current host[:port] */
     const char *online_play_server_label; /* the picker's name for it, or NULL: no list names it */
     const char *online_play_status;       /* what is in effect, or the last change's notice */
+    const char *online_play_blocked;      /* what the host refuses it (#5103), or NULL */
     const char *online_play_console_id;   /* "a4:a1:b2:c3:d4:e5", or why there is none */
     bool online_play_console_id_shown;    /* the line above is an ID */
     bool online_play_console_id_locked;   /* a game runs: New console ID waits */
     const char *online_play_console_note; /* the last New console ID's result, or NULL */
     const char *online_play_port_offset;  /* "10000" */
+    bool cross_play;                      /* Play with PSP and PPSSPP players (#4952) */
+    bool cross_play_waits;                /* a game runs: a change counts from the next one */
+    bool local_play_card_already_on;      /* on for that address by an answer to an older card */
     /* The card: the exact server it names and the nickname it sends. */
     const char *online_play_card_server;
+    bool online_play_card_already_on;     /* on for that server by an answer to an older card */
     /* What the card's server reads as (nk_adhoc_relay_parse_server): the host and the two
        ports a game connects to; "" and 0 where it does not parse. */
     const char *online_play_card_host;
@@ -1453,8 +1459,10 @@ typedef struct {
     const char *render_notice_heading;
     const char *render_notice_text;
     /* Local play (#4085): while this title's running game hosts the room, the sentence that
-       says so and names the address the others join; NULL otherwise. */
+       says so and names the address the others join, or, blocked, what keeps them out (#5103);
+       NULL otherwise. */
     const char *local_play_line;
+    bool local_play_line_blocked;
     /* How many people play this game on the selected server (#5842); 0 shows no line. */
     unsigned online_players;
     /* The font note (player_app_font_note): in Authentic, the sentence that the game's text uses
@@ -1725,6 +1733,7 @@ enum {
     PLAYER_UI_ID_SETTINGS_DOC_LICENSE = 0x45BEu,      /* notices: open bundled LICENSE (#4642) */
     PLAYER_UI_ID_SETTINGS_DOC_NOTICE = 0x45BFu,       /* notices: open bundled NOTICE.md */
     PLAYER_UI_ID_SETTINGS_DOC_CREDITS = 0x45C1u,      /* notices: open bundled CREDITS.md */
+    PLAYER_UI_ID_SETTINGS_CROSS_PLAY = 0x45C2u,       /* Settings > Online: Play with PSP and PPSSPP players */
     PLAYER_UI_ID_CONTROLLER_BUTTON_BASE = 0x4600u,   /* + the control, 0-18 */
     PLAYER_UI_ID_CONTROLLER_DEADZONE_DOWN = 0x4621u,
     PLAYER_UI_ID_CONTROLLER_DEADZONE_UP = 0x4622u,

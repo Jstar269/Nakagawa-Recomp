@@ -51,7 +51,8 @@
  * Local play's address rules at the end of the file (nk_relay_parse_ipv4,
  * nk_relay_parse_ipv4_prefix, nk_relay_lan_address_ok, nk_relay_lan_peer_ok and
  * nk_relay_lan_join_ok; #4085, 2026-12-16) are this project's own: the player, the launcher and the
- * runtime check a Local play address with the same code the host does. */
+ * runtime check a Local play address with the same code the host does. So is the room tag
+ * (nk_room_tag_*; #4952, 2026-12-23 and 2026-12-24). */
 
 #include "nk_adhoc_relay.h"
 
@@ -164,6 +165,59 @@ size_t nk_lobby_bare(uint8_t out[NK_LOBBY_BARE_SIZE], NkLobbyOpcode opcode) {
     return NK_LOBBY_BARE_SIZE;
 }
 
+static const uint8_t s_tag_mark[4] = {'N', 'K', 'R', 'T'};
+#define TAG_AT (NK_RELAY_NICKNAME_LEN - NK_ROOM_TAG_SIZE) /* in the nickname field */
+
+bool nk_room_tag_parse_build(const char *text, uint8_t build[NK_ROOM_TAG_BUILD_LEN]) {
+    if (!build) return false;
+    memset(build, 0, NK_ROOM_TAG_BUILD_LEN);
+    if (!text) return false;
+    uint8_t out[NK_ROOM_TAG_BUILD_LEN] = {0u};
+    for (size_t i = 0u; i < 2u * NK_ROOM_TAG_BUILD_LEN; i++) {
+        const char ch = text[i];
+        unsigned digit;
+        if (ch >= '0' && ch <= '9') digit = (unsigned)(ch - '0');
+        else if (ch >= 'a' && ch <= 'f') digit = (unsigned)(ch - 'a') + 10u;
+        else return false; /* a short text's terminator too */
+        out[i / 2u] = (uint8_t)((unsigned)(out[i / 2u] << 4) | digit);
+    }
+    if (text[2u * NK_ROOM_TAG_BUILD_LEN] != '\0') return false;
+    memcpy(build, out, sizeof out);
+    return true;
+}
+
+void nk_room_tag_put(uint8_t field[NK_RELAY_NICKNAME_LEN], const NkRoomTag *tag) {
+    if (!field || !tag) return;
+    if (!memchr(field, 0, TAG_AT)) {
+        size_t end = TAG_AT - 1u;
+        while (end > 0u && (field[end] & 0xc0u) == 0x80u) end--;
+        if (end == 0u) end = TAG_AT - 1u; /* no UTF-8 at all */
+        memset(field + end, 0, NK_RELAY_NICKNAME_LEN - end);
+    }
+    memcpy(field + TAG_AT, s_tag_mark, sizeof s_tag_mark);
+    memcpy(field + TAG_AT + sizeof s_tag_mark, tag->build, NK_ROOM_TAG_BUILD_LEN);
+}
+
+bool nk_room_tag_get(const uint8_t field[NK_RELAY_NICKNAME_LEN], NkRoomTag *tag) {
+    if (!tag) return false;
+    memset(tag, 0, sizeof *tag);
+    if (!field) return false;
+    /* A name that reaches the tag's place is a name, whatever its last bytes spell. */
+    if (!memchr(field, 0, TAG_AT) || memcmp(field + TAG_AT, s_tag_mark, sizeof s_tag_mark) != 0)
+        return false;
+    memcpy(tag->build, field + TAG_AT + sizeof s_tag_mark, NK_ROOM_TAG_BUILD_LEN);
+    return true;
+}
+
+NkRoomMismatch nk_room_tag_compare(const NkRoomTag *own, const NkRoomTag *other, bool cross_play) {
+    static const uint8_t unknown[NK_ROOM_TAG_BUILD_LEN] = {0u};
+    if (!cross_play && !other) return NK_ROOM_TAGGED_ONLY;
+    if (cross_play && (!own || !other)) return NK_ROOM_MATCH;
+    if (!own || memcmp(own->build, unknown, sizeof unknown) == 0 || memcmp(own->build, other->build, sizeof unknown) != 0)
+        return NK_ROOM_OTHER_BUILD;
+    return NK_ROOM_MATCH;
+}
+
 /* The whole 128-byte field, which a server may send with no terminator, then one. */
 static void copy_name(char dst[NK_RELAY_NICKNAME_LEN + 1u], const uint8_t *src) {
     memcpy(dst, src, NK_RELAY_NICKNAME_LEN);
@@ -195,6 +249,7 @@ int nk_lobby_parse(const uint8_t *buf, size_t len, NkLobbyEvent *ev) {
         copy_name(ev->nickname, buf + 1);
         memcpy(ev->mac, buf + 1 + NK_RELAY_NICKNAME_LEN, NK_RELAY_MAC_LEN);
         ev->peer_id = get32(buf + 1 + NK_RELAY_NICKNAME_LEN + NK_RELAY_MAC_LEN);
+        ev->has_tag = nk_room_tag_get(buf + 1, &ev->tag);
         break;
     case NK_LOBBY_DISCONNECT:
         ev->peer_id = get32(buf + 1);

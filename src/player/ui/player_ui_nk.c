@@ -1623,6 +1623,9 @@ static void player_ui_local_play_fill(PlayerUiNk *player, const PlayerApp *app,
     player->settings_local_play_card_line[0] = '\0';
     if (app->local_play_card) {
         const char *address = app->local_play_card_address;
+        model->local_play_card_already_on =
+            model->local_play && app->settings.local_play_consent_card < PLAYER_LOCAL_PLAY_CARD &&
+            strcmp(app->settings.local_play_consent, address) == 0;
         if (address[0] && player_local_play_address_problem(address, &hosting) == NULL) {
             if (hosting) {
                 /* The subnet the host accepts devices from, as the card names it. */
@@ -1835,6 +1838,10 @@ static PlayerUiAction player_ui_render_settings(PlayerUiNk *player, PlayerApp *a
         model.online_play_list_live = app->online_play_list_live;
         model.online_play_list_downloadable = app->online_play_list_downloadable;
         model.online_play_card_server = app->online_play_card_server;
+        model.online_play_card_already_on =
+            player_app_online_play_consented(&app->settings) &&
+            app->settings.online_play_consent_card < PLAYER_ONLINE_PLAY_CARD &&
+            strcmp(app->settings.online_play_consent, app->online_play_card_server) == 0;
         {
             /* The card names exactly what a game will contact: the runtime's own parser
                (nk_launch.c passes the same string to it). */
@@ -1864,6 +1871,12 @@ static PlayerUiAction player_ui_render_settings(PlayerUiNk *player, PlayerApp *a
                      sizeof(player->settings_online_play_status), "%s",
                      NK_UI_STR(ADAPTER_ONLINE_PLAY_INACTIVE));
         }
+        /* The host refuses the server's network (#5103): that is what the player must act on. */
+        model.online_play_blocked = player_app_online_play_blocked_text(app);
+        if (model.online_play_blocked != NULL) {
+            snprintf(player->settings_online_play_status,
+                     sizeof(player->settings_online_play_status), "%s", model.online_play_blocked);
+        }
         model.online_play_row_value = player->settings_online_play_row;
         model.online_play_status = player->settings_online_play_status;
         model.online_play_console_id = app->online_play_console_id;
@@ -1875,6 +1888,8 @@ static PlayerUiAction player_ui_render_settings(PlayerUiNk *player, PlayerApp *a
                                       ? app->settings.online_play_port_offset
                                       : NK_RELAY_PORT_OFFSET));
         model.online_play_port_offset = player->settings_online_play_port;
+        model.cross_play = app->settings.multiplayer_cross_play;
+        model.cross_play_waits = app->is_game_running;
         player_ui_local_play_fill(player, app, &model);
     }
     model.download_cover_art = app->settings.download_cover_art;
@@ -6511,6 +6526,12 @@ bool player_ui_nk_render(PlayerUiNk *player, PlayerApp *app,
                 snprintf(shown, sizeof(shown), "%.*s", (int)strcspn(host, "/"), host);
                 snprintf(player->title_local_play_line, sizeof(player->title_local_play_line),
                          NK_UI_STR(TITLE_LOCAL_PLAY_HOSTING_FORMAT), shown);
+                /* Nobody can join while Android refuses the home network (#5103). */
+                if (player_app_local_play_blocked_text(app) != NULL) {
+                    snprintf(player->title_local_play_line, sizeof(player->title_local_play_line),
+                             "%s", player_app_local_play_blocked_text(app));
+                    model.local_play_line_blocked = true;
+                }
                 model.local_play_line = player->title_local_play_line;
             }
             /* The font note is about the next start, so a running game's page leaves it out. */

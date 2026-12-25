@@ -514,6 +514,9 @@ static const char *g_online_play_list_why = NULL;
 static bool g_ra_form_empty = false;
 /* The Online play card's page shows Local play's card (#4085), with this line, or none. */
 static const char *g_local_play_card_line = NULL;
+static bool g_cross_play = true;
+static bool g_online_play_already_on = false;
+static bool g_cross_play_waits = false;
 static void test_achievements_card_and_sign_in(void);
 static unsigned g_online_play_card_ports[2] = {0u, 0u};
 /* The server editor with a refused Done, and why (FLOW_NICKNAME_REFUSED). */
@@ -869,6 +872,10 @@ static PlayerUiAction draw_settings_case(NkUi *ui, FlowCase which) {
     settings.online_play_console_id = "a4:c1:b2:c3:d4:e5";
     settings.online_play_console_id_shown = true;
     settings.online_play_port_offset = "10000";
+    settings.cross_play = g_cross_play;
+    settings.cross_play_waits = g_cross_play_waits;
+    settings.online_play_card_already_on = g_online_play_already_on;
+    settings.local_play_card_already_on = g_online_play_already_on;
     settings.online_play_card_server = "relay-usa.arenaanywhere.site";
     settings.online_play_card_host = "relay-usa.arenaanywhere.site";
     settings.online_play_card_lobby_port = 27312u;
@@ -5275,6 +5282,8 @@ static void test_settings_pages(void) {
          "the Discord status switch toggles it"},
         {FLOW_SETTINGS_ONLINE, PLAYER_UI_ID_SETTINGS_ONLINE_PLAY,
          PLAYER_UI_SETTINGS_OPEN_ONLINE_PLAY, "Online play opens its page"},
+        {FLOW_SETTINGS_ONLINE, PLAYER_UI_ID_SETTINGS_CROSS_PLAY,
+         PLAYER_UI_SETTINGS_TOGGLE_CROSS_PLAY, "the switch for PSP and PPSSPP players toggles it"},
         {FLOW_SETTINGS_ONLINE, PLAYER_UI_ID_SETTINGS_LOCAL_PLAY_TOGGLE,
          PLAYER_UI_SETTINGS_TOGGLE_LOCAL_PLAY, "the Local play switch asks for its card"},
         {FLOW_SETTINGS_ONLINE_PLAY, PLAYER_UI_ID_SETTINGS_ONLINE_PLAY_TOGGLE,
@@ -5897,7 +5906,7 @@ static void test_settings_pages(void) {
                                    NK_UI_EN_ADAPTER_MODE_ENHANCED_DESCRIPTION, NULL, true),
           "a game's Enhanced page says whose it is, what each part follows and why it has no Ace");
     g_enhanced_focus_id = 0u;
-    CHECK(flow_case_shows(FLOW_SETTINGS_ONLINE, 1280, 800, "SHOW NEWS: OFF"),
+    CHECK(flow_case_shows(FLOW_SETTINGS_ONLINE, 1280, 1000, "SHOW NEWS: OFF"),
           "Show news is off by default");
     /* #2007, #4834: the options step and the Online and developer page offer no Online mode
        switch or Reports button. #4259: their one line tells the player to turn on online
@@ -5963,6 +5972,16 @@ static void test_settings_pages(void) {
                   strstr(dump, "\"JOIN ANOTHER DEVICE\"") != NULL &&
                   strstr(dump, "CHANGE SERVER") == NULL,
               "the Local play card names the host's subnet and offers its four buttons at 960 x 540");
+        CHECK(flow_case_text_whole(FLOW_SETTINGS_ONLINE_PLAY_CARD, 960, 540, FLOW_ID_CARD,
+                                   (const char *const[]){"players can join."}, 1u),
+              "the Local play card says to its end what everyone in the room needs (#4952)");
+        g_cross_play = false;
+        CHECK(flow_case_fits(FLOW_SETTINGS_ONLINE_PLAY_CARD, 960, 540, dump, sizeof(dump)) &&
+                  strstr(dump, "\"JOIN ANOTHER DEVICE\"") != NULL &&
+                  dump_says(dump, "Your game ignores PSP and PPSSPP players: you turned that off.") &&
+                  !dump_says(dump, "PSP and PPSSPP players can join"),
+              "with Play with PSP and PPSSPP players off the Local play card says so");
+        g_cross_play = true;
         /* At Larger text it scrolls, as Online play's card does; nothing runs off the window. */
         g_flow_text_size_pct = 150;
         CHECK(flow_case_fits(FLOW_SETTINGS_ONLINE_PLAY_CARD, 960, 540, NULL, 0u),
@@ -6025,6 +6044,64 @@ static void test_settings_pages(void) {
               strstr(dump, "\"LOCAL PLAY: OFF\"") != NULL &&
               dump_says(dump, "Off: nothing listens or connects."),
           "Online and developer offers Local play (#4085), off by default");
+    /* Whom both let in (#4952): the switch and its whole sentence, on and off, and reachable at the
+       smallest window with Larger text. */
+    for (int on = 0; on < 2; ++on) {
+        g_cross_play = on != 0;
+        CHECK(dump_flow_case_sized(FLOW_SETTINGS_ONLINE, 1280, 1000, dump, sizeof(dump)) &&
+                  dump_says(dump, on ? "PLAY WITH PSP AND PPSSPP PLAYERS: ON"
+                                     : "PLAY WITH PSP AND PPSSPP PLAYERS: OFF") &&
+                  dump_says(dump, "Also lets in players on other PSP recompilation projects. Works while "
+                                  "60 FPS and cheats are off. Turn this off to play only with others on "
+                                  "the same Nakagawa version.") &&
+                  !dump_says(dump, "Changes count from the next game you start."),
+              "Online and developer says whom Online play and Local play let in");
+        CHECK(flow_case_fits(FLOW_SETTINGS_ONLINE_PLAY_CARD, 1280, 1600, dump, sizeof(dump)) &&
+                  dump_says(dump, "Your game ignores PSP and PPSSPP players: you turned that off.") == (on == 0) &&
+                  dump_says(dump, "PSP and PPSSPP players can join.") == (on != 0),
+              "the Online play card says whether PSP and PPSSPP players can play along");
+    }
+    g_cross_play = true;
+    /* Every text the two consent cards can have, each drawn: with the switch on and off, for a player
+       who has Online play on by an older card's answer, and with and without the live list. A frame in
+       which two of them share an id fails the run (fail_on_duplicate_id). */
+    for (int state = 0; state < 16; ++state) {
+        const bool local = (state & 8) != 0;
+        g_cross_play = (state & 1) != 0;
+        g_online_play_already_on = (state & 2) != 0;
+        g_online_play_list_downloadable = (state & 4) != 0;
+        g_local_play_card_line = local ? "This device joins the room hosted at 192.168.1.20." : NULL;
+        CHECK(flow_case_fits(FLOW_SETTINGS_ONLINE_PLAY_CARD, 1280, 1600, dump, sizeof(dump)) &&
+                  dump_says(dump, "build ID") &&
+                  dump_says(dump, "see each other only if") &&
+                  (local || (dump_says(dump, "how many people are playing") &&
+                             dump_says(dump, "Then the build ID isn't sent.") == g_online_play_already_on &&
+                             dump_says(dump, "Online play is off until you choose TURN ON.") == !g_online_play_already_on)) &&
+                  (!local || (dump_says(dump, "Local play is already on") == g_online_play_already_on &&
+                              dump_says(dump, "Local play is off until") == !g_online_play_already_on)),
+              "each consent card names the build ID and says what NOT NOW does");
+        CHECK(!dump_says(dump, "60 FPS") && !dump_says(dump, "cheats"),
+              "no consent card names a setting that no login sends");
+    }
+    g_cross_play_waits = true;
+    CHECK(dump_flow_case_sized(FLOW_SETTINGS_ONLINE, 1280, 1000, dump, sizeof(dump)) &&
+              dump_says(dump, "Changes count from the next game you start."),
+          "while a game runs the switch says when a change counts");
+    g_cross_play_waits = false;
+    g_cross_play = true;
+    g_online_play_already_on = false;
+    g_online_play_list_downloadable = true;
+    g_local_play_card_line = NULL;
+    {
+        static const char *const whole[] = {"PLAY WITH PSP AND PPSSPP PLAYERS", "recompilation", "version."};
+        const int saved_pct = g_flow_text_size_pct;
+        g_flow_text_size_pct = 150;
+        CHECK(flow_case_lines_drawn_whole(FLOW_SETTINGS_ONLINE, 960, 540,
+                                          NK_UI_ID(NK_UI_ID_SCREEN_SETTINGS, 0x000560u), whole,
+                                          sizeof(whole) / sizeof(whole[0])),
+              "and all of it can be reached at 960 x 540 with Larger text");
+        g_flow_text_size_pct = saved_pct;
+    }
     {
         /* Focus reaches every active row in order, including Cheat database. */
         static const NkUiId expected_order[] = {
@@ -6032,6 +6109,7 @@ static void test_settings_pages(void) {
             PLAYER_UI_ID_SETTINGS_DISCORD,
             PLAYER_UI_ID_SETTINGS_NICKNAME,
             PLAYER_UI_ID_SETTINGS_ONLINE_PLAY,
+            PLAYER_UI_ID_SETTINGS_CROSS_PLAY,
             PLAYER_UI_ID_SETTINGS_LOCAL_PLAY_TOGGLE,
             PLAYER_UI_ID_SETTINGS_COVER_ART,
             PLAYER_UI_ID_SETTINGS_NEWS,
@@ -6040,7 +6118,7 @@ static void test_settings_pages(void) {
             PLAYER_UI_ID_SETTINGS_DEVELOPER_LOG
         };
         NkUi *ui = NULL;
-        (void)flow_case_layout(FLOW_SETTINGS_ONLINE, 1280, 800, &ui);
+        (void)flow_case_layout(FLOW_SETTINGS_ONLINE, 1280, 1000, &ui);
         CHECK(ui != NULL && nk_ui_focused(ui) == expected_order[0],
               "Online and developer starts focus on Developer mode");
         for (size_t step = 1u;
@@ -6073,6 +6151,7 @@ static void test_settings_pages(void) {
             PLAYER_UI_ID_SETTINGS_DISCORD,
             PLAYER_UI_ID_SETTINGS_NICKNAME,
             PLAYER_UI_ID_SETTINGS_ONLINE_PLAY,
+            PLAYER_UI_ID_SETTINGS_CROSS_PLAY,
             PLAYER_UI_ID_SETTINGS_LOCAL_PLAY_TOGGLE,
             PLAYER_UI_ID_SETTINGS_COVER_ART,
             PLAYER_UI_ID_SETTINGS_NEWS,
@@ -6086,7 +6165,7 @@ static void test_settings_pages(void) {
         NkUi *ui = screen_ui_create(&config);
         CHECK(ui != NULL, "create UI for the populated Online and developer layout");
         if (ui != NULL) {
-            set_test_viewport(ui, 1280, 800);
+            set_test_viewport(ui, 1280, 1000);
             memset(&six, 0, sizeof(six));
             six.page = PLAYER_UI_SETTINGS_PAGE_ONLINE;
             six.developer_mode = true;
@@ -6099,7 +6178,7 @@ static void test_settings_pages(void) {
             six.online_news = true;
             six.news_available = true;
             six.logical_width = 1280.0f;
-            six.logical_height = 800.0f;
+            six.logical_height = 1000.0f;
             for (int frame = 0; frame < 2; ++frame) {
                 nk_ui_begin(ui, 0.0);
                 (void)player_ui_screen_settings(ui, &six);
@@ -12120,6 +12199,56 @@ static void test_online_play_device_row_measures_its_own_name(void) {
           "on a device the same host leaves the button, which reads On beside its longer name");
 }
 
+static const NkUiDrawCmd *find_command(const NkUiDrawList *draw, NkUiId id, int kind,
+                                       uint32_t color);
+
+/* #5103: while Android refuses the home network a relay is on, Online play's row and its page say
+   what is missing, on the button's row and with a host that moved into the sentence; the page's
+   line is in the needs-setup colour. Failing before: the row described the feature and the page
+   read as connected, in the Ready colour. */
+static void test_online_play_says_the_network_is_refused(void) {
+    static const char *const servers[] = {
+        "10.0.0.5", "the-longest-name-a-home-relay-has.on-this-network.local"};
+    static const char k_blocked[] = NK_UI_STR(SETTINGS_ONLINE_PLAY_NETWORK_REFUSED);
+    const NkUiId status_line = NK_UI_ID(NK_UI_ID_SCREEN_SETTINGS, 0x001000u + 0x60Cu);
+    static char dump[262144];
+    for (int refused = 0; refused < 2; ++refused) {
+        for (size_t s = 0u; s < sizeof(servers) / sizeof(servers[0]); ++s) {
+            PlayerUiSettingsModel model;
+            char value[128];
+            NkUi *ui = NULL;
+            const NkUiDrawList *draw;
+            memset(&model, 0, sizeof(model));
+            model.page = PLAYER_UI_SETTINGS_PAGE_ONLINE;
+            model.host = NK_HOST_ANDROID;
+            model.nickname = "Player";
+            model.online_play = true;
+            model.online_play_server = servers[s];
+            (void)snprintf(value, sizeof value, "On (%s)", servers[s]);
+            model.online_play_row_value = value;
+            model.online_play_blocked = refused ? k_blocked : NULL;
+            model.online_play_status = refused ? k_blocked : "Online play is on.";
+            model.logical_width = 1280.0f;
+            model.logical_height = 720.0f;
+            draw = settings_model_layout(&model, &ui);
+            CHECK(draw != NULL && nk_ui_dump(ui, dump, sizeof(dump)) > 0u &&
+                      dump_says(dump, k_blocked) == (refused != 0),
+                  "Online play's row says whole that the network is refused, only while it is");
+            if (ui != NULL) nk_ui_destroy(ui);
+            ui = NULL;
+            model.page = PLAYER_UI_SETTINGS_PAGE_ONLINE_PLAY;
+            draw = settings_model_layout(&model, &ui);
+            /* A wrap drops the space it breaks at, so the page's line is found by a part. */
+            CHECK(draw_text_holds(draw, status_line,
+                                  refused ? "until you allow Nearby devices" : "Online play is on.") &&
+                      find_command(draw, status_line, NK_UI_DRAW_TEXT,
+                                   refused ? nk_ui_theme(ui)->warning : nk_ui_theme(ui)->ready),
+                  "the Online play page's line says it in the needs-setup colour");
+            if (ui != NULL) nk_ui_destroy(ui);
+        }
+    }
+}
+
 static void test_online_play_list_heading_gaps(void) {
     static const struct { int w; int h; } sizes[] = {{960, 540}, {1280, 720}};
     static const int text_sizes[] = {100, 125, 150};
@@ -12421,14 +12550,14 @@ static void test_news_card(void) {
         static char dump[262144];
         NkUi *ui = NULL;
         g_news_unavailable = true;
-        CHECK(!flow_case_shows(FLOW_SETTINGS_ONLINE, 1280, 800, "SHOW NEWS") &&
+        CHECK(!flow_case_shows(FLOW_SETTINGS_ONLINE, 1280, 1000, "SHOW NEWS") &&
                   activate_flow_button(PLAYER_UI_ID_SETTINGS_NEWS, FLOW_SETTINGS_ONLINE).kind ==
                       PLAYER_UI_ACTION_NONE &&
-                  flow_case_shows(FLOW_SETTINGS_ONLINE, 1280, 800, "CHEATS: OFF"),
+                  flow_case_shows(FLOW_SETTINGS_ONLINE, 1280, 1000, "CHEATS: OFF"),
               "a build with no news transport hides the Show news row");
-        (void)flow_case_layout(FLOW_SETTINGS_ONLINE, 1280, 800, &ui);
+        (void)flow_case_layout(FLOW_SETTINGS_ONLINE, 1280, 1000, &ui);
         if (ui != NULL) {
-            for (int step = 0; step < 6; ++step) {
+            for (int step = 0; step < 7; ++step) {
                 push_nav(ui, NK_UI_DIR_DOWN);
                 nk_ui_begin(ui, 0.0);
                 (void)draw_flow_case(ui, FLOW_SETTINGS_ONLINE);
@@ -12440,7 +12569,7 @@ static void test_news_card(void) {
         }
         g_news_stored_on = true;
         ui = NULL;
-        CHECK(flow_case_layout(FLOW_SETTINGS_ONLINE, 1280, 800, &ui) != NULL && ui != NULL &&
+        CHECK(flow_case_layout(FLOW_SETTINGS_ONLINE, 1280, 1000, &ui) != NULL && ui != NULL &&
                   nk_ui_dump(ui, dump, sizeof(dump)) > 0u &&
                   strstr(dump, "\"SHOW NEWS: ON\"") != NULL &&
                   dump_says(dump, NK_UI_STR(SETTINGS_SHOW_NEWS_STORED_ON)) &&
@@ -12554,19 +12683,21 @@ static void test_online_play_text_is_never_cut(void) {
         g_flow_text_size_pct = saved;
     }
     {
-        /* The card names the list host the picker downloads from, says the room name is sent,
+        /* The card names the list host the picker downloads from, says the room name is sent and
+           what everyone in the room needs (#4952),
            and that a nickname a game saved goes in place of the setting's (review of #2832,
            2026-11-20), whole at the minimum window with Larger text and at 1280 x 720. */
         static const char *const told[] = {"metadata.ppsspp.org", "- The name of the room",
-                                           "instead.", "how many people"};
+                                           "- Your game's build ID", "- Others in the room get", "instead.",
+                                           "how many people"};
         static const struct { int w; int h; int pct; } at[] = {{960, 540, 150},
                                                                {1280, 720, 100}};
         for (size_t i = 0u; i < sizeof(at) / sizeof(at[0]); ++i) {
             char message[160];
             g_flow_text_size_pct = at[i].pct;
             (void)snprintf(message, sizeof(message),
-                           "the Online play card names the list host, the room name and whose "
-                           "nickname is sent, whole at %d x %d, %d%% text",
+                           "the Online play card names the list host, the room name, what "
+                           "everyone in the room needs and whose nickname is sent, whole at %d x %d, %d%% text",
                            at[i].w, at[i].h, at[i].pct);
             CHECK(flow_case_text_whole(FLOW_SETTINGS_ONLINE_PLAY_CARD, at[i].w, at[i].h,
                                        PLAYER_UI_ID_ONLINE_PLAY_CONSENT_TEXT, told,
@@ -14364,9 +14495,9 @@ static const SwitchPagePlace k_switch_page_places[] = {
     {FLOW_WIZ_OPTIONS, -1, 1280, 720, 100, 0x60000021u, 210, 193, 1070, 536},
     {FLOW_SETTINGS_ONLINE, -1, 1280, 720, 100, 0x004515u, 304, 225, 551, 269},
     {FLOW_SETTINGS_ONLINE, -1, 1280, 720, 100, 0x004556u, 304, 275, 551, 319},
-    {FLOW_SETTINGS_ONLINE, -1, 1280, 720, 100, 0x004563u, 304, 475, 551, 519},
-    {FLOW_SETTINGS_ONLINE, -1, 1280, 720, 100, 0x004565u, 304, 643, 551, 687},
-    {FLOW_SETTINGS_ONLINE, -1, 1280, 720, 100, 0x00455Cu, 304, 702, 551, 746},
+    {FLOW_SETTINGS_ONLINE, -1, 1280, 720, 100, 0x004563u, 304, 604, 551, 648},
+    {FLOW_SETTINGS_ONLINE, -1, 1280, 720, 100, 0x004565u, 304, 772, 551, 816},
+    {FLOW_SETTINGS_ONLINE, -1, 1280, 720, 100, 0x00455Cu, 304, 831, 551, 875},
     {FLOW_SETTINGS_ONLINE, -1, 1280, 720, 100, 0x60000021u, 260, 80, 1020, 648},
     {FLOW_SETTINGS_ONLINE_PLAY, -1, 1280, 720, 100, 0x00456Du, 304, 246, 524, 290},
     {FLOW_SETTINGS_ONLINE_PLAY, -1, 1280, 720, 100, 0x60000021u, 260, 80, 1020, 648},
@@ -14417,9 +14548,9 @@ static const SwitchPagePlace k_switch_page_places[] = {
     {FLOW_WIZ_OPTIONS, -1, 960, 540, 100, 0x60000021u, 158, 144, 803, 402},
     {FLOW_SETTINGS_ONLINE, -1, 960, 540, 100, 0x004515u, 228, 169, 420, 202},
     {FLOW_SETTINGS_ONLINE, -1, 960, 540, 100, 0x004556u, 228, 206, 420, 239},
-    {FLOW_SETTINGS_ONLINE, -1, 960, 540, 100, 0x004563u, 228, 356, 420, 389},
-    {FLOW_SETTINGS_ONLINE, -1, 960, 540, 100, 0x004565u, 228, 475, 420, 508},
-    {FLOW_SETTINGS_ONLINE, -1, 960, 540, 100, 0x00455Cu, 228, 512, 420, 545},
+    {FLOW_SETTINGS_ONLINE, -1, 960, 540, 100, 0x004563u, 228, 453, 420, 486},
+    {FLOW_SETTINGS_ONLINE, -1, 960, 540, 100, 0x004565u, 228, 572, 420, 605},
+    {FLOW_SETTINGS_ONLINE, -1, 960, 540, 100, 0x00455Cu, 228, 609, 420, 642},
     {FLOW_SETTINGS_ONLINE, -1, 960, 540, 100, 0x60000021u, 195, 60, 765, 486},
     {FLOW_SETTINGS_ONLINE_PLAY, -1, 960, 540, 100, 0x00456Du, 228, 185, 393, 218},
     {FLOW_SETTINGS_ONLINE_PLAY, -1, 960, 540, 100, 0x60000021u, 195, 60, 765, 486},
@@ -14470,9 +14601,9 @@ static const SwitchPagePlace k_switch_page_places[] = {
     {FLOW_WIZ_OPTIONS, -1, 960, 540, 150, 0x60000021u, 158, 100, 803, 446},
     {FLOW_SETTINGS_ONLINE, -1, 960, 540, 150, 0x004515u, 228, 193, 497, 226},
     {FLOW_SETTINGS_ONLINE, -1, 960, 540, 150, 0x004556u, 228, 290, 497, 323},
-    {FLOW_SETTINGS_ONLINE, -1, 960, 540, 150, 0x004563u, 228, 704, 497, 737},
-    {FLOW_SETTINGS_ONLINE, -1, 960, 540, 150, 0x004565u, 228, 899, 497, 932},
-    {FLOW_SETTINGS_ONLINE, -1, 960, 540, 150, 0x00455Cu, 228, 1021, 497, 1054},
+    {FLOW_SETTINGS_ONLINE, -1, 960, 540, 150, 0x004563u, 228, 850, 497, 883},
+    {FLOW_SETTINGS_ONLINE, -1, 960, 540, 150, 0x004565u, 228, 1045, 497, 1078},
+    {FLOW_SETTINGS_ONLINE, -1, 960, 540, 150, 0x00455Cu, 228, 1166, 497, 1199},
     {FLOW_SETTINGS_ONLINE, -1, 960, 540, 150, 0x60000021u, 195, 60, 765, 486},
     {FLOW_SETTINGS_ONLINE_PLAY, -1, 960, 540, 150, 0x00456Du, 228, 241, 430, 274},
     {FLOW_SETTINGS_ONLINE_PLAY, -1, 960, 540, 150, 0x60000021u, 195, 60, 765, 486},
@@ -14523,9 +14654,9 @@ static const SwitchPagePlace k_switch_page_places[] = {
     {FLOW_WIZ_OPTIONS, -1, 640, 480, 150, 0x60000021u, 105, 127, 535, 357},
     {FLOW_SETTINGS_ONLINE, -1, 640, 480, 150, 0x004515u, 152, 129, 335, 151},
     {FLOW_SETTINGS_ONLINE, -1, 640, 480, 150, 0x004556u, 152, 194, 335, 216},
-    {FLOW_SETTINGS_ONLINE, -1, 640, 480, 150, 0x004563u, 152, 470, 335, 492},
-    {FLOW_SETTINGS_ONLINE, -1, 640, 480, 150, 0x004565u, 152, 600, 335, 622},
-    {FLOW_SETTINGS_ONLINE, -1, 640, 480, 150, 0x00455Cu, 152, 681, 335, 703},
+    {FLOW_SETTINGS_ONLINE, -1, 640, 480, 150, 0x004563u, 152, 567, 335, 589},
+    {FLOW_SETTINGS_ONLINE, -1, 640, 480, 150, 0x004565u, 152, 697, 335, 719},
+    {FLOW_SETTINGS_ONLINE, -1, 640, 480, 150, 0x00455Cu, 152, 778, 335, 800},
     {FLOW_SETTINGS_ONLINE, -1, 640, 480, 150, 0x60000021u, 130, 40, 510, 444},
     {FLOW_SETTINGS_ONLINE_PLAY, -1, 640, 480, 150, 0x00456Du, 152, 177, 289, 199},
     {FLOW_SETTINGS_ONLINE_PLAY, -1, 640, 480, 150, 0x60000021u, 130, 40, 510, 444},
@@ -22289,6 +22420,7 @@ int main(int argc, char **argv) {
     test_settings_notice_on_every_page();
     test_cheat_db_page_draws_its_status();
     test_online_play_device_row_measures_its_own_name();
+    test_online_play_says_the_network_is_refused();
     test_display_settings_reach_the_design_system();
     test_accessibility_settings_reach_the_design_system();
     test_controller_back_prompt();

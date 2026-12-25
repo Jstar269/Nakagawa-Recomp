@@ -781,6 +781,150 @@ static void test_four_real_clients(void) {
     rig_stop(&r);
 }
 
+/* ---- the room tag ------------------------------------------------------------------------- */
+
+/* One client's join of TEST_GROUP, and its answer: the CONNECT_BSSID event, or NULL. */
+static const NkLobbyEvent *join_answer(Rig *r, NkAdhocTransport *t, Events *e) {
+    e->n = 0u;
+    CHECK(t->ops->connect(t, TEST_GROUP) == NK_NET_OK, "the join is sent");
+    SPIN_UNTIL(r, (take(t, e), count_kind(e, NK_LOBBY_CONNECT_BSSID) == 1u), 2000u);
+    return e->n && e->ev[e->n - 1u].kind == NK_LOBBY_CONNECT_BSSID ? &e->ev[e->n - 1u] : NULL;
+}
+
+/* Who sees whom in a Local play room (#4952): the members of a room hear nothing of a joiner whose game has
+ * another build, nor of its leave; the joiner sees those who match and learns why the others are hidden;
+ * one with no tag (a PSP, PPSSPP, an older Nakagawa) sees everybody. */
+static void test_room_hides_who_does_not_match(void) {
+    static const NkRoomTag ours = {{1, 1, 1, 1, 1, 1, 1, 1}};
+    static const NkRoomTag newer = {{2, 2, 2, 2, 2, 2, 2, 2}};
+    const uint8_t *const macs[5] = {MAC_A, MAC_B, MAC_C, MAC_D, MAC_E};
+    static const char *const nicks[5] = {"PlayerA", "PlayerB", "PlayerC", "PlayerD", "PlayerE"};
+    /* In the order they join. `only_tagged` is "Play with PSP and PPSSPP players" off; `sees` has a bit
+     * for each player seen, by both sides unless it is in `silent` (seen, and answers nobody). */
+    static const struct {
+        const char *what;
+        struct { const NkRoomTag *tag; bool only_tagged; unsigned sees; NkRoomMismatch why; } p[5];
+        unsigned silent[5];
+        const char *log;
+    } cases[] = {
+        {"two builds and a PSP", {{NULL, false, 0x1eu, NK_ROOM_MATCH}, {&ours, false, 0x11u, NK_ROOM_MATCH},
+                                  {&newer, false, 0x09u, NK_ROOM_OTHER_BUILD}, {&newer, false, 0x05u, NK_ROOM_OTHER_BUILD},
+                                  {&ours, false, 0x03u, NK_ROOM_OTHER_BUILD}}, {0u}, "different Nakagawa builds"},
+        {"the switch off", {{&ours, true, 0x18u, NK_ROOM_MATCH}, {NULL, false, 0x10u, NK_ROOM_MATCH},
+                            {&newer, true, 0u, NK_ROOM_TAGGED_ONLY}, {&ours, true, 0x11u, NK_ROOM_OTHER_BUILD},
+                            {&ours, false, 0x0bu, NK_ROOM_OTHER_BUILD}}, {0u, 0x0du, 0u, 0u, 0u}, NULL},
+    };
+    for (size_t c = 0u; c < sizeof cases / sizeof cases[0]; c++) {
+        const char *const what = cases[c].what;
+        Rig r;
+        if (!rig_start(&r, NULL)) return;
+        NkAdhocTransport *t[5];
+        Events ev[5];
+        int pdp[5];
+        for (unsigned i = 0u; i < 5u; i++) {
+            t[i] = rig_client(&r);
+            nk_relay_client_set_room_tag(r.c[i], cases[c].p[i].tag, true, !cases[c].p[i].only_tagged);
+            CHECK(t[i] && t[i]->ops->login(t[i], macs[i], nicks[i], PRODUCT) == NK_NET_OK, "%s: %s logs in", what, nicks[i]);
+            pdp[i] = t[i]->ops->pdp_open(t[i], 0x500u);
+        }
+        SPIN_UNTIL(&r, stats(&r).players == 5u && stats(&r).data_conns == 5u, 3000u);
+        rig_spin(&r, 30u);
+        for (unsigned i = 0u; i < 5u; i++) {
+            const NkLobbyEvent *a = join_answer(&r, t[i], &ev[i]);
+            const NkRoomMismatch want = cases[c].p[i].why;
+            CHECK(a && a->bssid[0] == 0x02u && a->hidden == want, "%s: %s joins, and reads reason %d (%d)", what,
+                  nicks[i], (int)want, a ? (int)a->hidden : -1);
+        }
+        for (int step = 0; step < 50; step++) {
+            rig_spin(&r, 1u);
+            for (unsigned i = 0u; i < 5u; i++) take(t[i], &ev[i]);
+        }
+        for (unsigned i = 0u; i < 5u; i++) {
+            const unsigned seen = cases[c].p[i].sees | cases[c].silent[i];
+            for (unsigned o = 0u; o < 5u; o++) {
+                if (o == i) continue;
+                const NkLobbyEvent *e = find_connect(&ev[i], macs[o]);
+                CHECK((e != NULL) == ((seen >> o & 1u) != 0u), "%s: %s %s %s", what, nicks[i],
+                      seen >> o & 1u ? "hears of" : "does not hear of", nicks[o]);
+                if (e) CHECK(strcmp(e->nickname, nicks[o]) == 0, "%s: by its name", what);
+                /* A datagram each way, with the sender's number in it. */
+                const uint8_t from = (uint8_t)o;
+                (void)t[o]->ops->pdp_send(t[o], pdp[o], macs[i], 0x500u, &from, 1u);
+            }
+        }
+        unsigned got[5] = {0u};
+        for (int step = 0; step < 200; step++) {
+            rig_spin(&r, 1u);
+            for (unsigned i = 0u; i < 5u; i++) {
+                uint8_t mac[6], from = 0xffu;
+                uint16_t port;
+                uint32_t len = 0u;
+                if (t[i]->ops->pdp_recv(t[i], pdp[i], mac, &port, &from, 1u, &len) == NK_NET_OK && from < 5u)
+                    got[i] |= 1u << from;
+            }
+        }
+        for (unsigned i = 0u; i < 5u; i++)
+            CHECK(got[i] == cases[c].p[i].sees, "%s: %s gets data from 0x%02x alone (0x%02x)", what, nicks[i],
+                  cases[c].p[i].sees, got[i]);
+        CHECK(stats(&r).groups == 1u && stats(&r).players == 5u && (!cases[c].log || log_has(cases[c].log)),
+              "%s: one room, nobody closed, and the host's log says why", what);
+
+        /* Each one's leave is heard by those who heard of it. */
+        for (unsigned gone = 0u; gone < 5u; gone++) {
+            for (unsigned i = 0u; i < 5u; i++) ev[i].n = 0u;
+            CHECK(t[gone]->ops->disconnect(t[gone]) == NK_NET_OK, "%s: %s leaves", what, nicks[gone]);
+            for (int step = 0; step < 50; step++) {
+                rig_spin(&r, 1u);
+                for (unsigned i = 0u; i < 5u; i++) take(t[i], &ev[i]);
+            }
+            for (unsigned i = gone + 1u; i < 5u; i++) {
+                const unsigned seen = cases[c].p[i].sees | cases[c].silent[i];
+                CHECK(ev[i].n == (seen >> gone & 1u), "%s: %s %s it", what, nicks[i],
+                      seen >> gone & 1u ? "hears" : "does not hear");
+            }
+        }
+        CHECK(stats(&r).groups == 0u && stats(&r).closed_wrong_state == 0u, "%s: the room is empty", what);
+        rig_stop(&r);
+    }
+}
+
+/* The members hear nothing of a hidden player on the wire either: the host itself keeps quiet. The member
+ * here is a bare socket, with no client that could hide anybody. */
+static void test_host_keeps_quiet_to_the_members(void) {
+    static const NkRoomTag ours = {{1, 1, 1, 1, 1, 1, 1, 1}}, newer = {{2, 2, 2, 2, 2, 2, 2, 2}};
+    for (int same = 0; same < 2; same++) {
+        Rig r;
+        if (!rig_start(&r, NULL)) return;
+        Raw member;
+        uint8_t login[NK_LOBBY_LOGIN_SIZE], join[NK_LOBBY_CONNECT_SIZE];
+        raw_open(&member, nk_lan_host_lobby_port(r.h), 0u, 0);
+        CHECK(nk_lobby_login(login, MAC_A, "Member", PRODUCT) == sizeof login &&
+                  nk_lobby_connect(join, TEST_GROUP) == sizeof join, "the member's packets");
+        nk_room_tag_put(login + 1u + NK_RELAY_MAC_LEN, &ours);
+        CHECK(raw_send(&r, &member, login, sizeof login) && raw_send(&r, &member, join, sizeof join), "it asks for the room");
+        SPIN_UNTIL(&r, raw_has(&member, NK_LOBBY_S2C_CONNECT_BSSID_SIZE), 3000u);
+        CHECK(member.in_len == NK_LOBBY_S2C_CONNECT_BSSID_SIZE && member.in[0] == NK_LOBBY_CONNECT_BSSID, "and has it");
+        raw_consume(&member, member.in_len);
+
+        NkAdhocTransport *other = rig_client(&r);
+        Events eo;
+        nk_relay_client_set_room_tag(r.c[0], same ? &ours : &newer, true, true);
+        CHECK(other->ops->login(other, MAC_B, "Other", PRODUCT) == NK_NET_OK, "another player logs in");
+        SPIN_UNTIL(&r, stats(&r).players == 2u, 3000u);
+        const NkLobbyEvent *a = join_answer(&r, other, &eo);
+        CHECK(a && a->hidden == (same ? NK_ROOM_MATCH : NK_ROOM_OTHER_BUILD) && eo.n == (same ? 2u : 1u), "and joins");
+        other->ops->disconnect(other);
+        rig_spin(&r, 50u);
+        raw_poll(&member);
+        CHECK(member.in_len == (same ? (size_t)NK_LOBBY_S2C_CONNECT_SIZE + NK_LOBBY_S2C_DISCONNECT_SIZE : 0u) &&
+                  !member.closed && stats(&r).joins_hidden == (same ? 0u : 1u),
+              "the member hears of one with its own build coming and going, and nothing of the other (%u bytes)",
+              (unsigned)member.in_len);
+        raw_close(&member);
+        rig_stop(&r);
+    }
+}
+
 /* ---- timeouts ------------------------------------------------------------------------------ */
 
 static void test_idle_timeout_and_stalled_host(void) {
@@ -2164,6 +2308,8 @@ int main(void) {
     test_two_real_clients();
     test_ptp_send_then_close();
     test_four_real_clients();
+    test_room_hides_who_does_not_match();
+    test_host_keeps_quiet_to_the_members();
     test_idle_timeout_and_stalled_host();
     test_hostile_lobby();
     test_slow_lobby_reader();
