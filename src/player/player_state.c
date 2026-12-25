@@ -14990,12 +14990,17 @@ static bool player_stick_is_held(void) {
 }
 
 /* The refusal when the stick's lock was not taken: held by a game or another window, or a lock
-   file that cannot be opened or locked (the code Launch gives, SAVES_LAYOUT_IO). */
-static void player_stick_lock_refusal(bool io, const char *tail, char *error,
+   file that cannot be opened or locked (the code Launch gives, SAVES_LAYOUT_IO). The log names
+   the lock file; the player's sentence does not. */
+static void player_stick_lock_refusal(PlayerApp *log_app, bool io, const char *tail, char *error,
                                       size_t error_size) {
     if (io) {
+        static const char logged[] =
+            "SAVES_LAYOUT_IO: the lock file of the shared Memory Stick could not be opened";
+        fprintf(stderr, "[PLAYER] %s\n", logged);
+        player_dev_log_add(log_app, "saves", "%s", logged);
         player_saves_error(error, error_size,
-                           "SAVES_LAYOUT_IO: The lock file of the shared Memory Stick could not "
+                           "SAVES_LAYOUT_IO: A file of the shared Memory Stick could not "
                            "be opened.%s%s", tail[0] ? " " : "", tail);
         return;
     }
@@ -15172,7 +15177,7 @@ static bool player_stick_open_library(PlayerApp *log_app, const PlayerStickLibra
                                : nk_memstick_bring_in_result_code(
                                      NK_MEMSTICK_COLLISION_STICK_IN_USE);
             }
-            player_stick_lock_refusal(io, tail, error, error_size);
+            player_stick_lock_refusal(log_app, io, tail, error, error_size);
             return false;
         }
         stick->locked = true;
@@ -15900,7 +15905,7 @@ static bool player_saves_recover_detail(char *error, size_t error_size, const ch
     }
     /* A busy lock is not a failed recovery: its own reason (STICK_IN_USE) stays the problem. */
     if (!player_stick_take_lock(&paths, &lock, &io)) {
-        player_stick_lock_refusal(io, "", error, error_size);
+        player_stick_lock_refusal(NULL, io, "", error, error_size);
         fprintf(stderr, "[PLAYER] Save recovery waiting for the lock. Check %s\n", marker);
         return false;
     }
@@ -16935,7 +16940,7 @@ bool player_app_open_save_folder_path(const PlayerApp *app, int game_index, char
         /* Making the folder is a write on the stick: it holds the lock. */
         bool io = false;
         if (!player_stick_take_lock(&paths, &lock, &io)) {
-            player_stick_lock_refusal(io, "", error, error_size);
+            player_stick_lock_refusal(NULL, io, "", error, error_size);
             out[0] = '\0';
             return false;
         }
@@ -17925,8 +17930,8 @@ static PlayerSavesResult player_saves_add_held(PlayerApp *app, int game_index,
    lock is held for an old-folder write; true without it when the place is no longer the old
    folder (the action then uses the stick or refuses by its place); false with the refusal in
    error. */
-static bool player_saves_hold_old_folder(NkFileLock *lock, bool *held, const char *tail,
-                                         char *error, size_t error_size) {
+static bool player_saves_hold_old_folder(PlayerApp *log_app, NkFileLock *lock, bool *held,
+                                         const char *tail, char *error, size_t error_size) {
     char saves[NK_MAX_PATH];
     char real[NK_MAX_PATH];
     NkMemstickPaths paths;
@@ -17940,7 +17945,7 @@ static bool player_saves_hold_old_folder(NkFileLock *lock, bool *held, const cha
         return false;
     }
     if (!player_stick_take_lock(&paths, lock, &io)) {
-        player_stick_lock_refusal(io, tail, error, error_size);
+        player_stick_lock_refusal(log_app, io, tail, error, error_size);
         return false;
     }
     *held = true;
@@ -17963,7 +17968,8 @@ PlayerSavesResult player_app_restore_saves(PlayerApp *app, int game_index,
     bool held = false;
     if (error && error_size) error[0] = '\0';
     if (kept && kept_size) kept[0] = '\0';
-    if (!player_saves_hold_old_folder(&lock, &held, "Nothing was restored.", error, error_size))
+    if (!player_saves_hold_old_folder(app, &lock, &held, "Nothing was restored.", error,
+                                      error_size))
         return PLAYER_SAVES_FAILED;
     PlayerSavesResult result = player_saves_restore_held(app, game_index, backup_path, stamp,
                                                          kept, kept_size, error, error_size);
@@ -17979,7 +17985,7 @@ PlayerSavesResult player_app_add_save(PlayerApp *app, int game_index, const char
     bool held = false;
     if (error && error_size) error[0] = '\0';
     if (added && added_size) added[0] = '\0';
-    if (!player_saves_hold_old_folder(&lock, &held, "No save was added.", error, error_size))
+    if (!player_saves_hold_old_folder(app, &lock, &held, "No save was added.", error, error_size))
         return PLAYER_SAVES_FAILED;
     PlayerSavesResult result = player_saves_add_held(app, game_index, picked_folder, replace,
                                                      other_name, stamp, added, added_size, error,
@@ -18169,7 +18175,7 @@ PlayerSavesResult player_app_set_save_aside(PlayerApp *app, int game_index, cons
         player_saves_error(error, error_size, "%s", tail);
         return PLAYER_SAVES_FAILED;
     }
-    if (!player_saves_hold_old_folder(&lock, &held, tail, error, error_size))
+    if (!player_saves_hold_old_folder(app, &lock, &held, tail, error, error_size))
         return PLAYER_SAVES_FAILED;
     const GameRecord *game = &app->games[game_index];
     const char sep = nk_platform_path_separator();

@@ -17310,13 +17310,15 @@ static void test_saves_on_a_ready_shared_stick(void) {
                                     sizeof(backup), error, sizeof(error)) == PLAYER_SAVES_FAILED);
     assert(strstr(error, "SAVES_LAYOUT_IO") != NULL && !strstr(error, "STICK_IN_USE") &&
            backup[0] == '\0');
+    /* The sentence says "a file"; the developer log says which. */
+    assert(!strstr(error, "lock file") &&
+           strstr(player_dev_log_line(app, player_dev_log_count(app) - 1u), "the lock file") != NULL);
     assert(player_app_list_save_backups(app, 0, list, 16u, &total) == 0u && total == 0u);
     {
         /* #5029: a launch that finds an interrupted swap and cannot take the lock says so, the
            sentence ending where it ends ("... could not be opened."), with no space after it. */
         char marker[NK_MAX_PATH * 2];
-        static const char *const lock_io = "The lock file of the shared Memory Stick could not be "
-                                           "opened.";
+        static const char *const lock_io = "A file of the shared Memory Stick could not be opened.";
         PlayerLaunchWork *work = (PlayerLaunchWork *)calloc(1, sizeof(*work));
         assert(work);
         stick_test_path(marker, sizeof(marker), s.paths.saves, ".nakagawa-save-swap");
