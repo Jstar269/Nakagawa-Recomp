@@ -2090,6 +2090,57 @@ static void test_limits(void) {
     rig_stop(&r);
 }
 
+/* The host pauses while connections wait in the listener's queue (#5798): it reads what one
+ * address opened before it takes a ninth from it, so a joined player keeps every socket up to the
+ * player's own bound. */
+static void test_player_opens_many_during_a_pause(void) {
+    enum { OPENED = NK_LAN_HOST_MAX_DATA_PER_PLAYER + 1u };
+    Rig r;
+    if (!rig_start(&r, NULL)) return;
+    Raw a;
+    static Raw socks[OPENED];
+    CHECK(raw_login(&r, &a, MAC_A, "Pauser", PRODUCT, 0u), "opened during a pause: a player logs in");
+    for (unsigned i = 0u; i < OPENED; i++)
+        raw_data(&r, &socks[i], NK_RELAY_INIT_PDP, MAC_A, (uint16_t)(0x6000u + i), NULL, 0u, 0u, 0);
+    CHECK(stats(&r).data_conns == 0u, "opened during a pause: the host has taken none of them yet");
+    SPIN_UNTIL(&r, stats(&r).data_conns + stats(&r).refused_full >= OPENED, 2000u);
+    rig_spin(&r, 50u);
+    CHECK(stats(&r).data_conns == NK_LAN_HOST_MAX_DATA_PER_PLAYER && stats(&r).refused_full == 1u,
+          "opened during a pause: a player keeps %u sockets and only the next is refused (%u held, %u refused)",
+          (unsigned)NK_LAN_HOST_MAX_DATA_PER_PLAYER, stats(&r).data_conns, (unsigned)stats(&r).refused_full);
+    for (unsigned i = 0u; i < OPENED; i++) raw_close(&socks[i]);
+    raw_close(&a);
+    rig_stop(&r);
+}
+
+/* The same pause, with an address that never says who it is ahead of a player in the queue: it
+ * stops at eight, and the player behind it keeps every socket. */
+static void test_silent_address_ahead_of_a_player(void) {
+    enum { SILENT = 2u * NK_LAN_HOST_MAX_UNBOUND_PER_ADDR, OPENED = 12u };
+    Rig r;
+    if (!rig_start(&r, NULL)) return;
+    nk_lan_host_set_peer_addr_hook_for_test(map_hook, NULL);
+    const uint16_t dp = nk_lan_host_data_port(r.h);
+    Raw a, silent[SILENT], socks[OPENED];
+    CHECK(raw_login(&r, &a, MAC_A, "Behind", PRODUCT, 0u), "silent address: a player logs in");
+    for (unsigned i = 0u; i < SILENT; i++) raw_open(&silent[i], dp, 0x7f000009u, 0);
+    for (unsigned i = 0u; i < OPENED; i++)
+        raw_data(&r, &socks[i], NK_RELAY_INIT_PDP, MAC_A, (uint16_t)(0x6000u + i), NULL, 0u, 0u, 0);
+    SPIN_UNTIL(&r, stats(&r).data_conns + stats(&r).refused_full >= (unsigned)SILENT + OPENED, 2000u);
+    rig_spin(&r, 50u);
+    unsigned silent_open = 0u, player_open = 0u;
+    for (unsigned i = 0u; i < SILENT; i++) silent_open += raw_closed(&silent[i]) ? 0u : 1u;
+    for (unsigned i = 0u; i < OPENED; i++) player_open += raw_closed(&socks[i]) ? 0u : 1u;
+    CHECK(silent_open == NK_LAN_HOST_MAX_UNBOUND_PER_ADDR,
+          "silent address: it holds eight connections and no more (%u open)", silent_open);
+    CHECK(player_open == OPENED, "silent address: the player behind it keeps every socket (%u open)", player_open);
+    for (unsigned i = 0u; i < SILENT; i++) raw_close(&silent[i]);
+    for (unsigned i = 0u; i < OPENED; i++) raw_close(&socks[i]);
+    raw_close(&a);
+    nk_lan_host_set_peer_addr_hook_for_test(NULL, NULL);
+    rig_stop(&r);
+}
+
 static void test_sources_outside_the_network(void) {
     Rig r;
     if (!rig_start(&r, NULL)) return;
@@ -2181,6 +2232,8 @@ int main(void) {
     test_pdp_over_budget_then_close();
     test_pdp_byte_budget();
     test_limits();
+    test_player_opens_many_during_a_pause();
+    test_silent_address_ahead_of_a_player();
     test_sources_outside_the_network();
     test_stop_ends_everything();
 #ifdef _WIN32
