@@ -150,6 +150,8 @@
     ".github/copilot-instructions.md",
     ".github/dependabot.yml",
     ".github/instructions/c-generated.instructions.md",
+    ".github/markdownlint/package-lock.json",
+    ".github/markdownlint/package.json",
     ".github/workflows/ci-trust-verdict.yml",
     ".github/workflows/ci.yml",
     ".github/workflows/clusterfuzzlite.yml",
