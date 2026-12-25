@@ -45,7 +45,8 @@
  *    maxLod); TEXFILTER bit 1 is the mipmap mode. The automatic and slope modes' level of
  *    detail is per fragment in the PSP's own arithmetic (ge.c tex_detail16, measured as
  *    PSP-GE-MIP-001), which the sampler's exact log2 does not reproduce, so psp.frag
- *    computes it (F_LODFRAG) and samples with an explicit level of detail. A level list a
+ *    computes it (F_LODFRAG) and samples with an explicit level of detail, a triangle's one
+ *    per 4-pixel span as ge.c does (tri_lod_box, #5779). A level list a
  *    halving chain cannot hold takes the software rasterizer (tex_mip_chain_supported).
  *    TEXMODE's multi-CLUT bit moves where each level reads CLUT RAM; the level decode
  *    applies it (ge.c clut_index, PSP-GE-MIP-002) and the chain key holds it (#2031).
@@ -161,6 +162,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <float.h>
 #include <math.h>
 #include <time.h>
 
@@ -257,7 +259,9 @@ _Static_assert(GEGPU_PRESENT_DISPLAY_BUSY == SDL3VK_PRESENT_DISPLAY_BUSY &&
 
 /* ---- captured vertex (must match psp.vert input layout) ------------------------------ */
 /* box: the texture coordinates (u0, v0, u1, v1) a primitive's 1x pixel centres sample, for the
- * edge clamp above 1x (uv_edge_box); an axis whose low end exceeds its high end is free. */
+ * edge clamp above 1x (uv_edge_box); an axis whose low end exceeds its high end is free. A triangle
+ * under F_LODFRAG carries its level of detail there instead (tri_lod_box), so the shaders take the
+ * 16 bytes as raw bits. */
 typedef struct { float x, y, z, rw, u, v, fog; uint32_t rgba; float box[4]; } GpuVert;
 
 /* fragment push constants (must match psp.frag PC block; 128 bytes = the guaranteed
@@ -2522,7 +2526,7 @@ static VkPipeline pipe_create(const PipeKey *k, int rmw) {
         { 1, 0, VK_FORMAT_R32G32_SFLOAT,       16 },
         { 2, 0, VK_FORMAT_R32_SFLOAT,          24 },
         { 3, 0, VK_FORMAT_R8G8B8A8_UNORM,      28 },
-        { 4, 0, VK_FORMAT_R32G32B32A32_SFLOAT, (uint32_t)offsetof(GpuVert, box) },
+        { 4, 0, VK_FORMAT_R32G32B32A32_UINT, (uint32_t)offsetof(GpuVert, box) },
     };
     /* GeTnlVtx for psp_tnl.vert */
     VkVertexInputBindingDescription tbind = { 0, sizeof(GeTnlVtx), VK_VERTEX_INPUT_RATE_VERTEX };
@@ -8218,6 +8222,63 @@ static void tri_uv_edge_box(const GeVtx *A, const GeVtx *B, const GeVtx *C) {
                  &s_uv_box[1], &s_uv_box[3]);
 }
 
+/* The level of detail of a triangle whose level psp.frag picks per fragment (F_LODFRAG, #5779), put
+ * into its box for the next put_vert calls. ge.c holds one value per span of 4 pixels of a row and
+ * triangle, read at the span's reference pixel (raster_tri_lod_span, PSP-GE-MIP-001), so the shader
+ * needs the triangle and not the fragment's own derivatives.
+ *
+ * Transform mode draws no edge clamp, so the whole box is free. It holds, as integers:
+ *   box[0]  B.x (17 bits, 1/16 pixel) | the numerator's logarithm << 17 (12 bits, ge_lod_log16 + 2032)
+ *   box[1]  B.y (17 bits) | the scissor's first column << 17 (9 bits) | C.y's top 2 bits << 26 | 1 << 31
+ *   box[2]  C.x (17 bits) | C.y's low 15 bits << 17
+ *   box[3]  the change of 1/w per pixel along a row, a float
+ * Bit 31 of box[1] marks it: a free box has that bit clear. A is the provoking vertex, whose position
+ * psp.vert passes on; B and C are swapped where that makes the area positive. ge.c keeps transform-mode
+ * vertices inside the GE's 4096-pixel grid, so 17 bits hold every position less the drawing offset. A
+ * triangle outside it, or one that fills half of the whole grid (the shader's edge functions need the
+ * doubled area below 2^32 - 2^24), keeps the free box and takes its level from its own footprint.
+ *
+ * In through mode 1/w is 1 everywhere, so the numerator is the whole level of detail: it rides as the
+ * high end of a free axis, below a larger low end that keeps the axis free. A triangle clamped on both
+ * axes has u along x and v along y alone, where the fragment's own footprint is the same value. */
+static void tri_lod_box(const GeVtx *A, const GeVtx *B, const GeVtx *C, int persp, int scissor_x) {
+    long long ax = (long long)floorf(A->x * 16.0f + 0.375f), ay = (long long)floorf(A->y * 16.0f + 0.375f);
+    long long bx = (long long)floorf(B->x * 16.0f + 0.375f), by = (long long)floorf(B->y * 16.0f + 0.375f);
+    long long cx = (long long)floorf(C->x * 16.0f + 0.375f), cy = (long long)floorf(C->y * 16.0f + 0.375f);
+    long long area2 = (bx - ax) * (cy - ay) - (cx - ax) * (by - ay);
+    if (area2 == 0) return;   /* covers no pixel */
+    /* The weights' steps with raster_tri's own operations and winding, so both round alike. */
+    if (area2 < 0) {
+        const GeVtx *t = B; B = C; C = t;
+        long long s;
+        s = bx; bx = cx; cx = s;
+        s = by; by = cy; cy = s;
+        area2 = -area2;
+    }
+    const float inv = 1.0f / (float)area2;
+    const float w0_dx = -(float)(cy - by) * 16.0f * inv, w1_dx = -(float)(ay - cy) * 16.0f * inv;
+    const float w0_dy = (float)(cx - bx) * 16.0f * inv, w1_dy = (float)(ax - cx) * 16.0f * inv;
+    const float rho = ge_tri_lod_rho(w0_dx, w1_dx, w0_dy, w1_dy, A->u - C->u, B->u - C->u,
+                                     A->v - C->v, B->v - C->v);
+    if (!persp) {
+        const int axis = s_uv_box[0] > s_uv_box[2] ? 0 : s_uv_box[1] > s_uv_box[3] ? 1 : -1;
+        if (axis >= 0 && rho < FLT_MAX) { s_uv_box[axis] = FLT_MAX; s_uv_box[axis + 2] = rho; }
+        return;
+    }
+    if (llabs(ax) >= 65536 || llabs(ay) >= 65536 || llabs(bx) >= 65536 || llabs(by) >= 65536 ||
+        llabs(cx) >= 65536 || llabs(cy) >= 65536 || area2 >= 0xFF000000LL)
+        return;
+    const uint32_t pbx = (uint32_t)bx & 0x1FFFFu, pby = (uint32_t)by & 0x1FFFFu;
+    const uint32_t pcx = (uint32_t)cx & 0x1FFFFu, pcy = (uint32_t)cy & 0x1FFFFu;
+    const float q_dx = w0_dx * (A->rw - C->rw) + w1_dx * (B->rw - C->rw);
+    uint32_t w[4];
+    w[0] = pbx | (uint32_t)(ge_lod_log16(rho) + 127 * 16) << 17;
+    w[1] = pby | (uint32_t)(scissor_x & 0x1FF) << 17 | (pcy >> 15) << 26 | 1u << 31;
+    w[2] = pcx | (pcy & 0x7FFFu) << 17;
+    memcpy(&w[3], &q_dx, 4);
+    memcpy(s_uv_box, w, sizeof w);
+}
+
 static void put_vert(float x, float y, float z, float rw, float u, float v, float fog,
                      int r, int g, int b, int a) {
     GpuVert *o = &s_vcpu[s_nverts++];
@@ -9915,13 +9976,16 @@ static int hook_tri(const GeVtx *A, const GeVtx *B, const GeVtx *C, int persp) {
     int flat = !s_ge->shade_gouraud || s_ge->clear;
     const GeVtx *ca = flat ? C : A;
     const GeVtx *cb = flat ? C : B;
+    const int lod_box = (((uint32_t)b.pc.cfg[0] >> 8) & F_LODFRAG) != 0;
     if (uv_edge_applies(persp)) tri_uv_edge_box(A, B, C);
+    if (lod_box) tri_lod_box(A, B, C, persp, b.sx);
     put_vert(A->x, A->y, A->z, A->rw, A->u, A->v, A->fog, ca->r, ca->g, ca->b, ca->a);
     put_vert(B->x, B->y, B->z, B->rw, B->u, B->v, B->fog, cb->r, cb->g, cb->b, cb->a);
     put_vert(C->x, C->y, C->z, C->rw, C->u, C->v, C->fog, C->r, C->g, C->b, C->a);
     memcpy(s_uv_box, k_uv_box_free, sizeof s_uv_box);
     if (s_tvcpu && uv_edge_applies_at(s_tscale, persp)) {   /* the twin's range, above 1x */
         tri_uv_edge_box(A, B, C);
+        if (lod_box) tri_lod_box(A, B, C, persp, b.sx);
         for (uint32_t i = first; i < first + 3u; i++) memcpy(s_tvcpu[i].box, s_uv_box, sizeof s_uv_box);
         memcpy(s_uv_box, k_uv_box_free, sizeof s_uv_box);
     }
@@ -10012,6 +10076,9 @@ static int hook_tnl_prim(const GeTnlPrim *p) {
     if (nocull) b.key.cull = VK_CULL_MODE_NONE;
     b.key.tnl = 1;
     if (tnl_prim_declined(&b, p->ntri)) return cpu_profile_hook_leave(0);
+    /* A level of detail picked per fragment needs its triangle's three positions (tri_lod_box),
+     * which psp_tnl.vert, one vertex at a time, does not have: ge.c's T&L sends each to hook_tri. */
+    if (((uint32_t)b.pc.cfg[0] >> 8) & F_LODFRAG) return cpu_profile_hook_leave(0);
     /* Without a target, decline: ge.c's own T&L then reaches hook_tri, which decides the
      * draw exactly as it does when GPU T&L is off. */
     if (!begin_target()) return cpu_profile_hook_leave(0);

@@ -4555,12 +4555,8 @@ static void raster_tri(const Vtx *A, const Vtx *B, const Vtx *C, int persp) {
      * slope mode reads that q too. A per-fragment, perspective-correct footprint does not
      * match those two cells. */
     int lod_rho16 = 0;
-    if (textured) {
-        float su_dx = w0_dx * iu_ac + w1_dx * iu_bc, su_dy = w0_dy * iu_ac + w1_dy * iu_bc;
-        float sv_dx = w0_dx * iv_ac + w1_dx * iv_bc, sv_dy = w0_dy * iv_ac + w1_dy * iv_bc;
-        lod_rho16 = ge_lod_log16(fmaxf(fmaxf(fabsf(su_dx), fabsf(su_dy)),
-                                       fmaxf(fabsf(sv_dx), fabsf(sv_dy))));
-    }
+    if (textured)
+        lod_rho16 = ge_lod_log16(ge_tri_lod_rho(w0_dx, w1_dx, w0_dy, w1_dy, iu_ac, iu_bc, iv_ac, iv_bc));
     long long px0 = (long long)minx*16 + 8, py0 = (long long)miny*16 + 8;
     long long e0r = dx0*(py0-ay)  - dy0*(px0-ax);
     long long e1r = dx1*(py0-by)  - dy1*(px0-bx);

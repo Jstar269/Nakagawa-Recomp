@@ -163,6 +163,15 @@ Enabled with `SR_GPU_GE=1`. Implementation:
   works because texturing from VRAM forces a flush+writeback first, then the hash
   sees the new pixels.
 
+- The automatic and slope modes' mip level is picked in `psp.frag`. A triangle takes one level for
+  each span of 4 pixels in a row, from the span's reference pixel, as `ge.c` does
+  (`raster_tri_lod_span`, `PSP-GE-MIP-001`, #5779): `hook_tri` puts the triangle's other two
+  positions and its texture gradient in the vertex field the edge clamp leaves free
+  (`tri_lod_box`), and the shader finds the reference pixel and its 1/w from them, not from screen
+  derivatives. Above 1x the spans are still 4 PSP pixels wide, with the 1x picture's coverage; each
+  device row reads 1/w at its own height. GPU T&L declines such a draw, because its vertex shader
+  sees one vertex at a time. `mip-span` in `gpu-coherence-selftest` compares the levels with `ge.c`.
+
 ### Phase 3 — full GE on GPU / cleanup
 
 - T&L in the vertex shader (#318), opt-in with `SR_GPU_TNL=1`. ge.c decodes the vertices of a

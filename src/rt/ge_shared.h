@@ -138,6 +138,17 @@ static inline int ge_lod_log16(float f) {
     return (int)((bits.u >> 19) & 0xFFFu) - 127 * 16;
 }
 
+/* The numerator of a triangle's automatic level of detail (ge.c raster_tri_lod_span,
+ * PSP-GE-MIP-001): the largest |screen gradient| of u * q and v * q. w0 and w1 are the weights of
+ * the vertices VA and VB, `_dx` and `_dy` their change per pixel; `_ac` and `_bc` are VA's and VB's
+ * value minus VC's. ge.c and the Vulkan backend both take it from here. */
+static inline float ge_tri_lod_rho(float w0_dx, float w1_dx, float w0_dy, float w1_dy,
+                                   float u_ac, float u_bc, float v_ac, float v_bc) {
+    const float u_dx = fabsf(w0_dx * u_ac + w1_dx * u_bc), u_dy = fabsf(w0_dy * u_ac + w1_dy * u_bc);
+    const float v_dx = fabsf(w0_dx * v_ac + w1_dx * v_bc), v_dy = fabsf(w0_dy * v_ac + w1_dy * v_bc);
+    return fmaxf(fmaxf(u_dx, u_dy), fmaxf(v_dx, v_dy));
+}
+
 /* The level and blend weight (in 1/16) a level of detail selects with highest level `max`.
  * Up to 0 it is level 0. TEXFILTER bit 1 off (GU_*_MIPMAP_NEAREST) takes the nearest level,
  * one half rounding up (c-b0f8); on (GU_*_MIPMAP_LINEAR) it blends level detail16 >> 4 with
