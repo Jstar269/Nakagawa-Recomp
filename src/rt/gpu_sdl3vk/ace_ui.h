@@ -66,7 +66,8 @@ typedef struct {
     const char *logic_notice;
     /* The cheats marker ("Cheats on: 2", src/rt/cheats.h, #2639), in any mode, or NULL: a chip at
      * the top left, under the readout and the slowed-logic warning. It does not fade and cannot
-     * be hidden: it shows for as long as the run applies cheats. */
+     * be hidden: it shows for as long as the run applies cheats, except over a game's dialog
+     * that leaves no room for it. */
     const char *cheats_marker;
     const OskOverlay *keyboard;          /* an open keyboard, or NULL */
     OskHitMap *keyboard_hits;            /* optional output of ace_ui_record, in target pixels */
@@ -75,9 +76,12 @@ typedef struct {
      * message or the rows, the buttons with the cursor's highlighted, and the controls. An
      * open list whose overwrite or delete question is up shows that question. NULL, or a
      * request that is not open, shows nothing. Only their fields are read: the pad and the
-     * keys reach them through the session API, as they reach the keyboard. */
+     * keys reach them through the session API, as they reach the keyboard. In a window too small
+     * for both, the dialog comes first: the chips at the top step aside while it is
+     * open, the cheats marker last. */
     const MsgDialogOverlay *dialog;
     const SaveListOverlay *save_list;
+    int dialog_top;                      /* the message's first line to show, once it scrolls */
     /* The render notice (gui.c, #2151), in any mode: a heading, what happened in words and how
      * to hide it, in one chip at the bottom left that does not fade. It steps aside while the
      * keyboard is open. NULL or empty words show nothing. */
@@ -126,9 +130,9 @@ void ace_ui_destroy(AceUi *ui);
 int ace_ui_frame_wants(const AceUiFrame *frame);
 /* Records the frame into target->cmd: the backend's uploads, then one render pass that loads
  * the image and draws over it. Returns 1 when it drew, 0 when there was nothing to draw or it
- * could not. Optional outputs report whether the dialog or host notice drew. */
+ * could not. Optional outputs report what became of the dialog and whether the host notice drew. */
 int ace_ui_record(AceUi *ui, const AceUiTarget *target, const AceUiFrame *frame,
-                  int *dialog_drawn, int *notice_drawn);
+                  DialogUiReport *dialog, int *notice_drawn);
 
 /* The frame's viewport: its window at its display scale, with a smallest layout of
  * ACE_UI_MIN_LOGICAL_W x ACE_UI_MIN_LOGICAL_H, so in a small window (a 480 x 272 game window)
@@ -214,6 +218,8 @@ size_t ace_ui_touch_pad_shapes(const NkTouchPadView *view, NkUiShape *out, size_
 #define ACE_UI_ID_DIALOG_BUTTONS ACE_UI_ID(0x404u)
 #define ACE_UI_ID_DIALOG_BUTTON ACE_UI_ID(0x406u)   /* + 2 * button (0 Yes or OK, 1 No), + 1 its label */
 #define ACE_UI_ID_DIALOG_HINT ACE_UI_ID(0x40Au)
+#define ACE_UI_ID_DIALOG_MORE ACE_UI_ID(0x40Bu)     /* "More below", under a message that scrolls */
+#define ACE_UI_ID_DIALOG_WORDS ACE_UI_ID(0x40Cu)    /* the column of the message's lines */
 #define ACE_UI_ID_DIALOG_TEXT ACE_UI_ID(0x410u)     /* + line, below ACE_UI_DIALOG_LINES */
 #define ACE_UI_ID_SAVE_LIST ACE_UI_ID(0x500u)       /* the panel */
 #define ACE_UI_ID_SAVE_LIST_HEAD ACE_UI_ID(0x501u)
@@ -223,9 +229,11 @@ size_t ace_ui_touch_pad_shapes(const NkTouchPadView *view, NkUiShape *out, size_
 #define ACE_UI_ID_TOUCH_PAD ACE_UI_ID(0x600u)       /* the layer over the whole window */
 #define ACE_UI_ID_TOUCH_PAD_ART ACE_UI_ID(0x601u)   /* its shapes */
 #define ACE_UI_ID_TOUCH_PAD_LABEL ACE_UI_ID(0x610u) /* + 4 * zone: its layer, box and words */
-/* The message wraps to at most this many lines; more ends in an ellipsis. */
-#define ACE_UI_DIALOG_LINES 10
-/* The list shows at most this many rows at once and scrolls to keep the cursor in view. */
+/* At most this many of the message's lines show at once; a longer message scrolls. */
+#define ACE_UI_DIALOG_LINES 16
+/* The list shows at most this many rows at once and scrolls to keep the cursor in view. In a small
+ * window it shows fewer, and the chips at the top leave it ACE_UI_SAVE_LIST_ROWS_MIN of them. */
 #define ACE_UI_SAVE_LIST_ROWS 6
+#define ACE_UI_SAVE_LIST_ROWS_MIN 3
 
 #endif /* SR_ACE_UI_H */

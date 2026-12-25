@@ -1957,8 +1957,9 @@ and start the game again. A `_C0` or `_C1` line with no name after it starts no 
 notes it, and the `_L` lines after it stay with the cheat before it.
 
 **While a cheat is on** the game's window shows a marker at its top left, `Cheats on: 2`, or
-`Cheats on: 2 (1 refused)` when the file also turned on a cheat that cannot run. The marker cannot
-be hidden. It is drawn on the window only, not into captures, recordings or the game's own frame.
+`Cheats on: 2 (1 refused)` when the file also turned on a cheat that cannot run. You cannot
+hide the marker. It steps aside only while a game's own message or save list needs its room in a small
+window. It is drawn on the window only, not into captures, recordings or the game's own frame.
 The run's log says what the file held and names every refusal on lines that start `CHEATS:`.
 
 **Not online.** A game whose cheats have been applied does not connect in Online play or Local play until you turn

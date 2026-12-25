@@ -153,6 +153,17 @@ static uint32_t s_unseen_msg_pad; /* held before presentation, until released */
 static int s_draw_failed;        /* a present failed to draw an open dialog (#3507) */
 static int s_confirm_shown;      /* 1 once the current SAVELIST_OVERLAY_CONFIRM was presented */
 
+/* The open message's lines (#5931), and the hold that keeps them moving. */
+#define SCROLL_HOLD_DELAY 20     /* vblanks a direction is held before it repeats */
+#define SCROLL_HOLD_STEP  5      /* vblanks between its repeats */
+#define SCROLL_STICK      64     /* counts from the middle that move the text */
+static DialogUiLines s_msg_lines;
+static int s_msg_top;            /* the first line to show */
+static int s_msg_end_shown;      /* the message's last line was presented */
+static int s_hold_dir;           /* -1 up, 1 down, 0 neither */
+static int s_hold_count;         /* vblanks it was held */
+static int s_hold_ready;         /* nothing was held at some vblank since the message opened */
+
 static void list_idle(void) {
     const uint32_t held = s_list.pad_prev;
     savelist_overlay_reset(&s_list);
@@ -167,6 +178,9 @@ int sr_dialog_ui_msg_open(const uint16_t *text, int error_mode, uint32_t error_c
     if (!sr_msgdialog_overlay_open_request(text, error_mode, error_code, options)) return 0;
     s_msg_no_cancel = no_cancel != 0;
     s_msg_shown = 0;
+    memset(&s_msg_lines, 0, sizeof s_msg_lines);
+    s_msg_top = s_msg_end_shown = 0;
+    s_hold_dir = s_hold_count = s_hold_ready = 0;
     return 1;
 }
 
@@ -203,6 +217,62 @@ int sr_dialog_ui_msg_awaiting_draw(void) {
     return !s_msg_shown && sr_msgdialog_overlay_active() && sr_msgdialog_overlay_view()->yesno;
 }
 
+void sr_dialog_ui_msg_lines(const DialogUiLines *lines) {
+    if (!sr_msgdialog_overlay_active()) return;
+    s_msg_lines = *lines;
+    if (lines->first + lines->shown >= lines->total) s_msg_end_shown = 1;
+    /* The window may have grown: fewer lines are left to scroll. */
+    const int last = lines->total - lines->shown;
+    if (s_msg_top > last) s_msg_top = last > 0 ? last : 0;
+}
+
+int sr_dialog_ui_msg_top(void) { return s_msg_top; }
+
+int sr_dialog_ui_msg_scrolls(void) {
+    return sr_msgdialog_overlay_active() && s_msg_lines.shown < s_msg_lines.total;
+}
+
+static void msg_scroll(int by) {
+    const int last = s_msg_lines.total - s_msg_lines.shown;
+    s_msg_top += by;
+    if (s_msg_top > last) s_msg_top = last;
+    if (s_msg_top < 0) s_msg_top = 0;
+}
+
+/* A key a scrolling message takes for itself: Up and Down, and Cross on Yes before the end was
+ * shown, which moves on and keeps one line in view. Returns 1 when it took the key. */
+static int msg_scroll_key(MsgDialogKey key) {
+    if (!sr_dialog_ui_msg_scrolls()) return 0;
+    if (key == MSGDIALOG_KEY_UP || key == MSGDIALOG_KEY_DOWN) {
+        msg_scroll(key == MSGDIALOG_KEY_UP ? -1 : 1);
+        return 1;
+    }
+    const MsgDialogOverlay *d = sr_msgdialog_overlay_view();
+    if (key != MSGDIALOG_KEY_SELECT || !d->yesno || d->cursor != 0 || s_msg_end_shown) return 0;
+    /* Several presses before the next frame move on once: no line is passed over unseen. */
+    if (s_msg_top == s_msg_lines.first) msg_scroll(s_msg_lines.shown > 1 ? s_msg_lines.shown - 1 : 1);
+    return 1;
+}
+
+void sr_dialog_ui_scroll_held(uint32_t held, uint8_t stick_y) {
+    const int up = (held & MSGDIALOG_BTN_UP) || stick_y < 128 - SCROLL_STICK;
+    const int down = (held & MSGDIALOG_BTN_DOWN) || stick_y > 128 + SCROLL_STICK;
+    const int dir = down - up;
+    if (!sr_dialog_ui_msg_scrolls()) return;
+    if (!dir) s_hold_ready = 1;
+    if (dir != s_hold_dir) {
+        s_hold_dir = dir;
+        s_hold_count = 0;
+        /* A button's own press moved the text already (sr_dialog_ui_pad). */
+        if (dir && s_hold_ready && !(held & (MSGDIALOG_BTN_UP | MSGDIALOG_BTN_DOWN))) msg_scroll(dir);
+        return;
+    }
+    if (!dir || !s_hold_ready) return;
+    s_hold_count++;
+    if (s_hold_count >= SCROLL_HOLD_DELAY && (s_hold_count - SCROLL_HOLD_DELAY) % SCROLL_HOLD_STEP == 0)
+        msg_scroll(dir);
+}
+
 /* Apply one key to the session's save list. A destructive confirmation (Overwrite / Delete) must
  * be presented at least once before Yes (or moving to Yes) can be accepted, so a burst of queued
  * events cannot commit a delete or overwrite before the confirmation was ever shown (#3507). */
@@ -232,6 +302,23 @@ void sr_dialog_ui_pad(uint32_t scripted, uint32_t pulses) {
                               ? ~(uint32_t)MSGDIALOG_BTN_CIRCLE : ~(uint32_t)0;
     const int unseen = sr_dialog_ui_msg_awaiting_draw();
     s_unseen_msg_pad = unseen ? scripted : s_unseen_msg_pad & scripted;
+    if (!unseen && sr_dialog_ui_msg_scrolls()) {
+        /* The buttons the scrolling takes never reach the message dialog, not even as held ones:
+         * a Cross that moved the text on must not answer when the end comes into view. */
+        const uint32_t was = sr_msgdialog_overlay_view()->pad_prev;
+        const uint32_t down = (scripted & ~was & ~s_unseen_msg_pad) | pulses;
+        uint32_t taken = MSGDIALOG_BTN_UP | MSGDIALOG_BTN_DOWN;
+        if (down & MSGDIALOG_BTN_UP) (void)msg_scroll_key(MSGDIALOG_KEY_UP);
+        if (down & MSGDIALOG_BTN_DOWN) (void)msg_scroll_key(MSGDIALOG_KEY_DOWN);
+        if (down & MSGDIALOG_BTN_CROSS) {
+            /* Left or Right in the same sample may move to Yes: the Cross waits for its own. */
+            if ((down & (MSGDIALOG_BTN_LEFT | MSGDIALOG_BTN_RIGHT)) ? !s_msg_end_shown
+                                                                   : msg_scroll_key(MSGDIALOG_KEY_SELECT))
+                taken |= MSGDIALOG_BTN_CROSS;
+        }
+        s_unseen_msg_pad |= scripted & taken;
+        pulses &= ~taken;
+    }
     sr_msgdialog_overlay_pad_feed(scripted & keep & ~s_unseen_msg_pad, unseen ? 0u : pulses & keep);
     const uint32_t rising = (scripted & ~s_list.pad_prev) | pulses;
     s_list.pad_prev = scripted;
@@ -246,7 +333,7 @@ void sr_dialog_ui_pad(uint32_t scripted, uint32_t pulses) {
 void sr_dialog_ui_key(MsgDialogKey key) {
     if (sr_msgdialog_overlay_active()) {
         if (sr_dialog_ui_msg_awaiting_draw() || (key == MSGDIALOG_KEY_CANCEL && s_msg_no_cancel)) return;
-        sr_msgdialog_overlay_key(key);
+        if (!msg_scroll_key(key)) sr_msgdialog_overlay_key(key);
         return;
     }
     savelist_session_press(key);
@@ -261,41 +348,40 @@ void sr_dialog_ui_drawn(int drawn) {
     sr_dialog_ui_abandon("the in-game UI pass drew no dialog");
 }
 
-/* Close the open dialog without the person's answer. */
-static void dialog_close_unanswered(int had_msg, int had_list) {
+/* Close whatever is open without a person's answer. Returns its name, or NULL. */
+static const char *close_unanswered(const char *cause) {
+    const int had_msg = sr_msgdialog_overlay_active();
+    const int had_list = sr_savelist_overlay_active();
     if (had_msg) {
         if (sr_msgdialog_overlay_view()->yesno && !s_msg_no_cancel) {
             /* Hand Update the same buttonPressed value as Circle. This host fallback has
              * no PSP measurement (#3714). */
             sr_msgdialog_overlay_key(MSGDIALOG_KEY_CANCEL);
-            fprintf(stderr, "sceUtilityMsgDialog: question not shown; answered NO as Circle (UNMEASURED)\n");
+            fprintf(stderr, "sceUtilityMsgDialog: %s; answered NO as Circle (UNMEASURED)\n", cause);
         } else {
             sr_msgdialog_overlay_abandon();
         }
         s_msg_no_cancel = 0;
     }
     if (had_list) sr_savelist_overlay_abandon();
+    return had_msg && had_list ? "message dialog and save list"
+           : had_list          ? "save list"
+           : had_msg           ? "message dialog" : NULL;
 }
 
-void sr_dialog_ui_not_whole(void) {
-    const int had_msg = sr_msgdialog_overlay_active();
-    const int had_list = sr_savelist_overlay_active();
-    if (!had_msg && !had_list) return;
-    dialog_close_unanswered(had_msg, had_list);
-    fprintf(stderr, "DIALOG_UI: the open %s could not be shown whole; answering only this one\n",
-            had_list ? "save list" : "message dialog");
+void sr_dialog_ui_unshown(const char *why) {
+    const char *open = close_unanswered("question not shown");
+    if (open)
+        fprintf(stderr, "DIALOG_UI: %s; closing this %s alone, later dialogs are shown\n", why, open);
 }
 
 void sr_dialog_ui_abandon(const char *why) {
-    const int had_msg = sr_msgdialog_overlay_active();
-    const int had_list = sr_savelist_overlay_active();
-    dialog_close_unanswered(had_msg, had_list);
+    const char *open = close_unanswered("presenter failed");
     if (!s_draw_failed) {
         s_draw_failed = 1;
-        if (had_msg || had_list) {
+        if (open) {
             fprintf(stderr, "DIALOG_UI: %s; abandoning the open %s and answering later dialogs at once\n",
-                    why, had_msg && had_list ? "message dialog and save list"
-                    : had_list              ? "save list" : "message dialog");
+                    why, open);
         } else {
             fprintf(stderr, "DIALOG_UI: %s; answering dialogs at once\n", why);
         }

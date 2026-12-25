@@ -1145,9 +1145,19 @@ for the drawing), and a person answers them:
   with the game's code. On a 708-byte parameter block, option bit `0x80` takes Circle away, so
   the person must choose a button (from PPSSPP's behaviour, not measured on a PSP). A Yes/No
   question only takes input after a frame records its message and both labels and presents
-  successfully. The text check rejects missing glyphs and truncated messages. A partially
-  clipped draw can still count as recorded. Input from before presentation is discarded.
-- **Save list.** Up and Down choose a row, Cross confirms, Circle cancels the dialog. Saving
+  successfully, and input from before that is discarded. A message too long for the window is
+  drawn smaller, down to the size of the controls line, and then scrolls with Up, Down and the
+  left stick; "More below" says that more follows, and Yes and No stay in view. Yes is taken only
+  once the end was shown: until then Cross on Yes moves on. No and Circle always answer. A question
+  without text shows its two buttons. In a small window the readout, the notices and, last, the
+  cheats marker give way to the question.
+- **A dialog that cannot be shown.** When the display works but the window is too small for the
+  dialog, or the UI fonts cannot draw one of a question's characters, that dialog alone is closed:
+  a question that Circle can cancel is answered No, a save list is cancelled, and an OK-only or
+  no-cancel dialog gets its default button, which can be Yes. `DIALOG_UI:` on stderr gives the reason, and the next
+  dialog opens as usual.
+- **Save list.** Up and Down choose a row, Cross confirms, Circle cancels the dialog. It shows up
+  to six rows, fewer in a small window or under the notes at the top. Saving
   onto a row that already holds a save asks "Overwrite this save data?" first, and a delete
   chosen on the list asks "Delete this save data?"; both questions start on No. A list dialog
   whose game gave no save list shows the one save it would act on as its only row, so that
@@ -1172,7 +1182,7 @@ save only when `SR_SAVEDATA_LIST_SELECT` names it
 ([#3473](https://github.com/Jstar269/nakagawa-recomp/issues/3473)). `SR_DIALOG_UI=1` shows the dialogs in such a run too, and a route then answers them
 with ordinary `PRESS` steps; `SR_DIALOG_UI=0` never shows them. A window that cannot make the
 in-game UI (its fonts or its Vulkan pass) says so once on stderr and answers at once as well.
-If creating or drawing the UI fails, the current and later cancellable Yes/No questions answer
+If creating or drawing the UI fails (the device, the pass or the fonts), the current and later cancellable Yes/No questions answer
 No, like Circle. That host fallback is unmeasured on PSP. OK-only and no-cancel dialogs keep
 their default answer.
 

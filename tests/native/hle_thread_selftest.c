@@ -20084,6 +20084,33 @@ static uint32_t msg_ui_frame(CpuState *cpu, uint32_t pad) {
 
 static uint32_t msg_ui_pressed(void) { return MEM_R32(UTILITY_MSG_PARAM_ADDR + 0x240u); }
 
+/* A long message takes the live stick from the pad sample, also in a game that reads only the
+ * buttons, and the title reads neither (#5931).
+ * MUTANT: sr_ctrl_sample does not feed sr_dialog_ui_scroll_held -- the text stays. */
+static void test_long_message_stick(void) {
+    static const DialogUiLines lines = { 0, 14, 60 };
+    CpuState cpu;
+    sr_hle_init();
+    sr_hle_test_osk_slot_reset();
+    s_test_dialog_host = 1;
+    s_test_gui_on = 1;
+    msg_ui_block(0x2c4u, 0x10u, "A long message.");
+    expect(msg_ui_open(&cpu) == 2u && sr_msgdialog_overlay_active(), "long message: opens");
+    sr_dialog_ui_msg_lines(&lines);
+    sr_dialog_ui_drawn(1);
+    (void)msg_ui_frame(&cpu, 0u);
+    s_test_gui_ly = 255u;
+    expect(msg_ui_frame(&cpu, 0u) == 2u && sr_dialog_ui_msg_top() == 1, "long message: the stick scrolls it");
+    s_test_gui_ly = 128u;
+    expect(msg_ui_frame(&cpu, NK_PSP_BTN_DOWN_BIT) == 2u && sr_dialog_ui_msg_top() == 2 &&
+               sr_msgdialog_overlay_view()->cursor == 0,
+           "long message: Down scrolls it and leaves the cursor");
+    sr_msgdialog_overlay_abandon();
+    s_test_gui_on = 0;
+    s_test_dialog_host = 0;
+    sr_hle_test_osk_slot_reset();
+}
+
 static void test_msg_dialog_in_window(void) {
     CpuState cpu;
     const MsgDialogOverlay *view = sr_msgdialog_overlay_view();
@@ -22300,6 +22327,13 @@ static bool dialog_render_raster_question_mark(void *user, int font, int px, uin
     return dialog_render_raster(user, font, px, glyph, out);
 }
 
+/* A text engine without one character, which only one message has (#5931). */
+static bool dialog_render_raster_no_hash(void *user, int font, int px, uint32_t glyph,
+                                         NkUiGlyphBitmap *out) {
+    if (glyph == '#') return false;
+    return dialog_render_raster(user, font, px, glyph, out);
+}
+
 /* After a question that could not be shown whole, an ordinary question and a save list are drawn
  * and wait for the person as before. */
 static void dialog_render_later_dialogs(CpuState *cpu, const uint32_t *pixels) {
@@ -22338,15 +22372,113 @@ static void dialog_render_later_dialogs(CpuState *cpu, const uint32_t *pixels) {
     sdt_root_end(root, old);
 }
 
+/* One message the display can or cannot show never decides the next (#5931): 12 lines, 60 lines
+ * and no text wait and are answered by the person; a character the fonts lack closes its own
+ * question alone. After each an ordinary question and a save list are drawn and wait.
+ * MUTANT: gui_dialog_draw_result latches for every result but DRAWN -- the next question is
+ * answered at once. MUTANT: dialog_track requires a line of a question without text. */
+static void dialog_render_then_next(CpuState *cpu, const char *message, int shown) {
+    static uint32_t pixels[480u * 272u];
+    sr_hle_test_osk_slot_reset();
+    msg_ui_block(0x2c4u, 0x10u, message);
+    expect(msg_ui_open(cpu) == 2u && sr_msgdialog_overlay_active(), "renderer next: the message opens");
+    expect(sdl3vk_present_rgba(pixels) == 1, "renderer next: its frame is presented");
+    expect(sr_msgdialog_overlay_active() == shown && !sr_dialog_ui_draw_failed(),
+           "renderer next: a message that shows waits, and none fails the display");
+    if (shown) {
+        /* Cross on Yes reads a long message to its end before it answers. */
+        int presses = 0;
+        for (; presses < 20 && sr_msgdialog_overlay_active(); presses++) {
+            gui_dialog_render_test_keys();
+            dialog_render_key(SDLK_RETURN);
+            dialog_render_drain_keys();
+            expect(sdl3vk_present_rgba(pixels) == 1, "renderer next: the message is presented again");
+        }
+        expect(presses >= 1 && (strlen(message) < 400u ? presses == 1 : presses > 2),
+               "renderer next: Yes is taken at the end of the message, not before");
+    }
+    expect(msg_ui_frame(cpu, 0u) == 2u && msg_ui_pressed() == (shown ? 1u : 2u),
+           "renderer next: the person's Yes, or No for the question nobody saw");
+    sr_hle_test_osk_slot_reset();
+
+    dialog_render_later_dialogs(cpu, pixels);
+}
+
+/* Six saves and a toast in a 480x272 window (#5931): the list is drawn whole and waits, and so do
+ * the dialogs after it.
+ * MUTANT: the toast's room is not taken from the list's rows -- its panel leaves the window. */
+void gui_dialog_render_test_toast(const char *text);
+static void dialog_render_list_under_toast(CpuState *cpu) {
+    static const char root[] = HLE_BUILD_ROOT "/hle_dialog_toast";
+    static const char *const listed[] = { "SLOT1", "SLOT2", "SLOT3", "SLOT4", "SLOT5", "SLOT6", NULL };
+    static uint32_t pixels[480u * 272u];
+    int count = 0, w = 0, h = 0;
+    SDL_Window **windows = SDL_GetWindows(&count);
+    expect(windows && count == 1 && SDL_SetWindowSize(windows[0], 480, 272) && SDL_SyncWindow(windows[0]) &&
+               sdl3vk_poll() && SDL_GetWindowSizeInPixels(windows[0], &w, &h) && w == 480 && h == 272,
+           "renderer toast: the window is small");
+    SDL_free(windows);
+    /* A present right after a resize may ask for another while the swapchain follows. */
+    for (int again = 0; again < 5 && sdl3vk_present_rgba(pixels) != 1; again++) { }
+    char *old = sdt_root_begin(root);
+    sr_hle_test_register_iofilemgr();
+    for (int i = 0; listed[i]; i++)
+        expect(sdt_plant_list(root, listed[i], "ONE", (time_t)(1100000000 + i)),
+               "renderer toast: synthetic save planted");
+    gui_dialog_render_test_toast("Saved");
+    sr_hle_test_osk_slot_reset();
+    sdt_list(4u /* LISTLOAD */, 1u /* FIRSTLIST */, "", listed);
+    expect(sd_ui_open(cpu) == 2u && sdl3vk_present_rgba(pixels) == 1 && sr_savelist_overlay_active() &&
+               !sr_dialog_ui_draw_failed(),
+           "renderer toast: a list of six saves under a toast is shown and waits");
+    sr_savelist_overlay_abandon();
+    sr_hle_test_osk_slot_reset();
+    sdt_root_end(root, old);
+    dialog_render_later_dialogs(cpu, pixels);
+    gui_dialog_render_test_toast("");
+}
+
+static int test_dialog_renderer_next(void) {
+    char lines[2][512] = { "", "" };
+    for (int i = 1; i <= 60; i++)
+        snprintf(lines[1] + strlen(lines[1]), 16u, "Row %02d%s", i, i < 60 ? "\n" : "?");
+    for (int i = 1; i <= 12; i++)
+        snprintf(lines[0] + strlen(lines[0]), 16u, "Rule %02d%s", i, i < 12 ? "\n" : "?");
+    if (!sdl3vk_init("Synthetic long messages")) {
+        fprintf(stderr, "SKIP message dialog renderer: SDL3/Vulkan window unavailable\n");
+        return 77;
+    }
+    NkUiTextBackend text = nk_ui_text_fixed();
+    text.raster = dialog_render_raster_no_hash;
+    if (!gui_dialog_render_test_start(&text)) {
+        sdl3vk_shutdown();
+        return 1;
+    }
+    CpuState cpu;
+    sr_hle_init();
+    sr_dialog_ui_reset_draw_failed();
+    s_test_gui_on = 1;
+    s_test_dialog_host = 1;
+    dialog_render_then_next(&cpu, lines[0], 1);
+    dialog_render_then_next(&cpu, lines[1], 1);
+    dialog_render_then_next(&cpu, "", 1);
+    dialog_render_then_next(&cpu, "Use item #4?", 0);
+    dialog_render_list_under_toast(&cpu);
+    gui_dialog_render_test_stop();
+    sdl3vk_shutdown();
+    fprintf(stderr, "dialog-renderer msg-next: %d checks, %d failures\n", s_checks, s_failures);
+    return s_failures ? 1 : 0;
+}
+
 /* Use the actual queue and present path, including input polled by the first present and
  * delivered to the dialog afterward. An unread Yes never reaches buttonPressed. */
 static int test_message_dialog_renderer(const char *which) {
     static uint32_t pixels[480u * 272u];
     const int no_glyphs = strcmp(which, "msg-no-glyphs") == 0;
     const int partial_glyphs = strcmp(which, "msg-partial-glyphs") == 0;
-    const int truncated = strcmp(which, "msg-truncated") == 0;
+    if (strcmp(which, "msg-next") == 0) return test_dialog_renderer_next();
     const int complete = strcmp(which, "msg-success") == 0;
-    if (!no_glyphs && !partial_glyphs && !truncated && !complete) return 2;
+    if (!no_glyphs && !partial_glyphs && !complete) return 2;
     if (!sdl3vk_init("Synthetic message dialog")) {
         fprintf(stderr, "SKIP message dialog renderer: SDL3/Vulkan window unavailable\n");
         return 77;
@@ -22364,8 +22496,7 @@ static int test_message_dialog_renderer(const char *which) {
     sr_dialog_ui_reset_draw_failed();
     s_test_gui_on = 1;
     s_test_dialog_host = 1;
-    msg_ui_block(0x2c4u, 0x10u, truncated ? "1\n2\n3\n4\n5\n6\n7\n8\n9\n10\nHidden question?"
-                                           : "Delete this data?");
+    msg_ui_block(0x2c4u, 0x10u, "Delete this data?");
     expect(msg_ui_open(&cpu) == 2u && sr_msgdialog_overlay_active(),
            "renderer message: a default-Yes question opens");
     gui_dialog_render_test_keys();
@@ -22382,8 +22513,8 @@ static int test_message_dialog_renderer(const char *which) {
         dialog_render_drain_keys();
     } else {
         gui_dialog_render_test_keys();
-        expect(!sr_dialog_ui_active() && !sr_dialog_ui_draw_failed(),
-               "renderer message: an unreadable question is abandoned, and only it");
+        expect(!sr_dialog_ui_active() && sr_dialog_ui_draw_failed(),
+               "renderer message: fonts that cannot draw Yes and No fail the display");
         expect(gui_pause_busy_reason() == 0, "renderer message: unreadable question releases pause");
         s_test_gui_buttons = NK_PSP_BTN_START_BIT;
         sr_ctrl_sample();
@@ -22395,7 +22526,6 @@ static int test_message_dialog_renderer(const char *which) {
            complete ? "renderer message: a fresh Return after the full present answers Yes"
                     : "renderer message: the unreadable question returns No like Circle");
     sr_hle_test_osk_slot_reset();
-    if (truncated) dialog_render_later_dialogs(&cpu, pixels);
     gui_dialog_render_test_stop();
     sdl3vk_shutdown();
     fprintf(stderr, "dialog-renderer %s: %d checks, %d failures\n", which, s_checks, s_failures);
@@ -22483,7 +22613,7 @@ static int test_dialog_renderer(const char *which) {
         dialog_render_drain_keys();
     }
     if (!deletes) {
-        expect(!sr_dialog_ui_active() && sr_dialog_ui_draw_failed() == terminal,
+        expect(!sr_dialog_ui_active() && sr_dialog_ui_draw_failed(),
                "renderer dialog: losing the confirmation abandons the dialog");
         expect(gui_pause_busy_reason() == (terminal ? SR_PAUSE_REFUSED_STOPPING : 0),
                "renderer dialog: pause reports the renderer stop after terminal loss");
@@ -87150,6 +87280,7 @@ static int hle_selftest_main(int argc, char **argv) {
     test_savedata_older_parameter_versions();
     test_msg_dialog_answer_field();
     test_msg_dialog_in_window();
+    test_long_message_stick();
     test_gamedata_install_notice_in_window();
     test_msg_dialog_abort_sequence();
     test_msg_dialog_abort_without_update();
