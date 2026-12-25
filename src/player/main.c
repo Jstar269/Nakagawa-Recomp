@@ -3945,6 +3945,7 @@ static void player_ui_nk_apply_action(PlayerRun *run, PlayerApp *app,
         if (app->launch_pending && app->stick_move_active) app->stick_move_cancel_requested = true;
         return;
     }
+    if (action->kind == PLAYER_UI_ACTION_ERROR_RETRY && player_app_open_error_folder(app)) return;
     if (action->kind == PLAYER_UI_ACTION_ERROR_RETRY) {
         /* Restart game or Try again: the same launch and build the Library
            runs. A game that has left the library returns there. */
@@ -6705,8 +6706,7 @@ static void player_start_prerequisite_operation(PlayerApp *app) {
         return;
     }
     if (!package_builder_find_cli(app->install_root, cli_path, sizeof(cli_path))) {
-        player_app_prereq_fail(app, "CLI_NOT_FOUND",
-            "The packaged source/tools folder could not be located. Repair the release source folder, then retry.");
+        player_app_prereq_fail(app, "CLI_NOT_FOUND", NULL); /* its card has its own sentence */
         return;
     }
     /* The build tools' log goes to the one logs folder (#2003). */

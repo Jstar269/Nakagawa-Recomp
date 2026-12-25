@@ -10407,6 +10407,7 @@ static void test_queue_start_during_setup(PlayerApp *app, const char *user_root,
             assert(strcmp(app->last_error.error_code, "SPAWN_FAILED") == 0);
             /* The queue's own Resume starts it again, not the card (#5056). */
             assert(player_error_retry_label(&app->last_error) == NULL);
+            assert(player_error_offers_report(&app->last_error));
             assert(test_remove_tree(log_path));
         }
         assert(app->last_error.message[0] && app->last_error.recovery_action_label[0]);
@@ -10626,6 +10627,7 @@ static void test_build_queue_tool_download(PlayerApp *app, const char *user_root
     assert(!app->build_session.is_building && app->active_view == VIEW_ERROR);
 #if defined(_WIN32) || defined(_WIN64)
     assert(strcmp(app->last_error.error_code, "PREREQUISITE_MANIFEST_INVALID") == 0);
+    assert(player_error_offers_report(&app->last_error)); /* #5056 */
 #else
     assert(strcmp(app->last_error.error_code, "BUILD_TOOLCHAIN_MISSING") == 0);
 #endif
@@ -10930,6 +10932,9 @@ static void test_build_queue_tool_download(PlayerApp *app, const char *user_root
         player_app_set_view(app, VIEW_LIBRARY);
         assert(!player_app_start_package_build(app, 3));
         assert(strcmp(app->last_error.error_code, "SPAWN_FAILED") == 0);
+        /* "Report it" is a button too, and nothing here opens a folder. */
+        assert(player_error_offers_report(&app->last_error));
+        assert(!player_app_open_error_folder(app) && !app->request_open_folder);
         assert(player_error_retry_label(&app->last_error) != NULL);
         assert(app->last_error.retry == PLAYER_ERROR_RETRY_BUILD);
         assert(strcmp(app->last_error.subject_disc_id, app->games[3].disc_id) == 0);
@@ -10949,6 +10954,7 @@ static void test_build_queue_tool_download(PlayerApp *app, const char *user_root
         memset(&app->last_error, 0, sizeof(app->last_error));
         assert(!player_app_start_android_export(app, 3));
         assert(strcmp(app->last_error.error_code, "SPAWN_FAILED") == 0);
+        assert(player_error_offers_report(&app->last_error));
         assert(player_error_retry_label(&app->last_error) == NULL);
         assert(nk_remove_utf8(app->android_export.apk_path) == 0);
         memset(&app->android_export, 0, sizeof(app->android_export));
@@ -30532,8 +30538,23 @@ static void test_replaced_pick_again_card_opens_no_picker(void) {
     app->prerequisites.phase = PLAYER_PREREQ_DOWNLOAD;
     player_app_prereq_fail(app, "CLI_NOT_FOUND", NULL);
     assert(app->active_view == VIEW_ERROR && !app->last_error.pick_again);
+    /* #5056: the download's card can be reported for the game it was for, not without one. */
+    assert(!player_error_offers_report(&app->last_error));
     player_app_error_recover(app);
     assert(app->active_view == VIEW_PREREQ_CONSENT && !app->request_file_picker);
+
+    /* #5056: the list of build tools gone bad under a download says what a build's card says,
+       with the loader's own line in the details. Failing before: that line was the message. */
+    app->prerequisites.phase = PLAYER_PREREQ_DOWNLOAD;
+    snprintf(app->prerequisites.disc_id, sizeof(app->prerequisites.disc_id), "TEST00042");
+    player_app_prereq_fail(app, "PREREQUISITE_MANIFEST_INVALID",
+                           "PREREQUISITE_MANIFEST_INVALID: artifacts list is missing.");
+    assert(strstr(app->last_error.message, "Install it again") != NULL);
+    assert(strstr(app->last_error.message, "PREREQUISITE_") == NULL);
+    assert(strstr(app->last_error.details, "artifacts list is missing") != NULL);
+    assert(player_error_offers_report(&app->last_error));
+    player_app_error_recover(app);
+    assert(app->active_view == VIEW_PREREQ_CONSENT);
     free(app);
 }
 
@@ -43589,6 +43610,9 @@ int main(int argc, char **argv) {
         assert(strstr(capp->last_error.details, "NK_INSTALL_ROOT") != NULL);
         assert(strstr(capp->last_error.details, "source checkout") != NULL);
         assert(strstr(capp->last_error.details, "nk_cli.py") != NULL);
+        /* #5056: a build's card about Nakagawa's own files can be reported, for its game. */
+        assert(player_error_offers_report(&capp->last_error));
+        assert(strcmp(capp->last_error.subject_iso_path, capp->games[0].iso_path) == 0);
 
         /* 21c: back in the checkout, an empty PATH requests consent before
            any prerequisite download or child process starts. */
@@ -44283,6 +44307,15 @@ int main(int argc, char **argv) {
         assert(strstr(rooted->last_error.message, "move the folders named in the details") !=
                NULL);
         assert(strstr(rooted->last_error.details, root) != NULL);
+        /* #5056: Open data folder asks for that folder, and the card stays with its steps. */
+        if (nk_platform_host_kind() != NK_HOST_ANDROID) {
+            const char *open_label = player_error_retry_label(&rooted->last_error);
+            assert(open_label != NULL && strcmp(open_label, "Open data folder") == 0);
+            assert(player_app_open_error_folder(rooted) && rooted->request_open_folder);
+            assert(strstr(rooted->last_error.details, rooted->requested_open_path) != NULL);
+            assert(rooted->active_view == VIEW_ERROR);
+            rooted->request_open_folder = false;
+        }
         /* Android always has this layout, in storage the player can't open, so its card names
            no step (#5258 review). Failing before: it said to move the folders too. */
         assert(strcmp(rooted->last_error.message,
@@ -44345,6 +44378,7 @@ int main(int argc, char **argv) {
         assert(data_unresolved && config_unresolved);
         assert(unnamed->active_view == VIEW_ERROR);
         assert(strcmp(unnamed->last_error.error_code, "FACTORY_RESET_UNVERIFIED_ROOT") == 0);
+        assert(player_error_retry_label(&unnamed->last_error) == NULL);
         assert(unnamed->last_error.details[0] == '\0');
         assert(strcmp(unnamed->last_error.message,
                       NK_UI_STR(ERROR_FACTORY_RESET_UNVERIFIED_NO_FOLDER_MESSAGE)) == 0);

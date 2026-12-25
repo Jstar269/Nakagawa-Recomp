@@ -842,9 +842,11 @@ typedef enum {
                                          library (player_app_delete_kept_homebrew) */
     PLAYER_ERROR_RETRY_WITHOUT_PACK,  /* "Play without the pack": launch subject_disc_id once with
                                          its texture pack left out; the stored choice is kept */
-    PLAYER_ERROR_RETRY_WITHOUT_SAVES  /* "Start without these saves" (#2744): launch
+    PLAYER_ERROR_RETRY_WITHOUT_SAVES, /* "Start without these saves" (#2744): launch
                                          subject_disc_id again, leaving the old save folders the
                                          card names (leave_out_saves) out of the first move */
+    PLAYER_ERROR_RETRY_OPEN_DATA_FOLDER /* "Open data folder" (#5056): show the data folder in
+                                         use in a file manager; the card stays, and needs no game */
 } PlayerErrorRetry;
 
 typedef struct {
@@ -2345,12 +2347,15 @@ bool player_error_leads_with_message(const ErrorState *error);
    when the card leads with its sentence, else nothing. A card that keeps its code and steps
    in Copy details only (card_without_details) shows nothing there. */
 const char *player_error_card_details(const ErrorState *error);
-/* "Restart game", "Try again", or NULL when the card has no retry action. */
+/* "Restart game", "Try again", "Open data folder", or NULL when the card has no such button. */
 const char *player_error_retry_label(const ErrorState *error);
 /* Run the card's retry action. False when it has none or its game is gone.
    Restart game asks for the launch (player_app_request_launch); Try again
    starts the build. */
 bool player_app_retry_from_error(PlayerApp *app);
+/* The card's Open data folder, which is about no game and so no retry: asks for the data folder
+   its details name and leaves the card up. False when the card has no such button. */
+bool player_app_open_error_folder(PlayerApp *app);
 /* The report Copy details puts on the clipboard: version, problem, code, game,
    disc ID and version, stage, details, log file, the system, the renderer,
    the package check and the last runtime boot events. The user's profile
