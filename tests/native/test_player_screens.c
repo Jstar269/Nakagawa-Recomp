@@ -5837,7 +5837,8 @@ static void test_settings_pages(void) {
                                  PLAYER_UI_ID_ENHANCED_PART(PLAYER_PART_FILTERING),
                                  PLAYER_PART_FILTERING, "Texture filtering", "16x"),
           "with the library Authentic the parts keep their values");
-    CHECK(dump_flow_case_sized(FLOW_SETTINGS_ACE_TITLE, 1600, 1200, dump, sizeof(dump)) &&
+    /* Tall enough for every row of a game's Picture tab, HDR output and Render scale included. */
+    CHECK(dump_flow_case_sized(FLOW_SETTINGS_ACE_TITLE, 1600, 1300, dump, sizeof(dump)) &&
               dump_says(dump, enhanced_title_lead) &&
               strstr(dump, "Library (16x)") != NULL &&
               strstr(dump, "Library (Enhanced)") != NULL &&
@@ -9554,9 +9555,11 @@ static void test_enhanced_walk_at_every_text_size(void) {
     for (size_t g = 0u; g < sizeof(pages) / sizeof(pages[0]); ++g) {
         for (size_t w = 0u; w < sizeof(windows) / sizeof(windows[0]); ++w) {
             for (int tab = 0; tab < PLAYER_UI_ENHANCED_GROUP_COUNT; ++tab) {
-                /* The stops from the tab down to Back, then the two rows above the strip. */
-                NkUiId stops[16];
-                const char *names[16];
+                /* The stops from the tab down to Back (the tab, its parts, at most two rows more and
+                   Back), then the two rows above the strip. */
+                enum { MAX_STOPS = 1 + sizeof(k_enhanced_shown[0].parts) / sizeof(int) + 2 + 1 };
+                NkUiId stops[MAX_STOPS];
+                const char *names[MAX_STOPS];
                 int count = 0;
                 NkUiViewport viewport = launcher_viewport(windows[w].w, windows[w].h, 1.0f);
                 NkUiScale scale;
