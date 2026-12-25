@@ -49,6 +49,28 @@ PROFILE_TOOL_LAUNCH = (
 )
 
 
+#: The build fixture's clock (#6053). A run of make compares file times, and the computer's clock can be set
+#: back by a second or two between two of them: a file is then "in the future" or older than what it was made
+#: from, and make rightly builds it again. So each recipe of the fixture gives what it made the next time
+#: of a counter, all of them long past. The times then follow the order the work was done in, whatever
+#: the clock does. A file that something touches out of turn has the computer's time, newer than all of
+#: these, and still causes the rebuild that the tests refuse.
+TICK_TOOL = "tick.py"
+TICK_START = 1_000_000_000   # 2001-09-09, before any computer's clock today
+TICK_SECONDS = 10            # coarser than any file system's times
+TICK_SOURCE = f"""\
+import os, sys
+with open("ticks", "ab") as count:
+    count.write(b".")
+    tick = {TICK_START} + {TICK_SECONDS} * count.tell()
+for name in sys.argv[1:]:
+    os.utime(name, (tick, tick))
+"""
+
+#: What GNU Make prints when a file it looks at has a time that has not come yet.
+_CLOCK_MOVED = re.compile(r"modification time .* in the future|Clock skew detected")
+
+
 def _set_mtime_after(path: Path, *references: Path) -> None:
     """Set ``path`` newer than the references without waiting for the clock."""
     latest = path.stat().st_mtime_ns
@@ -274,10 +296,12 @@ class BuildTruthTests(unittest.TestCase):
 
                 $(PROFILE_STAMP):
                 \t"$(PYTHON)" $(PROFILE_RUN) record --output $(PROFILE_MANIFEST) --section runtime --compiler "$(CC)" --entry "PROFILE_FLAGS=$(PROFILE_FLAGS)" --stamp "$@" --stale-glob ".profile-*" $(foreach obj,$(OBJS),--invalidate "$(obj)")
+                \t@"$(PYTHON)" {TICK_TOOL} "$@"
 
                 $(BUILD)/%.o: %.c $(PROFILE_STAMP)
                 \t@echo COMPILE $<
                 \t"$(CC)" $(PROFILE_FLAGS) $(DEPFLAGS) -c $< -o $@
+                \t@"$(PYTHON)" {TICK_TOOL} "$@" "$(@:.o=.d)"
 
                 -include $(PROFILE_STAMP)
                 -include $(OBJS:.o=.d)
@@ -286,9 +310,20 @@ class BuildTruthTests(unittest.TestCase):
             encoding="utf-8",
             newline="\n",
         )
+        (self.root / TICK_TOOL).write_text(TICK_SOURCE, encoding="ascii")
+        self.tick(*(path.name for path in self.root.iterdir() if path.is_file()))
 
     def tearDown(self) -> None:
         self.temp.cleanup()
+
+    def tick(self, *names: str) -> None:
+        """Give files of the fixture the next time of its clock, as its recipes do."""
+        subprocess.run([sys.executable, TICK_TOOL, *names], cwd=self.root, check=True)
+
+    def edit(self, name: str, text: str) -> None:
+        """Change a source of the fixture after everything built so far."""
+        (self.root / name).write_text(text, encoding="ascii")
+        self.tick(name)
 
     def run_make(self, flags: str) -> str:
         env = dict(os.environ)
@@ -311,21 +346,19 @@ class BuildTruthTests(unittest.TestCase):
             for line in output.splitlines()
             if line.startswith("COMPILE ")
         }
-        self.assertEqual(compiled, set(sources), output)
+        clock = _CLOCK_MOVED.search(output)
+        self.assertEqual(
+            compiled, set(sources),
+            f"make says that a file's time has not come yet, so look at the computer's clock first: "
+            f"{clock.group(0)}\n{output}" if clock else output,
+        )
 
     def test_transitive_headers_and_profiles_drive_exact_rebuilds(self) -> None:
         self.assert_compiled(self.run_make("-O0"), "dependent.c", "unrelated.c")
         self.assert_compiled(self.run_make("-O0"))
 
-        (self.root / "inner.h").write_text("#define INNER_TOKEN 2\n", encoding="ascii")
-        _set_mtime_after(self.root / "inner.h", self.root / "build" / "dependent.o")
+        self.edit("inner.h", "#define INNER_TOKEN 2\n")
         self.assert_compiled(self.run_make("-O0"), "dependent.c")
-        # The forced future timestamp proves the dependency edge.  Normalize
-        # the fixture to the newly produced object before the unchanged-build
-        # assertion; otherwise Make would quite correctly see the synthetic
-        # future timestamp again on the next invocation.
-        dependent_obj = self.root / "build" / "dependent.o"
-        os.utime(self.root / "inner.h", ns=(dependent_obj.stat().st_mtime_ns,) * 2)
         self.assert_compiled(self.run_make("-O0"))
 
         self.assert_compiled(self.run_make("-O2"), "dependent.c", "unrelated.c")
@@ -333,12 +366,35 @@ class BuildTruthTests(unittest.TestCase):
         self.assert_compiled(self.run_make("-O0"), "dependent.c", "unrelated.c")
 
         (self.root / "inner.h").rename(self.root / "renamed.h")
-        (self.root / "outer.h").write_text('#include "renamed.h"\n', encoding="ascii")
-        _set_mtime_after(self.root / "outer.h", self.root / "build" / "dependent.o")
+        self.edit("outer.h", '#include "renamed.h"\n')
         self.assert_compiled(self.run_make("-O0"), "dependent.c")
+        self.assert_compiled(self.run_make("-O0"))
 
         manifest = json.loads((self.root / "build" / "profile.json").read_text())
         self.assertEqual(manifest["sections"]["runtime"]["entries"], ["PROFILE_FLAGS=-O0"])
+
+    def test_the_clock_decides_nothing_and_a_needless_rebuild_still_fails(self) -> None:
+        """#6053: every time make compares in the fixture is the fixture's own, in the order of the work, so a
+        clock that is set back can't cause a rebuild. A build that touches the profile once more does, and
+        is refused; and where a file's time has not come yet, the failure names the clock first."""
+        self.assert_compiled(self.run_make("-O0"), "dependent.c", "unrelated.c")
+        build = self.root / "build"
+        (stamp,) = build.glob(".profile-*")
+        made = [build / f"{stem}{suffix}" for stem in ("dependent", "unrelated") for suffix in (".o", ".d")]
+        given = [path for path in self.root.iterdir() if path.is_file() and path.name != "ticks"]
+        last_given = max(path.stat().st_mtime for path in given)
+        self.assertLess(TICK_START, min(path.stat().st_mtime for path in given))
+        self.assertLess(last_given, stamp.stat().st_mtime)
+        for path in made:
+            self.assertLess(stamp.stat().st_mtime, path.stat().st_mtime, path.name)
+            self.assertLess(path.stat().st_mtime, TICK_START + 100 * TICK_SECONDS, path.name)
+
+        for ahead, words in ((0, "COMPILE"), (3600, "look at the computer's clock first")):
+            with self.subTest(ahead=ahead):
+                now = time.time() + ahead
+                os.utime(stamp, (now, now))
+                with self.assertRaisesRegex(AssertionError, words):
+                    self.assert_compiled(self.run_make("-O0"))
 
     def test_repository_rules_do_not_keep_manager_object_lists(self) -> None:
         makefile = read_makefile(ROOT)
