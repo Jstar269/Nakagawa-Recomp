@@ -12235,9 +12235,17 @@ static void test_net_apctl_lifecycle_without_network(void) {
     expect(resolver_test_start_inet_stack(), "Apctl: the offline utility, Net and Inet startup");
     const uint32_t pool = sr_hle_test_net_pool_uid();
     expect(net_call(NID_APCTL_ADD, HANDLER_A, 0, 0, 0, 0) == SCE_KERNEL_ERROR_NOT_IMPLEMENTED &&
-               net_call(NID_APCTL_DEL, 0, 0, 0, 0, 0) == SCE_KERNEL_ERROR_NOT_IMPLEMENTED &&
-               sr_hle_test_unmodelled_stops() == stops + 3u,
-           "Apctl: AddHandler and DelHandler before Init stop by name");
+               sr_hle_test_unmodelled_stops() == stops + 2u,
+           "Apctl: AddHandler before Init stops by name");
+    /* MUTANT: DelHandler outside an initialized library stops the run -- a game's cleanup ends it. */
+    memset(log, 0, sizeof(log));
+    capturing = hle_data_stderr_capture_begin(&capture, &saved_fd);
+    const uint32_t early_del = net_call(NID_APCTL_DEL, 0, 0, 0, 0, 0);
+    if (capturing) hle_data_stderr_capture_end(capture, saved_fd, log, sizeof(log));
+    expect(early_del == 0x80010086u && sr_hle_test_unmodelled_stops() == stops + 2u &&
+               capturing && apctl_capture_contains(log, "sceNetApctlDelHandler (NID 0x5963991b): outside an "
+                                                        "initialized sceNetApctl returns 0x80010086"),
+           "Apctl: DelHandler before Init returns a named error and the run goes on");
     expect(net_call(NID_RESOLVER_INIT, 0, 0, 0, 0, 0) == 0u, "Apctl: the resolver starts first");
 
     /* PSP evidence #4323, case 205 (PSP-3000, 6.61, WLAN on, disconnected, Resolver first):
@@ -21910,13 +21918,50 @@ static bool dialog_render_raster_no_hash(void *user, int font, int px, uint32_t 
     return dialog_render_raster(user, font, px, glyph, out);
 }
 
+/* After a question that could not be shown whole, an ordinary question and a save list are drawn
+ * and wait for the person as before. */
+static void dialog_render_later_dialogs(CpuState *cpu, const uint32_t *pixels) {
+    static const char root[] = HLE_BUILD_ROOT "/hle_dialog_later";
+    static const char *const listed[] = { "SLOT1", "SLOT2", NULL };
+    s_test_gui_buttons = 0u;
+    sr_ctrl_sample();
+    msg_ui_block(0x2c4u, 0x10u, "Delete this data?");
+    expect(msg_ui_open(cpu) == 2u && sr_msgdialog_overlay_active(), "renderer later: a question opens");
+    gui_dialog_render_test_keys();
+    expect(sdl3vk_present_rgba(pixels) == 1 && msg_ui_frame(cpu, 0u) == 2u &&
+               sr_msgdialog_overlay_active() && !sr_dialog_ui_msg_awaiting_draw(),
+           "renderer later: the question is shown and waits for the person");
+    dialog_render_key(SDLK_RETURN);
+    dialog_render_drain_keys();
+    expect(msg_ui_frame(cpu, 0u) == 2u && msg_ui_pressed() == 1u && msg_ui_frame(cpu, 0u) == 3u,
+           "renderer later: the person's Yes is the answer");
+    sr_hle_test_osk_slot_reset();
+
+    char *old = sdt_root_begin(root);
+    sr_hle_test_register_iofilemgr();
+    expect(sdt_plant_list(root, "SLOT1", "ONE", (time_t)1100000000) &&
+               sdt_plant_list(root, "SLOT2", "TWO", (time_t)1500000000),
+           "renderer later: synthetic saves planted");
+    sdt_list(4u /* LISTLOAD */, 1u /* FIRSTLIST */, "", listed);
+    expect(sd_ui_open(cpu) == 2u && sr_savelist_overlay_active(), "renderer later: a save list opens");
+    gui_dialog_render_test_keys();
+    expect(sdl3vk_present_rgba(pixels) == 1 && sd_ui_frame(cpu, 0u) == 2u && sr_savelist_overlay_active(),
+           "renderer later: the save list is shown and waits for the person");
+    dialog_render_key(SDLK_DOWN);
+    dialog_render_key(SDLK_RETURN);
+    dialog_render_drain_keys();
+    expect(sd_ui_frame(cpu, 0u) == 2u && sd_ui_frame(cpu, 0u) == 3u && !strcmp(sdt_loaded(), "TWO"),
+           "renderer later: the row the person chose is loaded");
+    sr_hle_test_osk_slot_reset();
+    sdt_root_end(root, old);
+}
+
 /* One message the display can or cannot show never decides the next (#5931): 12 lines, 60 lines
  * and no text wait and are answered by the person; a character the fonts lack closes its own
  * question alone. After each an ordinary question and a save list are drawn and wait.
  * MUTANT: gui_dialog_draw_result latches for every result but DRAWN -- the next question is
  * answered at once. MUTANT: dialog_track requires a line of a question without text. */
 static void dialog_render_then_next(CpuState *cpu, const char *message, int shown) {
-    static const char *const listed[] = { "SLOT1", NULL };
     static uint32_t pixels[480u * 272u];
     sr_hle_test_osk_slot_reset();
     msg_ui_block(0x2c4u, 0x10u, message);
@@ -21940,22 +21985,10 @@ static void dialog_render_then_next(CpuState *cpu, const char *message, int show
            "renderer next: the person's Yes, or No for the question nobody saw");
     sr_hle_test_osk_slot_reset();
 
-    msg_ui_block(0x2c4u, 0x10u, "Delete this data?");
-    expect(msg_ui_open(cpu) == 2u && sdl3vk_present_rgba(pixels) == 1 && sr_msgdialog_overlay_active() &&
-               !sr_dialog_ui_msg_awaiting_draw() && msg_ui_frame(cpu, 0u) == 2u &&
-               msg_ui_pressed() == 0x5a5a5a5au,
-           "renderer next: an ordinary question after it is drawn and waits");
-    sr_msgdialog_overlay_abandon();
-    sr_hle_test_osk_slot_reset();
-    sdt_list(4u /* LISTLOAD */, 1u /* FIRSTLIST */, "", listed);
-    expect(sd_ui_open(cpu) == 2u && sdl3vk_present_rgba(pixels) == 1 && sr_savelist_overlay_active(),
-           "renderer next: a save list after it is drawn and waits");
-    sr_savelist_overlay_abandon();
-    sr_hle_test_osk_slot_reset();
+    dialog_render_later_dialogs(cpu, pixels);
 }
 
 static int test_dialog_renderer_next(void) {
-    static const char root[] = HLE_BUILD_ROOT "/hle_dialog_renderer_next";
     char lines[2][512] = { "", "" };
     for (int i = 1; i <= 60; i++)
         snprintf(lines[1] + strlen(lines[1]), 16u, "Row %02d%s", i, i < 60 ? "\n" : "?");
@@ -21971,11 +22004,8 @@ static int test_dialog_renderer_next(void) {
         sdl3vk_shutdown();
         return 1;
     }
-    char *old = sdt_root_begin(root);
     CpuState cpu;
-    expect(sdt_plant_list(root, "SLOT1", "ONE", (time_t)1100000000), "renderer next: synthetic save planted");
     sr_hle_init();
-    sr_hle_test_register_iofilemgr();
     sr_dialog_ui_reset_draw_failed();
     s_test_gui_on = 1;
     s_test_dialog_host = 1;
@@ -21983,7 +22013,6 @@ static int test_dialog_renderer_next(void) {
     dialog_render_then_next(&cpu, lines[1], 1);
     dialog_render_then_next(&cpu, "", 1);
     dialog_render_then_next(&cpu, "Use item #4?", 0);
-    sdt_root_end(root, old);
     gui_dialog_render_test_stop();
     sdl3vk_shutdown();
     fprintf(stderr, "dialog-renderer msg-next: %d checks, %d failures\n", s_checks, s_failures);
@@ -22034,7 +22063,7 @@ static int test_message_dialog_renderer(const char *which) {
     } else {
         gui_dialog_render_test_keys();
         expect(!sr_dialog_ui_active() && sr_dialog_ui_draw_failed(),
-               "renderer message: an unreadable question is abandoned");
+               "renderer message: fonts that cannot draw Yes and No fail the display");
         expect(gui_pause_busy_reason() == 0, "renderer message: unreadable question releases pause");
         s_test_gui_buttons = NK_PSP_BTN_START_BIT;
         sr_ctrl_sample();
@@ -23369,6 +23398,7 @@ extern int sr_hle_test_memstick_running(uint64_t *free_clusters);
 extern int sr_hle_test_memstick_walked(uint64_t *free_clusters);
 extern void sr_hle_test_memstick_running_due(uint32_t ms);
 extern void sr_hle_test_set_memstick_walk_hook(void (*hook)(void));
+extern void sr_hle_test_set_memstick_unlistable(const char *name);
 static uint32_t ms_running_random(uint32_t *state) {
     *state ^= *state << 13;
     *state ^= *state >> 17;
@@ -23513,6 +23543,38 @@ static void test_memstick_running_free_matches_a_walk(void) {
                       : "a file that vanishes during the walk counts for nothing");
         sr_hle_test_set_memstick_walk_hook(NULL);
     }
+
+    /* A folder that cannot be listed counts for nothing and is named once: one such folder must
+     * not refuse every save and every growing write. The stick folder itself stays an error.
+     * MUTANT: the walk fails on the folder -- the query answers a host I/O error. */
+    snprintf(path, sizeof path, "%s/KEEP/LOCKED", root);
+    nk_platform_mkdir_p(path);
+    snprintf(path, sizeof path, "%s/KEEP/LOCKED/IN.BIN", root);
+    expect(sdt_write(path, "x", 1u), "the folder that cannot be listed holds a file");
+    snprintf(path, sizeof path, "%s/KEEP/ONE.BIN", root);
+    expect(sdt_write(path, "x", 1u), "and there is a file beside it");
+    sr_hle_test_set_memstick_unlistable("LOCKED");
+    {
+        FILE *capture;
+        int saved_fd;
+        char log[2048] = {0};
+        const int capturing = hle_data_stderr_capture_begin(&capture, &saved_fd);
+        const int first = io_memstick_capacity(info);
+        const uint32_t shown = info[1];
+        const int second = io_memstick_capacity(info);
+        const int admits = io_memstick_card_admits(0u, 1u, NULL, NULL);
+        sr_hle_test_set_memstick_card_clusters(0u);
+        const uint32_t saved = sdt_full_save("NEWSAVE");
+        if (capturing) hle_data_stderr_capture_end(capture, saved_fd, log, sizeof(log));
+        expect(first && shown == 3u && second && admits == 1 && saved == 0u,
+               "a folder that cannot be listed is left out: a query answers, a write and a SAVE land");
+        const char *named = strstr(log, "LOCKED\" could not be read");
+        expect(capturing && named && !strstr(named + 1, "LOCKED\" could not be read"),
+               "and the log names its path once");
+    }
+    sr_hle_test_set_memstick_unlistable("hle_memstick_running");
+    expect(!io_memstick_capacity(info), "a stick folder that cannot be listed itself is still an error");
+    sr_hle_test_set_memstick_unlistable(NULL);
 
     sr_hle_test_set_memstick_card_clusters(0u);
     s_det_clock = saved_det_clock;

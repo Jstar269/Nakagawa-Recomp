@@ -1418,6 +1418,9 @@ struct PlayerApp {
     bool online_play_list_live;     /* the downloaded list, not the shipped copy */
     bool online_play_list_downloadable; /* this build has a transport for it (main.c, at start) */
     bool online_play_list_busy;     /* a download is running */
+    /* What the server said of how many people play (main.c, #5842); NULL while Online play is
+       off or its card did not say so. */
+    const NkAdhocCountBoard *online_counts;
     /* The console ID the page shows (main.c reads it on opening the page), and the last
        New console ID's result. */
     char online_play_console_id[24];
@@ -1441,6 +1444,9 @@ struct PlayerApp {
     /* A named boundary before first_frame, while the title process can still be alive. */
     char startup_stop[sizeof(((GameRecord *)0)->last_startup_stop)];
     bool startup_stop_open_page;
+    /* The last SEMANTIC_BOUNDARY code before the first frame. The runtime writes such a line for
+       an error it returns to the game too, so it names the stop only once the run has failed. */
+    char startup_reason[sizeof(((GameRecord *)0)->last_startup_stop)];
     bool stalled_game_notice_visible;
     bool stalled_game_notice_dismissed;
     bool stalled_game_notice_raise_requested;
@@ -2308,7 +2314,7 @@ typedef struct {
     const char *title_name;
     const char *disc_id;
     const char *disc_version;
-    const char *version;      /* "v0.0.4 (commit 3efc890)" */
+    const char *version;      /* "v0.1.0 (commit 3efc890)" */
     const char *platform;     /* player_platform_name() */
     const char *problem;      /* the named boundary or stop code; "" from a title page */
 } PlayerReportFacts;
@@ -3999,7 +4005,8 @@ void player_app_set_developer_mode(PlayerApp *app, bool on);
    Online play off at once and, while a game runs, ends its connection (SR_ADHOC_OFF_FILE). */
 void player_app_set_online_play(PlayerApp *app, bool on);
 /* The version of what the Online play card says is sent. It goes up when the card names something
-   new, and an answer to an older card no longer counts. 2: Nakagawa's mark on the name (#5842). */
+   new, and an answer to an older card no longer counts. 2: Nakagawa's mark on the name
+   and the player count (#5842). */
 #define PLAYER_ONLINE_PLAY_CARD 2
 /* Opens the card for the server in use when the answer on file is to an older card. True once,
    then false, in later sessions too; false when there is nothing new to ask. */
@@ -4016,6 +4023,9 @@ void player_app_online_play_not_now(PlayerApp *app);
 bool player_app_set_online_play_port_offset(PlayerApp *app, const char *text);
 /* Whether the settings let a game launched now connect: on, with consent for the server. */
 bool player_app_online_play_consented(const PlayerSettings *settings);
+/* Whether the server may be asked how many people play (#5842): Online play is on, and this build
+   can ask. */
+bool player_app_online_counts_allowed(const PlayerApp *app);
 /* Local play (#4085, Experimental): a home network's devices play together, one hosting the
    room (src/core/nk_adhoc_lan_host.h) and the others joining it by its address. Its consent
    card (VIEW_ONLINE_PLAY_CARD with local_play_card set) is the only way to turn it on and names
@@ -4059,7 +4069,8 @@ void player_dev_log_add(PlayerApp *app, const char *source, const char *fmt, ...
 size_t player_dev_log_count(const PlayerApp *app);
 const char *player_dev_log_line(const PlayerApp *app, size_t index); /* 0 = oldest */
 /* Replaces the profile path (both slash styles, case-insensitive) with
-   %USERPROFILE% and the user name, as a whole word, with <user>. profile or
+   %USERPROFILE%, the user name, as a whole word, with <user>, and the sound
+   device names quoted on an "audio:" line with <device>. profile or
    user may be NULL or empty. Returns false when out was too small (out is
    still terminated). */
 bool player_dev_log_redact(const char *in, const char *profile, const char *user,

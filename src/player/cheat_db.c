@@ -812,7 +812,7 @@ bool nk_cheat_panel_set(NkCheatPanel *panel, size_t index, bool on, char *error,
     char status[160] = "";
     char *text;
     size_t length;
-    uint8_t was;
+    uint8_t *was;
     if (error && error_size > 0u) error[0] = '\0';
     if (!panel || !panel->set || index >= panel->count || !nk_cheats_info(panel->set, index, &info)) {
         if (error && error_size > 0u) snprintf(error, error_size, "That cheat is not in the list.");
@@ -825,14 +825,24 @@ bool nk_cheat_panel_set(NkCheatPanel *panel, size_t index, bool on, char *error,
         }
         return false;
     }
-    was = panel->on[index];
-    panel->on[index] = on ? 1u : 0u;
+    was = (uint8_t *)malloc(panel->count);
+    if (!was) {
+        if (error && error_size > 0u) snprintf(error, error_size, "The choice could not be saved (out of memory).");
+        return false;
+    }
+    memcpy(was, panel->on, panel->count);
+    /* A choice names a cheat by its key, so a cheat the file lists twice is one choice. */
+    for (size_t i = 0u; i < panel->count; i++) {
+        NkCheatInfo row;
+        if (i == index || (nk_cheats_info(panel->set, i, &row) && row.key == info.key)) panel->on[i] = on ? 1u : 0u;
+    }
     length = nk_cheats_choices_text(panel->set, panel->on, panel->count, NULL, 0u);
     text = (char *)malloc(length + 1u);
     if (!text || nk_cheats_choices_text(panel->set, panel->on, panel->count, text, length + 1u) != length ||
         write_atomic(panel->choices, text, length, true, status, sizeof(status)) != NK_CHEAT_DB_OK) {
         free(text);
-        panel->on[index] = was;
+        memcpy(panel->on, was, panel->count);
+        free(was);
         if (error && error_size > 0u) {
             snprintf(error, error_size, "The choice could not be saved (%s).",
                      status[0] ? status : "out of memory");
@@ -840,6 +850,7 @@ bool nk_cheat_panel_set(NkCheatPanel *panel, size_t index, bool on, char *error,
         return false;
     }
     free(text);
+    free(was);
     panel_load(panel, panel->disc_id);
     return true;
 }
