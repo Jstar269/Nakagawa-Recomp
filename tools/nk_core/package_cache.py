@@ -2605,7 +2605,7 @@ class ObjectCache:
         except OSError:
             return False
         data = memoryview(stored)[_OBJECT_CACHE_HEADER_BYTES:]
-        header = _OBJECT_CACHE_HEADER % sha256_bytes(data).encode("ascii")
+        header = _OBJECT_CACHE_HEADER % hashlib.sha256(data).hexdigest().encode("ascii")
         if not data or stored[:_OBJECT_CACHE_HEADER_BYTES] != header:
             self.damaged += 1
             try:
@@ -2654,10 +2654,10 @@ class ObjectCache:
         except OSError:
             return []
         found: list[Path] = []
-        for shard in self.root.iterdir():
+        for shard in self._listing(self.root):
             if not _OBJECT_CACHE_SHARD_RE.fullmatch(shard.name) or not self._is_folder(shard):
                 continue
-            for entry in shard.iterdir():
+            for entry in self._listing(shard):
                 if (
                     any(name.fullmatch(entry.name) for name in names)
                     and entry.name.startswith(shard.name)
@@ -2666,6 +2666,14 @@ class ObjectCache:
                 ):
                     found.append(entry)
         return found
+
+    @staticmethod
+    def _listing(folder: Path) -> list[Path]:
+        """What the folder holds; nothing when it cannot be listed."""
+        try:
+            return list(folder.iterdir())
+        except OSError:
+            return []
 
     @staticmethod
     def _is_folder(path: Path) -> bool:

@@ -3757,6 +3757,32 @@ class ObjectCacheTests(unittest.TestCase):
             utime.assert_called_once()
             self.assertEqual(destination.read_bytes(), source.read_bytes())
 
+    def test_a_folder_that_cannot_be_listed_counts_as_empty(self) -> None:
+        """The cache's own folder, or one inside it: cleanup and size go on with the others."""
+        listed = Path.iterdir
+        with tempfile.TemporaryDirectory() as scratch:
+            cache = package_cache.ObjectCache(Path(scratch) / "objects")
+            source = Path(scratch) / "a.o"
+            source.write_bytes(b"object bytes")
+            closed, readable = (cache.path_for(digit * 64) for digit in "12")
+            for digit in "12":
+                self.assertTrue(cache.store(digit * 64, source))
+            size = readable.stat().st_size
+
+            def refuse(folder: Path) -> Any:
+                def iterdir(path: Path) -> Any:
+                    if path == folder:
+                        raise PermissionError(13, "Permission denied")
+                    return listed(path)
+                return mock.patch.object(Path, "iterdir", iterdir)
+
+            with refuse(cache.root):
+                self.assertEqual((cache.entries(), cache.size(), cache.prune(0), cache.clear()), ([], 0, 0, 0))
+            with refuse(closed.parent):
+                self.assertEqual((cache.entries(), cache.size()), ([readable], size))
+                self.assertEqual(cache.prune(0), 1)
+            self.assertEqual(cache.entries(), [closed])
+
     def test_an_object_is_on_the_disk_before_it_has_its_name(self) -> None:
         with tempfile.TemporaryDirectory() as scratch:
             cache = package_cache.ObjectCache(Path(scratch) / "objects")

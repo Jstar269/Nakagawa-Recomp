@@ -2430,6 +2430,22 @@ class CompileObjectReuseTests(unittest.TestCase):
         zeros(libraries.entries()[0])
         self.assertIn("OBJECT_CACHE: replacing 2 damaged objects\n", compile("both"))
 
+    def test_a_cache_folder_that_cannot_be_listed_never_fails_a_compiled_build(self) -> None:
+        returncode, log = self.compile("one")
+        self.assertEqual(returncode, 0, log)
+        listed = Path.iterdir
+
+        def refused(path: Path):
+            if path == self.cache.root:
+                raise PermissionError(13, "Permission denied")
+            return listed(path)
+
+        with mock.patch.object(Path, "iterdir", refused):
+            returncode, log = self.compile("two", opt="-O2")
+        self.assertEqual(returncode, 0, log)
+        self.assertIn("OBJECT_CACHE: stored 2 objects, pruned 0", log)
+        self.assertTrue((self.root / "two" / "out.txt").is_file())
+
     def test_keys_are_taken_concurrently_when_make_runs_one_job(self) -> None:
         # A key only preprocesses, so a build that memory limits to one Make job still
         # keys its objects on several CPUs: each key here waits for the other one.
