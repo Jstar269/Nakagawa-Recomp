@@ -6703,7 +6703,12 @@ static void assert_android_inbox_notice(const GameRecord *game, const NkAndroidI
         }
         /* The same build with files missing is its own case (android_inbox_after_a_stopped_removal). */
         if (result == NK_ANDROID_INBOX_SAME && !report->installed_plays) {
-            assert(shown && strcmp(notice.state, NK_UI_EN_TITLE_INBOX_REPAIR) == 0);
+            const bool offered = !shared && !report->library_shared;
+            assert(shown && (notice.replace != NULL) == offered);
+            assert(strcmp(notice.state, offered ? NK_UI_EN_TITLE_INBOX_REPAIR
+                                                : NK_UI_EN_TITLE_INBOX_REPAIR_BLOCKED) == 0);
+            /* The sentence names the button only where the page draws it. */
+            assert((strstr(notice.state, "Choose Replace and play to repair it.") != NULL) == offered);
             continue;
         }
         if (result == NK_ANDROID_INBOX_SAME || result == NK_ANDROID_INBOX_NONE ||
@@ -7432,8 +7437,12 @@ static void android_inbox_after_a_stopped_removal(const char *inbox, const char 
                                       NULL, &report) == NK_INBOX_READY);
     assert(report.result == NK_ANDROID_INBOX_SAME && !report.installed_plays);
     assert(player_android_inbox_notice(game, game, &report, false, &notice) && notice.replace &&
-           !notice.plays && strcmp(notice.state, NK_UI_EN_TITLE_INBOX_REPAIR) == 0);
+           !notice.plays &&
+           strcmp(notice.state, "Some files of your installed build are missing or damaged. Choose "
+                                "Replace and play to repair it.") == 0);
     assert(player_android_inbox_notice(game, game, &report, true, &notice) && !notice.replace &&
+           strcmp(notice.state, "Some files of your installed build are missing or damaged. A good "
+                                "copy of it is waiting to be imported.") == 0 &&
            strcmp(notice.reason, NK_UI_EN_TITLE_INBOX_BLOCKED_SHARED) == 0);
     /* The library file decides here as for a different build: another image of the disc in it
        shares the package, and one that can't be read offers nothing. */
