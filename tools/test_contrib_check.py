@@ -644,6 +644,75 @@ class TestSourceFileTestSelection(unittest.TestCase):
                 # Direct edits to an excluded test module itself must still run that module.
                 self.assertIn(module, contrib_check.python_test_modules([rel]))
 
+    def test_a_class_of_an_excluded_module_that_names_the_file_runs(self) -> None:
+        """tools.test_production_smoke was left out whole for its time, so nobody saw its check of
+        gegpu_present fail for a changed ge_gpu.c: one class, a tenth of a second."""
+        for path, entry in (
+                ("src/rt/gpu_sdl3vk/ge_gpu.c", "tools.test_production_smoke.TestPresenterContract"),
+                ("src/player/ui/scr_about.c", "tools.test_production_smoke.TestProductStatusCopy"),
+                ("src/ui/nk_ui_input.c", "tools.test_lint_docs.TestAccessibilityInputGuide"),
+                ("src/core/nk_psp_aes.c", "tools.test_provenance_ledger.EditorConfigImportByteTests")):
+            with self.subTest(path=path):
+                self.assertIn(entry, contrib_check.python_test_modules([path]))
+        # The module itself, edited in the same change, runs whole and not one class again.
+        both = contrib_check.python_test_modules(["src/rt/gui.c", "tools/test_production_smoke.py"])
+        self.assertIn("tools.test_production_smoke", both)
+        self.assertNotIn("tools.test_production_smoke.TestPresenterContract", both)
+
+    def test_every_class_of_an_excluded_module_that_names_a_source_runs_or_is_a_sample(self) -> None:
+        entries: set[str] = set()
+        for module in contrib_check.SOURCE_TEST_EXCLUSIONS:
+            path = ROOT / f"tools/{module.removeprefix('tools.')}.py"
+            text = path.read_text(encoding="utf-8")
+            scopes = contrib_check._module_source_scopes(ROOT, path, text)
+            naming = {scope for scope, found in scopes.items() if scope and found}
+            samples = set(contrib_check.SAMPLE_PATH_CLASSES.get(module, ()))
+            with self.subTest(module=module):
+                self.assertEqual(sorted(samples - naming), [], "listed as a sample but names no source file")
+            for scope in naming - samples:
+                entries.add(f"{module}.{scope}")
+                with self.subTest(module=module, scope=scope):
+                    for source in sorted(scopes[scope]):
+                        self.assertIn(f"{module}.{scope}", contrib_check.python_test_modules([source]))
+        self.assertEqual(sorted(set(contrib_check.SAMPLE_PATH_CLASSES) - set(contrib_check.SOURCE_TEST_EXCLUSIONS)), [])
+        # unittest must find tests under each name: a mixin would run none.
+        for entry in sorted(entries):
+            with self.subTest(entry=entry):
+                module, _, name = entry.rpartition(".")
+                tree = ast.parse((ROOT / f"tools/{module.removeprefix('tools.')}.py").read_text(encoding="utf-8"))
+                node = next(n for n in tree.body if isinstance(n, ast.ClassDef) and n.name == name)
+                self.assertTrue(any(contrib_check._TESTCASE_BASES.search(ast.unparse(b)) for b in node.bases), entry)
+
+    def test_a_new_class_that_names_a_source_runs_without_an_entry(self) -> None:
+        excluded = "tools.test_dco_policy"
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "src" / "rt").mkdir(parents=True)
+            (root / "tools").mkdir()
+            (root / "src" / "rt" / "gui.c").write_text("", encoding="utf-8")
+            (root / "tools" / "test_dco_policy.py").write_text(dedent("""\
+                import unittest
+
+                class TestGovernanceSurfaces(unittest.TestCase):
+                    SAMPLE = "src/rt/gui.c"
+
+                class NewReader(unittest.TestCase):
+                    def test_it(self):
+                        open("src/rt/gui.c").close()
+                """), encoding="utf-8")
+            self.assertEqual(contrib_check._excluded_module_classes(["src/rt/gui.c"], root), {f"{excluded}.NewReader"})
+            self.assertEqual(contrib_check._excluded_module_classes(["src/rt/other.c", "docs/x.md"], root), set())
+
+    def test_a_module_left_out_for_its_time_is_named(self) -> None:
+        """A change it reads, itself or through a helper, leaves it to hosted CI in the output."""
+        self.assertLessEqual(set(contrib_check.HOSTED_FOR_TIME), set(contrib_check.SOURCE_TEST_EXCLUSIONS))
+        for path in ("src/rt/gpu_sdl3vk/ge_gpu.c", "src/rt/hle_power.c"):
+            with self.subTest(path=path):
+                chosen = contrib_check.python_test_modules([path])
+                self.assertIn("tools.test_production_smoke", contrib_check.hosted_tree_readers([path], chosen))
+        self.assertNotIn("tools.test_production_smoke", contrib_check.hosted_tree_readers(
+            ["src/rt/gpu_sdl3vk/ge_gpu.c"], ["tools.test_production_smoke"]))
+
     def test_selection_stays_focused_on_affected_modules(self) -> None:
         all_test_modules = list((ROOT / "tools").glob("test_*.py"))
         selected = contrib_check.python_test_modules(["tests/native/dispatch_isolation_selftest.c"])
