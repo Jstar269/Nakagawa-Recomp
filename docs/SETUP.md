@@ -209,7 +209,7 @@ In short: 8 GB of RAM is the minimum and 16 GB is recommended. The details below
   **Smooth lines** (On or Off), for the library or for one game. At a render scale above 1x it draws a slanted line as
   one straight strip, one PSP pixel wide, instead of a stair of squares; horizontal and vertical lines stay as they are.
   The launch line carries `lines=smooth`. It changes the frames the game can read back
-  ([section 11.3.14](ENHANCEMENT_CONTRACT.md#11314-smooth-lines-linessmooth-not-yet-admitted)); the rules are in
+  ([section 11.3.14](ENHANCEMENT_CONTRACT.md#11314-smooth-lines-linessmooth)); the rules are in
   [`ENHANCEMENT_CONTRACT.md`](ENHANCEMENT_CONTRACT.md#1025-smooth-lines-linessmooth).
 - **Unclipped sound.** A part of Enhanced and Ace, off by default and in no graphics preset: Settings > Enhanced
   offers it as **Unclipped sound** (On or Off), for the library or for one game, and the launch line carries it as

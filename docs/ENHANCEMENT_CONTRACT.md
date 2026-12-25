@@ -1127,7 +1127,7 @@ the device is created with no feature outside Ace.
   where two lie within one 16-bit depth step, in the frames a present commits to guest VRAM. The depth the guest
   reads stays 16-bit and unchanged. It is a guest-visible item, not yet admitted. Its entry is section 11.3.12.
 - **Lines:** `lines=smooth` (Ace only) draws a sloped line as one strip at a render scale above 1x, in the frames a
-  present commits to guest VRAM. It is a guest-visible item, not yet admitted. Its entry is section 11.3.14.
+  present commits to guest VRAM. It is a guest-visible item. Its entry is section 11.3.14.
 
 ### 10.4. Stamps and Evidence
 
@@ -4349,14 +4349,15 @@ The feature of section 10.23 (#1732). How it draws is described there; this entr
 - **Tier:** Ace (one title). **Default:** off, and in no graphics preset.
 - **Nothing worse (section 11.2, item 4):** not shown. The tests are synthetic.
 
-#### 11.3.14. Smooth Lines (`lines=smooth`, Not Yet Admitted)
+#### 11.3.14. Smooth Lines (`lines=smooth`)
 
 The feature of section 10.25 (#5871). How it draws is described there; this entry is what the guest can observe.
 
-- **Status: guest-visible, not admitted under section 11.2.** Each present commits the frame it shows to guest VRAM, so a
-  frame with a smoothed line is the frame the guest keeps. Its key, its library and per-title settings and this entry are
-  in place (items 2, 3 and 6); the runs of item 4 are not, and the admission is the owner's. It is not a render-scale
-  change under section 11.1: a strip does not move the picture toward the 1x picture.
+- **Status: guest-visible, admitted by the owner on 2026-12-24 as an opt-in part, before the runs of section 11.2,
+  item 4.** Until those runs exist with Hot Shots Tennis and LittleBigPlanet, it stays off by default and in no graphics
+  preset. Each present commits the frame it shows to guest VRAM, so a frame with a smoothed line is the frame the guest
+  keeps. Its key, its library and per-title settings and this entry are in place (items 2, 3 and 6). It is not a
+  render-scale change under section 11.1: a strip does not move the picture toward the 1x picture.
 - **Key and off switch.** `lines=smooth` or `lines=off` on the launch line (section 10.1), an optional key: a line
   without it reads as off, `lines=smooth` is refused unless the line carries `tier=ace`, and any other value refuses the
   line. The player has a library setting and a per-title setting, "Smooth lines" (`"lines"`), each able to turn it off
@@ -4374,4 +4375,4 @@ The feature of section 10.25 (#5871). How it draws is described there; this entr
   schedule and the media clocks are unchanged.
 - **I/O speed:** unchanged.
 - **Tier:** Ace. **Default:** off, and in no graphics preset.
-- **Nothing worse (section 11.2, item 4):** not shown. The tests are synthetic; no title has been run with it.
+- **Nothing worse (section 11.2, item 4):** not shown yet. The tests are synthetic; no title has been run with it.
