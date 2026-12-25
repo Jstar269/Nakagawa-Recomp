@@ -903,7 +903,8 @@ static int atrac_data_used_up(const Atrac *a) {
     return (uint64_t)atrac_file_offset_by_sample(a, a->posSample) + a->bytesPerFrame > a->size;
 }
 /* End a track whose data ran out before its fact sample count, so that a game waiting for the end
- * gets it.  UNMEASURED: a PSP refuses such a track in sceAtracSetData (headerfields.expected). */
+ * gets it.  UNMEASURED: with an 8-byte fact chunk such a track is refused before it plays
+ * (atrac_parse_track); this is for a 12-byte one, which no recording judges, and a cut last frame. */
 static void atrac_end_early(Atrac *a) {
     static int noted;
     if (!noted) {
@@ -2034,8 +2035,8 @@ static uint32_t h_AtracGetLoopStatus(CpuState *s) {
  * game that sets the loop count on a released ID is not told it succeeded.
  * An ATRAC3+ track without a loop is refused with 0x80630021, whatever the count (0 included), and
  * plays once.  PSP-recorded: pspautotests 49ed32cd, tests/audio/atrac/stream.expected, replay.expected
- * (count 0, streamed and halfway) and atractest.expected (count 2, loaded whole); the two looped
- * tracks of stream.expected take their count.  No record has a plain ATRAC3 track, which keeps
+ * (count 0, streamed and halfway) and atractest.expected (count 2, loaded whole); every other count
+ * follows, INFERRED.  The two looped tracks of stream.expected take their count.  No record has a plain ATRAC3 track, which keeps
  * taking the count, UNMEASURED. */
 #define ATRAC_ERROR_NO_LOOP_INFORMATION 0x80630021u
 static uint32_t h_AtracSetLoopNum(CpuState *s) {

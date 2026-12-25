@@ -54958,9 +54958,21 @@ static void test_at3_seek_and_loop_sound_5634(void) {
     }
 }
 
-/* A track whose data ends before its sample count (#5432). The first two rows are UNMEASURED (a PSP
- * refuses such a track in sceAtracSetData); the last is c0mono.expected, recorded on a PSP: a data
- * chunk that claims more than the buffer holds keeps answering 0x80630023, with no end flag. */
+/* Make the 8-byte fact chunk of the ATRAC3 file at TK_FILE a 12-byte one, its offset written twice. No
+ * recording says whether a PSP takes such a track when its samples overrun its data, so it is taken. */
+static uint32_t tk_fact12(uint32_t size) {
+    uint8_t *f = &g_mem[TK_FILE - 0x08000000u];
+    memmove(f + 72u, f + 68u, size - 68u);
+    memcpy(f + 68u, f + 64u, 4u);
+    fixture_wr32(f + 56u, 12u);
+    fixture_wr32(f + 4u, size + 4u - 8u);
+    return size + 4u;
+}
+/* A track whose data ends before its sample count (#5432). With an 8-byte fact chunk it is refused
+ * (headerfields.expected, both calls' limit). Where the chunk has 12 bytes nothing is recorded, and
+ * the track ends with its last frame (UNMEASURED). The last check is c0mono.expected, recorded on a
+ * PSP: a data chunk that claims more than the buffer holds keeps answering 0x80630023, with no end
+ * flag. */
 static void test_at3_data_runs_out_5432(void) {
     enum { SIZE = TD1096_HEADER + 5u * TD1096_FRAME };
     reset_fixture();
@@ -54968,12 +54980,16 @@ static void test_at3_data_runs_out_5432(void) {
     sr_hle_test_atrac_caps_reset();
     for (int streamed = 0; streamed <= 1; streamed++) {
         td1096_build_at3_frames(TK_FILE, 0x0270u, 5u, streamed ? 4596u : 5120u, 0u);
-        const uint32_t id = tk_open(streamed ? SIZE - TD1096_FRAME : SIZE);
+        const uint32_t refused = tk_open(streamed ? SIZE - TD1096_FRAME : SIZE);
+        expect(refused == 0x80630008u,
+               streamed ? "#5432: a stream whose samples overrun its data is refused, as recorded"
+                        : "#5432: a whole track whose samples overrun its data is refused, as recorded");
+        const uint32_t size = tk_fact12(SIZE), id = tk_open(streamed ? size - TD1096_FRAME : size);
         const unsigned calls = streamed ? 4u : 5u;
         uint32_t end = 0u;
         int ok = id < 8u;
         for (unsigned c = 0; ok && c < calls; c++) {
-            ok = tk_decode(id, &end) == (c ? 1024 : 955) && end == (c + 1u == calls ? 1u : 0u);
+            ok = tk_decode(id, &end) == 1024 && end == (c + 1u == calls ? 1u : 0u);
             if (streamed && c == 0u) ok = ok && tk_feed(id);
         }
         ok = ok && td1096_decode(id, TK_PCM, TK_OUT, TK_OUT + 4u, TK_OUT + 8u) ==
@@ -55208,16 +55224,21 @@ static void test_at3_loop_fed_late_5634(void) {
     tk_close(id);
 }
 
-/* A loop count set after the end flag (UNMEASURED): the next call starts with the loop. */
+/* A loop count set after the end flag. An ATRAC3+ track without a loop refuses it with 0x80630021 and
+ * stays at its end: recorded for a count of 2 on a whole track (atractest.expected) and of 0 on a stream
+ * (stream.expected, replay.expected), INFERRED for the -1 here. No recording has a track with a loop: its
+ * next call starts with the loop, UNMEASURED. */
 static void test_atrac3plus_loop_after_end_5685(void) {
     enum { FULL = TK_AT3P_FRAMES * 2048u - 2416u };   /* the samples fill the data exactly */
     reset_fixture();
     sr_hle_init();
     sr_hle_test_atrac_caps_reset();
-    for (unsigned r = 0; r < 3u; r++) {
+    for (unsigned k = 0; k < 6u; k++) {
+        const unsigned r = k % 3u, looped = k / 3u;
         const int streamed = r == 2u;
-        const uint32_t size = tk_build_at3p(0x800u);
+        uint32_t size = tk_build_at3p(0x800u);
         if (r == 1u) MEM_W32(TK_FILE + 80u, FULL);
+        if (looped) size = tk_add_loop(size, 88u, 0x800u, 0x800u + (r == 1u ? FULL : TK_AT3P_SAMPLES) - 1u);
         const uint32_t id = tk_open(streamed ? 0x4500u : size);
         const uint32_t stops = sr_hle_test_unmodelled_stops();
         uint32_t end = 0u;
@@ -55226,16 +55247,23 @@ static void test_atrac3plus_loop_after_end_5685(void) {
             ok = tk_decode(id, &end) > 0;
             if (streamed && !end) ok = ok && tk_feed(id);
         }
-        ok = ok && end == 1u && tk_call(TK_SET_LOOP, id, 0xffffffffu, 0u, 0u) == 0u;
-        if (streamed)
+        const uint32_t set = tk_call(TK_SET_LOOP, id, 0xffffffffu, 0u, 0u);
+        ok = ok && end == 1u && set == (looped ? 0u : 0x80630021u);
+        if (!looped) {
             ok = ok && td1096_decode(id, TK_PCM, TK_OUT, TK_OUT + 4u, TK_OUT + 8u) ==
-                           ATRAC_ERROR_BUFFER_IS_EMPTY && tk_feed(id);
+                           ATRAC_ERROR_DECODE_DATA_AFTER_END;
+            expect(ok, r == 0u ? "#5685: a loop count set after the end of a track without a loop is refused"
+                       : r == 1u ? "#5685: the same refusal where the samples fill the data exactly"
+                                 : "#5685: the same refusal for a stream");
+            tk_close(id);
+            continue;
+        }
         ok = ok && tk_decode(id, &end) == 1680 && end == 0u &&
              tk_word(NID_SCE_ATRAC_GET_NEXT_DECODE_POSITION, id) == 1680u && tk_decode(id, &end) == 2048;
         expect(ok && sr_hle_test_unmodelled_stops() == stops,
                r == 0u ? "#5685: a loop count set after the end plays the track again at once"
                : r == 1u ? "#5685: the same where the samples fill the data exactly"
-                         : "#5685: the same for a stream, once it is fed");
+                         : "#5685: the same for a stream");
         tk_close(id);
     }
     /* A loop start past the last sample names no sample: the loop goes back to the track's start. */
@@ -55278,7 +55306,9 @@ static void test_atrac3plus_data_overrun_5432(void) {
     }
 }
 
-/* The largest sample count a header can claim: the track still ends with its last frame (#5432). */
+/* The largest sample count a header can claim (#5432): refused with an 8-byte fact chunk
+ * (headerfields.expected, offset 0x400); with a 12-byte one, which nothing recorded judges, the track
+ * still ends with its last frame (UNMEASURED). */
 static void test_at3_largest_sample_count_5432(void) {
     enum { SIZE = TD1096_HEADER + 5u * TD1096_FRAME };
     reset_fixture();
@@ -55286,12 +55316,15 @@ static void test_at3_largest_sample_count_5432(void) {
     sr_hle_test_atrac_caps_reset();
     for (int streamed = 0; streamed <= 1; streamed++) {
         td1096_build_at3_frames(TK_FILE, 0x0270u, 5u, 0x7fffffffu, 1024u);
-        const uint32_t id = tk_open(streamed ? SIZE - TD1096_FRAME : SIZE);
+        const uint32_t refused = tk_open(streamed ? SIZE - TD1096_FRAME : SIZE);
+        expect(refused == 0x80630008u, streamed ? "#5432: a stream that claims 0x7fffffff samples is refused"
+                                                : "#5432: a whole track that claims 0x7fffffff samples is refused");
+        const uint32_t size = tk_fact12(SIZE), id = tk_open(streamed ? size - TD1096_FRAME : size);
         const unsigned calls = streamed ? 4u : 5u;
         uint32_t end = 0u;
         int ok = id < 8u;
         for (unsigned c = 0; ok && c < calls; c++) {
-            ok = tk_decode(id, &end) == (c ? 1024 : 955) && end == (c + 1u == calls ? 1u : 0u);
+            ok = tk_decode(id, &end) == 1024 && end == (c + 1u == calls ? 1u : 0u);
             if (streamed && c == 0u) ok = ok && tk_feed(id);
         }
         for (unsigned again = 0; again < 2u; again++)
