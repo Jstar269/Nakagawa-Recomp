@@ -402,8 +402,8 @@ Do not rename, remove or rewrite modules in the original image.
 | `ANDROID_NDK_MISSING` | player | Build for Android: Google's Android NDK, at the version the app is built with, is not installed. Nakagawa does not download it; the dialog says how to install it. |
 | `ANDROID_NDK_UNUSABLE` | player | Build for Android: the NDK named for the build has no Clang for the app's arm64 target. |
 | `ANDROID_SDL3_HEADERS_MISSING` | player | Build for Android: SDL3's headers were not found beside the build tools. |
-| `BUILD_LIBRARIES_MISSING` | route | A Linux package build was asked for on a system without SDL3's or Vulkan's development files (headers and link libraries), which a game is compiled and linked against. The message names each missing piece and the package that provides it. When the check of Vulkan's files could not give an answer (no Make or compiler, a Makefile or `LIBS` that Make or the shell cannot read, or a link that reports neither a definition nor an unresolved reference of the loader's entry point `vkGetInstanceProcAddr`), the message says so and why; a check with no answer never passes. Nothing was generated or compiled. `nk_cli.py build-package` reports it as a failed `preflight`, which the player shows as "Build not started". |
-| `BUILD_TOOLCHAIN_MISSING` | player | The build tools are not installed. |
+| `BUILD_LIBRARIES_MISSING` | route | A Linux package build was asked for on a system without SDL3's or Vulkan's development files (headers and link libraries), which a game is compiled and linked against. The message names each missing piece and the package that provides it, or the [container route](SETUP.md#build-games-on-a-read-only-system) on a system whose own files are read-only. When the check of Vulkan's files could not give an answer (no Make or compiler, a Makefile or `LIBS` that Make or the shell cannot read, or a link that reports neither a definition nor an unresolved reference of the loader's entry point `vkGetInstanceProcAddr`), the message says so and why; a check with no answer never passes. Nothing was generated or compiled. `nk_cli.py build-package` reports it as a failed `preflight`, which the player shows as "Build not started". |
+| `BUILD_TOOLCHAIN_MISSING` | player | Python, GCC or Make, which build a game, was not found where the player looks. The card names the first one missing and, on Linux, the package that provides it; its details say where it was looked for. On a Linux system whose own files are read-only (SteamOS, Fedora Silverblue), it names the [container route](SETUP.md#build-games-on-a-read-only-system) instead. |
 | `BUILD_TOOLS_BLOCKED` | player | Build, or Settings > Notices, found something in the downloaded build tools folder that downloading the tools again cannot replace: a folder where a tool's file belongs, a file where a folder belongs, or a link or junction inside the folder (the whole folder may be moved and replaced by a link or junction; a link to a folder that cannot be found is reported here too). No download was offered and nothing was changed. The card names the folder and the path; moving that item away, or Remove build tools in Settings, clears it. For a link to a folder that cannot be found, the card leads with connecting the drive the folder is on, then Try again where the card offers it (a build for this PC), and names Remove build tools for a folder that is gone (#4562). |
 | `BUILD_TOOLS_UNCHECKED` | player | Build, or Settings > Notices, could not finish checking the downloaded build tools: a file or folder in the build tools folder could not be read (access denied, a disconnected drive), or `installed.json` lists more files than the player checks or a GCC version it cannot read. Nothing was downloaded or changed. The card names the folder and what stopped the check, and Build offers Try again; for a record past the player's limits, which every check finds again, the card points to Remove build tools instead and offers no Try again (#4562). |
 | `CACHE_CLEAR_FAILED` | player | Some files in the shared-library cache could not be removed. |
@@ -465,8 +465,8 @@ Do not rename, remove or rewrite modules in the original image.
 | `PYTHON_BOOTSTRAP_START_FAILED` | player | The Python bootstrap could not start. |
 | `PYTHON_NOT_FOUND` | player | The verified Python runtime is not in app data. |
 | `REDIRECT_REJECTED` | player | A download was redirected to a host it does not use. |
-| `REMOVE_FAILED` | player | The game could not be removed from the library. |
-| `SAVES_ADD_FAILED` | player | A save folder could not be added to a title's saves. |
+| `REMOVE_FAILED` | player | The game could not be removed from the library. The card says whether anything was removed, and names any saves left outside their folder. |
+| `SAVES_ADD_FAILED` | player | A save folder could not be added to a title's saves. An encrypted PSP save, or one whose `PARAM.SFO` can't be read, is refused before anything is copied. |
 | `SAVES_BACKUP_FAILED` | player | A title's saves could not be backed up. |
 | `SAVES_PICKER_FAILED` | player | The folder picker for adding a save could not open. |
 | `SAVES_RESTORE_FAILED` | player | Nakagawa refused the backup or could not finish restoring it. Read the card before retrying: if the swap could not be undone, the old saves are in the folder it names. On a shared stick the message can report a partial restore. Keep the backup and any copies left aside, and don't save new progress until you have found the expected save. |
@@ -490,6 +490,7 @@ Do not rename, remove or rewrite modules in the original image.
 | `UPDATE_CHECKSUM_WRONG_FILE` | player | The release's checksum file is for another file than this system's download. |
 | `UPDATE_DOWNLOAD_CANCELLED` | player | The update download was cancelled. |
 | `UPDATE_DOWNLOAD_REMOVED` | player | The checked download is no longer in its folder. |
+| `UPDATE_GITHUB_REFUSED` | player | GitHub answered with an error, such as HTTP 403 or 429 after too many requests from one address, or a server error. Try again later. |
 | `UPDATE_HASH_MISMATCH` | player | The download did not match the release's SHA-256, when it arrived or when it was checked again at Install. Nakagawa deletes it; when it cannot, the message does not say so. Nothing is installed. |
 | `UPDATE_INCOMPLETE_DOWNLOAD` | player | The download is not the size the release lists. |
 | `UPDATE_INSTALLED_BY_SETUP` | player | This copy was installed with Setup, so it updates by running the new release's Setup. |
@@ -500,7 +501,7 @@ Do not rename, remove or rewrite modules in the original image.
 | `UPDATE_INSTALL_LEFTOVER_IN_USE` | player | An interrupted install's unpack folder could not be removed; something has it open. |
 | `UPDATE_INSTALL_MOVE_FAILED` | player | The new version could not be moved into place. |
 | `UPDATE_INSTALL_NOT_WRITABLE` | player | The install folder is not writable. |
-| `UPDATE_INSTALL_PATH` | player | The folder for the new version has too long a path. |
+| `UPDATE_INSTALL_PATH` | player | The path of the new version's folder, or of a file in it, is too long. |
 | `UPDATE_NO_RELEASES` | player | GitHub lists no release. |
 | `UPDATE_NO_SIGNING_KEY` | player | This build does not carry both update signing keys, so it fetches no update. |
 | `UPDATE_NO_WINDOWS_ZIP` | player | The release has no download for this system (the Windows ZIP, or the Linux archive; the code keeps its first name). |

@@ -107,7 +107,7 @@ BRAND_MARKS = {
 #: The badges tools/gen_badges.py draws, and the recorded figure one of them shows.
 BADGE_FILES = {f"docs/images/badges/{name}.svg" for name in gen_badges.BADGES} | {gen_badges.HST_RECORD.as_posix()}
 # The website's link-preview card: brand art, sized for Open Graph, not a framebuffer.
-SHARE_CARD = "docs/images/brand/og-card-2.png"
+SHARE_CARD = "docs/images/brand/og-card-3.png"
 SHARE_CARD_SIZE = (1200, 630)
 MAX_SHARE_CARD_BYTES = 300 * 1024
 # GitHub, Scorecard and Codecov resolve the owner and repository name in any letter case, so the canonical
