@@ -1218,7 +1218,8 @@ static void test_chd_huff_allocation_failures(void) {
                     s_malloc_failed_size, status.code, status.message);
             CHECK(false);
         }
-        CHECK(strstr(status.message, "not enough memory") != NULL);
+        CHECK(strstr(status.message, "not enough memory") != NULL &&
+              strstr(status.message, "Close other apps and try again.") != NULL);
     }
     CHECK(lookup_failed); /* the HUFF decoder's lookup table was among them */
     printf("PASS CHD huff codec under a failing allocator (%ld allocations, each failed once)\n", n);
@@ -1684,8 +1685,31 @@ static void test_refusals_name_a_step(void) {
     CHECK(nk_platform_path_missing(dst));
     path_in(dst, sizeof(dst), "step-create.iso.part");
     CHECK(nk_platform_remove_tree(dst, NULL));
-    free(image.data);
     printf("PASS a failed create names a step\n");
+    {
+        /* An import whose folder can't be made, as a file has its place, and one whose data
+           folder is too deep for the paths under it (#4886). */
+        NkDiscImport result;
+        char root[NATIVE_TEST_PATH_MAX];
+        char in_the_way[NATIVE_TEST_PATH_MAX + 16];
+        char deep[NK_MAX_PATH];
+        path_in(root, sizeof(root), "step-root");
+        CHECK(nk_platform_mkdir_p(root));
+        snprintf(in_the_way, sizeof(in_the_way), "%s%cdiscs", root, nk_platform_path_separator());
+        write_bytes(in_the_way, (const uint8_t *)"file", 4u);
+        CHECK(!nk_disc_import(src, root, NULL, &result, &status));
+        CHECK(strcmp(status.code, NK_DISC_WRITE_FAILED) == 0);
+        CHECK(strstr(status.message, nk_disc_folder_step(nk_platform_host_kind())) != NULL);
+        memset(deep, 'a', sizeof(deep));
+        deep[sizeof(deep) - 8u] = '\0';
+        CHECK(!nk_disc_import(src, deep, NULL, &result, &status));
+        CHECK(strcmp(status.message, NK_DATA_FOLDER_PATH_LONG_TEXT) == 0);
+        /* A phone has no folder to make writable. */
+        CHECK(strstr(nk_disc_folder_step(NK_HOST_ANDROID), "folder") == NULL);
+        CHECK(strstr(nk_disc_folder_step(NK_HOST_ANDROID), "free space") != NULL);
+        printf("PASS a failed import folder names a step\n");
+    }
+    free(image.data);
 }
 
 /* Two different images of one disc ID (say a retail dump and a fan

@@ -847,6 +847,16 @@ typedef enum {
                                          card names (leave_out_saves) out of the first move */
 } PlayerErrorRetry;
 
+/* The choices one start runs with ("Play without the pack", "Start without these saves", Add and
+   Replace and play for a build from the inbox). They belong to that start alone. */
+typedef struct {
+    bool without_pack;
+    bool add_build;
+    bool replace_package;
+    bool leave_out_unreadable;
+    char leave_out_saves[NK_LAUNCH_STICK_FOLDERS_CAPACITY]; /* one per line, "" for none */
+} PlayerLaunchChoices;
+
 typedef struct {
     char error_code[48]; /* PACKAGE_REBUILD_NOT_INCOMPATIBLE is 32 characters */
     char title[128];
@@ -892,6 +902,10 @@ typedef struct {
        these saves"; "" for any other card. Folder names only, never a path. */
     char leave_out_saves[NK_LAUNCH_STICK_FOLDERS_CAPACITY];
     bool leave_out_unreadable;
+    /* The choices the refused start of this card ran with (#5912). The card's own retry adds its
+       choice to them, so two refusals can both be answered; nothing else reads them, so they end
+       with the card. */
+    PlayerLaunchChoices launch_choices;
 } ErrorState;
 
 typedef enum {
@@ -2100,6 +2114,20 @@ NkMemstickCollisionResult player_app_bring_in_offer(const PlayerApp *app, int ga
                                                     NkMemstickPlanUnit *offer);
 NkMemstickCollisionResult player_app_bring_in(const PlayerApp *app, int game_index,
                                               const NkMemstickPlanUnit *offer);
+/* The step after a save file or folder that could not be used (#4886). On Android the saves are
+ * in the app's private storage: no drive to connect and no folder to open. */
+typedef enum {
+    PLAYER_SAVES_STEP_NONE = 0,
+    PLAYER_SAVES_STEP_WRITE,  /* it could not be made or written */
+    PLAYER_SAVES_STEP_READ,   /* it could not be found or read: free space would not help */
+    PLAYER_SAVES_STEP_IN_USE  /* it could not be moved, as when a program has it open */
+} PlayerSavesStep;
+const char *player_saves_step(NkHostKind host, PlayerSavesStep step);
+/* What the Saves page says when looking for an older save (`checking`) or bringing it in ended
+ * with `result`: what to do next (#4886). The code is in the sentence only when the step is to
+ * report it, as the page has no Copy details; the log always has it. */
+void player_bring_in_problem(NkHostKind host, NkMemstickCollisionResult result, bool checking,
+                             char *out, size_t out_size);
 /* The Bring In question and its note for `offer`, with the date each copy was saved (#4585):
  * the copy in the game's old folder is the one the older Nakagawa saved, and the note says
  * which copy is the later one and which stays active. A date that cannot be read leaves the
@@ -2169,6 +2197,9 @@ void player_app_set_pick_again_error(PlayerApp *app, const char *code, const cha
 /* The error card's recovery button: back to its return view, opening the disc picker only for a
    card that still asks to pick again; a failed build tools download retries instead. */
 void player_app_error_recover(PlayerApp *app);
+/* Esc and the controller's B on the error card: to the screen its recovery button leads to,
+   without the button's action. The library when that screen can't be shown any more. */
+void player_app_error_back(PlayerApp *app);
 /* player_app_set_error, plus the technical text a plain card keeps in its
    details box and in Copy details (a tool's own error line, a path). */
 void player_app_set_error_with_details(PlayerApp *app, const char *code, const char *title,
@@ -2297,9 +2328,10 @@ bool player_error_leads_with_message(const ErrorState *error);
 const char *player_error_card_details(const ErrorState *error);
 /* "Restart game", "Try again", or NULL when the card has no retry action. */
 const char *player_error_retry_label(const ErrorState *error);
-/* Run the card's retry action. False when it has none or its game is gone.
-   Restart game asks for the launch (player_app_request_launch); Try again
-   starts the build. */
+/* Run the card's retry action. False when it has none or its game is gone, which a card of
+   its own then says. True once the action ran: Restart game asks for the launch
+   (player_app_request_launch), Try again starts the build, and a new refusal shows its own
+   card (#5912). */
 bool player_app_retry_from_error(PlayerApp *app);
 /* The report Copy details puts on the clipboard: version, problem, code, game,
    disc ID and version, stage, details, log file, the system, the renderer,
@@ -3125,13 +3157,14 @@ typedef struct {
     bool add_android_package;
     /* This launch replaces the installed package with the inbox's first (#4498). */
     bool replace_android_package;
+    bool without_pack; /* the user answered Play without the pack */
     bool replace_refused; /* that replace failed: package_error is its reason */
     PlayerLaunchStep failed_step;
     NkResult result;
     NkLaunchDataRootStatus data_root_status;
     char package_error[2048];
     char data_root_reason[1024];
-    char save_backup_error[256];
+    char save_backup_error[384];   /* holds the longest reason with the file it names, whole */
     bool save_backup_redirected;
     /* The play mode the session runs in (Authentic, Enhanced or Ace). */
     PlayerPlayMode play_mode;
@@ -3842,6 +3875,9 @@ void player_app_prereq_update_progress(PlayerApp *app, const char *item,
 void player_app_prereq_complete(PlayerApp *app);
 void player_app_prereq_fail(PlayerApp *app, const char *code,
                             const char *message);
+/* The build tools download has no Python to go on with: the card says that the system blocked
+ * it, with no download offered (#5898), or else that it isn't there. */
+void player_app_prereq_no_python(PlayerApp *app, const PackagePythonCheck *check);
 /* The build tools download's fetcher did not start (package_builder_start_prerequisite_fetch
  * failed on the session): the card's sentence and code come from the session. */
 void player_app_prereq_start_failed(PlayerApp *app, const PackageBuildSession *session);
@@ -3881,15 +3917,15 @@ PlayerAndroidExportState player_app_android_export_state_for(const PlayerApp *ap
    Both use exports/android/<disc>, as the app keeps one package per disc ID, so building this
    image replaces it; the dialog says so. */
 bool player_app_android_export_replaces_other_image(const PlayerApp *app, int game_index);
-/* True when another build runs (a PC build, or Android's for another game or image), so
-   games[game_index]'s Build waits. */
+/* True when another build runs (a PC build, or Android's for another game or image) or the build
+   tools download, in either of its parts, so games[game_index]'s Build waits. */
 bool player_app_android_export_blocked(const PlayerApp *app, int game_index);
 /* Back from the NDK screen: the export goes IDLE, so only the next build that needs the NDK
    shows that screen again. */
 void player_app_android_export_leave_ndk(PlayerApp *app);
 /* Builds games[game_index]'s stock package for the Android app chosen in
-   android_export.apk_path, when no build runs. False, with nothing started, when there is no
-   APK or a build runs; a refusal on the way (no build tools, no data folder) opens its card as
+   android_export.apk_path, when no build runs. False, with nothing started or changed, when
+   there is no APK, or a build or the build tools download runs; a refusal on the way (no build tools, no data folder) opens its card as
    a PC build's does, and a needed build tools download builds for Android when it ends. */
 bool player_app_start_android_export(PlayerApp *app, int game_index);
 /* True when the build session is a build for Android: its outcome is the dialog's, never the
@@ -3974,12 +4010,17 @@ void player_app_refresh_cover_art_cache(PlayerApp *app);
 void player_app_toggle_download_cover_art(PlayerApp *app);
 /* Settings > Online and developer options: the Cheats switch (#2639), stored. */
 void player_app_toggle_cheats(PlayerApp *app);
+/* The card of the build session's own build, which Try again builds again. */
 void player_app_set_build_error(
     PlayerApp *app,
     const char *failed_stage,
     const char *boundary_text,
     const char *log_file_path
 );
+/* The card of a build refused before a session of its own began, when build_session is still an
+   earlier build's (#5912): about `game`, or about none (NULL). Try again is offered with `retry`. */
+void player_app_set_build_refusal(PlayerApp *app, const GameRecord *game, bool retry,
+                                  const char *reason);
 
 
 /* Online and developer options. None of these opens a connection: they record

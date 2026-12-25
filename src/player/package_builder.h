@@ -398,13 +398,36 @@ bool package_builder_find_python(char *out_path, size_t out_size);
  * it. False on hosts with no build-tools download (Linux and Android use the system's or
  * the app's own tools by design) and for a source checkout. */
 bool package_builder_release_install(const char *install_root);
+/* Why a search returned no Python (#5898). */
+typedef enum {
+    PACKAGE_PYTHON_OK = 0,
+    PACKAGE_PYTHON_MISSING,       /* no candidate's file is there */
+    PACKAGE_PYTHON_WRONG_VERSION, /* one is, but it is not a CPython the build can use, or did
+                                     not run */
+    PACKAGE_PYTHON_BLOCKED        /* the system refused to start one (nk_platform_spawn_block):
+                                     another download would be refused too */
+} PackagePythonStatus;
+
+typedef struct {
+    PackagePythonStatus status;
+    int spawn_error;           /* BLOCKED: the OS error, for nk_launch_describe_spawn_block */
+    char path[NK_MAX_PATH];    /* the first candidate refused with that status; else "" */
+} PackagePythonCheck;
+
 /* The Python a package build or report runs, each candidate version-probed: the release's
  * own prereqs/python beside install_root (not on Android), then the pinned download under
  * data_root, then, unless install_root is a release install, package_builder_find_python's
  * developer search. A release install never starts an interpreter from PYTHON, the system
- * MSYS2 folder or PATH, not even for the probe; false means its own Python is missing. */
+ * MSYS2 folder or PATH, not even for the probe; false means its own Python is missing or did
+ * not pass the probe. */
 bool package_builder_find_python_in_root(const char *install_root, const char *data_root,
                                         char *out_path, size_t out_size);
+/* The same search with its reason, in check and returned. The first candidate that works wins;
+ * BLOCKED is reported only when none works and the system refused at least one. */
+PackagePythonStatus package_builder_check_python_in_root(const char *install_root,
+                                                         const char *data_root, char *out_path,
+                                                         size_t out_size,
+                                                         PackagePythonCheck *check);
 
 /* Maximum ordered tools/nk_cli.py candidates from
  * package_builder_cli_candidate_paths(). */
@@ -497,6 +520,7 @@ typedef struct {
     char gcc_path[NK_MAX_PATH];
     char make_path[NK_MAX_PATH];
     char error[512];
+    PackagePythonCheck python_check; /* BLOCKED when that alone made the bundle INVALID */
 } PackageBundledTools;
 
 /* Pure path rule: <install_root>/../prereqs, made absolute when possible. */
@@ -537,6 +561,7 @@ typedef struct {
      * answer, in the client's own words (a TLS failure, a timeout): text for a log, never for
      * the page. NULL otherwise, and wherever the client says nothing. */
     const char *failure;
+    char failure_text[32];    /* what failure points at when the reason holds a number */
 } PackageHttpResponse;
 
 typedef bool (*PackageHttpOpen)(void *context, const char *url,
@@ -587,6 +612,23 @@ typedef struct PackageHttpCallSlot {
 bool package_http_call_begin(PackageHttpCancel *cancel, PackageHttpCallSlot *slot);
 bool package_http_call_end(PackageHttpCancel *cancel, PackageHttpCallSlot *slot);
 void package_http_call_release(PackageHttpCancel *cancel, PackageHttpCallSlot *slot);
+/* package_http_call_end for a call that returned `worked`, which also keeps why it failed: error
+ * is GetLastError's number, read before anything else can change it, or 0 when the call worked.
+ * False when the call failed or a cancel came. Windows only: no other host defines it. */
+bool package_http_call_finish(PackageHttpCancel *cancel, PackageHttpCallSlot *slot, bool worked,
+                              uint32_t *error);
+
+/* The reason a request that failed with WinHTTP's `error` (GetLastError) gives the developer log
+ * as PackageHttpResponse.failure: fixed words for a timeout, a host name not found, no
+ * connection, a closed connection and a certificate that is not accepted, else the number,
+ * written into text. It never holds an address. */
+const char *package_http_winhttp_failure(uint32_t error, char *text, size_t text_size);
+
+/* Says in a zeroed response why a WinHTTP request gave no usable answer, as one of three:
+ * refused for a cancel, else http_status when an answer arrived that cannot be used (a redirect
+ * that is not followed), else (http_status 0) failure, the words for WinHTTP's error. */
+void package_http_winhttp_open_failure(PackageHttpResponse *response, bool cancelled,
+                                       int http_status, uint32_t error);
 
 /* What the native transport's context may say; a NULL context keeps its defaults. */
 typedef struct {
@@ -669,7 +711,10 @@ typedef bool (*PackageHttpGetOnce)(void *context, const char *url, const char *u
    one of NK_ACH_USER_AGENT_MAX bytes or more is refused (response->refused) before anything
    is sent. options->cancel is not used: ending a request is the client's own. Every answer
    that is not handed back is closed. When it fails, response->http_status is the status that
-   failed it (0 when no answer arrived), and refused and failure are the client's. */
+   failed it (0 when no answer arrived), and refused and failure are the client's. An address
+   from a Location that the client refuses is the redirect's failure: http_status is the
+   redirect's and refused is NULL, as the request before it was sent. A cancel is the exception:
+   it is refused between two hops too. */
 bool package_http_open_following(PackageHttpGetOnce get_once, void *get_context,
                                  const PackageHttpOptions *options, const char *url,
                                  const char *allowed_hosts, PackageHttpResponse *response);

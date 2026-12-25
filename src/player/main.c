@@ -1484,6 +1484,8 @@ static void player_go_back(PlayerApp *app, SDL_Window *window, bool *running,
         player_app_close_enhanced_page(app);
     } else if (app->active_view == VIEW_DEVELOPER_LOG) {
         player_app_close_developer_log(app);
+    } else if (app->active_view == VIEW_ERROR) {
+        player_app_error_back(app);
     } else if (!player_view_is_library(app->active_view)) {
         player_app_set_view(app, VIEW_LIBRARY);
     } else if (from_keyboard) {
@@ -3944,9 +3946,9 @@ static void player_ui_nk_apply_action(PlayerRun *run, PlayerApp *app,
         return;
     }
     if (action->kind == PLAYER_UI_ACTION_ERROR_RETRY) {
-        /* Restart game or Try again: the same launch and build the Library
-           runs. A game that has left the library returns there. */
-        if (!player_app_retry_from_error(app)) player_app_set_view(app, VIEW_LIBRARY);
+        /* Restart game or Try again: the same launch and build the Library runs. What it
+           shows stays: a new card, or the one that says the game has left the library. */
+        (void)player_app_retry_from_error(app);
         return;
     }
     if (action->kind == PLAYER_UI_ACTION_ERROR_COPY) {
@@ -6677,10 +6679,11 @@ static void player_start_prerequisite_operation(PlayerApp *app) {
 
     char python_path[NK_MAX_PATH];
     char cli_path[NK_MAX_PATH];
-    if (!package_builder_find_python_in_root(app->install_root, data_root, python_path,
-                                             sizeof(python_path))) {
-        player_app_prereq_fail(app, "PYTHON_NOT_FOUND",
-            "The downloaded Python isn't available. Download the build tools again.");
+    PackagePythonCheck python_check;
+    if (package_builder_check_python_in_root(app->install_root, data_root, python_path,
+                                             sizeof(python_path),
+                                             &python_check) != PACKAGE_PYTHON_OK) {
+        player_app_prereq_no_python(app, &python_check);
         return;
     }
     if (!package_builder_find_cli(app->install_root, cli_path, sizeof(cli_path))) {

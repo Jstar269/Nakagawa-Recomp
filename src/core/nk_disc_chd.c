@@ -51,6 +51,9 @@ static const core_file_callbacks k_chd_file_callbacks = {
     chd_file_size, chd_file_read, chd_file_close, chd_file_seek
 };
 
+#define NK_CHD_NO_MEMORY                                                                   \
+    "There is not enough memory to read this CHD disc image. Close other apps and try again."
+
 static bool chd_status(NkDiscExpandStatus *status, const char *code, const char *message,
                        const char *detail) {
     if (status) {
@@ -102,8 +105,7 @@ static bool chd_open_failed(NkDiscExpandStatus *status, chd_error err) {
                           "Add the game's .iso instead.",
                           chd_error_string(err));
     case CHDERR_OUT_OF_MEMORY:
-        return chd_status(status, NK_DISC_INTERNAL,
-                          "There is not enough memory to read this CHD disc image.",
+        return chd_status(status, NK_DISC_INTERNAL, NK_CHD_NO_MEMORY,
                           chd_error_string(err));
     default:
         return chd_status(status, NK_DISC_CHD_INVALID,
@@ -215,8 +217,7 @@ static bool chd_backend_read_hunk(void *handle, uint32_t index, uint8_t *dst,
     if (err == CHDERR_OUT_OF_MEMORY) {
         /* A codec's working memory (the HUFF codec's bitstream and small tree)
            is allocated per block; the block itself is not damaged. */
-        return chd_status(status, NK_DISC_INTERNAL,
-                          "There is not enough memory to read this CHD disc image.",
+        return chd_status(status, NK_DISC_INTERNAL, NK_CHD_NO_MEMORY,
                           chd_error_string(err));
     }
     if (err != CHDERR_NONE) {

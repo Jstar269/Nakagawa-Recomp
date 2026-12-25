@@ -55,9 +55,11 @@ static float error_details_max(NkUi *ui, NkUiId text, float height) {
 }
 
 PlayerUiAction player_ui_screen_error(NkUi *ui, const PlayerUiErrorModel *model) {
+    /* Back can show a game's page again as well as the library's grid, and never runs the
+       card's own action, so the bar names neither (#5525). */
     static const NkUiPromptItem prompts[] = {
         {NK_UI_PROMPT_ACT_CONFIRM, NK_UI_STR(ERROR_PROMPT_SELECT)},
-        {NK_UI_PROMPT_ACT_BACK, NK_UI_STR(ERROR_BACK_TO_LIBRARY)}
+        {NK_UI_PROMPT_ACT_BACK, NK_UI_STR(ERROR_PROMPT_BACK)}
     };
     const NkUiTheme *theme;
     PlayerUiAction result = action(PLAYER_UI_ACTION_NONE, 0u, PLAYER_UI_PRIMARY_NONE);

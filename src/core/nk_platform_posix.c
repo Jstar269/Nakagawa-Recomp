@@ -1340,6 +1340,11 @@ FILE *nk_platform_open_regular_file(const char *path) {
     return file;
 }
 
+/* No share modes here: a writer stops no open. */
+FILE *nk_platform_open_regular_file_shared(const char *path) {
+    return nk_platform_open_regular_file(path);
+}
+
 bool nk_platform_file_write_time(FILE *file, NkFileWriteTime *out) {
     struct stat st;
     if (!file || !out || fstat(fileno(file), &st) != 0 || !S_ISREG(st.st_mode)) return false;
@@ -1719,8 +1724,12 @@ bool nk_platform_path_exceeds_limit(const char *path, bool is_directory) {
 
 /* A POSIX spawn has no security-product refusal the player can tell apart. */
 NkSpawnBlock nk_platform_spawn_block(int os_error) {
+#if defined(NK_PLAYER_STATE_TEST_SEAMS)
+    return nk_launch_test_spawn_block(os_error);
+#else
     (void)os_error;
     return NK_SPAWN_BLOCK_NONE;
+#endif
 }
 
 bool nk_platform_describe_os_error(int os_error, char *out, size_t out_size) {
@@ -1963,7 +1972,7 @@ bool nk_platform_spawn_tool_with_input(const char *executable_path, const char *
 #if defined(NK_PLAYER_STATE_TEST_SEAMS)
     if (executable_path && out_process && !nk_launch_test_spawn_allowed(executable_path)) {
         memset(out_process, 0, sizeof(*out_process));
-        out_process->spawn_error = EACCES;
+        out_process->spawn_error = nk_launch_test_spawn_error(EACCES);
         return false;
     }
 #endif
@@ -1978,7 +1987,7 @@ bool nk_platform_spawn_tool_at_priority(const char *executable_path, const char 
 #if defined(NK_PLAYER_STATE_TEST_SEAMS)
     if (executable_path && out_process && !nk_launch_test_spawn_allowed(executable_path)) {
         memset(out_process, 0, sizeof(*out_process));
-        out_process->spawn_error = EACCES;
+        out_process->spawn_error = nk_launch_test_spawn_error(EACCES);
         return false;
     }
 #endif
@@ -2079,7 +2088,7 @@ bool nk_platform_spawn_tool_at_priority(const char *executable_path, const char 
     memset(out_process, 0, sizeof(*out_process));
 #if defined(NK_PLAYER_STATE_TEST_SEAMS)
     if (!nk_launch_test_spawn_allowed(executable_path)) {
-        out_process->spawn_error = EACCES;
+        out_process->spawn_error = nk_launch_test_spawn_error(EACCES);
         return false;
     }
 #endif
@@ -2949,6 +2958,18 @@ bool nk_platform_os_error_is_disk_full(int os_error) {
 
 bool nk_platform_os_error_is_path_too_long(int os_error) {
     return os_error == ENAMETOOLONG;
+}
+
+bool nk_platform_os_error_is_held(int os_error) {
+    (void)os_error;
+    return false;
+}
+
+void nk_platform_pause(unsigned int milliseconds) {
+    struct timespec left = {(time_t)(milliseconds / 1000u),
+                            (long)(milliseconds % 1000u) * 1000000L};
+    while (nanosleep(&left, &left) != 0 && errno == EINTR) {
+    }
 }
 
 bool nk_platform_find_system_ui_font(char *out_path, size_t out_len) {

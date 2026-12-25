@@ -63,6 +63,7 @@
 #include <stdint.h>
 #include <stdio.h>
 
+#include "nk_platform.h"
 #include "nk_types.h"
 
 #ifdef __cplusplus
@@ -126,6 +127,11 @@ typedef struct {
     char code[48];     /* a NK_DISC_* name; empty on success */
     char message[384]; /* one plain sentence for the user */
 } NkDiscExpandStatus;
+
+/* The step after a file or folder of an import that could not be made or moved in Nakagawa's
+   data folder: on Android that folder is private to the app, so space is all a player can
+   change there. */
+const char *nk_disc_folder_step(NkHostKind host);
 
 /* The CHD reader the program links. open checks that the image is a DVD-layout
    CHD of 2048-byte sectors and reports its size and the SHA-1 its header

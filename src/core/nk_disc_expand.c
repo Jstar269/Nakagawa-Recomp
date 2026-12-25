@@ -68,6 +68,12 @@ static bool disc_fail(NkDiscExpandStatus *status, const char *code, const char *
     return false;
 }
 
+const char *nk_disc_folder_step(NkHostKind host) {
+    return host == NK_HOST_ANDROID
+               ? "Check that this device has free space, then add the disc image again."
+               : "Check that the folder is writable, then add the disc image again.";
+}
+
 static void disc_status_clear(NkDiscExpandStatus *status) {
     if (status) {
         status->code[0] = '\0';
@@ -1284,7 +1290,7 @@ static bool placement_begin(const char *data_root, const NkDiscImportPaths *path
                         out->format, dir, sizeof(dir), out->iso_path, sizeof(out->iso_path))) {
         out->iso_path[0] = '\0';
         return disc_fail(status, NK_DISC_WRITE_FAILED,
-                         "The path to Nakagawa's data folder is too long.");
+                         NK_DATA_FOLDER_PATH_LONG_TEXT);
     }
     /* <data>/discs/expanded/<ID>.<id>.<ext>.lock: the name without ".iso". */
     name = strrchr(out->iso_path, nk_platform_path_separator());
@@ -1295,7 +1301,7 @@ static bool placement_begin(const char *data_root, const NkDiscImportPaths *path
         !path_join(lock_path, sizeof(lock_path), paths->expanded_dir, lock_name)) {
         out->iso_path[0] = '\0';
         return disc_fail(status, NK_DISC_WRITE_FAILED,
-                         "The path to Nakagawa's data folder is too long.");
+                         NK_DATA_FOLDER_PATH_LONG_TEXT);
     }
     if (!nk_platform_file_lock_acquire(name_lock, lock_path, 0u)) {
         out->iso_path[0] = '\0';
@@ -1308,12 +1314,13 @@ static bool placement_begin(const char *data_root, const NkDiscImportPaths *path
         !title_iso_path(data_root, out->disc_id, out->identity, NK_DISC_IDENTITY_CHARS,
                         out->format, dir, sizeof(dir), out->iso_path, sizeof(out->iso_path))) {
         ok = disc_fail(status, NK_DISC_WRITE_FAILED,
-                       "The path to Nakagawa's data folder is too long.");
+                       NK_DATA_FOLDER_PATH_LONG_TEXT);
     }
     if (ok && (!path_suffix(sidecar, sidecar_size, out->iso_path, ".source") ||
                !nk_platform_mkdir_p_private(dir))) {
         ok = disc_fail(status, NK_DISC_WRITE_FAILED,
-                       "The disc image's folder could not be made in Nakagawa's data folder.");
+                       "The disc image's folder could not be made in Nakagawa's data folder. %s",
+                       nk_disc_folder_step(nk_platform_host_kind()));
     }
     if (!ok) {
         nk_platform_file_lock_release(name_lock);
@@ -1339,7 +1346,8 @@ static bool place_expansion(const char *data_root, const NkDiscImportPaths *path
     (void)nk_remove_utf8(sidecar);
     if (nk_rename_utf8(paths->staging, out->iso_path) != 0) {
         ok = disc_fail(status, NK_DISC_WRITE_FAILED,
-                       "The expanded disc image could not be moved into its folder.");
+                       "The expanded disc image could not be moved into its folder. %s",
+                       nk_disc_folder_step(nk_platform_host_kind()));
     } else if (!write_identity_records(paths->ref, out)) {
         unplace(paths->ref, out->iso_path);
         ok = disc_fail(status, NK_DISC_WRITE_FAILED,
@@ -1373,7 +1381,7 @@ static bool move_expansion(const char *data_root, const NkDiscImportPaths *paths
     bool records_back;
     if (!path_suffix(old_sidecar, sizeof(old_sidecar), out->iso_path, ".source")) {
         return disc_fail(status, NK_DISC_WRITE_FAILED,
-                         "The path to Nakagawa's data folder is too long.");
+                         NK_DATA_FOLDER_PATH_LONG_TEXT);
     }
     snprintf(moved.disc_id, sizeof(moved.disc_id), "%.9s", key);
     if (!placement_begin(data_root, paths, &moved, sidecar, sizeof(sidecar), &name_lock, status)) {
@@ -1444,7 +1452,7 @@ static bool expansion_follows_entry_key(const char *data_root, const NkDiscImpor
     slash = strrchr(out->iso_path, nk_platform_path_separator());
     if (!slash || (size_t)(slash - out->iso_path) >= sizeof(old_dir)) {
         return disc_fail(status, NK_DISC_WRITE_FAILED,
-                         "The path to Nakagawa's data folder is too long.");
+                         NK_DATA_FOLDER_PATH_LONG_TEXT);
     }
     snprintf(old_dir, sizeof(old_dir), "%.*s", (int)(slash - out->iso_path), out->iso_path);
     if (!move_expansion(data_root, paths, key, out, status)) return false;
@@ -1505,7 +1513,8 @@ static bool disc_import_locked(const char *source, const char *data_root,
                 out->iso_path[0] = '\0';
                 return disc_fail(status, NK_DISC_WRITE_FAILED,
                                  "The record of the disc image could not be updated in "
-                                 "Nakagawa's data folder.");
+                                 "Nakagawa's data folder. %s",
+                                 nk_disc_folder_step(nk_platform_host_kind()));
             }
             out->reused = true;
             return expansion_follows_entry_key(data_root, paths, entries, entry_count, out,
@@ -1644,7 +1653,7 @@ static bool disc_import_held(const char *source, const char *data_root,
     }
     if (!import_paths(data_root, out->identity, &paths) ||
         !path_join(discs_dir, sizeof(discs_dir), data_root, "discs")) {
-        return disc_fail(status, NK_DISC_WRITE_FAILED, "The path to Nakagawa's data folder is too long.");
+        return disc_fail(status, NK_DISC_WRITE_FAILED, NK_DATA_FOLDER_PATH_LONG_TEXT);
     }
     /* What this import makes before it knows the disc, so a failure removes it again. */
     discs_missing = nk_platform_path_missing(discs_dir);
@@ -1652,7 +1661,8 @@ static bool disc_import_held(const char *source, const char *data_root,
     lock_missing = nk_platform_path_missing(paths.lock);
     if (!nk_platform_mkdir_p_private(paths.expanded_dir)) {
         return disc_fail(status, NK_DISC_WRITE_FAILED,
-                         "Nakagawa's disc folder could not be made in its data folder.");
+                         "Nakagawa's disc folder could not be made in its data folder. %s",
+                         nk_disc_folder_step(nk_platform_host_kind()));
     }
     /* The staging name comes from the identity alone, so two imports of one
        file would write the same partial image, the second one's open cutting
