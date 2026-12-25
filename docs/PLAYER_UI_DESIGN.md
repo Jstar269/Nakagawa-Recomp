@@ -523,7 +523,7 @@ the games stay, unchecked. A check that could not finish leaves a `warning` line
 checked", "The disc list could not be read", or "Some disc images were not checked" when too many wait) with HIDE,
 and the reason goes to the developer log. The line stays until HIDE; a later check shows its progress meanwhile.
 Neither button is ever the default focus. The progress is a number, not an animation, and it is on that line
-only: the card's badge, YOUR DISC until then, changes once, to VERIFIED RETAIL, MODIFIED DISC or UNKNOWN DUMP (a
+only: the card's badge, YOUR DISC until then, changes once, to VERIFIED RETAIL, UNLISTED COPY or UNKNOWN DUMP (a
 beta's BETA / UNOFFICIAL stays over UNKNOWN DUMP). A disc added again reads YOUR DISC until its new check ends,
 since its file may hold other bytes now.
 
@@ -580,7 +580,8 @@ LOGIC: ON or OFF (the Settings switch, never the default focus, disabled while a
 package builds), then a `BODY_S` line saying it is an optional enhancement made for this game and that off plays the
 original game as released ([ENHANCEMENT_CONTRACT.md](ENHANCEMENT_CONTRACT.md#9-declarative-frame-rate-rescale-packages-60-hz-logic)
 section 9). When the switch is saved on but the package is gone, the card stays and says why in `error`, and the
-primary action reads ENHANCEMENT UNAVAILABLE. Under the cards, one row that wraps at a larger text size: ADD TO
+primary action reads ENHANCEMENT UNAVAILABLE. A package file for this game that is not used has one `BODY_S` `warning`
+line at the end of the card, which says why; it never blocks the game (#4965). Under the cards, one row that wraps at a larger text size: ADD TO
 STEAM (the [Add to Steam](#add-to-steam-built) dialog), BUILD FOR ANDROID (EXPERIMENTAL) (the
 [Build for Android](#build-for-android-built) dialog, on a PC), REPORT A PROBLEM, and REMOVE FROM LIBRARY (a `DANGER`
 button). ADD TO STEAM, BUILD FOR ANDROID and REMOVE FROM LIBRARY are for a disc the user added and are left off the showcase demos;
@@ -616,6 +617,15 @@ a program that will run on this device. Only add files you exported from your ow
 focus) and ADD, neither of them a danger or primary button. Back is CANCEL, and so is a press that begins and ends
 beside the card, between the two bars. The question goes when its game leaves the library or another card opens. PLAY of
 an installed build never asks, and no setting turns the question off. Prompt bar: MOVE, SELECT, CANCEL.
+
+### Tell me when a newer version is out? (built)
+
+Asked once, over the library, after the nickname prompt (#5840; when it opens:
+[`ONLINE_FEATURES.md`](ONLINE_FEATURES.md#update-check)). The Stop game card's shape: the title "Tell me when a newer
+version is out?", one `BODY_S` line in `paper` ("Nakagawa asks GitHub once each time it starts. You can change this in
+Settings > Updates."), then YES (primary, the first focus) and NO. Back and closing the window are NO. Another view
+over the library takes the question down unanswered, and it comes back with the library. A press made before the card
+was drawn does not answer it. Prompt bar: MOVE, SELECT, NO.
 
 ### Remove from library (built)
 
@@ -905,7 +915,8 @@ existing global FRAME PACING control. SOUND contains CLEAN PITCHED SOUND and UNC
 STICK DEAD ZONE. ON-SCREEN contains SPEED READOUT and GAME BADGE. ADVANCED contains FINER PATCHES, WIDER CULLING,
 LOADING SPEED, LATE PAD SAMPLING and SOFT SHADOWS. Loading speed offers Automatic, Short waits (Ace) and Off.
 Automatic works in Enhanced or Ace without an Ace package. Older game packages need rebuilding to use Automatic.
-Short waits requires Ace and a package with declared loading waits. On a game's page TEXTURE PACK FOLDER (EXPERIMENTAL) and, with a folder chosen,
+Short waits requires Ace and a package with declared loading waits. On the page of a game in Ace, WIDER CULLING and
+SOFT SHADOWS stay listed when that game's own package has none, and the row's sentence says so (#4964). On a game's page TEXTURE PACK FOLDER (EXPERIMENTAL) and, with a folder chosen,
 REMOVE TEXTURE PACK are the last rows of Picture.
 Each option has one focus stop and its name on the left, with an ACE ONLY tag where it applies. An Experimental
 option (LOADING SPEED and TEXTURE PACK, #5067) carries an EXPERIMENTAL tag the same way, and the panel repeats it. A library
@@ -1116,6 +1127,13 @@ on MOUSE AIM. The settings are the keyboard and mouse's: RESET TO DEFAULTS with 
 100%, and with CONTROLLER shown leaves it as set. Every row shows whole in every launcher window at every text size
 (`test_controller_mouse_aim`).
 
+A controller's buttons can be tried on this page without leaving it: LB, RB, Start and a short B only show under Live
+input. B held for a second goes back to Settings, and the prompt bar says `Hold to go back` beside the pad's own B
+glyph. The hold ends when the window loses the focus. Esc and the mouse act at once. While a control waits for its
+button, B is that button and the prompt bar says `Change`; where a key is waited for, any press on the controller ends
+the wait and the bar says `Cancel`. In the calibration B cancels, and in the mouse aiming settings it goes back to the
+keys.
+
 A host input is named by the label the pad shown prints on it, the pause menu's word for that button (#4987):
 `Cross`, `L1` and `L2` on a PlayStation-type pad, `A`, `LB` and `LT` on an Xbox-type one, `B`, `L` and `ZL` on a
 Switch-type one. A pad of no known family gets the label with its other common name in brackets (`A (Cross)`,
@@ -1130,7 +1148,7 @@ one input fit their button whole: at most 20 characters (`INPUT_SETTINGS_BINDING
 Under the cards RESET TO DEFAULTS (the device shown only) and, with a game selected, USE THIS GAME'S OWN MAPPING or
 USE THE GLOBAL MAPPING; BACK sits at the right end, under the stick card. There is no save step: every change is
 written to the input profile as it is made, and a write that fails says so in the status line. The page opens on the
-first binding.
+first binding, with the selected game's own mapping if it has one and the global one otherwise (#5587).
 
 Every row shows its whole name, and its whole binding when that has at most 20 characters, in every launcher window at
 every text size (`test_controller_rows_read_whole`, #5354). Each default binding and each single input is within that;
@@ -1215,14 +1233,18 @@ Drawn by the runtime over the frozen game frame under the `scrim` while the game
   SELECT, RESUME.
 - Settings (640 px, or 880 px with shorter rows when the window is under 720 px high): Settings rows as in C6, in
   this order. Fullscreen is a toggle, shown only when the game window can change mode. Game scaling is a segmented
-  control (SHARP, INTEGER, SMOOTH; left and right step it, Confirm cycles it). Frame pacing is a segmented control
+  control (SHARP, INTEGER, SMOOTH; left and right step it, Confirm cycles it). Render scale is a segmented control
+  (1X to 4X), shown only in an Enhanced or Ace run on the Vulkan renderer; its description says that the launcher saves
+  it for the game where it does, or what to do after a refused change
+  ([contract 10.25](ENHANCEMENT_CONTRACT.md#1025-changing-the-render-scale-while-a-game-runs)). Frame pacing is a segmented control
   with the library's two choices (PSP TIMING, NO EXTRA CAP), shown only when one of them is in force, so a
   developer's numeric `SR_FPS_CAP` gets no row. The performance HUD is a toggle, and Ace Mode's speed readout one
   more in an Ace run that can draw it. Dump textures, last, is a toggle shown only in an Enhanced or Ace run on the
   Vulkan renderer; its description says what it saves, or why the last start was refused, and while it is on how
   many files it has saved, why it stopped when it did, and how many textures that change every frame it no longer
   saves. A `FOOTNOTE` says the changes apply now and last until the game closes; the player's Settings keep the
-  saved values. BACK.
+  saved values. BACK. With all seven rows in a 960 x 600 window BACK starts below the card's edge; focusing it scrolls
+  to it, and Esc goes back from any row.
 - Controls (640 px, or 880 px in two side-by-side tables when the window is under 720 px high and there are more
   than six rows): a PSP / KEYBOARD / CONTROLLER header in `EYEBROW` and 38 px rows (34 px when split) with `line`
   dividers; an unbound control shows an em dash. The rows describe the mapping in force: the window's own key
@@ -1337,8 +1359,11 @@ wording, do not exist yet.
   visual cue.
 - Colour never carries meaning alone: a status is a marker shape and a word, a selected value has an edge or a fill
   as well as its text colour, and a key the on-screen keyboard cannot type loses its outline as well as dimming.
-- Not there yet: no screen-reader support
-  ([#2748](https://github.com/Jstar269/nakagawa-recomp/issues/2748)); English is the only shipped language;
+- On Windows the launcher gives a screen reader each control's name, role and state, the text around them, and the
+  focus as it moves ([#2748](https://github.com/Jstar269/nakagawa-recomp/issues/2748)). `src/ui` lists them from the
+  calls that draw the page (`nk_ui_access_item`), and `src/player/ui/player_ui_access.c` answers UI Automation with
+  that list. No screen reader has been tried with it.
+- Not there yet: no screen-reader support in the in-game menu, on Linux or on Android; English is the only shipped language;
   no light theme and no colour-blind palette;
   a Windows contrast theme changes the focus ring only. The full list, with workarounds, is in
   [`ACCESSIBILITY.md`](../ACCESSIBILITY.md#known-limitations).

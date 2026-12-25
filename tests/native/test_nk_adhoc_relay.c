@@ -181,6 +181,56 @@ static void test_lobby_parse(void) {
           "back-to-back packets");
 }
 
+/* Nakagawa's mark (#5842): two spaces after the name, as a public status list shows it. */
+static void test_name_mark(void) {
+    char out[NK_RELAY_NICKNAME_LEN + 1u];
+    uint8_t p[NK_LOBBY_LOGIN_SIZE];
+    CHECK(nk_relay_name_add_mark(out, "Player") && strcmp(out, "Player  ") == 0, "the mark is two spaces");
+    CHECK(nk_lobby_login(p, k_mac, out, "ULUS10000") == 144u && memcmp(p + 7, "Player  ", 8) == 0 &&
+              all_zero(p + 15, 128u - 8u),
+          "the login holds the marked name and zeros");
+    CHECK(nk_relay_name_has_mark(out, strlen(out)), "a marked name reads as marked");
+    nk_relay_name_remove_mark(out);
+    CHECK(strcmp(out, "Player") == 0, "the mark comes off again");
+    nk_relay_name_remove_mark(out);
+    CHECK(strcmp(out, "Player") == 0, "a name with no mark stays as it is");
+    nk_relay_name_remove_mark(NULL);
+
+    /* A name that ends in spaces, like the mark, comes back as it was. */
+    static const char *const names[] = {"P", "P ", "P  ", "P   ", " ", "A  B", "\xE3\x83\x8A"};
+    for (size_t i = 0; i < sizeof names / sizeof names[0]; i++) {
+        CHECK(nk_relay_name_add_mark(out, names[i]) && strlen(out) == strlen(names[i]) + 2u &&
+                  nk_relay_name_has_mark(out, strlen(out)),
+              "name %u is marked", (unsigned)i);
+        nk_relay_name_remove_mark(out);
+        CHECK(strcmp(out, names[i]) == 0, "name %u comes back as it was", (unsigned)i);
+    }
+
+    /* 30 bytes are the longest name that carries it; a longer one is copied as it is. */
+    char name[NK_RELAY_NICKNAME_LEN + 2u];
+    for (size_t len = 29u; len <= NK_RELAY_NICKNAME_LEN; len++) {
+        memset(name, 'n', len);
+        name[len] = '\0';
+        const bool marked = nk_relay_name_add_mark(out, name);
+        CHECK(marked == (len <= 30u) && strncmp(out, name, len) == 0 &&
+                  strlen(out) == len + (marked ? 2u : 0u) &&
+                  nk_relay_name_has_mark(out, strlen(out)) == marked,
+              "a name of %u bytes", (unsigned)len);
+    }
+    memset(name, 'n', sizeof name - 1u);
+    name[sizeof name - 1u] = '\0';
+    CHECK(!nk_relay_name_add_mark(out, name) && out[0] == '\0', "a 129-byte name is no name");
+    CHECK(!nk_relay_name_add_mark(out, "") && out[0] == '\0' && !nk_relay_name_add_mark(out, NULL),
+          "nor is an empty one");
+
+    /* From a status list: a piece of a text, not terminated. */
+    CHECK(nk_relay_name_has_mark("Player  </user>", 8u) && !nk_relay_name_has_mark("Player  </user>", 7u),
+          "only the bytes given are read");
+    CHECK(!nk_relay_name_has_mark("  ", 2u) && !nk_relay_name_has_mark("", 0u) &&
+              !nk_relay_name_has_mark(NULL, 8u) && !nk_relay_name_has_mark("Player \t", 8u),
+          "two spaces alone, nothing and a tab are no mark");
+}
+
 static void test_relay_init(void) {
     uint8_t p[NK_RELAY_INIT_SIZE];
     memset(p, 0xee, sizeof p);
@@ -490,6 +540,7 @@ int main(void) {
     test_login();
     test_lobby_requests();
     test_lobby_parse();
+    test_name_mark();
     test_relay_init();
     test_relay_data();
     test_ports();

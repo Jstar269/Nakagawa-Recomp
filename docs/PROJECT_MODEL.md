@@ -104,7 +104,7 @@ The project intends to:
 - deliver one-click play from a PSP ISO the user owns, without the developer toolchain
   ([#308](https://github.com/Jstar269/nakagawa-recomp/issues/308)), within the lawful-input and fail-closed rules;
 - move more of the runtime from high-level emulation to low-level emulation, measured against a physical PSP;
-- take the Linux and Android player builds, which exist as development builds, to full support ([#306](https://github.com/Jstar269/nakagawa-recomp/issues/306),
+- take the Linux and Android player builds, which are Experimental in v0.1.0, to full support ([#306](https://github.com/Jstar269/nakagawa-recomp/issues/306),
   [#360](https://github.com/Jstar269/nakagawa-recomp/issues/360); see [LINUX_DEVELOPMENT.md](LINUX_DEVELOPMENT.md) and
   [ANDROID_DEVELOPMENT.md](ANDROID_DEVELOPMENT.md)) and bring the player to macOS
   ([#329](https://github.com/Jstar269/nakagawa-recomp/issues/329)).
@@ -280,7 +280,7 @@ under the GPL 2.0 (and later), and its files carry their own notices. It works o
 ([network use](SETUP.md#network-use)).
 
 For general PSP play on a PC, phone or handheld, especially if you want save states, **use PPSSPP.**
-Nakagawa is an experimental pre-release with one playable retail game.
+Nakagawa is a work in progress with one playable retail game.
 
 ## How it differs
 
@@ -312,11 +312,8 @@ in for the PSP's system software, graphics and sound. The player is written in C
   own open fonts ([#313](https://github.com/Jstar269/nakagawa-recomp/issues/313)) unless you import the fonts from
   your own PSP in Settings > **PSP FONTS** (from a source checkout, `python tools/nk_cli.py fonts import <folder>`
   also works; [how to copy them](SETUP.md#copying-the-fonts-from-your-psp)).
-- The player works offline, and every connection it can make is opt-in and off by default. In v0.0.4 those are
-  fetching build tools when they aren't already present, checking for a newer version when you ask, and the
-  features new since v0.0.3: achievements, cover art, online play and a cheat database download. v0.0.4 doesn't
-  download updates itself, and links to the release page instead. [Network use](SETUP.md#network-use) lists
-  each connection, the host it reaches and when.
+- The player works offline, and every connection it can make is opt-in and off by default.
+  [Network use](SETUP.md#network-use) lists each connection, the host it reaches and when.
 
 [`docs/ARCHITECTURE.md`](ARCHITECTURE.md#pipeline) describes the pipeline, and
 [`docs/CODE_TOUR.md`](CODE_TOUR.md) follows one game through the code.
