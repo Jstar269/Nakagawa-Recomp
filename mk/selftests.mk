@@ -1478,7 +1478,9 @@ $(HIDDEN_WINDOW_TARGETS): export SR_WINDOW_HIDDEN ?= 1
 # inside a colour target's span) at 4, rtt-1x-reads (#2279: the render-target reads that
 # decode guest VRAM at 1x at every scale), rtt-own-format (#5780: such a read of the target being
 # drawn, which goes to ge.c where it meets the pixels drawn) and rtt-vram-view (a target read
-# through each view of VRAM) at 2 and 4 (the whole-suite run covers 1x). points (#3239: points drawn on the GPU,
+# through each view of VRAM) at 2 and 4 (the whole-suite run covers 1x). wide-stride (#3287: a target whose rows are wider than its
+# image) runs alone at 4, and at 1 with the native twin under the validation layer, which finds a copy past the image, and so
+# does ram-target (#3286: a framebuffer in main RAM, held only inside a GE run). points (#3239: points drawn on the GPU,
 # no readback, equal to ge.c) runs alone at 2 and 4, with the native twin at 4, and on each
 # destination-read path at 1 and 4. The 32-bit host depth buffer (#2051) runs
 # host-depth with the key off and then on (`--depth 32`) at scales 1 and 4, the key-off run
@@ -1654,6 +1656,10 @@ gpu-coherence-selftest: $(GPU_COHERENCE_BIN)
 	done
 	$(GPU_COHERENCE_RUN) --scale 2 --case scaled-upload
 	$(GPU_COHERENCE_RUN) --scale 4 --case scaled-upload
+	$(GPU_COHERENCE_RUN) --scale 4 --case wide-stride
+	$(GPU_COHERENCE_RUN) --scale 4 --case ram-target
+	$(GPU_COHERENCE_RUN) --validation --dst-read snapshot --twin native --case ram-target
+	$(GPU_COHERENCE_RUN) --validation --dst-read snapshot --twin native --case wide-stride
 	$(GPU_COHERENCE_RUN) --scale 2 --case target-rekey
 	$(GPU_COHERENCE_RUN) --scale 4 --case target-rekey
 	$(GPU_COHERENCE_RUN) --twin native --scale 2 --case target-rekey
@@ -2154,10 +2160,10 @@ gpu-dst-read-mutants: shader-verify $(RT_GE_O)
 # the raw texel coordinate instead of the centre of the texel ge.c picks, 7 drops the batch placement of
 # a line that reads the destination (the snapshot route), 8 drops the rule that keeps a line whose
 # texture overlaps its own framebuffer on ge.c, 9 sizes an 8888 framebuffer at 2 bytes a pixel, 10
-# sees only a texture that starts inside the framebuffer, 11 skips the footprint of a transform-mode
-# line's last pixel, 12 calls exactly one texel per pixel minified, 13 draws an antialiased line on the
-# GPU (fallback-reasons catches 9 to 13), 14 has hook_line ask the textured rule alone instead of
-# line_forced, so the lines case's antialiased list reaches the GPU, and 15 draws a clear-mode line on the GPU
+# sees only a texture that starts inside the framebuffer (fallback-reasons catches 9 and 10), 11 leaves
+# psp.frag's integer texel path off, so a linear texel comes from the sampler, 12 calls exactly one texel
+# per pixel minified, 13 keeps the vertex alpha of an antialiased line, 14 samples an antialiased line at
+# its vertices' texture coordinates, and 15 draws a clear-mode line on the GPU
 # with the sprite clear state (#3249), so the lines case's clear-mode list takes no fallback. Each builds its
 # own binary and must fail with its own message. Exit 77 (no Vulkan device) prints a SKIP line and fails the
 # target with status 77.
@@ -2169,15 +2175,15 @@ gpu-line-mutants: shader-verify $(RT_GE_O)
 		args="--case lines"; \
 		case $$m in \
 			3) kill="lines\]: tex-(transform-8888|blend-twice-5551): read back, [1-9][0-9]* depth values differ";; \
-			5) kill="lines\]: tex-mag-linear-8888 list took the software fallback for [1-9]";; \
+			5) kill="lines\]: tex-mag-linear-8888: [1-9][0-9]* pixels differ from ge.c";; \
 			7) args="--dst-read snapshot --case lines"; kill="lines\]: tex-blend-twice-5551: [1-9][0-9]* pixels differ from ge.c";; \
 			8) kill="lines\]: tex-feedback-8888 list took the software fallback for [0-9]+ primitives";; \
 			9) args="--case fallback-reasons"; kill="fallback-reasons\]: line texture in the second half of an 8888 framebuffer gave -1";; \
 			10) args="--case fallback-reasons"; kill="fallback-reasons\]: line texture running into the framebuffer from below it gave -1";; \
-			11) args="--case fallback-reasons"; kill="fallback-reasons\]: line transform, minified at its last pixel only gave -1";; \
-			12) args="--case fallback-reasons"; kill="fallback-reasons\]: line one texel per pixel, min linear gave [0-9]";; \
-			13) args="--case fallback-reasons"; kill="fallback-reasons\]: antialiased line, untextured gave -1";; \
-			14) kill="lines\]: aa-8888 list took the software fallback for 0 primitives";; \
+			11) kill="lines\]: tex-linear-8888: [1-9][0-9]* pixels differ from ge.c";; \
+			12) kill="lines\]: tex-mixed-8888: [1-9][0-9]* pixels differ from ge.c";; \
+			13) kill="lines\]: aa-5551: [1-9][0-9]* pixels differ from ge.c";; \
+			14) kill="lines\]: tex-aa-8888: [1-9][0-9]* pixels differ from ge.c";; \
 			15) kill="lines\]: clear-8888 list took the software fallback for 0 primitives";; \
 			*) kill="lines\]: tex-[a-z0-9-]*: [1-9][0-9]* pixels differ from ge.c";; \
 		esac; \
@@ -2221,16 +2227,17 @@ gpu-stencil-once-mutants: shader-verify $(RT_GE_O)
 # the first), 2 keeps the fixed-function blend for a blended 8888 logic-op state (the blend then runs
 # after the logic op: the blended cells differ), 3 hands psp.frag the operation with its lowest bit
 # flipped, 4 runs the logic op in clear mode (the clear cells differ), and 5 leaves logic-op states out
-# of batch_reads_dst (their batches read a stale destination copy), all on the snapshot path; 6 sends no
-# logic-op state that takes stencil passes to ge.c (fallback-reasons); 7 leaves the logic op out of the
-# built-state template's key, so a cell reuses the state of the cell before it. Each builds its own binary and
+# of batch_reads_dst (their batches read a stale destination copy), 6 draws the colour batch of a set of
+# stencil passes without the logic op, 7 leaves the logic op out of the built-state template's key, so a
+# cell reuses the state of the cell before it, and 8 draws the colour batch of a depth-blind pair
+# without the logic op, all on the snapshot path. Each builds its own binary and
 # must fail with its own message. Exit 77 (no Vulkan device: the snapshot path needs nothing more)
 # prints a SKIP line and fails the target with status 77.
 gpu-logic-op-mutants: shader-verify $(RT_GE_O)
 	$(NK_REQUIRE_POSIX_SHELL)
 	@$(GPU_COHERENCE_MUTANT_FNS); nk_objdir=$(BUILD_DIR)/gpu_coherence_logic_mutant_objects; \
 	nk_mutant_objects SR_GPU_LOGIC_MUTANT "$$nk_objdir" || exit 1; \
-	for m in 1 2 3 4 5 6 7; do \
+	for m in 1 2 3 4 5 6 7 8; do \
 		args="--dst-read snapshot --case logic-op"; \
 		case $$m in \
 			1) kill="logic-op\]: fmt=[0-3]: [1-9][0-9]* pixels differ from ge.c";; \
@@ -2239,7 +2246,8 @@ gpu-logic-op-mutants: shader-verify $(RT_GE_O)
 			4) kill="logic-op\]: fmt=0 cell=[0-9]+ \(op [0-9]+, variant 4\)";; \
 			5) kill="logic-op\]: fmt=0: [1-9][0-9]* pixels differ from ge.c";; \
 			7) kill="logic-op\]: fmt=0 cell=1 \(op 1, variant 0\)";; \
-			*) args="--case fallback-reasons"; kill="fallback-reasons\]: logic XOR, stencil passes gave -1, want 2";; \
+			6) kill="logic-op\]: fmt=0 depth cell=[0-9]+ \(op [0-9]+, variant ([6-9]|10|11)\)";; \
+			*) kill="logic-op\]: fmt=0 depth cell=[0-9]+ \(op [0-9]+, variant [0-5]\)";; \
 		esac; \
 		bin=$(BUILD_DIR)/gpu_coherence_logic_mutant$$m.exe; \
 		nk_mutant_link "$$bin" "$$nk_objdir" SR_GPU_LOGIC_MUTANT=$$m || exit 1; \
