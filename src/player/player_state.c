@@ -13477,7 +13477,7 @@ static int player_saves_move(const char *from, const char *to, bool replace) {
             return -1;
         }
     }
-    return replace ? nk_rename_utf8(from, to) : nk_rename_noreplace_utf8(from, to);
+    return replace ? nk_rename_utf8(from, to) : nk_rename_noreplace_locked_utf8(from, to);
 }
 #define player_saves_rename(from, to) player_saves_move(from, to, false)
 #define player_saves_publish(from, to) player_saves_move(from, to, true)
@@ -13540,7 +13540,9 @@ static bool player_saves_remove_tree(const char *path) {
 }
 #else
 #define player_saves_remove_tree(path) nk_platform_remove_tree((path), NULL)
-#define player_saves_rename nk_rename_noreplace_utf8
+/* Every caller holds the stick's lock, for a game's own folder too, so a file also moves on a
+   drive with neither hard links nor a no-replace rename (#5948). */
+#define player_saves_rename nk_rename_noreplace_locked_utf8
 #define player_saves_publish nk_rename_utf8
 #define player_saves_aside_mkdir nk_platform_mkdir_p
 #define player_saves_aside_rename nk_rename_utf8

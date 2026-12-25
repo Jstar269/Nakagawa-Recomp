@@ -18235,6 +18235,21 @@ static void test_saves_removal_that_stops_puts_the_saves_back(void) {
         }
         saves_test_aside_errors(0, 0, 0);
 #ifdef SAVES_TEST_PLAIN_DRIVE
+        if (mode == 3) {
+            /* A save that is a single file goes back on that drive too, or every later look at the
+               saves would be refused. */
+            char loose[NK_MAX_PATH * 2], moved[NK_MAX_PATH * 2];
+            static const char head[] = "SVH04947-remove-20261225-110300";
+            stick_test_path(loose, sizeof(loose), s.paths.stick, "PSP/SAVEDATA/LOOSE.BIN");
+            stick_test_file(s.f.saves_root, ".SVH04947-remove-20261225-110300/PSP/SAVEDATA/LOOSE.BIN",
+                            "one file");
+            stick_test_path(moved, sizeof(moved), s.f.saves_root, ".SVH04947-remove-20261225-110300");
+            snprintf(error, sizeof(error), "%s\nunit 0 PSP/SAVEDATA/LOOSE.BIN\n", head);
+            saves_test_write_record(marker, error);
+            saves_test_next_start();
+            assert(nk_platform_path_missing(marker) && nk_platform_path_missing(moved));
+            assert(saves_test_has_text(loose, "one file"));
+        }
         s_saves_test_plain_drive = false;
 #endif
         /* Two moves a save in the try, then one; every second stop of the try has one aside, and
