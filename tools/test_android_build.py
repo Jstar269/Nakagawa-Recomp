@@ -4725,6 +4725,8 @@ class AndroidTitleLibraryTests(unittest.TestCase):
         pid_file, stop_file = folder / "title-launch-1-1.pid", folder / "title-launch-1-1.stop"
         self.assertEqual(self._probe("--record-start", str(pid_file), "4242"), ["START"])
         self.assertEqual(pid_file.read_text(encoding="ascii"), "4242\n")
+        # The stopped title is another launch, whose pid file does not exist yet.
+        pid_file.unlink()
         stop_file.write_bytes(b"")
         self.assertEqual(self._probe("--record-start", str(pid_file), "4243"), ["REFUSED"])
         self.assertEqual(list(folder.iterdir()), [], "both files are gone")
