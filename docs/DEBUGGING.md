@@ -1858,13 +1858,15 @@ keep it with your logs.
 ##### A run a person plays
 
 `SR_RECORD_PLAYED=1` beside `SR_RECORD` is for a run somebody plays
-([#4969](https://github.com/Jstar269/nakagawa-recomp/issues/4969)). Three things change:
+([#4969](https://github.com/Jstar269/nakagawa-recomp/issues/4969)). Four things change:
 
 - the dialogs in the window wait for the person, where any other recorded run answers them at once;
 - each VBLANK waits until the host has spent a PSP display period on it, as in
   [save-state play](#saving-and-loading-stage-1-opt-in), so the game runs at its own speed;
 - the game's calendar starts at the real date and time, and so do the dates of the saves it writes. The
-  recording keeps that start (`NKCLK`) and its replay starts there too.
+  recording keeps that start (`NKCLK`) and its replay starts there too;
+- the pause menu has no **Render scale** row: a game can read what was drawn, which follows the scale, and the
+  recording holds no change of it.
 
 Trouble with the recording then never stops the game: a file that cannot be created, or a checkpoint
 with too many threads, prints `RECORDING_STOPPED:` and the game goes on.

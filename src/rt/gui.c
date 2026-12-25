@@ -519,6 +519,11 @@ static void gui_pause_render_scale(int scale) {
                                                     : NK_UI_STR(OVERLAY_SETTINGS_RENDER_SCALE_FAILED);
 }
 
+/* The scale the row shows, or 0 for no row. A session a person records (#4969) has none: a game can
+ * read what was drawn, which follows the scale, and a recording does not hold a change of it, so its
+ * replay would not see the same bytes. */
+static int gui_pause_render_scale_row(void) { return sr_replay_played() ? 0 : gegpu_render_scale_row(); }
+
 /* Whether the launcher that started this run keeps the row's choice: the desktop one does, from the
  * event file it names, unless it started the run in Performance mode (#5339). The Android app does not
  * read the event yet. */
@@ -3920,7 +3925,7 @@ static int gui_pause_compose(int w, int h, int rgba) {
          * Frame pacing choices. */
         model.fullscreen = pause_fullscreen_row(sdl3vk_fullscreen());
         model.pacing = pause_pacing_row(present_cap());
-        model.render_scale = gegpu_render_scale_row();
+        model.render_scale = gui_pause_render_scale_row();
         model.render_scale_note = s_pause_render_scale_note;
         model.render_scale_saved = gui_pause_render_scale_saved();
         model.texdump = gegpu_texdump_row();
@@ -5991,6 +5996,8 @@ static int s_stub_memory_failed;
 int gegpu_target_memory_failed(void) { return s_stub_memory_failed; }
 static const char *s_stub_rescale_refusal;   /* why the renderer refuses the change; NULL: it takes it */
 static int s_stub_rescale_asked;
+static int s_stub_render_scale_row;
+int gegpu_render_scale_row(void) { return s_stub_render_scale_row; }
 int gegpu_set_render_scale(int scale, char *err, size_t err_cap) {
     s_stub_rescale_asked = scale;
     snprintf(err, err_cap, "%s", s_stub_rescale_refusal ? s_stub_rescale_refusal : "");
@@ -7369,6 +7376,14 @@ static void selftest_render_scale_row_wiring(const char *self) {
     (void)snprintf(path, sizeof(path), "%s.scale.events", self);
     (void)remove(path);
     selftest_dialog_env("SR_BOOT_EVENT_FILE", path);
+
+    /* A session a person records has no row: a recording holds no change of the scale (#4969). */
+    s_stub_render_scale_row = 2;
+    assert(gui_pause_render_scale_row() == 2);
+    s_stub_paced_by[2] = 1;
+    assert(gui_pause_render_scale_row() == 0);
+    s_stub_paced_by[2] = 0;
+    s_stub_render_scale_row = 0;
 
     static const struct { const char *refusal, *note; } refusals[] = {
         {"the Vulkan renderer is not running", "Needs the Vulkan renderer."},
