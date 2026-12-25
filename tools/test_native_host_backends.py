@@ -1129,8 +1129,10 @@ class NativeHostExitSourceTests(unittest.TestCase):
             with self.subTest(field=field):
                 given = re.findall(rf"\bmodel\.{field} = |&model\.{field}\b", model)
                 self.assertEqual(len(given), 1, f"gui_pause_model must set {field} once")
-        # The Render scale row (#3391): the scale in force, a refused change's note, and who keeps it.
-        for line in ("model.render_scale = gegpu_render_scale_row();",
+        # What says that the game runs on (#5853), and the Render scale row (#3391): the scale in force, a
+        # refused change's note, and who keeps it.
+        for line in ("model.running = s_running_menu != 0;",
+                     "model.render_scale = gegpu_render_scale_row();",
                      "model.render_scale_note = s_pause_render_scale_note;",
                      "model.render_scale_saved = gui_pause_render_scale_saved();"):
             self.assertIn(line, model)
