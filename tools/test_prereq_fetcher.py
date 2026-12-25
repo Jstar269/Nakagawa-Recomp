@@ -2911,13 +2911,22 @@ class TestNetworkEgressAllowlist(unittest.TestCase):
 
     def test_factory_reset_reports_a_credential_delete_failure(self) -> None:
         main = (REPO_ROOT / "src" / "player" / "main.c").read_text(encoding="utf-8")
-        reset = main[main.index("if (app->request_factory_reset) {"):
+        reset = main[main.index("if (app->request_factory_reset || app->request_factory_delete) {"):
                      main.index("if (app->request_package_status_retry) {")]
         # The delete goes through the wrapper: a UI regression build confirms a factory reset
         # (test_settings_factory_reset_asks_then_moves_the_data_aside), and a direct platform
         # call there deleted the token of the PC that ran the tests (#5100).
-        self.assertRegex(reset, r"if \(player_app_factory_reset\(app, stamp\) &&\s+"
-                                r"nk_platform_credential_store_available\(\) &&\s+"
+        self.assertRegex(reset, r"const bool reset = deletes\s+"
+                                r"\? player_app_factory_delete\(app, stamp, app->factory_delete_extra\)\s+"
+                                r": player_app_factory_reset\(app, stamp\);")
+        # Windows refuses to move a folder that the measurement still lists.
+        self.assertLess(reset.index("player_storage_stop(&run->storage);"),
+                        reset.index("player_app_factory_delete(app, stamp"))
+        # What a reset could not delete is named to the person before the player quits.
+        self.assertRegex(reset, r"if \(reset && app->factory_reset_leftover\[0\] && run->interactive_window &&"
+                                r"[^{]*\{[^}]*ERROR_FACTORY_DELETE_LEFTOVER_FORMAT\),\s+"
+                                r"app->factory_reset_leftover\);\s+player_host_show_simple_message_box\(")
+        self.assertRegex(reset, r"if \(reset && nk_platform_credential_store_available\(\) &&\s+"
                                 r"!player_ach_credential_delete\(\)\)")
         self.assertNotIn("nk_platform_credential_delete", reset)
         self.assertIn("player_host_show_simple_message_box(SDL_MESSAGEBOX_WARNING", reset)

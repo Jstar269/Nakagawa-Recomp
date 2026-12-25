@@ -265,6 +265,41 @@ NkUiStyle scr_flow_box_style(const NkUiTheme *theme, uint32_t fill) {
     return style;
 }
 
+/* A choice that fits is the ordinary control. One wider than the card, as at a larger text
+   size, breaks across lines and grows down, clear of the card's scroll bar, and keeps its
+   action and focus ID. */
+bool scr_choice_button(NkUi *ui, NkUiId id, const char *label, float width) {
+    NkUiLayout layout;
+    NkUiStyle style;
+    const NkUiTheme *theme = nk_ui_theme(ui);
+    NkUiTextStyle text = nk_ui_type(nk_ui_button_role(0u), nk_ui_button_text_rgba(ui, 0u));
+    bool focused;
+    float min_height;
+    if (nk_ui_button_width(ui, label, 0u) <= width) {
+        return nk_ui_button(ui, id, label, 0u);
+    }
+    nk_ui_button_configuration(ui, 0u, &layout, &style);
+    min_height = layout.height.value;
+    layout.width = sizing_fixed(width);
+    layout.height = sizing_fit();
+    layout.height.min = min_height;
+    layout.padding_top = layout.padding_bottom = NK_UI_SPACE_2;
+    layout.align_x = NK_UI_ALIGN_START;
+    nk_ui_register_button(ui, id, 0u);
+    focused = nk_ui_button_focused(ui, id);
+    if (nk_ui_pressed(ui, id)) style.fill_rgba = theme->pressed;
+    else if (focused || nk_ui_hovered(ui, id)) style.fill_rgba = theme->surface_high;
+    style.transition = NK_UI_TRANSITION_COLOR;
+    style.transition_s = (float)NK_UI_MOTION_FAST;
+    if (!nk_ui_begin_container(ui, id, &layout, &style)) return false;
+    if (focused) nk_ui_focus_ring(ui, id, NK_UI_RADIUS_CONTROL);
+    text.wrap = true;
+    nk_ui_text(ui, id, nk_ui_text_break(ui, nk_ui_caps(ui, label), &text,
+                                       width - layout.padding_left - layout.padding_right), &text);
+    nk_ui_end_container(ui);
+    return nk_ui_take_activation(ui, id);
+}
+
 void scr_flow_bytes(char *out, size_t cap, unsigned long long bytes) {
     static const char *const units[] = {
         NK_UI_STR(FLOW_UNIT_KB), NK_UI_STR(FLOW_UNIT_MB), NK_UI_STR(FLOW_UNIT_GB)
