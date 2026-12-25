@@ -2470,8 +2470,8 @@ static void launch_stick_report_kept(NkLaunchSession *session, const NkMemstickP
     size_t used = 0u;
     for (size_t i = 0; i < count; ++i) {
         size_t room = sizeof(session->stick_kept) - used;
-        int n = snprintf(session->stick_kept + used, room, "%s%s\t%s\t%s", used ? "\n" : "",
-                         kept[i].path, kept[i].stick_slot, kept[i].kept_slot);
+        int n = snprintf(session->stick_kept + used, room, "%s%s\t%s\t%s\t%s", used ? "\n" : "",
+                         kept[i].path, kept[i].stick_slot, kept[i].kept_slot, kept[i].store_slot);
         if (n < 0 || (size_t)n >= room) {
             session->stick_kept[used] = '\0';
             break;

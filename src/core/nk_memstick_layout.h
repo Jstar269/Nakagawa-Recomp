@@ -113,6 +113,7 @@
 #ifndef NK_MEMSTICK_LAYOUT_H
 #define NK_MEMSTICK_LAYOUT_H
 
+#include "nk_platform.h"
 #include "nk_types.h"
 
 #include <stdbool.h>
@@ -179,7 +180,10 @@ typedef enum {
     /* A path the operation would create or publish is longer than this system's file
      * APIs accept (MAX_PATH on Windows without long paths) or than NK_MAX_PATH. It is
      * found before anything is written. */
-    NK_MEMSTICK_COLLISION_PATH_TOO_LONG
+    NK_MEMSTICK_COLLISION_PATH_TOO_LONG,
+    /* nk_memstick_savedata_bring_in only: the stick's lock file cannot be opened or locked, and
+     * nobody holds it. Its code is the one a start gives, SAVES_LAYOUT_IO. */
+    NK_MEMSTICK_COLLISION_LOCK_IO
 } NkMemstickCollisionResult;
 
 /* Copy one colliding PSP/SAVEDATA folder from two legacy slots during first migration.
@@ -228,6 +232,10 @@ typedef struct {
     NkMemstickPlanDecision decision;
     /* Index of the stored equivalent version. A materialized version refers to itself. */
     size_t copy_of;
+    /* The latest write of any file in it, as the scan that read it saw it. has_written is false
+     * for an empty folder and for a unit read from a journal, which keeps no time. */
+    NkFileWriteTime written;
+    bool has_written;
 } NkMemstickPlanUnit;
 
 typedef enum {
@@ -330,7 +338,8 @@ NkMemstickCollisionResult nk_memstick_savedata_bring_in_offer(const char *saves_
 
 /* Acquire the stick lock, verify the selected offer, and apply it without
  * replacing any files. An immutable completion receipt identifies that legacy
- * version. A retry verifies any output before completing a confirmed intent.
+ * version. A retry verifies any output before completing a confirmed intent, which then no
+ * longer needs the old folder.
  * PATH_TOO_LONG (BRING_IN_PATH_TOO_LONG): a journal or output path of this unit,
  * such as Kept copies/<slot>/Bring In/<generation>/PSP/SAVEDATA/<save>/<file>, would
  * pass the platform limit; nothing is written. The offer above reports the same code
@@ -359,15 +368,20 @@ typedef struct {
     size_t count;           /* how many such saves the folder holds */
 } NkMemstickChangedSource;
 
-/* Every folder of a READY layout whose status is "moved" or "changed-after-move" and that holds
- * a save written after the move: a PSP/SAVEDATA folder the move did not copy (its bytes are in
- * no unit of the frozen plan) and Bring In has not taken (no receipt), whose latest file is
- * newer than the move (the older write time of the file the source's "record" names, which the
- * move writes once, and of the promotion's marker). Other bytes with an older time, or a newer
- * time on bytes the move copied, are not such a save. Reads only. COPIED with *out (free it) and *count set, possibly to none;
- * LAYOUT_BLOCKED when there is no READY stick; any other result names what could not be read,
- * with *out empty. *record_current, when given, says whether the record's statuses already
- * match: false means nk_memstick_mark_changed_after_move would change it. */
+/* Every folder of a READY layout whose status is "moved" or "changed-after-move", and every
+ * folder in <saves> that has a game's name and that the layout does not list (a game first
+ * played in an older Nakagawa after the move), that holds a save written after the move: a
+ * PSP/SAVEDATA folder the move did not copy (its bytes are in no unit of the frozen plan) and
+ * Bring In has not taken (no receipt), whose latest file is newer than the move (the older write
+ * time of the file the source's "record" names, which the move writes once, and of the
+ * promotion's marker; for a folder the layout does not list, the marker's). Other bytes with an
+ * older time, or a newer time on bytes the move copied, are not such a save. Reads only. COPIED
+ * with *out (free it) and *count set, possibly to none; LAYOUT_BLOCKED when there is no READY
+ * stick; any other result names what could not be read, with *out empty. *record_current, when
+ * given, says whether the record's statuses already match: false means
+ * nk_memstick_mark_changed_after_move would change it. A folder the layout does not list is
+ * never recorded there, and one that cannot be read is passed over and named on stderr
+ * (OLDER_SAVES_FOLDER_SKIPPED): it hides no other folder's save. */
 NkMemstickCollisionResult nk_memstick_find_changed_after_move(const char *saves_root,
                                                               NkMemstickChangedSource **out,
                                                               size_t *count,
@@ -475,12 +489,14 @@ NkMemstickCollisionResult nk_memstick_savedata_move_rescan(const char *saves_roo
                                                            NkMemstickSavePlan *now);
 
 /* A save the first move found in two old folders with different bytes: the copy of
- * `stick_slot` is on the stick at `path`, and the copy of `kept_slot` is in
- * Kept copies/<kept_slot>/<path>. */
+ * `stick_slot` is on the stick, and the copy of `kept_slot` is in
+ * Kept copies/<store_slot>/<path>. store_slot is kept_slot, or the other old folder whose equal
+ * version was kept for both. */
 typedef struct {
     char path[NK_MAX_PATH];        /* relative to the stick, with '/': "PSP/SAVEDATA/COMMON01" */
     char stick_slot[NK_MAX_PATH];
     char kept_slot[NK_MAX_PATH];
+    char store_slot[NK_MAX_PATH];
 } NkMemstickKeptCopy;
 
 /* Every such save of the first move, in plan order, from its frozen plan, which stays after

@@ -9455,13 +9455,15 @@ static void player_app_set_kept_copies_notice(PlayerApp *app, const NkLaunchSess
         line += span + (line[span] ? 1u : 0u);
         char *stick = strchr(row, '\t');
         char *kept = stick ? strchr(stick + 1, '\t') : NULL;
-        if (!kept) break;
+        char *store = kept ? strchr(kept + 1, '\t') : NULL;
+        if (!store) break;
         *stick++ = '\0';
         *kept++ = '\0';
+        *store++ = '\0';
         size_t used = strlen(notice);
         char text[sizeof(app->kept_copies_notice)];
         int n = snprintf(text, sizeof(text), NK_UI_STR(STICK_KEPT_NOTICE_LINE_FORMAT), row, stick,
-                         kept, kept, row);
+                         kept, store, row);
         if (n < 0 || (size_t)n + 1u >= size - used) break;
         snprintf(notice + used, size - used, " %s", text);
         ++shown;
@@ -9474,8 +9476,8 @@ static void player_app_set_kept_copies_notice(PlayerApp *app, const NkLaunchSess
         if (strlen(more) + 1u < size - used) snprintf(notice + used, size - used, " %s", more);
     }
     app->kept_copies_notice_visible = app->active_view == VIEW_LIBRARY;
-    printf("[PLAYER] STICK_KEPT_COPIES: %lu saves of the first move are kept beside the shared "
-           "Memory Stick\n", (unsigned long)session->stick_kept_count);
+    printf("[PLAYER] STICK_KEPT_COPIES: %lu saves of the old folders are not on the shared Memory "
+           "Stick; their versions are in Kept copies\n", (unsigned long)session->stick_kept_count);
 }
 
 static bool player_launch_code_is(const char *reason, const char *code) {
@@ -14913,6 +14915,13 @@ static bool player_kept_slot_is(const char *slot, const char *name) {
     return *slot == '\0' && *name == '\0';
 }
 
+/* Whether the first move took this version from one of the game's old folders, as it named them:
+   its disc ID and its title ID. */
+static bool player_kept_copy_is_games(const NkMemstickKeptCopy *kept, const GameRecord *game) {
+    return player_kept_slot_is(kept->kept_slot, game->disc_id) ||
+           player_kept_slot_is(kept->kept_slot, game->title_id);
+}
+
 size_t player_app_list_kept_copies(const PlayerApp *app, int game_index,
                                    char (*out)[NK_MAX_PATH], size_t cap, size_t *total) {
     size_t written = 0u, found = 0u;
@@ -14928,12 +14937,18 @@ size_t player_app_list_kept_copies(const PlayerApp *app, int game_index,
     const GameRecord *game = &app->games[game_index];
     const char sep = nk_platform_path_separator();
     for (size_t i = 0; i < count; ++i) {
-        /* This game's old folders, as the first move named them: its disc ID and title ID. */
-        if (!player_kept_slot_is(kept[i].kept_slot, game->disc_id) &&
-            !player_kept_slot_is(kept[i].kept_slot, game->title_id)) continue;
+        if (!player_kept_copy_is_games(&kept[i], game)) continue;
+        /* Both old folders of the game can share one kept copy: it is listed once. */
+        bool listed = false;
+        for (size_t earlier = 0; !listed && earlier < i; ++earlier) {
+            listed = player_kept_copy_is_games(&kept[earlier], game) &&
+                     !strcmp(kept[earlier].store_slot, kept[i].store_slot) &&
+                     !strcmp(kept[earlier].path, kept[i].path);
+        }
+        if (listed) continue;
         char relative[NK_MAX_PATH], path[NK_MAX_PATH * 2];
         int n = snprintf(relative, sizeof(relative), "%s/%s/%s", NK_MEMSTICK_KEPT_COPIES_NAME,
-                         kept[i].kept_slot, kept[i].path);
+                         kept[i].store_slot, kept[i].path);
         if (n < 0 || (size_t)n >= sizeof(relative)) continue;
         snprintf(path, sizeof(path), "%s%c%s", saves, sep, relative);
         for (char *at = path + strlen(saves) + 1u; *at; ++at) {

@@ -246,8 +246,9 @@ typedef struct {
        chose to start without folders that changed during its copy. At most once a start. */
     bool stick_move_restarted;
     /* When this start finished the first move: each save two old folders held with different
-       bytes, one line each, "<path on the stick>\t<old folder on the stick>\t<old folder kept
-       in Kept copies>", as many as fit; stick_kept_count counts all of them. Names only. */
+       bytes, one line each, "<path on the stick>\t<old folder on the stick>\t<old folder not
+       used>\t<its copy's folder in Kept copies>", as many as fit; stick_kept_count counts all of
+       them. Two old folders with equal copies share one folder there. Names only. */
     char stick_kept[2048];
     size_t stick_kept_count;
     char title_id[64];
