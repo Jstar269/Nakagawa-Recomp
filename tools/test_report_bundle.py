@@ -1149,6 +1149,50 @@ class InstalledCopyGapTests(unittest.TestCase):
         self.assertNotIn(private_path, doctor)
         self.assertEqual(doctor, "nk_doctor printed nothing (exit 1).\n")
 
+    def gpu_report(self, stdout: bytes | None, platform: str = "win32") -> tuple[str, list[str]]:
+        """about.txt of a report whose video adapter query answered ``stdout``, and the command."""
+        answer = subprocess.CompletedProcess(["query"], 0, stdout, b"")
+        with (mock.patch.object(rb.sys, "platform", platform),
+              mock.patch.object(rb, "powershell_exe", return_value="powershell"),
+              mock.patch.object(rb, "powershell_env", return_value={}),
+              mock.patch.object(rb.subprocess, "run", return_value=answer) as launch):
+            adapters = rb._gpu_lines()
+        launch.assert_called_once()
+        # Bytes: a decoding inside subprocess leaves stdout None on Windows.
+        for keyword in ("text", "encoding", "errors", "universal_newlines"):
+            self.assertNotIn(keyword, launch.call_args.kwargs)
+        plan = rb.build_plan(self.fx.inputs(build_commit="0123abc"), IDENTITY, self.staged, now=NOW,
+                             doctor=no_doctor, gpu=lambda: adapters, memory=lambda: None)
+        with zipfile.ZipFile(rb.write_bundle(plan, self.base / "reports", now=NOW)) as archive:
+            return archive.read("about.txt").decode("utf-8"), launch.call_args.args[0]
+
+    def test_a_graphics_card_name_with_an_accent_reaches_the_report(self) -> None:
+        """#5714: PowerShell is told to write UTF-8, and the name is shown as it is."""
+        names = ("Carte vid\u00e9o de base Microsoft", "Adaptador de pantalla b\u00e1sico de Microsoft")
+        answer = "".join(f"{name} | driver 10.0\r\n" for name in names).encode("utf-8")
+        about, command = self.gpu_report(answer)
+        self.assertIn(f"GPU and driver: {names[0]} | driver 10.0\n", about)
+        self.assertIn(f"                {names[1]} | driver 10.0\n", about)
+        self.assertTrue(command[-1].startswith("[Console]::OutputEncoding = [System.Text.Encoding]::UTF8; "))
+
+    def test_a_graphics_card_name_in_a_code_page_still_makes_a_report(self) -> None:
+        """#5714: a console that keeps its code page costs the letter, never the report."""
+        for platform, suffix in (("win32", ""), ("linux", " VGA")):
+            for encoding in ("cp850", "cp1252"):
+                with self.subTest(platform=platform, encoding=encoding):
+                    about, _ = self.gpu_report(f"Carte vid\u00e9o{suffix}\r\n".encode(encoding), platform)
+                    self.assertIn(f"GPU and driver: Carte vid\ufffdo{suffix}\n", about)
+
+    def test_no_graphics_card_answer_is_left_out_of_the_report(self) -> None:
+        for answer in (None, b"", b" \r\n\r\n"):
+            with self.subTest(answer=answer):
+                self.assertIn("GPU and driver: unknown\n", self.gpu_report(answer)[0])
+
+    def test_a_control_character_in_a_graphics_card_name_stays_out(self) -> None:
+        about, _ = self.gpu_report("Test\x1b\x00\x85\u202eGPU\x07 | driver 1.0\r\n".encode("utf-8"))
+        self.assertIn("GPU and driver: Test    GPU  | driver 1.0\n", about)
+        self.assertEqual([ch for ch in about if not ch.isprintable() and ch != "\n"], [])
+
     def bundled_doctor_failure(self, error: Exception) -> str:
         (self.staged / "tools" / "nk_doctor.py").touch()
         with mock.patch.object(rb.subprocess, "run", side_effect=error) as launch:
