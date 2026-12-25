@@ -7243,7 +7243,7 @@ class NativePlayerUiTests(unittest.TestCase):
             stored = self.next_ui_run(
                 "settings",
                 (*agree, "WAIT_VIEW=online_settings,5000", "WAIT_LAID_OUT=5000",
-                 *(("KEY_DOWN", "WAIT_MS=40") * (8 + len(self.DISCORD_ROW_FOCUS))), "KEY_RETURN",
+                 f"KEY_DOWN_TO={self.SETTINGS_ACHIEVEMENTS_ACCOUNT},14", "KEY_RETURN",
                  "WAIT_VIEW=achievements_sign_in,5000", "WAIT_MS=200", *leave),
                 env_extra={**env, "NK_UI_TEST_ACH_STORED_TOKEN": self.ACH_TOKEN}, **self.TALL)
             own = self.next_ui_run("settings", (*agree, *fill, *leave), env_extra=env, **self.TALL)
