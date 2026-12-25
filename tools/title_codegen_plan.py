@@ -2325,15 +2325,21 @@ def _refuse_missing_build_libraries(target: str, make_command: str | None = None
     (`python_command`: a Linux system may have no `python` command) and of the Make about to
     run (`make_command`, as build_package takes it), and names what is missing (#4053). A
     Windows build and an Android export find their own SDL3 and Vulkan and are not asked.
+
+    What could not be checked is said on a line of its own, and the build goes on: it runs
+    the same Make, compiler and link line, and names what stops it (#5955).
     """
     if target != "host" or not _linux_host():
         return
     import nk_doctor_checks
 
-    refusal = nk_doctor_checks.linux_build_library_gaps(
+    check = nk_doctor_checks.linux_build_library_gaps(
         {**os.environ, "PYTHON": _plain_program(python_command)}, make_command=make_command)
-    if refusal:
-        raise PackageRouteError("BUILD_LIBRARIES_MISSING", refusal.partition(": ")[2])
+    if check.unanswered:
+        # On the stream the caller always reads, before Make's own output.
+        print(f"BUILD_LIBRARIES_UNCHECKED: {check.unanswered}", flush=True)
+    if check.refusal:
+        raise PackageRouteError("BUILD_LIBRARIES_MISSING", check.refusal.partition(": ")[2])
 
 
 def default_package_target() -> str:

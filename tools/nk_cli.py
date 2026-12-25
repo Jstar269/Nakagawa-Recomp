@@ -3374,7 +3374,13 @@ class _CompileProgressRelay:
                                  speed=compile_speed_line(speed, jobs, limit, free_gb))
 
 
-_BUILD_DIAGNOSTIC_MARKERS = ("error:", "cannot find", "undefined reference")
+_BUILD_DIAGNOSTIC_MARKERS = (
+    "error:", "cannot find", "undefined reference", "Cannot create temporary file")
+# The planner's word that it could not check for Vulkan's files (#5955). It quotes the tools, and
+# the build that went on after it names its own fault.
+_BUILD_LIBRARIES_UNCHECKED_PREFIX = "BUILD_LIBRARIES_UNCHECKED: "
+_PYTHON_TRACEBACK = re.compile(r"Traceback \(most recent call last\):.*\s(?=[\w.]+(?:Error|Exception): )")
+_PLANNER_TOOL_MISSING = "PACKAGE_TOOLCHAIN_MISSING: "
 
 # Make's own reason for a stop: "Makefile:365: *** reason.  Stop." from $(error), and
 # "make: *** No rule to make target ...". Not its notes that a recipe or another job ended.
@@ -3384,20 +3390,26 @@ _MAKE_STOP_RE = re.compile(
 
 
 def _first_build_diagnostic(output: str, limit: int = 300) -> str | None:
-    """The first compiler or linker error, or else Make's own reason for the stop."""
-    make_stop = None
+    """Return the first compiler/linker diagnostic line, skipping Make noise and warnings.
+
+    With none, the build stopped before it compiled: return Make's own reason for the stop, or
+    that of the planner that found no Make or compiler.
+    """
+    stopped: str | None = None
     for raw in output.splitlines():
         line = raw.strip()
-        if "***" in line:
-            stop = _MAKE_STOP_RE.match(line)
-            if make_stop is None and stop is not None:
-                make_stop = stop[1].removesuffix("  Stop.").removesuffix(".")
+        if line.startswith(_BUILD_LIBRARIES_UNCHECKED_PREFIX):
             continue
-        if not line or "warning:" in line:
+        if stopped is None:
+            if (stop := _MAKE_STOP_RE.match(line)) is not None:
+                stopped = _PYTHON_TRACEBACK.sub("", stop[1].removesuffix("  Stop.").removesuffix("."))
+            elif line.startswith(_PLANNER_TOOL_MISSING):
+                stopped = line
+        if not line or "***" in line or "warning:" in line:
             continue
         if any(marker in line for marker in _BUILD_DIAGNOSTIC_MARKERS):
             return line[:limit].strip()
-    return make_stop[:limit].strip() if make_stop else None
+    return stopped[:limit].strip() if stopped is not None else None
 
 
 def _package_build_failure_message(output: str, returncode: int, log_file: Path | None) -> str:

@@ -1196,7 +1196,7 @@ class NkCliProgressTests(unittest.TestCase):
 
         refusal = nk_doctor_checks.linux_build_library_gaps(
             {}, sdl3_gap=lambda: "SDL3 dependency is missing.", vulkan_gaps=lambda _environ: (False, True),
-            system_read_only=lambda: False)
+            system_read_only=lambda: False).refusal
         assert refusal is not None
         went_on = title_codegen_plan.PackageRouteError("PACKAGE_INVALID_GAME_NAME", "the planner went on")
         with tempfile.TemporaryDirectory(prefix="nk_cli_libs_test_") as tmpdir:
@@ -1206,7 +1206,7 @@ class NkCliProgressTests(unittest.TestCase):
             stderr = io.StringIO()
             with patch.object(title_codegen_plan, "_linux_host", return_value=linux), \
                     patch.object(nk_doctor_checks, "linux_build_library_gaps",
-                                 return_value=refusal) as probes, \
+                                 return_value=nk_doctor_checks.BuildLibraryCheck(refusal, None)) as probes, \
                     patch.object(title_codegen_plan, "_package_game_name", side_effect=went_on) as later, \
                     patch.object(title_codegen_plan.subprocess, "run",
                                  side_effect=AssertionError("Make ran")), \
@@ -1245,11 +1245,11 @@ class NkCliProgressTests(unittest.TestCase):
     def test_the_linux_library_check_names_only_what_is_missing(self) -> None:
         def gaps(sdl3: str | None, vulkan: tuple[bool, bool]) -> str:
             """The refusal, or an empty string when the build may go on."""
-            refusal = nk_doctor_checks.linux_build_library_gaps(
+            check = nk_doctor_checks.linux_build_library_gaps(
                 {}, sdl3_gap=lambda: sdl3, vulkan_gaps=lambda _environ: vulkan,
                 system_read_only=lambda: False)
-            self.assertIsInstance(refusal, (str, type(None)))
-            return str(refusal) if refusal is not None else ""
+            self.assertIsNone(check.unanswered)
+            return str(check.refusal) if check.refusal is not None else ""
 
         self.assertEqual(gaps(None, (True, True)), "")
         only_loader = gaps(None, (True, False))
@@ -1266,11 +1266,11 @@ class NkCliProgressTests(unittest.TestCase):
     def test_a_read_only_linux_system_is_sent_to_a_container_for_its_libraries(self) -> None:
         """#4057: SteamOS or Fedora Silverblue cannot add a distribution package in place."""
         def gaps(sdl3: str | None, vulkan: tuple[bool, bool]) -> str | None:
-            refusal = nk_doctor_checks.linux_build_library_gaps(
+            check = nk_doctor_checks.linux_build_library_gaps(
                 {}, sdl3_gap=lambda: sdl3, vulkan_gaps=lambda _environ: vulkan,
                 system_read_only=lambda: True)
-            self.assertIsInstance(refusal, (str, type(None)))
-            return str(refusal) if refusal is not None else None
+            self.assertIsNone(check.unanswered)
+            return str(check.refusal) if check.refusal is not None else None
 
         self.assertIsNone(gaps(None, (True, True)))
         refusal = gaps("missing", (False, False))
@@ -1295,6 +1295,63 @@ class NkCliProgressTests(unittest.TestCase):
                 with patch("ctypes.CDLL") as library, patch("ctypes.get_errno", return_value=error):
                     library.return_value.access.return_value = -1
                     self.assertIs(nk_doctor_checks.linux_system_read_only(folder), read_only)
+
+    def test_a_library_check_with_no_answer_is_said_and_the_build_goes_on(self) -> None:
+        """#5955: "could not check" is a line of its own. It never says that something is missing,
+        and it hides nothing that is."""
+        import title_codegen_plan
+
+        def planner(sdl3: str | None, **halves: bool) -> tuple[str, str]:
+            """(what the planner printed, the refusal or an empty string)."""
+            stdout = io.StringIO()
+            refusal = ""
+            with patch.object(title_codegen_plan, "_linux_host", return_value=True), \
+                    patch.object(nk_doctor_checks, "linux_sdl3_gap", return_value=sdl3), \
+                    patch.object(nk_doctor_checks, "linux_vulkan_gaps",
+                                 side_effect=nk_doctor_checks.VulkanProbeUnanswered("why not", **halves)), \
+                    contextlib.redirect_stdout(stdout):
+                try:
+                    title_codegen_plan._refuse_missing_build_libraries("host")
+                except title_codegen_plan.PackageRouteError as exc:
+                    refusal = f"{exc.code}: {exc}"
+            return stdout.getvalue(), refusal
+
+        said = ("BUILD_LIBRARIES_UNCHECKED: Vulkan's development files could not be checked: "
+                "why not.\n")
+        self.assertEqual(planner(None), (said, ""))
+        # A gap that is known is still named, with its package.
+        for sdl3, halves, named, unnamed in (
+                (None, {"header": False}, "Vulkan's headers (vulkan/vulkan.h)", "loader library"),
+                (None, {"library": False}, "Vulkan's loader library (libvulkan.so)", "headers"),
+                ("missing", {}, "SDL3's development files", "Vulkan")):
+            with self.subTest(sdl3=sdl3, halves=halves):
+                printed, refusal = planner(sdl3, **halves)
+                self.assertEqual(printed, said)
+                self.assertTrue(refusal.startswith("BUILD_LIBRARIES_MISSING: "), refusal)
+                self.assertIn(named, refusal)
+                self.assertNotIn(unnamed, refusal.partition(". For ")[0])
+                self.assertIn("libvulkan-dev" if halves else "libsdl3-dev", refusal)
+                self.assertNotIn("why not", refusal)
+
+    def test_a_failed_builds_reason_is_never_the_unanswered_library_check(self) -> None:
+        """#5955: the build that goes on names its own fault, also one that stops before it
+        compiles: the Makefile's reason, or the planner's for a missing Make or compiler."""
+        first = nk_cli._first_build_diagnostic
+        unchecked = ("BUILD_LIBRARIES_UNCHECKED: Vulkan's development files could not be checked: the "
+                     "test link gave no answer, exit 1 (/usr/bin/ld: cannot find -lnk_other).\n")
+        self.assertIsNone(first(unchecked))
+        self.assertEqual(first(unchecked + "x.c:1:1: error: bad\n"), "x.c:1:1: error: bad")
+        stop = ("Makefile:270: *** SDL3 discovery failed: Traceback (most recent call last):   File "
+                "\"<string>\", line 1, in <module>     import sys " + "^" * 300 + " PermissionError: "
+                "[Errno 13] Permission denied: 'build'.  Stop.\n")
+        self.assertEqual(first(stop + unchecked), "SDL3 discovery failed: PermissionError: [Errno 13] "
+                                                  "Permission denied: 'build'")
+        missing = "PACKAGE_TOOLCHAIN_MISSING: CC='nocc' is not available on PATH"
+        self.assertEqual(first(missing + "\n" + unchecked), missing)
+        no_room = "Cannot create temporary file in /full/: No space left on device"
+        self.assertEqual(first(f"make: *** [mk/a.mk:1: x] Error 1\n{no_room}\n"), no_room)
+        # A compiler's own words come first.
+        self.assertEqual(first(stop + "x.c:1:1: error: bad\n"), "x.c:1:1: error: bad")
 
     def test_the_linux_library_check_does_not_run_on_another_host_or_for_android(self) -> None:
         import title_codegen_plan
@@ -1457,33 +1514,39 @@ class NkCliProgressTests(unittest.TestCase):
         lines = rule.splitlines()
         self.assertEqual([line[:2] for line in lines[1:]], ["\t-", "\t-"])
         self.assertNotIn("#include", lines[2])
+        self.assertIn('2>"$(BUILD_ROOT)/nk-vulkan-header.txt"', lines[1])
         for folder in ("/lib", "/Lib", "/include", "/usr", "VULKAN_SDK", "-L", "-I", "case "):
             for text in evals:
                 self.assertNotIn(folder, text)
         calls: list[tuple[list[str], dict]] = []
 
-        def make(output: str, link: str | None = None):
+        def make(output: str, link: str | None = None, compiler: str | None = None):
             def run(command, **kwargs):
                 calls.append((command, kwargs))
-                build_root = Path(command[2].partition("=")[2])
+                build_root = ROOT / command[2].partition("=")[2]
                 self.assertTrue(build_root.is_dir(), command)
+                if compiler is not None:
+                    (build_root / "nk-vulkan-header.txt").write_text(compiler, encoding="utf-8")
                 if link is not None:
                     (build_root / "nk-vulkan-link.txt").write_text(link, encoding="utf-8")
                 return subprocess.CompletedProcess(command, 0, output, "make: said this\n")
             return run
 
         def probe(output: str, environ: dict[str, str], link: str | None = None,
-                  **kwargs) -> tuple[bool, bool]:
+                  compiler: str | None = None, **kwargs) -> tuple[bool, bool]:
             with patch.object(nk_doctor_checks.shutil, "which",
                               side_effect=lambda name, path=None: f"{path}/{name}"), \
                     patch.object(nk_doctor_checks.subprocess, "run",
-                                 side_effect=make(output, link)):
+                                 side_effect=make(output, link, compiler)):
                 found: tuple[bool, bool] = nk_doctor_checks.linux_vulkan_gaps(environ, **kwargs)
             return found
 
-        def unanswered(output: str, link: str | None, reason: str) -> None:
-            with self.assertRaisesRegex(nk_doctor_checks.VulkanProbeUnanswered, reason):
-                probe(output, environ, link)
+        def unanswered(output: str, link: str | None, reason: str, compiler: str | None = None,
+                       halves: tuple[bool, bool] = (True, True)) -> None:
+            """No answer for `reason`; `halves` is False where a half is known to be missing."""
+            with self.assertRaisesRegex(nk_doctor_checks.VulkanProbeUnanswered, reason) as caught:
+                probe(output, environ, link, compiler)
+            self.assertEqual((caught.exception.header, caught.exception.library), halves)
 
         environ = {"PATH": "/tools", "VULKAN_SDK": "/sdk", "CC": "clang"}
         linked = "NK_VULKAN_LINK_STATUS=0\n"
@@ -1497,12 +1560,14 @@ class NkCliProgressTests(unittest.TestCase):
                        "libvulkan.so.1: shared definition of vkGetInstanceProcAddr",
                        "libvulkan.a: lazy definition of vkGetInstanceProcAddr")
         defined = referenced + definitions[0] + "\n"
-        self.assertEqual(probe("NK_VULKAN_HEADER=missing\n" + linked, environ, defined),
+        no_header = "<stdin>:1:10: fatal error: vulkan/vulkan.h: No such file or directory\n"
+        self.assertEqual(probe("NK_VULKAN_HEADER=failed\n" + linked, environ, defined, no_header),
                          (False, True))
         command, kwargs = calls[0]
         self.assertEqual(command[:2], ["/tools/make", "--no-print-directory"])
-        self.assertTrue(command[2].startswith("BUILD_ROOT="), command)
-        self.assertFalse(Path(command[2].partition("=")[2]).exists(), "the probe's folder was left")
+        # Below the build folder, by a name with no space in it wherever this source tree is.
+        self.assertRegex(command[2], r"^BUILD_ROOT=build/nk-vulkan-probe-\w+$")
+        self.assertFalse((ROOT / command[2].partition("=")[2]).exists(), "the probe's folder was left")
         self.assertEqual(command[3:-1:2], ["--eval"] * len(evals))
         self.assertEqual(tuple(command[4:-1:2]), evals)
         self.assertEqual(command[-1], "nk-vulkan-build-probe")
@@ -1529,6 +1594,7 @@ class NkCliProgressTests(unittest.TestCase):
         for said in ("/usr/bin/ld: cannot find -lvulkan: No such file or directory",
                      "/usr/bin/ld.gold: error: cannot find -l:libvulkan nk.so.1",
                      "/usr/bin/ld: cannot find /opt/x y/libvulkan.so: No such file or directory",
+                     "ld.lld: error: cannot open /opt/libvulkan.so: No such file or directory",
                      "ld.lld: error: unable to find library -lvulkan-1"):
             with self.subTest(said=said):
                 self.assertEqual(probe(header + failed, environ, f"{defined}{said}\n"),
@@ -1548,19 +1614,41 @@ class NkCliProgressTests(unittest.TestCase):
         # reporting the reference (no trace, or it stopped before resolving symbols), a
         # failure with a reference but no word on the symbol, a mention that is not the
         # linker's line, or no status, no header answer, or an answer that is not a line.
-        unanswered(header + linked, "", "exit 0. reported neither a definition nor an unresolved")
-        unanswered(header + failed, "/usr/bin/ld: unrecognized option '--nope'\n",
-                   "exit 1. reported neither .*unrecognized option")
+        unanswered(header + linked, "", "^the test link gave no answer, exit 0$")
+        unanswered(header + failed, "/usr/bin/ld: unrecognized option '--nope'\n"
+                   "collect2: error: ld returned 1 exit status\n",
+                   "^the test link gave no answer, exit 1 ./usr/bin/ld: unrecognized option '--nope'.$")
+        # A Vulkan library that is there and cannot be read is not a missing one.
+        for reason in ("Permission denied", "file format not recognized"):
+            unanswered(header + failed, f"{referenced}/usr/bin/ld: cannot find /x/libvulkan.so: {reason}\n",
+                       reason)
         unanswered(header + failed, referenced + "/usr/bin/ld: cannot find -lnk_other\n",
                    "cannot find -lnk_other")
         unanswered(header + failed, "x: reference to vkGetInstanceProcAddr2\n"
-                   "y: definition of vkGetInstanceProcAddr (copy)\n", "reported neither")
+                   "y: definition of vkGetInstanceProcAddr (copy)\n", "gave no answer")
         unanswered(header, None, "did not run the link check .make: said this.")
         unanswered("echo NK_VULKAN_LINK_STATUS=0; fi\n" + linked, defined,
                    "did not run the header check")
         unanswered(header + "NK_VULKAN_LINK_STATUS=\n", defined, "did not run the link check")
         unanswered(header + linked + failed, defined, "did not run the link check")
         unanswered("", None, "did not run the header check")
+        # The header is missing only by the compiler's own word, in GCC's and Clang's form.
+        failed_header = "NK_VULKAN_HEADER=failed\n" + linked
+        for said in (no_header, "<stdin>:1:10: fatal error: 'vulkan/vulkan.h' file not found\n",
+                     "<stdin>:1:27: error: no include path in which to search for vulkan/vulkan.h\n",
+                     "/i/vulkan/vulkan.h:11:10: fatal error: vk_platform.h: No such file or directory\n"):
+            with self.subTest(said=said):
+                self.assertEqual(probe(failed_header, environ, defined, said), (False, True))
+        for said in ("clang: error: unknown argument: '--nope'",
+                     "<stdin>:1:10: fatal error: vulkan/vulkan.h: Permission denied",
+                     "/i/vulkan/vulkan.h:64:10: fatal error: X11/Xlib.h: No such file or directory"):
+            with self.subTest(said=said):
+                unanswered(failed_header, defined, f"the compiler could not check the header .{said}.$",
+                           f"{said}\n   64 | #include <X11/Xlib.h>\ncompilation terminated.\n")
+        unanswered(failed_header, defined, "the compiler could not check the header$")
+        # One half with no answer does not hide that the other is missing.
+        unanswered("NK_VULKAN_HEADER=failed\n" + failed, "", "test link", no_header, (False, True))
+        unanswered(failed_header, "ld: cannot find -lvulkan\n", "check the header", "", (True, False))
         ran = len(calls)
         for missing in ("make", "clang"):
             with patch.object(nk_doctor_checks.shutil, "which",
@@ -1568,21 +1656,17 @@ class NkCliProgressTests(unittest.TestCase):
                               None if name == missing else f"/tools/{name}"), \
                     patch.object(nk_doctor_checks.subprocess, "run", side_effect=make("")), \
                     self.assertRaisesRegex(nk_doctor_checks.VulkanProbeUnanswered,
-                                           "needs make and the C compiler clang"):
+                                           f"^{missing} was not found$"):
                 nk_doctor_checks.linux_vulkan_gaps(environ)
         self.assertEqual(len(calls), ran)
-        for error in (OSError("no make"), subprocess.TimeoutExpired("make", 120)):
+        for error, reason in ((OSError("no make"), "the check could not run .no make."),
+                              (subprocess.TimeoutExpired("make", 120),
+                               "Make took longer than 120 seconds")):
             with patch.object(nk_doctor_checks.shutil, "which", return_value="/tools/x"), \
                     patch.object(nk_doctor_checks.subprocess, "run", side_effect=error), \
                     self.assertRaisesRegex(nk_doctor_checks.VulkanProbeUnanswered,
-                                           "Make did not finish"):
+                                           reason):
                 nk_doctor_checks.linux_vulkan_gaps(environ)
-        # The refusal says why there was no answer; it never lets the build through.
-        with patch.object(nk_doctor_checks, "linux_vulkan_gaps",
-                          side_effect=nk_doctor_checks.VulkanProbeUnanswered("why not")):
-            refusal = nk_doctor_checks.linux_build_library_gaps({}, sdl3_gap=lambda: None)
-        self.assertEqual(refusal, "BUILD_LIBRARIES_MISSING: Whether this system has Vulkan's "
-                         "headers and loader library could not be checked: why not.")
 
     def test_the_library_check_asks_the_make_the_build_will_run(self) -> None:
         import title_codegen_plan
@@ -1595,7 +1679,7 @@ class NkCliProgressTests(unittest.TestCase):
 
         with patch.object(nk_doctor_checks, "linux_vulkan_gaps", side_effect=vulkan):
             refusal = nk_doctor_checks.linux_build_library_gaps(
-                {"PATH": "/tools"}, sdl3_gap=lambda: None, make_command="gmake")
+                {"PATH": "/tools"}, sdl3_gap=lambda: None, make_command="gmake").refusal
         self.assertEqual(asked, [({"PATH": "/tools"}, {"make_command": "gmake"})])
         self.assertIn("Vulkan's loader library (libvulkan.so)", str(refusal))
         # The planner asks in its own environment. That environment is replaced by a small
@@ -1605,7 +1689,7 @@ class NkCliProgressTests(unittest.TestCase):
         with patch.object(title_codegen_plan, "_linux_host", return_value=True), \
                 patch.object(title_codegen_plan.os, "environ", planner_environ), \
                 patch.object(nk_doctor_checks, "linux_build_library_gaps",
-                             return_value=None) as gaps:
+                             return_value=nk_doctor_checks.BuildLibraryCheck(None, None)) as gaps:
             title_codegen_plan._refuse_missing_build_libraries("host", "gmake", "/nk/python3.14")
         # With the Python the build hands Make: a Linux system may have no `python` command.
         gaps.assert_called_once_with({**planner_environ, "PYTHON": "/nk/python3.14"},
@@ -1653,6 +1737,49 @@ class NkCliProgressTests(unittest.TestCase):
             compiler.chmod(0o755)
             environ.update(CC=str(compiler), LC_ALL="de_DE.UTF-8", LANGUAGE="de", PYTHON=sys.executable)
             self.assertEqual(nk_doctor_checks.linux_vulkan_gaps(environ), (True, True))
+
+    @unittest.skipUnless(sys.platform.startswith("linux"),
+                         "LINUX_ONLY: the Vulkan probe runs the Linux build's own Make and compiler")
+    def test_the_real_vulkan_probe_needs_no_plain_temporary_folder(self) -> None:
+        """#5955: Make refuses a BUILD_ROOT with a space, so a TMPDIR with one refused the build."""
+        with self._loader_stand_in() as environ:
+            spaced = Path(environ["VULKAN_SDK"]) / "my temporary files"
+            spaced.mkdir()
+            environ.update(TMPDIR=str(spaced), PYTHON=sys.executable)
+            with patch.dict(os.environ, environ, clear=True), patch.object(tempfile, "tempdir", None):
+                self.assertEqual(tempfile.gettempdir(), str(spaced))
+                self.assertEqual(nk_doctor_checks.linux_vulkan_gaps(environ), (True, True))
+                # A library that is really missing is still found missing there.
+                environ["LIBS"] = "-lvulkan_nk_5955_absent -lm"
+                self.assertEqual(nk_doctor_checks.linux_vulkan_gaps(environ), (True, False))
+            self.assertEqual(list(spaced.iterdir()), [])
+
+    @unittest.skipUnless(sys.platform.startswith("linux"),
+                         "LINUX_ONLY: the Vulkan probe runs the Linux build's own Make and compiler")
+    def test_the_real_vulkan_probe_does_not_call_another_failure_missing(self) -> None:
+        """#5955: a Make that stops for a reason of its own, and flags the compiler refuses."""
+        with self._loader_stand_in() as environ:
+            environ["PYTHON"] = sys.executable
+            for change, reason in (
+                    ({"BUILD_ROOT": f"{environ['VULKAN_SDK']}/a b"}, "contains a space"),
+                    ({"CFLAGS": "--nk-no-such-flag"}, "check the header .*nk-no-such-flag"),
+                    ({"CC": "nk-no-such-compiler"}, "^nk-no-such-compiler was not found$")):
+                with self.subTest(change=change), \
+                        self.assertRaisesRegex(nk_doctor_checks.VulkanProbeUnanswered, reason) as caught:
+                    nk_doctor_checks.linux_vulkan_gaps({**environ, **change})
+                self.assertEqual((caught.exception.header, caught.exception.library), (True, True))
+
+    @unittest.skipUnless(sys.platform.startswith("linux"),
+                         "LINUX_ONLY: the Vulkan probe runs the Linux build's own Make and compiler")
+    def test_the_real_vulkan_probe_says_when_it_has_no_right_to_write(self) -> None:
+        if os.geteuid() == 0:
+            self.skipTest("RUNS_AS_ROOT: root may write to a folder that no one may write to")
+        with self._loader_stand_in() as environ:
+            locked = Path(environ["VULKAN_SDK"]) / "locked"
+            locked.mkdir(mode=0o555)
+            with self.assertRaisesRegex(nk_doctor_checks.VulkanProbeUnanswered,
+                                        "^the check could not run .*Permission denied"):
+                nk_doctor_checks.linux_vulkan_gaps({**environ, "BUILD_ROOT": str(locked)})
 
     @contextlib.contextmanager
     def _loader_stand_in(self):
@@ -1818,9 +1945,9 @@ class NkCliProgressTests(unittest.TestCase):
                     ("-lvulkan_nk_4053 \"unterminated", f"-L{any_folder}",
                      "did not run the link check"),
                     ("-lvulkan_nk_4053", f"-L{any_folder} -Wl,--nk-no-such-option",
-                     "reported neither a definition nor an unresolved reference"),
+                     "the test link gave no answer.*nk-no-such-option"),
                     ("-lnk_absent_only_4097", f"-L{any_folder}",
-                     "reported neither .*cannot find -lnk_absent_only_4097")):
+                     "the test link gave no answer.*cannot find -lnk_absent_only_4097")):
                 with self.subTest(libs=libs, ldflags=ldflags), self.assertRaisesRegex(
                         nk_doctor_checks.VulkanProbeUnanswered, reason):
                     probe(LIBS=libs, LDFLAGS=ldflags)

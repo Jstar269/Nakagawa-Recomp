@@ -1966,9 +1966,10 @@ class TestReadOnlyProgram(unittest.TestCase):
 
     def test_a_game_builds_from_a_program_that_never_changes(self) -> None:
         import nk_doctor_checks
-        gap = nk_doctor_checks.linux_build_library_gaps(self.environment, make_command="make")
-        if gap is not None:
-            self.skipTest(f"NOT_RUN: a whole build needs SDL3 and Vulkan: {gap}")
+        check = nk_doctor_checks.linux_build_library_gaps(self.environment, make_command="make")
+        if check.refusal is not None or check.unanswered is not None:
+            self.skipTest("NOT_RUN: a whole build needs SDL3 and Vulkan: "
+                          f"{check.refusal or check.unanswered}")
         # As most discs are: the program is encrypted, and the build decrypts it.
         create_test_iso_with_modules(
             self.route.iso_path, seal_with_builtin_table(self.route.executable_bytes),

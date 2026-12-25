@@ -581,7 +581,8 @@ distributions have not been tried, so their package names are not listed here.
 You do not need SDL3 from your distribution: when the system has none, the build uses the archive's own. When
 something is missing, BUILD GAME stops before it starts and names it (`BUILD_TOOLCHAIN_MISSING` for the compiler,
 Make or Python; `BUILD_LIBRARIES_MISSING` for Vulkan or SDL3, whose Fedora package is
-`SDL3-devel`). Build tools are downloaded only on Windows; on Linux the build uses the ones your system has. On a
+`SDL3-devel`). When it can't check for Vulkan, the build log says why (`BUILD_LIBRARIES_UNCHECKED`) and the build
+goes on. Build tools are downloaded only on Windows; on Linux the build uses the ones your system has. On a
 system where the usual package install does not work, such as the Steam Deck's, see
 [Build games on a read-only system](#build-games-on-a-read-only-system).
 
@@ -784,7 +785,9 @@ its pinned release commit, as [`LINUX_DEVELOPMENT.md`](LINUX_DEVELOPMENT.md) sho
 the CMake Linux build there, are what need CMake and Ninja; the showcase route itself runs neither. CI
 verifies the PSPDEV archive against [`pspdev.lock.json`](../assets/upstream/pspdev.lock.json).
 
-Run the showcase from the repository root:
+Run the showcase from the repository root, in the Python environment that
+[`LINUX_DEVELOPMENT.md`](LINUX_DEVELOPMENT.md#prerequisites) sets up. Outside it, add `PYTHON=python3.15`: Make runs
+`python`, a command that Ubuntu 24.04 does not have.
 
 ```bash
 make CC=gcc showcase-linux   # needs PSPDEV at /usr/local/pspdev, as above
