@@ -13,6 +13,8 @@ included) and is skipped elsewhere.
 
 from __future__ import annotations
 
+import contextlib
+import dataclasses
 import hashlib
 import io
 import json
@@ -24,6 +26,7 @@ import sys
 import tarfile
 import tempfile
 import unittest
+from collections.abc import Callable
 from pathlib import Path
 from unittest import mock
 
@@ -139,7 +142,7 @@ class PinTests(unittest.TestCase):
             cfg = _config(Path(tmp))
             cfg.llvm_tarball.write_bytes(b"not llvm")
             with self.assertRaisesRegex(toolchain.ToolchainError, "pinned"):
-                toolchain.extract_source(cfg)
+                toolchain.extract_source(cfg, cfg.identities())
             self.assertFalse(cfg.src.exists())
 
     def test_the_pin_names_one_release(self) -> None:
@@ -276,7 +279,7 @@ class MakeTests(unittest.TestCase):
             cfg = _config(Path(tmp))
             cfg.make_tarball.write_bytes(b"not make")
             with self.assertRaisesRegex(toolchain.ToolchainError, "pinned"):
-                toolchain.stage_make(cfg)
+                toolchain.stage_make(cfg, cfg.identities())
             self.assertFalse(cfg.make_src.exists())
 
     def test_make_is_configured_for_the_device_with_the_project_clang(self) -> None:
@@ -1114,14 +1117,13 @@ class StampTests(unittest.TestCase):
         with tempfile.TemporaryDirectory(prefix="nk-tc-test-") as tmp:
             cfg = _config(Path(tmp))
             (cfg.build / "host").mkdir(parents=True)
-            toolchain._mark(cfg.build / "host", cfg.identity())
-            # cmake is never started: a run would fail, as "cmake" here names nothing built.
-            toolchain.stage_host(toolchain.Config(**{**cfg.__dict__, "cmake": str(Path(tmp) / "none")}))
+            toolchain._mark(cfg.build / "host", cfg.identities()["host"])
+            self.assertEqual(self._run_host(cfg), [])
 
     def _run_host(self, cfg: toolchain.Config) -> list[str]:
         ran: list[str] = []
         with mock.patch.object(toolchain, "_run", lambda command, log, what, *a, **k: ran.append(what)):
-            toolchain.stage_host(cfg)
+            toolchain.stage_host(cfg, cfg.identities())
         return ran
 
     def test_a_stage_another_build_finished_is_cleared_and_built_again(self) -> None:
@@ -1132,12 +1134,12 @@ class StampTests(unittest.TestCase):
             folder = cfg.build / "host"
             (folder / "bin").mkdir(parents=True)
             (folder / "bin" / "clang").write_bytes(b"built from the old pins")
-            old = cfg.identity()
+            old = cfg.identities()["host"]
             toolchain._mark(folder, old)
-            with mock.patch.object(toolchain, "PYTHON_VERSION", "3.15.99"):
-                self.assertNotEqual(cfg.identity(), old)
+            with mock.patch.object(toolchain, "LLVM_VERSION", "99.0.0"):
+                self.assertNotEqual(cfg.identities()["host"], old)
                 self.assertEqual(self._run_host(cfg), ["host configure", "host build"])
-                self.assertEqual((folder / ".done").read_text(encoding="utf-8"), cfg.identity())
+                self.assertEqual((folder / ".done").read_text(encoding="utf-8"), cfg.identities()["host"])
             self.assertFalse((folder / "bin" / "clang").exists())
 
     def test_a_stamp_that_records_no_identity_is_built_again(self) -> None:
@@ -1145,14 +1147,16 @@ class StampTests(unittest.TestCase):
             cfg = _config(Path(tmp))
             folder = cfg.build / "host"
             folder.mkdir(parents=True)
-            (folder / ".done").write_text("done\n", encoding="utf-8")   # the old stamp
-            self.assertEqual(self._run_host(cfg), ["host configure", "host build"])
+            # A bare stamp, and one in the form that held one identity for the whole build.
+            for old in ("done\n", json.dumps({"host_cc": "gcc", "llvm": [toolchain.LLVM_VERSION]}) + "\n"):
+                (folder / ".done").write_text(old, encoding="utf-8")
+                self.assertEqual(self._run_host(cfg), ["host configure", "host build"])
 
     def test_an_interrupted_stage_of_the_same_build_keeps_its_files(self) -> None:
         with tempfile.TemporaryDirectory(prefix="nk-tc-test-") as tmp:
             cfg = _config(Path(tmp))
             folder = cfg.build / "host"
-            toolchain._start(folder, cfg.identity())
+            toolchain._start(folder, cfg.identities()["host"])
             (folder / "half-built.o").write_bytes(b"o")
             self.assertEqual(self._run_host(cfg), ["host configure", "host build"])
             self.assertTrue((folder / "half-built.o").is_file())
@@ -1179,11 +1183,346 @@ class StampTests(unittest.TestCase):
 
             with mock.patch.object(toolchain, "_run", run):
                 with self.assertRaises(FileNotFoundError):   # libc++.a missing: after the headers
-                    toolchain.stage_runtimes(cfg)
+                    toolchain.stage_runtimes(cfg, cfg.identities())
                 libcxx["present"] = True
-                toolchain.stage_runtimes(cfg)
-            self.assertTrue(toolchain._done(cfg.build / "rt", cfg.identity()))
+                toolchain.stage_runtimes(cfg, cfg.identities())
+            self.assertTrue(toolchain._done(cfg.build / "rt", cfg.identities()["runtimes"]))
             self.assertTrue((cfg.sysroot / "usr" / "include" / "c++" / "v1" / "vector").is_file())
+
+
+NOTHING: frozenset[str] = frozenset()
+FROM_PYTHON = frozenset({"python"})
+FROM_MAKE = frozenset({"make"})
+FROM_DEVICE = frozenset({"device"})
+FROM_RUNTIMES = frozenset({"runtimes", "device", "make", "python"})
+FROM_SYSROOT = FROM_RUNTIMES | {"sysroot"}
+FROM_HOST = FROM_SYSROOT | {"host"}
+FROM_LLVM = FROM_HOST | {"llvm-source"}
+
+#: Every upper-case name in tools/android_toolchain.py, with the stages a change to it alone
+#: builds again. A new one fails the test until it has a row here.
+CONSTANT_STAGES = {
+    "LLVM_VERSION": FROM_LLVM, "LLVM_SHA256": FROM_LLVM, "LLVM_COMMON": FROM_HOST, "HOST_TOOLS": FROM_HOST,
+    "RUNTIMES": FROM_RUNTIMES, "SYSROOT_LIB": FROM_RUNTIMES,
+    "DEVICE_LINK": FROM_DEVICE, "DEVICE_TARGETS": FROM_DEVICE,
+    "MAKE_VERSION": FROM_MAKE | {"make-source"}, "MAKE_SHA256": FROM_MAKE | {"make-source"},
+    "MAKE_CONFIGURE": FROM_MAKE,
+    "PYTHON_VERSION": FROM_PYTHON, "PYTHON_SHA256": FROM_PYTHON, "PYTHON_LAUNCHER": FROM_PYTHON,
+    "PYTHON_MINOR": FROM_PYTHON,
+    "API": FROM_SYSROOT,
+    # LLVM_COMMON and RUNTIMES took their copy of the triple on import, so a real edit of it
+    # (or of API, which it is made from) reaches the host tools through LLVM_COMMON.
+    "TRIPLE": FROM_RUNTIMES,
+    # The suffix of the host tools' names; a different host also has other compilers.
+    "EXE": FROM_RUNTIMES,
+    # Made from the versions above, or only where a checked input is found.
+    "CLANG_MAJOR": NOTHING, "LLVM_TARBALL": NOTHING, "LLVM_URL": NOTHING, "MAKE_TARBALL": NOTHING,
+    "MAKE_URL": NOTHING, "PYTHON_TARBALL": NOTHING, "PYTHON_URL": NOTHING,
+    # Read by stage_output, which always runs.
+    "PYTHON_NOTICES": NOTHING, "LAUNCHER": NOTHING, "LLVM_LICENSED": NOTHING,
+    "LLVM_THIRD_PARTY_FILES": NOTHING, "LLVM_THIRD_PARTY_EXCERPTS": NOTHING, "MANIFEST": NOTHING,
+    "PARTIAL": NOTHING,
+    "STAGE_READS": NOTHING,   # the table itself
+}
+#: The same for every field of Config.
+FIELD_STAGES = {
+    "work": FROM_HOST, "cmake": FROM_HOST, "ninja": FROM_HOST, "host_cc": FROM_HOST, "host_cxx": FROM_HOST,
+    "sh": FROM_MAKE,
+    # Checked against a pin that a stage names, so where they are changes nothing.
+    "llvm_tarball": NOTHING, "bionic": NOTHING, "extra": NOTHING, "make_tarball": NOTHING,
+    "python_tarball": NOTHING,
+    "jobs": NOTHING,   # how fast, not what
+}
+
+
+class StageInputTests(unittest.TestCase):
+    """A change rebuilds the stages built from it, and no others (#4930)."""
+
+    def setUp(self) -> None:
+        tmp = tempfile.TemporaryDirectory(prefix="nk-tc-test-")
+        self.addCleanup(tmp.cleanup)
+        self.root = Path(tmp.name)
+        # Stand-ins for the host's programs, so that nothing depends on what this PC has.
+        self.programs = {name: self.root / "tools" / f"{name}{toolchain.EXE}"
+                         for name in ("cmake", "ninja", "host_cc", "host_cxx", "sh")}
+        for path in self.programs.values():
+            path.parent.mkdir(exist_ok=True)
+            path.write_bytes(path.name.encode())
+            path.chmod(0o755)
+        self.cfg = toolchain.Config(**{**_config(self.root / "work").__dict__,
+                                       **{name: str(path) for name, path in self.programs.items()}})
+        self.folders = {
+            "llvm-source": self.cfg.src, "host": self.cfg.build / "host", "sysroot": self.cfg.sysroot,
+            "runtimes": self.cfg.build / "rt", "device": self.cfg.build / "android",
+            "make-source": self.cfg.make_src, "make": self.cfg.build / "make", "python": self.cfg.build / "python"}
+        for folder in self.folders.values():
+            folder.mkdir(parents=True)
+        self.finish_every_stage()
+
+    def finish_every_stage(self) -> None:
+        for stage, identity in self.cfg.identities().items():
+            toolchain._mark(self.folders[stage], identity)
+
+    def rebuilt(self, cfg: toolchain.Config | None = None) -> set[str]:
+        """The stages whose finished folder no longer matches."""
+        return {stage for stage, identity in (cfg or self.cfg).identities().items()
+                if not toolchain._done(self.folders[stage], identity)}
+
+    def changed(self, value: object) -> object:
+        if isinstance(value, Path):
+            other = self.root / "other" / value.name
+            other.parent.mkdir(exist_ok=True)
+            other.write_bytes(b"something else")
+            return other
+        if isinstance(value, tuple):
+            return (*value, "-DNEW=ON")
+        if isinstance(value, dict):
+            return dict(value)
+        return value + 1 if isinstance(value, int) else f"{value}x"
+
+    def test_nothing_is_built_again_without_a_change(self) -> None:
+        self.assertEqual(self.rebuilt(), set())
+
+    def test_each_pin_and_flag_rebuilds_its_stages(self) -> None:
+        names = {name for name in vars(toolchain) if re.fullmatch(r"[A-Z][A-Z0-9_]*", name)}
+        self.assertEqual(names, set(CONSTANT_STAGES), "give each pin or flag a row in CONSTANT_STAGES")
+        for name, stages in CONSTANT_STAGES.items():
+            with self.subTest(name), \
+                    mock.patch.object(toolchain, name, self.changed(getattr(toolchain, name))):
+                self.assertEqual(self.rebuilt(), set(stages))
+
+    def test_each_config_field_rebuilds_its_stages(self) -> None:
+        names = {field.name for field in dataclasses.fields(toolchain.Config)}
+        self.assertEqual(names, set(FIELD_STAGES), "give each field a row in FIELD_STAGES")
+        for name, stages in FIELD_STAGES.items():
+            with self.subTest(name):
+                changed = toolchain.Config(**{**self.cfg.__dict__, name: self.changed(getattr(self.cfg, name))})
+                self.assertEqual(self.rebuilt(changed), set(stages))
+
+    def test_a_program_updated_under_the_same_name_rebuilds_its_stages(self) -> None:
+        for name, path in self.programs.items():
+            with self.subTest(name):
+                before = path.read_bytes()
+                path.write_bytes(before + b" updated")
+                self.assertEqual(self.rebuilt(), set(FIELD_STAGES[name]))
+                path.write_bytes(before)
+        real = shutil.which
+        with mock.patch.object(shutil, "which", lambda name: None if name == "git" else real(name)):
+            self.assertEqual(self.rebuilt(), set() if real("git") is None else set(FROM_SYSROOT))
+
+    def test_a_sysroot_change_leaves_the_host_tools_alone(self) -> None:
+        sysroot = toolchain.android_sysroot
+        pins = sysroot.load_pins()
+        name = min(pins)
+        script = self.root / "android_sysroot.py"
+        script.write_bytes(b"# another layout")
+        changes: dict[str, contextlib.AbstractContextManager[object]] = {
+            "a new header": mock.patch.object(sysroot, "load_pins", lambda: {**pins, "new.h": "0" * 64}),
+            "a changed pin": mock.patch.object(sysroot, "load_pins", lambda: {**pins, name: "0" * 64}),
+            "bionic": mock.patch.object(sysroot, "BIONIC_COMMIT", "0" * 40),
+            "the sysroot script": mock.patch.object(sysroot, "__file__", str(script)),
+            "the stub script": mock.patch.object(sysroot.android_stubgen, "__file__", str(script)),
+        }
+        for what, change in changes.items():
+            with self.subTest(what), change:
+                self.assertEqual(self.rebuilt(), set(FROM_SYSROOT))
+
+    def test_the_launcher_source_rebuilds_only_python(self) -> None:
+        source = self.root / "nk_python_launcher.c"
+        source.write_bytes(b"int main(void) { return 0; }")
+        with mock.patch.object(toolchain, "PYTHON_LAUNCHER", source):
+            self.finish_every_stage()
+            source.write_bytes(b"int main(void) { return 1; }")
+            self.assertEqual(self.rebuilt(), set(FROM_PYTHON))
+
+    def test_each_stage_reads_its_own_stamp(self) -> None:
+        class Started(Exception):
+            pass
+
+        functions = {"llvm-source": toolchain.extract_source, "host": toolchain.stage_host,
+                     "sysroot": toolchain.stage_sysroot, "runtimes": toolchain.stage_runtimes,
+                     "device": toolchain.stage_device, "make-source": toolchain.stage_make,
+                     "make": toolchain.stage_make, "python": toolchain.stage_python}
+        self.assertEqual(set(functions), set(toolchain.STAGE_READS))
+        identities = self.cfg.identities()
+        with mock.patch.object(toolchain, "_start", side_effect=Started) as start, \
+                mock.patch.object(toolchain, "verify_tarball"), \
+                mock.patch.object(toolchain, "read_python_package"):
+            for function in functions.values():
+                function(self.cfg, identities)   # finished: starts nothing
+            for stage, function in functions.items():
+                with self.subTest(stage):
+                    (self.folders[stage] / ".done").unlink()
+                    if stage == "make-source":   # unpacked only when make is built
+                        (self.folders["make"] / ".done").unlink()
+                    with self.assertRaises(Started):
+                        function(self.cfg, identities)
+                    start.assert_called_with(self.folders[stage], identities[stage])
+                    self.finish_every_stage()
+
+    def test_a_folder_cleared_half_way_is_not_finished(self) -> None:
+        # Other inputs start the stage, the clearing stops (a file in use), and the old inputs are back.
+        folder = self.folders["host"]
+        old = self.cfg.identities()["host"]
+        toolchain._start(folder, old)
+        toolchain._mark(folder, old)
+        with mock.patch.object(shutil, "rmtree", side_effect=OSError("in use")), \
+                self.assertRaisesRegex(OSError, "in use"):
+            toolchain._start(folder, "other inputs")
+        self.assertFalse(toolchain._done(folder, old))
+        (folder / "left-over.o").write_bytes(b"o")
+        toolchain._start(folder, old)
+        self.assertFalse((folder / "left-over.o").exists())
+
+    def test_a_cleared_sysroot_gets_its_libcxx_again(self) -> None:
+        # Pins A built everything, pins B stopped inside the sysroot, and A is back: the
+        # runtimes' own stamp still names A, but the libc++ they put into the sysroot is gone.
+        with mock.patch.object(toolchain.android_sysroot, "BIONIC_COMMIT", "0" * 40), \
+                mock.patch.object(toolchain.android_sysroot, "read_bionic", side_effect=OSError("stopped")), \
+                self.assertRaisesRegex(OSError, "stopped"):
+            toolchain.stage_sysroot(self.cfg, self.cfg.identities())
+        self.assertEqual(self.rebuilt(), {"sysroot", "runtimes"})
+
+    def test_the_docstring_table_is_the_one_in_use(self) -> None:
+        text = toolchain.__doc__ or ""
+        lines = text[text.index("    stage        its own inputs"):text.index("After a semicolon")].splitlines()
+        column = lines[0].index("reads")
+        table: dict[str, list[str]] = {}
+        stage = ""
+        for line in lines[2:]:
+            stage = line[4:17].strip() or stage
+            if line.strip():
+                table.setdefault(stage, []).extend(line[column:].split())
+        self.assertEqual({name: tuple(read for read in reads if read != "-") for name, reads in table.items()},
+                         toolchain.STAGE_READS)
+
+
+class ChangeDuringBuildTests(unittest.TestCase):
+    """main() with its external steps stubbed: an input that changes under a build is never stamped as built."""
+
+    AFTER_SYSROOT = ["sysroot", "runtimes", "device", "make", "python"]
+
+    def setUp(self) -> None:
+        tmp = tempfile.TemporaryDirectory(prefix="nk-tc-test-")
+        self.addCleanup(tmp.cleanup)
+        self.root = Path(tmp.name).resolve()
+        self.build = self.root / "work" / "build"
+        self.script = self.root / "android_sysroot.py"
+        self.script.write_bytes(b"# the script")
+        self.launcher = self.root / "nk_python_launcher.c"
+        self.launcher.write_bytes(b"int main(void) { return 0; }")
+        self.programs = {}
+        for name in ("cmake", "ninja", "host-cc", "host-cxx", "sh"):
+            self.programs[name] = self.root / f"{name}{toolchain.EXE}"
+            self.programs[name].write_bytes(name.encode())
+            self.programs[name].chmod(0o755)
+        for archive, name in (("llvm.tar.xz", f"llvm-project-{toolchain.LLVM_VERSION}.src/llvm/CMakeLists.txt"),
+                              ("make.tar.gz", f"make-{toolchain.MAKE_VERSION}/configure")):
+            with tarfile.open(self.root / archive, "w") as tar:
+                tar.addfile(tarfile.TarInfo(name))
+        self.pins = {"include/a.h": "0" * 64}
+        self.ran: list[str] = []
+        self.changes: dict[str, Callable[[], object]] = {}
+        sysroot = toolchain.android_sysroot
+        package = toolchain.PythonPackage({}, {}, {}, b"psf")
+        for patch in (
+                mock.patch.object(toolchain, "_run", self._run),
+                mock.patch.object(toolchain, "verify_tarball"),
+                mock.patch.object(toolchain, "check_no_ndk_runtime"),
+                mock.patch.object(toolchain, "check_device_executable"),
+                mock.patch.object(toolchain, "read_python_package", lambda _tarball: package),
+                mock.patch.object(toolchain, "PYTHON_LAUNCHER", self.launcher),
+                mock.patch.object(toolchain, "stage_output", lambda _cfg, _out: {}),
+                mock.patch.object(sysroot, "__file__", str(self.script)),
+                mock.patch.object(sysroot, "load_pins", lambda: dict(self.pins)),
+                mock.patch.object(sysroot, "read_bionic", lambda _bionic: {}),
+                mock.patch.object(sysroot, "read_extra", lambda _root, _pins: {}),
+                mock.patch.object(sysroot, "extra_header_entries", lambda _extra: {}),
+                mock.patch.object(sysroot, "header_entries", lambda _files, _extra: {}),
+                mock.patch.object(sysroot, "stub_inputs", lambda _files, _extra: []),
+                mock.patch.object(sysroot, "notice_entries", lambda _files, _extra: {}),
+                mock.patch.object(sysroot, "build_objects", self._build_objects)):
+            patch.start()
+            self.addCleanup(patch.stop)
+
+    def _step(self, stage: str) -> None:
+        self.ran.append(stage)
+        self.changes.pop(stage, lambda: None)()
+
+    def _build_objects(self, *_args: object) -> dict[str, object]:
+        self._step("sysroot")
+        return {f"{toolchain.SYSROOT_LIB}/crt1.o": toolchain.android_sysroot.Entry(b"o")}
+
+    def _run(self, _command: list[str], _log: Path, what: str, *_args: object) -> None:
+        stage = {"host build": "host", "runtimes build": "runtimes", "device build": "device",
+                 "make build": "make", "building the python launcher": "python"}.get(what)
+        outputs = {"host": [f"host/lib/clang/{toolchain.CLANG_MAJOR}/include/a.h"],
+                   "runtimes": ["rt/libclang_rt.builtins-aarch64.a", "rt-install/include/c++/v1/vector",
+                                "rt-install/lib/libunwind.a", "rt-install/lib/libc++.a"],
+                   "device": ["android/bin/clang", "android/bin/lld"],
+                   "make": ["make/make"], "python": ["python/libnk_python.so"]}
+        if stage is None:
+            return
+        for name in outputs[stage]:
+            (self.build / name).parent.mkdir(parents=True, exist_ok=True)
+            (self.build / name).write_bytes(b"built")
+        self._step(stage)
+
+    def main(self, status: int = 0) -> list[str]:
+        """The stages one run builds; *status* is the exit code it must have."""
+        self.ran = []
+        errors = io.StringIO()
+        paths = {"llvm-tarball": "llvm.tar.xz", "make-tarball": "make.tar.gz", "python-tarball": "python.tar.gz",
+                 "bionic": "bionic", "extra": "extra", "work": "work", "out": "out"}
+        argv = [f"--{name}={self.root / path}" for name, path in paths.items()]
+        argv += [f"--{name}={path}" for name, path in self.programs.items()]
+        with contextlib.redirect_stderr(errors):
+            self.assertEqual(toolchain.main(argv), status, errors.getvalue())
+        self.errors = errors.getvalue()
+        return self.ran
+
+    def test_a_second_run_builds_nothing(self) -> None:
+        self.assertEqual(self.main(), ["host", *self.AFTER_SYSROOT])
+        self.assertEqual(self.main(), [])
+
+    def test_a_pin_changed_after_the_sysroot_rebuilds_what_reads_it(self) -> None:
+        self.changes["device"] = lambda: self.pins.update({"include/b.h": "1" * 64})
+        self.assertEqual(self.main(), ["host", *self.AFTER_SYSROOT])
+        self.assertEqual(self.main(), self.AFTER_SYSROOT)
+        self.assertEqual(self.main(), [])
+
+    def test_a_script_changed_before_its_stage_stops_the_build_there(self) -> None:
+        # The running tool holds the old script: it must not be stamped as the new one.
+        self.changes["host"] = lambda: self.script.write_bytes(b"# another layout")
+        self.assertEqual(self.main(status=1), ["host"])
+        self.assertIn("sysroot: inputs changed while the build ran (scripts)", self.errors)
+        self.assertEqual(self.main(), self.AFTER_SYSROOT)
+
+    def test_a_program_updated_under_its_stage_leaves_no_stamp(self) -> None:
+        ninja = self.programs["ninja"]
+        self.changes["device"] = lambda: ninja.write_bytes(b"updated")
+        self.assertEqual(self.main(status=1), ["host", "sysroot", "runtimes", "device"])
+        self.assertIn("device: inputs changed while the build ran (programs)", self.errors)
+        # Put back, the inputs are the recorded ones again, but the folder is not built from them.
+        ninja.write_bytes(b"ninja")
+        left_over = self.build / "android" / "left-over.o"
+        left_over.write_bytes(b"o")
+        self.assertEqual(self.main(), ["device", "make", "python"])
+        self.assertFalse(left_over.exists())
+
+    def test_every_stage_checks_its_inputs_before_and_after(self) -> None:
+        # No stage may start from, or stamp, inputs that are not the recorded ones.
+        checked: list[str] = []
+        real = toolchain.check_inputs
+
+        def check(cfg: toolchain.Config, stage: str, identity: str) -> None:
+            checked.append(stage)
+            self.assertEqual(json.loads(identity)["stage"], stage)
+            real(cfg, stage, identity)
+
+        with mock.patch.object(toolchain, "check_inputs", check):
+            self.main()
+        self.assertEqual(checked, [stage for stage in ("host", *self.AFTER_SYSROOT) for _ in range(2)])
 
 
 class StageOutputTests(unittest.TestCase):
