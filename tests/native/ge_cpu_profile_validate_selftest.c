@@ -1991,9 +1991,10 @@ static void test_ge_wide_fill(void) {
 
 /* A whole-screen effect drawn in strips (#5870). Each case draws WIDE_BG over the screen, then its
  * strips. A case with colours must leave each wing as one sprite over the whole screen in that colour
- * leaves it, blended once; a case with none must leave both wings as the background clear did. */
+ * leaves it, blended once; a case with none must leave both wings as the background clear did, or,
+ * where the frame was shown between two strips (SM_SHOWN), black: a new frame has begun. */
 #define STRIP_C 0x80c08040u   /* half transparent, so an effect drawn twice shows */
-enum { SM_CLEAR = 1, SM_SHORT = 2, SM_ADD = 4, SM_THEN = 8, SM_TEX = 16 };
+enum { SM_CLEAR = 1, SM_SHORT = 2, SM_ADD = 4, SM_THEN = 8, SM_TEX = 16, SM_MASK = 32, SM_TRI = 64, SM_XFORM = 128, SM_SHOWN = 256 };
 typedef struct { float x0, x1; int s0, s1; uint32_t c; int mode; } WideStrip;   /* s0..s1: its clip columns */
 typedef struct { const char *name; uint32_t left, right; int n; WideStrip s[8]; } WideStripCase;
 static const WideStripCase k_wide_strip_cases[] = {
@@ -2124,6 +2125,46 @@ static const WideStripCase k_wide_strip_cases[] = {
       { 320.0f, 384.0f, 320, 383, STRIP_C, 0 },
       { 384.0f, 448.0f, 384, 447, STRIP_C, 0 },
       { 448.0f, 512.0f, 448, 479, STRIP_C, 0 } } },
+    { "strips whose colour mask changes half way",
+      0u, 0u, 8, {
+      { 0.0f, 64.0f, 0, 63, STRIP_C, 0 },
+      { 64.0f, 128.0f, 64, 127, STRIP_C, 0 },
+      { 128.0f, 192.0f, 128, 191, STRIP_C, 0 },
+      { 192.0f, 256.0f, 192, 255, STRIP_C, 0 },
+      { 256.0f, 320.0f, 256, 319, STRIP_C, SM_MASK },
+      { 320.0f, 384.0f, 320, 383, STRIP_C, SM_MASK },
+      { 384.0f, 448.0f, 384, 447, STRIP_C, SM_MASK },
+      { 448.0f, 512.0f, 448, 479, STRIP_C, SM_MASK } } },
+    { "strips with a triangle in between",
+      0u, 0u, 8, {
+      { 0.0f, 64.0f, 0, 63, STRIP_C, 0 },
+      { 64.0f, 128.0f, 64, 127, STRIP_C, 0 },
+      { 128.0f, 192.0f, 128, 191, STRIP_C, 0 },
+      { 192.0f, 256.0f, 192, 255, STRIP_C, SM_TRI },
+      { 256.0f, 320.0f, 256, 319, STRIP_C, 0 },
+      { 320.0f, 384.0f, 320, 383, STRIP_C, 0 },
+      { 384.0f, 448.0f, 384, 447, STRIP_C, 0 },
+      { 448.0f, 512.0f, 448, 479, STRIP_C, 0 } } },
+    { "strips with a transform-mode sprite in between",
+      0u, 0u, 8, {
+      { 0.0f, 64.0f, 0, 63, STRIP_C, 0 },
+      { 64.0f, 128.0f, 64, 127, STRIP_C, 0 },
+      { 128.0f, 192.0f, 128, 191, STRIP_C, 0 },
+      { 192.0f, 256.0f, 192, 255, STRIP_C, SM_XFORM },
+      { 256.0f, 320.0f, 256, 319, STRIP_C, 0 },
+      { 320.0f, 384.0f, 320, 383, STRIP_C, 0 },
+      { 384.0f, 448.0f, 384, 447, STRIP_C, 0 },
+      { 448.0f, 512.0f, 448, 479, STRIP_C, 0 } } },
+    { "strips with a shown frame in between",
+      0u, 0u, 8, {
+      { 0.0f, 64.0f, 0, 63, STRIP_C, 0 },
+      { 64.0f, 128.0f, 64, 127, STRIP_C, 0 },
+      { 128.0f, 192.0f, 128, 191, STRIP_C, 0 },
+      { 192.0f, 256.0f, 192, 255, STRIP_C, SM_SHOWN },
+      { 256.0f, 320.0f, 256, 319, STRIP_C, 0 },
+      { 320.0f, 384.0f, 320, 383, STRIP_C, 0 },
+      { 384.0f, 448.0f, 384, 447, STRIP_C, 0 },
+      { 448.0f, 512.0f, 448, 479, STRIP_C, 0 } } },
     { "textured strips",
       0u, 0u, 8, {
       { 0.0f, 64.0f, 0, 63, STRIP_C, SM_TEX },
@@ -2139,6 +2180,9 @@ static const WideStripCase k_wide_strip_cases[] = {
 
 /* Run the strips with wing width `wing`; copy guest VRAM and, with Fill on, the canvas. */
 static void run_wide_strips(int wing, const WideStrip *s, int n, uint8_t *vram, uint32_t *canvas) {
+    static const float ident43[12] = { 1, 0, 0, 0, 1, 0, 0, 0, 1, 0, 0, 0 };
+    static const float ident44[16] = { 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1 };
+    const uint32_t through = (7u << 2) | (3u << 7) | (1u << 23);   /* 8888 colour, float position, through */
     memset(SR_HOST(WIDE_VRAM), 0, WIDE_VRAM_SIZE);
     ge_wide_set_wing(0);   /* no canvas is left from the last run */
     expect(ge_wide_set_wing(wing) == wing, "wide_strips", "the wing width is taken as given");
@@ -2160,7 +2204,14 @@ static void run_wide_strips(int wing, const WideStrip *s, int n, uint8_t *vram, 
     W(0x50, 0u);
     W(0xE8, 0u);
     W(0xE9, 0u);
-    W(0x12, (7u << 2) | (3u << 7) | (1u << 23));                /* 8888 colour, float position, through */
+    wide_matrix(0x3A, ident43, 12);                             /* SM_XFORM's: clip space is the screen */
+    wide_matrix(0x3C, ident43, 12);
+    wide_matrix(0x3E, ident44, 16);
+    W(0x42, f24(240.0f)); W(0x43, f24(-136.0f)); W(0x44, f24(-32000.0f));
+    W(0x45, f24(2048.0f)); W(0x46, f24(2048.0f)); W(0x47, f24(32767.5f));
+    W(0x4C, (2048u - 240u) << 4);
+    W(0x4D, (2048u - 136u) << 4);
+    W(0x12, through);
     uint32_t at = s_wide_vc;
     wide_vtx(WIDE_BG, 0.0f, 0.0f);
     wide_vtx(WIDE_BG, 480.0f, 272.0f);
@@ -2168,6 +2219,7 @@ static void run_wide_strips(int wing, const WideStrip *s, int n, uint8_t *vram, 
     W(0x01, at & 0x00FFFFFFu);
     W(0x04, (6u << 16) | 2u);
     for (int i = 0; i < n; i++) {
+        W(0xE8, (s[i].mode & SM_MASK) ? 0x0000FFu : 0u);        /* red stays as it is */
         W(0xD3, (s[i].mode & SM_CLEAR) ? 0x301u : 0u);
         W(0x21, 1u);
         W(0xDF, (s[i].mode & SM_ADD) ? 0xA2u : 0x32u);          /* source alpha, then 1 - alpha or FIX */
@@ -2186,7 +2238,32 @@ static void run_wide_strips(int wing, const WideStrip *s, int n, uint8_t *vram, 
             W(0x01, at & 0x00FFFFFFu);
             W(0x04, (6u << 16) | 2u);
         }
+        if (s[i].mode & SM_TRI) {
+            at = s_wide_vc;
+            wide_vtx(WIDE_BAR, 200.0f, 100.0f);
+            wide_vtx(WIDE_BAR, 210.0f, 100.0f);
+            wide_vtx(WIDE_BAR, 200.0f, 110.0f);
+            W(0x01, at & 0x00FFFFFFu);
+            W(0x04, (3u << 16) | 3u);
+        }
+        if (s[i].mode & SM_XFORM) {
+            at = s_wide_vc;
+            wide_vtx(WIDE_BAR, (200.0f - 240.0f) / 240.0f, (136.0f - 100.0f) / 136.0f);
+            wide_vtx(WIDE_BAR, (210.0f - 240.0f) / 240.0f, (136.0f - 110.0f) / 136.0f);
+            W(0x12, through & ~(1u << 23));
+            W(0x01, at & 0x00FFFFFFu);
+            W(0x04, (6u << 16) | 2u);
+            W(0x12, through);
+        }
+        if (s[i].mode & SM_SHOWN) {                             /* the rest is the next frame, in the same buffer */
+            W(0x0F, 0u);
+            W(0x0C, 0u);
+            expect(ge_run_list(LIST_WIDE, 0) == 0, "wide_strips", "list did not reach END");
+            ge_wide_shown(WIDE_FB);
+            s_pc = LIST_WIDE;
+        }
     }
+    W(0xE8, 0u);
     W(0xD3, 0u);
     W(0x21, 0u);
     W(0x1E, 0u);
@@ -2209,6 +2286,7 @@ static void test_ge_wide_strips(void) {
             const uint32_t colour = side ? c->right : c->left;
             const WideStrip one = { 0.0f, 480.0f, 0, 479, colour, c->s[0].mode };
             run_wide_strips(WIDE_D, &one, colour ? 1 : 0, on, want[side]);
+            if (c->s[3].mode & SM_SHOWN) memset(want[side], 0, px * 4u);
         }
         run_wide_strips(0, c->s, c->n, off, NULL);
         run_wide_strips(WIDE_D, c->s, c->n, on, got);
@@ -2231,7 +2309,9 @@ static void test_ge_wide_strips(void) {
 /* A textured transform-mode sprite with corners off the pixel grid (#5938): it covers the pixel
  * centres inside its corners and samples there, on both sides of the screen's left and top edge,
  * the rule a through-mode sprite follows (ge_sprite_axis). From -0.5 to 20 with one texel per pixel
- * and texel 0.25 at the corner, pixel k samples texel k + 1. UNMEASURED on a PSP. */
+ * and texel 0.25 at the corner, pixel k samples texel k + 1. The texel is not measured on a PSP; which
+ * pixels are covered is, for w 1 as here (PSP-GE-FAMILY-003, #5832), and by that rule these corners
+ * cover the same ones. */
 static void test_ge_sprite_transform_corners(void) {
     enum { N = 32 };
     static const float ident43[12] = { 1, 0, 0, 0, 1, 0, 0, 0, 1, 0, 0, 0 };
@@ -5092,7 +5172,7 @@ static void test_ge_motion_tap(void) {
                "every moving primitive was compared at t = 1");
     }
     /* Halfway: the quad's first vertex at clip x 0.25 + 0.1875, screen x 345; the sprite's
-     * corners at 301.5 and 342, floored. */
+     * corners at 301.5 and 342: pixels 301 to 341. */
     MotionBuiltVert out[3];
     expect(motion_build_prim(build, vb.prims[2].first_tri, 0.5f, out, NULL) == MOTION_ITEM_BUILT &&
            out[0].x == 345.0f && out[0].y == 170.0f && out[0].rw == 1.0f, "motion_tap",
