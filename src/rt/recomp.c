@@ -2433,11 +2433,30 @@ static int dispatch_again_for_flow(
     return dispatch_try_with_boundary(s, target, &again, drain);
 }
 
+/* SR_STOP_AT_FLOOR (#3910): a run that is to prove it executes only generated code ends here,
+ * before the interpreter's first instruction. dispatch_run_interp is its only way in. */
+static void dispatch_stop_at_floor(const CpuState *s, uint32_t target) {
+    static int s_stop = -1;
+    if (s_stop < 0) {
+        const char *value = getenv("SR_STOP_AT_FLOOR");
+        s_stop = value && value[0] && strcmp(value, "0") != 0;
+    }
+    if (!s_stop) return;
+    fprintf(stderr,
+            "INTERP_FLOOR_STOP: entry=0x%08" PRIx32 " reason=%s ra=0x%08" PRIx32
+            " uid=0x%" PRIx32 "; stopped by SR_STOP_AT_FLOOR\n",
+            target, sr_exec_entry_reason(), s->r[31], sched_current_uid());
+    sr_flight_fatal(SR_FLIGHT_KIND_FATAL_DISPATCH, target, 0u, 0u);
+    fflush(stderr);
+    exit(1);
+}
+
 static int dispatch_run_interp(
     CpuState *s,
     uint32_t target,
     const SrGuestInterpCallBoundary *call_boundary,
     int drain) {
+    dispatch_stop_at_floor(s, target);
     SrGuestInterpFault fault;
     /* Without a call boundary, a segment drain's run is a TAIL step (dispatch_tail_step): it
      * leaves its handoff to the drain it runs in, as a native body does (#1935). */

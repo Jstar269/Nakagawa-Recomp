@@ -969,10 +969,14 @@ static void test_exec_share(void) {
     sr_exec_idle(idle_started);                   /* 20 ms of host wait: not guest work */
 
     sr_perf_interp_set_reason(SR_PERF_INTERP_STALE_BLOCK);
+    CHECK(strcmp(sr_exec_entry_reason(), "stale_block") == 0, "reason of the next entry: %s",
+          sr_exec_entry_reason());
     uint64_t floor_0 = sr_exec_now_ns();
     int from_aot = sr_exec_enter(SR_EXEC_TIER_INTERP);
     uint64_t floor_1 = sr_exec_now_ns();
     sr_exec_interp_entry(0x00001000u);
+    CHECK(strcmp(sr_exec_entry_reason(), "dispatch_miss") == 0, "an entry uses its reason up: %s",
+          sr_exec_entry_reason());
     sr_exec_interp_instructions += 5u;
     spin_ns(1000000u);
     uint64_t floor_2 = sr_exec_now_ns();

@@ -183,7 +183,7 @@ static const VramDest k_vram_dests[] = {
 #define VRAM_DEST_COUNT (sizeof(k_vram_dests) / sizeof(k_vram_dests[0]))
 
 #define FIX_PICTURES 3
-#define ARENA_BYTES (8u * 1024u * 1024u)
+#define ARENA_BYTES (16u * 1024u * 1024u)   /* past every buffer a case places, 0x08d50300 the last */
 #define GUEST_BUF   (0x08000000u + 0x00400000u)   /* 4 MiB into guest RAM */
 #define GUEST_VRAM_BUF (SR_VRAM_CPU_BASE + 0x00040000u)
 #define GUEST_VRAM_PREFIX_BYTES 0x04000000u

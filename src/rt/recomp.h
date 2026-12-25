@@ -2376,6 +2376,7 @@ void sr_begin_impl(CpuState *s, uint32_t pc, uint32_t op);
 void sr_end_impl(CpuState *s, uint32_t mem_addr, int mem_size);
 #if PERF_AOT_INSTRUCTIONS
 #define sr_begin(s, pc, op) do { \
+    if (sr_exec_tier == SR_EXEC_TIER_AOT) sr_exec_aot_instructions++; \
     if (__builtin_expect(sr_perf_aot_active, 0)) sr_perf_aot_instruction((pc), (op)); \
     if (__builtin_expect(sr_trace_active, 0)) sr_begin_impl((s), (pc), (op)); \
 } while (0)

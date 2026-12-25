@@ -77,7 +77,7 @@ static void test_empty_and_null(void) {
 
 static void test_control_characters(void) {
     static const char *const refused[] = {
-        "a\x01" "b", "tab\tname", "line\nbreak", "\x1F", "del\x7F", "c1 \xC2\x80", "c1 \xC2\x9F",
+        ("a\x01" "b"), "tab\tname", "line\nbreak", "\x1F", "del\x7F", "c1 \xC2\x80", "c1 \xC2\x9F",
     };
     for (size_t i = 0u; i < sizeof(refused) / sizeof(refused[0]); i++) {
         char what[96];

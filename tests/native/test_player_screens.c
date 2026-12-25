@@ -11574,8 +11574,8 @@ static void test_library_render_notices(void) {
     static const char *const notices[] = {
         "Graphics features unavailable: anisotropic filtering, fragment storage.",
         "Vulkan is running on the CPU.",
-        "Vulkan is running on the CPU. Graphics features unavailable: "
-        "anisotropic filtering, fragment storage."
+        ("Vulkan is running on the CPU. Graphics features unavailable: "
+         "anisotropic filtering, fragment storage.")
     };
     static const int text_sizes[] = {100, 150};
     for (size_t t = 0u; t < sizeof(text_sizes) / sizeof(text_sizes[0]); ++t) {

@@ -1063,7 +1063,9 @@ void sr_at_process_end(void (*report)(void)) {
 /* Execution-share counters (perf.c owns the real ones; only the symbols are needed here). */
 int sr_exec_tier;
 uint64_t sr_exec_interp_instructions;
+uint64_t sr_exec_aot_instructions;
 void sr_exec_tier_switch(int tier) { sr_exec_tier = tier; }
+const char *sr_exec_entry_reason(void) { return "not-measured"; }
 void sr_exec_interp_entry(uint32_t entry_pc) { (void)entry_pc; }
 void sr_exec_interp_exit(int returned_to_aot, int call_return) { (void)returned_to_aot; (void)call_return; }
 void sr_exec_slice_begin(int tier) { sr_exec_tier = tier; }
