@@ -3245,7 +3245,10 @@ static void rt_self_unload_main(CpuState *main_cpu) {
  *   a stop and an unload answers. MUTANT: keep the notes for the next program -- the last call answers.
  *   MUTANT: write only v0 -- the registers a syscall leaves behind are missing. MUTANT: note an export
  *   that another module in memory has too -- both calls after the other provider's end answer. MUTANT:
- *   drop every note with one -- the other failed module's import stops. */
+ *   drop every note with one -- the other failed module's import stops. MUTANT: look for the other
+ *   provider only before the failed module's own entry -- the call after the other one's end answers.
+ *   MUTANT: end the noting at the first shared export -- the failed module's own import stops. MUTANT:
+ *   take any other module in memory for a provider -- the import beside an unrelated module stops. */
 static void rt_failed_start_import_cases(const char *alpha_guest, const char *alpha_path) {
     static const char other_guest[] = "disc0:/PSP_GAME/USRDIR/rt-nostart.prx";
     static const struct { uint32_t returned, answer; } rows[] = {
@@ -3324,6 +3327,53 @@ static void rt_failed_start_import_cases(const char *alpha_guest, const char *al
                    !rt_import_call(&cpu, RT_EXPORT_NID, 5u),
                "failed start: a call after the other provider's own unload stops the run by name");
     }
+
+    /* The failed module is loaded first this time, and exports a second call that only it has. That
+     * one is unlinked, the shared one is not. The fixture's library has one function, so the second
+     * export is registered as the loader does it; its NID comes after the shared one in the table. */
+    const uint32_t own_nid = RT_EXPORT_NID + 1u;
+    uint32_t failed = rt_load(alpha_guest, 0u);
+    uint32_t other = rt_load(other_guest, 0u);
+    expect((int32_t)failed > 0 && (int32_t)other > 0 &&
+               sr_hle_register_late_import(own_nid, s_rt_alpha_base + RT_QUERY) == 1 &&
+               rt_lifecycle(sr_hle_test_start_module, other, 0u, 0u, 0u) == other,
+           "failed start: the module with two exports is loaded before the other provider");
+    s_rt_start_result = 1u;
+    expect(rt_lifecycle(sr_hle_test_start_module, failed, 0u, 0u, 0u) == 0u &&
+               sr_hle_test_module_count() == 1u,
+           "failed start: the module with two exports is gone and the other provider stays");
+    s_rt_start_result = 0u;
+    expect(rt_import_call(&cpu, RT_EXPORT_NID, 5u) && cpu.r[2] == RT_START_MARK + 5u,
+           "failed start: a provider loaded after the failed module serves the shared call");
+    expect(rt_import_call(&cpu, own_nid, 5u) && cpu.r[2] == 0x8002013au,
+           "failed start: the call that only the failed module exported answers 0x8002013a");
+    expect(rt_lifecycle(sr_hle_test_stop_module, other, 0u, 0u, 0u) == 0u &&
+               rt_lifecycle(sr_hle_test_unload_module, other, 0u, 0u, 0u) == other &&
+               !rt_import_call(&cpu, RT_EXPORT_NID, 5u),
+           "failed start: the shared call stops the run by name after the later provider's unload");
+    expect(rt_import_call(&cpu, own_nid, 5u) && cpu.r[2] == 0x8002013au,
+           "failed start: that unload leaves the failed module's own import as it was");
+
+    /* A module in memory that exports something else changes nothing for the failed one's import. */
+    expect(write_runtime_module_prx_entry(other_path, 5u, 0, RT_EXPORT_NID ^ 1u) &&
+               runtime_module_identity(other_path, &s_rt_nostart_code),
+           "failed start: an unrelated module is written");
+    other = rt_load(other_guest, 0u);
+    failed = rt_load(alpha_guest, 0u);
+    expect((int32_t)failed > 0 && (int32_t)other > 0 &&
+               rt_lifecycle(sr_hle_test_start_module, other, 0u, 0u, 0u) == other,
+           "failed start: the unrelated module runs");
+    s_rt_start_result = 1u;
+    expect(rt_lifecycle(sr_hle_test_start_module, failed, 0u, 0u, 0u) == 0u &&
+               sr_hle_test_module_count() == 1u,
+           "failed start: only the unrelated module is left in memory");
+    s_rt_start_result = 0u;
+    expect(rt_import_call(&cpu, RT_EXPORT_NID, 5u) && cpu.r[2] == 0x8002013au,
+           "failed start: a call into the failed module answers 0x8002013a beside an unrelated module");
+    expect(rt_import_call(&cpu, RT_EXPORT_NID ^ 1u, 5u) && cpu.r[2] == RT_START_MARK + 5u &&
+               rt_lifecycle(sr_hle_test_stop_module, other, 0u, 0u, 0u) == 0u &&
+               rt_lifecycle(sr_hle_test_unload_module, other, 0u, 0u, 0u) == other,
+           "failed start: the unrelated module goes on serving its own call and then ends");
     remove(other_path);
 
     /* Two failed modules: loading one again takes back its own import only. */
