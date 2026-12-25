@@ -1724,7 +1724,8 @@ struct PlayerApp {
     char library_notice[448];
     PlayerRemoveAsk remove_ask;  /* set by a removal whose saves could not be backed up (#5807) */
     /* The backup before play of save_backup_disc_id failed: save_backup_notice names the game and
-     * why on the library, until a backup of that game works or it leaves the library. */
+     * why on the library, until a backup of that game works or it leaves the library. One that left
+     * a homebrew program's folder out counts as failed (#5625). */
     bool save_backup_failed;
     char save_backup_disc_id[NK_MAX_DISC_ID_LEN];
     char save_backup_notice[PLAYER_SAVE_BACKUP_NOTICE_MAX];
@@ -2160,7 +2161,9 @@ typedef enum {
  *   no game's), and every write holds the stick lock (<saves>/.nakagawa-stick.lock) taken with
  *   no wait: a held lock refuses at once with STICK_IN_USE.
  *   - Back up zips the game's units, named relative to the stick, in the same folder and with
- *     the same names as before.
+ *     the same names as before. A PSP/GAME folder (a data install, a homebrew program) that the
+ *     backup can't hold beside the saves (NK_ZIP_MAX_*) is left out and named (#5625). The
+ *     backup before play leaves out all of a disc game's PSP/GAME folders.
  *   - Restore writes back the archive's units (an old whole-folder backup is stick-relative
  *     too), one at a time through a staged copy outside the stick, and records them as the
  *     game's in its claims record when no other rule gives them to it. A unit it replaces moves
@@ -2170,7 +2173,8 @@ typedef enum {
  *     begins with none of the game's names, refuses another game's or a shared save of that
  *     name, and moves the save it replaces to Kept copies/<disc ID>-add-<stamp>/.
  *   - Open save folder opens the stick's PSP/SAVEDATA.
- *   - Remove from library with saves backs up the game's units, then deletes only its own.
+ *   - Remove from library with saves backs up the game's units, then deletes only its own. A
+ *     PSP/GAME folder left out of that backup stays, and the removal names it.
  *   The old per-game folders are only read in this state: nothing here changes or deletes one.
  * - REFUSED: the record is newer, damaged or unreadable, or a stick is there without it. Every
  *   action refuses with the record's code (SAVES_LAYOUT_NEWER, SAVES_LAYOUT_DAMAGED,
@@ -2268,6 +2272,11 @@ extern bool (*g_player_saves_test_refuse_aside)(const char *path, bool folder);
    can change the saves between an action's own look at them and the backup (#4946). */
 extern void (*g_player_saves_test_before_backup)(const char *folder);
 #endif
+#if defined(NK_SAVES_TEST_SEAMS) || defined(NK_PLAYER_UI_REGRESSION_TEST)
+/* The size of the shared stick and the free space of its drive that player_app_stick_usage
+   takes instead of the real ones, so a test need not fill either; 0 and 0 turn it off. */
+void player_saves_test_stick_room(uint64_t size, uint64_t drive_free);
+#endif
 
 struct NkKeystore;
 /* Fills the key store of the disc check: the built-in game tables, and for a guest module
@@ -2300,6 +2309,41 @@ bool player_app_open_save_folder_path(const PlayerApp *app, int game_index, char
    problem names a reader's refusal). Only reads. Returns the number written to out. */
 size_t player_app_list_save_units(const PlayerApp *app, int game_index, PlayerSaveUnit *out,
                                   size_t cap, PlayerSaveUnitSummary *summary);
+/* How full the shared stick is (#5716), counted as the runtime counts it before it lets a game
+   write (src/rt/hle_io.c): each file in whole clusters, links not followed. */
+#define PLAYER_STICK_LARGEST_CAP 3u
+#define PLAYER_STICK_LOW_BYTES (512ull * 1024ull * 1024ull) /* room for a game's data install */
+typedef struct {
+    bool readable;          /* false: a folder on it could not be read; nothing below is set */
+    uint64_t size;          /* what it holds at most */
+    uint64_t used;
+    uint64_t free_bytes;    /* what a game can still write: the drive can have less than the stick */
+    bool drive_limits;      /* the drive's free space is that limit */
+    bool low;               /* free_bytes is below PLAYER_STICK_LOW_BYTES */
+    /* The largest folders, largest first: a save, a folder in PSP/GAME, or any other folder at the
+       top of the stick or of PSP. */
+    struct {
+        char path[NK_MAX_PATH];  /* relative to the stick, with '/' */
+        uint64_t bytes;
+    } largest[PLAYER_STICK_LARGEST_CAP];
+    size_t largest_count;
+} PlayerStickUsage;
+/* False, with *out cleared, when there is no READY shared stick. Only reads; walks the whole
+   stick, so not for every frame. */
+bool player_app_stick_usage(PlayerStickUsage *out);
+/* The sentences about room on the stick and in a backup, by host: on Android the stick is in the
+   app's private storage, so they leave out each step that needs its folders (#5716). `what` is
+   the free space (LOW), the largest save (TOO_BIG, or NULL to name none) or the folders
+   (LEFT_OUT, STAYED). */
+typedef enum {
+    PLAYER_SAVES_TEXT_STICK_LOW = 0,
+    PLAYER_SAVES_TEXT_DRIVE_LOW,
+    PLAYER_SAVES_TEXT_TOO_BIG,   /* the saves alone pass a backup's limits */
+    PLAYER_SAVES_TEXT_LEFT_OUT,  /* a backup left these PSP/GAME folders out */
+    PLAYER_SAVES_TEXT_STAYED     /* a removal left them on the stick */
+} PlayerSavesText;
+void player_saves_room_text(NkHostKind host, PlayerSavesText which, const char *what, char *out,
+                            size_t out_size);
 /* The title's kept copies: the saves set aside with player_app_set_save_aside, newest first,
    then on a READY shared stick those of the first move, in plan order: each save of the
    title's old folder (its disc ID or title ID) that another old folder also held with
@@ -2393,7 +2437,8 @@ bool player_app_save_date_text(int64_t when, char *out, size_t out_size);
 void player_app_save_stamp_now(char *out, size_t out_size);
 /* Writes a backup of the title's save folder (on the shared stick, its units), named with
  * `stamp`, and reads it back whole before keeping it. NOTHING when the folder is missing or
- * empty, or the game has no units on the stick. out_path gets the new file's path. */
+ * empty, or the game has no units on the stick. out_path gets the new file's path. On DONE,
+ * error names what was too big for the backup and left out, or is empty. */
 PlayerSavesResult player_app_back_up_saves(PlayerApp *app, int game_index, const char *stamp,
                                            PlayerSaveBackupKind kind, char *out_path,
                                            size_t out_path_size, char *error,
@@ -3417,6 +3462,7 @@ typedef struct {
     size_t save_backup_unsure; /* saves on the shared stick that may be this game's, not backed up */
     /* The newest backup before play holds the saves as they are. False also when none was made. */
     bool save_backup_worked;
+    char save_backup_left_out[400]; /* PSP/GAME folders too big for that backup, by name */
     /* The play mode the session runs in (Authentic, Enhanced or Ace). */
     PlayerPlayMode play_mode;
     /* The shared stick's first move (#2744): the player's version for the layout record, the
