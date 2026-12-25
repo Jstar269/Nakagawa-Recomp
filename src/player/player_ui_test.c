@@ -1321,6 +1321,14 @@ void player_ui_test_report_frame(int frame_number, const PlayerApp *app,
                app->settings.achievements_enabled ? 1 : 0, status_hex);
     }
 
+    /* Sign out's question while it is open: how many unlocks it says are not sent yet (#5595). */
+    static size_t last_unsent = SIZE_MAX;
+    const size_t unsent = app->achievements_sign_out_asked ? app->achievements_unsent : SIZE_MAX;
+    if (unsent != last_unsent) {
+        if (unsent != SIZE_MAX) printf("[PLAYER_UI_TEST] sign_out_question unsent=%zu\n", unsent);
+        last_unsent = unsent;
+    }
+
     if (g_ui_test_next_ui != NULL) {
         /* The nickname editor (#2197) while it is open: what it holds, in hex so a
            space or any byte reads back exactly, and the count it shows. */

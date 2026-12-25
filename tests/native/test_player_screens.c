@@ -497,6 +497,10 @@ static float g_flow_width = 1280.0f;
 static float g_flow_height = 800.0f;
 /* The text size flow_case_layout lays a case out at (NkUiViewport.text_size_pct). */
 static int g_flow_text_size_pct = 100;
+/* Add to Steam: its answer ("" for none) and what the shortcut starts. NULL: the case's own. */
+static const char *g_steam_status = NULL;
+static const char *g_steam_command = NULL;
+static bool g_steam_achievements = false;    /* with g_steam_status: the achievements sentence too */
 /* FLOW_PAGE_TITLE_ACE with Play mode in its ENHANCEMENTS card instead of beside PLAY, as
    main laid it out before the Ace offer (#4263): the card at its fullest, which main's
    switch-place and 60 FPS row tests measure. */
@@ -1861,6 +1865,11 @@ static PlayerUiAction draw_page_case(NkUi *ui, FlowCase which) {
             steam.blocked = "Steam wasn't found for this user, so nothing was "
                             "added. Install Steam and sign in once, then try again.";
         }
+        if (g_steam_status != NULL) {
+            steam.status = g_steam_status[0] != '\0' ? g_steam_status : NULL;
+            steam.achievements = g_steam_achievements;
+        }
+        if (g_steam_command != NULL) steam.command = g_steam_command;
         steam.logical_width = g_flow_width;
         steam.logical_height = g_flow_height;
         return player_ui_screen_steam(ui, &steam);
@@ -18004,6 +18013,125 @@ static void test_add_to_steam_dialog(void) {
     }
 }
 
+/* Whether element `id` says `wanted`, but for the spaces a line can end with. */
+static bool draw_words_are(const NkUiDrawList *draw, NkUiId id, const char *wanted) {
+    static char joined[CASE_DUMP_CAP];
+    const char *at = joined;
+    if (draw_text_joined(draw, id, joined, sizeof(joined)) == 0u) return false;
+    for (;; ++at, ++wanted) {
+        while (*at == ' ') ++at;
+        while (*wanted == ' ') ++wanted;
+        if (*at != *wanted) return false;
+        if (*at == '\0') return true;
+    }
+}
+
+/* ... and every line of it is drawn whole: none is cut by the card's edges. */
+static bool text_drawn_whole(const NkUiDrawList *draw, NkUiId id, const char *wanted) {
+    if (draw == NULL || !draw_words_are(draw, id, wanted)) return false;
+    for (uint32_t i = 0u; i < draw->ncmd; ++i) {
+        const NkUiDrawCmd *cmd = &draw->cmd[i];
+        if (cmd->kind != NK_UI_DRAW_TEXT || cmd->element_id != id) continue;
+        if (!command_shows(cmd) || memcmp(cmd->clip, cmd->bounds, sizeof(cmd->clip)) != 0) return false;
+    }
+    return true;
+}
+
+static NkUiScale steam_scale(int width, int height) {
+    NkUiViewport viewport = launcher_viewport(width, height, 1.0f);
+    viewport.text_size_pct = g_flow_text_size_pct;
+    return nk_ui_scale_for_viewport(&viewport);
+}
+
+/* Whether Add to Steam's answer is on screen as soon as it is there, whole and with the button that has
+   the focus, though the card is taller than the window. `focus` is where the launcher puts it for the
+   answer (player_ui_steam_op). */
+static bool steam_answer_in_view(int width, int height, const char *answer, NkUiId focus) {
+    NkUi *ui = NULL;
+    const NkUiScale scale = steam_scale(width, height);
+    NkUiRect card, button;
+    const NkUiDrawList *draw = NULL;
+    bool shown;
+    g_steam_status = "";
+    (void)flow_case_layout(FLOW_PAGE_STEAM, width, height, &ui);
+    if (ui == NULL) return false;
+    g_flow_width = scale.logical_w;
+    g_flow_height = scale.logical_h;
+    for (int frame = 0; frame < 12; ++frame) {
+        if (frame == 0) nk_ui_focus(ui, PLAYER_UI_ID_STEAM_ADD);
+        if (frame == 6) {
+            g_steam_status = answer;
+            nk_ui_focus(ui, focus);
+        }
+        nk_ui_begin(ui, (double)frame / 60.0);
+        (void)draw_flow_case(ui, FLOW_PAGE_STEAM);
+        draw = end_frame(ui);
+    }
+    g_flow_width = 1280.0f;
+    g_flow_height = 800.0f;
+    g_steam_status = NULL;
+    shown = text_drawn_whole(draw, FLOW_ID_STATUS, answer) && nk_ui_element_rect(ui, FLOW_ID_CARD, &card) &&
+            nk_ui_element_rect(ui, focus, &button) && button.y >= card.y &&
+            button.y + button.h <= card.y + card.h;
+    nk_ui_destroy(ui);
+    return shown;
+}
+
+/* #5660: at larger text the answer stood below the card's visible part, and nothing seemed to happen.
+   MUTANT: draw the answer under the buttons -- it is below the card's lower edge at 150 %. */
+static void test_steam_answer_is_in_view(void) {
+    static const char added[] = "Added Synthetic Untested Fixture to Steam. Start Steam to find it in your "
+                                "library; no restart is needed. Steam had no list of non-Steam games yet, so "
+                                "there was nothing to back up.";
+    static const char running[] = "Steam is running, so nothing was changed: Steam rewrites its list of games "
+                                  "when it exits. Exit Steam (Steam menu, Exit), then choose Add to Steam "
+                                  "again. Nakagawa never closes Steam. No restart is needed after that: Steam "
+                                  "reads the shortcut when it starts.";
+    static const struct { int w; int h; } sizes[] = {{1280, 720}, {960, 540}};
+    static const int text_sizes[] = {100, 150};
+    const int saved = g_flow_text_size_pct;
+    for (int note = 0; note < 2; ++note) {
+        g_steam_achievements = note != 0;
+        for (size_t t = 0u; t < sizeof(text_sizes) / sizeof(text_sizes[0]); ++t) {
+            g_flow_text_size_pct = text_sizes[t];
+            for (size_t z = 0u; z < sizeof(sizes) / sizeof(sizes[0]); ++z) {
+                char message[160];
+                (void)snprintf(message, sizeof(message),
+                               "Add to Steam's answer comes into view at %d x %d, %d%% text%s", sizes[z].w,
+                               sizes[z].h, text_sizes[t], note ? ", with the achievements sentence" : "");
+                CHECK(steam_answer_in_view(sizes[z].w, sizes[z].h, added, PLAYER_UI_ID_STEAM_BACK),
+                      message);
+                CHECK(steam_answer_in_view(sizes[z].w, sizes[z].h, running, PLAYER_UI_ID_STEAM_ADD),
+                      message);
+            }
+        }
+    }
+    g_steam_achievements = false;
+
+    /* What the shortcut starts can be one long word: it breaks inside its box, and nothing is lost. */
+    g_steam_command = "nakagawa_player_with_a_very_long_program_name_that_a_user_gave_it_and_never_ends.exe "
+                      "--launch-title=TEST00005";
+    g_flow_text_size_pct = 150;
+    for (size_t z = 0u; z < sizeof(sizes) / sizeof(sizes[0]); ++z) {
+        NkUi *ui = NULL;
+        const NkUiDrawList *draw = flow_case_layout(FLOW_PAGE_STEAM, sizes[z].w, sizes[z].h, &ui);
+        NkUiRect box;
+        const NkUiScale scale = steam_scale(sizes[z].w, sizes[z].h);
+        bool inside = ui != NULL && nk_ui_element_rect(ui, FLOW_ID_ROWS, &box) &&
+                      draw_words_are(draw, FLOW_ID_ITEMS + 1u, g_steam_command);
+        for (uint32_t i = 0u; inside && i < draw->ncmd; ++i) {
+            const NkUiDrawCmd *cmd = &draw->cmd[i];
+            if (cmd->kind == NK_UI_DRAW_TEXT && cmd->element_id == FLOW_ID_ITEMS + 1u)
+                inside = (float)cmd->bounds[2] <= (box.x + box.w) * scale.density + 0.5f;
+        }
+        CHECK(inside,
+              "a long program name stays inside Add to Steam's box, whole");
+        if (ui != NULL) nk_ui_destroy(ui);
+    }
+    g_steam_command = NULL;
+    g_flow_text_size_pct = saved;
+}
+
 static PlayerUiAction activate_android_button(NkUiId id, const PlayerUiAndroidModel *model) {
     NkUiConfig config;
     NkUiEvent activate;
@@ -23125,6 +23253,7 @@ int main(int argc, char **argv) {
     test_missing_file_name_stays_in_its_box();
     test_update_page_linux_words();
     test_add_to_steam_dialog();
+    test_steam_answer_is_in_view();
     test_build_for_android_dialog();
     test_android_ready_card_deep_path_and_widths();
     test_wizard_steps_match_the_route();

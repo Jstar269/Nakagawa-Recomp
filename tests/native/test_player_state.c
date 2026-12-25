@@ -39899,6 +39899,10 @@ int main(int argc, char **argv) {
                 assert(!player_app_achievements_need_play(s_app2, 0));
                 assert(player_app_achievements_need_play(s_app2, 1));
                 assert(!player_app_achievements_need_play(s_app2, 2));
+                /* Homebrew runs from a disc image Nakagawa made: Play finds no achievements for it. */
+                snprintf(s_app2->games[1].disc_id, sizeof(s_app2->games[1].disc_id), "XABC12345");
+                assert(!player_app_achievements_need_play(s_app2, 1));
+                snprintf(s_app2->games[1].disc_id, sizeof(s_app2->games[1].disc_id), "TEST00007");
                 s_app2->achievements_store_available = false;
                 assert(!player_app_achievements_need_play(s_app2, 1));
                 s_app2->achievements_store_available = store;

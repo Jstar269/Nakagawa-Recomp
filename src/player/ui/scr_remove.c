@@ -531,8 +531,12 @@ PlayerUiAction player_ui_screen_steam(NkUi *ui, const PlayerUiSteamModel *model)
         if (nk_ui_begin_container(ui, FLOW_ID_ROWS, &rows, &style)) {
             nk_ui_text_role(ui, FLOW_ID_ITEMS, nk_ui_caps(ui, NK_UI_STR(REMOVE_STEAM_STARTS)), NK_UI_TYPE_LABEL_S,
                             theme->muted);
-            nk_ui_text_role(ui, FLOW_ID_ITEMS + 1u, safe_text(model->command, ""),
-                            NK_UI_TYPE_DATA, theme->paper);
+            /* A folder in the command can be wider than the box: it breaks across lines. */
+            NkUiTextStyle command = nk_ui_type(NK_UI_TYPE_DATA, theme->paper);
+            command.wrap = true;
+            nk_ui_text(ui, FLOW_ID_ITEMS + 1u,
+                       nk_ui_text_break(ui, safe_text(model->command, ""), &command,
+                                        inner - rows.padding_left - rows.padding_right), &command);
             if (accounts == 1u) {
                 nk_ui_text_role(ui, FLOW_ID_ITEMS + 2u, nk_ui_caps(ui, NK_UI_STR(REMOVE_STEAM_ACCOUNT)),
                                 NK_UI_TYPE_LABEL_S, theme->muted);
@@ -578,6 +582,11 @@ PlayerUiAction player_ui_screen_steam(NkUi *ui, const PlayerUiSteamModel *model)
         nk_ui_text_role(ui, FLOW_ID_NOTICE, NK_UI_STR(REMOVE_STEAM_ACHIEVEMENTS_NOTE),
                         NK_UI_TYPE_BODY_S, theme->warning);
     }
+    /* What the last add did, over the buttons: the focus is on one of them, so it is in view with it. */
+    if (model->status != NULL && model->status[0] != '\0') {
+        const NkUiTextStyle status = nk_ui_type(NK_UI_TYPE_BODY_S, note_rgba(theme, model->status_kind));
+        nk_ui_text(ui, FLOW_ID_STATUS, nk_ui_text_break(ui, model->status, &status, inner), &status);
+    }
     {
         NkUiLayout row = layout_make(NK_UI_LAYOUT_ROW, sizing_fit(), sizing_fit(),
                                      NK_UI_SPACE_3);
@@ -597,10 +606,6 @@ PlayerUiAction player_ui_screen_steam(NkUi *ui, const PlayerUiSteamModel *model)
             }
             nk_ui_flow_end(ui, &flow);
         }
-    }
-    if (model->status != NULL && model->status[0] != '\0') {
-        nk_ui_text_role(ui, FLOW_ID_STATUS, model->status, NK_UI_TYPE_BODY_S,
-                        note_rgba(theme, model->status_kind));
     }
     scr_flow_end(ui, "", prompts, 3u);
     return result;

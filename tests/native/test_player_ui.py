@@ -6824,9 +6824,11 @@ class NativePlayerUiTests(unittest.TestCase):
     def achievements_sign_in_from_files(self, answer: bytes | None,
                                         final_url: str | None = None,
                                         then: tuple[str, ...] = (),
-                                        saved_unlocks: bytes | None = None) -> dict[str, object]:
+                                        saved_unlocks: bytes | None = None,
+                                        award: bytes | None = None) -> dict[str, object]:
         """One run (#4760): the Achievements switch, AGREE, then the sign-in form filled in and
-        sent, and the steps in then, if any, with saved_unlocks as the unlocks saved before it.
+        sent, and the steps in then, if any, with saved_unlocks as the unlocks saved before it and
+        award as the server's answer to each (none: it does not answer).
         The sign-in's answer is the file login2.json holding answer (no file when None);
         final_url, when given, is where the transport says the answer came from. The run sends
         one request, prints neither the password nor the token, and finds no token stored."""
@@ -6840,6 +6842,8 @@ class NativePlayerUiTests(unittest.TestCase):
             folder = Path(tmp)
             if answer is not None:
                 (folder / "login2.json").write_bytes(answer)
+            if award is not None:
+                (folder / "awardachievement.json").write_bytes(award)
             env = {"NK_UI_TEST_ACH_DIR": str(folder)}
             if final_url is not None:
                 env["NK_UI_TEST_ACH_FINAL_URL"] = final_url
@@ -6999,6 +7003,25 @@ class NativePlayerUiTests(unittest.TestCase):
                     self.assertEqual(run["unlock_queue"],
                                      b"NKRAQ001" + struct.pack("<II", 2, 0) + b"0" * 32)
                     self.assertEqual(said, "Signed out. 2 unsent unlocks were discarded.")
+
+    def test_next_ui_sign_out_question_follows_the_unlocks_that_are_sent(self) -> None:
+        """#5595: unlocks go on being sent while Sign out's question is open, and it says how many are
+        left, not how many there were when it opened. The unlocks are of one number in many games, so
+        that the one answer the test's server has is right for each, and they are sent one by one."""
+        owner = hashlib.md5(b"Nakagawa Recomp unlock queue owner\nplayer_one").hexdigest()
+        count = 256
+        waiting = (b"NKRAQ001" + struct.pack("<II", 2, count) + owner.encode() +
+                   b"".join(hashlib.md5(b"synthetic game %d" % game).hexdigest().encode() +
+                            struct.pack("<IQ", 5501, 1_780_000_000) for game in range(count)))
+        run = self.achievements_sign_in_from_files(
+            self.ACH_LOGIN_OK, saved_unlocks=waiting,
+            award=json.dumps({"Success": True, "AchievementID": 5501, "Score": 0, "SoftcoreScore": 5,
+                              "AchievementsRemaining": 1}).encode(),
+            then=(*(("KEY_DOWN", "WAIT_MS=20") * (8 + len(self.DISCORD_ROW_FOCUS))), "KEY_RETURN",
+                  "WAIT_MS=1000", "KEY_ESCAPE", "WAIT_MS=100"))
+        said = [int(left) for left in re.findall(r"sign_out_question unsent=(\d+)", str(run["stdout"]))]
+        self.assertGreater(len(said), 1, "the question's number changed while it was open")
+        self.assertEqual(said, sorted(said, reverse=True), "and only went down")
 
     # #1316: why a title earns nothing (player_state.c achievements_block_reason).
     # The page's notice heading says "No achievements this session"; the reason does not repeat it.

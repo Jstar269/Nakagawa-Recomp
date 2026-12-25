@@ -5275,9 +5275,13 @@ uint32_t player_ach_unsupported_wait_ms(uint32_t last_ms, uint64_t failed_read_m
     return last_ms >= 300000u ? 600000u : last_ms * 2u;
 }
 
+/* An imported homebrew program runs from a disc image Nakagawa made, whose hash names no game to
+   RetroAchievements: Play has nothing for it either. */
+static bool player_homebrew_key_valid(const char *key);
 bool player_app_achievements_need_play(const PlayerApp *app, int game_index) {
     return app && game_index >= 0 && game_index < app->game_count &&
            app->achievements_store_available &&
+           !player_homebrew_key_valid(app->games[game_index].disc_id) &&
            !player_app_achievements_unsupported(app, game_index);
 }
 
