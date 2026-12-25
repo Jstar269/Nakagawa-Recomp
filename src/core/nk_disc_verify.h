@@ -289,7 +289,7 @@ typedef struct {
     NkDiscListSource list;  /* which list the image was compared with */
     char list_date[64];     /* that list's own date (its header's <date>, else <version>) */
     char code[48];     /* empty, or the NK_DISC_* / DISC_DAT_* code behind a failure */
-    char reason[640];  /* plain sentences for the card and the log; names the list */
+    char reason[768];  /* plain sentences for the card and the log; names the list */
 } NkDiscVerification;
 
 /* Hash the image at iso_path (for a compressed disc, the expansion the import
