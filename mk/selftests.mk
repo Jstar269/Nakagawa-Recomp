@@ -1470,9 +1470,10 @@ $(HIDDEN_WINDOW_TARGETS): export SR_WINDOW_HIDDEN ?= 1
 # clamps and repeats at its own size) run alone at scales 2 and 4, rtt-palette (#3216: an 8888
 # target read as CLUT32, bound directly with the palette looked up in the shader, plain and blended
 # against the destination) at 2 and 4, with the native twin and on the snapshot path, rtt-depth-alias (a depth read
-# inside a colour target's span) at 4, and rtt-1x-reads (#2279: the render-target reads that
-# decode guest VRAM at 1x at every scale) and rtt-vram-view (a target read through each view of
-# VRAM) at 2 and 4 (the whole-suite run covers 1x). points (#3239: points drawn on the GPU,
+# inside a colour target's span) at 4, rtt-1x-reads (#2279: the render-target reads that
+# decode guest VRAM at 1x at every scale), rtt-own-format (#5780: such a read of the target being
+# drawn, which goes to ge.c where it meets the pixels drawn) and rtt-vram-view (a target read
+# through each view of VRAM) at 2 and 4 (the whole-suite run covers 1x). points (#3239: points drawn on the GPU,
 # no readback, equal to ge.c) runs alone at 2 and 4, with the native twin at 4, and on each
 # destination-read path at 1 and 4. The 32-bit host depth buffer (#2051) runs
 # host-depth with the key off and then on (`--depth 32`) at scales 1 and 4, the key-off run
@@ -1679,6 +1680,8 @@ gpu-coherence-selftest: $(GPU_COHERENCE_BIN)
 	$(GPU_COHERENCE_RUN) --scale 4 --case rtt-depth-alias
 	$(GPU_COHERENCE_RUN) --scale 2 --case rtt-1x-reads
 	$(GPU_COHERENCE_RUN) --scale 4 --case rtt-1x-reads
+	$(GPU_COHERENCE_RUN) --scale 2 --case rtt-own-format
+	$(GPU_COHERENCE_RUN) --scale 4 --case rtt-own-format
 	$(GPU_COHERENCE_RUN) --scale 2 --case rtt-vram-view
 	$(GPU_COHERENCE_RUN) --scale 4 --case rtt-vram-view
 	$(GPU_COHERENCE_RUN) --validation --case rtt-vram-view

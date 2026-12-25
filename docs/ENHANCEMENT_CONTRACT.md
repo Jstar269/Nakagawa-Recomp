@@ -3070,8 +3070,9 @@ Every other read of a render target, including a read in another format, a swizz
 width and a read through the 0x04200000 or 0x04600000 view of VRAM (`rtt-vram-view`; that the GE's texel fetch reorders
 through a view as a CPU access does is inferred, not measured), decodes the target from guest memory at 1x. That is the
 GE's own picture of it, so such an effect shows 1x detail at any render scale; it never shows a picture the PSP would
-not draw. A CPU read of a target a draw sampled returns its top-left device samples in its own format (the readback rule
-above, `rtt-scale`). A render-target read is found by address: depth read as a texture decodes from guest memory at 1x
+not draw. Where such a read takes texels of the pixels the draw itself writes, the software renderer draws it, at 1x
+(`rtt-own-format`). A CPU read of a target a draw sampled returns its top-left device samples in its own format (the
+readback rule above, `rtt-scale`). A render-target read is found by address: depth read as a texture decodes from guest memory at 1x
 when its address lies outside every colour target's span. When it lies inside a colour target's span too, the read takes
 whichever was written last: depth written after the target's image last changed makes it a depth read, decoded from
 guest memory at 1x after the depth is committed there (`rtt-depth-alias`); otherwise the colour target's rules apply.
