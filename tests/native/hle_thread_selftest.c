@@ -54472,8 +54472,6 @@ static void test_at3_seek_and_loop_sound_5634(void) {
                 pos = at;
             }
             if (loops[r].ring) ok = ok && tk_feed(id);
-            /* The last pass of an ATRAC3 track that is not looped any more is #3776's. */
-            if (far_track && rewinds == 3u) break;
             uint32_t room = 1024u - (pos + offset + 69u) % 1024u;
             if (room > samples - pos) room = samples - pos;
             ok = ok && td1096_decode(id, TK_PCM, TK_OUT, TK_OUT + 4u, TK_OUT + 8u) == 0u &&
@@ -54481,7 +54479,7 @@ static void test_at3_seek_and_loop_sound_5634(void) {
             pos += room;
             if (MEM_R32(TK_OUT + 4u)) break;
         }
-        expect(ok && rewinds == 3u && (far_track || MEM_R32(TK_OUT + 4u) == 1u), loops[r].what);
+        expect(ok && rewinds == 3u && MEM_R32(TK_OUT + 4u) == 1u, loops[r].what);
         tk_close(id);
     }
 }
@@ -54588,10 +54586,7 @@ static void test_at3_loop_count_change_5634(void) {
             if (c == 6u + looped) ok = ok && tk_call(TK_SET_LOOP, ring, 0u, 0u, 0u) == 0u;
             if (c >= 6u + looped) ok = ok && tk_feed(ring);
             const uint32_t room = 1024u - (pos + 1093u) % 1024u;
-            /* Not tk_decode: sceAtracGetNextSample announces the last call short until #3776. */
-            ok = ok && td1096_decode(ring, TK_PCM, TK_OUT, TK_OUT + 4u, TK_OUT + 8u) == 0u &&
-                 MEM_R32(TK_OUT) == room && tk_same_sound(pos, room);
-            end = MEM_R32(TK_OUT + 4u);
+            ok = ok && tk_decode(ring, &end) == (int)room && tk_same_sound(pos, room);
             pos = looped && c == 6u ? 1500u - TK_AT3_OFFSET : pos + room;
         }
         expect(ok && end == 1u && pos == TK_AT3_SAMPLES,
@@ -55010,12 +55005,9 @@ static int tks_play(uint32_t id, const TksTrack *t, uint32_t *pos, int *loops, u
     while (calls-- && !end) {
         const uint32_t frame_left = t->spf - (*pos + t->lead) % t->spf, left = t->samples - *pos;
         const uint32_t want = frame_left < left ? frame_left : left;
-        if (tk_word(NID_SCE_ATRAC_GET_NEXT_DECODE_POSITION, id) != *pos || !tk_feed(id)) return 0;
-        const uint32_t next = tk_word(NID_SCE_ATRAC_GET_NEXT_SAMPLE, id);
-        if (td1096_decode(id, TK_PCM, TK_OUT, TK_OUT + 4u, TK_OUT + 8u) != 0u || MEM_R32(TK_OUT) != want) return 0;
-        /* sceAtracGetNextSample announces the last call of a play-once ATRAC3 track short until #3776. */
-        if (next != want && !(t->at3 && t->end == 0 && *pos + want == t->samples)) return 0;
-        end = MEM_R32(TK_OUT + 4u);
+        if (tk_word(NID_SCE_ATRAC_GET_NEXT_DECODE_POSITION, id) != *pos || !tk_feed(id) ||
+            tk_decode(id, &end) != (int)want)
+            return 0;
         for (uint32_t i = 0; i < want * 2u; i++) {
             const int got = (int16_t)MEM_R16(TK_PCM + i * 2u), ref = s_tks_ref[*pos + t->lead + i / 2u][i % 2u];
             if (got - ref > 8 || ref - got > 8) return 0;
@@ -55038,7 +55030,16 @@ static void tks_reset(void) {
     sr_hle_init();
     sr_hle_test_atrac_caps_reset();
 }
-/* A track played once and after seeks. ATRAC3's samples fill the data here: #3776 has the other ends. */
+/* `bytes` of another chunk behind the sound data. */
+static void tks_add_chunk(TksTrack *t, uint32_t bytes) {
+    uint8_t *f = &g_mem[TK_FILE - 0x08000000u];
+    memset(f + t->size, 0x5a, 8u + bytes);
+    memcpy(f + t->size, "LIST", 4);
+    fixture_wr32(f + t->size + 4u, bytes);
+    t->size += 8u + bytes;
+    fixture_wr32(f + 4u, t->size - 8u);
+}
+/* A track played once and after seeks, half of them with another chunk behind the data. */
 static void test_atrac_every_sample_5685(void) {
     static const char *const what[2][3] = {
         {"#5685: every sample of a whole ATRAC3+ track", "#5685: every sample of a halfway ATRAC3+ track",
@@ -55048,7 +55049,8 @@ static void test_atrac_every_sample_5685(void) {
     tks_reset();
     for (unsigned r = 0; r < 24u; r++) {
         const uint32_t at3 = r & 1u, ch = 1u + (r >> 1u & 1u), other = r >> 2u & 1u, how = r / 8u;
-        const TksTrack t = tks_build(at3, ch, other ? (at3 ? 1797u : 0x400u) : 0u, at3 ? 0u : 700u, 0, 0);
+        TksTrack t = tks_build(at3, ch, other ? (at3 ? 1797u : 0x400u) : 0u, 700u, 0, 0);
+        if (ch == 2u) tks_add_chunk(&t, 400u);
         const uint32_t id = tks_open(&t, how), seeks[] = {0u, 5000u, t.samples - 1u, 9999u};
         uint32_t pos = 0u, heard = 0u;
         int loops = 0, ok = id < 8u && tks_reference(&t, 0u);
@@ -55058,6 +55060,7 @@ static void test_atrac_every_sample_5685(void) {
             heard = 0u;
             ok = tks_seek(id, &t, pos) && tks_play(id, &t, &pos, &loops, 99u, &heard) && heard == t.samples - seeks[s];
         }
+        ok = ok && tk_call(NID_SCE_ATRAC_GET_NEXT_DECODE_POSITION, id, TK_OUT, 0u, 0u) == 0x80630024u;
         expect(ok && s_tks_loud, what[at3][how]);
         tk_close(id);
     }
@@ -55090,7 +55093,8 @@ static void test_atrac_every_loop_sample_5634(void) {
     for (unsigned r = 0; r < 24u; r++) {
         const uint32_t at3 = r & 1u, ch = 1u + (r >> 1u & 1u), trailer = r >> 2u & 1u, how = r / 8u, spf = at3 ? 1024u : 2048u;
         const uint32_t samples = TKS_FRAMES * spf - (at3 ? 1093u : 2416u);
-        const TksTrack t = tks_build(at3, ch, at3 ? 1024u : 0x800u, 0u, 5333, trailer ? 11111 : (int)samples - 1);
+        TksTrack t = tks_build(at3, ch, at3 ? 1024u : 0x800u, 0u, 5333, trailer ? 11111 : (int)samples - 1);
+        if (ch == 2u) tks_add_chunk(&t, 400u);
         const uint32_t id = tks_open(&t, how);
         /* A pass ends with the call that passes the loop end. */
         const uint32_t pass_end = trailer ? ((uint32_t)t.end + t.lead) / spf * spf + spf - t.lead : t.samples;
@@ -55592,6 +55596,7 @@ static void test_at3_set_data_delay_2048_1096(void) {
         OUT_REMAIN = 0x08004108u,
         AT1096_BAD_CODEC_PARAMS = 0x80630008u,
         AT1096_NO_DATA = 0x80630010u,
+        AT1096_AFTER_END = 0x80630024u,
     };
     reset_fixture();
     sr_hle_init();
@@ -55627,37 +55632,36 @@ static void test_at3_set_data_delay_2048_1096(void) {
      * accepted track the next-sample count before the first decode and the per-call counts of up
      * to five sceAtracDecodeData calls (the frames are silent, so which samples are output is not
      * measured). The probe's header is plain stereo: the PSP refused the joint-stereo 304-byte
-     * header td1096_build_at3_frames writes. `checked` calls are compared, and the end flag
-     * only when every measured call is: where the data holds more than samples + delay + 69,
-     * the HLE ends a whole frame early (its position counts the first call's dropped samples),
-     * so only the calls before the PSP's last are pinned there (#3776). */
+     * header td1096_build_at3_frames writes. After each call but the last,
+     * sceAtracGetNextDecodePosition is the samples returned so far; after the end it and
+     * sceAtracDecodeData answer 0x80630024 (#3776). */
     {
         enum { M_TRACK = 0x08100000u, M_HALF = TD1096_FRAME / 2u };
         static const struct {
             uint32_t frames, samples, delay, ret;
             uint32_t calls[5];
-            unsigned ncalls, checked;
+            unsigned ncalls;
             int ends;
             const char *what;
         } measured[] = {
-            {3u, 1024u, 1387u, 0u, {592u, 432u}, 2u, 1u, 1, "#3703: 3 frames, 1024 samples, delay 1387 fits: accepted, first call 592"},
-            {4u, 2048u, 1797u, 0u, {182u, 1024u, 842u}, 3u, 2u, 1, "#3703: 4 frames, 2048 samples, delay 1797 fits: accepted, 182, 1024"},
-            {4u, 2300u, 1797u, AT1096_BAD_CODEC_PARAMS, {0u}, 0u, 0u, 0, "#3703: 4 frames, 2300 samples, delay 1797 overruns: refused"},
-            {4u, 2048u, 1855u, 0u, {124u, 1024u, 900u}, 3u, 2u, 1, "#3703: 4 frames, 2048 samples, delay 1855 fits: accepted, 124, 1024"},
-            {4u, 2172u, 1855u, 0u, {124u, 1024u, 1024u}, 3u, 3u, 1, "#3703: 4 frames, 2172 samples, delay 1855 fits exactly: 124, 1024, 1024 (end)"},
-            {4u, 2173u, 1855u, AT1096_BAD_CODEC_PARAMS, {0u}, 0u, 0u, 0, "#3703: 4 frames, 2173 samples, delay 1855 is one over: refused"},
-            {3u, 1089u, 1914u, 0u, {65u, 1024u}, 2u, 2u, 1, "#3703: 3 frames, 1089 samples, delay 1914 fits exactly: 65, 1024 (end)"},
-            {3u, 1090u, 1914u, AT1096_BAD_CODEC_PARAMS, {0u}, 0u, 0u, 0, "#3703: 3 frames, 1090 samples, delay 1914 is one over: refused"},
-            {64u, 61440u, 1914u, 0u, {65u, 1024u, 1024u, 1024u, 1024u}, 5u, 5u, 0, "#3703: 64 frames, 61440 samples, delay 1914 fits: 65, then 1024 each"},
-            {4u, 2049u, 1978u, 0u, {1u, 1024u, 1024u}, 3u, 3u, 1, "#3703: 4 frames, 2049 samples, delay 1978 fits exactly: 1, 1024, 1024 (end)"},
-            {4u, 2050u, 1978u, AT1096_BAD_CODEC_PARAMS, {0u}, 0u, 0u, 0, "#3703: 4 frames, 2050 samples, delay 1978 is one over: refused"},
-            {4u, 2048u, 1979u, 0u, {1024u, 1024u}, 2u, 2u, 1, "#3703: 4 frames, 2048 samples, delay 1979 fits exactly: accepted, 1024, 1024 (end)"},
-            {4u, 2049u, 1979u, AT1096_BAD_CODEC_PARAMS, {0u}, 0u, 0u, 0, "#3703: 4 frames, 2049 samples, delay 1979 is one over: refused"},
-            {4u, 2027u, 2000u, 0u, {1003u, 1024u}, 2u, 2u, 1, "#3703: 4 frames, 2027 samples, delay 2000 fits exactly: 1003, 1024 (end)"},
-            {5u, 2048u, 2047u, 0u, {956u, 1024u, 68u}, 3u, 2u, 1, "#3703: 5 frames, 2048 samples, delay 2047 fits: accepted, 956, 1024"},
-            {5u, 2048u, 2048u, 0u, {955u, 1024u, 69u}, 3u, 2u, 1, "#3703: 5 frames, 2048 samples, delay 2048 fits: accepted, 955, 1024"},
-            {5u, 2051u, 3000u, 0u, {3u, 1024u, 1024u}, 3u, 3u, 1, "#3703: 5 frames, 2051 samples, delay 3000 fits exactly: 3, 1024, 1024 (end)"},
-            {6u, 1024u, 3072u, 0u, {955u, 69u}, 2u, 1u, 1, "#3703: 6 frames, 1024 samples, delay 3072 fits: accepted, first call 955"},
+            {3u, 1024u, 1387u, 0u, {592u, 432u}, 2u, 1, "#3703: 3 frames, 1024 samples, delay 1387 fits: 592, 432 (end)"},
+            {4u, 2048u, 1797u, 0u, {182u, 1024u, 842u}, 3u, 1, "#3703: 4 frames, 2048 samples, delay 1797 fits: 182, 1024, 842 (end)"},
+            {4u, 2300u, 1797u, AT1096_BAD_CODEC_PARAMS, {0u}, 0u, 0, "#3703: 4 frames, 2300 samples, delay 1797 overruns: refused"},
+            {4u, 2048u, 1855u, 0u, {124u, 1024u, 900u}, 3u, 1, "#3703: 4 frames, 2048 samples, delay 1855 fits: 124, 1024, 900 (end)"},
+            {4u, 2172u, 1855u, 0u, {124u, 1024u, 1024u}, 3u, 1, "#3703: 4 frames, 2172 samples, delay 1855 fits exactly: 124, 1024, 1024 (end)"},
+            {4u, 2173u, 1855u, AT1096_BAD_CODEC_PARAMS, {0u}, 0u, 0, "#3703: 4 frames, 2173 samples, delay 1855 is one over: refused"},
+            {3u, 1089u, 1914u, 0u, {65u, 1024u}, 2u, 1, "#3703: 3 frames, 1089 samples, delay 1914 fits exactly: 65, 1024 (end)"},
+            {3u, 1090u, 1914u, AT1096_BAD_CODEC_PARAMS, {0u}, 0u, 0, "#3703: 3 frames, 1090 samples, delay 1914 is one over: refused"},
+            {64u, 61440u, 1914u, 0u, {65u, 1024u, 1024u, 1024u, 1024u}, 5u, 0, "#3703: 64 frames, 61440 samples, delay 1914 fits: 65, then 1024 each"},
+            {4u, 2049u, 1978u, 0u, {1u, 1024u, 1024u}, 3u, 1, "#3703: 4 frames, 2049 samples, delay 1978 fits exactly: 1, 1024, 1024 (end)"},
+            {4u, 2050u, 1978u, AT1096_BAD_CODEC_PARAMS, {0u}, 0u, 0, "#3703: 4 frames, 2050 samples, delay 1978 is one over: refused"},
+            {4u, 2048u, 1979u, 0u, {1024u, 1024u}, 2u, 1, "#3703: 4 frames, 2048 samples, delay 1979 fits exactly: accepted, 1024, 1024 (end)"},
+            {4u, 2049u, 1979u, AT1096_BAD_CODEC_PARAMS, {0u}, 0u, 0, "#3703: 4 frames, 2049 samples, delay 1979 is one over: refused"},
+            {4u, 2027u, 2000u, 0u, {1003u, 1024u}, 2u, 1, "#3703: 4 frames, 2027 samples, delay 2000 fits exactly: 1003, 1024 (end)"},
+            {5u, 2048u, 2047u, 0u, {956u, 1024u, 68u}, 3u, 1, "#3703: 5 frames, 2048 samples, delay 2047 fits: 956, 1024, 68 (end)"},
+            {5u, 2048u, 2048u, 0u, {955u, 1024u, 69u}, 3u, 1, "#3703: 5 frames, 2048 samples, delay 2048 fits: 955, 1024, 69 (end)"},
+            {5u, 2051u, 3000u, 0u, {3u, 1024u, 1024u}, 3u, 1, "#3703: 5 frames, 2051 samples, delay 3000 fits exactly: 3, 1024, 1024 (end)"},
+            {6u, 1024u, 3072u, 0u, {955u, 69u}, 2u, 1, "#3703: 6 frames, 1024 samples, delay 3072 fits: 955, 69 (end)"},
         };
         for (unsigned r = 0; r < sizeof(measured) / sizeof(measured[0]); r++) {
             const uint32_t frames = measured[r].frames;
@@ -55681,13 +55685,18 @@ static void test_at3_set_data_delay_2048_1096(void) {
                 MEM_W32(OUT_N, 0xffffffffu);
                 ok = td24b_dispatch4(NID_SCE_ATRAC_GET_NEXT_SAMPLE, id, OUT_N, 0u, 0u) == 0u &&
                      MEM_R32(OUT_N) == measured[r].calls[0];
-                for (unsigned c = 0; ok && c < measured[r].checked; c++) {
+                uint32_t returned = 0u;
+                for (unsigned c = 0; ok && c < measured[r].ncalls; c++) {
                     const int last = measured[r].ends && c + 1u == measured[r].ncalls;
                     ok = td1096_decode(id, PCM_OUT, OUT_N, OUT_END, OUT_REMAIN) == 0u &&
-                         MEM_R32(OUT_N) == measured[r].calls[c] &&
-                         (measured[r].checked < measured[r].ncalls ||
-                          MEM_R32(OUT_END) == (last ? 1u : 0u));
+                         MEM_R32(OUT_N) == measured[r].calls[c] && MEM_R32(OUT_END) == (last ? 1u : 0u);
+                    returned += measured[r].calls[c];
+                    const uint32_t at = td24b_dispatch4(NID_SCE_ATRAC_GET_NEXT_DECODE_POSITION, id, OUT_N, 0u, 0u);
+                    ok = ok && (last ? at == AT1096_AFTER_END : at == 0u && MEM_R32(OUT_N) == returned);
                 }
+                if (measured[r].ends)
+                    ok = ok && returned == measured[r].samples &&
+                         td1096_decode(id, PCM_OUT, OUT_N, OUT_END, OUT_REMAIN) == AT1096_AFTER_END;
             }
             expect(ok, measured[r].what);
             (void)td24b_dispatch4(NID_SCE_ATRAC_RELEASE_ID, id, 0u, 0u, 0u);
