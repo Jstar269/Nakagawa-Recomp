@@ -2375,7 +2375,7 @@ static void gui_ace_ui_release(void) {
     s_ui_ready = 0;
     s_ace_ui_ready = 0;
     s_ui_dialog_asked = 0;
-    s_ui_dialog_drawn = 0;
+    memset(&s_ui_dialog, 0, sizeof(s_ui_dialog));
     ace_ui_destroy(s_ace_ui);
     s_ace_ui = NULL;
     nk_overlay_fonts_destroy(s_ace_fonts);
