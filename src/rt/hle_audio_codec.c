@@ -231,9 +231,10 @@ static void atrac_stream_window_consume(Atrac *a, uint32_t bytes) {
 #define ATRAC_ERROR_BAD_CODEC_PARAMS 0x80630008u
 #define ATRAC3_FIRST_FRAME_DECODER_DELAY 69u     /* the decoder's own delay in samples (#1096) */
 #define ATRAC3PLUS_FIRST_FRAME_DECODER_DELAY 368u   /* headerfields.expected (atrac_parse_track) */
-/* Whether a track's first piece ends before the header of its data chunk, though the file goes on: the
- * Set calls refuse it with 0x80630011 (#5930).  INFERRED: setdata.expected has that code for no bytes at
- * all, and no recording has a longer piece that is still too short. */
+/* Whether a track's first piece, of 44 bytes or more, ends before the header of its data chunk, though the
+ * file goes on: the Set calls refuse it with 0x80630011 (#5930).  INFERRED: setdata.expected has that code
+ * for no bytes at all, and no recording has a longer piece that is still too short.  Under 44 bytes the
+ * calls that take an ID answer 0x80630011 and those that give one 0x80630006; not measured either. */
 static int atrac_piece_too_short(uint32_t buf, uint32_t size) {
     if (size < 44u || !sr_guest_span_readable(buf, size) || MEM_R32(buf) != 0x46464952u /* 'RIFF' */ ||
         MEM_R32(buf + 8u) != 0x45564157u /* 'WAVE' */)
@@ -411,7 +412,11 @@ static int atrac_parse_track(Atrac *a, uint32_t buf, uint32_t size, uint32_t *re
     /* A RIFF size too small for the data chunk: the data that is there counts, so the frames behind the
      * RIFF's end are played (#5930).  INFERRED: the recordings above only show that the track is taken.
      * A PSP run that settles it: a whole track at offset 1400 whose RIFF size is one frame too small,
-     * decoded to its end flag.  A piece that ends before the RIFF does keeps the RIFF size. */
+     * decoded to its end flag.  The other side of the rule: where the RIFF size is right and the data chunk
+     * claims too much, the bytes a game gives behind the file are taken for sound too, once the sample
+     * count needs them.  Nothing in the track tells which of the two sizes is wrong; the same run with the
+     * data chunk one frame too large settles that.  A piece that ends before the RIFF does keeps the RIFF
+     * size. */
     const uint64_t dataEnd = (uint64_t)dataByteOffset + dataChunkSize;
     if (size > fileSize && dataEnd > fileSize) fileSize = dataEnd < size ? (uint32_t)dataEnd : size;
     a->fileSize = fileSize;
@@ -427,6 +432,7 @@ static int atrac_parse_track(Atrac *a, uint32_t buf, uint32_t size, uint32_t *re
     a->loopStartSample = loopStartSample;
     a->loopEndSample = loopEndSample;
     a->dataOverrun = dataEnd > fileSize;
+    a->riffTooSmall = dataEnd > riff_end;
     a->leadSamples = 0;
     if (factOffsetKnown && bytesPerFrame != 0u &&
         !(a->codecType == ATRAC_CODEC_AT3 && factOffset != 0u && factOffset < 955u)) {
@@ -1733,8 +1739,9 @@ static uint32_t atrac_decode_data(CpuState *s) {
     }
     if (st == 0 && a->codecType == ATRAC_CODEC_AT3PLUS) {
         /* A data chunk that claims more than the file holds keeps asking for data, as ATRAC3 does
-         * above; for ATRAC3+ INFERRED from that record. */
-        if (!a->dataOverrun && !atrac_missing_frame_can_refill(a)) {
+         * above; for ATRAC3+ INFERRED from that record.  So does one whose RIFF size is too small, after
+         * the last frame that is there, as it did before those frames were played (#5930). */
+        if (!a->dataOverrun && !a->riffTooSmall && !atrac_missing_frame_can_refill(a)) {
             return hle_unmodelled_stop(hle_import_name(sr_last_nid),
                                        "ATRAC3PLUS_FRAME_NOT_REFILLABLE: ID %u cannot supply "
                                        "a complete next frame in buffer state %d (#2875)",

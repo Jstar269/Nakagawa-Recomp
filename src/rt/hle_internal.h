@@ -560,7 +560,8 @@ typedef struct {
     uint32_t bufferHeaderSize;    /* physical header prefix; becomes zero after first wrap */
     int bufferState;              /* ATRAC_STATE_* */
     int leadSamples;              /* decoded samples before the track's first (atrac_file_sample), 0 = not known */
-    int dataOverrun;              /* the data chunk claims more bytes than the RIFF holds */
+    int dataOverrun;              /* the data chunk claims more bytes than the RIFF or the buffer holds */
+    int riffTooSmall;             /* it claims more than the RIFF holds, there or not (#5930) */
     int linearWarmPending;        /* whole or halfway buffer: warm the decoder up before the next output */
     uint32_t ringWarmFrames;      /* ring: frames to decode and drop before the next output */
     int streamWraps;              /* ring: loop refills queued and not yet reached */

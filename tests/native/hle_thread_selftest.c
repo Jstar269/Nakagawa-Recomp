@@ -57120,9 +57120,46 @@ static void test_atrac_riff_size_too_small_5930(void) {
     tk_close(id);
 }
 
-/* A first piece that ends before the header of the data chunk is refused with 0x80630011 by every Set
- * call, whatever its length, and with it no ID is given and an ID keeps its track. INFERRED from
- * setdata.expected, which has this code for no bytes at all. A track that is there whole and has no data
+/* An ATRAC3+ track whose RIFF size is too small, at the end of the data that is there. */
+static void test_atrac3plus_riff_size_too_small_ends_5930(void) {
+    reset_fixture();
+    sr_hle_init();
+    sr_hle_test_atrac_caps_reset();
+    /* A 4-byte fact chunk, which nothing holds against the data, claims more samples than there are: after the
+     * last frame the track asks for data, and the run goes on (#5432's answer for a chunk past the RIFF). */
+    uint8_t *f = &g_mem[TK_FILE - 0x08000000u];
+    uint32_t size = tk_build_at3p(0x800u);
+    memmove(f + 84, f + 88, size - 88u);
+    size -= 4u;
+    fixture_wr32(f + 76, 4u);
+    fixture_wr32(f + 80, TK_AT3P_SAMPLES + 50000u);
+    fixture_wr32(f + 4, size - 2u * TK_AT3P_FRAME - 8u);
+    const uint32_t stops = sr_hle_test_unmodelled_stops();
+    uint32_t id = tk_open(size), end = 0u, frames = 0u;
+    while (id < 8u && frames < TK_AT3P_FRAMES && tk_decode(id, &end) > 0 && !end) frames++;
+    int ok = id < 8u && frames == TK_AT3P_FRAMES;
+    for (int again = 0; ok && again < 2; again++)
+        ok = td1096_decode(id, TK_PCM, TK_OUT, TK_OUT + 4u, TK_OUT + 8u) == ATRAC_ERROR_BUFFER_IS_EMPTY &&
+             MEM_R32(TK_OUT) == 0u && MEM_R32(TK_OUT + 4u) == 0u;
+    expect(ok && sr_hle_test_unmodelled_stops() == stops,
+           "#5930: an ATRAC3+ track with more samples than data asks for data after its last frame");
+    tk_close(id);
+    /* The last frame is cut, in the data chunk and in the buffer: the last whole one carries the end flag. */
+    size = tk_build_at3p(0x800u) - 100u;
+    fixture_wr32(f + 92, size - 0x60u);
+    fixture_wr32(f + 4, size - TK_AT3P_FRAME - 8u);
+    id = tk_open(size);
+    end = frames = 0u;
+    while (id < 8u && !end && frames < TK_AT3P_FRAMES && tk_decode(id, &end) > 0) frames++;
+    expect(id < 8u && end == 1u && frames == TK_AT3P_FRAMES - 2u && sr_hle_test_unmodelled_stops() == stops,
+           "#5930: an ATRAC3+ track with a cut last frame ends with the last whole one");
+    tk_close(id);
+}
+
+/* A first piece of 44 bytes or more that ends before the header of the data chunk is refused with
+ * 0x80630011 by every Set call, and with it no ID is given and an ID keeps its track. INFERRED from
+ * setdata.expected, which has this code for no bytes at all. A shorter piece is as it was: the calls that
+ * take an ID answer 0x80630011, those that give one 0x80630006; no recording tells them apart. A track that is there whole and has no data
  * chunk, or a broken one, cannot be read: 0x80630006, INFERRED from the same file's zeroed data.
  * MUTANT: the piece is measured with the RIFF size; MUTANT: only pieces after the fmt chunk count. */
 static void test_atrac_first_piece_too_short_5930(void) {
@@ -57149,10 +57186,11 @@ static void test_atrac_first_piece_too_short_5930(void) {
             memcpy(&g_mem[TK_RING - 0x08000000u + 0x10000u], &g_mem[TK_FILE - 0x08000000u], size);
             ok = ok && tk_call(NID_SCE_ATRAC_SET_DATA, held, TK_RING + 0x10000u, size, 0u) == 0u;
             memcpy(&g_mem[TK_RING - 0x08000000u], &g_mem[TK_FILE - 0x08000000u], ROOM);
-            for (uint32_t piece = 44u; ok && piece < header; piece++) {
+            for (uint32_t piece = 0u; ok && piece < header; piece++) {
+                const uint32_t want = piece < 44u && !calls[c].takes_id ? ATRAC_ERROR_UNKNOWN_FORMAT : (uint32_t)TOO_SHORT;
                 const uint32_t room = calls[c].halfway ? (uint32_t)ROOM : 0u;
                 ok = (calls[c].takes_id ? tk_call(calls[c].nid, held, TK_RING, piece, room)
-                                        : tk_call(calls[c].nid, TK_RING, piece, room, 0u)) == (uint32_t)TOO_SHORT;
+                                        : tk_call(calls[c].nid, TK_RING, piece, room, 0u)) == want;
             }
             ok = ok && tk_decode(held, &end) == first;
             const uint32_t next = tk_call(NID_SCE_ATRAC_GET_ID, codec, 0u, 0u, 0u);
@@ -89584,6 +89622,7 @@ static int hle_selftest_main(int argc, char **argv) {
     test_atrac_mout_unreadable_track_5930();
     test_atrac_refusal_named_once_5930();
     test_atrac_riff_size_too_small_5930();
+    test_atrac3plus_riff_size_too_small_ends_5930();
     test_atrac_first_piece_too_short_5930();
     test_atrac_quiet_refusals_named_5930();
     test_atrac_aa3_and_reinit_1379();
