@@ -453,6 +453,9 @@ typedef struct {
  * picture at VRAM offset `fba`, `row` bytes a row and `bpp` a pixel. */
 typedef struct { uint64_t fba, row, bpp; int x0, y0, x1, y1; } VramBox;
 
+/* The write-backs of other targets that one target remembers (target_note_took). */
+#define TOOK_BOXES 4
+
 /* persistent GE render target */
 typedef struct Target {
     int used;
@@ -508,8 +511,9 @@ typedef struct Target {
                                             * A guest store or another target's write-back does not raise it:
                                             * the image then holds those bytes, and still not the depth that
                                             * was written over the rest since (#5936) */
-    VramBox took;                          /* the box of the last write-back that reached the image, and */
-    uint64_t took_seq;                     /* the cseq of the target that drew it (target_took_newer) */
+    struct { VramBox box; uint64_t seq; } took[TOOK_BOXES];   /* the boxes of write-backs that reached the image,
+                                            * each with the cseq of the target that drew it, and */
+    uint64_t took_lost;                    /* the newest cseq of one no longer kept (target_took_newer) */
     /* The box of this frame's movie draws and their unique rectangle pixels, capped at half the
      * screen. The box still controls whether a later complete overwrite hides the movie.
      * mv_clock records the last GE write and mv_closed marks the start of a fresh frame. */
@@ -584,19 +588,13 @@ static void target_note_clean(Target *t) {
     t->draw_x0 = t->draw_y0 = t->draw_x1 = t->draw_y1 = 0;
 }
 
-/* Whether the pixels [x0, x1) x [y0, y1) of `t` hold any byte of the VRAM-offset span
- * [off0, off1). A row reaches guest VRAM only in its first min(stride, FB_W) pixels
- * (write_guest_fb), so the box's bytes in each row are [x0 * bpp, x1 * bpp) of the row, clamped
- * to those. The span covers the rows ya to yb of the box, and only the first and last partly. */
-static int target_box_hit(const Target *t, int x0, int y0, int x1, int y1,
-                          uint64_t off0, uint64_t off1) {
-    const uint64_t bpp = t->fmt == 3u ? 4u : 2u, row = (uint64_t)t->stride * bpp;
-    const int width = t->stride < FB_W ? (int)t->stride : FB_W;
-    if (x0 < 0) x0 = 0;
-    if (x1 > width) x1 = width;
-    if (x0 >= x1 || y0 >= y1 || off0 >= off1 || row == 0) return 0;
-    const uint64_t c0 = (uint64_t)x0 * bpp, c1 = (uint64_t)x1 * bpp;
-    const uint64_t top = t->fba + (uint64_t)y0 * row, rows = (uint64_t)(y1 - y0);
+/* Whether `box` holds any byte of the VRAM-offset span [off0, off1). The span covers the rows ya to yb of
+ * the box, and only the first and last partly. */
+static int vram_box_hit(const VramBox *box, uint64_t off0, uint64_t off1) {
+    const uint64_t row = box->row;
+    if (box->x0 >= box->x1 || box->y0 >= box->y1 || off0 >= off1 || row == 0) return 0;
+    const uint64_t c0 = (uint64_t)box->x0 * box->bpp, c1 = (uint64_t)box->x1 * box->bpp;
+    const uint64_t top = box->fba + (uint64_t)box->y0 * row, rows = (uint64_t)(box->y1 - box->y0);
     if (off1 <= top + c0 || off0 >= top + (rows - 1u) * row + c1) return 0;
     const uint64_t a = off0 > top ? off0 - top : 0u, b = off1 - top;   /* from row y0's start */
     const uint64_t ya = a / row;
@@ -606,6 +604,19 @@ static int target_box_hit(const Target *t, int x0, int y0, int x1, int y1,
     const uint64_t start = a - ya * row;                 /* within row ya */
     if (ya == yb) return start < c1 && c0 < end;
     return start < c1 || c0 < end;
+}
+
+/* The pixels [x0, x1) x [y0, y1) of `t`. A row reaches guest VRAM only in its first min(stride, FB_W)
+ * pixels (write_guest_fb), so the columns are clamped to those. */
+static VramBox target_box(const Target *t, int x0, int y0, int x1, int y1) {
+    const uint64_t bpp = t->fmt == 3u ? 4u : 2u;
+    const int width = t->stride < FB_W ? (int)t->stride : FB_W;
+    return (VramBox){ t->fba, (uint64_t)t->stride * bpp, bpp, x0 > 0 ? x0 : 0, y0, x1 < width ? x1 : width, y1 };
+}
+
+static int target_box_hit(const Target *t, int x0, int y0, int x1, int y1, uint64_t off0, uint64_t off1) {
+    const VramBox box = target_box(t, x0, y0, x1, y1);
+    return vram_box_hit(&box, off0, off1);
 }
 
 static int target_drawn_hit(const Target *t, uint64_t off0, uint64_t off1) {
@@ -4412,6 +4423,17 @@ static int target_take_guest_span(Target *o, uint64_t lo, uint64_t hi, int now) 
     return 0;
 }
 
+/* Remember that a write-back of box `wrote`, of a target last drawn at write `seq`, reached `o`. A full list
+ * gives up its oldest box and keeps its age alone. */
+static void target_note_took(Target *o, const VramBox *wrote, uint64_t seq) {
+    int at = 0;
+    for (int i = 1; i < TOOK_BOXES; i++)
+        if (o->took[i].seq < o->took[at].seq) at = i;
+    if (o->took[at].seq > o->took_lost) o->took_lost = o->took[at].seq;
+    o->took[at].box = *wrote;
+    o->took[at].seq = seq;
+}
+
 /* Invariant 2 after `t` wrote its drawn box back to guest VRAM (call before target_note_clean). Only
  * the box's bytes changed: outside it, the rows a write-back writes equal guest VRAM already. Each
  * other target takes the box's rows as spans, joined where the bytes between two rows hold none of
@@ -4428,13 +4450,13 @@ static int target_write_back_reaches_others(const Target *t) {
     if (x0 >= x1 || y0 >= y1) return 1;
     const uint64_t first = t->fba + (uint64_t)y0 * row + (uint64_t)x0 * bpp;
     const uint64_t last = t->fba + (uint64_t)(y1 - 1) * row + (uint64_t)x1 * bpp;
+    const VramBox wrote = { t->fba, row, bpp, x0, y0, x1, y1 };
     int ok = 1;
     for (int i = 0; i < MAX_TGT; i++) {
         Target *o = &s_tgts[i];
         if (o == t || !o->used || !o->gpu_valid) continue;
         if (last <= o->fba || first >= o->fba + tgt_span_bytes(o)) continue;
-        o->took = (VramBox){ t->fba, row, bpp, x0, y0, x1, y1 };
-        o->took_seq = t->cseq;
+        target_note_took(o, &wrote, t->cseq);
         const int now = o == s_cur && s_nbatch;
         uint64_t lo = 0, hi = 0;
         int open = 0;
@@ -4458,18 +4480,23 @@ static VramBox vram_box(uint32_t fba, uint32_t stride, uint32_t fmt, int x0, int
                       x1 < width ? x1 : width, y1 < rows ? y1 : rows };
 }
 
-/* Whether the pixels [x0, x1) x [y0, y1) of `o` hold a byte of `b`, row by row: pictures whose rows only
- * interleave share none. */
-static int target_box_meets(const Target *o, int x0, int y0, int x1, int y1, const VramBox *b) {
+/* Whether two boxes share a byte, row by row: pictures whose rows only interleave share none. */
+static int vram_boxes_meet(const VramBox *a, const VramBox *b) {
     if (b->x0 >= b->x1 || b->y0 >= b->y1) return 0;
     const uint64_t c0 = (uint64_t)b->x0 * b->bpp, c1 = (uint64_t)b->x1 * b->bpp;
-    if (!target_box_hit(o, x0, y0, x1, y1, b->fba + (uint64_t)b->y0 * b->row + c0,
-                        b->fba + (uint64_t)(b->y1 - 1) * b->row + c1)) return 0;
+    if (!vram_box_hit(a, b->fba + (uint64_t)b->y0 * b->row + c0, b->fba + (uint64_t)(b->y1 - 1) * b->row + c1))
+        return 0;
     for (int y = b->y0; y < b->y1; y++) {
-        const uint64_t a = b->fba + (uint64_t)y * b->row;
-        if (target_box_hit(o, x0, y0, x1, y1, a + c0, a + c1)) return 1;
+        const uint64_t at = b->fba + (uint64_t)y * b->row;
+        if (vram_box_hit(a, at + c0, at + c1)) return 1;
     }
     return 0;
+}
+
+/* Whether the pixels [x0, x1) x [y0, y1) of `o` hold a byte of `b`. */
+static int target_box_meets(const Target *o, int x0, int y0, int x1, int y1, const VramBox *b) {
+    const VramBox box = target_box(o, x0, y0, x1, y1);
+    return vram_boxes_meet(&box, b);
 }
 
 /* Who holds the newest pixels of box `b`? By invariant 1 a target whose drawn box holds a byte of it,
@@ -4896,7 +4923,6 @@ static void target_rekey(Target *t, uint32_t stride, uint32_t fmt) {
     t->fmt = fmt;
     t->gpu_valid = 0;
     t->cpu_n = 0;
-    t->took_seq = 0;
     t->draw_x0 = t->draw_y0 = t->draw_x1 = t->draw_y1 = 0;
     t->tshow = 0;
     t->mv_x0 = t->mv_y0 = t->mv_x1 = t->mv_y1 = 0;
@@ -8550,14 +8576,18 @@ static DepthEnt *depth_containing(uint32_t a) {
     return NULL;
 }
 
-/* Whether VRAM offset `a` lies in the pixels that the last write-back brought to `src`, one of a target drawn
- * after write `seq`: at `a`, src's image then holds what is newer than that write (#5936). As
- * depth_containing, it judges a texture by where it starts. */
-static int target_took_newer(const Target *src, uint32_t a, uint64_t seq) {
-    const VramBox *b = &src->took;
-    if (src->took_seq <= seq || a < b->fba) return 0;
-    const uint64_t y = (a - b->fba) / b->row, x = (a - b->fba) % b->row / b->bpp;
-    return y >= (uint64_t)b->y0 && y < (uint64_t)b->y1 && x >= (uint64_t)b->x0 && x < (uint64_t)b->x1;
+/* Whether `src`'s image holds pixels of the bound texture that are newer than write `seq`: a write-back of a
+ * target drawn after it brought them (#5936). The texture's texels are taken for pixels of `src`, as in the
+ * direct bind that this decides on; a texture that is decoded instead gets the depth from guest VRAM
+ * whatever this says. When the list of write-backs lost one that new, the answer is yes: where it lay is no
+ * longer known. */
+static int target_took_newer(const Target *src, uint64_t seq) {
+    if (src->took_lost > seq) return 1;
+    const uint64_t bpp = src->fmt == 3u ? 4u : 2u;
+    const VramBox tex = { vram_off(s_ge->tex_addr), (uint64_t)src->stride * bpp, bpp, 0, 0, s_ge->tex_w, s_ge->tex_h };
+    for (int i = 0; i < TOOK_BOXES; i++)
+        if (src->took[i].seq > seq && vram_boxes_meet(&src->took[i].box, &tex)) return 1;
+    return 0;
 }
 
 static int hook_vram_read(uint32_t addr, uint32_t bytes);
@@ -8911,7 +8941,7 @@ static void build_state(int persp, int sprite, Batch *b) {
                 fprintf(stderr, "gegpu: a texture read inside depth buffer 0x%06x: the queued batches did not "
                         "submit, so the newer of colour and depth is judged without them\n", zsrc->zba);
             const int depth_read = zsrc && zsrc->zseq > src->cseq &&
-                !target_took_newer(src, vram_off(g->tex_addr), zsrc->zseq);
+                !target_took_newer(src, zsrc->zseq);
             /* A texture address in the 0x04200000 or 0x04600000 view of VRAM (address bit 21; the
              * uncached 0x44xxxxxx aliases too) reads each byte at another physical offset
              * (sr_vram_cpu_address, PSP-VRAM-MIRROR-001). That record measured CPU accesses; that

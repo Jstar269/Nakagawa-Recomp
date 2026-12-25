@@ -21179,16 +21179,17 @@ static int coherence_run_depth_view_dirty(void) {
  * a script of display lists and guest accesses, run once on the GPU and once through ge.c over the same
  * VRAM. Every picture a step shows, and all of VRAM at the end, must be ge.c's, pixel by pixel. The places:
  * S, M and A lie apart; P starts 32 rows inside A, H is P's place as 5650, and Z is a depth buffer inside A
- * and P. Steps: 'd' a clear-mode box, 't' a 1:1 sprite textured from `src`, 'z' a depth-only box drawn with
+ * and P. Steps: 'd' a clear-mode box, 'b' the same with Z bound and not written, 't' a 1:1 sprite textured from `src`, 'z' a depth-only box drawn with
  * M as the colour target, 'x' a block transfer from `src`, 's' the display shows the place, 'r' a guest
- * load, 'w' a guest store. A draw stays queued until something submits it. */
+ * load, 'w' a guest store. A draw stays queued until something submits it. For 't', `c` is the
+ * texture's side as a power of two (0: 512 texels). */
 enum { OVO_S, OVO_M, OVO_A, OVO_P, OVO_H, OVO_Z, OVO_PLACES };
 typedef struct { uint32_t fba, fmt; } OvoPlace;
 static const OvoPlace k_ovo_place[OVO_PLACES] = {
     { 0x000000u, 3u }, { 0x088000u, 3u }, { 0x110000u, 3u }, { 0x120000u, 3u }, { 0x120000u, 0u }, { 0x150000u, 3u },
 };
-#define OVO_ZFAR 0x1A8000u                       /* the depth buffer of every draw but 'z' */
-#define OVO_STEPS 9
+#define OVO_ZFAR 0x1A8000u                       /* the depth buffer of every draw but 'z' and 'b' */
+#define OVO_STEPS 15
 #define OVO_SHOWS 3
 typedef struct { char op; uint8_t k; int16_t x, y, w, h; uint8_t c, src; int16_t sx, sy; } OvoStep;
 /* `m_only`: the pixels of M alone are compared at the end. */
@@ -21214,7 +21215,7 @@ static uint32_t ovo_list(const OvoStep *s) {
         stp_end(&l);
         return 0x08040000u;
     }
-    const uint32_t zba = s->op == 'z' ? k_ovo_place[OVO_Z].fba : OVO_ZFAR;
+    const uint32_t zba = s->op == 'z' || s->op == 'b' ? k_ovo_place[OVO_Z].fba : OVO_ZFAR;
     stp_emit(&l, 0x10, 0x080000u);
     stp_emit(&l, 0x9C, t->fba); stp_emit(&l, 0x9D, 512u | (0x04u << 16));
     stp_emit(&l, 0x9E, zba); stp_emit(&l, 0x9F, 512u | (0x04u << 16));
@@ -21228,8 +21229,9 @@ static uint32_t ovo_list(const OvoStep *s) {
     stp_emit(&l, 0x1E, s->op == 't');
     if (s->op == 't') {
         stp_emit(&l, 0xD3, 0);
+        const uint32_t side = s->c ? s->c : 9u;
         stp_emit(&l, 0xA0, f->fba); stp_emit(&l, 0xA8, 512u | (0x04u << 16));
-        stp_emit(&l, 0xB8, 9u | (9u << 8));
+        stp_emit(&l, 0xB8, side | (side << 8));
         stp_emit(&l, 0xC0, 0); stp_emit(&l, 0xC2, 0); stp_emit(&l, 0xC3, f->fmt);
         stp_emit(&l, 0xC6, 0); stp_emit(&l, 0xC7, 0x101u); stp_emit(&l, 0xC9, 3u | 0x100u);
         stp_emit(&l, 0xCB, 0);
@@ -21436,6 +21438,50 @@ static int coherence_run_overlap_order(void) {
                                  { 'z', OVO_Z, 0, 0, 512, 272, 9, 0, 0, 0 }, { 'd', OVO_A, 0, 120, 128, 160, 1, 0, 0, 0 },
                                  { 'r', OVO_A, 12, 122, 0, 0, 0, 0, 0, 0 },
                                  { 't', OVO_M, 100, 100, 40, 20, 0, OVO_Z, 0, 0 } }, 1 },
+        /* the same, and the newer colour is still found: after a second write-back of other bytes, when it
+         * starts right of the texture's first texel or fills only its last columns, and after more write-backs than a picture remembers */
+        { "colour-then-small", { { 'd', OVO_P, 200, 10, 8, 8, 2, 0, 0, 0 }, { 'd', OVO_A, 28, 128, 8, 8, 3, 0, 0, 0 },
+                                 { 'z', OVO_Z, 0, 0, 512, 272, 9, 0, 0, 0 }, { 'd', OVO_A, 0, 120, 128, 160, 1, 0, 0, 0 },
+                                 { 'r', OVO_A, 12, 122, 0, 0, 0, 0, 0, 0 }, { 'd', OVO_A, 10, 34, 8, 8, 4, 0, 0, 0 },
+                                 { 'r', OVO_A, 12, 36, 0, 0, 0, 0, 0, 0 },
+                                 { 't', OVO_M, 100, 100, 40, 20, 0, OVO_Z, 0, 0 } }, 1 },
+        { "colour-right-of-start", { { 'd', OVO_P, 200, 10, 8, 8, 2, 0, 0, 0 }, { 'd', OVO_A, 28, 128, 8, 8, 3, 0, 0, 0 },
+                                     { 'z', OVO_Z, 0, 0, 512, 272, 9, 0, 0, 0 }, { 'd', OVO_A, 4, 120, 128, 160, 1, 0, 0, 0 },
+                                     { 'r', OVO_A, 12, 122, 0, 0, 0, 0, 0, 0 },
+                                     { 't', OVO_M, 100, 100, 40, 20, 0, OVO_Z, 8, 4 } }, 1 },
+        { "colour-in-last-columns", { { 'd', OVO_P, 200, 10, 8, 8, 2, 0, 0, 0 }, { 'd', OVO_A, 28, 128, 8, 8, 3, 0, 0, 0 },
+                                      { 'z', OVO_Z, 0, 0, 512, 272, 9, 0, 0, 0 }, { 'd', OVO_A, 40, 120, 128, 160, 1, 0, 0, 0 },
+                                      { 'r', OVO_A, 42, 122, 0, 0, 0, 0, 0, 0 },
+                                      { 't', OVO_M, 100, 100, 20, 20, 6, OVO_Z, 42, 4 } }, 1 },
+        { "colour-then-many", { { 'd', OVO_P, 200, 10, 8, 8, 2, 0, 0, 0 }, { 'd', OVO_A, 28, 128, 8, 8, 3, 0, 0, 0 },
+                                { 'z', OVO_Z, 0, 0, 512, 272, 9, 0, 0, 0 }, { 'd', OVO_A, 0, 120, 128, 160, 1, 0, 0, 0 },
+                                { 'r', OVO_A, 12, 122, 0, 0, 0, 0, 0, 0 }, { 'd', OVO_A, 10, 34, 8, 8, 4, 0, 0, 0 },
+                                { 'r', OVO_A, 12, 36, 0, 0, 0, 0, 0, 0 }, { 'd', OVO_A, 30, 34, 8, 8, 5, 0, 0, 0 },
+                                { 'r', OVO_A, 32, 36, 0, 0, 0, 0, 0, 0 }, { 'd', OVO_A, 50, 34, 8, 8, 6, 0, 0, 0 },
+                                { 'r', OVO_A, 52, 36, 0, 0, 0, 0, 0, 0 }, { 'd', OVO_A, 70, 34, 8, 8, 7, 0, 0, 0 },
+                                { 'r', OVO_A, 72, 36, 0, 0, 0, 0, 0, 0 },
+                                { 't', OVO_M, 100, 100, 40, 20, 0, OVO_Z, 0, 0 } }, 1 },
+        /* the depth is the newer in the texture: A's newer box lies right of its columns, or below its rows; A
+         * was drawn before the depth and only written back after it; and write-backs of other bytes
+         * follow as many older ones as a picture remembers */
+        { "depth-left-of-colour", { { 'd', OVO_P, 200, 10, 8, 8, 2, 0, 0, 0 }, { 'z', OVO_Z, 0, 0, 512, 272, 9, 0, 0, 0 },
+                                    { 'd', OVO_A, 100, 128, 8, 40, 1, 0, 0, 0 }, { 'r', OVO_A, 102, 130, 0, 0, 0, 0, 0, 0 },
+                                    { 't', OVO_M, 100, 100, 40, 20, 6, OVO_Z, 0, 0 } }, 1 },
+        { "depth-above-colour", { { 'd', OVO_P, 200, 10, 8, 8, 2, 0, 0, 0 }, { 'z', OVO_Z, 0, 0, 512, 272, 9, 0, 0, 0 },
+                                  { 'd', OVO_A, 0, 200, 64, 8, 1, 0, 0, 0 }, { 'r', OVO_A, 2, 202, 0, 0, 0, 0, 0, 0 },
+                                  { 't', OVO_M, 100, 100, 40, 20, 6, OVO_Z, 0, 0 } }, 1 },
+        { "depth-over-unwritten", { { 'd', OVO_P, 200, 10, 8, 8, 2, 0, 0, 0 }, { 'z', OVO_Z, 0, 0, 512, 272, 9, 0, 0, 0 },
+                                 { 'b', OVO_A, 0, 120, 128, 160, 1, 0, 0, 0 }, { 'z', OVO_Z, 0, 0, 512, 272, 12, 0, 0, 0 },
+                                 { 'd', OVO_S, 0, 0, 8, 8, 3, 0, 0, 0 }, { 'r', OVO_A, 12, 122, 0, 0, 0, 0, 0, 0 },
+                                 { 't', OVO_M, 100, 100, 40, 20, 0, OVO_Z, 0, 0 } }, 1 },
+        { "depth-after-many", { { 'd', OVO_P, 200, 10, 8, 8, 2, 0, 0, 0 }, { 'd', OVO_A, 0, 120, 128, 160, 1, 0, 0, 0 },
+                                { 'r', OVO_A, 12, 122, 0, 0, 0, 0, 0, 0 }, { 'd', OVO_A, 10, 34, 8, 8, 4, 0, 0, 0 },
+                                { 'r', OVO_A, 12, 36, 0, 0, 0, 0, 0, 0 }, { 'd', OVO_A, 30, 34, 8, 8, 5, 0, 0, 0 },
+                                { 'r', OVO_A, 32, 36, 0, 0, 0, 0, 0, 0 }, { 'd', OVO_A, 50, 34, 8, 8, 6, 0, 0, 0 },
+                                { 'r', OVO_A, 52, 36, 0, 0, 0, 0, 0, 0 }, { 'z', OVO_Z, 0, 0, 512, 272, 9, 0, 0, 0 },
+                                { 'd', OVO_A, 70, 34, 8, 8, 7, 0, 0, 0 }, { 'r', OVO_A, 72, 36, 0, 0, 0, 0, 0, 0 },
+                                { 'd', OVO_A, 90, 34, 8, 8, 8, 0, 0, 0 }, { 'r', OVO_A, 92, 36, 0, 0, 0, 0, 0, 0 },
+                                { 't', OVO_M, 100, 100, 40, 20, 0, OVO_Z, 0, 0 } }, 1 },
     };
     uint32_t *mem = (uint32_t *)malloc(2u * (OVO_SHOWS * DRAW_W * FB_H * 4u + (size_t)GEGPU_VRAM_BYTES));
     if (!mem) return 0;
