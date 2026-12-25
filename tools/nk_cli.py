@@ -17,7 +17,7 @@ import hashlib
 import io
 import json
 import os
-from pathlib import Path
+from pathlib import Path, PurePath
 import re
 import shutil
 import stat
@@ -428,15 +428,32 @@ def _user_data_root(value: Path | None, what: str = "Package outputs") -> Path:
     return root
 
 
+def _without_extended_prefix(path: PurePath) -> PurePath:
+    r"""``path`` without the ``\\?\`` prefix of Windows, where the shorter form is the same place.
+
+    That holds for a drive after the prefix, and for a network share after the prefix and ``UNC``.
+    After the prefix Windows takes each name as it stands. Without it ``..`` leads up and a dot or
+    space at the end of a name is dropped, so a path with such a name keeps its prefix, as does any
+    other kind.
+    """
+    match = re.match(r"\\\\\?\\(?:(UNC\\)|(?=[A-Za-z]:\\))", str(path), re.IGNORECASE)
+    if match is None or any(part.endswith((".", " ")) for part in path.parts):
+        return path
+    return type(path)(("\\\\" if match[1] else "") + str(path)[match.end():])
+
+
 def _require_child(root: Path, child: Path, label: str) -> Path:
     # The child resolves to its long spelling; resolve the root the same way, or a root given as a
-    # short (8.3) or linked path is never a parent of the child it holds.
-    resolved = child.resolve(strict=False)
+    # short (8.3) or linked path is never a parent of the child it holds. While another build makes
+    # the folder, Windows can answer with a \\?\ prefix on one of the two only (#6012).
+    base = root.resolve(strict=False)
     try:
-        resolved.relative_to(root.resolve(strict=False))
+        inside = _without_extended_prefix(child.resolve(strict=False)).relative_to(
+            _without_extended_prefix(base))
     except ValueError as exc:
         raise PackageBuildError(f"{label} escaped the per-user data directory.") from exc
-    return resolved
+    # In the root's own form: the build tools can't use a prefix that only the answer had.
+    return base / inside
 
 
 _is_link_entry = package_cache.is_link_entry

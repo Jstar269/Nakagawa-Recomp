@@ -10,7 +10,7 @@ import io
 import json
 import multiprocessing
 import os
-from pathlib import Path
+from pathlib import Path, PureWindowsPath
 import re
 import shutil
 import stat
@@ -19,7 +19,7 @@ import sys
 import tempfile
 import types
 import unittest
-from typing import Any, Callable, Iterator
+from typing import Any, Callable, Iterator, cast
 from unittest import mock
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -2901,6 +2901,51 @@ class PackageCacheTests(unittest.TestCase):
                                                 "Build lock folder escaped the per-user data directory"):
                         nk_cli._require_child(root, child, "Build lock folder")
 
+    def test_an_answer_with_the_extended_prefix_is_compared_in_one_form(self) -> None:
+        r"""#6012: while another build makes the folder, Windows answers with a \\?\ prefix.
+
+        The paths are Windows ones on every host; each resolves to the answer it is given."""
+        class Answers(PureWindowsPath):
+            answer = ""
+
+            def resolve(self, strict: bool = False) -> PureWindowsPath:
+                return PureWindowsPath(self.answer)
+
+        def check(root_answer: str, child_answer: str) -> str:
+            root, child = Answers("root"), Answers("child")
+            root.answer, child.answer = root_answer, child_answer
+            return str(nk_cli._require_child(cast(Path, root), cast(Path, child), "SDL3 cache"))
+
+        drive, share = "C:\\Data\\nk", "\\\\server\\share\\nk"
+        long_drive, long_share = "\\\\?\\C:\\Data\\nk", "\\\\?\\UNC\\server\\share\\nk"
+        for root, child in ((drive, drive), (drive, long_drive), (long_drive, drive),
+                            (long_drive, long_drive), (share, share), (share, long_share),
+                            (share, long_share.replace("UNC", "unc")),
+                            (long_share, share), (long_share, long_share)):
+            with self.subTest(root=root, child=child):
+                # The answer keeps the root's form, so no prefix reaches a build tool.
+                self.assertEqual(check(root, child + "\\cache\\sdl3"), root + "\\cache\\sdl3")
+                self.assertEqual(check(root, child), root)
+        # Outside stays outside in every form.
+        for root in (drive, long_drive, share, long_share):
+            for child in ("C:\\Data", "C:\\Data\\nk-other\\sdl3", "D:\\Data\\nk\\sdl3",
+                          "\\\\?\\C:\\Data", "\\\\?\\C:\\Data\\nk-other\\sdl3", "\\\\?\\D:\\Data\\nk\\sdl3",
+                          "\\\\server\\other\\nk\\sdl3", "\\\\?\\UNC\\server\\other\\nk\\sdl3",
+                          "\\\\?\\UNC\\C:\\Data\\nk\\sdl3", "\\\\?\\server\\share\\nk\\sdl3",
+                          "\\\\.\\C:\\Data\\nk\\sdl3",
+                          "\\\\?\\Volume{01234567-0000-0000-0000-000000000000}\\nk\\sdl3"):
+                with self.subTest(root=root, child=child), \
+                        self.assertRaisesRegex(nk_cli.PackageBuildError,
+                                               "SDL3 cache escaped the per-user data directory"):
+                    check(root, child)
+        # After the prefix these are names of their own; without it they lead elsewhere.
+        for name in ("..\\elsewhere", "cache\\..\\..\\elsewhere", "cache.", "cache "):
+            for root in (drive, share):
+                prefixed = long_drive if root == drive else long_share
+                with self.subTest(root=root, name=name), \
+                        self.assertRaisesRegex(nk_cli.PackageBuildError, "escaped"):
+                    check(root, prefixed + "\\" + name)
+
     def test_a_link_inside_the_root_that_points_outside_it_is_refused(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp) / "root"
@@ -2908,10 +2953,7 @@ class PackageCacheTests(unittest.TestCase):
             root.mkdir()
             outside.mkdir()
             link = root / "locks"
-            try:
-                os.symlink(outside, link, target_is_directory=True)
-            except (OSError, NotImplementedError):
-                self.skipTest("symbolic links are unavailable on this host")
+            _link_folder(link, outside)
             for child in (link, link / "build.lock"):
                 with self.subTest(child=child.name):
                     with self.assertRaisesRegex(nk_cli.PackageBuildError,
