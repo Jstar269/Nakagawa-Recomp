@@ -461,6 +461,9 @@ CASE_ID = 152
 # 155: the #2135/#2054 SAS volume, WithMix and pitch cells (probe.c, run_sas_mix).
 else ifeq ($(CASE),sas-mix)
 CASE_ID = 155
+# 218: #5651, a SAS voice whose sound is set while its key is down (probe.c, run_sas_key).
+else ifeq ($(CASE),sas-key)
+CASE_ID = 218
 # 160: the #286 Media Engine boundary words: sceVideocodec, sceMpegbase and sceAudiocodec
 # CheckNeedMem on synthetic input (probe.c, run_vcodec_words).
 else ifeq ($(CASE),vcodec-words)
@@ -1040,6 +1043,10 @@ LIBS += -lpspsascore -lpsputility
 endif
 # #2135, #2054: the SAS volume and pitch probe links the same stubs.
 ifeq ($(CASE),sas-mix)
+LIBS += -lpspsascore -lpsputility
+endif
+# #5651: the SAS key probe links the same stubs.
+ifeq ($(CASE),sas-key)
 LIBS += -lpspsascore -lpsputility
 endif
 # Fake-success audit: the OSK calls live in libpsputility; the volatile-memory calls are in SuspendForUser.

@@ -8649,6 +8649,22 @@
       "reset": "one PRX launch; PSPLink soft reset before the next launch"
     },
     {
+      "id": "PSP-SAS-005",
+      "status": "implemented",
+      "hardware_evidence": "NOT_RUN",
+      "evidence_note": "Built as case 218: four cells that set a voice's sound while its key is down. No hardware run is cited.",
+      "group": "audio",
+      "source": "tests/fixtures/psp_oracle/probe.c",
+      "prx": "nakagawa_psp_oracle.prx",
+      "apis": ["__sceSasSetKeyOn", "__sceSasSetVoice", "__sceSasSetVoicePCM", "__sceSasGetEnvelopeHeight", "__sceSasGetEndFlag", "__sceSasCore"],
+      "diagnostic_case_ids": ["sas-key"],
+      "case_ids": ["sas-key-*"],
+      "invariant": "Synthetic VAG and PCM sounds whose samples name the sound and the place in it; answers, heights, end flags and samples are recorded in a fixed shape and none is asserted as a PSP result.",
+      "issues": [5651],
+      "risk": "low; synthetic audio data and probe-owned buffers only; the cell that runs grains with the key down and no sound comes last",
+      "reset": "one PRX launch; PSPLink soft reset before the next launch"
+    },
+    {
       "id": "PSP-VCODEC-001",
       "status": "implemented",
       "hardware_evidence": "NOT_RUN",
