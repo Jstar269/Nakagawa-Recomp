@@ -239,7 +239,6 @@ static int atrac_piece_too_short(uint32_t buf, uint32_t size) {
         MEM_R32(buf + 8u) != 0x45564157u /* 'WAVE' */)
         return 0;
     const uint64_t file_end = 8u + (uint64_t)MEM_R32(buf + 4u);
-    if (size >= file_end) return 0;
     uint64_t off = 12u;
     while (off + 8u <= size && off < ATRAC_RIFF_SCAN_MAX) {
         const uint32_t sz = MEM_R32(buf + (uint32_t)off + 4u);

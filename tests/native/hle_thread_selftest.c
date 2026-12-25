@@ -57087,6 +57087,25 @@ static void test_atrac_riff_size_too_small_5930(void) {
             tk_close(id);
         }
     }
+    /* The data chunk claims six frames more than the buffer holds, and the RIFF one less: the frames that
+     * are there play, then the track asks for data (c0mono.expected). */
+    {
+        const uint32_t samples = (TK_AT3_FRAMES + 6u) * 1024u - 1400u - 69u, whole = tk_build_at3(1400u, samples);
+        td24c_wr32(TK_FILE + 4u, whole - TD_MONO_FRAME - 8u);
+        td24c_wr32(TK_FILE + 72u, (TK_AT3_FRAMES + 6u) * TD_MONO_FRAME);
+        const uint32_t id = tk_open(whole);
+        uint32_t end = 0u, pos = 0u;
+        int n = id < 8u;
+        while (n > 0 && !end && pos < samples) {
+            n = tk_decode(id, &end);
+            pos += n > 0 ? (uint32_t)n : 0u;
+        }
+        expect(id < 8u && !end && pos == TK_AT3_FRAMES * 1024u - 1400u - 69u &&
+                   tk_word(NID_SCE_ATRAC_GET_REMAIN_FRAME, id) == 0xffffffffu &&
+                   td1096_decode(id, TK_PCM, TK_OUT, TK_OUT + 4u, TK_OUT + 8u) == ATRAC_ERROR_BUFFER_IS_EMPTY,
+               "#5930: data that neither the RIFF nor the buffer holds is asked for, after all that is there");
+        tk_close(id);
+    }
     /* ATRAC3+, silent frames: the counts and the end. */
     const uint32_t size = tk_build_at3p(0x800u);
     td24c_wr32(TK_FILE + 4u, size - 2u * TK_AT3P_FRAME - 8u);
@@ -57229,7 +57248,9 @@ static void test_atrac_quiet_refusals_named_5930(void) {
     expect(count_occurrences(log, "ATRAC_DECODE_REFUSED: ") == 1 &&
                count_occurrences(log, "start delay 500 -> 0x80630002") == 1,
            "#5930: a first decode that is refused is one line in the log, with the delay and the code");
-    expect(count_occurrences(log, "-> 0x80630006") == 1, "#5930: an AA3 refusal does not use up the RIFF calls' line");
+    expect(count_occurrences(log, "-> 0x80630006") == 1 &&
+               count_occurrences(log, "ATRAC_SETDATA_REFUSED: SetDataAndGetID buf=0x08180000 ") == 1,
+           "#5930: an AA3 refusal does not use up the RIFF calls' line");
 }
 
 static void test_atrac_aa3_and_reinit_1379(void) {
@@ -57691,6 +57712,29 @@ static void test_atrac_context_state_write_322(void) {
         MEM_W8(info + 0x15u, 2u);
     }
     if (id < 8u) (void)td24b_dispatch4(NID_SCE_ATRAC_RELEASE_ID, id, 0u, 0u, 0u);
+    s_fixture_loaded_end = loaded_end;
+    sr_hle_test_partition_reset();
+}
+
+/* The end of the data a game reads from the context (#5930): the RIFF's end, or the data chunk's when the
+ * RIFF size is too small for it, and never the bytes behind the data. */
+static void test_atrac_context_data_end_5930(void) {
+    extern void sr_hle_test_partition_reset(void);
+    const uint32_t loaded_end = s_fixture_loaded_end;
+    reset_fixture();
+    s_fixture_loaded_end = 0x08a00000u;
+    sr_hle_test_partition_reset();
+    sr_hle_init();
+    for (uint32_t less = 0; less < 2u; less++) {
+        const uint32_t size = tk_build_at3(1400u, 20000u);
+        td24c_wr32(TK_FILE + 4u, size - less * TD_MONO_FRAME - 8u);
+        const uint32_t id = tk_open(size + 5u * TD_MONO_FRAME);
+        const uint32_t ctx = id < 8u ? td24b_dispatch4(NID_SCE_ATRAC_GET_CONTEXT_ADDRESS, id, 0u, 0u, 0u) : 0u;
+        expect(ctx >= 0x08a00000u && ctx < 0x0a000000u && MEM_R32(ctx + 0x80u + 0x24u) == size,
+               less ? "#5930: with a RIFF size too small the context names the data chunk's end"
+                    : "#5930: the context names the file's end, not the buffer's");
+        tk_close(id);
+    }
     s_fixture_loaded_end = loaded_end;
     sr_hle_test_partition_reset();
 }
@@ -89546,6 +89590,7 @@ static int hle_selftest_main(int argc, char **argv) {
     test_atrac_guest_context_322();
     test_atrac_context_ids_loadexec_322();
     test_atrac_context_state_write_322();
+    test_atrac_context_data_end_5930();
     test_atrac_context_zero_frame_322();
     test_atrac_zero_frame_routes_322(argc > 0 ? argv[0] : NULL);
     test_atrac_decode_without_frame_grid();
