@@ -1655,7 +1655,7 @@ static void test_download(void) {
         assert(net.request_count == refused + 1u && zip[0] == '\0');
         assert_nothing_left(expected_zip);
     }
-    /* The release file behind a proxy that asks for a sign-in: the offline card. */
+    /* The release file behind a proxy that asks for a sign-in: the same card as for the check. */
     memset(&net, 0, sizeof(net));
     add_answer(&net, release.checksum_url, k_good_checksum, strlen(k_good_checksum));
     add_answer(&net, release.signature_url, good_sig, strlen(good_sig));
@@ -1665,7 +1665,7 @@ static void test_download(void) {
     net.answers[3].http_status = 407;
     assert(!nk_update_download(fake_open, &net, &release, &signer.keys, downloads, NULL, NULL,
                                zip, sizeof(zip), NULL, &error));
-    assert(strcmp(error.code, "UPDATE_OFFLINE") == 0 && zip[0] == '\0');
+    assert(strcmp(error.code, "UPDATE_PROXY_SIGN_IN") == 0 && zip[0] == '\0');
     assert(strcmp(error.detail, "HTTP 407 (proxy sign-in)") == 0);
     assert_nothing_left(expected_zip);
     /* The four failures after which the player offers no release page, and no other. */
@@ -2801,18 +2801,19 @@ static void test_latest_release_choice(void) {
         }
     }
     /* On any host's one-request client: 404 is "no releases" (GitHub's answer while the
-       repository has no full release), every other refusal the refused card (#5568), each
-       after one request with its answer closed. */
+       repository has no full release), 407 is the network's proxy asking for a sign-in (#5666), every
+       other refusal the refused card (#5568), each after one request with its answer closed. */
     {
-        static const int statuses[] = { 404, 403, 429, 500, 304 };
+        static const int statuses[] = { 404, 407, 403, 429, 500, 304 };
         for (size_t i = 0; i < sizeof(statuses) / sizeof(statuses[0]); i++) {
             memset(&script, 0, sizeof(script));
             script_hop(&script, statuses[i], NULL, "{\"message\":\"Not Found\"}");
             assert(!nk_update_check(&k_windows, following_open, &script, "0.0.1", &result,
                                     &error));
-            assert(strcmp(error.code, statuses[i] == 404 ? "UPDATE_NO_RELEASES"
-                                                         : "UPDATE_GITHUB_REFUSED") == 0);
-            if (statuses[i] != 404) {
+            assert(strcmp(error.code, statuses[i] == 404   ? "UPDATE_NO_RELEASES"
+                                      : statuses[i] == 407 ? "UPDATE_PROXY_SIGN_IN"
+                                                           : "UPDATE_GITHUB_REFUSED") == 0);
+            if (statuses[i] != 404 && statuses[i] != 407) {
                 assert(strstr(error.message, "GitHub answered") != NULL);
                 assert(strstr(error.message, "internet connection") == NULL);
             }
@@ -2822,7 +2823,7 @@ static void test_latest_release_choice(void) {
         memset(&script, 0, sizeof(script));
         script_hop(&script, 407, NULL, "proxy");
         assert(!nk_update_check(&k_windows, following_open, &script, "0.0.1", &result, &error));
-        assert(strcmp(error.code, "UPDATE_OFFLINE") == 0);
+        assert(strcmp(error.code, "UPDATE_PROXY_SIGN_IN") == 0);
         assert(strcmp(error.detail, "HTTP 407 (proxy sign-in)") == 0);
         assert(script.requests == 1 && script.opened == 1 && script.closed == 1);
     }

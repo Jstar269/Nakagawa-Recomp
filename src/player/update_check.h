@@ -229,8 +229,9 @@ bool nk_update_expected_sha256(const NkUpdateRelease *release, const NkUpdateSig
    target (NULL: nk_update_host_target()), with current_version. A NULL transport is the
    native one: where there is none the check is UPDATE_PLATFORM_UNSUPPORTED, and where the
    host's HTTPS client is missing (Linux without libcurl) it is UPDATE_TRANSPORT_MISSING.
-   GitHub answering with an error is UPDATE_GITHUB_REFUSED, here and in nk_update_download;
-   UPDATE_OFFLINE is only for GitHub not reached. */
+   GitHub answering with an error is UPDATE_GITHUB_REFUSED, here and in nk_update_download, and
+   a proxy that asks for a sign-in is UPDATE_PROXY_SIGN_IN; UPDATE_OFFLINE is only for GitHub not
+   reached in another way. */
 bool nk_update_check(const NkUpdateTarget *target, PackageHttpOpen transport,
                      void *transport_context, const char *current_version,
                      NkUpdateCheckResult *result, NkUpdateError *error);

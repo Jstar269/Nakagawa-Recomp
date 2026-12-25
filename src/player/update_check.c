@@ -839,7 +839,12 @@ static void github_refused_error(int status, NkUpdateError *error) {
     if (error) snprintf(error->detail, sizeof(error->detail), "HTTP %d", status);
 }
 
-/* 407 is a proxy on the way asking for a sign-in: GitHub was not reached. */
+/* 407 is a proxy on the way asking for a sign-in: GitHub was not reached (#5666). */
+static void proxy_sign_in_error(NkUpdateError *error) {
+    set_error(error, "UPDATE_PROXY_SIGN_IN", NK_UI_STR(UPDATE_PROXY_SIGN_IN_TITLE),
+              NK_UI_STR(UPDATE_PROXY_SIGN_IN_BODY));
+    if (error) snprintf(error->detail, sizeof(error->detail), "HTTP 407 (proxy sign-in)");
+}
 static bool answered_refusal(int status) {
     return status != 0 && status != 200 && status != 407;
 }
@@ -862,11 +867,13 @@ static void unopened_error(const PackageHttpResponse *response, NkUpdateError *e
         github_refused_error(response->http_status, error);
         return;
     }
+    if (response->http_status == 407) {
+        proxy_sign_in_error(error);
+        return;
+    }
     offline_error(error);
     if (error && response->failure) {
         snprintf(error->detail, sizeof(error->detail), "%s", response->failure);
-    } else if (error && response->http_status == 407) {
-        snprintf(error->detail, sizeof(error->detail), "HTTP 407 (proxy sign-in)");
     }
 }
 
@@ -1143,11 +1150,10 @@ bool nk_update_download(PackageHttpOpen transport, void *transport_context,
                                            message, sizeof(message))) {
         if (answered_refusal(download.failed_status)) {
             github_refused_error(download.failed_status, error);
+        } else if (download.failed_status == 407) {
+            proxy_sign_in_error(error);
         } else {
             download_error(code, message, downloads_dir, error);
-            if (error && download.failed_status == 407) {
-                snprintf(error->detail, sizeof(error->detail), "HTTP 407 (proxy sign-in)");
-            }
         }
         return false;
     }
