@@ -1231,6 +1231,7 @@ typedef struct {
 typedef struct {
     bool visible;
     bool replace;   /* Replace and play asked, not Import and play */
+    bool online;    /* Play online asked (#5842): Add starts that, without cheats */
     PlayerGameIdentity game;
 } PlayerAddBuildAsk;
 

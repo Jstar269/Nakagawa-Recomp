@@ -9617,6 +9617,36 @@ static void test_android_build_is_added_only_after_a_yes(void) {
             player_app_set_view(app, VIEW_LIBRARY);
             assert(!player_app_add_build_asked(app) && !app->request_launch);
         }
+        /* #5842: Play online can ask the question too, when the page still says that the game's
+           package is there. Add then starts the original game without cheats, as the button says;
+           Cancel and a plain Import and play after it leave nothing of that. Failing-before: the
+           question forgot the button, and the game started with the cheats that are on. */
+        static const PlayerOnlinePackageFacts ad_hoc = {.original_available = true,
+                                                        .original_ad_hoc = true};
+        app->settings.cheats = true;
+        app->cheats_session = true;
+        assert(player_app_open_online_play_card(app, NK_ADHOC_DEFAULT_SERVER) &&
+               player_app_online_play_turn_on(app));
+        for (int step = 0; step < 4; ++step) {
+            const bool online = step != 2, add = step != 0;
+            app->active_view = VIEW_LIBRARY;
+            player_app_runtime_package_cache_store(app, 0, &app->games[0], true, "fixture",
+                                                   NK_RUNTIME_PACKAGE_OK, true, 1u);
+            player_app_runtime_package_cache_set_online(app, 0, &ad_hoc);
+            if (online) (void)player_app_play_online(app, 0);
+            else player_app_request_launch(app, 0);
+            assert(player_app_add_build_asked(app) && !app->request_launch && !app->launch_online[0]);
+            player_app_add_build_answer(app, add);
+            assert(app->request_launch == add && (app->launch_online[0] != '\0') == (online && add));
+            if (!add) continue;
+            PlayerLaunchWork *start = calloc(1u, sizeof(*start));
+            assert(start && player_app_take_launch_request(app, false) == 0);
+            assert(player_app_launch_begin(app, 0, start) && start->add_android_package);
+            assert(start->settings.cheats == !online && start->cheats_session == !online);
+            player_launch_work_release(start);
+            free(start);
+        }
+        app->settings.cheats = app->cheats_session = false;
         assert(player_app_add_build_ask_first(app, 0) && !player_app_add_build_ask_first(app, 1));
         PlayerGameIdentity asked = app->add_build_ask.game;
         snprintf(app->add_build_ask.game.disc_id, sizeof(app->add_build_ask.game.disc_id), "%s", "ULUS99993");

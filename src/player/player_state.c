@@ -9416,6 +9416,7 @@ void player_app_ask_add_build(PlayerApp *app, int index, bool replace) {
     player_app_discard_launch_request(app);
     app->add_build_ask.game = player_game_identity(&app->games[index]);
     app->add_build_ask.replace = replace;
+    app->add_build_ask.online = false;
     app->add_build_ask.visible = true;
 }
 
@@ -9439,7 +9440,7 @@ bool player_app_add_build_asked(const PlayerApp *app) {
 void player_app_add_build_answer(PlayerApp *app, bool add) {
     char key[PLAYER_DISC_ID_KEY_LEN];
     if (!app || !app->add_build_ask.visible) return;
-    const bool replace = app->add_build_ask.replace;
+    const bool replace = app->add_build_ask.replace, online = app->add_build_ask.online;
     const int index = player_app_resolve_game(app, &app->add_build_ask.game);
     app->add_build_ask.visible = false;
     if (!add || index < 0 || !player_disc_id_key(app->games[index].disc_id, key)) return;
@@ -9452,6 +9453,7 @@ void player_app_add_build_answer(PlayerApp *app, bool add) {
     /* Armed after the request, which clears what an earlier one armed. */
     memcpy(app->launch_add_build, key, sizeof(app->launch_add_build));
     if (replace) memcpy(app->launch_replace_package, key, sizeof(app->launch_replace_package));
+    if (online) memcpy(app->launch_online, key, sizeof(app->launch_online));
 }
 
 /* THE RULE for the inbox notice (#4498). The page offers Replace and play only when every
@@ -10292,10 +10294,12 @@ void player_app_request_launch(PlayerApp *app, int game_index) {
     player_app_queue_launch(app, game_index);
 }
 
-/* player_app_request_launch, armed for the original game when `online`. */
+/* player_app_request_launch, armed for the original game when `online`. When it asks about a build
+   in the inbox first, the question keeps that for its answer. */
 static void player_app_request_start(PlayerApp *app, int game_index, bool online) {
     char key[PLAYER_DISC_ID_KEY_LEN];
     player_app_request_launch(app, game_index);
+    if (app->add_build_ask.visible) app->add_build_ask.online = online;
     if (online && app->request_launch && app->request_launch_index == game_index &&
         player_disc_id_key(app->games[game_index].disc_id, key)) {
         memcpy(app->launch_online, key, sizeof(app->launch_online));
