@@ -433,7 +433,9 @@ bool player_host_document_name(const char *uri, char *name, size_t name_size) {
     char *display = NULL;
     int64_t size = -1;
 #if defined(__ANDROID__)
-    display = player_host_document_metadata(uri, &size);
+    int refused = 0;
+    display = player_host_document_metadata(uri, &size, &refused);
+    if (refused) return false;   /* the document can't be read under this address either (#5130) */
 #endif
     bool named = player_stage_prepare_document(uri, display, size, false, &options, name, name_size,
                                                NULL, 0u);

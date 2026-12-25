@@ -1379,7 +1379,7 @@ static void android_file_show_failure(PlayerApp *app) {
     s_android_file_failure[0] = '\0';
 }
 
-static void android_file_poll(PlayerApp *app) {
+static void android_file_poll(PlayerApp *app, unsigned nav_serial) {
     PlayerAndroidFileWork *work = s_android_file;
     player_app_android_file_page(app, nav_serial);
     if (!work) return;
@@ -10617,7 +10617,7 @@ static void player_frame_requests(PlayerRun *run) {
     }
     player_take_input_files_pick(app, player_ui_nk_nav_serial(run->next_ui));
     android_file_start_after_add(app);
-    android_file_poll(app);
+    android_file_poll(app, player_ui_nk_nav_serial(run->next_ui));
     android_file_show_failure(app);
     if (app->request_texpack_folder_picker) {
         if (!player_ui_test_active(&run->ui_test)) {

@@ -794,7 +794,8 @@ class NativeHostExitSourceTests(unittest.TestCase):
                              "thread that owns the perf counters")
         # The quit paths themselves end nothing; a deliberate fail-closed stop elsewhere in gui.c
         # would still be allowed (AGENTS.md section 6).
-        heads = ("void gui_pump(void) {",
+        heads = ("void gui_init(const char *title) {",
+                 "void gui_pump(void) {",
                  "static void gui_pump_sdl3(void) {",
                  "void gui_ace_vblank(uint32_t vcount) {",
                  "int gui_present(uint32_t fbaddr, int fmt, uint32_t stride) {",
