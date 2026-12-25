@@ -8359,7 +8359,7 @@ void player_early_exit_details(NkHostKind host, int exit_code, uint64_t elapsed_
     /* Elsewhere a program's own 126 and 127 mean nothing the player knows. */
     const char *meaning = host != NK_HOST_ANDROID ? ""
                           : exit_code == 126 ? NK_UI_STR(ERROR_EXIT_FILES_REFUSED)
-                          : exit_code == 127 ? NK_UI_STR(ERROR_EXIT_LIBRARY_NOT_LOADED)
+                          : exit_code == 127 ? NK_UI_STR(ERROR_EXIT_NOT_STARTED)
                                              : "";
     if (!out || out_size == 0u) return;
     snprintf(out, out_size, "%s%sExit code %d after %llu ms.", meaning, meaning[0] ? " " : "",

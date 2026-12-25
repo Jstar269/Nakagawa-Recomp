@@ -15021,7 +15021,7 @@ static void test_early_exit_details_name_android_codes(void) {
     player_early_exit_details(NK_HOST_ANDROID, 126, 300u, out, sizeof(out));
     assert(strcmp(out, "The game's files were refused. Exit code 126 after 300 ms.") == 0);
     player_early_exit_details(NK_HOST_ANDROID, 127, 300u, out, sizeof(out));
-    assert(strcmp(out, "The game's library didn't load. Exit code 127 after 300 ms.") == 0);
+    assert(strcmp(out, "The game didn't start. Exit code 127 after 300 ms.") == 0);
     player_early_exit_details(NK_HOST_ANDROID, 1, 300u, out, sizeof(out));
     assert(strcmp(out, "Exit code 1 after 300 ms.") == 0);
     player_early_exit_details(NK_HOST_LINUX, 127, 300u, out, sizeof(out));
@@ -41716,9 +41716,9 @@ int main(int argc, char **argv) {
         static const struct { int code; uint64_t ms; const char *details; } failed_starts[] = {
             {126, 499u, "The game's files were refused. Exit code 126 after 499 ms."},
             {126, 900u, "The game's files were refused. Exit code 126 after 900 ms."},
-            {127, 499u, "The game's library didn't load. Exit code 127 after 499 ms."},
-            {127, 500u, "The game's library didn't load. Exit code 127 after 500 ms."},
-            {127, 20000u, "The game's library didn't load. Exit code 127 after 20000 ms."},
+            {127, 499u, "The game didn't start. Exit code 127 after 499 ms."},
+            {127, 500u, "The game didn't start. Exit code 127 after 500 ms."},
+            {127, 20000u, "The game didn't start. Exit code 127 after 20000 ms."},
         };
         for (size_t i = 0u; i < sizeof(failed_starts) / sizeof(failed_starts[0]); ++i) {
             check_run_exit_card(rep, NK_HOST_ANDROID, failed_starts[i].code, "",

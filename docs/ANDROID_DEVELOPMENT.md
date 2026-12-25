@@ -141,9 +141,9 @@ title screen measured ran at about 12 frames per second; gameplay speed remains 
   `NK_TARGET=android` ([below](#a-title-library-from-the-package-route)). `TitleActivity` loads a
   library the APK ships by its name, or a built one by its absolute path in the app's files
   folder (`TitleLibrary.java`); it refuses any other library, and its process ends with exit
-  status 126. A library that does not start (SDL cannot load it, or it has no
-  `nk_android_title_main`) ends the process with exit status 127, so the player never waits for
-  a run that did not begin. However long either takes, the card is "Game couldn't start", and its
+  status 126. A title that does not start ends with exit status 127, so the player never waits for a
+  run that did not begin: SDL cannot load its library, the library has no `nk_android_title_main`,
+  or its process ID could not be recorded, without which the player could not stop it. However long either takes, the card is "Game couldn't start", and its
   details name both codes (`player_early_exit_details`).
 
 ## Online play (Experimental)

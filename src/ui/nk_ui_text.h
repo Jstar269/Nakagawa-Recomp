@@ -117,7 +117,7 @@ NkUiTextBackend nk_ui_text_fixed(void);
 #define NK_UI_EN_ERROR_STICK_IN_USE_MESSAGE_FORMAT "%s has the shared Memory Stick. Close it, then " "start this game."
 #define NK_UI_EN_ERROR_IMPORT_TOO_LARGE_FORMAT "That file is over %s. Nakagawa can't copy files that big. Choose a smaller one."
 #define NK_UI_EN_ERROR_EXIT_FILES_REFUSED "The game's files were refused."
-#define NK_UI_EN_ERROR_EXIT_LIBRARY_NOT_LOADED "The game's library didn't load."
+#define NK_UI_EN_ERROR_EXIT_NOT_STARTED "The game didn't start."
 #define NK_UI_EN_ERROR_NO_VULKAN "This device can't run games yet: it needs Vulkan 1.1."
 #define NK_UI_EN_ERROR_SAVE_NOT_ADDED "Save not added"
 #define NK_UI_EN_ERROR_SAVE_UNREADABLE "Nakagawa couldn't read the whole save. Choose Back and pick one " "save folder that contains PARAM.SFO. Check that its files are " "available and that there's room to copy them."

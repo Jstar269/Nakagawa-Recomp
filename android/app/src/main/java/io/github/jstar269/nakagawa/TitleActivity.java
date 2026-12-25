@@ -28,7 +28,7 @@ import org.libsdl.app.SDLSurface;
  * library folder for a title the APK ships; the absolute path of a title the player built, in the
  * app's files folder), args (String[]), env (String[] of KEY=VALUE), cwd, log. TitleLibrary decides
  * which libraries may load; any other refuses the launch with exit status {@link #EXIT_REFUSED}.
- * A library that does not start records {@link #EXIT_NOT_STARTED}, so the launcher never waits
+ * A title that does not start records {@link #EXIT_NOT_STARTED}, so the launcher never waits
  * for a run that did not begin. Only the variables the launcher sets are taken from env, its
  * status and boot-event files only in the app's cache folder (TitleLibrary.launchVariable), and
  * log only when it is that boot-event file. args other than the launcher's argument list
@@ -43,8 +43,9 @@ public class TitleActivity extends SDLActivity {
     /** The exit status of a refused library: what a POSIX shell gives a command it cannot run. */
     static final int EXIT_REFUSED = 126;
     /**
-     * The exit status of a library that did not start (SDL could not load it, or it has no
-     * nk_android_title_main): what a POSIX shell gives a command it cannot find.
+     * The exit status of a title that did not start: its library could not be loaded or has no
+     * nk_android_title_main, it was stopped before its process existed, or its process ID could
+     * not be recorded. What a POSIX shell gives a command it cannot find.
      */
     static final int EXIT_NOT_STARTED = 127;
 
