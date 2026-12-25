@@ -434,6 +434,9 @@ static unsigned tex_filter_variant(uint32_t tflt) {
 typedef struct { uint64_t w[(FB_H + 63) / 64]; } DepthRows;
 typedef struct { int x0, y0, x1, y1; } SnapRect;   /* guest pixels, half-open; x0 >= x1: empty */
 
+/* The depth draws one depth buffer remembers one by one (depth_drawn_over). */
+#define DEPTH_BOXES 4
+
 /* shared depth buffer, keyed by guest zbuf placement */
 typedef struct {
     int used;
@@ -466,6 +469,8 @@ typedef struct {
      * gives a depth buffer's height, so the renderer keeps 272 rows; those the game never drew are not its
      * depth, and may be another picture's bytes (#5936). */
     SnapRect drew, owed;
+    struct { SnapRect box; uint64_t seq; } last[DEPTH_BOXES];   /* the newest boxes of `drew`, each with its zseq, */
+    uint64_t last_lost;                    /* and the zseq of the newest one no longer kept (depth_drawn_over) */
 } DepthEnt;
 
 /* `width` bytes at the VRAM offset `lo` and at every further `pitch` before `hi`: a box of pixels. */
@@ -4000,6 +4005,17 @@ static int submit_range(Target *t, const Batch *arr, uint32_t b0, uint32_t b1, i
     return ok;
 }
 
+/* Remember the box `drew` of depth just drawn into `d` (its zseq). A full list gives up its oldest box. */
+static void depth_note_box(DepthEnt *d, const SnapRect *drew) {
+    int at = 0;
+    if (snap_rect_empty(drew)) return;
+    for (int i = 1; i < DEPTH_BOXES; i++)
+        if (d->last[i].seq < d->last[at].seq) at = i;
+    if (d->last[at].seq > d->last_lost) d->last_lost = d->last[at].seq;
+    d->last[at].box = *drew;
+    d->last[at].seq = d->zseq;
+}
+
 /* Note what the batches arr[i, j) drew into `t`: the boxes the list claimed (target_claim_batches),
  * which hold t's earlier ones, or one box when it claimed none; and the box of their depth into its
  * depth buffer. */
@@ -4009,6 +4025,7 @@ static void target_note_batches(Target *t, const Batch *arr, uint32_t i, uint32_
     if (t->dep) {
         snap_rect_union(&t->dep->drew, &depth);
         snap_rect_union(&t->dep->owed, &depth);
+        depth_note_box(t->dep, &depth);
     }
     if (!claimed->n) { target_note_drawn(t, r.x0, r.y0, r.x1, r.y1); return; }
     t->drawn.n = 0;
@@ -5544,6 +5561,28 @@ static int depth_to_cpu(DepthEnt *d) {
 
 static int vram_read_meets_drawn(const Target *t, uint64_t off0, uint64_t off1);
 
+/* Whether depth newer than everything `t` drew was drawn over the pixels `t` drew. The CPU sees depth 0x2040
+ * from its place, 32 pixels and 8 KiB aside in the same 16 KiB (ge_zbuf_guest_address): with a row of 1024 bytes
+ * a box counts by 64 columns and 16 rows, with any other row by whole blocks (depth_guest_span). A box no
+ * longer kept counts as drawn over. */
+static int depth_drawn_over(const DepthEnt *d, const Target *t) {
+    const uint64_t row = (uint64_t)d->zstride * 2u;
+    if (d->last_lost > t->cseq) return 1;
+    for (int i = 0; i < DEPTH_BOXES; i++) {
+        const SnapRect *b = &d->last[i].box;
+        if (d->last[i].seq <= t->cseq) continue;
+        if (row != 1024u || (d->zba & 0x3FFFu)) {
+            uint64_t lo, hi;
+            depth_guest_span(d, b, &lo, &hi);
+            if (vram_read_meets_drawn(t, lo, hi)) return 1;
+            continue;
+        }
+        const VramBox swapped = { d->zba, row, 2u, b->x0 & ~63, b->y0 & ~15, (b->x1 + 63) & ~63, (b->y1 + 15) & ~15 };
+        if (target_drawn_meets(t, &swapped)) return 1;
+    }
+    return 0;
+}
+
 /* The depth buffer whose write-back waits for older colour to go first (depth_readback_rows), or NULL. */
 static const DepthEnt *s_depth_after_colour = NULL;
 
@@ -5566,7 +5605,7 @@ static int depth_readback_rows(DepthEnt *d, int y0, int y1, int cause, uint32_t 
     /* Depth ge.c drew and has not written to guest VRAM is older than these rows, and its copy goes
      * below: the rows not written here must have it first. */
     if (!ge_zbuf_materialize_current()) return 0;
-    /* Colour drawn there before the depth goes first: its own write-back would come after this one. What is
+    /* Colour that the depth was drawn over goes first: its own write-back would come after this one. What is
      * queued for that target is newer, so it is drawn before the two are compared. The colour's own
      * write-back can ask for depth owed under it, and must not ask for this one again (depth_finish_partial). */
     if (!s_depth_after_colour) {
@@ -5581,6 +5620,7 @@ static int depth_readback_rows(DepthEnt *d, int y0, int y1, int cause, uint32_t 
                 ok = submit_pending();
                 if (!ok || t->cseq >= d->zseq) continue;
             }
+            if (!depth_drawn_over(d, t)) continue;   /* its pixels are the newest, and come after this */
             ok = target_readback(t);
         }
         s_depth_after_colour = NULL;
