@@ -2448,6 +2448,7 @@
     "PACKAGE_FOLDER_LOCKED": {
       "stage": "package",
       "in": [
+        "route",
         "player"
       ]
     },

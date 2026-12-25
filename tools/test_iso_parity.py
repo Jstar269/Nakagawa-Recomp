@@ -19,7 +19,7 @@ import sys
 import tempfile
 import unittest
 from concurrent.futures import ThreadPoolExecutor
-from typing import ClassVar, TypedDict, cast
+from typing import Callable, ClassVar, TypedDict, cast
 from unittest.mock import patch
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -1356,6 +1356,7 @@ int main(int argc, char **argv) {
         self.assertEqual(candidates[0]["kind"], "unsupported")
         self.assertIn("code-overlay header is malformed", candidates[0]["reason"])
         self.assertIn("names an entry point", candidates[0]["reason"])
+        nk_cli._remove_module_stage(staged)  # lets go of its lock file
 
     @staticmethod
     def _build_prx_without_module_info() -> bytes:
@@ -1397,6 +1398,7 @@ int main(int argc, char **argv) {
             "placement": "runtime", "guest_path": "disc0:/PSP_GAME/USRDIR/901_menu.bin",
         }])
         self.assertEqual((staged / "901_menu.bin").read_bytes(), prx)
+        nk_cli._remove_module_stage(staged)  # lets go of its lock file
 
     def test_prx_packed_in_a_disc_file_is_declared_by_its_sector_extent(self) -> None:
         # A game can pack its modules in one archive and load each by the sectors it
@@ -1450,6 +1452,7 @@ int main(int argc, char **argv) {
             iso_file, {"modules": declared}, work / "package", None,
         )
         self.assertEqual((copied / f"{extents[1]}.prx").read_bytes(), prx)
+        nk_cli._remove_module_stage(staged)  # lets go of its lock file
 
     def _archive_of_prx_headers(
         self, sectors: int, header_sectors: tuple[int, ...] | range, *,
@@ -1622,6 +1625,7 @@ int main(int argc, char **argv) {
         candidates = nk_cli._discover_iso_module_candidates(bad_iso, "EBOOT.BIN")
         self.assertEqual(candidates[0]["kind"], "unsupported")
         self.assertIn("code-overlay header is malformed", candidates[0]["reason"])
+        nk_cli._remove_module_stage(staged)  # lets go of its lock file
 
     def test_non_congruent_valid_module_is_accepted(self) -> None:
         # p_offset (84) and p_vaddr (0) differ modulo p_align 0x10. The loader copies segment
@@ -3931,6 +3935,7 @@ int main(int argc, char **argv) {
         decrypted_modules: dict[str, bytes] | None = None,
         extra_args: dict[str, object] | None = None,
         planner_environments: list[dict[str, str]] | None = None,
+        before_build: Callable[[Path], None] | None = None,
     ) -> tuple[int, Path, list[str], str]:
         """Press BUILD PACKAGE for an uncatalogued disc whose USRDIR ships modules.
 
@@ -3938,8 +3943,9 @@ int main(int argc, char **argv) {
         (write_experimental_profile: no guest modules declared). The fake planner
         stops the build at its first codegen step, after the module intake, and
         records its command (and, given planner_environments, its environment).
-        extra_args are further build-package arguments. Returns (exit code, user
-        root, command, stderr).
+        extra_args are further build-package arguments, and before_build gets the
+        user root when all but the build is done. Returns (exit code, user root,
+        command, stderr).
         """
         iso_file = self.temp_dir / f"{disc_id}-experimental-modules.iso"
         user_root = self.temp_dir / f"{disc_id}-user-data"
@@ -3984,12 +3990,90 @@ int main(int argc, char **argv) {
             "psp_header": None,
             **(extra_args or {}),
         })()
+        if before_build is not None:
+            before_build(user_root)
         stderr = io.StringIO()
         with patch.object(nk_cli.subprocess, "run", side_effect=stop_at_codegen), \
              patch.object(nk_cli, "_stage_runtime_assets"), \
              contextlib.redirect_stderr(stderr):
             result = nk_cli.cmd_build_package(args)
         return result, user_root, captured, stderr.getvalue()
+
+    def test_a_build_removes_what_stopped_builds_of_its_disc_left(self) -> None:
+        """#5703: a build that a cancel or a power cut ends leaves its work folders, a few
+        hundred MB each; the next build of the same disc removes every kind of them."""
+        disc_id = "TEST00096"
+        entry = "0123456789abcdef"
+        stopped = [
+            f"cache/packages/{disc_id}/aot-stages/.build-{entry}-abcd1234",
+            f"cache/packages/{disc_id}/aot-stages/.ace-abcd1234",
+            f"cache/packages/{disc_id}/aot-stages/.{entry}.staging-abcd1234",
+            f"cache/packages/{disc_id}/aot-stages/.{entry}.new-abcd1234",
+            f"cache/packages/{disc_id}/entries/{entry}/.build-package-abcd1234",
+            f"cache/packages/{disc_id}/entries/{entry}/.ace-abcd1234",
+            f"cache/packages/{disc_id}/entries/{entry}/.package.staging-abcd1234",
+            f"cache/packages/{disc_id}/entries/{entry}/.package.backup-1700000000",
+            f"experimental/{disc_id}/module-stage-abcd1234",
+            f"packages/.{disc_id}.staging-abcd1234",
+            f"exports/android/{disc_id}/packages/.{disc_id}.staging-abcd1234",
+        ]
+        kept = [
+            f"cache/packages/{disc_id}/aot-stages/{entry}",
+            f"cache/packages/{disc_id}/entries/{entry}/package",
+            f"packages/{disc_id}",
+            "packages/.TEST00097.staging-abcd1234",
+            "cache/packages/TEST00097/aot-stages/.build-x-abcd1234",
+            "experimental/TEST00097/module-stage-abcd1234",
+            f"titles/{disc_id}/.build-own-folder",
+        ]
+        locks: list[Path] = []
+
+        def leave_folders(user_root: Path) -> None:
+            for name in stopped + kept:
+                (user_root / name / "objects").mkdir(parents=True)
+                (user_root / name / "objects" / "chunk.o").write_bytes(b"synthetic")
+            # The run that made this stage was killed: its lock file is there, unlocked.
+            locks.append(user_root / f"experimental/{disc_id}/module-stage-abcd1234.lock")
+            locks[0].touch()
+
+        result, user_root, _command, stderr = self._experimental_module_build(
+            disc_id, {}, before_build=leave_folders)
+        self.assertEqual(result, 1)
+        self.assertIn("TEST_STOP_AFTER_MODULE_INTAKE", stderr)
+        for name in stopped:
+            with self.subTest(stopped=name):
+                self.assertFalse((user_root / name).exists())
+        for name in kept:
+            with self.subTest(kept=name):
+                self.assertTrue((user_root / name / "objects" / "chunk.o").is_file())
+        self.assertFalse(locks[0].exists())
+
+    def test_a_build_keeps_the_module_stage_a_bringup_is_using(self) -> None:
+        """#5703: bring-up stages the disc's modules outside the build lock, so a build
+        started meanwhile (its own, or the player's) leaves that folder alone."""
+        disc_id = "TEST00098"
+        stages: list[Path] = []
+
+        def bringup_stage(user_root: Path) -> None:
+            stages.append(nk_cli._stage_iso_modules(
+                self.temp_dir / f"{disc_id}-experimental-modules.iso", user_root, disc_id, []))
+
+        self._experimental_module_build(disc_id, {}, before_build=bringup_stage)
+        self.assertTrue(stages[0].is_dir())
+        nk_cli._remove_module_stage(stages[0])
+        self.assertEqual(list(stages[0].parent.glob("module-stage-*")), [])
+
+    @unittest.skipUnless(os.name == "nt", "WINDOWS_ONLY: only Windows has the 260-character path limit")
+    def test_a_stopped_build_with_paths_past_the_windows_limit_is_removed(self) -> None:
+        """#5703: a very long data folder is one reason for the work folder; the files in it
+        were written through a shorter name and are past the limit through the real one."""
+        folder = self.temp_dir / ".build-package-abcd1234"
+        deep = "\\\\?\\" + str(folder.resolve()) + ("\\" + "d" * 100) * 3
+        os.makedirs(deep)
+        with open(deep + "\\chunk.o", "wb") as handle:
+            handle.write(b"synthetic")
+        nk_cli._remove_folder_tree(folder)
+        self.assertFalse(folder.exists())
 
     def test_build_package_hands_the_build_speed_to_the_planner(self) -> None:
         # Settings > Build speed reaches the planner, which sizes the Make jobs from

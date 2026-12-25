@@ -1927,8 +1927,9 @@ typedef enum {
 } PlayerRemovalKind;
 
 /* The fixed paths (thirteen folders and the import record, fourteen at most) and the
-   title's enhanced builds, one folder per variant left in packages/. Each is one
-   walk of the size tally, which has 32; the last is the imported disc copies'. */
+   title's enhanced builds, one folder per variant left in packages/. The copies stopped
+   builds left there take what room remains. Each is one walk of the size tally, which has
+   32; the last is the imported disc copies'. */
 #define PLAYER_REMOVAL_PATH_CAP 31
 #define PLAYER_REMOVAL_IMPORT_WALK 31u
 

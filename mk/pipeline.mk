@@ -487,7 +487,10 @@ $(PLAYER_EXE): $(PLAYER_SRCS) $(PLAYER_UI_OBJS) $(PLAYER_DISC_EXPAND_O) $(PLAYER
 # Stage the SDL3/SDL3_ttf runtime DLL closure and its licence notices beside
 # the player (#421) so launches from Explorer or a plain cmd.exe (no MSYS2 on
 # PATH) find the SDL3_ttf the launcher needs.
+# NK_LOCAL_BUILD_NOTICES: a player for this computer takes the licence texts of its own
+# MSYS2 libraries (tools/package_notices.py); the release staging compares them (#5710).
 .PHONY: player
+player: export NK_LOCAL_BUILD_NOTICES := 1
 player: $(PLAYER_EXE)
 	"$(PYTHON)" tools/stage_runtime_dlls.py --target $(patsubst %/,%,$(dir $(PLAYER_EXE))) --include-ui-fonts --refresh
 
@@ -507,6 +510,7 @@ PLAYER_UI_PSEUDO_CATALOG := $(PLAYER_UI_PSEUDO_DIR)/nk_ui_pseudo_text.h
 
 $(PLAYER_UI_TEST_EXE) $(PLAYER_UI_PSEUDO_EXE): | player-vulkan-check sdl3-check
 
+$(PLAYER_UI_TEST_EXE): export NK_LOCAL_BUILD_NOTICES := 1
 $(PLAYER_UI_TEST_EXE): $(PLAYER_SRCS) $(PLAYER_UI_TEST_OBJS) $(PLAYER_UI_TEST_DEPS)
 	@$(call nk_mkdir,$(BUILD_ROOT))
 	$(file >$(PLAYER_UI_TEST_LINK_RSP),$(subst \,/,$(PLAYER_UI_TEST_OBJS) $(PLAYER_LINK_SRCS)))
