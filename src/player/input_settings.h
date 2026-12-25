@@ -156,7 +156,7 @@ typedef struct {
     InputSettingsDevice device;
     /* What the last binding did, in plain words, or empty: an input taken from
      * another control (note_control, which now has the input this one had), or
-     * why an input was refused (note_error). */
+     * why an input, or a game's own mapping, was refused (note_error). */
     char note[160];
     bool note_error;
     int note_control; /* the other control the last binding changed, or -1 */
@@ -226,9 +226,22 @@ void input_settings_open_for_disc(InputSettingsState *state, const char *disc_id
  * Leaving a per-title scope for the global one drops that disc's entry, so a
  * disc the user put back on the global mapping really launches on it. Another
  * disc's mapping being edited is left as it is, and `disc_id`'s own opens.
- * @return true when the scope changed; false when the switch was refused.
+ * @return true when the scope changed; false when the switch was refused, and then
+ *         `note` says why: the per-title table is full, or the disc ID is unusable.
  */
 bool input_settings_toggle_scope(InputSettingsState *state, const char *disc_id);
+
+/* Shows the global mapping to look at or change, or from there `disc_id`'s own again. Unlike
+   input_settings_toggle_scope it neither drops nor makes a mapping, so `disc_id` still launches
+   on its own (#5648). False when there is no other mapping to show. */
+bool input_settings_show_other_mapping(InputSettingsState *state, const char *disc_id);
+
+/* Whether as many games have their own mapping as the document holds (NK_INPUT_MAX_PER_TITLE). */
+bool input_settings_title_mappings_full(const InputSettingsState *state);
+
+/* Drops the own mapping of `disc_id`, a game no longer in the library, so another game can
+   have one. False when it has none, or when it is the mapping being edited. */
+bool input_settings_drop_title_mapping(InputSettingsState *state, const char *disc_id);
 
 /* Toggle the on-screen pad in the mapping being edited. */
 void input_settings_toggle_touch_pad(InputSettingsState *state);
