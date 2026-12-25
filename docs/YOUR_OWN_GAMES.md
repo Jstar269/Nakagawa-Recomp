@@ -261,7 +261,8 @@ folder the same way: files Nakagawa put there are replaced, and what the program
 in the library, that folder is shared by both: removing one of them with its saves leaves it, and so does restoring a
 backup. A program picked from another folder is another program, even if its `PSP/GAME` folder would have the same
 name. A program added
-before its folder came along stops with a message asking you to pick it again.
+before its folder came along stops with a message asking you to pick it again. Until then Nakagawa can't tell which
+folder on the Memory Stick is its own, so removing other homebrew with its saves leaves those folders there.
 Keep each program in its own folder, as `PSP/GAME/<folder>/` on a PSP's Memory Stick has it, and named
 `EBOOT.PBP` in capitals, the one name a PSP starts a program from; a package with another name is refused with
 a message saying so. The key is made from the program and its title, so the same homebrew is

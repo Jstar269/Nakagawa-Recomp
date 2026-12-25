@@ -210,7 +210,8 @@ bool nk_pbp_homebrew_record_name(const char *iso_path, char *out, size_t out_siz
 bool nk_pbp_homebrew_import_present(const char *iso_path);
 
 /* The PSP/GAME folder a program may have on the Memory Stick although its import can't tell,
- * because a part of it is missing, damaged or unreadable (#6002). */
+ * because a part of it is missing, damaged or unreadable (#6002), or because where it or the
+ * program that is there now was picked from is not known, so they may be two versions of one. */
 typedef enum {
     NK_PBP_HB_UNREAD_NONE,  /* the import can be read, or it has no folder there */
     NK_PBP_HB_UNREAD_NAMED, /* it may be this one, whose name is still known */

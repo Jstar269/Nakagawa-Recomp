@@ -1903,9 +1903,13 @@ bool nk_pbp_homebrew_other_source(const char *pbp_path, const char *iso_path, ch
     return hb_view_content(staging, name, other, other_size) != HB_CONTENT_NONE;
 }
 
+static NkPbpHomebrewStickOwner hb_stick_owner(const char *iso_path, const char *folder,
+                                              const char *memstick_root, bool *unsure);
+
 NkPbpHomebrewUnread nk_pbp_homebrew_unread_folder(const char *iso_path, const char *memstick_root,
                                                   char *folder, size_t folder_size)
 {
+    bool unsure = false;
     char root[HB_PATH_MAX], record_path[HB_PATH_MAX], seeded[HB_PATH_MAX], discs[HB_PATH_MAX];
     char game[HB_PATH_MAX];
     char *text = NULL;
@@ -1915,8 +1919,9 @@ NkPbpHomebrewUnread nk_pbp_homebrew_unread_folder(const char *iso_path, const ch
     if (folder == NULL || folder_size <= NK_PBP_HOMEBREW_FOLDER_NAME_MAX)
         return NK_PBP_HB_UNREAD_ANY;
     if (nk_pbp_homebrew_find_view(iso_path, folder, folder_size) == NK_PBP_HB_VIEW_FOUND)
-        return nk_pbp_homebrew_stick_owner(iso_path, folder, memstick_root) ==
-               NK_PBP_HB_STICK_UNREADABLE ? NK_PBP_HB_UNREAD_NAMED : NK_PBP_HB_UNREAD_NONE;
+        return hb_stick_owner(iso_path, folder, memstick_root, &unsure) ==
+               NK_PBP_HB_STICK_UNREADABLE || unsure ? NK_PBP_HB_UNREAD_NAMED
+                                                    : NK_PBP_HB_UNREAD_NONE;
     folder[0] = '\0';
     if (!nk_pbp_homebrew_view_root(iso_path, root, sizeof(root)) ||
         !hb_record_path(root, record_path, sizeof(record_path)) ||
@@ -2390,9 +2395,12 @@ static bool hb_other_spelling(const char *name, bool is_dir, void *opaque)
     return !slot->alias;
 }
 
-NkPbpHomebrewStickOwner nk_pbp_homebrew_stick_owner(const char *iso_path, const char *folder,
-                                                   const char *memstick_root)
+/* *unsure: OTHER_PROGRAM, but it may as well be another version of this one, since where either was
+   picked from is not known. */
+static NkPbpHomebrewStickOwner hb_stick_owner(const char *iso_path, const char *folder,
+                                              const char *memstick_root, bool *unsure)
 {
+    *unsure = false;
     char game[HB_PATH_MAX], target[HB_PATH_MAX], boot[HB_PATH_MAX];
     if (!iso_path || !folder || !memstick_root || !hb_name_valid(folder, strlen(folder)) ||
         !hb_game_dir(memstick_root, game, sizeof(game)) ||
@@ -2460,9 +2468,19 @@ NkPbpHomebrewStickOwner nk_pbp_homebrew_stick_owner(const char *iso_path, const 
             same = search.recorded[0] && !search.recorded[1];
         }
         owner = same ? NK_PBP_HB_STICK_SAME_PROGRAM : NK_PBP_HB_STICK_OTHER_PROGRAM;
+        *unsure = !same && (search.place.real[0] == '\0' ||
+                            !(search.installed[1] || search.recorded[1] ||
+                              (placed.real != NULL && placed.real[0] != '\0')));
     }
     hb_placed_free(&placed);
     return owner;
+}
+
+NkPbpHomebrewStickOwner nk_pbp_homebrew_stick_owner(const char *iso_path, const char *folder,
+                                                   const char *memstick_root)
+{
+    bool unsure;
+    return hb_stick_owner(iso_path, folder, memstick_root, &unsure);
 }
 
 /* Make path, a folder below root, one missing folder at a time: each folder on the way, made or

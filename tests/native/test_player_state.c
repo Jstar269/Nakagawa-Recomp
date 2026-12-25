@@ -23259,6 +23259,82 @@ static void test_homebrew_import_that_cannot_be_read_keeps_its_saves(void) {
                                    "version 1's save"));
     }
 
+    /* #5947 and #6002 together: version 2 started last and has the folder on the stick, and any of
+       the files of version 1's import are missing, or none is; the folders they leave empty are there
+       or gone. Removing version 2 with its saves keeps version 1's save each time.
+       Failing before: neither fix alone does. With version 1's copy whole #6002's lost the save,
+       with the image alone #5947's did. */
+    static const char *const pieces[] = {".iso", ".source", ".ms0/view.manifest",
+                                         ".ms0/PSP/GAME/COOL/EBOOT.PBP"};
+    for (unsigned round = 0u; round < 64u; ++round) {
+        /* 16: the emptied folders are gone. 32: version 2 had no record of where it was picked when
+           it started, on a stick that got its EBOOT.PBP by hand and has no record of the folder. */
+        const unsigned missing = round & 31u;
+        const bool emptied_go = (missing & 16u) != 0u;
+        if (emptied_go && (missing & 12u) != 12u) continue;
+        program[84] ^= 1u;
+        unread_import_make(&one, cool, "Cool 1", program);
+        program[84] ^= 1u;
+        assert(nk_pbp_homebrew_seed_memstick(one.entry.iso_path, "COOL", s.paths.stick, problem,
+                                             sizeof(problem)));
+        unread_import_path(&two, ".source", path, sizeof(path));
+        unread_import_path(&two, ".source-away", kept, sizeof(kept));
+        if (round & 32u) {
+            char records[NK_MAX_PATH * 2];
+            assert(nk_rename_utf8(path, kept) == 0);
+            assert(nk_platform_get_app_data_dir(discs, sizeof(discs)));
+            stick_test_path(records, sizeof(records), discs, "discs/homebrew-folders");
+            assert(nk_platform_dir_exists(records) && nk_platform_remove_tree(records, NULL));
+            pbp = homebrew_pbp("Cool 2", program, 88u, NULL, 0, &pbp_len);
+            stick_test_path(path, sizeof(path), s.paths.stick, "PSP/GAME/COOL/EBOOT.PBP");
+            write_binary_file(path, pbp, pbp_len);
+            free(pbp);
+        }
+        assert(nk_pbp_homebrew_seed_memstick(two.entry.iso_path, "COOL", s.paths.stick, problem,
+                                             sizeof(problem)));
+        assert(nk_library_add_or_update(&s.app->library, &one.entry) == NK_OK);
+        assert(nk_library_add_or_update(&s.app->library, &two.entry) == NK_OK);
+        player_app_sync_library(s.app);
+        for (size_t i = 0u; i < sizeof(pieces) / sizeof(pieces[0]); ++i) {
+            unread_import_path(&one, pieces[i], path, sizeof(path));
+            for (char *at = path + strlen(one.beside); *at; ++at) {
+                if (*at == '/') *at = nk_platform_path_separator();
+            }
+            assert(nk_platform_file_exists(path));
+            if (missing & (1u << i)) assert(nk_remove_utf8(path) == 0);
+        }
+        unread_import_path(&one, ".ms0", path, sizeof(path));
+        if (emptied_go) assert(nk_platform_remove_tree(path, NULL));
+        assert(player_app_remove_game_and_data(
+            s.app, player_app_find_game_by_disc_id(s.app, two.entry.disc_id),
+            PLAYER_REMOVE_ALSO_SAVES, error, sizeof(error)));
+        if (!stick_test_has_text(s.paths.stick, "PSP/GAME/COOL/PROGRESS.SAV", "version 1's save"))
+            fprintf(stderr, "version 1's save is gone, round 0x%x\n", round);
+        assert(stick_test_has_text(s.paths.stick, "PSP/GAME/COOL/PROGRESS.SAV",
+                                   "version 1's save"));
+        if (round & 32u) {
+            unread_import_path(&two, ".source", path, sizeof(path));
+            assert(nk_rename_utf8(kept, path) == 0);
+        }
+        assert(nk_pbp_homebrew_delete_import(one.entry.iso_path, problem, sizeof(problem)));
+    }
+    assert(nk_library_remove(&s.app->library, one.entry.disc_id) == NK_OK);
+    player_app_sync_library(s.app);
+
+    /* Another program, picked from another folder of the same name, is known to be one: the folder
+       is version 2's own. */
+    stick_test_path(path, sizeof(path), native_test_get_root(), "elsewhere-6002/COOL");
+    program[84] ^= 5u;
+    unread_import_make(&one, path, "Other", program);
+    program[84] ^= 5u;
+    assert(nk_library_add_or_update(&s.app->library, &one.entry) == NK_OK);
+    unread_import_remove(&s, &two, UNREAD_OWN);
+    assert(nk_pbp_homebrew_delete_import(one.entry.iso_path, problem, sizeof(problem)));
+    assert(nk_library_remove(&s.app->library, one.entry.disc_id) == NK_OK);
+    player_app_sync_library(s.app);
+    assert(nk_pbp_homebrew_seed_memstick(two.entry.iso_path, "COOL", s.paths.stick, problem,
+                                         sizeof(problem)));
+
     /* A damaged program with a folder of another name has no say, nor has a disc image that is no
        import. */
     assert(player_app_find_game_by_disc_id(s.app, one.entry.disc_id) < 0);
@@ -23280,8 +23356,10 @@ static void test_homebrew_import_that_cannot_be_read_keeps_its_saves(void) {
     unread_import_path(&other, ".source", path, sizeof(path));
     assert(nk_remove_utf8(path) == 0);
     /* A program added before Nakagawa kept such a folder looks like one whose removal stopped with
-       the disc image left, so the folder stays. */
+       the disc image left, so the folder stays. Adding that program again ends this. */
     unread_import_remove(&s, &two, UNREAD_UNSURE);
+    unread_import_make(&other, warm, "Warm", program);
+    unread_import_remove(&s, &two, UNREAD_OWN);
 
     assert(nk_pbp_homebrew_delete_import(one.entry.iso_path, problem, sizeof(problem)));
     assert(nk_pbp_homebrew_delete_import(two.entry.iso_path, problem, sizeof(problem)));
