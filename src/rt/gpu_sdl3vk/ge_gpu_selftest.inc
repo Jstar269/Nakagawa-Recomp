@@ -10504,7 +10504,7 @@ static int coherence_run_depth_readback_causes(void) {
 #define SDA_ZSPAN 0x44000u
 #define SDA_C     0x04100000u                  /* 8888, 512 x 272 */
 #define SDA_CSPAN 0x88000u
-enum { SDA_NEVER = 0, SDA_ALWAYS = 1, SDA_EQUAL = 2, SDA_GREATER = 6 };
+enum { SDA_OFF = -1, SDA_NEVER = 0, SDA_ALWAYS = 1, SDA_EQUAL = 2, SDA_GREATER = 6 };
 enum { SDA_NONE, SDA_LOAD, SDA_STORE, SDA_SCAN, SDA_FLUSH };   /* FLUSH: what a capture does first */
 enum { SDA_SPRITE, SDA_SOFT, SDA_BLIT };       /* SOFT: the GPU hands the sprite to ge.c */
 
@@ -10560,8 +10560,8 @@ static void sda_draw(const SdaStep *s) {
     DL_EMIT(0xE9, 0);
     DL_EMIT(0xD6, 0);
     DL_EMIT(0xD7, 0xFFFFu);
-    DL_EMIT(0x23, 1);
-    DL_EMIT(0xDE, s->test);
+    DL_EMIT(0x23, s->test != SDA_OFF);
+    DL_EMIT(0xDE, s->test == SDA_OFF ? SDA_ALWAYS : s->test);
     DL_EMIT(0xE7, s->write ? 0 : 1);
     DL_EMIT(0x15, 0);
     DL_EMIT(0x16, ((FB_H - 1) << 10) | (FB_W - 1));
@@ -10904,8 +10904,8 @@ static int coherence_run_depth_partial_order(void) {
         const SdaStep s[4] = { made, loaded, waits, again };
         ok = sda_compare("depth-order-target-queued", s, 4) && ok;
     }
-    {   /* ge.c still holds a surface it drew when the GPU draws into the same one and ge.c takes another
-         * that shares its rows: the first is written to guest VRAM before the second is loaded */
+    {   /* ge.c still holds a surface it drew when it takes another that shares its rows, after a GPU
+         * draw into the first or right away: the first is written to guest VRAM before the second is loaded */
         SdaStep first = depth, soft = depth, gpu = depth, last = depth;
         soft.fbp = gpu.fbp = last.fbp = 0x04068000u;
         soft.fmt = gpu.fmt = last.fmt = 0u;
@@ -10928,7 +10928,11 @@ static int coherence_run_depth_partial_order(void) {
         last.test = SDA_EQUAL;
         last.z = 0x3333u;
         const SdaStep s[4] = { first, soft, gpu, last };
+        SdaStep two[3] = { first, soft, last };
         ok = sda_compare("depth-order-soft-moved", s, 4) && ok;
+        ok = sda_compare("depth-order-soft-then-soft", two, 3) && ok;
+        two[2].test = SDA_OFF;                 /* ge.c is not asked for the second one before the GPU is */
+        ok = sda_compare("depth-order-soft-then-untested", two, 3) && ok;
     }
     {   /* a depth buffer 256 wide: its rows are narrower than the image, whose columns past the stride hold
          * the bytes of the next row. A store must bring those along, first with every row owed and then
