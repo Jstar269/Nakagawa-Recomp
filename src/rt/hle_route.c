@@ -1708,6 +1708,10 @@ void sr_ctrl_sample(void) {
         refresh_taps = ctrl_unread_refresh_taps();
     }
     buttons |= refresh_taps;
+    /* So does a tap no guest call was handed yet: every sample of a catch-up has it (#5637). */
+    if (keyboard_took_sample) ctrl_taps_drop();
+    const uint32_t unread_taps = ctrl_unread_taps();
+    buttons |= unread_taps;
     /* The sample is final here: SR_RECORD writes it down and SR_REPLAY hands back the recorded
      * one, before anything below reads it (replay_checkpoint.h). */
     sr_replay_pad_sample(&buttons, &lx, &ly, &keyboard_took_sample);
@@ -1742,7 +1746,9 @@ void sr_ctrl_sample(void) {
      * here, which a refresh of this sample must keep. */
     s_ctrl_live_poll_ns = gui_on() ? gui_input_poll_ns() : sched_host_now_ns();
     s_ctrl_live_keyboard = keyboard_took_sample;
-    s_ctrl_live_taps = (gui_on() ? buttons & gui_consume_button_pulses() : 0u) | refresh_taps;
+    const uint32_t new_taps = (gui_on() ? buttons & gui_consume_button_pulses() : 0u) | refresh_taps;
+    s_ctrl_live_taps = new_taps | unread_taps;
+    ctrl_taps_latched(new_taps, sched_vblank_more_owed());
     if (s_ctrl_sampling_cycle) return;
     /* Stamped with the low 32 bits of the guest microsecond clock at latch. */
     ctrl_push(&s_ctrl_live, (uint32_t)sched_vtime_us());
