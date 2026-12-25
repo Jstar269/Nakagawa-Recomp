@@ -2143,7 +2143,9 @@ static uint32_t h_UnloadModule_Trace(CpuState *s) {
         unload_prx_image(mod->image_base);
     }
     retire_loaded_module(mod);
-    return 0;
+    /* The UID, not 0 (PSP-HLE-MODULE-NOSTART-001, PSP-3000 6.61: modules with no module_start, after a
+     * stop and never started; the same by inference for one that has a module_start). */
+    return modid;
 }
 
 /* The loaded module whose code issued the call, found as sceKernelGetModuleId finds it: by $ra.
