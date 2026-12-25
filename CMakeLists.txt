@@ -293,6 +293,10 @@ if(NOT MSVC AND NOT APPLE)
     # to look at the file at that moment.
     target_compile_definitions(test_disc_expand PRIVATE NK_TEST_WRAP_LOCK_RELEASE)
     target_link_options(test_disc_expand PRIVATE "-Wl,--wrap=nk_platform_file_lock_release")
+    # An import whose flush to the disk fails: the two flushes are wrapped to fail one of them.
+    target_compile_definitions(test_disc_expand PRIVATE NK_TEST_WRAP_SYNC)
+    target_link_options(test_disc_expand PRIVATE
+        "-Wl,--wrap=nk_platform_sync_file" "-Wl,--wrap=nk_platform_sync_dir")
     target_compile_definitions(test_shared_helpers PRIVATE NK_TEST_WRAP_MALLOC)
     target_link_options(test_shared_helpers PRIVATE "-Wl,--wrap=malloc")
 endif()
