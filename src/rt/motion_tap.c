@@ -3,8 +3,8 @@
 // Copyright (C) 2026 the Nakagawa Recomp authors
 // Derived from sal063/PSP-recompilation-project (GPL-2.0-or-later)
 // Restates src/rt/ge.c's project_cvtx and ge_gpu.c's put_vert (the 28.4 snap, the fog clamp, the
-// colour pack and the sprite rectangle) in snap16, clamp01, channel, mix_rgba, place, build and
-// motion_backend_vertices; the rest of this file was written for it.
+// colour pack and the sprite rectangle) in snap16, sprite_rect, clamp01, channel, mix_rgba, place, build
+// and motion_backend_vertices; the rest of this file was written for it.
 // Modified by Nakagawa Recomp contributors, 2026-11-09.
 // See NOTICE.md for upstream lineage and modification provenance.
 // Derived from PPSSPP (https://github.com/hrydgard/ppsspp), GPL-2.0-or-later
@@ -15,7 +15,8 @@
  * The rules are in motion_tap.h. Pure C: the C library only.
  *
  * The projection, the snap, the fog clamp and the colour pack below repeat ge.c's project_cvtx
- * and the backend's put_vert expression for expression. Nothing ties the copies together at
+ * and the backend's put_vert expression for expression; the pixels a sprite covers are ge_shared.h's
+ * own code. Nothing ties the copies together at
  * build time; motion_build_check does at run time, on every frame, and the tests do: the ge.c
  * half against the production ge.o, motion_backend_vertices against motion_tap_selftest's own
  * restatement of put_vert.
@@ -527,6 +528,17 @@ static float snap16(float v) {
     return floorf(v * 16.0f + 0.375f) * (1.0f / 16.0f);
 }
 
+/* The whole pixels a sprite covers between corners (ax, ay) and (bx, by), in either mode: the pixel
+ * centres inside them (ge_sprite_axis), as the backend and ge.c cover them. */
+static void sprite_rect(float ax, float ay, float bx, float by, MotionBuiltVert out[2]) {
+    int x0, x1, y0, y1;
+    float unused[2];
+    ge_sprite_axis(ax, bx, 0.0f, 0.0f, &x0, &x1, &unused[0], &unused[1]);
+    ge_sprite_axis(ay, by, 0.0f, 0.0f, &y0, &y1, &unused[0], &unused[1]);
+    out[0].x = (float)x0; out[1].x = (float)x1;
+    out[0].y = (float)y0; out[1].y = (float)y1;
+}
+
 static float clamp01(float v) {
     return v < 0.0f ? 0.0f : v > 1.0f ? 1.0f : v;
 }
@@ -709,9 +721,9 @@ static int classify_sprite(MotionBuild *b, const MotionTapPrim *pa, const Motion
         return why_not_plain(b, 0);
     /* A rectangle with no pixel was not handed on by B's backend: there are no vertices of B
      * to move, though the in-between one could cover a pixel. */
-    if (!(floorf(fmaxf(b0.x, b1.x)) > floorf(fminf(b0.x, b1.x)) &&
-          floorf(fmaxf(b0.y, b1.y)) > floorf(fminf(b0.y, b1.y))))
-        return why_not_plain(b, 0);
+    MotionBuiltVert rect[2];
+    sprite_rect(b0.x, b0.y, b1.x, b1.y, rect);
+    if (!(rect[1].x > rect[0].x && rect[1].y > rect[0].y)) return why_not_plain(b, 0);
     b->r.built++;
     return CLS_LERP;
 }
@@ -976,14 +988,11 @@ static void build(const MotionBuild *b, uint32_t tri, float t, MotionBuiltVert *
         v[c].rgba = 0;
     }
     if (n == 2) {
-        /* The backend's sprite: whole pixels from the floored corners, depth, fog and colour
-         * of the second corner, rw = 1. */
-        const float xa = floorf(fminf(v[0].x, v[1].x)), xb = floorf(fmaxf(v[0].x, v[1].x));
-        const float ya = floorf(fminf(v[0].y, v[1].y)), yb = floorf(fmaxf(v[0].y, v[1].y));
+        /* The backend's sprite: the whole pixels it covers, depth, fog and colour of the second
+         * corner, rw = 1. */
+        sprite_rect(v[0].x, v[0].y, v[1].x, v[1].y, out);
         const uint32_t rgba = mix_rgba(ra[1], rb[1], t);
         for (int c = 0; c < 2; c++) {
-            out[c].x = snap16(c ? xb : xa);
-            out[c].y = snap16(c ? yb : ya);
             out[c].z = v[1].z;
             out[c].rw = 1.0f;
             out[c].u = out[c].v = 0.0f;
@@ -1004,6 +1013,7 @@ static void build(const MotionBuild *b, uint32_t tri, float t, MotionBuiltVert *
 
 void motion_backend_vertices(int flat, const GeVtx *g, int n, MotionBuiltVert *out) {
     if (!g || !out || (n != 2 && n != 3)) return;
+    if (n == 2) sprite_rect(g[0].x, g[0].y, g[1].x, g[1].y, out);
     for (int c = 0; c < n; c++) {
         /* The vertex whose colour it takes: a sprite's second corner, under flat shading the last. */
         const GeVtx *from = n == 2 ? &g[1] : &g[flat ? 2 : c];
@@ -1012,9 +1022,7 @@ void motion_backend_vertices(int flat, const GeVtx *g, int n, MotionBuiltVert *o
         for (int k = 0; k < 4; k++) rgba |= (uint32_t)(ch[k] < 0 ? 0 : ch[k] > 255 ? 255 : ch[k]) << (8 * k);
         out[c].rgba = rgba;
         if (n == 2) {
-            /* Whole pixels from the floored corners, the second corner's depth and fog, rw = 1. */
-            out[c].x = snap16(floorf(c ? fmaxf(g[0].x, g[1].x) : fminf(g[0].x, g[1].x)));
-            out[c].y = snap16(floorf(c ? fmaxf(g[0].y, g[1].y) : fminf(g[0].y, g[1].y)));
+            /* The second corner's depth and fog, rw = 1. */
             out[c].z = g[1].z;
             out[c].rw = 1.0f;
             out[c].u = out[c].v = 0.0f;

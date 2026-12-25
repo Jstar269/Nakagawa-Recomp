@@ -34,7 +34,7 @@
  *   colour  = the lit colours mixed the same way, clamped to 0..255 and packed
  *
  * Through mode mixes the screen positions with rw = 1. A sprite's two corners are placed that
- * way and then floored to whole pixels as the backend floors them.
+ * way and then give the whole pixels the backend covers between them.
  *
  * Every draw of B is carried in B's order. A draw the matcher paired gets values; one it did
  * not pair, or whose pair the gates here refuse (different index bytes; a different type, mode,
@@ -295,7 +295,7 @@ int motion_build_check(MotionBuild *b, uint32_t tri, const MotionBuiltVert *subm
 
 /* The backend's vertex rule (ge_gpu.c's put_vert) for what ge.c handed one raster call, in
  * motion_build_prim's layout: n = 3, a triangle (flat: every vertex takes the last one's
- * colour); n = 2, a sprite's floored rectangle with the second corner's depth, fog and colour.
+ * colour); n = 2, the whole pixels a sprite covers with the second corner's depth, fog and colour.
  * This is what motion_build_check expects as `submitted`. Other n write nothing. */
 void motion_backend_vertices(int flat, const GeVtx *g, int n, MotionBuiltVert *out);
 
