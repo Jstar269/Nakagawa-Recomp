@@ -11857,7 +11857,7 @@ static int ssaa_fit(int want, int scale, char *why, size_t cap) {
 }
 
 /* ---- the render scale, changed while the game runs (#3391) -------------------------------------
- * gegpu_set_render_scale, called while the guest is stopped (the pause menu). ENHANCEMENT_CONTRACT.md
+ * gegpu_set_render_scale, called while no guest code runs (the pause menu). ENHANCEMENT_CONTRACT.md
  * 10.25 is its contract. Every object whose size follows the render scale is in one ScaleSet. The
  * order is: record and finish everything queued; make a whole new set beside the one in use; copy
  * each surface's pixels into it; and only then exchange the two and free the old one. Whatever can
@@ -12272,6 +12272,7 @@ int gegpu_set_render_scale(int scale, char *err, size_t err_cap) {
         }
         if (s_ssaa > 1) ace_set_ssaa_effective(s_ssaa, why);
     }
+    if (s_smooth_lines) ace_set_lines_scale(s_scale);
     fprintf(stderr, "gegpu: render scale %dx -> %dx (%ux%u internal) in %.1f ms\n", from, s_scale, SCL_W, SCL_H,
             (double)(SDL_GetTicksNS() - started) / 1e6);
     return 1;
@@ -12644,7 +12645,7 @@ static int gegpu_init_parts(void) {
     }
     /* Smooth lines (line_strip): Ace runs only, and nothing to smooth at the PSP's own resolution. */
     s_smooth_lines = g_ace_on && ace_effective()->lines;
-    if (s_smooth_lines && s_scale < 2) ace_feature_unavailable(ACE_FEATURE_LINES, "the render scale is 1x");
+    if (s_smooth_lines && s_scale < 2) ace_set_lines_scale(s_scale);   /* above 1x: once the renderer is up */
     tex_repl_init(g_ace_on);
     tex_soft_init();
     {
@@ -12865,7 +12866,7 @@ static int gegpu_init_parts(void) {
     if (s_xs_factor) ace_confirm(ACE_FEATURE_TEXSCALE);
     if (s_xs_smart2d) ace_confirm(ACE_FEATURE_SMART2D);
     if (s_xs_factor || s_xs_smart2d) ace_set_exit_report(ACE_FEATURE_TEXSCALE, tex_xs_report);
-    if (s_smooth_lines && s_scale > 1) ace_confirm(ACE_FEATURE_LINES);
+    if (s_smooth_lines && s_scale > 1) ace_set_lines_scale(s_scale);
     if (s_glyphs) ace_confirm(ACE_FEATURE_GLYPHS);   /* the renderer that rebuilds is up */
     if (s_ace_af) ace_confirm(ACE_FEATURE_AF);       /* ... the one that filters */
     if (s_depth32) ace_confirm(ACE_FEATURE_DEPTH);   /* ... and the one that tests at 32 bits */

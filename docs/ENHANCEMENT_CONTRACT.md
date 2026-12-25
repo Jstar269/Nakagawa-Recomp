@@ -3019,7 +3019,8 @@ run has no row, and the renderer refuses the change (`gegpu_set_render_scale` in
   the top-left device pixel of each guest pixel. The change itself writes no guest memory. A surface the GPU drew and
   the game has not read yet is carried across, and a read after the change gives the bytes a read before it would
   have. Guest logic, the generated code, the package key and the guest timing model are unchanged; the game is paused
-  while it happens.
+  while it happens. In a room the menu lies over the running game (#5853), and the change is made between two of the
+  game's time slices, on the thread that draws: no guest code runs during it, and the game sees one long frame.
 - **How it is done.** Everything queued finishes first. Then every object whose size follows the scale is made new
   beside the one in use: the render targets and depth buffers with their host twins, Fill's wing canvases, the
   snapshot images, the staging and readback buffers and, on the interlock path, the shader-depth buffer. Each
@@ -3042,7 +3043,7 @@ run has no row, and the renderer refuses the change (`gegpu_set_render_scale` in
   draws 4x. A run started at 3x or 4x keeps the factor it started with (2x from a plain 4x) at every scale where it
   fits; a scale at which not even 2x fits is refused. Sharp game text drops its rebuilt glyphs and builds them at the
   new scale; at 1x it waits. A part the start could not give (sharp game text in a run started at 1x) stays off until
-  the next start.
+  the next start. Smooth lines need nothing made at the start, so they follow the scale (section 10.27).
 - **Kept for the game.** The runtime writes `BOOT_EVENT phase=render_scale scale=<n>` for each change that took. The
   player stores the scale as the title's own (`"render_scale"` in its `"title_play"` entry, section 10.9), which wins
   over the graphics preset's and the Resolution row's in that title's Enhanced and Ace launches. Picking the library's
@@ -3090,7 +3091,8 @@ one strip instead (`line_strip` in `src/rt/gpu_sdl3vk/ge_gpu.c`). Section 11.3.1
   one linear and one nearest filter. By the line: one that draws at most one pixel and has nothing that goes on from it
   (a plotted pixel), one with an end more than 4096 pixels off, and one whose depth leaves 16 bits.
 - **At 1x**, in Authentic and in Enhanced, no line changes. At 1x the run reports the part unavailable ("the render
-  scale is 1x"). Supersampling at a render scale of 1 (section 10.21) keeps the squares too.
+  scale is 1x"). A change of the render scale in the pause menu (section 10.25) turns the part on above 1x, and off at 1x
+  ("the render scale was changed to 1x"); the pause menu's list of parts and the report follow. Supersampling at a render scale of 1 (section 10.21) keeps the squares too.
 - **Cost.** 10,000 lines on lavapipe at scale 4, lines and device readback together, with the part off and on: opaque
   separate lines 132 and 46 ms, opaque chains 84 and 52 ms, blended 5650 lines on the interlock path 183 and 102 ms
   (chains 120 and 104 ms). On the snapshot path blended chains take 927 and 749 ms, and blended separate lines 449 and
@@ -3098,7 +3100,8 @@ one strip instead (`line_strip` in `src/rt/gpu_sdl3vk/ge_gpu.c`). Section 11.3.1
   measured.
 - **Tests.** `gpu-coherence-selftest`'s `smooth-lines` checks 96 directions against the exact rectangle at every device
   pixel, chains (eight of them random) by counting draws per pixel, the values along a line, and that each state above
-  draws the same bytes as without the part. `ace-selftest` and `test_play_mode_lines_settings` check the key and the settings.
+  draws the same bytes as without the part. It repeats them after changes of the render scale in the same run, and
+  checks what the run then says of the part. `ace-selftest` and `test_play_mode_lines_settings` check the key and the settings.
 
 ## 11. Guest-Visible Items
 

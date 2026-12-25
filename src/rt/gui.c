@@ -4559,6 +4559,7 @@ int gui_running_menu_open(SrPauseSource source) {
     if (!gui_running_menu_make()) return 0;
     s_running_menu = 1;
     gui_render_notice_dismiss();   /* as a pause does (#2151) */
+    s_pause_render_scale_note = NULL;
     s_pause_resume = 0;
     s_pause_dirty = 1;
     s_running.list = NULL;
@@ -7933,7 +7934,11 @@ static void selftest_menu_over_a_running_game(void) {
     assert(s_rt.repeats == repeats + 1u && s_rt.records == records && s_running.list == NULL);
 
     /* Closed by the pad's Guide button, which lays nothing out: the still picture is shown again too. */
-    assert(gui_running_menu_open(SR_PAUSE_SRC_USER));
+    s_stub_rescale_refusal = "the GPU did not finish its work";
+    gui_pause_render_scale(4);   /* refused in the menu that closed: over with it, as with a pause (#3391) */
+    s_stub_rescale_refusal = NULL;
+    assert(s_pause_render_scale_note);
+    assert(gui_running_menu_open(SR_PAUSE_SRC_USER) && !s_pause_render_scale_note);
     running_test_run(160u, 0u);
     assert(gui_running_menu_is_open() && !s_running.owed);
     repeats = s_rt.repeats;

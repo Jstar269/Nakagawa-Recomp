@@ -7569,13 +7569,47 @@ static int sml_check_exact(uint32_t *dev, uint32_t *off, uint16_t *z, uint16_t *
     return !bad;
 }
 
+static int sml_check_scale(int asked);
+
+/* The render scale changed in a run (#3391), up and down and back: at every scale the lines are drawn as
+ * in a run that started there, and what the run says of the part follows. */
+static int sml_check_live_scale(int asked) {
+    static const int k_order[] = { 2, 1, 4, 1 };
+    const int start = s_scale;
+    char err[160];
+    int ok = 1;
+    for (size_t i = 0; ok && i <= sizeof k_order / sizeof k_order[0]; i++) {
+        const int scale = i < sizeof k_order / sizeof k_order[0] ? k_order[i] : start;
+        if (!gegpu_set_render_scale(scale, err, sizeof err)) {
+            fprintf(stderr, "gpu coherence selftest [smooth-lines]: the change to %dx was refused (%s)\n", scale, err);
+            return 0;
+        }
+        if (ace_effective()->lines != (asked && scale > 1)) {
+            fprintf(stderr, "gpu coherence selftest [smooth-lines]: after a change to %dx the run says the part is %s\n",
+                    scale, ace_effective()->lines ? "on" : "off");
+            ok = 0;
+        }
+        ok = sml_check_scale(asked) && ok;
+    }
+    return ok;
+}
+
 static int coherence_run_smooth_lines(void) {
     if (dro_interlock_refused()) {
         printf("gpu coherence selftest: SKIP smooth-lines (SR_GPU_DST_READ=interlock was refused; the reason is "
                "printed above)\n");
         return 1;
     }
-    const int asked = g_ace_on && ace_requested()->lines, drawing = asked && s_scale > 1;
+    const int asked = g_ace_on && ace_requested()->lines;
+    int ok = sml_check_scale(asked);
+    if (ok && g_ace_on) ok = sml_check_live_scale(asked);
+    if (ok) printf("gpu coherence selftest: PASS %-22s scale=%d, the part %s\n", "smooth-lines", s_scale,
+                   asked && s_scale > 1 ? "draws strips" : asked ? "is on and draws squares" : "is off");
+    return ok;
+}
+
+static int sml_check_scale(int asked) {
+    const int drawing = asked && s_scale > 1;
     const size_t px = (size_t)SCL_W * SCL_H;
     uint32_t *a = (uint32_t *)malloc(px * 4u), *b = (uint32_t *)malloc(px * 4u);
     uint16_t *za = (uint16_t *)malloc(px * 2u), *zb = (uint16_t *)malloc(px * 2u);
@@ -7591,8 +7625,6 @@ static int coherence_run_smooth_lines(void) {
     free(a); free(b); free(za); free(zb);
     *s_ge = saved;
     coherence_reset_targets();
-    if (ok) printf("gpu coherence selftest: PASS %-22s scale=%d, the part %s\n", "smooth-lines", s_scale,
-                   drawing ? "draws strips" : asked ? "is on and draws squares" : "is off");
     return ok;
 }
 

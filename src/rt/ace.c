@@ -1052,6 +1052,21 @@ void ace_set_ssaa_effective(int factor, const char *reason) {
     }
 }
 
+void ace_set_lines_scale(int render_scale) {
+    if (!g_ace_on || !s_req.lines) return;
+    if (render_scale < 2) {
+        ace_feature_unavailable(ACE_FEATURE_LINES, s_confirmed[ACE_FEATURE_LINES]
+            ? "the render scale was changed to 1x" : "the render scale is 1x");
+        return;
+    }
+    if (s_unavailable[ACE_FEATURE_LINES][0]) {
+        s_unavailable[ACE_FEATURE_LINES][0] = '\0';
+        s_eff.lines = s_req.lines;
+        fprintf(stderr, "ACE_MODE: lines smooth (as asked, at this render scale)\n");
+    }
+    s_confirmed[ACE_FEATURE_LINES] = 1;
+}
+
 static size_t words_add(char *out, size_t cap, size_t used, const char *word) {
     int n = snprintf(out + used, used < cap ? cap - used : 0, "%s%s",
                      used ? " \xC2\xB7 " : "", word);

@@ -374,6 +374,10 @@ void ace_set_af_effective(int af, const char *reason);
  * less marks supersampling unavailable with `reason`. The request itself, after a lower factor (a
  * change of render scale, #3391), ends that record. Does nothing unless ssaa was asked for. */
 void ace_set_ssaa_effective(int factor, const char *reason);
+/* The render scale the renderer draws at, for lines=smooth, which smooths only above 1x
+ * (ENHANCEMENT_CONTRACT.md 10.27): at 1x the part is unavailable, above it on. The scale can change in
+ * a run (#3391), so this may be called again. Does nothing unless lines=smooth was asked for. */
+void ace_set_lines_scale(int render_scale);
 /* The active features in words, joined by " \xC2\xB7 " ("16x filtering \xC2\xB7 crisp keyboard"),
  * for the pause menu caption and the launch notice. Empty with Ace off. */
 size_t ace_feature_words(char *out, size_t cap);

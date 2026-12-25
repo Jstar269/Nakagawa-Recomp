@@ -1413,6 +1413,28 @@ static void cell_switch(void) {
         ace_finish();
         CHECK(ace_effective()->lines == 1 && ace_report_json(json, sizeof(json)) > 0 &&
               strstr(json, "\"lines\": \"smooth\"") != NULL, "a confirmed lines=smooth stays on:\n%s", json);
+        /* The render scale can change while the game runs (contract 10.25): at 1x nothing is smoothed and
+           the run says so; above it the part is on, and named, again. */
+        CHECK(ace_init_spec(lines_line, "") == 1, "lines=smooth in a run that starts at 1x");
+        ace_set_lines_scale(1);
+        CHECK(ace_effective()->lines == 0 && ace_feature_words(words, sizeof(words)) == 0 &&
+              ace_report_json(json, sizeof(json)) > 0 && strstr(json, "the render scale is 1x") != NULL,
+              "at 1x it is off and not named ('%s'):\n%s", words, json);
+        ace_set_lines_scale(2);
+        CHECK(ace_effective()->lines == 1 && ace_feature_words(words, sizeof(words)) > 0 &&
+              strcmp(words, "smooth lines") == 0 && ace_report_json(json, sizeof(json)) > 0 &&
+              strstr(json, "\"lines\": \"smooth\"") != NULL && strstr(json, "the render scale is 1x") == NULL,
+              "a change to 2x turns it on and names it ('%s'):\n%s", words, json);
+        ace_set_lines_scale(1);
+        ace_finish();
+        CHECK(ace_effective()->lines == 0 && ace_report_json(json, sizeof(json)) > 0 &&
+              strstr(json, "the render scale was changed to 1x") != NULL,
+              "a run that ends at 1x says that it was above it before:\n%s", json);
+        CHECK(ace_init_spec(k_good, "") == 1, "a run without the part");
+        ace_set_lines_scale(2);
+        ace_set_lines_scale(1);
+        CHECK(ace_effective()->lines == 0 && ace_report_json(json, sizeof(json)) > 0 && strstr(json, "render scale") == NULL,
+              "a change of scale turns on and names nothing that was not asked for:\n%s", json);
         CHECK(ace_init_spec(lines_line, "") == 1, "lines=smooth again");
         ace_finish();
         CHECK(ace_effective()->lines == 0 && ace_report_json(json, sizeof(json)) > 0 &&

@@ -523,8 +523,9 @@ static void test_display_rows(void) {
     nk_ui_destroy(ui);
 
     {
-        static const struct { int w; int h; float scale; } sizes[] = {
-            {960, 600, 1.0f}, {1280, 800, 1.0f}, {1920, 1200, 1.5f}
+        static const struct { int w; int h; float scale; bool running; } sizes[] = {
+            {960, 600, 1.0f, false}, {1280, 800, 1.0f, false}, {1920, 1200, 1.5f, false},
+            {960, 600, 1.0f, true}, {1280, 800, 1.0f, true}, {1920, 1200, 1.5f, true}
         };
         for (size_t s = 0; s < sizeof(sizes) / sizeof(sizes[0]); ++s) {
             NkUi *fit = overlay_ui(sizes[s].w, sizes[s].h, sizes[s].scale);
@@ -538,6 +539,7 @@ static void test_display_rows(void) {
             int bar_top = sizes[s].h - (int)(NK_UI_PROMPT_BAR_HEIGHT * sizes[s].scale + 0.5f);
             int edge = (int)(NK_UI_SAFE_AREA_MIN * sizes[s].scale + 0.5f);
             if (fit == NULL) continue;
+            full.running = sizes[s].running;   /* the same rows in a room (#5853) */
             full.fullscreen = 2;
             full.pacing = 1 + NK_OVERLAY_PACING_UNCAPPED;
             full.render_scale = 4;
@@ -590,6 +592,48 @@ static void test_display_rows(void) {
                       "the Dump textures row is shown whole on every window as the Settings page opens");
             }
             nk_ui_destroy(fit);
+        }
+    }
+    {
+        /* A window too low for every row, at 150%: the page scrolls, and the row that has the focus is
+           whole, its longest description too, over a paused game and over a running one. */
+        static const char refused[] = NK_UI_EN_OVERLAY_SETTINGS_RENDER_SCALE_FAILED;
+        for (int round = 0; round < 4; ++round) {
+            const float scale = 1.5f;
+            const int w = 1280, h = 720;
+            const int edge = (int)(NK_UI_SAFE_AREA_MIN * scale + 0.5f);
+            const int bar_top = h - (int)(NK_UI_PROMPT_BAR_HEIGHT * scale + 0.5f);
+            const bool dump = round >= 2;
+            const NkUiId focus = dump ? NK_OVERLAY_ID_TEXDUMP : NK_OVERLAY_ID_RENDER_SCALE;
+            /* overlay_quick.c part_id(row, 1) and (row, 2): the row's label and description. */
+            const NkUiId label = NK_UI_ID(NK_UI_ID_SCREEN_OVERLAY, 0x002100u + (dump ? 5u : 6u) * 0x40u + 1u);
+            NkUi *low = overlay_ui(w, h, scale);
+            NkOverlayModel full = base_model((float)w / scale, (float)h / scale);
+            NkOverlayState st;
+            const NkUiDrawList *list = NULL;
+            if (low == NULL) continue;
+            full.running = round % 2 != 0;
+            full.fullscreen = full.pacing = full.ace_readout = full.texdump = 2;
+            full.render_scale = 4;
+            full.render_scale_saved = true;
+            full.render_scale_note = full.running ? refused : NULL;
+            full.texdump_saved = 1000000u;
+            full.texdump_stopped = "the run's dump budget is used up";
+            memset(&st, 0, sizeof(st));
+            nk_overlay_open(&st, NK_OVERLAY_OPEN_USER);
+            nk_overlay_go(&st, NK_OVERLAY_SCREEN_SETTINGS, focus);
+            for (int frame = 0; frame < 6; ++frame) {
+                nk_ui_begin(low, (double)frame);
+                (void)nk_overlay_frame(low, &st, &full);
+                list = nk_ui_end(low);
+            }
+            CHECK(list != NULL && nk_ui_focused(low) == focus &&
+                      list_shows_whole(list, label, edge, bar_top) &&
+                      list_shows_whole(list, label + 1u, edge, bar_top),
+                  "the row with the focus is whole in a low window at 150%");
+            CHECK(dump || frame_has_text(low, &st, &full, full.running ? refused : "Saved for this game."),
+                  "its description is not cut");
+            nk_ui_destroy(low);
         }
     }
 }
