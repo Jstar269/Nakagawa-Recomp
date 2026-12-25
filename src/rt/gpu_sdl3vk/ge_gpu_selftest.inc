@@ -7442,7 +7442,7 @@ static uint32_t msp_list(const MspCell *c) {
  * level after level, or in through mode a sprite of one level. One pixel in two hundred may
  * differ in red and green, where the two renderers' coordinates round apart at a texel's edge. Above 1x the
  * device pixel read back samples beside the guest pixel's centre, so there only the level is compared. */
-#define MSH_TEX  0x08800000u               /* level L at MSH_TEX + L * 0x40000 */
+#define MSH_TEX  0x08600000u               /* level L at MSH_TEX + L * 0x40000 */
 #define MSH_CLUT 0x08300000u
 #define MSH_BUFW 1024u                     /* every level's buffer width, in texels */
 typedef struct MshCell {
