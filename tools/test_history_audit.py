@@ -261,73 +261,135 @@ class TestHistoryAudit(unittest.TestCase):
                 history_audit.get_repository_baseline(root),
             )
 
-    def test_literal_prefilters_agree_with_their_regexes(self):
-        # Fast path: each _has_* prefilter, which skips a regex unless a literal every
-        # match contains is present. Slow path: the named regex alone. Seeds match each
-        # signature in several letter cases, and seeded random edits add near-misses and
-        # the characters whose case folding is special (dotless i, long s, Kelvin sign).
-        # Every verdict must agree, and both outcomes must occur for every signature.
-        import random
+    def _signature_seeds(self):
+        """Each signature, with texts that match its pattern, at least one per branch of the pattern."""
         bs = chr(92)
-        seeds = [
-            "ghp_" + "A" * 36, "github_pat_" + "B" * 80, "sk_live_" + "C" * 24, "AKIA" + "D" * 16,
-            "gho_" + "E" * 36, "ghs_" + "F" * 36, "github_pat_" + "B" * 82, "sk_live_" + "C" * 99,
-            "C:" + bs + "Users" + bs + "someone" + bs + "notes",
-            "C:" + bs * 2 + "Users" + bs * 2 + "someone" + bs * 2 + "notes",
-            "C:" + bs * 2 + "Windows" + bs * 2 + "Temp" + bs * 2 + "x",
-            "C:" + bs + "Documents and Settings" + bs + "someone" + bs + "x",
-            "/ho" + "me/someone/x", "/Us" + "ers/someone/x", "/mnt/c/Us" + "ers/someone/x",
-            bs + bs + "server" + bs + "share",
-            "~/One" + "Drive - Contoso", "/tm" + "p/build", "/var/tm" + "p/build",
-            "C:" + bs + "AppData" + bs + "Local" + bs + "Temp" + bs + "x",
-            "github.com/Jstar269/nakagawa-recomp-history-private", "HST_PGD_VKEY_HEX",
-            "private save baseline", "private trace capture", "private dump evidence",
+        begin = "-----BE" + "GIN "
+        key_body = "MIIEowIBAAKCAQEAx7Vq9kZ3mQ8Jf2pL0sYtWn4cB6dHgR1u"
+        pem, token = history_audit.SECRETS
+        windows, posix, unc, cloud, temp = history_audit.LOCAL_PATHS
+        root, = history_audit.private_root_signatures(("Q:/" + "synth-kiosk",))
+        share, = history_audit.private_root_signatures((bs * 2 + "Kiosk" + bs + "skis",))
+        return [
+            (pem, [begin + kind + "PRIVATE KEY-----" + gap + key_body
+                   for kind in ("", "RSA ", "EC ", "OPENSSH ", "DSA ", "ENCRYPTED ")
+                   for gap in ("\n", "\r\n", " \t\n\n", "\nAES\u2003\n\n")]),
+            (token, ["gh" + kind + "_" + "Ab3" * 12 for kind in "oprsu"]
+             + ["github" + "_pat_" + "B" * 80, "sk" + "_live_" + "C" * 24, "AKI" + "A" + "D4" * 8]),
+            (windows, ["C:" + bs + "Us" + "ers" + bs + "x", "z:" + bs * 2 + "Us" + "ers" + bs * 2 + "x",
+                       "C:" + bs * 3 + "Documents and Settings" + bs * 2 + "x"]),
+            (posix, ["/ho" + "me/x", "/Us" + "ers/x", "/mnt/c/Us" + "ers/x"]),
+            (unc, [bs * 2 + "Server-1.a_b" + bs + "s", bs * 3 + "n" + bs + "s"]),
+            (cloud, ["One" + "Drive", "One" + "Drive - Contoso"]),
+            (temp, ["/tm" + "p/x", "/var/tm" + "p/x", "C:" + bs + "Windows" + bs + "Te" + "mp" + bs + "x",
+                    "C:" + bs * 2 + "a" + bs * 2 + "AppData" + bs * 2 + "Local" + bs * 2 + "Te" + "mp" + bs * 2 + "x"]),
+            (history_audit.PRIVATE_REPO, ["github.com/" + "Jstar269/nakagawa-recomp-" + "history-private"]),
+            (history_audit.PRIVATE_VOCABULARY,
+             ["HST" + "_PGD_VKEY", "HST" + "_PGD_VKEY_HEX"]
+             + ["private" + separator + word for separator in "_ -" for word in
+                ("save baseline", "trace\u2003\nidentity", "dumppath", "save location", "trace hash",
+                 "dump capture", "save evidence")]),
+            (root, ["Q:/synth-kiosk", "Q:" + bs + "synth-kiosk", "Q:" + bs * 2 + "synth-kiosk"]),
+            (share, [bs * 2 + "Kiosk" + bs + "skis", "/kiosk/skis"]),
         ]
-        checks = {
-            "api token": (lambda t, low: history_audit._has_api_token(t),
-                          history_audit.API_TOKEN_PATTERN),
-            "windows path": (lambda t, low: history_audit._has_windows_user_path(t),
-                             history_audit.WINDOWS_USER_PATH),
-            "cloud folder": (lambda t, low: history_audit._has_onedrive_path(t, low),
-                         history_audit.ONEDRIVE_PATH),
-            "temp path": (lambda t, low: history_audit._has_temp_path(t, low),
-                          history_audit.TEMP_PATH),
-            "private repo": (lambda t, low: history_audit._has_private_repo_url(t),
-                             history_audit.PRIVATE_REPO_URL),
-            "vocabulary": (lambda t, low: history_audit._has_private_operational_vocabulary(t, low),
-                           history_audit.PRIVATE_OPERATIONAL_VOCABULARY),
-        }
-        rng = random.Random(20261009)
-        alphabet = "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789 -_./:" + bs + chr(10)
-        special = "\u0131\u0130\u017f\u212a\u212b\u00df\u1e9e"
-        corpus = []
-        for seed in seeds:
-            corpus += [seed, seed.upper(), seed.lower()]
-            for _ in range(150):
-                text = list(seed)
-                for _ in range(rng.randint(1, 3)):
-                    op = rng.random()
-                    if op < 0.4 and text:
-                        index = rng.randrange(len(text))
-                        if rng.random() < 0.3:
-                            text[index] = rng.choice(special + alphabet)
+
+    def test_letter_forms_are_every_character_that_ignorecase_folds_to_ascii(self):
+        # The needles are ASCII and lowercase. For each ASCII character, every character of
+        # Unicode that a case-insensitive pattern accepts for it must fold to its lowercase.
+        import re
+        everything = "".join(map(chr, [*range(0xD800), *range(0xE000, 0x110000)]))
+        special = set()
+        for code in range(128):
+            accepted = re.findall(re.escape(chr(code)), everything, re.IGNORECASE)
+            self.assertIn(chr(code), accepted)
+            for form in accepted:
+                self.assertEqual(history_audit._fold_case(form.encode("utf-8")), chr(code).lower().encode("ascii"),
+                                 f"{form!r} is accepted for {chr(code)!r}")
+            special.update(form for form in accepted if not form.isascii())
+        self.assertEqual(special, {form for form, _ in history_audit.ASCII_LETTER_FORMS})
+
+    def test_no_needle_misses_a_letter_case_its_pattern_accepts(self):
+        # One character at a time, every seed is written in every form that folds to it, and
+        # then in capitals and in small letters: the verdict must be the pattern's alone.
+        import re
+        forms = {code: {chr(code), chr(code).lower(), chr(code).upper()} for code in range(128)}
+        for form, letter in history_audit.ASCII_LETTER_FORMS:
+            forms[letter[0]].add(form)
+            forms[letter.upper()[0]].add(form)
+        for signature, seeds in self._signature_seeds():
+            for seed in seeds:
+                self.assertIsNotNone(signature.pattern.search(seed), f"the seed must match: {seed!r}")
+                variants = [seed, seed.upper(), seed.lower()]
+                variants += [seed[:at] + form + seed[at + 1:] for at, char in enumerate(seed)
+                             for form in forms.get(ord(char), ())]
+                if signature.pattern.flags & re.IGNORECASE:
+                    variants.append(seed.lower().replace("i", "\u0131").replace("s", "\u017f").replace("k", "\u212a"))
+                    variants.append(seed.lower().replace("i", "\u0130"))
+                for text in variants:
+                    self.assertEqual(signature.found_in(history_audit.Content(text.encode("utf-8"))),
+                                     signature.pattern.search(text) is not None, f"{text!r}")
+
+    def test_needles_agree_with_their_patterns_on_edited_text_and_bytes(self):
+        # Seeded random edits add near-misses, line breaks, the letters whose case folding is
+        # special and bytes that are not UTF-8. found_in must give the verdict of the pattern
+        # on the decoded text, and both verdicts must occur for every signature.
+        import random
+        rng = random.Random(20261224)
+        alphabet = "abikmsuABIKMSU019 -_./:\n\r\t" + chr(92) * 3
+        special = "\u0131\u0130\u017f\u212a\u212b\u00df\u1e9e\u0085\u2028\ufffd"
+        for number, (signature, seeds) in enumerate(self._signature_seeds()):
+            verdicts = set()
+            for seed in seeds:
+                for _ in range(150):
+                    text = list(rng.choice(("", "x", " ", "\u00e9", "\n")) + seed + rng.choice(("", "x", "\n")))
+                    for _ in range(rng.randint(0, 3)):
+                        at = rng.randrange(len(text))
+                        edit = rng.random()
+                        if edit < 0.3:
+                            text[at] = rng.choice(special + alphabet)
+                        elif edit < 0.6:
+                            text[at] = text[at].swapcase()
+                        elif edit < 0.8 and len(text) > 1:
+                            del text[at]
                         else:
-                            text[index] = text[index].swapcase()
-                    elif op < 0.7 and text:
-                        del text[rng.randrange(len(text))]
-                    else:
-                        text.insert(rng.randint(0, len(text)), rng.choice(special + alphabet))
-                corpus.append("".join(text))
-        for name, (prefilter, pattern) in checks.items():
-            verdicts = []
-            for text in corpus:
-                lowered = text.lower()
-                fast = prefilter(text, lowered)
-                slow = pattern.search(text) is not None
-                verdicts.append(slow)
-                self.assertEqual(fast, slow, f"{name}: {text!r}")
-            self.assertIn(True, verdicts, f"{name}: the corpus must contain matches")
-            self.assertIn(False, verdicts, f"{name}: the corpus must contain near-misses")
+                            text.insert(at, rng.choice(special + alphabet))
+                    data = "".join(text).encode("utf-8")
+                    # Enough clean text around a stray byte that the blob still counts as text.
+                    at = rng.randrange(len(data) + 1)
+                    stray = data[:at] + rng.choice((b"\xe9", b"\xc5", b"\xe2\x84", b"\xff")) + data[at:] + b" " * 99
+                    for blob in (data, stray):
+                        expected = signature.pattern.search(blob.decode("utf-8", errors="replace")) is not None
+                        verdicts.add(expected)
+                        self.assertEqual(signature.found_in(history_audit.Content(blob)), expected, f"{blob!r}")
+                    binary = b"\0\xff" + data
+                    self.assertEqual(
+                        signature.found_in(history_audit.Content(binary)),
+                        signature.in_binary and signature.pattern.search(binary.decode("latin-1")) is not None,
+                        f"{binary!r}")
+            self.assertEqual(verdicts, {True, False}, f"signature {number} needs matches and near-misses")
+
+    def test_a_private_root_outside_ascii_has_no_needle(self):
+        # Bytes lowercase only ASCII letters, so a capital E acute in a root would never be
+        # found through a needle that spells it.
+        signature, = history_audit.private_root_signatures(("Q:/\u00c9tude",))
+        for text, expected in (("see q:/\u00e9tude/x", True), ("see Q:/\u00c9TUDE", True), ("Q:/etude", False)):
+            self.assertIs(signature.found_in(history_audit.Content(text.encode("utf-8"))), expected, text)
+
+    def test_the_payload_test_rules_out_no_base64_or_whitespace_character(self):
+        import string
+        allowed = string.ascii_letters + string.digits + "+/="
+        for code in range(256):
+            char = chr(code)
+            ruled_out = history_audit.NOT_BASE64.search(bytes([code])) is not None
+            self.assertEqual(ruled_out, code < 128 and char.isprintable() and not char.isspace() and char not in allowed,
+                             f"{char!r}")
+        # Whitespace of every kind, in any place, does not hide a payload.
+        payload = b"QUJD" * (256 * 1024)
+        for gap in ("\x1c", "\x0b", "\u0085", "\u2003", "\u2028"):
+            data = payload[:9] + gap.encode("utf-8") + payload[9:] + gap.encode("utf-8")
+            self.assertIn("HISTORICAL_BLOB_ENCODED_PAYLOAD", [f.code for f in self._blob_findings_bytes(data)])
+        for data in (payload[:-1], payload + b"-", payload + b"\xc3\xa9"):
+            self.assertNotIn("HISTORICAL_BLOB_ENCODED_PAYLOAD", [f.code for f in self._blob_findings_bytes(data)])
 
     def test_each_content_signature_is_still_found_through_the_prefilters(self):
         # End to end, the audit must still report each signature from a committed blob.
@@ -568,7 +630,8 @@ class TestHistoryAudit(unittest.TestCase):
         }
         for label, token in tokens.items():
             with self.subTest(token=label):
-                self.assertTrue(history_audit._has_api_token("value " + token + "\n"))
+                self.assertTrue(history_audit._has_any(
+                    history_audit.SECRETS, history_audit.Content(("value " + token + "\n").encode())))
                 self.assertIn("HISTORICAL_BLOB_SECRET",
                               [f.code for f in self._blob_findings("key " + token + "\n")])
                 finding = history_audit.HistoryFinding("DEFINITE_SECRET", "X", "c", "p", "saw " + token)
@@ -835,8 +898,8 @@ class TestHistoryAudit(unittest.TestCase):
             f.code for f in self._blob_findings_bytes(
                 b'{"private_roots": ["Q:/nsynth"]}\n',
                 name=history_audit.POLICY_PATH.as_posix(), private_roots=roots)])
-        patterns = history_audit.private_root_patterns(roots)
-        self.assertEqual(len(patterns), 1, "both spellings of one root are one pattern")
+        signatures = history_audit.private_root_signatures(roots)
+        self.assertEqual(len(signatures), 1, "both spellings of one root are one signature")
 
     def test_canonical_private_roots_reach_the_blob_scan(self):
         with tempfile.TemporaryDirectory() as tmp:
