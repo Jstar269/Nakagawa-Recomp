@@ -960,8 +960,10 @@ HANDLER_METADATA: dict[str, HandlerMetadata] = {
         "evidence": [
             "tests/native/hle_thread_selftest.c:test_umd_io_console_model",
             "docs/HARDWARE_ORACLE.md (PSP-UMDIO-001: io-dopen-0000..0005)",
+            "PSPAutotests tests/io/directory/directory.expected (recorded on a PSP): a missing folder, named relative to the current one, answers 0x80010002",
+            "tests/native/hle_thread_selftest.c:test_ms0_unified_namespace",
         ],
-        "limitation": "the measured cells establish results and close outcomes for six fixed UMD/disc path calls only; directory contents/order, MS0 paths and general error precedence remain unmeasured (#341)",
+        "limitation": "the measured cells establish results and close outcomes for six fixed UMD/disc path calls only, and the recording a missing Memory Stick folder; a missing folder on another device and a name that is a file answer an unmeasured error, and directory contents/order and general error precedence remain unmeasured (#341)",
     },
     "h_CreateThread": {
         "status": "partial",
