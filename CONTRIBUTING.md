@@ -398,7 +398,11 @@ A changed file under `src/` or `tests/native/` selects the test modules whose te
 `tools/` helper's they import. A few modules are not selected whole (`SOURCE_TEST_EXCLUSIONS` in
 `tools/contrib_check.py`), because their paths are samples or because they take long. Of these, each class
 that names the file still runs, unless `SAMPLE_PATH_CLASSES` lists it. A module left out for its time is
-printed with the readers left to hosted CI. A test that opens a file without naming it is not selected.
+printed with the readers left to hosted CI.
+
+Two kinds of quick test run for a file they do not name: one that lists its folder (`TREE_READER_TESTS`), and,
+for a file that another source includes, one that names that source and starts a compiler, if it is measured
+at `INCLUDE_READER_SECONDS` or less. Any other test that opens a file without naming it is not selected.
 
 A change to prose documents is narrowed the same way, by a separate list in the review
 (`document_drop`). The prose documents are `AGENTS.md`, `CONTRIBUTING.md` and `README.md` at the top
