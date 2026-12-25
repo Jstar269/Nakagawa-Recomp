@@ -1533,6 +1533,8 @@ static PlayerUiAction draw_page_case(NkUi *ui, FlowCase which) {
         fixture.status_rgba = 0xDBB024FFu;
         fixture.library_status_detail = "Built by an older Nakagawa. It still plays; rebuild "
                                         "it to use this version's fixes.";
+        fixture.older_save_detail = "Saved by the older Nakagawa on September 30, 2026. Open "
+                                    "the game's Saves page to bring it in.";
         fixture.rebuild_offered = true;
         fixture.ace_shown = true;
         fixture.ace_label = ace ? "Play mode: Ace"
@@ -19378,6 +19380,28 @@ static void test_rebuild_prompt_reminder_and_banner(void) {
         CHECK(strstr(dump, "Built by an older Nakagawa. Rebuild for the latest fixes.") != NULL,
               "the package card gives the label");
         CHECK(nk_ui_focused(ui) == PLAYER_UI_ID_TITLE_PRIMARY, "PLAY keeps the default focus");
+        CHECK(strstr(dump, "SAVE TO BRING IN") == NULL, "no older save, no hint");
+        /* #5919: a save to bring in has its own heading and sentence, one after the other, and
+           the build keeps its own. */
+        title.older_save_detail = "Saved by the older Nakagawa on December 15, 2025.";
+        for (int frame = 0; frame < 2; ++frame) {
+            nk_ui_begin(ui, 0.0);
+            (void)player_ui_screen_title(ui, &detail);
+            (void)end_frame(ui);
+        }
+        (void)dump_frame(ui, dump, sizeof(dump));
+        {
+            const char *heading = strstr(dump, "SAVE TO BRING IN");
+            const char *sentence = strstr(dump, title.older_save_detail);
+            CHECK(heading != NULL && sentence != NULL && heading < sentence,
+                  "the save's heading stands over its sentence");
+            CHECK(strstr(dump, "OLDER BUILD") != NULL &&
+                      strstr(dump, "Built by an older Nakagawa. Rebuild for the latest fixes.") !=
+                          NULL,
+                  "the build's heading and sentence stay");
+            CHECK(nk_ui_focused(ui) == PLAYER_UI_ID_TITLE_PRIMARY, "PLAY still has the focus");
+        }
+        title.older_save_detail = NULL;
         title.rebuild_offered = false;
         for (int frame = 0; frame < 2; ++frame) {
             nk_ui_begin(ui, 0.0);
