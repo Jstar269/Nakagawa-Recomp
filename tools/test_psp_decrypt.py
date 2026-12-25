@@ -1350,6 +1350,9 @@ class TestBuiltinTables(unittest.TestCase):
         for name in ("psar_updater_key", "psar_demangle_key"):
             self.assertFalse(arrays[name] in self.values.values(), name)
         lists = arrays["psar_list_keys"]
+        # The archives here are sealed with the same table, so only this notices a changed byte.
+        self.assertEqual(hashlib.sha256(lists).hexdigest(),
+                         "26f497a94fff197bb058f5d48d21062d814740c861f826f48a1466fddbdd65a0")
         self.assertFalse([name for name, value in self.values.items()
                           if any(lists[at:at + 16] == value or lists[at:at + 8] in value
                                  for at in range(0, len(lists), 16))])
@@ -2902,9 +2905,13 @@ class TestPsarFonts(unittest.TestCase):
         fonts = {"kr0.pgf": psar_pgfs()["kr0.pgf"]}
         archive, _ = synthetic_psar(psar_font_entries(fonts))
         revision_three = archive[:4] + bytes([3]) + archive[5:]
-        self.assert_result(self.run_fonts(revision_three + bytes(16)), "PSAR_FONT_PARTIAL", ok=True)
-        self.assert_fonts(fonts)
-        self.assert_result(self.run_fonts(revision_three + bytes(17)), "PSAR_FONT_FORMAT")
+        # What follows the declared end says nothing about the records, whatever its length.
+        for extra in (4, 16, 17, 2048):
+            with self.subTest(extra=extra):
+                self.data = self.folder / f"extra{extra}"
+                self.assert_result(self.run_fonts(revision_three + b"\xff" * extra), "PSAR_FONT_PARTIAL", ok=True)
+                self.assert_fonts(fonts)
+        self.assert_result(self.run_fonts(revision_three[:-1]), "PSAR_FONT_FORMAT")
 
     def test_disc_updater_has_separate_bare_and_pbp_inputs(self):
         fonts = {"jpn0.pgf": psar_pgfs()["jpn0.pgf"]}
@@ -3111,6 +3118,38 @@ class TestPsarFonts(unittest.TestCase):
         self.assert_result(self.run_fonts(psar), "PSAR_FONT_PARTIAL", ok=True)
         self.assert_fonts(common | model, version=b"3.71")
 
+    def test_a_font_in_both_groups_is_taken_once_and_the_later_one_counts(self):
+        from tools.test_font_provisioning import latin_strike_pgf
+
+        first = psar_pgfs()["ltn0.pgf"]
+        other = latin_strike_pgf("Nakagawa Other Glyphs", 9 * 64)
+
+        def group(name: bytes, pgf: bytes) -> list[tuple[bytes, bytes, int]]:
+            return [(entry.replace(b"com:", name), *rest)
+                    for entry, *rest in psar_named_entries({"ltn0.pgf": pgf}, b"3.71", grouped=True)
+                    if entry.startswith(b"com:")]
+
+        common, model = group(b"com:", first), group(b"01g:", other)
+        for case, entries, kept, noted in (
+                ("same", common + group(b"01g:", first), first, False),
+                ("model later", common + model, other, True),
+                ("common later", model + common, first, True)):
+            with self.subTest(case=case):
+                self.data = self.folder / case
+                psar, _ = synthetic_psar(entries, version=b"3.71")
+                run = self.run_fonts(psar)
+                self.assert_result(run, "PSAR_FONT_PARTIAL", ok=True)
+                self.assertEqual("ltn0.pgf is in two groups" in run.stderr, noted)
+                self.assert_fonts({"ltn0.pgf": kept}, version=b"3.71")
+        self.data = self.folder / "refused"
+        for case, entries in (("twice in one group", common + model + model[-1:]),
+                              ("by number and by path", common + psar_font_entries({"ltn0.pgf": first})),
+                              ("by path and by number", psar_font_entries({"ltn0.pgf": first}) + model)):
+            with self.subTest(case=case):
+                psar, _ = synthetic_psar(entries, version=b"3.71")
+                self.assert_result(self.run_fonts(psar), "PSAR_FONT_NAME")
+                self.assertFalse(self.data.exists())
+
     def test_a_file_list_that_is_not_understood_stops_the_import(self):
         pgf = psar_pgfs()["ltn0.pgf"]
         version = b"6.61"
@@ -3161,15 +3200,25 @@ class TestPsarFonts(unittest.TestCase):
 
     def test_the_last_payload_may_run_past_the_declared_records(self):
         fonts = {"kr0.pgf": psar_pgfs()["kr0.pgf"]}
-        archive, _ = synthetic_psar(psar_font_entries(fonts))
-        for name, extra in (("font", []), ("skipped", [(b"flash0:/data/other.bin", bytes(64), 64)])):
-            with self.subTest(last=name):
-                self.data = self.folder / name
-                archive, _ = synthetic_psar(psar_font_entries(fonts) + extra)
-                short = archive[:8] + struct.pack("<I", len(archive) - 16) + archive[12:]
-                self.assert_result(self.run_fonts(short), "PSAR_FONT_PARTIAL", ok=True)
-                self.assert_fonts(fonts)
-                self.assert_result(self.run_fonts(short[:-1]), "PSAR_FONT_FORMAT")
+        for name, extra in (("font", []), ("skipped", [(b"flash0:/data/other.bin", bytes(300), 300)])):
+            archive, spans = synthetic_psar(psar_font_entries(fonts) + extra)
+            start, end = list(spans.values())[-1]
+
+            def declaring(length: int, archive=archive) -> bytes:
+                return archive[:8] + struct.pack("<I", length) + archive[12:]
+
+            for past in sorted({8, 16, 48, min(256, end - start - 1), end - start - 1}):
+                with self.subTest(last=name, past=past):
+                    self.data = self.folder / f"{name}{past}"
+                    self.assert_result(self.run_fonts(declaring(end - past)), "PSAR_FONT_PARTIAL", ok=True)
+                    self.assert_fonts(fonts)
+                    self.assert_result(self.run_fonts(declaring(end - past) + bytes(48)),
+                                       "PSAR_FONT_PARTIAL", ok=True)
+            self.data = self.folder / f"{name}-refused"
+            # Not past the file, and not a payload that begins where the records have ended.
+            self.assert_result(self.run_fonts(declaring(end - 16)[:-1]), "PSAR_FONT_FORMAT")
+            self.assert_result(self.run_fonts(declaring(start)), "PSAR_FONT_FORMAT")
+            self.assertFalse(self.data.exists())
 
     def test_the_second_record_may_state_its_unpadded_size(self):
         fonts = {"kr0.pgf": psar_pgfs()["kr0.pgf"]}
@@ -3387,6 +3436,10 @@ class TestPsarFontReadAndPublishBoundaries(unittest.TestCase):
                 with self.subTest(version=version, encrypted=seal is not None):
                     self.assertEqual(read, set(opened))
                     self.assertGreater(len(spans), 6)
+                    # Nor is anything behind the declared end.
+                    self.data = self.folder / f"{version.decode()}-{seal is not None}-behind"
+                    run = self.run_pbp(pbp + bytes(40), NK_PSAR_FORBID_READ=f"{len(pbp)}:{len(pbp) + 40}")
+                    self.assertEqual(run.returncode, 0, run.stdout + run.stderr)
 
     def test_failures_before_commit_restore_the_old_cache(self):
         pgfs = psar_pgfs()

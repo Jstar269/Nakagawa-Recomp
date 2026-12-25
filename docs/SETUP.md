@@ -1197,7 +1197,8 @@ reads updaters up to version 6.61 ([#5341](https://github.com/Jstar269/nakagawa-
 a newer one with its version (`PSAR_FONT_VERSION`). Old updaters, up to about 3.52, give each file's path. Newer ones
 number their files and name them in encrypted file lists: `com:00000` and `01g:00000`, or `00001` in the last form.
 The importer opens only those lists, one per group, and then only the files a list names as one of the fonts.
-Every PSP model gets the same fonts, so it never opens another model's list. A list that needs a key Nakagawa
+Every PSP model gets the same fonts, so it never opens another model's list. A font that both groups have is
+taken once; if the two differ, the later one in the archive counts and the log says so. A list that needs a key Nakagawa
 does not carry stops the import with that key's tag (`PSAR_FONT_DECODE`). Please report the tag: it is not
 private. Only synthetic archives have been tested. No real updater is confirmed.
 

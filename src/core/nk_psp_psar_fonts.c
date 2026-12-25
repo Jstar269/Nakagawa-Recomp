@@ -33,7 +33,7 @@ enum { DESCRIPTION = 0x110, OVERHEAD = 0x150, LIST_MAX_BYTES = 1024 * 1024 };
 /* The file lists the reader opens. A newer updater numbers its files, in groups
  * ("com:00004") or flat ("00004"), and names them in a list. Every model has the
  * same fonts, so the common group and the first model's lists are enough. */
-enum { LIST_COMMON, LIST_FIRST_MODEL, LIST_FLAT, LIST_COUNT };
+enum { LIST_COMMON, LIST_FIRST_MODEL, LIST_FLAT, LIST_COUNT, DIRECT_PATHS = LIST_COUNT, GROUP_COUNT };
 
 #define NO_NUMBER 0xffffffffu
 
@@ -60,6 +60,7 @@ typedef struct {
     int list_key;                                      /* the version's file-list key */
     bool listed[LIST_COUNT];
     uint32_t number[LIST_COUNT][NK_FONT_PSP_FONT_COUNT]; /* a font's file number, or NO_NUMBER */
+    bool taken[GROUP_COUNT][NK_FONT_PSP_FONT_COUNT];     /* the font was read from that group */
     NkPsarFontResult *result;
 } Archive;
 
@@ -230,8 +231,7 @@ static bool read_index(Archive *a, char version[5]) {
         return refuse_version(a, NULL);
     uint32_t total = nk_read_le32(header + 8);
     if (total < sizeof(header) + DESCRIPTION || total > a->end - start) return malformed(a);
-    uint64_t padding = a->end - start - total;
-    if (padding != 0 && padding != 16 && padding != 32) return malformed(a);
+    /* What follows the declared length is not read and says nothing about the records. */
     a->limit = a->end;
     a->end = start + total;
     if (read_at(a->file, a->pos + 16, marker, sizeof(marker))) return malformed(a);
@@ -442,12 +442,14 @@ static bool short_name(const char *name, int *list, uint32_t *number) {
     return !name[5];
 }
 
-/* What a record holds, from its name and size alone: *index is a font, *list a file list to
- * open. Neither means the payload is skipped unread. */
-static bool identify(Archive *a, const uint8_t *desc, uint32_t expanded, int *index, int *list) {
+/* What a record holds, from its name and size alone: *index is a font of *group, *list a file
+ * list to open. Neither means the payload is skipped unread. */
+static bool identify(Archive *a, const uint8_t *desc, uint32_t expanded, int *index, int *group,
+                     int *list) {
     const char *name = (const char *)desc + 4;
     const char *end = memchr(name, 0, 0xfc);
     *index = *list = -1;
+    *group = DIRECT_PATHS;
     if (!end || end == name || strchr(name, '\\') || strstr(name, "..") ||
         strstr(name, "//") || strstr(name, "/./")) return bad_name(a);
     for (const char *p = end; p < name + 0xfc; ++p)
@@ -457,18 +459,19 @@ static bool identify(Archive *a, const uint8_t *desc, uint32_t expanded, int *in
      * group, or 1 in the flat form, where that is the first model's list. Every other number,
      * a further list's or the boot loader's, is skipped unless an opened list gave it to a font. */
     uint32_t number;
-    int group;
-    if (short_name(name, &group, &number)) {
-        if (group < 0 || !expanded) return true; /* another model's file, or a directory */
-        if (number == (group == LIST_FLAT ? 1u : 0u)) {
-            if (a->listed[group]) return bad_name(a);
-            *list = group;
+    int short_group;
+    if (short_name(name, &short_group, &number)) {
+        *group = short_group;
+        if (*group < 0 || !expanded) return true; /* another model's file, or a directory */
+        if (number == (*group == LIST_FLAT ? 1u : 0u)) {
+            if (a->listed[*group]) return bad_name(a);
+            *list = *group;
             return true;
         }
-        if (!a->listed[group])
+        if (!a->listed[*group])
             return refuse(a->result, "PSAR_FONT_LAYOUT", "This updater does not list files by path");
         for (int i = 0; i < NK_FONT_PSP_FONT_COUNT; ++i)
-            if (a->number[group][i] == number) *index = i;
+            if (a->number[*group][i] == number) *index = i;
         return true;
     }
 
@@ -498,23 +501,40 @@ static bool identify(Archive *a, const uint8_t *desc, uint32_t expanded, int *in
     return true;
 }
 
+/* The font `index` of `group`, which becomes the holder's. The common group and the first model's
+ * may each have one of that name: then the later one in the archive counts, as when both are
+ * unpacked to one place. Twice in one group, or by two forms of name, is refused. */
+static bool keep_font(Archive *a, FontData *font, FontData *held, int group, int index) {
+    for (int other = 0; other < GROUP_COUNT; ++other)
+        if (a->taken[other][index] && (other == group || other > LIST_FIRST_MODEL || group > LIST_FIRST_MODEL)) {
+            free(font->bytes);
+            return bad_name(a);
+        }
+    if (held->bytes && (held->size != font->size || memcmp(held->bytes, font->bytes, font->size)))
+        fprintf(stderr, "[FONTS] %s is in two groups of the updater with different contents; "
+                        "the later one is used\n", font_names[index]);
+    free(held->bytes);
+    *held = *font;
+    a->taken[group][index] = true;
+    return true;
+}
+
 static bool walk(Archive *a, FontData fonts[NK_FONT_PSP_FONT_COUNT]) {
     memset(a->number, 0xff, sizeof(a->number));
     while (a->pos < a->end) {
         uint8_t desc[DESCRIPTION];
-        int index, list;
+        int index, group, list;
         if (!description(a, desc)) return false;
         if (nk_read_le32(desc + 0x100)) return malformed(a);
         uint32_t extent = nk_read_le32(desc + 0x104);
         uint32_t expanded = nk_read_le32(desc + 0x108);
-        if (!identify(a, desc, expanded, &index, &list)) return false;
+        if (!identify(a, desc, expanded, &index, &group, &list)) return false;
         /* The last payload of some updaters runs past the declared end, but not past the file. */
-        if (extent > a->end - a->pos && extent <= a->limit - a->pos) a->end = a->pos + extent;
+        if (a->pos < a->end && extent > a->end - a->pos && extent <= a->limit - a->pos) a->end = a->pos + extent;
         if (index < 0 && list < 0) {
             if (!take(a, NULL, extent)) return false;
             continue;
         }
-        if (list < 0 && fonts[index].bytes) return bad_name(a);
         /* The decoded payload cap excludes the encrypted header and padding. */
         uint32_t cap = list < 0 ? NK_FONT_PGF_MAX_BYTES : LIST_MAX_BYTES;
         uint32_t max_extent = a->encrypted ? OVERHEAD + ((cap + 15u) & ~15u) : cap;
@@ -523,13 +543,20 @@ static bool walk(Archive *a, FontData fonts[NK_FONT_PSP_FONT_COUNT]) {
         uint8_t *compressed;
         uint32_t size;
         if (!block(a, extent, 0, &compressed, &size)) return false;
-        FontData text = {0};
-        FontData *out = list < 0 ? &fonts[index] : &text;
-        bool inflated = inflate_record(compressed, size, expanded, out);
+        FontData out = {0};
+        bool inflated = inflate_record(compressed, size, expanded, &out);
         free(compressed);
-        bool ok = inflated && (list < 0 || open_list(a, list, &text));
-        free(text.bytes);
-        if (!ok) return inflated ? false : decode_failed(a);
+        if (!inflated) {
+            free(out.bytes);
+            return decode_failed(a);
+        }
+        if (list < 0) {
+            if (!keep_font(a, &out, &fonts[index], group, index)) return false;
+            continue;
+        }
+        bool listed = open_list(a, list, &out);
+        free(out.bytes);
+        if (!listed) return false;
     }
     return true;
 }

@@ -123,7 +123,7 @@ message and code, and puts both in the developer log.
 | `PSAR_FONT_FORMAT` | decrypt, player | A disc directory record, PBP, archive, record or declared size is malformed, truncated or outside the supported bounds. |
 | `PSAR_FONT_LAYOUT` | decrypt, player | The updater gives neither direct paths nor a file list ahead of its numbered files. The reader will not try other payloads as file lists. |
 | `PSAR_FONT_MEMORY` | decrypt, player | The reader could not allocate space for a bounded record. |
-| `PSAR_FONT_NAME` | decrypt, player | A record name is unsafe, ambiguous, duplicated or resembles a system font without matching it exactly, or a file list gives a font's number twice. |
+| `PSAR_FONT_NAME` | decrypt, player | A record name is unsafe, ambiguous, duplicated or resembles a system font without matching it exactly, or a font or its number comes twice in one group. |
 | `PSAR_FONT_NONE` | decrypt, player | No named font passed both the PGF and script checks. |
 | `PSAR_FONT_NO_UPDATER` | decrypt, player | The disc lookup found no updater file at the required path. |
 | `PSAR_FONT_READ_FAILED` | decrypt, player | The selected file could not be opened or sized. |

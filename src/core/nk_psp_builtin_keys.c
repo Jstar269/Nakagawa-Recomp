@@ -18,6 +18,9 @@
  * (30ac244e064748164c2ea4a135a597761aa1ab63), ext/libkirk/kirk_engine.c: kirk16_key
  * and keyvault row 0x3A, which console-bound DRM BB (MAC and cipher type 2) needs with
  * the user's own Fuse ID. No console value is in this file.
+ * Added 2026-12-25 (#5341) from the same revision, Core/Util/PSARUnpack.cpp (Copyright (c) 2026-
+ * PPSSPP Project, GPL-2.0-or-later): the DES keys and initial vectors of kTableKeys, for the
+ * Experimental updater fonts only.
  * Modified for this project: written as C data in one table, recipes that
  * share a tag merged into one entry, and these entries left out (each named
  * in src/core/PROVENANCE.md):
