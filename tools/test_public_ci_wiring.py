@@ -6919,10 +6919,11 @@ class CiRunHarness(unittest.TestCase):
     HEAVY = frozenset({"python_tools", "native_tools", "linux_gcc16", "linux_arm64", "android_build",
                        "windows_runtime", "windows_installer", "coverage_upload", "guest_fixtures"})
     #: Routed like a heavy job, but only on the nightly schedule and a manual run, so it never holds
-    #: back a pull request's or a landing batch's verdict (c_coverage, docs/CI.md "Coverage";
-    #: android_emulator, "Android emulator smoke").
-    NIGHTLY = frozenset({"c_coverage", "android_emulator"})
+    #: back a pull request's or a landing batch's verdict (c_coverage, docs/CI.md "Coverage").
+    NIGHTLY = frozenset({"c_coverage"})
     NIGHTLY_EVENTS = frozenset({"schedule", "workflow_dispatch"})
+    #: The same for a job that also waits for another job's files (docs/CI.md, "Android emulator smoke").
+    NIGHTLY |= {"android_emulator"}
     LIGHT = QUICK | LIGHT_ONLY
     FULL = QUICK | FULL_ONLY
     JOBS = QUICK | LIGHT_ONLY | frozenset(QUICK_ROUTED) | FULL_ONLY | HEAVY | NIGHTLY

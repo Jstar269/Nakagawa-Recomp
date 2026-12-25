@@ -3109,6 +3109,14 @@ class AndroidDeviceTestRunnerTests(unittest.TestCase):
         library = json.loads((payload / "Nakagawa" / "library.json").read_text(encoding="utf-8"))
         self.assertEqual(library["games"], [{"disc_id": "ULUS99998", "is_experimental": True, "iso_path":
                                              f"/data/user/0/{runner.APP_ID}/files/Nakagawa/game.iso"}])
+        # A question of the first start would take the smoke's Enter, and some begin on Yes. The launcher
+        # keeps each answer as <name>_asked, so a new question fails here until the payload answers it.
+        settings = json.loads((payload / "Nakagawa" / "config" / "settings.json").read_text(encoding="utf-8"))
+        kept = (ROOT / "src" / "player" / "player_state.c").read_text(encoding="utf-8")
+        questions = set(re.findall(r'\\"(\w+_asked)\\": %s', kept))
+        self.assertLessEqual({"nickname_asked", "update_question_asked"}, questions)
+        self.assertEqual({name: settings.get(name) for name in questions}, dict.fromkeys(questions, True))
+        self.assertNotIn("check_updates_at_start", settings)
 
     def test_app_smoke_imports_plays_and_sees_the_first_frame(self) -> None:
         """The whole route, with a launcher that is slow to take the first presses, a file picker that

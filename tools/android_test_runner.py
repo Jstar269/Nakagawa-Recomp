@@ -261,7 +261,8 @@ INSTALL_SECONDS = 600
 def write_smoke_payload(out: Path, user_root: Path, export: Path, iso: Path, disc_id: str) -> None:
     """The folder ``app-smoke`` puts into the app, from a PC data folder and the export that Build
     for Android wrote for one of its games: ``Nakagawa/`` (the game in the library, its profile and
-    disc image, and settings with the first start's nickname question answered) and
+    disc image, and settings in which every question of a first start is answered, the one about
+    newer versions with No) and
     ``package-import/`` (the export's two folders, as its user copies them)."""
     player = out / PLAYER_FOLDER
     (player / "config").mkdir(parents=True)
@@ -273,7 +274,7 @@ def write_smoke_payload(out: Path, user_root: Path, export: Path, iso: Path, dis
         raise RunnerError(f"{user_root} does not hold {disc_id} once")
     (player / "library.json").write_text(json.dumps(library), encoding="utf-8")
     (player / "config" / "settings.json").write_text(
-        json.dumps({"schema_version": 2, "nickname_asked": True}), encoding="utf-8")
+        json.dumps({"schema_version": 2, "nickname_asked": True, "update_question_asked": True}), encoding="utf-8")
     shutil.copytree(user_root / "experimental" / disc_id, player / "experimental" / disc_id)
     for folder in ("packages", "title-input-identities"):
         shutil.copytree(export / folder / disc_id, out / INBOX_FOLDER / folder / disc_id)

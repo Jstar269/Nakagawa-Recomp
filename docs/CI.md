@@ -64,7 +64,7 @@ beside them), make 23, a fifth and a sixth Python shard (#3166) make 25, and ins
 Windows-runtime changes add one path-gated Windows installer job. The nightly schedule and a manual
 run add the informational C coverage job (`c_coverage`): 27 jobs in all, with the installer job
 they also run. The Linux arm64 canary (`linux_arm64`, [#3444](https://github.com/Jstar269/nakagawa-recomp/issues/3444))
-makes 28, and the Android emulator smoke (`android_emulator`), nightly and manual only, makes 29. Nothing was dropped and no
+makes 28. Nothing was dropped and no
 command changed; jobs were merged and their steps run one after another. Three things differ in
 when or how a step runs, and none of them skips a step
 where it ran before:
@@ -79,6 +79,9 @@ where it ran before:
   for the export step no more.
 - The profile-zero steps' `python3` is the job's CPython 3.15.3, not the runner image's own;
   `guest_fixtures` keeps that Python setup.
+
+The nightly schedule and a manual run start one job more than that sum says, the Android emulator smoke
+(`android_emulator`, [described below](#android-emulator-smoke)).
 
 The jobs:
 
