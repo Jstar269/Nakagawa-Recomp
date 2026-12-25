@@ -1163,8 +1163,8 @@ class _StandInWindows:
         #: What happens at the n-th moment, before and after each call out of the check.
         self.moment = 0
         self.at: dict[int, Callable[[], None]] = {}
-        #: The uninstaller was started and has not deleted anything yet.
-        self.uninstalling = False
+        #: The shortcuts that the running Setup or uninstaller is about to delete, wherever they came from.
+        self.deletes: list[Path] = []
         #: Ctrl+C the next time the uninstaller is started.
         self.stop_uninstall = False
         self.temp = root / "temp"
@@ -1218,12 +1218,19 @@ class _StandInWindows:
     def run(self, command: list[str], **_options: Any) -> subprocess.CompletedProcess[str]:
         self.commands.append(command)
         program = Path(command[0])
-        self.uninstalling = program.name == "unins000.exe" and not self.running
+        if program.name == "unins000.exe" and not self.running:
+            self.deletes = [self.link(self.start_menu), *([self.link(self.desktop)] if self.made_desktop else [])]
         with self.outside():
             code = self._uninstall(program.parent) if program.name == "unins000.exe" else self._setup(
                 self.packages[program.name], command)
-            self.uninstalling = False
+            self.deletes = []
         return subprocess.CompletedProcess(command, code, "", "")
+
+    def _make_icon(self, shortcut: Path, copy: Path, *app_id: str) -> None:
+        """As Inno's Setup: it deletes the .lnk, .pif and .url of that name, then writes the .lnk."""
+        for ending in (".lnk", ".pif", ".url"):
+            shortcut.with_suffix(ending).unlink(missing_ok=True)
+        self.write_shortcut(shortcut, copy, *app_id)
 
     def _other_copys(self, shortcut: Path, folder: Path) -> bool:
         if not shortcut.is_file():
@@ -1251,13 +1258,16 @@ class _StandInWindows:
                 return 1
         if refuse:
             return 7
+        unasked = self.fault == "unchecked replaces" or (self.fault == "unasked" and not desktop.exists())
+        on_desktop = (task and self.fault != "task ignored") or unasked
+        self.deletes = [self.link(self.start_menu), *([desktop] if on_desktop else [])]
+        self._now()  # Setup has looked for another copy's shortcut and now copies the files, which takes seconds
         self._copy(package, folder)
         self.entry = folder
-        self.write_shortcut(self.link(self.start_menu), folder)
-        unasked = self.fault == "unchecked replaces" or (self.fault == "unasked" and not desktop.exists())
-        if (task and self.fault != "task ignored") or unasked:
+        self._make_icon(self.link(self.start_menu), folder)
+        if on_desktop:
             made_for = folder.parent / "other-copy" if self.fault == "wrong target" else folder
-            self.write_shortcut(desktop, made_for, *([""] if self.fault == "no identity" else []))
+            self._make_icon(desktop, made_for, *([""] if self.fault == "no identity" else []))
             self.made_desktop = True
         return 0
 
@@ -1285,9 +1295,12 @@ class _StandInWindows:
             (folder / name).unlink(missing_ok=True)
         (folder / build_installer.SUMS_NAME).unlink()
         (folder / "unins000.exe").unlink()
-        self.link(self.start_menu).unlink(missing_ok=True)
+        gone = [self.link(self.start_menu)]
         if (self.made_desktop and self.fault != "uninstall leaves it") or self.fault == "uninstall removes another's":
-            self.link(self.desktop).unlink(missing_ok=True)
+            gone.append(self.link(self.desktop))
+        for shortcut in gone:
+            for ending in (".lnk", ".pif"):
+                shortcut.with_suffix(ending).unlink(missing_ok=True)
         self.made_desktop = False
         self.entry = None
         return 0
@@ -1395,6 +1408,50 @@ class DesktopShortcutTests(unittest.TestCase):
         self.assertEqual(windows.commands, [], "nothing was started")
         self.assertEqual(self._left(windows), [mine])
 
+    def test_every_file_that_setup_would_delete_stops_the_check(self) -> None:
+        """Setup deletes a .pif and a .url of the shortcut's name too: a web shortcut that has been there for months."""
+        for place in ("desktop", "start_menu"):
+            for ending in (".lnk", ".pif", ".url"):
+                with self.subTest(place=place, ending=ending):
+                    windows = self._stand_in(f"{place}{ending}")
+                    mine = windows.link(getattr(windows, place)).with_suffix(ending)
+                    mine.write_bytes(b"the person's own")
+                    code, _, err = self._check(windows)
+                    self.assertEqual(code, 1)
+                    self.assertTrue(err.startswith(f"INSTALLER_VERIFY_REFUSED: already on this PC: {mine};"), err)
+                    self.assertEqual((mine.read_bytes(), windows.commands), (b"the person's own", []))
+                    self.assertEqual(self._left(windows), [mine])
+        windows = self._stand_in("other-names")  # what Setup leaves alone is no reason to refuse
+        others = [windows.start_menu / "Nakagawa Recomp.txt", windows.desktop / "Nakagawa Recomp 2.lnk"]
+        for path in others:
+            path.write_bytes(b"other")
+        self.assertEqual(self._check(windows)[0], 0)
+        self.assertEqual(self._left(windows), others)
+
+    def test_an_installed_copy_stops_the_check(self) -> None:
+        windows = self._stand_in("installed")
+        windows.entry = installed = self.root / "Programs" / "Nakagawa"
+        code, _, err = self._check(windows)
+        self.assertEqual((code, windows.commands, windows.entry), (1, [], installed))
+        self.assertTrue(err.startswith("INSTALLER_VERIFY_REFUSED: already on this PC: the installer's uninstall entry;"), err)
+
+    def test_a_shortcut_put_back_never_replaces_a_newer_one(self) -> None:
+        place = self.root / "place"
+        place.mkdir()
+        link = place / "Nakagawa Recomp.lnk"
+        link.write_bytes(b"first")
+        with unittest.mock.patch.object(stage_install, "read_shortcut_target", return_value=""):
+            own = verify_installer.CheckedShortcut(link, self.root / "temp")
+            with verify_installer._others_kept((own,)):
+                link.unlink()
+            self.assertEqual(link.read_bytes(), b"first")
+            with verify_installer._others_kept((own,)):
+                link.write_bytes(b"newer")
+                # Even one that a look just before the write would miss.
+                missed = unittest.mock.patch.object(Path, "exists", return_value=False)
+                missed.start()
+                self.addCleanup(missed.stop)
+            self.assertEqual(link.read_bytes(), b"newer")
 
     def _stand_in(self, name: str, **options: Any) -> _StandInWindows:
         root = self.root / name
@@ -1413,8 +1470,8 @@ class DesktopShortcutTests(unittest.TestCase):
         (persons_copy / "bin" / "nakagawa_player.exe").write_bytes(b"player")
         moments = self._moments()
         self.assertGreater(moments, 20)
-        # The one gap: a person who writes over the check's own shortcut while Inno's uninstaller runs, which deletes
-        # that name. Counted here, so that it can't grow.
+        # The gap: a shortcut that appears while Setup or its uninstaller runs, which delete that name themselves
+        # before they write or remove their own. No check can prevent it. Counted here, so that it can't grow.
         gaps = []
         for place in ("desktop", "start_menu"):
             for moment in range(1, moments + 1):
@@ -1423,7 +1480,7 @@ class DesktopShortcutTests(unittest.TestCase):
                     theirs = windows.link(getattr(windows, place))
 
                     def appear(w: _StandInWindows = windows, link: Path = theirs, at: str = place) -> None:
-                        if w.uninstalling and link.exists():
+                        if link in w.deletes:
                             gaps.append(at)
                         else:  # also in the place of the check's own one, where that is there at the time
                             w.write_shortcut(link, persons_copy)
@@ -1442,8 +1499,8 @@ class DesktopShortcutTests(unittest.TestCase):
                     self.assertEqual(Path(windows.read(theirs, "target")).parents[1], persons_copy)
                     self.assertEqual(self._left(windows), [theirs])
                     self.assertIsNone(windows.entry)
-        # The Desktop's planted one is never the uninstaller's, but it counts here too.
-        self.assertEqual(gaps, ["desktop"] * 2 + ["start_menu"] * 2)
+        # The task's install and its uninstall; in the Start menu all three installs and both uninstalls.
+        self.assertEqual(gaps, ["desktop"] * 2 + ["start_menu"] * 5)
 
     def test_a_stopped_check_leaves_nothing(self) -> None:
         def stop() -> None:

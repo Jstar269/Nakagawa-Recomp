@@ -508,15 +508,16 @@ exactly the added and changed files. It also checks the optional Desktop shortcu
 up: with the task selected, Setup stops when a Desktop shortcut of that name starts the other copy; without the task,
 that shortcut stays as it is through an install and its uninstall. The upgrade then selects the task with no such
 shortcut there: Setup makes one that starts the installed player, and the uninstall removes it. The check refuses to
-run where a `Nakagawa Recomp` shortcut in the Start menu or on the Desktop, or the installer's uninstall entry,
-already exists. The delete routines themselves (the uninstall box's and the upgrade's) are checked on temporary folders
+run where a `Nakagawa Recomp` shortcut (`.lnk`, `.pif` or `.url`) in the Start menu or on the Desktop, or the
+installer's uninstall entry, already exists. The delete routines themselves (the uninstall box's and the upgrade's) are checked on temporary folders
 with junctions, symbolic links and a read-only file by `RealProbeTests` in `tools/test_installer.py`, which the hosted
 `windows_installer` job runs.
 
-The check removes only what it or its Setup made. A shortcut of that name that appears while it runs is left there and
-named, and the check fails. After a check that was interrupted, look for the shortcut in the Start menu and on the
-Desktop and for the uninstall entry, or throw the environment away: Setup can go on for a moment after Ctrl+C, and a
-closed window cleans up nothing.
+The check itself removes only what it or its Setup made. A shortcut of that name that appears while the check runs is
+left there and named, and the check fails. The exception is one that appears while Setup or its uninstaller runs: they
+delete that name themselves, and the check can't prevent it. After a check that was interrupted, look for the shortcut
+in the Start menu and on the Desktop and for the uninstall entry, or throw the environment away: Setup and its
+uninstaller can go on for a moment after Ctrl+C, and a closed window cleans up nothing.
 
 Before publishing a release that carries the installer, the owner does these checks with the release candidate's
 `Setup.exe`, in the same throwaway account, Windows Sandbox or virtual machine (they need the uninstall page, which a

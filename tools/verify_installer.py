@@ -35,14 +35,16 @@ alone on any folder that holds ``bin/``, such as an unzipped release: it install
 
 WARNING: it plants and removes marker files in the real ``%LOCALAPPDATA%\\Nakagawa`` folders, and writes the real
 per-user uninstall entry, Start-menu shortcut and Desktop shortcut while it runs, because the installer uses those
-places and not an environment variable. It only adds and removes its own files: a shortcut that appears at one of
-these places while it runs, and is not its own, is left there and named. But never run it where real Nakagawa data
-lives: use a throwaway Windows user account, Windows Sandbox or a virtual machine (the hosted CI job runs it on a
-fresh runner). If an installer under test ever deleted that data on a silent uninstall, this check would be the one
-that lost it.
+places and not an environment variable. The check itself only adds and removes its own files: a shortcut that appears
+at one of these places while it runs, and is not its own, is left there and named. The Setup it starts, and that one's
+uninstaller, are Inno's: they delete a shortcut of that name (``.lnk``, ``.pif``; Setup ``.url`` too) that appears
+while they run, and the check can't prevent it. So never run it where real Nakagawa data lives: use a throwaway
+Windows user account, Windows Sandbox or a virtual machine (the hosted CI job runs it on a fresh runner). If an
+installer under test ever deleted that data on a silent uninstall, this check would be the one that lost it.
 
-It refuses to run when a shortcut of the name it tests, in the Start menu or on the Desktop, or the installer's
-uninstall entry already exists, so a PC with an installed copy keeps it. Windows only; nothing here uses the network.
+It refuses to run when a shortcut of the name it tests (``.lnk``, ``.pif`` or ``.url``), in the Start menu or on the
+Desktop, or the installer's uninstall entry already exists, so a PC with an installed copy keeps it. Windows only;
+nothing here uses the network.
 
     python tools/verify_installer.py --installer <setup.exe> --package-dir <unpacked ZIP> [--iscc <ISCC.exe>]
         [--start-disc <disc.iso>]
@@ -255,6 +257,11 @@ SELECT_DESKTOP_TASK = "/TASKS=desktopicon"
 PREPARE_REFUSED = 7
 
 
+#: What Setup deletes beside a shortcut before it writes the .lnk: the same name with each of these endings (Inno's
+#: Projects/Src/Setup.Install.pas, CreateAnIcon; the uninstaller deletes the first two).
+SETUP_DELETES = (".lnk", ".pif", ".url")
+
+
 class CheckedShortcut:
     """A shortcut's place that this check and the Setup it runs write to, with what they put there.
 
@@ -333,8 +340,8 @@ def _others_kept(shortcuts: Iterable[CheckedShortcut]) -> Iterator[None]:
         yield
     finally:
         for path, data in others.items():
-            if not path.exists():
-                path.write_bytes(data)
+            with contextlib.suppress(FileExistsError), path.open("xb") as output:
+                output.write(data)
 
 
 def desktop_shortcut_problem(desktop: Path, player: Path) -> str:
@@ -634,11 +641,15 @@ def verify_installer(installer: Path, package_dir: Path, *, shortcut_name: str =
     start_menu = stage_install.start_menu_folder()
     shortcut = start_menu / f"{shortcut_name}.lnk"
     desktop = stage_install.desktop_folder() / f"{shortcut_name}.lnk"
-    if shortcut.exists() or desktop.exists() or _hkcu_key_exists():
+    in_the_way = [str(path) for link in (shortcut, desktop) for path in map(link.with_suffix, SETUP_DELETES)
+                  if path.exists()]
+    if _hkcu_key_exists():
+        in_the_way.append("the installer's uninstall entry")
+    if in_the_way:
         raise build_installer.InstallerError(
-            f"INSTALLER_VERIFY_REFUSED: {shortcut}, {desktop} or the installer's uninstall entry already exists on "
-            "this PC; the check would replace and then remove it. Run it in a throwaway Windows user account, "
-            "Windows Sandbox or a virtual machine with no installed copy")
+            f"INSTALLER_VERIFY_REFUSED: already on this PC: {', '.join(in_the_way)}; the check, or the Setup it runs, "
+            "would replace or remove it. Run it in a throwaway Windows user account, Windows Sandbox or a virtual "
+            "machine with no installed copy")
     local = os.environ.get("LOCALAPPDATA")
     if not local:
         raise build_installer.InstallerError("INSTALLER_VERIFY_REFUSED: LOCALAPPDATA is not set")
