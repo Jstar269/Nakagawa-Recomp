@@ -61,6 +61,7 @@
 typedef struct PlayerRun PlayerRun;
 typedef struct PlayerAchHttpJob PlayerAchHttpJob;
 static void player_achievements_settings_action(PlayerRun *run, PlayerUiSettingsOp op);
+static void player_go_offline(PlayerRun *run, bool on);
 static void player_achievements_prepare_launch(PlayerRun *run, PlayerLaunchWork *work);
 static void player_achievements_stop_channel(PlayerRun *run);
 static void player_achievements_end_frames(PlayerRun *run);
@@ -2106,6 +2107,7 @@ static void player_update_start(PlayerApp *app, PlayerUpdateJobKind kind) {
     char data_dir[NK_MAX_PATH];
     char log_dir[NK_MAX_PATH];
     if (s_update_job != NULL) return;   /* one step at a time */
+    if (app->settings.go_offline && kind != PLAYER_UPDATE_JOB_INSTALL) return;
     if (kind != PLAYER_UPDATE_JOB_CHECK) {
         /* A copy the Windows installer put in place updates through the next Setup, never a ZIP. */
         NkUpdateError refused;
@@ -2205,7 +2207,11 @@ static void player_update_poll(PlayerApp *app) {
     if (!job->ok) {
         player_dev_log_add(app, "update", "%s: %s%s%s", job->error.code, job->error.message,
                            job->error.detail[0] ? " Transport: " : "", job->error.detail);
-        if (job->kind == PLAYER_UPDATE_JOB_CHECK && app->update.from_start) {
+        if (app->settings.go_offline && job->kind != PLAYER_UPDATE_JOB_INSTALL) {
+            /* Ended by Go offline: no failure, and the page is as it was before the click. */
+            app->update.phase = job->kind == PLAYER_UPDATE_JOB_CHECK ? PLAYER_UPDATE_IDLE
+                                                                     : PLAYER_UPDATE_AVAILABLE;
+        } else if (job->kind == PLAYER_UPDATE_JOB_CHECK && app->update.from_start) {
             /* The check at start never shows a failure; Check for updates does. */
             app->update.phase = PLAYER_UPDATE_IDLE;
         } else {
@@ -2308,7 +2314,8 @@ static void player_news_failed(PlayerApp *app, NkNewsStatus status) {
 
 static void player_news_start(PlayerApp *app) {
     /* A build with no transport makes no request and logs no unreachable network (#5061). */
-    if (!app->news_available || !app->settings.online_news || app->news_state != NK_NEWS_IDLE ||
+    if (!app->news_available || !app->settings.online_news || app->settings.go_offline ||
+        app->news_state != NK_NEWS_IDLE ||
         app->news_job) {
         return;
     }
@@ -2495,6 +2502,10 @@ static void player_cheat_db_close(PlayerApp *app) {
 
 static void player_cheat_db_start(PlayerApp *app, PlayerCheatDbJobKind kind) {
     if (s_cheat_db_job || app->cheat_db.picking) return;
+    if (app->settings.go_offline && kind != PLAYER_CHEAT_DB_IMPORT) {
+        player_app_set_view(app, VIEW_CHEAT_DB);
+        return;
+    }
     PlayerCheatDbJob *job = (PlayerCheatDbJob *)calloc(1, sizeof(*job));
     if (job) {
         job->kind = kind;
@@ -2689,6 +2700,10 @@ static int SDLCALL player_adhoc_list_thread_main(void *userdata) {
 /* The picker opened, or Refresh: the list is downloaded only with Online play on. */
 static void player_online_play_list_start(PlayerApp *app, bool refresh) {
     PlayerAdhocListJob *job;
+    if (app->settings.go_offline) {
+        player_online_play_load_shipped(app, NK_UI_STR(SHARED_OFFLINE_REASON));
+        return;
+    }
     if (!player_app_online_play_consented(&app->settings)) {
         player_online_play_load_shipped(app, "Turn Online play on to download PPSSPP's "
                                              "current list.");
@@ -2735,7 +2750,9 @@ static void player_online_play_list_poll(PlayerApp *app) {
         if (*line) player_dev_log_add(app, "online play", "%s", line);
         line = end ? end + 1 : NULL;
     }
-    if (!player_app_online_play_consented(&app->settings)) {
+    if (app->settings.go_offline) {
+        player_online_play_load_shipped(app, NK_UI_STR(SHARED_OFFLINE_REASON));
+    } else if (!player_app_online_play_consented(&app->settings)) {
         /* Turned off while it downloaded: what came is not used. */
         player_online_play_load_shipped(app, "Turn Online play on to download PPSSPP's "
                                              "current list.");
@@ -3313,7 +3330,8 @@ static void player_ui_settings_apply(PlayerApp *app, PlayerUiSettingsOp op, size
             }
             break;
         case PLAYER_UI_SETTINGS_REFRESH_COVER_ART:
-            app->request_cover_art_refresh = true;
+            /* Offline, the covers it deletes could not come back. */
+            if (!app->settings.go_offline) app->request_cover_art_refresh = true;
             break;
         case PLAYER_UI_SETTINGS_DOWNLOAD_UPDATE:
             if (app->update.phase == PLAYER_UPDATE_AVAILABLE) {
@@ -3725,6 +3743,8 @@ static void player_ui_nk_apply_action(PlayerRun *run, PlayerApp *app,
             op == PLAYER_UI_SETTINGS_ACHIEVEMENTS_SUBMIT ||
             op == PLAYER_UI_SETTINGS_ACHIEVEMENTS_SIGN_IN_CANCEL) {
             player_achievements_settings_action(run, op);
+        } else if (op == PLAYER_UI_SETTINGS_TOGGLE_GO_OFFLINE) {
+            player_go_offline(run, !app->settings.go_offline);
         } else {
             player_ui_settings_apply(app, op, action->title_index, action->choice_index);
         }
@@ -5451,7 +5471,7 @@ static void player_cover_art_unlock_cache(PlayerCoverArt *cover_art) {
 static void player_cover_art_tick(PlayerApp *app, PlayerCoverArt *cover_art) {
     if (!app || !cover_art) return;
     player_cover_art_reap(cover_art);
-    if (!app->settings.download_cover_art) {
+    if (!app->settings.download_cover_art || app->settings.go_offline) {
         if (cover_art->job) {
             player_cover_art_retire(cover_art);
             for (int g = 0; g < app->game_count; g++) {
@@ -7157,6 +7177,7 @@ finished:
 static void player_achievements_sync_transport(PlayerRun *run) {
     SDL_SetAtomicInt(&run->achievements_transport_open,
                      run->app.settings.achievements_enabled &&
+                     !run->app.settings.go_offline &&
                      run->app.achievements_store_available &&
                      !run->achievements_shutting_down ? 1 : 0);
 }
@@ -7876,7 +7897,7 @@ static void player_achievements_start(PlayerRun *run) {
     if (!run) return;
     PlayerApp *app = &run->app;
     player_achievements_sync_transport(run);
-    if (!app->settings.achievements_enabled) return;
+    if (!app->settings.achievements_enabled || app->settings.go_offline) return;
     if (!app->achievements_store_available) {
         snprintf(app->achievements_status, sizeof app->achievements_status,
                  "Sign-in needs Windows Credential Manager, which this device doesn't have.");
@@ -8219,6 +8240,39 @@ static void player_achievements_settings_action(PlayerRun *run, PlayerUiSettings
     default:
         break;
     }
+}
+
+/* Go offline (#4959). On: nothing new starts (nk_offline, player_app_set_go_offline) and what is on
+   its way ends now. Off: each feature goes on by the player's own choices, with no click repeated. */
+static void player_go_offline(PlayerRun *run, bool on) {
+    PlayerApp *app = &run->app;
+    player_app_set_go_offline(app, on);
+    player_achievements_sync_transport(run);
+    if (!on) {
+        if (!run->achievements) {
+            /* It started offline. A UI regression run signs in only from its own files. */
+            if (run->interactive_window && (!player_ui_test_active(&run->ui_test) ||
+                                            player_ui_test_achievements_from_files())) {
+                player_achievements_start(run);
+            }
+        } else if (app->settings.achievements_enabled) {
+            nk_ach_set_online(run->achievements, true);
+            if (!app->achievements_signed_in && !run->achievements_login_pending)
+                player_achievements_sign_in_stored(run);
+        }
+        return;
+    }
+    package_http_end_all();
+    if (s_update_job && s_update_job->kind != PLAYER_UPDATE_JOB_INSTALL)
+        SDL_SetAtomicInt(&s_update_job->cancel, 1);
+    if (app->news_state == NK_NEWS_LOADING) player_news_clear(app);
+    if (s_cheat_db_job && s_cheat_db_job->kind != PLAYER_CHEAT_DB_IMPORT)
+        player_cheat_db_cancel_job(s_cheat_db_job);
+    player_counts_stop();
+    if (app->prerequisite_job_started || app->prerequisite_fetcher_started)
+        player_app_prereq_cancel(app);
+    /* A game's set stays loaded: its unlocks wait in the queue and are sent once online again. */
+    if (run->achievements) nk_ach_set_online(run->achievements, false);
 }
 
 /* A Linux or macOS install uses its earlier folders while the new one exists too (#324,
@@ -9646,7 +9700,7 @@ static void player_loop_start(PlayerRun *run) {
     app->enable_focus_handoff = run->interactive_window;
     player_ui_test_apply_update_settings(app);
     /* The one check at start, only when the user turned it on (off by default). */
-    if (app->settings.check_updates_at_start) {
+    if (app->settings.check_updates_at_start && !app->settings.go_offline) {
         app->update.from_start = true;
         player_update_start(app, PLAYER_UPDATE_JOB_CHECK);
     }
@@ -9967,7 +10021,7 @@ static void player_local_network_tick(PlayerRun *run) {
         player_host_ask_local_network();
         run->local_network_checked_ms = 0;
     }
-    if (!player_app_local_play_consented(&app->settings)) {
+    if (app->settings.go_offline || !player_app_local_play_consented(&app->settings)) {
         app->local_network_refused = false;
         run->local_network_checked_ms = 0;
         return;

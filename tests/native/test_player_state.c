@@ -38711,6 +38711,131 @@ int main(int argc, char **argv) {
             (void)remove(off_path);
         }
 
+        /* Go offline (#4959): off by default. On, no game is started online, nothing is asked for
+           and every choice stays as it was; off again, all of it is back, also after a restart. */
+        {
+            char boot_path[MAX_PATH_LEN];
+            char off_path[MAX_PATH_LEN + 32u];
+            static const char boot_suffix[] = ".boot-events.log";
+            const size_t settings_len = strlen(test_settings_path);
+            PlayerSettings chosen;
+            NkRuntimeConfig config;
+            assert(settings_len + sizeof(boot_suffix) <= sizeof(boot_path));
+            memcpy(boot_path, test_settings_path, settings_len);
+            memcpy(boot_path + settings_len, boot_suffix, sizeof(boot_suffix));
+            assert(nk_launch_adhoc_off_path(boot_path, off_path, sizeof(off_path)));
+            (void)remove(off_path);
+            write_text_file(test_settings_path,
+                "{\"schema_version\": 2, \"online_play\": true, \"online_play_server\": \"socom.cc\", "
+                "\"online_play_consent\": \"socom.cc\", \"online_play_consent_card\": 2, "
+                "\"online_news\": true, \"news_area_version\": 1, \"check_updates_at_start\": false, "
+                "\"nickname_asked\": true, \"discord_presence\": true, "
+                "\"achievements_enabled\": true, \"download_cover_art\": true}");
+            player_app_init(s_app2);
+            assert(player_app_load_settings(s_app2, test_settings_path) == NK_OK);
+            assert(!s_app2->settings.go_offline && !nk_offline());
+            s_app2->online_play_list_downloadable = true;
+            s_app2->active_view = VIEW_LIBRARY;
+            assert(player_app_update_question_visible(s_app2));
+            assert(player_app_online_counts_allowed(s_app2));
+            memset(&config, 0, sizeof(config));
+            player_app_apply_settings_to_session(&s_app2->settings, &config);
+            assert(config.online_play && config.online_play_name_mark && !config.offline);
+            chosen = s_app2->settings;
+
+            player_app_set_go_offline(s_app2, true);
+            assert(s_app2->settings.go_offline && nk_offline());
+            assert(!player_app_online_counts_allowed(s_app2));
+            assert(!player_app_update_question_visible(s_app2));
+            assert(player_app_go_offline_game_text(s_app2) == NULL);   /* no game runs */
+            assert(!nk_platform_file_exists(off_path));
+            player_app_apply_settings_to_session(&s_app2->settings, &config);
+            assert(config.offline && !config.online_play && !config.online_play_name_mark);
+            assert(!config.online_play_server[0] && !config.local_play_host[0]);
+            s_app2->settings.go_offline = false;
+            assert(memcmp(&chosen, &s_app2->settings, sizeof(chosen)) == 0);
+            s_app2->settings.go_offline = true;
+
+            /* The next start is offline before any feature can begin, with the choices kept. */
+            nk_offline_set(false);
+            player_app_init(s_app2);
+            nk_offline_set(false);
+            assert(player_app_load_settings(s_app2, test_settings_path) == NK_OK);
+            assert(s_app2->settings.go_offline && nk_offline());
+            assert(player_app_online_play_consented(&s_app2->settings) &&
+                   s_app2->settings.online_news && s_app2->settings.discord_presence &&
+                   s_app2->settings.achievements_enabled && s_app2->settings.download_cover_art);
+
+            /* The build tools' Download does nothing. */
+            s_app2->prerequisites.phase = PLAYER_PREREQ_CONSENT;
+            player_app_prereq_accept(s_app2, false);
+            assert(s_app2->prerequisites.phase == PLAYER_PREREQ_CONSENT);
+            s_app2->prerequisites.phase = PLAYER_PREREQ_IDLE;
+
+            s_app2->online_play_list_downloadable = true;
+            player_app_set_go_offline(s_app2, false);
+            assert(!nk_offline() && player_app_online_counts_allowed(s_app2));
+            player_app_apply_settings_to_session(&s_app2->settings, &config);
+            assert(config.online_play && strcmp(config.online_play_server, "socom.cc") == 0);
+            assert(player_app_load_settings(s_app2, test_settings_path) == NK_OK);
+            assert(!s_app2->settings.go_offline && !nk_offline());
+
+            /* A game that runs online is told to leave, and the page says so while it runs. One
+               that does not is left alone. */
+            snprintf(s_app2->boot_event_file_path, sizeof(s_app2->boot_event_file_path), "%s",
+                     boot_path);
+            s_app2->is_game_running = true;
+            s_app2->launch_session.config.online_play = false;
+            player_app_set_go_offline(s_app2, true);
+            assert(!nk_platform_file_exists(off_path) && !player_app_go_offline_game_text(s_app2));
+            player_app_set_go_offline(s_app2, false);
+            s_app2->launch_session.config.online_play = true;
+            player_app_set_go_offline(s_app2, true);
+            assert(nk_platform_file_exists(off_path));
+            assert(strcmp(player_app_go_offline_game_text(s_app2),
+                          NK_UI_STR(SETTINGS_GO_OFFLINE_GAME)) == 0);
+            s_app2->is_game_running = false;
+            assert(player_app_go_offline_game_text(s_app2) == NULL);
+            s_app2->is_game_running = true;
+            player_app_set_go_offline(s_app2, false);
+            assert(player_app_go_offline_game_text(s_app2) == NULL);
+            (void)remove(off_path);
+            /* It cannot be told: the page says what the player can do. */
+            s_app2->boot_event_file_path[0] = '\0';
+            player_app_set_go_offline(s_app2, true);
+            assert(strcmp(player_app_go_offline_game_text(s_app2),
+                          NK_UI_STR(SETTINGS_GO_OFFLINE_GAME_NOT_TOLD)) == 0);
+            player_app_set_go_offline(s_app2, false);
+            s_app2->is_game_running = false;
+            /* A game whose launch has begun finds the file before its first connection. */
+            snprintf(s_app2->boot_event_file_path, sizeof(s_app2->boot_event_file_path), "%s",
+                     boot_path);
+            s_app2->launch_session.config.online_play = false;
+            s_app2->launch_pending = true;
+            player_app_set_go_offline(s_app2, true);
+            assert(nk_platform_file_exists(off_path));
+            player_app_set_go_offline(s_app2, false);
+            s_app2->launch_pending = false;
+            (void)remove(off_path);
+
+            /* The file's value: only true and false are answers. A damaged one stays offline. */
+            static const struct { const char *text; bool offline; } k_stored[] = {
+                {"false", false}, {"true", true}, {"\"no\"", true}, {"0", true}, {"null", true}};
+            for (size_t i = 0; i < sizeof(k_stored) / sizeof(k_stored[0]); i++) {
+                char text[96];
+                snprintf(text, sizeof(text), "{\"schema_version\": 2, \"go_offline\": %s}",
+                         k_stored[i].text);
+                write_text_file(test_settings_path, text);
+                assert(player_app_load_settings(s_app2, test_settings_path) == NK_OK);
+                assert(s_app2->settings.go_offline == k_stored[i].offline &&
+                       nk_offline() == k_stored[i].offline);
+            }
+            /* The reserved network_mode, "offline" in every file, turns nothing off. */
+            write_text_file(test_settings_path, "{\"schema_version\": 2, \"network_mode\": \"offline\"}");
+            assert(player_app_load_settings(s_app2, test_settings_path) == NK_OK);
+            assert(!s_app2->settings.go_offline && !nk_offline());
+        }
+
         /* Local play (#4085, Experimental): off by default; only its card's TURN ON, for the
            exact address and role it names, turns it on; never with Online play; it persists
            with that answer, and a file on without it reads as off. */

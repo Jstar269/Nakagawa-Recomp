@@ -1318,7 +1318,38 @@ static void test_device_form(void) {
     CHECK(strcmp(nk_device_form_name(99), "unknown") == 0, "strcmp(nk_device_form_name(99), \"unknown\") == 0");
 }
 
+/* Go offline (#4959): a game started with SR_OFFLINE=1 is offline without a call; nothing else
+   the variable can hold is; and what the process sets itself is what counts from then on. */
+static void test_offline(void) {
+    static const struct { const char *value; bool offline; } inherited[] = {
+        {"1", true}, {"0", false}, {"", false}, {"true", false}, {"11", false}};
+    CHECK(!nk_offline(), "not offline when nothing said so");
+    for (size_t i = 0; i < sizeof(inherited) / sizeof(inherited[0]); i++) {
+#if defined(_WIN32) || defined(_WIN64)
+        (void)_putenv_s("SR_OFFLINE", inherited[i].value);
+#else
+        (void)setenv("SR_OFFLINE", inherited[i].value, 1);
+#endif
+        CHECK(nk_offline() == inherited[i].offline, inherited[i].value);
+    }
+    nk_offline_set(true);
+    CHECK(nk_offline(), "set: offline");
+#if defined(_WIN32) || defined(_WIN64)
+    (void)_putenv_s("SR_OFFLINE", "1");
+#else
+    (void)setenv("SR_OFFLINE", "1", 1);
+#endif
+    nk_offline_set(false);
+    CHECK(!nk_offline(), "set: online, whatever was inherited");
+#if defined(_WIN32) || defined(_WIN64)
+    (void)_putenv_s("SR_OFFLINE", "");
+#else
+    (void)unsetenv("SR_OFFLINE");
+#endif
+}
+
 int main(void) {
+    test_offline();
     test_device_form();
     test_path_joins();
     test_legacy_path_contracts();

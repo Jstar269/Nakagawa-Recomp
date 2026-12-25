@@ -1725,6 +1725,7 @@ void player_app_settings_init_default(PlayerSettings *settings) {
     settings->controller_name[0] = '\0';
     settings->controller_connected = false;
     settings->network_mode = NK_NETWORK_MODE_OFFLINE;
+    settings->go_offline = false;
     settings->online_news = false;
     settings->online_reports = false;
     settings->share_system_libraries = true;
@@ -2286,8 +2287,7 @@ static const char *player_settings_target(const PlayerApp *app, const char *file
     return resolved;
 }
 
-NkResult player_app_load_settings(PlayerApp *app, const char *file_path) {
-    if (!app) return NK_ERROR_GENERIC;
+static NkResult player_read_settings(PlayerApp *app, const char *file_path) {
     app->settings_newer_schema = false;
     app->settings_unreadable = false;
     int packs_dropped = 0;   /* "texture_packs" members not kept (texture_packs_read) */
@@ -2497,6 +2497,13 @@ NkResult player_app_load_settings(PlayerApp *app, const char *file_path) {
             bool value = false;
             if (node && nk_json_get_bool(node, &value)) *fields[k] = value;
         }
+    }
+
+    /* Go offline (#4959): a damaged value keeps the player offline. */
+    {
+        NkJsonNode *node = nk_json_obj_get(root, "go_offline");
+        bool value = false;
+        app->settings.go_offline = node && (!nk_json_get_bool(node, &value) || value);
     }
 
     /* Older players stored online_news before the feature asked for consent. */
@@ -2827,6 +2834,14 @@ NkResult player_app_load_settings(PlayerApp *app, const char *file_path) {
     return NK_OK;
 }
 
+NkResult player_app_load_settings(PlayerApp *app, const char *file_path) {
+    if (!app) return NK_ERROR_GENERIC;
+    const NkResult result = player_read_settings(app, file_path);
+    /* Before anything can connect: no feature starts until the settings are read. */
+    nk_offline_set(app->settings.go_offline);
+    return result;
+}
+
 /* Writes `"key": "value",` with the value escaped for JSON, as the library
  * file does: a Windows folder is full of backslashes. */
 static void player_settings_write_string(FILE *f, const char *key, const char *value) {
@@ -2971,6 +2986,7 @@ NkResult player_app_save_settings(const PlayerApp *app, const char *file_path) {
     fprintf(f, "  \"launcher_window_width\": %d,\n", app->settings.launcher_window_width);
     fprintf(f, "  \"launcher_window_height\": %d,\n", app->settings.launcher_window_height);
     fprintf(f, "  \"network_mode\": \"offline\",\n");
+    fprintf(f, "  \"go_offline\": %s,\n", app->settings.go_offline ? "true" : "false");
     fprintf(f, "  \"online_news\": %s,\n", app->settings.online_news ? "true" : "false");
     fprintf(f, "  \"news_area_version\": %d,\n", PLAYER_NEWS_AREA_VERSION);
     fprintf(f, "  \"online_reports\": %s,\n", app->settings.online_reports ? "true" : "false");
@@ -5213,7 +5229,7 @@ bool player_app_discord_activity(const PlayerApp *app, NkDiscordActivity *out) {
 
 void player_app_discord_tick(PlayerApp *app, uint64_t now_ms) {
     if (!app) return;
-    if (!app->settings.discord_presence || !nk_discord_available()) {
+    if (app->settings.go_offline || !app->settings.discord_presence || !nk_discord_available()) {
         player_app_discord_shutdown(app);
         return;
     }
@@ -5334,8 +5350,36 @@ void player_app_set_online_play(PlayerApp *app, bool on) {
     maybe_persist_settings(app);
 }
 
+void player_app_set_go_offline(PlayerApp *app, bool on) {
+    if (!app || app->settings.go_offline == on) return;
+    app->settings.go_offline = on;
+    nk_offline_set(on);
+    app->go_offline_game = PLAYER_OFFLINE_GAME_NONE;
+    /* A game whose launch has begun has the settings of that moment (player_game_has_settings). */
+    const bool online_game = app->is_game_running ? app->launch_session.config.online_play
+        : app->launch_pending && (player_app_online_play_consented(&app->settings) ||
+                                  player_app_local_play_consented(&app->settings));
+    if (on && online_game) {
+        app->go_offline_game = player_online_play_end_running(app) ? PLAYER_OFFLINE_GAME_LEAVES
+                                                                   : PLAYER_OFFLINE_GAME_NOT_TOLD;
+    }
+    player_dev_log_add(app, "settings", "go offline %s%s", on ? "on" : "off",
+                       app->go_offline_game == PLAYER_OFFLINE_GAME_LEAVES
+                           ? " (the running game was told)"
+                       : app->go_offline_game == PLAYER_OFFLINE_GAME_NOT_TOLD
+                           ? " (the running game could not be told)" : "");
+    maybe_persist_settings(app);
+}
+
+const char *player_app_go_offline_game_text(const PlayerApp *app) {
+    if (!app || !player_game_has_settings(app)) return NULL;
+    return app->go_offline_game == PLAYER_OFFLINE_GAME_LEAVES ? NK_UI_STR(SETTINGS_GO_OFFLINE_GAME)
+         : app->go_offline_game == PLAYER_OFFLINE_GAME_NOT_TOLD
+             ? NK_UI_STR(SETTINGS_GO_OFFLINE_GAME_NOT_TOLD) : NULL;
+}
+
 bool player_app_online_counts_allowed(const PlayerApp *app) {
-    return app != NULL && app->online_play_list_downloadable &&
+    return app != NULL && !app->settings.go_offline && app->online_play_list_downloadable &&
            player_app_online_play_consented(&app->settings);
 }
 
@@ -9913,6 +9957,13 @@ void player_app_apply_settings_to_session(const PlayerSettings *settings,
                      settings->local_play_address);
         }
     }
+    config->offline = settings->go_offline;
+    if (config->offline) {
+        config->online_play = false;
+        config->online_play_name_mark = false;
+        config->online_play_server[0] = '\0';
+        config->local_play_host[0] = '\0';
+    }
     config->cheats = settings->cheats;
     snprintf(config->nickname, sizeof(config->nickname), "%s", settings->nickname);
     config->reduce_motion = settings->reduce_motion_choice == PLAYER_SYSTEM_CHOICE_ON
@@ -11643,7 +11694,7 @@ bool player_app_prereq_begin(PlayerApp *app, int game_index,
 }
 
 void player_app_prereq_accept(PlayerApp *app, bool bootstrap_python) {
-    if (!app || app->prerequisites.phase != PLAYER_PREREQ_CONSENT) return;
+    if (!app || app->prerequisites.phase != PLAYER_PREREQ_CONSENT || app->settings.go_offline) return;
     app->prerequisite_cancel_sent = false;
     app->prerequisites.phase = bootstrap_python
         ? PLAYER_PREREQ_BOOTSTRAP : PLAYER_PREREQ_DOWNLOAD;
@@ -21319,7 +21370,7 @@ bool player_app_nickname_prompt_answer(PlayerApp *app, const char *nickname) {
 }
 
 bool player_app_update_question_visible(const PlayerApp *app) {
-    return app && !app->settings.update_question_asked &&
+    return app && !app->settings.go_offline && !app->settings.update_question_asked &&
            !app->settings.check_updates_at_start && !app->update_question_held &&
            !app->settings_newer_schema && !app->settings_unreadable &&
            !player_app_nickname_prompt_visible(app) &&

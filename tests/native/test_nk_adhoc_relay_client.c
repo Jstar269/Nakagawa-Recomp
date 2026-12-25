@@ -11,6 +11,7 @@
 #endif
 
 #include "nk_adhoc_relay_client.h"
+#include "nk_shared_helpers.h"
 
 #include <stdarg.h>
 #include <stdio.h>
@@ -1263,6 +1264,54 @@ static void test_numeric_address_that_cannot_connect(void) {
     nk_relay_client_destroy(c);
 }
 
+/* Go offline (#4959): a server that would answer sees nothing, by address or by name. Turned on
+ * between the lobby and a data socket, that socket is not opened either. */
+static int offline_hook_calls;
+static bool offline_resolve_hook(const char *host, uint8_t ip4[4], void *ctx) {
+    (void)host;
+    (void)ctx;
+    offline_hook_calls++;
+    ip4[0] = 127u;
+    ip4[3] = 1u;
+    return true;
+}
+
+static void test_offline_opens_nothing(void) {
+    static const uint8_t mac[6] = {0x02, 0x61, 0x62, 0x63, 0x64, 0x65};
+    static const char *const hosts[] = {"127.0.0.1", "relay.example.invalid"};
+    for (size_t i = 0u; i < sizeof hosts / sizeof hosts[0]; i++) {
+        uint16_t lp = 0u, dp = 0u;
+        TSock ls = t_listen_loopback(&lp);
+        TSock ds = t_listen_loopback(&dp);
+        NkAdhocRelayConfig cfg = {hosts[i], lp, dp, NK_RELAY_PORT_OFFSET};
+        CHECK(ls != T_INV && ds != T_INV, "offline: server ready");
+        nk_offline_set(true);
+        offline_hook_calls = 0;
+        nk_relay_client_set_resolve_hook_for_test(offline_resolve_hook, NULL);
+        NkAdhocRelayClient *c = nk_relay_client_create(&cfg);
+        CHECK(c != NULL, "offline: client created");
+        NkAdhocTransport *t = nk_relay_client_transport(c);
+        (void)t->ops->login(t, mac, "Offline", "ULUS10000");
+        (void)t->ops->pdp_open(t, 0x1000u);
+        for (int k = 0; k < 40; k++) {
+            t->ops->pump(t);
+            test_sleep_ms(5u);
+        }
+        TSock lobby = accept(ls, NULL, NULL);
+        TSock data = accept(ds, NULL, NULL);
+        CHECK(lobby == T_INV && data == T_INV && !nk_relay_client_lobby_connected(c),
+              "offline: nothing reaches the server");
+        CHECK(offline_hook_calls == 0, "offline: no name is looked up");
+        nk_relay_client_destroy(c);
+        nk_relay_client_set_resolve_hook_for_test(NULL, NULL);
+        nk_offline_set(false);
+        t_close(lobby);
+        t_close(data);
+        t_close(ls);
+        t_close(ds);
+    }
+}
+
 /* Audit 2026-11-17 (F-23278c14): a descriptor can reach FD_SETSIZE only when the open-file
  * limit allows it, and a stock Linux shell's soft limit is 1024 (macOS: 256). The case raises
  * the soft limit within the hard limit first and restores it after; where even the hard limit
@@ -1533,6 +1582,7 @@ int main(void) {
     test_lobby_tries_each_resolved_address();
     test_lobby_passes_over_a_silent_address();
     test_numeric_address_that_cannot_connect();
+    test_offline_opens_nothing();
     test_posix_high_fd_above_fd_setsize();
     test_async_dns_resolve_nonblocking_and_failure();
     test_destroy_detaches_pending_resolve();

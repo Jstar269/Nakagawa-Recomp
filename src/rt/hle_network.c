@@ -633,6 +633,7 @@ static int adhoc_parse_port_offset(uint16_t *out) {
  * open look for it, at most every 250 ms of host time; once it exists adhoc_apply_turn_off ends
  * every connection (the lobby and each data stream, even after the lobby was lost), the lobby-lost
  * path below tells the game if it had not been told, and no new connection is made in this run.
+ * Go offline (#4959) creates the same file, so from then on nk_offline() holds for the whole run.
  * Log lines name it. */
 #define ADHOC_OFF_CHECK_MS 250u
 static int s_adhoc_off_state;       /* 0 not read yet, 1 no file named, 2 file named */
@@ -660,12 +661,16 @@ static int adhoc_turned_off(void) {
     s_adhoc_off_next_ms = now + ADHOC_OFF_CHECK_MS;
     if (!nk_platform_file_exists(s_adhoc_off_path)) return 0;
     s_adhoc_turned_off = 1;
+    nk_offline_set(true);
     fprintf(stderr, "HLE: online ad hoc play turned off in the launcher\n");
     return 1;
 }
 
 static int adhoc_online_mode(void) {
     if (s_adhoc_test_transport) return 1;
+    /* Started with Go offline on. Turned off later, the game keeps the online answers it began
+     * with and finds its connection gone. */
+    if (nk_offline() && !s_adhoc_turned_off) return 0;
     const char *en = getenv("SR_ADHOC_ENABLED");
     const char *srv = getenv("SR_ADHOC_SERVER");
     if (!en || strcmp(en, "1") != 0) return 0;
@@ -4468,6 +4473,7 @@ void hle_net_reset(void) {
     free(s_adhoc_off_path);
     s_adhoc_off_path = NULL;
     s_adhoc_off_state = 0;
+    if (s_adhoc_turned_off) nk_offline_set(false);
     s_adhoc_turned_off = 0;
     s_adhoc_off_next_ms = 0u;
 #endif

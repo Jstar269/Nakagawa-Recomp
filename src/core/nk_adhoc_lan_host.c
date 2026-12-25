@@ -56,6 +56,7 @@
 
 #include "nk_adhoc_lan_host.h"
 #include "nk_adhoc_relay.h"
+#include "nk_shared_helpers.h"
 
 #include <stdarg.h>
 #include <stdio.h>
@@ -1219,6 +1220,7 @@ static HostSock accept_one(NkLanHost *h, HostSock lfd, const char *what, uint32_
     socklen_t len = (socklen_t)sizeof sa;
     memset(&sa, 0, sizeof sa);
     *again = false;
+    if (nk_offline()) return HOST_BAD_SOCK;
     HostSock fd = accept(lfd, (struct sockaddr *)&sa, &len);
     if (fd == HOST_BAD_SOCK) return HOST_BAD_SOCK;
     *again = true;
@@ -1383,6 +1385,7 @@ static void sweep(NkLanHost *h, uint64_t now) {
 /* ---- the host ------------------------------------------------------------------------------ */
 
 static HostSock open_listener(uint32_t addr, uint16_t port) {
+    if (nk_offline()) return HOST_BAD_SOCK;
     HostSock fd = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
     if (fd == HOST_BAD_SOCK) return HOST_BAD_SOCK;
     s_listeners_opened++;
@@ -1422,6 +1425,10 @@ NkLanHost *nk_lan_host_start(const NkLanHostConfig *cfg, char *err, size_t err_c
     set_err(err, err_cap, "%s", "");
     uint32_t addr = 0u;
     const char *why = NULL;
+    if (nk_offline()) {
+        set_err(err, err_cap, "%s", "Go offline is on");
+        return NULL;
+    }
     if (!cfg || !nk_relay_parse_ipv4(cfg->address, &addr)) {
         set_err(err, err_cap, "%s", "the address to host on is not an IPv4 address such as 192.168.1.20");
         return NULL;

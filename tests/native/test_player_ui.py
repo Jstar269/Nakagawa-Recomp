@@ -10204,6 +10204,74 @@ class NativePlayerUiTests(unittest.TestCase):
         self.assertEqual(requests, [UPDATE_RELEASES_URL])
         self.assertEqual(steps, [], "a failed check at start stays in the developer log")
 
+    GO_OFFLINE = 0x45C2  # PLAYER_UI_ID_SETTINGS_GO_OFFLINE
+    ONLINE_REQUEST = re.compile(r"\[PLAYER_UI_TEST\] ((?:update|adhoc_status|adhoc_list|cover_art)_request|"
+                                r"news_get|cheat_db_get|ach_request|ach_credential)\b")
+
+    def test_go_offline_stops_every_feature_and_brings_each_back(self) -> None:
+        """#4959: with every online feature on, a start with Go offline on asks for nothing: not at
+        start, in the library, on a game's page, in About's news or on Updates, whose button does
+        nothing; the pages say why. Turned off, the features the player had chosen work again
+        without another choice, and turned on it leaves every choice in the file as it was.
+        Failing before: there was no such switch, and the same walk asked four times."""
+        chosen: dict[str, object] = {
+            "nickname": "Player", "nickname_asked": True, "online_play": True,
+            "online_play_server": "socom.cc", "online_play_consent": "socom.cc",
+            "online_play_consent_card": 2, "online_news": True, "news_area_version": 1,
+            "download_cover_art": True, "achievements_enabled": True, "check_updates_at_start": True,
+            "local_play": False, "discord_presence": False}
+        about = self.news_click(0x0F02) + ("WAIT_MS=500", "WAIT_LAID_OUT=5000")
+        walk = ("WAIT_MS=700", "KEY_RETURN", "WAIT_MS=500", "KEY_ESCAPE", "WAIT_MS=200") + about
+
+        def asked(run: dict[str, object]) -> list[str]:
+            return self.ONLINE_REQUEST.findall(str(run["stdout"]))
+
+        def switch(*then: str) -> tuple[str, ...]:
+            return ("WAIT_LAID_OUT=5000", f"MOUSE_ON={self.GO_OFFLINE}", "WAIT_MS=60", "MOUSE_DOWN",
+                    "WAIT_MS=60", "MOUSE_UP", "WAIT_MS=400", *then)
+
+        def page(run: dict[str, object]) -> str:
+            return "\n".join(re.findall(r"\[PLAYER_UI_TEST\] page_text (.*)", str(run["stdout"])))
+
+        with tempfile.TemporaryDirectory(prefix=".go-offline-", dir=ROOT) as tmp:
+            env = {"NK_UI_TEST_PAGE_TEXT": "1", "NK_UI_TEST_ADHOC_STATUS_DIR": tmp,
+                   "NK_UI_TEST_ACH_DIR": tmp, "NK_UI_TEST_UPDATE_DIR": tmp,
+                   "NK_UI_TEST_CHECK_AT_START": "1"}
+            library = {"library_titles": 1, "env_extra": env, **self.TALL}
+            online = self.next_ui_run("library", walk, settings=chosen, **library)
+            self.assertLessEqual({"update_request", "adhoc_status_request", "news_get"}, set(asked(online)))
+
+            offline = {**chosen, "go_offline": True}
+            run = self.next_ui_run("library", walk, settings=offline, **library)
+            self.assertEqual(asked(run), [], run["stdout"])
+            self.assertIn("Go offline is on in Settings.", page(run))
+            # The button that would connect, by mouse and with Enter where focus starts.
+            run = self.next_ui_run("updates", self.news_click(0x4521) + ("KEY_RETURN", "WAIT_MS=400"),
+                                   settings=offline, env_extra=env, **self.TALL)
+            self.assertEqual(asked(run), [], run["stdout"])
+            self.assertIn("Go offline is on in Settings.", page(run))
+
+            # Turned off, About's news and RetroAchievements' stored sign-in go on by themselves.
+            run = self.next_ui_run("online-settings", switch("KEY_ESCAPE", "WAIT_VIEW=settings,5000") + about,
+                                   settings=offline, env_extra=env, **self.TALL)
+            before, _, after = str(run["stdout"]).partition("DOWNLOAD COVER ART: ON")
+            self.assertEqual(self.ONLINE_REQUEST.findall(before), [])
+            self.assertLessEqual({"news_get", "ach_credential"}, set(self.ONLINE_REQUEST.findall(after)))
+            saved = run["settings"]
+            assert isinstance(saved, dict)
+            self.assertIs(saved["go_offline"], False)
+            self.assertEqual({key: saved[key] for key in chosen}, chosen)
+
+            # Turned on, nothing else in the file changes, and the rows say so.
+            run = self.next_ui_run("online-settings", switch(), settings=chosen, env_extra=env, **self.TALL)
+            saved = run["settings"]
+            assert isinstance(saved, dict)
+            self.assertIs(saved["go_offline"], True)
+            self.assertEqual({key: saved[key] for key in chosen}, chosen)
+            for row in ("ONLINE PLAY: OFFLINE", "DOWNLOAD COVER ART: OFFLINE", "SHOW NEWS: OFFLINE",
+                        "ACHIEVEMENTS: OFFLINE", "LOCAL PLAY: OFF"):
+                self.assertIn(row, page(run).upper())
+
     UPDATE_QUESTION_VIEW = ("library", "16")  # PLAYER_UI_ROUTE_UPDATE_QUESTION
     UPDATE_QUESTION_YES = str(0x4418)  # PLAYER_UI_ID_UPDATE_QUESTION_YES
     UPDATE_QUESTION_NO = str(0x4419)  # PLAYER_UI_ID_UPDATE_QUESTION_NO

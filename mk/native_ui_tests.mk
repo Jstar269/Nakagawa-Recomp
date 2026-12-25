@@ -227,7 +227,7 @@ endef
 
 # The ad hoc TCP relay client (src/core/nk_adhoc_relay_client.c, #1139): non-blocking framed
 # TCP client against an in-process 127.0.0.1 loopback relay server (no internet).
-RELAY_CLIENT_SELFTEST_SRCS := src/core/nk_adhoc_relay_client.c src/core/nk_adhoc_net.c src/core/nk_adhoc_relay.c tests/native/test_nk_adhoc_relay_client.c
+RELAY_CLIENT_SELFTEST_SRCS := src/core/nk_shared_helpers.c src/core/nk_adhoc_relay_client.c src/core/nk_adhoc_net.c src/core/nk_adhoc_relay.c tests/native/test_nk_adhoc_relay_client.c
 RELAY_CLIENT_SELFTEST_LIBS := $(if $(filter windows,$(NK_TARGET_OS)),-lws2_32,$(if $(filter android,$(NK_TARGET_OS)),,-pthread))
 DISC_EXPAND_THREAD_LIBS := $(if $(filter windows,$(NK_TARGET_OS)),,$(if $(filter android,$(NK_TARGET_OS)),,-pthread))
 define RELAY_CLIENT_SELFTEST_CMD
@@ -238,7 +238,7 @@ endef
 
 # Local play's LAN host (src/core/nk_adhoc_lan_host.c, #4085): the lobby and data relay served on
 # 127.0.0.1 with system-picked ports, against the real relay client and hostile raw sockets.
-LAN_HOST_SELFTEST_SRCS := src/core/nk_adhoc_lan_host.c src/core/nk_adhoc_relay_client.c src/core/nk_adhoc_net.c src/core/nk_adhoc_relay.c tests/native/test_nk_adhoc_lan_host.c
+LAN_HOST_SELFTEST_SRCS := src/core/nk_shared_helpers.c src/core/nk_adhoc_lan_host.c src/core/nk_adhoc_relay_client.c src/core/nk_adhoc_net.c src/core/nk_adhoc_relay.c tests/native/test_nk_adhoc_lan_host.c
 define LAN_HOST_SELFTEST_CMD
 	$(CC) -std=c99 -Wall -Wextra -Wpedantic -Werror -DNK_LAN_HOST_TEST_HOOKS -Isrc/core $(LAN_HOST_SELFTEST_SRCS) \
 		$(RELAY_CLIENT_SELFTEST_LIBS) -o $(BUILD_ROOT)/test_nk_adhoc_lan_host$(EXE_EXT)

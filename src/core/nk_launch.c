@@ -2856,10 +2856,12 @@ static NkResult launch_start_child(NkLaunchSession *session) {
     /* Likewise developer mode (#314): the game's developer HUD and pause pages follow the
        launcher's setting, never an inherited value. */
     envp[env_count++] = session->config.developer_mode ? "SR_DEVELOPER_MODE=1" : "SR_DEVELOPER_MODE=0";
+    /* Go offline (#4959): the runtime's nk_offline() reads it before every connection. */
+    envp[env_count++] = session->config.offline ? "SR_OFFLINE=1" : "SR_OFFLINE=0";
     /* Online ad hoc play (#1139): off unless opted in with a syntactically valid server spec,
        always exported so an inherited value can never opt a launch in. */
     {
-        bool adhoc_ok = session->config.online_play &&
+        bool adhoc_ok = !session->config.offline && session->config.online_play &&
                         session->config.online_play_port_offset <= 65535u &&
                         nk_adhoc_relay_parse_server(session->config.online_play_server,
                                                     NULL, 0u, NULL, NULL);

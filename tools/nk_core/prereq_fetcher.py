@@ -263,6 +263,10 @@ def download_verified_item(
             return destination
         destination.unlink()
 
+    # The launcher's Go offline (#4959), as nk_offline() reads it in the games.
+    if os.environ.get("SR_OFFLINE") == "1":
+        raise PrerequisiteFetchError("OFFLINE_OR_NETWORK_ERROR: Go offline is on")
+
     from http.client import HTTPException
     from urllib.error import HTTPError, URLError
     from urllib.request import Request

@@ -15070,6 +15070,16 @@ static void test_local_play_host_lifecycle(void) {
     expect(nk_lan_host_listeners_opened() == opened && !lp_inbound(watch),
            "local play: a host address without its prefix is refused the same way");
 
+    /* Go offline (#4959): the same settings that connect or host below do neither, and the game
+     * plays alone as with online play off. */
+    nk_offline_set(true);
+    lp_run("1", spec, "127.0.0.1/8", 1);
+    expect(s_lp_connected, "offline: the game's group still completes alone");
+    lp_run("1", spec, NULL, 1);
+    expect(s_lp_connected && nk_lan_host_listeners_opened() == opened && !lp_inbound(watch),
+           "offline: nothing listens and nothing connects");
+    nk_offline_set(false);
+
     /* Not hosting: Online play as before; no listener of the runtime's. */
     lp_run("1", spec, NULL, 0);
     expect(nk_lan_host_listeners_opened() == opened,
@@ -16818,6 +16828,7 @@ static void off_main_fn(CpuState *cpu) {
     expect(s_adh_events == 2u && ADH_AT(1).event == 2 && ADH_AT(1).error == 0x80410b09u &&
            adh_state() == 0u && off_active_peers() == 0, msg);
     expect(adh_ff_works(), "off: fast forward works again after online play was turned off");
+    expect(nk_offline(), "off: every connection of the run is refused from here on (#4959)");
     expect(adh(ADH_NID_TERM, 0u, 0u, 0u) == 0u &&
            net_call(ADH_NID_NET_TERM, 0u, 0u, 0u, 0u, 0u) == 0u, "off: Term");
     /* The game starts ad hoc again in the same run: no connection is made. */

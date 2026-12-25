@@ -540,6 +540,10 @@ typedef struct {
     NkNetworkMode network_mode; /* reserved master switch; offline is the only mode today */
     /* Online and developer options (docs/ONLINE_FEATURES.md). Each shipped online feature
        has its own opt-in. The reserved network_mode remains offline. */
+    /* Go offline (#4959): off by default. While it is on nothing connects (nk_offline), and
+       every online choice below stays as the player made it. "go_offline" in settings.json; a
+       value that is not true or false reads as on. */
+    bool go_offline;
     bool online_news;      /* About news card, off by default */
     bool online_reports;   /* reserved for in-player reports, off by default */
     bool developer_mode;   /* shows the developer log panel (F12, Select + R) */
@@ -1406,6 +1410,9 @@ struct PlayerApp {
     /* Online play (#1139): the server the consent card names while it is open, and the
        page's last notice (what changed and when it applies), empty when none. */
     char online_play_card_server[NK_ADHOC_SERVER_MAX_LEN + 1u];
+    /* What Go offline could do about a game that ran online when it was turned on. */
+    enum { PLAYER_OFFLINE_GAME_NONE = 0, PLAYER_OFFLINE_GAME_LEAVES, PLAYER_OFFLINE_GAME_NOT_TOLD }
+        go_offline_game;
     char online_play_notice[256];
     /* The settings file's answer to the card is from before PLAYER_ONLINE_PLAY_CARD: Online play
        read as off, and the next visit to its page opens the card (player_app_online_play_ask_again).
@@ -4026,6 +4033,13 @@ bool player_app_online_play_consented(const PlayerSettings *settings);
 /* Whether the server may be asked how many people play (#5842): Online play is on, and this build
    can ask. */
 bool player_app_online_counts_allowed(const PlayerApp *app);
+/* Go offline (#4959). On: nk_offline() holds from here on, and a game that runs with Online play
+   or Local play is told to leave it (SR_ADHOC_OFF_FILE), as when either is turned off; it stays
+   out until it is started again, also when Go offline is turned off before that. No other setting
+   changes, so off brings back exactly what the player had chosen. main.c ends what is on its way. */
+void player_app_set_go_offline(PlayerApp *app, bool on);
+/* What Go offline did about the running game, for its row, or NULL. */
+const char *player_app_go_offline_game_text(const PlayerApp *app);
 /* Local play (#4085, Experimental): a home network's devices play together, one hosting the
    room (src/core/nk_adhoc_lan_host.h) and the others joining it by its address. Its consent
    card (VIEW_ONLINE_PLAY_CARD with local_play_card set) is the only way to turn it on and names

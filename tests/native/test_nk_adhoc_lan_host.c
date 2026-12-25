@@ -22,6 +22,7 @@
 
 #include "nk_adhoc_lan_host.h"
 #include "nk_adhoc_relay_client.h"
+#include "nk_shared_helpers.h"
 
 #include <stdarg.h>
 #include <stdio.h>
@@ -495,6 +496,20 @@ static void test_refused_start_opens_nothing(void) {
     CHECK(nk_lan_host_start(NULL, NULL, 0u) == NULL, "no configuration is refused");
     CHECK(nk_lan_host_listeners_opened() == before, "a refused start opened no socket (%u -> %u)",
           before, nk_lan_host_listeners_opened());
+    /* Go offline (#4959): a room that would open does not, and does again once online. */
+    memset(&cfg, 0, sizeof cfg);
+    cfg.address = "127.0.0.1";
+    cfg.prefix_len = 8u;
+    cfg.any_port_for_test = true;
+    char why[160] = "unset";
+    nk_offline_set(true);
+    CHECK(nk_lan_host_start(&cfg, why, sizeof why) == NULL && strcmp(why, "Go offline is on") == 0,
+          "offline: hosting is refused (%s)", why);
+    CHECK(nk_lan_host_listeners_opened() == before, "offline: nothing listens");
+    nk_offline_set(false);
+    NkLanHost *host = nk_lan_host_start(&cfg, why, sizeof why);
+    CHECK(host != NULL && nk_lan_host_listeners_opened() == before + 2u, "online again: the room opens");
+    nk_lan_host_stop(host);
 }
 
 /* ---- the real client as two players -------------------------------------------------------- */

@@ -2604,6 +2604,47 @@ static void test_unlock_is_sent_once_after_the_switch_cycles(uint8_t *ram) {
     nk_ach_destroy(ach);
 }
 
+/* Go offline (#4959) while a game runs: the player stays signed in and the game's set stays loaded.
+ * An unlock earned meanwhile is not sent, waits in the queue, and goes out exactly once when the
+ * player is online again, with no new sign-in. */
+static void test_unlock_earned_offline_is_sent_once_online(uint8_t *ram) {
+    Fake fake;
+    NkAchEvent ev[NK_ACH_EVENT_QUEUE];
+    memset(&fake, 0, sizeof fake);
+    fake.award_status = 200;
+    const NkAchMemory mem = {ram, USER_RAM, USER_RAM_SIZE};
+    NkAch *ach = nk_ach_create(&mem, fake_transport, &fake);
+    CHECK(ach != NULL, "create");
+    if (!ach) return;
+    g_clock_ms = 1000000u;
+    use_fake_clock(ach);
+    memset(ram, 0, USER_RAM_SIZE);
+    CHECK(nk_ach_begin_login(ach, "Player", "TOKEN") && nk_ach_begin_load_game(ach, HASH),
+          "signed in with the set loaded");
+    for (int i = 0; i < 4; i++) nk_ach_frame(ach);
+    (void)take(ach, ev, NK_ACH_EVENT_QUEUE);
+    nk_ach_set_online(ach, false);
+    const int before = fake.requests;
+    ram[ACH_ADDR] = 5;
+    nk_ach_frame(ach);
+    idle_for(ach, 130000u);
+    CHECK(fake.requests == before, "offline: nothing is sent (%d requests)", fake.requests - before);
+    CHECK(nk_ach_logged_in(ach) && nk_ach_pending_unlock_count(ach) == 1u,
+          "offline: still signed in, and the unlock waits (%u)",
+          (unsigned)nk_ach_pending_unlock_count(ach));
+    const int awards = count_requests(&fake, "r=awardachievement&");
+    nk_ach_set_online(ach, true);
+    nk_ach_replay_pending_unlocks(ach, 5000000u);
+    idle_for(ach, 130000u);
+    nk_ach_replay_pending_unlocks(ach, 6000000u);
+    CHECK(count_requests(&fake, "r=awardachievement&") - awards == 1 &&
+              nk_ach_pending_unlock_count(ach) == 0u,
+          "online again: one award request (%d), and the queue is empty (%u)",
+          count_requests(&fake, "r=awardachievement&") - awards,
+          (unsigned)nk_ach_pending_unlock_count(ach));
+    nk_ach_destroy(ach);
+}
+
 /* Review 2026-11-20 (#2847, C): the account name the player shows passes the same filter as
  * other server text, and line and paragraph separators and invisible zero-width characters are
  * cleaned too. Zero-width joiners stay: emoji sequences and several scripts need them. */
@@ -5152,6 +5193,7 @@ int main(int argc, char **argv) {
     RUN_RAM(test_server_text_is_clean_utf8);
     RUN_RAM(test_unlock_refused_while_off_is_sent_after_sign_in);
     RUN_RAM(test_unlock_is_sent_once_after_the_switch_cycles);
+    RUN_RAM(test_unlock_earned_offline_is_sent_once_online);
     RUN_RAM(test_account_name_and_separators_are_clean);
     RUN(test_display_name_is_clean_and_fits);
     RUN_RAM(test_unlock_earned_while_its_record_is_sent_goes_once);

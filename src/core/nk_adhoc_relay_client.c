@@ -38,6 +38,7 @@
 #endif
 
 #include "nk_adhoc_relay_client.h"
+#include "nk_shared_helpers.h"
 
 #include <stdio.h>
 #include <stdlib.h>
@@ -349,6 +350,10 @@ unsigned nk_relay_client_socket_attempts_for_test(void) {
 #endif
 
 static bool chan_connect_existing_tx(TcpChan *ch, const struct sockaddr *addr, socklen_t len) {
+    if (nk_offline()) {
+        ch->dead = 1;
+        return false;
+    }
 #ifdef SR_HLE_THREAD_SELFTEST
     relay_counter_add(&s_socket_attempts, 1);
 #endif
@@ -576,6 +581,7 @@ static void addr_list_add_silent(RelayAddrList *list, uint16_t lobby_port, uint1
 static bool resolve_host_addrs(const char *host, uint16_t lobby_port, uint16_t data_port,
                                int extra_flags, NkRelayTestResolveFn hook_fn, void *hook_ctx,
                                RelayAddrList *out) {
+    if (nk_offline()) return false;
     memset(out, 0, sizeof(*out));
     if (hook_fn) {
         uint8_t ip4[4] = {0};

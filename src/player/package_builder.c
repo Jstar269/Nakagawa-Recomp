@@ -1037,6 +1037,10 @@ static bool http_open_hops(PackageHttpGetOnce get_once, void *get_context,
         response->refused = "refused: the user agent is longer than the transport carries";
         return false;
     }
+    if (nk_offline()) {
+        response->refused = PACKAGE_HTTP_REFUSED_OFFLINE;
+        return false;
+    }
     if (!get_once || !allowed_url(url, allowed_hosts)) return false;
     followed = (PackageHttpFollowed *)calloc(1u, sizeof(*followed));
     if (!followed) return false;
@@ -1148,9 +1152,12 @@ void package_http_cancel_destroy(PackageHttpCancel *cancel) {
 
 bool package_http_call_begin(PackageHttpCancel *cancel, PackageHttpCallSlot *slot) {
     if (!slot || !slot->handle) return false;
-    if (!cancel) return !slot->closed_by_cancel;
+    if (!cancel) return !slot->closed_by_cancel && !nk_offline();
     AcquireSRWLockExclusive(&cancel->lock);
-    const bool open = !cancel->cancelled && !slot->closed_by_cancel && !cancel->in_call;
+    /* Read inside the lock: package_http_end_all finds this call in in_call, or this finds
+       nk_offline() already true. */
+    const bool open = !cancel->cancelled && !slot->closed_by_cancel && !cancel->in_call &&
+                      !nk_offline();
     if (open) cancel->in_call = slot;
     ReleaseSRWLockExclusive(&cancel->lock);
     return open;
@@ -1181,6 +1188,7 @@ void package_http_call_release(PackageHttpCancel *cancel, PackageHttpCallSlot *s
 }
 
 static bool http_cancel_requested(PackageHttpCancel *cancel) {
+    if (nk_offline()) return true;
     if (!cancel) return false;
     AcquireSRWLockShared(&cancel->lock);
     const bool cancelled = cancel->cancelled;
@@ -1197,8 +1205,47 @@ typedef struct WinHttpDownload {
     HINTERNET connection;
     PackageHttpCallSlot request; /* WinHTTP's request handle, used only between a begin and an end */
     char final_url[2048];
-    PackageHttpCancel *cancel; /* the options', or NULL */
+    PackageHttpCancel *cancel; /* the options', or own_cancel */
+    PackageHttpCancel own_cancel;
+    struct WinHttpDownload *next_open; /* in s_winhttp_open */
 } WinHttpDownload;
+
+/* Every request that is open, for package_http_end_all. This lock is taken before a cancel's. */
+static SRWLOCK s_winhttp_open_lock = SRWLOCK_INIT;
+static WinHttpDownload *s_winhttp_open;
+
+static void winhttp_list_add(WinHttpDownload *state) {
+    AcquireSRWLockExclusive(&s_winhttp_open_lock);
+    state->next_open = s_winhttp_open;
+    s_winhttp_open = state;
+    ReleaseSRWLockExclusive(&s_winhttp_open_lock);
+}
+
+static void winhttp_list_remove(WinHttpDownload *state) {
+    AcquireSRWLockExclusive(&s_winhttp_open_lock);
+    for (WinHttpDownload **link = &s_winhttp_open; *link; link = &(*link)->next_open) {
+        if (*link != state) continue;
+        *link = state->next_open;
+        break;
+    }
+    ReleaseSRWLockExclusive(&s_winhttp_open_lock);
+}
+
+void package_http_end_all(void) {
+    AcquireSRWLockExclusive(&s_winhttp_open_lock);
+    for (WinHttpDownload *state = s_winhttp_open; state; state = state->next_open) {
+        PackageHttpCancel *cancel = state->cancel;
+        AcquireSRWLockExclusive(&cancel->lock);
+        if (cancel->in_call == &state->request) {
+            /* As package_http_cancel does, for this request alone. */
+            state->request.close(state->request.handle);
+            state->request.closed_by_cancel = true;
+            cancel->in_call = NULL;
+        }
+        ReleaseSRWLockExclusive(&cancel->lock);
+    }
+    ReleaseSRWLockExclusive(&s_winhttp_open_lock);
+}
 
 /* One WinHTTP call on the request, between package_http_call_begin and _end: false when it was
    not made, failed, or a cancel came. `call` is evaluated only after the begin succeeded. */
@@ -1273,6 +1320,7 @@ static bool winhttp_read(void *context, unsigned char *buffer, size_t capacity,
 static void winhttp_close(void *context) {
     WinHttpDownload *state = (WinHttpDownload *)context;
     if (!state) return;
+    winhttp_list_remove(state);
     winhttp_close_request(state);
     if (state->connection) WinHttpCloseHandle(state->connection);
     if (state->session) WinHttpCloseHandle(state->session);
@@ -1343,6 +1391,10 @@ static bool winhttp_open_request(void *context, const char *url, const char *all
     /* First, so a refused user agent is named whatever else the request holds. */
     response->refused = winhttp_user_agent(options, user_agent);
     if (response->refused) return false;
+    if (nk_offline()) {
+        response->refused = PACKAGE_HTTP_REFUSED_OFFLINE;
+        return false;
+    }
     PackageHttpCancel *cancel = options ? options->cancel : NULL;
     if (http_cancel_requested(cancel)) {
         response->refused = k_request_cancelled;
@@ -1380,8 +1432,10 @@ static bool winhttp_open_request(void *context, const char *url, const char *all
         return false;
     }
     snprintf(state->final_url, sizeof(state->final_url), "%s", url);
-    state->cancel = cancel;
+    InitializeSRWLock(&state->own_cancel.lock);
+    state->cancel = cancel ? cancel : &state->own_cancel;
     state->request.close = winhttp_close_handle;
+    winhttp_list_add(state);
     state->session = winhttp_open_session(user_agent);
     if (!state->session) {
         winhttp_close(state);
@@ -1527,7 +1581,10 @@ void package_http_cancel_destroy(PackageHttpCancel *cancel) {
 }
 
 static bool http_cancel_requested(PackageHttpCancel *cancel) {
-    return cancel && __atomic_load_n(&cancel->cancelled, __ATOMIC_SEQ_CST) != 0;
+    return nk_offline() || (cancel && __atomic_load_n(&cancel->cancelled, __ATOMIC_SEQ_CST) != 0);
+}
+
+void package_http_end_all(void) {
 }
 
 /* The slot's handle is only ever its own to close here; a cancel stops further calls. */
@@ -1951,6 +2008,10 @@ static bool curl_request_open(const PackageCurlClient *client, const char *url,
     long long announced = -1;
     if (!hop) return false;
     memset(hop, 0, sizeof(*hop));
+    if (nk_offline()) {
+        hop->refused = PACKAGE_HTTP_REFUSED_OFFLINE;
+        return false;
+    }
     if (client && http_cancel_requested(client->cancel)) {
         hop->refused = k_request_cancelled;
         return false;
@@ -3039,6 +3100,7 @@ NkResult package_builder_start_prerequisite_fetch(
     /* The session owns its child and progress files, as in package_builder_start: a
      * start on a running session would orphan that child. */
     if (session->is_building || session->stop_pending) return NK_ERROR_ALREADY_EXISTS;
+    if (nk_offline()) return NK_ERROR_GENERIC;   /* the child downloads */
     (void)bootstrapped_python;
     session->current_stage = PACKAGE_BUILD_STAGE_IDLE;
     session->current_stage_name[0] = '\0';

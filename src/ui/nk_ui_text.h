@@ -940,6 +940,14 @@ NkUiTextBackend nk_ui_text_fixed(void);
 #define NK_UI_EN_SETTINGS_ON_LOWERCASE "on"
 #define NK_UI_EN_SETTINGS_ON_SCREEN "On-screen"
 #define NK_UI_EN_SETTINGS_ONLINE_AND_DEVELOPER "Online and developer"
+/* Go offline (#4959): the switch and its sentence, what it says about a game that ran online, the
+   state of a feature that is on, and the reason on a page that would connect. */
+#define NK_UI_EN_SETTINGS_GO_OFFLINE "Go offline"
+#define NK_UI_EN_SETTINGS_GO_OFFLINE_SENTENCE "Stops everything Nakagawa does online. Your choices below stay saved."
+#define NK_UI_EN_SETTINGS_GO_OFFLINE_GAME "The running game leaves online play until you start it again."
+#define NK_UI_EN_SETTINGS_GO_OFFLINE_GAME_NOT_TOLD "The running game couldn't be told. Close it to end its connection."
+#define NK_UI_EN_SHARED_OFFLINE "Offline"
+#define NK_UI_EN_SHARED_OFFLINE_REASON "Go offline is on in Settings."
 #define NK_UI_EN_SETTINGS_ONLINE_AND_DEVELOPER_OPTIONS "Online and developer options"
 #define NK_UI_EN_SETTINGS_ONLINE_CONSENT_CONSOLE_ID "- A random console ID Nakagawa made for you. It isn't your device's hardware address."
 #define NK_UI_EN_SETTINGS_ONLINE_CONSENT_DATA_HEADING "What Nakagawa sends to that server"

@@ -2214,6 +2214,133 @@ class TestNetworkListenAllowlist(unittest.TestCase):
             self.assertIsNotNone(LAN_HOST_FORBIDDEN.search(sample), sample)
 
 
+# Go offline (#4959): one check, nk_offline() (src/core/nk_shared_helpers.h), stands in front of
+# every connection. Each function that opens one asks it itself, before it does, so a connection
+# added without the check fails here, whichever feature it is for. The HTTPS features share the two
+# clients in package_builder.c; the allowlists above keep every network API in the files read here.
+CONNECTION_OPENERS = re.compile(
+    r"(?<![\w.>])(?:socket|connect|connectx|getaddrinfo|gethostbyname\w*|bind|listen|sendto)\s*\("
+    r"|(?<![\w.>])accept4?\s*\([^,()]*,\s*(?:NULL|0|\(\s*struct\s+sockaddr)"
+    r"|\bWSA(?:Socket\w*|Connect\w*|Accept)\s*\(|\bWinHttp(?:Connect|OpenRequest|SendRequest|WebSocket\w*)\s*\("
+    r"|\bInternet(?:Open|Connect)\w*\s*\(|\bURLDownloadToFile\w*\s*\(|(?:->|\.)easy_init\s*\(|\bcurl_easy_init\s*\("
+    r"|\bnk_platform_local_pipe_open\s*\(")
+OFFLINE_CHECK = re.compile(r"\bnk_offline\s*\(\s*\)")
+C_FUNCTION = re.compile(r"^[A-Za-z_][^;{}#=]*?\b(\w+)\s*\([^;{}#]*\)\s*\{.*?^\}", re.MULTILINE | re.DOTALL)
+# Where the name is not a connection: this one opens an unconnected socket only to ask Windows which
+# addresses this PC has, and sends nothing.
+CONNECTION_OPENER_EXEMPT = frozenset({("src/core/nk_adhoc_lan_host.c", "host_list_ipv4")})
+# The platform layer defines the local pipe; its one caller asks the check.
+LOCAL_PIPE_LAYER = frozenset({"src/core/nk_platform_win32.c", "src/core/nk_platform_posix.c",
+                              "src/core/nk_platform_n3ds.c", "src/core/nk_platform.h"})
+
+
+def unchecked_connections(rel: str, text: str) -> list[str]:
+    """Each place in the C source *text* that opens a connection with no nk_offline() before it in
+    the same function, as "file:function: name". An opener outside a function is one too."""
+    code = re.sub(r"//[^\n]*", "", _c_code_without_comments(text))
+    code = re.sub(r'"(?:[^"\\\n]|\\.)*"', '""', code)
+    functions = [(found.start(), found.end(), found.group(1)) for found in C_FUNCTION.finditer(code)]
+    unchecked = []
+    for opener in CONNECTION_OPENERS.finditer(code):
+        inside = [(start, name) for start, end, name in functions if start <= opener.start() < end]
+        start, name = inside[-1] if inside else (opener.start(), "(no function)")
+        if (rel, name) in CONNECTION_OPENER_EXEMPT:
+            continue
+        if not OFFLINE_CHECK.search(code, start, opener.start()):
+            unchecked.append(f"{rel}:{name}: {opener.group(0).strip()}")
+    return unchecked
+
+
+# Android's Java and Kotlin hold no network code: a connection there would pass nk_offline() by.
+ANDROID_NETWORK_PATTERN = re.compile(
+    r"\bjava(?:x)?\.net\b|\bandroid\.net\.(?:http|ConnectivityManager|wifi|nsd|vpn)|\bHttps?URLConnection\b"
+    r"|\b(?:Server|Datagram|Multicast|SSL)?Socket(?:Channel|Factory)?\s*\(|\bopenConnection\s*\("
+    r"|\bokhttp3?\b|\bretrofit2?\b|\bWebView\b|\bDownloadManager\b|\bBluetooth\w*|\bMediaPlayer\b")
+
+
+def android_network_code(root: Path) -> list[str]:
+    """Every Java or Kotlin file of the Android app that names a network API."""
+    found = []
+    for path in sorted((root / "android").rglob("*")):
+        if path.suffix in (".java", ".kt") and "test" not in path.relative_to(root).as_posix().lower():
+            match = ANDROID_NETWORK_PATTERN.search(
+                _c_code_without_comments(path.read_text(encoding="utf-8", errors="replace")))
+            if match:
+                found.append(f"{path.relative_to(root).as_posix()}: {match.group(0).strip()}")
+    return found
+
+
+class TestGoOffline(unittest.TestCase):
+    def test_every_connection_asks_the_one_check_first(self) -> None:
+        unchecked: list[str] = []
+        openers = set()
+        for path in sorted((REPO_ROOT / "src").rglob("*")):
+            rel = path.relative_to(REPO_ROOT).as_posix()
+            if path.suffix not in NETWORK_EGRESS_SCOPES[0][1] or rel in LOCAL_PIPE_LAYER:
+                continue
+            text = path.read_text(encoding="utf-8", errors="replace")
+            if rel not in NETWORK_EGRESS_ALLOWLIST and "nk_platform_local_pipe_open" not in text:
+                continue   # test_only_the_prerequisite_downloaders_use_network_apis
+            if CONNECTION_OPENERS.search(_c_code_without_comments(text)):
+                openers.add(rel)
+            unchecked += unchecked_connections(rel, text)
+        self.assertEqual(unchecked, [], "ask nk_offline() before opening a connection (#4959)")
+        # Each file the allowlist lets connect, and Discord's local pipe, was really read.
+        self.assertEqual(openers, {rel for rel in NETWORK_EGRESS_ALLOWLIST if rel.startswith("src/")}
+                         | {"src/player/discord_presence.c"})
+
+    def test_a_connection_without_the_check_is_found(self) -> None:
+        opener = "static int add(void) {\n%s    int fd = socket(AF_INET, SOCK_STREAM, 0);\n    return fd;\n}\n"
+        checked = "    if (nk_offline()) return -1;\n"
+        self.assertEqual(unchecked_connections("a.c", opener % checked), [])
+        for before in ("", "    /* nk_offline() */\n", "    // nk_offline()\n", '    puts("nk_offline()");\n'):
+            with self.subTest(before=before):
+                self.assertEqual(unchecked_connections("a.c", opener % before), ["a.c:add: socket("])
+        # Asked after the connection, or by another function, it does not count.
+        late = "static int add(void) {\n    connect(fd, a, n);\n    if (nk_offline()) return -1;\n}\n"
+        self.assertEqual(unchecked_connections("a.c", late), ["a.c:add: connect("])
+        other = "static bool ok(void) {\n    return !nk_offline();\n}\n" + opener % ""
+        self.assertEqual(unchecked_connections("a.c", other), ["a.c:add: socket("])
+        for call in ("getaddrinfo(host, port, &hints, &res)", "bind(fd, (struct sockaddr *)&sa, n)",
+                     "WinHttpConnect(session, host, 443, 0)", "WinHttpSendRequest(request, 0, 0, 0, 0, 0, 0)",
+                     "api->easy_init()", "nk_platform_local_pipe_open(&pipe, name)", "WSASocketW(2, 1, 6, 0, 0, 0)",
+                     "accept(lfd, (struct sockaddr *)&sa, &len)", "accept(lfd, NULL, NULL)"):
+            with self.subTest(call=call):
+                self.assertEqual(len(unchecked_connections(
+                    "a.c", f"static void add(void) {{\n    {call};\n}}\n")), 1)
+        # A game's own calls through a table of functions are not the host's.
+        self.assertEqual(unchecked_connections(
+            "a.c", "static void add(void) {\n    t->ops->connect(t, group);\n}\n"), [])
+
+    def test_the_build_tool_download_asks_it_too(self) -> None:
+        # The player runs prereq_fetcher.py for the build tools; it is the one Python file that connects.
+        source = (REPO_ROOT / "tools/nk_core/prereq_fetcher.py").read_text(encoding="utf-8")
+        self.assertEqual(source.count("_allow_listed_opener("), 2, "one definition, one use")
+        self.assertEqual(re.findall(r"\w+\.open\(\w+, timeout", source), ["opener.open(request, timeout"])
+        body = source.split("def download_verified_item(", 1)[1]
+        self.assertLess(body.index('os.environ.get("SR_OFFLINE") == "1"'), body.index("_allow_listed_opener("))
+        with tempfile.TemporaryDirectory() as scratch, patch.dict(os.environ, {"SR_OFFLINE": "1"}), \
+                patch("nk_core.prereq_fetcher._allow_listed_opener") as opener:
+            with self.assertRaisesRegex(PrerequisiteFetchError, "Go offline is on"):
+                download_verified_item({"id": "tool", "size_bytes": 4, "sha256": "0" * 64, "filename": "tool",
+                                        "url": "https://repo.msys2.org/tool", "host": "repo.msys2.org",
+                                        "allowed_hosts": ["repo.msys2.org"]}, Path(scratch) / "tool")
+            opener.assert_not_called()
+
+    def test_android_code_opens_no_connection(self) -> None:
+        self.assertTrue(list((REPO_ROOT / "android").rglob("*.java")), "the app's Java code is read")
+        self.assertEqual(android_network_code(REPO_ROOT), [], "connect in C, behind nk_offline() (#4959)")
+        for sample in ("import java.net.URL;", "HttpURLConnection c =", "new Socket(host, 80)", "url.openConnection()",
+                       "import okhttp3.OkHttpClient;", "new DatagramSocket()", "new WebView(this)"):
+            self.assertIsNotNone(ANDROID_NETWORK_PATTERN.search(sample), sample)
+
+    def test_the_games_are_told(self) -> None:
+        launch = (REPO_ROOT / "src/core/nk_launch.c").read_text(encoding="utf-8")
+        self.assertIn('session->config.offline ? "SR_OFFLINE=1" : "SR_OFFLINE=0"', launch)
+        self.assertIn('getenv("SR_OFFLINE")',
+                      (REPO_ROOT / "src/core/nk_shared_helpers.c").read_text(encoding="utf-8"))
+
+
 class TestNetworkEgressAllowlist(unittest.TestCase):
     def test_only_the_prerequisite_downloaders_use_network_apis(self) -> None:
         offenders = network_egress_offenders(REPO_ROOT)
@@ -2372,7 +2499,7 @@ class TestNetworkEgressAllowlist(unittest.TestCase):
         # Cover art: off by default, and a tick with the switch off returns before any batch.
         self.assertIn("settings->download_cover_art = false;", pstate)
         tick = main.split("static void player_cover_art_tick(", 1)[1]
-        off = tick.index("if (!app->settings.download_cover_art) {")
+        off = tick.index("if (!app->settings.download_cover_art || app->settings.go_offline) {")
         self.assertIn("        return;\n    }\n", tick[off:tick.index("\n    }\n", off) + 7])
         self.assertLess(off, tick.index("batch->transport = player_ui_test_cover_art_transport();"))
         # The server list: Online play is off by default, and its consent comes before the
@@ -2397,7 +2524,7 @@ class TestNetworkEgressAllowlist(unittest.TestCase):
         # switch is off.
         self.assertIn("settings->online_news = false;", pstate)
         news = main.split("static void player_news_start(", 1)[1]
-        self.assertLess(news.index("if (!app->news_available || !app->settings.online_news ||"),
+        self.assertLess(news.index("if (!app->news_available || !app->settings.online_news || app->settings.go_offline ||"),
                         news.index("SDL_CreateThread(player_news_thread"))
         self.assertEqual(len(re.findall(r"SDL_CreateThread\(player_news_thread", main)), 1)
         self.assertEqual(len(re.findall(r"\bplayer_news_native_get\b", main)), 2)

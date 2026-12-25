@@ -986,3 +986,17 @@ int nk_shared_boot_event_format_path(char *out, size_t out_capacity,
     }
     return written;
 }
+
+/* 0 until this process set it, then 1 (connections allowed) or 2 (offline). */
+static int s_offline;
+
+bool nk_offline(void) {
+    const int set = __atomic_load_n(&s_offline, __ATOMIC_SEQ_CST);
+    if (set != 0) return set == 2;
+    const char *inherited = getenv("SR_OFFLINE");
+    return inherited && strcmp(inherited, "1") == 0;
+}
+
+void nk_offline_set(bool offline) {
+    __atomic_store_n(&s_offline, offline ? 2 : 1, __ATOMIC_SEQ_CST);
+}

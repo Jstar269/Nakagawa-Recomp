@@ -580,4 +580,13 @@ static inline void nk_sha256_finish(NkSha256 *ctx, uint8_t digest[32]) {
     }
 }
 
+/* Go offline (#4959): the one check in front of every connection this project makes. While it is
+   true, nothing connects, listens or sends, whatever the online features' own settings say. Each
+   place that opens a connection calls nk_offline() itself, in the same function, before it does
+   (tools/test_prereq_fetcher.py, TestGoOffline, fails for one that does not).
+   The launcher sets it from its setting. A process that never set it, such as a game the launcher
+   started, is offline when SR_OFFLINE is exactly 1. Any thread may call either. */
+bool nk_offline(void);
+void nk_offline_set(bool offline);
+
 #endif
