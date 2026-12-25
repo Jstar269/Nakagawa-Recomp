@@ -49,6 +49,10 @@ bool nk_overlay_host_event(NkOverlayHost *host, const union SDL_Event *event);
    after a page change, which navigates by the page's own layout, or a transition
    still easing. */
 bool nk_overlay_host_due(const NkOverlayHost *host, double now_s);
+/* When time alone next needs a new frame, on the clock of now_s: now_s itself for a frame that
+   is due, or a held direction's next repeat. False when nothing changes without an event, so
+   the presenter waits for one (#5042). */
+bool nk_overlay_host_next_wake(const NkOverlayHost *host, double now_s, double *at_s);
 
 /* The launcher exports Reduce motion and High contrast as "on", "off" or
    "system" for Automatic. An unset or unknown choice also follows the system

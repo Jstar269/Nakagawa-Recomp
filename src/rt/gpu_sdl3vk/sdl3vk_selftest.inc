@@ -1046,6 +1046,40 @@ int sdl3vk_pause_input_selftest(void) {
     SDL_SetJoystickVirtualButton(joy, SDL_GAMEPAD_BUTTON_SOUTH, false);
     PAUSE_CHECK(!(pause_test_sample() & cross), "the promoted controller did not release Cross");
     (void)sdl3vk_take_pad_pulses();
+    /* The same takeover while the pause menu has the input (#4766): the menu gets the
+     * controller's press and none of the remote's, Guide included, which would resume the game. */
+    if (s_pad) SDL_CloseGamepad(s_pad);
+    s_pad = remote_id ? SDL_OpenGamepad(remote_id) : NULL;
+    PAUSE_CHECK(s_pad != NULL, "the remote could not be selected again");
+    sdl3vk_set_input_claim(pause_test_sink, &sink);
+    SDL_zero(queued);
+    queued.type = SDL_EVENT_GAMEPAD_ADDED;
+    queued.gdevice.which = id;
+    PAUSE_CHECK(SDL_PushEvent(&queued), "could not queue the controller's arrival");
+    SDL_zero(queued);
+    queued.type = SDL_EVENT_GAMEPAD_BUTTON_DOWN;
+    queued.gbutton.down = true;
+    queued.gbutton.which = remote_id;
+    queued.gbutton.button = SDL_GAMEPAD_BUTTON_SOUTH;
+    PAUSE_CHECK(SDL_PushEvent(&queued), "could not queue the remote's press");
+    queued.gbutton.button = SDL_GAMEPAD_BUTTON_GUIDE;
+    PAUSE_CHECK(SDL_PushEvent(&queued), "could not queue the remote's Guide press");
+    (void)pause_test_sample();
+    PAUSE_CHECK(s_pad && SDL_GetGamepadID(s_pad) == id,
+                "the controller did not take over from the remote under the menu");
+    PAUSE_CHECK(sink.south_downs == 0 && sink.guide_downs == 0,
+                "the menu took %d Cross and %d Guide presses queued from the replaced remote",
+                sink.south_downs, sink.guide_downs);
+    queued.gbutton.which = id;
+    queued.gbutton.button = SDL_GAMEPAD_BUTTON_SOUTH;
+    PAUSE_CHECK(SDL_PushEvent(&queued), "could not queue the controller's press under the menu");
+    (void)pause_test_sample();
+    PAUSE_CHECK(sink.south_downs == 1, "the menu saw %d of the controller's presses, expected 1",
+                sink.south_downs);
+    sdl3vk_set_input_claim(NULL, NULL);
+    sink = (PauseTestSink){0};
+    (void)sdl3vk_take_pause_request();
+    (void)sdl3vk_take_pad_pulses();
     /* Repeat with both devices already present. The stand-in must still be ignored. */
     if (s_pad) { SDL_CloseGamepad(s_pad); s_pad = NULL; }
     pad_rescan(0);
@@ -2725,7 +2759,7 @@ static void touch_test_app_event(SDL_EventType type) {
     SDL_PushEvent(&ev);
 }
 
-static int sdl3vk_touch_controls_selftest(void) {
+static int touch_controls_run(void) {
     int ok = 1;
     if (!SDL_InitSubSystem(SDL_INIT_EVENTS)) {
         fprintf(stderr, "touch_controls_selftest: SDL events unavailable: %s\n", SDL_GetError());
@@ -2741,6 +2775,17 @@ static int sdl3vk_touch_controls_selftest(void) {
     PauseTestSink sink = {0};
     uint8_t lx, ly;
     uint32_t seen;
+    /* The PC's own pads are not the test's to read (#4417): the pad in use is closed, and until
+     * the end the pad filter opens only the pads the test attaches. With no pad selected, or one
+     * of the test's, the buttons of any other are stale (pad_button_event_is_stale). */
+    const SDL_JoystickID previous_id = s_pad ? SDL_GetGamepadID(s_pad) : 0;
+    if (s_pad) {
+        SDL_CloseGamepad(s_pad);
+        s_pad = NULL;
+    }
+    touch_pad_follow_pad();
+    s_pad_filter_on = 1;
+    s_pad_filter_count = 0;
     TOUCH_CHECK(s_win == NULL, "a window is open, so the taps below miss their zones");
     (void)mbtn_test_sample(&lx, &ly);
 
@@ -3179,8 +3224,6 @@ static int sdl3vk_touch_controls_selftest(void) {
      * virtual gamepad: a finger held on Cross as it connects lets go; while it is connected a
      * tap presses nothing and a finger that stays down holds nothing, and the pad is not drawn;
      * once it disconnects, that finger still holds nothing and a new tap presses at once. */
-    s_pad_filter_on = 1;
-    s_pad_filter_count = 0;
     if (!SDL_InitSubSystem(SDL_INIT_GAMEPAD)) {
         TOUCH_CHECK(0, "SDL gamepad subsystem unavailable: %s", SDL_GetError());
     } else {
@@ -3405,8 +3448,6 @@ static int sdl3vk_touch_controls_selftest(void) {
         }
         SDL_QuitSubSystem(SDL_INIT_GAMEPAD);
     }
-    s_pad_filter_on = 0;
-    s_pad_filter_count = 0;
 
     s_touch_routed = SDL3VK_TOUCH_ROUTED_DEFAULT;
     nk_touch_controls_init(&s_touch);
@@ -3423,7 +3464,75 @@ static int sdl3vk_touch_controls_selftest(void) {
     s_button_pulse = s_pad_pulse = 0;
     s_buttons = 0;
     s_lx = s_ly = 128;
+    /* The pad that was in use is selected again; a pad that arrived during the test, whose
+     * arrival the filter refused, is found too. */
+    if (s_pad) {
+        SDL_CloseGamepad(s_pad);
+        s_pad = NULL;
+    }
+    s_pad_filter_on = 0;
+    s_pad_filter_count = 0;
+    pad_consider(previous_id);
+    pad_rescan(0);
+    touch_pad_follow_pad();
     SDL_QuitSubSystem(SDL_INIT_EVENTS);
+    return ok;
+}
+
+/* The touch checks do not depend on the PC's controllers (#4417): they run as the PC is, and again
+ * with a controller that is not theirs connected, in use and holding Cross from before their first
+ * poll to after their last. That controller is the one in use again afterwards. */
+static int sdl3vk_touch_controls_selftest(void) {
+    int ok = touch_controls_run();
+    if (!SDL_InitSubSystem(SDL_INIT_GAMEPAD)) {
+        fprintf(stderr, "touch_controls_selftest: SDL gamepad subsystem unavailable: %s\n",
+                SDL_GetError());
+        return 0;
+    }
+    SDL_VirtualJoystickDesc desc;
+    SDL_INIT_INTERFACE(&desc);
+    desc.type = SDL_JOYSTICK_TYPE_GAMEPAD;
+    desc.naxes = SDL_GAMEPAD_AXIS_COUNT;
+    desc.nbuttons = SDL_GAMEPAD_BUTTON_DPAD_RIGHT + 1;
+    desc.axis_mask = (1u << SDL_GAMEPAD_AXIS_COUNT) - 1u;
+    desc.button_mask = (1u << (SDL_GAMEPAD_BUTTON_DPAD_RIGHT + 1)) - 1u;
+    desc.name = "Nakagawa touch selftest stand-in for a real pad";
+    const SDL_JoystickID previous_id = s_pad ? SDL_GetGamepadID(s_pad) : 0;
+    if (s_pad) {
+        SDL_CloseGamepad(s_pad);
+        s_pad = NULL;
+    }
+    const SDL_JoystickID other = SDL_AttachVirtualJoystick(&desc);
+    SDL_Joystick *joy = other ? SDL_OpenJoystick(other) : NULL;
+    TOUCH_CHECK(joy != NULL, "the stand-in gamepad is unavailable: %s", SDL_GetError());
+    uint8_t lx, ly;
+    if (joy) {
+        pad_consider(other);
+        touch_pad_follow_pad();
+        TOUCH_CHECK(s_pad && SDL_GetGamepadID(s_pad) == other, "the stand-in gamepad was not selected");
+        SDL_SetJoystickVirtualButton(joy, SDL_GAMEPAD_BUTTON_SOUTH, true);
+        if (!touch_controls_run()) {
+            fprintf(stderr, "touch_controls_selftest: failed with another controller connected\n");
+            ok = 0;
+        }
+        TOUCH_CHECK(s_pad && SDL_GetGamepadID(s_pad) == other && s_touch_pad_yields,
+                    "the controller in use before the checks is not in use after them");
+        TOUCH_CHECK(mbtn_test_sample(&lx, &ly) & NK_PSP_BTN_CROSS_BIT,
+                    "the controller in use before the checks is not read after them");
+        SDL_SetJoystickVirtualButton(joy, SDL_GAMEPAD_BUTTON_SOUTH, false);
+        (void)mbtn_test_sample(&lx, &ly);
+        SDL_CloseJoystick(joy);
+    }
+    if (other) SDL_DetachVirtualJoystick(other);
+    (void)mbtn_test_sample(&lx, &ly);
+    if (s_pad) {
+        SDL_CloseGamepad(s_pad);
+        s_pad = NULL;
+    }
+    pad_consider(previous_id);
+    touch_pad_follow_pad();
+    (void)sdl3vk_take_pause_request();
+    SDL_QuitSubSystem(SDL_INIT_GAMEPAD);
     if (ok) printf("touch_controls_selftest: OK\n");
     return ok;
 }

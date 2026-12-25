@@ -435,9 +435,16 @@ bool nk_overlay_host_event(NkOverlayHost *host, const SDL_Event *event) {
 
 bool nk_overlay_host_due(const NkOverlayHost *host, double now_s) {
     double at = 0.0;
+    return nk_overlay_host_next_wake(host, now_s, &at) && now_s >= at;
+}
+
+bool nk_overlay_host_next_wake(const NkOverlayHost *host, double now_s, double *at_s) {
     if (host == NULL || !host->state.open) return false;
-    if (host->page_frames < 2 || nk_ui_in_motion(host->ui)) return true;
-    return nk_ui_input_next_wake(&host->input.input, &at) && now_s >= at;
+    if (host->page_frames < 2 || nk_ui_in_motion(host->ui)) {
+        *at_s = now_s;
+        return true;
+    }
+    return nk_ui_input_next_wake(&host->input.input, at_s);
 }
 
 bool nk_overlay_system_choice(const char *choice, bool system) {
