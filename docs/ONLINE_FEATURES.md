@@ -382,7 +382,8 @@ Built for v0.0.2: browser links, with no network call from the player.
   under issue #308, the reason and the known-issue link both use the issue number that stop maps to. The original
   event in the log can still show the old number.
 - **Copy details** puts a longer report on the clipboard: the boundary, the last boot events, the renderer and
-  the package check. The profile folder is shown as `~` and the user name as `<user>`.
+  the package check. The profile folder is shown as `~` and the user name as `<user>`; the folders below `~` stay
+  readable, and any other drive, network or `/mnt/<letter>` path is `<path>`.
 - If a `.github/DISCUSSION_TEMPLATE/compatibility-reports.yml` form is added later, its fields are filled by
   their ids instead of `body`.
 

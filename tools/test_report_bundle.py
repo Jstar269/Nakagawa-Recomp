@@ -145,24 +145,47 @@ class RedactionTests(unittest.TestCase):
         self.assertEqual(rb.redact_text('audio: on "x"', rb.Identity(user_names=("device",))),
                          'audio: on "<device>"')
 
+    def vectors(self, table_name: str, columns: int) -> list[list[str]]:
+        """The rows of a table of strings in tests/native/test_player_state.c."""
+        source = (ROOT / "tests/native/test_player_state.c").read_text(encoding="utf-8")
+        table = re.search(table_name + r"\[\] = \{\n(.*?)\n\};", source, re.S)
+        assert table is not None
+        body = re.sub(r"^ */\*.*\*/\n", "", table.group(1), flags=re.M)
+        literal = r'"(?:[^"\\]|\\.)*"'
+        row = r"\s*\{" + r",\s+".join([f"({literal})"] * columns) + r"\},"
+        rows = re.findall(row, body)
+        self.assertEqual(re.sub(row, "", body).strip(), "")
+        return [[ast.literal_eval(item) for item in found] for found in rows]
+
     def test_shared_name_vectors(self) -> None:
         """#5038, #4648: the vectors in tests/native/test_player_state.c (k_report_name_vectors),
         which Copy details and the report link pass too: one name rule for both redactors, and
         the redaction's own <path>, <user> and <host> kept whatever the names are."""
-        source = (ROOT / "tests/native/test_player_state.c").read_text(encoding="utf-8")
-        table = re.search(r"k_report_name_vectors\[\] = \{\n(.*?)\n\};", source, re.S)
-        assert table is not None
-        literal = r'"(?:[^"\\]|\\.)*"'
-        rows = re.findall(r"^\s*\{(%s), (%s), (%s), (%s)\},$" % ((literal,) * 4),
-                          table.group(1), re.M)
-        self.assertEqual(len(rows), len(table.group(1).splitlines()))
+        rows = self.vectors("k_report_name_vectors", 4)
         self.assertGreaterEqual(len(rows), 9)
-        for row in rows:
-            user, host, text, expected = (ast.literal_eval(item) for item in row)
+        for user, host, text, expected in rows:
             identity = rb.Identity(user_names=(user,) if user else (),
                                    host_names=(host,) if host else ())
             with self.subTest(user=user, host=host, text=text):
                 self.assertEqual(rb.redact_text(text, identity), expected)
+
+    def test_shared_path_vectors(self) -> None:
+        """#5960: k_report_path_vectors in the same file. The folders below ~ and the text after a
+        path stay, and no name does. As a value and as a log quotes it in JSON."""
+        rows = self.vectors("k_report_path_vectors", 5)
+        self.assertGreaterEqual(len(rows), 45)
+        for row in rows:
+            home, user, host, text, expected = (
+                item.replace("@U", USERS).replace("@H", HOMEDIR).replace("@D", "One" + "Drive").replace("@B", BS)
+                for item in row)
+            identity = rb.Identity(home_dirs=(home,) if home else (),
+                                   user_names=(user,) if user else (),
+                                   host_names=(host,) if host else ())
+            with self.subTest(home=home, text=text):
+                shown = rb.redact_text(text, identity)
+                self.assertEqual(shown, expected)
+                if text.startswith("{"):
+                    self.assertEqual(json.loads(shown), rb._redact_json(json.loads(text), identity))
 
     def test_sensitive_json_values_are_removed_regardless_of_container_shape(self) -> None:
         marker = "SYNTHETIC-" + "REDACTION-MARKER"
@@ -533,6 +556,20 @@ class BundleTests(unittest.TestCase):
                     self.assertNotIn(part, shown)
         self.assertEqual(rb._redact_json(said, who), {
             "by": "<user>", "log": 'audio: playing on "<device>" (the system\'s default output)'})
+
+    def test_settings_and_a_log_that_quotes_them_stay_valid_json(self) -> None:
+        """#5960: a path right before a quote mark, an escaped line break and a folder below the
+        user folder. The settings are in the report, and the line in the log reads the same."""
+        said = {"last": f'cannot open "D:{BS}Morgan{BS}x"\n{USER} at {WIN_HOME}{BS}AppData{BS}Local'}
+        quoted = json.dumps(said)
+        (self.fx.config / "settings.json").write_text(quoted, encoding="utf-8")
+        (self.fx.logs / "player-output.txt").write_text(quoted + "\nlast line\n", encoding="utf-8")
+        plan = build(self.fx.inputs())
+        entries = {entry.arcname: entry.data.decode("utf-8") for entry in plan.entries}
+        shown = {"last": f'cannot open "<path>"\n<user> at ~{BS}AppData{BS}Local'}
+        self.assertEqual(json.loads(entries["settings/settings.json"]), shown)
+        line, last = entries["logs/player-output.txt"].splitlines()
+        self.assertEqual((json.loads(line), last), (shown, "last line"))
 
     def test_keys_that_become_equal_are_all_kept(self) -> None:
         self.assertEqual(rb._redact_json({"D:/one": 1, "E:/two": 2, "F:/three": [None, 2.5, True]}, IDENTITY),
