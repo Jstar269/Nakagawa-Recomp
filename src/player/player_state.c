@@ -1356,8 +1356,30 @@ static void player_disc_check_record(PlayerApp *app, const PlayerDiscCheckItem *
                  "A disc check could not be saved");
         return;
     }
+    /* The card's label, not the stored name: MODIFIED would call a store copy modified. */
+    const char *label = player_disc_tier_badge(updated.disc_verification);
     player_dev_log_add(app, "disc check", "%s: %s", item->disc_id,
-                       nk_disc_tier_name((NkDiscTier)updated.disc_verification));
+                       label ? label
+                             : nk_disc_tier_name((NkDiscTier)updated.disc_verification));
+}
+
+/* A check's reason in the developer log, over as many lines as it needs: one line holds
+   less than the sentences for an unlisted copy, and the last of them says what to do. */
+static void player_disc_check_log_reason(PlayerApp *app, const char *disc_id,
+                                         const char *reason) {
+    size_t used = strlen("[disc check] : ") + strlen(disc_id);
+    size_t room = PLAYER_DEV_LOG_LINE_MAX - 1u - used;
+    while (*reason) {
+        size_t len = strlen(reason);
+        if (len > room) {
+            len = room;
+            while (len > 0 && reason[len] != ' ') --len;
+            if (len == 0) len = room;
+        }
+        player_dev_log_add(app, "disc check", "%s: %.*s", disc_id, (int)len, reason);
+        reason += len;
+        while (*reason == ' ') ++reason;
+    }
 }
 
 void player_app_disc_check_finish(PlayerApp *app, const NkDiscVerification *result) {
@@ -1372,9 +1394,7 @@ void player_app_disc_check_finish(PlayerApp *app, const NkDiscVerification *resu
     check->running = false;
     check->cancel_requested = false;
     check->percent = 0;
-    if (result->reason[0]) {
-        player_dev_log_add(app, "disc check", "%s: %s", item.disc_id, result->reason);
-    }
+    player_disc_check_log_reason(app, item.disc_id, result->reason);
     static const char *const results[] = {"HASHED", "CANCELLED", "READ_FAILED", "LIST_UNUSABLE"};
     /* Which Redump list the image was compared with (NkDiscListSource). */
     static const char *const lists[] = {"none", "imported", "bundled"};
@@ -1442,7 +1462,7 @@ bool player_app_disc_check_line(const PlayerApp *app, char *out, size_t out_size
 const char *player_disc_tier_badge(uint32_t tier) {
     switch ((NkDiscTier)tier) {
         case NK_DISC_TIER_VERIFIED_RETAIL: return "Verified retail";
-        case NK_DISC_TIER_MODIFIED: return "Modified disc";
+        case NK_DISC_TIER_MODIFIED: return "Unlisted copy";
         case NK_DISC_TIER_UNKNOWN: return "Unknown dump";
         case NK_DISC_TIER_NOT_CHECKED:
         default: return NULL;
@@ -1455,8 +1475,9 @@ const char *player_disc_tier_note(uint32_t tier) {
             return "Disc check: this image matches a retail disc in Redump's disc list.";
         case NK_DISC_TIER_MODIFIED:
             return "Disc check: its disc ID is a retail disc's, but its contents match no "
-                   "dump of it in the disc list. A damaged dump does that as well as a changed "
-                   "copy; dump the disc again and check it to tell which.";
+                   "dump of it in the disc list. The list covers UMDs, not PlayStation Store "
+                   "copies. If you dumped this from a UMD, the dump may be damaged or changed; "
+                   "dump the disc again and check it.";
         case NK_DISC_TIER_UNKNOWN:
             return "Disc check: not in the disc list. That doesn't mean it's bad: it is "
                    "only not shown to be retail, and its disc ID isn't one the list names.";
@@ -3833,14 +3854,17 @@ void player_app_enhancement_sources(const PlayerApp *app, NkLaunchEnhancementSou
    else the shipped one: its id into `id`, or why it cannot be used into `problem`. `noun`
    names the file in that sentence; a non-NULL `category` must be the package's own. A
    non-NULL `experimental_out` is cleared only for a usable shipped package that declares
-   "experimental": false (section 9.10). */
+   "experimental": false (section 9.10). `package_out` receives a usable package's parsed
+   text, which the caller frees. */
 static bool player_read_title_package_file(const char *user_root, const char *shipped_root,
                                            const GameRecord *game, bool code_hook,
                                            const char *noun,
                                            const char *category, char *id_out, size_t id_cap,
                                            bool *shipped_out, bool *experimental_out,
+                                           NkJsonNode **package_out,
                                            char *problem, size_t problem_cap) {
     char path[MAX_PATH_LEN];
+    *package_out = NULL;
     if (!nk_title_manifest_enhancement_declaration_path(
             user_root, shipped_root, game->disc_id, code_hook, path, sizeof(path),
             shipped_out)) return false;
@@ -3898,9 +3922,67 @@ static bool player_read_title_package_file(const char *user_root, const char *sh
             !experimental) {
             *experimental_out = false;
         }
+        *package_out = package;
+        package = NULL;
     }
     if (package) nk_json_free(package);
     return usable;
+}
+
+/* The two declared sites are one instruction: the same address where both packages publish a
+   site map (section 5.1), else the same function and offset. */
+static bool player_package_same_word(const NkJsonNode *a_map, const NkJsonNode *a,
+                                     const NkJsonNode *b_map, const NkJsonNode *b) {
+    const char *a_name = nk_json_get_string(nk_json_obj_get(a, "function"));
+    const char *b_name = nk_json_get_string(nk_json_obj_get(b, "function"));
+    uint32_t a_offset = 0, b_offset = 0;
+    if (!a_name || !b_name || !nk_json_get_uint32(nk_json_obj_get(a, "insn_offset"), &a_offset) ||
+        !nk_json_get_uint32(nk_json_obj_get(b, "insn_offset"), &b_offset)) {
+        return false;
+    }
+    const char *a_base = nk_json_get_string(nk_json_obj_get(a_map, a_name));
+    const char *b_base = nk_json_get_string(nk_json_obj_get(b_map, b_name));
+    if (a_base && b_base) {
+        return strtoull(a_base, NULL, 16) + a_offset == strtoull(b_base, NULL, 16) + b_offset;
+    }
+    return strcmp(a_name, b_name) == 0 && a_offset == b_offset;
+}
+
+/* Whether a culling site has the id or the instruction of one entry of the timing package. */
+static bool player_package_entry_clashes(const NkJsonNode *timing, const NkJsonNode *entry,
+                                         const NkJsonNode *cull) {
+    const NkJsonNode *sites = nk_json_obj_get(cull, "sites");
+    const char *id = nk_json_get_string(nk_json_obj_get(entry, "id"));
+    for (size_t i = 0; i < nk_json_array_count(sites); i++) {
+        const NkJsonNode *site = nk_json_array_get(sites, i);
+        const char *site_id = nk_json_get_string(nk_json_obj_get(site, "id"));
+        if ((id && site_id && strcmp(id, site_id) == 0) ||
+            player_package_same_word(nk_json_obj_get(timing, "site_map"), entry,
+                                     nk_json_obj_get(cull, "site_map"), site)) {
+            return true;
+        }
+    }
+    return false;
+}
+
+static bool player_package_list_clashes(const NkJsonNode *timing, const NkJsonNode *list,
+                                        const NkJsonNode *cull) {
+    for (size_t i = 0; i < nk_json_array_count(list); i++) {
+        if (player_package_entry_clashes(timing, nk_json_array_get(list, i), cull)) return true;
+    }
+    return false;
+}
+
+/* The clashes a package build refuses (section 9.9) that show in the two declarations alone.
+   The build still checks the rest, which needs the game's own instructions. */
+static bool player_packages_clash(const NkJsonNode *timing, const NkJsonNode *cull) {
+    const NkJsonNode *parts = nk_json_obj_get(timing, "ace_parts");
+    const NkJsonNode *shadows = nk_json_obj_get(parts, "soft_shadows");
+    return player_package_list_clashes(timing, nk_json_obj_get(timing, "sites"), cull) ||
+           player_package_list_clashes(
+               timing, nk_json_obj_get(nk_json_obj_get(parts, "load"), "sites"), cull) ||
+           player_package_list_clashes(timing, nk_json_obj_get(shadows, "textures"), cull) ||
+           player_package_entry_clashes(timing, nk_json_obj_get(timing, "update_boundary"), cull);
 }
 
 bool player_read_title_enhancement(const char *user_root, const char *shipped_root,
@@ -3911,17 +3993,19 @@ bool player_read_title_enhancement(const char *user_root, const char *shipped_ro
     if (!game || game->is_sample || game->is_showcase_package || !game->title_id[0]) {
         return false;
     }
+    NkJsonNode *timing = NULL;
+    NkJsonNode *cull = NULL;
     out->available = player_read_title_package_file(
         user_root, shipped_root, game, false, "enhancement package", NULL,
         out->package_id, sizeof(out->package_id), &out->shipped, &out->experimental,
-        out->problem, sizeof(out->problem));
+        &timing, out->problem, sizeof(out->problem));
     /* The culling package (section 11.3.6) is read on its own: a title may have either. Its
        build beside the timing package is named <timing id>+<hook id>, so the two ids differ
        and the joined name fits a variant (nk_title_manifest_enhancement_variant_valid). */
     out->cull_available = player_read_title_package_file(
         user_root, shipped_root, game, true, "culling package", "guest_memory_code_hook",
         out->cull_package_id, sizeof(out->cull_package_id), &out->cull_shipped, NULL,
-        out->cull_problem, sizeof(out->cull_problem));
+        &cull, out->cull_problem, sizeof(out->cull_problem));
     if (out->cull_available && out->available) {
         char variant[NK_MAX_ENHANCEMENT_PACKAGE_ID + 1];
         int n = snprintf(variant, sizeof(variant), "%s+%s", out->package_id, out->cull_package_id);
@@ -3936,12 +4020,93 @@ bool player_read_title_enhancement(const char *user_root, const char *shipped_ro
         }
         if (!out->cull_available) out->cull_package_id[0] = '\0';
     }
+    if (timing) {
+        const NkJsonNode *parts = nk_json_obj_get(timing, "ace_parts");
+        out->has_load_waits = nk_json_is_object(nk_json_obj_get(parts, "load"));
+        out->has_soft_shadows = nk_json_is_object(nk_json_obj_get(parts, "soft_shadows"));
+        out->cull_conflict = out->cull_available && player_packages_clash(timing, cull);
+        nk_json_free(timing);
+    }
+    if (cull) nk_json_free(cull);
     return out->available;
 }
 
+/* One listing of the user's enhancements folder, for the games it is read for. */
+typedef struct {
+    const GameRecord *games;
+    PlayerTitleEnhancement *enhancements;
+    int count;
+} PlayerUnreadPackageScan;
+
+/* The file name of a title's package, as nk_title_manifest_enhancement_declaration_path
+   spells it: "<disc ID, lowercase>-60hz.json" or "-cull.json". */
+static bool player_package_file_name(const char *disc_id, const char *suffix, char *out,
+                                     size_t cap) {
+    char key[PLAYER_DISC_ID_KEY_LEN];
+    if (!player_disc_id_key(disc_id, key)) return false;
+    for (char *c = key; *c; c++) *c = (char)nk_ascii_lower((unsigned char)*c);
+    int n = snprintf(out, cap, "%s%s", key, suffix);
+    return n > 0 && (size_t)n < cap;
+}
+
+static bool player_unread_package_file(const char *name, void *ctx) {
+    const PlayerUnreadPackageScan *scan = (const PlayerUnreadPackageScan *)ctx;
+    static const char k_json[] = ".json";
+    static const char k_symbols[] = ".symbols.json"; /* beside a private package, section 5.1 */
+    size_t length = strlen(name);
+    char lower[256];
+    if (length < sizeof(k_json) || length >= sizeof(lower)) return true;
+    for (size_t i = 0; i <= length; i++) lower[i] = (char)nk_ascii_lower((unsigned char)name[i]);
+    if (strcmp(lower + length - (sizeof(k_json) - 1u), k_json) != 0 ||
+        (length >= sizeof(k_symbols) - 1u &&
+         strcmp(lower + length - (sizeof(k_symbols) - 1u), k_symbols) == 0)) {
+        return true;
+    }
+    for (int i = 0; i < scan->count; i++) {
+        const GameRecord *game = &scan->games[i];
+        PlayerTitleEnhancement *out = &scan->enhancements[i];
+        char prefix[32], timing[32], cull[32];
+        if (game->is_sample || game->is_showcase_package || !game->title_id[0] ||
+            !player_package_file_name(game->disc_id, "-", prefix, sizeof(prefix)) ||
+            strncmp(lower, prefix, strlen(prefix)) != 0 ||
+            !player_package_file_name(game->disc_id, "-60hz.json", timing, sizeof(timing)) ||
+            !player_package_file_name(game->disc_id, "-cull.json", cull, sizeof(cull)) ||
+            nk_platform_compare_file_names(name, timing) == 0 ||
+            nk_platform_compare_file_names(name, cull) == 0) {
+            continue;
+        }
+        /* The listing has no order, so the first by name is the one shown. */
+        char shown[sizeof(out->unread_file)];
+        size_t end = length < sizeof(shown) ? length : sizeof(shown) - 1u;
+        while (end < length && end > 0 && ((unsigned char)name[end] & 0xC0u) == 0x80u) end--;
+        memcpy(shown, name, end);
+        shown[end] = '\0';
+        if (out->unread_count++ == 0 || strcmp(shown, out->unread_file) < 0) {
+            memcpy(out->unread_file, shown, end + 1u);
+        }
+    }
+    return true;
+}
+
+/* Finds the package files these games would never use, so their pages can say so. */
+static void player_scan_unread_packages(const char *user_root, const GameRecord *games,
+                                        PlayerTitleEnhancement *enhancements, int count) {
+    char folder[NK_MAX_PATH];
+    PlayerUnreadPackageScan scan = {games, enhancements, count};
+    for (int i = 0; i < count; i++) {
+        enhancements[i].unread_count = 0;
+        enhancements[i].unread_file[0] = '\0';
+    }
+    if (user_root && player_join_path(folder, sizeof(folder), user_root, "enhancements")) {
+        /* No folder is the usual case: nothing was added. */
+        (void)nk_platform_list_files(folder, player_unread_package_file, &scan);
+    }
+}
+
 /* Section 11.2 item 5 of docs/ENHANCEMENT_CONTRACT.md, a per-title off switch carried in a
-   game's package, is not read here: the player reads only a package's id, target title and
-   experimental flag (player_read_title_enhancement), and no section 11 item is admitted yet.
+   game's package, is not read here: the player reads only a package's id, target title,
+   category, experimental flag, part names and site positions (player_read_title_enhancement),
+   and no section 11 item is admitted yet.
    The first section 11.3 item lands that switch with it. */
 bool player_app_title_60hz_saved(const PlayerApp *app, const char *disc_id) {
     const PlayerTitlePlay *title = app ? player_settings_title_play(&app->settings, disc_id) : NULL;
@@ -4007,7 +4172,46 @@ bool player_game_has_timing_package(const GameRecord *game) {
 const char *player_app_title_cull_problem(const PlayerApp *app, int game_index) {
     if (!player_app_title_cull_on(app, game_index)) return "";
     const PlayerTitleEnhancement *enhancement = &app->title_enhancements[game_index];
-    return enhancement->cull_available ? "" : enhancement->cull_problem;
+    if (!enhancement->cull_available) return enhancement->cull_problem;
+    return enhancement->cull_conflict && player_app_title_60hz_on(app, game_index)
+        ? NK_UI_STR(ADAPTER_PACKAGES_CLASH) : "";
+}
+
+void player_app_title_package_notice(const PlayerApp *app, int game_index, char *out, size_t cap) {
+    if (!out || cap == 0) return;
+    out[0] = '\0';
+    if (!app || game_index < 0 || game_index >= app->game_count) return;
+    const PlayerTitleEnhancement *enhancement = &app->title_enhancements[game_index];
+    size_t used = 0;
+    /* A blocked title and an Ace launch that asks for Wider culling name these themselves. */
+    const char *const problems[] = {
+        player_app_title_60hz_blocked(app, game_index) ? "" : enhancement->problem,
+        player_app_title_cull_problem(app, game_index)[0] ? "" : enhancement->cull_problem,
+    };
+    for (size_t i = 0; i < sizeof(problems) / sizeof(problems[0]); i++) {
+        if (!problems[i][0]) continue;
+        int n = snprintf(out + used, cap - used, NK_UI_STR(ADAPTER_PACKAGE_UNUSED),
+                         used ? " " : "", problems[i]);
+        if (n < 0 || (size_t)n >= cap - used) return;
+        used += (size_t)n;
+    }
+    char timing[32], cull[32];
+    if (enhancement->unread_count > 0 &&
+        player_package_file_name(app->games[game_index].disc_id, "-60hz.json", timing,
+                                 sizeof(timing)) &&
+        player_package_file_name(app->games[game_index].disc_id, "-cull.json", cull,
+                                 sizeof(cull))) {
+        int more = enhancement->unread_count - 1;
+        int n = snprintf(out + used, cap - used, NK_UI_STR(ADAPTER_PACKAGE_FILE_UNREAD),
+                         used ? " " : "", enhancement->unread_file, timing, cull);
+        if (n < 0 || (size_t)n >= cap - used) return;
+        used += (size_t)n;
+        if (more > 0) {
+            (void)snprintf(out + used, cap - used,
+                           more == 1 ? NK_UI_STR(ADAPTER_PACKAGE_FILE_UNREAD_ONE_MORE)
+                                     : NK_UI_STR(ADAPTER_PACKAGE_FILE_UNREAD_MORE), more);
+        }
+    }
 }
 
 /* The variant the title launches: its enhanced build when its 60 FPS game logic is on and its
@@ -4030,6 +4234,8 @@ static void player_app_select_package_variant(PlayerApp *app, int game_index) {
     bool logic_60 = enhancement->available && logic_60_on;
     bool cull = enhancement->cull_available &&
                 player_app_title_cull_on_play(app, game_index, &play, logic_60_on);
+    /* Never a build the package builder would refuse: the title page says why. */
+    if (logic_60 && enhancement->cull_conflict) cull = false;
     char before[sizeof(game->enhancement_package_id)];
     memcpy(before, game->enhancement_package_id, sizeof(before));
     player_app_choose_package_variant(game, enhancement, logic_60, cull);
@@ -4084,7 +4290,8 @@ static bool player_build_variant(const PlayerTitleEnhancement *enhancement, int 
                                  GameRecord *game) {
     bool timing = (parts & 1) != 0;
     bool cull = (parts & 2) != 0;
-    if ((timing && !enhancement->available) || (cull && !enhancement->cull_available)) {
+    if ((timing && !enhancement->available) || (cull && !enhancement->cull_available) ||
+        (timing && cull && enhancement->cull_conflict)) {
         return false;
     }
     player_app_choose_package_variant(game, enhancement, timing, cull);
@@ -4130,6 +4337,9 @@ void player_app_refresh_title_enhancements(PlayerApp *app) {
                                             &app->title_enhancements[i]);
         player_app_select_package_variant(app, i);
     }
+    player_scan_unread_packages(have_root ? user_root : NULL, app->games, app->title_enhancements,
+                                app->game_count < MAX_LIBRARY_GAMES ? app->game_count
+                                                                    : MAX_LIBRARY_GAMES);
 }
 
 /* After a change to what a title plays: read its package again (the title page is where a
@@ -4144,6 +4354,8 @@ static void player_app_title_play_changed(PlayerApp *app, int game_index) {
                                         have_shipped ? shipped : NULL,
                                         &app->games[game_index],
                                         &app->title_enhancements[game_index]);
+    player_scan_unread_packages(have_root ? user_root : NULL, &app->games[game_index],
+                                &app->title_enhancements[game_index], 1);
     player_app_select_package_variant(app, game_index);
     if (game_index == app->selected_game_index) app->request_package_status_retry = true;
 }
@@ -4716,7 +4928,27 @@ int player_app_title_part(const PlayerApp *app, int game_index, int part) {
 bool player_app_title_can_choose_short_waits(const PlayerApp *app, int game_index) {
     return app && game_index >= 0 && game_index < app->game_count &&
            player_app_title_play_mode(app, game_index) == PLAYER_PLAY_ACE &&
-           app->title_enhancements[game_index].available;
+           app->title_enhancements[game_index].available &&
+           app->title_enhancements[game_index].has_load_waits;
+}
+
+const char *player_app_title_part_missing(const PlayerApp *app, int game_index, int part) {
+    if (!app || game_index < 0 || game_index >= app->game_count ||
+        player_app_title_play_mode(app, game_index) != PLAYER_PLAY_ACE) {
+        return "";
+    }
+    const PlayerTitleEnhancement *enhancement = &app->title_enhancements[game_index];
+    if (!enhancement->available) return "";
+    if (part == PLAYER_PART_SHADOW && !enhancement->has_soft_shadows) {
+        return NK_UI_STR(ADAPTER_PART_SHADOW_NOT_IN_GAME);
+    }
+    if (part != PLAYER_PART_CULL) return "";
+    if (!enhancement->cull_available) {
+        return enhancement->cull_problem[0] ? enhancement->cull_problem
+                                            : NK_UI_STR(ADAPTER_PART_CULL_NOT_IN_GAME);
+    }
+    return enhancement->cull_conflict && player_app_title_60hz_on(app, game_index)
+        ? NK_UI_STR(ADAPTER_PACKAGES_CLASH) : "";
 }
 
 void player_app_cycle_title_part(PlayerApp *app, int game_index, int part) {
@@ -5036,6 +5268,12 @@ const char *player_app_achievements_block(const PlayerApp *app, int game_index) 
 bool player_app_achievements_unsupported(const PlayerApp *app, int game_index) {
     return app && game_index >= 0 && game_index < app->game_count &&
            achievements_game_moved(&app->games[game_index]);
+}
+
+uint32_t player_ach_unsupported_wait_ms(uint32_t last_ms, uint64_t failed_read_ms) {
+    if (failed_read_ms <= 1000u) return 0u;
+    if (last_ms == 0u) return 30000u;
+    return last_ms >= 300000u ? 600000u : last_ms * 2u;
 }
 
 const char *player_launch_achievements_block(const PlayerLaunchWork *work) {
@@ -6911,6 +7149,17 @@ const char *player_folder_open_failure_hint(NkHostKind host) {
        install or a WSL distribution can lack. */
     return "Nakagawa asks xdg-open (from xdg-utils) to show folders, and that "
            "did not work here.";
+}
+
+const char *player_build_tool_missing_text(NkHostKind host, const char *tool,
+                                           bool system_read_only) {
+    if (host == NK_HOST_WINDOWS || host == NK_HOST_ANDROID || !tool) return NULL;
+    if (host == NK_HOST_LINUX && system_read_only) {
+        return NK_UI_STR(ERROR_BUILD_TOOLS_READ_ONLY_SYSTEM);
+    }
+    if (strcmp(tool, "python") == 0) return NK_UI_STR(ERROR_BUILD_TOOLS_NO_PYTHON);
+    if (strcmp(tool, "gcc") == 0) return NK_UI_STR(ERROR_BUILD_TOOLS_NO_GCC);
+    return NK_UI_STR(ERROR_BUILD_TOOLS_NO_MAKE);
 }
 
 const char *player_data_dir_unavailable_text(NkHostKind host) {
@@ -11099,11 +11348,16 @@ static bool player_app_start_package_build_view(PlayerApp *app, int game_index,
            package that provides it. */
         char missing_tool[32];
         char missing_message[1024];
-        (void)package_builder_toolchain_missing(have_python, have_gcc, have_make,
+        const bool read_only = package_builder_system_read_only();
+        (void)package_builder_toolchain_missing(have_python, have_gcc, have_make, read_only,
                                                 missing_tool, sizeof(missing_tool),
                                                 missing_message, sizeof(missing_message));
-        player_app_set_error(app, "BUILD_TOOLCHAIN_MISSING", "Build tools not found",
-                             missing_message, "Back to library", VIEW_LIBRARY);
+        const char *text = player_build_tool_missing_text(nk_platform_host_kind(), missing_tool,
+                                                          read_only);
+        player_app_set_error_with_details(app, "BUILD_TOOLCHAIN_MISSING", "Build tools not found",
+                                          text ? text : missing_message,
+                                          text ? missing_message : "",
+                                          "Back to library", VIEW_LIBRARY);
         return false;
     }
     if (!have_python || missing_toolchain) {

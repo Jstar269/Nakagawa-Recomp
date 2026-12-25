@@ -95,6 +95,9 @@ ALLOWLIST: Mapping[str, tuple[int, str]] = {
            "system's tar, the Linux archive, #5102) or UPDATE_INSTALL_ANDROID (the system "
            "installer, the APK, #5102), plus <windows.h> and the POSIX feature macro; "
            "nk_update_install_supported() tells callers"),
+    "src/player/ui/player_ui_access.c": (
+        1, "the launcher for a screen reader (#2748): the whole file is the Windows backend (UI "
+           "Automation), with one test around it; it needs no SDL, so it is not in player_host.c"),
     "src/ui/nk_ui_ttf.c": (
         3, "the SDL3_ttf default name on Win32, macOS and Android (APK libraries carry "
            "no version): the UI library links no platform layer"),

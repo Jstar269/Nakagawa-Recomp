@@ -927,16 +927,32 @@ def _runtime_kind(path: Path) -> str | None:
     return "runtime-library" if soname else "executable"
 
 
+#: Libraries a release never ships beside the Linux player (#5169). The Linux HTTPS transport
+#: of #5102 opens the host's libcurl by name with ``dlopen``, which searches the player's
+#: ``$ORIGIN`` run path, its own folder, before the system's library folders, so a copy there
+#: would replace the host's TLS library with whatever that file is. Only the names a loader
+#: could take for the library match (``libcurl.so``, ``libcurl.so.4``, ``libcurl.so.4.8.0``):
+#: a companion such as ``libcurl.so.4.LICENSE`` is another file.
+HOST_ONLY_LIBRARY = re.compile(r"libcurl(?:-gnutls)?\.so(?:\.[0-9]+)*", re.IGNORECASE)
+
+
 def _runtime_binaries(target_dir: Path) -> list[Path]:
     """Every executable and runtime library directly in ``target_dir``, sorted by lower-case name.
 
     PE files by suffix (``.exe``, ``.dll``); ELF files (the Linux player and its shared
-    libraries) by their magic, whatever their name.
+    libraries) by their magic, whatever their name. An entry named as a host-only library
+    (:data:`HOST_ONLY_LIBRARY`) is refused whatever it holds, a link included.
     """
     if not target_dir.is_dir():
         raise RuntimeManifestError(f"RUNTIME_MANIFEST_FOLDER_MISSING: {target_dir} is not a folder")
     found: list[Path] = []
     for entry in target_dir.iterdir():
+        if HOST_ONLY_LIBRARY.fullmatch(entry.name):
+            raise RuntimeManifestError(
+                f"RUNTIME_HOST_ONLY_LIBRARY: {entry.name} is in {target_dir}; libcurl comes from the "
+                "host, and a copy beside the player is found first through its $ORIGIN run path. "
+                "Remove it"
+            )
         if entry.suffix.lower() not in RUNTIME_BINARY_KINDS and not package_notices.is_elf_file(entry):
             continue
         if entry.is_symlink() or not entry.is_file():

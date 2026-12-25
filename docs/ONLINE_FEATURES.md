@@ -343,7 +343,10 @@ release date. [RetroAchievements announcement, December 6, 2026](https://retroac
   does not identify its disc for RetroAchievements, asks for no achievement set, evaluates no frame and sends
   nothing, and its page says "Achievements don't work in this game yet."
   ([#5659](https://github.com/Jstar269/nakagawa-recomp/issues/5659)). An unlock that v0.0.4 saved for it while
-  offline is still sent after the next sign-in ([#5693](https://github.com/Jstar269/nakagawa-recomp/issues/5693)).
+  offline was not earned: the player drops it before the queue is sent, and its log says how many it dropped.
+  That needs the game in the library with a readable disc image, because the hash of the disc is what names the
+  game in the queue; until then they may still be sent. The player looks right before each send. Only after a disc image
+  took more than a second to fail does it wait before it looks again: 30 seconds, then longer, up to 10 minutes.
 - **No telemetry.** Nothing else about the player, the PC or play is sent.
 - **Tests** use rcheevos' server callback with canned responses and never touch the internet. The
   egress allowlist permits the player's existing transport as the caller, while the bridge and vendored
@@ -711,8 +714,8 @@ client already speaks, so the same client serves Local play and Online play.
      `.minisig` with `nk_minisign_verify` (`src/core/nk_sig.h`: minisign's prehashed `ED` and legacy `Ed`
      forms, the key ID and the trusted comment's global signature), on `nk_ed25519_verify` and the vendored
      Monocypher 4.0.3 Ed25519 and BLAKE2b code (`third_party/monocypher/`). The public key is read at build
-     time from `assets/update_signing_key.pub`; until the owner commits that file, the build carries no key and
-     offers only the release page. Tests: `ed25519-verify-selftest` (the RFC 8032 vectors and real minisign
+     time from `assets/update_signing_key.pub`, in the repository since v0.1.0; a build without it carries no key
+     and offers only the release page. Tests: `ed25519-verify-selftest` (the RFC 8032 vectors and real minisign
      output, TEST-ONLY key) and the update tests above (TEST-ONLY keys derived at run time).
    - **Built (#3949):** a second, post-quantum signature that must also hold. The checksum file is signed a
      second time with an SLH-DSA-SHA2-128s key (FIPS 205) by minisign 2.0.0; the player checks the

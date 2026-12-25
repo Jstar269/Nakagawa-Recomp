@@ -315,6 +315,8 @@ jobs:
 
       - name: Run shared all-files checks
         env:
+          # The next step reuses the binary from this run's pinned environment.
+          PRE_COMMIT_HOME: ${{ runner.temp }}/pre-commit
           # The Python tooling job runs these exact pinned mypy checks.
           SKIP: mypy-tools
         run: pre-commit run --all-files --show-diff-on-failure
@@ -327,12 +329,14 @@ jobs:
 
       - name: Locate the pinned Betterleaks binary
         shell: bash
+        env:
+          PRE_COMMIT_HOME: ${{ runner.temp }}/pre-commit
         run: |
           set -euo pipefail
           # pre-commit uses the system Go toolchain when the runner provides one
           # and otherwise creates a versioned golangenv-* environment.  Discover
           # either form instead of assuming the fallback environment name.
-          betterleaks_bin="$(find "${PRE_COMMIT_HOME:-$HOME/.cache/pre-commit}" -type f -path '*/golangenv-*/bin/betterleaks' -print -quit)"
+          betterleaks_bin="$(find "$PRE_COMMIT_HOME" -type f -path '*/golangenv-*/bin/betterleaks' -print -quit)"
           test -n "$betterleaks_bin"
           echo "BETTERLEAKS_BIN=$betterleaks_bin" >> "$GITHUB_ENV"
 
@@ -340,21 +344,23 @@ jobs:
         shell: bash
         env:
           BASE_SHA: ${{ github.event.pull_request.base.sha }}
-        # A pull request is judged by the commits it adds. The full-history checkout also
-        # fetches every other branch, and Betterleaks' default `git log --all` failed every
-        # pull request on one unrelated branch's finding (79d9ef6e, on #1669's branch).
-        # Without a pull-request base (pushes, merge groups, the schedule, manual runs) the
-        # scan covers all history reachable from HEAD. `git log -p` prints no patch for a
-        # merge commit unless told to, so `--diff-merges=first-parent` makes every merge
-        # show what it brought to its first parent: a value typed while resolving a merge
-        # of main and removed in a later commit is still scanned (the merge-only canary in
-        # tools/betterleaks_canary.py).
+        # Bound the scan to the PR range or history reachable from HEAD.
+        # Include merge patches so a finding introduced during conflict
+        # resolution is caught even if a later commit removes it. Inline allow
+        # markers are ignored. Content over a size limit is skipped with only a
+        # warning and exit 0, so the step fails on that warning; the blob limit
+        # is raised to GitHub's 100 MiB file limit.
         run: |
           set -euo pipefail
+          revision=HEAD
           if [ -n "$BASE_SHA" ]; then
-            "$BETTERLEAKS_BIN" git . --redact --verbose --log-opts="--full-history --diff-merges=first-parent ${BASE_SHA}..HEAD"
-          else
-            "$BETTERLEAKS_BIN" git . --redact --verbose --log-opts="--full-history --diff-merges=first-parent HEAD"
+            revision="${BASE_SHA}..HEAD"
+          fi
+          log="$RUNNER_TEMP/betterleaks-history.log"
+          "$BETTERLEAKS_BIN" git . --config .betterleaks.toml --redact --validate=false --analyze=false --no-allow-signatures --include=merges --git-max-blob-mib=100 --revision="$revision" 2>&1 | tee "$log"
+          if grep -F -q 'skipped Git content over a limit' "$log"; then
+            echo "::error::Betterleaks skipped Git content over a size limit, so the history scan is incomplete"
+            exit 1
           fi
 
       - name: Run Betterleaks synthetic canaries

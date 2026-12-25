@@ -430,6 +430,11 @@ class LibraryBuildTests(unittest.TestCase):
                          {"name": "Synthetic", "version": "1", "discs": 1, "serials": 0})
         markdown = (self.reports / "library-build.md").read_text(encoding="utf-8")
         self.assertIn("## Disc verification", markdown)
+        # The report prints the labels docs/COMPATIBILITY.md explains, never the stored name (#5549).
+        self.assertIn("| Verified retail | 1 |\n| Unlisted copy | 1 |\n| Unknown | 1 |\n| Not checked | 0 |",
+                      markdown)
+        self.assertRegex(markdown, r"(?m)^\| TEST70012 \| .*T-En.* \| Unlisted copy \|$")
+        self.assertNotIn("MODIFIED", markdown)
         self.assertEqual(len(hashed), 3)
         # A second run reuses the hashes of the unchanged files.
         self.build(dat=dat, verify_only=True, hash_disc=hash_disc).run()

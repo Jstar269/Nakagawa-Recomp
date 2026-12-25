@@ -2258,7 +2258,7 @@
       }
     },
     {
-      "path": "docs/images/brand/og-card-2.png",
+      "path": "docs/images/brand/og-card-3.png",
       "classification": "reviewed_documentation",
       "evidence": {
         "source": "public documentation review",
@@ -2322,7 +2322,7 @@
       }
     },
     {
-      "path": "docs/media/launcher-building.png",
+      "path": "docs/media/launcher-building-2.png",
       "classification": "reviewed_documentation",
       "evidence": {
         "source": "public documentation review",
@@ -2346,7 +2346,7 @@
       }
     },
     {
-      "path": "docs/media/launcher-library.png",
+      "path": "docs/media/launcher-library-2.png",
       "classification": "reviewed_documentation",
       "evidence": {
         "source": "public documentation review",
@@ -4111,6 +4111,17 @@
         "evidence_tier": "S",
         "generator": "documented public-source data path",
         "source_family": "public source data"
+      }
+    },
+    {
+      "path": "src/player/ui/player_ui_access.c",
+      "classification": "project_authored_attested",
+      "evidence": {
+        "source": "docs/provenance/IMPLEMENTATION_PROVENANCE.json",
+        "record_id": "player_ui_access_2748_20261223",
+        "evidence_tier": "S",
+        "authorship": "project-authored-independent record",
+        "upstream_attribution": null
       }
     },
     {
@@ -20746,6 +20757,14 @@
         "evidence_tier": "S",
         "authorship": "project-authored-independent record",
         "upstream_attribution": null
+      }
+    },
+    {
+      "path": "tools/test_codegen_pairs.py",
+      "classification": "synthetic_fixture",
+      "evidence": {
+        "source": "test-file class rule",
+        "statement": "no path-specific record; the trusted test-file class rule admitted this file at the attested head: a unittest module under the project's own GPL-3.0-or-later header, with no further notice or origin wording, none of the encoded-data shapes the rule screens for, and no file other than a test or a document naming its module"
       }
     },
     {

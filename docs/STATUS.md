@@ -13,8 +13,8 @@ carries no frozen counts: verify current state on the linked live issue.
 
 ## Releases and the development version
 
-The first full release is [v0.1.0](RELEASE_NOTES_v0.1.0.md). The player and release manifest both use
-`0.1.0` at the freeze. Development continues on `main`.
+The latest release is [v0.1.0](RELEASE_NOTES_v0.1.0.md), the first full release. `main` is the development line
+toward v0.1.1, and its builds call themselves `0.1.1-dev`.
 
 ## Live work areas
 

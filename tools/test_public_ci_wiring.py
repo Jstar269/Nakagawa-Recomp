@@ -19,10 +19,11 @@ import subprocess
 import sys
 import tempfile
 import textwrap
+import tomllib
 import unittest
 from types import ModuleType
 from typing import ClassVar, NamedTuple, TypeGuard, TypeVar, TypedDict
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from unittest import mock
 from xml.etree import ElementTree
 
@@ -3766,28 +3767,107 @@ class PublicExportJobTests(unittest.TestCase):
         self.assertIn("    timeout-minutes: 35", hygiene)
 
     def test_betterleaks_history_scan_is_bounded_to_this_change(self) -> None:
-        """A pull request is scanned only for the commits it adds; never with `git log --all`.
-
-        The checkout fetches every branch (fetch-depth: 0), and Betterleaks' default log
-        options are `--all`, so one unrelated branch's finding failed every pull request.
-        Pushes and other events scan all history reachable from HEAD.
-        """
+        for name in ("Run shared all-files checks", "Locate the pinned Betterleaks binary"):
+            self.assertIn("PRE_COMMIT_HOME: ${{ runner.temp }}/pre-commit",
+                          "\n".join(_ci_step(self.blocks["hygiene"], name) or []))
         step = _ci_step(self.blocks["hygiene"], "Scan reachable sanitized Git history with Betterleaks")
         self.assertIsNotNone(step)
-        text = "\n".join(step or [])
+        step_text = "\n".join(step or [])
+        self.assertIn("BASE_SHA: ${{ github.event.pull_request.base.sha }}", step_text)
+        self.assertIn("revision=HEAD", step_text)
+        self.assertIn('if [ -n "$BASE_SHA" ]; then\n            revision="${BASE_SHA}..HEAD"', step_text)
+        options = " ".join((*betterleaks_canary.DETECTION_ONLY, *betterleaks_canary.HISTORY_OPTIONS))
         scans = [line.strip() for line in step or [] if '"$BETTERLEAKS_BIN" git .' in line]
-        self.assertEqual(len(scans), 2, text)
-        self.assertTrue(all("--log-opts=" in scan for scan in scans),
-                        "a bare `git .` scan defaults to `git log --all`")
-        self.assertFalse(any("--all" in scan for scan in scans))
-        self.assertIn("BASE_SHA: ${{ github.event.pull_request.base.sha }}", text)
-        self.assertIn('if [ -n "$BASE_SHA" ]; then', text)
-        # The canary proves a merge-only value is found with these exact log options, and
-        # `git log -p` gives a merge commit no patch without `--diff-merges`.
-        options = betterleaks_canary.HISTORY_LOG_OPTIONS
-        self.assertIn("--diff-merges=first-parent", options)
-        self.assertIn(f'--log-opts="{options} ${{BASE_SHA}}..HEAD"', scans[0])
-        self.assertIn(f'--log-opts="{options} HEAD"', scans[1])
+        self.assertEqual(scans, [
+            f'"$BETTERLEAKS_BIN" git . --config .betterleaks.toml {options} --revision="$revision" 2>&1 | tee "$log"',
+        ])
+        self.assertIn("--no-allow-signatures", scans[0].split())
+        self.assertIn("--git-max-blob-mib=100", scans[0].split())
+
+    def test_betterleaks_history_scan_fails_when_content_is_skipped_over_a_limit(self) -> None:
+        """Betterleaks v2 skips a blob over its size limit, or a commit over its tree limits, with a warning, and
+        still reports no leaks with exit 0. Failing-before: the step ran the scanner alone, so a token in a skipped
+        blob passed."""
+        step = _ci_step(self.blocks["hygiene"], "Scan reachable sanitized Git history with Betterleaks")
+        step_text = "\n".join(step or [])
+        self.assertIn('          log="$RUNNER_TEMP/betterleaks-history.log"\n', step_text)
+        self.assertIn("          set -euo pipefail\n", step_text)
+        self.assertIn(
+            f"          if grep -F -q '{betterleaks_canary.LIMIT_SKIP}' \"$log\"; then\n"
+            '            echo "::error::Betterleaks skipped Git content over a size limit, so the history scan is '
+            'incomplete"\n'
+            "            exit 1\n"
+            "          fi",
+            step_text,
+        )
+        self.assertLess(step_text.index('| tee "$log"'), step_text.index("if grep -F -q"))
+
+    def test_betterleaks_hook_scans_supplied_files_without_provider_requests(self) -> None:
+        config = (ROOT / ".pre-commit-config.yaml").read_text(encoding="utf-8")
+        entry = re.search(r"(?m)^        entry: betterleaks (.*)$", config)
+        self.assertIsNotNone(entry)
+        assert entry is not None
+        options = " ".join(betterleaks_canary.DETECTION_ONLY)
+        self.assertEqual(entry[1], f"fs --config .betterleaks.toml {options}")
+        self.assertIn("--no-allow-signatures", entry[1].split())
+        self.assertIn("        pass_filenames: true\n        stages: [pre-commit]", config[entry.end():])
+
+    def _run_history_scan(self, scanner: str, base_sha: str = "") -> tuple[subprocess.CompletedProcess[str], str]:
+        """Run the history step's own script as the runner does, with a stub scanner; also return its arguments."""
+        bash, reason = _step_bash()
+        if bash is None:
+            self.skipTest(reason)
+        step = _named_step("\n".join(self.blocks["hygiene"]), "Scan reachable sanitized Git history with Betterleaks")
+        self.assertEqual(_step_fields(step)["shell"], "bash")
+        with tempfile.TemporaryDirectory() as tmp:
+            scratch = Path(tmp)
+            stub = scratch / "betterleaks"
+            stub.write_bytes(f'#!/usr/bin/env bash\nprintf "%s\\n" "$*" > "$NK_TEST_ARGS"\n{scanner}\n'.encode())
+            stub.chmod(0o755)
+            script = scratch / "step.sh"
+            script.write_bytes(_step_script(step).encode("utf-8"))
+            arguments = scratch / "arguments"
+            env = os.environ | {"BASE_SHA": base_sha, "BETTERLEAKS_BIN": _bash_path(stub),
+                                "RUNNER_TEMP": _bash_path(scratch), "NK_TEST_ARGS": _bash_path(arguments)}
+            done = subprocess.run(
+                [bash, "--noprofile", "--norc", "-eo", "pipefail", _bash_path(script)], cwd=scratch, env=env,
+                capture_output=True, text=True, encoding="utf-8", timeout=60, check=False)
+            return done, arguments.read_text(encoding="utf-8") if arguments.is_file() else ""
+
+    def test_betterleaks_history_step_passes_only_on_a_complete_clean_scan(self) -> None:
+        """The scan's output goes through tee, so without pipefail the step would end with tee's exit code.
+        Failing-before: with `set +o pipefail` ahead of the scan a leak exited 0 and every test passed."""
+        for base_sha, revision in (("", "HEAD"), ("abc123", "abc123..HEAD")):
+            with self.subTest(base_sha=base_sha):
+                done, arguments = self._run_history_scan("echo 'INF no leaks found' >&2", base_sha)
+                self.assertEqual(done.returncode, 0, done.stdout + done.stderr)
+                self.assertIn("no leaks found", done.stdout)
+                self.assertIn(f"--revision={revision}", arguments.split())
+        for label, scanner in {
+            "leak": "echo 'WRN leaks found: 1' >&2; exit 1",
+            "scanner error": "echo 'FTL unable to load config' >&2; exit 2",
+            "size-limit warning": f"echo 'WRN {betterleaks_canary.LIMIT_SKIP}' >&2",
+        }.items():
+            with self.subTest(label=label):
+                done, arguments = self._run_history_scan(scanner)
+                self.assertTrue(arguments, "the stub scanner did not run")
+                self.assertNotEqual(done.returncode, 0, done.stdout + done.stderr)
+
+    def test_hygiene_runs_its_scanner_checks_from_the_protected_canary(self) -> None:
+        """A pull request can change a test module without a CI-change approval, so one that Hygiene ran could alter
+        the job for the steps after it, and a test there could skip unseen. Failing-before: Hygiene ran two classes
+        of this module before its Markdown lint, and with BETTERLEAKS_BIN blank they skipped and the step passed."""
+        hygiene = _uncommented("\n".join(self.blocks["hygiene"]))
+        self.assertNotRegex(hygiene, r"unittest|pytest|\btest_\w+")
+        step = _named_step(hygiene, "Run Betterleaks synthetic canaries")
+        self.assertEqual(_step_fields(step), {
+            "shell": "bash", "run": 'python tools/betterleaks_canary.py --betterleaks "$BETTERLEAKS_BIN"'})
+        canary = "tools/betterleaks_canary.py"
+        self.assertIn(canary, ci_trust_verdict.protected_paths({canary: "x"}, {}, [_workflow_text("ci.yml")]))
+        # Only the locate step sets the binary, so no later step can blank it.
+        self.assertEqual([line.strip() for line in _uncommented(_workflow_text("ci.yml")).splitlines()
+                          if re.search(r"\bBETTERLEAKS_BIN\s*[:=]", line)],
+                         ['echo "BETTERLEAKS_BIN=$betterleaks_bin" >> "$GITHUB_ENV"'])
 
     def test_pre_commit_bootstrap_uses_a_hash_locked_closure(self) -> None:
         step = _ci_step(self.blocks["hygiene"], "Install pre-commit")
@@ -8588,8 +8668,7 @@ class BetterleaksAllowlistTests(unittest.TestCase):
 
     filter_body: ClassVar[str]
 
-    # Built from pieces so this file itself holds no scanner-shaped literal.
-    ALLOWED = "libadler." + "1951" + "c218" + ".prx"
+    ALLOWED = betterleaks_canary.PLAYER_STATE_ALLOWED
 
     CLAUSE = re.compile(
         r'\(attributes\["path"\] == "(?P<path>[^"]+)" &&\s*'
@@ -8620,37 +8699,9 @@ class BetterleaksAllowlistTests(unittest.TestCase):
                                   "rule": "generic-api-key",
                                   "secret": '"' + self.ALLOWED + '"'}])
 
-    @staticmethod
-    def _betterleaks() -> str | None:
-        home = Path(os.environ.get("PRE_COMMIT_HOME", Path.home() / ".cache" / "pre-commit"))
-        for name in ("betterleaks", "betterleaks.exe"):
-            for path in home.glob(f"*/golangenv-*/bin/{name}"):
-                return str(path)
-        return None
-
-    def test_scanner_allows_the_value_and_still_catches_another(self) -> None:
-        scanner = self._betterleaks()
-        if scanner is None:
-            self.skipTest("the pinned Betterleaks binary is not installed (pre-commit has not run here)")
-        line = '    assert(strcmp(key, "{}") == 0);\n'
-        with tempfile.TemporaryDirectory() as tmp:
-            target = Path(tmp) / "tests" / "native" / "test_player_state.c"
-            target.parent.mkdir(parents=True)
-            config = Path(tmp) / ".betterleaks.toml"
-            config.write_text((ROOT / ".betterleaks.toml").read_text(encoding="utf-8"), encoding="utf-8")
-
-            def scan(value: str) -> int:
-                target.write_text(line.format(value), encoding="utf-8")
-                return subprocess.run([scanner, "dir", ".", "--config", str(config), "--no-color"],
-                                      cwd=tmp, capture_output=True, text=True, timeout=120).returncode
-
-            self.assertEqual(scan(self.ALLOWED), 0, "the allowed value must pass")
-            self.assertNotEqual(scan("libadler." + "7e3a" + "90d4" + ".prx"), 0,
-                                "a different value at the same path must still be caught")
-
 
 class BetterleaksCanaryExitCodeTests(unittest.TestCase):
-    """tools/betterleaks_canary.py: a positive canary passes only on a detection.
+    """tools/betterleaks_canary.py: a positive canary passes only on a detection, a negative one only on a clean scan.
 
     Betterleaks exits 1 for leaks found and also for a fatal error (a config that does
     not load, a git target that is not a repository). With exit 1 as the positive
@@ -8658,31 +8709,79 @@ class BetterleaksCanaryExitCodeTests(unittest.TestCase):
     """
 
     FAKE = "fake-betterleaks"
+    #: The pinned binary's default inline allow markers.
+    SCANNER_ALLOW_MARKERS = ("betterleaks" + ":allow", "gitleaks" + ":allow")
 
     @staticmethod
-    def _fake_scanner(*, broken_rule_config: bool):
+    def _fake_scanner(*, broken_rule_config: bool, fails: Callable[[list[str]], bool] | None = None,
+                      skips_over_limit: Callable[[list[str]], bool] | None = None,
+                      limit_message: str = "skipped Git content over a limit", loads_any_config: bool = False,
+                      allows_player_state_path: bool = False):
         """A stand-in that answers each canary scan as a working scanner would.
 
         It mirrors the pinned binary's codes: a leak exits with --exit-code (default 1),
         a clean scan exits 0, and a config that fails to load exits 1 whatever
-        --exit-code says.
+        --exit-code says. Like the binary, it drops a finding on a line carrying an
+        allow marker unless the command passes --no-allow-signatures. A command
+        ``fails`` selects ends in a scanner error (exit 1), and one ``skips_over_limit``
+        selects logs the binary's size-limit warning and otherwise answers as usual.
+        A blob over --git-max-blob-mib in the over-limit repository is skipped with
+        ``limit_message``. ``loads_any_config`` accepts a config that is not TOML, and
+        ``allows_player_state_path`` drops every finding in the player-state test.
         """
         import betterleaks_canary
 
         real_run = subprocess.run
-        clean_targets = {("dir", "tools/test_history_audit.py"), ("git", ".")}
+        clean_targets = {("fs", "tools/test_history_audit.py"), ("git", ".")}
+
+        def marked(command: list[str], cwd: object) -> bool:
+            path = Path(str(cwd or ".")) / command[2]
+            return (command[1] == "fs" and "--no-allow-signatures" not in command and path.is_file()
+                    and any(marker.encode() in path.read_bytes()
+                            for marker in BetterleaksCanaryExitCodeTests.SCANNER_ALLOW_MARKERS))
+
+        def loads(config: Path) -> bool:
+            try:
+                tomllib.loads(config.read_text(encoding="utf-8"))
+            except tomllib.TOMLDecodeError:
+                return loads_any_config
+            return True
+
+        def allowed(command: list[str], cwd: object) -> bool:
+            if command[1:3] != ["fs", betterleaks_canary.PLAYER_STATE_TEST]:
+                return False
+            text = (Path(str(cwd)) / command[2]).read_text(encoding="utf-8")
+            return allows_player_state_path or betterleaks_canary.PLAYER_STATE_ALLOWED in text
+
+        def over_limit(command: list[str]) -> bool:
+            limit = next((int(part.partition("=")[2]) for part in command
+                          if part.startswith("--git-max-blob-mib=")), 64)
+            blob = Path(command[2]) / "over-limit.txt"
+            return command[1] == "git" and blob.is_file() and blob.stat().st_size > limit << 20
 
         def fake_run(command, *args, **kwargs):
             if not command or command[0] != BetterleaksCanaryExitCodeTests.FAKE:
                 return real_run(command, *args, **kwargs)
             mode, target = command[1], command[2]
             config = Path(command[command.index("--config") + 1])
-            if broken_rule_config and config != betterleaks_canary.CONFIG:
+            if not loads(config) or (broken_rule_config and config != betterleaks_canary.CONFIG):
                 return subprocess.CompletedProcess(command, 1, None, "FTL unable to load config\n")
-            if (mode, target) in clean_targets or (mode == "git" and Path(target).name == "ignored-repo"):
-                return subprocess.CompletedProcess(command, 0, None, "")
+            if fails is not None and fails(command):
+                return subprocess.CompletedProcess(command, 1, None, "FTL failed to scan Git repository\n")
+            if over_limit(command):
+                return subprocess.CompletedProcess(command, 0, None, f"WRN {limit_message}\n")
+            log = ""
+            if skips_over_limit is not None and skips_over_limit(command):
+                log = 'WRN skipped Git content over a limit content="blob size 70000000 exceeds limit 67108864"\n'
+            cwd = kwargs.get("cwd")
+            if marked(command, cwd) or allowed(command, cwd) or (mode, target) in clean_targets or (
+                mode == "git" and (Path(target).name == "ignored-repo" or
+                                   (Path(target).name == "merge-only-repo" and
+                                    betterleaks_canary.HISTORY_MERGES not in command))
+            ):
+                return subprocess.CompletedProcess(command, 0, None, log)
             leak_exit = int(command[command.index("--exit-code") + 1]) if "--exit-code" in command else 1
-            return subprocess.CompletedProcess(command, leak_exit, None, "WRN leaks found: 1\n")
+            return subprocess.CompletedProcess(command, leak_exit, None, log + "WRN leaks found: 1\n")
 
         return mock.patch.object(betterleaks_canary.subprocess, "run", side_effect=fake_run)
 
@@ -8693,8 +8792,7 @@ class BetterleaksCanaryExitCodeTests(unittest.TestCase):
             self.assertEqual(betterleaks_canary.run(self.FAKE), 0)
 
     def test_history_canary_scans_only_what_head_reaches(self) -> None:
-        """A bare `git .` scan defaults to `git log --all`, and the CI checkout fetches
-        every branch, so one unrelated branch's finding failed every pull request."""
+        """The CI checkout fetches other branches, so pin the canary's revision."""
         import betterleaks_canary
 
         commands: list[list[str]] = []
@@ -8704,9 +8802,114 @@ class BetterleaksCanaryExitCodeTests(unittest.TestCase):
                         if call.args and call.args[0] and call.args[0][0] == self.FAKE]
         checkout = [command for command in commands if command[1:3] == ["git", "."]]
         self.assertEqual(len(checkout), 1, commands)
-        options = [part for part in checkout[0] if part.startswith("--log-opts=")]
-        self.assertEqual(options, [f"--log-opts={betterleaks_canary.HISTORY_LOG_OPTIONS} HEAD"])
-        self.assertFalse(any("--all" in part for part in checkout[0]))
+        options = [part for part in checkout[0]
+                   if part.startswith(("--include=", "--git-max-blob-mib=", "--revision="))]
+        self.assertEqual(options, [*betterleaks_canary.HISTORY_OPTIONS, "--revision=HEAD"])
+        for command in commands:
+            self.assertTrue(set(betterleaks_canary.DETECTION_ONLY).issubset(command))
+
+    def test_a_scanner_error_fails_a_canary_that_expects_no_leaks(self) -> None:
+        """A canary that expects a clean scan passes only on exit 0. Failing-before: the fake scanner failed only
+        positive canaries, so a guard that let a scanner error pass where no leak was expected passed every test."""
+        import betterleaks_canary
+
+        negatives: dict[str, Callable[[list[str]], bool]] = {
+            "deliberate-history-audit-fixture": lambda command: command[1:3] == ["fs", "tools/test_history_audit.py"],
+            "ignored-untracked-history": lambda command: (
+                command[1] == "git" and Path(command[2]).name == "ignored-repo"),
+            "merge-only-secret-without-merge-patches": lambda command: (
+                command[1] == "git" and Path(command[2]).name == "merge-only-repo"
+                and betterleaks_canary.HISTORY_MERGES not in command),
+            "sanitized-history": lambda command: command[1:3] == ["git", "."],
+        }
+        for label, fails in negatives.items():
+            with (self.subTest(label=label), self._fake_scanner(broken_rule_config=False, fails=fails),
+                  contextlib.redirect_stdout(io.StringIO())):
+                with self.assertRaisesRegex(RuntimeError,
+                                            rf"^{re.escape(label)}: expected exit 0, got 1 \(a scanner error"):
+                    betterleaks_canary.run(self.FAKE)
+
+    def test_content_skipped_over_a_size_limit_fails_the_canary(self) -> None:
+        """Betterleaks skips content over a size limit with only a warning, and the scan still exits as if it were
+        complete. Failing-before: the canary read the exit code alone, so a skipped blob read as scanned."""
+        import betterleaks_canary
+
+        skipped: dict[str, Callable[[list[str]], bool]] = {
+            "sanitized-history": lambda command: command[1:3] == ["git", "."],
+            "merge-only-secret-reachable-history": lambda command: (
+                command[1] == "git" and Path(command[2]).name == "merge-only-repo"
+                and betterleaks_canary.HISTORY_MERGES in command and "--revision=HEAD" in command),
+        }
+        for label, skips in skipped.items():
+            with (self.subTest(label=label), self._fake_scanner(broken_rule_config=False, skips_over_limit=skips),
+                  contextlib.redirect_stdout(io.StringIO())):
+                with self.assertRaisesRegex(RuntimeError,
+                                            rf"^{re.escape(label)}: the scanner skipped content over a size limit"):
+                    betterleaks_canary.run(self.FAKE)
+
+    def test_a_reworded_size_limit_warning_fails_the_canary(self) -> None:
+        """The canary and the hosted history scan find a skipped blob only by the scanner's warning text.
+        Failing-before: no canary made the scanner print it, so an upgrade that reworded it disabled both checks
+        and passed."""
+        with (self._fake_scanner(broken_rule_config=False, limit_message="omitted a Git blob above the maximum"),
+              contextlib.redirect_stdout(io.StringIO())):
+            with self.assertRaisesRegex(RuntimeError, r"^over-limit-blob-warning: the scanner did not log"):
+                betterleaks_canary.run(self.FAKE)
+
+    def test_a_config_that_does_not_load_must_be_a_scanner_error(self) -> None:
+        """Failing-before: only a unit test that skips without the binary checked this."""
+        with (self._fake_scanner(broken_rule_config=False, loads_any_config=True),
+              contextlib.redirect_stdout(io.StringIO())):
+            with self.assertRaisesRegex(RuntimeError, r"^config-that-does-not-load: expected a scanner error"):
+                betterleaks_canary.run(self.FAKE)
+
+    def test_the_player_state_exception_must_not_cover_another_value(self) -> None:
+        """Failing-before: only a unit test that skips without the binary checked this."""
+        with (self._fake_scanner(broken_rule_config=False, allows_player_state_path=True),
+              contextlib.redirect_stdout(io.StringIO())):
+            with self.assertRaisesRegex(RuntimeError, r"^player-state-path-new-value: expected exit 99, got 0"):
+                betterleaks_canary.run(self.FAKE)
+
+    def test_an_inline_allow_marker_cannot_hide_a_canary_secret(self) -> None:
+        """Betterleaks drops a finding whose line carries an allow marker unless --no-allow-signatures is given.
+        Failing-before: no scan passed the flag and no canary planted a marker, so a commit could mark its own
+        secret allowed."""
+        import betterleaks_canary
+
+        self.assertIn("--no-allow-signatures", betterleaks_canary.DETECTION_ONLY)
+        self.assertEqual(betterleaks_canary.ALLOW_MARKERS, self.SCANNER_ALLOW_MARKERS)
+        output = io.StringIO()
+        with self._fake_scanner(broken_rule_config=False), contextlib.redirect_stdout(output):
+            self.assertEqual(betterleaks_canary.run(self.FAKE), 0)
+        for tool in ("betterleaks", "gitleaks"):
+            self.assertIn(f"inline-allow-marker-{tool}: PASS", output.getvalue())
+        honoured = tuple(flag for flag in betterleaks_canary.DETECTION_ONLY if flag != "--no-allow-signatures")
+        with (mock.patch.object(betterleaks_canary, "DETECTION_ONLY", honoured),
+              self._fake_scanner(broken_rule_config=False), contextlib.redirect_stdout(io.StringIO())):
+            with self.assertRaisesRegex(RuntimeError, r"^inline-allow-marker-betterleaks: expected exit 99, got 0"):
+                betterleaks_canary.run(self.FAKE)
+
+    def test_only_linked_checkout_allows_external_git_objects(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            for linked in (False, True):
+                with self.subTest(linked=linked):
+                    checkout = Path(tmp) / ("linked" if linked else "standalone")
+                    checkout.mkdir()
+                    git_metadata = checkout / ".git"
+                    if linked:
+                        git_metadata.write_text("gitdir: linked-worktree\n", encoding="utf-8")
+                    else:
+                        git_metadata.mkdir()
+                    with (
+                        mock.patch.object(betterleaks_canary, "ROOT", checkout),
+                        self._fake_scanner(broken_rule_config=False) as scanner,
+                        contextlib.redirect_stdout(io.StringIO()),
+                    ):
+                        self.assertEqual(betterleaks_canary.run(self.FAKE), 0)
+                    history = [call.args[0] for call in scanner.call_args_list
+                               if call.args[0][:3] == [self.FAKE, "git", "."]]
+                    self.assertEqual(len(history), 1)
+                    self.assertEqual("--allow-external-objects" in history[0], linked)
 
     def test_config_that_does_not_load_fails_the_positive_canary(self) -> None:
         import betterleaks_canary
@@ -8714,22 +8917,6 @@ class BetterleaksCanaryExitCodeTests(unittest.TestCase):
         with self._fake_scanner(broken_rule_config=True), contextlib.redirect_stdout(io.StringIO()):
             with self.assertRaisesRegex(RuntimeError, r"fixture-secondary-rule: .*got 1 \(a scanner error"):
                 betterleaks_canary.run(self.FAKE)
-
-    def test_pinned_scanner_config_error_is_not_a_detection(self) -> None:
-        import betterleaks_canary
-
-        scanner = BetterleaksAllowlistTests._betterleaks()
-        if scanner is None:
-            self.skipTest("the pinned Betterleaks binary is not installed (pre-commit has not run here)")
-        with tempfile.TemporaryDirectory() as tmp:
-            target = Path(tmp) / "canary.txt"
-            target.write_text("nothing secret here\n", encoding="utf-8")
-            broken = Path(tmp) / "broken.toml"
-            broken.write_text("[[rules]\nid =\n", encoding="utf-8")
-            result = betterleaks_canary._scan(scanner, "dir", str(target), config=broken)
-            self.assertNotIn(result.returncode, (0, betterleaks_canary.LEAKS_FOUND_EXIT))
-            with self.assertRaisesRegex(RuntimeError, "a scanner error"):
-                betterleaks_canary._require("broken-config", result, leaks=True)
 
 
 if __name__ == "__main__":

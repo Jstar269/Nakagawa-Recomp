@@ -273,6 +273,7 @@ def synthetic_snd0_at3(frames: int = 16) -> bytes:
 def synthetic_art_iso(
     path: Path, *, include_picture: bool = True, icon_bytes: bytes | None = None,
     source_executable: bytes | None = None, clip: bytes | None = None,
+    param_sfo: bytes | None = None,
 ) -> None:
     sector_size = 2048
     icon_image = png_pixel(50, 190, 120) if icon_bytes is None else icon_bytes
@@ -284,6 +285,10 @@ def synthetic_art_iso(
         image += bytearray(sector_size)
     if source_executable is not None:
         assert len(source_executable) <= sector_size, "the synthetic executable must fit one sector"
+    param_lba = len(image) // sector_size
+    if param_sfo is not None:
+        assert len(param_sfo) <= sector_size, "the synthetic PARAM.SFO must fit one sector"
+        image += param_sfo.ljust(sector_size, b"\0")
 
     def both_endian(value: int) -> bytes:
         return struct.pack("<I", value) + struct.pack(">I", value)
@@ -327,6 +332,8 @@ def synthetic_art_iso(
         picture_size = len(png_pixel(50, 100, 190))
     if clip is not None:
         game_records += record(b"SND0.AT3;1", clip_lba, len(clip), False)
+    if param_sfo is not None:
+        game_records += record(b"PARAM.SFO;1", param_lba, len(param_sfo), False)
     if source_executable is not None:
         game_records += record(b"SYSDIR", 21, sector_size, True)
     image[17 * sector_size : 17 * sector_size + len(root_records)] = root_records
@@ -2483,6 +2490,7 @@ class NativePlayerUiTests(unittest.TestCase):
         portable_layout: str | None = None,
         move_portable_marker: bool = False,
         data_root_in_scratch: str | None = None,
+        saved_unlocks: bytes | None = None,
     ) -> dict[str, object]:
         with tempfile.TemporaryDirectory(prefix=".player-ui-test-", dir=ROOT) as tmp:
             scratch = Path(tmp)
@@ -2767,6 +2775,10 @@ class NativePlayerUiTests(unittest.TestCase):
                     library_missing_sources,
                     library_first_fields,
                 )
+            unlock_queue_file = data_folder / "achievements" / "unlock-queue.bin"
+            if saved_unlocks is not None:
+                unlock_queue_file.parent.mkdir(parents=True)
+                unlock_queue_file.write_bytes(saved_unlocks)
             if settings is not None:
                 # A settings.json saved before this run, where the player reads it.
                 config = (localappdata / "Nakagawa" / "config" if os.name == "nt"
@@ -2985,6 +2997,8 @@ class NativePlayerUiTests(unittest.TestCase):
                 "library": persisted_library,
                 "default_profile_files": default_profile_files(),
                 "data_folder_files": files_under(data_folder),
+                "unlock_queue": (unlock_queue_file.read_bytes() if unlock_queue_file.is_file()
+                                 else None),
                 "cheat_db_bytes": cheat_db.read_bytes() if cheat_db.is_file() else None,
                 "dedicated_files": files_under(dedicated),
                 "save_fixture": ({name: (saves / name).read_bytes() for name in files_under(saves)}
@@ -3063,6 +3077,97 @@ class NativePlayerUiTests(unittest.TestCase):
             self.assertEqual(len(outputs), 1, outputs)
             text = outputs[0].read_text(encoding="utf-8", errors="replace")
             self.assertIn("Usage: nakagawa_player", text)
+
+    @unittest.skipUnless(sys.platform == "win32", "player-output.txt is the Windows GUI player's console stand-in")
+    def test_a_second_start_keeps_the_open_launchers_output_file(self) -> None:
+        """#5590: a second start on the same data folder, a plain one or a Steam shortcut's, adds
+        its lines to the open launcher's logs/player-output.txt. Once that launcher is closed, the
+        next start begins the file afresh. Failing before: each second start emptied the file."""
+        with tempfile.TemporaryDirectory(prefix=".player-ui-test-", dir=ROOT) as tmp:
+            scratch = Path(tmp)
+            env = {**os.environ, "SDL_VIDEODRIVER": "dummy", "SDL_RENDER_DRIVER": "software",
+                   "SDL_AUDIO_DRIVER": "dummy", "SR_WINDOW_HIDDEN": "1"}
+            for name in ("APPDATA", "LOCALAPPDATA", "USERPROFILE"):
+                folder = scratch / name.lower()
+                folder.mkdir()
+                env[name] = str(folder)
+            data = scratch / "data"
+            log = data / "logs" / "player-output.txt"
+
+            def start(*args: str) -> "subprocess.Popen[bytes]":
+                return subprocess.Popen(
+                    [sys.executable, "-I", "-c", CONSOLE_LESS_LAUNCHER, str(PLAYER_EXE),
+                     f"--user-data-root={data}", *args],
+                    cwd=ROOT, env=env, creationflags=subprocess.DETACHED_PROCESS,
+                    stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+
+            def read() -> str:
+                return log.read_text(encoding="utf-8", errors="replace") if log.is_file() else ""
+
+            first = start("--empty")
+            try:
+                # Printed once the launcher's window has drawn, after it claimed the data folder.
+                drawn = "next_ui_focus_drawn"
+                deadline = time.monotonic() + 45
+                while drawn not in read() and time.monotonic() < deadline:
+                    self.assertIsNone(first.poll(), read())
+                    time.sleep(0.05)
+                self.assertIn(drawn, read())
+                for args, said in (((), "Nakagawa Recomp is already open; showing that window."),
+                                   (("--launch-title=TEST00007",),
+                                    "--launch-title: Nakagawa Recomp is already open")):
+                    with self.subTest(args=args):
+                        self.assertEqual(start(*args).wait(timeout=90), 0, read())
+                        self.assertIn(drawn, read(), "the open launcher's log was emptied")
+                        self.assertIn(said, read())
+                self.assertIsNone(first.poll(), "the first launcher closed during the test")
+            finally:
+                subprocess.run(["taskkill", "/F", "/T", "/PID", str(first.pid)],
+                               capture_output=True, check=False)
+                first.wait(timeout=30)
+            self.assertEqual(start("--version").wait(timeout=90), 0, read())
+            self.assertTrue(read().startswith("Nakagawa Recomp "), read())
+            self.assertNotIn(drawn, read())
+
+    @unittest.skipUnless(sys.platform == "win32", "player-output.txt is the Windows GUI player's console stand-in")
+    def test_a_refused_data_folder_is_said_without_a_console(self) -> None:
+        """#5591: a --user-data-root that can't be used (here a file stands in its place) is named
+        in the default profile's player-output.txt and in a box, and the player exits 2. A run
+        without a window only logs it: nobody is there to close a box. Failing before: the reason
+        was printed before the output file was open, so nothing was said at all."""
+        with tempfile.TemporaryDirectory(prefix=".player-ui-test-", dir=ROOT) as tmp:
+            scratch = Path(tmp)
+            env = {**os.environ, "SDL_VIDEODRIVER": "dummy", "SDL_AUDIO_DRIVER": "dummy",
+                   "SR_WINDOW_HIDDEN": "1"}
+            for name in ("APPDATA", "LOCALAPPDATA", "USERPROFILE"):
+                folder = scratch / name.lower()
+                folder.mkdir()
+                env[name] = str(folder)
+            taken = scratch / "taken"
+            taken.write_bytes(b"a file")
+            reason = (f"The data folder given with --user-data-root could not be used: '{taken}'. "
+                      "Choose a short folder path you can write to and try again.")
+            for args, boxed in (((), True), (("--launch-title=TEST00007",), True),
+                                (("--launch-now",), True), (("--stage-only",), False),
+                                (("--prepare",), False), (("--screenshot=never.bmp",), False),
+                                (("--launch-title=TEST00007", "--headless-launch"), False),
+                                (("--version",), False)):
+                with self.subTest(args=args):
+                    completed = subprocess.run(
+                        [sys.executable, "-I", "-c", CONSOLE_LESS_LAUNCHER, str(PLAYER_EXE),
+                         f"--user-data-root={taken}", *args],
+                        cwd=ROOT, env=env, creationflags=subprocess.DETACHED_PROCESS,
+                        stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                        stderr=subprocess.DEVNULL, timeout=90, check=False)
+                    self.assertEqual(completed.returncode, 2)
+                    outputs = list(scratch.rglob("player-output.txt"))
+                    self.assertEqual(len(outputs), 1, outputs)
+                    text = outputs[0].read_text(encoding="utf-8", errors="replace")
+                    self.assertIn(f"[PLAYER] {reason}\n", text)
+                    box = f"no box opened): Nakagawa Recomp can't start: {reason} [answered: OK]"
+                    self.assertEqual(box in text, boxed, text)
+                    self.assertEqual("DIALOG_HIDDEN" in text, boxed, text)
+            self.assertEqual(taken.read_bytes(), b"a file")
 
     @unittest.skipUnless(sys.platform == "win32", "the console-less launcher is Windows-only")
     def test_console_less_launcher_ends_a_child_that_outlives_its_wait(self) -> None:
@@ -6894,6 +6999,61 @@ class NativePlayerUiTests(unittest.TestCase):
                 lines = re.findall(r"next_ui_title_achievements disc=UCUS98701 .* line=(\d)",
                                    str(run["stdout"]))
                 self.assertEqual(set(lines), {"0"}, run["stdout"])
+
+    def test_next_ui_saved_unlocks_of_hot_shots_tennis_are_dropped_not_sent(self) -> None:
+        """#5693: v0.0.4 could save an unlock nobody earned for a game that achievements don't
+        work in. After the sign-in that entry leaves the queue file unsent and the log names the
+        game; the other game's entry behind it is sent. With the game's disc image away there is
+        no hash to know its entry by, so nothing is dropped.
+
+        Failing before: the queue was checked for its account only, and both were sent."""
+        sfo, eboot = b"synthetic PARAM.SFO", b"synthetic EBOOT.BIN"
+        refused = hashlib.md5(sfo + eboot).hexdigest()
+        other = hashlib.md5(b"another synthetic game").hexdigest()
+        owner = hashlib.md5(b"Nakagawa Recomp unlock queue owner\nplayer_one").hexdigest()
+
+        def queue_file(*entries: tuple[str, int]) -> bytes:
+            return (b"NKRAQ001" + struct.pack("<II", 2, len(entries)) +
+                    (owner if entries else "0" * 32).encode() +
+                    b"".join(game.encode() + struct.pack("<IQ", number, 1_700_000_000)
+                             for game, number in entries))
+
+        sign_in = self.achievements_switch_steps() + (
+            "KEY_LEFT", "WAIT_MS=100", "KEY_RETURN", "WAIT_VIEW=achievements_sign_in,5000",
+            "WAIT_LAID_OUT=5000", "KEY_RETURN", "WAIT_MS=100", "TEXT=player_one", "KEY_RETURN",
+            "WAIT_MS=100", "KEY_DOWN", "WAIT_MS=100", "KEY_RETURN", "WAIT_MS=100",
+            "TEXT=hunter2", "KEY_RETURN", "WAIT_MS=200", "KEY_RETURN", "WAIT_MS=2000")
+        saved = queue_file((refused, 7001), (other, 5501))
+        # The server's answer names the unlock it awarded: only 5501's leaves the queue by it.
+        award = json.dumps({"Success": True, "AchievementID": 5501, "Score": 0,
+                            "SoftcoreScore": 5, "AchievementsRemaining": 1}).encode()
+        for readable in (True, False):
+            with self.subTest(readable=readable), \
+                    tempfile.TemporaryDirectory(prefix=".achievements-", dir=ROOT) as tmp:
+                folder = Path(tmp)
+                (folder / "login2.json").write_bytes(self.ACH_LOGIN_OK)
+                (folder / "awardachievement.json").write_bytes(award)
+                disc = folder / "tennis.iso"
+                if readable:
+                    synthetic_art_iso(disc, include_picture=False, source_executable=eboot,
+                                      param_sfo=sfo)
+                run = self.next_ui_run(
+                    "settings", sign_in, library_titles=1,
+                    library_first_disc_id="UCUS98701",
+                    library_first_fields={"iso_path": str(disc)}, saved_unlocks=saved,
+                    env_extra={"NK_UI_TEST_ACH_DIR": str(folder)})
+                awards = re.findall(r"ach_request .* fields=(r,\S*\ba\b\S*)", str(run["stdout"]))
+                self.assertEqual(len(awards), 1, run["stdout"])
+                dropped = re.findall(r"saved unlock.* dropped, not sent.*", str(run["stderr"]))
+                if readable:
+                    self.assertEqual(dropped, [
+                        "saved unlock of UCUS98701 dropped, not sent: achievements don't work in "
+                        "this game yet"], run["stderr"])
+                    self.assertEqual(run["unlock_queue"], queue_file(),
+                                     "the other game's unlock was sent")
+                else:
+                    self.assertEqual(dropped, [], run["stderr"])
+                    self.assertEqual(run["unlock_queue"], saved)
 
     # The smallest window at the largest text size, and the common window at design size.
     ACHIEVEMENTS_WHOLE_WINDOWS = ((960, 540, 150), (1280, 720, 100))
@@ -13666,7 +13826,13 @@ class NativePlayerUiTests(unittest.TestCase):
         # With 60 FPS off, PLAY starts enabled and one Down reaches Play mode.
         ace = {"mode": "ace", "logic_60": "off"}
         settings = {"text_size": 125, "title_play": {"TEST00006": ace}}
-        down = ("WAIT_MS=300", "KEY_RETURN", "WAIT_MS=300", "KEY_DOWN", "WAIT_MS=300")
+        # Until the background check has found the package ready, PLAY is disabled and Play mode
+        # is not on the page, so the first key waits for that result and each later one for a
+        # frame laid out after the one before. The check is held back past the fixed waits this
+        # test had, as a busy PC does by itself (#4933).
+        down = ("WAIT_PACKAGE_STATUS=OK,60000", "WAIT_LAID_OUT=5000", "KEY_RETURN",
+                "WAIT_LAID_OUT=5000", "KEY_DOWN", "WAIT_LAID_OUT=5000")
+        slow_check = {"NK_UI_TEST_PACKAGE_STATUS_WORKER_DELAY_MS": "1200"}
         with tempfile.TemporaryDirectory(prefix=".title-focus-", dir=ROOT) as tmp:
             for activate in (False, True):
                 with self.subTest(activate=activate):
@@ -13674,7 +13840,8 @@ class NativePlayerUiTests(unittest.TestCase):
                     events = down + (("KEY_RETURN", "WAIT_MS=4000") if activate else ())
                     run = self.next_ui_run(
                         "ready", events, width=1280, height=720, screenshot_path=shot,
-                        post_build_ready=True, wait_background=True, settings=settings)
+                        post_build_ready=True, wait_background=True, settings=settings,
+                        env_extra=slow_check)
                     self.assertEqual(self.focus_trail(run)[-2:],
                                      [self.TITLE_PRIMARY, self.TITLE_PLAY_MODE])
                     frames = run["frames"]
@@ -13710,9 +13877,9 @@ class NativePlayerUiTests(unittest.TestCase):
         # this test is about: Up from Play mode reaches one of its buttons before PLAY.
         fonts = {str(0x200E), str(0x200F)}  # PLAYER_UI_ID_TITLE_FONT_NOTE_GET / _HIDE
         run = self.next_ui_run(
-            "ready", down + ("KEY_RETURN", "WAIT_MS=300", "KEY_UP", "WAIT_MS=300"),
+            "ready", down + ("KEY_RETURN", "WAIT_LAID_OUT=5000", "KEY_UP", "WAIT_LAID_OUT=5000"),
             width=1280, height=720, post_build_ready=True, wait_background=True,
-            settings=settings)
+            settings=settings, env_extra=slow_check)
         trail = self.focus_trail(run)
         self.assertEqual(self.play_badges(run, "TEST00006"),
                          [("Ace", "Ace"), ("none", "Library default")])
@@ -14277,6 +14444,39 @@ class NativePlayerUiTests(unittest.TestCase):
         self.assertEqual(toggled["selected_disc"], "TEST00006", toggled)
         self.assertGreaterEqual(int(toggled["titles_pending"]) + int(toggled["titles_unclaimed"]),
                                 1, f"the culling build's result counted as checked: {toggled}")
+
+    def test_next_ui_title_page_names_an_unused_package_file(self) -> None:
+        """#4965: a package file the player cannot use is named on its game's page while the game
+        still opens and is not blocked; the game beside it, with a good package, has no line."""
+        run = self.next_ui_run(
+            "ready", ("WAIT_MS=300", "KEY_RETURN", "WAIT_MS=300", *self.DOWN_PAST_FONTS,
+                      "KEY_RETURN", "WAIT_MS=200"),
+            post_build_ready=True, wait_background=True,
+            enhancement_packages={"TEST00006": "another-title"})
+        lines = re.findall(r"next_ui_package_notice disc=(\S+) line=(.+?)\r?$",
+                           str(run["stdout"]), re.M)
+        self.assertEqual(lines[-1:], [("TEST00006", "Its enhancement package is for another game. "
+                                       "The game plays without it.")], run["stdout"])
+        self.assertEqual(self.enhancement_tags(run, "TEST00006")[-1:], ["none"], run["stdout"])
+
+    def test_next_ui_enhanced_page_says_which_switches_the_game_lacks(self) -> None:
+        """#4964: a game in Ace whose own package has no culling and no soft shadows keeps both
+        rows on its Enhanced options page, each with the reason in place of its description."""
+        run = self.next_ui_run(
+            "ready", ("WAIT_MS=300", "KEY_RETURN", "WAIT_MS=300", *self.DOWN_PAST_FONTS,
+                      *(("KEY_RETURN", "WAIT_MS=200") * 2),   # Authentic -> Enhanced -> Ace
+                      "KEY_DOWN", "WAIT_MS=80", "KEY_LEFT", "WAIT_MS=80", "KEY_RETURN", "WAIT_MS=300"),
+            post_build_ready=True, wait_background=True,
+            settings={"title_play": {"TEST00006": {"mode": "authentic"}}},
+            enhancement_packages={"TEST00006": "display-smoke-v1"})
+        pages = self.enhanced_pages(run)
+        self.assertTrue(pages, run["stdout"])
+        page = pages[-1]
+        self.assertEqual((page["title"], page["mode"]), ("TEST00006", "Ace"))
+        self.assertIn("cull", page)
+        self.assertIn("shadow", page)
+        self.assertEqual(page["cull_missing"], catalog_text("ADAPTER_PART_CULL_NOT_IN_GAME"))
+        self.assertEqual(page["shadow_missing"], catalog_text("ADAPTER_PART_SHADOW_NOT_IN_GAME"))
 
     def test_next_ui_play_line_names_an_unusable_culling_package(self) -> None:
         """Contract 11.3.6 (#2302): with Wider culling on in an Ace launch, a culling package the
@@ -16298,6 +16498,8 @@ class PlayerUiStringSourceTests(unittest.TestCase):
         # The overlay host's errors are stderr diagnostics for gui.c, never drawn on a page.
         "src/rt/overlay/overlay_host.c",
         "src/player/ui/love_all_credits.c",
+        # Names of Windows' functions and a stderr diagnostic: a screen reader's words are nk_ui's.
+        "src/player/ui/player_ui_access.c",
         "src/player/ui/player_ui_art.c",
         "src/player/ui/player_ui_at3.c",
         # The mixer reports errors and state tokens to the adapter, which owns screen copy.
@@ -16314,7 +16516,7 @@ class PlayerUiStringSourceTests(unittest.TestCase):
         "src/ui/nk_ui_ttf.c",
     })
     TEXT_SINKS = frozenset({
-        "nk_ui_badge", "nk_ui_button", "nk_ui_button_between", "nk_ui_button_width",
+        "nk_ui_access_add", "nk_ui_access_set", "nk_ui_badge", "nk_ui_button", "nk_ui_button_between", "nk_ui_button_width",
         "nk_ui_caps", "nk_ui_draw_add_text", "nk_ui_draw_add_text_centered",
         "nk_ui_draw_add_text_spaced", "nk_ui_eyebrow", "nk_ui_frame_text",
         "nk_ui_hero", "nk_ui_label", "nk_ui_prompt_bar", "nk_ui_status_pill",

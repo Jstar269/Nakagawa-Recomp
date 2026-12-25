@@ -7,7 +7,7 @@ sets the version to package. This document does not create a Git tag, GitHub Rel
 
 [v0.1.0](RELEASE_NOTES_v0.1.0.md) is the first full release. It is built from an exact, reproducible,
 publication-clean commit on `main`, whose release manifest and player version read `0.1.0`. After it, `main`
-moves on to the next release, which follows the same procedure.
+builds `0.1.1-dev`, toward v0.1.1, which follows the same procedure.
 Each release follows the procedure below and updates the supported-versions table in
 [`SECURITY.md`](../SECURITY.md#supported-versions). An older proposal for a `0.1.0-preview.1` version is withdrawn.
 
@@ -127,7 +127,6 @@ In the release commit, update every page that names the latest release (keep dow
 - `ACCESSIBILITY.md`: update the current-release and next-release sentences near the top.
 - `docs/README.md`: point the current-release and latest-notes entries to the new release, update the status table (`DRAFT` to `CURRENT`, previous release to `HISTORICAL`), and change the example tag in the "Which version is this?" banner.
 - `docs/SETUP.md` and `docs/YOUR_OWN_GAMES.md`: change the example tag in the "Which version is this?" banner.
-- `docs/index.html`: update the meta descriptions, hero status and download button; add the new release as the first row of the download table, with the `Latest` badge (version, date, size, tag link); keep the previous release's row and remove its `Latest` badge (the page fills the first row's button and outlines the rest by position, so no button is edited by hand); then update the ZIP/installer and update notes, "What's new" section, release-notes links, and next-release line.
 - `SECURITY.md`: add the new supported release row with its release-notes link, and mark the previous release superseded with no fixes.
 - `.github/ISSUE_TEMPLATE/bug_report.yml`: update the example version and placeholder in the `Version` field.
 - `.github/ISSUE_TEMPLATE/smoke_test_report.yml`: update the example version and placeholder in the `Version` field.
@@ -135,8 +134,14 @@ In the release commit, update every page that names the latest release (keep dow
 - `docs/RELEASE_NOTES_v0.1.0.md`: change `Status: CURRENT` to `Status: HISTORICAL` and link the new release notes.
 - `docs/RELEASE_NOTES_v0.0.1.md`, `docs/RELEASE_NOTES_v0.0.2.md`, `docs/RELEASE_NOTES_v0.0.3.md`, `docs/RELEASE_NOTES_v0.0.4.md`: update the header's "The current release is ..." line and notes link.
 
-After the release is published, follow the release-day steps in [`PUBLISHING.md`](PUBLISHING.md#release-day) for
-every listing outside GitHub.
+After the release is published:
+
+- `docs/index.html`, in its own pull request that lands right after publishing, because its download links lead to the published files: update the meta descriptions, hero status and download button; add the new release as the first row of the download table, with the `Latest` badge (version, date, size, tag link); keep the previous release's row and remove its `Latest` badge (the page fills the first row's button and outlines the rest by position, so no button is edited by hand); then update the ZIP/installer and update notes, "What's new" section, release-notes links, and next-release line.
+- Move `main` to the next development version in its own pull request, before any other code lands, so that a
+  build from `main` can't be mistaken for the release. Set `NK_PLAYER_VERSION` in `src/player/ui/player_ui_nk.h`
+  and `version` in `assets/release_manifest.json` to `X.Y.Z-dev`, where `X.Y.Z` is the next release, and update
+  `tests/fixtures/nk_ui/title.golden` and the development version in `docs/STATUS.md`, `docs/SETUP.md` and this page.
+- Follow the release-day steps in [`PUBLISHING.md`](PUBLISHING.md#release-day) for every listing outside GitHub.
 
 ### Download and verify the Build L2 bundle
 
