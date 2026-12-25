@@ -18903,7 +18903,8 @@ static void test_saves_removal_move_that_only_says_it_failed(void) {
                 error, sizeof(error));
             player_saves_test_lose_rename_replies(0u, false);
             assert(saves_test_removal_whole(&r) == (ok ? 0u : 2u));
-            assert(saves_test_removal_hidden(&r, NULL, 0u) == 0u && nk_platform_path_missing(r.marker));
+            assert(saves_test_removal_hidden(&r, NULL, 0u) == 0u);
+            assert(saves_test_entries_named(r.s.f.saves_root, ".nakagawa-save-swap") == 0u);
             assert(ok || !strstr(error, "Some are now in"));
             assert(ok || backup);      /* only a backup's own move can call it off */
             ++*(ok ? &removed : &kept);
@@ -18995,11 +18996,16 @@ static bool saves_test_count_asides(const char *path, bool folder) {
 }
 
 /* The second record that ends is the removal's own: the sync right after it fails, and then the first
-   way back is a stop, the last one fails, or none of them has its answer. */
+   way back is a stop, the last one fails, or none of them has its answer. In that last case the drive
+   doesn't confirm the end after the way back either, and the record goes all the same. */
 static void saves_test_refuse_the_end(const char *step, const char *path) {
     const bool never = s_saves_test_back.back == SAVES_TEST_BACK_NEVER;
     (void)path;
-    if (strcmp(step, "end") != 0 || ++s_saves_test_back.ends != (never ? 1u : 2u)) return;
+    if (strcmp(step, "end") != 0) return;
+    ++s_saves_test_back.ends;
+    if (s_saves_test_back.ends == 3u && s_saves_test_back.back == SAVES_TEST_BACK_NO_REPLY)
+        player_saves_test_fail_sync_dir(1u);
+    if (s_saves_test_back.ends != (never ? 1u : 2u)) return;
     if (never) {
         player_saves_test_stop_at_rename(s_saves_test_back.saves);
         return;
@@ -19056,7 +19062,7 @@ static void test_saves_removal_goes_back_under_a_record(void) {
             assert(left == 0u && saves_test_removal_whole(&r) == 2u);
             assert(strstr(error, "The drive didn't confirm the change, ") == error);
         }
-        assert(nk_platform_path_missing(r.marker));
+        assert(saves_test_entries_named(r.s.f.saves_root, ".nakagawa-save-swap") == 0u);
         saves_test_removal_free(&r);
     }
     printf("PASS: saves: saves that go back after a removal have a record, and one that can't is named\n");
