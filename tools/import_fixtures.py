@@ -413,6 +413,7 @@ def build_module_elf(
     e_type: int = 0xFFA0,
     base_vaddr: int = 0,
     sectionless: bool = False,
+    code_first: bool = False,
     corrupt: str | None = None,
 ) -> bytes:
     """Build a synthetic PSP module with an export table and optional imports.
@@ -426,6 +427,10 @@ def build_module_elf(
     sections. The defaults model a relocatable PRX at base 0; a fixed-address
     module or main executable passes e_type=2 and its load address.
 
+    code_first puts the code before the module info, as linkers do. Without
+    sections that is what makes it code: the text of a stripped image ends at
+    its module info.
+
     corrupt values (each breaks exactly one export-table property):
       "entry_too_short"         -- first entry declares 3 words, below the header
       "entry_overrun"           -- first entry's length runs past ent_end
@@ -436,8 +441,11 @@ def build_module_elf(
     """
     seg, alloc = _segment(base_vaddr)
 
+    code = struct.pack("<2I", 0x03E00008, 0)  # jr $ra; nop
+    code_vaddr = alloc(code) if code_first else 0
     modinfo_vaddr = alloc(b"\0" * 52)
-    code_vaddr = alloc(struct.pack("<2I", 0x03E00008, 0))  # jr $ra; nop
+    if not code_first:
+        code_vaddr = alloc(code)
 
     name_vaddrs = [
         alloc(name.encode("ascii") + b"\0", 1) if name is not None else 0

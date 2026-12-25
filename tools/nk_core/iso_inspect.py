@@ -15,6 +15,7 @@ import io
 from pathlib import Path
 import re
 import struct
+import sys
 import threading
 from typing import Any, Dict, Iterable, Iterator, NamedTuple, Optional, Sequence, overload
 
@@ -442,30 +443,43 @@ def _program_refusal(name: str, path: Path | str) -> str | None:
     """Why the build could not translate a program over the main image, or None.
 
     A declared module must translate, or the whole build stops. So the program goes through the
-    translator itself here, and one it refuses is left out by name. Only a title that starts
-    programs, and has one linked so, pays for that second translation.
+    translator itself here, and one it refuses is left out by name. So is one whose start routine
+    has no translation: the runtime would refuse it only after the first program's memory is gone.
+    Only a title that starts programs, and has one linked so, pays for that second translation. It
+    has no time limit, as the build's own has none, so the log says first what it is working on.
     """
     import codegen
-    from analyze import Elf
-    from imports import _import_model
 
+    print(f"MODULE_TRIAL {name}: trying to translate a program linked over the main executable",
+          file=sys.stderr, flush=True)
     said = io.StringIO()
     try:
+        if not _names_its_module_info(path):
+            return "its first segment does not name the module info"
+        data = Path(path).read_bytes()
+        exports = psp_import_table.parse_export_table(data)
+        start = exports.start_routine() if exports is not None else None
+        if start is None:
+            start = struct.unpack_from("<I", data, 24)[0]
         with contextlib.redirect_stderr(said):
-            elf = Elf(str(path))
-            if not codegen.exec_ranges(elf):
-                return "it has no executable code"
-            if not _names_its_module_info(path):
-                return "its first segment does not name the module info"
-            _import_model(elf)
             translated = codegen.translate_runtime_module(0, str(path))
+    except MemoryError:
+        return "translating it took more memory than this computer has"
     except (IndexError, OSError, RuntimeError, ValueError, struct.error) as exc:
         return str(exc) or type(exc).__name__
     if isinstance(translated, int):
         lines = [line for line in said.getvalue().splitlines() if line.strip()]
         return lines[-1] if lines else f"the translator refused {name}"
-    reason: str | None = translated.unsupported_reason or None
-    return reason
+    if translated.unsupported_reason:
+        return str(translated.unsupported_reason)
+    if not translated.functions:
+        return "no code was found in it"
+    stubbed = dict(translated.stubbed)
+    if start in stubbed:
+        return f"its start routine at 0x{start:08x} cannot be translated: {stubbed[start]}"
+    if not any(address == start and words for address, words in translated.functions):
+        return f"no code was found at its start routine 0x{start:08x}"
+    return None
 
 
 def plan_guest_module_bindings(
@@ -518,7 +532,8 @@ def plan_guest_module_layout(
       can only take the main program's place, so it is declared when the main executable
       or a declared module imports sceKernelLoadExec, the call that starts it. It is
       left out by name when none does, when it does not fit in user memory, and when
-      the translator refuses it: the title still builds, and stops at the call. Its
+      the translator refuses it or finds no code where it starts: the title still
+      builds, and stops at the call. Its
       exports provide nothing to the main executable, which is gone when it runs.
     * a code overlay (an MWo3 or ELF type 0xFFA8 file the game reads into memory
       itself) is declared the same way and translated at its own load address; the

@@ -1136,8 +1136,8 @@ regard to letter case. `disc0:` and `umd0:` name the same disc. The build declar
 relocatable user-mode programs under their disc paths. It also declares a fixed-address program linked
 over the main executable when the main executable or a declared module imports `sceKernelLoadExec`
 ([#5769](https://github.com/Jstar269/nakagawa-recomp/issues/5769)). It tries the translation while it
-plans the build. A program that can't be translated, or that doesn't fit in user memory, is left out,
-and the build log names it.
+plans the build. A program that can't be translated, whose start routine has no translation, or that
+doesn't fit in user memory is left out, and the build log names it.
 The package's module directory supplies the corresponding project-built image; the loader does not
 resolve an arbitrary host path. The parameter block's argument bytes are copied before the current guest
 thread exits. The driver then resets guest RAM, executable-span ownership, scheduler threads and

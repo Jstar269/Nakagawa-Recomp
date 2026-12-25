@@ -26,7 +26,8 @@ ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT / "tools"))
 
 import hle_manifest
-from import_fixtures import BASE_VADDR, SYSLIB_EXPORT, build_module_elf
+from import_fixtures import (BASE_VADDR, SYSLIB_EXPORT, SYSLIB_MODULE_INFO_NID, SYSLIB_MODULE_START_NID,
+                             build_module_elf)
 from nk_core import iso_inspect, package_cache
 from nk_core.iso_inspect import (
     _classify_decrypted_elf_file,
@@ -4612,11 +4613,11 @@ int main(int argc, char **argv) {
     LOAD_EXEC, EXIT_GAME = 0xBD2F1094, 0x05572A5F
 
     @staticmethod
-    def disc_program(base: int = 0x08804000, exports: list | None = None) -> bytes:
-        """A fixed-address program as a disc has it: without sections, and its first program header
-        names the module info."""
+    def disc_program(base: int = 0x08804000, exports: list | None = None, code_first: bool = True) -> bytes:
+        """A fixed-address program as a disc has it: without sections, its code first, and its first
+        program header names the module info."""
         program: bytes = build_module_elf(
-            exports or [SYSLIB_EXPORT], e_type=2, base_vaddr=base, sectionless=True)
+            exports or [SYSLIB_EXPORT], e_type=2, base_vaddr=base, sectionless=True, code_first=code_first)
         return program
 
     def test_a_program_over_the_main_image_is_declared_for_a_title_that_starts_programs(self) -> None:
@@ -4704,13 +4705,93 @@ int main(int argc, char **argv) {
         for label, answer, reason in (
             ("a stop", stops, "codegen: ANALYZER_X: it stops"),
             ("a named refusal", None, "relocations cannot be translated: synthetic"),
+            ("no memory left", MemoryError(), "translating it took more memory than this computer has"),
         ):
-            with self.subTest(label):
+            with self.subTest(label), contextlib.redirect_stderr(io.StringIO()) as log:
                 with patch.object(codegen, "translate_runtime_module",
                                   side_effect=answer, return_value=refused):
                     self.assertEqual(
                         self.plan_overlapping_program([self.LOAD_EXEC], program),
                         ([], [{"name": "GAME2.PRX", "reason": self.OVER_MAIN + f"not translated: {reason}"}]))
+                # It can take long, so the log names the program before.
+                self.assertEqual(log.getvalue(), "MODULE_TRIAL GAME2.PRX: trying to translate a program "
+                                 "linked over the main executable\n")
+
+    def test_a_program_over_the_main_image_names_its_module_info_as_the_loader_reads_it(self) -> None:
+        """src/rt/prx_loader.c: the first loadable segment's p_paddr without its three address-space
+        bits is a file offset in that segment, and the section, when there is one, agrees."""
+        path = self.temp_dir / "named.prx"
+
+        def named(data: bytes, *loads: tuple[int, int, int, int]) -> bool:
+            """Whether it does, with the program headers replaced by these (offset, address, p_paddr, size)."""
+            image = bytearray(data)
+            struct.pack_into("<I", image, 28, len(image))
+            struct.pack_into("<H", image, 44, len(loads))
+            for offset, vaddr, paddr, size in loads:
+                image += struct.pack("<8I", 1, offset, vaddr, paddr, size, size, 7, 4)
+            path.write_bytes(bytes(image))
+            return bool(iso_inspect._names_its_module_info(path))
+
+        base = 0x08804000
+        stripped = self.disc_program()
+        offset, _vaddr, info, size = struct.unpack_from("<4I", stripped, struct.unpack_from("<I", stripped, 28)[0] + 4)
+        self.assertEqual(info, offset + 8, "the code is eight bytes long")
+        with_sections = build_module_elf([SYSLIB_EXPORT], e_type=2, base_vaddr=base, code_first=True)
+        for data in (stripped, with_sections):
+            with self.subTest(sections=data is with_sections):
+                self.assertTrue(named(data, (offset, base, info, size)))
+                for bits in (0x20000000, 0x40000000, 0x80000000):
+                    self.assertTrue(named(data, (offset, base, info | bits, size)), hex(bits))
+        self.assertFalse(named(with_sections, (offset, base, info + 4, size)))
+        # The record lies in the file, but before or behind the first loadable segment.
+        head, tail = (offset, base, info, 8), (offset + 8, base + 8, info, size - 8)
+        self.assertFalse(named(stripped, head, tail))
+        self.assertTrue(named(stripped, tail, head))
+        behind = offset + 8 + 52
+        self.assertFalse(named(stripped, (behind, base + 60, info, size - 60), (offset, base, info, 60)))
+        # The whole record has to be in it.
+        self.assertTrue(named(stripped, (offset, base, info, 60)))
+        self.assertFalse(named(stripped, (offset, base, info, 59)))
+
+    def test_a_program_next_to_the_main_image_is_an_ordinary_module(self) -> None:
+        """It ends where the main image starts, or starts where that one ends: both have room."""
+        probe = self.temp_dir / "probe.prx"
+        main_base = 0x08900000
+        probe.write_bytes(self.disc_program())
+        _type, low, high = iso_inspect._elf32_load_span(probe)
+        before = main_base - (high - low)
+        probe.write_bytes(build_module_elf(
+            [SYSLIB_EXPORT], imports=[("LoadExecForUser", [self.EXIT_GAME])], e_type=2, base_vaddr=main_base))
+        _type, _low, after = iso_inspect._elf32_load_span(probe)
+        left_out = [{"name": "GAME2.PRX", "reason": self.OVER_MAIN + "not pre-placed"}]
+        for base, expected in ((before, (["GAME2.PRX"], [])), (before + 4, ([], left_out)),
+                               (after - 4, ([], left_out)), (after, (["GAME2.PRX"], []))):
+            with self.subTest(hex(base)):
+                self.assertEqual(self.plan_overlapping_program(
+                    [self.EXIT_GAME], self.disc_program(base), main_base=main_base), expected)
+
+    def test_a_program_over_the_main_image_without_a_translated_start_is_left_out(self) -> None:
+        """The runtime refuses such a program at the call, when the first program's memory is gone."""
+        whole = self.disc_program()
+        # A stripped image's text ends at its module info, so here nothing is code.
+        no_code = self.disc_program(code_first=False)
+        # The code is fine, but module_start names the module info: that is no function.
+        syslib = struct.pack("<2I", SYSLIB_MODULE_START_NID, SYSLIB_MODULE_INFO_NID)
+        astray = bytearray(whole)
+        struct.pack_into("<I", astray, whole.index(syslib) + 8, 0x08804008)
+        # The first instruction is one the translator has no translation for.
+        unknown = whole.replace(struct.pack("<2I", 0x03E00008, 0), struct.pack("<2I", 0x74000000, 0x03E00008), 1)
+        self.assertEqual(self.plan_overlapping_program([self.LOAD_EXEC], whole), (["GAME2.PRX"], []))
+        for program, reason in (
+            (no_code, "no code was found in it"),
+            (bytes(astray), "no code was found at its start routine 0x08804008"),
+            (unknown, "its start routine at 0x08804000 cannot be translated: "),
+        ):
+            with self.subTest(reason):
+                declared, deferred = self.plan_overlapping_program([self.LOAD_EXEC], program)
+                self.assertEqual((declared, [item["name"] for item in deferred]), ([], ["GAME2.PRX"]))
+                self.assertTrue(deferred[0]["reason"].startswith(f"{self.OVER_MAIN}not translated: {reason}"),
+                                deferred[0]["reason"])
 
     def test_a_program_over_the_main_image_provides_nothing_to_the_main_program(self) -> None:
         """The main program is gone when the other runs, so an export of the program does not stand
