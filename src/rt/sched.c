@@ -6974,7 +6974,7 @@ int sched_run(uint32_t entry, uint32_t arglen, uint32_t argp) {
     /* Idle no-progress accounting; see the guard in the idle path below. */
     uint64_t idle_vbl_mark = s_vbl_count;
     int idle_no_progress = 0;
-    uint32_t handler_vbl_mark = s_vbl_handler_count;   /* when a thread last ran, or had a deadline */
+    uint32_t handler_vbl_mark = s_vbl_handler_count;   /* when a thread last ran */
     if (sr_perf_enabled) sr_perf_sched_state(SR_PERF_SCHED_IDLE, 0u);
     for (;;) {
         if (s_guest_reset_requested) break;
@@ -7007,7 +7007,6 @@ int sched_run(uint32_t entry, uint32_t arglen, uint32_t argp) {
 
             /* Only a guest VBLANK handler can still ready a thread (#5926). */
             const int handler_only = soonest == SCHED_WAIT_FOREVER && !idle.vblank_can_wake;
-            if (!handler_only) handler_vbl_mark = s_vbl_handler_count;
             const uint32_t handler_vblanks = s_vbl_handler_count - handler_vbl_mark;
 
             if (idle.unwakeable ||
@@ -7085,6 +7084,11 @@ int sched_run(uint32_t entry, uint32_t arglen, uint32_t argp) {
                     scheduler_vtimer_due())
                     scheduler_service_pending();
                 idx = pick_next();
+                /* An alarm or another timed source that readied nobody: an enabled VBLANK handler
+                 * may still do it, within its limit. */
+                if (idx < 0 && idle.handler_can_wake &&
+                    s_vbl_handler_count - handler_vbl_mark < SCHED_IDLE_HANDLER_VBLANK_LIMIT)
+                    continue;
                 if (idx < 0) {
                     fprintf(stderr, "SCHED: no runnable threads left after time jump. Dumping thread states:\n");
                     sched_dump_threads();

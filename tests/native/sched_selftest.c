@@ -2227,8 +2227,11 @@ static void test_a_run_nothing_can_wake_names_how_it_ends(void) {
  * MUTANT: drop the limit -- the case with a handler that does nothing never ends. */
 enum { VHW_HANDLER = 0x09331000u };
 static unsigned g_vhw_woken;
+static uint32_t g_vhw_alarm_us;
 static void vhw_body(CpuState *s) {
     (void)s;
+    if (s_cur < 0) { s->r[2] = 0u; return; }   /* the alarm's handler: wakes nobody, no re-arm */
+    if (g_vhw_alarm_us) (void)sched_alarm_set(g_vhw_alarm_us, VHW_HANDLER + 0x10u, 0u);
     for (int i = 0; i < 3; i++) {
         sched_block_on(END_OBJECT);
         g_vhw_woken++;
@@ -2268,6 +2271,19 @@ static void test_a_vblank_handler_may_still_wake_a_waiting_thread(void) {
         expect(rc == SCHED_RUN_GUEST_DEADLOCK && s_vtime_us == end_us &&
                    g_test_handler_calls == SCHED_IDLE_HANDLER_VBLANK_LIMIT,
                "a second run ends at the same guest time, after the same VBLANKs");
+
+        /* An alarm that readies nobody passes on the way: the handler still gets its VBLANKs, and
+         * the run still ends when it wakes nobody either. */
+        g_vhw_alarm_us = 10u * 16684u;
+        rc = vhw_run(det, VHW_HANDLER, SCHED_IDLE_HANDLER_VBLANK_LIMIT - 1);
+        expect(rc == 0 && g_vhw_woken == 3u,
+               "an alarm that wakes nobody does not end the run ahead of the VBLANK handler");
+        rc = vhw_run(det, VHW_HANDLER, 0);
+        expect(rc == SCHED_RUN_GUEST_DEADLOCK && g_vhw_woken == 0u &&
+                   g_test_handler_calls >= SCHED_IDLE_HANDLER_VBLANK_LIMIT &&
+                   g_test_handler_calls <= SCHED_IDLE_HANDLER_VBLANK_LIMIT + 1u,
+               "and does not add to the handler's limit (a pass can deliver two VBLANKs)");
+        g_vhw_alarm_us = 0u;
 
         rc = vhw_run(det, 0u, 0);
         expect(rc == SCHED_RUN_GUEST_DEADLOCK && s_vbl_count <= 2u,

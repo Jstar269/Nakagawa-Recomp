@@ -581,6 +581,7 @@ static uint32_t allocate_fpl_common(CpuState *s, int is_cb) {
     }
 
     uint32_t cur_thid = sched_current_uid();
+    if (sched_servicing_interrupts()) return SCE_KERNEL_ERROR_ILLEGAL_CONTEXT;
     if (cur_thid == 0) {
         /* Direct invocation outside scheduler thread fiber cannot block */
         return FPL_UNMEASURED_NO_SPACE;
@@ -1028,6 +1029,7 @@ static uint32_t allocate_vpl_common(CpuState *s, int is_cb) {
     }
 
     uint32_t cur_thid = sched_current_uid();
+    if (sched_servicing_interrupts()) return SCE_KERNEL_ERROR_ILLEGAL_CONTEXT;
     if (cur_thid == 0) return VPL_EXHAUSTED;
     if (p->nwaiters >= VPL_MAX_WAITERS) return HLE_KERNEL_ERROR_NO_MEMORY;
     SrWaitHandle invocation = sched_wait_begin(uid, end_time, is_cb, vpl_detach_wait);

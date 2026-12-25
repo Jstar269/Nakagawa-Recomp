@@ -249,6 +249,12 @@ unaffected by any context semantics; it produced identical gating on the PR-A ba
 where `base[normal]` and `base[intr-off]` agree in every row. Retiring the remaining 12
 cells needs PR-D.
 
+**Since issue #5926 the gate is gone.** Every handler refuses a wait in interrupt context before it
+starts one (`hle_wait_refused()` in `src/rt/hle.c`), so the runner executes every interrupt-context
+cell and the 12 `spin-unbounded` cells conform. A handler that loses its refusal hangs the suite. The
+paragraphs above describe the gate as it was. A call that need not wait keeps its result there: those
+`intr-ctx` known deviations stay with PR-D.
+
 The gate re-opening by itself is not hypothetical: issue #43 made
 `sceKernelWaitSema`/`CB` **"Invalid count"** return `ILLEGAL_COUNT` in normal context
 instead of blocking, and the two `intr-ctx` cells behind it went from NOT RUN to executed
@@ -287,7 +293,7 @@ value in the snapshot column below is the pinned `base[]` entry in
 * **UNTESTABLE** - no substrate exists to construct the context.
 * **control** - executed and pinned, but hardware has no cell to compare against.
 
-Totals over 54 probes x 4 columns (216 cells): **65 CONFORMS, 76 known deviations, 20 NOT RUN, 0 UNTESTABLE, 55 controls.**
+Totals over 54 probes x 4 columns (216 cells): **77 CONFORMS, 76 known deviations, 8 NOT RUN, 0 UNTESTABLE, 55 controls.**
 
 The 91 known deviations by implementation owner, recomputed from the run rather than carried
 forward: **PR-C2 20, PR-D 18, PR-E 30, #2 (plain Mutex) 18, #79 (VolatileMemLock) 5.**
@@ -356,29 +362,29 @@ route hardware uses rather than by an unsatisfiable-wait accident.
 | --- | --- | --- | ---: | --- | --- | --- | --- |
 | `sceKernelDelayThread` | - | normal | - | unknown | WOULD_BLOCK | control | n/a |
 | `sceKernelDelayThread` | - | intr-off | L2 | 0x800201a7 | 0x800201a7 | **CONFORMS** | context |
-| `sceKernelDelayThread` | - | intr-ctx | L317 | 0x80020064 | not run | NOT RUN | context |
+| `sceKernelDelayThread` | - | intr-ctx | L317 | 0x80020064 | 0x80020064 | **CONFORMS** | context |
 | `sceKernelDelayThread` | - | disp-off | L3 | 0x800201a7 | 0x800201a7 | **CONFORMS** | context |
 | `sceKernelDelayThreadCB` | - | normal | - | unknown | WOULD_BLOCK | control | n/a |
 | `sceKernelDelayThreadCB` | - | intr-off | L6 | 0x800201a7 | 0x800201a7 | **CONFORMS** | context |
-| `sceKernelDelayThreadCB` | - | intr-ctx | L318 | 0x80020064 | not run | NOT RUN | context |
+| `sceKernelDelayThreadCB` | - | intr-ctx | L318 | 0x80020064 | 0x80020064 | **CONFORMS** | context |
 | `sceKernelDelayThreadCB` | - | disp-off | L7 | 0x800201a7 | 0x800201a7 | **CONFORMS** | context |
 | `sceKernelSleepThread` | - | normal | - | unknown | WOULD_BLOCK | control | n/a |
 | `sceKernelSleepThread` | - | intr-off | L18 | 0x800201a7 | 0x800201a7 | **CONFORMS** | context |
-| `sceKernelSleepThread` | - | intr-ctx | L321 | 0x80020064 | not run | NOT RUN | context |
+| `sceKernelSleepThread` | - | intr-ctx | L321 | 0x80020064 | 0x80020064 | **CONFORMS** | context |
 | `sceKernelSleepThread` | - | disp-off | L19 | 0x800201a7 | 0x800201a7 | **CONFORMS** | context |
 | `sceKernelSleepThreadCB` | - | normal | - | unknown | WOULD_BLOCK | control | n/a |
 | `sceKernelSleepThreadCB` | - | intr-off | L22 | 0x800201a7 | 0x800201a7 | **CONFORMS** | context |
-| `sceKernelSleepThreadCB` | - | intr-ctx | L322 | 0x80020064 | not run | NOT RUN | context |
+| `sceKernelSleepThreadCB` | - | intr-ctx | L322 | 0x80020064 | 0x80020064 | **CONFORMS** | context |
 | `sceKernelSleepThreadCB` | - | disp-off | L23 | 0x800201a7 | 0x800201a7 | **CONFORMS** | context |
 | `sceDisplayWaitVblank` | late (0.25-2.5 periods) | normal | PSP-DISPLAY-002 | blocks to next edge, VCOUNT +1, returns 0 | same | **CONFORMS** | n/a |
 | `sceDisplayWaitVblank` | inside vblank interval | normal | PSP-DISPLAY-002 | returns 1 in 3..5 us, no block | same | **CONFORMS** | n/a |
 | `sceDisplayWaitVblank` | - | intr-off | L26 | 0x800201a7 | 0x800201a7 | **CONFORMS** | context |
-| `sceDisplayWaitVblank` | - | intr-ctx | L323 | 0x00000001 | not run | NOT RUN | n/a |
+| `sceDisplayWaitVblank` | - | intr-ctx | L323 | 0x00000001 | 0x00000001 | **CONFORMS** | n/a |
 | `sceDisplayWaitVblank` | - | disp-off | L27 | 0x800201a7 | 0x800201a7 | **CONFORMS** | context |
 | `sceDisplayWaitVblankStart` | late (0.25-2.5 periods) | normal | PSP-DISPLAY-002 | blocks to next edge, VCOUNT +1, returns 0 | same | **CONFORMS** | n/a |
 | `sceDisplayWaitVblankStart` | inside vblank interval | normal | PSP-DISPLAY-002 | blocks a full period, returns 0 | same | **CONFORMS** | n/a |
 | `sceDisplayWaitVblankStart` | - | intr-off | L34 | 0x800201a7 | 0x800201a7 | **CONFORMS** | context |
-| `sceDisplayWaitVblankStart` | - | intr-ctx | L325 | 0x80020064 | not run | NOT RUN | context |
+| `sceDisplayWaitVblankStart` | - | intr-ctx | L325 | 0x80020064 | 0x80020064 | **CONFORMS** | context |
 | `sceDisplayWaitVblankStart` | - | disp-off | L35 | 0x800201a7 | 0x800201a7 | **CONFORMS** | context |
 | `sceKernelWaitSema` | Bad sema | normal | - | unknown | 0x80020199 | control | n/a |
 | `sceKernelWaitSema` | Bad sema | intr-off | L54 | 0x800201a7 | 0x800201a7 | **CONFORMS** | context |
@@ -390,7 +396,7 @@ route hardware uses rather than by an unsatisfiable-wait accident.
 | `sceKernelWaitSema` | Invalid count | disp-off | L57 | 0x800201a7 | 0x800201a7 | **CONFORMS** | context |
 | `sceKernelWaitSema` | Valid sema | normal | - | unknown | WOULD_BLOCK | control | n/a |
 | `sceKernelWaitSema` | Valid sema | intr-off | L58 | 0x800201a7 | 0x800201a7 | **CONFORMS** | context |
-| `sceKernelWaitSema` | Valid sema | intr-ctx | L333 | 0x80020064 | not run | NOT RUN | context |
+| `sceKernelWaitSema` | Valid sema | intr-ctx | L333 | 0x80020064 | 0x80020064 | **CONFORMS** | context |
 | `sceKernelWaitSema` | Valid sema | disp-off | L59 | 0x800201a7 | 0x800201a7 | **CONFORMS** | context |
 | `sceKernelWaitSemaCB` | Bad sema | normal | - | unknown | 0x80020199 | control | n/a |
 | `sceKernelWaitSemaCB` | Bad sema | intr-off | L62 | 0x800201a7 | 0x800201a7 | **CONFORMS** | context |
@@ -402,7 +408,7 @@ route hardware uses rather than by an unsatisfiable-wait accident.
 | `sceKernelWaitSemaCB` | Invalid count | disp-off | L65 | 0x800201a7 | 0x800201a7 | **CONFORMS** | context |
 | `sceKernelWaitSemaCB` | Valid sema | normal | - | unknown | WOULD_BLOCK | control | n/a |
 | `sceKernelWaitSemaCB` | Valid sema | intr-off | L66 | 0x800201a7 | 0x800201a7 | **CONFORMS** | context |
-| `sceKernelWaitSemaCB` | Valid sema | intr-ctx | L336 | 0x80020064 | not run | NOT RUN | context |
+| `sceKernelWaitSemaCB` | Valid sema | intr-ctx | L336 | 0x80020064 | 0x80020064 | **CONFORMS** | context |
 | `sceKernelWaitSemaCB` | Valid sema | disp-off | L67 | 0x800201a7 | 0x800201a7 | **CONFORMS** | context |
 | `sceKernelWaitEventFlag` | Bad flag | normal | - | unknown | 0x80020000 | control | n/a |
 | `sceKernelWaitEventFlag` | Bad flag | intr-off | L70 | 0x800201a7 | 0x80020000 | known deviation | context |
@@ -414,7 +420,7 @@ route hardware uses rather than by an unsatisfiable-wait accident.
 | `sceKernelWaitEventFlag` | Invalid mode | disp-off | L73 | 0x80020195 | 0x80020195 | CONFORMS | param |
 | `sceKernelWaitEventFlag` | Valid flag | normal | - | unknown | WOULD_BLOCK | control | n/a |
 | `sceKernelWaitEventFlag` | Valid flag | intr-off | L74 | 0x800201a7 | 0x800201a7 | **CONFORMS** | context |
-| `sceKernelWaitEventFlag` | Valid flag | intr-ctx | L339 | 0x80020064 | not run | NOT RUN | context |
+| `sceKernelWaitEventFlag` | Valid flag | intr-ctx | L339 | 0x80020064 | 0x80020064 | **CONFORMS** | context |
 | `sceKernelWaitEventFlag` | Valid flag | disp-off | L75 | 0x800201a7 | 0x800201a7 | **CONFORMS** | context |
 | `sceKernelWaitEventFlag` | Already set | normal | - | unknown | 0x00000000 | control | n/a |
 | `sceKernelWaitEventFlag` | Already set | intr-off | L76 | 0x800201a7 | 0x00000000 | known deviation | context |
@@ -430,7 +436,7 @@ route hardware uses rather than by an unsatisfiable-wait accident.
 | `sceKernelWaitEventFlagCB` | Invalid mode | disp-off | L83 | 0x80020195 | 0x80020195 | CONFORMS | param |
 | `sceKernelWaitEventFlagCB` | Valid flag | normal | - | unknown | WOULD_BLOCK | control | n/a |
 | `sceKernelWaitEventFlagCB` | Valid flag | intr-off | L84 | 0x800201a7 | 0x800201a7 | **CONFORMS** | context |
-| `sceKernelWaitEventFlagCB` | Valid flag | intr-ctx | L342 | 0x80020064 | not run | NOT RUN | context |
+| `sceKernelWaitEventFlagCB` | Valid flag | intr-ctx | L342 | 0x80020064 | 0x80020064 | **CONFORMS** | context |
 | `sceKernelWaitEventFlagCB` | Valid flag | disp-off | L85 | 0x800201a7 | 0x800201a7 | **CONFORMS** | context |
 | `sceKernelWaitEventFlagCB` | Already set | normal | - | unknown | 0x00000000 | control | n/a |
 | `sceKernelWaitEventFlagCB` | Already set | intr-off | L86 | 0x800201a7 | 0x00000000 | known deviation | context |
@@ -502,7 +508,7 @@ route hardware uses rather than by an unsatisfiable-wait accident.
 | `sceKernelWaitThreadEnd` | Not running | disp-off | L207 | 0x800201a7 | 0x800201a2 | known deviation | context |
 | `sceKernelWaitThreadEnd` | Running | normal | - | unknown | WOULD_BLOCK | control | n/a |
 | `sceKernelWaitThreadEnd` | Running | intr-off | L208 | 0x800201a7 | 0x800201a7 | **CONFORMS** | context |
-| `sceKernelWaitThreadEnd` | Running | intr-ctx | L385 | 0x80020064 | not run | NOT RUN | context |
+| `sceKernelWaitThreadEnd` | Running | intr-ctx | L385 | 0x80020064 | 0x80020064 | **CONFORMS** | context |
 | `sceKernelWaitThreadEnd` | Running | disp-off | L209 | 0x800201a7 | 0x800201a7 | **CONFORMS** | context |
 | `sceKernelWaitThreadEndCB` | Bad thread | normal | - | unknown | 0x80020197 | control | n/a |
 | `sceKernelWaitThreadEndCB` | Bad thread | intr-off | L212 | 0x80020197 | 0x80020197 | **CONFORMS** | object |
@@ -514,7 +520,7 @@ route hardware uses rather than by an unsatisfiable-wait accident.
 | `sceKernelWaitThreadEndCB` | Not running | disp-off | L215 | 0x800201a7 | 0x800201a2 | known deviation | context |
 | `sceKernelWaitThreadEndCB` | Running | normal | - | unknown | WOULD_BLOCK | control | n/a |
 | `sceKernelWaitThreadEndCB` | Running | intr-off | L216 | 0x800201a7 | 0x800201a7 | **CONFORMS** | context |
-| `sceKernelWaitThreadEndCB` | Running | intr-ctx | L388 | 0x80020064 | not run | NOT RUN | context |
+| `sceKernelWaitThreadEndCB` | Running | intr-ctx | L388 | 0x80020064 | 0x80020064 | **CONFORMS** | context |
 | `sceKernelWaitThreadEndCB` | Running | disp-off | L217 | 0x800201a7 | 0x800201a7 | **CONFORMS** | context |
 | `sceKernelVolatileMemLock` | While not locked | normal | - | unknown | 0x00000000 | control | n/a |
 | `sceKernelVolatileMemLock` | While not locked | intr-off | L290 | 0x800201a7 | 0x00000000 | known deviation | context |

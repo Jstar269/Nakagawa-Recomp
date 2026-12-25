@@ -1240,6 +1240,7 @@ void sreg_note_placeholder_read(int node, const char *caller);
 extern uint32_t s_ctrl_sampling_mode;
 extern uint32_t s_ctrl_sampling_cycle;
 __attribute__((format(printf, 2, 3))) uint32_t hle_unmodelled_stop(const char *import_name, const char *fmt, ...);
+uint32_t hle_wait_refused(void);   /* 0 when a call may wait here, else the PSP's refusal (hle.c) */
 const char *hle_import_name(uint32_t nid);
 unsigned hle_import_stop_issue(const char *import_name);
 int guest_cstr(uint32_t addr, char *out, int max);

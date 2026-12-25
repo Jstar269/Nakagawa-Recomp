@@ -48233,6 +48233,7 @@ static void gsh_sig_fn(CpuState *cpu) {
     case 9: (void)gsw_call(NID_SCE_GE_SET_CALLBACK, GSH_CB_NULL, 0u, 0u, 0u); break;
     case 10: (void)gsw_call(NID_SCE_GE_UNSET_CALLBACK, 15u, 0u, 0u, 0u); break;
     case 11: (void)gsw_call(0xaa73c935u, 0u, 0u, 0u, 0u); break;   /* sceKernelExitThread */
+    case 12: (void)gsw_call(0x809ce29bu, 0u, 0u, 0u, 0u); break;   /* sceKernelExitDeleteThread */
     default: break;
     }
     s_gsh_mark_out = gsw_call(NID_SCE_GE_GET_CMD, 0xcdu, 0u, 0u, 0u);
@@ -48403,8 +48404,9 @@ static void test_ge_signal_handler_dispatch(void) {
         "", "sceGeListEnQueue", "sceGeListEnQueueHead", "sceGeListUpdateStallAddr", "sceGeListSync",
         "sceGeDrawSync", "sceGeBreak", "sceGeContinue", "sceGeListDeQueue", "sceGeSetCallback",
         "sceGeUnsetCallback", "sceKernelExitThread",
+        "sceKernelExitDeleteThread",
     };
-    for (int mode = 1; mode <= 11; mode++) {
+    for (int mode = 1; mode <= 12; mode++) {
         gsh_reset_counts();
         gsh_write_list(GSH_LIST, 2u);
         gsh_write_list(GSH_LIST2, 2u);
@@ -48456,7 +48458,7 @@ static void test_ge_signal_handler_dispatch(void) {
  * MUTANT: drop ge_signal_take_switch's sched_preempt -- the thread runs only after 'E'. */
 #define GSP_MAIN_ENTRY  0x08949200u
 #define GSP_WAKE_ENTRY  0x08949210u
-enum { GSP_ENQUEUE, GSP_MOVE_STALL };
+enum { GSP_ENQUEUE, GSP_MOVE_STALL, GSP_CONTINUE, GSP_MOVE_PART };
 static char s_gsp_events[32];
 static unsigned s_gsp_nevents;
 static int s_gsp_mode, s_gsp_intr_ctx;
@@ -48485,7 +48487,14 @@ static void gsp_wake_fn(CpuState *cpu) {
     uint32_t qid = s_gsp_qid;
     if (s_gsp_mode == GSP_ENQUEUE)
         qid = gsw_call(NID_SCE_GE_LIST_ENQUEUE, GSH_LIST2, 0u, s_gsh_cbid, 0u);
-    else
+    else if (s_gsp_mode == GSP_MOVE_PART) {
+        /* One command on, and left stalled there: the interrupted thread must not run it again. */
+        (void)gsw_call(NID_SCE_GE_LIST_UPDATE_STALL_ADDR, qid, GSH_LIST + 16u, 0u, 0u);
+        gsp_event('w');
+        s_gsp_wake_sync = 0u;
+        cpu->r[2] = 0u;
+        return;
+    } else
         (void)gsw_call(NID_SCE_GE_LIST_UPDATE_STALL_ADDR, qid, GSH_LIST + 24u, 0u, 0u);
     s_gsp_wake_sync = gsw_call(NID_SCE_GE_LIST_SYNC, qid, 0u, 0u, 0u);
     gsp_event('w');
@@ -48500,9 +48509,14 @@ static void gsp_main_fn(CpuState *cpu) {
     } else {
         /* Held at its start, then stalled right behind the SIGNAL's END. */
         s_gsp_qid = gsw_call(NID_SCE_GE_LIST_ENQUEUE, GSH_LIST, GSH_LIST, s_gsh_cbid, 0u);
-        (void)gsw_call(NID_SCE_GE_LIST_UPDATE_STALL_ADDR, s_gsp_qid, GSH_LIST + 12u, 0u, 0u);
+        if (s_gsp_mode == GSP_CONTINUE) (void)gsw_call(NID_SCE_GE_BREAK, 0u, 0u, 0u, 0u);
+        (void)gsw_call(NID_SCE_GE_LIST_UPDATE_STALL_ADDR, s_gsp_qid,
+                       s_gsp_mode == GSP_MOVE_PART ? GSH_LIST + 20u : GSH_LIST + 12u, 0u, 0u);
+        if (s_gsp_mode == GSP_CONTINUE) (void)gsw_call(NID_SCE_GE_CONTINUE, 0u, 0u, 0u, 0u);
     }
     gsp_event('E');
+    if (s_gsp_mode == GSP_MOVE_PART)
+        (void)gsw_call(NID_SCE_GE_LIST_UPDATE_STALL_ADDR, s_gsp_qid, GSH_LIST + 24u, 0u, 0u);
     s_gsp_main_sync = gsw_call(NID_SCE_GE_LIST_SYNC, s_gsp_qid, 0u, 0u, 0u);
     cpu->r[2] = 0u;
 }
@@ -48513,6 +48527,8 @@ static void test_ge_signal_handler_wakes_a_stronger_thread(void) {
     static const struct { int mode; unsigned behaviour; const char *events; } cells[] = {
         {GSP_ENQUEUE, 1u, "SsWFGwE"},    {GSP_ENQUEUE, 2u, "SsFWGwE"},
         {GSP_MOVE_STALL, 1u, "SsWFwE"}, {GSP_MOVE_STALL, 2u, "SsWFwE"},
+        {GSP_CONTINUE, 1u, "SsWFwE"},   {GSP_CONTINUE, 2u, "SsWFwE"},
+        {GSP_MOVE_PART, 1u, "SsWwEF"},
     };
     char msg[256];
     for (size_t k = 0; k < sizeof cells / sizeof cells[0]; k++) {
@@ -48531,6 +48547,7 @@ static void test_ge_signal_handler_wakes_a_stronger_thread(void) {
         MEM_W32(GSH_CB + 12u, GSH_FIN_ARG);
         s_gsh_cbid = gsw_call(NID_SCE_GE_SET_CALLBACK, GSH_CB, 0u, 0u, 0u);
         gsh_write_list(GSH_LIST, cells[k].behaviour);
+        MEM_W32(GSH_LIST + 12u, 0x04030000u);   /* PRIM, no vertices: counted each time it runs */
         MEM_W32(GSH_LIST2, 0x0f000002u);        /* FINISH 2, END */
         MEM_W32(GSH_LIST2 + 4u, 0x0c000000u);
         memset(s_gsp_events, 0, sizeof s_gsp_events);
@@ -48544,13 +48561,141 @@ static void test_ge_signal_handler_wakes_a_stronger_thread(void) {
         sched_run(GSP_MAIN_ENTRY, 0u, 0u);
         snprintf(msg, sizeof msg, "a SIGNAL 0x%02x handler that wakes a stronger thread runs to its end "
                  "in interrupt context, then the thread %s: events %s, want %s", cells[k].behaviour,
-                 cells[k].mode == GSP_ENQUEUE ? "queues a list" : "moves the same list's stall address",
+                 cells[k].mode == GSP_ENQUEUE ? "queues a list" : "drives the same list",
                  s_gsp_events, cells[k].events);
         expect(sr_hle_test_unmodelled_stops() == stops && s_gsp_intr_ctx &&
                    strcmp(s_gsp_events, cells[k].events) == 0 && s_gsp_main_sync == 0u &&
                    s_gsp_wake_sync == 0u, msg);
+        if (cells[k].mode != GSP_ENQUEUE)
+            expect(g_ge_prim_count == 1ul,
+                   "the command behind the SIGNAL runs once, whichever thread runs the list on");
         (void)gsw_call(NID_SCE_GE_UNSET_CALLBACK, s_gsh_cbid, 0u, 0u, 0u);
     }
+    sr_hle_test_ge_lists_reset();
+    sr_test_guest_fn_reset();
+}
+
+/* #5926: a wait that a GE signal handler begins is refused with the interrupt-context code a PSP gives
+ * every one of these calls in an interrupt handler (pspautotests tests/intr/waits.expected
+ * L317-L342, L353-L380, L385, L388), and neither hangs nor reports a wait that did not happen.
+ * Each call would wait: nothing it names is signalled. In a normal thread context all of them did
+ * wait when the handler still had the interrupted thread. sceDisplayWaitVblank answers 1 inside the
+ * vblank interval (L323, L324) and stops the run by name outside it.
+ * MUTANT: drop the sched_servicing_interrupts test in hle_wait_refused -- WaitSema never returns. */
+#define GSW2_DATA  0x08949300u
+enum { GSR_MAX = 32 };
+static uint32_t s_gsr_rc[GSR_MAX], s_gsr_sema, s_gsr_evf, s_gsr_thread;
+static unsigned s_gsr_n;
+
+static uint32_t gsr_call(uint32_t nid, uint32_t a0, uint32_t a1, uint32_t a2, uint32_t a3) {
+    CpuState c;
+    memset(&c, 0, sizeof c);
+    c.r[4] = a0; c.r[5] = a1; c.r[6] = a2; c.r[7] = a3;
+    c.r[29] = GSW2_DATA + 0x40u;               /* zeroed stack arguments */
+    return sr_syscall(&c, nid);
+}
+
+static void gsr_note(uint32_t rc) { if (s_gsr_n < GSR_MAX) s_gsr_rc[s_gsr_n++] = rc; }
+
+static const char *const kGsrName[] = {
+    "sceKernelWaitSema", "sceKernelWaitSema, timed", "sceKernelWaitSemaCB", "sceKernelWaitEventFlag",
+    "sceKernelWaitEventFlagCB", "sceKernelDelayThread", "sceKernelDelayThreadCB",
+    "sceKernelDelaySysClockThread", "sceKernelDelaySysClockThreadCB", "sceKernelSleepThread",
+    "sceKernelSleepThreadCB", "sceDisplayWaitVblankStart", "sceKernelWaitThreadEnd",
+    "sceKernelWaitThreadEndCB",
+};
+
+static void gsr_signal_fn(CpuState *cpu) {
+    gsr_note(gsr_call(0x4e3a1105u, s_gsr_sema, 1u, 0u, 0u));
+    MEM_W32(GSW2_DATA + 8u, 1000u);
+    gsr_note(gsr_call(0x4e3a1105u, s_gsr_sema, 1u, GSW2_DATA + 8u, 0u));
+    gsr_note(gsr_call(0x6d212bacu, s_gsr_sema, 1u, 0u, 0u));
+    gsr_note(gsr_call(0x402fcf22u, s_gsr_evf, 1u, 0u, 0u));
+    gsr_note(gsr_call(0x328c546au, s_gsr_evf, 1u, 0u, 0u));
+    gsr_note(gsr_call(0xceadeb47u, 1000u, 0u, 0u, 0u));
+    gsr_note(gsr_call(0x68da9e36u, 1000u, 0u, 0u, 0u));
+    gsr_note(gsr_call(0xbd123d9eu, GSW2_DATA, 0u, 0u, 0u));
+    gsr_note(gsr_call(0x1181e963u, GSW2_DATA, 0u, 0u, 0u));
+    gsr_note(gsr_call(0x9ace131eu, 0u, 0u, 0u, 0u));
+    gsr_note(gsr_call(0x82826f70u, 0u, 0u, 0u, 0u));
+    gsr_note(gsr_call(0x984c27e7u, 0u, 0u, 0u, 0u));
+    gsr_note(gsr_call(0x278c0df5u, s_gsr_thread, 0u, 0u, 0u));
+    gsr_note(gsr_call(0x840e8133u, s_gsr_thread, 0u, 0u, 0u));
+    cpu->r[2] = 0u;
+}
+
+static void gsr_sleeper_fn(CpuState *cpu) {
+    (void)gsw_call(0x9ace131eu, 0u, 0u, 0u, 0u);
+    cpu->r[2] = 0u;
+}
+
+static void gsr_main_fn(CpuState *cpu) {
+    s_gsr_sema = gsr_call(0xd6da4ba1u, GSW_NAME, 0u, 0u, 1u);
+    s_gsr_evf = gsr_call(0x55c20a00u, GSW_NAME, 0u, 0u, 0u);
+    s_gsr_thread = gsw_call(NID_SCE_KERNEL_CREATE_THREAD, GSW_NAME, GSP_WAKE_ENTRY, 16u, 0x1000u);
+    (void)gsw_call(NID_SCE_KERNEL_START_THREAD, s_gsr_thread, 0u, 0u, 0u);
+    const uint32_t qid = gsw_call(NID_SCE_GE_LIST_ENQUEUE, GSH_LIST, 0u, s_gsh_cbid, 0u);
+    s_gsp_main_sync = gsw_call(NID_SCE_GE_LIST_SYNC, qid, 0u, 0u, 0u);
+    (void)gsw_call(0xd59ead2fu, s_gsr_thread, 0u, 0u, 0u);   /* the sleeper ends */
+    cpu->r[2] = 0u;
+}
+
+static void gsr_vblank_fn(CpuState *cpu) {
+    gsr_note(gsr_call(0x36cdfadeu, 0u, 0u, 0u, 0u));         /* sceDisplayWaitVblank */
+    cpu->r[2] = 0u;
+}
+
+static void test_ge_signal_handler_waits_are_refused(void) {
+    reset_fixture();
+    sr_hle_init();
+    sr_test_guest_fn_reset();
+    gsh_reset_counts();
+    title_hle_write_cstr(GSW_NAME, "ge-signal-wait");
+    for (uint32_t w = 0; w < 0x80u; w += 4u) MEM_W32(GSW2_DATA + w, 0u);
+    MEM_W32(GSW2_DATA, 1000u);                 /* SceKernelSysClock: 1000 us */
+    sr_test_register_guest_fn(GSH_SIG_FN, gsr_signal_fn);
+    sr_test_register_guest_fn(GSH_FIN_FN, gsp_finish_fn);
+    sr_test_register_guest_fn(GSP_MAIN_ENTRY, gsr_main_fn);
+    sr_test_register_guest_fn(GSP_WAKE_ENTRY, gsr_sleeper_fn);
+    MEM_W32(GSH_CB, GSH_SIG_FN);
+    MEM_W32(GSH_CB + 4u, 0u);
+    MEM_W32(GSH_CB + 8u, GSH_FIN_FN);
+    MEM_W32(GSH_CB + 12u, 0u);
+    s_gsh_cbid = gsw_call(NID_SCE_GE_SET_CALLBACK, GSH_CB, 0u, 0u, 0u);
+    gsh_write_list(GSH_LIST, 1u);
+    s_gsr_n = 0u;
+    s_gsp_main_sync = 0xdeadbeefu;
+    g_worker_uid = SR_ROLE_UID_NONE;
+    const uint32_t stops = sr_hle_test_unmodelled_stops();
+    memset(s_cpu, 0, sizeof(*s_cpu));
+    sched_run(GSP_MAIN_ENTRY, 0u, 0u);
+    const unsigned want = (unsigned)(sizeof kGsrName / sizeof kGsrName[0]);
+    expect(s_gsr_n == want && s_gsp_main_sync == 0u && sr_hle_test_unmodelled_stops() == stops,
+           "a signal handler that makes every kind of wait returns, and its list completes");
+    char msg[192];
+    for (unsigned i = 0; i < want && i < s_gsr_n; i++) {
+        snprintf(msg, sizeof msg, "%s in a GE signal handler answers ILLEGAL_CONTEXT (0x80020064), got 0x%08x",
+                 kGsrName[i], s_gsr_rc[i]);
+        expect(s_gsr_rc[i] == 0x80020064u, msg);
+    }
+    expect(MEM_R32(GSW2_DATA + 8u) == 1000u, "a refused timed wait leaves its timeout word alone");
+
+    sr_test_register_guest_fn(GSH_SIG_FN, gsr_vblank_fn);
+    for (int inside = 0; inside < 2; inside++) {
+        sr_hle_test_ge_lists_reset();
+        s_gsr_n = 0u;
+        s_vbl_count = 1u;
+        s_vbl_edge_valid = 0;
+        s_vbl_last_us = s_vtime_us = 100000u;
+        if (!inside) s_vtime_us += 5000u;
+        const uint32_t before = sr_hle_test_unmodelled_stops();
+        (void)gsw_call(NID_SCE_GE_LIST_ENQUEUE, GSH_LIST, 0u, s_gsh_cbid, 0u);
+        expect(s_gsr_n == 1u && sr_hle_test_unmodelled_stops() == before + (inside ? 0u : 1u) &&
+                   (!inside || s_gsr_rc[0] == 1u),
+               inside ? "sceDisplayWaitVblank in a signal handler inside the vblank interval answers 1"
+                      : "sceDisplayWaitVblank in a signal handler outside it stops the run by name");
+    }
+    (void)gsw_call(NID_SCE_GE_UNSET_CALLBACK, s_gsh_cbid, 0u, 0u, 0u);
     sr_hle_test_ge_lists_reset();
     sr_test_guest_fn_reset();
 }
@@ -48575,6 +48720,19 @@ static uint32_t gst_call(CpuState *cpu, uint32_t nid, uint32_t a0, uint32_t a1, 
     cpu->r[6] = a2;
     cpu->r[7] = 0u;
     return sr_syscall(cpu, nid);
+}
+
+/* A stronger thread that syncs on a list stopped for it runs the list on, and the list's handler
+ * stops the run: the sync returns and does not wait. Without a thread a wait is a named stop here. */
+static CpuState s_gst_sync_cpu;
+static uint32_t s_gst_sync_nid, s_gst_sync_stops;
+static void gst_sync_hook(uint32_t list_id) {
+    sr_hle_test_ge_preempt_hook(NULL);
+    const uint32_t stops = sr_hle_test_unmodelled_stops();
+    memset(&s_gst_sync_cpu, 0, sizeof s_gst_sync_cpu);
+    (void)gst_call(&s_gst_sync_cpu, s_gst_sync_nid,
+                   s_gst_sync_nid == NID_SCE_GE_LIST_SYNC ? list_id : 0u, 0u, 0u);
+    s_gst_sync_stops = sr_hle_test_unmodelled_stops() - stops;
 }
 
 static void test_ge_nothing_goes_on_after_a_stop_in_a_handler(void) {
@@ -48617,6 +48775,24 @@ static void test_ge_nothing_goes_on_after_a_stop_in_a_handler(void) {
         }
     }
     s_gst_stop_in_finish = 0;
+    static const uint32_t syncs[] = {NID_SCE_GE_LIST_SYNC, NID_SCE_GE_DRAW_SYNC};
+    for (size_t k = 0; k < sizeof syncs / sizeof syncs[0]; k++) {
+        CpuState cpu;
+        memset(&cpu, 0, sizeof cpu);
+        gsh_reset_counts();
+        gsh_write_list(GSH_LIST, 1u);
+        s_gst_sync_nid = syncs[k];
+        s_gst_sync_stops = 0xdeadbeefu;
+        sr_hle_test_ge_preempt_hook(gst_sync_hook);
+        atomic_store_explicit(&sr_preempt_due, 1, memory_order_relaxed);
+        (void)gst_call(&cpu, NID_SCE_GE_LIST_ENQUEUE, GSH_LIST, 0u, s_gsh_cbid);
+        sr_hle_test_ge_preempt_hook(NULL);
+        atomic_store_explicit(&sr_preempt_due, 0, memory_order_relaxed);
+        expect(s_gst_sync_cpu.flow_kind == SR_FLOW_FATAL && s_gst_sync_stops == 0u,
+               syncs[k] == NID_SCE_GE_LIST_SYNC
+                   ? "sceGeListSync does not wait once a handler it ran stopped the run"
+                   : "sceGeDrawSync does not wait once a handler it ran stopped the run");
+    }
     (void)gsw_call(NID_SCE_GE_UNSET_CALLBACK, s_gsh_cbid, 0u, 0u, 0u);
     sr_hle_test_ge_lists_reset();
     sr_test_guest_fn_reset();
@@ -85466,6 +85642,7 @@ static int hle_selftest_main(int argc, char **argv) {
     test_ge_signal_jump_call_ret();
     test_ge_signal_handler_dispatch();
     test_ge_signal_handler_wakes_a_stronger_thread();
+    test_ge_signal_handler_waits_are_refused();
     test_ge_nothing_goes_on_after_a_stop_in_a_handler();
     test_ge_list_call_ret_faults_and_long_runs();
     test_ge_block_transfer_unmeasured_stride_is_named();

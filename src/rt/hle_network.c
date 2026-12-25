@@ -550,6 +550,15 @@ static uint32_t h_NetApctlDelHandler(CpuState *s) {
 #define ADHOCCTL_PARAM_WRITE_SIZE 146u
 #define ADHOC_PUMP_INTERVAL_US 2000u
 #define ADHOC_POLL_WAIT_STEP_US 1000u
+/* One step of a blocking PDP or PTP call or a poll. An interrupt handler has no thread to delay, so
+ * on a virtual clock the loop around this would never end; what a PSP answers there is not
+ * measured, so the run stops by name. */
+static void adhoc_poll_wait(void) {
+    if (sched_servicing_interrupts())
+        (void)hle_unmodelled_stop("sceNetAdhoc", "blocking call from an interrupt handler has no "
+                                                 "measured result");
+    sched_delay_current(ADHOC_POLL_WAIT_STEP_US);
+}
 
 /* The id type a game passes to sceNetAdhocctlInit before it shares its Game Sharing version with
  * another console, with the product "000000001": PPSSPP rev 3bc60270 Core/HLE/proAdhoc.h names
@@ -2686,7 +2695,7 @@ static uint32_t h_NetAdhocPdpRecv(CpuState *s) {
             rc = SCE_NET_ADHOC_ERROR_TIMEOUT;
             break;
         }
-        sched_delay_current(ADHOC_POLL_WAIT_STEP_US);
+        adhoc_poll_wait();
         cur = adhoc_live_slot(id, mod_gen, sock_gen);
         if (!cur) { rc = SCE_NET_ADHOC_ERROR_SOCKET_DELETED; break; }
     }
@@ -2758,7 +2767,7 @@ static uint32_t ptp_poll_connect_blocking(int id, uint32_t timeout, uint32_t fla
         if (sk->state == ADHOC_PTP_STATE_CLOSED) return SCE_NET_ADHOC_ERROR_CONNECTION_REFUSED;
         if (flag & ADHOC_F_NONBLOCK) return SCE_NET_ADHOC_ERROR_WOULD_BLOCK;
         if (sched_vtime_us() >= deadline) return SCE_NET_ADHOC_ERROR_TIMEOUT;
-        sched_delay_current(ADHOC_POLL_WAIT_STEP_US);
+        adhoc_poll_wait();
         sk = adhoc_live_slot(id, mod_gen, sock_gen);
         if (!sk) return SCE_NET_ADHOC_ERROR_SOCKET_DELETED;
     }
@@ -2986,7 +2995,7 @@ static uint32_t h_NetAdhocPtpAccept(CpuState *s) {
         if (child_th != NK_NET_AGAIN) return SCE_NET_ADHOC_ERROR_DISCONNECTED;
         if (flag & ADHOC_F_NONBLOCK) return SCE_NET_ADHOC_ERROR_WOULD_BLOCK;
         if (sched_vtime_us() >= deadline) return SCE_NET_ADHOC_ERROR_TIMEOUT;
-        sched_delay_current(ADHOC_POLL_WAIT_STEP_US);
+        adhoc_poll_wait();
         sk = adhoc_live_slot(id, mod_gen, sock_gen);
         if (!sk) return SCE_NET_ADHOC_ERROR_SOCKET_DELETED;
     }
@@ -3089,7 +3098,7 @@ static uint32_t h_NetAdhocPtpSend(CpuState *s) {
             if (total_sent == 0u) rc = SCE_NET_ADHOC_ERROR_TIMEOUT;
             break;
         }
-        sched_delay_current(ADHOC_POLL_WAIT_STEP_US);
+        adhoc_poll_wait();
         sk = adhoc_live_slot(id, mod_gen, sock_gen);
         if (!sk) { rc = SCE_NET_ADHOC_ERROR_SOCKET_DELETED; break; }
     }
@@ -3153,7 +3162,7 @@ static uint32_t h_NetAdhocPtpRecv(CpuState *s) {
         }
         if (flag & ADHOC_F_NONBLOCK) { rc = SCE_NET_ADHOC_ERROR_WOULD_BLOCK; break; }
         if (sched_vtime_us() >= deadline) { rc = SCE_NET_ADHOC_ERROR_TIMEOUT; break; }
-        sched_delay_current(ADHOC_POLL_WAIT_STEP_US);
+        adhoc_poll_wait();
         sk = adhoc_live_slot(id, mod_gen, sock_gen);
         if (!sk) { rc = SCE_NET_ADHOC_ERROR_SOCKET_DELETED; break; }
     }
@@ -3372,7 +3381,7 @@ static uint32_t h_NetAdhocPollSocket(CpuState *s) {
         if (res < 0) { out_rc = exc; break; }
         if (res > 0 || (nonblock & ADHOC_F_NONBLOCK)) { out_rc = (uint32_t)res; break; }
         if (sched_vtime_us() >= deadline) { out_rc = SCE_NET_ADHOC_ERROR_TIMEOUT; break; }
-        sched_delay_current(ADHOC_POLL_WAIT_STEP_US);
+        adhoc_poll_wait();
         if (s_adhoc.gen != mod_gen || !s_adhoc.inited) {
             out_rc = SCE_NET_ADHOC_ERROR_SOCKET_DELETED;
             break;

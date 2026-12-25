@@ -310,8 +310,7 @@ static uint32_t ge_list_signal_func(uint32_t cbid) {
     return s_ge_cb[cbid].used ? s_ge_cb[cbid].signal_func : 0u;
 }
 
-/* A list call of sceGe while a GE signal handler runs: from the handler itself, or from another
- * thread while the handler blocked. On the PSP the handler runs in the GE interrupt with the list
+/* A list call of sceGe from a GE signal handler, the only code that runs while one does. On the PSP the handler runs in the GE interrupt with the list
  * held at its SIGNAL; what these calls do there is not measured, so the run stops by name. */
 static uint32_t ge_signal_reentry_stop(const char *api) {
     return hle_unmodelled_stop(api, "called while a GE signal handler runs has no measured result");

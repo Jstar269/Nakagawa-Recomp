@@ -2703,7 +2703,7 @@ static void ge_finish_callback_now(CpuState *s, uint32_t cbid, uint32_t finish_i
  * gets the interrupt-context code from a GE wait on a PSP (pspautotests tests/gpu/ge/intrsuspend).
  * Here it runs on the host stack of the thread that ran the list, but as an interrupt episode
  * (sched_interrupt_handler_enter): no thread switch and no other interrupt before it returns, and a
- * call that would wait gets the interrupt-context answer. This runtime takes one only where an interrupt could be taken and
+ * call that would wait is refused as in any interrupt handler (hle.c hle_wait_refused). This runtime takes one only where an interrupt could be taken and
  * no GE interrupt handler is running: with the CPU's interrupts enabled, outside an interrupt
  * handler, outside a finish callback and its waiting completions, and outside another signal
  * handler (one at a time, so a handler is never entered from inside one and the host never

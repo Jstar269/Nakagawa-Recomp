@@ -2414,6 +2414,19 @@ uint32_t hle_unmodelled_stop(const char *import_name, const char *fmt, ...) {
 #endif
 }
 
+/* Whether a call that would really wait may do so here: 0, or what the PSP answers instead.
+ * An interrupt handler has no thread to park, so there the answer is ILLEGAL_CONTEXT; a wait begun
+ * all the same would return at once as if it had been met, or never end. Recorded on a PSP from a
+ * VBLANK sub-interrupt handler: PSPAutotests tests/intr/waits.expected L317-L322, L325, L326,
+ * L328, L330, L333, L336, L339, L342-L364, L370, L378, L380, L385, L388 and L414-L418. That a GE
+ * signal handler gets the same answer is inferred: it is a sub-interrupt handler too. With
+ * interrupts or dispatch suspended the answer is CAN_NOT_WAIT. Like sched_wait_permitted, this is
+ * no gate for every call: each handler asks at its own point, once the call would wait. */
+uint32_t hle_wait_refused(void) {
+    if (sched_servicing_interrupts()) return SCE_KERNEL_ERROR_ILLEGAL_CONTEXT;
+    return sched_wait_permitted() ? 0u : SCE_KERNEL_ERROR_CAN_NOT_WAIT;
+}
+
 /* The same named stop for handlers that live outside this file (hle_power.c). */
 uint32_t sr_hle_unmodelled_stop(const char *import_name, const char *detail) {
     return hle_unmodelled_stop(import_name, "%s", detail);
@@ -2565,8 +2578,10 @@ uint32_t h_WaitThreadEnd_impl(CpuState *s, int is_cb) {
     if (uid == 0 || uid == self) return 0x80020197u;
     uint32_t status = sched_thread_exit_status(uid);
     /* ILLEGAL_THID wins; reject a genuine wait before guest callbacks (L208/L217). */
-    if (status == 0x800201A4u && !sched_wait_permitted())
-        return SCE_KERNEL_ERROR_CAN_NOT_WAIT;
+    if (status == 0x800201A4u) {
+        const uint32_t refused = hle_wait_refused();
+        if (refused) return refused;
+    }
     if (status != 0x800201A4u) {
         /* Immediate CB joins still dispatch callbacks and leave timeout untouched. */
         if (is_cb && sr_thread_has_pending_callbacks(self)) {
