@@ -300,6 +300,8 @@ extern uint32_t sr_hle_test_io_get_async_stat(CpuState *s);
 extern void sr_hle_test_io_async_import_boundary(void);
 extern uint32_t sr_hle_test_io_chdir(CpuState *s);
 extern uint32_t sr_hle_test_io_rmdir(CpuState *s);
+extern int sr_hle_test_io_set_cwd(const char *path);
+extern const char *sr_hle_test_io_memstick_below(const char *path, const char *name);
 extern uint32_t sr_hle_test_io_chstat(CpuState *s);
 extern uint32_t sr_hle_test_io_sync(CpuState *s);
 extern uint32_t sr_hle_test_io_change_async_priority(CpuState *s);
@@ -9179,6 +9181,19 @@ static void test_ms0_letter_case_and_folder_rename(void) {
     expect(names_call(NAMES_CHDIR, "ms0:/App/D1", 0u, 0u) == 0u && names_rename("ms0:/App/D1", "D2") == 0u &&
                names_read_is("ms0:/App/D2/A.TXT", "a") && names_call(NAMES_CHDIR, "ms0:/", 0u, 0u) == 0u,
            "#5623 a folder renamed to a bare name stays in its own parent, not the current directory");
+    /* A bare name names no device, so the current directory's does not count. */
+    static const char *const elsewhere[] = {"disc0:/", "disc0:/PSP_GAME/USRDIR", "flash0:/font"};
+    for (size_t i = 0; i < sizeof(elsewhere) / sizeof(elsewhere[0]); i++) {
+        const char *const from = i % 2u ? "ms0:/App/D1" : "ms0:/App/D2", *const to = i % 2u ? "D2" : "D1";
+        expect(sr_hle_test_io_set_cwd(elsewhere[i]), "the current directory is on another device");
+        expect(names_rename(from, to) == 0u && names_stat(from) == 0x80010002u &&
+                   names_read_is(i % 2u ? "ms0:/App/D2/A.TXT" : "ms0:/App/D1/A.TXT", "a"),
+               "#5623 a folder is renamed to a bare name while the current directory is on another device");
+        expect(names_rename(i % 2u ? "ms0:/App/D2" : "ms0:/App/D1", "disc0:/D3") == 0x80020322u,
+               "#5623 and a new name that names the disc is still another device");
+    }
+    expect(names_call(NAMES_CHDIR, "ms0:/", 0u, 0u) == 0u && names_rename("ms0:/App/D1", "D2") == 0u,
+           "the current directory is back on the Memory Stick");
     expect(names_rename("ms0:/App/D2", "ms0:/D1") == 0u && names_rename("ms0:/App/D1", "ms0:/NONE/D2") == 0u &&
                names_rename("ms0:/App/D2", "ms0:/App/D2/D1") == 0u && names_read_is("ms0:/App/D1/A.TXT", "a"),
            "#5623 only the last part of a folder's new name counts: another, a missing or its own folder");
@@ -9225,6 +9240,36 @@ static void test_ms0_letter_case_and_folder_rename(void) {
                pass ? "#5623 LOAD reads the save back from the folder in other case"
                     : "#5623 SAVE writes into the save folder that is there in other case");
     }
+    /* A file that stands where a save's folder would is found in other case too: not "no data". */
+    uint32_t taken[2];
+    for (int exact = 0; exact < 2; exact++) {
+        fd_host_path(host, sizeof(host), exact ? "ms0:/PSP/savedata/NKCASE000SLOT1"
+                                               : "ms0:/PSP/savedata/nkcase000slot1");
+        names_put_host(host, "file");
+        memcpy(SR_HOST_LINEAR(PARAM + 0x4cu), "SLOT1", sizeof("SLOT1"));
+        MEM_W32(PARAM + 0x30u, 2u); /* LOAD */
+        taken[exact] = sr_savedata_execute(PARAM);
+        (void)remove(host);
+    }
+    expect(taken[0] == 0x80110305u && taken[1] == taken[0],
+           "#5623 LOAD of a save whose name a file has in other case answers as for the exact name");
+    /* LIST gives a save without a PARAM.SFO the time of its folder, below PSP/savedata too. */
+    enum { IDLIST = 0x08803e00u, IDENTRY = 0x08803f00u };
+    fd_host_path(host, sizeof(host), "ms0:/PSP/savedata/NKCASE000BARE");
+    nk_platform_mkdir_p(host);
+    const struct timespec long_ago[2] = {{1000000000, 0}, {1000000000, 0}}; /* September 2001 */
+    expect(utimensat(AT_FDCWD, host, long_ago, 0) == 0, "the save folder gets a time of its own");
+    memset(SR_HOST_LINEAR(PARAM), 0, 0x600);
+    memset(SR_HOST_LINEAR(IDLIST), 0, 0x200);
+    fd_guest_copy(PARAM + 0x3cu, "NKCASE000", sizeof("NKCASE000"));
+    MEM_W32(PARAM + 0x30u, 11u); /* LIST */
+    MEM_W32(IDLIST + 0u, 1u);
+    MEM_W32(IDLIST + 8u, IDENTRY);
+    MEM_W32(PARAM + 0x5f4u, IDLIST);
+    expect(sr_savedata_execute(PARAM) == 0u && MEM_R32(IDLIST + 4u) == 1u &&
+               strcmp((const char *)SR_HOST_LINEAR(IDENTRY + 52u), "BARE") == 0 &&
+               MEM_R16(IDENTRY + 4u) == 2001u,
+           "#5623 LIST reads the time of a save folder below a folder in other case");
     fd_host_path(sfo, sizeof(sfo), "ms0:/PSP/savedata/nkcase000slot0/PARAM.SFO");
     expect(nk_platform_file_exists(sfo) && names_spellings("ms0:/PSP", "savedata") == 1 &&
                names_spellings("ms0:/PSP/savedata", "nkcase000slot0") == 1,
@@ -9285,6 +9330,28 @@ static void test_ms0_remove_and_rmdir_results(void) {
                "#5641 an open file is found through the other device name and other letter case");
         expect(names_fd_call(NAMES_CLOSE, fd, 0u, 0u) == 0u, "the open-file fixture closes");
     }
+    /* DIR/./F is DIR/F (measured, #5619). Windows opens it so; Linux still refuses a "." part, so the
+     * comparison itself is asked there. */
+    static const char *const dotted[] = {"ms0:/DIR/./OPEN.BIN", "ms0:/./DIR/OPEN.BIN", "ms0:/DIR/././OPEN.BIN"};
+    for (size_t i = 0; i < sizeof(dotted) / sizeof(dotted[0]); i++) {
+        const char *rest = sr_hle_test_io_memstick_below(dotted[i], file);
+        const char *back = sr_hle_test_io_memstick_below(file, dotted[i]);
+        expect(rest && !*rest && back && !*back, "#5641 a \".\" part is no folder of its own, on either side");
+#ifdef _WIN32
+        const uint32_t fd = names_call(NAMES_OPEN, dotted[i], NAMES_RDONLY, 0u);
+        expect(fd < 64u && names_call(NAMES_REMOVE, file, 0u, 0u) == DENIED && names_fd_call(NAMES_CLOSE, fd, 0u, 0u) == 0u,
+               "#5641 a file opened with a \".\" part counts as open without it");
+        const uint32_t plain = names_call(NAMES_OPEN, file, NAMES_RDONLY, 0u);
+        expect(plain < 64u && names_call(NAMES_REMOVE, dotted[i], 0u, 0u) == DENIED &&
+                   names_fd_call(NAMES_CLOSE, plain, 0u, 0u) == 0u && names_read_is(file, "kept"),
+               "#5641 and the other way round");
+#endif
+    }
+    const char *below = sr_hle_test_io_memstick_below("ms0:/DIR/./SUB/F", "ms0:/DIR/.");
+    expect(below && strcmp(below, "SUB/F") == 0 &&
+               !sr_hle_test_io_memstick_below("ms0:/DIR/.OPEN.BIN", file) &&
+               !sr_hle_test_io_memstick_below("ms0:/DIR/../OPEN.BIN", "ms0:/DIR/OPEN.BIN"),
+           "#5641 a name that starts with a dot, and \"..\", stay parts of a path");
     /* Another file's descriptor does not count. */
     expect(names_write("ms0:/DIR/OPEN.BI", "x") && names_write("ms0:/DIR/OPEN.BIN2", "x"),
            "the neighbour fixtures are made");
@@ -9329,6 +9396,22 @@ static void test_ms0_remove_and_rmdir_results(void) {
     expect(names_fd_call(NAMES_CLOSE, held, 0u, 0u) == 0u &&
                names_call(NAMES_REMOVE, "ms0:/DIR2/NEW.BIN", 0u, 0u) == 0u,
            "#5641 and is removed once closed");
+    /* A renamed folder that lies deeper, and one whose name only starts like it. */
+    expect(names_call(NAMES_MKDIR, "ms0:/DIR2/SUB", 0777u, 0u) == 0u &&
+               names_call(NAMES_MKDIR, "ms0:/DIR2/SUBWAY", 0777u, 0u) == 0u &&
+               names_write("ms0:/DIR2/SUB/F.BIN", "in") && names_write("ms0:/DIR2/SUBWAY/F.BIN", "beside"),
+           "the deeper rename fixture is made");
+    held = names_call(NAMES_OPEN, "ms0:/DIR2/SUB/F.BIN", NAMES_RDONLY, 0u);
+    second = names_call(NAMES_OPEN, "ms0:/DIR2/SUBWAY/F.BIN", NAMES_RDONLY, 0u);
+    expect(held < 64u && second < 64u && names_rename("ms0:/DIR2/SUB", "MOVED") == 0u &&
+               names_call(NAMES_REMOVE, "ms0:/DIR2/MOVED/F.BIN", 0u, 0u) == DENIED,
+           "#5641 a file in a renamed folder that lies deeper counts as open under its new path");
+    expect(names_call(NAMES_REMOVE, "ms0:/DIR2/SUBWAY/F.BIN", 0u, 0u) == DENIED,
+           "#5641 a folder whose name starts like the renamed one keeps its open file");
+    expect(names_fd_call(NAMES_CLOSE, held, 0u, 0u) == 0u && names_fd_call(NAMES_CLOSE, second, 0u, 0u) == 0u &&
+               names_call(NAMES_REMOVE, "ms0:/DIR2/MOVED/F.BIN", 0u, 0u) == 0u &&
+               names_call(NAMES_REMOVE, "ms0:/DIR2/SUBWAY/F.BIN", 0u, 0u) == 0u,
+           "#5641 and both are removed once closed");
     /* Two host files that differ only in case are two files. */
     char host[512];
     fd_host_path(host, sizeof(host), "ms0:/DIR2/twin.txt");

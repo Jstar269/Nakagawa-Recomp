@@ -88,7 +88,8 @@ class TestContainedDeleteSelftest(unittest.TestCase):
             # through a leaf symlink, a folder symlink and a hard link to an outside file;
             # +14: sceIoChstat models the FAT read-only attribute (POSIX only)
             # +63: names that differ only in letter case, and folder renames (#5623)
-            expected_checks = 479
+            # +50: twelve sets of names, so that the host's own order cannot agree by chance
+            expected_checks = 529
         else:
             self.fail("selftest did not identify a supported containment backend:\n" + out)
         self.assertIn(f": {expected_checks} checks, 0 skipped hostile case(s)", out)

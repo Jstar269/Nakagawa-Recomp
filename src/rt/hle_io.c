@@ -2589,14 +2589,24 @@ static int io_path_device_known(const char *path) {
     return 0;
 }
 
+/* The next part of a path, past separators and "." parts: a PSP and Windows read DIR/./F as DIR/F
+ * (#5619). */
+static const char *io_path_next_part(const char *path) {
+    for (;;) {
+        path += strspn(path, "/\\");
+        if (path[0] != '.' || strcspn(path, "/\\") != 1u) return path;
+        path++;
+    }
+}
+
 /* What is left of Memory Stick path `path` after `name`, compared by component without regard to
  * letter case: "" when both name one object, the rest when `path` lies below `name`, else NULL. */
 static const char *io_memstick_below(const char *path, const char *name) {
     if (sr_ms0_classify(path, &path) != SR_MS0_OWNED || sr_ms0_classify(name, &name) != SR_MS0_OWNED)
         return NULL;
     for (;;) {
-        path += strspn(path, "/\\");
-        name += strspn(name, "/\\");
+        path = io_path_next_part(path);
+        name = io_path_next_part(name);
         const size_t len = strcspn(name, "/\\");
         if (len == 0u) return path;
         if (strcspn(path, "/\\") != len || sr_vfs_strnicmp(path, name, len) != 0) return NULL;
@@ -2604,6 +2614,13 @@ static const char *io_memstick_below(const char *path, const char *name) {
         name += len;
     }
 }
+
+#ifdef SR_HLE_THREAD_SELFTEST
+/* Test-only: the comparison itself, as only Windows opens a path with a "." part (#5619). */
+const char *sr_hle_test_io_memstick_below(const char *path, const char *name) {
+    return io_memstick_below(path, name);
+}
+#endif
 
 /* An open descriptor on a file of the Memory Stick folder, its asynchronous open or close still
  * pending or not, whatever it was opened for. */
@@ -2804,7 +2821,8 @@ static uint32_t h_IoMkdir(CpuState *s) {
 #ifndef _WIN32
 #ifdef SR_CD_BACKEND_POSIX_AT
 /* sceIoRename of a folder. 1 with *result set when old_rel (old_guest) is a folder, 0 when it is
- * not. */
+ * not. new_guest is the new name; one without a device is as the game gave it, without the current
+ * directory, since it names no other device and only its last part counts. */
 static int ms0_posix_rename_folder(const char *old_guest, const char *old_rel,
                                    const char *new_guest, uint32_t *result) {
     char new_rel[SR_CD_REL_MAX], moved_rel[SR_CD_REL_MAX + SR_CD_NAME_MAX];
@@ -2843,15 +2861,18 @@ static uint32_t h_IoRename(CpuState *s) {
     if (path_rc == 0u) path_rc = io_guest_path(A1, new_guest, sizeof(new_guest));
     if (path_rc != 0u)
         return io_path_error(path_rc, ms0_posix_psp_error(SR_CD_INVALID_PATH));
+    sr_cd_status st = ms0_posix_guest_relpath(old_guest, old_rel, sizeof(old_rel));
+#ifdef SR_CD_BACKEND_POSIX_AT
+    char given[sizeof(new_guest)];
+    uint32_t folder_rc;
+    const int bare = guest_cstr(A1, given, (int)sizeof(given)) && !strchr(given, ':');
+    if (st == SR_CD_OK && (bare || !sr_flash0_font_is_device_path(new_guest)) &&
+        ms0_posix_rename_folder(old_guest, old_rel, bare ? given : new_guest, &folder_rc))
+        return folder_rc;
+#endif
     if (sr_flash0_font_is_device_path(old_guest) || sr_flash0_font_is_device_path(new_guest))
         return sr_flash0_font_refuse_write(
             sr_flash0_font_is_device_path(old_guest) ? old_guest : new_guest, "rename");
-    sr_cd_status st = ms0_posix_guest_relpath(old_guest, old_rel, sizeof(old_rel));
-#ifdef SR_CD_BACKEND_POSIX_AT
-    uint32_t folder_rc;
-    if (st == SR_CD_OK && ms0_posix_rename_folder(old_guest, old_rel, new_guest, &folder_rc))
-        return folder_rc;
-#endif
     if (st == SR_CD_OK)
         st = ms0_posix_guest_relpath(new_guest, new_rel, sizeof(new_rel));
     if (st != SR_CD_OK) return ms0_posix_psp_error(st);
@@ -3036,6 +3057,11 @@ static uint32_t h_IoChstat(CpuState *s) {
  * that executable.  The wrappers and identity probe are test-build-only. */
 void hle_register_iofilemgr_handlers(void);
 uint32_t sr_hle_test_io_open(CpuState *s) { return h_IoOpen(s); }
+/* The calling thread's current directory, without asking whether a disc that holds it is there. */
+int sr_hle_test_io_set_cwd(const char *path) {
+    IoCwd *cwd = io_cwd_find(sched_current_uid(), 1);
+    return cwd && (size_t)snprintf(cwd->path, sizeof(cwd->path), "%s", path) < sizeof(cwd->path);
+}
 uint32_t sr_hle_test_io_read(CpuState *s) { return h_IoRead(s); }
 uint32_t sr_hle_test_io_write(CpuState *s) { return h_IoWrite(s); }
 uint32_t sr_hle_test_io_lseek(CpuState *s) { return h_IoLseek(s); }

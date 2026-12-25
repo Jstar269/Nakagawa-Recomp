@@ -1259,6 +1259,24 @@ static void case_posix_letter_case(void) {
     CHECK(opens_with(&r, "PSP/TWO", "ABC.TXT", SR_CD_FILE_READ, "ABc.txt"),
           "without an exact name the first in byte order is used");
 
+    /* The host lists names in an order of its own, by age or by a hash, so one folder can agree by
+     * chance: twelve sets, every other one made in the opposite order. */
+    CHECK_ST(sr_cd_mkdirs(&r, "PSP/ORDER"), SR_CD_OK);
+    int first_in_order = 0;
+    for (int set = 0; set < 12; set++) {
+        static const char *const ends[] = { "ABc", "AbC", "aBC", "abc" }; /* in byte order */
+        char name[32], want[32];
+        for (int i = 0; i < 4; i++) {
+            fp(name, sizeof(name), "N%d-%s.TXT", set, ends[set % 2 ? 3 - i : i]);
+            fp(path, sizeof(path), "%s/PSP/ORDER/%s", root, name);
+            CHECK(write_file(path, name), "plant %s", name);
+        }
+        fp(want, sizeof(want), "N%d-ABc.TXT", set);
+        fp(name, sizeof(name), "n%d-ABC.txt", set);
+        first_in_order += opens_with(&r, "PSP/ORDER", name, SR_CD_FILE_READ, want);
+    }
+    CHECK(first_in_order == 12, "the first in byte order is used in %d of 12 sets", first_in_order);
+
     /* Only ASCII letters fold: U+00C9 and U+00E9 stay two names. */
     fp(path, sizeof(path), "%s/PSP/TWO/\xc3\x89.TXT", root);
     CHECK(write_file(path, "upper"), "plant a non-ASCII name");
