@@ -768,13 +768,22 @@ typedef struct {
 
 /* The single exported file (#4212): a game's page asks main.c for Android's file picker, and a
    worker copies the picked file and unpacks it into the package inbox. `disc_id` is the game the
-   page asked for; the file is unpacked for that game alone. */
+   page asked for; the file is unpacked for that game alone. The picked file waits in `picked` until
+   "Add this game build?" is answered, and nothing reads it before Add. */
+#define PLAYER_ANDROID_FILE_YES_MAX 8
 typedef struct {
     bool request_picker;               /* the page asked for the picker; main.c clears it */
+    bool start;                        /* Add was chosen for `picked`: main.c starts the worker */
     bool busy;                         /* a copy and unpack is running: no second one starts */
     int percent;                       /* of the copy, 0 to 100; -1 when the size is not known */
     unsigned finished_serial;          /* counts the jobs that put a package in the inbox */
     char disc_id[NK_MAX_DISC_ID_LEN];  /* the game the request or the running job is for */
+    PlayerGameIdentity game;           /* the same game, for the question */
+    char picked[NK_MAX_PATH];
+    /* The builds that this run unpacked after Add, by inbox stamp: importing one of them asks no
+       second time. The oldest goes first, and its import asks again. */
+    char yes[PLAYER_ANDROID_FILE_YES_MAX][65];
+    unsigned yes_next;
 } PlayerAndroidFile;
 
 /* The host's file pickers answer when the user is done, which can be after the player moved on
@@ -1163,6 +1172,7 @@ typedef struct {
 typedef struct {
     bool visible;
     bool replace;   /* Replace and play asked, not Import and play */
+    bool file;      /* a file was just picked (player_app_android_file_picked) */
     PlayerGameIdentity game;
 } PlayerAddBuildAsk;
 
@@ -1516,7 +1526,8 @@ struct PlayerApp {
        and taken like launch_without_pack. */
     char launch_replace_package[PLAYER_DISC_ID_KEY_LEN];
     /* The game whose requested launch may add the inbox's build, by Import or by Replace: armed
-       only by Add in the "Add this game build?" question (player_app_add_build_answer) and taken
+       only by Add in the "Add this game build?" question (player_app_add_build_answer), here or
+       for the exported file the build was unpacked from (player_app_ask_add_build), and taken
        like launch_without_pack. Without it no launch installs a build from the inbox. */
     char launch_add_build[PLAYER_DISC_ID_KEY_LEN];
     PlayerAddBuildAsk add_build_ask;
@@ -3136,12 +3147,14 @@ bool player_app_android_file_can_replace(const PlayerApp *app, int index);
    player_app_can_replace_and_play is false. */
 bool player_app_request_replace_and_play(PlayerApp *app, int index);
 
-/* "Add this game build?": a build from the inbox holds a program, so no launch installs one
-   before the user said so, once for each import. player_app_request_launch asks when its launch
-   would import, player_app_request_replace_and_play always; a build that is installed already
-   starts without it. ask_first opens the question and returns true when the launch of games[index]
-   would import, for a caller that launches without a request. The answer Add requests that launch;
-   Cancel changes nothing. */
+/* "Add this game build?": a build from the inbox is a program, so no launch installs one
+   before the user said so, once for each import. A picked exported file asks before it is read
+   (player_app_android_file_picked), and the import of what was unpacked from it takes that answer
+   and asks no more; any other build in the inbox asks here. player_app_request_launch asks when
+   its launch would import, player_app_request_replace_and_play always; a build that is installed
+   already starts without it. ask_first returns true when the launch of games[index] would import,
+   with the question open or, after such a file, the launch requested, for a caller that launches
+   without a request. The answer Add requests that launch; Cancel changes nothing. */
 bool player_app_add_build_ask_first(PlayerApp *app, int index);
 void player_app_ask_add_build(PlayerApp *app, int index, bool replace);
 bool player_app_add_build_asked(const PlayerApp *app);
@@ -3385,9 +3398,13 @@ bool player_pick_reply_put(PlayerPickReply *reply, unsigned serial, PlayerPickRe
 PlayerPickReplyState player_pick_reply_take(PlayerPickReply *reply, unsigned *serial,
                                             char *text, size_t text_size);
 /* The single exported file (#4212). The page's Choose exported file asks for the picker for the
-   game at `index` (false: a copy is running, or no such game); main.c then opens the picker, runs
-   the job below on a worker and reports each step with the functions after it. */
+   game at `index` (false: a copy is running, or no such game); main.c then opens the picker, and
+   hands the picked document to _picked, which asks "Add this game build?". Only after Add does _take
+   give the document back, once; main.c then runs the job below on a worker and reports each step
+   with the functions after it. Cancel forgets the document. */
 bool player_app_android_file_ask(PlayerApp *app, int index);
+void player_app_android_file_picked(PlayerApp *app, const char *source);
+bool player_app_android_file_take(PlayerApp *app, char *source, size_t source_size);
 void player_app_android_file_begin(PlayerApp *app);
 void player_app_android_file_progress(PlayerApp *app, int percent);
 void player_app_android_file_end(PlayerApp *app, bool unpacked);

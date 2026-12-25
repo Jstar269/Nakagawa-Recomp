@@ -18955,8 +18955,8 @@ static void test_add_build_asks_first(void) {
     for (int frame = 0; frame < 2; ++frame) (void)add_build_frame(ui, 0u, dump, sizeof(dump));
     CHECK(nk_ui_focused(ui) == PLAYER_UI_ID_ADD_BUILD_CANCEL, "Cancel has the first focus");
     CHECK(dump_says(dump, "Add this game build?"), "the question");
-    CHECK(dump_says(dump, "It contains a program that will run on this device. Only add files you "
-                          "exported from your own computer."), "and what it is about");
+    CHECK(dump_says(dump, "This file is a program. Only add it if you made it yourself."),
+          "and what it is about");
     const char *cancel = strstr(dump, "\"CANCEL\""), *add = strstr(dump, "\"ADD\"");
     CHECK(cancel != NULL && add != NULL && cancel < add, "Cancel, then Add");
     PlayerUiAction act = add_build_frame(ui, PLAYER_UI_ID_ADD_BUILD_CANCEL, dump, sizeof(dump));
@@ -18979,7 +18979,7 @@ static void test_add_build_asks_first(void) {
             CHECK(flow_case_scrolled_shows_whole(FLOW_PAGE_ADD_BUILD, sizes[i].w, sizes[i].h, labels[b]),
                   "the question's buttons are whole");
         }
-        CHECK(flow_case_text_holds(FLOW_PAGE_ADD_BUILD, sizes[i].w, sizes[i].h, FLOW_ID_LEAD, "computer."),
+        CHECK(flow_case_text_holds(FLOW_PAGE_ADD_BUILD, sizes[i].w, sizes[i].h, FLOW_ID_LEAD, "yourself."),
               "its text is there to the last word");
     }
     g_flow_text_size_pct = saved;

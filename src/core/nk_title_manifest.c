@@ -7160,6 +7160,12 @@ bool nk_title_manifest_inbox_ready(const char *inbox, const char *disc_id) {
     return inbox_records(inbox, disc_id, false) == NK_INBOX_READY;
 }
 
+bool nk_title_manifest_inbox_stamp(const char *inbox, const char *disc_id, char out[65]) {
+    char disc[10];
+    return inbox && *inbox && nk_manifest_normalize_disc_id(disc_id, disc) &&
+           android_inbox_tree_stamp(inbox, disc, out);
+}
+
 /* ---- The single exported file (#4212): format in docs/ANDROID_DEVELOPMENT.md, "The exported
  * file". The file is hostile input: every length is checked against the file's real size with
  * overflow-safe arithmetic before it sizes an allocation or a read, nothing is written until the

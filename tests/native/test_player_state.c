@@ -9120,6 +9120,87 @@ static bool android_ask_launch(PlayerApp *app, int index, bool requested) {
     return installed;
 }
 
+/* Choose exported file, picked for games[0]: the question is up and the file is not handed on. */
+static void android_ask_pick_file(PlayerApp *app, const char *file) {
+    char source[NK_MAX_PATH];
+    assert(player_app_android_file_ask(app, 0) && app->android_file.request_picker);
+    app->android_file.request_picker = false; /* main.c opened the picker */
+    player_app_android_file_picked(app, file);
+    assert(player_app_add_build_asked(app) && app->add_build_ask.file && !app->request_launch);
+    assert(!player_app_android_file_take(app, source, sizeof(source)));
+}
+
+/* Add, and the file goes to the unpacker, once. */
+static void android_ask_add_file(PlayerApp *app, const char *pc, const char *disc, const char *file,
+                                 const char *inbox) {
+    char source[NK_MAX_PATH];
+    android_ask_pick_file(app, file);
+    player_app_add_build_answer(app, true);
+    assert(!player_app_add_build_asked(app) && !app->request_launch && !app->launch_add_build[0]);
+    assert(player_app_android_file_take(app, source, sizeof(source)) && strcmp(source, file) == 0);
+    assert(!player_app_android_file_take(app, source, sizeof(source)));
+    player_app_android_file_begin(app);
+    android_ask_put_file(pc, disc, file, inbox);
+    player_app_android_file_end(app, true);
+}
+
+/* A picked exported file asks before anything reads it. Cancel, or leaving the page, keeps the file,
+   the inbox and the installed build; after Add the import of what was unpacked, by Import and by
+   Replace, asks no second time. That holds for one import of that very build.
+   Failing before: the file was unpacked as soon as it was picked, and only the import asked. */
+static void android_ask_file_route(PlayerApp *app, const char *pc, const char *disc, const char *file,
+                                   const char *inbox, const char *installed) {
+    char built[NK_MAX_PATH * 2], waiting[NK_MAX_PATH * 2], source[NK_MAX_PATH];
+    char want[65], now[65], inbox_before[65], installed_before[65];
+    snprintf(built, sizeof(built), "%s/packages/%s", pc, disc);
+    snprintf(waiting, sizeof(waiting), "%s/packages/%s", inbox, disc);
+    app->active_view = VIEW_LIBRARY;
+    for (int replace = 0; replace < 2; ++replace) {
+        android_inbox_rebuild_image(built, 2u + (unsigned)replace);
+        bundle_test_tree_digest(built, want);
+        bundle_test_tree_digest(inbox, inbox_before);
+        bundle_test_tree_digest(installed, installed_before);
+        for (int no = 0; no < 2; ++no) {
+            android_ask_pick_file(app, file);
+            if (no == 0) player_app_add_build_answer(app, false);
+            else player_app_set_view(app, VIEW_SETTINGS);
+            assert(!player_app_add_build_asked(app));
+            player_app_add_build_answer(app, true); /* an answer to no question */
+            assert(!player_app_android_file_take(app, source, sizeof(source)));
+            player_app_set_view(app, VIEW_LIBRARY);
+            bundle_test_tree_digest(inbox, now);
+            assert(strcmp(now, inbox_before) == 0);
+            bundle_test_tree_digest(installed, now);
+            assert(strcmp(now, installed_before) == 0);
+            assert(nk_platform_file_exists(file));
+        }
+        android_ask_add_file(app, pc, disc, file, inbox);
+        bundle_test_tree_digest(installed, now);
+        assert(strcmp(now, installed_before) == 0); /* unpacked, not installed */
+        if (replace) {
+            assert(player_app_request_replace_and_play(app, 0));
+        } else {
+            assert(nk_platform_remove_tree(installed, NULL));
+            player_app_request_launch(app, 0);
+        }
+        assert(!player_app_add_build_asked(app) && app->request_launch && app->launch_add_build[0]);
+        assert(android_ask_launch(app, 0, true));
+        bundle_test_tree_digest(installed, now);
+        assert(strcmp(now, want) == 0);
+        /* The next import of the same build asks. */
+        app->active_view = VIEW_LIBRARY;
+        assert(player_app_request_replace_and_play(app, 0));
+        assert(player_app_add_build_asked(app) && !app->add_build_ask.file && !app->request_launch);
+        player_app_add_build_answer(app, false);
+    }
+    /* So does a build that was copied over the unpacked one. */
+    android_ask_add_file(app, pc, disc, file, inbox);
+    android_inbox_rebuild_image(waiting, 1u);
+    assert(player_app_request_replace_and_play(app, 0));
+    assert(player_app_add_build_asked(app) && !app->request_launch);
+    player_app_add_build_answer(app, false);
+}
+
 /* A build from the inbox is installed only by the launch that follows Add in "Add this game
    build?": for the two folders copied over and for an exported file, for Import and for Replace.
    Cancel, a launch that never asked and one of another game change nothing, and an installed
@@ -9279,6 +9360,7 @@ static void test_android_build_is_added_only_after_a_yes(void) {
         assert(android_ask_launch(app, 0, true));
         bundle_test_tree_digest(installed, now);
         assert(strcmp(now, second) == 0);
+        if (exported) android_ask_file_route(app, pc, disc, file, inbox, installed);
         g_player_state_test_android_inbox = NULL;
         free(app);
     }

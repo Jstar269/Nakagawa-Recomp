@@ -8749,12 +8749,28 @@ bool player_app_request_replace_and_play(PlayerApp *app, int index) {
     return true;
 }
 
+/* Whether the build now in the inbox for `game` is one that this run unpacked from a file after
+   Add; that answer covers one import, so it is used up. */
+static bool player_app_android_file_take_yes(PlayerApp *app, const GameRecord *game) {
+    char stamp[65];
+    if (!nk_title_manifest_inbox_stamp(player_android_inbox_folder(), game->disc_id, stamp)) return false;
+    for (size_t i = 0; i < PLAYER_ANDROID_FILE_YES_MAX; ++i) {
+        if (strcmp(app->android_file.yes[i], stamp) != 0) continue;
+        app->android_file.yes[i][0] = '\0';
+        return true;
+    }
+    return false;
+}
+
 void player_app_ask_add_build(PlayerApp *app, int index, bool replace) {
     if (!app || index < 0 || index >= app->game_count) return;
     player_app_discard_launch_request(app);
     app->add_build_ask.game = player_game_identity(&app->games[index]);
     app->add_build_ask.replace = replace;
+    app->add_build_ask.file = false;
     app->add_build_ask.visible = true;
+    /* Add was chosen for the exported file this build was unpacked from: not a second time. */
+    if (player_app_android_file_take_yes(app, &app->games[index])) player_app_add_build_answer(app, true);
 }
 
 bool player_app_add_build_ask_first(PlayerApp *app, int index) {
@@ -8780,6 +8796,10 @@ void player_app_add_build_answer(PlayerApp *app, bool add) {
     const bool replace = app->add_build_ask.replace;
     const int index = player_app_resolve_game(app, &app->add_build_ask.game);
     app->add_build_ask.visible = false;
+    if (app->add_build_ask.file) {
+        app->android_file.start = add && index >= 0 && !app->android_file.busy;
+        return;
+    }
     if (!add || index < 0 || !player_disc_id_key(app->games[index].disc_id, key)) return;
     if (!replace || player_app_can_replace_and_play(app, index)) player_app_queue_launch(app, index);
     if (!app->request_launch) {
@@ -15829,7 +15849,26 @@ bool player_app_android_file_ask(PlayerApp *app, int index) {
     const char *disc_id = app->games[index].disc_id;
     if (!disc_id[0]) return false;
     snprintf(app->android_file.disc_id, sizeof(app->android_file.disc_id), "%s", disc_id);
+    app->android_file.game = player_game_identity(&app->games[index]);
+    app->android_file.start = false;
     app->android_file.request_picker = true;
+    return true;
+}
+
+void player_app_android_file_picked(PlayerApp *app, const char *source) {
+    if (!app || app->android_file.busy || !source) return;
+    snprintf(app->android_file.picked, sizeof(app->android_file.picked), "%s", source);
+    app->android_file.start = false;
+    app->add_build_ask.game = app->android_file.game;
+    app->add_build_ask.replace = false;
+    app->add_build_ask.file = true;
+    app->add_build_ask.visible = true;
+}
+
+bool player_app_android_file_take(PlayerApp *app, char *source, size_t source_size) {
+    if (!app || !app->android_file.start) return false;
+    app->android_file.start = false;
+    snprintf(source, source_size, "%s", app->android_file.picked);
     return true;
 }
 
@@ -15849,6 +15888,9 @@ void player_app_android_file_end(PlayerApp *app, bool unpacked) {
         ++app->android_file.finished_serial;
         /* The question was about the build this file replaced in the inbox. */
         app->add_build_ask.visible = false;
+        char *yes = app->android_file.yes[app->android_file.yes_next++ % PLAYER_ANDROID_FILE_YES_MAX];
+        if (!nk_title_manifest_inbox_stamp(player_android_inbox_folder(), app->android_file.disc_id, yes))
+            yes[0] = '\0';
     }
 }
 

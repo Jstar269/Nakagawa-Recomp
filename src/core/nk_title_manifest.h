@@ -317,6 +317,10 @@ typedef enum {
 NkInboxCopy nk_title_manifest_inspect_inbox(const char *inbox, const char *disc_id);
 /* The same two records, without searching subfolders, for the launch gate. */
 bool nk_title_manifest_inbox_ready(const char *inbox, const char *disc_id);
+/* Names the build of `disc_id` that is in `inbox` now, by its records and the metadata of the files
+ * they list: another build, or a file that was changed, has another stamp. False while a listed
+ * file is missing or unreadable. */
+bool nk_title_manifest_inbox_stamp(const char *inbox, const char *disc_id, char out[65]);
 
 /* The single exported file (#4212): <disc-id>.nkandroid, one uncompressed archive of the two
  * folders the PC export writes (packages/<disc>/ and title-input-identities/<disc>/). The file is
