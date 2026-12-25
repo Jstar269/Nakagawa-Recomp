@@ -1016,6 +1016,12 @@ The attestation workflow writes and attests it with the binaries, and
 its size and SHA-256 (`RUNTIME_FILE_MISSING`, `RUNTIME_FILE_CHANGED`), no unlisted `.exe` or
 `.dll` (`RUNTIME_FILE_UNLISTED`), imports unchanged (`RUNTIME_IMPORTS_CHANGED`) and a licence
 record in `THIRD_PARTY_NOTICES/index.json` for every DLL (`RUNTIME_LICENCE_RECORD_MISSING`).
+Writing and checking both refuse a file named as libcurl in `bin/` (`libcurl.so` or
+`libcurl-gnutls.so`, alone or with numeric version parts such as `libcurl.so.4.8.0`), whatever it
+holds (`RUNTIME_HOST_ONLY_LIBRARY`); a companion such as `libcurl.so.4.LICENSE` is not refused.
+The Linux HTTPS transport of [#5102](https://github.com/Jstar269/nakagawa-recomp/issues/5102) loads
+the host's libcurl by name, and the player's `$ORIGIN` run path would find such a copy first
+([#5169](https://github.com/Jstar269/nakagawa-recomp/issues/5169)).
 `tools/stage_install.py` writes the same file into an installed `bin/`, so portable and
 installed layouts share one identity contract. The player does not read it yet; a start-time
 check is open under #324.
