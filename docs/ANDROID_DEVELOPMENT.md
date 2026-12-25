@@ -26,12 +26,19 @@ title screen measured ran at about 12 frames per second; gameplay speed remains 
    **Player**, or enter one and choose **Done**. The library opens with no games until you add one.
 2. **Add your disc on both copies.** Keep the same disc image on your PC and a copy your handheld can read.
    Choose **Choose a disc image**: the button on an empty library, or the line on **Add a disc image you own**
-   once the library lists games. Pick the image and wait for the disc check. Check the title and disc ID,
-   then choose **Add to library** if offered, and let any copying finish. A supported disc that is ready to
+   once the library lists games. Pick the image; the page shows how far its copy is, with **Cancel copying**,
+   and then checks the disc. Check the title and disc ID, then choose **Add to library** if offered: the
+   game's page opens. Let any copying finish. A supported disc that is ready to
    add shows **Game found**. An untested disc can show **Not tested yet** and still offer **Add to library**.
-   If the card shows **Needs your files**, that disc cannot be added on Android yet because its folder is
-   inside the app's private storage ([#4871](https://github.com/Jstar269/nakagawa-recomp/issues/4871)). A
-   matching title or disc ID is not evidence that two different revisions of the image match.
+   If the card shows **Needs your files**, Nakagawa couldn't decrypt some of the disc's program files. Put
+   decrypted copies made from your own disc on the handheld, under the names the card lists (upper or lower
+   case doesn't matter), choose **Choose files** and pick them, several at once if you like. The app copies
+   them into the game's private folder and checks the disc again by itself; when nothing is missing, the card
+   offers **Add to library**. The card names what it left out: a file it didn't ask for, one that isn't a
+   working decrypted file, or two files with the same name. It lists at most eight files, so a disc that needs
+   more takes more than one pick. A good file already in the folder stays. This was tested on a PC with
+   Android's screens, not on a device yet. A matching title or disc ID is not evidence that two different
+   revisions of the image match.
 
    Until the package is copied over, the game's page on Android shows no build button and instead tells you to
    build for Android on a computer and copy the package to the device. Build the package on your PC in step 3 and
@@ -50,8 +57,9 @@ title screen measured ran at about 12 frames per second; gameplay speed remains 
    Over USB, copy only this file: the app cannot read folders copied that way.
 5. **Start the game.** Open the matching disc's page. Wait if it says **CHECKING BUILD**. Choose
    **IMPORT AND PLAY** if it appears; if the installed package is ready, choose **PLAY**. Before a build is
-   added, the app asks **Add this game build?**, because it contains a program: choose **Add** for a file you
-   exported from your own computer. **Cancel** changes nothing. Import does not
+   added, the app asks **Add this game build?**, because such a file is a program: choose **Add** only if you made
+   it yourself. For an exported file the question comes when you choose the file. **Cancel** changes nothing.
+   Import does not
    replace a package already installed. If neither launch button is available, finish or retry the package
    check if the page offers that action, then check the disc image and choose the exported file again. An existing but
    unusable package can also block import; Import does not replace it, but a different build in the inbox
@@ -545,9 +553,9 @@ the host import and launch-preparation tests do not establish compatibility on a
 The same build also writes `<DISC_ID>.nkandroid` into the export folder, beside the two folders: one
 uncompressed archive of exactly their files, the same bytes every time for the same package (no dates, nothing
 from the PC). On the game's page the app's **Choose exported file** reads it through Android's own file picker
-(`ACTION_OPEN_DOCUMENT`: no storage permission and no network), copies it to private storage with the checked
-copy a picked disc image gets, and unpacks it into `files/package-import/`. Import then runs unchanged on what
-was unpacked. A disc image picked here (ISO, CSO, ZSO or CHD, told by its content) is refused with a line that
+(`ACTION_OPEN_DOCUMENT`: no storage permission and no network) and asks **Add this game build?**. Only after **Add**
+does it copy the file to private storage with the checked copy a picked disc image gets, and unpack it into
+`files/package-import/`. Import then runs unchanged on what was unpacked. A disc image picked here (ISO, CSO, ZSO or CHD, told by its content) is refused with a line that
 says it is the disc and that the file comes from **Build for Android** on a computer; nothing is added. If the PC
 cannot write the file (a link or an odd file name in the package), the build says `ANDROID_FILE_SKIPPED` and the two
 folders are still the export. This route is Experimental, like the rest of the Android build route; the picker round
@@ -681,9 +689,16 @@ adb push "<pc-data>/exports/android/<disc-id>/title-input-identities/<disc-id>" 
 Open the matching disc's title card. Choose **IMPORT AND PLAY** if it appears. It is offered only once the
 package check finishes, for a stock library disc without an installed package and with a completion manifest
 in the inbox. If the matching package is already ready, the button is **Play** instead; import does not replace
-an installed package, and **Replace and play** does that ([below](#import-a-pc-package-for-a-disc-in-the-library)). The launcher copies the listed files into private staging and checks them against the
-completion manifest and registered disc. If accepted, the launcher installs the package and attempts to start
-the game through the normal Play path. A different existing identity record is not replaced. Register the matching
+an installed package, and **Replace and play** does that ([below](#import-a-pc-package-for-a-disc-in-the-library)). A
+package folder without a `package.json` is not an installed package: **Remove from library** deletes that file first, so
+a removal that was stopped leaves such a folder, and Import takes its place. The launcher copies the listed files into private staging and checks them against the
+completion manifest and registered disc. A refusal says what happened and what to do next, one sentence for each
+`ANDROID_IMPORT_*` code ([list](FAILURE_CODES.md#host)); the code and the check's reason are in the details. If accepted,
+the launcher installs the package and attempts to start
+the game through the normal Play path. A different identity record already in the library is not replaced while a
+package of the disc is installed, or when `packages/` can't be read. One that no installed package needs any more is
+replaced, and **Remove from library** deletes the record after the disc's last package
+([#5902](https://github.com/Jstar269/nakagawa-recomp/issues/5902)). Register the matching
 disc before importing. Import installs the package without adding the disc or staging its game data; if required
 data is missing, the subsequent launch can still stop.
 
@@ -700,8 +715,9 @@ not confirm" notice, which offers nothing.
   play** runs, judged only by the files its completion record lists, as Import copies only those. One
   shortcut: the page matches the disc image against digests it remembered for the image's unchanged file,
   where Replace reads the image again in full. An installed build that fails its own checks counts as
-  different only when its completion record lists other files; a damaged copy of the same build gets no
-  notice.
+  different only when its completion record lists other files.
+- **Some files of the installed build are missing or damaged, with Replace and play.** The inbox has the same
+  build, whole. An installed copy that passes its checks gets no notice.
 - **An older build this app already imported.** The inbox copy is the build **Import and play** installed
   before, and the installed build, which passes its own checks, has replaced it since, for example by a
   build made on the device ([#4900](https://github.com/Jstar269/nakagawa-recomp/issues/4900)). The copy
@@ -729,9 +745,15 @@ not confirm" notice, which offers nothing.
   - the installed build's completion record is missing or is not a valid list of files, so the two builds
     cannot be compared.
 
-**Import and play** and **Replace and play** both ask **Add this game build?** first, with **Cancel** in focus. Only
-the launch that follows **Add** installs a build from the inbox (`player_app_add_build_answer`); any other launch
-leaves the inbox alone, and **PLAY** of an installed build does not ask.
+When the app may not read the inbox, its `packages/` folder or this disc's folder there, it can't tell whether a
+build is in it, so the page says nothing about one, and the player's log says once that the folder can't be read
+([#5902](https://github.com/Jstar269/nakagawa-recomp/issues/5902)).
+
+**Import and play** and **Replace and play** both ask **Add this game build?** first, with **Cancel** in focus. The
+one exception is a build that was unpacked from an exported file after **Add**: that answer covers one try to
+import that very build, until the app closes, so each import asks once. Only a launch with that **Add** installs a
+build from the inbox (`player_app_add_build_answer`); any other launch leaves the inbox alone, and **PLAY** of
+an installed build does not ask.
 
 **Replace and play** ([#4498](https://github.com/Jstar269/nakagawa-recomp/issues/4498)) starts a launch that
 first does what Import does: it copies the inbox build's listed files into private staging and checks them
@@ -743,7 +765,9 @@ play** installs the new build. If the device does not confirm the finished swap,
 build is in place, and the game is not started. The button is not shown while a game runs or starts. If the
 app is killed between the two moves, the game has no installed build, the old one stays in the private staging
 folder, and the page offers **Import and play** again. Saves, the library entry, an experimental game's profile
-and the disc's identity record are untouched, and the inbox keeps its copy.
+and the disc's identity record are untouched, and the inbox keeps its copy. A refusal before
+the swap (no build in the inbox, or one that can't be copied or staged) has its own sentence, which says that the
+installed build was kept.
 
 A build on the device also needs a C compiler, GNU Make and CPython in the APK. Android lets an
 app run only the programs it ships in its native library folder, so those would ship there as

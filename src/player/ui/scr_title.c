@@ -226,6 +226,11 @@ static const char *package_state_text(const PlayerUiTitleModel *model) {
     }
 }
 
+NkInboxCopy player_ui_inbox_answer(NkAndroidInboxComparison compared, NkInboxCopy copy) {
+    if (copy != NK_INBOX_READY) return copy;
+    return compared == NK_ANDROID_INBOX_NONE ? NK_INBOX_UNAVAILABLE : NK_INBOX_INSTALLED_INCOMPLETE;
+}
+
 /* Replace the generic transfer advice with the inbox diagnosis. Only
    player_ui_package_action decides whether the live check permits import. */
 void player_ui_title_inbox(PlayerUiTitle *title, NkInboxCopy copy) {
@@ -238,6 +243,9 @@ void player_ui_title_inbox(PlayerUiTitle *title, NkInboxCopy copy) {
     case NK_INBOX_MISSING_MANIFEST: title->library_status_detail = NK_UI_STR(TITLE_INBOX_MANIFEST); break;
     case NK_INBOX_UNAVAILABLE: title->library_status_detail = NK_UI_STR(TITLE_INBOX_UNAVAILABLE); break;
     case NK_INBOX_READY: title->library_status_detail = NK_UI_STR(TITLE_INBOX_READY); break;
+    case NK_INBOX_INSTALLED_INCOMPLETE:
+        title->library_status_detail = NK_UI_STR(TITLE_INBOX_INCOMPLETE);
+        break;
     }
 }
 
@@ -1066,6 +1074,10 @@ PlayerUiAction player_ui_screen_title(NkUi *ui,
                 nk_ui_text_role(ui, TITLE_ID_COMPAT_UNKNOWN, NK_UI_STR(TITLE_COMPATIBILITY_NO_RESULTS),
                                 NK_UI_TYPE_BODY_S, theme->muted);
             }
+            if (scr_import_line(ui, model->import_line,
+                                width - 2.0f * gutter - NK_UI_DETAIL_GAP - aside)) {
+                result = action(PLAYER_UI_ACTION_CANCEL_IMPORT, model->title_index, PLAYER_UI_PRIMARY_NONE);
+            }
             if (!player_ui_host_is_pc(model->host)) {
                 /* The page asks for the exported file, not for this folder, so only Developer
                    mode shows its path (#5509). */
@@ -1105,6 +1117,7 @@ PlayerUiAction player_ui_screen_title(NkUi *ui,
                                     PLAYER_UI_PRIMARY_NONE);
                 }
             }
+            scr_input_note(ui, model->input_note, width - 2.0f * gutter - NK_UI_DETAIL_GAP - aside);
             if (scr_input_guide_present(&model->input_guide)) {
                 /* The build waits for decrypted copies from the user's disc
                    (#308): which files, where they go, and a check that runs
@@ -1126,6 +1139,13 @@ PlayerUiAction player_ui_screen_title(NkUi *ui,
                         result = action(PLAYER_UI_ACTION_OPEN_BUILD_INPUT_FOLDER,
                                         model->title_index, PLAYER_UI_PRIMARY_NONE);
                     }
+                    /* Not while the files are copied: that line has their Cancel. */
+                    if (model->input_guide.choose_files && model->import_line == NULL &&
+                        nk_ui_button(ui, PLAYER_UI_ID_TITLE_CHOOSE_INPUT,
+                                     NK_UI_STR(FLOW_INPUT_CHOOSE_FILES), 0u)) {
+                        result = action(PLAYER_UI_ACTION_CHOOSE_INPUT_FILES,
+                                        model->title_index, PLAYER_UI_PRIMARY_NONE);
+                    }
                     nk_ui_end_container(ui);
                 }
             } else if (title->build_preflight_message != NULL &&
@@ -1133,7 +1153,8 @@ PlayerUiAction player_ui_screen_title(NkUi *ui,
                 nk_ui_text_role(ui, TITLE_ID_BUILD_PREFLIGHT,
                                 title->build_preflight_message,
                                 NK_UI_TYPE_BODY_S, theme->error);
-                if (title->build_preflight_folder != NULL &&
+                /* An Android app's folder opens nowhere (#4871). */
+                if (model->host != NK_HOST_ANDROID && title->build_preflight_folder != NULL &&
                     title->build_preflight_folder[0] != '\0' &&
                     nk_ui_button(ui, TITLE_ID_BUILD_FOLDER, NK_UI_STR(TITLE_OPEN_FOLDER), 0u)) {
                     result = action(PLAYER_UI_ACTION_OPEN_BUILD_INPUT_FOLDER,

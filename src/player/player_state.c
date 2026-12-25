@@ -1045,6 +1045,9 @@ bool player_app_add_game(PlayerApp *app, const GameRecord *game) {
     const GameRecord *replaced = nk_library_find_replaced(&app->library, game);
     if (replaced) player_merge_readded_game(replaced, &merged);
     game = &merged;
+    /* The replaced record may have been the last user of an imported copy. */
+    bool left_file = replaced && (strcmp(replaced->iso_path, game->iso_path) != 0 ||
+                                  strcmp(replaced->source_image_path, game->source_image_path) != 0);
 
     /* Both the insert and the write report their result: a rejected insert
        (the 64-entry limit) or an unwritable or full user-data directory must
@@ -1083,6 +1086,8 @@ bool player_app_add_game(PlayerApp *app, const GameRecord *game) {
             player_app_content_import_matches(app, game->source_image_path)) {
             player_app_finish_content_import(app, true);
         }
+        if (left_file) app->imports_cleanup_due = true;
+        player_app_clean_imports(app);
         (void)player_app_disc_check_queue(app, game);
         for (int i = 0; i < app->library.count; i++) {
             const GameRecord *other = &app->library.entries[i];
@@ -1342,7 +1347,8 @@ static void player_disc_check_record(PlayerApp *app, const PlayerDiscCheckItem *
        re-added disc keeps. */
     const GameRecord *same = nk_library_find_by_key(&app->library, updated.disc_id,
                                                     updated.content_sha1);
-    if (same && strcmp(same->iso_path, updated.iso_path) != 0) {
+    bool merges = same && strcmp(same->iso_path, updated.iso_path) != 0;
+    if (merges) {
         (void)player_merge_readded_game(same, &updated);
     }
     NkResult res = nk_library_add_or_update(&app->library, &updated);
@@ -1356,6 +1362,7 @@ static void player_disc_check_record(PlayerApp *app, const PlayerDiscCheckItem *
                  "A disc check could not be saved");
         return;
     }
+    if (merges) app->imports_cleanup_due = true; /* the record's earlier file */
     /* The card's label, not the stored name: MODIFIED would call a store copy modified. */
     const char *label = player_disc_tier_badge(updated.disc_verification);
     player_dev_log_add(app, "disc check", "%s: %s", item->disc_id,
@@ -1417,6 +1424,7 @@ void player_app_disc_check_finish(PlayerApp *app, const NkDiscVerification *resu
     } else if (!cancelled) {
         snprintf(check->note, sizeof(check->note), "A disc image could not be checked");
     }
+    player_app_clean_imports(app);
 }
 
 void player_app_disc_check_cancel(PlayerApp *app) {
@@ -6231,6 +6239,7 @@ void player_app_adjust_launcher_music_volume(PlayerApp *app, int delta) {
 
 static bool player_library_uses_import(const PlayerApp *app, const char *path,
                                        const GameRecord *except) {
+    if (!path[0]) return false;
     for (int i = 0; i < app->library.count; ++i) {
         const NkGameEntry *entry = &app->library.entries[i];
         if (except && strcmp(except->disc_id, entry->disc_id) == 0 &&
@@ -6242,10 +6251,39 @@ static bool player_library_uses_import(const PlayerApp *app, const char *path,
 }
 
 static void player_remove_unused_import(PlayerApp *app, const char *path) {
-    if (!player_stage_path_is_imported_disc(path) || player_library_uses_import(app, path, NULL)) return;
+    if (player_library_uses_import(app, path, NULL) || !player_stage_path_is_imported_disc(path)) return;
     if (!player_stage_remove_imported_disc(path)) {
-        player_dev_log_add(app, "import", "The imported disc copy could not be deleted.");
+        app->imports_cleanup_due = true;
+        player_dev_log_add(app, "import", "The imported disc copy could not be deleted yet.");
     }
+}
+
+/* Whether a question, a queue or a conversion of this player still names the import at path, or
+   its library in memory does. */
+static bool player_import_wanted(void *ctx, const char *path) {
+    const PlayerApp *app = (const PlayerApp *)ctx;
+    const PlayerView view = app->active_view;
+    const bool asking = view == VIEW_SUPPORTED_TITLE || view == VIEW_EXPERIMENTAL_TITLE ||
+                        view == VIEW_UNSUPPORTED_TITLE ||
+                        (view == VIEW_SETUP_WIZARD && app->wizard.iso_selected);
+    if (player_app_content_import_matches(app, path) || player_library_uses_import(app, path, NULL) ||
+        (asking && (player_stage_same_import_path(path, app->inspecting_game.iso_path) ||
+                    player_stage_same_import_path(path, app->inspecting_game.source_image_path))) ||
+        (app->psn_conversion_active &&
+         player_stage_same_import_path(path, app->psn_package.pbp_path))) return true;
+    for (int i = 0; i < app->disc_check.count; i++) {
+        if (player_stage_same_import_path(path, app->disc_check.queue[i].iso_path)) return true;
+    }
+    return false;
+}
+
+void player_app_clean_imports(PlayerApp *app) {
+    if (!app || !app->imports_cleanup_due) return;
+    /* A game, a build or a disc copy may still read the file its record had before. */
+    if (app->is_game_running || app->launch_pending || app->build_session.is_building ||
+        app->wizard.is_extracting) return;
+    app->imports_cleanup_due = !player_stage_clean_unused_imports(app->library.library_path,
+                                                                 player_import_wanted, app);
 }
 
 bool player_app_remove_game(PlayerApp *app, int game_index) {
@@ -6490,6 +6528,16 @@ bool player_app_plan_game_removal(const PlayerApp *app, int game_index,
             snprintf(record, sizeof(record), "%s.json", key);
             ok = player_removal_add(plan, PLAYER_REMOVAL_PACKAGE, PLAYER_REMOVAL_ALWAYS, NULL,
                                     build_root, "imported-packages", record, NULL) && ok;
+        }
+        /* The record of the disc the packages were built from (#5902). It is deleted last, and
+           only when no package of the disc is left: nk_title_manifest_remove_unused_identity
+           has the rule. */
+        size_t listed = plan->path_count;
+        if (player_disc_id_key(disc, key)) {
+            ok = player_removal_add(plan, PLAYER_REMOVAL_PACKAGE, PLAYER_REMOVAL_ALWAYS, NULL,
+                                    build_root, "title-input-identities", key,
+                                    "title-input-identity.json") && ok;
+            if (plan->path_count > listed) plan->paths[listed].input_record = true;
         }
         /* Every enhanced build of the title: the timing, culling and timing+culling
            variants, and one left from a package since removed or replaced. Each is a
@@ -6793,10 +6841,30 @@ bool player_app_remove_game_and_data(PlayerApp *app, int game_index, unsigned al
     }
     for (size_t i = 0; i < plan.path_count; ++i) {
         const PlayerRemovalPath *entry = &plan.paths[i];
-        if (entry->saves) continue;
+        if (entry->saves || entry->input_record) continue;
         if (entry->disc_copy && !delete_disc_copy) continue;
         const char *keep = entry->keep_child[0] && !delete_saves ? entry->keep_child : NULL;
+        /* First what makes the folder a build, so that a removal that stops here leaves none
+           that looks installed (#5924). */
+        if (entry->kind == PLAYER_REMOVAL_PACKAGE) nk_title_manifest_retire_package(entry->path);
         if (!nk_platform_remove_tree(entry->path, keep)) {
+            if (error && error_size) {
+                snprintf(error, error_size, "%s could not be deleted. Close any program "
+                         "using it and try again.", entry->path);
+            }
+            if (locked) nk_platform_file_lock_release(&lock);
+            return false;
+        }
+        ++deleted;
+    }
+    /* The disc's record goes after every package that needs it, so a removal that stopped
+       above has left it, and the next one finds it here again. */
+    for (size_t i = 0; i < plan.path_count; ++i) {
+        const PlayerRemovalPath *entry = &plan.paths[i];
+        char build_root[NK_MAX_PATH];
+        if (!entry->input_record) continue;
+        if (!player_app_data_root(app, build_root, sizeof(build_root)) ||
+            !nk_title_manifest_remove_unused_identity(build_root, plan.disc_id)) {
             if (error && error_size) {
                 snprintf(error, error_size, "%s could not be deleted. Close any program "
                          "using it and try again.", entry->path);
@@ -8061,6 +8129,26 @@ size_t player_app_format_error_report_for(const PlayerApp *app, const char *vers
     return strlen(out);
 }
 
+size_t player_app_format_log_report(const PlayerApp *app, const char *version,
+                                    char *out, size_t out_size) {
+    size_t used = player_app_format_error_report(app, version, out, out_size);
+    const size_t count = player_dev_log_count(app);
+    size_t first = count, room;
+    if (used == 0u || count == 0u) return used;
+    player_report_append(out, out_size, &used, "", "Latest log lines:");
+    room = out_size - used - 1u;
+    while (first > 0u && count - first < PLAYER_LOG_REPORT_LINES) {
+        const size_t length = strlen(player_dev_log_line(app, first - 1u)) + 3u;
+        if (length > room) break;
+        room -= length;
+        --first;
+    }
+    for (; first < count; ++first) {
+        player_report_append(out, out_size, &used, "  ", player_dev_log_line(app, first));
+    }
+    return used;
+}
+
 /* ---- Report this game -------------------------------------------------------
    Links the user opens in their own browser: a new discussion in Compatibility
    reports, the reports already there for a disc, and the issue behind a known
@@ -9016,11 +9104,9 @@ static const char *player_android_package_inbox(const char *root, const GameReco
         game->is_sample || player_game_is_showcase(game) || !game->iso_path[0] ||
         game->enhancement_package_id[0]) return NULL;
     const char *inbox = player_android_inbox_folder();
-    char disc[PLAYER_DISC_ID_KEY_LEN], relative[64], path[NK_MAX_PATH];
-    if (!inbox || !player_disc_id_key(game->disc_id, disc)) return NULL;
-    snprintf(relative, sizeof(relative), "packages/%s", disc);
-    if (!player_join_path(path, sizeof(path), root, relative) ||
-        !nk_platform_path_missing(path)) return NULL;
+    char disc[PLAYER_DISC_ID_KEY_LEN];
+    if (!inbox || !player_disc_id_key(game->disc_id, disc) ||
+        !nk_title_manifest_no_package(root, disc)) return NULL;
     return nk_title_manifest_inbox_ready(inbox, disc) ? inbox : NULL;
 }
 
@@ -9064,12 +9150,28 @@ bool player_app_request_replace_and_play(PlayerApp *app, int index) {
     return true;
 }
 
+/* Whether the build now in the inbox for `game` is one that this run unpacked from a file after
+   Add; that answer covers one import, so it is used up. */
+static bool player_app_android_file_take_yes(PlayerApp *app, const GameRecord *game) {
+    char stamp[65];
+    if (!nk_title_manifest_inbox_stamp(player_android_inbox_folder(), game->disc_id, stamp)) return false;
+    for (size_t i = 0; i < PLAYER_ANDROID_FILE_YES_MAX; ++i) {
+        if (strcmp(app->android_file.yes[i], stamp) != 0) continue;
+        app->android_file.yes[i][0] = '\0';
+        return true;
+    }
+    return false;
+}
+
 void player_app_ask_add_build(PlayerApp *app, int index, bool replace) {
     if (!app || index < 0 || index >= app->game_count) return;
     player_app_discard_launch_request(app);
     app->add_build_ask.game = player_game_identity(&app->games[index]);
     app->add_build_ask.replace = replace;
+    app->add_build_ask.file = false;
     app->add_build_ask.visible = true;
+    /* Add was chosen for the exported file this build was unpacked from: not a second time. */
+    if (player_app_android_file_take_yes(app, &app->games[index])) player_app_add_build_answer(app, true);
 }
 
 bool player_app_add_build_ask_first(PlayerApp *app, int index) {
@@ -9095,6 +9197,10 @@ void player_app_add_build_answer(PlayerApp *app, bool add) {
     const bool replace = app->add_build_ask.replace;
     const int index = player_app_resolve_game(app, &app->add_build_ask.game);
     app->add_build_ask.visible = false;
+    if (app->add_build_ask.file) {
+        app->android_file.start = add && index >= 0 && !app->android_file.busy;
+        return;
+    }
     if (!add || index < 0 || !player_disc_id_key(app->games[index].disc_id, key)) return;
     if (!replace || player_app_can_replace_and_play(app, index)) player_app_queue_launch(app, index);
     if (!app->request_launch) {
@@ -9105,6 +9211,13 @@ void player_app_add_build_answer(PlayerApp *app, bool add) {
     /* Armed after the request, which clears what an earlier one armed. */
     memcpy(app->launch_add_build, key, sizeof(app->launch_add_build));
     if (replace) memcpy(app->launch_replace_package, key, sizeof(app->launch_replace_package));
+}
+
+/* The results the page offers Replace and play for: a different build, and the same build when the
+   installed copy of it has lost files, which nothing else on the page could put right (#5924). */
+static bool player_android_inbox_offers(const NkAndroidInboxReport *report) {
+    return report->result == NK_ANDROID_INBOX_DIFFERENT ||
+           (report->result == NK_ANDROID_INBOX_SAME && !report->installed_plays);
 }
 
 /* THE RULE for the inbox notice (#4498). The page offers Replace and play only when every
@@ -9129,7 +9242,7 @@ NkAndroidInboxComparison player_android_package_recheck(
         game->selected_executable, game->disc_version, game->iso_path, SR_CPUSTATE_ABI_VERSION,
         cancel, rechecking, cancel_user, previous, out);
     out->library_shared = false;
-    if (result != NK_ANDROID_INBOX_DIFFERENT) return result;
+    if (!player_android_inbox_offers(out)) return result;
     /* Clause 1 for the library file: another image of this disc in it shares the package,
        which Replace would change for that entry too, so it is not offered; a file that
        cannot be read offers nothing. Not part of the stamp, so it is read on every check
@@ -9154,12 +9267,22 @@ NkAndroidInboxComparison player_android_package_probe(
                                           previous, out);
 }
 
+NkInboxCopy player_android_inbox_check(
+    const char *inbox, const char *root, const char *library, const GameRecord *game,
+    bool (*cancel)(void *user), void (*rechecking)(void *user), void *cancel_user,
+    const NkAndroidInboxReport *previous, NkAndroidInboxReport *out) {
+    if (player_android_package_recheck(inbox, root, library, game, cancel, rechecking, cancel_user,
+                                       previous, out) == NK_ANDROID_INBOX_CANCELLED)
+        return NK_INBOX_PENDING;
+    return nk_title_manifest_inspect_inbox(inbox, game->disc_id);
+}
+
 bool player_android_inbox_library_path(const PlayerApp *app, char *out, size_t out_size) {
     return app && out && out_size && player_library_file_path(app, out, out_size);
 }
 
 bool player_android_inbox_pending(NkAndroidInboxReport *report) {
-    if (!report->inbox_imported && report->result != NK_ANDROID_INBOX_DIFFERENT &&
+    if (!report->inbox_imported && !player_android_inbox_offers(report) &&
         report->result != NK_ANDROID_INBOX_BLOCKED &&
         report->result != NK_ANDROID_INBOX_UNUSABLE) return false;
     report->result = NK_ANDROID_INBOX_UNKNOWN;
@@ -9167,6 +9290,12 @@ bool player_android_inbox_pending(NkAndroidInboxReport *report) {
     report->installed_plays = false;
     report->inbox_imported = false;
     report->stamp_ok = false;
+    return true;
+}
+
+bool player_android_inbox_log_unreadable(const NkAndroidInboxReport *report, bool *logged) {
+    if (report->result != NK_ANDROID_INBOX_UNREADABLE || *logged) return false;
+    *logged = true;
     return true;
 }
 
@@ -9183,6 +9312,9 @@ bool player_android_inbox_notice(const GameRecord *checked, const GameRecord *sh
                                  PlayerAndroidInboxNotice *out) {
     memset(out, 0, sizeof(*out));
     if (!player_android_inbox_same_game(checked, shown)) return false;
+    /* A folder that can't be read shows no build, so the page claims none (#5902). The log
+       names it (player_ui_nk_update_inbox). */
+    if (report->result == NK_ANDROID_INBOX_UNREADABLE) return false;
     /* The inbox copy is the build Import or Replace installed before, and the installed build
        that plays has replaced it (#4942): it is older and not needed. One line, and no offer of
        Replace and play, which would switch back to it. The comparison sets this only for a
@@ -9191,13 +9323,16 @@ bool player_android_inbox_notice(const GameRecord *checked, const GameRecord *sh
         out->state = NK_UI_STR(TITLE_INBOX_IMPORTED);
         return true;
     }
+    if (report->result == NK_ANDROID_INBOX_SAME && !player_android_inbox_offers(report)) return false;
     switch (report->result) {
+    case NK_ANDROID_INBOX_SAME:
     case NK_ANDROID_INBOX_DIFFERENT:
     case NK_ANDROID_INBOX_BLOCKED:
         /* A refused identity record may differ only in its formatting: the build is not
            called different. */
         out->state = report->result == NK_ANDROID_INBOX_BLOCKED ? NK_UI_STR(TITLE_INBOX_BLOCKED)
-                                                                : NK_UI_STR(TITLE_INBOX_DIFFERENT);
+                     : report->result == NK_ANDROID_INBOX_SAME ? NK_UI_STR(TITLE_INBOX_REPAIR)
+                                                               : NK_UI_STR(TITLE_INBOX_DIFFERENT);
         if (report->result == NK_ANDROID_INBOX_BLOCKED) {
             out->reason = NK_UI_STR(TITLE_INBOX_BLOCKED_RECORD);
         } else if (disc_id_shared || report->library_shared) {
@@ -9512,8 +9647,7 @@ void player_app_library_notices_join(const PlayerApp *app, char *out, size_t out
     if (!out || out_size == 0u) return;
     out[0] = '\0';
     if (!app) return;
-    const char *notices[] = {app->content_import_notice,
-                             app->save_backup_failed ? NK_UI_STR(ADAPTER_SAVE_BACKUP_FAILED) : "",
+    const char *notices[] = {app->save_backup_failed ? NK_UI_STR(ADAPTER_SAVE_BACKUP_FAILED) : "",
                              app->data_folder_notice, app->library_notice, app->drop_notice,
                              app->cli_notice, app->kept_copies_notice, app->save_refused_notice,
                              app->cancel_notice, app->older_saves_notice};
@@ -9706,6 +9840,26 @@ static bool player_app_stick_start_failure(PlayerApp *app, const PlayerLaunchWor
     return true;
 }
 
+const char *player_android_import_refusal_text(const char *reason, bool replace) {
+    /* Replace gives its other refusals in words of its own, without a code (ADAPTER_REPLACE_*). */
+    static const struct { const char *code, *import, *replace; } refusals[] = {
+        {"ANDROID_IMPORT_NO_BUILD", NK_UI_STR(ADAPTER_IMPORT_NO_BUILD),
+         NK_UI_STR(ADAPTER_REPLACE_NO_BUILD)},
+        {"ANDROID_IMPORT_INSTALLED", NK_UI_STR(ADAPTER_IMPORT_INSTALLED), NULL},
+        {"ANDROID_IMPORT_COPY", NK_UI_STR(ADAPTER_IMPORT_COPY), NK_UI_STR(ADAPTER_REPLACE_COPY)},
+        {"ANDROID_IMPORT_PROFILE", NK_UI_STR(ADAPTER_IMPORT_PROFILE),
+         NK_UI_STR(ADAPTER_REPLACE_PROFILE)},
+        {"ANDROID_IMPORT_UNUSABLE", NK_UI_STR(ADAPTER_IMPORT_UNUSABLE), NULL},
+        {"ANDROID_IMPORT_RECORD", NK_UI_STR(ADAPTER_IMPORT_RECORD), NULL},
+        {"ANDROID_IMPORT_SAVE", NK_UI_STR(ADAPTER_IMPORT_SPACE), NK_UI_STR(ADAPTER_REPLACE_SPACE)},
+    };
+    for (size_t i = 0u; reason && i < sizeof(refusals) / sizeof(refusals[0]); ++i) {
+        if (player_launch_code_is(reason, refusals[i].code))
+            return replace ? refusals[i].replace : refusals[i].import;
+    }
+    return NULL;
+}
+
 const char *player_package_not_ready_text(NkHostKind host) {
     return host == NK_HOST_ANDROID ? NK_UI_STR(ADAPTER_IMPORT_FAILED)
                                    : NK_UI_STR(ADAPTER_PACKAGE_NOT_READY);
@@ -9738,9 +9892,11 @@ bool player_app_launch_finish(PlayerApp *app, PlayerLaunchWork *work) {
                            work->game.disc_id, save_backup_redirected);
     }
     if (work->failed_step == PLAYER_LAUNCH_STEP_PACKAGE) {
+        const char *refusal = player_android_import_refusal_text(work->package_error,
+                                                                 work->replace_refused);
         player_app_set_error(app, "RUNTIME_PACKAGE_NOT_READY", "Game not ready",
-                             work->replace_refused
-                                 ? NK_UI_STR(ADAPTER_REPLACE_REFUSED)
+                             refusal ? refusal
+                                 : work->replace_refused ? NK_UI_STR(ADAPTER_REPLACE_REFUSED)
                                  : player_package_not_ready_text(nk_platform_host_kind()),
                              "Back to library", VIEW_LIBRARY);
         player_set_boundary_text(app, work->package_error[0] ? work->package_error :
@@ -10065,12 +10221,23 @@ bool player_app_add_inspected_game(PlayerApp *app) {
     if (!app) return false;
     if (player_app_inspected_game_needs_staging(app)) {
         player_app_start_setup_wizard(app);
+        app->wizard.from_disc_card = true;
         player_app_wizard_begin_extraction(app);
         return true;
     }
     if (!player_app_add_game(app, &app->inspecting_game)) return false;
-    player_app_set_view(app, VIEW_LIBRARY);
+    player_app_show_added_game(app);
     return true;
+}
+
+void player_app_show_added_game(PlayerApp *app) {
+    if (!app) return;
+    int index = player_app_find_added_game(app, &app->inspecting_game);
+    player_app_set_view(app, VIEW_LIBRARY);
+    if (index < 0) return;
+    app->selected_game_index = index;
+    app->added_title = player_game_identity(&app->games[index]);
+    app->open_added_title = true;
 }
 
 bool player_app_register_staged_game(PlayerApp *app) {
@@ -10082,6 +10249,7 @@ bool player_app_register_staged_game(PlayerApp *app) {
     int index = player_app_find_added_game(app, &app->inspecting_game);
     if (index < 0) return false;
     app->selected_game_index = index;
+    if (app->wizard.from_disc_card) player_app_show_added_game(app);
     app->wizard.step = WIZARD_STEP_READY_LAUNCH;
     app->active_view = PLAYER_VIEW_READY_LIBRARY;
     return true;
@@ -16353,16 +16521,58 @@ bool player_app_content_flow_current(const PlayerApp *app, PlayerView view,
            (view != VIEW_SETUP_WIZARD || app->wizard.step == step);
 }
 
+PlayerImportPlace player_app_content_import_place(const PlayerApp *app, PlayerView view,
+                                                  WizardStep step, unsigned serial) {
+    const bool current = player_app_content_flow_current(app, view, step, serial);
+    if (view == VIEW_SETUP_WIZARD && !current) return PLAYER_IMPORT_LEFT;
+    return player_app_card_may_open(app) &&
+           (current || player_view_shows_library(app->active_view)) ? PLAYER_IMPORT_OPENS
+                                                                    : PLAYER_IMPORT_WAITS;
+}
+
+bool player_app_card_may_open(const PlayerApp *app) {
+    if (app->wizard.is_extracting || app->psn_conversion_active || app->add_build_ask.visible)
+        return false;
+    switch (app->active_view) {
+        case VIEW_ERROR:
+        case VIEW_INSPECTING:
+        case VIEW_BUILDING_PACKAGE:
+        case VIEW_PREREQ_CONSENT:
+        case VIEW_PREREQ_PROGRESS:
+        case VIEW_CONFIRM_REMOVE_TOOLS:
+        case VIEW_CONFIRM_FACTORY_RESET:
+        case VIEW_ONLINE_PLAY_CARD:
+        case VIEW_ACHIEVEMENTS_CARD:
+        case VIEW_ACHIEVEMENTS_SIGN_IN:
+        case VIEW_CHEAT_DB_CONFIRM:
+        case VIEW_CHEAT_DB_BUSY:
+            return false;
+        default:
+            return true;
+    }
+}
+
+bool player_app_failure_may_open(const PlayerApp *app) {
+    return player_app_card_may_open(app) && !app->pending_content_import &&
+           app->active_view != VIEW_SUPPORTED_TITLE &&
+           app->active_view != VIEW_EXPERIMENTAL_TITLE &&
+           app->active_view != VIEW_UNSUPPORTED_TITLE;
+}
+
 unsigned player_app_pick_begin(PlayerApp *app, PlayerPickKind kind, unsigned nav_serial) {
     if (!app || (unsigned)kind >= (unsigned)PLAYER_PICK_KIND_COUNT) return 0u;
     if (++app->pick_serial == 0u) ++app->pick_serial;
+    app->pick_ticket[kind].serial = app->pick_serial;
+    player_app_pick_ask_again(app, kind, nav_serial);
+    return app->pick_serial;
+}
+
+void player_app_pick_ask_again(PlayerApp *app, PlayerPickKind kind, unsigned nav_serial) {
     PlayerPickTicket *ticket = &app->pick_ticket[kind];
-    ticket->serial = app->pick_serial;
     ticket->view = (int)app->active_view;
     ticket->wizard_step = (int)app->wizard.step;
     ticket->flow_serial = app->content_flow_serial;
     ticket->nav_serial = nav_serial;
-    return ticket->serial;
 }
 
 bool player_app_pick_accept(PlayerApp *app, PlayerPickKind kind, unsigned serial,
@@ -16388,7 +16598,8 @@ bool player_app_pick_accept(PlayerApp *app, PlayerPickKind kind, unsigned serial
 
 void player_app_pick_dropped(PlayerApp *app, PlayerPickKind kind, const char *why) {
     const char *name = kind == PLAYER_PICK_APK ? "APK file"
-                       : kind == PLAYER_PICK_ANDROID_FILE ? "exported file" : "disc";
+                       : kind == PLAYER_PICK_ANDROID_FILE ? "exported file"
+                       : kind == PLAYER_PICK_INPUT_FILES ? "program file" : "disc";
     fprintf(stderr, "[PLAYER] PICK_DROPPED: a late %s picker reply was not used (%s).\n", name,
             why);
     if (app) player_dev_log_add(app, "picker", "a late %s picker reply was not used (%s)", name, why);
@@ -16407,10 +16618,12 @@ void player_app_disc_picker_failed(PlayerApp *app, const char *reason) {
 bool player_pick_reply_begin(PlayerPickReply *reply, unsigned serial) {
     const bool dropped = reply->state != PLAYER_PICK_REPLY_NONE;
     reply->latest = serial;
+    reply->open = true;
     reply->serial = 0u;
     reply->state = PLAYER_PICK_REPLY_NONE;
     reply->path[0] = '\0';
     reply->error[0] = '\0';
+    player_font_pick_free(player_pick_reply_take_files(reply));
     return dropped;
 }
 
@@ -16433,6 +16646,7 @@ PlayerPickReplyState player_pick_reply_take(PlayerPickReply *reply, unsigned *se
                                             char *text, size_t text_size) {
     PlayerPickReplyState state = reply->state;
     if (state == PLAYER_PICK_REPLY_NONE) return state;
+    reply->open = false;
     if (serial) *serial = reply->serial;
     if (text && text_size) {
         snprintf(text, text_size, "%s",
@@ -16442,12 +16656,44 @@ PlayerPickReplyState player_pick_reply_take(PlayerPickReply *reply, unsigned *se
     return state;
 }
 
+bool player_pick_reply_put_files(PlayerPickReply *reply, unsigned serial, PlayerFontPick *files) {
+    if (!player_pick_reply_put(reply, serial, PLAYER_PICK_REPLY_PICKED, NULL)) return false;
+    player_font_pick_free(reply->files);
+    reply->files = files;
+    return true;
+}
+
+PlayerFontPick *player_pick_reply_take_files(PlayerPickReply *reply) {
+    PlayerFontPick *files = reply->files;
+    reply->files = NULL;
+    return files;
+}
+
 bool player_app_android_file_ask(PlayerApp *app, int index) {
     if (!app || app->android_file.busy || index < 0 || index >= app->game_count) return false;
     const char *disc_id = app->games[index].disc_id;
     if (!disc_id[0]) return false;
     snprintf(app->android_file.disc_id, sizeof(app->android_file.disc_id), "%s", disc_id);
+    app->android_file.game = player_game_identity(&app->games[index]);
+    app->android_file.start = false;
     app->android_file.request_picker = true;
+    return true;
+}
+
+void player_app_android_file_picked(PlayerApp *app, const char *source) {
+    if (!app || app->android_file.busy || !source) return;
+    snprintf(app->android_file.picked, sizeof(app->android_file.picked), "%s", source);
+    app->android_file.start = false;
+    app->add_build_ask.game = app->android_file.game;
+    app->add_build_ask.replace = false;
+    app->add_build_ask.file = true;
+    app->add_build_ask.visible = true;
+}
+
+bool player_app_android_file_take(PlayerApp *app, char *source, size_t source_size) {
+    if (!app || !app->android_file.start) return false;
+    app->android_file.start = false;
+    snprintf(source, source_size, "%s", app->android_file.picked);
     return true;
 }
 
@@ -16465,9 +16711,17 @@ void player_app_android_file_end(PlayerApp *app, bool unpacked) {
     app->android_file.percent = -1;
     if (unpacked) {
         ++app->android_file.finished_serial;
-        /* The question was about the build this file replaced in the inbox. */
-        app->add_build_ask.visible = false;
+        /* A question about this game was about the build this file replaced in the inbox; one
+           about another game stays (#5923). */
+        if (strcmp(app->add_build_ask.game.disc_id, app->android_file.disc_id) == 0)
+            app->add_build_ask.visible = false;
     }
+}
+
+void player_app_android_file_remember_yes(PlayerApp *app, const char *stamp) {
+    if (!stamp[0]) return;
+    snprintf(app->android_file.yes[app->android_file.yes_next++ % PLAYER_ANDROID_FILE_YES_MAX],
+             sizeof(app->android_file.yes[0]), "%s", stamp);
 }
 
 /* The copy's callbacks get this, which forwards to the job's. */
@@ -16507,7 +16761,7 @@ static bool android_file_consume(void *ctx, const char *path, const char *name, 
         if (error && error_size) snprintf(error, error_size, "%s", NK_UI_STR(ANDROID_FILE_IS_DISC));
         return false;
     }
-    if (job->unpack(path, job->disc_id, job->inbox, error, error_size)) return true;
+    if (job->unpack(path, job->disc_id, job->inbox, job->stamp, error, error_size)) return true;
     if (error && error_size && !error[0]) {
         snprintf(error, error_size, "%s", NK_UI_STR(ANDROID_FILE_UNREADABLE));
     }
@@ -16536,6 +16790,7 @@ bool player_android_file_run(const PlayerAndroidFileJob *job, char *error, size_
         .callback_ctx = &ctx,
     };
     const bool ok = job->copy(job->source, job->dest_dir, &options, error, error_size);
+    if (!ok && job->stamp) job->stamp[0] = '\0';
     if (!ok && error && error_size && !error[0] && !android_file_cancelled(&ctx)) {
         snprintf(error, error_size, "%s", NK_UI_STR(ANDROID_FILE_UNREADABLE));
     }
@@ -16549,13 +16804,39 @@ void player_app_content_import_progress(PlayerApp *app, bool font, int percent) 
         status = app->wizard.font_message;
         size = sizeof(app->wizard.font_message);
         app->wizard.font_message_kind = PLAYER_NOTE_NEUTRAL;
-    } else if (app->active_view == VIEW_SETUP_WIZARD) {
-        status = app->wizard.status_message;
-        size = sizeof(app->wizard.status_message);
     }
     if (percent == 100) snprintf(status, size, "Checking the copied file...");
     else if (percent >= 0) snprintf(status, size, "Copying the picked file (%d%%)...", percent);
     else snprintf(status, size, "Copying the picked file...");
+}
+
+void player_app_content_import_end(PlayerApp *app, bool cancelled) {
+    if (!app) return;
+    app->content_import_notice[0] = '\0';
+    if (cancelled && !app->inspecting_game.disc_id[0] &&
+        (app->active_view == VIEW_SUPPORTED_TITLE || app->active_view == VIEW_EXPERIMENTAL_TITLE ||
+         app->active_view == VIEW_UNSUPPORTED_TITLE)) {
+        player_app_set_view(app, VIEW_LIBRARY);
+    }
+}
+
+void player_app_content_import_line_end(PlayerApp *app, bool font, bool in_setup, bool left) {
+    const char *text = left ? "Import canceled." : "";
+    if (font) {
+        snprintf(app->wizard.font_message, sizeof(app->wizard.font_message), "%s", text);
+        app->wizard.font_message_kind = PLAYER_NOTE_NEUTRAL;
+        return;
+    }
+    app->content_import_notice[0] = '\0';
+    if (in_setup) {
+        snprintf(app->wizard.status_message, sizeof(app->wizard.status_message), "%s", text);
+    }
+}
+
+void player_app_note_fonts_wait(PlayerApp *app) {
+    snprintf(app->wizard.font_message, sizeof(app->wizard.font_message), "%s",
+             NK_UI_STR(SETTINGS_PSP_FONTS_AFTER_COPY));
+    app->wizard.font_message_kind = PLAYER_NOTE_NEUTRAL;
 }
 
 bool player_app_content_import_matches(const PlayerApp *app, const char *path) {
@@ -16592,6 +16873,7 @@ void player_app_finish_content_import(PlayerApp *app, bool committed) {
     }
     app->pending_content_import = NULL;
     app->pending_content_path[0] = '\0';
+    player_app_clean_imports(app);
 }
 
 void player_app_content_import_inspected(PlayerApp *app) {
@@ -17113,7 +17395,7 @@ static bool player_is_usable_mips_elf32(const char *path, bool module) {
         return false;
     }
     long file_size = ftell(file);
-    if (file_size < 0 || file_size > 512L * 1024L * 1024L) {
+    if (file_size < 0 || (uint64_t)file_size > PLAYER_PROGRAM_FILE_MAX_BYTES) {
         fclose(file);
         return false;
     }
@@ -20027,6 +20309,7 @@ void player_app_build_compatibility_preflight(
     PlayerApp *app, bool disc_readable, bool param_sfo_parsed,
     const NkIsoExecutableReport *executables) {
     if (!app) return;
+    app->input_files.note[0] = '\0';
     player_build_compatibility_preflight_for_game(
         app, &app->inspecting_game, &app->wizard.preflight,
         disc_readable, param_sfo_parsed, executables);
@@ -20097,6 +20380,239 @@ bool player_app_recheck_inspected_disc(PlayerApp *app) {
                                              inspected.param_sfo_parsed,
                                              &inspected.executables);
     return player_preflight_blocking_check(&app->wizard.preflight) == NULL;
+}
+
+/* ---- Decrypted program files chosen in a file picker (#4871) ---- */
+
+typedef enum {
+    INPUT_PICK_PENDING = 0,
+    INPUT_PICK_DONE,       /* in the folder, moved there now or already good */
+    INPUT_PICK_NOT_ASKED,
+    INPUT_PICK_SAME_NAME,
+    INPUT_PICK_UNUSABLE,
+    INPUT_PICK_FAILED
+} InputPickOutcome;
+
+typedef struct {
+    const PlayerInputFilesJob *job;
+    const PlayerInputFile *file;   /* what the document being copied is for */
+    InputPickOutcome outcome;
+    int step, steps;
+    int placed;
+} InputPickCtx;
+
+static bool input_pick_cancelled(void *ctx) {
+    const PlayerInputFilesJob *job = ((const InputPickCtx *)ctx)->job;
+    return job->cancelled && job->cancelled(job->ctx);
+}
+
+static void input_pick_progress(void *ctx, uint64_t copied, int64_t expected) {
+    const InputPickCtx *pick = (const InputPickCtx *)ctx;
+    if (!pick->job->progress || expected <= 0) return;
+    const int one = copied >= (uint64_t)expected ? 100 : (int)(copied * 100u / (uint64_t)expected);
+    pick->job->progress(pick->job->ctx, (pick->step * 100 + one) / pick->steps);
+}
+
+static const PlayerInputFile *input_pick_wanted(const PlayerInputReport *needed, const char *name) {
+    for (size_t i = 0; i < needed->file_count && i < PLAYER_INPUT_FILES_MAX; i++) {
+        if (player_name_equals_ignore_case(needed->files[i].name, name)) return &needed->files[i];
+    }
+    return NULL;
+}
+
+/* The checked private copy, under the inbox's lock: into the game's folder when the disc check
+   will accept it. What stays in the inbox is deleted by the caller. */
+static bool input_pick_place(void *ctx, const char *path, const char *name, char *error,
+                             size_t error_size) {
+    InputPickCtx *pick = (InputPickCtx *)ctx;
+    const PlayerInputReport *needed = pick->job->needed;
+    const bool module = strcmp(pick->file->name, "EBOOT.elf") != 0;
+    char destination[NK_MAX_PATH * 2 + PLAYER_INPUT_FILE_NAME_MAX + 2];
+    if (input_pick_cancelled(ctx)) return false;
+    /* The provider was asked for the name twice, and may have answered otherwise. */
+    if (!player_name_equals_ignore_case(pick->file->name, name) ||
+        !player_is_usable_mips_elf32(path, module)) {
+        pick->outcome = INPUT_PICK_UNUSABLE;
+        return false;
+    }
+    int written = snprintf(destination, sizeof(destination), "%s%c%s", needed->folder,
+                           nk_platform_path_separator(), pick->file->name);
+    if (written <= 0 || (size_t)written >= sizeof(destination) ||
+        !nk_platform_mkdir_p_private(needed->folder)) {
+        snprintf(error, error_size, "%s", NK_UI_STR(INPUT_FILES_NO_FOLDER));
+        return false;
+    }
+    if (!nk_platform_path_missing(destination) &&
+        (pick->file->state != PLAYER_INPUT_FILE_UNUSABLE ||
+         player_is_usable_mips_elf32(destination, module))) {
+        pick->outcome = INPUT_PICK_DONE;
+        return true;
+    }
+    if (nk_rename_utf8(path, destination) != 0) {
+        snprintf(error, error_size, "%s", NK_UI_STR(INPUT_FILES_NO_FOLDER));
+        return false;
+    }
+    (void)nk_platform_sync_dir(needed->folder);
+    pick->placed++;
+    pick->outcome = INPUT_PICK_DONE;
+    return true;
+}
+
+static void input_pick_say(char *note, size_t size, const char *sentence) {
+    if (note[0]) player_font_append(note, size, " ");
+    player_font_append(note, size, sentence);
+}
+
+/* One sentence for every document with this outcome: the first three names, then how many more. */
+static void input_pick_say_names(char *note, size_t size, const char *format, const char *more_format,
+                                 char names[][64], const InputPickOutcome *outcomes, int count,
+                                 InputPickOutcome outcome) {
+    char list[3 * 66 + 32] = "";
+    char sentence[sizeof(list) + 128];
+    int named = 0, more = 0;
+    for (int i = 0; i < count; i++) {
+        bool repeated = false;
+        if (outcomes[i] != outcome) continue;
+        for (int j = 0; j < i && !repeated; j++) {
+            repeated = outcomes[j] == outcome && player_name_equals_ignore_case(names[i], names[j]);
+        }
+        if (repeated) continue;
+        if (named == 3) {
+            more++;
+            continue;
+        }
+        if (named++) player_font_append(list, sizeof(list), ", ");
+        player_font_append(list, sizeof(list), names[i]);
+    }
+    if (!named) return;
+    if (more) snprintf(sentence, sizeof(sentence), more_format, list, more);
+    else snprintf(sentence, sizeof(sentence), format, list);
+    input_pick_say(note, size, sentence);
+}
+
+void player_input_files_run(const PlayerInputFilesJob *job, PlayerInputFilesResult *result) {
+    char names[NK_FONT_IMPORT_MAX_FILES][64];
+    InputPickOutcome outcomes[NK_FONT_IMPORT_MAX_FILES] = { INPUT_PICK_PENDING };
+    const PlayerInputFile *wanted[NK_FONT_IMPORT_MAX_FILES] = { NULL };
+    char reason[256] = "";
+    InputPickCtx ctx = { .job = job };
+    memset(result, 0, sizeof(*result));
+    if (!job->pick || !job->needed || job->pick->count <= 0) return;
+    const int count = job->pick->count;
+    if (job->pick->picked > count) {
+        snprintf(result->note, sizeof(result->note), NK_UI_STR(INPUT_FILES_TOO_MANY_FORMAT),
+                 NK_FONT_IMPORT_MAX_FILES);
+        return;
+    }
+    for (int i = 0; i < count; i++) {
+        char name[256] = "";
+        if (input_pick_cancelled(&ctx)) {
+            result->stopped = true;
+            return;
+        }
+        if (job->document_name(job->ctx, job->pick->paths[i], name, sizeof(name)) && name[0]) {
+            player_shorten_file_name(name, names[i], sizeof(names[i]));
+            wanted[i] = input_pick_wanted(job->needed, name);
+        } else {
+            snprintf(names[i], sizeof(names[i]), NK_UI_STR(INPUT_FILES_UNNAMED_FORMAT), i + 1);
+        }
+        if (!wanted[i]) outcomes[i] = INPUT_PICK_NOT_ASKED;
+    }
+    for (int i = 0; i < count; i++) {
+        for (int j = 0; wanted[i] && j < count; j++) {
+            if (j != i && wanted[j] == wanted[i]) {
+                outcomes[i] = INPUT_PICK_SAME_NAME;
+                snprintf(names[i], sizeof(names[i]), "%.63s", wanted[i]->name);
+            }
+        }
+        if (outcomes[i] == INPUT_PICK_PENDING) ctx.steps++;
+    }
+    for (int i = 0; i < count && !result->stopped; i++) {
+        char error[sizeof(reason)] = "";
+        if (outcomes[i] != INPUT_PICK_PENDING) continue;
+        PlayerStageImportOptions options = {
+            .max_bytes = PLAYER_PROGRAM_FILE_MAX_BYTES,
+            .expected_bytes = -1,
+            .cancelled = input_pick_cancelled,
+            .progress = input_pick_progress,
+            .consume = input_pick_place,
+            .callback_ctx = &ctx,
+        };
+        ctx.file = wanted[i];
+        ctx.outcome = INPUT_PICK_FAILED;
+        if (!input_pick_cancelled(&ctx)) {
+            (void)job->copy(job->ctx, job->pick->paths[i], job->inbox, &options, error,
+                            sizeof(error));
+        }
+        if (ctx.outcome != INPUT_PICK_DONE && input_pick_cancelled(&ctx)) result->stopped = true;
+        outcomes[i] = ctx.outcome;
+        if (ctx.outcome == INPUT_PICK_FAILED && !reason[0]) {
+            snprintf(reason, sizeof(reason), "%s", error[0] ? error : NK_UI_STR(INPUT_FILES_UNREADABLE));
+        }
+        ctx.step++;
+    }
+    result->placed = ctx.placed;
+    if (result->stopped) return;
+    char *note = result->note;
+    const size_t size = sizeof(result->note);
+    input_pick_say_names(note, size, NK_UI_STR(INPUT_FILES_FAILED_FORMAT),
+                         NK_UI_STR(INPUT_FILES_FAILED_MORE_FORMAT), names, outcomes, count,
+                         INPUT_PICK_FAILED);
+    if (reason[0]) input_pick_say(note, size, reason);
+    input_pick_say_names(note, size, NK_UI_STR(INPUT_FILES_UNUSABLE_FORMAT),
+                         NK_UI_STR(INPUT_FILES_UNUSABLE_MORE_FORMAT), names, outcomes, count,
+                         INPUT_PICK_UNUSABLE);
+    input_pick_say_names(note, size, NK_UI_STR(INPUT_FILES_SAME_NAME_FORMAT),
+                         NK_UI_STR(INPUT_FILES_SAME_NAME_MORE_FORMAT), names, outcomes, count,
+                         INPUT_PICK_SAME_NAME);
+    input_pick_say_names(note, size, NK_UI_STR(INPUT_FILES_NOT_ASKED_FORMAT),
+                         NK_UI_STR(INPUT_FILES_NOT_ASKED_MORE_FORMAT), names, outcomes, count,
+                         INPUT_PICK_NOT_ASKED);
+}
+
+const PlayerInputReport *player_app_input_files_needed(const PlayerApp *app) {
+    const PlayerInputFilesPick *pick = &app->input_files;
+    const PlayerInputReport *needed = NULL;
+    if (pick->for_title) {
+        needed = player_app_package_build_input(app, player_app_resolve_game(app, &pick->game));
+    } else if (strcmp(app->inspecting_game.disc_id, pick->game.disc_id) == 0 &&
+               strcmp(app->inspecting_game.iso_path, pick->game.iso_path) == 0) {
+        needed = &app->wizard.preflight.input;
+    }
+    return needed && needed->input_class == PLAYER_INPUT_ENCRYPTED_RETAIL &&
+           needed->file_count > 0 && needed->folder[0] ? needed : NULL;
+}
+
+bool player_app_input_files_ask(PlayerApp *app, int index) {
+    if (!app || app->content_import_notice[0] || index >= app->game_count) return false;
+    const GameRecord *game = index >= 0 ? &app->games[index] : &app->inspecting_game;
+    if (!game->disc_id[0]) return false;
+    app->input_files.for_title = index >= 0;
+    app->input_files.game = player_game_identity(game);
+    if (!player_app_input_files_needed(app)) return false;
+    app->input_files.request_picker = true;
+    return true;
+}
+
+void player_app_input_files_done(PlayerApp *app, const PlayerInputFilesResult *result,
+                                 bool page_current) {
+    PlayerInputFilesPick *pick = &app->input_files;
+    player_dev_log_add(app, "disc", "%.16s chosen program files: %d added%s", pick->game.disc_id,
+                       result->placed, result->stopped ? ", stopped" : "");
+    if (!page_current || !player_app_input_files_needed(app)) return;
+    if (pick->for_title) {
+        (void)player_app_build_package_preflight(app, player_app_resolve_game(app, &pick->game), true);
+    } else {
+        (void)player_app_recheck_inspected_disc(app);
+    }
+    /* After the check, which clears the note of the pick before. */
+    snprintf(pick->note, sizeof(pick->note), "%s", result->note);
+    snprintf(pick->note_disc, sizeof(pick->note_disc), "%s", pick->game.disc_id);
+}
+
+const char *player_app_input_files_note(const PlayerApp *app, const char *disc_id) {
+    return app->input_files.note[0] && strcmp(app->input_files.note_disc, disc_id) == 0
+        ? app->input_files.note : NULL;
 }
 
 static void player_package_preflight_set_blocker(
@@ -20279,6 +20795,7 @@ bool player_app_build_package_preflight(PlayerApp *app, int game_index,
     }
 
     memset(preflight, 0, sizeof(*preflight));
+    app->input_files.note[0] = '\0';
     for (size_t i = 0; i < PLAYER_INPUT_FILES_MAX; i++) preflight->input_file_sizes[i] = -1;
     player_package_preflight_remember_identity(
         preflight, game, have_runtime_root ? runtime_root : "",

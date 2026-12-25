@@ -570,6 +570,14 @@ NkUiPromptStyle nk_ui_input_prompt_style(const NkUiInput *input) {
     return NK_UI_PROMPT_KEYCAPS;
 }
 
+void nk_ui_input_touched_elsewhere(NkUiInput *input) {
+    if (input == NULL) return;
+    input->have_device = true;
+    input->last_device = NK_UI_DEVICE_KEYBOARD_MOUSE;   /* the device touch shares */
+    input->last_family = NK_UI_PAD_KEYBOARD;
+    input->touch = true;
+}
+
 bool nk_ui_input_touch_active(const NkUiInput *input) {
     return input != NULL && input->touch;
 }

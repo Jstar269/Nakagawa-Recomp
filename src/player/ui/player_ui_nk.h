@@ -195,6 +195,9 @@ typedef enum {
     PLAYER_UI_ACTION_BUILD_FOR_ANDROID, /* the title page's Build for Android (#3956) */
     PLAYER_UI_ACTION_ANDROID,           /* a Build for Android dialog control; .primary carries
                                            the op (PlayerUiAndroidOp) */
+    PLAYER_UI_ACTION_CHOOSE_INPUT_FILES, /* the title page's Choose files, for the decrypted files
+                                            .title_index's build waits for (#4871) */
+    PLAYER_UI_ACTION_CANCEL_IMPORT,     /* the copied file's line: Cancel copying (#4917) */
     PLAYER_UI_ACTION_FONT_NOTE_CHOOSE_FONTS /* the title page's font note on a device that is
                                                not a PC: Choose font files, which opens
                                                Settings > PSP fonts and its font picker (#4034) */
@@ -350,6 +353,7 @@ typedef struct {
     size_t file_count;
     const char *summary;  /* "1 of 3 files ready" and how many are not listed */
     const char *folder;   /* where the files go; NULL or empty hides Open folder */
+    bool choose_files;    /* Android: Choose files instead of a folder to put them in (#4871) */
 } PlayerUiInputGuide;
 
 typedef struct {
@@ -471,6 +475,9 @@ static inline bool title_page_can_build_here(NkHostKind host) {
     return host != NK_HOST_ANDROID;
 }
 
+/* What the page says once a check has ended and Import and play is not offered: a build in the
+   inbox is then behind an installed one with files missing, or cannot be imported at all. */
+NkInboxCopy player_ui_inbox_answer(NkAndroidInboxComparison compared, NkInboxCopy copy);
 void player_ui_title_inbox(PlayerUiTitle *title, NkInboxCopy copy);
 
 /* A checked package that is missing, stale or incompatible. */
@@ -511,6 +518,8 @@ typedef struct {
     /* Why no saved games are listed although a library file exists (a newer
        Nakagawa wrote it, and it is kept as it is), or NULL. */
     const char *library_notice;
+    /* A picked file being copied (#4917): its line, drawn with Cancel; NULL when none is. */
+    const char *import_line;
     /* Games an older Nakagawa built: "3 games were built by an older
        Nakagawa." with Rebuild all and Hide, or "Rebuilding 2 of 5" while the
        queue runs (no Rebuild all). NULL draws nothing. */
@@ -563,7 +572,8 @@ typedef enum {
     PLAYER_UI_WIZARD_SKIP_OPTIONS,       /* both off, on to the game step */
     PLAYER_UI_WIZARD_PSP_FONTS,          /* find a connected PSP's copied fonts and import them */
     PLAYER_UI_WIZARD_CHECK_AGAIN,        /* check the same disc again, with no new import */
-    PLAYER_UI_WIZARD_OPEN_INPUT_FOLDER   /* open the folder the disc's files go in */
+    PLAYER_UI_WIZARD_OPEN_INPUT_FOLDER,  /* open the folder the disc's files go in */
+    PLAYER_UI_WIZARD_CHOOSE_FILES        /* Android: choose those files instead (#4871) */
 } PlayerUiWizardOp;
 
 /* One row of a disc's checks, in plain words (player_preflight_label and
@@ -603,6 +613,8 @@ typedef struct {
     const char *iso_path;
     const char *iso_detail;         /* "Size: ... · Disc ID: ..." */
     const char *status_message;
+    /* A picked file being copied (#4917): its line, drawn with Cancel; NULL when none is. */
+    const char *import_line;
     /* Verify */
     bool extracting;
     /* The progress is a PSN package turning back into its disc image (#295). */
@@ -644,6 +656,8 @@ typedef struct {
     /* Verify, blocked: the files the disc needs (#308). With files, the step
        offers Check again and Open folder instead of only choosing another disc. */
     PlayerUiInputGuide input_guide;
+    /* What the last pick of the game's own files left out (#4871), or NULL. */
+    const char *input_note;
     NkHostKind host;                /* as PlayerUiLibraryModel.host */
     bool build_unavailable;         /* independent of the device wording */
 } PlayerUiWizardModel;
@@ -667,7 +681,8 @@ typedef enum {
     PLAYER_UI_DISC_BACK,            /* back to the library, nothing added */
     PLAYER_UI_DISC_CHOOSE_ANOTHER,  /* open the file picker */
     PLAYER_UI_DISC_CHECK_AGAIN,     /* check the same disc again, with no new import */
-    PLAYER_UI_DISC_OPEN_FOLDER      /* open the folder the disc's files go in */
+    PLAYER_UI_DISC_OPEN_FOLDER,     /* open the folder the disc's files go in */
+    PLAYER_UI_DISC_CHOOSE_FILES     /* Android: choose those files instead (#4871) */
 } PlayerUiDiscOp;
 
 #define PLAYER_UI_DISC_CHECKS 10u
@@ -691,10 +706,14 @@ typedef struct {
     /* Blocked: the files the disc needs (#308). With files, the card offers
        Check again and Open folder instead of only choosing another disc. */
     PlayerUiInputGuide input_guide;
+    /* What the last pick of the game's own files left out (#4871), or NULL. */
+    const char *input_note;
     /* Not every PSP font is the user's own: a card that offers Add to library has one
        line pointing to Settings, PSP fonts (#4031). */
     bool fonts_hint;
     bool build_unavailable;
+    /* A picked file being copied (#4917): its line, drawn with Cancel; NULL when none is. */
+    const char *import_line;
 } PlayerUiDiscModel;
 
 /* One server the Online play picker offers (#1139): its name, its host[:ports], where it is
@@ -810,6 +829,7 @@ typedef enum {
     PLAYER_UI_SETTINGS_OPEN_PROBLEM_REPORT,  /* Settings > Problem report: lists the files */
     PLAYER_UI_SETTINGS_CREATE_REPORT,        /* write the bundle on this PC */
     PLAYER_UI_SETTINGS_OPEN_REPORT_FOLDER,
+    PLAYER_UI_SETTINGS_COPY_REPORT,          /* Android: the report's text on the clipboard */
     PLAYER_UI_SETTINGS_OPEN_DATA_FOLDER,     /* the folder holding the library, games and settings */
     PLAYER_UI_SETTINGS_OPEN_LOGS,            /* the folder holding the logs */
     PLAYER_UI_SETTINGS_CYCLE_BUILD_SPEED,    /* Background, Balanced, Fastest */
@@ -927,6 +947,7 @@ typedef struct {
 } PlayerUiEnhancedRow;
 
 #define PLAYER_UI_REPORT_LINES 24u   /* PLAYER_REPORT_MAX_FILES */
+#define PLAYER_UI_REPORT_LOG_LINES 8u   /* the log lines Android's page shows instead */
 
 /* Where the problem report is, in the order of player_state's PlayerReportPhase. */
 typedef enum {
@@ -1101,6 +1122,8 @@ typedef struct {
     const char *report_path;        /* the written ZIP */
     const char *report_command;     /* what to run by hand without Python */
     const char *report_message;     /* why it failed */
+    bool report_copied;             /* Android: report_lines are the newest log lines, and Copy
+                                       details has put the report on the clipboard */
     /* Online and developer options */
     bool online_news;
     /* The build can fetch the news (#5061); without it the Show news row shows only while stored
@@ -1438,6 +1461,8 @@ typedef struct {
        android_file_working is its one line ("... 42%") and the button is not drawn. */
     bool android_file_offered;
     const char *android_file_working;
+    /* A picked file being copied (#4917): its line, drawn with Cancel; NULL when none is. */
+    const char *import_line;
     size_t title_index;
     const char *achievements_status; /* the signed-in game's achievement status, or NULL */
     /* Why nothing is earned now (cheats on, the 60 FPS game-logic package), or NULL: the card
@@ -1481,6 +1506,8 @@ typedef struct {
     /* The files the title's package build still waits for, with Check again
        and Open folder (#308); file_count 0 when it waits for none. */
     PlayerUiInputGuide input_guide;
+    /* What the last pick of the game's own files left out (#4871), or NULL. */
+    const char *input_note;
     NkHostKind host;        /* as PlayerUiLibraryModel.host */
     bool build_unavailable;
     /* The game has a compatibility record and its rating is Won't boot. An unrecorded game
@@ -1533,6 +1560,7 @@ enum {
     PLAYER_UI_ID_WIZARD_DEVELOPER = 0x4308u,
     PLAYER_UI_ID_WIZARD_OPEN_FOLDER = 0x4309u,
     PLAYER_UI_ID_WIZARD_PSP_FONTS = 0x430Au,
+    PLAYER_UI_ID_WIZARD_CHOOSE_FILES = 0x430Bu,
     PLAYER_UI_ID_LIBRARY_ITEM_BASE = 0x10000u,       /* + the title's index, up to NK_MAX_GAMES */
     PLAYER_UI_ID_TITLE_BACK = 0x2001u,
     PLAYER_UI_ID_TITLE_PRIMARY = 0x2002u,
@@ -1582,6 +1610,7 @@ enum {
     PLAYER_UI_ID_STEAM_ACCOUNT_BASE = 0x4450u,      /* + the account's row, up to 16 */
     PLAYER_UI_ID_TITLE_ANDROID = 0x2024u,           /* Build for Android (#3956) */
     PLAYER_UI_ID_TITLE_ANDROID_FILE = 0x2025u,      /* Choose exported file (#4212) */
+    PLAYER_UI_ID_TITLE_CHOOSE_INPUT = 0x2026u,      /* Choose files (#4871) */
     PLAYER_UI_ID_TITLE_INBOX_REPLACE = 0x2030u,     /* the inbox notice's Replace and play (#4498) */
     PLAYER_UI_ID_ANDROID_CHOOSE = 0x4481u,
     PLAYER_UI_ID_ANDROID_BUILD = 0x4482u,
@@ -1610,6 +1639,8 @@ enum {
     PLAYER_UI_ID_DISC_PRIMARY = 0x4801u,
     PLAYER_UI_ID_DISC_SECOND = 0x4802u,
     PLAYER_UI_ID_DISC_OPEN_FOLDER = 0x4803u,
+    PLAYER_UI_ID_DISC_CHOOSE_FILES = 0x4805u,
+    PLAYER_UI_ID_IMPORT_CANCEL = 0x4804u,            /* Cancel copying, on every page (#4917) */
     PLAYER_UI_ID_DISC_VERIFY_BASE = 0x4900u,         /* reserved: disc verification's controls */
     PLAYER_UI_ID_SETTINGS_RESOLUTION = 0x4501u,
     PLAYER_UI_ID_SETTINGS_PACING = 0x4502u,           /* Frame pacing, on Enhanced's Motion tab */
@@ -1734,6 +1765,7 @@ enum {
     PLAYER_UI_ID_SETTINGS_DOC_LICENSE = 0x45BEu,      /* notices: open bundled LICENSE (#4642) */
     PLAYER_UI_ID_SETTINGS_DOC_NOTICE = 0x45BFu,       /* notices: open bundled NOTICE.md */
     PLAYER_UI_ID_SETTINGS_DOC_CREDITS = 0x45C1u,      /* notices: open bundled CREDITS.md */
+    PLAYER_UI_ID_REPORT_COPY = 0x45D0u,               /* Problem report on Android: Copy details */
     PLAYER_UI_ID_CONTROLLER_BUTTON_BASE = 0x4600u,   /* + the control, 0-18 */
     PLAYER_UI_ID_CONTROLLER_DEADZONE_DOWN = 0x4621u,
     PLAYER_UI_ID_CONTROLLER_DEADZONE_UP = 0x4622u,
@@ -2291,6 +2323,9 @@ void player_ui_nk_hold_clock(PlayerUiNk *player, double now_s);
 /* True when the launcher draws this view. Every PlayerView is drawn by it: the
    shipped player has no other launcher. */
 bool player_ui_nk_draws_view(int view);
+/* The host the Settings pages are drawn for and their buttons act for: this one, or Android in a
+   regression run with NK_UI_TEST_ANDROID_HOST set. */
+NkHostKind player_ui_nk_host(void);
 /* True while the library's find box is open on the library: what the keyboard
    types goes into it, so the host's letter shortcuts and Backspace-as-Back wait. */
 bool player_ui_nk_find_open(const PlayerUiNk *player);

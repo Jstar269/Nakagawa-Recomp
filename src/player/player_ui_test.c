@@ -213,6 +213,15 @@ static int player_ui_test_music_state(const char *name) {
 static char s_ui_test_pick[1024];
 static int s_ui_test_pick_count;
 static bool s_ui_test_pick_pending;
+typedef struct UiTestPickCall {
+    SDL_DialogFileCallback callback;
+    void *userdata;
+} UiTestPickCall;
+/* The picker on screen, from player_ui_test_open_picker until the script answers it. */
+static UiTestPickCall s_ui_test_open_picker;
+static bool s_ui_test_open_picker_is_disc;
+/* CONTENT_RELEASE=<document>: the one to release, or empty for the hold on all of them. */
+static char s_ui_test_release[64];
 static SDL_AtomicInt s_ui_test_cheat_db_background;
 static SDL_ThreadID s_ui_test_main_thread;
 /* ENHANCEMENT_ARRIVES=<disc ID>: the title whose declaration appears, and whether it has
@@ -658,6 +667,23 @@ int player_ui_test_next_event(const char *script, size_t *cursor,
         s_ui_test_pick_count = -1;
         event->type = SDL_EVENT_USER;
         event->user.code = PLAYER_UI_TEST_ACTION_PICK_FILE;
+        return 1;
+    }
+    if (strcmp(token, "PICK_CANCEL") == 0) {
+        /* The next host picker is closed with nothing chosen: its file list is empty. */
+        s_ui_test_pick_count = 0;
+        event->type = SDL_EVENT_USER;
+        event->user.code = PLAYER_UI_TEST_ACTION_PICK_FILE;
+        return 1;
+    }
+    if (strcmp(token, "CONTENT_RELEASE") == 0 || strncmp(token, "CONTENT_RELEASE=", 16) == 0) {
+        /* The slow document provider answers from here on (NK_UI_TEST_CONTENT_HOLD), or with
+           =<document> that one does (its .hold file in NK_UI_TEST_CONTENT_DIR). */
+        const char *document = token[15] ? token + 16 : "";
+        if ((token[15] && !*document) || strlen(document) >= sizeof(s_ui_test_release)) return -1;
+        snprintf(s_ui_test_release, sizeof(s_ui_test_release), "%s", document);
+        event->type = SDL_EVENT_USER;
+        event->user.code = PLAYER_UI_TEST_ACTION_CONTENT_RELEASE;
         return 1;
     }
     if (strncmp(token, "CLIPBOARD_HEX=", 14) == 0) {
@@ -1205,7 +1231,8 @@ void player_ui_test_report_frame(int frame_number, const PlayerApp *app,
            player_app_wizard_cancel_requested(app) ? 1 : 0,
            app->last_error.error_code[0] ? app->last_error.error_code : "NONE",
            bad_disc_notice ? 1 : 0,
-           app->request_file_picker ? 1 : 0,
+           app->request_file_picker ||
+                   (s_ui_test_open_picker.callback && s_ui_test_open_picker_is_disc) ? 1 : 0,
            app->build_session.is_building ? 1 : 0,
            app->build_session.is_cancelled ? 1 : 0,
            app->prerequisites.cancel_requested ? 1 : 0,
@@ -2356,6 +2383,16 @@ void player_ui_test_step_script(PlayerUiTest *t, PlayerApp *app, SDL_Window *win
             s_ui_test_pick_pending = true;
             printf("[PLAYER_UI_TEST] pick_file queued\n");
         } else if (scripted_event.type == SDL_EVENT_USER &&
+                   scripted_event.user.code == PLAYER_UI_TEST_ACTION_CONTENT_RELEASE) {
+            const char *hold = getenv("NK_UI_TEST_CONTENT_HOLD");
+            const char *dir = getenv("NK_UI_TEST_CONTENT_DIR");
+            char path[NK_MAX_PATH];
+            if (s_ui_test_release[0]) {
+                (void)snprintf(path, sizeof(path), "%s/%s.hold", dir ? dir : "", s_ui_test_release);
+                hold = path;
+            }
+            printf("[PLAYER_UI_TEST] content_release ok=%d\n", hold && nk_remove_utf8(hold) == 0);
+        } else if (scripted_event.type == SDL_EVENT_USER &&
                    scripted_event.user.code == PLAYER_UI_TEST_ACTION_CLIPBOARD) {
             /* Its length only: what it holds may stand for a password. */
             printf("[PLAYER_UI_TEST] clipboard bytes=%u\n", scripted_event.user.windowID);
@@ -3162,11 +3199,6 @@ void player_ui_test_report_post_build_transition(PlayerApp *app, const char *dis
 }
 
 /* The UI test holds the worker, to see the library draw frames while a check runs. */
-typedef struct UiTestPickCall {
-    SDL_DialogFileCallback callback;
-    void *userdata;
-} UiTestPickCall;
-
 static int SDLCALL player_ui_test_pick_thread(void *data) {
     const UiTestPickCall *call = (const UiTestPickCall *)data;
     if (s_ui_test_pick_count < 0) {
@@ -3198,6 +3230,23 @@ bool player_ui_test_answer_picker(SDL_DialogFileCallback callback, void *userdat
     SDL_WaitThread(thread, NULL);
     printf("[PLAYER_UI_TEST] pick_file answered\n");
     return true;
+}
+
+void player_ui_test_open_picker(SDL_DialogFileCallback callback, void *userdata, bool disc) {
+    if (s_ui_test_open_picker.callback) {
+        (void)SDL_SetError("Only one file dialog can be run at a time.");
+        callback(userdata, NULL, -1);
+        return;
+    }
+    s_ui_test_open_picker = (UiTestPickCall){ callback, userdata };
+    s_ui_test_open_picker_is_disc = disc;
+}
+
+void player_ui_test_answer_open_picker(void) {
+    if (player_ui_test_answer_picker(s_ui_test_open_picker.callback,
+                                     s_ui_test_open_picker.userdata)) {
+        s_ui_test_open_picker = (UiTestPickCall){ NULL, NULL };
+    }
 }
 
 void player_ui_test_report_pick_taken(const char *what) {

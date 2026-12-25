@@ -480,6 +480,13 @@ typedef enum { FLOW_NONE = 0, FLOW_BUILD, FLOW_BUILT, FLOW_BUILD_PARTS, FLOW_CON
                /* #4212: an Android game's page with Choose exported file, or its working line. */
                FLOW_PAGE_TITLE_ANDROID_FILE } FlowCase;
 
+/* The host the flow cases are drawn for: the device cases set their own over it. */
+static NkHostKind g_flow_host = NK_HOST_WINDOWS;
+/* Android's Problem report page: nothing logged yet, and after Copy details. */
+static bool g_flow_log_empty;
+static bool g_flow_report_copied;
+/* One game's Enhanced page: whether it has a texture pack. */
+static bool g_enhanced_texpack_chosen;
 /* Which notice state FLOW_PAGE_TITLE_INBOX draws (0: the steps; 1 to 7: the others). */
 static int g_inbox_case = 0;
 /* FLOW_PAGE_TITLE_ANDROID_FILE: the page while an exported file is being added. */
@@ -494,6 +501,9 @@ static NkHostKind g_notices_host = NK_HOST_WINDOWS;
 /* The window size the game-found and Settings cases lay out for. */
 static float g_flow_width = 1280.0f;
 static float g_flow_height = 800.0f;
+static bool g_flow_choose_files; /* the guide as Android draws it (#4871) */
+static const char *g_flow_input_note;
+static const char *g_flow_import_line; /* a picked file's running copy (#4917) */
 /* The text size flow_case_layout lays a case out at (NkUiViewport.text_size_pct). */
 static int g_flow_text_size_pct = 100;
 /* FLOW_PAGE_TITLE_ACE with Play mode in its ENHANCEMENTS card instead of beside PLAY, as
@@ -578,7 +588,8 @@ static PlayerUiInputGuide guide_fixture(void) {
     guide.files[2] = (PlayerUiInputFile){"lib01.prx", "PSP_GAME/USRDIR/module/lib01.prx", true};
     guide.file_count = 3u;
     guide.summary = "0 of 3 encrypted files ready";
-    guide.folder = k_guide_folder;
+    guide.folder = g_flow_choose_files ? NULL : k_guide_folder;
+    guide.choose_files = g_flow_choose_files;
     return guide;
 }
 
@@ -587,11 +598,14 @@ static PlayerUiAction draw_disc_case(NkUi *ui, FlowCase which) {
     const PlayerUiCheckRow *rows = k_disc_rows_ready;
     size_t count = sizeof(k_disc_rows_ready) / sizeof(k_disc_rows_ready[0]);
     memset(&disc, 0, sizeof(disc));
+    disc.build_unavailable = !title_page_can_build_here(g_flow_host);
     disc.title_name = "Synthetic Showcase Scene";
     disc.disc_id = "TEST00007";
     disc.iso_path = "C:/synthetic/Showcase/TEST00007.iso";
     disc.logical_width = g_flow_width;
     disc.logical_height = g_flow_height;
+    disc.import_line = g_flow_import_line;
+    disc.input_note = g_flow_input_note;
     switch (which) {
         case FLOW_DISC_CHECKING: disc.kind = PLAYER_UI_DISC_CHECKING; count = 0u; break;
         case FLOW_DISC_SUPPORTED:
@@ -703,6 +717,8 @@ static PlayerUiAction draw_settings_case(NkUi *ui, FlowCase which) {
         NK_UI_STR(ADAPTER_MODE_ENHANCED), NK_UI_STR(ADAPTER_MODE_ACE)
     };
     memset(&settings, 0, sizeof(settings));
+    settings.host = g_flow_host;
+    settings.build_unavailable = !title_page_can_build_here(g_flow_host);
     settings.page = which == FLOW_SETTINGS_ONLINE || which == FLOW_SETTINGS_ONLINE_DEVICE ||
                     which == FLOW_SETTINGS_ONLINE_DISCORD_ON ||
                     which == FLOW_SETTINGS_ONLINE_NO_DISCORD
@@ -760,7 +776,7 @@ static PlayerUiAction draw_settings_case(NkUi *ui, FlowCase which) {
         settings.enhanced_tab_chosen = &g_enhanced_tab_chosen;
         settings.texpack_row = title;
         settings.render_scale_value = title ? "Library (2x)" : NULL;
-        settings.texpack_chosen = false;
+        settings.texpack_chosen = title && g_enhanced_texpack_chosen;
         settings.texpack_value =
             g_enhanced_texpack_value != NULL ? g_enhanced_texpack_value : "None";
         settings.texpack_sentence = "Choose the folder of a texture pack you made or downloaded.";
@@ -1038,7 +1054,14 @@ static PlayerUiAction draw_settings_case(NkUi *ui, FlowCase which) {
     settings.tools[1] = k_settings_tools[1];
     settings.tool_count = 2u;
     settings.tools_incomplete = which == FLOW_SETTINGS_NOTICES;
-    if (settings.tools_incomplete) settings.host = g_notices_host;
+    if (settings.tools_incomplete && player_ui_host_is_pc(g_flow_host)) settings.host = g_notices_host;
+    if (which == FLOW_SETTINGS_REPORT && !player_ui_host_is_pc(g_flow_host)) {
+        /* Android's page has the log's newest lines instead (player_ui_render_settings). */
+        settings.report_line_count = g_flow_log_empty ? 0u : 2u;
+        settings.report_lines[0] = "[ui] synthetic log line";
+        settings.report_lines[1] = "[launch] TEST00001: synthetic last line";
+        settings.report_copied = g_flow_report_copied;
+    }
     settings.logical_width = g_flow_width;
     settings.logical_height = g_flow_height;
     return player_ui_screen_settings(ui, &settings);
@@ -1246,10 +1269,14 @@ static const char *const k_font_lines[18] = {
 static PlayerUiAction draw_wizard_case(NkUi *ui, FlowCase which) {
     PlayerUiWizardModel wizard;
     memset(&wizard, 0, sizeof(wizard));
+    wizard.host = g_flow_host;
+    wizard.build_unavailable = !title_page_can_build_here(g_flow_host);
     wizard.logical_width = g_flow_width;
     wizard.logical_height = g_flow_height;
     wizard.disc_id = "TEST00007";
     wizard.title_name = "Synthetic Showcase Scene";
+    wizard.import_line = g_flow_import_line;
+    wizard.input_note = g_flow_input_note;
     switch (which) {
         case FLOW_WIZ_CHOOSE:
             wizard.step = 2;
@@ -1365,6 +1392,7 @@ static PlayerUiAction draw_page_case(NkUi *ui, FlowCase which) {
     if (which == FLOW_PAGE_LIBRARY || which == FLOW_PAGE_LIBRARY_FIND) {
         PlayerUiLibraryModel library;
         memset(&library, 0, sizeof(library));
+        library.host = g_flow_host;
         /* As the launcher works it out, at the case's text size. */
         library.page_size = player_ui_library_page_size_at(
             g_flow_width, g_flow_height, (float)g_flow_text_size_pct / 100.0f,
@@ -1401,6 +1429,8 @@ static PlayerUiAction draw_page_case(NkUi *ui, FlowCase which) {
         fixture.compatibility_expect = k_compatibility_cases[1].expect;
         fixture.compatibility_known_issues = k_compatibility_cases[1].known_issues;
         memset(&title, 0, sizeof(title));
+        title.host = g_flow_host;
+        title.build_unavailable = !title_page_can_build_here(g_flow_host);
         title.title = &fixture;
         title.title_index = 0u;
         title.logical_width = g_flow_width;
@@ -1443,6 +1473,8 @@ static PlayerUiAction draw_page_case(NkUi *ui, FlowCase which) {
         fixture.enhancement_shown = true;
         fixture.enhancement_enabled = true;
         memset(&title, 0, sizeof(title));
+        title.host = g_flow_host;
+        title.build_unavailable = !title_page_can_build_here(g_flow_host);
         title.mode_by_play = !g_flow_title_ace_mode_in_card;
         title.title = &fixture;
         title.title_index = 6u;
@@ -1492,6 +1524,8 @@ static PlayerUiAction draw_page_case(NkUi *ui, FlowCase which) {
         fixture.options_shown = true;
         fixture.options_enabled = true;
         memset(&title, 0, sizeof(title));
+        title.host = g_flow_host;
+        title.build_unavailable = !title_page_can_build_here(g_flow_host);
         title.title = &fixture;
         title.title_index = 6u;
         title.logical_width = g_flow_width;
@@ -1571,6 +1605,8 @@ static PlayerUiAction draw_page_case(NkUi *ui, FlowCase which) {
         fixture.enhancement_enabled = ace;
         fixture.enhancement_on = ace;
         memset(&title, 0, sizeof(title));
+        title.host = g_flow_host;
+        title.build_unavailable = !title_page_can_build_here(g_flow_host);
         title.title = &fixture;
         title.title_index = 6u;
         title.logical_width = g_flow_width;
@@ -1648,6 +1684,7 @@ static PlayerUiAction draw_page_case(NkUi *ui, FlowCase which) {
         };
         PlayerUiSavesModel saves;
         memset(&saves, 0, sizeof(saves));
+        saves.host = g_flow_host;
         saves.title = "Synthetic Untested Fixture";
         saves.title_index = 0u;
         saves.has_saves = true;
@@ -1728,6 +1765,8 @@ static PlayerUiAction draw_page_case(NkUi *ui, FlowCase which) {
         fixture.compatibility_expect = k_compatibility_cases[1].expect;
         fixture.compatibility_known_issues = k_compatibility_cases[1].known_issues;
         memset(&title, 0, sizeof(title));
+        title.host = g_flow_host;
+        title.build_unavailable = !title_page_can_build_here(g_flow_host);
         title.title = &fixture;
         title.title_index = 3u;
         title.logical_width = g_flow_width;
@@ -1767,6 +1806,8 @@ static PlayerUiAction draw_page_case(NkUi *ui, FlowCase which) {
         }
         fixture = k_titles[3];
         memset(&title, 0, sizeof(title));
+        title.host = g_flow_host;
+        title.build_unavailable = !title_page_can_build_here(g_flow_host);
         title.title = &fixture;
         title.title_index = 3u;
         title.logical_width = g_flow_width;
@@ -1810,6 +1851,8 @@ static PlayerUiAction draw_page_case(NkUi *ui, FlowCase which) {
         fixture.can_remove = true;
         fixture.can_add_to_steam = true;
         memset(&title, 0, sizeof(title));
+        title.host = g_flow_host;
+        title.build_unavailable = !title_page_can_build_here(g_flow_host);
         title.title = &fixture;
         title.title_index = 6u;
         title.logical_width = g_flow_width;
@@ -1872,6 +1915,8 @@ static PlayerUiAction draw_page_case(NkUi *ui, FlowCase which) {
         player_ui_package_action(&fixture, false, NK_RUNTIME_PACKAGE_MISSING, false, false);
         player_ui_title_inbox(&fixture, NK_INBOX_EMPTY);
         memset(&title, 0, sizeof(title));
+        title.host = g_flow_host;
+        title.build_unavailable = !title_page_can_build_here(g_flow_host);
         title.title = &fixture;
         title.title_index = 3u;
         title.host = NK_HOST_ANDROID;
@@ -1897,6 +1942,8 @@ static PlayerUiAction draw_page_case(NkUi *ui, FlowCase which) {
         fixture.can_add_to_steam = true;
         fixture.can_build_for_android = true;
         memset(&title, 0, sizeof(title));
+        title.host = g_flow_host;
+        title.build_unavailable = !title_page_can_build_here(g_flow_host);
         title.title = &fixture;
         title.title_index = 3u;
         title.logical_width = g_flow_width;
@@ -4591,6 +4638,123 @@ static void test_input_guides(void) {
                   "with no files listed the page keeps its refusal and Open folder");
             nk_ui_destroy(ui);
         }
+    }
+}
+
+/* #4871: Android can't open the folder the files go in, so the guide has Choose files instead of
+   Open folder, no folder path and its own words, wherever it is drawn. While the files are copied
+   the copy's Cancel takes the button's place, and what a pick left out is named. */
+static void test_input_guides_choose_files_on_android(void) {
+    static char dump[CASE_DUMP_CAP];
+    static const FlowCase guided[] = {FLOW_DISC_GUIDED, FLOW_WIZ_GUIDED};
+    PlayerUiTitle title = k_titles[1];
+    PlayerUiTitleModel model;
+    g_flow_choose_files = true;
+    CHECK(disc_op_is(activate_flow_button(PLAYER_UI_ID_DISC_CHOOSE_FILES, FLOW_DISC_GUIDED),
+                     PLAYER_UI_DISC_CHOOSE_FILES), "the disc card's Choose files");
+    CHECK(wizard_op_is(activate_flow_button(PLAYER_UI_ID_WIZARD_CHOOSE_FILES, FLOW_WIZ_GUIDED),
+                       PLAYER_UI_WIZARD_CHOOSE_FILES), "the Verify step's Choose files");
+    for (size_t i = 0u; i < sizeof(guided) / sizeof(guided[0]); ++i) {
+        g_flow_input_note = "Not on the list, so left out: holiday.jpg.";
+        CHECK(flow_case_fits(guided[i], 960, 540, dump, sizeof(dump)) &&
+                  strstr(dump, "\"CHOOSE FILES\"") != NULL && strstr(dump, "\"CHECK AGAIN\"") != NULL,
+              "the card offers Choose files and Check again at 960 x 540");
+        CHECK(dump_flow_case(guided[i], dump, sizeof(dump)) && strstr(dump, "holiday.jpg") != NULL &&
+                  strstr(dump, "Choose decrypted copies") != NULL &&
+                  strstr(dump, "Choose a new copy") != NULL,
+              "the card says to choose the files and names what was left out");
+        CHECK(strstr(dump, "OPEN FOLDER") == NULL && strstr(dump, "folder") == NULL &&
+                  strstr(dump, "TEST00007/decrypted") == NULL, "nothing on the card names a folder");
+        g_flow_input_note = NULL;
+        g_flow_import_line = "Copying the picked file (42%)...";
+        CHECK(dump_flow_case(guided[i], dump, sizeof(dump)) && strstr(dump, "CHOOSE FILES") == NULL &&
+                  strstr(dump, "\"CANCEL COPYING\"") != NULL, "a running copy has Cancel instead");
+        g_flow_import_line = NULL;
+    }
+    title.build_preflight_message = "The game's program is encrypted.";
+    title.build_preflight_folder = k_guide_folder;
+    memset(&model, 0, sizeof(model));
+    model.title = &title;
+    model.title_index = 1u;
+    model.logical_width = 1280.0f;
+    model.logical_height = 800.0f;
+    model.host = NK_HOST_ANDROID;
+    model.input_guide = guide_fixture();
+    CHECK(activate_title_button(PLAYER_UI_ID_TITLE_CHOOSE_INPUT, &model).kind ==
+              PLAYER_UI_ACTION_CHOOSE_INPUT_FILES &&
+              activate_title_button(PLAYER_UI_ID_TITLE_CHOOSE_INPUT, &model).title_index == 1u,
+          "the title page's Choose files is for this title");
+    CHECK(activate_title_button(PLAYER_UI_ID_TITLE_OPEN_INPUT_FOLDER, &model).kind ==
+              PLAYER_UI_ACTION_NONE, "the title page has no Open folder on Android");
+    g_flow_choose_files = false;
+    CHECK(activate_flow_button(PLAYER_UI_ID_DISC_CHOOSE_FILES, FLOW_DISC_GUIDED).kind ==
+              PLAYER_UI_ACTION_NONE, "a desktop card keeps Open folder alone");
+}
+
+/* #4917: a picked file's copy says the same on every page the picker opens from, with a Cancel
+   that is never the default focus: a second Enter from the picker must not stop the copy. */
+static void test_picked_file_copy_line(void) {
+    static char dump[CASE_DUMP_CAP];
+    static const char line[] = "Copying the picked file (42%)...";
+    static const FlowCase pages[] = {FLOW_DISC_CHECKING, FLOW_DISC_UNSUPPORTED, FLOW_DISC_BLOCKED,
+                                     FLOW_WIZ_CHOOSE, FLOW_WIZ_CHOSEN, FLOW_WIZ_GUIDED};
+    PlayerUiTitle titles[1] = {k_titles[1]};
+    PlayerUiLibraryModel library;
+    PlayerUiTitleModel title;
+    g_flow_import_line = line;
+    for (size_t i = 0u; i < sizeof(pages) / sizeof(pages[0]); ++i) {
+        CHECK(activate_flow_button(PLAYER_UI_ID_IMPORT_CANCEL, pages[i]).kind ==
+                  PLAYER_UI_ACTION_CANCEL_IMPORT, "Cancel copying stops the copy");
+        CHECK(flow_case_fits(pages[i], 960, 540, dump, sizeof(dump)) && strstr(dump, line) != NULL &&
+                  strstr(dump, "\"CANCEL COPYING\"") != NULL,
+              "the card shows the copy and its Cancel at 960 x 540");
+    }
+    CHECK(dump_flow_case(FLOW_DISC_CHECKING, dump, sizeof(dump)) &&
+              strstr(dump, "\"CANCEL\"") == NULL,
+          "a card that waits for the copy has one Cancel");
+    g_flow_import_line = NULL;
+    CHECK(activate_flow_button(PLAYER_UI_ID_IMPORT_CANCEL, FLOW_DISC_UNSUPPORTED).kind ==
+              PLAYER_UI_ACTION_NONE, "with no copy there is no Cancel copying");
+    memset(&library, 0, sizeof(library));
+    library.titles = titles;
+    library.title_count = 1u;
+    library.columns = 4u;
+    library.page_size = 8u;
+    library.logical_width = 1280.0f;
+    library.logical_height = 800.0f;
+    library.import_line = line;
+    CHECK(activate_library_button(PLAYER_UI_ID_IMPORT_CANCEL, &library).kind ==
+              PLAYER_UI_ACTION_CANCEL_IMPORT, "the library's Cancel copying");
+    memset(&title, 0, sizeof(title));
+    title.title = &titles[0];
+    title.logical_width = 1280.0f;
+    title.logical_height = 800.0f;
+    title.import_line = line;
+    CHECK(activate_title_button(PLAYER_UI_ID_IMPORT_CANCEL, &title).kind ==
+              PLAYER_UI_ACTION_CANCEL_IMPORT, "a game's page has Cancel copying");
+    for (int page = 0; page < 2; ++page) {
+        NkUiConfig config;
+        NkUiTextBackend text = screen_test_text_backend();
+        NkUi *ui;
+        memset(&config, 0, sizeof(config));
+        config.host = NK_UI_HOST_LAUNCHER;
+        config.text = &text;
+        ui = screen_ui_create(&config);
+        CHECK(ui != NULL, "create the page with a copy");
+        if (ui == NULL) return;
+        set_test_viewport(ui, 1280, 800);
+        for (int frame = 0; frame < 2; ++frame) {
+            nk_ui_begin(ui, 0.0);
+            if (page == 0) (void)player_ui_screen_library(ui, &library);
+            else (void)player_ui_screen_title(ui, &title);
+            (void)end_frame(ui);
+        }
+        (void)dump_frame(ui, dump, sizeof(dump));
+        CHECK(strstr(dump, line) != NULL && strstr(dump, "\"CANCEL COPYING\"") != NULL,
+              page == 0 ? "the library shows the copy" : "a game's page shows the copy");
+        CHECK(nk_ui_focused(ui) != PLAYER_UI_ID_IMPORT_CANCEL,
+              "Cancel copying is not the default focus");
+        nk_ui_destroy(ui);
     }
 }
 
@@ -19026,8 +19190,8 @@ static void test_add_build_asks_first(void) {
     for (int frame = 0; frame < 2; ++frame) (void)add_build_frame(ui, 0u, dump, sizeof(dump));
     CHECK(nk_ui_focused(ui) == PLAYER_UI_ID_ADD_BUILD_CANCEL, "Cancel has the first focus");
     CHECK(dump_says(dump, "Add this game build?"), "the question");
-    CHECK(dump_says(dump, "It contains a program that will run on this device. Only add files you "
-                          "exported from your own computer."), "and what it is about");
+    CHECK(dump_says(dump, "It is a program. Only add it if you made it yourself."),
+          "and what it is about");
     const char *cancel = strstr(dump, "\"CANCEL\""), *add = strstr(dump, "\"ADD\"");
     CHECK(cancel != NULL && add != NULL && cancel < add, "Cancel, then Add");
     PlayerUiAction act = add_build_frame(ui, PLAYER_UI_ID_ADD_BUILD_CANCEL, dump, sizeof(dump));
@@ -19050,7 +19214,7 @@ static void test_add_build_asks_first(void) {
             CHECK(flow_case_scrolled_shows_whole(FLOW_PAGE_ADD_BUILD, sizes[i].w, sizes[i].h, labels[b]),
                   "the question's buttons are whole");
         }
-        CHECK(flow_case_text_holds(FLOW_PAGE_ADD_BUILD, sizes[i].w, sizes[i].h, FLOW_ID_LEAD, "computer."),
+        CHECK(flow_case_text_holds(FLOW_PAGE_ADD_BUILD, sizes[i].w, sizes[i].h, FLOW_ID_LEAD, "yourself."),
               "its text is there to the last word");
     }
     g_flow_text_size_pct = saved;
@@ -20489,7 +20653,17 @@ static void test_android_inbox_page(void) {
         {NK_INBOX_MISSING_MANIFEST, "The copied folders can't be used. Choose the game's .nkandroid file instead."},
         {NK_INBOX_UNAVAILABLE, "This app can't import packages on this device."},
         {NK_INBOX_READY, "Choose Import and play to check the copied package."},
+        {NK_INBOX_INSTALLED_INCOMPLETE,
+         "Some files of this game's build are missing. Choose the game's .nkandroid file again."},
     };
+    /* #5924: whatever a check found, the page says something other than that it is checking. */
+    for (int result = NK_ANDROID_INBOX_NONE; result < NK_ANDROID_INBOX_CANCELLED; ++result) {
+        CHECK(player_ui_inbox_answer((NkAndroidInboxComparison)result, NK_INBOX_READY) ==
+                  (result == NK_ANDROID_INBOX_NONE ? NK_INBOX_UNAVAILABLE : NK_INBOX_INSTALLED_INCOMPLETE),
+              "a build in the inbox that can't be imported says why");
+        CHECK(player_ui_inbox_answer((NkAndroidInboxComparison)result, NK_INBOX_EMPTY) == NK_INBOX_EMPTY,
+              "an empty inbox stays empty");
+    }
     static const char folder[] = "Android/data/io.github.jstar269.nakagawa/files/package-import/";
     static char dump[CASE_DUMP_CAP];
     NkUiConfig config = {0};
@@ -20528,6 +20702,154 @@ static void test_android_inbox_page(void) {
               "only a complete copy offers Import and play, never Build package");
     }
     nk_ui_destroy(ui);
+}
+
+/* Whether the page's text has `word` on its own, in any case: "drive", not "driver". */
+static bool dump_has_word(const char *dump, const char *word) {
+    const size_t length = strlen(word);
+    for (const char *at = dump; *at != '\0'; ++at) {
+        size_t i = 0u;
+        if (at != dump && isalnum((unsigned char)at[-1])) continue;
+        while (i < length && tolower((unsigned char)at[i]) == tolower((unsigned char)word[i])) ++i;
+        if (i == length && !isalnum((unsigned char)at[i])) return true;
+    }
+    return false;
+}
+
+/* The pages Android never opens: building on the PC and its downloads, its build tools and cache,
+   Steam, and Build for Android with its queue. title_page_can_build_here and the title's own
+   offers (can_add_to_steam, can_build_for_android) keep them away. */
+static bool flow_case_is_pc_only(int which) {
+    switch (which) {
+    case FLOW_NONE: case FLOW_BUILD: case FLOW_BUILT: case FLOW_BUILD_PARTS: case FLOW_CONSENT:
+    case FLOW_PROGRESS: case FLOW_CANCEL_BUILD: case FLOW_CANCEL_DOWNLOAD: case FLOW_CONSENT_FULL:
+    case FLOW_CONSENT_REPAIR: case FLOW_SETTINGS_REMOVE: case FLOW_SETTINGS_BUILD_CACHE:
+    case FLOW_PAGE_TITLE_STEAM: case FLOW_PAGE_STEAM: case FLOW_PAGE_STEAM_ACCOUNTS:
+    case FLOW_PAGE_STEAM_BLOCKED: case FLOW_PAGE_TITLE_TALL: case FLOW_PAGE_TITLE_ANDROID:
+    case FLOW_PAGE_ANDROID: case FLOW_PAGE_ANDROID_BUILDING: case FLOW_PAGE_ANDROID_READY:
+    case FLOW_PAGE_ANDROID_FAILED: case FLOW_PAGE_ANDROID_NDK: case FLOW_PAGE_QUEUE:
+    case FLOW_PAGE_QUEUE_PAUSED: case FLOW_PAGE_QUEUE_HELD: case FLOW_PAGE_QUEUE_TOOLS_CANCELLED:
+        return true;
+    default: return false;
+    }
+}
+
+/* #5924: every page an Android player can open, drawn for Android, at the design size and on a
+   phone's window. No text names Python, a terminal, the command-line tool or a drive, and no
+   control that needs one of them or a folder picker is there; a PC keeps them.
+   Failing before: the Problem report page asked for Python and a terminal and offered a report,
+   the third-party notices named this PC's build tools, and Texture pack offered Choose. */
+static void test_android_pages_offer_only_what_works(void) {
+    static const char *const words[] = {"python", "terminal", "nk_cli", "nk_cli.py", "drive", "drives",
+                                        "PowerShell", "GCC"};
+    static const struct { NkUiId id; const char *what; } hidden[] = {
+        {PLAYER_UI_ID_REPORT_CREATE, "Create the report"},
+        {PLAYER_UI_ID_REPORT_FOLDER, "the report's Open folder"},
+        {PLAYER_UI_ID_SETTINGS_TEXPACK_CHOOSE, "Texture pack's Choose"},
+        {PLAYER_UI_ID_SETTINGS_BUILD_CACHE, "Build tools and cache"},
+        {PLAYER_UI_ID_SETTINGS_PSP_FONTS, "Get fonts from my PSP"},
+        {PLAYER_UI_ID_TITLE_FONT_NOTE_GET, "the font note's Get fonts from my PSP"},
+        {PLAYER_UI_ID_TITLE_STEAM, "Add to Steam"},
+        {PLAYER_UI_ID_TITLE_ANDROID, "Build for Android"},
+    };
+    static const struct { int w, h; } sizes[] = {{1280, 800}, {960, 540}};
+    static char dump[CASE_DUMP_CAP];
+    const int saved_tab = g_enhanced_tab;
+    char what[256];
+    int drawn = 0;
+    NkUiRect rect;
+    NkUi *ui;
+    g_flow_host = NK_HOST_ANDROID;
+    for (int which = 0; which < FLOW_COUNT; ++which) {
+        const bool tabs = which == FLOW_SETTINGS_ACE || which == FLOW_SETTINGS_ACE_OFF ||
+                          which == FLOW_SETTINGS_ACE_TITLE;
+        if (flow_case_is_pc_only(which)) continue;
+        for (int state = 0; state < (tabs ? 2 * PLAYER_UI_ENHANCED_GROUP_COUNT : 2); ++state) {
+            g_enhanced_tab = tabs ? state / 2 : saved_tab;
+            g_enhanced_texpack_chosen = state % 2 != 0;
+            g_flow_log_empty = state % 2 != 0;
+            for (size_t s = 0u; s < sizeof(sizes) / sizeof(sizes[0]); ++s) {
+                const NkUiDrawList *draw =
+                    flow_case_layout((FlowCase)which, sizes[s].w, sizes[s].h, &ui);
+                const size_t used = draw != NULL ? nk_ui_dump(ui, dump, sizeof(dump)) : 0u;
+                (void)snprintf(what, sizeof(what), "Android page %d (state %d) at %dx%d is drawn",
+                               which, state, sizes[s].w, sizes[s].h);
+                CHECK(used > 0u && used < sizeof(dump), what);
+                for (size_t w = 0u; used > 0u && w < sizeof(words) / sizeof(words[0]); ++w) {
+                    (void)snprintf(what, sizeof(what), "Android page %d (state %d) says \"%s\"",
+                                   which, state, words[w]);
+                    CHECK(!dump_has_word(dump, words[w]), what);
+                }
+                for (size_t h = 0u; h < sizeof(hidden) / sizeof(hidden[0]); ++h) {
+                    (void)snprintf(what, sizeof(what), "Android page %d (state %d) offers %s", which,
+                                   state, hidden[h].what);
+                    CHECK(ui == NULL || !nk_ui_element_rect(ui, hidden[h].id, &rect), what);
+                }
+                if (ui != NULL) nk_ui_destroy(ui);
+                ++drawn;
+            }
+        }
+    }
+    CHECK(drawn > 200, "the sweep drew the pages");
+
+    /* What is there instead. */
+    g_flow_log_empty = false;
+    CHECK(dump_flow_case(FLOW_SETTINGS_REPORT, dump, sizeof(dump)) &&
+              dump_says(dump, NK_UI_EN_SETTINGS_REPORT_DEVICE_LEAD) &&
+              strstr(dump, "synthetic last line") != NULL && strstr(dump, "\"COPY DETAILS\"") != NULL,
+          "Android's Problem report shows the log's newest lines and Copy details");
+    g_flow_report_copied = true;
+    CHECK(dump_flow_case(FLOW_SETTINGS_REPORT, dump, sizeof(dump)) &&
+              strstr(dump, "\"DETAILS COPIED\"") != NULL,
+          "Copy details says that it copied");
+    g_flow_report_copied = false;
+    g_flow_log_empty = true;
+    CHECK(dump_flow_case(FLOW_SETTINGS_REPORT, dump, sizeof(dump)) &&
+              strstr(dump, NK_UI_EN_DEVLOG_NO_ENTRIES) != NULL, "an empty log says so");
+    g_flow_log_empty = false;
+    CHECK(dump_flow_case(FLOW_SETTINGS_NOTICES, dump, sizeof(dump)) &&
+              dump_says(dump, NK_UI_EN_SETTINGS_THIRD_PARTY_NOTICES) &&
+              strstr(dump, NK_UI_EN_SETTINGS_BUILD_TOOLS_AND_THEIR_LICENCES) == NULL &&
+              strstr(dump, "this PC") == NULL,
+          "Android's third-party notices are the app's own");
+    /* A pack that is set can still be removed, and names itself on that row. */
+    g_enhanced_tab = PLAYER_UI_ENHANCED_GROUP_PICTURE;
+    g_enhanced_texpack_value = "Synthetic pack";
+    for (int chosen = 0; chosen <= 1; ++chosen) {
+        g_enhanced_texpack_chosen = chosen != 0;
+        g_enhanced_focus_id = chosen ? PLAYER_UI_ID_SETTINGS_TEXPACK_REMOVE : 0u;
+        const NkUiDrawList *draw = flow_case_layout(FLOW_SETTINGS_ACE_TITLE, 1280, 800, &ui);
+        CHECK(draw != NULL && nk_ui_dump(ui, dump, sizeof(dump)) > 0u &&
+                  nk_ui_element_rect(ui, PLAYER_UI_ID_SETTINGS_TEXPACK_REMOVE, &rect) == (chosen != 0) &&
+                  (strstr(dump, "Synthetic pack") != NULL) == (chosen != 0),
+              "on Android Remove is there with a pack, and nothing of a pack without one");
+        if (ui != NULL) nk_ui_destroy(ui);
+    }
+    /* The Texture pack switch has nothing to draw without a pack, which a PC can choose there. */
+    for (int state = 0; state < 4; ++state) {
+        const bool pc = state >= 2;
+        const NkUiId row = PLAYER_UI_ID_ENHANCED_PART(PLAYER_PART_TEXPACK);
+        g_flow_host = pc ? NK_HOST_WINDOWS : NK_HOST_ANDROID;
+        g_enhanced_texpack_chosen = state % 2 != 0;
+        g_enhanced_focus_id = row;
+        CHECK(flow_case_layout(FLOW_SETTINGS_ACE_TITLE, 1280, 800, &ui) != NULL &&
+                  nk_ui_element_rect(ui, row, &rect) == (pc || g_enhanced_texpack_chosen),
+              "the Texture pack switch is there with a pack, and on a PC without one too");
+        if (ui != NULL) nk_ui_destroy(ui);
+    }
+    g_flow_host = NK_HOST_WINDOWS;
+    g_enhanced_texpack_chosen = false;
+    g_enhanced_focus_id = PLAYER_UI_ID_SETTINGS_TEXPACK_CHOOSE;
+    CHECK(flow_case_layout(FLOW_SETTINGS_ACE_TITLE, 1280, 800, &ui) != NULL &&
+              nk_ui_element_rect(ui, PLAYER_UI_ID_SETTINGS_TEXPACK_CHOOSE, &rect),
+          "a PC keeps Texture pack's Choose");
+    if (ui != NULL) nk_ui_destroy(ui);
+    g_enhanced_focus_id = 0u;
+    g_enhanced_texpack_value = NULL;
+    g_enhanced_tab = saved_tab;
+    CHECK(dump_flow_case(FLOW_SETTINGS_REPORT, dump, sizeof(dump)) &&
+              strstr(dump, "\"CREATE THE REPORT\"") != NULL,
+          "a PC keeps its Problem report");
 }
 
 /* The top of element `id`'s first shown command, or -1 when it draws nothing. */
@@ -22876,6 +23198,8 @@ int main(int argc, char **argv) {
     test_plain_cards();
     test_disc_cards();
     test_input_guides();
+    test_input_guides_choose_files_on_android();
+    test_picked_file_copy_line();
     test_settings_pages();
     test_settings_notice_on_every_page();
     test_cheat_db_page_draws_its_status();
@@ -22944,6 +23268,7 @@ int main(int argc, char **argv) {
     test_input_chip_words();
     test_shared_device_words();
     test_android_inbox_page();
+    test_android_pages_offer_only_what_works();
     test_android_exported_file_page();
     test_android_inbox_folder_needs_developer_mode();
     test_host_words_on_android();

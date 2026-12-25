@@ -161,6 +161,7 @@ struct PlayerUiNk {
         bool visit;                   /* the title page is open */
         unsigned file_serial;         /* the exported-file jobs this page already looked after */
         uint64_t next_ms;             /* when to look at the inbox again */
+        bool unreadable_logged;       /* the log has said that the inbox can't be read */
     } inbox_check;
     NkUiViewport viewport;
     size_t library_page;
@@ -923,6 +924,13 @@ bool player_ui_nk_draws_view(int view_value) {
            player_ui_nk_flow_view(view);
 }
 
+NkHostKind player_ui_nk_host(void) {
+#ifdef NK_PLAYER_UI_REGRESSION_TEST
+    if (getenv("NK_UI_TEST_ANDROID_HOST")) return NK_HOST_ANDROID;
+#endif
+    return nk_platform_host_kind();
+}
+
 bool player_ui_nk_view_active(const PlayerUiNk *player, const PlayerApp *app) {
     return player != NULL && player->ready && app != NULL &&
            player_ui_nk_draws_view(app->active_view);
@@ -1012,7 +1020,7 @@ static void player_ui_check_row(PlayerUiCheckRow *row, const NkUiTheme *theme,
    found. Only an encrypted disc still short of decrypted copies gets a guide;
    the names and folder point into that report, which outlives the frame. */
 static void player_ui_input_guide(PlayerUiInputGuide *guide, const PlayerInputReport *input,
-                                  char *summary, size_t summary_size) {
+                                  NkHostKind host, char *summary, size_t summary_size) {
     size_t more;
     memset(guide, 0, sizeof(*guide));
     if (input == NULL || input->input_class != PLAYER_INPUT_ENCRYPTED_RETAIL ||
@@ -1035,7 +1043,9 @@ static void player_ui_input_guide(PlayerUiInputGuide *guide, const PlayerInputRe
                  (unsigned)input->encrypted_ready, (unsigned)input->encrypted_total);
     }
     guide->summary = summary;
-    guide->folder = input->folder;
+    /* On Android the folder is inside the app, where no file manager reaches (#4871). */
+    guide->choose_files = host == NK_HOST_ANDROID;
+    guide->folder = guide->choose_files ? NULL : input->folder;
 }
 
 /* The state's outcome kind as the screens' one; the two lists are in the same order. */
@@ -1071,6 +1081,19 @@ static const char *player_ui_controller_label(const PlayerSettings *settings) {
 
 static bool player_ui_unrecorded_experimental(const GameRecord *game);
 
+/* The host whose words and controls a screen uses; a regression run can ask for Android's. */
+static NkHostKind player_ui_host(void) {
+#ifdef NK_PLAYER_UI_REGRESSION_TEST
+    if (getenv("NK_UI_TEST_ANDROID_TITLE")) return NK_HOST_ANDROID;
+#endif
+    return nk_platform_host_kind();
+}
+
+/* The running copy of a picked file (#4917), or NULL. */
+static const char *player_ui_import_line(const PlayerApp *app) {
+    return app->content_import_notice[0] != '\0' ? app->content_import_notice : NULL;
+}
+
 /* The setup wizard's model, from the player's wizard state. */
 static PlayerUiAction player_ui_render_wizard(PlayerUiNk *player, PlayerApp *app,
                                               NkUiScale scale) {
@@ -1079,7 +1102,7 @@ static PlayerUiAction player_ui_render_wizard(PlayerUiNk *player, PlayerApp *app
     PlayerUiWizardModel model;
     char size[48];
     memset(&model, 0, sizeof(model));
-    model.host = nk_platform_host_kind();
+    model.host = player_ui_host();
     model.build_unavailable = !title_page_can_build_here(model.host);
     model.step = (int)app->wizard.step;
     model.logical_width = scale.logical_w;
@@ -1087,6 +1110,7 @@ static PlayerUiAction player_ui_render_wizard(PlayerUiNk *player, PlayerApp *app
     model.disc_id = game->disc_id;
     model.title_name = game->title_name;
     model.developer_mode = app->settings.developer_mode;
+    model.import_line = player_ui_import_line(app);
     switch (app->wizard.step) {
         case WIZARD_STEP_SELECT_GAME:
             model.has_iso = game->iso_path[0] != '\0';
@@ -1102,6 +1126,7 @@ static PlayerUiAction player_ui_render_wizard(PlayerUiNk *player, PlayerApp *app
             model.status_message = app->wizard.status_message;
             break;
         case WIZARD_STEP_INSPECT_VERIFY:
+            model.input_note = player_app_input_files_note(app, game->disc_id);
             model.extracting = app->wizard.is_extracting;
             model.converting_package = app->psn_conversion_active;
             model.extraction_complete = app->wizard.extraction_complete;
@@ -1125,7 +1150,7 @@ static PlayerUiAction player_ui_render_wizard(PlayerUiNk *player, PlayerApp *app
                              player_preflight_plain_message(blocking));
                     model.blocked_reason = player->wizard_blocked;
                     player_ui_input_guide(&model.input_guide, &app->wizard.preflight.input,
-                                          player->input_summary,
+                                          model.host, player->input_summary,
                                           sizeof(player->input_summary));
                 }
             }
@@ -1182,7 +1207,7 @@ static PlayerUiAction player_ui_render_disc(PlayerUiNk *player, PlayerApp *app,
     const PlayerPreflightCheck *blocking = player_preflight_blocking_check(preflight);
     PlayerUiDiscModel model;
     memset(&model, 0, sizeof(model));
-    const NkHostKind host = nk_platform_host_kind();
+    const NkHostKind host = player_ui_host();
     model.build_unavailable = !title_page_can_build_here(host);
     switch (app->active_view) {
         case VIEW_INSPECTING: model.kind = PLAYER_UI_DISC_CHECKING; break;
@@ -1196,6 +1221,11 @@ static PlayerUiAction player_ui_render_disc(PlayerUiNk *player, PlayerApp *app,
         case VIEW_UNSUPPORTED_TITLE:
         default: model.kind = PLAYER_UI_DISC_UNSUPPORTED; break;
     }
+    model.import_line = player_ui_import_line(app);
+    /* Choose another disc: the card's own disc went when the new pick began. */
+    if (model.import_line != NULL && game->disc_id[0] == '\0') model.kind = PLAYER_UI_DISC_CHECKING;
+    if (model.kind != PLAYER_UI_DISC_CHECKING)
+        model.input_note = player_app_input_files_note(app, game->disc_id);
     model.title_name = game->title_name;
     model.disc_id = game->disc_id;
     /* While a font is not the user's own, a card that offers Add to library points to
@@ -1208,7 +1238,7 @@ static PlayerUiAction player_ui_render_disc(PlayerUiNk *player, PlayerApp *app,
         snprintf(player->disc_reason, sizeof(player->disc_reason),
                  NK_UI_STR(ADAPTER_DISC_REOPEN), player_preflight_plain_message(blocking));
         model.reason = player->disc_reason;
-        player_ui_input_guide(&model.input_guide, &app->wizard.preflight.input,
+        player_ui_input_guide(&model.input_guide, &app->wizard.preflight.input, host,
                               player->input_summary, sizeof(player->input_summary));
     }
     if ((model.kind == PLAYER_UI_DISC_SUPPORTED || model.kind == PLAYER_UI_DISC_UNSUPPORTED) &&
@@ -1699,7 +1729,7 @@ static PlayerUiAction player_ui_render_settings(PlayerUiNk *player, PlayerApp *a
                                                 NkUiScale scale) {
     PlayerUiSettingsModel model;
     memset(&model, 0, sizeof(model));
-    model.host = nk_platform_host_kind();
+    model.host = player_ui_nk_host();
     /* Settings > Online and developer builds its Discord status row from these (#4896); they
        are set for every page, not only Updates. */
     model.discord_presence = app->settings.discord_presence;
@@ -2141,6 +2171,16 @@ static PlayerUiAction player_ui_render_settings(PlayerUiNk *player, PlayerApp *a
             model.report_lines[model.report_line_count++] = player->report_lines[i];
         }
         model.report_file_total = report->file_total > 0 ? (size_t)report->file_total : 0u;
+        if (!player_ui_host_is_pc(model.host)) {
+            /* No ZIP: the page shows the log's newest lines, which Copy details takes along. */
+            const size_t count = player_dev_log_count(app);
+            const size_t shown = count < PLAYER_UI_REPORT_LOG_LINES ? count : PLAYER_UI_REPORT_LOG_LINES;
+            model.report_copied = report->copied;
+            for (size_t i = 0u; i < shown; ++i) {
+                model.report_lines[i] = player_dev_log_line(app, count - shown + i);
+            }
+            model.report_line_count = model.report_file_total = shown;
+        }
 #ifdef NK_PLAYER_UI_REGRESSION_TEST
         {
             static size_t reported_more = (size_t)-1;
@@ -2898,7 +2938,8 @@ static void player_ui_flow_focus(PlayerUiNk *player, const PlayerApp *app) {
                 }
                 break;
             case VIEW_PROBLEM_REPORT:
-                focus = app->report.phase == PLAYER_REPORT_PREVIEWED
+                focus = !player_ui_host_is_pc(player_ui_nk_host()) ? PLAYER_UI_ID_REPORT_COPY
+                    : app->report.phase == PLAYER_REPORT_PREVIEWED
                     ? PLAYER_UI_ID_REPORT_CREATE : PLAYER_UI_ID_SETTINGS_BACK;
                 break;
             case VIEW_ONLINE_SETTINGS:
@@ -4728,14 +4769,23 @@ static void player_ui_nk_inbox_rechecking(void *user) {
 
 static int SDLCALL player_ui_nk_inbox_worker(void *userdata) {
     PlayerUiInboxJob *job = userdata;
-    (void)player_android_package_recheck(job->inbox, job->root, job->library, &job->game,
-                                         player_ui_nk_inbox_cancelled,
-                                         player_ui_nk_inbox_rechecking, job,
-                                         &job->previous, &job->report);
-    if (job->report.result == NK_ANDROID_INBOX_NONE)
-        job->copy = nk_title_manifest_inspect_inbox(job->inbox, job->game.disc_id);
+    job->copy = player_android_inbox_check(job->inbox, job->root, job->library, &job->game,
+                                           player_ui_nk_inbox_cancelled,
+                                           player_ui_nk_inbox_rechecking, job,
+                                           &job->previous, &job->report);
     SDL_SetAtomicInt(&job->done, 1);
     return 0;
+}
+
+/* A check that could not start still ends with an answer (#5924), and the page's next turn tries
+   again. */
+static void player_ui_nk_inbox_not_checked(PlayerUiNk *player, const GameRecord *game) {
+    player->inbox_check.game = *game;
+    memset(&player->inbox_check.report, 0, sizeof(player->inbox_check.report));
+    player->inbox_check.copy = NK_INBOX_UNAVAILABLE;
+    player->inbox_check.report_valid = true;
+    player->inbox_check.checked_this_visit = true;
+    player_ui_nk_request_present(player);
 }
 
 /* Called by the event loop, outside layout and painting. Leaving the page, or a
@@ -4768,6 +4818,12 @@ void player_ui_nk_update_inbox(PlayerUiNk *player, const PlayerApp *app) {
         }
         SDL_WaitThread(job->thread, NULL);
         if (!SDL_GetAtomicInt(&job->cancel) && job->report.result != NK_ANDROID_INBOX_CANCELLED) {
+            /* The page says nothing about a folder it can't read; the log says it once, not on
+               every look or every page (#5902). */
+            if (player_android_inbox_log_unreadable(&job->report,
+                                                    &player->inbox_check.unreadable_logged))
+                fprintf(stderr, "[PLAYER] The package-import folder can't be read, so it was not "
+                                "checked for builds.\n");
             player->inbox_check.game = job->game;
             player->inbox_check.report = job->report;
             player->inbox_check.copy = job->copy;
@@ -4793,13 +4849,17 @@ void player_ui_nk_update_inbox(PlayerUiNk *player, const PlayerApp *app) {
     player->inbox_check.visit = true;
     player->inbox_check.next_ms = now + PLAYER_UI_INBOX_RECHECK_MS;
     job = (PlayerUiInboxJob *)calloc(1, sizeof(*job));
-    if (!job) return;
+    if (!job) {
+        player_ui_nk_inbox_not_checked(player, game);
+        return;
+    }
     job->game = *game;
     job->inbox = nk_platform_android_package_inbox();
     if (same) job->previous = player->inbox_check.report;
     if (!job->inbox || !player_app_data_root(app, job->root, sizeof(job->root)) ||
         !player_android_inbox_library_path(app, job->library, sizeof(job->library))) {
         free(job);
+        player_ui_nk_inbox_not_checked(player, game);
         return;
     }
     SDL_SetAtomicInt(&job->done, 0);
@@ -4809,6 +4869,7 @@ void player_ui_nk_update_inbox(PlayerUiNk *player, const PlayerApp *app) {
     if (!job->thread) {
         fprintf(stderr, "[PLAYER] Could not start inbox check.\n");
         free(job);
+        player_ui_nk_inbox_not_checked(player, game);
         return;
     }
     player->inbox_check.job = job;
@@ -4827,8 +4888,7 @@ static NkInboxCopy player_ui_inbox_copy(const PlayerUiNk *player, const GameReco
     if (!player->inbox_check.checked_this_visit ||
         !player_android_inbox_same_game(&player->inbox_check.game, game))
         return NK_INBOX_PENDING;
-    NkInboxCopy copy = player->inbox_check.copy;
-    return copy == NK_INBOX_READY ? NK_INBOX_UNAVAILABLE : copy;
+    return player_ui_inbox_answer(player->inbox_check.report.result, player->inbox_check.copy);
 }
 
 static PlayerUiPrimaryAction player_ui_fill_title(PlayerUiNk *player,
@@ -5815,6 +5875,20 @@ bool player_ui_nk_render(PlayerUiNk *player, PlayerApp *app,
             (void)nk_ui_router_push(player->router, PLAYER_UI_ROUTE_TITLE);
         }
     }
+    /* Add to library ended (#4917): the new game's page, whichever page its card came from. */
+    if (app->open_added_title && !player_ui_nk_flow_view(app->active_view)) {
+        app->open_added_title = false;
+        int index = player_app_resolve_game(app, &app->added_title);
+        if (index >= 0) {
+            app->selected_game_index = index;
+            player->title_game = app->added_title;
+            (void)nk_ui_router_replace(player->router, PLAYER_UI_ROUTE_LIBRARY);
+            nk_ui_router_set_focus(player->router, PLAYER_UI_ID_LIBRARY_ITEM(index));
+            (void)nk_ui_router_push(player->router, PLAYER_UI_ROUTE_TITLE);
+            player->title_primary_refocus = true;
+            player->title_primary_fallback = 0u;
+        }
+    }
     /* Back to build while Android's build runs (#5427): its game's page with the Build for
        Android dialog over it, or the library when that game is gone. A view that opened before
        this frame takes its place, so leaving that view later does not open the dialog. The game
@@ -6267,11 +6341,12 @@ bool player_ui_nk_render(PlayerUiNk *player, PlayerApp *app,
                      NK_UI_STR(ADAPTER_LIBRARY_UPDATE_NOTICE), app->update.check.newest.version);
             model.update_notice = player->update_notice;
         }
-        /* The content import notice first, then a failed automatic save backup (#3405), the
-           data folder notice (#324), the library file's notice, the one summary of files
-           dropped together (#2007), what the command line had that was ignored, the first move's
-           kept copies (#2744), the saves the last run's recovery refused (#4584) and the last
-           cancel (#4884), in that order (player_state.c). */
+        model.import_line = player_ui_import_line(app);
+        /* A failed automatic save backup (#3405) first, then the data folder notice (#324), the
+           library file's notice, the one summary of files dropped together (#2007), what the
+           command line had that was ignored, the first move's kept copies (#2744), the saves the
+           last run's recovery refused (#4584) and the last cancel (#4884), in that order
+           (player_state.c). */
         player_app_library_notices_join(app, player->library_notice, sizeof(player->library_notice));
         if (player->library_notice[0] != '\0') model.library_notice = player->library_notice;
         if (player_app_rebuild_banner_visible(app)) {
@@ -6353,10 +6428,7 @@ bool player_ui_nk_render(PlayerUiNk *player, PlayerApp *app,
             PlayerUiTitleModel model;
             const GameRecord *game = &app->games[index];
             memset(&model, 0, sizeof(model));
-            model.host = nk_platform_host_kind();
-#ifdef NK_PLAYER_UI_REGRESSION_TEST
-            if (getenv("NK_UI_TEST_ANDROID_TITLE")) model.host = NK_HOST_ANDROID;
-#endif
+            model.host = player_ui_host();
             const bool can_build = title_page_can_build_here(model.host);
             model.build_unavailable = !can_build;
             /* The page plays this game's own startup clip (player_ui_snd0.h). */
@@ -6399,6 +6471,8 @@ bool player_ui_nk_render(PlayerUiNk *player, PlayerApp *app,
                 model.inbox_folder = "Android/data/test/files/package-import";
 #endif
             model.inbox_folder_shown = app->settings.developer_mode;
+            model.input_note = player_app_input_files_note(app, game->disc_id);
+            model.import_line = player_ui_import_line(app);
             /* A game with a package keeps the button, or a newer build could never come in
                (#5524): the file goes to the inbox, whose notice then offers Replace and play. */
             {
@@ -6534,7 +6608,7 @@ bool player_ui_nk_render(PlayerUiNk *player, PlayerApp *app,
             player_ui_input_guide(&model.input_guide,
                                   player->titles[index].build_preflight_message[0] != '\0'
                                       ? player_app_package_build_input(app, index) : NULL,
-                                  player->title_input_summary,
+                                  model.host, player->title_input_summary,
                                   sizeof(player->title_input_summary));
             model.startup_stop = app->is_game_running && app->startup_stop[0] &&
                 player_app_find_built_game(app, app->launch_session.disc_id, app->running_iso_path) == index

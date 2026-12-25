@@ -403,7 +403,8 @@ decode falls back to the project-drawn geometric form, which tests and SDL-free 
   key, click, wheel notch or pad press, or a pad that connects, ends touch; the system's Back leaves the active
   input as it is. A press the player answers before the launcher sees it, such as Esc leaving Settings or Start in
   the library, ends touch too (`player_ui_nk_note_host_press`, #4629); keys typed into the find box or the nickname
-  editor do not.
+  editor do not. The pause menu follows the same rule, and starts with touch when the game's last press was a finger's
+  (`nk_overlay_host_opened_by_touch`), so its bar offers RESUME or BACK to tap (#5924).
 - A pad that connects switches the set at once; when it disconnects the set falls back to another connected pad or
   to the keyboard. Pointer motion alone never switches.
 
@@ -611,12 +612,13 @@ QUIT ends the launcher as its Back did before. Prompt bar: MOVE, SELECT, CANCEL.
 
 ### Add this game build? (built)
 
-On Android, Import and play and Replace and play ask first, once for each build they add, because it contains a
-program. The Stop game card's shape again: the title "Add this game build?", one `BODY_S` line in `paper` ("It contains
-a program that will run on this device. Only add files you exported from your own computer."), then CANCEL (the first
-focus) and ADD, neither of them a danger or primary button. Back is CANCEL, and so is a press that begins and ends
-beside the card, between the two bars. The question goes when its game leaves the library or another card opens. PLAY of
-an installed build never asks, and no setting turns the question off. Prompt bar: MOVE, SELECT, CANCEL.
+On Android the app asks before it adds a game build, once for each import, because the build is a program. Choose
+exported file asks once a file is picked, before it is read, and the import that follows asks no second time; for a
+build copied over by hand, Import and play and Replace and play ask. The Stop game card's shape again: the title "Add
+this game build?", one `BODY_S` line in `paper` ("It is a program. Only add it if you made it yourself."), then
+CANCEL (the first focus) and ADD, neither of them a danger or primary button. Back is CANCEL, and so is a press that
+begins and ends beside the card, between the two bars. The question goes when its game leaves the library or
+another card opens. PLAY of an installed build never asks, and no setting turns the question off. Prompt bar: MOVE, SELECT, CANCEL.
 
 ### Tell me when a newer version is out? (built)
 
@@ -1323,7 +1325,8 @@ Drawn by the runtime over the frozen game frame under the `scrim` while the game
 starts what the ZIP holds and what it leaves out. The ZIP uses a limited list of inputs and redacts known names
 and common path shapes, not every private detail. The card previews a limited list with a count of the remaining
 entries and reminds the user that GitHub issues are public. Creating the ZIP does not upload it. Its result line is `ready` when the report is written and `warning` when it
-could not be written or Python is missing, and the warning names what to run instead.
+could not be written or Python is missing, and the warning names what to run instead. On Android the page has neither
+the list nor the ZIP: a sentence, the log's last eight lines in a box, and COPY DETAILS (primary) and BACK.
 
 **Wording rules** written down today: say what happened in plain words, then what to do; name the recovery action
 on its button; say what is sent and what is not; describe what the build does, never what it may do later

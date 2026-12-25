@@ -2901,6 +2901,32 @@ int sdl3vk_touch_pad_setting(const char *value) {
     return !(value && (strcmp(value, "0") == 0 || SDL_strcasecmp(value, "off") == 0));
 }
 
+/* What the person last pressed something with. Android's own Back is a gesture or a system
+ * button, so it says nothing about a keyboard. */
+#if defined(__ANDROID__)
+static int             s_last_input_touch = 1;   /* a phone, before its first press */
+#else
+static int             s_last_input_touch;
+#endif
+
+static void last_input_note(const SDL_Event *ev) {
+    switch (ev->type) {
+    case SDL_EVENT_FINGER_DOWN:
+        if (ev->tfinger.touchID != SDL_MOUSE_TOUCHID && ev->tfinger.touchID != SDL_PEN_TOUCHID)
+            s_last_input_touch = 1;
+        break;
+    case SDL_EVENT_KEY_DOWN:
+        if (ev->key.key != SDLK_AC_BACK) s_last_input_touch = 0;
+        break;
+    case SDL_EVENT_MOUSE_BUTTON_DOWN:
+        if (ev->button.which != SDL_TOUCH_MOUSEID && ev->button.which != SDL_PEN_MOUSEID)
+            s_last_input_touch = 0;
+        break;
+    case SDL_EVENT_GAMEPAD_BUTTON_DOWN: s_last_input_touch = 0; break;
+    default: break;
+    }
+}
+
 /* The touch pad's setting (#4211), read when the window opens: off turns the routing off, and
  * with it the drawing. */
 static void touch_apply_setting(void) {
@@ -3145,6 +3171,7 @@ static void poll_input_on_this_stack(void *arg) {
     pump_begin();
     sdl3vk_refresh_cutout();
     while (SDL_PollEvent(&ev)) {
+        last_input_note(&ev);   /* before Android's Back reads as Esc */
         back_key_as_escape(&ev);
         if (ev.type == SDL_EVENT_WINDOW_FOCUS_LOST) osk_key_reset();
         /* Device bookkeeping and quit are the window's own, claimed or not. */
@@ -3564,6 +3591,7 @@ uint32_t sdl3vk_consume_button_pulses(void) {
 void sdl3vk_analog(uint8_t *lx, uint8_t *ly) { if (lx) *lx = s_lx; if (ly) *ly = s_ly; }
 int  sdl3vk_pad_present(void) { return s_pad_present; }
 uint32_t sdl3vk_pad_in_use(void) { return s_pad ? (uint32_t)SDL_GetGamepadID(s_pad) : 0u; }
+int  sdl3vk_last_input_touch(void) { return s_last_input_touch; }
 
 uint32_t sdl3vk_take_pad_pulses(void) {
     uint32_t pulses = s_pad_pulse;
