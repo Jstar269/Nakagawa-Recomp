@@ -1020,9 +1020,10 @@ texture cache, per-draw state template, filtering and blend cases against the so
 run's exit 77 also fails it, and so does a `dst-read mutant N: SKIP` line in its log (audit
 2026-11-17 F-1cbdad44). The recipe passes two kinds of SKIP with the step still green: the
 gpu-timestamps legs (its own and the twin's) and `ge-first-bad-draw-selftest` (`GE_FBD_SKIP_STATUS=0`).
-Eleven of its legs (`--validation`: rtt-vram-view, rtt-below-rows, rtt-depth-alias at scales 1 and 4, snapshot rtt-palette, the 4x
-snapshot points leg, submit-batch at scale 1 and with the native twin at 4x (#3559), the dst-read and logic-op
-cells on the snapshot path with the native twin, and target-image-fail for #3783) run under the
+Eighteen of its legs (`--validation`: rtt-vram-view, fb-address-switch, rtt-below-rows, rtt-depth-alias at scales 1
+and 4, snapshot rtt-palette, the 4x snapshot points leg, depth-small-access at 4x with the native twin, submit-batch at
+scale 1 and with the native twin at 4x (#3559), live-scale twice, live-scale-owed, the dst-read and logic-op cells on the
+snapshot path with the native twin, target-image-fail for #3783, tex-evict-draw and tex-evict-submit-fail) run under the
 validation layer with synchronization validation, and an error the layer reports fails the leg (#3479). They would print a SKIP line without the layer, but the capture selftest's step before
 this one fails without it. The submit-batch leg with the native twin fails unless the case records twin ops, and on a
 device that refuses the twin it prints a SKIP line and checks nothing, so it never passes as an authentic-only run.
