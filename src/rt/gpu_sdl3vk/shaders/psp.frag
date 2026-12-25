@@ -36,6 +36,7 @@ layout(location = 3) noperspective in vec4  v_color;
 layout(location = 4) flat in uvec4 v_uvbox;  /* raw bits: edge clamp range (ge_gpu.c uv_edge_axis), or a
                                                 triangle's level of detail (ge_gpu.c tri_lod_box) */
 layout(location = 6) flat in vec2 v_vtxa;    /* vertex A of that triangle, in guest pixels */
+layout(location = 5) noperspective in vec3 v_highlight;   /* ge.c GeVtx::highlight, 0 for most draws */
 
 #ifndef SR_DST_INTERLOCK
 layout(location = 0) out vec4 o_color;
@@ -519,6 +520,11 @@ void main() {
             }
             col = vec4(min(rgb, vec3(255.0)), min(al, 255.0));
         }
+
+        /* The highlight LIGHTMODE 1 keeps apart is added to the texture function's result (ge.c
+         * shade()): an interpolated value truncated to a whole number, as ge.c's is, with room for
+         * the interpolation of a constant to land a hair below it. */
+        col.rgb = min(col.rgb + floor(v_highlight * 255.0 + vec3(1.0 / 64.0)), vec3(255.0));
 
         /* Alpha test (func order matches ge.c alpha_test). */
         int at = pc.cfg.y, afunc = at & 7;

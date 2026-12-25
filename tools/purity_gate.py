@@ -96,44 +96,8 @@ ALLOWLIST: tuple[Allowed, ...] = (
             "CWCheat written for any game counts that game's image from (#2639); the same "
             "for every title, and used only to move a cheat's address with an image the host "
             "loaded somewhere else"),
-    Allowed("src/rt/ge.c", 0x09D517ED, 1,
-            "GE_POW_TH word: the high half of -log2 of a ge_powf reciprocal in Q63, a "
-            "number of the power function's log table, not an address"),
-    Allowed("src/rt/ge.c", 0x09E6809E, 1,
-            "GE_POW_EL word: the low half of 2^(j/64) in Q63, a number of ge_powf's "
-            "exponent table, not an address"),
-    Allowed("src/rt/gpu_sdl3vk/psp_tnl_vert.inc", 0x09D517ED, 1,
-            "the GE_POW_TH word above as a SPIR-V constant in the embedded T&L shader, "
-            "which carries the same ge_powf tables as ge.c"),
-    Allowed("src/rt/gpu_sdl3vk/psp_tnl_vert.inc", 0x09E6809E, 1,
-            "the GE_POW_EL word above as a SPIR-V constant in the embedded T&L shader, "
-            "which carries the same ge_powf tables as ge.c"),
     # Segment-mirror values, reviewed 2026-11-18 when the gate began reading the
     # uncached and kernel mirrors of user RAM.  None is an address.
-    Allowed("src/rt/ge.c", 0xA8E83F58, 1,
-            "GE_POW_R word: 1/m rounded up for one of the 92 mantissa intervals of "
-            "ge_powf's log2, a number, not an address"),
-    Allowed("src/rt/ge.c", 0x89AE408A, 1,
-            "GE_POW_R word: 1/m rounded up for one of the 92 mantissa intervals of "
-            "ge_powf's log2, a number, not an address"),
-    Allowed("src/rt/ge.c", 0x88888889, 1,
-            "GE_POW_R word: 1/m rounded up for one of the 92 mantissa intervals of "
-            "ge_powf's log2, a number, not an address"),
-    Allowed("src/rt/ge.c", 0x88980E80, 1,
-            "GE_POW_EH word: the high half of 2^(j/64) in Q63, a number of ge_powf's "
-            "exponent table, not an address"),
-    Allowed("src/rt/ge.c", 0xA9A15AB4, 1,
-            "GE_POW_EH word: the high half of 2^(j/64) in Q63, a number of ge_powf's "
-            "exponent table, not an address"),
-    Allowed("src/rt/ge.c", 0x496EFD9A, 1,
-            "GE_POW_EL word: the low half of 2^(j/64) in Q63, a number of ge_powf's "
-            "exponent table, not an address"),
-    Allowed("src/rt/ge.c", 0xA93ED337, 1,
-            "GE_POW_EL word: the low half of 2^(j/64) in Q63, a number of ge_powf's "
-            "exponent table, not an address"),
-    Allowed("src/rt/ge.c", 0xA9112489, 1,
-            "GE_POW_EL word: the low half of 2^(j/64) in Q63, a number of ge_powf's "
-            "exponent table, not an address"),
     Allowed("src/rt/h264_mf.c", 0x48EBA18E, 1,
             "first field of the Media Foundation MF_MT_MAJOR_TYPE GUID, a host API "
             "identifier, not a guest address"),

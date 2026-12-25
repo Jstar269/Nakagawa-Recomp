@@ -46652,9 +46652,6 @@ static unsigned gf_run_cells(unsigned *names_ok, unsigned *synced, unsigned char
 /* The PSP-GE-FAMILY-001 cells the software GE is known to draw differently, each with its reason. */
 static const char *const s_gf_known[] = {
     "rg-start",    /* #5717: ge.c ignores a region start that is not 0 (rule: PSP-GE-FAMILY-002) */
-    "ma-ad-lit", "ma-ad-unlit",   /* #5669: the diffuse colour, set last, replaces the ambient one */
-    "ma-upd-none",                /* #5669: MATERIALUPDATE used for vertices without a colour */
-    "sp-two", "sp-two-replace",   /* #5671: the separate highlight is mixed in before the texture */
 };
 
 /* Every PSP-GE-FAMILY-001 cell matches the PSP's window, and the count of pixels outside it, but for

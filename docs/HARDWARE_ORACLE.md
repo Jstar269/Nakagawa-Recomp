@@ -1487,7 +1487,13 @@ One console is one data point; see §11. Nothing here closes issue #70
   - *k = 1 is exact.* Each of the 272 pixels is round(255 z).
   - *k >= 2 is an approximation.* The pixel never decreases as z rises, is at most 0.5 above 255 z^k (computed
     on the host in double precision) and up to 16 (k 2) to 30 (k 128) below it, so the GE does not compute a
-    correctly rounded power.
+    correctly rounded power. The formula comes from a public PSP recording, pspautotests
+    `gpu/lighting/specular`: exp2(k log2 z), with log2 and exp2 each a straight line between powers of two,
+    and k cut to the top 4 bits of its mantissa. `ge_light_pow` in `src/rt/ge.c` computes it. It gives all 32
+    recorded values, in their steps of four. The cut is stated by the recording's source; its values do not tell
+    a cut k from an uncut one, and every k of `ge-light` fits in 4 bits, so no recorded value shows it. Against
+    these cells it is up to 16 (k 2) to 28 (k 128) below and, at k 3.5, up to 1.6 above, so a unit or two of
+    the PSP's rounding is still unexplained.
 
   `ge-clut-mip` (#2031): a four-level indexed texture whose level-L texel in column x holds index
   base + 4 L + (x & 3), drawn at a constant level, through a CLUT whose entry k names k and the load it came
@@ -1857,10 +1863,10 @@ One console is one data point; see §11. Nothing here closes issue #70
   what a PSP does there is not measured (#5832).
 
   The native selftest runs the lists of PSP-GE-FAMILY-001, -002 and -003 through the software renderer and names each cell
-  that differs from the PSP with its issue: 6 of 95, 14 of 78 and none of 48. `gpu_coherence_selftest --case psp-family`
-  runs the same 221 lists through the Vulkan renderer at render scale 1. Of the 201 that the software renderer draws as
-  the PSP does, 191 are drawn on the GPU and equal the PSP, 9 draw nothing on either, and `sp-one` is 1 off in a colour
-  field. The other 20 agree with the software renderer within 2 per field.
+  that differs from the PSP with its issue: 1 of 95, 14 of 78 and none of 48. `gpu_coherence_selftest --case psp-family`
+  runs the same 221 lists through the Vulkan renderer at render scale 1. Of the 206 that the software renderer draws as
+  the PSP does, 195 are drawn on the GPU and equal the PSP, 9 draw nothing on either, and `sp-one` and `sp-two` are 1 off
+  in a colour field. The other 15 agree with the software renderer within 2 per field.
 
 - **PSP-3000 runs of `ge-family` (2026-12-23 UTC)**: one PSP-3000, XMB context, system software 6.61
   (operator-declared; PSPLink `pspver` reports 6.6.0), PSPLink v3.2.1, custom firmware ARK-5 5.2.0
