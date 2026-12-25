@@ -1919,16 +1919,28 @@ NkPbpHomebrewUnread nk_pbp_homebrew_unread_folder(const char *iso_path, const ch
         scan.folders == 1u)
         snprintf(folder, folder_size, "%s", scan.name);
     if (folder[0] != '\0') return NK_PBP_HB_UNREAD_NAMED;
-    /* No name is left. Every start records what it puts on a Memory Stick, so an import with its
-       image and without that record never played from a folder there. */
+    /* No name is left. */
     if (hb_state(seeded) != HB_MISSING || hb_state(record_path) != HB_MISSING ||
         hb_state(root) != HB_MISSING)
         return NK_PBP_HB_UNREAD_ANY;
-    /* A removal that could not write the library afterwards leaves an entry whose folder in discs/
-       is gone. Where a folder that is gone was can't be told, so it may have been an import's. */
-    return hb_image_is_homebrew(iso_path) == -1 && hb_parent(iso_path, discs, sizeof(discs)) &&
+    /* A removal that stopped can leave the image alone, or an entry whose folder in discs/ is
+       gone. Where a folder that is gone was can't be told, so it may have been an import's. A
+       program added before Nakagawa kept such a folder looks the same as the first. */
+    return hb_image_is_homebrew(iso_path) != 0 && hb_parent(iso_path, discs, sizeof(discs)) &&
            (hb_state(discs) == HB_MISSING || hb_image_in_data(discs)) ? NK_PBP_HB_UNREAD_ANY
                                                                       : NK_PBP_HB_UNREAD_NONE;
+}
+
+bool nk_pbp_homebrew_record_name(const char *iso_path, char *out, size_t out_size)
+{
+    char root[HB_PATH_MAX], record[HB_PATH_MAX];
+    const char *leaf;
+    int n;
+    if (!nk_pbp_homebrew_view_root(iso_path, root, sizeof(root)) ||
+        !hb_record_path(root, record, sizeof(record))) return false;
+    leaf = strrchr(record, nk_platform_path_separator());
+    n = snprintf(out, out_size, "%s", leaf != NULL ? leaf + 1 : record);
+    return n > 0 && (size_t)n < out_size;
 }
 
 bool nk_pbp_homebrew_import_present(const char *iso_path)
