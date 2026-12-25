@@ -5,6 +5,8 @@
 
 #define _CRT_RAND_S /* rand_s, for nk_platform_random_bytes */
 
+#include <errno.h>
+#define NK_PLATFORM_MOVE_WAIT
 #include "nk_platform.h"
 #if defined(NK_PLAYER_STATE_TEST_SEAMS)
 #include "nk_launch.h"
@@ -19,10 +21,10 @@
 #include <shlobj.h>
 #include <objbase.h>
 #include <ctype.h>
-#include <errno.h>
 #include <fcntl.h>
 #include <io.h>
 #include <process.h>
+#include <stdatomic.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -112,29 +114,48 @@ int nk_rename_noreplace_utf8(const char *from, const char *to) {
     return error == ERROR_ALREADY_EXISTS || error == ERROR_FILE_EXISTS ? 1 : -1;
 }
 
-/* The last error is the last try's, for a caller that names it. */
-static int move_wait(const char *from, const char *to, int (*move)(const char *, const char *)) {
-    const ULONGLONG start = GetTickCount64();
-    for (;;) {
-        SetLastError(ERROR_SUCCESS);
-        const int moved = move(from, to);
-        const DWORD error = GetLastError();
-        if (moved != -1 || (error != ERROR_ACCESS_DENIED && error != ERROR_SHARING_VIOLATION &&
-                            error != ERROR_LOCK_VIOLATION) ||
-            GetTickCount64() - start >= 3000u) {
-            SetLastError(error);
-            return moved;
-        }
-        Sleep(50);
-    }
+#if defined(NK_PLAYER_STATE_TEST_SEAMS)
+bool (*g_nk_platform_test_move_held)(const char *from, const char *to, uint64_t now_ms);
+uint64_t g_nk_platform_test_move_clock_ms;
+#endif
+
+static atomic_bool s_move_waits_ended;
+
+void nk_platform_end_move_waits(bool end) { atomic_store(&s_move_waits_ended, end); }
+
+static bool move_waits_ended(void) { return atomic_load(&s_move_waits_ended); }
+
+static uint64_t move_clock_ms(void) {
+#if defined(NK_PLAYER_STATE_TEST_SEAMS)
+    if (g_nk_platform_test_move_held) return g_nk_platform_test_move_clock_ms;
+#endif
+    return GetTickCount64();
 }
 
+static int move_try(const char *from, const char *to, int (*move)(const char *, const char *), bool *held) {
+    SetLastError(ERROR_SUCCESS);
+    const int moved = move(from, to);
+    const DWORD error = GetLastError();
+    *held = moved == -1 && (error == ERROR_ACCESS_DENIED || error == ERROR_SHARING_VIOLATION ||
+                            error == ERROR_LOCK_VIOLATION);
+    return moved;
+}
+
+/* No program that works needs this long. */
+#define MOVE_WAIT_MS 3000u
+
 int nk_rename_wait_utf8(const char *from, const char *to) {
-    return move_wait(from, to, nk_rename_noreplace_utf8);
+    NkMoveWait wait = {MOVE_WAIT_MS, false};
+    return move_wait(from, to, nk_rename_noreplace_utf8, &wait);
 }
 
 int nk_replace_wait_utf8(const char *from, const char *to) {
-    return move_wait(from, to, nk_rename_utf8);
+    NkMoveWait wait = {MOVE_WAIT_MS, false};
+    return move_wait(from, to, nk_rename_utf8, &wait);
+}
+
+int nk_rename_locked_within_utf8(const char *from, const char *to, NkMoveWait *wait) {
+    return move_wait(from, to, nk_rename_noreplace_locked_utf8, wait);
 }
 
 bool nk_platform_file_exists(const char *path) {
