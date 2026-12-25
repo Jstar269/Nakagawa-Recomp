@@ -140,8 +140,9 @@ HANDLER_METADATA: dict[str, HandlerMetadata] = {
     },
     "h_RotateThreadReadyQueue": {
         "status": "partial",
-        "limitation": "rotates the cyclic slot-order ready queue of one priority (0 selects the caller's priority) and yields when the caller leads that queue; no range-error code is returned for an out-of-range priority because none is sourced, and ordering relative to threads that become ready after the rotation is not hardware measured",
+        "limitation": "moves the head of one priority's first-in, first-out ready queue to its back (0 selects the caller's priority) and yields when the caller leads that queue; the three recorded pspautotests readyqueue.expected cells are reproduced, and a rotation made while dispatch or interrupts are suspended, which puts the caller at the back when it is next interrupted, is not measured",
         "evidence": [
+            "tests/native/hle_thread_selftest.c:test_ready_queue_recorded_orders",
             "tests/native/hle_thread_selftest.c:test_rotate_ready_queue_selection_order",
             "tests/native/hle_thread_selftest.c:test_rotate_equal_priority_yields_to_peers",
             "tests/native/sched_selftest.c:test_rotate_ready_queue_moves_head_behind_peers",
@@ -2128,7 +2129,7 @@ HANDLER_METADATA: dict[str, HandlerMetadata] = {
         "evidence": [
             "docs/HARDWARE_ORACLE.md (Kernel-object semantics, PSP-B3-01: blocked receiver is served directly by a sender)",
         ],
-        "limitation": "the cited cell covers a blocked receiver served by a sender; empty/short receive result sizes, invalid pointers, timeout precedence, and multiple-receiver ordering are not established",
+        "limitation": "the cited cell covers a blocked receiver served by a sender; the order of several waiting receivers follows PSPAutotests tests/threads/msgpipe/receive.expected, recorded on a PSP; empty/short receive result sizes, invalid pointers, and timeout precedence are not established",
     },
     "h_ReferEventFlagStatus": {
         "status": "partial",
@@ -2165,7 +2166,7 @@ HANDLER_METADATA: dict[str, HandlerMetadata] = {
         "evidence": [
             "docs/HARDWARE_ORACLE.md (Kernel-object semantics, PSP-B3-01: no-room, oversize, and blocked-receiver message-pipe cells)",
         ],
-        "limitation": "the cited cells cover no-room refusal, oversize refusal, and a receiver served by a sender; result-size pointers, timeout behavior, multi-waiter ordering, and all mode/error-precedence combinations are not established",
+        "limitation": "the cited cells cover no-room refusal, oversize refusal, and a receiver served by a sender; the order of several waiting senders follows PSPAutotests tests/threads/msgpipe/send.expected and data.expected, recorded on a PSP, but which waiting sender goes on when a receive makes room that only a later one fits is inferred from the order recorded for arrivals; result-size pointers, timeout behavior, and all mode/error-precedence combinations are not established",
     },
     "h_SetEventFlag": {
         "status": "partial",
@@ -2181,7 +2182,7 @@ HANDLER_METADATA: dict[str, HandlerMetadata] = {
             "docs/HARDWARE_ORACLE.md (PSP-B1-01: semaphore signal count boundaries)",
             "docs/HARDWARE_ORACLE.md (PSP-WAIT-001: sema-signal-before-deadline-late-dispatch)",
         ],
-        "limitation": "the cited cells cover selected count boundaries and waking a waiter; invalid output pointers, negative-count ranges outside the tested values, and multi-waiter ordering are not established",
+        "limitation": "the cited cells cover selected count boundaries and waking a waiter; the order of several waiters follows PSPAutotests tests/threads/scheduling/readyqueue.expected, recorded on a PSP; invalid output pointers, negative-count ranges outside the tested values, and a signal that a later FIFO waiter could take and the first cannot, are not established",
     },
     # Route-A batch 6: these remaining kernel wait/transfer rows have direct
     # cells, but their unmeasured argument and ordering branches stay partial.
@@ -2234,7 +2235,7 @@ HANDLER_METADATA: dict[str, HandlerMetadata] = {
             "docs/HARDWARE_ORACLE.md (PSP-WAIT-001: semaphore signal/cancel before deadline and late dispatch)",
             "docs/HARDWARE_ORACLE.md (Kernel-object semantics, PSP-B1-01: semaphore count and wait results)",
         ],
-        "limitation": "the cited cells cover selected count, signal/cancel, and timeout outcomes; invalid timeout pointers, negative counts, general multi-waiter ordering, and all error-precedence cases are not established; the time left written back after a satisfied timed wait is PPSSPP-derived, not PSP-measured",
+        "limitation": "the cited cells cover selected count, signal/cancel, and timeout outcomes; the arrival order on a FIFO semaphore follows PSPAutotests tests/threads/semaphores/fifo.expected, recorded on a PSP; invalid timeout pointers, negative counts, an arrival on a priority semaphore (attribute 0x100) that others wait on, and all error-precedence cases are not established; the time left written back after a satisfied timed wait is PPSSPP-derived, not PSP-measured",
     },
     "h_WakeupThread": {
         "status": "partial",

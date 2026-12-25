@@ -197,16 +197,20 @@ of its own for a thread.
 
 ### 3.2 Priority selection and preemption
 
-Strict priority wins; equal priority rotates fairly; a sleeping, blocked,
-or dormant thread never wins over a ready one; a running thread that
+Strict priority wins; ready threads of equal priority run first in, first
+out: a thread that becomes ready goes behind them, one that a stronger
+thread interrupted goes on first (PSP-recorded, pspautotests
+`tests/threads/scheduling/readyqueue.expected` and
+`vblankwake.expected`, #5644); a sleeping, blocked, or dormant thread never wins over a ready one; a running thread that
 becomes non-runnable loses the CPU at the next boundary [C5], [C7]. An
 expired timed wait promotes its thread into strict-priority contention
 rather than granting the CPU directly [C5]. Retail firmware's allocator
 mutations assume interrupt suspension also suppresses preemption on the
 single CPU [C1]. The timeslice quantum itself is a project decision
-(internal pacing, not PSP truth); what is normative is fairness (no ready
-thread starves while a lower-or-equal peer spins) and the inert-when-off
-rule from §1 [C1], [C5].
+(internal pacing, not PSP truth): its end is a scheduler boundary, where time
+passes and interrupts are delivered. It is not a turn: a thread that spins
+keeps the CPU from its equals, as on a PSP (#5644), and only a stronger ready
+thread takes over. The inert-when-off rule from §1 is normative [C1], [C5].
 
 ### 3.3 UIDs
 
@@ -317,7 +321,9 @@ file touching only what a real branch-and-link sets; the full pre-call
 snapshot is restored on return; callee-saved state and the guest stack are
 the callback's own prologue/epilogue responsibility per the MIPS calling
 convention [C11]. A callback returning nonzero is automatically deleted
-[C6], [C5]. A sleeping callback-wait consumes a wake banked during dispatch;
+[C6], [C5]. A callback notified while its thread waits runs before that wait
+returns, also when the wait is completed before the thread runs again.
+A sleeping callback-wait consumes a wake banked during dispatch;
 dispatch reports the total serviced count; notifying a non-waiting thread
 is a no-op [C5]. The existing header comment cites an emulator
 implementation for the argument order — this spec replaces that citation
@@ -550,7 +556,7 @@ rationale, per the reading rule in §0.
 | `sched_release_thread_delay` | §3.5 | `sceKernelReleaseWaitThread` on a thread that is in its own delay, the case `sched_wake_one_object_waiter_with_result` does not reach because a delay waits on no object. When the named thread is live, is waiting in a delay, and took that delay through `sched_delay_thread_current`, the delay ends now: `result` is attached for the delayed call to return, and the thread becomes ready and contends by priority (§3.2). The entry point does not switch threads itself; its caller yields. Returns 1. For an unknown or deleted thread, a thread in any other state, or a delay the runtime took inside another call, it returns 0 and changes nothing. Project decision under the limited second tier of `AGENTS.md` §7, PPSSPP-derived, not PSP-measured: hrydgard/ppsspp 3bc60270eae3069f13dfbfdb7292a7e1375de6f6, `Core/HLE/sceKernelThread.cpp`, where `sceKernelReleaseWaitThread` resumes a `WAITTYPE_DELAY` wait with the release-wait error; a PSP measurement of the same call supersedes it. The `hle-thread-selftest` target (§8) asserts the release, the result the delayed call returns, and that a runtime-internal delay is left alone. |
 | `sched_set_current_wait_kind` | §3.5 | Latches the PSP wait-type value reported for the calling thread before it blocks. It neither blocks nor wakes anything [C6]. |
 | `sched_wait_begin` | §3.5 | Opens a wait invocation on `object`. A timed wait passes an absolute deadline built with `sched_vtime_deadline_after` (§3.4); an untimed wait passes zero and selects no timeout through the `timed` argument of `sched_wait_block`. The detach hook is the object's policy and must not preempt during owner teardown (`recomp.h`). Returns the handle, or zero when none can be allocated [C1], [C5]. |
-| `sched_wait_block` | §3.5 | Parks the calling thread on the handle until it is notified or, when `timed` is set, until `remaining` guest microseconds have passed. `remaining` is the caller's difference between the deadline and the current guest time (§3.4). Returns nonzero when the wait ended by timeout [C5]. |
+| `sched_wait_block` | §3.5 | Parks the calling thread on the handle until it is notified or, when `timed` is set, until `remaining` guest microseconds have passed. `remaining` is the caller's difference between the deadline and the current guest time (§3.4). Returns nonzero when the wait ended by timeout [C5]. When a callback notification ended the park and the wait was completed before the thread ran again, the pending callbacks run before it returns (§3.8). |
 | `sched_wait_callback` | §3.8 | Sets the callback-parked state of a wait invocation when `active` is nonzero and clears it when zero. Only the innermost block attaches to the thread; callback-parked parents stay live [C5]. |
 | `sched_wait_state` | §3.5 | Reports the handle's `SrWaitState` and owning UID. Returns nonzero for a live handle and zero for a stale or foreign one; a stale handle is refused and never applied to another waiter [C3]. |
 | `sched_wait_notify` | §3.5 | Records a notification on a live handle. A notification does not grant the object. Returns nonzero when a notification was recorded [C5]. |
@@ -580,6 +586,7 @@ rationale, per the reading rule in §0.
 | `sched_thread_set_gp` | §3.1 | Sets the thread's initial `$gp`, which the scheduler installs before the guest entry runs and again when a dormant thread starts. Used for runtime-placed module entry points. Project decision; the register value comes from the loaded image. |
 | `sched_module_range_busy` | §3.1 | Reports whether a READY or RUNNING thread (except `ignored_uid`) has a continuation PC or return address inside `[start, end)`. WAIT threads do not keep a module image alive: PSP-3000 issue #1106 measured that module-owned waiters may remain blocked after unload. Project decision: refusing an executing continuation is a named synthetic safety rule, not measured PSP error behavior. |
 | `sched_set_thread_exit_hook` | §3.1 | Installs the scheduler-owned callback invoked after a thread object is removed. It is used to finish deferred self-stop/unload cleanup after the caller can no longer execute in its module image. Project decision; the callback does not run guest code. |
+| `sched_set_wait_expired_hook` | §3.2 | Installs the HLE step called with the object's uid when a timed object wait expires, before any thread runs. A semaphore or message pipe then serves the threads queued behind the expired one (#5642, #5647). It readies threads and never switches or runs guest code. NULL: not called. Project decision. |
 | `sched_set_watchdog_describers` | §3.1 | Installs the HLE callbacks the watchdog's thread dump uses to name what a stalled thread waits on: a describer for the kernel object behind an object wait (returns 0 when no object has the uid) and a NID namer. NULL leaves the dump with the scheduler's own fields. Diagnostics only; neither callback changes scheduling or runs guest code. Project decision. |
 | `sched_note_import_return` | §3.1 | Records, on the current thread, the import that just returned, its return value, and how many times in a row it returned that value, for the same dump. Diagnostics only; no scheduling decision reads it. Project decision. |
 | `sched_set_ge_timing_hooks` | §3.6 | Installs the HLE GE completion source: a next-deadline query and a service step the scheduler calls from interrupt service once the deadline is reached. NULL hooks leave the scheduler unchanged. The service step runs the waiting finish callbacks first. The deadline query reports a finish callback that waits for interrupts to be resumed as due at once, and a drawing list's completion time only with `SR_GE_TIMING=1`; otherwise it reports nothing. Project decision (issue #1296); the deadline comes from the GE time model in `src/rt/ge.c`, measured on a PSP-3000 with `CASE=ge-timing`. |
