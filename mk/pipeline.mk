@@ -121,6 +121,13 @@ $(BUILD_DIR)/%.o: src/rt/gpu_sdl3vk/%.c src/rt/recomp.h $(RUNTIME_PROFILE_STAMP)
 $(BUILD_DIR)/%.o: src/core/%.c $(RUNTIME_PROFILE_STAMP)
 	$(CC) $(CFLAGS) $(DEPFLAGS) -c $< -o $@
 
+# A port's own C files (NK_PORT_SOURCES, mk/runtime_sources.mk), one object each.
+define NK_PORT_RULE
+$(BUILD_DIR)/port_$(basename $(notdir $(1))).o: $(1) src/rt/nk_port.h $(RUNTIME_PROFILE_STAMP)
+	$$(CC) $$(CFLAGS) $$(DEPFLAGS) -c $$< -o $$@
+endef
+$(foreach file,$(NK_PORT_FILES),$(eval $(call NK_PORT_RULE,$(file))))
+
 # The xBRZ texture scaler (third_party/xbrz) runs on worker threads in every build: -O2 keeps
 # it about six times faster than -O0, and its output is the same at every level (its selftest
 # checks it against upstream's goldens).
@@ -595,6 +602,6 @@ LIBRARY_OBJS = $(patsubst %.c,%.o,$(wildcard $(BUILD_DIR)/nk_lib_*.c))
 # reported a missing ".../atrac3p" input. GCC reads backslashes in a response file
 # as escapes, so the paths are written with forward slashes; BUILD_DIR is already
 # refused when it contains whitespace, so each object stays one argument.
-LINK_OBJECTS = $(BUILD_DIR)/$(GAME_NAME)_recomp.o $(CHUNK_OBJS) $(LIBRARY_OBJS) $(RT_GE_O) $(RT_OBJS) $(ATRAC3P_OBJS) $(BUILD_DIR)/atrac3p_bridge.o $(TITLE_ICON_OBJ) $(TITLE_ANDROID_OBJ)
+LINK_OBJECTS = $(BUILD_DIR)/$(GAME_NAME)_recomp.o $(CHUNK_OBJS) $(LIBRARY_OBJS) $(RT_GE_O) $(RT_OBJS) $(ATRAC3P_OBJS) $(BUILD_DIR)/atrac3p_bridge.o $(TITLE_ICON_OBJ) $(TITLE_ANDROID_OBJ) $(NK_PORT_OBJS)
 LINK_OBJECTS_RSP = $(BUILD_DIR)/link-objects.rsp
-DEP_FILES = $(patsubst %.o,%.d,$(RT_GE_O) $(RT_OBJS) $(ATRAC3P_OBJS) $(BUILD_DIR)/atrac3p_bridge.o $(PORTABLE_CORE_OBJS) $(LIBCHDR_OBJS) $(CHUNK_OBJS) $(LIBRARY_OBJS) $(BUILD_DIR)/$(GAME_NAME)_recomp.o $(BUILD_DIR)/vfpu_fuzz.o)
+DEP_FILES = $(patsubst %.o,%.d,$(RT_GE_O) $(RT_OBJS) $(ATRAC3P_OBJS) $(BUILD_DIR)/atrac3p_bridge.o $(PORTABLE_CORE_OBJS) $(LIBCHDR_OBJS) $(CHUNK_OBJS) $(LIBRARY_OBJS) $(BUILD_DIR)/$(GAME_NAME)_recomp.o $(BUILD_DIR)/vfpu_fuzz.o $(NK_PORT_OBJS))

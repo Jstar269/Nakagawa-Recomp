@@ -10,6 +10,7 @@
 /* Video: sceMpeg and scePsmf (the PSMF player). Extracted from hle.c on 2026-10-31 (#307). */
 
 #include "hle_internal.h"
+#include "nk_port.h"
 
 #define PSMF_STATUS_INIT 1u
 #define PSMF_STATUS_STANDBY 2u
@@ -452,6 +453,7 @@ void psmf_player_release(SrPsmfPlayer *p) {
     if (p->producer) { sr_psmf_producer_close(p->producer); p->producer = NULL; }
     if (p->h264 >= 0) { sr_h264_destroy(p->h264); p->h264 = -1; }
     psmf_media_reset(p);
+    NK_PORT_EVENT(NK_PORT_PLAYER_DELETED, p->guest, 0u, NULL);
     memset(p, 0, sizeof(*p));
     p->h264 = -1;
 }
@@ -868,6 +870,7 @@ static uint32_t h_PsmfCreate(CpuState *s) {
     p->videoCodec = PSMF_VIDEO_CODEC_AVC;
     p->audioCodec = PSMF_AUDIO_CODEC_ATRAC3PLUS;
     MEM_W32(A0, A0);
+    NK_PORT_EVENT(NK_PORT_PLAYER_CREATED, A0, 0u, NULL);
     sched_delay_current(PSMF_CREATE_DELETE_DELAY_US);
     return 0;
 }

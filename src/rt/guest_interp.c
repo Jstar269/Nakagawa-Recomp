@@ -2,6 +2,7 @@
 // Copyright (C) 2026 the Nakagawa Recomp authors
 
 #include "guest_interp.h"
+#include "nk_port.h"
 
 #include <stdatomic.h>
 #include <stddef.h>
@@ -659,6 +660,7 @@ uint32_t sr_module_code_sync_overlays(uint32_t lo, uint32_t hi) {
             sr_module_code_unbind(code);
             fprintf(stderr, "CODE_OVERLAY_UNBOUND: %s [0x%08" PRIx32 ",0x%08" PRIx32 ")\n",
                     code->name, code->link_low, code->link_high);
+            NK_PORT_EVENT(NK_PORT_CODE_UNBOUND, code->link_low, code->link_high - code->link_low, code->name);
             changed++;
         }
     }
@@ -671,6 +673,7 @@ uint32_t sr_module_code_sync_overlays(uint32_t lo, uint32_t hi) {
         if (result == SR_MODULE_BIND_OK) {
             fprintf(stderr, "CODE_OVERLAY_BOUND: %s [0x%08" PRIx32 ",0x%08" PRIx32 ")\n",
                     code->name, code->link_low, code->link_high);
+            NK_PORT_EVENT(NK_PORT_CODE_BOUND, code->link_low, code->link_high - code->link_low, code->name);
             changed++;
         } else {
             /* Left unbound: a call into its range misses and stops by name. */

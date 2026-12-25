@@ -11,6 +11,7 @@
  * from hle.c on 2026-10-31 (#307). */
 
 #include "hle_internal.h"
+#include "nk_port.h"
 #if defined(__3DS__) && defined(SR_LITE_COMPACT_MEMORY)
 #include "../platform/n3ds/lite_log.h"
 #endif
@@ -1516,6 +1517,7 @@ static uint32_t load_guest_placed_module(const char *file, int required, uint32_
     }
     sr_flight_prx_load(image, 0u, mod->module_start, img.nimp, exported);
     sr_prx_image_free(&img);
+    NK_PORT_EVENT(NK_PORT_MODULE_LOADED, image, span, code->name);
     return 0;
 }
 
@@ -2072,6 +2074,9 @@ static uint32_t h_UnloadModule_Trace(CpuState *s) {
      * be started again, so retiring its exports at stop would be an invented semantic. */
     if (mod->image_base && !another_record_references_image(mod)) {
         unload_prx_image(mod->image_base);
+        if (mod->code)
+            NK_PORT_EVENT(NK_PORT_MODULE_UNLOADED, mod->image_base, mod->image_end - mod->image_base,
+                          mod->code->name);
     }
     retire_loaded_module(mod);
     return 0;

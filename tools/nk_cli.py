@@ -3557,6 +3557,12 @@ def _select_enhancement_package(
             "Unset it; build-package applies a package only through --enhancement-package "
             "or --experimental-60hz."
         )
+    port = package_cache.ambient_port_sources(environment)
+    if port is not None:
+        raise PackageBuildError(
+            f"Build refused: {port} is set. build-package can't put a port's own code into a package "
+            "yet. Build the port with Make, or unset it."
+        )
     package_path = enhancement_package
     shipped = False
     if experimental_60hz and package_path is None:

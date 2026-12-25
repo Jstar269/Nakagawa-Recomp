@@ -949,6 +949,12 @@
         "route"
       ]
     },
+    "PACKAGE_PORT_SOURCES_UNSUPPORTED": {
+      "stage": "package",
+      "in": [
+        "route"
+      ]
+    },
     "PACKAGE_PRIVATE_IDENTITY_PATH": {
       "stage": "package",
       "in": [

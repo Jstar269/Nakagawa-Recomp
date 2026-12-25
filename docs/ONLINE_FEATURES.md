@@ -463,7 +463,9 @@ default 10000).
   answered: a search ends with no room, and a room it wants to open or join ends with an error a second later. A
   message over it says why: "Can't play online. Turn off 60 FPS and cheats for this game, then start it again.
   Online, everyone plays the original game." It shows once per try. Cheats cannot be switched on during an online
-  session, and 60 FPS game logic is chosen only when a game starts. In a room, fast forward's keys and Ace's
+  session, and 60 FPS game logic is chosen only when a game starts. A game built with a
+  [port's own code](PORTING.md#a-ports-own-code) never connects either, and its message says "This version of the game
+  has its own changes. Online, everyone plays the original game." In a room, fast forward's keys and Ace's
   shorter loads do nothing. Playing alone is as before, with Online play turned on too, and picture settings
   (resolution, widescreen, textures, smooth motion, VSync) are not affected. The check runs on the player's own
   device, so a person who changes the program can still cheat, and players on other programs are not checked.

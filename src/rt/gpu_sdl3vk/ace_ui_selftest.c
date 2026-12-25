@@ -51,6 +51,7 @@
 #include "ace_ui.h"
 #if !defined(ACE_UI_SELFTEST_S1)
 #include "../ace.h"
+#include "../nk_port.h"
 #endif
 
 #include "nk_ui_draw.h"
@@ -1930,7 +1931,7 @@ static void cell_notice_every_part(const char *fonts_root) {
  * MUTANT: ACE_UI_HOST_TOAST_LINES 2 -- the message ends in an ellipsis.
  * MUTANT: three lines over the keyboard -- a small window's keyboard leaves the safe area. */
 #if defined(NK_UI_WITH_SDL_TTF)
-static void toast_online_refusal(const NkUiTextBackend *text) {
+static void toast_online_refusal(const NkUiTextBackend *text, const char *refusal) {
     static const struct { int w, h; float scale; } sizes[] = {
         {480, 272, 1.0f}, {640, 480, 1.0f}, {640, 480, 1.5f}, {960, 544, 1.0f}, {960, 544, 1.5f},
         {1280, 720, 1.0f}, {1280, 720, 1.5f}, {1920, 1080, 1.0f}, {1920, 1080, 1.5f},
@@ -1951,7 +1952,7 @@ static void toast_online_refusal(const NkUiTextBackend *text) {
                                                "over the save list"};
             AceUiFrame f = frame_modal(w, h, sizes[s].scale);
             f.host_toast_head = ACE_ONLINE_REFUSED_HEAD;
-            f.host_toast = ACE_ONLINE_REFUSED_TEXT;
+            f.host_toast = refusal;
             f.host_toast_alpha = 1.0f;
             keyboard_open();
             dialog_open_text("Save the game?", 0x10u);
@@ -1963,7 +1964,7 @@ static void toast_online_refusal(const NkUiTextBackend *text) {
             const NkUiDrawList *list = build(ui, &f, &density);
             const int safe = (int)(16.0f * density) - 1;
             int chip[4] = {0, 0, 0, 0}, words[4] = {0, 0, 0, 0}, other[4] = {0, 0, 0, 0};
-            char head[64] = "", joined[sizeof ACE_ONLINE_REFUSED_TEXT + 8u] = "";
+            char head[64] = "", joined[sizeof ACE_ONLINE_REFUSED_TEXT + 8u] = "";   /* the longer of the two */
             CHECK(list && element_bounds(list, ACE_UI_ID_HOST_TOAST, chip) && chip[0] >= safe &&
                       chip[1] >= safe && chip[2] <= w - safe && chip[3] <= h - safe,
                   "%dx%d@%.2f: the online refusal %s leaves the safe area: %d,%d-%d,%d", w, h, scale,
@@ -1973,7 +1974,7 @@ static void toast_online_refusal(const NkUiTextBackend *text) {
                              sizeof head, w, h);
             const int lines = chip_words(list, ACE_UI_ID_HOST_TOAST_TEXT, ACE_UI_HOST_TOAST_LINES,
                                          "online refusal", text, words, joined, sizeof joined, w, h);
-            const int whole = strcmp(joined, ACE_ONLINE_REFUSED_TEXT) == 0;
+            const int whole = strcmp(joined, refusal) == 0;
             CHECK(strcmp(head, ACE_ONLINE_REFUSED_HEAD) == 0 && box_inside(words, chip) &&
                       (under == 1 || under == 3 ? lines == ACE_UI_HOST_TOAST_LINES_SHORT : whole),
                   "%dx%d@%.2f: the online refusal %s reads \"%s\" over \"%s\" on %d line(s)", w, h, scale,
@@ -1994,7 +1995,8 @@ static void cell_toast_online_refusal(const char *fonts_root) {
     NkUiTtf *ttf = fonts_root ? fonts_open(fonts_root) : NULL;
     if (ttf) {
         NkUiTextBackend text = nk_ui_ttf_backend(ttf);
-        toast_online_refusal(&text);
+        toast_online_refusal(&text, ACE_ONLINE_REFUSED_TEXT);
+        toast_online_refusal(&text, NK_PORT_ONLINE_REFUSED_TEXT);   /* a port's own code (#3400) */
         nk_ui_ttf_destroy(ttf);
     }
 #else

@@ -219,6 +219,38 @@ ifeq ($(LITE_PROFILE),1)
 override CFLAGS += -DSR_LITE_PROFILE
 endif
 
+# A port's own code (#3400; docs/PORTING.md, "A port's own code"): NK_PORT_SOURCES lists C files of
+# the port, from anywhere, and NK_PORT_API the version of src/rt/nk_port.h they were written for. They
+# are compiled with the runtime's flags and linked into the title's executable. Empty by default, and
+# then the build is what it is without these lines. NK_PORT_CHECK=1 is for the port's author: the
+# build stops a listener that writes to guest memory. Checked here, before anything is compiled.
+NK_PORT_API_VERSION := 1
+NK_PORT_SOURCES ?=
+NK_PORT_API ?=
+NK_PORT_CHECK ?= 0
+NK_PORT_FILES := $(subst \,/,$(strip $(NK_PORT_SOURCES)))
+NK_PORT_OBJS :=
+ifneq ($(NK_PORT_FILES)$(strip $(NK_PORT_API)),)
+ifeq ($(NK_PORT_FILES),)
+$(error NK_PORT_SOURCES_MISSING: NK_PORT_API is set, but NK_PORT_SOURCES names no file)
+endif
+ifneq ($(strip $(NK_PORT_API)),$(NK_PORT_API_VERSION))
+$(error NK_PORT_API_MISMATCH: the port asks for NK_PORT_API '$(strip $(NK_PORT_API))' and this Nakagawa offers $(NK_PORT_API_VERSION); see src/rt/nk_port.h)
+endif
+$(foreach file,$(NK_PORT_FILES),$(if $(filter %.c,$(file)),,$(error NK_PORT_SOURCE_NOT_C: '$(file)' in NK_PORT_SOURCES is no .c file)))
+$(foreach file,$(NK_PORT_FILES),$(if $(wildcard $(file)),,$(error NK_PORT_SOURCE_NOT_FOUND: '$(file)' in NK_PORT_SOURCES does not exist. A path with a space can't be listed; use a relative path)))
+NK_PORT_STEMS := $(basename $(notdir $(NK_PORT_FILES)))
+ifneq ($(words $(sort $(NK_PORT_STEMS))),$(words $(NK_PORT_STEMS)))
+$(error NK_PORT_SOURCES_SAME_NAME: two files in NK_PORT_SOURCES have the same name; each needs its own: $(NK_PORT_FILES))
+endif
+override CFLAGS += -DNK_PORT_API=$(NK_PORT_API_VERSION)
+ifeq ($(NK_PORT_CHECK),1)
+override CFLAGS += -DNK_PORT_CHECK
+endif
+RT_SRCS += src/rt/nk_port.c
+NK_PORT_OBJS := $(addprefix $(BUILD_DIR)/port_,$(addsuffix .o,$(NK_PORT_STEMS)))
+endif
+
 RT_OBJS   := $(addprefix $(BUILD_DIR)/,$(notdir $(RT_SRCS:.c=.o)))
 RT_OBJS    += $(H264_SUB_OBJS)
 ifeq ($(VERIFY),1)

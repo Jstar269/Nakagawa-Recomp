@@ -265,6 +265,59 @@ If VFPU instructions produce wrong results:
 - **Vulkan renderer** (`SR_GPU_GE=1`): faster but may have rendering bugs.
 - Capture PPM snapshots with `SR_FBSNAP=<N>` from both and diff them with `tools/ppmdiff.py`.
 
+## A port's own code
+
+A port of one game can add its own C files to the build without changing a file of this repository
+([#3400](https://github.com/Jstar269/nakagawa-recomp/issues/3400)). Two Make variables, on the line of
+[Step 5](#step-5-build):
+
+```bash
+make GAME_NAME=mygame GAME_ELF=... GAME_BASE=... GAME_ENTRY=... \
+    NK_PORT_API=1 NK_PORT_SOURCES="../my-port/start.c ../my-port/movies.c"
+```
+
+- `NK_PORT_SOURCES` lists the C files, from anywhere. They are compiled with the runtime's flags and linked into the
+  game's executable. Each needs a file name of its own, and a path can't hold a space.
+- `NK_PORT_API` is the version of [`src/rt/nk_port.h`](../src/rt/nk_port.h) the files were written for. The build stops
+  before it compiles anything when this Nakagawa offers another one, or when a file is missing.
+
+One of the files defines `nk_port_start`. It runs once, right before the game's first thread, and never in a run that
+starts no game:
+
+```c
+#include "nk_port.h"
+#include <stdio.h>
+
+static void heard(const NkPortEvent *event, void *user) {
+    (void)user;
+    if (event->kind == NK_PORT_MOVIE_CREATED) printf("a movie starts\n");
+}
+
+int nk_port_start(const NkPort *port) {
+    return port->listen(heard, 0) ? 0 : 1;   /* anything but 0 ends the run */
+}
+```
+
+A listener hears when a module or a code overlay of the game comes and goes, when a movie is made or deleted, and when
+the game starts another program in its place. It is told afterwards, on the thread that runs the game, so it has to be
+quick. **The events are read-only:** a listener gets a copy of plain values, with no pointer into the game's memory
+and no way to answer. C code can still reach any memory of its own program, so build with `NK_PORT_CHECK=1` while you
+write a port: that build compares the game's memory around each call and ends the run with `PORT_WROTE_GUEST_MEMORY`
+when the port changed it.
+
+What a port should know:
+
+- `nk_port.h` is the only header offered. The runtime's other headers and functions change without notice.
+- A build with a port's own code doesn't go online or into Local play
+  ([Only the original game goes online](ONLINE_FEATURES.md)). Its log says `PORT_CODE` at the start.
+- `nk_cli.py build-package`, `title_codegen_plan.py --package` and with them the player refuse the two variables for now
+  (`PACKAGE_PORT_SOURCES_UNSUPPORTED`), so a package is never taken for the plain one.
+- Without the variables nothing of this is in the build: it is byte for byte the same.
+- A port's files are linked with GPL-3.0-or-later code. Never put anything taken from the game into them.
+
+Own menu pages, taking over an input and calling C code from inside the game's code are not offered; whether they will
+be is open ([#5999](https://github.com/Jstar269/nakagawa-recomp/issues/5999)).
+
 ## Step 8: Extend translation only with evidence
 
 Prefer a general analyzer/codegen correction over an address-specific replacement. If a narrow

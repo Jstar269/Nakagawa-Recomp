@@ -276,6 +276,7 @@ Do not rename, remove or rewrite modules in the original image.
 | `PACKAGE_OUTPUT_NOT_DEDICATED` | route | The output folder is the repository, its `build/` folder, or a folder that contains the repository. |
 | `PACKAGE_OUTPUT_NOT_UNTRACKED` | route | The output folder is inside the repository but not ignored by Git. |
 | `PACKAGE_OVERLAY_REFUSED` | route | A required code overlay cannot be translated because its MWo3 constructor list names a target outside its code, so the build stops. An optional one is left out of the analysis and named in the build's diagnostics. |
+| `PACKAGE_PORT_SOURCES_UNSUPPORTED` | route | `NK_PORT_SOURCES` or `NK_PORT_API` is set: a package can't hold a port's own code yet. |
 | `PACKAGE_PRIVATE_IDENTITY_PATH` | route | A retail title's package, which records local executable and module hashes, would be written inside the repository. |
 | `PACKAGE_PSP_HEADER_REQUIRED` | route | The manifest takes BSS metadata from the PSP header, and no `--psp-header` was given. |
 | `PACKAGE_REBUILD_NOT_INCOMPATIBLE` | player | Rebuild was asked for, but the package is not marked incompatible (it is missing or already usable). |

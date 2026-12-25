@@ -1419,6 +1419,20 @@ def ambient_enhancement_package(environment: Mapping[str, str] | None = None) ->
     return None
 
 
+def ambient_port_sources(environment: Mapping[str, str] | None = None) -> str | None:
+    """Where an environment names a port's own C files (NK_PORT_SOURCES, NK_PORT_API), or None.
+
+    The Makefile links them into every title it builds (#3400). A package's identity doesn't know
+    them, so the package route refuses them: a build with a port's code would else be kept, and
+    started, as the plain one.
+    """
+    env = os.environ if environment is None else environment
+    for variable in ("NK_PORT_SOURCES", "NK_PORT_API"):
+        if _package_make_variable(env, variable).strip():
+            return variable
+    return None
+
+
 def enhancement_declaration_fingerprint(declaration: Mapping[str, Any]) -> str:
     """Hash the selected source JSON in the format shared with nk_title_manifest.c.
 
