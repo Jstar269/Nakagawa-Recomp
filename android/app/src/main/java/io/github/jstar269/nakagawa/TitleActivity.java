@@ -87,7 +87,8 @@ public class TitleActivity extends SDLActivity {
             }
         }
         // Before any game code is loaded: the launcher may have stopped this title already.
-        if (pidFile != null && !TitleLibrary.recordStart(pidFile, Process.myPid())) {
+        if (pidFile != null && !TitleLibrary.recordStart(pidFile, Process.myPid(),
+                e -> Log.e(NakagawaHost.TAG, "TITLE_ACTIVITY could not write its process ID", e))) {
             Log.w(NakagawaHost.TAG, "TITLE_ACTIVITY not started: stopped before its process"
                     + " existed, or its process ID could not be recorded");
             endProcess(EXIT_NOT_STARTED);   // does not return

@@ -276,10 +276,11 @@ final class TitleLibrary {
      * process existed: the ".stop" file android_refuse_start (src/core/nk_platform_posix.c) left
      * beside it says so and is removed here. The pid comes first and the look second, the
      * launcher's order reversed, so a stop is never missed by both (#5952). A pid that cannot be
-     * recorded refuses the start too: the launcher could not end that title.
+     * recorded refuses the start too: the launcher could not end that title. {@code failure} takes
+     * the exception that kept it from being recorded.
      */
-    static boolean recordStart(String pidFile, int pid) {
-        if (!writeStatus(pidFile, pid)) return false;
+    static boolean recordStart(String pidFile, int pid, Consumer<Exception> failure) {
+        if (!writeStatus(pidFile, pid, failure)) return false;
         File stop = new File(pidFile.substring(0, pidFile.length() - "pid".length()) + "stop");
         if (!stop.exists()) return true;
         stop.delete();

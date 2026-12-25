@@ -4360,7 +4360,8 @@ public final class TitleLibraryProbe {
             return;
         }
         if (args[0].equals("--record-start")) {
-            boolean start = TitleLibrary.recordStart(args[1], Integer.parseInt(args[2]));
+            boolean start = TitleLibrary.recordStart(args[1], Integer.parseInt(args[2]),
+                e -> System.err.println("FAILURE " + e.getClass().getSimpleName()));
             System.out.println(start ? "START" : "REFUSED");
             return;
         }
@@ -4733,7 +4734,7 @@ class AndroidTitleLibraryTests(unittest.TestCase):
         source = (ANDROID / "app" / "src" / "main" / "java" / "io" / "github" / "jstar269" /
                   "nakagawa" / "TitleActivity.java").read_text(encoding="utf-8")
         check = re.search(r"if \(pidFile != null && !TitleLibrary\.recordStart\(pidFile, "
-                          r"Process\.myPid\(\)\)\) \{[^}]*endProcess\(EXIT_NOT_STARTED\);[^\n]*\n"
+                          r"Process\.myPid\(\),\s+e -> Log\.e\([^\n]*, e\)\)\) \{[^}]*endProcess\(EXIT_NOT_STARTED\);[^\n]*\n"
                           r"\s+return;", source)
         self.assertIsNotNone(check)
         assert check is not None
