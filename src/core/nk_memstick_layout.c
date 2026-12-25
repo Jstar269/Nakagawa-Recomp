@@ -1020,6 +1020,52 @@ NkMemstickClaimsResult nk_memstick_claims_add_path(NkMemstickClaims *claims, con
                            path, added);
 }
 
+/* Whether `path` is `folder`, `length` bytes long, or lies below it (ASCII case aside). */
+static bool claims_at_or_below(const char *path, const char *folder, size_t length) {
+    for (size_t i = 0; i < length; ++i) {
+        if (ascii_fold((unsigned char)path[i]) != ascii_fold((unsigned char)folder[i])) return false;
+    }
+    return path[length] == '\0' || path[length] == '/';
+}
+
+NkMemstickClaimsResult nk_memstick_claims_rename_path(NkMemstickClaims *claims, const char *from,
+                                                      const char *to, bool *changed) {
+    bool ignored;
+    if (!changed) changed = &ignored;
+    *changed = false;
+    if (!claims || !from || !to) return NK_MEMSTICK_CLAIMS_INVALID;
+    NkMemstickClaimsResult result = NK_MEMSTICK_CLAIMS_OK;
+    const size_t from_length = strlen(from), to_length = strlen(to);
+    if (!from_length) return result;
+    for (size_t i = 0; i < claims->path_count;) {
+        char *path = claims->paths[i];
+        if (!claims_at_or_below(path, from, from_length)) {
+            ++i;
+            continue;
+        }
+        const size_t rest = strlen(path + from_length) + 1u;
+        char *moved = malloc(to_length + rest);
+        if (!moved) return NK_MEMSTICK_CLAIMS_IO;
+        memcpy(moved, to, to_length);
+        memcpy(moved + to_length, path + from_length, rest);
+        bool keep = nk_memstick_claims_path_valid(moved);
+        if (!keep && !claims_under_savedata(moved)) result = NK_MEMSTICK_CLAIMS_INVALID;
+        for (size_t j = 0; keep && j < claims->path_count; ++j)
+            keep = j == i || !ascii_equal_ignoring_case(claims->paths[j], moved);
+        if (!keep || strcmp(path, moved) != 0) *changed = true;
+        free(path);
+        if (keep) {
+            claims->paths[i++] = moved;
+        } else {
+            free(moved);
+            --claims->path_count;
+            memmove(&claims->paths[i], &claims->paths[i + 1u],
+                    (claims->path_count - i) * sizeof(*claims->paths));
+        }
+    }
+    return result;
+}
+
 /* One list member: exactly one array of unique valid strings. */
 static NkMemstickClaimsResult claims_parse_list(const NkJsonNode *root, const char *key,
                                                 bool paths, NkMemstickClaims *out, char *err,

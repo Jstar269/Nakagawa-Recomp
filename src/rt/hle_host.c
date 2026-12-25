@@ -1198,6 +1198,7 @@ int ms0_try_legacy_flat_import(const char *guest_path, const char *host_path) {
     if (ferror(src)) ok = 0;
     fclose(src);
     if (fclose(dst) != 0) ok = 0;
+    io_memstick_changed();
     if (!ok) {
         /* A partial copy left in place would be found by the next open, so the import would never
          * run again and the guest would read a truncated save as a whole one. */

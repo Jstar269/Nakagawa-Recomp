@@ -85,7 +85,8 @@
  *   and a write that succeeded. A name the game only read, listed or sized is never recorded,
  *   so a game never owns another game's save by reading it (#3375 review finding 11).
  * - "paths" are the files the game created on ms0: outside PSP/SAVEDATA, relative to the stick,
- *   with '/'. Opening a file that already exists adds nothing.
+ *   with '/'. Opening a file that already exists adds nothing. When the game renames one of
+ *   them, or a folder above it, the new name replaces the old one.
  * - Every name is 1 to NK_MEMSTICK_CLAIMS_*_MAX_BYTES of printable ASCII with no '/', '\' or ':',
  *   a path's components are never empty, "." or "..", and each list is unique without ASCII case.
  *   The record holds at most NK_MEMSTICK_CLAIMS_MAX_GAME_NAMES game names and
@@ -644,6 +645,14 @@ NkMemstickClaimsResult nk_memstick_claims_add_game_name(NkMemstickClaims *claims
                                                         const char *name, bool *added);
 NkMemstickClaimsResult nk_memstick_claims_add_path(NkMemstickClaims *claims, const char *path,
                                                    bool *added);
+/* What the stick had at `from`, a file or a folder, is now at `to`. A listed path at or below
+   `from` becomes the one at or below `to`; one that `to` already lists, or that now lies under
+   PSP/SAVEDATA (it belongs to a save there), only leaves. A path that is not listed adds nothing,
+   and a listed `to` stays. INVALID when a new path is one the record cannot hold: the old one
+   leaves all the same. IO when memory runs out. *changed says whether the record changed,
+   whatever the result. */
+NkMemstickClaimsResult nk_memstick_claims_rename_path(NkMemstickClaims *claims, const char *from,
+                                                      const char *to, bool *changed);
 /* Parse a record's text into *out (left empty unless OK): NEWER for an integer schema_version
    above this build's, DAMAGED for anything else that is not a valid version-1 record. */
 NkMemstickClaimsResult nk_memstick_claims_parse(const char *text, size_t length,

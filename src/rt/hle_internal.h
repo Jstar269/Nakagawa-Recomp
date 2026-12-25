@@ -1222,6 +1222,8 @@ void sreg_build_font_registry(void);
 int sr_utf8_env_alloc(const wchar_t *name, char **value_out, int *present_out);
 /* Record a savedata gameName in the saves claims record SR_SAVES_CLAIMS names (hle_data.c). */
 void sr_saves_claims_game_name(const char *game_name);
+/* A sceIoRename that worked: the record follows the file, or what lies in the folder (hle_data.c). */
+void sr_saves_claims_renamed(const char *old_guest, const char *new_guest);
 char *sreg_overlay_path(void);
 /* sreg_read_file's result. INVALID is a file that can never load (larger than the 1 MiB bound);
  * UNREADABLE is one that cannot be read now (it cannot be opened or read, or there is no memory to
@@ -1523,6 +1525,8 @@ uint32_t h_VolatileMemUnlock(CpuState *s);
 uint32_t h_io_ioctl_args(uint32_t fd, uint32_t cmd, uint32_t in, uint32_t inlen, uint32_t out, uint32_t outlen);
 uint32_t io_ioctl_async_complete(uint32_t fd, uint32_t cmd, uint32_t in, uint32_t inlen, uint32_t out, uint32_t outlen);
 int io_memstick_capacity(uint32_t info[5]);
+/* The game changed what the stick's files occupy: its next question walks the folder again. */
+void io_memstick_changed(void);
 /* Whether growing one Memory Stick file from old_end to new_end bytes fits what the card has free,
  * which is never less than the capacity devctl reports (#3745, #5615): 1 it fits, 0 it does not,
  * -1 the folder could not be read (named on stderr). Either out pointer may be NULL. */
