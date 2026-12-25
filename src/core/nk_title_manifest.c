@@ -7285,6 +7285,12 @@ bool nk_title_manifest_inbox_ready(const char *inbox, const char *disc_id) {
     return inbox_records(inbox, disc_id, false) == NK_INBOX_READY;
 }
 
+bool nk_title_manifest_inbox_stamp(const char *inbox, const char *disc_id, char out[65]) {
+    char disc[10];
+    return inbox && *inbox && nk_manifest_normalize_disc_id(disc_id, disc) &&
+           android_inbox_tree_stamp(inbox, disc, out);
+}
+
 /* ---- The single exported file (#4212): format in docs/ANDROID_DEVELOPMENT.md, "The exported
  * file". The file is hostile input: every length is checked against the file's real size with
  * overflow-safe arithmetic before it sizes an allocation or a read, nothing is written until the
@@ -7631,7 +7637,8 @@ static bool bundle_publish(const char *inbox, const char *stage, const char *dis
 }
 
 bool nk_title_manifest_unpack_android_file(const char *file_path, const char *disc_id,
-                                           const char *inbox, char *error, size_t error_size) {
+                                           const char *inbox, char *stamp, char *error,
+                                           size_t error_size) {
     char disc[10], unpack[NK_MAX_PATH * 2] = "", stage[NK_MAX_PATH * 2];
     BundleEntry *entries = NULL;
     uint32_t count = 0u;
@@ -7672,6 +7679,9 @@ bool nk_title_manifest_unpack_android_file(const char *file_path, const char *di
         result = BUNDLE_DAMAGED;
         goto done;
     }
+    /* Before the move, which keeps the files' metadata: in the inbox another build may already
+       have taken this one's place. */
+    if (stamp && !android_inbox_tree_stamp(stage, disc, stamp)) stamp[0] = '\0';
     result = !bundle_clear_way(inbox, disc, leaf) ? BUNDLE_BLOCKED
              : bundle_publish(inbox, stage, disc) ? BUNDLE_OK : BUNDLE_WRITE_FAILED;
 done:

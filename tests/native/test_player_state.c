@@ -7015,7 +7015,7 @@ static void bundle_test_refused(const char *label, const uint8_t *buf, size_t si
     char before[65], after[65], error[256], unpack[NK_MAX_PATH + 16];
     write_binary_file(file, buf, size);
     bundle_test_tree_digest(inbox, before);
-    bool ok = nk_title_manifest_unpack_android_file(file, disc, inbox, error, sizeof(error));
+    bool ok = nk_title_manifest_unpack_android_file(file, disc, inbox, NULL, error, sizeof(error));
     bundle_test_tree_digest(inbox, after);
     snprintf(unpack, sizeof(unpack), "%s/.unpack", inbox);
     if (ok || !error[0] || strcmp(before, after) != 0 || !nk_platform_path_missing(unpack))
@@ -7051,7 +7051,7 @@ static void bundle_test_expect_unpacked(const char *file, const char *inbox, con
                                         size_t size) {
     char error[256];
     write_binary_file(file, buf, size);
-    assert(nk_title_manifest_unpack_android_file(file, "TEST00042", inbox, error, sizeof(error)));
+    assert(nk_title_manifest_unpack_android_file(file, "TEST00042", inbox, NULL, error, sizeof(error)));
     assert(nk_title_manifest_inspect_inbox(inbox, "TEST00042") == NK_INBOX_READY);
 }
 
@@ -7093,7 +7093,7 @@ static void test_android_exported_file_unpacks_and_refuses(void) {
     char golden_inbox[NK_MAX_PATH + 40];
     snprintf(golden_inbox, sizeof(golden_inbox), "%s/golden", inbox);
     write_binary_file(file, golden_bytes, golden_size);
-    assert(nk_title_manifest_unpack_android_file(file, "ulus10390", golden_inbox, error, sizeof(error)));
+    assert(nk_title_manifest_unpack_android_file(file, "ulus10390", golden_inbox, NULL, error, sizeof(error)));
     assert(nk_title_manifest_inspect_inbox(golden_inbox, "ULUS10390") == NK_INBOX_READY);
     snprintf(path, sizeof(path), "%s/packages/ULUS10390/completion-manifest.json", golden_inbox);
     char *text = read_text_file(path);
@@ -7185,7 +7185,7 @@ static void test_android_exported_file_unpacks_and_refuses(void) {
     if (symlink(file, path) == 0) {
         char before[65], after[65];
         bundle_test_tree_digest(inbox, before);
-        assert(!nk_title_manifest_unpack_android_file(path, "TEST00042", inbox, error, sizeof(error)));
+        assert(!nk_title_manifest_unpack_android_file(path, "TEST00042", inbox, NULL, error, sizeof(error)));
         bundle_test_tree_digest(inbox, after);
         assert(strcmp(before, after) == 0);
         assert(nk_remove_utf8(path) == 0);
@@ -7291,7 +7291,7 @@ static void test_android_exported_file_unpacks_and_refuses(void) {
         char before[65], after[65];
         bundle_test_tree_digest(inbox, before);
         nk_title_manifest_test_fail_android_file_step(step);
-        bool ok = nk_title_manifest_unpack_android_file(file, "TEST00042", inbox, error, sizeof(error));
+        bool ok = nk_title_manifest_unpack_android_file(file, "TEST00042", inbox, NULL, error, sizeof(error));
         nk_title_manifest_test_fail_android_file_step(0);
         bundle_test_tree_digest(inbox, after);
         snprintf(path, sizeof(path), "%s/.unpack", inbox);
@@ -7556,7 +7556,7 @@ static void test_android_package_import_validates_before_publish(void) {
         assert(nk_platform_mkdir_p_private(destination_two));
         write_binary_file(file, packed, packed_size);
         free(packed);
-        assert(nk_title_manifest_unpack_android_file(file, disc, inbox_two, error, sizeof(error)));
+        assert(nk_title_manifest_unpack_android_file(file, disc, inbox_two, NULL, error, sizeof(error)));
         bundle_test_tree_digest(inbox, left);
         bundle_test_tree_digest(inbox_two, right);
         assert(strcmp(left, right) == 0);
@@ -8590,7 +8590,7 @@ static void test_android_exported_file_gets_past_unusable_folders(void) {
                 bool refused = false;
                 for (unsigned step = 1u; step < 64u && !refused; ++step) {
                     nk_title_manifest_test_fail_android_file_step(step);
-                    bool ok = nk_title_manifest_unpack_android_file(file, "TEST00042", inbox, error, sizeof(error));
+                    bool ok = nk_title_manifest_unpack_android_file(file, "TEST00042", inbox, NULL, error, sizeof(error));
                     refused = !ok && strcmp(error, NK_UI_EN_ANDROID_FILE_BLOCKED) == 0;
                     bundle_test_tree_digest(parent, after);
                     assert(ok || strcmp(before, after) == 0);
@@ -8601,7 +8601,7 @@ static void test_android_exported_file_gets_past_unusable_folders(void) {
                 assert(refused && !strstr(error, "space"));
                 continue;
             }
-            bool ok = nk_title_manifest_unpack_android_file(file, "TEST00042", inbox, error, sizeof(error));
+            bool ok = nk_title_manifest_unpack_android_file(file, "TEST00042", inbox, NULL, error, sizeof(error));
             if (!ok) fprintf(stderr, "unusable '%s': %s\n", cases[i].folder, error);
             assert(ok && nk_title_manifest_inbox_ready(inbox, "TEST00042"));
             AndroidAside aside = {.prefix = cases[i].prefix};
@@ -8616,13 +8616,13 @@ static void test_android_exported_file_gets_past_unusable_folders(void) {
     }
     /* Nothing is renamed when every folder can be used, or when the file is refused. */
     assert(nk_platform_remove_tree(parent, NULL));
-    assert(nk_title_manifest_unpack_android_file(file, "TEST00042", inbox, error, sizeof(error)));
+    assert(nk_title_manifest_unpack_android_file(file, "TEST00042", inbox, NULL, error, sizeof(error)));
     AndroidAside none = {.prefix = "packages-unusable-"};
     assert(nk_platform_list_dir(inbox, android_aside_entry, &none) && none.found == 0);
     snprintf(path, sizeof(path), "%s/packages/not-ours.txt", inbox);
     write_text_file(path, "copied over USB");
     bundle_test_tree_digest(parent, before);
-    assert(!nk_title_manifest_unpack_android_file(file, "TEST00043", inbox, error, sizeof(error)));
+    assert(!nk_title_manifest_unpack_android_file(file, "TEST00043", inbox, NULL, error, sizeof(error)));
     bundle_test_tree_digest(parent, after);
     assert(strcmp(before, after) == 0 && strcmp(error, NK_UI_EN_ANDROID_FILE_OTHER_GAME) == 0);
     nk_title_manifest_test_folder_usable = NULL;
@@ -8633,7 +8633,7 @@ static void test_android_exported_file_gets_past_unusable_folders(void) {
         snprintf(path, sizeof(path), "%s/packages", inbox);
         assert(nk_platform_mkdir_p_private(path) && nk_platform_dir_usable(path) && chmod(path, 0) == 0);
         assert(!nk_platform_dir_usable(path));
-        assert(nk_title_manifest_unpack_android_file(file, "TEST00042", inbox, error, sizeof(error)));
+        assert(nk_title_manifest_unpack_android_file(file, "TEST00042", inbox, NULL, error, sizeof(error)));
         assert(nk_title_manifest_inbox_ready(inbox, "TEST00042"));
         AndroidAside real = {.prefix = "packages-unusable-"};
         assert(nk_platform_list_dir(inbox, android_aside_entry, &real) && real.found == 1);
@@ -8644,7 +8644,7 @@ static void test_android_exported_file_gets_past_unusable_folders(void) {
         assert(nk_platform_mkdir_p_private(path));
         snprintf(path, sizeof(path), "%s/.unpack/left", inbox);
         assert(chmod(path, 0) == 0);
-        assert(nk_title_manifest_unpack_android_file(file, "TEST00042", inbox, error, sizeof(error)));
+        assert(nk_title_manifest_unpack_android_file(file, "TEST00042", inbox, NULL, error, sizeof(error)));
         AndroidAside left = {.prefix = ".unpack-unusable-"};
         assert(nk_platform_list_dir(inbox, android_aside_entry, &left) && left.found == 1);
         snprintf(path, sizeof(path), "%s/%s/left", inbox, left.name);
@@ -8976,7 +8976,7 @@ static void android_exported_file_put(const char *pc, const char *disc, const ch
     uint8_t *buf = bundle_test_pack(pc, disc, &size);
     write_binary_file(file, buf, size);
     free(buf);
-    bool unpacked = nk_title_manifest_unpack_android_file(file, disc, inbox, error, sizeof(error));
+    bool unpacked = nk_title_manifest_unpack_android_file(file, disc, inbox, NULL, error, sizeof(error));
     if (!unpacked) fprintf(stderr, "exported file: %s\n", error);
     assert(unpacked);
 }
@@ -9245,14 +9245,16 @@ static void test_android_inbox_imported_copy_is_older(void) {
 }
 
 #if defined(NK_PLAYER_STATE_TEST_SEAMS)
-/* The exported file of `disc` in `pc`, written to `file` and unpacked into the inbox. */
-static void android_ask_put_file(const char *pc, const char *disc, const char *file, const char *inbox) {
+/* The exported file of `disc` in `pc`, written to `file` and unpacked into the inbox. `stamp` may
+   be NULL. */
+static void android_ask_put_file(const char *pc, const char *disc, const char *file, const char *inbox,
+                                 char *stamp) {
     char error[256];
     size_t size;
     uint8_t *buf = bundle_test_pack(pc, disc, &size);
     write_binary_file(file, buf, size);
     free(buf);
-    bool unpacked = nk_title_manifest_unpack_android_file(file, disc, inbox, error, sizeof(error));
+    bool unpacked = nk_title_manifest_unpack_android_file(file, disc, inbox, stamp, error, sizeof(error));
     if (!unpacked) fprintf(stderr, "exported file: %s\n", error);
     assert(unpacked);
 }
@@ -9274,6 +9276,106 @@ static bool android_ask_launch(PlayerApp *app, int index, bool requested) {
     player_launch_work_release(work);
     free(work);
     return installed;
+}
+
+/* Choose exported file, picked for games[0]: the question is up and the file is not handed on. */
+static void android_ask_pick_file(PlayerApp *app, const char *file) {
+    char source[NK_MAX_PATH];
+    assert(player_app_android_file_ask(app, 0) && app->android_file.request_picker);
+    app->android_file.request_picker = false; /* main.c opened the picker */
+    player_app_android_file_picked(app, file);
+    assert(player_app_add_build_asked(app) && app->add_build_ask.file && !app->request_launch);
+    assert(!player_app_android_file_take(app, source, sizeof(source)));
+}
+
+/* Add, and the file goes to the unpacker, once. `swapped` is a package in the inbox that another
+   build replaces before the app hears that the unpacker is done, or NULL. */
+static void android_ask_add_file(PlayerApp *app, const char *pc, const char *disc, const char *file,
+                                 const char *inbox, const char *swapped) {
+    char source[NK_MAX_PATH], stamp[65] = "";
+    android_ask_pick_file(app, file);
+    player_app_add_build_answer(app, true);
+    assert(!player_app_add_build_asked(app) && !app->request_launch && !app->launch_add_build[0]);
+    assert(player_app_android_file_take(app, source, sizeof(source)) && strcmp(source, file) == 0);
+    assert(!player_app_android_file_take(app, source, sizeof(source)));
+    player_app_android_file_begin(app);
+    android_ask_put_file(pc, disc, file, inbox, stamp);
+    assert(strlen(stamp) == 64u);
+    if (swapped) android_inbox_rebuild_image(swapped, 1u);
+    player_app_android_file_end(app, true);
+    player_app_android_file_remember_yes(app, stamp);
+}
+
+/* A picked exported file asks before anything reads it. Cancel, or leaving the page, keeps the file,
+   the inbox and the installed build; after Add the import of what was unpacked, by Import and by
+   Replace, asks no second time. That holds for one try with that very build.
+   Failing before: the file was unpacked as soon as it was picked, and only the import asked. */
+static void android_ask_file_route(PlayerApp *app, const char *pc, const char *disc, const char *file,
+                                   const char *inbox, const char *installed) {
+    char built[NK_MAX_PATH * 2], waiting[NK_MAX_PATH * 2], source[NK_MAX_PATH];
+    char want[65], now[65], inbox_before[65], installed_before[65];
+    snprintf(built, sizeof(built), "%s/packages/%s", pc, disc);
+    snprintf(waiting, sizeof(waiting), "%s/packages/%s", inbox, disc);
+    app->active_view = VIEW_LIBRARY;
+    for (int replace = 0; replace < 2; ++replace) {
+        android_inbox_rebuild_image(built, 2u + (unsigned)replace);
+        bundle_test_tree_digest(built, want);
+        bundle_test_tree_digest(inbox, inbox_before);
+        bundle_test_tree_digest(installed, installed_before);
+        for (int no = 0; no < 2; ++no) {
+            android_ask_pick_file(app, file);
+            if (no == 0) player_app_add_build_answer(app, false);
+            else player_app_set_view(app, VIEW_SETTINGS);
+            assert(!player_app_add_build_asked(app));
+            player_app_add_build_answer(app, true); /* an answer to no question */
+            assert(!player_app_android_file_take(app, source, sizeof(source)));
+            player_app_set_view(app, VIEW_LIBRARY);
+            bundle_test_tree_digest(inbox, now);
+            assert(strcmp(now, inbox_before) == 0);
+            bundle_test_tree_digest(installed, now);
+            assert(strcmp(now, installed_before) == 0);
+            assert(nk_platform_file_exists(file));
+        }
+        android_ask_add_file(app, pc, disc, file, inbox, NULL);
+        bundle_test_tree_digest(installed, now);
+        assert(strcmp(now, installed_before) == 0); /* unpacked, not installed */
+        if (replace) {
+            assert(player_app_request_replace_and_play(app, 0));
+        } else {
+            assert(nk_platform_remove_tree(installed, NULL));
+            player_app_request_launch(app, 0);
+        }
+        assert(!player_app_add_build_asked(app) && app->request_launch && app->launch_add_build[0]);
+        assert(android_ask_launch(app, 0, true));
+        bundle_test_tree_digest(installed, now);
+        assert(strcmp(now, want) == 0);
+        /* The next import of the same build asks. */
+        app->active_view = VIEW_LIBRARY;
+        assert(player_app_request_replace_and_play(app, 0));
+        assert(player_app_add_build_asked(app) && !app->add_build_ask.file && !app->request_launch);
+        player_app_add_build_answer(app, false);
+    }
+    /* So does a build that was copied over the unpacked one, after the app heard of that one or
+       while it was in the background and had not yet.
+       Failing before: the second case took the Add for whatever was in the inbox by then. */
+    for (int before = 0; before < 2; ++before) {
+        android_ask_add_file(app, pc, disc, file, inbox, before ? waiting : NULL);
+        if (!before) android_inbox_rebuild_image(waiting, 1u);
+        assert(player_app_request_replace_and_play(app, 0));
+        assert(player_app_add_build_asked(app) && !app->request_launch);
+        player_app_add_build_answer(app, false);
+    }
+    /* A second Choose exported file drops an Add that was not taken yet, and a file picked while
+       another is being added is not asked about. */
+    android_ask_pick_file(app, file);
+    player_app_add_build_answer(app, true);
+    assert(player_app_android_file_ask(app, 0));
+    app->android_file.request_picker = false;
+    assert(!player_app_android_file_take(app, source, sizeof(source)));
+    player_app_android_file_begin(app);
+    player_app_android_file_picked(app, file);
+    assert(!app->add_build_ask.visible);
+    player_app_android_file_end(app, false);
 }
 
 /* A build from the inbox is installed only by the launch that follows Add in "Add this game
@@ -9320,7 +9422,7 @@ static void test_android_build_is_added_only_after_a_yes(void) {
         assert(nk_platform_remove_tree(inbox, NULL));
         android_staged_fixture(pc, destination, iso, seed, media, hash, &entry);
         assert(nk_platform_remove_tree(installed, NULL));
-        if (exported) android_ask_put_file(pc, disc, file, inbox);
+        if (exported) android_ask_put_file(pc, disc, file, inbox, NULL);
         snprintf(waiting_folder, sizeof(waiting_folder), "%s/packages/%s", in, disc);
         bundle_test_tree_digest(waiting_folder, waiting);
 
@@ -9405,7 +9507,7 @@ static void test_android_build_is_added_only_after_a_yes(void) {
         /* A newer build: Replace and play asks; Cancel and a plain Play keep the old one. */
         android_inbox_rebuild_image(built, 1u);
         bundle_test_tree_digest(built, second);
-        if (exported) android_ask_put_file(pc, disc, file, inbox);
+        if (exported) android_ask_put_file(pc, disc, file, inbox, NULL);
         assert(strcmp(first, second) != 0);
         for (int answer = 0; answer < 2; ++answer) {
             assert(player_app_request_replace_and_play(app, 0));
@@ -9437,6 +9539,7 @@ static void test_android_build_is_added_only_after_a_yes(void) {
         assert(android_ask_launch(app, 0, true));
         bundle_test_tree_digest(installed, now);
         assert(strcmp(now, second) == 0);
+        if (exported) android_ask_file_route(app, pc, disc, file, inbox, installed);
         g_player_state_test_android_inbox = NULL;
         free(app);
     }
@@ -30931,8 +31034,9 @@ static bool test_android_file_copy(const char *source, const char *dest_dir,
 static char g_test_android_inbox[NK_MAX_PATH];
 
 static bool test_android_file_unpack(const char *file_path, const char *disc_id, const char *inbox,
-                                     char *error, size_t error_size) {
+                                     char *stamp, char *error, size_t error_size) {
     TestAndroidFile *t = g_test_android_file;
+    if (stamp) snprintf(stamp, 65u, "%s", "a build");
     char folder[NK_MAX_PATH], file[NK_MAX_PATH], where[NK_MAX_PATH];
     ++t->unpack_calls;
     snprintf(t->disc_id, sizeof(t->disc_id), "%s", disc_id);
@@ -30982,9 +31086,10 @@ static bool test_android_file_inbox_has(const char *disc_id) {
 }
 
 static bool test_android_file_counted_unpack(const char *file_path, const char *disc_id,
-                                             const char *inbox, char *error, size_t error_size) {
+                                             const char *inbox, char *stamp, char *error,
+                                             size_t error_size) {
     ++g_test_android_file->unpack_calls;
-    return nk_title_manifest_unpack_android_file(file_path, disc_id, inbox, error, error_size);
+    return nk_title_manifest_unpack_android_file(file_path, disc_id, inbox, stamp, error, error_size);
 }
 
 /* #5336: the disc the player just added, picked again as the exported file. The real unpacker is
@@ -31038,7 +31143,7 @@ static void test_android_file_job_refuses_a_disc(void) {
 }
 
 static void test_android_file_job(void) {
-    char root[NK_MAX_PATH], source[NK_MAX_PATH], dest[NK_MAX_PATH], error[256];
+    char root[NK_MAX_PATH], source[NK_MAX_PATH], dest[NK_MAX_PATH], error[256], stamp[65] = "";
     TestAndroidFile t;
     test_content_uri_path(root, native_test_get_root(), "android-file-job");
     test_content_uri_path(dest, root, "imports-android-file");
@@ -31051,6 +31156,7 @@ static void test_android_file_job(void) {
         .source = source, .disc_id = "TEST12345", .inbox = g_test_android_inbox, .dest_dir = dest,
         .copy = test_android_file_copy, .unpack = test_android_file_unpack,
         .cancelled = test_android_file_cancelled, .progress = test_android_file_progress, .ctx = &t,
+        .stamp = stamp,
     };
 
     /* A good file: the unpacker runs once, for the page's game, on the checked private copy,
@@ -31065,6 +31171,7 @@ static void test_android_file_job(void) {
     assert(nk_platform_path_missing(t.path));
     assert(test_android_file_left_over(dest) == 0u);
     assert(t.copied_seen == 3u && t.progress_calls > 0u);
+    assert(strcmp(stamp, "a build") == 0);
 
     /* The game is the one the job was given, not a fixed or a previous one. */
     job.disc_id = "OTHER00001";
@@ -31081,6 +31188,7 @@ static void test_android_file_job(void) {
     t.refusal = "That file is for another game.";
     assert(!player_android_file_run(&job, error, sizeof(error)));
     assert(strcmp(error, "That file is for another game.") == 0);
+    assert(stamp[0] == '\0'); /* nothing was added, so no build is named */
     assert(t.unpack_calls == 1u && t.copy_existed);
     assert(nk_platform_path_missing(t.path) && test_android_file_left_over(dest) == 0u);
 
