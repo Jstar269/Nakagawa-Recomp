@@ -597,14 +597,14 @@ the real file size with overflow-safe arithmetic before it reserves memory or wr
 `.unpack` folder inside the inbox while checking each entry's SHA-256, asks the inbox's own reader whether both
 records are there, and only then moves the two folders into place (a folder already there for that disc is
 replaced, and put back if anything fails). A file that fails any check adds nothing and leaves nothing behind.
-If the app is killed while it unpacks, the next start removes the `.unpack` folder.
+If the app is killed while it unpacks, or while it removes such a copy, the next start removes what it left.
 
 A copy the app unpacked this way is its own: `unpacked-packages/<DISC_ID>.json` in the inbox holds the SHA-256 of
 its completion record. When **Import and play** or **Replace and play** has checked that build and put it in place,
 the app removes the game's two folders from the inbox, so the game is not stored twice
 ([#4577](https://github.com/Jstar269/nakagawa-recomp/issues/4577)). It removes nothing when the record is missing or
 names another build, as for folders copied there by `adb` or a file manager, or when a folder holds a link or
-anything that is not on the package's own list; the whole copy then stays. If a file is added while the folders
+anything that is not on the package's own list, or a file in it changed during the import; the whole copy then stays. If a file is added while the folders
 are being removed and they cannot be put back, the copy moves to `kept/` in the inbox, which the app never clears,
 and the log names the folder.
 
@@ -796,7 +796,8 @@ build. If the device does not confirm the finished swap, the message says the ne
 build is in place, and the game is not started. The button is not shown while a game runs or starts. If the
 app is killed between the two moves, the game has no installed build and the old one stays in the private staging
 folder. The next start of the app moves an old build back when its game has no installed one, and removes the staging
-folders that killed imports left. Until then the page offers **Import and play** again. Saves, the library entry, an
+folders that killed imports left. After a finished swap the old build is renamed before it is deleted, so an app
+killed during the deletion leaves nothing that a later start would keep. Until then the page offers **Import and play** again. Saves, the library entry, an
 experimental game's profile and the disc's identity record are untouched. The inbox keeps its copy unless the app
 unpacked it from an exported file ([above](#the-exported-file)). A refusal before the swap (no build in the inbox, or one
 that can't be copied or staged) has its own sentence, which says that the installed build was kept.

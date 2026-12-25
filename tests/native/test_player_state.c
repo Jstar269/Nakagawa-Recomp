@@ -7562,6 +7562,42 @@ static void android_import_late_package(void *ctx) {
 
 static bool android_staging_entry(const char *name, bool is_dir, void *ctx);
 
+/* The name of the one staging folder an import left. */
+static bool android_staging_name(const char *name, bool is_dir, void *ctx) {
+    if (is_dir && strncmp(name, ".android-import-", 16) == 0) snprintf(ctx, 64u, "%s", name);
+    return true;
+}
+
+#if defined(NK_TITLE_MANIFEST_TEST_SEAMS)
+/* The app stops while the staging folder of a finished swap is deleted, by the swap itself and by a
+   start. The game's number may be gone by then, and the old build half: the next start deletes the
+   rest. `installed` is the same build as the inbox's.
+   Failing before: without the number every start kept the old build, up to 2 GiB. */
+static void android_replace_stopped_while_cleaning(const char *inbox, const char *destination,
+                                                   const GameRecord *game, const char *installed) {
+    char before[65], after[65], reason[512];
+    bundle_test_tree_digest(installed, before);
+    for (int stops = 1; stops <= 2; ++stops) {
+        char staging[64] = "", gone[NK_MAX_PATH * 2];
+        int left = 0;
+        nk_title_manifest_test_fail_android_replace_steps(16u);
+        assert(nk_launch_replace_android_package(inbox, destination, game, reason, sizeof(reason)));
+        if (stops == 2) nk_title_manifest_settle_android_imports(destination);
+        nk_title_manifest_test_fail_android_replace_steps(0u);
+        assert(nk_platform_list_dir(destination, android_staging_name, staging) && staging[0]);
+        int written = snprintf(gone, sizeof(gone), "%s/%s/title-input-identities", destination, staging);
+        assert(written > 0 && (size_t)written < sizeof(gone));
+        assert(nk_platform_dir_exists(gone) && nk_platform_remove_tree(gone, NULL));
+        written = snprintf(gone, sizeof(gone), "%s/%s/old/%s", destination, staging, ANDROID_DEMO_IMAGE);
+        assert(written > 0 && (size_t)written < sizeof(gone) && nk_remove_utf8(gone) == 0);
+        nk_title_manifest_settle_android_imports(destination);
+        assert(nk_platform_list_dir(destination, android_staging_entry, &left) && left == 0);
+        bundle_test_tree_digest(installed, after);
+        assert(strcmp(before, after) == 0);
+    }
+}
+#endif
+
 /* #5924: every end of the title page's check says what is in the inbox, and a build that a stopped
  * removal or a lost file left behind is not a dead end. `installed` is the same build as the
  * inbox's, and is so again afterwards.
@@ -7627,6 +7663,9 @@ static void android_inbox_after_a_stopped_removal(const char *inbox, const char 
     NkAndroidInboxReport pending = report;
     assert(player_android_inbox_pending(&pending) && pending.result == NK_ANDROID_INBOX_UNKNOWN);
     assert(nk_launch_replace_android_package(inbox, destination, game, reason, sizeof(reason)));
+#if defined(NK_TITLE_MANIFEST_TEST_SEAMS)
+    android_replace_stopped_while_cleaning(inbox, destination, game, installed);
+#endif
 
     /* A stopped removal deleted package.json first: what stays is no build. */
     assert(!nk_title_manifest_no_package(destination, game->disc_id));
@@ -7732,17 +7771,58 @@ static void android_inbox_swap_completion(void *ctx) {
     free(text);
     bundle_test_tree_digest(swap->inbox, swap->after);
 }
+
+/* One listed file is written again, with other content, once Import has read it. */
+static void android_inbox_change_listed(void *ctx) {
+    AndroidInboxSwap *swap = ctx;
+    if (swap->runs++) return;
+    write_text_file(swap->record, "a newer build on its way");
+    bundle_test_tree_digest(swap->inbox, swap->after);
+}
 #endif
+
+/* A run killed between the two moves that take the app's own copy out of the inbox left the package
+   in .unpack and the identity folder behind: the next start's clean-up takes both. It takes only the
+   package when the record does not name that copy or the identity folder holds a person's file.
+   Failing before: the identity folder stayed, and the page called the inbox unusable. */
+static void android_inbox_copy_half_moved(const char *inbox, const char *file, const char *disc) {
+    char identity[NK_MAX_PATH * 2], package[NK_MAX_PATH * 2], record[NK_MAX_PATH * 2];
+    char unpack[NK_MAX_PATH * 2], staged[NK_MAX_PATH * 3], mine[NK_MAX_PATH * 3], neighbour[NK_MAX_PATH * 2];
+    char error[256];
+    assert(snprintf(identity, sizeof(identity), "%s/title-input-identities/%s", inbox, disc) > 0);
+    assert(snprintf(package, sizeof(package), "%s/packages/%s", inbox, disc) > 0);
+    assert(snprintf(record, sizeof(record), "%s/unpacked-packages/%s.json", inbox, disc) > 0);
+    assert(snprintf(unpack, sizeof(unpack), "%s/.unpack", inbox) > 0);
+    assert(snprintf(mine, sizeof(mine), "%s/mine.txt", identity) > 0);
+    for (int c = 0; c < 4; c++) {   /* the app's own; no record; a person's file; a package there again */
+        assert(nk_platform_remove_tree(inbox, NULL));
+        assert(nk_title_manifest_unpack_android_file(file, disc, inbox, NULL, error, sizeof(error)));
+        android_inbox_neighbour(inbox, neighbour);
+        assert(snprintf(staged, sizeof(staged), "%s/0123456789abcdef/packages", unpack) > 0);
+        assert(nk_platform_mkdir_p_private(staged));
+        assert(snprintf(staged, sizeof(staged), "%s/0123456789abcdef/packages/%s", unpack, disc) > 0);
+        assert(nk_rename_utf8(package, staged) == 0);
+        if (c == 1) assert(nk_remove_utf8(record) == 0);
+        if (c == 2) write_text_file(mine, "a person's file");
+        if (c == 3) assert(nk_platform_mkdir_p_private(package));
+        nk_title_manifest_clear_android_unpack(inbox);
+        assert(nk_platform_path_missing(unpack) && nk_platform_file_exists(neighbour));
+        assert(nk_platform_dir_exists(identity) == (c != 0));
+        if (c == 0) assert(nk_platform_path_missing(identity) && nk_platform_path_missing(record));
+        if (c == 2) assert(nk_platform_file_exists(mine));
+    }
+}
 
 /* #4577: after an import that verified, the inbox copy this app unpacked itself goes, and only
    that game's two folders with their record. A copy a person put there stays, and so does a whole
    copy with anything in it that is not on the package's own list, a link included, or whose build
-   changed after Import staged it.
+   or a listed file changed after Import staged it.
    Failing before: every copy stayed. `file` is the exported file of the copy in `by_hand`. */
 static void android_inbox_copy_after_import(const char *by_hand, const char *inbox,
                                             const char *destination, const char *file,
                                             const char *disc, const char *title_id, const char *iso) {
-    enum { OWN, BY_HAND, OTHER_RECORD, EXTRA_FILE, EXTRA_FOLDER, EXTRA_IDENTITY, LINK, ADDED_LATE, SWAPPED, NO_WAY_BACK, CASES };
+    enum { OWN, BY_HAND, OTHER_RECORD, EXTRA_FILE, EXTRA_FOLDER, EXTRA_IDENTITY, LINK, ADDED_LATE, SWAPPED,
+           CHANGED, NO_WAY_BACK, CASES };
     static const char *const kinds[2] = {"packages", "title-input-identities"};
     char folders[2][NK_MAX_PATH * 2], record[NK_MAX_PATH * 2], unpack[NK_MAX_PATH * 2];
     char extra[NK_MAX_PATH * 2], neighbour[NK_MAX_PATH * 2], outside[NK_MAX_PATH * 2];
@@ -7795,9 +7875,14 @@ static void android_inbox_copy_after_import(const char *by_hand, const char *inb
             : c == NO_WAY_BACK ? android_inbox_add_and_block : NULL;
         assert(snprintf(extra, sizeof(extra), "%s/completion-manifest.json", folders[0]) > 0);
         AndroidInboxSwap swap = {.inbox = inbox, .record = extra};
+        if (c == CHANGED) {
+            assert(snprintf(extra, sizeof(extra), "%s/%s", folders[0], ANDROID_DEMO_LIBRARY) > 0);
+            assert(nk_platform_file_exists(extra));
+            nk_title_manifest_test_set_validation_checkpoint(android_inbox_change_listed, &swap);
+        }
         if (c == SWAPPED) nk_title_manifest_test_set_validation_checkpoint(android_inbox_swap_completion, &swap);
 #else
-        if (c == ADDED_LATE || c == SWAPPED || c == NO_WAY_BACK) continue;
+        if (c == ADDED_LATE || c == SWAPPED || c == CHANGED || c == NO_WAY_BACK) continue;
 #endif
         bundle_test_tree_digest(inbox, before);
         bool imported = nk_title_manifest_import_android_package(inbox, destination, disc, title_id,
@@ -7805,7 +7890,7 @@ static void android_inbox_copy_after_import(const char *by_hand, const char *inb
 #if defined(NK_TITLE_MANIFEST_TEST_SEAMS)
         nk_title_manifest_test_inbox_copy_moved = NULL;
         nk_title_manifest_test_set_validation_checkpoint(NULL, NULL);
-        if (c == SWAPPED) {
+        if (c == SWAPPED || c == CHANGED) {
             assert(swap.runs != 0 && strcmp(before, swap.after) != 0);
             strcpy(before, swap.after);
         }
@@ -7834,6 +7919,7 @@ static void android_inbox_copy_after_import(const char *by_hand, const char *inb
         if (stays) assert(strcmp(before, after) == 0);
         if (c == LINK) assert(nk_platform_file_exists(outside) && nk_remove_utf8(outside) == 0);
     }
+    android_inbox_copy_half_moved(inbox, file, disc);
     puts("[PLAYER_STATE_TEST] Android import removes only the inbox copy the app unpacked PASS");
 }
 
@@ -17519,6 +17605,20 @@ static void test_saves_on_a_ready_shared_stick(void) {
            "the title's units, and a held stick lock refuses each write\n");
 }
 
+#if defined(NK_PLAYER_STATE_TEST_SEAMS)
+/* Changes one byte of a stored save, as a card that returns other data would. */
+static void saves_test_damage_zip(const char *path) {
+    FILE *zip = nk_fopen_utf8(path, "r+b");
+    char bytes[4096];
+    assert(zip);
+    const size_t length = fread(bytes, 1u, sizeof(bytes), zip);
+    size_t at = 0u;
+    while (at + 11u <= length && memcmp(bytes + at, "later bytes", 11u) != 0) at++;
+    assert(at + 11u <= length); /* stored as it is */
+    assert(fseek(zip, (long)at, SEEK_SET) == 0 && fputc('C', zip) != EOF && fclose(zip) == 0);
+}
+#endif
+
 /* #4495: Copy to a folder prepares the ZIP Back up saves would make, outside the title's backups,
    under the same refusals and lock, and changes no save. */
 static void test_saves_prepare_a_copy_out(void) {
@@ -17571,6 +17671,16 @@ static void test_saves_prepare_a_copy_out(void) {
            PLAYER_SAVES_DONE);
     assert(strlen(next.folder) == 40u + strlen(" SVC04495 2026-12-23 14-05-11"));
     assert(nk_remove_utf8(next.zip) == 0);
+
+#if defined(NK_PLAYER_STATE_TEST_SEAMS)
+    /* A ZIP that does not hold what was written is not offered: it is read back whole first. */
+    g_player_saves_test_copy_written = saves_test_damage_zip;
+    assert(player_app_prepare_save_copy(app, 0, "20261223-140516", &copy, error, sizeof(error)) ==
+           PLAYER_SAVES_FAILED);
+    g_player_saves_test_copy_written = NULL;
+    assert(strstr(error, "The saves could not be read.") == error);
+    assert(copy.state == PLAYER_SAVE_COPY_IDLE && nk_platform_path_missing(copy.zip));
+#endif
 
     /* A game that runs: the page's own sentence, and no ZIP. */
     app->is_game_running = true;

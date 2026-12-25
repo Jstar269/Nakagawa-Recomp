@@ -602,7 +602,8 @@ extern bool (*nk_title_manifest_test_folder_usable)(const char *path);
 extern bool (*nk_title_manifest_test_folder_denied)(const char *folder);
 /* Fail the steps of nk_title_manifest_replace_android_package's swap whose bits are set: 1 the
    installed package's move aside, 2 the new one's move into place, 4 the old one's move back
-   after that fails, 8 the packages folder's sync after both moves (0 turns it off). */
+   after that fails, 8 the packages folder's sync after both moves, 16 the deletion of the staging
+   folder, there and at the next start, as if the app stopped right before it (0 turns it off). */
 void nk_title_manifest_test_fail_android_replace_steps(unsigned steps);
 /* Runs where the inbox comparison has its result and is about to read every input's
    stamp again before giving it, and where Import has found a record in the library and is

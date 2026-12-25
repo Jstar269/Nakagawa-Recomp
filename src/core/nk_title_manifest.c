@@ -7413,6 +7413,7 @@ static bool bundle_folder_usable(const char *path) { return nk_platform_dir_usab
 #define ANDROID_REPLACE_IN 2u    /* the new one's move into place */
 #define ANDROID_REPLACE_BACK 4u  /* the old one's move back, after that fails */
 #define ANDROID_REPLACE_SYNC 8u  /* the packages folder's sync after both moves */
+#define ANDROID_REPLACE_CLEAN 16u /* the app stops as the staging folder is about to be deleted */
 
 #if defined(NK_TITLE_MANIFEST_TEST_SEAMS)
 static unsigned s_replace_fail_steps;
@@ -7859,15 +7860,25 @@ static bool android_copy_move(const char *from, const char *to, const char *disc
  * unpack record) that holds nothing except the package's own files. Any other copy stays whole,
  * and the title page says how much space it takes. The two folders leave the inbox before
  * anything in them is deleted: a killed run never leaves half a copy there, and what it leaves in
- * .unpack is cleared like an interrupted unpack's. They are checked again after the move, so a
- * file added meanwhile goes back with the rest. What cannot go back leaves .unpack, which the next
- * start or file clears, for the inbox's `kept` folder, which nothing clears. */
-static void android_inbox_copy_remove(const char *inbox, const char *disc, const char *digest) {
+ * .unpack is cleared like an interrupted unpack's; between the two moves it leaves the small
+ * identity folder, which that clearing takes too (android_copy_finish). They are checked again after
+ * the move, so a file added meanwhile goes back with the rest. `stamp` is the copy's stamp from
+ * before the import read it: another one now means that a file was written since, so it stays. What cannot
+ * go back leaves .unpack, which the next start or file clears, for the inbox's `kept` folder,
+ * which nothing clears. */
+static void android_inbox_copy_remove(const char *inbox, const char *disc, const char *digest,
+                                      const char *stamp) {
     char unpack[NK_MAX_PATH * 2], stage[NK_MAX_PATH * 2], record[NK_MAX_PATH * 2], leaf[24];
     char kept[NK_MAX_PATH * 2], target[NK_MAX_PATH * 2];
     if (!android_record_names(inbox, ANDROID_UNPACK_RECORDS, disc, digest)) return;
     if (!android_copy_is_whole(inbox, disc, digest)) {
         printf("[PLAYER] %s: the inbox copy holds other files too, so it stays.\n", disc);
+        return;
+    }
+    /* Asked in the inbox, before the move: shared storage may number a moved file anew. */
+    char now[65];
+    if (!stamp[0] || !android_inbox_tree_stamp(inbox, disc, now) || strcmp(now, stamp) != 0) {
+        printf("[PLAYER] %s: the inbox copy changed during the import, so it stays.\n", disc);
         return;
     }
     if (!package_join_path(unpack, sizeof(unpack), inbox, ".unpack") || !bundle_stage_name(leaf) ||
@@ -7955,10 +7966,52 @@ done:
     return result == BUNDLE_OK;
 }
 
+/* The game of a staged tree: the one folder in its `packages` or `title-input-identities`. */
+static bool android_settle_disc(const char *name, bool is_dir, void *ctx) {
+    char *disc = ctx, normalized[10];
+    if (is_dir && nk_manifest_normalize_disc_id(name, normalized) && strcmp(name, normalized) == 0)
+        snprintf(disc, sizeof(normalized), "%s", normalized);
+    return disc[0] == '\0';
+}
+
+typedef struct { const char *inbox, *unpack; } AndroidCopyFinish;
+
+/* A run killed between the two moves of android_inbox_copy_remove left the package here and the
+ * identity folder in the inbox, where it is no use alone: it follows. Only for the copy the
+ * unpack record names, and only when nothing but the package's own files is in the two. */
+static bool android_copy_finish(const char *name, bool is_dir, void *ctx) {
+    const AndroidCopyFinish *finish = ctx;
+    char stage[NK_MAX_PATH * 2], packages[NK_MAX_PATH * 2], relative[80], path[NK_MAX_PATH * 2];
+    char left[NK_MAX_PATH * 2], staged[NK_MAX_PATH * 2], disc[10] = "", digest[65];
+    if (!is_dir || !package_join_path(stage, sizeof(stage), finish->unpack, name) ||
+        !package_join_path(packages, sizeof(packages), stage, "packages") ||
+        !nk_platform_list_dir(packages, android_settle_disc, disc) || !disc[0]) return true;
+    snprintf(relative, sizeof(relative), "packages/%s", disc);
+    if (!package_join_path(path, sizeof(path), finish->inbox, relative) ||
+        !nk_platform_path_missing(path)) return true;
+    snprintf(relative, sizeof(relative), "packages/%s/%s", disc, NK_AOT_COMPLETION_MANIFEST);
+    if (!package_join_path(path, sizeof(path), stage, relative) || !package_hash_file(path, digest) ||
+        !android_record_names(finish->inbox, ANDROID_UNPACK_RECORDS, disc, digest)) return true;
+    snprintf(relative, sizeof(relative), "title-input-identities/%s", disc);
+    if (!package_join_path(left, sizeof(left), finish->inbox, relative) ||
+        !package_join_path(staged, sizeof(staged), stage, relative) ||
+        !package_join_path(path, sizeof(path), stage, "title-input-identities") ||
+        !nk_platform_mkdir_p_private(path) || !nk_platform_path_missing(staged) ||
+        nk_rename_noreplace_utf8(left, staged) != 0) return true;
+    if (!android_copy_is_whole(stage, disc, digest)) {
+        (void)nk_rename_noreplace_utf8(staged, left);
+    } else if (android_record_path(finish->inbox, ANDROID_UNPACK_RECORDS, disc, "", path, sizeof(path))) {
+        (void)nk_remove_utf8(path);
+    }
+    return true;
+}
+
 void nk_title_manifest_clear_android_unpack(const char *inbox) {
     char unpack[NK_MAX_PATH * 2];
     if (!inbox || !*inbox || !package_join_path(unpack, sizeof(unpack), inbox, ".unpack") ||
         nk_platform_path_missing(unpack)) return;
+    AndroidCopyFinish finish = {inbox, unpack};
+    (void)nk_platform_list_dir(unpack, android_copy_finish, &finish);
     if (!nk_platform_remove_tree(unpack, NULL))
         fprintf(stderr, "[PLAYER] An interrupted exported file's staging folder could not be removed.\n");
 }
@@ -7974,6 +8027,20 @@ void nk_title_manifest_clear_android_unpack(const char *inbox) {
 #define ANDROID_IMPORT_PREFIX ".android-import-"
 #define ANDROID_IMPORT_REPLACED "replaced"
 
+/* Deletes a staging folder that holds no build anyone needs. A folder's files go in no order one can
+ * rely on, and an app stopped with `replaced` still there and its game's number gone would leave up
+ * to 2 GiB that no later start can judge. So the old build loses that name first, in one step:
+ * from then on every later start deletes what is left. False when anything stays. */
+static bool android_staging_remove(const char *staging) {
+    char replaced[NK_MAX_PATH * 2], done[NK_MAX_PATH * 2];
+    if (!package_join_path(replaced, sizeof(replaced), staging, ANDROID_IMPORT_REPLACED) ||
+        !package_join_path(done, sizeof(done), staging, "old") ||
+        (!nk_platform_path_missing(replaced) &&
+         (nk_rename_noreplace_utf8(replaced, done) != 0 || !nk_platform_sync_dir(staging))))
+        return false;
+    return !android_replace_step_fails(ANDROID_REPLACE_CLEAN) && nk_platform_remove_tree(staging, NULL);
+}
+
 static bool android_package_install(
     const char *inbox, const char *user_data_root, const char *disc_id,
     const char *title_id, bool is_experimental, const char *selected_executable,
@@ -7987,6 +8054,7 @@ static bool android_package_install(
     char packages[NK_MAX_PATH * 2], identity_parent[NK_MAX_PATH * 2];
     char source[NK_MAX_PATH * 2], staging[NK_MAX_PATH] = "";
     char staged_package[NK_MAX_PATH * 2], staged_identity[NK_MAX_PATH * 2];
+    char inbox_stamp[65] = "";
     uint8_t nonce[8];
     char leaf[40];
     bool created = false;
@@ -8000,6 +8068,7 @@ static bool android_package_install(
     if (!package_join_path(source, sizeof(source), inbox, package_relative) ||
         !nk_platform_dir_exists(source) || package_path_is_symlink(source) ||
         !package_path_is_within(inbox, source)) goto done;
+    if (!android_inbox_tree_stamp(inbox, disc, inbox_stamp)) inbox_stamp[0] = '\0';
     failure = replace ? NK_UI_STR(ADAPTER_REPLACE_NOTHING_INSTALLED)
                       : "ANDROID_IMPORT_INSTALLED: The Android package cannot be imported over an "
                         "existing library package.";
@@ -8101,14 +8170,14 @@ static bool android_package_install(
        without it, which reads as before (#4942). */
     if (!android_record_write(user_data_root, ANDROID_IMPORT_RECORDS, disc, info.completion_digest))
         fprintf(stderr, "[PLAYER] The Android package import record could not be written.\n");
-    android_inbox_copy_remove(inbox, disc, info.completion_digest);
+    android_inbox_copy_remove(inbox, disc, info.completion_digest, inbox_stamp);
     if (reason && reason_size) reason[0] = '\0';
-    if (!nk_platform_remove_tree(staging, NULL))
+    if (!android_staging_remove(staging))
         fprintf(stderr, "[PLAYER] Android package import staging could not be removed.\n");
     return true;
 
 done:
-    if (created && !keep_staging && !nk_platform_remove_tree(staging, NULL))
+    if (created && !keep_staging && !android_staging_remove(staging))
         fprintf(stderr, "[PLAYER] Android package import staging could not be removed.\n");
     if (failure && reason && reason_size) snprintf(reason, reason_size, "%s", failure);
     return false;
@@ -8136,17 +8205,9 @@ static bool android_settle_name(const char *name, bool is_dir, void *ctx) {
     return true;
 }
 
-/* The game of a leftover: the one folder in its title-input-identities, which every import makes
- * before it moves anything. */
-static bool android_settle_disc(const char *name, bool is_dir, void *ctx) {
-    char *disc = ctx, normalized[10];
-    if (is_dir && nk_manifest_normalize_disc_id(name, normalized) && strcmp(name, normalized) == 0)
-        snprintf(disc, sizeof(normalized), "%s", normalized);
-    return disc[0] == '\0';
-}
-
-/* The build a replace had set aside in `staging` goes back when its game has none installed.
- * False when it is the only copy left and could not be put back. */
+/* The build a replace had set aside in `staging` goes back when its game has none installed. The
+ * game is the one folder in the staging's title-input-identities, which every import makes before
+ * it moves anything. False when it is the only copy left and could not be put back. */
 static bool android_settle_replaced(const char *user_data_root, const char *staging) {
     char disc[10] = "", identities[NK_MAX_PATH * 2], replaced[NK_MAX_PATH * 2];
     char packages[NK_MAX_PATH * 2], target[NK_MAX_PATH * 2];
@@ -8174,7 +8235,7 @@ void nk_title_manifest_settle_android_imports(const char *user_data_root) {
         if (!android_settle_replaced(user_data_root, staging))
             fprintf(stderr, "[PLAYER] Android package import: the old build in %s could not be put "
                             "back; it is kept there.\n", staging);
-        else if (!nk_platform_remove_tree(staging, NULL))
+        else if (!android_staging_remove(staging))
             fprintf(stderr, "[PLAYER] An interrupted import's folder could not be removed.\n");
     }
     free(settle.names);

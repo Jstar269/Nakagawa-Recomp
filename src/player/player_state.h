@@ -2150,6 +2150,8 @@ void player_saves_test_fail_remove(unsigned nth);
 /* Called with the folder at the start of every backup, before the writer looks at it, so a test
    can change the saves between an action's own look at them and the backup (#4946). */
 extern void (*g_player_saves_test_before_backup)(const char *folder);
+/* Called with the private ZIP of Copy to a folder once it is written, before it is read back. */
+extern void (*g_player_saves_test_copy_written)(const char *zip);
 #endif
 
 struct NkKeystore;
