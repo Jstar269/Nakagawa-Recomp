@@ -3519,6 +3519,8 @@ static int coherence_run_mip_clut(void) {
 
 static int coherence_run_mip_span(void);   /* below, with the transform-mode lists */
 
+static int coherence_run_mip_sheet(void);  /* below, with the transform-mode lists */
+
 static int coherence_run_mip_levels(void) {
     static const CohMipCase cases[] = {
         /* Constant mode: the bias is the level, clamped to the highest level; one half
@@ -3560,10 +3562,10 @@ static int coherence_run_mip_levels(void) {
         { "slope-biased",        0x004u, 3u, 2u, 0xF0u, 16, 0, 1, 0, 0, 2.0f, 0 },
         { "slope-clamped",       0x004u, 1u, 2u, 0u,  16, 0, 1, 0, 0, 4.0f, 0 },
         { "slope-between",       0x006u, 3u, 2u, 0u,  16, 1, -1, 0, 0, 1.5f, 0 },
-        /* Level 1 declared 8x8 cannot sit in a halving chain: the software rasterizer draws,
-         * in constant and per-fragment modes alike. */
-        { "chain-fallback",      0x004u, 3u, 1u, 16u, 16, 0, 1, 0, 3u, 0.0f, 1 },
-        { "chain-fallback-auto", 0x004u, 3u, 0u, 0u,   4, 0, -1, 0, 3u, 0.0f, 1 },
+        /* Level 1 declared 8x8 cannot sit in a halving chain: the levels lie side by side in one
+         * image (#6074), in constant and per-fragment modes alike. */
+        { "sheet",               0x004u, 3u, 1u, 16u, 16, 0, 1, 0, 3u, 0.0f, 0 },
+        { "sheet-auto",          0x004u, 3u, 0u, 0u,   4, 0, -1, 0, 3u, 0.0f, 0 },
         /* Only level 1's address changes after const-level-1: the cache must not reuse it. */
         { "level1-moved",        0x004u, 3u, 1u, 16u, 16, 0, 1, 1, 0, 0.0f, 0 },
         { "level1-back",         0x004u, 3u, 1u, 16u, 16, 0, 1, 0, 0, 0.0f, 0 },
@@ -3576,6 +3578,7 @@ static int coherence_run_mip_levels(void) {
     if (!coherence_run_mip_shadow()) ok = 0;
     if (!coherence_run_mip_lod()) ok = 0;
     if (!coherence_run_mip_span()) ok = 0;
+    if (!coherence_run_mip_sheet()) ok = 0;
     if (!coherence_run_mip_slope_change()) ok = 0;
     if (!coherence_run_mip_clut()) ok = 0;
     coherence_mip_reset_state();
@@ -7433,6 +7436,185 @@ static uint32_t msp_list(const MspCell *c) {
     return 0x08040000u;
 }
 
+/* mip-sheet (#6074): textures whose levels no halving chain holds are drawn on the GPU, with no `mips`
+ * fallback, as ge.c draws them. A texel names its level (blue), its column (red) and its row (green), so a
+ * pixel from another level, column or row differs. Each cell draws four bands in perspective that take
+ * level after level, or in through mode a sprite of one level. One pixel in two hundred may
+ * differ in red and green, where the two renderers' coordinates round apart at a texel's edge. Above 1x the
+ * device pixel read back samples beside the guest pixel's centre, so there only the level is compared. */
+#define MSH_TEX  0x08800000u               /* level L at MSH_TEX + L * 0x40000 */
+#define MSH_CLUT 0x08300000u
+#define MSH_BUFW 1024u                     /* every level's buffer width, in texels */
+typedef struct MshCell {
+    const char *name;
+    uint32_t max;                          /* the highest level */
+    uint8_t log2[8][2];                    /* each level's width and height */
+    uint32_t fmt, mode, bias16, tflt, wrap;
+    float slope;
+    int through;                           /* a sprite this many pixels wide, or 0: the quad */
+} MshCell;
+
+static uint32_t msh_level_addr(uint32_t level) { return MSH_TEX + level * 0x40000u; }
+
+static void msh_fill(const MshCell *c, uint32_t change) {
+    for (uint32_t level = 0; level <= c->max; level++) {
+        const uint32_t w = 1u << (c->log2[level][0] > 9u ? 9u : c->log2[level][0]);
+        const uint32_t h = 1u << c->log2[level][1];      /* at most 64 rows: the slot */
+        const uint32_t bpp = c->fmt == 5u ? 1u : 4u, pitch = MSH_BUFW * bpp;
+        uint8_t *t = (uint8_t *)SR_HOST(msh_level_addr(level));
+        for (uint32_t y = 0; y < h; y++)
+            for (uint32_t x = 0; x < w; x++) {
+                if (bpp == 1u) t[y * pitch + x] = (uint8_t)(level << 5 | ((x ^ y) & 31u));
+                else ((uint32_t *)(void *)(t + (size_t)y * pitch))[x] =
+                         0xFF000000u | (0x20u * level + 0x10u) << 16 | ((y * 7u ^ change) & 255u) << 8 | (x * 5u & 255u);
+            }
+    }
+    uint32_t *clut = (uint32_t *)SR_HOST(MSH_CLUT);
+    for (uint32_t i = 0; i < 256u; i++) clut[i] = 0xFF000000u | (i >> 5) * 0x240000u | (i & 31u) * 0x000807u;
+}
+
+static uint32_t msh_list(const MshCell *c) {
+    StpList l;
+    stp_begin(&l, MSP_FB, 3u, 0);
+    stp_emit(&l, 0x24, 0); stp_emit(&l, 0x21, 0); stp_emit(&l, 0x25, 0); stp_emit(&l, 0x27, 0);
+    for (uint32_t level = 0; level <= c->max; level++) {
+        const uint32_t addr = msh_level_addr(level);
+        stp_emit(&l, 0xA0 + level, addr & 0x00FFFFFFu);
+        stp_emit(&l, 0xA8 + level, MSH_BUFW | ((addr & 0xFF000000u) >> 8));
+        stp_emit(&l, 0xB8 + level, (uint32_t)c->log2[level][1] << 8 | c->log2[level][0]);
+    }
+    stp_emit(&l, 0xB0, MSH_CLUT & 0x00FFFFFFu); stp_emit(&l, 0xB1, (MSH_CLUT & 0xFF000000u) >> 8);
+    stp_emit(&l, 0xC5, 3u | (0xFFu << 8)); stp_emit(&l, 0xC4, 32u);
+    stp_emit(&l, 0xC2, c->max << 16);
+    stp_emit(&l, 0xC8, c->mode | (c->bias16 & 0xFFu) << 16);
+    stp_emit(&l, 0xD0, tfz_f24(c->slope));
+    stp_emit(&l, 0xC0, 0);
+    stp_emit(&l, 0xC3, c->fmt); stp_emit(&l, 0xC6, c->tflt); stp_emit(&l, 0xC7, c->wrap);
+    stp_emit(&l, 0xC9, 3u | (1u << 8));
+    stp_emit(&l, 0x1E, 1);
+    ptp_transform_setup(&l, 0);
+    stp_emit(&l, 0x1F, 0);
+    stp_emit(&l, 0x48, tfz_f24(1.0f)); stp_emit(&l, 0x49, tfz_f24(1.0f));
+    stp_emit(&l, 0x4A, 0); stp_emit(&l, 0x4B, 0);
+    stp_emit(&l, 0xD6, 0); stp_emit(&l, 0xD7, 0xFFFFu);
+    RawSpriteVtx *v = (RawSpriteVtx *)SR_HOST(MSP_VERTS);
+    const float tw = (float)(1u << c->log2[0][0]), th = (float)(1u << c->log2[0][1]);
+    if (c->through) {                      /* a little past the texture on every side */
+        v[0] = (RawSpriteVtx){ -0.23f * tw, -0.23f * th, 8.0f, 8.0f, 0.0f };
+        v[1] = (RawSpriteVtx){ 1.27f * tw, 1.27f * th, 8.0f + (float)c->through, 8.0f + (float)c->through, 0.0f };
+    } else {
+        for (uint32_t i = 0; i < 24u; i++) {   /* four bands, each with 3.1 times the texels of the one above */
+            static const uint8_t corner[6] = { 0, 1, 2, 1, 3, 2 };
+            static const float span[4] = { 1.37f, 4.25f, 13.17f, 40.83f };
+            const uint32_t band = i / 6u, at = corner[i % 6u];
+            const float x = at & 1u ? 480.0f : 0.0f, y = 68.0f * (float)(band + (at >> 1));
+            const float z = at & 1u ? 3.6f : -1.2f, w = 0.5f * z + 2.0f;
+            v[i] = (RawSpriteVtx){ at & 1u ? span[band] : -0.31f, at & 2u ? 0.17f * span[band] : -0.13f,
+                                   (x - 240.0f) / 240.0f * w, (136.0f - y) / 136.0f * w, z };
+        }
+    }
+    stp_emit(&l, 0x12, 3u | (3u << 7) | (c->through ? 1u << 23 : 0u));
+    stp_emit(&l, 0x01, MSP_VERTS & 0x00FFFFFFu);
+    stp_emit(&l, 0x04, c->through ? (6u << 16) | 2u : (3u << 16) | 24u);
+    stp_emit(&l, 0xC2, 0); stp_emit(&l, 0xC6, 0); stp_emit(&l, 0xC8, 0);
+    stp_emit(&l, 0x1E, 0);
+    stp_end(&l);
+    return 0x08040000u;
+}
+
+static int coherence_run_mip_sheet(void) {
+#define MSH_ODD {{6,6},{6,4},{3,5},{5,2},{0,0}}
+#define MSH_MANY {{4,3},{3,2},{2,1},{1,0},{0,0},{0,0},{1,1},{3,3}}
+    static const MshCell cells[] = {
+        { "odd sizes",               4u, MSH_ODD, 3u, 0u, 0u, 0x004u, 0u, 0.0f, 0 },
+        { "odd sizes, clamp",        4u, MSH_ODD, 3u, 0u, 0u, 0x004u, 0x101u, 0.0f, 0 },
+        { "odd sizes, linear",       4u, MSH_ODD, 3u, 0u, 0u, 0x105u, 0u, 0.0f, 0 },
+        { "odd sizes, linear clamp", 4u, MSH_ODD, 3u, 0u, 0u, 0x105u, 0x101u, 0.0f, 0 },
+        { "odd sizes, both linear",  4u, MSH_ODD, 3u, 0u, 0u, 0x107u, 0x001u, 0.0f, 0 },
+        { "odd sizes, blended",      4u, MSH_ODD, 3u, 0u, 0xF9u, 0x006u, 0u, 0.0f, 0 },
+        { "odd sizes, slope",        4u, MSH_ODD, 3u, 2u, 0xF0u, 0x004u, 0u, 0.5f, 0 },
+        { "odd sizes, constant",     4u, MSH_ODD, 3u, 1u, 0x20u, 0x004u, 0u, 0.0f, 0 },
+        { "odd sizes, CLUT8",        4u, MSH_ODD, 5u, 0u, 0u, 0x004u, 0u, 0.0f, 0 },
+        { "more levels",             7u, MSH_MANY, 3u, 0u, 0x40u, 0x004u, 0u, 0.0f, 0 },
+        { "more levels, blended",    7u, MSH_MANY, 3u, 0u, 0x40u, 0x007u, 0u, 0.0f, 0 },
+        { "more levels, last",       7u, MSH_MANY, 3u, 1u, 0x70u, 0x004u, 0u, 0.0f, 0 },
+        { "level 0 of 1024",         2u, {{10,4},{9,3},{10,2}}, 3u, 0u, 0xE0u, 0x004u, 0u, 0.0f, 0 },
+        /* the same levels and texels, and level 0 declared half as wide: another texture */
+        { "level 0 of 512",          2u, {{9,4},{9,3},{10,2}}, 3u, 0u, 0xE0u, 0x004u, 0u, 0.0f, 0 },
+        { "sprite, minified",        4u, MSH_ODD, 3u, 0u, 0u, 0x004u, 0u, 0.0f, 37 },
+        { "sprite, magnified",       4u, MSH_ODD, 3u, 0u, 0u, 0x104u, 0x101u, 0.0f, 200 },
+        { "sprite, linear level 1",  4u, MSH_ODD, 3u, 1u, 0x14u, 0x007u, 0x100u, 0.0f, 120 },
+    };
+#undef MSH_ODD
+#undef MSH_MANY
+    const size_t bytes = (size_t)FB_W * FB_H * 4u;
+    uint32_t *fb = (uint32_t *)SR_HOST(MSP_FB), *gpu = (uint32_t *)malloc(bytes);
+    if (!gpu) { fprintf(stderr, "gpu coherence selftest [mip-sheet]: no reference buffer\n"); return 0; }
+    const GeState saved = *s_ge;
+    int ok = 1;
+    const size_t n = sizeof cells / sizeof cells[0];
+    for (size_t i = 0; i <= n; i++) {      /* last the first cell again, its texels rewritten in place */
+        const MshCell *c = &cells[i % n];
+        const char *name = i < n ? c->name : "odd sizes, rewritten";
+        if (s_scale > 1 && (c->through || (c->tflt & 3u) || c->fmt == 5u)) continue;   /* a level's one blue */
+        msh_fill(c, i < n ? 0u : 0x55u);
+        sr_gpu_vram_dirty(MSH_TEX, 8u * 0x40000u);
+        sr_gpu_vram_dirty(MSH_CLUT, 1024u);
+        const uint32_t list = msh_list(c);
+        coherence_reset_targets();
+        memset(fb, 0, bytes);
+        sr_gpu_vram_dirty(MSP_FB, (uint32_t)bytes);
+        ge_set_gpu_hooks(&k_hooks);
+        const unsigned long long fallback0 = s_replay_stats.fallback_prims;
+        ge_run_list(list, 0);
+        const unsigned long long fell = s_replay_stats.fallback_prims - fallback0;
+        GeGpuFbDescriptor desc = { .addr = MSP_FB, .format = 3, .stride = FB_W, .width = 480, .height = 272 };
+        const int read = gegpu_sync_guest_fb(&desc) == GEGPU_SYNC_OK;
+        memcpy(gpu, fb, bytes);
+        memset(fb, 0, bytes);
+        ge_set_gpu_hooks(NULL);
+        ge_run_list(list, 0);
+        ge_set_gpu_hooks(&k_hooks);
+        const int blended = (c->tflt & 2u) != 0u;
+        unsigned drawn = 0, near = 0, wrong = 0, fx = 0, fy = 0;
+        uint32_t blues[256] = { 0 };
+        for (unsigned y = 0; y < 272u; y++)
+            for (unsigned x = 0; x < 480u; x++) {
+                const uint32_t want = fb[y * FB_W + x], got = gpu[y * FB_W + x];
+                /* Above 1x a device pixel by the diagonal a band's two triangles share can be the other one's. */
+                if (s_scale > 1 && fabsf((float)(y % 68u) + 0.5f - 68.0f * (1.0f - ((float)x + 0.5f) / 480.0f)) < 1.5f)
+                    continue;
+                if (!want) { if (got && !wrong++) { fx = x; fy = y; } continue; }
+                drawn++;
+                blues[want >> 16 & 255u]++;
+                if (got == want) continue;
+                /* From the same level; where two levels blend, by the same step of 1/16. */
+                const int db = abs((int)(got >> 16 & 255u) - (int)(want >> 16 & 255u));
+                if (db <= (blended ? 4 : 0)) { near++; continue; }
+                if (!wrong++) { fx = x; fy = y; }
+            }
+        unsigned levels = 0;
+        for (unsigned b = 0; b < 256u; b++) if (blues[b] >= 20u) levels++;
+        const unsigned least = c->mode == 1u || c->through ? 1u : c->mode == 2u ? 2u : 3u;
+        if (!read || fell || wrong || (s_scale == 1 && near * 200u > drawn) || drawn < 1000u || levels < least) {
+            fprintf(stderr, "gpu coherence selftest [mip-sheet]: FAIL %s: readback=%d fallback=%llu drawn=%u levels=%u (at "
+                    "least %u) by-one-texel=%u wrong=%u, first (%u,%u) gpu=%08x software=%08x\n", name, read, fell, drawn, levels,
+                    least, near, wrong, fx, fy, gpu[fy * FB_W + fx], fb[fy * FB_W + fx]);
+            ok = 0;
+            continue;
+        }
+        if (s_scale > 1) printf("gpu coherence selftest: PASS mip-sheet %-24s scale=%d drawn=%u levels=%u\n", name, s_scale,
+                                drawn, levels);
+        else printf("gpu coherence selftest: PASS mip-sheet %-24s drawn=%u levels=%u by-one-texel=%u\n", name, drawn,
+                    levels, near);
+    }
+    *s_ge = saved;
+    ge_state_note_external_write();
+    free(gpu);
+    coherence_reset_targets();
+    return ok;
+}
+
 static int coherence_run_mip_span(void) {
     static const MspCell cells[] = {
         { "auto",          MSP_RANDOM,  0u, 0u,    0x004u, 0.0f,  0, 0u,   0 },
@@ -8989,7 +9171,7 @@ static int coherence_run_tex_declared_size(void) {
         { "512x1024 5551 repeat", 0, 0, 0, 0, 9, 10, 1, 0, 0u, 0u, 0, 4, 1, GEGPU_FALLBACK_MIPS, 0 },
         { "1024x1024 CLUT8 swizzled", 0, 0, 0, 0, 10, 10, 5, 1, 0x101u, 0u, 0, 4, 1, GEGPU_FALLBACK_MIPS, 0 },
         { "1024x1024 CLUT8", 0, 0, 0, 0, 10, 10, 5, 0, 0x100u, 0u, 0, 4, 1, GEGPU_FALLBACK_MIPS, 0 },
-        { "1024x4 with mip levels", 0, 0, 0, 0, 10, 2, 3, 0, 0x101u, 4u, 1, 4, 1, GEGPU_FALLBACK_MIPS, 2 },
+        { "1024x4 with mip levels", 0, 0, 0, 0, 10, 2, 3, 0, 0x101u, 4u, 1, 4, 1, GEGPU_FALLBACK_MIPS, 0 },
     };
     return txc_run("tex-declared-size", cells, sizeof cells / sizeof cells[0],
                    "a texture declared larger than 512 shows its first 512 texels a side at the declared size's "
@@ -9339,10 +9521,10 @@ static void coherence_point_mip_state(void) {
     s_ge->tex_filter = 4u; s_ge->tex_max_level = 1u;
 }
 
-/* psp.frag runs every logic op (#3285), so nothing falls back for GEGPU_FALLBACK_LOGIC_OP: it stays
- * in the counts, at 0. */
+/* The GPU draws every logic op (#3285), write mask (#3294) and list of mip levels (#6074), so nothing
+ * falls back for these reasons: they stay in the counts, at 0. */
 static int fallback_reason_given(int r) {
-    return r != GEGPU_FALLBACK_LOGIC_OP && r != GEGPU_FALLBACK_WRITE_MASK;   /* #3285, #3294 */
+    return r != GEGPU_FALLBACK_LOGIC_OP && r != GEGPU_FALLBACK_WRITE_MASK && r != GEGPU_FALLBACK_MIPS;
 }
 
 static int fallback_counts_scene(int r, GeGpuFallbackCounts c[3]) {
@@ -9370,10 +9552,6 @@ static int fallback_counts_scene(int r, GeGpuFallbackCounts c[3]) {
         break;
     case GEGPU_FALLBACK_RAM_FB: s_ge->fbp = SR_GUEST_RAM_END - 0x1000u; break;   /* its rows leave main RAM */
     case GEGPU_FALLBACK_WIDE_STRIDE: s_ge->fbw = 1024u; s_ge->zbw = 0u; break;   /* the depth stride too */
-    case GEGPU_FALLBACK_MIPS:          /* level 7 of an 8x8 texture: no Vulkan chain holds it */
-        s_ge->tex_enable = 1; s_ge->tex_addr = 0x04180000u; s_ge->tex_w = s_ge->tex_h = 8;
-        s_ge->tex_filter = 4u; s_ge->tex_max_level = 7u;
-        break;
     case GEGPU_FALLBACK_LINE:          /* a textured line with mip levels: its level is ge.c's */
         coherence_point_mip_state();
         break;
@@ -28168,6 +28346,7 @@ static int coherence_selftest_cases(void) {
         if (strcmp(only, "scaled-upload") == 0) return coherence_run_scaled_upload();
         if (strcmp(only, "mip-lod") == 0) return coherence_run_mip_lod();
         if (strcmp(only, "mip-span") == 0) return coherence_run_mip_span();
+        if (strcmp(only, "mip-sheet") == 0) return coherence_run_mip_sheet();
         if (strcmp(only, "mip-clut") == 0) return coherence_run_mip_clut();
         if (strcmp(only, "readback-rows") == 0) return coherence_run_readback_rows();
         if (strcmp(only, "sprite-scaled") == 0) return coherence_run_sprite_scaled();

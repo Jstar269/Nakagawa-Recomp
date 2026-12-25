@@ -47,7 +47,7 @@
  *    PSP-GE-MIP-001), which the sampler's exact log2 does not reproduce, so psp.frag
  *    computes it (F_LODFRAG) and samples with an explicit level of detail, a triangle's one
  *    per 4-pixel span as ge.c does (tri_lod_box, #5779). A level list a
- *    halving chain cannot hold takes the software rasterizer (tex_mip_chain_supported).
+ *    halving chain cannot hold lies in one image, side by side (tex_sheet_upload, #6074).
  *    TEXMODE's multi-CLUT bit moves where each level reads CLUT RAM; the level decode
  *    applies it (ge.c clut_index, PSP-GE-MIP-002) and the chain key holds it (#2031).
  *  - 16-bit precision (5650/5551/4444 framebuffers): the fragment shader snaps its
@@ -288,6 +288,10 @@ enum { F_TEX = 1, F_RGBA = 2, F_DBL = 4, F_FOG = 8, F_PERSP = 16, F_CLEAR = 32,
  * the masked reference and the mask (psp.frag). */
 #define F_CTEST (1 << 20)
 #define F_CTEST_FUNC_SHIFT 21
+/* cfg.y bits 29 and 30 under F_LODFRAG: a sheet of levels (tex_sheet_upload), and TEXLEVEL's constant
+ * mode, which only a sheet leaves to psp.frag. */
+#define LODCFG_SHEET    32u
+#define LODCFG_CONSTANT 64u
 
 typedef struct {
     uint8_t blend_on, srcf, dstf, eq;      /* VkBlendFactor / VkBlendOp values */
@@ -344,6 +348,7 @@ typedef struct {
     float bias;                            /* TEXLEVEL bias (0 in the per-fragment modes) */
     uint32_t addr[7], bufw[7];             /* levels 1..max_level (index = level - 1) */
     uint8_t wlog2[7], hlog2[7];
+    uint8_t wlog2_0, hlog2_0;              /* level 0's declared size, which every level's scale is taken from */
     uint32_t multi_clut;                   /* TEXMODE bit 8 on a CLUT4/CLUT8 chain (#2031) */
 } TexMipKey;
 
@@ -356,6 +361,7 @@ typedef struct {
     VkSampler smp_af;
     VkDescriptorSet set_af;
     int w, h;
+    uint8_t sheet;                         /* `img` holds the levels side by side (tex_sheet_upload, #6074) */
     uint32_t addr, bytes;                  /* guest source range for precise CPU-write invalidation */
     uint32_t bufw;                         /* level 0's buffer width: compared on lookup with addr */
     TexMipKey mip;                         /* compared exactly on lookup, with key */
@@ -6814,8 +6820,8 @@ static int tex_evict_lru(void) {
  * contents are discarded) and the last level moves them all to SHADER_READ_ONLY. Each level
  * has its own staging reservation; a reservation that submits the open chain between two
  * levels leaves the barriers and copies in submission order on the one GE queue. */
-static int tex_upload_level(VkImage img, VkImageLayout *lay, uint32_t level, int last,
-                            const uint32_t *px, int w, int h) {
+static int tex_upload_at(VkImage img, VkImageLayout *lay, uint32_t level, int x, int y, int last,
+                         const uint32_t *px, int w, int h) {
     VkDeviceSize upload_bytes = (VkDeviceSize)(uint32_t)w * (uint32_t)h * 4u;
     UploadReservation upload;
     if (!upload_reserve(upload_bytes, &upload)) return 0;
@@ -6833,6 +6839,7 @@ static int tex_upload_level(VkImage img, VkImageLayout *lay, uint32_t level, int
     bic.imageSubresource.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT;
     bic.imageSubresource.mipLevel = level;
     bic.imageSubresource.layerCount = 1;
+    bic.imageOffset.x = x; bic.imageOffset.y = y;
     bic.imageExtent.width = (uint32_t)w; bic.imageExtent.height = (uint32_t)h; bic.imageExtent.depth = 1;
     bic.bufferOffset = upload.offset;
     vkCmdCopyBufferToImage(s_cmd, upload.buffer, img, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &bic);
@@ -6841,15 +6848,78 @@ static int tex_upload_level(VkImage img, VkImageLayout *lay, uint32_t level, int
     return upload_finish(&upload, SR_PERF_GE_TEXTURE_UPLOAD);
 }
 
+static int tex_upload_level(VkImage img, VkImageLayout *lay, uint32_t level, int last,
+                            const uint32_t *px, int w, int h) {
+    return tex_upload_at(img, lay, level, 0, 0, last, px, w, h);
+}
+
 #ifdef SR_GPU_COHERENCE_SELFTEST
 /* The coherence selftest's texture-upload-failure cells: fail the upload once, right after
  * this level has been copied. UINT32_MAX = never; reset to it when the failure is taken. */
 static uint32_t s_selftest_upload_fail_after = UINT32_MAX;
 #endif
 
-/* Decode the current texture's levels 0..levels-1 through ge.c's sampler and upload them.
- * Chain level L is max(1, w >> L) x max(1, h >> L), which tex_mip_chain_supported() checked
- * is the level's own TEXSIZE. */
+static int tex_mip_chain_supported(void);
+
+static uint32_t log2_pow2(uint32_t v) {
+    uint32_t l = 0;
+    while (v > 1u) { v >>= 1; l++; }
+    return l;
+}
+
+/* The texels level `level` of the current texture holds: its declared size, up to 512 a side. */
+static void tex_level_size(uint32_t level, int *w, int *h) {
+    *w = ge_tex_fetch_size(level ? 1 << s_ge->tex_mip_wlog2[level - 1u] : s_ge->tex_w);
+    *h = ge_tex_fetch_size(level ? 1 << s_ge->tex_mip_hlog2[level - 1u] : s_ge->tex_h);
+}
+
+/* The image of a sheet (tex_sheet_upload): at most 8 levels of 512 columns, the 4096 that every
+ * Vulkan device can hold, and a first row of 8 texels. */
+static void tex_sheet_size(uint32_t levels, int *w, int *h) {
+    int sum = 0, top = 0;
+    for (uint32_t level = 0; level < levels; level++) {
+        int lw, lh;
+        tex_level_size(level, &lw, &lh);
+        sum += lw;
+        if (lh > top) top = lh;
+    }
+    *w = sum > 8 ? sum : 8;
+    *h = top + 1;
+}
+
+/* The levels of a texture that no mip chain holds, side by side from row 1 on, each decoded through
+ * ge.c's sampler (#6074). Row 0 says where each one is, as psp.frag sheet_level reads it. */
+static int tex_sheet_upload(VkImage img, uint32_t levels) {
+    VkImageLayout lay = VK_IMAGE_LAYOUT_UNDEFINED;
+    uint32_t head[8] = {0};
+    int x = 0;
+    if (sr_perf_enabled) sr_perf_texture_cache(0);
+    for (uint32_t level = 0; level < levels; level++) {
+        int lw, lh;
+        tex_level_size(level, &lw, &lh);
+        const uint32_t wl = level ? s_ge->tex_mip_wlog2[level - 1u] : log2_pow2((uint32_t)s_ge->tex_w);
+        const uint32_t hl = level ? s_ge->tex_mip_hlog2[level - 1u] : log2_pow2((uint32_t)s_ge->tex_h);
+        head[level] = wl | (hl << 4) | ((uint32_t)x << 8);
+        uint64_t decode_started = cpu_profile_now();
+        uint64_t perf_decode_started = sr_perf_now_ns();
+        if (level == 0u) ge_decode_tex_rgba(s_texscratch);
+        else ge_decode_tex_level_rgba(level, s_texscratch);
+        if (perf_decode_started)
+            sr_perf_texture_decode(perf_decode_started,
+                                   level ? tex_level_source_size(level) : tex_source_size());
+        cpu_profile_add(GEGPU_CPU_TEXTURE_DECODE, decode_started);
+        if (!tex_upload_at(img, &lay, 0u, x, 1, 0, s_texscratch, lw, lh)) return 0;
+#ifdef SR_GPU_COHERENCE_SELFTEST
+        if (level == s_selftest_upload_fail_after) {
+            s_selftest_upload_fail_after = UINT32_MAX;
+            return 0;
+        }
+#endif
+        x += lw;
+    }
+    return tex_upload_at(img, &lay, 0u, 0, 0, 1, head, 8, 1);
+}
+
 /* A 64-bit hash of every decoded texel and the size: the chain cache's key. */
 static uint64_t tex_hm_content_hash(const uint32_t *t, uint32_t w, uint32_t h) {
     const size_t n = (size_t)w * h;
@@ -7090,11 +7160,15 @@ static int tex_hm_build(TexEnt *e, int streaming) {
     return 1;
 }
 
-/* `hm`: the entry whose host chain (tex_mips.h) follows level 0, or NULL. The decode uploads
+/* Decode the current texture's levels 0..levels-1 through ge.c's sampler and upload them. Chain
+ * level L is max(1, w >> L) x max(1, h >> L), which tex_mip_chain_supported() checks is the level's
+ * own TEXSIZE; any other levels make a sheet.
+ * `hm`: the entry whose host chain (tex_mips.h) follows level 0, or NULL. The decode uploads
  * level 0 alone and marks the chain stale; tex_hm_build makes it at the first bind it applies to. */
 static int tex_decode_upload(VkImage img, int w, int h, uint32_t levels, TexEnt *hm) {
     VkImageLayout lay = VK_IMAGE_LAYOUT_UNDEFINED;
     const int chain = hm && hm->hm_levels > 1u && levels == 1u;
+    if (!tex_mip_chain_supported()) return tex_sheet_upload(img, levels);
     if (sr_perf_enabled) sr_perf_texture_cache(0);
     for (uint32_t level = 0; level < levels; level++) {
         int lw = w >> level, lh = h >> level;
@@ -7211,7 +7285,7 @@ static int tex_make(int w, int h, uint32_t levels, uint32_t img_levels, int min_
  * snapshot never come here. The anisotropic pair is made the first time it is needed; if it
  * cannot be, the draw keeps the plain set. */
 static VkDescriptorSet tex_entry_set(TexEnt *e) {
-    if (!s_ace_af) return e->set;
+    if (!s_ace_af || e->sheet) return e->set;   /* a sheet is read texel by texel, past any sampler */
     if (!(tex_filter_variant(s_ge->tex_filter) & 2u) || (s_ge->vtype & (1u << 23))) return e->set;
     if (!e->set_af) {
         VkSamplerCreateInfo sci;
@@ -7249,6 +7323,8 @@ static void tex_mip_key(TexMipKey *k) {
     k->bias = tex_lod_per_fragment(k->mode) ? 0.0f : g->tex_lod_bias;
     /* ge.c's clut_index moves the levels of a CLUT4 or CLUT8 chain by the bit. */
     k->multi_clut = (g->tex_fmt == 4u || g->tex_fmt == 5u) ? g->tex_multi_clut & 1u : 0u;
+    k->wlog2_0 = (uint8_t)log2_pow2((uint32_t)g->tex_w);
+    k->hlog2_0 = (uint8_t)log2_pow2((uint32_t)g->tex_h);
     for (uint32_t i = 0; i < k->max_level; i++) {
         k->addr[i] = g->tex_mip_addr[i];
         k->bufw[i] = g->tex_mip_bufw[i];
@@ -7257,20 +7333,14 @@ static void tex_mip_key(TexMipKey *k) {
     }
 }
 
-static uint32_t log2_pow2(uint32_t v) {
-    uint32_t l = 0;
-    while (v > 1u) { v >>= 1; l++; }
-    return l;
-}
-
 /* Whether the current state's mip levels fit one Vulkan mip chain and sampler (#1373). In
  * the automatic and slope modes psp.frag picks the level per fragment in the PSP's 1/16-level
  * arithmetic (ge.c tex_detail16, F_LODFRAG), so every mode fits. A chain halves every level
  * down to 1x1, while the GE takes each level's size from its own TEXSIZE: a level whose
  * size is not max(1, level-0 size >> level) on both axes, or more levels than a halving
- * chain of level 0 has, cannot be sampled from one image either.
- * gpu_state_unsupported_reason() sends such draws to the software rasterizer, which samples
- * every level as given. A state without mip levels, or one drawn untextured, always fits. */
+ * chain of level 0 has, cannot be sampled from one mip chain. The levels of such a texture lie
+ * side by side in one image instead (tex_sheet_upload, #6074). A state without mip levels, or one
+ * drawn untextured, always fits. */
 static int tex_mip_chain_supported(void) {
     const GeState *g = s_ge;
     if (!g->tex_enable || g->clear || !g->tex_addr || !ge_tex_mip_active(g)) return 1;
@@ -8045,9 +8115,8 @@ static void tex_dump_note(TexEnt *e, uint32_t levels) {
          * as a new file. */
         const int refresh = nk_platform_file_exists(path);
         if (refresh && level == 0u) { s_dump.present++; continue; }
-        int lw = e->w >> level, lh = e->h >> level;
-        if (lw < 1) lw = 1;
-        if (lh < 1) lh = 1;
+        const int lw = level ? ge_tex_fetch_size(1 << e->mip.wlog2[level - 1]) : e->w;
+        const int lh = level ? ge_tex_fetch_size(1 << e->mip.hlog2[level - 1]) : e->h;
         const uint64_t bound = sr_png_encode_bound((uint32_t)lw, (uint32_t)lh);
         const uint64_t texels = (uint64_t)lw * (uint64_t)lh;
         if (!bound || texels > TEX_DUMP_SCRATCH_TEXELS) {
@@ -9009,11 +9078,6 @@ static VkDescriptorSet tex_get(void) {
     uint32_t mip_bytes[7] = {0};
     tex_mip_key(&mip);
     if (mip.max_level) {
-        if (!tex_mip_chain_supported()) {
-            /* gpu_state_unsupported_reason() routes these states to the software rasterizer. */
-            fprintf(stderr, "gegpu: unsupported mip chain reached the texture cache (#1373)\n");
-            return s_white_set;
-        }
         for (uint32_t i = 0; i < mip.max_level; i++) mip_bytes[i] = tex_level_source_size(i + 1u);
         tex_mip_targets_readback(&mip, mip_bytes);
     }
@@ -9096,7 +9160,10 @@ static VkDescriptorSet tex_get(void) {
     TexEnt *e = &s_tex[s_tex_n];
     memset(e, 0, sizeof(*e));
     e->hm_levels = tex_hm_levels_for(w, h, levels, min_linear);
-    if (!tex_make(w, h, levels, e->hm_levels, min_linear, mag_linear, clamp_u, clamp_v, &mip,
+    e->sheet = !tex_mip_chain_supported();
+    int iw = w, ih = h;
+    if (e->sheet) tex_sheet_size(levels, &iw, &ih);
+    if (!tex_make(iw, ih, e->sheet ? 1u : levels, e->hm_levels, min_linear, mag_linear, clamp_u, clamp_v, &mip,
                   &e->img, &e->mem, &e->view, &e->smp))
         return s_white_set;
     e->w = w; e->h = h;
@@ -9822,6 +9889,7 @@ static void build_state(int persp, int sprite, Batch *b) {
     unsigned filter_variant = tex_filter_variant(g->tex_filter);
     int flags = premul;
     uint32_t lodcfg = 0u;                  /* cfg.y bits 24-31 under F_LODFRAG */
+    uint32_t cfgx_mid = 0u;                /* cfg.x bits 3-7: a palette read's shift, or a sheet's wrap and filters */
     if (clear) flags |= F_CLEAR;
     if (persp && !(clear && sprite)) flags |= F_PERSP;   /* minz/maxz discard */
     if (persp && g->fog_enable && !clear) flags |= F_FOG;
@@ -9835,10 +9903,16 @@ static void build_state(int persp, int sprite, Batch *b) {
         b->pc.texsize[1] = (float)ge_tex_fetch_size(g->tex_h);
         /* Automatic or slope level of detail, per fragment in psp.frag (#1373). Such a state
          * always samples a cached chain: a render target bound directly has no levels. */
-        if (ge_tex_mip_active(g) && tex_lod_per_fragment(g->tex_level_mode)) {
+        const int sheet = !tex_mip_chain_supported();   /* always picked in psp.frag, the constant mode too */
+        if (ge_tex_mip_active(g) && (sheet || tex_lod_per_fragment(g->tex_level_mode))) {
             flags |= F_LODFRAG;
             lodcfg = (g->tex_level_mode == 2u ? 1u : 0u) | (((g->tex_filter >> 1) & 1u) << 1) |
                      ((g->tex_max_level & 7u) << 2);
+            if (sheet) {
+                lodcfg |= LODCFG_SHEET | (tex_lod_per_fragment(g->tex_level_mode) ? 0u : LODCFG_CONSTANT);
+                cfgx_mid = (g->tex_wrap & 1u) | (((g->tex_wrap >> 8) & 1u) << 1) |
+                           ((g->tex_filter & 1u) << 2) | (((g->tex_filter >> 8) & 1u) << 3);
+            }
             b->pc.texenv[3] = g->tex_lod_slope;
             b->pc.fogcol[3] = (float)(int)(g->tex_lod_bias * 16.0f);
         }
@@ -9935,7 +10009,6 @@ static void build_state(int persp, int sprite, Batch *b) {
     b->dset = s_white_set;
     b->tsrc = NULL; b->tsnap = 0; b->tvar = (uint8_t)filter_variant;
     b->pset = VK_NULL_HANDLE;
-    uint32_t pal_shift = 0u;               /* cfg.x bits 3-7 for a palette read */
     if (textured) {
         uint64_t lookup_started = cpu_profile_now();
         const uint32_t tex_key = tgt_key(g->tex_addr);
@@ -10008,7 +10081,7 @@ static void build_state(int persp, int sprite, Batch *b) {
                 if (pset) {
                     b->pset = pset;
                     b->pc.cfg[1] |= (int32_t)(1u << 28);
-                    pal_shift = (g->clut_fmt >> 2) & 0x1Fu;
+                    cfgx_mid = (g->clut_fmt >> 2) & 0x1Fu;
                 }
                 if (src == s_cur) {
                     /* feedback loop: sample a snapshot copy; reuse the previous snapshot
@@ -10108,7 +10181,7 @@ static void build_state(int persp, int sprite, Batch *b) {
         if (s_cpu_profile) s_cpu_profile_stats.snapshot_requests++;
         if (sr_perf_enabled) sr_perf_ge_event(SR_PERF_GE_SNAPSHOT_REQUEST, 1);
     }
-    b->pc.cfg[0] = (int32_t)((g->tex_func & 7) | (pal_shift << 3) | ((uint32_t)flags << 8));
+    b->pc.cfg[0] = (int32_t)((g->tex_func & 7) | (cfgx_mid << 3) | ((uint32_t)flags << 8));
 }
 
 /* ---- built-state template (state rebuilt per CHANGE, not per primitive) ------------------ */
@@ -10635,7 +10708,6 @@ static int gpu_state_unsupported_reason(void) {
     if (s_ge->fbw > GEGPU_FB_MAX_STRIDE || (s_ge->zbw ? s_ge->zbw : s_ge->fbw) > FB_W)
         return GEGPU_FALLBACK_WIDE_STRIDE;
     /* Mip levels one Vulkan mip chain cannot hold (#1373). */
-    if (!tex_mip_chain_supported()) return GEGPU_FALLBACK_MIPS;
     return -1;
 }
 

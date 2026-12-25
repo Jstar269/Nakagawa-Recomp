@@ -82,7 +82,9 @@ layout(set = 2, binding = 0) uniform sampler2D u_dst;
  * 16384 per-fragment level of detail (#1373): TEXLEVEL automatic or slope mode, chosen
  * per fragment, or per 4-pixel span of a triangle (#5779), as ge.c tex_detail16 and
  * ge_tex_level_pick choose it; cfg.y bits 24-31 = slope mode | mipmap-linear << 1 | highest level << 2, texenv.a = TEXLODSLOPE,
- * fogcol.a = the TEXLEVEL bias in 1/16 (the sampler spans every level).
+ * fogcol.a = the TEXLEVEL bias in 1/16 (the sampler spans every level). Bit 5 of those: the levels
+ * lie side by side in one image (sheet_level, #6074), and cfg.x bits 3-6 hold the U and V clamp bits
+ * and the linear bits of TEXFILTER's minification and magnification fields; bit 6: constant mode.
  * 32768 constant stencil (ge_gpu.c stencil_fixed_alpha): an 8888 stencil state that reads
  * no destination stores bl.z (0-255) as its alpha; u_dst is not read.
  * 65536 full colour (the host twin with Enhanced 32-bit colour, #2050; never set for the
@@ -258,6 +260,22 @@ ivec4 ct_bilinear(vec2 uv, ivec2 sz, bvec2 cm, ivec2 off, int sc, ivec2 lim) {
             t01 * ((16 - f.x) * f.y) + t11 * (f.x * f.y)) >> 8;
 }
 
+/* Level `level` of a texture whose levels no Vulkan mip chain holds (ge_gpu.c tex_sheet_upload,
+ * #6074), as ge.c sample_level_f reads it. u_tex holds every level side by side from row 1 on; texel
+ * `level` of row 0 has the logarithms of the level's declared size in its red byte (width in the low
+ * four bits) and the level's first column in green and blue. `uv` is the coordinate over level 0's
+ * declared size, and the two sizes' ratio is a power of two, so scaling it is exact. */
+ivec4 sheet_level(vec2 uv, int level, bool linear) {
+    uvec4 h0 = uvec4(texelFetch(u_tex, ivec2(0, 0), 0) * 255.0 + vec4(0.5));
+    uvec4 h = uvec4(texelFetch(u_tex, ivec2(level, 0), 0) * 255.0 + vec4(0.5));
+    ivec2 lg0 = ivec2(h0.r & 15u, h0.r >> 4), lg = ivec2(h.r & 15u, h.r >> 4);
+    vec2 p = ct_snap(uv * uintBitsToFloat(uvec2(lg - lg0 + ivec2(127)) << 23));
+    ivec2 sz = min(ivec2(1) << lg, ivec2(512)), off = ivec2(int(h.g | (h.b << 8)), 1);
+    bvec2 cm = bvec2(((pc.cfg.x >> 3) & 1) != 0, ((pc.cfg.x >> 4) & 1) != 0);
+    ivec2 lim = textureSize(u_tex, 0) - ivec2(1);
+    return linear ? ct_bilinear(p, sz, cm, off, 1, lim) : ct_texel(ivec2(floor(p)), sz, cm, off, 1, lim);
+}
+
 void main() {
     int flags = pc.cfg.x >> 8;
     int fbfmt = (flags >> 10) & 3;
@@ -391,10 +409,13 @@ void main() {
                  * minification field (ge.c shade), and an explicit LOD of 0.25 keeps the
                  * sampler on it while nearest mipmap mode stays on level 0. */
                 int lcfg = (pc.cfg.y >> 24) & 0xFF, lmax = (lcfg >> 2) & 7;
+                bool sheet = (lcfg & 32) != 0;
                 int detail16 = int(pc.fogcol.a);
                 float q = lod_tri ? lod_span_q(lod_scale) : v_rw;
                 float rho = uvbox.x > uvbox.z ? uvbox.z : uvbox.y > uvbox.w ? uvbox.w : 0.0;
-                if ((lcfg & 1) != 0) {
+                if ((lcfg & 64) != 0) {
+                    /* constant mode (sheets only): the bias alone */
+                } else if ((lcfg & 1) != 0) {
                     detail16 += 16 + lod_log16(pc.texenv.a) - lod_log16(q);
                 } else if (lod_tri) {
                     detail16 += int(bitfieldExtract(v_uvbox.x, 17, 12)) - 127 * 16 - lod_log16(q);
@@ -405,16 +426,22 @@ void main() {
                     vec2 dx = (duv_dx - u0 * drw_dx) / rw, dy = (duv_dy - u0 * drw_dy) / rw;
                     detail16 += lod_log16(sqrt(max(dot(dx, dx), dot(dy, dy))));
                 }
-                float lod = 0.0;
+                int level = 0, frac = 0;
                 if (detail16 > 0) {
-                    int level, frac = 0;
                     if ((lcfg & 2) != 0) { level = detail16 >> 4; frac = detail16 & 15; }
                     else                 level = (detail16 + 8) >> 4;
                     if (level >= lmax) { level = lmax; frac = 0; }
-                    lod = float(level) + float(frac) / 16.0;
-                    if (lod == 0.0) lod = 0.25;
                 }
-                t = textureLod(u_tex, uv / pc.texsize.xy, lod) * 255.0;
+                if (sheet) {
+                    bool linear = ((pc.cfg.x >> (detail16 > 0 ? 5 : 6)) & 1) != 0;
+                    ivec4 s = sheet_level(uv_ct, level, linear);
+                    if (frac > 0) s = (s * (16 - frac) + sheet_level(uv_ct, level + 1, linear) * frac) >> 4;
+                    t = vec4(s);
+                } else {
+                    float lod = float(level) + float(frac) / 16.0;
+                    if (detail16 > 0 && lod == 0.0) lod = 0.25;
+                    t = textureLod(u_tex, uv / pc.texsize.xy, lod) * 255.0;
+                }
             } else if ((flags & 8388608) != 0) {
                 /* A host-built chain: the footprint of this device pixel, by the quotient rule
                  * from the derivatives taken above before any discard (explicit gradients need

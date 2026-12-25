@@ -227,7 +227,16 @@ Enabled with `SR_GPU_GE=1`. Implementation:
   q = 0 crosses goes to `ge.c` for the `texture` reason, as does a slope level of detail, which reads 1/w.
 - A side declared larger than 512 (up to 32768) decodes its first 512 texels, and the coordinates follow
   the declared size (`ge_tex_fetch_size`, #5675): a clamped axis repeats texel 511, as a PSP does in the
-  public pspautotests recording. With mip levels such a texture goes to `ge.c` for the `mips` reason.
+  public pspautotests recording.
+- A PSP texture gives every mip level a size of its own, and may have more levels than halving gives. Vulkan's
+  chain can't hold such a texture, or one with mip levels and a side above 512, so its levels lie side by
+  side in one image (`tex_sheet_upload`, #6074). A first row holds each level's declared size and first column.
+  `psp.frag` (`sheet_level`) picks the level as for any other texture, reads single texels and filters them
+  in whole numbers, as `ge.c` does. It takes one binding like any texture, and at most 4096 x 513 texels,
+  which every Vulkan device holds. Texture packs, scaled copies and host-built chains leave it alone, as
+  they do every texture with mip levels, and anisotropic filtering has no sampler to apply to. `mip-sheet` in
+  `gpu-coherence-selftest` compares sizes, wraps, filters, modes and formats with `ge.c`. A chain that
+  halves is sampled as before.
 
 ### Phase 3 — full GE on GPU / cleanup
 

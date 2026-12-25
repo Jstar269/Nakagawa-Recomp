@@ -1468,7 +1468,8 @@ $(HIDDEN_WINDOW_TARGETS): export SR_WINDOW_HIDDEN ?= 1
 # cases (#3972, #5937: pictures that share guest bytes, and the write-backs they cost) and detail-kept
 # (#5937: a write-back keeps the other picture's detail beside it) run again alone at render scales 2 and 4,
 # and so does mip-span
-# (#5779: a triangle's mip level is ge.c's, one per 4-pixel span; its random meshes at 1x only); the sprite-scaled and
+# (#5779: a triangle's mip level is ge.c's, one per 4-pixel span; its random meshes at 1x only) and mip-sheet (#6074:
+# mip levels no halving chain holds; above 1x only which level a pixel shows); the sprite-scaled and
 # uv-edge-clamp cases (#2110) run alone at scales 2, 3 and 4; rtt-scale and rtt-scale-offset (#2052:
 # a quarter-size render target, its own or a sub-rectangle of a larger one, sampled back, linear,
 # at the render scale and not at 1x, then read by the CPU) and rtt-edge (a texture inside a target
@@ -1677,6 +1678,8 @@ gpu-coherence-selftest: $(GPU_COHERENCE_BIN)
 	$(GPU_COHERENCE_RUN) --scale 4 --case mip-lod
 	$(GPU_COHERENCE_RUN) --scale 2 --case mip-span
 	$(GPU_COHERENCE_RUN) --scale 4 --case mip-span
+	$(GPU_COHERENCE_RUN) --scale 2 --case mip-sheet
+	$(GPU_COHERENCE_RUN) --scale 4 --case mip-sheet
 	$(GPU_COHERENCE_RUN) --scale 4 --case mip-clut
 	$(GPU_COHERENCE_RUN) --scale 2 --case readback-rows
 	$(GPU_COHERENCE_RUN) --scale 4 --case readback-rows

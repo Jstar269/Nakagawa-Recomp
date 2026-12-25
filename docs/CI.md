@@ -1035,7 +1035,8 @@ hosted lavapipe check before this step requires `VK_EXT_fragment_shader_interloc
 every device pixel of an uploaded target must hold its guest pixel, and so does its mip-lod case,
 where the shader's per-fragment mip level must not change with the render scale, and so does its
 mip-span case, where a triangle's level must be the software renderer's one value for each 4-pixel
-span of a row (at 1x it also draws random meshes), and so does its
+span of a row (at 1x it also draws random meshes), and so does its mip-sheet case, where a texture whose
+mip levels don't halve must show the software renderer's levels, and so does its
 readback-rows case, where guest memory must get the top-left device pixel of each cell while the
 rows it does not keep stay out of the staging buffer, then once more on the `SR_GPU_READBACK_FULL`
 reference path, and so does its sprite-scaled case (also at scale 3), where a nearest 1:1
