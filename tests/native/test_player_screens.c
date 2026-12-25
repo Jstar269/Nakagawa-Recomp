@@ -3374,6 +3374,32 @@ static void test_router(void) {
           "router refuses routes it does not draw");
     CHECK(nk_ui_router_current(router) == PLAYER_UI_ROUTE_ABOUT &&
           nk_ui_router_depth(router) == 1u, "a refused route leaves the stack alone");
+    /* #5909: the generation, which cancels an open file window's answer, moves only when the
+       player goes to another page: not for a question or a page the launcher opened. */
+    {
+        const PlayerUiRoute questions[] = {PLAYER_UI_ROUTE_REBUILD, PLAYER_UI_ROUTE_ADD_BUILD,
+                                           PLAYER_UI_ROUTE_STOP, PLAYER_UI_ROUTE_LEAVE,
+                                           PLAYER_UI_ROUTE_UPDATE_QUESTION};
+        unsigned at;
+        CHECK(nk_ui_router_replace(router, PLAYER_UI_ROUTE_LIBRARY), "router goes to the Library");
+        at = nk_ui_router_generation(router);
+        for (size_t i = 0u; i < sizeof(questions) / sizeof(questions[0]); ++i) {
+            CHECK(nk_ui_router_push(router, questions[i]) && nk_ui_router_generation(router) == at,
+                  "a question over the page is no move");
+            CHECK(nk_ui_router_pop(router) && nk_ui_router_generation(router) == at,
+                  "its answer is no move");
+        }
+        CHECK(nk_ui_router_push_by_launcher(router, PLAYER_UI_ROUTE_TITLE) &&
+              nk_ui_router_current(router) == PLAYER_UI_ROUTE_TITLE &&
+              nk_ui_router_replace(router, PLAYER_UI_ROUTE_LIBRARY) &&
+              nk_ui_router_generation(router) == at, "a page the launcher opened is no move");
+        CHECK(nk_ui_router_push(router, PLAYER_UI_ROUTE_TITLE) &&
+              nk_ui_router_generation(router) != at, "a page the player opened is a move");
+        at = nk_ui_router_generation(router);
+        CHECK(nk_ui_router_push(router, PLAYER_UI_ROUTE_STOP) &&
+              nk_ui_router_replace(router, PLAYER_UI_ROUTE_LIBRARY) &&
+              nk_ui_router_generation(router) != at, "leaving the player's page is a move");
+    }
     nk_ui_router_destroy(router);
 }
 
@@ -18837,6 +18863,19 @@ static void test_build_for_android_dialog(void) {
           "while another build runs the dialog says why Build waits");
     action = activate_android_button(PLAYER_UI_ID_ANDROID_BUILD, &android);
     CHECK(action.kind == PLAYER_UI_ACTION_NONE, "while another build runs there is no Build");
+    /* #5910: the NDK screen's Check again starts the build too, so it waits as Build does. */
+    android.stage = PLAYER_UI_ANDROID_NDK_MISSING;
+    nk_ui_begin(ui, 0.0);
+    (void)player_ui_screen_android(ui, &android);
+    (void)end_frame(ui);
+    (void)dump_frame(ui, dump, sizeof(dump));
+    CHECK(strstr(dump, "Another game is building.") != NULL,
+          "while another build runs the NDK screen says why Check again waits");
+    action = activate_android_button(PLAYER_UI_ID_ANDROID_CHECK_AGAIN, &android);
+    CHECK(action.kind == PLAYER_UI_ACTION_NONE, "while another build runs there is no Check again");
+    CHECK(android_default_focus(&android) == PLAYER_UI_ID_ANDROID_BACK,
+          "with Check again off, Back has the focus");
+    android.stage = PLAYER_UI_ANDROID_CHOOSE;
     android.blocked = NULL;
     android.replaces_other_image = true;
     nk_ui_begin(ui, 0.0);
@@ -20201,6 +20240,8 @@ static void test_build_queue_screens(void) {
     CHECK(strstr(dump, "\"PAUSE\"") != NULL, "a running queue offers Pause");
     CHECK(strstr(dump, "One build at a time, so this PC stays usable.") != NULL,
           "a running queue's hint says one build runs at a time");
+    CHECK(nk_ui_focused(ui) == PLAYER_UI_ID_QUEUE_BACK,
+          "the queue opens on Back, not on a button that moves or removes a game (#5910)");
     nk_ui_destroy(ui);
     CHECK(queue_op_is(activate_queue_button(PLAYER_UI_ID_QUEUE_PAUSE, &queue),
                       PLAYER_UI_QUEUE_PAUSE, 0u), "Pause pauses a running queue");

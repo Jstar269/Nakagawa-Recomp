@@ -801,6 +801,7 @@ typedef enum {
     PLAYER_PICK_DISC = 0,      /* Add disc, Choose another disc, the wizard's Choose */
     PLAYER_PICK_APK,           /* Build for Android > Choose APK */
     PLAYER_PICK_ANDROID_FILE,  /* an Android game's page > Choose exported file (#4212) */
+    PLAYER_PICK_SAVE,          /* Saves > Add a save, on a desktop (#4824) */
     PLAYER_PICK_KIND_COUNT
 } PlayerPickKind;
 
@@ -841,6 +842,8 @@ typedef enum {
     PLAYER_ERROR_RETRY_NONE = 0,
     PLAYER_ERROR_RETRY_RESTART_GAME,  /* "Restart game": launch subject_disc_id again */
     PLAYER_ERROR_RETRY_BUILD,         /* "Try again": build subject_disc_id again */
+    PLAYER_ERROR_RETRY_QUEUE,         /* "Try again": resume the build queue, whose build of
+                                         subject_disc_id could not start */
     PLAYER_ERROR_RETRY_DELETE_KEPT,   /* "Delete kept copy": delete what the import of the
                                          program subject_disc_id kept after it left the
                                          library (player_app_delete_kept_homebrew) */
@@ -1217,12 +1220,15 @@ typedef struct {
  * "pending", "done", "missing_disc" or "failed", and a title whose build was
  * running when the player closed is saved as "pending" and starts again.
  * Schema 1 had no kind: every title in it is a rebuild, and the next save
- * writes schema 3. Schema 3 adds an optional "variant" for pinned rebuilds.
+ * writes schema 3. Schema 3 adds an optional "variant" for pinned rebuilds. An
+ * entry without one (always so in schemas 1 and 2) follows PLAY.
  * A queue with an image selection uses schema 4 and a hexadecimal "image" key.
- * Without it (including schemas 1 and 2), follow PLAY. A file with another
- * format or an unknown member is not resumed. A file with a newer schema_version is not resumed and never
- * replaced or removed: this player's queue then lasts until it closes. The
- * file goes once nothing is pending.
+ * Schema 5, written only when it is needed, lets a "build" have a "variant" too: a
+ * game's first build of one version beside another version of it in the queue.
+ * A file with another format or an unknown member is not resumed. A file with a
+ * newer schema_version is not resumed and never replaced or removed: this
+ * player's queue then lasts until it closes. The file goes once nothing is
+ * pending.
  *
  * The queue screen's Pause lives beside it in rebuild-queue-paused, a marker
  * whose presence alone means "paused" (its bytes are never read).
@@ -1231,7 +1237,8 @@ typedef struct {
  * beside it is stale (an older player finished the queue) and goes at start. */
 #define PLAYER_REBUILD_QUEUE_FORMAT "nakagawa-rebuild-queue"
 #define PLAYER_REBUILD_QUEUE_VARIANT_SCHEMA_VERSION 3
-#define PLAYER_REBUILD_QUEUE_SCHEMA_VERSION 4
+#define PLAYER_REBUILD_QUEUE_IMAGE_SCHEMA_VERSION 4
+#define PLAYER_REBUILD_QUEUE_SCHEMA_VERSION 5
 #define PLAYER_REBUILD_QUEUE_FILE "rebuild-queue.json"
 #define PLAYER_REBUILD_QUEUE_PAUSED_FILE "rebuild-queue-paused"
 
@@ -1247,6 +1254,9 @@ typedef struct {
     /* Setup keeps the screen until the library returns. Keep its queued start
        error separate from any error setup itself needs to show. Session only. */
     ErrorState deferred_start_error;
+    /* The next build has to ask for the build tools download, and a disc is being set up:
+       nothing starts until the library shows. Session only. */
+    bool tools_after_setup;
     /* The person paused it (the queue screen's Pause): the build that runs
        finishes, and no next one starts until Resume. Saved as the
        rebuild-queue-paused marker, so it stays paused after a restart; Add to
@@ -1326,6 +1336,10 @@ struct PlayerApp {
     SetupWizardState wizard;
     PlayerPackageBuildPreflight package_build_preflight;
     PackageBuildSession build_session;
+    /* The stretch the system is kept awake for (player_app_update_build_awake), and whether the
+       system took the request, so only one it took is given back. */
+    bool build_awake;
+    bool build_awake_granted;
     bool asking_cancel;  /* the question over the build or build tools progress card */
     /* The build session whose failure or cancellation has been shown, so the
        main loop shows it once and the user can leave the card (#1277). */
@@ -1679,10 +1693,16 @@ struct PlayerApp {
     char drop_paths[PLAYER_DROP_QUEUE_MAX][NK_MAX_PATH];
     size_t drop_count;       /* queued disc images, in drop order */
     size_t drop_next;        /* the next queued image to open */
+    size_t drop_opened;      /* this batch's disc images opened before a later drop joined it */
     size_t drop_seen;        /* every file this batch has seen */
+    size_t drop_new;         /* of those, the files of the drop that arrives or came last */
+    size_t drop_not_taken;   /* of those, the files past the queue's limit */
+    size_t drop_skipped;     /* of those, the files that are not disc images */
+    char drop_skipped_name[96]; /* the first of them, by its file name */
     size_t drop_too_long;    /* of those, the files whose path does not fit a queue slot (#4737) */
     char drop_long_name[96]; /* the first of them, by its file name */
     bool drop_long_pending;  /* a lone file was refused for its path; player_app_drop_show_refusal says so */
+    bool drop_joined;        /* a later drop joined this batch while files of it waited (#5909) */
     bool drop_active;        /* between player_app_drop_begin and player_app_drop_finish */
     char drop_notice[512];
     bool drop_notice_visible; /* the library has shown it; leaving the library clears it */
@@ -2041,6 +2061,9 @@ typedef struct {
 } PlayerSaveUnitSummary;
 
 #if defined(NK_PLAYER_STATE_TEST_SEAMS)
+/* Test seam: the most rows the list of refused saves may grow to; growing past it fails as it
+   does when memory runs out (#4851). */
+extern size_t g_player_state_test_save_refused_rows_max;
 /* Test seam (player-state test build only): called in player_app_monitor_game_session
    after its live read of the session file and before it checks whether the child
    still runs, so a test can append what a child wrote between those two points. */
@@ -2170,6 +2193,9 @@ PlayerSavesResult player_app_add_save(PlayerApp *app, int game_index, const char
                                       size_t error_size);
 
 void player_app_set_view(PlayerApp *app, PlayerView view);
+/* As player_app_set_view, for a view that the launcher opens by itself, such as the library after
+   a build's check: it is not the player's move, so it cancels no open file picker (#5909). */
+void player_app_set_view_by_launcher(PlayerApp *app, PlayerView view);
 void player_app_set_error(PlayerApp *app, const char *code, const char *title, const char *msg, const char *recovery_label, PlayerView return_view);
 void player_app_set_pick_again_error(PlayerApp *app, const char *code, const char *title,
                                      const char *message, PlayerView return_view);
@@ -2217,8 +2243,13 @@ const char *player_build_tool_missing_text(NkHostKind host, const char *tool,
    card's details and the reason its boundary text, so Copy details masks the one
    and keeps the other (#4647). */
 void player_app_set_folder_open_error(PlayerApp *app, const char *path, const char *reason);
-/* Dropped files (#2007). player_app_drop_begin starts a batch, player_app_drop_add adds each
-   file, and player_app_drop_finish closes it. A lone file is returned as it is, whatever it
+/* Dropped files (#2007). player_app_drop_begin starts a drop, player_app_drop_add adds each
+   file, and player_app_drop_finish closes it. The first file starts a new batch; while files of
+   the last batch wait, it joins that one and its files wait behind them (#5909), but one that
+   waits already is not added twice. A drop without a
+   file, such as a drag that leaves the window again, changes nothing. player_app_drop_finish is
+   true when the caller opens the first file now; false when no file came, or the files joined a
+   batch, which the library opens in turn. A lone file is returned as it is, whatever it
    is: the caller runs the single-file path it always has. Of several, the disc images (.iso,
    .cso, .zso, .chd, .pbp) are queued and the rest are skipped; drop_notice says which, once.
    player_app_drop_take then hands the queued images out one at a time, oldest first, and
@@ -2231,7 +2262,11 @@ void player_app_set_folder_open_error(PlayerApp *app, const char *path, const ch
    the summary (#4737). */
 void player_app_drop_begin(PlayerApp *app);
 void player_app_drop_add(PlayerApp *app, const char *path);
-void player_app_drop_finish(PlayerApp *app);
+bool player_app_drop_finish(PlayerApp *app);
+/* After a finish that was false: whether the files joined a batch of which none has opened yet, on
+   the Controls page. That page can keep the first drop back to say that a change was not saved
+   (#5915), and then the next drop opens the batch, as a drop on any page does. */
+bool player_app_drop_kept_by_controls(const PlayerApp *app);
 bool player_app_drop_take(PlayerApp *app, char *out, size_t out_size);
 /* Says why a lone dropped file whose path is too long opened nothing; a no-op otherwise.
    Call it once after player_app_drop_finish, when a worker does not own the game's files. */
@@ -3402,13 +3437,20 @@ bool player_app_content_flow_current(const PlayerApp *app, PlayerView view,
    it was asked on, nav_serial being player_ui_nk_nav_serial (0 with no launcher). A newer
    request of the same kind replaces it. */
 unsigned player_app_pick_begin(PlayerApp *app, PlayerPickKind kind, unsigned nav_serial);
+/* The answer to the latest request of `kind` has to wait: the launcher's own card (an error, the
+   build tools question) lies over the page that asked, and the player did not leave that page.
+   Ask before player_app_pick_accept, and again on the next frame (#5909). */
+bool player_app_pick_waits(const PlayerApp *app, PlayerPickKind kind);
 /* A picker answered request `serial`, and the player is now at nav_serial. True once, when
-   it is still the latest request of its kind and the screen that asked is still showing.
+   it is still the latest request of its kind and the player did not leave the screen that asked:
+   that screen is showing, or the launcher itself went to the library meanwhile.
    Otherwise false: the answer is dropped, with a log line saying why, and must not be used. */
 bool player_app_pick_accept(PlayerApp *app, PlayerPickKind kind, unsigned serial,
                             unsigned nav_serial);
 /* Names a picker reply that was not used (stderr and the developer log), without its path. */
 void player_app_pick_dropped(PlayerApp *app, PlayerPickKind kind, const char *why);
+/* Says once on the library that a chosen disc was not opened, as the player had left the page. */
+void player_app_note_disc_not_opened(PlayerApp *app);
 /* The disc picker could not open (#5055): a card says so, with `reason` (SDL's error, or empty)
    in its details, and returns to the screen that asked. */
 void player_app_disc_picker_failed(PlayerApp *app, const char *reason);
@@ -3787,6 +3829,17 @@ void player_app_set_package_revalidation_error(PlayerApp *app, const char *reaso
    of which view is currently visible. */
 void player_app_poll_package_build(PlayerApp *app, uint64_t current_time_ms);
 void player_app_cancel_package_build(PlayerApp *app);
+/* Keep the PC awake while it builds (#5855): one request from the first build or tools download
+   until nothing builds, a cancelled build's process has ended, and the queue starts no next game
+   by itself. The player loop calls it once per pass, after the queue's step, always on the
+   main thread. A refused request is one log line per stretch. */
+void player_app_update_build_awake(PlayerApp *app);
+/* The player closes, or an unattended set-up is over: give the request back whatever runs. */
+void player_app_end_build_awake(PlayerApp *app);
+#if defined(NK_PLAYER_STATE_TEST_SEAMS)
+/* Test seam: the request itself, nk_platform_keep_awake unless a test counts it. */
+extern bool (*g_player_state_test_keep_awake)(bool on);
+#endif
 /* Back and the visible Cancel button on either build flow card. */
 void player_app_back_from_build(PlayerApp *app);
 void player_app_answer_cancel_job(PlayerApp *app, bool cancel);
