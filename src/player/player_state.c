@@ -6662,11 +6662,17 @@ static struct PlayerStick *player_saves_remove_stick_open(PlayerApp *app, int ga
    none (#4947). With try_only it only finds out whether each one can be moved, before a removal
    deletes anything: each goes aside and straight back. Else they are deleted, and *deleted says
    whether what Nakagawa made is gone already. `backup` is false when the person chose to go
-   without one (#5807); `folders_backed_up`: how many of those folders have a backup made first. */
+   without one (#5807); `folders_backed_up`: how many of those folders have a backup made first.
+   `wait` is what the moves of the whole removal may wait for programs that have a save open (#5900); each call's
+   way back has PLAYER_REMOVAL_BACK_WAIT_MS of its own, also while the launcher closes, and so have
+   the two renames of its record together (player_removal_record_end). */
+#define PLAYER_REMOVAL_WAIT_MS 5000u
+#define PLAYER_REMOVAL_BACK_WAIT_MS 3000u
+#define PLAYER_REMOVAL_RECORD_WAIT_MS 2000u
 static bool player_saves_remove_all(PlayerApp *app, const struct PlayerStick *stick,
                                     const PlayerRemovalPlan *plan, bool try_only, bool backup,
                                     size_t folders_backed_up, const char *stamp,
-                                    size_t *deleted, size_t *stayed_shared,
+                                    NkMoveWait *wait, size_t *deleted, size_t *stayed_shared,
                                     size_t *stayed_unclaimed, char *error, size_t error_size);
 static void player_saves_remove_stick_close(struct PlayerStick *stick);
 static void player_removal_reported(const char *disc, const char *stamp);
@@ -6919,9 +6925,10 @@ static bool player_removal_run(PlayerRemovalWork *work, char *error, size_t erro
        left of the extracted files. The library record goes after all of it, below, so a
        removal that stopped can be tried again from its card. */
     size_t deleted = 0;
+    NkMoveWait wait = {PLAYER_REMOVAL_WAIT_MS, false};
     if (delete_saves &&
         !player_saves_remove_all(app, stick, &plan, true, backup, folders_backed_up, stamp,
-                                 &deleted, &stayed_shared, &stayed_unclaimed, error,
+                                 &wait, &deleted, &stayed_shared, &stayed_unclaimed, error,
                                  error_size)) {
         player_saves_remove_stick_close(stick);
         if (locked) nk_platform_file_lock_release(&lock);
@@ -6931,7 +6938,7 @@ static bool player_removal_run(PlayerRemovalWork *work, char *error, size_t erro
         if (pass == 1) {
             bool gone = player_removal_step(work, PLAYER_REMOVAL_DELETING, 0) &&
                         player_saves_remove_all(app, stick, &plan, false, backup,
-                                                folders_backed_up, stamp, &deleted,
+                                                folders_backed_up, stamp, &wait, &deleted,
                                                 &stayed_shared, &stayed_unclaimed, error,
                                                 error_size);
             if (stick)
@@ -13622,21 +13629,38 @@ void player_saves_test_fail_swap_finish(bool fails) {
     s_saves_swap_finish_fails = fails;
 }
 
-static int player_saves_move(const char *from, const char *to, bool replace) {
+void (*g_player_saves_test_before_move)(const char *from);
+
+static bool player_saves_move_refused(const char *from, const char *to,
+                                      int (*move)(const char *, const char *)) {
+    if (g_player_saves_test_before_move) g_player_saves_test_before_move(from);
     if (s_saves_rename_fail_at != 0u) {
         ++s_saves_rename_calls;
         if (s_saves_rename_calls == s_saves_rename_fail_at ||
             (s_saves_rename_fail_after && s_saves_rename_calls > s_saves_rename_fail_at)) {
             s_saves_stopped = s_saves_stop;
-            if (s_saves_rename_done)
-                (void)(replace ? nk_rename_utf8(from, to) : nk_rename_noreplace_locked_utf8(from, to));
-            return -1;
+            if (s_saves_rename_done) (void)move(from, to);
+            return true;
         }
     }
-    return replace ? nk_rename_utf8(from, to) : nk_rename_noreplace_locked_utf8(from, to);
+    return false;
 }
-#define player_saves_rename(from, to) player_saves_move(from, to, false)
-#define player_saves_publish(from, to) player_saves_move(from, to, true)
+
+static int player_saves_move(const char *from, const char *to, int (*move)(const char *, const char *)) {
+    return player_saves_move_refused(from, to, move) ? -1 : move(from, to);
+}
+
+static int player_saves_rename_within(const char *from, const char *to, NkMoveWait *wait) {
+    return player_saves_move_refused(from, to, nk_rename_noreplace_locked_utf8)
+        ? -1 : nk_rename_locked_within_utf8(from, to, wait);
+}
+
+static int player_saves_replace_within(const char *from, const char *to, NkMoveWait *wait) {
+    return player_saves_move_refused(from, to, nk_rename_utf8) ? -1 : nk_replace_within_utf8(from, to, wait);
+}
+#define player_saves_rename(from, to) player_saves_move(from, to, nk_rename_noreplace_locked_utf8)
+#define player_saves_publish(from, to) player_saves_move(from, to, nk_rename_utf8)
+#define player_saves_publish_wait(from, to) player_saves_move(from, to, nk_replace_wait_utf8)
 
 void (*g_player_saves_test_before_backup)(const char *folder);
 
@@ -13687,9 +13711,9 @@ static bool player_saves_aside_mkdir(const char *folder) {
     return nk_platform_mkdir_p(folder);
 }
 
-static int player_saves_aside_rename(const char *from, const char *to) {
+static int player_saves_aside_rename(const char *from, const char *to, NkMoveWait *wait) {
     if (g_player_saves_test_refuse_aside && g_player_saves_test_refuse_aside(to, false)) return -1;
-    return player_saves_publish(from, to);
+    return player_saves_rename_within(from, to, wait);
 }
 
 static bool player_saves_remove_tree(const char *path) {
@@ -13711,7 +13735,12 @@ static bool player_saves_remove_tree(const char *path) {
 #define player_saves_rename nk_rename_noreplace_locked_utf8
 #define player_saves_publish nk_rename_utf8
 #define player_saves_aside_mkdir nk_platform_mkdir_p
-#define player_saves_aside_rename nk_rename_utf8
+/* A removal's moves, there and back, and the backup before it or before Play. Both run on a worker, so
+   they wait for a program that has a file open for a moment (#5900). */
+#define player_saves_rename_within nk_rename_locked_within_utf8
+#define player_saves_replace_within nk_replace_within_utf8
+#define player_saves_aside_rename nk_rename_locked_within_utf8
+#define player_saves_publish_wait nk_replace_wait_utf8
 #define player_saves_sync_dir nk_platform_sync_dir
 #endif
 
@@ -14200,7 +14229,8 @@ static PlayerSavesResult player_saves_zip_into(PlayerApp *app, const GameRecord 
         player_saves_zip_error(error, error_size, "The backup did not read back whole.", &zerr);
         return PLAYER_SAVES_FAILED;
     }
-    if (player_saves_publish(part, path) != 0) {
+    const bool worker = kind == PLAYER_SAVE_BACKUP_BEFORE_LAUNCH || kind == PLAYER_SAVE_BACKUP_BEFORE_REMOVE;
+    if ((worker ? player_saves_publish_wait(part, path) : player_saves_publish(part, path)) != 0) {
         *why = player_saves_output_reason(nk_platform_last_os_error());
         (void)nk_remove_utf8(part);
         player_saves_error(error, error_size, "The backup could not be saved as %s.", path);
@@ -16699,13 +16729,13 @@ static bool player_saves_moved_anyway(const char *from, const char *to) {
 }
 
 /* Moves `live` to `aside`, making the folder it goes into. False: *os_error is why, or 0. */
-static bool player_saves_move_to(const char *live, const char *aside, int *os_error) {
+static bool player_saves_move_to(const char *live, const char *aside, NkMoveWait *wait, int *os_error) {
     char parent[NK_MAX_PATH * 2];
     *os_error = 0;
     if (!player_path_parent_folder(aside, parent, sizeof(parent))) return false;
     if (player_saves_aside_mkdir(parent)) {
         if (!nk_platform_path_missing(aside)) return false;
-        if (player_saves_aside_rename(live, aside) == 0) return true;
+        if (player_saves_aside_rename(live, aside, wait) == 0) return true;
         *os_error = nk_platform_last_os_error();
         return player_saves_moved_anyway(live, aside);
     }
@@ -16717,17 +16747,17 @@ static bool player_saves_move_to(const char *live, const char *aside, int *os_er
    goes into, but a rename beside `units_aside` needs none, so the unit then goes there by itself
    (item->apart). *drive_full: neither worked, for want of room (#5807). */
 static bool player_saves_move_one_aside(PlayerSavesAside *item, const char *units_aside,
-                                    bool *drive_full) {
+                                    NkMoveWait *wait, bool *drive_full) {
     char aside[NK_MAX_PATH * 2];
     int os_error;
     *drive_full = false;
-    if (player_saves_move_to(item->live, item->aside, &os_error)) return true;
+    if (player_saves_move_to(item->live, item->aside, wait, &os_error)) return true;
     if (!nk_platform_os_error_is_disk_full(os_error)) return false;
     *drive_full = true;
     if (item->apart) return false;
     if (!player_removal_apart(units_aside, item->unit, item->twin, aside, sizeof(aside)))
         return false;
-    if (!player_saves_move_to(item->live, aside, &os_error)) {
+    if (!player_saves_move_to(item->live, aside, wait, &os_error)) {
         /* A name too long to stand beside the stick would have fitted in the folder. */
         *drive_full = nk_platform_os_error_is_disk_full(os_error) ||
                       nk_platform_os_error_is_path_too_long(os_error);
@@ -16739,12 +16769,13 @@ static bool player_saves_move_one_aside(PlayerSavesAside *item, const char *unit
 }
 
 /* The first `count` saves back to their places, as far as they are aside. */
-static PlayerSavesAsideResult player_saves_put_back(PlayerSavesAside *items, size_t count) {
+static PlayerSavesAsideResult player_saves_put_back(PlayerSavesAside *items, size_t count,
+                                                    NkMoveWait *back) {
     PlayerSavesAsideResult result = PLAYER_SAVES_ASIDE_PUT_BACK;
     while (count-- > 0u) {
         if (!items[count].moved) continue;
         if (nk_platform_path_missing(items[count].live) &&
-            (player_saves_publish(items[count].aside, items[count].live) == 0 ||
+            (player_saves_rename_within(items[count].aside, items[count].live, back) == 0 ||
              player_saves_moved_anyway(items[count].aside, items[count].live))) {
             items[count].moved = false;
         } else {
@@ -16868,11 +16899,12 @@ static bool player_removal_record(const char *saves, const char *units_aside,
 /* The end of that record, on the disk before the first save is deleted: after a power cut it must
    not be back and put a half deleted save in its place. With saves back in their places, those
    are on the disk first. It ends by a rename to a name no recovery reads, so that one move brings it
-   back when the drive doesn't confirm that. False: it is there still, or again, for the saves to go
-   back under. */
+   back when the drive doesn't confirm that. Both wait within `wait` for a program that has the new
+   file open, as a virus scanner has for a moment (#5900). False: it is there still, or again, for the
+   saves to go back under. */
 static bool player_removal_record_end(const char *saves, const char *units_aside,
                                       const PlayerSavesAside *items, size_t count,
-                                      const char *marker) {
+                                      const char *marker, NkMoveWait *wait) {
     char parent[NK_MAX_PATH * 2], last[NK_MAX_PATH * 2] = "", ended[NK_MAX_PATH * 2];
     for (size_t i = 0; i < count; ++i) {
         if (items[i].moved || !player_path_parent_folder(items[i].live, parent, sizeof(parent)) ||
@@ -16891,9 +16923,12 @@ static bool player_removal_record_end(const char *saves, const char *units_aside
     if (g_player_saves_test_watch_disk) g_player_saves_test_watch_disk("end", marker);
 #endif
     if (!player_saves_free_path(ended, sizeof(ended), marker, ".part", 1u, PLAYER_SWAP_PARTS) ||
-        nk_rename_utf8(marker, ended) != 0) return false;
+        nk_replace_within_utf8(marker, ended, wait) != 0) return false;
     if (!player_saves_sync_dir(saves)) {
-        (void)nk_rename_utf8(ended, marker);
+        /* Also while the launcher closes: saves that are aside need it. */
+        NkMoveWait back = {wait->left_ms, true};
+        (void)nk_replace_within_utf8(ended, marker, &back);
+        wait->left_ms = back.left_ms;
         return false;
     }
     (void)nk_remove_utf8(ended);   /* one that stays goes with the next start's recovery */
@@ -16902,9 +16937,9 @@ static bool player_removal_record_end(const char *saves, const char *units_aside
 
 /* The record's second name, on the disk before the first save is deleted. 1: it has it. 0: it can't
    have it, and the record is as it was. -1: it can't be said which name the disk has, so nothing
-   may be deleted. */
+   may be deleted. Both renames wait within `wait`, as those of the record's end do. */
 static int player_removal_record_turn(const char *saves, const char *marker, char *second,
-                                      size_t second_size) {
+                                      size_t second_size, NkMoveWait *wait) {
     bool damaged;
     char *record = player_swap_read(marker, &damaged);
     const char *last = record ? strrchr(record, '\n') : NULL;
@@ -16913,13 +16948,17 @@ static int player_removal_record_turn(const char *saves, const char *marker, cha
     if (!named || !player_stick_join(saves, PLAYER_DELETE_MARKER, second, second_size) ||
         /* One rename, so a power cut finds one name or the other. The stick's lock is held. */
         !nk_platform_path_missing(second)) return 0;
-    if (player_saves_publish(marker, second) != 0 && !player_saves_moved_anyway(marker, second)) return 0;
+    if (player_saves_replace_within(marker, second, wait) != 0 &&
+        !player_saves_moved_anyway(marker, second)) return 0;
 #if defined(NK_SAVES_TEST_SEAMS)
     if (g_player_saves_test_watch_disk) g_player_saves_test_watch_disk("end", marker);
 #endif
     if (player_saves_sync_dir(saves)) return 1;
-    if (nk_rename_utf8(second, marker) != 0 && !player_saves_moved_anyway(second, marker))
+    /* Also while the launcher closes: saves that are aside need it. */
+    NkMoveWait back = {wait->left_ms, true};
+    if (nk_replace_within_utf8(second, marker, &back) != 0 && !player_saves_moved_anyway(second, marker))
         player_swap_finish(second);
+    wait->left_ms = back.left_ms;
     return -1;
 }
 
@@ -16988,31 +17027,38 @@ static bool player_removal_moves_synced(const char *saves, const PlayerSavesAsid
    cannot move, so all of them move aside before the first is deleted, and one that cannot
    (*refused, and *drive_full as above) sends the others back. */
 static PlayerSavesAsideResult player_saves_set_aside(PlayerSavesAside *items, size_t count,
-                                                     const char *units_aside, size_t *refused,
+                                                     const char *units_aside, NkMoveWait *wait,
+                                                     NkMoveWait *back, size_t *refused,
                                                      bool *drive_full) {
     size_t i;
     for (i = 0; i < count; ++i) {
         if (nk_platform_path_missing(items[i].live)) continue;
-        if (!player_saves_move_one_aside(&items[i], units_aside, drive_full)) break;
+        if (!player_saves_move_one_aside(&items[i], units_aside, wait, drive_full)) break;
         items[i].moved = true;
     }
     if (i == count) return PLAYER_SAVES_ASIDE_ALL;
     *refused = i;
-    return player_saves_put_back(items, i);
+    return player_saves_put_back(items, i, back);
 }
 
 /* Whether every one of a title's saves can be moved, before a removal deletes anything: each goes
    aside and straight back, so never more than one is out of its place. PUT_BACK: *refused can't
-   be moved, and *drive_full as above. LEFT: it could not go back. */
+   be moved, and *drive_full as above. LEFT: it could not go back. Its way back also waits within
+   `wait`, and within `back` only when that is used up. Then no further save goes aside: one that
+   does always has the whole of `back` to come home. */
 static PlayerSavesAsideResult player_saves_try_aside(PlayerSavesAside *items, size_t count,
-                                                     const char *units_aside, size_t *refused,
+                                                     const char *units_aside, NkMoveWait *wait,
+                                                     NkMoveWait *back, size_t *refused,
                                                      bool *drive_full) {
+    const uint32_t whole = back->left_ms;
     for (size_t i = 0; i < count; ++i) {
         if (nk_platform_path_missing(items[i].live)) continue;
+        if (back->left_ms < whole) return PLAYER_SAVES_ASIDE_PUT_BACK;   /* *refused is the slow one */
         *refused = i;
-        if (!player_saves_move_one_aside(&items[i], units_aside, drive_full))
+        if (!player_saves_move_one_aside(&items[i], units_aside, wait, drive_full))
             return PLAYER_SAVES_ASIDE_PUT_BACK;
-        if (player_saves_publish(items[i].aside, items[i].live) != 0 &&
+        if (player_saves_rename_within(items[i].aside, items[i].live, wait) != 0 &&
+            player_saves_rename_within(items[i].aside, items[i].live, back) != 0 &&
             !player_saves_moved_anyway(items[i].aside, items[i].live)) {
             items[i].moved = true;
             return PLAYER_SAVES_ASIDE_LEFT;
@@ -17092,7 +17138,7 @@ static void player_saves_note_left(PlayerApp *app, char *note, size_t note_size,
 static bool player_saves_remove_all(PlayerApp *app, const struct PlayerStick *stick,
                                     const PlayerRemovalPlan *plan, bool try_only, bool backup,
                                     size_t folders_backed_up, const char *stamp,
-                                    size_t *deleted, size_t *stayed_shared,
+                                    NkMoveWait *wait, size_t *deleted, size_t *stayed_shared,
                                     size_t *stayed_unclaimed, char *error, size_t error_size) {
     const size_t unit_count = stick ? stick->units.unit_count : 0u;
     /* An open stick has a backup of its units (player_saves_remove_stick_open), unless none was wanted
@@ -17127,6 +17173,8 @@ static bool player_saves_remove_all(PlayerApp *app, const struct PlayerStick *st
     bool drive_full = false;
     bool unconfirmed = false;      /* the drive didn't confirm the record, the moves or its end */
     bool ok = false;
+    NkMoveWait back = {PLAYER_REMOVAL_BACK_WAIT_MS, true};
+    NkMoveWait record_wait = {PLAYER_REMOVAL_RECORD_WAIT_MS, false};
     PlayerSavesAsideResult moved;
     *stayed_shared = 0u;
     *stayed_unclaimed = stick ? stick->units.unclaimed_count : 0u;
@@ -17201,30 +17249,33 @@ static bool player_saves_remove_all(PlayerApp *app, const struct PlayerStick *st
         moved = PLAYER_SAVES_ASIDE_PUT_BACK;
     } else {
         moved = try_only
-            ? player_saves_try_aside(items, count, units_aside, &refused, &drive_full)
-            : player_saves_set_aside(items, count, units_aside, &refused, &drive_full);
+            ? player_saves_try_aside(items, count, units_aside, wait, &back, &refused, &drive_full)
+            : player_saves_set_aside(items, count, units_aside, wait, &back, &refused, &drive_full);
     }
     if (!try_only && moved == PLAYER_SAVES_ASIDE_ALL &&
         !player_removal_moves_synced(placed ? paths.saves : "", items, count)) {
-        moved = player_saves_put_back(items, count);
+        moved = player_saves_put_back(items, count, &back);
         refused = 0u;
         unconfirmed = true;
     }
     if (recorded && !try_only && moved == PLAYER_SAVES_ASIDE_ALL)
-        turned = player_removal_record_turn(paths.saves, marker, second, sizeof(second));
+        turned = player_removal_record_turn(paths.saves, marker, second, sizeof(second),
+                                            &record_wait);
     if (turned < 0) {
-        moved = player_saves_put_back(items, count);
+        moved = player_saves_put_back(items, count, &back);
         refused = 0u;
         unconfirmed = true;
     }
     if (recorded && turned <= 0) {
-        bool ended = player_removal_record_end(paths.saves, units_aside, items, count, marker);
+        bool ended = player_removal_record_end(paths.saves, units_aside, items, count, marker,
+                                               &record_wait);
         if (!ended && moved == PLAYER_SAVES_ASIDE_ALL) {
             /* The next recovery could look for these saves, so they are not deleted. */
-            moved = player_saves_put_back(items, count);
+            moved = player_saves_put_back(items, count, &back);
             refused = 0u;
             unconfirmed = true;
-            ended = player_removal_record_end(paths.saves, units_aside, items, count, marker);
+            ended = player_removal_record_end(paths.saves, units_aside, items, count, marker,
+                                              &record_wait);
         }
         if (!ended) player_swap_finish(marker);
     }
@@ -20724,6 +20775,7 @@ static bool player_homebrew_package_convert(const PlayerPsnPackage *package,
     bridge.callbacks = callbacks;
     hooks.on_progress = player_psn_bridge_progress;
     hooks.is_cancelled = player_psn_bridge_cancelled;
+    hooks.replace = nk_replace_wait_utf8;
     hooks.user = &bridge;
     nk_psp_ctx_init(&ctx, NULL);
     rc = nk_pbp_identify_file(&ctx, package->pbp_path, &info);
@@ -20906,6 +20958,7 @@ static bool player_psn_retail_convert(const PlayerPsnPackage *package,
     }
     hooks.on_progress = player_psn_bridge_progress;
     hooks.is_cancelled = player_psn_bridge_cancelled;
+    hooks.replace = nk_replace_wait_utf8;
     hooks.user = &bridge;
     nk_psp_ctx_init(&ctx, keys);
     /* The record of the earlier package goes first, so an image this conversion does not

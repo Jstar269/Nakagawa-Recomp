@@ -74,6 +74,29 @@ int nk_rename_noreplace_locked_utf8(const char *from, const char *to);
  * tried again for up to three seconds (#5571). Not for the UI thread. Elsewhere an open file
  * blocks no move, and it is tried once. */
 int nk_rename_wait_utf8(const char *from, const char *to);
+/* The same wait for a move that replaces a file at `to`, as nk_rename_utf8 does: Windows refuses
+ * it also while a program has the old or the new file open (#5900). It replaces what is there when
+ * the wait ends, so never use it where something else could have come to `to` meanwhile. */
+int nk_replace_wait_utf8(const char *from, const char *to);
+/* What several moves in a row may wait, all together: each takes from it what it waited, and with
+ * nothing left a move is tried once. */
+typedef struct {
+    uint32_t left_ms;
+    bool also_when_closing;   /* nk_platform_end_move_waits doesn't end it */
+} NkMoveWait;
+/* nk_rename_noreplace_locked_utf8, waiting as above within `wait`. The caller holds that lock. */
+int nk_rename_locked_within_utf8(const char *from, const char *to, NkMoveWait *wait);
+/* nk_replace_wait_utf8 within `wait`. */
+int nk_replace_within_utf8(const char *from, const char *to, NkMoveWait *wait);
+/* The launcher closes: every wait of these moves ends after one more try, on any thread, and later
+ * ones try once. `end` is false only in a test. */
+void nk_platform_end_move_waits(bool end);
+#if defined(NK_PLAYER_STATE_TEST_SEAMS)
+/* Test seams: whether a program holds `from` or `to` at `now_ms`, on every host. With it set the
+ * waits run on a clock of their own, which only their pauses move, so a test takes no time. */
+extern bool (*g_nk_platform_test_move_held)(const char *from, const char *to, uint64_t now_ms);
+extern uint64_t g_nk_platform_test_move_clock_ms;
+#endif
 
 /* Filesystem and path utilities (all paths in UTF-8) */
 char nk_platform_path_separator(void);
@@ -657,6 +680,44 @@ void nk_platform_file_lock_release(NkFileLock *lock);
 void nk_platform_file_lock_drop(NkFileLock *lock);
 /* A worker's pause between two tries, under a second. Never on the thread that draws. */
 void nk_platform_sleep_ms(unsigned ms);
+
+#ifdef NK_PLATFORM_MOVE_WAIT
+/* The waiting moves' one loop, for the hosts' own files alone: each defines the three below it. */
+static uint64_t move_clock_ms(void);
+static bool move_waits_ended(void);
+/* One try. *held: a program has one of the two open, so a later try may do. */
+static int move_try(const char *from, const char *to, int (*move)(const char *, const char *), bool *held);
+
+static int move_wait(const char *from, const char *to, int (*move)(const char *, const char *),
+                     NkMoveWait *wait) {
+    uint64_t before = 0u;
+    for (bool first = true;; first = false) {
+        bool held;
+#if defined(NK_PLAYER_STATE_TEST_SEAMS)
+        const bool on_test_clock = g_nk_platform_test_move_held != NULL;
+        if (on_test_clock && g_nk_platform_test_move_held(from, to, g_nk_platform_test_move_clock_ms)) {
+            held = true;
+            errno = EACCES;
+        } else
+#endif
+        {
+            const int moved = move_try(from, to, move, &held);
+            if (!held) return moved;
+        }
+        /* The system's error is the last try's, for a caller that names it. */
+        if (wait->left_ms == 0u || (!wait->also_when_closing && move_waits_ended())) return -1;
+        if (first) before = move_clock_ms();
+#if defined(NK_PLAYER_STATE_TEST_SEAMS)
+        if (on_test_clock) g_nk_platform_test_move_clock_ms += 50u;
+        else
+#endif
+        nk_platform_sleep_ms(50u);
+        const uint64_t now = move_clock_ms();
+        wait->left_ms = now - before < wait->left_ms ? wait->left_ms - (uint32_t)(now - before) : 0u;
+        before = now;
+    }
+}
+#endif
 
 /* Structured path routing */
 bool nk_platform_get_path(NkPathType type, char *out_path, size_t max_len);

@@ -796,9 +796,9 @@ NkMemstickLayoutResult nk_memstick_layout_read(const char *saves_root, NkMemstic
     return result;
 }
 
-NkMemstickLayoutResult nk_memstick_layout_write(const char *saves_root,
-                                                const NkMemstickLayout *layout,
-                                                char *err, size_t err_size) {
+/* `wait`: the caller is a worker, so the record's move may wait for a program that holds it (#5900). */
+static NkMemstickLayoutResult layout_write(const char *saves_root, const NkMemstickLayout *layout,
+                                           bool wait, char *err, size_t err_size) {
     char detail[384] = "";
     if (!layout_check(layout, detail, sizeof(detail))) {
         layout_error(err, err_size, "SAVES_LAYOUT_INVALID: %s", detail);
@@ -843,7 +843,7 @@ NkMemstickLayoutResult nk_memstick_layout_write(const char *saves_root,
                      "as it was", paths.record_temp);
         return NK_MEMSTICK_LAYOUT_IO;
     }
-    if (nk_rename_utf8(paths.record_temp, paths.record) != 0) {
+    if ((wait ? nk_replace_wait_utf8 : nk_rename_utf8)(paths.record_temp, paths.record) != 0) {
         (void)nk_remove_utf8(paths.record_temp);
         layout_error(err, err_size, "SAVES_LAYOUT_IO: %s cannot be renamed to %s; the record is "
                      "left as it was", paths.record_temp, paths.record);
@@ -856,6 +856,12 @@ NkMemstickLayoutResult nk_memstick_layout_write(const char *saves_root,
     }
     if (err && err_size) err[0] = '\0';
     return NK_MEMSTICK_LAYOUT_OK;
+}
+
+NkMemstickLayoutResult nk_memstick_layout_write(const char *saves_root,
+                                                const NkMemstickLayout *layout,
+                                                char *err, size_t err_size) {
+    return layout_write(saves_root, layout, false, err, err_size);
 }
 
 /* ---- The claims record ---- */
@@ -2823,8 +2829,17 @@ static NkMemstickCollisionResult move_read(const char *path, size_t bound,
                                          : NK_MEMSTICK_COLLISION_IO;
 }
 
+static int move_record(const char *from, const char *to, bool replace, bool wait) {
+    if (replace) return wait ? nk_replace_wait_utf8(from, to) : nk_rename_utf8(from, to);
+    const int moved = wait ? nk_rename_wait_utf8(from, to) : -1;
+    /* A drive without hard links needs this one, as in unit_publish. */
+    return moved == -1 ? nk_rename_noreplace_locked_utf8(from, to) : moved;
+}
+
+/* A record through a scratch folder in `directory`. `wait` as for layout_write: true in the first
+   move, which a start of a game runs on its worker, and false in Bring In, which the window does. */
 static NkMemstickCollisionResult move_write(const char *directory, const char *target,
-                                             const LayoutText *text, bool replace) {
+                                             const LayoutText *text, bool replace, bool wait) {
     char scratch[NK_MAX_PATH], temporary[NK_MAX_PATH];
     if (text->failed || !text->length || !move_scratch_directory(directory, scratch))
         return NK_MEMSTICK_COLLISION_IO;
@@ -2837,9 +2852,7 @@ static NkMemstickCollisionResult move_write(const char *directory, const char *t
         ok = fclose(file) == 0 && ok;
     }
     if (ok) {
-        int renamed = replace ? nk_rename_utf8(temporary, target)
-                              : nk_rename_noreplace_locked_utf8(temporary, target);
-        ok = renamed == 0 && nk_platform_sync_dir(directory);
+        ok = move_record(temporary, target, replace, wait) == 0 && nk_platform_sync_dir(directory);
     }
     if (named) (void)nk_remove_utf8(temporary);
     (void)nk_platform_remove_empty_dir(scratch);
@@ -3058,7 +3071,7 @@ NkMemstickCollisionResult nk_memstick_savedata_move_begin(const char *saves_root
                 if (result == NK_MEMSTICK_COLLISION_COPIED) {
                     result = unit_ensure_layout_directory(paths.saves, paths.migration) &&
                              unit_ensure_layout_directory(paths.migration, directory)
-                        ? move_write(directory, immutable, &text, false) : NK_MEMSTICK_COLLISION_IO;
+                        ? move_write(directory, immutable, &text, false, true) : NK_MEMSTICK_COLLISION_IO;
                 }
             }
         }
@@ -3098,7 +3111,7 @@ static NkMemstickCollisionResult move_resume_plan(const NkMemstickPaths *paths,
         next = move_group_end(plan, next);
         ++groups;
         LayoutText text = move_format_progress(hash, next);
-        result = move_write(directory, checkpoint, &text, true);
+        result = move_write(directory, checkpoint, &text, true, true);
         free(text.bytes);
         if (result != NK_MEMSTICK_COLLISION_COPIED) return result;
     }
@@ -3183,7 +3196,7 @@ static bool move_write_once(const char *directory, const char *path, const Layou
     NkMemstickCollisionResult read = move_read(path, NK_MEMSTICK_LAYOUT_MAX_BYTES, &bytes, &length);
     bool ok = false;
     if (read == NK_MEMSTICK_COLLISION_JOURNAL_MISSING)
-        ok = move_write(directory, path, expected, false) == NK_MEMSTICK_COLLISION_COPIED;
+        ok = move_write(directory, path, expected, false, true) == NK_MEMSTICK_COLLISION_COPIED;
     else if (read == NK_MEMSTICK_COLLISION_COPIED)
         ok = move_same_text(expected, bytes, length) && nk_platform_sync_dir(directory);
     free(bytes);
@@ -3232,7 +3245,7 @@ static bool move_record_sources(const NkMemstickPaths *paths, const NkMemstickSa
            MIGRATION_DESTINATION_CONFLICT) left its record here. The stick is in place and
            verified for this plan, so that record names nothing any more. */
         if (!written && move_is_older_record(output, &text))
-            written = move_write(paths->migration, output, &text, true) ==
+            written = move_write(paths->migration, output, &text, true, true) ==
                       NK_MEMSTICK_COLLISION_COPIED;
         free(text.bytes);
         if (!written || nk_memstick_layout_put_source(layout, source->slot,
@@ -3322,7 +3335,7 @@ static bool move_promote(const NkMemstickPaths *paths, const NkMemstickSavePlan 
         return false;
     }
     layout->state = NK_MEMSTICK_STATE_READY;
-    return nk_memstick_layout_write(paths->saves, layout, err, err_size) == NK_MEMSTICK_LAYOUT_OK;
+    return layout_write(paths->saves, layout, true, err, err_size) == NK_MEMSTICK_LAYOUT_OK;
 }
 
 static bool move_preflight_space(const NkMemstickPaths *paths, const NkMemstickSavePlan *plan,
@@ -3627,7 +3640,7 @@ static NkMemstickSharedResult shared_prepare(const char *saves_root,
                     layout_error(err, err_size, "SAVES_LAYOUT_INVALID: written_by");
                     goto done;
                 }
-                if (nk_memstick_layout_write(saves, &layout, err, err_size) != NK_MEMSTICK_LAYOUT_OK)
+                if (layout_write(saves, &layout, true, err, err_size) != NK_MEMSTICK_LAYOUT_OK)
                     goto done;
             }
             journal = nk_memstick_savedata_move_begin(saves, initial);
@@ -3766,7 +3779,7 @@ NkMemstickLayoutResult nk_memstick_leave_out_sources(const char *saves_root,
         bool written = !text.failed &&
                        unit_ensure_layout_directory(saves, paths.migration) &&
                        unit_ensure_layout_directory(paths.migration, directory) &&
-                       move_write(directory, file, &text, true) == NK_MEMSTICK_COLLISION_COPIED;
+                       move_write(directory, file, &text, true, true) == NK_MEMSTICK_COLLISION_COPIED;
         free(text.bytes);
         if (!written) {
             layout_error(err, err_size, "SAVES_LAYOUT_IO: the left-out folder's record");
@@ -3776,7 +3789,7 @@ NkMemstickLayoutResult nk_memstick_leave_out_sources(const char *saves_root,
         result = nk_memstick_layout_put_source(&layout, slots[i], NK_MEMSTICK_SOURCE_LEFT_BY_CHOICE,
                                                relative, reason, err, err_size);
     }
-    if (result == NK_MEMSTICK_LAYOUT_OK) result = nk_memstick_layout_write(saves, &layout, err, err_size);
+    if (result == NK_MEMSTICK_LAYOUT_OK) result = layout_write(saves, &layout, true, err, err_size);
     nk_memstick_layout_free(&layout);
     return result;
 }
@@ -3933,7 +3946,7 @@ NkMemstickLayoutResult nk_memstick_savedata_move_set_aside(const char *saves_roo
             text_literal(&text, "\n");
         }
         bool marked = folder[0] &&
-                      move_write(paths.migration, marker, &text, false) ==
+                      move_write(paths.migration, marker, &text, false, true) ==
                           NK_MEMSTICK_COLLISION_COPIED;
         free(text.bytes);
         if (!marked) {
@@ -3951,7 +3964,7 @@ NkMemstickLayoutResult nk_memstick_savedata_move_set_aside(const char *saves_roo
         if (nk_platform_path_missing(from[i])) continue;
         char target[NK_MAX_PATH];
         if (set_aside_test_stop(renamed) || !layout_join(directory, leaf[i], target) ||
-            nk_rename_noreplace_utf8(from[i], target) != 0) {
+            nk_rename_wait_utf8(from[i], target) != 0) {
             layout_error(err, err_size, "SAVES_LAYOUT_IO: the unfinished move could not be set "
                          "aside");
             return NK_MEMSTICK_LAYOUT_IO;
@@ -4783,9 +4796,9 @@ static NkMemstickCollisionResult bring_apply(const NkMemstickPaths *paths, const
         !bring_receipt_path(directory, &current, receipt))
         return NK_MEMSTICK_COLLISION_PATH_TOO_LONG;
     LayoutText record = bring_record(&current);
-    result = move_write(directory, intent, &record, true);
+    result = move_write(directory, intent, &record, true, false);
     if (result == NK_MEMSTICK_COLLISION_COPIED) result = bring_publish(paths, &current);
-    if (result == NK_MEMSTICK_COLLISION_COPIED) result = move_write(directory, receipt, &record, false);
+    if (result == NK_MEMSTICK_COLLISION_COPIED) result = move_write(directory, receipt, &record, false, false);
     free(record.bytes);
     return result;
 }
