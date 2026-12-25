@@ -7090,6 +7090,142 @@ static uint32_t ltp_list(uint32_t base, int kind) {
     return 0x08040000u;
 }
 
+/* The lines of #5935 on the GPU path, against ge.c pixel for pixel: lines exactly between two pixels in
+ * both directions and on all four diagonals, 1000 strips with their corners on halves of a pixel, each
+ * in a cell of its own, and 8000 lines shorter than a tenth of a pixel. A strip's pixels must also hang
+ * together, and a tiny line's pixel must lie in its cell, in the GPU's own picture. */
+#define LTI_CELL 24u
+#define LTI_COLS (480u / LTI_CELL)
+#define LTI_LISTS 11
+enum { LTI_DIAGONALS, LTI_STRIPS, LTI_TINY };
+
+static int lti_scene(int list) { return list == 0 ? LTI_DIAGONALS : list <= 5 ? LTI_STRIPS : LTI_TINY; }
+
+static uint32_t lti_list(uint32_t base, int list) {
+    static const float diagonals[8][4] = {
+        {100.5f, 100.0f, 140.5f, 140.0f}, {190.5f, 140.0f, 150.5f, 100.0f}, {200.0f, 100.5f, 240.0f, 140.5f},
+        {290.0f, 140.5f, 250.0f, 100.5f}, {300.5f, 140.0f, 340.5f, 100.0f}, {390.5f, 100.0f, 350.5f, 140.0f},
+        {50.0f, 9.5f, 10.0f, 9.5f}, {9.5f, 60.0f, 9.5f, 20.0f},
+    };
+    const int scene = lti_scene(list);
+    StpList l;
+    stp_begin(&l, base, 3u, 0);
+    stp_emit(&l, 0x24, 0);
+    stp_emit(&l, 0x21, 0);
+    stp_emit(&l, 0x50, 0);
+    const uint32_t vaddr = 0x08060000u, nv = scene == LTI_STRIPS ? 5u : 2u;
+    const uint32_t count = scene == LTI_DIAGONALS ? 8u : scene == LTI_STRIPS ? 200u : 1600u;
+    ParityGuestVtx *v = (ParityGuestVtx *)SR_HOST(vaddr);
+    stp_emit(&l, 0x01, vaddr & 0x00FFFFFFu);
+    for (uint32_t i = 0; i < count; i++) {
+        const uint32_t id = (uint32_t)list * 1600u + i, cell = i % 200u;
+        const float cx = (float)(cell % LTI_COLS * LTI_CELL), cy = (float)(cell / LTI_COLS * LTI_CELL);
+        for (uint32_t k = 0; k < nv; k++) {
+            const uint32_t h = wrap_hash(0x5935u + id * 8u + k);
+            float x, y;
+            if (scene == LTI_DIAGONALS) {
+                x = diagonals[i][2u * k]; y = diagonals[i][2u * k + 1u];
+            } else if (scene == LTI_STRIPS) {               /* halves of a pixel, 2 to 22 into the cell */
+                x = cx + 2.0f + 0.5f * (float)(h % 41u); y = cy + 2.0f + 0.5f * (float)((h >> 16) % 41u);
+            } else {
+                const uint32_t a = wrap_hash(0x5935u + id * 8u);
+                x = cx + 12.0f + (float)(a & 0xFFFu) / 4096.0f; y = cy + 12.0f + (float)((a >> 12) & 0xFFFu) / 4096.0f;
+                if (k) {
+                    x += ((float)(h & 0xFFFu) / 4096.0f - 0.5f) * 0.14f;
+                    y += ((float)((h >> 12) & 0xFFFu) / 4096.0f - 0.5f) * 0.14f;
+                }
+            }
+            v[i * nv + k] = (ParityGuestVtx){ 0xFFFFFFFFu, x, y, 0.0f };
+        }
+        stp_emit(&l, 0x04, (2u << 16) | nv);
+    }
+    stp_emit(&l, 0x50, 1);
+    stp_end(&l);
+    return 0x08040000u;
+}
+
+/* Is every line pixel of the cell reachable from the first one, a step to any of its 8 neighbours at a
+ * time? */
+static int lti_cell_connected(const uint8_t *line, uint32_t cx, uint32_t cy) {
+    uint8_t seen[LTI_CELL * LTI_CELL] = {0};
+    uint32_t stack[LTI_CELL * LTI_CELL], n = 0, total = 0, found = 0;
+    for (uint32_t i = 0; i < LTI_CELL * LTI_CELL; i++) {
+        if (!line[(cy + i / LTI_CELL) * FB_W + cx + i % LTI_CELL]) continue;
+        if (!total++) { stack[n++] = i; seen[i] = 1; }
+    }
+    while (n) {
+        const uint32_t i = stack[--n];
+        found++;
+        for (int d = 0; d < 9; d++) {
+            const int x = (int)(i % LTI_CELL) + d % 3 - 1, y = (int)(i / LTI_CELL) + d / 3 - 1;
+            if (x < 0 || y < 0 || x >= (int)LTI_CELL || y >= (int)LTI_CELL) continue;
+            const uint32_t j = (uint32_t)y * LTI_CELL + (uint32_t)x;
+            if (seen[j] || !line[(cy + (uint32_t)y) * FB_W + cx + (uint32_t)x]) continue;
+            seen[j] = 1;
+            stack[n++] = j;
+        }
+    }
+    return found == total;
+}
+
+static int coherence_run_line_ties(void) {
+    const uint32_t base = 0x04000000u | 0x00140000u, bytes = FB_W * FB_H * 4u;
+    uint8_t *gpu_out = (uint8_t *)malloc(bytes), *sw_out = (uint8_t *)malloc(bytes);
+    uint8_t *line = (uint8_t *)malloc(FB_W * FB_H);
+    if (!gpu_out || !sw_out || !line) { free(gpu_out); free(sw_out); free(line); return 0; }
+    GeState saved = *s_ge;
+    int ok = 1;
+    unsigned differing = 0, broken = 0, away = 0, tiny = 0, diagonal = 0;
+    for (int list = 0; list < LTI_LISTS; list++) {
+        const int scene = lti_scene(list);
+        const GeGpuReplayStats before = s_replay_stats;
+        const int sync = ctp_run(base, 3u, lti_list(base, list), 1, gpu_out);
+        const unsigned long long fell = s_replay_stats.fallback_prims - before.fallback_prims;
+        (void)ctp_run(base, 3u, lti_list(base, list), 0, sw_out);
+        if (sync != GEGPU_SYNC_OK || fell) {
+            fprintf(stderr, "gpu coherence selftest [line-ties]: list %d: sync status %d, %llu software primitives\n",
+                    list, sync, fell);
+            ok = 0;
+            break;
+        }
+        for (uint32_t i = 0; i < FB_W * FB_H; i++) {
+            uint32_t g, w;
+            memcpy(&g, gpu_out + i * 4u, 4);
+            memcpy(&w, sw_out + i * 4u, 4);
+            line[i] = (g & 0xFFFFFFu) == 0xFFFFFFu;
+            if (i % FB_W >= 480u) continue;
+            if (g != w && !differing++)
+                fprintf(stderr, "gpu coherence selftest [line-ties]: list %d x=%u y=%u gpu=%08x ge_c=%08x\n", list,
+                        i % FB_W, i / FB_W, g, w);
+            if (scene == LTI_DIAGONALS) diagonal += line[i];
+            if (scene != LTI_TINY || !line[i]) continue;
+            tiny++;                                        /* 12 to 13 into the cell, and 0.07 + 1/32 around it */
+            const uint32_t x = i % FB_W % LTI_CELL, y = i / FB_W % LTI_CELL;
+            if (x >= 11u && x <= 13u && y >= 11u && y <= 13u) continue;
+            if (!away++)
+                fprintf(stderr, "gpu coherence selftest [line-ties]: list %d draws a tiny line's pixel at x=%u y=%u\n",
+                        list, i % FB_W, i / FB_W);
+        }
+        for (uint32_t c = 0; scene == LTI_STRIPS && c < 200u; c++) {
+            if (lti_cell_connected(line, c % LTI_COLS * LTI_CELL, c / LTI_COLS * LTI_CELL)) continue;
+            if (!broken++) fprintf(stderr, "gpu coherence selftest [line-ties]: list %d strip %u has a gap\n", list, c);
+        }
+        coherence_reset_targets();
+    }
+    free(gpu_out); free(sw_out); free(line);
+    *s_ge = saved;
+    /* Eight lines of 40 pixels, one of which draws the pixel at both of its ends (ge_line_draws). */
+    if (!ok || differing || broken || away || tiny < 150u || diagonal != 321u) {
+        fprintf(stderr, "gpu coherence selftest [line-ties]: %u pixels differ from ge.c, %u strips have a gap, %u of %u "
+                        "tiny lines' pixels lie elsewhere, %u pixels in the eight 40-pixel lines (want 321)\n",
+                differing, broken, away, tiny, diagonal);
+        return 0;
+    }
+    printf("gpu coherence selftest: PASS %-22s 8 lines between pixels, 1000 strips without a gap, 8000 tiny lines "
+           "(%u pixels), exact\n", "line-ties", tiny);
+    return 1;
+}
+
 static int dro_interlock_refused(void);
 
 static int coherence_run_lines(void) {
@@ -21464,6 +21600,7 @@ static int coherence_selftest_cases(void) {
         if (strcmp(only, "rtt-palette") == 0) return coherence_run_rtt_palette();
         if (strcmp(only, "rtt-depth-alias") == 0) return coherence_run_rtt_depth_alias();
         if (strcmp(only, "rtt-vram-view") == 0) return coherence_run_rtt_vram_view();
+        if (strcmp(only, "line-ties") == 0) return coherence_run_line_ties();
         if (strcmp(only, "color-test") == 0) return coherence_run_color_test();
         if (strcmp(only, "lines") == 0) return coherence_run_lines();
         if (strcmp(only, "points") == 0) return coherence_run_points();
@@ -21614,6 +21751,7 @@ static int coherence_selftest_cases(void) {
     if (!coherence_run_stencil_parity()) ok = 0;
     if (!coherence_run_logic_op()) ok = 0;
     if (!coherence_run_stencil_constant()) ok = 0;
+    if (!coherence_run_line_ties()) ok = 0;
     if (!coherence_run_color_test()) ok = 0;
     if (!coherence_run_lines()) ok = 0;
     if (!coherence_run_points()) ok = 0;

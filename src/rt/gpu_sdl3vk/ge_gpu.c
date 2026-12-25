@@ -10430,7 +10430,7 @@ static int hook_line(const GeVtx *A, const GeVtx *B, int persp) {
         LinePx *px = &s_px[n];
         const int p = d.p0 + i * d.dir;
         float t = line_param(&d, p);
-        const int q = (int)floorf(d.a_minor + d.d_minor * t);
+        const int q = ge_line_row(A->x, A->y, B->x, B->y, d.xmajor, p);
         t = line_clamp01(t);
         px->x = d.xmajor ? p : q; px->y = d.xmajor ? q : p;
         px->r = (int)(A->r + (B->r - A->r) * t); px->g = (int)(A->g + (B->g - A->g) * t);
