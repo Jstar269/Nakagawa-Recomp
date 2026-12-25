@@ -712,8 +712,11 @@ class PrototypeExpansionFollowsItsEntryKeyTests(unittest.TestCase):
                     stop_import(self.image, root, ref, target.exists)
                 else:
                     moved_ref = f"{self.v1_key} {target.name}\n"
-                    stop_import(self.image, root, source,
-                                lambda ref=ref, want=moved_ref: ref.read_text("ascii") == want)
+
+                    def ref_moved(ref: Path = ref, want: str = moved_ref) -> bool:
+                        return ref.read_text("ascii") == want
+
+                    stop_import(self.image, root, source, ref_moved)
                 self.assertFalse(iso.exists())
                 self.assertFalse(source.exists())
                 again = disc_expand_tool.import_image(self.image, root)

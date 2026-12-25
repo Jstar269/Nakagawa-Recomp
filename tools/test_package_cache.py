@@ -19,7 +19,7 @@ import sys
 import tempfile
 import types
 import unittest
-from typing import Any, Iterator
+from typing import Any, Callable, Iterator
 from unittest import mock
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -108,7 +108,7 @@ def _use_barrier(barrier: Any) -> None:
     _barrier = barrier
 
 
-def _run_rounds(work: types.FunctionType, roots: list[Path]) -> list[str]:
+def _run_rounds(work: Callable[[Path], None], roots: list[Path]) -> list[str]:
     errors = []
     for root in roots:
         _barrier.wait(60)
@@ -119,7 +119,7 @@ def _run_rounds(work: types.FunctionType, roots: list[Path]) -> list[str]:
     return errors
 
 
-def in_four_processes(work: types.FunctionType, roots: list[Path]) -> list[str]:
+def in_four_processes(work: Callable[[Path], None], roots: list[Path]) -> list[str]:
     """Run ``work``, a function of a module, on each root in four processes at once.
 
     Returns what went wrong in any of them.
@@ -4318,7 +4318,8 @@ class HelperToolTests(unittest.TestCase):
             out.write_bytes(content)
 
         self.before = self.finished()
-        return package_cache.find_or_build_helper_tool("nk_tool", key, self.program, user, build)
+        tool: Path = package_cache.find_or_build_helper_tool("nk_tool", key, self.program, user, build)
+        return tool
 
     def finished(self) -> list[Path]:
         return sorted(path for path in self.tools.glob("*/*") if path.is_file())
