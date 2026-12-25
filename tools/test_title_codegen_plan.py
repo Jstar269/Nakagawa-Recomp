@@ -2311,9 +2311,11 @@ class PlainNamesTests(unittest.TestCase):
             self.assertNotIn(group, sddl)
 
     def test_no_name_is_a_refusal_that_says_what_to_do(self) -> None:
+        """Without a plain name and without a place for a work folder (#5707)."""
         folder = self.root / self.folders[0]
         with mock.patch.object(plain_names, "windows_short_path", return_value=None), \
                 mock.patch.object(plain_names, "NAMES", self.names), \
+                mock.patch.object(title_codegen_plan, "_new_work_folder", return_value=None), \
                 mock.patch.object(tempfile, "mkdtemp", side_effect=PermissionError(13, "denied")):
             with self.assertRaisesRegex(plain_names.PlainNameError, "--user-data-root"):
                 self.names.name(folder)
@@ -2321,6 +2323,28 @@ class PlainNamesTests(unittest.TestCase):
                 title_codegen_plan._resolve_make_safe_build_root(folder / "output")
         self.assertEqual(refused.exception.code, "PACKAGE_UNSUPPORTED_PATH")
         self.assertIn(self.folders[0], str(refused.exception))
+
+    def test_no_name_builds_in_a_new_work_folder(self) -> None:
+        """#5707: a folder that can get no plain name is no reason to refuse a build while another place
+        has room. The build works there, and the folder goes when it ends."""
+        folder, work = self.root / self.folders[0], plain_names.WorkFolders()
+        temporary = _make_safe_temp_dir("nk-work-")
+        self.addCleanup(shutil.rmtree, temporary, ignore_errors=True)
+        with mock.patch.dict(os.environ), \
+                mock.patch.object(plain_names, "windows_short_path", return_value=None), \
+                mock.patch.object(plain_names, "NAMES", self.names), \
+                mock.patch.object(plain_names, "WORK_FOLDERS", work), \
+                mock.patch.object(tempfile, "gettempdir", return_value=str(temporary)), \
+                mock.patch.object(tempfile, "mkdtemp", side_effect=PermissionError(13, "denied")):
+            os.environ.pop("NK_BUILD_ROOT", None)
+            built = title_codegen_plan._resolve_make_safe_build_root(folder / "output")
+        self.assertEqual(built.parent, temporary)
+        self.assertTrue(built.is_dir())
+        self.assertFalse(plain_names.needs_plain_name(built.as_posix()))
+        self.assertFalse(title_codegen_plan._make_unsafe(built.as_posix()))
+        work.remove(built)
+        self.assertFalse(built.exists())
+        self.assertEqual((folder / "kept.txt").read_text("utf-8"), self.folders[0])
 
     def test_a_build_with_plain_names_is_as_before(self) -> None:
         plain = self.root / "Lukas"
