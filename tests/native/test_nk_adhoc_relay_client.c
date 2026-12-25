@@ -913,17 +913,19 @@ static void test_room_rule_cross_play(void) {
  * byte, and the player meets who a player of v0.1.0 meets. With the switch off its own build is still
  * compared, on the device alone. */
 static void test_room_rule_tag_not_sent(void) {
-    Trio *r = trio_start_choice(&k_ours, &k_newer, NULL, 0u, 3u);
+    Trio *r = trio_start_choice(&k_ours, NULL, &k_newer, 0u, 1u);
     for (int i = 0; i < 3; i++) {
         char field[128] = {0};
         memcpy(field, i == 0 ? "PlayerA" : i == 1 ? "PlayerB" : "PlayerC", 7u);
-        CHECK(memcmp(r->srv.peers[i].nick, field, sizeof field) == 0, "the server gets the name and zeros after it");
+        if (i == 2) nk_room_tag_put((uint8_t *)field, &k_newer);
+        CHECK(memcmp(r->srv.peers[i].nick, field, sizeof field) == 0,
+              "the server gets the name, zeros after it, and the tag of the player who agreed alone");
     }
     trio_join(r, 0);
     trio_join(r, 1);
     trio_join(r, 2);
     CHECK(trio_in(r, 2, 2u) && !trio_apart(r, 0, 1) && !trio_apart(r, 0, 2) && !trio_apart(r, 1, 2),
-          "two builds and a PSP all play together");
+          "it plays with a PSP and with another build");
     trio_stop(r);
 
     /* A sends no tag and has the switch off; B sends the same build, C another. */
