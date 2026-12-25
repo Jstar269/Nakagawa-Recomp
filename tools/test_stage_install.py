@@ -3069,6 +3069,10 @@ class ReleaseDocsTests(unittest.TestCase):
         self.assertIn("python tools/stage_install.py --stage-release-docs $Layout $Version\n"
                       "    if ($LASTEXITCODE -ne 0) { throw", layout)
         self.assertNotIn("RELEASE_NOTES_v", layout)
+        # The source audit reads the whole export, so both legs run before media leaves it.
+        before = layout.split("--stage-release-docs", 1)[0]
+        for leg in ("--provenance-ledger $TrustedLedger", "--provenance-self-consistency"):
+            self.assertIn(f"publish_audit.py --candidate-root $Source --candidate-tree --public-scope {leg}", before)
 
     def test_notes_pointer_and_offline_links_follow_the_version(self):
         original = self.notes.read_bytes()
@@ -3137,6 +3141,33 @@ class ReleaseDocsTests(unittest.TestCase):
             (layout / "README.md").write_text("[parent](../README.md)", encoding="utf-8")
             with self.assertRaisesRegex(stage_install.InstallError, "escapes the tree"):
                 stage_install.stage_release_docs(layout, "2.3.4")
+
+    def test_media_no_page_links_stays_out_of_the_package(self):
+        # #5987: website pictures and clips; a page that only names one does not keep it.
+        media = self.source / "docs/media"
+        (media / "old").mkdir(parents=True)
+        for name in ("shown.png", "html.png", "wide.png", "wide-2x.png", "poster.png", "a b.png", "ref.png",
+                     "fromroot.png", "website.png", "clip.mp4", "old/title.png"):
+            (media / name).write_bytes(b"synthetic " + name.encode())
+        (self.source / "docs/HELP.md").write_text(
+            '# Help\n![shown](media/shown.png "title")\n<img src="media/html.png">\n![space](<media/a%20b.png>)\n'
+            '<source srcset="media/wide.png 1x, media/wide-2x.png 2x">\n<video poster="media/poster.png">\n'
+            "[ref]: media/ref.png\n", encoding="utf-8")
+        (self.source / "NOTICE.md").write_text(
+            "The file docs/media/website.png and `docs/media/clip.mp4` are on the website:\n"
+            "[clip](https://example.org/media/clip.mp4)\n", encoding="utf-8")
+        readme = self.layout / "README.md"
+        readme.write_text(readme.read_text(encoding="utf-8") + "![root](docs/media/fromroot.png)\n", encoding="utf-8")
+        (self.source / "docs/index.html").write_text('<img src="media/website.png">\n', encoding="utf-8")
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            self.assertEqual(self.stage(), (0, ""))
+        self.assertEqual(sorted(path.relative_to(media).as_posix() for path in media.rglob("*") if path.is_file()),
+                         ["a b.png", "fromroot.png", "html.png", "poster.png", "ref.png", "shown.png",
+                          "wide-2x.png", "wide.png"])
+        self.assertEqual(out.getvalue().splitlines(), [
+            f"left out source/docs/media/{name}: no page in the package links it"
+            for name in ("clip.mp4", "old/title.png", "website.png")])
 
     def test_missing_link_in_each_part_of_the_package_stops_staging(self):
         for page in (self.notes, self.layout / "README.md", self.source / "docs/HELP.md"):

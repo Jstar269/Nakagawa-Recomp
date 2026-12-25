@@ -127,7 +127,8 @@ import sys
 import tempfile
 import tarfile
 import time
-from typing import Callable, NamedTuple, NoReturn
+from typing import Callable, Iterable, NamedTuple, NoReturn
+from urllib.parse import unquote
 import zipfile
 import zlib
 
@@ -1496,8 +1497,35 @@ _ARCHIVE_SUFFIXES = (".zip", ".7z", ".tar", ".tar.gz", ".tgz", ".tar.xz", ".tar.
 RELEASE_DOCS = ("PREVIEW_RELEASE.md", "SETUP.md", "SMOKE_TEST.md", "FAILURE_CODES.md", "COMPATIBILITY.md")
 
 
-def stage_release_docs(layout: Path, version: str) -> None:
-    """Stage the Windows ZIP's reader pages and check their links before either layout is sealed."""
+# The other HTML attributes that name a picture; the link check reads src and href.
+_PICTURE_ATTRIBUTE = re.compile(r"""(?i)\b(?:srcset|poster)\s*=\s*["']([^"']+)["']""")
+
+
+def _remove_unlinked_media(source: Path, pages: Iterable[Path]) -> list[str]:
+    """Remove the pictures and clips in source/docs/media that none of ``pages`` links (#5987).
+
+    They belong to the project website, which carries its own copies. Returns the names removed.
+    """
+    linked = set()
+    for page in pages:
+        for line in page.read_text(encoding="utf-8").splitlines():
+            targets = [*lint_docs.link_destinations(line),
+                       *(part.split()[0] for value in _PICTURE_ATTRIBUTE.findall(line)
+                         for part in value.split(",") if part.strip())]
+            linked.update(Path(os.path.abspath(page.parent / unquote(target.strip("<>").partition("#")[0])))
+                          for target in targets)
+    media = source / "docs" / "media"
+    unlinked = sorted(path for path in media.rglob("*") if path.is_file() and path not in linked)
+    for path in unlinked:
+        path.unlink()
+    return [path.relative_to(media).as_posix() for path in unlinked]
+
+
+def stage_release_docs(layout: Path, version: str) -> list[str]:
+    """Stage a release archive's reader pages and check their links before either layout is sealed.
+
+    Returns the media files left out because no page of the layout links them.
+    """
     if not re.fullmatch(_VERSION, version):
         raise InstallError(f"Invalid release version: {version}")
     layout = layout.resolve()
@@ -1516,7 +1544,9 @@ def stage_release_docs(layout: Path, version: str) -> None:
         if linked != text:
             page.write_text(linked, encoding="utf-8", newline="\n")
     # The approved bundle's notices are already attested. Never edit them here.
-    for page in (*copies, *(layout / "bin").glob("*.md"), *source.rglob("*.md")):
+    pages = [*copies, *(layout / "bin").glob("*.md"), *source.rglob("*.md")]
+    unlinked = _remove_unlinked_media(source, pages)
+    for page in pages:
         root = source if page.is_relative_to(source) else layout
         problems = lint_docs.lint_doc_links_and_topology(page, root)
         if problems:
@@ -1529,6 +1559,7 @@ def stage_release_docs(layout: Path, version: str) -> None:
         "To play a PSP game, you need your own copy.\n",
         encoding="utf-8", newline="\r\n",
     )
+    return unlinked
 
 
 def is_auxiliary_asset(name: str) -> bool:
@@ -1837,7 +1868,8 @@ def main(argv=None) -> int:
     parser.add_argument("--dest", type=Path,
                         help="install folder outside the source tree")
     parser.add_argument("--stage-release-docs", nargs=2, metavar=("LAYOUT", "VERSION"),
-                        help="stage the Windows release notes and check the packaged pages offline")
+                        help="stage the release notes, leave out media no page links "
+                             "and check the packaged pages offline")
     parser.add_argument("--portable-zip", type=Path,
                         help="instead of installing, write this reproducible portable ZIP from "
                              "--zip-stage")
@@ -1902,7 +1934,8 @@ def main(argv=None) -> int:
             parser.error("--stage-release-docs takes only the layout and release version")
         layout, version = args.stage_release_docs
         try:
-            stage_release_docs(Path(layout), version)
+            for name in stage_release_docs(Path(layout), version):
+                print(f"left out source/docs/media/{name}: no page in the package links it")
         except (InstallError, OSError, UnicodeError) as exc:
             print(f"stage_install: FAIL: {exc}", file=sys.stderr)
             return 1

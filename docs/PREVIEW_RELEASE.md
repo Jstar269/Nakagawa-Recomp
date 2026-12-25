@@ -331,6 +331,11 @@ function New-WindowsReleaseLayout([string]$Layout) {
         throw 'Export metadata is outside the source export folder.'
     }
     Remove-Item -LiteralPath $ExportGit -Recurse -Force
+    # Audit the exact exported bytes (#293) before the next step removes the website's media.
+    python tools/publish_audit.py --candidate-root $Source --candidate-tree --public-scope --provenance-ledger $TrustedLedger
+    if ($LASTEXITCODE -ne 0) { throw 'Publication audit (trusted ledger) failed.' }
+    python tools/publish_audit.py --candidate-root $Source --candidate-tree --public-scope --provenance-self-consistency
+    if ($LASTEXITCODE -ne 0) { throw 'Publication audit (self-consistency) failed.' }
     python tools/stage_install.py --stage-release-docs $Layout $Version
     if ($LASTEXITCODE -ne 0) { throw 'Staging or checking the release pages failed.' }
 }
@@ -362,7 +367,7 @@ Write-Output $Zip, "$Zip.sha256", $SourceZip, "$SourceZip.sha256"
 Write-Output "Record: $ZipRecord"
 ```
 
-The package contains the native player and synthetic verification binary under `bin/`, the showcase demos under `bin/demos/`, the mechanically resolved SDL3/SDL3_ttf runtime DLL closures and their notices, the public-safe source export under `source/`, setup and smoke instructions, root README/license/notices/credits, `recomplauncher.json` (the [RecompLauncher](SETUP.md#recomplauncher) setup file, at the top of the ZIP beside `bin/`), `SOURCE.txt`, LGPL relinking material, the third-party notice bundle, three SBOM formats (each records the SHA-256 of every executable and DLL directly in `bin/`, from `bin/runtime-manifest.json`), and `SHA256SUMS.txt`. It does not copy the whole `build/` tree, generated translation units, fixture PRXs, Vulkan SDK files, local databases, or title outputs. `SHA256SUMS.txt` covers every staged file except itself, in ordinal path order. Two runs of this script on the same commit with the same attested bundle, trusted ledger and prerequisite pins give a byte-identical ZIP when the same CPython writes it (Deflate output depends on the zlib build, which `--portable-zip` reports as `zlib`). Attach `nakagawa-recomp-<version>-windows-x64.zip.sha256` to the release next to the ZIP: the release binaries are not Authenticode-signed, so the published checksum and the per-file build attestations are how a user checks a download.
+The package contains the native player and synthetic verification binary under `bin/`, the showcase demos under `bin/demos/`, the mechanically resolved SDL3/SDL3_ttf runtime DLL closures and their notices, the public-safe source export under `source/`, setup and smoke instructions, root README/license/notices/credits, `recomplauncher.json` (the [RecompLauncher](SETUP.md#recomplauncher) setup file, at the top of the ZIP beside `bin/`), `SOURCE.txt`, LGPL relinking material, the third-party notice bundle, three SBOM formats (each records the SHA-256 of every executable and DLL directly in `bin/`, from `bin/runtime-manifest.json`), and `SHA256SUMS.txt`. It does not copy the whole `build/` tree, generated translation units, fixture PRXs, Vulkan SDK files, local databases, or title outputs. Pictures and clips in `source/docs/media` that no page in the package links belong to the project website and stay out ([#5987](https://github.com/Jstar269/Nakagawa-Recomp/issues/5987)): `--stage-release-docs` removes them from both layouts and prints their names, while `source/PUBLIC_EXPORT.json` and `source/assets/release_manifest.json` still list them. `SHA256SUMS.txt` covers every staged file except itself, in ordinal path order. Two runs of this script on the same commit with the same attested bundle, trusted ledger and prerequisite pins give a byte-identical ZIP when the same CPython writes it (Deflate output depends on the zlib build, which `--portable-zip` reports as `zlib`). Attach `nakagawa-recomp-<version>-windows-x64.zip.sha256` to the release next to the ZIP: the release binaries are not Authenticode-signed, so the published checksum and the per-file build attestations are how a user checks a download.
 
 Then sign that checksum file twice on the offline signing machine, once with each update-signing key, as [`RELEASE_SIGNING.md`](RELEASE_SIGNING.md#sign-a-release) describes, and attach `nakagawa-recomp-<version>-windows-x64.zip.sha256.minisig` (Ed25519) and `nakagawa-recomp-<version>-windows-x64.zip.sha256.minisig2` (post-quantum SLH-DSA) next to it. The player's update download (v0.0.2 and later) trusts the checksum only under valid signatures from the update-signing keys built into it; from v0.1.0 it needs both, so a release without the `.minisig` or the `.minisig2` is not downloaded by the player, which offers its release page instead. Build the release only from a commit that has `assets/update_signing_key.pub` and `assets/update_signing_key_pq.pub`: the build then embeds both keys, and `test_update_check` in `native-core-tests` checks that the embedded keys read back. A player built without the files can't download any later update itself. No release so far (v0.0.2 and v0.0.3) is built with the file, because `assets/update_signing_key.pub` does not exist yet, so each of their players links to the release page for every later version. By the owner's decision of 2026-12-04, v0.0.4 follows that v0.0.3 precedent: it is built without the file and published without a `.minisig`, so its player, too, links to the release page.
 
@@ -599,7 +604,7 @@ if ($forbidden.Count -ne 0) {
     $forbidden | ForEach-Object { Write-Error $_.FullName }
     throw 'forbidden package file found'
 }
-# Every top-level entry except source/: both publish-audit legs below check source/, and its
+# Every top-level entry except source/: the package script audits source/ on its own, and its
 # tests carry synthetic private-path strings on purpose. Fixed strings catch this machine's
 # own folders in backslash, slash and JSON-escaped spelling; add any other folder you build from.
 $roots = @($env:USERPROFILE, [IO.Path]::GetTempPath().TrimEnd('\')) |
@@ -621,14 +626,7 @@ if ($privateMatches.Count -ne 0) {
 
 The extension filter exempts two project-authored, attested trees and nothing else: the player's own project fonts, `bin/font/nk*.pgf`, and the showcase demos under `bin/demos/` (their disc images, packages and PSPSDK notice), which the candidate job builds from the `showcase_prx` job's PRXs and attests with the player. The expected result is no output from the extension filter and no private-path match. An empty scan is evidence about this package only; it does not clear the repository history or the publication provenance gate.
 
-Additionally, both publication-audit legs must pass against the exact exported bytes to ensure export immutability (#293):
-
-```powershell
-python tools/publish_audit.py --candidate-root $Source --candidate-tree --public-scope --provenance-ledger $TrustedLedger
-if ($LASTEXITCODE -ne 0) { throw 'Publication audit (trusted ledger) failed.' }
-python tools/publish_audit.py --candidate-root $Source --candidate-tree --public-scope --provenance-self-consistency
-if ($LASTEXITCODE -ne 0) { throw 'Publication audit (self-consistency) failed.' }
-```
+Both publication-audit legs must also pass against the exact exported bytes to ensure export immutability (#293). The package script runs them on each layout's `source/` before `--stage-release-docs` removes the website's media: afterwards they stop with `MANIFEST_ORPHAN_PATH`, because the release manifest still names those files.
 
 ### Bundled prerequisite licensing policy
 

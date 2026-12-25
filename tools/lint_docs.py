@@ -456,6 +456,14 @@ def relocate_doc_links(text: str, prefix: str, *, keep_local: pathlib.Path | Non
     return "".join(lines)
 
 
+def link_destinations(line: str) -> list[str]:
+    """Every link and image destination on one line of a page, as written."""
+    found = [match.group(1) for pattern in (MARKDOWN_LINK_RE, _BADGE_LINK_RE, _HTML_LINK_RE)
+             for match in pattern.finditer(line)]
+    ref_def = MARKDOWN_REF_DEF_RE.match(line)
+    return found + ([ref_def.group(1)] if ref_def else [])
+
+
 def lint_doc_links_and_topology(
     doc_path: pathlib.Path, repo_root: pathlib.Path = ROOT
 ) -> list[str]:
@@ -492,12 +500,7 @@ def lint_doc_links_and_topology(
                 )
         if in_fence:
             continue
-        destinations = [match.group(1) for pattern in (MARKDOWN_LINK_RE, _BADGE_LINK_RE, _HTML_LINK_RE)
-                        for match in pattern.finditer(line)]
-        ref_def = MARKDOWN_REF_DEF_RE.match(line)
-        if ref_def:
-            destinations.append(ref_def.group(1))
-        for destination in destinations:
+        for destination in link_destinations(line):
             raw_target = destination.strip("<>")
             if raw_target.startswith("#") or raw_target.lower().startswith(
                 EXTERNAL_LINK_PREFIXES
