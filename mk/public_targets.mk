@@ -170,6 +170,7 @@ PUBLIC_TARGETS := \
 	fbcap-selftest \
 	videorec-selftest \
 	osk-text-entry-selftest \
+	savecrypt-selftest \
 	osk-overlay-selftest \
 	msgdialog-overlay-selftest \
 	dialog-ui-selftest \
@@ -418,6 +419,7 @@ HELP_DESCRIPTION_ge-texture-ref-selftest := run the GE texture sampling referenc
 HELP_DESCRIPTION_fbcap-selftest := run the presenter-neutral frame capture selftest
 HELP_DESCRIPTION_videorec-selftest := run the run-recorder (video and audio capture) selftest
 HELP_DESCRIPTION_osk-text-entry-selftest := run the on-screen keyboard's non-blocking text-entry selftest
+HELP_DESCRIPTION_savecrypt-selftest := run the PSP save decryption selftest (synthetic keys only)
 HELP_DESCRIPTION_osk-overlay-selftest := run the in-window keyboard's state-machine selftest (pure C)
 HELP_DESCRIPTION_msgdialog-overlay-selftest := run the in-window message dialog's state-machine selftest (pure C)
 HELP_DESCRIPTION_dialog-ui-selftest := run the in-window dialogs' policy and save list chooser selftest (pure C)

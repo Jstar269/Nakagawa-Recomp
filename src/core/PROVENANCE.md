@@ -197,6 +197,32 @@ it; the phase-1 disc route then runs unchanged.
   identification, the PSOne Classic (`PSONE_CLASSIC_UNSUPPORTED`) and firmware refusals before any key lookup, and the
   ISO9660/`PARAM.SFO` check of the result (ECMA-119 and the PBP/SFO layouts).
 
+## Encrypted saves (`nk_psp_savecrypt.*`, `LOCAL DELTA`, [#2577](https://github.com/Jstar269/nakagawa-recomp/issues/2577))
+
+Reading a save that a PSP encrypted: the modes 1, 3 and 5 of a data file, its hash in PARAM.SFO's `SAVEDATA_FILE_LIST`
+and the hashes in `SAVEDATA_PARAMS`. `derived-translated`; nothing calls it yet, and the six mask entries it names have
+no built-in value.
+
+- Upstream: Yakumo, `https://github.com/TeamGDB/Yakumo`, revision `0a506b81af44f4c70a3a197e81795891f5567968`,
+  `profiles/mhp3rd/host/save_data/savedata_crypto.cpp` (SHA-256
+  `48a3d9ed1e427e45ab5f53a55e7b93cb095ffda6a00dfc8b512ac68d1d3e469b`, blob
+  `f26a4abc57df9fabf995705e00bbb95e3e7e6ba4`) and `savedata_crypto.hpp` (SHA-256
+  `32bf165b4ca6175cce324824847ec5dfcd14d759931b0b8174968498f923bef0`, blob
+  `5054146b5b3c8f2d25573b886de2e6cd3b3aedc1`).
+- Notice: neither file has one of its own. The revision's `LICENSE` (blob `4169d16e1543d7e1d4a5df1840eb7f38d6968494`)
+  is the MIT License, Copyright (c) 2026 PSPRecomp contributors and Copyright (c) 2026 Yakumo contributors.
+  `nk_psp_savecrypt.c` carries its text and both lines; the translated files are conveyed as GPL-3.0-or-later.
+- What was translated: the key slots and masks of each mode (`parameters`), `mode_hash`, `cmac`, `apply_stream`,
+  `decrypt_data`, `data_file_hash`, `mode_from_flags`, `verify_param_sfo` and the layout constants of the header.
+- Key values: none was taken. The upstream file holds fifteen as text; they were masked before the file was read, and
+  the unit names KeyStore entries instead (`kirk.keyvault.N` and `savedata.mask_2` to `savedata.mask_7`, whose numbers
+  are the upstream's).
+- LOCAL DELTA: C over this project's `kirk4` and `kirk7`; only the reading direction (`encrypt_data` and
+  `sign_param_sfo` are not ported); a file that is not a header and whole blocks, one over 64 MiB, and modes 3 and 5
+  without a game key are refused; the key stream and the hash run in parts of 2 KiB; hashes are compared in full; a
+  missing key fails by name; and what is derived from keys is wiped.
+- Evidence: Yakumo-derived, not PSP-measured. `tests/native/savecrypt_selftest.c` uses keys made up in the test.
+
 ## Restoration source
 
 Every file except the built-in tables comes from this repository's own public history: the tree before PR #1187, at

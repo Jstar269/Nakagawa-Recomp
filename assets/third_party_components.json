@@ -846,6 +846,31 @@
         ]
       },
       {
+        "id": "yakumo-savecrypt",
+        "name": "Yakumo (PSP save encryption modes)",
+        "spdx_id": "MIT",
+        "upstream_origin": "https://github.com/TeamGDB/Yakumo",
+        "upstream_revision": "0a506b81af44f4c70a3a197e81795891f5567968",
+        "disposition": "statically_linked_subset",
+        "notice_file": "Yakumo.txt",
+        "copyright_notices": [
+          "Copyright (c) 2026 PSPRecomp contributors",
+          "Copyright (c) 2026 Yakumo contributors"
+        ],
+        "source_paths": [
+          "src/core/nk_psp_savecrypt.c",
+          "src/core/nk_psp_savecrypt.h"
+        ],
+        "note": "The mode logic in src/core/nk_psp_savecrypt.c and .h is translated from Yakumo profiles/mhp3rd/host/save_data/savedata_crypto.cpp and savedata_crypto.hpp, without its key values (src/core/PROVENANCE.md). Only a selftest compiles the files today; the runtime and the player will when a save is read with them (#2577).",
+        "license_texts": [
+          {
+            "file": "third_party/licenses/Yakumo.txt",
+            "copied_from": "Yakumo LICENSE at commit 0a506b81af44f4c70a3a197e81795891f5567968, byte-identical",
+            "sha256": "8c4687b291e404b2938bb550f20efb364eac6c185f35157ac9c7b34b922045c5"
+          }
+        ]
+      },
+      {
         "id": "jpcsp-videocodec",
         "name": "JPCSP (Media Engine video and audio codec boundary)",
         "spdx_id": "GPL-3.0-or-later",

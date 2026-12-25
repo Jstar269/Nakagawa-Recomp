@@ -3,17 +3,21 @@
  *
  * savecrypt_selftest.c - what reading a save that a PSP encrypted stands on (#2577, stage 2).
  *
- * So far only the ground: AES, CBC and CMAC against their published vectors, and the KIRK passes
- * 4 and 7, which refuse a size that is not whole blocks and write nothing then. The save modes
- * themselves are not here yet. The one KIRK key is made up here; no PSP key is in this file.
+ * First the ground: AES, CBC and CMAC against their published vectors, and the KIRK passes 4 and 7.
+ * Then the three save modes, on keys made up here: no PSP key is in this file, and no save from a
+ * PSP. The side that encrypts and signs exists only in this test, and is made from single AES blocks
+ * and AES_CMAC instead of the unit's own passes, so that the two check each other. Whether both agree with
+ * a PSP is a measurement still to come (stage 3).
  */
 #include <stdint.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 
 #include "nk_psp_aes.h"
 #include "nk_psp_keystore.h"
 #include "nk_psp_kirk.h"
+#include "nk_psp_savecrypt.h"
 
 static int s_checks, s_failures;
 #define CHECK(cond, what) do { \
@@ -104,9 +108,360 @@ static void test_kirk_passes(void) {
     nk_keystore_free(ks);
 }
 
+/* ---- the save modes ---------------------------------------------------------------------------- */
+
+typedef uint8_t Block[16];
+/* A made-up value for each key: the bytes only have to differ. */
+static void made_up(uint8_t *out, size_t size, uint32_t seed) {
+    uint32_t x = 0x9e3779b9u ^ (seed * 0x01000193u);
+    for (size_t i = 0; i < size; i++) {
+        x ^= x << 13; x ^= x >> 17; x ^= x << 5;
+        out[i] = (uint8_t)(x >> 11);
+    }
+}
+static const int SLOTS[9] = {0x03, 0x04, 0x53, 0x0C, 0x0E, 0x57, 0x10, 0x12, 0x64};
+static uint32_t s_salt;   /* another set of made-up keys */
+static void slot_value(int slot, Block out) { made_up(out, 16u, 100u + (uint32_t)slot + 1000u * s_salt); }
+static void mask_value(int mask, Block out) { made_up(out, 16u, 900u + (uint32_t)mask); }
+
+/* A KeyStore with every made-up entry but `without`. */
+static NkKeystore *made_up_keys(const char *without) {
+    char json[2048], name[40], err[256] = "";
+    size_t at = (size_t)snprintf(json, sizeof(json), "{\"format\": \"" NK_KEYSTORE_FORMAT "\", \"entries\": {");
+    int first = 1;
+    for (int k = 0; k < 15; k++) {
+        Block value;
+        if (k < 9) {
+            snprintf(name, sizeof(name), "kirk.keyvault.%d", SLOTS[k]);
+            slot_value(SLOTS[k], value);
+        } else {
+            snprintf(name, sizeof(name), "savedata.mask_%d", k - 7);
+            mask_value(k - 7, value);
+        }
+        if (without && strcmp(name, without) == 0) continue;
+        at += (size_t)snprintf(json + at, sizeof(json) - at, "%s\"%s\": \"", first ? "" : ", ", name);
+        for (int i = 0; i < 16; i++) at += (size_t)snprintf(json + at, sizeof(json) - at, "%02x", value[i]);
+        at += (size_t)snprintf(json + at, sizeof(json) - at, "\"");
+        first = 0;
+    }
+    at += (size_t)snprintf(json + at, sizeof(json) - at, "}}");
+    NkKeystore *ks = nk_keystore_create();
+    if (!ks || at >= sizeof(json) || nk_keystore_load_json(ks, json, at, err, sizeof(err)) != 0) {
+        CHECK(0, err[0] ? err : "the made-up keys load");
+        nk_keystore_free(ks);
+        return NULL;
+    }
+    return ks;
+}
+
+static void aes_block(int slot, int encrypt, const Block in, Block out) {
+    AES_ctx aes;
+    Block key;
+    slot_value(slot, key);
+    AES_set_key(&aes, key, 128);
+    if (encrypt) AES_encrypt(&aes, in, out);
+    else AES_decrypt(&aes, in, out);
+}
+static void xor16(uint8_t *to, const uint8_t *with) { for (int i = 0; i < 16; i++) to[i] ^= with[i]; }
+static void xor_made_up(uint8_t *to, int mask) {
+    Block value;
+    if (!mask) return;
+    mask_value(mask, value);
+    xor16(to, value);
+}
+typedef struct { int mode, flag, hash_slot, hash_mask, header_slot, mask_in, mask_out, stream_slot; } Mode;
+static const Mode MODES[3] = {
+    {1, 0x01, 0x03, 0, 0x04, 0, 0, 0x53},
+    {3, 0x21, 0x0C, 2, 0x0E, 4, 3, 0x57},
+    {5, 0x41, 0x10, 5, 0x12, 7, 6, 0x64},
+};
+
+static void make_hash(const Mode *m, const uint8_t *key, const uint8_t *data, size_t size, Block out) {
+    AES_ctx aes;
+    Block slot;
+    uint8_t *copy = (uint8_t *)malloc(size + 16u);
+    if (!copy) abort();
+    memcpy(copy, data, size);
+    slot_value(m->hash_slot, slot);
+    AES_set_key(&aes, slot, 128);
+    AES_CMAC(&aes, copy, (int)size, out);
+    free(copy);
+    xor_made_up(out, m->hash_mask);
+    if (key) {
+        Block mixed;
+        memcpy(mixed, out, 16u);
+        xor16(mixed, key);
+        AES_encrypt(&aes, mixed, out);
+    }
+}
+
+/* Encrypt `size` bytes as a PSP is said to: a header from 12 drawn bytes, then the data, filled with zeros to
+ * whole blocks. Returns the file's size. */
+static size_t make_file(const Mode *m, const uint8_t *key, const uint8_t *data, size_t size, uint32_t seed,
+                        uint8_t *file) {
+    Block prefix, before = {0};
+    const size_t full = (size + 15u) / 16u * 16u;
+    made_up(prefix, 16u, seed);
+    memset(prefix + 12, 0, 4u);
+    memcpy(file, prefix, 16u);
+    xor_made_up(file, m->mask_out);
+    Block drawn;
+    memcpy(drawn, file, 16u);
+    aes_block(m->header_slot, 1, drawn, file);
+    xor_made_up(file, m->mask_in);
+    if (key) xor16(file, key);
+    memset(file + 16, 0, full);
+    if (size) memcpy(file + 16, data, size);
+    for (size_t at = 0; at < full; at += 16u) {
+        Block counter, stream;
+        const uint32_t n = (uint32_t)(at / 16u) + 1u;
+        memcpy(counter, prefix, 12u);
+        for (int k = 0; k < 4; k++) counter[12 + k] = (uint8_t)(n >> (8 * k));
+        aes_block(m->stream_slot, 0, counter, stream);
+        xor16(stream, before);
+        memcpy(before, counter, 16u);
+        xor16(file + 16 + at, stream);
+    }
+    return 16u + full;
+}
+
+static int all_bytes(const uint8_t *p, size_t size, uint8_t value) {
+    for (size_t i = 0; i < size; i++) if (p[i] != value) return 0;
+    return 1;
+}
+
+/* A round trip per mode, in every size around a block and around a part of the stream.
+ * MUTANT: the counter starts at 0; MUTANT: a part of the stream starts without the block before it. */
+static void test_round_trips(void) {
+    enum { MOST = 70000 };
+    static const size_t sizes[] = {0u, 1u, 15u, 16u, 17u, 31u, 32u, 2031u, 2032u, 2033u, 2047u, 2048u, 2049u,
+                                   2064u, 4096u, 4097u, 65536u, MOST};
+    uint8_t *data = (uint8_t *)malloc(MOST), *file = (uint8_t *)malloc(MOST + 32u), *out = (uint8_t *)malloc(MOST + 64u);
+    NkKeystore *ks = made_up_keys(NULL);
+    NkPspCtx ctx;
+    Block key, other, hash;
+    if (!data || !file || !out || !ks) { CHECK(0, "round trip: set up"); free(data); free(file); free(out); return; }
+    made_up(data, MOST, 7u);
+    made_up(key, 16u, 8u);
+    made_up(other, 16u, 9u);
+    for (int m = 0; m < 3; m++) {
+        const uint8_t *with = m ? key : NULL;
+        int good = 1, in_place = 1, tight = 1, hashes = 1, padded = 1;
+        for (size_t s = 0; s < sizeof(sizes) / sizeof(sizes[0]); s++) {
+            size_t written = 99u;
+            nk_psp_ctx_init(&ctx, ks);
+            const size_t size = make_file(&MODES[m], with, data, sizes[s], 40u + (uint32_t)s, file), body = size - 16u;
+            memset(out, 0xa5, body + 32u);
+            good &= nk_savecrypt_decrypt(&ctx, MODES[m].mode, with, file, size, out, body, &written) == NK_PSP_OK &&
+                    written == body && memcmp(out, data, sizes[s]) == 0;
+            padded &= all_bytes(out + sizes[s], body - sizes[s], 0u);
+            tight &= all_bytes(out + body, 32u, 0xa5);
+            make_hash(&MODES[m], with, file, size, hash);
+            hashes &= nk_savecrypt_check_file(&ctx, MODES[m].mode, with, file, size, hash) == NK_PSP_OK;
+            hash[s % 16u] ^= 1u;
+            hashes &= nk_savecrypt_check_file(&ctx, MODES[m].mode, with, file, size, hash) == NK_PSP_ERR_INTEGRITY;
+            in_place &= nk_savecrypt_decrypt(&ctx, MODES[m].mode, with, file, size, file + 16, body, &written) == NK_PSP_OK &&
+                        memcmp(file + 16, data, sizes[s]) == 0;
+        }
+        CHECK(good, "round trip: each mode gives the data back in every size");
+        CHECK(padded, "round trip: what follows the data is zeros");
+        CHECK(tight, "round trip: nothing is written past the data");
+        CHECK(hashes, "round trip: the file's hash is right, and one changed bit of it is not");
+        CHECK(in_place, "round trip: a file can be decrypted where it is");
+    }
+    /* A changed file and a wrong key show in the hash. Mode 1 has no game key: one given is not used. */
+    for (int m = 0; m < 3; m++) {
+        const uint8_t *with = m ? key : NULL;
+        size_t written = 0;
+        nk_psp_ctx_init(&ctx, ks);
+        const size_t size = make_file(&MODES[m], with, data, 100u, 5u, file);
+        make_hash(&MODES[m], with, file, size, hash);
+        int noticed = 1;
+        for (size_t i = 0; i < size; i++) {
+            file[i] ^= 0x10u;
+            noticed &= nk_savecrypt_check_file(&ctx, MODES[m].mode, with, file, size, hash) == NK_PSP_ERR_INTEGRITY;
+            file[i] ^= 0x10u;
+        }
+        CHECK(noticed, "hash: a change of any byte of the file is noticed");
+        CHECK(nk_savecrypt_check_file(&ctx, MODES[m].mode, other, file, size, hash) ==
+                  (m ? NK_PSP_ERR_INTEGRITY : NK_PSP_OK), "hash: a wrong game key is noticed, and mode 1 uses none");
+        CHECK(nk_savecrypt_decrypt(&ctx, MODES[m].mode, other, file, size, out, 200u, &written) == NK_PSP_OK &&
+                  (memcmp(out, data, 100u) == 0) == !m, "decrypt: a wrong game key gives other data, and mode 1 uses none");
+        CHECK(nk_savecrypt_check_file(&ctx, MODES[(m + 1) % 3].mode, key, file, size, hash) == NK_PSP_ERR_INTEGRITY,
+              "hash: another mode's hash is not this one's");
+    }
+    nk_keystore_free(ks);
+    free(data);
+    free(file);
+    free(out);
+}
+
+/* Sizes and arguments no save of a PSP has: refused, and nothing is written. The buffers are as long
+ * as they claim, so the address check sees one byte read or written too far. */
+static void test_hostile_files(void) {
+    NkKeystore *ks = made_up_keys(NULL);
+    NkPspCtx ctx;
+    Block key, hash = {0};
+    uint8_t out[128];
+    if (!ks) return;
+    made_up(key, 16u, 8u);
+    nk_psp_ctx_init(&ctx, ks);
+    int refused = 1, quiet = 1;
+    for (size_t size = 0; size <= 80u; size++) {
+        uint8_t *file = (uint8_t *)malloc(size ? size : 1u);
+        if (!file) abort();
+        memset(file, 0x5a, size ? size : 1u);
+        for (int m = 0; m < 3; m++) {
+            size_t written = 99u;
+            const int whole = size >= 16u && size % 16u == 0u;
+            memset(out, 0xa5, sizeof(out));
+            const int rc = nk_savecrypt_decrypt(&ctx, MODES[m].mode, key, file, size, out, sizeof(out), &written);
+            refused &= whole ? rc == NK_PSP_OK && written == size - 16u : rc != NK_PSP_OK && written == 0u;
+            quiet &= all_bytes(out + (whole ? size - 16u : 0u), sizeof(out) - (whole ? size - 16u : 0u), 0xa5);
+            const int hashed = nk_savecrypt_check_file(&ctx, MODES[m].mode, key, file, size, hash);
+            refused &= hashed == (whole ? NK_PSP_ERR_INTEGRITY : size < 16u ? NK_PSP_ERR_INPUT : NK_PSP_ERR_FORMAT);
+        }
+        free(file);
+    }
+    CHECK(refused, "hostile: only a header and whole blocks after it are taken");
+    CHECK(quiet, "hostile: a refused file writes nothing");
+    uint8_t file[48];
+    size_t written = 99u;
+    memset(file, 0x5a, sizeof(file));
+    memset(out, 0xa5, sizeof(out));
+    CHECK(nk_savecrypt_decrypt(&ctx, 3, NULL, file, 48u, out, 128u, &written) == NK_PSP_ERR_INPUT && !written &&
+              nk_savecrypt_check_file(&ctx, 5, NULL, file, 48u, hash) == NK_PSP_ERR_INPUT,
+          "hostile: modes 3 and 5 are refused without a game key");
+    CHECK(nk_savecrypt_decrypt(&ctx, 5, key, file, 48u, out, 31u, &written) == NK_PSP_ERR_INPUT && !written &&
+              nk_savecrypt_decrypt(&ctx, 5, key, file, 48u, NULL, 128u, &written) == NK_PSP_ERR_INPUT,
+          "hostile: too little room is refused");
+    CHECK(nk_savecrypt_decrypt(&ctx, 5, key, NULL, 48u, out, 128u, &written) == NK_PSP_ERR_INPUT &&
+              nk_savecrypt_decrypt(&ctx, 5, key, file, SIZE_MAX, out, 128u, &written) == NK_PSP_ERR_FORMAT &&
+              nk_savecrypt_decrypt(&ctx, 5, key, file, SIZE_MAX - 15u, out, SIZE_MAX, &written) == NK_PSP_ERR_FORMAT &&
+              nk_savecrypt_decrypt(&ctx, 5, key, file, (size_t)NK_SAVECRYPT_FILE_MAX + 16u, out, SIZE_MAX, &written) ==
+                  NK_PSP_ERR_FORMAT,
+          "hostile: no file, and sizes no file has");
+    int modes = 1;
+    for (int mode = -2; mode < 9; mode++)
+        if (mode != 1 && mode != 3 && mode != 5)
+            modes &= nk_savecrypt_decrypt(&ctx, mode, key, file, 48u, out, 128u, &written) == NK_PSP_ERR_UNSUPPORTED &&
+                     nk_savecrypt_check_file(&ctx, mode, key, file, 48u, hash) == NK_PSP_ERR_UNSUPPORTED;
+    CHECK(modes && all_bytes(out, sizeof(out), 0xa5), "hostile: a mode that is not 1, 3 or 5 is refused");
+    int flags = 1;
+    for (int flag = 0; flag < 256; flag++)
+        flags &= nk_savecrypt_mode((uint8_t)flag) == (flag == 0x01 ? 1 : flag == 0x21 ? 3 : flag == 0x41 ? 5 : 0);
+    CHECK(flags, "hostile: only 0x01, 0x21 and 0x41 name a mode");
+    CHECK(nk_savecrypt_decrypt(NULL, 1, NULL, file, 48u, out, 128u, &written) == NK_PSP_ERR_INTERNAL &&
+              nk_savecrypt_decrypt(&ctx, 1, NULL, file, 48u, out, 128u, NULL) == NK_PSP_ERR_INTERNAL &&
+              nk_savecrypt_check_file(&ctx, 1, NULL, file, 48u, NULL) == NK_PSP_ERR_INTERNAL,
+          "hostile: a call without its own arguments is refused");
+    nk_keystore_free(ks);
+}
+
+/* Each key a mode uses, taken away: refused by its name, and nothing decrypted is left behind. */
+static void test_missing_keys(void) {
+    static const struct { int mode; const char *decrypt[4], *hash[2]; } rows[3] = {
+        {0, {"kirk.keyvault.4", "kirk.keyvault.83", NULL, NULL}, {"kirk.keyvault.3", NULL}},
+        {1, {"kirk.keyvault.14", "kirk.keyvault.87", "savedata.mask_4", "savedata.mask_3"}, {"kirk.keyvault.12", "savedata.mask_2"}},
+        {2, {"kirk.keyvault.18", "kirk.keyvault.100", "savedata.mask_7", "savedata.mask_6"}, {"kirk.keyvault.16", "savedata.mask_5"}},
+    };
+    uint8_t file[64], out[64];
+    Block key, hash = {0};
+    made_up(file, sizeof(file), 3u);
+    made_up(key, 16u, 8u);
+    for (int r = 0; r < 3; r++)
+        for (int k = 0; k < 6; k++) {
+            const char *name = k < 4 ? rows[r].decrypt[k] : rows[r].hash[k - 4];
+            if (!name) continue;
+            NkKeystore *ks = made_up_keys(name);
+            NkPspCtx ctx;
+            size_t written = 99u;
+            if (!ks) return;
+            nk_psp_ctx_init(&ctx, ks);
+            memset(out, 0xa5, sizeof(out));
+            const int rc = k < 4 ? nk_savecrypt_decrypt(&ctx, MODES[r].mode, key, file, 64u, out, 64u, &written)
+                                 : nk_savecrypt_check_file(&ctx, MODES[r].mode, key, file, 64u, hash);
+            CHECK(rc == NK_PSP_ERR_MISSING_KEY && strcmp(ctx.missing_entry, name) == 0 && (k >= 4 || !written) &&
+                      all_bytes(out, sizeof(out), 0xa5), name);
+            nk_keystore_free(ks);
+        }
+}
+
+/* PARAM.SFO's own hashes, with SAVEDATA_PARAMS first, in the middle, at an odd place, with a hash
+ * across the unit's 2048-byte parts, and last; in whole blocks and not. Each set of keys gives other
+ * CMAC subkeys, with and without the carry.
+ * MUTANT: the subkey of a filled last block; MUTANT: a hash across two parts is not hashed as zeros. */
+static void test_sfo(void) {
+    enum { MOST = 4912 };
+    static const size_t sizes[] = {MOST, 4901u, 128u, 137u};
+    static const size_t places[] = {0u, 9u, 1057u, 1928u, 2024u, MOST - 128u};
+    uint8_t *sfo = (uint8_t *)malloc(MOST);
+    NkPspCtx ctx;
+    if (!sfo) { CHECK(0, "SFO: set up"); return; }
+    for (s_salt = 0; s_salt < 4u; s_salt++) {
+        NkKeystore *ks = made_up_keys(NULL);
+        int right = 1, noticed = 1, second = 1;
+        if (!ks) break;
+        nk_psp_ctx_init(&ctx, ks);
+        for (int m = 0; m < 3; m++)
+            for (size_t c = 0; c < 4u * 6u; c++) {
+                const size_t size = sizes[c / 6u], at = places[c % 6u];
+                uint8_t *params = sfo + at;
+                if (at > size || size - at < 128u) continue;
+                made_up(sfo, size, 60u + (uint32_t)c);
+                memset(params, 0, 128u);
+                made_up(params + 0x20, 16u, 77u);          /* the one bound to a console */
+                params[0] = (uint8_t)MODES[m].flag;
+                Block hash;
+                if (m) {
+                    make_hash(&MODES[m], NULL, sfo, size, hash);
+                    memcpy(params + 0x70, hash, 16u);
+                }
+                make_hash(&MODES[0], NULL, sfo, size, hash);
+                memcpy(params + 0x10, hash, 16u);
+                right &= nk_savecrypt_check_sfo(&ctx, sfo, size, at) == NK_PSP_OK;
+                for (size_t i = 0; i < size; i += i >= at && i < at + 128u ? 1u : 61u) {
+                    sfo[i] ^= 0x04u;
+                    const int rc = nk_savecrypt_check_sfo(&ctx, sfo, size, at);
+                    noticed &= rc == (i == at ? NK_PSP_ERR_UNSUPPORTED : NK_PSP_ERR_INTEGRITY);
+                    sfo[i] ^= 0x04u;
+                }
+                /* The mode's own hash changed, and mode 1's made to fit: the second one still tells. */
+                if (m) {
+                    params[0x7f] ^= 1u;
+                    memset(params + 0x10, 0, 16u);
+                    make_hash(&MODES[0], NULL, sfo, size, hash);
+                    memcpy(params + 0x10, hash, 16u);
+                    second &= nk_savecrypt_check_sfo(&ctx, sfo, size, at) == NK_PSP_ERR_INTEGRITY;
+                }
+            }
+        CHECK(right, "SFO: its hashes are right");
+        CHECK(noticed, "SFO: a changed byte is noticed, inside SAVEDATA_PARAMS and out");
+        CHECK(second, "SFO: the mode's own hash is checked too");
+        nk_keystore_free(ks);
+    }
+    s_salt = 0u;
+    NkKeystore *ks = made_up_keys(NULL);
+    nk_psp_ctx_init(&ctx, ks);
+    CHECK(nk_savecrypt_check_sfo(&ctx, sfo, MOST, MOST - 127u) == NK_PSP_ERR_FORMAT &&
+              nk_savecrypt_check_sfo(&ctx, sfo, MOST, SIZE_MAX) == NK_PSP_ERR_FORMAT &&
+              nk_savecrypt_check_sfo(&ctx, sfo, MOST, SIZE_MAX - 64u) == NK_PSP_ERR_FORMAT &&
+              nk_savecrypt_check_sfo(&ctx, sfo, 100u, 0u) == NK_PSP_ERR_FORMAT &&
+              nk_savecrypt_check_sfo(&ctx, sfo, 0u, 0u) == NK_PSP_ERR_FORMAT &&
+              nk_savecrypt_check_sfo(&ctx, NULL, MOST, 0u) == NK_PSP_ERR_FORMAT &&
+              nk_savecrypt_check_sfo(NULL, sfo, MOST, 0u) == NK_PSP_ERR_INTERNAL,
+          "SFO: one that does not hold a whole SAVEDATA_PARAMS is refused");
+    free(sfo);
+    nk_keystore_free(ks);
+}
+
 int main(void) {
     test_published_vectors();
     test_kirk_passes();
+    test_round_trips();
+    test_hostile_files();
+    test_missing_keys();
+    test_sfo();
     printf("savecrypt-selftest: %d checks, %d failures\n", s_checks, s_failures);
     return s_failures ? 1 : 0;
 }
