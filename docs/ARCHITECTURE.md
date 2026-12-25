@@ -1133,7 +1133,11 @@ does not establish speculative callback timeout policy or Message Pipe argument-
 `sceKernelLoadExec` accepts only a `ms0:/`, `disc0:/` or `umd0:/` guest path that matches a
 required, runtime-placed guest program in the running package's validated module manifest, without
 regard to letter case. `disc0:` and `umd0:` name the same disc. The build declares a game's own
-relocatable user-mode programs under their disc paths.
+relocatable user-mode programs under their disc paths. It also declares a fixed-address program linked
+over the main executable when the main executable or a declared module imports `sceKernelLoadExec`
+([#5769](https://github.com/Jstar269/nakagawa-recomp/issues/5769)). It tries the translation while it
+plans the build. A program that can't be translated, or that doesn't fit in user memory, is left out,
+and the build log names it.
 The package's module directory supplies the corresponding project-built image; the loader does not
 resolve an arbitrary host path. The parameter block's argument bytes are copied before the current guest
 thread exits. The driver then resets guest RAM, executable-span ownership, scheduler threads and
@@ -1145,9 +1149,9 @@ new root stack.
 
 This is a synthetic program-replacement contract. Unsupported target classes and arguments fail
 closed with a named refusal, which gives a disc program's whole path. The build declares no copy of
-the main executable and no fixed-address program linked over it, so a LoadExec of either, a return
-to the main program included, is still refused ([#3519](https://github.com/Jstar269/nakagawa-recomp/issues/3519));
-no network route participates in loading or validation.
+the main executable, so a LoadExec of one, a return to the main program included, is still refused
+([#3519](https://github.com/Jstar269/nakagawa-recomp/issues/3519)); no network route participates in
+loading or validation.
 
 ### Clocks
 

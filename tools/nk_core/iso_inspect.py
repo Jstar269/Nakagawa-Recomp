@@ -6,10 +6,12 @@
 from __future__ import annotations
 
 from collections import deque
+import contextlib
 import hashlib
 import dataclasses
 from dataclasses import dataclass
 import functools
+import io
 from pathlib import Path
 import re
 import struct
@@ -57,6 +59,8 @@ EXPERIMENTAL_PROFILE_SCHEMA_VERSION = 1
 _EXPERIMENTAL_PROFILE_WRITE_LOCK = threading.Lock()
 PSP_DEFAULT_MAIN_LOAD_ADDRESS = 0x08804000
 PSP_CONVENTIONAL_USER_MEMORY_TOP = 0x0A000000
+#: sceKernelLoadExec, the call that replaces the running program with another one.
+LOAD_EXEC_NID = 0xBD2F1094
 SFO_FMT_UTF8_SPECIAL = 0x0004
 SFO_FMT_UTF8 = 0x0204
 SFO_FMT_UINT32 = 0x0404
@@ -394,6 +398,76 @@ def _elf32_load_span(path: Path | str) -> tuple[int, int, int]:
         ) from exc
 
 
+def _is_program_over_main(path: Path | str, main_start: int, main_end: int) -> bool:
+    """Whether a disc file is a fixed-address executable on the main image: a program of its
+    own, which can only run in the main program's place."""
+    try:
+        module_type, low, high = _elf32_load_span(path)
+    except IsoInspectionError:
+        return False
+    return module_type == 2 and low < main_end and main_start < high
+
+
+def _imports_load_exec(path: Path | str) -> bool:
+    """Whether a declared module imports sceKernelLoadExec. An import table the analyzer
+    can't read stops the build by its own name later, so it is no answer here."""
+    from analyze import Elf
+    from imports import parse_imports
+
+    try:
+        elf = Elf(str(path))
+        return elf.sec(".rodata.sceModuleInfo") is not None and any(
+            nid == LOAD_EXEC_NID for _library, nid in parse_imports(elf).values())
+    except (IndexError, OSError, ValueError, struct.error):
+        return False
+
+
+def _names_its_module_info(path: Path | str) -> bool:
+    """Whether the first loadable segment gives the module info's place, as a disc's programs do
+    and as the runtime's loader finds it (src/rt/prx_loader.c). A toolchain's plain executable
+    has its load address there instead."""
+    data = Path(path).read_bytes()
+    _gmap, record_vaddr, _paddr, _sections = psp_import_table._parse_elf_maps(data)
+    phoff, count = struct.unpack_from("<I", data, 28)[0], struct.unpack_from("<H", data, 44)[0]
+    for index in range(count):
+        p_type, offset, vaddr, paddr, _filesz, memsz = struct.unpack_from("<6I", data, phoff + 32 * index)
+        if p_type == 1:
+            place = (paddr & 0x1FFFFFFF) - offset
+            return (0 <= place <= memsz - psp_import_table.MODULE_INFO_SIZE
+                    and record_vaddr in (None, vaddr + place))
+    return False
+
+
+def _program_refusal(name: str, path: Path | str) -> str | None:
+    """Why the build could not translate a program over the main image, or None.
+
+    A declared module must translate, or the whole build stops. So the program goes through the
+    translator itself here, and one it refuses is left out by name. Only a title that starts
+    programs, and has one linked so, pays for that second translation.
+    """
+    import codegen
+    from analyze import Elf
+    from imports import _import_model
+
+    said = io.StringIO()
+    try:
+        with contextlib.redirect_stderr(said):
+            elf = Elf(str(path))
+            if not codegen.exec_ranges(elf):
+                return "it has no executable code"
+            if not _names_its_module_info(path):
+                return "its first segment does not name the module info"
+            _import_model(elf)
+            translated = codegen.translate_runtime_module(0, str(path))
+    except (IndexError, OSError, RuntimeError, ValueError, struct.error) as exc:
+        return str(exc) or type(exc).__name__
+    if isinstance(translated, int):
+        lines = [line for line in said.getvalue().splitlines() if line.strip()]
+        return lines[-1] if lines else f"the translator refused {name}"
+    reason: str | None = translated.unsupported_reason or None
+    return reason
+
+
 def plan_guest_module_bindings(
     main_elf: Path | str,
     module_inputs: Sequence[tuple[str, Path | str, str]],
@@ -410,8 +484,8 @@ def plan_guest_module_layout(
     Returns (declared modules, deferred items). A deferred item is named and carries its
     reason; it is not declared and not placed at boot: a byte-identical copy of the main
     executable is recorded as a duplicate, and a fixed-address ET_EXEC image that lies on
-    the main image is a separate executable, not pre-placed beside main (whether the
-    title loads it later is not established).
+    the main image is a separate executable, which only a title that calls sceKernelLoadExec
+    can start.
 
     The PSP kernel's loader takes a module's memory from the user partition when the
     game loads it, so the build reserves nothing: modules need not fit together, and a
@@ -437,10 +511,15 @@ def plan_guest_module_layout(
     * every other module is declared. A relocatable module (ELF type 0xFFA0 or 3)
       goes wherever the allocator puts it. A fixed-address module (ELF type 2) can
       load only at its link address, so that range must lie inside user memory
-      without overlapping the main image (GUEST_MODULE_LOAD_BINDING_REQUIRED
-      otherwise). Two fixed-address modules may share addresses: only modules loaded
-      at the same time compete for memory, and the allocator decides that when the
-      game loads them.
+      (GUEST_MODULE_LOAD_BINDING_REQUIRED otherwise). Two fixed-address modules may
+      share addresses: only modules loaded at the same time compete for memory, and
+      the allocator decides that when the game loads them;
+    * a fixed-address executable on the main image is a program of its own (#5769). It
+      can only take the main program's place, so it is declared when the main executable
+      or a declared module imports sceKernelLoadExec, the call that starts it. It is
+      left out by name when none does, when it does not fit in user memory, and when
+      the translator refuses it: the title still builds, and stops at the call. Its
+      exports provide nothing to the main executable, which is gone when it runs.
     * a code overlay (an MWo3 or ELF type 0xFFA8 file the game reads into memory
       itself) is declared the same way and translated at its own load address; the
       runtime binds it when the game invalidates the instruction cache over it, not at sceKernelLoadModule.
@@ -469,6 +548,8 @@ def plan_guest_module_layout(
     kernel_modules: list[tuple[str, GuestModuleInterface]] = []
     placed_exports: set[int] = set()
     folded_names: set[str] = set()
+    programs: list[tuple[str, Path | str, str]] = []
+    starts_programs = False
     try:
         main_bytes = Path(main_elf).read_bytes()
     except OSError as exc:
@@ -518,22 +599,29 @@ def plan_guest_module_layout(
                 "guest_path": guest_path,
             })
             continue
-        interface = read_guest_module_interface(name, mod_bytes)
+        over_main = _is_program_over_main(module_path, main_start, main_end)
+        try:
+            interface = read_guest_module_interface(name, mod_bytes)
+        except IsoInspectionError as exc:
+            if not over_main:
+                raise
+            deferred.append({
+                "name": name,
+                "reason": f"separate executable on the main image base, not translated: {exc}",
+            })
+            continue
         if interface.callable_nids and runtime_serves_module(interface, runtime_registered_nids()):
             continue
         if interface.requires_kernel:
             kernel_modules.append((name, interface))
             continue
-        module_type, module_low, module_high = _elf32_load_span(module_path)
-        if module_type == 2 and module_low < main_end and main_start < module_high:
-            # An executable on the main image's base is a separate program, not a
-            # module the title places beside main at boot: deferred, not declared.
-            deferred.append({
-                "name": name,
-                "reason": "separate executable on the main image base, not pre-placed",
-            })
+        if over_main:
+            # Whether the title starts programs is known once every module was read.
+            programs.append((name, module_path, guest_path))
             continue
+        module_type, module_low, module_high = _elf32_load_span(module_path)
         placed_exports.update(interface.callable_nids)
+        starts_programs = starts_programs or _imports_load_exec(module_path)
         if module_type == 2:
             if (
                 module_low < title_manifest.GUEST_MODULE_RAM_LO
@@ -549,6 +637,31 @@ def plan_guest_module_layout(
                 f"guest module is not a supported ELF/PRX: {name}",
                 boundary_code="GUEST_MODULE_FORMAT_UNSUPPORTED",
             )
+        modules.append({
+            "name": name,
+            "required": True,
+            "role": "guest-prx",
+            "placement": "runtime",
+            "guest_path": guest_path,
+        })
+
+    if programs:
+        starts_programs = (starts_programs
+                           or LOAD_EXEC_NID in _main_executable_imported_nids(main_elf))
+    for name, module_path, guest_path in programs:
+        _type, module_low, module_high = _elf32_load_span(module_path)
+        if not starts_programs:
+            reason: str | None = "separate executable on the main image base, not pre-placed"
+        elif (module_low < title_manifest.GUEST_MODULE_RAM_LO
+              or module_high > PSP_CONVENTIONAL_USER_MEMORY_TOP):
+            reason = "separate executable on the main image base, outside user memory"
+        else:
+            refusal = _program_refusal(name, module_path)
+            reason = refusal and (
+                f"separate executable on the main image base, not translated: {refusal}")
+        if reason:
+            deferred.append({"name": name, "reason": reason})
+            continue
         modules.append({
             "name": name,
             "required": True,

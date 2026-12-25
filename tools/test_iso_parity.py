@@ -4063,6 +4063,30 @@ int main(int argc, char **argv) {
             list((user_root / "experimental" / disc_id).glob("module-stage-*")), []
         )
 
+    def test_experimental_build_goes_on_without_a_program_it_cannot_translate(self) -> None:
+        """#5769: the same disc with a program over the main executable that translates, and with one
+        that doesn't. Both builds go on; the second leaves it out and says so by name. Its own
+        import table can't be read, which stopped the whole build before."""
+        starter = build_module_elf([SYSLIB_EXPORT], imports=[("LoadExecForUser", [self.LOAD_EXEC])])
+        refused = bytearray(build_module_elf(
+            [SYSLIB_EXPORT], imports=[("LoadExecForUser", [self.EXIT_GAME])],
+            e_type=2, base_vaddr=0x08804000))
+        refused[refused.index(struct.pack("<HHBBH", 0x0101, 0x0009, 5, 0, 1)) + 4] = 1
+        for disc_id, program, names in (
+            ("TEST00072", self.disc_program(), ["GAME2.PRX", "starter.prx"]),
+            ("TEST00073", bytes(refused), ["starter.prx"]),
+        ):
+            with self.subTest(disc_id):
+                result, user_root, _command, stderr = self._experimental_module_build(
+                    disc_id, {"GAME2.PRX": program, "starter.prx": starter})
+                self.assertEqual(result, 1)
+                self.assertIn("TEST_STOP_AFTER_MODULE_INTAKE", stderr)
+                manifest = json.loads((user_root / "cache" / "packages" / disc_id / "manifest.json")
+                                      .read_text(encoding="utf-8"))
+                self.assertEqual([module["name"] for module in manifest["modules"]], names)
+                self.assertEqual(f"DEFERRED_MODULE GAME2.PRX: {self.OVER_MAIN}not translated: " in stderr,
+                                 "GAME2.PRX" not in names)
+
     def test_experimental_build_uses_the_disc_checks_decrypted_module(self) -> None:
         # An encrypted disc module resolves to the plain copy the player's disc check
         # decrypted into the per-title folder. If the disc check refuses the
@@ -4554,6 +4578,151 @@ int main(int argc, char **argv) {
             "name": "over-main.prx",
             "reason": "separate executable on the main image base, not pre-placed",
         }])
+
+    def plan_overlapping_program(
+        self, main_imports: list[int], program_bytes: bytes, *, main_base: int = 0x08804000,
+        module_imports: list[int] | None = None, more_main_imports: list[tuple[str, list[int]]] | None = None,
+        kernel_exports: list[int] | None = None,
+    ) -> tuple[list[str], list[dict]]:
+        """The names declared and what is left out, for a disc with GAME2.PRX on the main image."""
+        main_elf = self.temp_dir / "launcher.elf"
+        main_elf.write_bytes(build_module_elf(
+            [SYSLIB_EXPORT], imports=[("LoadExecForUser", main_imports), *(more_main_imports or [])],
+            e_type=2, base_vaddr=main_base))
+        files = {"GAME2.PRX": program_bytes}
+        if module_imports is not None:
+            files["helper.prx"] = build_module_elf(
+                [SYSLIB_EXPORT], imports=[("LoadExecForUser", module_imports)])
+        if kernel_exports is not None:
+            files["kernel.prx"] = build_module_elf(
+                [SYSLIB_EXPORT, ("SynthKernelLib", 0x4001, kernel_exports, [])], module_attributes=0x1000)
+        inputs = []
+        for name, data in files.items():
+            path = self.temp_dir / name
+            path.write_bytes(data)
+            inputs.append((name, path, f"disc0:/PSP_GAME/USRDIR/{name}"))
+        declared, deferred = plan_guest_module_layout(main_elf, inputs)
+        for module in declared:
+            self.assertEqual(
+                (module["required"], module["placement"], module["guest_path"]),
+                (True, "runtime", f"disc0:/PSP_GAME/USRDIR/{module['name']}"))
+        return [module["name"] for module in declared], deferred
+
+    OVER_MAIN = "separate executable on the main image base, "
+    LOAD_EXEC, EXIT_GAME = 0xBD2F1094, 0x05572A5F
+
+    @staticmethod
+    def disc_program(base: int = 0x08804000, exports: list | None = None) -> bytes:
+        """A fixed-address program as a disc has it: without sections, and its first program header
+        names the module info."""
+        program: bytes = build_module_elf(
+            exports or [SYSLIB_EXPORT], e_type=2, base_vaddr=base, sectionless=True)
+        return program
+
+    def test_a_program_over_the_main_image_is_declared_for_a_title_that_starts_programs(self) -> None:
+        """#5769: sceKernelLoadExec puts the program it names in the main program's place, so an
+        executable linked there can run. Failing before: it was always left out, and a game that
+        starts one stopped at the call."""
+        program = self.disc_program()
+        self.assertEqual(self.plan_overlapping_program([self.LOAD_EXEC, self.EXIT_GAME], program),
+                         (["GAME2.PRX"], []))
+        # Another module of the game makes the call.
+        self.assertEqual(
+            self.plan_overlapping_program([self.EXIT_GAME], program, module_imports=[self.LOAD_EXEC]),
+            (["GAME2.PRX", "helper.prx"], []))
+        # Nobody does: as before, and nothing more is translated for the title.
+        with patch.object(iso_inspect, "_program_refusal") as tried:
+            self.assertEqual(
+                self.plan_overlapping_program([self.EXIT_GAME], program, module_imports=[self.EXIT_GAME]),
+                (["helper.prx"], [{"name": "GAME2.PRX", "reason": self.OVER_MAIN + "not pre-placed"}]))
+        tried.assert_not_called()
+
+    def test_a_program_over_the_main_image_must_fit_in_user_memory(self) -> None:
+        """Below the lower and past the upper end no load could place it: named, not a stop."""
+        outside = [{"name": "GAME2.PRX", "reason": self.OVER_MAIN + "outside user memory"}]
+        below = self.disc_program(0x087FFFF0)
+        self.assertEqual(
+            self.plan_overlapping_program([self.LOAD_EXEC], below, main_base=0x08800000), ([], outside))
+        # The last place a program of this size fits, and one 16 bytes higher. It is larger than
+        # the main image, which itself must end inside user memory.
+        exports: list = [SYSLIB_EXPORT, ("SynthLib", 0x4001, [0x51000000 + nid for nid in range(64)], [])]
+        top, probe = 0x0A000000, self.temp_dir / "probe.prx"
+        probe.write_bytes(self.disc_program(0x08804000, exports))
+        _type, low, high = iso_inspect._elf32_load_span(probe)
+        last = (top - (high - low)) & ~0xF
+        for base, expected in ((last, (["GAME2.PRX"], [])), (last + 0x10, ([], outside))):
+            with self.subTest(base=hex(base)):
+                program = self.disc_program(base, exports)
+                self.assertEqual(self.plan_overlapping_program(
+                    [self.LOAD_EXEC], program, main_base=last), expected)
+
+    def test_a_program_over_the_main_image_that_cannot_be_translated_is_left_out(self) -> None:
+        """A declared module must translate or the whole build stops, so a game that builds today
+        would no longer. Its import table, the translator's stop and its named refusal each leave
+        the program out by name."""
+        program = self.disc_program()
+        broken = bytearray(build_module_elf(
+            [SYSLIB_EXPORT], imports=[("LoadExecForUser", [self.EXIT_GAME])],
+            e_type=2, base_vaddr=0x08804000))
+        entry = broken.index(struct.pack("<HHBBH", 0x0101, 0x0009, 5, 0, 1))
+        broken[entry + 4] = 1  # one word long: shorter than an import entry
+        for imports in ([self.LOAD_EXEC], [self.EXIT_GAME]):
+            with self.subTest(imports=imports):
+                declared, deferred = self.plan_overlapping_program(imports, bytes(broken))
+                self.assertEqual(declared, [])
+                self.assertEqual([item["name"] for item in deferred], ["GAME2.PRX"])
+                self.assertRegex(deferred[0]["reason"], self.OVER_MAIN + "not translated: .*ANALYZER_IMPORT_TABLE")
+
+        # A plain toolchain executable has its load address where the runtime's loader looks for
+        # the module info, so it would be refused at the call.
+        plain = build_module_elf([SYSLIB_EXPORT], e_type=2, base_vaddr=0x08804000)
+        # Newer toolchains put a header first that loads nothing; what it says does not count.
+        tagged = bytearray(plain)
+        phoff = struct.unpack_from("<I", plain, 28)[0]
+        load = plain[phoff:phoff + 32]
+        info = struct.unpack_from("<6I", program, struct.unpack_from("<I", program, 28)[0])[3]
+        struct.pack_into("<I", tagged, 28, len(tagged))
+        struct.pack_into("<H", tagged, 44, 2)
+        tagged += struct.pack("<8I", 0x70000003, *struct.unpack_from("<2I", load, 4), info, 0x18, 0x18, 4, 8)
+        tagged += load
+        for executable in (plain, bytes(tagged)):
+            self.assertEqual(self.plan_overlapping_program([self.LOAD_EXEC], executable), ([], [{
+                "name": "GAME2.PRX",
+                "reason": self.OVER_MAIN + "not translated: its first segment does not name the module info",
+            }]))
+
+        def stops(*_args: object, **_kwargs: object) -> int:
+            print("Processing runtime-placed module: GAME2.PRX\ncodegen: ANALYZER_X: it stops", file=sys.stderr)
+            return 1
+
+        import codegen
+        whole = self.temp_dir / "whole.prx"
+        whole.write_bytes(program)
+        refused = codegen.translate_runtime_module(0, str(whole))
+        assert not isinstance(refused, int)
+        refused.unsupported_reason = "relocations cannot be translated: synthetic"
+        for label, answer, reason in (
+            ("a stop", stops, "codegen: ANALYZER_X: it stops"),
+            ("a named refusal", None, "relocations cannot be translated: synthetic"),
+        ):
+            with self.subTest(label):
+                with patch.object(codegen, "translate_runtime_module",
+                                  side_effect=answer, return_value=refused):
+                    self.assertEqual(
+                        self.plan_overlapping_program([self.LOAD_EXEC], program),
+                        ([], [{"name": "GAME2.PRX", "reason": self.OVER_MAIN + f"not translated: {reason}"}]))
+
+    def test_a_program_over_the_main_image_provides_nothing_to_the_main_program(self) -> None:
+        """The main program is gone when the other runs, so an export of the program does not stand
+        in for a kernel module's function the main one imports."""
+        nid = 0x0DDC0FFE
+        program = self.disc_program(
+            exports=[SYSLIB_EXPORT, ("SynthKernelLib", 0x4001, [nid], [])])
+        with self.assertRaisesRegex(IsoInspectionError, "0x0ddc0ffe") as ctx:
+            self.plan_overlapping_program(
+                [self.LOAD_EXEC], program, more_main_imports=[("SynthKernelLib", [nid])],
+                kernel_exports=[nid])
+        self.assertEqual(ctx.exception.boundary_code, "GUEST_MODULE_FORMAT_UNSUPPORTED")
 
     def test_guest_module_planning_with_a_main_image_that_leaves_little_memory(self) -> None:
         # A relocatable main image ending at 0x09EF4000 left no room for the former

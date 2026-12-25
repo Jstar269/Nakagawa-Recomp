@@ -37,6 +37,7 @@ sys.path.insert(0, str(ROOT / "tools"))
 from nk_core import package_cache
 from ge_stat_windows import (WINDOW_VBLANKS, GeStatWindow, GeStatWindowError, first_window,
                              parse_windows)
+from analyze import Elf
 from prxload import Prx
 
 # Where the staged demos live. The defaults are inside the repository's ignored
@@ -538,8 +539,10 @@ def _build_prx(demo: dict[str, object], out_dir: Path) -> Path:
     return prx
 
 
-def _build_loadexec_prx(out_dir: Path, target: str, define: str, *more: str) -> Path:
-    """Build one side of the LoadExec chain from the shared PSPSDK source."""
+def _build_loadexec_prx(out_dir: Path, target: str, define: str, *more: str,
+                        fixed: bool = False) -> Path:
+    """Build one side of the LoadExec chain from the shared PSPSDK source: a relocatable PRX, or
+    with ``fixed`` an executable at PSPSDK's own load address, where the main program is too."""
     source_dir = ROOT / "tests" / "fixtures" / "showcase" / "ge_scene"
     out_dir.mkdir(parents=True, exist_ok=True)
     makefile = _host_path((ROOT / "tests" / "fixtures" / "showcase" / "Makefile").resolve())
@@ -551,7 +554,9 @@ def _build_loadexec_prx(out_dir: Path, target: str, define: str, *more: str) -> 
         f"make -B -f '{makefile}' -C '{host_out}' CC=psp-gcc VPATH='{host_source}' "
         f"TARGET='{target}' SHOWCASE_DEFINES='{defines}'"
     )
-    if define == "NK_LOAD_EXEC_B":
+    if fixed:
+        command += (f" BUILD_PRX= SHOWCASE_LDFLAGS='-nostartfiles -Wl,-e,module_start' '{target}.elf'")
+    elif define == "NK_LOAD_EXEC_B":
         exports = out_dir / "loadexec_b_exports.exp"
         exports.write_text(
             "PSP_BEGIN_EXPORTS\n"
@@ -568,6 +573,19 @@ def _build_loadexec_prx(out_dir: Path, target: str, define: str, *more: str) -> 
     if result.returncode:
         raise ShowcaseError(f"PSPDEV build failed for {target} (exit {result.returncode})")
     prx = out_dir / f"{target}.prx"
+    if fixed:
+        # The PSP's loader takes the module info's file offset from the first loadable segment.
+        # PSPSDK's plain executables have their load address there, and a disc's programs do not.
+        data = bytearray((out_dir / f"{target}.elf").read_bytes())
+        phoff = struct.unpack_from("<I", data, 28)[0]
+        while struct.unpack_from("<I", data, phoff)[0] != 1:
+            phoff += 32
+        offset, vaddr = struct.unpack_from("<2I", data, phoff + 4)
+        info = Elf(bytes(data)).sec(".rodata.sceModuleInfo")
+        if info is None:
+            raise ShowcaseError(f"{target} has no module info")
+        struct.pack_into("<I", data, phoff + 12, offset + info["addr"] - vaddr)
+        prx.write_bytes(data)
     if not prx.is_file():
         raise ShowcaseError(f"PSPDEV did not produce the expected PRX: {prx}")
     return prx
@@ -575,13 +593,16 @@ def _build_loadexec_prx(out_dir: Path, target: str, define: str, *more: str) -> 
 
 def loadexec_smoke() -> None:
     """Build and run project-owned A -> package-local B through production HLE, with B declared
-    on the Memory Stick and on the game's disc."""
+    on the Memory Stick, on the game's disc, and there as an executable linked over A (#5769)."""
     _check_pspdev()
     _loadexec_smoke_leg("ms0", "ms0:/PSP/GAME/NAKAGAWA/LOADEXEC_B.PRX")
-    _loadexec_smoke_leg("disc", "disc0:/PSP_GAME/USRDIR/LOADEXEC_B.PRX", "NK_LOAD_EXEC_DISC")
+    disc_path = "disc0:/PSP_GAME/USRDIR/LOADEXEC_B.PRX"
+    _loadexec_smoke_leg("disc", disc_path, "NK_LOAD_EXEC_DISC")
+    _loadexec_smoke_leg("disc-over-main", disc_path, "NK_LOAD_EXEC_DISC", over_main=True)
 
 
-def _loadexec_smoke_leg(leg: str, guest_path: str, *program_a_defines: str) -> None:
+def _loadexec_smoke_leg(leg: str, guest_path: str, *program_a_defines: str,
+                        over_main: bool = False) -> None:
     root = BUILD_ROOT / "loadexec" / leg
     program_dir = root / "program-a"
     module_dir = root / "program-b"
@@ -614,7 +635,14 @@ def _loadexec_smoke_leg(leg: str, guest_path: str, *program_a_defines: str) -> N
 
     program_a = _build_loadexec_prx(program_dir, "loadexec_a", "NK_LOAD_EXEC_A",
                                      *program_a_defines)
-    program_b = _build_loadexec_prx(module_dir, "loadexec_b", "NK_LOAD_EXEC_B")
+    program_b = _build_loadexec_prx(module_dir, "loadexec_b", "NK_LOAD_EXEC_B", fixed=over_main)
+    if over_main:
+        # The import's own plan has to declare it: with no other file, that is this one module.
+        from nk_core.iso_inspect import plan_guest_module_layout
+        declared, left_out = plan_guest_module_layout(
+            program_a, [("loadexec_b.prx", program_b, guest_path)])
+        if declared != manifest["modules"]:
+            raise ShowcaseError(f"The import does not declare a program linked over A: {left_out}")
     base = int(manifest["executable"]["base"])
     manifest["executable"]["entry"] = validate_psp_prx(program_a, base)
     manifest_path.write_text(json.dumps(manifest, indent=2) + "\n", encoding="utf-8")
