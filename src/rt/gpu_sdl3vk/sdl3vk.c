@@ -3126,6 +3126,9 @@ static void dialog_finger_moved(double px, double py) {
     if (s_dialog_finger.target != DIALOG_TAP_NONE &&
         dialog_hit_target(h, px, py) != s_dialog_finger.target)
         s_dialog_finger.target = DIALOG_TAP_NONE;
+    /* Other lines of a long message came up under a finger that was already down: its tap was made
+     * before they could be read, so a quick second tap does not answer for them (#6014). */
+    if (h->line > 0.0f && h->first != s_dialog_finger.first) s_dialog_finger.target = DIALOG_TAP_NONE;
     if (last <= 0 || pitch <= 0.0) return;
     const double rows = (s_dialog_finger.y - py) / pitch;
     if (!s_dialog_finger.scrolling && fabs(rows) < 0.5) return;    /* still a tap */

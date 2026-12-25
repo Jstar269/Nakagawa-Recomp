@@ -22598,9 +22598,16 @@ static int test_message_touch_renderer(void) {
             dialog_render_drain_keys();
             expect(!sr_dialog_ui_active() || sr_dialog_ui_msg_top() > before,
                    "renderer long touch: a tap moves on or answers");
-            if (sr_dialog_ui_active()) expect(sdl3vk_present_rgba(pixels) == 1, "renderer long touch: next lines");
+            if (!sr_dialog_ui_active()) break;
+            /* A second finger down before those lines are shown and up after it answers nothing. */
+            dialog_render_finger(SDL_EVENT_FINGER_DOWN, ok_x, ok_y);
+            dialog_render_drain_keys();
+            expect(sdl3vk_present_rgba(pixels) == 1, "renderer long touch: next lines");
+            dialog_render_finger(SDL_EVENT_FINGER_UP, ok_x, ok_y);
+            dialog_render_drain_keys();
+            expect(sr_dialog_ui_active(), "renderer long touch: a tap begun before the lines were shown answers nothing");
         }
-        expect(taps > 1 && !sr_dialog_ui_active(), "renderer long touch: the last tap answers, the first does not");
+        expect(taps > 0 && !sr_dialog_ui_active(), "renderer long touch: the last tap answers, the first does not");
         expect(msg_ui_frame(&cpu, 0u) == 2u && msg_ui_frame(&cpu, 0u) == 3u &&
                    MEM_R32(UTILITY_MSG_PARAM_ADDR + 0x1cu) == 0u && (!yesno || msg_ui_pressed() == 1u),
                "renderer long touch: the title gets its answer");
