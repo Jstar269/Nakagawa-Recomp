@@ -730,8 +730,9 @@ ge-specular-skip-mutants: $(RT_GE_O)
 # route (#318): the production ge.o with SR_GPU_TNL's switch on and a backend stand-in, one
 # source-owned list per reason (clear, flat, texgen, matrix, viewport, texcoord, fog, specular,
 # light, vertex, clip, backend), each counted under its own reason only; the counts sum to
-# ge_tnl_counts' cpu, an eligible PRIM is taken, and nothing is counted with the switch off. No
-# game input, no GPU.
+# ge_tnl_counts' cpu, an eligible PRIM is taken, and nothing is counted with the switch off. Random
+# PRIMs under large translations that cancel lie in the box they are offered with (#5437). No game
+# input, no GPU.
 GE_TNL_CENSUS_SELFTEST := $(BUILD_DIR)/ge_tnl_census_selftest$(EXE_EXT)
 
 ge-tnl-census-selftest: $(RT_GE_O)
