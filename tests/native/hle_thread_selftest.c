@@ -22581,6 +22581,7 @@ static int test_dialog_touch_renderer(void) {
     expect(!sdl3vk_dialog_test_point(DIALOG_TAP_ROW + 2, &x, &y), "renderer touch: nothing to tap before a present");
     expect(sdl3vk_present_rgba(pixels) == 1 && sdl3vk_dialog_test_point(DIALOG_TAP_ROW + 2, &x, &y),
            "renderer touch: the presented list has a third row to tap");
+    expect(list->page == 3, "renderer touch: the list hears how many rows the present showed");
     for (int round = 0; round < 2; round++) {
         dialog_render_finger(SDL_EVENT_FINGER_DOWN, x, y);
         dialog_render_drain_keys();

@@ -3031,6 +3031,17 @@ static int touch_test_dialog(SDL_TouchID screen) {
     dialog_presented(&list, 1000, 600, s_swapchain_gen);
     UP(13, 0.5f, ROW_Y(-1));
     NOTHING("the lift that ends a drag");
+    /* In a small window the list shows three rows: a finger still reaches the last ones. */
+    list.first = 13;
+    list.shown = 3;
+    dialog_presented(&list, 1000, 600, s_swapchain_gen);
+    DOWN(15, 0.5f, ROW_Y(2));
+    MOVE(15, 0.5f, ROW_Y(-4));
+    UP(15, 0.5f, ROW_Y(-4));
+    SCROLLED("a drag to the end of three rows", 17);
+    list.first = 5;
+    list.shown = SAVELIST_PAGE_ROWS;
+    dialog_presented(&list, 1000, 600, s_swapchain_gen);
     for (int k = 0; k < 3; k++) {
         DOWN(14, 0.5f, ROW_Y(5));
         MOVE(14, 0.5f, ROW_Y(0));
