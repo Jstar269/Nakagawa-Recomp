@@ -109,7 +109,7 @@ class PresentPacingTests(unittest.TestCase):
                                msg=f"{case}: {field} {got} misses the cap {cap}")
 
     def assert_no_burst(self, case: str, field: str = "min_gap_ms") -> None:
-        """No two presents share a slot: the closest pair is at least half a period apart."""
+        """In this case the closest two presents are at least half a period apart (no general rule)."""
         got = self.cases[case][field]
         bound = self.period_ms(case) / 2.0
         self.assertGreaterEqual(got, bound, msg=f"{case}: {field} {got} ms is under {bound} ms")
@@ -142,8 +142,8 @@ class PresentPacingTests(unittest.TestCase):
         self.assert_no_burst(case)
         self.assert_worst_gap(case, 2.0 * self.period_ms(case) + 1.0)
 
-    def test_one_late_frame_returns_to_the_grid_and_moves_its_phase(self) -> None:
-        """The rule re-anchors the slot grid on the late frame, so the next gap is short."""
+    def test_one_late_frame_returns_to_the_grid(self) -> None:
+        """A 40 ms late frame keeps the slot grid: the producer is back on it, so the next gap is short."""
         case = "late_frame"
         self.assert_rate_is_the_cap(case, "rate_after_stall")
         self.assertGreaterEqual(self.cases[case]["stall_gap_ms"], 40.0)

@@ -4064,7 +4064,8 @@ static const PacingBenchCase s_pacing_bench_cases[] = {
     { "long_stall",     1001000000000ull, 60000ull, 3596u, 600u, 500000000ull, 0u },
     /* At the cap's own rate a backlog shows at most one short gap; a faster producer fills it.
      * A 40 ms late frame keeps the slot grid, so the gap after it depends on where in a slot the
-     * frame lands (1.667 to 8.611 ms at 144 Hz). Frame 500 lands where the rule leaves 8.611 ms. */
+     * frame lands (1.667 to 8.611 ms at 144 Hz), and most places leave less than half a period.
+     * Frame 500 lands where the rule leaves 8.611 ms; don't move it. */
     { "late_frame_144hz", 1000000000ull, 144ull,  8640u, 500u, 40000000ull, 0u },
     { "long_stall_144hz", 1000000000ull, 144ull,  8640u, 600u, 500000000ull, 0u },
     { "wake_1ms",       1001000000000ull, 60000ull, 3596u, 0u, 0u, 1000000ull },
