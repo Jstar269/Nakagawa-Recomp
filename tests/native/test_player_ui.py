@@ -9087,6 +9087,18 @@ class NativePlayerUiTests(unittest.TestCase):
                 env_extra={**env, "NK_UI_TEST_HTTP_FAILURE": "stall"})
             self.assertEqual(self.online_check_lines(run)["Cover art"],
                              ["Not checked yet|", "Checking…|", "Offline|", "Not checked yet|"])
+            # The check that ended says nothing later, past its own time limit, and is over: online
+            # again the next CHECK NOW starts.
+            run = self.next_ui_run(
+                "online-settings",
+                self.ONLINE_CHECK_OPEN + ("KEY_RETURN", "WAIT_MS=300", "OTHER_LAUNCHER_OFFLINE=1",
+                                          "WAIT_MS=1500", "OTHER_LAUNCHER_OFFLINE=0", "WAIT_MS=700", *press[:-1],
+                                          "WAIT_MS=300"),
+                settings={"download_cover_art": True},
+                env_extra={**env, "NK_UI_TEST_HTTP_FAILURE": "stall",
+                           "NK_UI_TEST_ONLINE_CHECK_LIMIT_MS": "1000"})
+            self.assertEqual(self.online_check_lines(run)["Cover art"],
+                             ["Not checked yet|", "Checking…|", "Offline|", "Not checked yet|", "Checking…|"])
 
     def test_next_ui_online_check_ends_when_the_page_is_left(self) -> None:
         """#4759: leaving the page cancels the check. Opened again, the page starts afresh: past the
@@ -14628,6 +14640,19 @@ class NativePlayerUiTests(unittest.TestCase):
                 self.assertIn("building_package", [name for name, _ in self.screens(run)])
                 self.assertEqual((frames[-1]["view"], frames[-1]["error"]), (view, error),
                                  run["stdout"])
+
+    def test_next_ui_play_online_says_go_offline(self) -> None:
+        """#4959: while Go offline is on a game's page says so under Play online, and a click on the
+        button starts nothing and opens no card. Online the page does not say it."""
+        click = ("KEY_RETURN", "WAIT_LAID_OUT=5000", f"MOUSE_ON={self.TITLE_PLAY_ONLINE}", "WAIT_MS=60",
+                 "MOUSE_DOWN", "WAIT_MS=60", "MOUSE_UP", "WAIT_MS=400")
+        for offline, events in ((True, click), (False, click[:2])):
+            with self.subTest(offline=offline):
+                run, started = self.play_online_run(events, go_offline=offline,
+                                                    env_extra={"NK_UI_TEST_PAGE_TEXT": "1"})
+                self.assertEqual(started, [])
+                self.assertEqual("Go offline is on in Settings." in str(run["stdout"]), offline)
+                self.assertEqual(self.screens(run)[-1][1], self.TITLE_VIEW[1], "the game's page is still open")
 
     def test_next_ui_play_online_needs_ad_hoc_play(self) -> None:
         """#5842: a game whose packages count no ad hoc import, or have no count, shows no Play

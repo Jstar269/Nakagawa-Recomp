@@ -1431,7 +1431,11 @@ static void test_offline_drops_what_waits(int way, bool ptp) {
         nk_offline_force_for_test(true);
         if (way == OFFLINE_SHUTDOWN) nk_relay_client_shutdown(f.c, "test");
         if (way == OFFLINE_CLOSE) (void)(ptp ? t->ops->ptp_close(t, f.sock) : t->ops->pdp_close(t, f.sock));
-        if (way == OFFLINE_LEAVE) (void)t->ops->logout(t);
+        if (way == OFFLINE_LEAVE) {
+            const uint64_t begin = test_now_ms();
+            (void)t->ops->logout(t);
+            CHECK(test_now_ms() - begin < 200u, "%s: it does not wait for bytes that are never sent", what);
+        }
         t->ops->pump(t);
         Sink sink = {f.data, 0u, 0};
         static uint8_t bytes[65536];

@@ -2275,6 +2275,17 @@ def android_network_code(root: Path) -> list[str]:
 
 
 class TestGoOffline(unittest.TestCase):
+    def test_the_switch_ends_what_the_launcher_has_under_way(self) -> None:
+        """What runs when the switch goes on. Most of it is a web request, which package_http_end_all ends;
+        the check of Online play waits for a connection of its own, which only its shutdown ends."""
+        main = (REPO_ROOT / "src" / "player" / "main.c").read_text(encoding="utf-8")
+        follow = main.split("static void player_follow_go_offline(PlayerRun *run) {\n", 1)[1].split("\n}\n", 1)[0]
+        turned_on = follow.split("        return;\n    }\n", 1)[1]
+        for call in ("package_http_end_all();", "player_online_check_shutdown();", "player_counts_stop();",
+                     "SDL_SetAtomicInt(&s_update_job->cancel, 1);", "player_cheat_db_cancel_job(s_cheat_db_job);",
+                     "player_app_prereq_cancel(app);", "nk_ach_set_online(run->achievements, false);"):
+            self.assertIn(call, turned_on)
+
     def test_every_connection_asks_the_one_check_first(self) -> None:
         unchecked: list[str] = []
         openers = set()
