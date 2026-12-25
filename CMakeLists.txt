@@ -481,6 +481,7 @@ set(NK_UI_PLAYER_TITLE_SOURCES
 )
 set(NK_UI_PLAYER_C5_SOURCES
     src/player/ui/player_ui_nk.c
+    src/player/ui/player_ui_access.c
     src/player/ui/ui_router.c
     src/player/ui/scr_library.c
     ${NK_UI_PLAYER_TITLE_SOURCES}
@@ -558,6 +559,7 @@ set_tests_properties(nk_ui_core_test PROPERTIES WORKING_DIRECTORY ${CMAKE_SOURCE
 add_executable(test_player_screens
     tests/native/test_player_screens.c
     ${NK_UI_CORE_SOURCES}
+    src/player/ui/player_ui_access.c
     src/player/ui/ui_router.c
     src/player/ui/scr_library.c
     ${NK_UI_PLAYER_TITLE_SOURCES}
