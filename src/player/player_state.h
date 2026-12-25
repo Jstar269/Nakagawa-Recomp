@@ -3208,7 +3208,9 @@ typedef struct {
 } PlayerLaunchWork;
 
 bool player_app_launch_begin(PlayerApp *app, int game_index, PlayerLaunchWork *work);
-const char *player_package_not_ready_text(NkHostKind host);
+/* The card's sentence for a launch that stopped at its package. Only a launch the user answered Add
+   for has a file to choose again, and only a full device is told to free up space (#4932). */
+const char *player_package_not_ready_text(NkHostKind host, const PlayerLaunchWork *work);
 bool player_app_android_package_available(const PlayerApp *app, const GameRecord *game);
 /* Whether Replace and play can start for the game at `index` now: this host has an inbox, no
    game runs or is starting, and no build of this game runs. The page offers it only then. */

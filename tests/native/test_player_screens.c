@@ -15447,9 +15447,14 @@ static void test_title_ace_row_keeps_its_order(void) {
           "the game page's widths cover the 60 FPS switch on Enhanced options' line and wrapped");
 }
 
-/* At 150% the old button wrapped just before the narrower switch would. */
+/* At 150% the old button wrapped just before the narrower switch would, and the switch keeps the
+   button's wrap: at each of those widths Down from Enhanced options reaches the switch, not the
+   page's bottom row, and Up comes back. Those widths depend on the text measurement: 1444 to
+   1448 px with the shipped font, 1464 to 1473 px with this test's (#4877). The last check keeps
+   the walk at the edge: one pixel wider, the switch is on Enhanced options' line. */
 static void test_title_ace_vertical_wrap(void) {
-    for (int width = 1444; width <= 1448; ++width) {
+    const int last_wrapped = 1473;
+    for (int width = 1444; width <= last_wrapped; ++width) {
         NkUiId down = title_ace_move(width, 800, 150, PLAYER_UI_ID_TITLE_PLAY_OPTIONS,
                                      NK_UI_DIR_DOWN);
         NkUiId up = title_ace_move(width, 800, 150, PLAYER_UI_ID_TITLE_60FPS, NK_UI_DIR_UP);
@@ -15459,6 +15464,9 @@ static void test_title_ace_vertical_wrap(void) {
             ++failures;
         }
     }
+    CHECK(title_ace_move(last_wrapped + 1, 800, 150, PLAYER_UI_ID_TITLE_PLAY_OPTIONS,
+                         NK_UI_DIR_DOWN) != PLAYER_UI_ID_TITLE_60FPS,
+          "the walk ends at the last width where the 60 FPS switch wraps");
 }
 
 static void test_settings_main_page_keeps_its_shape(void) {

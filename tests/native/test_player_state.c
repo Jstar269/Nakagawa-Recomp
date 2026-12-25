@@ -5353,15 +5353,25 @@ static void test_launch_failure_cards_lead_with_a_sentence(void) {
     PlayerLaunchWork *work = (PlayerLaunchWork *)calloc(1, sizeof(PlayerLaunchWork));
     assert(app != NULL && work != NULL);
     nk_library_init(&app->library);
-    assert(strcmp(player_package_not_ready_text(NK_HOST_ANDROID),
+    /* #4932: an installed build that stopped passing its checks between the page and Play was
+       never imported by this launch, so its card has no file to choose "again". A refused import
+       has one, and only a full device is told to free up space. */
+    assert(strcmp(player_package_not_ready_text(NK_HOST_ANDROID, work),
+                  "The installed build of this game is missing or can't be used. Use Build for Android "
+                  "in Nakagawa on a computer, then copy the build to this device.") == 0);
+    work->add_android_package = true;
+    assert(strcmp(player_package_not_ready_text(NK_HOST_ANDROID, work),
                   "Choose the game's .nkandroid file again, then try importing.") == 0);
-    assert(strcmp(player_package_not_ready_text(NK_HOST_WINDOWS),
+    snprintf(work->package_error, sizeof(work->package_error), "%s", NK_UI_EN_ADAPTER_IMPORT_NO_SPACE);
+    assert(strcmp(player_package_not_ready_text(NK_HOST_ANDROID, work), NK_UI_EN_ADAPTER_IMPORT_NO_SPACE) == 0);
+    memset(work, 0, sizeof(*work));
+    assert(strcmp(player_package_not_ready_text(NK_HOST_WINDOWS, work),
                   "This game isn't ready to start yet. Build or repair its game files, then try again.") == 0);
     work->game_index = -1;
     work->failed_step = PLAYER_LAUNCH_STEP_PACKAGE;
     strcpy(work->package_error, "Package staging failed.");
     assert(!player_app_launch_finish(app, work));
-    assert(strcmp(app->last_error.message, player_package_not_ready_text(nk_platform_host_kind())) == 0);
+    assert(strcmp(app->last_error.message, player_package_not_ready_text(nk_platform_host_kind(), work)) == 0);
     assert(strcmp(app->last_error.boundary_text, work->package_error) == 0);
     /* #4895: this launch names no title that takes its data from the disc, so the card does
        not say to add the disc again. The staging decision test has the title that does. */
@@ -6893,6 +6903,19 @@ static NkAndroidInboxReport assert_android_inbox_probe(const char *inbox, const 
     return assert_android_inbox_probe_with(inbox, root, game, save, NULL, NULL, expected);
 }
 
+static int android_staging_left(const char *destination);
+
+#if defined(NK_TITLE_MANIFEST_TEST_SEAMS)
+/* The free space Import is told, or a device that cannot say. */
+static uint64_t g_import_available;
+static bool g_import_available_known;
+static bool import_available_bytes(const char *path, uint64_t *available) {
+    assert(nk_platform_dir_exists(path));
+    if (g_import_available_known) *available = g_import_available;
+    return g_import_available_known;
+}
+#endif
+
 static void test_android_inbox_copy(void) {
     const char *disc = "TEST00042";
     char root[NK_MAX_PATH], inbox[NK_MAX_PATH + 32], path[NK_MAX_PATH + 128];
@@ -7502,7 +7525,7 @@ static void test_android_package_import_validates_before_publish(void) {
     snprintf(identity, sizeof(identity), "%s/title-input-identities/%s/title-input-identity.json",
              destination, disc);
     /* A missing record during the copy (after the page check) fails in staging. */
-    char inbox_identity[NK_MAX_PATH + 139];
+    char inbox_identity[NK_MAX_PATH + 139], expected[256];
     int length = snprintf(inbox_identity, sizeof(inbox_identity),
                           "%s/title-input-identities/%s/title-input-identity.json", inbox, disc);
     assert(length > 0 && (size_t)length < sizeof(inbox_identity));
@@ -7511,7 +7534,10 @@ static void test_android_package_import_validates_before_publish(void) {
     assert(nk_rename_utf8(inbox_identity, path) == 0);
     assert(!nk_title_manifest_import_android_package(inbox, destination, disc, title->id,
         false, "EBOOT.BIN", "1.00", iso, SR_CPUSTATE_ABI_VERSION, reason, sizeof(reason)));
-    assert(strstr(reason, "title input identity") && strstr(reason, "free space"));
+    /* #4932: the reason names the file, not the free space. */
+    snprintf(expected, sizeof(expected), "A file is missing or can't be read: "
+             "title-input-identities/%s/title-input-identity.json", disc);
+    assert(strcmp(reason, expected) == 0);
     assert(nk_rename_utf8(path, inbox_identity) == 0);
     /* The package and its completion record can otherwise agree while omitting a guest module. */
     assert(!nk_title_manifest_import_android_package(inbox, destination, disc, title->id,
@@ -7563,8 +7589,48 @@ static void test_android_package_import_validates_before_publish(void) {
     assert(saved && strcmp(saved, "different identity") == 0 && nk_platform_path_missing(installed));
     free(saved);
     assert(nk_remove_utf8(identity) == 0);
+#if defined(NK_TITLE_MANIFEST_TEST_SEAMS)
+    /* #4932: only a full device is told about free space: too little of it before the copy, or a
+       write that failed because the device is full. Free space that cannot be read stops nothing,
+       and any other failure says what it is.
+       Failing before: every staging failure ended with "Check the free space on your device." */
+    {
+        const struct { bool known; int write_error; const char *reason; } cases[] = {
+            {true, 0, NK_UI_EN_ADAPTER_IMPORT_NO_SPACE},
+            {false, ENOSPC, NK_UI_EN_ADAPTER_IMPORT_NO_SPACE},
+            {false, EIO, NK_UI_EN_ADAPTER_IMPORT_COPY},
+        };
+        uint64_t identity_bytes = (uint64_t)nk_platform_get_file_size(inbox_identity);
+        assert(nk_platform_tree_size(package, NULL, &g_import_available));
+        g_import_available += identity_bytes - 1u; /* one byte short of what is copied */
+        nk_title_manifest_test_available_bytes = import_available_bytes;
+        for (size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); ++i) {
+            g_import_available_known = cases[i].known;
+            nk_title_manifest_test_import_write_error = cases[i].write_error;
+            assert(!nk_title_manifest_import_android_package(inbox, destination, disc, title->id,
+                false, "EBOOT.BIN", "1.00", iso, SR_CPUSTATE_ABI_VERSION, reason, sizeof(reason)));
+            if (strcmp(reason, cases[i].reason) != 0)
+                fprintf(stderr, "Android import space case %zu: %s\n", i, reason);
+            assert(strcmp(reason, cases[i].reason) == 0 && nk_platform_path_missing(installed));
+            assert(android_staging_left(destination) == 0);
+        }
+        nk_title_manifest_test_import_write_error = 0;
+        /* A listed file that is gone is named, with room to spare. */
+        g_import_available_known = true;
+        snprintf(path, sizeof(path), "%s/image-in-transit", inbox);
+        assert(nk_rename_utf8(image, path) == 0);
+        assert(!nk_title_manifest_import_android_package(inbox, destination, disc, title->id,
+            false, "EBOOT.BIN", "1.00", iso, SR_CPUSTATE_ABI_VERSION, reason, sizeof(reason)));
+        assert(strcmp(reason, "A file is missing or can't be read: " ANDROID_DEMO_IMAGE) == 0);
+        assert(nk_rename_utf8(path, image) == 0);
+        g_import_available++; /* exactly enough: the import below goes through */
+    }
+#endif
     assert(nk_title_manifest_import_android_package(inbox, destination, disc, title->id,
         false, "EBOOT.BIN", "1.00", iso, SR_CPUSTATE_ABI_VERSION, reason, sizeof(reason)));
+#if defined(NK_TITLE_MANIFEST_TEST_SEAMS)
+    g_import_available_known = false; /* unknown: the exported file's import below still goes through */
+#endif
     snprintf(path, sizeof(path), "%s/modules/fixture.prx", installed);
     char copied_hash[65];
     fixture_sha_file(path, copied_hash);
@@ -7601,6 +7667,9 @@ static void test_android_package_import_validates_before_publish(void) {
         assert(nk_platform_remove_tree(inbox_two, NULL) && nk_platform_remove_tree(destination_two, NULL));
         assert(nk_remove_utf8(file) == 0);
         puts("[PLAYER_STATE_TEST] Android exported file imports like the copied folders PASS");
+#if defined(NK_TITLE_MANIFEST_TEST_SEAMS)
+        nk_title_manifest_test_available_bytes = NULL;
+#endif
     }
 
     GameRecord game = {0};
@@ -8855,6 +8924,20 @@ static void test_android_inbox_replace_and_play(void) {
         assert(app->runtime_package_cache_generation != cache_generation);
         write_text_file(image, image_bytes);
         free(image_bytes);
+#if defined(NK_TITLE_MANIFEST_TEST_SEAMS)
+        /* #4932: a device with too little room says so on the card itself. */
+        g_import_available = 1u;
+        g_import_available_known = true;
+        nk_title_manifest_test_available_bytes = import_available_bytes;
+        memset(work, 0, sizeof(*work));
+        assert(player_app_request_replace_and_play(app, 0));
+        player_app_add_build_answer(app, true);
+        assert(player_app_launch_begin(app, 0, work));
+        player_launch_work_run(work);
+        nk_title_manifest_test_available_bytes = NULL;
+        assert(!player_app_launch_finish(app, work));
+        assert(strcmp(app->last_error.message, NK_UI_EN_ADAPTER_IMPORT_NO_SPACE) == 0);
+#endif
         bundle_test_tree_digest(installed, now);
         assert(strcmp(now, old_build) == 0);
         bundle_test_tree_digest(package, now);
