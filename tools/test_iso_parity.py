@@ -26,6 +26,7 @@ ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT / "tools"))
 
 import hle_manifest
+from analyze import Elf
 from import_fixtures import (BASE_VADDR, SYSLIB_EXPORT, SYSLIB_MODULE_INFO_NID, SYSLIB_MODULE_START_NID,
                              build_module_elf)
 from nk_core import iso_inspect, package_cache
@@ -4781,10 +4782,26 @@ int main(int argc, char **argv) {
         struct.pack_into("<I", astray, whole.index(syslib) + 8, 0x08804008)
         # The first instruction is one the translator has no translation for.
         unknown = whole.replace(struct.pack("<2I", 0x03E00008, 0), struct.pack("<2I", 0x74000000, 0x03E00008), 1)
-        self.assertEqual(self.plan_overlapping_program([self.LOAD_EXEC], whole), (["GAME2.PRX"], []))
+        # Without an export that starts it, it starts at the ELF entry, which is its code.
+        at_entry = self.disc_program(exports=[(None, 0x8000, [], [SYSLIB_MODULE_INFO_NID])])
+        for program in (whole, at_entry):
+            self.assertEqual(self.plan_overlapping_program([self.LOAD_EXEC], program), (["GAME2.PRX"], []))
+        entry_astray = bytearray(at_entry)
+        struct.pack_into("<I", entry_astray, 24, 0x08804008)
+        # module_start names an import stub: a function in the translation, but none of its own code.
+        stub = bytearray(build_module_elf(
+            [SYSLIB_EXPORT], imports=[("LoadExecForUser", [self.EXIT_GAME])],
+            e_type=2, base_vaddr=0x08804000, code_first=True))
+        header = struct.unpack_from("<I", stub, 28)[0]
+        struct.pack_into("<I", stub, header + 12, struct.unpack_from("<I", stub, header + 4)[0] + 8)
+        stubs = Elf(bytes(stub)).sec(".sceStub.text")
+        assert stubs is not None
+        struct.pack_into("<I", stub, stub.index(syslib) + 8, stubs["addr"])
         for program, reason in (
             (no_code, "no code was found in it"),
             (bytes(astray), "no code was found at its start routine 0x08804008"),
+            (bytes(entry_astray), "no code was found in it"),  # nothing else leads to it
+            (bytes(stub), f"no code was found at its start routine 0x{stubs['addr']:08x}"),
             (unknown, "its start routine at 0x08804000 cannot be translated: "),
         ):
             with self.subTest(reason):
