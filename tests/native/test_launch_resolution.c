@@ -8313,11 +8313,14 @@ static void test_memstick_first_move_keeps_a_clashing_file(const char *base) {
     NkMemstickKeptCopy *copies = NULL;
     size_t count = 0u;
     assert(nk_memstick_first_move_kept(saves, &copies, &count) == NK_MEMSTICK_COLLISION_COPIED);
-    assert(count == 5u);
+    assert(count == 6u);
     for (size_t i = 0; i < count; ++i) {
         const char *slot = !strcmp(copies[i].path, "Common") ||
                            !strcmp(copies[i].path, "COMMON/DEEP") ? "TEST05203" : "TEST05201";
         assert(!strcmp(copies[i].stick_slot, slot));
+        /* The file two games had alike was kept once, and each of the two is told of it (#5946). */
+        assert(!strcmp(copies[i].store_slot, !strcmp(copies[i].kept_slot, "TEST05205")
+                                                 ? "TEST05204" : copies[i].kept_slot));
     }
     free(copies);
 }
