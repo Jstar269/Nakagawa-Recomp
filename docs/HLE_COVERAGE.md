@@ -25,9 +25,9 @@ that an HLE NID routed to a generic success handler is always `unverified`.
 | Class | HLE NIDs | VFPU forms |
 | --- | ---: | ---: |
 | `hardware-measured` | 64 | 77 |
-| `ppsspp-derived` | 208 | 88 |
+| `ppsspp-derived` | 209 | 88 |
 | `game-route` | 0 | 0 |
-| `synthetic` | 445 | 187 |
+| `synthetic` | 444 | 187 |
 | `unverified` | 22 | 22 |
 | total | 739 | 374 |
 
@@ -639,7 +639,7 @@ a title that translates none has generated code unchanged.
 | `0xb7660a23` | `__sceSasSetNoise` | audio | `synthetic` | HLE selftest dispatch |
 | `0xb77905ea` | `sceGeEdramSetAddrTranslation` | ge | `hardware-measured` | PSP oracle PSP-HLE-GE-EDRAM-001 |
 | `0xb7d098c6` | `sceKernelCreateMutex` | kernel_sync | `synthetic` | HLE selftest dispatch; unlinked hardware note |
-| `0xb7e1d8e7` | `sceAudioChangeChannelVolume` | audio | `synthetic` | HLE selftest dispatch |
+| `0xb7e1d8e7` | `sceAudioChangeChannelVolume` | audio | `ppsspp-derived` | registry notes name PPSSPP |
 | `0xb7f46618` | `sceKernelLoadModuleByID` | kernel_module | `unverified` | no recorded evidence |
 | `0xb8a740f4` | `sceIoChstat` | io | `synthetic` | registry evidence `tests/native/hle_thread_selftest.c:test_io_async_and_path_imports` |
 | `0xb8d7b3fb` | `scePowerSetBusClockFrequency` | power | `synthetic` | HLE selftest dispatch |

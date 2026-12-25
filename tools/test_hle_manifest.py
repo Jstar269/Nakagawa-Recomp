@@ -2243,9 +2243,6 @@ class LiveManifestTests(unittest.TestCase):
             "h_StartModule": "0x800200D2",
             "h_StopModule_Trace": "0x80020136",
             "h_UnloadModule_Trace": "where the PSP measured the module's UID",
-            "h_GeGetCmd": "where the PSP recorded 0x80000102",
-            "h_AudioChangeChannelConfig": "where the PSP recorded 0x80260008",
-            "h_AudioChangeChannelVolume": "where the PSP recorded 0",
             "h_SasSetOutputmode": "where the PSP recorded 0x80420003",
             "h_SasSetKeyOff": "where the PSP recorded 0x80420016",
             "h_MpegRingbufferDestruct": "where the PSP recorded them unchanged",
@@ -2272,13 +2269,15 @@ class LiveManifestTests(unittest.TestCase):
         ("h_UmdWaitDriveStatCB", 0x800201A9): "sceUmdCancelWaitDriveStat hands it to the waiter",
     }
 
-    def test_evidence_result_codes_are_answered_or_named_as_a_difference(self) -> None:
-        """#2807: a code quoted as evidence is in the handler, or its limitation names it.
+    RESULT_CODE: ClassVar[re.Pattern[str]] = re.compile(r"0x8[0-9A-Fa-f]{7}(?![0-9A-Fa-f])")
 
-        "In the handler" is its body and the functions it calls, two calls deep, with constants
-        resolved. That is a tripwire for a hidden difference, not a proof of when a code is returned.
+    @classmethod
+    def _handler_result_codes(cls) -> Callable[[str], set[int]]:
+        """A function from a handler's name to the codes in it.
+
+        "In it" is its body and the functions it calls, two calls deep, with constants resolved.
         """
-        code = re.compile(r"0x8[0-9A-Fa-f]{7}(?![0-9A-Fa-f])")
+        code = cls.RESULT_CODE
         constants: dict[str, list[str]] = {}
         bodies: dict[str, list[str]] = {}
         sources = [text for _, text in hle_manifest.runtime_hle_sources()]
@@ -2321,6 +2320,14 @@ class LiveManifestTests(unittest.TestCase):
                 seen |= level
             return codes
 
+        return codes_in
+
+    def test_evidence_result_codes_are_answered_or_named_as_a_difference(self) -> None:
+        """#2807: a code quoted as evidence is in the handler, or its limitation names it.
+
+        That is a tripwire for a hidden difference, not a proof of when a code is returned.
+        """
+        code, codes_in = self.RESULT_CODE, self._handler_result_codes()
         unexplained = set()
         for handler, evidence in meta.HANDLER_EVIDENCE.items():
             quoted = {int(word, 16) for item in evidence for word in code.findall(item)}
@@ -2331,6 +2338,44 @@ class LiveManifestTests(unittest.TestCase):
             {(handler, hex(word)) for handler, word in unexplained},
             {(handler, hex(word)) for handler, word in self.EVIDENCE_WORDS_FROM_ELSEWHERE},
         )
+
+    # Recorded codes a limitation calls missing although the handler does answer them, each with when.
+    # An entry the check below no longer needs fails it.
+    ANSWERED_ELSEWHERE_IN_THE_HANDLER: ClassVar[dict[tuple[str, int], str]] = {
+        ("h_AtracGetSoundSample", 0x80630010): "for a context with no data, not for an unused id",
+    }
+
+    def test_a_named_difference_is_still_in_the_handler(self) -> None:
+        """#2807: a difference that was fixed leaves the limitation too.
+
+        Two shapes are read: "X here where the PSP recorded Y" and "Y ... not produced here". X must
+        still be in the handler and Y must not. A difference told in other words is not checked.
+        """
+        code, codes_in = self.RESULT_CODE, self._handler_result_codes()
+        read: set[str] = set()
+        gone: set[tuple[str, str]] = set()
+        answered: set[tuple[str, int]] = set()
+        for handler, limitation in meta.HANDLER_LIMITATIONS.items():
+            for clause in limitation.split(";"):
+                recorded = ""
+                difference = re.search(r"^(.*?)\bhere where the PSP \w+ ([^,]*)", clause)
+                if difference:
+                    recorded = difference[2]
+                    gone |= {(handler, word) for word in code.findall(difference[1])
+                             if int(word, 16) not in codes_in(handler)}
+                missing = re.search(r"\bthe recorded codes? (.*)\bnot produced here", clause)
+                if missing:
+                    recorded += " " + missing[1]
+                if difference or missing:
+                    read.add(handler)
+                answered |= {(handler, int(word, 16)) for word in code.findall(recorded)
+                             if int(word, 16) in codes_in(handler)}
+        self.assertLessEqual({"h_AtracReinit", "h_AtracGetRemainFrame", "h_SasSetKeyOff"}, read)
+        with self.subTest("a code the handler no longer answers"):
+            self.assertEqual(gone, set())
+        with self.subTest("a recorded code the handler answers now"):
+            self.assertEqual({(handler, hex(word)) for handler, word in answered},
+                             {(handler, hex(word)) for handler, word in self.ANSWERED_ELSEWHERE_IN_THE_HANDLER})
 
     # Recorded handlers that log one refusal of their own whose code no recording covers. The
     # limitation of each names it too. Only this sentence may say so, not the rest of the handler.

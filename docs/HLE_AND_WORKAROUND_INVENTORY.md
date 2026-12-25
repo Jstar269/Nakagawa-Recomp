@@ -212,7 +212,7 @@ Semantic handler census: **666** handlers across **30** API families, covering *
   - Evidence: PSPAutotests tests/audio/atrac/second/getinfo.expected (e37443a6, recorded on a PSP): 0x80630022 with 0 and 0 when no second buffer is needed, 0x80630005 for an unused id
   - Evidence: tests/native/hle_thread_selftest.c:test_td24d_hle_batch
 - **`h_AtracGetSoundSample`** (`sceAtrac`): `sceAtracGetSoundSample` (0xa2bba8be)
-  - Limitation: the end sample is pinned; an unused id answers 0x80630005 here where the PSP recorded 0x80630010, and the recorded codes for a context with no data (0x80630010) and for a low-level one (0x80630031, 0x80630040) are not produced here
+  - Limitation: the end sample is pinned, and a context with no data answers 0x80630010 as recorded; an unused id answers 0x80630005 here where the PSP recorded 0x80630010, and the recorded codes for a low-level context (0x80630031, 0x80630040) are not produced here
   - Evidence: PSPAutotests tests/audio/atrac/getsoundsample.expected (e37443a6, recorded on a PSP): the end sample, with the loop's start and end or -1 for each
   - Evidence: tests/native/hle_thread_selftest.c:test_atrac_context_abi
 - **`h_AtracGetStreamDataInfo`** (`sceAtrac`): `sceAtracGetStreamDataInfo` (0x5d268707)
@@ -261,7 +261,7 @@ Semantic handler census: **666** handlers across **30** API families, covering *
   - Evidence: PSPAutotests tests/audio/atrac/getremainframe.expected (e37443a6, recorded on a PSP): the frames left for each halfway size
   - Evidence: tests/native/hle_thread_selftest.c:test_atrac_set_entry_points_1379
 - **`h_AtracSetLoopNum`** (`sceAtrac`): `sceAtracSetLoopNum` (0x868120b5)
-  - Limitation: the count drives the loop and an unused id answers 0x80630005; a track with no loop answers 0 here where the PSP recorded 0x80630021
+  - Limitation: the count drives the loop, an unused id answers 0x80630005 and an ATRAC3+ track with no loop 0x80630021, as recorded; a plain ATRAC3 track with no loop takes the count, and no recording covers it
   - Evidence: PSPAutotests tests/audio/atrac/replay.expected (e37443a6, recorded on a PSP): 0x80630021 for a track with no loop
   - Evidence: tests/native/hle_thread_selftest.c:test_atrac_loop_end_follows_loop_num
   - Evidence: tests/native/hle_thread_selftest.c:test_atrac_set_loop_num_bad_id
@@ -293,11 +293,11 @@ Semantic handler census: **666** handlers across **30** API families, covering *
   - Evidence: tests/fixtures/psp_oracle/probe.c:run_audio_query
   - Evidence: PSP-AUDIO-001 cell: audio-ch-reserve
 - **`h_AudioChangeChannelConfig`** (`sceAudio`): `sceAudioChangeChannelConfig` (0x95fd0c2d)
-  - Limitation: formats and the bad channel follow the recording; an unreserved channel answers 0x80260001 here where the PSP recorded 0x80260008
+  - Limitation: formats, the bad channel and an unreserved one follow the recording, one bad argument at a time; the order when several are wrong is not measured
   - Evidence: PSPAutotests tests/audio/blocking/errors.expected (e37443a6, recorded on a PSP): formats 0 and 0x10 answer 0, others 0x80260007, a bad channel 0x80260003 and an unreserved one 0x80260008
   - Evidence: tests/native/hle_thread_selftest.c:test_audio_regular_contract_safety
 - **`h_AudioChangeChannelVolume`** (`sceAudio`): `sceAudioChangeChannelVolume` (0xb7e1d8e7)
-  - Limitation: the levels are stored and nothing mixes with them; an unreserved channel (0x80260001), a negative volume and volumes from 0x8001 to 0xFFFF (0x8026000B) are refused here where the PSP recorded 0
+  - Limitation: the recorded codes are reproduced; an output with a negative volume plays at the stored levels, a negative side here keeps its level, and the volume is checked before the channel: these three are PPSSPP-derived
   - Evidence: PSPAutotests tests/audio/blocking/errors.expected (e37443a6, recorded on a PSP): volumes above 0xFFFF answer 0x8026000B, a negative one 0, a bad channel 0x80260003 and an unreserved channel 0
   - Evidence: tests/native/hle_thread_selftest.c:test_td24b_cheap_hle_batch
 - **`h_AudioOneshotOutput`** (`sceAudio`): `sceAudioOneshotOutput` (0x41efade7)
@@ -314,7 +314,7 @@ Semantic handler census: **666** handlers across **30** API families, covering *
   - Evidence: tests/fixtures/psp_oracle/probe.c:run_audio_query
   - Evidence: PSP-AUDIO-001 cell: audio-out2-output-blocking
 - **`h_AudioOutput2ChangeLength`** (`sceAudio`): `sceAudioOutput2ChangeLength` (0x63f2889c)
-  - Limitation: the recorded range and codes are reproduced; an unreserved channel with a bad length answers 0x80260008 here where the PSP recorded 0x80260006, and the rest after a change while a block plays is not pinned
+  - Limitation: the recorded range and codes are reproduced, a bad length on an unreserved channel among them; the rest after a change while a block plays is not pinned
   - Evidence: PSPAutotests tests/audio/blocking/errors.expected (e37443a6, recorded on a PSP): 17 to 4111 samples answer 0, others 0x80260006, an unreserved channel 0x80260008, and an unreserved one with a bad length 0x80260006
   - Evidence: PSPAutotests tests/audio/output2/changelength.expected (e37443a6, recorded on a PSP): the change while a block plays and the rest it leaves
   - Evidence: tests/native/hle_thread_selftest.c:test_audio_output2_change_length
@@ -360,7 +360,7 @@ Semantic handler census: **666** handlers across **30** API families, covering *
 - **`h_AudioSRCOutputBlocking`** (`sceAudio`): `sceAudioSRCOutputBlocking` (0xe0727056)
   - Limitation: returns 0x80260008 with nothing reserved and the reserved sample count after a reserve (0x400), both measured (PSP-HLE-AUDIO-SRC-001); the volume bound 0xFFFFF (shared with Output2, from PPSSPP caa91b54b535 Core/HLE/sceAudio.cpp) and the NULL or unreadable buffer result, which follows the regular output, are both unmeasured; the host mixer runs at 44100 Hz, so a block at any other rate passes through a band-limited converter and keeps its source-rate pacing (#339)
 - **`h_AudioSetChannelDataLen`** (`sceAudio`): `sceAudioSetChannelDataLen` (0xcb2e439e)
-  - Limitation: each recorded code is reproduced on its own; an unreserved channel with a bad length answers 0x80260001 here where the PSP recorded 0x80260006
+  - Limitation: the recorded codes are reproduced, a bad length on an unreserved channel among them; the order of the other refusals is not measured
   - Evidence: PSPAutotests tests/audio/sceaudio/datalen.expected (e37443a6, recorded on a PSP): multiples of 64 from 64 to 65472 answer 0, other lengths 0x80260006, a bad channel 0x80260003 and an unreserved one 0x80260001
   - Evidence: PSPAutotests tests/audio/blocking/errors.expected (e37443a6, recorded on a PSP): an unreserved channel with a bad length answers 0x80260006
   - Evidence: tests/native/hle_thread_selftest.c:test_audio_regular_contract_safety
@@ -594,7 +594,7 @@ Semantic handler census: **666** handlers across **30** API families, covering *
   - Limitation: replacement-width returns and restoration to boot width 1024 are measured; width 0 as an input, unsupported-width error 0x80000107 (a project choice), and applying the setting to actual GE address translation are not measured
   - Evidence: docs/HARDWARE_ORACLE.md (PSP-HLE-GE-EDRAM-001: initial width, 512/1024/2048/4096 replacements, restore and final query)
 - **`h_GeGetCmd`** (`sceGe`): `sceGeGetCmd` (0xdc93cfef)
-  - Limitation: commands run by a list read back as recorded; an index outside 0..255 answers 0x800001FE here where the PSP recorded 0x80000102; readings while a list runs are not measured
+  - Limitation: commands run by a list read back as whole words, and an index outside 0..255 is refused, as recorded; a command no list has run yet reads as its command byte with data 0, and that and readings while a list runs are not measured
   - Evidence: PSPAutotests tests/gpu/ge/get.expected (e37443a6, recorded on a PSP): the values set by a list read back; an index below 0 or above 255 answers 0x80000102
   - Evidence: tests/native/hle_thread_selftest.c:test_ge_guest_sentinel
 - **`h_GeGetMtx`** (`sceGe`): `sceGeGetMtx` (0x57c8945b)
@@ -1679,7 +1679,7 @@ Semantic handler census: **666** handlers across **30** API families, covering *
   - Evidence: PSPAutotests tests/video/pmf/pmf.expected (e37443a6, recorded on a PSP): 0 for a valid mode
   - Evidence: tests/native/psmf_media_selftest.c:test_mpeg_ycbcr_measured_contract
 - **`h_MpegAvcDecodeStop`** (`sceMpeg`): `sceMpegAvcDecodeStop` (0x740fccd1)
-  - Limitation: status 0 with nothing held is pinned; the picture the PSP hands over on the first call is not delivered through this call, and an unusable address answers PPSSPP's -1
+  - Limitation: status 0 with nothing held is pinned; a picture the decoder still holds is handed over with status 1, one in a call, through the address the buffer argument points to, which is JPCSP-derived; before the stream has ended one can still be missed, and an unusable address answers PPSSPP's -1
   - Evidence: PSPAutotests tests/video/mpeg/decodeend.expected (e37443a6, recorded on a PSP): 0, with status 1 for the held picture on the first call and 0 after
   - Evidence: tests/native/psmf_media_selftest.c:test_mpeg_es_buffers_and_size_queries
 - **`h_MpegAvcDecodeStopYCbCr`** (`sceMpeg`): `sceMpegAvcDecodeStopYCbCr` (0xf2930c9c)
@@ -2201,7 +2201,7 @@ Semantic handler census: **666** handlers across **30** API families, covering *
   - Evidence: tests/native/psmf_media_selftest.c:test_player_temp_buf_config_and_break_cells
   - Evidence: tests/native/psmf_media_selftest.c:test_player_config_and_break_while_playing
 - **`h_PsmfChangePlayMode`** (`scePsmf`): `scePsmfPlayerChangePlayMode` (0xa3d81169)
-  - Limitation: the refusals are PPSSPP-derived; pause silences the sound, and slow, step, forward and rewind keep the normal picture order
+  - Limitation: the refusals are PPSSPP-derived; pause silences the sound; slow and step hand out 32 and 3 pictures in 100 updates, the counts of the one recorded movie spread evenly and not a measured rule; forward and rewind keep the normal picture order
   - Evidence: PSPAutotests tests/video/psmfplayer/playmode.expected (e37443a6, recorded on a PSP): the mode and speed read back after a start in each mode
   - Evidence: PPSSPP 3f40ddc8 Core/HLE/scePsmf.cpp scePsmfPlayerChangePlayMode, the checks and their order; derived, not PSP-measured
   - Evidence: tests/native/hle_thread_selftest.c:test_psmf_set_psmf_and_change_play_mode
