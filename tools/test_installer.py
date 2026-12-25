@@ -1036,6 +1036,25 @@ class VerifierPureTests(unittest.TestCase):
         result, _ = self._starts(finds_it_elsewhere)
         self.assertRegex(str(result), "INSTALLER_START_CONTROL_FAILED: without SDL3.dll .* but: exit code 0x00000000")
 
+    def test_the_control_accepts_only_the_missing_dll(self):
+        """A player that fails without its DLL for another reason does not show that the DLL was missing."""
+        def crashes(exe, arguments):
+            code, output = self._working_player(exe, arguments)
+            return (0xC0000005 if code else 0), output
+
+        def hangs(exe, arguments):
+            code, output = self._working_player(exe, arguments)
+            if code:
+                raise subprocess.TimeoutExpired([str(exe)], verify_installer.START_TIMEOUT)
+            return code, output
+
+        for answer, ended in ((crashes, r"exit code 0xC0000005 \(STATUS_ACCESS_VIOLATION: .*\)"),
+                              (hangs, "it did not end in time")):
+            with self.subTest(ended=ended):
+                result, _ = self._starts(answer)
+                self.assertRegex(str(result), rf"\AINSTALLER_START_CONTROL_FAILED: .*, but: {ended}\Z")
+            shutil.rmtree(self.root / "work")
+
     def test_start_only_needs_a_disc_and_no_installer(self):
         for arguments in (["--start-only", "x"], ["--start-only", "x", "--start-disc", "d", "--installer", "s.exe"],
                           ["--package-dir", "x"]):
@@ -1090,6 +1109,7 @@ class VerifierPureTests(unittest.TestCase):
 
         def wrong_start(folder, start_disc, _temp):
             self.assertEqual([folder], entry, "the player was not started from the install")
+            self.assertFalse((folder / "bin" / "portable.txt").exists(), "its data would go beside it")
             self.assertEqual(start_disc, disc.resolve())
             raise build_installer.InstallerError("INSTALLER_PLAYER_DOES_NOT_START: synthetic")
 
