@@ -340,6 +340,9 @@ uint32_t sr_newlib_malloc(uint32_t size, uint32_t guest_ra) {
 }
 
 static uint32_t s_test_uid_next = 0x110u;
+/* The VBLANK handler readies g_test_handler_wake_at_obj's waiters on every wake_at-th call. */
+static int g_test_handler_wake_at;
+static uint32_t g_test_handler_wake_at_obj;
 uint32_t sr_alloc_uid(void) {
     while (s_test_uid_next == 0u || s_test_uid_next == SR_ROLE_UID_NONE) s_test_uid_next++;
     return s_test_uid_next++;
@@ -367,6 +370,8 @@ void dispatch(CpuState *s, uint32_t target) {
             sched_wake(g_test_handler_wake_obj);
             g_test_handler_wake_obj = 0;
         }
+        if (g_test_handler_wake_at && g_test_handler_calls % g_test_handler_wake_at == 0)
+            sched_wake(g_test_handler_wake_at_obj);
         /* A handler that returns with the I-bit clear (CpuSuspendIntr, no resume). */
         if (g_test_handler_mask_at && g_test_handler_calls == g_test_handler_mask_at)
             (void)sched_suspend_interrupts();
@@ -2212,6 +2217,93 @@ static void test_a_run_nothing_can_wake_names_how_it_ends(void) {
     s_tcb[0].state = TH_DORMANT; s_tcb[1].state = TH_DORMANT;
     end = sched_classify_end();
     expect(end.kind == SCHED_END_THREADS_ENDED && end.waiting == 0, "nothing waiting has ended");
+    reset_sched();
+}
+
+/* #5926: when every thread has an untimed wait, an enabled VBLANK handler of the game can still
+ * ready one, so the run goes on for a fixed number of guest VBLANKs on which a handler ran and no
+ * thread became ready; then it ends by name as before. The same on every clock the runtime counts.
+ * MUTANT: leave handler_can_wake out of unwakeable -- the first case ends as a deadlock.
+ * MUTANT: drop the limit -- the case with a handler that does nothing never ends. */
+enum { VHW_HANDLER = 0x09331000u };
+static unsigned g_vhw_woken;
+static uint32_t g_vhw_alarm_us;
+static void vhw_body(CpuState *s) {
+    (void)s;
+    if (s_cur < 0) { s->r[2] = 0u; return; }   /* the alarm's handler: wakes nobody, no re-arm */
+    if (g_vhw_alarm_us) (void)sched_alarm_set(g_vhw_alarm_us, VHW_HANDLER + 0x10u, 0u);
+    for (int i = 0; i < 3; i++) {
+        sched_block_on(END_OBJECT);
+        g_vhw_woken++;
+    }
+}
+
+static int vhw_run(int det_clock, uint32_t handler, int wake_at) {
+    reset_sched();
+    s_det_clock = det_clock;
+    g_test_body = vhw_body;
+    g_vhw_woken = 0u;
+    g_test_vblank_handler = handler;
+    g_test_handler_wake_at = wake_at;
+    g_test_handler_wake_at_obj = END_OBJECT;
+    const int rc = sched_run(END_ENTRY, 0u, 0u);
+    g_test_handler_wake_at = 0;
+    s_det_clock = 0;
+    return rc;
+}
+
+static void test_a_vblank_handler_may_still_wake_a_waiting_thread(void) {
+    for (int det = 0; det < 2; det++) {
+        int rc = vhw_run(det, VHW_HANDLER, 1);
+        expect(rc == 0 && g_vhw_woken == 3u && sched_classify_end().kind == SCHED_END_THREADS_ENDED,
+               "a thread only a VBLANK handler signals runs on each time, and the run ends clean");
+        rc = vhw_run(det, VHW_HANDLER, SCHED_IDLE_HANDLER_VBLANK_LIMIT - 1);
+        expect(rc == 0 && g_vhw_woken == 3u,
+               "a handler that signals just inside the limit wakes its thread, and each wake "
+               "starts the count again");
+
+        rc = vhw_run(det, VHW_HANDLER, 0);
+        const uint64_t end_us = s_vtime_us;
+        expect(rc == SCHED_RUN_GUEST_DEADLOCK && g_vhw_woken == 0u &&
+                   g_test_handler_calls == SCHED_IDLE_HANDLER_VBLANK_LIMIT,
+               "a VBLANK handler that wakes nobody: a deadlock by name, after the limit");
+        rc = vhw_run(det, VHW_HANDLER, 0);
+        expect(rc == SCHED_RUN_GUEST_DEADLOCK && s_vtime_us == end_us &&
+                   g_test_handler_calls == SCHED_IDLE_HANDLER_VBLANK_LIMIT,
+               "a second run ends at the same guest time, after the same VBLANKs");
+
+        /* An alarm that readies nobody passes on the way: the handler still gets its VBLANKs, and
+         * the run still ends when it wakes nobody either. */
+        g_vhw_alarm_us = 10u * 16684u;
+        rc = vhw_run(det, VHW_HANDLER, SCHED_IDLE_HANDLER_VBLANK_LIMIT - 1);
+        expect(rc == 0 && g_vhw_woken == 3u,
+               "an alarm that wakes nobody does not end the run ahead of the VBLANK handler");
+        rc = vhw_run(det, VHW_HANDLER, 0);
+        expect(rc == SCHED_RUN_GUEST_DEADLOCK && g_vhw_woken == 0u &&
+                   g_test_handler_calls >= SCHED_IDLE_HANDLER_VBLANK_LIMIT &&
+                   g_test_handler_calls <= SCHED_IDLE_HANDLER_VBLANK_LIMIT + 1u,
+               "and does not add to the handler's limit (a pass can deliver two VBLANKs)");
+        g_vhw_alarm_us = 0u;
+
+        rc = vhw_run(det, 0u, 0);
+        expect(rc == SCHED_RUN_GUEST_DEADLOCK && s_vbl_count <= 2u,
+               "with no enabled handler the deadlock ends the run at once, as before");
+    }
+
+    reset_sched();
+    s_tcb[mk(0x3480u, TH_WAIT_OBJ, 32)].wait_obj = END_OBJECT;
+    s_tcb[0].wake = SCHED_WAIT_FOREVER;
+    expect(sched_classify_idle().unwakeable, "an untimed object wait alone is unwakeable");
+    g_test_vblank_handler = VHW_HANDLER;
+    expect(!sched_classify_idle().unwakeable, "an enabled VBLANK handler may still wake it");
+    s_interrupts_enabled = 0;
+    expect(sched_classify_idle().unwakeable, "not with the CPU's interrupts off");
+    s_interrupts_enabled = 1;
+    s_cpu->flow_kind = SR_FLOW_FATAL;
+    expect(sched_classify_idle().unwakeable, "not after a handler stopped the run");
+    s_cpu->flow_kind = 0u;
+    s_tcb[0].state = TH_DORMANT;
+    expect(sched_classify_idle().unwakeable, "a handler keeps no run alive once no thread waits");
     reset_sched();
 }
 
@@ -9074,6 +9166,7 @@ int main(int argc, char **argv) {
     test_stop_raised_in_a_pause_resumes_no_thread();
     test_module_start_thread_uses_declared_parameters();
     test_a_run_nothing_can_wake_names_how_it_ends();
+    test_a_vblank_handler_may_still_wake_a_waiting_thread();
     test_deadlock_records_the_boot_event();
     test_module_start_thread_create_failure_stops_by_name();
     test_module_start_thread_is_deleted_on_return();

@@ -571,6 +571,7 @@ static uint32_t msg_pipe_blocking_common(CpuState *s, int is_send, int is_cb) {
     }
 
     uint32_t cur_thid = sched_current_uid();
+    if (sched_servicing_interrupts()) return SCE_KERNEL_ERROR_ILLEGAL_CONTEXT;
     if (!cur_thid) return SCE_KERNEL_ERROR_CAN_NOT_WAIT;
     SrWaitHandle waiter_scope = sched_wait_begin(uid, end_time, is_cb,
                                                  msg_pipe_detach_invocation);
@@ -1080,6 +1081,7 @@ static uint32_t receive_mbx_common(CpuState *s, int is_cb) {
     if (!sched_wait_permitted()) return SCE_KERNEL_ERROR_CAN_NOT_WAIT;
 
     uint32_t cur_thid = sched_current_uid();
+    if (sched_servicing_interrupts()) return SCE_KERNEL_ERROR_ILLEGAL_CONTEXT;
     if (cur_thid == 0) return SCE_KERNEL_ERROR_CAN_NOT_WAIT;
     {
         uint32_t stop = mbx_add_waiter(m, cur_thid, pmsg, 0);
@@ -1524,6 +1526,7 @@ static uint32_t h_WaitSema(CpuState *s) {
     if (toptr && !sr_guest_span_writable(toptr, 4u)) return SCE_KERNEL_ERROR_ILLEGAL_ADDR;
     if (hle_log_on())
         fprintf(stderr, "HLE: WaitSema uid=0x%x count=%d need=%d (from 0x%x)\n", uid, m->count, need, sched_current_uid());
+    if (m->count < need && (err = hle_wait_refused()) != 0u) return err;
     /* The deadline is fixed by the first block; a wake that finds the count taken
      * by another thread re-waits only for what is left, and a released waiter that
      * resumes after the deadline times out instead of starting a fresh full wait. */
@@ -1591,6 +1594,7 @@ static uint32_t h_WaitSemaCB(CpuState *s) {
     if (toptr && !sr_guest_span_writable(toptr, 4u)) return SCE_KERNEL_ERROR_ILLEGAL_ADDR;
     if (hle_log_on())
         fprintf(stderr, "HLE: WaitSemaCB uid=0x%x count=%d need=%d (from 0x%x)\n", uid, m->count, need, sched_current_uid());
+    if (m->count < need && (err = hle_wait_refused()) != 0u) return err;
 
     sched_vtime_refresh();
     uint64_t start = sched_vtime_us();
@@ -2053,6 +2057,10 @@ static int lwmutex_acquire_timeout(uint32_t wa, int count, int blocking, uint32_
             return LWMUTEX_TAKEN;
         }
         if (!blocking) return LWMUTEX_BUSY;
+        if (sched_servicing_interrupts()) {   /* no thread to park (hle_wait_refused) */
+            if (wake_out) *wake_out = SCE_KERNEL_ERROR_ILLEGAL_CONTEXT;
+            return LWMUTEX_WAKE_RESULT;
+        }
         if (is_cb && sr_thread_has_pending_callbacks(cur)) {
             sr_thread_dispatch_callbacks();
             continue;   /* the mutex may have changed while the callbacks ran */
@@ -2903,8 +2911,8 @@ static uint32_t h_WaitEventFlag(CpuState *s) {
      * object lookup keeps its precedence too, and an already-satisfied pattern is
      * consumed normally. Only a pattern that does not match yet is a genuine wait.
      * A rejected call writes no outBits and consumes no pattern. (L74/L75) */
-    if (!sr_evf_matches(m->pattern, bits, mode) && !sched_wait_permitted())
-        return SCE_KERNEL_ERROR_CAN_NOT_WAIT;
+    if (!sr_evf_matches(m->pattern, bits, mode) && (rc = hle_wait_refused()) != 0u)
+        return rc;
     /* Measured (PSP-B2-01): a second waiter on a single-wait flag
      * (attr without 0x200) is rejected at once with 0x800201B0, leaving its
      * timeout and outBits untouched. */
@@ -2978,8 +2986,8 @@ static uint32_t h_WaitEventFlagCB(CpuState *s) {
     /* Same ordering as the non-CB form, and ahead of the clock sample and callback
      * loop so a rejected call leaves both untouched. ILLEGAL_MODE still wins (L82/L83);
      * an already-set pattern still returns 0. (L84/L85) */
-    if (!sr_evf_matches(m->pattern, bits, mode) && !sched_wait_permitted())
-        return SCE_KERNEL_ERROR_CAN_NOT_WAIT;
+    if (!sr_evf_matches(m->pattern, bits, mode) && (rc = hle_wait_refused()) != 0u)
+        return rc;
     /* Measured (PSP-B2-01): same single-wait rejection as the non-CB
      * form; a rejected call touches neither the timeout nor outBits. */
     if (!sr_evf_matches(m->pattern, bits, mode) && !(m->attr & 0x200u) &&

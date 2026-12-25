@@ -130,6 +130,7 @@ static uint32_t umd_wait_drive_stat(uint32_t want, uint32_t timeout_us) {
     uint32_t refused = umd_wait_precheck(want);
     if (refused) return refused;
     if ((s_umd_drive_stat & want) == want) return 0;
+    if ((refused = hle_wait_refused()) != 0u) return refused;
     if (timeout_us == 0u) {
         /* api.expected "Zero timeout": timeout 0 waits until cancelled. Without a current thread
          * nothing can wait, so that case keeps the old timeout answer. */
@@ -172,6 +173,7 @@ static uint32_t h_UmdWaitDriveStatCB(CpuState *s) {
         sr_thread_dispatch_callbacks();
 
     if ((s_umd_drive_stat & want) == want) return 0;
+    if ((refused = hle_wait_refused()) != 0u) return refused;
 
     const uint32_t timeout = A1 ? umd_round_timeout(A1) : 0u;
     const uint64_t deadline = timeout ? sched_vtime_deadline_after(timeout) : 0u;

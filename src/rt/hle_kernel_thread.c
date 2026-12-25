@@ -98,6 +98,12 @@ static uint32_t h_ExitThread(CpuState *s) {
      * exit is part of normal boot teardown, not a libc failure. The exemption is a ROLE
      * test, not a UID-number test: a build with no launcher binding exempts nothing, so
      * an ordinary thread cannot inherit the exemption by its allocated number. */
+    /* A GE signal handler runs in interrupt context (hle_route.c): there is no thread to end. */
+    if (ge_signal_handler_running()) {
+        const char *name = s_exit_delete_request ? "sceKernelExitDeleteThread" : "sceKernelExitThread";
+        s_exit_delete_request = 0;
+        return hle_unmodelled_stop(name, "called while a GE signal handler runs has no measured result");
+    }
     int death_wish = sr_libc_death_wish;
     uint32_t uid = sched_current_uid();
     if (sched_uid_is_root(uid) || sched_uid_is_launcher(uid)) {
@@ -160,7 +166,8 @@ static uint32_t delay_thread_for_usec(uint64_t usec) {
  * without yielding to an equal-priority ready thread and without dispatching
  * pending callbacks. Context check (CAN_NOT_WAIT) still precedes. (L2/L3) */
 static uint32_t h_DelayThread(CpuState *s) {
-    if (!sched_wait_permitted()) return SCE_KERNEL_ERROR_CAN_NOT_WAIT;
+    const uint32_t refused = hle_wait_refused();
+    if (refused) return refused;
     if (A0 == 0) return 0;
     return delay_thread_for_usec(A0);
 }
@@ -169,7 +176,8 @@ static uint32_t h_DelayThread(CpuState *s) {
  * without yielding to an equal-priority ready thread, and dispatches pending
  * callbacks (exactly once). Context check (CAN_NOT_WAIT) still precedes. (L6/L7) */
 static uint32_t h_DelayThreadCBForUsec(uint64_t usec) {
-    if (!sched_wait_permitted()) return SCE_KERNEL_ERROR_CAN_NOT_WAIT;  /* L6/L7 */
+    const uint32_t refused = hle_wait_refused();   /* L6/L7, L318 */
+    if (refused) return refused;
     uint32_t thread_uid = sched_current_uid();
     if (usec == 0) {
         /* Zero delay stays non-blocking: visit each callback slot present at entry at most
@@ -218,7 +226,8 @@ static uint32_t h_ReadSysClockDelay(uint32_t addr, uint64_t *usec_out) {
  * microseconds, so $a1 is not an argument of either call. */
 static uint32_t h_DelaySysClockThread(CpuState *s) {
     (void)s;
-    if (!sched_wait_permitted()) return SCE_KERNEL_ERROR_CAN_NOT_WAIT;
+    const uint32_t refused = hle_wait_refused();
+    if (refused) return refused;
     uint64_t usec;
     uint32_t result = h_ReadSysClockDelay(A0, &usec);
     if (result != 0u) return result;
@@ -227,7 +236,8 @@ static uint32_t h_DelaySysClockThread(CpuState *s) {
 
 static uint32_t h_DelaySysClockThreadCB(CpuState *s) {
     (void)s;
-    if (!sched_wait_permitted()) return SCE_KERNEL_ERROR_CAN_NOT_WAIT;
+    const uint32_t refused = hle_wait_refused();
+    if (refused) return refused;
     uint64_t usec;
     uint32_t result = h_ReadSysClockDelay(A0, &usec);
     if (result != 0u) return result;
@@ -415,8 +425,10 @@ static uint32_t h_SleepThread(CpuState *s) {
         static int n=0;
         if (n++<8) fprintf(stderr, "SLEEP uid=0x%x\n", uid);
     }
-    if (!sched_current_has_pending_wakeup() && !sched_wait_permitted())
-        return SCE_KERNEL_ERROR_CAN_NOT_WAIT;
+    if (!sched_current_has_pending_wakeup()) {
+        const uint32_t refused = hle_wait_refused();
+        if (refused) return refused;
+    }
     return sched_thread_sleep();   /* 0, or WAIT_RELEASE from ReleaseWaitThread */
 }
 static uint32_t h_SleepThreadCB(CpuState *s) {
@@ -426,8 +438,10 @@ static uint32_t h_SleepThreadCB(CpuState *s) {
         static int n=0;
         if (n++<8) fprintf(stderr, "SLEEP_CB uid=0x%x\n", uid);
     }
-    if (!sched_current_has_pending_wakeup() && !sched_wait_permitted())
-        return SCE_KERNEL_ERROR_CAN_NOT_WAIT;
+    if (!sched_current_has_pending_wakeup()) {
+        const uint32_t refused = hle_wait_refused();
+        if (refused) return refused;
+    }
     return sched_thread_sleep_cb();   /* 0, or WAIT_RELEASE from ReleaseWaitThread */
 }
 static uint32_t h_WakeupThread(CpuState *s) {

@@ -1247,6 +1247,7 @@ void sreg_note_placeholder_read(int node, const char *caller);
 extern uint32_t s_ctrl_sampling_mode;
 extern uint32_t s_ctrl_sampling_cycle;
 __attribute__((format(printf, 2, 3))) uint32_t hle_unmodelled_stop(const char *import_name, const char *fmt, ...);
+uint32_t hle_wait_refused(void);   /* 0 when a call may wait here, else the PSP's refusal (hle.c) */
 const char *hle_import_name(uint32_t nid);
 unsigned hle_import_stop_issue(const char *import_name);
 int guest_cstr(uint32_t addr, char *out, int max);
@@ -1589,7 +1590,8 @@ void ge_finish_release_owner(uint32_t owner);
 /* GE signal handlers (hle_route.c): run the signal function of callback `cbid` as
  * signal_func(id, signal_arg, a2), or stop the run by name where this runtime cannot take it.
  * Returns 1 when it ran and the run goes on, 0 after a stop. ge_signal_handler_running() is 1
- * while one runs (on any thread: a handler that blocks lets others run). */
+ * while one runs. The handler runs as an interrupt episode, so a thread it readies runs only
+ * after it: the caller makes that switch (hle_ge.c ge_signal_take_switch). */
 int ge_signal_callback_run(CpuState *s, uint32_t cbid, uint32_t behaviour, uint32_t id, uint32_t a2);
 int ge_signal_handler_running(void);
 int ge_finish_masked_pending(void);
