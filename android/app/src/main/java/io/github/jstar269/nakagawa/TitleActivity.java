@@ -65,6 +65,7 @@ public class TitleActivity extends SDLActivity {
         String[] env = getIntent().getStringArrayExtra(EXTRA_ENV);
         String cwd = getIntent().getStringExtra(EXTRA_CWD);
         String log = getIntent().getStringExtra(EXTRA_LOG);
+        String pidFile = null;
         if (args != null) mArgs = args;
         // A debug build lets adb start this activity (src/debug/AndroidManifest.xml), so only
         // the launcher's own variables and files are taken (#5129).
@@ -81,8 +82,16 @@ public class TitleActivity extends SDLActivity {
                     continue;
                 }
                 if (name.equals("NK_ANDROID_EXIT_FILE")) mExitFile = value;
+                if (name.equals("NK_ANDROID_PID_FILE")) pidFile = value;
                 NakagawaHost.setenv(name, value);
             }
+        }
+        // Before any game code is loaded: the launcher may have stopped this title already.
+        if (pidFile != null && !TitleLibrary.recordStart(pidFile, Process.myPid())) {
+            Log.w(NakagawaHost.TAG, "TITLE_ACTIVITY not started: stopped before its process"
+                    + " existed, or its process ID could not be recorded");
+            endProcess(EXIT_NOT_STARTED);   // does not return
+            return;
         }
         if (log != null && TitleLibrary.bootEventsFile(log, cache) == null) {
             Log.e(NakagawaHost.TAG, "TITLE_ACTIVITY ignored log " + log

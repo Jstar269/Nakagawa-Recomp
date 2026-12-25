@@ -263,6 +263,23 @@ final class TitleLibrary {
         }
     }
 
+    /**
+     * Records this process's {@code pid} in {@code pidFile} (NK_ANDROID_PID_FILE) and returns
+     * whether the title may start. It may not when the launcher was asked to stop it before this
+     * process existed: the ".stop" file android_refuse_start (src/core/nk_platform_posix.c) left
+     * beside it says so and is removed here. The pid comes first and the look second, the
+     * launcher's order reversed, so a stop is never missed by both (#5952). A pid that cannot be
+     * recorded refuses the start too: the launcher could not end that title.
+     */
+    static boolean recordStart(String pidFile, int pid) {
+        if (!writeStatus(pidFile, pid)) return false;
+        File stop = new File(pidFile.substring(0, pidFile.length() - "pid".length()) + "stop");
+        if (!stop.exists()) return true;
+        stop.delete();
+        new File(pidFile).delete();
+        return false;
+    }
+
     /** A library directly in the native library folder, named lib[name].so. */
     private static Choice bundled(File file, File libDir) {
         String fileName = file.getName();

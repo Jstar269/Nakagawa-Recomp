@@ -6140,7 +6140,11 @@ static bool player_keep_command_line_run_log(PlayerApp *app) {
 static void player_stop_command_line_game(PlayerApp *app) {
     char kept_log[NK_MAX_PATH];
     player_app_stop_game_with_log(app, kept_log, sizeof(kept_log));
-    if (kept_log[0]) {
+    if (player_app_game_stopping(app)) {
+        /* It may still be writing: the stick's lock stays with it, and its output stays. */
+        fprintf(stderr, "[PLAYER] The game has not ended yet; its output stays in %s\n",
+                app->boot_event_file_path);
+    } else if (kept_log[0]) {
         printf("[PLAYER] Game output kept in %s\n", kept_log);
     } else if (app->boot_event_file_path[0] && nk_platform_file_exists(app->boot_event_file_path)) {
         fprintf(stderr, "[PLAYER] Game output could not be kept in the logs folder; "
@@ -9526,7 +9530,9 @@ static int player_capture_screenshot(PlayerRun *run) {
             if (nk_launch_is_running(&app->launch_session)) {
                 printf("[PLAYER] Child process is running. PID: %d\n", app->launch_session.process.process_id);
                 nk_launch_stop(&app->launch_session);
-                printf("[PLAYER] Child process stopped cleanly after the screenshot.\n");
+                printf(app->launch_session.stop_pending
+                           ? "[PLAYER] Child process has not ended yet after the screenshot.\n"
+                           : "[PLAYER] Child process stopped cleanly after the screenshot.\n");
             } else {
                 int code = nk_launch_wait(&app->launch_session, 0);
                 printf("[PLAYER] Child process exited with code %d\n", code);
@@ -10519,6 +10525,11 @@ static int player_shutdown(PlayerRun *run) {
                                              run);
     if (app->is_game_running) {
         player_app_stop_game(app);
+        /* Bounded: a program that does not end never holds the launcher open. On the POSIX
+           desktop it keeps the stick's lock itself, so a new launcher still finds it in use. */
+        if (player_app_game_stopping(app))
+            fprintf(stderr, "[PLAYER] Closing: the game has not ended yet; its output stays "
+                            "in %s\n", app->boot_event_file_path);
     }
     player_achievements_shutdown(run);
 

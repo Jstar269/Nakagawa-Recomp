@@ -3376,7 +3376,8 @@ void player_app_toggle_launcher_fullscreen(PlayerApp *app) {
 
 PlayerCloseDecision player_app_close_decision(const PlayerApp *app,
                                               bool user_confirmed) {
-    if (app && app->is_game_running && !user_confirmed) {
+    /* A game that was stopped and is still ending was answered for already. */
+    if (app && app->is_game_running && !player_app_game_stopping(app) && !user_confirmed) {
         return PLAYER_CLOSE_CONFIRM_REQUIRED;
     }
     return PLAYER_CLOSE_QUIT;
@@ -3435,6 +3436,8 @@ bool player_app_boot_event_is_window_ready(const char *line) {
 }
 
 static void player_read_boot_events(PlayerApp *app, bool live);
+static bool player_game_stop(PlayerApp *app, PlayerGameStop why, const char *details,
+                             uint64_t elapsed_ms, char *log_path, size_t log_size);
 static void player_drain_boot_events(PlayerApp *app);
 static void player_save_refusals_clear(PlayerApp *app);
 
@@ -3473,7 +3476,9 @@ bool player_app_local_play_hosting(const PlayerApp *app) {
 }
 
 bool player_app_child_window_ready(PlayerApp *app) {
-    if (!app || app->child_window_ready || !app->boot_event_file_path[0]) {
+    /* A stopped game's window is no longer waited for, and its late events raise no notice. */
+    if (!app || app->child_window_ready || !app->boot_event_file_path[0] ||
+        player_app_game_stopping(app)) {
         return app && app->child_window_ready;
     }
     /* The runtime's own output shares the session file and can come first, so
@@ -3536,36 +3541,13 @@ static bool player_monitor_game_start(PlayerApp *app, uint64_t now_ms) {
     }
     if (elapsed_ms < PLAYER_GAME_START_TIMEOUT_MS) return false;
 
-    char disc_id[sizeof(app->last_error.subject_disc_id)];
-    snprintf(disc_id, sizeof(disc_id), "%s", app->launch_session.disc_id);
     player_dev_log_add(app, "runtime",
                        "no boot event from game process %d after %llu ms; stopping it",
                        app->launch_session.process.process_id,
                        (unsigned long long)elapsed_ms);
     printf("[PLAYER] Game process %d wrote no boot event in %llu ms; stopping it\n",
            app->launch_session.process.process_id, (unsigned long long)elapsed_ms);
-    nk_launch_stop(&app->launch_session);
-    player_drain_boot_events(app);
-    app->is_game_running = false;
-    app->close_confirmation_pending = false;
-    app->child_window_ready = false;
-    app->child_first_frame = false;
-    app->local_play_room_open = false;
-    char kept_log[NK_MAX_PATH] = "";
-    if (app->boot_event_file_path[0]) {
-        /* The run's output stays in the logs folder (#1303). */
-        if (nk_launch_keep_run_log(app->boot_event_file_path, disc_id,
-                                   kept_log, sizeof(kept_log))) {
-            player_dev_log_add(app, "runtime", "game output kept in %s", kept_log);
-            (void)nk_remove_utf8(app->boot_event_file_path);
-        } else {
-            player_dev_log_add(app, "runtime", "game output could not be kept in the logs folder");
-        }
-    }
-    player_app_set_game_stop_error(app, "RUNTIME_START_TIMEOUT", NULL, 0, 0, elapsed_ms,
-                                   disc_id,
-                                   kept_log[0] ? kept_log : app->boot_event_file_path);
-    return true;
+    return player_game_stop(app, PLAYER_GAME_STOP_START_TIMEOUT, NULL, elapsed_ms, NULL, 0);
 }
 
 bool player_window_fit_to_display(PlayerWindowRect requested,
@@ -10009,6 +9991,84 @@ bool player_app_register_staged_game(PlayerApp *app) {
     return true;
 }
 
+/* The game's program is gone after a stop: the one place that ends the session, whether the
+   program ended within the stop's own wait or later. The run's log, its card and
+   is_game_running all wait for this, so nothing takes "stopped" for "ended" (#5952). */
+static void player_game_stop_finish(PlayerApp *app, char *log_path, size_t log_size) {
+    const PlayerGameStop why = app->game_stop;
+    char disc_id[sizeof(app->launch_session.disc_id)];
+    snprintf(disc_id, sizeof(disc_id), "%s", app->launch_session.disc_id);
+    const int code = app->launch_session.exit_code;
+    nk_launch_stop(&app->launch_session);   /* ended: only its handles are left to close */
+    app->game_stop = PLAYER_GAME_STOP_NONE;
+    player_drain_boot_events(app);
+    app->is_game_running = false;
+    app->close_confirmation_pending = false;
+    app->child_window_ready = false;
+    app->child_first_frame = false;
+    app->local_play_room_open = false;
+    player_clear_stalled_game_notice(app, true);
+    player_dev_log_add(app, "runtime", "stopped game ended with code %d", code);
+    char kept_log[NK_MAX_PATH] = "";
+    if (app->boot_event_file_path[0]) {
+        /* The run's output stays in the logs folder (#1303). */
+        if (nk_launch_keep_run_log(app->boot_event_file_path, disc_id, kept_log,
+                                   sizeof(kept_log))) {
+            player_dev_log_add(app, "runtime", "game output kept in %s", kept_log);
+            (void)nk_remove_utf8(app->boot_event_file_path);
+            if (log_path && log_size) snprintf(log_path, log_size, "%s", kept_log);
+        } else {
+            /* The cache file is then the run's only output: it stays, as on the
+               other stop paths (audit 2026-11-17). */
+            player_dev_log_add(app, "runtime",
+                               "game output could not be kept in the logs folder");
+        }
+    }
+    const char *card = why == PLAYER_GAME_STOP_START_TIMEOUT ? "RUNTIME_START_TIMEOUT"
+                       : why == PLAYER_GAME_STOP_NO_PICTURE  ? "RUNTIME_NO_PICTURE"
+                       : why == PLAYER_GAME_STOP_NO_NEW_FRAMES ? "RUNTIME_NO_NEW_FRAMES" : NULL;
+    if (card) {
+        player_app_set_game_stop_error(app, card,
+                                       app->game_stop_details[0] ? app->game_stop_details : NULL,
+                                       0u, code, app->game_stop_elapsed_ms, disc_id,
+                                       kept_log[0] ? kept_log : app->boot_event_file_path);
+    }
+}
+
+/* Stops the running game. True when its program is gone and the session has ended; false while
+   the program still ends (player_app_game_stopping): the game then counts as running, with its
+   saves in use, until player_app_monitor_game_session sees it gone. A stop asked again while one
+   is pending only looks, without a wait, and keeps the first one's reason. */
+static bool player_game_stop(PlayerApp *app, PlayerGameStop why, const char *details,
+                             uint64_t elapsed_ms, char *log_path, size_t log_size) {
+    const bool first = app->game_stop == PLAYER_GAME_STOP_NONE;
+    if (first) {
+        app->game_stop = why;
+        app->game_stop_elapsed_ms = elapsed_ms;
+        snprintf(app->game_stop_details, sizeof(app->game_stop_details), "%s",
+                 details ? details : "");
+    }
+    nk_launch_stop(&app->launch_session);
+    if (!app->launch_session.stop_pending) {
+        player_game_stop_finish(app, log_path, log_size);
+        return true;
+    }
+    if (first) {
+        player_dev_log_add(app, "runtime", "game process %d has not ended yet after the stop",
+                           app->launch_session.process.process_id);
+    }
+    app->close_confirmation_pending = false;
+    app->local_play_room_open = false;
+    app->startup_stop_open_page = false;
+    /* The stop answers the notice, and there is no game window to go back to. */
+    player_clear_stalled_game_notice(app, false);
+    return false;
+}
+
+bool player_app_game_stopping(const PlayerApp *app) {
+    return app && app->is_game_running && app->game_stop != PLAYER_GAME_STOP_NONE;
+}
+
 void player_app_stop_game(PlayerApp *app) {
     player_app_stop_game_with_log(app, NULL, 0);
 }
@@ -10022,29 +10082,7 @@ void player_app_stop_game_with_log(PlayerApp *app, char *path, size_t size) {
         return;
     }
     printf("[PLAYER] Stopping active game session...\n");
-    nk_launch_stop(&app->launch_session);
-    player_drain_boot_events(app);
-    app->is_game_running = false;
-    app->close_confirmation_pending = false;
-    app->child_window_ready = false;
-    app->child_first_frame = false;
-    app->local_play_room_open = false;
-    player_clear_stalled_game_notice(app, true);
-    if (app->boot_event_file_path[0]) {
-        /* The run's output stays in the logs folder (#1303). */
-        char kept_log[NK_MAX_PATH];
-        if (nk_launch_keep_run_log(app->boot_event_file_path, app->launch_session.disc_id,
-                                   kept_log, sizeof(kept_log))) {
-            player_dev_log_add(app, "runtime", "game output kept in %s", kept_log);
-            (void)nk_remove_utf8(app->boot_event_file_path);
-            if (path && size) snprintf(path, size, "%s", kept_log);
-        } else {
-            /* The cache file is then the run's only output: it stays, as on the
-               other stop paths (audit 2026-11-17). */
-            player_dev_log_add(app, "runtime",
-                               "game output could not be kept in the logs folder");
-        }
-    }
+    (void)player_game_stop(app, PLAYER_GAME_STOP_REQUESTED, NULL, 0u, path, size);
 }
 
 /* The problem report's Details for a stopped stall. The original fields keep their order; a
@@ -10072,38 +10110,13 @@ static void player_format_stall_details(const PlayerApp *app, char *out, size_t 
 void player_app_stop_stalled_game(PlayerApp *app) {
     if (!app || !app->is_game_running || !app->stalled_game_notice_visible) return;
 
-    char disc_id[sizeof(app->launch_session.disc_id)];
-    snprintf(disc_id, sizeof(disc_id), "%s", app->launch_session.disc_id);
-    char stall_details[384];
+    char stall_details[sizeof(app->game_stop_details)];
     player_format_stall_details(app, stall_details, sizeof(stall_details));
 
     printf("[PLAYER] Stopping stalled game session...\n");
-    nk_launch_stop(&app->launch_session);
-    player_drain_boot_events(app);
-    app->is_game_running = false;
-    app->close_confirmation_pending = false;
-    app->child_window_ready = false;
-    app->child_first_frame = false;
-    app->local_play_room_open = false;
-
-    char kept_log[NK_MAX_PATH] = "";
-    if (app->boot_event_file_path[0]) {
-        if (nk_launch_keep_run_log(app->boot_event_file_path, disc_id,
-                                   kept_log, sizeof(kept_log))) {
-            player_dev_log_add(app, "runtime", "game output kept in %s", kept_log);
-            (void)nk_remove_utf8(app->boot_event_file_path);
-        } else {
-            player_dev_log_add(app, "runtime",
-                               "game output could not be kept in the logs folder");
-        }
-    }
-    const char *run_log = kept_log[0] ? kept_log : app->boot_event_file_path;
-    player_app_set_game_stop_error(app,
-                                   app->stalled_game_dark_picture ? "RUNTIME_NO_PICTURE"
-                                                                  : "RUNTIME_NO_NEW_FRAMES",
-                                   stall_details,
-                                   0u, 0, 0u, disc_id, run_log);
-    player_clear_stalled_game_notice(app, true);
+    (void)player_game_stop(app, app->stalled_game_dark_picture ? PLAYER_GAME_STOP_NO_PICTURE
+                                                               : PLAYER_GAME_STOP_NO_NEW_FRAMES,
+                           stall_details, 0u, NULL, 0);
 }
 
 void player_app_keep_waiting_for_stalled_game(PlayerApp *app) {
@@ -10960,6 +10973,12 @@ bool player_app_take_ace_offer(PlayerApp *app, int game_index) {
 
 bool player_app_monitor_game_session(PlayerApp *app, uint64_t now_ms) {
     if (!app || !app->is_game_running) return false;
+    if (app->game_stop != PLAYER_GAME_STOP_NONE) {
+        /* Stopped, and still ending when last looked: its exit is the stop's, never a crash. */
+        if (nk_launch_is_running(&app->launch_session)) return false;
+        player_game_stop_finish(app, NULL, 0);
+        return true;
+    }
     if (app->launch_time_ms == 0) {
         app->launch_time_ms = now_ms;
     }

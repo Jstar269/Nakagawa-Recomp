@@ -456,6 +456,22 @@ static int write_launch_environment_probe(void) {
         raise(SIGKILL);
 #endif
     }
+#if !defined(_WIN32) && !defined(_WIN64)
+    /* Subtest 21 sets NK_LAUNCH_TEST_OUTLIVE_STOP so the probe outlives nk_launch_stop: it
+     * leaves the process group the stop signals, says so in "<path>.ready", and ends with code
+     * 9 once <path> exists. */
+    const char *outlive_stop = getenv("NK_LAUNCH_TEST_OUTLIVE_STOP");
+    if (outlive_stop != NULL) {
+        char ready[1100];
+        snprintf(ready, sizeof(ready), "%s.ready", outlive_stop);
+        if (setpgid(0, getpgid(getppid())) != 0) return 5;
+        FILE *mark = fopen(ready, "wb");
+        if (mark == NULL || fclose(mark) != 0) return 5;
+        const struct timespec nap = { 0, 10000000L };
+        for (int i = 0; i < 3000 && access(outlive_stop, F_OK) != 0; ++i) (void)nanosleep(&nap, NULL);
+        return 9;
+    }
+#endif
     /* Subtest 21 sets NK_LAUNCH_TEST_HOLD so the probe stays alive long
      * enough for nk_launch_stop to have a running child to stop. */
     if (getenv("NK_LAUNCH_TEST_HOLD") != NULL) {
@@ -2716,6 +2732,41 @@ static void test_launch_stop_functionality(const char *test_executable, const ch
     /* 5. Repeated call to nk_launch_stop on stopped session (idempotency) */
     nk_launch_stop(&session);
     assert(session.is_running == false);
+
+#if !defined(_WIN32) && !defined(_WIN64)
+    /* 5b. #5952: a child that outlives the stop stays the session's, with its handle, until it
+     * is gone, and its own exit code is the session's. Failing before: is_running is false
+     * right after the stop. */
+    {
+        char release[1000];
+        char ready[1100];
+        snprintf(release, sizeof(release), "%s%coutlive", root, sep);
+        snprintf(ready, sizeof(ready), "%s.ready", release);
+        set_environment_value("NK_LAUNCH_TEST_OUTLIVE_STOP", release);
+        assert(nk_launch_prepare_session(&session, &game, root) == NK_OK);
+        assert(nk_launch_start(&session) == NK_OK);
+        restore_environment_value("NK_LAUNCH_TEST_OUTLIVE_STOP", NULL, false);
+        const struct timespec nap = { 0, 10000000L };
+        for (int i = 0; i < 1000 && access(ready, F_OK) != 0; ++i) (void)nanosleep(&nap, NULL);
+        assert(access(ready, F_OK) == 0);
+        child_pid = session.process.process_id;
+        nk_launch_stop(&session);
+        assert(session.is_running && session.stop_pending);
+        assert(session.process.process_id == child_pid);
+        assert(!test_child_exited(child_pid, 0));
+        nk_launch_stop(&session);
+        assert(session.stop_pending && nk_launch_is_running(&session));
+        assert(nk_launch_start(&session) == NK_ERROR_ALREADY_EXISTS);
+        write_file(release, "end");
+        assert(nk_launch_wait(&session, 20000) == 9);
+        assert(!session.is_running && !session.stop_pending && session.exit_code == 9);
+        nk_launch_stop(&session);
+        assert(session.process.native_handle == NULL && session.exit_code == 9);
+        assert(test_child_exited(child_pid, 5000));
+        remove(release);
+        remove(ready);
+    }
+#endif
 
     /* 6. Audit 2026-11-17 (F-a2e4f9bb): a bounded wait says whether it timed out apart from
      * the exit code. A child with no exit status (a signal on POSIX, 0xFFFFFFFF on Windows)

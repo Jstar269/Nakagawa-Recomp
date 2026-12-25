@@ -317,7 +317,7 @@ some games misread a larger stick as full, so the free space a game shows can be
 **One game at a time.** A game holds the stick while it runs. Starting another game, from this or
 another copy of Nakagawa that uses the same data folder, stops with `STICK_IN_USE` and names the game
 that is running when it can: close it, then start the other. While a game holds the stick, the Saves page does not
-change it either.
+change it either. A stopped game holds the stick until its program has really ended.
 
 **The first start copies your saves.** The first time a built game starts, Nakagawa copies the saves
 from the old per-game folders onto the shared stick before the game starts. The start screen shows

@@ -3300,6 +3300,14 @@ bool nk_launch_format_input_profile_env(
     return true;
 }
 
+/* The child is gone: only now may another game or a restore have the stick. */
+static void launch_child_ended(NkLaunchSession *session, int exit_code) {
+    session->exit_code = exit_code;
+    session->is_running = false;
+    session->stop_pending = false;
+    launch_stick_give_back(session);
+}
+
 bool nk_launch_is_running(NkLaunchSession *session) {
     if (!session || !session->is_running) return false;
     bool running = nk_platform_is_process_running(&session->process);
@@ -3311,9 +3319,7 @@ bool nk_launch_is_running(NkLaunchSession *session) {
            src/player/main.c called nk_launch_wait on a session this function
            had just marked stopped, which returned the default exit_code and
            reported every runtime exit as 0. */
-        session->exit_code = nk_platform_wait_process(&session->process, 0);
-        session->is_running = false;
-        launch_stick_give_back(session);
+        launch_child_ended(session, nk_platform_wait_process(&session->process, 0));
     }
     return running;
 }
@@ -3347,17 +3353,23 @@ int nk_launch_wait_status(NkLaunchSession *session, int timeout_ms, bool *timed_
         code = nk_platform_wait_process(&session->process, 0);
     }
 
-    session->exit_code = code;
-    session->is_running = false;
-    launch_stick_give_back(session);
+    launch_child_ended(session, code);
     return code;
 }
 
 void nk_launch_stop(NkLaunchSession *session) {
     if (!session) return;
-    if (session->is_running) {
+    if (session->is_running && session->stop_pending) {
+        if (nk_launch_is_running(session)) return;
+    } else if (session->is_running) {
         nk_platform_terminate_process(&session->process);
-        session->is_running = false;
+        if (session->process.is_active) {
+            fprintf(stderr, "[LAUNCH] Stop: the game's process %d had not ended after it was "
+                            "stopped; it may still be writing\n", session->process.process_id);
+            session->stop_pending = true;
+            return;
+        }
+        launch_child_ended(session, nk_platform_wait_process(&session->process, 0));
     }
     nk_platform_close_process(&session->process);
     launch_stick_give_back(session);

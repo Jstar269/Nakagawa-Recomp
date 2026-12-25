@@ -82,7 +82,8 @@ typedef enum {
     PLAYER_UI_PACKAGE_BUILDING,
     PLAYER_UI_PACKAGE_CHECK_FAILED,
     PLAYER_UI_PACKAGE_STARTING,    /* PLAY was pressed; the game window is not up yet */
-    PLAYER_UI_PACKAGE_RUNNING      /* this title is the game that runs now */
+    PLAYER_UI_PACKAGE_RUNNING,     /* this title is the game that runs now */
+    PLAYER_UI_PACKAGE_STOPPING     /* it was stopped, and its program has not ended yet */
 } PlayerUiPackageState;
 
 /* The player tier on the title page's compatibility chip (#1297): the words

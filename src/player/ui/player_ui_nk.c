@@ -4852,7 +4852,7 @@ static PlayerUiPrimaryAction player_ui_fill_title(PlayerUiNk *player,
     starting = game->disc_id[0] != '\0' &&
         ((app->launch_pending &&
           strcmp(app->launch_pending_disc_id, game->disc_id) == 0) ||
-         (app->is_game_running && !app->child_window_ready &&
+         (app->is_game_running && !app->child_window_ready && !player_app_game_stopping(app) &&
           strcmp(app->launch_session.disc_id, game->disc_id) == 0));
     running = !starting && game->disc_id[0] != '\0' && app->is_game_running &&
               strcmp(app->launch_session.disc_id, game->disc_id) == 0;
@@ -4877,7 +4877,8 @@ static PlayerUiPrimaryAction player_ui_fill_title(PlayerUiNk *player,
     if (starting) {
         out->package_state = PLAYER_UI_PACKAGE_STARTING;
     } else if (running) {
-        out->package_state = PLAYER_UI_PACKAGE_RUNNING;
+        out->package_state = player_app_game_stopping(app) ? PLAYER_UI_PACKAGE_STOPPING
+                                                           : PLAYER_UI_PACKAGE_RUNNING;
     } else if (app->build_session.is_building &&
                !player_app_build_session_is_android_export(app) &&
                strcmp(app->build_session.disc_id, game->disc_id) == 0 &&
@@ -4928,6 +4929,10 @@ static PlayerUiPrimaryAction player_ui_fill_title(PlayerUiNk *player,
         /* Launcher review B4: until the background check has looked at the
            package, the card does not know it needs setup. */
         out->library_status = NK_UI_STR(ADAPTER_LIBRARY_CHECKING);
+        out->status_rgba = PLAYER_UI_INFO;
+        out->status_marker = "◆";
+    } else if (running && player_app_game_stopping(app)) {
+        out->library_status = NK_UI_STR(ADAPTER_LIBRARY_STOPPING);
         out->status_rgba = PLAYER_UI_INFO;
         out->status_marker = "◆";
     } else if (running) {
@@ -5076,6 +5081,9 @@ static PlayerUiPrimaryAction player_ui_fill_title(PlayerUiNk *player,
     if (app->launch_pending) {
         /* The launch worker hands back STOP GAME or an error card. */
         out->primary_action_label = NK_UI_STR(ADAPTER_TITLE_ACTION_STARTING);
+    } else if (player_app_game_stopping(app)) {
+        /* Stopped, and its program still ends: nothing to press until it is gone. */
+        out->primary_action_label = NK_UI_STR(ADAPTER_TITLE_ACTION_STOPPING);
     } else if (app->is_game_running) {
         out->primary_action_label = NK_UI_STR(ADAPTER_TITLE_ACTION_STOP);
         out->primary_action_enabled = true;
@@ -6520,7 +6528,8 @@ bool player_ui_nk_render(PlayerUiNk *player, PlayerApp *app,
                                       ? player_app_package_build_input(app, index) : NULL,
                                   player->title_input_summary,
                                   sizeof(player->title_input_summary));
-            model.startup_stop = app->is_game_running && app->startup_stop[0] &&
+            model.startup_stop = app->is_game_running && !player_app_game_stopping(app) &&
+                app->startup_stop[0] &&
                 player_app_find_built_game(app, app->launch_session.disc_id, app->running_iso_path) == index
                 ? app->startup_stop : NULL;
             model.stalled_game_notice_visible = app->stalled_game_notice_visible &&
@@ -6651,7 +6660,8 @@ bool player_ui_nk_render(PlayerUiNk *player, PlayerApp *app,
                 action.kind = PLAYER_UI_ACTION_NONE;
             } else if (action.kind == PLAYER_UI_ACTION_STALL_STOP_GAME && model.startup_stop) {
                 player_app_stop_game(app);
-                (void)nk_ui_router_pop(player->router);
+                /* While the game still ends, its page stays and says so. */
+                if (!app->is_game_running) (void)nk_ui_router_pop(player->router);
                 action.kind = PLAYER_UI_ACTION_NONE;
             } else if (action.kind == PLAYER_UI_ACTION_TOGGLE_60FPS) {
                 if (player->titles[index].enhancement_enabled) {
@@ -6741,7 +6751,7 @@ bool player_ui_nk_render(PlayerUiNk *player, PlayerApp *app,
         int index = player_app_resolve_game(app, &player->title_game);
         /* The question goes when there is nothing left to stop: the game
            ended by itself, or its title left the library. */
-        if (!app->is_game_running || index < 0) {
+        if (!app->is_game_running || player_app_game_stopping(app) || index < 0) {
             (void)nk_ui_router_pop(player->router);
         } else {
             PlayerUiStopModel model;
@@ -6780,7 +6790,7 @@ bool player_ui_nk_render(PlayerUiNk *player, PlayerApp *app,
 #endif
         /* On Android the setting hides the system bars: there is no window to go back to. */
         model.full_screen = app->settings.launcher_fullscreen && player_ui_host_is_pc(host);
-        if (app->is_game_running) {
+        if (app->is_game_running && !player_app_game_stopping(app)) {
             /* The close box's words, on one line: this card is that question too. */
             (void)player_app_quit_confirmation_message(app, running, sizeof(running));
             for (char *at = running; (at = strchr(at, '\n')) != NULL;) *at = ' ';

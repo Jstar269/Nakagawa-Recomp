@@ -1882,6 +1882,38 @@ class AndroidAppContractTests(unittest.TestCase):
             self.assertEqual(exit_file.read_text(encoding="ascii"), "3\n")
             self.assertFalse(pid_file.is_symlink() or exit_file.is_symlink())
 
+    @unittest.skipUnless(sys.platform.startswith("linux") and shutil.which("cc"), "needs a Linux C compiler")
+    def test_a_stop_ends_a_title_whose_process_starts_late(self) -> None:
+        """#5952: nk_launch_stop with the Android backend's own process calls, built here around
+        a stand-in title process that records its pid some time after the stop began. The title
+        never plays on: it is killed, or finds the ".stop" file and ends itself, and the session
+        does not stay in "still ending". Failing before: with a pid after 400 ms the session kept
+        running beside a live title, and after 1500 ms it ended while the title played."""
+        def part(name: str, start: str, end: str) -> str:
+            text = (ROOT / "src" / "core" / name).read_text(encoding="utf-8")
+            text = text[text.index(start):]
+            return text[:text.index(end)]
+
+        backend = part("nk_platform_posix.c", "static bool android_launch_file(",
+                       "static jobjectArray android_string_array(")
+        backend += part("nk_platform_posix.c", "static bool android_read_int(",
+                        "/* stdout and stderr of an app process go nowhere")
+        launch = part("nk_launch.c", "/* The child is gone: only now",
+                      "static bool launch_run_log_disc_id_ok(")
+        with tempfile.TemporaryDirectory(prefix="nk-title-stop-") as tmp:
+            work = Path(tmp)
+            harness = _TITLE_STOP_HARNESS.replace("// BACKEND", backend).replace("// LAUNCH", launch)
+            (work / "stop.c").write_text(harness, encoding="utf-8")
+            subprocess.run(["cc", "-std=gnu11", "-Wall", "-Werror", "-I", str(ROOT / "src" / "core"),
+                            str(work / "stop.c"), "-o", str(work / "stop")], check=True)
+            for delay in ("-300", "0", "400", "1500", "never", "blocked", "race"):
+                with self.subTest(pid_after_ms=delay):
+                    cache = work / f"cache{delay}"
+                    cache.mkdir()
+                    ran = subprocess.run([str(work / "stop"), str(cache), delay], check=False,
+                                         capture_output=True, text=True, timeout=60)
+                    self.assertEqual((ran.returncode, ran.stdout), (0, "running=0 title=gone\n"), ran.stderr)
+
     @staticmethod
     def _build_title_shim(work: Path) -> Path:
         """nk_android_title.c built for Linux with the Android link's --wrap flags, around the
@@ -4243,6 +4275,11 @@ public final class TitleLibraryProbe {
             System.out.println(recorded ? "RECORDED" : "FAILED");
             return;
         }
+        if (args[0].equals("--record-start")) {
+            boolean start = TitleLibrary.recordStart(args[1], Integer.parseInt(args[2]));
+            System.out.println(start ? "START" : "REFUSED");
+            return;
+        }
         for (int i = 2; i < args.length; i++) {
             TitleLibrary.Choice choice = TitleLibrary.resolve(args[i], args[0], args[1]);
             System.out.println(choice == null ? "REFUSED" : choice.path + "|" + choice.bundledName);
@@ -4581,6 +4618,32 @@ class AndroidTitleLibraryTests(unittest.TestCase):
         (folder / "title-launch-1-2.exit.tmp").mkdir()   # the temporary file cannot be written
         self.assertEqual(self._probe("--write-status", str(bad), "126"), ["FAILED"])
         self.assertFalse(os.path.lexists(bad), "a failed write must not be renamed into place")
+
+    def test_a_title_stopped_before_its_process_existed_does_not_start(self) -> None:
+        """#5952: the launcher leaves a ".stop" file beside the pid file when it stops a title
+        whose process Android has not started yet. That title records its pid, finds the file
+        and ends before it loads any game code; one that cannot record its pid does too."""
+        folder = self.work / "start"
+        folder.mkdir(exist_ok=True)
+        pid_file, stop_file = folder / "title-launch-1-1.pid", folder / "title-launch-1-1.stop"
+        self.assertEqual(self._probe("--record-start", str(pid_file), "4242"), ["START"])
+        self.assertEqual(pid_file.read_text(encoding="ascii"), "4242\n")
+        stop_file.write_bytes(b"")
+        self.assertEqual(self._probe("--record-start", str(pid_file), "4243"), ["REFUSED"])
+        self.assertEqual(list(folder.iterdir()), [], "both files are gone")
+        (folder / "title-launch-1-2.pid.tmp").mkdir()   # the pid cannot be written
+        self.assertEqual(self._probe("--record-start", str(folder / "title-launch-1-2.pid"), "4244"),
+                         ["REFUSED"])
+        source = (ANDROID / "app" / "src" / "main" / "java" / "io" / "github" / "jstar269" /
+                  "nakagawa" / "TitleActivity.java").read_text(encoding="utf-8")
+        check = re.search(r"if \(pidFile != null && !TitleLibrary\.recordStart\(pidFile, "
+                          r"Process\.myPid\(\)\)\) \{[^}]*endProcess\(EXIT_NOT_STARTED\);[^\n]*\n"
+                          r"\s+return;", source)
+        self.assertIsNotNone(check)
+        assert check is not None
+        self.assertLess(source.index("NakagawaHost.setenv(name, value);"), check.start())
+        self.assertLess(check.end(), source.index("TitleLibrary.resolve("))
+        self.assertLess(check.end(), source.index("super.onCreate(savedInstanceState);"))
 
     def test_a_status_is_never_written_through_a_link(self) -> None:
         """A link left at the temporary name is replaced, not written through: the file it
@@ -5350,6 +5413,121 @@ int nk_shim_runtime_main(int argc, char **argv) {
 }
 
 int main(int argc, char **argv) { return nk_android_title_main(argc, argv); }
+"""
+
+
+# The Android backend's process calls and nk_launch.c's session calls, taken from their files, with
+# a forked stand-in for the title's process. argv: the cache folder, then when that process comes
+# up, in milliseconds from the stop ("never": it does not; "blocked": after 1300 ms, and the
+# ".stop" file cannot be made; "race": just before the ".stop" file is made, so it finds none). It follows TitleLibrary.recordStart: its pid first, then the look.
+_TITLE_STOP_HARNESS = r"""
+#define _GNU_SOURCE
+#include "nk_launch.h"
+#include "nk_platform.h"
+#include <errno.h>
+#include <fcntl.h>
+#include <signal.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/stat.h>
+#include <sys/wait.h>
+#include <time.h>
+#include <unistd.h>
+
+static const char *s_cache;
+bool nk_platform_get_path(NkPathType kind, char *out, size_t size) {
+    return kind == NK_PATH_CACHE && snprintf(out, size, "%s", s_cache) < (int)size;
+}
+static bool android_tool_child(const NkProcessHandle *process) { return process->tool_child; }
+static bool posix_child_is_running(NkProcessHandle *process) { (void)process; abort(); }
+static int posix_child_wait(NkProcessHandle *process, int ms) { (void)process; (void)ms; abort(); }
+static void posix_child_terminate(NkProcessHandle *process) { (void)process; abort(); }
+static void posix_child_close(NkProcessHandle *process) { (void)process; abort(); }
+static bool posix_child_priority(const NkProcessHandle *process, NkProcessPriority *out) {
+    (void)process; (void)out; abort();
+}
+static void launch_stick_give_back(NkLaunchSession *session) { (void)session; }
+static void pause_ms(long ms) {
+    struct timespec t = { ms / 1000, (ms % 1000) * 1000000L };
+    while (nanosleep(&t, &t) != 0 && errno == EINTR) {}
+}
+/* "race": the ".stop" file is made only once the title has recorded its pid and looked. */
+static pid_t s_racer = -1;
+static int stop_file_open(const char *path, int flags, mode_t mode) {
+    if (s_racer > 0) {
+        (void)kill(s_racer, SIGUSR1);
+        pause_ms(400);
+        s_racer = -1;
+    }
+    return open(path, flags, mode);
+}
+#define open stop_file_open
+// BACKEND
+// LAUNCH
+#undef open
+
+static void title(long ms, bool ignores_stop, bool races) {
+    char pid_file[NK_MAX_PATH], temp[NK_MAX_PATH + 8], stop[NK_MAX_PATH];
+    pause_ms(ms);
+    sigset_t go;
+    int got = 0;
+    sigemptyset(&go);
+    sigaddset(&go, SIGUSR1);
+    alarm(30);   /* a failed test does not leave it behind */
+    if (races && sigwait(&go, &got) != 0) _exit(2);
+    snprintf(pid_file, sizeof(pid_file), "%s/title-launch-%d-1.pid", s_cache, (int)getppid());
+    snprintf(stop, sizeof(stop), "%s/title-launch-%d-1.stop", s_cache, (int)getppid());
+    snprintf(temp, sizeof(temp), "%s.tmp", pid_file);
+    FILE *f = fopen(temp, "w");
+    if (!f) _exit(2);
+    fprintf(f, "%d\n", (int)getpid());
+    fclose(f);
+    if (rename(temp, pid_file) != 0) _exit(2);
+    if (!ignores_stop && access(stop, F_OK) == 0) _exit(0);
+    for (;;) pause();   /* it plays */
+}
+
+int main(int argc, char **argv) {
+    if (argc != 3) return 2;
+    s_cache = argv[1];
+    signal(SIGCHLD, SIG_IGN);   /* not this process's to reap, as on Android */
+    const bool blocked = strcmp(argv[2], "blocked") == 0;
+    const long delay = blocked ? 1300 : atol(argv[2]);
+    char stop[NK_MAX_PATH];
+    if (blocked && (!android_launch_file(1u, "stop", stop, sizeof(stop)) || mkdir(stop, 0700) != 0)) return 2;
+    const bool races = strcmp(argv[2], "race") == 0;
+    sigset_t go;
+    sigemptyset(&go);
+    sigaddset(&go, SIGUSR1);
+    sigprocmask(SIG_BLOCK, &go, NULL);
+    pid_t child = -1;
+    if (strcmp(argv[2], "never") != 0) {
+        child = fork();
+        if (child < 0) return 2;
+        if (child == 0) title(delay > 0 ? delay : 0, blocked, races);
+    }
+    if (races) s_racer = child;
+    if (delay < 0) pause_ms(-delay);
+    static NkLaunchSession session;
+    session.is_running = true;
+    session.process.native_handle = (void *)(uintptr_t)1u;
+    session.process.is_active = true;
+    nk_launch_stop(&session);
+    /* The player's monitor: it only looks, and closes the session once the title is gone. */
+    for (int i = 0; i < 100 && session.is_running; ++i) {
+        (void)nk_launch_is_running(&session);
+        pause_ms(10);
+    }
+    const bool running = session.is_running;
+    if (!running) nk_launch_stop(&session);
+    /* Past the latest start: a title that came after the session's end must be gone too. */
+    for (long waited = 0; child > 0 && kill(child, 0) == 0 && waited < delay + 2000; waited += 10) pause_ms(10);
+    const bool alive = child > 0 && kill(child, 0) == 0;
+    if (alive) (void)kill(child, SIGKILL);
+    printf("running=%d title=%s\n", running, alive ? "alive" : "gone");
+    return 0;
+}
 """
 
 
