@@ -20399,7 +20399,9 @@ class GeFamilyEdgeProbeTests(unittest.TestCase):
         for table in ("s_gf_psp[GF_CELL_COUNT] = {", "s_g2_psp[G2_CELL_COUNT] = {", "s_g3_psp[G3_CELL_COUNT] = {"):
             self.assertEqual(cut(native, table, "\n};"), cut(vulkan, table, "\n};"))
         # The Vulkan case expects ge.c to differ from the PSP in exactly the cells the native test names.
-        known = [name for table in ("s_gf_known[] = {", "s_g2_known[] = {", "s_g3_known[] = {")
+        # It names none of the corner cells.
+        self.assertIn("    g2_run_table(g3_cells, s_g3_psp, G3_CELL_COUNT, NULL, 0u);", native)
+        known = [name for table in ("s_gf_known[] = {", "s_g2_known[] = {")
                  for name in re.findall(r'"([a-z0-9-]+)"', cut(native, table, "\n};"))]
         self.assertEqual(re.findall(r'"([a-z0-9-]+)"', cut(vulkan, "k_gf_vk_ge[] = {", "\n};")), known)
         for call in ("    test_ge_family_edge_cells_match_psp();\n", "    test_ge_corner_grid_cells_match_psp();\n"):

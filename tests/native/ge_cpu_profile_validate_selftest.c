@@ -4047,6 +4047,37 @@ static void pcs_change(int kind) {
     }
 }
 
+/* A line strip that a type 7 goes on with starts where the first PRIM's last line ended, on the grid a PSP puts
+ * that end on (project_line_cvtx, #5777), also when the vertex lies between two pixels: the picture is the
+ * one of a single PRIM. MUTANT: keep the vertex where project_cvtx puts it -- lines differ. */
+static void test_ge_prim_continue_between_pixels(void) {
+    static uint32_t whole[96][240];
+    unsigned differ = 0, drawn = 0;
+    s_aal_transform = 1;
+    for (int k = 0; k < 40; k++)
+        for (int split = 0; split < 2; split++) {
+            aal_fill(aal_black, 96);
+            aal_begin(0);
+            const uint32_t at = s_wide_vc;
+            aal_vtx(0xFFFFFFFFu, 0.0f, 0.0f, 12.0f, 20.0f);
+            aal_vtx(0xFFFFFFFFu, 0.0f, 0.0f, 60.0f + 0.043f * (float)k, 30.0f + 0.11f * (float)k);
+            aal_vtx(0xFFFFFFFFu, 0.0f, 0.0f, 230.0f, 33.0f + 0.13f * (float)k);
+            W(0x01, at & 0x00FFFFFFu);
+            W(0x04, (2u << 16) | (split ? 2u : 3u));
+            if (split) W(0x04, (7u << 16) | 1u);
+            aal_end("prim_continue[between-pixels]");
+            for (int y = 0; y < 96; y++)
+                for (int x = 0; x < 240; x++) {
+                    if (!split) { whole[y][x] = aal_px(x, y); drawn += whole[y][x] != 0u; }
+                    else differ += aal_px(x, y) != whole[y][x];
+                }
+        }
+    s_aal_transform = 0;
+    if (differ) fprintf(stderr, "prim_continue[between-pixels]: %u pixels differ\n", differ);
+    expect(drawn > 8000u && differ == 0u, "prim_continue[between-pixels]",
+           "a continued line does not start where the line before it ended");
+}
+
 static void test_ge_prim_continue_state(void) {
     static const char *const names[PCS_CASES] = {
         "world", "view", "viewport-centre", "offset", "texture-scale", "vertex-format", "flat-to-smooth",
@@ -7994,6 +8025,7 @@ int main(int argc, char **argv) {
     test_ge_prim_continue();
     test_ge_prim_continue_nothing(0);
     test_ge_prim_continue_state();
+    test_ge_prim_continue_between_pixels();
     test_ge_prim_continue_tnl();
     test_ge_prim_continue_outside();
     test_ge_long_lines();
