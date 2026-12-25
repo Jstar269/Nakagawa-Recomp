@@ -7044,6 +7044,18 @@ static int ctp_causes_ok(const char *name, const unsigned long long sw0[GEGPU_CT
     return 1;
 }
 
+/* tri_minified measures the triangle ge.c rasterizes, so a corner is rounded by its 1/w (ge_corner16). In
+ * through mode B lies at 160 sixteenths: 10.03 texels over 10 pixels, minified. Rounded as a corner with
+ * another 1/w it would lie at 161, and the texture would count as magnified. */
+static int ctest_minified_corners(void) {
+    const GeVtx a = { .rw = 1.0f, .rq = 1.0f }, b = { .x = 10.0f + 0.7f / 16.0f, .u = 10.03f, .rw = 1.0f, .rq = 1.0f };
+    const GeVtx c = { .y = 10.0f, .v = 5.0f, .rw = 1.0f, .rq = 1.0f };
+    if (tri_minified(&a, &b, &c, 0) && tri_minified(&b, &c, &a, 0) && tri_minified(&a, &c, &b, 0)) return 1;
+    fprintf(stderr, "gpu coherence selftest [color-test]: FAIL a triangle's texel step is taken from other corners "
+                    "than ge.c's\n");
+    return 0;
+}
+
 static int coherence_run_color_test(void) {
     static const char *const names[CTP_KINDS] = { "flat-8888", "flat-5650", "flat-5551",
                                                   "flat-4444", "blended-8888", "textured-8888",
@@ -7054,7 +7066,7 @@ static int coherence_run_color_test(void) {
     uint8_t *off_out = (uint8_t *)malloc(bytes);
     if (!gpu_out || !sw_out || !off_out) { free(gpu_out); free(sw_out); free(off_out); return 0; }
     GeState saved = *s_ge;
-    int ok = 1, max_rgb = 0;
+    int ok = ctest_minified_corners(), max_rgb = 0;
     unsigned differing = 0, min_drawn = UINT32_MAX, min_rejected = UINT32_MAX;
     for (int kind = 0; kind < CTP_KINDS && ok; kind++) {
         const uint32_t fmt = ctp_fmt(kind), bpp = fmt == 3u ? 4u : 2u;
