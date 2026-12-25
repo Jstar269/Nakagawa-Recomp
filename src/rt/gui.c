@@ -4043,7 +4043,8 @@ static void selftest_explicit_cap_halves_scanout_flips(void) {
  * that injects a stall presents one flip late; the presents it covers are skipped, as a
  * presenter that could not take them would skip them. The gap across the stall is reported
  * apart from the worst gap, and the first gap after it as the recovery gap, so "the stall was
- * long" and "did the pace come back" stay separate questions. */
+ * long" and "did the pace come back" stay separate questions. The gaps after the stall have a
+ * minimum of their own: a rule that works off a backlog shows a burst there. */
 typedef struct {
     const char *name;
     uint64_t period_num;    /* producer present period = period_num / period_den ns */
@@ -4061,6 +4062,11 @@ static const PacingBenchCase s_pacing_bench_cases[] = {
     { "producer_144hz",   1000000000ull, 144ull,   8640u, 0u, 0u, 0u },
     { "late_frame",     1001000000000ull, 60000ull, 3596u, 600u, 40000000ull, 0u },
     { "long_stall",     1001000000000ull, 60000ull, 3596u, 600u, 500000000ull, 0u },
+    /* At the cap's own rate a backlog shows at most one short gap; a faster producer fills it.
+     * A 40 ms late frame keeps the slot grid, so the gap after it depends on where in a slot the
+     * frame lands (1.667 to 8.611 ms at 144 Hz). Frame 500 lands where the rule leaves 8.611 ms. */
+    { "late_frame_144hz", 1000000000ull, 144ull,  8640u, 500u, 40000000ull, 0u },
+    { "long_stall_144hz", 1000000000ull, 144ull,  8640u, 600u, 500000000ull, 0u },
     { "wake_1ms",       1001000000000ull, 60000ull, 3596u, 0u, 0u, 1000000ull },
     { "wake_15_6ms",    1001000000000ull, 60000ull, 3596u, 0u, 0u, 15600000ull },
 };
@@ -4077,6 +4083,7 @@ typedef struct {
     uint64_t min_gap_ns;               /* shortest such gap, 0 when there was none: a burst */
     uint64_t stall_gap_ns;             /* across the injected stall, 0 when none */
     uint64_t recovery_gap_ns;          /* the first gap after the stall, 0 when none */
+    uint64_t post_min_gap_ns;          /* shortest gap after the stall, 0 when none: a burst */
     uint64_t post_first_ns, post_last_ns, post_accepted;   /* after the stall */
 } PacingBenchResult;
 
@@ -4117,6 +4124,8 @@ static void pacing_bench_run(const PacingBenchCase *c, PacingBenchResult *out) {
                 out->post_last_ns = now;
             } else if (state == 2) {
                 if (!out->recovery_gap_ns) out->recovery_gap_ns = gap;
+                if (!out->post_min_gap_ns || gap < out->post_min_gap_ns)
+                    out->post_min_gap_ns = gap;
                 out->post_accepted++;
                 out->post_last_ns = now;
             } else {
@@ -4136,14 +4145,15 @@ static double pacing_bench_rate(uint64_t presents, uint64_t first_ns, uint64_t l
 }
 
 static int selftest_pacing_bench(void) {
-    const double cap_ns = (double)present_period_ns();
     for (size_t i = 0; i < sizeof(s_pacing_bench_cases) / sizeof(s_pacing_bench_cases[0]); i++) {
         const PacingBenchCase *c = &s_pacing_bench_cases[i];
         PacingBenchResult r;
         pacing_bench_run(c, &r);
+        const double cap_ns = (double)present_period_ns();   /* the cap the run just set */
         printf("PACING_BENCH case=%s flips=%llu accepted=%llu dropped=%llu skipped=%llu "
                "rate=%.4f rate_after_stall=%.4f worst_gap_ms=%.3f min_gap_ms=%.3f "
-               "stall_gap_ms=%.3f recovery_gap_ms=%.3f cap_hz=%.4f\n",
+               "stall_gap_ms=%.3f recovery_gap_ms=%.3f min_gap_after_stall_ms=%.3f "
+               "cap_hz=%.4f\n",
                c->name, (unsigned long long)c->frames,
                (unsigned long long)r.accepted, (unsigned long long)r.dropped,
                (unsigned long long)r.skipped,
@@ -4151,7 +4161,8 @@ static int selftest_pacing_bench(void) {
                r.recovery_gap_ns
                    ? pacing_bench_rate(r.post_accepted, r.post_first_ns, r.post_last_ns) : 0.0,
                (double)r.worst_gap_ns / 1e6, (double)r.min_gap_ns / 1e6,
-               (double)r.stall_gap_ns / 1e6, (double)r.recovery_gap_ns / 1e6, 1e9 / cap_ns);
+               (double)r.stall_gap_ns / 1e6, (double)r.recovery_gap_ns / 1e6,
+               (double)r.post_min_gap_ns / 1e6, 1e9 / cap_ns);
     }
     return 0;
 }
@@ -6133,6 +6144,6 @@ int main(int argc, char **argv) {
     selftest_render_fallback_line();
     selftest_render_notice_pause_request_hides();
 #endif
-    return 0;
+    return selftest_pacing_bench();
 }
 #endif

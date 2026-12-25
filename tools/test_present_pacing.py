@@ -108,11 +108,11 @@ class PresentPacingTests(unittest.TestCase):
         self.assertAlmostEqual(got, cap, delta=0.05,
                                msg=f"{case}: {field} {got} misses the cap {cap}")
 
-    def assert_no_burst(self, case: str) -> None:
+    def assert_no_burst(self, case: str, field: str = "min_gap_ms") -> None:
         """No two presents share a slot: the closest pair is at least half a period apart."""
-        got = self.cases[case]["min_gap_ms"]
+        got = self.cases[case][field]
         bound = self.period_ms(case) / 2.0
-        self.assertGreaterEqual(got, bound, msg=f"{case}: min gap {got} ms is under {bound} ms")
+        self.assertGreaterEqual(got, bound, msg=f"{case}: {field} {got} ms is under {bound} ms")
 
     def assert_worst_gap(self, case: str, bound_ms: float) -> None:
         got = self.cases[case]["worst_gap_ms"]
@@ -150,6 +150,7 @@ class PresentPacingTests(unittest.TestCase):
         self.assertGreaterEqual(self.cases[case]["skipped"], 1.0)
         self.assertGreater(self.cases[case]["recovery_gap_ms"], 0.0)
         self.assertLess(self.cases[case]["recovery_gap_ms"], self.period_ms(case))
+        self.assert_no_burst(case, "min_gap_after_stall_ms")
         self.assert_worst_gap(case, self.period_ms(case) + 1.0)
 
     def test_a_long_stall_recovers_without_a_burst(self) -> None:
@@ -158,7 +159,19 @@ class PresentPacingTests(unittest.TestCase):
         self.assertGreaterEqual(self.cases[case]["stall_gap_ms"], 500.0)
         self.assertGreaterEqual(self.cases[case]["skipped"], 10.0)
         self.assertLessEqual(self.cases[case]["recovery_gap_ms"], 2.0 * self.period_ms(case))
+        self.assert_no_burst(case, "min_gap_after_stall_ms")
         self.assert_worst_gap(case, self.period_ms(case) + 1.0)
+
+    def test_a_stall_with_a_144_hz_producer_recovers_without_a_burst(self) -> None:
+        """A producer faster than the cap would fill every slot of a backlog."""
+        for case, stall_ms in (("late_frame_144hz", 40.0), ("long_stall_144hz", 500.0)):
+            with self.subTest(case=case):
+                self.assert_rate_is_the_cap(case, "rate_after_stall")
+                self.assertGreaterEqual(self.cases[case]["stall_gap_ms"], stall_ms)
+                self.assertGreaterEqual(self.cases[case]["skipped"], 1.0)
+                self.assertLessEqual(self.cases[case]["recovery_gap_ms"],
+                                     2.0 * self.period_ms(case))
+                self.assert_no_burst(case, "min_gap_after_stall_ms")
 
     def test_one_millisecond_wakes_hold_the_cap(self) -> None:
         case = "wake_1ms"
