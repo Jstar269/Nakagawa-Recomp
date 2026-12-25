@@ -689,6 +689,28 @@ class ToolchainArchiveTests(unittest.TestCase):
                     self.assertEqual([path.name for path in outside.iterdir()], ["kept"])
                     self.assertEqual((outside / "kept").read_bytes(), b"kept")
 
+    def test_a_folder_reached_through_a_link_takes_the_archive(self) -> None:
+        # Android's /data/user/0 can be such a link. What is inside is judged by the real folder.
+        with tempfile.TemporaryDirectory(prefix="nk-tc-test-") as tmp:
+            archive, real, link = Path(tmp) / "a.tar", Path(tmp) / "real", Path(tmp) / "link"
+            real.mkdir()
+            try:
+                link.symlink_to(real, target_is_directory=True)
+            except OSError as error:
+                self.skipTest(f"no symbolic links here: {error}")
+            self._tar(archive, (tarfile.TarInfo("usr/lib/file"), b"x"))
+            for target in (link, link / "toolchain"):
+                with self.subTest(target=target.name):
+                    result = self.unpack(archive, target)
+                    self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+                    self.assertEqual((target / "usr" / "lib" / "file").read_bytes(), b"x")
+
+    def test_a_name_the_system_cannot_use_is_refused(self) -> None:
+        record = b"12 path=a\0b\n"
+        self.assertEqual(len(record), 12)
+        self.assertIn("not a file name here", self.refused_blocks(
+            self._header(b"pax", len(record), b"x"), record, self._header(b"f", 0, b"0"), bytes(1024)))
+
     def test_a_size_past_the_limits_is_refused_before_it_is_written(self) -> None:
         end = bytes(1024)
         self.assertIn("f: larger than 256 MiB",

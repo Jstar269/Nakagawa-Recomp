@@ -4713,7 +4713,10 @@ class AndroidTitleLibraryTests(unittest.TestCase):
         self.assertEqual(left.read_text(encoding="ascii"), "7\n")
         bad = folder / "title-launch-1-2.exit"
         (folder / "title-launch-1-2.exit.tmp").mkdir()   # the temporary file cannot be written
-        self.assertEqual(self._probe("--write-status", str(bad), "126"), ["FileAlreadyExistsException", "FAILED"])
+        why, result = self._probe("--write-status", str(bad), "126")
+        # Windows refuses to open a folder; POSIX says that the name is taken.
+        self.assertIn(why, ("FileAlreadyExistsException", "AccessDeniedException"))
+        self.assertEqual(result, "FAILED")
         self.assertFalse(os.path.lexists(bad), "a failed write must not be renamed into place")
 
     def test_a_title_stopped_before_its_process_existed_does_not_start(self) -> None:
@@ -4731,8 +4734,10 @@ class AndroidTitleLibraryTests(unittest.TestCase):
         self.assertEqual(self._probe("--record-start", str(pid_file), "4243"), ["REFUSED"])
         self.assertEqual(list(folder.iterdir()), [], "both files are gone")
         (folder / "title-launch-1-2.pid.tmp").mkdir()   # the pid cannot be written
-        self.assertEqual(self._probe("--record-start", str(folder / "title-launch-1-2.pid"), "4244"),
-                         ["REFUSED"])
+        refused = subprocess.run([*self.java, "--record-start", str(folder / "title-launch-1-2.pid"), "4244"],
+                                 check=True, capture_output=True, text=True, timeout=120)
+        self.assertEqual(refused.stdout.splitlines(), ["REFUSED"])
+        self.assertIn("FAILURE ", refused.stderr, "the reason reaches the log")
         source = (ANDROID / "app" / "src" / "main" / "java" / "io" / "github" / "jstar269" /
                   "nakagawa" / "TitleActivity.java").read_text(encoding="utf-8")
         check = re.search(r"if \(pidFile != null && !TitleLibrary\.recordStart\(pidFile, "
