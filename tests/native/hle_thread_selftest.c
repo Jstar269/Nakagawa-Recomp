@@ -300,6 +300,8 @@ extern uint32_t sr_hle_test_io_get_async_stat(CpuState *s);
 extern void sr_hle_test_io_async_import_boundary(void);
 extern uint32_t sr_hle_test_io_chdir(CpuState *s);
 extern uint32_t sr_hle_test_io_rmdir(CpuState *s);
+extern int sr_hle_test_io_set_cwd(const char *path);
+extern const char *sr_hle_test_io_memstick_below(const char *path, const char *name);
 extern uint32_t sr_hle_test_io_chstat(CpuState *s);
 extern uint32_t sr_hle_test_io_sync(CpuState *s);
 extern uint32_t sr_hle_test_io_change_async_priority(CpuState *s);
@@ -5319,7 +5321,7 @@ static void test_io_async_and_path_imports(void) {
         CALLBACK_NAME_ADDR = 0x09014000u,
         SCE_KERNEL_ERROR_ASYNC_BUSY = 0x80020329u,
         IO_ERROR_FUNCTION_NOT_SUPPORTED = 0x80010086u,
-        IO_ERROR_DIRECTORY_NOT_EMPTY = 0x8001005au,
+        IO_ERROR_ACCESS_DENIED = 0x8001000du,
     };
     static const char async_guest[] = "ms0:/NAKAGAWA_IO_ASYNC.TXT";
     static const char priority_guest[] = "ms0:/NAKAGAWA_IO_ASYNC_PRIORITY.TXT";
@@ -5690,7 +5692,7 @@ static void test_io_async_and_path_imports(void) {
     fd_guest_copy(PATH_ADDR, directory_guest, sizeof(directory_guest));
     memset(&cpu, 0, sizeof(cpu));
     cpu.r[4] = PATH_ADDR;
-    expect(sr_hle_test_io_rmdir(&cpu) == IO_ERROR_DIRECTORY_NOT_EMPTY,
+    expect(sr_hle_test_io_rmdir(&cpu) == IO_ERROR_ACCESS_DENIED,
            "sceIoRmdir refuses to delete a directory that still contains a file");
     fd_set_path(&cpu, PATH_ADDR, relative_file);
     expect(sr_hle_test_io_remove(&cpu) == 0u, "sceIoRemove resolves the relative CWD path");
@@ -9455,11 +9457,401 @@ static void test_posix_host_path_components(void) {
 }
 #endif
 
+extern uint32_t sr_savedata_execute(uint32_t param);
+
+/* The sceIo file calls below go through sr_syscall, as a game's do. `a1` is the second path's
+ * address, the flags or the mode, by call. */
+enum {
+    NAMES_PATH = 0x09032000u, NAMES_PATH2 = 0x09032200u, NAMES_STAT = 0x09032400u,
+    NAMES_DATA = 0x09032600u,
+    NAMES_OPEN = 0x109f50bcu, NAMES_CLOSE = 0x810c4bc3u, NAMES_READ = 0x6a638d83u,
+    NAMES_WRITE = 0x42ec03acu, NAMES_GETSTAT = 0xace946e8u, NAMES_CHSTAT = 0xb8a740f4u,
+    NAMES_REMOVE = 0xf27a9c51u, NAMES_MKDIR = 0x06a70004u, NAMES_RMDIR = 0x1117c65fu,
+    NAMES_RENAME = 0x779103a0u, NAMES_CHDIR = 0x55f4717du, NAMES_DOPEN = 0xb29ddf9cu,
+    NAMES_DCLOSE = 0xeb092469u,
+    NAMES_CREATE = 0x0602u, NAMES_RDONLY = 0x0001u
+};
+
+static uint32_t names_call(uint32_t nid, const char *path, uint32_t a1, uint32_t a2) {
+    CpuState cpu;
+    memset(&cpu, 0, sizeof(cpu));
+    fd_guest_copy(NAMES_PATH, path, strlen(path) + 1u);
+    cpu.r[4] = NAMES_PATH;
+    cpu.r[5] = a1;
+    cpu.r[6] = a2;
+    return sr_syscall(&cpu, nid);
+}
+
+static uint32_t names_fd_call(uint32_t nid, uint32_t fd, uint32_t a1, uint32_t a2) {
+    CpuState cpu;
+    memset(&cpu, 0, sizeof(cpu));
+    cpu.r[4] = fd;
+    cpu.r[5] = a1;
+    cpu.r[6] = a2;
+    return sr_syscall(&cpu, nid);
+}
+
+static uint32_t names_rename(const char *from, const char *to) {
+    fd_guest_copy(NAMES_PATH2, to, strlen(to) + 1u);
+    return names_call(NAMES_RENAME, from, NAMES_PATH2, 0u);
+}
+
+/* Creates or cuts the file and writes TEXT: 1 when every call succeeded. */
+static int names_write(const char *path, const char *text) {
+    const uint32_t len = (uint32_t)strlen(text), fd = names_call(NAMES_OPEN, path, NAMES_CREATE, 0777u);
+    if (fd >= 64u) return 0;
+    fd_guest_copy(NAMES_DATA, text, len);
+    const uint32_t wrote = names_fd_call(NAMES_WRITE, fd, NAMES_DATA, len);
+    return names_fd_call(NAMES_CLOSE, fd, 0u, 0u) == 0u && wrote == len;
+}
+
+/* 1 when the file opens for reading and holds exactly TEXT. */
+static int names_read_is(const char *path, const char *text) {
+    const uint32_t len = (uint32_t)strlen(text), fd = names_call(NAMES_OPEN, path, NAMES_RDONLY, 0u);
+    if (fd >= 64u) return 0;
+    const uint32_t got = names_fd_call(NAMES_READ, fd, NAMES_DATA, 64u);
+    (void)names_fd_call(NAMES_CLOSE, fd, 0u, 0u);
+    return got == len && memcmp(SR_HOST_LINEAR(NAMES_DATA), text, len) == 0;
+}
+
+static uint32_t names_stat(const char *path) {
+    return names_call(NAMES_GETSTAT, path, NAMES_STAT, 0u);
+}
+
+typedef struct {
+    const char *name;
+    int count;
+} NamesCount;
+static bool names_count_entry(const char *name, bool is_dir, void *ctx) {
+    (void)is_dir;
+    ((NamesCount *)ctx)->count += sr_vfs_strcasecmp(name, ((NamesCount *)ctx)->name) == 0;
+    return true;
+}
+
+/* How many entries of guest folder `dir` answer to `name` when letter case is ignored. */
+static int names_spellings(const char *dir, const char *name) {
+    char host[512];
+    NamesCount c = {name, 0};
+    fd_host_path(host, sizeof(host), dir);
+    return nk_platform_list_dir(host, names_count_entry, &c) ? c.count : -1;
+}
+
+#ifndef _WIN32
+static void names_put_host(const char *host, const char *text) {
+    FILE *f = fopen(host, "wb");
+    if (!f) return;
+    fputs(text, f);
+    fclose(f);
+}
+#endif
+
+/* #5623: on every host a Memory Stick name is found when it differs only in letter case, and a
+ * folder can be renamed. */
+static void test_ms0_letter_case_and_folder_rename(void) {
+    static const char ms_root[] = HLE_BUILD_ROOT "/hle_ms0_letter_case";
+    char *saved_ms = hle_test_env_save("SR_MEMSTICK");
+    nk_platform_remove_tree(ms_root, NULL);
+    nk_platform_mkdir_p(ms_root);
+    hle_test_setenv("SR_MEMSTICK", ms_root);
+    sr_hle_init();
+
+    expect(names_call(NAMES_MKDIR, "ms0:/App", 0777u, 0u) == 0u &&
+               names_write("ms0:/App/CONFIG.INI", "first"), "the letter-case fixture is made");
+    expect(names_read_is("ms0:/app/config.ini", "first"),
+           "#5623 sceIoOpen finds a file whose name differs only in case");
+    expect(names_stat("ms0:/APP/Config.ini") == 0u && MEM_R32(NAMES_STAT + 8u) == 5u &&
+               names_stat("ms0:/APP") == 0u && names_stat("ms0:/APP/NONE.INI") == 0x80010002u,
+           "#5623 sceIoGetstat agrees with sceIoOpen about letter case");
+    const uint32_t dir = names_call(NAMES_DOPEN, "ms0:/aPP", 0u, 0u);
+    expect(dir < 64u && names_fd_call(NAMES_DCLOSE, dir, 0u, 0u) == 0u,
+           "#5623 sceIoDopen agrees with sceIoOpen about letter case");
+    MEM_W32(NAMES_STAT, 0x2000u | 0777u);
+    expect(names_call(NAMES_CHSTAT, "ms0:/app/config.INI", NAMES_STAT, 1u) == 0u,
+           "#5623 sceIoChstat agrees with sceIoOpen about letter case");
+    expect(names_call(NAMES_CHDIR, "ms0:/app", 0u, 0u) == 0u && names_read_is("config.ini", "first") &&
+               names_call(NAMES_CHDIR, "ms0:/", 0u, 0u) == 0u,
+           "#5623 sceIoChdir and a bare name agree with sceIoOpen about letter case");
+    expect(names_write("ms0:/app/config.ini", "second") && names_read_is("ms0:/App/CONFIG.INI", "second") &&
+               names_spellings("ms0:/App", "config.ini") == 1 && names_spellings("ms0:/", "app") == 1,
+           "#5623 a create over a name that differs only in case writes that file and makes no second one");
+    expect(names_call(NAMES_OPEN, "ms0:/app/config.ini", 0x0a02u, 0777u) == 0x80010011u,
+           "#5623 PSP_O_EXCL refuses a name that differs only in case");
+    expect(names_call(NAMES_MKDIR, "ms0:/aPP", 0777u, 0u) == 0x80010011u &&
+               names_spellings("ms0:/", "app") == 1,
+           "#5623 sceIoMkdir refuses a name that differs only in case");
+    expect(names_call(NAMES_REMOVE, "ms0:/app/Config.Ini", 0u, 0u) == 0u &&
+               names_spellings("ms0:/App", "config.ini") == 0,
+           "#5623 sceIoRemove finds a file whose name differs only in case");
+
+    /* PSP-HLE-IO-NAMES-001 io-rename-dir and -dir-back. */
+    expect(names_call(NAMES_MKDIR, "ms0:/App/D1", 0777u, 0u) == 0u && names_write("ms0:/App/D1/A.TXT", "a"),
+           "the folder-rename fixture is made");
+    expect(names_rename("ms0:/App/D1", "ms0:/App/D2") == 0u && names_read_is("ms0:/App/D2/A.TXT", "a") &&
+               names_stat("ms0:/App/D1") == 0x80010002u,
+           "#5623 sceIoRename renames a folder with its files");
+    expect(names_rename("ms0:/app/d2", "ms0:/App/D1") == 0u && names_read_is("ms0:/App/D1/A.TXT", "a") &&
+               names_spellings("ms0:/App", "d2") == 0,
+           "#5623 sceIoRename finds a folder whose name differs only in case");
+#ifndef _WIN32
+    /* The recorded rule for the new name; Windows keeps its own until #5620. */
+    expect(names_call(NAMES_CHDIR, "ms0:/App/D1", 0u, 0u) == 0u && names_rename("ms0:/App/D1", "D2") == 0u &&
+               names_read_is("ms0:/App/D2/A.TXT", "a") && names_call(NAMES_CHDIR, "ms0:/", 0u, 0u) == 0u,
+           "#5623 a folder renamed to a bare name stays in its own parent, not the current directory");
+    /* A bare name names no device, so the current directory's does not count. */
+    static const char *const elsewhere[] = {"disc0:/", "disc0:/PSP_GAME/USRDIR", "flash0:/font"};
+    for (size_t i = 0; i < sizeof(elsewhere) / sizeof(elsewhere[0]); i++) {
+        const char *const from = i % 2u ? "ms0:/App/D1" : "ms0:/App/D2", *const to = i % 2u ? "D2" : "D1";
+        expect(sr_hle_test_io_set_cwd(elsewhere[i]), "the current directory is on another device");
+        expect(names_rename(from, to) == 0u && names_stat(from) == 0x80010002u &&
+                   names_read_is(i % 2u ? "ms0:/App/D2/A.TXT" : "ms0:/App/D1/A.TXT", "a"),
+               "#5623 a folder is renamed to a bare name while the current directory is on another device");
+        expect(names_rename(i % 2u ? "ms0:/App/D2" : "ms0:/App/D1", "disc0:/D3") == 0x80020322u,
+               "#5623 and a new name that names the disc is still another device");
+    }
+    expect(names_call(NAMES_CHDIR, "ms0:/", 0u, 0u) == 0u && names_rename("ms0:/App/D1", "D2") == 0u,
+           "the current directory is back on the Memory Stick");
+    expect(names_rename("ms0:/App/D2", "ms0:/D1") == 0u && names_rename("ms0:/App/D1", "ms0:/NONE/D2") == 0u &&
+               names_rename("ms0:/App/D2", "ms0:/App/D2/D1") == 0u && names_read_is("ms0:/App/D1/A.TXT", "a"),
+           "#5623 only the last part of a folder's new name counts: another, a missing or its own folder");
+    expect(names_call(NAMES_MKDIR, "ms0:/App/TAKEN", 0777u, 0u) == 0u && names_write("ms0:/App/FILE", "f") &&
+               names_rename("ms0:/App/D1", "ms0:/App/TAKEN") == 0x80010011u &&
+               names_rename("ms0:/App/D1", "ms0:/App/taken") == 0x80010011u &&
+               names_rename("ms0:/App/D1", "ms0:/App/FILE") == 0x80010011u &&
+               names_rename("ms0:/App/D1", "ms0:/App/D1") == 0x80010011u &&
+               names_rename("ms0:/App/D1", "ms0:/App/d1") == 0x80010011u &&
+               names_read_is("ms0:/App/D1/A.TXT", "a") && names_read_is("ms0:/App/FILE", "f"),
+           "#5623 a folder's new name that is taken, its own included, is 0x80010011 and changes nothing");
+    expect(names_rename("ms0:/App/D1", "host0:/D2") == 0x80020322u &&
+               names_rename("ms0:/App/D1", "fatms0:/App/D2") == 0u && names_read_is("ms0:/App/D2/A.TXT", "a"),
+           "#5623 a folder's new name on another device is 0x80020322, and fatms0: is the same device");
+
+    /* Two host files that differ only in case, as someone's own copy can hold: the exact name. */
+    char host[512];
+    fd_host_path(host, sizeof(host), "ms0:/App/twin.txt");
+    names_put_host(host, "lower");
+    fd_host_path(host, sizeof(host), "ms0:/App/TWIN.TXT");
+    names_put_host(host, "upper");
+    if (names_spellings("ms0:/App", "twin.txt") == 2) {
+        expect(names_read_is("ms0:/App/twin.txt", "lower") && names_read_is("ms0:/App/TWIN.TXT", "upper") &&
+                   names_read_is("ms0:/App/Twin.txt", "upper"),
+               "#5623 the exact name wins, else the first in byte order");
+    }
+
+    /* A save copied in with other letters stays one save. */
+    enum { PARAM = 0x08800000u, SAVE_DATA = 0x08900000u };
+    char sfo[512];
+    fd_host_path(host, sizeof(host), "ms0:/PSP/savedata/nkcase000slot0");
+    nk_platform_mkdir_p(host);
+    for (int pass = 0; pass < 2; pass++) {
+        memset(SR_HOST_LINEAR(PARAM), 0, 0x600);
+        fd_guest_copy(PARAM + 0x3cu, "NKCASE000", sizeof("NKCASE000"));
+        fd_guest_copy(PARAM + 0x4cu, "SLOT0", sizeof("SLOT0"));
+        fd_guest_copy(PARAM + 0x64u, "DATA.BIN", sizeof("DATA.BIN"));
+        MEM_W32(PARAM + 0x30u, pass ? 2u : 3u);   /* LOAD : SAVE */
+        MEM_W32(PARAM + 0x74u, SAVE_DATA);
+        MEM_W32(PARAM + 0x78u, 4u);
+        MEM_W32(PARAM + 0x7cu, 4u);
+        MEM_W32(SAVE_DATA, pass ? 0u : 0x31323334u);
+        expect(sr_savedata_execute(PARAM) == 0u && MEM_R32(SAVE_DATA) == 0x31323334u,
+               pass ? "#5623 LOAD reads the save back from the folder in other case"
+                    : "#5623 SAVE writes into the save folder that is there in other case");
+    }
+    /* A file that stands where a save's folder would is found in other case too: not "no data". */
+    uint32_t taken[2];
+    for (int exact = 0; exact < 2; exact++) {
+        fd_host_path(host, sizeof(host), exact ? "ms0:/PSP/savedata/NKCASE000SLOT1"
+                                               : "ms0:/PSP/savedata/nkcase000slot1");
+        names_put_host(host, "file");
+        memcpy(SR_HOST_LINEAR(PARAM + 0x4cu), "SLOT1", sizeof("SLOT1"));
+        MEM_W32(PARAM + 0x30u, 2u); /* LOAD */
+        taken[exact] = sr_savedata_execute(PARAM);
+        (void)remove(host);
+    }
+    expect(taken[0] == 0x80110305u && taken[1] == taken[0],
+           "#5623 LOAD of a save whose name a file has in other case answers as for the exact name");
+    /* LIST gives a save without a PARAM.SFO the time of its folder, below PSP/savedata too. */
+    enum { IDLIST = 0x08803e00u, IDENTRY = 0x08803f00u };
+    fd_host_path(host, sizeof(host), "ms0:/PSP/savedata/NKCASE000BARE");
+    nk_platform_mkdir_p(host);
+    const struct timespec long_ago[2] = {{1000000000, 0}, {1000000000, 0}}; /* September 2001 */
+    expect(utimensat(AT_FDCWD, host, long_ago, 0) == 0, "the save folder gets a time of its own");
+    memset(SR_HOST_LINEAR(PARAM), 0, 0x600);
+    memset(SR_HOST_LINEAR(IDLIST), 0, 0x200);
+    fd_guest_copy(PARAM + 0x3cu, "NKCASE000", sizeof("NKCASE000"));
+    MEM_W32(PARAM + 0x30u, 11u); /* LIST */
+    MEM_W32(IDLIST + 0u, 1u);
+    MEM_W32(IDLIST + 8u, IDENTRY);
+    MEM_W32(PARAM + 0x5f4u, IDLIST);
+    expect(sr_savedata_execute(PARAM) == 0u && MEM_R32(IDLIST + 4u) == 1u &&
+               strcmp((const char *)SR_HOST_LINEAR(IDENTRY + 52u), "BARE") == 0 &&
+               MEM_R16(IDENTRY + 4u) == 2001u,
+           "#5623 LIST reads the time of a save folder below a folder in other case");
+    fd_host_path(sfo, sizeof(sfo), "ms0:/PSP/savedata/nkcase000slot0/PARAM.SFO");
+    expect(nk_platform_file_exists(sfo) && names_spellings("ms0:/PSP", "savedata") == 1 &&
+               names_spellings("ms0:/PSP/savedata", "nkcase000slot0") == 1,
+           "#5623 the save's folder and PARAM.SFO stay the same files");
+#endif
+    nk_platform_remove_tree(ms_root, NULL);
+    hle_test_env_restore("SR_MEMSTICK", saved_ms);
+    sr_hle_init();
+}
+
+/* #5641: what a PSP answers for a delete (PSPAutotests io/file/file.expected, "Mkdir", "Remove"
+ * and "Rmdir"), and what counts as a file the game still has open. */
+static void test_ms0_remove_and_rmdir_results(void) {
+    enum { DENIED = 0x8001000du, MISSING = 0x80010002u, NO_DEVICE = 0x80020321u,
+           INVALID = 0x80010016u, OPEN_ASYNC = 0x89aa9906u, CLOSE_ASYNC = 0xff5940b6u,
+           WAIT_ASYNC = 0xe23eec33u, WRONLY = 0x0002u, RDWR = 0x0003u };
+    static const char ms_root[] = HLE_BUILD_ROOT "/hle_ms0_remove";
+    static const char file[] = "ms0:/DIR/OPEN.BIN";
+    char *saved_ms = hle_test_env_save("SR_MEMSTICK");
+    nk_platform_remove_tree(ms_root, NULL);
+    nk_platform_mkdir_p(ms_root);
+    hle_test_setenv("SR_MEMSTICK", ms_root);
+    sr_hle_init();
+
+    /* The recorded rows but the open file. */
+    expect(names_call(NAMES_MKDIR, "ms0:/DIR", 0777u, 0u) == 0u && names_write(file, "kept"),
+           "the remove fixture is made");
+    expect(names_call(NAMES_REMOVE, "ms0:/DIR", 0u, 0u) == DENIED,
+           "#5641 sceIoRemove of a folder is 0x8001000d");
+    expect(names_call(NAMES_RMDIR, "ms0:/DIR", 0u, 0u) == DENIED && names_read_is(file, "kept"),
+           "#5641 sceIoRmdir of a folder that is not empty is 0x8001000d");
+    expect(names_call(NAMES_RMDIR, file, 0u, 0u) == DENIED && names_read_is(file, "kept"),
+           "#5641 sceIoRmdir of a file is 0x8001000d");
+    expect(names_call(NAMES_REMOVE, "nodev0:/file", 0u, 0u) == NO_DEVICE,
+           "#5641 sceIoRemove on a device that does not exist is 0x80020321");
+    expect(names_call(NAMES_RMDIR, "nodev0:/sub", 0u, 0u) == NO_DEVICE,
+           "#5641 sceIoRmdir on a device that does not exist is 0x80020321");
+    expect(names_call(NAMES_MKDIR, "nodev0:/sub", 0777u, 0u) == NO_DEVICE,
+           "#5641 sceIoMkdir on a device that does not exist is 0x80020321");
+    /* The edge of that answer: no record covers a delete on a PSP's other devices. */
+    expect(names_call(NAMES_REMOVE, "disc0:/file", 0u, 0u) == INVALID &&
+               names_call(NAMES_RMDIR, "UMD0:/sub", 0u, 0u) == INVALID &&
+               names_call(NAMES_MKDIR, "host0:/sub", 0777u, 0u) == INVALID &&
+               names_call(NAMES_REMOVE, "msstor0p1:/file", 0u, 0u) == INVALID,
+           "#5641 a PSP's other devices keep the answer they had");
+    expect(names_call(NAMES_REMOVE, "ms0:/DIR/NONE.BIN", 0u, 0u) == MISSING &&
+               names_call(NAMES_REMOVE, "ms0:/NODIR/FILE", 0u, 0u) == MISSING &&
+               names_call(NAMES_RMDIR, "ms0:/NODIR", 0u, 0u) == MISSING,
+           "#5641 a missing name stays 0x80010002");
+
+    /* An open file, whatever it was opened for. */
+    static const uint32_t modes[] = {NAMES_RDONLY, WRONLY, RDWR};
+    for (size_t i = 0; i < sizeof(modes) / sizeof(modes[0]); i++) {
+        const uint32_t fd = names_call(NAMES_OPEN, file, modes[i], 0u);
+        expect(fd < 64u && names_call(NAMES_REMOVE, file, 0u, 0u) == DENIED && names_read_is(file, "kept"),
+               "#5641 sceIoRemove of a file the game has open is 0x8001000d and the file stays");
+        expect(names_call(NAMES_REMOVE, "fatms0:/dir/open.bin", 0u, 0u) == DENIED,
+               "#5641 an open file is found through the other device name and other letter case");
+        expect(names_fd_call(NAMES_CLOSE, fd, 0u, 0u) == 0u, "the open-file fixture closes");
+    }
+    /* DIR/./F is DIR/F (measured, #5619). Windows opens it so; Linux still refuses a "." part, so the
+     * comparison itself is asked there. */
+    static const char *const dotted[] = {"ms0:/DIR/./OPEN.BIN", "ms0:/./DIR/OPEN.BIN", "ms0:/DIR/././OPEN.BIN"};
+    for (size_t i = 0; i < sizeof(dotted) / sizeof(dotted[0]); i++) {
+        const char *rest = sr_hle_test_io_memstick_below(dotted[i], file);
+        const char *back = sr_hle_test_io_memstick_below(file, dotted[i]);
+        expect(rest && !*rest && back && !*back, "#5641 a \".\" part is no folder of its own, on either side");
+#ifdef _WIN32
+        const uint32_t fd = names_call(NAMES_OPEN, dotted[i], NAMES_RDONLY, 0u);
+        expect(fd < 64u && names_call(NAMES_REMOVE, file, 0u, 0u) == DENIED && names_fd_call(NAMES_CLOSE, fd, 0u, 0u) == 0u,
+               "#5641 a file opened with a \".\" part counts as open without it");
+        const uint32_t plain = names_call(NAMES_OPEN, file, NAMES_RDONLY, 0u);
+        expect(plain < 64u && names_call(NAMES_REMOVE, dotted[i], 0u, 0u) == DENIED &&
+                   names_fd_call(NAMES_CLOSE, plain, 0u, 0u) == 0u && names_read_is(file, "kept"),
+               "#5641 and the other way round");
+#endif
+    }
+    const char *below = sr_hle_test_io_memstick_below("ms0:/DIR/./SUB/F", "ms0:/DIR/.");
+    expect(below && strcmp(below, "SUB/F") == 0 &&
+               !sr_hle_test_io_memstick_below("ms0:/DIR/.OPEN.BIN", file) &&
+               !sr_hle_test_io_memstick_below("ms0:/DIR/../OPEN.BIN", "ms0:/DIR/OPEN.BIN"),
+           "#5641 a name that starts with a dot, and \"..\", stay parts of a path");
+    /* Another file's descriptor does not count. */
+    expect(names_write("ms0:/DIR/OPEN.BI", "x") && names_write("ms0:/DIR/OPEN.BIN2", "x"),
+           "the neighbour fixtures are made");
+    uint32_t held = names_call(NAMES_OPEN, file, NAMES_RDONLY, 0u);
+    expect(held < 64u && names_call(NAMES_REMOVE, "ms0:/DIR/OPEN.BI", 0u, 0u) == 0u &&
+               names_call(NAMES_REMOVE, "ms0:/DIR/OPEN.BIN2", 0u, 0u) == 0u,
+           "#5641 sceIoRemove of a file beside an open one succeeds");
+    /* Two descriptors: the last close frees the file. */
+    uint32_t second = names_call(NAMES_OPEN, file, NAMES_RDONLY, 0u);
+    expect(second < 64u && second != held && names_fd_call(NAMES_CLOSE, held, 0u, 0u) == 0u &&
+               names_call(NAMES_REMOVE, file, 0u, 0u) == DENIED,
+           "#5641 one of two descriptors closed leaves the file open");
+    expect(names_fd_call(NAMES_CLOSE, second, 0u, 0u) == 0u && names_call(NAMES_REMOVE, file, 0u, 0u) == 0u &&
+               names_stat(file) == MISSING,
+           "#5641 closing the last descriptor makes sceIoRemove work again");
+
+    /* An asynchronous open, before and after its result is read, and its asynchronous close. */
+    expect(names_write(file, "kept"), "the asynchronous fixture is made");
+    held = names_call(OPEN_ASYNC, file, NAMES_RDONLY, 0u);
+    expect(held < 64u && names_call(NAMES_REMOVE, file, 0u, 0u) == DENIED,
+           "#5641 a file whose asynchronous open is pending counts as open");
+    expect(names_fd_call(WAIT_ASYNC, held, NAMES_STAT, 0u) == 0u &&
+               names_call(NAMES_REMOVE, file, 0u, 0u) == DENIED && names_read_is(file, "kept"),
+           "#5641 a file opened asynchronously counts as open");
+    expect(names_fd_call(CLOSE_ASYNC, held, 0u, 0u) == 0u &&
+               names_fd_call(WAIT_ASYNC, held, NAMES_STAT, 0u) == 0u &&
+               names_call(NAMES_REMOVE, file, 0u, 0u) == 0u,
+           "#5641 a finished asynchronous close makes sceIoRemove work again");
+
+    /* A rename takes the open descriptor along. */
+    expect(names_write(file, "kept"), "the rename fixture is made");
+    held = names_call(NAMES_OPEN, file, NAMES_RDONLY, 0u);
+    expect(held < 64u && names_rename(file, "ms0:/DIR/NEW.BIN") == 0u && names_write(file, "other") &&
+               names_call(NAMES_REMOVE, "ms0:/DIR/NEW.BIN", 0u, 0u) == DENIED &&
+               names_call(NAMES_REMOVE, file, 0u, 0u) == 0u,
+           "#5641 an open file that was renamed counts as open under its new name only");
+#ifndef _WIN32
+    /* On Windows the host decides whether a folder that holds an open file can move. */
+    expect(names_rename("ms0:/DIR", "ms0:/DIR2") == 0u &&
+               names_call(NAMES_REMOVE, "ms0:/DIR2/NEW.BIN", 0u, 0u) == DENIED,
+           "#5641 a file in a renamed folder counts as open under the folder's new name");
+    expect(names_fd_call(NAMES_CLOSE, held, 0u, 0u) == 0u &&
+               names_call(NAMES_REMOVE, "ms0:/DIR2/NEW.BIN", 0u, 0u) == 0u,
+           "#5641 and is removed once closed");
+    /* A renamed folder that lies deeper, and one whose name only starts like it. */
+    expect(names_call(NAMES_MKDIR, "ms0:/DIR2/SUB", 0777u, 0u) == 0u &&
+               names_call(NAMES_MKDIR, "ms0:/DIR2/SUBWAY", 0777u, 0u) == 0u &&
+               names_write("ms0:/DIR2/SUB/F.BIN", "in") && names_write("ms0:/DIR2/SUBWAY/F.BIN", "beside"),
+           "the deeper rename fixture is made");
+    held = names_call(NAMES_OPEN, "ms0:/DIR2/SUB/F.BIN", NAMES_RDONLY, 0u);
+    second = names_call(NAMES_OPEN, "ms0:/DIR2/SUBWAY/F.BIN", NAMES_RDONLY, 0u);
+    expect(held < 64u && second < 64u && names_rename("ms0:/DIR2/SUB", "MOVED") == 0u &&
+               names_call(NAMES_REMOVE, "ms0:/DIR2/MOVED/F.BIN", 0u, 0u) == DENIED,
+           "#5641 a file in a renamed folder that lies deeper counts as open under its new path");
+    expect(names_call(NAMES_REMOVE, "ms0:/DIR2/SUBWAY/F.BIN", 0u, 0u) == DENIED,
+           "#5641 a folder whose name starts like the renamed one keeps its open file");
+    expect(names_fd_call(NAMES_CLOSE, held, 0u, 0u) == 0u && names_fd_call(NAMES_CLOSE, second, 0u, 0u) == 0u &&
+               names_call(NAMES_REMOVE, "ms0:/DIR2/MOVED/F.BIN", 0u, 0u) == 0u &&
+               names_call(NAMES_REMOVE, "ms0:/DIR2/SUBWAY/F.BIN", 0u, 0u) == 0u,
+           "#5641 and both are removed once closed");
+    /* Two host files that differ only in case are two files. */
+    char host[512];
+    fd_host_path(host, sizeof(host), "ms0:/DIR2/twin.txt");
+    names_put_host(host, "lower");
+    fd_host_path(host, sizeof(host), "ms0:/DIR2/TWIN.TXT");
+    names_put_host(host, "upper");
+    if (names_spellings("ms0:/DIR2", "twin.txt") == 2) {
+        held = names_call(NAMES_OPEN, "ms0:/DIR2/twin.txt", NAMES_RDONLY, 0u);
+        expect(held < 64u && names_call(NAMES_REMOVE, "ms0:/DIR2/twin.txt", 0u, 0u) == DENIED &&
+                   names_call(NAMES_REMOVE, "ms0:/DIR2/TWIN.TXT", 0u, 0u) == 0u &&
+                   names_fd_call(NAMES_CLOSE, held, 0u, 0u) == 0u,
+               "#5641 only the spelling that is open is refused when the folder holds both");
+    }
+#else
+    expect(names_fd_call(NAMES_CLOSE, held, 0u, 0u) == 0u, "the renamed fixture closes");
+#endif
+    nk_platform_remove_tree(ms_root, NULL);
+    hle_test_env_restore("SR_MEMSTICK", saved_ms);
+    sr_hle_init();
+}
+
 /* Issue #334: ordinary sceIo* and savedata must share one canonical host
  * Memory Stick root and one path resolver. Fails before the unification (flat
  * fs/ vs hierarchical memstick/) and passes after. */
-extern uint32_t sr_savedata_execute(uint32_t param);
-
 static void test_ms0_unified_namespace(void) {
     enum {
         PARAM_ADDR = 0x08800000u,
@@ -48277,6 +48669,7 @@ static void test_saves_claims_record(void) {
     snprintf(host, sizeof(host), "%s/PSP/SAVEDATA/NKCLAIMASLOT0", ms_root);
     expect(claims_test_open("ms0:/PSP/COMMON/NKNEW.BIN", 0x602u) < 0x80000000u &&
                claims_test_open("ms0:/PSP/COMMON/OLD.BIN", 0x602u) < 0x80000000u &&
+               claims_test_open("ms0:/psp/common/old.bin", 0x602u) < 0x80000000u &&
                claims_test_open("ms0:/PSP/SAVEDATA/NKCLAIMASLOT0/EXTRA.BIN", 0x602u) < 0x80000000u &&
                claims_test_save("NKCLAIMA") == save_plain,
            "the reopen, the old file, the PSP/SAVEDATA file and the second SAVE succeed");
@@ -86724,6 +87117,8 @@ static int hle_selftest_main(int argc, char **argv) {
     test_fd_host_progress();
     test_main_function_exports_link_from_boot();
     test_umd_io_console_model();
+    test_ms0_letter_case_and_folder_rename();
+    test_ms0_remove_and_rmdir_results();
     test_ms0_unified_namespace();
 #ifdef _WIN32
     test_ms0_rename_open_handle();

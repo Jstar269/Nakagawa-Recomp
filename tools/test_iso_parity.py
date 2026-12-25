@@ -5811,6 +5811,60 @@ class PackageBuildFailureMessageTests(unittest.TestCase):
         self.assertEqual(rc, 2)
         self.assertEqual((events[-1]["stage"], events[-1]["status"]), ("compile", "FAIL"))
 
+    def test_a_planner_without_room_for_the_build_keeps_its_code(self) -> None:
+        """#5707: the player shows "Not enough disk space" only for the event's typed code."""
+        said = ("PACKAGE_DISK_FULL: Building this game needs about 1.5 GB of free space on D:, "
+                "and 100 MB is free.")
+        quoted = "a.c:1:2: error: #error PACKAGE_DISK_FULL: quoted\nmake: Error 2\n"
+        for number, (codegen_stage, stderr, code) in enumerate((
+                (False, f"note\n{said}\n", "PACKAGE_DISK_FULL"), (True, f"{said}\n", "PACKAGE_DISK_FULL"),
+                (False, quoted, None), (False, f"{said}\n{quoted}", None))):
+            with self.subTest(codegen_stage=codegen_stage, stderr=stderr):
+                disc_id = f"TEST0012{number}"
+                commands: list[list[str]] = []
+                extra = {"aot_stage_dir": self.temp_dir / f"{disc_id}-stage"} if codegen_stage else {}
+                rc, events, _log = self._build_with_a_planner(
+                    disc_id, self._recording_planner(commands, stderr=stderr), with_log=False,
+                    extra_args=extra)
+                self.assertEqual(rc, 2)
+                self.assertEqual(events[-1].get("code"), code)
+                if code:
+                    self.assertEqual(events[-1]["message"], said)
+                # Where the planner may put its folder, and where it notes it.
+                command = commands[0]
+                self.assertEqual(Path(command[command.index("--data-root") + 1]).name, f"user-{disc_id}")
+
+    @unittest.skipIf(os.name == "nt", "SKIP: Windows ends a stopped build without a signal")
+    def test_a_stopped_build_removes_the_planners_work_folder(self) -> None:
+        """#5707: Cancel sends SIGTERM, which ends the planner before it can clean up."""
+        import signal
+
+        from nk_core import plain_names
+
+        code = ("import os, sys, pathlib; sys.path.insert(0, sys.argv[1]); from nk_core import plain_names as p; "
+                "print(p.WORK_FOLDERS.new(pathlib.Path(sys.argv[2]), pathlib.Path(sys.argv[3])), flush=True); "
+                "os._exit(9)")
+        folders: list[Path] = []
+
+        def planner(command, **kwargs):
+            if _is_compiler_target_query(command):
+                return _REAL_SUBPROCESS_RUN(command, **kwargs)
+            made = _REAL_SUBPROCESS_RUN(
+                [sys.executable, "-c", code, str(Path(plain_names.__file__).parents[1]), str(self.temp_dir),
+                 command[command.index("--data-root") + 1]],
+                capture_output=True, text=True, check=False)
+            folders.append(Path(made.stdout.strip()))
+            self.assertTrue(folders[0].is_dir(), made.stderr)
+            os.kill(os.getpid(), signal.SIGTERM)
+            self.fail("the signal did not stop the build")
+
+        before = signal.getsignal(signal.SIGTERM)
+        with self.assertRaises(SystemExit) as stopped:
+            self._build_with_a_planner("TEST00130", planner, with_log=False)
+        self.assertEqual(stopped.exception.code, 128 + signal.SIGTERM)
+        self.assertFalse(folders[0].exists())
+        self.assertEqual(signal.getsignal(signal.SIGTERM), before)
+
     @contextlib.contextmanager
     def _a_linux_pc_with_only_the_installs_sdl3(self, library: bytes):
         """A Linux PC with no SDL3 of its own, running an install that carries one."""

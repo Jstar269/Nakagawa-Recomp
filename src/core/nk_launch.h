@@ -246,8 +246,9 @@ typedef struct {
        chose to start without folders that changed during its copy. At most once a start. */
     bool stick_move_restarted;
     /* When this start finished the first move: each save two old folders held with different
-       bytes, one line each, "<path on the stick>\t<old folder on the stick>\t<old folder kept
-       in Kept copies>", as many as fit; stick_kept_count counts all of them. Names only. */
+       bytes, one line each, "<path on the stick>\t<old folder on the stick>\t<old folder not
+       used>\t<its copy's folder in Kept copies>", as many as fit; stick_kept_count counts all of
+       them. Two old folders with equal copies share one folder there. Names only. */
     char stick_kept[2048];
     size_t stick_kept_count;
     char title_id[64];
@@ -596,6 +597,9 @@ bool nk_launch_adhoc_off_path(const char *boot_event_path, char *out, size_t out
 /* Test builds only: 0 stands for a platform whose game cannot hold the stick's lock
    (nk_platform_title_holds_launch_lock false), 1 for one that can, -1 asks the platform. */
 void nk_launch_test_set_title_holds_lock(int holds);
+/* Test builds only: fn runs just before the first move's second look at the old folders, which
+   follows a refused first check. NULL turns it off. */
+void nk_launch_test_set_before_second_look(void (*fn)(void *ctx), void *ctx);
 #endif
 
 #if defined(NK_PLAYER_STATE_TEST_SEAMS)

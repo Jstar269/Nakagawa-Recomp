@@ -850,6 +850,7 @@
     "PACKAGE_DISK_FULL": {
       "stage": "package",
       "in": [
+        "route",
         "player"
       ]
     },
@@ -1327,6 +1328,12 @@
         "report"
       ]
     },
+    "OLDER_SAVE_FOUND": {
+      "stage": "run",
+      "in": [
+        "player"
+      ]
+    },
     "PROCESS_SPAWN_FAILED": {
       "stage": "run",
       "in": [
@@ -1472,6 +1479,12 @@
         "player"
       ]
     },
+    "SAVES_LAYOUT_RECORD_MISSING": {
+      "stage": "run",
+      "in": [
+        "player"
+      ]
+    },
     "SAVES_MOVE_CANCELLED": {
       "stage": "run",
       "in": [
@@ -1497,6 +1510,12 @@
       ]
     },
     "SAVES_STICK_NOT_READY": {
+      "stage": "run",
+      "in": [
+        "player"
+      ]
+    },
+    "SAVES_STICK_NOT_WRITABLE": {
       "stage": "run",
       "in": [
         "player"

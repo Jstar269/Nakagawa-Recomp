@@ -141,6 +141,19 @@ typedef struct PlayerUiInboxJob {
     NkAndroidInboxReport report;
 } PlayerUiInboxJob;
 
+/* One look for saves an older Nakagawa wrote after the move (#5919). */
+typedef struct {
+    SDL_Thread *thread;
+    SDL_AtomicInt done;
+    SDL_AtomicInt cancel;
+#ifdef NK_PLAYER_UI_REGRESSION_TEST
+    SDL_AtomicInt asked;  /* the check asked whether to go on: it is at its first folder */
+    bool asked_reported;
+    uint32_t frames;      /* frames shown before the worker started */
+#endif
+    PlayerOlderSavesCheck check;
+} PlayerUiOlderSavesJob;
+
 struct PlayerUiNk {
     SDL_Window *window;     /* the launcher window: Settings reads its display's refresh rate */
     bool clock_held;        /* frames are drawn at held_clock_s, not the time of day (#2124) */
@@ -162,6 +175,7 @@ struct PlayerUiNk {
         unsigned file_serial;         /* the exported-file jobs this page already looked after */
         uint64_t next_ms;             /* when to look at the inbox again */
     } inbox_check;
+    PlayerUiOlderSavesJob *older_saves_job; /* the check running now, or NULL */
     NkUiViewport viewport;
     size_t library_page;
     int enhanced_tab;       /* session UI state; never serialized with player settings */
@@ -208,6 +222,7 @@ struct PlayerUiNk {
        is wiped as soon as the form's page closes or SIGN IN takes it, and at exit. */
     PlayerUiSignInForm ra_form;
     char status_text[PLAYER_UI_TITLE_CAP][256];
+    char older_save_text[PLAYER_UI_TITLE_CAP][192];
     const char *image_labels[PLAYER_UI_TITLE_CAP];
     char library_page_label[64];
     char flow_title[NK_MAX_TITLE_LEN + NK_MAX_DISC_ID_LEN + 16];
@@ -351,6 +366,7 @@ struct PlayerUiNk {
     NkUiId saves_focus;                 /* focus to give next frame, or 0 */
     bool saves_waiting_pick;            /* Add a save opened the folder picker */
     bool saves_has;
+    bool saves_part_unread;
     uint64_t saves_bytes;
     PlayerSaveBackup saves_list[PLAYER_UI_SAVES_LIST_CAP];
     size_t saves_list_count;
@@ -365,6 +381,7 @@ struct PlayerUiNk {
     char saves_ask_name[72];
     bool saves_ask_other_name;          /* the save's foreign name was confirmed (#2744) */
     PlayerSavesPlace saves_place;
+    bool saves_record_missing;  /* a shared stick without its record: nothing is offered (#5943) */
     char saves_unit_text[PLAYER_UI_SAVES_UNIT_CAP][NK_MAX_PATH + 64];
     const char *saves_units[PLAYER_UI_SAVES_UNIT_CAP];
     size_t saves_unit_count;
@@ -851,6 +868,7 @@ void player_ui_nk_destroy(PlayerUiNk *player) {
         SDL_WaitThread(player->inbox_check.job->thread, NULL);
         free(player->inbox_check.job);
     }
+    player_ui_nk_stop_older_saves(player);
     player_ui_sign_in_wipe(&player->ra_form);
     /* The editor's buffer may still hold a password typed into it. */
     {
@@ -3182,6 +3200,7 @@ static void player_ui_saves_reload(PlayerUiNk *player, const PlayerApp *app, int
     PlayerSaveUnitSummary summary;
     size_t listed;
     player->saves_has = false;
+    player->saves_part_unread = false;
     player->saves_bytes = 0u;
     player->saves_unit_count = 0u;
     player->saves_units_more = 0u;
@@ -3192,6 +3211,7 @@ static void player_ui_saves_reload(PlayerUiNk *player, const PlayerApp *app, int
     /* A READY shared stick (#2744): the game's saves are its units there. */
     listed = player_app_list_save_units(app, index, units, PLAYER_UI_SAVES_UNIT_CAP, &summary);
     player->saves_place = summary.place;
+    player->saves_record_missing = summary.record_missing;
     if (summary.place == PLAYER_SAVES_SHARED_STICK) {
         for (size_t i = 0u; i < listed; ++i) {
             char size[24];
@@ -3223,6 +3243,7 @@ static void player_ui_saves_reload(PlayerUiNk *player, const PlayerApp *app, int
             player->saves_has = true;
             player->saves_bytes = summary.bytes;
         }
+        player->saves_part_unread = summary.part_unread || summary.problem[0] != '\0';
         /* The game's kept copies from the first move, under their own heading. */
         size_t kept_total = 0u;
         player->saves_kept_count = player_app_list_kept_copies(
@@ -3232,6 +3253,7 @@ static void player_ui_saves_reload(PlayerUiNk *player, const PlayerApp *app, int
         player->saves_kept_more = kept_total > player->saves_kept_count
             ? kept_total - player->saves_kept_count : 0u;
     } else if (summary.place == PLAYER_SAVES_REFUSED) {
+        player->saves_part_unread = true;
         if (summary.problem_kind != PLAYER_SAVE_UNITS_PROBLEM_OTHER &&
             summary.recovery_path[0] != '\0') {
             const char *format = NK_UI_STR(REMOVE_SAVES_RECOVERY_UNKNOWN_FORMAT);
@@ -3241,14 +3263,18 @@ static void player_ui_saves_reload(PlayerUiNk *player, const PlayerApp *app, int
                 format = NK_UI_STR(REMOVE_SAVES_RECOVERY_SHARED_FORMAT);
             (void)snprintf(player->saves_units_problem, sizeof(player->saves_units_problem),
                            format, summary.recovery_path);
+        } else if (summary.record_missing &&
+                   nk_platform_get_path(NK_PATH_SAVES, folder, sizeof(folder))) {
+            (void)snprintf(player->saves_units_problem, sizeof(player->saves_units_problem),
+                           NK_UI_STR(REMOVE_SAVES_RECORD_MISSING_FORMAT), folder);
         } else {
             (void)snprintf(player->saves_units_problem, sizeof(player->saves_units_problem),
                            NK_UI_STR(REMOVE_SAVES_UNITS_PROBLEM_FORMAT), summary.problem);
         }
-    } else if (player_app_save_folder(&app->games[index], folder, sizeof(folder)) &&
-               !nk_platform_path_missing(folder) && nk_platform_tree_size(folder, NULL, &bytes) &&
-               bytes > 0u) {
-        player->saves_has = true;
+    } else if (player_app_save_folder(&app->games[index], folder, sizeof(folder))) {
+        /* Back up stays on for a folder that was not read whole: it names the save it can't read. */
+        player->saves_part_unread = !player_app_measure_saves(folder, &bytes);
+        player->saves_has = bytes > 0u || player->saves_part_unread;
         player->saves_bytes = bytes;
     }
     NkMemstickCollisionResult offer = player_app_bring_in_offer(app, index, &player->saves_bring_in);
@@ -3310,6 +3336,7 @@ static void player_ui_saves_status(PlayerUiNk *player, PlayerUiNoteKind kind, co
 }
 
 static NkUiId player_ui_saves_initial_focus(const PlayerUiNk *player) {
+    if (player->saves_record_missing) return PLAYER_UI_ID_SAVES_BACK;
     if (player->saves_bring_in.name[0]) return PLAYER_UI_ID_SAVES_BRING_IN;
     return player->saves_has ? PLAYER_UI_ID_SAVES_BACK_UP : PLAYER_UI_ID_SAVES_ADD;
 }
@@ -3655,6 +3682,7 @@ static void player_ui_saves_add(PlayerUiNk *player, PlayerApp *app, int index,
     added[0] = '\0';
     error[0] = '\0';
     player_app_save_stamp_now(stamp, sizeof(stamp));
+    player_ui_nk_stop_older_saves(player);
     result = player_app_add_save(app, index, picked, replace, other_name, stamp, added,
                                  sizeof(added), error, sizeof(error));
     if (result == PLAYER_SAVES_EXISTS || result == PLAYER_SAVES_ASK_NAME) {
@@ -3696,11 +3724,12 @@ static void player_ui_saves_add(PlayerUiNk *player, PlayerApp *app, int index,
 /* One Saves dialog control. Back up and Restore run here, on this frame. */
 static void player_ui_saves_bring_in(PlayerUiNk *player, PlayerApp *app, int index) {
     NkMemstickPlanUnit selected = player->saves_bring_in;
+    player_ui_nk_stop_older_saves(player);
     NkMemstickCollisionResult result = player_app_bring_in(app, index, &selected);
     char text[sizeof(player->saves_status)];
     player->saves_ask = PLAYER_UI_SAVES_ASK_NONE;
     /* A save brought in is no longer one the library marks (#4585). */
-    if (result == NK_MEMSTICK_COLLISION_COPIED) player_app_check_older_saves(app, false);
+    if (result == NK_MEMSTICK_COLLISION_COPIED) player_app_recheck_older_save(app, index);
     player_ui_saves_reload(player, app, index);
     player->saves_focus = player_ui_saves_initial_focus(player);
     if (result == NK_MEMSTICK_COLLISION_COPIED) {
@@ -3729,7 +3758,7 @@ static void player_ui_saves_op(PlayerUiNk *player, PlayerApp *app, int index, un
     char error[NK_MAX_PATH + 160];
     char text[sizeof(player->saves_status)];
     PlayerSavesResult result;
-    bool blocked = player_app_saves_blocker(app, index) != NULL;
+    bool blocked = player_app_saves_blocker(app, index) != NULL || player->saves_record_missing;
     error[0] = '\0';
     if (op == PLAYER_UI_SAVES_OPEN_FOLDER) {
         if (out_action != NULL) {
@@ -3819,6 +3848,7 @@ static void player_ui_saves_op(PlayerUiNk *player, PlayerApp *app, int index, un
         bool on_stick = player->saves_place == PLAYER_SAVES_SHARED_STICK;
         kept[0] = '\0';
         player_app_save_stamp_now(stamp, sizeof(stamp));
+        player_ui_nk_stop_older_saves(player);
         result = player_app_restore_saves(app, index, path, stamp, kept, sizeof(kept), error,
                                           sizeof(error));
         player->saves_first = 0u;
@@ -4796,6 +4826,94 @@ void player_ui_nk_update_inbox(PlayerUiNk *player, const PlayerApp *app) {
     player->inbox_check.job = job;
 }
 
+/* On the worker: whether to stop, asked before each folder and each block of a file. */
+static bool player_ui_older_saves_cancelled(void *user) {
+    PlayerUiOlderSavesJob *job = (PlayerUiOlderSavesJob *)user;
+#ifdef NK_PLAYER_UI_REGRESSION_TEST
+    if (!SDL_SetAtomicInt(&job->asked, 1) && getenv("NK_UI_TEST_HOLD_OLDER_SAVES") != NULL) {
+        /* Held at its first folder until the player stops it, as on a very slow disk. */
+        while (!SDL_GetAtomicInt(&job->cancel)) SDL_Delay(5u);
+    }
+#endif
+    return SDL_GetAtomicInt(&job->cancel) != 0;
+}
+
+static int SDLCALL player_ui_older_saves_worker(void *userdata) {
+    PlayerUiOlderSavesJob *job = (PlayerUiOlderSavesJob *)userdata;
+    SDL_Event event;
+    player_older_saves_check_run(&job->check);
+    SDL_SetAtomicInt(&job->done, 1);
+    /* An idle launcher waits for an event. This one only wakes it: `job` may be gone by then. */
+    SDL_zero(event);
+    event.type = SDL_EVENT_USER;
+    event.user.code = -1;
+    (void)SDL_PushEvent(&event);
+    return 0;
+}
+
+#ifdef NK_PLAYER_UI_REGRESSION_TEST
+/* From the UI thread, so the line never lands inside another. */
+static void player_ui_older_saves_report(PlayerUiOlderSavesJob *job) {
+    if (job->asked_reported || !SDL_GetAtomicInt(&job->asked)) return;
+    job->asked_reported = true;
+    printf("[PLAYER_UI_TEST] older_saves reading frames=%u\n", (unsigned)job->frames);
+}
+#endif
+
+void player_ui_nk_stop_older_saves(PlayerUiNk *player) {
+    PlayerUiOlderSavesJob *job = player ? player->older_saves_job : NULL;
+    if (!job) return;
+    SDL_SetAtomicInt(&job->cancel, 1);
+    SDL_WaitThread(job->thread, NULL);
+#ifdef NK_PLAYER_UI_REGRESSION_TEST
+    player_ui_older_saves_report(job);
+    printf("[PLAYER_UI_TEST] older_saves stopped\n");
+#endif
+    player_older_saves_check_release(&job->check);
+    free(job);
+    player->older_saves_job = NULL;
+}
+
+void player_ui_nk_update_older_saves(PlayerUiNk *player, PlayerApp *app) {
+    if (!player || !app) return;
+    PlayerUiOlderSavesJob *job = player->older_saves_job;
+    if (job) {
+#ifdef NK_PLAYER_UI_REGRESSION_TEST
+        player_ui_older_saves_report(job);
+#endif
+        if (!SDL_GetAtomicInt(&job->done)) return;
+        SDL_WaitThread(job->thread, NULL);
+#ifdef NK_PLAYER_UI_REGRESSION_TEST
+        player_ui_older_saves_report(job);
+#endif
+        player_app_older_saves_check_finish(app, &job->check, !app->older_saves_announced);
+#ifdef NK_PLAYER_UI_REGRESSION_TEST
+        printf("[PLAYER_UI_TEST] older_saves found=%u\n", (unsigned)app->older_save_count);
+#endif
+        free(job);
+        player->older_saves_job = NULL;
+        player_ui_nk_request_present(player);
+    }
+    if (!player_app_older_saves_check_due(app, player->presented_count)) return;
+    job = (PlayerUiOlderSavesJob *)calloc(1, sizeof(*job));
+    if (!job) return;
+    job->check.stop = player_ui_older_saves_cancelled;
+    job->check.stop_context = job;
+#ifdef NK_PLAYER_UI_REGRESSION_TEST
+    job->frames = player->presented_count;
+#endif
+    job->thread = SDL_CreateThread(player_ui_older_saves_worker, NULL, job);
+    if (!job->thread) {
+        /* Without a worker the look runs once here, as it did before the window opened. */
+        fprintf(stderr, "[PLAYER] The check for older saves has no worker (%s); checking now.\n",
+                SDL_GetError());
+        free(job);
+        player_app_check_older_saves(app, !app->older_saves_announced);
+        return;
+    }
+    player->older_saves_job = job;
+}
+
 /* Only the live launch gate can offer Import. A worker result explains a
    missing copy, but cannot authorize one after either record disappears. */
 static NkInboxCopy player_ui_inbox_copy(const PlayerUiNk *player, const GameRecord *game,
@@ -4971,20 +5089,25 @@ static PlayerUiPrimaryAction player_ui_fill_title(PlayerUiNk *player,
         out->rebuild_offered = rebuild.can_rebuild && package_ready && !app->launch_pending &&
                                !app->is_game_running && !app->build_session.is_building;
     }
-    /* An older Nakagawa saved to this game's old folder after the move (#4585): the card
-       says so, with the date, until the save is brought in. A stop below says more. */
-    const PlayerOlderSave *older_save = starting || running || older
+    /* An older Nakagawa saved to this game's old folder after the move (#4585): said with the
+       date until the save is brought in, whatever the game's build says (#5919). It has its own
+       text, so no sentence about the build ever stands under its heading. The library card has
+       room for one status: the save, because playing on from the wrong one can't be undone. */
+    const PlayerOlderSave *older_save = starting || running
         ? NULL : player_app_older_save(app, index);
     char older_date[64];
+    out->older_save_detail = NULL;
     if (older_save && player_app_save_date_text(older_save->saved_at, older_date,
                                                 sizeof(older_date))) {
-        out->library_status = NK_UI_STR(ADAPTER_LIBRARY_OLDER_SAVE);
-        out->status_rgba = PLAYER_UI_WARNING;
-        out->status_marker = "▲";
-        int n = snprintf(player->status_text[index], sizeof(player->status_text[index]),
-                         NK_UI_STR(ADAPTER_LIBRARY_OLDER_SAVE_DETAIL), older_date);
-        out->library_status_detail = n > 0 && (size_t)n < sizeof(player->status_text[index])
-            ? player->status_text[index] : NK_UI_STR(ADAPTER_LIBRARY_OLDER_SAVE);
+        (void)snprintf(player->older_save_text[index], sizeof(player->older_save_text[index]),
+                       NK_UI_STR(ADAPTER_LIBRARY_OLDER_SAVE_DETAIL), older_date);
+        out->older_save_detail = player->older_save_text[index];
+        if (!on_title_page) {
+            out->library_status = NK_UI_STR(ADAPTER_LIBRARY_OLDER_SAVE);
+            out->status_rgba = PLAYER_UI_WARNING;
+            out->status_marker = "▲";
+            out->library_status_detail = out->older_save_detail;
+        }
     }
     if (on_title_page && out->package_state == PLAYER_UI_PACKAGE_READY &&
         !older && game->last_startup_stop[0]) {
@@ -6898,6 +7021,7 @@ bool player_ui_nk_render(PlayerUiNk *player, PlayerApp *app,
             model.host = nk_platform_host_kind();
             model.has_saves = player->saves_has;
             model.saves_bytes = player->saves_bytes;
+            model.saves_part_unread = player->saves_part_unread;
             model.rows = player->saves_rows;
             model.row_count = player_ui_saves_page_rows(player);
             model.first_row = player->saves_first;
@@ -6922,6 +7046,7 @@ bool player_ui_nk_render(PlayerUiNk *player, PlayerApp *app,
                 model.kept_more = player->saves_kept_more;
             }
             model.units_problem = player->saves_units_problem;
+            model.unusable = player->saves_record_missing;
             model.status = player->saves_status;
             model.status_kind = player->saves_status_kind;
             model.blocked = blocked;

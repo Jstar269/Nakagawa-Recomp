@@ -2797,8 +2797,40 @@ static uint32_t io_open_trunc_boundary(const char *path) {
     return 0x80010086u;
 }
 
-/* Whether the directory that would hold host file hp exists. */
-static int io_host_parent_dir_exists(const char *hp) {
+/* Whether nothing answers to Memory Stick path `path` (hp, its joined host path), and whether the
+ * directory that would hold it exists. The POSIX backend asks its contained walk, so that both
+ * agree with the open about letter case. */
+#ifdef SR_CD_BACKEND_POSIX_AT
+static int io_memstick_path_missing(const char *path, const char *hp) {
+    (void)hp;
+    char rel[SR_CD_REL_MAX], spelled[SR_CD_REL_MAX];
+    sr_cd_root root;
+    if (ms0_posix_guest_relpath(path, rel, sizeof(rel)) != SR_CD_OK ||
+        ms0_posix_root_open(&root) != SR_CD_OK) return 0;
+    const sr_cd_status st = sr_cd_spell(&root, rel, spelled);
+    sr_cd_root_close(&root);
+    return st == SR_CD_NOT_FOUND;
+}
+
+static int io_memstick_parent_exists(const char *path, const char *hp) {
+    (void)hp;
+    char rel[SR_CD_REL_MAX], parent[SR_CD_REL_MAX], leaf[SR_CD_NAME_MAX];
+    sr_cd_root root;
+    if (ms0_posix_guest_relpath(path, rel, sizeof(rel)) != SR_CD_OK ||
+        !sr_cd_rel_split(rel, parent, sizeof(parent), leaf, sizeof(leaf)) ||
+        ms0_posix_root_open(&root) != SR_CD_OK) return 0;
+    const int exists = !parent[0] || sr_cd_dir_is_contained(&root, parent) == SR_CD_OK;
+    sr_cd_root_close(&root);
+    return exists;
+}
+#else
+static int io_memstick_path_missing(const char *path, const char *hp) {
+    (void)path;
+    return nk_platform_path_missing(hp);
+}
+
+static int io_memstick_parent_exists(const char *path, const char *hp) {
+    (void)path;
     char parent[1024];
     size_t len = strlen(hp);
     if (len >= sizeof(parent)) return 0;
@@ -2810,6 +2842,7 @@ static int io_host_parent_dir_exists(const char *hp) {
     *cut = '\0';
     return nk_platform_dir_exists(parent);
 }
+#endif
 
 #ifdef SR_HLE_THREAD_SELFTEST
 /* Test-only seam: runs once between sceIoOpen's failed first try on a Memory Stick file and what
@@ -2945,7 +2978,7 @@ static uint32_t h_io_open_path_stock(const char *path, uint32_t flags, int force
         /* A create that makes a new Memory Stick file goes into the saves claims record once
          * the open succeeds; opening a file that exists adds nothing. */
         const int claims_new_file = memstick_device && creating && hp && claims_active() &&
-                                    nk_platform_path_missing(hp);
+                                    io_memstick_path_missing(path, hp);
 #ifdef _WIN32
         FILE *fp = hp ? ms0_fopen_existence_utf8(hp, mode, existence) : NULL;
         if (!fp) io_open_missed();
@@ -2989,7 +3022,7 @@ static uint32_t h_io_open_path_stock(const char *path, uint32_t flags, int force
 #else
             const int missing = !found && hp && open_status == SR_CD_NOT_FOUND;
 #endif
-            const int parent_exists = missing && io_host_parent_dir_exists(hp);
+            const int parent_exists = missing && io_memstick_parent_exists(path, hp);
             free(hp);
             memset(&s_fds[slot], 0, sizeof(s_fds[slot]));
             if (answer == ANSWER_EXCLUSIVE) {
