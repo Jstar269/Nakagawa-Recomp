@@ -777,7 +777,7 @@ static PlayerUiAction draw_settings_case(NkUi *ui, FlowCase which) {
         settings.render_scale_value = title ? "Library (2x)" : NULL;
         if (which == FLOW_SETTINGS_ACE_TITLE_HELD) {
             settings.render_scale_value = "3x (held)";
-            settings.render_scale_note = NK_UI_STR(SETTINGS_PRESET_HELD);
+            settings.render_scale_note = NK_UI_STR(SETTINGS_TITLE_RENDER_SCALE_HELD);
         }
         settings.texpack_chosen = false;
         settings.texpack_value =
@@ -5864,6 +5864,23 @@ static void test_settings_pages(void) {
                                        g_enhanced_preset_note, true),
                   message);
         }
+        /* Performance mode's note takes its place (#5339): whole too, down to the narrow layout. */
+        g_enhanced_preset_note = NK_UI_STR(SETTINGS_PRESET_HELD);
+        static const struct { int w; int h; int text; } held_views[] = {
+            {1280, 720, 100}, {960, 540, 100}, {800, 480, 100}, {640, 480, 100},
+            {1280, 720, 150}, {960, 540, 150}, {800, 480, 150}, {640, 480, 150}};
+        for (size_t v = 0u; v < sizeof(held_views) / sizeof(held_views[0]); ++v) {
+            char message[160];
+            g_flow_text_size_pct = held_views[v].text;
+            (void)snprintf(message, sizeof(message),
+                           "a preset held by Performance mode shows its whole note at %d x %d, "
+                           "%d%% text", held_views[v].w, held_views[v].h, held_views[v].text);
+            CHECK(enhanced_panel_reads(FLOW_SETTINGS_ACE, held_views[v].w, held_views[v].h,
+                                       "Graphics preset", "Ultra",
+                                       NK_UI_STR(SETTINGS_ENHANCED_PRESET_EXPLANATION),
+                                       g_enhanced_preset_note, true),
+                  message);
+        }
         g_flow_text_size_pct = saved_text;
     }
     {
@@ -6292,7 +6309,7 @@ static void test_settings_pages(void) {
                 CHECK(enhanced_panel_reads(FLOW_SETTINGS_ACE_TITLE_HELD, views[v].w, views[v].h,
                                            "Render scale", "3x (held)",
                                            NK_UI_STR(SETTINGS_TITLE_RENDER_SCALE_EXPLANATION),
-                                           NK_UI_STR(SETTINGS_PRESET_HELD), true),
+                                           NK_UI_STR(SETTINGS_TITLE_RENDER_SCALE_HELD), true),
                       message);
             }
             g_flow_text_size_pct = saved_text;
