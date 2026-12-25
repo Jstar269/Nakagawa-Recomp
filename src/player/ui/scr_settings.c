@@ -1817,8 +1817,9 @@ static bool settings_enhanced_detail_changed(NkUi *ui, const SettingsEnhancedDet
 
 /* Where the panel's column is scrolled this frame. A new option shows from the top. Page Up
    and Page Down (the pad's triggers) move it a column less one line, as on the developer log,
-   so a line carries over; the wheel and a drag scroll it as any scroll container. Focus stays
-   on the row: the panel is read, never focused. */
+   so a line carries over; the wheel and a drag scroll it as any scroll container. A press
+   before the column is first laid out is dropped. Focus stays on the row: the panel is read,
+   never focused. */
 static void settings_enhanced_detail_scroll(NkUi *ui, const SettingsEnhancedDetail *detail,
                                             float line) {
     const bool fresh = settings_enhanced_detail_changed(ui, detail);
@@ -1835,7 +1836,7 @@ static void settings_enhanced_detail_scroll(NkUi *ui, const SettingsEnhancedDeta
         offset += page == NK_UI_DIR_RIGHT ? step : -step;
     }
     if (known && offset > state.max_offset) offset = state.max_offset;
-    if (offset < 0.0f) offset = 0.0f;
+    if (!known || offset < 0.0f) offset = 0.0f;
     if (fresh || fabsf(offset - start) >= 0.5f) {
         nk_ui_scroll_to(ui, SET_ID_ENHANCED_DETAIL_BODY, offset);
     }
@@ -2865,6 +2866,7 @@ static void settings_online_play_keep_focus_in_view(NkUi *ui, const char *const 
    buttons hold the focus, and focus on a control outside the box never moves it (#4756). Page Up
    and Page Down (the pad's triggers) scroll it a view less one line, so all of it can be read by
    keyboard or controller before choosing; the wheel, a drag and touch scroll it as any card does.
+   A press before the box is first laid out is dropped: the card opens at its first line.
    Returns whether it scrolls, so the card can say how. */
 static bool settings_card_scroll(NkUi *ui, NkUiId scroller) {
     NkUiTextStyle body = nk_ui_type(NK_UI_TYPE_BODY_S, 0u);
@@ -2880,7 +2882,7 @@ static bool settings_card_scroll(NkUi *ui, NkUiId scroller) {
     }
     if (known && offset > state.max_offset) offset = state.max_offset;
     if (offset < 0.0f) offset = 0.0f;
-    if (fabsf(offset - start) >= 0.5f) nk_ui_scroll_to(ui, scroller, offset);
+    if (known && fabsf(offset - start) >= 0.5f) nk_ui_scroll_to(ui, scroller, offset);
     return known && state.max_offset > 0.5f;
 }
 

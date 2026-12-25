@@ -13316,6 +13316,71 @@ static void test_error_card_hint_shows_whole(void) {
     g_flow_text_size_pct = 100;
 }
 
+/* A Page key (or a pad's trigger) pressed before a card's first layout does not scroll it: the
+   card opens at its first line. The press can reach a card's first frame, as the press that
+   opened it and this one can come between the same two frames. Failing before: the press was
+   kept as the place the box opens at, one line down: the error card's Details, the consent
+   cards' text and the Settings > Enhanced panel, with the option it showed last or another. */
+static void test_page_key_before_the_first_layout(void) {
+    static const struct {
+        FlowCase which;
+        NkUiId scroller;
+        NkUiId last;  /* focused on the visit before; 0 for the card's own */
+        NkUiId focus; /* focused as the card opens again; 0 for the card's own */
+        const char *name;
+    } cards[] = {
+        {FLOW_ERROR_REASON_2047, FLOW_ID_DETAILS + 4u, 0u, 0u, "the error card's Details"},
+        {FLOW_SETTINGS_ONLINE_PLAY_CARD, PLAYER_UI_ID_ONLINE_PLAY_CONSENT_TEXT, 0u, 0u,
+         "the Online play card's text"},
+        {FLOW_SETTINGS_ACE, PLAYER_UI_ID_ENHANCED_DETAIL_BODY,
+         PLAYER_UI_ID_ENHANCED_PART(PLAYER_PART_FILTERING),
+         PLAYER_UI_ID_ENHANCED_PART(PLAYER_PART_FILTERING),
+         "the Settings > Enhanced panel, on the same option"},
+        {FLOW_SETTINGS_ACE, PLAYER_UI_ID_ENHANCED_DETAIL_BODY,
+         PLAYER_UI_ID_ENHANCED_PART(PLAYER_PART_TEXSCALE),
+         PLAYER_UI_ID_ENHANCED_PART(PLAYER_PART_FILTERING),
+         "the Settings > Enhanced panel, on another option"}
+    };
+    const int saved_tab = g_enhanced_tab;
+    const NkUiId saved_focus = g_enhanced_focus_id;
+    const int saved_text = g_flow_text_size_pct;
+    g_flow_text_size_pct = 150;
+    enhanced_panel_case_set(3); /* a description taller than the panel in every window */
+    for (size_t c = 0u; c < sizeof(cards) / sizeof(cards[0]); ++c) {
+        NkUi *ui = NULL;
+        NkUiScrollState state;
+        char what[200];
+        memset(&state, 0, sizeof(state));
+        /* The card once, then another screen, so that its box is laid out afresh. */
+        (void)flow_case_layout(cards[c].which, 960, 540, &ui);
+        if (ui != NULL) {
+            if (cards[c].last != 0u) nk_ui_focus(ui, cards[c].last);
+            (void)flow_case_redraw(ui, cards[c].which, 960, 540);
+            (void)flow_case_redraw(ui, FLOW_SETTINGS_ONLINE_PLAY, 960, 540);
+            if (cards[c].focus != 0u) nk_ui_focus(ui, cards[c].focus);
+            (void)snprintf(what, sizeof(what), "%s: not laid out before the press", cards[c].name);
+            CHECK(!nk_ui_scroll_state(ui, cards[c].scroller, &state), what);
+            enhanced_push(ui, NK_UI_EV_PAGE, NK_UI_DIR_RIGHT, 0.0f, 0.0f);
+            (void)flow_case_redraw(ui, cards[c].which, 960, 540);
+        }
+        (void)snprintf(what, sizeof(what),
+                       "%s opens at its first line after a Page key pressed before its first "
+                       "layout", cards[c].name);
+        CHECK(ui != NULL && nk_ui_scroll_state(ui, cards[c].scroller, &state) &&
+                  state.max_offset > 0.5f && state.offset < 0.5f,
+              what);
+        if (!(state.max_offset > 0.5f && state.offset < 0.5f)) {
+            fprintf(stderr, "  %s: offset %.1f of %.1f\n", cards[c].name, (double)state.offset,
+                    (double)state.max_offset);
+        }
+        if (ui != NULL) nk_ui_destroy(ui);
+    }
+    enhanced_panel_case_set(-1);
+    g_enhanced_tab = saved_tab;
+    g_enhanced_focus_id = saved_focus;
+    g_flow_text_size_pct = saved_text;
+}
+
 static void test_screen_actions(void) {
     PlayerUiLibraryModel library;
     PlayerUiTitleModel detail;
@@ -22244,6 +22309,7 @@ int main(int argc, char **argv) {
     test_error_card_details_take_the_room();
     test_error_card_focus_ring_settles();
     test_error_card_hint_shows_whole();
+    test_page_key_before_the_first_layout();
     test_every_screen_fits_the_window();
     test_tall_title_page_scrolls();
     test_page_scroll_bar();
