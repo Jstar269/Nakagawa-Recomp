@@ -1200,6 +1200,13 @@ int main(int argc, char **argv) {
         printf("name=%s\n%s\nimported=%d\n", name, error, ok);
         return 0;
     }
+    if (strcmp(argv[1], "name") == 0) {   /* one of a game's own files, before it is copied (#4871) */
+        char name[64] = "the last document";
+        const bool named = player_host_document_name(argv[3], name, sizeof name);
+        if (s_pending || s_frames) { puts("left an exception or a local frame"); return 3; }
+        printf("named=%d\n", named);
+        return 0;
+    }
     const char *const args[] = { "/program", argv[4], argv[5], NULL };
     const char *const vars[] = { argv[6], argv[7], NULL };
     const bool started = android_start_title(&env, argv[3], args, vars, argv[8], argv[9], "P=pid", "E=exit");
@@ -2509,8 +2516,8 @@ class AndroidAppContractTests(unittest.TestCase):
         with tempfile.TemporaryDirectory(prefix="nk-java-text-") as tmp:
             program = self._build_java_text(Path(tmp))
 
-            def run(fail_at: int, uri: str | bytes) -> list[str]:
-                ran = subprocess.run([str(program), "document", str(fail_at), uri], stdout=subprocess.PIPE,
+            def run(fail_at: int, uri: str | bytes, what: str = "document") -> list[str]:
+                ran = subprocess.run([str(program), what, str(fail_at), uri], stdout=subprocess.PIPE,
                                      timeout=60, check=True)
                 return ran.stdout.decode("utf-8", "replace").splitlines()
 
@@ -2524,6 +2531,10 @@ class AndroidAppContractTests(unittest.TestCase):
             self.assertEqual(run(2, "content://a/b"), [
                 "NK_JAVA_TEXT_REFUSED the document address: no memory for the Java string", "name=",
                 "Nakagawa could not open the picked file (not enough memory).", "imported=0"])
+            # A picked game file's name is asked for first, with the same address (#4871).
+            self.assertEqual(run(0, "content://a/b", "name"), ["document(a.iso, 42)", "named=1"])
+            self.assertEqual(run(0, b"content://a/\xff", "name"), [
+                "NK_JAVA_TEXT_REFUSED the document address: not valid UTF-8", "named=0"])
 
     @unittest.skipUnless(sys.platform.startswith("linux") and shutil.which("cc"), "needs a Linux C compiler")
     def test_a_launch_reaches_java_whole_or_not_at_all(self) -> None:
