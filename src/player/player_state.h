@@ -837,6 +837,8 @@ typedef enum {
     PLAYER_ERROR_RETRY_NONE = 0,
     PLAYER_ERROR_RETRY_RESTART_GAME,  /* "Restart game": launch subject_disc_id again */
     PLAYER_ERROR_RETRY_BUILD,         /* "Try again": build subject_disc_id again */
+    PLAYER_ERROR_RETRY_QUEUE,         /* "Try again": resume the build queue, whose build of
+                                         subject_disc_id could not start */
     PLAYER_ERROR_RETRY_DELETE_KEPT,   /* "Delete kept copy": delete what the import of the
                                          program subject_disc_id kept after it left the
                                          library (player_app_delete_kept_homebrew) */
@@ -1213,12 +1215,15 @@ typedef struct {
  * "pending", "done", "missing_disc" or "failed", and a title whose build was
  * running when the player closed is saved as "pending" and starts again.
  * Schema 1 had no kind: every title in it is a rebuild, and the next save
- * writes schema 3. Schema 3 adds an optional "variant" for pinned rebuilds.
+ * writes schema 3. Schema 3 adds an optional "variant" for pinned rebuilds. An
+ * entry without one (always so in schemas 1 and 2) follows PLAY.
  * A queue with an image selection uses schema 4 and a hexadecimal "image" key.
- * Without it (including schemas 1 and 2), follow PLAY. A file with another
- * format or an unknown member is not resumed. A file with a newer schema_version is not resumed and never
- * replaced or removed: this player's queue then lasts until it closes. The
- * file goes once nothing is pending.
+ * Schema 5, written only when it is needed, lets a "build" have a "variant" too: a
+ * game's first build of one version beside another version of it in the queue.
+ * A file with another format or an unknown member is not resumed. A file with a
+ * newer schema_version is not resumed and never replaced or removed: this
+ * player's queue then lasts until it closes. The file goes once nothing is
+ * pending.
  *
  * The queue screen's Pause lives beside it in rebuild-queue-paused, a marker
  * whose presence alone means "paused" (its bytes are never read).
@@ -1227,7 +1232,8 @@ typedef struct {
  * beside it is stale (an older player finished the queue) and goes at start. */
 #define PLAYER_REBUILD_QUEUE_FORMAT "nakagawa-rebuild-queue"
 #define PLAYER_REBUILD_QUEUE_VARIANT_SCHEMA_VERSION 3
-#define PLAYER_REBUILD_QUEUE_SCHEMA_VERSION 4
+#define PLAYER_REBUILD_QUEUE_IMAGE_SCHEMA_VERSION 4
+#define PLAYER_REBUILD_QUEUE_SCHEMA_VERSION 5
 #define PLAYER_REBUILD_QUEUE_FILE "rebuild-queue.json"
 #define PLAYER_REBUILD_QUEUE_PAUSED_FILE "rebuild-queue-paused"
 
@@ -1243,6 +1249,9 @@ typedef struct {
     /* Setup keeps the screen until the library returns. Keep its queued start
        error separate from any error setup itself needs to show. Session only. */
     ErrorState deferred_start_error;
+    /* The next build has to ask for the build tools download, and a disc is being set up:
+       nothing starts until the library shows. Session only. */
+    bool tools_after_setup;
     /* The person paused it (the queue screen's Pause): the build that runs
        finishes, and no next one starts until Resume. Saved as the
        rebuild-queue-paused marker, so it stays paused after a restart; Add to

@@ -591,8 +591,12 @@ What the player does (it suggests a rebuild and never forces one):
   so, and Add to queue or Rebuild all add games without resuming it. The queue
   also pauses by itself, with Resume, when a build could not start for a reason
   outside its game. If you are adding another game when a queued build cannot start, setup stays on screen.
-  If that build would have opened an error card, the card appears when you return to the Library. The build
+  If that build would have opened an error card, the card appears when you return to the Library. The
+  question about the build tools download waits for the Library in the same way. The build
   card says how many games follow.
+* A game that is being played keeps its place while the queue builds the ones behind it, and is
+  built once it ends. A build you start by hand is refused, with a card that says so, while the
+  package check of the last build has not reported.
 * The queue survives a restart in `rebuild-queue.json` beside `settings.json`:
   `{"format": "nakagawa-rebuild-queue", "schema_version": 3, "titles":
   [{"disc_id": "...", "kind": "build" | "rebuild", "state": "pending" |
@@ -602,8 +606,12 @@ What the player does (it suggests a rebuild and never forces one):
   build follows PLAY when its turn comes. Schemas 1 (all rebuilds) and 2
   keep that behavior and are rewritten as schema 3. A queue that names a
   specific image uses schema 4. Its `image` key links the entry to the selected
-  library image after restart. If that image leaves the library, the entry
-  is skipped. A file
+  library image after restart, and follows a disc that was moved and added
+  again, when the library says that it is the same image. If that image leaves the
+  library, the entry goes, and another image with its disc ID is not built for it. A
+  queue that holds a first build of one version of a game beside another version of it
+  uses schema 5, where a `build` can name a `variant` too. A build that runs is the
+  version it started with, so another version can be added behind it. A file
   with another format or an unknown member is left in place and not resumed;
   a file with a newer `schema_version` is not resumed and is never replaced or
   removed. The file goes when nothing is pending.
