@@ -2214,8 +2214,8 @@ static void player_update_poll(PlayerApp *app) {
                 snprintf(app->update.refused_tag, sizeof(app->update.refused_tag), "%s",
                          job->release.tag);
             }
-            /* A download that changed, is gone or could not be checked is not one to unpack by
-               hand: the page then has no folder to open. */
+            /* A download that changed, is gone or could not be checked is not one to install or
+               to unpack by hand: the page then offers neither Install nor the folder. */
             if (job->kind == PLAYER_UPDATE_JOB_INSTALL &&
                 !nk_update_error_leaves_checked_download(job->error.code)) {
                 app->update.zip_path[0] = '\0';
@@ -3333,7 +3333,7 @@ static void player_ui_settings_apply(PlayerApp *app, PlayerUiSettingsOp op, size
             }
             break;
         case PLAYER_UI_SETTINGS_INSTALL_UPDATE:
-            if (app->update.phase == PLAYER_UPDATE_DOWNLOADED) {
+            if (player_update_can_install(&app->update)) {
                 player_update_start(app, PLAYER_UPDATE_JOB_INSTALL);
             }
             break;
@@ -3513,6 +3513,9 @@ static void player_ui_settings_apply(PlayerApp *app, PlayerUiSettingsOp op, size
         case PLAYER_UI_SETTINGS_CYCLE_BUILD_SPEED: player_app_cycle_build_speed(app); break;
         case PLAYER_UI_SETTINGS_CHOOSE_TEXPACK: player_app_begin_texpack_pick(app); break;
         case PLAYER_UI_SETTINGS_REMOVE_TEXPACK: player_app_clear_enhanced_page_pack(app); break;
+        case PLAYER_UI_SETTINGS_STEP_RENDER_SCALE:
+            player_app_enhanced_page_step_render_scale(app, choice_index);
+            break;
         case PLAYER_UI_SETTINGS_CLEAR_SHARED_LIBRARIES:
             player_app_clear_shared_library_cache(app);
             break;
@@ -6540,8 +6543,11 @@ static void player_cli_print_usage(void) {
  * manifests, packages and staged games in <folder>, the same meaning as
  * nk_cli's --user-data-root, and its settings, cache, logs and saves in the
  * folder's config, cache, logs and saves folders (nk_platform_set_app_data_dir_
- * override). It must apply before anything resolves a per-user folder. */
-static bool player_apply_user_data_root(int argc, char *argv[]) {
+ * override). It must apply before anything resolves a per-user folder, so before the output
+ * streams exist: a refused folder's reason goes into `refusal`, for
+ * player_user_data_root_refused to report once they do. */
+static bool player_apply_user_data_root(int argc, char *argv[], char *refusal,
+                                        size_t refusal_size) {
     static const char prefix[] = "--user-data-root=";
     bool explicit_root = false;
     for (int i = 1; i < argc; i++) {
@@ -6571,14 +6577,34 @@ static bool player_apply_user_data_root(int argc, char *argv[]) {
             !nk_platform_absolute_path(requested, absolute, sizeof(absolute)) ||
             strlen(absolute) + 64u >= NK_MAX_PATH ||
             !nk_platform_set_app_data_dir_override(absolute)) {
-            fprintf(stderr,
-                    "[PLAYER] The data folder given with --user-data-root could not be "
-                    "used: '%s'. Choose a short folder path you can write to and try again.\n",
-                    requested);
+            char shown[NK_MAX_PATH];
+            (void)player_visible_text(requested, strlen(requested), shown, sizeof(shown));
+            snprintf(refusal, refusal_size,
+                     "The data folder given with --user-data-root could not be used: '%s'. "
+                     "Choose a short folder path you can write to and try again.", shown);
             return false;
         }
     }
     return true;
+}
+
+/* A refused --user-data-root (#5591). A start from a shortcut has no console to read, so the
+   reason goes to a message box as well as to the log, which is the default profile's: the folder
+   asked for cannot hold one. A run that shows no window only logs it, so that no script waits
+   for a click. */
+static void player_user_data_root_refused(const PlayerCli *cli, const char *message) {
+    static const char *const windowless[] = {
+        "--stage-only", "--prepare", "--screenshot=", "--headless-launch",
+    };
+    fprintf(stderr, "[PLAYER] %s\n", message);
+    if (cli->help || cli->version) return;
+    for (int i = 1; i < cli->argc; i++) {
+        for (size_t k = 0; k < sizeof(windowless) / sizeof(windowless[0]); k++) {
+            if (strncmp(cli->argv[i], windowless[k], strlen(windowless[k])) == 0) return;
+        }
+    }
+    player_host_show_simple_message_box(SDL_MESSAGEBOX_ERROR, "Nakagawa Recomp can't start",
+                                        message, NULL);
 }
 
 static bool player_prerequisite_data_root(const PlayerApp *app,
@@ -6901,6 +6927,12 @@ struct PlayerRun {
     bool achievements_login_abandoned;
     bool achievements_signout_pending;
     bool achievements_queue_load_checked;
+    /* When player_achievements_drop_unsupported looks again (SDL_GetTicks; 0: at once), and the
+       disc image it hashed last, with that hash. */
+    uint64_t achievements_unsupported_check_ms;
+    uint32_t achievements_unsupported_wait_ms;
+    char achievements_unsupported_iso[NK_MAX_PATH];
+    char achievements_unsupported_hash[33];
     /* What the saved queue's load had to say, shown again once the sign-in has settled. */
     char achievements_queue_notice[160];
     /* nk_ach_events_dropped when last reported: a change is logged and shown once. */
@@ -7635,6 +7667,50 @@ static void player_achievements_report_dropped_events(PlayerRun *run) {
              player_utf8_fit(status, room), status, status[0] ? " " : "", note);
 }
 
+/* v0.0.4 read the wrong memory in a game that achievements don't work in (#5659), so an unlock it
+   saved for one was not earned: it leaves the queue unsent (#5693). A game whose disc image cannot
+   be read now has no hash to find its unlocks by; it is tried again before the next send. */
+static void player_achievements_drop_unsupported(PlayerRun *run, uint64_t now_ms) {
+    if (now_ms < run->achievements_unsupported_check_ms) return;
+    uint64_t slowest_failure_ms = 0u;
+    for (int i = 0; i < run->app.game_count; i++) {
+        if (!player_app_achievements_unsupported(&run->app, i)) continue;
+        const GameRecord *game = &run->app.games[i];
+        if (!run->achievements_unsupported_hash[0] ||
+            strcmp(run->achievements_unsupported_iso, game->iso_path) != 0) {
+            const uint64_t read_from_ms = SDL_GetTicks();
+            if (!nk_ach_psp_hash_iso(game->iso_path, run->achievements_unsupported_hash)) {
+                const uint64_t took_ms = SDL_GetTicks() - read_from_ms;
+                if (took_ms > slowest_failure_ms) slowest_failure_ms = took_ms;
+                continue;
+            }
+            snprintf(run->achievements_unsupported_iso, sizeof run->achievements_unsupported_iso,
+                     "%s", game->iso_path);
+        }
+        const size_t dropped = nk_ach_drop_pending_game(run->achievements,
+                                                        run->achievements_unsupported_hash);
+        if (dropped) {
+            fprintf(stderr, "[PLAYER] RetroAchievements: %u saved unlock%s of %s dropped, not "
+                            "sent: achievements don't work in this game yet\n",
+                    (unsigned)dropped, dropped == 1u ? "" : "s", game->disc_id);
+        }
+    }
+    run->achievements_unsupported_wait_ms =
+        player_ach_unsupported_wait_ms(run->achievements_unsupported_wait_ms, slowest_failure_ms);
+    /* Counted from the end of the look: a read that fails slowly can outlast the wait. */
+    run->achievements_unsupported_check_ms = SDL_GetTicks() + run->achievements_unsupported_wait_ms;
+}
+
+/* Sends the saved unlock that is due. The look comes right before each send, on whatever schedule
+   the sends are, unless the last look took so long that the next one waits. */
+static void player_achievements_replay_saved(PlayerRun *run) {
+    const uint64_t now_ms = SDL_GetTicks();
+    if (!nk_ach_replay_due(run->achievements, now_ms)) return;
+    player_achievements_drop_unsupported(run, now_ms);
+    /* The time after the look: the next try counts from this one. */
+    nk_ach_replay_pending_unlocks(run->achievements, SDL_GetTicks());
+}
+
 static bool player_run_sign_in_pending(const PlayerRun *run) {
     return run != NULL && run->achievements_login_pending;
 }
@@ -7714,7 +7790,9 @@ static void player_achievements_collect_events(PlayerRun *run) {
                         run, app->is_game_running && !run->guest_memory_channel_active
                                  ? "Signed in. Restart this game to start tracking."
                                  : "Signed in.");
-                    nk_ach_replay_pending_unlocks(run->achievements, SDL_GetTicks());
+                    run->achievements_unsupported_check_ms = 0u;
+                    run->achievements_unsupported_wait_ms = 0u;
+                    player_achievements_replay_saved(run);
                 }
                 nk_secure_zero(username, sizeof username);
                 break;
@@ -9689,7 +9767,7 @@ static void player_frame_begin(PlayerRun *run) {
         player_achievements_collect_events(run);
         player_achievements_pump_badges(run);
         if (app->achievements_signed_in) {
-            nk_ach_replay_pending_unlocks(run->achievements, SDL_GetTicks());
+            player_achievements_replay_saved(run);
         } else if (!run->achievements_login_pending && !run->achievements_signout_pending &&
                    nk_ach_token_login_due(run->achievements, SDL_GetTicks())) {
             /* A sign-in at start that reached no server: the stored token again. */
@@ -9823,6 +9901,7 @@ static bool player_expose_action_current(const PlayerRun *run) {
         case PLAYER_UI_SETTINGS_CYCLE_PLAY_MODE:
         case PLAYER_UI_SETTINGS_SET_ENHANCED_PART:
         case PLAYER_UI_SETTINGS_CYCLE_ENHANCED_PART:
+        case PLAYER_UI_SETTINGS_STEP_RENDER_SCALE:
             return run->app.active_view == VIEW_ACE_SETTINGS &&
                    run->app.content_flow_serial == run->expose_flow_serial &&
                    strcmp(run->app.enhanced_page_disc, run->expose_enhanced_disc) == 0;
@@ -10630,10 +10709,15 @@ int main(int argc, char *argv[]) {
        canonical result. A refusal is printed below, once the output streams exist. */
     PlayerCli cli;
     const bool cli_good = player_cli_normalize(&cli, argc, argv);
+    char data_root_refusal[NK_MAX_PATH + 160] = "";
     if (cli_good) {
         argc = cli.argc;
         argv = cli.argv;
-        if (!player_apply_user_data_root(argc, argv)) return 2;
+        if (!player_apply_user_data_root(argc, argv, data_root_refusal,
+                                         sizeof(data_root_refusal)) &&
+            !data_root_refusal[0]) {
+            return 2; /* portable mode, which has said why in its own box */
+        }
     }
     /* Compressed disc images: CHD is read through the vendored libchdr. */
     nk_disc_chd_register();
@@ -10650,6 +10734,10 @@ int main(int argc, char *argv[]) {
     if (!cli_good) {
         fprintf(stderr, "[PLAYER] %s Run nakagawa_player --help to list the options.\n",
                 cli.error);
+        return 2;
+    }
+    if (data_root_refusal[0]) {
+        player_user_data_root_refused(&cli, data_root_refusal);
         return 2;
     }
     if (cli.help || cli.version) {

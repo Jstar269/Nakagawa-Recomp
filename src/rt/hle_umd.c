@@ -102,8 +102,8 @@ static uint32_t h_UmdGetDiscInfo(CpuState *s) {
 static void sr_umd_signal_ready(void) {
     umd_set_drive_stat(UMD_STAT_ACTIVE);
     if (s_umd_cb_uid) {
-        /* The callback argument follows PPSSPP's model (sceUmd.cpp __KernelUmdActivate), not
-         * a measurement: a module that never set a compiled SDK version receives
+        /* The callback argument follows PPSSPP's model (sceUmd.cpp __KernelUmdActivate) with a
+         * disc inserted, not a measurement: a module that never set a compiled SDK version receives
          * PRESENT|READY (0x22), a newer one also INITED (0x32). A title's loader that waits
          * for exactly 0x22 needs the first form. */
         uint32_t callback_stat = UMD_STAT_PRESENT | UMD_STAT_READY;
@@ -257,8 +257,8 @@ static uint32_t h_UmdDeactivate(CpuState *s) {
     (void)s;
     umd_set_drive_stat(UMD_STAT_DEACTIVATED);
     /* The callback receives the deactivated state 0x12, as PPSSPP's __KernelUmdDeactivate
-     * notifies (its PSP_UMD_READY is this file's INITED bit, 0x10). The callback argument
-     * itself is not measured; the drive state is. */
+     * notifies with a disc inserted (its PSP_UMD_READY is this file's INITED bit, 0x10). The
+     * callback argument itself is not measured; the drive state is. */
     if (s_umd_cb_uid)
         (void)sr_callback_notify(s_umd_cb_uid, s_umd_drive_stat);
     return 0;
