@@ -205,6 +205,7 @@ void player_app_note_library_load(PlayerApp *app, NkResult load_result) {
 }
 
 static bool player_saves_recover(char *error, size_t error_size);
+static bool player_path_within(const char *path, const char *root);
 
 void player_app_init(PlayerApp *app) {
     if (!app) return;
@@ -6891,7 +6892,15 @@ static bool player_removal_run(PlayerRemovalWork *work, char *error, size_t erro
             if (pass == 2 && !entry->keep_child[0]) continue;
             if (entry->disc_copy && !delete_disc_copy) continue;
             const char *keep = entry->keep_child[0] && pass == 0 ? entry->keep_child : NULL;
-            if (!nk_platform_remove_tree_steps(entry->path, keep, player_removal_file_gone, work)) {
+            /* A homebrew import's record goes after the rest of its folder: until then a stopped
+               removal still knows which folder on the Memory Stick was the program's (#6002). */
+            char record[NK_MAX_PATH];
+            const bool in_order = entry->disc_copy &&
+                                  player_path_within(game.iso_path, entry->path) &&
+                                  nk_pbp_homebrew_record_name(game.iso_path, record, sizeof(record));
+            if ((in_order && !nk_platform_remove_tree_steps(entry->path, record,
+                                                            player_removal_file_gone, work)) ||
+                !nk_platform_remove_tree_steps(entry->path, keep, player_removal_file_gone, work)) {
                 if (error && error_size) {
                     snprintf(error, error_size, "%s could not be deleted. Close any program "
                              "using it and try again.", entry->path);

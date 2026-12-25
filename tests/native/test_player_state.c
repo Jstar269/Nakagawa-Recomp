@@ -22623,6 +22623,19 @@ static void unread_import_remove(StickFixture *s, const UnreadImport *made, Unre
     assert(strcmp(error, expected) == 0 && strcmp(s->app->removed_notice, expected) == 0);
 }
 
+typedef struct {
+    uint32_t files, stop_at;
+} UnreadStop;
+
+static bool unread_import_stop(void *context, PlayerRemovalPhase phase, uint32_t files,
+                               int percent) {
+    UnreadStop *stop = (UnreadStop *)context;
+    (void)phase;
+    (void)percent;
+    stop->files = files;
+    return files < stop->stop_at;
+}
+
 /* #6002: a homebrew version whose import can't be read may still have its saves in the PSP/GAME
    folder it shares with another version. Failing before: it counted as a program without a
    folder, and removing the other version with its saves deleted them.
@@ -22723,11 +22736,46 @@ static void test_homebrew_import_that_cannot_be_read_keeps_its_saves(void) {
            player_app_find_game_by_disc_id(s.app, one.entry.disc_id) >= 0);
     unread_import_remove(&s, &two, UNREAD_UNSURE);
 
-    /* A damaged program with a folder of another name has no say, nor has one that was added
-       before Nakagawa kept such a folder and so never played from one, nor a disc image that is
-       no import. */
-    assert(nk_library_remove(&s.app->library, one.entry.disc_id) == NK_OK);
-    assert(nk_library_save(&s.app->library, s.app->library.library_path) == NK_OK);
+    /* The same removal, stopped after each file in turn (#5531): the record with the folder's name
+       goes last, so the name is known until nothing is left of the import.
+       Failing before: when the disc image was all that was left, version 1 counted as a program
+       that has no folder. */
+    for (uint32_t stop_at = 1u, stopped = 1u; stopped; ++stop_at) {
+        PlayerRemovalWork work;
+        UnreadStop stop = {0u, stop_at};
+        int index;
+        assert(stop_at < 100u);
+        program[84] ^= 1u;
+        unread_import_make(&one, cool, "Cool 1", program);
+        program[84] ^= 1u;
+        assert(nk_pbp_homebrew_seed_memstick(one.entry.iso_path, "COOL", s.paths.stick, problem,
+                                             sizeof(problem)));
+        assert(nk_library_add_or_update(&s.app->library, &one.entry) == NK_OK);
+        player_app_sync_library(s.app);
+        index = player_app_find_game_by_disc_id(s.app, one.entry.disc_id);
+        assert(player_app_removal_begin(s.app, index, PLAYER_REMOVE_ALSO_DISC_COPY, &work, error,
+                                        sizeof(error)));
+        work.step = unread_import_stop;
+        work.step_context = &stop;
+        player_removal_work_run(&work);
+        stopped = work.stopped ? 1u : 0u;
+        assert(player_app_removal_finish(s.app, &work, error, sizeof(error)) == !stopped);
+        if (!stopped) {
+            assert(stop_at > 5u);
+            break;
+        }
+        assert(player_app_find_game_by_disc_id(s.app, one.entry.disc_id) >= 0);
+        unread_import_path(&one, ".source", path, sizeof(path));
+        const bool named = nk_platform_file_exists(path);
+        assert(named || nk_platform_path_missing(one.entry.iso_path));
+        unread_import_remove(&s, &two, named ? UNREAD_SHARED : UNREAD_UNSURE);
+        assert(stick_test_has_text(s.paths.stick, "PSP/GAME/COOL/PROGRESS.SAV",
+                                   "version 1's save"));
+    }
+
+    /* A damaged program with a folder of another name has no say, nor has a disc image that is no
+       import. */
+    assert(player_app_find_game_by_disc_id(s.app, one.entry.disc_id) < 0);
     program[84] ^= 7u;
     unread_import_make(&other, warm, "Warm", program);
     unread_import_path(&other, ".ms0", path, sizeof(path));
@@ -22741,10 +22789,13 @@ static void test_homebrew_import_that_cannot_be_read_keeps_its_saves(void) {
 
     assert(nk_pbp_homebrew_seed_memstick(two.entry.iso_path, "COOL", s.paths.stick, problem,
                                          sizeof(problem)));
+    stick_test_file(s.paths.stick, "PSP/GAME/COOL/PROGRESS.SAV", "version 1's save");
     assert(nk_platform_remove_tree(path, NULL));
     unread_import_path(&other, ".source", path, sizeof(path));
     assert(nk_remove_utf8(path) == 0);
-    unread_import_remove(&s, &two, UNREAD_OWN);
+    /* A program added before Nakagawa kept such a folder looks like one whose removal stopped with
+       the disc image left, so the folder stays. */
+    unread_import_remove(&s, &two, UNREAD_UNSURE);
 
     assert(nk_pbp_homebrew_delete_import(one.entry.iso_path, problem, sizeof(problem)));
     assert(nk_pbp_homebrew_delete_import(two.entry.iso_path, problem, sizeof(problem)));
