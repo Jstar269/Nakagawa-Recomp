@@ -430,16 +430,30 @@ static unsigned tex_filter_variant(uint32_t tflt) {
     return ((tflt & 1u) ? 2u : 0u) | ((tflt & 0x100u) ? 1u : 0u);
 }
 
+/* A set of rows of a depth buffer: row y is bit y % 64 of word y / 64. */
+typedef struct { uint64_t w[(FB_H + 63) / 64]; } DepthRows;
 typedef struct { int x0, y0, x1, y1; } SnapRect;   /* guest pixels, half-open; x0 >= x1: empty */
 
 /* shared depth buffer, keyed by guest zbuf placement */
 typedef struct {
     int used;
     uint32_t zba, zstride;                 /* key: zbp & 0x1FFFFF, stride */
+    uint32_t first, end;                   /* the guest bytes it covers, [first, end), set with the key:
+                                            * every CPU access to VRAM is compared with them (#4664) */
     VkImage img; VkDeviceMemory mem; VkImageView view;
     VkImageLayout layout;
-    int cpu_dirty;                         /* software fallback changed s_zbuf */
-    int guest_dirty;                        /* Vulkan depth is newer than guest VRAM */
+    /* Each row's values are in the image, in guest VRAM, or in both (#3322). A flag set with its set
+     * of rows empty means every row; with the flag clear the set is empty. */
+    int cpu_dirty;                         /* the image is older than guest VRAM or s_zbuf (a CPU
+                                            * store, the software fallback) in the rows not in: */
+    DepthRows image_has;
+    int guest_dirty;                       /* guest VRAM is older than the image in the rows not in: */
+    DepthRows guest_has;
+    int read_back;                         /* guest VRAM was accessed in the span since depth was last
+                                            * drawn: what it is still owed is older than anything drawn
+                                            * over it now, and goes in one piece (depth_finish_partial) */
+    int guest_moved;                       /* the renderer wrote guest VRAM in the span and the image
+                                            * was not told: a CPU store uploads every row */
     /* The host twin's depth (s_twin only), at the twin's scale, tested by the twin's pass.
      * wgen counts the authentic image's writes; tgen is the count the twin holds (in step when
      * equal; see twin_note_write). */
@@ -973,6 +987,23 @@ static int tex_quiet_pages(uint64_t p0, uint64_t p1) {
     return 1;
 }
 
+#ifdef SR_GPU_COHERENCE_SELFTEST
+/* What the index said of the pages [p0, p1] (clean, else quiet) against every entry. */
+static void tex_pages_check(uint64_t p0, uint64_t p1, int clean) {
+    for (int i = 0; i < s_tex_n; i++) {
+        const TexEnt *e = &s_tex[i];
+        if (!(clean || e->content_valid) ||
+            !tex_ent_overlaps(e, p0 << TEX_CLEAN_PAGE_SHIFT, (p1 + 1u) << TEX_CLEAN_PAGE_SHIFT)) continue;
+        fprintf(stderr, "gpu coherence selftest: FAIL a CPU store: the texture index calls pages 0x%05llx to 0x%05llx "
+                "%s, texture 0x%08x reads them\n", (unsigned long long)p0, (unsigned long long)p1,
+                clean ? "clean" : "quiet", e->addr);
+        exit(EXIT_FAILURE);
+    }
+}
+#else
+#define tex_pages_check(p0, p1, clean) ((void)0)
+#endif
+
 /* An entry became valid (created, revalidated or re-uploaded): no page is known quiet. */
 static void tex_note_valid(void) {
     if (++s_tex_valid_gen == 0u) {          /* wrapped: no stale mark may match again */
@@ -1138,6 +1169,17 @@ static int target_in_slots(const Target *t) {
     return a >= lo && a < hi;
 }
 static DepthEnt s_deps[MAX_DEP];
+/* Which slots cover each 4 KiB page of VRAM (#4664): bit i a used slot of s_tgts, bit
+ * VRAM_PAGE_DEP + i a used one of s_deps, whatever the state of its image. The hooks run for every CPU
+ * access to VRAM and look only at the slots of the pages it touches, most often none. A slot's bytes
+ * follow from its key alone, so vram_pages_update rebuilds the table wherever a slot is keyed, keyed
+ * anew or cleared; the coherence selftest's build compares it with the slots in every hook call. */
+#define VRAM_PAGE_SHIFT 12u
+#define VRAM_PAGES (0x00200000u >> VRAM_PAGE_SHIFT)
+#define VRAM_PAGE_DEP MAX_TGT
+_Static_assert(MAX_TGT + MAX_DEP <= 32, "every slot has its bit in s_vram_page");
+static uint32_t s_vram_page[VRAM_PAGES];
+static uint32_t s_slots_used;              /* the bits of every used slot */
 static Target  *s_cur = NULL;              /* target of the pending batches */
 static uint64_t s_lru = 1;
 
@@ -1187,6 +1229,19 @@ static uint64_t s_write_seq = 0;
 static unsigned long s_cnt_readback = 0, s_cnt_upload = 0, s_cnt_dirty = 0;
 static unsigned long s_cnt_snap = 0, s_cnt_texup = 0, s_cnt_xferblit = 0;
 static unsigned long s_cnt_depth_commit = 0;   /* depth_readback_to_guest copies (rtt-1x-reads) */
+/* What made a depth readback necessary (#3322). The access causes are also counted by the size of the
+ * access; a CPU access is one outside a display list (sr_rt_phase). */
+enum { DEPTH_RB_CPU_LOAD, DEPTH_RB_CPU_STORE, DEPTH_RB_GE_READ, DEPTH_RB_GE_WRITE, DEPTH_RB_ACCESSES,
+       DEPTH_RB_EVICT = DEPTH_RB_ACCESSES,   /* its slot was taken */
+       DEPTH_RB_FLUSH,                       /* a capture, or a selftest */
+       DEPTH_RB_REST,                        /* the rest of one an access began (depth_finish_partial) */
+       DEPTH_RB_FALLBACK,                    /* ge.c draws the next primitive (depth_to_cpu) */
+       DEPTH_RB_CAUSES };
+#define DEPTH_RB_SIZES 4                       /* to 4 bytes, to 64, to 1024, more */
+static unsigned long s_cnt_depth_rb[DEPTH_RB_CAUSES];
+static unsigned long s_cnt_depth_rb_size[DEPTH_RB_ACCESSES][DEPTH_RB_SIZES];
+static unsigned long long s_cnt_depth_rb_bytes = 0;   /* copied out of the images */
+static unsigned long s_cnt_depth_draws = 0;    /* render ops that wrote depth */
 static unsigned long s_cnt_target_made = 0;    /* target images made (target_color_acquire) */
 /* Of s_cnt_upload, the byte-span patches (target_patch_vram_dirty): a CPU write's, or another
  * target's write-back that a target takes (target_write_back_reaches_others). The rest are seeds. */
@@ -2183,6 +2238,61 @@ static uint64_t tgt_span_bytes(const Target *t) {
     return (uint64_t)t->stride * tgt_rows(t) * (t->fmt == 3u ? 4u : 2u);
 }
 
+/* The slot bits of the pages that hold VRAM offsets [off, off + bytes), `off` inside VRAM. */
+static uint32_t vram_page_slots(uint32_t off, uint32_t bytes) {
+    const uint64_t last = ((uint64_t)off + bytes - 1u) >> VRAM_PAGE_SHIFT;
+    uint32_t slots = 0;
+    for (uint32_t p = off >> VRAM_PAGE_SHIFT; p <= last && p < VRAM_PAGES; p++) slots |= s_vram_page[p];
+    return slots;
+}
+
+static void vram_pages_put(uint32_t *page, uint64_t off0, uint64_t off1, uint32_t bit) {
+    if (off0 >= off1) return;
+    for (uint64_t p = off0 >> VRAM_PAGE_SHIFT; p <= (off1 - 1u) >> VRAM_PAGE_SHIFT && p < VRAM_PAGES; p++)
+        page[p] |= bit;
+}
+
+/* Fill `page` from the slots; returns the bits of the used ones. */
+static uint32_t vram_pages_build(uint32_t *page) {
+    uint32_t used = 0;
+    memset(page, 0, sizeof s_vram_page);
+    for (uint32_t i = 0; i < MAX_TGT; i++) {
+        const Target *t = &s_tgts[i];
+        if (!t->used) continue;
+        used |= 1u << i;
+        vram_pages_put(page, t->fba, t->fba + tgt_span_bytes(t), 1u << i);
+    }
+    for (uint32_t i = 0; i < MAX_DEP; i++) {
+        const DepthEnt *d = &s_deps[i];
+        if (!d->used) continue;
+        used |= 1u << (VRAM_PAGE_DEP + i);
+        vram_pages_put(page, d->first - 0x04000000u, d->end - 0x04000000u, 1u << (VRAM_PAGE_DEP + i));
+    }
+    return used;
+}
+
+/* A slot of s_tgts or s_deps was keyed, keyed anew or cleared. */
+static void vram_pages_update(void) { s_slots_used = vram_pages_build(s_vram_page); }
+
+#ifdef SR_GPU_COHERENCE_SELFTEST
+/* The table against every slot, at the call `where` names. */
+static void vram_pages_check(const char *where) {
+    static uint32_t want[VRAM_PAGES];
+    const uint32_t used = vram_pages_build(want);
+    uint32_t p = 0;
+    while (p < VRAM_PAGES && want[p] == s_vram_page[p]) p++;
+    if (p == VRAM_PAGES && used == s_slots_used) return;
+    fprintf(stderr, "gpu coherence selftest: FAIL %s: a slot changed its key without vram_pages_update "
+            "(used slots %05x, the table has %05x", where, used, s_slots_used);
+    if (p < VRAM_PAGES)
+        fprintf(stderr, "; VRAM page 0x%06x: %05x, the table has %05x", p << VRAM_PAGE_SHIFT, want[p], s_vram_page[p]);
+    fprintf(stderr, ")\n");
+    exit(EXIT_FAILURE);
+}
+#else
+#define vram_pages_check(where) ((void)0)
+#endif
+
 static GeGpuFbDescriptor target_descriptor(uint32_t fba, uint32_t stride, uint32_t fmt) {
     GeGpuFbDescriptor d;
     d.addr = 0x04000000u | fba;
@@ -2205,6 +2315,11 @@ static int target_rows_cover_scissor(uint32_t fba, uint32_t stride, uint32_t fmt
 static Target *target_containing(uint32_t a);
 static int target_readback(Target *t);
 static int target_claim_batches(Target *t, const Batch *arr, uint32_t n, DrawBoxes *claimed);
+static void depth_note_drawn(DepthEnt *d, int y0, int y1);
+static void depth_guest_rewritten(const DepthEnt *by, uint32_t first, uint32_t bytes);
+static int depth_finish_partial(uint32_t first, uint32_t bytes, const DepthEnt *except);
+static int depth_finish_under_target(const Target *t);
+static void tex_view_read(uint32_t addr, uint32_t bytes);
 static int target_write_back_reaches_others(const Target *t);
 
 /* Whether the GE's current texture, when it starts in a target near the end of VRAM, keeps its
@@ -2233,25 +2348,33 @@ static uint32_t readback_row_step(void) {
     return s_readback_full ? (uint32_t)s_scale : 1u;
 }
 
-static VkDeviceSize readback_bytes(uint32_t bpp) {
-    return (VkDeviceSize)SCL_W * (s_readback_full ? SCL_H : FB_H) * bpp;
+static VkDeviceSize readback_rows_bytes(uint32_t bpp, uint32_t rows) {
+    return (VkDeviceSize)SCL_W * rows * readback_row_step() * bpp;
 }
 
-static void cmd_copy_readback(VkCommandBuffer cmd, VkImage img, VkImageAspectFlags aspect,
-                              VkBuffer buf, uint32_t bpp) {
+static VkDeviceSize readback_bytes(uint32_t bpp) { return readback_rows_bytes(bpp, FB_H); }
+
+/* Guest rows [y0, y1) of `img`, row y0 at the start of the buffer. */
+static void cmd_copy_readback_rows(VkCommandBuffer cmd, VkImage img, VkImageAspectFlags aspect,
+                                   VkBuffer buf, uint32_t bpp, uint32_t y0, uint32_t y1) {
     VkBufferImageCopy c[FB_H];
-    const uint32_t regions = s_readback_full || s_scale == 1 ? 1u : FB_H;
+    const uint32_t regions = s_readback_full || s_scale == 1 ? 1u : y1 - y0;
     memset(c, 0, regions * sizeof(c[0]));
     for (uint32_t i = 0; i < regions; i++) {
         c[i].bufferOffset = (VkDeviceSize)i * SCL_W * bpp;
         c[i].imageSubresource.aspectMask = aspect;
         c[i].imageSubresource.layerCount = 1;
-        c[i].imageOffset.y = (int32_t)(i * (uint32_t)s_scale);
+        c[i].imageOffset.y = (int32_t)((y0 + i) * (uint32_t)s_scale);
         c[i].imageExtent.width = SCL_W;
-        c[i].imageExtent.height = regions == 1u ? SCL_H : 1u;
+        c[i].imageExtent.height = s_readback_full || s_scale == 1 ? (y1 - y0) * (uint32_t)s_scale : 1u;
         c[i].imageExtent.depth = 1;
     }
     vkCmdCopyImageToBuffer(cmd, img, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, buf, regions, c);
+}
+
+static void cmd_copy_readback(VkCommandBuffer cmd, VkImage img, VkImageAspectFlags aspect,
+                              VkBuffer buf, uint32_t bpp) {
+    cmd_copy_readback_rows(cmd, img, aspect, buf, bpp, 0u, FB_H);
 }
 
 /* `src` is a readback (cmd_copy_readback); each guest pixel of the box [x0, x1) x [y0, y1) is written
@@ -2300,8 +2423,8 @@ static int target_write_boxes(const Target *t, const uint32_t *map) {
     for (int i = 0; i < d.n; i++) {
         const SnapRect *b = &d.box[i];
         if (!write_guest_fb(map, t->fba, t->stride, t->fmt, b->x0, b->y0, b->x1, b->y1)) return 0;
-        /* ge.c's cached depth surface over these rows is now stale. */
-        ge_zbuf_invalidate_guest_span(0x04000000u + t->fba + (uint32_t)b->y0 * row, (uint32_t)(b->y1 - b->y0) * row);
+        /* ge.c's cached depth surface and the depth images over these rows are now stale. */
+        depth_guest_rewritten(NULL, 0x04000000u + t->fba + (uint32_t)b->y0 * row, (uint32_t)(b->y1 - b->y0) * row);
     }
     return 1;
 }
@@ -3060,6 +3183,12 @@ static SnapRect tnl_rect(const Batch *b, uint32_t first, uint32_t count) {
 
 static SnapRect batch_rect(const Batch *b) {
     return b->key.tnl ? tnl_rect(b, b->first, b->count) : verts_rect(b, b->first, b->count);
+}
+
+/* Whether the batch can change a value of the depth buffer: EQUAL passes only where the value it
+ * writes is there already, NEVER nowhere. */
+static int batch_moves_depth(const Batch *b) {
+    return b->key.zwrite && b->key.zfunc != VK_COMPARE_OP_NEVER && b->key.zfunc != VK_COMPARE_OP_EQUAL;
 }
 
 /* The drawn box the batches arr[i, j) add to their target (target_note_drawn): a through-mode
@@ -3828,13 +3957,22 @@ static int submit_range(Target *t, const Batch *arr, uint32_t b0, uint32_t b1, i
     t->gpu_valid = 1;
     t->render_gen++; t->cseq = ++s_write_seq;
     /* Only a batch that writes depth (a depth test with writes on, or a clear that fills depth)
-     * makes the depth surface newer than guest VRAM. A title that writes no depth may leave zbp on
+     * makes the depth surface newer than guest VRAM, in the rows it can draw. A title that writes no depth may leave zbp on
      * a colour buffer, and writing the untouched surface back would overwrite those pixels. */
     int zwrite = 0;
-    for (uint32_t i = b0; i < b1 && !zwrite; i++) zwrite = arr[i].key.zwrite;
-    if (t->dep && zwrite) {
+    SnapRect zrect = k_snap_rect_empty;
+    for (uint32_t i = b0; t->dep && i < b1; i++) {
+        if (!arr[i].key.zwrite || arr[i].key.zfunc == VK_COMPARE_OP_NEVER) continue;
+        zwrite = 1;
+        if (!batch_moves_depth(&arr[i])) continue;
+        const SnapRect box = batches_drawn_rect(arr, i, i + 1u, NULL);
+        snap_rect_union(&zrect, &box);
+    }
+    if (zwrite) {
+        t->dep->hud_zgen++;
+        t->dep->zseq = t->cseq;
         if (!t->dep->guest_dirty) t->dep->owed = k_snap_rect_empty;
-        t->dep->guest_dirty = 1; t->dep->hud_zgen++; t->dep->zseq = t->cseq;
+        depth_note_drawn(t->dep, zrect.y0, zrect.y1);
     }
     sr_vram_mark_renderer_pending();
     s_cnt_submit++;
@@ -3888,7 +4026,7 @@ static void target_note_batches(Target *t, const Batch *arr, uint32_t i, uint32_
  * since its copy touches the pixels it reads. Leaves the color image SHADER_READ_ONLY. */
 static int submit_list_ops(Target *t, const Batch *arr, uint32_t n) {
     DrawBoxes claimed;
-    if (!target_claim_batches(t, arr, n, &claimed)) return 0;
+    if (!depth_finish_under_target(t) || !target_claim_batches(t, arr, n, &claimed)) return 0;
     if (n && op_rmw(t, arr, n)) {
         /* An interlock op (#2109): the whole list in one recording, no snapshot copy. */
         SnapRect drawn = batch_rect(&arr[0]);
@@ -4000,6 +4138,25 @@ static int submit_pending(void) {
     return ok;
 }
 
+/* The depth readbacks by cause (#3322), written to `buf`. Returns 0, `buf` empty, when there were none. */
+static int depth_readbacks_line(char *buf, size_t cap) {
+    static const char *const k_name[DEPTH_RB_CAUSES] = { "cpu-load", "cpu-store", "ge-read", "ge-write",
+                                                         "evict", "flush", "rest", "fallback" };
+    unsigned long total = 0;
+    buf[0] = '\0';
+    for (int c = 0; c < DEPTH_RB_CAUSES; c++) total += s_cnt_depth_rb[c];
+    if (!total) return 0;
+    int n = snprintf(buf, cap, "GEGPU depth readbacks: total=%lu bytes=%llu depth_draws=%lu", total,
+                     s_cnt_depth_rb_bytes, s_cnt_depth_draws);
+    for (int c = 0; c < DEPTH_RB_CAUSES && n > 0 && (size_t)n < cap; c++) {
+        n += snprintf(buf + n, cap - (size_t)n, " %s=%lu", k_name[c], s_cnt_depth_rb[c]);
+        if (c < DEPTH_RB_ACCESSES && s_cnt_depth_rb[c] && (size_t)n < cap)
+            n += snprintf(buf + n, cap - (size_t)n, "[to4=%lu to64=%lu to1024=%lu more=%lu]", s_cnt_depth_rb_size[c][0],
+                          s_cnt_depth_rb_size[c][1], s_cnt_depth_rb_size[c][2], s_cnt_depth_rb_size[c][3]);
+    }
+    return 1;
+}
+
 static void stats_emit(int final) {
     static unsigned long last_ms = 0;
     if (!s_stats) return;
@@ -4024,6 +4181,8 @@ static void stats_emit(int final) {
             (unsigned long long)s_cnt_shadow_avoided, (unsigned long long)s_cnt_shadow_required,
             s_cnt_movie_tex, s_cnt_movie_present_tex, s_cnt_movie_present_target, s_cnt_movie_present_ge,
             (unsigned long long)sr_movie_dropped(), final);
+    char depth[512];
+    if (depth_readbacks_line(depth, sizeof depth)) fprintf(stderr, "%s final=%d\n", depth, final);
 }
 
 static void stats_tick(void) { stats_emit(0); }
@@ -4454,9 +4613,16 @@ static int target_patch_vram_dirty(Target *t, const BoxSpan *dirty) {
 /* Apply the CPU writes held for `t` to its image, in guest order relative to the GE: no GE
  * operation has used the target since they were held, so the image still holds what it held
  * when each write happened, and guest VRAM holds the bytes the writes left. Batches already
- * queued for the current target were drawn before the writes, so they go first. */
+ * queued for the current target were drawn before the writes, so they go first. So does depth that a
+ * VRAM access left owed there (depth_finish_partial): the bytes are not the writes' without it. */
 static int target_sync_cpu_writes(Target *t) {
     if (!t || (!t->cpu_n && !t->held_box_n)) return 1;
+    if (!depth_finish_partial(0x04000000u + t->fba, (uint32_t)tgt_span_bytes(t), NULL)) {
+        fprintf(stderr, "gegpu: failed to write back depth before CPU VRAM patch\n");
+        t->gpu_valid = 0;
+        t->cpu_n = t->held_box_n = 0;
+        return 0;
+    }
     if (t == s_cur && s_nbatch && !submit_pending()) {
         fprintf(stderr, "gegpu: failed to submit target before CPU VRAM patch\n");
         t->gpu_valid = 0;
@@ -5033,6 +5199,7 @@ static void target_destroy(Target *t) {
     if (t->img) vkDestroyImage(s_dev, t->img, NULL);
     if (t->mem) vkFreeMemory(s_dev, t->mem, NULL);
     memset(t, 0, sizeof(*t));
+    vram_pages_update();
 }
 
 static Target *target_find_by_fba(uint32_t fba) {
@@ -5097,6 +5264,7 @@ static void target_rekey(Target *t, uint32_t stride, uint32_t fmt) {
     if (s_tsnap_src == t) s_tsnap_src = NULL;
     t->stride = stride;
     t->fmt = fmt;
+    vram_pages_update();
     t->gpu_valid = 0;
     t->cpu_n = t->held_box_n = 0;
     t->draw_x0 = t->draw_y0 = t->draw_x1 = t->draw_y1 = 0;
@@ -5133,6 +5301,7 @@ static Target *target_color_acquire(uint32_t fba, uint32_t stride, uint32_t fmt,
         memset(t, 0, sizeof(*t));
         s_cnt_target_made++;
         t->fba = fba; t->stride = stride; t->fmt = fmt; t->used = 1;
+        vram_pages_update();
         t->layout = VK_IMAGE_LAYOUT_UNDEFINED;
         /* STORAGE_BIT only on the interlock path (#2109): the RMW batches store into the image. */
         s_target_usage = VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_SAMPLED_BIT |
@@ -5168,40 +5337,162 @@ static Target *target_color_acquire(uint32_t fba, uint32_t stride, uint32_t fmt,
     return t;
 }
 
-static int depth_from_cpu(DepthEnt *d) {
-    VkDeviceSize upload_bytes = (VkDeviceSize)SCL_W * SCL_H * DEPTH_BPP;
-    UploadReservation upload;
-    if (!upload_reserve(upload_bytes, &upload)) return 0;
-    uint32_t source_stride = d->zstride;
-    uint16_t *dst = (uint16_t *)upload.map;
-    uint32_t drow = SCL_W;
-    /* depth=32: each step as a draw at it stores it, the row built in cached memory (s_zwidef) */
-    for (uint32_t y = 0; s_depth32 && y < FB_H; y++) {
-        const uint16_t *src = s_zbuf + y * source_stride;
-        for (uint32_t x = 0; x < FB_W; x++)
-            for (int i = 0; i < s_scale; i++) s_zwidef[(size_t)x * (size_t)s_scale + (size_t)i] = depth_unorm(src[x]);
-        float *dl = (float *)upload.map + (size_t)y * (size_t)s_scale * drow;
-        for (int j = 0; j < s_scale; j++) memcpy(dl + (size_t)j * drow, s_zwidef, (size_t)drow * sizeof(float));
+static int depth_span_overlaps(const DepthEnt *d, uint32_t addr, uint32_t bytes) {
+    if (!d || !bytes) return 0;
+    uint64_t dirty0 = SR_PHYS(addr);
+    uint64_t dirty1 = dirty0 + bytes;
+    return dirty0 < d->end && d->first < dirty1;
+}
+
+static void depth_rows_put(DepthRows *r, int y0, int y1, int in) {
+    for (int k = y0 / 64; k * 64 < y1; k++) {
+        const int a = y0 > k * 64 ? y0 - k * 64 : 0, b = y1 < k * 64 + 64 ? y1 - k * 64 : 64;
+        const uint64_t bits = (~UINT64_C(0) >> (64 - (b - a))) << a;
+        if (in) r->w[k] |= bits;
+        else r->w[k] &= ~bits;
     }
-    for (uint32_t y = 0; !s_depth32 && y < FB_H; y++) {
+}
+
+static int depth_rows_all(const DepthRows *r) {
+    DepthRows all = {0};
+    depth_rows_put(&all, 0, FB_H, 1);
+    for (size_t k = 0; k < sizeof all.w / sizeof all.w[0]; k++)
+        if ((r->w[k] & all.w[k]) != all.w[k]) return 0;
+    return 1;
+}
+
+static int depth_rows_has(const DepthRows *r, int y) { return (int)(r->w[y / 64] >> (y % 64)) & 1; }
+
+/* Row y of the image is newer than guest VRAM. */
+static int depth_row_owed(const DepthEnt *d, int y) { return d->guest_dirty && !depth_rows_has(&d->guest_has, y); }
+/* Row y of the image is older than guest VRAM (or s_zbuf). */
+static int depth_row_stale(const DepthEnt *d, int y) { return d->cpu_dirty && !depth_rows_has(&d->image_has, y); }
+
+static int depth_rows_owed(const DepthEnt *d, int y0, int y1) {
+    while (y0 < y1 && !depth_row_owed(d, y0)) y0++;
+    return y0 < y1;
+}
+
+/* Every row of the image is stale: s_zbuf holds, or ge_zbuf_prepare_current loads, all of it. */
+static int depth_all_stale(const DepthEnt *d) {
+    int y = 0;
+    while (y < FB_H && depth_row_stale(d, y)) y++;
+    return y == FB_H;
+}
+
+/* The rows [y0, y1) of the image were drawn. */
+static void depth_note_drawn(DepthEnt *d, int y0, int y1) {
+    if (y0 >= y1) return;
+    if (!d->guest_dirty) {
+        d->guest_dirty = 1;
+        depth_rows_put(&d->guest_has, 0, FB_H, 1);
+    }
+    depth_rows_put(&d->guest_has, y0, y1, 0);
+    d->read_back = 0;
+    s_cnt_depth_draws++;
+}
+
+/* Guest VRAM holds the rows [y0, y1) now. */
+static void depth_note_guest_has(DepthEnt *d, int y0, int y1) {
+    if (!d->guest_dirty || y0 >= y1) return;
+    depth_rows_put(&d->guest_has, y0, y1, 1);
+    if (!depth_rows_all(&d->guest_has)) return;
+    d->guest_dirty = 0;
+    memset(&d->guest_has, 0, sizeof d->guest_has);
+}
+
+/* Every row that is not newer in the image is taken from guest VRAM again. */
+static void depth_stale_but_owed(DepthEnt *d) {
+    d->cpu_dirty = 1;
+    for (size_t k = 0; k < sizeof d->image_has.w / sizeof d->image_has.w[0]; k++)
+        d->image_has.w[k] = d->guest_dirty ? ~d->guest_has.w[k] : 0u;
+}
+
+/* The CPU stored into the rows [y0, y1) of guest VRAM. A row narrower than the image shares its
+ * words with the columns past the stride of the rows above it, so those surfaces go whole. */
+static void depth_note_stored(DepthEnt *d, int y0, int y1) {
+    depth_note_guest_has(d, y0, y1);
+    if (d->zstride != FB_W || d->guest_moved) {
+        depth_stale_but_owed(d);
+        return;
+    }
+    if (!d->cpu_dirty) {
+        d->cpu_dirty = 1;
+        depth_rows_put(&d->image_has, 0, FB_H, 1);
+    }
+    depth_rows_put(&d->image_has, y0, y1, 0);
+}
+
+/* The guest bytes [first, first + bytes) changed without a CPU store, and `d` does not hold them. */
+static void depth_note_moved(DepthEnt *d, uint32_t first, uint32_t bytes) {
+    if (!d->used || !depth_span_overlaps(d, first, bytes)) return;
+    d->guest_moved = 1;
+    if (d->cpu_dirty) depth_stale_but_owed(d);
+}
+
+/* The renderer wrote the guest bytes [first, first + bytes) from an image, `by`'s if a depth buffer's:
+ * ge.c's copy of depth there goes, and every other depth image over them no longer matches. */
+static void depth_guest_rewritten(const DepthEnt *by, uint32_t first, uint32_t bytes) {
+    ge_zbuf_invalidate_guest_span(first, bytes);
+    for (int i = 0; i < MAX_DEP; i++)
+        if (&s_deps[i] != by) depth_note_moved(&s_deps[i], first, bytes);
+}
+
+/* ge.c wrote its depth of the surface (base, stride) to the guest bytes [first, first + bytes). The image
+ * of that surface is the one ge.c's copy came from; every other depth image over them no longer matches. */
+static void hook_depth_written(uint32_t base, uint32_t stride, uint32_t first, uint32_t bytes) {
+    for (int i = 0; s_ready && i < MAX_DEP; i++)
+        if (s_deps[i].zba != vram_off(base) || s_deps[i].zstride != stride) depth_note_moved(&s_deps[i], first, bytes);
+}
+
+/* Bring the image's stale rows up to date from s_zbuf: every row for a surface just made, whose
+ * cpu_dirty is not set. Rows drawn since they were last written back are newer and stay. */
+static int depth_from_cpu(DepthEnt *d) {
+    VkBufferImageCopy c[FB_H];
+    uint32_t regions = 0, rows = 0;
+    for (int y = 0; y < FB_H; y++) rows += !d->cpu_dirty || depth_row_stale(d, y);
+    const uint32_t drow = SCL_W;
+    const VkDeviceSize row_bytes = (VkDeviceSize)drow * (VkDeviceSize)s_scale * DEPTH_BPP;
+    UploadReservation upload;
+    if (!upload_reserve(row_bytes * rows, &upload)) return 0;
+    uint32_t source_stride = d->zstride, at = 0;
+    for (uint32_t y = 0, open = 0; y < FB_H; y++) {
+        if (d->cpu_dirty && !depth_row_stale(d, (int)y)) {
+            open = 0;
+            continue;
+        }
         const uint16_t *src = s_zbuf + y * source_stride;
-        const uint16_t *wide = src;
-        if (s_scale > 1) {   /* replicate from cached memory, never the mapped upload (s_zwide) */
+        uint8_t *dl = upload.map + at * row_bytes;
+        const void *wide = src;
+        if (s_depth32) {   /* depth=32: each step as a draw at it stores it, built in cached memory */
+            for (uint32_t x = 0; x < FB_W; x++)
+                for (int i = 0; i < s_scale; i++) s_zwidef[(size_t)x * (size_t)s_scale + (size_t)i] = depth_unorm(src[x]);
+            wide = s_zwidef;
+        } else if (s_scale > 1) {   /* replicate from cached memory, never the mapped upload (s_zwide) */
             for (uint32_t x = 0; x < FB_W; x++)
                 for (int i = 0; i < s_scale; i++) s_zwide[x * s_scale + i] = src[x];
             wide = s_zwide;
         }
-        uint16_t *dl = dst + (uint32_t)(y * s_scale) * drow;
-        for (int j = 0; j < s_scale; j++) memcpy(dl + (uint32_t)j * drow, wide, drow * 2);
+        for (int j = 0; j < s_scale; j++)
+            memcpy(dl + (size_t)j * drow * DEPTH_BPP, wide, (size_t)drow * DEPTH_BPP);
+        if (!open) {
+            VkBufferImageCopy *r = &c[regions++];
+            memset(r, 0, sizeof *r);
+            r->bufferOffset = upload.offset + at * row_bytes;
+            r->imageSubresource.aspectMask = VK_IMAGE_ASPECT_DEPTH_BIT;
+            r->imageSubresource.layerCount = 1;
+            r->imageOffset.y = (int32_t)(y * (uint32_t)s_scale);
+            r->imageExtent.width = SCL_W;
+            r->imageExtent.depth = 1;
+            open = 1;
+        }
+        c[regions - 1u].imageExtent.height += (uint32_t)s_scale;
+        at++;
     }
     to_layout(s_cmd, d->img, VK_IMAGE_ASPECT_DEPTH_BIT, &d->layout,
               VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
-    VkBufferImageCopy c = {0};
-    c.imageSubresource.aspectMask = VK_IMAGE_ASPECT_DEPTH_BIT;
-    c.imageSubresource.layerCount = 1;
-    c.imageExtent.width = SCL_W; c.imageExtent.height = SCL_H; c.imageExtent.depth = 1;
-    c.bufferOffset = upload.offset;
-    vkCmdCopyBufferToImage(s_cmd, upload.buffer, d->img, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &c);
+    if (regions)
+        vkCmdCopyBufferToImage(s_cmd, upload.buffer, d->img, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, regions, c);
     to_layout(s_cmd, d->img, VK_IMAGE_ASPECT_DEPTH_BIT, &d->layout,
               VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL);
     /* the twin's depth holds the same values, replicated */
@@ -5210,13 +5501,27 @@ static int depth_from_cpu(DepthEnt *d) {
     if (!twin_seed_depth(d, 1) && s_twin) s_twin_lag_cause = "a depth upload without a twin";
 #endif
     if (!upload_finish(&upload, SR_PERF_GE_DEPTH_UPLOAD)) return 0;
+    if (rows == FB_H) {
+        d->guest_dirty = 0;
+        memset(&d->guest_has, 0, sizeof d->guest_has);
+    }
     d->cpu_dirty = 0;
-    d->guest_dirty = 0;
+    memset(&d->image_has, 0, sizeof d->image_has);
+    d->guest_moved = 0;
     return 1;
 }
 
+/* One depth readback of `copied` bytes, for `cause`; `access` is the access's size, for an access cause. */
+static void depth_readback_note(int cause, uint32_t access, uint32_t copied) {
+    s_cnt_depth_rb[cause]++;
+    s_cnt_depth_rb_bytes += copied;
+    if (cause < DEPTH_RB_ACCESSES)
+        s_cnt_depth_rb_size[cause][access <= 4u ? 0 : access <= 64u ? 1 : access <= 1024u ? 2 : 3]++;
+    if (sr_perf_enabled) sr_perf_vulkan_readback(copied);
+}
+
 static int depth_to_cpu(DepthEnt *d) {
-    if (!d || d->cpu_dirty) return 1;
+    if (!d || depth_all_stale(d)) return 1;
     if (!cmd_begin()) return 0;
     to_layout(s_cmd, d->img, VK_IMAGE_ASPECT_DEPTH_BIT, &d->layout,
               VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL);
@@ -5225,77 +5530,171 @@ static int depth_to_cpu(DepthEnt *d) {
               VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL);
     if (!cmd_submit_wait(SR_PERF_GE_DEPTH_READBACK)) return 0;
     for (uint32_t y = 0; y < FB_H; y++)
-        for (uint32_t x = 0; x < FB_W; x++)
+        for (uint32_t x = 0; !depth_row_stale(d, (int)y) && x < FB_W; x++)   /* a stale row: s_zbuf has it */
             s_zbuf[y * d->zstride + x] =
                 depth_texel(s_xfer_map, (size_t)y * readback_row_step() * SCL_W + (size_t)x * (size_t)s_scale);
-    if (sr_perf_enabled) sr_perf_vulkan_readback((uint32_t)readback_bytes(DEPTH_BPP));
+    depth_readback_note(DEPTH_RB_FALLBACK, 0u, (uint32_t)readback_bytes(DEPTH_BPP));
     d->cpu_dirty = 1;
+    memset(&d->image_has, 0, sizeof d->image_has);
     d->guest_dirty = 0;
+    memset(&d->guest_has, 0, sizeof d->guest_has);
     ge_zbuf_note_external_write();
     return 1;
 }
 
-static int depth_span_overlaps(const DepthEnt *d, uint32_t addr, uint32_t bytes) {
-    if (!d || !bytes) return 0;
-    uint32_t low, high;
-    if (!ge_zbuf_guest_span_bounds(0x04000000u + d->zba, d->zstride,
-                                   &low, &high)) return 0;
-    uint64_t dirty0 = SR_PHYS(addr);
-    uint64_t dirty1 = dirty0 + bytes;
-    return dirty0 < high && low < dirty1;
-}
-
 static int vram_read_meets_drawn(const Target *t, uint64_t off0, uint64_t off1);
 
-static int depth_readback_to_guest(DepthEnt *d) {
-    if (!d || !d->guest_dirty) return 1;
+/* The depth buffer whose write-back waits for older colour to go first (depth_readback_rows), or NULL. */
+static const DepthEnt *s_depth_after_colour = NULL;
+
+/* Write the rows of [y0, y1) that guest VRAM is owed there. `cause` is a DEPTH_RB_*, `access` the size
+ * of the access for one of the access causes. Batches still queued are not in the image yet: a caller
+ * that needs them submits them first. */
+static int depth_readback_rows(DepthEnt *d, int y0, int y1, int cause, uint32_t access) {
+    while (y0 < y1 && !depth_row_owed(d, y0)) y0++;
+    while (y0 < y1 && !depth_row_owed(d, y1 - 1)) y1--;
+    if (y0 >= y1) return 1;
     if ((d->zba & 0x40u) != 0u) {
         fprintf(stderr,
                 "SEMANTIC_BOUNDARY: VRAM_DEPTH_BIT6_UNRESOLVED; depth buffers with bit 6 set are not supported yet: the PSP wrote no depth for zbp 0x0cc040 (2026-10-21).\n");
         return 0;
     }
-    uint32_t depth_first, depth_end;
-    if (d->zba >= GEGPU_VRAM_BYTES ||
-        !ge_zbuf_guest_span_bounds(0x04000000u + d->zba, d->zstride,
-                                   &depth_first, &depth_end) ||
+    const uint32_t depth_first = d->first, depth_end = d->end;
+    if (d->zba >= GEGPU_VRAM_BYTES || depth_first >= depth_end ||
         depth_first < 0x04000000u || depth_end > 0x04200000u)
         return 0;
-    if (s_nbatch && !submit_pending()) return 0;
-    /* Colour drawn there before the depth goes first: its own write-back would come after this one. */
-    uint64_t lo, hi;
-    depth_guest_span(d, &d->owed, &lo, &hi);
-    for (int i = 0; i < MAX_TGT; i++)
-        if (s_tgts[i].cseq < d->zseq && vram_read_meets_drawn(&s_tgts[i], lo, hi) && !target_readback(&s_tgts[i]))
-            return 0;
+    /* Depth ge.c drew and has not written to guest VRAM is older than these rows, and its copy goes
+     * below: the rows not written here must have it first. */
+    if (!ge_zbuf_materialize_current()) return 0;
+    /* Colour drawn there before the depth goes first: its own write-back would come after this one. What is
+     * queued for that target is newer, so it is drawn before the two are compared. The colour's own
+     * write-back can ask for depth owed under it, and must not ask for this one again (depth_finish_partial). */
+    if (!s_depth_after_colour) {
+        uint64_t lo, hi;
+        int ok = 1;
+        depth_guest_span(d, &d->owed, &lo, &hi);
+        s_depth_after_colour = d;
+        for (int i = 0; i < MAX_TGT && ok; i++) {
+            Target *t = &s_tgts[i];
+            if (t->cseq >= d->zseq || !vram_read_meets_drawn(t, lo, hi)) continue;
+            if (t == s_cur && s_nbatch) {
+                ok = submit_pending();
+                if (!ok || t->cseq >= d->zseq) continue;
+            }
+            ok = target_readback(t);
+        }
+        s_depth_after_colour = NULL;
+        if (!ok) return 0;
+    }
     if (!cmd_begin()) return 0;
     to_layout(s_cmd, d->img, VK_IMAGE_ASPECT_DEPTH_BIT, &d->layout,
               VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL);
-    cmd_copy_readback(s_cmd, d->img, VK_IMAGE_ASPECT_DEPTH_BIT, s_xfer, DEPTH_BPP);
+    cmd_copy_readback_rows(s_cmd, d->img, VK_IMAGE_ASPECT_DEPTH_BIT, s_xfer, DEPTH_BPP, (uint32_t)y0, (uint32_t)y1);
     to_layout(s_cmd, d->img, VK_IMAGE_ASPECT_DEPTH_BIT, &d->layout,
               VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL);
     if (!cmd_submit_wait(SR_PERF_GE_DEPTH_READBACK)) return 0;
 
-    /* Only what was drawn: the rest of the image is what guest VRAM held when it was loaded, and colour
+    /* Only what was drawn: the rest of a row is what guest VRAM held when the image was loaded, and colour
      * drawn there since is newer. */
     const uint32_t width = d->zstride < FB_W ? d->zstride : FB_W;
     const uint32_t x1 = d->owed.x1 < (int)width ? (uint32_t)d->owed.x1 : width;
-    for (uint32_t y = (uint32_t)d->owed.y0; y < (uint32_t)d->owed.y1; y++) {
+    for (int y = y0; y < y1; y++) {
+        if (!depth_row_owed(d, y)) continue;
         for (uint32_t x = (uint32_t)d->owed.x0; x < x1; x++) {
-            uint32_t linear = (y * d->zstride + x) * 2u;
+            uint32_t linear = ((uint32_t)y * d->zstride + x) * 2u;
             uint32_t addr = 0x04000000u + ((d->zba + linear) ^ 0x2040u);
-            uint16_t value = depth_texel(s_xfer_map, (size_t)y * readback_row_step() * SCL_W +
+            uint16_t value = depth_texel(s_xfer_map, (size_t)(y - y0) * readback_row_step() * SCL_W +
                                                      (size_t)x * (size_t)s_scale);
             if (!sr_inrange_n(addr, 2u)) return 0;
             memcpy(SR_HOST_LINEAR(addr), &value, sizeof value);
         }
     }
-    d->guest_dirty = 0;
+    depth_note_guest_has(d, y0, y1);
+    d->read_back = 1;
     s_cnt_depth_commit++;
-    ge_zbuf_invalidate_guest_span(depth_first, depth_end - depth_first);
+    depth_guest_rewritten(d, depth_first, depth_end - depth_first);
     tex_invalidate_span(tex_canonical(depth_first), tex_canonical(depth_first) + (depth_end - depth_first));
-    if (sr_perf_enabled) sr_perf_vulkan_readback((uint32_t)readback_bytes(DEPTH_BPP));
+    depth_readback_note(cause, access, (uint32_t)readback_rows_bytes(DEPTH_BPP, (uint32_t)(y1 - y0)));
     return 1;
 }
+
+/* Everything guest VRAM is owed, with the queued batches' depth. */
+static int depth_readback_for(DepthEnt *d, int cause) {
+    if (!d || !d->guest_dirty) return 1;
+    if (s_nbatch && !submit_pending()) return 0;
+    return depth_readback_rows(d, 0, FB_H, cause, 0u);
+}
+
+/* The rows of `d` that a VRAM access inside its span can touch. The GE's address XOR keeps every
+ * 16 KiB-aligned block of VRAM in itself, so they are the rows in the blocks around the access. */
+static void depth_access_rows(const DepthEnt *d, uint32_t addr, uint32_t bytes, int *y0, int *y1) {
+    const uint64_t base = 0x04000000u + (uint64_t)d->zba, row = (uint64_t)d->zstride * 2u;
+    const uint64_t lo = SR_PHYS(addr) & ~UINT64_C(0x3FFF);
+    const uint64_t hi = ((uint64_t)SR_PHYS(addr) + bytes + 0x3FFFu) & ~UINT64_C(0x3FFF);
+    const uint64_t r0 = lo > base ? (lo - base) / row : 0u, r1 = hi > base ? (hi - base + row - 1u) / row : 0u;
+    *y1 = r1 < FB_H ? (int)r1 : FB_H;
+    *y0 = r0 < (uint64_t)*y1 ? (int)r0 : *y1;
+}
+
+/* Guest VRAM is owed rows of `d` that [addr, addr + bytes) can touch. */
+static int depth_owes_span(const DepthEnt *d, uint32_t addr, uint32_t bytes) {
+    if (!d->used || !d->guest_dirty || !depth_span_overlaps(d, addr, bytes)) return 0;
+    int y0, y1;
+    depth_access_rows(d, addr, bytes, &y0, &y1);
+    return depth_rows_owed(d, y0, y1);
+}
+
+/* Before anything but a depth buffer's own draws and the VRAM hooks uses the guest bytes [first,
+ * first + bytes), or draws over them. An access may have read back only its own rows of a depth buffer
+ * that covers them, or none: if any of these bytes is still owed, and no depth was drawn since, its
+ * rows follow, and the bytes are what a readback of the whole buffer would have left. Queued batches
+ * stay queued: their depth is drawn after this. */
+static int depth_finish_partial(uint32_t first, uint32_t bytes, const DepthEnt *except) {
+    for (int i = 0; i < MAX_DEP; i++) {
+        DepthEnt *d = &s_deps[i];
+        if (d == except || d == s_depth_after_colour || !d->used || !d->read_back || !depth_owes_span(d, first, bytes)) continue;
+        if (!depth_readback_rows(d, 0, FB_H, DEPTH_RB_REST, 0u)) return 0;
+    }
+    return 1;
+}
+
+/* Before ge.c takes the current depth surface, whose image is `own`'s or nobody's. ge.c's depth reaches guest
+ * VRAM later and as a whole, and two things there can be missing in that image: what another depth buffer
+ * owes in the span, whether an access came since its last draw or not, and what was written there from
+ * elsewhere since it was loaded (guest_moved), ge.c's previous surface included. Then every buffer that owes
+ * bytes in the span, `own` too, is written to guest VRAM, the one drawn last on top, and ge.c loads the
+ * surface from there. */
+static int depth_finish_under_software(DepthEnt *own) {
+    const uint32_t stride = s_ge->zbw ? s_ge->zbw : (s_ge->fbw ? s_ge->fbw : 512u);
+    uint32_t first, end;
+    DepthEnt *order[MAX_DEP];
+    int n = 0, others = 0;
+    if (!ge_zbuf_guest_span_bounds(0x04000000u + vram_off(s_ge->zbp), stride, &first, &end)) return 1;
+    if (own && !depth_all_stale(own) && !ge_zbuf_materialize_current()) return 0;
+    for (int i = 0; i < MAX_DEP; i++) {
+        DepthEnt *d = &s_deps[i];
+        if (!depth_owes_span(d, first, end - first)) continue;
+        others += d != own;
+        int at = n++;
+        for (; at > 0 && order[at - 1]->zseq > d->zseq; at--) order[at] = order[at - 1];
+        order[at] = d;
+    }
+    if (!others && !(own && own->guest_moved)) return 1;
+    for (int i = 0; i < n; i++)
+        if (!depth_readback_rows(order[i], 0, FB_H, DEPTH_RB_REST, 0u)) return 0;
+    if (own) depth_stale_but_owed(own);
+    return 1;
+}
+
+/* depth_finish_partial before a render op or a copy into `t`: for the bytes of its colour, and for
+ * those of its depth buffer that another one shares. */
+static int depth_finish_under_target(const Target *t) {
+    if (!target_in_slots(t)) return 1;
+    return depth_finish_partial(0x04000000u + t->fba, (uint32_t)tgt_span_bytes(t), NULL) &&
+           (!t->dep || depth_finish_partial(t->dep->first, t->dep->end - t->dep->first, t->dep));
+}
+
+static int depth_readback_to_guest(DepthEnt *d) { return depth_readback_for(d, DEPTH_RB_FLUSH); }
 
 #ifdef SR_GPU_COHERENCE_SELFTEST
 /* The coherence selftest's depth-init-fail and tex-make-fail cells: the next slot_drain reports a
@@ -5337,6 +5736,7 @@ static int depth_slot_free(DepthEnt *d) {
             h->dep = NULL;
         }
     memset(d, 0, sizeof(*d));
+    vram_pages_update();
     return 1;
 }
 
@@ -5353,6 +5753,7 @@ static void depth_slots_release(void) {
         twin_depth_free(d);
         memset(d, 0, sizeof(*d));
     }
+    vram_pages_update();
 }
 
 static DepthEnt *depth_acquire(uint32_t zba, uint32_t zstride) {
@@ -5371,7 +5772,7 @@ static DepthEnt *depth_acquire(uint32_t zba, uint32_t zstride) {
         /* Depth a draw wrote since the surface was loaded is newer than guest VRAM (#1967):
          * commit it before the image goes, or a CPU read and the surface's next use (seeded
          * from VRAM) would see the older values. */
-        if (!depth_readback_to_guest(d)) return NULL;
+        if (!depth_readback_for(d, DEPTH_RB_EVICT)) return NULL;
         if (!depth_slot_free(d)) return NULL;
     }
     /* A slot an earlier attempt left its images in (their GPU work was not retired then). */
@@ -5391,10 +5792,9 @@ static DepthEnt *depth_acquire(uint32_t zba, uint32_t zstride) {
     if (!make_view(d->img, s_depth_fmt, VK_IMAGE_ASPECT_DEPTH_BIT, &d->view)) goto fail;
     d->layout = VK_IMAGE_LAYOUT_UNDEFINED;
     if (s_twin && !twin_depth_make(d)) { twin_depth_free(d); twin_off_for_run("a depth buffer's twin"); }
+    uint32_t first, end;
+    if (!ge_zbuf_guest_span_bounds(0x04000000u + zba, zstride, &first, &end)) goto fail;
     if (__builtin_expect(g_sr_vram_read_pending, 0)) {
-        uint32_t first, end;
-        if (!ge_zbuf_guest_span_bounds(0x04000000u + zba, zstride,
-                                       &first, &end)) goto fail;
         sr_ge_vram_read_prepare(first, end - first);
         if (!ge_zbuf_prepare_current()) goto fail;
         s_zbuf = ge_zbuf_ptr();
@@ -5403,7 +5803,8 @@ static DepthEnt *depth_acquire(uint32_t zba, uint32_t zstride) {
     /* initialize from the (CPU) software z-buffer once — games clear depth before use,
      * this just avoids garbage on the very first frame */
     if (!depth_from_cpu(d)) goto fail;
-    d->zba = zba; d->used = 1;
+    d->zba = zba; d->first = first; d->end = end; d->used = 1;
+    vram_pages_update();
     return d;
 fail:
     (void)depth_slot_free(d);   /* else its images stay, freed before the slot is next made */
@@ -5424,6 +5825,9 @@ static Target *target_acquire(void) {
     Target *t = target_color_acquire(fba, stride, fmt, 1);
     if (!t) return NULL;
 
+    /* Taking the colour from guest VRAM can write another picture back over the depth surface, and ge.c's
+     * copy of it, loaded above, is then no longer valid. */
+    if (!ge_zbuf_prepare_current() || (s_zbuf = ge_zbuf_ptr()) == NULL) return NULL;
     DepthEnt *d = depth_acquire(zba, zstride);
     if (!d) return NULL;
     if (t->dep != d || !t->fb || (s_twin && !t->tfb && t->timg && d->timg)) {
@@ -5494,6 +5898,14 @@ static int begin_target(void) {
      * target, and its next draws then test and write the other depth buffer. */
     uint32_t zba = vram_off(s_ge->zbp);
     uint32_t zstride = s_ge->zbw ? s_ge->zbw : stride;
+    /* What an access left owed under the target goes to guest VRAM before the batches still queued,
+     * whose depth would make it look like depth no access has seen (depth_note_drawn), are submitted. */
+    if (!depth_finish_partial(0x04000000u + fba, target_rows(fba, stride, s_ge->fbfmt & 3u) * stride *
+                              ((s_ge->fbfmt & 3u) == 3u ? 4u : 2u), NULL)) return 0;
+    /* A depth buffer about to be loaded from guest VRAM needs what another one owes its bytes. */
+    for (int i = 0; i < MAX_DEP; i++)
+        if (s_deps[i].used && s_deps[i].cpu_dirty && s_deps[i].zba == zba && s_deps[i].zstride == zstride &&
+            !depth_finish_partial(s_deps[i].first, s_deps[i].end - s_deps[i].first, &s_deps[i])) return 0;
     if (s_cur && s_cur->used && s_cur->fba == fba &&
         s_cur->fmt == (s_ge->fbfmt & 3) && s_cur->stride == stride && s_cur->gpu_valid &&
         s_cur->dep && s_cur->dep->zba == zba && s_cur->dep->zstride == zstride) {
@@ -8334,6 +8746,8 @@ static VkDescriptorSet tex_get(void) {
         tex_mip_targets_readback(&mip, mip_bytes);
     }
     uint32_t levels = mip.max_level + 1u;
+    for (uint32_t i = 0; i < levels; i++)
+        tex_view_read(i ? mip.addr[i - 1u] : s_ge->tex_addr, i ? mip_bytes[i - 1u] : tex_source_size());
     uint64_t hash = tex_hash();
     if (mip.max_level) hash = tex_mip_hash(hash, &mip, mip_bytes);
     uint64_t lookup_started = cpu_profile_now();
@@ -9965,7 +10379,9 @@ static int software_fallback_handover(int reason, int cause) {
     s_tmpl_ok=0;
     /* depth_to_cpu fills ge.c's buffer for the current surface: one it held for another is
      * written to guest VRAM first (ge_zbuf_prepare_current), not overwritten. */
-    if (d && !d->cpu_dirty && (!ge_zbuf_prepare_current() || (s_zbuf = ge_zbuf_ptr()) == NULL))
+    if (!depth_finish_partial(0x04000000u, GEGPU_VRAM_BYTES, d) || !depth_finish_under_software(d))
+        return software_fallback_refused("another depth buffer could not be written back to guest VRAM");
+    if (d && !depth_all_stale(d) && (!ge_zbuf_prepare_current() || (s_zbuf = ge_zbuf_ptr()) == NULL))
         return software_fallback_refused("ge.c's depth buffer could not take the current depth surface");
     if (d && !depth_to_cpu(d))
         return software_fallback_refused("the GPU's depth could not be read back into ge.c's depth buffer");
@@ -11279,9 +11695,11 @@ static void hook_vram_dirty(uint32_t addr, uint32_t bytes) {
     int indexed = page1 < TEX_CLEAN_PAGES;
     int scan = 1;
     if (indexed && tex_clean_pages(page0, page1)) {
+        tex_pages_check(page0, page1, 1);
         scan = 0;                          /* no entry reads these pages */
         s_cnt_tex_clean_skips++;
     } else if (indexed && tex_quiet_pages(page0, page1)) {
+        tex_pages_check(page0, page1, 0);
         scan = 0;                          /* every entry reading them is already invalid */
         s_tmpl_ok = 0;
         s_cnt_tex_quiet_skips++;
@@ -11314,15 +11732,18 @@ static void hook_vram_dirty(uint32_t addr, uint32_t bytes) {
     }
     if (!is_vram(canonical_addr)) return;
     uint32_t a0 = vram_off(canonical_addr);
-    for (int i = 0; i < MAX_DEP; i++) {
+    vram_pages_check("a CPU store");
+    const uint32_t slots = vram_page_slots(a0, bytes);
+    for (uint32_t i = 0, left = slots >> VRAM_PAGE_DEP; left; i++, left >>= 1) {
         DepthEnt *d = &s_deps[i];
-        if (!d->used || !depth_span_overlaps(d, canonical_addr, bytes)) continue;
-        d->cpu_dirty = 1;
-        d->guest_dirty = 0;
+        if (!(left & 1u) || !depth_span_overlaps(d, canonical_addr, bytes)) continue;
+        int y0, y1;
+        depth_access_rows(d, canonical_addr, bytes, &y0, &y1);
+        depth_note_stored(d, y0, y1);
     }
-    for (int i = 0; i < MAX_TGT; i++) {
+    for (uint32_t i = 0, left = slots & ((1u << VRAM_PAGE_DEP) - 1u); left; i++, left >>= 1) {
         Target *t = &s_tgts[i];
-        if (!t->used || !t->gpu_valid) continue;
+        if (!(left & 1u) || !t->gpu_valid) continue;
         uint32_t flen = (uint32_t)tgt_span_bytes(t);
         if (a0 < t->fba + flen && t->fba < a0 + bytes) {
             /* Held until the GE next uses the target (target_sync_cpu_writes). A readback
@@ -11341,20 +11762,53 @@ static void hook_vram_dirty(uint32_t addr, uint32_t bytes) {
  * `off1` are its offsets from the start of VRAM). Each is an overlap of the span with a region,
  * so a span inside one that overlaps nothing overlaps nothing either (hook_vram_read_quiet). */
 static int vram_read_meets_queued(uint64_t off0, uint64_t off1, uint32_t addr, uint32_t bytes) {
-    if (!s_nbatch) return 0;
-    if (s_cur && s_cur->used && s_cur->gpu_valid) {
-        const SnapRect q = pending_box();
-        if (target_box_hit(s_cur, q.x0, q.y0, q.x1, q.y1, off0, off1)) return 1;
-    }
-    return s_cur && s_cur->dep && depth_span_overlaps(s_cur->dep, addr, bytes);
+    if (!s_nbatch || !s_cur) return 0;
+    const SnapRect q = pending_box();
+    if (s_cur->used && s_cur->gpu_valid && target_box_hit(s_cur, q.x0, q.y0, q.x1, q.y1, off0, off1)) return 1;
+    if (!s_cur->dep || !depth_span_overlaps(s_cur->dep, addr, bytes)) return 0;
+    /* In any row: queued depth was drawn before the access, which depth_readback_access notes. */
+    int moves = 0;
+    for (uint32_t i = 0; i < s_nbatch && !moves; i++) moves = batch_moves_depth(&s_batch[i]);
+    return moves;
 }
 
 static int vram_read_meets_drawn(const Target *t, uint64_t off0, uint64_t off1) {
     return t->used && t->gpu_valid && t->clean_gen != t->render_gen && target_drawn_hit(t, off0, off1);
 }
 
+/* An access inside the span of `d` has something to do: rows to read back, or read_back to set. */
 static int vram_read_meets_depth(const DepthEnt *d, uint32_t addr, uint32_t bytes) {
-    return d->used && d->guest_dirty && depth_span_overlaps(d, addr, bytes);
+    if (!d->used || !d->guest_dirty || !depth_span_overlaps(d, addr, bytes)) return 0;
+    return !d->read_back || depth_owes_span(d, addr, bytes);
+}
+
+/* Another surface holds pixels or depth newer than guest VRAM in the span of `d`. */
+static int depth_span_contested(const DepthEnt *d) {
+    for (int i = 0; i < MAX_TGT; i++)
+        if (vram_read_meets_drawn(&s_tgts[i], d->first - 0x04000000u, d->end - 0x04000000u)) return 1;
+    for (int i = 0; i < MAX_DEP; i++)
+        if (&s_deps[i] != d && depth_owes_span(&s_deps[i], d->first, d->end - d->first)) return 1;
+    return 0;
+}
+
+/* Read back what a VRAM access inside the span of `d` needs: its rows. The rest is written before
+ * anything is drawn over it (read_back), so every row goes now if another surface already holds
+ * newer bytes there: its own write-back, which can come at any time, must land on top. A store into
+ * a surface that is uploaded whole afterwards (depth_note_stored) needs every row. A second access
+ * that finds rows owed with no depth drawn since the first takes the rest, so a scan of the buffer
+ * costs two readbacks. */
+static int depth_readback_access(DepthEnt *d, uint32_t addr, uint32_t bytes, int store) {
+    int y0, y1;
+    depth_access_rows(d, addr, bytes, &y0, &y1);
+    const int whole = (store && (d->zstride != FB_W || d->guest_moved)) || (!d->read_back && depth_span_contested(d));
+    if (!depth_rows_owed(d, whole ? 0 : y0, whole ? FB_H : y1)) {
+        d->read_back = 1;
+        return 1;
+    }
+    if (whole || d->read_back) { y0 = 0; y1 = FB_H; }
+    const int ge = sr_rt_phase == SR_RT_PHASE_GE;   /* the display list's own access */
+    return depth_readback_rows(d, y0, y1, store ? (ge ? DEPTH_RB_GE_WRITE : DEPTH_RB_CPU_STORE)
+                                                : (ge ? DEPTH_RB_GE_READ : DEPTH_RB_CPU_LOAD), bytes);
 }
 
 static int hook_vram_read(uint32_t addr, uint32_t bytes) {
@@ -11363,6 +11817,8 @@ static int hook_vram_read(uint32_t addr, uint32_t bytes) {
     uint64_t read1 = read0 + bytes;
     /* Offsets from the start of VRAM; a read below it wraps to where no target lies. */
     const uint64_t off0 = read0 - UINT64_C(0x04000000), off1 = read1 - UINT64_C(0x04000000);
+    vram_pages_check("a CPU read");
+    if (off0 < GEGPU_VRAM_BYTES && !vram_page_slots((uint32_t)off0, bytes)) return 1;
     if (vram_read_meets_queued(off0, off1, addr, bytes) && !submit_pending()) return 0;
     for (int i = 0; i < MAX_TGT; i++) {
         Target *t = &s_tgts[i];
@@ -11370,9 +11826,20 @@ static int hook_vram_read(uint32_t addr, uint32_t bytes) {
     }
     for (int i = 0; i < MAX_DEP; i++) {
         DepthEnt *d = &s_deps[i];
-        if (vram_read_meets_depth(d, addr, bytes) && !depth_readback_to_guest(d)) return 0;
+        if (vram_read_meets_depth(d, addr, bytes) &&
+            !depth_readback_access(d, addr, bytes, 0)) return 0;
     }
     return 1;
+}
+
+/* A texture read through a reordering view of VRAM is decoded in pieces of up to 64 bytes, each a CPU
+ * read of its own. Where a depth buffer lies, its whole range is read once first: one depth readback. */
+static void tex_view_read(uint32_t addr, uint32_t bytes) {
+    if (!sr_vram_cpu_aperture(addr) || !(SR_PHYS(addr) & 0x00200000u)) return;
+    uint64_t lo, hi;
+    tex_source_range(addr, bytes, &lo, &hi);
+    if (vram_page_slots(vram_off((uint32_t)lo), (uint32_t)(hi - lo)) >> VRAM_PAGE_DEP)
+        (void)hook_vram_read((uint32_t)lo, (uint32_t)(hi - lo));   /* a failure stops the run at the decode's read */
 }
 
 /* Whether hook_vram_read(addr, bytes) would return at once: it submits nothing and reads nothing
@@ -11380,6 +11847,7 @@ static int hook_vram_read(uint32_t addr, uint32_t bytes) {
 static int hook_vram_read_quiet(uint32_t addr, uint32_t bytes) {
     if (!s_ready || !bytes) return 1;
     const uint64_t off0 = SR_PHYS(addr) - UINT64_C(0x04000000), off1 = off0 + bytes;
+    if (off0 < GEGPU_VRAM_BYTES && !vram_page_slots((uint32_t)off0, bytes)) return 1;
     if (vram_read_meets_queued(off0, off1, addr, bytes)) return 0;
     for (int i = 0; i < MAX_TGT; i++)
         if (vram_read_meets_drawn(&s_tgts[i], off0, off1)) return 0;
@@ -11391,22 +11859,25 @@ static int hook_vram_read_quiet(uint32_t addr, uint32_t bytes) {
 static int hook_vram_write_prepare(uint32_t addr, uint32_t bytes) {
     if (!s_ready || !is_vram(addr)) return 1;
     if (s_nbatch && !submit_pending()) return 0;
+    vram_pages_check("the preparation of a CPU store");
+    if (!(vram_page_slots(vram_off(addr), bytes) >> VRAM_PAGE_DEP)) return 1;
     for (int i = 0; i < MAX_DEP; i++) {
         DepthEnt *d = &s_deps[i];
         if (d->used && d->guest_dirty && depth_span_overlaps(d, addr, bytes) &&
-            !depth_readback_to_guest(d)) return 0;
+            !depth_readback_access(d, addr, bytes, 1)) return 0;
     }
     return 1;
 }
 
 static int hook_vram_pending(void) {
     if (s_nbatch) return 1;
-    for (int i = 0; i < MAX_TGT; i++) {
-        const Target *t = &s_tgts[i];
-        if (t->used && t->gpu_valid && t->clean_gen != t->render_gen) return 1;
+    vram_pages_check("the pending query");
+    for (uint32_t i = 0, left = s_slots_used; left; i++, left >>= 1) {
+        if (!(left & 1u)) continue;
+        if (i >= VRAM_PAGE_DEP) {
+            if (s_deps[i - VRAM_PAGE_DEP].guest_dirty) return 1;
+        } else if (s_tgts[i].gpu_valid && s_tgts[i].clean_gen != s_tgts[i].render_gen) return 1;
     }
-    for (int i = 0; i < MAX_DEP; i++)
-        if (s_deps[i].used && s_deps[i].guest_dirty) return 1;
     return 0;
 }
 
@@ -11465,6 +11936,7 @@ static int hook_xfer(uint32_t startdata) {
     /* The copy reads the newest pixels of its source box, and grows dst's drawn box as a draw does. The
      * write-backs reach the two images as held CPU writes, which they take before the copy. */
     if (!vram_box_settle(&from, src)) return 0;
+    if (!depth_finish_under_target(dst)) return 0;
     if (!target_claim_box(dst, (int)dx, (int)dy, (int)(dx + w), (int)(dy + h))) return 0;
     if (!target_sync_cpu_writes(src) || !src->gpu_valid) return 0;
     if (!target_sync_cpu_writes(dst) || !dst->gpu_valid) return 0;
@@ -11543,7 +12015,10 @@ int gegpu_replay_reset(void) {
         s_tgts[i].draw_x0 = s_tgts[i].draw_y0 = s_tgts[i].draw_x1 = s_tgts[i].draw_y1 = 0;
         s_tgts[i].drawn.n = 0;
     }
-    for (int i = 0; i < MAX_DEP; i++) s_deps[i].cpu_dirty = 1;
+    for (int i = 0; i < MAX_DEP; i++) {
+        s_deps[i].cpu_dirty = 1;
+        memset(&s_deps[i].image_has, 0, sizeof s_deps[i].image_has);
+    }
     for (int i = 0; i < s_tex_n; i++) s_tex[i].content_valid = 0;
     s_cur = NULL;
     s_snap_src = NULL;
@@ -12004,6 +12479,7 @@ static const GeGpuHooks k_hooks = {
     hook_tri, hook_sprite, hook_line, hook_point, gegpu_flush, hook_vram_dirty, hook_xfer,
     gegpu_capture_materialize, hook_vram_read, hook_vram_write_prepare, hook_vram_pending,
     hook_tnl_prim, hook_wing_tri, hook_wing_sprite, hook_vram_read_quiet,
+    hook_depth_written,
 };
 
 /* Supersampling's size check (ENHANCEMENT_CONTRACT.md 10.21). SSAA_EST_TARGETS is the render
