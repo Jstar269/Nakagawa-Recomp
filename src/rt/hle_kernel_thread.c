@@ -403,6 +403,42 @@ static uint32_t h_CheckThreadStack(CpuState *s) {
                                    sp, base, size);
     return sp - base;
 }
+/* sceKernelExtendThreadStack(size, func, param): func(param) runs on the calling thread, on a new
+ * stack of `size` bytes, and its result is the call's. PSPAutotests tests/threads/threads/extend.expected
+ * (rev 49ed32cd, recorded on a PSP): the thread is the same one, its status names the new stack
+ * (0x4000 for 0x4000, 0x200 for 512, 0x300 for 640), a call inside the function gets a further stack,
+ * sizes 0 to 384 are ILLEGAL_STACK_SIZE and -1 NO_MEMORY; the new stack starts with the thread's id and
+ * is filled with 0xFF, and $k0 still points into the first one. After the return the first stack is
+ * current again: PPSSPP-derived, not PSP-measured (hrydgard/ppsspp
+ * 6711a8bba8c5b0f33b1d25eb3bb8e8ee0bab2655, Core/HLE/sceKernelThread.cpp, sceKernelExtendThreadStack
+ * and __KernelReturnFromExtendStack), as are the function's first $sp, 16 bytes under the top, and the
+ * caller's other registers, which the function gets and leaves as any callee does. A NULL function
+ * crashes a PSP; it, an unreadable one and a depth past sched.c's limit stop the run by name. */
+static uint32_t h_ExtendThreadStack(CpuState *s) {
+    const uint32_t size = A0, func = A1, param = A2;
+    if (size < 0x200u) return HLE_KERNEL_ERROR_ILLEGAL_STACK_SIZE;
+    if (!func || (func & 3u) || !sr_guest_span_readable(func, 4u))
+        return hle_unmodelled_stop("sceKernelExtendThreadStack", "with function 0x%08x is not measured", func);
+    uint32_t stack = 0u;
+    const int extended = sched_extend_stack(size, &stack);
+    if (extended < 0)
+        return hle_unmodelled_stop("sceKernelExtendThreadStack", "from a stack extended as deep as the runtime holds");
+    if (!extended) return SCE_KERNEL_ERROR_NO_MEMORY;
+    const uint32_t caller_sp = s->r[29], caller_ra = s->r[31];
+    uint32_t fatal_target = 0u;
+    s->r[4] = param;
+    s->r[29] = stack;
+    s->r[31] = SR_HOST_RETURN_PC;
+    s->pc = func;
+    if (hle_dispatch_guest_scoped(s, func, "sceKernelExtendThreadStack function", &fatal_target)) {
+        s->flow_kind = SR_FLOW_FATAL;
+        s->flow_target = fatal_target;
+    }
+    s->r[29] = caller_sp;
+    s->r[31] = caller_ra;
+    sched_end_stack_extension();
+    return s->r[2];
+}
 /* sceKernelSleepThread[CB] blocks only when no wakeup is banked; a pending wakeup is
  * consumed and the call returns without waiting. The context check therefore asks the
  * wakeup count first, so a rejected call decrements nothing, sets no sleep marker, and
@@ -1066,6 +1102,7 @@ void hle_register_kernel_import_sweep_kernel_thread_1(void) {
 void hle_register_kernel_import_sweep_kernel_thread_2(void) {
     sr_hle_register(0x94416130u, "sceKernelGetThreadmanIdList", h_GetThreadmanIdList);
     sr_hle_register(0x57cf62ddu, "sceKernelGetThreadmanIdType", h_GetThreadmanIdType);
+    sr_hle_register(0xbc80ec7cu, "sceKernelExtendThreadStack", h_ExtendThreadStack);
     sr_hle_register(0x52089ca1, "sceKernelGetThreadStackFreeSize", h_GetThreadStackFreeSize);
 }
 

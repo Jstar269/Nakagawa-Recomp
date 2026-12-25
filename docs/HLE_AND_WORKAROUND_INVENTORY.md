@@ -46,13 +46,13 @@ names #341 on every entry and only shrinks: reviewing a handler retires its entr
 <!-- BEGIN GENERATED HLE STATUS CENSUS -->
 ### HLE Semantic Status Census
 
-Registered NIDs: **805** (dedicated **766**, fake_success **3**, controlled_unsupported **36**).
-Semantic handler census: **741** handlers across **33** API families, covering **773** handler-associated NID registrations.
+Registered NIDs: **810** (dedicated **771**, fake_success **3**, controlled_unsupported **36**).
+Semantic handler census: **746** handlers across **33** API families, covering **778** handler-associated NID registrations.
 
 | Semantic Status | Handlers | NID Registrations |
 | :--- | :---: | :---: |
 | `complete` | 14 | 25 |
-| `partial` | 514 | 527 |
+| `partial` | 519 | 532 |
 | `compatibility` | 1 | 1 |
 | `controlled_unsupported` | 3 | 7 |
 | `unreviewed` | 209 | 213 |
@@ -74,7 +74,7 @@ Semantic handler census: **741** handlers across **33** API families, covering *
 | `sceHttps` | 0 | 4 | 0 | 0 | 0 | 4 | 4 |
 | `sceImpose` | 0 | 0 | 0 | 0 | 2 | 2 | 2 |
 | `sceIo` | 2 | 29 | 0 | 0 | 3 | 34 | 34 |
-| `sceKernel` | 3 | 162 | 0 | 0 | 39 | 204 | 224 |
+| `sceKernel` | 3 | 163 | 0 | 0 | 39 | 205 | 225 |
 | `sceMp3` | 0 | 2 | 0 | 0 | 20 | 22 | 22 |
 | `sceMpeg` | 0 | 12 | 0 | 2 | 26 | 40 | 40 |
 | `sceMpegbase` | 0 | 6 | 0 | 0 | 0 | 6 | 6 |
@@ -84,15 +84,15 @@ Semantic handler census: **741** handlers across **33** API families, covering *
 | `scePower` | 0 | 19 | 0 | 0 | 0 | 19 | 24 |
 | `scePsmf` | 0 | 4 | 0 | 0 | 14 | 18 | 18 |
 | `sceReg` | 0 | 15 | 0 | 0 | 0 | 15 | 15 |
-| `sceRtc` | 5 | 28 | 0 | 0 | 1 | 34 | 34 |
+| `sceRtc` | 5 | 29 | 0 | 0 | 1 | 35 | 35 |
 | `sceSas` | 0 | 5 | 0 | 1 | 22 | 28 | 32 |
 | `sceSsl` | 0 | 2 | 0 | 0 | 0 | 2 | 2 |
 | `sceUmd` | 0 | 11 | 1 | 0 | 2 | 14 | 14 |
-| `sceUtility` | 0 | 25 | 0 | 0 | 12 | 37 | 37 |
+| `sceUtility` | 0 | 28 | 0 | 0 | 12 | 40 | 40 |
 | `sceVaudio` | 0 | 3 | 0 | 0 | 0 | 3 | 3 |
 | `sceVideocodec` | 0 | 10 | 0 | 0 | 0 | 10 | 10 |
 | `sceWlan` | 0 | 1 | 0 | 0 | 1 | 2 | 3 |
-| **Total** | **14** | **514** | **1** | **3** | **209** | **741** | **773** |
+| **Total** | **14** | **519** | **1** | **3** | **209** | **746** | **778** |
 
 #### Complete Handlers (Evidence-Backed)
 
@@ -975,6 +975,10 @@ Semantic handler census: **741** handlers across **33** API families, covering *
 - **`h_ExitThread`** (`sceKernel`): `sceKernelExitThread` (0xaa73c935)
   - Limitation: worker ExitThread status and WaitThreadEnd/ReferThreadStatus outcomes are covered for four values; main/launcher teardown, callbacks during exit, and other thread roles are not established
   - Evidence: docs/HARDWARE_ORACLE.md (PSP-THREAD-EXIT-001: ED-X77, ED-X00, ED-XNEG, and ED-XERR)
+- **`h_ExtendThreadStack`** (`sceKernel`): `sceKernelExtendThreadStack` (0xbc80ec7c)
+  - Limitation: the return to the first stack and the first $sp are PPSSPP-derived, not PSP-measured (hrydgard/ppsspp 6711a8bba8c5, sceKernelExtendThreadStack); a NULL function and a fifth nested call stop the run by name
+  - Evidence: tests/native/hle_thread_selftest.c:test_extend_thread_stack_autotest
+  - Evidence: PSPAutotests tests/threads/threads/extend.expected (49ed32cd, recorded on a PSP)
 - **`h_FreeFpl`** (`sceKernel`): `sceKernelFreeFpl` (0xf6414a71)
   - Limitation: valid block frees and resulting free counts are covered; invalid, unaligned, repeated, or foreign-pool frees and waiter ordering are not established by the cited cells
   - Evidence: docs/HARDWARE_ORACLE.md (PSP-HLE-KERNEL-STATUS-001: fpl-free-a, fpl-free-b, and status after free)
@@ -1958,6 +1962,10 @@ Semantic handler census: **741** handlers across **33** API families, covering *
   - Evidence: tests/native/hle_thread_selftest.c:test_rtc_date_conversions_autotest
   - Evidence: PSPAutotests tests/rtc/lookup.expected (49ed32cd, recorded on a PSP): checkIsLeapYear
   - Evidence: docs/HARDWARE_ORACLE.md (PSP-SAFE-SCALAR-001: rtc-valid-feb-29-1900)
+- **`h_RtcParseDateTime`** (`sceRtc`): `sceRtcParseDateTime` (0xdfbc5f16)
+  - Limitation: a fraction other than .00, an RFC 2822 zone other than +0000 and a first word that is no weekday are PPSSPP-derived, not PSP-measured (hrydgard/ppsspp 6711a8bba8c5, rtcParseRFC3339 and rtcParseRFC2822), and logged once per run; a date that does not exist and a NULL pointer stop the run by name
+  - Evidence: tests/native/hle_thread_selftest.c:test_rtc_parse_date_time_autotest
+  - Evidence: PSPAutotests tests/rtc/convert.expected (49ed32cd, recorded on a PSP): fourteen texts
 - **`h_RtcSetDosTime`** (`sceRtc`): `sceRtcSetDosTime` (0xf006f264)
   - Limitation: the MS-DOS fields as they stand, month 0, day 0 and hour 24 included (recorded); a NULL or unmapped pointer is not measured and stops the run by name
   - Evidence: tests/native/hle_thread_selftest.c:test_rtc_date_conversions_autotest
@@ -2121,10 +2129,23 @@ Semantic handler census: **741** handlers across **33** API families, covering *
   - Evidence: docs/HARDWARE_ORACLE.md (PSP-HLE-SYSPARAM-001: string-id-1-len-0x80, string-id-1-len-0x04)
   - Evidence: tests/native/hle_thread_selftest.c:test_sysparam_nickname_string
   - Evidence: tests/native/hle_thread_selftest.c:test_sysparam_nickname_from_launcher
+- **`h_HtmlViewerInit`** (`sceUtility`): `sceUtilityHtmlViewerInitStart` (0xcdc3aa41)
+  - Limitation: the runtime has no web browser: a valid InitStart brings up a viewer that shows no page; success itself, INVALID_STATUS while one is up and 4.5 MB with option 0x400 are PPSSPP-derived, not PSP-measured (hrydgard/ppsspp 6711a8bba8c5, PSPHtmlViewerDialog), and logged once per run
+  - Evidence: tests/native/hle_thread_selftest.c:test_html_viewer_without_a_browser
+  - Evidence: PSPAutotests tests/utility/dialog/htmlviewer.expected (49ed32cd, recorded on a PSP): the six sizes, INVALID_PARAM_SIZE for the others, 0x800200d9 without 3.5 MB of free memory, and not busy while a message dialog runs
+- **`h_HtmlViewerShutdown`** (`sceUtility`): `sceUtilityHtmlViewerShutdownStart` (0xf5ce1134)
+  - Limitation: INVALID_STATUS outside FINISHED and the memory given back here are PPSSPP-derived, not PSP-measured (hrydgard/ppsspp 6711a8bba8c5, PSPHtmlViewerDialog)
+  - Evidence: tests/native/hle_thread_selftest.c:test_html_viewer_without_a_browser
+  - Evidence: PSPAutotests tests/utility/dialog/htmlviewer.expected (49ed32cd, recorded on a PSP): WRONG_TYPE when no HTML viewer was started
 - **`h_HtmlViewerStatus`** (`sceUtility`): `sceUtilityHtmlViewerGetStatus` (0xbda7d894)
-  - Limitation: always WRONG_TYPE: the runtime has no HTML viewer dialog, and its InitStart import is not registered
+  - Limitation: the states after a valid InitStart follow the shared dialog model, one vblank a step; how long a PSP takes is not measured
   - Evidence: tests/native/hle_thread_selftest.c:test_imports_20261102_measured_contracts
+  - Evidence: tests/native/hle_thread_selftest.c:test_html_viewer_without_a_browser
   - Evidence: PSPAutotests tests/utility/dialog/status.expected and htmlviewer.expected (1a9e6c31, recorded on a PSP): html=WRONG_TYPE when no HTML viewer was started
+- **`h_HtmlViewerUpdate`** (`sceUtility`): `sceUtilityHtmlViewerUpdate` (0x05afb9e4)
+  - Limitation: no page is shown and nothing connects: a person at the window is told so and closes the notice, otherwise the viewer finishes at the second Update; result 0 for a closed browser and INVALID_STATUS are PPSSPP-derived, not PSP-measured (hrydgard/ppsspp 6711a8bba8c5, PSPHtmlViewerDialog)
+  - Evidence: tests/native/hle_thread_selftest.c:test_html_viewer_without_a_browser
+  - Evidence: PSPAutotests tests/utility/dialog/htmlviewer.expected (49ed32cd, recorded on a PSP): WRONG_TYPE when no HTML viewer was started
 - **`h_MsgDialogAbort`** (`sceUtility`): `sceUtilityMsgDialogAbort` (0x4928bd96)
   - Limitation: return codes and the RUNNING to FINISHED step after the 8th Update are pspautotests-recorded; an earlier Abort finishes on the next Update here, not at the 8th (which holds for one Update per vblank only), and the dialog's own result word (+0x30) is not written; the common result written (2, SCE_UTILITY_DIALOG_RESULT_ABORT in PPSSPP's PSPDialog.h) is this model's choice, not PSP-measured and queued for the next PSP matrix run: PPSSPP's message dialog writes no common result on an abort (3bc60270 and v2.0), and a button answer the model wrote at the first Update stays, where a PSP leaves buttonPressed unchanged
   - Evidence: tests/native/hle_thread_selftest.c:test_msg_dialog_abort_sequence

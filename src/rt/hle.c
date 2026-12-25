@@ -3121,6 +3121,7 @@ void utility_dialogs_reset_locked(void) {
         d->work_started = d->work_done = d->aborted = d->adhoc_pending = 0u;
     }
     s_utility_slot = UTILITY_SLOT_NONE;
+    hle_htmlviewer_reset_locked();
 }
 int s_osk_status = OSK_NONE;
 /* Test-only: free the utility dialog slot, forgetting the keyboard (abandoning any answer still

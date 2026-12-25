@@ -2192,6 +2192,14 @@ HANDLER_METADATA: dict[str, HandlerMetadata] = {
         ],
         "limitation": "offset 0 with a fraction below 0.01 s is recorded; another offset, the fixed .00 for a larger fraction and the invalid-pointer result are PPSSPP-derived, not PSP-measured, and logged once per run",
     },
+    "h_RtcParseDateTime": {
+        "status": "partial",
+        "evidence": [
+            "tests/native/hle_thread_selftest.c:test_rtc_parse_date_time_autotest",
+            "PSPAutotests tests/rtc/convert.expected (49ed32cd, recorded on a PSP): fourteen texts",
+        ],
+        "limitation": "a fraction other than .00, an RFC 2822 zone other than +0000 and a first word that is no weekday are PPSSPP-derived, not PSP-measured (hrydgard/ppsspp 6711a8bba8c5, rtcParseRFC3339 and rtcParseRFC2822), and logged once per run; a date that does not exist and a NULL pointer stop the run by name",
+    },
     "h_RtcFormatRFC3339Local": {
         "status": "partial",
         "evidence": [
@@ -2436,13 +2444,38 @@ HANDLER_METADATA: dict[str, HandlerMetadata] = {
         ],
         "limitation": "points * vRes / 72 in float with errorCode 0; a NULL library writes INVALID_LIB and returns 0.0 (measured); a library already closed (the PSP still converts) and a NULL errorCode (the PSP crashes) are not modeled and stop the run by name",
     },
+    "h_HtmlViewerInit": {
+        "status": "partial",
+        "evidence": [
+            "tests/native/hle_thread_selftest.c:test_html_viewer_without_a_browser",
+            "PSPAutotests tests/utility/dialog/htmlviewer.expected (49ed32cd, recorded on a PSP): the six sizes, INVALID_PARAM_SIZE for the others, 0x800200d9 without 3.5 MB of free memory, and not busy while a message dialog runs",
+        ],
+        "limitation": "the runtime has no web browser: a valid InitStart brings up a viewer that shows no page; success itself, INVALID_STATUS while one is up and 4.5 MB with option 0x400 are PPSSPP-derived, not PSP-measured (hrydgard/ppsspp 6711a8bba8c5, PSPHtmlViewerDialog), and logged once per run",
+    },
+    "h_HtmlViewerUpdate": {
+        "status": "partial",
+        "evidence": [
+            "tests/native/hle_thread_selftest.c:test_html_viewer_without_a_browser",
+            "PSPAutotests tests/utility/dialog/htmlviewer.expected (49ed32cd, recorded on a PSP): WRONG_TYPE when no HTML viewer was started",
+        ],
+        "limitation": "no page is shown and nothing connects: a person at the window is told so and closes the notice, otherwise the viewer finishes at the second Update; result 0 for a closed browser and INVALID_STATUS are PPSSPP-derived, not PSP-measured (hrydgard/ppsspp 6711a8bba8c5, PSPHtmlViewerDialog)",
+    },
     "h_HtmlViewerStatus": {
         "status": "partial",
         "evidence": [
             "tests/native/hle_thread_selftest.c:test_imports_20261102_measured_contracts",
+            "tests/native/hle_thread_selftest.c:test_html_viewer_without_a_browser",
             "PSPAutotests tests/utility/dialog/status.expected and htmlviewer.expected (1a9e6c31, recorded on a PSP): html=WRONG_TYPE when no HTML viewer was started",
         ],
-        "limitation": "always WRONG_TYPE: the runtime has no HTML viewer dialog, and its InitStart import is not registered",
+        "limitation": "the states after a valid InitStart follow the shared dialog model, one vblank a step; how long a PSP takes is not measured",
+    },
+    "h_HtmlViewerShutdown": {
+        "status": "partial",
+        "evidence": [
+            "tests/native/hle_thread_selftest.c:test_html_viewer_without_a_browser",
+            "PSPAutotests tests/utility/dialog/htmlviewer.expected (49ed32cd, recorded on a PSP): WRONG_TYPE when no HTML viewer was started",
+        ],
+        "limitation": "INVALID_STATUS outside FINISHED and the memory given back here are PPSSPP-derived, not PSP-measured (hrydgard/ppsspp 6711a8bba8c5, PSPHtmlViewerDialog)",
     },
     "h_ScreenshotStatus": {
         "status": "partial",
@@ -2729,6 +2762,14 @@ HANDLER_METADATA: dict[str, HandlerMetadata] = {
             "public PSPSDK contract (pspthreadman.h: sceKernelGetThreadmanIdType returns a SceKernelIdListType)",
         ],
         "limitation": "a thread and the unknown ids are recorded; the numbers of the other classes are the PSPSDK's; thread event handlers do not exist in this runtime",
+    },
+    "h_ExtendThreadStack": {
+        "status": "partial",
+        "evidence": [
+            "tests/native/hle_thread_selftest.c:test_extend_thread_stack_autotest",
+            "PSPAutotests tests/threads/threads/extend.expected (49ed32cd, recorded on a PSP)",
+        ],
+        "limitation": "the return to the first stack and the first $sp are PPSSPP-derived, not PSP-measured (hrydgard/ppsspp 6711a8bba8c5, sceKernelExtendThreadStack); a NULL function and a fifth nested call stop the run by name",
     },
     "h_ReleaseWaitThread": {
         "status": "partial",
@@ -4525,6 +4566,7 @@ SUBSYSTEM_BY_PREFIX = {
     "sceKernelDeleteThread": "kernel_thread",
     "sceKernelExitDeleteThread": "kernel_thread",
     "sceKernelExitThread": "kernel_thread",
+    "sceKernelExtendThreadStack": "kernel_thread",
     "sceKernelGetCallbackCount": "kernel_thread",
     "sceKernelGetThreadCurrentPriority": "kernel_thread",
     "sceKernelGetThreadExitStatus": "kernel_thread",

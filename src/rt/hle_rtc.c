@@ -693,6 +693,109 @@ static uint32_t h_RtcFormatRFC3339Local(CpuState *s) {
     return rtc_format(A0, A1, psp_profile_local_offset_minutes(NULL, NULL), 1);
 }
 
+/* `count` decimal digits at *p; *p moves past them. */
+static int rtc_parse_digits(const char **p, int count, uint32_t *out) {
+    uint32_t value = 0u;
+    for (int i = 0; i < count; i++, (*p)++) {
+        if (**p < '0' || **p > '9') return 0;
+        value = value * 10u + (uint32_t)(**p - '0');
+    }
+    *out = value;
+    return 1;
+}
+static int rtc_parse_char(const char **p, char c) { return **p == c && *(*p)++ != '\0'; }
+/* "07:12:15" */
+static int rtc_parse_clock(const char **p, RtcDateTime *date) {
+    return rtc_parse_digits(p, 2, &date->hour) && rtc_parse_char(p, ':') &&
+           rtc_parse_digits(p, 2, &date->minute) && rtc_parse_char(p, ':') &&
+           rtc_parse_digits(p, 2, &date->second);
+}
+/* "+01:00" (colon) or "+0100", to the end of the text. */
+static int rtc_parse_zone(const char *p, int colon, int *minutes) {
+    uint32_t hours, rest;
+    const int west = *p == '-';
+    if (*p != '+' && *p != '-') return 0;
+    p++;
+    if (!rtc_parse_digits(&p, 2, &hours) || (colon && !rtc_parse_char(&p, ':')) ||
+        !rtc_parse_digits(&p, 2, &rest) || *p) return 0;
+    *minutes = (west ? -1 : 1) * (int)(hours * 60u + rest);
+    return 1;
+}
+/* RFC 3339, "2010-09-20T07:12:15.00+01:00": the fraction may be missing, the zone may be Z. */
+static int rtc_parse_rfc3339(const char *p, RtcDateTime *date, int *minutes, int *derived) {
+    if (!rtc_parse_digits(&p, 4, &date->year) || !rtc_parse_char(&p, '-') ||
+        !rtc_parse_digits(&p, 2, &date->month) || !rtc_parse_char(&p, '-') ||
+        !rtc_parse_digits(&p, 2, &date->day) || !rtc_parse_char(&p, 'T') || !rtc_parse_clock(&p, date))
+        return 0;
+    if (rtc_parse_char(&p, '.')) {
+        uint32_t digits = 0u;
+        for (uint32_t unit = 100000u; unit && *p >= '0' && *p <= '9'; unit /= 10u, p++, digits++)
+            date->microsecond += unit * (uint32_t)(*p - '0');
+        if (digits != 2u || date->microsecond) *derived = 1;
+    }
+    if (p[0] == 'Z' && !p[1]) return 1;
+    return rtc_parse_zone(p, 1, minutes);
+}
+/* RFC 2822, "Mon, 30 Jan 2012 02:12:15 +0000": a weekday and single spaces are needed. */
+static int rtc_parse_rfc2822(const char *p, RtcDateTime *date, int *minutes, int *derived) {
+    static const char months[] = "JanFebMarAprMayJunJulAugSepOctNovDec";
+    static const char *const weekdays[] = {"Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday", "Sunday"};
+    const size_t word = strcspn(p, " ,");
+    int known = 0;
+    for (size_t i = 0; i < 7u; i++)
+        if ((word == 3u || word == strlen(weekdays[i])) && !strncmp(p, weekdays[i], word)) known = 1;
+    if (!known) *derived = 1;
+    p += word;
+    if (!rtc_parse_char(&p, ',') || !rtc_parse_char(&p, ' ') || !rtc_parse_digits(&p, 2, &date->day) ||
+        !rtc_parse_char(&p, ' ')) return 0;
+    for (uint32_t i = 0; i < 12u; i++)
+        if (!strncmp(p, months + 3u * i, 3u)) date->month = i + 1u;
+    if (!date->month) return 0;
+    p += 3;
+    if (!rtc_parse_char(&p, ' ') || !rtc_parse_digits(&p, 4, &date->year) || !rtc_parse_char(&p, ' ') ||
+        !rtc_parse_clock(&p, date) || !rtc_parse_char(&p, ' ') || !rtc_parse_zone(p, 0, minutes)) return 0;
+    if (*minutes) *derived = 1;
+    return 1;
+}
+/* sceRtcParseDateTime(u64 *tick, const char *text): the UTC tick of an RFC 3339 or RFC 2822 date.
+ * PSPAutotests tests/rtc/convert.expected (rev 49ed32cd, recorded on a PSP, fourteen texts): five are read
+ * (RFC 3339 with Z, with +01:00 and without a fraction; RFC 2822 with a short and a full weekday) and
+ * return 0; the others (no zone, a space for the T, a time or a date alone, no weekday, two spaces, words,
+ * an empty text) return -1 and leave the tick as it was. PPSSPP-derived, not PSP-measured
+ * (hrydgard/ppsspp 6711a8bba8c5b0f33b1d25eb3bb8e8ee0bab2655, Core/HLE/sceRtc.cpp, rtcParseRFC3339 and
+ * rtcParseRFC2822), said once in the log: a fraction other than .00, an RFC 2822 zone other than +0000
+ * and a first word that is no weekday. A date that doesn't exist, one that the zone moves before year 1
+ * and a NULL (it crashes a PSP) or unmapped pointer stop the run by name. */
+static uint32_t h_RtcParseDateTime(CpuState *s) {
+    static int noted;
+    char text[64];
+    RtcDateTime date = {0};
+    int minutes = 0, derived = 0;
+    if (!A0 || !sr_guest_span_writable(A0, 8u) || !A1 || !sr_guest_span_readable(A1, 1u))
+        return hle_unmodelled_stop("sceRtcParseDateTime", "with tick 0x%08x and text 0x%08x is not measured", A0, A1);
+    if (!guest_cstr(A1, text, sizeof text)) return 0xffffffffu;   /* longer than either form */
+    if (!rtc_parse_rfc3339(text, &date, &minutes, &derived)) {
+        memset(&date, 0, sizeof date);
+        minutes = derived = 0;
+        if (!rtc_parse_rfc2822(text, &date, &minutes, &derived)) return 0xffffffffu;
+    }
+    if (!date.year || !date.day || date.day > rtc_days_in_month(date.year, date.month) || date.hour > 23u ||
+        date.minute > 59u || date.second > 59u)
+        return hle_unmodelled_stop("sceRtcParseDateTime", "with a date that doesn't exist (%u-%u-%u %u:%u:%u) is "
+                                   "not measured", date.year, date.month, date.day, date.hour, date.minute, date.second);
+    const uint64_t local = rtc_datetime_to_tick(&date);
+    if (minutes > 0 && local < (uint64_t)minutes * 60000000u)
+        return hle_unmodelled_stop("sceRtcParseDateTime", "with a time before year 1 is not measured");
+    if (derived && !noted) {
+        noted = 1;
+        fprintf(stderr, "HLE: PPSSPP-derived, not PSP-measured: sceRtcParseDateTime with a fraction, an RFC 2822 "
+                        "time zone or a first word that is no weekday\n");
+    }
+    uint64_t utc;
+    rtc_add_offset_wrap(local, -(int64_t)minutes, &utc);
+    return rtc_write_u64(A0, utc) ? 0u : RTC_ILLEGAL_ADDR;
+}
+
 static uint32_t h_RtcConvertUtcToLocal(CpuState *s) {
     (void)s;
     uint64_t in, out;
@@ -733,6 +836,7 @@ void hle_register_time_rtc(void) {
     sr_hle_register(0x27f98543u, "sceRtcFormatRFC3339LocalTime", h_RtcFormatRFC3339Local);
     sr_hle_register(0xc663b3b9u, "sceRtcFormatRFC2822", h_RtcFormatRFC2822);
     sr_hle_register(0x0498fb3cu, "sceRtcFormatRFC3339", h_RtcFormatRFC3339);
+    sr_hle_register(0xdfbc5f16u, "sceRtcParseDateTime", h_RtcParseDateTime);
 }
 
 /* From hle_register_unregistered_import_batch(). */

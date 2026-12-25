@@ -3385,6 +3385,8 @@ typedef void (*SrUidVisitor)(uint32_t uid, void *ctx);
 int      sched_visit_threadman_ids(int tmid, SrUidVisitor visit, void *ctx);
 uint32_t sched_thread_exit_status(uint32_t uid);
 uint32_t sched_thread_stack_free_size(uint32_t uid);  /* sceKernelGetThreadStackFreeSize */
+int      sched_extend_stack(uint32_t size, uint32_t *sp_out);  /* 1; 0 no memory; -1 too deep */
+void     sched_end_stack_extension(void);
 /* The calling thread's user-visible stack range (sceKernelCheckThreadStack); 0 with no thread. */
 int      sched_current_thread_stack_range(uint32_t *base_out, uint32_t *size_out);
 /* High user-partition blocks, carved from the top of the thread-stack arena (sched.c). At most

@@ -102,6 +102,12 @@
     "name": "sceKernelSetCompiledSdkVersion401_402",
     "status": "complete"
   },
+  "0x05afb9e4": {
+    "classification": "dedicated",
+    "handler": "h_HtmlViewerUpdate",
+    "name": "sceUtilityHtmlViewerUpdate",
+    "status": "partial"
+  },
   "0x05db22ce": {
     "classification": "dedicated",
     "handler": "h_GeUnsetCallback",
@@ -3622,6 +3628,12 @@
     "name": "sceFontGetFontList",
     "status": "partial"
   },
+  "0xbc80ec7c": {
+    "classification": "dedicated",
+    "handler": "h_ExtendThreadStack",
+    "name": "sceKernelExtendThreadStack",
+    "status": "partial"
+  },
   "0xbd11b7c2": {
     "classification": "dedicated",
     "handler": "h_SasGetGrain",
@@ -3891,6 +3903,12 @@
     "classification": "dedicated",
     "handler": "h_CancelEventFlag",
     "name": "sceKernelCancelEventFlag",
+    "status": "partial"
+  },
+  "0xcdc3aa41": {
+    "classification": "dedicated",
+    "handler": "h_HtmlViewerInit",
+    "name": "sceUtilityHtmlViewerInitStart",
     "status": "partial"
   },
   "0xcdf8ecb9": {
@@ -4223,6 +4241,12 @@
     "classification": "dedicated",
     "handler": "h_PowerUnregisterCallback",
     "name": "scePowerUnregisterCallback",
+    "status": "partial"
+  },
+  "0xdfbc5f16": {
+    "classification": "dedicated",
+    "handler": "h_RtcParseDateTime",
+    "name": "sceRtcParseDateTime",
     "status": "partial"
   },
   "0xdfe53e03": {
@@ -4626,6 +4650,12 @@
     "handler": "h_Mp3ReleaseMp3Handle",
     "name": "sceMp3ReleaseMp3Handle",
     "status": "unreviewed"
+  },
+  "0xf5ce1134": {
+    "classification": "dedicated",
+    "handler": "h_HtmlViewerShutdown",
+    "name": "sceUtilityHtmlViewerShutdownStart",
+    "status": "partial"
   },
   "0xf6107f00": {
     "classification": "controlled_unsupported",

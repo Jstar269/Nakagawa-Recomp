@@ -70072,6 +70072,347 @@ static void destroy_vpl_fixture_waiter(TCB *thread) {
     thread->coro = NULL;
 }
 
+/* #5680: sceKernelExtendThreadStack against PSPAutotests tests/threads/threads/extend.expected (rev 49ed32cd,
+ * recorded on a PSP). The bodies run on real scheduler threads, through sr_syscall. */
+#define EXT_NID          0xbc80ec7cu
+#define EXT_MAIN         0x08a31000u
+#define EXT_FUNC         0x08a31080u
+#define EXT_NESTED       0x08a31100u
+#define EXT_DEEPER       0x08a31180u
+#define EXT_EXITS        0x08a31200u
+#define EXT_WORKER       0x08a31280u
+#define EXT_WAITS        0x08a31300u
+#define EXT_THREAD_INFO  0x08a31400u
+#define EXT_MAX_FREE     0xa291f107u
+static struct {
+    uint32_t main_uid, main_base, main_size, param, uid, base, size, k0, sp, first, second, seen_free, caller;
+    int runs, deepest, worker_runs, main_done;
+    uint32_t worker_base[2], nested_base, waited;
+} s_ext;
+
+static uint32_t ext_call(CpuState *cpu, uint32_t nid, uint32_t a0, uint32_t a1, uint32_t a2) {
+    cpu->r[4] = a0; cpu->r[5] = a1; cpu->r[6] = a2;
+    return sr_syscall(cpu, nid);
+}
+static void ext_status(CpuState *cpu, uint32_t uid, uint32_t *base, uint32_t *size) {
+    MEM_W32(EXT_THREAD_INFO, 0x68u);
+    (void)ext_call(cpu, 0x17c1684eu, uid, EXT_THREAD_INFO, 0u);
+    *base = MEM_R32(EXT_THREAD_INFO + 0x30u);
+    *size = MEM_R32(EXT_THREAD_INFO + 0x34u);
+}
+static void ext_func(CpuState *cpu) {
+    s_ext.runs++;
+    s_ext.param = cpu->r[4];
+    s_ext.sp = cpu->r[29];
+    s_ext.k0 = cpu->r[26];
+    s_ext.caller = cpu->r[16];
+    s_ext.uid = ext_call(cpu, NID_SCE_KERNEL_GET_THREAD_ID, 0u, 0u, 0u);
+    ext_status(cpu, s_ext.uid, &s_ext.base, &s_ext.size);
+    s_ext.first = MEM_R32(s_ext.base);
+    s_ext.second = MEM_R32(s_ext.base + 4u);
+    s_ext.seen_free = ext_call(cpu, EXT_MAX_FREE, 0u, 0u, 0u);
+    cpu->r[3] = 0x9abcdef0u;
+    cpu->r[2] = 0x12345678u;
+}
+static void ext_nested(CpuState *cpu) {
+    uint32_t size;
+    ext_status(cpu, 0u, &s_ext.nested_base, &size);
+    expect(size == 0x4000u, "extend: the outer function runs on its 0x4000 bytes");
+    cpu->r[2] = ext_call(cpu, EXT_NID, 0x8000u, EXT_FUNC, 0xc0de1c71u);
+}
+static void ext_deeper(CpuState *cpu) {
+    s_ext.deepest++;
+    cpu->r[2] = ext_call(cpu, EXT_NID, 0x400u, EXT_DEEPER, 0u);
+}
+/* A stronger thread takes a stack of its own while the caller waits on its extension. */
+static void ext_waits(CpuState *cpu) {
+    uint32_t base, size;
+    ext_status(cpu, 0u, &base, &size);
+    MEM_W32(base + 0x40u, 0x5afe5afeu);
+    (void)ext_call(cpu, NID_SCE_KERNEL_DELAY_THREAD, 1000u, 0u, 0u);
+    s_ext.waited = MEM_R32(base + 0x40u);
+    cpu->r[2] = 7u;
+}
+static void ext_exits(CpuState *cpu) { (void)ext_call(cpu, 0xaa73c935u, 0u, 0u, 0u); }
+static void ext_worker(CpuState *cpu) {
+    uint32_t size;
+    ext_status(cpu, 0u, &s_ext.worker_base[s_ext.worker_runs++ & 1], &size);
+    (void)ext_call(cpu, EXT_NID, 0x4000u, EXT_EXITS, 0u);
+    expect(0, "extend: a function that ends the thread doesn't return");
+}
+static void ext_main(CpuState *cpu) {
+    char what[128];
+    uint32_t base, size;
+    s_ext.main_uid = ext_call(cpu, NID_SCE_KERNEL_GET_THREAD_ID, 0u, 0u, 0u);
+    ext_status(cpu, s_ext.main_uid, &s_ext.main_base, &s_ext.main_size);
+    const uint32_t sp = cpu->r[29], ra = cpu->r[31], k0 = cpu->r[26];
+    const uint32_t before = ext_call(cpu, EXT_MAX_FREE, 0u, 0u, 0u);
+
+    cpu->r[16] = 0xca11e4u;
+    const uint32_t result = ext_call(cpu, EXT_NID, 0x4000u, EXT_FUNC, 0xc0debeefu);
+    expect(result == 0x12345678u && cpu->r[3] == 0x9abcdef0u, "extend: the function's result is the call's");
+    expect(s_ext.param == 0xc0debeefu && s_ext.uid == s_ext.main_uid && s_ext.caller == 0xca11e4u,
+           "extend: the function gets its parameter, on the same thread");
+    expect(s_ext.size == 0x4000u && s_ext.base != s_ext.main_base && s_ext.sp > s_ext.base + 0x3f00u &&
+               s_ext.sp <= s_ext.base + 0x4000u - 0x10u && !(s_ext.sp & 15u),
+           "extend: the thread's status names a new 0x4000-byte stack, and the function runs on it");
+    expect(s_ext.first == s_ext.main_uid && s_ext.second == 0xffffffffu && s_ext.k0 == k0 &&
+               k0 >= s_ext.main_base && k0 < s_ext.main_base + s_ext.main_size,
+           "extend: it starts with the thread's id, is filled with 0xFF, and $k0 stays in the first stack");
+    ext_status(cpu, 0u, &base, &size);
+    expect(base == s_ext.main_base && size == s_ext.main_size && cpu->r[29] == sp && cpu->r[31] == ra,
+           "extend: the first stack is current again after the return");
+    expect(before - s_ext.seen_free == 0x4000u && ext_call(cpu, EXT_MAX_FREE, 0u, 0u, 0u) == before,
+           "extend: the stack takes user memory while the function runs and gives it back");
+
+    s_ext.param = 0u;
+    expect(ext_call(cpu, EXT_NID, 0x4000u, EXT_NESTED, 0xc0debeefu) == 0x12345678u && s_ext.param == 0xc0de1c71u &&
+               s_ext.size == 0x8000u && s_ext.base != s_ext.nested_base && s_ext.base != s_ext.main_base,
+           "extend: a call inside the function gets a further stack");
+
+    static const struct { uint32_t size, result, stack; } sizes[] = {
+        { 0u, 0x80020194u, 0u }, { 0xffffffffu, 0x80020190u, 0u }, { 1u, 0x80020194u, 0u },
+        { 256u, 0x80020194u, 0u }, { 384u, 0x80020194u, 0u }, { 511u, 0x80020194u, 0u },
+        { 512u, 0x12345678u, 0x200u }, { 640u, 0x12345678u, 0x300u }, { 768u, 0x12345678u, 0x300u },
+        { 1024u, 0x12345678u, 0x400u }, { 0x08000000u, 0x80020190u, 0u },
+    };
+    for (size_t i = 0; i < sizeof sizes / sizeof sizes[0]; i++) {
+        const int runs = s_ext.runs;
+        s_ext.size = 0u;
+        snprintf(what, sizeof what, "extend: size 0x%x", (unsigned)sizes[i].size);
+        expect(ext_call(cpu, EXT_NID, sizes[i].size, EXT_FUNC, 1u) == sizes[i].result &&
+                   s_ext.size == sizes[i].stack && s_ext.runs == runs + (sizes[i].stack != 0u), what);
+    }
+    expect(ext_call(cpu, EXT_NID, 0x1000u, EXT_WAITS, 0u) == 7u && s_ext.waited == 0x5afe5afeu,
+           "extend: the function may wait, and its stack stays its own");
+
+    uint32_t stops = sr_hle_test_unmodelled_stops();
+    (void)ext_call(cpu, EXT_NID, 0x1000u, 0u, 0u);
+    expect(sr_hle_test_unmodelled_stops() == stops + 1u, "extend: a NULL function stops by name");
+    stops = sr_hle_test_unmodelled_stops();
+    (void)ext_call(cpu, EXT_NID, 0x400u, EXT_DEEPER, 0u);
+    expect(s_ext.deepest == 4 && sr_hle_test_unmodelled_stops() == stops + 1u,
+           "extend: a call past the depth the runtime holds stops by name");
+    cpu->flow_kind = 0u;
+    ext_status(cpu, 0u, &base, &size);
+    expect(base == s_ext.main_base && ext_call(cpu, EXT_MAX_FREE, 0u, 0u, 0u) == before,
+           "extend: every stack of that chain was given back");
+
+    /* A thread that ends inside the function: started again it is on its own stack, and deleted it
+     * gives every stack back. */
+    title_hle_write_cstr(EXT_THREAD_INFO + 0x80u, "ext-worker");
+    cpu->r[7] = 0x1000u; cpu->r[8] = 0u;
+    const uint32_t worker = ext_call(cpu, NID_SCE_KERNEL_CREATE_THREAD, EXT_THREAD_INFO + 0x80u, EXT_WORKER, 0x10u);
+    (void)ext_call(cpu, NID_SCE_KERNEL_START_THREAD, worker, 0u, 0u);
+    const uint32_t held = ext_call(cpu, EXT_MAX_FREE, 0u, 0u, 0u);
+    (void)ext_call(cpu, NID_SCE_KERNEL_START_THREAD, worker, 0u, 0u);
+    expect(s_ext.worker_runs == 2 && s_ext.worker_base[0] == s_ext.worker_base[1] &&
+               ext_call(cpu, EXT_MAX_FREE, 0u, 0u, 0u) == held,
+           "extend: a thread that ended on an extension starts again on its own stack");
+    expect(ext_call(cpu, NID_SCE_KERNEL_DELETE_THREAD, worker, 0u, 0u) == 0u &&
+               ext_call(cpu, EXT_MAX_FREE, 0u, 0u, 0u) == before,
+           "extend: deleting it gives both stacks back");
+    s_ext.main_done = 1;
+    cpu->r[2] = 0u;
+}
+static void test_extend_thread_stack_autotest(void) {
+    extern void sr_hle_test_partition_reset(void);
+    reset_fixture();
+    s_fixture_loaded_end = 0x08a40000u;   /* a main image in user RAM, as a game's is */
+    sr_hle_test_partition_reset();
+    sr_hle_init();
+    sr_test_guest_fn_reset();
+    memset(&s_ext, 0, sizeof s_ext);
+    expect(sr_hle_test_is_registered(EXT_NID), "extend: sceKernelExtendThreadStack is registered");
+    sr_test_register_guest_fn(EXT_MAIN, ext_main);
+    sr_test_register_guest_fn(EXT_FUNC, ext_func);
+    sr_test_register_guest_fn(EXT_NESTED, ext_nested);
+    sr_test_register_guest_fn(EXT_DEEPER, ext_deeper);
+    sr_test_register_guest_fn(EXT_EXITS, ext_exits);
+    sr_test_register_guest_fn(EXT_WORKER, ext_worker);
+    sr_test_register_guest_fn(EXT_WAITS, ext_waits);
+    g_worker_uid = SR_ROLE_UID_NONE;
+    memset(s_cpu, 0, sizeof(*s_cpu));
+    sched_run(EXT_MAIN, 0u, 0u);
+    expect(s_ext.main_done, "extend: the main body ran to its end");
+    sr_test_guest_fn_reset();
+    s_fixture_loaded_end = FIXTURE_LOW_RAM(0x00400000u);
+    sr_hle_test_partition_reset();
+}
+
+/* #5680: sceRtcParseDateTime against PSPAutotests tests/rtc/convert.expected (rev 49ed32cd, recorded on a PSP:
+ * its fourteen texts), then the PPSSPP-derived forms and the named stops. */
+static void test_rtc_parse_date_time_autotest(void) {
+    enum { OUT = 0x00272000, TEXT = 0x00272100, SHOWN = 0x00272200 };
+    static const struct { const char *text, *shown; } rows[] = {
+        { "2010-09-20T07:12:15.00Z", "2010-09-20T07:12:15.00Z" },
+        { "2010-09-20T07:12:15.00+01:00", "2010-09-20T06:12:15.00Z" },
+        { "2010-09-20T07:12:15Z", "2010-09-20T07:12:15.00Z" },
+        { "2010-09-20T07:12:15", NULL }, { "2010-09-20 07:12:15Z", NULL }, { "today", NULL }, { "07:12:15", NULL },
+        { "2010-09-20", NULL },
+        { "Mon, 30 Jan 2012 02:12:15 +0000", "2012-01-30T02:12:15.00Z" }, { "Mon, 30 Jan 2012", NULL },
+        { "Monday, 30 Jan 2012 02:12:15 +0000", "2012-01-30T02:12:15.00Z" },
+        { "30 Jan 2012 02:12:15 +0000", NULL }, { "Mon,  30  Jan  2012  02:12:15  +0000", NULL }, { "", NULL },
+        /* PPSSPP-derived */
+        { "2010-09-20T00:12:15.00-05:30", "2010-09-20T05:42:15.00Z" },
+        { "Sat, 01 Jan 2000 00:30:00 +0100", "1999-12-31T23:30:00.00Z" },
+        { "2010-09-20T07:12:15.00Zz", NULL }, { "2010-09-20T07:12:15.00+0100", NULL },
+        { "Mon, 30 Jan 2012 02:12:15 GMT", NULL }, { "Mon, 30 Jnn 2012 02:12:15 +0000", NULL },
+        { "Mon, 30 Jan 2012 02:12:15 +00000000000000000000000000000000000000000000000000000000", NULL },
+    };
+    const uint32_t out = FIXTURE_LOW_RAM(OUT), text = FIXTURE_LOW_RAM(TEXT), shown = FIXTURE_LOW_RAM(SHOWN);
+    char what[160], got[40];
+    reset_fixture();
+    sr_hle_init();
+    const uint32_t stops = sr_hle_test_unmodelled_stops();
+    for (size_t i = 0; i < sizeof rows / sizeof rows[0]; i++) {
+        MEM_W32(out, 0x1234u); MEM_W32(out + 4u, 0x5678u);
+        fd_guest_copy(text, rows[i].text, strlen(rows[i].text) + 1u);
+        const uint32_t result = td24b_dispatch4(0xdfbc5f16u, out, text, 0u, 0u);
+        snprintf(what, sizeof what, "sceRtcParseDateTime \"%s\" is %s", rows[i].text, rows[i].shown ? rows[i].shown : "refused");
+        if (!rows[i].shown) {
+            expect(result == 0xffffffffu && MEM_R32(out) == 0x1234u && MEM_R32(out + 4u) == 0x5678u, what);
+            continue;
+        }
+        (void)td24b_dispatch4(0x0498fb3cu, shown, out, 0u, 0u);
+        expect(result == 0u && guest_cstr(shown, got, sizeof got) && !strcmp(got, rows[i].shown), what);
+    }
+    fd_guest_copy(text, "1970-01-01T00:00:00.5Z", 23u);
+    const uint64_t half = 62135596800500000ull;
+    expect(td24b_dispatch4(0xdfbc5f16u, out, text, 0u, 0u) == 0u && MEM_R32(out) == (uint32_t)half &&
+               MEM_R32(out + 4u) == (uint32_t)(half >> 32), "a fraction of .5 is 500000 microseconds");
+    expect(sr_hle_test_unmodelled_stops() == stops, "no text above stops the run");
+    static const char *const bad[] = { "2010-13-20T07:12:15Z", "2010-02-29T07:12:15Z", "2010-02-28T24:12:15Z",
+                                       "0000-02-28T01:12:15Z", "0001-01-01T00:00:00+01:00" };
+    for (size_t i = 0; i < sizeof bad / sizeof bad[0]; i++) {
+        fd_guest_copy(text, bad[i], strlen(bad[i]) + 1u);
+        (void)td24b_dispatch4(0xdfbc5f16u, out, text, 0u, 0u);
+        snprintf(what, sizeof what, "sceRtcParseDateTime \"%s\" stops by name", bad[i]);
+        expect(sr_hle_test_unmodelled_stops() == stops + 1u + (uint32_t)i, what);
+    }
+    (void)td24b_dispatch4(0xdfbc5f16u, out, 0u, 0u, 0u);
+    (void)td24b_dispatch4(0xdfbc5f16u, 0u, text, 0u, 0u);
+    expect(sr_hle_test_unmodelled_stops() == stops + 7u, "a NULL text or tick stops by name");
+}
+
+/* #5680: the PSP's web browser. Sizes, the memory it needs and its own state are PSPAutotests
+ * tests/utility/dialog/htmlviewer.expected (rev 49ed32cd, recorded on a PSP); the rest is PPSSPP-derived. */
+#define NID_HTML_INIT     0xcdc3aa41u
+#define NID_HTML_UPDATE   0x05afb9e4u
+#define NID_HTML_STATUS   0xbda7d894u
+#define NID_HTML_SHUTDOWN 0xf5ce1134u
+static uint32_t html_viewer_frame(CpuState *cpu, uint32_t pad) {
+    s_osk_test_pulse = pad;
+    sr_ctrl_sample();
+    (void)utility_call(cpu, NID_HTML_UPDATE, 1u);
+    return utility_status(cpu, NID_HTML_STATUS);
+}
+static int html_viewer_start(CpuState *cpu, uint32_t size, uint32_t options) {
+    utility_param_block(UTILITY_OTHER_PARAM_ADDR, size);
+    if (size >= 0x50u) MEM_W32(UTILITY_OTHER_PARAM_ADDR + 0x4cu, options);
+    return utility_call(cpu, NID_HTML_INIT, UTILITY_OTHER_PARAM_ADDR) == 0u &&
+           utility_status(cpu, NID_HTML_STATUS) == 1u && utility_status(cpu, NID_HTML_STATUS) == 2u;
+}
+static void test_html_viewer_without_a_browser(void) {
+    static const char notice[] = "This game asked to open a page in the PSP's web browser. Nakagawa has no web "
+                                 "browser. The game goes on as if you had closed it.";
+    static const uint32_t taken[] = { 0x70u, 0x78u, 0x80u, 0x98u, 0xa4u, 0xa8u };
+    const uint32_t block = UTILITY_OTHER_PARAM_ADDR, msg = UTILITY_OTHER_PARAM_ADDR + 0x800u;
+    const MsgDialogOverlay *view = sr_msgdialog_overlay_view();
+    CpuState cpu;
+    reset_fixture();
+    sr_hle_init();
+    sr_hle_test_osk_slot_reset();
+    s_osk_test_pulse = 0u;
+    s_test_dialog_host = 0;
+    const uint32_t before = utility_call(&cpu, EXT_MAX_FREE, 0u);
+
+    /* Less than 3.5 MB free, as in the recording: the six sizes answer 0x800200d9, every other one
+     * INVALID_PARAM_SIZE, and nothing has started. */
+    memset(&cpu, 0, sizeof cpu);
+    cpu.r[4] = 2u; cpu.r[6] = 0u; cpu.r[7] = before - 0x300000u;
+    const uint32_t pad = sr_syscall(&cpu, 0x237dbd4fu);
+    int sizes_ok = (int32_t)pad > 0;
+    for (uint32_t size = 0; size <= 0x200u; size += 4u) {
+        uint32_t want = 0x80110004u;
+        for (size_t i = 0; i < sizeof taken / sizeof taken[0]; i++) if (size == taken[i]) want = 0x800200d9u;
+        utility_param_block(block, 0x200u);
+        MEM_W32(block, size);
+        if (utility_call(&cpu, NID_HTML_INIT, block) != want) sizes_ok = 0;
+    }
+    expect(sizes_ok, "htmlviewer.expected: with 3 MB free the six sizes are 0x800200d9, any other INVALID_PARAM_SIZE");
+    expect(utility_call(&cpu, NID_HTML_INIT, 0u) == 0x80110004u, "a NULL block is refused the same way");
+    expect(utility_call(&cpu, NID_HTML_STATUS, 0u) == 0x80110005u && utility_call(&cpu, NID_HTML_UPDATE, 1u) == 0x80110005u &&
+               utility_call(&cpu, NID_HTML_SHUTDOWN, 0u) == 0x80110005u,
+           "htmlviewer.expected: a viewer that never started answers WRONG_TYPE to every call");
+    (void)utility_call(&cpu, 0xb6d61d02u, pad);
+    expect(utility_call(&cpu, EXT_MAX_FREE, 0u) == before, "the pad and every refused viewer left no memory taken");
+
+    /* Nobody at the window: it finishes at once, as closed. */
+    for (size_t i = 0; i < sizeof taken / sizeof taken[0]; i++) {
+        const int up = html_viewer_start(&cpu, taken[i], 0u);
+        const uint32_t during = utility_call(&cpu, EXT_MAX_FREE, 0u);
+        const uint32_t again = utility_call(&cpu, NID_HTML_INIT, block), early = utility_call(&cpu, NID_HTML_SHUTDOWN, 0u);
+        const uint32_t first = html_viewer_frame(&cpu, 0u), second = html_viewer_frame(&cpu, 0u);
+        expect(up && before - during == 0x380000u && again == 0x80110001u && early == 0x80110001u && first == 2u &&
+                   second == 3u && MEM_R32(block + 0x1cu) == 0u && !sr_msgdialog_overlay_active(),
+               "a viewer of each size comes up, takes 3.5 MB, and ends as closed with nobody at the window");
+        const uint32_t late = utility_call(&cpu, NID_HTML_UPDATE, 1u), ended = utility_call(&cpu, NID_HTML_SHUTDOWN, 0u);
+        expect(late == 0x80110001u && ended == 0u && utility_call(&cpu, EXT_MAX_FREE, 0u) == before &&
+                   utility_status(&cpu, NID_HTML_STATUS) == 4u && utility_status(&cpu, NID_HTML_STATUS) == 0u &&
+                   utility_call(&cpu, NID_HTML_SHUTDOWN, 0u) == 0x80110001u,
+               "ShutdownStart gives the memory back and the viewer goes to NONE");
+    }
+    expect(html_viewer_start(&cpu, 0xa8u, 0x400u) && before - utility_call(&cpu, EXT_MAX_FREE, 0u) == 0x480000u,
+           "option 0x400 takes 4.5 MB from size 0x98 on");
+    (void)html_viewer_frame(&cpu, 0u); (void)html_viewer_frame(&cpu, 0u);
+    (void)utility_call(&cpu, NID_HTML_SHUTDOWN, 0u);
+    (void)utility_status(&cpu, NID_HTML_STATUS);
+    expect(html_viewer_start(&cpu, 0x80u, 0x400u) && before - utility_call(&cpu, EXT_MAX_FREE, 0u) == 0x380000u,
+           "and 3.5 MB below it");
+    (void)html_viewer_frame(&cpu, 0u); (void)html_viewer_frame(&cpu, 0u);
+    (void)utility_call(&cpu, NID_HTML_SHUTDOWN, 0u);
+    (void)utility_status(&cpu, NID_HTML_STATUS);
+
+    /* A person at the window: the notice waits for them. */
+    s_test_dialog_host = 1;
+    expect(html_viewer_start(&cpu, 0xa8u, 0u) && html_viewer_frame(&cpu, 0u) == 2u && sr_msgdialog_overlay_active(),
+           "the first Update opens the notice in the window");
+    int same = view->len == (int)(sizeof(notice) - 1u) && view->yesno == 0 && view->error_mode == 0;
+    for (int i = 0; same && notice[i]; i++) if (view->text[i] != (uint16_t)(unsigned char)notice[i]) same = 0;
+    expect(same, "the window says in plain words that there is no web browser");
+    int left_running = 0;
+    for (int frame = 0; frame < 60; frame++) if (html_viewer_frame(&cpu, 0u) != 2u) left_running++;
+    expect(!left_running && sr_msgdialog_overlay_active(), "it waits until the person closes it");
+    uint32_t status = html_viewer_frame(&cpu, NK_PSP_BTN_CROSS_BIT);
+    if (status == 2u) status = html_viewer_frame(&cpu, 0u);
+    expect(status == 3u && !sr_msgdialog_overlay_active() && MEM_R32(block + 0x1cu) == 0u,
+           "Cross closes it and the viewer is FINISHED with result 0");
+    (void)utility_call(&cpu, NID_HTML_SHUTDOWN, 0u);
+    (void)utility_status(&cpu, NID_HTML_STATUS);
+
+    /* Its own state: the game's message dialog runs beside it and keeps the window and its answer. */
+    utility_param_block(msg, 0x2c4u);
+    MEM_W32(msg + 0x34u, 1u); MEM_W32(msg + 0x23cu, 0x10u); MEM_W32(msg + 0x3cu, 0x3f6b4fu);   /* "Ok?" */
+    expect(html_viewer_start(&cpu, 0xa8u, 0u) && html_viewer_frame(&cpu, 0u) == 2u && sr_msgdialog_overlay_active() &&
+               utility_call(&cpu, NID_MSG_DIALOG_INIT, msg) == 0u && !sr_msgdialog_overlay_active(),
+           "a message dialog starts while the viewer runs, and the viewer's notice gives way");
+    (void)utility_status(&cpu, NID_MSG_DIALOG_STATUS);
+    (void)utility_call(&cpu, NID_MSG_DIALOG_UPDATE, 1u);
+    expect(sr_msgdialog_overlay_active() && view->yesno == 1 && html_viewer_frame(&cpu, 0u) == 3u &&
+               sr_msgdialog_overlay_active(),
+           "the viewer ends without closing or answering the game's question");
+    (void)utility_call(&cpu, NID_HTML_SHUTDOWN, 0u);
+    (void)utility_status(&cpu, NID_HTML_STATUS);
+    expect(html_viewer_start(&cpu, 0xa8u, 0u) && html_viewer_frame(&cpu, 0u) == 2u && html_viewer_frame(&cpu, 0u) == 3u &&
+               sr_msgdialog_overlay_active() && view->yesno == 1,
+           "one started beside the question opens no notice over it");
+    sr_msgdialog_overlay_abandon();
+    s_test_dialog_host = 0;
+    sr_hle_test_osk_slot_reset();
+    expect(utility_call(&cpu, NID_HTML_STATUS, 0u) == 0x80110005u, "a new program finds no viewer started");
+}
+
 /* sceKernelCancelFpl while a queued CB waiter is parked on a semaphore inside its callback: the
  * semaphore wait is not the pool's to end. Synthetic interleave, not a PSP measurement. */
 static void test_fpl_cancel_leaves_a_callbacks_own_wait(void) {
@@ -88918,6 +89259,9 @@ static int hle_selftest_main(int argc, char **argv) {
     test_fpl_blocking_waits();
     test_pool_cancel_autotest();
     test_threadman_id_type();
+    test_extend_thread_stack_autotest();
+    test_rtc_parse_date_time_autotest();
+    test_html_viewer_without_a_browser();
     test_utils_hash_autotest();
     test_vpl_nonblocking_roundtrip();
     test_vpl_block_count_bounded_by_pool_size();
