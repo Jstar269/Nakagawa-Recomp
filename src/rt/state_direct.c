@@ -89,6 +89,25 @@ static const uint32_t k_held_imports[] = {
     0x2a3d44ffu, /* sceKernelGetCallbackCount */
     0x730ed8bcu, /* sceKernelReferCallbackStatus */
     0x4ac57943u, /* sceKernelRegisterExitCallback */
+    0x55c20a00u, /* sceKernelCreateEventFlag */
+    0xef9e4c70u, /* sceKernelDeleteEventFlag */
+    0x1fb15a32u, /* sceKernelSetEventFlag */
+    0x812346e4u, /* sceKernelClearEventFlag */
+    0xcd203292u, /* sceKernelCancelEventFlag */
+    0x30fd48f0u, /* sceKernelPollEventFlag */
+    0x402fcf22u, /* sceKernelWaitEventFlag */
+    0x328c546au, /* sceKernelWaitEventFlagCB */
+    0xa66b0120u, /* sceKernelReferEventFlagStatus */
+    0x7c0dc2a0u, /* sceKernelCreateMsgPipe */
+    0xf0b7da1cu, /* sceKernelDeleteMsgPipe */
+    0x349b864du, /* sceKernelCancelMsgPipe */
+    0x876dbfadu, /* sceKernelSendMsgPipe */
+    0x7c41f2c2u, /* sceKernelSendMsgPipeCB */
+    0x884c9f90u, /* sceKernelTrySendMsgPipe */
+    0x74829b76u, /* sceKernelReceiveMsgPipe */
+    0xfbfa697du, /* sceKernelReceiveMsgPipeCB */
+    0xdf52098fu, /* sceKernelTryReceiveMsgPipe */
+    0x33be4024u, /* sceKernelReferMsgPipeStatus */
 };
 
 static uint32_t s_other_nid;      /* the first import called outside the list */
@@ -124,6 +143,18 @@ static const struct {
     {0x6d212bacu, SR_PARK_SEMA},     /* sceKernelWaitSemaCB */
     {0x278c0df5u, SR_PARK_JOIN},     /* sceKernelWaitThreadEnd */
     {0x840e8133u, SR_PARK_JOIN},     /* sceKernelWaitThreadEndCB */
+    {0x402fcf22u, SR_PARK_EVF},      /* sceKernelWaitEventFlag */
+    {0x328c546au, SR_PARK_EVF},      /* sceKernelWaitEventFlagCB */
+    {0x876dbfadu, SR_PARK_PIPE},     /* sceKernelSendMsgPipe */
+    {0x7c41f2c2u, SR_PARK_PIPE},     /* sceKernelSendMsgPipeCB */
+    {0x74829b76u, SR_PARK_PIPE},     /* sceKernelReceiveMsgPipe */
+    {0xfbfa697du, SR_PARK_PIPE},     /* sceKernelReceiveMsgPipeCB */
+    {0x876dbfadu, SR_PARK_PIPE_MOVED}, /* sceKernelSendMsgPipe */
+    {0x7c41f2c2u, SR_PARK_PIPE_MOVED}, /* sceKernelSendMsgPipeCB */
+    {0x884c9f90u, SR_PARK_PIPE_MOVED}, /* sceKernelTrySendMsgPipe */
+    {0x74829b76u, SR_PARK_PIPE_MOVED}, /* sceKernelReceiveMsgPipe */
+    {0xfbfa697du, SR_PARK_PIPE_MOVED}, /* sceKernelReceiveMsgPipeCB */
+    {0xdf52098fu, SR_PARK_PIPE_MOVED}, /* sceKernelTryReceiveMsgPipe */
 };
 
 static int import_continues(uint32_t nid, SrParkWait wait) {
@@ -133,7 +164,7 @@ static int import_continues(uint32_t nid, SrParkWait wait) {
         return 0;
     }
     for (size_t i = 0; i < sizeof k_import_waits / sizeof k_import_waits[0]; i++)
-        if (k_import_waits[i].nid == nid) return k_import_waits[i].wait == wait;
+        if (k_import_waits[i].nid == nid && k_import_waits[i].wait == wait) return 1;
     return 0;
 }
 
@@ -145,6 +176,14 @@ static void finish_import(CpuState *s, uint32_t nid) {
         break;
     case SR_PARK_JOIN:
         result = hle_thread_end_wait_restored(s, nid == 0x840e8133u);
+        break;
+    case SR_PARK_EVF:
+        result = hle_event_flag_wait_restored(s, nid == 0x328c546au);
+        break;
+    case SR_PARK_PIPE:
+    case SR_PARK_PIPE_MOVED:
+        result = hle_msg_pipe_restored(s, nid == 0x876dbfadu || nid == 0x7c41f2c2u,
+                                       nid == 0x7c41f2c2u || nid == 0xfbfa697du);
         break;
     case SR_PARK_DELAY_CB:
         result = hle_delay_cb_restored();
@@ -391,7 +430,7 @@ static const NkStateExporter k_exporters[] = {
     {"CPU ", "registers", 1u, cpu_save, cpu_load, NULL},
     {NKSTATE_PAGES_TAG, "guest memory", NKSTATE_PAGES_VERSION, pages_save, pages_load, NULL},
     {"KERN", "kernel object ids", 1u, walk_save, walk_load, &s_kernel_walk},
-    {"SYNC", "semaphores", 1u, walk_save, walk_load, &s_sync_walk},
+    {"SYNC", "semaphores, event flags and message pipes", 1u, walk_save, walk_load, &s_sync_walk},
     {"CALB", "callbacks", 1u, walk_save, walk_load, &s_callback_walk},
     {"CTRL", "pad", 1u, walk_save, walk_load, &s_ctrl_walk},
     {"DISP", "display", 1u, walk_save, walk_load, &s_display_walk},
@@ -554,6 +593,7 @@ void sr_direct_state_install(void) {
     sr_hle_init();   /* before a load: the first import must find nothing left to set up */
     sr_resume_import = finish_import;
     sr_sched_resume_thread = resume_thread;
+    sr_sched_state_detach = hle_msg_pipe_detach;
     if (s_config.save_path) {
         const char *skip = getenv("SR_DIRECT_STATE_SKIP");
         s_skip = skip ? strtoul(skip, NULL, 10) : 0u;

@@ -127,11 +127,16 @@ class TestHleEventFlagWiring(unittest.TestCase):
         self.assertNotIn("~A1", body, "clear must keep A1 bits, not remove them")
 
     def test_wait_validates_args_and_consumes_via_helpers(self):
-        body = function_body("h_WaitEventFlag")
-        self.assertIn("sr_evf_check_wait_args(bits, mode)", body)
-        self.assertIn("sr_evf_matches(m->pattern, bits, mode)", body)
-        self.assertIn("sr_evf_consume(m->pattern, bits, mode)", body)
-        self.assertNotRegex(body, r"mode\s*&\s*0x[12]0", "no inline clear-bit handling")
+        # The handler checks, and hands over to the wait, which a direct save state enters too.
+        for name, wait in (("h_WaitEventFlag", "evf_wait"), ("h_WaitEventFlagCB", "evf_wait_cb")):
+            with self.subTest(handler=name):
+                body = function_body(name)
+                self.assertIn("sr_evf_check_wait_args(bits, mode)", body)
+                self.assertIn(f"return {wait}(", body)
+                self.assertIn("sr_evf_consume(m->pattern, bits, mode)", function_body(wait))
+                for part in (body, function_body(wait)):
+                    self.assertIn("sr_evf_matches(m->pattern, bits, mode)", part)
+                    self.assertNotRegex(part, r"mode\s*&\s*0x[12]0", "no inline clear-bit handling")
 
     def test_poll_validates_consumes_and_returns_evf_cond(self):
         body = function_body("h_PollEventFlag")

@@ -486,7 +486,7 @@ class _PrxSection(NamedTuple):
 
 def _link_prx(text: bytes, code_size: int, stub_offset: int, stub_size: int, data: bytes, data_memory_size: int,
               data_sections: tuple[_PrxSection, ...], relocations: list[tuple[int, int]],
-              data_file_offset: int = DATA_FILE_OFFSET) -> bytes:
+              data_file_offset: int = DATA_FILE_OFFSET, data_vaddr: int = DATA_VADDR) -> bytes:
     """A two-segment ET_SCE_PRX: .text with the import stubs behind it, then the data segment."""
     relocation_bytes = b"".join(struct.pack("<II", *record) for record in relocations)
     relocation_file_offset = data_file_offset + len(data)
@@ -519,7 +519,7 @@ def _link_prx(text: bytes, code_size: int, stub_offset: int, stub_size: int, dat
     program_headers = struct.pack(
         "<8I", 1, TEXT_FILE_OFFSET, 0, 0, len(text), len(text), 5, 0x1000,
     ) + struct.pack(
-        "<8I", 1, data_file_offset, DATA_VADDR, DATA_VADDR, len(data), data_memory_size, 6, 0x1000,
+        "<8I", 1, data_file_offset, data_vaddr, data_vaddr, len(data), data_memory_size, 6, 0x1000,
     )
 
     def section(name: str, section_type: int, flags: int, address: int, offset: int, size: int,
@@ -531,10 +531,10 @@ def _link_prx(text: bytes, code_size: int, stub_offset: int, stub_size: int, dat
         struct.pack("<10I", *([0] * 10)),
         section(".text", 1, 6, 0, TEXT_FILE_OFFSET, code_size, 4),
         section(".sceStub.text", 1, 6, stub_offset, TEXT_FILE_OFFSET + stub_offset, stub_size, 4),
-        *(section(entry.name, entry.kind, entry.flags, DATA_VADDR + entry.offset, data_file_offset + entry.offset,
+        *(section(entry.name, entry.kind, entry.flags, data_vaddr + entry.offset, data_file_offset + entry.offset,
                   entry.size, entry.alignment) for entry in data_sections),
         section(".reloc.sceModuleInfo", SHT_PRX_RELOC, 0, 0, relocation_file_offset, len(relocation_bytes), 4, 8),
-        section(".bss", 8, 3, DATA_VADDR + len(data), data_file_offset + len(data),
+        section(".bss", 8, 3, data_vaddr + len(data), data_file_offset + len(data),
                 data_memory_size - len(data), 16),
         section(".shstrtab", 3, 0, 0, shstr_offset, len(section_names), 1),
     ])
@@ -3105,8 +3105,12 @@ def savestate_smoke(build_dir: Path) -> int:
 #   sleeper, stronger    sleeps in sceKernelSleepThread and sceKernelSleepThreadCB
 #   joiner, stronger     starts a child that ends some 4 ms later and waits for its end, with and
 #                        without callbacks: too short a time, a longer one, and without a limit
+#   sender, stronger     fills two message pipes, one with a buffer and one without, and sets the bits
+#                        of an event flag, every wait with a limit
+#   receiver, stronger   empties the pipes and waits for the flag, with and without callbacks and limits
 #
-# The last four own a callback each, which main notifies once a frame: it runs in the owner's next or
+# The ticker, waiter, sleeper, joiner and receiver own a callback each, which main notifies once a
+# frame, and the sender more often for all but the sleeper. It runs in the owner's next or
 # current wait that serves callbacks, and adds what it is given to a sum.
 #
 # What each of their waits answers goes into a sum that main logs.
@@ -3118,7 +3122,8 @@ def savestate_smoke(build_dir: Path) -> int:
 DIRECT_BUILD_STEM = "display-smoke-direct"
 DIRECT_FRAMES = 60
 DIRECT_LOG = 0x08A00000            # per frame, DIRECT_LOG_BYTES: every answer the guest got (_direct_code)
-DIRECT_LOG_BYTES = 64
+DIRECT_LOG_BYTES = 128
+DIRECT_DATA_VADDR = 0x2000
 DIRECT_LISTS = 0x08B00000          # set-up list, frame list, vertices, pad buffers
 DIRECT_FRAMES_DONE = 0x08B00800
 DIRECT_FRAME_LIST = DIRECT_LISTS + 0x200
@@ -3147,6 +3152,12 @@ DIRECT_IMPORTS = (
                           ("sceKernelWaitThreadEnd", 0x278C0DF5), ("sceKernelWaitThreadEndCB", 0x840E8133),
                           ("sceKernelCreateCallback", 0xE81CAF8F), ("sceKernelNotifyCallback", 0xC11BA8C4),
                           ("sceKernelGetCallbackCount", 0x2A3D44FF), ("sceKernelCheckCallback", 0x349D6D6C),
+                          ("sceKernelCreateEventFlag", 0x55C20A00), ("sceKernelSetEventFlag", 0x1FB15A32),
+                          ("sceKernelWaitEventFlag", 0x402FCF22), ("sceKernelWaitEventFlagCB", 0x328C546A),
+                          ("sceKernelCreateMsgPipe", 0x7C0DC2A0), ("sceKernelCancelMsgPipe", 0x349B864D),
+                          ("sceKernelSendMsgPipe", 0x876DBFAD), ("sceKernelSendMsgPipeCB", 0x7C41F2C2),
+                          ("sceKernelReceiveMsgPipe", 0x74829B76), ("sceKernelReceiveMsgPipeCB", 0xFBFA697D),
+                          ("sceKernelTrySendMsgPipe", 0x884C9F90), ("sceKernelTryReceiveMsgPipe", 0xDF52098F),
                           ("sceKernelCreateVpl", 0x56C039B5))),
     ("sceCtrl", (("sceCtrlSetSamplingMode", 0x1F4011E6), ("sceCtrlPeekBufferPositive", 0x3A622550),
                  ("sceCtrlReadBufferPositive", 0x1F803938))),
@@ -3214,7 +3225,7 @@ class _Assembler:
         return _words(self.words), relocations
 
 
-DIRECT_CALLBACK_OWNERS = ("ticker", "waiter", "sleeper", "joiner")
+DIRECT_CALLBACK_OWNERS = ("ticker", "waiter", "sleeper", "joiner", "receiver")
 
 
 def _direct_data() -> tuple[bytes, dict[str, int], tuple[_PrxSection, ...], list[tuple[int, int]], int]:
@@ -3222,7 +3233,7 @@ def _direct_data() -> tuple[bytes, dict[str, int], tuple[_PrxSection, ...], list
     table's text words are relocated by the caller's stub offset) and its size in memory."""
     names = bytearray()
     offsets: dict[str, int] = {}
-    for text in ("worker", "ticker", "waiter", "sleeper", "joiner", "child", *(library for library, _ in DIRECT_IMPORTS)):
+    for text in ("worker", "ticker", "waiter", "sleeper", "joiner", "child", "sender", "receiver", *(library for library, _ in DIRECT_IMPORTS)):
         offsets[text] = MODULE_INFO_SIZE + len(names)
         names += text.encode("ascii") + b"\0"
     libstub = (MODULE_INFO_SIZE + len(names) + 3) & ~3
@@ -3233,7 +3244,11 @@ def _direct_data() -> tuple[bytes, dict[str, int], tuple[_PrxSection, ...], list
     for index, name in enumerate(("stop", "count", "value", "ticks", "tick_sum", "sema", "timeout", "wait_sum",
                                   "sleep_sum", "worker_id", "ticker_id", "waiter_id", "sleeper_id", "joiner_id",
                                   "child_id", "join_sum", "join_timeout", "ended", "callback_sum",
-                                  *(f"{owner}_callback" for owner in DIRECT_CALLBACK_OWNERS))):
+                                  *(f"{owner}_callback" for owner in DIRECT_CALLBACK_OWNERS),
+                                  "sender_id", "receiver_id", "flag", "pipe", "direct_pipe", "sent", "send_sum",
+                                  "send_moved", "send_timeout", "receive_sum", "receive_moved", "receive_timeout",
+                                  "main_moved", "main_word", *(f"send_{word}" for word in range(12)),
+                                  *(f"receive_{word}" for word in range(8)))):
         offsets[name] = end + 4 * index
     data = bytearray(end)
     data[0:MODULE_INFO_SIZE] = struct.pack("<HH28s5I", 0, 0x0100, DIRECT_BUILD_STEM.encode("ascii"), 0, 0, 0,
@@ -3258,7 +3273,7 @@ def _direct_data() -> tuple[bytes, dict[str, int], tuple[_PrxSection, ...], list
         _PrxSection(".rodata.sceNid", 1, 2, nids, config - nids, 4),
         _PrxSection(".data", 1, 3, config, end - config, 4),
     )
-    return bytes(data), offsets, sections, relocations, end + 128
+    return bytes(data), offsets, sections, relocations, end + 256
 
 
 def _direct_code(at: dict[str, int]) -> _Assembler:
@@ -3270,7 +3285,7 @@ def _direct_code(at: dict[str, int]) -> _Assembler:
         return at[name] - at["stop"]
 
     def shared_base(register: int) -> None:
-        asm.li(register, BASE + DATA_VADDR + at["stop"])
+        asm.li(register, BASE + DIRECT_DATA_VADDR + at["stop"])
 
     def store_list(address: int, commands: list[int]) -> None:
         asm.li(T0, address)
@@ -3287,10 +3302,15 @@ def _direct_code(at: dict[str, int]) -> _Assembler:
         asm.emit(_i(0x2B, S1, T0, shared(name)))
 
     def own_callback(owner: str) -> None:
-        asm.li(A0, BASE + DATA_VADDR + at[owner])
+        asm.li(A0, BASE + DIRECT_DATA_VADDR + at[owner])
         asm.la(A1, "callback")
         asm.call("sceKernelCreateCallback", _i(0x09, ZERO, A2, 1 + DIRECT_CALLBACK_OWNERS.index(owner)))
         asm.emit(_i(0x2B, S1, V0, shared(f"{owner}_callback")))
+
+    def pipe_call(call: str, pipe: str, buffer: str, size: int, mode: int, moved: str, timeout: str | None) -> None:
+        asm.emit(_i(0x23, S1, A0, shared(pipe)), _i(0x09, S1, A1, shared(buffer)), _i(0x09, ZERO, A2, size),
+                 _i(0x09, ZERO, A3, mode), _i(0x09, S1, T0, shared(moved)))
+        asm.call(call, _i(0x09, S1, T1, shared(timeout)) if timeout else _r(ZERO, ZERO, T1, 0, 0x21))
 
     # main
     asm.prologue(S0, S1, S2)
@@ -3320,20 +3340,30 @@ def _direct_code(at: dict[str, int]) -> _Assembler:
     asm.move(A1, ZERO)
     asm.emit(_i(0x09, ZERO, A2, -1))
     asm.call("sceGeListEnQueue", _r(ZERO, ZERO, A3, 0, 0x21))
-    asm.li(A0, BASE + DATA_VADDR + at["waiter"])
+    asm.li(A0, BASE + DIRECT_DATA_VADDR + at["waiter"])
     asm.move(A1, ZERO)
     asm.emit(_i(0x09, ZERO, A2, 0), _i(0x09, ZERO, A3, 10))
     asm.call("sceKernelCreateSema", _r(ZERO, ZERO, T0, 0, 0x21))
     asm.emit(_i(0x2B, S1, V0, shared("sema")))
+    asm.li(A0, BASE + DIRECT_DATA_VADDR + at["sender"])
+    asm.move(A1, ZERO)
+    asm.move(A2, ZERO)
+    asm.call("sceKernelCreateEventFlag", _r(ZERO, ZERO, A3, 0, 0x21))
+    asm.emit(_i(0x2B, S1, V0, shared("flag")))
+    for name, size in (("pipe", 64), ("direct_pipe", 0)):
+        asm.li(A0, BASE + DIRECT_DATA_VADDR + at["sender"])
+        asm.emit(_i(0x09, ZERO, A1, 2), _i(0x09, ZERO, A2, 0), _i(0x09, ZERO, A3, size))
+        asm.call("sceKernelCreateMsgPipe", _r(ZERO, ZERO, T0, 0, 0x21))
+        asm.emit(_i(0x2B, S1, V0, shared(name)))
     asm.emit(_i(0x23, S1, T0, shared("mode")), _i(0x09, ZERO, T1, DIRECT_MODE_NOT_HELD))
     asm.branch(0x05, T0, T1, "threads")
-    asm.li(A0, BASE + DATA_VADDR + at["worker"])
+    asm.li(A0, BASE + DIRECT_DATA_VADDR + at["worker"])
     asm.emit(_i(0x09, ZERO, A1, 2), _i(0x09, ZERO, A2, 0))
     asm.call("sceKernelCreateVpl", _i(0x09, ZERO, A3, 0x1000))
     asm.label("threads")
     for name, priority in (("worker", 0x30), ("ticker", 0x18), ("waiter", 0x14), ("sleeper", 0x16),
-                           ("joiner", 0x17)):
-        asm.li(A0, BASE + DATA_VADDR + at[name])
+                           ("joiner", 0x17), ("sender", 0x19), ("receiver", 0x15)):
+        asm.li(A0, BASE + DIRECT_DATA_VADDR + at[name])
         asm.la(A1, name)
         asm.emit(_i(0x09, ZERO, A2, priority), _i(0x09, ZERO, A3, 0x1000))
         asm.call("sceKernelCreateThread", _r(ZERO, ZERO, T0, 0, 0x21))
@@ -3343,7 +3373,7 @@ def _direct_code(at: dict[str, int]) -> _Assembler:
         asm.call("sceKernelStartThread", _i(0x09, S1, A2, shared("frames")))
     asm.label("frame")
     asm.li(S2, DIRECT_LOG)
-    asm.emit(_r(ZERO, S0, T1, 6, 0x00), _r(S2, T1, S2, 0, 0x21))
+    asm.emit(_r(ZERO, S0, T1, DIRECT_LOG_BYTES.bit_length() - 1, 0x00), _r(S2, T1, S2, 0, 0x21))
     # The newest samples, read before or not, summed so that each one's place counts: 24.
     asm.li(A0, DIRECT_PAD)
     asm.call("sceCtrlPeekBufferPositive", _i(0x09, ZERO, A1, DIRECT_PEEKED))
@@ -3363,7 +3393,7 @@ def _direct_code(at: dict[str, int]) -> _Assembler:
     asm.emit(_i(0x2B, S2, V0, 16))
     asm.label("read")
     # The next object id, of a thread that is never started: 20.
-    asm.li(A0, BASE + DATA_VADDR + at["worker"])
+    asm.li(A0, BASE + DIRECT_DATA_VADDR + at["worker"])
     asm.la(A1, "worker")
     asm.emit(_i(0x09, ZERO, A2, 0x30), _i(0x09, ZERO, A3, 0x1000))
     asm.call("sceKernelCreateThread", _r(ZERO, ZERO, T0, 0, 0x21))
@@ -3416,6 +3446,17 @@ def _direct_code(at: dict[str, int]) -> _Assembler:
         asm.call("sceKernelNotifyCallback", _r(S0, ZERO, A1, 0, 0x21))
     asm.emit(_i(0x23, S1, T0, shared("callback_sum")), _i(0x23, S1, T1, shared("join_sum")),
              _i(0x2B, S2, T0, 56), _i(0x2B, S2, T1, 60))
+    # The flag, then a word into the pipe and one out of it, each only if that needs no wait: what they
+    # answer and move, and the sender's and the receiver's sums: 64 to 84.
+    asm.emit(_i(0x23, S1, A0, shared("flag")))
+    asm.call("sceKernelSetEventFlag", _i(0x09, ZERO, A1, 1))
+    asm.emit(_i(0x2B, S1, S0, shared("main_word")))
+    for call, answer in (("sceKernelTrySendMsgPipe", 64), ("sceKernelTryReceiveMsgPipe", 72)):
+        pipe_call(call, "pipe", "main_word", 4, 0, "main_moved", None)
+        asm.emit(_i(0x23, S1, T0, shared("main_moved")), _r(V0, T0, V0, 0, 0x21), _i(0x2B, S2, V0, answer),
+                 _i(0x23, S1, T0, shared("main_word")), _i(0x2B, S2, T0, answer + 4))
+    asm.emit(_i(0x23, S1, T0, shared("send_sum")), _i(0x23, S1, T1, shared("receive_sum")),
+             _i(0x2B, S2, T0, 80), _i(0x2B, S2, T1, 84))
     asm.li(A0, FRAMEBUFFER)
     asm.emit(_i(0x0C, S0, T0, 1), _r(ZERO, T0, T0, DIRECT_SHOWN_STEP.bit_length() - 1, 0x00), _r(A0, T0, A0, 0, 0x21))
     asm.emit(_i(0x09, ZERO, A1, STRIDE), _i(0x09, ZERO, A2, PIXEL_FORMAT))
@@ -3431,7 +3472,15 @@ def _direct_code(at: dict[str, int]) -> _Assembler:
     asm.branch(0x05, T1, ZERO, "frame")
     asm.li(T0, DIRECT_FRAMES_DONE)
     asm.emit(_i(0x2B, T0, S0, 0), _i(0x09, ZERO, T1, 1), _i(0x2B, S1, T1, shared("stop")))
-    # The others end when they see it: none of them may stay in a wait.
+    # The others end when they see it: none of them may stay in a wait. A callback that runs until
+    # then lets its thread go back to its wait first.
+    asm.call("sceKernelDelayThread", _i(0x09, ZERO, A0, 10000))
+    asm.emit(_i(0x23, S1, A0, shared("flag")))
+    asm.call("sceKernelSetEventFlag", _i(0x09, ZERO, A1, 3))
+    for name in ("pipe", "direct_pipe"):
+        asm.emit(_i(0x23, S1, A0, shared(name)))
+        asm.move(A1, ZERO)
+        asm.call("sceKernelCancelMsgPipe", _r(ZERO, ZERO, A2, 0, 0x21))
     asm.emit(_i(0x23, S1, A0, shared("sema")))
     asm.call("sceKernelSignalSema", _i(0x09, ZERO, A1, 1))
     asm.call("sceKernelWakeupThread", _i(0x23, S1, A0, shared("sleeper_id")))
@@ -3502,7 +3551,7 @@ def _direct_code(at: dict[str, int]) -> _Assembler:
     asm.prologue(S1)
     shared_base(S1)
     own_callback("joiner")
-    asm.li(A0, BASE + DATA_VADDR + at["child"])
+    asm.li(A0, BASE + DIRECT_DATA_VADDR + at["child"])
     asm.la(A1, "child")
     asm.emit(_i(0x09, ZERO, A2, 0x15), _i(0x09, ZERO, A3, 0x1000))
     asm.call("sceKernelCreateThread", _r(ZERO, ZERO, T0, 0, 0x21))
@@ -3525,6 +3574,61 @@ def _direct_code(at: dict[str, int]) -> _Assembler:
         asm.branch(0x05, T2, ZERO, "join_end")
     asm.branch(0x04, ZERO, ZERO, "join")
     asm.label("join_end")
+    asm.move(V0, ZERO)
+    asm.epilogue(S1)
+
+    # sender: words counted up, more than the buffer takes, so its waits run out and are ended early.
+    asm.label("sender")
+    asm.prologue(S1)
+    shared_base(S1)
+    asm.label("send")
+    for call, pipe, size, mode, limit in (
+            ("sceKernelSendMsgPipe", "pipe", 48, 0, 9000), ("sceKernelSendMsgPipeCB", "pipe", 40, 1, 4000),
+            ("sceKernelSendMsgPipe", "direct_pipe", 24, 0, 30000), ("sceKernelSendMsgPipeCB", "direct_pipe", 12, 0, 2000)):
+        asm.emit(_i(0x23, S1, T0, shared("sent")))
+        for word in range(12):
+            asm.emit(_i(0x09, T0, T0, 1), _i(0x2B, S1, T0, shared(f"send_{word}")))
+        asm.emit(_i(0x2B, S1, T0, shared("sent")), _i(0x09, ZERO, T0, limit), _i(0x2B, S1, T0, shared("send_timeout")))
+        pipe_call(call, pipe, "send_0", size, mode, "send_moved", "send_timeout")
+        add_answer("send_sum", "send_moved", "send_timeout")
+        asm.emit(_i(0x23, S1, A0, shared("flag")))
+        asm.call("sceKernelSetEventFlag", _i(0x09, ZERO, A1, 2))
+        add_answer("send_sum")
+        for owner in ("ticker", "joiner", "receiver", "waiter"):   # often enough to cut their waits short
+            asm.emit(_i(0x23, S1, A0, shared(f"{owner}_callback")))
+            asm.call("sceKernelNotifyCallback", _i(0x09, ZERO, A1, 5))
+        asm.call("sceKernelDelayThread", _i(0x09, ZERO, A0, 1700))
+        asm.emit(_i(0x23, S1, T2, shared("stop")))
+        asm.branch(0x05, T2, ZERO, "send_end")
+    asm.branch(0x04, ZERO, ZERO, "send")
+    asm.label("send_end")
+    asm.move(V0, ZERO)
+    asm.epilogue(S1)
+
+    # receiver: every wait without a limit is one that main or the sender ends.
+    asm.label("receiver")
+    asm.prologue(S1)
+    shared_base(S1)
+    own_callback("receiver")
+    asm.label("receive")
+    for call, pipe, size, mode, limit in (
+            ("sceKernelReceiveMsgPipe", "pipe", 32, 1, 2500), ("sceKernelReceiveMsgPipeCB", "pipe", 32, 0, 0),
+            ("sceKernelReceiveMsgPipe", "direct_pipe", 16, 0, 0), ("sceKernelReceiveMsgPipeCB", "direct_pipe", 8, 1, 3000),
+            ("sceKernelReceiveMsgPipe", "pipe", 28, 0, 0), ("sceKernelReceiveMsgPipeCB", "direct_pipe", 12, 0, 0),
+            ("sceKernelWaitEventFlag", "flag", 1, 0x21, 1000), ("sceKernelWaitEventFlagCB", "flag", 3, 0x20, 0),
+            ("sceKernelWaitEventFlag", "flag", 1, 0x21, 0), ("sceKernelWaitEventFlagCB", "flag", 2, 0x21, 2000)):
+        asm.emit(_i(0x09, ZERO, T0, limit), _i(0x2B, S1, T0, shared("receive_timeout")))
+        if pipe == "flag":   # the bits, the mode (1: any of them, 0x20: take them) and where the bits go
+            asm.emit(_i(0x23, S1, A0, shared("flag")), _i(0x09, ZERO, A1, size), _i(0x09, ZERO, A2, mode),
+                     _i(0x09, S1, A3, shared("receive_moved")))
+            asm.call(call, _i(0x09, S1, T0, shared("receive_timeout")) if limit else _r(ZERO, ZERO, T0, 0, 0x21))
+        else:
+            pipe_call(call, pipe, "receive_0", size, mode, "receive_moved", "receive_timeout" if limit else None)
+        add_answer("receive_sum", "receive_moved", "receive_timeout", *(f"receive_{word}" for word in range(8)))
+        asm.emit(_i(0x23, S1, T2, shared("stop")))
+        asm.branch(0x05, T2, ZERO, "receive_end")
+    asm.branch(0x04, ZERO, ZERO, "receive")
+    asm.label("receive_end")
     asm.move(V0, ZERO)
     asm.epilogue(S1)
 
@@ -3622,18 +3726,18 @@ def build_direct_prx() -> tuple[bytes, bytes, dict[str, int]]:
         asm.labels[name] = stub_offset + 8 * index
     code, relocations = asm.link()
     text = code.ljust(stub_offset, b"\0") + _words([0x03E00008, 0x0000000C] * len(stubs))
-    if len(text) > DATA_VADDR:
+    if len(text) > DIRECT_DATA_VADDR:
         raise AssertionError("the direct-state guest's text reaches its data segment")
     table = bytearray(data)
     for index in range(len(DIRECT_IMPORTS)):
         struct.pack_into("<I", table, at["libstub"] + 20 * index + 16,
                          stub_offset + struct.unpack_from("<I", data, at["libstub"] + 20 * index + 16)[0])
     prx = _link_prx(text, code_size, stub_offset, 8 * len(stubs), bytes(table), memory_size, sections,
-                    relocations + data_relocations, (TEXT_FILE_OFFSET + len(text) + 0xFF) & ~0xFF)
+                    relocations + data_relocations, (TEXT_FILE_OFFSET + len(text) + 0xFF) & ~0xFF, DIRECT_DATA_VADDR)
     header = bytearray(build_psp_header())
     struct.pack_into("<I", header, 0x38, memory_size - len(data))
     struct.pack_into("<4I", header, 0x54, len(text), memory_size, 0, 0)
-    return prx, bytes(header), {"frames": DATA_VADDR + at["frames"], "mode": DATA_VADDR + at["mode"]}
+    return prx, bytes(header), {"frames": DIRECT_DATA_VADDR + at["frames"], "mode": DIRECT_DATA_VADDR + at["mode"]}
 
 
 def generate_direct(out_dir: Path) -> int:
@@ -3683,12 +3787,13 @@ def _direct_stream(path: Path) -> dict[int, str]:
 
 # The points passed over after DIRECT_POINTS_FRAME, and the calls a thread must have been saved in.
 DIRECT_POINTS_FRAME = 7
-DIRECT_POINTS = (0, 5, 11, 13, 16, 49)
+DIRECT_POINTS = (2, 9, 18, 48, 56, 72)
 DIRECT_WAITS = frozenset((
     "sceDisplayWaitVblankStart", "sceKernelDelayThread", "sceKernelDelayThreadCB", "sceKernelSignalSema",
     "sceKernelSleepThread", "sceKernelSleepThreadCB", "sceKernelWaitSema", "sceKernelWaitSemaCB",
     "sceKernelWakeupThread", "sceKernelStartThread", "sceKernelWaitThreadEnd",
-    "sceKernelWaitThreadEndCB"))
+    "sceKernelWaitThreadEndCB", "sceKernelSetEventFlag", "sceKernelWaitEventFlag", "sceKernelWaitEventFlagCB",
+    "sceKernelSendMsgPipe", "sceKernelSendMsgPipeCB", "sceKernelReceiveMsgPipe", "sceKernelReceiveMsgPipeCB"))
 
 
 def _direct_waits(payload: bytes) -> set[str]:

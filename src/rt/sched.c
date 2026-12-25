@@ -4983,20 +4983,32 @@ int sched_finish_parked_delay(uint64_t *word0, uint32_t *released) {
 
 SrParkWait sched_parked_wait(void) { return s_cur >= 0 ? (SrParkWait)s_tcb[s_cur].park_wait : SR_PARK_NONE; }
 
+void sched_parked_words(uint64_t words[SR_PARK_WORDS]) {
+    for (uint32_t i = 0; i < SR_PARK_WORDS; i++) words[i] = s_cur >= 0 ? s_tcb[s_cur].park_words[i] : 0u;
+}
+
 uint32_t sched_preempt_answer(uint32_t answer) {
     if (s_cur < 0) return answer;   /* sched_preempt does nothing either */
-    TCB *t = &s_tcb[s_cur];
-    t->park_wait = SR_PARK_ANSWER;
-    t->park_words[0] = answer;
-    sched_preempt();
-    t->park_wait = SR_PARK_NONE;
+    sched_preempt_parked(SR_PARK_ANSWER, answer, 0u);
     return answer;
 }
+
+void sched_preempt_parked(SrParkWait kind, uint64_t word0, uint64_t word1) {
+    if (s_cur < 0) return;
+    TCB *t = &s_tcb[s_cur];
+    t->park_wait = kind;
+    t->park_words[0] = word0;
+    t->park_words[1] = word1;
+    sched_preempt();
+    t->park_wait = SR_PARK_NONE;
+}
+
+SrWaitDetach sr_sched_state_detach;
 
 /* A wait record with a policy of its object's own (SrWaitDetach), whose table no segment holds. */
 static int sched_wait_object_policy(void) {
     for (WaitInvocation *w = s_wait_invocations; w; w = w->next)
-        if (w->detach) return 1;
+        if (w->detach && w->detach != sr_sched_state_detach) return 1;
     return 0;
 }
 
@@ -5007,7 +5019,7 @@ int sched_state_quiet(char *why, size_t cap) {
     else if (s_guest_reset_requested) what = "the program is being replaced (sceKernelLoadExec)";
     else if (s_alarm_live) what = "a kernel alarm is set";
     else if (s_xfer_obj != 0u || s_xfer_queued) what = "a DMA transfer is pending";
-    else if (sched_wait_object_policy()) what = "a pool, mutex or message pipe wait is open";
+    else if (sched_wait_object_policy()) what = "a pool or mutex wait is open";
     else if (sr_nested_frame_live()) what = "a nested guest call is live";
     else if (sr_guest_lane_hold.held) what = "the comparison lane holds the scheduler";
     for (int i = 0; what == NULL && i < s_ntcb; i++)
@@ -5111,8 +5123,13 @@ static void sched_state_walk_waits(SrStateIo *io) {
         SR_STATE_FIELD(io, w->thread_join);
         SR_STATE_FIELD(io, w->result);
         SR_STATE_FIELD(io, w->state);
+        uint8_t policy = w->detach != NULL;
+        SR_STATE_FIELD(io, policy);
         if (io->failed) return;
-        if (io->loading) w->owner = tcb_by_uid(w->owner_uid);
+        if (io->loading) {
+            w->owner = tcb_by_uid(w->owner_uid);
+            w->detach = policy ? sr_sched_state_detach : NULL;
+        }
         /* No callback runs at a save point, so every record is one its owner is blocked in. */
         if (!w->owner || !w->handle || w->owner->active_wait != w->handle || (uint32_t)w->state > SR_WAIT_TERMINAL)
             sr_state_fail(io, "a wait record belongs to no blocked thread");

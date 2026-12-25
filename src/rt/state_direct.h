@@ -117,6 +117,9 @@ typedef enum SrParkWait {
     SR_PARK_ANSWER,   /* sched_preempt_answer: a stronger thread runs, then this answer */
     SR_PARK_SEMA,     /* sceKernelWaitSema[CB]: hle_sema_wait_restored */
     SR_PARK_JOIN,     /* sceKernelWaitThreadEnd[CB]: hle_thread_end_wait_restored */
+    SR_PARK_EVF,      /* sceKernelWaitEventFlag[CB]: hle_event_flag_wait_restored */
+    SR_PARK_PIPE,     /* sceKernelSendMsgPipe[CB], sceKernelReceiveMsgPipe[CB]: hle_msg_pipe_restored */
+    SR_PARK_PIPE_MOVED, /* a pipe's bytes have moved and a thread that woke runs: the same */
 } SrParkWait;
 
 typedef struct SrStateThreadRef {
@@ -173,10 +176,16 @@ int sched_finish_parked_block(int timed, uint64_t words[SR_PARK_WORDS]);
 int sched_finish_parked_wait_block(int timed, uint64_t words[SR_PARK_WORDS], SrWaitHandle *handle);
 /* The same for a delay: 1 with `*released` when sceKernelReleaseWaitThread ended it. */
 int sched_finish_parked_delay(uint64_t *word0, uint32_t *released);
-/* What the current thread, restored, waits in. */
+/* What the current thread, restored, waits in, and its words. */
 SrParkWait sched_parked_wait(void);
+void sched_parked_words(uint64_t words[SR_PARK_WORDS]);
 /* sched_preempt as a handler's last act: `answer` is all that is left of the import after it. */
 uint32_t sched_preempt_answer(uint32_t answer);
+/* The same where the handler goes on: `kind` and its words, as sched_park_next_block. */
+void sched_preempt_parked(SrParkWait kind, uint64_t word0, uint64_t word1);
+/* The one object policy (SrWaitDetach) whose table a segment holds: a wait record with another is
+ * refused. Set before the first save or load. */
+extern SrWaitDetach sr_sched_state_detach;
 
 /* ---- the other subsystems ------------------------------------------------------------------- */
 
@@ -195,6 +204,9 @@ void sr_hle_import_finish_restored(CpuState *s, uint32_t nid, uint32_t result);
  * semaphores' waiters. The rest of sceKernelWaitSema[CB] for a thread restored inside it. */
 void hle_sync_state_walk(SrStateIo *io);
 uint32_t hle_sema_wait_restored(CpuState *s, int is_cb);
+uint32_t hle_event_flag_wait_restored(CpuState *s, int is_cb);
+uint32_t hle_msg_pipe_restored(CpuState *s, int is_send, int is_cb);
+int hle_msg_pipe_detach(SrWaitHandle invocation, uint32_t object);
 /* hle_kernel_thread.c: the rest of sceKernelDelayThreadCB and sceKernelDelaySysClockThreadCB. */
 uint32_t hle_delay_cb_restored(void);
 /* The callbacks a program made and the one it named for its exit; quiet: 1 when none is running,

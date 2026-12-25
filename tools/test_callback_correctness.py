@@ -82,7 +82,7 @@ class CallbackCorrectnessTests(unittest.TestCase):
         for source, name, call, loop in (
             (HLE_SOURCE, "h_DelayThreadCBForUsec", "return delay_thread_cb_until(", "delay_thread_cb_until"),
             (HLE_SOURCE, "h_WaitSemaCB", "return sema_wait_cb(", "sema_wait_cb"),
-            (HLE_SOURCE, "h_WaitEventFlagCB", "", "h_WaitEventFlagCB"),
+            (HLE_SOURCE, "h_WaitEventFlagCB", "return evf_wait_cb(", "evf_wait_cb"),
             (HLE_SOURCE, "h_WaitThreadEndCB", "h_WaitThreadEnd_impl(s, 1)", "thread_end_wait"),
             (HLE_SOURCE, "h_IoWaitAsyncCB", "", "h_IoWaitAsyncCB"),
             (SCHED_SOURCE, "sched_thread_sleep_cb", "return sched_thread_sleep_cb_loop(", "sched_thread_sleep_cb_loop"),

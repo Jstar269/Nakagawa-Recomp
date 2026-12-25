@@ -25,9 +25,9 @@ that an HLE NID routed to a generic success handler is always `unverified`.
 | Class | HLE NIDs | VFPU forms |
 | --- | ---: | ---: |
 | `hardware-measured` | 64 | 77 |
-| `ppsspp-derived` | 204 | 88 |
+| `ppsspp-derived` | 203 | 88 |
 | `game-route` | 0 | 0 |
-| `synthetic` | 435 | 187 |
+| `synthetic` | 436 | 187 |
 | `unverified` | 29 | 22 |
 | total | 732 | 374 |
 
@@ -246,7 +246,7 @@ a title that translates none has generated code unchanged.
 | `0x31bd0272` | `sceMpegAvcCsc` | mpeg | `ppsspp-derived` | sceMpeg banner: wrappers over the PPSSPP sceMpeg port in src/rt/mpeg.c |
 | `0x3251ea56` | `sceIoPollAsync` | io | `synthetic` | HLE selftest dispatch |
 | `0x3278ab0c` | `sceNetAdhocGameModeCreateReplica` | network | `synthetic` | HLE selftest dispatch |
-| `0x328c546a` | `sceKernelWaitEventFlagCB` | kernel_sync | `ppsspp-derived` | handler comment names PPSSPP |
+| `0x328c546a` | `sceKernelWaitEventFlagCB` | kernel_sync | `synthetic` | conformance cells and HLE selftest dispatch |
 | `0x328f9e52` | `sceKernelDeleteVTimer` | kernel_time | `hardware-measured` | PSP oracle PSP-HLE-VTIMER-001, PSP-HLE-VTIMER-002, PSP-HLE-VTIMER-003, PSP-HLE-TIMER-ORDER-001 |
 | `0x32b156b3` | `sceNetAdhocMatchingStop` | network | `ppsspp-derived` | sceNetAdhocMatching block (#1139): derived-translated from PPSSPP rev 3bc60270 (fail-closed offline); registry notes name PPSSPP |
 | `0x32bf938e` | `sceKernelDeleteTlspl` | kernel_memory | `synthetic` | HLE selftest dispatch |

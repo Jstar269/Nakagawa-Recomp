@@ -953,7 +953,8 @@ three forms (`TCB.park_wait`, `SrParkWait` in `src/rt/state_direct.h`):
 - the handler has the answer: its last act is to let a stronger thread run (`sched_preempt_answer`);
 - the handler still has work: it wrote what its locals hold beside the thread's registers with
   `sched_park_next_block`, and its code from after the block on is a function that a restored thread
-  enters too (`hle_sema_wait_restored`, `hle_delay_cb_restored`, `hle_thread_end_wait_restored`).
+  enters too (`hle_sema_wait_restored`, `hle_delay_cb_restored`, `hle_thread_end_wait_restored`,
+  `hle_event_flag_wait_restored`, `hle_msg_pipe_restored`).
 
 `k_import_waits` in `src/rt/state_direct.c` lists the imports of the first and third form; the second is
 open to every held import. A thread in any other wait is refused by name. The innermost call record must have entered the import's own
@@ -1102,12 +1103,12 @@ carries it), **refused** (a capture names it and writes nothing) or **host only*
 | Threads: states, waits, deadlines, wake results, joins, stacks | `s_tcb`, `src/rt/sched.c:278` | held (`SCHD`) |
 | Guest clock, VBLANK deadline and owed episodes, dispatch count | `src/rt/sched.c:446`, `:664`, `:1545` to `:1556`, `:1692` to `:1705`, `:2181` | held (`SCHD`) |
 | Interrupt and dispatch masks, rotation cursor, stack arena | `src/rt/sched.c:431`, `:438`, `:460` to `:463` | held (`SCHD`) |
-| Wait records of thread end waits | `s_wait_invocations`, `src/rt/sched.c` | held (`SCHD`) |
-| Alarms, DMA channel, wait records of pools, mutexes and message pipes | `s_alarms`, `src/rt/sched.c:2817`; `s_xfer_obj`, `:3854`; `s_wait_invocations` | refused |
+| Wait records of thread end and message pipe waits | `s_wait_invocations`, `src/rt/sched.c` | held (`SCHD`) |
+| Alarms, DMA channel, wait records of pools and mutexes | `s_alarms`, `src/rt/sched.c:2817`; `s_xfer_obj`, `:3854`; `s_wait_invocations` | refused |
 | Nested host-to-guest calls | `s_frames`, `src/rt/nested_frames.c:52` | refused |
 | Object identifiers and the user partition | `s_uid`, `src/rt/hle.c:335`; `s_heap`, `:353`; `s_blocks`, `:424`; `s_free_blocks`, `:467` | held (`KERN`) |
-| Semaphores, with their waiters | `s_sync_chunks`, `src/rt/hle.c`; `s_sema_waiters`, `src/rt/hle_kernel_sync.c` | held (`SYNC`) |
-| Event flags, mutexes, lightweight mutexes, mailboxes, message pipes | `s_sync_chunks`, `src/rt/hle.c:4247`; `s_mbx_table`, `:4181`; `s_mutexes`, `:4309`; `s_msg_pipes`, `:4146`; waiters, `src/rt/hle_kernel_sync.c:1329`, `:1799` | refused |
+| Semaphores, event flags and message pipes, with their waiters | `s_sync_chunks`, `s_evf_waiters` and `s_msg_pipes`, `src/rt/hle.c`; `s_sema_waiters`, `src/rt/hle_kernel_sync.c` | held (`SYNC`) |
+| Mutexes, lightweight mutexes, mailboxes | `s_mbx_table`, `src/rt/hle.c:4181`; `s_mutexes`, `:4309`; waiters, `src/rt/hle_kernel_sync.c:1329`, `:1799` | refused |
 | Memory pools and blocks, thread-local pools, the volatile lock | `s_fpl_table`, `src/rt/hle.c:2476`; `s_memory_blocks`, `src/rt/hle_kernel_memory.c:15`; `s_tlspls`, `:1172`; `s_volatile_locked`, `:1448` | refused |
 | Callbacks, and the one named for the program's exit | `s_callbacks`, `src/rt/hle.c`; `s_exit_cb_uid`, `src/rt/hle_kernel_module.c` | held (`CALB`); refused while one is running |
 | VTimers, interrupt handlers | `s_vtimers`, `src/rt/hle.c:3395`; `g_vbl`, `src/rt/hle_kernel_interrupt.c:109` | refused |
@@ -1137,8 +1138,9 @@ can be taken once the row is held: a request waits up to 60 VBLANKs for that mom
 | Semaphores | the object table and the waiters' order | held | always |
 | Thread end waits, with callbacks | `WaitInvocation` records, on the host heap | held | always |
 | Callbacks | `s_callbacks`; a callback that runs is a nested host-to-guest call | held | when none is running |
-| Message pipes | the ring of each pipe, its waiters and a reserved hand-over | to do | always |
-| Event flags, mutexes, lightweight mutexes, mailboxes | their tables and waiter lists | to do | always |
+| Message pipes | the ring of each pipe, its waiters and a reserved hand-over | held | always |
+| Event flags | the object table and the waiters' records | held | always |
+| Mutexes, lightweight mutexes, mailboxes | their tables and waiter lists | to do | always |
 | Memory blocks and pools | block records; the pools' maps and waiters | to do | always |
 | Open files, seeks, polls | descriptor kind, path, position; a host file, archive member or decrypting reader to open again | to do | when no disc read is on the host worker |
 | Asynchronous reads | the request: operation, order, result, callback | to do | the same |
