@@ -326,6 +326,12 @@ static int utility_slot_active_locked(void);    /* fwd: asks the holder's own st
  * One value serves every type, as only the slot's holder has a step in progress. Written under
  * dialog_lock. */
 static uint32_t s_utility_step_vcount;
+/* The web browser's notice in the window gives way to a dialog that starts, whatever its kind
+ * (h_HtmlViewerInit). The browser is outside the slot, so one can start beside it, and the window
+ * shows one thing: with the notice still there a save list would not open, and the game would
+ * save over the row it marked as if nobody were at the window. Every InitStart that took the slot
+ * calls it. */
+static void html_viewer_notice_gives_way(void);
 /* Take the slot for `type`, or refuse while its holder is active. Caller holds dialog_lock. */
 static uint32_t utility_slot_claim_locked(int type) {
     if (utility_slot_active_locked()) {
@@ -414,6 +420,7 @@ static uint32_t h_SavedataInitStart(CpuState *s) {
     MEM_W32(A0 + 0x1c, 0);
     dialog_unlock();
     sr_savelist_overlay_abandon();       /* the slot was free: a list still open is nobody's */
+    html_viewer_notice_gives_way();
     if (getenv("SR_DLGLOG")) { static int n=0; fprintf(stderr, "** SavedataInitStart #%d **\n", ++n);
         uint32_t p = A0;
         char gn[16], sn[24];
@@ -644,6 +651,7 @@ static uint32_t utility_dialog_init(UtilityDialog *d, uint32_t param) {
     s_utility_step_vcount = sr_display_vcount();
     MEM_W32(param + 0x1c, 0);
     dialog_unlock();
+    html_viewer_notice_gives_way();
     return 0;
 }
 /* With nobody at a visible window (a hidden, headless or automated run), the runtime presses
@@ -1153,6 +1161,11 @@ static const char k_html_viewer_notice[] =
     "This game asked to open a page in the PSP's web browser. Nakagawa has no web browser. The game "
     "goes on as if you had closed it.";
 void hle_htmlviewer_reset_locked(void) { memset(&s_html_viewer, 0, sizeof s_html_viewer); }
+static void html_viewer_notice_gives_way(void) {
+    if (!s_html_viewer.notice) return;
+    s_html_viewer.notice = 0;            /* the viewer ends at its next Update, as closed */
+    sr_msgdialog_overlay_abandon();
+}
 static void html_viewer_settle(void) {
     if (sr_display_vcount() == s_html_viewer.step_vcount) return;
     if (s_html_viewer.status == 1) s_html_viewer.status = 2;
@@ -1237,10 +1250,7 @@ static uint32_t h_MsgDialogInit(CpuState *s) {
     if (utility_slot_busy()) return SCE_ERROR_UTILITY_INVALID_STATUS;
     if (!utility_param_size_ok(A0, sizes, sizeof(sizes) / sizeof(sizes[0]))) return 0x80110004u;
     const uint32_t started = utility_dialog_init(&s_msg_dialog, A0);
-    if (!started) {
-        sr_msgdialog_overlay_abandon();   /* the slot was free: an open request is nobody's */
-        s_html_viewer.notice = 0;         /* unless it was the web browser's notice, which gives way */
-    }
+    if (!started) sr_msgdialog_overlay_abandon();   /* the slot was free: an open request is nobody's */
     return started;
 }
 #define UTILITY_DIALOG_HANDLERS(prefix, slot) \
@@ -1643,6 +1653,7 @@ static uint32_t h_OskInitStart(CpuState *s) {
         s_osk_notice = OSK_NOTICE_NONE;                    /* and tells the person afresh */
     }
     dialog_unlock();
+    if (!claim) html_viewer_notice_gives_way();
     return claim;
 }
 

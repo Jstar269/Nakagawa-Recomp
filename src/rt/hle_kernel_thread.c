@@ -412,10 +412,15 @@ static uint32_t h_CheckThreadStack(CpuState *s) {
  * current again: PPSSPP-derived, not PSP-measured (hrydgard/ppsspp
  * 6711a8bba8c5b0f33b1d25eb3bb8e8ee0bab2655, Core/HLE/sceKernelThread.cpp, sceKernelExtendThreadStack
  * and __KernelReturnFromExtendStack), as are the function's first $sp, 16 bytes under the top, and the
- * caller's other registers, which the function gets and leaves as any callee does. A NULL function
- * crashes a PSP; it, an unreadable one and a depth past sched.c's limit stop the run by name. */
+ * caller's other registers, which the function gets and leaves as any callee does; the first use says so
+ * in the log. A NULL function crashes a PSP. It, an unreadable one, a depth past sched.c's limit and a
+ * call from an interrupt handler or with no current thread, which no recording has, stop the run by name. */
 static uint32_t h_ExtendThreadStack(CpuState *s) {
+    static int noted;
     const uint32_t size = A0, func = A1, param = A2;
+    if (sched_servicing_interrupts() || sched_current_uid() == 0u)
+        return hle_unmodelled_stop("sceKernelExtendThreadStack", "from an interrupt handler or with no current "
+                                   "thread is not measured");
     if (size < 0x200u) return HLE_KERNEL_ERROR_ILLEGAL_STACK_SIZE;
     if (!func || (func & 3u) || !sr_guest_span_readable(func, 4u))
         return hle_unmodelled_stop("sceKernelExtendThreadStack", "with function 0x%08x is not measured", func);
@@ -424,6 +429,11 @@ static uint32_t h_ExtendThreadStack(CpuState *s) {
     if (extended < 0)
         return hle_unmodelled_stop("sceKernelExtendThreadStack", "from a stack extended as deep as the runtime holds");
     if (!extended) return SCE_KERNEL_ERROR_NO_MEMORY;
+    if (!noted) {
+        noted = 1;
+        fprintf(stderr, "HLE: PPSSPP-derived, not PSP-measured: the first stack pointer of "
+                        "sceKernelExtendThreadStack's function, and the first stack coming back after it\n");
+    }
     const uint32_t caller_sp = s->r[29], caller_ra = s->r[31];
     uint32_t fatal_target = 0u;
     s->r[4] = param;

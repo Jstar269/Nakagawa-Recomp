@@ -410,7 +410,9 @@ static uint32_t h_RtcGetDosTime(CpuState *s) {
  * tests/rtc/convert.expected (rev 49ed32cd, recorded on a PSP, checkRtcSetWin32FileTime): 0 is
  * 1601-01-01 and 127779156600000010 is 2005-12-01 13:01:00.000001, both returning 0. The test's author
  * saw odd results for a time before 1601 and left it out, so a value with the top bit set stops the run
- * by name, as a NULL or unmapped date does. */
+ * by name, as a NULL or unmapped date does. The PSPSDK header (psprtc.h) differs: it declares the second
+ * argument as a pointer. The recorded test declares and passes the value itself, a u64 in $a2/$a3, and
+ * its two dates come out only that way, so the value is what is read. */
 static uint32_t h_RtcSetWin32FileTime(CpuState *s) {
     const uint64_t filetime = (uint64_t)A2 | ((uint64_t)A3 << 32);
     if (filetime > (uint64_t)INT64_MAX)
@@ -764,7 +766,8 @@ static int rtc_parse_rfc2822(const char *p, RtcDateTime *date, int *minutes, int
  * an empty text) return -1 and leave the tick as it was. PPSSPP-derived, not PSP-measured
  * (hrydgard/ppsspp 6711a8bba8c5b0f33b1d25eb3bb8e8ee0bab2655, Core/HLE/sceRtc.cpp, rtcParseRFC3339 and
  * rtcParseRFC2822), said once in the log: a fraction other than .00, an RFC 2822 zone other than +0000
- * and a first word that is no weekday. A date that doesn't exist, one that the zone moves before year 1
+ * and a first word that is no weekday. A zone's digits are taken as they stand, +99:99 as well: INFERRED, the
+ * recording has +01:00 alone and PPSSPP has no limit either. A date that doesn't exist, one that the zone moves before year 1
  * and a NULL (it crashes a PSP) or unmapped pointer stop the run by name. */
 static uint32_t h_RtcParseDateTime(CpuState *s) {
     static int noted;

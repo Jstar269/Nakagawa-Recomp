@@ -881,7 +881,7 @@ HANDLER_METADATA: dict[str, HandlerMetadata] = {
             "tests/native/hle_thread_selftest.c:test_net_apctl_lifecycle_without_network",
             "PSPAutotests tests/net/inet/offline.expected (49ed32cd, recorded on a PSP)",
         ],
-        "limitation": "recorded for profiles 10, 11, 100 and -1, and applied to 10 to 100; no connection is ever made; profiles 0 to 9 and any other stop by name",
+        "limitation": "recorded for profiles 10, 11, 100 and -1, and inferred for 12 to 99; no connection is ever made; profiles 0 to 9 and any other stop by name",
     },
     "h_NetApctlDisconnect": {
         "status": "partial",
@@ -2262,7 +2262,7 @@ HANDLER_METADATA: dict[str, HandlerMetadata] = {
             "tests/native/hle_thread_selftest.c:test_rtc_parse_date_time_autotest",
             "PSPAutotests tests/rtc/convert.expected (49ed32cd, recorded on a PSP): fourteen texts",
         ],
-        "limitation": "a fraction other than .00, an RFC 2822 zone other than +0000 and a first word that is no weekday are PPSSPP-derived, not PSP-measured (hrydgard/ppsspp 6711a8bba8c5, rtcParseRFC3339 and rtcParseRFC2822), and logged once per run; a date that does not exist and a NULL pointer stop the run by name",
+        "limitation": "a fraction other than .00, an RFC 2822 zone other than +0000 and a first word that is no weekday are PPSSPP-derived, not PSP-measured (hrydgard/ppsspp 6711a8bba8c5, rtcParseRFC3339 and rtcParseRFC2822), and logged once per run; a zone is taken as it stands, +99:99 as well, which is inferred; a date that does not exist and a NULL pointer stop the run by name",
     },
     "h_RtcFormatRFC3339Local": {
         "status": "partial",
@@ -2522,7 +2522,7 @@ HANDLER_METADATA: dict[str, HandlerMetadata] = {
             "tests/native/hle_thread_selftest.c:test_html_viewer_without_a_browser",
             "PSPAutotests tests/utility/dialog/htmlviewer.expected (49ed32cd, recorded on a PSP): WRONG_TYPE when no HTML viewer was started",
         ],
-        "limitation": "no page is shown and nothing connects: a person at the window is told so and closes the notice, otherwise the viewer finishes at the second Update; result 0 for a closed browser and INVALID_STATUS are PPSSPP-derived, not PSP-measured (hrydgard/ppsspp 6711a8bba8c5, PSPHtmlViewerDialog)",
+        "limitation": "no page is shown and nothing connects: a person at the window is told so and closes the notice, which gives way to any dialog that starts, otherwise the viewer finishes at the second Update; result 0 for a closed browser and INVALID_STATUS are PPSSPP-derived, not PSP-measured (hrydgard/ppsspp 6711a8bba8c5, PSPHtmlViewerDialog)",
     },
     "h_HtmlViewerStatus": {
         "status": "partial",
@@ -2833,7 +2833,7 @@ HANDLER_METADATA: dict[str, HandlerMetadata] = {
             "tests/native/hle_thread_selftest.c:test_extend_thread_stack_autotest",
             "PSPAutotests tests/threads/threads/extend.expected (49ed32cd, recorded on a PSP)",
         ],
-        "limitation": "the return to the first stack and the first $sp are PPSSPP-derived, not PSP-measured (hrydgard/ppsspp 6711a8bba8c5, sceKernelExtendThreadStack); a NULL function and a fifth nested call stop the run by name",
+        "limitation": "the return to the first stack and the first $sp are PPSSPP-derived, not PSP-measured (hrydgard/ppsspp 6711a8bba8c5, sceKernelExtendThreadStack), and logged once per run; a NULL function, a fifth nested call and a call from an interrupt handler or with no current thread stop the run by name",
     },
     "h_ReleaseWaitThread": {
         "status": "partial",

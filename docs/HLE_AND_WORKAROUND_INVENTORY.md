@@ -1008,7 +1008,7 @@ Semantic handler census: **754** handlers across **33** API families, covering *
   - Limitation: worker ExitThread status and WaitThreadEnd/ReferThreadStatus outcomes are covered for four values; main/launcher teardown, callbacks during exit, and other thread roles are not established
   - Evidence: docs/HARDWARE_ORACLE.md (PSP-THREAD-EXIT-001: ED-X77, ED-X00, ED-XNEG, and ED-XERR)
 - **`h_ExtendThreadStack`** (`sceKernel`): `sceKernelExtendThreadStack` (0xbc80ec7c)
-  - Limitation: the return to the first stack and the first $sp are PPSSPP-derived, not PSP-measured (hrydgard/ppsspp 6711a8bba8c5, sceKernelExtendThreadStack); a NULL function and a fifth nested call stop the run by name
+  - Limitation: the return to the first stack and the first $sp are PPSSPP-derived, not PSP-measured (hrydgard/ppsspp 6711a8bba8c5, sceKernelExtendThreadStack), and logged once per run; a NULL function, a fifth nested call and a call from an interrupt handler or with no current thread stop the run by name
   - Evidence: tests/native/hle_thread_selftest.c:test_extend_thread_stack_autotest
   - Evidence: PSPAutotests tests/threads/threads/extend.expected (49ed32cd, recorded on a PSP)
 - **`h_FreeFpl`** (`sceKernel`): `sceKernelFreeFpl` (0xf6414a71)
@@ -1665,7 +1665,7 @@ Semantic handler census: **754** handlers across **33** API families, covering *
   - Evidence: PSPAutotests tests/net/inet/offline (e37443a681c6a4d562f32b6b48e1f4e36cd69c97, source and expected capture): with Apctl initialized and disconnected, a first and a second handler get ids; with those two added, the second function again and NULL return 0x80410a0f; a freed id is given again
   - Evidence: PPSSPP Core/HLE/sceNet.cpp:sceNetApctlAddHandler and NetApctl_AddHandler (3bc60270eae3069f13dfbfdb7292a7e1375de6f6): two handlers for a game, checked first, and the lowest free id from 0
 - **`h_NetApctlConnect`** (`sceNet`): `sceNetApctlConnect` (0xcfb957c6)
-  - Limitation: recorded for profiles 10, 11, 100 and -1, and applied to 10 to 100; no connection is ever made; profiles 0 to 9 and any other stop by name
+  - Limitation: recorded for profiles 10, 11, 100 and -1, and inferred for 12 to 99; no connection is ever made; profiles 0 to 9 and any other stop by name
   - Evidence: tests/native/hle_thread_selftest.c:test_net_apctl_lifecycle_without_network
   - Evidence: PSPAutotests tests/net/inet/offline.expected (49ed32cd, recorded on a PSP)
 - **`h_NetApctlDelHandler`** (`sceNet`): `sceNetApctlDelHandler` (0x5963991b)
@@ -1995,7 +1995,7 @@ Semantic handler census: **754** handlers across **33** API families, covering *
   - Evidence: PSPAutotests tests/rtc/lookup.expected (49ed32cd, recorded on a PSP): checkIsLeapYear
   - Evidence: docs/HARDWARE_ORACLE.md (PSP-SAFE-SCALAR-001: rtc-valid-feb-29-1900)
 - **`h_RtcParseDateTime`** (`sceRtc`): `sceRtcParseDateTime` (0xdfbc5f16)
-  - Limitation: a fraction other than .00, an RFC 2822 zone other than +0000 and a first word that is no weekday are PPSSPP-derived, not PSP-measured (hrydgard/ppsspp 6711a8bba8c5, rtcParseRFC3339 and rtcParseRFC2822), and logged once per run; a date that does not exist and a NULL pointer stop the run by name
+  - Limitation: a fraction other than .00, an RFC 2822 zone other than +0000 and a first word that is no weekday are PPSSPP-derived, not PSP-measured (hrydgard/ppsspp 6711a8bba8c5, rtcParseRFC3339 and rtcParseRFC2822), and logged once per run; a zone is taken as it stands, +99:99 as well, which is inferred; a date that does not exist and a NULL pointer stop the run by name
   - Evidence: tests/native/hle_thread_selftest.c:test_rtc_parse_date_time_autotest
   - Evidence: PSPAutotests tests/rtc/convert.expected (49ed32cd, recorded on a PSP): fourteen texts
 - **`h_RtcSetDosTime`** (`sceRtc`): `sceRtcSetDosTime` (0xf006f264)
@@ -2175,7 +2175,7 @@ Semantic handler census: **754** handlers across **33** API families, covering *
   - Evidence: tests/native/hle_thread_selftest.c:test_html_viewer_without_a_browser
   - Evidence: PSPAutotests tests/utility/dialog/status.expected and htmlviewer.expected (1a9e6c31, recorded on a PSP): html=WRONG_TYPE when no HTML viewer was started
 - **`h_HtmlViewerUpdate`** (`sceUtility`): `sceUtilityHtmlViewerUpdate` (0x05afb9e4)
-  - Limitation: no page is shown and nothing connects: a person at the window is told so and closes the notice, otherwise the viewer finishes at the second Update; result 0 for a closed browser and INVALID_STATUS are PPSSPP-derived, not PSP-measured (hrydgard/ppsspp 6711a8bba8c5, PSPHtmlViewerDialog)
+  - Limitation: no page is shown and nothing connects: a person at the window is told so and closes the notice, which gives way to any dialog that starts, otherwise the viewer finishes at the second Update; result 0 for a closed browser and INVALID_STATUS are PPSSPP-derived, not PSP-measured (hrydgard/ppsspp 6711a8bba8c5, PSPHtmlViewerDialog)
   - Evidence: tests/native/hle_thread_selftest.c:test_html_viewer_without_a_browser
   - Evidence: PSPAutotests tests/utility/dialog/htmlviewer.expected (49ed32cd, recorded on a PSP): WRONG_TYPE when no HTML viewer was started
 - **`h_MsgDialogAbort`** (`sceUtility`): `sceUtilityMsgDialogAbort` (0x4928bd96)

@@ -564,8 +564,8 @@ static uint32_t h_NetApctlGetInfo(CpuState *s) {
 }
 
 /* sceNetApctlConnect(profile) and sceNetApctlDisconnect(void), in the same recording: a profile the
- * console cannot have (10, 11, 100) is 0x80110601 and -1 is 0x80110602, with no event; Disconnect while
- * disconnected is 0. Profile 0 starts to connect on a PSP and 1 to 9 depend on what its owner saved, so
+ * console cannot have (10, 11, 100) is 0x80110601 and -1 is 0x80110602, with no event; that 12 to 99 answer
+ * like 11 and 100 is INFERRED. Disconnect while disconnected is 0. Profile 0 starts to connect on a PSP and 1 to 9 depend on what its owner saved, so
  * those stop the run by name. */
 static uint32_t h_NetApctlConnect(CpuState *s) {
     if (!net_offline_inet_stack_ready(s) || s_netapctl_state != NET_APCTL_ACTIVE)

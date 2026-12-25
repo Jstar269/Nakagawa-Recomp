@@ -70160,7 +70160,7 @@ static void destroy_vpl_fixture_waiter(TCB *thread) {
 #define EXT_MAX_FREE     0xa291f107u
 static struct {
     uint32_t main_uid, main_base, main_size, param, uid, base, size, k0, sp, first, second, seen_free, caller;
-    int runs, deepest, worker_runs, main_done;
+    int runs, deepest, worker_runs, main_done, under_seen;
     uint32_t worker_base[2], nested_base, waited, low_base, low_free;
 } s_ext;
 
@@ -70182,6 +70182,7 @@ static void ext_func(CpuState *cpu) {
     s_ext.caller = cpu->r[16];
     s_ext.uid = ext_call(cpu, NID_SCE_KERNEL_GET_THREAD_ID, 0u, 0u, 0u);
     ext_status(cpu, s_ext.uid, &s_ext.base, &s_ext.size);
+    if (s_ext.runs == 1) s_ext.under_seen = sched_guest_stack_overlaps(s_ext.main_base, s_ext.main_base + 0x100u);
     s_ext.first = MEM_R32(s_ext.base);
     s_ext.second = MEM_R32(s_ext.base + 4u);
     s_ext.seen_free = ext_call(cpu, EXT_MAX_FREE, 0u, 0u, 0u);
@@ -70231,7 +70232,11 @@ static void ext_main(CpuState *cpu) {
     const uint32_t before = ext_call(cpu, EXT_MAX_FREE, 0u, 0u, 0u);
 
     cpu->r[16] = 0xca11e4u;
+    rt_capture_begin();
     const uint32_t result = ext_call(cpu, EXT_NID, 0x4000u, EXT_FUNC, 0xc0debeefu);
+    expect(count_occurrences(rt_capture_end(), "PPSSPP-derived, not PSP-measured: the first stack pointer of "
+                             "sceKernelExtendThreadStack") == 1u,
+           "extend: the first use says in the log what no recording has");
     expect(result == 0x12345678u && cpu->r[3] == 0x9abcdef0u, "extend: the function's result is the call's");
     expect(s_ext.param == 0xc0debeefu && s_ext.uid == s_ext.main_uid && s_ext.caller == 0xca11e4u,
            "extend: the function gets its parameter, on the same thread");
@@ -70247,6 +70252,12 @@ static void ext_main(CpuState *cpu) {
     expect(before - s_ext.seen_free == 0x4000u && ext_call(cpu, EXT_MAX_FREE, 0u, 0u, 0u) == before,
            "extend: the stack takes user memory while the function runs and gives it back");
 
+    s_ext.param = 0u;
+    expect(s_ext.under_seen, "extend: the first stack counts as in use while the function runs");
+    rt_capture_begin();
+    (void)ext_call(cpu, EXT_NID, 0x4000u, EXT_FUNC, 0u);
+    expect(count_occurrences(rt_capture_end(), "sceKernelExtendThreadStack") == 0u,
+           "extend: and says it once");
     s_ext.param = 0u;
     expect(ext_call(cpu, EXT_NID, 0x4000u, EXT_NESTED, 0xc0debeefu) == 0x12345678u && s_ext.param == 0xc0de1c71u &&
                s_ext.size == 0x8000u && s_ext.base != s_ext.nested_base && s_ext.base != s_ext.main_base,
@@ -70271,6 +70282,18 @@ static void ext_main(CpuState *cpu) {
     uint32_t stops = sr_hle_test_unmodelled_stops();
     (void)ext_call(cpu, EXT_NID, 0x1000u, 0u, 0u);
     expect(sr_hle_test_unmodelled_stops() == stops + 1u, "extend: a NULL function stops by name");
+    /* No recording has these two callers: neither runs the function nor answers. */
+    const int before_odd = s_ext.runs, current = s_cur, servicing = s_servicing_interrupts;
+    stops = sr_hle_test_unmodelled_stops();
+    s_servicing_interrupts = 1;
+    (void)ext_call(cpu, EXT_NID, 0x1000u, EXT_FUNC, 0u);
+    s_servicing_interrupts = servicing;
+    s_cur = -1;
+    (void)ext_call(cpu, EXT_NID, 0x1000u, EXT_FUNC, 0u);
+    s_cur = current;
+    expect(s_ext.runs == before_odd && sr_hle_test_unmodelled_stops() == stops + 2u,
+           "extend: a call from an interrupt handler, or with no current thread, stops by name");
+    cpu->flow_kind = 0u;
     stops = sr_hle_test_unmodelled_stops();
     (void)ext_call(cpu, EXT_NID, 0x400u, EXT_DEEPER, 0u);
     expect(s_ext.deepest == 4 && sr_hle_test_unmodelled_stops() == stops + 1u,
@@ -70518,6 +70541,153 @@ static void test_html_viewer_without_a_browser(void) {
     s_test_dialog_host = 0;
     sr_hle_test_osk_slot_reset();
     expect(utility_call(&cpu, NID_HTML_STATUS, 0u) == 0x80110005u, "a new program finds no viewer started");
+}
+
+/* The browser's notice gives way to every dialog that starts beside it, and the window is the dialog's.
+ * Failing before: with it open a save list was not shown, and the game saved over the row it had marked
+ * without a question; one press answered both the notice and the keyboard. */
+static uint32_t gamedata_ui_frame(CpuState *cpu, uint32_t pad);
+static int html_viewer_shows_notice(CpuState *cpu) {
+    return html_viewer_start(cpu, 0xa8u, 0u) && html_viewer_frame(cpu, 0u) == 2u && sr_msgdialog_overlay_active();
+}
+static int html_viewer_ends(CpuState *cpu) {
+    const int ended = html_viewer_frame(cpu, 0u) == 3u && utility_call(cpu, NID_HTML_SHUTDOWN, 0u) == 0u;
+    (void)utility_status(cpu, NID_HTML_STATUS);
+    return ended && utility_status(cpu, NID_HTML_STATUS) == 0u;
+}
+static void test_html_viewer_notice_gives_way(void) {
+    static const char root[] = HLE_BUILD_ROOT "/hle_html_viewer_saves";
+    static const char *const listed[] = { "SLOT1", "SLOT2", NULL };
+    static const uint32_t other[][3] = {
+        { NID_GAMEDATA_DIALOG_INIT, 0x590u, NID_GAMEDATA_DIALOG_STATUS },
+        { NID_NETCONF_DIALOG_INIT, 0x44u, NID_NETCONF_DIALOG_STATUS },
+        { 0xc492f751u /* GameSharing */, 0x50u, 0x946963f3u },
+    };
+    const uint32_t block = UTILITY_OTHER_PARAM_ADDR + 0x800u;
+    const SaveListOverlay *list = sr_savelist_overlay_view();
+    char slot1[600], text[64];
+    CpuState cpu;
+    reset_fixture();
+    char *old = sdt_root_begin(root);
+    sr_hle_init();
+    sr_hle_test_register_iofilemgr();
+    sr_hle_test_osk_slot_reset();
+    s_osk_test_pulse = 0u;
+    s_test_dialog_host = 1;
+    snprintf(slot1, sizeof(slot1), "%s/PSP/SAVEDATA/NKLISTSLOT1/DATA.BIN", root);
+    expect(sdt_plant_list(root, "SLOT1", "ONE", (time_t)1100000000) &&
+               sdt_plant_list(root, "SLOT2", "TWO", (time_t)1500000000), "viewer: two saves are planted");
+
+    /* A save list, the cursor on a row that holds a save. */
+    expect(html_viewer_shows_notice(&cpu), "viewer: its notice is in the window");
+    sdt_list(5u /* LISTSAVE */, 0u, "SLOT1", listed);
+    sd_ui_save_text("UNO");
+    expect(utility_call(&cpu, NID_SAVEDATA_DIALOG_INIT, SDT_PARAM) == 0u && !sr_msgdialog_overlay_active(),
+           "viewer: the notice is gone as the save dialog starts");
+    (void)utility_status(&cpu, NID_SAVEDATA_DIALOG_STATUS);
+    int waits = sd_ui_frame(&cpu, 0u) == 2u && sr_savelist_overlay_active() && list->mode == SAVELIST_MODE_SAVE;
+    for (int frame = 0; frame < 30; frame++) waits &= sd_ui_frame(&cpu, 0u) == 2u;
+    expect(waits && sr_savelist_overlay_active() && sdt_read(slot1, text, sizeof(text)) && !strcmp(text, "ONE"),
+           "viewer: the game's save list opens and waits, and the marked save is untouched");
+    expect(html_viewer_ends(&cpu) && sr_savelist_overlay_active(), "viewer: it ends beside the list, which stays");
+    expect(sd_ui_frame(&cpu, NK_PSP_BTN_CROSS_BIT) == 2u && list->status == SAVELIST_OVERLAY_CONFIRM &&
+               sdt_read(slot1, text, sizeof(text)) && !strcmp(text, "ONE"),
+           "viewer: the list asks before it replaces a save");
+    sr_savelist_overlay_abandon();
+    sr_hle_test_osk_slot_reset();
+
+    /* The keyboard. */
+    osk_env("SR_OSK_SCRIPT", NULL);
+    osk_env("SR_OSK_TEXT", NULL);
+    osk_person_reset();
+    sr_osk_overlay_abandon();
+    s_osk_overlay_mode = 1;
+    expect(html_viewer_shows_notice(&cpu), "viewer: its notice is in the window again");
+    osk_overlay_field(4u, 0u, 1);
+    expect(utility_call(&cpu, NID_OSK_INIT, OSK_PARAM_ADDR) == 0u && !sr_msgdialog_overlay_active(),
+           "viewer: the notice is gone as the keyboard starts");
+    (void)osk_poll(&cpu);
+    expect(osk_frame(&cpu, 0u) == 2u && sr_osk_overlay_active() && osk_frame(&cpu, NK_PSP_BTN_CROSS_BIT) == 2u &&
+               sr_osk_overlay_view()->len == 1 && html_viewer_ends(&cpu) && sr_osk_overlay_active(),
+           "viewer: the keyboard takes the presses alone, and stays when the viewer ends");
+    s_osk_overlay_mode = 0;
+    sr_osk_overlay_abandon();
+    sr_hle_test_osk_slot_reset();
+
+    /* The others; the game data install then shows a notice of its own. */
+    for (size_t i = 0; i < sizeof other / sizeof other[0]; i++) {
+        const int shown = html_viewer_shows_notice(&cpu);
+        utility_param_block(block, other[i][1]);
+        const int started = utility_call(&cpu, other[i][0], block) == 0u;
+        expect(shown && started && !sr_msgdialog_overlay_active(), "viewer: the notice gives way to every other dialog");
+        if (i == 0) {
+            (void)utility_status(&cpu, other[i][2]);
+            expect(gamedata_ui_frame(&cpu, 0u) == 2u && sr_msgdialog_overlay_active(),
+                   "viewer: the game data install shows its own notice");
+            expect(html_viewer_ends(&cpu) && sr_msgdialog_overlay_active(), "viewer: and keeps it when the viewer ends");
+        }
+        sr_msgdialog_overlay_abandon();
+        sr_hle_test_osk_slot_reset();
+    }
+    /* A dialog that is refused starts nothing, so the notice stays. */
+    const int shown = html_viewer_shows_notice(&cpu);
+    utility_param_block(block, 0x44u);
+    MEM_W32(block, 0x48u);
+    expect(shown && utility_call(&cpu, NID_NETCONF_DIALOG_INIT, block) == 0x80110004u && sr_msgdialog_overlay_active(),
+           "viewer: a refused dialog leaves the notice");
+    sr_msgdialog_overlay_abandon();
+    s_test_dialog_host = 0;
+    sr_hle_test_osk_slot_reset();
+    sdt_root_end(root, old);
+}
+
+/* What a game writes into its requests can be a name or a password. None of it may reach the log. */
+static void test_no_text_of_a_game_is_logged(void) {
+    static const char mark[] = "kbsecret4711";
+    enum { URL = 0x08945000u, NAME = 0x08945100u, VALUE = 0x08945180u, PATH = 0x08945200u, RID = 0x08945280u, BUF = 0x089452c0u };
+    extern void sr_hle_test_partition_reset(void);
+    const uint32_t loaded_end = s_fixture_loaded_end;
+    char text[128];
+    CpuState cpu;
+    reset_fixture();
+    s_fixture_loaded_end = 0x08a00000u;
+    sr_hle_test_partition_reset();
+    sr_hle_init();
+    sr_hle_loadexec_reset_guest_state();
+    sr_hle_test_osk_slot_reset();
+    snprintf(text, sizeof(text), "http://%s.example/%s?user=%s", mark, mark, mark);
+    fd_guest_copy(URL, text, (uint32_t)strlen(text) + 1u);
+    snprintf(text, sizeof(text), "%s.example", mark);
+    fd_guest_copy(NAME, text, (uint32_t)strlen(text) + 1u);
+    fd_guest_copy(VALUE, mark, sizeof mark);
+    snprintf(text, sizeof(text), "/%s", mark);
+    fd_guest_copy(PATH, text, (uint32_t)strlen(text) + 1u);
+    const uint32_t stops = sr_hle_test_unmodelled_stops();
+    rt_capture_begin();
+    int ran = resolver_test_start_inet_stack() && net_call(0xf3370e61u, 0, 0, 0, 0, 0) == 0u &&
+              net_call(0x244172afu, RID, BUF, 128u, 0, 0) == 0u &&
+              net_call(0x224c5f44u, sr_r32(RID), NAME, RID + 8u, 1u, 1u) == 0x80410402u &&
+              net_call(NID_HTTP_INIT, 0x10000u, 0, 0, 0, 0) == 0u;
+    const uint32_t tmpl = net_call(NID_HTTP_TMPL, VALUE, 1u, 0, 0, 0);
+    const uint32_t conn = net_call(NID_HTTP_CONN_URL, tmpl, URL, 0, 0, 0);
+    const uint32_t request = net_call(NID_HTTP_REQ_URL, conn, 0, URL, 0, 0);
+    ran &= net_call(NID_HTTP_ADD_HEADER, request, VALUE, VALUE, 0, 0) == 0u &&
+           net_call(NID_HTTP_SEND, request, 0, 0, 0, 0) == 0x80410402u;
+    utility_param_block(UTILITY_OTHER_PARAM_ADDR, 0xa8u);
+    MEM_W32(UTILITY_OTHER_PARAM_ADDR + 0x40u, URL);        /* the first page */
+    MEM_W32(UTILITY_OTHER_PARAM_ADDR + 0x68u, URL);        /* the home page */
+    ran &= utility_call(&cpu, NID_HTML_INIT, UTILITY_OTHER_PARAM_ADDR) == 0u;
+    (void)utility_status(&cpu, NID_HTML_STATUS);
+    ran &= html_viewer_frame(&cpu, 0u) == 2u && html_viewer_frame(&cpu, 0u) == 3u;
+    const char *log = rt_capture_end();
+    expect(ran && sr_hle_test_unmodelled_stops() == stops, "log: the lookup, the request and the viewer all ran");
+    expect(strstr(log, "no network") != NULL && strstr(log, "HTML_VIEWER_UNAVAILABLE") != NULL,
+           "log: each says what did not happen");
+    expect(strstr(log, mark) == NULL, "log: and none repeats a name, a page, a header or an address of the game");
+    sr_hle_test_osk_slot_reset();
+    sr_hle_loadexec_reset_guest_state();
+    s_fixture_loaded_end = loaded_end;
+    sr_hle_test_partition_reset();
 }
 
 /* sceKernelCancelFpl while a queued CB waiter is parked on a semaphore inside its callback: the
@@ -89370,6 +89540,8 @@ static int hle_selftest_main(int argc, char **argv) {
     test_extend_thread_stack_autotest();
     test_rtc_parse_date_time_autotest();
     test_html_viewer_without_a_browser();
+    test_html_viewer_notice_gives_way();
+    test_no_text_of_a_game_is_logged();
     test_utils_hash_autotest();
     test_vpl_nonblocking_roundtrip();
     test_vpl_block_count_bounded_by_pool_size();
