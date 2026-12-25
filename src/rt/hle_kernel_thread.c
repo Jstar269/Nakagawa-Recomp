@@ -972,6 +972,29 @@ static uint32_t h_GetThreadmanIdList(CpuState *s) {
     return sink.total < sink.cap ? sink.total : sink.cap;
 }
 
+/* sceKernelGetThreadmanIdType(uid): the PSPSDK (pspthreadman.h) documents the result as the object's
+ * SceKernelIdListType, or a negative error. PSPAutotests tests/threads/threads/threadmanidtype.expected
+ * (rev 49ed32cd, recorded on a PSP): a thread in any state is 1, and a deleted thread, 0, 1, -1, a
+ * partition block and a module are 0x800200d2. The other classes answer the header's numbers, which
+ * the recording does not print. */
+typedef struct { uint32_t uid; int found; } ThreadmanIdSearch;
+
+static void threadman_id_match(uint32_t uid, void *ctx) {
+    ThreadmanIdSearch *search = (ThreadmanIdSearch *)ctx;
+    if (uid == search->uid) search->found = 1;
+}
+
+static uint32_t h_GetThreadmanIdType(CpuState *s) {
+    ThreadmanIdSearch search = { A0, 0 };
+    if (search.uid == 0u) return 0x800200d2u;
+    for (int tmid = SR_TMID_THREAD; tmid <= 14; tmid++) {
+        if (!sched_visit_threadman_ids(tmid, threadman_id_match, &search))
+            (void)hle_visit_threadman_ids(tmid, threadman_id_match, &search);
+        if (search.found) return (uint32_t)tmid;
+    }
+    return 0x800200d2u;
+}
+
 void hle_register_thread_exit_handlers(void) {
     sr_hle_register(0xaa73c935, "sceKernelExitThread", h_ExitThread);
     sr_hle_register(0x809ce29b, "sceKernelExitDeleteThread", h_ExitDeleteThread);
@@ -1042,6 +1065,7 @@ void hle_register_kernel_import_sweep_kernel_thread_1(void) {
 /* From hle_register_kernel_import_sweep_handlers(). */
 void hle_register_kernel_import_sweep_kernel_thread_2(void) {
     sr_hle_register(0x94416130u, "sceKernelGetThreadmanIdList", h_GetThreadmanIdList);
+    sr_hle_register(0x57cf62ddu, "sceKernelGetThreadmanIdType", h_GetThreadmanIdType);
     sr_hle_register(0x52089ca1, "sceKernelGetThreadStackFreeSize", h_GetThreadStackFreeSize);
 }
 

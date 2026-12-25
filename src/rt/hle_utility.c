@@ -149,8 +149,8 @@ static const UtilityModuleInfo s_utility_modules[] = {
     {UTILITY_NET_INET, "net_inet", {0}},
     {0x103, "net_parse_uri", {0}},
     {0x104, "net_parse_http", {0}},
-    {0x105, "net_http", {0x102, 0x103, 0x104, 0}},
-    {0x106, "net_ssl", {0x102, 0}},
+    {UTILITY_NET_HTTP, "net_http", {0x102, 0x103, 0x104, 0}},
+    {UTILITY_NET_SSL, "net_ssl", {0x102, 0}},
     {0x107, "unk_0x107", {0}},
     {0x108, "usb_pspcm", {0x100, 0x102, 0x103, 0x104, 0x105}},
     {0x200, "usb_mic", {0}},
@@ -219,6 +219,7 @@ static uint32_t utility_module_unload(const char *api, uint32_t module, int av_a
     if ((module == UTILITY_NET_COMMON || module == UTILITY_NET_INET) && hle_net_inet_initialized())
         return hle_unmodelled_stop(api, "while sceNetInet is initialized (UNMEASURED teardown order)");
     s_utility_module_loaded[index] = 0u;
+    hle_net_module_unloaded(module);
     fprintf(stderr, "%s: recognized %s (utility module state unloaded)\n", api,
             s_utility_modules[index].name);
     fflush(stderr);
