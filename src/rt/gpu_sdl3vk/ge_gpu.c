@@ -13334,12 +13334,13 @@ int gegpu_init(void) {
     if (gegpu_init_parts()) {
         /* A graphics restart starts as the launch did, then takes the scale the player picked since
          * (#3391), by the same steps: supersampling is fitted to it again. A new graphics card that
-         * can't have it stays at the launch's scale and says so. A picked scale may itself be what loses
-         * the device, so it is given up before the restart is: in the last two tries when a new device was
+         * can't have it stays at the launch's scale and says so. A higher picked scale may itself be what
+         * loses the device, so it is given up before the restart is: in the last two tries when a new device was
          * lost before in this count, and in the last one anyway, since no other try comes after it. A
-         * driver that was only slow to come back keeps it in the ninth. */
+         * driver that was only slow to come back keeps it in the ninth. A lower one always stays: the
+         * launch's scale would only ask for more. */
         const unsigned tries = sdl3vk_restart_tries();
-        if (s_scale_picked && s_scale_picked != s_scale && tries > PICKED_SCALE_TRIES &&
+        if (s_scale_picked > s_scale && tries > PICKED_SCALE_TRIES &&
             (sdl3vk_restart_devices() > 1u || tries >= SDL3VK_RESTART_TRIES)) {
             fprintf(stderr, "gegpu: render scale %dx is given up in try %u of %u: going on at %dx\n", s_scale_picked,
                     tries, SDL3VK_RESTART_TRIES, s_scale);

@@ -1555,7 +1555,8 @@ $(HIDDEN_WINDOW_TARGETS): export SR_WINDOW_HIDDEN ?= 1
 # destination-read path: the second frame after a restart must equal a run without a loss.
 # live-scale-lost (#3391) does so with a render scale picked while the game runs, which a restart must keep, with
 # supersampling too, live-scale-heavy with a picked scale that loses the device each time, live-scale-slow and
-# live-scale-last with a driver that comes back only in the ninth and in the tenth try, and live-scale-same with the launch's own scale picked. Last, init-fail runs gegpu_init with depth=32 and a failure injected after every
+# live-scale-last with a driver that comes back only in the ninth and in the tenth try, live-scale-lower with a
+# picked scale below the launch's, and live-scale-same with the launch's own scale picked. Last, init-fail runs gegpu_init with depth=32 and a failure injected after every
 # part is set up: the Ace report must find no part confirmed by the failed init.
 # Selected legs run under the Khronos validation layer with synchronization validation on
 # (`--validation`, #3479), where an error the layer reports fails the leg: rtt-vram-view (a target
@@ -1895,6 +1896,7 @@ gpu-coherence-selftest: $(GPU_COHERENCE_BIN)
 	$(GPU_COHERENCE_RUN) --validation --case live-scale-slow
 	$(GPU_COHERENCE_RUN) --validation --ssaa 4 --dst-read snapshot --case live-scale-slow
 	$(GPU_COHERENCE_RUN) --validation --case live-scale-last
+	$(GPU_COHERENCE_RUN) --validation --scale 3 --case live-scale-lower
 	$(GPU_COHERENCE_RUN) --validation --case live-scale-same
 	$(GPU_COHERENCE_RUN) --depth 32 --init-fail
 	$(GPU_COHERENCE_RUN) --twin-refusal format $(BUILD_DIR)/preset-twin-format.events

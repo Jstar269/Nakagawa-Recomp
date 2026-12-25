@@ -21386,6 +21386,9 @@ static int coherence_run_device_lost(void) {
  * scale, so it stays; lost once more, the tenth try goes without it. live-scale-last: a driver that comes
  * back in the tenth goes without it at once, as no try is left to find out.
  *
+ * live-scale-lower: with a scale picked that is lower than the launch's, the tenth try comes back at it: the
+ * launch's would only ask for more.
+ *
  * live-scale-same: a scale picked that is the launch's own is not given up, however often the device is
  * lost: there is no other to go on at. */
 static int lsl_restart(const char *what, int scale, int ssaa, const uint64_t want[]) {
@@ -21506,6 +21509,28 @@ static int coherence_run_live_scale_slow(int last) {
     if (ok) printf("gpu coherence selftest: PASS %-22s %s, the game goes on at %dx\n", name,
                    last ? "with a driver back only in the last try"
                         : "a slow driver keeps the picked render scale; lost again", launch);
+    return ok;
+}
+
+static int coherence_run_live_scale_lower(void) {
+    const char *name = "live-scale-lower";
+    const int launch = s_scale;
+    uint64_t want[GEGPU_RENDER_SCALE_MAX + 1] = {0}, got = 0;
+    char err[160] = "";
+    int ok = launch > 1 && lost_frame(&got) && gegpu_set_render_scale(1, err, sizeof err) && lost_frame(&want[1]) &&
+             lost_frame(&got) && got == want[1];
+    const int ssaa = s_ssaa;
+    if (!ok) {
+        fprintf(stderr, "gpu coherence selftest [%s]: FAIL the frames without a loss, launched at %dx (%s)\n", name, launch,
+                err);
+        return 0;
+    }
+    sdl3vk_selftest_restart_fails(SDL3VK_RESTART_TRIES - 1u);
+    s_selftest_lose = LOSE_SUBMIT;
+    (void)lost_frame(&got);
+    ok = lsl_restart("a driver that is back in the last try, below the launch's scale", 1, ssaa, want);
+    if (ok) printf("gpu coherence selftest: PASS %-22s 1x, picked in a run started at %dx, is kept in the last try\n", name,
+                   launch);
     return ok;
 }
 
@@ -23081,6 +23106,7 @@ static int coherence_selftest_cases(void) {
         if (strcmp(only, "live-scale-heavy") == 0) return coherence_run_live_scale_heavy();
         if (strcmp(only, "live-scale-slow") == 0) return coherence_run_live_scale_slow(0);
         if (strcmp(only, "live-scale-last") == 0) return coherence_run_live_scale_slow(1);
+        if (strcmp(only, "live-scale-lower") == 0) return coherence_run_live_scale_lower();
         if (strcmp(only, "live-scale-same") == 0) return coherence_run_live_scale_same();
         if (strcmp(only, "live-scale-ref") == 0) return coherence_run_live_scale_ref();
         if (strcmp(only, "wide-raster") == 0) return coherence_run_wide_raster();
