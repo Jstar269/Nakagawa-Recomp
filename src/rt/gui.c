@@ -4142,6 +4142,10 @@ static int gui_pause_present_one_image(int changed) {
     return sdl3vk_present_overlay_scaled(image->pixels, image->pitch, image->w, image->h);
 }
 
+static void gui_pause_say_not_shown(void) {
+    gui_toast("Pause menu", "The pause menu couldn't be shown, so the game goes on.");
+}
+
 /* A picture could not be drawn (`drawn` 0) or shown: 1 when the game is to go on. */
 static int gui_pause_give_up(int drawn) {
     if (++s_pause_failed < PAUSE_SHOW_TRIES) return 0;
@@ -4157,7 +4161,7 @@ static int gui_pause_give_up(int drawn) {
     }
     fprintf(stderr, "SR_PAUSE: the pause could not be shown in %u tries; the game goes on\n",
             PAUSE_SHOW_TRIES);
-    gui_toast("Pause menu", "The pause menu couldn't be shown, so the game goes on.");
+    gui_pause_say_not_shown();
     return 1;
 }
 #endif
@@ -4482,7 +4486,7 @@ static int gui_running_menu_make(void) {
     if (s_running_ui) return 1;
     s_running_menu_refused = 1;
     fprintf(stderr, "SR_PAUSE: the menu cannot be shown over a running game (%s); in a room Esc, F1 "
-                    "and Guide do nothing\n", error[0] ? error : "no Vulkan device");
+                    "and Guide only say so\n", error[0] ? error : "no Vulkan device");
     return 0;
 }
 
@@ -4563,10 +4567,22 @@ static void gui_running_present_last(void) {
 static int gui_running_menu_is_open(void) { return s_running_menu; }
 #endif
 
+/* The menu cannot be made in this run: each try says so in the window, as a pause that could not be
+ * shown does, but never twice at once. */
+static void gui_running_menu_say_unavailable(void) {
+    gui_toast_lock();
+    const unsigned waiting = s_gui_toast_count;
+    gui_toast_unlock();
+    if (!waiting && !(s_host_toast_text[0] && s_host_toast_is_runtime)) gui_pause_say_not_shown();
+}
+
 int gui_running_menu_open(SrPauseSource source) {
     if (!s_sdl3) return 0;
     if (s_running_menu) return 1;
-    if (!gui_running_menu_make()) return 0;
+    if (!gui_running_menu_make()) {
+        gui_running_menu_say_unavailable();
+        return 0;
+    }
     s_running_menu = 1;
     gui_render_notice_dismiss();   /* as a pause does (#2151) */
     s_pause_render_scale_note = NULL;
@@ -7907,10 +7923,22 @@ static void selftest_menu_over_a_running_game(void) {
     running_test_run(160u, 1u);
     assert(!gui_running_menu_is_open() && s_rt.builds == 0u && s_rt.records == 0u && s_rt.repeats == 0u);
 
-    /* It cannot be made: refused, and the game keeps its input. */
+    /* It cannot be made: refused, and the game keeps its input. The window says so, once at a time. */
     s_rt.make_fails = 1;
-    assert(!gui_running_menu_open(SR_PAUSE_SRC_USER) && !gui_running_menu_is_open() && !s_rt.claimed);
+    assert(s_gui_toast_count == 0u && !s_host_toast_text[0]);
+    for (int i = 0; i < 3; i++)
+        assert(!gui_running_menu_open(SR_PAUSE_SRC_USER) && !gui_running_menu_is_open() && !s_rt.claimed);
     assert(selftest_game_sample() == cross);
+    char head[GUI_TOAST_HEAD_MAX], text[GUI_TOAST_TEXT_MAX];
+    assert(s_gui_toast_count == 1u && gui_toast_take(head, sizeof head, text, sizeof text));
+    assert(strcmp(head, "Pause menu") == 0 && strstr(text, "the game goes on"));
+    snprintf(s_host_toast_text, sizeof s_host_toast_text, "%s", text);   /* it is on the picture now */
+    s_host_toast_is_runtime = 1;
+    assert(!gui_running_menu_open(SR_PAUSE_SRC_USER) && s_gui_toast_count == 0u);
+    s_host_toast_text[0] = '\0';
+    s_host_toast_is_runtime = 0;
+    assert(!gui_running_menu_open(SR_PAUSE_SRC_USER) && s_gui_toast_count == 1u);
+    assert(gui_toast_take(head, sizeof head, text, sizeof text));
     s_rt.make_fails = 0;
 
     /* Open: what is held is let go for the game at once, before any poll. */

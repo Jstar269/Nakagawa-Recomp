@@ -477,6 +477,7 @@ default 10000).
     mode.
   - When the room ends while the menu is open, the game pauses and the menu becomes the usual pause menu: the
     player is alone then, and the menu covers the game.
+  - If the menu can't be shown, the game goes on and a message in the window says so.
   - A game is in a room from the moment it asks to open or join one until it leaves or the connection to the server
     is lost. While it only looks for rooms, and when playing alone, the menu pauses the game as always.
   - Some things still stop a game in a room: on Android, the app in the background; on Windows, holding the window
