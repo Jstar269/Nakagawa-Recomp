@@ -67,9 +67,6 @@ for name in sys.argv[1:]:
     os.utime(name, (tick, tick))
 """
 
-#: What GNU Make prints when a file it looks at has a time that has not come yet.
-_CLOCK_MOVED = re.compile(r"modification time .* in the future|Clock skew detected")
-
 
 def _set_mtime_after(path: Path, *references: Path) -> None:
     """Set ``path`` newer than the references without waiting for the clock."""
@@ -325,7 +322,15 @@ class BuildTruthTests(unittest.TestCase):
         (self.root / name).write_text(text, encoding="ascii")
         self.tick(name)
 
+    def not_yet(self) -> set[str]:
+        """The fixture's files whose time has not come yet. Make warns of them too, but MSYS2's
+        mingw32-make does not. The margin is for a file that was touched a moment ago."""
+        now = time.time() + 0.5
+        return {path.name for path in self.root.rglob("*") if path.is_file() and path.stat().st_mtime > now}
+
     def run_make(self, flags: str) -> str:
+        # Before make runs: a second or two ahead is over by the time it is done.
+        self.ahead = self.not_yet()
         env = dict(os.environ)
         env[PROFILE_TOOL_ENV] = str(PROFILE_TOOL)
         proc = subprocess.run(
@@ -346,11 +351,11 @@ class BuildTruthTests(unittest.TestCase):
             for line in output.splitlines()
             if line.startswith("COMPILE ")
         }
-        clock = _CLOCK_MOVED.search(output)
+        early = sorted(self.ahead | self.not_yet())
         self.assertEqual(
             compiled, set(sources),
-            f"make says that a file's time has not come yet, so look at the computer's clock first: "
-            f"{clock.group(0)}\n{output}" if clock else output,
+            f"a file's time has not come yet, so look at the computer's clock first: {', '.join(early)}\n{output}"
+            if early else output,
         )
 
     def test_transitive_headers_and_profiles_drive_exact_rebuilds(self) -> None:
@@ -389,12 +394,14 @@ class BuildTruthTests(unittest.TestCase):
             self.assertLess(stamp.stat().st_mtime, path.stat().st_mtime, path.name)
             self.assertLess(path.stat().st_mtime, TICK_START + 100 * TICK_SECONDS, path.name)
 
-        for ahead, words in ((0, "COMPILE"), (3600, "look at the computer's clock first")):
+        for ahead in (0, 2, 3600):
             with self.subTest(ahead=ahead):
                 now = time.time() + ahead
                 os.utime(stamp, (now, now))
-                with self.assertRaisesRegex(AssertionError, words):
+                with self.assertRaisesRegex(AssertionError, "COMPILE") as refused:
                     self.assert_compiled(self.run_make("-O0"))
+                blamed = f"look at the computer's clock first: {stamp.name}" in str(refused.exception)
+                self.assertEqual(blamed, ahead > 0, str(refused.exception))
 
     def test_repository_rules_do_not_keep_manager_object_lists(self) -> None:
         makefile = read_makefile(ROOT)
