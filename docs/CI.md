@@ -528,8 +528,8 @@ remembered theme before the first paint; the other is the theme picker, which ke
 visitor's own browser), and no web fonts. The page itself loads no script or file from another site except
 the showcase video's YouTube player, embedded in the opening section, which runs YouTube's own scripts and
 video inside its frame. It shows two launcher screenshots,
-`docs/media/launcher-library.png` and `docs/media/launcher-building.png`, with their notice, and link
-previews show the share card `docs/images/brand/og-card-2.png`. The artifact also carries the presentation
+`docs/media/launcher-library-2.png` and `docs/media/launcher-building-2.png`, with their notice, and link
+previews show the share card `docs/images/brand/og-card-3.png`. The artifact also carries the presentation
 clip `docs/media/hst-rally.mp4` for the README's link. The build job copies an explicit list of
 files into the artifact, so nothing else in the tree is published, and fails when the page
 names a local file the list does not copy. Before it uploads the artifact, it runs
