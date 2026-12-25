@@ -4221,9 +4221,11 @@ static int target_prepare_present(Target *t) {
     return 1;
 }
 
-/* Fill the target's color image from guest VRAM (creation / CPU-dirty reacquire).
+/* Fill the target's color image from guest VRAM (creation / CPU-dirty reacquire), once the depth that a
+ * VRAM access left owed there is in it (depth_finish_partial).
  * At scale > 1 each guest pixel is replicated into its scale x scale device cell. */
 static int target_upload(Target *t) {
+    if (!depth_finish_partial(0x04000000u + t->fba, (uint32_t)tgt_span_bytes(t), NULL)) return 0;
     GeGpuFbDescriptor desc = target_descriptor(t->fba, t->stride, t->fmt);
     GeGpuFbSpan guest_span;
     const char *why = NULL;
@@ -4482,9 +4484,16 @@ static int target_patch_vram_dirty(Target *t, uint32_t dirty_addr, uint32_t dirt
 /* Apply the CPU writes held for `t` to its image, in guest order relative to the GE: no GE
  * operation has used the target since they were held, so the image still holds what it held
  * when each write happened, and guest VRAM holds the bytes the writes left. Batches already
- * queued for the current target were drawn before the writes, so they go first. */
+ * queued for the current target were drawn before the writes, so they go first. So does depth that a
+ * VRAM access left owed there (depth_finish_partial): the bytes are not the writes' without it. */
 static int target_sync_cpu_writes(Target *t) {
     if (!t || !t->cpu_n) return 1;
+    if (!depth_finish_partial(0x04000000u + t->fba, (uint32_t)tgt_span_bytes(t), NULL)) {
+        fprintf(stderr, "gegpu: failed to write back depth before CPU VRAM patch\n");
+        t->gpu_valid = 0;
+        t->cpu_n = 0;
+        return 0;
+    }
     if (t == s_cur && s_nbatch && !submit_pending()) {
         fprintf(stderr, "gegpu: failed to submit target before CPU VRAM patch\n");
         t->gpu_valid = 0;
@@ -5368,6 +5377,21 @@ static int depth_finish_partial(uint32_t first, uint32_t bytes, const DepthEnt *
     return 1;
 }
 
+/* Before ge.c draws depth into the current surface: ge.c's depth reaches guest VRAM later, and all that
+ * another depth buffer owes in the surface's span is older, whether an access came since its last draw
+ * or not. `own` is the surface's own depth buffer, or NULL. */
+static int depth_finish_under_software(const DepthEnt *own) {
+    const uint32_t stride = s_ge->zbw ? s_ge->zbw : (s_ge->fbw ? s_ge->fbw : 512u);
+    uint32_t first, end;
+    if (!ge_zbuf_guest_span_bounds(0x04000000u + vram_off(s_ge->zbp), stride, &first, &end)) return 1;
+    for (int i = 0; i < MAX_DEP; i++) {
+        DepthEnt *d = &s_deps[i];
+        if (d != own && depth_owes_span(d, first, end - first) &&
+            !depth_readback_rows(d, 0, FB_H, DEPTH_RB_REST, 0u)) return 0;
+    }
+    return 1;
+}
+
 /* depth_finish_partial before a render op or a copy into `t`: for the bytes of its colour, and for
  * those of its depth buffer that another one shares. */
 static int depth_finish_under_target(const Target *t) {
@@ -5577,6 +5601,10 @@ static int begin_target(void) {
      * target, and its next draws then test and write the other depth buffer. */
     uint32_t zba = vram_off(s_ge->zbp);
     uint32_t zstride = s_ge->zbw ? s_ge->zbw : stride;
+    /* What an access left owed under the target goes to guest VRAM before the batches still queued,
+     * whose depth would make it look like depth no access has seen (depth_note_drawn), are submitted. */
+    if (!depth_finish_partial(0x04000000u + fba, target_rows(fba, stride, s_ge->fbfmt & 3u) * stride *
+                              ((s_ge->fbfmt & 3u) == 3u ? 4u : 2u), NULL)) return 0;
     /* A depth buffer about to be loaded from guest VRAM needs what another one owes its bytes. */
     for (int i = 0; i < MAX_DEP; i++)
         if (s_deps[i].used && s_deps[i].cpu_dirty && s_deps[i].zba == zba && s_deps[i].zstride == zstride &&
@@ -9939,7 +9967,7 @@ static int software_fallback_handover(int reason, int cause) {
     s_tmpl_ok=0;
     /* depth_to_cpu fills ge.c's buffer for the current surface: one it held for another is
      * written to guest VRAM first (ge_zbuf_prepare_current), not overwritten. */
-    if (!depth_finish_partial(0x04000000u, GEGPU_VRAM_BYTES, d))
+    if (!depth_finish_partial(0x04000000u, GEGPU_VRAM_BYTES, d) || !depth_finish_under_software(d))
         return software_fallback_refused("another depth buffer could not be written back to guest VRAM");
     if (d && !depth_all_stale(d) && (!ge_zbuf_prepare_current() || (s_zbuf = ge_zbuf_ptr()) == NULL))
         return software_fallback_refused("ge.c's depth buffer could not take the current depth surface");

@@ -10799,6 +10799,43 @@ static int coherence_run_depth_partial_order(void) {
         const SdaStep s[4] = { first, soft, store, tested };
         ok = sda_compare("depth-order-soft-depth", s, 4) && ok;
     }
+    {   /* no access comes: ge.c draws its depth of one buffer over rows that another still owes, and the
+         * readback at the end takes all of them */
+        SdaStep first = depth, soft = depth;
+        first.zbp = SDA_Z + 0x20000u;
+        first.x0 = 244;
+        first.y0 = 117;
+        first.x1 = 378;
+        first.y1 = 174;
+        first.z = 0x2EEFu;
+        soft.fbp = 0x04060000u;
+        soft.fmt = 0u;
+        soft.z = 0x393Cu;
+        soft.how = SDA_SOFT;
+        const SdaStep s[2] = { first, soft };
+        ok = sda_compare("depth-order-soft-over-owed", s, 2) && ok;
+    }
+    {   /* a target takes bytes that another target wrote back (`made`, then `beside`), and depth that a load
+         * left owed lies over them: the target is drawn again, or a sprite samples it */
+        const SdaStep made = { .fbp = SDA_Z + 0x10000u, .zbp = 0x04190000u, .test = SDA_GREATER, .write = 1, .x0 = 46,
+                               .y0 = 99, .x1 = 135, .y1 = 138, .z = 0x0100u, .color = 0xFF0000FFu };
+        const SdaStep beside = { .fbp = inner, .zbp = 0x04190000u, .test = SDA_ALWAYS, .write = 1, .x1 = 480, .y1 = 272,
+                                 .color = 0xFF00FF00u };
+        const SdaStep owed = { .fbp = 0x04060000u, .zbp = SDA_Z, .test = SDA_ALWAYS, .write = 1, .x0 = 159, .y0 = 166,
+                               .x1 = 238, .y1 = 213, .z = 0x8E39u, .color = 0xFFFF0000u, .access = SDA_LOAD,
+                               .at = 0x0402B858u };
+        SdaStep again = made;
+        again.test = SDA_NEVER;
+        again.x0 = 218;
+        again.y0 = 53;
+        again.x1 = 343;
+        again.y1 = 119;
+        SdaStep s[4] = { made, beside, owed, again };
+        ok = sda_compare("depth-order-target-again", s, 4) && ok;
+        s[3] = (SdaStep){ .fbp = SDA_C, .fmt = 3u, .zbp = 0x04190000u, .test = SDA_ALWAYS, .x1 = 256, .y1 = 128,
+                          .color = 0xFFFFFFFFu, .tex = made.fbp };
+        ok = sda_compare("depth-order-target-sampled", s, 4) && ok;
+    }
     {   /* a depth buffer 256 wide: its rows are narrower than the image, whose columns past the stride hold
          * the bytes of the next row. A store must bring those along, first with every row owed and then
          * with none, and a draw over the whole width tests them (it writes none: ge.c would put the columns
