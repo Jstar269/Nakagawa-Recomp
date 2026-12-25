@@ -3561,7 +3561,9 @@ static void poll_input_on_this_stack(void *arg) {
      * or while the overlay has the input. */
     {
         const NkInputProfile *aim_prof = padscript_active() ? NULL : sdl3vk_get_input_profile();
-        const bool aim_on = aim_prof && aim_prof->aim.mouse && !s_claim_sink && !s_window_unfocused;
+        /* A mouse that is to press buttons, with none chosen, is not taken for nothing. */
+        const bool aim_on = aim_prof && aim_prof->aim.mouse && !s_claim_sink && !s_window_unfocused &&
+                            (!aim_prof->aim.second_stick || nk_second_stick_has_button(&aim_prof->second_stick));
         aim_set_capture(aim_on);
         if (!aim_on) {
             aim_reset();

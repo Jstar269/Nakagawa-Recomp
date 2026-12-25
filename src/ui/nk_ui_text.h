@@ -1219,6 +1219,7 @@ NkUiTextBackend nk_ui_text_fixed(void);
 #define NK_UI_EN_CONTROLLER_MOUSE_AIM "Mouse aim"
 #define NK_UI_EN_CONTROLLER_MOUSE_AIM_LEAD "In a game, the mouse moves the PSP stick and the game keeps the pointer until you pause. Changes apply when " "a game next starts."
 #define NK_UI_EN_CONTROLLER_MOUSE_AIM_LEAD_BUTTONS "In a game, the mouse presses PSP buttons and the game keeps the pointer until you pause. Changes apply when " "a game next starts."
+#define NK_UI_EN_CONTROLLER_MOUSE_AIM_LEAD_NO_BUTTONS "The mouse does nothing in a game until you choose a button for a direction. Changes apply when " "a game next starts."
 #define NK_UI_EN_CONTROLLER_MOUSE_AIM_SCOPE_FORMAT "Mouse aiming" FLOW_MIDDOT "%s"
 #define NK_UI_EN_CONTROLLER_MOVE "Move"
 #define NK_UI_EN_CONTROLLER_NONE "None"

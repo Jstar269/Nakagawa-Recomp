@@ -3781,7 +3781,7 @@ static void test_second_stick(void) {
         profile = def;
         if (part < NK_PSP_STICK_DIR_COUNT) profile.second_stick.control[part] = NK_PSP_BTN_SELECT + 1;
         else if (part == NK_PSP_STICK_DIR_COUNT) profile.second_stick.deadzone = 0;
-        else if (part == NK_PSP_STICK_DIR_COUNT + 1) profile.second_stick.threshold = 32767;
+        else if (part == NK_PSP_STICK_DIR_COUNT + 1) profile.second_stick.threshold = NK_SECOND_STICK_THRESHOLD_MAX;
         else profile.aim.second_stick = true;
         assert(nk_input_profile_save(&profile, path, diag, sizeof(diag)) == NK_OK);
         assert(nk_user_data_file_version(path, NK_INPUT_PROFILE_MAX_FILE_BYTES) == 8);
@@ -3819,6 +3819,27 @@ static void test_second_stick(void) {
     second_stick_refused(saved, "\"threshold\": 16384", "\"threshold\": 40000", "threshold");
     second_stick_refused(saved, "\"threshold\": 16384", "\"threshold\": 1.5", "threshold");
     second_stick_refused(saved, "\"second_stick\": true", "\"second_stick\": 1", "must be boolean");
+    /* A press point past the page's furthest is read as that one: at 32767 Right and Down could
+     * never press, and a corner would press one way only. The dead zone stays under it. */
+    {
+        static const struct { int deadzone, threshold, dz, th; } held[] = {
+            {9831, 32767, 9831, NK_SECOND_STICK_THRESHOLD_MAX},
+            {9831, NK_SECOND_STICK_THRESHOLD_MAX, 9831, NK_SECOND_STICK_THRESHOLD_MAX},
+            {30000, 32767, NK_SECOND_STICK_DEADZONE_MAX, NK_SECOND_STICK_THRESHOLD_MAX},
+        };
+        static char text[65536];
+        for (size_t i = 0; i < sizeof(held) / sizeof(held[0]); i++) {
+            const char *at = strstr(saved, "\"deadzone\": 9831");
+            const char *end = at ? strchr(at, '}') : NULL;
+            assert(end != NULL);
+            snprintf(text, sizeof(text), "%.*s\"deadzone\": %d, \"threshold\": %d%s", (int)(at - saved), saved,
+                     held[i].deadzone, held[i].threshold, end);
+            assert(nk_input_profile_parse_json(&parsed, text, strlen(text), diag, sizeof(diag)) == NK_OK);
+            assert(parsed.second_stick.deadzone == held[i].dz && parsed.second_stick.threshold == held[i].th);
+        }
+        parsed.second_stick.threshold = NK_SECOND_STICK_THRESHOLD_MAX + 1;
+        assert(nk_input_profile_validate(&parsed, diag, sizeof(diag)) != NK_OK && strstr(diag, "threshold") != NULL);
+    }
     profile.aim.second_stick = false;
     second_stick_text(&profile, saved, sizeof(saved));
     second_stick_refused(saved, "\"schema_version\": 8", "\"schema_version\": 7", "cannot carry second_stick");

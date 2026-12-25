@@ -734,6 +734,8 @@ static void test_second_stick_page(void) {
            !input_settings_step_second_stick_button(NULL, NK_PSP_STICK_UP, 1));
 
     /* The two points, in steps of 5%, never touch, and a corner still presses both ways. */
+    assert(NK_SECOND_STICK_THRESHOLD_MAX * 100 / 32767 < 71 &&
+           NK_SECOND_STICK_THRESHOLD_MAX == (INPUT_SECOND_STICK_THRESHOLD_MAX_PERCENT * 32767 + 99) / 100);
     int steps = 0;
     while (input_settings_step_second_stick_deadzone(&state, 1)) steps++;
     assert(steps == 3 && state.profile.second_stick.deadzone * 100 / 32767 == 45);
@@ -743,13 +745,13 @@ static void test_second_stick_page(void) {
            state.profile.second_stick.threshold < 23170);
     assert(input_settings_step_second_stick_deadzone(&state, 1));
     while (input_settings_step_second_stick_deadzone(&state, -1)) {}
-    assert(state.profile.second_stick.deadzone * 100 / 32767 == 5);
+    assert(state.profile.second_stick.deadzone * 100 / 32767 == 10);
     while (input_settings_step_second_stick_threshold(&state, -1)) {}
-    assert(state.profile.second_stick.threshold * 100 / 32767 == 10);
+    assert(state.profile.second_stick.threshold * 100 / 32767 == 15);
     assert(nk_input_profile_validate(&state.profile, diag, sizeof(diag)) == NK_OK);
     /* Back up the same way, onto the defaults. */
-    for (int i = 0; i < 8; i++) assert(input_settings_step_second_stick_threshold(&state, 1));
-    for (int i = 0; i < 5; i++) assert(input_settings_step_second_stick_deadzone(&state, 1));
+    for (int i = 0; i < 7; i++) assert(input_settings_step_second_stick_threshold(&state, 1));
+    for (int i = 0; i < 4; i++) assert(input_settings_step_second_stick_deadzone(&state, 1));
     assert(!nk_input_profile_uses_second_stick(&state.profile));
 
     /* The mouse on the buttons opens them while none is chosen, and only then. */
@@ -765,6 +767,10 @@ static void test_second_stick_page(void) {
     assert(state.profile.aim.second_stick && !input_settings_second_stick_is_open(&state));
 
     /* Written with the mapping, and read back by a new run; the page opens on the mapping. */
+    input_settings_open_second_stick(&state);
+    /* Another device's bindings are another page: the buttons don't stay over them. */
+    input_settings_set_device(&state, INPUT_DEVICE_KEYBOARD);
+    assert(!input_settings_second_stick_is_open(&state) && !input_settings_aim_is_open(&state));
     input_settings_open_second_stick(&state);
     assert(input_settings_flush(&state) == NK_OK && !input_settings_second_stick_is_open(&state));
     InputSettingsState again;

@@ -10398,7 +10398,7 @@ void player_fit_input_profile_to_runtime(const char *executable_path, const char
     } else if (plain[0]) {
         snprintf(path, path_size, "%s", plain);
         printf("[PLAYER] %s was built before the second stick's buttons existed: it starts without "
-               "them. Rebuild the game to use them.\n", disc_id);
+               "them, and a mouse set to press them does nothing. Rebuild the game to use them.\n", disc_id);
     }
 }
 

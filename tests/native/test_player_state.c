@@ -36072,6 +36072,19 @@ static int run_player_state_test(int argc, char **argv) {
                 assert(handed.touch_pad_off);
                 assert(handed.psp_buttons[NK_PSP_BTN_CROSS].primary.index == NK_HOST_BUTTON_LEFT_STICK);
             }
+            /* A mouse that presses the buttons: that game knows only a mouse that moves the PSP
+             * stick, so it gets one that is off, and one that moves the stick stays on. */
+            for (int buttons = 0; buttons < 2; ++buttons) {
+                mapped->input_settings.profile.aim.mouse = true;
+                mapped->input_settings.profile.aim.second_stick = buttons != 0;
+                assert(input_settings_save(&mapped->input_settings, NULL) == NK_OK);
+                snprintf(fitted, sizeof(fitted), "%s", global_profile);
+                player_fit_input_profile_to_runtime(exe, tennis.disc_id, fitted, sizeof(fitted));
+                assert(nk_input_profile_load(&handed, fitted, diag, sizeof(diag)) == NK_OK);
+                assert(handed.aim.mouse == !buttons && !handed.aim.second_stick);
+            }
+            mapped->input_settings.profile.aim.mouse = mapped->input_settings.profile.aim.second_stick = false;
+            assert(input_settings_save(&mapped->input_settings, NULL) == NK_OK);
             /* The global file, when the disc has no mapping of its own: the player's file stays. */
             snprintf(fitted, sizeof(fitted), "%s", global_profile);
             player_fit_input_profile_to_runtime(exe, tennis.disc_id, fitted, sizeof(fitted));

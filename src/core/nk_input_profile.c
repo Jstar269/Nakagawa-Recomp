@@ -929,6 +929,11 @@ NkResult nk_input_profile_validate(
             return NK_ERROR_GENERIC;
         }
     }
+    if (profile->second_stick.threshold > NK_SECOND_STICK_THRESHOLD_MAX) {
+        diag_set(diag_buf, diag_buf_sz, "second_stick threshold %d is over %d",
+                 profile->second_stick.threshold, NK_SECOND_STICK_THRESHOLD_MAX);
+        return NK_ERROR_GENERIC;
+    }
     if (profile->second_stick.deadzone < 0 || profile->second_stick.threshold < 1 ||
         profile->second_stick.deadzone >= profile->second_stick.threshold) {
         diag_set(diag_buf, diag_buf_sz,
@@ -1560,6 +1565,10 @@ static bool parse_second_stick_node(const JsonNode *node, NkSecondStick *out,
             diag_set(diag_buf, diag_buf_sz, "unknown second_stick member '%s'", key);
             return false;
         }
+    }
+    if (out->threshold > NK_SECOND_STICK_THRESHOLD_MAX && out->deadzone < out->threshold) {
+        out->threshold = NK_SECOND_STICK_THRESHOLD_MAX;
+        if (out->deadzone > NK_SECOND_STICK_DEADZONE_MAX) out->deadzone = NK_SECOND_STICK_DEADZONE_MAX;
     }
     return true;
 }
@@ -2789,6 +2798,13 @@ bool nk_second_stick_can_press(NkPspButton btn) {
            btn != NK_PSP_BTN_HOLD;
 }
 
+bool nk_second_stick_has_button(const NkSecondStick *second) {
+    for (int d = 0; second && d < NK_PSP_STICK_DIR_COUNT; d++) {
+        if (second->control[d]) return true;
+    }
+    return false;
+}
+
 void nk_input_profile_clear_second_stick(NkInputProfile *profile) {
     if (!profile) return;
     profile->aim.second_stick = false;
@@ -2800,10 +2816,7 @@ void nk_input_profile_clear_second_stick(NkInputProfile *profile) {
 bool nk_input_profile_uses_second_stick(const NkInputProfile *profile) {
     if (!profile) return false;
     const NkSecondStick *second = &profile->second_stick;
-    for (int d = 0; d < NK_PSP_STICK_DIR_COUNT; d++) {
-        if (second->control[d]) return true;
-    }
-    return profile->aim.second_stick || second->deadzone != NK_SECOND_STICK_DEFAULT_DEADZONE ||
+    return nk_second_stick_has_button(second) || profile->aim.second_stick || second->deadzone != NK_SECOND_STICK_DEFAULT_DEADZONE ||
            second->threshold != NK_SECOND_STICK_DEFAULT_THRESHOLD;
 }
 

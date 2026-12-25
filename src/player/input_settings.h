@@ -409,7 +409,8 @@ NkResult input_settings_write_disc_profile(
 
 /* For a game built before the second stick (#1791), which refuses a profile that uses it and
  * would start on the default keys and buttons: writes disc_id's mapping of the profile at
- * `profile_path`, without the second stick, to the file above. NK_OK with `out_path` empty when
+ * `profile_path`, without the second stick, to the file above. A mouse that presses its buttons is
+ * off there: that game knows only a mouse that moves the PSP stick. NK_OK with `out_path` empty when
  * that mapping does not use it. Touches files only, so the launch worker may call it. */
 NkResult input_settings_write_profile_without_second_stick(
     const char *profile_path,
@@ -772,9 +773,10 @@ bool input_settings_step_second_stick_button(InputSettingsState *state, NkPspSti
 const char *input_settings_second_stick_button(const InputSettingsState *state, NkPspStickDir dir);
 
 /* The page's steps for the dead zone and for the point a direction presses at: 5% each, the
- * dead zone from 5% and always below the press point, which goes to 70%: a stick pushed to a
- * corner still reaches that both ways. False at an end. */
+ * dead zone from 10%, so a stick that doesn't rest quite in the middle still lets go, and always
+ * below the press point, which goes to 70% (NK_SECOND_STICK_THRESHOLD_MAX). False at an end. */
 #define INPUT_SECOND_STICK_STEP_PERCENT 5
+#define INPUT_SECOND_STICK_DEADZONE_MIN_PERCENT 10
 #define INPUT_SECOND_STICK_THRESHOLD_MAX_PERCENT 70
 bool input_settings_step_second_stick_deadzone(InputSettingsState *state, int step);
 bool input_settings_step_second_stick_threshold(InputSettingsState *state, int step);

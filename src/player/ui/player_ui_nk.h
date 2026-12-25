@@ -1318,6 +1318,7 @@ typedef struct {
     bool aim_invert_x;              /* left and right are swapped */
     bool aim_invert_y;              /* up and down are swapped */
     bool aim_buttons;               /* the mouse presses the second stick's buttons instead */
+    bool aim_no_buttons;            /* and none is chosen yet: the mouse does nothing */
     /* The second stick (#1791): the controller buttons' button that opens its page, and on the
        page each direction's button, up, down, left and right, and its two points */
     const char *second_stick;       /* "Second stick: Off" */

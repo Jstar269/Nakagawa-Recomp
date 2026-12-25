@@ -375,11 +375,15 @@ typedef struct {
  */
 #define NK_SECOND_STICK_DEFAULT_DEADZONE 9831   /* 30% */
 #define NK_SECOND_STICK_DEFAULT_THRESHOLD 16384 /* 50% */
+/* The furthest press point, 70%: a stick pushed to a corner reaches about 71% both ways, so every
+ * diagonal can press two. A file's higher one is read as this, its dead zone then as 65% at most. */
+#define NK_SECOND_STICK_THRESHOLD_MAX 22937
+#define NK_SECOND_STICK_DEADZONE_MAX 21299
 
 typedef struct {
     uint8_t control[NK_PSP_STICK_DIR_COUNT]; /* the PSP button + 1 (NkPspButton), 0: none */
-    int16_t deadzone;                        /* 0 to 32766, below the threshold */
-    int16_t threshold;                       /* 1 to 32767 */
+    int16_t deadzone;                        /* 0 or more, below the threshold */
+    int16_t threshold;                       /* 1 to NK_SECOND_STICK_THRESHOLD_MAX */
 } NkSecondStick;
 
 /* What one source (the stick, or the mouse) holds from one poll to the next. */
@@ -812,6 +816,9 @@ bool nk_aim_apply(
 /* Whether a direction of the second stick may press this PSP button: every one but HOME and
  * HOLD, which are the system's. */
 bool nk_second_stick_can_press(NkPspButton btn);
+
+/* True when a direction has a button. */
+bool nk_second_stick_has_button(const NkSecondStick *second);
 
 /* True when the mapping says anything about the second stick that is not the default, the
  * mouse's use of it included. nk_input_profile_clear_second_stick puts the defaults back. */

@@ -826,8 +826,10 @@ static void controller_aim(NkUi *ui, const PlayerUiControllerModel *model, float
         NkUiTextStyle text = nk_ui_type(NK_UI_TYPE_BODY, theme->muted);
         nk_ui_text(ui, FLOW_ID_LEAD,
                    nk_ui_text_clamp(ui,
-                                    model->aim_buttons ? NK_UI_STR(CONTROLLER_MOUSE_AIM_LEAD_BUTTONS)
-                                                       : NK_UI_STR(CONTROLLER_MOUSE_AIM_LEAD),
+                                    !model->aim_buttons ? NK_UI_STR(CONTROLLER_MOUSE_AIM_LEAD)
+                                    : model->aim_no_buttons
+                                        ? NK_UI_STR(CONTROLLER_MOUSE_AIM_LEAD_NO_BUTTONS)
+                                        : NK_UI_STR(CONTROLLER_MOUSE_AIM_LEAD_BUTTONS),
                                     &text, inner, 3),
                    &text);
     }

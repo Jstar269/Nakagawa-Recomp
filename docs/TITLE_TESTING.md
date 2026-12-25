@@ -97,8 +97,8 @@ Schema 6 lets `keyboard_bindings` name the mouse buttons (`mouse:left`, `mouse:m
 `mouse:right`, `mouse:x1` and `mouse:x2`) like keys, for buttons and stick directions alike; no
 default binds one, and a schema 1 to 5 file cannot name one.
 Schema 8 adds an optional `second_stick` member to each mapping: a PSP button's name or `none` for `up`, `down`, `left`
-and `right` of the controller stick that does not drive the nub, `deadzone` and `threshold` (0 to 32767, the dead zone
-below the threshold), and `second_stick` in `aim`, with which mouse movement presses those buttons instead of moving the
+and `right` of the controller stick that does not drive the nub, `deadzone` and `threshold` (the dead zone
+below the threshold, which is read as 22937, 70%, at most), and `second_stick` in `aim`, with which mouse movement presses those buttons instead of moving the
 nub. A direction presses past the threshold and lets go within the dead zone. Under `SR_PADSCRIPT` it presses nothing.
 
 Rules the validator enforces, in addition to the runtime parser's:

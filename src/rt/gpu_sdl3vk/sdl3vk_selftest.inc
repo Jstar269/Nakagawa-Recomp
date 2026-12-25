@@ -1833,6 +1833,23 @@ static int sdl3vk_second_stick_selftest(void) {
             (void)second_test_push(joy, 0, 0);
             STICK_CHECK(second_test_push(joy, 32000, 0) == bit[3], "a push after the claim is lost");
         }
+        /* The on-screen keyboard has the pad to itself, and the stick that is still pushed as it
+         * closes presses nothing until it was back in the middle. */
+        STICK_CHECK(pause_test_sample() == bit[3], "no press before the keyboard opens");
+        sdl3vk_set_text_claim(SDL3VK_TEXT_OSK);
+        STICK_CHECK((pause_test_sample() & all) == 0u, "a direction reached the game through the keyboard");
+        sdl3vk_set_text_claim(SDL3VK_TEXT_NONE);
+        for (int i = 0; i < 3; i++)
+            STICK_CHECK((pause_test_sample() & all) == 0u, "the held stick pressed as the keyboard closed (%d)", i);
+        (void)second_test_push(joy, 0, 0);
+        /* A push is play with the controller (#5860): the touch pad hides, as at its buttons. */
+        STICK_CHECK(s_touch_pad_controller, "the controller is not one the touch pad yields to");
+        s_touch_pad_yields = 0;
+        (void)pause_test_sample();
+        STICK_CHECK(!s_touch_pad_yields, "a stick at rest hides the touch pad");
+        STICK_CHECK(second_test_push(joy, 32000, 0) == bit[3], "a push after the keyboard is lost");
+        STICK_CHECK(s_touch_pad_yields, "a push of the second stick leaves the touch pad shown");
+        s_touch_pad_yields = 0;
         /* A script drives the pad alone. */
         profile_test_setenv("SR_PADSCRIPT", "synthetic_script_active");
         STICK_CHECK((pause_test_sample() & all) == 0u, "SR_PADSCRIPT: the second stick pressed a button");
@@ -1856,6 +1873,18 @@ static int sdl3vk_second_stick_selftest(void) {
         (void)second_test_push(joy, 0, 0);
         STICK_CHECK(second_test_push(joy, 32000, 0) == bit[3], "the new controller's push is lost");
         (void)second_test_push(joy, 0, 0);
+
+        /* The stick and the mouse ask for opposite ways of the D-pad: only one is down. */
+        custom.aim.mouse = custom.aim.second_stick = true;
+        ok = second_test_use(&custom, tmp_profile) && ok;
+        aim_reset();
+        (void)pause_test_sample();
+        aim_test_motion(-16.0f, 0.0f);
+        STICK_CHECK(second_test_push(joy, 32000, 0) == bit[3], "the mouse's Left is down beside the stick's Right");
+        (void)second_test_push(joy, 0, 0);
+        aim_test_motion(-16.0f, 0.0f);
+        STICK_CHECK(pause_test_sample() == bit[2], "the mouse's Left did not come back after the stick");
+        custom.aim.mouse = custom.aim.second_stick = false;
 
         /* The nub on the right stick: the left one is the second. */
         custom.axes[NK_PSP_AXIS_ANALOG_X].host_axis = NK_HOST_AXIS_RIGHTX;
@@ -1897,6 +1926,25 @@ static int sdl3vk_second_stick_selftest(void) {
     (void)pause_test_sample();
     aim_test_motion(16.0f, 0.0f);
     STICK_CHECK(pause_test_sample() == bit[3] && s_mouse_captured, "the mouse did not come back with the focus");
+
+    /* With no button chosen the mouse has nothing to press, and the pointer stays free. */
+    memset(custom.second_stick.control, 0, sizeof custom.second_stick.control);
+    ok = second_test_use(&custom, tmp_profile) && ok;
+    aim_test_motion(16.0f, 0.0f);
+    STICK_CHECK(pause_test_sample() == 0u && !s_mouse_captured, "the pointer is taken with no button to press");
+    custom.second_stick.control[NK_PSP_STICK_RIGHT] = (uint8_t)(target[NK_PSP_STICK_RIGHT] + 1);
+    ok = second_test_use(&custom, tmp_profile) && ok;
+    (void)pause_test_sample();
+    aim_test_motion(16.0f, 0.0f);
+    STICK_CHECK(pause_test_sample() == bit[3] && s_mouse_captured, "one chosen button is not enough for the mouse");
+
+    /* A window that closed without the focus says nothing about the next one: its mouse plays. */
+    second_test_event(SDL_EVENT_WINDOW_FOCUS_LOST);
+    (void)pause_test_sample();
+    sdl3vk_shutdown();
+    (void)pause_test_sample();
+    aim_test_motion(16.0f, 0.0f);
+    STICK_CHECK(pause_test_sample() == bit[3] && s_mouse_captured, "the next window's mouse is dead");
 
     profile_test_use_defaults();
     remove(tmp_profile);

@@ -1142,6 +1142,9 @@ static bool g_flow_setup_first;
    0 offered and Off, 1 offered and On. */
 static int g_flow_touch_pad = -1;
 
+/* The mouse that presses buttons, with no direction's button chosen yet (#1791). */
+static bool g_flow_aim_no_buttons;
+
 static PlayerUiAction draw_controller_case(NkUi *ui, FlowCase which) {
     PlayerUiControllerModel pad;
     /* The keyboard keys: a game's own with Start waiting, or the global ones with aiming on. */
@@ -1238,6 +1241,7 @@ static PlayerUiAction draw_controller_case(NkUi *ui, FlowCase which) {
         pad.second_press = "Press at 70%";
     } else if (which == FLOW_CONTROLLER_AIM_ON || which == FLOW_CONTROLLER_AIM_BUTTONS) {
         pad.aim_buttons = which == FLOW_CONTROLLER_AIM_BUTTONS;
+        pad.aim_no_buttons = g_flow_aim_no_buttons;
         /* A game's own mapping with every row at its widest: the top speed and smoothing
            (NK_AIM_SENSITIVITY_MAX, NK_AIM_SMOOTHING_MAX) and both directions inverted. */
         pad.keyboard = true;
@@ -8746,6 +8750,16 @@ static void test_controller_second_stick(void) {
                                aim_words[i], w, h, text_sizes[t]);
                 CHECK(flow_case_shows(FLOW_CONTROLLER_AIM_BUTTONS, w, h, aim_words[i]), message);
             }
+            /* With no button chosen the lead says that the mouse does nothing, whole. */
+            g_flow_aim_no_buttons = true;
+            (void)snprintf(message, sizeof(message),
+                           "the mouse with no button chosen says so at %d x %d, %d%% text", w, h, text_sizes[t]);
+            CHECK(flow_case_fits(FLOW_CONTROLLER_AIM_BUTTONS, w, h, dump, sizeof(dump)) &&
+                      flow_case_shows(FLOW_CONTROLLER_AIM_BUTTONS, w, h, "The mouse does nothing") &&
+                      flow_case_shows(FLOW_CONTROLLER_AIM_BUTTONS, w, h, "starts.") &&
+                      flow_case_shows(FLOW_CONTROLLER_AIM_BUTTONS, w, h, "CHOOSE BUTTONS"),
+                  message);
+            g_flow_aim_no_buttons = false;
             (void)snprintf(message, sizeof(message),
                            "the controller buttons fit a %d x %d window at %d%% text with the second "
                            "stick button and Back whole", w, h, text_sizes[t]);

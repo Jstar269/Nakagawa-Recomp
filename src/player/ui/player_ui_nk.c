@@ -2408,6 +2408,7 @@ static PlayerUiAction player_ui_render_controller(PlayerUiNk *player, PlayerApp 
     model.aim_speed = player->pad_aim_speed;
     model.aim_smoothing = player->pad_aim_smoothing;
     model.aim_buttons = input->profile.aim.second_stick;
+    model.aim_no_buttons = !input_settings_second_stick_on(input);
     /* The second stick's buttons (#1791). */
     model.second_stick_left = model.stick_right;
     model.second_stick_for_mouse = input_settings_aim_is_open(input);

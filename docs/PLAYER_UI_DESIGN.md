@@ -1224,11 +1224,12 @@ Every page, the mouse aiming settings and the second stick's buttons included, f
 
 With CONTROLLER shown, SECOND STICK (#1791) sits in the same place, `SECOND STICK: OFF` until a direction has a button.
 It opens the same kind of dialog card: for each of Up, Down, Left and Right a PSP button chosen with < and > (none, the
-D-pad, then the others; Home and Hold are not offered), and one row with the dead zone (from 5%) and the point a
+D-pad, then the others; Home and Hold are not offered), and one row with the dead zone (from 10%) and the point a
 direction presses at (to 70%, which a stick pushed to a corner still reaches both ways), in steps of 5%. The second
 stick is the one that does not move the PSP stick, and the lead names it. In the mouse aiming settings the button beside
 DONE says what the mouse does, `MOUSE MOVES THE STICK` or `MOUSE PRESSES BUTTONS`; with buttons, CHOOSE BUTTONS opens
-this page over those settings, and so does the switch while no button is chosen. DONE, Esc and East return to where the
+this page over those settings, and so does the switch while no button is chosen. The game takes the pointer only once a
+direction has a button; until then the lead says that the mouse does nothing. DONE, Esc and East return to where the
 page was opened from.
 
 ### Developer log (built)

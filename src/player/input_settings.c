@@ -774,6 +774,7 @@ NkResult input_settings_write_profile_without_second_stick(
         res == NK_OK ? nk_input_profile_file_resolve(doc, disc_id, diag_buf, diag_buf_sz) : NULL;
     if (effective && nk_input_profile_uses_second_stick(effective)) {
         NkInputProfile plain = *effective;
+        if (plain.aim.second_stick) plain.aim.mouse = false;
         nk_input_profile_clear_second_stick(&plain);
         res = write_disc_profile(&plain, disc_id, out_path, out_path_sz, diag_buf, diag_buf_sz);
     }
@@ -1280,10 +1281,7 @@ static const uint8_t k_second_stick_buttons[] = {
 };
 
 bool input_settings_second_stick_on(const InputSettingsState *state) {
-    for (int d = 0; state && d < NK_PSP_STICK_DIR_COUNT; d++) {
-        if (state->profile.second_stick.control[d]) return true;
-    }
-    return false;
+    return state && nk_second_stick_has_button(&state->profile.second_stick);
 }
 
 bool input_settings_step_second_stick_button(InputSettingsState *state, NkPspStickDir dir, int step) {
@@ -1320,7 +1318,7 @@ static bool step_second_stick_travel(InputSettingsState *state, int16_t *value, 
 bool input_settings_step_second_stick_deadzone(InputSettingsState *state, int step) {
     if (!state) return false;
     return step_second_stick_travel(state, &state->profile.second_stick.deadzone, step,
-                                    INPUT_SECOND_STICK_STEP_PERCENT,
+                                    INPUT_SECOND_STICK_DEADZONE_MIN_PERCENT,
                                     (state->profile.second_stick.threshold - 1) * 100 / 32767 -
                                         INPUT_SECOND_STICK_STEP_PERCENT + 1);
 }

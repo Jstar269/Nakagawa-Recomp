@@ -1794,6 +1794,16 @@ static void test_describe_controls(void) {
               row_is(&controls, "D-pad", "Arrow keys", "D-pad / Left stick / Right stick") &&
               row_is(&controls, "R", "W", ""),
           "describe: the second stick is named once in each row it presses");
+    /* With the PSP stick on the right one the second is the left one. */
+    {
+        NkInputProfile swapped = profile;
+        swapped.axes[NK_PSP_AXIS_ANALOG_X].host_axis = NK_HOST_AXIS_RIGHTX;
+        swapped.axes[NK_PSP_AXIS_ANALOG_Y].host_axis = NK_HOST_AXIS_RIGHTY;
+        nk_overlay_describe_controls(&controls, &swapped, NK_UI_PAD_LETTERS_A_SOUTH);
+        CHECK(row_is(&controls, "Cross", "X", "A / Left stick") &&
+                  row_is(&controls, "Analog stick", "", "Right stick"),
+              "describe: with the two sticks swapped the second one is the left stick");
+    }
     memset(profile.second_stick.control, 0, sizeof(profile.second_stick.control));
 
     nk_overlay_describe_controls(&controls, &profile, NK_UI_PAD_SHAPES);
