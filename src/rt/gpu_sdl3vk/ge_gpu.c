@@ -10071,10 +10071,12 @@ static int hook_sprite(const GeVtx *p0, const GeVtx *p1, int persp) {
         v1 = p1->v / (p1->rw != 0.0f ? p1->rw : 1.0f);
     }
     /* A sprite covers the pixel centres inside its 28.4 corners, with the coordinates at those
-     * pixels' edges, in either mode (ge_sprite_axis, shared with ge.c, #1300, #5938). With a corner off the pixel
-     * grid (frac) the quad goes on the snapped corners themselves with their own coordinates, so at
-     * 1x Vulkan's pixel-centre, top-left coverage gives the same pixels and, above 1x, each device
-     * pixel is covered and sampled where it lies, as a strip's are. */
+     * pixels' edges, in either mode (ge_sprite_axis, shared with ge.c, #1300, #5938). Above 1x its quad is that
+     * rectangle, also when a corner lies between two pixels (#5937): a quad on the corners themselves
+     * would leave its first pixel's top-left device sample, which the guest reads back, to what is
+     * below it. One rule for every sprite, whatever its texture, keeps two that abut there closed.
+     * At 1x a sprite with a corner off the pixel grid (frac) keeps its quad on the snapped corners,
+     * with their own coordinates: the pixel-centre, top-left coverage gives the same pixels. */
     int ixa, ixb, iya, iyb;
     float ul, ur, vt, vbm;
     ge_sprite_axis(p0->x, p1->x, u0, u1, &ixa, &ixb, &ul, &ur);
@@ -10085,13 +10087,10 @@ static int hook_sprite(const GeVtx *p0, const GeVtx *p1, int persp) {
     const float qy[2] = { ge_sprite_snap(yt ? p0->y : p1->y), ge_sprite_snap(yt ? p1->y : p0->y) };
     const float qu[2] = { xl ? u0 : u1, xl ? u1 : u0 }, qv[2] = { yt ? v0 : v1, yt ? v1 : v0 };
     const int frac = qx[0] != xa || qx[1] != xb || qy[0] != ya || qy[1] != yb;
-    /* The draw can cover device samples even when an axis spans no guest pixel centre.
-     * Cull on the quad's extent, including when the twin renders above the guest target's scale. */
-    const float sx0 = frac ? qx[0] : xa, sx1 = frac ? qx[1] : xb;
-    const float sy0 = frac ? qy[0] : ya, sy1 = frac ? qy[1] : yb;
-    if (sx1 <= sx0 || sy1 <= sy0) return cpu_profile_hook_leave(1);
-    const int guest_span = xb > xa && yb > ya;
-    if (!guest_span && s_tscale == 1) return cpu_profile_hook_leave(1);
+    if (xb <= xa || yb <= ya) return cpu_profile_hook_leave(1);   /* no pixel centre inside: nothing drawn */
+    const int corners = frac && s_scale == 1;                     /* the quad lies on the snapped corners */
+    const float sx0 = corners ? qx[0] : xa, sx1 = corners ? qx[1] : xb;
+    const float sy0 = corners ? qy[0] : ya, sy1 = corners ? qy[1] : yb;
 
     /* The coordinate is linear across the rectangle, from the u of the vertex on the left
      * edge to the u of the one on the right (likewise v), and the PSP samples it at each
@@ -10103,7 +10102,7 @@ static int hook_sprite(const GeVtx *p0, const GeVtx *p1, int persp) {
      * edges. A nearest-filtered 1:1 axis instead shows the PSP's own texel in every device
      * pixel (sprite_nearest_axis), so its readback stays exact whatever its origin. */
     const int movie = movie_draw_samples(&b);   /* before smart 2D, a 1:1 draw or a glyph rebinds the set */
-    if (guest_span && hm_level0_candidate(&b) &&
+    if (hm_level0_candidate(&b) &&
         (nk_smart2d_sprite(xa, ya, xb, yb, ul, vt, ur, vbm) ||
          (fabsf(ur - ul) <= fabsf(xb - xa) && fabsf(vbm - vt) <= fabsf(yb - ya))))
         hm_level0_apply(&b);
@@ -10123,7 +10122,8 @@ static int hook_sprite(const GeVtx *p0, const GeVtx *p1, int persp) {
         nk_smart2d_sprite(xa, ya, xb, yb, ul, vt, ur, vbm))
         glyph_bound = glyph_apply(&b, s_tex_cur, ul, ur, vt, vbm);
     float ua = ul, ub = ur, va = vt, vb = vbm;
-    if (!frac && s_scale > 1 && s_ge->tex_enable && !(s_ge->tex_filter & 0x100u)) {   /* nearest mag */
+    const int nearest = s_ge->tex_enable && !s_ge->clear && !(s_ge->tex_filter & 0x100u);   /* nearest mag */
+    if (nearest && s_scale > 1) {
         sprite_nearest_axis(&ua, &ub, xb - xa);
         sprite_nearest_axis(&va, &vb, yb - ya);
     }
@@ -10140,7 +10140,7 @@ static int hook_sprite(const GeVtx *p0, const GeVtx *p1, int persp) {
         uv_edge_axis(xa, xb, ua, ub, &s_uv_box[0], &s_uv_box[2]);
         uv_edge_axis(ya, yb, va, vb, &s_uv_box[1], &s_uv_box[3]);
     }
-    if (frac) { ua = qu[0]; ub = qu[1]; va = qv[0]; vb = qv[1]; }
+    if (corners) { ua = qu[0]; ub = qu[1]; va = qv[0]; vb = qv[1]; }
     put_vert(sx0, sy0, z, 1.0f, ua, va, fog, r, g, bb_, a);
     put_vert(sx1, sy0, z, 1.0f, ub, va, fog, r, g, bb_, a);
     put_vert(sx0, sy1, z, 1.0f, ua, vb, fog, r, g, bb_, a);
@@ -10148,9 +10148,9 @@ static int hook_sprite(const GeVtx *p0, const GeVtx *p1, int persp) {
     put_vert(sx1, sy1, z, 1.0f, ub, vb, fog, r, g, bb_, a);
     put_vert(sx0, sy1, z, 1.0f, ua, vb, fog, r, g, bb_, a);
     memcpy(s_uv_box, k_uv_box_free, sizeof s_uv_box);
-    if (s_tvcpu) {   /* the twin's vertices draw above 1x: the alignment and range above, for them */
+    if (s_tvcpu) {   /* the twin's vertices draw above 1x: its rectangle, alignment and range */
         float tua = ul, tub = ur, tva = vt, tvb = vbm, box[4];
-        if (!frac && s_ge->tex_enable && !(s_ge->tex_filter & 0x100u)) {
+        if (nearest) {
             sprite_nearest_axis(&tua, &tub, xb - xa);
             sprite_nearest_axis(&tva, &tvb, yb - ya);
         }
@@ -10159,12 +10159,14 @@ static int hook_sprite(const GeVtx *p0, const GeVtx *p1, int persp) {
             uv_edge_axis(xa, xb, tua, tub, &box[0], &box[2]);
             uv_edge_axis(ya, yb, tva, tvb, &box[1], &box[3]);
         }
-        if (frac) { tua = qu[0]; tub = qu[1]; tva = qv[0]; tvb = qv[1]; }
         const float tu[6] = { tua, tub, tua, tub, tub, tua }, tv[6] = { tva, tva, tvb, tva, tvb, tvb };
+        const float tx[6] = { xa, xb, xa, xb, xb, xa }, ty[6] = { ya, ya, yb, ya, yb, yb };
         for (uint32_t i = 0; i < 6u; i++) {
             GpuVert *o = &s_tvcpu[first + i];
             o->u = tu[i];
             o->v = tv[i];
+            o->x = tx[i];
+            o->y = ty[i];
             memcpy(o->box, box, sizeof box);
         }
     }

@@ -284,9 +284,12 @@ static inline float ge_sprite_snap(float v) { return floorf(v * 16.0f + 0.375f) 
  * (v1.20.4-3761-gda92d72d81) on Hot Shots Tennis's dialog text, reference evidence only.
  *
  * Transform mode takes the same rule from the projected corners (#5938), so that the two renderers
- * agree; before, one truncated its corners and the other floored them. UNMEASURED on a PSP: a probe
- * would draw a transform-mode sprite with corners off the pixel grid, on both sides of x = 0 and
- * y = 0, and read back the covered pixels and their texels. */
+ * agree; before, one truncated its corners and the other floored them. It is not a PSP's rule. Which
+ * pixels such a sprite covers when w is 1 at both corners is measured (probe case ge-corner-grid,
+ * PSP-GE-FAMILY-003, named in #5832 and recorded in #5718): a PSP cuts a corner towards the viewport's
+ * centre instead of rounding it with + 0.375, and a left edge lights one column more. #5832 brings
+ * that rule, which goes before this one where w is 1. Not measured: a corner with any other w, and
+ * the texel a pixel samples when a corner lies off the pixel grid. */
 static inline void ge_sprite_axis(float a, float b, float ca, float cb,
                                   int *first, int *end, float *c_first, float *c_end) {
     const float lo = a <= b ? a : b, hi = a <= b ? b : a;
