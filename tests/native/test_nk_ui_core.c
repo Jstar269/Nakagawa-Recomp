@@ -1818,6 +1818,7 @@ static int test_scroll_container(void) {
    the outer one than it has room for. Clay keeps its scroll containers in the order it first met
    them, so a frame in which the outer box does not scroll yet (with_outer false) puts it last. */
 static unsigned g_nested_rows = 10u; /* 2 rows leave the inner box no room to scroll */
+static int g_nested_clicks;
 static void draw_nested_scroll(NkUi *ui, float tail, bool with_outer) {
     NkUiLayout outer, inner;
     NkUiId id;
@@ -1833,7 +1834,7 @@ static void draw_nested_scroll(NkUi *ui, float tail, bool with_outer) {
     if (nk_ui_begin_container(ui, 31u, &outer, NULL)) {
         if (nk_ui_begin_container(ui, 30u, &inner, NULL)) {
             for (id = 40u; id < 40u + g_nested_rows; ++id)
-                (void)nk_ui_button(ui, id, "Row", NK_UI_BUTTON_GROW);
+                if (nk_ui_button(ui, id, "Row", NK_UI_BUTTON_GROW)) ++g_nested_clicks;
             nk_ui_end_container(ui);
         }
         nk_ui_spacer(ui, 32u, (NkUiSizing){NK_UI_SIZE_FIXED, 10.0f, 0.0f, 0.0f},
@@ -2455,10 +2456,9 @@ static int test_drag_starts_at_its_press(void) {
     return 1;
 }
 
-/* A page and the list in it that open after a screen that had the list alone: Clay keeps them in
-   the order they came, so the one it drags need not be the inner one. The rules hold for the
-   one that moves: what the page scrolls to under a held press stays, and a slide is a drag
-   exactly when it scrolled something. */
+/* A page and the list in it that open after a screen that had the list alone, so Clay met the
+   inner one first. A drag moves the innermost one with room all the same. What the page scrolls
+   to under a held press stays, and a slide is a drag exactly when it scrolled something. */
 static int test_nested_drag_follows_what_moves(void) {
     static const float slides[] = {12.0f, -12.0f};
     NkUiTextBackend fixed = nk_ui_text_fixed();
@@ -2508,6 +2508,54 @@ static int test_nested_drag_follows_what_moves(void) {
     }
     g_scroll_now = 37.0;
     nk_ui_destroy(ui);
+    return 1;
+}
+
+/* A slide over nested boxes is measured on the box it scrolls: the inner one with ten rows, the
+   page around it when the inner one has two rows and no room, whichever Clay met first. So it is
+   no click, whether it fell between two frames or over some; one with nothing to scroll is.
+   MUTANT: measure the drag on the box Clay met last. */
+static int test_nested_slide_is_no_click(void) {
+    NkUiTextBackend fixed = nk_ui_text_fixed();
+    NkUiConfig config;
+    int round;
+    memset(&config, 0, sizeof(config));
+    config.host = NK_UI_HOST_LAUNCHER;
+    config.text = &fixed;
+    for (round = 0; round < 16; ++round) {
+        const bool page_has_room = (round & 1) != 0;
+        const bool inner_first = (round & 2) != 0;
+        const bool inner_has_room = (round & 4) != 0;
+        const bool between_frames = (round & 8) != 0;
+        const bool scrolls = page_has_room || inner_has_room;
+        const float tail = page_has_room ? 400.0f : 0.0f;
+        NkUi *ui = nk_ui_create(&config);
+        char what[160];
+        int frame;
+        CHECK(ui != NULL, "create nested slide context");
+        set_test_window(ui);
+        g_nested_rows = inner_has_room ? 10u : 2u;
+        for (frame = 0; frame < 3; ++frame) draw_nested_scroll(ui, tail, !inner_first);
+        for (frame = 0; frame < 3; ++frame) draw_nested_scroll(ui, tail, true);
+        g_nested_clicks = 0;
+        push_pointer(ui, 50.0f, 40.0f, true);
+        if (!between_frames) draw_nested_scroll(ui, tail, true);
+        push_pointer(ui, 50.0f, 10.0f, true);
+        if (!between_frames) draw_nested_scroll(ui, tail, true);
+        (void)snprintf(what, sizeof(what), "a slide scrolls the box with room (page %d, inner %d, "
+                       "inner met first %d)", page_has_room, inner_has_room, inner_first);
+        CHECK(between_frames || (scroll_offset(ui) == (inner_has_room ? 30.0f : 0.0f) &&
+                                 outer_offset(ui) == (page_has_room && !inner_has_room ? 30.0f : 0.0f)),
+              what);
+        push_pointer(ui, 50.0f, 10.0f, false);
+        for (frame = 0; frame < 3; ++frame) draw_nested_scroll(ui, tail, true);
+        (void)snprintf(what, sizeof(what), "a slide is a click only with nothing to scroll (page %d, "
+                       "inner %d, inner met first %d, between two frames %d): %d", page_has_room,
+                       inner_has_room, inner_first, between_frames, g_nested_clicks);
+        g_nested_rows = 10u;
+        CHECK((g_nested_clicks == 0) == scrolls, what);
+        nk_ui_destroy(ui);
+    }
     return 1;
 }
 
@@ -4664,7 +4712,7 @@ int main(int argc, char **argv) {
         !test_only_a_press_that_scrolled_is_a_drag() ||
         !test_press_at_the_edge_moves_nothing() || !test_focus_given_under_a_press_waits() ||
         !test_drag_starts_at_its_press() ||
-        !test_nested_drag_follows_what_moves() ||
+        !test_nested_drag_follows_what_moves() || !test_nested_slide_is_no_click() ||
         !test_press_during_a_glide_only_stops_it() ||
         !test_draw_clips_nest() || !test_draw_text_runs_reused() ||
         !test_modal_card_floats() || !test_dialog_draws_over_page_scroll_bar() ||
