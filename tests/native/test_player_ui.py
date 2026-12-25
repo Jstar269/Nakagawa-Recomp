@@ -9286,6 +9286,35 @@ class NativePlayerUiTests(unittest.TestCase):
         self.assertEqual([view for view, _ in self.screens(saved)], ["controller", "settings"])
         self.saved_profile(saved)
 
+    def test_next_ui_controls_a_dropped_file_kept_back_opens_later(self) -> None:
+        """#5915 with #5909: the page keeps the first dropped file back once, to say that a change
+        wasn't saved. That file is not lost: it opens when the library shows again, or before a
+        second file that is dropped. When none of them is a disc image the library says so."""
+        env = {"NK_INPUT_PROFILE": str(PLAYER_EXE / "input_profile.json")}
+        change = ("WAIT_MS=100", "KEY_DOWN", "KEY_RETURN", "PAD_SOUTH", "WAIT_MS=100")
+        to_library = ("KEY_ESCAPE", "WAIT_MS=150", "KEY_ESCAPE", "WAIT_MS=250")
+        again = "DROP_FILE=Z:/dropped/"
+        for first, then, view, pending, notice, opens in (
+            ("a.iso", to_library, "error", "0", "none", ["a.iso"]),
+            ("a.iso", (f"{again}b.iso", "WAIT_MS=200"), "error", "1", "summary", ["a.iso"]),
+            ("a.txt", (f"{again}b.iso", "WAIT_MS=200"), "error", "0", "summary", ["b.iso"]),
+            ("a.txt", (f"{again}b.txt", "WAIT_MS=200"), "library", "0", "summary", []),
+        ):
+            with self.subTest(first=first, then=then[0]):
+                run = self.next_ui_run(
+                    "controller", (*change, f"{again}{first}", "WAIT_MS=100", *then), env_extra=env)
+                frames = run["frames"]
+                assert isinstance(frames, list)
+                kept = [frame for frame in frames if frame["drop_pending"] != "0"]
+                self.assertTrue(kept, "the first file was dropped, not kept back")
+                self.assertEqual(kept[0]["view"], "controller", "the page kept the first file back")
+                self.assertEqual(kept[0]["drop_pending"], "1")
+                last = frames[-1]
+                self.assertEqual((last["view"], last["drop_pending"], last["drop_notice"]),
+                                 (view, pending, notice))
+                self.assertEqual(
+                    re.findall(r"ISO Selected: Z:/dropped/(\S+)", str(run["stdout"])), opens)
+
     def test_next_ui_controls_page_stays_while_pad_buttons_are_tried(self) -> None:
         """No button of a controller leaves the Controls page while its buttons are tried.
         Failing before: LB went to About, Start and B closed the page, and Select + RB opened
