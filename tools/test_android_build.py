@@ -6704,7 +6704,7 @@ class AndroidPermissionTests(unittest.TestCase):
         self.assertEqual(main.count("player_host_ask_local_network();"), 1)
         tick = main.split("static void player_local_network_tick(PlayerRun *run) {", 1)[1].split("\n}\n", 1)[0]
         self.assertIn("if (player_app_take_local_network_ask(app)) {\n        player_host_ask_local_network();", tick)
-        self.assertIn("if (!player_app_uses_local_network(&app->settings)) {", tick)
+        self.assertIn("if (nk_offline() || !player_app_uses_local_network(&app->settings)) {", tick)
         self.assertEqual(main.count("player_host_build_state("), 1)
         build = main.split("static void player_build_host_tick(PlayerRun *run) {", 1)[1].split("\n}\n", 1)[0]
         self.assertIn("if (!package_builder_host_state_changed(&run->build_host_state, &now)) return;", build)
