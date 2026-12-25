@@ -9695,6 +9695,10 @@ static void test_build_queue(PlayerApp *app, const char *user_root) {
     nk_ps_set_env("NAKAGAWA_TEST_PACKAGE_REBUILD_MODE", "failure");
     app->active_view = VIEW_LIBRARY;
     app->last_error.error_code[0] = '\0';
+    app->removal.running = true;                                   /* not while a game is removed (#5531) */
+    player_app_rebuild_queue_step(app);
+    assert(!app->build_session.is_building && queue->entries[0].state == PLAYER_REBUILD_PENDING);
+    app->removal.running = false;
     player_app_rebuild_queue_step(app);
     assert(app->build_session.is_building && app->active_view == VIEW_LIBRARY);
     assert(queue->entries[0].state == PLAYER_REBUILD_ACTIVE);
@@ -14360,6 +14364,14 @@ static PlayerApp *removal_test_app(const RemovalFixture *f, const char *disc) {
     return app;
 }
 
+/* The fixture's library file and the .bak its second save leaves, which a load falls back to. */
+static void removal_test_drop_library(const PlayerApp *app) {
+    char backup[NK_MAX_PATH + 8];
+    snprintf(backup, sizeof(backup), "%s.bak", app->library.library_path);
+    remove(backup);
+    remove(app->library.library_path);
+}
+
 /* The tree helpers behind Remove from library walk a deep tree without
    running out of stack, keep the named top-level child, and delete a link as
    itself, never what it points at. */
@@ -16562,8 +16574,12 @@ static void test_removal_says_when_the_card_stays(void) {
     assert(strstr(error, "files were deleted") != NULL);
     assert(strstr(error, "could not be taken out of the library") != NULL);
     assert(!nk_platform_dir_exists(f.package));
+    assert(app->game_count == 2 && !player_app_removal_running(app));
     assert(nk_platform_remove_tree(blocker, NULL));
-    remove(app->library.library_path);
+    /* Nothing is left to delete, and Remove still finishes the job. */
+    assert(player_app_remove_game_and_data(app, 0, 0u, error, sizeof(error)));
+    assert(app->game_count == 1);
+    removal_test_drop_library(app);
     free(app);
     printf("PASS: remove game and data says when the card could not be removed\n");
 }
@@ -16613,6 +16629,117 @@ static void test_removal_that_stops_keeps_the_saves(void) {
     remove(app->library.library_path);
     free(app);
     printf("PASS: a removal with saves that stops part way keeps the saves\n");
+}
+
+#define REMOVAL_MANY_FOLDERS 40
+#define REMOVAL_MANY_FILES 50   /* in each folder */
+
+static bool removal_test_stop_measuring(void *context) {
+    return ++*(uint32_t *)context > 100u;
+}
+
+typedef struct {
+    uint32_t calls, last, stop_at;
+} RemovalStepProbe;
+
+static bool removal_test_step(void *context, PlayerRemovalPhase phase, uint32_t files,
+                              int percent) {
+    RemovalStepProbe *probe = (RemovalStepProbe *)context;
+    (void)percent;
+    assert(files >= probe->last && phase != PLAYER_REMOVAL_CHECKING_DISC);
+    probe->calls++;
+    probe->last = files;
+    return probe->stop_at == 0u || files < probe->stop_at;
+}
+
+/* #5531: a removal of many files counts them as they go, touches the app only when it begins
+ * and ends, and can stop at any file. The game then stays in the library, in memory and in the
+ * file, and the next Remove takes the rest. The sizes are apart from the list, and measuring
+ * them can stop too.
+ *
+ * Failing before: there was one call, which measured and deleted everything on the thread that
+ * draws. */
+static void test_removal_of_many_files_stops_and_resumes(void) {
+    RemovalFixture f;
+    PlayerRemovalPlan plan;
+    PlayerRemovalWork work;
+    RemovalStepProbe probe = {0};
+    NkLibrary *disk = (NkLibrary *)malloc(sizeof(*disk));
+    char error[NK_MAX_PATH + 512], folder[NK_MAX_PATH * 2], name[16];
+    uint64_t left = 0u;
+    uint32_t asked = 0u;
+    assert(disk != NULL);
+    removal_fixture_make(&f, "RMVM05531");
+    for (int d = 0; d < REMOVAL_MANY_FOLDERS; ++d) {
+        snprintf(name, sizeof(name), "d%02d", d);
+        removal_test_path(folder, sizeof(folder), f.games, name, NULL, NULL);
+        for (int i = 0; i < REMOVAL_MANY_FILES; ++i) {
+            snprintf(name, sizeof(name), "f%02d.bin", i);
+            removal_test_tree(folder, name, 1u);
+        }
+    }
+    PlayerApp *app = removal_test_app(&f, "RMVM05531");
+    assert(nk_library_save(&app->library, app->library.library_path) == NK_OK);
+
+    assert(player_app_list_game_removal(app, 0, &plan));
+    assert(plan.kind_present[PLAYER_REMOVAL_EXTRACTED] && plan.has_saves && plan.has_disc_copy);
+    assert(plan.kind_bytes[PLAYER_REMOVAL_EXTRACTED] == 0u && plan.saves_bytes == 0u);
+    PlayerRemovalPlan stopped = plan;
+    assert(!player_app_measure_game_removal(app, 0, &stopped, removal_test_stop_measuring, &asked));
+    assert(asked > 100u && asked < 200u);
+    assert(player_app_measure_game_removal(app, 0, &plan, NULL, NULL));
+    assert(plan.kind_bytes[PLAYER_REMOVAL_EXTRACTED] ==
+           1007u + (uint64_t)REMOVAL_MANY_FOLDERS * REMOVAL_MANY_FILES);
+
+    probe.stop_at = 700u;
+    assert(player_app_removal_begin(app, 0, PLAYER_REMOVE_ALSO_SAVES, &work, error, sizeof(error)));
+    work.step = removal_test_step;
+    work.step_context = &probe;
+    /* What must wait while it runs. */
+    assert(player_app_removal_running(app) && strcmp(app->removal.title, "Removal Fixture") == 0);
+    assert(player_app_removal_blocker(app, 1) != NULL);
+    app->request_launch = true;
+    app->request_launch_index = 1;
+    assert(player_app_take_launch_request(app, false) == -1 && !app->request_launch);
+    snprintf(app->disc_check.queue[0].disc_id, sizeof(app->disc_check.queue[0].disc_id), "RMV01305");
+    app->disc_check.count = 1;
+    PlayerDiscCheckItem item;
+    assert(!player_app_disc_check_take(app, &item, NULL) && app->disc_check.count == 1);
+    app->disc_check.count = 0;
+    assert(!player_app_factory_reset(app, "20261224-000000"));
+    assert(app->active_view == VIEW_ERROR && nk_platform_dir_exists(f.games));
+    app->active_view = VIEW_LIBRARY;
+
+    player_removal_work_run(&work);
+    assert(app->game_count == 2 && player_app_removal_running(app));
+    assert(!player_app_removal_finish(app, &work, error, sizeof(error)));
+    assert(!player_app_removal_running(app) && work.app == NULL);
+    assert(probe.last == 700u && strstr(error, "Choose Remove again") != NULL);
+    assert(app->game_count == 2 && player_app_find_game_by_disc_id(app, "RMVM05531") == 0);
+    assert(nk_library_load(disk, app->library.library_path) == NK_OK);
+    assert(nk_library_find_by_disc_id(disk, "RMVM05531") != NULL);
+    /* The saves go last (#5921), so they are all there, and their backup is too. */
+    assert(nk_platform_dir_exists(f.saves) && nk_platform_dir_exists(f.memstick));
+    PlayerSaveBackup backups[4];
+    size_t total = 0u;
+    assert(player_app_list_save_backups(app, 0, backups, 4u, &total) > 0u);
+    assert(nk_platform_tree_size(f.games, NULL, &left) && left > 0u);
+
+    memset(&probe, 0, sizeof(probe));
+    assert(player_app_removal_begin(app, 0, PLAYER_REMOVE_ALSO_SAVES, &work, error, sizeof(error)));
+    work.step = removal_test_step;
+    work.step_context = &probe;
+    player_removal_work_run(&work);
+    assert(player_app_removal_finish(app, &work, error, sizeof(error)));
+    assert(probe.last >= (uint32_t)(REMOVAL_MANY_FOLDERS * REMOVAL_MANY_FILES) - 700u);
+    assert(app->game_count == 1 && nk_platform_path_missing(f.games));
+    assert(nk_platform_path_missing(f.package) && nk_platform_file_exists(f.iso));
+    assert(nk_library_load(disk, app->library.library_path) == NK_OK);
+    assert(nk_library_find_by_disc_id(disk, "RMVM05531") == NULL);
+    removal_test_drop_library(app);
+    free(disk);
+    free(app);
+    printf("PASS: a removal of many files stops at a file and the next Remove takes the rest\n");
 }
 
 /* Audit 2026-11-17: with no library path of its own and a data folder that cannot be
@@ -29005,6 +29132,190 @@ static void test_content_uri_remove_title(void) {
     free(app);
 }
 
+#ifdef NK_PLAYER_STATE_TEST_SEAMS
+static bool test_removal_stop_at_disc(void *context, PlayerRemovalPhase phase, uint32_t files,
+                                      int percent) {
+    (void)files;
+    (void)percent;
+    if (phase != PLAYER_REMOVAL_CHECKING_DISC) return true;
+    *(bool *)context = true;
+    return false;
+}
+
+/* #5531: listing and measuring a removal read none of an imported disc copy, and the removal
+ * reads it once. Stopped during that read, the game and its copy stay for the next Remove.
+ *
+ * Failing before: the plan alone read the copy twice, and the removal four times more. */
+static void test_content_uri_remove_reads_once(void) {
+    RemovalFixture f;
+    removal_fixture_make(&f, "RMV05531");
+    PlayerApp *app = removal_test_app(&f, "RMV05531");
+    char dir[NK_MAX_PATH], path[NK_MAX_PATH], digest[NK_MAX_PATH], sha[65], error[NK_MAX_PATH + 512];
+    test_content_uri_path(dir, f.data_root, "imports");
+    TestContentUriStream stream = { kImportAbc, sizeof(kImportAbc), 0, NULL };
+    PlayerStageImportOptions options = {
+        .max_bytes = sizeof(kImportAbc), .expected_bytes = sizeof(kImportAbc), .keep_digest = true,
+    };
+    assert(test_content_uri_copy(dir, "Once.iso", &stream, &options, path, sha, error));
+    test_content_uri_path(digest, dir, ".Once.iso.sha256");
+    snprintf(app->games[0].source_image_path, sizeof(app->games[0].source_image_path), "%s", path);
+    snprintf(app->library.entries[0].source_image_path, sizeof(app->library.entries[0].source_image_path), "%s", path);
+    assert(nk_library_save(&app->library, NULL) == NK_OK);
+    const uint64_t before = player_stage_test_hashed_bytes();
+    PlayerRemovalPlan plan;
+    assert(player_app_list_game_removal(app, 0, &plan));
+    assert(strcmp(plan.imported_discs[1], path) == 0);
+    assert(player_app_measure_game_removal(app, 0, &plan, NULL, NULL));
+    assert(player_stage_test_hashed_bytes() == before);
+
+    PlayerRemovalWork work;
+    bool reached = false;
+    assert(player_app_removal_begin(app, 0, 0u, &work, error, sizeof(error)));
+    work.step = test_removal_stop_at_disc;
+    work.step_context = &reached;
+    player_removal_work_run(&work);
+    assert(!player_app_removal_finish(app, &work, error, sizeof(error)));
+    assert(reached && strstr(error, "Choose Remove again") != NULL);
+    assert(app->game_count == 2 && nk_library_find_by_disc_id(&app->library, "RMV05531") != NULL);
+    assert(nk_platform_file_exists(path) && nk_platform_file_exists(digest));
+
+    const uint64_t again = player_stage_test_hashed_bytes();
+    assert(player_app_remove_game_and_data(app, 0, 0u, error, sizeof(error)));
+    assert(player_stage_test_hashed_bytes() - again == sizeof(kImportAbc));
+    assert(app->game_count == 1 && !app->library_notice[0]);
+    assert(nk_platform_path_missing(path) && nk_platform_path_missing(digest));
+    free(app);
+}
+
+/* A removal whose steps are asked while a declined copy still holds the imports lock. */
+typedef struct {
+    PlayerStageImportLease *lease;
+    const char *package;      /* a folder the removal deletes: still there while it waits */
+    unsigned waits, finish_at, stop_at;
+} DeclinedWaitProbe;
+
+static bool test_removal_waits_for_declined(void *context, PlayerRemovalPhase phase, uint32_t files,
+                                            int percent) {
+    DeclinedWaitProbe *probe = (DeclinedWaitProbe *)context;
+    (void)percent;
+    if (!probe->lease) return true;
+    assert(phase == PLAYER_REMOVAL_STARTING && files == 0u);
+    assert(nk_platform_dir_exists(probe->package));
+    probe->waits++;
+    if (probe->stop_at && probe->waits >= probe->stop_at) return false;
+    if (probe->finish_at && probe->waits >= probe->finish_at) {
+        assert(player_stage_finish_import(probe->lease, false));
+        probe->lease = NULL;
+    }
+    return true;
+}
+
+/* Review of #5531: a declined copy holds the imports lock while another worker reads it. A
+ * removal whose own disc copy goes waits for it before it deletes anything; closing ends the
+ * wait, and a wait that runs out refuses the removal with the game and its files untouched. A
+ * picked disc that is still being copied refuses it at once.
+ *
+ * Failing before: the game left the library, its copy could not be locked and stayed on the
+ * disk, and no later Remove or start took it. */
+static void test_content_uri_remove_waits_for_declined(void) {
+    RemovalFixture f;
+    removal_fixture_make(&f, "WAT05531");
+    PlayerApp *app = removal_test_app(&f, "WAT05531");
+    char dir[NK_MAX_PATH], path[NK_MAX_PATH], digest[NK_MAX_PATH], declined[NK_MAX_PATH];
+    char sha[65], error[NK_MAX_PATH + 512];
+    test_content_uri_path(dir, f.data_root, "imports");
+    TestContentUriStream stream = { kImportAbc, sizeof(kImportAbc), 0, NULL };
+    PlayerStageImportOptions options = {
+        .max_bytes = sizeof(kImportAbc), .expected_bytes = sizeof(kImportAbc), .keep_digest = true,
+    };
+    assert(test_content_uri_copy(dir, "Mine.iso", &stream, &options, path, sha, error));
+    test_content_uri_path(digest, dir, ".Mine.iso.sha256");
+    snprintf(app->games[0].source_image_path, sizeof(app->games[0].source_image_path), "%s", path);
+    snprintf(app->library.entries[0].source_image_path, sizeof(app->library.entries[0].source_image_path), "%s", path);
+    assert(nk_library_save(&app->library, NULL) == NK_OK);
+    DeclinedWaitProbe probe = { .package = f.package };
+    options.lease = &probe.lease;
+    options.library_path = app->library.library_path;
+    stream.pos = 0;
+    assert(test_content_uri_copy(dir, "Declined.iso", &stream, &options, declined, sha, error));
+
+    PlayerRemovalWork work;
+    for (int stop = 0; stop < 2; ++stop) {
+        if (stop) {
+            assert(player_app_removal_begin(app, 0, 0u, &work, error, sizeof(error)));
+            assert(work.imports_wait_ms > 0u);
+            probe.waits = 0u;
+            probe.stop_at = 4u;
+            work.step = test_removal_waits_for_declined;
+            work.step_context = &probe;
+            player_removal_work_run(&work);
+            assert(!player_app_removal_finish(app, &work, error, sizeof(error)));
+            assert(probe.waits == 4u && strstr(error, "Choose Remove again") != NULL);
+        } else {
+            assert(!player_app_remove_game_and_data(app, 0, 0u, error, sizeof(error)));
+            assert(strstr(error, "Wait for the disc copy") != NULL);
+        }
+        assert(app->game_count == 2 && nk_library_find_by_disc_id(&app->library, "WAT05531") != NULL);
+        assert(nk_platform_dir_exists(f.package) && nk_platform_dir_exists(f.games));
+        assert(nk_platform_file_exists(path) && nk_platform_file_exists(digest));
+        assert(!app->library_notice[0]);
+    }
+
+    app->disc_copy_running = true;
+    assert(player_app_removal_blocker(app, 0) != NULL);
+    assert(!player_app_removal_begin(app, 0, 0u, &work, error, sizeof(error)));
+    app->disc_copy_running = false;
+
+    assert(player_app_removal_begin(app, 0, 0u, &work, error, sizeof(error)));
+    probe.waits = probe.stop_at = 0u;
+    probe.finish_at = 4u;
+    work.step = test_removal_waits_for_declined;
+    work.step_context = &probe;
+    player_removal_work_run(&work);
+    assert(player_app_removal_finish(app, &work, error, sizeof(error)));
+    assert(probe.waits == 4u && !probe.lease && !app->library_notice[0]);
+    assert(app->game_count == 1 && nk_platform_path_missing(f.package));
+    assert(nk_platform_path_missing(path) && nk_platform_path_missing(digest));
+    assert(nk_platform_path_missing(declined));
+    /* The lock is free again. */
+    stream.pos = 0;
+    options.lease = NULL;
+    assert(test_content_uri_copy(dir, "After.iso", &stream, &options, path, sha, error));
+    assert(player_stage_remove_imported_disc(path) && nk_platform_path_missing(path));
+    free(app);
+}
+
+/* #5531: in the launcher a declined copy is handed to a worker: declining reads nothing, and
+ * the worker's finish checks the copy and deletes it. Failing before: it was read there. */
+static void test_content_uri_declined_waits_for_worker(void) {
+    RemovalFixture f;
+    removal_fixture_make(&f, "TXN05531");
+    PlayerApp *app = removal_test_app(&f, "TXN05531");
+    char dir[NK_MAX_PATH], path[NK_MAX_PATH], pending[NK_MAX_PATH], sha[65], error[256];
+    test_content_uri_path(dir, f.data_root, "imports");
+    test_content_uri_path(pending, dir, ".Declined.iso.pending");
+    PlayerStageImportLease *lease = NULL;
+    PlayerStageImportOptions options = {
+        .max_bytes = 8, .expected_bytes = 3, .keep_digest = true, .lease = &lease,
+        .library_path = app->library.library_path,
+    };
+    TestContentUriStream stream = { kImportAbc, sizeof(kImportAbc), 0, NULL };
+    assert(test_content_uri_copy(dir, "Declined.iso", &stream, &options, path, sha, error));
+    app->pending_content_import = lease;
+    snprintf(app->pending_content_path, sizeof(app->pending_content_path), "%s", path);
+    app->declines_on_worker = true;
+    const uint64_t before = player_stage_test_hashed_bytes();
+    player_app_finish_content_import(app, false);
+    assert(player_stage_test_hashed_bytes() == before);
+    assert(!app->pending_content_import && app->declined_content_import == lease);
+    assert(nk_platform_file_exists(path) && nk_platform_file_exists(pending));
+    assert(player_stage_finish_import(app->declined_content_import, false));
+    assert(player_stage_test_hashed_bytes() - before == sizeof(kImportAbc));
+    assert(nk_platform_path_missing(path) && nk_platform_path_missing(pending));
+    free(app);
+}
+#endif
+
 /* Removing one title keeps an imported copy another library entry still uses,
  * with its record (review of #3547, mutant P8). */
 static void test_content_uri_shared_import(void) {
@@ -29062,6 +29373,39 @@ static void test_content_uri_outside_imports(void) {
     assert(nk_platform_file_exists(other));
 }
 
+/* Review of #5531: a copy written over in place, at the same size, after its check and before
+ * the deletion is not the checked file any more. The deletion refuses it, and refuses without
+ * the imports lock. */
+static void test_content_uri_rewritten_after_check(void) {
+    char root[NK_MAX_PATH], dir[NK_MAX_PATH], path[NK_MAX_PATH], digest[NK_MAX_PATH];
+    char sha[65], error[256];
+    assert(nk_platform_get_app_data_dir(root, sizeof(root)));
+    test_content_uri_path(dir, root, "imports");
+    TestContentUriStream stream = { kImportAbc, sizeof(kImportAbc), 0, NULL };
+    PlayerStageImportOptions options = {
+        .max_bytes = sizeof(kImportAbc), .expected_bytes = sizeof(kImportAbc), .keep_digest = true,
+    };
+    assert(test_content_uri_copy(dir, "Checked.iso", &stream, &options, path, sha, error));
+    test_content_uri_path(digest, dir, ".Checked.iso.sha256");
+    PlayerStageImportHold *hold = NULL;
+    PlayerStageImportProof proof;
+    assert(player_stage_hold_imports(&hold, 0u, NULL, NULL) == 1 && hold);
+    assert(player_stage_check_imported_disc(path, NULL, NULL, &proof));
+    assert(!player_stage_remove_checked_import(path, &proof, NULL));
+    /* A volume stamps changes in steps of a few milliseconds. */
+#if defined(_WIN32) || defined(_WIN64)
+    Sleep(100);
+#else
+    struct timespec delay = { .tv_sec = 0, .tv_nsec = 100 * 1000 * 1000 };
+    (void)nanosleep(&delay, NULL);
+#endif
+    FILE *file = nk_fopen_utf8(path, "r+b");
+    assert(file && fwrite("abd", 1, 3, file) == 3 && fclose(file) == 0);
+    assert(!player_stage_remove_checked_import(path, &proof, hold));
+    assert(nk_platform_file_exists(path) && nk_platform_file_exists(digest));
+    player_stage_release_imports(hold);
+}
+
 /* An import renamed together with its record is no longer that import: the
  * record names the file it was written as (review of #3547, P2). */
 static void test_content_uri_renamed_import(void) {
@@ -29108,9 +29452,23 @@ static void test_content_uri_preserve_original(bool changed) {
     assert(nk_library_save(&app->library, NULL) == NK_OK);
     PlayerRemovalPlan plan;
     assert(player_app_plan_game_removal(app, 0, &plan));
-    assert(plan.imported_discs[1][0] == '\0');
-    assert(player_app_remove_game(app, 0));
-    assert(nk_platform_file_exists(path));
+    /* A file with no write record is never named. One written over in place at the same size
+       can only be told by reading it all, which the plan never does (#5531): it is named, and
+       the full check before the deletion keeps it. */
+    assert(strcmp(plan.imported_discs[1], changed ? path : "") == 0);
+    if (changed) {
+        char error[NK_MAX_PATH + 512];
+        assert(player_app_remove_game_and_data(app, 0, 0u, error, sizeof(error)));
+        assert(strstr(app->library_notice, "Rewritten.iso was not deleted") != NULL);
+        assert(app->game_count == 1);
+    } else {
+        assert(player_app_remove_game(app, 0));
+        assert(!app->library_notice[0]);
+    }
+    FILE *kept = nk_fopen_utf8(path, "rb");
+    char bytes[4] = {0};
+    assert(kept && fread(bytes, 1, sizeof(bytes), kept) == 3 && fclose(kept) == 0);
+    assert(memcmp(bytes, "abd", 3) == 0);
     free(app);
 }
 
@@ -29403,9 +29761,15 @@ static bool test_content_uri_import_verified(const char *only) {
 #endif
         { "font-cleanup", test_content_uri_font_cleanup },
         { "remove-title", test_content_uri_remove_title },
+#ifdef NK_PLAYER_STATE_TEST_SEAMS
+        { "remove-reads-once", test_content_uri_remove_reads_once },
+        { "declined-on-worker", test_content_uri_declined_waits_for_worker },
+        { "remove-waits-for-declined", test_content_uri_remove_waits_for_declined },
+#endif
         { "shared-import", test_content_uri_shared_import },
         { "outside-imports", test_content_uri_outside_imports },
         { "renamed-import", test_content_uri_renamed_import },
+        { "rewritten-after-check", test_content_uri_rewritten_after_check },
     };
     bool ran = false;
     for (size_t i = 0; i < sizeof(cases)/sizeof(cases[0]); ++i) {
@@ -33506,6 +33870,7 @@ int main(int argc, char **argv) {
     test_removal_takes_the_android_import_record();
     test_removal_says_when_the_card_stays();
     test_removal_that_stops_keeps_the_saves();
+    test_removal_of_many_files_stops_and_resumes();
     test_removal_without_a_library_file_deletes_nothing();
     test_error_card_names_its_own_image();
     test_boot_event_file_is_deleted_under_non_ascii_folder();
