@@ -17876,6 +17876,65 @@ static void test_saves_dialog(void) {
         saves.units_more = 0u;
         saves.units_note = NULL;
     }
+    /* #4850: only a save the last run could not use has Set this save aside, on its own row with
+       the reason above; it asks first. The kept copies need no shared stick to be listed. */
+    CHECK(strstr(dump, "SET THIS SAVE ASIDE") == NULL, "an ordinary save has no Set aside");
+    {
+        static const char *const refused[] = {"ULUS99999DATA00", "ULUS99999DATA01"};
+        static const char *const kept[] = {
+            "ULUS99999-aside-20261224-101500/PSP/SAVEDATA/ULUS99999DATA02"
+        };
+        const unsigned aside = PLAYER_UI_ID_SAVES_ASIDE_BASE;
+        saves.refused = refused;
+        saves.refused_count = 1u;
+        saves.kept = kept;
+        saves.kept_count = 1u;
+        nk_ui_begin(ui, 0.0);
+        (void)player_ui_screen_saves(ui, &saves);
+        (void)end_frame(ui);
+        (void)dump_frame(ui, dump, sizeof(dump));
+        CHECK(dump_says(dump, NK_UI_EN_REMOVE_SAVES_ASIDE_NOTE) &&
+                  strstr(dump, "ULUS99999DATA00") != NULL &&
+                  strstr(dump, "ULUS99999DATA01") == NULL &&
+                  strstr(dump, "SET THIS SAVE ASIDE") != NULL,
+              "a refused save is named with the reason and its button");
+        CHECK(strstr(dump, "Kept copies") != NULL &&
+                  strstr(dump, "ULUS99999-aside-20261224-101500") != NULL,
+              "a save set aside from the game's own folder is listed as a kept copy");
+        saves.refused_count = 2u;
+        saves.refused_more = 3u;
+        nk_ui_begin(ui, 0.0);
+        (void)player_ui_screen_saves(ui, &saves);
+        (void)end_frame(ui);
+        (void)dump_frame(ui, dump, sizeof(dump));
+        CHECK(dump_says(dump, NK_UI_EN_REMOVE_SAVES_ASIDE_NOTE_MANY) &&
+                  strstr(dump, "ULUS99999DATA01") != NULL && strstr(dump, "and 3 more") != NULL,
+              "several refused saves are named, and the rest counted");
+        action = activate_saves_button((NkUiId)(aside + 1u), &saves);
+        CHECK(saves_op(action) == PLAYER_UI_SAVES_ASIDE_BASE + 1u && action.title_index == 2u,
+              "Set this save aside names its row (and only asks)");
+        saves.blocked = "Stop the game first: it uses its save folder while it runs.";
+        action = activate_saves_button((NkUiId)aside, &saves);
+        CHECK(action.kind == PLAYER_UI_ACTION_NONE, "a running game keeps Set aside off");
+        saves.blocked = NULL;
+        saves.ask = PLAYER_UI_SAVES_ASK_ASIDE;
+        saves.ask_name = refused[0];
+        nk_ui_begin(ui, 0.0);
+        (void)player_ui_screen_saves(ui, &saves);
+        (void)end_frame(ui);
+        (void)dump_frame(ui, dump, sizeof(dump));
+        CHECK(strstr(dump, "Set ULUS99999DATA00 aside?") != NULL &&
+                  dump_says(dump, NK_UI_EN_REMOVE_SAVES_ASIDE_ASK_NOTE) &&
+                  strstr(dump, "\"SET ASIDE\"") != NULL && strstr(dump, "BACK UP SAVES") == NULL,
+              "the question names the save, says nothing is deleted, and holds the card");
+        action = activate_saves_button(PLAYER_UI_ID_SAVES_CONFIRM, &saves);
+        CHECK(saves_op(action) == PLAYER_UI_SAVES_CONFIRM, "the question's Set aside confirms");
+        saves.ask = PLAYER_UI_SAVES_ASK_NONE;
+        saves.refused = NULL;
+        saves.refused_count = saves.refused_more = 0u;
+        saves.kept = NULL;
+        saves.kept_count = 0u;
+    }
     saves.blocked = "Stop the game first: it uses its save folder while it runs.";
     nk_ui_begin(ui, 0.0);
     (void)player_ui_screen_saves(ui, &saves);

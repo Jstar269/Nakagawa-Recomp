@@ -285,7 +285,8 @@ typedef enum {
     PLAYER_UI_SAVES_OLDER,           /* the list's next, older backups */
     PLAYER_UI_SAVES_NEWER,           /* the list's newer backups */
     PLAYER_UI_SAVES_BRING_IN,        /* bring in the offered legacy save */
-    PLAYER_UI_SAVES_RESTORE_BASE = 0x100 /* + the backup's row: Restore asks first */
+    PLAYER_UI_SAVES_RESTORE_BASE = 0x100, /* + the backup's row: Restore asks first */
+    PLAYER_UI_SAVES_ASIDE_BASE = 0x200    /* + the refused save's row: Set aside asks first */
 } PlayerUiSavesOp;
 
 /* What the library's disc check line asks for (PLAYER_UI_ACTION_DISC_VERIFY). */
@@ -1578,6 +1579,7 @@ enum {
     PLAYER_UI_ID_SAVES_NEWER = 0x4428u,
     PLAYER_UI_ID_SAVES_BRING_IN = 0x4429u,
     PLAYER_UI_ID_SAVES_RESTORE_BASE = 0x4430u,      /* + the backup's row */
+    PLAYER_UI_ID_SAVES_ASIDE_BASE = 0x4438u,        /* + the refused save's row */
     PLAYER_UI_ID_STEAM_ADD = 0x4441u,
     PLAYER_UI_ID_STEAM_BACK = 0x4442u,
     PLAYER_UI_ID_STEAM_ACCOUNT_BASE = 0x4450u,      /* + the account's row, up to 16 */
@@ -1983,7 +1985,8 @@ typedef enum {
     PLAYER_UI_SAVES_ASK_RESTORE,    /* Restore the backup in row ask_row? */
     PLAYER_UI_SAVES_ASK_REPLACE,    /* Replace the save named ask_name? */
     PLAYER_UI_SAVES_ASK_BRING_IN,   /* Bring in the older player's save? */
-    PLAYER_UI_SAVES_ASK_OTHER_NAME  /* Add the save ask_name, whose name is not this game's? */
+    PLAYER_UI_SAVES_ASK_OTHER_NAME, /* Add the save ask_name, whose name is not this game's? */
+    PLAYER_UI_SAVES_ASK_ASIDE       /* Set the refused save ask_name aside? (#4850) */
 } PlayerUiSavesAsk;
 
 /* On a READY shared stick the card lists the game's saves there, a few at a time. */
@@ -2003,7 +2006,7 @@ typedef struct {
                                    0 lists all of total */
     PlayerUiSavesAsk ask;
     size_t ask_row;             /* the row Restore asks about, on this page */
-    const char *ask_name;       /* the save Add a save would replace */
+    const char *ask_name;       /* the save Add a save would replace, or Set aside would move */
     const char *bring_in_name;  /* the next legacy save offered, or NULL */
     const char *bring_in_question; /* the question with the save's date (#4585), or NULL */
     const char *bring_in_note;  /* where the offered save will go */
@@ -2013,7 +2016,11 @@ typedef struct {
     size_t unit_count;          /* lines in units, up to PLAYER_UI_SAVES_UNIT_CAP */
     size_t units_more;          /* the game's saves there not listed */
     const char *units_note;     /* how many saves there belong to no game, or NULL */
-    const char *const *kept;    /* the game's kept copies from the first move, relative to the
+    const char *const *refused; /* the saves the last run could not use (#4850), by folder name,
+                                   each with Set this save aside, or NULL */
+    size_t refused_count;       /* names in refused, up to PLAYER_UI_SAVES_UNIT_CAP */
+    size_t refused_more;        /* the refused saves not listed */
+    const char *const *kept;    /* the game's kept copies, relative to the
                                    saves folder ("Kept copies/ULUS10001/PSP/SAVEDATA/X"), or NULL */
     size_t kept_count;          /* lines in kept, up to PLAYER_UI_SAVES_UNIT_CAP */
     size_t kept_more;           /* the game's kept copies not listed */

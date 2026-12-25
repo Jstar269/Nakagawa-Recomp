@@ -734,6 +734,16 @@ saves stayed. Each of these writes holds the stick lock and stops at once with
 (`MOVING`), BACK UP SAVES and the desktop OPEN SAVE FOLDER use the old folder and the rest stop with
 `SAVES_NOT_MOVED`; a layout record Nakagawa cannot read stops every action by its code.
 
+A save the game's last run could not use (#4584, #4850) has its own row above the list of saves, on the shared
+stick and in a game's own folder: a `BODY_S` `warning` line says why, then each save's folder name in `BODY_S`
+`paper` with a small SET THIS SAVE ASIDE at the right, up to four, then "and *n* more". The button asks "Set *name*
+aside?" with CANCEL (first focus) and SET ASIDE (`PRIMARY`), and says that nothing is deleted. The save's folder moves
+whole to `Kept copies/<DISC_ID>-aside-<date>`, or to `<DISC_ID>-aside-<date>` beside a game's own folder, and is
+listed under KEPT COPIES with the ones from the first move. It is offered only for a save the last run of this game
+named as refused, until the launcher closes; a restore, **Add a save** over it, a folder that is gone, or a run that
+no longer refuses it ends the offer, and with the last of them the library's notice goes. A save another game uses
+too is not offered. A failure shows the error card "The save was not set aside".
+
 ### Add to Steam (built)
 
 ADD TO STEAM on the title page opens a flow card, 640 px wide, over it (#2152). The title page shows it only on

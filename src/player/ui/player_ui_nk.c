@@ -374,7 +374,11 @@ struct PlayerUiNk {
     size_t saves_units_more;
     char saves_units_note[160];
     char saves_units_problem[NK_MAX_PATH * 2 + 128]; /* holds a whole recovery path */
-    char saves_kept_text[PLAYER_UI_SAVES_UNIT_CAP][NK_MAX_PATH]; /* the first move's kept copies */
+    char saves_refused_text[PLAYER_UI_SAVES_UNIT_CAP][NK_SAVEDATA_EVENT_NAME_MAX]; /* #4850 */
+    const char *saves_refused[PLAYER_UI_SAVES_UNIT_CAP];
+    size_t saves_refused_count;
+    size_t saves_refused_more;
+    char saves_kept_text[PLAYER_UI_SAVES_UNIT_CAP][NK_MAX_PATH]; /* the game's kept copies */
     const char *saves_kept[PLAYER_UI_SAVES_UNIT_CAP];
     size_t saves_kept_count;
     size_t saves_kept_more;
@@ -3258,7 +3262,7 @@ static void player_ui_saves_bytes(char *out, size_t cap, uint64_t bytes) {
     }
 }
 
-static void player_ui_saves_reload(PlayerUiNk *player, const PlayerApp *app, int index) {
+static void player_ui_saves_reload(PlayerUiNk *player, PlayerApp *app, int index) {
     static const char *const kinds[PLAYER_SAVE_BACKUP_KIND_COUNT] = {
         NK_UI_STR(ADAPTER_SAVES_BACKUP_REGULAR), NK_UI_STR(ADAPTER_SAVES_BACKUP_BEFORE_RESTORE),
         NK_UI_STR(ADAPTER_SAVES_BACKUP_BEFORE_ADD), NK_UI_STR(ADAPTER_SAVES_BACKUP_BEFORE_REMOVE),
@@ -3277,6 +3281,8 @@ static void player_ui_saves_reload(PlayerUiNk *player, const PlayerApp *app, int
     player->saves_units_problem[0] = '\0';
     player->saves_kept_count = 0u;
     player->saves_kept_more = 0u;
+    player->saves_refused_count = 0u;
+    player->saves_refused_more = 0u;
     /* A READY shared stick (#2744): the game's saves are its units there. */
     listed = player_app_list_save_units(app, index, units, PLAYER_UI_SAVES_UNIT_CAP, &summary);
     player->saves_place = summary.place;
@@ -3311,14 +3317,6 @@ static void player_ui_saves_reload(PlayerUiNk *player, const PlayerApp *app, int
             player->saves_has = true;
             player->saves_bytes = summary.bytes;
         }
-        /* The game's kept copies from the first move, under their own heading. */
-        size_t kept_total = 0u;
-        player->saves_kept_count = player_app_list_kept_copies(
-            app, index, player->saves_kept_text, PLAYER_UI_SAVES_UNIT_CAP, &kept_total);
-        for (size_t i = 0u; i < player->saves_kept_count; ++i)
-            player->saves_kept[i] = player->saves_kept_text[i];
-        player->saves_kept_more = kept_total > player->saves_kept_count
-            ? kept_total - player->saves_kept_count : 0u;
     } else if (summary.place == PLAYER_SAVES_REFUSED) {
         if (summary.problem_kind != PLAYER_SAVE_UNITS_PROBLEM_OTHER &&
             summary.recovery_path[0] != '\0') {
@@ -3338,6 +3336,20 @@ static void player_ui_saves_reload(PlayerUiNk *player, const PlayerApp *app, int
                bytes > 0u) {
         player->saves_has = true;
         player->saves_bytes = bytes;
+    }
+    /* The game's kept copies, and the saves its last run could not use (#4850). */
+    size_t total = 0u;
+    if (summary.place == PLAYER_SAVES_SHARED_STICK || summary.place == PLAYER_SAVES_OLD_FOLDER) {
+        player->saves_kept_count = player_app_list_kept_copies(
+            app, index, player->saves_kept_text, PLAYER_UI_SAVES_UNIT_CAP, &total);
+        for (size_t i = 0u; i < player->saves_kept_count; ++i)
+            player->saves_kept[i] = player->saves_kept_text[i];
+        player->saves_kept_more = total - player->saves_kept_count;
+        player->saves_refused_count = player_app_list_refused_saves(
+            app, index, player->saves_refused_text, PLAYER_UI_SAVES_UNIT_CAP, &total);
+        for (size_t i = 0u; i < player->saves_refused_count; ++i)
+            player->saves_refused[i] = player->saves_refused_text[i];
+        player->saves_refused_more = total - player->saves_refused_count;
     }
     NkMemstickCollisionResult offer = player_app_bring_in_offer(app, index, &player->saves_bring_in);
     player->saves_bring_in_problem[0] = '\0';
@@ -3518,7 +3530,7 @@ static void player_ui_android_op(PlayerUiNk *player, PlayerApp *app, int index, 
     }
 }
 
-static void player_ui_open_saves(PlayerUiNk *player, const PlayerApp *app, int index) {
+static void player_ui_open_saves(PlayerUiNk *player, PlayerApp *app, int index) {
     player->saves_first = 0u;
     player->saves_ask = PLAYER_UI_SAVES_ASK_NONE;
     player->saves_waiting_pick = false;
@@ -3810,6 +3822,34 @@ static void player_ui_saves_bring_in(PlayerUiNk *player, PlayerApp *app, int ind
             player->saves_status);
 }
 
+/* Set this save aside, confirmed: the save saves_ask_name (#4850). */
+static void player_ui_saves_set_aside(PlayerUiNk *player, PlayerApp *app, int index) {
+    char stamp[24];
+    char error[NK_MAX_PATH + 160];
+    char text[sizeof(player->saves_status)];
+    player->saves_ask = PLAYER_UI_SAVES_ASK_NONE;
+    player_app_save_stamp_now(stamp, sizeof(stamp));
+    const PlayerSavesResult result = player_app_set_save_aside(
+        app, index, player->saves_ask_name, stamp, NULL, 0u, error, sizeof(error));
+    player_ui_saves_reload(player, app, index);
+    player->saves_focus = player_ui_saves_initial_focus(player);
+    if (result == PLAYER_SAVES_DONE) {
+        (void)snprintf(text, sizeof(text), NK_UI_STR(REMOVE_SAVES_ASIDE_DONE_FORMAT),
+                       player->saves_ask_name, error[0] != '\0' ? " " : "");
+        if (error[0] != '\0') {
+            const size_t used = strlen(text);
+            (void)snprintf(text + used, sizeof(text) - used, "%s", error);
+        }
+        player_ui_saves_status(player, error[0] != '\0' ? PLAYER_UI_NOTE_WARNING
+                                                         : PLAYER_UI_NOTE_DONE, text);
+        return;
+    }
+    player_ui_saves_status(player, PLAYER_UI_NOTE_NEUTRAL, "");
+    player_app_set_error(app, "SAVES_SET_ASIDE_FAILED", NK_UI_STR(REMOVE_SAVES_ASIDE_ERROR_TITLE),
+                         error[0] != '\0' ? error : NK_UI_STR(REMOVE_SAVES_ASIDE_ERROR),
+                         NK_UI_STR(ADAPTER_RECOVERY_BACK), VIEW_LIBRARY);
+}
+
 static void player_ui_saves_op(PlayerUiNk *player, PlayerApp *app, int index, unsigned op,
                                PlayerUiAction *out_action) {
     char stamp[24];
@@ -3871,6 +3911,14 @@ static void player_ui_saves_op(PlayerUiNk *player, PlayerApp *app, int index, un
     } else if (op == PLAYER_UI_SAVES_BRING_IN && !blocked && player->saves_bring_in.name[0]) {
         player->saves_ask = PLAYER_UI_SAVES_ASK_BRING_IN;
         player->saves_focus = PLAYER_UI_ID_SAVES_CANCEL;
+    } else if (op >= PLAYER_UI_SAVES_ASIDE_BASE) {
+        size_t row = (size_t)(op - PLAYER_UI_SAVES_ASIDE_BASE);
+        if (row < player->saves_refused_count) {
+            (void)snprintf(player->saves_ask_name, sizeof(player->saves_ask_name), "%s",
+                           player->saves_refused_text[row]);
+            player->saves_ask = PLAYER_UI_SAVES_ASK_ASIDE;
+            player->saves_focus = PLAYER_UI_ID_SAVES_CANCEL;
+        }
     } else if (op >= PLAYER_UI_SAVES_RESTORE_BASE) {
         size_t row = (size_t)(op - PLAYER_UI_SAVES_RESTORE_BASE);
         if (row < player_ui_saves_page_rows(player)) {
@@ -3885,6 +3933,8 @@ static void player_ui_saves_op(PlayerUiNk *player, PlayerApp *app, int index, un
         player->saves_ask = PLAYER_UI_SAVES_ASK_NONE;
     } else if (op == PLAYER_UI_SAVES_CONFIRM && player->saves_ask == PLAYER_UI_SAVES_ASK_BRING_IN) {
         player_ui_saves_bring_in(player, app, index);
+    } else if (op == PLAYER_UI_SAVES_CONFIRM && player->saves_ask == PLAYER_UI_SAVES_ASK_ASIDE) {
+        player_ui_saves_set_aside(player, app, index);
     } else if (op == PLAYER_UI_SAVES_CONFIRM &&
                player->saves_ask == PLAYER_UI_SAVES_ASK_REPLACE) {
         (void)snprintf(path, sizeof(path), "%s", player->saves_ask_path);
@@ -7027,10 +7077,13 @@ bool player_ui_nk_render(PlayerUiNk *player, PlayerApp *app,
                 model.unit_count = player->saves_unit_count;
                 model.units_more = player->saves_units_more;
                 model.units_note = player->saves_units_note;
-                model.kept = player->saves_kept;
-                model.kept_count = player->saves_kept_count;
-                model.kept_more = player->saves_kept_more;
             }
+            model.refused = player->saves_refused;
+            model.refused_count = player->saves_refused_count;
+            model.refused_more = player->saves_refused_more;
+            model.kept = player->saves_kept;
+            model.kept_count = player->saves_kept_count;
+            model.kept_more = player->saves_kept_more;
             model.units_problem = player->saves_units_problem;
             model.status = player->saves_status;
             model.status_kind = player->saves_status_kind;
