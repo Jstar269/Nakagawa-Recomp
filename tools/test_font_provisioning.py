@@ -471,11 +471,16 @@ class FontProvisioningTests(unittest.TestCase):
                 self.assertEqual((cache / "ltn3.pgf").read_bytes() == new["ltn3.pgf"], stop >= 3)
                 text = (cache / "manifest.json").read_text(encoding="utf-8")
                 self.assertEqual('"next_size": ' in text and '"next_sha256": "' in text, stop >= 1)
-                # Other bytes are still refused.
+                # Other bytes are still refused. They have the same size, and on a coarse file clock the
+                # same time, so what was remembered of the file is cleared after each write.
                 held = (cache / "ltn3.pgf").read_bytes()
                 (cache / "ltn3.pgf").write_bytes(latin_strike_pgf("Nakagawa Latin Other", 6 * 64))
+                fonts_module._load_manifest_cached.cache_clear()
+                fonts_module._inspect_file_cached.cache_clear()
                 self.assertEqual(inspect_font_cache(user_data_root=user_data)[0], "INVALID")
                 (cache / "ltn3.pgf").write_bytes(held)
+                fonts_module._load_manifest_cached.cache_clear()
+                fonts_module._inspect_file_cached.cache_clear()
                 # The next import of another font settles the list.
                 import_fonts(self._folder(f"third-{stop}", {"kr0.pgf": korean_pgf()}), user_data_root=user_data)
                 self.assertNotIn('"next_', (cache / "manifest.json").read_text(encoding="utf-8"))
