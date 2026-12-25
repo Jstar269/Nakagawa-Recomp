@@ -21988,6 +21988,40 @@ static void dialog_render_then_next(CpuState *cpu, const char *message, int show
     dialog_render_later_dialogs(cpu, pixels);
 }
 
+/* Six saves and a toast in a 480x272 window (#5931): the list is drawn whole and waits, and so do
+ * the dialogs after it.
+ * MUTANT: the toast's room is not taken from the list's rows -- its panel leaves the window. */
+void gui_dialog_render_test_toast(const char *text);
+static void dialog_render_list_under_toast(CpuState *cpu) {
+    static const char root[] = HLE_BUILD_ROOT "/hle_dialog_toast";
+    static const char *const listed[] = { "SLOT1", "SLOT2", "SLOT3", "SLOT4", "SLOT5", "SLOT6", NULL };
+    static uint32_t pixels[480u * 272u];
+    int count = 0, w = 0, h = 0;
+    SDL_Window **windows = SDL_GetWindows(&count);
+    expect(windows && count == 1 && SDL_SetWindowSize(windows[0], 480, 272) && SDL_SyncWindow(windows[0]) &&
+               sdl3vk_poll() && SDL_GetWindowSizeInPixels(windows[0], &w, &h) && w == 480 && h == 272,
+           "renderer toast: the window is small");
+    SDL_free(windows);
+    /* A present right after a resize may ask for another while the swapchain follows. */
+    for (int again = 0; again < 5 && sdl3vk_present_rgba(pixels) != 1; again++) { }
+    char *old = sdt_root_begin(root);
+    sr_hle_test_register_iofilemgr();
+    for (int i = 0; listed[i]; i++)
+        expect(sdt_plant_list(root, listed[i], "ONE", (time_t)(1100000000 + i)),
+               "renderer toast: synthetic save planted");
+    gui_dialog_render_test_toast("Saved");
+    sr_hle_test_osk_slot_reset();
+    sdt_list(4u /* LISTLOAD */, 1u /* FIRSTLIST */, "", listed);
+    expect(sd_ui_open(cpu) == 2u && sdl3vk_present_rgba(pixels) == 1 && sr_savelist_overlay_active() &&
+               !sr_dialog_ui_draw_failed(),
+           "renderer toast: a list of six saves under a toast is shown and waits");
+    sr_savelist_overlay_abandon();
+    sr_hle_test_osk_slot_reset();
+    sdt_root_end(root, old);
+    dialog_render_later_dialogs(cpu, pixels);
+    gui_dialog_render_test_toast("");
+}
+
 static int test_dialog_renderer_next(void) {
     char lines[2][512] = { "", "" };
     for (int i = 1; i <= 60; i++)
@@ -22013,6 +22047,7 @@ static int test_dialog_renderer_next(void) {
     dialog_render_then_next(&cpu, lines[1], 1);
     dialog_render_then_next(&cpu, "", 1);
     dialog_render_then_next(&cpu, "Use item #4?", 0);
+    dialog_render_list_under_toast(&cpu);
     gui_dialog_render_test_stop();
     sdl3vk_shutdown();
     fprintf(stderr, "dialog-renderer msg-next: %d checks, %d failures\n", s_checks, s_failures);

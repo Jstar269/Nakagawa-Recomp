@@ -407,6 +407,7 @@ static void next_dialogs_wait(const char *after) {
 
 /* MUTANT: sr_dialog_ui_unshown sets s_draw_failed -- the next question does not open.
  * MUTANT: Cross on Yes answers before the end was shown -- the burst answers Yes.
+ * MUTANT: Cross moves on again before a frame showed the lines -- the burst passes over some.
  * MUTANT: a Cross that moved the text on stays held in the overlay -- it answers at the end. */
 static void test_long_messages(void) {
     DialogUiLines lines = { 0, 14, 60 };
@@ -432,12 +433,21 @@ static void test_long_messages(void) {
     sr_dialog_ui_pad(0u, MSGDIALOG_BTN_LEFT | MSGDIALOG_BTN_CROSS);
     CHECK(sr_msgdialog_overlay_active() && sr_msgdialog_overlay_view()->cursor == 0,
           "long: one sample cannot move to Yes and confirm what was not read");
+    lines.first = 3;
+    sr_dialog_ui_msg_lines(&lines);
     sr_dialog_ui_pad(MSGDIALOG_BTN_CROSS, 0u);
     CHECK(sr_msgdialog_overlay_active() && sr_dialog_ui_msg_top() == 16,
           "long: Cross on Yes before the end moves on, one line kept in view");
     for (int i = 0; i < 6; i++) sr_dialog_ui_key(MSGDIALOG_KEY_SELECT);
+    CHECK(sr_msgdialog_overlay_active() && sr_dialog_ui_msg_top() == 16,
+          "long: a burst of Cross passes over no line and answers nothing");
+    for (int i = 0; i < 3; i++) {
+        lines.first = sr_dialog_ui_msg_top();
+        sr_dialog_ui_msg_lines(&lines);
+        sr_dialog_ui_key(MSGDIALOG_KEY_SELECT);
+    }
     CHECK(sr_msgdialog_overlay_active() && sr_dialog_ui_msg_top() == 46,
-          "long: a burst of Cross ends at the last lines and answers nothing");
+          "long: a Cross for each frame reaches the last lines");
     lines.first = 46;
     sr_dialog_ui_msg_lines(&lines);
     sr_dialog_ui_drawn(1);

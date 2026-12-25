@@ -249,7 +249,8 @@ static int msg_scroll_key(MsgDialogKey key) {
     }
     const MsgDialogOverlay *d = sr_msgdialog_overlay_view();
     if (key != MSGDIALOG_KEY_SELECT || !d->yesno || d->cursor != 0 || s_msg_end_shown) return 0;
-    msg_scroll(s_msg_lines.shown > 1 ? s_msg_lines.shown - 1 : 1);
+    /* Several presses before the next frame move on once: no line is passed over unseen. */
+    if (s_msg_top == s_msg_lines.first) msg_scroll(s_msg_lines.shown > 1 ? s_msg_lines.shown - 1 : 1);
     return 1;
 }
 

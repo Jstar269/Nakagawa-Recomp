@@ -161,7 +161,7 @@ typedef struct {
 typedef enum {
     DIALOG_UI_FAILED = 0,
     DIALOG_UI_DRAWN,
-    DIALOG_UI_NO_ROOM,               /* the window is too small for the question and its buttons */
+    DIALOG_UI_NO_ROOM,               /* the window is too small for the dialog */
     DIALOG_UI_NO_GLYPH               /* the UI fonts have no picture for one of its characters */
 } DialogUiResult;
 typedef struct {
@@ -172,7 +172,8 @@ typedef struct {
 /* The open message's lines as the frame about to be acknowledged by sr_dialog_ui_drawn(1) showed
  * them. While it scrolls, Up and Down move the text and Left and Right the cursor; and Yes is
  * taken only once the message's end was shown: until then Cross on Yes moves on to the next
- * lines, so nobody confirms a question they have not seen whole. No and Circle always answer. */
+ * lines, one panel for each frame that showed one, so nobody confirms a question whose end they
+ * have not seen. No and Circle always answer. */
 void sr_dialog_ui_msg_lines(const DialogUiLines *lines);
 /* The message's first line to show. */
 int sr_dialog_ui_msg_top(void);

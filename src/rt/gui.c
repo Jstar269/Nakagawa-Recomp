@@ -940,10 +940,10 @@ static void gui_dialog_draw_result(int asked, DialogUiResult result) {
     case DIALOG_UI_DRAWN:
         return;
     case DIALOG_UI_NO_ROOM:
-        sr_dialog_ui_unshown("the window is too small to show the question and its buttons");
+        sr_dialog_ui_unshown("the window is too small to show the whole dialog");
         return;
     case DIALOG_UI_NO_GLYPH:
-        sr_dialog_ui_unshown("the UI fonts cannot draw a character of the question");
+        sr_dialog_ui_unshown("the UI fonts cannot draw one of its characters");
         return;
     case DIALOG_UI_FAILED:
         break;
@@ -4259,6 +4259,12 @@ int gui_dialog_render_test_start(const NkUiTextBackend *text) {
 
 void gui_dialog_render_test_keys(void) {
     sr_gui_feed_keyboard();
+}
+
+/* Put one of the player's messages in the toast, as gui_host_toast_poll does. */
+void gui_dialog_render_test_toast(const char *text) {
+    snprintf(s_host_toast_text, sizeof s_host_toast_text, "%s", text);
+    s_host_toast_until_ns = text[0] ? SDL_GetTicksNS() + 60000000000ull : 0u;
 }
 
 void gui_dialog_render_test_stop(void) {

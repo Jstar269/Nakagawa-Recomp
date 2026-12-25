@@ -66,7 +66,7 @@ typedef struct {
     const char *logic_notice;
     /* The cheats marker ("Cheats on: 2", src/rt/cheats.h, #2639), in any mode, or NULL: a chip at
      * the top left, under the readout and the slowed-logic warning. It does not fade and cannot
-     * be hidden: it shows for as long as the run applies cheats, except under a game's message
+     * be hidden: it shows for as long as the run applies cheats, except over a game's dialog
      * that leaves no room for it. */
     const char *cheats_marker;
     const OskOverlay *keyboard;          /* an open keyboard, or NULL */
@@ -77,7 +77,7 @@ typedef struct {
      * open list whose overwrite or delete question is up shows that question. NULL, or a
      * request that is not open, shows nothing. Only their fields are read: the pad and the
      * keys reach them through the session API, as they reach the keyboard. In a window too small
-     * for both, the message or question comes first: the chips at the top step aside while it is
+     * for both, the dialog comes first: the chips at the top step aside while it is
      * open, the cheats marker last. */
     const MsgDialogOverlay *dialog;
     const SaveListOverlay *save_list;
@@ -231,7 +231,9 @@ size_t ace_ui_touch_pad_shapes(const NkTouchPadView *view, NkUiShape *out, size_
 #define ACE_UI_ID_TOUCH_PAD_LABEL ACE_UI_ID(0x610u) /* + 4 * zone: its layer, box and words */
 /* At most this many of the message's lines show at once; a longer message scrolls. */
 #define ACE_UI_DIALOG_LINES 16
-/* The list shows at most this many rows at once and scrolls to keep the cursor in view. */
+/* The list shows at most this many rows at once and scrolls to keep the cursor in view. In a small
+ * window it shows fewer, and the chips at the top leave it ACE_UI_SAVE_LIST_ROWS_MIN of them. */
 #define ACE_UI_SAVE_LIST_ROWS 6
+#define ACE_UI_SAVE_LIST_ROWS_MIN 3
 
 #endif /* SR_ACE_UI_H */

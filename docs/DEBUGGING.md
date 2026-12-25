@@ -1146,11 +1146,13 @@ for the drawing), and a person answers them:
   once the end was shown: until then Cross on Yes moves on. No and Circle always answer. A question
   without text shows its two buttons. In a small window the readout, the notices and, last, the
   cheats marker give way to the question.
-- **A question that cannot be shown.** When the display works but the window is too small for the
-  question and its buttons, or the UI fonts cannot draw one of its characters, that question alone
-  is answered No (a save list is cancelled). `DIALOG_UI:` on stderr gives the reason, and the next
+- **A dialog that cannot be shown.** When the display works but the window is too small for the
+  dialog, or the UI fonts cannot draw one of a question's characters, that dialog alone is closed:
+  a question that Circle can cancel is answered No, a save list is cancelled, and an OK-only or
+  no-cancel dialog gets its default button, which can be Yes. `DIALOG_UI:` on stderr gives the reason, and the next
   dialog opens as usual.
-- **Save list.** Up and Down choose a row, Cross confirms, Circle cancels the dialog. Saving
+- **Save list.** Up and Down choose a row, Cross confirms, Circle cancels the dialog. It shows up
+  to six rows, fewer in a small window or under the notes at the top. Saving
   onto a row that already holds a save asks "Overwrite this save data?" first, and a delete
   chosen on the list asks "Delete this save data?"; both questions start on No. A list dialog
   whose game gave no save list shows the one save it would act on as its only row, so that

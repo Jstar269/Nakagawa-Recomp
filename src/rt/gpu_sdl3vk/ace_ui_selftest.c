@@ -893,14 +893,26 @@ static void save_list_check(NkUi *ui, const AceUiFrame *f, const char *what) {
         memcpy(before, row, sizeof(before));
         shown++;
     }
-    CHECK(shown == want, "%s at %dx%d@%.2f: %d rows are shown, not %d", what, f->pixel_w, f->pixel_h,
-          f->display_scale, shown, want);
+    /* Every row the list may show, except where a small window or the chips leave it fewer. */
+    const int chips = f->readout || f->logic_notice || f->cheats_marker || f->notice || f->host_toast;
+    const int least = !chips && f->pixel_h >= 100       ? want
+                      : want < ACE_UI_SAVE_LIST_ROWS_MIN ? want : ACE_UI_SAVE_LIST_ROWS_MIN;
+    CHECK(shown >= least && shown <= want, "%s at %dx%d@%.2f: %d rows are shown, not %d to %d", what,
+          f->pixel_w, f->pixel_h, f->display_scale, shown, least, want);
     /* The window of rows follows the cursor: its row is one of those shown. */
-    int first = l->cursor - ACE_UI_SAVE_LIST_ROWS / 2;
-    if (first > l->count - ACE_UI_SAVE_LIST_ROWS) first = l->count - ACE_UI_SAVE_LIST_ROWS;
-    if (first < 0) first = 0;
-    CHECK(l->cursor >= first && l->cursor < first + want, "%s: the cursor's row %d is outside the rows shown",
-          what, l->cursor);
+    int marked = 0;
+    for (uint32_t i = 0; i < list->ncmd; i++) {
+        const NkUiDrawCmd *c = &list->cmd[i];
+        char name[48];
+        if (c->kind != NK_UI_DRAW_TEXT || c->element_id < ACE_UI_ID_SAVE_LIST_ROWS ||
+            c->element_id >= ACE_UI_ID_SAVE_LIST_ROWS + 4u * ACE_UI_SAVE_LIST_ROWS ||
+            (c->element_id - ACE_UI_ID_SAVE_LIST_ROWS) % 4u != 1u) continue;
+        const NkUiTextRun *run = (const NkUiTextRun *)c->custom;
+        snprintf(name, sizeof(name), "Synthetic\xC2\xA0save\xC2\xA0%d:", l->cursor + 1);
+        marked |= strncmp(run->text, name, strlen(name)) == 0;
+    }
+    CHECK(marked || strncmp(l->rows[l->cursor].title, "Synthetic save ", 15u) != 0,
+          "%s: the cursor's row %d is not among the rows shown", what, l->cursor);
     CHECK(element_bounds(list, ACE_UI_ID_SAVE_LIST_HEAD, row) && modal_inside(row, panel) &&
           element_bounds(list, ACE_UI_ID_SAVE_LIST_HINT, row) && modal_inside(row, panel),
           "%s at %dx%d@%.2f: the heading or the controls line is not inside the panel", what, f->pixel_w,
@@ -1070,6 +1082,76 @@ static void cell_dialog_long(void) {
                   sizes[s].scale);
         }
     }
+    msgdialog_overlay_reset(&s_dialog);
+    nk_ui_destroy(ui);
+}
+
+/* A save list or a message under every mix of the chips at the top: the panel stays inside the
+ * safe area, the list shows its cursor's row, its heading and its controls, and a chip that shows
+ * stands clear of the panel. A toast shows over a list wherever the smallest layout has its room.
+ * MUTANT: the chips' room is not taken from the list's rows -- the panel leaves the safe area.
+ * MUTANT: the toast keeps its place over a long message -- so does its panel. */
+static void cell_dialog_chips(void) {
+    static const struct { int w, h; float scale; } sizes[] = {
+        {160, 90, 1.0f}, {320, 180, 1.0f}, {480, 272, 1.0f}, {640, 360, 1.0f}, {960, 544, 1.0f},
+        {960, 544, 2.0f}, {1280, 720, 1.0f}, {1280, 720, 2.0f}, {640, 1136, 1.0f}, {1920, 1080, 1.5f},
+    };
+    NkUiConfig config;
+    memset(&config, 0, sizeof(config));
+    config.host = NK_UI_HOST_OVERLAY;
+    config.text = &k_shaped;
+    NkUi *ui = nk_ui_create(&config);
+    CHECK(ui != NULL, "nk_ui_create (dialogs under chips)");
+    if (!ui) return;
+    dialog_long_texts();
+    for (size_t s = 0; s < sizeof(sizes) / sizeof(sizes[0]); s++) {
+        for (unsigned mix = 0; mix < 32u; mix++) {
+            AceUiFrame f = frame_modal(sizes[s].w, sizes[s].h, sizes[s].scale);
+            if (mix & 1u) f.readout = "100%  30 FPS";
+            if (mix & 2u) f.logic_notice = "60 FPS logic: 52/s - SLOWED";
+            if (mix & 4u) f.cheats_marker = k_cheats;
+            if (mix & 8u) {
+                f.notice = "one \xC2\xB7 two \xC2\xB7 three \xC2\xB7 four";
+                f.notice_alpha = 1.0f;
+            }
+            if (mix & 16u) {
+                f.host_toast_head = "Achievement unlocked";
+                f.host_toast = "A synthetic title that is long enough to take more than one line of it";
+                f.host_toast_detail = "25 points";
+                f.host_toast_alpha = 1.0f;
+            }
+            for (int k = 0; k < 4; k++) {
+                char what[96];
+                float density = 1.0f;
+                int panel[4], chip[4];
+                snprintf(what, sizeof(what), "%s under chips %u", k < 3 ? "a save list" : "12 lines", mix);
+                f.dialog = NULL;
+                f.save_list = NULL;
+                if (k < 3) {
+                    save_list_open_rows(SAVELIST_MODE_LOAD, k == 0 ? 1 : k == 1 ? 6 : 99, k == 1 ? 5 : k * 25);
+                    if (k == 0) s_save_list.cursor = 0;
+                    f.save_list = &s_save_list;
+                    save_list_check(ui, &f, what);
+                } else {
+                    dialog_open_utf8(s_lines_12, 0x10u);
+                    f.dialog = &s_dialog;
+                    dialog_check(ui, &f, what);
+                }
+                const NkUiDrawList *list = build(ui, &f, &density);
+                if (!element_bounds(list, k < 3 ? ACE_UI_ID_SAVE_LIST : ACE_UI_ID_DIALOG, panel)) continue;
+                static const NkUiId chips[] = { ACE_UI_ID_READOUT, ACE_UI_ID_LOGIC, ACE_UI_ID_CHEATS,
+                                                ACE_UI_ID_NOTICE, ACE_UI_ID_HOST_TOAST };
+                for (size_t c = 0; c < sizeof(chips) / sizeof(chips[0]); c++)
+                    CHECK(!element_bounds(list, chips[c], chip) || chip[3] <= panel[1] + 1,
+                          "%s at %dx%d@%.2f: chip %zu (to %d) covers the panel (from %d)", what, sizes[s].w,
+                          sizes[s].h, sizes[s].scale, c, chip[3], panel[1]);
+                CHECK(k == 3 || sizes[s].h < 100 || !(mix & 16u) ||
+                          element_bounds(list, ACE_UI_ID_HOST_TOAST, chip),
+                      "%s at %dx%d@%.2f: the toast does not show", what, sizes[s].w, sizes[s].h, sizes[s].scale);
+            }
+        }
+    }
+    savelist_overlay_reset(&s_save_list);
     msgdialog_overlay_reset(&s_dialog);
     nk_ui_destroy(ui);
 }
@@ -2722,6 +2804,8 @@ static int cell_gpu(const char *dir, const char *fonts_root) {
                 { "no_text", "", 1280, 720, 1.0f, DIALOG_UI_DRAWN },
                 { "smallest", s_lines_12, 160, 90, 1.0f, DIALOG_UI_DRAWN },
                 { "no_room", "Delete it?", 48, 24, 1.0f, DIALOG_UI_NO_ROOM },
+                { "narrow", "Delete it?", 30, 200, 1.0f, DIALOG_UI_NO_ROOM },
+                { "blank_lines", "\nA\n\nB\n\nC?", 100, 60, 1.0f, DIALOG_UI_DRAWN },
             };
             dialog_long_texts();
             for (size_t c = 0; c < sizeof(cases) / sizeof(cases[0]); c++) {
@@ -2750,6 +2834,17 @@ static int cell_gpu(const char *dir, const char *fonts_root) {
                 after.save_list = &s_save_list;
                 CHECK(present(ui, &after, w, h, 0) == 1 && s_dialog_report.result == DIALOG_UI_DRAWN,
                       "the save list after %s is not shown", cases[c].name);
+            }
+            /* A list and a notice in a window with no room for their panel: theirs alone. */
+            for (int k = 0; k < 2; k++) {
+                AceUiFrame small = frame_modal(48, 24, 1.0f);
+                save_list_open_rows(SAVELIST_MODE_LOAD, 6, 5);
+                dialog_open_utf8(s_lines_60, 0u);
+                if (k) small.dialog = &s_dialog;
+                else small.save_list = &s_save_list;
+                (void)present(ui, &small, 48, 24, 0);
+                CHECK(s_dialog_report.result == DIALOG_UI_NO_ROOM, "%s in a 48x24 window reports %d",
+                      k ? "a notice" : "a save list", (int)s_dialog_report.result);
             }
             AceUiFrame modal = frame_modal(w, h, 1.0f);
             dialog_open_utf8("", 0x10u);
@@ -2792,6 +2887,19 @@ static int cell_gpu(const char *dir, const char *fonts_root) {
                       cases[c].refused);
                 CHECK(s_dialog_report.result == cases[c].result, "the delete question without '%c' reports %d",
                       cases[c].refused, (int)s_dialog_report.result);
+                if (c == 0) {
+                    /* A long question whose "More below" cannot be drawn is not shown whole. */
+                    s_refused = 'M';
+                    AceUi *more = ace_ui_create(&refusing, error_refusing, sizeof(error_refusing));
+                    modal.save_list = NULL;
+                    modal.dialog = &s_dialog;
+                    dialog_open_utf8(s_lines_60, 0x10u);
+                    CHECK(more && present(more, &modal, w, h, 0) == 1 &&
+                              s_dialog_report.result == DIALOG_UI_NO_GLYPH,
+                          "a long question without its \"More below\" reports %d", (int)s_dialog_report.result);
+                    ace_ui_destroy(more);
+                    msgdialog_overlay_reset(&s_dialog);
+                }
                 ace_ui_destroy(probe);
                 savelist_overlay_reset(&s_save_list);
             }
@@ -2835,6 +2943,7 @@ int main(int argc, char **argv) {
     cell_cheats_marker();
     cell_dialogs();
     cell_dialog_long();
+    cell_dialog_chips();
     cell_touch_pad();
 #if !defined(ACE_UI_SELFTEST_S1)
     cell_notice_every_part(fonts);
