@@ -2185,7 +2185,8 @@ class Intent {
 
 class Document {
     static final String COLUMN_DOCUMENT_ID = "id", COLUMN_DISPLAY_NAME = "name", COLUMN_MIME_TYPE = "mime",
-                        COLUMN_SIZE = "size", COLUMN_FLAGS = "flags", MIME_TYPE_DIR = "folder";
+                        COLUMN_SIZE = "size", COLUMN_FLAGS = "flags", COLUMN_LAST_MODIFIED = "modified",
+                        MIME_TYPE_DIR = "folder";
     static final int FLAG_PARTIAL = 8192;
 }
 
@@ -2241,14 +2242,22 @@ class ContentResolver {
         }
     }
 
-    static byte[] contents(String tree, String id) { return (tree + " " + id).getBytes(StandardCharsets.UTF_8); }
+    /** A PARAM.SFO's header with no entry: an unencrypted save, which games can load (#2577). */
+    private static final String SFO = "\0PSF\1\1\0\0\24\0\0\0\24\0\0\0\0\0\0\0";
+
+    static byte[] contents(String tree, String id) {
+        return ((id.equals("param") ? SFO : "") + tree + " " + id).getBytes(StandardCharsets.UTF_8);
+    }
+
+    /** The date of PARAM.SFO; no other document names one. */
+    static final long MODIFIED = 1_600_000_000_000L;
 
     private static String[] row(String tree, String id) {
         return switch (id) {
-            case "root" -> new String[] { id, tree, Document.MIME_TYPE_DIR, null, "0" };
-            case "nested" -> new String[] { id, "nested", Document.MIME_TYPE_DIR, null, "0" };
-            case "param" -> new String[] { id, "PARAM.SFO", "file", "" + contents(tree, id).length, "0" };
-            default -> new String[] { id, "data.bin", "file", null, "0" };
+            case "root" -> new String[] { id, tree, Document.MIME_TYPE_DIR, null, "0", null };
+            case "nested" -> new String[] { id, "nested", Document.MIME_TYPE_DIR, null, "0", null };
+            case "param" -> new String[] { id, "PARAM.SFO", "file", "" + contents(tree, id).length, "0", "" + MODIFIED };
+            default -> new String[] { id, "data.bin", "file", null, "0", null };
         };
     }
 
@@ -2364,6 +2373,7 @@ public class SaveRoute extends SDLActivity {
                                       ContentResolver.contents(SLOT, "param"))
               && java.util.Arrays.equals(Files.readAllBytes(new File(copy, "nested/data.bin").toPath()),
                                          ContentResolver.contents(SLOT, "data")), "the staged copy is whole");
+        check(new File(copy, "PARAM.SFO").lastModified() == ContentResolver.MODIFIED, "the staged copy keeps the save's date");
         frame(this);
         check(copy.isDirectory(), "the staged copy stays while the question is open");
     }
