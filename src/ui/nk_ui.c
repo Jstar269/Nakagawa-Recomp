@@ -1920,6 +1920,11 @@ static void nk_ui_ring_band(NkUi *ui, NkUiId id, uint32_t part, float expand, fl
     }
 }
 
+/* A part of the focus ring in whole device px, at least one. */
+static float nk_ui_ring_px(float width, float density) {
+    return fmaxf(floorf(width * density + 0.5f), 1.0f);
+}
+
 /* The focus ring sits outside the element: 3 px accent, 3 px gap, radius =
    element radius + 6. The theme's ground colour fills the gap and goes 1 px
    past the accent, so whatever lies under the ring, the accent only ever
@@ -1947,18 +1952,17 @@ void nk_ui_focus_ring(NkUi *ui, NkUiId id, float corner_radius) {
                         NK_UI_FOCUS_HC_RING_WIDTH, radius + outer - NK_UI_FOCUS_HC_KEYLINE,
                         0xFFFFFFFFu);
     } else {
-        float outer = NK_UI_FOCUS_RING_GAP + NK_UI_FOCUS_RING_WIDTH + NK_UI_FOCUS_RING_EDGE;
-        float edge = NK_UI_FOCUS_RING_EDGE;
-        /* In a small window each part is a whole number of device px, which the painter counts
-           from the control's own drawn edges (nk_ui_clay_ring_rect): the edge and the gap each
-           keep at least one px, and a control filled with the accent (a primary button) never
-           joins the ring. */
-        if (ui->scale.density < 1.0f) {
-            const float density = ui->scale.density;
-            const float accent = fmaxf(floorf(NK_UI_FOCUS_RING_WIDTH * density + 0.5f), 1.0f);
-            outer = fmaxf(floorf(outer * density + 0.5f), accent + 2.0f) / density;
-            edge = 1.0f / density;
-        }
+        /* Each part is a whole number of device px, which the painter counts from the control's
+           own drawn edges (nk_ui_clay_ring_rect). The gap then never goes over the control's own
+           edge, as it did at 125 %; and in a small window the edge and the gap each keep at least
+           one px, so a control filled with the accent (a primary button) never joins the ring. */
+        const float density = ui->scale.density;
+        const float accent = nk_ui_ring_px(NK_UI_FOCUS_RING_WIDTH, density);
+        const float dark = nk_ui_ring_px(NK_UI_FOCUS_RING_EDGE, density);
+        const float reach = nk_ui_ring_px(NK_UI_FOCUS_RING_GAP + NK_UI_FOCUS_RING_WIDTH +
+                                          NK_UI_FOCUS_RING_EDGE, density);
+        const float outer = fmaxf(reach, dark + accent + 1.0f) / density;
+        const float edge = dark / density;
         nk_ui_ring_band(ui, id, 0xF0u, outer, outer, radius + outer, ui->theme.surface);
         nk_ui_ring_band(ui, id, 0xF1u, outer - edge, NK_UI_FOCUS_RING_WIDTH, radius + outer - edge,
                         ui->theme.focus);

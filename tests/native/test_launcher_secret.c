@@ -621,7 +621,8 @@ static int border_box(const NkUiDrawList *draw, NkUiId id, uint32_t rgba, int bo
 /* The standard focus ring in one window: the accent's band and the dark band under it, in
    device px, around a primary button, whose fill is the accent's own colour, placed off the
    pixel grid. */
-static void check_ring_bands(const char *theme, const NkUiTheme *colors, int pixel_w, int pixel_h) {
+static void check_ring_bands(const char *theme, const NkUiTheme *colors, int pixel_w, int pixel_h,
+                             float display_scale) {
     NkUiTextBackend fixed = nk_ui_text_fixed();
     const NkUiId button = 0x61u;
     const NkUiDrawList *draw = NULL;
@@ -640,7 +641,7 @@ static void check_ring_bands(const char *theme, const NkUiTheme *colors, int pix
     memset(&viewport, 0, sizeof(viewport));
     viewport.pixel_w = pixel_w;
     viewport.pixel_h = pixel_h;
-    viewport.display_scale = 1.0f;
+    viewport.display_scale = display_scale;
     viewport.text_size_pct = 100;
     viewport.min_logical_w = 1280.0f;
     viewport.min_logical_h = 720.0f;
@@ -683,9 +684,9 @@ static void check_ring_bands(const char *theme, const NkUiTheme *colors, int pix
             if (edge < 1 || gap < 1 || accent_width < (int)(NK_UI_FOCUS_RING_WIDTH * density) ||
                 dark_width < edge + accent_width + 1 || dark_width > reach ||
                 (float)reach > NK_UI_FOCUS_RING_OUTSET * density + 1.0f) {
-                fprintf(stderr, "FAIL %s ring at %dx%d, side %d: dark %d (%d wide), accent %d "
-                        "(%d wide), control %d\n",
-                        theme, pixel_w, pixel_h, side, dark[side], dark_width, accent[side],
+                fprintf(stderr, "FAIL %s ring at %dx%d, %.2fx, side %d: dark %d (%d wide), accent "
+                        "%d (%d wide), control %d\n",
+                        theme, pixel_w, pixel_h, (double)density, side, dark[side], dark_width, accent[side],
                         accent_width, control[side]);
                 ++g_failures;
             }
@@ -719,11 +720,17 @@ static void test_focus_ring_contrast(void) {
                launcher_theme_contrast(colors.focus, 0x000000FFu),
                (srgb_relative_luminance(colors.focus) + 0.05) / (NK_UI_WAVES_LUMINANCE_MAX + 0.05));
         for (size_t w = 0u; w < sizeof(windows) / sizeof(windows[0]); ++w) {
-            check_ring_bands(theme->id, &colors, windows[w][0], windows[w][1]);
+            check_ring_bands(theme->id, &colors, windows[w][0], windows[w][1], 1.0f);
         }
         /* Every width from the launcher's smallest window to its full layout. */
         for (int w = 640; index == 0u && w < 1280; ++w) {
-            check_ring_bands(theme->id, &colors, w, 720);
+            check_ring_bands(theme->id, &colors, w, 720, 1.0f);
+        }
+        /* Every display scale from 100 to 400 %: at 125 % the ring's gap went over the last px
+           of the button's own edge, which then had no bottom line. */
+        for (int pct = 100; index == 0u && pct <= 400; pct += 5) {
+            check_ring_bands(theme->id, &colors, 1280 * pct / 100, 720 * pct / 100,
+                             (float)pct / 100.0f);
         }
     }
 }

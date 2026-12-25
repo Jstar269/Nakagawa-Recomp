@@ -153,12 +153,13 @@ Labels, chips and eyebrows are drawn in caps (`nk_ui_caps`); the words stay sent
 
   Past the edge, the brightest wave is 4.4:1 from the accent, and on a middle grey neither colour alone reaches 4.5:1;
   there the ring is told by its own two colours. The ring reaches 7 px out, inside the 8 px
-  (`NK_UI_FOCUS_RING_OUTSET`) that a scroll shows around a control. In a window whose layout is drawn smaller, the edge,
+  (`NK_UI_FOCUS_RING_OUTSET`) that a scroll shows around a control. At every scale the edge,
   the accent and the gap are each a whole number of device pixels, at least one, counted from the control's drawn edge.
-  A primary button, which has the accent's own colour, therefore never joins its ring; at half size, 640x480, the three
-  are 1, 2 and 1 pixels, the whole 8 px. `test_focus_ring_contrast` in `tests/native/test_launcher_secret.c` computes
-  the figures from the colours of every launcher theme and checks the edge and the gap round a primary button at eight
-  window sizes and at every width from 640 to 1279; `test_focus_ring_shows_whole` in
+  The gap therefore never covers the control's own edge, and a primary button, which has the accent's own colour, never
+  joins its ring; at half size, 640x480, the three are 1, 2 and 1 pixels, the whole 8 px. `test_focus_ring_contrast` in
+  `tests/native/test_launcher_secret.c` computes the figures from the colours of every launcher theme and checks the
+  edge and the gap round a primary button at eight window sizes, at every width from 640 to 1279 and at every display
+  scale from 100 to 400 %; `test_focus_ring_shows_whole` in
   `tests/native/test_player_screens.c` checks lists' first and last rows and the library's tiles. The game's own
   dialogs, save list and keyboard (`ace_ui.c`) draw no ring: the
   chosen button, row or key has an accent fill and edge on their own panel, at least 4.5:1 over a white picture.
