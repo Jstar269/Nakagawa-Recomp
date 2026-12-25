@@ -2454,12 +2454,15 @@ class TestPresenterContract(unittest.TestCase):
         self.assertLess(present.index("wide_compose(t, fbaddr"), present.index("sdl3vk_present_image_ex("))
         self.assertLess(present.index("sdl3vk_present_image_ex("), present.index("ge_wide_shown(fbaddr)"))
         self.assertIn("    if (pr == -1) return GEGPU_PRESENT_TARGET_FAILED;\n    return pr;\n}", present)
-        # Only the three intended returns carry the code: the unprepared target, the failed present,
+        # Only the four intended returns carry the code: the unprepared target, the failed present,
+        # a target at another address whose pixels of the shown bytes could not be written back (#5936),
         # and a display buffer near the end of VRAM whose GPU-valid target could not be written back
         # (#3693). That buffer is presented by the CPU from guest VRAM, so a failed write-back leaves
         # the newest pixels only in the image: the gui.c branch above then declines the frame, since
         # its guest sync refuses rows past the end of VRAM (coherence case near-end-present).
-        self.assertEqual(present.count("GEGPU_PRESENT_TARGET_FAILED"), 3)
+        self.assertEqual(present.count("GEGPU_PRESENT_TARGET_FAILED"), 4)
+        self.assertIn("!vram_box_settle(&screen, target_find_by_fba(fba)))\n        return GEGPU_PRESENT_TARGET_FAILED;",
+                      present)
         self.assertIn("if (!target_prepare_present(t)) return GEGPU_PRESENT_TARGET_FAILED;", present)
         self.assertIn(
             "if (near_end && near_end->gpu_valid && !target_readback(near_end)) return GEGPU_PRESENT_TARGET_FAILED;",
