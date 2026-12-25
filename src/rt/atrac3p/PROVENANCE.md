@@ -361,10 +361,9 @@ contract:
   `NOT_MEASURED`: the MOut calls, which share the check, and 4-byte and
   12-byte `fact` chunks, which are not checked. Counting a partial last frame
   (the data bytes rounded up to frames) stays `INFERRED`, because those tracks
-  held whole frames. The HLE's first-call count matches the sweep's for every
-  fitting track from 1387 to 3072, and every call matches where the samples
-  fill the data exactly; where the data holds more, the HLE ends one call
-  early with a whole frame (#3776). Which decoded samples the calls carry is
+  held whole frames. The HLE matches every call of the sweep's fitting tracks
+  from 1387 to 3072, with the end flag, the position between the calls and
+  `0x80630024` after the end (#3776). Which decoded samples the calls carry is
   not measured (the frames are silent). Delays `1798 .. 1854` (the length
   rule is applied) and a 12-byte `fact` chunk (the full decoder frame is
   kept) stay `NOT_MEASURED`, and the HLE reports `ATRAC3_NOT_MEASURED` once.
