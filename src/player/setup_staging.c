@@ -1296,6 +1296,23 @@ static bool stage_move_saves(const char *from, const char *to) {
            stage_rename_directory(old_stick, new_stick);
 }
 
+/* Why what an earlier setup left stops this one: the path to the saves in it is over the system's
+ * limit (#6040), so they can't be moved, or a program holds the folder. */
+static NkResult stage_leftover_blocks(const PlayerStageTitlePaths *paths, const char *in_use,
+                                      char *message, size_t message_size) {
+    const char *const leftovers[] = {paths->staging_root, paths->retired_root};
+    for (size_t i = 0; i < sizeof(leftovers) / sizeof(leftovers[0]); i++) {
+        char stick[PLAYER_STAGE_PATH_MAX];
+        if (stage_title_join(stick, sizeof(stick), leftovers[i], "memstick") &&
+            nk_platform_path_exceeds_limit(stick, false) && !nk_platform_path_missing(stick)) {
+            stage_title_extraction_message(NK_ERROR_PATH_TOO_LONG, NULL, message, message_size);
+            return NK_ERROR_PATH_TOO_LONG;
+        }
+    }
+    stage_title_message(message, message_size, "%s", in_use);
+    return NK_ERROR_IO;
+}
+
 /* Discards a transaction tree, its staging record first: a discard that stops
  * part way (a file another program holds) then leaves a tree that no later
  * staging takes for a complete one. */
@@ -1463,9 +1480,10 @@ NkResult player_stage_title(const PlayerStageTitleRequest *request,
                                                            : paths.staging_root;
         if (survivor && (!stage_move_saves(other, survivor) ||
                          !stage_rename_directory(survivor, paths.final_root))) {
-            stage_title_message(message, message_size, "%s",
-                "[STAGE_CLEANUP_BLOCKED] An unfinished earlier setup of this game could not be put back in place. Close any program that is using the game's folder, then try again.");
-            return stage_title_fail(&lock, NULL, summary, NK_ERROR_IO);
+            const NkResult blocked = stage_leftover_blocks(&paths,
+                "[STAGE_CLEANUP_BLOCKED] An unfinished earlier setup of this game could not be put back in place. Close any program that is using the game's folder, then try again.",
+                message, message_size);
+            return stage_title_fail(&lock, NULL, summary, blocked);
         }
     }
 
@@ -1486,9 +1504,10 @@ NkResult player_stage_title(const PlayerStageTitleRequest *request,
                             leftovers[i]);
                 } else {
                     /* The game would start without them. */
-                    stage_title_message(message, message_size, "%s",
-                        "[STAGE_CLEANUP_BLOCKED] An earlier setup of this game couldn't be removed. Close any program that uses the game's folder, then try again.");
-                    return stage_title_fail(&lock, NULL, summary, NK_ERROR_IO);
+                    const NkResult blocked = stage_leftover_blocks(&paths,
+                        "[STAGE_CLEANUP_BLOCKED] An earlier setup of this game couldn't be removed. Close any program that uses the game's folder, then try again.",
+                        message, message_size);
+                    return stage_title_fail(&lock, NULL, summary, blocked);
                 }
             }
             snprintf(prepared_root, prepared_root_size, "%s", paths.final_root);
@@ -1516,9 +1535,10 @@ NkResult player_stage_title(const PlayerStageTitleRequest *request,
         (nk_platform_dir_exists(paths.retired_root) &&
          (!stage_move_saves(paths.retired_root, paths.final_root) ||
           !stage_tree_discard(paths.retired_root)))) {
-        stage_title_message(message, message_size, "%s",
-            "[STAGE_CLEANUP_BLOCKED] An earlier setup of this game couldn't be removed. Close any program that uses the game's folder, then try again.");
-        return stage_title_fail(&lock, NULL, summary, NK_ERROR_IO);
+        const NkResult blocked = stage_leftover_blocks(&paths,
+            "[STAGE_CLEANUP_BLOCKED] An earlier setup of this game couldn't be removed. Close any program that uses the game's folder, then try again.",
+            message, message_size);
+        return stage_title_fail(&lock, NULL, summary, blocked);
     }
 
     /* A data folder the disc does not have cannot appear by copying it, so say

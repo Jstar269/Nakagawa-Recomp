@@ -14927,6 +14927,227 @@ static void test_remove_tree_deeper_than_max_path(void) {
     assert(nk_platform_path_missing(root));
     printf("PASS: removal deletes a cache tree deeper than MAX_PATH, marker last\n");
 }
+
+/* path in Windows' extended form, which has no 260-character limit. */
+static void deep_wide(const char *path, WCHAR out[2048]) {
+    out[0] = out[1] = out[3] = L'\\';
+    out[2] = L'?';
+    assert(MultiByteToWideChar(CP_UTF8, 0, path, -1, out + 4, 2044) > 0);
+    for (WCHAR *c = out; *c; ++c) if (*c == L'/') *c = L'\\';
+}
+
+static void deep_folder(const char *path) {
+    WCHAR wide[2048];
+    deep_wide(path, wide);
+    assert(long_tree_mkdir(wide));
+}
+
+static void deep_file(const char *dir, const char *name) {
+    WCHAR wide[2048], wide_name[128];
+    deep_wide(dir, wide);
+    assert(MultiByteToWideChar(CP_UTF8, 0, name, -1, wide_name, 128) > 0);
+    long_tree_file(wide, wide_name);
+}
+
+static bool deep_there(const char *path) {
+    WCHAR wide[2048];
+    deep_wide(path, wide);
+    return GetFileAttributesW(wide) != INVALID_FILE_ATTRIBUTES;
+}
+
+/* A folder whose full path has exactly `length` characters. */
+static void deep_root(char *out, size_t size, const char *leaf, size_t length) {
+    removal_test_path(out, size, native_test_get_root(), leaf, NULL, NULL);
+    for (char *c = out; *c; ++c) if (*c == '/') *c = '\\';
+    deep_folder(out);
+    for (size_t used = strlen(out); used < length; used = strlen(out)) {
+        size_t part = length - used - 1u;
+        assert(length > used + 1u && length < size);
+        if (part > 100u) part = 60u;
+        out[used] = '\\';
+        memset(out + used + 1u, 'd', part);
+        out[used + 1u + part] = '\0';
+        deep_folder(out);
+    }
+}
+
+static void deep_remove(const char *leaf) {
+    char root[NK_MAX_PATH];
+    removal_test_path(root, sizeof(root), native_test_get_root(), leaf, NULL, NULL);
+    assert(nk_platform_remove_tree(root, NULL) && nk_platform_path_missing(root));
+}
+
+/* #6040: Windows answers "path not found" for a path over its limit, also when it is there. */
+static void test_a_path_over_the_limit_is_not_missing(void) {
+    char root[NK_MAX_PATH], folder[NK_MAX_PATH], file[NK_MAX_PATH], gone[NK_MAX_PATH];
+    uint64_t size = 7u;
+    deep_root(root, sizeof(root), "limit6040", 240u);
+    removal_test_path(folder, sizeof(folder), root, "a-folder-over-the-limit", NULL, NULL);
+    removal_test_path(file, sizeof(file), folder, "FILE.BIN", NULL, NULL);
+    removal_test_path(gone, sizeof(gone), folder, "GONE.BIN", NULL, NULL);
+    assert(nk_platform_path_missing(folder) && nk_platform_path_missing(file));
+    deep_folder(folder);
+    deep_file(folder, "FILE.BIN");
+    assert(!nk_platform_path_missing(folder) && !nk_platform_path_missing(file));
+    assert(nk_platform_path_missing(gone));
+    assert(nk_platform_inspect_entry(folder, &size) == NK_ENTRY_DIRECTORY);
+    assert(nk_platform_inspect_entry(file, &size) == NK_ENTRY_FILE && size == 1u);
+    size = 7u;
+    assert(nk_platform_inspect_target(folder, &size) == NK_ENTRY_DIRECTORY);
+    assert(nk_platform_inspect_target(file, &size) == NK_ENTRY_FILE && size == 1u);
+    assert(nk_platform_inspect_entry(gone, &size) == NK_ENTRY_MISSING);
+    assert(nk_platform_inspect_target(gone, &size) == NK_ENTRY_MISSING);
+    deep_remove("limit6040");
+    printf("PASS: a file or folder over MAX_PATH is not called missing\n");
+}
+
+/* #6040: a removal with the saves ticked took "path not found" for "no saves here", made no
+   backup, and then deleted the folder around them in the extended form.
+   Failing before: each removal succeeded and its saves were gone without a backup. */
+static void test_removal_keeps_saves_it_cannot_back_up_for_their_path(void) {
+    static const char disc[] = "RMVL06040";
+    /* games/<disc>, .staging_<disc> and .staging_<disc>.retired fit; "memstick" in them does not.
+       In the last two cases it fits: it can't be listed, and it can't be read whole. */
+    static const struct { const char *folder; size_t root, stick; } cases[] = {
+        {"RMVL06040", 237u, 262u}, {".staging_RMVL06040", 228u, 262u},
+        {".staging_RMVL06040.retired", 220u, 262u}, {"RMVL06040", 233u, 258u},
+        {"RMVL06040", 160u, 185u}
+    };
+    for (size_t i = 0u; i < sizeof(cases) / sizeof(cases[0]); ++i) {
+        RemovalFixture f;
+        PlayerRemovalPlan plan;
+        char data[NK_MAX_PATH], games[NK_MAX_PATH], tree[NK_MAX_PATH], stick[NK_MAX_PATH];
+        char save[NK_MAX_PATH], saves[NK_MAX_PATH], leaf[32], error[NK_MAX_PATH + 512];
+        removal_fixture_make(&f, disc);
+        snprintf(leaf, sizeof(leaf), "deep6040-%u", (unsigned)i);
+        deep_root(data, sizeof(data), leaf, cases[i].root);
+        removal_test_path(games, sizeof(games), data, "games", NULL, NULL);
+        removal_test_path(tree, sizeof(tree), games, cases[i].folder, NULL, NULL);
+        removal_test_path(stick, sizeof(stick), tree, "memstick", NULL, NULL);
+        removal_test_path(save, sizeof(save), stick, "DATA.BIN", NULL, NULL);
+        assert(strlen(tree) < 260u && strlen(stick) == cases[i].stick);
+        deep_folder(games);
+        deep_folder(tree);
+        deep_file(tree, "EBOOT.BIN");
+        deep_folder(stick);
+        if (cases[i].stick < 250u) {   /* a save game's folders and a long file name */
+            char inner[NK_MAX_PATH];
+            removal_test_path(inner, sizeof(inner), stick, "RMVL06040-A-LONG-SAVE-NAME", NULL, NULL);
+            deep_folder(inner);
+            removal_test_path(save, sizeof(save), inner,
+                              "A-FILE-OF-THE-GAME-WITH-A-LONG-NAME-00000000000000.BIN", NULL, NULL);
+            assert(strlen(inner) < 248u && strlen(save) >= 260u);
+            deep_file(inner, "A-FILE-OF-THE-GAME-WITH-A-LONG-NAME-00000000000000.BIN");
+        } else {
+            deep_file(stick, "DATA.BIN");
+        }
+        /* The game's own save folder can be seen and is empty, so the box is offered and that
+           folder needs no backup. */
+        removal_test_path(saves, sizeof(saves), data, "saves", NULL, NULL);
+        deep_folder(saves);
+        removal_test_path(saves, sizeof(saves), data, "saves", disc, NULL);
+        deep_folder(saves);
+        PlayerApp *app = removal_test_app(&f, disc);
+        assert(nk_platform_set_app_data_dir_override(data));
+        assert(player_app_plan_game_removal(app, 0, &plan) && plan.has_saves);
+        assert(!player_app_remove_game_and_data(app, 0, PLAYER_REMOVE_ALSO_SAVES, error,
+                                                sizeof(error)));
+        assert(strstr(error, "nothing was removed") != NULL);
+        assert(strstr(error, "is too long for Windows") != NULL);
+        assert(deep_there(save) && app->game_count == 2 && nk_platform_dir_exists(f.package));
+        /* Without the saves the rest goes and they stay, as ever. */
+        assert(player_app_remove_game_and_data(app, 0, 0u, error, sizeof(error)));
+        assert(deep_there(save) && !nk_platform_dir_exists(f.package));
+        assert(nk_platform_set_app_data_dir_override(NULL));
+        remove(app->library.library_path);
+        free(app);
+        deep_remove(leaf);
+    }
+    printf("PASS: saves whose path is over MAX_PATH stop a removal that would delete them\n");
+}
+
+/* #6040: a backup says which path is too long: its own file, or a folder of the save that fits and
+   whose files can't be listed. Failing before: "A file could not be read or written." */
+static void test_a_backup_names_the_path_that_is_too_long(void) {
+    static const char disc[] = "RMVL06041";
+    /* The backup's file, <root>\\titles\\<disc>\\save-backups\\<disc>-saves-<stamp>.zip.part, is 71
+       characters longer than the root. inner: the full length of a folder in the save, or 0. */
+    static const struct { size_t root, inner; const char *names; } cases[] = {
+        {188u, 0u, NULL}, {189u, 0u, ".zip.part"}, {180u, 258u, "The file or folder: IIII"}
+    };
+    for (size_t i = 0u; i < sizeof(cases) / sizeof(cases[0]); ++i) {
+        RemovalFixture f;
+        char data[NK_MAX_PATH], saves[NK_MAX_PATH], folder[NK_MAX_PATH], inner[NK_MAX_PATH];
+        char leaf[32], error[NK_MAX_PATH + 512], out[NK_MAX_PATH * 2];
+        removal_fixture_make(&f, disc);
+        snprintf(leaf, sizeof(leaf), "names6040-%u", (unsigned)i);
+        deep_root(data, sizeof(data), leaf, cases[i].root);
+        removal_test_path(saves, sizeof(saves), data, "saves", NULL, NULL);
+        deep_folder(saves);
+        removal_test_path(folder, sizeof(folder), saves, disc, NULL, NULL);
+        deep_folder(folder);
+        deep_file(folder, "SAVE.BIN");
+        if (cases[i].inner) {
+            char name[128];
+            const size_t length = cases[i].inner - strlen(folder) - 1u;
+            assert(length < sizeof(name));
+            memset(name, 'I', length);
+            name[length] = '\0';
+            removal_test_path(inner, sizeof(inner), folder, name, NULL, NULL);
+            deep_folder(inner);
+            assert(nk_platform_dir_exists(inner));
+        }
+        PlayerApp *app = removal_test_app(&f, disc);
+        assert(nk_platform_set_app_data_dir_override(data));
+        const PlayerSavesResult made = player_app_back_up_saves(
+            app, 0, "20261225-101010", PLAYER_SAVE_BACKUP_MANUAL, out, sizeof(out), error, sizeof(error));
+        if (!cases[i].names) {
+            assert(made == PLAYER_SAVES_DONE && nk_platform_file_exists(out));
+        } else {
+            assert(made == PLAYER_SAVES_FAILED && strstr(error, "is too long for Windows") != NULL &&
+                   strstr(error, cases[i].names) != NULL);
+        }
+        assert(nk_platform_set_app_data_dir_override(NULL));
+        remove(app->library.library_path);
+        free(app);
+        deep_remove(leaf);
+    }
+    printf("PASS: a backup names the path that is over MAX_PATH\n");
+}
+
+/* #6040: the same answer let the setup of a disc delete what a stopped setup had left, with the
+   saves in it. Failing before: the leftover and its saves were gone. */
+static void test_setup_keeps_leftover_saves_over_the_limit(void) {
+    char data[NK_MAX_PATH], games[NK_MAX_PATH], final[NK_MAX_PATH], left[NK_MAX_PATH];
+    char stick[NK_MAX_PATH], save[NK_MAX_PATH], iso[NK_MAX_PATH], prepared[NK_MAX_PATH];
+    char message[1024];
+    PlayerStageTitleRequest request;
+    deep_root(data, sizeof(data), "setup6040", 220u);
+    removal_test_path(games, sizeof(games), data, "games", NULL, NULL);
+    removal_test_path(final, sizeof(final), games, "STGL06040", NULL, NULL);
+    removal_test_path(left, sizeof(left), games, ".staging_STGL06040.retired", NULL, NULL);
+    removal_test_path(stick, sizeof(stick), left, "memstick", NULL, NULL);
+    removal_test_path(save, sizeof(save), stick, "DATA.BIN", NULL, NULL);
+    removal_test_path(iso, sizeof(iso), native_test_get_root(), "STGL06040.iso", NULL, NULL);
+    write_text_file(iso, "disc image");
+    deep_folder(games);
+    deep_folder(final);
+    deep_folder(left);
+    deep_folder(stick);
+    deep_file(stick, "DATA.BIN");
+    memset(&request, 0, sizeof(request));
+    request.iso_path = iso;
+    request.user_data_root = data;
+    request.disc_id = "STGL06040";
+    request.disc_version = "1.00";
+    request.data_root = "";
+    assert(player_stage_title(&request, NULL, NULL, NULL, prepared, sizeof(prepared), message,
+                              sizeof(message)) == NK_ERROR_PATH_TOO_LONG);
+    assert(strstr(message, "[STAGE_PATH_TOO_LONG]") != NULL);
+    assert(deep_there(save));
+    deep_remove("setup6040");
+    printf("PASS: a disc's setup keeps leftover saves whose path is over MAX_PATH\n");
+}
 #endif
 
 /* #2006: one launcher per data folder. A second start finds the first by name and learns
@@ -38143,6 +38364,10 @@ int main(int argc, char **argv) {
 #endif
 #if defined(_WIN32) || defined(_WIN64)
     test_remove_tree_deeper_than_max_path();
+    test_a_path_over_the_limit_is_not_missing();
+    test_removal_keeps_saves_it_cannot_back_up_for_their_path();
+    test_a_backup_names_the_path_that_is_too_long();
+    test_setup_keeps_leftover_saves_over_the_limit();
 #endif
     test_remove_from_library_deletes_what_nakagawa_built();
     test_removal_takes_every_enhanced_build();
@@ -43723,6 +43948,15 @@ int main(int argc, char **argv) {
             assert(player_app_achievements_unsupported(s_app2, 0));
             assert(!player_app_achievements_unsupported(s_app2, 1));
             assert(!player_app_achievements_unsupported(s_app2, -1));
+            /* A disc image that is missing fails at once: the next send is looked at too. */
+            assert(player_ach_unsupported_wait_ms(0u, 0u) == 0u);
+            assert(player_ach_unsupported_wait_ms(30000u, 1000u) == 0u);
+            /* A drive that does not answer: less and less often, until it does. */
+            assert(player_ach_unsupported_wait_ms(0u, 1001u) == 30000u);
+            assert(player_ach_unsupported_wait_ms(30000u, 20000u) == 60000u);
+            assert(player_ach_unsupported_wait_ms(480000u, 20000u) == 600000u);
+            assert(player_ach_unsupported_wait_ms(600000u, 20000u) == 600000u);
+            assert(player_ach_unsupported_wait_ms(600000u, 0u) == 0u);
             s_app2->game_count = 0;
             s_app2->cheats_session = true;
             assert(player_app_achievements_block(s_app2, -1) != NULL);
