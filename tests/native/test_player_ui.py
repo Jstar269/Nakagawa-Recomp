@@ -5269,8 +5269,8 @@ class NativePlayerUiTests(unittest.TestCase):
         record keeps the hashes and the tier. With no import it is compared with the bundled
         list (assets/redump), where a synthetic disc is not listed: UNKNOWN, never a pass. A
         test build without the bundled list staged beside it leaves the disc unchecked. The
-        worker is held for a moment: the library draws frames meanwhile, with the check
-        running."""
+        worker is held until the library has drawn two frames with the check running: after a
+        fixed 700 ms a busy computer had drawn one."""
         with tempfile.TemporaryDirectory(prefix=".disc-check-", dir=ROOT) as tmp:
             iso_path = Path(tmp) / "synthetic.iso"
             create_test_iso_with_executables(
@@ -5285,14 +5285,14 @@ class NativePlayerUiTests(unittest.TestCase):
                      f"<rom name=\"synthetic.iso\" size=\"{len(iso)}\" crc=\"{crc}\" "
                      f"sha1=\"{sha1}\"/></game>\n</datafile>\n")
         events = ("WAIT_VIEW=experimental|unsupported|supported|error,15000", "WAIT_MS=100",
-                  "KEY_RETURN", "WAIT_MS=2000")
+                  "KEY_RETURN", "WAIT_VIEW=library,5000", "WAIT_DISC_CHECK=30000")
         bundled = (PLAYER_EXE.parent / "assets" / "redump" / "redump-psp.zip").is_file()
         unlisted = ("UNKNOWN", "bundled") if bundled else ("NOT_CHECKED", "none")
         for listed, (tier, source) in ((True, ("VERIFIED_RETAIL", "imported")), (False, unlisted)):
             with self.subTest(listed=listed):
                 run = self.next_ui_run("library", events, drop_bytes=("source-owned.iso", iso),
                                        disc_list=disc_list if listed else None,
-                                       env_extra={"NK_UI_TEST_DISC_CHECK_HOLD_MS": "700"})
+                                       env_extra={"NK_UI_TEST_DISC_CHECK_HOLD_MS": "shown"})
                 frames = run["frames"]
                 stdout = run["stdout"]
                 assert isinstance(frames, list) and isinstance(stdout, str)

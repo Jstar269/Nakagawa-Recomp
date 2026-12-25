@@ -220,6 +220,10 @@ static SDL_ThreadID s_ui_test_main_thread;
    (a disc check held for it waits on that). */
 static char s_ui_test_arrival_disc[MAX_DISC_ID_LEN];
 static SDL_AtomicInt s_ui_test_enhancement_arrived;
+/* The library frames that showed a disc check running, which NK_UI_TEST_DISC_CHECK_HOLD_MS=shown
+   waits for, and whether that wait ran out. */
+static SDL_AtomicInt s_ui_test_disc_check_frames;
+static SDL_AtomicInt s_ui_test_disc_check_unseen;
 
 /* CLIPBOARD_HEX=<bytes in hex>: what the launcher's paste reads (#4542) in place of the
    system clipboard, so a run never reads or changes the clipboard of the person running
@@ -1216,6 +1220,9 @@ void player_ui_test_report_frame(int frame_number, const PlayerApp *app,
     /* Where the focused control is drawn, so a mouse walk clicks it there. */
     NkUiRect focus_rect = {0.0f, 0.0f, 0.0f, 0.0f};
     if (g_ui_test_next_ui != NULL) (void)player_ui_nk_test_focus_rect(g_ui_test_next_ui, &focus_rect);
+    if (app->disc_check.running && app->active_view == VIEW_LIBRARY) {
+        (void)SDL_AtomicIncRef(&s_ui_test_disc_check_frames);
+    }
     printf("[PLAYER_UI_TEST] frame=%d ticks_ms=%llu view=%s "
            "selected=%d selected_disc=%s selected_title_id=%s "
            "wizard_step=%s "
@@ -2301,6 +2308,13 @@ void player_ui_test_step_script(PlayerUiTest *t, PlayerApp *app, SDL_Window *win
         } else {
             ui_test_block_script = true;
         }
+    }
+    if (SDL_SetAtomicInt(&s_ui_test_disc_check_unseen, 0) != 0) {
+        fprintf(stderr, "[PLAYER_UI_TEST] disc_check_shown result=FAIL library_frames=%d frame=%d\n",
+                SDL_GetAtomicInt(&s_ui_test_disc_check_frames), t->frame);
+        t->failed = true;
+        t->quit_queued = true;
+        *running = false;
     }
     if (t->waiting_for_disc_check) {
         const bool idle = !app->disc_check.running && app->disc_check.count == 0;
@@ -3388,6 +3402,19 @@ void player_ui_test_hold_disc_check(void) {
         uint64_t expired = SDL_GetTicks() + 60000u;
         while (SDL_GetAtomicInt(&s_ui_test_enhancement_arrived) == 0 &&
                SDL_GetTicks() < expired) {
+            SDL_Delay(1u);
+        }
+        return;
+    }
+    if (hold && strcmp(hold, "shown") == 0) {
+        /* Until two library frames have shown the check, however long a busy computer takes to
+           draw them. When they don't come, the script fails (player_ui_test_step_script). */
+        const uint64_t expired = SDL_GetTicks() + 15000u;
+        while (SDL_GetAtomicInt(&s_ui_test_disc_check_frames) < 2) {
+            if (SDL_GetTicks() >= expired) {
+                (void)SDL_SetAtomicInt(&s_ui_test_disc_check_unseen, 1);
+                return;
+            }
             SDL_Delay(1u);
         }
         return;
