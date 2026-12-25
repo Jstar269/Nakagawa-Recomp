@@ -2332,6 +2332,15 @@ class LiveManifestTests(unittest.TestCase):
             {(handler, hex(word)) for handler, word in self.EVIDENCE_WORDS_FROM_ELSEWHERE},
         )
 
+    # Recorded handlers that log one refusal of their own whose code no recording covers. The
+    # limitation of each names it too. Only this sentence may say so, not the rest of the handler.
+    UNMEASURED_REFUSAL_LINES = {
+        "h_AudioOneshotOutput": "sceAudioOneshotOutput refused a buffer that cannot be read, "
+                                "0x%08x (0x%08x, not PSP-measured)",
+        "h_KernelUtilsMt19937Init": "sceKernelUtilsMt19937Init refused a context that cannot be written, "
+                                    "0x%08x (0x%08x, not PSP-measured)",
+    }
+
     def test_a_recorded_handler_does_not_report_itself_as_unmeasured(self) -> None:
         """#2807: a handler reviewed on a PSP recording does not log "not PSP-measured"."""
         bodies: dict[str, str] = {}
@@ -2341,7 +2350,12 @@ class LiveManifestTests(unittest.TestCase):
         for handler, evidence in meta.HANDLER_EVIDENCE.items():
             if any("recorded on a PSP" in item for item in evidence):
                 with self.subTest(handler=handler):
-                    self.assertNotIn("not PSP-measured", re.sub(r'"\s*"', "", bodies.get(handler, "")))
+                    body = re.sub(r'"\s*"', "", bodies.get(handler, ""))
+                    refusal = self.UNMEASURED_REFUSAL_LINES.get(handler)
+                    if refusal:
+                        self.assertEqual(body.count(refusal), 1)
+                        body = body.replace(refusal, "")
+                    self.assertNotIn("not PSP-measured", body)
 
     def _assert_cited_cells_are_manifest_cells(self, evidence: list[str]) -> None:
         """Every `(PSP-ID: cell, cell, prefixN..prefixM)` citation names cells of that oracle record."""
