@@ -15708,14 +15708,19 @@ class NativePlayerUiTests(unittest.TestCase):
     def test_quit_confirmation_keeps_the_windows_size(self) -> None:
         """#5916: the quit box brings the launcher to the front as it is: only a minimized window
         is restored, never a maximized or full-screen one, which would be small afterwards, also
-        after Cancel."""
+        after Cancel. With SR_WINDOW_HIDDEN no box opens, so the question is asked and no window
+        is brought to the front. A run that has it set keeps it: only the hidden half runs then."""
+        env_hides = os.environ.get("SR_WINDOW_HIDDEN", "") not in ("", "0")
         for state, restored in (("minimized", "1"), ("maximized", "0"), ("full-screen", "0")):
-            with self.subTest(window=state):
-                run = self.run_player("library", ("CLOSE",), env_extra={
-                    "NK_UI_TEST_GAME_RUNNING": "TEST00005", "NK_UI_TEST_MESSAGEBOX_FAIL": "1",
-                    "NK_UI_TEST_WINDOW_STATE": state})
-                self.assertEqual(re.findall(r"window_front restored=(\d)", str(run["stdout"])),
-                                 [restored])
+            for hidden in ((True,) if env_hides else (False, True)):
+                with self.subTest(window=state, hidden=hidden):
+                    run = self.run_player("library", ("CLOSE",), env_extra={
+                        "NK_UI_TEST_GAME_RUNNING": "TEST00005", "NK_UI_TEST_MESSAGEBOX_FAIL": "1",
+                        "NK_UI_TEST_WINDOW_STATE": state,
+                        **({"SR_WINDOW_HIDDEN": "1"} if hidden else {})})
+                    self.assertEqual(len(self.quit_dialogs(str(run["stdout"]))), 1, run["stdout"])
+                    self.assertEqual(re.findall(r"window_front restored=(\d)", str(run["stdout"])),
+                                     [] if hidden else [restored])
 
     def test_hidden_window_answers_the_quit_box_with_cancel(self) -> None:
         """SR_WINDOW_HIDDEN (every test and agent run): the quit confirmation opens no box,
