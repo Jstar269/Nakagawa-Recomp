@@ -59168,6 +59168,24 @@ static void test_sas_key_beyond_psp_sas_005(void) {
     (void)sas_key_window(&cpu, &ok);
     expect(ok && (uint16_t)s_sas_key_window[15] == 0xf901u && (uint16_t)s_sas_key_window[28 + 15] == 0xfa01u,
            "sas-key: a VAG set over a playing one is played from its start by the next accepted key-on");
+    /* It brings its own loop: four blocks with an end mark only go back to block 0, not to the place the
+     * first sound marked (block 3), and they do loop. */
+    sas_mix_cell_begin(&cpu);
+    MEM_W8(SAS_MIX_FLAT + 1u, 0x00u);
+    MEM_W8(SAS_MIX_FLAT + 3u * 16u + 1u, 0x06u);
+    MEM_W8(SAS_MIX_STEPS + 1u, 0x00u);
+    MEM_W8(SAS_MIX_STEPS + 3u * 16u + 1u, 0x03u);
+    ok = sas_mix_init(&cpu, 0u) == 0u;
+    cpu.r[4] = SAS_MIX_CORE; cpu.r[5] = 0u; cpu.r[6] = SAS_MIX_FLAT; cpu.r[7] = 32u * 16u; cpu.r[8] = 1u;
+    ok = ok && sr_syscall(&cpu, NID_SAS_MIX_SET_VOICE) == 0u && sas_mix_envelope(&cpu) == 0u &&
+         sas_adsr_key_on(&cpu) == 0u && sas_mix_core(&cpu) == 0u;
+    cpu.r[4] = SAS_MIX_CORE; cpu.r[5] = 0u; cpu.r[6] = SAS_MIX_STEPS; cpu.r[7] = 4u * 16u; cpu.r[8] = 1u;
+    ok = ok && sr_syscall(&cpu, NID_SAS_MIX_SET_VOICE) == 0u &&
+         sas_voice_call(&cpu, NID_SAS_SET_KEY_OFF, SAS_MIX_CORE, 0u) == 0u && sas_adsr_key_on(&cpu) == 0u;
+    (void)sas_key_window(&cpu, &ok);
+    expect(ok && (uint16_t)s_sas_key_window[15] == 0xf901u && (uint16_t)s_sas_key_window[4u * 28u + 15u] == 0xf901u &&
+               (uint16_t)s_sas_key_window[5u * 28u + 15u] == 0xfa01u,
+           "sas-key: the sound that was set for later plays with its own loop");
     /* The first sound runs out: the voice ends as any other, and the key-on after it plays the new one. */
     sas_mix_cell_begin(&cpu);
     ok = sas_mix_init(&cpu, 0u) == 0u;
@@ -59180,6 +59198,20 @@ static void test_sas_key_beyond_psp_sas_005(void) {
     (void)sas_key_window(&cpu, &ok);
     expect(ok && (uint16_t)s_sas_key_window[15] == 0xf901u,
            "sas-key: the first sound plays to its own end, and the key-on after that plays the new one");
+    /* A sound set later still, once the voice is in its release, is the one that plays. */
+    sas_mix_cell_begin(&cpu);
+    ok = sas_mix_init(&cpu, 0u) == 0u && sas_mix_set_voice(&cpu, SAS_MIX_FLAT) == 0u && sas_mix_envelope(&cpu) == 0u &&
+         sas_adsr_key_on(&cpu) == 0u && sas_mix_core(&cpu) == 0u && sas_mix_set_voice(&cpu, SAS_MIX_STEPS) == 0u &&
+         sas_voice_call(&cpu, NID_SAS_SET_KEY_OFF, SAS_MIX_CORE, 0u) == 0u && sas_mix_set_voice(&cpu, SAS_MIX_FLAT) == 0u &&
+         sas_adsr_key_on(&cpu) == 0u;
+    (void)sas_key_window(&cpu, &ok);
+    expect(ok && (uint16_t)s_sas_key_window[15] == SAS_MIX_FULL, "sas-key: the sound set last is the one a key-on plays");
+    /* A VAG over a playing PCM sound is not recorded: the voice stops, as with any other source. */
+    sas_mix_cell_begin(&cpu);
+    ok = sas_mix_init(&cpu, 0u) == 0u && sas_mix_set_voice_pcm(&cpu) == 0u && sas_mix_envelope(&cpu) == 0u &&
+         sas_adsr_key_on(&cpu) == 0u && sas_mix_core(&cpu) == 0u && sas_mix_set_voice(&cpu, SAS_MIX_STEPS) == 0u;
+    ok = ok && sas_key_window(&cpu, &ok) == SAS_KEY_NONE && sas_adsr_key_on(&cpu) == 0u;
+    expect(ok, "sas-key: a VAG set over a playing PCM sound stops the voice");
     /* A key-off before the sound is set: the voice waits for a new key-on. */
     sas_mix_cell_begin(&cpu);
     ok = sas_mix_init(&cpu, 0u) == 0u && sas_mix_envelope(&cpu) == 0u && sas_adsr_key_on(&cpu) == 0u &&
