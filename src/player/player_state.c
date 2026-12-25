@@ -16499,9 +16499,9 @@ static bool player_saves_remove_all(PlayerApp *app, const struct PlayerStick *st
     /* An open stick with units has their backup (player_saves_remove_stick_open), unless none was
        wanted. Folders that were empty have none, and then the messages below name none. */
     const bool made_gone = *deleted > 0u;
-    const char *made_note = made_gone ? " What Nakagawa made for it was already deleted." : "";
+    const char *made_note = made_gone ? " What Nakagawa made for the game was already deleted." : "";
     const char *stayed = made_gone
-        ? "so the saves and the game stayed. What Nakagawa made for it was already deleted."
+        ? "so the saves and the game stayed. What Nakagawa made for the game was already deleted."
         : "so nothing was removed.";
     const char *backup_note =
         folders_backed_up || (backup && unit_count > 0u) ? " A full backup was made first." : "";

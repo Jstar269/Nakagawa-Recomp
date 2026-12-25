@@ -16628,8 +16628,8 @@ static void test_saves_removal_is_all_or_nothing(void) {
                                             sizeof(error)));
     player_saves_test_fail_rename(0u);
     snprintf(expected, sizeof(expected), "\"%s\" couldn't be deleted, so the saves and the game "
-             "stayed. What Nakagawa made for it was already deleted. Close programs that use it "
-             "and try again.", f.saves);
+             "stayed. What Nakagawa made for the game was already deleted. Close programs that use "
+             "it and try again.", f.saves);
     assert(strcmp(error, expected) == 0);
     assert(app->game_count == 2 && !nk_platform_dir_exists(f.package));
     assert(saves_test_has_text(data_bin, "kept bytes") && nk_platform_file_exists(stick_bin));
@@ -17514,6 +17514,8 @@ static void test_saves_on_a_ready_shared_stick(void) {
         snprintf(stayed, sizeof(stayed), " %s %s", NK_UI_STR(REMOVE_SAVES_STICK_SHARED_ONE),
                  NK_UI_STR(REMOVE_SAVES_STICK_UNCLAIMED_ONE));
         assert(strstr(app->removed_notice, stayed) != NULL);
+        /* A homebrew program whose folder isn't known may use one too, so it isn't said for sure (#5918). */
+        assert(strstr(stayed, "1 save stayed on the shared Memory Stick because another game may use it.") != NULL);
     }
     /* The stick's before-remove backup holds the four units the title had there. */
     {
@@ -17724,6 +17726,8 @@ static void test_saves_two_games_use_and_unrecorded_ones(void) {
     /* Removing the second game with its saves leaves the one the first game uses. */
     assert(player_app_remove_game_and_data(s.app, 1, PLAYER_REMOVE_ALSO_SAVES, error,
                                            sizeof(error)));
+    assert(strstr(s.app->removed_notice,
+                  "2 saves stayed on the shared Memory Stick because other games may use them.") != NULL);
     assert(s.app->game_count == 1);
     assert(stick_test_has_text(s.paths.stick, "PSP/SAVEDATA/RMV01305DATA00/DATA.BIN", "other's"));
     stick_test_back_up(s.app, 0, "20261223-100100", backup, sizeof(backup));
@@ -19432,8 +19436,8 @@ static void test_saves_removal_record_rules(void) {
                       ? "The drive didn't confirm the change, so nothing was removed. Check the "
                         "drive, then try again."
                       : "The drive didn't confirm the change, so the saves and the game stayed. What "
-                        "Nakagawa made for it was already deleted. Check the drive, then try "
-                        "again.") == 0);
+                        "Nakagawa made for the game was already deleted. Check the drive, then "
+                        "try again.") == 0);
         assert(stick_test_has_text(own, "DATA.BIN", "first"));
         assert(stick_test_has_text(s.f.memstick, "DATA.BIN", "copied disc"));
         assert(nk_platform_path_missing(marker) && s.app->game_count == 2);
@@ -19939,8 +19943,8 @@ static void test_saves_ready_stick_removal_is_all_or_nothing(void) {
         player_saves_test_fail_rename(0u);
         assert(strncmp(error, "\"SVD02744DATA0", 14) == 0 &&
                strcmp(error + 15, "\" couldn't be deleted, so the saves and the game stayed. What "
-                                  "Nakagawa made for it was already deleted. Close programs that "
-                                  "use it and try again.") == 0);
+                                  "Nakagawa made for the game was already deleted. Close programs "
+                                  "that use it and try again.") == 0);
         assert(stick_test_has_text(s.paths.stick, own_data, "own old"));
         assert(stick_test_has_text(s.paths.stick, new_data, "own new"));
         assert(nk_platform_dir_exists(s.f.memstick) && s.app->game_count == 2);
@@ -20074,7 +20078,7 @@ static void test_saves_ready_stick_removal_counts_the_saves_it_does_not_name(voi
         const char *const end = deleting ? " more couldn't be deleted. Delete it yourself, "
                                            "then remove the game again. A full backup was made "
                                            "first."
-                                         : " more. What Nakagawa made for it was already "
+                                         : " more. What Nakagawa made for the game was already "
                                            "deleted. A full backup was made first.";
         /* "<deep>/saves" has that many characters, in names no longer than a file system takes. */
         size_t used = (size_t)snprintf(deep, sizeof(deep), "%s%c", native_test_get_root(),
