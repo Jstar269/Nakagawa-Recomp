@@ -4415,6 +4415,9 @@ def _package_codegen(st):
     build_environment = _runtime_build_environment(
         instruction_trace=bool(getattr(args, "instruction_trace", False))
     )
+    if not build_environment.get("BUILD_ROOT"):
+        # The user may not be able to write to the program's own folder (#5697).
+        build_environment["BUILD_ROOT"] = str(package_cache.shared_build_root(st.user_root, ROOT))
     speed = getattr(args, "build_speed", None) or _BUILD_SPEED_DEFAULT
     build_environment[_BUILD_SPEED_ENV] = speed
     reporter.log(build_speed_log_line(speed, build_environment.get(_PACKAGE_JOBS_ENV)))
@@ -7465,7 +7468,7 @@ def _disc_check(iso_path: Path, user_root: Path, disc_id: str,
         say = print  # looked up now, so a caller that captures print sees these lines
     try:
         rows = decrypt_tool.decrypt_disc(iso_path, user_root, disc_id,
-                                         lambda: decrypt_tool.find_or_build_tool(ROOT))
+                                         lambda: decrypt_tool.find_or_build_tool(ROOT, user_root))
     except (RuntimeError, OSError, ValueError) as exc:
         say(f"The disc check could not run: {exc}")
         return

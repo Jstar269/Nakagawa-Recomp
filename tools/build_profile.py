@@ -62,6 +62,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import time
 from typing import Mapping
 import uuid
 
@@ -156,6 +157,37 @@ def profile_hashes(
 def profile_hash(payload: dict) -> str:
     encoded = json.dumps(payload, sort_keys=True, separators=(",", ":")).encode("utf-8")
     return hashlib.sha256(encoded).hexdigest()[:20]
+
+
+def put_in_place(path: Path | str, data: bytes) -> None:
+    """Write a file that several builds share: under a name of its own, then renamed in one step.
+
+    A reader finds the old file or the whole new one, never a part of it. Windows refuses to
+    replace a file another process has open. Where that file already holds these bytes, as when
+    two builds make the same font, only its time is renewed, which is what Make looks at;
+    otherwise, or while it can't be read either, the rename is tried again for about two seconds.
+    """
+    path = Path(path)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    temporary = path.with_name(f"{path.name}.{uuid.uuid4().hex}.tmp")
+    try:
+        temporary.write_bytes(data)
+        for attempts_left in range(20, -1, -1):
+            try:
+                os.replace(temporary, path)
+                return
+            except PermissionError:
+                try:
+                    if path.read_bytes() == data:
+                        os.utime(path)
+                        return
+                except OSError:
+                    pass
+                if not attempts_left:
+                    raise
+                time.sleep(0.1)
+    finally:
+        temporary.unlink(missing_ok=True)
 
 
 def record_profile(path: Path, section: str, payload: dict) -> None:

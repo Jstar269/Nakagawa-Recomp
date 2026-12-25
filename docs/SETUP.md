@@ -413,8 +413,8 @@ program, holds nothing you create, so installing and removing it never touches y
 `data` folder beside `nakagawa_player.exe`, so deleting the program folder deletes them. Copy that `data` folder
 somewhere safe before you delete or replace a portable copy.
 
-**Install.** Unpack `nakagawa-recomp-<version>-windows-x64.zip` into a folder of your choice (a read-only folder
-works) and start `bin\nakagawa_player.exe`. On the first start the player asks for a nickname (**Skip** keeps
+**Install.** Unpack `nakagawa-recomp-<version>-windows-x64.zip` into a folder of your choice (a folder you can't
+write to works too: games are built in your data folder) and start `bin\nakagawa_player.exe`. On the first start the player asks for a nickname (**Skip** keeps
 **Player**) and whether to tell you when a newer version is out ([Network use](#network-use)), then opens the
 library; [`FIRST_GAME.md`](FIRST_GAME.md) goes on from there with a demo and your first game. For a Start-menu or Desktop entry, right-click the executable and
 choose **Pin to Start**, or send a shortcut to the Desktop. From a source checkout,
@@ -1294,7 +1294,7 @@ image (`chdman createcd`) stops as `DISC_IMAGE_CHD_CD_UNSUPPORTED`: make it agai
 read with the vendored libchdr ([`third_party/libchdr/`](../third_party/libchdr/PROVENANCE.md)); CSO and ZSO
 are read by the project's own code in `src/core/nk_disc_expand.c`. `python tools/nk_cli.py bringup` and
 `tools/nk_core/iso_inspect.py` take the same files and expand them through the same C code, with the
-`nk_disc_expand` tool that `tools/nk_core/disc_expand_tool.py` builds.
+`nk_disc_expand` tool that `tools/nk_core/disc_expand_tool.py` builds in `<user data>/cache/build-shared/tools/`.
 
 ### User title manifests (`<user data>/manifests`)
 
@@ -1667,7 +1667,7 @@ python tools/nk_doctor.py --scope products `
 
 Doctor reports a missing, incomplete, or stale cache entry and names the changed key component when a current key is available. Cache cleanup protects entries used by installed package variants and retains at most one previous entry and AOT stage per disc.
 
-Builds also share compiled objects. The runtime compiles once for every game, an unchanged rebuild compiles nothing, and the system libraries a disc carries are compiled once for every game that carries the same library. These objects stay in `<user data>/cache/objects/` and `<user data>/cache/shared-libraries/` and are never uploaded or shared. Settings > BUILD TOOLS AND CACHE turns library sharing off and clears its folder. [`RUNTIME_PACKAGING_ARCHITECTURE.md`](RUNTIME_PACKAGING_ARCHITECTURE.md#shared-compiled-objects-1306) has the keys and limits.
+Builds also share compiled objects. The runtime compiles once for every game, an unchanged rebuild compiles nothing, and the system libraries a disc carries are compiled once for every game that carries the same library. These objects stay in `<user data>/cache/objects/` and `<user data>/cache/shared-libraries/` and are never uploaded or shared. Settings > BUILD TOOLS AND CACHE turns library sharing off and clears its folder. The project fonts every built game gets a copy of, the build's SDL3 lookup, and the small tools the Python commands build to decrypt or expand a disc are in `<user data>/cache/build-shared/`, so a game builds when the program's own folder can't be written. You can delete `build-shared` while no build runs; the next build makes it again. (Python keeps compiled copies of the tools in `__pycache__` folders beside them where it can write, and goes on without them where it can't.) [`RUNTIME_PACKAGING_ARCHITECTURE.md`](RUNTIME_PACKAGING_ARCHITECTURE.md#shared-compiled-objects-1306) has the keys and limits.
 
 The GPU renderer keeps a pipeline cache in `<user data>/cache/gegpu/`, one `gegpu-<vendor>-<device>.vkpc` file per graphics card ([#2149](https://github.com/Jstar269/nakagawa-recomp/issues/2149)). It holds the compiled draw states the graphics driver built in earlier runs, so a game's first scenes stutter less on the next start. It changes start-up time only, never a pixel. The file is checked before the driver sees it. A file written for another card, another driver version, another build's shaders, or one that is truncated or damaged is ignored, and the run starts with an empty cache and replaces it at exit. A file that passes the checks is never replaced by less data than it held, so a short run, or a driver that ignores the file, cannot shrink the cache. The log says on one line at start which of these happened. The file is safe to delete at any time, and set `SR_GPU_PIPELINE_CACHE=0` to run without it.
 

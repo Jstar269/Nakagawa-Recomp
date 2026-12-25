@@ -2399,13 +2399,14 @@ class PackageCacheTests(unittest.TestCase):
                 path.write_bytes(relative.encode("utf-8"))
         self.assertEqual(in_four_processes(_build_both_tools, roots), [])
         for root in roots:
-            self.assertEqual(sorted(path.name for path in (root / "build").iterdir()),
-                             ["nk_decrypt_tool", "nk_disc_expand_tool"])
+            # Each tool's folder is named by what the tool is made from (find_or_build_helper_tool).
+            folders = {path.name.rpartition("-")[0]: path for path in (root / "build").iterdir()}
+            self.assertEqual(sorted(folders), ["nk_decrypt", "nk_disc_expand"])
+            self.assertEqual(len(list((root / "build").iterdir())), 2)
             suffix = ".exe" if os.name == "nt" else ""
-            for tool in ("nk_decrypt", "nk_disc_expand"):
+            for tool, folder in folders.items():
                 # No object file stays beside the tool.
-                self.assertEqual({path.name for path in (root / "build" / f"{tool}_tool").iterdir()},
-                                 {".complete", tool + suffix})
+                self.assertEqual({path.name for path in folder.iterdir()}, {tool + suffix})
 
     def test_a_folder_in_use_is_kept_when_whole_and_passed_over_when_not(self) -> None:
         """#5958: Windows refuses to replace a folder or a file that somebody has open."""
@@ -3930,6 +3931,142 @@ class ObjectCacheTests(unittest.TestCase):
         builder = (ROOT / "src" / "player" / "package_builder.c").read_text(encoding="utf-8")
         self.assertIn('if (session->no_shared_libraries) argv[argc++] = "--no-shared-libraries";',
                       builder)
+
+
+class SharedBuildRootTests(unittest.TestCase):
+    """The folder every package build shares the project fonts in (#5697)."""
+
+    def test_the_name_follows_what_the_fonts_are_made_from(self) -> None:
+        with tempfile.TemporaryDirectory() as scratch:
+            program, user = Path(scratch) / "program", Path(scratch) / "user"
+            for name in package_cache.SHARED_BUILD_INPUT_FILES:
+                (program / name).parent.mkdir(parents=True, exist_ok=True)
+                (program / name).write_bytes(b"first")
+            face = program / "assets" / "fonts" / "face.ttf"
+            face.parent.mkdir(parents=True)
+            face.write_bytes(b"first")
+            first = package_cache.shared_build_root(user, program)
+            self.assertEqual(first.parent, user.resolve().joinpath("cache", "build-shared"))
+            self.assertFalse(user.exists(), "naming the folder writes nothing")
+            # Another release: other bytes with an older file time, which Make can't see.
+            for path in (face, program / "tools" / "ttf2pgf.py"):
+                path.write_bytes(b"other")
+                os.utime(path, (1, 1))
+                other = package_cache.shared_build_root(user, program)
+                self.assertNotEqual(other, first)
+                path.write_bytes(b"first")
+                self.assertEqual(package_cache.shared_build_root(user, program), first)
+
+    def test_every_prerequisite_of_a_shared_font_names_the_folder(self) -> None:
+        make = shutil.which("mingw32-make") or shutil.which("make")
+        if make is None:
+            self.skipTest("NOT_RUN: needs GNU Make to read the font rules")
+        with tempfile.TemporaryDirectory(prefix="nk-font-rules-") as scratch:
+            # The rules alone: a stub Makefile, so that nothing is looked up or built.
+            stub = Path(scratch) / "stub.mk"
+            stub.write_text("MAKECMDGOALS := clean-preview\ninclude mk/housekeeping.mk\n", encoding="utf-8")
+            listed = subprocess.run([make, "-pnq", "-f", str(stub), "project-fonts",
+                                     f"BUILD_ROOT={Path(scratch).as_posix()}"], cwd=ROOT,
+                                    capture_output=True, text=True, errors="replace").stdout
+        fonts = re.findall(r"(?m)^.*/project-font/\S+\.pgf: (.+)$", listed)
+        self.assertEqual(len(fonts), 18, listed[-2000:])
+        for prerequisite in {name for font in fonts for name in font.split()}:
+            self.assertTrue(
+                prerequisite in package_cache.SHARED_BUILD_INPUT_FILES
+                or any(prerequisite.startswith(f"{directory}/")
+                       for directory in package_cache.SHARED_BUILD_INPUT_DIRECTORIES),
+                f"shared_build_root does not cover {prerequisite}")
+
+    def test_the_folder_is_no_part_of_the_package_key(self) -> None:
+        manifest_path = ROOT / "assets" / "titles" / "synthetic.json"
+        manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+        identity = package_cache.build_title_input_identity(
+            manifest=manifest, executable_name="synthetic.elf", executable_sha256="a" * 64, modules=[])
+        keys = []
+        with mock.patch.object(package_cache, "compiler_identity", return_value="gcc:fixture"), \
+                mock.patch.object(package_cache, "compiler_target", return_value="fixture"):
+            for root in ({}, {"BUILD_ROOT": "/one"}, {"BUILD_ROOT": "/two"}):
+                environment = {k: v for k, v in os.environ.items() if k != "BUILD_ROOT"} | root
+                with mock.patch.dict(os.environ, environment, clear=True):
+                    keys.append(nk_cli._current_package_cache_key(
+                        manifest, manifest_path, "a" * 64, None, None, identity, target="host"))
+        self.assertEqual(keys[0], keys[1])
+        self.assertEqual(keys[1], keys[2])
+
+
+class HelperToolTests(unittest.TestCase):
+    """nk_decrypt and nk_disc_expand, built for the Python tools (#5697)."""
+
+    def setUp(self) -> None:
+        scratch = tempfile.TemporaryDirectory()
+        self.addCleanup(scratch.cleanup)
+        self.program = Path(scratch.name).resolve() / "program"
+        self.user = Path(scratch.name).resolve() / "user"
+        self.tools = self.user / "cache" / "build-shared" / "tools"
+        self.builds = 0
+
+    def find(self, key: str = "a" * 64, user: Path | None = None, content: bytes = b"tool") -> Path:
+        def build(work: Path, out: Path) -> None:
+            self.builds += 1
+            (work / "part.o").write_bytes(b"object")
+            out.write_bytes(content[:1])
+            # Half written: nobody may find it under a tool's name.
+            self.assertEqual(self.finished(), self.before)
+            out.write_bytes(content)
+
+        self.before = self.finished()
+        return package_cache.find_or_build_helper_tool("nk_tool", key, self.program, user, build)
+
+    def finished(self) -> list[Path]:
+        return sorted(path for path in self.tools.glob("*/*") if path.is_file())
+
+    def test_a_tool_is_built_once_in_the_data_folder_and_appears_whole(self) -> None:
+        tool = self.find(user=self.user)
+        self.assertEqual(tool.parent.parent, self.tools)
+        self.assertEqual(tool.read_bytes(), b"tool")
+        self.assertEqual(self.find(user=self.user), tool)
+        self.assertEqual(self.builds, 1)
+        self.assertEqual(list(self.tools.glob("*/*")), [tool], "only the finished tool stays")
+        self.assertFalse(self.program.exists())
+        # Other sources make another tool; the first may still be running.
+        other = self.find("b" * 64, self.user)
+        self.assertNotEqual(other, tool)
+        self.assertEqual(self.finished(), sorted([tool, other]))
+
+    def test_a_tool_the_program_already_has_is_used(self) -> None:
+        tool = self.find()
+        self.assertEqual(tool.parent.parent, self.program / "build")
+        self.assertEqual(self.find(user=self.user), tool)
+        self.assertEqual(self.builds, 1)
+        self.assertFalse(self.user.exists())
+
+    def test_a_failed_build_leaves_nothing(self) -> None:
+        def build(work: Path, out: Path) -> None:
+            out.write_bytes(b"half")
+            raise RuntimeError("compiler failed")
+
+        with self.assertRaisesRegex(RuntimeError, "compiler failed"):
+            package_cache.find_or_build_helper_tool("nk_tool", "a" * 64, self.program, self.user, build)
+        self.assertEqual(list(self.tools.glob("*/*")), [])
+
+    def test_a_refused_rename_takes_the_other_commands_tool_or_tries_again(self) -> None:
+        """Windows refuses to replace a running program, and to rename a file a scanner holds."""
+        replace = os.replace
+
+        def another_was_first(source, target):
+            Path(target).write_bytes(b"theirs")
+            raise PermissionError
+
+        with mock.patch.object(package_cache.os, "replace", side_effect=another_was_first):
+            self.assertEqual(self.find(user=self.user).read_bytes(), b"theirs")
+        with mock.patch.object(package_cache.time, "sleep"):
+            with mock.patch.object(package_cache.os, "replace",
+                                   side_effect=[PermissionError, mock.DEFAULT], wraps=replace):
+                self.assertEqual(self.find("b" * 64, self.user).read_bytes(), b"tool")
+            with mock.patch.object(package_cache.os, "replace", side_effect=PermissionError):
+                with self.assertRaises(PermissionError):
+                    self.find("c" * 64, self.user)
+        self.assertEqual(len(list(self.tools.glob("*/*"))), 2)
 
 
 class PackageOptimizationTests(unittest.TestCase):

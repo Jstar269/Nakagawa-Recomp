@@ -299,7 +299,7 @@ class TestProjectFontPackageContents(unittest.TestCase):
         rule = makefile.split("define PROJECT_FALLBACK_FONT_RULE", 1)[1].split("endef", 1)[0]
         # The licence copy is the first source's licence text and then the fallback's.
         self.assertIn("('$(5)', '$(12)')", rule)
-        self.assertIn("-OFL.txt').write_text('$(13):", rule)
+        self.assertIn("-OFL.txt', ('$(13):", rule)
         self.assertIn("$(14) (the characters $(13) lacks)", rule)
         self.assertIn("$(LIBERATION)/OFL.txt,Geist,Liberation Sans)", makefile)
         japanese = makefile.split("$(PROJECT_FONT_GENERATED_DIR)/nkjpn.pgf:", 1)[1].split("\n$(eval", 1)[0]

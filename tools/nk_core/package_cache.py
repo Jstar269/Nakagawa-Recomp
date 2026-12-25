@@ -2626,6 +2626,77 @@ _DEPENDENCY_OPTIONS = frozenset({"-M", "-MM", "-MD", "-MMD", "-MP", "-MG"})
 _DEPENDENCY_VALUE_OPTIONS = frozenset({"-MF", "-MT", "-MQ"})
 
 
+# What the shared project fonts are made from (the prerequisites of mk/housekeeping.mk's font
+# rules): these folders and files name the folder a package build shares them in.
+SHARED_BUILD_ROOT_PARTS = ("cache", "build-shared")
+SHARED_BUILD_INPUT_DIRECTORIES = ("assets/fonts", "tests/fixtures/fonts")
+SHARED_BUILD_INPUT_FILES = ("docs/cleanroom/PGF_CONVERTER_SPEC.md", "mk/housekeeping.mk",
+                            "tools/pgf_writer.py", "tools/ttf2pgf.py")
+
+
+def shared_build_root(user_data_root: Path | str, repository_root: Path | str) -> Path:
+    """Make's ``BUILD_ROOT`` for package builds: a folder in the player's data folder (#5697).
+
+    Make keeps there what every game's build shares, the project fonts and the SDL3 lookup, so
+    Make writes nothing below the program's own folder. The name is a digest of the bytes the
+    fonts are made from. Make compares file times only, and a newer release's files can be older
+    than the fonts an earlier release made, so each release with other fonts gets its own folder.
+    It is no part of the package cache key.
+    """
+    repository = Path(repository_root)
+    files = [repository / name for name in SHARED_BUILD_INPUT_FILES]
+    for directory in SHARED_BUILD_INPUT_DIRECTORIES:
+        files.extend(path for path in (repository / directory).rglob("*") if path.is_file())
+    digest = hashlib.sha256()
+    for relative, path in sorted((path.relative_to(repository).as_posix(), path) for path in files):
+        digest.update(relative.encode("utf-8") + b"\0" + sha256_file(path).encode("ascii") + b"\0")
+    root = Path(user_data_root).expanduser().resolve(strict=False)
+    return root.joinpath(*SHARED_BUILD_ROOT_PARTS, f"fonts-{digest.hexdigest()[:32]}")
+
+
+def find_or_build_helper_tool(name: str, key: str, repository_root: Path | str,
+                              user_data_root: Path | str | None,
+                              build: Callable[[Path, Path], None]) -> Path:
+    """A small C program the Python tools run, ``nk_decrypt`` or ``nk_disc_expand``, built once.
+
+    It is built in the player's data folder, as the user may not be able to write to the program's
+    own (#5697). One already in the program's ``build`` folder is used from there; without a data
+    folder, as in the tests, it is built there. ``key`` is a digest of what the tool is made from
+    and names its folder, so a tool found there is the finished one. ``build`` gets an empty
+    folder for its own files and the path to write the tool to. Only the finished tool is renamed
+    into place, so two commands that build it at once never start half of one.
+    """
+    place = Path(f"{name}-{key[:32]}", name + (".exe" if os.name == "nt" else ""))
+    tool = Path(repository_root) / "build" / place
+    if tool.is_file():
+        return tool
+    if user_data_root is not None:
+        root = Path(user_data_root).expanduser().resolve(strict=False)
+        tool = root.joinpath(*SHARED_BUILD_ROOT_PARTS, "tools", place)
+        if tool.is_file():
+            return tool
+    tool.parent.mkdir(parents=True, exist_ok=True)
+    with tempfile.TemporaryDirectory(prefix="making-", dir=tool.parent,
+                                     ignore_cleanup_errors=True) as staging:
+        # The compiler's linker can't read every folder name on Windows (#5618).
+        work = plain_names.NAMES.name(Path(staging))
+        built = work / tool.name
+        build(work, built)
+        for attempts_left in range(20, -1, -1):
+            try:
+                os.replace(built, tool)
+                break
+            except PermissionError:
+                # Windows: another command put the same tool there and runs it, or a scanner
+                # still holds the new file.
+                if tool.is_file():
+                    break
+                if not attempts_left:
+                    raise
+                time.sleep(0.1)
+    return tool
+
+
 def object_cache_root(user_data_root: Path | str) -> Path:
     root = Path(user_data_root).expanduser().resolve(strict=False)
     return root.joinpath(*OBJECT_CACHE_ROOT_PARTS)

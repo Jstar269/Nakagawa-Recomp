@@ -1683,7 +1683,10 @@ class TestProductionSmokePackage(unittest.TestCase):
         self.assertNotRegex(result.stderr, r"#[0-9]+")
         self.assertNotIn("key file", result.stderr)
         self.assertNotIn("automatic decryption is in the works", result.stderr.lower())
-        self.assertFalse((user_root / "cache").exists())
+        # Nothing of the game is cached: at most the decryption tool the disc check built (#5697).
+        cached = {path.relative_to(user_root / "cache").parts[:2] + (path.stem,)
+                  for path in (user_root / "cache").rglob("*") if path.is_file()}
+        self.assertLessEqual(cached, {("build-shared", "tools", "nk_decrypt")})
 
     def test_library_cli_extracts_plaintext_elf_before_named_build_boundary(self):
         required = ("mingw32-make", "gcc", "pwsh")

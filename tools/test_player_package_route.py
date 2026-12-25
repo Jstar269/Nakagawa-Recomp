@@ -63,6 +63,7 @@ import nk_cli  # noqa: E402
 import nk_powershell  # noqa: E402
 import scratch_dir  # noqa: E402
 from test_build_truth import _class_scratch_build_root  # noqa: E402
+from test_relocated_clone import copy_tracked_tree  # noqa: E402
 from test_nk_core import launcher_c_source, launcher_english_catalog  # noqa: E402
 from nk_core import package_cache  # noqa: E402
 from nk_core import prereq_fetcher  # noqa: E402
@@ -1871,6 +1872,118 @@ def shown_window_frames(events: str, package_dir: Path, frame_count: int) -> lis
     if frames[0] != 0:
         raise RuntimeError(f"the first accepted present must show guest frame 0, saw {frames[0]}")
     return frames
+
+
+class TestReadOnlyProgram(unittest.TestCase):
+    """#5697: a game builds when the user can't write to the program's own folder."""
+
+    def setUp(self) -> None:
+        if os.name == "nt":
+            self.skipTest("NOT_RUN: the test takes POSIX write permissions away")
+        if os.geteuid() == 0:
+            self.skipTest("NOT_RUN: root writes to a read-only folder; run this as an ordinary user")
+        missing = [name for name in ("make", "gcc", "git") if not shutil.which(name)]
+        if missing:
+            self.skipTest("TOOLCHAIN_MISSING: needs " + ", ".join(missing) + " on PATH")
+        temporary = scratch_dir.TemporaryDirectory(prefix="nk-read-only-")
+        self.addCleanup(temporary.cleanup)
+        self.root = Path(temporary.name).resolve()
+        self.program = self.root / "program"
+        copy_tracked_tree(ROOT, self.program)
+        # A bare instance of the route's case, for its fixture: the guest, its disc and library.
+        self.route = TestPlayerPackageRoute(
+            "test_homebrew_finds_its_own_files_in_its_memory_stick_folder")
+        self.route.root = self.root
+        self.route.fixture_dir = self.root / "fixture"
+        self.user_root = self.route.user_root = self.root / "user"
+        self.user_root.mkdir()
+        self.manifest = self.route.generate_fixture()
+        self.environment = {name: value for name, value in os.environ.items()
+                            if name not in ("BUILD_ROOT", "BUILD_DIR", "NK_BUILD_ROOT")}
+        self.environment["PYTHON"] = sys.executable
+        self.addCleanup(self._set_writable, True)
+        self._set_writable(False)
+        with self.assertRaises(PermissionError):
+            (self.program / "build").mkdir()
+        self.before = self._program_files()
+
+    def _set_writable(self, writable: bool) -> None:
+        for folder, _folders, names in os.walk(self.program):
+            for path in (Path(folder), *(Path(folder) / name for name in names)):
+                mode = path.stat().st_mode
+                path.chmod(mode | 0o200 if writable else mode & ~0o222)
+
+    def _program_files(self) -> dict[str, tuple[int, int]]:
+        return {path.relative_to(self.program).as_posix():
+                (path.stat().st_size, path.stat().st_mtime_ns) for path in self.program.rglob("*")}
+
+    def test_the_code_is_generated_beside_a_program_that_never_changes(self) -> None:
+        """The generation half, which needs no SDL3: Make stopped here while reading its files."""
+        guest = self.root / "guest.elf"
+        guest.write_bytes(self.route.executable_bytes)
+        modules = self.root / "modules"
+        modules.mkdir()
+        (modules / "fixture.prx").write_bytes(self.route.module_bytes)
+        manifest = self.root / "manifest.json"
+        manifest.write_text(json.dumps(self.manifest), encoding="utf-8")
+        shared = package_cache.shared_build_root(self.user_root, self.program)
+        self.environment["BUILD_ROOT"] = str(shared)
+        stage = self.root / "stage"
+        completed = subprocess.run(
+            [sys.executable, str(self.program / "tools" / "title_codegen_plan.py"), str(manifest),
+             "--package", "--aot-stage", "--game-elf", str(guest), "--module-dir", str(modules),
+             "--output-dir", str(stage), "--python-command", sys.executable],
+            cwd=self.program, env=self.environment, capture_output=True, text=True, timeout=600,
+        )
+        self.assertEqual(completed.returncode, 0, (completed.stdout + completed.stderr)[-4000:])
+        self.assertTrue(list(stage.glob("*_recomp*.c")))
+        self.assertTrue((shared / ".sdl3-discovery.mk").is_file())
+        self.assertEqual(self._program_files(), self.before)
+
+    def test_an_encrypted_compressed_disc_is_read_beside_a_program_that_never_changes(self) -> None:
+        """The Python tools build a small C program each to expand and to decrypt a disc."""
+        plain = self.root / "sealed.iso"
+        create_test_iso_with_executables(
+            plain, seal_with_builtin_table(self.route.executable_bytes), disc_id=DISC_ID)
+        disc = self.root / "sealed.cso"
+        disc.write_bytes(COMPRESSED_BUILDERS["cso"](plain.read_bytes()))
+        completed = subprocess.run(
+            [sys.executable, str(self.program / "tools" / "nk_cli.py"), "inspect", str(disc),
+             "--root", str(self.user_root)],
+            cwd=self.program, env=self.environment, capture_output=True, text=True, timeout=600,
+        )
+        output = (completed.stdout + completed.stderr)[-4000:]
+        # 2: read to the end, and the synthetic disc is not in the title list.
+        self.assertEqual(completed.returncode, 2, output)
+        self.assertIn("The disc check decrypted 1 of 1 encrypted file(s)", output)
+        decrypted = decrypted_module_dir(self.user_root, DISC_ID)
+        assert decrypted is not None
+        self.assertEqual((decrypted / "EBOOT.elf").read_bytes(), self.route.executable_bytes)
+        tools = self.user_root / "cache" / "build-shared" / "tools"
+        self.assertEqual(sorted(path.name for path in tools.rglob("*") if path.is_file()),
+                         ["nk_decrypt", "nk_disc_expand"])
+        self.assertEqual(self._program_files(), self.before)
+
+    def test_a_game_builds_from_a_program_that_never_changes(self) -> None:
+        import nk_doctor_checks
+        gap = nk_doctor_checks.linux_build_library_gaps(self.environment, make_command="make")
+        if gap is not None:
+            self.skipTest(f"NOT_RUN: a whole build needs SDL3 and Vulkan: {gap}")
+        # As most discs are: the program is encrypted, and the build decrypts it.
+        create_test_iso_with_modules(
+            self.route.iso_path, seal_with_builtin_table(self.route.executable_bytes),
+            sysdir_modules={}, usrdir_modules={"fixture.prx": self.route.module_bytes},
+            disc_id=DISC_ID)
+        completed = subprocess.run(
+            [sys.executable, str(self.program / "tools" / "nk_cli.py"), "build-package", DISC_ID,
+             "--user-data-root", str(self.user_root)],
+            cwd=self.program, env=self.environment, capture_output=True, text=True, timeout=1800,
+        )
+        self.assertEqual(completed.returncode, 0, (completed.stdout + completed.stderr)[-4000:])
+        package = self.user_root / "packages" / DISC_ID
+        self.assertTrue((package / "package.json").is_file())
+        self.assertTrue((package / "font" / "nkjpn.pgf").is_file())
+        self.assertEqual(self._program_files(), self.before)
 
 
 class TestShownWindowEvidence(unittest.TestCase):

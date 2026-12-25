@@ -38,6 +38,7 @@ from nk_doctor_core import (
     _validate_iso,
     _validate_pe_x64,
 )
+from build_profile import put_in_place
 from vulkan_sdk import VulkanSdkError, discover_vulkan_sdk
 
 
@@ -1579,7 +1580,7 @@ def write_sdl3_make_fragment(path: str, explicit: str | None = None,
     out.parent.mkdir(parents=True, exist_ok=True)
     text = sdl3_make_fragment(explicit, compiler)
     if not out.is_file() or out.read_text(encoding="utf-8") != text:
-        out.write_text(text, encoding="utf-8")
+        put_in_place(out, text.encode("utf-8"))
 
 
 def build_discovery_make_fragment(
@@ -1622,7 +1623,7 @@ def write_build_discovery_make_fragment(
         discover_vulkan=discover_vulkan,
     )
     if not out.is_file() or out.read_text(encoding="utf-8") != text:
-        out.write_text(text, encoding="utf-8")
+        put_in_place(out, text.encode("utf-8"))
 
 
 def check_toolchain(

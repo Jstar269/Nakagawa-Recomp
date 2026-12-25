@@ -4,7 +4,7 @@
 """Build helper for the ``nk_decrypt`` command-line boundary (issue #295).
 
 Compiles the portable C99 decryption engine under ``src/core`` into a
-cached helper binary under ``build/`` that the Python tooling and the
+cached helper binary (``package_cache.find_or_build_helper_tool``) that the Python tooling and the
 test suite invoke. Game decryption refuses firmware before any key lookup.
 Tests may replace the built-in game tables with a synthetic key file.
 The separate Experimental psar-fonts command needs the native font reader
@@ -60,16 +60,18 @@ def _compiler() -> Optional[str]:
     return os.environ.get("CC") or shutil.which("gcc") or shutil.which("cc")
 
 
-def find_or_build_tool(root: Union[Path, str]) -> Path:
-    """Return the built ``nk_decrypt`` binary, building or refreshing it when sources change."""
+def find_or_build_tool(root: Union[Path, str],
+                       user_data_root: Union[Path, str, None] = None) -> Path:
+    """Return the built ``nk_decrypt`` binary, building it when its sources change.
+
+    It is built below ``user_data_root``, or in ``root``'s ``build`` folder without one.
+    """
     # The assembler and the linker it calls can't read every folder name on Windows (#5618).
     plain_names.use_for_tools()
     root = plain_names.NAMES.name(Path(root))
     cc = _compiler()
     if not cc:
         raise RuntimeError("no C compiler found (set CC or put gcc on PATH)")
-    suffix = ".exe" if os.name == "nt" else ""
-    name = f"nk_decrypt{suffix}"
 
     digest = hashlib.sha256()
     digest.update(plain_names.real_names(cc).encode("utf-8"))
@@ -85,19 +87,19 @@ def find_or_build_tool(root: Union[Path, str]) -> Path:
         digest.update(rel.encode("utf-8"))
         digest.update(header.read_bytes())
 
-    def build(folder: Path) -> None:
+    def build(_work: Path, out: Path) -> None:
         cmd = [cc, "-std=c99", "-O2", "-Wall", "-Wextra", "-I", str(root / "src" / "core")]
         cmd.extend(str(root / rel) for rel in CLI_SOURCES)
         cmd.extend(HOST_LIBS)
-        cmd.extend(["-o", str(folder / name)])
+        cmd.extend(["-o", str(out)])
         proc = subprocess.run(cmd, capture_output=True, text=True, errors="replace")
         if proc.returncode != 0:
             raise RuntimeError(
                 "failed to build nk_decrypt (built-in decryption boundary):\n" + proc.stdout + proc.stderr
             )
 
-    return package_cache.make_folder_once(
-        root / "build" / "nk_decrypt_tool", build, digest.hexdigest()) / name
+    return package_cache.find_or_build_helper_tool(
+        "nk_decrypt", digest.hexdigest(), root, user_data_root, build)
 
 
 #: nk_decrypt's exit codes and the status word each one prints (print_diagnostic in

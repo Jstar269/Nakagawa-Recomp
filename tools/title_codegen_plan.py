@@ -1379,6 +1379,13 @@ def _promote_package(build_workspace: Path, destination: Path) -> None:
             shutil.rmtree(staging_dir, ignore_errors=True)
 
 
+def _make_safe_shared_root(shared: Path) -> Path:
+    """The caller's ``BUILD_ROOT`` under a name Make can take, found as for the output folder."""
+    if not _make_unsafe(shared.as_posix()):
+        return shared
+    return _resolve_make_safe_build_root(shared) / shared.name
+
+
 def _require_file(path: Path, label: str) -> None:
     if not path.is_file():
         raise PackageRouteError("PACKAGE_INPUT_MISSING", f"{label} is not a file")
@@ -2756,6 +2763,11 @@ def build_package(
         import enhancement_package
         import nk_powershell
         build_environment = nk_powershell.powershell_env(os.environ)
+        # nk_cli names a folder in the player's data folder (package_cache.shared_build_root). A
+        # planner run without one, or with a relative one, keeps the Makefile's own reading.
+        shared_root = Path(build_environment.get("BUILD_ROOT", ""))
+        if shared_root.is_absolute():
+            build_environment["BUILD_ROOT"] = _make_safe_shared_root(shared_root).as_posix()
         codegen_user_args = user_codegen_args
         # The AOT cache key already binds this independently verified title input identity.
         if title_input_identity_file is not None:
