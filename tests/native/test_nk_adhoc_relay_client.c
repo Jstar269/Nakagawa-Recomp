@@ -1044,6 +1044,25 @@ static void test_room_rule_reconnect(void) {
     trio_stop(r);
 }
 
+/* A login starts afresh: who was hidden in the last session's room is not hidden before a room is asked
+ * for, so what the game sends then goes out.
+ * MUTANT: rc_login keeps the last room's players (room_forget). */
+static void test_room_rule_login_forgets_the_last_room(void) {
+    Trio *r = trio_start(&k_ours, &k_newer, &k_ours);
+    trio_join(r, 0);
+    trio_join(r, 1);
+    CHECK(trio_in_hiding(r, 1, 0u, NK_ROOM_OTHER_BUILD) && trio_apart(r, 0, 1), "another build is hidden");
+    for (int i = 0; i < 2; i++) {
+        r->t[i]->ops->logout(r->t[i]);
+        trio_spin(r);
+        CHECK(r->t[i]->ops->login(r->t[i], r->mac[i], "Again", "ULUS10391") == NK_NET_OK, "player %d is back", i);
+        r->pdp[i] = r->t[i]->ops->pdp_open(r->t[i], 0x1000u);
+        trio_spin(r);
+    }
+    CHECK(trio_data(r, 1, 0) && trio_data(r, 0, 1), "after a new login nobody of the last room is hidden");
+    trio_stop(r);
+}
+
 /* A PPSSPP server names players by IP address, so two at one address share a peer id. A leave of the
  * hidden one must not take the visible one along, nor open the hidden one's traffic. */
 static void test_room_rule_shared_peer_id(void) {
@@ -2330,6 +2349,7 @@ int main(void) {
     test_room_rule_streams_wait_for_the_answer();
     test_room_rule_join_given_up();
     test_room_rule_reconnect();
+    test_room_rule_login_forgets_the_last_room();
     test_room_rule_shared_peer_id();
     test_room_rule_server_that_cuts_the_field();
     test_room_rule_crowded_room();
