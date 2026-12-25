@@ -21191,7 +21191,8 @@ static const OvoPlace k_ovo_place[OVO_PLACES] = {
 #define OVO_STEPS 9
 #define OVO_SHOWS 3
 typedef struct { char op; uint8_t k; int16_t x, y, w, h; uint8_t c, src; int16_t sx, sy; } OvoStep;
-typedef struct { const char *name; OvoStep steps[OVO_STEPS]; } OvoCell;
+/* `m_only`: the pixels of M alone are compared at the end. */
+typedef struct { const char *name; OvoStep steps[OVO_STEPS]; int m_only; } OvoCell;
 typedef struct { uint32_t *shown[OVO_SHOWS], *vram; int shows; } OvoRun;
 
 static uint32_t ovo_at(uint8_t k, int x, int y) {
@@ -21419,6 +21420,22 @@ static int coherence_run_overlap_order(void) {
                                 { 't', OVO_M, 100, 100, 40, 20, 0, OVO_Z, 0, 0 } } },
         { "depth-store", { { 'd', OVO_P, 200, 10, 8, 8, 2, 0, 0, 0 }, { 'w', OVO_P, 20, 20, 0, 0, 3, 0, 0, 0 },
                            { 'z', OVO_Z, 0, 0, 512, 272, 9, 0, 0, 0 }, { 't', OVO_M, 100, 100, 40, 20, 0, OVO_Z, 0, 0 } } },
+        /* a store, or A's write-back, after the depth, of bytes that the texture does not read */
+        { "depth-then-store", { { 'd', OVO_P, 200, 10, 8, 8, 2, 0, 0, 0 }, { 'z', OVO_Z, 0, 0, 512, 272, 9, 0, 0, 0 },
+                                { 'w', OVO_P, 20, 20, 0, 0, 3, 0, 0, 0 }, { 't', OVO_M, 100, 100, 40, 20, 0, OVO_Z, 0, 0 } } },
+        { "depth-then-write-back", { { 'd', OVO_P, 200, 10, 8, 8, 2, 0, 0, 0 }, { 'z', OVO_Z, 0, 0, 512, 272, 9, 0, 0, 0 },
+                                     { 'd', OVO_A, 10, 34, 8, 8, 1, 0, 0, 0 }, { 'r', OVO_A, 12, 36, 0, 0, 0, 0, 0, 0 },
+                                     { 't', OVO_M, 100, 100, 40, 20, 0, OVO_Z, 0, 0 } } },
+        /* the depth drawn over pixels that A's write-back brought to P: the depth is the newer */
+        { "colour-then-depth", { { 'd', OVO_P, 200, 10, 8, 8, 2, 0, 0, 0 }, { 'd', OVO_A, 0, 120, 128, 160, 1, 0, 0, 0 },
+                                 { 'r', OVO_A, 12, 122, 0, 0, 0, 0, 0, 0 }, { 'z', OVO_Z, 0, 0, 512, 272, 9, 0, 0, 0 },
+                                 { 't', OVO_M, 100, 100, 40, 20, 0, OVO_Z, 0, 0 } } },
+        /* A drawn over the depth that the texture reads, and written back into P: the colour is the newer.
+         * M alone: the depth, written back last, covers A's pixels in VRAM, as before #5936 */
+        { "depth-then-colour", { { 'd', OVO_P, 200, 10, 8, 8, 2, 0, 0, 0 }, { 'd', OVO_A, 28, 128, 8, 8, 3, 0, 0, 0 },
+                                 { 'z', OVO_Z, 0, 0, 512, 272, 9, 0, 0, 0 }, { 'd', OVO_A, 0, 120, 128, 160, 1, 0, 0, 0 },
+                                 { 'r', OVO_A, 12, 122, 0, 0, 0, 0, 0, 0 },
+                                 { 't', OVO_M, 100, 100, 40, 20, 0, OVO_Z, 0, 0 } }, 1 },
     };
     uint32_t *mem = (uint32_t *)malloc(2u * (OVO_SHOWS * DRAW_W * FB_H * 4u + (size_t)GEGPU_VRAM_BYTES));
     if (!mem) return 0;
@@ -21433,17 +21450,19 @@ static int coherence_run_overlap_order(void) {
     int ok = 1;
     for (size_t c = 0; c < sizeof cells / sizeof cells[0]; c++) {
         unsigned bad = 0;
+        const uint32_t from = cells[c].m_only ? k_ovo_place[OVO_M].fba / 4u : 0u;
+        const uint32_t words = cells[c].m_only ? 512u * FB_H : GEGPU_VRAM_BYTES / 4u;
         const int ran = ovo_run(&cells[c], 0, &run[0]) && ovo_run(&cells[c], 1, &run[1]);
         for (int i = 0; ran && i < run[0].shows; i++)
             bad += ovo_differ(cells[c].name, "shown picture", i + 1, run[1].shown[i], run[0].shown[i], DRAW_W * FB_H, DRAW_W);
-        if (ran) bad += ovo_differ(cells[c].name, "VRAM as words of", 512, run[1].vram, run[0].vram, GEGPU_VRAM_BYTES / 4u, 512u);
+        if (ran) bad += ovo_differ(cells[c].name, "VRAM as words of", 512, run[1].vram + from, run[0].vram + from, words, 512u);
         if (!ran || bad) {
             fprintf(stderr, "gpu coherence selftest [overlap-order %s]: FAIL %u pixels are not ge.c's (scale %d)\n",
                     cells[c].name, bad, s_scale);
             ok = 0;
         } else {
-            printf("gpu coherence selftest: PASS overlap-order %s %d shown pictures and all of VRAM are ge.c's\n",
-                   cells[c].name, run[0].shows);
+            printf("gpu coherence selftest: PASS overlap-order %s %d shown pictures and %s are ge.c's\n",
+                   cells[c].name, run[0].shows, cells[c].m_only ? "the sprite" : "all of VRAM");
         }
     }
     free(mem);
