@@ -1250,6 +1250,8 @@
     "tests/fixtures/fonts/notosansjp/PIN.json",
     "tests/fixtures/homebrew_corpus/PROVENANCE.md",
     "tests/fixtures/homebrew_corpus/corpus.json",
+    "tests/fixtures/homebrew_corpus/sdl-rect/Makefile",
+    "tests/fixtures/homebrew_corpus/sdl-rect/main.c",
     "tests/fixtures/homebrew_view/Makefile",
     "tests/fixtures/homebrew_view/main.c",
     "tests/fixtures/mp3_tone/generate.py",
