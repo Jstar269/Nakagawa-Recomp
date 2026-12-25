@@ -4221,11 +4221,9 @@ static int target_prepare_present(Target *t) {
     return 1;
 }
 
-/* Fill the target's color image from guest VRAM (creation / CPU-dirty reacquire), once the depth that a
- * VRAM access left owed there is in it (depth_finish_partial).
+/* Fill the target's color image from guest VRAM (creation / CPU-dirty reacquire).
  * At scale > 1 each guest pixel is replicated into its scale x scale device cell. */
 static int target_upload(Target *t) {
-    if (!depth_finish_partial(0x04000000u + t->fba, (uint32_t)tgt_span_bytes(t), NULL)) return 0;
     GeGpuFbDescriptor desc = target_descriptor(t->fba, t->stride, t->fmt);
     GeGpuFbSpan guest_span;
     const char *why = NULL;

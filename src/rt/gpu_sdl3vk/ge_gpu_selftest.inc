@@ -10833,6 +10833,22 @@ static int coherence_run_depth_partial_order(void) {
         const SdaStep s[3] = { older, newer, soft };
         ok = sda_compare("depth-order-soft-older", s, 3) && ok;
     }
+    {   /* and ge.c draws depth into it, away from the other's rows, which must keep the newer depth */
+        SdaStep older = depth, newer = depth, soft = depth;
+        older.x1 = 100;
+        older.z = 0x1111u;
+        newer.zbp = inner;
+        newer.y1 = 60;
+        newer.z = 0x2222u;
+        soft.x0 = 4;
+        soft.y0 = 4;
+        soft.x1 = 20;
+        soft.y1 = 20;
+        soft.z = 0x3333u;
+        soft.how = SDA_SOFT;
+        const SdaStep s[3] = { older, newer, soft };
+        ok = sda_compare("depth-order-soft-over-older", s, 3) && ok;
+    }
     {   /* a depth buffer is loaded for the first time over pixels a target still owes: making the new target
          * writes them back, and the depth is loaded after that. Its columns past 480 are not drawn. */
         const SdaStep owing = { .fbp = SDA_Z + 0x30000u, .fmt = 3u, .zbp = 0x04190000u, .test = SDA_ALWAYS, .x1 = 480,
@@ -10866,6 +10882,27 @@ static int coherence_run_depth_partial_order(void) {
         s[3] = (SdaStep){ .fbp = SDA_C, .fmt = 3u, .zbp = 0x04190000u, .test = SDA_ALWAYS, .x1 = 256, .y1 = 128,
                           .color = 0xFFFFFFFFu, .tex = made.fbp };
         ok = sda_compare("depth-order-target-sampled", s, 4) && ok;
+    }
+    {   /* the same with depth still queued when the target is drawn again: submitted first, it would make the
+         * rows the load left look like depth that no access has seen */
+        const SdaStep made = { .fbp = SDA_Z + 0x10000u, .zbp = 0x04190000u, .test = SDA_ALWAYS, .write = 1, .x0 = 46,
+                               .y0 = 99, .x1 = 135, .y1 = 138, .color = 0xFF0000FFu };
+        SdaStep loaded = depth, waits = depth, again = made;
+        loaded.access = SDA_LOAD;
+        loaded.at = low;
+        waits.x0 = 200;
+        waits.y0 = 4;
+        waits.x1 = 300;
+        waits.y1 = 12;
+        waits.z = 0x7777u;
+        waits.queued = 1;
+        again.x0 = 218;
+        again.y0 = 53;
+        again.x1 = 343;
+        again.y1 = 119;
+        again.color = 0xFFFFFFFFu;
+        const SdaStep s[4] = { made, loaded, waits, again };
+        ok = sda_compare("depth-order-target-queued", s, 4) && ok;
     }
     {   /* a depth buffer 256 wide: its rows are narrower than the image, whose columns past the stride hold
          * the bytes of the next row. A store must bring those along, first with every row owed and then
