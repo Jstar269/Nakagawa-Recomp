@@ -91,32 +91,25 @@ static void double_block(uint8_t *b) {
 /* A place in the data that is hashed as zeros. */
 typedef struct { size_t at; } ZeroBlock;
 
-/* A mode's hash of `size` bytes: AES-CMAC under the mode's slot, its mask, and with a game key once
- * more through the slot. The 16 bytes at each of `zeros` count as zero. */
+/* A mode's hash of `size` bytes, which are whole blocks and at least one: AES-CMAC under the mode's
+ * slot, its mask, and with a game key once more through the slot. The 16 bytes at each of `zeros` count
+ * as zero. */
 static int mode_hash(NkPspCtx *ctx, const ModeParameters *p, const uint8_t *game_key, const uint8_t *data,
                      size_t size, const ZeroBlock *zeros, size_t zero_count, uint8_t hash[16]) {
     uint8_t work[CHUNK], last_key[BLOCK] = {0}, chain[BLOCK] = {0};
-    const int whole = size != 0u && size % BLOCK == 0u;
     size_t at = 0;
-    /* CMAC's subkey for the last block: doubled once for a whole one, twice for a filled one. */
+    /* CMAC's subkey for a whole last block. */
     int rc = kirk_pass(ctx, 1, p->hash_slot, last_key, BLOCK);
     double_block(last_key);
-    if (!whole) double_block(last_key);
     while (rc == NK_PSP_OK) {
-        size_t n = size - at < CHUNK ? size - at : CHUNK;
+        const size_t n = size - at < CHUNK ? size - at : CHUNK;
         const int end = at + n == size;
-        if (n) memcpy(work, data + at, n);
+        memcpy(work, data + at, n);
         for (size_t z = 0; z < zero_count; z++)
             for (size_t i = 0; i < BLOCK; i++)
                 if (zeros[z].at + i >= at && zeros[z].at + i < at + n) work[zeros[z].at + i - at] = 0u;
         at += n;
-        if (end) {
-            if (!whole) {
-                work[n++] = 0x80u;
-                while (n % BLOCK) work[n++] = 0u;
-            }
-            xor_block(work + n - BLOCK, last_key);
-        }
+        if (end) xor_block(work + n - BLOCK, last_key);
         xor_block(work, chain);
         rc = kirk_pass(ctx, 1, p->hash_slot, work, n);
         memcpy(chain, work + n - BLOCK, BLOCK);
@@ -216,6 +209,8 @@ int nk_savecrypt_check_sfo(NkPspCtx *ctx, const uint8_t *sfo, size_t sfo_size, s
     if (!ctx) return NK_PSP_ERR_INTERNAL;
     if (!sfo || sfo_size > NK_SAVECRYPT_FILE_MAX || params > sfo_size || sfo_size - params < NK_SAVECRYPT_PARAMS)
         return nk_psp_fail(ctx, NK_PSP_ERR_FORMAT, NULL, "this PARAM.SFO has no whole SAVEDATA_PARAMS");
+    if (sfo_size % BLOCK != 0u)
+        return nk_psp_fail(ctx, NK_PSP_ERR_FORMAT, NULL, "a PARAM.SFO of this size cannot be checked");
     const int mode = nk_savecrypt_mode(sfo[params + NK_SAVECRYPT_PARAMS_FLAG]);
     if (!mode) return unknown_mode(ctx);
     /* The mode's own hash was made first, with both places still zero, then mode 1's over the result. */

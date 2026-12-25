@@ -391,12 +391,12 @@ static void test_missing_keys(void) {
 }
 
 /* PARAM.SFO's own hashes, with SAVEDATA_PARAMS first, in the middle, at an odd place, with a hash
- * across the unit's 2048-byte parts, and last; in whole blocks and not. Each set of keys gives other
- * CMAC subkeys, with and without the carry.
- * MUTANT: the subkey of a filled last block; MUTANT: a hash across two parts is not hashed as zeros. */
+ * across the unit's 2048-byte parts, and last. Each set of keys gives other CMAC subkeys, with and
+ * without the carry.
+ * MUTANT: a hash across two parts is not hashed as zeros. */
 static void test_sfo(void) {
     enum { MOST = 4912 };
-    static const size_t sizes[] = {MOST, 4901u, 128u, 137u};
+    static const size_t sizes[] = {MOST, 2048u, 128u, 144u};
     static const size_t places[] = {0u, 9u, 1057u, 1928u, 2024u, MOST - 128u};
     uint8_t *sfo = (uint8_t *)malloc(MOST);
     NkPspCtx ctx;
@@ -454,6 +454,26 @@ static void test_sfo(void) {
               nk_savecrypt_check_sfo(&ctx, NULL, MOST, 0u) == NK_PSP_ERR_FORMAT &&
               nk_savecrypt_check_sfo(NULL, sfo, MOST, 0u) == NK_PSP_ERR_INTERNAL,
           "SFO: one that does not hold a whole SAVEDATA_PARAMS is refused");
+    /* Not whole blocks: refused, with every place SAVEDATA_PARAMS could have. */
+    int uneven = 1;
+    memset(sfo, 0, MOST);
+    sfo[0] = 0x01u;
+    for (size_t size = 128u; size < 200u; size++)
+        uneven &= nk_savecrypt_check_sfo(&ctx, sfo, size, 0u) == (size % 16u ? NK_PSP_ERR_FORMAT : NK_PSP_ERR_INTEGRITY);
+    CHECK(uneven, "SFO: only whole blocks are taken");
+    /* The upper limit: the largest size is read whole, the next one is refused before anything is read.
+     * MUTANT: no limit. */
+    uint8_t *large = (uint8_t *)calloc(1u, NK_SAVECRYPT_FILE_MAX);
+    if (!large) { CHECK(0, "SFO: 64 MiB for the largest size"); }
+    else {
+        large[0] = 0x01u;
+        CHECK(nk_savecrypt_check_sfo(&ctx, large, NK_SAVECRYPT_FILE_MAX, 0u) == NK_PSP_ERR_INTEGRITY,
+              "SFO: the largest size is taken");
+        free(large);
+    }
+    CHECK(nk_savecrypt_check_sfo(&ctx, sfo, (size_t)NK_SAVECRYPT_FILE_MAX + 16u, 0u) == NK_PSP_ERR_FORMAT &&
+              nk_savecrypt_check_sfo(&ctx, sfo, SIZE_MAX - 15u, 0u) == NK_PSP_ERR_FORMAT,
+          "SFO: a larger one is refused");
     free(sfo);
     nk_keystore_free(ks);
 }

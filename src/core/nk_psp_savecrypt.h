@@ -14,7 +14,7 @@
  *
  * Modified for this project: C, on this project's KIRK passes; every key comes from the KeyStore by
  * name and none is in these files; it only reads, and has no direction that encrypts or signs; each
- * length is checked first; what it derives from keys is wiped.
+ * length is checked first; it wipes its own copies of what it derives from keys.
  */
 #ifndef NK_PSP_SAVECRYPT_H
 #define NK_PSP_SAVECRYPT_H
@@ -59,6 +59,7 @@ int nk_savecrypt_check_file(NkPspCtx *ctx, int mode, const uint8_t *game_key, co
 
 /* Check a whole PARAM.SFO, whose SAVEDATA_PARAMS value starts at params, against its own hashes. It
  * needs no game key. The hash bound to one PSP is part of what is hashed and is not checked itself.
+ * The size must be whole blocks, at most NK_SAVECRYPT_FILE_MAX: how a PSP hashes another is not measured.
  * Returns as nk_savecrypt_check_file; NK_PSP_ERR_UNSUPPORTED for a flag that names no mode. */
 int nk_savecrypt_check_sfo(NkPspCtx *ctx, const uint8_t *sfo, size_t sfo_size, size_t params);
 
