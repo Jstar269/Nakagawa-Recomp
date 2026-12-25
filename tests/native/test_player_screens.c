@@ -11462,6 +11462,377 @@ static void test_online_play_picker_cut_row_click(void) {
     g_flow_text_size_pct = saved;
 }
 
+/* The row of the Enhanced list, or the server of the picker, that the pointer is over, or 0. */
+static NkUiId list_row_hovered(const NkUi *ui, FlowCase which) {
+    for (int i = 0; i < PLAYER_PART_COUNT; ++i) {
+        const NkUiId row = which == FLOW_SETTINGS_ACE
+                               ? PLAYER_UI_ID_ENHANCED_PART(i)
+                               : PLAYER_UI_ID_ONLINE_PLAY_SERVER_BASE + (NkUiId)i;
+        if (nk_ui_hovered(ui, row)) return row;
+    }
+    return 0u;
+}
+
+/* The value box or arrow of an Enhanced row that `is` (nk_ui_pressed, nk_ui_hovered) is true
+   of, or 0. */
+static NkUiId enhanced_value_that(const NkUi *ui, bool (*is)(const NkUi *, NkUiId)) {
+    for (int part = 0; part < PLAYER_PART_COUNT; ++part) {
+        for (int choice = 0; choice < 8; ++choice) {
+            if (is(ui, ENHANCED_TEST_CHOICE_ID(part, choice))) {
+                return ENHANCED_TEST_CHOICE_ID(part, choice);
+            }
+        }
+        for (uint32_t arrow = 5u; arrow <= 6u; ++arrow) {
+            const NkUiId id = nk_ui_child_id(PLAYER_UI_ID_ENHANCED_PART(part), arrow);
+            if (is(ui, id)) return id;
+        }
+    }
+    return 0u;
+}
+
+/* Lets the pointer go where it is and draws five frames; whether the page asked for anything. */
+static bool enhanced_let_go(NkUi *ui, FlowCase which, const NkUiScale *scale, NkUiEvent *pointer,
+                            double *clock_s) {
+    bool acted = false;
+    pointer->down = false;
+    nk_ui_push_event(ui, pointer);
+    g_flow_width = scale->logical_w;
+    g_flow_height = scale->logical_h;
+    for (int frame = 0; frame < 5; ++frame) {
+        PlayerUiAction action;
+        *clock_s += 0.25;
+        nk_ui_begin(ui, *clock_s);
+        action = draw_flow_case(ui, which);
+        (void)nk_ui_end(ui);
+        if (action.kind != PLAYER_UI_ACTION_NONE) acted = true;
+    }
+    g_flow_width = 1280.0f;
+    g_flow_height = 800.0f;
+    return acted;
+}
+
+/* #5908: a pressed value of an Enhanced row hands the focus to its row. In a row the list's edge
+   cuts, the list still waits for the release, so a still click sets the value it is on. */
+static void test_enhanced_cut_value_click(void) {
+    static const struct { FlowCase which; int w; int h; int text; } windows[] = {
+        {FLOW_SETTINGS_ACE, 1280, 800, 100}, {FLOW_SETTINGS_ACE, 960, 540, 100},
+        {FLOW_SETTINGS_ACE_TITLE, 1280, 800, 150}};
+    const int saved_text = g_flow_text_size_pct;
+    int arrows = 0;
+    const int saved_tab = g_enhanced_tab;
+    g_enhanced_mode_index = -1;
+    g_enhanced_tab = PLAYER_UI_ENHANCED_GROUP_PICTURE;
+    for (size_t i = 0u; i < sizeof(windows) / sizeof(windows[0]); ++i) {
+        const FlowCase which = windows[i].which;
+        const NkUiId list = ENHANCED_TEST_LIST_ID(g_enhanced_tab);
+        NkUiViewport viewport = launcher_viewport(windows[i].w, windows[i].h, 1.0f);
+        NkUiScale scale = nk_ui_scale_for_viewport(&viewport);
+        NkUiScrollState state = {0.0f, 0.0f, 0.0f};
+        NkUiEvent pointer = {0};
+        NkUiRect view = {0.0f, 0.0f, 0.0f, 0.0f};
+        NkUiRect rect;
+        NkUi *ui = NULL;
+        double clock_s = 0.0;
+        int boxes = 0;
+        char what[160];
+        g_flow_text_size_pct = windows[i].text;
+        pointer.type = NK_UI_EV_POINTER;
+        (void)flow_case_layout(which, windows[i].w, windows[i].h, &ui);
+        CHECK(ui != NULL, "create the Enhanced page");
+        if (ui == NULL) continue;
+        (void)enhanced_more_frames(ui, which, &scale, 3, &clock_s);
+        CHECK(nk_ui_element_rect(ui, list, &view) && nk_ui_scroll_state(ui, list, &state) &&
+                  state.max_offset > 60.0f, "the Enhanced list scrolls");
+        for (float offset = 3.0f; offset < state.max_offset; offset += 9.0f) {
+            for (int side = 0; side < 2; ++side) {
+                for (float x = view.w * 0.5f; x < view.w; x += 28.0f) {
+                    NkUiId value;
+                    float at;
+                    bool cut;
+                    bool acted;
+                    nk_ui_scroll_to(ui, list, offset);
+                    (void)enhanced_more_frames(ui, which, &scale, 2, &clock_s);
+                    (void)nk_ui_scroll_state(ui, list, &state);
+                    at = state.offset;
+                    pointer.x = view.x + x;
+                    pointer.y = side == 0 ? view.y + 6.5f : view.y + view.h - 6.5f;
+                    pointer.down = true;
+                    nk_ui_push_event(ui, &pointer);
+                    (void)enhanced_more_frames(ui, which, &scale, 1, &clock_s);
+                    value = enhanced_value_that(ui, nk_ui_pressed);
+                    cut = value != 0u && !(nk_ui_element_rect(ui, nk_ui_focused(ui), &rect) &&
+                                           rect_inside(rect, view));
+                    if (cut) {
+                        (void)enhanced_more_frames(ui, which, &scale, 6, &clock_s);
+                        (void)nk_ui_scroll_state(ui, list, &state);
+                        snprintf(what, sizeof(what), "%dx%d: a press held on value %08X of a cut "
+                                 "row moves nothing (%.1f to %.1f)", windows[i].w, windows[i].h,
+                                 (unsigned)value, (double)at, (double)state.offset);
+                        CHECK(state.offset == at && nk_ui_pressed(ui, value), what);
+                        CHECK(nk_ui_focused(ui) != value, "and its row has the focus");
+                    }
+                    acted = enhanced_let_go(ui, which, &scale, &pointer, &clock_s);
+                    if (!cut) continue;
+                    if (value >= ENHANCED_TEST_CHOICE_ID(0, 0) &&
+                        value < ENHANCED_TEST_CHOICE_ID(PLAYER_PART_COUNT, 0)) {
+                        ++boxes;
+                    } else {
+                        ++arrows;
+                    }
+                    snprintf(what, sizeof(what), "%dx%d: a still click on value %08X at %.1f acts, "
+                             "and its row then shows whole", windows[i].w, windows[i].h,
+                             (unsigned)value, (double)at);
+                    CHECK(acted && nk_ui_element_rect(ui, nk_ui_focused(ui), &rect) &&
+                              rect_inside(rect, view), what);
+                }
+            }
+        }
+        snprintf(what, sizeof(what), "%dx%d: the presses reach cut value boxes (%d)",
+                 windows[i].w, windows[i].h, boxes);
+        CHECK(boxes > 10, what);
+        nk_ui_destroy(ui);
+    }
+    CHECK(arrows > 0, "and the arrows of a row too narrow for its boxes");
+    g_flow_text_size_pct = saved_text;
+    g_enhanced_tab = saved_tab;
+}
+
+/* #5908: at rest the Enhanced list draws the row its edge cuts blank unless the row has the
+   focus. A press on a value of that row gives the value the focus for a moment: the row stays
+   drawn, so a still click on the few pixels that show sets the value too. */
+static void test_enhanced_cut_value_click_at_rest(void) {
+    static const struct { FlowCase which; int w; int h; int text; } windows[] = {
+        {FLOW_SETTINGS_ACE, 1280, 800, 100}, {FLOW_SETTINGS_ACE, 960, 540, 100},
+        {FLOW_SETTINGS_ACE_TITLE, 960, 540, 125}};
+    const int saved_text = g_flow_text_size_pct;
+    const int saved_tab = g_enhanced_tab;
+    int boxes = 0;
+    int arrows = 0;
+    g_enhanced_mode_index = -1;
+    g_enhanced_tab = PLAYER_UI_ENHANCED_GROUP_PICTURE;
+    for (size_t i = 0u; i < sizeof(windows) / sizeof(windows[0]); ++i) {
+        const FlowCase which = windows[i].which;
+        const NkUiId list = ENHANCED_TEST_LIST_ID(g_enhanced_tab);
+        NkUiViewport viewport = launcher_viewport(windows[i].w, windows[i].h, 1.0f);
+        NkUiScale scale = nk_ui_scale_for_viewport(&viewport);
+        NkUiScrollState state = {0.0f, 0.0f, 0.0f};
+        NkUiEvent pointer = {0};
+        NkUiRect view = {0.0f, 0.0f, 0.0f, 0.0f};
+        NkUiRect rect;
+        NkUi *ui = NULL;
+        double clock_s = 0.0;
+        float pitch = 0.0f;
+        char what[160];
+        g_flow_text_size_pct = windows[i].text;
+        pointer.type = NK_UI_EV_POINTER;
+        (void)flow_case_layout(which, windows[i].w, windows[i].h, &ui);
+        CHECK(ui != NULL, "create the Enhanced page");
+        if (ui == NULL) continue;
+        (void)enhanced_more_frames(ui, which, &scale, 3, &clock_s);
+        for (int part = 0; pitch == 0.0f && part < PLAYER_PART_COUNT; ++part) {
+            /* A row and the 1 px divider under it. */
+            if (nk_ui_element_rect(ui, PLAYER_UI_ID_ENHANCED_PART(part), &rect)) {
+                pitch = rect.h + 1.0f;
+            }
+        }
+        CHECK(pitch > 1.0f && nk_ui_element_rect(ui, list, &view) &&
+                  nk_ui_scroll_state(ui, list, &state) && state.max_offset > pitch,
+              "the Enhanced list scrolls by more than a row");
+        if (pitch <= 1.0f) {
+            nk_ui_destroy(ui);
+            continue;
+        }
+        const float end = state.max_offset;
+        for (int side = 0; side < 2; ++side) {
+            for (float offset = 0.0f; offset <= end; offset += pitch) {
+                const float edge = side == 0 ? view.y + 1.5f : view.y + view.h - 1.5f;
+                NkUiId row = 0u;
+                nk_ui_scroll_to(ui, list, offset);
+                (void)enhanced_more_frames(ui, which, &scale, 2, &clock_s);
+                for (int part = 0; part < PLAYER_PART_COUNT; ++part) {
+                    if (nk_ui_element_rect(ui, PLAYER_UI_ID_ENHANCED_PART(part), &rect) &&
+                        rect.y < edge && rect.y + rect.h > edge) {
+                        row = PLAYER_UI_ID_ENHANCED_PART(part);
+                    }
+                }
+                if (row == 0u) continue;
+                for (float x = view.w * 0.4f; x < view.w; x += 28.0f) {
+                    NkUiId value;
+                    bool acted;
+                    /* The row takes the focus and comes into view; then the wheel's way back. */
+                    nk_ui_focus(ui, row);
+                    (void)enhanced_more_frames(ui, which, &scale, 5, &clock_s);
+                    nk_ui_scroll_to(ui, list, offset);
+                    pointer.x = view.x + x;
+                    pointer.y = edge;
+                    pointer.down = false;
+                    nk_ui_push_event(ui, &pointer);
+                    (void)enhanced_more_frames(ui, which, &scale, 2, &clock_s);
+                    nk_ui_push_event(ui, &pointer);
+                    (void)enhanced_more_frames(ui, which, &scale, 1, &clock_s);
+                    value = enhanced_value_that(ui, nk_ui_hovered);
+                    if (value == 0u) continue;
+                    pointer.down = true;
+                    nk_ui_push_event(ui, &pointer);
+                    (void)enhanced_more_frames(ui, which, &scale, 4, &clock_s);
+                    (void)nk_ui_scroll_state(ui, list, &state);
+                    snprintf(what, sizeof(what), "%dx%d, list at rest at %.0f: a press on value "
+                             "%08X of the row its edge cuts holds it", windows[i].w, windows[i].h,
+                             (double)offset, (unsigned)value);
+                    CHECK(fabsf(state.offset - offset) < 0.5f && nk_ui_pressed(ui, value) &&
+                              nk_ui_focused(ui) == row, what);
+                    acted = enhanced_let_go(ui, which, &scale, &pointer, &clock_s);
+                    snprintf(what, sizeof(what), "%dx%d, list at rest at %.0f: a still click on "
+                             "value %08X acts, and its row then shows whole", windows[i].w,
+                             windows[i].h, (double)offset, (unsigned)value);
+                    CHECK(acted && nk_ui_focused(ui) == row &&
+                              nk_ui_element_rect(ui, row, &rect) && rect_inside(rect, view), what);
+                    if (value >= ENHANCED_TEST_CHOICE_ID(0, 0) &&
+                        value < ENHANCED_TEST_CHOICE_ID(PLAYER_PART_COUNT, 0)) {
+                        ++boxes;
+                    } else {
+                        ++arrows;
+                    }
+                }
+            }
+        }
+        nk_ui_destroy(ui);
+    }
+    CHECK(boxes > 10, "the presses reach value boxes in the rows a list at rest cuts");
+    CHECK(arrows > 0, "and the arrows of a row too narrow for its boxes");
+    g_flow_text_size_pct = saved_text;
+    g_enhanced_tab = saved_tab;
+}
+
+/* #5908: the lists that Settings > Enhanced and the server picker scroll by themselves wait while
+   the pointer is down. A press held anywhere on them stays on the control it is on, the row it
+   gave the focus shows whole once it is let go beside the list, and a slow drag, with frames in
+   which the pointer rests, goes as far as the pointer. A drag that took the pressed row out of
+   view leaves it there when it is let go. */
+static void test_settings_lists_wait_for_the_release(void) {
+    static const struct { FlowCase which; int w; int h; float x; } pages[] = {
+        {FLOW_SETTINGS_ACE, 960, 540, 180.0f}, {FLOW_SETTINGS_ONLINE_PLAY_SERVERS, 1280, 800, 340.0f}};
+    const int saved_tab = g_enhanced_tab;
+    g_enhanced_mode_index = -1;
+    g_enhanced_tab = PLAYER_UI_ENHANCED_GROUP_PICTURE;
+    for (size_t i = 0u; i < sizeof(pages) / sizeof(pages[0]); ++i) {
+        const FlowCase which = pages[i].which;
+        const NkUiId list = i == 0u ? ENHANCED_TEST_LIST_ID(g_enhanced_tab) : ONLINE_PLAY_TEST_LIST;
+        NkUiViewport viewport = launcher_viewport(pages[i].w, pages[i].h, 1.0f);
+        NkUiScale scale = nk_ui_scale_for_viewport(&viewport);
+        NkUiScrollState state = {0.0f, 0.0f, 0.0f};
+        NkUiEvent pointer = {0};
+        NkUiRect view = {0.0f, 0.0f, 0.0f, 0.0f};
+        NkUiRect rect;
+        NkUi *ui = NULL;
+        double clock_s = 0.0;
+        int pressed = 0;
+        int cut = 0;
+        char what[160];
+        pointer.type = NK_UI_EV_POINTER;
+        for (float down = 2.0f;; down += 4.0f) {
+            NkUiId id;
+            (void)flow_case_layout(which, pages[i].w, pages[i].h, &ui);
+            CHECK(ui != NULL, "create the settings list");
+            if (ui == NULL) break;
+            (void)enhanced_more_frames(ui, which, &scale, 3, &clock_s);
+            CHECK(nk_ui_element_rect(ui, list, &view), "the list is laid out");
+            if (down >= view.h) {
+                nk_ui_destroy(ui);
+                ui = NULL;
+                break;
+            }
+            pointer.x = pages[i].x;
+            pointer.y = view.y + down;
+            pointer.down = true;
+            nk_ui_push_event(ui, &pointer);
+            (void)enhanced_more_frames(ui, which, &scale, 1, &clock_s);
+            id = nk_ui_focused(ui);
+            if (nk_ui_pressed(ui, id)) {
+                const bool whole = nk_ui_element_rect(ui, id, &rect) && rect_inside(rect, view);
+                ++pressed;
+                (void)enhanced_more_frames(ui, which, &scale, 6, &clock_s);
+                snprintf(what, sizeof(what), "page %u: a press held %.0f px down the list stays on "
+                         "its control", (unsigned)i, (double)down);
+                CHECK(nk_ui_pressed(ui, id), what);
+                pointer.x = 1.0f;
+                pointer.y = 1.0f;
+                pointer.down = false;
+                nk_ui_push_event(ui, &pointer);
+                (void)enhanced_more_frames(ui, which, &scale, 5, &clock_s);
+                if (!whole) {
+                    ++cut;
+                    snprintf(what, sizeof(what), "page %u: the cut row %.0f px down shows whole "
+                             "once let go", (unsigned)i, (double)down);
+                    CHECK(nk_ui_focused(ui) == id && nk_ui_element_rect(ui, id, &rect) &&
+                              nk_ui_element_rect(ui, list, &view) && rect_inside(rect, view), what);
+                }
+            }
+            nk_ui_destroy(ui);
+            ui = NULL;
+        }
+        CHECK(pressed > 10 && cut > 0, "the presses reach the list's rows and one its edge cuts");
+
+        (void)flow_case_layout(which, pages[i].w, pages[i].h, &ui);
+        if (ui == NULL) continue;
+        (void)enhanced_more_frames(ui, which, &scale, 3, &clock_s);
+        pointer.x = pages[i].x;
+        pointer.y = view.y + view.h - 20.0f;
+        pointer.down = true;
+        nk_ui_push_event(ui, &pointer);
+        (void)enhanced_more_frames(ui, which, &scale, 3, &clock_s);
+        CHECK(nk_ui_scroll_state(ui, list, &state) && state.max_offset > 30.0f && state.offset < 0.5f,
+              "the list has room for the drag and starts at its top");
+        for (int step = 0; step < 30; ++step) {
+            pointer.y -= 1.0f;
+            nk_ui_push_event(ui, &pointer);
+            (void)enhanced_more_frames(ui, which, &scale, 3, &clock_s);
+        }
+        (void)nk_ui_scroll_state(ui, list, &state);
+        snprintf(what, sizeof(what), "page %u: a slow drag of 30 px scrolls the list 30 px (%.1f)",
+                 (unsigned)i, (double)state.offset);
+        CHECK(fabsf(state.offset - 30.0f) < 0.5f, what);
+        nk_ui_destroy(ui);
+
+        (void)flow_case_layout(which, pages[i].w, pages[i].h, &ui);
+        if (ui == NULL) continue;
+        (void)enhanced_more_frames(ui, which, &scale, 3, &clock_s);
+        nk_ui_scroll_to(ui, list, state.max_offset);
+        (void)enhanced_more_frames(ui, which, &scale, 3, &clock_s);
+        /* Down from the list's middle to the first row's top edge that comes. */
+        pointer.y = view.y + view.h * 0.4f;
+        pointer.down = false;
+        for (NkUiId was = 0u, over = 0u; pointer.y < view.y + view.h; pointer.y += 2.0f) {
+            nk_ui_push_event(ui, &pointer);
+            (void)enhanced_more_frames(ui, which, &scale, 1, &clock_s);
+            over = list_row_hovered(ui, which);
+            if (over != 0u && over != was && pointer.y > view.y + view.h * 0.4f + 1.0f) break;
+            was = over;
+        }
+        pointer.down = true;
+        nk_ui_push_event(ui, &pointer);
+        (void)enhanced_more_frames(ui, which, &scale, 1, &clock_s);
+        (void)nk_ui_scroll_state(ui, list, &state);
+        const NkUiId dragged = nk_ui_focused(ui);
+        CHECK(nk_ui_pressed(ui, dragged), "the drag starts on a row");
+        while (pointer.y + 10.0f < view.y + view.h) {
+            pointer.y += 6.0f;
+            nk_ui_push_event(ui, &pointer);
+            (void)enhanced_more_frames(ui, which, &scale, 2, &clock_s);
+        }
+        pointer.down = false;
+        nk_ui_push_event(ui, &pointer);
+        (void)enhanced_more_frames(ui, which, &scale, 6, &clock_s);
+        rect = (NkUiRect){0.0f, 0.0f, 0.0f, 0.0f};
+        snprintf(what, sizeof(what), "page %u: a drag leaves its row past the foot when let go",
+                 (unsigned)i);
+        CHECK(nk_ui_focused(ui) == dragged && nk_ui_element_rect(ui, dragged, &rect) &&
+                  rect.y + rect.h > view.y + view.h + 1.0f, what);
+        nk_ui_destroy(ui);
+    }
+    g_enhanced_tab = saved_tab;
+}
+
 /* #5052: a pad reaches Port offset on the picker. With PPSSPP's list shown, Down from the own
    server's row lands on Port offset and Down again on the list's first row, and Up walks back
    the same way, both where Port offset sits beside the row and where it sits under it (a long
@@ -15574,6 +15945,99 @@ static void test_build_log_following_is_the_players(void) {
                 CHECK(build_text_whole(draw, (NkUiId)(FLOW_ID_LOG + 4u)), what);
             }
         }
+        nk_ui_destroy(ui);
+    }
+}
+
+/* The pointer over the middle of the build card, `up` px above it, held or not. */
+static void build_card_pointer(NkUi *ui, float up, bool down) {
+    NkUiRect card;
+    NkUiEvent event;
+    CHECK(nk_ui_element_rect(ui, FLOW_ID_BUILD_CONTENT, &card), "the build output has a place");
+    memset(&event, 0, sizeof(event));
+    event.type = NK_UI_EV_POINTER;
+    event.x = card.x + card.w * 0.5f;
+    event.y = card.y + card.h * 0.5f - up;
+    event.down = down;
+    nk_ui_push_event(ui, &event);
+}
+
+/* #5908: with the button held on the output, at rest or with a few px of the hand's jitter
+   either way, the card follows each new line as before the press, and still does once it is let
+   go. A drag past the slop is the player's: the card stays where it put it. */
+static void test_build_log_follows_under_a_held_press(void) {
+    /* The card shows four lines; each new one is taller than the one it pushes out. */
+    static const char *const output[] = {
+        "[preflight] PASS: The game is in order.",
+        "[preflight] PASS: The build tools are ready.",
+        "[extract] PASS: The game's program files are ready, every module the title manifest "
+        "names was found on the disc, and each one matched the size and checksum it lists.",
+        "[compile] START: Compiling the translated code for this PC, which takes a few minutes "
+        "the first time a game is built and much less when only a few parts have changed.",
+        "[compile] FAIL: The compiler stopped on a part of the translated code, so the package "
+        "was not written; Copy details has the whole report to send with an issue. THIRD",
+        "[package] FAIL: A line that comes in while the button is held on the output is "
+        "followed as every line is, whole in view, as it was before the press. FOURTH",
+    };
+    static const float drags[] = {0.0f, 5.0f, -5.0f, -30.0f};
+    for (size_t i = 0; i < sizeof(drags) / sizeof(drags[0]); ++i) {
+        const bool dragged = drags[i] < -8.0f;
+        NkUiViewport vp = launcher_viewport(640, 480, 1.0f);
+        NkUiScale scale = nk_ui_scale_for_viewport(&vp);
+        NkUiTextBackend text = screen_test_text_backend();
+        NkUiConfig config = {.host = NK_UI_HOST_LAUNCHER, .text = &text};
+        PlayerUiBuildModel model = {0};
+        PlayerUiBuildScroll keep = {0.0f, false, false};
+        const NkUiDrawList *draw = NULL;
+        double clock_s = 0.0;
+        float followed;
+        char what[160];
+        text.measure = screen_test_wide_measure;
+        NkUi *ui = screen_ui_create(&config);
+        CHECK(ui != NULL, "create the held build log UI");
+        if (!ui) continue;
+        vp.text_size_pct = 150;
+        nk_ui_set_viewport(ui, &vp);
+        model.logical_width = scale.logical_w;
+        model.logical_height = scale.logical_h;
+        model.title_line = "Synthetic Showcase Scene (TEST00007)";
+        model.stage = 2;
+        model.fraction = -1.0f;
+        model.message = "Compiling the translated game for this PC.";
+        model.speed_line = "Build speed: Balanced. 6 parts at a time, as many as the free "
+                           "memory allows (14.2 GB free).";
+        model.queue_line = "Then 2 more games from the build queue.";
+        model.notice = "Building uses most of your PC's power for a few minutes, so other apps "
+                       "may feel slower until it finishes.";
+        model.scroll = &keep;
+        for (size_t k = 0; k < 4u; ++k) model.lines[k] = output[k];
+        model.line_count = 4u;
+        draw = build_frames(ui, &model, &clock_s);
+        followed = build_card_offset(ui);
+        CHECK(followed > 40.0f && build_text_whole(draw, FLOW_ID_LOG + 4u),
+              "the output scrolls and shows its newest line before the press");
+        build_card_pointer(ui, 0.0f, true);
+        (void)build_frame(ui, &model, &clock_s);
+        build_card_pointer(ui, drags[i], true);
+        for (int frame = 0; frame < 3; ++frame) (void)build_frame(ui, &model, &clock_s);
+        for (size_t line = 1u; line <= 2u; ++line) {
+            const float before = build_card_offset(ui);
+            for (size_t k = 0; k < 4u; ++k) model.lines[k] = output[line + k];
+            draw = build_frames(ui, &model, &clock_s);
+            snprintf(what, sizeof(what), "held and moved %.0f px, new line %zu %s (%.1f to %.1f)",
+                     (double)drags[i], line, dragged ? "leaves the card where the drag put it"
+                                                     : "is followed",
+                     (double)before, (double)build_card_offset(ui));
+            CHECK(dragged ? fabsf(build_card_offset(ui) - before) < 0.5f
+                          : build_card_offset(ui) > before + 0.5f &&
+                                build_text_whole(draw, FLOW_ID_LOG + 4u), what);
+        }
+        CHECK(keep.held == dragged, "only a drag past the slop stops following");
+        followed = build_card_offset(ui);
+        build_card_pointer(ui, drags[i], false);
+        draw = build_frames(ui, &model, &clock_s);
+        CHECK(keep.held == dragged && (dragged || fabsf(build_card_offset(ui) - followed) < 0.5f),
+              "letting go changes neither");
         nk_ui_destroy(ui);
     }
 }
@@ -22943,6 +23407,9 @@ int main(int argc, char **argv) {
     test_build_cache_moved_tools_folder_is_whole();
     test_online_play_picker_rows();
     test_online_play_picker_cut_row_click();
+    test_settings_lists_wait_for_the_release();
+    test_enhanced_cut_value_click();
+    test_enhanced_cut_value_click_at_rest();
     test_online_play_port_offset_walk();
     test_online_play_own_server_shown();
     test_online_play_list_heading_gaps();
@@ -23038,6 +23505,7 @@ int main(int argc, char **argv) {
         test_build_cancel_visible(pad != 0, false);
     }
     test_build_log_following_is_the_players();
+    test_build_log_follows_under_a_held_press();
     test_build_log_follows_again_at_the_end();
     test_build_bar_shows_compiled_parts();
     test_up_shows_the_top_of_the_page();

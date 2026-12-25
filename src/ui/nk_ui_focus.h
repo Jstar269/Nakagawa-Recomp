@@ -158,6 +158,10 @@ NkUiId nk_ui_focus_move(NkUiFocusGraph *graph, NkUiNavDir direction);
    declaration order, wrapping, passing over NK_UI_FOCUS_POINTER_ONLY entries. With
    nothing focused it picks the first (or last). */
 NkUiId nk_ui_focus_cycle(NkUiFocusGraph *graph, bool reverse);
+/* nk_ui_focus_press for a pointer that goes down on id and is still held: focuses it and scrolls
+   nothing, or an id its container cuts would leave the pointer before the release. Whoever
+   calls it brings id into view with nk_ui_focus_press once the pointer is let go. */
+bool nk_ui_focus_hold(NkUiFocusGraph *graph, NkUiId id);
 
 /* The scroll containers around entry id, innermost first. Returns how many were written. */
 size_t nk_ui_focus_containers(const NkUiFocusGraph *graph, NkUiId id, NkUiId *out, size_t cap);

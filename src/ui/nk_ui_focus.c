@@ -884,6 +884,15 @@ bool nk_ui_focus_owns_horizontal(const NkUiFocusGraph *graph) {
            (graph->entries[cur].flags & NK_UI_FOCUS_OWNS_HORIZONTAL) != 0u;
 }
 
+bool nk_ui_focus_hold(NkUiFocusGraph *graph, NkUiId id) {
+    if (!nk_ui_focus_press(graph, id)) {
+        return false;
+    }
+    graph->scroll_count = 0u;
+    graph->reveal_frames = 0;
+    return true;
+}
+
 NkUiId nk_ui_focus_move(NkUiFocusGraph *graph, NkUiNavDir direction) {
     long cur;
     long next;

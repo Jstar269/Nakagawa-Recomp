@@ -88,7 +88,6 @@ typedef struct {
    the first one does not jump by the time the launcher slept. */
 #define NK_UI_STICK_SCROLL_PX_S 1200.0f
 #define NK_UI_STICK_FRAME_S 0.05f
-#define NK_UI_DRAG_SLOP 8.0f
 /* Floating layers: a modal card over the page, the focus ring over both. */
 #define NK_UI_Z_MODAL 1
 #define NK_UI_Z_RING 2
@@ -180,8 +179,6 @@ struct NkUi {
     bool pointer_hover;
     bool pointer_sent;          /* this frame's events already told Clay */
     NkUiId hover_id;
-    float press_x;              /* where the pointer went down, to tell a drag from a click */
-    float press_y;
     /* Scroll containers: the ones this frame opens, the ones the last layout
        held (Clay's scrolling and the wheel work on those), the innermost one
        open now, the wheel notches this frame's events gave them, and whether
@@ -300,6 +297,8 @@ bool nk_ui_clay_text(void *clay, NkUiId id, const char *text, size_t length,
                      int font, int size_px, uint32_t rgba);
 bool nk_ui_clay_element_rect(void *clay, NkUiId id, NkUiRect *out);
 void nk_ui_clay_set_pointer(void *clay, float x, float y, bool down);
+bool nk_ui_clay_press(void *clay);
+bool nk_ui_clay_dragged(void *clay);
 void nk_ui_clay_scroll_to(void *clay, NkUiId id, float offset);
 bool nk_ui_clay_scroll_state(void *clay, NkUiId id, NkUiScrollState *out);
 bool nk_ui_clay_wheel_scrolls(void *clay);
@@ -408,11 +407,15 @@ static void nk_ui_update_focus_from_events(NkUi *ui) {
             }
             nk_ui_consume_event(ui, i);
         } else if (event->type == NK_UI_EV_POINTER) {
-            /* A press focuses the control under it; the release activates it
-               only when it lands on the same control. A pointer that moves
-               while held sends more down events: they are a drag, never a
+            /* A press focuses the control under it and scrolls nothing; the
+               release brings it into view, and activates it only when it lands
+               on the same control. A pointer that moves while held sends more
+               down events: they are a drag, never a
                press, so a click whose first frame swapped the screen cannot
-               press the control that took the old one's place. */
+               press the control that took the old one's place. Nor does it
+               when the held pointer scrolled something (nk_ui_clay_dragged),
+               or when the press stopped a list a fling still moved: that one
+               does not move the focus either. */
             bool press = event->down && !ui->pointer_down;
             bool release = !event->down && ui->pointer_down;
             ui->pointer_down = event->down;
@@ -422,22 +425,21 @@ static void nk_ui_update_focus_from_events(NkUi *ui) {
             ui->pointer_hover = true;
             nk_ui_send_pointer(ui);
             focused = press || release ? nk_ui_pointer_target(ui) : 0u;
-            if (!press && !release && event->down && ui->pointer_press_id != 0u &&
-                hypotf(event->x - ui->press_x, event->y - ui->press_y) > NK_UI_DRAG_SLOP) {
-                /* The pointer moved far enough while held: a drag, never a click. */
-                ui->pointer_press_id = 0u;
-            }
             if (press) {
+                if (nk_ui_clay_press(ui->clay)) focused = 0u;
                 ui->pointer_press_id = focused;
-                ui->press_x = event->x;
-                ui->press_y = event->y;
-                if (focused != 0u && nk_ui_focus_press(ui->focus_graph, focused)) {
+                if (focused != 0u && nk_ui_focus_hold(ui->focus_graph, focused)) {
                     nk_ui_bind_activations(ui, i, focused);
                     ui->focused = focused;
                 }
                 nk_ui_consume_event(ui, i);
-            } else if (release && focused != 0u && focused == ui->pointer_press_id &&
-                       nk_ui_focus_press(ui->focus_graph, focused)) {
+                continue;
+            }
+            if (ui->pointer_press_id != 0u && nk_ui_clay_dragged(ui->clay)) {
+                ui->pointer_press_id = 0u;
+            }
+            if (release && focused != 0u && focused == ui->pointer_press_id &&
+                nk_ui_focus_press(ui->focus_graph, focused)) {
                 nk_ui_bind_activations(ui, i, focused);
                 ui->pointer_press_id = 0u;
                 ui->focused = focused;
@@ -448,7 +450,13 @@ static void nk_ui_update_focus_from_events(NkUi *ui) {
                 ++i;
             } else {
                 /* Hover and drags stay separate from focus and activation. */
-                if (release) ui->pointer_press_id = 0u;
+                if (release) {
+                    /* No click, but what took the focus under the press still shows. */
+                    if (ui->pointer_press_id != 0u) {
+                        (void)nk_ui_focus_press(ui->focus_graph, ui->focused);
+                    }
+                    ui->pointer_press_id = 0u;
+                }
                 nk_ui_consume_event(ui, i);
             }
         } else if (event->type == NK_UI_EV_POINTER_LEAVE) {
@@ -679,7 +687,12 @@ void nk_ui_set_prefs(NkUi *ui, const NkUiPrefs *prefs) {
 }
 
 void nk_ui_cancel_press(NkUi *ui) {
-    if (ui != NULL) ui->pointer_press_id = 0u;
+    if (ui == NULL) return;
+    if (ui->pointer_press_id != 0u) {
+        /* No release of this press will show what took the focus under it. */
+        (void)nk_ui_focus_press(ui->focus_graph, ui->focused);
+    }
+    ui->pointer_press_id = 0u;
 }
 
 void nk_ui_drop_input(NkUi *ui) {
@@ -879,8 +892,6 @@ void nk_ui_begin(NkUi *ui, double now_s) {
                                                ui->wheel_notches * NK_UI_WHEEL_NOTCH_PX,
                                                (float)ui->frame_delta_s, by_player);
         ui->scroll_moving = moved > 0.0f;
-        /* The page's own scrolling (a focus ring brought into view under a press) is not the
-           pointer's travel: a drag is the pointer moving past NK_UI_DRAG_SLOP while held. */
         ui->wheel_notches = 0.0f;
         ui->player_scrolled_count = 0u;
         for (laid = 0u; laid < ui->laid_count && laid < NK_UI_SCROLL_MAX; ++laid) {
@@ -2642,6 +2653,13 @@ static bool nk_ui_paint_scrollbar(void *user, NkUiId id, NkUiRect viewport, floa
                                nk_ui_child_id(id, NK_UI_SCROLLBAR_THUMB_PART));
 }
 
+/* Gives control id the focus and scrolls it into view: at once, or at the release while a
+   control is held down (nk_ui_focus_hold). False when this frame has not declared id yet. */
+static bool nk_ui_focus_give(NkUi *ui, NkUiId id) {
+    return ui->pointer_press_id != 0u ? nk_ui_focus_hold(ui->focus_graph, id)
+                                      : nk_ui_focus_set(ui->focus_graph, id);
+}
+
 const NkUiDrawList *nk_ui_end(NkUi *ui) {
     if (ui == NULL || !ui->frame_open) {
         return NULL;
@@ -2716,7 +2734,7 @@ const NkUiDrawList *nk_ui_end(NkUi *ui) {
         if (ui->focus_request == 0u) {
             /* nk_ui_focus(ui, 0): this frame's scope is entered afresh. */
             nk_ui_focus_clear(ui->focus_graph);
-        } else if (nk_ui_focus_set(ui->focus_graph, ui->focus_request)) {
+        } else if (nk_ui_focus_give(ui, ui->focus_request)) {
             ui->focused = ui->focus_request;
         }
         ui->focus_pending = false;
@@ -2804,7 +2822,7 @@ void nk_ui_focus(NkUi *ui, NkUiId id) {
         ui->focused = id;
         ui->focus_request = id;
         ui->focus_pending = true;
-        if (id != 0u && nk_ui_focus_set(ui->focus_graph, id)) {
+        if (id != 0u && nk_ui_focus_give(ui, id)) {
             ui->focus_pending = false;
             ui->focus_request = 0u;
         }
@@ -2929,6 +2947,10 @@ bool nk_ui_in_motion(const NkUi *ui) {
 
 bool nk_ui_hovered(const NkUi *ui, NkUiId id) {
     return ui != NULL && id != 0u && ui->hover_id == id;
+}
+
+bool nk_ui_pointer_held(const NkUi *ui) {
+    return ui != NULL && ui->pointer_down;
 }
 
 bool nk_ui_pressed(const NkUi *ui, NkUiId id) {

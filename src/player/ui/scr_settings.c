@@ -2037,7 +2037,8 @@ static float settings_enhanced_text_height(NkUi *ui, const char *text, NkUiTypeR
 /* The rows a list at rest shows whole, and whether row `place` is the one just above or just
    below them. The list's padding, there for the focus ring, shows a few pixels of that row: the
    edge of its value boxes, which reads as a drawing fault. So while the list rests on a row
-   boundary that row is drawn blank, unless it has focus (it is about to scroll in). A list the
+   boundary that row is drawn blank, unless it has focus (it is about to scroll in), itself or on
+   a value of its own, which a press focuses before it hands the focus to the row. A list the
    pointer has scrolled between two rows draws every row. */
 typedef struct {
     bool at_rest;
@@ -2057,10 +2058,24 @@ static SettingsEnhancedWindow settings_enhanced_window(NkUi *ui, NkUiId list, fl
     return window;
 }
 
+/* Whether row `id` has focus, or an arrow of its "< value >" or a value box of its `part` has
+   (-1: a row that is no part, which has no value boxes). */
+static bool settings_enhanced_row_holds_focus(NkUi *ui, NkUiId id, int part) {
+    if (nk_ui_button_focused(ui, id) || nk_ui_button_focused(ui, nk_ui_child_id(id, 5u)) ||
+        nk_ui_button_focused(ui, nk_ui_child_id(id, 6u))) {
+        return true;
+    }
+    for (int choice = 0; part >= 0 && choice < PLAYER_ENHANCED_PART_MAX_CHOICES; ++choice) {
+        if (nk_ui_button_focused(ui, SET_ID_ENHANCED_CHOICES(part, choice))) return true;
+    }
+    return false;
+}
+
 static bool settings_enhanced_row_blank(NkUi *ui, const SettingsEnhancedWindow *window,
-                                        int place, NkUiId id) {
-    return window->at_rest && !nk_ui_button_focused(ui, id) &&
-           (place == window->first - 1 || place == window->first + window->count);
+                                        int place, NkUiId id, int part) {
+    return window->at_rest &&
+           (place == window->first - 1 || place == window->first + window->count) &&
+           !settings_enhanced_row_holds_focus(ui, id, part);
 }
 
 const char *player_ui_enhanced_group_label(PlayerUiEnhancedGroup group) {
@@ -2351,7 +2366,8 @@ static void settings_ace(NkUi *ui, const PlayerUiSettingsModel *model, float inn
                             focused = settings_enhanced_part_row(
                                 ui, model, row, row_width, row_height,
                                 placed.listed == 0 ? active_tab_id : 0u,
-                                settings_enhanced_row_blank(ui, &window, placed.listed, id),
+                                settings_enhanced_row_blank(ui, &window, placed.listed, id,
+                                                            (int)row->part),
                                 result);
                             if (focused) {
                                 settings_enhanced_row_detail(&detail, row, title, true);
@@ -2373,7 +2389,7 @@ static void settings_ace(NkUi *ui, const PlayerUiSettingsModel *model, float inn
                             focused = settings_enhanced_step_row(
                                 ui, id, NK_UI_STR(SETTINGS_FRAME_PACING), pacing, row_width, box_width,
                                 placed.listed == 0 ? active_tab_id : 0u, 0u,
-                                settings_enhanced_row_blank(ui, &window, placed.listed, id),
+                                settings_enhanced_row_blank(ui, &window, placed.listed, id, -1),
                                 row_height, &step, &activated);
                             if (focused) {
                                 /* fps_cap is the library's: a game's page says so. */
@@ -2397,7 +2413,7 @@ static void settings_ace(NkUi *ui, const PlayerUiSettingsModel *model, float inn
                                 ui, id, NK_UI_STR(SETTINGS_TEXTURE_PACK_FOLDER), model->texpack_value,
                                     NK_UI_STR(SETTINGS_CHOOSE),
                                 row_width, row_height, placed.listed == 0 ? active_tab_id : 0u,
-                                settings_enhanced_row_blank(ui, &window, placed.listed, id),
+                                settings_enhanced_row_blank(ui, &window, placed.listed, id, -1),
                                 result, PLAYER_UI_SETTINGS_CHOOSE_TEXPACK);
                             if (focused) {
                                 settings_enhanced_control_detail(&detail, NK_UI_STR(SETTINGS_TEXTURE_PACK_FOLDER),
@@ -2412,7 +2428,7 @@ static void settings_ace(NkUi *ui, const PlayerUiSettingsModel *model, float inn
                                 focused = settings_enhanced_action_row(
                                     ui, id, NK_UI_STR(SETTINGS_REMOVE_TEXTURE_PACK), NULL,
                                         NK_UI_STR(SETTINGS_REMOVE), row_width, row_height, 0u,
-                                    settings_enhanced_row_blank(ui, &window, placed.listed, id),
+                                    settings_enhanced_row_blank(ui, &window, placed.listed, id, -1),
                                     result, PLAYER_UI_SETTINGS_REMOVE_TEXPACK);
                                 if (focused) {
                                     settings_enhanced_control_detail(
@@ -2441,7 +2457,8 @@ static void settings_ace(NkUi *ui, const PlayerUiSettingsModel *model, float inn
         /* The focused row scrolls into view flush with the list's edge, which would cut its
            focus ring there: keep the list's own padding between them. Only in the frames
            just after focus enters the row, as the focus graph brings it into view: after
-           that the list stays where the wheel or a drag puts it, focused row or not. */
+           that the list stays where the wheel or a drag puts it, focused row or not. A row
+           a press gave the focus waits for the release (nk_ui_pointer_held). */
         if (placed.focused_place < 0) {
             s_enhanced_pad.row = 0u;
         } else {
@@ -2455,8 +2472,12 @@ static void settings_ace(NkUi *ui, const PlayerUiSettingsModel *model, float inn
                 s_enhanced_pad.row = row;
                 s_enhanced_pad.frames = ENHANCED_PAD_FRAMES;
             }
+            if (nk_ui_pointer_held(ui) && nk_ui_scrolled_by_player(ui, list_id)) {
+                s_enhanced_pad.frames = 0;
+            }
             /* A frame before the list's first layout knows no offset and does not count. */
-            if (s_enhanced_pad.frames > 0 && nk_ui_scroll_state(ui, list_id, &state)) {
+            if (s_enhanced_pad.frames > 0 && !nk_ui_pointer_held(ui) &&
+                nk_ui_scroll_state(ui, list_id, &state)) {
                 --s_enhanced_pad.frames;
             } else {
                 state.max_offset = 0.0f;
@@ -2776,6 +2797,14 @@ static void settings_online_play_reveal_row(NkUi *ui, size_t count) {
         s_online_play_row.focused = focused;
         s_online_play_row.frames = 3;
     }
+    if (nk_ui_pointer_held(ui)) {
+        /* The row shows once the press lets go, unless that was a drag. */
+        if (nk_ui_scrolled_by_player(ui, SET_ID_ONLINE_PLAY_LIST) ||
+            nk_ui_scrolled_by_player(ui, FLOW_ID_CARD)) {
+            s_online_play_row.frames = 0;
+        }
+        return;
+    }
     if (s_online_play_row.frames <= 0) return;
     --s_online_play_row.frames;
     if (!(focused >= PLAYER_UI_ID_ONLINE_PLAY_SERVER_BASE &&
@@ -2816,12 +2845,12 @@ static void settings_online_play_reveal_row(NkUi *ui, size_t count) {
     if (fabsf(offset - state.offset) >= 0.5f) nk_ui_scroll_to(ui, scroller, offset);
 }
 
-/* At rest the list's top edge lies on an item's top: an item the edge would cut is drawn blank
-   (settings_online_play_cut), which would leave a gap there. Once the wheel, a drag or focus
-   has moved the list, it is moved on to the nearest item boundary: up to show the cut item
-   whole, unless that would push the focused control past the foot, else down past it. Scrolled
-   to its end it stays there, where the last item rests whole on the foot. `items` are the ids
-   of everything the list holds, in any order. */
+/* At rest, with no pointer holding it, the list's top edge lies on an item's top: an item the
+   edge would cut is drawn blank (settings_online_play_cut), which would leave a gap there. Once
+   the wheel, a drag or focus has moved the list, it is moved on to the nearest item boundary: up
+   to show the cut item whole, unless that would push the focused control past the foot, else
+   down past it. Scrolled to its end it stays there, where the last item rests whole on the foot.
+   `items` are the ids of everything the list holds, in any order. */
 static void settings_online_play_snap(NkUi *ui, const NkUiId *items, size_t count) {
     const NkUiId focused = nk_ui_focused(ui);
     NkUiScrollState state;
@@ -2830,7 +2859,7 @@ static void settings_online_play_snap(NkUi *ui, const NkUiId *items, size_t coun
     NkUiRect mark;
     float top;
     float offset;
-    if (s_online_play_row.frames > 0 || nk_ui_scroll_in_motion(ui) ||
+    if (s_online_play_row.frames > 0 || nk_ui_scroll_in_motion(ui) || nk_ui_pointer_held(ui) ||
         !nk_ui_scroll_state(ui, SET_ID_ONLINE_PLAY_LIST, &state) || state.max_offset <= 0.5f ||
         state.offset >= state.max_offset - 0.5f ||
         !nk_ui_element_rect(ui, SET_ID_ONLINE_PLAY_LIST, &view)) {
