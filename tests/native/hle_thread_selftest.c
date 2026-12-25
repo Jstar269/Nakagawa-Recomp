@@ -22543,6 +22543,75 @@ static void dialog_render_finger(SDL_EventType type, float x, float y) {
     expect(SDL_PushEvent(&ev), "renderer touch: finger queued");
 }
 
+static void dialog_render_drag(float x, float from, float to) {
+    dialog_render_finger(SDL_EVENT_FINGER_DOWN, x, from);
+    dialog_render_finger(SDL_EVENT_FINGER_MOTION, x, to);
+    dialog_render_finger(SDL_EVENT_FINGER_UP, x, to);
+    dialog_render_drain_keys();
+}
+
+/* A title's message of 30 lines with one finger (#6014), from SDL's events over what the presenter
+ * drew to the title's Update: a drag moves the text both ways, and OK, then Yes, close it only
+ * once its end was shown. */
+static int test_message_touch_renderer(void) {
+    static uint32_t pixels[480u * 272u];
+    char message[400] = "";
+    for (int i = 1; i <= 30; i++)
+        snprintf(message + strlen(message), 16u, "Row %02d%s", i, i < 30 ? "\n" : "");
+    if (!sdl3vk_init("Synthetic long message by touch")) {
+        fprintf(stderr, "SKIP long message by touch: SDL3/Vulkan window unavailable\n");
+        return 77;
+    }
+    NkUiTextBackend text = nk_ui_text_fixed();
+    text.raster = dialog_render_raster;
+    if (!gui_dialog_render_test_start(&text)) {
+        sdl3vk_shutdown();
+        return 1;
+    }
+    CpuState cpu;
+    sr_hle_init();
+    s_test_gui_on = 1;
+    s_test_dialog_host = 1;
+    for (int yesno = 0; yesno < 2; yesno++) {
+        sr_hle_test_osk_slot_reset();
+        sr_dialog_ui_reset_draw_failed();
+        msg_ui_block(0x2c4u, yesno ? 0x10u : 0u, message);
+        expect(msg_ui_open(&cpu) == 2u && sr_msgdialog_overlay_active(), "renderer long touch: the message opens");
+        gui_dialog_render_test_keys();
+        float x = 0.0f, y = 0.0f, ok_x = 0.0f, ok_y = 0.0f;
+        expect(sdl3vk_present_rgba(pixels) == 1 && sr_dialog_ui_msg_scrolls() &&
+                   sdl3vk_dialog_test_point(DIALOG_TAP_NONE, &x, &y) &&
+                   sdl3vk_dialog_test_point(DIALOG_TAP_YES, &ok_x, &ok_y),
+               "renderer long touch: the presented message has text to drag and a button");
+        dialog_render_drag(x, y, y - 0.2f);
+        const int down = sr_dialog_ui_msg_top();
+        expect(down > 0, "renderer long touch: a drag up shows later lines");
+        expect(sdl3vk_present_rgba(pixels) == 1, "renderer long touch: they are shown");
+        dialog_render_drag(x, y, y + 0.1f);
+        expect(sr_dialog_ui_msg_top() < down, "renderer long touch: a drag down goes back");
+        expect(sdl3vk_present_rgba(pixels) == 1, "renderer long touch: the earlier lines are shown");
+        int taps = 0;
+        for (; taps < 30 && sr_dialog_ui_active(); taps++) {
+            const int before = sr_dialog_ui_msg_top();
+            dialog_render_finger(SDL_EVENT_FINGER_DOWN, ok_x, ok_y);
+            dialog_render_finger(SDL_EVENT_FINGER_UP, ok_x, ok_y);
+            dialog_render_drain_keys();
+            expect(!sr_dialog_ui_active() || sr_dialog_ui_msg_top() > before,
+                   "renderer long touch: a tap moves on or answers");
+            if (sr_dialog_ui_active()) expect(sdl3vk_present_rgba(pixels) == 1, "renderer long touch: next lines");
+        }
+        expect(taps > 1 && !sr_dialog_ui_active(), "renderer long touch: the last tap answers, the first does not");
+        expect(msg_ui_frame(&cpu, 0u) == 2u && msg_ui_frame(&cpu, 0u) == 3u &&
+                   MEM_R32(UTILITY_MSG_PARAM_ADDR + 0x1cu) == 0u && (!yesno || msg_ui_pressed() == 1u),
+               "renderer long touch: the title gets its answer");
+    }
+    sr_hle_test_osk_slot_reset();
+    gui_dialog_render_test_stop();
+    sdl3vk_shutdown();
+    fprintf(stderr, "dialog-renderer msg-touch: %d checks, %d failures\n", s_checks, s_failures);
+    return s_failures ? 1 : 0;
+}
+
 /* A save deleted with one finger (#5933), from SDL's events over what the presenter drew to the
  * Memory Stick: the third save of three, No, the save again, then Yes. A finger that was down on
  * the spot before its question came up answers nothing. */
@@ -86979,6 +87048,7 @@ static int hle_selftest_main(int argc, char **argv) {
 #ifdef SR_GUI_DIALOG_RENDER_SELFTEST
     if (argc == 3 && strcmp(argv[1], "--dialog-renderer") == 0) {
         const int result = strcmp(argv[2], "touch") == 0 ? test_dialog_touch_renderer()
+                         : strcmp(argv[2], "msg-touch") == 0 ? test_message_touch_renderer()
                          : strncmp(argv[2], "msg-", 4) == 0 ? test_message_dialog_renderer(argv[2])
                                                           : test_dialog_renderer(argv[2]);
         free(g_mem_base);

@@ -336,6 +336,85 @@ static void test_touch(void) {
     sr_msgdialog_overlay_set_host(0);
 }
 
+/* A long message by touch (#6014): 30 lines, 12 at once.
+ * MUTANT: a drag moves the save list alone -- the message stays on its first line.
+ * MUTANT: a tap on OK answers at once -- the message closes with 18 lines unread.
+ * MUTANT: a tap on Yes passes over the end -- the question is answered before it was shown. */
+static void test_long_touch(void) {
+    DialogUiLines lines = { 0, 12, 30 };
+    sr_msgdialog_overlay_set_host(1);
+    sr_dialog_ui_reset_draw_failed();
+    CHECK(sr_dialog_ui_msg_open(units("Long"), 0, 0u, 0u, 0) == 1, "long touch: a notice opens");
+    uint64_t q = sr_dialog_ui_question();
+    sr_dialog_ui_scroll(q, 5);
+    CHECK(sr_dialog_ui_msg_top() == 0, "long touch: a drag before a frame showed the text moves nothing");
+    sr_dialog_ui_msg_lines(&lines);
+    sr_dialog_ui_drawn(1);
+    sr_dialog_ui_scroll(q + 1u, 5);
+    CHECK(sr_dialog_ui_msg_top() == 0, "long touch: a drag on another question moves nothing");
+    sr_dialog_ui_scroll(q, 5);
+    CHECK(sr_dialog_ui_msg_top() == 5, "long touch: a drag moves the text down");
+    sr_dialog_ui_scroll(q, 2);
+    CHECK(sr_dialog_ui_msg_top() == 2, "long touch: and up");
+    sr_dialog_ui_scroll(q, 99);
+    CHECK(sr_dialog_ui_msg_top() == 18, "long touch: a drag stops at the last lines");
+    sr_dialog_ui_scroll(q, -3);
+    CHECK(sr_dialog_ui_msg_top() == 0 && sr_msgdialog_overlay_active(),
+          "long touch: a drag stops at the first line and answers nothing");
+
+    /* OK moves on, one panel for each frame, and closes once the end was shown. */
+    for (int i = 0; i < 4; i++) sr_dialog_ui_tap(q, DIALOG_TAP_YES);
+    CHECK(sr_msgdialog_overlay_active() && sr_dialog_ui_msg_top() == 11,
+          "long touch: taps on OK move on by one panel, a line kept in view");
+    lines.first = 11;
+    sr_dialog_ui_msg_lines(&lines);
+    sr_dialog_ui_tap(q, DIALOG_TAP_YES);
+    sr_dialog_ui_tap(q, DIALOG_TAP_YES);
+    CHECK(sr_msgdialog_overlay_active() && sr_dialog_ui_msg_top() == 18,
+          "long touch: OK waits until a frame showed the last lines");
+    lines.first = 18;
+    sr_dialog_ui_msg_lines(&lines);
+    sr_dialog_ui_scroll(q, 0);
+    lines.first = 0;
+    sr_dialog_ui_msg_lines(&lines);
+    sr_dialog_ui_tap(q, DIALOG_TAP_YES);
+    CHECK(sr_msgdialog_overlay_poll() == 1, "long touch: once the end was shown, OK closes from anywhere");
+
+    /* Cross on OK closes at once, as before; the buttons scroll with Up and Down. */
+    CHECK(sr_dialog_ui_msg_open(units("Long"), 0, 0u, 0u, 0) == 1, "long touch: a notice opens again");
+    sr_dialog_ui_msg_lines(&lines);
+    sr_dialog_ui_drawn(1);
+    sr_dialog_ui_key(MSGDIALOG_KEY_SELECT);
+    CHECK(sr_msgdialog_overlay_poll() == 1, "long touch: Cross on OK closes at once");
+
+    /* Yes, from either default, answers only once the end was shown; No answers at once. */
+    for (int k = 0; k < 2; k++) {
+        CHECK(sr_dialog_ui_msg_open(units("Long?"), 0, 0u, k ? 0x110u : 0x10u, 0) == 1,
+              "long touch: a question opens");
+        q = sr_dialog_ui_question();
+        lines.first = 0;
+        sr_dialog_ui_msg_lines(&lines);
+        sr_dialog_ui_drawn(1);
+        sr_dialog_ui_tap(q, DIALOG_TAP_YES);
+        CHECK(sr_msgdialog_overlay_active() && sr_dialog_ui_msg_top() == 11, "long touch: Yes moves on first");
+        sr_dialog_ui_scroll(q, 18);
+        sr_dialog_ui_tap(q, DIALOG_TAP_YES);
+        CHECK(sr_msgdialog_overlay_active(), "long touch: a drag to the end is no answer before a frame showed it");
+        lines.first = 18;
+        sr_dialog_ui_msg_lines(&lines);
+        sr_dialog_ui_tap(q, DIALOG_TAP_YES);
+        CHECK(sr_msgdialog_overlay_poll() == 1, "long touch: once the end was shown, Yes answers");
+        CHECK(sr_dialog_ui_msg_open(units("Long?"), 0, 0u, k ? 0x110u : 0x10u, 0) == 1,
+              "long touch: a question opens again");
+        lines.first = 0;
+        sr_dialog_ui_msg_lines(&lines);
+        sr_dialog_ui_drawn(1);
+        sr_dialog_ui_tap(sr_dialog_ui_question(), DIALOG_TAP_NO);
+        CHECK(sr_msgdialog_overlay_poll() == 2, "long touch: No answers at once");
+    }
+    sr_msgdialog_overlay_set_host(0);
+}
+
 static void test_session(void) {
     char name[SAVELIST_NAME_MAX] = "";
     sr_msgdialog_overlay_abandon();
@@ -672,6 +751,7 @@ int main(void) {
     test_list_open_limits();
     test_list_pad();
     test_touch();
+    test_long_touch();
     test_session();
     test_long_messages();
     printf("dialog-ui-selftest: %d checks, %d failures\n", s_checks, s_failures);

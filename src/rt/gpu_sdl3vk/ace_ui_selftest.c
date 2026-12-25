@@ -883,7 +883,7 @@ static void dialog_check(NkUi *ui, const AceUiFrame *f, const char *what) {
               f->pixel_h, f->display_scale, other[0], other[2], box[0], box[2]);
     /* What a finger can tap (#5933): each button, and nothing else in the window. */
     DialogHitMap hits;
-    ace_ui_dialog_hits(&hits, list, f->pixel_w, f->pixel_h, NULL);
+    ace_ui_dialog_hits(&hits, list, f->pixel_w, f->pixel_h, NULL, NULL);
     CHECK(hits.rows == 0, "%s: a question gave rows to tap", what);
     dialog_target_check(&hits, box, DIALOG_TAP_YES, what);
     if (second) dialog_target_check(&hits, other, DIALOG_TAP_NO, what);
@@ -910,7 +910,7 @@ static void save_list_check(NkUi *ui, const AceUiFrame *f, const char *what) {
     const int want = l->count < ACE_UI_SAVE_LIST_ROWS ? l->count : ACE_UI_SAVE_LIST_ROWS;
     int shown = 0;
     DialogHitMap hits;
-    ace_ui_dialog_hits(&hits, list, f->pixel_w, f->pixel_h, l);
+    ace_ui_dialog_hits(&hits, list, f->pixel_w, f->pixel_h, l, NULL);
     CHECK(hits.rows == l->count && dialog_hit_target(&hits, panel[0] + 2, panel[1] + 2) == DIALOG_TAP_NONE,
           "%s: the list's size or a tap on its heading is wrong", what);
     for (int i = 0; i < ACE_UI_SAVE_LIST_ROWS + 1; i++) {
@@ -1065,6 +1065,39 @@ static int dialog_read(NkUi *ui, AceUiFrame *f, const char *text, const char *wh
     return panels;
 }
 
+/* Where a finger drags a long message (#6014): the panel over its buttons, a line at a time.
+ * MUTANT: the lines' distance is left at 0 -- no line is that far under the last one. */
+static void dialog_drag_check(NkUi *ui, const AceUiFrame *f, int total, const char *what) {
+    float density = 1.0f;
+    const NkUiDrawList *list = build(ui, f, &density);
+    int panel[4], button[4], box[4], before[4] = {0, 0, 0, 0}, shown = 0;
+    if (!modal_panel(list, ACE_UI_ID_DIALOG, f, density, panel, what)) return;
+    CHECK(element_bounds(list, ACE_UI_ID_DIALOG_BUTTON, button), "%s: no button", what);
+    while (shown < ACE_UI_DIALOG_LINES && element_bounds(list, ACE_UI_ID_DIALOG_TEXT + (NkUiId)shown, box))
+        shown++;
+    const DialogUiLines lines = { f->dialog_top, shown, total };
+    DialogHitMap hits;
+    ace_ui_dialog_hits(&hits, list, f->pixel_w, f->pixel_h, NULL, &lines);
+    CHECK(shown > 0 && hits.rows == total && hits.first == f->dialog_top && hits.shown == shown,
+          "%s at %dx%d@%.2f: a finger drags %d of %d from %d", what, f->pixel_w, f->pixel_h,
+          f->display_scale, hits.shown, hits.rows, hits.first);
+    CHECK(hits.text[0] == panel[0] && hits.text[2] == panel[2] && hits.text[1] == panel[1] &&
+              hits.text[3] == button[1],
+          "%s at %dx%d@%.2f: the text to drag is [%d,%d,%d,%d]", what, f->pixel_w, f->pixel_h,
+          f->display_scale, hits.text[0], hits.text[1], hits.text[2], hits.text[3]);
+    for (int i = 0; i < shown; i++) {
+        (void)element_bounds(list, ACE_UI_ID_DIALOG_TEXT + (NkUiId)i, box);
+        CHECK(box[1] >= hits.text[1] && box[3] <= hits.text[3] &&
+                  (!i || fabsf((float)(box[1] - before[1]) - hits.line) <= 1.0f),
+              "%s at %dx%d@%.2f: line %d is not %.2f px under the last one, on the text to drag", what,
+              f->pixel_w, f->pixel_h, f->display_scale, i, (double)hits.line);
+        memcpy(before, box, sizeof(before));
+    }
+    const DialogUiLines whole = { 0, shown, shown };
+    ace_ui_dialog_hits(&hits, list, f->pixel_w, f->pixel_h, NULL, &whole);
+    CHECK(!hits.rows && hits.text[2] == 0, "%s: a message that shows whole can be dragged", what);
+}
+
 /* #5931: long and empty messages, in the smallest windows and at 100% and 150% display scale.
  * MUTANT: ACE_UI_DIALOG_LINES 10 -- the 12 lines scroll.
  * MUTANT: message_break cuts instead of breaking between characters -- the kana lose text.
@@ -1102,6 +1135,9 @@ static void cell_dialog_long(void) {
             CHECK(dialog_read(ui, &f, s_lines_60, "a question of 60 lines") > 1, "60 lines fit one panel");
             dialog_open_utf8(s_lines_60, 0u);
             (void)dialog_read(ui, &f, s_lines_60, "a notice of 60 lines");
+            for (f.dialog_top = 0; f.dialog_top <= 7; f.dialog_top += 7)
+                dialog_drag_check(ui, &f, 60, "a long message to drag");
+            f.dialog_top = 0;
             dialog_open_utf8(s_kana, 0x10u);
             (void)dialog_read(ui, &f, s_kana, "a Japanese question without spaces");
             dialog_open_utf8("", 0x10u);
@@ -1258,14 +1294,14 @@ static void cell_dialogs(void) {
             save_list_open_rows(SAVELIST_MODE_LOAD, 20, 0);
             float page_density = 1.0f;
             DialogHitMap page;
-            ace_ui_dialog_hits(&page, build(ui, &f, &page_density), f.pixel_w, f.pixel_h, &s_save_list);
+            ace_ui_dialog_hits(&page, build(ui, &f, &page_density), f.pixel_w, f.pixel_h, &s_save_list, NULL);
             s_save_list.page = page.shown;
             for (int first = 0; first < 20 && page.shown; first += page.shown) {
                 savelist_overlay_scroll(&s_save_list, first);
                 save_list_check(ui, &f, "a list a finger scrolled");
                 float density = 1.0f;
                 DialogHitMap hits;
-                ace_ui_dialog_hits(&hits, build(ui, &f, &density), f.pixel_w, f.pixel_h, &s_save_list);
+                ace_ui_dialog_hits(&hits, build(ui, &f, &density), f.pixel_w, f.pixel_h, &s_save_list, NULL);
                 for (int r = 0; r < hits.shown; r++)
                     reached |= 1u << (dialog_hit_target(&hits, (hits.row[r][0] + hits.row[r][2]) / 2,
                                                         (hits.row[r][1] + hits.row[r][3]) / 2) - DIALOG_TAP_ROW);

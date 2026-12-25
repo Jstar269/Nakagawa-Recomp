@@ -3064,6 +3064,50 @@ static int touch_test_dialog(SDL_TouchID screen) {
     UP(16, 0.5f, ROW_Y(0));
     NOTHING("a drag on a short list");
 
+    /* A long message (#6014): its text scrolls line by line, both ways, and its OK is still a tap. */
+    {
+        DialogHitMap text = { .question = 8, .rows = 30, .first = 4, .shown = 12,
+                              .button = {{400, 500, 600, 540}}, .text = {200, 100, 800, 500}, .line = 20.f };
+#define LINE_Y(i) ((300.f + 20.f * (i)) / 600)
+        dialog_presented(&text, 1000, 600, s_swapchain_gen);
+        DOWN(19, 0.5f, LINE_Y(0));
+        MOVE(19, 0.5f, LINE_Y(0.4f));
+        NOTHING("a shaking finger on a long message");
+        MOVE(19, 0.5f, LINE_Y(-3));
+        SCROLLED("a drag three lines up", 7);
+        text.first = 7;
+        dialog_presented(&text, 1000, 600, s_swapchain_gen);
+        MOVE(19, 0.5f, LINE_Y(2));
+        SCROLLED("the same drag, back down", 2);
+        text.first = 2;
+        dialog_presented(&text, 1000, 600, s_swapchain_gen);
+        UP(19, 0.5f, LINE_Y(2));
+        NOTHING("the lift that ends a drag of the text");
+        DOWN(19, 0.5f, LINE_Y(9));
+        MOVE(19, 0.5f, LINE_Y(-14));
+        UP(19, 0.5f, LINE_Y(-14));
+        SCROLLED("a drag past the message's end", 18);
+        DOWN(19, 0.1f, LINE_Y(0));
+        MOVE(19, 0.1f, LINE_Y(-5));
+        UP(19, 0.1f, LINE_Y(-5));
+        NOTHING("a drag beside a long message");
+        DOWN(19, 0.5f, 505.f / 600);
+        MOVE(19, 0.5f, 535.f / 600);
+        UP(19, 0.5f, 535.f / 600);
+        TAPPED("OK under a long message, with a shaking finger", DIALOG_TAP_YES, 8);
+        DOWN(19, 0.5f, LINE_Y(9));
+        UP(19, 0.5f, by);
+        SCROLLED("a drag from the text onto OK", 0);
+        text.rows = text.shown = 12;                  /* a message that fits gives no text to drag */
+        text.first = 0;
+        dialog_presented(&text, 1000, 600, s_swapchain_gen);
+        DOWN(19, 0.5f, LINE_Y(0));
+        UP(19, 0.5f, LINE_Y(-3));
+        NOTHING("a drag on a message that fits");
+        dialog_presented(&list, 1000, 600, s_swapchain_gen);
+#undef LINE_Y
+    }
+
     /* No dialog in the picture, then none at all: nothing is left for the game either. */
     DOWN(17, 0.5f, ROW_Y(1));
     NOTHING("a finger on the list as it closes");

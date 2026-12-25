@@ -3033,7 +3033,8 @@ static void touch_route(const SDL_TouchFingerEvent *t) {
 /* ---- a finger on a game's question or save list (#5933) ----------------------------------------
  * On every platform with a touch screen, whatever the touch pad's setting. As in the launcher, a
  * tap acts as the finger lifts from the thing it went down on, and one that slid off is no tap.
- * Dragging a list longer than its page scrolls it. A mouse click is not taken here. */
+ * Dragging a list longer than its page scrolls it, and so does dragging a message longer than its
+ * panel (#6014). A mouse click is not taken here. */
 
 /* The last presented picture of a dialog. shown_ns is when things were first where they are now:
  * a finger that went down earlier was aimed at something else, or was there before the question. */
@@ -3052,7 +3053,8 @@ static struct {
     SDL_FingerID finger;
     int target;                   /* DIALOG_TAP_*, NONE once it slid off or scrolls */
     double y;                     /* where it went down, in image pixels */
-    int first, sent;              /* the list's top row then, and the last one asked for */
+    double pitch;                 /* the rows or lines it drags are this far apart; 0: none */
+    int first, sent;              /* the top row or line then, and the last one asked for */
     uint64_t question, generation;
 } s_dialog_finger;
 
@@ -3095,12 +3097,14 @@ static int dialog_picture_current(void) {
 }
 
 #ifdef SR_GUI_DIALOG_RENDER_SELFTEST
-/* The middle of a target on the last presented picture, as SDL gives a finger there. */
+/* The middle of a target on the last presented picture, as SDL gives a finger there; with
+ * DIALOG_TAP_NONE, of the text a finger can drag. */
 int sdl3vk_dialog_test_point(int target, float *x, float *y) {
     const DialogHitMap *h = &s_dialog_shown.hits;
     const int row = target - DIALOG_TAP_ROW - h->first;
-    if (!dialog_picture_current() || target < 0 || row >= SAVELIST_PAGE_ROWS) return 0;
-    const int *r = target < DIALOG_TAP_ROW ? h->button[target] : h->row[row < 0 ? 0 : row];
+    if (!dialog_picture_current() || target < DIALOG_TAP_NONE || row >= SAVELIST_PAGE_ROWS) return 0;
+    const int *r = target < 0 ? h->text
+                 : target < DIALOG_TAP_ROW ? h->button[target] : h->row[row < 0 ? 0 : row];
     if (r[0] >= r[2] || (target >= DIALOG_TAP_ROW && row < 0)) return 0;
     *x = (float)(r[0] + r[2]) / 2.0f / (float)s_dialog_shown.width;
     *y = (float)(r[1] + r[3]) / 2.0f / (float)s_dialog_shown.height;
@@ -3114,11 +3118,11 @@ static void dialog_queue_push(int key, int value) {
     s_key_queue[(s_key_head + s_key_count - 1) % KEY_QUEUE_CAP].field = s_dialog_finger.question;
 }
 
-/* The followed finger is now at (px, py): it slides off its target, or drags the list. */
+/* The followed finger is now at (px, py): it slides off its target, or drags the list or text. */
 static void dialog_finger_moved(double px, double py) {
     const DialogHitMap *h = &s_dialog_shown.hits;
-    const int last = h->rows - h->shown;                           /* the top row at the list's end */
-    const double pitch = h->row[1][1] - h->row[0][1];
+    const int last = h->rows - h->shown;                           /* the top row or line at the end */
+    const double pitch = s_dialog_finger.pitch;
     if (s_dialog_finger.target != DIALOG_TAP_NONE &&
         dialog_hit_target(h, px, py) != s_dialog_finger.target)
         s_dialog_finger.target = DIALOG_TAP_NONE;
@@ -3151,15 +3155,19 @@ static void dialog_finger(const SDL_TouchFingerEvent *t) {
         if (t->timestamp < s_dialog_shown.shown_ns) return;
         const int target = dialog_hit_target(h, px, py);
         /* Between two rows a finger taps nothing, but it can scroll. */
-        const int *top = h->row[0], *end = h->row[h->shown > 0 ? h->shown - 1 : 0];
+        const int *top = h->row[0];
+        const int *end = h->row[h->shown > 0 && h->shown <= SAVELIST_PAGE_ROWS ? h->shown - 1 : 0];
         const int on_list = h->rows > h->shown && px >= top[0] && px < top[2] &&
                             py >= top[1] && py < end[3];
-        if (target == DIALOG_TAP_NONE && !on_list) return;
+        /* A long message is dragged by its text alone: a finger that shakes on OK still taps it. */
+        const int on_text = px >= h->text[0] && px < h->text[2] && py >= h->text[1] && py < h->text[3];
+        if (target == DIALOG_TAP_NONE && !on_list && !on_text) return;
         s_dialog_finger.down = 1;
         s_dialog_finger.touch = t->touchID;
         s_dialog_finger.finger = t->fingerID;
         s_dialog_finger.target = target;
         s_dialog_finger.y = py;
+        s_dialog_finger.pitch = on_text ? (double)h->line : on_list ? h->row[1][1] - h->row[0][1] : 0.0;
         s_dialog_finger.first = s_dialog_finger.sent = h->first;
         s_dialog_finger.question = h->question;
         s_dialog_finger.generation = s_dialog_shown.generation;

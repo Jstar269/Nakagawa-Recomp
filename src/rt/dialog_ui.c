@@ -258,8 +258,17 @@ static void msg_scroll(int by) {
     if (s_msg_top < 0) s_msg_top = 0;
 }
 
+/* Move a scrolling message on by a panel, one line kept in view, while its end was not shown yet.
+ * Several presses before the next frame move on once: no line is passed over unseen. Returns 0
+ * when there is nothing left to show first. */
+static int msg_read_on(void) {
+    if (!sr_dialog_ui_msg_scrolls() || s_msg_end_shown) return 0;
+    if (s_msg_top == s_msg_lines.first) msg_scroll(s_msg_lines.shown > 1 ? s_msg_lines.shown - 1 : 1);
+    return 1;
+}
+
 /* A key a scrolling message takes for itself: Up and Down, and Cross on Yes before the end was
- * shown, which moves on and keeps one line in view. Returns 1 when it took the key. */
+ * shown, which moves on. Returns 1 when it took the key. */
 static int msg_scroll_key(MsgDialogKey key) {
     if (!sr_dialog_ui_msg_scrolls()) return 0;
     if (key == MSGDIALOG_KEY_UP || key == MSGDIALOG_KEY_DOWN) {
@@ -267,10 +276,7 @@ static int msg_scroll_key(MsgDialogKey key) {
         return 1;
     }
     const MsgDialogOverlay *d = sr_msgdialog_overlay_view();
-    if (key != MSGDIALOG_KEY_SELECT || !d->yesno || d->cursor != 0 || s_msg_end_shown) return 0;
-    /* Several presses before the next frame move on once: no line is passed over unseen. */
-    if (s_msg_top == s_msg_lines.first) msg_scroll(s_msg_lines.shown > 1 ? s_msg_lines.shown - 1 : 1);
-    return 1;
+    return key == MSGDIALOG_KEY_SELECT && d->yesno && d->cursor == 0 && msg_read_on();
 }
 
 void sr_dialog_ui_scroll_held(uint32_t held, uint8_t stick_y) {
@@ -380,11 +386,18 @@ void sr_dialog_ui_tap(uint64_t question, int target) {
     if (target > (d->yesno ? DIALOG_TAP_NO : DIALOG_TAP_YES)) return;
     if (d->cursor != target)
         sr_dialog_ui_key(target == DIALOG_TAP_NO ? MSGDIALOG_KEY_RIGHT : MSGDIALOG_KEY_LEFT);
+    /* OK moves a long message on to its end first, as Yes does (#6014). */
+    if (sr_msgdialog_overlay_active() && !d->yesno && msg_read_on()) return;
     sr_dialog_ui_key(MSGDIALOG_KEY_SELECT);
 }
 
 void sr_dialog_ui_scroll(uint64_t question, int first) {
-    if (sr_savelist_overlay_active() && question == s_question) savelist_overlay_scroll(&s_list, first);
+    if (question != s_question) return;
+    if (sr_msgdialog_overlay_active()) {
+        if (sr_dialog_ui_msg_scrolls()) msg_scroll(first - s_msg_top);
+    } else if (sr_savelist_overlay_active()) {
+        savelist_overlay_scroll(&s_list, first);
+    }
 }
 
 void sr_dialog_ui_drawn(int drawn) {

@@ -1148,8 +1148,8 @@ for the drawing), and a person answers them:
   successfully, and input from before that is discarded. A message too long for the window is
   drawn smaller, down to the size of the controls line, and then scrolls with Up, Down and the
   left stick; "More below" says that more follows, and Yes and No stay in view. Yes is taken only
-  once the end was shown: until then Cross on Yes moves on. No and Circle always answer. A question
-  without text shows its two buttons. In a small window the readout, the notices and, last, the
+  once the end was shown: until then Cross on Yes moves on. No, Circle and Cross on OK always
+  answer. A question without text shows its two buttons. In a small window the readout, the notices and, last, the
   cheats marker give way to the question.
 - **A dialog that cannot be shown.** When the display works but the window is too small for the
   dialog, or the UI fonts cannot draw one of a question's characters, that dialog alone is closed:
@@ -1167,8 +1167,9 @@ for the drawing), and a person answers them:
   chooses it, as a tap opens a game in the launcher; an overwrite or a delete is still asked about.
   A tap acts as the finger lifts from the thing it went down on, on the picture in the window: a
   finger that slid off, or was down before that picture, does nothing, and nor does a tap beside. A
-  drag scrolls a list longer than the rows shown, and the cursor stays among the rows shown. A mouse
-  click answers nothing.
+  drag scrolls a list longer than the rows shown, and the cursor stays among the rows shown. A drag on
+  the text of a message that scrolls moves it up and down, and a tap on OK or Yes moves on to its end
+  before it answers. A mouse click answers nothing.
 - **A choice acts on the list as it was shown.** If the game rewrites its parameter block or
   its save list while the list is open, the dialog finishes cancelled and nothing is loaded,
   saved or deleted; stderr names it. A cancel is always a cancel.

@@ -148,9 +148,10 @@ void ace_ui_layout(NkUi *ui, const AceUiFrame *frame);
 /* The visible key caps of a completed layout, clipped to the target. */
 void ace_ui_keyboard_hits(OskHitMap *hits, const NkUiDrawList *list, int width, int height);
 
-/* The same for an open dialog: its buttons, or the rows shown of `rows` when its list is open. */
+/* The same for an open dialog: its buttons, or the rows shown of `rows` when its list is open. With
+ * `lines`, the lines shown of its message, also where a finger drags that message when it scrolls. */
 void ace_ui_dialog_hits(DialogHitMap *hits, const NkUiDrawList *list, int width, int height,
-                        const SaveListOverlay *rows);
+                        const SaveListOverlay *rows, const DialogUiLines *lines);
 
 /* The touch pad's shapes for `view`, in the image's pixels (CPU only; ace_ui_layout draws them
  * over the whole image). Shape i below NK_TOUCH_ZONE_COUNT is zone i's ground: its disc or its

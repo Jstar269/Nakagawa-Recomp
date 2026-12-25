@@ -1661,11 +1661,19 @@ void ace_ui_keyboard_hits(OskHitMap *hits, const NkUiDrawList *list, int width, 
 
 /* The fills of the buttons and the rows, never their labels or borders. */
 void ace_ui_dialog_hits(DialogHitMap *hits, const NkUiDrawList *list, int width, int height,
-                        const SaveListOverlay *rows) {
+                        const SaveListOverlay *rows, const DialogUiLines *lines) {
+    const int scrolls = lines && lines->shown < lines->total;
+    const NkUiDrawCmd *top = NULL, *end = NULL;      /* the first and the last line drawn */
     memset(hits, 0, sizeof(*hits));
     for (uint32_t i = 0; i < list->ncmd; i++) {
         const NkUiDrawCmd *c = &list->cmd[i];
+        if (scrolls && c->kind == NK_UI_DRAW_TEXT && c->element_id >= ACE_UI_ID_DIALOG_TEXT &&
+            c->element_id < ACE_UI_ID_DIALOG_TEXT + (NkUiId)lines->shown) {
+            if (!top) top = c;
+            end = c;
+        }
         if (c->kind != NK_UI_DRAW_RECTANGLE || !c->count) continue;
+        if (scrolls && c->element_id == ACE_UI_ID_DIALOG) (void)hit_rect(c, width, height, hits->text);
         for (int b = 0; b < 2; b++)
             if (c->element_id == ACE_UI_ID_DIALOG_BUTTON + (NkUiId)(2 * b))
                 (void)hit_rect(c, width, height, hits->button[b]);
@@ -1678,6 +1686,15 @@ void ace_ui_dialog_hits(DialogHitMap *hits, const NkUiDrawList *list, int width,
     if (rows && rows->status == SAVELIST_OVERLAY_OPEN) {
         hits->rows = rows->count;
         hits->first = savelist_first_row_of(rows, hits->shown);
+    }
+    if (top && hits->button[0][1] > hits->text[1]) {
+        const uint32_t apart = end->element_id - top->element_id;
+        hits->text[3] = hits->button[0][1];
+        hits->line = apart ? (float)(end->bounds[1] - top->bounds[1]) / (float)apart
+                           : (float)(top->bounds[3] - top->bounds[1]);
+        hits->rows = lines->total;
+        hits->first = lines->first;
+        hits->shown = lines->shown;
     }
 }
 
@@ -1758,7 +1775,8 @@ int ace_ui_record(AceUi *ui, const AceUiTarget *t, const AceUiFrame *f,
     /* Nothing can be tapped on a dialog that did not draw whole. */
     if (dialog && dialog->result == DIALOG_UI_DRAWN) {
         DialogHitMap hits;
-        ace_ui_dialog_hits(&hits, list, frame.pixel_w, frame.pixel_h, dialog_open(f) ? NULL : f->save_list);
+        ace_ui_dialog_hits(&hits, list, frame.pixel_w, frame.pixel_h, dialog_open(f) ? NULL : f->save_list,
+                           &plan.lines);
         if (hits.rows) dialog->lines = (DialogUiLines){ hits.first, hits.shown, hits.rows };
         if (f->dialog_hits) *f->dialog_hits = hits;
     }

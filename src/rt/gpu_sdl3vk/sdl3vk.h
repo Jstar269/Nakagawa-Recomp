@@ -522,7 +522,8 @@ typedef enum {
     SDL3VK_KEY_DONE,       /* the system screen keyboard's Enter (Android's soft keyboard):
                             * finish the entry (#4003). A physical Enter stays ENTER. */
     SDL3VK_KEY_DIALOG_TAP,   /* a finger tapped the target codepoint holds (DIALOG_TAP_*) */
-    SDL3VK_KEY_DIALOG_SCROLL /* a finger dragged the save list: codepoint is its new top row */
+    SDL3VK_KEY_DIALOG_SCROLL /* a finger dragged the save list or a long message:
+                              * codepoint is its new top row or line */
 } Sdl3VkKey;
 
 typedef struct {
