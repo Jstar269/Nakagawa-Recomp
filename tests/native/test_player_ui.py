@@ -4767,7 +4767,7 @@ class NativePlayerUiTests(unittest.TestCase):
         for leave in ("KEY_RETURN", "KEY_ESCAPE"):
             with self.subTest(leave=leave):
                 back = self.run_player("factory-reset", (*ask, leave, "WAIT_MS=100"))
-                self.assertIn(str(0x45C2), self.focus_trail(back), "Right reaches the choice")
+                self.assertIn(str(0x45E8), self.focus_trail(back), "Right reaches the choice")
                 self.assertEqual(self.focus_trail(back)[-1], str(0x4517), "the safe answer")
                 self.assertEqual(self.screens(back)[-1][0], "confirm_factory_reset")
                 self.assertNotIn("Factory reset: ", str(back["stdout"]))
@@ -4776,7 +4776,7 @@ class NativePlayerUiTests(unittest.TestCase):
                                (*ask, "KEY_DOWN", "WAIT_MS=50", "KEY_RIGHT", "WAIT_MS=50",
                                 "KEY_RETURN", "WAIT_MS=300"))
         stdout = str(gone["stdout"])
-        self.assertIn(str(0x45C4), self.focus_trail(gone), "Delete everything is reached")
+        self.assertIn(str(0x45EA), self.focus_trail(gone), "Delete everything is reached")
         moved = re.findall(r"\[PLAYER\] Factory reset: moved (.+) to (.+)$", stdout, re.M)
         deleted = re.findall(r"\[PLAYER\] Factory reset: deleted (.+)$", stdout, re.M)
         self.assertTrue(deleted, stdout)
