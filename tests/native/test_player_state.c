@@ -5006,8 +5006,8 @@ static void test_platform_seam_answers_for_this_host(void) {
                   "Nakagawa could not find your per-user data folder. "
                   "Set XDG_DATA_HOME or HOME") == 0);
     assert(strcmp(player_data_dir_unavailable_text(NK_HOST_ANDROID),
-                  "Nakagawa could not find the app's data folder, which Android names in "
-                  "NK_ANDROID_DATA_DIR when the app starts. Start Nakagawa from its app icon") == 0);
+                  "Nakagawa could not find its data folder. "
+                  "Start Nakagawa from its app icon") == 0);
     assert(strcmp(player_folder_open_failure_hint(NK_HOST_WINDOWS),
                   "Windows could not open it.") == 0);
     assert(strstr(player_folder_open_failure_hint(NK_HOST_LINUX), "xdg-utils") != NULL);
