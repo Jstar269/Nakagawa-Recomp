@@ -13473,7 +13473,10 @@ void player_saves_test_fail_swap_finish(bool fails) {
     s_saves_swap_finish_fails = fails;
 }
 
-static int player_saves_move(const char *from, const char *to, bool replace) {
+void (*g_player_saves_test_before_move)(const char *from);
+
+static int player_saves_move(const char *from, const char *to, int (*move)(const char *, const char *)) {
+    if (g_player_saves_test_before_move) g_player_saves_test_before_move(from);
     if (s_saves_rename_fail_at != 0u) {
         ++s_saves_rename_calls;
         if (s_saves_rename_calls == s_saves_rename_fail_at ||
@@ -13482,10 +13485,11 @@ static int player_saves_move(const char *from, const char *to, bool replace) {
             return -1;
         }
     }
-    return replace ? nk_rename_utf8(from, to) : nk_rename_noreplace_locked_utf8(from, to);
+    return move(from, to);
 }
-#define player_saves_rename(from, to) player_saves_move(from, to, false)
-#define player_saves_publish(from, to) player_saves_move(from, to, true)
+#define player_saves_rename(from, to) player_saves_move(from, to, nk_rename_noreplace_locked_utf8)
+#define player_saves_publish(from, to) player_saves_move(from, to, nk_rename_utf8)
+#define player_saves_publish_wait(from, to) player_saves_move(from, to, nk_replace_wait_utf8)
 
 void (*g_player_saves_test_before_backup)(const char *folder);
 
@@ -13533,7 +13537,7 @@ static bool player_saves_aside_mkdir(const char *folder) {
 
 static int player_saves_aside_rename(const char *from, const char *to) {
     if (g_player_saves_test_refuse_aside && g_player_saves_test_refuse_aside(to, false)) return -1;
-    return player_saves_publish(from, to);
+    return player_saves_move(from, to, nk_replace_wait_utf8);
 }
 
 static bool player_saves_remove_tree(const char *path) {
@@ -13554,7 +13558,10 @@ static bool player_saves_remove_tree(const char *path) {
 #define player_saves_rename nk_rename_noreplace_locked_utf8
 #define player_saves_publish nk_rename_utf8
 #define player_saves_aside_mkdir nk_platform_mkdir_p
-#define player_saves_aside_rename nk_rename_utf8
+/* A removal's moves, there and back, and the backup before it or before Play. Both run on a worker, so
+   they wait for a program that has a file open for a moment (#5900). */
+#define player_saves_aside_rename nk_replace_wait_utf8
+#define player_saves_publish_wait nk_replace_wait_utf8
 #define player_saves_sync_dir nk_platform_sync_dir
 #endif
 
@@ -14026,7 +14033,8 @@ static PlayerSavesResult player_saves_zip_into(PlayerApp *app, const GameRecord 
         player_saves_zip_error(error, error_size, "The backup did not read back whole.", &zerr);
         return PLAYER_SAVES_FAILED;
     }
-    if (player_saves_publish(part, path) != 0) {
+    const bool worker = kind == PLAYER_SAVE_BACKUP_BEFORE_LAUNCH || kind == PLAYER_SAVE_BACKUP_BEFORE_REMOVE;
+    if ((worker ? player_saves_publish_wait(part, path) : player_saves_publish(part, path)) != 0) {
         *why = player_saves_output_reason(nk_platform_last_os_error());
         (void)nk_remove_utf8(part);
         player_saves_error(error, error_size, "The backup could not be saved as %s.", path);
@@ -16143,7 +16151,7 @@ static PlayerSavesAsideResult player_saves_put_back(PlayerSavesAside *items, siz
     while (count-- > 0u) {
         if (!items[count].moved) continue;
         if (nk_platform_path_missing(items[count].live) &&
-            player_saves_publish(items[count].aside, items[count].live) == 0) {
+            player_saves_publish_wait(items[count].aside, items[count].live) == 0) {
             items[count].moved = false;
         } else {
             result = PLAYER_SAVES_ASIDE_LEFT;
@@ -16271,7 +16279,7 @@ static PlayerSavesAsideResult player_saves_try_aside(PlayerSavesAside *items, si
         *refused = i;
         if (!player_saves_move_one_aside(&items[i], units_aside, drive_full))
             return PLAYER_SAVES_ASIDE_PUT_BACK;
-        if (player_saves_publish(items[i].aside, items[i].live) != 0) {
+        if (player_saves_publish_wait(items[i].aside, items[i].live) != 0) {
             items[i].moved = true;
             return PLAYER_SAVES_ASIDE_LEFT;
         }
@@ -19814,6 +19822,7 @@ static bool player_homebrew_package_convert(const PlayerPsnPackage *package,
     bridge.callbacks = callbacks;
     hooks.on_progress = player_psn_bridge_progress;
     hooks.is_cancelled = player_psn_bridge_cancelled;
+    hooks.replace = nk_replace_wait_utf8;
     hooks.user = &bridge;
     nk_psp_ctx_init(&ctx, NULL);
     rc = nk_pbp_identify_file(&ctx, package->pbp_path, &info);
@@ -19996,6 +20005,7 @@ static bool player_psn_retail_convert(const PlayerPsnPackage *package,
     }
     hooks.on_progress = player_psn_bridge_progress;
     hooks.is_cancelled = player_psn_bridge_cancelled;
+    hooks.replace = nk_replace_wait_utf8;
     hooks.user = &bridge;
     nk_psp_ctx_init(&ctx, keys);
     /* The record of the earlier package goes first, so an image this conversion does not

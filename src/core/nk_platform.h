@@ -74,6 +74,9 @@ int nk_rename_noreplace_locked_utf8(const char *from, const char *to);
  * tried again for up to three seconds (#5571). Not for the UI thread. Elsewhere an open file
  * blocks no move, and it is tried once. */
 int nk_rename_wait_utf8(const char *from, const char *to);
+/* The same wait for a move that replaces a file at `to`, as nk_rename_utf8 does: Windows refuses
+ * it also while a program has the old or the new file open (#5900). */
+int nk_replace_wait_utf8(const char *from, const char *to);
 
 /* Filesystem and path utilities (all paths in UTF-8) */
 char nk_platform_path_separator(void);

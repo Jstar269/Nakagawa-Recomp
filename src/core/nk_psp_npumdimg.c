@@ -820,7 +820,8 @@ int nk_npumdimg_convert_file(NkPspCtx *ctx, const char *pbp_path,
 
     rc = nk_npumdimg_check_iso_file(ctx, temp, pbp->disc_id);
     if (rc != NK_PSP_OK) goto done;
-    if (npumdimg_replace(temp, iso_path) != 0) {
+    if ((callbacks != NULL && callbacks->replace != NULL ? callbacks->replace : npumdimg_replace)(
+            temp, iso_path) != 0) {
         rc = nk_psp_fail(ctx, NK_PSP_ERR_INPUT, NULL,
                          "the disc image could not be moved into place");
         goto done;
