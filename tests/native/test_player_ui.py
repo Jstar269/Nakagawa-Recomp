@@ -13334,9 +13334,10 @@ class NativePlayerUiTests(unittest.TestCase):
                                              disc_id="ULUS99998", title="Needs Files")
             (scratch / "eboot.ELF").write_bytes(build_plain_mips_elf())
             (scratch / "notes.txt").write_bytes(b"synthetic")
+            # Choose files is pressed twice: as with the other pickers (#5923) one opens, and it answers.
             ask = ("WAIT_MS=1000", "KEY_O", "PICK_FILE=content://com.example/document/game.iso",
                    "WAIT_VIEW=experimental,15000", "WAIT_LAID_OUT=5000", "KEY_RIGHT", "WAIT_MS=100",
-                   "KEY_RETURN", "WAIT_MS=200")
+                   "KEY_RETURN", "KEY_RETURN", "WAIT_MS=200")
             answer = ("PICK_FILES=content://com.example/document/eboot.ELF|"
                       "content://com.example/document/notes.txt")
             added, late = (self.run_player(
@@ -13357,6 +13358,8 @@ class NativePlayerUiTests(unittest.TestCase):
                          ("experimental", "decrypted-retail"))
         self.assertIn("[PLAYER] Chosen program files: 1 of 2 added.", str(added["stdout"]))
         self.assertNotIn("content://", str(added["stdout"]) + str(added["stderr"]))
+        self.assertNotIn("PICK_DROPPED", str(added["stderr"]), "the second press drops no answer")
+        self.assertNotIn("The file picker could not open", str(added["stderr"]))
         self.assertIn("PICK_DROPPED: a late program file picker reply was not used",
                       str(late["stderr"]))
         self.assertNotIn("Chosen program files", str(late["stdout"]))

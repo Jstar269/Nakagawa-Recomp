@@ -1208,7 +1208,15 @@ static void SDLCALL on_input_files_dialog_callback(void *userdata, const char *c
     }
 }
 
+/* 0 while its picker is open or its answer waits, as for the other two pickers (#5923). */
 static unsigned player_begin_input_files_pick(PlayerApp *app, const PlayerUiNk *ui) {
+    SDL_LockSpinlock(&s_input_files_reply_lock);
+    const bool open = s_input_files_reply.open;
+    SDL_UnlockSpinlock(&s_input_files_reply_lock);
+    if (open) {
+        player_app_pick_ask_again(app, PLAYER_PICK_INPUT_FILES, player_ui_nk_nav_serial(ui));
+        return 0u;
+    }
     unsigned serial = player_app_pick_begin(app, PLAYER_PICK_INPUT_FILES, player_ui_nk_nav_serial(ui));
     SDL_LockSpinlock(&s_input_files_reply_lock);
     const bool older = player_pick_reply_begin(&s_input_files_reply, serial);
@@ -10484,23 +10492,18 @@ static void player_frame_requests(PlayerRun *run) {
     }
     player_take_android_file_pick(app, player_ui_nk_nav_serial(run->next_ui));
     if (app->input_files.request_picker) {
-        if (!player_ui_test_active(&run->ui_test)) {
-            app->input_files.request_picker = false;
-            player_host_show_picker(
-                PLAYER_HOST_PICK_INPUT_FILES, run->window, player_picker_start(app),
-                on_input_files_dialog_callback,
-                (void *)(uintptr_t)player_begin_input_files_pick(app, run->next_ui));
-        } else {
+        const unsigned serial = player_begin_input_files_pick(app, run->next_ui);
+        app->input_files.request_picker = false;
+        if (!serial) {
+            /* The one on screen answers. */
+        } else if (player_ui_test_active(&run->ui_test)) {
             /* The UI test's PICK_FILES answers it, through the same hand-off. */
-            static unsigned s_test_input_files_serial;
-            if (!s_test_input_files_serial) {
-                s_test_input_files_serial = player_begin_input_files_pick(app, run->next_ui);
-            }
-            if (player_ui_test_answer_picker(on_input_files_dialog_callback,
-                                             (void *)(uintptr_t)s_test_input_files_serial)) {
-                app->input_files.request_picker = false;
-                s_test_input_files_serial = 0u;
-            }
+            player_ui_test_open_picker(on_input_files_dialog_callback, (void *)(uintptr_t)serial,
+                                       false);
+        } else {
+            player_host_show_picker(PLAYER_HOST_PICK_INPUT_FILES, run->window,
+                                    player_picker_start(app), on_input_files_dialog_callback,
+                                    (void *)(uintptr_t)serial);
         }
     }
     player_take_input_files_pick(app, player_ui_nk_nav_serial(run->next_ui));
