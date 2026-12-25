@@ -202,8 +202,8 @@ typedef struct GeGpuCpuProfileStats {
  * color test; COLOR_TEST names only the color-test draws whose colour psp.frag cannot reproduce exactly
  * (ge_gpu.c color_test_colour_inexact), and the exact ones ge.c draws after them in the same
  * colour buffer (color_test_soft); GEGPU_CTEST_* below splits it by cause. No state gives WRITE_MASK
- * since psp.frag merges partial write masks (#3294); it keeps its place for the perf columns and the
- * event names. */
+ * since psp.frag merges partial write masks (#3294), or MIPS since it reads any list of levels (#6074);
+ * both keep their places for the perf columns and the event names. */
 enum {
     GEGPU_FALLBACK_STENCIL, GEGPU_FALLBACK_COLOR_TEST, GEGPU_FALLBACK_LOGIC_OP,
     GEGPU_FALLBACK_WRITE_MASK, GEGPU_FALLBACK_RAM_FB, GEGPU_FALLBACK_WIDE_STRIDE,
