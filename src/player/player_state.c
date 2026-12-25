@@ -10056,6 +10056,11 @@ static void player_app_set_older_save_card(PlayerApp *app, const PlayerLaunchWor
     player_error_set_launch_subject(app, &work->game, PLAYER_ERROR_RETRY_PLAY);
 }
 
+/* The sentence has its room beside the longest title and reason: what to do comes last. */
+typedef char player_save_backup_notice_fits[
+    sizeof(NK_UI_STR(ADAPTER_SAVE_BACKUP_FAILED_FORMAT)) <=
+    PLAYER_SAVE_BACKUP_NOTICE_MAX - MAX_TITLE_LEN - PLAYER_SAVE_BACKUP_ERROR_MAX ? 1 : -1];
+
 /* The backup before play failed: the library names the game and why, and what to do. */
 static void player_app_note_save_backup_failed(PlayerApp *app, const GameRecord *game,
                                                const char *error) {

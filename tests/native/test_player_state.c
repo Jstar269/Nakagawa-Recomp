@@ -18886,6 +18886,12 @@ static void test_saves_ready_stick_removal_counts_the_saves_it_does_not_name(voi
         for (size_t i = 0; used < wanted; ++i, ++used)
             deep[used] = i % 60u == 59u && used + 1u < wanted ? nk_platform_path_separator() : 'd';
         deep[used] = '\0';
+        if (long_folder && nk_platform_path_exceeds_limit(deep, true)) {
+            /* Windows, where a program has to declare long paths; neither this one nor the launcher does. */
+            note_case_not_run("a removal's message with a saves folder of 340 characters: this host "
+                              "makes no folder with so long a path");
+            break;
+        }
         assert(nk_platform_mkdir_p(deep) && nk_platform_set_app_data_dir_override(deep));
         stick_fixture_make(&s, "SVN05807");
         assert(strlen(s.f.saves_root) == saves_length);
@@ -34828,6 +34834,29 @@ static void test_library_notices_all_fit(void) {
     puts("[PLAYER_STATE_TEST] ALL LIBRARY NOTICES FIT PASSED");
 }
 
+/* #5918: the notice about a failed backup before play has room for the longest title and reason, so what
+   to do, its last words, is never cut. Failing before: it held 767 characters in all. */
+static void test_save_backup_notice_keeps_its_last_words(void) {
+    static const char tail[] = " To try again, choose Back up saves on the game's Saves page.";
+    PlayerApp *app = (PlayerApp *)calloc(1, sizeof(*app));
+    PlayerLaunchWork *work = (PlayerLaunchWork *)calloc(1, sizeof(*work));
+    assert(app && work);
+    player_app_settings_init_default(&app->settings);
+    snprintf(work->game.disc_id, sizeof(work->game.disc_id), "TEST59180");
+    memset(work->game.title_name, 'T', sizeof(work->game.title_name) - 1u);
+    memset(work->save_backup_error, 'r', sizeof(work->save_backup_error) - 1u);
+    work->failed_step = PLAYER_LAUNCH_STEP_START;
+    work->result = NK_ERROR_GENERIC;
+    assert(!player_app_launch_finish(app, work) && app->save_backup_failed);
+    const char *notice = app->save_backup_notice;
+    assert(strstr(notice, work->game.title_name) && strstr(notice, work->save_backup_error));
+    assert(strlen(notice) > sizeof(tail) &&
+           strcmp(notice + strlen(notice) - (sizeof(tail) - 1u), tail) == 0);
+    free(work);
+    free(app);
+    puts("[PLAYER_STATE_TEST] SAVE BACKUP NOTICE KEEPS ITS LAST WORDS PASSED");
+}
+
 /* #5918: the start that finishes the first move can still fail for another reason. The library
    names the kept copies after the card, once. Failing before: only a start that ran the game set
    the notice, and no later start moves anything, so it never came. */
@@ -38182,6 +38211,7 @@ int main(int argc, char **argv) {
     test_older_saves_found_after_the_window();
     test_older_saves_more_text();
     test_library_notices_all_fit();
+    test_save_backup_notice_keeps_its_last_words();
     test_kept_copies_notice_survives_a_failed_start();
     test_single_instance_per_data_folder();
     test_disc_picker_failure_shows_a_card();

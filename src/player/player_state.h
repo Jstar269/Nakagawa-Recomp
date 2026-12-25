@@ -72,6 +72,10 @@ typedef struct {
 
 #define MAX_LIBRARY_GAMES NK_MAX_GAMES
 #define MAX_TITLE_LEN NK_MAX_TITLE_LEN
+/* Why the backup before play failed, and the library's notice about it: the game's title, that reason
+   and the sentence around them (ADAPTER_SAVE_BACKUP_FAILED_FORMAT), whole. */
+#define PLAYER_SAVE_BACKUP_ERROR_MAX (NK_MAX_PATH + 256)
+#define PLAYER_SAVE_BACKUP_NOTICE_MAX (MAX_TITLE_LEN + PLAYER_SAVE_BACKUP_ERROR_MAX + 160)
 #define MAX_PATH_LEN NK_MAX_PATH
 #define MAX_DISC_ID_LEN NK_MAX_DISC_ID_LEN
 #define MAX_SHOWCASE_GAMES 8
@@ -1723,7 +1727,7 @@ struct PlayerApp {
      * why on the library, until a backup of that game works or it leaves the library. */
     bool save_backup_failed;
     char save_backup_disc_id[NK_MAX_DISC_ID_LEN];
-    char save_backup_notice[768];
+    char save_backup_notice[PLAYER_SAVE_BACKUP_NOTICE_MAX];
     char saves_left_out[NK_MAX_PATH]; /* the odd stick entry the log named last, so once each */
     /* The earlier data folders of a Linux or macOS install are in use and the new one exists too
      * (#324, nk_data_layout_notice): both named, for the whole run, or an empty string. Shown on
@@ -3399,7 +3403,7 @@ typedef struct {
     NkLaunchDataRootStatus data_root_status;
     char package_error[2048];
     char data_root_reason[1024];
-    char save_backup_error[NK_MAX_PATH + 256];
+    char save_backup_error[PLAYER_SAVE_BACKUP_ERROR_MAX];
     bool save_backup_redirected;
     size_t save_backup_unsure; /* saves on the shared stick that may be this game's, not backed up */
     /* The newest backup before play holds the saves as they are. False also when none was made. */
