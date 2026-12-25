@@ -2546,34 +2546,45 @@ class TestPlayerPackageRoute(unittest.TestCase):
             self.skipTest("WINDOWS_ONLY: the build tools download (and its consent card) is "
                           "Windows-only; elsewhere a missing tool stops the build from starting")
 
-    def run_prepare_build(self, iso_path: Path, path: str | None = None,
-                          install_root: Path | None = None
-                          ) -> subprocess.CompletedProcess:
+    def run_prepare_build(self, iso_path: Path, install_root: Path | None = None,
+                          player: Path | None = None) -> subprocess.CompletedProcess:
         """--prepare on iso_path with this checkout's tools/ (or install_root when given,
-        via NK_INSTALL_ROOT: the scratch build root has none beside the player), and PATH
-        replaced when path is given."""
+        via NK_INSTALL_ROOT: the scratch build root has none beside the player), run by the
+        class's player or by the copy of it given as player."""
         environment = self._isolated_profile_env()
         environment["NK_INSTALL_ROOT"] = str(install_root or ROOT)
-        if path is not None:
-            environment["PATH"] = path
         return subprocess.run(
-            [str(self.player), "--prepare", f"--user-data-root={self.user_root}",
+            [str(player or self.player), "--prepare", f"--user-data-root={self.user_root}",
              "--expect-disc=TEST00007", f"--game={iso_path}"],
             cwd=ROOT, env=environment, capture_output=True, text=True, timeout=600,
         )
 
+    def release_player_without_prereqs(self) -> Path:
+        """The player copied into a release ZIP's bin/, with source/tools/nk_cli.py beside it
+        and no prereqs/. A release install uses only its own Python or the one it downloaded
+        (package_builder_find_python_in_root), so there it has no build tools whatever this PC
+        has. A checkout's player also looks in MSYS_PATH and C:/msys64/ucrt64, and the second
+        is a fixed folder that no environment can hide (#5964)."""
+        release = self.root / "release-no-tools"
+        (release / "bin").mkdir(parents=True)
+        for built in (self.player, *self.player.parent.glob("*.dll")):
+            shutil.copy2(built, release / "bin" / built.name)
+        cli = release / "source" / "tools" / "nk_cli.py"
+        cli.parent.mkdir(parents=True)
+        shutil.copy2(TOOLS / "nk_cli.py", cli)
+        copied: Path = release / "bin" / self.player.name
+        return copied
+
     def test_prepare_without_build_tools_stops_with_code_3(self):
-        """The build half of --prepare never asks anything (#3183 review): with no GCC or make
-        it may use (none bundled, none downloaded, none on PATH), the build would need the
-        tool download's consent card, so --prepare stops with code 3 and says how to get the
-        tools, after staging the game and before any package is written."""
+        """The build half of --prepare never asks anything (#3183 review): with no build tools
+        it may use (none in the release, none downloaded), the build would need the tool
+        download's consent card, so --prepare stops with code 3 and says how to get the
+        tools, after staging the game and before any package is written. The PC's own Python,
+        GCC and make stay on PATH: a release never uses them."""
         self.skip_unless_build_tools_download()
         self.skip_if_toolchain_unavailable()
-        tool_names = ("gcc.exe", "mingw32-make.exe", "make.exe")
-        kept = [entry for entry in os.environ.get("PATH", "").split(os.pathsep)
-                if entry and not any((Path(entry) / name).is_file() for name in tool_names)]
         completed = self.run_prepare_build(self.showcase_disc("showcase-no-tools.iso"),
-                                           os.pathsep.join(kept))
+                                           player=self.release_player_without_prereqs())
         output = completed.stdout + completed.stderr
         self.assertEqual(completed.returncode, 3, output)
         self.assertIn("STAGING_RESULT status=PASS", completed.stdout)
