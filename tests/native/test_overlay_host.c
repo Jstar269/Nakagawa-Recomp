@@ -128,6 +128,33 @@ static bool key(SDL_Keycode code) {
     return changed;
 }
 
+/* The frame for a menu over a running game (#5853) is handed back, not drawn: it takes the keys and
+   gives the choice as a drawn one does, needs no renderer, and a closed host gives none. */
+static void test_a_built_frame_takes_input_without_a_renderer(void) {
+    const NkUiDrawList *list = NULL;
+    float density = 0.0f;
+    CHECK(nk_overlay_host_text(g_host) != NULL && nk_overlay_host_text(NULL) == NULL,
+          "build: the host's fonts");
+    CHECK(nk_overlay_host_build(g_host, 1280, 800, 1.0f, 1.0f, &g_model, &g_last, &density) == NULL,
+          "build: a closed host gives no frame");
+    nk_overlay_host_open(g_host, NK_OVERLAY_OPEN_USER, 0u);
+    g_model.running = true;
+    for (int i = 0; i < 2; ++i) {
+        list = nk_overlay_host_build(g_host, 1920, 1200, 1.5f, 1.5f, &g_model, &g_last, &density);
+    }
+    CHECK(list != NULL && list->ncmd > 0u && density == 1.5f && g_last.kind == NK_OVERLAY_ACT_NONE,
+          "build: a frame at the window's density");
+    CHECK(g_model.logical_width == 1280.0f && g_model.logical_height == 800.0f,
+          "build: laid out for the window's logical size");
+    CHECK(nk_overlay_host_build(g_host, 0, 800, 1.0f, 1.0f, &g_model, &g_last, &density) == NULL,
+          "build: no window, no frame");
+    CHECK(key(SDLK_ESCAPE), "build: esc");
+    list = nk_overlay_host_build(g_host, 1920, 1200, 1.5f, 1.5f, &g_model, &g_last, &density);
+    CHECK(list != NULL && g_last.kind == NK_OVERLAY_ACT_RESUME, "build: esc goes back to the game");
+    g_model.running = false;
+    nk_overlay_host_close(g_host);
+}
+
 static void test_menu_to_settings_and_back(void) {
     size_t card_pixels = 0;
     int x, y;
@@ -1270,6 +1297,7 @@ int main(int argc, char **argv) {
     test_a_stick_held_at_close_scrolls_no_later_pause();
     CHECK(canvas_make(&g_canvas, 1280, 800), "stick: the usual window again");
     test_high_contrast_focus();
+    test_a_built_frame_takes_input_without_a_renderer();
     test_pad_lost_and_resize();
     test_prompts_follow_the_pad_in_use();
     test_pad_lost_hears_the_pads_the_game_opens();

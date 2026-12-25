@@ -1089,9 +1089,12 @@ class NativeHostExitSourceTests(unittest.TestCase):
         self.assertIn("SDL_FillSurfaceRect(s_pause_surface, NULL, 0)) return 0;\n            return 1;", notice,
                       "notice failure fallback does not clear the menu layer to transparent and go on")
 
-        enter = _function_body(gui, "void gui_pause_enter(void) {")
-        create = enter.index("nk_overlay_host_create(")
-        self.assertIn("s_pause_host_error, sizeof(s_pause_host_error)", enter[create:enter.index(";", create)])
+        # Both menus load the pages in one place: the pause, and the menu over a running game (#5853).
+        load = _function_body(gui, "static void gui_pause_pages_load(void) {")
+        create = load.index("nk_overlay_host_create(")
+        self.assertIn("s_pause_host_error, sizeof(s_pause_host_error)", load[create:load.index(";", create)])
+        self.assertIn("gui_pause_pages_load();", _function_body(gui, "void gui_pause_enter(void) {"))
+        self.assertEqual(gui.count("    gui_pause_pages_load();\n"), 2)
 
         route = _function_body(gui, "static void gui_pause_input(const void *event, void *user) {")
         opened = route.index("if (nk_overlay_host_is_open(s_pause_host)) {")

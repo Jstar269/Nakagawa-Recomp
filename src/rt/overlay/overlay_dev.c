@@ -495,7 +495,7 @@ NkOverlayAction nk_overlay_page_profile(NkUi *ui, NkOverlayState *state,
     if (bars > NK_OVERLAY_PROFILE_BARS) bars = NK_OVERLAY_PROFILE_BARS;
     inner = nk_overlay_page_begin(ui, model, 760.0f);
     if (inner <= 0.0f) return result;
-    nk_ui_eyebrow(ui, PROFILE_ID_EYEBROW, NK_UI_STR(OVERLAY_DEV_EYEBROW));
+    nk_ui_eyebrow(ui, PROFILE_ID_EYEBROW, NK_OVERLAY_STR(model, OVERLAY_DEV_EYEBROW));
     nk_ui_text_role(ui, PROFILE_ID_TITLE, NK_UI_STR(OVERLAY_PROFILE_TITLE), NK_UI_TYPE_TITLE, theme->paper);
     if (rows == 0u) {
         nk_ui_text_role(ui, PROFILE_ID_EMPTY, NK_UI_STR(OVERLAY_PROFILE_EMPTY), NK_UI_TYPE_BODY,

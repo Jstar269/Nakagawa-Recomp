@@ -36,9 +36,9 @@ does not make this file stale. `--details` prints them to stdout.
 
 ## Summary
 
-- helpers: **583** (declared in `recomp.h`: 498)
-- reach class: emitter-reached 97, production-runtime-only 446, selftest-only 0, address-only 5, none 35
-- provenance class of the home definition: declared-only 1, project_authored_attested 85, upstream_derived 497
+- helpers: **587** (declared in `recomp.h`: 502)
+- reach class: emitter-reached 97, production-runtime-only 450, selftest-only 0, address-only 5, none 35
+- provenance class of the home definition: declared-only 1, project_authored_attested 88, upstream_derived 498
 
 ## Helpers
 
@@ -117,6 +117,9 @@ does not make this file stale. `--details` prints them to stdout.
 | `gui_present` | `platform/n3ds/lite_present.c`, `rt/gui.c` | yes | production-runtime-only | `platform/n3ds/lite_present.c`: project_authored_attested; `rt/gui.c`: upstream_derived |
 | `gui_pump` | `platform/n3ds/lite_present.c`, `rt/gui.c` | yes | production-runtime-only | `platform/n3ds/lite_present.c`: project_authored_attested; `rt/gui.c`: upstream_derived |
 | `gui_quit_requested` | `platform/n3ds/lite_present.c`, `rt/gui.c` | yes | production-runtime-only | `platform/n3ds/lite_present.c`: project_authored_attested; `rt/gui.c`: upstream_derived |
+| `gui_running_menu_frame` | `platform/n3ds/lite_present.c`, `rt/gui.c` | yes | production-runtime-only | `platform/n3ds/lite_present.c`: project_authored_attested; `rt/gui.c`: upstream_derived |
+| `gui_running_menu_is_open` | `platform/n3ds/lite_present.c`, `rt/gui.c` | yes | production-runtime-only | `platform/n3ds/lite_present.c`: project_authored_attested; `rt/gui.c`: upstream_derived |
+| `gui_running_menu_open` | `platform/n3ds/lite_present.c`, `rt/gui.c` | yes | production-runtime-only | `platform/n3ds/lite_present.c`: project_authored_attested; `rt/gui.c`: upstream_derived |
 | `gui_shutdown` | `platform/n3ds/lite_present.c`, `rt/gui.c` | yes | production-runtime-only | `platform/n3ds/lite_present.c`: project_authored_attested; `rt/gui.c`: upstream_derived |
 | `gui_stick_dead_zone` | `platform/n3ds/lite_present.c`, `rt/gui.c` | yes | production-runtime-only | `platform/n3ds/lite_present.c`: project_authored_attested; `rt/gui.c`: upstream_derived |
 | `gui_stop_requested` | `platform/n3ds/lite_present.c`, `rt/gui.c` | yes | production-runtime-only | `platform/n3ds/lite_present.c`: project_authored_attested; `rt/gui.c`: upstream_derived |
@@ -480,6 +483,7 @@ does not make this file stale. `--details` prints them to stdout.
 | `sr_native_memmove_checked` | `rt/recomp.h` | yes | none | `rt/recomp.h`: upstream_derived |
 | `sr_native_memset` | `rt/recomp.h` | yes | production-runtime-only | `rt/recomp.h`: upstream_derived |
 | `sr_native_memset_checked` | `rt/recomp.h` | yes | none | `rt/recomp.h`: upstream_derived |
+| `sr_net_in_room` | `rt/hle_network.c` | yes | production-runtime-only | `rt/hle_network.c`: upstream_derived |
 | `sr_net_refuses_during_session` | `rt/hle_network.c` | yes | production-runtime-only | `rt/hle_network.c`: upstream_derived |
 | `sr_newlib_free` | `rt/recomp.c` | yes | production-runtime-only | `rt/recomp.c`: upstream_derived |
 | `sr_newlib_malloc` | `rt/recomp.c` | yes | production-runtime-only | `rt/recomp.c`: upstream_derived |

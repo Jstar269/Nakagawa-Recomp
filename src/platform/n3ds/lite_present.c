@@ -344,6 +344,9 @@ int gui_pause_busy_reason(void) { return SR_PAUSE_REFUSED_NO_PRESENTER; }
 void gui_pause_enter(void) { fprintf(stderr, "LITE_PAUSE_PRESENTER_UNAVAILABLE\n"); }
 SrPauseFrame gui_pause_frame(void) { return SR_PAUSE_FRAME_RESUME; }
 void gui_pause_leave(void) {}
+int gui_running_menu_is_open(void) { return 0; }
+int gui_running_menu_open(SrPauseSource source) { (void)source; return 0; }
+void gui_running_menu_frame(void) {}
 void gui_ace_vblank(uint32_t vcount) {
     (void)vcount;
     lite_quit("LITE_ACE_PRESENTATION_UNAVAILABLE", LITE_FAILURE);

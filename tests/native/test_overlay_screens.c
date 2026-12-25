@@ -81,6 +81,7 @@ static bool test_raster(void *user, int font, int px, uint32_t glyph, NkUiGlyphB
 }
 
 static NkUiTextBackend g_text;
+static NkOverlayVram synthetic_vram(void);
 
 static NkUi *overlay_ui(int width, int height, float display_scale) {
     NkUiConfig config;
@@ -746,6 +747,83 @@ static void test_pad_lost(void) {
     nk_ui_destroy(ui);
 }
 
+/* The colour of the first command that fills the whole w x h window, 0 for none. */
+static uint32_t whole_window_fill(NkUi *ui, NkOverlayState *state, const NkOverlayModel *model, int w,
+                                  int h) {
+    const NkUiDrawList *list;
+    nk_ui_begin(ui, 0.0);
+    (void)nk_overlay_frame(ui, state, model);
+    list = nk_ui_end(ui);
+    for (uint32_t i = 0u; list != NULL && i < list->ncmd; ++i) {
+        const NkUiDrawCmd *cmd = &list->cmd[i];
+        if (cmd->kind == NK_UI_DRAW_RECTANGLE && cmd->bounds[0] <= 0 && cmd->bounds[1] <= 0 &&
+            cmd->bounds[2] >= w && cmd->bounds[3] >= h) {
+            return cmd->rgba_pm;
+        }
+    }
+    return 0u;
+}
+
+/* In a room the game goes on behind the menu (#5853): no page says it is paused, each lays the
+   scrim over the moving picture itself, and the VRAM viewer, which needs a paused game, is off with
+   the reason. The paused pages keep their words and their lists (the goldens). */
+static void test_running_game(void) {
+    static const NkOverlayScreen screens[] = {
+        NK_OVERLAY_SCREEN_MENU, NK_OVERLAY_SCREEN_SETTINGS, NK_OVERLAY_SCREEN_CONTROLS,
+        NK_OVERLAY_SCREEN_QUIT, NK_OVERLAY_SCREEN_PAD_LOST, NK_OVERLAY_SCREEN_PROFILE
+    };
+    NkUi *ui = overlay_ui(1280, 800, 1.0f);
+    NkOverlayModel model = base_model(1280.0f, 800.0f);
+    NkOverlayVram vram = synthetic_vram();
+    NkOverlayState state;
+    NkOverlayAction action;
+    if (ui == NULL) return;
+    model.developer = true;
+    model.vram = &vram;
+    for (size_t i = 0; i < sizeof(screens) / sizeof(screens[0]); ++i) {
+        for (int variant = 0; variant < 2; ++variant) {
+            nk_overlay_open(&state, NK_OVERLAY_OPEN_USER);
+            state.screen = screens[i];
+            model.saving = model.pad_connected = variant != 0;
+            model.title_name = variant != 0 ? "Synthetic Showcase Scene" : NULL;
+            model.running = false;
+            CHECK(whole_window_fill(ui, &state, &model, 1280, 800) == 0u,
+                  "a paused page leaves the scrim to the presenter");
+            model.running = true;
+            CHECK(whole_window_fill(ui, &state, &model, 1280, 800) != 0u,
+                  "a page over a running game draws the scrim");
+            CHECK(!frame_has_text(ui, &state, &model, "PAUSE") &&
+                      !frame_has_text(ui, &state, &model, "ause") &&
+                      !frame_has_text(ui, &state, &model, "RESUME") &&
+                      !frame_has_text(ui, &state, &model, "Resume"),
+                  "no page over a running game speaks of a pause");
+            CHECK(screens[i] == NK_OVERLAY_SCREEN_QUIT ||
+                      frame_has_text(ui, &state, &model, "GAME STILL RUNNING"),
+                  "the page says that the game runs");
+        }
+    }
+    model.saving = false;
+    model.pad_connected = true;
+    nk_overlay_open(&state, NK_OVERLAY_OPEN_USER);
+    CHECK(frame_has_text(ui, &state, &model, NK_UI_EN_OVERLAY_MENU_HINT_RUNNING), "the menu says why");
+    CHECK(frame_has_text(ui, &state, &model, "NOT IN A ROOM"), "the VRAM viewer's entry says why it is off");
+    (void)settle(ui, &state, &model);
+    nk_ui_focus(ui, NK_OVERLAY_ID_VRAM);
+    (void)settle(ui, &state, &model);
+    (void)frame_with(ui, &state, &model, NK_UI_EV_ACTIVATE, NK_UI_DIR_NONE);
+    CHECK(state.screen == NK_OVERLAY_SCREEN_MENU, "the VRAM viewer does not open over a running game");
+    nk_overlay_go(&state, NK_OVERLAY_SCREEN_VRAM, 0u);
+    CHECK(!frame_has(ui, &state, &model, NK_OVERLAY_ID_VRAM_SOURCE) &&
+              state.screen == NK_OVERLAY_SCREEN_MENU,
+          "the VRAM page is not drawn over a running game");
+    nk_overlay_open(&state, NK_OVERLAY_OPEN_USER);
+    (void)settle(ui, &state, &model);
+    CHECK(nk_ui_focused(ui) == NK_OVERLAY_ID_RESUME, "the menu starts on BACK TO GAME");
+    action = frame_with(ui, &state, &model, NK_UI_EV_ACTIVATE, NK_UI_DIR_NONE);
+    CHECK(action.kind == NK_OVERLAY_ACT_RESUME, "BACK TO GAME closes the menu");
+    nk_ui_destroy(ui);
+}
+
 /* The bounds of the first command of `kind` that `id` drew this frame; false when none did. */
 static bool frame_bounds(NkUi *ui, NkOverlayState *state, const NkOverlayModel *model, NkUiId id,
                          int kind, int out[4]) {
@@ -1116,7 +1194,8 @@ static void test_fits_every_window(void) {
         int bar_top = sizes[s].h - (int)(NK_UI_PROMPT_BAR_HEIGHT * sizes[s].scale + 0.5f);
         int edge = (int)(NK_UI_SAFE_AREA_MIN * sizes[s].scale + 0.5f);
         if (ui == NULL) continue;
-        for (int screen = 0; screen < NK_OVERLAY_SCREEN_COUNT; ++screen) {
+        for (int page = 0; page < 2 * NK_OVERLAY_SCREEN_COUNT; ++page) {
+            const int screen = page / 2, running = page % 2;   /* paused, then over a running game */
             NkOverlayState state;
             const NkUiDrawList *list;
             char label[96];
@@ -1126,6 +1205,7 @@ static void test_fits_every_window(void) {
             nk_overlay_open(&state, NK_OVERLAY_OPEN_USER);
             state.screen = (NkOverlayScreen)screen;
             model.saving = screen == NK_OVERLAY_SCREEN_QUIT && s == 0u;
+            model.running = running != 0;
             nk_ui_begin(ui, 0.0);
             (void)nk_overlay_frame(ui, &state, &model);
             list = nk_ui_end(ui);
@@ -2164,6 +2244,7 @@ int main(int argc, char **argv) {
     test_controls_long_bindings_fit_their_cells();
     test_quit();
     test_pad_lost();
+    test_running_game();
     test_fits_every_window();
     test_narrow_window_pages_complete();
     test_menu_fits_small_windows();

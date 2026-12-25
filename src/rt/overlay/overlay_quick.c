@@ -212,7 +212,7 @@ NkOverlayAction nk_overlay_page_settings(NkUi *ui, NkOverlayState *state,
                                         compact ? QUICK_CARD_WIDTH_COMPACT : QUICK_CARD_WIDTH);
     if (inner <= 0.0f) return result;
     for (int i = 0; i < NK_OVERLAY_SCALING_COUNT; ++i) scalings[i] = nk_overlay_scaling_label(i);
-    nk_ui_eyebrow(ui, QUICK_ID_EYEBROW, NK_UI_STR(OVERLAY_SETTINGS_EYEBROW));
+    nk_ui_eyebrow(ui, QUICK_ID_EYEBROW, NK_OVERLAY_STR(model, OVERLAY_SETTINGS_EYEBROW));
     nk_ui_text_role(ui, QUICK_ID_TITLE, NK_UI_STR(OVERLAY_SETTINGS_TITLE), NK_UI_TYPE_TITLE, theme->paper);
     {
         NkUiLayout rows = nk_overlay_layout(NK_UI_LAYOUT_COLUMN, nk_overlay_grow(),

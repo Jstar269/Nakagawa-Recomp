@@ -4,7 +4,8 @@
 /* The overlay's dialogs, in the error-dialog form (docs/PLAYER_UI_DESIGN.md, Error
    dialogs): a status eyebrow, a title that says what happened, what to do, and the
    buttons with the recommended action first. Quit asks before ending the run and
-   refuses while the game is saving; a lost controller pauses the game and says so. */
+   refuses while the game is saving; a lost controller pauses the game and says so. In a room
+   the game goes on (model->running, #5853), and the words say that it runs. */
 
 #include "nk_overlay.h"
 #include "nk_ui_text.h"
@@ -56,9 +57,11 @@ NkOverlayAction nk_overlay_page_quit(NkUi *ui, NkOverlayState *state, const NkOv
         /* Ending the run now would cut the save off part-way. */
         nk_overlay_eyebrow(ui, DIALOG_ID_EYEBROW, DIALOG_MARK_TRIANGLE, NK_UI_STR(OVERLAY_QUIT_SAVING_EYEBROW),
                            theme->warning);
-        dialog_text(ui, NK_UI_STR(OVERLAY_QUIT_SAVING_TITLE), NK_UI_STR(OVERLAY_QUIT_SAVING_BODY), inner);
+        dialog_text(ui, NK_UI_STR(OVERLAY_QUIT_SAVING_TITLE), NK_OVERLAY_STR(model, OVERLAY_QUIT_SAVING_BODY),
+                    inner);
         if (actions_begin(ui)) {
-            if (nk_ui_button(ui, NK_OVERLAY_ID_RESUME, NK_UI_STR(OVERLAY_BUTTON_RESUME), NK_UI_BUTTON_PRIMARY)) {
+            if (nk_ui_button(ui, NK_OVERLAY_ID_RESUME, NK_OVERLAY_STR(model, OVERLAY_BUTTON_RESUME),
+                             NK_UI_BUTTON_PRIMARY)) {
                 result = nk_overlay_action(NK_OVERLAY_ACT_RESUME, 0);
             }
             if (nk_ui_button(ui, NK_OVERLAY_ID_QUIT_STAY, NK_UI_STR(OVERLAY_BUTTON_BACK), 0u)) go_back = true;
@@ -102,23 +105,25 @@ NkOverlayAction nk_overlay_page_pad_lost(NkUi *ui, NkOverlayState *state,
     if (inner <= 0.0f) return result;
     if (model->pad_connected) {
         nk_overlay_eyebrow(ui, DIALOG_ID_EYEBROW, DIALOG_MARK_DOT,
-                           NK_UI_STR(OVERLAY_PAD_CONNECTED_EYEBROW), theme->ready);
-        dialog_text(ui, NK_UI_STR(OVERLAY_PAD_CONNECTED_TITLE), NK_UI_STR(OVERLAY_PAD_CONNECTED_BODY), inner);
+                           NK_OVERLAY_STR(model, OVERLAY_PAD_CONNECTED_EYEBROW), theme->ready);
+        dialog_text(ui, NK_UI_STR(OVERLAY_PAD_CONNECTED_TITLE), NK_OVERLAY_STR(model, OVERLAY_PAD_CONNECTED_BODY),
+                    inner);
     } else {
         nk_overlay_eyebrow(ui, DIALOG_ID_EYEBROW, DIALOG_MARK_TRIANGLE,
-                           NK_UI_STR(OVERLAY_PAD_LOST_EYEBROW), theme->warning);
-        dialog_text(ui, NK_UI_STR(OVERLAY_PAD_LOST_TITLE), NK_UI_STR(OVERLAY_PAD_LOST_BODY), inner);
+                           NK_OVERLAY_STR(model, OVERLAY_PAD_LOST_EYEBROW), theme->warning);
+        dialog_text(ui, NK_UI_STR(OVERLAY_PAD_LOST_TITLE), NK_OVERLAY_STR(model, OVERLAY_PAD_LOST_BODY), inner);
     }
     if (actions_begin(ui)) {
-        if (nk_ui_button(ui, NK_OVERLAY_ID_PAD_RESUME, NK_UI_STR(OVERLAY_BUTTON_RESUME), NK_UI_BUTTON_PRIMARY)) {
+        if (nk_ui_button(ui, NK_OVERLAY_ID_PAD_RESUME, NK_OVERLAY_STR(model, OVERLAY_BUTTON_RESUME),
+                         NK_UI_BUTTON_PRIMARY)) {
             result = nk_overlay_action(NK_OVERLAY_ACT_RESUME, 0);
         }
-        if (nk_ui_button(ui, NK_OVERLAY_ID_PAD_MENU, NK_UI_STR(OVERLAY_PAD_LOST_MENU), 0u)) {
+        if (nk_ui_button(ui, NK_OVERLAY_ID_PAD_MENU, NK_OVERLAY_STR(model, OVERLAY_PAD_LOST_MENU), 0u)) {
             nk_overlay_go(state, NK_OVERLAY_SCREEN_MENU, 0u);
         }
         nk_ui_end_container(ui);
     }
-    /* Back keeps the game paused: it goes to the menu, never into the game. */
+    /* Back goes to the menu, never into the game: a paused game stays paused. */
     if (result.kind == NK_OVERLAY_ACT_NONE && nk_ui_take_event(ui, NK_UI_EV_BACK, NULL)) {
         nk_overlay_go(state, NK_OVERLAY_SCREEN_MENU, 0u);
     }

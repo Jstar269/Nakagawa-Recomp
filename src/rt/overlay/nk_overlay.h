@@ -247,6 +247,10 @@ typedef struct {
     unsigned long long texdump_saved;
     unsigned long long texdump_changing;
     const char *texdump_stopped;
+    /* The game goes on behind the menu, because it is in a room (#5853): the pages lay the scrim
+       over the game's moving picture themselves, say that the game runs, and what needs a paused
+       game (the VRAM viewer) is off, with the reason. False: the game is paused. */
+    bool running;
 } NkOverlayModel;
 
 /* Which page is up and where focus returns. Zero-initialised is closed. */
@@ -302,6 +306,10 @@ const char *nk_overlay_scaling_label(int scaling);
 /* ---- Between the overlay's own files (nk_overlay.c and the overlay_*.c pages) ---- */
 
 NkOverlayAction nk_overlay_action(NkOverlayActionKind kind, int value);
+/* The words of a paused game, or those of one that goes on behind the menu: the string `key`,
+   or `key`_RUNNING. */
+#define NK_OVERLAY_STR(model, key) \
+    ((model)->running ? NK_UI_STR(key##_RUNNING) : NK_UI_STR(key))
 /* Shows `screen` and focuses `focus` (0: the page's default) on its first frame. */
 void nk_overlay_go(NkOverlayState *state, NkOverlayScreen screen, NkUiId focus);
 NkUiSizing nk_overlay_grow(void);

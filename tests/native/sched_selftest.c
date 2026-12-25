@@ -7252,6 +7252,122 @@ static void test_pause_s11_refusal_verdicts(void) {
         pause_test_set_env(automation[i], had[i] ? keep[i] : NULL);
 }
 
+/* S11b (#5853): in a room (game_goes_on) a person's request and a lost controller open the menu and
+ * stop nothing: no clock anchor moves, guest time goes on, the sound is never held. Outside a room the
+ * same request pauses as ever. The background and a script still pause in a room.
+ *
+ * MUTANT: drop the sched_pause_game_goes_on check in sched_pause_latch_request -- the request
+ *   latches a pause and guest time stands.
+ * MUTANT: drop the one at the top of sched_pause_run -- a request from before the room still pauses. */
+static int g_room_test_in_room, g_room_test_menu_fails, g_room_test_away;
+static unsigned g_room_test_opens, g_room_test_menu_frames;
+static SrPauseSource g_room_test_source;
+
+static int room_test_goes_on(void) { return g_room_test_in_room; }
+static int room_test_menu_open(SrPauseSource source) {
+    g_room_test_opens++;
+    g_room_test_source = source;
+    return !g_room_test_menu_fails;
+}
+static void room_test_menu_frame(void) { g_room_test_menu_frames++; }
+static int room_test_away(void) { return g_room_test_away; }
+static void room_test_drain(void) {
+    if (g_room_test_away) g_test_host_ns += 5000000u;
+    g_room_test_away = 0;
+}
+
+static void test_pause_s11b_menu_over_a_running_game(void) {
+    static const SrPauseSource sources[] = { SR_PAUSE_SRC_USER, SR_PAUSE_SRC_PAD_LOST };
+    SrPauseHost host = s_pause_test_host;
+    host.game_goes_on = room_test_goes_on;
+    host.menu_open = room_test_menu_open;
+    host.menu_frame = room_test_menu_frame;
+    host.backgrounded = room_test_away;
+    host.drain = room_test_drain;
+    g_room_test_menu_fails = g_room_test_away = 0;
+    for (size_t i = 0; i < 2u; i++) {
+        for (int in_room = 0; in_room < 2; in_room++) {
+            pause_test_reset(1, 2000u);
+            s_clock_epoch_ns = 1000000u;
+            s_vbl_next_ns = 18000000u;
+            s_vbl_next_us = UINT64_MAX;
+            sr_sched_pause_host = &host;
+            g_test_gui_on = 1;   /* a window: the reset closed it */
+            g_room_test_in_room = in_room;
+            g_room_test_opens = 0;
+            g_pause_test_frame_advance_ns = 7000000u;
+            const uint64_t before = host_us();
+            const uint64_t epoch = s_clock_epoch_ns;
+            const SrPauseVerdict verdict = sched_pause_request(sources[i]);
+            if (in_room) {
+                expect(verdict == SR_PAUSE_MENU_OVER_GAME && g_room_test_opens == 1u &&
+                           g_room_test_source == sources[i],
+                       "S11b in a room the request opens the menu over the game");
+                expect(!sched_pause_pending() && !sched_pause_active() &&
+                           atomic_load_explicit(&sr_timeslice, memory_order_relaxed) == TIMESLICE,
+                       "S11b no pause is pending and the thread keeps its slice");
+                g_test_host_ns += 7000000u;
+                expect(host_us() == before + 7000u && s_clock_epoch_ns == epoch,
+                       "S11b guest time goes on behind the menu");
+                expect(g_pause_test_audio_enters == 0 && g_hold_test_audio_stopped == 0 &&
+                           g_pause_test_enters == 0 && s_pause_count == 0u,
+                       "S11b the sound is never held and no pause is counted");
+            } else {
+                expect(verdict == SR_PAUSE_ACCEPTED && sched_pause_pending() && g_room_test_opens == 0,
+                       "S11b outside a room the request latches a pause");
+                expect(sched_pause_run() == SR_PAUSE_EXIT_RESUME && g_pause_test_frame_calls == 1u,
+                       "S11b the pause runs its own loop");
+                expect(host_us() == before && s_clock_epoch_ns == epoch + 7000000u,
+                       "S11b guest time stands still behind that menu");
+                expect(g_pause_test_audio_enters == 1u && g_pause_test_enters == 1u, "S11b the pause holds the sound");
+            }
+        }
+    }
+    /* Asked for alone, in a room by the time the pause would open: the menu opens over the game. */
+    pause_test_reset(1, 2000u);
+    s_vbl_next_us = UINT64_MAX;
+    sr_sched_pause_host = &host;
+    g_test_gui_on = 1;
+    g_room_test_in_room = 0;
+    g_room_test_opens = 0;
+    expect(sched_pause_request(SR_PAUSE_SRC_USER) == SR_PAUSE_ACCEPTED, "S11b asked for before the room");
+    g_room_test_in_room = 1;
+    expect(sched_pause_run() == SR_PAUSE_EXIT_NONE && g_room_test_opens == 1u && !sched_pause_pending() &&
+               g_pause_test_enters == 0 && g_pause_test_audio_enters == 0,
+           "S11b a room joined before the pause opened leaves the game running");
+    /* The app in the background holds the game in a room too, and a script's pause is the script's. */
+    g_room_test_away = 1;
+    expect(sched_pause_pending() && sched_pause_run() == SR_PAUSE_EXIT_RESUME && s_pause_count == 1u &&
+               g_pause_test_audio_enters == 1u && g_pause_test_enters == 0,
+           "S11b the background holds a game in a room");
+    expect(sched_pause_request(SR_PAUSE_SRC_SCRIPT) == SR_PAUSE_ACCEPTED && g_room_test_opens == 1u,
+           "S11b a scripted pause is a pause in a room");
+    (void)sched_pause_run();
+    /* A menu that cannot be shown refuses the request; it never falls back to stopping the game. */
+    g_room_test_menu_fails = 1;
+    expect(sched_pause_request(SR_PAUSE_SRC_USER) == SR_PAUSE_REFUSED_NO_PRESENTER && !sched_pause_pending(),
+           "S11b a menu that cannot open is refused, not a pause");
+    /* The keyboard and a game's dialog refuse in a room as they do outside. */
+    g_pause_test_busy_reason = SR_PAUSE_REFUSED_KEYBOARD;
+    expect(sched_pause_request(SR_PAUSE_SRC_USER) == SR_PAUSE_REFUSED_KEYBOARD && g_room_test_opens == 2u,
+           "S11b the open keyboard refuses the menu");
+    g_pause_test_busy_reason = 0;
+    /* The menu's frames follow the window's pumps, and stop while the app is away. */
+    g_room_test_menu_frames = 0;
+    s_host_pump_valid = 0;
+    sched_pump_host_window();
+    sched_pump_host_window();
+    expect(g_room_test_menu_frames == 1u, "S11b one menu frame per pump period");
+    g_test_host_ns += SCHED_HOST_PUMP_PERIOD_NS;
+    g_room_test_away = 1;
+    sched_pump_host_window();
+    expect(g_room_test_menu_frames == 1u, "S11b no menu frame while the app is away");
+    g_room_test_away = 0;
+    s_host_pump_valid = 0;
+    g_test_gui_on = 0;
+    sr_sched_pause_host = NULL;
+}
+
 static void pause_collect_turbo_sequence(int include_pause, uint64_t times[50], uint64_t vblanks[50]) {
     pause_test_reset(0, 2000u);
     s_clock_epoch_ns = 1000000u;
@@ -9167,6 +9283,7 @@ int main(int argc, char **argv) {
     test_pause_s9_loop_does_no_guest_work();
     test_pause_s10_stop_hook_wins();
     test_pause_s11_refusal_verdicts();
+    test_pause_s11b_menu_over_a_running_game();
     test_pause_s12_turbo_sequence_is_unchanged();
     test_pause_s13_repeated_pauses_accumulate();
     test_pause_s14_idle_vblank_request_enters_before_guest_resumes();

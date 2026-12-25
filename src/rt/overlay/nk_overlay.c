@@ -2,8 +2,9 @@
 /* Copyright (C) 2026 the Nakagawa Recomp authors */
 
 /* The in-game overlay's page state and the frame every page shares: no top bar
-   and no waves (the frozen game frame under the scrim is the background), one
-   centred card, and the prompt bar along the bottom. */
+   and no waves (the frozen game frame under the scrim is the background, or the
+   running game's picture under the scrim drawn here), one centred card, and the
+   prompt bar along the bottom. */
 
 #include "nk_overlay.h"
 #include "nk_ui_text.h"
@@ -87,7 +88,10 @@ float nk_overlay_page_begin(NkUi *ui, const NkOverlayModel *model, float card_wi
     float card;
     NkUiLayout layout = nk_overlay_layout(NK_UI_LAYOUT_COLUMN, nk_overlay_grow(),
                                           nk_overlay_grow(), 0.0f);
-    if (!nk_ui_begin_container(ui, OVERLAY_ID_ROOT, &layout, NULL)) {
+    NkUiStyle scrim;
+    memset(&scrim, 0, sizeof(scrim));
+    scrim.fill_rgba = nk_ui_theme(ui)->scrim;
+    if (!nk_ui_begin_container(ui, OVERLAY_ID_ROOT, &layout, model->running ? &scrim : NULL)) {
         return 0.0f;
     }
     layout = nk_overlay_layout(NK_UI_LAYOUT_ROW, nk_overlay_grow(), nk_overlay_grow(), 0.0f);
@@ -187,6 +191,10 @@ NkOverlayAction nk_overlay_frame(NkUi *ui, NkOverlayState *state, const NkOverla
        the menu offers no way to them. */
     if ((state->screen == NK_OVERLAY_SCREEN_VRAM || state->screen == NK_OVERLAY_SCREEN_PROFILE) &&
         !model->developer) {
+        state->screen = NK_OVERLAY_SCREEN_MENU;
+    }
+    /* The viewer reads memory a running game changes. */
+    if (state->screen == NK_OVERLAY_SCREEN_VRAM && model->running) {
         state->screen = NK_OVERLAY_SCREEN_MENU;
     }
     switch (state->screen) {

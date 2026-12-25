@@ -450,11 +450,12 @@ bool nk_overlay_system_choice(const char *choice, bool system) {
     return system;
 }
 
-bool nk_overlay_host_draw(NkOverlayHost *host, SDL_Renderer *renderer, float display_scale,
-                          float pixels_per_point, const NkOverlayCanvas *canvas,
-                          NkOverlayModel *model, NkOverlayAction *action) {
-    int pixel_w = 0;
-    int pixel_h = 0;
+/* One laid-out frame of the open pages for an image of pixel_w x pixel_h; NULL when it could
+   not be laid out. */
+static const NkUiDrawList *host_frame(NkOverlayHost *host, int pixel_w, int pixel_h,
+                                      float display_scale, float pixels_per_point,
+                                      const NkOverlayCanvas *canvas, NkOverlayModel *model,
+                                      NkOverlayAction *action, float *density) {
     NkUiScale scale;
     NkUiPrefs prefs;
     NkUiEvent repeats[8];
@@ -462,17 +463,6 @@ bool nk_overlay_host_draw(NkOverlayHost *host, SDL_Renderer *renderer, float dis
     const NkUiDrawList *list;
     NkOverlayScreen before;
     double now_s;
-    if (action != NULL) *action = nk_overlay_action(NK_OVERLAY_ACT_NONE, 0);
-    if (host == NULL || renderer == NULL || model == NULL || !host->state.open) return false;
-    if (!SDL_GetRenderOutputSize(renderer, &pixel_w, &pixel_h) || pixel_w <= 0 || pixel_h <= 0) {
-        return false;
-    }
-    if (host->bound != renderer) {
-        nk_overlay_host_unbind(host);
-        host->backend = nk_ui_sdlr_create(renderer, &host->text);
-        if (host->backend == NULL) return false;
-        host->bound = renderer;
-    }
     host->viewport.pixel_w = pixel_w;
     host->viewport.pixel_h = pixel_h;
     host->viewport.display_scale = display_scale > 0.0f ? display_scale : 1.0f;
@@ -492,7 +482,7 @@ bool nk_overlay_host_draw(NkOverlayHost *host, SDL_Renderer *renderer, float dis
                                                              : host->viewport.display_scale) /
                                         scale.density);
     nk_ui_set_viewport(host->ui, &host->viewport);
-    nk_ui_sdlr_set_scale(host->backend, scale.density);
+    *density = scale.density;
     now_s = (double)SDL_GetTicksNS() / 1e9;
     repeat_count = nk_ui_input_poll(&host->input.input, now_s, repeats,
                                     sizeof(repeats) / sizeof(repeats[0]));
@@ -521,8 +511,49 @@ bool nk_overlay_host_draw(NkOverlayHost *host, SDL_Renderer *renderer, float dis
     } else if (host->page_frames < 2) {
         ++host->page_frames;
     }
+    return list;
+}
+
+bool nk_overlay_host_draw(NkOverlayHost *host, SDL_Renderer *renderer, float display_scale,
+                          float pixels_per_point, const NkOverlayCanvas *canvas,
+                          NkOverlayModel *model, NkOverlayAction *action) {
+    int pixel_w = 0;
+    int pixel_h = 0;
+    float density = 1.0f;
+    const NkUiDrawList *list;
+    if (action != NULL) *action = nk_overlay_action(NK_OVERLAY_ACT_NONE, 0);
+    if (host == NULL || renderer == NULL || model == NULL || !host->state.open) return false;
+    if (!SDL_GetRenderOutputSize(renderer, &pixel_w, &pixel_h) || pixel_w <= 0 || pixel_h <= 0) {
+        return false;
+    }
+    if (host->bound != renderer) {
+        nk_overlay_host_unbind(host);
+        host->backend = nk_ui_sdlr_create(renderer, &host->text);
+        if (host->backend == NULL) return false;
+        host->bound = renderer;
+    }
+    list = host_frame(host, pixel_w, pixel_h, display_scale, pixels_per_point, canvas, model,
+                      action, &density);
     if (list == NULL) return false;
+    nk_ui_sdlr_set_scale(host->backend, density);
     return nk_ui_sdlr_render_changes(host->backend, list);
+}
+
+const NkUiDrawList *nk_overlay_host_build(NkOverlayHost *host, int pixel_w, int pixel_h,
+                                          float display_scale, float pixels_per_point,
+                                          NkOverlayModel *model, NkOverlayAction *action,
+                                          float *density) {
+    if (action != NULL) *action = nk_overlay_action(NK_OVERLAY_ACT_NONE, 0);
+    if (host == NULL || model == NULL || density == NULL || !host->state.open || pixel_w <= 0 ||
+        pixel_h <= 0) {
+        return NULL;
+    }
+    return host_frame(host, pixel_w, pixel_h, display_scale, pixels_per_point, NULL, model, action,
+                      density);
+}
+
+const NkUiTextBackend *nk_overlay_host_text(const NkOverlayHost *host) {
+    return host != NULL ? &host->text : NULL;
 }
 
 NkOverlayCanvas nk_overlay_canvas_for(int window_w, int window_h, float display_scale) {

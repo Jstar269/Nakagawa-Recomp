@@ -1534,6 +1534,12 @@ static void barrier(VkImageLayout from, VkImageLayout to, VkAccessFlags src, VkA
 
 /* Whether the last present drew its open dialog whole (ace_ui_record's dialog_drawn, #3507). */
 static int s_dialog_drawn;
+/* A list of another AceUi's, recorded after the pass in the same present, as the menu over a running
+ * game is (#5853), and whether it drew. NULL: none. */
+static AceUi *s_over_ui;
+static const NkUiDrawList *s_over_list;
+static float s_over_density;
+static int s_over_drew;
 
 /* One present: clear to the "game frame" colour, the pass, read back. Returns the pass's result. */
 static int present(AceUi *ui, const AceUiFrame *f, int w, int h, uint32_t slot) {
@@ -1559,6 +1565,7 @@ static int present(AceUi *ui, const AceUiFrame *f, int w, int h, uint32_t slot) 
     t.image_index = 0;
     t.swapchain_gen = 1;
     int drew = ace_ui_record(ui, &t, f, &s_dialog_drawn, NULL);
+    s_over_drew = s_over_ui ? ace_ui_record_list(s_over_ui, &t, s_over_list, s_over_density) : 0;
     barrier(VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
             VK_ACCESS_TRANSFER_WRITE_BIT, VK_ACCESS_TRANSFER_READ_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT,
             VK_PIPELINE_STAGE_TRANSFER_BIT);
@@ -2407,6 +2414,44 @@ static int cell_gpu(const char *dir, const char *fonts_root) {
         snprintf(path, sizeof(path), "%s%sace_ui_selftest.ppm", dir ? dir : "", dir ? "/" : "");
         write_ppm(path, w, h);
         printf("ace-ui-selftest: gpu frame written to %s\n", path);
+        /* The menu over a running game (#5853): a list laid out elsewhere, drawn by an AceUi of its
+         * own over the first one's frame. Here it is the render notice's chip over the readout's
+         * present: both show, the same list again for the next present too, and no list draws nothing. */
+        {
+            AceUiFrame under, over;
+            memset(&under, 0, sizeof(under));
+            under.pixel_w = w;
+            under.pixel_h = h;
+            under.display_scale = 1.0f;
+            over = under;
+            under.readout = "100%  30 FPS";
+            over.host_notice_head = k_host_head;
+            over.host_notice = k_host_words;
+            NkUiConfig config;
+            memset(&config, 0, sizeof(config));
+            config.host = NK_UI_HOST_OVERLAY;
+            config.text = text;
+            NkUi *pages = nk_ui_create(&config);
+            s_over_ui = ace_ui_create(&init, error, sizeof(error));
+            CHECK(pages && s_over_ui, "the menu's own UI: %s", error);
+            if (pages && s_over_ui) {
+                s_over_list = NULL;
+                CHECK(present(ui, &under, w, h, 0) == 1 && !s_over_drew, "no list drew something");
+                CHECK(pixel(w, 24, h - 24) == frame_colour, "no list changed the image");
+                s_over_list = build(pages, &over, &s_over_density);
+                for (int again = 0; again < 2; again++) {
+                    CHECK(present(ui, &under, w, h, 0) == 1 && s_over_drew == 1,
+                          "the list did not draw over the in-game UI (present %d)", again);
+                    CHECK(pixel(w, 22, 22) != frame_colour && pixel(w, 24, h - 24) != frame_colour,
+                          "the present lacks the in-game UI or the list over it (present %d)", again);
+                    CHECK(pixel(w, w / 2, h / 2) == frame_colour, "the list changed the frame outside it");
+                }
+            }
+            ace_ui_destroy(s_over_ui);
+            s_over_ui = NULL;
+            s_over_list = NULL;
+            nk_ui_destroy(pages);
+        }
         /* An authentic run's render notice alone (#2151): its chip covers the bottom left; the
          * rest of the frame, the top corners and the safe area stay the game's. Hidden again,
          * the pass draws nothing and the frame is the game's everywhere. */

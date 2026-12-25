@@ -594,6 +594,10 @@ unsigned sdl3vk_take_away_periods(SrAwayPeriod *out, unsigned cap);
  * except for a button still held at the end. */
 typedef void (*Sdl3VkInputSink)(const void *sdl_event, void *user);
 void sdl3vk_set_input_claim(Sdl3VkInputSink sink, void *user);
+/* After a claim began for a menu over a game that goes on (#5853): the presses the game had not
+ * sampled then are dropped, since it would get them only when the menu closes, and Tab held in the
+ * menu is not fast forward. It ends with the claim. */
+void sdl3vk_claim_over_running_game(void);
 int  sdl3vk_input_claimed(void);
 
 /* The pause presenter draws the window itself while the game is stopped: one image at the

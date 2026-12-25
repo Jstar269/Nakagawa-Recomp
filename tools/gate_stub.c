@@ -255,6 +255,12 @@ int      gui_pause_busy_reason(void) { return 0; }
 void     gui_pause_enter(void) {}
 int      gui_pause_frame(void) { return 1; /* SR_PAUSE_FRAME_RESUME (SrPauseFrame, recomp.h) */ }
 void     gui_pause_leave(void) {}
+/* Nor a menu over a running game (recomp.h). */
+int      gui_running_menu_open(int source) { (void)source; return 0; }
+void     gui_running_menu_frame(void) {}
+int      gui_running_menu_is_open(void) { return 0; }
+/* No network code, so never in a room (hle_network.c). */
+int      sr_net_in_room(void) { return 0; }
 /* No window to quit and no GE capture to finish: nothing stops a scheduler run (driver.c). */
 int      gui_stop_requested(void) { return 0; }
 int      gui_quit_requested(void) { return 0; }

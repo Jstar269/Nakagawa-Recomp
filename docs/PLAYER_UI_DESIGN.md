@@ -1259,6 +1259,10 @@ Drawn by the runtime over the frozen game frame under the `scrim` while the game
   in progress the dialog says so ("The game is saving") and offers RESUME and BACK only.
 - Controller disconnected (560 px): `▲ CONTROLLER DISCONNECTED · GAME PAUSED` in `warning` and what to do; once a
   pad is back, `● CONTROLLER CONNECTED · GAME PAUSED` in `ready`. RESUME (primary) and PAUSE MENU.
+- In a room of Online play or Local play the game goes on behind these pages (#5853). They lie over its moving
+  picture, under the same `scrim`, and say `GAME STILL RUNNING` instead of `GAME PAUSED`. RESUME is BACK TO GAME,
+  PAUSE MENU is MENU, and the menu's prompt bar says "The game keeps running while you're in a room." An entry that
+  needs a paused game is disabled and says so in its label: `VRAM VIEWER · NOT IN A ROOM`.
 - Input: Esc and the pad's east face button go back a page and resume from the menu; F1 and the pad's Start
   resume from any page. Guide resumes from anywhere. The back action on the controller dialog goes to the menu,
   never into the game. The east face button here is not the controller's physical Back/View button.

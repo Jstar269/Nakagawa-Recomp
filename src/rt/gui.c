@@ -27,6 +27,7 @@
 
 #define _CRT_SECURE_NO_WARNINGS
 #include "recomp.h"
+#include "sr_coro.h"         /* window calls from a guest thread run on the thread's own stack */
 #include "../core/nk_display_size.h"
 #include "../core/nk_shared_helpers.h"
 #include "gpu_sdl3vk/sdl3vk.h"
@@ -1947,6 +1948,15 @@ static int gui_ace_ui_pass(const Sdl3VkUiPass *p) {
     }
 }
 
+/* The menu over a running game (#5853, below): drawn last, over the picture and the in-game UI. */
+#ifndef SR_GUI_DIALOG_RENDER_SELFTEST
+static void gui_running_menu_draw(const Sdl3VkUiPass *p);
+static void gui_running_menu_presented(int presented);
+#else
+static void gui_running_menu_draw(const Sdl3VkUiPass *p) { (void)p; }
+static void gui_running_menu_presented(int presented) { (void)presented; }
+#endif
+
 static void gui_ace_ui_done(int presented, int terminal) {
     const int asked = s_ui_dialog_asked;
     const int drawn = s_ui_dialog_drawn;
@@ -1975,6 +1985,20 @@ static void gui_ace_ui_done(int presented, int terminal) {
         if (drawn) sr_dialog_ui_drawn(1);
     }
 }
+
+#ifndef SR_GUI_DIALOG_RENDER_SELFTEST
+/* What the presenter calls: the in-game UI, then the menu over it. */
+static int gui_ui_pass(const Sdl3VkUiPass *p) {
+    const int drew = gui_ace_ui_pass(p);
+    gui_running_menu_draw(p);
+    return drew;
+}
+
+static void gui_ui_done(int presented, int terminal) {
+    gui_running_menu_presented(presented);
+    gui_ace_ui_done(presented, terminal);
+}
+#endif
 #endif /* SR_SDL3VK */
 
 #ifdef SR_SDL3VK
@@ -2024,8 +2048,8 @@ static int gui_ui_create(char *error, size_t error_size) {
         if (!error[0]) snprintf(error, error_size, "unknown");
         return 0;
     }
-    sdl3vk_set_ui_pass(gui_ace_ui_pass);
-    sdl3vk_set_ui_done(gui_ace_ui_done);
+    sdl3vk_set_ui_pass(gui_ui_pass);
+    sdl3vk_set_ui_done(gui_ui_done);
     s_ui_ready = 1;
     return 1;
 }
@@ -3679,6 +3703,8 @@ static void gui_pause_decode_vram(void) {
     s_pause_vram.image = &s_pause_vram_image;
 }
 
+static int s_running_menu;   /* the menu is open over a game that goes on (gui_running_menu_open) */
+
 /* The Profile page's rows and bars from the nakagawa-perf-v1 counters (perf.h). Opening the
  * page turns the counters on when nothing else had: they collect from then on. */
 static void gui_pause_describe_profile(void) {
@@ -3718,6 +3744,7 @@ static void gui_pause_describe_profile(void) {
     }
     p->note = rows ? "The last closed second; the transition PCs cover the whole run. In "
                      "developer mode F3 shows these rows live."
+          : s_running_menu ? "The counters close an interval each second."
           : was_on ? "Resume for a second: the counters close an interval each second."
                    : "The counters start now. Resume the game, then pause again.";
 }
@@ -3822,6 +3849,57 @@ static int gui_pause_compose_plain(int w, int h, int rgba) {
     return s_pause_ren && pause_notice_paint(s_pause_ren, &notice) && SDL_RenderPresent(s_pause_ren);
 }
 
+/* What the pages show now, for a paused game and for one that goes on behind the menu. Its strings
+ * stay until the next call. */
+static NkOverlayModel gui_pause_model(void) {
+    NkOverlayModel model;
+    static char game_title[SR_WINDOW_TITLE_GAME_MAX + 1];
+    gui_pause_describe_controls();
+    memset(&model, 0, sizeof(model));
+    /* The launcher's SR_GAME_TITLE, cleaned as the window caption cleans it. */
+    (void)sr_window_title_sanitize(getenv("SR_GAME_TITLE"), game_title, sizeof(game_title));
+    model.title_name = game_title;
+    model.disc_id = getenv("SR_DISC_ID");
+    model.scaling = gui_pause_scaling_to_overlay(sdl3vk_present_scaling());
+    model.hud_on = sdl3vk_hud_is_enabled() != 0;
+    /* Enhanced or Ace (ace.h): the menu says what it does; the readout is a live switch while
+     * the in-game UI can draw it. Nothing in an authentic run. */
+    static char ace_caption[ACE_WORDS_MAX + 40];   /* "<tier>: " and the words */
+    ace_caption[0] = '\0';
+    if (g_ace_on) {
+        char words[ACE_WORDS_MAX];
+        if (ace_feature_words(words, sizeof(words)) > 0)
+            snprintf(ace_caption, sizeof(ace_caption), "%s: %s", ace_tier_name(), words);
+        else
+            snprintf(ace_caption, sizeof(ace_caption), "%s", ace_tier_name());
+    }
+    model.ace_caption = ace_caption;
+    model.ace_readout = s_ace_ui_ready ? (ace_effective()->readout ? 2 : 1) : 0;
+    /* The display rows (#2002): a window that can change mode, and the launcher's two
+     * Frame pacing choices. */
+    model.fullscreen = pause_fullscreen_row(sdl3vk_fullscreen());
+    model.pacing = pause_pacing_row(present_cap());
+    model.texdump = gegpu_texdump_row();
+    model.texdump_note = s_pause_texdump_note;
+    gegpu_texdump_status(&model.texdump_saved, &model.texdump_changing, &model.texdump_stopped);
+    model.running = s_running_menu != 0;
+    model.saving = sr_savedata_pause_busy() != 0;
+    model.controls = s_pause_controls.rows;
+    model.control_count = s_pause_controls.count;
+    /* The developer pages exist only in developer mode (#314); the model carries them
+     * nothing otherwise, and the pages refuse to draw without the flag. */
+    model.developer = sdl3vk_developer_mode() != 0;
+    if (model.developer) {
+        gui_pause_describe_vram();
+        model.vram = &s_pause_vram;
+        if (nk_overlay_host_screen(s_pause_host) == NK_OVERLAY_SCREEN_PROFILE) {
+            gui_pause_describe_profile();
+            model.profile = &s_pause_profile;
+        }
+    }
+    return model;
+}
+
 /* Draws the overlay layers for a w x h swapchain: the base (when it changed), and the pages on
  * their own transparent layer, which the presenter lays over the base on the GPU (#5041). The pages
  * are composed on the canvas nk_overlay_canvas_for picks, which the presenter scales up to the
@@ -3851,51 +3929,8 @@ static int gui_pause_compose(int w, int h, int rgba) {
     /* The host keeps the pages' layer between frames and draws again only what changed, so
      * nothing else may draw on it (#5041). */
     if (s_pause_host) {
-        NkOverlayModel model;
+        NkOverlayModel model = gui_pause_model();
         NkOverlayAction action;
-        char game_title[SR_WINDOW_TITLE_GAME_MAX + 1];
-        gui_pause_describe_controls();
-        memset(&model, 0, sizeof(model));
-        /* The launcher's SR_GAME_TITLE, cleaned as the window caption cleans it. */
-        (void)sr_window_title_sanitize(getenv("SR_GAME_TITLE"), game_title, sizeof(game_title));
-        model.title_name = game_title;
-        model.disc_id = getenv("SR_DISC_ID");
-        model.scaling = gui_pause_scaling_to_overlay(sdl3vk_present_scaling());
-        model.hud_on = sdl3vk_hud_is_enabled() != 0;
-        /* Enhanced or Ace (ace.h): the menu says what it does; the readout is a live switch while
-         * the in-game UI can draw it. Nothing in an authentic run. */
-        static char ace_caption[ACE_WORDS_MAX + 40];   /* "<tier>: " and the words */
-        ace_caption[0] = '\0';
-        if (g_ace_on) {
-            char words[ACE_WORDS_MAX];
-            if (ace_feature_words(words, sizeof(words)) > 0)
-                snprintf(ace_caption, sizeof(ace_caption), "%s: %s", ace_tier_name(), words);
-            else
-                snprintf(ace_caption, sizeof(ace_caption), "%s", ace_tier_name());
-        }
-        model.ace_caption = ace_caption;
-        model.ace_readout = s_ace_ui_ready ? (ace_effective()->readout ? 2 : 1) : 0;
-        /* The display rows (#2002): a window that can change mode, and the launcher's two
-         * Frame pacing choices. */
-        model.fullscreen = pause_fullscreen_row(sdl3vk_fullscreen());
-        model.pacing = pause_pacing_row(present_cap());
-        model.texdump = gegpu_texdump_row();
-        model.texdump_note = s_pause_texdump_note;
-        gegpu_texdump_status(&model.texdump_saved, &model.texdump_changing, &model.texdump_stopped);
-        model.saving = sr_savedata_pause_busy() != 0;
-        model.controls = s_pause_controls.rows;
-        model.control_count = s_pause_controls.count;
-        /* The developer pages exist only in developer mode (#314); the model carries them
-         * nothing otherwise, and the pages refuse to draw without the flag. */
-        model.developer = sdl3vk_developer_mode() != 0;
-        if (model.developer) {
-            gui_pause_describe_vram();
-            model.vram = &s_pause_vram;
-            if (nk_overlay_host_screen(s_pause_host) == NK_OVERLAY_SCREEN_PROFILE) {
-                gui_pause_describe_profile();
-                model.profile = &s_pause_profile;
-            }
-        }
         /* The host consumed this frame's events to make its choice, whether or not the frame
          * could then be drawn (overlay_host.h), so the choice is carried out either way: a
          * Resume or Quit chosen on a failed frame is never lost. */
@@ -4042,6 +4077,24 @@ int gui_pause_presenter(void) {
 #endif
 }
 
+#ifdef SR_SDL3VK
+/* The pages load once, on the first pause: SDL3_ttf and the fonts come from the player's
+ * folder. Without them the pause shows the frozen frame with a notice of why (#3403), and
+ * the log says it once. */
+static void gui_pause_pages_load(void) {
+    if (!s_pause_host && !s_pause_host_tried) {
+        char ui_root[1024];
+        s_pause_host_tried = 1;
+        s_pause_host_error[0] = '\0';
+        s_pause_host = nk_overlay_host_create(gui_ui_root(ui_root, sizeof(ui_root)),
+                                              s_pause_host_error, sizeof(s_pause_host_error));
+        if (!s_pause_host)
+            fprintf(stderr, "SR_PAUSE: the overlay pages are unavailable (%s); the pause shows the "
+                            "frozen frame and says why\n", s_pause_host_error);
+    }
+}
+#endif
+
 void gui_pause_enter(void) {
 #ifdef SR_SDL3VK
     if (!s_sdl3 || s_pause_open) return;
@@ -4063,19 +4116,7 @@ void gui_pause_enter(void) {
     /* A new pause starts the viewer afresh (nk_overlay_open): nothing decoded is kept. */
     s_pause_vram.image = NULL;
     s_pause_vram.note = NULL;
-    /* The pages load once, on the first pause: SDL3_ttf and the fonts come from the player's
-     * folder. Without them the pause shows the frozen frame with a notice of why (#3403), and
-     * the log says it once. */
-    if (!s_pause_host && !s_pause_host_tried) {
-        char ui_root[1024];
-        s_pause_host_tried = 1;
-        s_pause_host_error[0] = '\0';
-        s_pause_host = nk_overlay_host_create(gui_ui_root(ui_root, sizeof(ui_root)),
-                                              s_pause_host_error, sizeof(s_pause_host_error));
-        if (!s_pause_host)
-            fprintf(stderr, "SR_PAUSE: the overlay pages are unavailable (%s); the pause shows the "
-                            "frozen frame and says why\n", s_pause_host_error);
-    }
+    gui_pause_pages_load();
     nk_overlay_host_open(s_pause_host, sched_pause_source() == SR_PAUSE_SRC_PAD_LOST
                                            ? NK_OVERLAY_OPEN_PAD_LOST : NK_OVERLAY_OPEN_USER,
                          sdl3vk_pad_in_use());
@@ -4217,6 +4258,9 @@ void gui_pause_leave(void) {
 #endif /* !SR_GUI_DIALOG_RENDER_SELFTEST */
 
 #ifndef SR_GUI_PRESENT_SELFTEST
+#ifdef SR_SDL3VK
+static void gui_running_menu_release(void);
+#endif
 #if defined(SR_SDL3VK) || defined(_WIN32)
 /* Releases the presenter in reverse of gui_init: the pause canvas, the GPU GE (its objects live
  * on the presenter's device), the SDL3/Vulkan presenter, then the GDI window and the frame copy.
@@ -4224,6 +4268,7 @@ void gui_pause_leave(void) {
 static void gui_release_presenter(void) {
 #ifdef SR_SDL3VK
     if (s_sdl3) {
+        gui_running_menu_release();
         if (s_pause_open) {
             sdl3vk_set_input_claim(NULL, NULL);
             gui_pause_stats_log();
@@ -4262,6 +4307,244 @@ static void gui_release_presenter(void) {
 }
 #endif
 #endif /* !SR_GUI_PRESENT_SELFTEST */
+
+#if defined(SR_SDL3VK) && !defined(SR_GUI_DIALOG_RENDER_SELFTEST)
+/* ---- the menu over a running game (#5853) ----------------------------------------------------
+ * In a room of Online play or Local play the others would wait for a game that stops, so the
+ * scheduler opens the menu this way instead of pausing (SrPauseHost.game_goes_on). Guest time, sound
+ * and the network never notice it. The pages are the pause's own, with the model saying that the
+ * game runs. They are laid out here, after the scheduler's window pump, so a present does no more
+ * than record the finished draw list (gui_running_menu_draw), over the game's moving picture. A game
+ * presents only what changes: over a still picture the last one is presented again when the menu
+ * changed, and once more after it closed. The menu stays until the player closes it, also when the
+ * room ends first. */
+#define RUNNING_MENU_REFRESH_NS 250000000ull   /* what changes with no event: a save that ended, counters */
+#define RUNNING_MENU_STILL_NS    40000000ull   /* no present of the game's for this long: a still picture */
+
+static struct {
+    const NkUiDrawList *list;   /* the pages as last laid out; NULL before the first and once closed */
+    float density;
+    int   owed;                 /* the window does not show `list` (or the closed menu) yet */
+    int   drawn;                /* the present in progress recorded it */
+    int   unseen;               /* a picture was shown without the open menu: it cannot be drawn */
+    int   repeating;            /* the present in progress shows the last picture again */
+    uint64_t refresh_ns;
+    uint64_t game_present_ns;   /* the last present that was the game's own */
+} s_running;
+
+#ifdef SR_GUI_PRESENT_SELFTEST
+/* The selftest drives the functions below; it has its own clock and stands in for the pages, the
+ * claim, the drawing and the present (running_test_*, at the end of this file). */
+static int s_running_menu;
+static int s_pause_resume, s_pause_dirty;
+static uint64_t gui_running_now_ns(void);
+static int  gui_running_menu_make(void);
+static void gui_running_pages_open(SrPauseSource source);
+static void gui_running_pages_close(void);
+static int  gui_running_pages_due(uint64_t now);
+static const NkUiDrawList *gui_running_pages_build(float *density);
+static int  gui_running_window_hidden(void);
+static void gui_running_claim(int on);
+static int  gui_running_record(const Sdl3VkUiPass *p);
+static void gui_running_present_last(void);
+#else
+static AceUi *s_running_ui;            /* draws the pages: an AceUi records one list per present */
+static int    s_running_menu_refused;  /* it cannot be made in this run */
+
+static uint64_t gui_running_now_ns(void) { return SDL_GetTicksNS(); }
+
+/* The pages, the in-game UI's pass and the menu's own drawing, made once. */
+static int gui_running_menu_make(void) {
+    char error[256] = "";
+    Sdl3VkInfo vi;
+    if (s_running_ui) return 1;
+    if (s_running_menu_refused) return 0;
+    gui_pause_pages_load();
+    memset(&vi, 0, sizeof(vi));
+    if (!s_pause_host) {
+        snprintf(error, sizeof(error), "%s", s_pause_host_error);
+    } else if (sdl3vk_get_vk(&vi) && (s_ui_ready || gui_ui_create(error, sizeof(error)))) {
+        AceUiInit init;
+        memset(&init, 0, sizeof(init));
+        init.get_instance_proc_addr = (PFN_vkGetInstanceProcAddr)vi.get_instance_proc_addr;
+        init.instance = (VkInstance)vi.instance;
+        init.physical_device = (VkPhysicalDevice)vi.physical;
+        init.device = (VkDevice)vi.device;
+        init.queue = (VkQueue)vi.queue;
+        init.queue_family = vi.queue_family;
+        init.frames_in_flight = SDL3VK_PRESENT_FRAMES;
+        init.text = nk_overlay_host_text(s_pause_host);
+        s_running_ui = ace_ui_create(&init, error, sizeof(error));
+    }
+    if (s_running_ui) return 1;
+    s_running_menu_refused = 1;
+    fprintf(stderr, "SR_PAUSE: the menu cannot be shown over a running game (%s); in a room Esc, F1 "
+                    "and Guide do nothing\n", error[0] ? error : "no Vulkan device");
+    return 0;
+}
+
+static void gui_running_pages_open(SrPauseSource source) {
+    s_pause_vram.image = NULL;
+    s_pause_vram.note = NULL;
+    nk_overlay_host_open(s_pause_host, source == SR_PAUSE_SRC_PAD_LOST ? NK_OVERLAY_OPEN_PAD_LOST
+                                                                       : NK_OVERLAY_OPEN_USER,
+                         sdl3vk_pad_in_use());
+}
+
+static void gui_running_pages_close(void) { nk_overlay_host_close(s_pause_host); }
+
+static int gui_running_pages_due(uint64_t now) {
+    return nk_overlay_host_due(s_pause_host, (double)now / 1e9);
+}
+
+/* A choice can reach SDL's window calls, which Android takes on the thread's own stack only. */
+static void gui_running_act_on_this_stack(void *action) { gui_pause_act(*(const NkOverlayAction *)action); }
+
+static const NkUiDrawList *gui_running_pages_build(float *density) {
+    int w = 0, h = 0;
+    float display_scale = 1.0f, pixels_per_point = 1.0f;
+    NkOverlayModel model;
+    NkOverlayAction action;
+    if (!sdl3vk_window_pixel_size(&w, &h)) return NULL;
+    (void)sdl3vk_window_scales(&display_scale, &pixels_per_point);
+    model = gui_pause_model();
+    const NkUiDrawList *list = nk_overlay_host_build(s_pause_host, w, h, display_scale,
+                                                     pixels_per_point, &model, &action, density);
+    /* As in a pause, the choice is carried out whether or not the frame could be laid out. */
+    sr_coro_call_on_thread_stack(gui_running_act_on_this_stack, &action);
+    return list;
+}
+
+static int gui_running_window_hidden(void) { return sdl3vk_window_minimized(); }
+
+static void gui_running_claim(int on) {
+    if (!on) {
+        /* What was pressed in the menu goes to the menu, up to the moment it closes. */
+        gui_pump();
+        sdl3vk_set_input_claim(NULL, NULL);
+        return;
+    }
+    sdl3vk_set_input_claim(gui_pause_input, NULL);
+    sdl3vk_claim_over_running_game();
+}
+
+static int gui_running_record(const Sdl3VkUiPass *p) {
+    AceUiTarget t;
+    memset(&t, 0, sizeof(t));
+    t.cmd = (VkCommandBuffer)p->cmd;
+    t.frame_slot = p->frame_slot;
+    t.format = (VkFormat)p->format;
+    t.extent.width = p->width;
+    t.extent.height = p->height;
+    t.images = (const VkImage *)p->images;
+    t.image_count = p->image_count;
+    t.image_index = p->image_index;
+    t.swapchain_gen = p->swapchain_gen;
+    return ace_ui_record_list(s_running_ui, &t, s_running.list, s_running.density);
+}
+
+/* The path a VBLANK takes when the shown buffer's pixels changed without a flip (hle_display.c). */
+static void gui_running_present_last(void) {
+    if (s_shown_fb.valid && !sr_capture_is_armed())
+        (void)gui_present(s_shown_fb.addr, s_shown_fb.fmt, s_shown_fb.stride);
+}
+#endif
+
+int gui_running_menu_is_open(void) { return s_running_menu; }
+
+int gui_running_menu_open(SrPauseSource source) {
+    if (!s_sdl3) return 0;
+    if (s_running_menu) return 1;
+    if (!gui_running_menu_make()) return 0;
+    s_running_menu = 1;
+    gui_render_notice_dismiss();   /* as a pause does (#2151) */
+    s_pause_resume = 0;
+    s_pause_dirty = 1;
+    s_running.list = NULL;
+    s_running.owed = 0;
+    s_running.unseen = 0;
+    s_running.refresh_ns = 0;
+    s_running.game_present_ns = gui_running_now_ns();
+    gui_running_claim(1);
+    s_buttons = 0;
+    s_lx = 128;
+    s_ly = 128;
+    gui_running_pages_open(source);
+    return 1;
+}
+
+static void gui_running_menu_close(void) {
+    gui_running_claim(0);
+    gui_running_pages_close();
+    s_running_menu = 0;
+    s_pause_resume = 0;
+    s_running.list = NULL;
+    s_running.owed = 1;   /* a still picture shows the menu until something is presented */
+    s_buttons = sdl3vk_buttons();
+    sdl3vk_analog(&s_lx, &s_ly);
+    fprintf(stderr, "SR_PAUSE: the menu over the running game closed\n");
+    fflush(stderr);
+}
+
+void gui_running_menu_frame(void) {
+    if (!s_running_menu && !s_running.owed) return;
+    if (!s_sdl3 || s_quit_requested || sdl3vk_renderer_terminal()) {
+        if (s_running_menu) gui_running_menu_close();
+        s_running.owed = 0;   /* nothing is presented any more */
+        return;
+    }
+    const uint64_t now = gui_running_now_ns();
+    if (s_running_menu) {
+        if (!s_pause_resume && !gui_running_window_hidden() &&
+            (s_pause_dirty || now >= s_running.refresh_ns || gui_running_pages_due(now))) {
+            s_pause_dirty = 0;
+            const NkUiDrawList *list = gui_running_pages_build(&s_running.density);
+            s_running.list = list;   /* a new frame ends the last list's life, laid out or not */
+            s_running.owed = 1;
+            s_running.refresh_ns = now + RUNNING_MENU_REFRESH_NS;
+        }
+        /* A menu nobody sees must not keep the input. */
+        if (s_running.unseen)
+            fprintf(stderr, "SR_PAUSE: the menu could not be drawn over the running game\n");
+        if (s_pause_resume || s_running.unseen) gui_running_menu_close();
+    }
+    if (s_running.owed && !gui_running_window_hidden() &&
+        now - s_running.game_present_ns >= RUNNING_MENU_STILL_NS) {
+        s_running.repeating = 1;
+        gui_running_present_last();
+        s_running.repeating = 0;
+    }
+}
+
+static void gui_running_menu_draw(const Sdl3VkUiPass *p) {
+    s_running.drawn = s_running.list && gui_running_record(p);
+}
+
+/* The present that carried the pass ended. */
+static void gui_running_menu_presented(int presented) {
+    if (presented) {
+        if (!s_running.repeating) s_running.game_present_ns = gui_running_now_ns();
+        if (s_running.drawn || !s_running_menu) s_running.owed = 0;
+        s_running.unseen = s_running.list && !s_running.drawn;
+    }
+    s_running.drawn = 0;
+}
+
+#ifndef SR_GUI_PRESENT_SELFTEST
+static void gui_running_menu_release(void) {
+    if (s_running_menu) sdl3vk_set_input_claim(NULL, NULL);
+    s_running_menu = 0;
+    memset(&s_running, 0, sizeof(s_running));
+    ace_ui_destroy(s_running_ui);   /* before the pages, whose fonts it draws with */
+    s_running_ui = NULL;
+    s_running_menu_refused = 0;
+}
+#endif
+#elif !defined(SR_GUI_DIALOG_RENDER_SELFTEST)
+int gui_running_menu_is_open(void) { return 0; }
+int gui_running_menu_open(SrPauseSource source) { (void)source; return 0; }
+void gui_running_menu_frame(void) {}
+#endif
 
 int gui_pause_busy_reason(void) {
     if (sr_osk_overlay_active()) return SR_PAUSE_REFUSED_KEYBOARD;
@@ -6464,7 +6747,10 @@ int sdl3vk_poll(void) {
 }
 int sdl3vk_app_backgrounded(void) { return 0; }
 int sdl3vk_input_claimed(void) { return s_stub_input_claimed; }
-void sdl3vk_wait_events(uint32_t timeout_ms) { (void)timeout_ms; selftest_unexpected("sdl3vk_wait_events"); }
+void sdl3vk_wait_events(uint32_t timeout_ms) {   /* only the pause loop waits (#5925) */
+    (void)timeout_ms;
+    if (!s_pause_open) selftest_unexpected("sdl3vk_wait_events");
+}
 uint32_t sdl3vk_take_pad_pulses(void) { return 0u; }
 const MsgDialogOverlay *sr_msgdialog_overlay_view(void) { return &s_stub_msg_view; }
 int sr_savelist_overlay_active(void) { return s_stub_list_active; }
@@ -6998,7 +7284,6 @@ uint32_t sdl3vk_pad_in_use(void) { return 0; }
 void sdl3vk_overlay_release(void) {}
 int sdl3vk_window_minimized(void) { return 0; }
 uint64_t sdl3vk_display_period_ns(void) { return 1000u; }
-void sdl3vk_wait_events(uint32_t timeout_ms) { (void)timeout_ms; }
 void sdl3vk_set_input_claim(Sdl3VkInputSink sink, void *user) {
     s_pf.sink = sink;
     s_pf.sink_user = user;
@@ -7222,6 +7507,174 @@ static void selftest_pause_menu_fallbacks(void) {
     s_pause_host_tried = 0;
     s_sdl3 = sdl3;
     printf("gui_present_selftest: pause menu fallbacks PASS\n");
+}
+#endif /* SR_SDL3VK */
+
+#ifdef SR_SDL3VK
+/* ---- the menu over a running game (#5853) ----------------------------------------------------
+ * The real open, frame, draw, end-of-present and close run on the test's clock. Stubbed are the pages
+ * (one list per layout, a choice the test sets), the claim, the recording and the repeated present. */
+static struct {
+    uint64_t now;
+    int make_fails, record_fails, hidden, due;
+    int choose_close;             /* the next layout's choice is Back to game */
+    int claimed;
+    int pages_open;
+    SrPauseSource source;
+    unsigned builds, records, repeats;
+    int repeat_result;            /* the repeated present's outcome */
+} s_rt;
+static NkUiDrawList s_running_test_lists[2];
+
+static uint64_t gui_running_now_ns(void) { return s_rt.now; }
+static int gui_running_menu_make(void) { return !s_rt.make_fails; }
+static void gui_running_pages_open(SrPauseSource source) {
+    assert(s_rt.claimed);   /* no event may fall between the game and the pages */
+    s_rt.pages_open = 1;
+    s_rt.source = source;
+}
+static void gui_running_pages_close(void) { s_rt.pages_open = 0; }
+static int gui_running_pages_due(uint64_t now) { (void)now; return s_rt.due; }
+static const NkUiDrawList *gui_running_pages_build(float *density) {
+    assert(s_rt.pages_open);
+    *density = 1.0f;
+    if (s_rt.choose_close) s_pause_resume = 1;
+    s_rt.choose_close = 0;
+    return &s_running_test_lists[s_rt.builds++ % 2u];
+}
+static int gui_running_window_hidden(void) { return s_rt.hidden; }
+/* As sdl3vk.c's gate: with the claim the game reads nothing (sdl3vk_pause_input_selftest). */
+static uint32_t s_running_test_physical;
+static void gui_running_claim(int on) {
+    s_rt.claimed = on;
+    s_stub_held = on ? 0u : s_running_test_physical;
+}
+static int gui_running_record(const Sdl3VkUiPass *p) {
+    (void)p;
+    assert(s_running.list == &s_running_test_lists[(s_rt.builds - 1u) % 2u]);   /* never a dead list */
+    s_rt.records++;
+    return !s_rt.record_fails;
+}
+/* One present, the game's or a repeat, as the presenter runs it. */
+static void running_test_present(int result) {
+    Sdl3VkUiPass pass;
+    memset(&pass, 0, sizeof(pass));
+    pass.width = 480u;
+    pass.height = 272u;
+    (void)gui_ui_pass(&pass);
+    gui_ui_done(result, 0);
+}
+static void gui_running_present_last(void) {
+    s_rt.repeats++;
+    running_test_present(s_rt.repeat_result);
+}
+/* `ms` of the game with the scheduler's pumps every 16 ms; a present each `every` pumps, 0 for none. */
+static void running_test_run(unsigned ms, unsigned every) {
+    for (unsigned i = 1; i <= ms / 16u; i++) {
+        s_rt.now += 16u * SELFTEST_MS_NS;
+        gui_running_menu_frame();
+        if (every && i % every == 0u) running_test_present(1);
+    }
+}
+
+static void selftest_menu_over_a_running_game(void) {
+    const uint32_t cross = 0x4000u;
+    memset(&s_rt, 0, sizeof(s_rt));
+    s_rt.now = 1000u * SELFTEST_MS_NS;
+    s_rt.repeat_result = 1;
+    s_sdl3 = s_on = 1;
+    s_quit_requested = 0;
+    s_running_test_physical = s_stub_held = cross;   /* held as the menu opens */
+    s_stub_pulse = 0;
+    sync_sdl_input();
+    assert(selftest_game_sample() == cross);
+
+    /* Closed: a present records nothing and a frame does nothing. */
+    running_test_run(160u, 1u);
+    assert(!gui_running_menu_is_open() && s_rt.builds == 0u && s_rt.records == 0u && s_rt.repeats == 0u);
+
+    /* It cannot be made: refused, and the game keeps its input. */
+    s_rt.make_fails = 1;
+    assert(!gui_running_menu_open(SR_PAUSE_SRC_USER) && !gui_running_menu_is_open() && !s_rt.claimed);
+    assert(selftest_game_sample() == cross);
+    s_rt.make_fails = 0;
+
+    /* Open: what is held is let go for the game at once, before any poll. */
+    assert(gui_running_menu_open(SR_PAUSE_SRC_PAD_LOST) && gui_running_menu_is_open());
+    assert(s_rt.source == SR_PAUSE_SRC_PAD_LOST && s_buttons == 0u && s_lx == 128u && s_ly == 128u);
+    assert(selftest_game_sample() == 0u);
+    assert(gui_running_menu_open(SR_PAUSE_SRC_USER) && s_rt.source == SR_PAUSE_SRC_PAD_LOST);   /* once */
+
+    /* Over a 30 FPS game every present of the game's draws the menu; none is added. The pages are
+     * laid out when they change and four times a second, not for every present. */
+    running_test_run(1600u, 2u);
+    assert(s_rt.records == 50u && s_rt.repeats == 0u);
+    assert(s_rt.builds >= 6u && s_rt.builds <= 8u);
+    unsigned builds = s_rt.builds;
+    s_pause_dirty = 1;
+    running_test_run(16u, 0u);
+    assert(s_rt.builds == builds + 1u);
+
+    /* Over a still picture the last one is presented again, only when the menu changed. */
+    running_test_run(160u, 0u);
+    assert(s_rt.repeats == 1u && !s_running.owed);
+    unsigned repeats = s_rt.repeats;
+    s_pause_dirty = 1;
+    running_test_run(32u, 0u);
+    assert(s_rt.repeats == repeats + 1u);
+    /* A repeat the display was too busy for is tried again. */
+    s_rt.repeat_result = 0;
+    s_pause_dirty = 1;
+    running_test_run(48u, 0u);
+    assert(s_rt.repeats == repeats + 4u && s_running.owed);
+    s_rt.repeat_result = 1;
+    running_test_run(16u, 0u);
+    assert(s_rt.repeats == repeats + 5u && !s_running.owed);
+    /* Minimised: nothing is laid out or presented. */
+    s_rt.hidden = 1;
+    s_pause_dirty = 1;
+    builds = s_rt.builds;
+    running_test_run(480u, 0u);
+    assert(s_rt.builds == builds && s_rt.repeats == repeats + 5u);
+    s_rt.hidden = 0;
+
+    /* Back to game: the input returns and the still picture is shown once without the menu. */
+    s_running_test_physical = 0u;
+    s_rt.choose_close = 1;
+    repeats = s_rt.repeats;
+    unsigned records = s_rt.records;
+    s_pause_dirty = 1;
+    running_test_run(160u, 0u);
+    assert(!gui_running_menu_is_open() && !s_rt.claimed && !s_rt.pages_open);
+    assert(s_rt.repeats == repeats + 1u && s_rt.records == records && s_running.list == NULL);
+
+    /* Closed by the pad's Guide button, which lays nothing out: the still picture is shown again too. */
+    assert(gui_running_menu_open(SR_PAUSE_SRC_USER));
+    running_test_run(160u, 0u);
+    assert(gui_running_menu_is_open() && !s_running.owed);
+    repeats = s_rt.repeats;
+    records = s_rt.records;
+    s_pause_resume = 1;
+    running_test_run(16u, 0u);
+    assert(!gui_running_menu_is_open() && s_rt.repeats == repeats + 1u && s_rt.records == records);
+
+    /* A menu that cannot be drawn closes instead of keeping the input unseen. */
+    s_rt.record_fails = 1;
+    assert(gui_running_menu_open(SR_PAUSE_SRC_USER));
+    running_test_run(64u, 1u);
+    assert(!gui_running_menu_is_open() && !s_rt.claimed);
+    s_rt.record_fails = 0;
+
+    /* Quit: the menu closes and nothing more is presented. */
+    assert(gui_running_menu_open(SR_PAUSE_SRC_USER));
+    s_quit_requested = 1;
+    repeats = s_rt.repeats;
+    running_test_run(160u, 0u);
+    assert(!gui_running_menu_is_open() && !s_rt.claimed && s_rt.repeats == repeats && !s_running.owed);
+    s_quit_requested = 0;
+    s_running_test_physical = s_stub_held = 0u;
+    s_sdl3 = 0;
+    printf("gui_present_selftest: menu over a running game PASS\n");
 }
 #endif /* SR_SDL3VK */
 
@@ -7597,6 +8050,7 @@ int main(int argc, char **argv) {
     selftest_screen_keyboard_enter_finishes();
     selftest_pump_gives_the_first_keys_to_the_keyboard();
     selftest_memory_notice();
+    selftest_menu_over_a_running_game();
     selftest_runtime_toast();
     selftest_pause_menu_fallbacks();
 #endif

@@ -265,12 +265,21 @@ int gui_headless_acceptance_requested(void) {{ return 0; }}
 int gui_headless_acceptance_ready(void) {{ return 0; }}
 int gui_headless_acceptance_complete(void) {{ return 0; }}
 uint32_t gui_headless_acceptance_presented_frames(void) {{ return 0u; }}
-/* No window, so no pause presenter (gui.c): driver.c installs none of its callbacks. */
-int gui_pause_presenter(void) {{ return 0; }}
+/* No window, so no pause presenter (gui.c): driver.c installs none of its callbacks, but for the
+ * "pause_host" mode. */
+static int g_pause_presenter = 0;
+int gui_pause_presenter(void) {{ return g_pause_presenter; }}
 int gui_pause_busy_reason(void) {{ return 0; }}
 void gui_pause_enter(void) {{}}
 SrPauseFrame gui_pause_frame(void) {{ return SR_PAUSE_FRAME_RESUME; }}
 void gui_pause_leave(void) {{}}
+int gui_running_menu_open(SrPauseSource source) {{ (void)source; return 0; }}
+void gui_running_menu_frame(void) {{}}
+static int g_running_menu = 0;
+int gui_running_menu_is_open(void) {{ return g_running_menu; }}
+/* No ad hoc session (hle_network.c), so no room, but for the "pause_host" mode. */
+static int g_in_room = 0;
+int sr_net_in_room(void) {{ return g_in_room; }}
 /* No window to quit and no GE capture to finish (gui.c, ge.c): nothing stops a scheduler run. */
 int gui_stop_requested(void) {{ return 0; }}
 int gui_quit_requested(void) {{ return 0; }}
@@ -823,6 +832,34 @@ int main(int argc, char **argv) {{
         return result;
     }}
 
+    if (strcmp(mode, "pause_host") == 0) {{
+        /* #5853: with a presenter the scheduler's host has the menu over a running game, and the
+         * game goes on in a room and until that menu closes, and stands otherwise. */
+        if (argc < 3) return 137;
+        g_pause_presenter = 1;
+        char *argv_fake[] = {{
+            "driver", "--image", argv[2], "0x08000000", "0x08000010", "none", "none", "--gui"
+        }};
+        int result = driver_main(8, argv_fake);
+        if (result != 0) return result;
+        const SrPauseHost *host = sr_sched_pause_host;
+        if (!host || host->menu_open != gui_running_menu_open ||
+            host->menu_frame != gui_running_menu_frame || !host->game_goes_on) {{
+            fprintf(stderr, "the pause host lacks the menu over a running game\\n");
+            return 138;
+        }}
+        for (int i = 0; i < 4; i++) {{
+            g_in_room = i & 1;
+            g_running_menu = i >> 1;
+            if (!host->game_goes_on() != (i == 0)) {{
+                fprintf(stderr, "game_goes_on is wrong: in a room %d, menu open %d\\n",
+                        g_in_room, g_running_menu);
+                return 139;
+            }}
+        }}
+        return 0;
+    }}
+
     if (strcmp(mode, "audio_open_sched") == 0) {{
         /* #2361: the scheduler path opens the host audio device once, after the scheduler
          * thread is raised (sched_preempt_timer_start), before the guest's first instruction,
@@ -1173,6 +1210,11 @@ int main(int argc, char **argv) {{
                             capture_output=True, text=True, timeout=60,
                         )
                         self.assertEqual(shown.returncode, status, shown.stderr + shown.stdout)
+            # 6c''. #5853: the driver hands the scheduler the menu over a running game.
+            pause_host = subprocess.run(
+                [str(exe), "pause_host", str(sample_img)], capture_output=True, text=True, timeout=60,
+            )
+            self.assertEqual(pause_host.returncode, 0, pause_host.stderr + pause_host.stdout)
             # 6d. A scheduler run whose module_start thread could not be created ran no guest
             # thread: the driver ends it with status 2, never as a run that returned (exit 0).
             no_entry_env = os.environ.copy()

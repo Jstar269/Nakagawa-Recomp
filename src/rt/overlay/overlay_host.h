@@ -92,6 +92,16 @@ bool nk_overlay_host_draw(NkOverlayHost *host, struct SDL_Renderer *renderer,
                           const NkOverlayCanvas *canvas, NkOverlayModel *model,
                           NkOverlayAction *action);
 
+/* The same frame for a menu over a running game (#5853): laid out for a window of pixel_w x
+   pixel_h pixels and handed back instead of drawn, with the density to draw it at. The caller
+   draws it with the host's fonts (nk_overlay_host_text), as often as it likes: it stays until
+   the host's next frame, close or destroy. NULL when it could not be laid out. */
+const NkUiDrawList *nk_overlay_host_build(NkOverlayHost *host, int pixel_w, int pixel_h,
+                                          float display_scale, float pixels_per_point,
+                                          NkOverlayModel *model, NkOverlayAction *action,
+                                          float *density);
+const NkUiTextBackend *nk_overlay_host_text(const NkOverlayHost *host);
+
 /* Lets go of the renderer the last frame drew into, before it is destroyed. */
 void nk_overlay_host_unbind(NkOverlayHost *host);
 /* The SDL_Renderer backend the last frame drew with, NULL before the first frame or

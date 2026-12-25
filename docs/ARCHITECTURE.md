@@ -1233,6 +1233,14 @@ Clock ownership:
   is not PSP suspend and raises no power callback. Losing focus or minimizing the window does
   not pause the guest.
 
+  In a room of Online play or Local play (`sr_net_in_room`, `src/rt/hle_network.c`) the player's request and a
+  lost controller do not pause ([#5853](https://github.com/Jstar269/nakagawa-recomp/issues/5853)). The scheduler
+  asks the host (`SrPauseHost.game_goes_on`) and opens the menu over the running guest (`menu_open`); no clock
+  anchor, slice, sound or guest state changes. `src/rt/gui.c` lays the pages out after each window pump
+  (`menu_frame`), and a present only records the finished list over the game's picture in the in-game UI's pass.
+  A still picture is presented again when the menu changed. A room that ends forces no pause while that menu is
+  open. The app in the background and a scripted pause still stop the guest.
+
   The launcher and the SDL3/Vulkan presenter share the controller selection rule in
   `src/core/nk_input_profile.h`. SDL can report a keyboard or TV remote as a gamepad.
   Keep it usable until a device with at least two axes or one hat opens successfully.
