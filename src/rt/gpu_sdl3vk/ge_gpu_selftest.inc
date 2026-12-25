@@ -10815,6 +10815,37 @@ static int coherence_run_depth_partial_order(void) {
         const SdaStep s[2] = { first, soft };
         ok = sda_compare("depth-order-soft-over-owed", s, 2) && ok;
     }
+    {   /* the same with the other depth the newer: ge.c takes a surface whose image is older than what the
+         * other buffer owes over its rows, and draws no depth into it */
+        SdaStep older = depth, newer = depth, soft = depth;
+        older.fbp = soft.fbp = 0x04068000u;
+        older.fmt = soft.fmt = 0u;
+        older.y0 = 183;
+        older.y1 = 191;
+        newer.zbp = inner;
+        newer.y0 = 82;
+        newer.y1 = 210;
+        newer.z = 0x5F94u;
+        soft.write = 0;
+        soft.y0 = 24;
+        soft.y1 = 32;
+        soft.how = SDA_SOFT;
+        const SdaStep s[3] = { older, newer, soft };
+        ok = sda_compare("depth-order-soft-older", s, 3) && ok;
+    }
+    {   /* a depth buffer is loaded for the first time over pixels a target still owes: making the new target
+         * writes them back, and the depth is loaded after that. Its columns past 480 are not drawn. */
+        const SdaStep owing = { .fbp = SDA_Z + 0x30000u, .fmt = 3u, .zbp = 0x04190000u, .test = SDA_ALWAYS, .x1 = 480,
+                                .y1 = 272, .color = 0xFF1700F0u };
+        SdaStep loaded = depth;
+        loaded.fbp = 0x04068000u;
+        loaded.fmt = 0u;
+        loaded.zbp = inner;
+        loaded.test = SDA_GREATER;
+        loaded.z = 0x1A7Cu;
+        const SdaStep s[2] = { owing, loaded };
+        ok = sda_compare("depth-order-loaded-over-colour", s, 2) && ok;
+    }
     {   /* a target takes bytes that another target wrote back (`made`, then `beside`), and depth that a load
          * left owed lies over them: the target is drawn again, or a sprite samples it */
         const SdaStep made = { .fbp = SDA_Z + 0x10000u, .zbp = 0x04190000u, .test = SDA_GREATER, .write = 1, .x0 = 46,
