@@ -244,6 +244,7 @@ int      gui_stick_dead_zone(void) { return 0; }
 int      gui_pad_present(void) { return 0; }
 void     gui_ace_vblank(uint32_t vcount) { (void)vcount; }
 int      gui_present(uint32_t fbaddr, int fmt, uint32_t stride) { (void)fbaddr; (void)fmt; (void)stride; return 1; }
+int      gui_present_again(uint32_t fbaddr, int fmt, uint32_t stride) { (void)fbaddr; (void)fmt; (void)stride; return 0; }
 /* The gate never runs a headless acceptance launch. */
 int      gui_headless_acceptance_requested(void) { return 0; }
 int      gui_headless_acceptance_ready(void) { return 0; }

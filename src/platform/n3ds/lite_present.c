@@ -341,6 +341,13 @@ int gui_headless_acceptance_complete(void) { return 0; }
 uint32_t gui_headless_acceptance_presented_frames(void) { return 0; }
 int gui_pause_presenter(void) { return 0; }
 int gui_pause_busy_reason(void) { return SR_PAUSE_REFUSED_NO_PRESENTER; }
+/* Lite draws no system dialog, so none ever waits to be shown. */
+int gui_present_again(uint32_t address, int format, uint32_t stride) {
+    (void)address;
+    (void)format;
+    (void)stride;
+    return 0;
+}
 void gui_pause_enter(void) { fprintf(stderr, "LITE_PAUSE_PRESENTER_UNAVAILABLE\n"); }
 SrPauseFrame gui_pause_frame(void) { return SR_PAUSE_FRAME_RESUME; }
 void gui_pause_leave(void) {}

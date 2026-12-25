@@ -894,6 +894,25 @@ int gui_present(uint32_t fbaddr, int fmt, uint32_t stride) {
         memcpy(&s_test_gui_first_pixel, SR_HOST_LINEAR(fbaddr), sizeof s_test_gui_first_pixel);
     return 1;
 }
+/* The window's repeat of the picture for a system dialog it does not show as it stands (#5907): a
+ * taken one draws the open dialog, or none, as gui_ace_ui_done reports it. */
+static unsigned long s_test_gui_again_calls;
+static int s_test_gui_again_refuse, s_test_gui_again_draw_fails;
+int gui_present_again(uint32_t fbaddr, int fmt, uint32_t stride) {
+    s_test_gui_again_calls++;
+    s_test_gui_last_addr = fbaddr;
+    s_test_gui_last_fmt = fmt;
+    s_test_gui_last_stride = stride;
+#ifdef SR_GUI_DIALOG_RENDER_SELFTEST
+    static const uint32_t pixels[480u * 272u];
+    return sdl3vk_present_rgba(pixels) == 1;     /* the real window reports what it drew */
+#else
+    if (s_test_gui_again_refuse) return 0;
+    if (s_test_gui_again_draw_fails) sr_dialog_ui_drawn(0);
+    else sr_dialog_ui_drawn(1);
+    return 1;
+#endif
+}
 /* The host-neutral HLE selftest omits the Vulkan backend. With no live GPU target,
  * a fully validated descriptor is correctly classified as guest-authoritative.
  *
@@ -20253,6 +20272,171 @@ static void test_msg_dialog_in_window(void) {
     sr_hle_test_osk_slot_reset();
 }
 
+static uint32_t display_set(uint32_t addr, int32_t stride, int32_t fmt, uint32_t sync);
+
+/* A program that only calls Update and waits for VBLANK: no flip, no drawing. */
+static uint32_t msg_ui_still_frame(CpuState *cpu, uint32_t pad) {
+    s_osk_test_pulse = pad;
+    sr_display_advance_vcount(1u);
+    sr_vblank_tick();
+    (void)utility_call(cpu, NID_MSG_DIALOG_UPDATE, 0u);
+    return utility_status(cpu, NID_MSG_DIALOG_STATUS);
+}
+
+/* #5907: the picture stands still under the dialog, so the display shows it again until the window
+ * shows the dialog as it stands, and never without a change. */
+static void test_msg_dialog_shown_over_still_picture(void) {
+    extern uint32_t s_last_flip_vcount;
+    CpuState cpu;
+    reset_fixture();
+    sr_hle_init();
+    sr_hle_test_osk_slot_reset();
+    sr_dialog_ui_reset_draw_failed();
+    s_osk_test_pulse = 0u;
+    s_test_dialog_host = 1;
+    s_test_gui_on = 1;
+    s_test_gui_again_refuse = 0;
+    (void)display_set(0x04000000u, 512, 3, 1);
+    sr_display_advance_vcount(1u);
+    sr_vblank_tick();
+    const unsigned long presents = s_test_gui_present_calls, flips = s_test_gpu_guest_flips;
+    const uint32_t last_flip = s_last_flip_vcount;
+    unsigned long again = s_test_gui_again_calls;
+    sr_display_advance_vcount(1u);
+    sr_vblank_tick();
+    expect(s_test_gui_again_calls == again, "still picture: with no dialog nothing is shown again");
+
+    /* The window cannot take the picture at first: it is tried at every VBLANK, and no press counts. */
+    msg_ui_block(0x2c4u, 0x10u, "Delete this data?");
+    expect(msg_ui_open(&cpu) == 2u && sr_dialog_ui_msg_awaiting_draw(),
+           "still picture: the question is open and not drawn");
+    s_test_gui_again_refuse = 1;
+    expect(msg_ui_still_frame(&cpu, NK_PSP_BTN_CROSS_BIT) == 2u &&
+               msg_ui_still_frame(&cpu, NK_PSP_BTN_CROSS_BIT) == 2u &&
+               s_test_gui_again_calls == again + 2u && sr_msgdialog_overlay_active() &&
+               msg_ui_pressed() == 0x5a5a5a5au,
+           "still picture: a refused present is tried at the next VBLANK, and Cross answers nothing");
+    s_test_gui_again_refuse = 0;
+    expect(msg_ui_still_frame(&cpu, 0u) == 2u && s_test_gui_again_calls == again + 3u &&
+               s_test_gui_last_addr == 0x04000000u && !sr_dialog_ui_msg_awaiting_draw(),
+           "still picture: the question is drawn over the picture that was there");
+    int left_running = 0;
+    for (int frame = 0; frame < 30; frame++)
+        if (msg_ui_still_frame(&cpu, 0u) != 2u) left_running++;
+    expect(left_running == 0 && s_test_gui_again_calls == again + 3u,
+           "still picture: once drawn, nothing more is presented for the question");
+    expect(s_test_gui_present_calls == presents && s_test_gpu_guest_flips == flips &&
+               s_last_flip_vcount == last_flip,
+           "still picture: the repeat is no picture and no flip of the title's");
+    expect(msg_ui_still_frame(&cpu, NK_PSP_BTN_CROSS_BIT) == 2u && msg_ui_pressed() == 1u &&
+               msg_ui_still_frame(&cpu, 0u) == 3u,
+           "still picture: a press after the draw answers the question");
+    expect(s_test_gui_again_calls == again + 4u && !sr_dialog_ui_awaiting_draw(),
+           "still picture: the answered question is taken off the window, once");
+    sr_hle_test_osk_slot_reset();
+
+    /* A move is drawn before the press that follows it, also when the window refuses it at first. */
+    again = s_test_gui_again_calls;
+    msg_ui_block(0x2c4u, 0x110u, "Delete this data?");
+    expect(msg_ui_open(&cpu) == 2u && msg_ui_still_frame(&cpu, 0u) == 2u &&
+               s_test_gui_again_calls == again + 1u && sr_msgdialog_overlay_view()->cursor == 1,
+           "still picture: a default-No question is drawn with No marked");
+    s_test_gui_again_refuse = 1;
+    expect(msg_ui_still_frame(&cpu, NK_PSP_BTN_RIGHT_BIT) == 2u && sr_msgdialog_overlay_view()->cursor == 0,
+           "still picture: Right moves to Yes");
+    (void)msg_ui_still_frame(&cpu, 0u);
+    unsigned long moved = s_test_gui_again_calls;
+    s_test_gui_again_refuse = 0;
+    for (int frame = 0; frame < 30; frame++) (void)msg_ui_still_frame(&cpu, 0u);
+    expect(moved > again + 1u && s_test_gui_again_calls == moved + 1u && !sr_dialog_ui_awaiting_draw(),
+           "still picture: the moved cursor is presented until taken, and once taken no more");
+    expect(msg_ui_still_frame(&cpu, NK_PSP_BTN_CROSS_BIT) == 2u && msg_ui_pressed() == 1u,
+           "still picture: Cross then gives the button the window marks");
+    sr_hle_test_osk_slot_reset();
+    (void)msg_ui_still_frame(&cpu, 0u);
+
+    /* A message without Yes and No is shown the same way. */
+    again = s_test_gui_again_calls;
+    msg_ui_block(0x2c4u, 0u, "Saved.");
+    expect(msg_ui_open(&cpu) == 2u && msg_ui_still_frame(&cpu, 0u) == 2u &&
+               msg_ui_still_frame(&cpu, 0u) == 2u && s_test_gui_again_calls == again + 1u &&
+               msg_ui_still_frame(&cpu, NK_PSP_BTN_CROSS_BIT) == 2u && msg_ui_pressed() == 1u,
+           "still picture: an OK message is shown once and confirmed");
+    sr_hle_test_osk_slot_reset();
+
+    /* A new picture of the title's own draws the dialog, and none is repeated. */
+    again = s_test_gui_again_calls;
+    msg_ui_block(0x2c4u, 0x10u, "Again?");
+    expect(msg_ui_open(&cpu) == 2u, "still picture: the next question opens");
+    sr_dialog_ui_drawn(1);
+    expect(msg_ui_still_frame(&cpu, 0u) == 2u && s_test_gui_again_calls == again,
+           "still picture: a dialog the title's own picture showed is not presented again");
+    sr_hle_test_osk_slot_reset();
+
+    /* A window that takes the picture but cannot draw the dialog ends it (#3714). */
+    msg_ui_block(0x2c4u, 0x10u, "Undrawable?");
+    expect(msg_ui_open(&cpu) == 2u, "still picture: the undrawable question opens");
+    s_test_gui_again_draw_fails = 1;
+    again = s_test_gui_again_calls;
+    expect(msg_ui_still_frame(&cpu, 0u) == 2u && msg_ui_pressed() == 2u && sr_dialog_ui_draw_failed() &&
+               msg_ui_still_frame(&cpu, 0u) == 3u && s_test_gui_again_calls == again + 1u,
+           "still picture: a dialog that cannot be drawn answers No and asks for no more presents");
+    s_test_gui_again_draw_fails = 0;
+    sr_dialog_ui_reset_draw_failed();
+    sr_hle_test_osk_slot_reset();
+
+    /* The keyboard is shown the same way, once per field. */
+    extern int sr_osk_overlay_poll(const wchar_t *desc, const wchar_t *initial, wchar_t *out, int cap,
+                                   uint32_t input_type);
+    wchar_t text[16];
+    again = s_test_gui_again_calls;
+    for (int field = 1; field <= 2; field++) {
+        (void)sr_osk_overlay_poll(L"Name", L"", text, 16, 0u);
+        for (int frame = 0; frame < 3; frame++) {
+            sr_display_advance_vcount(1u);
+            sr_vblank_tick();
+        }
+        expect(sr_osk_overlay_active() && s_test_gui_again_calls == again + (unsigned long)field,
+               "still picture: each keyboard field is shown once");
+        sr_osk_overlay_key(OSK_KEY_CONFIRM);
+        expect(sr_osk_overlay_poll(L"Name", L"", text, 16, 0u) == 1, "still picture: the field is answered");
+    }
+
+    /* So are its cursor, its text and its end, each until the window took it. */
+    sr_vblank_tick();
+    again = s_test_gui_again_calls;
+    (void)sr_osk_overlay_poll(L"Name", L"", text, 16, 0u);
+    s_test_gui_again_refuse = 1;
+    sr_vblank_tick();
+    sr_vblank_tick();
+    expect(s_test_gui_again_calls == again + 2u, "still picture: a refused keyboard is tried again");
+    s_test_gui_again_refuse = 0;
+    for (int change = 0; change < 6; change++) {
+        if (change == 1) sr_osk_overlay_key(OSK_KEY_RIGHT);
+        if (change == 2) sr_osk_overlay_type('a');
+        if (change == 3) {                                    /* another letter, the same length */
+            sr_osk_overlay_key(OSK_KEY_BACKSPACE);
+            sr_osk_overlay_type('b');
+        }
+        if (change == 4) sr_osk_overlay_key(OSK_KEY_CASE);
+        if (change == 5) sr_osk_overlay_key(OSK_KEY_CANCEL);
+        again = s_test_gui_again_calls;
+        for (int frame = 0; frame < 3; frame++) sr_vblank_tick();
+        expect(s_test_gui_again_calls == again + 1u, "still picture: each keyboard change is shown once");
+    }
+    expect(sr_osk_overlay_poll(L"Name", L"", text, 16, 0u) == 0, "still picture: the field is cancelled");
+
+    /* With the display off there is no picture to show the dialog over. */
+    msg_ui_block(0x2c4u, 0x10u, "Dark?");
+    expect(display_set(0u, 0, 0, 1) == 0u && msg_ui_open(&cpu) == 2u, "still picture: display off");
+    again = s_test_gui_again_calls;
+    expect(msg_ui_still_frame(&cpu, 0u) == 2u && s_test_gui_again_calls == again,
+           "still picture: no picture is invented while the display is off");
+    s_test_gui_on = 0;
+    s_test_dialog_host = 0;
+    sr_hle_test_osk_slot_reset();
+}
+
 static void test_savedata_older_parameter_versions(void) {
     CpuState cpu;
     static const uint32_t sizes[] = {0x5c8u, 0x5dcu};
@@ -22212,7 +22396,7 @@ static void test_played_recording_dialogs_and_date(void) {
  * When a message dialog or savedata list opens for a person (gui_dialog_host == 1) and the
  * presenter then reports a failed draw (sr_dialog_ui_drawn(0)), the open overlay is abandoned
  * immediately: the pad reaches the title again, pause is no longer refused, the active dialog
- * finishes on its following Updates (No for a cancellable question, otherwise the default button;
+ * finishes on its following Updates (No for a question, otherwise the default button;
  * CANCEL for a save list),
  * the utility slot stays owned until ShutdownStart (#1386), and later dialogs answer at once. */
 static void test_dialog_draw_failure_releases_pad_and_pause(void) {
@@ -22292,6 +22476,38 @@ static void test_dialog_draw_failure_releases_pad_and_pause(void) {
     expect(msg_ui_open(&cpu) == 2u && !sr_dialog_ui_active() && msg_ui_pressed() == 2u &&
                msg_ui_frame(&cpu, 0u) == 3u,
            "draw-fail: later cancellable question returns No even if Yes is its default");
+    sr_hle_test_osk_slot_reset();
+
+    /* The same answer for every question nobody saw (#5899): with a default No, and where Circle is
+     * refused. The log names the question on one line; an OK dialog keeps its button. */
+    static const struct { uint32_t options, answer; } unseen[] = {
+        { 0x10u, 2u }, { 0x110u, 2u }, { 0x90u, 2u }, { 0x190u, 2u }, { 0u, 1u },
+    };
+    for (size_t i = 0; i < sizeof(unseen) / sizeof(unseen[0]); i++) {
+        static char log[4096];
+        FILE *capture = NULL;
+        int saved_fd = -1;
+        msg_ui_block(0x2c4u, unseen[i].options, "Overwrite\nthis save?");
+        const int capturing = hle_data_stderr_capture_begin(&capture, &saved_fd);
+        const uint32_t status = msg_ui_open(&cpu);
+        log[0] = '\0';
+        if (capturing) hle_data_stderr_capture_end(capture, saved_fd, log, sizeof(log));
+        expect(status == 2u && !sr_dialog_ui_active() && msg_ui_pressed() == unseen[i].answer,
+               "draw-fail: a question nobody saw is answered No, an OK dialog with OK");
+        expect(capturing && count_occurrences(log, "the window could not show the question "
+                                                   "\"Overwrite this save?\"; answered NO") ==
+                                (unseen[i].options ? 1 : 0),
+               "draw-fail: the log names the question and its answer");
+        sr_hle_test_osk_slot_reset();
+    }
+
+    /* An open question whose window fails gets it too, a no-cancel one with Yes as its default. */
+    sr_dialog_ui_reset_draw_failed();
+    msg_ui_block(0x2c4u, 0x90u, "Choose.");
+    expect(msg_ui_open(&cpu) == 2u && sr_msgdialog_overlay_active(), "draw-fail: a no-cancel question opens");
+    sr_dialog_ui_drawn(0);
+    expect(msg_ui_frame(&cpu, 0u) == 2u && msg_ui_pressed() == 2u && msg_ui_frame(&cpu, 0u) == 3u,
+           "draw-fail: a no-cancel question that lost its window is answered No, not its default Yes");
     sr_hle_test_osk_slot_reset();
 
     /* 2. Savedata list (LISTDELETE, including in its confirm prompt):
@@ -22474,7 +22690,8 @@ static int test_message_dialog_renderer(const char *which) {
     const int no_glyphs = strcmp(which, "msg-no-glyphs") == 0;
     const int partial_glyphs = strcmp(which, "msg-partial-glyphs") == 0;
     const int truncated = strcmp(which, "msg-truncated") == 0;
-    const int complete = strcmp(which, "msg-success") == 0;
+    const int still = strcmp(which, "msg-still-picture") == 0;   /* #5907: the title shows no new picture */
+    const int complete = still || strcmp(which, "msg-success") == 0;
     if (!no_glyphs && !partial_glyphs && !truncated && !complete) return 2;
     if (!sdl3vk_init("Synthetic message dialog")) {
         fprintf(stderr, "SKIP message dialog renderer: SDL3/Vulkan window unavailable\n");
@@ -22500,15 +22717,41 @@ static int test_message_dialog_renderer(const char *which) {
     gui_dialog_render_test_keys();
     dialog_render_key(SDLK_RETURN);
     s_msg_render_enqueue_return = complete;
-    expect(sdl3vk_present_rgba(pixels) == 1, "renderer message: presenter accepts the frame");
+    if (still) {
+        expect(display_set(0x04000000u, 512, 3, 1) == 0u, "renderer message: the title has a picture");
+        sr_display_advance_vcount(1u);
+        sr_vblank_tick();
+        expect(!sr_dialog_ui_msg_awaiting_draw() && s_test_gui_again_calls == 1u,
+               "renderer message: a VBLANK draws the question over the picture that is there");
+    } else {
+        expect(sdl3vk_present_rgba(pixels) == 1, "renderer message: presenter accepts the frame");
+    }
     if (complete) {
         expect(!s_msg_render_enqueue_return, "renderer message: a second Return was queued during rasterization");
         dialog_render_drain_keys();
         expect(msg_ui_frame(&cpu, 0u) == 2u && sr_msgdialog_overlay_active() &&
                    msg_ui_pressed() == 0x5a5a5a5au,
                "renderer message: keys queued before and during the first complete present are discarded");
+        if (still) {
+            dialog_render_key(SDLK_RIGHT);
+            dialog_render_drain_keys();
+            sr_vblank_tick();
+            sr_vblank_tick();
+            expect(sr_msgdialog_overlay_view()->cursor == 1 && s_test_gui_again_calls == 2u &&
+                       !sr_dialog_ui_awaiting_draw(),
+                   "renderer message: the real window draws a moved cursor once");
+            dialog_render_key(SDLK_LEFT);
+            dialog_render_drain_keys();
+            sr_vblank_tick();
+        }
         dialog_render_key(SDLK_RETURN);
         dialog_render_drain_keys();
+        if (still) {
+            sr_vblank_tick();
+            sr_vblank_tick();
+            expect(s_test_gui_again_calls == 4u && !sr_dialog_ui_awaiting_draw(),
+                   "renderer message: the real window drops the answered question with one present");
+        }
     } else {
         gui_dialog_render_test_keys();
         expect(!sr_dialog_ui_active() && !sr_dialog_ui_draw_failed(),
@@ -22592,9 +22835,18 @@ static int test_dialog_renderer(const char *which) {
     if (recover) sdl3vk_present_fault_inject(VK_ERROR_OUT_OF_DATE_KHR);
     if (terminal_present) sdl3vk_present_fault_inject(VK_ERROR_DEVICE_LOST);
     if (terminal_submit) sdl3vk_dialog_test_fail_submit();
+    const int queues_in_present = strcmp(which, "success") == 0;
+    s_msg_render_enqueue_return = queues_in_present;
     expect(sdl3vk_present_rgba(pixels) == (terminal || recover ? -1 : 1),
            "renderer dialog: real presenter reports the requested case");
     expect(sdl3vk_renderer_terminal() == terminal, "renderer dialog: renderer terminal verdict");
+
+    if (queues_in_present) {
+        expect(!s_msg_render_enqueue_return, "renderer dialog: a Return was queued during rasterization");
+        dialog_render_drain_keys();
+        expect(list->status == SAVELIST_OVERLAY_CONFIRM,
+               "renderer dialog: a key queued while the question was first drawn does not answer it");
+    }
 
     /* The events are dispatched after present as in the game window. */
     dialog_render_key(SDLK_LEFT);
@@ -87749,6 +88001,7 @@ static int hle_selftest_main(int argc, char **argv) {
         test_display_static_scanout_host_hook();
         test_display_static_scanout_transient_interrupt();
         test_display_gpu_scanout_cpu_writes();
+        test_msg_dialog_shown_over_still_picture();
         fprintf(stderr, "display-static-scanout: %d checks, %d failures\n", s_checks, s_failures);
         free(g_mem_base);
         return s_failures ? 1 : 0;
@@ -88354,6 +88607,7 @@ static int hle_selftest_main(int argc, char **argv) {
     test_display_static_scanout_host_hook();
     test_display_static_scanout_transient_interrupt();
     test_display_gpu_scanout_cpu_writes();
+    test_msg_dialog_shown_over_still_picture();
     test_display_narrow_stride_span();
     test_display_get_mode_span();
     test_time_domains_are_coherent();

@@ -77,6 +77,29 @@ static void test_policy(void) {
     CHECK(dialog_ui_wanted("", 1, 1, 0) == 0, "an empty SR_DIALOG_UI is the default");
     CHECK(dialog_ui_wanted("1", 0, 1, 1) == 1, "SR_DIALOG_UI=1 shows the dialog in a hidden, scripted run");
     CHECK(dialog_ui_wanted("0", 1, 0, 0) == 0, "SR_DIALOG_UI=0 never shows it");
+
+    static const struct {
+        const char *setting;
+        int interactive, hidden, automation;
+        DialogUiPath draws, cannot_draw;
+        const char *run;
+    } runs[] = {
+        { NULL, 1, 0, 0, DIALOG_UI_WINDOW,  DIALOG_UI_UNSHOWN, "path: a person at a visible window" },
+        { "1",  1, 0, 0, DIALOG_UI_WINDOW,  DIALOG_UI_UNSHOWN, "path: a person who asked for the dialogs" },
+        { "0",  1, 0, 0, DIALOG_UI_AT_ONCE, DIALOG_UI_AT_ONCE, "path: SR_DIALOG_UI=0" },
+        { NULL, 1, 1, 0, DIALOG_UI_AT_ONCE, DIALOG_UI_AT_ONCE, "path: a hidden window" },
+        { NULL, 0, 0, 0, DIALOG_UI_AT_ONCE, DIALOG_UI_AT_ONCE, "path: a headless presenter" },
+        { NULL, 1, 0, 1, DIALOG_UI_AT_ONCE, DIALOG_UI_AT_ONCE, "path: a scripted run" },
+        { "1",  1, 1, 0, DIALOG_UI_WINDOW,  DIALOG_UI_AT_ONCE, "path: a hidden window with SR_DIALOG_UI=1" },
+        { "1",  0, 0, 0, DIALOG_UI_WINDOW,  DIALOG_UI_AT_ONCE, "path: a headless presenter with SR_DIALOG_UI=1" },
+        { "1",  1, 0, 1, DIALOG_UI_WINDOW,  DIALOG_UI_AT_ONCE, "path: a scripted run with SR_DIALOG_UI=1" },
+    };
+    for (size_t i = 0; i < sizeof runs / sizeof runs[0]; i++) {
+        CHECK(dialog_ui_path(runs[i].setting, runs[i].interactive, runs[i].hidden, runs[i].automation, 1) ==
+                  runs[i].draws, runs[i].run);
+        CHECK(dialog_ui_path(runs[i].setting, runs[i].interactive, runs[i].hidden, runs[i].automation, 0) ==
+                  runs[i].cannot_draw, runs[i].run);
+    }
 }
 
 static void test_list_moves_and_load(void) {
@@ -263,7 +286,11 @@ static void test_session(void) {
           "session: a list is refused while the message dialog is open");
     sr_dialog_ui_pad(MSGDIALOG_BTN_CROSS, 0u);
     CHECK(sr_msgdialog_overlay_active(), "session: a held Cross before the first draw writes no answer");
+    CHECK(sr_dialog_ui_awaiting_draw() && sr_dialog_ui_msg_awaiting_draw(),
+          "session: an undrawn question asks for a present");
     sr_dialog_ui_drawn(1);
+    CHECK(!sr_dialog_ui_awaiting_draw() && !sr_dialog_ui_msg_awaiting_draw(),
+          "session: a drawn question asks for no other present");
     sr_dialog_ui_pad(MSGDIALOG_BTN_CROSS, 0u);
     CHECK(sr_msgdialog_overlay_active(), "session: Cross held through the first draw still writes no answer");
     sr_dialog_ui_pad(0u, 0u);
@@ -285,6 +312,55 @@ static void test_session(void) {
     sr_dialog_ui_drawn(1);
     sr_dialog_ui_pad(0u, MSGDIALOG_BTN_CIRCLE);
     CHECK(sr_msgdialog_overlay_poll() == 2, "session: the cancel rule is the open dialog's, not the last one's");
+
+    /* Whatever the window has not shown yet asks for a present (#5907): a message without Yes and
+     * No, the list's rows, its question, and the rows again when the question went away. */
+    CHECK(sr_dialog_ui_awaiting_draw() && !sr_dialog_ui_msg_awaiting_draw(),
+          "session: a drawn dialog that closed asks for one present without it");
+    sr_dialog_ui_drawn(1);
+    CHECK(!sr_dialog_ui_awaiting_draw(), "session: with no dialog open nothing asks for a present");
+    CHECK(sr_dialog_ui_msg_open(units("Saved."), 0, 0u, 0u, 0) == 1 && sr_dialog_ui_awaiting_draw() &&
+              !sr_dialog_ui_msg_awaiting_draw(),
+          "session: an undrawn OK message asks for a present and still takes its OK");
+    sr_dialog_ui_drawn(1);
+    CHECK(!sr_dialog_ui_awaiting_draw(), "session: the drawn OK message asks for nothing more");
+    sr_dialog_ui_key(MSGDIALOG_KEY_SELECT);
+    CHECK(sr_msgdialog_overlay_poll() == 1, "session: the OK message is confirmed");
+    CHECK(sr_savelist_overlay_open_request(SAVELIST_MODE_SAVE, s_rows, 3, 0) == 1 &&
+              sr_dialog_ui_awaiting_draw() && !sr_dialog_ui_msg_awaiting_draw(),
+          "session: the undrawn rows ask for a present");
+    sr_dialog_ui_drawn(1);
+    CHECK(!sr_dialog_ui_awaiting_draw(), "session: the drawn rows ask for nothing more");
+    sr_dialog_ui_key(MSGDIALOG_KEY_DOWN);
+    CHECK(sr_savelist_overlay_view()->cursor == 1 && sr_dialog_ui_awaiting_draw(),
+          "session: a move to another row asks for a present");
+    sr_dialog_ui_drawn(1);
+    CHECK(!sr_dialog_ui_awaiting_draw(), "session: the drawn row asks for nothing more");
+    sr_dialog_ui_key(MSGDIALOG_KEY_UP);
+    sr_dialog_ui_drawn(1);
+    sr_dialog_ui_key(MSGDIALOG_KEY_SELECT);
+    CHECK(sr_savelist_overlay_view()->status == SAVELIST_OVERLAY_CONFIRM &&
+              sr_dialog_ui_awaiting_draw() && sr_dialog_ui_msg_awaiting_draw(),
+          "session: the Overwrite question over drawn rows asks for its own present");
+    sr_dialog_ui_drawn(1);
+    CHECK(!sr_dialog_ui_awaiting_draw() && !sr_dialog_ui_msg_awaiting_draw(),
+          "session: the drawn Overwrite question asks for nothing more");
+    sr_dialog_ui_key(MSGDIALOG_KEY_LEFT);
+    CHECK(sr_savelist_overlay_view()->confirm.cursor == 0 && sr_dialog_ui_awaiting_draw() &&
+              !sr_dialog_ui_msg_awaiting_draw(),
+          "session: a move to Yes asks for a present and drops no later press");
+    sr_dialog_ui_drawn(1);
+    CHECK(!sr_dialog_ui_awaiting_draw(), "session: the drawn Yes asks for nothing more");
+    sr_dialog_ui_key(MSGDIALOG_KEY_CANCEL);
+    CHECK(sr_savelist_overlay_view()->status == SAVELIST_OVERLAY_OPEN && sr_dialog_ui_awaiting_draw(),
+          "session: the rows are drawn again once the question went away");
+    sr_savelist_overlay_abandon();
+    CHECK(sr_dialog_ui_awaiting_draw(), "session: an abandoned list leaves the window with one present");
+    sr_dialog_ui_drawn(1);
+    CHECK(!sr_dialog_ui_awaiting_draw(), "session: after it an abandoned list asks for nothing");
+    CHECK(sr_dialog_ui_msg_open(units("Unseen."), 0, 0u, 0u, 0) == 1, "session: a message opens");
+    sr_msgdialog_overlay_abandon();
+    CHECK(!sr_dialog_ui_awaiting_draw(), "session: a message that was never drawn leaves nothing to clear");
 
     /* A failed draw abandons any open dialog at once and keeps later dialogs from opening (#3507). */
     sr_dialog_ui_reset_draw_failed();
