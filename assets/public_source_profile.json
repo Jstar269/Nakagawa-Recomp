@@ -1990,6 +1990,7 @@
     "tools/test_codegen_fp_convert.py",
     "tools/test_codegen_gate_b_encoding.py",
     "tools/test_codegen_hst_stubs.py",
+    "tools/test_codegen_import_stub_sections.py",
     "tools/test_codegen_llvm.py",
     "tools/test_codegen_madd_msub.py",
     "tools/test_codegen_nan_trap.py",

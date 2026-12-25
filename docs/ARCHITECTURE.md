@@ -778,6 +778,13 @@ coroutine stack has a `PROT_NONE` guard band below it, as Windows fiber stacks h
 so an overrun that escapes the check faults instead of writing into the next guest thread's
 stack.
 
+A guest module's import stubs come from its own import table, not from a section's name: one retail toolchain gives
+each imported library a stub section of its own (`.sceStub.text.<library>`, #6071). Every stub whose two words the
+module's file holds gets its import body, whether the module is runtime-placed or at a fixed address
+(`import_stub_placement` in `tools/analyze.py`). The interpreter may run a stub's words only where the module's
+sections and segment flags make them executable. Codegen names each stub that gets no body
+(`IMPORT_STUB_WITHOUT_BODY`), the executable's included.
+
 A `jr` or `jalr` latches its target register at the transfer, before its link write and delay
 slot (PR #126), with bits 1:0 cleared: the PSP runs a jump to an aligned address + 1, + 2 or + 3
 from the aligned word and links next+0 (pspautotests e37443a6 `tests/cpu/jump/unaligned.expected`,

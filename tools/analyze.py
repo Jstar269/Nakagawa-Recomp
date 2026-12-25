@@ -994,6 +994,36 @@ def _import_stub_is_file_executable(addr, file_exec_ranges):
             and in_ranges(addr + 4, file_exec_ranges))
 
 
+def import_stub_placement(elf, stubs, ranges):
+    """Where a guest module's import stubs lie, by its own import table (#6071).
+
+    ``stubs`` are the stub addresses the table names and ``ranges`` the module's named code
+    sections (exec_ranges). A linker may give each library its own section
+    (.sceStub.text.<library>), so a section's name decides neither that a word is a stub nor
+    that it is none. Returns ``(outside, spans, homeless)`` for the stubs outside ``ranges``:
+    ``outside`` are those whose two words the file holds, which get a body; ``spans`` their
+    words, merged, as far as they are executable (the rest keeps no interpreter authority);
+    ``homeless`` is ``(address, reason)`` for each stub no body can stand for. All three are
+    empty for a module whose stubs lie in its named code sections.
+    """
+    file_exec = _file_backed_exec_ranges(elf)
+    loads = [(s["vaddr"], s["vaddr"] + s["filesz"]) for s in getattr(elf, "segments", ())
+             if s["type"] == 1]
+    outside, spans, homeless = [], [], []
+    for a in sorted(stubs):
+        if in_ranges(a, ranges):
+            continue
+        if a & 3:
+            homeless.append((a, "its address is not a multiple of 4"))
+        elif not any(lo <= a and a + 8 <= hi for lo, hi in loads):
+            homeless.append((a, "it lies outside the module's file bytes"))
+        else:
+            outside.append(a)
+            if _import_stub_is_file_executable(a, file_exec):
+                spans.append((a, a + 8))
+    return outside, merge_spans(spans, drop_empty=True), homeless
+
+
 def _relocated_words(elf):
     """The words the PSP loader rewrites in a relocatable module, by field, or None.
 
