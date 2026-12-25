@@ -305,6 +305,7 @@ folder. The `saves` folder holds:
 | `Memory Stick/` | the shared stick; its `PSP/SAVEDATA` holds saves for games using this stick |
 | `<DISC_ID>/` and the other per-game folders | the Memory Stick of each game in v0.0.1 to v0.0.4. The first shared-stick copy leaves these originals intact. An older player can still read and write them; changes do not sync between these folders and the shared stick. When an older player saves into one after the copy, or makes a new one for a game it had not played before, Nakagawa says so when it starts and marks the game in the library, with the date of that save, and the game's **Saves** page offers **Bring in** ([#4585](https://github.com/Jstar269/nakagawa-recomp/issues/4585)) |
 | `Kept copies/` | a save Nakagawa set aside rather than overwrite: the other copy when two old folders held different versions of one save, a file whose name is a folder in another old folder, and a save that a restore, **Add a save** or **Bring in** replaced or did not make active, or that you set aside |
+| `.<DISC_ID>-remove-<date>`, which your file manager may hide | a game's saves, when Nakagawa or the PC stopped while it removed the game with them and the next start couldn't put them back (from an unpacked disc copy they are in `data/games/.<DISC_ID>-memstick-remove-<date>` instead) |
 | `nakagawa-saves.json` | the layout record: whether the stick is in place, and what happened to each old folder |
 | `.nakagawa-migration/`, `.nakagawa-claims/`, `.nakagawa-stick.lock`, `.nakagawa-stick.owner` | Nakagawa's own bookkeeping: the first move's plan and progress, which saves each game made, and the lock below |
 
@@ -514,7 +515,7 @@ can clear the shared library cache at `<data root>/cache/shared-libraries/`.
 | --- | --- | --- |
 | `data/` | the library, built games and their build cache, expanded or converted discs and decrypted files (`discs\<DISC_ID>`, `titles\<DISC_ID>`), imported fonts, downloaded build tools | **Remove from library** on a game removes what Nakagawa built for it; its disc copy and decrypted files go only when you tick them, and the size is shown first. **Settings > Factory reset** moves the folders aside instead of deleting them. |
 | `cache/` | the platform cache folder | Close the player and delete the folder |
-| `saves/` | the shared `Memory Stick`, the older per-game folders, `Kept copies` and the layout record ([what each is](#your-saves-the-shared-memory-stick)) | **Remove from library** keeps a game's saves unless you tick them; then it backs them up first and deletes only the game's own saves on the shared stick. Otherwise delete the folder by hand |
+| `saves/` | the shared `Memory Stick`, the older per-game folders, `Kept copies` and the layout record ([what each is](#your-saves-the-shared-memory-stick)) | **Remove from library** keeps a game's saves unless you tick them; then it backs them up first and deletes only the game's own saves on the shared stick. If they can't be backed up, it asks before deleting them. Otherwise delete the folder by hand |
 | `config/` | `settings.json` | **Factory reset**, or delete the folder |
 | `logs/` | the player's, the games' and the builds' logs, in one folder | **Settings** opens it; delete what you like |
 
@@ -557,7 +558,9 @@ the data folder includes the config folder. Nakagawa stops with `FACTORY_RESET_U
 folder in place. On desktop, you can start with a fresh profile by closing the player and launching it with
 `--user-data-root` set to a new empty folder.
 
-**Saves and a real PSP.** Saves made in Nakagawa are plain, unencrypted files, not in the form a real PSP reads.
+**Saves and a real PSP.** Nakagawa can't read an encrypted PSP save yet
+([#2577](https://github.com/Jstar269/nakagawa-recomp/issues/2577)): **Add a save** refuses it and leaves your saves as
+they are. Saves made in Nakagawa are plain, unencrypted files, not in the form a real PSP reads.
 PPSSPP reads unencrypted saves, but no save-exchange check has been run for each title. Don't copy Nakagawa's saves
 over the save folder on your PSP's Memory Stick. Before you copy anything onto that card, keep a backup of your PSP's
 saves on your PC.

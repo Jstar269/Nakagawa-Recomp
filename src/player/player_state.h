@@ -221,6 +221,24 @@ typedef struct {
     char iso_path[NK_MAX_PATH];
 } PlayerGameIdentity;
 
+/* Why the backup before a removal cannot be made (#5807). A save that cannot be read, or that
+   changed while it was read, is none of these: another program may be using it. */
+typedef enum {
+    PLAYER_NO_BACKUP_NONE = 0,
+    PLAYER_NO_BACKUP_DRIVE_FULL,
+    PLAYER_NO_BACKUP_TOO_BIG,     /* past what one backup holds, NK_ZIP_MAX_* */
+    PLAYER_NO_BACKUP_NAME,        /* a file name a backup cannot hold */
+    PLAYER_NO_BACKUP_FOLDER,      /* the backup folder cannot be made or written to */
+    PLAYER_NO_BACKUP_UNCHECKED    /* it was written, but could not be read back or confirmed */
+} PlayerNoBackup;
+
+/* The question a removal leaves for the launcher to ask, once `why` is set. */
+typedef struct {
+    PlayerNoBackup why;
+    PlayerGameIdentity game;
+    unsigned also;                /* the PLAYER_REMOVE_ALSO_* the removal was asked with */
+} PlayerRemoveAsk;
+
 /* Requested client-area geometry in SDL screen/window coordinate units. */
 typedef struct {
     int x;
@@ -867,7 +885,7 @@ typedef enum {
 typedef struct {
     char error_code[48]; /* PACKAGE_REBUILD_NOT_INCOMPATIBLE is 32 characters */
     char title[128];
-    char message[1024];
+    char message[PLAYER_ERROR_DETAILS_MAX]; /* it can name six folders (#5807) */
     char details[PLAYER_ERROR_DETAILS_MAX];
     /* Copy details only, never drawn on the card: where the by-hand steps for this card are
        ("" for none). The report prints it as its "Steps:" line. */
@@ -1700,6 +1718,7 @@ struct PlayerApp {
     /* Why the library shows no saved games although library.json exists (a newer
      * player wrote it), or an empty string. Shown on the Library screen. */
     char library_notice[448];
+    PlayerRemoveAsk remove_ask;  /* set by a removal whose saves could not be backed up (#5807) */
     /* The backup before play of save_backup_disc_id failed: save_backup_notice names the game and
      * why on the library, until a backup of that game works or it leaves the library. */
     bool save_backup_failed;
@@ -1977,6 +1996,8 @@ typedef struct {
     bool saves_on_stick;
 } PlayerRemovalPlan;
 
+/* The words for `why` in the question a removal asks (#5807), or "" for NONE. */
+const char *player_no_backup_text(PlayerNoBackup why);
 /* Why a title cannot be removed now, or NULL when it can: a showcase demo,
  * a game that starts or runs, a build, a disc copy or another removal in progress. */
 const char *player_app_removal_blocker(const PlayerApp *app, int game_index);
@@ -2012,12 +2033,23 @@ bool player_app_logs_dir(char *out, size_t out_size);
 /* What else goes with a removal: the saves, the disc copy and decrypted files. */
 #define PLAYER_REMOVE_ALSO_SAVES 1u
 #define PLAYER_REMOVE_ALSO_DISC_COPY 2u
+/* The saves go without the backup before it: only the answer to remove_ask passes this (#5807). */
+#define PLAYER_REMOVE_WITHOUT_BACKUP 4u
 /* Removes the title from the library and deletes what the plan lists; the
  * saves and the disc copy only when `also` names them (PLAYER_REMOVE_ALSO_*).
- * Every folder is checked again just before it goes. The built files go first and
- * the saves last, so a folder that cannot be deleted leaves the saves alone. On
- * failure the library entry stays and error says what was left; the rest may
- * already be deleted.
+ * Every folder is checked again just before it goes. Before anything goes, every save is
+ * tried: it moves aside, to a ".<name>-remove-<stamp>" folder on the same disk and outside
+ * every folder a removal deletes, and straight back. One that cannot move stops the removal
+ * with nothing removed (#4947). So does a backup that no longer finds the saves the removal
+ * saw (#4946). Then the built files go first and the saves last, so a folder that cannot be
+ * deleted leaves the saves alone (#5921). The saves go together or not at all: one opened
+ * since the try sends them all back, the game stays listed, and error says that the built
+ * files are gone and the saves are not.
+ * On failure the library entry stays and error says what was left.
+ * A backup that cannot be made (PlayerNoBackup) stops it too, and app->remove_ask then holds
+ * what to ask: whether to delete the saves without one (#5807). It is empty after every other
+ * outcome, a save that cannot be read or that changed meanwhile and a stick in use included.
+ * Then error names any save that could not go back, or could not be deleted.
  * With the saves on a READY shared stick (PlayerSavesPlace), the game's units are backed up
  * first and only its own are deleted, under the stick lock; the old per-game folder stays.
  * On success there, error and removed_notice name the removed game and count its shared units and
@@ -2049,7 +2081,7 @@ typedef struct {
     bool library_written;
     bool noticed;
     bool ok;
-    char error[NK_MAX_PATH + 512];
+    char error[PLAYER_ERROR_DETAILS_MAX];
 } PlayerRemovalWork;
 /* Takes the copy and sets app->removal. False, with the reason, when the title can't be
  * removed now. */
@@ -2202,9 +2234,23 @@ void player_saves_test_fail_rename(unsigned nth);
 void player_saves_test_fail_renames_from(unsigned nth);
 /* While set, the swap record stays when a swap ends, as a stop before its removal leaves it. */
 void player_saves_test_fail_swap_finish(bool fails);
+/* As if Nakagawa stopped at the nth rename: it and every later one fail, and the record of the
+ * saves on their way stays. 0 ends it. */
+void player_saves_test_stop_at_rename(unsigned nth);
 /* As the renames, for the folder syncs the saves code makes (not nk_zip's own): the nth from now
    fails, as a folder that cannot be put on the disk would; 0 turns it off. */
 void player_saves_test_fail_sync_dir(unsigned nth);
+/* The same for the deletes of the saves Remove from library moved aside (#4947): the nth from
+   now fails and deletes nothing, as a file another program holds would; 0 turns it off. */
+void player_saves_test_fail_remove(unsigned nth);
+/* The same, but the nth delete and every one after it fail. */
+void player_saves_test_fail_removes_from(unsigned nth);
+/* Asked before a removal makes a folder for a save it moves aside (`folder`), and before it moves
+   one to `path`. True refuses it, after setting the system's error as the refused call would. */
+extern bool (*g_player_saves_test_refuse_aside)(const char *path, bool folder);
+/* Called with the folder at the start of every backup, before the writer looks at it, so a test
+   can change the saves between an action's own look at them and the backup (#4946). */
+extern void (*g_player_saves_test_before_backup)(const char *folder);
 #endif
 
 struct NkKeystore;
@@ -2341,7 +2387,8 @@ PlayerSavesResult player_app_back_up_saves(PlayerApp *app, int game_index, const
 size_t player_app_list_save_backups(const PlayerApp *app, int game_index, PlayerSaveBackup *out,
                                     size_t cap, size_t *out_total);
 /* Restores one of the title's backups. The archive is checked whole first (nk_zip.h); the
- * current saves are backed up (BEFORE_RESTORE); the backup goes into a new folder beside the
+ * current saves are backed up (BEFORE_RESTORE), and a restore over saves that the backup then
+ * does not find stops (#4946); the backup goes into a new folder beside the
  * save folder; only then is the save folder renamed to "<folder>-backup-<stamp>" (its path
  * in `kept`, empty when there were no saves) and the new one put in its place. Any failure
  * before that swap deletes the new folder and leaves the saves as they were; a failed swap
@@ -2360,6 +2407,8 @@ PlayerSavesResult player_app_restore_saves(PlayerApp *app, int game_index,
  * title's PSP/SAVEDATA. A save of that name already there is replaced only when `replace`
  * is true, after a backup (BEFORE_ADD); otherwise EXISTS and nothing changes. `added` gets
  * the save's folder name. On DONE, error may hold a note about something left behind.
+ * A save whose PARAM.SFO marks it encrypted or cannot be read is refused (FAILED) before any
+ * question and any copy (#2577): the runtime cannot load it, nor lets the game save over it.
  * On the shared stick a name that begins with none of the game's names returns ASK_NAME, and
  * nothing changes, unless `other_name` is true (the user said yes); a save of that name that is
  * another game's or shared is refused (FAILED); the save it replaces moves to Kept copies. */
