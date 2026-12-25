@@ -19452,6 +19452,7 @@ static struct {
     const char *once_gone;    /* `last` holds, and `write_at` counts, only after this save is aside for good */
     const char *write_at;     /* a sync program writes a file here once a move waits */
     uint64_t closes_at;       /* the launcher closes at this time, or 0 */
+    bool lost;                /* every move is carried out, and answered as if it were held */
     size_t tries;
 } s_held;
 
@@ -19469,6 +19470,7 @@ static bool held_saves_seam(const char *from, const char *to, uint64_t now_ms) {
             s_held.once_gone = NULL;
             return true;
         }
+        if (s_held.lost) return nk_rename_noreplace_utf8(from, to) == 0;
         if (now_ms < s_held.until[i]) {
             if (s_held.write_at && !s_held.once_gone && nk_platform_path_missing(s_held.write_at))
                 write_text_file(s_held.write_at, "newer");
@@ -19594,6 +19596,31 @@ static void test_saves_removal_way_back_has_its_own_time(void) {
     assert(saves_test_entries_containing(s.f.saves_root, "-remove-") == 0u);
     stick_fixture_free(&s);
     puts("[PLAYER_STATE_TEST] a removal's way back has its own time, also while closing PASS");
+}
+
+/* #4947 and #5900 together: each move is carried out and answered as if a program held the save. The next
+   try of the wait finds nothing to move, so its error says nothing. What counts is where the save is,
+   asked once after the whole wait: on the way out, and on both ways back. */
+static void test_saves_removal_counts_a_move_done_in_the_wait(void) {
+    char error[PLAYER_ERROR_DETAILS_MAX], live[NK_MAX_PATH * 3];
+    uint64_t took;
+    for (int goes_back = 0; goes_back < 2; ++goes_back) {
+        StickFixture s;
+        held_saves_make(&s, goes_back ? "SVH05908" : "SVH05907", 3u);
+        stick_test_path(live, sizeof(live), s.paths.stick, s.own);
+        s_held.lost = true;
+        s_held.once_gone = goes_back ? live : NULL;
+        const bool removed = held_saves_remove(s.app, 0u, goes_back ? 2u : HELD_SAVES + 1u, error,
+                                               sizeof(error), &took);
+        s_held.lost = false;
+        assert(s_held.once_gone == NULL && removed == !goes_back);
+        assert(s.app->game_count == (goes_back ? 2 : 1) && held_saves_in_place(&s) == (goes_back ? 3u : 0u));
+        assert(!goes_back || strncmp(error, "\"SVH05908DATA02\" couldn't be deleted, so the saves and "
+                                            "the game stayed.", 70) == 0);
+        assert(saves_test_entries_containing(s.f.saves_root, "-remove-") == 0u);
+        stick_fixture_free(&s);
+    }
+    puts("[PLAYER_STATE_TEST] a removal counts a move that was carried out during its wait PASS");
 }
 
 /* #5900: the moves themselves. A waiting move that must not replace never does, also not what came
@@ -39040,6 +39067,7 @@ int main(int argc, char **argv) {
         test_waiting_moves();
         test_saves_removal_waits_within_one_allowance();
         test_saves_removal_way_back_has_its_own_time();
+        test_saves_removal_counts_a_move_done_in_the_wait();
         test_saves_removal_never_replaces_on_its_way_back();
 #endif
         return 0;
@@ -39351,6 +39379,7 @@ int main(int argc, char **argv) {
     test_waiting_moves();
     test_saves_removal_waits_within_one_allowance();
     test_saves_removal_way_back_has_its_own_time();
+    test_saves_removal_counts_a_move_done_in_the_wait();
     test_saves_removal_never_replaces_on_its_way_back();
     test_saves_ready_stick_removal_counts_the_saves_it_does_not_name();
     test_saves_ready_stick_restore_needs_its_backup();
