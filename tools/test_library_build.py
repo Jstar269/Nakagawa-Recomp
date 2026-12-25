@@ -729,6 +729,67 @@ class LibraryBuildTests(unittest.TestCase):
         self.assertIn("DUPLICATE_DISC_MODULE_BASENAME", rows[0]["message"])
         self.assertTrue(target.is_file())
 
+    def test_a_build_renews_the_copies_of_another_dump(self) -> None:
+        """#5583: two dumps with one disc ID. Only a route that builds makes the copies again, a
+        copy that can't be replaced stops it, and the user's own copy stays."""
+        import nk_cli
+        from nk_core import iso_inspect
+        folder = self.data / "titles" / "TEST70067" / "decrypted"
+        outputs = {b"~PSP" + bytes([dump]) * 60: build_plain_mips_elf()[:-1] + bytes([dump])
+                   for dump in (0, 1)}
+        discs = []
+        for dump, container in enumerate(outputs):
+            discs.append(self.discs / f"dump-{dump}.iso")
+            create_test_iso_with_executables(discs[-1], container, disc_id="TEST70067")
+        elves = list(outputs.values())
+        member = ["PSP_GAME", "SYSDIR", "EBOOT.BIN"]
+        kinds = {"now": "encrypted"}
+
+        def runner(source: Path, destination: Path) -> tuple[int, str]:
+            destination.write_bytes(outputs[source.read_bytes()])
+            return 0, "ok"
+
+        def candidates(_iso: Path) -> list[dict]:
+            return [{"kind": kinds["now"], "name": "LIB.PRX", "members": [member]}]
+
+        decrypt = decrypt_tool.decrypt_disc
+
+        def with_runner(iso: Path, data: Path, disc_id: str, _tool: object) -> list[dict]:
+            rows: list[dict] = decrypt(iso, data, disc_id, runner=runner)
+            return rows
+
+        def check(dump: int, renew: bool) -> list[bytes]:
+            nk_cli._disc_check(discs[dump], self.data, "TEST70067", lambda _line: None, renew=renew)
+            return [(folder / name).read_bytes() for name in ("EBOOT.elf", "LIB.PRX")
+                    if (folder / name).exists()]
+
+        # The module check wants a module's own layout; the program's serves for both here.
+        classify = iso_inspect._classify_decrypted_elf_file
+        with mock.patch.object(iso_inspect, "list_disc_module_candidates", side_effect=candidates), \
+                mock.patch.object(iso_inspect, "_classify_decrypted_elf_file",
+                                  side_effect=lambda path, module=False: classify(path)), \
+                mock.patch.object(decrypt_tool, "decrypt_disc", side_effect=with_runner):
+            self.assertEqual(check(0, True), [elves[0]] * 2)
+            self.assertEqual(check(1, False), [elves[0]] * 2, "nk_cli inspect changes nothing")
+            with mock.patch.object(Path, "unlink", side_effect=PermissionError("in use")), \
+                    self.assertRaisesRegex(decrypt_tool.StaleDecryptedCopyError, "could not be checked or"):
+                check(1, True)
+            # A program copy with a damaged record is taken for the user's; the module after it is
+            # still compared.
+            record = folder / "EBOOT.elf.source"
+            kept = record.read_bytes()
+            record.write_bytes(b"\xff")
+            self.assertEqual(check(1, True), elves)
+            record.write_bytes(kept)
+            self.assertEqual(check(1, True), [elves[1]] * 2)
+            self.assertEqual(check(1, True), [elves[1]] * 2)
+            # Plain on the other disc: its own module serves, not the copy.
+            kinds["now"] = "plain"
+            self.assertEqual(check(0, True), [elves[0]])
+            (folder / "EBOOT.elf").write_bytes(elves[1])
+            self.assertEqual(check(1, True), [elves[1]])
+            self.assertEqual(check(0, True), [elves[1]], "changed since, so it is the user's own")
+
     def test_decrypt_disc_builds_the_tool_only_when_a_file_needs_it(self) -> None:
         """The command line runs the disc check on every route (#5127), so a plain disc, or one
         whose decrypted copy is already there, must not need the tool or a compiler."""
@@ -963,7 +1024,9 @@ class LibraryBuildTests(unittest.TestCase):
         folder = self.data / "titles" / "TEST70065" / "decrypted"
         self.assertEqual((folder / "libfont.prx").read_bytes(), library)
         self.assertEqual((folder / "EBOOT.elf").read_bytes(), program)
-        self.assertEqual(sorted(p.name for p in folder.iterdir()), ["EBOOT.elf", "libfont.prx"])
+        # Each program has a note beside it that says which encrypted file it came from (#5583).
+        self.assertEqual(sorted(p.name for p in folder.iterdir()),
+                         ["EBOOT.elf", "EBOOT.elf.source", "libfont.prx", "libfont.prx.source"])
         self.assertEqual(staged, [], "the engine reads the image; no encrypted copy is staged")
 
     def test_the_default_job_count_follows_the_cpus(self) -> None:

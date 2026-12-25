@@ -17394,6 +17394,100 @@ bool player_disc_keys_load(NkKeystore *keys, bool module, char *error, size_t er
            nk_keystore_load_builtin_disc_libraries(keys, error, error_size) == NK_PSP_OK;
 }
 
+/* Which disc file a decrypted copy came from (#5583). "<copy>.source" beside it holds the
+   SHA-256 of the disc's file and of the copy as it was written. A copy without that record, or
+   changed since, is the user's own. */
+static void player_sha256_hex(NkSha256 *hash, char hex[65]) {
+    uint8_t digest[32];
+    nk_sha256_finish(hash, digest);
+    for (size_t i = 0; i < sizeof(digest); i++) snprintf(hex + i * 2u, 3, "%02x", digest[i]);
+}
+
+static bool player_hash_disc_member(NkIsoReader *reader, const char *member_path, char hex[65]) {
+    enum { CHUNK = 64 * 1024 };
+    uint32_t lba = 0, size = 0;
+    bool is_dir = false;
+    NkSha256 hash;
+    uint8_t *chunk;
+    bool ok;
+    if (!reader || nk_iso_reader_lookup(reader, member_path, &lba, &size, &is_dir) != 0 ||
+        is_dir || size > PLAYER_DECRYPT_MAX_INPUT) return false;
+    chunk = (uint8_t *)malloc(CHUNK);
+    ok = chunk != NULL;
+    nk_sha256_init(&hash);
+    for (uint32_t at = 0; ok && at < size;) {
+        uint32_t take = size - at < CHUNK ? size - at : CHUNK;
+        ok = nk_iso_reader_read(reader, lba, at, chunk, take) == (int)take;
+        if (ok) nk_sha256_update(&hash, chunk, take);
+        at += take;
+    }
+    free(chunk);
+    if (ok) player_sha256_hex(&hash, hex);
+    return ok;
+}
+
+static bool player_hash_file(const char *path, char hex[65]) {
+    uint8_t chunk[4096];
+    size_t got;
+    NkSha256 hash;
+    FILE *file = nk_fopen_utf8(path, "rb");
+    if (!file) return false;
+    nk_sha256_init(&hash);
+    while ((got = fread(chunk, 1, sizeof(chunk), file)) > 0) nk_sha256_update(&hash, chunk, got);
+    bool ok = !ferror(file);
+    fclose(file);
+    if (ok) player_sha256_hex(&hash, hex);
+    return ok;
+}
+
+static bool player_decrypted_source_path(const char *copy, char *out, size_t out_size) {
+    int written = snprintf(out, out_size, "%s.source", copy);
+    return written > 0 && (size_t)written < out_size;
+}
+
+/* Removes a copy this player decrypted from another disc's file, so the disc's own is decrypted
+   again. Anything in doubt stays: no record, a copy changed since, a disc that can't be read.
+   False only for a copy that is another disc's and could not be removed: it must not be used.
+   *reader is opened on the first copy that has a record; the caller closes it. */
+static bool player_drop_stale_decrypted_copy(NkIsoReader **reader, const char *iso_path,
+                                             const char *member_path, const char *copy) {
+    char record_path[NK_MAX_PATH * 2 + 340];
+    char from[65] = "", as_written[65] = "", now[65];
+    FILE *record;
+    int fields;
+    if (!player_decrypted_source_path(copy, record_path, sizeof(record_path))) return true;
+    record = nk_fopen_utf8(record_path, "rb");
+    if (!record) return true;
+    fields = fscanf(record, "sha256:%64[0-9a-f] sha256:%64[0-9a-f]", from, as_written);
+    fclose(record);
+    if (fields != 2 || strlen(from) != 64u || strlen(as_written) != 64u) return true;
+    if (!*reader) *reader = nk_iso_reader_open(iso_path);
+    if (!player_hash_disc_member(*reader, member_path, now) || strcmp(now, from) == 0) return true;
+    if (!player_hash_file(copy, now) || strcmp(now, as_written) != 0) return true;
+    return nk_remove_utf8(copy) == 0;
+}
+
+/* Written before the copy takes its place, so no copy of this player's is ever without one. */
+static bool player_record_decrypted_source(const char *iso_path, const char *member_path,
+                                           const char *staged, const char *destination) {
+    char record_path[NK_MAX_PATH * 2 + 340];
+    char from[65], as_written[65];
+    NkIsoReader *reader;
+    FILE *record;
+    bool ok;
+    if (!player_decrypted_source_path(destination, record_path, sizeof(record_path))) return false;
+    reader = nk_iso_reader_open(iso_path);
+    ok = player_hash_disc_member(reader, member_path, from) && player_hash_file(staged, as_written);
+    if (reader) nk_iso_reader_close(reader);
+    record = ok ? nk_fopen_utf8(record_path, "wb") : NULL;
+    if (!record) return false;
+    ok = fprintf(record, "sha256:%s sha256:%s\n", from, as_written) > 0 &&
+         nk_platform_sync_file(record);
+    if (fclose(record) != 0) ok = false;
+    if (!ok) (void)nk_remove_utf8(record_path);
+    return ok;
+}
+
 static const char *player_decrypt_disc_file(const char *iso_path, const char *member_path,
                                             uint32_t size, const char *directory,
                                             const char *destination, bool module,
@@ -17463,6 +17557,11 @@ static const char *player_decrypt_disc_file(const char *iso_path, const char *me
     if (!nk_platform_path_missing(destination)) {
         (void)nk_remove_utf8(staged);
         return "OUTPUT_EXISTS";
+    }
+    if (!player_record_decrypted_source(iso_path, member_path, staged, destination)) {
+        (void)nk_remove_utf8(staged);
+        if (detail && detail_size) snprintf(detail, detail_size, "the decrypted file could not be written");
+        return "IO_FAILURE";
     }
     if (nk_rename_utf8(staged, destination) != 0) {
         (void)nk_remove_utf8(staged);
@@ -19033,7 +19132,7 @@ static PlayerModuleScanStatus player_scan_disc_modules(
    each unusable user copy is recorded in preflight->input. */
 static bool player_check_guest_modules(const GameRecord *game,
                                        PlayerCompatibilityPreflight *preflight,
-                                       const char *runtime_root) {
+                                       const char *runtime_root, bool renew_copies) {
     PlayerInputReport *input = &preflight->input;
     PlayerModuleCandidate *modules = NULL;
     char decrypted_dir[NK_MAX_PATH * 2];
@@ -19050,6 +19149,7 @@ static bool player_check_guest_modules(const GameRecord *game,
     bool listed = true;
     NkKeystore *module_keys = NULL;
     bool module_keys_tried = false;
+    NkIsoReader *reader = NULL;
     if (!game || !game->iso_path[0] || !game->disc_id[0]) {
         return true;
     }
@@ -19103,6 +19203,19 @@ static bool player_check_guest_modules(const GameRecord *game,
                 snprintf(first_name, sizeof(first_name), "%.200s", module->name);
                 snprintf(first_detail, sizeof(first_detail),
                          "the module path is too long");
+            }
+            continue;
+        }
+        if (renew_copies && !player_drop_stale_decrypted_copy(&reader, game->iso_path,
+                                                              module->rel_path, module_path)) {
+            if (module->encrypted) input->encrypted_total++;
+            player_input_note_file(input, module->name, module->rel_path,
+                                   PLAYER_INPUT_FILE_UNUSABLE);
+            not_ready++;
+            if (first_name[0] == '\0') {
+                snprintf(first_name, sizeof(first_name), "%.200s", module->name);
+                snprintf(first_detail, sizeof(first_detail),
+                         "the copy of another disc's module could not be replaced");
             }
             continue;
         }
@@ -19170,6 +19283,7 @@ static bool player_check_guest_modules(const GameRecord *game,
         }
     }
     nk_keystore_free(module_keys);
+    if (reader) nk_iso_reader_close(reader);
     if (not_ready == 0) {
         if (decrypted > 0) {
             snprintf(message, sizeof(message),
@@ -19968,10 +20082,13 @@ static void player_classify_input(const GameRecord *game, const char *runtime_ro
     }
 }
 
+/* renew_copies: a decrypted copy made from another disc's file is made again from this one
+   (#5583). Only the check that starts a build asks for it: a disc that is just looked at must
+   not take the copies of the game in the library, which a build may be reading. */
 static void player_build_compatibility_preflight_for_game(
     PlayerApp *app, const GameRecord *game,
     PlayerCompatibilityPreflight *preflight, bool disc_readable,
-    bool param_sfo_parsed, const NkIsoExecutableReport *executables) {
+    bool param_sfo_parsed, const NkIsoExecutableReport *executables, bool renew_copies) {
     if (!app || !game || !preflight) return;
     memset(preflight, 0, sizeof(*preflight));
     char runtime_root[NK_MAX_PATH];
@@ -20044,12 +20161,28 @@ static void player_build_compatibility_preflight_for_game(
         static const unsigned int issues[] = { 308 };
         char decrypted_dir[NK_MAX_PATH * 2];
         char decrypted_elf[NK_MAX_PATH * 2];
+        bool stale_copy = false;
+        if (renew_copies && disc_readable && game->iso_path[0] &&
+            player_decrypted_eboot_paths(runtime_root, game->disc_id, decrypted_dir,
+                                         sizeof(decrypted_dir), decrypted_elf,
+                                         sizeof(decrypted_elf))) {
+            NkIsoReader *reader = NULL;
+            stale_copy = !player_drop_stale_decrypted_copy(
+                &reader, game->iso_path, "PSP_GAME/SYSDIR/EBOOT.BIN", decrypted_elf);
+            if (reader) nk_iso_reader_close(reader);
+        }
         PlayerDecryptedEbootState decrypted_state = player_find_decrypted_eboot(
             runtime_root, game->disc_id, decrypted_dir,
             sizeof(decrypted_dir), decrypted_elf, sizeof(decrypted_elf));
         const char *decrypt_status = "";
         char decrypt_detail[320] = "";
-        if (decrypted_state == PLAYER_DECRYPTED_EBOOT_MISSING && device_path) {
+        if (stale_copy) {
+            decrypted_state = PLAYER_DECRYPTED_EBOOT_MISSING;
+            decrypt_status = "IO_FAILURE";
+            (void)nk_shared_text_copy(decrypt_detail, sizeof(decrypt_detail),
+                                      "the copy of another disc's program could not be replaced",
+                                      NK_SHARED_TEXT_COPY_TRUNCATE);
+        } else if (decrypted_state == PLAYER_DECRYPTED_EBOOT_MISSING && device_path) {
             /* Never opened (#3337): the result of a disc that cannot be read, with why. */
             decrypt_status = "IO_FAILURE";
             (void)nk_shared_text_copy(decrypt_detail, sizeof(decrypt_detail),
@@ -20197,7 +20330,7 @@ static void player_build_compatibility_preflight_for_game(
         }
     }
 
-    if (disc_readable && !player_check_guest_modules(game, preflight, runtime_root)) {
+    if (disc_readable && !player_check_guest_modules(game, preflight, runtime_root, renew_copies)) {
         input_unsupported = true;
     }
     player_classify_input(game, runtime_root, input, input_unsupported);
@@ -20305,7 +20438,7 @@ void player_app_build_compatibility_preflight(
     if (!app) return;
     player_build_compatibility_preflight_for_game(
         app, &app->inspecting_game, &app->wizard.preflight,
-        disc_readable, param_sfo_parsed, executables);
+        disc_readable, param_sfo_parsed, executables, false);
     player_dev_log_add(app, "disc", "%.16s program input: %s, %u of %u encrypted files have "
                        "a decrypted copy, %u still to supply",
                        app->inspecting_game.disc_id[0] ? app->inspecting_game.disc_id : "disc",
@@ -20661,7 +20794,7 @@ bool player_app_build_package_preflight(PlayerApp *app, int game_index,
 
     player_build_compatibility_preflight_for_game(
         app, game, &checks, inspected.success, inspected.param_sfo_parsed,
-        &inspected.executables);
+        &inspected.executables, force && !app->build_session.is_building);
     preflight->input = checks.input;
     player_input_file_sizes(&preflight->input, preflight->input_file_sizes);
     blocking = player_preflight_blocking_check(&checks);
