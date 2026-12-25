@@ -15086,7 +15086,7 @@ PlayerSavesResult player_app_prepare_save_copy(PlayerApp *app, int game_index, c
         }
         status = nk_zip_write_folder(folder, copy->zip, dos_date, dos_time, &entries, &bytes, &zerr);
     }
-#if defined(NK_PLAYER_STATE_TEST_SEAMS)
+#if defined(NK_SAVES_TEST_SEAMS)
     if (g_player_saves_test_copy_written) g_player_saves_test_copy_written(copy->zip);
 #endif
     if (status == NK_ZIP_OK) status = nk_zip_reader_open_file(&check, copy->zip, &zerr);

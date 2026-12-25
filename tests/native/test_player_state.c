@@ -7562,13 +7562,13 @@ static void android_import_late_package(void *ctx) {
 
 static bool android_staging_entry(const char *name, bool is_dir, void *ctx);
 
+#if defined(NK_TITLE_MANIFEST_TEST_SEAMS)
 /* The name of the one staging folder an import left. */
 static bool android_staging_name(const char *name, bool is_dir, void *ctx) {
     if (is_dir && strncmp(name, ".android-import-", 16) == 0) snprintf(ctx, 64u, "%s", name);
     return true;
 }
 
-#if defined(NK_TITLE_MANIFEST_TEST_SEAMS)
 /* The app stops while the staging folder of a finished swap is deleted, by the swap itself and by a
    start. The game's number may be gone by then, and the old build half: the next start deletes the
    rest. `installed` is the same build as the inbox's.
@@ -17615,7 +17615,7 @@ static void test_saves_on_a_ready_shared_stick(void) {
            "the title's units, and a held stick lock refuses each write\n");
 }
 
-#if defined(NK_PLAYER_STATE_TEST_SEAMS)
+#if defined(NK_SAVES_TEST_SEAMS)
 /* Changes one byte of a stored save, as a card that returns other data would. */
 static void saves_test_damage_zip(const char *path) {
     FILE *zip = nk_fopen_utf8(path, "r+b");
@@ -17682,7 +17682,7 @@ static void test_saves_prepare_a_copy_out(void) {
     assert(strlen(next.folder) == 40u + strlen(" SVC04495 2026-12-23 14-05-11"));
     assert(nk_remove_utf8(next.zip) == 0);
 
-#if defined(NK_PLAYER_STATE_TEST_SEAMS)
+#if defined(NK_SAVES_TEST_SEAMS)
     /* A ZIP that does not hold what was written is not offered: it is read back whole first. */
     g_player_saves_test_copy_written = saves_test_damage_zip;
     assert(player_app_prepare_save_copy(app, 0, "20261223-140516", &copy, error, sizeof(error)) ==
