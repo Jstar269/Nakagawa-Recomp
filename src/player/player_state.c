@@ -15888,10 +15888,13 @@ void player_app_android_file_end(PlayerApp *app, bool unpacked) {
         ++app->android_file.finished_serial;
         /* The question was about the build this file replaced in the inbox. */
         app->add_build_ask.visible = false;
-        char *yes = app->android_file.yes[app->android_file.yes_next++ % PLAYER_ANDROID_FILE_YES_MAX];
-        if (!nk_title_manifest_inbox_stamp(player_android_inbox_folder(), app->android_file.disc_id, yes))
-            yes[0] = '\0';
     }
+}
+
+void player_app_android_file_remember_yes(PlayerApp *app, const char *stamp) {
+    if (!stamp[0]) return;
+    snprintf(app->android_file.yes[app->android_file.yes_next++ % PLAYER_ANDROID_FILE_YES_MAX],
+             sizeof(app->android_file.yes[0]), "%s", stamp);
 }
 
 /* The copy's callbacks get this, which forwards to the job's. */
@@ -15931,7 +15934,7 @@ static bool android_file_consume(void *ctx, const char *path, const char *name, 
         if (error && error_size) snprintf(error, error_size, "%s", NK_UI_STR(ANDROID_FILE_IS_DISC));
         return false;
     }
-    if (job->unpack(path, job->disc_id, job->inbox, error, error_size)) return true;
+    if (job->unpack(path, job->disc_id, job->inbox, job->stamp, error, error_size)) return true;
     if (error && error_size && !error[0]) {
         snprintf(error, error_size, "%s", NK_UI_STR(ANDROID_FILE_UNREADABLE));
     }
@@ -15960,6 +15963,7 @@ bool player_android_file_run(const PlayerAndroidFileJob *job, char *error, size_
         .callback_ctx = &ctx,
     };
     const bool ok = job->copy(job->source, job->dest_dir, &options, error, error_size);
+    if (!ok && job->stamp) job->stamp[0] = '\0';
     if (!ok && error && error_size && !error[0] && !android_file_cancelled(&ctx)) {
         snprintf(error, error_size, "%s", NK_UI_STR(ANDROID_FILE_UNREADABLE));
     }

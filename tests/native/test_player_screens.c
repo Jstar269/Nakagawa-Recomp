@@ -18955,7 +18955,7 @@ static void test_add_build_asks_first(void) {
     for (int frame = 0; frame < 2; ++frame) (void)add_build_frame(ui, 0u, dump, sizeof(dump));
     CHECK(nk_ui_focused(ui) == PLAYER_UI_ID_ADD_BUILD_CANCEL, "Cancel has the first focus");
     CHECK(dump_says(dump, "Add this game build?"), "the question");
-    CHECK(dump_says(dump, "This file is a program. Only add it if you made it yourself."),
+    CHECK(dump_says(dump, "It is a program. Only add it if you made it yourself."),
           "and what it is about");
     const char *cancel = strstr(dump, "\"CANCEL\""), *add = strstr(dump, "\"ADD\"");
     CHECK(cancel != NULL && add != NULL && cancel < add, "Cancel, then Add");

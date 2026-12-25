@@ -981,6 +981,7 @@ typedef struct {
     char disc_id[NK_MAX_DISC_ID_LEN];
     char inbox[NK_MAX_PATH];
     char dir[NK_MAX_PATH];
+    char stamp[65];           /* the build it unpacked */
     char error[256];
 } PlayerAndroidFileWork;
 
@@ -1016,6 +1017,7 @@ static int SDLCALL android_file_worker(void *ctx) {
         .dest_dir = work->dir,
         .copy = android_file_copy,
         .unpack = nk_title_manifest_unpack_android_file,
+        .stamp = work->stamp,
         .cancelled = android_file_work_cancelled,
         .progress = android_file_work_progress,
         .ctx = work,
@@ -1087,6 +1089,7 @@ static void android_file_poll(PlayerApp *app, unsigned nav_serial) {
     s_android_file = NULL;
     const bool cancelled = SDL_GetAtomicInt(&work->cancelled) != 0;
     player_app_android_file_end(app, work->ok && !cancelled);
+    player_app_android_file_remember_yes(app, work->stamp);
     if (work->ok) {
         printf("[PLAYER] Exported file unpacked into the package inbox.\n");
     } else if (!cancelled && work->nav_serial == nav_serial && work->origin == app->active_view) {

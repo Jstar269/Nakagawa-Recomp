@@ -208,7 +208,7 @@ NkUiTextBackend nk_ui_text_fixed(void);
 #define NK_UI_EN_LEAVE_QUESTION "Quit Nakagawa?"
 #define NK_UI_EN_LEAVE_CANCEL "Cancel"
 #define NK_UI_EN_ADD_BUILD_QUESTION "Add this game build?"
-#define NK_UI_EN_ADD_BUILD_BODY "This file is a program. Only add it if you made it yourself."
+#define NK_UI_EN_ADD_BUILD_BODY "It is a program. Only add it if you made it yourself."
 #define NK_UI_EN_ADD_BUILD_CANCEL "Cancel"
 #define NK_UI_EN_ADD_BUILD_ADD "Add"
 #define NK_UI_EN_UPDATE_QUESTION_TITLE "Tell me when a newer version is out?"

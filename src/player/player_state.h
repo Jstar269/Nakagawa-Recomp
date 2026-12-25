@@ -3408,6 +3408,10 @@ bool player_app_android_file_take(PlayerApp *app, char *source, size_t source_si
 void player_app_android_file_begin(PlayerApp *app);
 void player_app_android_file_progress(PlayerApp *app, int percent);
 void player_app_android_file_end(PlayerApp *app, bool unpacked);
+/* The build with this inbox stamp was unpacked after Add, so its import asks no second time. The
+   stamp is the unpacker's own (PlayerAndroidFileJob.stamp): the app may have been in the background
+   since, and another build may be in the inbox by now. "" is no build. */
+void player_app_android_file_remember_yes(PlayerApp *app, const char *stamp);
 
 /* What a worker runs once a document was picked. `copy` reads `source` (a content:// URI, or on a
    host that has none a file path) into a private temporary file in `dest_dir` under the options
@@ -3417,7 +3421,8 @@ typedef bool (*PlayerAndroidFileCopyFn)(const char *source, const char *dest_dir
                                         const PlayerStageImportOptions *options,
                                         char *error, size_t error_size);
 typedef bool (*PlayerAndroidFileUnpackFn)(const char *file_path, const char *disc_id,
-                                          const char *inbox, char *error, size_t error_size);
+                                          const char *inbox, char *stamp, char *error,
+                                          size_t error_size);
 typedef struct {
     const char *source;                /* the picked document */
     const char *disc_id;               /* the game the page was for: the only one it may hold */
@@ -3425,6 +3430,8 @@ typedef struct {
     const char *dest_dir;              /* <app data>/imports/android-file */
     PlayerAndroidFileCopyFn copy;
     PlayerAndroidFileUnpackFn unpack;
+    char *stamp;                       /* optional, 65 bytes: the unpacked build's inbox stamp, or
+                                          "" when nothing was added */
     bool (*cancelled)(void *ctx);      /* optional */
     void (*progress)(void *ctx, uint64_t copied, int64_t expected); /* optional */
     void *ctx;

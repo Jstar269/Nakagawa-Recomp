@@ -730,10 +730,10 @@ not confirm" notice, which offers nothing.
     cannot be compared.
 
 **Import and play** and **Replace and play** both ask **Add this game build?** first, with **Cancel** in focus. The
-one exception is a build that was unpacked from an exported file after **Add**: that answer covers one import of that
-very build, until the app closes, so each import asks once. Only a launch with that **Add** installs a build from the
-inbox (`player_app_add_build_answer`); any other launch leaves the inbox alone, and **PLAY** of an installed build does
-not ask.
+one exception is a build that was unpacked from an exported file after **Add**: that answer covers one try to
+import that very build, until the app closes, so each import asks once. Only a launch with that **Add** installs a
+build from the inbox (`player_app_add_build_answer`); any other launch leaves the inbox alone, and **PLAY** of
+an installed build does not ask.
 
 **Replace and play** ([#4498](https://github.com/Jstar269/nakagawa-recomp/issues/4498)) starts a launch that
 first does what Import does: it copies the inbox build's listed files into private staging and checks them

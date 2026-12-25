@@ -610,13 +610,13 @@ QUIT ends the launcher as its Back did before. Prompt bar: MOVE, SELECT, CANCEL.
 
 ### Add this game build? (built)
 
-On Android the app asks before it adds a game build, once for each import, because such a file is a program. Choose
+On Android the app asks before it adds a game build, once for each import, because the build is a program. Choose
 exported file asks once a file is picked, before it is read, and the import that follows asks no second time; for a
 build copied over by hand, Import and play and Replace and play ask. The Stop game card's shape again: the title "Add
-this game build?", one `BODY_S` line in `paper` ("This file is a program. Only add it if you made it yourself."), then
-CANCEL (the first focus) and ADD, neither of them a danger or primary button. Back is CANCEL, and so is a press that begins and ends
-beside the card, between the two bars. The question goes when its game leaves the library or another card opens. PLAY of
-an installed build never asks, and no setting turns the question off. Prompt bar: MOVE, SELECT, CANCEL.
+this game build?", one `BODY_S` line in `paper` ("It is a program. Only add it if you made it yourself."), then
+CANCEL (the first focus) and ADD, neither of them a danger or primary button. Back is CANCEL, and so is a press that
+begins and ends beside the card, between the two bars. The question goes when its game leaves the library or
+another card opens. PLAY of an installed build never asks, and no setting turns the question off. Prompt bar: MOVE, SELECT, CANCEL.
 
 ### Tell me when a newer version is out? (built)
 
