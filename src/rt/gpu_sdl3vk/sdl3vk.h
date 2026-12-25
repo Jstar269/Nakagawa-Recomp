@@ -727,6 +727,7 @@ typedef struct Sdl3VkInfo {
      * whether pEnabledFeatures was set, and whether a VkPhysicalDeviceFeatures2 chain was. */
     uint32_t device_extensions;
     int      device_features, device_features2;
+    int      present_ids;            /* VK_KHR_present_id and VK_KHR_present_wait are on */
 } Sdl3VkInfo;
 int sdl3vk_get_vk(Sdl3VkInfo *out);
 

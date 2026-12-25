@@ -3943,6 +3943,7 @@ int sdl3vk_get_vk(Sdl3VkInfo *out) {
     out->device_extensions = s_dev_extensions;
     out->device_features = s_dev_features;
     out->device_features2 = s_dev_features2;
+    out->present_ids = s_present_ids;
     return 1;
 }
 

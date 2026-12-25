@@ -13356,7 +13356,9 @@ static int coherence_run_dst_read_pins(void) {
         fprintf(stderr, "gpu coherence selftest [dst-read-pins]: no colour target was made before the pins\n");
         return 0;
     }
-    const uint32_t base_ext = vi.denorm_preserve_f32 ? 2u : 1u;
+    /* An Ace run on a device with VK_KHR_present_id and VK_KHR_present_wait turns on both, with
+     * their features in the chain on either path. */
+    const uint32_t base_ext = (vi.denorm_preserve_f32 ? 2u : 1u) + (vi.present_ids ? 2u : 0u);
     const int storage = (s_target_usage & VK_IMAGE_USAGE_STORAGE_BIT) != 0;
     const int objects = s_rp_rmw != VK_NULL_HANDLE || s_fs_rmw != VK_NULL_HANDLE ||
                         s_playout_rmw != VK_NULL_HANDLE || s_dpool_rmw != VK_NULL_HANDLE ||
@@ -13369,7 +13371,8 @@ static int coherence_run_dst_read_pins(void) {
         ok = 0;
     }
     if (!s_dst_interlock) {
-        if (vi.device_extensions != base_ext || vi.device_features2 || storage || objects || rmw_pipes) {
+        if (vi.device_extensions != base_ext || (vi.device_features2 != 0) != (vi.present_ids != 0) ||
+            storage || objects || rmw_pipes) {
             fprintf(stderr, "gpu coherence selftest [dst-read-pins]: the snapshot path made interlock state: "
                             "extensions %u (want %u), features chain %d, STORAGE_BIT %d, objects %d, RMW "
                             "pipelines %d\n", vi.device_extensions, base_ext, vi.device_features2, storage,
@@ -13385,10 +13388,12 @@ static int coherence_run_dst_read_pins(void) {
         ok = 0;
     }
     if (ok)
-        printf("gpu coherence selftest: PASS %-22s %s path: %s\n", "dst-read-pins",
+        printf("gpu coherence selftest: PASS %-22s %s path: %s%s\n", "dst-read-pins",
                s_dst_interlock ? "interlock" : "snapshot",
                s_dst_interlock ? "extension, features chain, STORAGE_BIT and RMW objects present"
-                               : "no extension, features chain, STORAGE_BIT or RMW object");
+               : vi.present_ids ? "no interlock extension, STORAGE_BIT or RMW object"
+                                : "no interlock extension, features chain, STORAGE_BIT or RMW object",
+               vi.present_ids ? "; present_id and present_wait on" : "");
     return ok;
 }
 
