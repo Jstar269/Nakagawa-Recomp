@@ -89,25 +89,30 @@ static bool player_ach_credential_delete(void) {
                                 : nk_platform_credential_delete(k_ach_credential_target);
 }
 /* The user's own SteamGridDB API key (#2810), kept as the token above is: the PC's credential
-   store or nothing. A UI regression run never touches that store; its key stays in the run. */
+   store or nothing. In a UI regression build the store is the file its test names, if any
+   (player_ui_test_steam_art_store_*), so no test reads or writes the PC's. */
 static const char k_steam_art_credential_target[] = NK_APP_COMPACT_ID "/SteamGridDB";
 static const char k_steam_art_credential_user[] = "API key";
 static bool player_steam_art_store_available(void) {
-    return !PLAYER_UI_TEST_BUILD && nk_platform_credential_store_available();
+    return PLAYER_UI_TEST_BUILD ? player_ui_test_steam_art_store_available()
+                                : nk_platform_credential_store_available();
 }
 static bool player_steam_art_credential_read(char *key, size_t key_size) {
     char user[64];
-    return !PLAYER_UI_TEST_BUILD &&
-           nk_platform_credential_read(k_steam_art_credential_target, user, sizeof(user), key,
-                                       key_size);
+    return PLAYER_UI_TEST_BUILD
+               ? player_ui_test_steam_art_store_read(key, key_size)
+               : nk_platform_credential_read(k_steam_art_credential_target, user, sizeof(user),
+                                             key, key_size);
 }
 static bool player_steam_art_credential_write(const char *key) {
-    return !PLAYER_UI_TEST_BUILD &&
-           nk_platform_credential_write(k_steam_art_credential_target,
-                                        k_steam_art_credential_user, key);
+    return PLAYER_UI_TEST_BUILD
+               ? player_ui_test_steam_art_store_write(key)
+               : nk_platform_credential_write(k_steam_art_credential_target,
+                                              k_steam_art_credential_user, key);
 }
 static bool player_steam_art_credential_delete(void) {
-    return !PLAYER_UI_TEST_BUILD && nk_platform_credential_delete(k_steam_art_credential_target);
+    return PLAYER_UI_TEST_BUILD ? player_ui_test_steam_art_store_delete()
+                                : nk_platform_credential_delete(k_steam_art_credential_target);
 }
 #define PLAYER_ACH_HTTP_BODY_MAX (4u * 1024u * 1024u)
 /* Badge pictures (nk_ach_request_badge): the decoded ones this run keeps
@@ -8262,14 +8267,43 @@ static void player_achievements_sign_out(PlayerRun *run) {
     }
 }
 
-/* What the pages may know of the key: its length and where it is kept. */
+/* What the store holds beside the key in use, by reading it. */
+typedef enum {
+    STEAM_ART_STORE_NO_KEY = 0,
+    STEAM_ART_STORE_THIS_KEY,
+    STEAM_ART_STORE_OTHER_KEY
+} SteamArtStored;
+
+static SteamArtStored player_steam_art_stored(const PlayerRun *run) {
+    char key[NK_STEAM_ART_KEY_MAX + 1u];
+    SteamArtStored stored = STEAM_ART_STORE_NO_KEY;
+    if (!player_steam_art_store_available()) return stored;
+    memset(key, 0, sizeof(key));
+    if (player_steam_art_credential_read(key, sizeof(key))) {
+        stored = strcmp(key, run->steam_art_key) == 0 ? STEAM_ART_STORE_THIS_KEY
+                                                      : STEAM_ART_STORE_OTHER_KEY;
+    }
+    nk_secure_zero(key, sizeof(key));
+    return stored;
+}
+
+/* What the pages may know of the key: its length and where it is kept. Kept is said only of a
+   key the store gives back. A key typed before Turn on is not saved, and nothing is said of it. */
 static void player_steam_art_key_changed(PlayerRun *run, const char *note) {
     run->app.steam_art_key_chars = strlen(run->steam_art_key);
-    run->app.steam_art_key_note =
-        note ? note
-        : run->app.steam_art_key_chars == 0u ? NULL
-        : player_steam_art_store_available() ? NK_UI_STR(SETTINGS_STEAM_ART_KEY_STORED)
-                                             : NK_UI_STR(SETTINGS_STEAM_ART_KEY_SESSION);
+    if (!note && run->app.steam_art_key_chars > 0u) {
+        if (!player_steam_art_store_available()) {
+            note = NK_UI_STR(SETTINGS_STEAM_ART_KEY_SESSION);
+        } else {
+            const SteamArtStored stored = player_steam_art_stored(run);
+            if (stored == STEAM_ART_STORE_THIS_KEY) {
+                note = NK_UI_STR(SETTINGS_STEAM_ART_KEY_STORED);
+            } else if (stored == STEAM_ART_STORE_OTHER_KEY || run->app.settings.steam_artwork) {
+                note = NK_UI_STR(SETTINGS_STEAM_ART_KEY_NOT_STORED);
+            }
+        }
+    }
+    run->app.steam_art_key_note = note;
 }
 
 /* The key the store holds: read at start while the switch is on, else when its page opens. */
@@ -8297,15 +8331,16 @@ static bool player_steam_art_forget_key(PlayerRun *run) {
     return !kept;
 }
 
-/* The key goes to the store only once the switch is on: before that it is the page's. */
+/* The key goes to the store once the switch is on: before that it is the page's. With the switch
+   off again it still takes the place of a key the store holds, or the old one would be back at
+   the next start. player_steam_art_key_changed reads what came of it. */
 static void player_steam_art_store_key(PlayerRun *run) {
-    const char *note = NULL;
-    if (run->app.settings.steam_artwork && run->steam_art_key[0] &&
-        player_steam_art_store_available() &&
-        !player_steam_art_credential_write(run->steam_art_key)) {
-        note = NK_UI_STR(SETTINGS_STEAM_ART_KEY_NOT_STORED);
+    if (run->steam_art_key[0] && player_steam_art_store_available() &&
+        (run->app.settings.steam_artwork ||
+         player_steam_art_stored(run) == STEAM_ART_STORE_OTHER_KEY)) {
+        (void)player_steam_art_credential_write(run->steam_art_key);
     }
-    player_steam_art_key_changed(run, note);
+    player_steam_art_key_changed(run, NULL);
 }
 
 static void player_steam_art_settings_action(PlayerRun *run, PlayerUiSettingsOp op) {

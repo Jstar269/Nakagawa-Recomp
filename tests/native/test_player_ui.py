@@ -8432,6 +8432,80 @@ class NativePlayerUiTests(unittest.TestCase):
                             wait_background=True, library_titles=1, env_extra=env, timeout=120.0)
             self.assertEqual([path.read_bytes() for path in grid.iterdir()], [picture])
 
+    @unittest.skipUnless(STEAM_ART_HOST, "the Steam artwork row is there only where Add to Steam can work")
+    def test_next_ui_steam_artwork_says_the_key_is_kept_only_when_it_is(self) -> None:
+        """#2810: the page says that the key is in the store only when the store gives it back. The
+        store is a file of the run's own, so that each run after the first is a restart.
+        Failing before: with the setting off, a key that was typed and saved nowhere "is kept", and
+        after a restart it was gone, or the one before it was back."""
+        first, second, third = "synthetic-key-a", "synthetic-key-b2", "synthetic-key-c"
+        kept = "Your key is kept in Windows Credential Manager."
+        refused = "Windows couldn't save your key, so it's kept only until you close Nakagawa."
+        prefix = "[PLAYER_UI_TEST] page_text "
+
+        def press(*keys: str) -> tuple[str, ...]:
+            return tuple(event for name in keys for event in (name, "WAIT_MS=150"))
+        open_page = ("WAIT_MS=150", *self.DISCORD_ROW_DOWNS, *(("KEY_DOWN", "WAIT_MS=50") * 5),
+                     *press("KEY_RETURN"))
+        # The page opens on Not now, or Back; the key's row is above it.
+        def typed(key: str) -> tuple[str, ...]:
+            return press("KEY_UP", "KEY_RETURN", f"TEXT={key}", "KEY_RETURN")
+        with tempfile.TemporaryDirectory(prefix=".steam-art-", dir=ROOT) as tmp:
+            store = Path(tmp) / "store"
+
+            def page(*events: str, on: bool = False, refuses: bool = False) -> str:
+                run = self.run_player(
+                    "online-settings", open_page + events, wait_background=True, timeout=120.0,
+                    settings={"nickname": "Player", "nickname_asked": True, "steam_artwork": on},
+                    env_extra={"NK_UI_TEST_STEAM_ART_STORE": str(store), "NK_UI_TEST_PAGE_TEXT": "1",
+                               "NK_UI_TEST_STEAM_ART_STORE_REFUSES": "1" if refuses else "0"})
+                for text in (str(run["stdout"]), str(run.get("stderr", "")), json.dumps(run["settings"])):
+                    for key in (first, second, third):
+                        self.assertNotIn(key, text)
+                shown = [line for line in str(run["stdout"]).splitlines() if line.startswith(prefix)][-1]
+                self.assertIn("API KEY:", shown)
+                return shown
+
+            # Off, nothing saved yet: the key is the page's, and nothing says otherwise.
+            shown = page(*typed(first))
+            self.assertIn("API KEY: ***", shown)
+            self.assertIn("TURN ON", shown)
+            self.assertNotIn(kept, shown)
+            self.assertNotIn(refused, shown)
+            self.assertFalse(store.exists())
+            # A restart: it is gone, as the page never said otherwise.
+            self.assertIn("API KEY: ENTER", page())
+            # Turn on (it has the focus after the key) saves it, and the page says so.
+            shown = page(*typed(first), *press("KEY_RETURN"))
+            self.assertIn("TURN OFF", shown)
+            self.assertIn(kept, shown)
+            self.assertEqual(store.read_text(encoding="utf-8"), first)
+            # A restart, still on: the store gives it back.
+            self.assertIn(kept, page(on=True))
+            # Turned off, another key is typed: it takes the first one's place in the store, and
+            # after a restart, with the setting still off, it is the one that is there.
+            shown = page(*press("KEY_RIGHT", "KEY_RETURN"), *typed(second), on=True)
+            self.assertIn("TURN ON", shown)
+            self.assertIn(kept, shown)
+            self.assertEqual(store.read_text(encoding="utf-8"), second)
+            shown = page()
+            self.assertIn("API KEY: " + "*" * len(second), shown)
+            self.assertIn(kept, shown)
+            # A store that keeps its old key and takes no new one: never "kept", on or off, and
+            # not when the page is opened again either.
+            again = (*press("KEY_ESCAPE", "KEY_RETURN"),)
+            for on in (False, True):
+                for more in ((), again):
+                    with self.subTest(on=on, opened_again=bool(more)):
+                        shown = page(*typed(third), *more, on=on, refuses=True)
+                        self.assertIn(refused, shown)
+                        self.assertNotIn(kept, shown)
+            self.assertEqual(store.read_text(encoding="utf-8"), second)
+            # Remove key empties the store.
+            shown = page(*press("KEY_RIGHT", "KEY_RETURN"))
+            self.assertIn("API KEY: ENTER", shown)
+            self.assertFalse(store.exists())
+
     def test_next_ui_cover_art_opt_in_and_refresh(self) -> None:
         """#2632: cover art download is off by default, opt-in via Settings > Online and
         developer (naming thumbnails.libretro.com), matched by exact Redump name with

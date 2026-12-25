@@ -3464,6 +3464,45 @@ NkSteamArtGet player_ui_test_steam_art_get(void) {
     return player_steam_art_test_get;
 }
 
+static const char *steam_art_test_store(void) {
+    const char *path = getenv("NK_UI_TEST_STEAM_ART_STORE");
+    return path && path[0] ? path : NULL;
+}
+
+bool player_ui_test_steam_art_store_available(void) {
+    return steam_art_test_store() != NULL;
+}
+
+bool player_ui_test_steam_art_store_read(char *key, size_t key_size) {
+    const char *path = steam_art_test_store();
+    FILE *file = path ? nk_fopen_utf8(path, "rb") : NULL;
+    size_t length;
+    if (!file) return false;
+    length = key && key_size ? fread(key, 1u, key_size, file) : 0u;
+    fclose(file);
+    if (length == 0u || length >= key_size) return false;
+    key[length] = '\0';
+    return true;
+}
+
+/* NK_UI_TEST_STEAM_ART_STORE_REFUSES=1: a store that gives its key back but takes no new one. */
+bool player_ui_test_steam_art_store_write(const char *key) {
+    const char *path = steam_art_test_store();
+    const char *refuses = getenv("NK_UI_TEST_STEAM_ART_STORE_REFUSES");
+    FILE *file;
+    bool ok;
+    if (!path || !key || !key[0] || (refuses && refuses[0] == '1')) return false;
+    file = nk_fopen_utf8(path, "wb");
+    if (!file) return false;
+    ok = fwrite(key, 1u, strlen(key), file) == strlen(key);
+    return fclose(file) == 0 && ok;
+}
+
+bool player_ui_test_steam_art_store_delete(void) {
+    const char *path = steam_art_test_store();
+    return path && nk_remove_utf8(path) == 0;
+}
+
 /* The Online play list (#1139): NK_UI_TEST_ADHOC_LIST names the file served for PPSSPP's list
    URL. Without it the download fails, as one that cannot reach the server; nothing goes online. */
 static bool player_adhoc_list_test_open(void *context, const char *url, const char *allowed_hosts,

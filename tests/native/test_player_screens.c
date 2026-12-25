@@ -406,7 +406,7 @@ typedef enum { FLOW_NONE = 0, FLOW_BUILD, FLOW_BUILT, FLOW_BUILD_PARTS, FLOW_CON
                /* RetroAchievements (#1316): its consent card and its sign-in form. */
                FLOW_SETTINGS_ACHIEVEMENTS_CARD, FLOW_SETTINGS_ACHIEVEMENTS_SIGN_IN,
                /* Steam artwork (#2810): its page before it is on, and once it is. */
-               FLOW_SETTINGS_STEAM_ART, FLOW_SETTINGS_STEAM_ART_ON,
+               FLOW_SETTINGS_STEAM_ART, FLOW_SETTINGS_STEAM_ART_KEY, FLOW_SETTINGS_STEAM_ART_ON,
                FLOW_SETTINGS_ONLINE_STEAM_ART, /* and the Online page with its row */
                FLOW_SETTINGS_ONLINE_DISCORD_ON, FLOW_SETTINGS_ONLINE_NO_DISCORD,
                FLOW_SETTINGS_NOTICES,
@@ -705,7 +705,7 @@ static PlayerUiAction draw_settings_case(NkUi *ui, FlowCase which) {
         : which == FLOW_SETTINGS_ONLINE_PLAY ? PLAYER_UI_SETTINGS_PAGE_ONLINE_PLAY
         : which == FLOW_SETTINGS_ONLINE_PLAY_CARD ? PLAYER_UI_SETTINGS_PAGE_ONLINE_PLAY_CARD
         : which == FLOW_SETTINGS_ONLINE_PLAY_SERVERS ? PLAYER_UI_SETTINGS_PAGE_ONLINE_PLAY_SERVERS
-        : which == FLOW_SETTINGS_STEAM_ART || which == FLOW_SETTINGS_STEAM_ART_ON
+        : which >= FLOW_SETTINGS_STEAM_ART && which <= FLOW_SETTINGS_STEAM_ART_ON
             ? PLAYER_UI_SETTINGS_PAGE_STEAM_ART
         : which == FLOW_SETTINGS_ACHIEVEMENTS_CARD ? PLAYER_UI_SETTINGS_PAGE_ACHIEVEMENTS_CARD
         : which == FLOW_SETTINGS_ACHIEVEMENTS_SIGN_IN
@@ -884,8 +884,8 @@ static PlayerUiAction draw_settings_case(NkUi *ui, FlowCase which) {
     settings.online_play_card_lobby_port = 27312u;
     settings.online_play_card_data_port = 27313u;
     settings.steam_art_available = which == FLOW_SETTINGS_ONLINE_STEAM_ART;
-    if (which == FLOW_SETTINGS_STEAM_ART_ON) {
-        settings.steam_art = true;
+    if (which == FLOW_SETTINGS_STEAM_ART_KEY || which == FLOW_SETTINGS_STEAM_ART_ON) {
+        settings.steam_art = which == FLOW_SETTINGS_STEAM_ART_ON;
         settings.steam_art_key_chars = 32u;
         settings.steam_art_key_note = NK_UI_STR(SETTINGS_STEAM_ART_KEY_SESSION);
     }
@@ -12722,6 +12722,7 @@ static void test_game_page_text_is_never_cut(void) {
         {FLOW_SETTINGS_ACHIEVEMENTS_CARD, NULL, 0u, "RetroAchievements' consent card", 125},
         {FLOW_SETTINGS_ONLINE_STEAM_ART, NULL, 0u, "Settings > Online with Steam artwork", 125},
         {FLOW_SETTINGS_STEAM_ART, NULL, 0u, "Steam artwork's page", 125},
+        {FLOW_SETTINGS_STEAM_ART_KEY, NULL, 0u, "Steam artwork's page with a key", 125},
         {FLOW_SETTINGS_STEAM_ART_ON, NULL, 0u, "Steam artwork's page once on", 125},
         {FLOW_SETTINGS_ACHIEVEMENTS_SIGN_IN, NULL, 0u, "RetroAchievements' sign-in form", 125},
         {FLOW_SETTINGS_ONLINE_PLAY_SERVERS, NULL, 0u, "the Online play server picker", 125},
@@ -18024,7 +18025,8 @@ static void test_find_artwork(void) {
     static const FlowCase cases[] = {
         FLOW_PAGE_STEAM_ART_ASK, FLOW_PAGE_STEAM_ART_NO_KEY, FLOW_PAGE_STEAM_ART_WAIT,
         FLOW_PAGE_STEAM_ART_GAMES, FLOW_PAGE_STEAM_ART_PICTURES, FLOW_PAGE_STEAM_ART_PICTURE,
-        FLOW_PAGE_STEAM_ART_REPLACE, FLOW_SETTINGS_STEAM_ART, FLOW_SETTINGS_STEAM_ART_ON};
+        FLOW_PAGE_STEAM_ART_REPLACE, FLOW_SETTINGS_STEAM_ART, FLOW_SETTINGS_STEAM_ART_KEY,
+        FLOW_SETTINGS_STEAM_ART_ON};
     NkSteamArtPage page;
     for (size_t i = 0u; i < sizeof(cases) / sizeof(cases[0]); ++i) {
         CHECK(flow_case_fits(cases[i], 960, 540, dump, sizeof(dump)),
@@ -18104,6 +18106,40 @@ static void test_find_artwork(void) {
         CHECK(flow_case_shows_whole(FLOW_SETTINGS_STEAM_ART, 960, 540, "TURN ON") &&
                   flow_case_shows_whole(FLOW_SETTINGS_STEAM_ART, 960, 540, "NOT NOW"),
               "TURN ON and NOT NOW show whole before any scroll");
+        g_flow_text_size_pct = saved;
+    }
+    /* Once a key is there TURN ON can be pressed, so what is sent shows beside it before any
+       scroll: its heading and the first line, which names the host and the key, with the longest
+       sentence about where the key is kept under it.
+       Failing before: at 150% only the top edge of the list's box showed. */
+    for (int pct = 100; pct <= 150; pct += 25) {
+        static const int sizes[][2] = {{960, 540}, {1280, 720}, {640, 480}};
+        const NkUiId first_sent = NK_UI_ID(NK_UI_ID_SCREEN_SETTINGS, 0x001000u + 0xBD2u);
+        const int saved = g_flow_text_size_pct;
+        g_flow_text_size_pct = pct;
+        for (size_t i = 0u; i < sizeof(sizes) / sizeof(sizes[0]); ++i) {
+            const int w = sizes[i][0], h = sizes[i][1];
+            NkUi *ui = NULL;
+            const NkUiDrawList *draw = flow_case_layout(FLOW_SETTINGS_STEAM_ART_KEY, w, h, &ui);
+            const NkUiDrawCmd *line = NULL;
+            for (uint32_t k = 0u; draw != NULL && line == NULL && k < draw->ncmd; ++k) {
+                const NkUiTextRun *run = (const NkUiTextRun *)draw->cmd[k].custom;
+                if (draw->cmd[k].kind == NK_UI_DRAW_TEXT && draw->cmd[k].element_id == first_sent &&
+                    run != NULL && run->length > 23u &&
+                    memcmp(run->text, "To www.steamgriddb.com:", 23u) == 0) {
+                    line = &draw->cmd[k];
+                }
+            }
+            const bool heading = draw_shows_whole(draw, NK_UI_EN_SETTINGS_STEAM_ART_DATA_HEADING, w, h);
+            const bool first = line != NULL && memcmp(line->clip, line->bounds, sizeof(line->clip)) == 0;
+            const bool turn_on = draw_button_on_screen(draw, PLAYER_UI_ID_STEAM_ART_TURN_ON, w, h);
+            if (!heading || !first || !turn_on) {
+                fprintf(stderr, "FAIL: %dx%d at %d%%: heading %d, the first line of what is sent %d, "
+                        "TURN ON %d in view whole\n", w, h, pct, heading, first, turn_on);
+                ++failures;
+            }
+            if (ui != NULL) nk_ui_destroy(ui);
+        }
         g_flow_text_size_pct = saved;
     }
     {

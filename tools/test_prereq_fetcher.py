@@ -2132,7 +2132,7 @@ def native_transport_callers(root: Path) -> set[str]:
 # The platform's credential store (Windows Credential Manager): its read, write and delete. Only the
 # three player_ach_credential_* wrappers and the three player_steam_art_credential_* ones (#2810) in
 # src/player/main.c call them, because in a UI regression build the first keep the token in the run's
-# memory instead (#4760) and the others do nothing. The bare name counts, so a
+# memory instead (#4760) and the others the key in the file the test names. The bare name counts, so a
 # function pointer or a macro alias is found like a call, and so does Windows' own API.
 CREDENTIAL_STORE_USE = re.compile(
     r"\b(?:nk_platform_credential_(?:read|write|delete)|Cred(?:Read|Write|Delete)[AW]?)\b")
@@ -2985,11 +2985,12 @@ class TestNetworkEgressAllowlist(unittest.TestCase):
             wrapper = wrapper[:wrapper.index("\n}\n")]
             self.assertEqual(CREDENTIAL_STORE_USE.findall(wrapper),
                              [f"nk_platform_credential_{op}"])
-            # Steam artwork's (#2810): a UI regression build stops before the store.
+            # Steam artwork's (#2810): a UI regression build takes the file its test names.
             wrapper = main[main.index(f"static bool player_steam_art_credential_{op}("):]
             wrapper = wrapper[:wrapper.index("\n}\n")]
-            self.assertRegex(wrapper, rf"return !PLAYER_UI_TEST_BUILD &&\s*"
-                                      rf"nk_platform_credential_{op}\(")
+            self.assertRegex(wrapper, rf"return PLAYER_UI_TEST_BUILD\s*"
+                                      rf"\?\s*player_ui_test_steam_art_store_{op}\([^?:]*\)\s*"
+                                      rf":\s*nk_platform_credential_{op}\(k_steam_art_credential_target")
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             for rel, text in (

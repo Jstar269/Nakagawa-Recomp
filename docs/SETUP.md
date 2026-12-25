@@ -2371,9 +2371,11 @@ Your key goes with the first two, in the `Authorization` header, never in an add
 `cdn2.steamgriddb.com`. SteamGridDB sees your IP address as any web host does. No game file, save, path or Steam
 account is sent. A redirect is refused, and so is a picture address on any other host. An answer is at most 1 MiB,
 a picture at most 8 MiB, 4096 pixels a side and 8,388,608 pixels in all. **Cancel** drops the request on its way.
-On Windows the key is kept in Windows Credential Manager. Elsewhere Nakagawa has no key store, so it keeps the key
-in memory until it closes and asks again the next time. The key is never written to `settings.json`, a log or a
-problem report. **Remove key** and a factory reset delete it.
+On Windows the key is kept in Windows Credential Manager once you turn the setting on; a key you typed before that
+is gone when Nakagawa closes. A new key takes the place of the one kept there, also while the setting is off. The
+page says that your key is kept only when Credential Manager gives it back. Elsewhere Nakagawa has no key store, so it
+keeps the key in memory until it closes and asks again the next time. The key is never written to `settings.json`, a
+log or a problem report. **Remove key** and a factory reset delete it.
 
 A picture you choose is written to Steam's own artwork folder on this device, only while Steam is closed. When
 Steam already has a picture there, Nakagawa asks before it replaces it; a `.jpg` in that place is left alone.

@@ -3377,8 +3377,12 @@ static void settings_dialog(NkUi *ui, const PlayerUiSettingsModel *model, float 
             nk_ui_text_role(ui, SET_ID_TEXT + 0xBD0u, NK_UI_STR(SETTINGS_CONSENT_SCROLL_HINT),
                             NK_UI_TYPE_CAPTION, theme->muted);
         }
-        nk_ui_text_role(ui, FLOW_ID_LEAD, NK_UI_STR(SETTINGS_STEAM_ART_LEAD), NK_UI_TYPE_BODY_S,
-                        theme->paper);
+        /* With a key, TURN ON can be pressed: then what is sent comes first, so that it is in view
+           beside TURN ON at every text size. */
+        if (!has_key) {
+            nk_ui_text_role(ui, FLOW_ID_LEAD, NK_UI_STR(SETTINGS_STEAM_ART_LEAD), NK_UI_TYPE_BODY_S,
+                            theme->paper);
+        }
         if (scr_wizard_box_begin(ui, 0u)) {
             nk_ui_text_role(ui, SET_ID_TEXT + 0xBD1u, NK_UI_STR(SETTINGS_STEAM_ART_DATA_HEADING),
                             NK_UI_TYPE_BODY, theme->paper);
@@ -3388,11 +3392,16 @@ static void settings_dialog(NkUi *ui, const PlayerUiSettingsModel *model, float 
             }
             nk_ui_end_container(ui);
         }
+        if (has_key) {
+            nk_ui_text_role(ui, FLOW_ID_LEAD, NK_UI_STR(SETTINGS_STEAM_ART_LEAD), NK_UI_TYPE_BODY_S,
+                            theme->paper);
+        }
         nk_ui_end_container(ui); /* consent_text */
         {
+            /* How to get a key is said until there is one; its room then goes to what is sent. */
             const WizardRow key_row = {NK_UI_STR(SETTINGS_STEAM_ART_KEY),
                                        has_key ? stars : NK_UI_STR(SETTINGS_ENTER),
-                                       NK_UI_STR(SETTINGS_STEAM_ART_KEY_HINT)};
+                                       has_key ? "" : NK_UI_STR(SETTINGS_STEAM_ART_KEY_HINT)};
             WizardColumn column = scr_wizard_column(ui, &key_row, 1u, inner, true);
             if (scr_wizard_value(ui, PLAYER_UI_ID_STEAM_ART_KEY, SET_ID_TEXT + 0xBC8u, key_row.name,
                                  key_row.value, key_row.sentence, false, inner, &column)) {
