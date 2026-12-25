@@ -9209,7 +9209,7 @@ class NativePlayerUiTests(unittest.TestCase):
                     "library",
                     ("WAIT_VIEW=experimental|unsupported|supported|error,15000", "WAIT_MS=100",
                      "KEY_RETURN", "WAIT_MS=1500", "KEY_RETURN", "WAIT_MS=800",
-                     *("KEY_DOWN", "WAIT_MS=80") * 5, "KEY_RETURN", "WAIT_MS=200",
+                     *("KEY_DOWN", "WAIT_MS=80") * 4, "KEY_RIGHT", "WAIT_MS=80", "KEY_RETURN", "WAIT_MS=200",
                      "KEY_RIGHT", "WAIT_MS=100", "KEY_RETURN", "WAIT_MS=400",
                      "KEY_DOWN", "WAIT_MS=100", "KEY_LEFT", "WAIT_MS=100", "KEY_RETURN", "WAIT_MS=400"),
                     drop_bytes=("cover.iso", iso), disc_list=disc_list,
@@ -14699,12 +14699,12 @@ class NativePlayerUiTests(unittest.TestCase):
                       enhancement_packages=package)
         running = {"NK_UI_TEST_GAME_RUNNING": "TEST00006"}
         # 960x540 at 150 %: the game ends with REPORT A PROBLEM focused, the offer above the
-        # view (test_next_ui_ace_offer_counts_only_once_seen); then up to the primary action,
-        # right to Play mode, which steps Library default to Authentic, Enhanced and Ace.
+        # view (test_next_ui_ace_offer_counts_only_once_seen); then up past Build
+        # for Android to Play mode, on a row of its own, which steps Library default to Authentic,
+        # Enhanced and Ace.
         deep = ("WAIT_MS=300", "KEY_RETURN", "WAIT_MS=800") + ("KEY_TAB", "WAIT_MS=150") * 6 + (
             "GAME_EXIT=0", "WAIT_MS=600")
-        to_ace = ("KEY_UP", "WAIT_MS=150") * 3 + ("KEY_RIGHT", "WAIT_MS=150") + (
-            "KEY_RETURN", "WAIT_MS=300") * 3
+        to_ace = ("KEY_UP", "WAIT_MS=150") * 4 + ("KEY_RETURN", "WAIT_MS=300") * 3
         chose = self.next_ui_run(
             "ready", deep + to_ace, width=960, height=540,
             settings={"fps_cap": -1, "text_size": 150, **self.LIBRARY_ENHANCED},
@@ -14762,8 +14762,7 @@ class NativePlayerUiTests(unittest.TestCase):
         running = {"NK_UI_TEST_GAME_RUNNING": "TEST00006"}
         deep = ("WAIT_MS=300", "KEY_RETURN", "WAIT_MS=800") + ("KEY_TAB", "WAIT_MS=150") * 6 + (
             "GAME_EXIT=0", "WAIT_MS=600")
-        to_ace = ("KEY_UP", "WAIT_MS=150") * 3 + ("KEY_RIGHT", "WAIT_MS=150") + (
-            "KEY_RETURN", "WAIT_MS=300") * 3
+        to_ace = ("KEY_UP", "WAIT_MS=150") * 4 + ("KEY_RETURN", "WAIT_MS=300") * 3
         chose = self.next_ui_run(
             "ready", deep + to_ace, width=960, height=540,
             settings={"fps_cap": -1, "text_size": 150, **self.LIBRARY_ENHANCED,
