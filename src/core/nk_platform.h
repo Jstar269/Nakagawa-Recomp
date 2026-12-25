@@ -264,9 +264,9 @@ bool nk_platform_available_disk_bytes(const char *path, uint64_t *available);
  * request ends with this process on every host. True on Android, where the app's build service
  * already holds the processor awake. False when nothing took the request. */
 bool nk_platform_keep_awake(bool on);
-#if defined(NK_PLAYER_STATE_TEST_SEAMS) && !defined(_WIN32)
-/* Test seams: the function `name` of a system library, in place of the real one, and either
- * host's request on any POSIX host. */
+#ifdef NK_PLAYER_STATE_TEST_SEAMS
+/* Test seams, which nk_platform_posix.c alone has: the function `name` of a system library, in
+ * place of the real one, and either host's request on any POSIX host. */
 extern void *(*g_nk_platform_test_awake_symbol)(const char *library, const char *name);
 bool nk_platform_test_keep_awake(bool mac, bool on);
 #endif

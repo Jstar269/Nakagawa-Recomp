@@ -24,6 +24,7 @@
  * tests assert those literals. */
 #define NK_ENV_REGISTRY(X) \
     X("ATRAC3P_FIXTURE", "path", "unset: the fixture test is skipped", "atrac3p_selftest.c", "Directory holding stream.bin and meta.txt that the ATRAC3+ self-test decodes as an extra fixture.") \
+    X("DBUS_SESSION_BUS_ADDRESS", "system", "set by the host; the bus socket in XDG_RUNTIME_DIR when unset", "core/nk_platform_posix.c", "Linux session bus. The launcher asks the desktop on it to keep the PC awake while it builds, and starts no bus when there is none.") \
     X("FUZZ_CONSTRAINT", "string", "unset (finite floats only)", "vfpu_fuzz.c", "The value allow_nan_inf makes the VFPU fuzzer also generate NaN and infinity operands.") \
     X("FUZZ_SEED", "number", "unset (seed from argv or built-in value)", "vfpu_fuzz.c", "Seeds the random generator of the VFPU fuzz test tool; parsed with strtoul base 0 and overrides the argument.") \
     X("FUZZ_TRIALS", "number", "200 (or first command-line argument)", "vfpu_fuzz.c", "Sets the number of random trials run by the VFPU fuzz test program.") \
@@ -332,6 +333,7 @@
     X("XDG_CACHE_HOME", "system", "unset: HOME/.cache", "core/nk_platform_posix.c", "Linux XDG cache base, holding the cache folder.") \
     X("XDG_CONFIG_HOME", "system", "unset: HOME/.config", "core/nk_platform_posix.c", "Linux XDG config base: the older layout's settings folder and the user-dirs.dirs file naming the personal folders.") \
     X("XDG_DATA_HOME", "system", "unset: HOME/.local/share", "core/nk_platform_posix.c", "Linux XDG data base, holding the per-user settings, data and saves folders.") \
+    X("XDG_RUNTIME_DIR", "system", "set by the host", "core/nk_platform_posix.c", "Linux folder of the person's session, looked in for the session bus when DBUS_SESSION_BUS_ADDRESS is unset.") \
     X("XDG_STATE_HOME", "system", "unset: HOME/.local/state", "core/nk_platform_posix.c", "Linux XDG state base, holding the logs folder.")
 
 #endif /* NK_ENV_REGISTRY_H */
