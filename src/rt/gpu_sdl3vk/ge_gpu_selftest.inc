@@ -8783,6 +8783,26 @@ static int txc_run(const char *name, const TxcCell *cells, unsigned n, const cha
     return ok;
 }
 
+/* tri_project puts q/w, or 1 behind the projection, where 1/w was, and a corner is rounded by its 1/w
+ * (ge_corner_snap): each corner stays where its own 1/w of 0.5 puts it, 0.7 of a sixteenth past a pixel. */
+static int tex_projection_corners(void) {
+    int ok = 1;
+    for (int behind = 0; behind < 2; behind++) {
+        GeVtx v[3], out[3];
+        const GeVtx *in[3] = { &v[0], &v[1], &v[2] };
+        for (int i = 0; i < 3; i++)
+            v[i] = (GeVtx){ .x = (i == 1 ? 50.0f : 10.0f) + 0.7f / 16.0f, .y = (i == 2 ? 50.0f : 10.0f) + 0.7f / 16.0f,
+                            .rw = 0.5f, .fog = 1.0f, .proj = 1, .rq = behind ? -1.0f : 1.0f };
+        ok = ok && tri_project(in, out) == -1;
+        for (int i = 0; ok && i < 3; i++)
+            ok = in[i]->rw == 1.0f && ge_corner_snap(in[i]->x, in[i]->rw) == ge_corner_snap(v[i].x, 0.5f) &&
+                 ge_corner_snap(in[i]->y, in[i]->rw) == ge_corner_snap(v[i].y, 0.5f);
+    }
+    if (!ok) fprintf(stderr, "gpu coherence selftest [tex-projection]: FAIL a projected triangle's corner is rounded by "
+                             "another 1/w than its own\n");
+    return ok;
+}
+
 static int coherence_run_tex_projection(void) {
     static const TxcCell cells[] = {
         { "in front", 0.5f, 1.0f, 1.5f, 0.0f, 8, 5, 3, 0, 0x101u, 0u, 0, 4, 0, GEGPU_FALLBACK_TEXTURE, 0 },
@@ -8797,6 +8817,7 @@ static int coherence_run_tex_projection(void) {
         { "points, crossing", 0.125f, 1.0f, 0.25f, 0.5f, 8, 5, 3, 0, 0x101u, 0u, 0, 0, 0, GEGPU_FALLBACK_TEXTURE, 0 },
         { "sprite", 0.5f, 1.0f, 1.5f, 0.0f, 8, 5, 3, 0, 0x101u, 0u, 0, 6, 0, GEGPU_FALLBACK_TEXTURE, 0 },
     };
+    if (!tex_projection_corners()) return 0;
     return txc_run("tex-projection", cells, sizeof cells / sizeof cells[0],
                    "s and t are divided by q at each pixel as in ge.c; only a triangle that q = 0 crosses and a "
                    "slope level of detail stay on ge.c");
