@@ -442,6 +442,9 @@ class NativeHostBackendTests(unittest.TestCase):
         cls._objects["src/rt/texrepl.c"] = _compile_object(
             cls, "src/rt/texrepl.c", "texrepl.o"
         )
+        cls._objects["src/rt/texrepl_dds.c"] = _compile_object(
+            cls, "src/rt/texrepl_dds.c", "texrepl_dds.o"
+        )
         harnesses = {
             "tests/native/test_launch_resolution.c": (),
             "tests/native/test_player_state.c": ("-Isrc/player",),
@@ -492,6 +495,7 @@ class NativeHostBackendTests(unittest.TestCase):
                 "src/player/setup_staging.c",
                 "src/core/nk_adhoc_lan_host.c",
                 "src/rt/texrepl.c",
+                "src/rt/texrepl_dds.c",
             ),
             extra_runs=(
                 ("--fonts-disc-action", str(disc)),

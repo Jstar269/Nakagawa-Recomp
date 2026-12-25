@@ -27195,6 +27195,8 @@ static void test_play_mode_texpack_settings(void) {
     assert(!player_app_set_title_pack(app, 0, bad));
     assert(strcmp(app->last_error.error_code, "TEXTURE_PACK_REFUSED") == 0);
     assert(strstr(app->last_error.message, pack.error) != NULL);
+    assert(strstr(app->last_error.message, " Nothing was changed. Choose the folder with the pack's "
+                                           "textures.ini or its images.") != NULL);
     assert(player_settings_title_pack(&app->settings, "TEST95001") == NULL);
     assert(player_app_title_part(app, 0, PLAYER_PART_TEXPACK) == -1);
     app->last_error.error_code[0] = '\0';
@@ -27432,6 +27434,39 @@ static void test_play_mode_texpack_settings(void) {
         FILE *still = fopen(file, "rb");
         assert(still != NULL);
         fclose(still);
+    }
+    /* A memory stick's folder is as good a choice as the pack in it (#2580): the pack under
+       PSP/TEXTURES/<disc ID> is the one kept, where it lies, never another game's beside it, and the
+       page says how many images it names are missing. A folder with neither is kept as it was chosen. */
+    {
+        char stick[720], mine[800], theirs[800], png[900];
+        snprintf(stick, sizeof(stick), "%s%cstick", root, sep);
+        snprintf(mine, sizeof(mine), "%s/PSP/TEXTURES/TEST-95001", stick);
+        snprintf(theirs, sizeof(theirs), "%s/PSP/TEXTURES/TEST95002", stick);
+        assert(nk_platform_mkdir_p(mine) && nk_platform_mkdir_p(theirs));
+        snprintf(file, sizeof(file), "%s/textures.ini", mine);
+        write_text_file(file, "[options]\nhash = quick\n[hashes]\n0880000004040000deadbeef = here.png\n"
+                              "0880000004040000deadbee0 = gone.png\n0880000004040000deadbee1 = gone.png\n"
+                              "0880000004040000deadbee2 = sub/also gone.dds\n");
+        snprintf(png, sizeof(png), "%s/here.png", mine);
+        write_text_file(png, "an image is not read");
+        snprintf(file, sizeof(file), "%s/textures.ini", theirs);
+        write_text_file(file, "[options]\nhash = quick\n");
+        assert(player_app_set_enhanced_page_pack(app, stick));
+        const char *kept = player_settings_title_pack(&app->settings, "TEST95001");
+        assert(kept && strcmp(kept, mine) == 0);
+        const PlayerTexturePackInfo *shown = player_app_title_pack_info(app, 0);
+        assert(shown && shown->ok && shown->textures == 4u && shown->missing == 2u &&
+               strcmp(shown->name, "TEST-95001") == 0);
+        assert(player_app_set_title_pack(app, 2, stick));
+        kept = player_settings_title_pack(&app->settings, "TEST95003");
+        assert(kept && strcmp(kept, stick) == 0);
+        player_app_clear_title_pack(app, 2);
+        remove(file);
+        remove(png);
+        snprintf(file, sizeof(file), "%s/textures.ini", mine);
+        remove(file);
+        snprintf(file, sizeof(file), "%s%ctextures.ini", good, sep);
     }
     /* The page sets the pack of its own title. */
     write_text_file(file, "[options]\nhash = xxh64\n");
