@@ -112,11 +112,6 @@ def build_control_document(document: dict) -> dict:
     }
 
 
-def is_control_document(document: dict) -> bool:
-    """True when *document* omits at least one tree-derived field."""
-    return any(field not in document for field in EXPORT_TREE_DERIVED_FIELDS)
-
-
 def content_digest(files: list[tuple[str, bytes]]) -> str:
     digest = hashlib.sha256()
     for path, raw in sorted(files, key=lambda item: item[0]):
