@@ -3220,6 +3220,10 @@ bool player_ui_nk_test_laid_out(const PlayerUiNk *player) {
     return player != NULL && player->ui != NULL && nk_ui_laid_out(player->ui);
 }
 
+bool player_ui_nk_test_art_busy(const PlayerUiNk *player) {
+    return player != NULL && player_ui_art_busy(player->art);
+}
+
 int player_ui_nk_test_device_resets(const PlayerUiNk *player) {
     NkUiSdlrStats stats;
     if (player == NULL || player->backend == NULL) return -1;

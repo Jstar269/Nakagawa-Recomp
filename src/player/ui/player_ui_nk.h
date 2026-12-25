@@ -2411,6 +2411,8 @@ bool player_ui_nk_test_library_notice_fit(const PlayerUiNk *player, float *right
 /* Test only: the next UI's last frame was laid out (nk_ui_laid_out), so the
    next frame takes a move at once; false without a next UI. */
 bool player_ui_nk_test_laid_out(const PlayerUiNk *player);
+/* Whether a disc's icon, picture or cover is still to be read. */
+bool player_ui_nk_test_art_busy(const PlayerUiNk *player);
 /* Test only: how many SDL render device resets the next UI's backend has taken
    (NkUiSdlrStats.device_resets), -1 without a backend. */
 int player_ui_nk_test_device_resets(const PlayerUiNk *player);

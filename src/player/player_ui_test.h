@@ -65,7 +65,6 @@ enum {
     PLAYER_UI_TEST_ACTION_WAIT_PACKAGE_STATUS,
     PLAYER_UI_TEST_ACTION_WAIT_REPORT,
     PLAYER_UI_TEST_ACTION_GAME_EXIT,
-    PLAYER_UI_TEST_ACTION_GAME_STOPPING,
     PLAYER_UI_TEST_ACTION_WAIT_UPDATE,
     PLAYER_UI_TEST_ACTION_WAIT_LAID_OUT,
     PLAYER_UI_TEST_ACTION_WAIT_MUSIC,
@@ -82,14 +81,16 @@ enum {
     PLAYER_UI_TEST_ACTION_ASK_ADD_BUILD,
     PLAYER_UI_TEST_ACTION_CARD_OVER_QUESTION,
     PLAYER_UI_TEST_ACTION_WAIT_NEWS,
-    PLAYER_UI_TEST_ACTION_KEY_DOWN_TO,
     PLAYER_UI_TEST_ACTION_ENHANCEMENT_ARRIVES,
     PLAYER_UI_TEST_ACTION_WINDOW_MINIMIZED,
     PLAYER_UI_TEST_ACTION_PRESENT_FAILS,
     PLAYER_UI_TEST_ACTION_WAIT_DISC_CHECK,
+    PLAYER_UI_TEST_ACTION_WAIT_COVER_ART,
     PLAYER_UI_TEST_ACTION_QUEUE_BEHIND_BUILD_CHECK,
     PLAYER_UI_TEST_ACTION_SYNC_DURING_BUILD_CHECK,
     PLAYER_UI_TEST_ACTION_BUILD_RUNNING_CARD,
+    PLAYER_UI_TEST_ACTION_GAME_STOPPING,
+    PLAYER_UI_TEST_ACTION_KEY_DOWN_TO,
     PLAYER_UI_TEST_ACTION_ANDROID_BUILD_FAILS,
 };
 
@@ -161,6 +162,8 @@ typedef struct PlayerUiTest {
     /* WAIT_DISC_CHECK: until no disc check runs or waits and a frame after the last one
        ended is laid out; wait_layout_frame is the frame count when one last ran */
     bool waiting_for_disc_check;
+    /* WAIT_COVER_ART: the same, and until no cover is fetched, read or measured either */
+    bool waiting_for_cover_art;
     bool waiting_for_music;      /* WAIT_MUSIC: until the launcher music is in a state */
     int wait_music_state;        /* the PlayerUiMusicState that ends the wait */
     int wait_layout_frame;       /* the frame count when WAIT_LAID_OUT began */

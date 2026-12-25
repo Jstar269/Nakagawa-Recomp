@@ -316,6 +316,19 @@ int player_ui_test_next_event(const char *script, size_t *cursor,
         event->user.timestamp = timeout;
         return 1;
     }
+    /* WAIT_COVER_ART=<timeout ms>: until the disc checks have ended and what follows them for
+       covers has too: any download, the icons and covers of the discs on screen, a refresh of the
+       cache and its size on Build tools and cache (#6028). Then a cover that should be there is
+       drawn, and one that must not be fetched was not. */
+    if (strncmp(token, "WAIT_COVER_ART=", 15) == 0) {
+        uint64_t timeout = 0;
+        if (!player_ui_test_parse_positive_u64(token + 15, &timeout) ||
+            timeout > UINT32_MAX) return -1;
+        event->type = SDL_EVENT_USER;
+        event->user.code = PLAYER_UI_TEST_ACTION_WAIT_COVER_ART;
+        event->user.timestamp = timeout;
+        return 1;
+    }
     /* PRESENT_FAILS=<n>: SDL refuses to present the next n frames the launcher draws, as a
        window's frame can be refused (player_ui_nk_present); 0 ends the refusals. */
     if (strncmp(token, "PRESENT_FAILS=", 14) == 0) {
@@ -2143,6 +2156,19 @@ static void player_ui_test_push_modal_expose(SDL_Window *window) {
            before, player_ui_nk_presented_count(g_ui_test_next_ui));
 }
 
+/* What WAIT_COVER_ART still waits for, or NULL. */
+static const char *player_ui_test_cover_art_busy(const PlayerApp *app) {
+    if (app->disc_check.running || app->disc_check.count != 0) return "disc_check";
+    if (app->request_cover_art_refresh) return "refresh";
+    for (int i = 0; i < app->game_count; i++) {
+        if (app->cover_art_state[i] == PLAYER_COVER_FETCHING) return "download";
+    }
+    if (g_ui_test_next_ui != NULL && player_ui_nk_test_art_busy(g_ui_test_next_ui)) return "read";
+    /* Only that page measures. */
+    if (app->active_view == VIEW_BUILD_CACHE && app->cover_storage_measuring) return "size";
+    return NULL;
+}
+
 void player_ui_test_step_script(PlayerUiTest *t, PlayerApp *app, SDL_Window *window, bool *running,
                                 bool background_pending) {
     if (!t->mode) return;
@@ -2287,6 +2313,24 @@ void player_ui_test_step_script(PlayerUiTest *t, PlayerApp *app, SDL_Window *win
             fprintf(stderr, "[PLAYER_UI_TEST] wait_disc_check result=FAIL running=%d "
                     "waiting=%d frame=%d\n", app->disc_check.running ? 1 : 0,
                     app->disc_check.count, t->frame);
+            t->failed = true;
+            t->quit_queued = true;
+            *running = false;
+        } else {
+            ui_test_block_script = true;
+        }
+    }
+    if (t->waiting_for_cover_art) {
+        const char *busy = player_ui_test_cover_art_busy(app);
+        if (busy) t->wait_layout_frame = t->frame;
+        /* Two frames on, so whatever the last work led to has begun and shows as busy. */
+        if (!busy && t->frame > t->wait_layout_frame + 1 && g_ui_test_next_ui != NULL &&
+            player_ui_nk_test_laid_out(g_ui_test_next_ui)) {
+            printf("[PLAYER_UI_TEST] wait_cover_art result=PASS frame=%d\n", t->frame);
+            t->waiting_for_cover_art = false;
+        } else if (ui_test_now >= t->wait_deadline) {
+            fprintf(stderr, "[PLAYER_UI_TEST] wait_cover_art result=FAIL busy=%s frame=%d\n",
+                    busy ? busy : "layout", t->frame);
             t->failed = true;
             t->quit_queued = true;
             *running = false;
@@ -2617,6 +2661,11 @@ void player_ui_test_step_script(PlayerUiTest *t, PlayerApp *app, SDL_Window *win
             t->wait_layout_frame = t->frame;
             t->wait_deadline = ui_test_now + scripted_event.user.timestamp;
             t->waiting_for_disc_check = true;
+        } else if (scripted_event.type == SDL_EVENT_USER &&
+                   scripted_event.user.code == PLAYER_UI_TEST_ACTION_WAIT_COVER_ART) {
+            t->wait_layout_frame = t->frame;
+            t->wait_deadline = ui_test_now + scripted_event.user.timestamp;
+            t->waiting_for_cover_art = true;
         } else if (scripted_event.type == SDL_EVENT_USER &&
                    scripted_event.user.code == PLAYER_UI_TEST_ACTION_PRESENT_FAILS) {
             player_ui_nk_test_fail_presents(scripted_event.user.windowID);
