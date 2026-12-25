@@ -10722,6 +10722,13 @@ static int coherence_run_highlight_shapes(void) {
             }
         }
     }
+    /* Half way between ff and 00 a cut vertex's colour is 7f from either end (PSP-GE-FAMILY-002 cut-n-*); the
+     * highlight beside it takes the same rule. */
+    if (ge_highlight_lerp(0x0000FFu, 0xFF0000u, 0.5f) != 0x7F007Fu) {
+        fprintf(stderr, "gpu coherence selftest [lighting-highlight]: FAIL a falling highlight rounds another way than "
+                        "a vertex colour\n");
+        ok = 0;
+    }
     free(picture);
     coherence_reset_targets();
     if (ok)
