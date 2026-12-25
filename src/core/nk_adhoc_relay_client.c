@@ -83,6 +83,7 @@ static bool relay_net_ref(void) {
 static void relay_net_unref(void) { (void)WSACleanup(); }
 static void relay_sleep_1ms(void) { Sleep(1u); }
 static long sock_recv(NkSockFd fd, uint8_t *p, size_t n) { return (long)recv(fd, (char *)p, (int)n, 0); }
+static void relay_short_sleep(void) { Sleep(10); }
 /* A process-wide counter that any thread may change. */
 typedef volatile LONG RelayCounter;
 static void relay_counter_add(RelayCounter *c, int delta) {
@@ -134,6 +135,10 @@ static void relay_sleep_1ms(void) {
     (void)nanosleep(&ts, NULL);
 }
 static long sock_recv(NkSockFd fd, uint8_t *p, size_t n) { return (long)recv(fd, p, n, 0); }
+static void relay_short_sleep(void) {
+    const struct timespec pause = {0, 10 * 1000 * 1000};
+    (void)nanosleep(&pause, NULL);
+}
 typedef unsigned RelayCounter;
 static pthread_mutex_t s_relay_counter_lock = PTHREAD_MUTEX_INITIALIZER;
 static void relay_counter_add(RelayCounter *c, int delta) {
@@ -620,16 +625,19 @@ static bool resolve_host_addrs(const char *host, uint16_t lobby_port, uint16_t d
                                RelayAddrList *out) {
     memset(out, 0, sizeof(*out));
     if (hook_fn) {
-        uint8_t ip4[4] = {0};
-        if (!hook_fn(host, ip4, hook_ctx)) return false;
-        struct sockaddr_in sin;
-        memset(&sin, 0, sizeof(sin));
-        sin.sin_family = AF_INET;
-        memcpy(&sin.sin_addr, ip4, 4u);
-        assign_sockaddr_ports((const struct sockaddr *)&sin, (socklen_t)sizeof(sin),
-                              lobby_port, data_port, &out->lobby[0], &out->lobby_len[0],
-                              &out->data[0], &out->data_len[0]);
-        out->count = 1u;
+        static const uint8_t none[4] = {0};
+        uint8_t ip4[2][4] = {{0}};
+        if (!hook_fn(host, ip4[0], hook_ctx)) return false;
+        for (unsigned i = 0u; i < 2u && (i == 0u || memcmp(ip4[i], none, 4u) != 0); i++) {
+            struct sockaddr_in sin;
+            memset(&sin, 0, sizeof(sin));
+            sin.sin_family = AF_INET;
+            memcpy(&sin.sin_addr, ip4[i], 4u);
+            assign_sockaddr_ports((const struct sockaddr *)&sin, (socklen_t)sizeof(sin),
+                                  lobby_port, data_port, &out->lobby[i], &out->lobby_len[i],
+                                  &out->data[i], &out->data_len[i]);
+            out->count = i + 1u;
+        }
         return true;
     }
     struct addrinfo hints;
@@ -1709,6 +1717,99 @@ void nk_relay_client_destroy(NkAdhocRelayClient *client) {
     if (client->wsa_started) WSACleanup();
 #endif
     free(client);
+}
+
+const char *nk_relay_probe_name(NkRelayProbe result) {
+    switch (result) {
+        case NK_RELAY_PROBE_OK: return "RELAY_OK";
+        case NK_RELAY_PROBE_BAD_SERVER: return "RELAY_BAD_SERVER";
+        case NK_RELAY_PROBE_NAME_NOT_FOUND: return "RELAY_NAME_NOT_FOUND";
+        case NK_RELAY_PROBE_LOBBY_REFUSED: return "RELAY_LOBBY_REFUSED";
+        case NK_RELAY_PROBE_DATA_REFUSED: return "RELAY_DATA_REFUSED";
+        case NK_RELAY_PROBE_TIMED_OUT: return "RELAY_TIMED_OUT";
+        case NK_RELAY_PROBE_CANCELLED: return "RELAY_CANCELLED";
+    }
+    return "RELAY_UNKNOWN";
+}
+
+/* A short wait between two looks. NK_RELAY_PROBE_OK while the probe may go on. */
+static NkRelayProbe probe_wait(uint64_t deadline, bool (*cancelled)(void *ctx), void *ctx) {
+    if (cancelled && cancelled(ctx)) return NK_RELAY_PROBE_CANCELLED;
+    if (monotonic_ms() >= deadline) return NK_RELAY_PROBE_TIMED_OUT;
+    relay_short_sleep();
+    return NK_RELAY_PROBE_OK;
+}
+
+/* One connection, opened and closed with nothing sent. refused is the result when the address
+ * does not accept it. */
+static NkRelayProbe probe_connect(const struct sockaddr_storage *addr, socklen_t len,
+                                  uint64_t deadline, NkRelayProbe refused,
+                                  bool (*cancelled)(void *ctx), void *ctx) {
+    TcpChan ch;
+    NkRelayProbe result = NK_RELAY_PROBE_OK;
+    chan_init(&ch);
+    if (!chan_connect_existing_tx(&ch, (const struct sockaddr *)addr, len)) return refused;
+    for (;;) {
+        chan_poll_connect(&ch);
+        if (ch.dead) result = refused;
+        if (ch.connected || ch.dead) break;
+        result = probe_wait(deadline, cancelled, ctx);
+        if (result != NK_RELAY_PROBE_OK) break;
+    }
+    chan_close(&ch);
+    return result;
+}
+
+NkRelayProbe nk_relay_probe(const NkAdhocRelayConfig *cfg, uint32_t timeout_ms,
+                            bool (*cancelled)(void *ctx), void *ctx) {
+    const uint64_t deadline = monotonic_ms() + timeout_ms;
+    RelayAddrList addrs;
+    NkRelayProbe result = NK_RELAY_PROBE_OK;
+    if (!cfg || !cfg->host || !cfg->host[0] || strlen(cfg->host) > NK_ADHOC_SERVER_MAX_LEN)
+        return NK_RELAY_PROBE_BAD_SERVER;
+    const uint16_t lobby_port = cfg->lobby_port ? cfg->lobby_port : NK_RELAY_LOBBY_PORT;
+    const uint16_t data_port = cfg->data_port ? cfg->data_port : NK_RELAY_DATA_PORT;
+    if (cancelled && cancelled(ctx)) return NK_RELAY_PROBE_CANCELLED;
+    if (!relay_net_ref()) return NK_RELAY_PROBE_LOBBY_REFUSED;
+    memset(&addrs, 0, sizeof(addrs));
+    if (s_test_resolve_fn || !resolve_host_addrs(cfg->host, lobby_port, data_port, AI_NUMERICHOST,
+                                                 NULL, NULL, &addrs)) {
+        RelayResolveJob *job = start_resolve_job(cfg->host, lobby_port, data_port,
+                                                 s_test_resolve_fn, s_test_resolve_ctx);
+        int done = 0;
+        int ok = 0;
+        while (job) {
+            relay_lock_enter(&job->lock);
+            done = job->done;
+            ok = job->ok;
+            if (done && ok) addrs = job->addrs;
+            relay_lock_leave(&job->lock);
+            if (done) break;
+            result = probe_wait(deadline, cancelled, ctx);
+            if (result != NK_RELAY_PROBE_OK) break;
+        }
+        release_resolve_job(&job);
+        if (result == NK_RELAY_PROBE_OK && !ok) result = NK_RELAY_PROBE_NAME_NOT_FOUND;
+    }
+    if (result == NK_RELAY_PROBE_OK) {
+        result = NK_RELAY_PROBE_LOBBY_REFUSED;
+        for (unsigned i = 0u; i < addrs.count; i++) {
+            /* An address that never answers leaves the ones after it their share of the time. */
+            const uint64_t now = monotonic_ms();
+            const uint64_t left = deadline > now ? deadline - now : 0u;
+            result = probe_connect(&addrs.lobby[i], addrs.lobby_len[i],
+                                   now + left / (addrs.count - i), NK_RELAY_PROBE_LOBBY_REFUSED,
+                                   cancelled, ctx);
+            if (result == NK_RELAY_PROBE_OK) {
+                result = probe_connect(&addrs.data[i], addrs.data_len[i], deadline,
+                                       NK_RELAY_PROBE_DATA_REFUSED, cancelled, ctx);
+                break;
+            }
+            if (result == NK_RELAY_PROBE_CANCELLED) break;
+        }
+    }
+    relay_net_unref();
+    return result;
 }
 
 NkAdhocTransport *nk_relay_client_transport(NkAdhocRelayClient *client) {
