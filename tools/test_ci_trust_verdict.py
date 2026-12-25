@@ -903,12 +903,14 @@ class ProtectedPathTests(unittest.TestCase):
     def test_the_markdown_lints_program_and_settings_are_protected_changes(self) -> None:
         """npm reads more in .github/markdownlint/ than package.json and the lock file, and markdownlint-cli2 reads
         settings, code among them, in every folder. Failing-before (#5979): an npm-shrinkwrap.json without hashes,
-        an .npmrc or a docs/.markdownlint-cli2.cjs came with no CI_CHANGE_UNAPPROVED."""
+        an .npmrc or a docs/.markdownlint-cli2.cjs came with no CI_CHANGE_UNAPPROVED. A folder of such a name,
+        with an index.js that the lint runs, still did when only a path's last part was read."""
         folder = ".github/markdownlint/"
         trusted = {folder + "package.json": "1", folder + "package-lock.json": "1", ".markdownlint-cli2.jsonc": "1"}
         for path in (*trusted, folder + "npm-shrinkwrap.json", folder + ".npmrc", folder + "node_modules/a/b.mjs",
                      "docs/.markdownlint-cli2.cjs", "docs/deep/.markdownlint-cli2.yaml", ".markdownlint.json",
-                     "docs/.markdownlint.mjs"):
+                     "docs/.markdownlint.mjs", "docs/.markdownlint-cli2.cjs/index.js",
+                     ".markdownlint.cjs/deep/package.json"):
             with self.subTest(path=path):
                 candidate = trusted | {path: "3"}
                 paths = ctv.protected_paths(trusted, candidate, [])

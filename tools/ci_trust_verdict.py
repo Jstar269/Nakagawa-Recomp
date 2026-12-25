@@ -368,7 +368,8 @@ PROTECTED_EXTRA = frozenset({
 # there could hide a secret, in that file too; an ignore file would do the same once a scan names it.
 GATE_CONFIG_NAMES = frozenset({"osv-scanner.toml", ".betterleaks.toml", ".betterleaksignore", ".gitleaksignore"})
 # markdownlint-cli2 takes settings from a file of these names, with any suffix it knows, in every folder it
-# lints. They can turn each rule off, and a .cjs or .mjs one is code that it runs.
+# lints. They can turn each rule off, and a .cjs or .mjs one is code that it runs. It also takes a folder of
+# such a name and runs the index.js in it, so each part of a path counts.
 GATE_CONFIG_NAME_PREFIXES = (".markdownlint-cli2.", ".markdownlint.")
 
 # A tools/ path standing on its own, not the tail of a longer path such as an
@@ -1103,7 +1104,7 @@ def protected_paths(trusted: dict[str, str], candidate: dict[str, str], workflow
     paths |= {path for path in set(trusted) | set(candidate) if _shadows_stdlib(path)}
     paths |= {path for path in set(trusted) | set(candidate) if path.rsplit("/", 1)[-1] in GATE_CONFIG_NAMES}
     paths |= {path for path in set(trusted) | set(candidate)
-              if path.rsplit("/", 1)[-1].startswith(GATE_CONFIG_NAME_PREFIXES)}
+              if any(part.startswith(GATE_CONFIG_NAME_PREFIXES) for part in path.split("/"))}
     for text in workflow_texts:
         paths |= _workflow_named_tools(text, trusted)
     return paths
