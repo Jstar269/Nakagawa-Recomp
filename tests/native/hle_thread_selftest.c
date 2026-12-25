@@ -3207,6 +3207,83 @@ static void rt_self_unload_main(CpuState *main_cpu) {
     main_cpu->r[2] = 0u;
 }
 
+/* The game calls `nid`. Returns 0 when the call stopped the run by name, which this harness takes as
+ * the plain driver does (g_hle_jmp), else 1 with the answer in cpu. */
+static int rt_import_call(CpuState *cpu, uint32_t nid, uint32_t a0) {
+    extern int sr_sched_on;
+    const int sched_on = sr_sched_on;
+    volatile int answered = 0;
+    memset(cpu, 0, sizeof(*cpu));
+    cpu->r[4] = a0;
+    cpu->r[16] = 0x51605160u;
+    sr_sched_on = 0;
+    if (setjmp(g_hle_jmp) == 0) {
+        (void)sr_syscall(cpu, nid);
+        answered = 1;
+    }
+    sr_sched_on = sched_on;
+    return answered;
+}
+
+/* PSP-HLE-MODULE-RESULT-001: a module whose module_start returned something other than 0 is gone, and
+ * a call the game still makes into it answers 0x8002013a; the game goes on. Failing before: the call
+ * stopped the run with exit 7, as an import that nothing ever exported does.
+ * MUTANT: note nothing at the unload -- the first call stops. MUTANT: keep the note when the module is
+ *   loaded again -- the call between load and start answers. MUTANT: note every unload -- the call after
+ *   a stop and an unload answers. MUTANT: keep the notes for the next program -- the last call answers. */
+static void rt_failed_start_import_cases(const char *alpha_guest) {
+    static const struct { uint32_t returned, answer; } rows[] = {
+        {1u, 0u}, {2u, 2u}, {0xFFFFFFFFu, 0x800200d2u}, {0x80001234u, 0x800200d2u}};
+    CpuState cpu;
+    char msg[200];
+    sr_hle_test_module_reset();
+    expect(!rt_import_call(&cpu, RT_EXPORT_NID, 5u),
+           "failed start: an import that nothing has exported stops the run by name");
+    for (size_t i = 0; i < sizeof(rows) / sizeof(rows[0]); i++) {
+        uint32_t uid = rt_load(alpha_guest, 0u);
+        s_rt_start_result = rows[i].returned;
+        const uint32_t started = rt_lifecycle(sr_hle_test_start_module, uid, 0u, 0u, 0u);
+        s_rt_start_result = 0u;
+        rt_capture_begin();
+        const int first = rt_import_call(&cpu, RT_EXPORT_NID, 5u);
+        const uint32_t answer = cpu.r[2];
+        const uint32_t saved = cpu.r[16];
+        const int second = rt_import_call(&cpu, RT_EXPORT_NID, 5u);
+        const char *out = rt_capture_end();
+        const char *line = strstr(out, "PRX_IMPORT_UNLINKED: ");
+        snprintf(msg, sizeof(msg), "failed start: module_start returned %08x; a call into the module "
+                 "answers 0x8002013a and the game goes on", rows[i].returned);
+        expect(started == rows[i].answer && first && answer == 0x8002013au && saved == 0x51605160u &&
+                   second && cpu.r[2] == 0x8002013au && sr_hle_test_module_count() == 0u, msg);
+        expect(line && !strstr(line + 1, "PRX_IMPORT_UNLINKED: ") && strstr(line, "0x704c0de1") &&
+                   !strstr(out, "unimplemented nid"),
+               "failed start: one named line for the import, however often it is called");
+        expect(!rt_import_call(&cpu, RT_EXPORT_NID ^ 1u, 5u),
+               "failed start: another import without an exporter still stops the run by name");
+
+        /* The same module again, and now it starts: the call reaches it. */
+        uid = rt_load(alpha_guest, 0u);
+        expect(!rt_import_call(&cpu, RT_EXPORT_NID, 5u),
+               "failed start: a call between the next load and its start is not the measured case");
+        expect(rt_lifecycle(sr_hle_test_start_module, uid, 0u, 0u, 0u) == uid &&
+                   rt_import_call(&cpu, RT_EXPORT_NID, 5u) && cpu.r[2] == RT_START_MARK + 5u,
+               "failed start: a later start that returns 0 links the import again");
+        expect(rt_lifecycle(sr_hle_test_stop_module, uid, 0u, 0u, 0u) == 0u &&
+                   rt_lifecycle(sr_hle_test_unload_module, uid, 0u, 0u, 0u) < 0x80000000u &&
+                   !rt_import_call(&cpu, RT_EXPORT_NID, 5u),
+               "failed start: a call after a stop and an unload is not measured and stops by name");
+    }
+
+    /* The next program starts with no notes. */
+    uint32_t uid = rt_load(alpha_guest, 0u);
+    s_rt_start_result = 1u;
+    (void)rt_lifecycle(sr_hle_test_start_module, uid, 0u, 0u, 0u);
+    s_rt_start_result = 0u;
+    sr_hle_loadexec_reset_guest_state();
+    expect(!rt_import_call(&cpu, RT_EXPORT_NID, 5u),
+           "failed start: a program that sceKernelLoadExec starts has none of the last one's imports");
+}
+
 static void rt_self_unload_cases(const char *alpha_guest) {
     sr_test_register_guest_fn(RT_MAIN_ENTRY, rt_self_unload_main);
     sr_test_register_guest_fn(RT_MAIN_WORKER, rt_main_worker);
@@ -4082,6 +4159,7 @@ static void test_runtime_placed_modules(void) {
                rt_lifecycle(sr_hle_test_unload_module, uid, 0u, 0u, 0u) == 0u,
            "runtime placement: the reloaded module runs a full lifecycle");
     rt_self_unload_cases(alpha_guest);
+    rt_failed_start_import_cases(alpha_guest);
 
     /* The load option: user partition, Low placement; anything else is named. */
     MEM_W32(RT_OPTION_ADDR + 0u, 20u);

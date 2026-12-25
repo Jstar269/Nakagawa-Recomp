@@ -1676,6 +1676,7 @@ void sr_hle_loadexec_reset_guest_state(void) {
         unload_prx_image(s_prx_images[0].base);
     memset(s_loaded_modules, 0, sizeof(s_loaded_modules));
     s_nloaded_modules = 0;
+    hle_unlinked_imports_reset();
     s_deferred_self_stop_uid = 0u;
     s_deferred_self_stop_thread_uid = 0u;
     s_last_prx_base = s_last_prx_entry = s_last_prx_stop = 0u;

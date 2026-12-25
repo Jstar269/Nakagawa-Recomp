@@ -264,6 +264,65 @@ static uint32_t late_import_target(uint32_t nid) {
     return result;
 }
 
+/* The function exports of modules that were unloaded because their module_start failed. On a PSP the
+ * importer's stub is then unlinked again and a call through it answers
+ * LIBRARY_NOT_YET_LINKED (PSP-HLE-MODULE-RESULT-001), so the game goes on. An import that never had
+ * an exporter, or lost it another way, is not in here and keeps its named stop. */
+typedef struct { uint32_t nid; int said; } UnlinkedImport;
+static UnlinkedImport *s_unlinked_imports;
+static unsigned s_unlinked_import_n, s_unlinked_import_cap;
+
+void hle_unlinked_imports_reset(void) { s_unlinked_import_n = 0u; }
+
+static UnlinkedImport *unlinked_import_find(uint32_t nid) {
+    for (unsigned i = 0; i < s_unlinked_import_n; i++)
+        if (s_unlinked_imports[i].nid == nid) return &s_unlinked_imports[i];
+    return NULL;
+}
+
+/* Note the exports whose target lies in [lo, hi), before that image goes. */
+static void unlinked_imports_note(uint32_t lo, uint32_t hi) {
+    hle_lock();
+    for (unsigned i = 0; i < s_late_import_n; i++) {
+        const uint32_t nid = s_late_imports[i].nid;
+        if (s_late_imports[i].target < lo || s_late_imports[i].target >= hi || unlinked_import_find(nid))
+            continue;
+        if (s_unlinked_import_n == s_unlinked_import_cap) {
+            const unsigned cap = s_unlinked_import_cap ? s_unlinked_import_cap * 2u : 64u;
+            UnlinkedImport *grown =
+                (UnlinkedImport *)realloc(s_unlinked_imports, (size_t)cap * sizeof(*grown));
+            if (!grown) break;   /* what is not noted keeps the named stop */
+            s_unlinked_imports = grown;
+            s_unlinked_import_cap = cap;
+        }
+        s_unlinked_imports[s_unlinked_import_n++] = (UnlinkedImport){nid, 0};
+    }
+    hle_unlock();
+}
+
+/* A module that exports `nid` is loaded again: a call before its start is no longer the measured
+ * case. The caller holds hle_lock. */
+void hle_unlinked_import_forget_locked(uint32_t nid) {
+    UnlinkedImport *entry = unlinked_import_find(nid);
+    if (entry) *entry = s_unlinked_imports[--s_unlinked_import_n];
+}
+
+/* Whether a call of `nid` answers as an unlinked import; says so once for each import. */
+static int unlinked_import_answers(uint32_t nid) {
+    hle_lock();
+    UnlinkedImport *entry = unlinked_import_find(nid);
+    const int first = entry && !entry->said;
+    if (entry) entry->said = 1;
+    hle_unlock();
+    if (first) {
+        const char *name = sr_nid_name(nid);
+        fprintf(stderr, "PRX_IMPORT_UNLINKED: %s (0x%08x) answers 0x%08x: the module that exported it "
+                        "was unloaded because its module_start failed; the game goes on\n",
+                name ? name : "unknown", nid, SCE_KERNEL_ERROR_LIBRARY_NOT_YET_LINKED);
+    }
+    return entry != NULL;
+}
+
 /* Unlink every registered export whose target lies in [lo, hi). This is the export
  * authority a loaded image owns, so unloading that image retires exactly its own
  * exports: an importer can no longer resolve a NID to an address in a range the
@@ -2919,6 +2978,17 @@ int another_record_references_image(const LoadedModule *mod) {
     return 0;
 }
 
+/* hle_module_release for a module whose module_start failed: its exports answer as unlinked imports
+ * from now on (unlinked_import_answers). */
+int hle_module_release_failed_start(LoadedModule *mod) {
+    const unsigned noted = s_unlinked_import_n;
+    if (mod->image_base && !another_record_references_image(mod))
+        unlinked_imports_note(mod->image_base, mod->image_end);
+    if (hle_module_release(mod)) return 1;
+    s_unlinked_import_n = noted;   /* it stays in memory: nothing was unlinked */
+    return 0;
+}
+
 /* Unload a module that is stopped, as sceKernelUnloadModule does: its code, exports, imports and
  * memory go, and its UID stops resolving. Waiting threads and kernel objects its code created stay
  * (#1106). Returns 0, changing nothing, while a ready or running thread continues in the image. */
@@ -3747,6 +3817,7 @@ void sr_hle_test_module_reset(void) {
     s_main_module_record = NULL;
     s_deferred_self_stop_uid = 0u;
     s_deferred_self_stop_thread_uid = 0u;
+    hle_unlinked_imports_reset();
     s_nloaded_modules = 0;
     memset(s_loaded_modules, 0, sizeof(s_loaded_modules));
     s_prx_image_count = 0;
@@ -4916,6 +4987,22 @@ static void hle_nidlog_note(uint32_t nid) {
     if ((++nc & 0x3f) == 0) fflush(nf);
 }
 
+/* The registers a kernel syscall leaves behind.
+ * An HLE handler stands in for a kernel syscall, and a syscall returns through eret,
+ * which clears LLbit (MIPS32): an ll..sc window spanning an HLE call fails its sc.
+ * link_started_export() is deliberately exempt -- a call into another started
+ * module's export is a plain jump on hardware, with no exception return. */
+static void hle_syscall_return(CpuState *s, uint32_t ret) {
+    sr_cpu_link_clear(s);
+    /* Poison caller-saved temps exactly like PPSSPP SetDeadbeefRegs: r1, r4-r15, r24, r25,
+     * hi, lo. The return value in v0 (and v1) is written afterward and survives. */
+    s->r[1] = 0xDEADBEEFu;
+    for (int i = 4; i <= 15; i++) s->r[i] = 0xDEADBEEFu;
+    s->r[24] = 0xDEADBEEFu; s->r[25] = 0xDEADBEEFu;
+    s->hi = 0xDEADBEEFu; s->lo = 0xDEADBEEFu;
+    s->r[2] = ret;
+}
+
 uint32_t sr_syscall(CpuState *s, uint32_t nid) {
 #ifdef SR_VERIFY
     sr_verify_at_stop(s, SR_VERIFY_STOP_IMPORT, nid, 0u);
@@ -4977,6 +5064,16 @@ uint32_t sr_syscall(CpuState *s, uint32_t nid) {
             fprintf(stderr, "HLE: calling %s (0x%08x) from 0x%x\n", nm ? nm : "unknown", nid, cur);
         }
     }
+    if (!e && unlinked_import_answers(nid)) {
+        const uint32_t ret = SCE_KERNEL_ERROR_LIBRARY_NOT_YET_LINKED;
+        hle_syscall_return(s, ret);
+        if (flight_sequence != 0u) sr_flight_hle_return(flight_sequence, ret);
+        sched_note_import_return(nid, ret);
+        sr_rt_phase = rt_phase_saved;
+        sr_import_active = import_active_saved;
+        sr_import_nid = import_nid_saved;
+        return ret;
+    }
     if (!e) {
         sr_flight_unsupported_fatal(nid, sched_current_uid(), s->pc);
         {
@@ -5016,18 +5113,7 @@ uint32_t sr_syscall(CpuState *s, uint32_t nid) {
         hle_note_success_exception(e);
     }
     ge_enqueue_trace_note_hle(s, nid, e->name);
-    /* An HLE handler stands in for a kernel syscall, and a syscall returns through eret,
-     * which clears LLbit (MIPS32): an ll..sc window spanning an HLE call fails its sc.
-     * link_started_export() above is deliberately exempt -- a call into another started
-     * module's export is a plain jump on hardware, with no exception return. */
-    sr_cpu_link_clear(s);
-    /* Poison caller-saved temps exactly like PPSSPP SetDeadbeefRegs: r1, r4-r15, r24, r25,
-     * hi, lo. The return value in v0 (and v1) is written afterward and survives. */
-    s->r[1] = 0xDEADBEEFu;
-    for (int i = 4; i <= 15; i++) s->r[i] = 0xDEADBEEFu;
-    s->r[24] = 0xDEADBEEFu; s->r[25] = 0xDEADBEEFu;
-    s->hi = 0xDEADBEEFu; s->lo = 0xDEADBEEFu;
-    s->r[2] = ret;
+    hle_syscall_return(s, ret);
     if (flight_sequence != 0u) sr_flight_hle_return(flight_sequence, ret);
     if (e->unsupported_error) {
         sr_flight_unsupported(e->nid, e->unsupported_error, sched_current_uid(), s->pc);

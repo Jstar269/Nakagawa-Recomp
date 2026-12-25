@@ -64,6 +64,7 @@ int sr_hle_register_late_import(uint32_t nid, uint32_t target) {
             (s_late_import_n - kept) * sizeof(s_late_imports[0]));
     s_late_imports[kept] = (LateImportEntry){nid, target};
     s_late_import_n++;
+    hle_unlinked_import_forget_locked(nid);
     hle_unlock();
     return 1;
 }
@@ -1377,6 +1378,8 @@ static uint32_t load_guest_placed_module(const char *file, int required, uint32_
         return guest_module_boundary("guest-module-translation-unsupported", file,
                                      code->unsupported_reason);
     }
+    /* This runtime's own limit (#704), not a PSP answer: a PSP loads the same file a second time and
+     * gives it a UID of its own (PSP-HLE-MODULE-NOSTART-001, PSP-HLE-MODULE-RESULT-001). */
     if (sr_module_code_is_bound(code, &base)) {
         free(bytes);
         snprintf(detail, sizeof(detail), "one instance is already live at 0x%08x; each "
@@ -1975,7 +1978,8 @@ answer:
 
 /* What module_start or module_stop returned, as the module manager sees it: the exit status of
  * the entry's thread, where a negative value reads SCE_KERNEL_ERROR_ILLEGAL_ARGUMENT (pspautotests
- * tests/modules/startresult/startresult.expected, recorded on a PSP: -1 and 0x80001234). */
+ * tests/modules/startresult/startresult.expected, recorded on a PSP: -1 and 0x80001234; a PSP-3000 gave
+ * the same, PSP-HLE-MODULE-RESULT-001). */
 static uint32_t module_entry_result(uint32_t status) {
     return (int32_t)status < 0 ? SCE_KERNEL_ERROR_ILLEGAL_ARGUMENT : status;
 }
@@ -2590,7 +2594,9 @@ static int module_start_entry_allowed(const LoadedModule *mod, ModuleStartPolicy
  * UID. Any other result unloads it without running module_stop, and a later stop or unload of the
  * UID finds no module; the answer is 0 for 1 ("do not keep me"), 0x800200d2 for a negative result
  * and the result itself otherwise. The status word holds the result, 0x800200d2 when negative. A
- * start the host skipped returned no value, so it always keeps the module. */
+ * PSP-3000 gave the same (PSP-HLE-MODULE-RESULT-001), and a call the game then still makes into the
+ * module answers 0x8002013a there and here (hle_module_release_failed_start). A start the host
+ * skipped returned no value, so it always keeps the module. */
 static uint32_t h_StartModule(CpuState *s) {
     uint32_t uid = A0;
     uint32_t arglen = A1;
@@ -2735,7 +2741,7 @@ static uint32_t h_StartModule(CpuState *s) {
                             "0x%x; unloading the module\n", uid, mod->path, rv);
             mod->start_entry_ran = 1;
             mod->state = MODULE_STATE_STOPPED;
-            if (!hle_module_release(mod))
+            if (!hle_module_release_failed_start(mod))
                 fprintf(stderr, "PRX_MODULE_START_UNLOAD_ACTIVE_THREAD_SYNTHETIC: uid=0x%x "
                                 "module_start returned 0x%x but left a ready/running thread in "
                                 "the image; keeping it in memory, stopped\n", uid, rv);
