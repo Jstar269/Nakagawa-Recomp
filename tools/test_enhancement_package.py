@@ -4243,6 +4243,12 @@ class TestEnhancementBuildPackageWiring(unittest.TestCase):
             {"ENHANCEMENT_PACKAGE": str(path)},
             {"CODEGEN_USER_ARGS": f"--static-verify --enhancement-package={path}"},
             {"MAKEFLAGS": f"-j3 ENHANCEMENT_PACKAGE={path}"},
+            {"MAKEFLAGS": f"ENHANCEMENT_PACKAGE:={path}"},
+            {"MAKEFLAGS": f"--eval=ENHANCEMENT_PACKAGE={path}"},
+            {"MAKEFLAGS": "ENHANCEMENT_PACKAGE!=type\\ package.txt"},
+            {"MAKEFLAGS": f"CODEGEN_USER_ARGS+=--enhancement-package={path}"},
+            {"GNUMAKEFLAGS": f"-j3 ENHANCEMENT_PACKAGE={path}"},
+            {"ENHANCEMENT_PACKAGE": str(path), "MAKEFLAGS": "ENHANCEMENT_PACKAGE="},
         ):
             for explicit in (None, path):
                 with self.subTest(environment=environment, explicit=explicit):
@@ -4664,6 +4670,8 @@ class TestEnhancementBuildPackageWiring(unittest.TestCase):
         for env, named in (({"ENHANCEMENT_CODE_HOOK_PACKAGE": "x.json"}, "ENHANCEMENT_CODE_HOOK_PACKAGE"),
                            ({"MAKEFLAGS": "-j4 ENHANCEMENT_CODE_HOOK_PACKAGE=x.json"},
                             "MAKEFLAGS ENHANCEMENT_CODE_HOOK_PACKAGE"),
+                           ({"GNUMAKEFLAGS": "ENHANCEMENT_CODE_HOOK_PACKAGE:=x.json", "MAKEFLAGS": "-j4"},
+                            "GNUMAKEFLAGS ENHANCEMENT_CODE_HOOK_PACKAGE"),
                            ({"CODEGEN_USER_ARGS": "--code-hook-package=x.json"},
                             "CODEGEN_USER_ARGS --code-hook-package")):
             with self.subTest(named):

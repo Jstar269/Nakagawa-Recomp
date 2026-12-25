@@ -17,7 +17,7 @@ import shutil
 import struct
 import subprocess
 import tempfile
-from typing import Any, Iterable, Iterator, Mapping, TypedDict
+from typing import Any, Iterable, Iterator, Mapping, NamedTuple, TypedDict
 
 from . import plain_names
 
@@ -1307,7 +1307,7 @@ def nan_trap_enabled(environment: Mapping[str, str] | None = None) -> bool:
     for it by name: a trapped and an untrapped build must never share a cache entry.
     """
     env = os.environ if environment is None else environment
-    return env.get("NAN_TRAP", "").strip() == "1"
+    return _package_make_variable(env, "NAN_TRAP").strip() == "1"
 
 
 AOT_ENHANCEMENT_PACKAGE_EPOCH = "aot-enhancement-package-v1"
@@ -1321,18 +1321,70 @@ LLVM_BACKEND_SOURCES = ("tools/codegen_llvm.py", "tools/llvm_ir.py", "tools/lowe
                         "src/rt/llvm_abi.c", "src/rt/llvm_abi.h")
 
 
+#: One word of Make's flags: Make splits at white space that has no backslash before it.
+_MAKE_FLAG_WORD = re.compile(r"(?:\\.|[^\s\\]|\\\Z)+", re.DOTALL)
+#: A setting among them: NAME, then =, :=, ::=, :::=, +=, ?= or !=, then the value.
+_MAKE_FLAG_SETTING = re.compile(r"([^\s:#=+?!]+)(:{1,3}|[+?!])?=(.*)", re.DOTALL)
+
+
+class _MakeSetting(NamedTuple):
+    value: str
+    source: str | None   #: the variable that sets it: `name` itself, MAKEFLAGS or GNUMAKEFLAGS
+    computed: bool       #: Make works the value out itself (`!=` runs a command, `$` names a variable)
+
+
+def _make_setting(environment: Mapping[str, str], name: str) -> _MakeSetting:
+    """What GNU make reads for `name` with this environment, by the rules of its own flags.
+
+    Make takes the settings of GNUMAKEFLAGS and then those of MAKEFLAGS as its command line, so they
+    win over a variable of the environment and the last one wins; `+=` adds to what is there and `?=`
+    sets only what is not. `--eval=NAME=value` sets it too, before the command line does. Every
+    question about a variable of the build goes through here, so no spelling is seen by one of them
+    and missed by another.
+    """
+    setting = _MakeSetting(environment.get(name, ""), name if name in environment else None, False)
+    evaluated: list[tuple[str, str]] = []
+    command_line: list[tuple[str, str]] = []
+    for source in ("GNUMAKEFLAGS", "MAKEFLAGS"):
+        for word in _MAKE_FLAG_WORD.findall(environment.get(source, "")):
+            # A path on Windows can stand here as it is, so only what Make's own quoting doubles or
+            # hides is taken back: a space and the backslash itself.
+            text = re.sub(r"\\([\s\\])", r"\1", word)
+            if text.startswith("--eval="):
+                evaluated.append((source, re.sub(r"\A(?:(?:override|export)\s+)+", "",
+                                                 text.removeprefix("--eval=").strip())))
+            else:
+                command_line.append((source, text))
+    for source, text in evaluated + command_line:
+        found = _MAKE_FLAG_SETTING.fullmatch(text)
+        if found is None or found[1] != name or (found[2] == "?" and setting.source is not None):
+            continue
+        value, computed = found[3], found[2] == "!" or "$" in found[3]
+        if found[2] == "+" and setting.source is not None:
+            value, computed = f"{setting.value} {value}", computed or setting.computed
+        setting = _MakeSetting(value, source, computed)
+    return setting
+
+
+def _package_make_variable(environment: Mapping[str, str], name: str) -> str:
+    """The value Make gives `name` (`_make_setting`); refused when only Make can work it out."""
+    setting = _make_setting(environment, name)
+    if setting.computed:
+        raise PackageCacheError(
+            f"{setting.source} sets {name} with != or a $ reference, so its value isn't known here; "
+            f"set {name} to the plain value")
+    return setting.value
+
+
 def llvm_backend_enabled(environment: Mapping[str, str] | None = None) -> bool:
     """Whether a Make build in this environment uses the opt-in LLVM IR backend (#330).
 
-    The Makefile reads `CODEGEN_BACKEND` from the environment or from a command line that
-    `MAKEFLAGS` carries, and codegen also accepts `--backend=llvm` in `CODEGEN_USER_ARGS`.
+    The Makefile reads `CODEGEN_BACKEND`, and codegen also accepts `--backend=llvm` in
+    `CODEGEN_USER_ARGS`; either comes from the environment or from Make's flags.
     """
     env = os.environ if environment is None else environment
-    if env.get("CODEGEN_BACKEND", "").strip() == "llvm":
-        return True
-    if "CODEGEN_BACKEND=llvm" in env.get("MAKEFLAGS", "").split():
-        return True
-    return "--backend=llvm" in env.get("CODEGEN_USER_ARGS", "").split()
+    return (_package_make_variable(env, "CODEGEN_BACKEND").strip() == "llvm" or
+            "--backend=llvm" in package_codegen_user_args(env).split())
 
 
 def _llvm_tool_identity(tool: str, env: Mapping[str, str], version_flag: str) -> str:
@@ -1388,14 +1440,15 @@ def _package_option_value(arguments: str, option: str) -> str | None:
 def _locate_make_codegen_input(
     environment: Mapping[str, str], variable: str, option: str
 ) -> tuple[str, str] | None:
+    setting = _make_setting(environment, variable)
+    if setting.value.strip():
+        source = variable if setting.source == variable else f"{setting.source} {variable}"
+        return source, setting.value.strip()
+    # Make's flags can empty a variable of the environment. It still names one, so it still counts.
     value = environment.get(variable, "").strip()
     if value:
         return variable, value
-    for token in environment.get("MAKEFLAGS", "").split():
-        name, separator, value = token.partition("=")
-        if separator and name == variable and value.strip():
-            return f"MAKEFLAGS {variable}", value.strip()
-    option_value = _package_option_value(environment.get("CODEGEN_USER_ARGS", ""), option)
+    option_value = _package_option_value(_make_setting(environment, "CODEGEN_USER_ARGS").value, option)
     if option_value:
         return f"CODEGEN_USER_ARGS {option}", option_value
     return None
@@ -1404,7 +1457,7 @@ def _locate_make_codegen_input(
 def ambient_enhancement_package(environment: Mapping[str, str] | None = None) -> str | None:
     """Where an environment names an enhancement package on its own, or None.
 
-    `ENHANCEMENT_PACKAGE` (read by the Makefile, also through `MAKEFLAGS`) and an
+    `ENHANCEMENT_PACKAGE` (read by the Makefile, also through Make's flags) and an
     `--enhancement-package` codegen option in `CODEGEN_USER_ARGS` apply a package to every
     Make build that inherits them. A package build names its package explicitly, so
     `nk_cli.py build-package` and `title_codegen_plan.py --package` refuse an environment
@@ -1462,16 +1515,6 @@ def enhancement_declaration_fingerprint(declaration: Mapping[str, Any]) -> str:
 
     add(declaration)
     return digest.hexdigest()
-
-
-def _package_make_variable(environment: Mapping[str, str], name: str) -> str:
-    """A command-line Make assignment overrides the inherited environment."""
-    prefix = f"{name}="
-    assignments = re.findall(r"(?:\\\s|[^\s])+", environment.get("MAKEFLAGS", ""))
-    for token in reversed(assignments):
-        if token.startswith(prefix):
-            return re.sub(r"\\(\s)", r"\1", token[len(prefix):])
-    return environment.get(name, "")
 
 
 def package_codegen_user_args(environment: Mapping[str, str]) -> str:
