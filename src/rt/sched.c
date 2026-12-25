@@ -40,10 +40,9 @@
 #include "ace.h"            /* Ace Mode observation counters (Ace on only) */
 #include "replay_checkpoint.h" /* sched_for_each_thread_cpu (#2147) */
 #include "cpu_lle.h"          /* sr_guest_lane_hold: the COSIM guest lane (#2201) */
-#if defined(__ANDROID__)   /* the nice value a raised host thread was granted (#4578) */
+#if defined(__linux__)   /* the nice value a raised host thread was granted (#4578, #4668) */
 #include <errno.h>
 #include <sys/resource.h>
-#include <unistd.h>
 #endif
 
 /* Test-only scheduler liveness instrumentation (#290). Declared here, not in recomp.h, so the
@@ -273,6 +272,9 @@ typedef struct {
     void    *service_arg;
     int      service_waiting;     /* parked in sched_service_wait's delay, which a kick ends */
     int      service_kicked;      /* kicked while not waiting: the next wait returns at once */
+    int      vblank_waited;       /* a VBLANK wait of this thread has ended (vblank_wait_vcount) */
+    uint32_t vblank_wait_vcount;  /* VCOUNT when its last one ended: sceDisplayWaitVblankStartMulti
+                                   * counts its periods from there (sched_wait_vblank_periods) */
 } TCB;
 
 static TCB      s_tcb[MAXTHREADS];
@@ -1587,7 +1589,9 @@ static uint32_t sr_rt_current_uid(void) {
  * waited exactly the remainder of the period in progress, and advanced VCOUNT by
  * exactly 1 -- never 0, and never 2 even when two whole edges had been missed.
  * A late caller is not owed the edges it slept through. So there is no such
- * latch, and no TCB field to back one.
+ * latch. (sceDisplayWaitVblankStartMulti does remember where the thread's last
+ * VBLANK wait ended; that never lets it return without blocking either. See
+ * sched_wait_vblank_periods.)
  *
  * The source itself is not memoryless, though. Edges are latched at a service
  * point, so an edge that falls due during a stretch with no service point stays
@@ -1630,9 +1634,19 @@ static void sched_vblank_block(void) {
     sched_block_on(VBLANK_WAIT_OBJ);
 }
 
+/* A VBLANK wait of the running thread ends: the next multi-period wait counts from this VCOUNT.
+ * VCOUNT, not s_vbl_count: a caller already inside the VBLANK interval returns when the edge was
+ * latched, which can be before the episode is delivered. */
+static void sched_vblank_wait_ended(void) {
+    if (s_cur < 0 || s_cur >= s_ntcb) return;
+    s_tcb[s_cur].vblank_waited = 1;
+    s_tcb[s_cur].vblank_wait_vcount = sr_display_vcount();
+}
+
 /* sceDisplayWaitVblankStart: block until the NEXT vblank start edge, always. */
 void sched_wait_vblank_start(void) {
     sched_vblank_block();
+    sched_vblank_wait_ended();
 }
 
 /* sceDisplayWaitVblank: identical, except that a caller already inside the
@@ -1643,9 +1657,11 @@ int sched_wait_vblank(void) {
         /* The caller reached its display wait: its 60 FPS logic update ends here as at a wait
          * that blocks (sched_vblank_block), or late pad sampling would drop it unmeasured. */
         sr_enhancement_update_waits();
+        sched_vblank_wait_ended();
         return 1;
     }
     sched_vblank_block();
+    sched_vblank_wait_ended();
     return 0;
 }
 
@@ -1673,6 +1689,7 @@ int sched_wait_vblank_cb(int wait_start) {
             /* Met by a callback that ran across a VBLANK before any wait here: the caller's update
              * ends at this display wait all the same (sched_vblank_block ends it otherwise). */
             if (!waited) sr_enhancement_update_waits();
+            sched_vblank_wait_ended();
             return 0;
         }
 
@@ -1683,6 +1700,31 @@ int sched_wait_vblank_cb(int wait_start) {
         sched_set_current_cb_wait(0);
         if (returned_in_vblank) return 1;
     }
+}
+
+/* sceDisplayWaitVblankStartMulti[CB](periods): return at the VBLANK start `periods` after the one
+ * the thread's last VBLANK wait ended in, whatever that wait was, and after at least one VBLANK.
+ * A frame that took 1.3 periods of work is therefore still shown after 2. A thread that has not
+ * waited for a VBLANK yet returns at the next one. pspautotests tests/display/multiphase.expected
+ * (recorded on a PSP). The caller has checked the count and the wait context. Returns 0, or -1
+ * when there is no current thread. */
+int sched_wait_vblank_periods(uint32_t periods, int callbacks) {
+    if (s_cur < 0 || s_cur >= s_ntcb) return -1;
+    /* VCOUNT then counts every period that began before this call, its episode delivered or not. */
+    vtime_refresh();
+    const TCB *t = &s_tcb[s_cur];
+    const uint32_t from = t->vblank_wait_vcount;
+    const uint32_t passed = sr_display_vcount() - from;
+    const uint32_t target = sr_display_vcount() +
+                            (t->vblank_waited && passed < periods ? periods - passed : 1u);
+    /* VCOUNT decides, not the number of waits: the thread can resume after more than one VBLANK,
+     * behind a stronger one, and a callback-aware wait can return without blocking, when a callback
+     * ran across the delivery of an edge that VCOUNT had counted before this call. */
+    do {
+        if (!callbacks) sched_wait_vblank_start();
+        else if (sched_wait_vblank_cb(1) < 0) return -1;
+    } while ((int32_t)(sr_display_vcount() - target) < 0);
+    return 0;
 }
 
 /* ---- virtual time ------------------------------------------------------------------------
@@ -1713,7 +1755,33 @@ static uint32_t s_vbl_event_period_rem; /* 59.94 Hz event period carry, denomina
 /* The host's monotonic clock and precise sleep (SCHED_HOST_SDL3 at the includes says which). */
 #if SCHED_HOST_SDL3
 static uint64_t sched_host_clock_ns(void) { return SDL_GetTicksNS(); }
-static void sched_host_delay_ns(uint64_t ns) { SDL_DelayPrecise(ns); }
+
+/* SDL_DelayPrecise sleeps in 1 ms steps, learns from them how late this host wakes, and spins for
+ * the last part: about 15 sleeps for a VBLANK period, each a system call and a timer interrupt
+ * (#4668). Where s_host_long_sleep is set, one sleep covers all but the last SCHED_DELAY_END_NS and
+ * SDL_DelayPrecise does the rest: 3 sleeps.
+ *
+ * It is set on Linux and Android, once the scheduler's thread has the nice value SDL asks for at
+ * high priority, SCHED_LONG_SLEEP_NICE, read back from the host: on Android SDL reports success
+ * whatever the thread was granted (#4578).
+ * Measured on Linux 6.18 (x86-64), the 99th percentile of how late a wait ended: with every core
+ * busy at nice -10, 47 us against 25 us for the steps (5 ms waits), and on an idle host 114 us
+ * against 41 us (16.7 ms waits). At nice 0 with every core busy a long sleep ended over 1 ms late
+ * in 9 % of the waits, the steps in under 1 %, so without the priority the steps stay. Neither a
+ * nice value between the two nor another host is measured, so those keep them too. */
+enum { SCHED_DELAY_END_NS = 2000000, SCHED_LONG_SLEEP_NICE = -10 };
+static int s_host_long_sleep;
+
+static void sched_host_delay_ns(uint64_t ns) {
+    if (s_host_long_sleep && ns > SCHED_DELAY_END_NS + 1000000u) {
+        const uint64_t until = sched_host_clock_ns() + ns;
+        SDL_DelayNS(ns - SCHED_DELAY_END_NS);
+        const uint64_t now = sched_host_clock_ns();
+        if (now >= until) return;
+        ns = until - now;
+    }
+    SDL_DelayPrecise(ns);
+}
 #elif defined(_WIN32)
 /* No SDL3 on Windows: the performance counter, and Sleep, which counts whole milliseconds and
  * wakes on the system timer's tick, so the last millisecond yields the core until the deadline. */
@@ -4445,29 +4513,39 @@ static void sched_preempt_timer_rearm(void) { sched_preempt_timer_publish(1); }
  * and no rtkit), and which threads the raised thread creates later inherit. A host that
  * refuses keeps normal priority, and the first refusal is reported once, with its cause. */
 #if SCHED_HOST_SDL3
-static void sched_host_thread_raise(const char *which) {
+/* Returns 1 when the host granted it and one long sleep then ends a paced wait on time
+ * (s_host_long_sleep). */
+static int sched_host_thread_raise(const char *which) {
     static atomic_flag s_said = ATOMIC_FLAG_INIT;
     if (SDL_SetCurrentThreadPriority(SDL_THREAD_PRIORITY_HIGH)) {
-#if defined(__ANDROID__)
-        /* What Android granted is not in SDL's return value (#4578): each thread says once, as it
-         * raises itself, the nice value it now has, so a log shows whether the raise took effect. */
+#if defined(__linux__)
+        /* What Android granted is not in SDL's return value (#4578), so the thread's own nice value
+         * decides. On Linux and Android PRIO_PROCESS with 0 names the calling thread. */
         errno = 0;
-        const int nice_now = getpriority(PRIO_PROCESS, (id_t)gettid());
+        const int nice_now = getpriority(PRIO_PROCESS, 0);
+        const int nice_error = errno;
+#if defined(__ANDROID__)
+        /* Each thread says it once, as it raises itself, so a log shows whether the raise took
+         * effect. */
         fprintf(stderr, "sched: the host granted high priority to the %s thread (nice %d%s)\n",
-                which, nice_now, errno ? ", read back failed" : "");
+                which, nice_now, nice_error ? ", read back failed" : "");
         fflush(stderr);
 #endif
-        return;
+        return !nice_error && nice_now <= SCHED_LONG_SLEEP_NICE;
+#else
+        return 0;   /* not measured on this host */
+#endif
     }
-    if (atomic_flag_test_and_set(&s_said)) return;
+    if (atomic_flag_test_and_set(&s_said)) return 0;
     fprintf(stderr, "sched: the host refused high priority for the %s thread (%s); on a busy host "
                     "a timed wake can come late\n", which, SDL_GetError());
     fflush(stderr);
+    return 0;
 }
 
 static int SDLCALL sched_preempt_timer_main(void *unused) {
     (void)unused;
-    sched_host_thread_raise("preemption timer");
+    (void)sched_host_thread_raise("preemption timer");
     SDL_LockMutex(s_preempt_timer_mutex);
     for (;;) {
         const uint64_t at = s_preempt_timer_at_ns;
@@ -4503,7 +4581,7 @@ void sched_preempt_timer_start(void) {
     pace_setup();
     if (!s_pace_on || s_preempt_timer_mode != SCHED_PREEMPT_TIMER_OFF) return;
 #if SCHED_HOST_SDL3
-    sched_host_thread_raise("scheduler");   /* the driver calls this on the scheduler's thread */
+    s_host_long_sleep = sched_host_thread_raise("scheduler");   /* the driver calls this on the scheduler's thread */
     s_preempt_timer_mutex = SDL_CreateMutex();
     s_preempt_timer_cond = SDL_CreateCondition();
     SDL_Thread *thread = s_preempt_timer_mutex && s_preempt_timer_cond

@@ -717,6 +717,7 @@ _INTEGRATION_STUBS = r'''#include "recomp.h"
 
 uint64_t SDL_GetTicksNS(void) { return 0u; }
 void SDL_DelayPrecise(uint64_t ns) { (void)ns; }
+void SDL_DelayNS(uint64_t ns) { (void)ns; }
 const char *SDL_GetCurrentVideoDriver(void) { return NULL; }
 /* Only the preemption timer's host thread mode locks; these fixtures never start the timer. */
 void SDL_LockMutex(void *mutex) { (void)mutex; abort(); }

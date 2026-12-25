@@ -40,16 +40,43 @@ static void sched_selftest_delay_precise(uint64_t ns);
 static bool sched_selftest_set_priority(SDL_ThreadPriority priority);
 #define SDL_DelayPrecise sched_selftest_delay_precise
 #define SDL_SetCurrentThreadPriority sched_selftest_set_priority
+#define SDL_CreateMutex sched_selftest_create_mutex
+static SDL_Mutex *sched_selftest_create_mutex(void);
+#if defined(__linux__)
+#include <errno.h>
+#include <sys/resource.h>   /* before the macro below, which renames only sched.c's call */
+static int sched_selftest_nice(void);
+#define getpriority(which, who) sched_selftest_nice()
+#endif
 #define SR_SCHED_TEST_DISPLAY_MATH
 #include "sched.c"   /* white-box: statics (s_tcb, s_ntcb, s_last_pick, ...) visible */
 #undef SDL_DelayPrecise
 #undef SDL_SetCurrentThreadPriority
+#undef SDL_CreateMutex
+#undef getpriority
+
+/* A start of the preemption timer without its host thread: only the priority request is made. */
+static int g_no_mutex;
+static SDL_Mutex *sched_selftest_create_mutex(void) { return g_no_mutex ? NULL : SDL_CreateMutex(); }
+
+#if defined(__linux__)
+/* The nice value sched.c reads back after a raise. */
+static SDL_AtomicInt g_nice_now;
+static SDL_AtomicInt g_nice_errno;
+static int sched_selftest_nice(void) {
+    const int error = SDL_GetAtomicInt(&g_nice_errno);
+    if (!error) return SDL_GetAtomicInt(&g_nice_now);
+    errno = error;
+    return -1;
+}
+#endif
 
 /* Every priority request sched.c makes, by thread; the request itself is not passed on. */
 static SDL_AtomicInt g_prio_high_calls;
 static SDL_AtomicInt g_prio_other_calls;
 static SDL_AtomicInt g_prio_recorded;
 static SDL_ThreadID g_prio_first_thread, g_prio_second_thread;
+static int g_prio_refuse;   /* the host refuses every request, recorded all the same */
 static bool sched_selftest_set_priority(SDL_ThreadPriority priority) {
     if (priority != SDL_THREAD_PRIORITY_HIGH) {
         SDL_AddAtomicInt(&g_prio_other_calls, 1);
@@ -59,9 +86,10 @@ static bool sched_selftest_set_priority(SDL_ThreadPriority priority) {
     if (n == 0) g_prio_first_thread = SDL_GetCurrentThreadID();
     else if (n == 1) g_prio_second_thread = SDL_GetCurrentThreadID();
     SDL_AddAtomicInt(&g_prio_recorded, 1);   /* after the ID: a reader that sees it sees the ID */
-    return true;
+    return !g_prio_refuse;
 }
 
+#include <errno.h>
 #include <stdlib.h>
 #include <time.h>
 #ifndef _WIN32
@@ -465,6 +493,7 @@ static void reset_sched(void) {
     memset(&g_cpu_store, 0, sizeof(g_cpu_store));
     s_cpu = &g_cpu_store;
     s_pace_on = 0;   /* turbo: no host-clock sleeps if a vblank path ever fires */
+    s_host_long_sleep = 0;
     s_host_ns_fn = NULL;
     sr_sched_stop_requested = NULL;
     sr_sched_pause_host = NULL;
@@ -2283,6 +2312,102 @@ static void test_preempt_timer_hands_cpu_to_stronger_due_thread(void) {
            "a timer edge whose slice store a racing count overwrote still reaches the next yield point");
 }
 
+/* A paced wait's host sleeps (#4668), counted at the system call: every nanosleep in the process,
+ * the ones inside SDL3 too, reaches this definition. One long sleep and SDL_DelayPrecise's end
+ * take at most 4; SDL_DelayPrecise alone takes about 15 for one VBLANK period. No wait may end
+ * early, and without the switch the wait is SDL_DelayPrecise's as before.
+ *
+ * MUTANT: call SDL_DelayPrecise(ns) alone in sched_host_delay_ns -- over 4 sleeps a wait (with
+ *   SDL3; the headless stand-in's own SDL_DelayPrecise already sleeps once). */
+#if defined(__linux__)
+static SDL_AtomicInt g_host_sleeps;
+int nanosleep(const struct timespec *request, struct timespec *left) {
+    SDL_AddAtomicInt(&g_host_sleeps, 1);
+    const int error = clock_nanosleep(CLOCK_MONOTONIC, 0, request, left);
+    if (!error) return 0;
+    errno = error;
+    return -1;
+}
+
+static void test_paced_wait_takes_few_host_sleeps(void) {
+    enum { WAITS = 30, WAIT_NS = 16683333 };
+    int sleeps[2], early = 0;
+    uint64_t late_ns[2] = { 0u, 0u };
+    reset_sched();   /* no fake clock: these waits are real */
+    for (int on = 0; on < 2; on++) {
+        s_host_long_sleep = on;
+        SDL_SetAtomicInt(&g_host_sleeps, 0);
+        for (int i = 0; i < WAITS; i++) {
+            const uint64_t until = SDL_GetTicksNS() + WAIT_NS;
+            sched_host_delay_ns(WAIT_NS);
+            const uint64_t now = SDL_GetTicksNS();
+            if (now < until) early++;
+            else late_ns[on] += now - until;
+        }
+        sleeps[on] = SDL_GetAtomicInt(&g_host_sleeps);
+    }
+    s_host_long_sleep = 0;
+    printf("paced wait: %d waits of one VBLANK period took %d host sleeps in SDL's steps and %d with one "
+           "long sleep; mean end %.1f us and %.1f us late\n", WAITS, sleeps[0], sleeps[1],
+           (double)late_ns[0] / WAITS / 1000.0, (double)late_ns[1] / WAITS / 1000.0);
+    expect(sleeps[1] > 0 && sleeps[1] <= 4 * WAITS, "a paced wait of one VBLANK period takes at most 4 host sleeps");
+    expect(early == 0, "no paced wait ends before its time");
+}
+#endif
+
+/* One long sleep a wait only where it was measured to end on time: on Linux and Android, with the
+ * scheduler's thread at the nice value high priority asks for (#4668). SDL's answer alone does not
+ * say so: on Android it reports success and may change nothing.
+ *
+ * MUTANT: set s_host_long_sleep whatever the host answered -- the refused row.
+ * MUTANT: return 1 for SDL's success alone -- the rows at nice 0 and -4 and the failed read. */
+static void test_long_sleep_needs_the_granted_priority(void) {
+#if defined(__linux__)
+    enum { MEASURED_HOST = 1 };
+#else
+    enum { MEASURED_HOST = 0 };
+#endif
+    static const struct { const char *what; int refused, nice, read_error, long_sleep; } k_rows[] = {
+        { "granted, nice -10", 0, -10, 0, 1 },
+        { "reported as granted, still nice 0", 0, 0, 0, 0 },
+        { "reported as granted, nice -4, not measured", 0, -4, 0, 0 },
+        { "reported as granted, the nice value cannot be read", 0, -10, ESRCH, 0 },
+        { "refused", 1, 0, 0, 0 },
+        { "refused, the thread already at nice -10", 1, -10, 0, 0 },
+    };
+    const int saved_pace = s_pace_on;
+    s_pace_on = 1;
+    g_no_mutex = 1;
+    for (size_t i = 0; i < sizeof(k_rows) / sizeof(k_rows[0]); i++) {
+        char buf[160];
+        const int want = MEASURED_HOST && k_rows[i].long_sleep;
+        g_prio_refuse = k_rows[i].refused;
+#if defined(__linux__)
+        SDL_SetAtomicInt(&g_nice_now, k_rows[i].nice);
+        SDL_SetAtomicInt(&g_nice_errno, k_rows[i].read_error);
+#endif
+        s_host_long_sleep = !want;
+        sched_preempt_timer_start();
+        snprintf(buf, sizeof buf, "high priority %s: a paced wait takes %s", k_rows[i].what,
+                 want ? "one long sleep" : "SDL's steps");
+        expect(s_host_long_sleep == want && s_preempt_timer_mode == SCHED_PREEMPT_TIMER_OFF, buf);
+        SDL_DestroyCondition(s_preempt_timer_cond);
+        s_preempt_timer_cond = NULL;
+    }
+    expect(SDL_GetAtomicInt(&g_prio_high_calls) == (int)(sizeof(k_rows) / sizeof(k_rows[0])),
+           "every start asked for high priority once");
+    g_no_mutex = 0;
+    g_prio_refuse = 0;
+#if defined(__linux__)
+    SDL_SetAtomicInt(&g_nice_now, 0);
+    SDL_SetAtomicInt(&g_nice_errno, 0);
+#endif
+    SDL_SetAtomicInt(&g_prio_high_calls, 0);   /* the next test counts its own requests */
+    SDL_SetAtomicInt(&g_prio_recorded, 0);
+    s_host_long_sleep = 0;
+    s_pace_on = saved_pace;
+}
+
 /* #1296: the paced scheduler's thread and the preemption timer's thread each ask for high host
  * priority; a turbo run asks for none. MUTANT: drop the raise in sched_preempt_timer_start --
  * no request from this thread. MUTANT: drop it in sched_preempt_timer_main -- no second thread
@@ -2311,6 +2436,10 @@ static void test_paced_host_threads_ask_for_high_priority(void) {
     s_preempt_timer_published = UINT64_MAX;
     s_preempt_timer_mode = SCHED_PREEMPT_TIMER_OFF;
     SDL_UnlockMutex(s_preempt_timer_mutex);
+    g_prio_refuse = 1;
+    expect(sched_host_thread_raise("selftest") == 0, "a refused priority request is reported as refused");
+    g_prio_refuse = 0;
+    s_host_long_sleep = 0;
     s_pace_on = saved_pace;
 }
 
@@ -3292,6 +3421,8 @@ static struct {
                             * path). Exercises the banked-wakeup re-check in sleep_cb. */
     int vblank_once;      /* if set, a VBLANK is delivered the first time it runs (a callback
                             * that blocked across an edge before it returned) */
+    int service_once;     /* if set, a scheduler boundary the first time it runs: it delivers the
+                            * edges owed so far */
 } s_test_callbacks[2];
 
 int sr_thread_has_pending_callbacks(uint32_t thread_uid) {
@@ -3338,6 +3469,10 @@ static void capture_dispatch_fn(CpuState *s, uint32_t target) {
         if (s_test_callbacks[s_dispatching_index].vblank_once) {
             s_test_callbacks[s_dispatching_index].vblank_once = 0;
             s_vbl_count++;
+        }
+        if (s_test_callbacks[s_dispatching_index].service_once) {
+            s_test_callbacks[s_dispatching_index].service_once = 0;
+            scheduler_service_pending();
         }
     }
 }
@@ -5638,6 +5773,164 @@ static void test_display_wait_late_owes_no_edges(void) {
                              "the released call returns, and sceDisplayWaitVblank reports 0 because it blocked");
         }
     }
+}
+
+/* Which VBLANK sceDisplayWaitVblankStartMulti[CB](n) returns at (#5654): the n periods count from
+ * the end of the thread's last VBLANK wait, whichever call that was, and at least one VBLANK is
+ * waited for. The cells are pspautotests tests/display/multiphase.expected, recorded on a PSP.
+ * A guest thread runs them on the paced clock: a wait, work for a time without a service point,
+ * then the call, with VCOUNT read before and after it.
+ *
+ * MUTANT: count n from the call -- the 1.3, 2.3 and 10.3 period cells return late.
+ * MUTANT: no sched_vblank_wait_ended() in sched_wait_vblank's fast return -- the cell after a
+ *   wait inside the VBLANK returns too early.
+ * MUTANT: count the waits in sched_wait_vblank_periods, not VCOUNT -- the caller that resumes late
+ *   waits for one VBLANK more, and the one whose callback delivers an owed VBLANK for one less.
+ * MUTANT: no sched_vblank_wait_ended() in sched_wait_vblank_cb's return without a wait -- the cell
+ *   after such a return returns too early. */
+enum { MW_ENTRY = 0x09320000u, MW_STRONG_ENTRY = 0x09320100u, MW_PERIOD_US = 16683 };
+static const struct {
+    const char *what;
+    uint32_t work_us, n, called, returned;
+} k_multi_wait[] = {
+    { "0.3 periods of work, n=2", 5000u, 2u, 0u, 2u },
+    { "1.3 periods of work, n=1", 21700u, 1u, 1u, 2u },
+    { "1.3 periods of work, n=2", 21700u, 2u, 1u, 2u },
+    { "1.3 periods of work, n=3", 21700u, 3u, 1u, 3u },
+    { "2.3 periods of work, n=2", 38400u, 2u, 2u, 3u },
+    { "2.3 periods of work, n=3", 38400u, 3u, 2u, 3u },
+    { "called just before a VBLANK, n=2", MW_PERIOD_US - 120u, 2u, 0u, 2u },
+    { "called just before a VBLANK, n=3", MW_PERIOD_US - 120u, 3u, 0u, 3u },
+    { "10.3 periods of work, n=3", 10u * MW_PERIOD_US + 5000u, 3u, 10u, 11u },
+};
+static unsigned g_mw_cells;
+static int g_mw_done;
+
+static uint32_t mw_vcount(void) {
+    sched_vtime_refresh();
+    return sr_display_vcount();
+}
+
+static void mw_work(uint32_t us) { g_test_host_ns += (uint64_t)us * 1000u; }
+
+static void mw_cell(const char *what, int cb, uint32_t base, uint32_t n, uint32_t want_called,
+                    uint32_t want_returned) {
+    char buf[200];
+    const uint32_t called = mw_vcount() - base;
+    const int ret = sched_wait_vblank_periods(n, cb);
+    const uint32_t returned = mw_vcount() - base;
+    snprintf(buf, sizeof buf, "multi VBLANK wait%s, %s: called at +%u, returned %d at +%u (PSP: +%u, 0 at +%u)",
+             cb ? " (CB)" : "", what, (unsigned)called, ret, (unsigned)returned, (unsigned)want_called,
+             (unsigned)want_returned);
+    expect(ret == 0 && called == want_called && returned == want_returned, buf);
+    g_mw_cells++;
+}
+
+/* A pending callback of the running thread that delivers the VBLANKs owed when it runs. */
+static void mw_notify_servicing_callback(void) {
+    memset(s_test_callbacks, 0, sizeof(s_test_callbacks));
+    s_test_callbacks[0].entry = 0x8888u;
+    s_test_callbacks[0].owner = sched_current_uid();
+    s_test_callbacks[0].used = 1;
+    s_test_callbacks[0].pending = 1;
+    s_test_callbacks[0].service_once = 1;
+}
+
+static void multi_wait_body(CpuState *s) {
+    (void)s;
+    if (s_tcb[s_cur].entry == MW_STRONG_ENTRY) {
+        /* Wakes with the caller at its first VBLANK, and keeps the CPU past the second. */
+        sched_wait_vblank_start();
+        mw_work(MW_PERIOD_US + 5000u);
+        return;
+    }
+    uint32_t base = mw_vcount();
+    mw_work(5000u);
+    mw_cell("the first wait of a thread, n=3", 0, base, 3u, 0u, 1u);
+    base = mw_vcount();
+    mw_work(21700u);
+    mw_cell("its second wait, n=3", 0, base, 3u, 1u, 3u);
+
+    for (int cb = 0; cb < 2; cb++)
+        for (size_t i = 0; i < sizeof(k_multi_wait) / sizeof(k_multi_wait[0]); i++) {
+            sched_wait_vblank_start();
+            base = mw_vcount();
+            mw_work(k_multi_wait[i].work_us);
+            mw_cell(k_multi_wait[i].what, cb, base, k_multi_wait[i].n, k_multi_wait[i].called,
+                    k_multi_wait[i].returned);
+        }
+
+    /* sceDisplayWaitVblank sets the starting point too: when it waits, and when it returns 1 at
+     * once inside the VBLANK, here two periods after the last wait that blocked. */
+    sched_wait_vblank_start();
+    mw_work(2000u);
+    expect(sched_wait_vblank() == 0, "multi VBLANK wait: sceDisplayWaitVblank outside the VBLANK waits");
+    base = mw_vcount();
+    mw_work(21700u);
+    mw_cell("after a sceDisplayWaitVblank that waited, n=3", 0, base, 3u, 1u, 3u);
+    sched_wait_vblank_start();
+    base = mw_vcount();
+    mw_work(2u * MW_PERIOD_US + 200u);
+    expect(mw_vcount() - base == 2u && sched_wait_vblank() == 1,
+           "multi VBLANK wait: sceDisplayWaitVblank inside the VBLANK returns 1 at once");
+    mw_work(21500u);
+    mw_cell("after a sceDisplayWaitVblank inside the VBLANK, n=3", 0, base, 3u, 3u, 5u);
+
+    /* Not PSP cells: a callback runs before the CB wait blocks and delivers the VBLANK that came
+     * due during the work. VCOUNT had counted it before the call, so it is not one of the periods
+     * still to wait for. */
+    static const struct { uint32_t n, returned; } k_owed[] = { { 1u, 2u }, { 2u, 2u }, { 3u, 3u } };
+    for (size_t i = 0; i < sizeof(k_owed) / sizeof(k_owed[0]); i++) {
+        char what[64];
+        sched_wait_vblank_start();
+        base = mw_vcount();
+        mw_work(21700u);
+        mw_notify_servicing_callback();
+        snprintf(what, sizeof what, "a callback delivers the owed VBLANK, n=%u", (unsigned)k_owed[i].n);
+        mw_cell(what, 1, base, k_owed[i].n, 1u, k_owed[i].returned);
+        expect(s_test_callbacks[0].executed == 1, "multi VBLANK wait (CB): the callback ran once");
+    }
+
+    /* A single CB wait that such a callback ends without blocking sets the starting point too. */
+    sched_wait_vblank_start();
+    base = mw_vcount();
+    mw_work(2u * MW_PERIOD_US + 5000u);
+    expect(mw_vcount() - base == 2u, "multi VBLANK wait: two VBLANKs are owed");
+    mw_notify_servicing_callback();
+    expect(sched_wait_vblank_cb(1) == 0 && mw_vcount() - base == 2u,
+           "multi VBLANK wait: a callback ends the single CB wait without blocking");
+    memset(s_test_callbacks, 0, sizeof(s_test_callbacks));
+    mw_cell("after a CB wait a callback ended, n=2", 0, base, 2u, 2u, 4u);
+
+    /* Not a PSP cell: a stronger thread keeps the caller off the CPU past its last VBLANK. The
+     * wait is over then, and the caller does not wait for one VBLANK more. */
+    sched_wait_vblank_start();
+    base = mw_vcount();
+    uint32_t strong = sched_create_thread(MW_STRONG_ENTRY, 16, 0);
+    expect(sched_start_thread(strong, 0u, 0u) == 0u, "multi VBLANK wait: the stronger thread is started");
+    sched_yield_current_behind_peers();   /* it runs first and parks in its own wait */
+    mw_cell("resumed 0.3 periods after its last VBLANK, n=2", 0, base, 2u, 0u, 2u);
+    g_mw_done = 1;
+}
+
+static int multi_wait_stop(void) { return g_mw_done; }
+
+static void test_multi_vblank_wait_counts_from_the_last_wait(void) {
+    reset_sched();
+    begin_clock_fixture(1, 0u);
+    g_mw_cells = 0u;
+    g_mw_done = 0;
+    g_test_body = multi_wait_body;
+    sr_sched_stop_requested = multi_wait_stop;
+    sched_run(MW_ENTRY, 0u, 0u);
+    sr_sched_stop_requested = NULL;
+    s_host_ns_fn = NULL;
+    expect(g_mw_cells == 2u * sizeof(k_multi_wait) / sizeof(k_multi_wait[0]) + 9u,
+           "multi VBLANK wait: every cell ran");
+    reset_sched();
+    s_cur = -1;
+    expect(sched_wait_vblank_periods(2u, 0) < 0 && sched_wait_vblank_periods(2u, 1) < 0,
+           "multi VBLANK wait: no current thread, no completed wait");
 }
 
 /* Live display observations latch elapsed edges without delivering their handlers.
@@ -9257,6 +9550,9 @@ int main(int argc, char **argv) {
     test_determinism();
     test_slice_tick_ends_the_slice_at_its_count();
     test_preempt_timer_hands_cpu_to_stronger_due_thread();
+#if defined(__linux__)
+    test_paced_wait_takes_few_host_sleeps();
+#endif
     test_preempt_point_hands_cpu_over_inside_an_hle_call();
     test_entry_return_is_thread_exit();
     test_negative_entry_return_normalizes_to_illegal_argument();
@@ -9357,6 +9653,7 @@ int main(int argc, char **argv) {
     test_display_wait_nid_split();
     test_display_cb_wait_met_by_a_callback_ends_the_update();
     test_display_wait_late_owes_no_edges();
+    test_multi_vblank_wait_counts_from_the_last_wait();
     test_display_vcount_observation_latches_due_edge();
     test_ace_readout_display_service(READOUT_STALE_IDLE);
     test_ace_readout_display_service(READOUT_HELD_SERVICE);
@@ -9426,6 +9723,7 @@ int main(int argc, char **argv) {
     test_pause_s20_reads_that_move_the_floor();
     test_pause_away_reads_only_the_reported_periods();
     test_loadexec_retires_scheduler_world();
+    test_long_sleep_needs_the_granted_priority();
     test_paced_host_threads_ask_for_high_priority();   /* last: leaves a parked timer thread */
 
     fprintf(stderr, "sched_selftest: title config \"%s\" (valid=0x%x)\n",
