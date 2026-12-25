@@ -242,6 +242,22 @@ static int msg_pipe_direct(MsgPipe *p, int is_send, uint32_t buffer, uint32_t si
     }
     return 1;
 }
+/* The bytes every blocked sender still offers, or every blocked receiver still wants: what
+ * msg_pipe_direct can move on a zero-buffer pipe. A waiting call's span was checked before it waited. */
+static uint64_t msg_pipe_waiting_bytes(const MsgPipe *p, int is_send) {
+    uint64_t bytes = 0u;
+    for (int i = 0; i < p->nwaiters; i++) {
+        const MsgPipeWaiter *waiter = &p->waiters[i];
+        SrWaitState state;
+        uint32_t owner;
+        SrThreadRunStatus status;
+        if (waiter->is_send == is_send && sched_wait_state(waiter->invocation, &state, &owner) &&
+            state == SR_WAIT_BLOCKED && sched_thread_run_status(owner, &status) == 0 &&
+            status.waitType != 0u && status.waitId == p->uid)
+            bytes += waiter->size - waiter->progress;
+    }
+    return bytes;
+}
 static uint32_t msg_pipe_rendezvous(CpuState *s, MsgPipe *p, int is_send, int is_cb, int poll) {
     uint32_t uid = A0, buffer = A1, size = A2, mode = A3;
     uint32_t resultp = stack_arg(s, 0), toptr = poll ? 0u : stack_arg(s, 1);
@@ -249,6 +265,12 @@ static uint32_t msg_pipe_rendezvous(CpuState *s, MsgPipe *p, int is_send, int is
         (!is_send && !sr_guest_span_writable(buffer, size))) return SCE_KERNEL_ERROR_ILLEGAL_ADDR;
     if (toptr && !sr_guest_span_writable(toptr, 4u)) return SCE_KERNEL_ERROR_ILLEGAL_ADDR;
     if (!poll && !sched_wait_permitted()) return SCE_KERNEL_ERROR_CAN_NOT_WAIT;
+    /* An all-or-nothing poll that the waiting threads cannot serve whole moves nothing: the bytes a
+     * refused call took would be lost, because the thread on the other side counts them as moved.
+     * Inferred, not measured on a zero-buffer pipe: PSP-B3-01 measured the refusal on a buffered one.
+     * PPSSPP v2.0 moves the bytes, then answers with the same error, and names no PSP recording. */
+    if (poll && mode == 0u && msg_pipe_waiting_bytes(p, !is_send) < size)
+        return is_send ? SCE_KERNEL_ERROR_MPP_FULL : SCE_KERNEL_ERROR_MPP_EMPTY;
     uint32_t progress = 0u;
     int woke = 0;
     if (!msg_pipe_direct(p, is_send, buffer, size, &progress, &woke)) return SCE_KERNEL_ERROR_ILLEGAL_ADDR;
@@ -258,10 +280,14 @@ static uint32_t msg_pipe_rendezvous(CpuState *s, MsgPipe *p, int is_send, int is
         return 0u;
     }
     if (poll) {
+        /* An ASAP poll that found nobody writes its count of 0 beside the error: as PPSSPP v2.0 does
+         * (sceKernelMsgPipe.cpp, buffer size 0), not measured. */
         if (resultp && mode == 1u) MEM_W32(resultp, progress);
         if (woke) sched_preempt();
         return is_send ? SCE_KERNEL_ERROR_MPP_FULL : SCE_KERNEL_ERROR_MPP_EMPTY;
     }
+    /* Whatever ends the call from here on, the bytes that moved are reported. */
+    if (resultp) MEM_W32(resultp, progress);
     uint64_t deadline = 0u;
     if (toptr) {
         uint32_t timeout = MEM_R32(toptr);
@@ -276,7 +302,6 @@ static uint32_t msg_pipe_rendezvous(CpuState *s, MsgPipe *p, int is_send, int is
         if (woke) sched_preempt();
         return 0x80020190u;
     }
-    if (resultp) MEM_W32(resultp, progress);
     uint32_t result = 0u;
     for (;;) {
         if (sched_wait_take_result(handle, &result)) break;

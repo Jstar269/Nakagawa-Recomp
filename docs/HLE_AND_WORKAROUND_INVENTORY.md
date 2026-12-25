@@ -1131,10 +1131,10 @@ Semantic handler census: **661** handlers across **30** API families, covering *
   - Limitation: the accepted interrupt-context cell confirms ILLEGAL_CONTEXT for TryLockMutex; ordinary acquisition, recursive count boundaries, and owner-contention results are not covered by that cell
   - Evidence: docs/HARDWARE_ORACLE.md (PSP-MUTEX-001: accepted mutex-interrupt-context TryLockMutex result)
 - **`h_TryReceiveMsgPipe`** (`sceKernel`): `sceKernelTryReceiveMsgPipe` (0xdf52098f)
-  - Limitation: the cited message-pipe cells cover selected buffered and empty receives; result-size pointer handling, partial-mode edge cases, invalid pointers, and error precedence are not fully summarized by the public oracle row
+  - Limitation: the cited message-pipe cells cover selected buffered and empty receives; result-size pointer handling, partial-mode edge cases, invalid pointers, and error precedence are not fully summarized by the public oracle row; that an all-or-nothing poll the waiting threads cannot serve whole moves no byte on a pipe without a buffer is inferred
   - Evidence: docs/HARDWARE_ORACLE.md (Kernel-object semantics, PSP-B3-01: message-pipe buffered and empty receive cells)
 - **`h_TrySendMsgPipe`** (`sceKernel`): `sceKernelTrySendMsgPipe` (0x884c9f90)
-  - Limitation: the cited cells cover no-room refusal, oversize refusal, and a partial-mode send; result-size pointer handling, invalid pointers, and all mode/error-precedence combinations are not established
+  - Limitation: the cited cells cover no-room refusal, oversize refusal, and a partial-mode send; result-size pointer handling, invalid pointers, and all mode/error-precedence combinations are not established; that an all-or-nothing poll the waiting threads cannot serve whole moves no byte on a pipe without a buffer is inferred
   - Evidence: docs/HARDWARE_ORACLE.md (Kernel-object semantics, PSP-B3-01: message-pipe no-room and oversize cells)
 - **`h_USec2SysClock`** (`sceKernel`): `sceKernelUSec2SysClock` (0x110dec9a)
   - Limitation: stores the unsigned microsecond duration as the low word of the runtime's microsecond SceKernelSysClock representation and writes a zero high word; hardware conversion and error-precedence cells are not measured
