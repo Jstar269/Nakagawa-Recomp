@@ -722,10 +722,16 @@ static bool disc_decode(const char *source_path, const char *out_path, bool comp
             disc_status_clear(status);
             ok = true;
         }
-    } else if (fclose(sink.f) != 0 && ok) {
-        ok = disc_fail(status, NK_DISC_WRITE_FAILED,
-                       "The expanded disc image could not be written. Check that the drive "
-                       "has enough free space.");
+    } else {
+        /* On the disk before anything names it: a record that outlived a power cut
+           beside an image that did not would pass for a finished import. */
+        bool written = !ok || nk_platform_sync_file(sink.f);
+        written = (fclose(sink.f) == 0) && written;
+        if (ok && !written) {
+            ok = disc_fail(status, NK_DISC_WRITE_FAILED,
+                           "The expanded disc image could not be written. Check that the drive "
+                           "has enough free space.");
+        }
     }
     if (ok && !*differs && sink.written != total) {
         ok = disc_fail(status, NK_DISC_INTERNAL, "The expansion ended early.");
@@ -951,7 +957,7 @@ static bool write_line_file(const char *path, const char *line) {
     if (!path_suffix(tmp, sizeof(tmp), path, ".tmp")) return false;
     f = nk_platform_fopen_private(tmp, "wb");
     if (!f) return false;
-    ok = fprintf(f, "%s\n", line) > 0;
+    ok = fprintf(f, "%s\n", line) > 0 && nk_platform_sync_file(f);
     ok = (fclose(f) == 0) && ok;
     if (ok) ok = nk_rename_utf8(tmp, path) == 0;
     if (!ok) (void)nk_remove_utf8(tmp);
@@ -1115,20 +1121,24 @@ static bool find_legacy_import(const char *source, const char *data_root, const 
 /* Record out->iso_path as the expansion of out->identity: its ref, then its
    .source. Written in this order, an interrupted upgrade of an earlier record
    leaves a ref whose image still carries the sampled record, which the next
-   add compares again. */
+   add compares again. The image's name reaches the disk before either record,
+   and the .source's name before this reports success. */
 static bool write_identity_records(const char *ref, const NkDiscImport *out) {
     char line[NK_DISC_TITLE_NAME_MAX + 16];
     char sidecar[NK_MAX_PATH + 8];
-    const char *name = strrchr(out->iso_path, nk_platform_path_separator());
-    name = name ? name + 1 : out->iso_path;
-    if (!title_file_name_valid(out->disc_id, name) ||
+    char dir[NK_MAX_PATH];
+    const char *slash = strrchr(out->iso_path, nk_platform_path_separator());
+    const char *name = slash ? slash + 1 : out->iso_path;
+    if (!slash || !title_file_name_valid(out->disc_id, name) ||
         !path_suffix(sidecar, sizeof(sidecar), out->iso_path, ".source")) {
         return false;
     }
+    snprintf(dir, sizeof(dir), "%.*s", (int)(slash - out->iso_path), out->iso_path);
+    if (!nk_platform_sync_dir(dir)) return false;
     snprintf(line, sizeof(line), "%.9s %.95s", out->disc_id, name);
     if (!write_line_file(ref, line)) return false;
     snprintf(line, sizeof(line), "%s%s", NK_DISC_IDENTITY_TAG, out->identity);
-    return write_line_file(sidecar, line);
+    return write_line_file(sidecar, line) && nk_platform_sync_dir(dir);
 }
 
 #define NK_DISC_SOURCE_CHANGED                                                             \
@@ -1549,6 +1559,47 @@ static bool disc_import_locked(const char *source, const char *data_root,
     return true;
 }
 
+typedef struct {
+    const char *data_root;
+    const char *own_identity; /* its lock is held by the caller */
+} NkDiscLeftovers;
+
+/* A staging image, whole or partial, is named <identity>.iso or <identity>.iso.part
+   and is there only while its import holds <identity>.lock. One whose lock is free was
+   left by an import that was stopped (a crash, a kill, a power cut). The lock file goes
+   too, while it is held, as a failed import's does. */
+static bool remove_leftover(const char *name, void *ctx) {
+    const NkDiscLeftovers *leftovers = (const NkDiscLeftovers *)ctx;
+    char key[NK_DISC_IDENTITY_CHARS + 1];
+    char part[NK_MAX_PATH + 8];
+    NkDiscImportPaths paths;
+    NkFileLock lock;
+    bool own;
+    if (strspn(name, "0123456789abcdef") != NK_DISC_IDENTITY_CHARS ||
+        (strcmp(name + NK_DISC_IDENTITY_CHARS, ".iso") != 0 &&
+         strcmp(name + NK_DISC_IDENTITY_CHARS, ".iso.part") != 0)) {
+        return true;
+    }
+    snprintf(key, sizeof(key), "%.*s", (int)NK_DISC_IDENTITY_CHARS, name);
+    if (!import_paths(leftovers->data_root, key, &paths) ||
+        !path_suffix(part, sizeof(part), paths.staging, ".part")) {
+        return true;
+    }
+    own = strcmp(key, leftovers->own_identity) == 0;
+    if (!own && !nk_platform_file_lock_acquire(&lock, paths.lock, 0u)) return true;
+    (void)nk_remove_utf8(part);
+    (void)nk_remove_utf8(paths.staging);
+    if (!nk_platform_path_missing(part) || !nk_platform_path_missing(paths.staging)) {
+        fprintf(stderr, "[DISC_IMPORT] A disc image that a stopped import left could not be "
+                        "removed. The next import tries again.\n");
+    }
+    if (!own) {
+        (void)nk_remove_utf8(paths.lock);
+        nk_platform_file_lock_release(&lock);
+    }
+    return true;
+}
+
 /* nk_disc_import with the source held open (writes denied where the platform
    can): stamp, header, identity, then the locked lookup and import. */
 static bool disc_import_held(const char *source, const char *data_root,
@@ -1611,6 +1662,12 @@ static bool disc_import_held(const char *source, const char *data_root,
         return disc_fail(status, NK_DISC_IMPORT_BUSY,
                          "This disc image is already being added by another Nakagawa window or "
                          "tool. Wait for that to finish, then add it again.");
+    }
+    /* Before the expansion, which may need the space. A leftover that cannot be removed
+       now stops nothing: the next import tries again. */
+    {
+        NkDiscLeftovers leftovers = { data_root, out->identity };
+        (void)nk_platform_list_files(paths.expanded_dir, remove_leftover, &leftovers);
     }
     ok = disc_import_locked(source, data_root, entries, entry_count, expect, &paths, &stamp,
                             &phase, out, status);

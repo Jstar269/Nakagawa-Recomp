@@ -1324,8 +1324,9 @@ an entry under Apps & features. It makes no network call.
   ships, even one you edited, so copy an edited file somewhere else first to keep your version. It then deletes
   each file the previous release installed there (as listed in that install's own `SHA256SUMS.txt`) that the new
   release no longer ships, but only if the file is unchanged since Setup installed it, and removes the folders that
-  leaves empty. Setup skips that cleanup, and deletes nothing, when the folder is not the one Setup last installed
-  to or has no `unins000.dat`, or when the old or new `SHA256SUMS.txt` is missing or not valid. A file you added
+  leaves empty. If an update stops before all files are copied, run Setup again: it still does that cleanup. Setup
+  skips the cleanup, and deletes nothing, when the folder is not the one Setup last installed to or has no
+  `unins000.dat`, or when the old or new `SHA256SUMS.txt` is missing or not valid. A file you added
   stays unless the new release ships a file with the same name in the same folder, which replaces it. Files you
   edited that the new release no longer ships, a portable `bin\data` and `bin\portable.txt` stay,
   nothing is deleted through a junction or symbolic link, and `%LOCALAPPDATA%\Nakagawa` (your games, saves and
@@ -1335,8 +1336,10 @@ an entry under Apps & features. It makes no network call.
   `%LOCALAPPDATA%\Nakagawa` (the `config`, `data`, `cache`, `logs` and `saves` folders) unless you tick "Also delete my
   games, saves and settings" on the uninstall page and confirm a second time; a silent uninstall never deletes them. A
   RetroAchievements sign-in token in Windows Credential Manager also stays unless you tick the box; the box removes
-  that token too. A junction or symbolic link inside those folders is removed as a link and what it points to is left alone. Close the
-  player first: the uninstaller does not close it, and stops without changing anything while it runs.
+  that token too. A portable `bin\data` always stays: when there is one, the page names it, and the box deletes
+  nothing in it. A junction or symbolic link inside those folders is removed as a link and what it points to
+  is left alone. Close the player first: the uninstaller does not close it, and stops without changing anything while
+  it runs.
 - **One copy per shortcut name:** the installer and `tools/stage_install.py` write the same Start-menu shortcut, so
   Setup refuses to install while a shortcut of that name starts another copy (for example one made by
   `stage_install.py`), and `stage_install.py --shortcut`, `--start-menu-shortcut` and `--desktop-shortcut` refuse to
@@ -1395,7 +1398,10 @@ for supported contracts and how changes are announced.
   spelling works; a value cannot itself start with `--`.
 - **Nothing is ignored in silence.** An option missing its value, or a value given to a switch, is refused: the
   player names the problem on standard error (and in `player-output.txt` in the logs folder when it has no
-  console), shows no window and exits with code 2. An unknown option or a game path without `--iso` is refused the
+  console), shows no window and exits with code 2. A `--user-data-root` folder that cannot be used is refused with
+  the same exit code; the reason is in the default profile's `player-output.txt` when there is no console, and in a
+  message box too unless the run is one without a window (`--stage-only`, `--prepare`, `--screenshot`,
+  `--headless-launch`, `--help` or `--version`). An unknown option or a game path without `--iso` is refused the
   same way beside an option that runs without the launcher window (`--launch-now`, `--launch-title`,
   `--launch-index`, `--stage-only`, `--prepare`, `--expect-disc`, `--screenshot`, the `--headless-*` options,
   `--help` and `--version`), so a front-end template with a typo fails loudly. Otherwise, as when a disc image is

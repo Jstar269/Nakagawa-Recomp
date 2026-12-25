@@ -125,7 +125,7 @@ bool nk_library_has_verified_disc_id(const NkLibrary *lib, const char *disc_id) 
 }
 
 /* A verified retail record makes its disc ID known retail: the unknown
-   records with it are modified images of that disc. */
+   records with it are images of that disc which the list doesn't name. */
 static void library_label_modified(NkLibrary *lib, const char *disc_id) {
     if (!nk_library_has_verified_disc_id(lib, disc_id)) return;
     for (int i = 0; i < lib->count; i++) {
