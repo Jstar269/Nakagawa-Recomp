@@ -472,6 +472,18 @@ default 10000).
   - **Data relay** (port 27313): one connection per ad hoc socket, carrying the game's own packets.
 
   Anyone on the network path can read this traffic. The consent card and `docs/SETUP.md` say so plainly.
+- **Pauses and lost connections** ([#5661](https://github.com/Jstar269/nakagawa-recomp/issues/5661)).
+  - A paused game keeps its place in the room: the pause keeps the connections going, and the lobby is told every
+    five seconds that the player is still there (a relay drops a player it has not heard from for about 30 seconds).
+    The place can still be lost when the system stops the whole program for that long: on Android, when the app is in
+    the background, and on Windows, while the window is held by its title bar.
+  - After the lobby connection was lost, the game is told it left the room. Its next scan, create or join connects
+    again, at the earliest two seconds after the last login. A request made before that, or one whose connection
+    fails, ends with an error after about a second. Nothing puts the game back in its room by itself.
+  - While the lobby is up, a PDP socket or a listening PTP socket whose stream ended is opened again, at most every two
+    seconds. The game sees nothing of the first time; while the server refuses, the socket answers "disconnected".
+    What was on its way is lost. A PTP connection to another player that ended stays closed, and so does a stream that
+    carried an invalid frame.
 - **What is sent, and nothing else:**
   - to the lobby: the disc ID (for example `ULUS10000`), the console nickname (the registry's
     `/CONFIG/SYSTEM/owner_name`: the user's **Nickname** setting, or a value a game saved there in its place) with
@@ -628,7 +640,7 @@ client already speaks, so the same client serves Local play and Online play.
   file, a host call, guest memory or an outbound connection.
 - **Pauses.** The host is pumped with the game's own ad hoc threads, and its clock advances at most 250 ms a pump,
   so while the hosting game is paused the room waits and nobody is timed out for it. A joining player whose game
-  stays paused for more than 15 seconds leaves the room, as a PSP that stops answering does (after 20 without a word).
+  is paused keeps its place, as in [Online play](#online-play).
 - **Unencrypted.** The traffic is plain TCP: devices on the network can read it, and any program that speaks this
   protocol can join the room. The card says so.
 - **Rates.** What is over a connection's per-second limits, such as the data that piled up during a pause, waits for
