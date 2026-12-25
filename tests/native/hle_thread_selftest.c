@@ -70155,12 +70155,13 @@ static void destroy_vpl_fixture_waiter(TCB *thread) {
 #define EXT_EXITS        0x08a31200u
 #define EXT_WORKER       0x08a31280u
 #define EXT_WAITS        0x08a31300u
+#define EXT_LOW          0x08a31380u
 #define EXT_THREAD_INFO  0x08a31400u
 #define EXT_MAX_FREE     0xa291f107u
 static struct {
     uint32_t main_uid, main_base, main_size, param, uid, base, size, k0, sp, first, second, seen_free, caller;
     int runs, deepest, worker_runs, main_done;
-    uint32_t worker_base[2], nested_base, waited;
+    uint32_t worker_base[2], nested_base, waited, low_base, low_free;
 } s_ext;
 
 static uint32_t ext_call(CpuState *cpu, uint32_t nid, uint32_t a0, uint32_t a1, uint32_t a2) {
@@ -70205,6 +70206,14 @@ static void ext_waits(CpuState *cpu) {
     (void)ext_call(cpu, NID_SCE_KERNEL_DELAY_THREAD, 1000u, 0u, 0u);
     s_ext.waited = MEM_R32(base + 0x40u);
     cpu->r[2] = 7u;
+}
+/* Its stack lies under a gap, so the extension goes above it. */
+static void ext_low(CpuState *cpu) {
+    uint32_t size;
+    ext_status(cpu, 0u, &s_ext.low_base, &size);
+    s_ext.low_free = ext_call(cpu, EXT_MAX_FREE, 0u, 0u, 0u);
+    (void)ext_call(cpu, EXT_NID, 0x4000u, EXT_FUNC, 0u);
+    cpu->r[2] = 0u;
 }
 static void ext_exits(CpuState *cpu) { (void)ext_call(cpu, 0xaa73c935u, 0u, 0u, 0u); }
 static void ext_worker(CpuState *cpu) {
@@ -70285,6 +70294,18 @@ static void ext_main(CpuState *cpu) {
     expect(ext_call(cpu, NID_SCE_KERNEL_DELETE_THREAD, worker, 0u, 0u) == 0u &&
                ext_call(cpu, EXT_MAX_FREE, 0u, 0u, 0u) == before,
            "extend: deleting it gives both stacks back");
+
+    /* The first stack still bounds the free memory while the function runs on a stack above it. */
+    cpu->r[7] = 0x8000u; cpu->r[8] = 0u;
+    const uint32_t gap = ext_call(cpu, NID_SCE_KERNEL_CREATE_THREAD, EXT_THREAD_INFO + 0x80u, EXT_WORKER, 0x10u);
+    cpu->r[7] = 0x1000u; cpu->r[8] = 0u;
+    const uint32_t low = ext_call(cpu, NID_SCE_KERNEL_CREATE_THREAD, EXT_THREAD_INFO + 0x80u, EXT_LOW, 0x10u);
+    (void)ext_call(cpu, NID_SCE_KERNEL_DELETE_THREAD, gap, 0u, 0u);
+    (void)ext_call(cpu, NID_SCE_KERNEL_START_THREAD, low, 0u, 0u);
+    expect(s_ext.base > s_ext.low_base && s_ext.seen_free == s_ext.low_free &&
+               ext_call(cpu, NID_SCE_KERNEL_DELETE_THREAD, low, 0u, 0u) == 0u &&
+               ext_call(cpu, EXT_MAX_FREE, 0u, 0u, 0u) == before,
+           "extend: free memory still ends at the first stack when the new one lies above it");
     s_ext.main_done = 1;
     cpu->r[2] = 0u;
 }
@@ -70304,6 +70325,7 @@ static void test_extend_thread_stack_autotest(void) {
     sr_test_register_guest_fn(EXT_EXITS, ext_exits);
     sr_test_register_guest_fn(EXT_WORKER, ext_worker);
     sr_test_register_guest_fn(EXT_WAITS, ext_waits);
+    sr_test_register_guest_fn(EXT_LOW, ext_low);
     g_worker_uid = SR_ROLE_UID_NONE;
     memset(s_cpu, 0, sizeof(*s_cpu));
     sched_run(EXT_MAIN, 0u, 0u);
@@ -70316,6 +70338,7 @@ static void test_extend_thread_stack_autotest(void) {
 /* #5680: sceRtcParseDateTime against PSPAutotests tests/rtc/convert.expected (rev 49ed32cd, recorded on a PSP:
  * its fourteen texts), then the PPSSPP-derived forms and the named stops. */
 static void test_rtc_parse_date_time_autotest(void) {
+    extern int guest_cstr(uint32_t addr, char *out, int max);
     enum { OUT = 0x00272000, TEXT = 0x00272100, SHOWN = 0x00272200 };
     static const struct { const char *text, *shown; } rows[] = {
         { "2010-09-20T07:12:15.00Z", "2010-09-20T07:12:15.00Z" },
@@ -70329,6 +70352,7 @@ static void test_rtc_parse_date_time_autotest(void) {
         /* PPSSPP-derived */
         { "2010-09-20T00:12:15.00-05:30", "2010-09-20T05:42:15.00Z" },
         { "Sat, 01 Jan 2000 00:30:00 +0100", "1999-12-31T23:30:00.00Z" },
+        { "2010-09-20T07:12:15.00+01:00x", NULL }, { "Mon, 30 Jan 2012 02:12:15 +00000", NULL },
         { "2010-09-20T07:12:15.00Zz", NULL }, { "2010-09-20T07:12:15.00+0100", NULL },
         { "Mon, 30 Jan 2012 02:12:15 GMT", NULL }, { "Mon, 30 Jnn 2012 02:12:15 +0000", NULL },
         { "Mon, 30 Jan 2012 02:12:15 +00000000000000000000000000000000000000000000000000000000", NULL },
@@ -70480,6 +70504,16 @@ static void test_html_viewer_without_a_browser(void) {
     expect(html_viewer_start(&cpu, 0xa8u, 0u) && html_viewer_frame(&cpu, 0u) == 2u && html_viewer_frame(&cpu, 0u) == 3u &&
                sr_msgdialog_overlay_active() && view->yesno == 1,
            "one started beside the question opens no notice over it");
+    (void)utility_call(&cpu, NID_HTML_SHUTDOWN, 0u);
+    (void)utility_status(&cpu, NID_HTML_STATUS);
+    sr_msgdialog_overlay_abandon();
+    sr_hle_test_osk_slot_reset();
+    const int asked = html_viewer_start(&cpu, 0xa8u, 0u) && utility_call(&cpu, NID_MSG_DIALOG_INIT, msg) == 0u &&
+                      utility_status(&cpu, NID_MSG_DIALOG_STATUS) == 1u && html_viewer_frame(&cpu, 0u) == 2u &&
+                      !sr_msgdialog_overlay_active();
+    (void)utility_call(&cpu, NID_MSG_DIALOG_UPDATE, 1u);
+    expect(asked && sr_msgdialog_overlay_active() && view->yesno == 1,
+           "a question that has started but is not drawn yet keeps the window from the notice");
     sr_msgdialog_overlay_abandon();
     s_test_dialog_host = 0;
     sr_hle_test_osk_slot_reset();
