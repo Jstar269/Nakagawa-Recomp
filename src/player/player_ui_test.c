@@ -1448,6 +1448,13 @@ void player_ui_test_report_frame(int frame_number, const PlayerApp *app,
             printf("[PLAYER_UI_TEST] touch frame=%d active=%d\n", frame_number, touch);
             last_touch = touch;
         }
+        /* SDL's text input, which opens a phone's keyboard, each time it changes. */
+        static int last_text_input = -1;
+        int text_input = SDL_TextInputActive(SDL_GetRenderWindow(renderer)) ? 1 : 0;
+        if (text_input != last_text_input) {
+            printf("[PLAYER_UI_TEST] text_input frame=%d active=%d\n", frame_number, text_input);
+            last_text_input = text_input;
+        }
         /* The library's find box (#2206) while it is open, in hex the same way. */
         const char *find = player_ui_nk_test_find(g_ui_test_next_ui);
         if (find != NULL) {
@@ -3370,6 +3377,19 @@ void player_ui_test_report_quit_dialog(const SDL_MessageBoxData *dialog) {
 
 bool player_ui_test_messagebox_fails(void) {
     return getenv("NK_UI_TEST_MESSAGEBOX_FAIL") != NULL;
+}
+
+SDL_WindowFlags player_ui_test_front_flags(SDL_WindowFlags flags) {
+    const char *state = getenv("NK_UI_TEST_WINDOW_STATE");
+    if (state == NULL) return flags;
+    return strcmp(state, "minimized") == 0 ? SDL_WINDOW_MINIMIZED | SDL_WINDOW_MAXIMIZED
+         : strcmp(state, "maximized") == 0 ? SDL_WINDOW_MAXIMIZED
+         : strcmp(state, "full-screen") == 0 ? SDL_WINDOW_FULLSCREEN : flags;
+}
+
+void player_ui_test_report_window_front(bool restored) {
+    printf("[PLAYER_UI_TEST] window_front restored=%d\n", restored ? 1 : 0);
+    fflush(stdout);
 }
 
 bool player_ui_test_window_fails(void) {

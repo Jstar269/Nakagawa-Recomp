@@ -3626,6 +3626,7 @@ class NativePlayerUiTests(unittest.TestCase):
     FIND = str(0x1007)
     FIND_DONE = str(0x1008)
     FIND_KEY_Q = str(0x1080 + 10)
+    TAB_SETTINGS = str(0x0F03)
 
     def test_next_ui_find_from_the_keyboard(self) -> None:
         """'/' opens the find box on DONE; typing filters the library (D is typed,
@@ -3666,6 +3667,36 @@ class NativePlayerUiTests(unittest.TestCase):
         assert isinstance(frames, list)
         self.assertEqual((frames[-1]["next_route"], frames[-1]["selected"]), ("2", "1"),
                          "Enter, Enter opens the first match")
+
+    def test_next_ui_space_opens_the_find_box_every_time(self) -> None:
+        """#5916: Space opens the box each time it is pressed. Failing before: the open box took
+        the key's release, so the launcher held Space down and passed over its next press."""
+        run = self.next_ui_run(
+            "library", ("WAIT_MS=1000",) + ("KEY_SPACE_HOLD", "WAIT_MS=60", "KEY_SPACE_UP",
+                                            "WAIT_MS=60", "KEY_ESCAPE", "WAIT_MS=60") * 3,
+            library_titles=4)
+        trail = self.focus_trail(run)
+        self.assertEqual(trail.count(self.FIND_KEY_Q), 3, trail)
+        self.assertEqual(trail[-1], self.FIND)
+
+    def test_next_ui_a_held_key_types_nothing_into_the_find_box_it_opened(self) -> None:
+        """#5916: a key held since before the box had the keyboard types and deletes nothing in
+        it: Space, which opened it, and Backspace, which left the game's page for it. A key
+        pressed in the box repeats as before."""
+        space = self.next_ui_run(
+            "library", ("WAIT_MS=1000", "KEY_SPACE_HOLD", "WAIT_MS=60", "KEY_SPACE_REPEAT",
+                        "TEXT= ", "KEY_SPACE_UP", "KEY_X", "TEXT=x", "WAIT_MS=60"),
+            library_titles=4)
+        self.assertEqual(self.find_states(space), ["", "x"])
+        back = self.next_ui_run(
+            "library", ("WAIT_MS=1000", "KEY_SLASH", "TEXT=title", "WAIT_MS=60", "KEY_RETURN",
+                        "WAIT_MS=100", "KEY_RETURN", "WAIT_MS=200", "KEY_BACKSPACE_HOLD",
+                        "WAIT_MS=100", "KEY_BACKSPACE_REPEAT", "KEY_BACKSPACE_REPEAT",
+                        "KEY_BACKSPACE_UP", "WAIT_MS=60", "KEY_BACKSPACE_HOLD",
+                        "KEY_BACKSPACE_REPEAT", "KEY_BACKSPACE_UP", "WAIT_MS=60"),
+            library_titles=4)
+        self.assertEqual([route for _, route in self.screens(back)], ["1", "2", "1"])
+        self.assertEqual(self.find_states(back), ["", "title", "titl", "tit"])
 
     def test_next_ui_find_with_a_controller_and_esc_clears_it(self) -> None:
         """The pad's west button opens the box on the on-screen keyboard's Q, and the
@@ -3758,6 +3789,35 @@ class NativePlayerUiTests(unittest.TestCase):
             assert isinstance(frames, list)
             self.assertEqual(frames[-1]["next_route"], "2", "the game's page is open")
             self.assertTrue(all(frame["picker"] == "0" for frame in frames))
+
+    @staticmethod
+    def text_input_states(run: dict[str, object]) -> list[str]:
+        """Whether SDL's text input was on, each time it changed."""
+        return re.findall(r"^\[PLAYER_UI_TEST\] text_input frame=\d+ active=([01])\r?$",
+                          str(run["stdout"]), re.M)
+
+    def test_next_ui_find_under_settings_takes_no_keys(self) -> None:
+        """#5916: Settings opened over the find box takes the keys: a letter does not reach the
+        box, SDL's text input stops, and one Esc (or Backspace) closes Settings. The box then
+        shows its text again. Failing before: the letter went into the hidden box, and Esc
+        closed the box and left Settings open."""
+        for back in ("KEY_ESCAPE", "KEY_BACKSPACE"):
+            with self.subTest(back=back):
+                run = self.next_ui_run(
+                    "library",
+                    ("WAIT_MS=1000", "KEY_SLASH", "WAIT_MS=100", "TEXT=title", "WAIT_MS=100",
+                     f"MOUSE_ON={self.TAB_SETTINGS}", "MOUSE_DOWN", "MOUSE_UP",
+                     "WAIT_VIEW=settings,5000", "WAIT_MS=100", "KEY_X", "TEXT=x", back,
+                     "WAIT_MS=200"), library_titles=4)
+                self.assertEqual([view for view, _ in self.screens(run)],
+                                 ["library", "settings", "library"])
+                self.assertEqual(self.find_states(run), ["", "title"], "the box kept its text")
+                frames = run["frames"]
+                assert isinstance(frames, list)
+                self.assertRegex(str(run["stdout"]).split("view=settings")[-1],
+                                 r"find_box frame=\d+ text_hex=" + b"title".hex(),
+                                 "the box is there again after Settings")
+                self.assertEqual(self.text_input_states(run), ["0", "1", "0", "1"])
 
     def test_next_ui_find_stops_at_its_cap(self) -> None:
         """#2206: what a hardware keyboard types into the find box goes through the shared
@@ -9781,6 +9841,60 @@ class NativePlayerUiTests(unittest.TestCase):
                                  motion=True)
         self.assertEqual(self.screens(handed)[-1][1], self.LOVE_ALL_ROUTE)
 
+    @staticmethod
+    def credits_offsets(run: dict[str, object]) -> list[tuple[int, int]]:
+        """Where Love All's list was and how far it goes, each time it moved."""
+        return [(int(offset), int(most)) for offset, most in re.findall(
+            r"^\[PLAYER_UI_TEST\] love_all_scroll offset=(\d+) max=(\d+) rolling=[01]\r?$",
+            str(run["stdout"]), re.M)]
+
+    def test_next_ui_credits_open_at_the_top_and_a_held_key_scrolls_them(self) -> None:
+        """#5916: with Reduce motion on, Love All opens at its top and stands still, from the code
+        and from About. Down held scrolls it step by step. Failing before: it opened at its end,
+        where Back is, and a held Down jumped there."""
+        still = self.secret_run(("WAIT_MS=100",) + self.SECRET_KEYS + ("WAIT_MS=400",))
+        self.assertEqual([offset for offset, _ in self.credits_offsets(still)], [0])
+        about = self.next_ui_run(
+            "library", ("WAIT_MS=100", "MOUSE_ON=" + str(0x0F02), "MOUSE_DOWN", "MOUSE_UP",
+                        "WAIT_MS=200", "MOUSE_ON=" + str(0x3002), "MOUSE_DOWN", "MOUSE_UP",
+                        "WAIT_MS=300"), settings={"theme_unlocks": ["wave"]})
+        self.assertEqual(self.screens(about)[-1][1], self.LOVE_ALL_ROUTE)
+        self.assertEqual([offset for offset, _ in self.credits_offsets(about)], [0])
+        held = self.secret_run(("WAIT_MS=100",) + self.SECRET_KEYS + (
+            "WAIT_MS=200", "KEY_DOWN_HOLD", "WAIT_MS=800", "KEY_DOWN_UP", "WAIT_MS=200"))
+        offsets = self.credits_offsets(held)
+        self.assertGreater(len(offsets), 3, offsets)
+        self.assertEqual({offset % 72 for offset, _ in offsets}, {0}, "whole steps")
+        self.assertLess(offsets[-1][0], offsets[-1][1], "it did not jump to the end")
+
+    def test_next_ui_settings_over_the_credits_take_the_keys(self) -> None:
+        """#5916: Settings opened over Love All moves its own focus with Down, and the credits are
+        where they were once it closes. Failing before: the hidden list took Up and Down."""
+        run = self.secret_run(("WAIT_MS=100",) + self.SECRET_KEYS + (
+            "WAIT_MS=200", "KEY_DOWN", "KEY_DOWN", "WAIT_MS=60", "KEY_S", "WAIT_MS=200",
+            "KEY_DOWN", "WAIT_MS=60", "KEY_DOWN", "WAIT_MS=60", "KEY_ESCAPE", "WAIT_MS=300"))
+        self.assertEqual([view for view, _ in self.screens(run)][-3:],
+                         ["library", "settings", "library"])
+        frames = run["frames"]
+        assert isinstance(frames, list)
+        self.assertGreaterEqual(len({frame["next_focus"] for frame in frames
+                                     if frame["view"] == "settings"}), 3, "Down moved twice")
+        self.assertEqual([offset for offset, _ in self.credits_offsets(run)], [0, 72, 144])
+
+    def test_next_ui_credits_can_be_dragged_while_they_roll(self) -> None:
+        """#5916: a drag moves Love All's list while it rolls, and ends the roll. Failing before:
+        the roll put the list back in each frame."""
+        run = self.secret_run(("WAIT_MS=100",) + self.SECRET_KEYS + (
+            "WAIT_MS=4500", "MOUSE_MOVE=640,500", "MOUSE_DOWN", "WAIT_MS=60",
+            "MOUSE_MOVE=640,400", "WAIT_MS=60", "MOUSE_MOVE=640,300", "WAIT_MS=300", "MOUSE_UP",
+            "WAIT_MS=600"), motion=True)
+        offsets = [offset for offset, _ in self.credits_offsets(run)]
+        jumps = [b - a for a, b in zip(offsets, offsets[1:], strict=False)]
+        self.assertIn("rolling=1", str(run["stdout"]), "the list rolled first")
+        self.assertGreater(max(jumps), 80, offsets)
+        self.assertGreaterEqual(min(jumps), -2, "it never went back to where the roll was")
+        self.assertIn("rolling=0", str(run["stdout"]).split("love_all_scroll")[-1])
+
     # The pictures of the launcher's secret a review looks at: (name, events after the code,
     # settings, motion). The toast is taken mid-ripple; Love All with Reduce motion on, which
     # opens it at once and holds it at its top, after the greeting has gone.
@@ -12115,6 +12229,41 @@ class NativePlayerUiTests(unittest.TestCase):
                 if not download:
                     self.assertTrue(all(f["package_building"] == "1" for f in frames[:cancelled]))
                 self.assertEqual(frames[-1]["view"], "library")
+
+    def test_a_held_esc_goes_back_once(self) -> None:
+        """#5916: a held Esc, Backspace or system Back asks to cancel a build or a download
+        once, and leaves one page of Settings, not each page behind it. Failing before: every
+        repeat of the key opened or closed the question, and went back once more."""
+        for key in ("ESCAPE", "BACKSPACE", "AC_BACK"):
+            held = (f"KEY_{key}_HOLD", *(("WAIT_MS=40", f"KEY_{key}_REPEAT") * 3),
+                    "WAIT_MS=60", f"KEY_{key}_UP", "WAIT_MS=60")
+            for view, env in (("building", {}), ("ready", {"NK_UI_TEST_TOOLS": "progress"})):
+                with self.subTest(view=view, key=key):
+                    run = self.next_ui_run(view, held, env_extra=env)
+                    trail = self.focus_trail(run)
+                    self.assertEqual(trail[1:], [self.JOB_KEEP], "asked once, and still asked")
+                    again = self.next_ui_run(view, held * 2, env_extra=env)
+                    self.assertEqual(self.focus_trail(again), [trail[0], self.JOB_KEEP, trail[0]],
+                                     "the next press answers it")
+            with self.subTest(view="accessibility-settings", key=key):
+                run = self.next_ui_run("accessibility-settings", ("WAIT_MS=100", *held))
+                self.assertEqual([view for view, _ in self.screens(run)],
+                                 ["accessibility_settings", "settings"])
+
+    def test_a_held_arrow_stays_on_the_page_it_was_pressed_on(self) -> None:
+        """#5916: Right held while an error card opens moves nothing on the card, and moves on it
+        once pressed there. Failing before: the held key went on through the card's buttons."""
+        run = self.next_ui_run(
+            "library", ("WAIT_MS=300", "KEY_RIGHT_HOLD", "BUILD_RUNNING_CARD=pc", "WAIT_MS=900",
+                        "KEY_RIGHT_UP", "WAIT_MS=60", "KEY_RIGHT", "WAIT_MS=60"),
+            library_titles=4)
+        frames = run["frames"]
+        assert isinstance(frames, list)
+        card = [frame for frame in frames if frame["view"] == "error"]
+        moves = [frame for i, frame in enumerate(card)
+                 if i > 1 and frame["next_focus"] != card[i - 1]["next_focus"]]
+        self.assertEqual(len(moves), 1, "only the press made on the card moves on it")
+        self.assertGreater(int(moves[0]["ticks_ms"]) - int(card[0]["ticks_ms"]), 800)
 
     def test_cancel_job_ends_during_question(self) -> None:
         for view in ("building", "ready"):
@@ -15043,6 +15192,21 @@ class NativePlayerUiTests(unittest.TestCase):
         self.assertEqual(frames[-1]["next_route"], self.LIBRARY_VIEW[1])
         self.assertEqual(frames[-1]["next_focus"], before)
 
+    def test_a_card_over_the_leave_question_is_its_cancel(self) -> None:
+        """#5916: an error card that opens over the quit question answers it with Cancel: once
+        the card is closed, the library is back on the game it was on. Failing before: the
+        question was there again."""
+        run = self.next_ui_run(
+            "library", ("WAIT_MS=300", "KEY_RIGHT", "WAIT_MS=60", "KEY_ESCAPE", "WAIT_MS=100",
+                        "BUILD_RUNNING_CARD=pc", "WAIT_MS=100", "KEY_ESCAPE", "WAIT_MS=100"),
+            library_titles=4)
+        self.assertEqual(self.screens(run)[:2], [("library", "1"), self.LEAVE_VIEW])
+        self.assertEqual(self.screens(run)[-2:], [("error", "1"), ("library", "1")])
+        trail = self.focus_trail(run)
+        asked_from = trail[trail.index(self.LEAVE_CANCEL) - 1]
+        self.assertGreater(int(asked_from), 0x10000, "the second game's card")
+        self.assertEqual(trail[-1], asked_from)
+
     def test_android_offers_no_leave_full_screen(self) -> None:
         """#5343: Android's full-screen setting hides the system bars, so it has Cancel and Quit
         only: one Right from Cancel is Quit."""
@@ -15540,6 +15704,18 @@ class NativePlayerUiTests(unittest.TestCase):
         frames = run["frames"]
         assert isinstance(frames, list)
         self.assertEqual(frames[-1]["game_running"], "1")
+
+    def test_quit_confirmation_keeps_the_windows_size(self) -> None:
+        """#5916: the quit box brings the launcher to the front as it is: only a minimized window
+        is restored, never a maximized or full-screen one, which would be small afterwards, also
+        after Cancel."""
+        for state, restored in (("minimized", "1"), ("maximized", "0"), ("full-screen", "0")):
+            with self.subTest(window=state):
+                run = self.run_player("library", ("CLOSE",), env_extra={
+                    "NK_UI_TEST_GAME_RUNNING": "TEST00005", "NK_UI_TEST_MESSAGEBOX_FAIL": "1",
+                    "NK_UI_TEST_WINDOW_STATE": state})
+                self.assertEqual(re.findall(r"window_front restored=(\d)", str(run["stdout"])),
+                                 [restored])
 
     def test_hidden_window_answers_the_quit_box_with_cancel(self) -> None:
         """SR_WINDOW_HIDDEN (every test and agent run): the quit confirmation opens no box,

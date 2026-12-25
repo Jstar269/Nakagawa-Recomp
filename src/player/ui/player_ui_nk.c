@@ -185,6 +185,10 @@ struct PlayerUiNk {
     UiKeyboard find_keyboard;  /* edits find_query (#2206) */
     UiKeyboardPaste find_paste; /* the last paste, said under the box until the next edit */
     bool find_text_input;
+    /* The key a text box took the press of, and whether another one repeats: a key held since
+       before the box opened, or since the page before, types and deletes nothing in it. */
+    SDL_Keycode typing_key;
+    bool typing_stale;
     /* The control the box focuses, on the first frame that lays it out. */
     NkUiId find_focus;
     /* The nickname editor (#2197): open (the first-launch prompt, or Settings >
@@ -477,7 +481,9 @@ struct PlayerUiNk {
     PlayerUiRoute secret_last_route;
     int16_t *secret_jingle;          /* the jingle's samples, made on first use */
     size_t secret_jingle_samples;
-    /* Love All: whether the list rolls by itself, since when, and a scroll asked for. */
+    /* Love All: whether the last frame drew it, whether the list rolls by itself, since when,
+       a scroll asked for, and where the list is, which Settings opened over it leaves alone. */
+    bool love_all_drawn;
     bool love_all_rolling;
     double love_all_since_s;
     bool love_all_scroll_set;
@@ -4163,33 +4169,48 @@ bool player_ui_nk_nickname_open(const PlayerUiNk *player) {
     return player != NULL && player->ready && player->nickname_open;
 }
 
+/* Whether `route` is the page on the screen while `view` shows: a flow view (Settings, an
+   error card) is drawn over the routes and leaves them as they were. */
+static bool player_ui_route_shown(const PlayerUiNk *player, PlayerUiRoute route, PlayerView view) {
+    return nk_ui_router_current(player->router) == route && !player_ui_nk_flow_view(view);
+}
+
+/* The find box is open and on the screen: only then does it take keys and text input. */
+static bool player_ui_find_shown(const PlayerUiNk *player, PlayerView view) {
+    return player->find_open && player_ui_route_shown(player, PLAYER_UI_ROUTE_LIBRARY, view);
+}
+
 bool player_ui_nk_find_open(const PlayerUiNk *player) {
-    return player != NULL && player->ready && player->find_open &&
-           nk_ui_router_current(player->router) == PLAYER_UI_ROUTE_LIBRARY;
+    return player != NULL && player->ready && player_ui_find_shown(player, player->last_view);
 }
 
 /* A text box (the find box, the nickname editor) takes what is typed: SDL's text
    input brings the characters, Backspace deletes one, Ctrl+V (Cmd+V on a Mac) pastes
    the clipboard's text (#4542), and a printable key is not also a shortcut (D, Q, E).
+   A release is never the box's: the launcher's input must see it, or the key that opened
+   the box stays down there and its next press does nothing (#5916).
    Returns true when the event was the box's. */
 static bool player_ui_take_typing(PlayerUiNk *player, const SDL_Event *event,
                                   void (*type)(PlayerUiNk *, const char *),
                                   void (*erase)(PlayerUiNk *),
                                   void (*paste)(PlayerUiNk *)) {
     if (event->type == SDL_EVENT_TEXT_INPUT && event->text.text != NULL) {
-        type(player, event->text.text);
+        if (!player->typing_stale) type(player, event->text.text);
         return true;
     }
-    if (event->type == SDL_EVENT_KEY_DOWN || event->type == SDL_EVENT_KEY_UP) {
+    if (event->type == SDL_EVENT_KEY_DOWN) {
         bool control = (event->key.mod & (SDL_KMOD_CTRL | SDL_KMOD_ALT | SDL_KMOD_GUI)) != 0;
+        if (!event->key.repeat) player->typing_key = event->key.key;
+        player->typing_stale = event->key.key != player->typing_key;
+        if (player->typing_stale) return true;
         if (event->key.key == SDLK_BACKSPACE) {
-            if (event->type == SDL_EVENT_KEY_DOWN) erase(player);
+            erase(player);
             return true;
         }
         if (event->key.key == SDLK_V && (event->key.mod & SDL_KMOD_ALT) == 0 &&
             (event->key.mod & (SDL_KMOD_CTRL | SDL_KMOD_GUI)) != 0) {
             /* One paste for each press: a held key's repeats paste nothing more. */
-            if (event->type == SDL_EVENT_KEY_DOWN && !event->key.repeat) paste(player);
+            if (!event->key.repeat) paste(player);
             return true;
         }
         if (!control && event->key.key >= 0x20u && event->key.key < 0x7Fu) return true;
@@ -4197,23 +4218,31 @@ static bool player_ui_take_typing(PlayerUiNk *player, const SDL_Event *event,
     return false;
 }
 
-/* Love All's list: Up, Down and the page keys scroll it (it has one control, Back), and any
-   scroll stops it rolling by itself. True when the event was the list's. */
+/* Love All's list: Up, Down, held or not, and the page keys scroll it (it has one control,
+   Back), and any scroll stops it rolling by itself. Under Settings or an editor it takes
+   nothing. True when the event was the list's. */
 static bool player_ui_love_all_take(PlayerUiNk *player, const NkUiEvent *translated) {
     NkUiScrollState state;
     bool vertical = translated->type == NK_UI_EV_NAV &&
                     (translated->dir == NK_UI_DIR_UP || translated->dir == NK_UI_DIR_DOWN);
     bool forward;
     float step;
+    if (player->nickname_open ||
+        !player_ui_route_shown(player, PLAYER_UI_ROUTE_LOVE_ALL, player->last_view)) {
+        return false;
+    }
     if (translated->type == NK_UI_EV_WHEEL || translated->type == NK_UI_EV_SCROLL) {
         player->love_all_rolling = false;
     }
     if (!translated->down || !(vertical || translated->type == NK_UI_EV_PAGE)) return false;
     player->love_all_rolling = false;
-    if (nk_ui_scroll_state(player->ui, player_ui_love_all_list_id(), &state)) {
+    if (nk_ui_scroll_state(player->ui, player_ui_love_all_list_id(), &state) &&
+        state.max_offset > 0.0f) {
         forward = translated->dir == NK_UI_DIR_DOWN || translated->dir == NK_UI_DIR_RIGHT;
         step = translated->type == NK_UI_EV_PAGE ? state.viewport * 0.8f : 72.0f;
-        player->love_all_scroll = state.offset + (forward ? step : -step);
+        /* Several in one frame add up. */
+        if (!player->love_all_scroll_set) player->love_all_scroll = state.offset;
+        player->love_all_scroll += forward ? step : -step;
         if (player->love_all_scroll > state.max_offset) player->love_all_scroll = state.max_offset;
         if (player->love_all_scroll < 0.0f) player->love_all_scroll = 0.0f;
         player->love_all_scroll_set = true;
@@ -4331,6 +4360,12 @@ static bool player_ui_take_event(PlayerUiNk *player, const SDL_Event *event, boo
     }
     if (!player->ready) return false;
     now_s = player_ui_nk_now_s(player);
+    if (event->type == SDL_EVENT_KEY_UP) {
+        player->typing_stale = false;
+        /* Backspace's own release arrives as Esc's on a page where it is Back. */
+        if (event->key.key == player->typing_key || event->key.key == SDLK_ESCAPE)
+            player->typing_key = SDLK_UNKNOWN;
+    }
     if (player->nickname_open) {
         /* The nickname editor takes what is typed as the find box does; Esc or the
            pad's B is its Skip or Cancel, below. */
@@ -4345,10 +4380,8 @@ static bool player_ui_take_event(PlayerUiNk *player, const SDL_Event *event, boo
             return true;
         }
     } else if (event->type == SDL_EVENT_KEY_DOWN && !event->key.repeat &&
-               /* Only on the library itself: a flow view (Settings, the build tools question
-                  a queued build asks, an error card) is drawn over the library route (#5024). */
-               !player_ui_nk_flow_view(player->last_view) &&
-               nk_ui_router_current(player->router) == PLAYER_UI_ROUTE_LIBRARY &&
+               /* Only on the library itself, not under Settings or a card (#5024). */
+               player_ui_route_shown(player, PLAYER_UI_ROUTE_LIBRARY, player->last_view) &&
                player->library_game_total > 0u &&
                (event->key.key == SDLK_SLASH ||
                 (event->key.key == SDLK_F && (event->key.mod & SDL_KMOD_CTRL) != 0))) {
@@ -4364,10 +4397,7 @@ static bool player_ui_take_event(PlayerUiNk *player, const SDL_Event *event, boo
                      translated[i].type == NK_UI_EV_BACK)) {
             continue;
         }
-        if (nk_ui_router_current(player->router) == PLAYER_UI_ROUTE_LOVE_ALL &&
-            player_ui_love_all_take(player, &translated[i])) {
-            continue;
-        }
+        if (player_ui_love_all_take(player, &translated[i])) continue;
         if (translated[i].type == NK_UI_EV_BACK && translated[i].down) {
             player->pending_sound = PLAYER_UI_SOUND_BACK;
         } else if (translated[i].type == NK_UI_EV_ACTIVATE && translated[i].down &&
@@ -5726,7 +5756,14 @@ static void player_ui_secret_begin(PlayerUiNk *player, PlayerApp *app, double no
         player_ui_love_all_open(player, reduce_motion, now_s);
         route = nk_ui_router_current(player->router);
     }
-    if (route == PLAYER_UI_ROUTE_LOVE_ALL && player->love_all_rolling) {
+    if (player->love_all_rolling && reduce_motion) player->love_all_rolling = false;
+    const bool rolling = player->love_all_rolling && !player->nickname_open &&
+                         player_ui_route_shown(player, PLAYER_UI_ROUTE_LOVE_ALL, app->active_view);
+    if (player->love_all_rolling && !rolling) {
+        /* Under Settings the roll waits where it is. */
+        player->love_all_since_s += now_s - player->secret_prev_s;
+    }
+    if (rolling) {
         /* A slow roll after a moment's rest, until its end or the user scrolls. */
         NkUiScrollState state;
         double t = now_s - player->love_all_since_s - 1.2;
@@ -5740,19 +5777,49 @@ static void player_ui_secret_begin(PlayerUiNk *player, PlayerApp *app, double no
     if (!frame.active) player->secret_moment.kind = LAUNCHER_MOMENT_NONE;
     player->secret_last_route = route;
     player->secret_prev_s = now_s;
-    player->secret_animating = frame.active ||
-                               (route == PLAYER_UI_ROUTE_LOVE_ALL && player->love_all_rolling);
+    player->secret_animating = frame.active || (rolling && player->love_all_rolling);
 }
 
-static PlayerUiAction player_ui_render_love_all(PlayerUiNk *player, NkUiScale scale) {
+static PlayerUiAction player_ui_render_love_all(PlayerUiNk *player, NkUiScale scale, bool shown) {
     PlayerUiLoveAllModel model;
+    NkUiScrollState state;
+    NkUiId focus = nk_ui_focused(player->ui);
     memset(&model, 0, sizeof(model));
+    if (!shown) {
+        /* The page opens at its top, or where Settings covered it. Its one control, Back, is at
+           the list's end, so the focus enters the page without scrolling there. */
+        player->love_all_scroll_set = true;
+        if (focus != PLAYER_UI_ID_TAB_LIBRARY && focus != PLAYER_UI_ID_TAB_ABOUT &&
+            focus != PLAYER_UI_ID_TAB_SETTINGS) {
+            nk_ui_focus(player->ui, 0u);
+        }
+    } else if (nk_ui_scrolled_by_player(player->ui, player_ui_love_all_list_id())) {
+        /* A drag, the wheel or the stick has moved the list this frame: it stays there. */
+        player->love_all_rolling = false;
+        player->love_all_scroll_set = false;
+    }
     model.logical_width = scale.logical_w;
     model.logical_height = scale.logical_h;
     model.scroll_set = player->love_all_scroll_set;
     model.scroll_offset = player->love_all_scroll;
     player->love_all_scroll_set = false;
-    return player_ui_screen_love_all(player->ui, &model);
+    PlayerUiAction action = player_ui_screen_love_all(player->ui, &model);
+    if (!nk_ui_scroll_state(player->ui, player_ui_love_all_list_id(), &state) ||
+        state.max_offset <= 0.0f) {
+        /* Not laid out yet: asked for again, or the first layout would keep it at its top. */
+        player->love_all_scroll_set = true;
+    } else {
+        player->love_all_scroll = state.offset;
+#ifdef NK_PLAYER_UI_REGRESSION_TEST
+        static int reported = -1;
+        if ((int)state.offset != reported) {
+            reported = (int)state.offset;
+            printf("[PLAYER_UI_TEST] love_all_scroll offset=%d max=%d rolling=%d\n", reported,
+                   (int)state.max_offset, player->love_all_rolling ? 1 : 0);
+        }
+#endif
+    }
+    return action;
 }
 
 /* After the screen: the moment's frame over it. */
@@ -5881,10 +5948,12 @@ bool player_ui_nk_render(PlayerUiNk *player, PlayerApp *app,
         return false;
     }
     (void)SDL_GetWindowSize(window, &window_w, &window_h);
-    if ((player_ui_nk_find_open(player) || player->nickname_open) != player->find_text_input) {
-        /* SDL's text input is on while the find box or the nickname editor is
-           open, so typing (and an input method's text) reaches it; off otherwise. */
-        player->find_text_input = player_ui_nk_find_open(player) || player->nickname_open;
+    const bool text_input = player_ui_find_shown(player, app->active_view) || player->nickname_open;
+    if (text_input != player->find_text_input) {
+        /* SDL's text input is on while the find box or the nickname editor is on the
+           screen, so typing (and an input method's text) reaches it; off otherwise, or a
+           phone's keyboard would stay up over another page. */
+        player->find_text_input = text_input;
         if (player->find_text_input) {
             (void)SDL_StartTextInput(window);
         } else {
@@ -5940,11 +6009,6 @@ bool player_ui_nk_render(PlayerUiNk *player, PlayerApp *app,
                            app->settings.developer_mode && app->dev_log.inspect_layout);
     nk_ui_sdlr_set_scale(player->backend, scale.density);
     now_s = player_ui_nk_now_s(player);
-    repeat_count = nk_ui_input_poll(&player->input.input, now_s, repeats,
-                                    sizeof(repeats) / sizeof(repeats[0]));
-    for (size_t i = 0u; i < repeat_count; ++i) {
-        nk_ui_push_event(player->ui, &repeats[i]);
-    }
     player_ui_art_pump(player->art);
     player->snd0_index = SIZE_MAX;   /* set again below while a game's page shows */
     player_ui_nk_follow_sounds(player, app);
@@ -5987,13 +6051,20 @@ bool player_ui_nk_render(PlayerUiNk *player, PlayerApp *app,
         /* The owner's first run: one click on COPY FILES AND CONTINUE swapped
            in the copy screen, whose CANCEL sits where the button was, and the
            rest of the click cancelled the copy. A click that began on another
-           screen activates nothing on this one. */
+           screen activates nothing on this one, and a direction held since then
+           moves nothing on it (#5916). */
         unsigned screen = player_ui_flow_screen(app) * 16u +
                           (unsigned)nk_ui_router_current(player->router);
         if (screen != player->press_screen) {
             nk_ui_cancel_press(player->ui);
+            nk_ui_input_end_repeat(&player->input.input);
             player->press_screen = screen;
         }
+    }
+    repeat_count = nk_ui_input_poll(&player->input.input, now_s, repeats,
+                                    sizeof(repeats) / sizeof(repeats[0]));
+    for (size_t i = 0u; i < repeat_count; ++i) {
+        if (!player_ui_love_all_take(player, &repeats[i])) nk_ui_push_event(player->ui, &repeats[i]);
     }
     /* A press meant for the question must not activate the result card that
        replaced it during this frame's poll. */
@@ -6007,7 +6078,17 @@ bool player_ui_nk_render(PlayerUiNk *player, PlayerApp *app,
         if (restore != 0u) nk_ui_focus(player->ui, restore);
     }
     route = nk_ui_router_current(player->router);
+    const bool love_all_shown = player->love_all_drawn;
+    player->love_all_drawn = false;
     player_ui_flow_focus(player, app);
+    if (route == PLAYER_UI_ROUTE_LEAVE && player_ui_nk_flow_view(app->active_view)) {
+        /* A card or another view over the quit question is Cancel: once it closes, the library
+           is back on the control the question was asked from (#5916). */
+        (void)nk_ui_router_pop(player->router);
+        player->pre_flow_focus = nk_ui_router_take_focus_restore(player->router);
+        player->leave_focus_pending = false;
+        route = nk_ui_router_current(player->router);
+    }
     if (!player_ui_nk_flow_view(app->active_view)) {
         /* Games an older Nakagawa built: player_state says when the prompt or
            a launch's reminder is up, and the route follows it, over the
@@ -7312,7 +7393,8 @@ bool player_ui_nk_render(PlayerUiNk *player, PlayerApp *app,
             action.kind = PLAYER_UI_ACTION_NONE;
         }
     } else if (route == PLAYER_UI_ROUTE_LOVE_ALL) {
-        action = player_ui_render_love_all(player, scale);
+        action = player_ui_render_love_all(player, scale, love_all_shown);
+        player->love_all_drawn = true;
         if (action.kind == PLAYER_UI_ACTION_BACK) {
             (void)nk_ui_router_pop(player->router);
             action.kind = PLAYER_UI_ACTION_NONE;

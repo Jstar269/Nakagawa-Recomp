@@ -401,7 +401,10 @@ enum {
     /* The button's own action is running (a refresh): drawn as a disabled one and a press on
        it does nothing, but it stays in the focus walk, so the player who pressed it still has
        the focus on it when it ends. For nk_ui_button. */
-    NK_UI_BUTTON_BUSY = 1u << 10
+    NK_UI_BUTTON_BUSY = 1u << 10,
+    /* A list to read, no button: one focus stop that up and down scroll through and leave at
+       its ends (NK_UI_FOCUS_READS). Never the default focus. For nk_ui_register_button. */
+    NK_UI_BUTTON_READS = 1u << 11
 };
 
 /* Device scale and edge rounding are shared helpers for hosts and tests. The
