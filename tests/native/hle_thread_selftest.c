@@ -33762,6 +33762,16 @@ static void test_folder_names_outside_ascii(void) {
                    ms_cell_path_call(MS_CELL_GETSTAT, FOLDER_NAMES "/\xC3\x88", 0u) == 0x80010002u,
                "the stored name is no second name of the folder, and a missing one is not found");
     }
+    /* Both forms of one name are there: the stored one, which setup wrote, is the folder. */
+    snprintf(path, sizeof path, "%s/names/\xC3\x89/own", base);
+    expect(nk_platform_mkdir_p(path), "the folder's own name joins the stored one");
+    expect(folder_test_dread(FOLDER_NAMES "/\xC3\x89", "in.dat", 0x09108000u) &&
+               !folder_test_dread(FOLDER_NAMES "/\xC3\x89", "own", 0x09108000u) &&
+               ms_cell_path_call(MS_CELL_GETSTAT, FOLDER_NAMES "/\xC3\x89/sub", 0u) == 0u,
+           "the stored name is tried before the name itself, in listing and stat");
+    (void)rmdir(path);
+    snprintf(path, sizeof path, "%s/names/\xC3\x89", base);
+    (void)rmdir(path);
     /* A link stored under an escaped name is refused, and is not looked for again under another. */
     snprintf(path, sizeof path, "%s/names", base);
     snprintf(link, sizeof link, "%s/names/%%C3%%8A", base);

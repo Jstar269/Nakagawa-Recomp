@@ -2030,6 +2030,7 @@ static int data_loose_folder_find_at(const char *relative, char **path_out, int 
     if (!path) return SR_DATA_FOLDER_REFUSED;
     int result = SR_DATA_FOLDER_FOUND;
 #ifdef _WIN32
+    (void)fd_out;
     wchar_t *wide = NULL;
     WIN32_FILE_ATTRIBUTE_DATA attributes;
     if (!sr_wide_path_alloc(path, &wide)) {
@@ -2061,6 +2062,7 @@ static int data_loose_folder_find_at(const char *relative, char **path_out, int 
     /* The SD card's FAT has no links. */
     struct stat st;
     (void)outside;
+    (void)fd_out;
     if (stat(path, &st) != 0) result = SR_DATA_FOLDER_MISSING;
     else if (!S_ISDIR(st.st_mode)) result = SR_DATA_FOLDER_NOT_FOLDER;
 #else
