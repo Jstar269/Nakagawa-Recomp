@@ -1,8 +1,8 @@
 {
   "0x00061e74": {
     "classification": "dedicated",
-    "handler": "h_ModuleStreamWrite",
-    "name": "newlibModuleStreamWrite",
+    "handler": "h_ModuleLogPrint",
+    "name": "moduleLogPrint",
     "status": "unreviewed"
   },
   "0x011f03c1": {
