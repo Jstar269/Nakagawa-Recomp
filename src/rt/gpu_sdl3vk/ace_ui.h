@@ -78,7 +78,7 @@ typedef struct {
      * keys reach them through the session API, as they reach the keyboard. */
     const MsgDialogOverlay *dialog;
     const SaveListOverlay *save_list;
-    /* A movie caption (ace.h ace_captions_words, contract section 10.25), its lines split by '\n',
+    /* A movie caption (ace.h ace_captions_words, contract section 10.26), its lines split by '\n',
      * or NULL: one chip at the bottom centre, above the render notice. It steps aside while the
      * keyboard or a dialog is open. */
     const char *caption;

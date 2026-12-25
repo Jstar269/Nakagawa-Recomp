@@ -497,7 +497,7 @@ static void cell_parse(void) {
                   "the line with shadow, texpack and cull round-trips (%s)", out);
         }
     }
-    /* files (contract 11.3.14, Ace only) and captions (10.25, either tier): optional, off when left
+    /* files (contract 11.3.14, Ace only) and captions (10.26, either tier): optional, off when left
        out, and written after smart2d and before cull. */
     {
         static const char base[] = "v1;af=16;text=on;readout=off;notice=on;wide=off;smooth=off;sas=off;tess=off;twin=off";
@@ -1177,10 +1177,16 @@ static void cell_switch(void) {
           strstr(json, "\"ssaa_requested\": 4") != NULL, "a lowered factor reports 2 of 4:\n%s", json);
     CHECK(ace_feature_words(json, sizeof(json)) > 0 && strstr(json, "2x supersampling") != NULL,
           "the badge words follow the lowered factor: '%s'", json);
+    ace_set_ssaa_effective(4, "");   /* a lower render scale has room again (#3391) */
+    CHECK(ace_effective()->ssaa == 4 && ace_report_json(json, sizeof(json)) > 0 &&
+          strstr(json, "\"ssaa\": 4") != NULL && strstr(json, "ssaa_requested") == NULL &&
+          strstr(json, "too big: test") == NULL, "the full factor given again reports 4 as asked:\n%s", json);
     ace_set_ssaa_effective(1, "nothing fits: test");
     CHECK(ace_effective()->ssaa == 0 && ace_report_json(json, sizeof(json)) > 0 &&
           strstr(json, "\"ssaa\": 1") != NULL && strstr(json, "nothing fits: test") != NULL,
           "an unavailable ssaa reports 1 and why:\n%s", json);
+    ace_set_ssaa_effective(4, "");
+    CHECK(ace_effective()->ssaa == 0, "an unavailable ssaa stays off for the run");
     CHECK(ace_init_spec(k_good, NULL) == 1, "back to the plain line");
     ace_set_ssaa_effective(1, "not asked: test");
     CHECK(ace_effective()->ssaa == 0 && ace_report_json(json, sizeof(json)) > 0 &&
@@ -2615,7 +2621,7 @@ static void cell_fast_forward_owed(void) {
 
 /* A part's exit stamp (ace_set_exit_report): ace_finish runs it, so it prints on the
    SR_EXIT_AT_VBLANK path that skips the renderer's shutdown. */
-/* ---- movie captions (contract section 10.25): the file and the pictures a cue covers ---------- */
+/* ---- movie captions (contract section 10.26): the file and the pictures a cue covers ---------- */
 #define CAP_BR "\\" "n"   /* a cue's own line break: a backslash and an n */
 #define CAP_A "00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff"
 #define CAP_B "ffeeddccbbaa99887766554433221100ffeeddccbbaa99887766554433221100"

@@ -98,7 +98,7 @@ static void psmf_flush(SrPsmfPlayer *p) {
         memset(q, 0, sizeof(*q));
     }
 }
-/* Movie captions (ace.h, contract section 10.25), for this player and for sceMpeg (mpeg.c). They
+/* Movie captions (ace.h, contract section 10.26), for this player and for sceMpeg (mpeg.c). They
  * only read: the picture, guest memory and every result are what they are without them. */
 static void movie_caption_header(uint32_t owner, const uint8_t header[2048]) {
     uint8_t digest[32];

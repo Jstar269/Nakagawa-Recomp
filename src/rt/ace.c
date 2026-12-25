@@ -465,7 +465,7 @@ int ace_format(const AceConfig *c, char *out, size_t cap) {
         const int m = snprintf(out + n, cap - (size_t)n, ";smart2d=on");
         n = m < 0 ? -1 : n + m;
     }
-    /* Likewise files (contract 11.3.14) and captions (10.25), after smart2d. */
+    /* Likewise files (contract 11.3.14) and captions (10.26), after smart2d. */
     if (n > 0 && (size_t)n < cap && c && c->on && c->files) {
         const int m = snprintf(out + n, cap - (size_t)n, ";files=patch");
         n = m < 0 ? -1 : n + m;
@@ -889,7 +889,7 @@ void ace_feature_unavailable(AceFeature feature, const char *reason) {
     fprintf(stderr, "ACE_MODE: %s unavailable (%s)\n", k_feature_key[feature], s_unavailable[feature]);
 }
 
-/* ---- movie captions (contract section 10.25) -------------------------------------------------- */
+/* ---- movie captions (contract section 10.26) -------------------------------------------------- */
 
 typedef struct { uint32_t first, last, words; } AceCue;          /* words: offset in s_cap_text */
 typedef struct { uint8_t digest[32]; uint32_t cue, count; } AceCueMovie;
@@ -1334,6 +1334,12 @@ void ace_set_ssaa_effective(int factor, const char *reason) {
         s_ssaa_limited = factor;
         snprintf(s_ssaa_why, sizeof(s_ssaa_why), "%s", reason ? reason : "");
         fprintf(stderr, "ACE_MODE: ssaa %d (asked for %d: %s)\n", factor, s_req.ssaa, s_ssaa_why);
+    } else if (s_ssaa_limited && !s_unavailable[ACE_FEATURE_SSAA][0]) {
+        /* A later render scale (gegpu_set_render_scale) has room for what the line asked. */
+        s_eff.ssaa = s_req.ssaa;
+        s_ssaa_limited = 0;
+        s_ssaa_why[0] = '\0';
+        fprintf(stderr, "ACE_MODE: ssaa %d (as asked, at this render scale)\n", s_req.ssaa);
     }
 }
 

@@ -4535,7 +4535,7 @@ static void test_movie_provenance_psmf_player(void) {
     free(image);
 }
 
-/* Movie captions (contract section 10.25) on the same output: with a file that names this movie by
+/* Movie captions (contract section 10.26) on the same output: with a file that names this movie by
  * its header's digest the first picture shows its words, and guest memory holds byte for byte what
  * it holds without the file. Deleting the player takes the words away. */
 static void test_movie_captions_psmf_player(void) {

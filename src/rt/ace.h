@@ -29,7 +29,7 @@
  * texscale (off, or the xBRZ factor 2 to 6) and smart2d (on or off) may be left out as well (10.10,
  * 11.3.3): a missing one, or texscale=off or smart2d=off, is off; neither needs tier=ace, and any
  * other value (texscale=1, texscale=7, smart2d=yes) refuses the line. files (patch or off, 11.3.14)
- * and captions (on or off, 10.25) may be left out too, and are off then; files=patch needs tier=ace.
+ * and captions (on or off, 10.26) may be left out too, and are off then; files=patch needs tier=ace.
  *
  * Off is authentic: every Ace branch in the runtime sits behind g_ace_on, which stays 0, so the
  * Vulkan device, every sampler, the guest shaders, the presents and the observation counters
@@ -89,7 +89,7 @@
 #define ACE_HAS_SMART2D 1       /* smart2d=on: nearest sampling for 1:1 2D draws above 1x (10.10, 11.3.3) */
 
 #define ACE_HAS_FILES 1         /* files=patch: a package's byte ranges over disc files (11.3.14) */
-#define ACE_HAS_CAPTIONS 1      /* captions=on: the user's own captions over a game's movies (10.25) */
+#define ACE_HAS_CAPTIONS 1      /* captions=on: the user's own captions over a game's movies (10.26) */
 
 typedef enum { ACE_WIDE_OFF = 0, ACE_WIDE_FILL = 1 } AceWide;
 /* Widescreen Fill picture shape (#4966, contract 10.8): 0 adaptive (follow the window),
@@ -148,7 +148,7 @@ typedef struct {
                         render scale above 1x (guest-visible, 10.10 and 11.3.3) */
     int files;       /* files=patch: the build's package patches the disc files it names (guest-visible,
                         11.3.14) */
-    int captions;    /* captions=on: the file SR_MOVIE_CAPTIONS names is shown over movies (host-only, 10.25) */
+    int captions;    /* captions=on: the file SR_MOVIE_CAPTIONS names is shown over movies (host-only, 10.26) */
     int wide_shape;  /* AceWideShape (#4966): 0 adaptive (follow the window), else 16:9, 21:9 or 32:9 */
 } AceConfig;
 
@@ -271,7 +271,7 @@ void ace_confirm(AceFeature feature);
     "partial: more than 4096 widened matrices were in guest memory at once, later matrices were left alone"
 /* Matrix uses the culling hook left alone (its table was full): the report's cull_untracked. */
 void ace_set_cull_untracked(unsigned long n);
-/* ---- movie captions (captions=on, contract section 10.25) ------------------------------------
+/* ---- movie captions (captions=on, contract section 10.26) ------------------------------------
  *
  * The user's own caption file, read once at start, gives cues for movies. A movie is known by the
  * SHA-256 of the 2048-byte PSMF header the game hands the decoder, and a cue by the numbers of the
@@ -417,7 +417,8 @@ void ace_set_twin_running(void);
 void ace_set_af_effective(int af, const char *reason);
 /* The supersampling factor the renderer could give (ENHANCEMENT_CONTRACT.md 10.21): below the
  * request, the run records the factor and `reason` and says so in one "ACE_MODE: ssaa" line; 1 or
- * less marks supersampling unavailable with `reason`. Does nothing unless ssaa was asked for. */
+ * less marks supersampling unavailable with `reason`. The request itself, after a lower factor (a
+ * change of render scale, #3391), ends that record. Does nothing unless ssaa was asked for. */
 void ace_set_ssaa_effective(int factor, const char *reason);
 /* The active features in words, joined by " \xC2\xB7 " ("16x filtering \xC2\xB7 crisp keyboard"),
  * for the pause menu caption and the launch notice. Empty with Ace off. */

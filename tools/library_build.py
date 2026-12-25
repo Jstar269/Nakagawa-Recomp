@@ -756,7 +756,8 @@ def render_markdown(manifest: dict[str, Any]) -> str:
                   f"Against {datafile.get('name') or 'the datafile'} "
                   f"{datafile.get('version') or ''} ({datafile.get('discs', '?')} discs).",
                   "", "| Tier | Discs |", "| --- | --- |"]
-        lines += [f"| {tier} | {verification.get(tier, 0)} |" for tier in disc_verify.TIERS]
+        lines += [f"| {disc_verify.TIER_LABELS[tier]} | {verification.get(tier, 0)} |"
+                  for tier in disc_verify.TIERS]
     failures = Counter(
         (record.get("failed_stage") or "?", record.get("failure_class") or "?")
         for record in titles if record["outcome"] in RETRY_OUTCOMES
@@ -820,11 +821,12 @@ def render_markdown(manifest: dict[str, Any]) -> str:
             failure = f"package replaced by {record.get('replaced_by')}".replace("|", "/")
         launch_text = (f"{launch.get('exit_classification')} {launch.get('runtime_output_kind')}"
                        if record["outcome"] == "BUILT" else "")
+        tier = (record.get("verification") or {}).get("tier") or ""
         lines.append(
             f"| {record.get('disc_id') or ''} | {title} | {record['outcome']} | "
             f"{record.get('failed_stage') or ''} | {failure or ''} | "
             f"{record.get('wall_seconds', '')} | {_megabytes(record.get('package_bytes'))} | "
-            f"{launch_text} | {(record.get('verification') or {}).get('tier') or ''} |"
+            f"{launch_text} | {disc_verify.TIER_LABELS.get(tier, tier)} |"
         )
     return "\n".join(lines) + "\n"
 

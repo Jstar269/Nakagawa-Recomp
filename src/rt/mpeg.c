@@ -31,7 +31,7 @@
 #include "sr_h264.h"
 #include "ge_shared.h"       /* movie provenance (#2111) */
 #include "psmf_producer.h"
-#include "ace.h"             /* movie captions (contract section 10.25) */
+#include "ace.h"             /* movie captions (contract section 10.26) */
 #include "atrac3p_bridge.h"
 /* Outside the SR_SDL3VK guard on purpose: call_guest3() is unconditional, so a
  * declaration that only exists in the SDL3 build is an implicit-declaration
