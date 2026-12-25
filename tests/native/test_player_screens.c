@@ -878,6 +878,7 @@ static PlayerUiAction draw_settings_case(NkUi *ui, FlowCase which) {
     /* The game page's SND0.AT3 clip: on, the default. */
     settings.game_music = true;
     settings.performance_mode = which == FLOW_SETTINGS_PERFORMANCE || which == FLOW_SETTINGS_HELD;
+    if (which == FLOW_SETTINGS_HELD) settings.ui_sounds = settings.launcher_music = true;
     settings.performance_gpu = "Texture filtering, Widescreen, Smooth motion, Sharper enlarging, "
                                "Supersampling and Smart 2D filter";
     settings.performance_gpu_memory = "Full 32-bit color, Texture pack and 32-bit depth";
@@ -5950,6 +5951,28 @@ static void test_settings_pages(void) {
               strstr(dump, "\"2X (960X544) (HELD)\"") != NULL && strstr(dump, "\"ON (HELD)\"") != NULL &&
               strstr(dump, "\"ON: OPTIONS\"") != NULL && strstr(dump, "OFF (HELD)") == NULL,
           "with Performance mode on, Settings marks the choices it holds and leaves the rest");
+    {
+        /* Each switch it holds, by its own button: one row's mark says nothing of the others. */
+        static const struct { NkUiId id; const char *name; } k_held[] = {
+            {PLAYER_UI_ID_SETTINGS_UI_SOUNDS, "Menu sounds"},
+            {PLAYER_UI_ID_SETTINGS_LAUNCHER_MUSIC, "Launcher music"},
+            {PLAYER_UI_ID_SETTINGS_GAME_MUSIC, "Game page music"}};
+        NkUi *ui = NULL;
+        const NkUiDrawList *draw = flow_case_layout(FLOW_SETTINGS_HELD, 1280, 1200, &ui);
+        for (size_t k = 0u; k < sizeof(k_held) / sizeof(k_held[0]); ++k) {
+            char message[96];
+            bool marked = false;
+            for (uint32_t i = 0u; draw != NULL && i < draw->ncmd; ++i) {
+                const NkUiTextRun *run = draw->cmd[i].kind == NK_UI_DRAW_TEXT
+                    ? (const NkUiTextRun *)draw->cmd[i].custom : NULL;
+                marked = marked || (run != NULL && draw->cmd[i].element_id == k_held[k].id &&
+                                    strstr(run->text, "ON (HELD)") != NULL);
+            }
+            (void)snprintf(message, sizeof(message), "Performance mode marks %s as held", k_held[k].name);
+            CHECK(marked, message);
+        }
+        if (ui != NULL) nk_ui_destroy(ui);
+    }
     CHECK(dump_flow_case(FLOW_SETTINGS, dump, sizeof(dump)) && strstr(dump, "(HELD)") == NULL,
           "with Performance mode off, Settings marks nothing");
     CHECK(flow_case_fits(FLOW_SETTINGS_REPORT, 960, 540, dump, sizeof(dump)) &&

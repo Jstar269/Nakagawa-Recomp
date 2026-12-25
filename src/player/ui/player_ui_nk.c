@@ -3039,6 +3039,7 @@ static void player_ui_flow_focus(PlayerUiNk *player, const PlayerApp *app) {
         /* Canceled, or a font that could not be removed: the button that asked. */
         focus = app->active_view == VIEW_SETUP_WIZARD ? PLAYER_UI_ID_WIZARD_REMOVE_FONTS
                                                       : PLAYER_UI_ID_SETTINGS_REMOVE_FONTS;
+        returns = true;
     }
     if (app->asking_cancel && (app->active_view == VIEW_BUILDING_PACKAGE ||
                                app->active_view == VIEW_PREREQ_PROGRESS)) {
