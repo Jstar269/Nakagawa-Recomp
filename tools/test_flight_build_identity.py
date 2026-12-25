@@ -1006,11 +1006,11 @@ class RecorderTriggerModeTests(unittest.TestCase):
         bundle, _, _ = self._run("problem-mark", "sched,present;16")
         flight_diff.validate_bundle(bundle)
         mark = bundle["events"][1]
-        self.assertEqual((mark["class"], mark["kind"]), ("present", 32))
+        self.assertEqual((mark["class"], mark["kind"]), ("present", 37))
         self.assertEqual([mark[f"arg{i}"] for i in range(4)], [2, 1234, 20500, 1])
-        bundle, _, _ = self._run("problem-mark", "sched,present;16", "checkpoint:32:1:1",
+        bundle, _, _ = self._run("problem-mark", "sched,present;16", "checkpoint:37:1:1",
                                  tag="problem-mark-checkpoint")
-        self._assert_trigger(bundle, kind=32, arg0=1, sequence=2, recorded=3)
+        self._assert_trigger(bundle, kind=37, arg0=1, sequence=2, recorded=3)
         bundle, _, _ = self._run("problem-mark", "sched;16", tag="problem-mark-off")
         self.assertEqual([event["kind"] for event in bundle["events"]], [3, 3],
                          "a recorder without the present class takes no mark")

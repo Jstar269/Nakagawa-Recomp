@@ -1531,6 +1531,8 @@ class TriggerPolicySchemaTests(unittest.TestCase):
              ["fatal"]),
             ("checkpoint class disabled", v7_triggers("checkpoint", checkpoint={"kind": 3, "occurrence": 1, "after": 0}),
              ["hle"]),
+            ("a number no event has", v7_triggers("checkpoint", checkpoint={"kind": 33, "occurrence": 1, "after": 0}),
+             ["present"]),
         ):
             with self.subTest(case=case):
                 bundle = v7_bundle([], triggers=triggers, classes=classes)
