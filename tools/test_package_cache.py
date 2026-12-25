@@ -16,7 +16,7 @@ import sys
 import tempfile
 import types
 import unittest
-from typing import Any
+from typing import Any, cast
 from unittest import mock
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -1664,7 +1664,7 @@ class PackageCacheTests(unittest.TestCase):
         def refusal(environment: dict[str, str]) -> str:
             place = package_cache.ambient_enhancement_package(environment)
             assert place is not None
-            return package_cache.ambient_package_refusal(place)
+            return cast(str, package_cache.ambient_package_refusal(place))
 
         self.assertEqual(refusal({"ENHANCEMENT_PACKAGE": "x"}),
                          "the environment names an enhancement package (ENHANCEMENT_PACKAGE); unset it")
