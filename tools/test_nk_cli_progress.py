@@ -32,6 +32,21 @@ ROOT = Path(__file__).resolve().parent.parent
 CLI_PATH = ROOT / "tools" / "nk_cli.py"
 
 
+def _copy_linux_sdl3(root: Path) -> None:
+    _require_whole_sdl3(nk_cli._linux_sdl3_sdk(root.parent / "install", root) / "include", root)
+
+
+def _copy_android_sdl3(root: Path) -> None:
+    _require_whole_sdl3(
+        nk_cli._android_sdl3_header_copy(root.parent / "install" / "include", root), root)
+
+
+def _require_whole_sdl3(include: Path, root: Path) -> None:
+    for header in (root.parent / "install" / "include" / "SDL3").iterdir():
+        if (include / "SDL3" / header.name).read_bytes() != header.read_bytes():
+            raise AssertionError(f"{header.name} is not whole")
+
+
 class NkCliProgressTests(unittest.TestCase):
     def test_cli_start_defers_the_runtime_dll_stager_until_a_build_needs_it(self) -> None:
         # The runtime DLL stager loads the third-party notice inventory and the codegen
@@ -1310,6 +1325,38 @@ class NkCliProgressTests(unittest.TestCase):
                 nk_cli._linux_bundled_sdl3_environment(user_root, {}, sdl3_gap=lambda: "missing")
             self.assertEqual((sdk / "lib" / "libSDL3.so").read_bytes(),
                              (install_bin / "libSDL3.so.0").read_bytes())
+
+    def test_four_first_builds_at_once_each_get_the_whole_sdl3(self) -> None:
+        """#5958: the shared SDL3 folder is whole for each build that uses it, on an empty
+        cache and where a folder marked complete lacks files."""
+        from test_package_cache import in_four_processes
+
+        with tempfile.TemporaryDirectory(prefix="nk_cli_sdl3_test_") as tmpdir:
+            tmp = Path(tmpdir).resolve()
+            headers = tmp / "install" / "include" / "SDL3"
+            headers.mkdir(parents=True)
+            for index in range(60):
+                (headers / f"SDL_{index}.h").write_text(f"/* {index} */\n" * 500, encoding="ascii")
+            (tmp / "install" / "libSDL3.so.0").write_bytes(b"\x7fELF" + bytes(1 << 20))
+            for name, copy in (("linux", _copy_linux_sdl3), ("android", _copy_android_sdl3)):
+                roots = [tmp / f"{name}-{index}" for index in range(20)]
+                for root in roots:
+                    root.mkdir()
+                for root in roots[10:]:
+                    copy(root)
+                    for damaged in (root / "cache").rglob("SDL_1*.h"):
+                        damaged.unlink()
+                with self.subTest(name):
+                    self.assertEqual(in_four_processes(copy, roots), [])
+                    for index, root in enumerate(roots):
+                        folders = list((root / "cache" / f"{name}-sdl3").iterdir())
+                        shared = [path for path in folders if not path.name.startswith(".")]
+                        self.assertEqual(len(shared), 1)
+                        self.assertTrue(nk_cli.package_cache._folder_is_whole(shared[0], ""))
+                        # Windows refuses to replace a file that another build reads. A build
+                        # that it refuses for too long uses, and keeps, a folder of its own.
+                        if index < 10 or os.name != "nt":
+                            self.assertEqual(folders, shared)
 
     def test_the_installs_sdl3_is_not_used_when_another_is_named_present_or_none_is_carried(self) -> None:
         with tempfile.TemporaryDirectory(prefix="nk_cli_sdl3_test_") as tmpdir:

@@ -26,7 +26,7 @@ import shutil
 import subprocess
 from typing import Optional, Union
 
-from . import plain_names
+from . import package_cache, plain_names
 
 ROOT = Path(__file__).resolve().parents[2]
 
@@ -124,8 +124,7 @@ def find_or_build_tool(root: Union[Path, str] = ROOT) -> Path:
     if not cc:
         raise RuntimeError("no C compiler found (set CC or put gcc on PATH)")
     suffix = ".exe" if os.name == "nt" else ""
-    out = root / "build" / f"nk_disc_expand{suffix}"
-    stamp = root / "build" / f"nk_disc_expand{suffix}.stamp"
+    name = f"nk_disc_expand{suffix}"
     core = CORE_SOURCES + (_platform_source(),)
     link_flags = (
         "-std=c99", "-O2", "-Wall", "-Wextra", "-Isrc/core", "-Isrc/core/generated",
@@ -144,26 +143,26 @@ def find_or_build_tool(root: Union[Path, str] = ROOT) -> Path:
         digest.update(header.read_bytes())
     for argument in (*LIBCHDR_FLAGS, *link_flags, *link_libraries):
         digest.update(b"\0" + argument.encode("utf-8"))
-    key = digest.hexdigest()
-    if out.is_file() and stamp.is_file() and stamp.read_text(encoding="utf-8") == key:
-        return out
 
-    objects = root / "build" / "nk_disc_expand_objects"
-    objects.mkdir(parents=True, exist_ok=True)
-    object_paths = []
-    for rel in LIBCHDR_SOURCES:
-        obj = objects / (Path(rel).stem + ".o")
-        cmd = [cc, *LIBCHDR_FLAGS, "-c", rel, "-o", str(obj)]
+    def build(folder: Path) -> None:
+        objects = folder / "objects"
+        objects.mkdir()
+        object_paths = []
+        for rel in LIBCHDR_SOURCES:
+            obj = objects / (Path(rel).stem + ".o")
+            cmd = [cc, *LIBCHDR_FLAGS, "-c", rel, "-o", str(obj)]
+            proc = subprocess.run(cmd, cwd=root, capture_output=True, text=True, errors="replace")
+            if proc.returncode != 0:
+                raise RuntimeError(f"failed to build libchdr ({rel}):\n{proc.stdout}{proc.stderr}")
+            object_paths.append(str(obj))
+        cmd = [cc, *link_flags, *core, *object_paths, "-o", str(folder / name), *link_libraries]
         proc = subprocess.run(cmd, cwd=root, capture_output=True, text=True, errors="replace")
         if proc.returncode != 0:
-            raise RuntimeError(f"failed to build libchdr ({rel}):\n{proc.stdout}{proc.stderr}")
-        object_paths.append(str(obj))
-    cmd = [cc, *link_flags, *core, *object_paths, "-o", str(out), *link_libraries]
-    proc = subprocess.run(cmd, cwd=root, capture_output=True, text=True, errors="replace")
-    if proc.returncode != 0:
-        raise RuntimeError("failed to build nk_disc_expand:\n" + proc.stdout + proc.stderr)
-    stamp.write_text(key, encoding="utf-8")
-    return out
+            raise RuntimeError("failed to build nk_disc_expand:\n" + proc.stdout + proc.stderr)
+        shutil.rmtree(objects)
+
+    return package_cache.make_folder_once(
+        root / "build" / "nk_disc_expand_tool", build, digest.hexdigest()) / name
 
 
 def run_tool(*args: str, root: Union[Path, str] = ROOT) -> dict:

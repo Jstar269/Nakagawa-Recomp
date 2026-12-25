@@ -21,7 +21,7 @@ import subprocess
 import tempfile
 from typing import Callable, Optional, Union
 
-from . import plain_names
+from . import package_cache, plain_names
 
 SOURCES = (
     "src/core/nk_shared_helpers.c",
@@ -69,8 +69,7 @@ def find_or_build_tool(root: Union[Path, str]) -> Path:
     if not cc:
         raise RuntimeError("no C compiler found (set CC or put gcc on PATH)")
     suffix = ".exe" if os.name == "nt" else ""
-    out = root / "build" / f"nk_decrypt{suffix}"
-    stamp = root / "build" / f"nk_decrypt{suffix}.stamp"
+    name = f"nk_decrypt{suffix}"
 
     digest = hashlib.sha256()
     digest.update(plain_names.real_names(cc).encode("utf-8"))
@@ -85,23 +84,20 @@ def find_or_build_tool(root: Union[Path, str]) -> Path:
         rel = header.relative_to(root).as_posix()
         digest.update(rel.encode("utf-8"))
         digest.update(header.read_bytes())
-    key = digest.hexdigest()
 
-    if out.is_file() and stamp.is_file() and stamp.read_text(encoding="utf-8") == key:
-        return out
+    def build(folder: Path) -> None:
+        cmd = [cc, "-std=c99", "-O2", "-Wall", "-Wextra", "-I", str(root / "src" / "core")]
+        cmd.extend(str(root / rel) for rel in CLI_SOURCES)
+        cmd.extend(HOST_LIBS)
+        cmd.extend(["-o", str(folder / name)])
+        proc = subprocess.run(cmd, capture_output=True, text=True, errors="replace")
+        if proc.returncode != 0:
+            raise RuntimeError(
+                "failed to build nk_decrypt (built-in decryption boundary):\n" + proc.stdout + proc.stderr
+            )
 
-    out.parent.mkdir(parents=True, exist_ok=True)
-    cmd = [cc, "-std=c99", "-O2", "-Wall", "-Wextra", "-I", str(root / "src" / "core")]
-    cmd.extend(str(root / rel) for rel in CLI_SOURCES)
-    cmd.extend(HOST_LIBS)
-    cmd.extend(["-o", str(out)])
-    proc = subprocess.run(cmd, capture_output=True, text=True, errors="replace")
-    if proc.returncode != 0:
-        raise RuntimeError(
-            "failed to build nk_decrypt (built-in decryption boundary):\n" + proc.stdout + proc.stderr
-        )
-    stamp.write_text(key, encoding="utf-8")
-    return out
+    return package_cache.make_folder_once(
+        root / "build" / "nk_decrypt_tool", build, digest.hexdigest()) / name
 
 
 #: nk_decrypt's exit codes and the status word each one prints (print_diagnostic in

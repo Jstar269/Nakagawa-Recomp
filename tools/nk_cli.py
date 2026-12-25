@@ -2177,8 +2177,8 @@ def _linux_sdl3_sdk(install_bin: Path, user_root: Path) -> Path:
 
     The linker wants the library under its development name libSDL3.so, and the install
     holds it under its soname only (and is not this build's to write into), so the two are
-    copied to <user data>/cache/linux-sdl3. The folder is named by a digest of what it holds
-    and marked complete last, so a stopped copy is made again and a new release gets its own.
+    copied to <user data>/cache/linux-sdl3. The folder is named by a digest of what it holds,
+    so a new release gets its own.
     """
     library = install_bin / LINUX_SDL3_SONAME
     if library.stat().st_size > LINUX_SDL3_MAX_BYTES:
@@ -2196,19 +2196,15 @@ def _linux_sdl3_sdk(install_bin: Path, user_root: Path) -> Path:
     for name, text in headers:
         digest.update(name.encode("utf-8") + b"\0" + hashlib.sha256(text).digest())
     cache_root = _require_child(user_root, user_root / "cache" / "linux-sdl3", "SDL3 cache")
-    folder = cache_root / f"sdk-{digest.hexdigest()[:32]}"
-    stamp = folder / ".complete"
-    if stamp.is_file():
-        return folder
-    if folder.exists():
-        shutil.rmtree(folder)
-    (folder / "include" / "SDL3").mkdir(parents=True, mode=0o700)
-    (folder / "lib").mkdir(mode=0o700)
-    for name, text in headers:
-        (folder / "include" / "SDL3" / name).write_bytes(text)
-    (folder / "lib" / "libSDL3.so").write_bytes(data)
-    stamp.write_text(f"{len(headers)} headers\n", encoding="ascii")
-    return folder
+
+    def copy(folder: Path) -> None:
+        (folder / "include" / "SDL3").mkdir(parents=True, mode=0o700)
+        (folder / "lib").mkdir(mode=0o700)
+        for name, text in headers:
+            (folder / "include" / "SDL3" / name).write_bytes(text)
+        (folder / "lib" / "libSDL3.so").write_bytes(data)
+
+    return package_cache.make_folder_once(cache_root / f"sdk-{digest.hexdigest()[:32]}", copy)
 
 
 def _linux_bundled_sdl3_environment(user_root: Path, environ: Mapping[str, str], *,
@@ -2276,7 +2272,7 @@ def _android_sdl3_header_copy(source: Path, user_root: Path) -> Path:
     A host include folder (MSYS2's ucrt64/include) also holds that host's C library
     headers, which would shadow the NDK's on an Android compile, so the title is compiled
     against a private copy of the two SDL folders alone. The copy is named by a digest of
-    its files and marked complete last, so a stopped copy is made again.
+    its files.
     """
     files: list[tuple[str, bytes]] = []
     for subfolder in ("SDL3", "SDL3_ttf"):
@@ -2289,18 +2285,14 @@ def _android_sdl3_header_copy(source: Path, user_root: Path) -> Path:
     for name, data in files:
         digest.update(name.encode("utf-8") + b"\0" + hashlib.sha256(data).digest())
     cache_root = _require_child(user_root, user_root / "cache" / "android-sdl3", "SDL3 cache")
-    folder = cache_root / f"include-{digest.hexdigest()[:32]}"
-    stamp = folder / ".complete"
-    if stamp.is_file():
-        return folder
-    if folder.exists():
-        shutil.rmtree(folder)
-    for name, data in files:
-        target = folder / name
-        target.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
-        target.write_bytes(data)
-    stamp.write_text(f"{len(files)} headers\n", encoding="ascii")
-    return folder
+
+    def copy(folder: Path) -> None:
+        for name, data in files:
+            target = folder / name
+            target.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+            target.write_bytes(data)
+
+    return package_cache.make_folder_once(cache_root / f"include-{digest.hexdigest()[:32]}", copy)
 
 
 def _android_windows_ndk_wrapper(environ: Mapping[str, str]) -> Path | None:
@@ -2986,6 +2978,35 @@ def _copy_package_tree_with_space_diagnostics(
         ) from exc
 
 
+def _promote_staged_package(staging: Path, target_dir: Path, cache_dir: Path,
+                            record: Callable[[], None] | None) -> None:
+    """Swap a verified staging folder in and write its record, or put the previous package back.
+
+    The previous package stays on disk until ``record`` has returned. If it fails or is
+    stopped, the previous package goes back, the new one is discarded and the error goes on.
+    """
+    backup = _swap_in_package_folder(staging, target_dir, cache_dir)
+    if record is not None:
+        try:
+            record()
+        except BaseException:
+            if backup is not None:
+                # The new package moves aside under a fresh backup name and the
+                # previous one moves back. If that fails too, the original error
+                # still reaches the caller and the backup stays for
+                # _restore_interrupted_swap.
+                try:
+                    discarded = _swap_in_package_folder(backup, target_dir, cache_dir)
+                except (OSError, PackageBuildError):
+                    pass
+                else:
+                    if discarded is not None:
+                        shutil.rmtree(discarded, ignore_errors=True)
+            raise
+    if backup is not None:
+        shutil.rmtree(backup, ignore_errors=True)
+
+
 def _promote_cache_entry(entry_package: Path, target_dir: Path, cache_dir: Path,
                          cache_key: dict, user_root: Path, disc_id: str,
                          record: Callable[[], None] | None = None) -> None:
@@ -3022,26 +3043,7 @@ def _promote_cache_entry(entry_package: Path, target_dir: Path, cache_dir: Path,
             raise PackageBuildError(
                 f"Copied package cache entry failed validation ({staged_reason}); refusing to promote it."
             )
-        backup = _swap_in_package_folder(staging, target_dir, cache_dir)
-        if record is not None:
-            try:
-                record()
-            except BaseException:
-                if backup is not None:
-                    # The new package moves aside under a fresh backup name and the
-                    # previous one moves back. If that fails too, the original error
-                    # still reaches the caller and the backup stays for
-                    # _restore_interrupted_swap.
-                    try:
-                        discarded = _swap_in_package_folder(backup, target_dir, cache_dir)
-                    except (OSError, PackageBuildError):
-                        pass
-                    else:
-                        if discarded is not None:
-                            shutil.rmtree(discarded, ignore_errors=True)
-                raise
-        if backup is not None:
-            shutil.rmtree(backup, ignore_errors=True)
+        _promote_staged_package(staging, target_dir, cache_dir, record)
     finally:
         if staging.exists():
             shutil.rmtree(staging, ignore_errors=True)
@@ -5102,13 +5104,13 @@ def _package_promote(st: Any) -> int:
         )
         if not valid_staging:
             raise PackageBuildError(f"Package staging verification failed: {staging_reason}")
-        backup = _swap_in_package_folder(staging, target_dir, cache_dir)
-        _record_title_input_identity(user_root, title_input_identity, target_dir, reporter)
-        if backup is not None:
-            shutil.rmtree(backup, ignore_errors=True)
+        _promote_staged_package(
+            staging, target_dir, cache_dir,
+            lambda: _write_title_input_identity(user_root, title_input_identity, target_dir))
     finally:
         if staging.exists():
             shutil.rmtree(staging, ignore_errors=True)
+    _announce_android_export(target_dir, reporter)
     _prune_package_cache(cache_dir, entry_root)
     if not reporter.is_json_stdout:
         print(f"PACKAGE: {target_dir}")
