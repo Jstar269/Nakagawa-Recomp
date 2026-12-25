@@ -2765,11 +2765,19 @@ static uint32_t gamepad_button(Uint8 button) {
 }
 
 /* Mouse aiming works in counts per reference poll of 1/60 s (NK_AIM_FULL_DEFLECTION_COUNTS),
- * but the host polls once per presented frame, so the movement is scaled by the time since
- * the last aim poll: the same hand speed gives the same nub whatever the frame rate, and a
- * frame hitch does not saturate it. */
+ * but the host polls whenever the game reads its input or presents a frame, so the movement is
+ * scaled by the time since the last measurement: the same hand speed gives the same nub whatever
+ * the frame rate, and a frame hitch does not saturate it. */
 #define AIM_REFERENCE_POLL_NS 16666667ull
-#define AIM_MIN_POLL_NS 4166667ull       /* polls closer than 1/240 s count as 1/240 s */
+/* The least time one measurement covers. A game may read the input again a few milliseconds after
+ * the last read, and a mouse that reports 125 times a second has nothing new for 8 ms: taken for
+ * rest, that read let go in the middle of a movement. 12.5 ms hold at least one report of such a
+ * mouse, a late one too, and are less than a frame at 60 Hz with 4 ms to spare, so there every
+ * frame is measured, and a mouse that stops lets go as soon as before. At 120 Hz it is every
+ * second frame, not one frame and the second read of the next, which held one report in one
+ * measurement and two in the other. In fast forward several frames share a measurement. */
+#define AIM_MIN_SPAN_NS 12500000ull
+_Static_assert(AIM_MIN_SPAN_NS <= AIM_REFERENCE_POLL_NS, "the first poll after a reset is measured");
 #define AIM_STALL_NS 250000000ull        /* a longer gap is a stall, not a hand movement */
 
 static uint64_t aim_clock_ns_default(void) { return SDL_GetTicksNS(); }
@@ -2788,7 +2796,8 @@ static bool aim_relative_mode_default(bool want) {
     return call.done;
 }
 static bool (*s_aim_relative_mode)(bool) = aim_relative_mode_default;
-static uint64_t s_aim_last_ns;                    /* 0 = no previous aim poll */
+static uint64_t s_aim_last_ns;                    /* the last measurement; 0 = none yet */
+static uint8_t  s_aim_x = 128, s_aim_y = 128;     /* the nub it gave, 128 = the mouse was still */
 static float    s_aim_rem_x, s_aim_rem_y;         /* scaled fractions kept for the next poll */
 
 /* Scale the raw movement to counts per reference poll and hand over the whole counts; the
@@ -2809,6 +2818,7 @@ static void aim_reset(void) {
     s_mouse_fx = s_mouse_fy = 0.0f;
     s_aim_rem_x = s_aim_rem_y = 0.0f;
     s_aim_last_ns = 0;
+    s_aim_x = s_aim_y = 128;
     nk_aim_state_reset(&s_aim_state);
 }
 
@@ -2821,25 +2831,28 @@ static void aim_set_capture(bool want) {
     if (s_aim_relative_mode(want)) s_mouse_captured = want;
 }
 
-/* The nub for this poll's movement. The first poll after a reset, and a stall, count as one
+/* The nub for the movement since the last measurement. A poll too soon after it keeps that nub and
+ * leaves the counts for the next one; it does not move the measurement's start, so a game that
+ * reads all the time is measured too. The first poll after a reset, and a stall, count as one
  * reference poll and drop the movement that built up. */
-static bool aim_poll(const NkAimConfig *cfg, uint8_t *lx, uint8_t *ly) {
+static void aim_poll(const NkAimConfig *cfg, uint8_t *lx, uint8_t *ly) {
     const uint64_t now = s_aim_clock_ns();
     uint64_t dt = AIM_REFERENCE_POLL_NS;
-    if (s_aim_last_ns != 0 && now > s_aim_last_ns) {
-        dt = now - s_aim_last_ns;
+    if (s_aim_last_ns != 0) dt = now > s_aim_last_ns ? now - s_aim_last_ns : 0u;
+    if (dt >= AIM_MIN_SPAN_NS) {
         if (dt > AIM_STALL_NS) {
             s_mouse_fx = s_mouse_fy = 0.0f;
             s_aim_rem_x = s_aim_rem_y = 0.0f;
             dt = AIM_REFERENCE_POLL_NS;
-        } else if (dt < AIM_MIN_POLL_NS) {
-            dt = AIM_MIN_POLL_NS;
         }
+        s_aim_last_ns = now ? now : 1;
+        const float scale = (float)AIM_REFERENCE_POLL_NS / (float)dt;
+        s_aim_x = s_aim_y = 128;
+        (void)nk_aim_apply(cfg, &s_aim_state, aim_take_counts(&s_mouse_fx, &s_aim_rem_x, scale),
+                           aim_take_counts(&s_mouse_fy, &s_aim_rem_y, scale), &s_aim_x, &s_aim_y);
     }
-    s_aim_last_ns = now ? now : 1;
-    const float scale = (float)AIM_REFERENCE_POLL_NS / (float)dt;
-    return nk_aim_apply(cfg, &s_aim_state, aim_take_counts(&s_mouse_fx, &s_aim_rem_x, scale),
-                        aim_take_counts(&s_mouse_fy, &s_aim_rem_y, scale), lx, ly);
+    if (s_aim_x != 128) *lx = s_aim_x;
+    if (s_aim_y != 128) *ly = s_aim_y;
 }
 
 static void pause_request_latch(int request) {
@@ -3569,11 +3582,11 @@ static void poll_input_on_this_stack(void *arg) {
             aim_reset();
         } else if (aim_prof->aim.second_stick) {
             uint8_t mx = 128, my = 128;
-            (void)aim_poll(&aim_prof->aim, &mx, &my);
+            aim_poll(&aim_prof->aim, &mx, &my);
             second_x = (int)mx - 128;
             second_y = (int)my - 128;
         } else {
-            (void)aim_poll(&aim_prof->aim, &lx, &ly);
+            aim_poll(&aim_prof->aim, &lx, &ly);
         }
     }
     /* Touch controls (#3444 stage 5, #360): the buttons every finger holds, and the touch stick

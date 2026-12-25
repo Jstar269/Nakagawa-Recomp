@@ -1491,6 +1491,73 @@ static void aim_test_stick(uint8_t *lx, uint8_t *ly) {
     sdl3vk_analog(lx, ly);
 }
 
+/* One steady movement of 0.4 s to the right, `speed` counts a second (960 are a full push), from a
+ * mouse with `rate` reports a second. The game reads at the start of every frame,
+ * and again `second` ns later unless that is 0. Counts how often the direction begins (the nub
+ * leaves the middle, or `button` goes down) and how long after the last report it is let go. */
+typedef struct AimSteady { int begins; uint64_t release_ns; } AimSteady;
+static AimSteady aim_test_steady(unsigned speed, unsigned rate, uint64_t frame, uint64_t second,
+                                 uint32_t button) {
+    const uint64_t start = aim_test_now + 1000000000ull, gap = 1000000000ull / rate;
+    const uint64_t length = 400000000ull;
+    AimSteady got = {0, UINT64_MAX};
+    uint64_t report = start + 3000000ull, last_report = 0;
+    bool held = false;
+    aim_test_step = 0;
+    aim_reset();
+    for (int read = 0; read < 2000; read++) {
+        const uint64_t at = start + (uint64_t)(second ? read / 2 : read) * frame +
+                            (second && (read & 1) ? second : 0u);
+        if (at > start + length + 200000000ull) break;
+        for (; report <= at && report < start + length; report += gap) {
+            aim_test_motion((float)speed / (float)rate, 0.0f);
+            last_report = report;
+        }
+        aim_test_now = at;
+        uint8_t lx, ly;
+        const uint32_t buttons = pause_test_sample();
+        sdl3vk_analog(&lx, &ly);
+        const bool now = button ? (buttons & button) != 0u : lx > 128;
+        if (now && !held) got.begins++;
+        if (!now && held) got.release_ns = at - last_report;
+        held = now;
+    }
+    if (held) got.release_ns = UINT64_MAX;
+    aim_test_step = AIM_REFERENCE_POLL_NS;
+    return got;
+}
+
+/* What a game can do with its reads: once or twice a frame at 60 and at 30 pictures a second, 120
+ * pictures, fast forward, and a loop that reads every millisecond. The slower movement is just
+ * over the press point, where uneven measurements would let go. In fast forward they are uneven
+ * (one or two reports of the slowest mouse), so it is not asked for there. */
+static int aim_test_steady_all(uint32_t button) {
+    static const unsigned rates[] = {125u, 250u, 500u, 1000u};
+    static const uint64_t reads[][2] = {
+        {16666667ull, 0ull}, {16666667ull, 1500000ull}, {16666667ull, 2000000ull},
+        {16666667ull, 3400000ull}, {33333333ull, 2000000ull}, {8333333ull, 0ull},
+        {8333333ull, 2000000ull}, {3000000ull, 0ull}, {1000000ull, 0ull}};
+    int ok = 1;
+    for (size_t i = 0; i < sizeof reads / sizeof reads[0]; i++) {
+        /* A stop is seen by the second measurement after it at the latest. */
+        const uint64_t frame = reads[i][0];
+        const uint64_t limit = 2u * (frame > AIM_REFERENCE_POLL_NS ? frame : AIM_REFERENCE_POLL_NS);
+        for (size_t k = 0; k < 2u * (sizeof rates / sizeof rates[0]); k++) {
+            const unsigned rate = rates[k / 2u], speed = (k & 1u) ? 500u : 800u;
+            if (speed == 500u && frame < 8000000ull) continue;
+            const AimSteady got = aim_test_steady(speed, rate, frame, reads[i][1], button);
+            if (got.begins == 1 && got.release_ns <= limit) continue;
+            fprintf(stderr, "mouse_aim_selftest: %s, %u counts/s in %u reports/s, a read every %.1f ms and again after "
+                    "%.1f ms: one movement began %d times and ended after %.1f ms\n",
+                    button ? "a button" : "the PSP stick", speed, rate, (double)frame / 1e6,
+                    (double)reads[i][1] / 1e6, got.begins,
+                    got.release_ns == UINT64_MAX ? -1.0 : (double)got.release_ns / 1e6);
+            ok = 0;
+        }
+    }
+    return ok;
+}
+
 static int sdl3vk_mouse_aim_selftest(void) {
     int ok = 1;
     if (!SDL_InitSubSystem(SDL_INIT_EVENTS)) {
@@ -1614,8 +1681,9 @@ static int sdl3vk_mouse_aim_selftest(void) {
     }
 
     /* The nub follows the hand's speed, not the frame rate: the same movement over twice the
-     * time is half the deflection, a frame hitch is not a saturated nub, polls faster than
-     * 1/240 s count as 1/240 s, and a stall throws its movement away. */
+     * time is half the deflection, a frame hitch is not a saturated nub, a poll that comes too
+     * soon keeps the nub and leaves its counts for the next, and a stall throws its movement
+     * away. */
     {
         aim_reset();
         aim_test_stick(&lx, &ly);                 /* first poll after a reset: one reference poll */
@@ -1630,13 +1698,22 @@ static int sdl3vk_mouse_aim_selftest(void) {
         aim_test_step = 1000000ull;
         aim_test_motion(2.0f, 0.0f);
         aim_test_stick(&lx, &ly);
-        AIM_CHECK(lx == 128 + 63, "1 ms poll: 2 counts gave %u, expected %d", lx, 128 + 63);
+        AIM_CHECK(lx == 128 + 15, "1 ms poll: the nub went to %u, expected to stay at %d", lx, 128 + 15);
+        aim_test_step = AIM_REFERENCE_POLL_NS - 1000000ull;
+        aim_test_motion(6.0f, 0.0f);
+        aim_test_stick(&lx, &ly);
+        AIM_CHECK(lx == 128 + 63, "after it: 2 and 6 counts gave %u, expected %d", lx, 128 + 63);
         aim_test_step = AIM_STALL_NS + 1;
         aim_test_motion(40.0f, 40.0f);
         aim_test_stick(&lx, &ly);
         AIM_CHECK(lx == 128 && ly == 128, "a stall's movement reached the game (%u,%u)", lx, ly);
         aim_test_step = AIM_REFERENCE_POLL_NS;
     }
+
+    /* One steady movement moves the PSP stick once, however often the game reads and however
+     * seldom the mouse reports, and a mouse that stops lets it go in time (#1791). */
+    ok = aim_test_steady_all(0u) && ok;
+    aim_reset();
 
     /* SR_PADSCRIPT drives the pad by script: aiming is off and the pointer is not grabbed,
      * and it comes back when the script ends. */
@@ -1937,6 +2014,9 @@ static int sdl3vk_second_stick_selftest(void) {
     (void)pause_test_sample();
     aim_test_motion(16.0f, 0.0f);
     STICK_CHECK(pause_test_sample() == bit[3] && s_mouse_captured, "one chosen button is not enough for the mouse");
+
+    /* One steady movement is one press, however often the game reads (#1791). */
+    ok = aim_test_steady_all(bit[3]) && ok;
 
     /* A window that closed without the focus says nothing about the next one: its mouse plays. */
     second_test_event(SDL_EVENT_WINDOW_FOCUS_LOST);
