@@ -9455,13 +9455,21 @@ static int coherence_write_device(VkImage img, VkImageAspectFlags aspect, VkImag
     return cmd_submit_wait(SR_PERF_GE_TARGET_READBACK_TRANSITION);
 }
 
+/* Every row of the depth buffer, once it is owed, is owed whole. */
+static void coherence_owe_columns(DepthEnt *d) {
+    for (int y = 0; y < FB_H; y++) {
+        d->owed[y].x0 = 0;
+        d->owed[y].x1 = FB_W;
+    }
+}
+
 /* A white-box write of a whole authentic image (coherence_write_device) is a write the host
  * twin (#2050) does not mirror: count it and seed the twin from the image, as an upload from
  * VRAM does, so the twin stays in step. Nothing to do with the twin off. For a depth buffer it stands for a
  * draw over all of it, whose box a write-back writes. */
 static int coherence_wrote_device(Target *t, DepthEnt *d) {
     if (t) t->wgen++;
-    if (d) { d->wgen++; d->drew = d->owed = (SnapRect){ 0, 0, FB_W, FB_H }; }
+    if (d) { d->wgen++; d->drew = (SnapRect){ 0, 0, FB_W, FB_H }; coherence_owe_columns(d); }
     if (!s_twin || !cmd_begin()) return !s_twin;
     if (t) (void)twin_seed_target(t, 1);
     if (d) (void)twin_seed_depth(d, 1);
@@ -10367,21 +10375,22 @@ static int wide_strips(void) {
  * screen and inside it: both renderers cover the pixel centres inside the corners and sample there
  * (ge_sprite_span). At render scale 1 guest VRAM is the same byte for byte. Above 1x the guest reads
  * back the pixels ge.c covers and no other, with the same texels where a sprite shows one texel per
- * pixel (`exact`); elsewhere a readback is each pixel's top-left device sample. Nearest filter; the
+ * pixel (`exact`, with w 2); elsewhere a readback is each pixel's top-left device sample. Nearest filter; the
  * texel names its row and column.
- * The two renderers against each other, not against a PSP. Every corner has w 2: with w 1 the pixels are a PSP's
- * (corner-grid), and the texture runs from edge to edge of them (ge_sprite_span). */
-static int xform_sprite_corners(void) {
+ * The two renderers against each other, not against a PSP. Every corner has the same `w`, 1 or 2: with 1 the
+ * pixels are a PSP's (corner-grid), and the texture runs from edge to edge of them (ge_sprite_span). No
+ * cell puts a pixel's centre on a texel's edge with either: the renderers may round that apart. */
+static int xform_sprite_corners(int w) {
     static const struct { float x0, x1, y0, y1, u0, u1, v0, v1; int exact; } cells[] = {
         { -0.5f, 20.0f, -0.5f, 20.0f, 0.25f, 20.75f, 0.25f, 20.75f, 1 },
-        { -0.9375f, 12.3125f, 30.0f, 50.0f, 0.0f, 32.0f, 0.0f, 32.0f, 0 },
-        { 40.3125f, 60.6875f, -7.75f, 9.4375f, 32.0f, 0.0f, 3.0f, 29.0f, 0 },
-        { 60.6875f, 90.25f, 40.75f, 70.3125f, 0.0f, 13.0f, 32.0f, 0.0f, 0 },
+        { -0.9375f, 12.3125f, 30.0f, 50.0f, 0.0f, 31.75f, 0.0f, 31.75f, 0 },
+        { 40.3125f, 60.6875f, -7.75f, 9.4375f, 31.75f, 0.0f, 3.0f, 28.75f, 0 },
+        { 60.6875f, 90.25f, 40.75f, 70.3125f, 0.0f, 13.0f, 31.75f, 0.0f, 0 },
         { 470.3125f, 481.875f, 100.25f, 120.5f, 1.0f, 31.0f, 1.0f, 31.0f, 0 },
         { 200.5f, 230.5f, 260.5f, 280.5f, 0.3f, 30.3f, 0.3f, 20.3f, 1 },
     };
     static const float ident43[12] = { 1, 0, 0, 0, 1, 0, 0, 0, 1, 0, 0, 0 };
-    static const float w2[16] = { 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 2 };
+    const float proj[16] = { 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, (float)w };
     const uint32_t tex = WIDE_VTX + 0x1000u, ncells = (uint32_t)(sizeof cells / sizeof cells[0]);
     uint32_t *sw = (uint32_t *)malloc(512u * FB_H * 4u);
     if (!sw) return 0;
@@ -10393,8 +10402,8 @@ static int xform_sprite_corners(void) {
     for (uint32_t i = 0; i < ncells; i++)
         for (int e = 0; e < 2; e++)
             v[2u * i + (uint32_t)e] = (RawSpriteVtx){ (e ? cells[i].u1 : cells[i].u0) / 32.0f,
-                (e ? cells[i].v1 : cells[i].v0) / 32.0f, ((e ? cells[i].x1 : cells[i].x0) - 240.0f) / 120.0f,
-                (136.0f - (e ? cells[i].y1 : cells[i].y0)) / 68.0f, 0.0f };
+                (e ? cells[i].v1 : cells[i].v0) / 32.0f, ((e ? cells[i].x1 : cells[i].x0) - 240.0f) / 240.0f * (float)w,
+                (136.0f - (e ? cells[i].y1 : cells[i].y0)) / 136.0f * (float)w, 0.0f };
     TnlpList L = { (uint32_t *)SR_HOST(WIDE_LIST), 0 };
     TNLP_W(&L, 0x10, 0);
     TNLP_W(&L, 0x9C, WIDE_FB & 0x00FFFFFFu);
@@ -10412,7 +10421,7 @@ static int xform_sprite_corners(void) {
     TNLP_W(&L, 0xE9, 0);
     tnlp_matrix(&L, 0x3A, ident43, 12);
     tnlp_matrix(&L, 0x3C, ident43, 12);
-    tnlp_matrix(&L, 0x3E, w2, 16);
+    tnlp_matrix(&L, 0x3E, proj, 16);
     TNLP_W(&L, 0x42, tnlp_f24(240.0f));
     TNLP_W(&L, 0x43, tnlp_f24(-136.0f));
     TNLP_W(&L, 0x44, tnlp_f24(-32000.0f));
@@ -10462,25 +10471,32 @@ static int xform_sprite_corners(void) {
         const float x = (float)(i % 512u), y = (float)(i / 512u);
         int exact = s_scale == 1;
         for (uint32_t c = 0; c < ncells; c++)
-            exact |= cells[c].exact && x > cells[c].x0 - 1.0f && x < cells[c].x1 && y > cells[c].y0 - 1.0f && y < cells[c].y1;
+            exact |= w != 1 && cells[c].exact && x > cells[c].x0 - 1.0f && x < cells[c].x1 && y > cells[c].y0 - 1.0f && y < cells[c].y1;
         covered += sw[i] != 0u;
         missed += sw[i] != 0u && got == 0u;
         extra += sw[i] == 0u && got != 0u;
         if ((exact ? got != sw[i] : !got != !sw[i]) && !bad++)
-            fprintf(stderr, "gpu coherence selftest [wide-fill]: transform-mode sprite corners: scale=%d (%u,%u) "
-                            "software=%08x vulkan=%08x\n", s_scale, i % 512u, i / 512u, (unsigned)sw[i], (unsigned)got);
+            fprintf(stderr, "gpu coherence selftest [wide-fill]: transform-mode sprite corners: w=%d scale=%d "
+                            "(%u,%u) software=%08x vulkan=%08x\n", w, s_scale, i % 512u, i / 512u, (unsigned)sw[i], (unsigned)got);
     }
-    /* The first cell's own pixels: pixel k samples texel k + 1. */
+    /* The first cell's own pixels: pixel k samples texel k + 1. Pixel (472, 103) of the fifth cell: with w 1 the
+     * texture runs over pixels 470 to 481 and 100 to 119, else from corner to corner. */
     uint32_t first = sw[0], last = sw[19u * 512u + 19u];
+    const uint32_t between = sw[103u * 512u + 472u] & 0xFFFFFFu, wanted = w == 1 ? 0x0708u : 0x0607u;
+    if (between != wanted) {
+        fprintf(stderr, "gpu coherence selftest [wide-fill]: transform-mode sprite corners: w=%d pixel (472,103) is "
+                        "%06x in ge.c, not %06x\n", w, (unsigned)between, (unsigned)wanted);
+        ok = 0;
+    }
     if (bad || !covered || (first & 0xFFFFFFu) != 0x0202u || (last & 0xFFFFFFu) != 0x1515u) {
-        fprintf(stderr, "gpu coherence selftest [wide-fill]: transform-mode sprite corners: scale=%d %u of %u pixels "
-                        "missed, %u too many, %u differ, first texel %08x, last %08x\n", s_scale, missed, covered,
+        fprintf(stderr, "gpu coherence selftest [wide-fill]: transform-mode sprite corners: w=%d scale=%d %u of %u "
+                        "pixels missed, %u too many, %u differ, first texel %08x, last %08x\n", w, s_scale, missed, covered,
                 extra, bad, (unsigned)first, (unsigned)last);
         ok = 0;
     }
     free(sw);
-    if (ok) printf("gpu coherence selftest: PASS %-22s transform-mode sprite corners, %u pixels, scale=%d\n", "wide-fill",
-                   covered, s_scale);
+    if (ok) printf("gpu coherence selftest: PASS %-22s transform-mode sprite corners, w=%d, %u pixels, scale=%d\n",
+                   "wide-fill", w, covered, s_scale);
     return ok;
 }
 
@@ -10732,7 +10748,8 @@ static int coherence_run_wide_fill(void) {
     ok &= wide_frames(&B);
     ok &= wide_zstencil(&B);
     ok &= wide_strips();
-    ok &= xform_sprite_corners();
+    ok &= xform_sprite_corners(2);
+    ok &= xform_sprite_corners(1);
     ok &= wide_present(&B);
     coherence_reset_targets();
     free(buf);
@@ -11485,6 +11502,23 @@ static int coherence_run_depth_partial_order(void) {
         const SdaStep s[5] = { held, depth, over, again, store };
         ok = sda_compare("depth-order-both-sides", s, 5) && ok;
     }
+    {   /* rows written back before, then depth drawn beside the target's pixels in the same rows: a picture of
+         * the target shows its own pixels, not the depth of the whole rows from before */
+        SdaStep all = depth, target = over, beside = depth;
+        all.zbp = beside.zbp = SDA_Z + 0x8000u;
+        all.z = 0x1111u;
+        target.x0 = target.y0 = 0;
+        target.x1 = 220;
+        target.y1 = 110;
+        beside.x0 = 300;
+        beside.y0 = 200;
+        beside.x1 = 340;
+        beside.y1 = 210;
+        beside.z = 0x2222u;
+        const SdaStep s[4] = { all, target, beside, { .fbp = SDA_C, .fmt = 3u, .zbp = 0x04190000u, .test = SDA_ALWAYS,
+                                                      .x1 = 256, .y1 = 128, .color = 0xFFFFFFFFu, .tex = inner } };
+        ok = sda_compare("depth-order-owed-columns", s, 4) && ok;
+    }
     {   /* the depth is drawn over the target's pixels: only where the CPU sees it, eight rows from its place;
          * and first, before more boxes elsewhere than the buffer remembers. A load beside the pixels then takes
          * the depth of those rows to guest VRAM. The buffer is there before the target is drawn */
@@ -11510,6 +11544,13 @@ static int coherence_run_depth_partial_order(void) {
         }
         s[8] = beside;
         ok = sda_compare("depth-order-over-forgotten", s, 9) && ok;
+        /* and the target is drawn over the depth again: those pixels are the newest, also while they are queued */
+        s[3] = over;
+        s[3].color = 0xFFFF00FFu;
+        s[3].queued = 1;
+        s[3].access = SDA_LOAD;
+        s[3].at = beside.at;
+        ok = sda_compare("depth-order-over-queued", s, 4) && ok;
     }
     {   /* a target made after the access takes the depth for the pixels it does not draw: a picture of it
          * shows them */
@@ -19213,7 +19254,7 @@ static int coherence_run_host_depth(void) {
             ok = 0;
         }
         DepthEnt *d = ok ? hd_depth() : NULL;
-        if (d) { d->guest_dirty = 1; d->owed = (SnapRect){ 0, 0, FB_W, FB_H }; }   /* the undrawn rows too */
+        if (d) { d->guest_dirty = 1; coherence_owe_columns(d); }   /* the undrawn rows too */
         ok = d && depth_readback_to_guest(d);
         uint32_t first = 0, end = 0;
         ok = ok && ge_zbuf_guest_span_bounds(0x04000000u + HD_ZBA, 512u, &first, &end);
@@ -19673,6 +19714,31 @@ static unsigned long long rof_sw_prims(void) {
     return n;
 }
 
+/* The kind "a sprite with corners off the pixel grid" in each mode, asked and not drawn. From corner to corner its
+ * first pixel, 38, samples texel 39, which is under the sprite; from edge to edge of its pixels, as in transform
+ * mode with w 1 (ge_sprite_span), it samples texel 41, beside it. */
+static int rof_ask_modes(const char *name) {
+    static const struct { int persp; float rw; int forced; const char *what; } mode[] = {
+        { 0, 1.0f, 1, "through mode" }, { 1, 1.0f, 0, "transform mode, w 1" }, { 1, 0.5f, 1, "transform mode, w 2" },
+    };
+    int ok = ge_run_list(rof_list(&k_rof[0]), 0) == 0;
+    s_ge->tex_enable = 1;
+    for (unsigned i = 0; ok && i < sizeof mode / sizeof mode[0]; i++) {
+        const float rw = mode[i].rw, q = mode[i].persp ? rw : 1.0f;
+        const GeVtx a = { .x = 38.25f, .y = 10.0f, .u = 37.25f * q, .v = 5.0f * q, .rw = rw };
+        const GeVtx b = { .x = 41.25f, .y = 60.0f, .u = 61.25f * q, .v = 55.0f * q, .rw = rw };
+        s_own_fba = UINT32_MAX;                /* a new decode: no earlier primitive's pixels */
+        const int forced = sprite_own_forced(&a, &b, mode[i].persp) == GEGPU_FALLBACK_TEXTURE;
+        if (forced == mode[i].forced) continue;
+        fprintf(stderr, "gpu coherence selftest [%s]: FAIL a sprite with corners off the pixel grid, %s: %s\n", name,
+                mode[i].what, forced ? "sent to ge.c, though its texels lie beside it"
+                                     : "kept on the GPU, though it reads its own pixels");
+        ok = 0;
+    }
+    s_own_fba = UINT32_MAX;
+    return ok;
+}
+
 static int coherence_run_rtt_own_format(void) {
     const char *name = "rtt-own-format";
     const size_t cap = 512u * FB_H * 4u;
@@ -19702,6 +19768,7 @@ static int coherence_run_rtt_own_format(void) {
             ok = 0;
         }
     }
+    if (gpu && sw && vram && !rof_ask_modes(name)) ok = 0;
     if (vram) {
         coherence_reset_targets();
         coherence_reset_depths();

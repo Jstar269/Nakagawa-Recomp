@@ -465,10 +465,12 @@ typedef struct {
     uint64_t wgen, tgen;
     uint32_t hud_zgen;                     /* batches that wrote it (Ace smooth motion, ace_hud.h) */
     uint64_t zseq;                         /* s_write_seq of the last batch that wrote depth to it */
-    /* The pixels of the batches that wrote depth to it: ever, and since guest_dirty was last set. No register
-     * gives a depth buffer's height, so the renderer keeps 272 rows; those the game never drew are not its
-     * depth, and may be another picture's bytes (#5936). */
-    SnapRect drew, owed;
+    /* The pixels of the batches that ever wrote depth to it. No register gives a depth buffer's height, so
+     * the renderer keeps 272 rows; those the game never drew are not its depth, and may be another picture's
+     * bytes (#5936). */
+    SnapRect drew;
+    struct { int16_t x0, x1; } owed[FB_H]; /* the columns drawn in each row since guest VRAM last had the row;
+                                            * read only for rows it is owed (depth_row_owed) */
     struct { SnapRect box; uint64_t seq; } last[DEPTH_BOXES];   /* the newest boxes of `drew`, each with its zseq, */
     uint64_t last_lost;                    /* and the zseq of the newest one no longer kept (depth_drawn_over) */
 } DepthEnt;
@@ -2320,7 +2322,7 @@ static int target_rows_cover_scissor(uint32_t fba, uint32_t stride, uint32_t fmt
 static Target *target_containing(uint32_t a);
 static int target_readback(Target *t);
 static int target_claim_batches(Target *t, const Batch *arr, uint32_t n, DrawBoxes *claimed);
-static void depth_note_drawn(DepthEnt *d, int y0, int y1);
+static void depth_note_drawn(DepthEnt *d, const SnapRect *box);
 static void depth_guest_rewritten(const DepthEnt *by, uint32_t first, uint32_t bytes);
 static int depth_finish_partial(uint32_t first, uint32_t bytes, const DepthEnt *except);
 static int depth_finish_under_target(const Target *t);
@@ -3976,8 +3978,7 @@ static int submit_range(Target *t, const Batch *arr, uint32_t b0, uint32_t b1, i
     if (zwrite) {
         t->dep->hud_zgen++;
         t->dep->zseq = t->cseq;
-        if (!t->dep->guest_dirty) t->dep->owed = k_snap_rect_empty;
-        depth_note_drawn(t->dep, zrect.y0, zrect.y1);
+        depth_note_drawn(t->dep, &zrect);
     }
     sr_vram_mark_renderer_pending();
     s_cnt_submit++;
@@ -4024,7 +4025,6 @@ static void target_note_batches(Target *t, const Batch *arr, uint32_t i, uint32_
     const SnapRect r = batches_drawn_rect(arr, i, j, &depth);
     if (t->dep) {
         snap_rect_union(&t->dep->drew, &depth);
-        snap_rect_union(&t->dep->owed, &depth);
         depth_note_box(t->dep, &depth);
     }
     if (!claimed->n) { target_note_drawn(t, r.x0, r.y0, r.x1, r.y1); return; }
@@ -5397,14 +5397,19 @@ static int depth_all_stale(const DepthEnt *d) {
     return y == FB_H;
 }
 
-/* The rows [y0, y1) of the image were drawn. */
-static void depth_note_drawn(DepthEnt *d, int y0, int y1) {
-    if (y0 >= y1) return;
+/* The pixels `box` of the image were drawn. */
+static void depth_note_drawn(DepthEnt *d, const SnapRect *box) {
+    if (snap_rect_empty(box)) return;
     if (!d->guest_dirty) {
         d->guest_dirty = 1;
         depth_rows_put(&d->guest_has, 0, FB_H, 1);
     }
-    depth_rows_put(&d->guest_has, y0, y1, 0);
+    for (int y = box->y0; y < box->y1; y++) {
+        const int owed = depth_row_owed(d, y);
+        if (!owed || box->x0 < d->owed[y].x0) d->owed[y].x0 = (int16_t)box->x0;
+        if (!owed || box->x1 > d->owed[y].x1) d->owed[y].x1 = (int16_t)box->x1;
+    }
+    depth_rows_put(&d->guest_has, box->y0, box->y1, 0);
     d->read_back = 0;
     s_cnt_depth_draws++;
 }
@@ -5609,9 +5614,14 @@ static int depth_readback_rows(DepthEnt *d, int y0, int y1, int cause, uint32_t 
      * queued for that target is newer, so it is drawn before the two are compared. The colour's own
      * write-back can ask for depth owed under it, and must not ask for this one again (depth_finish_partial). */
     if (!s_depth_after_colour) {
+        SnapRect owed = k_snap_rect_empty;
         uint64_t lo, hi;
         int ok = 1;
-        depth_guest_span(d, &d->owed, &lo, &hi);
+        for (int y = 0; y < FB_H; y++) {
+            const SnapRect row = { d->owed[y].x0, y, d->owed[y].x1, y + 1 };
+            if (depth_row_owed(d, y)) snap_rect_union(&owed, &row);
+        }
+        depth_guest_span(d, &owed, &lo, &hi);
         s_depth_after_colour = d;
         for (int i = 0; i < MAX_TGT && ok; i++) {
             Target *t = &s_tgts[i];
@@ -5637,10 +5647,10 @@ static int depth_readback_rows(DepthEnt *d, int y0, int y1, int cause, uint32_t 
     /* Only what was drawn: the rest of a row is what guest VRAM held when the image was loaded, and colour
      * drawn there since is newer. */
     const uint32_t width = d->zstride < FB_W ? d->zstride : FB_W;
-    const uint32_t x1 = d->owed.x1 < (int)width ? (uint32_t)d->owed.x1 : width;
     for (int y = y0; y < y1; y++) {
         if (!depth_row_owed(d, y)) continue;
-        for (uint32_t x = (uint32_t)d->owed.x0; x < x1; x++) {
+        const uint32_t x1 = (uint32_t)d->owed[y].x1 < width ? (uint32_t)d->owed[y].x1 : width;
+        for (uint32_t x = (uint32_t)d->owed[y].x0; x < x1; x++) {
             uint32_t linear = ((uint32_t)y * d->zstride + x) * 2u;
             uint32_t addr = 0x04000000u + ((d->zba + linear) ^ 0x2040u);
             uint16_t value = depth_texel(s_xfer_map, (size_t)(y - y0) * readback_row_step() * SCL_W +
