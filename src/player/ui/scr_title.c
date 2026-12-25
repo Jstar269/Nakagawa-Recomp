@@ -946,10 +946,11 @@ PlayerUiAction player_ui_screen_title(NkUi *ui,
                 nk_ui_end_container(ui);
             }
             /* Local play (#4085): while this game hosts the room, the page says so and names the
-               address the others join, in the brand blue; it is a fact, not a control. */
+               address the others join, in the brand blue; it is a fact, not a control. What keeps
+               the others out has the warning colour, as on the Online play page. */
             if (model->local_play_line != NULL && model->local_play_line[0] != '\0') {
                 nk_ui_text_role(ui, TITLE_ID_LOCAL_PLAY, model->local_play_line, NK_UI_TYPE_BODY_S,
-                                theme->accent_dark);
+                                model->local_play_line_blocked ? theme->warning : theme->accent_dark);
             }
             /* How many people play this game online now (#5842). */
             if (model->online_players > 0u) {

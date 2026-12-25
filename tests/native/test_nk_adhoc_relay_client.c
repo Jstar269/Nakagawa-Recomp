@@ -2,7 +2,8 @@
 /* Copyright (C) 2026 the Nakagawa Recomp authors */
 /* In-process TCP loopback test for NkAdhocRelayClient: starts an ephemeral 127.0.0.1 test server
  * speaking aemu_postoffice lobby + data relay frames, verifies two clients meet, exchange PDP
- * and PTP traffic, consume canned CHAT frames cleanly, and fail closed on bad server frames. */
+ * and PTP traffic, consume canned CHAT frames cleanly, and fail closed on bad server frames, and
+ * that three keep the room rule (#4952). */
 
 #ifndef _WIN32
 #  ifndef _POSIX_C_SOURCE
@@ -192,6 +193,9 @@ typedef struct TestServer {
     uint8_t active_group[8];
     int group_exists;
     int ping_count;
+    int cuts_names;   /* keeps a nickname up to its zero byte, as aemu_postoffice's lobby does */
+    int hold_bssid;   /* a join's last packet is left for the test to send */
+    int stray_leaves; /* a leave from outside a group, for which PPSSPP's server logs out */
 } TestServer;
 
 static bool t_send_all(TSock fd, const uint8_t *buf, size_t n) {
@@ -253,6 +257,11 @@ static void srv_destroy(TestServer *s) {
     t_close(s->data_listen);
     for (int i = 0; i < 8; i++) t_close(s->peers[i].fd);
     for (int i = 0; i < MAX_SRV_CONNS; i++) t_close(s->conns[i].fd);
+}
+
+static void srv_cut_name(LobbyPeer *p) {
+    const char *end = memchr(p->nick, 0, sizeof p->nick);
+    if (end) memset(p->nick + (end - p->nick), 0, sizeof p->nick - (size_t)(end - p->nick));
 }
 
 static void srv_send_s2c_connect(LobbyPeer *to, const LobbyPeer *about) {
@@ -348,13 +357,18 @@ static void srv_pump(TestServer *s) {
                 for (int j = 0; j < 8; j++) {
                     if (s->peers[j].active && s->peers[j].in_group &&
                         memcmp(s->peers[j].group, p->group, 8) == 0) {
+                        if (s->cuts_names) {
+                            srv_cut_name(p);
+                            srv_cut_name(&s->peers[j]);
+                        }
                         srv_send_s2c_connect(p, &s->peers[j]);
                         srv_send_s2c_connect(&s->peers[j], p);
                     }
                 }
                 p->in_group = 1;
-                srv_send_s2c_bssid(p, s->group_bssid);
+                if (!s->hold_bssid) srv_send_s2c_bssid(p, s->group_bssid);
             } else if (op == 0x03u) {
+                if (!p->in_group) s->stray_leaves++;
                 if (p->in_group) {
                     p->in_group = 0;
                     for (int j = 0; j < 8; j++) {
@@ -704,6 +718,437 @@ static void test_name_mark(void) {
     srv_destroy(&srv);
 }
 
+/* ---- the room rule (#4952) ------------------------------------------------------------------ */
+
+static const uint8_t k_room[8] = {'F', 'A', 'I', 'R', '0', '0', '1', 0};
+static const NkRoomTag k_ours = {{1, 1, 1, 1, 1, 1, 1, 1}};
+static const NkRoomTag k_newer = {{2, 2, 2, 2, 2, 2, 2, 2}};
+static const NkRoomTag k_no_build = {{0}};
+
+/* The server and three players in one room of it, each with what it has heard. */
+typedef struct Trio {
+    TestServer srv;
+    NkAdhocRelayClient *c[3];
+    NkAdhocTransport *t[3];
+    uint8_t mac[3][6];
+    NkLobbyEvent ev[3][32];
+    size_t n[3];
+    int pdp[3];
+} Trio;
+
+static void trio_spin(Trio *r) {
+    for (int step = 0; step < 30; step++) {
+        srv_pump(&r->srv);
+        for (int i = 0; i < 3 && r->t[i]; i++)
+            r->n[i] += r->t[i]->ops->take_events(r->t[i], r->ev[i] + r->n[i], 32u - r->n[i]);
+        if (step % 10 == 9) test_sleep_ms(1u);
+    }
+}
+
+/* Logs three players in; a NULL tag is a PSP, PPSSPP or an older Nakagawa. "Play with PSP and PPSSPP
+ * players" is off for player i when bit i of only_tagged is set, and its tag stays unsent, as its
+ * player has not agreed to it, when bit i of unsent is. */
+static Trio *trio_start_choice(const NkRoomTag *a, const NkRoomTag *b, const NkRoomTag *c, unsigned only_tagged,
+                               unsigned unsent) {
+    static const char *const names[3] = {"PlayerA", "PlayerB", "PlayerC"};
+    const NkRoomTag *const tags[3] = {a, b, c};
+    Trio *r = calloc(1u, sizeof *r);
+    if (!r) abort();
+    srv_init(&r->srv);
+    const NkAdhocRelayConfig cfg = {"127.0.0.1", r->srv.lobby_port, r->srv.data_port, NK_RELAY_PORT_OFFSET};
+    for (int i = 0; i < 3; i++) {
+        const uint8_t mac[6] = {0x02, 0xaa, 0xbb, 0xcc, 0xee, (uint8_t)(i + 1)};
+        memcpy(r->mac[i], mac, 6u);
+        r->c[i] = nk_relay_client_create(&cfg);
+        r->t[i] = nk_relay_client_transport(r->c[i]);
+        nk_relay_client_set_room_tag(r->c[i], tags[i], !(unsent & (1u << i)), !(only_tagged & (1u << i)));
+        CHECK(r->t[i]->ops->login(r->t[i], mac, names[i], "ULUS10391") == NK_NET_OK, "%s logs in", names[i]);
+        r->pdp[i] = r->t[i]->ops->pdp_open(r->t[i], 0x1000u);
+        trio_spin(r);
+    }
+    return r;
+}
+
+static Trio *trio_start(const NkRoomTag *a, const NkRoomTag *b, const NkRoomTag *c) {
+    return trio_start_choice(a, b, c, 0u, 0u);
+}
+
+static void trio_stop(Trio *r) {
+    CHECK(r->srv.stray_leaves == 0, "no leave reached the server from outside a room (%d)", r->srv.stray_leaves);
+    for (int i = 0; i < 3; i++) nk_relay_client_destroy(r->c[i]);
+    srv_destroy(&r->srv);
+    free(r);
+}
+
+static void trio_join(Trio *r, int who) {
+    for (int i = 0; i < 3; i++) r->n[i] = 0u;
+    CHECK(r->t[who]->ops->connect(r->t[who], k_room) == NK_NET_OK, "player %d asks for the room", who);
+    trio_spin(r);
+}
+
+static bool trio_heard(const Trio *r, int who, NkLobbyOpcode kind, int about) {
+    for (size_t i = 0u; i < r->n[who]; i++)
+        if (r->ev[who][i].kind == kind && (kind != NK_LOBBY_CONNECT || memcmp(r->ev[who][i].mac, r->mac[about], 6u) == 0))
+            return true;
+    return false;
+}
+
+/* The player is in, heard of exactly `members` players before the room's BSSID, and is told `why`
+ * another one there is hidden. */
+static bool trio_in_hiding(const Trio *r, int who, size_t members, NkRoomMismatch why) {
+    return r->n[who] == members + 1u && r->ev[who][members].kind == NK_LOBBY_CONNECT_BSSID &&
+           r->ev[who][members].hidden == why && r->srv.peers[who].in_group;
+}
+
+static bool trio_in(const Trio *r, int who, size_t members) {
+    return trio_in_hiding(r, who, members, NK_ROOM_MATCH);
+}
+
+static bool trio_data(Trio *r, int from, int to) {
+    uint8_t mac[6], buf[8];
+    uint16_t port;
+    uint32_t len = 0u;
+    CHECK(r->t[from]->ops->pdp_send(r->t[from], r->pdp[from], r->mac[to], 0x1000u, "data", 4u) == NK_NET_OK,
+          "a datagram is sent");
+    trio_spin(r);
+    return r->t[to]->ops->pdp_recv(r->t[to], r->pdp[to], mac, &port, buf, sizeof buf, &len) == NK_NET_OK && len == 4u;
+}
+
+/* No datagram and no stream passes between the two, whoever starts. */
+static bool trio_apart(Trio *r, int a, int b) {
+    bool apart = !trio_data(r, a, b) && !trio_data(r, b, a);
+    for (int turn = 0; turn < 2; turn++) {
+        const int from = turn ? b : a, to = turn ? a : b;
+        const int listener = r->t[to]->ops->ptp_listen(r->t[to], 0x2000u, 2);
+        const int stream = r->t[from]->ops->ptp_open(r->t[from], 0u, r->mac[to], 0x2000u);
+        trio_spin(r);
+        if (r->t[to]->ops->ptp_accept_pending(r->t[to], listener)) apart = false;
+        if (stream >= 0) r->t[from]->ops->ptp_close(r->t[from], stream);
+        r->t[to]->ops->ptp_close(r->t[to], listener);
+        trio_spin(r);
+    }
+    return apart;
+}
+
+static void test_room_rule_hides_who_does_not_match(void) {
+    Trio *r = trio_start(&k_ours, &k_ours, &k_ours);
+    trio_join(r, 0);
+    CHECK(trio_in(r, 0, 0u), "the first player makes the room");
+    trio_join(r, 1);
+    CHECK(trio_in(r, 1, 1u) && trio_heard(r, 0, NK_LOBBY_CONNECT, 1), "a matching one joins, and both hear");
+    trio_join(r, 2);
+    CHECK(trio_in(r, 2, 2u) && trio_heard(r, 0, NK_LOBBY_CONNECT, 2) && trio_heard(r, 1, NK_LOBBY_CONNECT, 2),
+          "and a third");
+    CHECK(trio_data(r, 0, 1) && trio_data(r, 1, 2) && trio_data(r, 2, 0), "their data passes");
+    CHECK(!trio_apart(r, 0, 1), "and their streams");
+    trio_stop(r);
+
+    static const struct { const NkRoomTag *room, *later; const char *what; } cases[] = {
+        {&k_ours, &k_newer, "another build"},
+        {&k_newer, &k_ours, "another build there"},
+        {&k_ours, &k_no_build, "a build not known"},
+    };
+    for (size_t i = 0u; i < sizeof cases / sizeof cases[0]; i++) {
+        const char *const what = cases[i].what;
+        /* Player C is like A: the room goes on, with the other one in it. */
+        r = trio_start(cases[i].room, cases[i].later, cases[i].room);
+        trio_join(r, 0);
+        trio_join(r, 1);
+        CHECK(trio_in_hiding(r, 1, 0u, NK_ROOM_OTHER_BUILD), "%s: the later player reads why, and hears of nobody", what);
+        CHECK(r->n[0] == 0u, "%s: the player in the room hears nothing", what);
+        CHECK(trio_apart(r, 0, 1), "%s: no data passes", what);
+        trio_join(r, 2);
+        CHECK(trio_in_hiding(r, 2, 1u, NK_ROOM_OTHER_BUILD) && trio_heard(r, 2, NK_LOBBY_CONNECT, 0) &&
+                  r->n[0] == 1u && trio_heard(r, 0, NK_LOBBY_CONNECT, 2) && trio_data(r, 0, 2) && trio_data(r, 2, 0),
+              "%s: a matching player joins the first one all the same", what);
+        for (int p = 0; p < 3; p++) r->n[p] = 0u;
+        CHECK(r->t[1]->ops->disconnect(r->t[1]) == NK_NET_OK, "%s: the other one leaves", what);
+        trio_spin(r);
+        CHECK(r->n[0] == 0u && r->n[2] == 0u && trio_data(r, 0, 2), "%s: which nobody hears", what);
+        trio_join(r, 1);
+        CHECK(trio_in_hiding(r, 1, 0u, NK_ROOM_OTHER_BUILD) && r->n[0] == 0u && r->n[2] == 0u,
+              "%s: coming again changes nothing", what);
+        trio_stop(r);
+    }
+}
+
+/* "Play with PSP and PPSSPP players", on and off, with a matching, a mismatched and an untagged player,
+ * whoever was in the room first. */
+static void test_room_rule_cross_play(void) {
+    static const struct { const NkRoomTag *own, *other; bool cross_play; NkRoomMismatch why; const char *what; } cases[] = {
+        {&k_ours, &k_ours, true, NK_ROOM_MATCH, "on, the same build"},
+        {&k_ours, &k_newer, true, NK_ROOM_OTHER_BUILD, "on, another build"},
+        {&k_ours, NULL, true, NK_ROOM_MATCH, "on, no tag"},
+        {&k_ours, &k_ours, false, NK_ROOM_MATCH, "off, the same build"},
+        {&k_ours, &k_newer, false, NK_ROOM_OTHER_BUILD, "off, another build"},
+        {&k_ours, NULL, false, NK_ROOM_TAGGED_ONLY, "off, no tag"},
+        {NULL, NULL, false, NK_ROOM_TAGGED_ONLY, "off, no build of its own, no tag"},
+    };
+    for (size_t i = 0u; i < sizeof cases / sizeof cases[0]; i++) {
+        for (int first = 0; first < 2; first++) {
+            const bool fits = cases[i].why == NK_ROOM_MATCH;
+            Trio *r = trio_start_choice(cases[i].own, cases[i].other, NULL, cases[i].cross_play ? 0u : 1u, 0u);
+            trio_join(r, first ? 0 : 1);
+            trio_join(r, first ? 1 : 0);
+            if (first) CHECK(r->n[0] == (fits ? 1u : 0u), "%s: the player in the room", cases[i].what);
+            else CHECK(trio_in_hiding(r, 0, fits ? 1u : 0u, cases[i].why), "%s: the player who comes", cases[i].what);
+            CHECK(trio_apart(r, 0, 1) == !fits, "%s: their data", cases[i].what);
+            trio_stop(r);
+        }
+    }
+
+    /* The choice is each player's own: C plays with A alone, while A plays with both. */
+    Trio *r = trio_start_choice(&k_ours, NULL, &k_ours, 4u, 0u);
+    trio_join(r, 0);
+    trio_join(r, 1);
+    trio_join(r, 2);
+    CHECK(trio_in_hiding(r, 2, 1u, NK_ROOM_TAGGED_ONLY) && trio_heard(r, 2, NK_LOBBY_CONNECT, 0),
+          "with the switch off it sees the matching player and not the one with no tag");
+    CHECK(trio_data(r, 2, 0) && trio_data(r, 0, 1) && trio_data(r, 1, 0) && trio_apart(r, 1, 2),
+          "and the other two still play together");
+    trio_stop(r);
+}
+
+/* A player who has not agreed to the tag, one of v0.1.0 say: the server gets the login of v0.1.0, byte for
+ * byte, and the player meets who a player of v0.1.0 meets. With the switch off its own build is still
+ * compared, on the device alone. */
+static void test_room_rule_tag_not_sent(void) {
+    Trio *r = trio_start_choice(&k_ours, NULL, &k_newer, 0u, 1u);
+    for (int i = 0; i < 3; i++) {
+        char field[128] = {0};
+        memcpy(field, i == 0 ? "PlayerA" : i == 1 ? "PlayerB" : "PlayerC", 7u);
+        if (i == 2) nk_room_tag_put((uint8_t *)field, &k_newer);
+        CHECK(memcmp(r->srv.peers[i].nick, field, sizeof field) == 0,
+              "the server gets the name, zeros after it, and the tag of the player who agreed alone");
+    }
+    trio_join(r, 0);
+    trio_join(r, 1);
+    trio_join(r, 2);
+    CHECK(trio_in(r, 2, 2u) && !trio_apart(r, 0, 1) && !trio_apart(r, 0, 2) && !trio_apart(r, 1, 2),
+          "it plays with a PSP and with another build");
+    trio_stop(r);
+
+    /* A sends no tag and has the switch off; B sends the same build, C another. */
+    r = trio_start_choice(&k_ours, &k_ours, &k_newer, 1u, 1u);
+    trio_join(r, 1);
+    trio_join(r, 2);
+    trio_join(r, 0);
+    CHECK(trio_in_hiding(r, 0, 1u, NK_ROOM_OTHER_BUILD) && trio_heard(r, 0, NK_LOBBY_CONNECT, 1),
+          "with the switch off it sees the player of its own build alone");
+    CHECK(trio_data(r, 0, 1) && trio_data(r, 1, 0) && !trio_data(r, 2, 0), "and hears no other");
+    trio_stop(r);
+}
+
+/* Two joins at once have the server's order: both have the room, and the later one reads why. */
+static void test_room_rule_two_joins_at_once(void) {
+    Trio *r = trio_start(&k_ours, &k_newer, &k_ours);
+    CHECK(r->t[1]->ops->connect(r->t[1], k_room) == NK_NET_OK && r->t[2]->ops->connect(r->t[2], k_room) == NK_NET_OK,
+          "two players who do not match ask at once");
+    r->n[1] = r->n[2] = 0u;
+    trio_spin(r);
+    CHECK((trio_in(r, 1, 0u) && trio_in_hiding(r, 2, 0u, NK_ROOM_OTHER_BUILD)) ||
+              (trio_in(r, 2, 0u) && trio_in_hiding(r, 1, 0u, NK_ROOM_OTHER_BUILD)),
+          "both are in, and exactly one is told");
+    CHECK(trio_apart(r, 1, 2), "and they do not meet");
+    trio_stop(r);
+}
+
+/* What reaches a joiner before its join is answered waits for the names, and is then judged. */
+static void test_room_rule_data_waits_for_the_answer(void) {
+    for (int match = 0; match < 2; match++) {
+        /* A plain member, which writes at once; the joiner's own switch decides. */
+        Trio *r = trio_start_choice(NULL, &k_ours, NULL, match ? 0u : 2u, 0u);
+        trio_join(r, 0);
+        r->srv.hold_bssid = 1;
+        CHECK(r->t[1]->ops->connect(r->t[1], k_room) == NK_NET_OK, "the join is sent");
+        trio_spin(r);
+        CHECK(!trio_data(r, 0, 1), "a member's datagram waits");
+        r->srv.hold_bssid = 0;
+        srv_send_s2c_bssid(&r->srv.peers[1], r->srv.group_bssid);
+        trio_spin(r);
+        uint8_t mac[6], buf[8];
+        uint16_t port;
+        uint32_t len = 0u;
+        const int got = r->t[1]->ops->pdp_recv(r->t[1], r->pdp[1], mac, &port, buf, sizeof buf, &len);
+        if (match) CHECK(got == NK_NET_OK && len == 4u, "in the room it arrives");
+        else CHECK(got == NK_NET_AGAIN, "from a hidden player it is dropped");
+        /* A player the lobby has not named, though it knows the address. */
+        CHECK(!trio_data(r, 2, 1), "one from outside the room never arrives");
+        trio_stop(r);
+    }
+}
+
+/* Nor is a stream connect accepted, or refused, before the join is answered. */
+static void test_room_rule_streams_wait_for_the_answer(void) {
+    for (int match = 0; match < 2; match++) {
+        Trio *r = trio_start_choice(NULL, &k_ours, NULL, match ? 0u : 2u, 0u);
+        trio_join(r, 0);
+        const int listener = r->t[1]->ops->ptp_listen(r->t[1], 0x2000u, 2);
+        r->srv.hold_bssid = 1;
+        CHECK(listener >= 0 && r->t[1]->ops->connect(r->t[1], k_room) == NK_NET_OK, "the join is sent");
+        trio_spin(r);
+        CHECK(r->t[0]->ops->ptp_open(r->t[0], 0x2001u, r->mac[1], 0x2000u) >= 0, "a member opens a stream to the joiner");
+        trio_spin(r);
+        CHECK(!r->t[1]->ops->ptp_accept_pending(r->t[1], listener), "it waits");
+        r->srv.hold_bssid = 0;
+        srv_send_s2c_bssid(&r->srv.peers[1], r->srv.group_bssid);
+        trio_spin(r);
+        CHECK(r->t[1]->ops->ptp_accept_pending(r->t[1], listener) == (match != 0),
+              "it is there to accept only from a player who matches");
+        trio_stop(r);
+    }
+}
+
+/* A join given up before its answer tells nothing, and the one after it does. */
+static void test_room_rule_join_given_up(void) {
+    Trio *r = trio_start(&k_ours, &k_newer, &k_ours);
+    trio_join(r, 0);
+    CHECK(r->t[1]->ops->connect(r->t[1], k_room) == NK_NET_OK && r->t[1]->ops->disconnect(r->t[1]) == NK_NET_OK &&
+              r->t[1]->ops->connect(r->t[1], k_room) == NK_NET_OK, "a join, its leave and a join");
+    r->n[0] = r->n[1] = 0u;
+    trio_spin(r);
+    /* The first answer is the caller's to drop, as before (hle_network.c counts it). */
+    CHECK(r->n[1] == 2u && r->ev[1][0].kind == NK_LOBBY_CONNECT_BSSID && r->ev[1][0].hidden == NK_ROOM_MATCH &&
+              r->ev[1][1].kind == NK_LOBBY_CONNECT_BSSID && r->ev[1][1].hidden == NK_ROOM_OTHER_BUILD,
+          "the second answer says why");
+    CHECK(r->srv.peers[1].in_group && r->n[0] == 0u, "the player is in, and the other heard nothing");
+    trio_stop(r);
+}
+
+/* A tag counts from the next login, and who comes back is the later player. */
+static void test_room_rule_reconnect(void) {
+    Trio *r = trio_start(&k_ours, &k_newer, &k_ours);
+    trio_join(r, 0);
+    trio_join(r, 1);
+    CHECK(trio_in_hiding(r, 1, 0u, NK_ROOM_OTHER_BUILD), "another build does not match");
+    r->t[1]->ops->logout(r->t[1]);
+    trio_spin(r);
+    nk_relay_client_set_room_tag(r->c[1], &k_ours, true, true);
+    CHECK(r->t[1]->ops->login(r->t[1], r->mac[1], "PlayerB", "ULUS10391") == NK_NET_OK, "logged in again");
+    r->pdp[1] = r->t[1]->ops->pdp_open(r->t[1], 0x1000u);
+    trio_spin(r);
+    trio_join(r, 1);
+    CHECK(trio_in(r, 1, 1u) && trio_heard(r, 0, NK_LOBBY_CONNECT, 1) && trio_data(r, 1, 0) && trio_data(r, 0, 1),
+          "with the same build the two play");
+    /* The room's maker drops out and returns with another build: now it is the later one. */
+    r->t[0]->ops->logout(r->t[0]);
+    trio_spin(r);
+    CHECK(trio_heard(r, 1, NK_LOBBY_DISCONNECT, 0), "a visible player's leave is heard");
+    nk_relay_client_set_room_tag(r->c[0], &k_newer, true, true);
+    CHECK(r->t[0]->ops->login(r->t[0], r->mac[0], "PlayerA", "ULUS10391") == NK_NET_OK, "the maker is back");
+    r->pdp[0] = r->t[0]->ops->pdp_open(r->t[0], 0x1000u);
+    trio_spin(r);
+    trio_join(r, 0);
+    CHECK(trio_in_hiding(r, 0, 0u, NK_ROOM_OTHER_BUILD) && r->n[1] == 0u && trio_apart(r, 0, 1),
+          "and is hidden, though its address was a player's before");
+    trio_stop(r);
+}
+
+/* A PPSSPP server names players by IP address, so two at one address share a peer id. A leave of the
+ * hidden one must not take the visible one along, nor open the hidden one's traffic. */
+static void test_room_rule_shared_peer_id(void) {
+    Trio *r = trio_start(&k_ours, &k_ours, &k_newer);
+    trio_join(r, 0);
+    trio_join(r, 1);
+    CHECK(trio_in(r, 1, 1u), "two players who match");
+    LobbyPeer *const to = &r->srv.peers[1];
+    LobbyPeer other = r->srv.peers[0];
+    const uint32_t id = other.peer_id;
+    memcpy(other.mac, r->mac[2], 6u);
+    nk_room_tag_put((uint8_t *)other.nick, &k_newer);
+    for (int i = 0; i < 3; i++) r->n[i] = 0u;
+    srv_send_s2c_connect(to, &other);
+    srv_send_s2c_disconnect(to, id);
+    trio_spin(r);
+    CHECK(r->n[1] == 0u && trio_data(r, 0, 1) && !trio_data(r, 2, 1), "the hidden one came and went");
+    srv_send_s2c_disconnect(to, id);
+    trio_spin(r);
+    CHECK(r->n[1] == 1u && r->ev[1][0].kind == NK_LOBBY_DISCONNECT && r->ev[1][0].peer_id == id,
+          "the next leave is the visible one's");
+
+    /* The visible one's leave was taken for the hidden one's, and it returns with another build: the
+     * game hears that the player it still lists is gone. */
+    other = r->srv.peers[0];
+    srv_send_s2c_connect(to, &other);
+    trio_spin(r);
+    r->n[1] = 0u;
+    nk_room_tag_put((uint8_t *)other.nick, &k_newer);
+    other.peer_id = id + 50u;
+    srv_send_s2c_connect(to, &other);
+    trio_spin(r);
+    CHECK(r->n[1] == 1u && r->ev[1][0].kind == NK_LOBBY_DISCONNECT && r->ev[1][0].peer_id == id && !trio_data(r, 0, 1),
+          "a visible player who comes back with another build is gone for the game");
+    trio_stop(r);
+}
+
+/* aemu_postoffice's own lobby keeps the nickname up to its zero byte, so every player reads as one
+ * with no tag: all play together while the switch is on, whatever their build, and nobody with one
+ * whose switch is off. */
+static void test_room_rule_server_that_cuts_the_field(void) {
+    Trio *r = trio_start_choice(&k_ours, &k_newer, &k_ours, 4u, 0u);
+    r->srv.cuts_names = 1;
+    trio_join(r, 0);
+    trio_join(r, 1);
+    CHECK(trio_in(r, 1, 1u) && trio_heard(r, 0, NK_LOBBY_CONNECT, 1), "games of two builds meet: nobody can tell");
+    trio_join(r, 2);
+    CHECK(trio_in_hiding(r, 2, 0u, NK_ROOM_TAGGED_ONLY), "with the switch off a game sees nobody");
+    trio_stop(r);
+}
+
+/* The client remembers 64 players of a room. One who has left makes room for the next, not one who still
+ * plays. */
+static void test_room_rule_many_come_and_go(void) {
+    Trio *r = trio_start(&k_newer, &k_newer, &k_newer);
+    trio_join(r, 0);
+    trio_join(r, 1);
+    LobbyPeer crowd;
+    memset(&crowd, 0, sizeof crowd);
+    memcpy(crowd.nick, "Crowd", 6u);
+    memcpy(crowd.mac, r->mac[0], 6u);
+    nk_room_tag_put((uint8_t *)crowd.nick, &k_newer);
+    for (unsigned i = 0u; i < 70u; i++) {
+        crowd.mac[4] = (uint8_t)i;
+        crowd.peer_id = 1000u + i;
+        srv_send_s2c_connect(&r->srv.peers[0], &crowd);
+        srv_send_s2c_disconnect(&r->srv.peers[0], crowd.peer_id);
+        r->n[0] = 0u;
+        if (i % 8u == 7u) trio_spin(r);
+    }
+    trio_spin(r);
+    CHECK(trio_data(r, 1, 0) && trio_data(r, 0, 1), "the player who was there before them is still heard");
+    trio_stop(r);
+}
+
+/* More members than the event queue and the client's list hold: every name is still judged, and hidden
+ * ones never cost a visible one its place. */
+static void test_room_rule_crowded_room(void) {
+    Trio *r = trio_start(&k_ours, &k_ours, &k_ours);
+    trio_join(r, 0);
+    LobbyPeer member;
+    memset(&member, 0, sizeof member);
+    memcpy(member.nick, "Crowd", 6u);
+    memcpy(member.mac, r->mac[0], 6u);
+    nk_room_tag_put((uint8_t *)member.nick, &k_newer);
+    r->srv.hold_bssid = 1;
+    CHECK(r->t[1]->ops->connect(r->t[1], k_room) == NK_NET_OK, "the join is sent");
+    r->n[1] = 0u;
+    trio_spin(r);
+    for (unsigned i = 0u; i < 200u; i++) {
+        member.mac[4] = (uint8_t)i;
+        member.peer_id = 1000u + i;
+        if (i == 100u) memcpy(member.mac, r->mac[2], 6u); /* player C, whose tag they carry here */
+        srv_send_s2c_connect(&r->srv.peers[1], &member);
+        member.mac[5] = 0x77u;
+    }
+    r->srv.hold_bssid = 0;
+    srv_send_s2c_bssid(&r->srv.peers[1], r->srv.group_bssid);
+    for (int step = 0; step < 3; step++) trio_spin(r);
+    CHECK(trio_in_hiding(r, 1, 1u, NK_ROOM_OTHER_BUILD) && r->t[1]->ops->events_dropped(r->t[1]) == 0u,
+          "of 201 members it hears of the one who matches");
+    CHECK(trio_data(r, 0, 1) && trio_data(r, 1, 0) && !trio_data(r, 2, 1), "and plays with that one alone");
+    trio_stop(r);
+}
+
 static void test_bad_server_frames_fail_closed(void) {
     NkAdhocRelayConfig bad = {"", 0, 0, NK_RELAY_PORT_OFFSET};
     CHECK(nk_relay_client_create(&bad) == NULL, "empty host rejected");
@@ -927,7 +1372,11 @@ static void test_login_refusal(bool in_group) {
         uint8_t bssid[NK_LOBBY_S2C_CONNECT_BSSID_SIZE] = {NK_LOBBY_CONNECT_BSSID, 2, 0, 0, 0, 0, 1};
         uint8_t no[NK_LOBBY_S2C_CHAT_SIZE];
         (void)nk_lobby_login_refusal(no, NK_LOBBY_REFUSED_SAME_ADDRESS);
-        if (in_group) t_send_all(lobby, bssid, sizeof bssid);
+        if (in_group) {
+            const uint8_t group[NK_RELAY_GROUP_LEN] = "ROOM";
+            CHECK(t->ops->connect(t, group) == NK_NET_OK, "%s: asked for the room", what);
+            t_send_all(lobby, bssid, sizeof bssid);
+        }
         t_send_all(lobby, no, sizeof no);
         for (int i = 0; i < 20; i++) {
             t->ops->pump(t);
@@ -1873,6 +2322,18 @@ int main(void) {
 #endif
     test_two_clients_loopback();
     test_name_mark();
+    test_room_rule_hides_who_does_not_match();
+    test_room_rule_cross_play();
+    test_room_rule_tag_not_sent();
+    test_room_rule_two_joins_at_once();
+    test_room_rule_data_waits_for_the_answer();
+    test_room_rule_streams_wait_for_the_answer();
+    test_room_rule_join_given_up();
+    test_room_rule_reconnect();
+    test_room_rule_shared_peer_id();
+    test_room_rule_server_that_cuts_the_field();
+    test_room_rule_crowded_room();
+    test_room_rule_many_come_and_go();
     test_bad_server_frames_fail_closed();
     test_close_sends_what_waits(CLOSE_PDP);
     test_close_sends_what_waits(CLOSE_PTP);

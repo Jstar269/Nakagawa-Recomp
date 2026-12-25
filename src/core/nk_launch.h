@@ -133,6 +133,12 @@ typedef struct {
        never Local play, whose room's address is online_play_server too. Always exported as
        SR_ADHOC_NAME_MARK, 0 unless online play is on for the launch. */
     bool online_play_name_mark;
+    /* Whether the game sees PSP and PPSSPP players, online and in Local play (#4952): on as
+       prepare_session leaves it. Exported as SR_ADHOC_CROSS_PLAY, empty while online_play is off. */
+    bool adhoc_cross_play;
+    /* Whether the login may name the game's build (the room tag, #4952), as the answered card says.
+       Always exported as SR_ADHOC_ROOM_TAG, 0 unless online_play is on for the launch. */
+    bool adhoc_room_tag;
     /* Local play (#4085): when this device hosts, its address and subnet prefix
        ("192.168.1.20/24"), and online_play_server is that address. Always exported as
        SR_LOCAL_PLAY_HOST, empty unless online play is on for this launch and the address is

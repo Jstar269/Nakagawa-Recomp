@@ -1145,6 +1145,7 @@ typedef struct {
     char logic_60[16];
     char acceptance_frames[16];
     char claims[1024];  /* SR_SAVES_CLAIMS, "<unset>" when the launch named none (#2744) */
+    char room_build[32]; /* SR_ADHOC_BUILD (#4952) */
     bool marker_present;
     bool valid;
 } RepeatLaunchReport;
@@ -1182,6 +1183,8 @@ static RepeatLaunchReport read_repeat_launch_report(const char *path) {
             copy_report_value(report.logic_60, sizeof(report.logic_60), line + 9);
         } else if (strncmp(line, "CLAIMS=", 7) == 0) {
             copy_report_value(report.claims, sizeof(report.claims), line + 7);
+        } else if (strncmp(line, "ROOM_BUILD=", 11) == 0) {
+            copy_report_value(report.room_build, sizeof(report.room_build), line + 11);
         } else if (strncmp(line, "ACCEPTANCE_FRAMES=", 18) == 0) {
             copy_report_value(report.acceptance_frames, sizeof(report.acceptance_frames), line + 18);
         } else if (strcmp(line, "MARKER_PRESENT=1") == 0) {
@@ -2436,6 +2439,8 @@ static int repeat_launch_child_mode(void) {
                            ace ? ace : "<unset>", logic_60 ? logic_60 : "<unset>",
                            acceptance_frames ? acceptance_frames : "<unset>",
                            claims && *claims ? claims : "<unset>") >= 0;
+        const char *room_build = getenv("SR_ADHOC_BUILD");
+        ok = ok && fprintf(report, "ROOM_BUILD=%s\n", room_build ? room_build : "<unset>") >= 0;
     }
     if (fclose(report) != 0) ok = 0;
     if (!ok || nk_rename_utf8(pending_report, report_path) != 0) {
@@ -4424,6 +4429,67 @@ static void test_local_play_asks_for_the_network(void) {
     assert(player_app_local_play_blocked_text(NULL) == NULL);
     free(app);
     printf("[PLAYER_STATE_TEST] Local play asks for the home network at TURN ON only PASS\n");
+}
+
+/* #5103: Android 17 blocks Online play's TCP to a relay on the home network as it blocks Local
+ * play's. TURN ON for such a server asks the host, and while the host refuses, Online play says
+ * what is missing and stays on. A server on the internet asks nothing.
+ *
+ * Failing before: only Local play asked, so Online play read "on" while every connection to a
+ * home-network relay timed out. */
+static void test_online_play_asks_for_the_home_network(void) {
+    static const struct { const char *server; bool home; } servers[] = {
+        {"192.168.1.20", true}, {"192.168.1.20:40000,40001", true}, {"10.0.0.5", true},
+        {"172.16.0.1", true}, {"172.31.255.254", true}, {"169.254.3.4", true},
+        {"100.64.0.1", true}, {"100.127.255.254", true},
+        {"relay-box.local", true}, {"Relay-Box.LOCAL:27312", true}, {"relay-box", true},
+        {"172.15.0.1", false}, {"172.32.0.1", false}, {"192.169.1.1", false}, {"11.0.0.1", false},
+        {"100.63.255.255", false}, {"100.128.0.1", false}, {"8.8.8.8", false},
+        {"127.0.0.1", false}, {"localhost", false}, {"local.example.org", false},
+        {"relay.notlocal", false}, {"socom.cc", false},
+    };
+    printf("[PLAYER_STATE_TEST] Subtest: Online play asks for the home network its server is on\n");
+    PlayerApp *app = (PlayerApp *)calloc(1, sizeof(PlayerApp));
+    assert(app != NULL);
+    player_app_init(app);
+    app->settings_path[0] = '\0';
+    assert(!player_app_uses_local_network(NULL));
+    assert(!player_app_uses_local_network(&app->settings));
+    for (size_t i = 0u; i < sizeof(servers) / sizeof(servers[0]); ++i) {
+        const bool home = servers[i].home;
+        printf("[PLAYER_STATE_TEST]   %s\n", servers[i].server);
+        /* The card and NOT NOW ask nothing; TURN ON asks once, for a home-network server only. */
+        assert(player_app_open_online_play_card(app, servers[i].server));
+        player_app_online_play_not_now(app);
+        assert(!player_app_take_local_network_ask(app));
+        assert(player_app_open_online_play_card(app, servers[i].server));
+        assert(player_app_online_play_turn_on(app));
+        assert(player_app_uses_local_network(&app->settings) == home);
+        assert(player_app_take_local_network_ask(app) == home);
+        assert(!player_app_take_local_network_ask(app));
+        /* Allowed, nothing is said; refused, the sentence, and Online play stays on. */
+        assert(player_app_online_play_blocked_text(app) == NULL);
+        app->local_network_refused = true;
+        const char *blocked = player_app_online_play_blocked_text(app);
+        assert((blocked != NULL) == home);
+        assert(blocked == NULL ||
+               strcmp(blocked, NK_UI_STR(SETTINGS_ONLINE_PLAY_NETWORK_REFUSED)) == 0);
+        assert(player_app_local_play_blocked_text(app) == NULL);
+        assert(player_app_online_play_consented(&app->settings));
+        /* Off: nothing is said and nothing is asked. */
+        player_app_set_online_play(app, false);
+        assert(player_app_online_play_blocked_text(app) == NULL);
+        assert(!player_app_uses_local_network(&app->settings));
+        assert(!player_app_take_local_network_ask(app));
+        app->local_network_refused = false;
+    }
+    /* Local play is always on the home network. */
+    assert(player_app_local_play_card_join(app, "192.168.1.20"));
+    assert(player_app_local_play_turn_on(app));
+    assert(player_app_uses_local_network(&app->settings));
+    assert(player_app_online_play_blocked_text(NULL) == NULL);
+    free(app);
+    printf("[PLAYER_STATE_TEST] Online play asks for the home network its server is on PASS\n");
 }
 
 static void test_child_window_ready_after_long_output(void) {
@@ -27930,8 +27996,16 @@ static void test_acceptance_launch_uses_stock_package(const char *self_executabl
     snprintf(media, sizeof(media),
              "{\"executable\":{\"path\":\"PSP_GAME/SYSDIR/EBOOT.BIN\","
              "\"sha256\":\"%s\"},\"modules\":[]}", FIXTURE_SHA256);
+    NkPackageBuildIdentity built;
+    memset(&built, 0, sizeof(built));
+    memset(built.runtime_source_digest, 'a', 64u);
+    memset(built.analyzer_sha256, 'b', 64u);
+    memset(built.codegen_sha256, 'c', 64u);
+    memset(built.planner_sha256, 'd', 64u);
+    g_fixture_build_identity = &built;
     write_runtime_package_fixture_with_source_media(root, disc_id, title_id,
         SR_CPUSTATE_ABI_VERSION, executable, FIXTURE_SHA256, self_executable, media);
+    g_fixture_build_identity = NULL;
     /* The Ace package records the identity of the declaration it was built from, as a
        current builder does; a package without one is refused as predating the check. */
     NkEnhancementDeclarationIdentity timing_identity;
@@ -27985,6 +28059,15 @@ static void test_acceptance_launch_uses_stock_package(const char *self_executabl
             assert(strcmp(app->last_error.error_code, "ENHANCEMENT_UNAVAILABLE") == 0);
         }
         app->headless_accept_presented_frames = cases[i].frames;
+        /* The first two launches play over Local play and the third online, which tells the room
+           which Nakagawa built the launched package (#4952): the stock package records it, the
+           timing one does not. The other launches tell nothing. */
+        app->settings.local_play = i < 2u;
+        app->settings.online_play = i == 2u;
+        snprintf(app->settings.online_play_consent, sizeof(app->settings.online_play_consent), "%s",
+                 app->settings.online_play_server);
+        snprintf(app->settings.local_play_address, sizeof(app->settings.local_play_address), "10.0.0.7");
+        snprintf(app->settings.local_play_consent, sizeof(app->settings.local_play_consent), "10.0.0.7");
         assert(player_app_launch_game(app, 0));
         assert(app->launch_session.package_launch && app->is_game_running);
         assert(strcmp(app->launch_session.enhancement_package_id,
@@ -28003,6 +28086,8 @@ static void test_acceptance_launch_uses_stock_package(const char *self_executabl
         RepeatLaunchReport report = read_repeat_launch_report(report_path);
         assert(report.valid && remove(report_path) == 0);
         assert(strcmp(report.logic_60, cases[i].timing ? "1" : "0") == 0);
+        /* SHA-256 of the four recorded values one after the other, its first 16 hex digits. */
+        assert(strcmp(report.room_build, i == 0u || i == 2u ? "648c162914266d5d" : i == 1u ? "unknown" : "") == 0);
         assert(strcmp(report.acceptance_frames, cases[i].frames ? "3" : "<unset>") == 0);
         assert(cases[i].timing ? strncmp(report.ace, "v1;tier=ace;", 12) == 0
                                : strcmp(report.ace, "off") == 0);
@@ -34524,6 +34609,7 @@ int main(int argc, char **argv) {
     test_play_mode_pad_settings();
     test_play_online_starts_the_original_game();
     test_local_play_asks_for_the_network();
+    test_online_play_asks_for_the_home_network();
     test_play_mode_tess_settings();
     test_play_mode_twin_settings();
     test_player_nickname();
@@ -35015,6 +35101,12 @@ int main(int argc, char **argv) {
             assert(strcmp(cfg.local_play_host, "192.168.1.20/24") == 0);
             assert(!cfg.online_play_name_mark);   /* Local play sends the plain name (#5842) */
             assert(cfg.online_play_port_offset == NK_RELAY_PORT_OFFSET);
+            /* "Play with PSP and PPSSPP players" (#4952) is one switch for both kinds of play. */
+            assert(cfg.adhoc_cross_play);
+            applied.multiplayer_cross_play = false;
+            player_app_apply_settings_to_session(&applied, &cfg);
+            assert(cfg.online_play && !cfg.adhoc_cross_play);
+            applied.multiplayer_cross_play = true;
             snprintf(applied.local_play_address, sizeof(applied.local_play_address), "%s",
                      "10.0.0.7");
             snprintf(applied.local_play_consent, sizeof(applied.local_play_consent), "%s",
@@ -39209,6 +39301,7 @@ int main(int argc, char **argv) {
             /* The booleans that are on in a fresh file, none of which connects anywhere. */
             static const char *const on_by_default[] = {
                 "vsync", "share_system_libraries", "launcher_game_music",
+                "multiplayer_cross_play", /* who may join, once Online play or Local play is on */
             };
             assert(s_app2->settings.network_mode == NK_NETWORK_MODE_OFFLINE);
             assert(s_app2->settings.online_play_consent[0] == '\0');
@@ -39352,6 +39445,117 @@ int main(int argc, char **argv) {
         assert(strcmp(s_app2->settings.online_play_consent, "127.0.0.1:27312,27313") == 0);
         assert(s_app2->settings.online_play_port_offset == 12345u);
         assert(s_app2->settings.network_mode == NK_NETWORK_MODE_OFFLINE);
+        /* "Play with PSP and PPSSPP players" (#4952): on in a fresh install, for a file without the key
+           and for one with no boolean there; off only when the player turned it off, which is kept. */
+        {
+            static const struct { const char *file; bool on; } files[] = {
+                {"{\"schema_version\": 2}", true},
+                {"{\"schema_version\": 2, \"multiplayer_cross_play\": 1234}", true},
+                {"{\"schema_version\": 2, \"multiplayer_cross_play\": true}", true},
+                {"{\"schema_version\": 2, \"multiplayer_cross_play\": false}", false},
+            };
+            char *kept = read_text_file(test_settings_path);
+            assert(kept != NULL && s_app2->settings.multiplayer_cross_play);
+            for (size_t f = 0u; f < sizeof(files) / sizeof(files[0]); ++f) {
+                write_text_file(test_settings_path, files[f].file);
+                player_app_init(s_app2);
+                assert(s_app2->settings.multiplayer_cross_play);
+                assert(player_app_load_settings(s_app2, test_settings_path) == NK_OK);
+                assert(s_app2->settings.multiplayer_cross_play == files[f].on);
+                /* The switch turns it over and saves it, and turns nothing else on. */
+                assert(strlen(test_settings_path) < sizeof(s_app2->settings_path));
+                memcpy(s_app2->settings_path, test_settings_path, strlen(test_settings_path) + 1u);
+                player_app_toggle_multiplayer_cross_play(s_app2);
+                assert(s_app2->settings.multiplayer_cross_play == !files[f].on);
+                player_app_init(s_app2);
+                assert(player_app_load_settings(s_app2, test_settings_path) == NK_OK);
+                assert(s_app2->settings.multiplayer_cross_play == !files[f].on);
+                assert(!s_app2->settings.online_play && !s_app2->settings.local_play);
+            }
+            player_app_toggle_multiplayer_cross_play(NULL);
+            write_text_file(test_settings_path, kept);
+            free(kept);
+            player_app_init(s_app2);
+            assert(player_app_load_settings(s_app2, test_settings_path) == NK_OK);
+        }
+        /* A player of v0.1.0 with Online play or Local play on keeps it on after the update (#4952). The
+           lines are what v0.1.0 writes. Its cards did not name the game's build ID, so no login carries
+           it until the new card is answered; Online play's page opens that card once. */
+        {
+            static const char v010_online[] =
+                "{\n  \"schema_version\": 2,\n  \"online_play\": true,\n  \"online_play_server\": \"socom.cc\",\n"
+                "  \"online_play_consent\": \"socom.cc\",\n  \"online_play_consent_card\": 2,\n"
+                "  \"online_play_ask_again\": false,\n  \"online_play_port_offset\": 10000,\n"
+                "  \"local_play\": false,\n  \"local_play_address\": \"\",\n  \"local_play_consent\": \"\"\n}\n";
+            static const char v010_local[] =
+                "{\n  \"schema_version\": 2,\n  \"online_play\": false,\n  \"online_play_server\": \"socom.cc\",\n"
+                "  \"online_play_consent\": \"\",\n  \"online_play_consent_card\": 2,\n"
+                "  \"online_play_ask_again\": false,\n  \"online_play_port_offset\": 10000,\n"
+                "  \"local_play\": true,\n  \"local_play_address\": \"192.168.1.20\",\n"
+                "  \"local_play_consent\": \"192.168.1.20\"\n}\n";
+            NkRuntimeConfig launch;
+            /* Answer: 0 NOT NOW, 1 TURN ON. */
+            for (int answer = 0; answer < 2; ++answer) {
+                write_text_file(test_settings_path, v010_online);
+                for (int session = 0; session < 3; ++session) {   /* sessions that never visit the page */
+                    memset(&launch, 0, sizeof(launch));
+                    player_app_init(s_app2);
+                    assert(player_app_load_settings(s_app2, test_settings_path) == NK_OK);
+                    s_app2->online_play_list_downloadable = true;
+                    assert(s_app2->settings.online_play && player_app_online_counts_allowed(s_app2));
+                    player_app_apply_settings_to_session(&s_app2->settings, &launch);
+                    assert(launch.online_play && launch.online_play_name_mark && !launch.adhoc_room_tag);
+                    assert(strcmp(launch.online_play_server, "socom.cc") == 0);
+                    assert(player_app_save_settings(s_app2, test_settings_path) == NK_OK);
+                }
+                assert(player_app_online_play_ask_again(s_app2));
+                assert(s_app2->active_view == VIEW_ONLINE_PLAY_CARD && s_app2->settings.online_play);
+                assert(strcmp(s_app2->online_play_card_server, "socom.cc") == 0);
+                if (answer) assert(player_app_online_play_turn_on(s_app2));
+                else player_app_online_play_not_now(s_app2);
+                assert(player_app_save_settings(s_app2, test_settings_path) == NK_OK);
+                player_app_init(s_app2);
+                assert(player_app_load_settings(s_app2, test_settings_path) == NK_OK);
+                assert(s_app2->settings.online_play && !player_app_online_play_ask_again(s_app2));
+                player_app_apply_settings_to_session(&s_app2->settings, &launch);
+                assert(launch.online_play && launch.adhoc_room_tag == (answer == 1));
+            }
+            write_text_file(test_settings_path, v010_local);
+            for (int session = 0; session < 2; ++session) {
+                memset(&launch, 0, sizeof(launch));
+                player_app_init(s_app2);
+                assert(player_app_load_settings(s_app2, test_settings_path) == NK_OK);
+                assert(s_app2->settings.local_play && !s_app2->settings.online_play);
+                player_app_apply_settings_to_session(&s_app2->settings, &launch);
+                assert(launch.online_play && !launch.adhoc_room_tag && !launch.online_play_name_mark);
+                assert(strcmp(launch.online_play_server, "192.168.1.20") == 0);
+                assert(player_app_save_settings(s_app2, test_settings_path) == NK_OK);
+            }
+            /* The next visit to Online and developer opens its card, once. */
+            assert(player_app_local_play_ask_again(s_app2) && !player_app_local_play_ask_again(s_app2));
+            assert(s_app2->active_view == VIEW_ONLINE_PLAY_CARD && s_app2->local_play_card);
+            assert(strcmp(s_app2->local_play_card_address, "192.168.1.20") == 0);
+            player_app_online_play_not_now(s_app2);
+            assert(s_app2->settings.local_play && s_app2->active_view == VIEW_ONLINE_SETTINGS);
+            player_app_init(s_app2);
+            assert(player_app_load_settings(s_app2, test_settings_path) == NK_OK);
+            assert(s_app2->settings.local_play && !player_app_local_play_ask_again(s_app2));
+            player_app_apply_settings_to_session(&s_app2->settings, &launch);
+            assert(launch.online_play && !launch.adhoc_room_tag);
+            assert(player_app_local_play_card_join(s_app2, "192.168.1.20"));
+            assert(player_app_local_play_turn_on(s_app2));
+            assert(player_app_save_settings(s_app2, test_settings_path) == NK_OK);
+            player_app_init(s_app2);
+            assert(player_app_load_settings(s_app2, test_settings_path) == NK_OK);
+            player_app_apply_settings_to_session(&s_app2->settings, &launch);
+            assert(launch.online_play && launch.adhoc_room_tag);
+            player_app_set_local_play(s_app2, false);
+            player_app_apply_settings_to_session(&s_app2->settings, &launch);
+            assert(!launch.online_play && !launch.adhoc_room_tag);
+            s_app2->settings_path[0] = '\0';
+            assert(player_app_open_online_play_card(s_app2, "127.0.0.1:27312,27313"));
+            assert(player_app_online_play_turn_on(s_app2));
+        }
         /* Turning it off forgets the answer: on again needs the card again. */
         s_app2->settings_path[0] = '\0';
         player_app_set_online_play(s_app2, false);
@@ -39401,7 +39605,7 @@ int main(int argc, char **argv) {
         /* A server the player agreed to on an older card, which did not name the mark on the name
            (#5842): off until the card is answered again. Its page opens the card once. */
         static const char *const card_versions[] = {"", "\"online_play_consent_card\": 1, ",
-                                                    "\"online_play_consent_card\": 2, "};
+                                                    "\"online_play_consent_card\": 3, "};
         for (size_t version = 0u; version < 3u; ++version) {
             const int newer = version == 2u;
             char older_file[256];

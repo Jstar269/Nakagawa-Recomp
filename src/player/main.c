@@ -3821,6 +3821,7 @@ static void player_ui_settings_apply(PlayerApp *app, PlayerUiSettingsOp op, size
         case PLAYER_UI_SETTINGS_OPEN_ONLINE:
             app->local_play_notice[0] = '\0';
             player_app_set_view(app, VIEW_ONLINE_SETTINGS);
+            (void)player_app_local_play_ask_again(app); /* Local play's card says something new */
             break;
         case PLAYER_UI_SETTINGS_OPEN_NOTICES: (void)player_app_open_prerequisite_about(app); break;
         case PLAYER_UI_SETTINGS_OPEN_REMOVE_TOOLS:
@@ -3854,6 +3855,9 @@ static void player_ui_settings_apply(PlayerApp *app, PlayerUiSettingsOp op, size
         case PLAYER_UI_SETTINGS_TOGGLE_ONLINE_PLAY:
             /* Off: the card for the server in use. On: off at once. */
             player_app_set_online_play(app, !app->settings.online_play);
+            break;
+        case PLAYER_UI_SETTINGS_TOGGLE_CROSS_PLAY:
+            player_app_toggle_multiplayer_cross_play(app);
             break;
         case PLAYER_UI_SETTINGS_OPEN_ONLINE_PLAY_SERVERS:
         case PLAYER_UI_SETTINGS_ONLINE_PLAY_CHANGE_SERVER:
@@ -10438,9 +10442,9 @@ static void player_build_host_tick(PlayerRun *run) {
     run->build_host_state = now;
 }
 
-/* While Local play is on, ask the host at most once a second whether its sockets may reach the
-   home network (#5103), so Local play's row says so when Android refuses. The answer changes
-   only in Android's own prompt or settings. */
+/* While Local play, or Online play with a server on the home network, is on, ask the host at
+   most once a second whether sockets may reach the home network (#5103), so Settings says so when
+   Android refuses. The answer changes only in Android's own prompt or settings. */
 #define PLAYER_LOCAL_NETWORK_CHECK_MS 1000u
 
 static void player_local_network_tick(PlayerRun *run) {
@@ -10449,7 +10453,7 @@ static void player_local_network_tick(PlayerRun *run) {
         player_host_ask_local_network();
         run->local_network_checked_ms = 0;
     }
-    if (!player_app_local_play_consented(&app->settings)) {
+    if (!player_app_uses_local_network(&app->settings)) {
         app->local_network_refused = false;
         run->local_network_checked_ms = 0;
         return;

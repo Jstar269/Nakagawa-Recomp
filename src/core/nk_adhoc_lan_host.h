@@ -31,6 +31,11 @@
  *     connect nobody accepts, and a peer that does not read what it is sent, all time out;
  *   - the host never connects out, opens no file, and takes no address, port or path from a
  *     packet: the only addresses it uses are its own and those of the peers it accepted.
+ * A room is the game's ID and the group name the game chose. Two players in one whose games cannot
+ * play together (nk_room_tag_compare, nk_adhoc_relay.h; #4952) are not shown to each other: the member
+ * hears nothing, and the joiner's own client hides the member and says why. A PSP, PPSSPP or an older
+ * Nakagawa sends no tag and is seen by everybody. The host does not know who plays only with
+ * matching tags ("Play with PSP and PPSSPP players" off); that player's own client sees to it.
  * Identity is a claim, not authentication: a data connection belongs to the logged-in player whose
  * source address and MAC it names, a duplicate MAC is refused at login, and nicknames with a
  * control character are refused. Traffic is plain TCP: anyone on the same network can read it.
@@ -117,6 +122,7 @@ typedef struct NkLanHostStats {
     uint32_t closed_slow;         /* did not read what it was sent */
     uint32_t closed_handshake;    /* did not log in, open or bind in time */
     uint32_t closed_idle;         /* a logged-in player fell silent */
+    uint32_t joins_hidden;        /* a joiner and a member whose games have different builds */
     uint32_t pdp_delivered;
     uint32_t pdp_no_receiver;     /* no socket of the same game at that MAC and port */
     uint32_t pdp_dropped_full;    /* the receiver's queue was full: dropped, as UDP does */

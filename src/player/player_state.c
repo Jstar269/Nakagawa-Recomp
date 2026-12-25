@@ -1801,10 +1801,13 @@ void player_app_settings_init_default(PlayerSettings *settings) {
     snprintf(settings->online_play_server, sizeof(settings->online_play_server), "%s",
              NK_ADHOC_DEFAULT_SERVER);
     settings->online_play_consent[0] = '\0';
+    settings->online_play_consent_card = 0u;
     settings->online_play_port_offset = NK_RELAY_PORT_OFFSET;
+    settings->multiplayer_cross_play = true;
     settings->local_play = false;
     settings->local_play_address[0] = '\0';
     settings->local_play_consent[0] = '\0';
+    settings->local_play_consent_card = 0u;
     snprintf(settings->nickname, sizeof(settings->nickname), "%s", NK_NICKNAME_DEFAULT);
     settings->nickname_asked = false;
     /* Authentic until the player chooses Enhanced; the parts keep their values while it
@@ -2545,13 +2548,15 @@ NkResult player_app_load_settings(PlayerApp *app, const char *file_path) {
     /* network_mode is not read: "offline" is the only mode this build accepts, so
        any stored value, known or not, stays at the offline default. The online
        and developer switches are the user's choices, read as booleans; a value
-       of another type keeps the default (off). An "online_mode" that an older
-       file still holds is ignored: that setting was removed (#4834). */
+       of another type keeps the default (off; on for multiplayer_cross_play). An
+       "online_mode" that an older file still holds is ignored: that setting was
+       removed (#4834). */
     {
-        static const char *const keys[3] = {"online_news", "online_reports", "developer_mode"};
-        bool *fields[3] = {&app->settings.online_news, &app->settings.online_reports,
-                           &app->settings.developer_mode};
-        for (int k = 0; k < 3; ++k) {
+        static const char *const keys[4] = {"online_news", "online_reports", "developer_mode",
+                                             "multiplayer_cross_play"};
+        bool *fields[4] = {&app->settings.online_news, &app->settings.online_reports,
+                           &app->settings.developer_mode, &app->settings.multiplayer_cross_play};
+        for (int k = 0; k < 4; ++k) {
             NkJsonNode *node = nk_json_obj_get(root, keys[k]);
             bool value = false;
             if (node && nk_json_get_bool(node, &value)) *fields[k] = value;
@@ -2684,18 +2689,27 @@ NkResult player_app_load_settings(PlayerApp *app, const char *file_path) {
         } else {
             app->settings.online_play_consent[0] = '\0';
         }
-        /* An answer to an older card (a file with no version is from before 2) did not agree to
-           what the card says now, so Online play reads as off until it is answered again. The
-           question stays in the file until the card was shown (online_play_ask_again). */
-        int64_t card = 0;
+        /* An answer to a card from before PLAYER_ONLINE_PLAY_CARD_OLDEST (a file with no version is
+           one) did not agree to what every login sends, so Online play reads as off until it is
+           answered again. An answer to a later one, v0.1.0's 2 say, keeps Online play on: what that
+           card did not name stays unsent (player_app_room_tag_allowed). Either way the next visit to
+           the page opens the card once. The question stays in the file until the card was shown
+           (online_play_ask_again); online_play_asked_card is the card it was last raised for. */
+        int64_t card = 0, asked = 0;
         bool ask_again = false;
         (void)nk_json_get_bool(nk_json_obj_get(root, "online_play_ask_again"), &ask_again);
         if (!nk_json_get_int64(nk_json_obj_get(root, "online_play_consent_card"), &card) ||
-            card < PLAYER_ONLINE_PLAY_CARD) {
+            card < PLAYER_ONLINE_PLAY_CARD_OLDEST) {
             if (player_app_online_play_consented(&app->settings)) ask_again = true;
             app->settings.online_play_consent[0] = '\0';
+        } else if (player_app_online_play_consented(&app->settings)) {
+            (void)nk_json_get_int64(nk_json_obj_get(root, "online_play_asked_card"), &asked);
+            if (card >= PLAYER_ONLINE_PLAY_CARD) ask_again = false;
+            else if (asked < PLAYER_ONLINE_PLAY_CARD) ask_again = true;
+            app->settings.online_play_consent_card = card < PLAYER_ONLINE_PLAY_CARD
+                                                         ? (uint32_t)card : PLAYER_ONLINE_PLAY_CARD;
         }
-        app->online_play_ask_again = ask_again && !player_app_online_play_consented(&app->settings);
+        app->online_play_ask_again = ask_again;
         if (app->settings.online_play && !player_app_online_play_consented(&app->settings)) {
             app->settings.online_play = false;
             app->settings.online_play_consent[0] = '\0';
@@ -2732,6 +2746,16 @@ NkResult player_app_load_settings(PlayerApp *app, const char *file_path) {
         } else {
             app->settings.local_play_address[0] = '\0';
         }
+        /* v0.1.0 and before wrote no version: their card did not name the build ID. The room goes on
+           without it (player_app_room_tag_allowed). */
+        int64_t card = 0, asked = 0;
+        app->local_play_ask_again = false;
+        (void)nk_json_get_bool(nk_json_obj_get(root, "local_play_ask_again"), &app->local_play_ask_again);
+        (void)nk_json_get_int64(nk_json_obj_get(root, "local_play_asked_card"), &asked);
+        if (nk_json_get_int64(nk_json_obj_get(root, "local_play_consent_card"), &card) &&
+            card >= PLAYER_LOCAL_PLAY_CARD) {
+            app->settings.local_play_consent_card = PLAYER_LOCAL_PLAY_CARD;
+        }
         local_node = nk_json_obj_get(root, "local_play_consent");
         text = local_node ? nk_json_get_string(local_node) : NULL;
         if (text && player_local_play_address_problem(text, NULL) == NULL) {
@@ -2748,6 +2772,13 @@ NkResult player_app_load_settings(PlayerApp *app, const char *file_path) {
                                app->settings.online_play
                                    ? "Online play is on"
                                    : "the consent card was not answered for this address");
+        }
+        /* As Online play's question above: raised once for each new card, for a player who has it on. */
+        if (!player_app_local_play_consented(&app->settings) ||
+            app->settings.local_play_consent_card >= PLAYER_LOCAL_PLAY_CARD) {
+            app->local_play_ask_again = false;
+        } else if (asked < PLAYER_LOCAL_PLAY_CARD) {
+            app->local_play_ask_again = true;
         }
     }
 
@@ -3042,13 +3073,22 @@ NkResult player_app_save_settings(const PlayerApp *app, const char *file_path) {
     fprintf(f, "  \"online_play\": %s,\n", app->settings.online_play ? "true" : "false");
     player_settings_write_string(f, "online_play_server", app->settings.online_play_server);
     player_settings_write_string(f, "online_play_consent", app->settings.online_play_consent);
-    fprintf(f, "  \"online_play_consent_card\": %d,\n", PLAYER_ONLINE_PLAY_CARD);
+    /* The card the answer was given to; with no answer on file, the card there is. */
+    fprintf(f, "  \"online_play_consent_card\": %u,\n",
+            app->settings.online_play_consent[0] ? (unsigned)app->settings.online_play_consent_card
+                                                 : (unsigned)PLAYER_ONLINE_PLAY_CARD);
+    fprintf(f, "  \"online_play_asked_card\": %u,\n", (unsigned)PLAYER_ONLINE_PLAY_CARD);
     fprintf(f, "  \"online_play_ask_again\": %s,\n", app->online_play_ask_again ? "true" : "false");
     fprintf(f, "  \"online_play_port_offset\": %u,\n",
             (unsigned)app->settings.online_play_port_offset);
+    fprintf(f, "  \"multiplayer_cross_play\": %s,\n",
+            app->settings.multiplayer_cross_play ? "true" : "false");
     fprintf(f, "  \"local_play\": %s,\n", app->settings.local_play ? "true" : "false");
     player_settings_write_string(f, "local_play_address", app->settings.local_play_address);
     player_settings_write_string(f, "local_play_consent", app->settings.local_play_consent);
+    fprintf(f, "  \"local_play_consent_card\": %u,\n", (unsigned)app->settings.local_play_consent_card);
+    fprintf(f, "  \"local_play_asked_card\": %u,\n", (unsigned)PLAYER_LOCAL_PLAY_CARD);
+    fprintf(f, "  \"local_play_ask_again\": %s,\n", app->local_play_ask_again ? "true" : "false");
     play_settings_write(f, &app->settings);
     fprintf(f, "  \"reduce_motion\": %s,\n",
             app->settings.reduce_motion_choice == PLAYER_SYSTEM_CHOICE_ON ? "true" : "false");
@@ -5657,6 +5697,7 @@ bool player_app_online_play_turn_on(PlayerApp *app) {
              app->online_play_card_server);
     snprintf(app->settings.online_play_consent, sizeof(app->settings.online_play_consent), "%s",
              app->online_play_card_server);
+    app->settings.online_play_consent_card = PLAYER_ONLINE_PLAY_CARD;
     app->settings.online_play = true;
     app->online_play_card_server[0] = '\0';
     snprintf(app->online_play_notice, sizeof(app->online_play_notice),
@@ -5665,6 +5706,8 @@ bool player_app_online_play_turn_on(PlayerApp *app) {
                  : "Online play is on with %s. It connects when a game uses "
                    "ad hoc play.",
              app->settings.online_play_server);
+    /* A server on the home network is behind the same permission as Local play (#5103). */
+    if (player_app_uses_local_network(&app->settings)) app->local_network_ask = true;
     player_dev_log_add(app, "settings", "online play on: TURN ON for %s",
                        app->settings.online_play_server);
     maybe_persist_settings(app);
@@ -5723,6 +5766,14 @@ refused:
     return false;
 }
 
+void player_app_toggle_multiplayer_cross_play(PlayerApp *app) {
+    if (!app) return;
+    app->settings.multiplayer_cross_play = !app->settings.multiplayer_cross_play;
+    player_dev_log_add(app, "settings", "play with PSP and PPSSPP players: %s from the next game",
+                       app->settings.multiplayer_cross_play ? "on" : "off");
+    maybe_persist_settings(app);
+}
+
 /* Local play (#4085, Experimental): the same consent rule as Online play's, for an address
    and role instead of a server. Notices share the Online play page's status line. */
 const char *player_local_play_address_problem(const char *address, bool *hosting) {
@@ -5758,6 +5809,37 @@ bool player_app_local_play_consented(const PlayerSettings *settings) {
            player_local_play_address_problem(settings->local_play_address, NULL) == NULL;
 }
 
+/* Whether `server` (host[:lobby[,data]]) is on the home network, as Android counts it for
+   ACCESS_LOCAL_NETWORK, as far as the text tells. Loopback is this device, never blocked. */
+static bool player_online_play_server_at_home(const char *server) {
+    static const char suffix[] = ".local";   /* mDNS names, RFC 6762 */
+    char host[NK_ADHOC_SERVER_MAX_LEN + 1u];
+    uint32_t ip = 0u;
+    size_t len;
+    if (!nk_adhoc_relay_parse_server(server, host, sizeof(host), NULL, NULL)) return false;
+    if (nk_relay_parse_ipv4(host, &ip)) {
+        if ((ip >> 24) == 127u) return false;
+        return nk_relay_lan_join_ok(ip) || (ip >> 22) == (0x64400000u >> 22);   /* 100.64.0.0/10 */
+    }
+    len = strlen(host);
+    for (size_t i = 0u; i < len; ++i) host[i] = (char)tolower((unsigned char)host[i]);
+    if (strchr(host, '.') == NULL) return strcmp(host, "localhost") != 0;
+    return len >= sizeof(suffix) && strcmp(host + len - (sizeof(suffix) - 1u), suffix) == 0;
+}
+
+bool player_app_uses_local_network(const PlayerSettings *settings) {
+    return player_app_local_play_consented(settings) ||
+           (player_app_online_play_consented(settings) &&
+            player_online_play_server_at_home(settings->online_play_server));
+}
+
+bool player_app_room_tag_allowed(const PlayerSettings *settings) {
+    if (player_app_online_play_consented(settings))
+        return settings->online_play_consent_card >= PLAYER_ONLINE_PLAY_CARD;
+    return player_app_local_play_consented(settings) &&
+           settings->local_play_consent_card >= PLAYER_LOCAL_PLAY_CARD;
+}
+
 bool player_app_take_local_network_ask(PlayerApp *app) {
     if (!app || !app->local_network_ask) return false;
     app->local_network_ask = false;
@@ -5772,7 +5854,18 @@ const char *player_app_local_play_blocked_text(const PlayerApp *app) {
     return NK_UI_STR(SETTINGS_LOCAL_PLAY_NETWORK_REFUSED);
 }
 
+const char *player_app_online_play_blocked_text(const PlayerApp *app) {
+    if (!app || !app->local_network_refused ||
+        !player_app_online_play_consented(&app->settings) ||
+        !player_online_play_server_at_home(app->settings.online_play_server)) {
+        return NULL;
+    }
+    return NK_UI_STR(SETTINGS_ONLINE_PLAY_NETWORK_REFUSED);
+}
+
 static void player_local_play_open_card(PlayerApp *app, const char *address) {
+    const bool asked = app->local_play_ask_again;
+    app->local_play_ask_again = false;   /* asked now: not again in a later session */
     app->local_play_card = true;
     app->online_play_card_server[0] = '\0';
     snprintf(app->local_play_card_address, sizeof(app->local_play_card_address), "%s",
@@ -5781,6 +5874,7 @@ static void player_local_play_open_card(PlayerApp *app, const char *address) {
                        app->local_play_card_address[0] ? app->local_play_card_address
                                                        : "no address");
     player_app_set_view(app, VIEW_ONLINE_PLAY_CARD);
+    if (asked) maybe_persist_settings(app);
 }
 
 bool player_app_local_play_card_host(PlayerApp *app) {
@@ -5856,6 +5950,7 @@ void player_app_set_local_play(PlayerApp *app, bool on) {
     }
     app->settings.local_play = false;
     app->settings.local_play_consent[0] = '\0';
+    app->local_play_ask_again = false;
     app->local_play_card = false;
     app->local_play_card_address[0] = '\0';
     if (player_game_has_settings(app)) {
@@ -5879,6 +5974,12 @@ void player_app_set_local_play(PlayerApp *app, bool on) {
     maybe_persist_settings(app);
 }
 
+bool player_app_local_play_ask_again(PlayerApp *app) {
+    if (!app || !app->local_play_ask_again) return false;
+    player_app_set_local_play(app, true);   /* opens the card; Local play stays as it is */
+    return true;
+}
+
 bool player_app_local_play_turn_on(PlayerApp *app) {
     bool hosting = false;
     char shown[PLAYER_LOCAL_PLAY_ADDRESS_MAX];
@@ -5892,6 +5993,7 @@ bool player_app_local_play_turn_on(PlayerApp *app) {
              app->local_play_card_address);
     snprintf(app->settings.local_play_consent, sizeof(app->settings.local_play_consent), "%s",
              app->local_play_card_address);
+    app->settings.local_play_consent_card = PLAYER_LOCAL_PLAY_CARD;
     app->settings.local_play = true;
     app->local_play_card = false;
     app->local_play_card_address[0] = '\0';
@@ -10566,6 +10668,8 @@ void player_app_apply_settings_to_session(const PlayerSettings *settings,
     config->online_play_name_mark = config->online_play; /* the card says so; never Local play */
     config->online_play_port_offset = settings->online_play_port_offset <= 65535u
         ? settings->online_play_port_offset : NK_RELAY_PORT_OFFSET;
+    config->adhoc_cross_play = settings->multiplayer_cross_play;
+    config->adhoc_room_tag = player_app_room_tag_allowed(settings);
     if (config->online_play) {
         snprintf(config->online_play_server, sizeof(config->online_play_server), "%s",
                  settings->online_play_server);
