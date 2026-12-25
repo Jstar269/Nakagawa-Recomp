@@ -114,6 +114,9 @@ bool nk_font_get_cache_dir(const char *user_data_root, char *out_dir, size_t max
 NkFontStatus nk_font_check_cache(const char *user_data_root,
                                  char *out_message,
                                  size_t message_max_len);
+/* What exactly is wrong with the manifest when it cannot be read or is damaged, for a log: the
+ * message above is one sentence for every cause. False, and empty, when nothing is. */
+bool nk_font_manifest_problem(const char *user_data_root, char *out_cause, size_t cause_len);
 
 /* The verdict for one slot of the cache. OK: the manifest lists the slot and the file checks.
  * NO_MANIFEST: the cache has no manifest. MANIFEST_INVALID: the manifest is unreadable, malformed,

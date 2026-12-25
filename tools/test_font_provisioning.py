@@ -403,7 +403,8 @@ class FontProvisioningTests(unittest.TestCase):
             with self.assertRaisesRegex(FontImportError, "couldn't be read. Nothing was removed"):
                 remove_imports(user_data_root=user_data, slots=["latin"])
             status, message = inspect_font_cache(user_data_root=user_data)
-            self.assertEqual((status, message), ("INVALID", "PSP font manifest cannot be read; try again."))
+            self.assertEqual((status, message), (
+                "INVALID", "The list of your imported fonts couldn't be read. Try again."))
         self.assertEqual({path.name: path.read_bytes() for path in cache.iterdir()}, before)
         self.assertTrue(manifest.is_file())
 

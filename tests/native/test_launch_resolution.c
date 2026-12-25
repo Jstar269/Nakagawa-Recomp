@@ -3148,7 +3148,9 @@ static void test_non_ascii_user_data_root(const char *base, char sep) {
     NkFontStatus font_status = nk_font_check_cache(root, font_message,
                                                    sizeof(font_message));
     assert(font_status == NK_FONT_STATUS_INVALID);
-    assert(strstr(font_message, "is malformed") != NULL);
+    assert(strstr(font_message, "The list of your imported fonts is damaged.") != NULL);
+    assert(nk_font_manifest_problem(root, font_message, sizeof(font_message)) &&
+           strstr(font_message, "is malformed") != NULL);
     assert(strstr(font_message, "unreadable") == NULL);
     snprintf(pgf, sizeof(pgf), "%s%cnkjpn.pgf", font_dir, sep);
     /* A 16-byte file, shorter than the reader's 392-byte base header. The reader's

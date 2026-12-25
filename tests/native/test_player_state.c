@@ -29677,7 +29677,11 @@ static void test_font_replacement_survives_a_crash(void) {
         at[1] = 'x';
         write_binary_file(file, (const uint8_t *)text, pending_length);
         assert(nk_font_check_cache(root[2], error, sizeof(error)) == NK_FONT_STATUS_INVALID);
-        assert(strstr(error, "an entry this build does not accept") != NULL);
+        assert(strcmp(error, "The list of your imported fonts is damaged. Select Remove imported "
+                             "fonts, then import them again.") == 0);
+        /* The player's sentence is the same for every cause; a log gets this one's. */
+        assert(nk_font_manifest_problem(root[2], error, sizeof(error)) &&
+               strstr(error, "an entry this build does not accept") != NULL);
     }
 
     /* The first font cannot be put in place, so nothing was replaced: the list names no other
@@ -36089,6 +36093,19 @@ int main(int argc, char **argv) {
             assert(test_remove_tree(path));
             assert(nk_font_remove_imports(font_root, remove_all, err, sizeof(err)) == 0);
             assert(nk_font_check_cache(font_root, msg, sizeof(msg)) == NK_FONT_STATUS_MISSING);
+
+            /* A damaged manifest: the page has one sentence for every cause, and the developer
+               log names this one. */
+            snprintf(path, sizeof(path), "%s%cfonts%cv2%cmanifest.json", font_root, sep, sep, sep);
+            write_text_file(path, "{");
+            player_app_refresh_font_status(font_app);
+            assert(player_dev_log_count(font_app) > 0u &&
+                   strstr(player_dev_log_line(font_app, player_dev_log_count(font_app) - 1u),
+                          "PSP font manifest is malformed") != NULL);
+            assert(nk_font_check_cache(font_root, msg, sizeof(msg)) == NK_FONT_STATUS_INVALID);
+            assert(strcmp(msg, "The list of your imported fonts is damaged. Select Remove "
+                               "imported fonts, then import them again.") == 0);
+            assert(nk_font_remove_imports(font_root, remove_all, err, sizeof(err)) == 0);
         }
 
         /* 14h: when every named delete fails, nothing changed, so the manifest is not rewritten:

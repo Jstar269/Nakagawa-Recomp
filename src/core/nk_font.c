@@ -502,6 +502,7 @@ typedef struct {
     /* The manifest is there, but its bytes could not be read now, so nothing is known of it:
      * another program may hold it. A manifest that was read and is wrong is damaged instead. */
     bool unreadable;
+    char cause[160]; /* what exactly is wrong with it, for a log */
     bool present[NK_FONT_SLOT_COUNT];
     uint64_t size[NK_FONT_SLOT_COUNT];
     char sha256[NK_FONT_SLOT_COUNT][65];
@@ -544,13 +545,24 @@ static void font_staging_name(char *out, size_t out_len, const char *target) {
     out[length + 4u] = '\0';
 }
 
-/* The way out of a damaged manifest: an import refuses to replace it, and a removal clears it. */
-#define FONT_MANIFEST_DAMAGED_STEP "remove the imported fonts, then import them again."
-
 static NkFontStatus font_manifest_unreadable(FontManifest *manifest, char *message,
                                              size_t message_len) {
     manifest->unreadable = true;
-    font_copy_text(message, message_len, "PSP font manifest cannot be read; try again.");
+    font_copy_text(manifest->cause, sizeof(manifest->cause),
+                   "PSP font manifest cannot be read; try again.");
+    font_copy_text(message, message_len,
+                   "The list of your imported fonts couldn't be read. Try again.");
+    return NK_FONT_STATUS_INVALID;
+}
+
+/* The way out of a damaged manifest: an import refuses to replace it, and a removal clears it.
+   The player's sentence is one for every cause, which a log names. */
+static NkFontStatus font_manifest_damaged(FontManifest *manifest, const char *what, char *message,
+                                          size_t message_len) {
+    snprintf(manifest->cause, sizeof(manifest->cause),
+             "PSP font manifest %s; remove the imported fonts, then import them again.", what);
+    font_copy_text(message, message_len, "The list of your imported fonts is damaged. "
+                   "Select Remove imported fonts, then import them again.");
     return NK_FONT_STATUS_INVALID;
 }
 
@@ -597,10 +609,8 @@ static NkFontStatus font_load_manifest(const char *cache_dir, FontManifest *mani
     }
     if (length == 0 || length > 1024 * 1024) {
         fclose(mf);
-        font_copy_text(message, message_len, length == 0
-            ? "PSP font manifest is empty; " FONT_MANIFEST_DAMAGED_STEP
-            : "PSP font manifest is larger than 1 MiB; " FONT_MANIFEST_DAMAGED_STEP);
-        return NK_FONT_STATUS_INVALID;
+        return font_manifest_damaged(manifest, length == 0 ? "is empty" : "is larger than 1 MiB",
+                                     message, message_len);
     }
     json_buf = (char *)malloc((size_t)length + 1u);
     if (!json_buf) {
@@ -618,20 +628,17 @@ static NkFontStatus font_load_manifest(const char *cache_dir, FontManifest *mani
     free(json_buf);
     if (!root || !nk_json_is_object(root)) {
         if (root) nk_json_free(root);
-        font_copy_text(message, message_len, "PSP font manifest is malformed; " FONT_MANIFEST_DAMAGED_STEP);
-        return NK_FONT_STATUS_INVALID;
+        return font_manifest_damaged(manifest, "is malformed", message, message_len);
     }
     version = nk_json_obj_get(root, "schema_version");
     if (!version || !nk_json_get_int64(version, &schema) || schema != NK_FONT_CACHE_SCHEMA_VERSION) {
         nk_json_free(root);
-        font_copy_text(message, message_len, "PSP font manifest schema is not version 2; " FONT_MANIFEST_DAMAGED_STEP);
-        return NK_FONT_STATUS_INVALID;
+        return font_manifest_damaged(manifest, "schema is not version 2", message, message_len);
     }
     files = nk_json_obj_get(root, "files");
     if (!files || !nk_json_is_object(files)) {
         nk_json_free(root);
-        font_copy_text(message, message_len, "PSP font manifest lists no files; " FONT_MANIFEST_DAMAGED_STEP);
-        return NK_FONT_STATUS_INVALID;
+        return font_manifest_damaged(manifest, "lists no files", message, message_len);
     }
     for (count = 0; count < files->u.obj.count; count++) {
         const char *name = files->u.obj.members[count].key;
@@ -671,18 +678,16 @@ static NkFontStatus font_load_manifest(const char *cache_dir, FontManifest *mani
     }
     if (count < files->u.obj.count) {
         nk_json_free(root);
-        font_copy_text(message, message_len,
-                       "PSP font manifest has an entry this build does not accept; " FONT_MANIFEST_DAMAGED_STEP);
-        return NK_FONT_STATUS_INVALID;
+        return font_manifest_damaged(manifest, "has an entry this build does not accept",
+                                     message, message_len);
     }
     {
         NkJsonNode *latin_indices = nk_json_obj_get(root, "latin_indices");
         if (latin_indices) {
             if (!nk_json_is_object(latin_indices)) {
                 nk_json_free(root);
-                font_copy_text(message, message_len,
-                               "PSP font manifest has invalid Latin index entries; " FONT_MANIFEST_DAMAGED_STEP);
-                return NK_FONT_STATUS_INVALID;
+                return font_manifest_damaged(manifest, "has invalid Latin index entries",
+                                             message, message_len);
             }
             for (count = 0; count < latin_indices->u.obj.count; count++) {
                 const char *name = latin_indices->u.obj.members[count].key;
@@ -724,9 +729,8 @@ static NkFontStatus font_load_manifest(const char *cache_dir, FontManifest *mani
             }
             if (count < latin_indices->u.obj.count) {
                 nk_json_free(root);
-                font_copy_text(message, message_len,
-                               "PSP font manifest has a Latin index entry this build does not accept; " FONT_MANIFEST_DAMAGED_STEP);
-                return NK_FONT_STATUS_INVALID;
+                return font_manifest_damaged(manifest, "has a Latin index entry this build does not accept",
+                                             message, message_len);
             }
         }
     }
@@ -736,9 +740,7 @@ static NkFontStatus font_load_manifest(const char *cache_dir, FontManifest *mani
             if (manifest->latin_index_present[index]) has_entry = true;
         if (!has_entry) {
             nk_json_free(root);
-            font_copy_text(message, message_len,
-                           "PSP font manifest lists no files; " FONT_MANIFEST_DAMAGED_STEP);
-            return NK_FONT_STATUS_INVALID;
+            return font_manifest_damaged(manifest, "lists no files", message, message_len);
         }
     }
     nk_json_free(root);
@@ -865,6 +867,18 @@ NkFontStatus nk_font_check_cache(const char *user_data_root, char *out_message, 
     return status;
 }
 
+bool nk_font_manifest_problem(const char *user_data_root, char *out_cause, size_t cause_len) {
+    char cache_dir[NK_MAX_PATH];
+    char message[NK_FONT_TEXT_MAX] = "";
+    FontManifest manifest;
+    font_copy_text(out_cause, cause_len, "");
+    if (!nk_font_get_cache_dir(user_data_root, cache_dir, sizeof(cache_dir)) ||
+        font_load_manifest(cache_dir, &manifest, message, sizeof(message)) !=
+            NK_FONT_STATUS_INVALID) return false;
+    font_copy_text(out_cause, cause_len, manifest.cause);
+    return true;
+}
+
 NkFontSlotCheck nk_font_check_cache_slot_file(const char *user_data_root, NkFontSlot slot,
                                               FILE *cache_file, char *reason, size_t reason_len,
                                               bool *replacement) {
@@ -892,7 +906,8 @@ NkFontSlotCheck nk_font_check_cache_slot_file(const char *user_data_root, NkFont
         return NK_FONT_SLOT_CHECK_NO_MANIFEST;
     }
     if (status != NK_FONT_STATUS_OK) {
-        font_copy_text(reason, reason_len, message);
+        /* The game's log names it, not the player's page: the exact cause. */
+        font_copy_text(reason, reason_len, manifest.cause);
         return NK_FONT_SLOT_CHECK_MANIFEST_INVALID;
     }
     if (!manifest.present[slot]) {
@@ -932,7 +947,8 @@ NkFontSlotCheck nk_font_check_cache_latin_index_file(const char *user_data_root,
         return NK_FONT_SLOT_CHECK_NO_MANIFEST;
     }
     if (status != NK_FONT_STATUS_OK) {
-        font_copy_text(reason, reason_len, message);
+        /* The game's log names it, not the player's page: the exact cause. */
+        font_copy_text(reason, reason_len, manifest.cause);
         return NK_FONT_SLOT_CHECK_MANIFEST_INVALID;
     }
     if (!manifest.latin_index_present[index]) {

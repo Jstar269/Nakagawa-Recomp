@@ -18399,6 +18399,13 @@ static void player_font_missing_sentence(char *out, size_t out_len,
     player_font_append(out, out_len, " from your own PSP in Settings, PSP fonts.");
 }
 
+/* The page says only that the list of imported fonts is damaged or couldn't be read. */
+static void player_log_font_manifest_problem(PlayerApp *app, const char *font_root) {
+    char cause[NK_FONT_TEXT_MAX];
+    if (nk_font_manifest_problem(font_root, cause, sizeof(cause)))
+        player_dev_log_add(app, "fonts", "%s", cause);
+}
+
 void player_app_refresh_font_status(PlayerApp *app) {
     NkFontSlotState states[NK_FONT_SLOT_COUNT];
     NkFontLatinIndexState latin_states[NK_FONT_LATIN_INDEX_COUNT];
@@ -18418,6 +18425,7 @@ void player_app_refresh_font_status(PlayerApp *app) {
     }
     player_project_font_root(data_root, project_root, sizeof(project_root));
     nk_font_slot_states(root, project_root, states);
+    player_log_font_manifest_problem(app, root);
     snprintf(project_font_dir, sizeof(project_font_dir), "%s%c%s", project_root,
              nk_platform_path_separator(), NK_FONT_PROJECT_SUBDIR);
     nk_font_latin_index_states(root, project_font_dir, latin_states);
@@ -19278,6 +19286,7 @@ static void player_build_compatibility_preflight_for_game(
     char font_message[NK_FONT_TEXT_MAX] = "";
     NkFontStatus font_status = nk_font_check_cache(font_root, font_message, sizeof(font_message));
     if (font_status == NK_FONT_STATUS_INVALID) {
+        player_log_font_manifest_problem(app, font_root);
         player_preflight_add(preflight, "SYSTEM_FONTS", PREFLIGHT_INVALID,
                              font_message[0] ? font_message : "PSP font cache is invalid; run fonts import <folder>.",
                              font_issues, 1);
