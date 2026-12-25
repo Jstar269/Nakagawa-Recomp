@@ -1140,13 +1140,15 @@ class AndroidAppContractTests(unittest.TestCase):
         ui = ROOT / "assets" / "fonts" / "ui"
         notices += ["app/assets/fonts/ui/" + path.relative_to(ui).as_posix()
                     for path in sorted(ui.rglob("*")) if path.is_file()]
-        self.assertGreaterEqual(sum(path.endswith("OFL.txt") for path in notices), 22)
+        # Beside each font, and among the third-party notices for those of the launcher.
+        ofl = [path for path in notices if path.endswith("OFL.txt")]
+        self.assertGreaterEqual(len(ofl), 26)
         self.assertEqual(aapt_ignored_paths(notices, pattern), [])
         # The model sees the patterns that would drop them (#4541 reviews): a folder above the
         # licence texts, the OFL texts by suffix, one file by name, files only, and a bare
         # wildcard, which matches every name.
         self.assertEqual(len(aapt_ignored_paths(notices, pattern + ":!LICENSE*")), licences)
-        self.assertEqual(len(aapt_ignored_paths(notices, pattern + ":!*OFL.txt")), 22)
+        self.assertEqual(aapt_ignored_paths(notices, pattern + ":!*OFL.txt"), ofl)
         self.assertEqual(aapt_ignored_paths(notices, pattern + ":notice.MD"),
                          ["app/assets/licenses/NOTICE.md"])
         self.assertEqual(aapt_ignored_paths(notices, pattern + ":<dir>CREDITS.md"), [])
