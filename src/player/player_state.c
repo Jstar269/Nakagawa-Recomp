@@ -9348,6 +9348,9 @@ bool player_android_inbox_notice(const GameRecord *checked, const GameRecord *sh
             /* Another entry of the disc ID uses the package, in this window's library or in
                the library file the check reads: Replace would change it for both. */
             out->reason = NK_UI_STR(TITLE_INBOX_BLOCKED_SHARED);
+            /* No Replace and play here, so the sentence doesn't name it. */
+            if (report->result == NK_ANDROID_INBOX_SAME)
+                out->state = NK_UI_STR(TITLE_INBOX_REPAIR_BLOCKED);
         } else {
             out->replace = NK_UI_STR(TITLE_INBOX_REPLACE);
         }
