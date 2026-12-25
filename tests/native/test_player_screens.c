@@ -6183,7 +6183,8 @@ static void test_settings_pages(void) {
         g_local_play_card_line = local ? "This device joins the room hosted at 192.168.1.20." : NULL;
         CHECK(flow_case_fits(FLOW_SETTINGS_ONLINE_PLAY_CARD, 1280, 1600, dump, sizeof(dump)) &&
                   dump_says(dump, "build ID") &&
-                  dump_says(dump, "Players who send one see each other only if it's the same.") &&
+                  dump_says(dump, local ? "Players who send a build ID see each other only if it's the same."
+                                        : "Players who send one see each other only if it's the same.") &&
                   dump_says(dump, "A player whose game is paused stays in the room. While the hosting device's "
                                   "game is paused, the room waits.") == local &&
                   (local || (dump_says(dump, "how many people are playing") &&
