@@ -173,6 +173,7 @@
 #define MAX_SCALE GEGPU_RENDER_SCALE_MAX
 static int s_scale = 1;     /* integer render scale (SR_GPU_SCALE), 1..MAX_SCALE; only gegpu_set_render_scale changes it */
 static int s_scale_picked;  /* the scale it was last given in this run, for a graphics restart (#5857); 0: none */
+#define PICKED_SCALE_TRIES 8u   /* of sdl3vk.c's RESTART_TRIES, those that come back at the picked scale */
 #define SCL_W ((uint32_t)(FB_W * s_scale))   /* device-pixel canvas */
 #define SCL_H ((uint32_t)(FB_H * s_scale))
 /* The host twin's scale (#2050): the user's render scale, which the authentic chain keeps too
@@ -12919,7 +12920,7 @@ static int gegpu_init_parts(void) {
      * is reported; it needs linear blits of RGBA8 for its resolve. */
     s_ssaa = 1;
     if (g_ace_on && ace_effective()->ssaa > 1) {
-        const int want = ace_effective()->ssaa;
+        const int want = ace_requested()->ssaa;   /* a change of scale may have lowered the effective one */
         const VkFormatFeatureFlags lin = VK_FORMAT_FEATURE_BLIT_SRC_BIT | VK_FORMAT_FEATURE_BLIT_DST_BIT |
                                          VK_FORMAT_FEATURE_SAMPLED_IMAGE_FILTER_LINEAR_BIT;
         VkFormatProperties cf;
@@ -13333,7 +13334,13 @@ int gegpu_init(void) {
     if (gegpu_init_parts()) {
         /* A graphics restart starts as the launch did, then takes the scale the player picked since
          * (#3391), by the same steps: supersampling is fitted to it again. A new graphics card that
-         * can't have it stays at the launch's scale and says so. */
+         * can't have it stays at the launch's scale and says so. A picked scale may itself be what loses
+         * the device, so the last tries go without it, before the restart gives up. */
+        if (s_scale_picked && sdl3vk_restart_tries() > PICKED_SCALE_TRIES) {
+            fprintf(stderr, "gegpu: render scale %dx is given up after %u restarts: going on at %dx\n", s_scale_picked,
+                    PICKED_SCALE_TRIES, s_scale);
+            s_scale_picked = 0;
+        }
         if (s_scale_picked && s_scale_picked != s_scale) (void)gegpu_set_render_scale(s_scale_picked, NULL, 0);
         return 1;
     }

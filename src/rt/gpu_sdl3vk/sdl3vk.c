@@ -6959,6 +6959,7 @@ static void vulkan_stop(void) {
 #define RESTART_INTERVAL_NS UINT64_C(1000000000)
 #define RESTART_PROVEN_NS UINT64_C(30000000000)
 static unsigned s_restart_tries = 0;        /* since the graphics last proved themselves */
+unsigned sdl3vk_restart_tries(void) { return s_restart_tries; }
 static uint64_t s_restart_try_ns = 0;       /* when the last try began, 0 before the first */
 static uint64_t s_restart_done_ns = 0;      /* when the last one succeeded */
 /* The lifecycle selftest's clock scale: the interval between two tries, and how many of the coming

@@ -464,6 +464,8 @@ void sdl3vk_device_lost_at(const char *step);
 void sdl3vk_note_gpu_work(const char *what, unsigned ops);
 /* Losses since sdl3vk_init, and the last one in words ("" before the first): the crash report. */
 unsigned sdl3vk_device_losses(void);
+/* The tries a restart has used, the one under way included, since the graphics last proved themselves. */
+unsigned sdl3vk_restart_tries(void);
 const char *sdl3vk_device_loss_text(void);
 /* A fault seam's own: the next loss reported is made up, and the device still works. */
 void sdl3vk_device_lost_made_up(void);

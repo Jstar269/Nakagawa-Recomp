@@ -3083,7 +3083,10 @@ run has no row, and the renderer refuses the change (`gegpu_set_render_scale` in
   the next start.
 - **After a graphics restart (#5857).** The renderer starts again as the launch did and then changes to the scale the
   player last picked, by the same steps, so the scale and its supersampling are what they were. A graphics card that
-  can't have it stays at the launch's scale and logs the refusal. A change during which the device is lost is refused.
+  can't have it stays at the launch's scale and logs the refusal. A picked scale may itself be what loses the device, so
+  after eight tries without 30 quiet seconds between them (section "A lost graphics device" of
+  `src/rt/gpu_sdl3vk/README.md`) the restart gives it up and the game goes on at the launch's scale. The launcher has
+  kept the picked scale for the game all the same, so its next start uses it and may lose the device again. A change during which the device is lost is refused.
 - **Kept for the game.** The runtime writes `BOOT_EVENT phase=render_scale scale=<n>` for each change that took. The
   player stores the scale as the title's own (`"render_scale"` in its `"title_play"` entry, section 10.9), which wins
   over the graphics preset's and the Resolution row's in that title's Enhanced and Ace launches. Picking the library's

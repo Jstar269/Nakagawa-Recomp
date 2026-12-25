@@ -21365,8 +21365,13 @@ static int coherence_run_device_lost(void) {
 /* live-scale-lost (#3391, #5857): a render scale picked while the game runs lives through a graphics
  * restart, with the supersampling it had; so does a restart that is lost again before it is done. A
  * device lost inside a change of scale refuses the change, and the restart comes back at the scale
- * before it. Each second frame after a restart equals the one drawn at that scale without a loss. A
- * renderer that ends without a loss forgets the pick: the next start has the launch's scale. */
+ * before it. A device that cannot have the picked scale any more goes on as the launch did, with the
+ * supersampling the launch line asked for. Each second frame after a restart equals the one drawn at
+ * that scale without a loss. A renderer that ends without a loss forgets the pick: the next start has
+ * the launch's scale.
+ *
+ * live-scale-heavy: every frame at the picked scale loses the device. The game goes on at the launch's
+ * scale before the restart runs out of tries. */
 static int lsl_restart(const char *what, int scale, int ssaa, const uint64_t want[]) {
     uint64_t got = 0;
     const int back = sdl3vk_device_restart(&k_lost_users);
@@ -21384,7 +21389,8 @@ static int coherence_run_live_scale_lost(void) {
     uint64_t want[GEGPU_RENDER_SCALE_MAX + 1] = {0}, got = 0;
     int ssaa[GEGPU_RENDER_SCALE_MAX + 1] = {0};
     char err[160] = "";
-    int ok = launch == 1;
+    int ok = launch == 1 && lost_frame(&want[1]) && lost_frame(&got) && got == want[1];
+    ssaa[1] = s_ssaa;
     for (int s = 2; ok && s <= 3; s++) {
         ok = gegpu_set_render_scale(s, err, sizeof err) && lost_frame(&want[s]) && lost_frame(&got) && got == want[s];
         ssaa[s] = s_ssaa;
@@ -21396,6 +21402,13 @@ static int coherence_run_live_scale_lost(void) {
     s_selftest_lose = LOSE_SUBMIT;
     (void)lost_frame(&got);
     ok = lsl_restart("a loss at 3x", 3, ssaa[3], want);
+    if (ok) {
+        s_selftest_lose = LOSE_SUBMIT;
+        (void)lost_frame(&got);
+        s_selftest_rescale_fail = 1;         /* the restart's own change to 3x */
+        ok = lsl_restart("a device that can't have 3x", 1, ssaa[1], want);
+        s_selftest_rescale_fail = 0;
+    }
     ok = ok && gegpu_set_render_scale(2, err, sizeof err);
     if (ok) {
         s_selftest_lose = LOSE_SLOT_WAIT;
@@ -21423,8 +21436,29 @@ static int coherence_run_live_scale_lost(void) {
         ok = gegpu_init() && s_scale == launch;
         if (!ok) fprintf(stderr, "gpu coherence selftest [%s]: FAIL a start without a loss has scale %d\n", name, s_scale);
     }
-    if (ok) printf("gpu coherence selftest: PASS %-22s the picked render scale and supersampling live through five "
+    if (ok) printf("gpu coherence selftest: PASS %-22s the picked render scale and supersampling live through six "
                    "restarts; a change the device is lost in is refused\n", name);
+    return ok;
+}
+
+static int coherence_run_live_scale_heavy(void) {
+    const char *name = "live-scale-heavy";
+    const int launch = s_scale;
+    uint64_t want = 0, got = 0;
+    char err[160] = "";
+    int restarts = 0, back = 1;
+    int ok = launch != 3 && lost_frame(&want) && lost_frame(&got) && got == want &&
+             gegpu_set_render_scale(3, err, sizeof err);
+    while (ok && back == 1 && s_scale == 3) {
+        s_selftest_lose = LOSE_SUBMIT;       /* what draws at 3x loses the device */
+        (void)lost_frame(&got);
+        back = sdl3vk_device_restart(&k_lost_users);
+        restarts++;
+    }
+    ok = ok && back == 1 && s_scale == launch && lost_frame(&got) && lost_frame(&got) && got == want;
+    if (ok) printf("gpu coherence selftest: PASS %-22s the game goes on at %dx after %d restarts\n", name, launch, restarts);
+    else fprintf(stderr, "gpu coherence selftest [%s]: FAIL a scale that loses the device: restart=%d after %d, render scale "
+                 "%d, the picture %s (%s)\n", name, back, restarts, s_scale, got == want ? "equal" : "DIFFERS", err);
     return ok;
 }
 
@@ -22977,6 +23011,7 @@ static int coherence_selftest_cases(void) {
         if (strcmp(only, "host-depth") == 0) return coherence_run_host_depth();
         if (strcmp(only, "live-scale") == 0) return coherence_run_live_scale();
         if (strcmp(only, "live-scale-lost") == 0) return coherence_run_live_scale_lost();
+        if (strcmp(only, "live-scale-heavy") == 0) return coherence_run_live_scale_heavy();
         if (strcmp(only, "live-scale-ref") == 0) return coherence_run_live_scale_ref();
         if (strcmp(only, "wide-raster") == 0) return coherence_run_wide_raster();
         if (strncmp(only, "ngef-", 5) == 0) return coherence_run_ngef_ram(only);
