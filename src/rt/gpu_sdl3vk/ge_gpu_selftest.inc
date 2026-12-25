@@ -21380,7 +21380,14 @@ static int coherence_run_device_lost(void) {
  * the launch's scale.
  *
  * live-scale-heavy: every frame at the picked scale loses the device. The game goes on at the launch's
- * scale before the restart runs out of tries. */
+ * scale while the restart has a try left, for a driver that needs one more.
+ *
+ * live-scale-slow: the driver comes back only in the ninth try. That says nothing against the picked
+ * scale, so it stays; lost once more, the tenth try goes without it. live-scale-last: a driver that comes
+ * back in the tenth goes without it at once, as no try is left to find out.
+ *
+ * live-scale-same: a scale picked that is the launch's own is not given up, however often the device is
+ * lost: there is no other to go on at. */
 static int lsl_restart(const char *what, int scale, int ssaa, const uint64_t want[]) {
     uint64_t got = 0;
     const int back = sdl3vk_device_restart(&k_lost_users);
@@ -21464,10 +21471,61 @@ static int coherence_run_live_scale_heavy(void) {
         back = sdl3vk_device_restart(&k_lost_users);
         restarts++;
     }
-    ok = ok && back == 1 && s_scale == launch && lost_frame(&got) && lost_frame(&got) && got == want;
+    ok = ok && back == 1 && s_scale == launch && sdl3vk_restart_tries() < SDL3VK_RESTART_TRIES && lost_frame(&got) &&
+         lost_frame(&got) && got == want;
     if (ok) printf("gpu coherence selftest: PASS %-22s the game goes on at %dx after %d restarts\n", name, launch, restarts);
     else fprintf(stderr, "gpu coherence selftest [%s]: FAIL a scale that loses the device: restart=%d after %d, render scale "
                  "%d, the picture %s (%s)\n", name, back, restarts, s_scale, got == want ? "equal" : "DIFFERS", err);
+    return ok;
+}
+
+static int coherence_run_live_scale_slow(int last) {
+    const char *name = last ? "live-scale-last" : "live-scale-slow";
+    const int launch = s_scale;
+    uint64_t want[GEGPU_RENDER_SCALE_MAX + 1] = {0}, got = 0;
+    int ssaa[GEGPU_RENDER_SCALE_MAX + 1] = {0};
+    char err[160] = "";
+    int ok = launch == 1 && lost_frame(&want[1]) && lost_frame(&got) && got == want[1];
+    ssaa[1] = s_ssaa;
+    ok = ok && gegpu_set_render_scale(3, err, sizeof err) && lost_frame(&want[3]) && lost_frame(&got) && got == want[3];
+    ssaa[3] = s_ssaa;
+    if (!ok) {
+        fprintf(stderr, "gpu coherence selftest [%s]: FAIL the frames without a loss (%s)\n", name, err);
+        return 0;
+    }
+    sdl3vk_selftest_restart_fails(PICKED_SCALE_TRIES + (last ? 1u : 0u));
+    s_selftest_lose = LOSE_SUBMIT;
+    (void)lost_frame(&got);
+    ok = last ? lsl_restart("a driver that is back in the last try", 1, ssaa[1], want)
+              : lsl_restart("a driver that is back in the ninth try", 3, ssaa[3], want);
+    if (ok && !last) {
+        s_selftest_lose = LOSE_SUBMIT;
+        (void)lost_frame(&got);
+        ok = lsl_restart("a device lost again after it", 1, ssaa[1], want);
+    }
+    if (ok) printf("gpu coherence selftest: PASS %-22s %s, the game goes on at %dx\n", name,
+                   last ? "with a driver back only in the last try"
+                        : "a slow driver keeps the picked render scale; lost again", launch);
+    return ok;
+}
+
+static int coherence_run_live_scale_same(void) {
+    const char *name = "live-scale-same";
+    const int launch = s_scale;
+    uint64_t got = 0;
+    char err[160] = "";
+    int ok = lost_frame(&got) && gegpu_set_render_scale(launch == 3 ? 2 : 3, err, sizeof err) &&
+             gegpu_set_render_scale(launch, err, sizeof err);
+    sdl3vk_selftest_restart_fails(0);
+    for (unsigned i = 0; ok && i < SDL3VK_RESTART_TRIES; i++) {
+        s_selftest_lose = LOSE_SUBMIT;
+        (void)lost_frame(&got);
+        ok = sdl3vk_device_restart(&k_lost_users) == 1 && s_scale == launch && s_scale_picked == launch;
+    }
+    if (ok) printf("gpu coherence selftest: PASS %-22s %dx, picked again, is kept through %u restarts\n", name, launch,
+                   SDL3VK_RESTART_TRIES);
+    else fprintf(stderr, "gpu coherence selftest [%s]: FAIL render scale %d, picked %d (want %d for both) after %u "
+                 "tries (%s)\n", name, s_scale, s_scale_picked, launch, sdl3vk_restart_tries(), err);
     return ok;
 }
 
@@ -23021,6 +23079,9 @@ static int coherence_selftest_cases(void) {
         if (strcmp(only, "live-scale") == 0) return coherence_run_live_scale();
         if (strcmp(only, "live-scale-lost") == 0) return coherence_run_live_scale_lost();
         if (strcmp(only, "live-scale-heavy") == 0) return coherence_run_live_scale_heavy();
+        if (strcmp(only, "live-scale-slow") == 0) return coherence_run_live_scale_slow(0);
+        if (strcmp(only, "live-scale-last") == 0) return coherence_run_live_scale_slow(1);
+        if (strcmp(only, "live-scale-same") == 0) return coherence_run_live_scale_same();
         if (strcmp(only, "live-scale-ref") == 0) return coherence_run_live_scale_ref();
         if (strcmp(only, "wide-raster") == 0) return coherence_run_wide_raster();
         if (strncmp(only, "ngef-", 5) == 0) return coherence_run_ngef_ram(only);

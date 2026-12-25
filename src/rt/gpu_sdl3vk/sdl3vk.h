@@ -464,8 +464,14 @@ void sdl3vk_device_lost_at(const char *step);
 void sdl3vk_note_gpu_work(const char *what, unsigned ops);
 /* Losses since sdl3vk_init, and the last one in words ("" before the first): the crash report. */
 unsigned sdl3vk_device_losses(void);
-/* The tries a restart has used, the one under way included, since the graphics last proved themselves. */
+/* Of the SDL3VK_RESTART_TRIES of a restart: those used since the graphics last proved themselves, the
+ * one under way included, and in how many of them the driver was back and made a device. */
+#define SDL3VK_RESTART_TRIES 10u
 unsigned sdl3vk_restart_tries(void);
+unsigned sdl3vk_restart_devices(void);
+#ifdef SR_GPU_COHERENCE_SELFTEST
+void sdl3vk_selftest_restart_fails(unsigned tries);   /* the coming tries find no driver, and none waits */
+#endif
 const char *sdl3vk_device_loss_text(void);
 /* A fault seam's own: the next loss reported is made up, and the device still works. */
 void sdl3vk_device_lost_made_up(void);

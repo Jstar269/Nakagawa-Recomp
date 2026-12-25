@@ -6956,18 +6956,23 @@ static void vulkan_stop(void) {
  * releases the presenter's, and makes them all again: one try at once, then at most one a second,
  * RESTART_TRIES in all. The count starts over only after the graphics worked for RESTART_PROVEN_NS,
  * so a driver that loses the device again at once (a draw of ours it cannot do) ends the tries. */
-#define RESTART_TRIES 10u
+#define RESTART_TRIES SDL3VK_RESTART_TRIES
 #define RESTART_CARD_WAITS 5u      /* tries that only take a card as good as the one before */
 #define RESTART_INTERVAL_NS UINT64_C(1000000000)
 #define RESTART_PROVEN_NS UINT64_C(30000000000)
 static unsigned s_restart_tries = 0;        /* since the graphics last proved themselves */
+static unsigned s_restart_devices = 0;      /* of those, the ones in which vulkan_start succeeded */
 unsigned sdl3vk_restart_tries(void) { return s_restart_tries; }
+unsigned sdl3vk_restart_devices(void) { return s_restart_devices; }
 static uint64_t s_restart_try_ns = 0;       /* when the last try began, 0 before the first */
 static uint64_t s_restart_done_ns = 0;      /* when the last one succeeded */
 /* The lifecycle selftest's clock scale: the interval between two tries, and how many of the coming
  * tries fail as a driver that is not back yet fails them. */
 static uint64_t s_restart_interval_ns = RESTART_INTERVAL_NS;
 static unsigned s_restart_fail_tries = 0;
+#ifdef SR_GPU_COHERENCE_SELFTEST
+void sdl3vk_selftest_restart_fails(unsigned tries) { s_restart_fail_tries = tries; s_restart_interval_ns = 0; }
+#endif
 
 /* Until the next try may begin: the window's events are taken, and the time stands still for a
  * window in the background or without a surface, where no try could succeed. 0: the window was
@@ -6995,7 +7000,8 @@ static void restart_on_this_stack(void *arg) {
      * neither the game nor a dialog. */
     const uint32_t pulse = s_button_pulse, pad_pulse = s_pad_pulse;
     const int keys = s_key_count;
-    if (s_restart_done_ns && began - s_restart_done_ns >= RESTART_PROVEN_NS) s_restart_tries = 0;
+    if (s_restart_done_ns && began - s_restart_done_ns >= RESTART_PROVEN_NS)
+        s_restart_tries = s_restart_devices = 0;
     call->result = -1;
     for (;;) {
         call->users->release();
@@ -7023,6 +7029,7 @@ static void restart_on_this_stack(void *arg) {
         if (s_restart_fail_tries) { s_restart_fail_tries--; s_init_steps = 0; s_init_fault_step = 1; }
         const int started = vulkan_start();
         s_restarting = s_restart_card_waits = 0;
+        if (started) s_restart_devices++;
         if (started && call->users->make() && !s_renderer_terminal) {
             s_restart_done_ns = SDL_GetTicksNS();
             fprintf(stderr, "sdl3vk: the graphics were restarted in %llu ms (try %u of %u)\n",
@@ -7109,7 +7116,7 @@ static void shutdown_on_this_stack(void *unused) {
     s_loss_text[0] = '\0';
     s_last_work = NULL;
     s_last_work_n = 0;
-    s_restart_tries = 0;
+    s_restart_tries = s_restart_devices = 0;
     s_restart_try_ns = s_restart_done_ns = 0;
     s_swap_extent_zero_fault = 0;
     s_swap_want_wider_fault = 0;
