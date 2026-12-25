@@ -199,6 +199,11 @@ int sdl3vk_display_unsupported(void);
  * gui_init refuses that window too instead of starting the game without one. */
 int sdl3vk_display_unsettled(void);
 
+/* 1 when the last sdl3vk_init failed because the player closed the game while the start waited for
+ * Android to give the window its surface back (#5500). Kept and cleared as
+ * sdl3vk_display_unsupported is. */
+int sdl3vk_start_closed(void);
+
 /* How a game frame is scaled into the window (issue #1129), chosen by SR_PRESENT_SCALING:
  *   sharp    (default) fit the window keeping the 480:272 aspect; at a fractional scale the frame
  *            is first enlarged with nearest filtering to the next integer multiple (the smaller
