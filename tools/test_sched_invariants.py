@@ -860,8 +860,8 @@ def frame_service_creation_problems(source):
 
 class HostThreadCreatorAuditTests(unittest.TestCase):
     """Only the documented OSK worker, diagnostic-stream drain, Android output pump,
-    RetroAchievements frame service, texture-scaling workers and preemption timer may create a
-    native host thread (docs/ARCHITECTURE.md, "Runtime host-thread audit")."""
+    RetroAchievements frame service, Linux keep-awake request, texture-scaling workers and
+    preemption timer may create a native host thread (docs/ARCHITECTURE.md, "Runtime host-thread audit")."""
 
     def test_native_thread_creators_are_allowlisted(self):
         pattern = HOST_THREAD_CREATOR_PATTERN
@@ -878,7 +878,8 @@ class HostThreadCreatorAuditTests(unittest.TestCase):
         self.assertEqual(
             creators, ["src/core/nk_adhoc_relay_client.c",  # Win32 DNS worker (#1139)
                        "src/core/nk_adhoc_relay_client.c",  # POSIX DNS worker (#1139)
-                       "src/core/nk_platform_posix.c",
+                       "src/core/nk_platform_posix.c",  # Linux's keep-awake request (#5855)
+                       "src/core/nk_platform_posix.c",  # the Android output pump
                        "src/core/nk_platform_win32.c",  # the RetroAchievements frame service
                        "src/rt/debug.c",
                        "src/rt/gpu_sdl3vk/tex_scale.c",
