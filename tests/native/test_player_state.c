@@ -9599,7 +9599,7 @@ static void test_build_identity_matches_the_python_digest(void) {
     assert(strcmp(identity.runtime_source_digest,
                   "61aa969c1ec9460b856e36b5f4703a2f809bbd6d385d640f1ec930ade70da478") == 0);
     assert(strcmp(identity.analyzer_sha256,
-                  "8f1c38e632e4836c32f6c509fa51de37732ee5d8f2f5f113ad3439e475026b58") == 0);
+                  "34cedb5477e2ba6830d73a0471f41c2c10fd3d0cd422645174dd918251b492b4") == 0);
     assert(strcmp(identity.codegen_sha256,
                   "e11c8fd1740ed0f4d16e62bf2780b8385ae7541a86b12ad89f3574ef47453bad") == 0);
     assert(strcmp(identity.planner_sha256,
