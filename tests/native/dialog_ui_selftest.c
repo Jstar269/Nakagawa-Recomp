@@ -399,6 +399,19 @@ static void test_session(void) {
     sr_dialog_ui_not_whole();
     CHECK(!sr_dialog_ui_active() && !sr_dialog_ui_draw_failed() && sr_msgdialog_overlay_poll() == 2,
           "session: a question not shown whole is answered No, with no latch");
+    CHECK(sr_dialog_ui_awaiting_draw(), "session: the part of it that was drawn is still on the window");
+    sr_dialog_ui_drawn(1);
+    CHECK(!sr_dialog_ui_awaiting_draw(), "session: one present without it takes that off");
+    /* Also where the title does not take Circle: nobody saw it, so nobody said Yes (#5899). */
+    CHECK(sr_dialog_ui_msg_open(units("Delete?"), 0, 0u, 0x10u, 1) == 1,
+          "session: a question that refuses Circle opens");
+    sr_dialog_ui_not_whole();
+    CHECK(!sr_dialog_ui_active() && !sr_dialog_ui_draw_failed() && sr_msgdialog_overlay_poll() == 2,
+          "session: it is answered No as well when it is not shown whole");
+    CHECK(sr_dialog_ui_msg_open(units("Saved"), 0, 0u, 0u, 0) == 1, "session: a message without a question opens");
+    sr_dialog_ui_not_whole();
+    CHECK(!sr_dialog_ui_active() && sr_msgdialog_overlay_poll() == 0,
+          "session: a message without a question gets no answer of its own");
     CHECK(sr_dialog_ui_msg_open(units("Later"), 0, 0u, 0x10u, 0) == 1 && sr_dialog_ui_active(),
           "session: the next question waits for the person");
     sr_dialog_ui_key(MSGDIALOG_KEY_SELECT);
