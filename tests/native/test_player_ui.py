@@ -8854,7 +8854,8 @@ class NativePlayerUiTests(unittest.TestCase):
             add_events = ("WAIT_VIEW=experimental|unsupported|supported|error,15000",
                           "WAIT_MS=100", "KEY_RETURN", "WAIT_VIEW=library,5000", "WAIT_COVER_ART=15000")
             off_run = self.next_ui_run(
-                "library", add_events, drop_bytes=("source-owned.iso", iso),
+                # The second more catches a request that starts later by itself.
+                "library", add_events + ("WAIT_MS=1000",), drop_bytes=("source-owned.iso", iso),
                 disc_list=disc_list, env_extra={"NK_UI_TEST_COVER_ART_DIR": str(cover_dir)},
             )
             off_settings = off_run["settings"]
