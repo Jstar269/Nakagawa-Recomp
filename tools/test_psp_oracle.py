@@ -4060,7 +4060,7 @@ class PspOracleBuildRouteTests(unittest.TestCase):
                          | {128, 129, 130, 132, 133, 134, 135, 136, 137, 138, 139, 140, 141, 200, 201, 202, 203}
                          | {150, 151, 152, 153, 154, 155, 156, 157, 158, 159, 160, 161, 162, 163, 164, 165, 166, 167, 168, 169, 170, 171, 172, 173, 174, 175, 176, 177, 181, 182, 183, 184, 185, 186, 187, 188, 189, 190, 191, 192, 193, 194, 195}
                          | {196, 197, 198, 199}
-                         | {204, 206, 207, 208, 209, 213},
+                         | {204, 206, 207, 208, 209, 210, 213, 215, 217},
                          set(ids))
         self.assertNotIn("psp_b1_imports.S", self.makefile)
         self.assertNotIn("psp_b2_imports.S", self.makefile)
@@ -5185,6 +5185,9 @@ class PspDmacProbeTests(unittest.TestCase):
                 "PSP-HLE-IO-OPEN-001", "PSP-CPU-EDGES-001",
                 # The 2026-12-23 (UTC) hle-hprm-keys run of e8f96af26 (#5678, boot 358, XMB context).
                 "PSP-HLE-HPRM-002",
+                # The 2026-12-23 (UTC) ge-family run of 96b5208f0 (#2808, boot 360, XMB context) and the ge-family-edges
+                # run of c23ecf0e9 (boot 365) and ge-corner-grid run of a666efccc (boot 368).
+                "PSP-GE-FAMILY-001", "PSP-GE-FAMILY-002", "PSP-GE-FAMILY-003",
             },
         )
         self.assertEqual(
@@ -20258,6 +20261,171 @@ class GeLightProbeTests(unittest.TestCase):
         self.assertEqual(counts["d-k128-r16"], 16)
 
 
+class GeFamilyProbeTests(unittest.TestCase):
+    """CASE=ge-family (210, PSP-GE-FAMILY-001) in probe_ge_sample.c (#2808): the cell block is the
+    software GE's (hle_thread_selftest.c), the stream is the registry's, and the case writes only
+    the block it saves, inside the frame buffer the XMB may own."""
+
+    makefile: ClassVar[str]
+    probe: ClassVar[str]
+    section: ClassVar[str]
+    START = "/* ==== GE family cells (PSP-GE-FAMILY-001, #2808) ===="
+    END = "/* ==== end of the GE family cells ==== */"
+
+    @classmethod
+    def setUpClass(cls) -> None:
+        fixture = Path(__file__).resolve().parents[1] / "tests" / "fixtures" / "psp_oracle"
+        cls.makefile = (fixture / "Makefile").read_text(encoding="utf-8")
+        cls.probe = probe_source(fixture / "probe_ge_sample.c")
+        start = cls.probe.index("#if PSP_ORACLE_CASE == GE_CASE_FAMILY || PSP_ORACLE_CASE == GE_CASE_FAMILY_EDGES ||")
+        cls.section = cls.probe[start:cls.probe.index("#else /* GE_CASE_FAMILY_EDGES */", start)]
+
+    def test_route_registration_and_log(self) -> None:
+        self.assertIn("else ifeq ($(CASE),ge-family)\nCASE_ID = 210\n", self.makefile)
+        self.assertIn("else ifeq ($(CASE),ge-family)\nTARGET = $(BUILD_DIR)/ge_family\n"
+                      "OBJS = $(BUILD_DIR)/probe_ge_sample.o $(BUILD_DIR)/threadman_user_imports.o\n",
+                      self.makefile)
+        self.assertIn("#define GE_CASE_FAMILY 210\n", self.probe)
+        log = _campaign_host0_log_path(Path("/scratch"), "ge-family").name
+        self.assertIn('#define HLE_CAMPAIGN_ID "ge-family"\n#define HLE_TEST_ID "PSP-GE-FAMILY-001"\n'
+                      f'#define HLE_LOG "host0:/{log}"', self.probe)
+        self.assertEqual(_campaign_completeness_contract("ge-family"), "strict-golden-sequence")
+
+    def test_software_ge_runs_the_same_cells(self) -> None:
+        native = (Path(__file__).resolve().parents[1] / "tests" / "native" / "hle_thread_selftest.c"
+                  ).read_text(encoding="utf-8")
+        blocks = [text[text.index(self.START):text.index(self.END)] for text in (self.section, native)]
+        self.assertEqual(blocks[0], blocks[1])
+        self.assertIn("    test_ge_family_cells_match_psp();\n", native)
+
+    def test_stream_is_the_cell_table(self) -> None:
+        names = tuple(re.findall(r'^    \{"([a-z0-9-]+)", GF_K_', self.section, re.MULTILINE))
+        self.assertEqual(names, parse_golden.GE_FAMILY_CELLS)
+        self.assertIn(f"#define GF_CELL_COUNT {len(names)}u\n", self.section)
+        spec, counts = CAMPAIGN_PROBE_CASES["ge-family"]
+        self.assertEqual(spec.ordered_cases[:6], ("cu-thr-f0-draw", "cu-thr-f0-r0", "cu-thr-f0-r1",
+                                                  "cu-thr-f0-r2", "cu-thr-f0-r3", "cu-thr-f1-draw"))
+        self.assertEqual(spec.ordered_cases[-2:], ("vram-restore", "ge-family-done"))
+        self.assertEqual((counts["gb-in-draw"], counts["gb-in-r3"], counts["vram-restore"]), (14, 16, 2))
+
+    def test_only_the_saved_block_is_written_and_every_wait_is_bounded(self) -> None:
+        code = _c_code(self.section)
+        self.assertEqual(set(re.findall(r"\b(sce\w+)\s*\(", code)), {
+            "sceGeEdramGetAddr", "sceGeListEnQueue", "sceGeListSync", "sceGeDrawSync",
+            "sceGeBreak", "sceKernelDcacheWritebackAll", "sceKernelDelayThread",
+            "sceKernelGetSystemTimeLow"})
+        self.assertIn("#define GF_FB_OFFSET 0x00100000u", self.section)
+        self.assertIn("#define GF_SAVE_WORDS (GF_BLOCK_WORDS + GF_GUARD_WORDS)", self.section)
+        # The one loop that is not a counted for gives up after GF_ATTEMPTS draws.
+        self.assertEqual(code.count("while ("), 1)
+        self.assertIn("} while (r.idle && r.guard != 0u && attempts < GF_ATTEMPTS);", code)
+        run = _c_function_bodies(code)["hle_run"]
+        self.assertLess(run.index("s_gf_save[i] = fb[i];"), run.index("gf_draw("))
+        self.assertLess(run.index("gf_draw("), run.index("fb[i] = s_gf_save[i];"))
+        # Depth writes are off in the base state and no cell overrides that; the two cells that turn
+        # on the depth test (always passing) read 256 rows of 256 inside video memory.
+        for word in ("GF_W(0xe7, 1);", "GF_W(0xde, 1);"):
+            self.assertIn(word, code)
+        overrides = re.findall(r"0x([0-9a-f]{2})[0-9a-f]{6}u", code[code.index("gf_cells["):code.index("gf_bands[")])
+        self.assertEqual(set(overrides), {
+            "1d", "9b", "d4", "d5", "16", "15", "c2", "c5", "21", "df", "1c",     # the first 75 cells
+            "17", "18", "53", "55", "56", "57", "5c", "5e", "5f", "c9",           # material and highlight
+            "9e", "9f", "23", "45", "4c"})                                        # depth buffer, lines
+        depth = re.findall(r"\{0x9e([0-9a-f]{6})u, 0x9f040100u, 0x23000001u\}", code)
+        self.assertEqual(depth, ["1e0000", "1c0000"])
+        self.assertEqual(code.count("0x23000001u"), 2)
+        self.assertLessEqual(max(int(offset, 16) for offset in depth) + 256 * 256 * 2, 0x200000)
+
+
+class GeFamilyEdgeProbeTests(unittest.TestCase):
+    """CASE=ge-family-edges (215, PSP-GE-FAMILY-002) in probe_ge_sample.c (#5717, #5776, #5777)."""
+
+    makefile: ClassVar[str]
+    probe: ClassVar[str]
+    section: ClassVar[str]
+
+    @classmethod
+    def setUpClass(cls) -> None:
+        fixture = Path(__file__).resolve().parents[1] / "tests" / "fixtures" / "psp_oracle"
+        cls.makefile = (fixture / "Makefile").read_text(encoding="utf-8")
+        cls.probe = probe_source(fixture / "probe_ge_sample.c")
+        start = cls.probe.index("#else /* GE_CASE_FAMILY_EDGES */\n")
+        cls.section = cls.probe[start:cls.probe.index("#endif /* GE_CASE_FAMILY or GE_CASE_FAMILY_EDGES */", start)]
+
+    def test_route_registration_and_log(self) -> None:
+        self.assertIn("else ifeq ($(CASE),ge-family-edges)\nCASE_ID = 215\n", self.makefile)
+        self.assertIn("#define GE_CASE_FAMILY_EDGES 215\n", self.probe)
+        self.assertIn("else ifeq ($(CASE),ge-corner-grid)\nCASE_ID = 217\n", self.makefile)
+        self.assertIn("#define GE_CASE_CORNER_GRID 217\n", self.probe)
+        log = _campaign_host0_log_path(Path("/scratch"), "ge-family-edges").name
+        self.assertIn('#define HLE_CAMPAIGN_ID "ge-family-edges"\n#define HLE_TEST_ID "PSP-GE-FAMILY-002"\n'
+                      f'#define HLE_LOG "host0:/{log}"', self.probe)
+        self.assertEqual(_campaign_completeness_contract("ge-family-edges"), "strict-golden-sequence")
+
+    def test_stream_is_the_cell_table(self) -> None:
+        names = tuple(re.findall(r'\{"([a-z0-9-]+)", G2_(?!SNAP)', self.section))
+        self.assertEqual(names, parse_golden.GE_FAMILY_EDGE_CELLS)
+        self.assertEqual(tuple(re.findall(r'\{"([a-z0-9-]+)", G2_SNAP', self.section)),
+                         parse_golden.GE_CORNER_GRID_CELLS)
+        self.assertEqual(CAMPAIGN_PROBE_CASES["ge-corner-grid"][0].ordered_cases[-2:],
+                         ("vram-restore", "ge-corner-grid-done"))
+        self.assertEqual(len(set(names)), len(names))
+        self.assertIn(f"#define G2_CELL_COUNT {len(names)}u\n", self.section)
+        spec, counts = CAMPAIGN_PROBE_CASES["ge-family-edges"]
+        self.assertEqual(spec.ordered_cases[:6], tuple(f"ls-3760-up-{part}" for part in (
+            "draw", "m0", "m1", "m2", "m3", "px")))
+        self.assertEqual(spec.ordered_cases[-2:], ("vram-restore", "ge-family-edges-done"))
+        self.assertEqual((counts["nx-list-draw"], counts["nx-list-px"], counts["vram-restore"]), (14, 64, 2))
+
+    def test_the_first_lines_come_in_pairs_from_both_ends(self) -> None:
+        body = self.section[self.section.index("g2_lines[33][4] = {"):]
+        ends = [tuple(row.split(", ")) for row in re.findall(r"\{(-?[\d.]+f, [^{}]+)\}", body[:body.index("};")])]
+        self.assertEqual(len(ends), 33)
+        for there, back in zip(ends[:18:2], ends[1:18:2], strict=True):
+            self.assertEqual(there, back[2:] + back[:2])
+
+    def test_the_selftests_carry_the_same_cells_and_psp_digests(self) -> None:
+        root = Path(__file__).resolve().parents[1]
+        native = (root / "tests" / "native" / "hle_thread_selftest.c").read_text(encoding="utf-8")
+        vulkan = (root / "src" / "rt" / "gpu_sdl3vk" / "ge_gpu_selftest.inc").read_text(encoding="utf-8")
+
+        def cut(text: str, start: str, end: str) -> str:
+            self.assertEqual(text.count(start), 1, start)
+            at = text.index(start)
+            return text[at:text.index(end, at)]
+
+        first = ("/* ==== GE family cells (PSP-GE-FAMILY-001", "/* ==== end of the GE family cells")
+        edges = ("/* ==== GE family edge cells (PSP-GE-FAMILY-002", "/* ==== end of the GE family edge cells")
+        self.assertEqual(cut(self.probe, *edges), cut(native, *edges))
+        self.assertEqual(cut(self.probe, *edges), cut(vulkan, *edges))
+        self.assertEqual(cut(native, *first), cut(vulkan, *first))
+        for table in ("s_gf_psp[GF_CELL_COUNT] = {", "s_g2_psp[G2_CELL_COUNT] = {", "s_g3_psp[G3_CELL_COUNT] = {"):
+            self.assertEqual(cut(native, table, "\n};"), cut(vulkan, table, "\n};"))
+        # The Vulkan case expects ge.c to differ from the PSP in exactly the cells the native test names.
+        known = [name for table in ("s_gf_known[] = {", "s_g2_known[] = {", "s_g3_known[] = {")
+                 for name in re.findall(r'"([a-z0-9-]+)"', cut(native, table, "\n};"))]
+        self.assertEqual(re.findall(r'"([a-z0-9-]+)"', cut(vulkan, "k_gf_vk_ge[] = {", "\n};")), known)
+        for call in ("    test_ge_family_edge_cells_match_psp();\n", "    test_ge_corner_grid_cells_match_psp();\n"):
+            self.assertIn(call, native)
+        self.assertIn("    if (!coherence_run_psp_family()) ok = 0;\n", vulkan)
+
+    def test_only_the_saved_block_is_written_and_every_wait_is_bounded(self) -> None:
+        code = _c_code(self.section)
+        self.assertEqual(set(re.findall(r"\b(sce\w+)\s*\(", code)), {
+            "sceGeListEnQueue", "sceGeDrawSync", "sceGeBreak", "sceKernelDcacheWritebackAll",
+            "sceKernelDelayThread", "sceKernelGetSystemTimeLow"})
+        self.assertEqual(code.count("while ("), 1)
+        self.assertIn("} while (r.idle && r.guard != 0u && attempts < GF_ATTEMPTS);", code)
+        run = _c_function_bodies(code)["hle_run"]
+        self.assertLess(run.index("s_gf_save[i] = fb[i];"), run.index("g2_draw("))
+        self.assertLess(run.index("g2_draw("), run.index("fb[i] = s_gf_save[i];"))
+        # No cell turns on a buffer the base state leaves off (depth writes, stencil, blending).
+        self.assertEqual(set(re.findall(r"G2_W\((0x[0-9a-f]+)", code)),
+                         {"0x04", "0x45", "0x4c", "0x50", "0x48", "0x01", "0x12", "0x0f", "0x0c"})
+        words = {word[:4] for word in re.findall(r"0x[0-9a-f]{8}u", code[code.index("g2_cells["):code.index("g2_lines[")])}
+        self.assertEqual(words, {"0x15", "0x1c"})
+
+
 class GeOverlapProbeTests(unittest.TestCase):
     """CASE=ge-overlap (153, PSP-GE-OVERLAP-001) in probe_ge_sample.c: the #2109 GE overlap
     cells. Overlapping translucent layers in one PRIM and in one PRIM each, read back raw in
@@ -23483,6 +23651,9 @@ class Record20261015Tests(unittest.TestCase):
             ("hle-io-open-cells", "PSP-HLE-IO-OPEN-001", "MEASURED"),
             ("cpu-edges", "PSP-CPU-EDGES-001", "MEASURED"),
             ("hle-hprm-keys", "PSP-HLE-HPRM-002", "MEASURED"),
+            ("ge-family", "PSP-GE-FAMILY-001", "MEASURED"),
+            ("ge-family-edges", "PSP-GE-FAMILY-002", "MEASURED"),
+            ("ge-corner-grid", "PSP-GE-FAMILY-003", "MEASURED"),
             ("ge-raster-bounds", "PSP-GE-RASTER-002", "MEASURED"),
             ("ge-depth-round", "PSP-GE-RASTER-003", "MEASURED"),
             ("ge-depth-bounds", "PSP-GE-RASTER-004", "MEASURED"),
