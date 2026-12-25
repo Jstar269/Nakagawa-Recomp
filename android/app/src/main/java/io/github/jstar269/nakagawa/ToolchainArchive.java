@@ -16,7 +16,9 @@ import java.nio.file.Files;
 import java.nio.file.LinkOption;
 import java.util.ArrayList;
 import java.util.Arrays;
+import java.util.HashSet;
 import java.util.List;
+import java.util.Set;
 import java.util.concurrent.Executor;
 
 /**
@@ -27,6 +29,8 @@ import java.util.concurrent.Executor;
  * <p>It reads that form and refuses everything else, so an archive cannot place a file
  * outside the target folder: a link, a device or any other entry type; an absolute path or one
  * with a "." or ".." part; a header whose checksum does not match; or an archive that ends early.
+ * It also refuses what would leave a damaged archive's files passing for all of them: a name that
+ * comes twice, data after the end, and sizes past the limits below.
  * A file whose mode is executable stays executable for its owner. Each file is synced to storage
  * before the next entry, so the caller's completion stamp, written after, never outlives its data.
  *
@@ -38,6 +42,12 @@ import java.util.concurrent.Executor;
  */
 final class ToolchainArchive {
     private static final int BLOCK = 512;
+    /** The limits of one archive, far above what the staging step writes (about 4,300 files in all). */
+    private static final long MAX_FILE = 256L << 20;
+    private static final long MAX_BYTES = 1L << 30;
+    private static final int MAX_ENTRIES = 1 << 16;
+    private static final int MAX_NAME = 1024;
+    private static final int MAX_PAX = 1 << 20;
 
     private ToolchainArchive() {}
 
@@ -66,22 +76,39 @@ final class ToolchainArchive {
     /** Reads the archive; with a null {@code root}, only checks it and counts its files. */
     private static int walk(InputStream in, File root, Progress progress) throws IOException {
         byte[] header = new byte[BLOCK];
+        boolean pax = false;  // a PAX header was read whose entry has not come yet
         String paxPath = null;
+        Names names = new Names();
+        long bytes = 0;
         int files = 0;
         while (true) {
             if (!readFully(in, header)) throw new IOException("archive ends without its end blocks");
-            if (isZero(header)) return files;
-            checkSum(header);
-            long size = octal(header, 124, 12);
+            boolean end = isZero(header);
+            if (!end) checkSum(header);
             char type = (char) header[156];
+            if (pax && (end || type == 'x')) throw new IOException("a PAX header without its entry");
+            if (end) {
+                checkEnd(in, header);
+                return files;
+            }
+            long size = octal(header, 124, 12);  // never negative: 12 octal digits at most
             if (type == 'x') {
-                paxPath = paxValue(readBytes(in, size), "path");
+                byte[] records = readBytes(in, size);
                 skipPadding(in, size);
+                // It would replace the header's size; the staging step writes none.
+                if (paxValue(records, "size") != null) throw new IOException("a PAX header with a size");
+                paxPath = paxValue(records, "path");
+                pax = true;
                 continue;
             }
             String name = paxPath != null ? paxPath : ustarName(header);
+            pax = false;
             paxPath = null;
             String relative = relativePath(name);
+            if (size > MAX_FILE) throw new IOException(name + ": larger than " + (MAX_FILE >> 20) + " MiB");
+            bytes += size;
+            if (bytes > MAX_BYTES) throw new IOException("the archive holds more than " + (MAX_BYTES >> 20) + " MiB");
+            names.add(name, relative, type == '5');
             File file = root != null ? resolve(root, name, relative) : null;
             if (type == '5') {
                 if (size != 0) throw new IOException(name + ": a folder with contents");
@@ -112,8 +139,45 @@ final class ToolchainArchive {
         }
     }
 
+    /** The names one archive has held so far, to refuse one that comes twice or as file and folder. */
+    private static final class Names {
+        private final Set<String> files = new HashSet<>();
+        private final Set<String> folders = new HashSet<>();
+
+        /** Notes an entry and the folders it is in. A folder may be named again: that changes nothing. */
+        void add(String name, String relative, boolean folder) throws IOException {
+            if (files.contains(relative) || (!folder && folders.contains(relative))) {
+                throw new IOException(name + ": a second entry of that name");
+            }
+            for (int slash = relative.lastIndexOf('/'); slash > 0; slash = relative.lastIndexOf('/', slash - 1)) {
+                String parent = relative.substring(0, slash);
+                if (files.contains(parent)) throw new IOException(name + ": " + parent + " is a file, not a folder");
+                if (!folders.add(parent)) break;  // known, and so are the folders it is in
+            }
+            (folder ? folders : files).add(relative);
+            if (files.size() + folders.size() > MAX_ENTRIES) {
+                throw new IOException("the archive holds more than " + MAX_ENTRIES + " files and folders");
+            }
+        }
+    }
+
+    /**
+     * After the first of the end's two zero blocks: the second, then nothing but the zeros that
+     * fill up the archive's last record. A zeroed header in the middle is not taken for the end.
+     */
+    private static void checkEnd(InputStream in, byte[] block) throws IOException {
+        if (!readFully(in, block) || !isZero(block)) throw new IOException("archive ends without its end blocks");
+        byte[] buffer = new byte[1 << 13];
+        for (int n; (n = in.read(buffer)) >= 0;) {
+            for (int i = 0; i < n; i++) {
+                if (buffer[i] != 0) throw new IOException("the archive holds data after its end");
+            }
+        }
+    }
+
     /** {@code name} without a trailing "/", refused unless it is a plain relative path. */
     private static String relativePath(String name) throws IOException {
+        if (name.length() > MAX_NAME) throw new IOException("a name longer than " + MAX_NAME + " characters");
         String trimmed = name.endsWith("/") ? name.substring(0, name.length() - 1) : name;
         if (trimmed.isEmpty() || trimmed.startsWith("/")) throw new IOException(name + ": not a relative path");
         for (String part : trimmed.split("/", -1)) {
@@ -212,7 +276,7 @@ final class ToolchainArchive {
     }
 
     private static byte[] readBytes(InputStream in, long size) throws IOException {
-        if (size > 1 << 20) throw new IOException("PAX header larger than 1 MiB");
+        if (size > MAX_PAX) throw new IOException("a PAX header larger than " + (MAX_PAX >> 20) + " MiB");
         byte[] data = new byte[(int) size];
         if (!readFully(in, data)) throw new IOException("archive ends inside a PAX header");
         return data;
@@ -391,11 +455,16 @@ final class ToolchainArchive {
                 total = 0;
                 error = null;
             }
-            changed();
+            // Whatever ends the start before the run, no waiter is left with a state RUNNING that
+            // nothing will end: a refused task, a listener's failure, or no memory for the thread.
             try {
+                changed();
                 executor.execute(this::run);
             } catch (RuntimeException e) {
                 finish(Status.State.FAILED, "cannot start the unpack: " + describe(e));
+            } catch (Error e) {
+                finish(Status.State.FAILED, "cannot start the unpack: " + describe(e));
+                throw e;
             }
             return true;
         }
@@ -447,13 +516,15 @@ final class ToolchainArchive {
         private void run() {
             try {
                 unpackAll();
-                finish(Status.State.DONE, null);
             } catch (IOException | RuntimeException e) {
                 finish(Status.State.FAILED, describe(e));
+                return;
             } catch (Error e) {
                 finish(Status.State.FAILED, describe(e));  // never left RUNNING for a waiter
                 throw e;
             }
+            // Outside the try: a listener that fails cannot turn a complete unpack into a failed one.
+            finish(Status.State.DONE, null);
         }
 
         private void unpackAll() throws IOException {

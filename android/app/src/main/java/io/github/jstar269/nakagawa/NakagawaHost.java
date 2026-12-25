@@ -370,6 +370,9 @@ final class NakagawaHost {
                 sBundlesToolchain = bundlesToolchain;
             }
             if (!stamp.equals(ToolchainArchive.readText(stampFile))) {
+                // The old stamp first, so that a copy that ends part way leaves none: the APK the
+                // old one names can come up again after a start that could not read the version.
+                ToolchainArchive.deleteTree(stampFile);
                 // Replace only what the APK bundles (assets/, demos/, titles/), never the user's
                 // data. A demos/ or titles/ an earlier APK unpacked and this one does not carry
                 // goes first, so the launcher does not list a demo this APK does not ship.

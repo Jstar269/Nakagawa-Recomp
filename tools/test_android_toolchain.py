@@ -526,7 +526,8 @@ ARCHIVE_MAIN = """package io.github.jstar269.nakagawa;
 public final class ArchiveMain {
     public static void main(String[] args) throws Exception {
         try (java.io.InputStream in = new java.io.FileInputStream(args[0])) {
-            System.out.println("FILES " + ToolchainArchive.unpack(in, new java.io.File(args[1])));
+            System.out.println("FILES " + (args.length == 1 ? ToolchainArchive.count(in)
+                : ToolchainArchive.unpack(in, new java.io.File(args[1]))));
         } catch (java.io.IOException e) {
             System.out.println("REFUSED " + e.getMessage());
             System.exit(3);
@@ -561,6 +562,10 @@ class ToolchainArchiveTests(unittest.TestCase):
     def unpack(self, archive: Path, target: Path) -> subprocess.CompletedProcess[str]:
         return subprocess.run(["java", "-cp", str(self.classes), "io.github.jstar269.nakagawa.ArchiveMain",
                                str(archive), str(target)], capture_output=True, text=True, check=False)
+
+    def count(self, archive: Path) -> subprocess.CompletedProcess[str]:
+        return subprocess.run(["java", "-cp", str(self.classes), "io.github.jstar269.nakagawa.ArchiveMain",
+                               str(archive)], capture_output=True, text=True, check=False)
 
     def test_a_staged_archive_unpacks_to_the_same_files(self) -> None:
         long_name = "lib/python3.15/" + "/".join(["deep"] * 30) + "/module.py"  # past ustar's 100 bytes
@@ -606,6 +611,25 @@ class ToolchainArchiveTests(unittest.TestCase):
                 info.size = len(data) if info.isreg() else 0
                 tar.addfile(info, io.BytesIO(data) if info.isreg() else None)
 
+    @staticmethod
+    def _header(name: bytes, size: int | bytes, kind: bytes) -> bytes:
+        """One ustar header with a right checksum; a ``size`` of bytes is the field as it stands."""
+        block = bytearray(512)
+        block[0:len(name)] = name
+        block[100:124] = b"0000644\0" b"0000000\0" b"0000000\0"
+        block[124:136] = size if isinstance(size, bytes) else b"%011o\0" % size
+        block[136:148] = b"00000000000\0"
+        block[156:157] = kind
+        block[257:265] = b"ustar\x0000"
+        block[148:156] = b" " * 8
+        block[148:156] = b"%06o\0 " % sum(block)
+        return bytes(block)
+
+    def refused_blocks(self, *blocks: bytes, written: frozenset[str] = frozenset()) -> str:
+        """As ``refused``, for an archive of ``blocks``, each filled up to 512 bytes."""
+        data = b"".join(block + bytes(-len(block) % 512) for block in blocks)
+        return self.refused(lambda archive: archive.write_bytes(data), written)
+
     def test_a_link_is_refused(self) -> None:
         link = tarfile.TarInfo("usr/lib/libc.so")
         link.type, link.linkname = tarfile.SYMTYPE, "/system/lib64/libc.so"
@@ -625,6 +649,86 @@ class ToolchainArchiveTests(unittest.TestCase):
                 out = self.refused(lambda a, n=name: self._tar(a, (tarfile.TarInfo(n), b"x")))
                 self.assertEqual(out.strip(), f"REFUSED {name}{reason}")
 
+    def test_a_name_that_comes_twice_is_refused(self) -> None:
+        # A second file would replace the first unseen; the others clash as a file and a folder.
+        cases = {
+            ("a", "a"): "a: a second entry of that name",
+            ("a", "a/b"): "a/b: a is a file, not a folder",
+            ("a/b", "a"): "a: a second entry of that name",
+        }
+        for (first, second), reason in cases.items():
+            with self.subTest(first=first, second=second):
+                out = self.refused(lambda a, n=(first, second): self._tar(
+                    a, *((tarfile.TarInfo(name), b"x") for name in n)), frozenset({"a", first}))
+                self.assertEqual(out.strip(), f"REFUSED {reason}")
+
+    def test_an_entry_does_not_go_through_a_link_out_of_the_folder(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="nk-tc-test-") as tmp:
+            archive, target, outside = Path(tmp) / "a.tar", Path(tmp) / "target", Path(tmp) / "outside"
+            target.mkdir()
+            outside.mkdir()
+            try:
+                (target / "usr").symlink_to(outside, target_is_directory=True)
+            except OSError as error:
+                self.skipTest(f"no symbolic links here: {error}")
+            self._tar(archive, (tarfile.TarInfo("usr/evil"), b"x"))
+            result = self.unpack(archive, target)
+            self.assertEqual(result.returncode, 3, result.stdout + result.stderr)
+            self.assertIn("usr/evil: outside ", result.stdout)
+            self.assertEqual(list(outside.iterdir()), [])
+
+    def test_a_size_past_the_limits_is_refused_before_it_is_written(self) -> None:
+        end = bytes(1024)
+        self.assertIn("f: larger than 256 MiB",
+                      self.refused_blocks(self._header(b"f", (256 << 20) + 1, b"0"), end))
+        self.assertIn("f: larger than 256 MiB",
+                      self.refused_blocks(self._header(b"f", b"7" * 12, b"0"), end))    # the field's largest
+        self.assertIn("a PAX header larger than 1 MiB",
+                      self.refused_blocks(self._header(b"pax", b"7" * 12, b"x"), end))
+        # GNU tar's binary form, here -1, is no size of the form the staging step writes.
+        self.assertIn("bad octal field", self.refused_blocks(self._header(b"f", b"\xff" * 12, b"0"), end))
+        name = b"n" * 1025
+        self.assertIn("a name longer than 1024", self.refused_blocks(
+            self._header(b"pax", len(name) + 11, b"x"), b"%d path=%s\n" % (len(name) + 11, name),
+            self._header(b"f", 0, b"0"), end))
+
+    def test_a_whole_past_the_limits_is_refused(self) -> None:
+        # Four files of 256 MiB are the limit; counted from a sparse file, so nothing is stored.
+        def build(archive: Path) -> None:
+            with archive.open("wb") as out:
+                for number in range(4):
+                    out.write(self._header(b"f%d" % number, 256 << 20, b"0"))
+                    out.seek(256 << 20, os.SEEK_CUR)
+                out.write(self._header(b"last", 1, b"0") + bytes(512) + bytes(1024))
+        with tempfile.TemporaryDirectory(prefix="nk-tc-test-") as tmp:
+            archive = Path(tmp) / "a.tar"
+            build(archive)
+            self.assertEqual(self.count(archive).stdout.strip(), "REFUSED the archive holds more than 1024 MiB")
+            folders = Path(tmp) / "folders.tar"
+            folders.write_bytes(b"".join(self._header(b"d%d" % n, 0, b"5") for n in range(65537)) + bytes(1024))
+            self.assertEqual(self.count(folders).stdout.strip(),
+                             "REFUSED the archive holds more than 65536 files and folders")
+
+    def test_a_pax_size_is_refused(self) -> None:
+        # It replaces the header's size, which would otherwise be read as if it were right.
+        self.assertIn("a PAX header with a size", self.refused_blocks(
+            self._header(b"pax", 9, b"x"), b"9 size=1\n", self._header(b"f", 0, b"0"), bytes(1024)))
+
+    def test_a_pax_header_without_its_entry_is_refused(self) -> None:
+        pax = (self._header(b"pax", 9, b"x"), b"9 path=a\n")
+        self.assertIn("a PAX header without its entry", self.refused_blocks(*pax, bytes(1024)))
+        self.assertIn("a PAX header without its entry",
+                      self.refused_blocks(*pax, *pax, self._header(b"f", 0, b"0"), bytes(1024)))
+
+    def test_anything_after_the_end_is_refused(self) -> None:
+        # One zeroed header must not end the archive early and pass for all of it.
+        first, second = self._header(b"a", 0, b"0"), self._header(b"b", 0, b"0")
+        written = frozenset({"a"})
+        self.assertIn("ends without its end blocks",
+                      self.refused_blocks(first, bytes(512), second, bytes(1024), written=written))
+        self.assertIn("ends without its end blocks", self.refused_blocks(first, bytes(512), written=written))
+        self.assertIn("data after its end", self.refused_blocks(first, bytes(1024), second, written=written))
+
     def test_a_damaged_header_is_refused(self) -> None:
         def build(archive: Path) -> None:
             self._tar(archive, (tarfile.TarInfo("usr/a.h"), b"a"))
@@ -643,23 +747,9 @@ class ToolchainArchiveTests(unittest.TestCase):
     def test_a_pax_record_length_that_overflows_is_refused(self) -> None:
         # The second record's length, added to its offset, passes Integer.MAX_VALUE; the bound
         # check must refuse it with an IOException, not index the array with the wrapped sum.
-        def header(name: bytes, size: int, kind: bytes) -> bytes:
-            block = bytearray(512)
-            block[0:len(name)] = name
-            block[100:124] = b"0000644\0" b"0000000\0" b"0000000\0"
-            block[124:136] = b"%011o\0" % size
-            block[136:148] = b"00000000000\0"
-            block[156:157] = kind
-            block[257:265] = b"ustar\x0000"
-            block[148:156] = b" " * 8
-            block[148:156] = b"%06o\0 " % sum(block)
-            return bytes(block)
-
-        def build(archive: Path) -> None:
-            data = b"6 a=b\n" b"2147483647 path=x\n"
-            archive.write_bytes(header(b"pax", len(data), b"x") + data + bytes(512 - len(data))
-                                + header(b"f", 0, b"0") + bytes(1024))
-        self.assertIn("bad PAX record", self.refused(build))
+        data = b"6 a=b\n" b"2147483647 path=x\n"
+        self.assertIn("bad PAX record", self.refused_blocks(
+            self._header(b"pax", len(data), b"x"), data, self._header(b"f", 0, b"0"), bytes(1024)))
 
 
 #: Runs one ToolchainArchive.Install scenario on a.tar and b.tar in <archives> with <work> as the
@@ -787,6 +877,58 @@ public final class InstallMain {
                     waiter.join();
                     print("after-retry", install.status());
                     print("complete-after-retry", install.isComplete());
+                    break;
+                }
+                case "no-thread": {
+                    ToolchainArchive.Install install = install("v1");
+                    try {
+                        install.start(task -> {
+                            throw new OutOfMemoryError("unable to create native thread");
+                        });
+                    } catch (OutOfMemoryError e) {
+                        print("thrown", e.getMessage());
+                    }
+                    print("state", install.status());
+                    print("retry", install.start(executor));
+                    print("end", install.await());
+                    print("complete", install.isComplete());
+                    break;
+                }
+                case "listener": {
+                    ToolchainArchive.Install install = install("v1");
+                    install.setListener(status -> {
+                        if (status.state == ToolchainArchive.Status.State.DONE) throw new IllegalStateException("shown");
+                    });
+                    List<Thread> worker = new ArrayList<>();
+                    install.start(task -> {
+                        Thread thread = new Thread(task);
+                        thread.setUncaughtExceptionHandler((t, e) -> print("thrown", e.getMessage()));
+                        worker.add(thread);
+                        thread.start();
+                    });
+                    worker.get(0).join();
+                    print("state", install.status());
+                    ToolchainArchive.Install early = install("v1");
+                    early.setListener(status -> {
+                        throw new IllegalStateException("not shown");
+                    });
+                    try {
+                        early.start(executor);
+                    } catch (IllegalStateException e) {
+                        print("early-thrown", e.getMessage());
+                    }
+                    print("early-state", early.status());
+                    break;
+                }
+                case "hold": {  // holds the lock, part way, until a line comes in
+                    gated = true;
+                    ToolchainArchive.Install install = install("v1");
+                    install.start(executor);
+                    while (opens.get() == 0) Thread.onSpinWait();
+                    print("holding", true);
+                    if (System.in.read() < 0) throw new IOException("no line");
+                    release.countDown();
+                    print("end", install.await());
                     break;
                 }
                 case "die": {
@@ -1003,6 +1145,67 @@ class ToolchainInstallTests(unittest.TestCase):
             self.assertIn("complete true", again.stdout)
             self.assertEqual((work / ".toolchain-unpacked").read_text(encoding="utf-8"), "v1")
 
+    def test_a_second_process_waits_for_the_first_and_hears_its_death(self) -> None:
+        entry = toolchain.android_sysroot.Entry
+        for killed in (False, True):
+            with self.subTest(killed=killed), tempfile.TemporaryDirectory(prefix="nk-tc-test-") as tmp:
+                archives, work = Path(tmp) / "archives", Path(tmp) / "files"
+                archives.mkdir()
+                work.mkdir()
+                for name in ("a", "b"):
+                    toolchain.android_sysroot.write_archive({f"{name}.h": entry(b"x")}, archives / f"{name}.tar")
+                command = ["java", "-cp", str(self.classes), "io.github.jstar269.nakagawa.InstallMain",
+                           str(archives), str(work)]
+                with subprocess.Popen([*command, "hold"], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                                      text=True) as first:
+                    assert first.stdin is not None and first.stdout is not None
+                    try:
+                        self.assertEqual(first.stdout.readline(), "holding true\n")
+                        with subprocess.Popen([*command, "complete"], stdout=subprocess.PIPE, text=True) as second:
+                            assert second.stdout is not None
+                            try:
+                                self.assertEqual(second.stdout.readline(), "complete-before false\n")
+                                self.assertEqual(second.stdout.readline(), "started true\n")
+                                if killed:
+                                    first.kill()
+                                else:
+                                    first.stdin.write("\n")
+                                    first.stdin.flush()
+                                    self.assertEqual(first.stdout.readline(), "end DONE 2/2\n")
+                                # It finds the first one's unpack, or does all of it itself.
+                                rest = second.communicate(timeout=120)[0]
+                                self.assertEqual(rest, "end DONE 2/2\nopens 4\n" if killed
+                                                 else "end DONE 0/0\nopens 0\n")
+                            finally:
+                                second.kill()
+                    finally:
+                        first.kill()
+                self.assertEqual((work / ".toolchain-unpacked").read_text(encoding="utf-8"), "v1")
+
+    def test_a_lock_file_that_cannot_be_made_fails_and_touches_nothing(self) -> None:
+        def prepare(work: Path) -> None:
+            (work / ".toolchain.lock").mkdir()
+            (work / "toolchain" / "a").mkdir(parents=True)
+            (work / "toolchain" / "a" / "leftover.h").write_bytes(b"partial")
+        seen = self.run_scenario("redo", prepare)
+        self.assertRegex(seen["end"], r"^FAILED 0/0 .*\.toolchain\.lock")
+        self.assertEqual(seen["leftover"], "true")     # another process may be at work in it
+        self.assertEqual(seen["complete"], "false")
+
+    def test_a_run_that_cannot_start_is_a_failure_not_an_endless_wait(self) -> None:
+        seen = self.run_scenario("no-thread")
+        self.assertEqual(seen["thrown"], "unable to create native thread")
+        self.assertEqual(seen["state"], "FAILED 0/0 cannot start the unpack: unable to create native thread")
+        self.assertEqual(seen["retry"], "true")
+        self.assertEqual(seen["end"], "DONE 5/5")
+
+    def test_a_listener_s_failure_does_not_change_the_result(self) -> None:
+        seen = self.run_scenario("listener")
+        self.assertEqual(seen["state"], "DONE 5/5")
+        self.assertEqual(seen["thrown"], "shown")               # nor is it swallowed
+        self.assertEqual(seen["early-state"], "FAILED 0/0 cannot start the unpack: not shown")
+        self.assertEqual(seen["early-thrown"], "not shown")
+
     def test_a_finished_unpack_is_not_done_again(self) -> None:
         seen = self.run_scenario("complete", lambda work: (work / ".toolchain-unpacked").write_text(
             "v1", encoding="utf-8"))
@@ -1110,6 +1313,11 @@ class BundledFoldersTests(unittest.TestCase):
         self.assertIn("ToolchainArchive.removeUnbundled(app, bundled)", unpack)
         self.assertLess(unpack.index("ToolchainArchive.removeUnbundled(app, bundled)"),
                         unpack.index("copyAssetTree("))
+        # The old stamp goes before anything else: a copy that ends part way must not leave a
+        # stamp that a later start could match.
+        self.assertIn("ToolchainArchive.deleteTree(stampFile);", unpack)
+        self.assertLess(unpack.index("ToolchainArchive.deleteTree(stampFile);"),
+                        unpack.index("ToolchainArchive.removeUnbundled(app, bundled)"))
 
 
 class StampTests(unittest.TestCase):
