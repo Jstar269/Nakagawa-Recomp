@@ -79055,6 +79055,487 @@ static void test_flight_recorder_trace(void) {
     hle_test_setenv("SR_FLIGHT_OUTPUT", NULL);
 }
 
+/* #5331: an import on a disarmed recorder never enters it, and a class armed or disarmed inside
+ * a handler counts from the next import on: the running import keeps the state it was entered
+ * with, so records stay in call order and no return is attached to a call that has no record. */
+#define NID_TEST_FLIGHT_ARM    0x7e575331u
+#define NID_TEST_FLIGHT_DISARM 0x7e575332u
+static uint32_t flight_arm_handler(CpuState *s) {
+    (void)s;
+    sr_flight_test_reset(SR_FLIGHT_CLASS_HLE, 8u);
+    return 0x5331u;
+}
+static uint32_t flight_disarm_handler(CpuState *s) {
+    (void)s;
+    sr_flight_test_disable();
+    return 0x5332u;
+}
+
+static void test_flight_recorder_import_guard(void) {
+    SrFlightSnapshot snapshot;
+    SrFlightEvent event;
+    CpuState cpu;
+
+    hle_test_setenv("SR_FLIGHT_OUTPUT", "flight_recorder_guard_selftest.json");
+    reset_fixture();
+    sr_hle_init();
+    s_cur = (int)(fixture_thread(0x310u, TH_RUNNING, 20) - s_tcb);
+    sr_hle_register(NID_TEST_FLIGHT_ARM, "sceTestFlightArm", flight_arm_handler);
+    sr_hle_register(NID_TEST_FLIGHT_DISARM, "sceTestFlightDisarm", flight_disarm_handler);
+
+    sr_flight_test_disable();
+    uint64_t entered = sr_flight_test_import_calls();
+    memset(&cpu, 0, sizeof(cpu));
+    expect(sr_syscall(&cpu, NID_SCE_KERNEL_GET_THREAD_ID) == 0x310u && cpu.r[2] == 0x310u,
+           "import guard: a disarmed recorder leaves the import's result alone");
+    expect(sr_flight_test_import_calls() == entered,
+           "import guard: an import does not enter a disarmed recorder");
+
+    expect(sr_syscall(&cpu, NID_TEST_FLIGHT_ARM) == 0x5331u, "import guard: a handler arms the recorder");
+    sr_flight_snapshot(&snapshot);
+    expect(snapshot.recorded == 0u, "import guard: the import that armed it has no record of its own");
+    cpu.r[4] = 0x11u;
+    expect(sr_syscall(&cpu, NID_SCE_KERNEL_GET_THREAD_ID) == 0x310u, "import guard: the next import returns");
+    expect(sr_syscall(&cpu, NID_SCE_KERNEL_GET_THREAD_ID) == 0x310u, "import guard: and the one after it");
+    sr_flight_snapshot(&snapshot);
+    expect(snapshot.recorded == 2u && snapshot.dropped == 0u && sr_flight_test_import_calls() == entered + 2u,
+           "import guard: imports are recorded from the next one on, once each");
+    expect(sr_flight_event_at(0u, &event) != 0 && event.sequence == 1u && event.arg0 == NID_SCE_KERNEL_GET_THREAD_ID &&
+               event.arguments[0] == 0x11u && event.has_return != 0u && event.return_value == 0x310u,
+           "import guard: the first record has its arguments and its return");
+
+    expect(sr_syscall(&cpu, NID_TEST_FLIGHT_DISARM) == 0x5332u && cpu.r[2] == 0x5332u,
+           "import guard: a handler disarms the recorder");
+    sr_flight_snapshot(&snapshot);
+    expect(snapshot.recorded == 3u && sr_flight_event_at(2u, &event) != 0 &&
+               event.arg0 == NID_TEST_FLIGHT_DISARM && event.has_return == 0u,
+           "import guard: the import that disarmed it keeps its entry, in order, with no return");
+    expect(sr_syscall(&cpu, NID_SCE_KERNEL_GET_THREAD_ID) == 0x310u &&
+               sr_flight_test_import_calls() == entered + 3u,
+           "import guard: the next import does not enter the disarmed recorder");
+    remove("flight_recorder_guard_selftest.json");
+    hle_test_setenv("SR_FLIGHT_OUTPUT", NULL);
+}
+
+/* #5330: the service class records an import's entry, waits and return as records of their own.
+ * The main thread waits on a semaphore with callbacks on; a weaker thread first notifies its
+ * callback, which itself waits, and signals the semaphore later. Everything runs through the
+ * production imports and the production scheduler.
+ *
+ * MUTANT: label sr_flight_service_return's call with sched_current_uid() -- the handler that
+ *   leaves another thread current gives its return to that thread. */
+static size_t flight_refusal_read_bundle(const char *output, char *bundle, size_t capacity);
+#define SVC_MAIN_ENTRY     0x08a53300u
+#define SVC_WAKER_ENTRY    0x08a53340u
+#define SVC_CALLBACK_ENTRY 0x08a53380u
+#define SVC_PATH           FIXTURE_LOW_RAM(0x00250800u)
+#define NID_SVC_WAIT_SEMA_CB 0x6d212bacu
+#define NID_SVC_IO_OPEN      0x109f50bcu
+#define NID_TEST_SVC_SWITCH  0x7e575330u
+static struct {
+    uint32_t main_uid, waker_uid, sema, cb, wait_result;
+    uint32_t limit;
+    const char *filter;
+    int callback_runs, filter_ok;
+} s_svc;
+
+static void svc_callback_fn(CpuState *cpu) {
+    s_svc.callback_runs++;
+    (void)sfs_call(cpu, NID_SCE_KERNEL_DELAY_THREAD, 100u, 0u, 0u, 0u);
+    cpu->r[2] = 0u;
+}
+
+static void svc_waker_fn(CpuState *cpu) {
+    (void)sfs_call(cpu, NID_WSV_NOTIFY_CALLBACK, s_svc.cb, 7u, 0u, 0u);
+    (void)sfs_call(cpu, NID_SCE_KERNEL_DELAY_THREAD, 5000u, 0u, 0u, 0u);
+    (void)sfs_call(cpu, NID_WSV_SIGNAL_SEMA, s_svc.sema, 1u, 0u, 0u);
+    cpu->r[2] = 0u;
+}
+
+static void svc_main_fn(CpuState *cpu) {
+    s_svc.main_uid = sfs_call(cpu, NID_SCE_KERNEL_GET_THREAD_ID, 0u, 0u, 0u, 0u);
+    s_svc.cb = sfs_call(cpu, NID_WSV_CREATE_CALLBACK, sfs_thread_name(), SVC_CALLBACK_ENTRY, 0u, 0u);
+    s_svc.sema = sfs_call(cpu, NID_CNW_CREATE_SEMA, sfs_thread_name(), 0u, 0u, 1u);
+    /* A wait whose time ran out, before the record starts: its cause must not stick. */
+    (void)sfs_call(cpu, NID_SCE_KERNEL_DELAY_THREAD, 1u, 0u, 0u, 0u);
+    s_svc.waker_uid = sfs_call(cpu, NID_SCE_KERNEL_CREATE_THREAD, sfs_thread_name(), SVC_WAKER_ENTRY, 0x40u, 0u);
+    (void)sfs_call(cpu, NID_SCE_KERNEL_START_THREAD, s_svc.waker_uid, 0u, 0u, 0u);
+    sr_flight_test_reset(SR_FLIGHT_CLASS_SERVICE, s_svc.limit);
+    s_svc.filter_ok = sr_flight_test_service_filter(s_svc.filter);
+    s_svc.wait_result = sfs_call(cpu, NID_SVC_WAIT_SEMA_CB, s_svc.sema, 1u, 0u, 0u);
+    cpu->r[2] = 0u;
+}
+
+static void svc_run(uint32_t limit, const char *filter) {
+    reset_fixture();
+    sr_hle_init();
+    sr_test_guest_fn_reset();
+    memset(&s_svc, 0, sizeof s_svc);
+    s_svc.limit = limit;
+    s_svc.filter = filter;
+    s_svc.wait_result = 0xffffffffu;
+    s_pace_on = 0;
+    sr_flight_test_disable();
+    sr_test_register_guest_fn(SVC_MAIN_ENTRY, svc_main_fn);
+    sr_test_register_guest_fn(SVC_WAKER_ENTRY, svc_waker_fn);
+    sr_test_register_guest_fn(SVC_CALLBACK_ENTRY, svc_callback_fn);
+    g_worker_uid = SR_ROLE_UID_NONE;
+    memset(s_cpu, 0, sizeof(*s_cpu));
+    sched_run(SVC_MAIN_ENTRY, 0u, 0u);
+    expect(s_svc.filter_ok && s_svc.wait_result == 0u && s_svc.callback_runs == 1,
+           "service records: the wait ran its callback once and then took the semaphore");
+    sr_test_guest_fn_reset();
+}
+
+/* The next record from *index on that belongs to call `id`; *index then stands after it. */
+static int svc_next(uint32_t *index, uint32_t id, SrFlightEvent *out) {
+    while (sr_flight_event_at(*index, out)) {
+        ++*index;
+        if (out->arg2 == id) return 1;
+    }
+    return 0;
+}
+
+static uint32_t flight_switch_handler(CpuState *s) {
+    s_cur = (int)(tcb_by_uid(s->r[4]) - s_tcb);   /* as a handler that ends on another thread does */
+    return 0x5330u;
+}
+
+static void test_flight_recorder_service_records(void) {
+    static const struct { uint32_t kind, outcome; } expected[] = {
+        { SR_FLIGHT_KIND_SERVICE_ENTRY, 0u },
+        { SR_FLIGHT_KIND_SERVICE_WAIT, 0u },
+        { SR_FLIGHT_KIND_SERVICE_WAIT_END, SR_FLIGHT_SERVICE_RESUMED },     /* the callback was due */
+        { SR_FLIGHT_KIND_SERVICE_WAIT, 0u },
+        { SR_FLIGHT_KIND_SERVICE_WAIT_END, SR_FLIGHT_SERVICE_SIGNALLED },   /* the semaphore */
+        { SR_FLIGHT_KIND_SERVICE_RETURN, 0u },
+    };
+    enum { STEPS = sizeof expected / sizeof expected[0] };
+    const char *output = "flight_recorder_service_selftest.json";
+    static char bundle[65536];
+    SrFlightSnapshot snapshot;
+    SrFlightEvent event;
+    CpuState cpu;
+    uint32_t at = 0u;
+
+    remove(output);
+    hle_test_setenv("SR_FLIGHT_OUTPUT", output);
+    svc_run(64u, NULL);
+    sr_flight_snapshot(&snapshot);
+    expect(snapshot.dropped == 0u && snapshot.service_dropped == 0u && snapshot.service_open == 0u &&
+               snapshot.service_calls == 5u,
+           "service records: five calls ran, all of them returned, and nothing was dropped");
+    for (int i = 0; i < STEPS; i++) {
+        const int found = svc_next(&at, 1u, &event);
+        expect(found && event.kind == expected[i].kind && event.arg0 == NID_SVC_WAIT_SEMA_CB &&
+                   event.arg1 == s_svc.main_uid && event.event_class == SR_FLIGHT_CLASS_SERVICE &&
+                   event.schema_version == SR_FLIGHT_SCHEMA_VERSION_SERVICE,
+               "service records: entry, wait, end, wait, end, return, in order and under one caller");
+        if (event.kind == SR_FLIGHT_KIND_SERVICE_WAIT)
+            expect(event.arg3 == s_svc.sema, "service records: a wait names the semaphore");
+        if (event.kind == SR_FLIGHT_KIND_SERVICE_WAIT_END)
+            expect(event.arg3 >> SR_FLIGHT_SERVICE_OUTCOME_SHIFT == expected[i].outcome,
+                   "service records: a wait's end says what ended it");
+        if (event.kind == SR_FLIGHT_KIND_SERVICE_RETURN)
+            expect(event.arg3 == 0u, "service records: the return has the returned value");
+        /* The weaker thread's notify stands inside the first wait. */
+        if (i == 1)
+            expect(sr_flight_event_at(at, &event) != 0 && event.arg0 == NID_WSV_NOTIFY_CALLBACK &&
+                       event.arg1 == s_svc.waker_uid && event.arg2 == 2u,
+                   "service records: another thread's call during the wait keeps its own caller");
+    }
+    expect(!svc_next(&at, 1u, &event), "service records: nothing follows a call's return");
+    /* The callback's delay is a call of its own, on the thread that waits. */
+    at = 0u;
+    int delays = 0, deadlines = 0;
+    while (sr_flight_event_at(at++, &event)) {
+        if (event.arg0 != NID_SCE_KERNEL_DELAY_THREAD || event.arg1 != s_svc.main_uid) continue;
+        delays++;
+        if (event.kind == SR_FLIGHT_KIND_SERVICE_WAIT_END &&
+            event.arg3 >> SR_FLIGHT_SERVICE_OUTCOME_SHIFT == SR_FLIGHT_SERVICE_DEADLINE &&
+            (event.arg3 & SR_FLIGHT_SERVICE_WAITED_MAX) >= 100u)
+            deadlines++;
+    }
+    expect(delays == 4 && deadlines == 1,
+           "service records: the callback's own wait is not the outer call's, and its time ran out");
+    sr_flight_exit(0u);
+    (void)flight_refusal_read_bundle(output, bundle, sizeof(bundle));
+    expect(strstr(bundle, "\"schema_version\": 8,") != NULL && strstr(bundle, "\"service_filter\": []") != NULL &&
+               strstr(bundle, "\"services\": {\"calls\": 5, \"open\": 0, \"dropped\": 0}") != NULL,
+           "service records: the bundle carries the filter and the counts");
+
+    /* A ring of four keeps the newest records and counts each one it lost. */
+    svc_run(4u, NULL);
+    sr_flight_snapshot(&snapshot);
+    expect(snapshot.recorded > 4u && snapshot.dropped == snapshot.recorded - 4u &&
+               snapshot.service_dropped == snapshot.dropped && snapshot.service_calls == 5u &&
+               snapshot.service_open == 0u,
+           "service records: an overflowing ring counts every lost record and still counts the calls");
+    at = 0u;
+    expect(svc_next(&at, 1u, &event) && event.kind != SR_FLIGHT_KIND_SERVICE_ENTRY &&
+               event.arg1 == s_svc.main_uid,
+           "service records: a record whose entry was lost still names its caller");
+
+    /* A filter keeps one service, and what it leaves out is not charged to that service. */
+    svc_run(64u, "0x6d212bac");
+    sr_flight_snapshot(&snapshot);
+    expect(snapshot.recorded == (uint64_t)STEPS && snapshot.service_calls == 1u && snapshot.service_open == 0u,
+           "service records: the filter records the named import only, without its callback's wait");
+    static const char *const refused[] = {"0x6d212bac,", "sema", "1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17"};
+    for (size_t i = 0u; i < sizeof refused / sizeof refused[0]; i++) {
+        sr_flight_test_reset(SR_FLIGHT_CLASS_SERVICE, 4u);
+        expect(sr_flight_test_service_filter(refused[i]) == 0 && !sr_flight_class_enabled(SR_FLIGHT_CLASS_ALL),
+               "service records: a malformed filter disables the recorder");
+    }
+    sr_flight_test_reset(SR_FLIGHT_CLASS_HLE, 4u);
+    expect(sr_flight_test_service_filter("0x6d212bac") == 0,
+           "service records: a filter without the service class is refused");
+
+    /* The label is the caller at the entry, also when the import returns with another thread
+     * current; and no argument register or guest text reaches the bundle. */
+    reset_fixture();
+    sr_hle_init();
+    TCB *caller = fixture_thread(0x310u, TH_RUNNING, 20);
+    (void)fixture_thread(0x320u, TH_READY, 20);
+    s_cur = (int)(caller - s_tcb);
+    sr_hle_register(NID_TEST_SVC_SWITCH, "sceTestSvcSwitch", flight_switch_handler);
+    sr_flight_test_reset(SR_FLIGHT_CLASS_SERVICE, 8u);
+    memset(&cpu, 0, sizeof cpu);
+    cpu.r[4] = 0x320u;
+    expect(sr_syscall(&cpu, NID_TEST_SVC_SWITCH) == 0x5330u && sched_current_uid() == 0x320u,
+           "service records: the handler leaves another thread current");
+    expect(sr_flight_event_at(1u, &event) != 0 && event.kind == SR_FLIGHT_KIND_SERVICE_RETURN &&
+               event.arg1 == 0x310u && event.arg3 == 0x5330u && sr_service_call.id == 0u,
+           "service records: the return keeps the caller of the entry");
+    s_cur = (int)(caller - s_tcb);
+    static const char path[] = "ms0:/service_private_name.bin";
+    for (uint32_t i = 0u; i < sizeof path; i++) MEM_W8(SVC_PATH + i, (uint8_t)path[i]);
+    memset(&cpu, 0, sizeof cpu);
+    cpu.r[4] = SVC_PATH;
+    cpu.r[5] = 1u;
+    (void)sr_syscall(&cpu, NID_SVC_IO_OPEN);
+    remove(output);
+    sr_flight_exit(0u);
+    (void)flight_refusal_read_bundle(output, bundle, sizeof(bundle));
+    char pointer[16];
+    snprintf(pointer, sizeof pointer, "%" PRIu32, (uint32_t)SVC_PATH);
+    expect(strstr(bundle, "\"calls\": 2") != NULL && strstr(bundle, "private") == NULL &&
+               strstr(bundle, "ms0") == NULL && strstr(bundle, pointer) == NULL,
+           "service records: the bundle has neither the path nor the buffer that held it");
+    remove(output);
+    sr_flight_test_disable();
+    hle_test_setenv("SR_FLIGHT_OUTPUT", NULL);
+}
+
+/* #5330: a call whose thread ends inside it never returns, so the end of the thread ends it.
+ * Through the production imports and scheduler: one thread exits, one is terminated in a wait
+ * and one leaves from a callback that runs inside a wait.
+ *
+ * MUTANT: drop sched_end_service_calls from sched_release_thread_resources -- every one of
+ *   these calls stays open for the rest of the run. */
+#define SVC_EXIT_ENTRY     0x08a533c0u
+#define SVC_WAIT_ENTRY     0x08a53400u
+#define SVC_LEAVE_ENTRY    0x08a53440u
+#define SVC_LEAVE_CALLBACK 0x08a53480u
+#define SVC_TIMEOUT        FIXTURE_LOW_RAM(0x00250840u)
+#define NID_SVC_WAKEUP_THREAD 0xd59ead2fu
+static struct {
+    const char *filter;
+    uint32_t main_uid, sema, exit_uid, wait_uid, leave_uid, terminated, wait_starts;
+    int unwind, leave_continued;
+} s_svc_end;
+
+static void svc_exit_fn(CpuState *cpu) {
+    (void)sfs_call(cpu, NID_SCE_KERNEL_EXIT_THREAD, 0u, 0u, 0u, 0u);
+}
+
+/* Waits for good at its first start. A restart waits outside any import. */
+static void svc_wait_fn(CpuState *cpu) {
+    if (s_svc_end.wait_starts++ == 0u) (void)sfs_call(cpu, NID_SVC_WAIT_SEMA_CB, s_svc_end.sema, 1u, 0u, 0u);
+    else sched_delay_current(10u);
+    cpu->r[2] = 0u;
+}
+
+static void svc_leave_callback_fn(CpuState *cpu) {
+    if (s_svc_end.unwind) sched_unwind_current();
+    else (void)sfs_call(cpu, NID_SCE_KERNEL_EXIT_THREAD, 0u, 0u, 0u, 0u);
+    s_svc_end.leave_continued = 1;
+}
+
+static void svc_leave_fn(CpuState *cpu) {
+    const uint32_t cb = sfs_call(cpu, NID_WSV_CREATE_CALLBACK, sfs_thread_name(), SVC_LEAVE_CALLBACK, 0u, 0u);
+    (void)sfs_call(cpu, NID_WSV_NOTIFY_CALLBACK, cb, 1u, 0u, 0u);
+    (void)sfs_call(cpu, NID_SVC_WAIT_SEMA_CB, s_svc_end.sema, 1u, 0u, 0u);
+    s_svc_end.leave_continued = 1;
+}
+
+static uint32_t svc_end_start(CpuState *cpu, uint32_t entry) {
+    const uint32_t uid = sfs_call(cpu, NID_SCE_KERNEL_CREATE_THREAD, sfs_thread_name(), entry, 0x18u, 0u);
+    (void)sfs_call(cpu, NID_SCE_KERNEL_START_THREAD, uid, 0u, 0u, 0u);
+    (void)sfs_call(cpu, NID_SCE_KERNEL_DELAY_THREAD, 1000u, 0u, 0u, 0u);
+    return uid;
+}
+
+static void svc_end_main_fn(CpuState *cpu) {
+    s_svc_end.main_uid = sched_current_uid();
+    s_svc_end.sema = sfs_call(cpu, NID_CNW_CREATE_SEMA, sfs_thread_name(), 0u, 0u, 1u);
+    sr_flight_test_reset(SR_FLIGHT_CLASS_SERVICE, 256u);
+    (void)sr_flight_test_service_filter(s_svc_end.filter);
+    s_svc_end.exit_uid = svc_end_start(cpu, SVC_EXIT_ENTRY);
+    s_svc_end.wait_uid = svc_end_start(cpu, SVC_WAIT_ENTRY);
+    s_svc_end.terminated = sfs_call(cpu, NID_SCE_KERNEL_TERMINATE_THREAD, s_svc_end.wait_uid, 0u, 0u, 0u);
+    (void)sfs_call(cpu, NID_SCE_KERNEL_START_THREAD, s_svc_end.wait_uid, 0u, 0u, 0u);
+    (void)sfs_call(cpu, NID_SCE_KERNEL_DELAY_THREAD, 1000u, 0u, 0u, 0u);
+    s_svc_end.leave_uid = svc_end_start(cpu, SVC_LEAVE_ENTRY);
+    cpu->r[2] = 0u;
+}
+
+static void svc_end_run(const char *filter, int unwind) {
+    reset_fixture();
+    sr_hle_init();
+    sr_test_guest_fn_reset();
+    memset(&s_svc_end, 0, sizeof s_svc_end);
+    s_svc_end.filter = filter;
+    s_svc_end.unwind = unwind;
+    s_svc_end.terminated = 0xffffffffu;
+    s_pace_on = 0;
+    sr_flight_test_disable();
+    sr_test_register_guest_fn(SVC_MAIN_ENTRY, svc_end_main_fn);
+    sr_test_register_guest_fn(SVC_EXIT_ENTRY, svc_exit_fn);
+    sr_test_register_guest_fn(SVC_WAIT_ENTRY, svc_wait_fn);
+    sr_test_register_guest_fn(SVC_LEAVE_ENTRY, svc_leave_fn);
+    sr_test_register_guest_fn(SVC_LEAVE_CALLBACK, svc_leave_callback_fn);
+    g_worker_uid = SR_ROLE_UID_NONE;
+    memset(s_cpu, 0, sizeof(*s_cpu));
+    sched_run(SVC_MAIN_ENTRY, 0u, 0u);
+    expect(s_svc_end.terminated == 0u && s_svc_end.wait_starts == 2u && !s_svc_end.leave_continued,
+           "service thread end: one thread was terminated and restarted, one left from its callback");
+    sr_test_guest_fn_reset();
+}
+
+/* Whether the records of `uid`'s calls of `nid` are exactly `kinds`, a digit for each: 2 entry,
+ * 3 wait, 4 wait end, 5 return, 6 thread end. The last record is left in *last. */
+static int svc_kinds(uint32_t nid, uint32_t uid, const char *kinds, SrFlightEvent *last) {
+    SrFlightEvent event;
+    for (uint32_t at = 0u; sr_flight_event_at(at, &event); at++) {
+        if (event.arg0 != nid || event.arg1 != uid) continue;
+        if (*kinds == '\0' || event.kind != 30u + (uint32_t)(*kinds - '0')) return 0;
+        kinds++;
+        *last = event;
+    }
+    return *kinds == '\0';
+}
+
+static void test_flight_recorder_service_thread_end(void) {
+    const char *output = "flight_recorder_service_end_selftest.json";
+    static char bundle[65536];
+    SrFlightSnapshot snapshot;
+    SrFlightEvent last, outer;
+
+    remove(output);
+    hle_test_setenv("SR_FLIGHT_OUTPUT", output);
+    svc_end_run(NULL, 0);
+    sr_flight_snapshot(&snapshot);
+    expect(snapshot.service_open == 0u && snapshot.service_dropped == 0u,
+           "service thread end: no call of an ended thread stays open");
+    expect(svc_kinds(NID_SCE_KERNEL_EXIT_THREAD, s_svc_end.exit_uid, "26", &last) && last.arg3 == s_svc_end.exit_uid,
+           "service thread end: ExitThread ends with its own thread");
+    expect(svc_kinds(NID_SVC_WAIT_SEMA_CB, s_svc_end.wait_uid, "236", &last) && last.arg3 == s_svc_end.main_uid,
+           "service thread end: a terminated thread's wait ends there, by the thread that terminated it, "
+           "and the wait of its restart is not that call's");
+    expect(svc_kinds(NID_SCE_KERNEL_EXIT_THREAD, s_svc_end.leave_uid, "26", &last) &&
+               svc_kinds(NID_SVC_WAIT_SEMA_CB, s_svc_end.leave_uid, "26", &outer) &&
+               outer.sequence == last.sequence + 1u && outer.arg3 == s_svc_end.leave_uid,
+           "service thread end: an exit inside a callback ends its own call and then the one around it");
+    sr_flight_exit(0u);
+    (void)flight_refusal_read_bundle(output, bundle, sizeof(bundle));
+    expect(strstr(bundle, "\"open\": 0, \"dropped\": 0}") != NULL && strstr(bundle, "\"kind\": 36,") != NULL,
+           "service thread end: the bundle has the records and counts no open call");
+
+    /* The exit is not recorded here; the call around it still ends. */
+    svc_end_run("0x6d212bac", 0);
+    sr_flight_snapshot(&snapshot);
+    expect(snapshot.service_calls == 2u && snapshot.service_open == 0u &&
+               svc_kinds(NID_SVC_WAIT_SEMA_CB, s_svc_end.leave_uid, "26", &outer),
+           "service thread end: an exit the filter leaves out ends the recorded call around it");
+
+    /* An unwound thread discards the frames its calls are in, so they end before the jump. */
+    svc_end_run(NULL, 1);
+    sr_flight_snapshot(&snapshot);
+    expect(snapshot.service_open == 0u && svc_kinds(NID_SVC_WAIT_SEMA_CB, s_svc_end.leave_uid, "26", &outer),
+           "service thread end: a call the thread was unwound out of ends once");
+    remove(output);
+    sr_flight_test_disable();
+    hle_test_setenv("SR_FLIGHT_OUTPUT", NULL);
+}
+
+/* #5330: each kind of block the scheduler has records the end of its wait and what ended it.
+ *
+ * MUTANT: drop sched_note_unblock from sched_block_on_timeout, sched_thread_sleep or
+ *   sched_thread_sleep_cb -- that call reads entry, wait, return.
+ * MUTANT: drop the wake cause from sched_thread_wakeup -- a sleep's wait reads "resumed". */
+static const uint32_t s_svc_wait_nids[] = {
+    NID_CNW_WAIT_SEMA, NID_SVC_WAIT_SEMA_CB, NID_SCE_KERNEL_SLEEP_THREAD, NID_CNW_SLEEP_THREAD_CB,
+};
+static uint32_t s_svc_wait_main, s_svc_wait_sema, s_svc_wait_ret[4];
+
+/* Its delays are longer than the clock's step, so the main thread is waiting when each one ends. */
+static void svc_waits_waker_fn(CpuState *cpu) {
+    (void)sfs_call(cpu, NID_SCE_KERNEL_DELAY_THREAD, 50000u, 0u, 0u, 0u);
+    (void)sfs_call(cpu, NID_WSV_SIGNAL_SEMA, s_svc_wait_sema, 1u, 0u, 0u);
+    for (int i = 0; i < 2; i++) {
+        (void)sfs_call(cpu, NID_SCE_KERNEL_DELAY_THREAD, 50000u, 0u, 0u, 0u);
+        (void)sfs_call(cpu, NID_SVC_WAKEUP_THREAD, s_svc_wait_main, 0u, 0u, 0u);
+    }
+    cpu->r[2] = 0u;
+}
+
+static void svc_waits_main_fn(CpuState *cpu) {
+    s_svc_wait_main = sched_current_uid();
+    s_svc_wait_sema = sfs_call(cpu, NID_CNW_CREATE_SEMA, sfs_thread_name(), 0u, 0u, 1u);
+    const uint32_t waker =
+        sfs_call(cpu, NID_SCE_KERNEL_CREATE_THREAD, sfs_thread_name(), SVC_WAKER_ENTRY, 0x40u, 0u);
+    (void)sfs_call(cpu, NID_SCE_KERNEL_START_THREAD, waker, 0u, 0u, 0u);
+    sr_flight_test_reset(SR_FLIGHT_CLASS_SERVICE, 256u);
+    MEM_W32(SVC_TIMEOUT, 500u);
+    s_svc_wait_ret[0] = sfs_call(cpu, s_svc_wait_nids[0], s_svc_wait_sema, 1u, SVC_TIMEOUT, 0u);
+    MEM_W32(SVC_TIMEOUT, 1000000u);
+    s_svc_wait_ret[1] = sfs_call(cpu, s_svc_wait_nids[1], s_svc_wait_sema, 1u, SVC_TIMEOUT, 0u);
+    s_svc_wait_ret[2] = sfs_call(cpu, s_svc_wait_nids[2], 0u, 0u, 0u, 0u);
+    s_svc_wait_ret[3] = sfs_call(cpu, s_svc_wait_nids[3], 0u, 0u, 0u, 0u);
+    cpu->r[2] = 0u;
+}
+
+static void test_flight_recorder_service_wait_ends(void) {
+    static const uint32_t returned[4] = { 0x800201a8u, 0u, 0u, 0u };
+    SrFlightEvent event;
+
+    reset_fixture();
+    sr_hle_init();
+    sr_test_guest_fn_reset();
+    s_pace_on = 0;
+    sr_flight_test_disable();
+    sr_test_register_guest_fn(SVC_MAIN_ENTRY, svc_waits_main_fn);
+    sr_test_register_guest_fn(SVC_WAKER_ENTRY, svc_waits_waker_fn);
+    g_worker_uid = SR_ROLE_UID_NONE;
+    memset(s_cpu, 0, sizeof(*s_cpu));
+    sched_run(SVC_MAIN_ENTRY, 0u, 0u);
+    for (int i = 0; i < 4; i++) {
+        const uint32_t outcome = i == 0 ? SR_FLIGHT_SERVICE_DEADLINE : SR_FLIGHT_SERVICE_SIGNALLED;
+        expect(svc_kinds(s_svc_wait_nids[i], s_svc_wait_main, "2345", &event) && event.arg3 == returned[i] &&
+                   s_svc_wait_ret[i] == returned[i],
+               "service wait ends: a timed wait and both sleeps read entry, wait, end, return");
+        for (uint32_t at = 0u; sr_flight_event_at(at, &event); at++) {
+            if (event.kind == SR_FLIGHT_KIND_SERVICE_WAIT_END && event.arg0 == s_svc_wait_nids[i])
+                expect(event.arg3 >> SR_FLIGHT_SERVICE_OUTCOME_SHIFT == outcome &&
+                           (event.arg3 & SR_FLIGHT_SERVICE_WAITED_MAX) >= 500u,
+                       "service wait ends: the end says whether the time ran out or a thread ended it");
+        }
+    }
+    sr_test_guest_fn_reset();
+    sr_flight_test_disable();
+}
+
 /* Schema 7 trigger modes (#320, folded from #1433) on production producers: the pc mode
  * stops at an HLE import dispatched through sr_syscall, and a checkpoint stops after its
  * window of scheduler picks. Each freeze writes the bundle and the run keeps going. */
@@ -88583,6 +89064,10 @@ static int hle_selftest_main(int argc, char **argv) {
     test_psmf_start_reads_init_pts_from_the_third_argument();
     test_psmf_set_psmf_and_change_play_mode();
     test_flight_recorder_trace();
+    test_flight_recorder_import_guard();
+    test_flight_recorder_service_records();
+    test_flight_recorder_service_thread_end();
+    test_flight_recorder_service_wait_ends();
     test_flight_recorder_trigger_modes();
     test_flight_recorder_fault_trigger();
     test_flight_recorder_host_fault();

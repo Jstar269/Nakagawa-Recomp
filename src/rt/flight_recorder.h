@@ -24,13 +24,51 @@ enum {
     SR_FLIGHT_CLASS_PRESENT = 1u << 8,
     /* Value-changing guest stores inside the SR_WATCH range (schema 7). */
     SR_FLIGHT_CLASS_WATCH = 1u << 9,
-    SR_FLIGHT_CLASS_ALL = (1u << 10) - 1u,
+    /* The life of each import as separate records (schema 8, #5330; see SrServiceCall). */
+    SR_FLIGHT_CLASS_SERVICE = 1u << 10,
+    SR_FLIGHT_CLASS_ALL = (1u << 11) - 1u,
     SR_FLIGHT_MAX_EVENTS = 4096u,
     SR_FLIGHT_MAX_THREADS = 128u,
     /* The watch class keeps a byte shadow of the watched range to tell a change from a
      * rewrite of the same value, so it accepts an SR_WATCH range of at most this length. */
     SR_FLIGHT_WATCH_SHADOW_MAX = 64u,
-    SR_FLIGHT_SCHEMA_VERSION = 7u
+    SR_FLIGHT_SCHEMA_VERSION = 7u,
+    /* A bundle with the service class on. Every other bundle keeps the version above and its
+     * bytes, so an older bundle stays comparable with a new one. */
+    SR_FLIGHT_SCHEMA_VERSION_SERVICE = 8u,
+    /* SR_FLIGHT_SERVICE names at most this many NIDs. */
+    SR_FLIGHT_SERVICE_NIDS_MAX = 16u
+};
+
+/* ---- Service records (schema 8, #5330) ----
+ * The hle class keeps one record for an import and fills in its return value there, so it cannot
+ * say what happened in between. The service class records the import's entry, each wait its
+ * thread enters inside it, the end of each wait and the return as records of their own, in the
+ * order they happened. A return with no wait before it is a call that answered at once. A call
+ * whose thread exits or is terminated inside it never returns: it ends with a record of that.
+ *
+ * Every record of one import carries the same call number, NID and caller: the thread that made
+ * the call, taken once at the entry. A callback that runs inside the call, or another thread
+ * that runs while it waits, has calls of its own and never relabels it. SR_FLIGHT_SERVICE
+ * limits the class to the NIDs it names; a wait inside an import it leaves out belongs to no
+ * call, not to the one around it.
+ *
+ * The records are numbers only: no argument register and nothing from guest memory. */
+typedef struct SrServiceCall {
+    uint32_t id;     /* 1, 2, ... in call order; 0: no recorded import */
+    uint32_t uid;    /* the calling thread */
+    uint32_t nid;
+    /* The call around this one, set also when this one is not recorded; NULL outside any. It is
+     * in the frame of the import that made this call, so it is valid only inside that import. */
+    const struct SrServiceCall *outer;
+} SrServiceCall;
+/* How a wait inside an import ended (bits 30-31 of the wait-end record). */
+enum {
+    SR_FLIGHT_SERVICE_RESUMED = 0u,    /* none of the below: a callback was due, for example */
+    SR_FLIGHT_SERVICE_SIGNALLED = 1u,  /* another thread or handler ended it */
+    SR_FLIGHT_SERVICE_DEADLINE = 2u,   /* its own time ran out */
+    SR_FLIGHT_SERVICE_OUTCOME_SHIFT = 30u,
+    SR_FLIGHT_SERVICE_WAITED_MAX = (1u << 30) - 1u  /* waited microseconds stop here (17.9 min) */
 };
 
 /* ---- Trigger modes (schema 7) ----
@@ -155,7 +193,18 @@ enum {
      * (bits 0-7) and SR_FLIGHT_WATCH_KNOWN (bit 8: every watched byte it covers had a known
      * earlier value, so this is a change rather than the first write the recorder saw), and
      * arg3 is the stored value. A store that rewrites the same bytes records nothing. */
-    SR_FLIGHT_KIND_WATCH_CHANGE = 31u
+    SR_FLIGHT_KIND_WATCH_CHANGE = 31u,
+    /* The service class (schema 8). In each, arg0 is the NID, arg1 the calling thread and arg2
+     * the call number. arg3 is the call site's pc at the entry, the object waited on at a wait
+     * (0 for a delay), the outcome and the guest microseconds waited at its end, the returned
+     * value at the return, and the thread that ended the caller (the caller itself when it
+     * exited, 0 for none) when its thread ended inside the call. */
+    SR_FLIGHT_KIND_SERVICE_ENTRY = 32u,
+    SR_FLIGHT_KIND_SERVICE_WAIT = 33u,
+    SR_FLIGHT_KIND_SERVICE_WAIT_END = 34u,
+    SR_FLIGHT_KIND_SERVICE_RETURN = 35u,
+    SR_FLIGHT_KIND_SERVICE_THREAD_END = 36u,
+    SR_FLIGHT_KIND_LAST = SR_FLIGHT_KIND_SERVICE_THREAD_END
 };
 
 enum { SR_FLIGHT_WATCH_KNOWN = 1u << 8 };
@@ -227,6 +276,11 @@ typedef struct {
     uint32_t trigger_mode;
     uint64_t trigger_match_sequence;
     uint32_t trigger_after_remaining;
+    /* Service class (schema 8): entries recorded, how many of those have not ended yet (no
+     * return, and their thread still exists), and the service records the ring has overwritten. */
+    uint64_t service_calls;
+    uint64_t service_open;
+    uint64_t service_dropped;
 } SrFlightSnapshot;
 
 /* ---- SR_TRACE_PC: an address window over the instruction trace ----
@@ -351,6 +405,12 @@ void sr_flight_set_timing_package(const char *package_id);
  * on too), and tools/flight_diff.py refuses to compare it. NULL or "" clears it. */
 void sr_flight_set_present_upscale(const char *mode);
 int sr_flight_class_enabled(uint32_t event_class);
+/* The armed classes, 0 while the recorder is disarmed. Only flight_recorder.c writes it. */
+extern uint32_t g_sr_flight_classes;
+/* The guard of a call site too hot for a call that a disarmed recorder would only refuse
+ * (#5331): one load and one test. It is read where the call stands, so a class armed or
+ * disarmed inside a handler counts from the next call on, as the recorder's own test does. */
+static inline int sr_flight_armed(void) { return __builtin_expect(g_sr_flight_classes != 0u, 0); }
 void sr_flight_record(uint32_t event_class, uint32_t kind, uint32_t arg0, uint32_t arg1,
                       uint32_t arg2, uint32_t arg3);
 uint64_t sr_flight_hle_import(uint32_t nid, uint32_t uid, uint32_t object_uid, uint32_t pc,
@@ -358,6 +418,14 @@ uint64_t sr_flight_hle_import(uint32_t nid, uint32_t uid, uint32_t object_uid, u
 void sr_flight_hle_arguments(uint64_t sequence, uint32_t arg0, uint32_t arg1, uint32_t arg2,
                              uint32_t arg3);
 void sr_flight_hle_return(uint64_t sequence, uint32_t return_value);
+/* The service records of one import (see SrServiceCall). enter returns the call, or one with id 0
+ * when it is not recorded; the others do nothing for such a call. */
+SrServiceCall sr_flight_service_enter(uint32_t nid, uint32_t uid, uint32_t pc);
+void sr_flight_service_wait(const SrServiceCall *call, uint32_t object);
+void sr_flight_service_wait_end(const SrServiceCall *call, uint32_t outcome, uint64_t waited_us);
+void sr_flight_service_return(const SrServiceCall *call, uint32_t return_value);
+/* The calling thread ended: `call` and every recorded call around it end here, innermost first. */
+void sr_flight_service_thread_end(const SrServiceCall *call, uint32_t ended_by);
 void sr_flight_unsupported(uint32_t nid, uint32_t error, uint32_t uid, uint32_t pc);
 void sr_flight_unsupported_fatal(uint32_t nid, uint32_t uid, uint32_t pc);
 void sr_flight_prx_load(uint32_t base, uint32_t result, uint32_t entry, uint32_t imports,
@@ -408,6 +476,12 @@ void sr_flight_test_disable(void);
 /* Arms one SR_FLIGHT_TRIGGER spec through the production parser after a test reset; returns 1
  * when it is accepted. A refused spec disables the recorder, as it does at startup. */
 int sr_flight_test_trigger(const char *spec);
+/* The same for one SR_FLIGHT_SERVICE list. */
+int sr_flight_test_service_filter(const char *spec);
+#endif
+#ifdef SR_HLE_THREAD_SELFTEST
+/* How often sr_flight_hle_import was entered, armed or not. */
+uint64_t sr_flight_test_import_calls(void);
 #endif
 
 #define SR_FLIGHT_RECORD_CLASS(event_class, kind, arg0, arg1, arg2, arg3)                         \
@@ -451,6 +525,7 @@ static inline int sr_flight_class_enabled(uint32_t event_class) {
     (void)event_class;
     return 0;
 }
+static inline int sr_flight_armed(void) { return 0; }
 static inline void sr_flight_record(uint32_t event_class, uint32_t kind, uint32_t arg0, uint32_t arg1,
                                     uint32_t arg2, uint32_t arg3) {
     (void)event_class;
@@ -480,6 +555,30 @@ static inline void sr_flight_hle_arguments(uint64_t sequence, uint32_t arg0, uin
 static inline void sr_flight_hle_return(uint64_t sequence, uint32_t return_value) {
     (void)sequence;
     (void)return_value;
+}
+static inline SrServiceCall sr_flight_service_enter(uint32_t nid, uint32_t uid, uint32_t pc) {
+    (void)nid;
+    (void)uid;
+    (void)pc;
+    return (SrServiceCall){0u, 0u, 0u, NULL};
+}
+static inline void sr_flight_service_wait(const SrServiceCall *call, uint32_t object) {
+    (void)call;
+    (void)object;
+}
+static inline void sr_flight_service_wait_end(const SrServiceCall *call, uint32_t outcome,
+                                              uint64_t waited_us) {
+    (void)call;
+    (void)outcome;
+    (void)waited_us;
+}
+static inline void sr_flight_service_return(const SrServiceCall *call, uint32_t return_value) {
+    (void)call;
+    (void)return_value;
+}
+static inline void sr_flight_service_thread_end(const SrServiceCall *call, uint32_t ended_by) {
+    (void)call;
+    (void)ended_by;
 }
 static inline void sr_flight_unsupported(uint32_t nid, uint32_t error, uint32_t uid, uint32_t pc) {
     (void)nid;
@@ -567,6 +666,13 @@ static inline int sr_flight_test_trigger(const char *spec) {
     (void)spec;
     return 0;
 }
+static inline int sr_flight_test_service_filter(const char *spec) {
+    (void)spec;
+    return 0;
+}
+#endif
+#ifdef SR_HLE_THREAD_SELFTEST
+static inline uint64_t sr_flight_test_import_calls(void) { return 0u; }
 #endif
 #define SR_FLIGHT_RECORD_CLASS(event_class, kind, arg0, arg1, arg2, arg3) ((void)0)
 
