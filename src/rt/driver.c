@@ -98,6 +98,7 @@ static int driver_stop_requested(void) {
  * Every return from main after the window or the trace opened comes through here.
  * Returning from main flushes stdio and runs every atexit handler (#1377). */
 static void driver_run_teardown(void) {
+    ge_thread_gate(GE_THREAD_WAIT_END);
     sr_perf_shutdown();
     gui_shutdown();
     sr_trace_close();
@@ -106,6 +107,7 @@ static void driver_run_teardown(void) {
 /* An end of main once the guest has run: a recording (#1273) names it and the exit status
  * main is about to return, so record.json tells a clean end from a failed one. */
 static int driver_run_end(int status, const char *how) {
+    ge_thread_gate(GE_THREAD_WAIT_END);
     sr_cheats_run_end();        /* the counts behind the cheats' hold lines (cheats.h) */
     sr_texdump_exit_finish();   /* the texture dump's files land and its exit line prints */
     (void)sr_videorec_finish_status(how, status);

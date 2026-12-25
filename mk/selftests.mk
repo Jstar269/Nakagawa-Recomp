@@ -1056,7 +1056,7 @@ hle-dialog-render-selftest-build: $(BUILD_DIR)/gui_dialog_render_selftest.o
 HLE_SELFTEST_LINK_INPUTS := $(HLE_SRCS) src/rt/ace.c src/rt/videorec.c src/rt/replay_checkpoint.c src/rt/nkstate.c src/rt/cheats.c src/core/nk_cheats.c src/rt/audio_resample.c src/rt/osk_overlay.c src/rt/msgdialog_overlay.c src/rt/dialog_ui.c src/rt/flash0_font.c src/rt/pgf_public.c src/rt/guest_printf.c src/rt/archive_vfs.c src/core/nk_xb.c src/core/nk_adhoc_relay.c src/core/nk_adhoc_net.c src/core/nk_adhoc_relay_client.c src/core/nk_adhoc_lan_host.c src/core/nk_json.c src/core/nk_memstick_layout.c src/core/nk_font.c src/core/nk_shared_helpers.c $(PLAYER_PLAT_SOURCES) src/rt/prx_loader.c src/rt/flight_recorder.c src/rt/nested_frames.c src/rt/stale_code.c src/rt/guest_interp.c src/rt/cpu_lle.c src/rt/domain_mode.c src/rt/sr_coro.c src/rt/title_config.c src/rt/psmf_producer.c src/rt/savedata.c $(PGD_BACKEND_SRC) $(PGD_CRYPTO_SRCS) \
 	src/rt/atrac3p_bridge.c $(ATRAC3P_SRCS) src/rt/mp3_bridge.c src/rt/vfpu_tables.c \
 	src/rt/h264_mf.c src/rt/h264_null.c src/rt/h264_ffmpeg.c $(H264_SUB_OBJS) \
-	src/rt/fbcap_policy.c $(RT_GE_O) src/rt/ge_capture.c
+	src/rt/fbcap_policy.c $(RT_GE_O) src/rt/ge_capture.c src/rt/ge_thread.c
 HLE_SELFTEST_CODE_FLAGS := -ffunction-sections -fdata-sections -fno-asynchronous-unwind-tables -fno-unwind-tables -Wno-unused-function
 
 # nk_selftest_obj(folder, source): the source's object, at the source's own path beneath folder;
@@ -1248,7 +1248,7 @@ $(PSP_ORACLE_SMOKE_EXE): $(PSP_ORACLE_SMOKE_STAMP) $(H264_SUB_OBJS) $(PSP_ORACLE
 		tests/native/hle_thread_selftest.c $(HLE_SRCS) src/rt/ace.c src/rt/videorec.c src/rt/replay_checkpoint.c src/rt/nkstate.c src/rt/cheats.c src/core/nk_cheats.c src/rt/audio_resample.c src/rt/osk_overlay.c src/rt/msgdialog_overlay.c src/rt/dialog_ui.c src/rt/flash0_font.c src/rt/pgf_public.c src/rt/guest_printf.c src/rt/archive_vfs.c src/core/nk_xb.c src/core/nk_adhoc_relay.c src/core/nk_adhoc_net.c src/core/nk_adhoc_relay_client.c src/core/nk_adhoc_lan_host.c src/core/nk_json.c src/core/nk_memstick_layout.c src/core/nk_font.c src/core/nk_shared_helpers.c $(PLAYER_PLAT_SOURCES) src/rt/prx_loader.c src/rt/flight_recorder.c src/rt/nested_frames.c src/rt/stale_code.c src/rt/guest_interp.c src/rt/cpu_lle.c src/rt/domain_mode.c src/rt/sr_coro.c src/rt/title_config.c src/rt/psmf_producer.c src/rt/savedata.c $(PGD_BACKEND_SRC) $(PGD_CRYPTO_SRCS) \
 		src/rt/atrac3p_bridge.c $(ATRAC3P_SRCS) src/rt/mp3_bridge.c src/rt/vfpu_tables.c \
 		src/rt/h264_mf.c src/rt/h264_null.c src/rt/h264_ffmpeg.c $(H264_SUB_OBJS) \
-		src/rt/fbcap_policy.c $(RT_GE_O) src/rt/ge_capture.c \
+		src/rt/fbcap_policy.c $(RT_GE_O) src/rt/ge_capture.c src/rt/ge_thread.c \
 		"$(PSP_ORACLE_SMOKE_DIR)/smoke_entry.c" "$(PSP_ORACLE_SMOKE_DIR)/smoke_recomp_0.c" $(LIBS)
 
 psp-oracle-nakagawa-smoke-build: $(PSP_ORACLE_SMOKE_EXE)
@@ -1435,6 +1435,7 @@ native-core-tests: asset-index-selftest
 HIDDEN_WINDOW_TARGETS := \
 	ge-first-bad-draw-selftest \
 	ge-replay \
+	ge-thread-replay-selftest \
 	gpu-ace-selftest \
 	gpu-capture-selftest \
 	gpu-coherence-pcache-mutant \
@@ -2666,8 +2667,42 @@ gpu-selftest-status: $(GPU_SELFTEST_PREREQS)
 ge-replay: shader-verify $(RT_GE_O)
 	$(CC) $(CFLAGS) -ffunction-sections -fdata-sections $(LDFLAGS) $(LD_GC_SECTIONS) \
 		-o $(BUILD_DIR)/ge_replay.exe \
-		src/rt/ge_replay.c src/rt/ge_capture.c $(RT_GE_O) src/rt/flight_recorder.c src/rt/perf.c \
+		src/rt/ge_replay.c src/rt/ge_capture.c src/rt/ge_thread.c $(RT_GE_O) src/rt/flight_recorder.c src/rt/perf.c \
 		$(SDL3VK_SRCS) $(GEGPU_SRCS) $(LIBS)
+
+# ge-thread-replay-selftest — ge_replay --ge-thread (#4276) on every generated capture (no game
+# data): each one replayed on one thread and then with its lists on the GE thread must run the same
+# runs and leave the same frame and the same 2 MiB of VRAM, through the software GE and then
+# through the Vulkan backend, which records and submits on the GE thread and is reset, read back
+# and shut down on the main one. The Vulkan half is a SKIP (GE_FBD_SKIP_STATUS) without a device.
+# hle-thread-selftest proves the order of what the guest sees; this proves the pictures.
+GE_THREAD_REPLAY_DIR = $(BUILD_DIR)/ge_thread_replay
+GE_THREAD_REPLAY_KINDS = basic overlap wide past narrow empty many deep stall
+ge-thread-replay-selftest: ge-replay
+	$(NK_REQUIRE_POSIX_SHELL)
+	@"$(PYTHON)" -c "from pathlib import Path; Path('$(GE_THREAD_REPLAY_DIR)').mkdir(parents=True, exist_ok=True)"
+	@for kind in $(GE_THREAD_REPLAY_KINDS); do \
+		$(BUILD_DIR)/ge_replay.exe --write-synthetic $(GE_THREAD_REPLAY_DIR)/$$kind.ngef $$kind > /dev/null || exit 1; done
+	@for backend in software vulkan; do \
+		for kind in $(GE_THREAD_REPLAY_KINDS); do \
+			for side in one two; do \
+				out=$(GE_THREAD_REPLAY_DIR)/$$kind-$$backend-$$side; result=0; \
+				if test $$side = two; then thread=--ge-thread; else thread=; fi; \
+				$(BUILD_DIR)/ge_replay.exe $(GE_THREAD_REPLAY_DIR)/$$kind.ngef --backend $$backend --repeat 3 --runs $$thread \
+					--output $$out.ppm --vram $$out.vram > $$out.log 2>&1 || result=$$?; \
+				if test $$result -eq 2 && test $$backend = vulkan && grep -Fq "Vulkan initialization failed" $$out.log; then \
+					cat $$out.log; echo "SKIP ge-thread-replay-selftest vulkan (no Vulkan device); the software half passed"; exit $(GE_FBD_SKIP_STATUS); fi; \
+				if test $$result -ne 0; then \
+					cat $$out.log; echo "FAIL ge-thread-replay-selftest: $$kind did not replay on $$backend (side $$side, exit $$result)" >&2; exit 1; fi; \
+				grep -E '^GE_REPLAY_(RUN|STALLED) ' $$out.log > $$out.facts; \
+			done; \
+			base=$(GE_THREAD_REPLAY_DIR)/$$kind-$$backend; \
+			if ! cmp $$base-one.facts $$base-two.facts || ! cmp $$base-one.ppm $$base-two.ppm || \
+			   ! cmp $$base-one.vram $$base-two.vram; then \
+				echo "FAIL ge-thread-replay-selftest: $$kind differs on $$backend with its lists on the GE thread" >&2; exit 1; fi; \
+		done; \
+		echo "ge-thread-replay-selftest: $(words $(GE_THREAD_REPLAY_KINDS)) captures leave the same runs, frame and VRAM on $$backend"; \
+	done
 
 # ge-first-bad-draw-selftest — ge_replay --first-bad-draw (#2141) on a generated capture (no game
 # data): the comparison rules without a GPU, NO_DIFFERENCE from the unchanged backend, then each
@@ -2799,7 +2834,7 @@ ge-first-bad-draw-selftest: ge-replay
 	@for m in 1 2; do \
 		bin=$(BUILD_DIR)/ge_replay_fbd_mutant$$m.exe; \
 		$(CC) $(CFLAGS) -DSR_GE_FBD_MUTANT=$$m -ffunction-sections -fdata-sections $(LDFLAGS) $(LD_GC_SECTIONS) \
-			-o $$bin src/rt/ge_replay.c src/rt/ge_capture.c $(RT_GE_O) src/rt/flight_recorder.c src/rt/perf.c \
+			-o $$bin src/rt/ge_replay.c src/rt/ge_capture.c src/rt/ge_thread.c $(RT_GE_O) src/rt/flight_recorder.c src/rt/perf.c \
 			$(SDL3VK_SRCS) $(GEGPU_SRCS) $(LIBS) || exit 1; \
 		for mode in linear bisect; do \
 			log=$(GE_FBD_DIR)/mutant$$m-$$mode.log; result=0; \

@@ -54,17 +54,26 @@
 #define SR_PERF_RESULT_AOT_HANDOFF 1
 #define SR_PERF_RESULT_CALL_RETURN 2
 
+/* The counters belong to the scheduler's host thread and are not guarded. A host thread that
+ * reaches accounted code (the host worker's disc read, #2361; the GE thread, #4276) excludes
+ * itself: its clock reads return 0, every timed accounting call takes a zero start as nothing to
+ * count, and the counters below leave its events out. */
+static _Thread_local int s_perf_thread_excluded;
+
 #define ADD(field, value) do { \
+    if (s_perf_thread_excluded) break; \
     s_perf.interval.field += (value); \
     s_perf.total.field += (value); \
 } while (0)
 
 #define ADD_ARRAY(field, index, value) do { \
+    if (s_perf_thread_excluded) break; \
     s_perf.interval.field[(index)] += (value); \
     s_perf.total.field[(index)] += (value); \
 } while (0)
 
 #define KEEP_MAX(field, value) do { \
+    if (s_perf_thread_excluded) break; \
     if ((value) > s_perf.interval.field) s_perf.interval.field = (value); \
     if ((value) > s_perf.total.field) s_perf.total.field = (value); \
 } while (0)
@@ -1233,6 +1242,7 @@ void sr_perf_window_note_umd_us(uint64_t started, uint64_t completed) {
 }
 
 void sr_perf_window_note_ge_draw(void) {
+    if (s_perf_thread_excluded) return;
     if (s_windows.ab && s_windows.active) s_windows.eligible++;
 }
 
@@ -1833,10 +1843,6 @@ void sr_perf_set_gpu_replay_source(SrPerfGpuReplaySource source) {
     seed_gpu_replay_base();
 }
 
-/* The counters belong to the scheduler's host thread and are not guarded. A host thread that
- * reaches accounted code (the host worker's disc read, #2361) excludes itself: its clock reads
- * return 0, and every accounting call takes a zero start as nothing to count. */
-static _Thread_local int s_perf_thread_excluded;
 void sr_perf_exclude_thread(void) { s_perf_thread_excluded = 1; }
 
 uint64_t sr_perf_now_ns_impl(void) {
@@ -2455,7 +2461,7 @@ void sr_perf_ge_cpu_phase(uint64_t transform_ns, uint64_t raster_ns) {
 }
 
 void sr_perf_ge_frontend_profile_config(uint32_t stride, int calibration_enabled) {
-    if (!s_perf.enabled || s_perf.shutdown) return;
+    if (!s_perf.enabled || s_perf.shutdown || s_perf_thread_excluded) return;
     s_perf.interval.ge_frontend_profile_enabled = 1;
     s_perf.total.ge_frontend_profile_enabled = 1;
     s_perf.interval.ge_frontend_profile_stride = stride;
