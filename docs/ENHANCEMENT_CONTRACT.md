@@ -1051,6 +1051,10 @@ part's value is the title's own, else the graphics preset's where it sets the pa
 Low and High off), else the library's. Crisp text (`text`) and full 32-bit colour (`twin`, section 10.11) are
 resolved the same way: every preset turns crisp text on, and Ultra turns full 32-bit colour on while the other
 presets leave it to the library.
+Performance mode (#5339, `docs/PLAYER_UI_DESIGN.md`) comes last: while it is on, every part
+`player_performance_part_saving` names is resolved to off, whoever set it, and the session starts at render scale 1x in
+every play mode, a title's own scale (section 10.25) included. It turns nothing on and adds no key, so its lines are
+ones the player could have chosen by hand.
 The launcher also exports `SR_MOVIE_UPSCALE=off` for an Authentic session; an Enhanced or Ace session
 keeps the inherited value, as the movie upscaler has no setting.
 
@@ -3048,7 +3052,9 @@ run has no row, and the renderer refuses the change (`gegpu_set_render_scale` in
   player stores the scale as the title's own (`"render_scale"` in its `"title_play"` entry, section 10.9), which wins
   over the graphics preset's and the Resolution row's in that title's Enhanced and Ace launches. Picking the library's
   own scale removes it, and the game follows the library again. The game's page shows and changes it: **Render scale**,
-  on its Enhanced options' Picture tab. The Android app does not read the event yet: there the choice lasts until the
+  on its Enhanced options' Picture tab. A run started in Performance mode (section 10.9) is told
+  `SR_RENDER_SCALE_NOT_KEPT=1`: its choice lasts until the game closes, the row does not say it is saved, and the
+  player stores and removes nothing. The Android app does not read the event yet: there the choice lasts until the
   game closes, and the row does not say it is saved.
 - **Stamps.** `gegpu: render scale <a>x -> <b>x (<w>x<h> internal) in <t> ms`, and `ACE_MODE: ssaa <f> (...)` when
   supersampling's factor moves.
