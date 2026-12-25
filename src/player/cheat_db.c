@@ -528,8 +528,8 @@ static NkCheatDbStatus write_atomic(const char *dest_path, const char *bytes, si
     ok = fwrite(bytes, 1u, size, f) == size && nk_platform_sync_file(f);
     if (fclose(f) != 0) ok = false;
     if (ok) {
-        int moved = overwrite ? nk_rename_utf8(tmp, dest_path)
-                              : nk_rename_noreplace_utf8(tmp, dest_path);
+        int moved = overwrite ? nk_replace_wait_utf8(tmp, dest_path)
+                              : nk_rename_wait_utf8(tmp, dest_path);
         if (!overwrite && moved == 1) {
             (void)nk_remove_utf8(tmp);
             return fail(NK_CHEAT_DB_EXISTS, error, error_size,

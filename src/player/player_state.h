@@ -2258,6 +2258,8 @@ void player_saves_test_fail_removes_from(unsigned nth);
 /* Asked before a removal makes a folder for a save it moves aside (`folder`), and before it moves
    one to `path`. True refuses it, after setting the system's error as the refused call would. */
 extern bool (*g_player_saves_test_refuse_aside)(const char *path, bool folder);
+/* Called with what the saves code is about to rename, so a test can hold a file open (#5900). */
+extern void (*g_player_saves_test_before_move)(const char *from);
 /* Called with the folder at the start of every backup, before the writer looks at it, so a test
    can change the saves between an action's own look at them and the backup (#4946). */
 extern void (*g_player_saves_test_before_backup)(const char *folder);

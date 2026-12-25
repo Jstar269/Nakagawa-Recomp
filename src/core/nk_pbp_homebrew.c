@@ -708,7 +708,7 @@ int nk_pbp_homebrew_convert_file(NkPspCtx *ctx, const char *pbp_path, const NkPb
                          "the same game");
         goto done;
     }
-    if (nk_rename_utf8(temp, iso_path) != 0) {
+    if (nk_replace_wait_utf8(temp, iso_path) != 0) {
         rc = nk_psp_fail(ctx, NK_PSP_ERR_INPUT, NULL,
                          "the disc image could not be moved into place");
         goto done;
@@ -1001,7 +1001,7 @@ static bool hb_write_text(const char *path, const HbText *text)
     if (out == NULL) return false;
     ok = fwrite(text->text, 1, text->length, out) == text->length && nk_platform_sync_file(out);
     ok = fclose(out) == 0 && ok;
-    ok = ok && nk_rename_utf8(temp, path) == 0;
+    ok = ok && nk_replace_wait_utf8(temp, path) == 0;
     if (!ok) (void)nk_remove_utf8(temp);
     return ok;
 }
@@ -1109,7 +1109,7 @@ static bool hb_copy_file(const char *from, const char *to, uint64_t size, const 
                    "its disc image is damaged. Add the program's EBOOT.PBP again.", from);
         ok = false;
     }
-    if (ok && nk_rename_utf8(temp, to) != 0) {
+    if (ok && nk_replace_wait_utf8(temp, to) != 0) {
         hb_problem(problem, problem_size, "%.400s could not be put in place.", to);
         ok = false;
     }
@@ -1556,7 +1556,7 @@ bool nk_pbp_homebrew_write_view(const char *pbp_path, const char *view_root,
     }
     /* Between these two steps there is no view: a launch then stops by name
        (NK_PBP_HB_VIEW_MISSING) rather than run the program without its folder. */
-    if (!nk_platform_remove_tree(view_root, NULL) || nk_rename_utf8(staging, view_root) != 0 ||
+    if (!nk_platform_remove_tree(view_root, NULL) || nk_rename_wait_utf8(staging, view_root) != 0 ||
         !nk_platform_sync_dir(parent)) {
         hb_drop_staging(staging, had_record ? NULL : record_path);
         hb_problem(problem, problem_size, "%.400s could not be put in place.", view_root);

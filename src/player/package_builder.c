@@ -2399,7 +2399,7 @@ bool package_builder_download_verified(
         goto done;
     }
     partial_file = NULL;
-    if (nk_rename_utf8(partial_path, destination) != 0) {
+    if (nk_replace_wait_utf8(partial_path, destination) != 0) {
         prereq_storage_failure(nk_platform_last_os_error(), k_save_tools_action,
                                "DESTINATION_WRITE_FAILED", error_code, error_code_size,
                                error_message, error_message_size);
