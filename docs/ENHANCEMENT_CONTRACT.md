@@ -3081,6 +3081,9 @@ run has no row, and the renderer refuses the change (`gegpu_set_render_scale` in
   fits; a scale at which not even 2x fits is refused. Sharp game text drops its rebuilt glyphs and builds them at the
   new scale; at 1x it waits. A part the start could not give (sharp game text in a run started at 1x) stays off until
   the next start.
+- **After a graphics restart (#5857).** The renderer starts again as the launch did and then changes to the scale the
+  player last picked, by the same steps, so the scale and its supersampling are what they were. A graphics card that
+  can't have it stays at the launch's scale and logs the refusal. A change during which the device is lost is refused.
 - **Kept for the game.** The runtime writes `BOOT_EVENT phase=render_scale scale=<n>` for each change that took. The
   player stores the scale as the title's own (`"render_scale"` in its `"title_play"` entry, section 10.9), which wins
   over the graphics preset's and the Resolution row's in that title's Enhanced and Ace launches. Picking the library's
@@ -3096,7 +3099,8 @@ run has no row, and the renderer refuses the change (`gegpu_set_render_scale` in
   the pixels drawn before it, a blend after a change must not read a snapshot taken before it, Fill's picture must
   keep its wings, and a change made to fail at each of its steps must be refused with the old images in place. It runs
   on both destination-read paths, with supersampling, with the full-colour twin and `depth=32`, and twice under the
-  Vulkan validation layer. `gpu-glyph-selftest` checks the glyphs after each change, `nk-ui-overlay-screens-selftest`
+  Vulkan validation layer. `live-scale-lost` loses the device at a picked scale, twice in a row and inside a change, and
+  compares the frames after each restart with that scale's. `gpu-glyph-selftest` checks the glyphs after each change, `nk-ui-overlay-screens-selftest`
   the row, `gui-present-selftest` the event a change that took writes and a refused one does not, with the
   sentence for each refusal, and the player's `test_play_mode_render_scale` what is kept. No title has been run with
   it, and only lavapipe has run it.

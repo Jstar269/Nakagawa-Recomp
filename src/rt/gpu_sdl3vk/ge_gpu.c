@@ -172,6 +172,7 @@
 #define MOVIE_HALF_PIXELS (DRAW_W * FB_H / 2)
 #define MAX_SCALE GEGPU_RENDER_SCALE_MAX
 static int s_scale = 1;     /* integer render scale (SR_GPU_SCALE), 1..MAX_SCALE; only gegpu_set_render_scale changes it */
+static int s_scale_picked;  /* the scale it was last given in this run, for a graphics restart (#5857); 0: none */
 #define SCL_W ((uint32_t)(FB_W * s_scale))   /* device-pixel canvas */
 #define SCL_H ((uint32_t)(FB_H * s_scale))
 /* The host twin's scale (#2050): the user's render scale, which the authentic chain keeps too
@@ -11648,7 +11649,7 @@ static int rmw_zbuf_make(int scale, VkBuffer *buf, VkDeviceMemory *mem, VkDevice
     VkResult vr = vkAllocateMemory(s_dev, &zmai, NULL, mem);
     const int allocated = vr == VK_SUCCESS;
     if (allocated) vr = vkBindBufferMemory(s_dev, *buf, *mem, 0);
-    if (vr == VK_SUCCESS) return 1;
+    if (!ge_vk_failed(vr, "the shader-depth buffer's memory")) return 1;
     fprintf(stderr, "gegpu: the shader-depth buffer's memory could not be allocated or bound: %d\n", (int)vr);
     if (allocated) vkFreeMemory(s_dev, *mem, NULL);
     vkDestroyBuffer(s_dev, *buf, NULL);
@@ -11881,7 +11882,7 @@ static int scale_quiesce(void) {
                         !sdl3vk_wait_image((void *)t->rimg))) return 0;
     }
     if (!sdl3vk_wait_image((void *)s_wide_img)) return 0;
-    if (vkDeviceWaitIdle(s_dev) != VK_SUCCESS) return 0;
+    if (ge_vk_failed(vkDeviceWaitIdle(s_dev), "the GE's vkDeviceWaitIdle")) return 0;
     /* A depth slot whose images an earlier failed drain left (depth_slot_free). */
     for (int i = 0; i < MAX_DEP; i++)
         if (!s_deps[i].used && (s_deps[i].img || s_deps[i].timg) && !depth_slot_free(&s_deps[i])) return 0;
@@ -11901,7 +11902,7 @@ int gegpu_set_render_scale(int scale, char *err, size_t err_cap) {
     if (!s_ready) return rescale_refused(err, err_cap, GEGPU_RESCALE_NOT_RUNNING);
     if (!g_ace_on) return rescale_refused(err, err_cap, GEGPU_RESCALE_AUTHENTIC);
     if (scale < 1 || scale > MAX_SCALE) return rescale_refused(err, err_cap, "the scales are 1x to 4x");
-    if (scale == s_scale) return 1;
+    if (scale == s_scale) { s_scale_picked = scale; return 1; }
 #ifdef SR_GPU_COHERENCE_SELFTEST
     s_selftest_rescale_steps = 0;
 #endif
@@ -11936,6 +11937,7 @@ int gegpu_set_render_scale(int scale, char *err, size_t err_cap) {
     }
     const int from = s_scale;
     scale_set_exchange(&set);
+    s_scale_picked = scale;
     scale_set_free(&set);                   /* the old scale's */
     /* What named the old objects or the old scale: the current target and its framebuffers, the
      * state template (it carries the scale), and what the snapshots held. */
@@ -12585,7 +12587,13 @@ int gegpu_init(void) {
     s_twin_refusal = NK_TWIN_REFUSAL_NONE;
     s_twin_refusal_reported = 0;
     s_twin_unavailable = 0;   /* another graphics card than before may have it (#5857) */
-    if (gegpu_init_parts()) return 1;
+    if (gegpu_init_parts()) {
+        /* A graphics restart starts as the launch did, then takes the scale the player picked since
+         * (#3391), by the same steps: supersampling is fitted to it again. A new graphics card that
+         * can't have it stays at the launch's scale and says so. */
+        if (s_scale_picked && s_scale_picked != s_scale) (void)gegpu_set_render_scale(s_scale_picked, NULL, 0);
+        return 1;
+    }
     /* A failed init leaves nothing behind (the host falls back to the software renderer and
      * sdl3vk later destroys the device): what its steps made goes once the device is idle. */
     if (s_dev) {
@@ -12605,7 +12613,10 @@ void gegpu_shutdown(void) {
      * a real resource-lifetime boundary, so retire all device work before destroying any
      * object that a recorded command or descriptor can reference. A lost device has none left. */
     const int lost = sdl3vk_device_lost();
-    if (!lost) (void)vkDeviceWaitIdle(s_dev);
+    if (!lost) {
+        (void)vkDeviceWaitIdle(s_dev);
+        s_scale_picked = 0;   /* the run ends: the next start has the launch's scale */
+    }
     stats_emit(1);
     {
         char failures[256];

@@ -20748,6 +20748,72 @@ static int coherence_run_device_lost(void) {
     return 1;
 }
 
+/* live-scale-lost (#3391, #5857): a render scale picked while the game runs lives through a graphics
+ * restart, with the supersampling it had; so does a restart that is lost again before it is done. A
+ * device lost inside a change of scale refuses the change, and the restart comes back at the scale
+ * before it. Each second frame after a restart equals the one drawn at that scale without a loss. A
+ * renderer that ends without a loss forgets the pick: the next start has the launch's scale. */
+static int lsl_restart(const char *what, int scale, int ssaa, const uint64_t want[]) {
+    uint64_t got = 0;
+    const int back = sdl3vk_device_restart(&k_lost_users);
+    if (back == 1 && s_scale == scale && gegpu_render_scale_row() == scale && s_ssaa == ssaa &&
+        lost_frame(&got) && lost_frame(&got) && got == want[scale]) return 1;
+    fprintf(stderr, "gpu coherence selftest [live-scale-lost]: FAIL %s: restart=%d, render scale %d (want %d), "
+            "supersampling %d (want %d), the picture %s\n", what, back, s_scale, scale, s_ssaa, ssaa,
+            got == want[scale] ? "equal" : "DIFFERS");
+    return 0;
+}
+
+static int coherence_run_live_scale_lost(void) {
+    const char *name = "live-scale-lost";
+    const int launch = s_scale;
+    uint64_t want[GEGPU_RENDER_SCALE_MAX + 1] = {0}, got = 0;
+    int ssaa[GEGPU_RENDER_SCALE_MAX + 1] = {0};
+    char err[160] = "";
+    int ok = launch == 1;
+    for (int s = 2; ok && s <= 3; s++) {
+        ok = gegpu_set_render_scale(s, err, sizeof err) && lost_frame(&want[s]) && lost_frame(&got) && got == want[s];
+        ssaa[s] = s_ssaa;
+    }
+    if (!ok) {
+        fprintf(stderr, "gpu coherence selftest [%s]: FAIL no frames to compare with (needs --scale 1; %s)\n", name, err);
+        return 0;
+    }
+    s_selftest_lose = LOSE_SUBMIT;
+    (void)lost_frame(&got);
+    ok = lsl_restart("a loss at 3x", 3, ssaa[3], want);
+    ok = ok && gegpu_set_render_scale(2, err, sizeof err);
+    if (ok) {
+        s_selftest_lose = LOSE_SLOT_WAIT;
+        for (int k = 0; k < 4 && !sdl3vk_device_lost(); k++) (void)lost_frame(&got);
+        s_selftest_lose = LOSE_NOWHERE;
+        s_lost_make_fails = 1u;
+        ok = lsl_restart("two losses in a row at 2x", 2, ssaa[2], want);
+    }
+    static const int k_at[] = { LOSE_IMAGE_MEMORY, LOSE_SUBMIT, LOSE_DRAIN_WAIT };
+    for (size_t i = 0; ok && i < sizeof k_at / sizeof k_at[0]; i++) {
+        ok = lost_frame(&got);
+        s_selftest_lose = k_at[i];
+        err[0] = '\0';
+        const int took = gegpu_set_render_scale(3, err, sizeof err), lost = sdl3vk_device_lost();
+        s_selftest_lose = LOSE_NOWHERE;
+        if (!ok || took || !lost || !err[0] || s_scale != 2) {
+            fprintf(stderr, "gpu coherence selftest [%s]: FAIL a loss inside a change (%zu): taken=%d lost=%d scale=%d "
+                    "(%s)\n", name, i, took, lost, s_scale, err);
+            return 0;
+        }
+        ok = lsl_restart("a loss inside a change", 2, ssaa[2], want);
+    }
+    if (ok) {
+        gegpu_shutdown();
+        ok = gegpu_init() && s_scale == launch;
+        if (!ok) fprintf(stderr, "gpu coherence selftest [%s]: FAIL a start without a loss has scale %d\n", name, s_scale);
+    }
+    if (ok) printf("gpu coherence selftest: PASS %-22s the picked render scale and supersampling live through five "
+                   "restarts; a change the device is lost in is refused\n", name);
+    return ok;
+}
+
 /* ---- GPU pixels kept through failed boundaries, depth slots, texture keys (audit 2026-11-17) --
  *
  * Each failed boundary is injected by refusing every new recording (s_cmd_failed) for one call,
@@ -22288,6 +22354,7 @@ static int coherence_selftest_cases(void) {
         if (strcmp(only, "fallback-notice") == 0) return coherence_run_fallback_notice();
         if (strcmp(only, "host-depth") == 0) return coherence_run_host_depth();
         if (strcmp(only, "live-scale") == 0) return coherence_run_live_scale();
+        if (strcmp(only, "live-scale-lost") == 0) return coherence_run_live_scale_lost();
         if (strcmp(only, "live-scale-ref") == 0) return coherence_run_live_scale_ref();
         if (strcmp(only, "wide-raster") == 0) return coherence_run_wide_raster();
         if (strncmp(only, "ngef-", 5) == 0) return coherence_run_ngef_ram(only);
