@@ -2850,18 +2850,6 @@ static void hle_module_thread_exit(uint32_t uid) {
                     "retired the stopped module\n", modid);
 }
 
-int loadexec_ms0_path(const char *path) {
-    static const char prefix[] = "ms0:/";
-    if (!path) return 0;
-    for (size_t i = 0; i < sizeof(prefix) - 1u; i++) {
-        char c = path[i];
-        if (!c) return 0;
-        if (c >= 'A' && c <= 'Z') c = (char)(c - 'A' + 'a');
-        if (c != prefix[i]) return 0;
-    }
-    return 1;
-}
-
 /* Player quit request (#1392). PSPSDK documents the exit callback as the game's notice that
  * the user asked to quit from the HOME menu: the callback does its cleanup and calls
  * sceKernelExitGame itself. Measured under PSPLink, sceKernelExitGame does not run a
@@ -3906,7 +3894,6 @@ int hle_fd_allocate(void) {
  * a PSP-3000 6.61 by PSP-KERNEL-SEM-001 io-seek64 and io-seek64-rdwr, 2026-10-31, probe
  * 0c3cf0da). Other devices keep the named not-supported boundary there (UNMEASURED). A refused
  * seek leaves the position unchanged. WHENCE is already validated (< 3). */
-int loadexec_ms0_path(const char *path);
 
 /* SR_CALLCOUNT instrumentation: per-NID call tallies, dumped at the capture point. */
 static struct { uint32_t nid; const char *nm; unsigned long n; } g_cc[512];
@@ -4964,20 +4951,17 @@ void loadexec_reset_user_partition(void) {
 
 int sr_hle_loadexec_boot_module(const char *guest_path, uint32_t *entry_out,
                                 uint32_t *gp_out) {
+    char program[sizeof(s_loadexec_program_path)];
     const char *file = NULL;
-    int required = 0;
-    SrGuestModulePlacement placement = SR_GUEST_MODULE_FIXED;
-    if (!guest_path || !entry_out || !gp_out || !loadexec_ms0_path(guest_path) ||
-        !sr_title_config_guest_module(guest_path, &file, NULL, &required, &placement) ||
-        !required || placement != SR_GUEST_MODULE_RUNTIME ||
-        !loadexec_manifest_file_safe(file) ||
+    if (!guest_path || !entry_out || !gp_out ||
+        !loadexec_declared_program(guest_path, program, sizeof(program), &file) ||
         !loadexec_module_file_matches_translation(file)) {
         fprintf(stderr, "LOAD_EXEC_PACKAGE_PATH_REFUSED: program is absent from the "
                         "required runtime-module list\n");
         return 0;
     }
 
-    uint32_t uid = load_module_by_guest_path(guest_path, 0u);
+    uint32_t uid = load_module_by_guest_path(program, 0u);
     if (uid == 0u || (uid & 0x80000000u)) {
         fprintf(stderr, "LOAD_EXEC_PROGRAM_LOAD_FAILED: declared package program refused "
                         "by its runtime module loader\n");
@@ -5002,7 +4986,7 @@ int sr_hle_loadexec_boot_module(const char *guest_path, uint32_t *entry_out,
     mod->start_entry_ran = 1;
     mark_module_started(mod->module_start);
     s_loadexec_boot_uid = uid;
-    snprintf(s_loadexec_program_path, sizeof(s_loadexec_program_path), "%s", guest_path);
+    snprintf(s_loadexec_program_path, sizeof(s_loadexec_program_path), "%s", program);
     *entry_out = mod->module_start;
     *gp_out = mod->gp;
     return 1;
