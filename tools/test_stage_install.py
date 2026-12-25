@@ -2515,6 +2515,163 @@ class OriginalBytesTests(unittest.TestCase):
                 # Filler beside a planted run does not hide it.
                 self._assert_found(self._package(filler + self.disc_bytes[600:664] + filler), self.disc)
 
+    @staticmethod
+    def _picture(rng: random.Random, size: int) -> bytes:
+        """An 8-bit picture with 7 palette entries: spans of one colour, each 1 to 12 pixels long."""
+        picture = bytearray()
+        while len(picture) < size:
+            picture += bytes([rng.randrange(7)]) * rng.randint(1, 12)
+        return bytes(picture[:size])
+
+    def _assert_long_run_found(self, data: bytes) -> None:
+        """``data`` is found whole and as any 1 KiB of it, at even and odd places, with its extent."""
+        self.disc.write_bytes(self.disc_bytes[:501] + data + self.disc_bytes[501:])
+        for lead, piece in ((300, data), (307, data), (0, data[777:777 + 1024]), (331, data[5001:5001 + 1024])):
+            with self.subTest(lead=lead, size=len(piece)):
+                message = self._assert_found(self._package(self.own[:lead] + piece + self.own[400:500]), self.disc)
+                (offset, length), = re.findall(r"at offset (\d+), (\d+) bytes", message)
+                # Up to 31 bytes at an end may stay unlisted, and a chance match beside it may be listed.
+                self.assertLessEqual(abs(int(offset) - lead), 40)
+                self.assertLessEqual(abs(int(offset) + int(length) - lead - len(piece)), 40)
+        copy = self._package(b"")
+        shutil.copy(self.disc, copy / "docs" / "copy.bin")
+        self._assert_found(copy, self.disc)
+
+    def test_a_long_picture_of_seven_palette_entries_is_found(self):
+        self._assert_long_run_found(self._picture(random.Random(1), 1 << 15))
+
+    def test_a_long_mask_of_two_values_is_found_also_in_a_copy_of_the_input(self):
+        mask = bytes(random.Random(2).choices((0, 255), k=1 << 15))
+        self._assert_long_run_found(mask)
+        self.disc.write_bytes(mask)
+        self._assert_found(self._package(mask), self.disc)
+
+    def test_a_long_table_of_small_32_bit_numbers_is_found(self):
+        rng = random.Random(3)
+        self._assert_long_run_found(struct.pack("<8192I", *(rng.randrange(256) for _ in range(8192))))
+
+    def test_a_long_run_with_flat_parts_or_across_a_step_or_group_is_found(self):
+        rng = random.Random(4)
+        flat = b"".join(bytes(rng.choices((0, 255), k=200)) + bytes(448) for _ in range(6))
+        self.disc.write_bytes(self.disc_bytes[:77] + flat + self.disc_bytes[77:])
+        package = self._package(self.own[:45] + flat + self.own[45:])
+        self._assert_found(package, self.disc)
+        with mock.patch.object(stage_install, "_ORIGINAL_STEP_BYTES", 256):
+            self._assert_found(package, self.disc)
+        with mock.patch.object(stage_install, "_ORIGINAL_GROUP_BLOCKS", 40):
+            self._assert_found(package, self.disc)
+
+    def test_the_shortest_long_run_is_found_with_its_flat_part_in_the_middle(self):
+        # Neither half says enough alone, so the run is found only when both sides of the flat part join.
+        rng = random.Random(8)
+        run = bytes(rng.choices((1, 2, 3), k=288)) + bytes(448) + bytes(rng.choices((1, 2, 3), k=288))
+        self.assertEqual(len(run), 1024)
+        self.disc.write_bytes(self.disc_bytes[:501] + run + self.disc_bytes[501:])
+        for lead in (320, 333, 351):
+            with self.subTest(lead):
+                self._assert_found(self._package(self.own[:lead] + run + self.own[400:]), self.disc)
+
+    def test_long_filler_and_other_pictures_of_the_same_colours_are_not_a_run(self):
+        distance_codes = [0, 1, 2, 3] + [code for code in range(4, 16) for _ in range(1 << (code // 2 - 1))]
+        fillers = {
+            "zeros": bytes(5000),
+            "one pattern of 16": bytes((0, 0, 0, 255) * 3 + (255, 255, 0, 9)) * 300,
+            "a pattern of 24": (bytes(12) + b"\xff" * 12) * 200,
+            "a checkerboard": (b"\xff" * 32 + b"\xc0" * 32) * 80,
+            "zeros around single bytes": b"".join(bytes(600) + bytes([value]) for value in range(1, 9)),
+            "powers of two": bytes(900) + struct.pack("<64Q", *(1 << bit for bit in range(64))) + bytes(900),
+            "floats 0 to 255": struct.pack("<256f", *range(256)),
+            "DEFLATE distance codes (RFC 1951)": bytes(900) + bytes(distance_codes) + bytes(900),
+            "public tables": b"".join(stage_install._public_tables().values()),
+        }
+        for label, filler in fillers.items():
+            with self.subTest(label):
+                self.disc.write_bytes(self.disc_bytes[:501] + filler + self.disc_bytes[501:])
+                self.assertEqual(self._scan(self._package(self.own[:300] + filler + self.own[300:]), self.disc), 2)
+        self.disc.write_bytes(self._picture(random.Random(5), 1 << 16))
+        self.assertEqual(self._scan(self._package(self._picture(random.Random(6), 1 << 16)), self.disc), 2)
+
+    def test_bytes_of_a_zip_outside_its_entries_are_scanned(self):
+        leak = self.disc_bytes[1000:2000]
+        plain = io.BytesIO()
+        with zipfile.ZipFile(plain, "w") as archive:
+            archive.writestr("assets/", b"")
+            archive.writestr("assets/own.bin", self.own)
+        packed = plain.getvalue()
+        commented, folder = io.BytesIO(packed), io.BytesIO()
+        with zipfile.ZipFile(commented, "a") as archive:
+            archive.comment = leak
+        with zipfile.ZipFile(folder, "w") as archive:
+            archive.writestr("own.bin", self.own)
+            archive.writestr(zipfile.ZipInfo("assets/"), leak)
+        directory = packed.index(b"PK\x01\x02")
+        end = bytearray(packed[directory:])
+        struct.pack_into("<I", end, len(end) - 6, directory + len(leak))  # where the central directory starts
+        package = self.root / "app.apk"
+        for label, content in {"clean": packed, "before the first entry": leak + packed,
+                               "signing block": packed[:directory] + leak + bytes(end),
+                               "comment": commented.getvalue(), "folder entry": folder.getvalue()}.items():
+            with self.subTest(label):
+                package.write_bytes(content)
+                if label == "clean":
+                    self.assertEqual(self._scan(package, self.disc), 1)
+                else:
+                    self.assertIn("(archive bytes outside the entries, from ", self._assert_found(package, self.disc))
+
+    def test_a_link_or_device_in_a_tar_is_refused_not_left_out(self):
+        package = self.root / "out.tar.gz"
+        for kind in (tarfile.SYMTYPE, tarfile.LNKTYPE, tarfile.CHRTYPE, tarfile.FIFOTYPE):
+            with self.subTest(kind):
+                with tarfile.open(package, "w:gz") as tar:
+                    own = tarfile.TarInfo("own.bin")
+                    own.size = len(self.own)
+                    tar.addfile(own, io.BytesIO(self.own))
+                    entry = tarfile.TarInfo("docs/entry")
+                    entry.type, entry.linkname = kind, "own.bin"
+                    tar.addfile(entry)
+                with self.assertRaisesRegex(stage_install.InstallError,
+                                            "ORIGINAL_BYTES_PACKAGE_UNREADABLE: 'docs/entry' is not a regular file"):
+                    self._scan(package, self.disc)
+
+    @staticmethod
+    def _encrypted(name: bytes, decrypted: bytes, payload: bytes, *, outer: bool = False) -> bytes:
+        """A synthetic encrypted module: a ``~PSP`` header for ``decrypted`` in front of random bytes."""
+        header = bytearray(0x150)
+        header[:4], header[0x0A:0x0A + len(name)] = b"~PSP", name
+        struct.pack_into("<I", header, 0x28, len(decrypted))
+        return (b"~SCE" + struct.pack("<I", 0x40) + bytes(0x38) if outer else b"") + bytes(header) + payload
+
+    def test_every_encrypted_module_needs_its_decrypted_one(self):
+        first = b"\x7fELF" + self.module_bytes[:900] + b"sceFirst\0"
+        second = b"\x7fELF" + self.module_bytes[900:2000] + b"sceSecond\0"
+        third = b"\x7fELF" + self.module_bytes[2000:2900] + b"sceThird\0"  # as long as the first one
+        self.assertEqual(len(first), len(third))
+        inputs = {
+            "a.prx": self._encrypted(b"sceFirst", first, self.disc_bytes[:500]),
+            "b.prx": self._encrypted(b"sceSecond", second, self.disc_bytes[500:900], outer=True),
+        }
+        cases: dict[str, tuple[dict[str, bytes], str | None]] = {
+            "both": ({"1.elf": first, "2.elf": second}, None),
+            "an unrelated one": ({"3.elf": third}, "2 .*number 1, 2 of its 2 "),
+            "the first": ({"1.elf": first, "3.elf": third}, "1 .*number 2 of its 2 "),
+            "the ~SCE one": ({"2.elf": second, "3.elf": third}, "1 .*number 1 of its 2 "),
+            "another version": ({"1.elf": first + bytes(4), "2.elf": second}, "1 .*number 1 of its 2 "),
+            "none": ({}, "2 .*number 1, 2 of its 2 "),
+        }
+        for label, (decrypted, refusal) in cases.items():
+            with self.subTest(label):
+                folder = Path(tempfile.mkdtemp(dir=self.root))
+                for name, content in {**inputs, **decrypted}.items():
+                    (folder / name).write_bytes(content)
+                if refusal is None:
+                    self.assertEqual(len(stage_install.original_input_files([folder])), 4)
+                    continue
+                with self.assertRaisesRegex(stage_install.InstallError, "ORIGINAL_BYTES_INPUT_ENCRYPTED: original "
+                                            f"input 1 holds {refusal}") as caught:
+                    stage_install.original_input_files([folder])
+                for private in ("a.prx", "b.prx", "sceFirst", "sceSecond", str(folder)):
+                    self.assertNotIn(private, str(caught.exception))
+
     def test_an_input_that_would_prove_nothing_is_refused(self):
         empty = self.root / "empty"
         empty.mkdir()
@@ -2529,7 +2686,16 @@ class OriginalBytesTests(unittest.TestCase):
         shutil.copy(encrypted, only_encrypted)
         only_records.mkdir()
         (only_records / "manifest.json").write_text(json.dumps({"schema_version": 1, "id": "x" * 64}), encoding="utf-8")
+        outer, cut = self.root / "outer.prx", self.root / "cut.prx"
+        outer.write_bytes(self._encrypted(b"sceOne", b"", self.module_bytes, outer=True))
+        cut.write_bytes(b"~SCE")
+        only_outer = self.root / "outer"
+        only_outer.mkdir()
+        shutil.copy(outer, only_outer)
         cases = {
+            "~SCE module": (outer, "ORIGINAL_BYTES_INPUT_ENCRYPTED: original input 2"),
+            "folder of ~SCE modules": (only_outer, "ORIGINAL_BYTES_INPUT_ENCRYPTED: original input 2"),
+            "a cut ~SCE module": (cut, "ORIGINAL_BYTES_INPUT_ENCRYPTED: original input 2"),
             "encrypted module": (encrypted, "ORIGINAL_BYTES_INPUT_ENCRYPTED: original input 2"),
             "folder of encrypted modules": (only_encrypted, "ORIGINAL_BYTES_INPUT_ENCRYPTED: original input 2"),
             "folder of the project's records": (only_records, "ORIGINAL_BYTES_INPUT_EMPTY: original input 2"),
@@ -2565,8 +2731,9 @@ class OriginalBytesTests(unittest.TestCase):
         record = json.dumps({"schema_version": 1, "modules": [self.own[:40].hex()]})
         (self.modules / "manifest.json").write_text(record, encoding="utf-8")
         (self.modules / "data.json").write_text(json.dumps([self.own[40:80].hex()]), encoding="utf-8")
-        (self.modules / "encrypted.prx").write_bytes(b"~PSP" + self.disc_bytes[:500])
-        (self.modules / "module.prx").write_bytes(b"\x7fELF" + self.module_bytes)
+        module = b"\x7fELF" + self.module_bytes + b"sceOne\0"
+        (self.modules / "encrypted.prx").write_bytes(self._encrypted(b"sceOne", module, self.disc_bytes[:500]))
+        (self.modules / "module.prx").write_bytes(module)
         self.assertEqual(self._scan(self._package(record.encode()), self.modules), 2)
         for content in (self.own[40:80].hex().encode(), self.disc_bytes[100:200], self.module_bytes[:64]):
             self._assert_found(self._package(content), self.modules)
