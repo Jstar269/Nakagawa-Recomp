@@ -144,6 +144,7 @@ static int g_enhanced_mode_index = -1;
    "Test Game" and four; three is a game with no package of its own). */
 static const char *g_enhanced_title_name;
 static int g_enhanced_mode_count;
+static bool g_enhanced_texpack_chosen;  /* a game's Enhanced page has a texture pack to remove */
 static int g_enhanced_tab;
 static int g_enhanced_tab_chosen = -1; /* the tab the page last handed back */
 static NkUiId g_enhanced_focus_id;
@@ -785,7 +786,7 @@ static PlayerUiAction draw_settings_case(NkUi *ui, FlowCase which) {
         settings.enhanced_tab_chosen = &g_enhanced_tab_chosen;
         settings.texpack_row = title;
         settings.render_scale_value = title ? "Library (2x)" : NULL;
-        settings.texpack_chosen = false;
+        settings.texpack_chosen = title && g_enhanced_texpack_chosen;
         settings.texpack_value =
             g_enhanced_texpack_value != NULL ? g_enhanced_texpack_value : "None";
         settings.texpack_sentence = "Choose the folder of a texture pack you made or downloaded.";
@@ -11922,6 +11923,123 @@ static void test_enhanced_cut_value_click_at_rest(void) {
     CHECK(boxes > 10, "the presses reach value boxes in the rows a list at rest cuts");
     CHECK(arrows > 0, "and the arrows of a row too narrow for its boxes");
     CHECK(render_scale_arrows > 1, "and both arrows of a game's Render scale");
+    g_flow_text_size_pct = saved_text;
+    g_enhanced_tab = saved_tab;
+}
+
+/* The kinds of rows an Enhanced tab lists: each asks by itself whether the list's edge cuts it. */
+enum { ENHANCED_CUT_PART, ENHANCED_CUT_PACING, ENHANCED_CUT_RENDER_SCALE, ENHANCED_CUT_PACK_CHOOSE,
+       ENHANCED_CUT_PACK_REMOVE, ENHANCED_CUT_KINDS };
+static NkUiId enhanced_cut_row_id(int row, int *kind) {
+    static const NkUiId others[] = {
+        PLAYER_UI_ID_SETTINGS_PACING, PLAYER_UI_ID_SETTINGS_TITLE_RENDER_SCALE,
+        PLAYER_UI_ID_SETTINGS_TEXPACK_CHOOSE, PLAYER_UI_ID_SETTINGS_TEXPACK_REMOVE};
+    *kind = row < PLAYER_PART_COUNT ? ENHANCED_CUT_PART : ENHANCED_CUT_PACING + row - PLAYER_PART_COUNT;
+    return row < PLAYER_PART_COUNT ? PLAYER_UI_ID_ENHANCED_PART(row) : others[row - PLAYER_PART_COUNT];
+}
+#define ENHANCED_CUT_ROWS (PLAYER_PART_COUNT + ENHANCED_CUT_KINDS - 1)
+
+/* Whether row `id` drew its name. */
+static bool enhanced_row_drawn(const NkUiDrawList *draw, NkUiId id) {
+    for (uint32_t i = 0u; draw != NULL && i < draw->ncmd; ++i) {
+        if (draw->cmd[i].kind == NK_UI_DRAW_TEXT && draw->cmd[i].element_id == nk_ui_child_id(id, 2u)) return true;
+    }
+    return false;
+}
+
+/* At rest the Enhanced list draws nothing in a row its edge cuts, so no half a name shows: not a
+   part, Frame pacing, a game's Render scale or its texture pack. The row is there all the same: with
+   the focus it is drawn, and so is every row while the list is on its way.
+   MUTANT: one of the calls of settings_enhanced_row_blank says false -- that kind of row is drawn. */
+static void test_enhanced_cut_row_is_blank_at_rest(void) {
+    static const char *const kinds[ENHANCED_CUT_KINDS] = {
+        "a part", "Frame pacing", "a game's Render scale", "Texture pack", "Remove texture pack"};
+    static const struct { FlowCase which; int w; int h; int text; } windows[] = {
+        {FLOW_SETTINGS_ACE, 960, 540, 150}, {FLOW_SETTINGS_ACE_TITLE, 960, 540, 150},
+        {FLOW_SETTINGS_ACE_TITLE, 1280, 800, 125}};
+    const int saved_text = g_flow_text_size_pct;
+    const int saved_tab = g_enhanced_tab;
+    int blank[ENHANCED_CUT_KINDS] = {0}, focused[ENHANCED_CUT_KINDS] = {0}, moving = 0;
+    char what[200];
+    g_enhanced_mode_index = -1;
+    g_enhanced_texpack_chosen = true;
+    for (size_t i = 0u; i < sizeof(windows) / sizeof(windows[0]); ++i) {
+        for (int tab = 0; tab < PLAYER_UI_ENHANCED_GROUP_COUNT; ++tab) {
+            const FlowCase which = windows[i].which;
+            NkUiViewport viewport = launcher_viewport(windows[i].w, windows[i].h, 1.0f);
+            NkUiScale scale = nk_ui_scale_for_viewport(&viewport);
+            NkUiScrollState state = {0.0f, 0.0f, 0.0f};
+            NkUiRect view = {0.0f, 0.0f, 0.0f, 0.0f};
+            NkUiRect rect;
+            NkUi *ui = NULL;
+            double clock_s = 0.0;
+            float pitch = 0.0f;
+            int kind = 0;
+            g_enhanced_tab = tab;
+            const NkUiId list = ENHANCED_TEST_LIST_ID(g_enhanced_tab);
+            g_flow_text_size_pct = windows[i].text;
+            (void)flow_case_layout(which, windows[i].w, windows[i].h, &ui);
+            CHECK(ui != NULL, "create the Enhanced page");
+            if (ui == NULL) continue;
+            nk_ui_focus(ui, PLAYER_UI_ID_SETTINGS_BACK);
+            (void)enhanced_more_frames(ui, which, &scale, 3, &clock_s);
+            for (int row = 0; pitch == 0.0f && row < ENHANCED_CUT_ROWS; ++row) {
+                /* A row and the 1 px divider under it. */
+                if (nk_ui_element_rect(ui, enhanced_cut_row_id(row, &kind), &rect)) pitch = rect.h + 1.0f;
+            }
+            if (pitch == 0.0f || !nk_ui_element_rect(ui, list, &view) ||
+                !nk_ui_scroll_state(ui, list, &state) || state.max_offset < 1.0f) {
+                nk_ui_destroy(ui);   /* the tab shows whole */
+                continue;
+            }
+            const float end = state.max_offset;
+            for (float offset = 0.0f; offset <= end + 0.5f; offset += pitch) {
+                for (int row = 0; row < ENHANCED_CUT_ROWS; ++row) {
+                    const NkUiId id = enhanced_cut_row_id(row, &kind);
+                    const NkUiDrawList *draw;
+                    nk_ui_scroll_to(ui, list, offset);
+                    draw = enhanced_more_frames(ui, which, &scale, 2, &clock_s);
+                    if (!nk_ui_element_rect(ui, id, &rect) || rect_inside(rect, view) ||
+                        rect.y >= view.y + view.h || rect.y + rect.h <= view.y) {
+                        continue;
+                    }
+                    snprintf(what, sizeof(what), "%dx%d at %d%%, tab %d at rest at %.0f: %s is cut and "
+                             "draws nothing", windows[i].w, windows[i].h, windows[i].text, tab,
+                             (double)offset, kinds[kind]);
+                    CHECK(nk_ui_focused(ui) == PLAYER_UI_ID_SETTINGS_BACK &&
+                              !enhanced_row_drawn(draw, id), what);
+                    ++blank[kind];
+                    /* It takes the focus and comes into view; then the wheel's way back. */
+                    nk_ui_focus(ui, id);
+                    (void)enhanced_more_frames(ui, which, &scale, 5, &clock_s);
+                    nk_ui_scroll_to(ui, list, offset);
+                    draw = enhanced_more_frames(ui, which, &scale, 2, &clock_s);
+                    snprintf(what, sizeof(what), "%dx%d at %d%%, tab %d at rest at %.0f: with the focus %s "
+                             "is drawn", windows[i].w, windows[i].h, windows[i].text, tab,
+                             (double)offset, kinds[kind]);
+                    CHECK(nk_ui_focused(ui) == id && enhanced_row_drawn(draw, id), what);
+                    ++focused[kind];
+                    nk_ui_focus(ui, PLAYER_UI_ID_SETTINGS_BACK);
+                    (void)enhanced_more_frames(ui, which, &scale, 2, &clock_s);
+                    /* Between two places of rest nothing is blank. */
+                    if (offset + pitch * 0.4f > end) continue;
+                    nk_ui_scroll_to(ui, list, offset + pitch * 0.4f);
+                    draw = enhanced_more_frames(ui, which, &scale, 2, &clock_s);
+                    CHECK(enhanced_row_drawn(draw, id), "a list on its way draws every row");
+                    ++moving;
+                }
+            }
+            nk_ui_destroy(ui);
+        }
+    }
+    for (int kind = 0; kind < ENHANCED_CUT_KINDS; ++kind) {
+        snprintf(what, sizeof(what), "the list's edge cuts %s at rest (%d, %d with the focus)", kinds[kind],
+                 blank[kind], focused[kind]);
+        /* Frame pacing's tab has two rows, and two always fit; a third would bring it here. */
+        CHECK(blank[kind] > 0 || kind == ENHANCED_CUT_PACING, what);
+    }
+    CHECK(moving > 0, "and it was on its way");
+    g_enhanced_texpack_chosen = false;
     g_flow_text_size_pct = saved_text;
     g_enhanced_tab = saved_tab;
 }
@@ -23681,6 +23799,7 @@ int main(int argc, char **argv) {
     test_settings_lists_wait_for_the_release();
     test_enhanced_cut_value_click();
     test_enhanced_cut_value_click_at_rest();
+    test_enhanced_cut_row_is_blank_at_rest();
     test_online_play_port_offset_walk();
     test_online_play_own_server_shown();
     test_online_play_list_heading_gaps();
