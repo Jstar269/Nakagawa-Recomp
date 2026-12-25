@@ -102,7 +102,7 @@ typedef struct {
      * window exactly where a finger presses it, translucent, a zone a finger holds brighter, the
      * face buttons' symbols, the D-pad's arrows, L, R, Select and Start named, and the stick's
      * knob where the stick is. The presenter gives it (sdl3vk_touch_pad_view) only while
-     * fingers reach the game and no controller is open. */
+     * fingers reach the game and no controller was used last. */
     const NkTouchPadView *touch_pad;
 } AceUiFrame;
 
@@ -144,7 +144,8 @@ void ace_ui_keyboard_hits(OskHitMap *hits, const NkUiDrawList *list, int width, 
 
 /* The touch pad's shapes for `view`, in the image's pixels (CPU only; ace_ui_layout draws them
  * over the whole image). Shape i below NK_TOUCH_ZONE_COUNT is zone i's ground: its disc or its
- * rectangle exactly as nk_touch_zones gives it. Writes at most `max` and returns how many
+ * rectangle exactly as nk_touch_zones gives it, but the stick's round its held centre while a
+ * thumb has it. Writes at most `max` and returns how many
  * (ACE_UI_TOUCH_PAD_SHAPES is enough); 0 for no view. */
 #define ACE_UI_TOUCH_PAD_SHAPES 96u
 size_t ace_ui_touch_pad_shapes(const NkTouchPadView *view, NkUiShape *out, size_t max);

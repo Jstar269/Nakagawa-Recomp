@@ -550,15 +550,16 @@ uint32_t sdl3vk_take_pad_pulses(void);
  * What the in-game UI draws (ace_ui.h, AceUiFrame.touch_pad) for a pixel_w x pixel_h image of
  * the window: the area the pad lies in, in the image's pixels, and what fingers hold now.
  * Returns 1 when the pad shows: fingers reach the game (Android, SR_TOUCH_PAD not off), no
- * game controller is open, neither the overlay nor the on-screen keyboard has the input, and the
+ * game controller was used last, neither the overlay nor the on-screen keyboard has the input, and the
  * app is in the foreground; 0 otherwise, with *out untouched. The zones are nk_touch_zones of
  * that area, the table fingers are mapped by, so the drawing and the presses cannot drift.
- * While a game controller is open (a gamepad with a stick or a hat; a keyboard or TV remote
- * that SDL opens as a gamepad is not one) fingers press nothing either: a finger held as it
- * connects lets go, and once the last controller goes the pad shows and presses again at once. */
+ * A game controller (a gamepad with a stick or a hat; a keyboard or TV remote that SDL opens as a
+ * gamepad is not one) hides the pad when it connects and whenever a button or its stick is used:
+ * fingers let go and press nothing then. The next touch shows the pad again and presses nothing
+ * itself (#5860); once the last controller goes the pad shows and presses at once. */
 int sdl3vk_touch_pad_view(int pixel_w, int pixel_h, NkTouchPadView *out);
 /* Whether fingers reach the game at all this run (Android, SR_TOUCH_PAD not off; read when the
- * window opens), so the pad may show once no controller is open. */
+ * window opens), so the pad may show. */
 int sdl3vk_touch_routed(void);
 /* SR_TOUCH_PAD (pure): 0 for "0" or "off" (any case), which turns the pad off, routing and
  * drawing both; 1 for anything else, unset included. */
@@ -567,12 +568,12 @@ int sdl3vk_touch_pad_setting(const char *value);
 /* ---- in-game pause (#1159) ----------------------------------------------------------
  * Esc, F1 and the pad's Guide button ask for the pause overlay. They are consumed: none of
  * them reaches the game, and Esc no longer closes the window. Losing the open pad asks for
- * a pause too. The request is latched until taken; it is not latched while the input is
- * claimed (the overlay is already open). */
+ * a pause too, unless the game is played by touch (#5860). The request is latched until taken;
+ * it is not latched while the input is claimed (the overlay is already open). */
 enum {
     SDL3VK_PAUSE_REQUEST_NONE = 0,
     SDL3VK_PAUSE_REQUEST_USER = 1,      /* Esc, F1 or Guide */
-    SDL3VK_PAUSE_REQUEST_PAD_LOST = 2,  /* the open gamepad was disconnected */
+    SDL3VK_PAUSE_REQUEST_PAD_LOST = 2,  /* the controller in use was disconnected */
     SDL3VK_PAUSE_REQUEST_BACKGROUND = 3 /* the app moved to the background */
 };
 int sdl3vk_take_pause_request(void);

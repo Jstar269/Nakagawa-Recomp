@@ -885,7 +885,15 @@ size_t ace_ui_touch_pad_shapes(const NkTouchPadView *view, NkUiShape *out, size_
     s.n = 0;
     s.max = max;
     nk_touch_zones(&view->area, z);
-    const int stick_held = view->lx != 128 || view->ly != 128;
+    const int stick_held = view->stick_down || view->lx != 128 || view->ly != 128;
+    /* A held stick is where the thumb put it (#5858); let go, it is back in its zone. */
+    if (view->stick_down) {
+        NkTouchZone *q = &z[NK_TOUCH_ZONE_STICK];
+        q->x += view->stick_x - q->cx;
+        q->y += view->stick_y - q->cy;
+        q->cx = view->stick_x;
+        q->cy = view->stick_y;
+    }
     /* Every zone's ground first, in zone order: exactly what fingers press. */
     for (int i = 0; i < NK_TOUCH_ZONE_COUNT; i++) {
         const NkTouchZone *q = &z[i];

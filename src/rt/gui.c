@@ -1870,7 +1870,7 @@ static int gui_ace_ui_pass(const Sdl3VkUiPass *p) {
             f.host_toast_alpha = (float)(s_host_toast_until_ns - now) / 300000000.0f;
     }
     /* The on-screen touch pad (#4211), in any mode, while fingers reach the game and no
-     * controller is open: drawn from the zones the fingers are pressed by. */
+     * controller was used last: drawn from the zones the fingers are pressed by. */
     if (sdl3vk_touch_pad_view(f.pixel_w, f.pixel_h, &touch_pad)) f.touch_pad = &touch_pad;
     s_ui_dialog_asked = f.dialog != NULL || f.save_list != NULL;
     if (!ace_ui_frame_wants(&f)) return 0;
