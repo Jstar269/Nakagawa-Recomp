@@ -235,6 +235,22 @@
       }
     },
     {
+      "path": ".github/markdownlint/package-lock.json",
+      "classification": "reviewed_configuration",
+      "evidence": {
+        "source": "configuration review",
+        "statement": "configuration or dependency metadata reviewed for public release"
+      }
+    },
+    {
+      "path": ".github/markdownlint/package.json",
+      "classification": "reviewed_configuration",
+      "evidence": {
+        "source": "configuration review",
+        "statement": "configuration or dependency metadata reviewed for public release"
+      }
+    },
+    {
       "path": ".github/workflows/ci-trust-verdict.yml",
       "classification": "project_authored_attested",
       "evidence": {
