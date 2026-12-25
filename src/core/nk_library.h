@@ -45,6 +45,10 @@ void nk_library_init(NkLibrary *lib);
    newer file. */
 NkResult nk_library_load(NkLibrary *lib, const char *file_path);
 
+/* nk_library_load for a caller that deletes what the library does not name: NK_OK only when the
+   library file itself is there and was read whole. Its .bak, which is older, never stands in. */
+NkResult nk_library_load_primary(NkLibrary *lib, const char *file_path);
+
 /* Save library to disk atomically, replacing whatever the file holds. A writer
    that shares the file with others changes it through nk_library_commit_entry or
    nk_library_commit_remove instead. If file_path is NULL, uses lib->library_path.

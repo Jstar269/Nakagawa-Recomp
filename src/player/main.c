@@ -725,6 +725,7 @@ static void content_import_poll(PlayerApp *app) {
         (void)player_app_note_font_import(app, job->ok ? &job->font_result : NULL, job->error);
     }
     content_import_release(job);
+    player_app_clean_imports(app);   /* a removal during the copy waited for it (#5922) */
 }
 
 /* The copied disc's card, or why it can't be used. Not while another disc is being picked: that
@@ -749,6 +750,7 @@ static void content_import_show_ready(PlayerApp *app, bool picker_open) {
         content_import_refused(app, false, job->error);
     }
     content_import_release(job);
+    player_app_clean_imports(app);   /* a removal during the copy waited for it (#5922) */
 }
 
 /* SDL dialogs may call back off the main thread. Transfer a whole picked

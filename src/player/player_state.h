@@ -1519,6 +1519,9 @@ struct PlayerApp {
     unsigned pick_serial;
     PlayerStageImportLease *pending_content_import;
     char pending_content_path[NK_MAX_PATH];
+    /* An imported copy may have lost its last user while it could not be deleted (another disc is
+       being copied, a game runs): player_app_clean_imports tries again. */
+    bool imports_cleanup_due;
     /* The running copy of a picked file, on every page the picker opens from (#4917):
        "Copying the picked file (42%)...", empty while none runs. The line's Cancel sets
        content_import_cancel_requested, which main.c's job takes. */
@@ -3490,6 +3493,9 @@ bool player_app_disc_copy_info(const PlayerApp *app, const GameRecord *game,
                                char *copy_size, size_t copy_size_cap);
 void player_app_finish_content_import(PlayerApp *app, bool committed);
 void player_app_content_import_inspected(PlayerApp *app);
+/* Delete the imported copies nothing uses, when a removal or a merge noted one (#5922). What
+ * cannot be deleted yet stays noted; the next start clears it at the latest. */
+void player_app_clean_imports(PlayerApp *app);
 void player_app_content_import_progress(PlayerApp *app, bool font, int percent);
 /* The copy ended: its line goes. One that was cancelled leaves the disc card when the disc that
    card was for went with the new pick, as there is nothing left on it to add. */
