@@ -1356,8 +1356,30 @@ static void player_disc_check_record(PlayerApp *app, const PlayerDiscCheckItem *
                  "A disc check could not be saved");
         return;
     }
+    /* The card's label, not the stored name: MODIFIED would call a store copy modified. */
+    const char *label = player_disc_tier_badge(updated.disc_verification);
     player_dev_log_add(app, "disc check", "%s: %s", item->disc_id,
-                       nk_disc_tier_name((NkDiscTier)updated.disc_verification));
+                       label ? label
+                             : nk_disc_tier_name((NkDiscTier)updated.disc_verification));
+}
+
+/* A check's reason in the developer log, over as many lines as it needs: one line holds
+   less than the sentences for an unlisted copy, and the last of them says what to do. */
+static void player_disc_check_log_reason(PlayerApp *app, const char *disc_id,
+                                         const char *reason) {
+    size_t used = strlen("[disc check] : ") + strlen(disc_id);
+    size_t room = PLAYER_DEV_LOG_LINE_MAX - 1u - used;
+    while (*reason) {
+        size_t len = strlen(reason);
+        if (len > room) {
+            len = room;
+            while (len > 0 && reason[len] != ' ') --len;
+            if (len == 0) len = room;
+        }
+        player_dev_log_add(app, "disc check", "%s: %.*s", disc_id, (int)len, reason);
+        reason += len;
+        while (*reason == ' ') ++reason;
+    }
 }
 
 void player_app_disc_check_finish(PlayerApp *app, const NkDiscVerification *result) {
@@ -1372,9 +1394,7 @@ void player_app_disc_check_finish(PlayerApp *app, const NkDiscVerification *resu
     check->running = false;
     check->cancel_requested = false;
     check->percent = 0;
-    if (result->reason[0]) {
-        player_dev_log_add(app, "disc check", "%s: %s", item.disc_id, result->reason);
-    }
+    player_disc_check_log_reason(app, item.disc_id, result->reason);
     static const char *const results[] = {"HASHED", "CANCELLED", "READ_FAILED", "LIST_UNUSABLE"};
     /* Which Redump list the image was compared with (NkDiscListSource). */
     static const char *const lists[] = {"none", "imported", "bundled"};
@@ -1442,7 +1462,7 @@ bool player_app_disc_check_line(const PlayerApp *app, char *out, size_t out_size
 const char *player_disc_tier_badge(uint32_t tier) {
     switch ((NkDiscTier)tier) {
         case NK_DISC_TIER_VERIFIED_RETAIL: return "Verified retail";
-        case NK_DISC_TIER_MODIFIED: return "Modified disc";
+        case NK_DISC_TIER_MODIFIED: return "Unlisted copy";
         case NK_DISC_TIER_UNKNOWN: return "Unknown dump";
         case NK_DISC_TIER_NOT_CHECKED:
         default: return NULL;
@@ -1455,8 +1475,9 @@ const char *player_disc_tier_note(uint32_t tier) {
             return "Disc check: this image matches a retail disc in Redump's disc list.";
         case NK_DISC_TIER_MODIFIED:
             return "Disc check: its disc ID is a retail disc's, but its contents match no "
-                   "dump of it in the disc list. A damaged dump does that as well as a changed "
-                   "copy; dump the disc again and check it to tell which.";
+                   "dump of it in the disc list. The list covers UMDs, not PlayStation Store "
+                   "copies. If you dumped this from a UMD, the dump may be damaged or changed; "
+                   "dump the disc again and check it.";
         case NK_DISC_TIER_UNKNOWN:
             return "Disc check: not in the disc list. That doesn't mean it's bad: it is "
                    "only not shown to be retail, and its disc ID isn't one the list names.";
@@ -5229,6 +5250,12 @@ const char *player_app_achievements_block(const PlayerApp *app, int game_index) 
 bool player_app_achievements_unsupported(const PlayerApp *app, int game_index) {
     return app && game_index >= 0 && game_index < app->game_count &&
            achievements_game_moved(&app->games[game_index]);
+}
+
+uint32_t player_ach_unsupported_wait_ms(uint32_t last_ms, uint64_t failed_read_ms) {
+    if (failed_read_ms <= 1000u) return 0u;
+    if (last_ms == 0u) return 30000u;
+    return last_ms >= 300000u ? 600000u : last_ms * 2u;
 }
 
 const char *player_launch_achievements_block(const PlayerLaunchWork *work) {

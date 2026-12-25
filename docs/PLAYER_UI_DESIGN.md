@@ -523,7 +523,7 @@ the games stay, unchecked. A check that could not finish leaves a `warning` line
 checked", "The disc list could not be read", or "Some disc images were not checked" when too many wait) with HIDE,
 and the reason goes to the developer log. The line stays until HIDE; a later check shows its progress meanwhile.
 Neither button is ever the default focus. The progress is a number, not an animation, and it is on that line
-only: the card's badge, YOUR DISC until then, changes once, to VERIFIED RETAIL, MODIFIED DISC or UNKNOWN DUMP (a
+only: the card's badge, YOUR DISC until then, changes once, to VERIFIED RETAIL, UNLISTED COPY or UNKNOWN DUMP (a
 beta's BETA / UNOFFICIAL stays over UNKNOWN DUMP). A disc added again reads YOUR DISC until its new check ends,
 since its file may hold other bytes now.
 

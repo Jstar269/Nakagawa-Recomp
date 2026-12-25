@@ -368,6 +368,10 @@ contract:
   not measured (the frames are silent). Delays `1798 .. 1854` (the length
   rule is applied) and a 12-byte `fact` chunk (the full decoder frame is
   kept) stay `NOT_MEASURED`, and the HLE reports `ATRAC3_NOT_MEASURED` once.
+  A sweep with sound (PSP-AT3-003, 2026-12-23, #3703) measured which frames
+  are heard. Its frame numbers are relative; the comment above
+  `atrac_decoder_delay()` places them in the file. A 12-byte `fact` chunk
+  whose two offsets are equal follows the pspautotests `sas` record.
 
 ## Licensing notes
 
