@@ -22419,8 +22419,17 @@ static void dialog_render_list_under_toast(CpuState *cpu) {
                sdl3vk_poll() && SDL_GetWindowSizeInPixels(windows[0], &w, &h) && w == 480 && h == 272,
            "renderer toast: the window is small");
     SDL_free(windows);
-    /* A present right after a resize may ask for another while the swapchain follows. */
-    for (int again = 0; again < 5 && sdl3vk_present_rgba(pixels) != 1; again++) { }
+    /* The display can still take a picture of the old size after the resize, and report the old
+     * swapchain as out of date only at the present after that one, whose picture is then not shown
+     * (sdl3vk_present_rgba gives -1). So frames are presented until one was shown at the window's own
+     * size. A swapchain that never follows the window fails here, by name. */
+    int shown = 0, sw = 0, sh = 0, frames = 0;
+    for (const Uint64 end = SDL_GetTicks() + 10000u; !shown && SDL_GetTicks() < end; frames++)
+        shown = sdl3vk_present_rgba(pixels) == 1 && sdl3vk_overlay_extent(&sw, &sh, NULL) == 1 && sw == w && sh == h;
+    if (!shown)
+        fprintf(stderr, "renderer toast: after %d presents the picture is %dx%d, the window %dx%d\n", frames, sw,
+                sh, w, h);
+    expect(shown, "renderer toast: a picture is shown at the small window's size");
     char *old = sdt_root_begin(root);
     sr_hle_test_register_iofilemgr();
     for (int i = 0; listed[i]; i++)
