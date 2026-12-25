@@ -589,13 +589,26 @@ bool nk_platform_random_bytes(void *out, size_t n) {
     return got == n;
 }
 
+#if defined(NK_SAVES_TEST_SEAMS)
+int g_nk_platform_test_sync_dir_errno;   /* what the sync of a folder fails with; 0 leaves it alone */
+#endif
+
+/* A drive with no way to sync a folder says so with one of these; anything else is a failure. */
+static bool sync_dir_unsupported(int error) {
+    return error == EINVAL || error == ENOSYS || error == ENOTSUP || error == EOPNOTSUPP;
+}
+
 bool nk_platform_sync_dir(const char *dir) {
     if (!dir || !*dir) return false;
     int fd = open(dir, O_RDONLY);
     if (fd < 0) return false;
     struct stat st;
     bool ok = fstat(fd, &st) == 0 && S_ISDIR(st.st_mode);
-    if (ok && fsync(fd) != 0 && errno != EINVAL) ok = false;
+    int error = ok && fsync(fd) != 0 ? errno : 0;
+#if defined(NK_SAVES_TEST_SEAMS)
+    if (ok && g_nk_platform_test_sync_dir_errno) error = g_nk_platform_test_sync_dir_errno;
+#endif
+    if (error && !sync_dir_unsupported(error)) ok = false;
     close(fd);
     return ok;
 }

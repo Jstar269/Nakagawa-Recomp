@@ -13448,13 +13448,17 @@ static void player_saves_zip_error(char *error, size_t error_size, const char *l
     }
 }
 
+static const char *player_host_name(void) {
+    return nk_platform_host_kind() == NK_HOST_WINDOWS ? "Windows" : "this system";
+}
+
 /* What a backup says when a path it needs is over the system's limit (#6040). The path comes last,
    where a card that is too small for all of it cuts. */
 static void player_saves_too_long(char *error, size_t error_size, const char *path) {
     player_saves_error(error, error_size, "The path to Nakagawa's data folder is too long for %s, so "
                        "the saves could not be backed up. Move that folder to a shorter path, then "
                        "try again. The file or folder: %s",
-                       nk_platform_host_kind() == NK_HOST_WINDOWS ? "Windows" : "this system", path);
+                       player_host_name(), path);
 }
 
 /* Whether a backup of `folder` failed because this path in it ("" for the folder itself) is over
@@ -16255,6 +16259,16 @@ static bool player_removal_record_end(const char *saves, const PlayerSavesAside 
         (void)player_saves_sync_dir(parent);
         memcpy(last, parent, sizeof(last));
     }
+    /* The empty folders of units that are back go while the record still stands: after a stop here
+       the next start clears them, and without a record nothing would. */
+    for (size_t i = 0; i < count; ++i) {
+        if (items[i].unit && !items[i].apart && !items[i].moved &&
+            player_path_parent_folder(items[i].aside, parent, sizeof(parent)))
+            player_saves_drop_empty(saves, parent);
+    }
+#if defined(NK_SAVES_TEST_SEAMS)
+    if (g_player_saves_test_watch_disk) g_player_saves_test_watch_disk("cleared", saves);
+#endif
     player_swap_finish(marker);
     return nk_platform_path_missing(marker) && player_saves_sync_dir(saves);
 }
@@ -16361,6 +16375,15 @@ static const char *player_saves_aside_name(const PlayerSavesAside *item) {
     return leaf ? leaf + 1 : item->unit;
 }
 
+/* Whether a save can't move aside because that place, or the folder made for it, is over the
+   system's limit (#6040). */
+static bool player_saves_aside_too_long(const PlayerSavesAside *item) {
+    char parent[NK_MAX_PATH * 2];
+    return nk_platform_path_exceeds_limit(item->aside, false) ||
+           (player_path_parent_folder(item->aside, parent, sizeof(parent)) &&
+            nk_platform_path_exceeds_limit(parent, true));
+}
+
 static void player_saves_no_aside_name(PlayerApp *app, const PlayerSavesAside *item,
                                        const char *stayed, char *error, size_t error_size) {
     player_saves_error(error, error_size, "\"%s\" couldn't be moved aside, %s",
@@ -16413,6 +16436,7 @@ static bool player_saves_remove_all(PlayerApp *app, const struct PlayerStick *st
     PlayerSavesNamed names = {0u, 0u};
     bool units_left = false;
     bool drive_full = false;
+    bool unconfirmed = false;      /* the drive didn't confirm the moves or the record's end */
     bool ok = false;
     PlayerSavesAsideResult moved;
     *stayed_shared = 0u;
@@ -16485,14 +16509,14 @@ static bool player_saves_remove_all(PlayerApp *app, const struct PlayerStick *st
         !player_removal_moves_synced(placed ? paths.saves : "", items, count)) {
         moved = player_saves_put_back(items, count);
         refused = 0u;
-        drive_full = false;
+        unconfirmed = true;
     }
     if (recorded && !player_removal_record_end(paths.saves, items, count, marker) &&
         moved == PLAYER_SAVES_ASIDE_ALL) {
         /* The next recovery would look for these saves, so they are not deleted. */
         moved = player_saves_put_back(items, count);
         refused = 0u;
-        drive_full = false;
+        unconfirmed = true;
     }
     if (locked) nk_platform_file_lock_release(&lock);
     if (moved != PLAYER_SAVES_ASIDE_ALL) {
@@ -16510,6 +16534,15 @@ static bool player_saves_remove_all(PlayerApp *app, const struct PlayerStick *st
             player_saves_error(error, error_size, "Not all saves could be deleted, so the game "
                                "wasn't removed. Some are now in %s.%s%s", left, made_note,
                                backup_note);
+        } else if (unconfirmed) {
+            player_saves_error(error, error_size, "The drive didn't confirm the change, %s Check the "
+                               "drive, then try again.", stayed);
+        } else if (player_saves_aside_too_long(&items[refused])) {
+            player_saves_error(error, error_size, "\"%s\" couldn't be moved aside, %s The path to "
+                               "Nakagawa's data folder is too long for %s. Move that folder to a "
+                               "shorter path, then try again.",
+                               player_saves_aside_name(&items[refused]), stayed,
+                               player_host_name());
         } else if (drive_full) {
             player_saves_error(error, error_size, "\"%s\" couldn't be moved aside, %s %s",
                                player_saves_aside_name(&items[refused]), stayed,

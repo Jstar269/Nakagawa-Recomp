@@ -15115,6 +15115,42 @@ static void test_a_backup_names_the_path_that_is_too_long(void) {
     printf("PASS: a backup names the path that is over MAX_PATH\n");
 }
 
+/* #6040 with #5807: when the length is the reason that no backup can be made, the card says so, and "Delete
+   without a backup" is not offered: that is for a backup folder which can't be used. The backup folder,
+   <root>\\titles\\<disc>\\save-backups, is 30 characters longer than the root and may have 247.
+   Failing before: from a root of 218 characters the card said "Nakagawa can't write to the backup folder."
+   And a save whose place aside is too long is not "in use": an empty save folder needs no backup. */
+static void test_removal_names_the_length_and_asks_nothing(void) {
+    static const char disc[] = "RMVL06042";
+    static const struct { size_t root; bool save; } cases[] = {
+        {190u, true}, {217u, true}, {218u, true}, {225u, true}, {225u, false}, {236u, false}
+    };
+    for (size_t i = 0u; i < sizeof(cases) / sizeof(cases[0]); ++i) {
+        RemovalFixture f;
+        char data[NK_MAX_PATH], saves[NK_MAX_PATH], leaf[32], error[NK_MAX_PATH + 512];
+        removal_fixture_make(&f, disc);
+        snprintf(leaf, sizeof(leaf), "card6040-%u", (unsigned)i);
+        deep_root(data, sizeof(data), leaf, cases[i].root);
+        removal_test_path(saves, sizeof(saves), data, "saves", NULL, NULL);
+        deep_folder(saves);
+        removal_test_path(saves, sizeof(saves), data, "saves", disc, NULL);
+        deep_folder(saves);
+        if (cases[i].save) deep_file(saves, "S");
+        PlayerApp *app = removal_test_app(&f, disc);
+        assert(nk_platform_set_app_data_dir_override(data));
+        assert(!player_app_remove_game_and_data(app, 0, PLAYER_REMOVE_ALSO_SAVES, error, sizeof(error)));
+        assert(app->remove_ask.why == PLAYER_NO_BACKUP_NONE);
+        assert(strstr(error, "is too long for Windows") && strstr(error, "so nothing was removed. The path to"));
+        assert((strstr(error, "couldn't be moved aside, ") != NULL) == !cases[i].save);
+        assert(!strstr(error, "Close programs") && deep_there(saves) && app->game_count == 2);
+        assert(nk_platform_set_app_data_dir_override(NULL));
+        remove(app->library.library_path);
+        free(app);
+        deep_remove(leaf);
+    }
+    printf("PASS: a removal names a path over MAX_PATH and doesn't offer to delete without a backup\n");
+}
+
 /* #6040: the same answer let the setup of a disc delete what a stopped setup had left, with the
    saves in it. Failing before: the leftover and its saves were gone. */
 static void test_setup_keeps_leftover_saves_over_the_limit(void) {
@@ -18570,11 +18606,24 @@ typedef struct {
     char step[96][8];
     char path[96][NK_MAX_PATH * 2];
     size_t count;
+    unsigned hidden[2];            /* units' folders there when a record ends: the try's, the removal's */
+    unsigned ends;
 } SavesTestDisk;
 static SavesTestDisk *s_saves_test_disk;
 
+static bool saves_test_count_hidden(const char *name, bool is_dir, void *ctx) {
+    if (is_dir && strstr(name, "SVK04947-remove-") == name + 1) ++*(unsigned *)ctx;
+    return true;
+}
+
 static void saves_test_disk_step(const char *step, const char *path) {
     SavesTestDisk *disk = s_saves_test_disk;
+    if (strcmp(step, "end") == 0 && disk->ends < 2u) {
+        char saves[NK_MAX_PATH * 2];
+        snprintf(saves, sizeof(saves), "%s", path);
+        *strrchr(saves, nk_platform_path_separator()) = '\0';
+        assert(nk_platform_list_dir(saves, saves_test_count_hidden, &disk->hidden[disk->ends++]));
+    }
     assert(disk->count < sizeof(disk->step) / sizeof(disk->step[0]));
     snprintf(disk->step[disk->count], sizeof(disk->step[0]), "%s", step);
     snprintf(disk->path[disk->count++], sizeof(disk->path[0]), "%s", path);
@@ -18593,7 +18642,9 @@ static size_t saves_test_disk_at(const char *step, const char *path, size_t end)
    Every save's new folders, from the inside out, and then the folder it came from are on the disk
    before the record ends, and that end before the first save is deleted. In a game's own folder, on
    the shared stick, and on a drive with no room for the units' folder.
-   Failing before: only saves/ was, so a save could be back in its place with files missing. */
+   Failing before: only saves/ was, so a save could be back in its place with files missing.
+   The try's empty folders go after its saves' folders are on the disk and before its record ends.
+   Failing before: a stop right after the record left them for good. */
 static void test_saves_removal_moves_are_on_the_disk_first(void) {
     s_saves_test_disk = (SavesTestDisk *)calloc(1, sizeof(*s_saves_test_disk));
     assert(s_saves_test_disk);
@@ -18626,6 +18677,11 @@ static void test_saves_removal_moves_are_on_the_disk_first(void) {
         const size_t end = saves_test_disk_at("end", NULL, gone);
         const size_t tried = end ? saves_test_disk_at("end", NULL, end - 1u) : 0u;
         assert(tried != 0u);
+        assert(s_saves_test_disk->ends == 2u && s_saves_test_disk->hidden[0] == 0u &&
+               s_saves_test_disk->hidden[1] != 0u);
+        const size_t cleared = saves_test_disk_at("cleared", NULL, tried);
+        assert(cleared != 0u && saves_test_disk_at("sync", from, cleared) != 0u &&
+               saves_test_disk_at("sync", from, tried) < cleared);
         assert(saves_test_disk_at("sync", s.f.saves_root, gone) > end);
         assert(saves_test_disk_at("sync", games_root, end) > tried);
         assert(saves_test_disk_at("sync", s.f.games, end) >
@@ -18721,6 +18777,27 @@ static void test_saves_unfinished_records_are_cleared(void) {
     free(s.app);
 }
 
+#if !defined(_WIN32) && !defined(_WIN64)
+/* A drive that can't sync folders says so with one of several codes, and that counts as done, as the
+   first of them always did. Any other code is a failure. Failing before: only EINVAL counted, and on
+   such a drive no removal with saves went through. */
+static void test_sync_of_a_folder_a_drive_does_not_know(void) {
+    extern int g_nk_platform_test_sync_dir_errno;
+    static const int unknown[] = {EINVAL, ENOSYS, ENOTSUP, EOPNOTSUPP}, failed[] = {EIO, ENOSPC, EACCES};
+    const char *folder = native_test_get_root();
+    for (size_t i = 0u; i < sizeof(unknown) / sizeof(unknown[0]); ++i) {
+        g_nk_platform_test_sync_dir_errno = unknown[i];
+        assert(nk_platform_sync_dir(folder));
+    }
+    for (size_t i = 0u; i < sizeof(failed) / sizeof(failed[0]); ++i) {
+        g_nk_platform_test_sync_dir_errno = failed[i];
+        assert(!nk_platform_sync_dir(folder));
+    }
+    g_nk_platform_test_sync_dir_errno = 0;
+    assert(nk_platform_sync_dir(folder));
+}
+#endif
+
 static void test_saves_removal_record_rules(void) {
     static const char head[] = "SVI04947-remove-20261225-120000";
     StickFixture s = {0};
@@ -18781,11 +18858,28 @@ static void test_saves_removal_record_rules(void) {
         assert(!player_app_remove_game_and_data(
             s.app, 0, PLAYER_REMOVE_ALSO_SAVES | PLAYER_REMOVE_WITHOUT_BACKUP, error, sizeof(error)));
         player_saves_test_fail_sync_dir(0u);
-        assert(strstr(error, nth == 4u ? "nothing was removed" : "the saves and the game stayed"));
+        assert(strcmp(error, nth == 4u
+                      ? "The drive didn't confirm the change, so nothing was removed. Check the "
+                        "drive, then try again."
+                      : "The drive didn't confirm the change, so the saves and the game stayed. What "
+                        "Nakagawa made for it was already deleted. Check the drive, then try "
+                        "again.") == 0);
         assert(stick_test_has_text(own, "DATA.BIN", "first"));
         assert(stick_test_has_text(s.f.memstick, "DATA.BIN", "copied disc"));
         assert(nk_platform_path_missing(marker) && s.app->game_count == 2);
     }
+    /* The moves are asked for without a record too: 1 to 4 are those folders then. */
+    assert(nk_platform_file_lock_acquire(&lock, s.paths.lock, 0u));
+    for (unsigned nth = 1u; nth <= 4u; ++nth) {
+        player_saves_test_fail_sync_dir(nth);
+        assert(!player_app_remove_game_and_data(
+            s.app, 0, PLAYER_REMOVE_ALSO_SAVES | PLAYER_REMOVE_WITHOUT_BACKUP, error, sizeof(error)));
+        player_saves_test_fail_sync_dir(0u);
+        assert(strstr(error, "The drive didn't confirm the change, ") == error);
+        assert(stick_test_has_text(own, "DATA.BIN", "first") &&
+               stick_test_has_text(s.f.memstick, "DATA.BIN", "copied disc"));
+    }
+    nk_platform_file_lock_release(&lock);
 
     /* A save of the stick is not put back while the old folders are in use: there is no stick then. */
     snprintf(path, sizeof(path), ".%s/PSP/SAVEDATA/SVI04947DATA09/DATA.BIN", head);
@@ -38367,6 +38461,7 @@ int main(int argc, char **argv) {
     test_a_path_over_the_limit_is_not_missing();
     test_removal_keeps_saves_it_cannot_back_up_for_their_path();
     test_a_backup_names_the_path_that_is_too_long();
+    test_removal_names_the_length_and_asks_nothing();
     test_setup_keeps_leftover_saves_over_the_limit();
 #endif
     test_remove_from_library_deletes_what_nakagawa_built();
@@ -38402,6 +38497,9 @@ int main(int argc, char **argv) {
     test_saves_removal_that_stops_puts_the_saves_back();
     test_saves_removal_record_rules();
     test_saves_removal_moves_are_on_the_disk_first();
+#if !defined(_WIN32) && !defined(_WIN64)
+    test_sync_of_a_folder_a_drive_does_not_know();
+#endif
     test_saves_unfinished_records_are_cleared();
     test_saves_removal_stops_when_the_backup_finds_nothing();
     test_saves_removal_asks_when_no_backup_can_be_made();
