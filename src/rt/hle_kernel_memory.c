@@ -1106,9 +1106,15 @@ static uint32_t h_AllocateVplCB(CpuState *s) {
     return allocate_vpl_common(s, 1);
 }
 
+/* pspautotests tests/threads/vpl/free.expected (issue #5681): 0xDEADBEEF is 0x800200D3 with a live
+ * pool and with pool 0, so the address comes before the pool; an unknown pool with a readable address
+ * is 0x8002019C; NULL, a block freed before, an address 4 bytes beside a block, another pool's block
+ * and memory outside the pool are 0x800201B6. An unaligned address, which the recording leaves out
+ * because it crashes the PSP, and other addresses outside memory follow the same rules unrecorded. */
 static uint32_t h_FreeVpl(CpuState *s) {
-    VplPool *p = vpl_lookup(A0);
     uint32_t addr = A1;
+    if (addr && !sr_guest_span_readable(addr, 1u)) return SCE_KERNEL_ERROR_KERNEL_ILLEGAL_ADDR;
+    VplPool *p = vpl_lookup(A0);
     if (!p) return SCE_KERNEL_ERROR_UNKNOWN_VPLID;
     for (int i = 0; i < p->nallocs; ++i) {
         if (p->allocs[i].addr != addr || p->allocs[i].reservation) continue;
@@ -1116,7 +1122,7 @@ static uint32_t h_FreeVpl(CpuState *s) {
         if (vpl_grant_waiters(p, 0u)) sched_preempt();
         return 0;
     }
-    return SCE_KERNEL_ERROR_UNKNOWN_VPLID;
+    return SCE_KERNEL_ERROR_ILLEGAL_MEMBLOCK;
 }
 
 /* As h_DeleteFpl: the pool is gone before a waiter wakes with WAIT_DELETE. */

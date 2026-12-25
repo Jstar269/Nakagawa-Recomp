@@ -892,11 +892,11 @@ static void test_suspend_resume_error_codes(void) {
     expect(!s_tcb[stopped].suspended, "a refused dormant suspend sets no flag");
 
     expect(sched_resume_thread(0xdead) == 0x80020198u, "resume of an unknown UID is UNKNOWN_THID");
-    expect(sched_resume_thread(0x312) == 0x800201a2u, "resume of a dormant thread is DORMANT");
+    expect(sched_resume_thread(0x312) == 0x800201a5u, "resume of a dormant thread is NOT_SUSPEND");
     expect(sched_resume_thread(0x311) == 0x800201a5u,
            "resume of a thread that is not suspended is NOT_SUSPEND");
-    expect(sched_resume_thread(0x310) == 0x800201a5u,
-           "resume of the running caller is NOT_SUSPEND");
+    expect(sched_resume_thread(0x310) == 0x80020197u && sched_resume_thread(0) == 0x80020197u,
+           "resume of the running caller and of UID 0 is ILLEGAL_THID");
 
     expect(sched_suspend_thread(0x311) == 0u, "suspend");
     expect(sched_suspend_thread(0x311) == 0x800201a3u, "double suspend is the measured SUSPEND code");
@@ -6672,6 +6672,40 @@ static void test_ge_timing_completion_is_an_idle_wake_source(void) {
            "GE timing: with no hooks registered the scheduler is unchanged");
 }
 
+/* The alarm table holds thousands (PSP-ALARM-001, #5681), so a window can owe far more than a few: each
+ * of 300 runs once, by deadline, before the VBLANK. */
+enum { WIN_MANY_ALARMS = 300 };
+static unsigned g_many_calls, g_many_wrong;
+static void many_alarms_body(CpuState *s) {
+    if (s->r[4] != WIN_MANY_ALARMS - 1u - g_many_calls || g_test_handler_calls) g_many_wrong++;
+    g_many_calls++;
+    s->r[2] = 0u;
+}
+static void test_a_masked_window_runs_hundreds_of_alarms(void) {
+    alarm_fixture();
+    begin_clock_fixture(1, 0u);
+    g_test_body = many_alarms_body;
+    g_many_calls = g_many_wrong = 0u;
+    s_cur = mk(0x24cu, TH_RUNNING, 20);
+    g_test_vblank_handler = 0x00001234u;
+    set_host_us(100u);
+    vtime_refresh();
+    scheduler_service_pending();
+    g_test_handler_calls = 0u;
+    s_vbl_next_us = 16683u;
+    const uint32_t token = sched_suspend_interrupts();
+    unsigned set = 0;
+    for (uint32_t i = 0; i < WIN_MANY_ALARMS; i++)       /* the last one set is due first */
+        set += (int32_t)sched_alarm_set(15000u - 10u * i, ALARM_HANDLER, i) > 0;
+    set_host_us(20000u);
+    vtime_refresh();
+    sched_resume_interrupts(token);
+    expect(set == WIN_MANY_ALARMS && g_many_calls == WIN_MANY_ALARMS && g_many_wrong == 0u &&
+               g_test_handler_calls == 1u,
+           "300 alarms due in one window run once each, by deadline, before its VBLANK");
+    s_host_ns_fn = NULL;
+}
+
 /* The resume of a window that owes a VBLANK, with several timers due (#325). The log has one letter per
  * handler call: an alarm's common word, a VTimer's id, 'G' a GE completion, 'V' a VBLANK. */
 enum { WIN_VTIMERS = 2 };
@@ -9923,6 +9957,7 @@ int main(int argc, char **argv) {
     test_alarm_cancel_and_ordering();
     test_alarm_waits_for_enabled_interrupts_and_follows_vblank();
     test_alarms_of_a_masked_window_run_before_its_vblank();
+    test_a_masked_window_runs_hundreds_of_alarms();
     test_each_due_timer_of_a_masked_window_runs_once_before_its_vblank();
     test_alarm_is_a_wake_source_for_the_idle_scheduler();
     test_ge_timing_completion_is_an_interrupt_source();
