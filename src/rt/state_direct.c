@@ -1,0 +1,482 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 the Nakagawa Recomp authors
+
+/* Direct save states (#2146, #2172): when one is taken, what it holds and how it is loaded. The
+ * rules are in state_direct.h. */
+
+#include "state_direct.h"
+#include "ace.h"
+#include "nkstate.h"
+#include "replay_checkpoint.h"
+#include "stale_code.h"
+
+/* How long a request waits for a point where every thread can be described: one second. */
+#define DIRECT_STATE_WAIT_VBLANKS 60u
+
+static SrDirectStateConfig s_config;
+
+/* ---- what the program may have called ------------------------------------------------------- */
+
+/* The imports whose handlers change nothing but state a segment holds: the scheduler, the object
+ * ids, the pad, the display and the GE. Adding one is a claim about every line its handler runs;
+ * an import that is not here refuses the state by name. */
+static const uint32_t k_held_imports[] = {
+    0x0e20f177u, /* sceDisplaySetMode */
+    0x289d82feu, /* sceDisplaySetFrameBuf */
+    0xeeda2e54u, /* sceDisplayGetFrameBuf */
+    0xdea197d4u, /* sceDisplayGetMode */
+    0x984c27e7u, /* sceDisplayWaitVblankStart */
+    0x36cdfadeu, /* sceDisplayWaitVblank */
+    0x9c6eaad7u, /* sceDisplayGetVcount */
+    0xdba6c4c4u, /* sceDisplayGetFramePerSec */
+    0x4d4e10ecu, /* sceDisplayIsVblank */
+    0x773dd3a3u, /* sceDisplayGetCurrentHcount */
+    0x210eab3au, /* sceDisplayGetAccumulatedHcount */
+    0xab49e76au, /* sceGeListEnQueue */
+    0x03444eb4u, /* sceGeListSync */
+    0xb287bd61u, /* sceGeDrawSync */
+    0xe0d68148u, /* sceGeListUpdateStallAddr */
+    0xe47e40e4u, /* sceGeEdramGetAddr */
+    0x1f6752adu, /* sceGeEdramGetSize */
+    0x446d8de6u, /* sceKernelCreateThread */
+    0xf475845du, /* sceKernelStartThread */
+    0xaa73c935u, /* sceKernelExitThread */
+    0xceadeb47u, /* sceKernelDelayThread */
+    0x293b45b8u, /* sceKernelGetThreadId */
+    0x94aa61eeu, /* sceKernelGetThreadCurrentPriority */
+    0x369ed59du, /* sceKernelGetSystemTimeLow */
+    0x82bc5777u, /* sceKernelGetSystemTimeWide */
+    0x6a2774f3u, /* sceCtrlSetSamplingCycle */
+    0x1f4011e6u, /* sceCtrlSetSamplingMode */
+    0x3a622550u, /* sceCtrlPeekBufferPositive */
+    0x1f803938u, /* sceCtrlReadBufferPositive */
+};
+
+static uint32_t s_other_nid;      /* the first import called outside the list */
+static uint32_t s_other_vcount;
+static int s_other_called;
+
+static void note_import(uint32_t nid) {
+    if (s_other_called) return;
+    for (size_t i = 0; i < sizeof k_held_imports / sizeof k_held_imports[0]; i++)
+        if (k_held_imports[i] == nid) return;
+    s_other_called = 1;
+    s_other_nid = nid;
+    s_other_vcount = sr_display_vcount();
+}
+
+/* An import a thread can wait in with nothing on its host stack that is not data: its handler
+ * returns what sched_finish_parked_wait answers for that wait, and does nothing else after it
+ * (hle_display.c h_DisplayWaitVblankStart and h_DisplayWaitVblank, hle_kernel_thread.c
+ * h_DelayThread). */
+static int import_continues(uint32_t nid, SrParkWait wait) {
+    switch (nid) {
+    case 0x984c27e7u: /* sceDisplayWaitVblankStart */
+    case 0x36cdfadeu: /* sceDisplayWaitVblank */
+        return wait == SR_PARK_VBLANK;
+    case 0xceadeb47u: /* sceKernelDelayThread */
+        return wait == SR_PARK_DELAY;
+    default:
+        return 0;
+    }
+}
+
+static void finish_import(CpuState *s, uint32_t nid) {
+    sr_hle_import_finish_restored(s, nid, sched_finish_parked_wait());
+}
+
+/* ---- a thread's host frames, as data --------------------------------------------------------- */
+
+static SrResumeStatus describe_thread(uint32_t uid, SrResumeFrame *frames, uint32_t capacity, uint32_t *count,
+                                      char *detail, size_t detail_cap) {
+    SrStateThreadPark park;
+    const char *why = "";
+    const SrResumeStatus status = sched_state_park(uid, &park, &why);
+    *count = 0u;
+    if (status != SR_RESUME_OK) {
+        snprintf(detail, detail_cap, "%s", why);
+        return status;
+    }
+    if (park.pending) {
+        memcpy(frames, park.pending, park.pending_count * sizeof *frames);   /* one a state held: it fits */
+        *count = park.pending_count;
+        return SR_RESUME_OK;
+    }
+    if (!park.in_import) return sr_resume_describe(park.stack, s_cpu, frames, capacity, count, detail, detail_cap);
+    if (!import_continues(park.nid, park.wait)) {
+        const char *name = hle_import_name(park.nid);
+        snprintf(detail, detail_cap, "inside %s (0x%08" PRIx32 "), which cannot be continued from data",
+                 name ? name : "an import", park.nid);
+        return SR_RESUME_NOT_PARKED;
+    }
+    return sr_resume_describe_import(park.stack, s_cpu, park.nid, frames, capacity, count, detail, detail_cap);
+}
+
+/* Check a loaded thread's frames against this build and against the thread itself: an import point
+ * names the import the thread waits in. Then give them to the scheduler. */
+static SrResumeStatus adopt_thread(const SrStateThreadRef *thread, const SrResumeFrame *frames, uint32_t count,
+                                   char *detail, size_t detail_cap) {
+    const SrResumeStatus status = sr_resume_validate(s_cpu, frames, count, detail, detail_cap);
+    if (status != SR_RESUME_OK) return status;
+    const SrResumeFrame *innermost = &frames[count - 1u];
+    const int in_import = innermost->kind == SR_RESUME_POINT_IMPORT;
+    if (in_import != thread->in_import ||
+        (in_import && (innermost->pc != thread->nid || !import_continues(thread->nid, thread->wait)))) {
+        snprintf(detail, detail_cap, "it waits in import 0x%08" PRIx32 ", its frames end at 0x%08" PRIx32,
+                 thread->nid, innermost->pc);
+        return SR_RESUME_NO_RESUME_POINT;
+    }
+    if (sched_state_attach(thread->uid, frames, count)) return SR_RESUME_OK;
+    snprintf(detail, detail_cap, "no host stack for it, or it has ended");
+    return SR_RESUME_BUSY;
+}
+
+static void resume_thread(CpuState *s, uint32_t uid, const SrResumeFrame *frames, uint32_t count) {
+    char detail[160] = "";
+    const SrResumeStatus status = dispatch_resume_from_host(s, frames, count, detail, sizeof detail);
+    if (status == SR_RESUME_OK) return;
+    /* adopt_thread checked these frames; a refusal now is a defect of the runtime. */
+    fprintf(stderr, "SEMANTIC_BOUNDARY: RESUME_FAULT: thread 0x%" PRIx32 " cannot resume: %s (%s)\n", uid,
+            sr_resume_status_name(status), detail);
+    fflush(stderr);
+    exit(1);
+}
+
+/* ---- the segments ----------------------------------------------------------------------------- */
+
+typedef struct {
+    void (*walk)(SrStateIo *io);
+} Walk;
+
+static NkStateStatus walk_save(void *ctx, NkStateBuf *out, char *detail, size_t detail_cap) {
+    SrStateIo io = {0};
+    ((const Walk *)ctx)->walk(&io);
+    if (!io.failed && !nkstate_buf_put(out, io.out, io.out_len)) sr_state_fail(&io, "out of memory");
+    free(io.out);
+    if (!io.failed) return NKSTATE_OK;
+    snprintf(detail, detail_cap, "%s", io.why);
+    return NKSTATE_NO_MEMORY;
+}
+
+static NkStateStatus walk_load(void *ctx, const uint8_t *payload, size_t len, char *detail, size_t detail_cap) {
+    SrStateIo io = {0};
+    io.loading = 1;
+    io.in = payload;
+    io.in_len = len;
+    ((const Walk *)ctx)->walk(&io);
+    if (!io.failed && io.in_pos != len) sr_state_fail(&io, "%zu bytes are left over", len - io.in_pos);
+    if (!io.failed) return NKSTATE_OK;
+    snprintf(detail, detail_cap, "%s", io.why);
+    return NKSTATE_SEGMENT_PAYLOAD;
+}
+
+/* The settings that decide what a held import does or draws, beside the clock's own, which the
+ * scheduler's walk holds: a state goes on under the ones it was made with. Host input is not one:
+ * the pad after a load is whatever the loaded run's keys, pad or SR_PAD pulse give. */
+static const struct {
+    const char *name;
+    int only_one;   /* on only when exactly "1"; otherwise on whenever it is set */
+} k_settings[] = {
+    {"SR_GE_TIMING", 1},      /* when lists complete */
+    {"SR_NO2DZ", 0},          /* the software GE's bisecting switches: what it draws into VRAM */
+    {"SR_NOATEST", 0},
+    {"SR_NOBILINEAR", 0},
+    {"SR_NOCULL", 0},
+    {"SR_NOFOG", 0},
+    {"SR_NOLIGHT", 0},
+};
+
+static void settings_walk(SrStateIo *io) {
+    for (size_t i = 0; i < sizeof k_settings / sizeof k_settings[0]; i++) {
+        const char *value = getenv(k_settings[i].name);
+        const uint8_t here = value != NULL && (!k_settings[i].only_one || strcmp(value, "1") == 0);
+        uint8_t held = here;
+        SR_STATE_FIELD(io, held);
+        if (!io->failed && held != here)
+            sr_state_fail(io, "%s is %s, the state's is %s", k_settings[i].name, here ? "on" : "off",
+                          held ? "on" : "off");
+    }
+}
+
+/* The registers: the live file, which an interrupt taken while no thread runs starts from, as
+ * uid 0, then each thread's. The scheduler's segment is loaded first, so the threads exist. */
+static uint32_t cpu_list(NkStateThread *list) {
+    static SrStateThreadRef refs[SR_STATE_MAX_THREADS];
+    const uint32_t n = sched_state_threads(refs);
+    list[0].uid = 0u;
+    list[0].cpu = s_cpu;
+    for (uint32_t i = 0; i < n; i++) {
+        list[i + 1u].uid = refs[i].uid;
+        list[i + 1u].cpu = refs[i].cpu;
+    }
+    return n + 1u;
+}
+
+static NkStateStatus cpu_save(void *ctx, NkStateBuf *out, char *detail, size_t detail_cap) {
+    (void)ctx;
+    NkStateThread list[SR_STATE_MAX_THREADS + 1u];
+    const uint32_t n = cpu_list(list);
+    return nkstate_cpu_save(list, n, out, detail, detail_cap);
+}
+
+static NkStateStatus cpu_load(void *ctx, const uint8_t *payload, size_t len, char *detail, size_t detail_cap) {
+    (void)ctx;
+    NkStateThread list[SR_STATE_MAX_THREADS + 1u];
+    const uint32_t n = cpu_list(list);
+    return nkstate_cpu_load(list, n, payload, len, detail, detail_cap);
+}
+
+static uint8_t *guest_arena(void) { return g_mem - SR_RAM_BASE; }
+
+static NkStateStatus pages_save(void *ctx, NkStateBuf *out, char *detail, size_t detail_cap) {
+    (void)ctx;
+    return nkstate_pages_save(guest_arena(), SR_GUEST_ARENA_SIZE, out, detail, detail_cap);
+}
+
+static NkStateStatus pages_load(void *ctx, const uint8_t *payload, size_t len, char *detail, size_t detail_cap) {
+    (void)ctx;
+    return nkstate_pages_load(guest_arena(), SR_GUEST_ARENA_SIZE, payload, len, detail, detail_cap);
+}
+
+/* The frames of every thread, a thread with no host frames as an empty list. */
+typedef struct {
+    NkStateThreadFrames threads[SR_STATE_MAX_THREADS];
+    SrStateThreadRef refs[SR_STATE_MAX_THREADS];
+    SrResumeFrame *storage;
+    uint32_t count;
+} FrameSet;
+
+static int frame_set_open(FrameSet *set) {
+    memset(set, 0, sizeof *set);
+    set->count = sched_state_threads(set->refs);
+    set->storage = (SrResumeFrame *)calloc((size_t)set->count + 1u, SR_RESUME_MAX_FRAMES * sizeof *set->storage);
+    if (!set->storage) return 0;
+    for (uint32_t i = 0; i < set->count; i++) {
+        set->threads[i].uid = set->refs[i].uid;
+        set->threads[i].capacity = SR_RESUME_MAX_FRAMES;
+        set->threads[i].frames = set->storage + (size_t)i * SR_RESUME_MAX_FRAMES;
+    }
+    return 1;
+}
+
+static NkStateStatus frame_set_describe(FrameSet *set, char *detail, size_t detail_cap) {
+    for (uint32_t i = 0; i < set->count; i++) {
+        char why[160] = "";
+        if (!set->refs[i].has_frames) continue;
+        const SrResumeStatus status = describe_thread(set->refs[i].uid, set->threads[i].frames,
+                                                      set->threads[i].capacity, &set->threads[i].count, why,
+                                                      sizeof why);
+        if (status == SR_RESUME_OK) continue;
+        snprintf(detail, detail_cap, "thread 0x%" PRIx32 ": %s (%s)", set->refs[i].uid,
+                 sr_resume_status_name(status), why);
+        return NKSTATE_NOT_QUIET;
+    }
+    return NKSTATE_OK;
+}
+
+static FrameSet s_frames; /* large; a state is saved or loaded one at a time */
+
+static NkStateStatus frames_save(void *ctx, NkStateBuf *out, char *detail, size_t detail_cap) {
+    (void)ctx;
+    if (!frame_set_open(&s_frames)) return NKSTATE_NO_MEMORY;
+    NkStateStatus status = frame_set_describe(&s_frames, detail, detail_cap);
+    if (status == NKSTATE_OK) status = nkstate_frames_save(s_frames.threads, s_frames.count, out, detail, detail_cap);
+    free(s_frames.storage);
+    return status;
+}
+
+static NkStateStatus frames_load(void *ctx, const uint8_t *payload, size_t len, char *detail, size_t detail_cap) {
+    (void)ctx;
+    if (!frame_set_open(&s_frames)) return NKSTATE_NO_MEMORY;
+    NkStateStatus status = nkstate_frames_load(s_frames.threads, s_frames.count, payload, len, detail, detail_cap);
+    for (uint32_t i = 0; status == NKSTATE_OK && i < s_frames.count; i++) {
+        const uint32_t uid = s_frames.refs[i].uid, count = s_frames.threads[i].count;
+        char why[160] = "";
+        if (!s_frames.refs[i].has_frames && count == 0u) continue;
+        const SrResumeStatus adopted = adopt_thread(&s_frames.refs[i], s_frames.threads[i].frames, count, why,
+                                                    sizeof why);
+        if (adopted == SR_RESUME_OK) continue;
+        snprintf(detail, detail_cap, "thread 0x%" PRIx32 ": %s (%s)", uid, sr_resume_status_name(adopted), why);
+        status = NKSTATE_SEGMENT_PAYLOAD;
+    }
+    free(s_frames.storage);
+    return status;
+}
+
+static Walk s_settings_walk = {settings_walk};
+static Walk s_sched_walk = {sched_state_walk};
+static Walk s_kernel_walk = {hle_kernel_state_walk};
+static Walk s_ctrl_walk = {hle_ctrl_state_walk};
+static Walk s_display_walk = {hle_display_state_walk};
+static Walk s_ge_walk = {ge_state_walk};
+static Walk s_ge_list_walk = {hle_ge_state_walk};
+
+/* In load order: the settings first, then the registers and frames need the threads, the frames need guest memory. */
+static const NkStateExporter k_exporters[] = {
+    {"SETT", "settings", 1u, walk_save, walk_load, &s_settings_walk},
+    {"SCHD", "scheduler", 1u, walk_save, walk_load, &s_sched_walk},
+    {"CPU ", "registers", 1u, cpu_save, cpu_load, NULL},
+    {NKSTATE_PAGES_TAG, "guest memory", NKSTATE_PAGES_VERSION, pages_save, pages_load, NULL},
+    {"KERN", "kernel object ids", 1u, walk_save, walk_load, &s_kernel_walk},
+    {"CTRL", "pad", 1u, walk_save, walk_load, &s_ctrl_walk},
+    {"DISP", "display", 1u, walk_save, walk_load, &s_display_walk},
+    {"GE  ", "GE registers and depth", 1u, walk_save, walk_load, &s_ge_walk},
+    {"GELQ", "GE list queue", 1u, walk_save, walk_load, &s_ge_list_walk},
+    {NKSTATE_FRAMES_TAG, "resume frames", NKSTATE_FRAMES_VERSION, frames_save, frames_load, NULL},
+};
+#define EXPORTER_COUNT (sizeof k_exporters / sizeof k_exporters[0])
+
+/* ---- saving ------------------------------------------------------------------------------------ */
+
+static int s_pending;              /* a state was asked for and not taken yet */
+static uint32_t s_asked_vcount;
+static int s_ran;                  /* the scheduler has made a pass: the guest was started */
+
+static void save_refused(const char *reason, const char *detail) {
+    s_pending = 0;
+    fprintf(stderr, "DIRECTSTATE_REFUSED reason=%s frame=%" PRIu32 " detail=%s\n", reason, sr_display_vcount(),
+            detail[0] ? detail : "-");
+    fflush(stderr);
+}
+
+/* A run changed by an enhancement keeps state of its own (ace.h), which no segment holds. */
+static int authentic(char *detail, size_t cap) {
+    const char *what = g_ace_on ? "Ace Mode" : g_timing_package_on ? "a timing package" : NULL;
+    if (!what) return 1;
+    snprintf(detail, cap, "%s is on, and its state has no exporter", what);
+    return 0;
+}
+
+/* 1 when the program and the runtime hold nothing a state would miss, whatever the moment. */
+static int save_possible(char *detail, size_t cap) {
+    if (!authentic(detail, cap)) return 0;
+    if (s_other_called) {
+        const char *name = hle_import_name(s_other_nid);
+        snprintf(detail, cap, "%s (0x%08" PRIx32 "), called at frame %" PRIu32 ": the state behind it has no exporter",
+                 name ? name : "an import", s_other_nid, s_other_vcount);
+        return 0;
+    }
+    return hle_kernel_state_quiet(detail, cap) && hle_ctrl_state_quiet(detail, cap) && ge_state_quiet(detail, cap);
+}
+
+static void save_at_point(void) {
+    char detail[320] = "";
+    NkStateRequirement required[EXPORTER_COUNT];
+    NkStateBuf image = {0};
+    if (!save_possible(detail, sizeof detail)) {
+        save_refused(nkstate_status_name(NKSTATE_MISSING_EXPORTER), detail);
+        return;
+    }
+    NkStateStatus status = NKSTATE_OK;
+    if (!sched_state_quiet(detail, sizeof detail) || !hle_ge_state_quiet(detail, sizeof detail)) {
+        status = NKSTATE_NOT_QUIET;
+    } else if (!frame_set_open(&s_frames)) {
+        status = NKSTATE_NO_MEMORY;
+    } else {
+        status = frame_set_describe(&s_frames, detail, sizeof detail);
+        free(s_frames.storage);
+    }
+    if (status == NKSTATE_NOT_QUIET && sr_display_vcount() - s_asked_vcount < DIRECT_STATE_WAIT_VBLANKS)
+        return;   /* the next pass may be the point */
+    if (status == NKSTATE_OK) {
+        /* The depth surface the GE holds goes back to VRAM first, as before any CPU read. */
+        if (g_sr_vram_read_pending)
+            sr_ge_vram_read_prepare(sr_vram_cpu_address(SR_VRAM_CPU_BASE), 0x00200000u);
+        for (size_t i = 0; i < EXPORTER_COUNT; i++) {
+            memcpy(required[i].tag, k_exporters[i].tag, sizeof required[i].tag);
+            required[i].name = k_exporters[i].name;
+        }
+        status = nkstate_capture(&s_config.self, required, EXPORTER_COUNT, k_exporters, EXPORTER_COUNT, &image,
+                                 detail, sizeof detail);
+    }
+    if (status == NKSTATE_OK) status = nkstate_write_file(s_config.save_path, &image, detail, sizeof detail);
+    if (status != NKSTATE_OK) {
+        save_refused(nkstate_status_name(status), detail);
+    } else {
+        static SrStateThreadRef refs[SR_STATE_MAX_THREADS];
+        s_pending = 0;
+        fprintf(stderr, "DIRECTSTATE_SAVED frame=%" PRIu32 " asked=%" PRIu32 " bytes=%zu threads=%" PRIu32
+                " path=%s\n", sr_display_vcount(), s_asked_vcount, image.len, sched_state_threads(refs),
+                s_config.save_path);
+        fflush(stderr);
+    }
+    nkstate_buf_free(&image);
+}
+
+static void state_point(void) {
+    const uint32_t vcount = sr_display_vcount();
+    s_ran = 1;
+    if (sr_direct_state_asked(vcount) && !s_pending) {
+        s_pending = 1;
+        s_asked_vcount = vcount;
+    }
+    if (s_pending) save_at_point();
+}
+
+/* The run ends with a request still waiting for its point, or before the VBLANK of one: say so,
+ * never leave it silent. */
+static void state_exit(void) {
+    char detail[96];
+    if (s_pending) save_refused(nkstate_status_name(NKSTATE_NOT_QUIET), "the run ended before a state could be taken");
+    const uint32_t unreached = sr_direct_state_unreached();
+    if (!s_ran || unreached == 0u) return;
+    snprintf(detail, sizeof detail, "the run ended before frame %" PRIu32 ", which SR_SAVESTATE_AT asks for", unreached);
+    save_refused("not-reached", detail);
+}
+
+/* ---- loading ------------------------------------------------------------------------------------ */
+
+static void load_refused(const char *reason, const char *detail) {
+    fprintf(stderr, "DIRECTSTATE_LOAD_REFUSED reason=%s detail=%s\n", reason, detail[0] ? detail : "-");
+    fflush(stderr);
+    exit(1);
+}
+
+/* Once, before any guest thread exists, in a process that has done exactly what the saved one had
+ * done by here: the segments hold everything that has changed since. */
+static int state_restore(void) {
+    static SrStateThreadRef refs[SR_STATE_MAX_THREADS];
+    const char *path = s_config.load_path;
+    char detail[320] = "";
+    NkStateBuf file = {0};
+    s_config.load_path = NULL;
+    if (!path) return 0;
+    if (!authentic(detail, sizeof detail) || !ge_state_quiet(detail, sizeof detail) ||
+        !hle_ctrl_state_quiet(detail, sizeof detail))
+        load_refused(nkstate_status_name(NKSTATE_MISSING_EXPORTER), detail);
+    const NkStateExpect expect = {&s_config.self, 1, k_exporters, EXPORTER_COUNT};
+    NkStateStatus status = nkstate_read_file(path, &file, detail, sizeof detail);
+    if (status == NKSTATE_OK) status = nkstate_restore(file.data, file.len, &expect, detail, sizeof detail);
+    if (status != NKSTATE_OK) load_refused(nkstate_status_name(status), detail);
+    fprintf(stderr, "DIRECTSTATE_LOADED frame=%" PRIu32 " bytes=%zu threads=%" PRIu32 "\n", sr_display_vcount(),
+            file.len, sched_state_threads(refs));
+    fflush(stderr);
+    nkstate_buf_free(&file);
+    hle_display_state_present();
+    return 1;
+}
+
+/* ---- the switch --------------------------------------------------------------------------------- */
+
+void sr_direct_state_install(void) {
+    if (!sr_direct_state_config(&s_config)) return;
+    const char *why = sr_resume_body_count() == 0u
+        ? "reason=no-resume-points frame=start detail=this program was not translated with codegen.py --state-resume"
+        : sr_stale_enabled()
+        ? "reason=missing-exporter frame=start detail=stale-code detection is on, and its record has no exporter"
+        : NULL;
+    if (why) {
+        fprintf(stderr, "DIRECTSTATE_REFUSED %s\n", why);
+        fflush(stderr);
+        exit(1);
+    }
+    sr_hle_init();   /* before a load: the first import must find nothing left to set up */
+    sr_resume_import = finish_import;
+    sr_sched_resume_thread = resume_thread;
+    if (s_config.save_path) {
+        sr_import_note = note_import;
+        sr_sched_state_point = state_point;
+        (void)atexit(state_exit);
+    }
+    if (s_config.load_path) sr_sched_state_restore = state_restore;
+}

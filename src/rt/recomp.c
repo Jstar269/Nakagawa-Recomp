@@ -3484,6 +3484,11 @@ void dispatch_from_host(CpuState *s, uint32_t entry) {
 /* ---- Resume at a PC (#2172; "Resume at a PC" in docs/ARCHITECTURE.md) ------------------- */
 
 const SrResumeFrame *sr_resume_request;
+void (*sr_resume_import)(CpuState *s, uint32_t nid);
+
+/* An import stub's whole body is its import: the guest word it starts with is `jr $ra`, and the
+ * syscall sits in the delay slot. */
+#define RESUME_STUB_FIRST_WORD 0x03e00008u
 
 /* The state-resumable bodies, by entry address, each with the function registered for it: a
  * frame list may name only a body whose registration still holds. Open addressing; a body
@@ -3527,6 +3532,8 @@ void sr_resume_register_body(uint32_t body, RecompFn fn) {
     slot->fn = fn;
 }
 
+size_t sr_resume_body_count(void) { return s_resume_body_count; }
+
 static RecompFn resume_body_fn(uint32_t body) {
     if (s_resume_body_capacity == 0u) return NULL;
     const SrResumeBody *slot = resume_body_slot(s_resume_bodies, s_resume_body_capacity, body);
@@ -3569,9 +3576,11 @@ static SrResumeStatus resume_refuse(SrResumeStatus status, char *detail, size_t 
     return status;
 }
 
-SrResumeStatus sr_resume_describe(const SrAotReturnBoundaryStack *stack, const CpuState *s,
-                                  SrResumeFrame *frames, uint32_t capacity, uint32_t *count,
-                                  char *detail, size_t detail_cap) {
+/* `import_nid` names the import the thread waits in, or is NULL for a thread sr_yield parked. */
+static SrResumeStatus resume_describe(const SrAotReturnBoundaryStack *stack, const CpuState *s,
+                                      const uint32_t *import_nid, SrResumeFrame *frames,
+                                      uint32_t capacity, uint32_t *count, char *detail,
+                                      size_t detail_cap) {
     const SrAotReturnBoundary *records = stack ? stack->boundaries : sr_aot_return_boundaries;
     const size_t depth = stack ? stack->depth : sr_aot_return_boundary_depth;
     const size_t floor = stack ? stack->floor : sr_aot_return_boundary_floor;
@@ -3636,6 +3645,19 @@ SrResumeStatus sr_resume_describe(const SrAotReturnBoundaryStack *stack, const C
         }
     }
     const SrAotReturnBoundary *top = &records[depth - 1u];
+    if (import_nid != NULL) {
+        if (resume_body_fn(top->callee) != NULL || !sr_inrange_n(top->callee, 4u) ||
+            MEM_R32(top->callee) != RESUME_STUB_FIRST_WORD)
+            return resume_refuse(SR_RESUME_NOT_PARKED, detail, detail_cap,
+                                 "import 0x%08" PRIx32 " was not called through its stub: body 0x%08"
+                                 PRIx32 " of frame %zu", *import_nid, top->callee, depth - 1u);
+        frames[depth - 1u].body = top->callee;
+        frames[depth - 1u].pc = *import_nid;
+        frames[depth - 1u].kind = SR_RESUME_POINT_IMPORT;
+        frames[depth - 1u].sp = top->call_sp;
+        if (count != NULL) *count = (uint32_t)depth;
+        return SR_RESUME_OK;
+    }
     if (!(top->flags & SR_BOUNDARY_PARKED) || top->park_body != top->callee)
         return resume_refuse(SR_RESUME_NOT_PARKED, detail, detail_cap,
                              "body 0x%08" PRIx32 " of frame %zu", top->callee, depth - 1u);
@@ -3650,6 +3672,18 @@ SrResumeStatus sr_resume_describe(const SrAotReturnBoundaryStack *stack, const C
     frames[depth - 1u].sp = top->call_sp;
     if (count != NULL) *count = (uint32_t)depth;
     return SR_RESUME_OK;
+}
+
+SrResumeStatus sr_resume_describe(const SrAotReturnBoundaryStack *stack, const CpuState *s,
+                                  SrResumeFrame *frames, uint32_t capacity, uint32_t *count,
+                                  char *detail, size_t detail_cap) {
+    return resume_describe(stack, s, NULL, frames, capacity, count, detail, detail_cap);
+}
+
+SrResumeStatus sr_resume_describe_import(const SrAotReturnBoundaryStack *stack, const CpuState *s,
+                                         uint32_t nid, SrResumeFrame *frames, uint32_t capacity,
+                                         uint32_t *count, char *detail, size_t detail_cap) {
+    return resume_describe(stack, s, &nid, frames, capacity, count, detail, detail_cap);
 }
 
 /* The descent in progress: dispatch_resume_from_host enters the outermost body, whose call
@@ -3689,6 +3723,11 @@ void sr_resume_inner(CpuState *s) {
     if (s_resume.frames == NULL || s_resume.next >= s_resume.count)
         resume_fatal(s, "resume-frames-exhausted", 0u, 0u);
     const SrResumeFrame *frame = &s_resume.frames[s_resume.next++];
+    if (frame->kind == SR_RESUME_POINT_IMPORT) {
+        s_resume.frames = NULL;   /* always the innermost frame (sr_resume_validate) */
+        sr_resume_import(s, frame->pc);
+        return;
+    }
     RecompFn fn = resume_body_fn(frame->body);
     if (fn == NULL) resume_fatal(s, "resume-body-unregistered", frame->body, frame->pc);
     if (s_resume.next == s_resume.count) s_resume.frames = NULL;
@@ -3722,7 +3761,7 @@ SrResumeStatus sr_resume_validate(CpuState *s, const SrResumeFrame *frames, uint
         const SrResumeFrame *frame = &frames[k];
         const int innermost = k + 1u == count;
         if (frame->kind != SR_RESUME_POINT_ENTRY && frame->kind != SR_RESUME_POINT_YIELD &&
-            frame->kind != SR_RESUME_POINT_CALL)
+            frame->kind != SR_RESUME_POINT_CALL && frame->kind != SR_RESUME_POINT_IMPORT)
             return resume_refuse(SR_RESUME_BAD_FRAMES, detail, detail_cap,
                                  "frame %" PRIu32 ": kind %" PRIu32, k, frame->kind);
         if ((frame->kind == SR_RESUME_POINT_CALL) == innermost)
@@ -3736,6 +3775,15 @@ SrResumeStatus sr_resume_validate(CpuState *s, const SrResumeFrame *frames, uint
         if (sr_stale_block_is_stale(frame->body))
             return resume_refuse(SR_RESUME_BODY_STALE, detail, detail_cap,
                                  "frame %" PRIu32 ": body 0x%08" PRIx32, k, frame->body);
+        if (frame->kind == SR_RESUME_POINT_IMPORT) {
+            /* The stub has no points of its own and is not entered; the runtime finishes it. */
+            if (sr_resume_import == NULL || resume_body_fn(frame->body) != NULL ||
+                !sr_inrange_n(frame->body, 4u) || MEM_R32(frame->body) != RESUME_STUB_FIRST_WORD)
+                return resume_refuse(SR_RESUME_BODY_NOT_RESUMABLE, detail, detail_cap,
+                                     "frame %" PRIu32 ": 0x%08" PRIx32 " is not an import stub this "
+                                     "build can finish", k, frame->body);
+            continue;
+        }
         if (resume_body_fn(frame->body) != registered)
             return resume_refuse(SR_RESUME_BODY_NOT_RESUMABLE, detail, detail_cap,
                                  "frame %" PRIu32 ": body 0x%08" PRIx32, k, frame->body);

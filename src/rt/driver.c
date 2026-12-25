@@ -37,6 +37,7 @@
 #include "ge_shared.h"
 #include "videorec.h"
 #include "nested_frames.h"
+#include "state_direct.h"
 #ifdef SR_LITE_TITLE_DISC_ID
 #include "iso.h"
 #endif
@@ -1034,6 +1035,11 @@ have_image:;
          * program keeps the open device. A run without the scheduler (below) opens the device
          * at its first audio call. */
         (void)sr_audio_init();
+#ifdef SR_SDL3VK
+        /* SR_DIRECT_STATE=1 (state_direct.h): the scheduler saves or loads the running guest. The
+         * headless gate and this file's own harnesses build without the subsystems it holds. */
+        sr_direct_state_install();
+#endif
         for (;;) {
             sr_driver_boot_event("BOOT_EVENT phase=guest_start mode=scheduler entry=0x%08x", entry);
             /* No entry thread (the title's module_start parameters refused): nothing ran, so

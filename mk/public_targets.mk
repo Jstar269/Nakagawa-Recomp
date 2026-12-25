@@ -47,6 +47,7 @@ PUBLIC_TARGETS := \
 	display-smoke \
 	display-smoke-run \
 	display-smoke-cheats-base0 \
+	display-smoke-direct-state \
 	display-smoke-timing-package \
 	display-smoke-twin-refusal \
 	display-smoke-display-refusal \
@@ -253,7 +254,7 @@ PUBLIC_TARGETS := \
 
 PROJECT_LATIN_STYLE_TARGETS := $(foreach i,1 2 3 4 5 6 7 9 10 11 12 13 14 15,project-latin-$(i)-font)
 PROJECT_FONT_SLOT_TARGETS := project-japanese-font project-latin-font project-latin-small-font project-korean-font $(PROJECT_LATIN_STYLE_TARGETS)
-INTERNAL_TARGETS := FORCE compile-inputs project-japanese-font project-latin-font project-latin-small-font project-korean-font project-latin-1-font project-latin-2-font project-latin-3-font project-latin-4-font project-latin-5-font project-latin-6-font project-latin-7-font project-latin-9-font project-latin-10-font project-latin-11-font project-latin-12-font project-latin-13-font project-latin-14-font project-latin-15-font project-fonts player-vulkan-check player-state-test-bin input-settings-test-bin package-builder-test-bin sdl3-check ui-font-selftest vfpu_fuzz_validate_synthetic provenance-record-gap-check native-core-objects-core native-core-objects-player portable-core-sdl3-audit display-smoke-twin-refusal-run display-smoke-twin-refusal-link display-smoke-display-refusal-run display-smoke-display-refusal-link
+INTERNAL_TARGETS := FORCE compile-inputs project-japanese-font project-latin-font project-latin-small-font project-korean-font project-latin-1-font project-latin-2-font project-latin-3-font project-latin-4-font project-latin-5-font project-latin-6-font project-latin-7-font project-latin-9-font project-latin-10-font project-latin-11-font project-latin-12-font project-latin-13-font project-latin-14-font project-latin-15-font project-fonts player-vulkan-check player-state-test-bin input-settings-test-bin package-builder-test-bin sdl3-check ui-font-selftest vfpu_fuzz_validate_synthetic provenance-record-gap-check native-core-objects-core native-core-objects-player portable-core-sdl3-audit display-smoke-direct-state-run display-smoke-twin-refusal-run display-smoke-twin-refusal-link display-smoke-display-refusal-run display-smoke-display-refusal-link
 .PHONY: $(PUBLIC_TARGETS) $(INTERNAL_TARGETS)
 
 HELP_DESCRIPTION_help := list every public Make target and its purpose
@@ -291,6 +292,7 @@ HELP_DESCRIPTION_showcase-linux := build and smoke the showcase demos on this PO
 HELP_DESCRIPTION_display-smoke := build the display smoke fixture
 HELP_DESCRIPTION_display-smoke-run := run display smoke and compare its GE/present flight bundle
 HELP_DESCRIPTION_display-smoke-cheats-base0 := run the display smoke built at base 0 with a CWCheat file (part of display-smoke-run)
+HELP_DESCRIPTION_display-smoke-direct-state := save a running guest, load it in a fresh run and compare both with an uninterrupted run (part of display-smoke-run)
 HELP_DESCRIPTION_display-smoke-timing-package := run the display smoke built with a timing package: on, it is refused the checkpoint and stamped (part of display-smoke-run)
 HELP_DESCRIPTION_display-smoke-twin-refusal := run the display smoke's runtime with the twin asked for and its allocation refused (part of display-smoke-run)
 HELP_DESCRIPTION_display-smoke-display-refusal := start the display smoke's runtime in a window whose format list never settles: a named stop before the game (part of display-smoke-run)
