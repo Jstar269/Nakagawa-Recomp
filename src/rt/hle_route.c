@@ -2453,6 +2453,10 @@ static GeFinishRun *ge_finish_run_of(uint32_t owner) {
  *     UNMEASURED: this runtime runs the waiting completions after each owed VBLANK episode, so
  *     between owed VBLANKs, then as a GE interrupt ahead of any due alarm or VTimer, and again
  *     after an alarm or VTimer episode whose handler raised one (scheduler_service_pending()).
+ *     When the masked window itself owes a VBLANK and none was owed before it, the alarms and
+ *     VTimers due at the resume run first, one call each, as a PSP runs an alarm before that
+ *     VBLANK (PSP-HLE-INTR-002); the completions still follow the VBLANK, so they come after
+ *     those timers (scheduler_service_window_timers()).
  * Here the list runs at once inside sceGeListEnQueue, so without this a guest that keeps
  * interrupts off around its own GE queue bookkeeping (enqueue a list, then advance its queue) had
  * the callback run inside that bookkeeping: a callback that runs the same queue again found the
