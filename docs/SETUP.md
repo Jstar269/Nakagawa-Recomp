@@ -1695,14 +1695,20 @@ Inputs whose paths contain spaces or shell-sensitive characters (common under a 
 directory) are copied into `<output-dir>/staged-inputs/` so the Make recipes can use them. When the
 output directory contains spaces, the route builds in a Make-safe workspace—resolved from
 `NK_BUILD_ROOT` if set, or the parent directory's 8.3 short name on Windows—and atomically promotes
-the finished package to the destination. If neither fallback is available, or if the path contains
-characters that Make recipes cannot quote, the route stops with the named `PACKAGE_UNSUPPORTED_PATH`
-boundary.
+the finished package to the destination. Where there is no short name (Linux, an exFAT stick, most
+Windows drives other than `C:`), it builds in a new private folder `nakagawa-work-<random>`
+([#5707](https://github.com/Jstar269/nakagawa-recomp/issues/5707)): beside the data folder if that path has
+no space, else in the temporary folder, else at the root of the drive with the data folder. A place with too
+little room is passed over. When only full ones are left, the route stops with `PACKAGE_DISK_FULL` and names
+the drive. The folder goes at the end of the build. One that a stopped build left goes when the
+build is stopped on Linux, and with the next build of any game on Windows; until then
+`<data root>/cache/work-folders/` names it. If no place can be used, or if the path contains characters that
+Make recipes cannot quote, the route stops with the named `PACKAGE_UNSUPPORTED_PATH` boundary.
 An enhancement data root is read in place rather than copied. When its path has a space, the route uses
-its 8.3 short form on Windows. A letter or another character Make cannot take gives it a plain name there,
-as for the other folders. The route stops with `PACKAGE_UNSUPPORTED_PATH` naming the data root when a spaced
-path has no short form (a volume with 8.3 names turned off), and on any other platform. `NK_BUILD_ROOT` does
-not help there; move the data root to a location without such characters.
+its 8.3 short form on Windows, or else a link to it (a junction on Windows) in the build's own folder. A
+letter or another character Make cannot take gives it a plain name on Windows, as for the other folders. The
+route stops with `PACKAGE_UNSUPPORTED_PATH` naming the data root when no other name for it can be made.
+`NK_BUILD_ROOT` does not help there; move the data root to a location without such characters.
 On Windows, a folder with a letter outside plain ASCII, or with an apostrophe, a bracket or another character Make
 or cmd.exe takes for something else, gets a plain name for the build: `José`, `O'Brien` or `Łukasz`, for example
 ([#5618](https://github.com/Jstar269/Nakagawa-Recomp/issues/5618)). That is its 8.3 short name where it is plain,
@@ -2585,7 +2591,8 @@ so tools/title_codegen_plan.py can pick a Make-safe build root.
 
 The default relative `BUILD_DIR` carries no space, so an ordinary checkout is unaffected. Every route
 that accepts an operator-chosen output directory already resolves a Make-safe root through
-`NK_BUILD_ROOT` or the 8.3 short name before it reaches Make, or stops with `PACKAGE_UNSUPPORTED_PATH`.
+`NK_BUILD_ROOT`, the 8.3 short name or a folder of its own before it reaches Make, or stops with
+`PACKAGE_UNSUPPORTED_PATH`.
 
 ## 5. Optional developer quality tools
 

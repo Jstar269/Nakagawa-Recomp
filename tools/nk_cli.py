@@ -20,6 +20,7 @@ import os
 from pathlib import Path
 import re
 import shutil
+import signal
 import stat
 import struct
 import subprocess
@@ -4321,6 +4322,16 @@ def _package_cache_check(st):
     st.target_valid = target_valid
 
 
+def _raise_planner_disk_full(completed: subprocess.CompletedProcess[str]) -> None:
+    """Keep the typed code of a planner that stopped because a drive has too little room.
+
+    It prints its refusal last. A compiler can quote the code in a line before that.
+    """
+    last_line = ((completed.stderr or "").strip().splitlines() or [""])[-1]
+    if last_line.startswith(PackageDiskFullError.code + ": "):
+        raise PackageDiskFullError(last_line, status=completed.returncode)
+
+
 def _package_codegen(st):
     """Plan the build command and, for a codegen stage, generate the AOT code."""
     (args, cached_header, decision, elf_path, enhancement_package_path, entry, entry_package, entry_root, identity_path, manifest_cache_path, module_dir, reporter, stage_observer, target_dir, target_valid) = (
@@ -4371,6 +4382,8 @@ def _package_codegen(st):
             "--title-input-identity-file",
             str(identity_path),
             "--public-safe",
+            "--data-root",
+            str(st.user_root),
         ]
         package_target = getattr(args, "target", None)
         if package_target is not None:
@@ -4440,6 +4453,7 @@ def _package_codegen(st):
             if stage_observer is not None:
                 stage_observer("codegen", "FAIL", stage_ms)
             _report_planner_library_refusal(staged.stderr or "", reporter)
+            _raise_planner_disk_full(staged)
             reporter.report(
                 "compile", "FAIL",
                 _package_build_failure_message(
@@ -4531,6 +4545,7 @@ def _package_compile(st):
         if completed.stderr:
             reporter.log_output(completed.stderr, sys.stderr)
         _report_planner_library_refusal(completed.stderr or "", reporter)
+        _raise_planner_disk_full(completed)
         if "PUBLIC_SAFE=0 requires the private PGF and PGD backends" in (
             completed.stderr + completed.stdout
         ):
@@ -4550,8 +4565,8 @@ def _package_compile(st):
                     break
             if not path_err:
                 path_err = (
-                    "A build path contains spaces and 8.3 short names are unavailable on this volume; "
-                    "set NK_BUILD_ROOT to a folder without spaces."
+                    "The build tools can't work in this folder. Move your Nakagawa data to a "
+                    "folder without spaces in its path."
                 )
             reporter.report("compile", "FAIL", path_err)
             reporter.close()
@@ -5123,6 +5138,30 @@ def _package_promote(st: Any) -> int:
     return 0
 
 
+@contextlib.contextmanager
+def _stopped_work_folders_removed(user_root: Path):
+    """Remove what stopped builds left outside the data folder, before and after this one (#5707).
+
+    The player stops a build with SIGTERM to all of its processes, and waits for this one. On
+    Windows it ends them all at once, so there the next build of any game does it.
+    """
+    from nk_core import plain_names
+
+    def stop(signum, _frame):
+        signal.signal(signum, signal.SIG_IGN)  # Not again while the folders go.
+        raise SystemExit(128 + signum)
+
+    handles = os.name != "nt" and threading.current_thread() is threading.main_thread()
+    previous = signal.signal(signal.SIGTERM, stop) if handles else None
+    try:
+        plain_names.WORK_FOLDERS.remove_stopped(user_root)
+        yield
+    finally:
+        plain_names.WORK_FOLDERS.remove_stopped(user_root)
+        if handles:
+            signal.signal(signal.SIGTERM, previous if previous is not None else signal.SIG_DFL)
+
+
 def _build_package(args: argparse.Namespace, stage_observer,
                    reporter: _BuildProgressReporter) -> int:
     _record_aot_stage_result(args, "NOT_RUN", "NONE")
@@ -5167,10 +5206,11 @@ def _build_package(args: argparse.Namespace, stage_observer,
 def _run_package_stages(st: Any) -> int:
     """The stages of one package build, in order; the first that finishes the build returns."""
     _package_preflight(st)
-    _package_extract(st)
-    _package_identity(st)
-    with _code_captures_in_codegen_args(st.code_captures):
-        return _run_package_build_stages(st)
+    with _stopped_work_folders_removed(st.user_root):
+        _package_extract(st)
+        _package_identity(st)
+        with _code_captures_in_codegen_args(st.code_captures):
+            return _run_package_build_stages(st)
 
 
 def _package_code_captures(st: Any, user_root: Path) -> list[Path]:

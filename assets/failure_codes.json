@@ -850,6 +850,7 @@
     "PACKAGE_DISK_FULL": {
       "stage": "package",
       "in": [
+        "route",
         "player"
       ]
     },
