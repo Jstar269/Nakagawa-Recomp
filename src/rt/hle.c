@@ -217,7 +217,18 @@ void hle_lock(void) {
 }
 void hle_unlock(void) { atomic_flag_clear_explicit(&s_hle_lock, memory_order_release); }
 
-/* The guest address a loaded image exports for nid, or 0. The caller holds hle_lock. */
+/* Whether addr lies in a resident image whose module has started. */
+static int started_image_holds(uint32_t addr) {
+    for (unsigned i = 0; i < s_prx_image_count; i++)
+        if (s_prx_images[i].started && addr >= s_prx_images[i].base && addr < s_prx_images[i].end)
+            return 1;
+    return 0;
+}
+
+/* The guest address a loaded image exports for nid, or 0. When several resident images export
+ * it, the last loaded of the started ones answers, else the last loaded: loading a second
+ * provider, or a start of it that fails, leaves the running one in place (#5333). Which of two
+ * started providers a PSP links is not measured. The caller holds hle_lock. */
 static uint32_t late_import_target_locked(uint32_t nid) {
     unsigned lo = 0, hi = s_late_import_n;
     while (lo < hi) {
@@ -225,7 +236,13 @@ static uint32_t late_import_target_locked(uint32_t nid) {
         if (s_late_imports[mid].nid < nid) lo = mid + 1;
         else hi = mid;
     }
-    return lo < s_late_import_n && s_late_imports[lo].nid == nid ? s_late_imports[lo].target : 0u;
+    if (lo == s_late_import_n || s_late_imports[lo].nid != nid) return 0u;
+    unsigned last = lo;
+    while (last + 1u < s_late_import_n && s_late_imports[last + 1u].nid == nid) last++;
+    if (last != lo)
+        for (unsigned i = last + 1u; i-- > lo;)
+            if (started_image_holds(s_late_imports[i].target)) return s_late_imports[i].target;
+    return s_late_imports[last].target;
 }
 
 uint32_t sr_hle_resolve_late_import(uint32_t nid) {
@@ -2687,10 +2704,7 @@ static uint32_t started_module_export(uint32_t nid) {
     if (main_export) return main_export;
     if (atomic_load_explicit(&s_prx_started_count, memory_order_acquire) == 0) return 0;
     uint32_t t = late_import_target(nid);
-    if (!t) return 0;
-    for (unsigned i = 0; i < s_prx_image_count; i++)
-        if (s_prx_images[i].started && t >= s_prx_images[i].base && t < s_prx_images[i].end) return t;
-    return 0;
+    return t && started_image_holds(t) ? t : 0u;
 }
 
 SrVarExport s_var_exports[SR_VAR_EXPORT_MAX];
