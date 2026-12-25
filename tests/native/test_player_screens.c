@@ -17854,9 +17854,10 @@ static void test_title_unknown_game_has_no_expect_card(void) {
     memset(&config, 0, sizeof(config));
     config.host = NK_UI_HOST_LAUNCHER;
     for (size_t i = 0u; i < sizeof(cases) / sizeof(cases[0]); ++i) {
-        for (int state = PLAYER_UI_PACKAGE_MISSING; state <= PLAYER_UI_PACKAGE_RUNNING; ++state) {
+        for (int state = PLAYER_UI_PACKAGE_MISSING; state <= PLAYER_UI_PACKAGE_STOPPING; ++state) {
             for (int android = 0; android < 2; ++android) {
-                const bool wanted = !cases[i].known && state != PLAYER_UI_PACKAGE_RUNNING;
+                const bool wanted = !cases[i].known && state != PLAYER_UI_PACKAGE_RUNNING &&
+                                    state != PLAYER_UI_PACKAGE_STOPPING;
                 PlayerUiTitle title = k_titles[0];
                 PlayerUiTitleModel model;
                 const NkUiDrawList *draw;
@@ -18017,6 +18018,31 @@ static void test_title_with_a_running_game(void) {
     CHECK(dump_says(dump, NK_UI_EN_TITLE_PACKAGE_STARTING) &&
               strstr(dump, "decrypts this game's program") == NULL,
           "a starting game gets the starting card and no decryption note");
+    /* #5952: stopped, and its program has not ended: the page says so and offers no button. */
+    running.package_state = PLAYER_UI_PACKAGE_STOPPING;
+    running.library_status = NK_UI_EN_ADAPTER_LIBRARY_STOPPING;
+    running.primary_action_label = NK_UI_EN_ADAPTER_TITLE_ACTION_STOPPING;
+    running.primary_action = PLAYER_UI_PRIMARY_NONE;
+    running.primary_action_enabled = false;
+    nk_ui_begin(ui, 0.0);
+    (void)player_ui_screen_title(ui, &model);
+    (void)end_frame(ui);
+    (void)dump_frame(ui, dump, sizeof(dump));
+    CHECK(dump_says(dump, NK_UI_EN_TITLE_PACKAGE_STOPPING) &&
+              strstr(dump, "decrypts this game's program") == NULL &&
+              strstr(dump, "STOP GAME") == NULL && strstr(dump, "Starting Synthetic") == NULL,
+          "a stopped game that still ends says so, with no Stop and no starting card");
+    CHECK(activate_title_button(PLAYER_UI_ID_TITLE_PRIMARY, &model).kind == PLAYER_UI_ACTION_NONE,
+          "nothing can be pressed while the game ends");
+    running.library_status = "Running";
+    running.primary_action_label = "STOP GAME";
+    running.primary_action = PLAYER_UI_PRIMARY_STOP_GAME;
+    running.primary_action_enabled = k_titles[0].primary_action_enabled;
+    running.package_state = PLAYER_UI_PACKAGE_STARTING;
+    nk_ui_begin(ui, 0.0);
+    (void)player_ui_screen_title(ui, &model);
+    (void)end_frame(ui);
+    (void)dump_frame(ui, dump, sizeof(dump));
     /* The showcase walkthrough: the first start waited 7 to 9 s with only a
        chip and that line. The main column names the game being started. */
     CHECK(strstr(dump, "Starting Synthetic Showcase Scene\xE2\x80\xA6") != NULL &&
@@ -22145,6 +22171,14 @@ static void test_host_words_on_android(void) {
     CHECK(strstr(dump, "Built for this device and ready to play.") != NULL &&
               strstr(dump, "this PC") == NULL,
           "on Android a ready package is built for this device");
+    CHECK(!dump_says(dump, "Vulkan"), "a game's page says nothing about Vulkan unless Android did");
+    /* #4872: no Vulkan 1.1. The page says so and PLAY stays. */
+    title.vulkan_missing = true;
+    (void)android_fonts_frame(ui, &title, NULL, 0u, dump, sizeof(dump));
+    CHECK(dump_says(dump, "This device can't run games yet: it needs Vulkan 1.1.") &&
+              strstr(dump, "\"PLAY\"") != NULL,
+          "a game's page says that the device has no Vulkan 1.1");
+    title.vulkan_missing = false;
     title.host = NK_HOST_WINDOWS;
     nk_ui_begin(ui, 0.0);
     (void)player_ui_screen_title(ui, &title);
@@ -22203,6 +22237,159 @@ static void test_host_words_on_android(void) {
         } else {
             CHECK(get && !choose, "on a PC Get fonts from my PSP is the primary button");
         }
+        nk_ui_destroy(ui);
+    }
+}
+
+/* #5528: where games can't be built, the wizard's first step names the computer before a disc is
+   picked and copied, and the empty library does not promise a game ready to play. Where they can,
+   both read as before. The added line keeps every button on the screen at the smallest window and
+   the largest text.
+   Failing before: neither named a computer; the disc check, after the copy, was the first to. */
+static void test_setup_names_the_computer_before_the_copy(void) {
+    static const int sizes[][2] = {{960, 540}, {1280, 720}, {1280, 800}};
+    static const int text_sizes[] = {100, 125, 150};
+    NkUiTextBackend text = screen_test_text_backend();
+    NkUiConfig config;
+    static char dump[CASE_DUMP_CAP];
+    memset(&config, 0, sizeof(config));
+    config.host = NK_UI_HOST_LAUNCHER;
+    config.text = &text;
+    for (size_t i = 0; i < 2u * 3u * 3u; ++i) {
+        const bool can_build = i % 2u == 0u;
+        const int width = sizes[i / 2u % 3u][0], height = sizes[i / 2u % 3u][1];
+        NkUiViewport viewport = launcher_viewport(width, height, 1.0f);
+        NkUiScale scale = nk_ui_scale_for_viewport(&viewport);
+        const NkUiDrawList *draw = NULL;
+        PlayerUiWizardModel wizard = {0};
+        PlayerUiLibraryModel library = {0};
+        NkUi *ui = screen_ui_create(&config);
+        CHECK(ui != NULL, "create a UI for the first setup step");
+        if (ui == NULL) return;
+        viewport.text_size_pct = text_sizes[i / 6u];
+        nk_ui_set_viewport(ui, &viewport);
+        wizard.host = library.host = NK_HOST_ANDROID;
+        wizard.form = library.form = NK_DEVICE_PHONE_OR_TABLET;
+        wizard.build_unavailable = library.build_unavailable = !can_build;
+        wizard.logical_width = library.logical_width = scale.logical_w;
+        wizard.logical_height = library.logical_height = scale.logical_h;
+        for (int frame = 0; frame < 2; ++frame) {
+            nk_ui_begin(ui, 0.0);
+            (void)player_ui_screen_wizard(ui, &wizard);
+            draw = end_frame(ui);
+        }
+        CHECK(draw_button_on_screen(draw, PLAYER_UI_ID_WIZARD_PRIMARY, width, height) &&
+                  draw_button_on_screen(draw, PLAYER_UI_ID_WIZARD_CANCEL, width, height),
+              "the first step's buttons stay on the screen");
+        (void)dump_frame(ui, dump, sizeof(dump));
+        CHECK(dump_says(dump, "A computer with Nakagawa, to build the game") == !can_build,
+              "the first step names a computer only where games can't be built");
+
+        (void)library_frame_dump(ui, &library, NULL);
+        const char *frame = library_frame_dump(ui, &library, NULL);
+        CHECK(dump_says(frame, NK_UI_EN_LIBRARY_EMPTY_SETUP_HELP) == can_build &&
+                  dump_says(frame, "To play it here, build the game with Nakagawa on a computer.") ==
+                      !can_build,
+              "the empty library promises a game ready to play only where one can be built");
+        nk_ui_begin(ui, 0.0);
+        (void)player_ui_screen_library(ui, &library);
+        draw = end_frame(ui);
+        CHECK(draw_button_on_screen(draw, PLAYER_UI_ID_LIBRARY_EMPTY_WIZARD, width, height) &&
+                  draw_button_on_screen(draw, PLAYER_UI_ID_LIBRARY_EMPTY_ADD, width, height),
+              "the empty library's buttons stay on the screen");
+        nk_ui_destroy(ui);
+    }
+}
+
+/* #5109: a Steam Deck is a Linux PC to the host kind, but the person holds a handheld. Every line
+   that says "this PC" on a desktop says "this device" there, while what the host can do (build, take
+   a dropped file, look for a PSP by USB) stays. An unknown form reads as before.
+   Failing before: the words went by the host, so a Steam Deck was called a PC. */
+static void test_device_words_by_form(void) {
+    static const struct { NkDeviceForm form; bool pc; } cases[] = {
+        {NK_DEVICE_HANDHELD, false}, {NK_DEVICE_TV, false}, {NK_DEVICE_DESKTOP, true},
+        {NK_DEVICE_UNKNOWN, true},
+    };
+    NkUiTextBackend text = screen_test_text_backend();
+    NkUiConfig config;
+    static char dump[CASE_DUMP_CAP];
+    memset(&config, 0, sizeof(config));
+    config.host = NK_UI_HOST_LAUNCHER;
+    config.text = &text;
+    for (size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); ++i) {
+        const bool pc = cases[i].pc;
+        NkUi *ui = screen_ui_create(&config);
+        PlayerUiLibraryModel library = {0};
+        PlayerUiWizardModel wizard = {0};
+        PlayerUiTitleModel title = {0};
+        PlayerUiQueueModel queue = {0};
+        PlayerUiSettingsModel settings = {0};
+        CHECK(ui != NULL, "create a UI for the device's words");
+        if (ui == NULL) return;
+        set_test_viewport(ui, 1280, 800);
+        library.host = wizard.host = title.host = queue.host = settings.host = NK_HOST_LINUX;
+        library.form = wizard.form = title.form = queue.form = settings.form = cases[i].form;
+        library.logical_width = wizard.logical_width = title.logical_width = queue.logical_width =
+            settings.logical_width = 1280.0f;
+        library.logical_height = wizard.logical_height = title.logical_height =
+            queue.logical_height = settings.logical_height = 800.0f;
+
+        library.titles = k_demo_only_titles;
+        library.title_count = sizeof(k_demo_only_titles) / sizeof(k_demo_only_titles[0]);
+        library.page_size = player_ui_library_page_size_with_demos(1280.0f, 800.0f, 2u,
+                                                                   &library.columns);
+        (void)library_frame_dump(ui, &library, NULL);
+        const char *frame = library_frame_dump(ui, &library, NULL);
+        CHECK((strstr(frame, "\"TEST THIS PC\"") != NULL) == pc &&
+                  (strstr(frame, "\"TEST THIS DEVICE\"") != NULL) == !pc,
+              "the empty library's demos name the device");
+        CHECK(strstr(frame, "Or drop a disc image onto this window.") != NULL,
+              "the drop goes by the host, whatever the form");
+
+        (void)android_fonts_frame(ui, NULL, &wizard, 0u, dump, sizeof(dump));
+        CHECK(dump_says(dump, pc ? NK_UI_EN_WIZARD_PRIVACY_NOTE : NK_UI_EN_WIZARD_PRIVACY_NOTE_DEVICE) &&
+                  dump_says(dump, pc ? NK_UI_EN_WIZARD_GRAPHICS_REQUIREMENT
+                                     : NK_UI_EN_WIZARD_GRAPHICS_REQUIREMENT_DEVICE) &&
+                  dump_says(dump, pc ? NK_UI_EN_WIZARD_INPUT_REQUIREMENT
+                                     : NK_UI_EN_WIZARD_INPUT_REQUIREMENT_DEVICE) &&
+                  dump_says(dump, "gets it ready to build and play."),
+              "the welcome step names the device and still offers to build");
+        wizard.step = 2;
+        (void)android_fonts_frame(ui, NULL, &wizard, 0u, dump, sizeof(dump));
+        CHECK(dump_says(dump, NK_UI_EN_WIZARD_DROP_DISC_HINT), "the drop hint goes by the host");
+        wizard.step = 4;
+        (void)android_fonts_frame(ui, NULL, &wizard, 0u, dump, sizeof(dump));
+        CHECK(strstr(dump, "\"GET FONTS FROM MY PSP\"") != NULL, "the USB search goes by the host");
+
+        title.title = &k_titles[0];
+        (void)android_fonts_frame(ui, &title, NULL, 0u, dump, sizeof(dump));
+        CHECK(dump_says(dump, pc ? NK_UI_EN_TITLE_PACKAGE_READY : NK_UI_EN_TITLE_PACKAGE_READY_DEVICE),
+              "a ready package is built for this PC or this device");
+
+        nk_ui_begin(ui, 0.0);
+        (void)player_ui_screen_queue(ui, &queue);
+        (void)end_frame(ui);
+        (void)dump_frame(ui, dump, sizeof(dump));
+        CHECK(dump_says(dump, pc ? NK_UI_EN_BUILD_QUEUE_FOOTER_RUNNING
+                                 : NK_UI_EN_BUILD_QUEUE_FOOTER_RUNNING_DEVICE),
+              "the build queue's hint names the device");
+
+        settings.page = PLAYER_UI_SETTINGS_PAGE_NOTICES;
+        nk_ui_begin(ui, 0.0);
+        (void)player_ui_screen_settings(ui, &settings);
+        (void)end_frame(ui);
+        (void)dump_frame(ui, dump, sizeof(dump));
+        CHECK(dump_says(dump, pc ? NK_UI_EN_SETTINGS_NOTICES_NO_DOWNLOADED_TOOLS
+                                 : NK_UI_EN_SETTINGS_NOTICES_NO_DOWNLOADED_TOOLS_DEVICE),
+              "the notices page names the device");
+        settings.page = PLAYER_UI_SETTINGS_PAGE_ACHIEVEMENTS_CARD;
+        nk_ui_begin(ui, 0.0);
+        (void)player_ui_screen_settings(ui, &settings);
+        (void)end_frame(ui);
+        (void)dump_frame(ui, dump, sizeof(dump));
+        CHECK(dump_says(dump, pc ? NK_UI_EN_SETTINGS_ACHIEVEMENTS_CONSENT_UNSHARED_DATA
+                                 : NK_UI_EN_SETTINGS_ACHIEVEMENTS_CONSENT_UNSHARED_DATA_DEVICE),
+              "the achievements consent names the device");
         nk_ui_destroy(ui);
     }
 }
@@ -23989,6 +24176,8 @@ int main(int argc, char **argv) {
     test_android_exported_file_page();
     test_android_inbox_folder_needs_developer_mode();
     test_host_words_on_android();
+    test_device_words_by_form();
+    test_setup_names_the_computer_before_the_copy();
     test_android_fonts_offer_no_psp_search();
     test_safe_area_pixel_rect();
     test_library_touch_prompts();

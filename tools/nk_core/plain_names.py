@@ -25,7 +25,8 @@ class PlainNameError(RuntimeError):
 
 
 #: What Make, the shell it starts and the compiler's options take for something else than a name. A
-#: space is not here: each route quotes it or names the folder by its 8.3 form itself.
+#: space is not here: each route quotes it or names the folder by its 8.3 form itself. The compiler is
+#: the exception, because recipes run it unquoted (use_for_tools).
 _SPECIAL = frozenset("$%#&|<>^',;`()=[]{}*?")
 
 
@@ -77,13 +78,15 @@ class PlainNames:
         self._folder: Path | None = None
         self._links = 0
 
-    def name(self, path: Path) -> Path:
+    def name(self, path: Path, *, spaces: bool = False) -> Path:
         """``path`` under a plain name, itself when it has one. PlainNameError when there is none.
 
         The folder that gets the name is the last one whose own is not plain. What is below it keeps
-        its place, so a tool still finds ``../include`` beside its ``bin``.
+        its place, so a tool still finds ``../include`` beside its ``bin``. With ``spaces``, a space
+        needs another name as well.
         """
-        if not needs_plain_name(path.as_posix()):
+        spaced = spaces and sys.platform == "win32" and " " in path.as_posix()
+        if not spaced and not needs_plain_name(path.as_posix()):
             return path
         parts = Path(os.path.abspath(path)).parts
         last = max(index for index, part in enumerate(parts) if needs_plain_name(part) or " " in part)
@@ -296,7 +299,8 @@ def name_in_use(path: Path) -> Path:
     return path
 
 
-_FOLDER_VARIABLES = ("MSYS_PATH", "VULKAN_SDK", "SDL3_DIR", "SDL3_PATH")
+_FOLDER_VARIABLES = ("MSYS_PATH", "VULKAN_SDK", "SDL3_DIR", "SDL3_PATH",
+                     "ANDROID_SDL3_INCLUDE", "ANDROID_SDL3_LIBDIR", "ANDROID_SDL3_TTF_INCLUDE")
 
 
 def use_for_tools() -> None:
@@ -321,7 +325,7 @@ def use_for_tools() -> None:
             os.environ[variable] = str(NAMES.name(Path(value)))
     compiler = os.environ.get("CC", "")
     if os.path.isfile(compiler):
-        os.environ["CC"] = program(compiler)
+        os.environ["CC"] = program(compiler, spaces=True)
     # GCC resolves its own folder and hands the linker that name, unless it is told where its parts are.
     found = shutil.which(os.environ.get("CC") or "gcc")
     if found is not None and "GCC_EXEC_PREFIX" not in os.environ and needs_plain_name(os.path.realpath(found)):
@@ -330,8 +334,8 @@ def use_for_tools() -> None:
             os.environ["GCC_EXEC_PREFIX"] = parts.as_posix() + "/"
 
 
-def program(command: str) -> str:
+def program(command: str, *, spaces: bool = False) -> str:
     """A program's path, by a name Make can read. A bare name is found on PATH."""
-    if not needs_plain_name(command):
-        return command
-    return (NAMES.name(Path(command).parent) / Path(command).name).as_posix()
+    folder = Path(command).parent
+    named = NAMES.name(folder, spaces=spaces)
+    return command if named is folder else (named / Path(command).name).as_posix()

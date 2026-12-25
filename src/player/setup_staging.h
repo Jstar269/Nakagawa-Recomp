@@ -14,7 +14,7 @@
 extern "C" {
 #endif
 
-const char *player_stage_extraction_text(NkHostKind host, NkResult result);
+const char *player_stage_extraction_text(NkHostKind host, NkDeviceForm form, NkResult result);
 
 typedef bool (*PlayerStageCancelCallback)(void *userdata);
 /* File counts track the stable inventory copied from the disc. They exclude
@@ -176,6 +176,9 @@ typedef ptrdiff_t (*PlayerStageReadFn)(void *ctx, void *buf, size_t cap);
 typedef struct {
     uint64_t max_bytes;
     int64_t expected_bytes;
+    /* What a file over max_bytes is told where there is no smaller one to choose; NULL
+     * names the limit and asks for a smaller file. */
+    const char *too_large;
     bool keep_digest;
     PlayerStageImportLease **lease;
     const char *library_path;

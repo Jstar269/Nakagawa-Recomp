@@ -2382,7 +2382,7 @@ static int repeat_launch_child_mode(void) {
     if (code_text && *code_text) {
         char *end = NULL;
         long parsed = strtol(code_text, &end, 10);
-        if (!end || *end || parsed < 0 || parsed > 125) return 2;
+        if (!end || *end || parsed < 0 || parsed > 127) return 2;
         exit_code = (int)parsed;
     }
     const char *memstick = getenv("SR_MEMSTICK");
@@ -2543,6 +2543,25 @@ static int repeat_launch_child_mode(void) {
 #endif
         return 99;
     }
+#if !defined(_WIN32) && !defined(_WIN64)
+    /* A runtime that outlives Stop (#5952): it leaves the process group the launch gave it for
+       the test's, so the terminate's group signals find nobody, as for a program stuck in a
+       driver. It says so in "<path>.ready" and ends, with its scripted code, once <path> exists.
+       The 60 s bound only keeps a failed test from leaving it behind. */
+    const char *outlive_stop = getenv("NK_REPEAT_LAUNCH_OUTLIVE_STOP");
+    if (outlive_stop && *outlive_stop) {
+        char ready[NK_MAX_PATH + 8];
+        snprintf(ready, sizeof(ready), "%s.ready", outlive_stop);
+        if (setpgid(0, getpgid(getppid())) != 0) return 9;
+        FILE *mark = fopen(ready, "wb");
+        if (!mark || fclose(mark) != 0) return 9;
+        for (int i = 0; i < 6000 && nk_platform_path_missing(outlive_stop); i++) {
+            const struct timespec delay = { 0, 10000000L };
+            (void)nanosleep(&delay, NULL);
+        }
+        return exit_code;
+    }
+#endif
     const char *hold_open = getenv("NK_REPEAT_LAUNCH_HOLD_OPEN");
     if (hold_open && strcmp(hold_open, "1") == 0) {
         if (boot_event_path && *boot_event_path) {
@@ -12081,6 +12100,62 @@ static void test_queue_retry_tools_waits_for_running_build(PlayerApp *app) {
            "while the player's own build runs PASS\n");
 }
 
+#if defined(NK_PLAYER_STATE_TEST_SEAMS)
+/* #4922: with the host answering Android, every request for a build is refused where it is made,
+ * whatever the screens offer, and with this PC's own host the same calls answer. On entry nothing
+ * is queued and two games are outdated, ULUS99998 first; the same is true on return.
+ * Failing before: Add to queue and a rebuild put a game into the queue on Android. */
+static void test_android_host_refuses_build_requests(PlayerApp *app) {
+    const NkHostKind host = nk_platform_host_kind();
+    PlayerRebuildQueue *queue = &app->rebuild_queue;
+    PlayerOutdatedScan *scan = (PlayerOutdatedScan *)calloc(1, sizeof(*scan));
+    PlayerPreflightCheck check = {0};
+    char path[MAX_PATH_LEN];
+    char prompt_version[sizeof(app->settings.rebuild_prompt_version)];
+    assert(scan != NULL && !queue->active && queue->count == 0);
+    assert(player_app_outdated_count(app) == 2);
+    assert(player_app_rebuild_queue_path(app, path, sizeof(path)));
+    snprintf(prompt_version, sizeof(prompt_version), "%s", app->settings.rebuild_prompt_version);
+    strcpy(check.code, "RUNTIME_PACKAGE");
+    check.status = PREFLIGHT_STALE;
+
+    nk_platform_test_set_host_kind(NK_HOST_ANDROID);
+    assert(!player_app_build_queue_add(app, 0));
+    assert(!player_app_rebuild_enqueue(app, "ULUS99998"));
+    assert(!player_app_rebuild_all(app));
+    assert(!player_app_rebuild_packages(app, NULL));
+    assert(!queue->active && queue->count == 0 && !queue_file_exists(app));
+    assert(!player_app_selected_package_outdated(app, &app->games[0]));
+    assert(!player_app_outdated_scan_begin(app, scan) && !app->outdated.scan_running);
+    write_text_file(path,
+        "{\"format\":\"nakagawa-rebuild-queue\",\"schema_version\":1,"
+        "\"titles\":[{\"disc_id\":\"ULUS99998\",\"state\":\"pending\"}]}\n");
+    assert(!player_app_rebuild_queue_load(app) && !queue->active);
+    assert(!player_app_start_package_build(app, 0) && !app->build_session.is_building);
+    assert(strcmp(app->last_error.error_code, "PACKAGE_BUILD_REFUSED") == 0);
+    assert(strcmp(player_preflight_status_word(&check), "Out of date") == 0);
+
+    nk_platform_test_set_host_kind(host);
+    assert(strcmp(player_preflight_status_word(&check), "Build again") == 0);
+    assert(player_app_rebuild_queue_load(app) && queue->active && queue->count == 1);
+    memset(queue, 0, sizeof(*queue));
+    assert(nk_remove_utf8(path) == 0);
+    assert(player_app_selected_package_outdated(app, &app->games[0]));
+    assert(player_app_outdated_scan_begin(app, scan) && app->outdated.scan_running);
+    assert(player_app_build_queue_add(app, 0) && queue->active && queue->count == 1);
+    memset(queue, 0, sizeof(*queue));
+    assert(nk_remove_utf8(path) == 0);
+
+    app->outdated.scan_running = false;
+    snprintf(app->settings.rebuild_prompt_version, sizeof(app->settings.rebuild_prompt_version),
+             "%s", prompt_version);
+    memset(&app->last_error, 0, sizeof(app->last_error));
+    app->active_view = VIEW_LIBRARY;
+    free(scan);
+    printf("[PLAYER_STATE_TEST] an Android host refuses every build request PASS\n");
+}
+#endif
+
 /* Games built by an older Nakagawa (owner decision, 2026-10-29), through the
  * same package-builder child as the rebuild test above. `app` holds one
  * experimental title with a valid package and a disc in place; install_root
@@ -12228,6 +12303,9 @@ static void test_outdated_packages_rebuild(PlayerApp *app, const char *user_root
     player_app_rebuild_banner_dismiss(app);
     assert(!player_app_rebuild_banner_visible(app));
     printf("[PLAYER_STATE_TEST] the rebuild prompt shows once per update, the banner until none remain PASS\n");
+#if defined(NK_PLAYER_STATE_TEST_SEAMS)
+    test_android_host_refuses_build_requests(app);
+#endif
 
     /* Another image of the same disc cannot take over Play anyway (#4811). */
     app->request_launch = false;
@@ -14937,6 +15015,92 @@ static void test_disc_picker_failure_shows_a_card(void) {
     assert(app->last_error.details[0] != '\0');
     free(app);
 }
+
+/* #4872: Add a save on Android says which check refused the folder, in its sentence and its details,
+ * and goes back to the screen that asked. A word this player does not know, or none, reads as a save
+ * that could not be read, and is not shown.
+ *
+ * Failing before: one card for every cause (player_app_save_copy_failed did not exist). */
+static void test_save_copy_failure_names_its_check(void) {
+    printf("[PLAYER_STATE_TEST] Subtest: Add a save says which check refused the folder\n");
+    fflush(stdout);
+    static const struct { const char *check; const char *says; const char *known; } cases[] = {
+        {"folder-name", "folder of one save", "folder-name"},
+        {"param-sfo", "no PARAM.SFO", "param-sfo"},
+        {"too-large", "more than Nakagawa can copy", "too-large"},
+        {"file-name", "has a name Nakagawa can't use", "file-name"},
+        {"changed", "wasn't complete", "changed"},
+        {"storage", "free space", "storage"},
+        {"busy", "earlier copy", "busy"},
+        {"read", "couldn't read the whole save", "read"},
+        {"", "couldn't read the whole save", "read"},
+        {"content://someone", "couldn't read the whole save", "read"},
+        {NULL, "couldn't read the whole save", "read"},
+    };
+    PlayerApp *app = (PlayerApp *)calloc(1, sizeof(PlayerApp));
+    assert(app != NULL);
+    for (size_t i = 0u; i < sizeof(cases) / sizeof(cases[0]); ++i) {
+        char details[64];
+        app->active_view = VIEW_LIBRARY;
+        player_app_save_copy_failed(app, cases[i].check);
+        assert(app->active_view == VIEW_ERROR && app->last_error.return_view == VIEW_LIBRARY);
+        assert(strcmp(app->last_error.error_code, "SAVES_ADD_FAILED") == 0);
+        assert(strcmp(app->last_error.title, "Save not added") == 0);
+        assert(strstr(app->last_error.message, cases[i].says) != NULL);
+        snprintf(details, sizeof(details), "Failed check: %s.", cases[i].known);
+        assert(strcmp(app->last_error.details, details) == 0);
+    }
+    free(app);
+}
+
+/* #4872: the exit codes the title's process gives on Android are named in the details; another
+ * system's 126 and 127, and any other code, stay a number.
+ *
+ * Failing before: the details had the number only (player_early_exit_details did not exist). */
+static void test_early_exit_details_name_android_codes(void) {
+    printf("[PLAYER_STATE_TEST] Subtest: an early exit's details name Android's codes\n");
+    fflush(stdout);
+    char out[128];
+    player_early_exit_details(NK_HOST_ANDROID, 126, 300u, out, sizeof(out));
+    assert(strcmp(out, "The game's files were refused. Exit code 126 after 300 ms.") == 0);
+    player_early_exit_details(NK_HOST_ANDROID, 127, 300u, out, sizeof(out));
+    assert(strcmp(out, "The game didn't start. Exit code 127 after 300 ms.") == 0);
+    player_early_exit_details(NK_HOST_ANDROID, 1, 300u, out, sizeof(out));
+    assert(strcmp(out, "Exit code 1 after 300 ms.") == 0);
+    player_early_exit_details(NK_HOST_LINUX, 127, 300u, out, sizeof(out));
+    assert(strcmp(out, "Exit code 127 after 300 ms.") == 0);
+}
+
+#if defined(NK_PLAYER_STATE_TEST_SEAMS)
+static NkHostKind g_test_run_host;
+
+static NkHostKind test_run_host(void) { return g_test_run_host; }
+
+/* #4872: the card itself, for a run whose child ended after `elapsed_ms` with `exit_code`. */
+static void check_run_exit_card(PlayerApp *app, NkHostKind host, int exit_code,
+                                const char *boot_phase, uint64_t elapsed_ms, const char *error_code,
+                                const char *title, const char *details) {
+    char code[8];
+    snprintf(code, sizeof(code), "%d", exit_code);
+    memset(&app->last_error, 0, sizeof(app->last_error));
+    app->active_view = VIEW_LIBRARY;
+    set_environment_value("NK_REPEAT_LAUNCH_EXIT_CODE", code);
+    set_environment_value("NK_REPEAT_LAUNCH_BOOT_PHASE", boot_phase);
+    assert(player_app_launch_game(app, 0));
+    app->launch_time_ms = 1000u;
+    assert(nk_launch_wait(&app->launch_session, 10000) == exit_code);
+    g_test_run_host = host;
+    g_player_state_test_run_host = test_run_host;
+    assert(player_app_monitor_game_session(app, 1000u + elapsed_ms));
+    g_player_state_test_run_host = NULL;
+    assert(!app->is_game_running);
+    assert_session_released(&app->launch_session);
+    assert(app->active_view == VIEW_ERROR);
+    assert(strcmp(app->last_error.error_code, error_code) == 0);
+    assert(strcmp(app->last_error.title, title) == 0);
+    assert(strcmp(app->last_error.details, details) == 0);
+}
+#endif /* NK_PLAYER_STATE_TEST_SEAMS */
 
 /* #3781: a stray argument or an unknown option the launcher ignores is named in the Library's
  * notice and the log. A control or bidirectional character in it is shown as '?': an escape
@@ -19463,6 +19627,20 @@ static void test_homebrew_stop_cards_name_their_limit(void) {
     assert(strcmp(app->last_error.stop_boundary, "window-unavailable") == 0);
     assert(app->last_error.retry == PLAYER_ERROR_RETRY_RESTART_GAME);
     assert(player_error_offers_report(&app->last_error));
+
+    /* #4872: where Android says it has no Vulkan 1.1 the same stop names that. Only Android's own
+       "no" counts: no answer says nothing, and no other system is asked. */
+    assert(player_vulkan_missing(NK_HOST_ANDROID, "0"));
+    assert(!player_vulkan_missing(NK_HOST_ANDROID, "1"));
+    assert(!player_vulkan_missing(NK_HOST_ANDROID, ""));
+    assert(!player_vulkan_missing(NK_HOST_ANDROID, NULL));
+    assert(!player_vulkan_missing(NK_HOST_LINUX, "0"));
+    app->vulkan_missing = true;
+    player_app_set_game_stop_error(app, "RUNTIME_SEMANTIC_BOUNDARY", "window-unavailable", 0u,
+                                   2, 300u, "ULUS10041", NULL);
+    assert(strcmp(app->last_error.message,
+                  "This device can't run games yet: it needs Vulkan 1.1.") == 0);
+    assert(strcmp(app->last_error.stop_boundary, "window-unavailable") == 0);
     free(app);
 }
 
@@ -20843,12 +21021,15 @@ static void test_setup_text_by_host(void) {
         NkHostKind host = hosts[i];
         PlayerPsnPackage package = {0};
         PlayerPreflightCheck check = {0};
-        ok &= setup_text_matches(host, player_stage_extraction_text(host, NK_ERROR_IO),
+        ok &= setup_text_matches(host, player_stage_extraction_text(host, NK_DEVICE_UNKNOWN, NK_ERROR_IO),
             NK_UI_EN_WIZARD_STORAGE_IO, NK_UI_EN_WIZARD_STORAGE_IO_DEVICE);
-        ok &= setup_text_matches(host, player_stage_extraction_text(host, NK_ERROR_OUT_OF_MEMORY),
+        ok &= setup_text_matches(host, player_stage_extraction_text(host, NK_DEVICE_UNKNOWN, NK_ERROR_OUT_OF_MEMORY),
             "[STAGE_MEMORY] The computer ran out of memory while setting up the game. "
             "Close other programs and try again.",
             "[STAGE_MEMORY] This device ran out of memory during setup. Close other apps and try again.");
+        /* #5109: a handheld is called a device on every system. */
+        ok &= strcmp(player_stage_extraction_text(host, NK_DEVICE_HANDHELD, NK_ERROR_OUT_OF_MEMORY),
+                     NK_UI_EN_WIZARD_MEMORY_DEVICE) == 0;
 
         strcpy(check.code, "RUNTIME_PACKAGE");
         check.status = PREFLIGHT_MISSING;
@@ -21138,6 +21319,27 @@ static void test_psn_package_imports_as_its_iso(void) {
 #endif
         free(package_bytes);
     }
+
+#if defined(NK_PLAYER_STATE_TEST_SEAMS)
+    /* #4922: a package that has gone since it was checked. A PC names its drive; an Android
+       device has none to connect. Failing before: both said to check the drive. */
+    {
+        const NkHostKind host = nk_platform_host_kind();
+        PlayerPsnPackage gone = package;
+        gone.pbp_path[strlen(gone.pbp_path) - 1u] = 'X'; /* no such file */
+        assert(nk_platform_path_missing(gone.pbp_path));
+        assert(!player_psn_package_convert(&gone, NULL, code, sizeof(code), message,
+                                           sizeof(message)));
+        assert(strcmp(code, "DISC_IMAGE_READ_FAILED") == 0);
+        assert(strstr(message, "Check that the drive it is on is connected") != NULL);
+        nk_platform_test_set_host_kind(NK_HOST_ANDROID);
+        assert(!player_psn_package_convert(&gone, NULL, code, sizeof(code), message,
+                                           sizeof(message)));
+        nk_platform_test_set_host_kind(host);
+        assert(strcmp(code, "DISC_IMAGE_READ_FAILED") == 0);
+        assert(strcmp(message, NK_UI_EN_WIZARD_PSN_UNREADABLE_DEVICE) == 0);
+    }
+#endif
 
     /* A package this account may not read is refused as access denied, not as a drive that
        may be gone (review of #2779). The permissions are taken away and given back through
@@ -29605,7 +29807,22 @@ static void test_content_uri_bounds(void) {
 
     options.max_bytes = 2;
     assert(!test_content_uri_copy(dir, "Too big.iso", &stream, &options, path, sha, error));
-    assert(strstr(error, "supported import limit"));
+    assert(strcmp(error, "That file is over 2 bytes. Nakagawa can't copy files that big. "
+                         "Choose a smaller one.") == 0);
+    /* #4872: a size the provider gives is refused before a byte is read, and the card names the
+       limit from the import's own maximum.
+       Failing before: "larger than the supported import limit", with no number. */
+    static const struct { uint64_t max; const char *limit; } limits[] = {
+        {2ULL << 30, "over 2 GB."}, {64ULL << 20, "over 64 MB."},
+        {1536ULL << 20, "over 1536 MB."}, {2560ULL << 10, "over 2.50 MB."},
+    };
+    for (size_t i = 0; i < sizeof(limits) / sizeof(limits[0]); ++i) {
+        PlayerStageImportOptions known = { .max_bytes = limits[i].max,
+                                           .expected_bytes = (int64_t)limits[i].max + 1 };
+        stream.pos = 0;
+        assert(!test_content_uri_copy(dir, "Known.iso", &stream, &known, path, sha, error));
+        assert(stream.pos == 0 && strstr(error, limits[i].limit) && strstr(error, "Choose a smaller"));
+    }
     stream.pos = stream.len;
     assert(!test_content_uri_copy(dir, "Empty.iso", &stream, &options, path, sha, error));
     assert(strstr(error, "empty"));
@@ -30949,10 +31166,12 @@ static void test_android_file_job(void) {
     assert(!player_android_file_run(&job, error, sizeof(error)));
     assert(error[0] != '\0' && test_android_file_left_over(dest) == 0u);
 
-    /* A file over the size cap is refused before the unpacker is called. */
+    /* A file over the size cap is refused before the unpacker is called. A game's export has one
+       size, so no smaller file is asked for (#4872). */
     memset(&t, 0, sizeof(t));
     t.claim_bytes = (int64_t)NK_ANDROID_FILE_MAX_BYTES + 1;
     assert(!player_android_file_run(&job, error, sizeof(error)));
+    assert(strcmp(error, "This file is too large for the app to read.") == 0);
     assert(t.unpack_calls == 0u && error[0] != '\0' && test_android_file_left_over(dest) == 0u);
 
     /* A job cancelled before it starts copies and unpacks nothing. */
@@ -31446,6 +31665,162 @@ static void memstick_stock_request_choices(const char *root, const NkGameEntry *
     free(app);
 }
 
+#if !defined(_WIN32) && !defined(_WIN64)
+/* #5952: Stop counted a game's program as ended although it still ran, and gave the stick free.
+   Failing before: is_game_running is false right after the stop, and the owner's name is gone
+   from the refusal. A real program outlives the stop here; the stick's own lock says when the
+   stick is free. `next` is another game's prepared session. */
+static void memstick_stop_outlived(PlayerApp *app, NkLaunchSession *next,
+                                   const NkMemstickPaths *paths, const char *root) {
+    char release[NK_MAX_PATH + 32], ready[NK_MAX_PATH + 40];
+    snprintf(release, sizeof(release), "%s/outlive-stop", root);
+    snprintf(ready, sizeof(ready), "%s.ready", release);
+    native_test_set_env("NK_REPEAT_LAUNCH_OUTLIVE_STOP", release);
+    native_test_set_env("NK_REPEAT_LAUNCH_EXIT_CODE", "7");
+    memset(&app->last_error, 0, sizeof(app->last_error));
+    app->active_view = VIEW_LIBRARY;
+    assert(player_app_launch_game(app, 0));
+    native_test_set_env("NK_REPEAT_LAUNCH_OUTLIVE_STOP", "");
+    native_test_set_env("NK_REPEAT_LAUNCH_EXIT_CODE", "0");
+    for (int i = 0; i < 400 && nk_platform_path_missing(ready); ++i) memstick_pause();
+    assert(!nk_platform_path_missing(ready));
+    const pid_t pid = (pid_t)app->launch_session.process.process_id;
+    char events[NK_MAX_PATH];
+    snprintf(events, sizeof(events), "%s", app->boot_event_file_path);
+    assert(!player_app_game_stopping(app));
+    assert(player_app_close_decision(app, false) == PLAYER_CLOSE_CONFIRM_REQUIRED);
+
+    player_app_stop_game(app);
+    assert(kill(pid, 0) == 0);
+    assert(app->is_game_running && player_app_game_stopping(app));
+    assert(app->launch_session.is_running && app->launch_session.stop_pending);
+    assert(app->launch_session.process.process_id == (int)pid);
+    assert(app->launch_session.shared_stick_lock.held);
+    assert(!nk_platform_path_missing(events));
+
+    /* The launcher closes without a question and without a second wait. */
+    assert(player_app_close_decision(app, false) == PLAYER_CLOSE_QUIT);
+    struct timespec before, after;
+    assert(clock_gettime(CLOCK_MONOTONIC, &before) == 0);
+    player_app_stop_game(app);
+    assert(!player_app_monitor_game_session(app, 1000000u));
+    assert(clock_gettime(CLOCK_MONOTONIC, &after) == 0);
+    assert(after.tv_sec - before.tv_sec < 2);
+    assert(player_app_game_stopping(app));
+
+    /* Another game: not taken by the launcher, and refused by the stick itself. */
+    NkFileLock lock;
+    assert(!nk_platform_file_lock_acquire(&lock, paths->lock, 0u));
+    assert(nk_launch_start(next) != NK_OK);
+    assert(strstr(next->last_error, "STICK_IN_USE: "));
+    app->request_launch = true;
+    app->request_launch_index = 0;
+    assert(player_app_take_launch_request(app, false) == -1);
+
+    /* Restore, Bring in, Remove and Factory reset: a running game's own reasons. */
+    NkMemstickPlanUnit unit;
+    memset(&unit, 0, sizeof(unit));
+    const char *saves_blocker = player_app_saves_blocker(app, 0);
+    const char *removal_blocker = player_app_removal_blocker(app, 0);
+    assert(saves_blocker && strstr(saves_blocker, "Stop the game first"));
+    assert(removal_blocker && strstr(removal_blocker, "Stop the game first"));
+    assert(player_app_bring_in(app, 0, &unit) == NK_MEMSTICK_COLLISION_STICK_IN_USE);
+    assert(!player_app_factory_reset(app, "20261224-000000"));
+    assert(strcmp(app->last_error.error_code, "FACTORY_RESET_BUSY") == 0);
+    assert(!nk_platform_path_missing(paths->stick));
+    memset(&app->last_error, 0, sizeof(app->last_error));
+    app->active_view = VIEW_LIBRARY;
+
+    write_text_file(release, "end");
+    bool ended = false;
+    for (int i = 0; i < 400 && !ended; ++i) {
+        ended = player_app_monitor_game_session(app, 1000100u + (uint64_t)i);
+        if (!ended) memstick_pause();
+    }
+    assert(ended && !app->is_game_running && !player_app_game_stopping(app));
+    assert(!app->launch_session.is_running && !app->launch_session.stop_pending);
+    assert(!app->launch_session.shared_stick_lock.held);
+    assert(app->launch_session.process.native_handle == NULL);
+    /* The real end's code; a stop the player asked for is no crash, whatever the code. */
+    assert(app->launch_session.exit_code == 7);
+    assert(dev_log_contains(app, "stopped game ended with code 7"));
+    assert(!app->last_error.error_code[0] && app->active_view == VIEW_LIBRARY);
+    assert(nk_platform_path_missing(events));   /* kept in the logs folder, once it was whole */
+    errno = 0;
+    assert(kill(pid, 0) != 0 && errno == ESRCH);
+    assert(nk_platform_path_missing(paths->owner));
+    assert(!player_app_saves_blocker(app, 0) && !player_app_removal_blocker(app, 0));
+
+    assert(nk_launch_start(next) == NK_OK && next->shared_stick_lock.held);
+    /* The first game's session gave the stick back once: it cannot take the next one's. */
+    player_app_stop_game(app);
+    nk_launch_stop(&app->launch_session);
+    assert(next->shared_stick_lock.held && !nk_platform_path_missing(paths->owner));
+    assert(nk_launch_wait(next, 10000) == 0 && !next->shared_stick_lock.held);
+    nk_launch_stop(next);
+    assert(nk_remove_utf8(release) == 0 && nk_remove_utf8(ready) == 0);
+    puts("[PLAYER_STATE_TEST] a stop its program outlives keeps the stick in use PASS");
+}
+
+/* #5952: a stop with a card (a stall, the 15 s start limit) whose program outlives it shows the
+   card at the real end, with the first stop's reason and details, whatever is asked meanwhile. */
+static void memstick_stop_card_outlived(PlayerApp *app, const char *root, bool stalled) {
+    char release[NK_MAX_PATH + 32], ready[NK_MAX_PATH + 40];
+    snprintf(release, sizeof(release), "%s/outlive-card", root);
+    snprintf(ready, sizeof(ready), "%s.ready", release);
+    native_test_set_env("NK_REPEAT_LAUNCH_OUTLIVE_STOP", release);
+    native_test_set_env("NK_REPEAT_LAUNCH_EXIT_CODE", "7");
+    memset(&app->last_error, 0, sizeof(app->last_error));
+    app->active_view = VIEW_LIBRARY;
+    assert(player_app_launch_game(app, 0));
+    native_test_set_env("NK_REPEAT_LAUNCH_OUTLIVE_STOP", "");
+    native_test_set_env("NK_REPEAT_LAUNCH_EXIT_CODE", "0");
+    assert(!player_app_game_stopping(app));   /* the stop before this one has left nothing */
+    for (int i = 0; i < 400 && nk_platform_path_missing(ready); ++i) memstick_pause();
+    assert(!nk_platform_path_missing(ready));
+
+    app->launch_time_ms = 20000u;
+    if (stalled) {
+        assert(append_runtime_event(app->boot_event_file_path, "BOOT_EVENT phase=stalled observation=no_new_flip "
+            "no_frame_vblanks=1800 seconds=30 ready=1 delay=2 wait=3 spin=4\n"));
+        assert(!player_app_monitor_game_session(app, 50000u));
+        assert(app->stalled_game_notice_visible);
+        player_app_stop_stalled_game(app);
+    } else {
+        assert(!player_app_monitor_game_session(app, 35000u));
+    }
+    assert(player_app_game_stopping(app) && !app->last_error.error_code[0]);
+    assert(!app->stalled_game_notice_visible);
+
+    /* What it still writes opens no window and no notice; a second Stop keeps the reason. */
+    assert(append_runtime_event(app->boot_event_file_path, "BOOT_EVENT phase=window_ready backend=synthetic\n"));
+    assert(append_runtime_event(app->boot_event_file_path, "BOOT_EVENT phase=stalled observation=no_new_flip "
+        "no_frame_vblanks=2400 seconds=40 ready=5 delay=6 wait=7 spin=8\n"));
+    assert(!player_app_child_window_ready(app) && !app->stalled_game_notice_visible);
+    player_app_stop_game(app);
+    assert(player_app_game_stopping(app) && !app->last_error.error_code[0]);
+    assert(app->active_view == VIEW_LIBRARY);
+
+    write_text_file(release, "end");
+    bool ended = false;
+    for (int i = 0; i < 400 && !ended; ++i) {
+        ended = player_app_monitor_game_session(app, 60000u + (uint64_t)i);
+        if (!ended) memstick_pause();
+    }
+    assert(ended && !app->is_game_running && !player_app_game_stopping(app));
+    assert(app->active_view == VIEW_ERROR);
+    assert(strcmp(app->last_error.error_code,
+                  stalled ? "RUNTIME_NO_NEW_FRAMES" : "RUNTIME_START_TIMEOUT") == 0);
+    assert(strstr(app->last_error.details,
+                  stalled ? "no_frame_vblanks=1800 seconds=30" : "15000 ms"));
+    memset(&app->last_error, 0, sizeof(app->last_error));
+    app->active_view = VIEW_LIBRARY;
+    assert(nk_remove_utf8(release) == 0 && nk_remove_utf8(ready) == 0);
+    printf("[PLAYER_STATE_TEST] the %s card waits for the program's end PASS\n",
+           stalled ? "stall" : "start limit");
+}
+#endif
+
 static void test_memstick_stock_entry(const char *self) {
     native_test_create_root("memstick-stock-entry");
     native_test_isolate_user_data_roots();
@@ -31830,6 +32205,16 @@ static void test_memstick_stock_entry(const char *self) {
         memstick_old_files_unchanged(old, 4u);
         assert(run_log_contains(old[0].path, "first save"));
     }
+
+#if !defined(_WIN32) && !defined(_WIN64)
+    memstick_stock_prepare(&second, &game, root);
+    memstick_stop_outlived(app, &second, &paths, root);
+    memstick_stop_card_outlived(app, root, true);
+    memstick_stop_card_outlived(app, root, false);
+#else
+    puts("[PLAYER_STATE_TEST] a stop its program outlives: NOT_RUN (Windows ends every program it "
+         "is asked to)");
+#endif
 
     /* Start without these saves is reversible: once the left-out folder holds a save that can
        be read, Bring In offers it. */
@@ -34803,6 +35188,8 @@ int main(int argc, char **argv) {
     test_library_notices_all_fit();
     test_single_instance_per_data_folder();
     test_disc_picker_failure_shows_a_card();
+    test_save_copy_failure_names_its_check();
+    test_early_exit_details_name_android_codes();
     test_ignored_argument_text_is_shown_visibly();
     test_second_start_says_what_it_did_not_do();
     test_build_identity_matches_the_python_digest();
@@ -37284,16 +37671,21 @@ int main(int argc, char **argv) {
         assert(psp_app->wizard.font_message_kind == PLAYER_NOTE_WARNING);
         /* #4034: Android cannot see a PSP connected by USB, so its words name no PC and no USB
            and send the user to Choose font files; every PC keeps the USB route. */
-        assert(strstr(player_psp_fonts_not_found_text(NK_HOST_ANDROID), "this device") != NULL);
-        assert(strstr(player_psp_fonts_not_found_text(NK_HOST_ANDROID), "Choose font files") !=
+        assert(strstr(player_psp_fonts_not_found_text(NK_HOST_ANDROID, NK_DEVICE_UNKNOWN), "this device") != NULL);
+        assert(strstr(player_psp_fonts_not_found_text(NK_HOST_ANDROID, NK_DEVICE_UNKNOWN), "Choose font files") !=
                NULL);
-        assert(strstr(player_psp_fonts_not_found_text(NK_HOST_ANDROID), "PC") == NULL);
-        assert(strstr(player_psp_fonts_not_found_text(NK_HOST_ANDROID), "USB") == NULL);
-        assert(strstr(player_psp_fonts_not_found_text(NK_HOST_WINDOWS), "by USB") != NULL);
-        assert(strstr(player_psp_fonts_not_found_text(NK_HOST_LINUX), "by USB") != NULL);
-        assert(strstr(player_psp_fonts_not_found_text(NK_HOST_MACOS), "by USB") != NULL);
+        assert(strstr(player_psp_fonts_not_found_text(NK_HOST_ANDROID, NK_DEVICE_UNKNOWN), "PC") == NULL);
+        assert(strstr(player_psp_fonts_not_found_text(NK_HOST_ANDROID, NK_DEVICE_UNKNOWN), "USB") == NULL);
+        assert(strstr(player_psp_fonts_not_found_text(NK_HOST_WINDOWS, NK_DEVICE_UNKNOWN), "by USB") != NULL);
+        assert(strstr(player_psp_fonts_not_found_text(NK_HOST_LINUX, NK_DEVICE_UNKNOWN), "by USB") != NULL);
+        assert(strstr(player_psp_fonts_not_found_text(NK_HOST_MACOS, NK_DEVICE_UNKNOWN), "by USB") != NULL);
+        /* #5109: a handheld still looks for a PSP by USB, but it is not called a PC. */
+        const char *deck = player_psp_fonts_not_found_text(NK_HOST_LINUX, NK_DEVICE_HANDHELD);
+        assert(strstr(deck, "this device's drives") != NULL && strstr(deck, "by USB") != NULL &&
+               strstr(deck, "PC") == NULL);
         assert(strcmp(psp_app->wizard.font_message,
-                      player_psp_fonts_not_found_text(nk_platform_host_kind())) == 0);
+                      player_psp_fonts_not_found_text(nk_platform_host_kind(),
+                                                      nk_platform_device_form())) == 0);
 
         /* The message names the storage and the drive's own name, never the folder's path: a
            Linux mount point such as /media/<user>/<drive> holds the user's name (#1630). */
@@ -40377,6 +40769,42 @@ int main(int argc, char **argv) {
             test_achievement_badges_two_games_in_one_run();
             test_achievement_badge_cache();
 
+            /* #5729: why one start earns nothing is shown while it starts and runs, and goes when
+               that game ends or never starts. The account's line is under it all along. */
+            for (int reason = 0; reason < 3; reason++) {
+                memset(&block_work, 0, sizeof(block_work));
+                player_app_settings_init_default(&block_work.settings);
+                if (reason == 0) {
+                    snprintf(block_work.game.disc_id, sizeof(block_work.game.disc_id), "UCUS98701");
+                } else if (reason == 1) {
+                    block_work.settings.cheats = true;
+                } else {
+                    snprintf(block_work.game.enhancement_package_id,
+                             sizeof(block_work.game.enhancement_package_id), "synthetic-60");
+                }
+                const char *why = player_launch_achievements_block(&block_work);
+                assert(why != NULL);
+                for (int runs = 0; runs < 2; runs++) {
+                    player_app_init(s_app2);
+                    snprintf(s_app2->achievements_status, sizeof(s_app2->achievements_status),
+                             "Signed in.");
+                    player_app_set_achievements_start_status(s_app2, why);
+                    s_app2->launch_pending = true;
+                    player_app_achievements_start_over(s_app2);
+                    assert(strcmp(player_app_achievements_status_line(s_app2), why) == 0);
+                    s_app2->launch_pending = false;
+                    if (runs) {
+                        s_app2->is_game_running = true;
+                        player_app_achievements_start_over(s_app2);
+                        assert(strcmp(player_app_achievements_status_line(s_app2), why) == 0);
+                        player_app_stop_game(s_app2);
+                        assert(!s_app2->is_game_running);
+                    }
+                    player_app_achievements_start_over(s_app2);
+                    assert(strcmp(player_app_achievements_status_line(s_app2), "Signed in.") == 0);
+                }
+            }
+
             player_app_init(s_app2);
             assert(player_app_achievements_block(s_app2, -1) == NULL);
             s_app2->game_count = 2;
@@ -42275,6 +42703,29 @@ int main(int argc, char **argv) {
         /* The same seam appending only window_ready is still a premature exit. */
         short_exit_run(rep, "0", "", 0, 8000u, append_window_ready_after_live_read);
         assert(strcmp(rep->last_error.error_code, "RUNTIME_PREMATURE_EXIT") == 0);
+
+        /* #4872: Android's two codes for a title that never ran are a failed start with their
+           meaning in the details, however long its process took to give them.
+           Failing before: from 500 ms on, "Game closed unexpectedly" and the bare number. */
+        static const struct { int code; uint64_t ms; const char *details; } failed_starts[] = {
+            {126, 499u, "The game's files were refused. Exit code 126 after 499 ms."},
+            {126, 900u, "The game's files were refused. Exit code 126 after 900 ms."},
+            {127, 499u, "The game didn't start. Exit code 127 after 499 ms."},
+            {127, 500u, "The game didn't start. Exit code 127 after 500 ms."},
+            {127, 20000u, "The game didn't start. Exit code 127 after 20000 ms."},
+        };
+        for (size_t i = 0u; i < sizeof(failed_starts) / sizeof(failed_starts[0]); ++i) {
+            check_run_exit_card(rep, NK_HOST_ANDROID, failed_starts[i].code, "",
+                                failed_starts[i].ms, "RUNTIME_PREMATURE_EXIT",
+                                "Game couldn't start", failed_starts[i].details);
+        }
+        /* A runtime that ran, another code and another system keep the ordinary card. */
+        check_run_exit_card(rep, NK_HOST_ANDROID, 127, "window_ready", 900u, "RUNTIME_ERROR_EXIT",
+                            "Game closed unexpectedly", "Exit code 127 after 900 ms.");
+        check_run_exit_card(rep, NK_HOST_ANDROID, 1, "", 900u, "RUNTIME_ERROR_EXIT",
+                            "Game closed unexpectedly", "Exit code 1 after 900 ms.");
+        check_run_exit_card(rep, NK_HOST_LINUX, 127, "", 900u, "RUNTIME_ERROR_EXIT",
+                            "Game closed unexpectedly", "Exit code 127 after 900 ms.");
 #endif /* NK_PLAYER_STATE_TEST_SEAMS */
         set_environment_value("NK_REPEAT_LAUNCH_EXIT_CODE", "0");
         set_environment_value("NK_REPEAT_LAUNCH_BOOT_PHASE", "");

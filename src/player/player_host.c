@@ -246,12 +246,18 @@ PlayerSaveSelection player_host_save_folder(uint64_t request, PlayerSaveOperatio
         if (!answer) {
             result = PLAYER_SAVE_PENDING;
         } else {
-            /* Only ASCII status words or an app-private path with an ASCII save name. */
+            /* Only ASCII status words, "unreadable:<check>" among them, or an app-private path
+               with an ASCII save name. */
             const char *text = (*env)->GetStringUTFChars(env, answer, NULL);
             if (text) {
                 if (strcmp(text, "cancelled") == 0) result = PLAYER_SAVE_CANCELLED;
                 else if (strcmp(text, "unavailable") != 0) {
+                    const char *check = strchr(text, ':');
                     result = PLAYER_SAVE_UNREADABLE;
+                    if (path && capacity) {
+                        (void)snprintf(path, capacity, "%s",
+                                       text[0] != '/' && check ? check + 1 : "");
+                    }
                     if (text[0] == '/' && path && strlen(text) < capacity) {
                         (void)snprintf(path, capacity, "%s", text);
                         result = PLAYER_SAVE_PREPARED;

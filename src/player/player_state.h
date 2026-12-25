@@ -1294,6 +1294,15 @@ typedef struct {
 typedef struct PlayerApp PlayerApp;
 #endif
 
+/* What stopped the running game: the player's own Stop, or a notice or limit with a card. */
+typedef enum {
+    PLAYER_GAME_STOP_NONE = 0,
+    PLAYER_GAME_STOP_REQUESTED,
+    PLAYER_GAME_STOP_NO_NEW_FRAMES,
+    PLAYER_GAME_STOP_NO_PICTURE,
+    PLAYER_GAME_STOP_START_TIMEOUT
+} PlayerGameStop;
+
 typedef enum {
     PLAYER_COVER_UNCHECKED = 0,
     PLAYER_COVER_CACHED,
@@ -1405,6 +1414,9 @@ struct PlayerApp {
     uint32_t achievements_unlocked;
     uint32_t achievements_points_unlocked;
     uint32_t achievements_points_total;
+    /* What one start has to say, such as why it earns nothing. It is shown in place of
+       achievements_status, which stays the account's, and goes when that start is over (#5729). */
+    char achievements_start_status[192];
 
     /* Native core state */
     NkLibrary library;
@@ -1429,6 +1441,11 @@ struct PlayerApp {
     GameRecord showcase_games[MAX_SHOWCASE_GAMES];
     int showcase_count;
     bool is_game_running;
+    /* Why the running game was stopped, while its program still ends (player_app_game_stopping),
+       and what its card says once it is gone. NONE otherwise. */
+    PlayerGameStop game_stop;
+    char game_stop_details[384];
+    uint64_t game_stop_elapsed_ms;
     /* Online play (#1139): the server the consent card names while it is open, and the
        page's last notice (what changed and when it applies), empty when none. */
     char online_play_card_server[NK_ADHOC_SERVER_MAX_LEN + 1u];
@@ -1679,6 +1696,7 @@ struct PlayerApp {
      * player wrote it), or an empty string. Shown on the Library screen. */
     char library_notice[192];
     bool save_backup_failed;   /* one library notice for the latest launch */
+    bool vulkan_missing;       /* Android says it has no Vulkan 1.1 (player_vulkan_missing) */
     /* The earlier data folders of a Linux or macOS install are in use and the new one exists too
      * (#324, nk_data_layout_notice): both named, for the whole run, or an empty string. Shown on
      * the Library screen. */
@@ -2069,6 +2087,9 @@ extern void (*g_player_state_test_after_live_read)(PlayerApp *app);
 /* Test seam: the first move's step callback of a start whose caller sets none (a start
    through player_app_launch_game), so a test can change an old folder during the copy. */
 extern bool (*g_player_state_test_stick_move_step)(void *context, size_t done, size_t total);
+/* Test seam: the host whose exit codes a finished run's card reads, so a test can end a game as
+   Android's title process does. */
+extern NkHostKind (*g_player_state_test_run_host)(void);
 #endif
 
 #if defined(NK_SAVES_TEST_SEAMS)
@@ -2404,6 +2425,14 @@ const char *player_plain_reason(const char *text);
 /* What a runtime stop boundary needed, in plain words ("ad hoc wireless play",
    "a processor feature", ...); "a system feature" for an unknown name. */
 const char *player_runtime_stop_feature(const char *boundary);
+/* True when Android answered that it has no Vulkan 1.1, which every game needs there (#4872).
+   `answer` is NK_ANDROID_VULKAN_1_1 from the launcher: "1", "0", or empty or NULL when the device
+   gave no answer, which says nothing. */
+bool player_vulkan_missing(NkHostKind host, const char *answer);
+/* The details of a game that ended while it started: its exit code, and on Android what the
+   title's process meant by it (EXIT_REFUSED and EXIT_NOT_STARTED in TitleActivity.java). */
+void player_early_exit_details(NkHostKind host, int exit_code, uint64_t elapsed_ms, char *out,
+                               size_t out_size);
 /* The cards for a game that ended on its own: RUNTIME_SEMANTIC_BOUNDARY (the
    runtime stopped at a named boundary, tracked by issue when non-zero),
    RUNTIME_PREMATURE_EXIT, RUNTIME_ERROR_EXIT, and RUNTIME_START_TIMEOUT (the
@@ -3100,7 +3129,12 @@ void player_app_next_boot_event_path(char *out, size_t out_size);
 void player_app_select_launch_game(const PlayerApp *app, const GameRecord *game,
                                    GameRecord *launch_game);
 bool player_app_launch_game(PlayerApp *app, int game_index);
+/* Stops the running game. Its program normally ends within the bounded wait; when it has not,
+ * the game still counts as running (is_game_running), player_app_game_stopping is true, and
+ * player_app_monitor_game_session ends the session once the program is gone (#5952). */
 void player_app_stop_game(PlayerApp *app);
+/* Whether the running game was stopped and its program has not ended yet. */
+bool player_app_game_stopping(const PlayerApp *app);
 /* Like Stop, returning the path actually kept for a command-line launch, or an empty string. */
 void player_app_stop_game_with_log(PlayerApp *app, char *path, size_t size);
 void player_app_stop_stalled_game(PlayerApp *app);
@@ -3322,11 +3356,14 @@ NkResult player_app_apply_input_profile_to_session(PlayerApp *app, const GameRec
  * Otherwise a child that exits before 500 ms of wall time, with a non-zero
  * code or before it presented its first frame (BOOT_EVENT phase=first_frame),
  * is reported through the structured RUNTIME_PREMATURE_EXIT error (a clean
- * exit 0 after the first frame is a short successful run, #306); a later
- * non-zero exit becomes
- * RUNTIME_ERROR_EXIT. A child still running PLAYER_GAME_START_TIMEOUT_MS
+ * exit 0 after the first frame is a short successful run, #306). On Android
+ * exit 126 or 127 without a boot event is that error at any time: the title's
+ * process ended before its runtime ran (#4872). Any other later non-zero exit
+ * becomes RUNTIME_ERROR_EXIT. A child still running PLAYER_GAME_START_TIMEOUT_MS
  * after launch without a boot event or a named stop never started: the
  * tick stops it, reports RUNTIME_START_TIMEOUT and returns true (#1290).
+ * After a stop whose program had not ended, the tick returns false until it has, then
+ * finishes that stop (its log and card) and returns true.
  * Either way the session's process handles are released and is_game_running
  * is false before returning, so a subsequent launch starts from clean state.
  * Pure state logic (no SDL): the caller supplies the clock so tests can drive
@@ -3470,6 +3507,10 @@ void player_app_pick_dropped(PlayerApp *app, PlayerPickKind kind, const char *wh
 /* The disc picker could not open (#5055): a card says so, with `reason` (SDL's error, or empty)
    in its details, and returns to the screen that asked. */
 void player_app_disc_picker_failed(PlayerApp *app, const char *reason);
+/* Add a save on Android copied no save (#4872): a card says which check refused it. `check` is the
+   launcher's word for it (SaveTree in LauncherActivity.java), named in the details too; an empty
+   or unknown one says that the save could not be read. */
+void player_app_save_copy_failed(PlayerApp *app, const char *check);
 /* A request began: whatever an older one left is dropped, and only `serial` may answer. True when
    a held reply was dropped by it (the caller reports that with player_app_pick_dropped). */
 bool player_pick_reply_begin(PlayerPickReply *reply, unsigned serial);
@@ -3632,7 +3673,7 @@ bool player_app_fonts_import_from_psp_roots(PlayerApp *app, const char *const *r
 /* What that import says when it finds no PSP, in the host's words: a PC is told to connect
    its PSP by USB; Android, which cannot read a USB drive's mount points, is told to copy the
    .pgf files to the device and choose them, and no PC is named (#4034). */
-const char *player_psp_fonts_not_found_text(NkHostKind host);
+const char *player_psp_fonts_not_found_text(NkHostKind host, NkDeviceForm form);
 bool player_app_fonts_remove_imports(PlayerApp *app);
 /* Remove imported fonts asks first (#5592): the question, whether it is up, and its answer. Only
    an answer of true removes the fonts. */
@@ -4095,6 +4136,12 @@ void player_app_close_achievements_sign_in(PlayerApp *app);
  * player_launch_achievements_block for the launch about to start. */
 const char *player_app_achievements_block(const PlayerApp *app, int game_index);
 const char *player_launch_achievements_block(const PlayerLaunchWork *work);
+/* The status line's two kinds (#5729): what the current start says (NULL: nothing any more), and
+ * the line to show, which is the start's while it has one and the account's otherwise. */
+void player_app_set_achievements_start_status(PlayerApp *app, const char *text);
+const char *player_app_achievements_status_line(const PlayerApp *app);
+/* Each frame: with no game running or starting, the start's line goes, however it ended. */
+void player_app_achievements_start_over(PlayerApp *app);
 /* Whether the reason is the game itself (#5659), so nothing the user does would load a set. */
 bool player_app_achievements_unsupported(const PlayerApp *app, int game_index);
 /* How long no saved unlock is looked at after a look for such games (#5693). None, so the next

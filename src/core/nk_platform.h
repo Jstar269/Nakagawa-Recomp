@@ -813,6 +813,9 @@ typedef struct {
        child and a title is another app process: the process calls below take this handle
        down the fork/exec route instead of the title route. False everywhere else. */
     bool tool_child;
+    /* Set by nk_platform_terminate_process for an Android title, whose process may not exist
+       yet: every later look at it ends it, or keeps it from starting. False everywhere else. */
+    bool stop_requested;
 } NkProcessHandle;
 
 /* What the OS error a refused process start carries says about the refusal.
@@ -970,7 +973,8 @@ bool nk_platform_bring_process_window_to_front(const NkProcessHandle *process);
    and reaps the child (up to about 3 s). Win32 terminates its job and the process and waits
    up to NK_PLATFORM_TERMINATE_WAIT_MS. On both, is_active stays true when it had not ended
    by then, and the handle stays valid for a later nk_platform_is_process_running. The
-   caller's thread blocks for that wait. */
+   caller's thread blocks for that wait. An Android title gets SIGKILL and up to 1 s; one whose
+   process does not exist yet is told not to start, and counts as ended only once it is. */
 #define NK_PLATFORM_TERMINATE_WAIT_MS 2000
 void nk_platform_terminate_process(NkProcessHandle *process);
 void nk_platform_close_process(NkProcessHandle *process);
@@ -997,6 +1001,11 @@ typedef enum {
 } NkHostKind;
 
 NkHostKind nk_platform_host_kind(void);
+#if defined(NK_PLAYER_STATE_TEST_SEAMS) || defined(NK_PLAYER_UI_REGRESSION_TEST)
+/* Test builds only: nk_platform_host_kind answers `host` from now on, so that a test on a PC
+   runs the player's own callers as on an Android device (#4922). Nothing else changes host. */
+void nk_platform_test_set_host_kind(NkHostKind host);
+#endif
 
 /* Whether nobody can write to this folder because its file system is read-only, rather than
    for want of permission: true for /usr on a Linux system that is updated as one image, where
@@ -1075,6 +1084,18 @@ static inline const char *nk_device_form_name(int form) {
 }
 
 NkDeviceForm nk_platform_device_form(void);
+
+/* This is a desktop computer, so words for the person say "this PC"; on any other device they
+   say "this device" (#5109). NK_DEVICE_UNKNOWN goes by the host alone, as before. For wording
+   only: whether this host can build games or take a dropped file is a question of the host. */
+static inline bool nk_device_is_pc(NkHostKind host, NkDeviceForm form) {
+    return host != NK_HOST_ANDROID && (form == NK_DEVICE_UNKNOWN || form == NK_DEVICE_DESKTOP);
+}
+
+/* The one word for this machine inside a sentence: "PC" or "device". */
+static inline const char *nk_device_word(NkHostKind host, NkDeviceForm form) {
+    return nk_device_is_pc(host, form) ? "PC" : "device";
+}
 
 /* Linux Steam integration: discover the common per-user Steam root and conservatively check
    `$HOME/.steam/steam.pid`. The supplied account check distinguishes usable roots from ones

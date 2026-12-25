@@ -220,7 +220,8 @@ typedef struct {
        so no game ever runs on the shared stick unheld. */
     bool shared_stick_deferred;
     /* <saves>/.nakagawa-stick.lock, held from nk_launch_start until nk_launch_is_running,
-       nk_launch_wait_status or nk_launch_stop sees the child end, and dropped on every start
+       nk_launch_wait_status or nk_launch_stop sees the child end (a stop alone does not free
+       it: stop_pending), and dropped on every start
        failure. On POSIX desktop the child also holds it (nk_platform_spawn_locked_process). */
     NkFileLock shared_stick_lock;
     /* The player's version, recorded as written_by when the first move writes the layout
@@ -291,6 +292,10 @@ typedef struct {
     /* Live process tracking */
     NkProcessHandle process;
     bool is_running;
+    /* nk_launch_stop asked the program to end and it had not ended after the terminate
+       wait: is_running stays true, and the process handle and the stick lock are kept, until
+       nk_launch_is_running or nk_launch_wait_status sees the end. */
+    bool stop_pending;
     int exit_code;
     /* Exact launch-mode evidence recorded while nk_launch_start builds argv. */
     bool argv_has_gui;
@@ -531,7 +536,11 @@ int nk_launch_wait(NkLaunchSession *session, int timeout_ms);
  * leaves the session running and the caller's to wait on again or stop. */
 int nk_launch_wait_status(NkLaunchSession *session, int timeout_ms, bool *timed_out);
 
-/* Terminate child process cleanly if running */
+/* Ends the child if it runs and releases the session: its exit code is recorded, its handles
+ * are closed and the stick is given back. A child that has not ended after the bounded
+ * terminate wait (nk_platform_terminate_process) keeps all three and sets stop_pending: poll
+ * nk_launch_is_running until it is gone, then call this again to close the handles. A call
+ * while the stop is pending never waits. */
 void nk_launch_stop(NkLaunchSession *session);
 
 /* Keep a finished run's output after its session ends (#1303). The boot-event

@@ -832,6 +832,7 @@ PlayerUiNk *player_ui_nk_create(SDL_Renderer *renderer, SDL_Window *window, Play
     }
 #endif
     nk_ui_sdl_input_init(&player->input);
+    player->input.input.pad_first = nk_platform_device_form() == NK_DEVICE_HANDHELD;
     player_ui_version_line(NK_PLAYER_VERSION, (long long)NK_PLAYER_BUILD_EPOCH,
                            player->version_line, sizeof(player->version_line));
     {
@@ -1086,6 +1087,7 @@ static PlayerUiAction player_ui_render_wizard(PlayerUiNk *player, PlayerApp *app
     char size[48];
     memset(&model, 0, sizeof(model));
     model.host = nk_platform_host_kind();
+    model.form = nk_platform_device_form();
     model.build_unavailable = !title_page_can_build_here(model.host);
     model.step = (int)app->wizard.step;
     model.logical_width = scale.logical_w;
@@ -1713,6 +1715,7 @@ static PlayerUiAction player_ui_render_settings(PlayerUiNk *player, PlayerApp *a
     PlayerUiSettingsModel model;
     memset(&model, 0, sizeof(model));
     model.host = nk_platform_host_kind();
+    model.form = nk_platform_device_form();
     /* Settings > Online and developer builds its Discord status row from these (#4896); they
        are set for every page, not only Updates. */
     model.discord_presence = app->settings.discord_presence;
@@ -1954,7 +1957,8 @@ static PlayerUiAction player_ui_render_settings(PlayerUiNk *player, PlayerApp *a
     model.achievements_available = app->achievements_store_available;
     model.achievements_signed_in = app->achievements_signed_in;
     model.achievements_account = app->achievements_account[0] ? app->achievements_account : NULL;
-    model.achievements_status = app->achievements_status[0] ? app->achievements_status : NULL;
+    model.achievements_status = player_app_achievements_status_line(app);
+    if (!model.achievements_status[0]) model.achievements_status = NULL;
     model.achievements_username = player->ra_form.username;
     model.achievements_password_chars = player_ui_sign_in_password_chars(&player->ra_form);
     model.achievements_sign_in_pending = app->achievements_sign_in_pending;
@@ -2579,6 +2583,8 @@ static PlayerUiAction player_ui_render_queue(PlayerUiNk *player, const PlayerApp
     player->queue_follow_disc[0] = '\0';
     player->queue_follow_back = false;
     memset(&model, 0, sizeof(model));
+    model.host = nk_platform_host_kind();
+    model.form = nk_platform_device_form();
     model.rows = player->queue_rows;
     model.row_count = shown;
     model.first_row = player->queue_first;
@@ -4965,7 +4971,7 @@ static PlayerUiPrimaryAction player_ui_fill_title(PlayerUiNk *player,
     starting = game->disc_id[0] != '\0' &&
         ((app->launch_pending &&
           strcmp(app->launch_pending_disc_id, game->disc_id) == 0) ||
-         (app->is_game_running && !app->child_window_ready &&
+         (app->is_game_running && !app->child_window_ready && !player_app_game_stopping(app) &&
           strcmp(app->launch_session.disc_id, game->disc_id) == 0));
     running = !starting && game->disc_id[0] != '\0' && app->is_game_running &&
               strcmp(app->launch_session.disc_id, game->disc_id) == 0;
@@ -4990,7 +4996,8 @@ static PlayerUiPrimaryAction player_ui_fill_title(PlayerUiNk *player,
     if (starting) {
         out->package_state = PLAYER_UI_PACKAGE_STARTING;
     } else if (running) {
-        out->package_state = PLAYER_UI_PACKAGE_RUNNING;
+        out->package_state = player_app_game_stopping(app) ? PLAYER_UI_PACKAGE_STOPPING
+                                                           : PLAYER_UI_PACKAGE_RUNNING;
     } else if (app->build_session.is_building &&
                !player_app_build_session_is_android_export(app) &&
                strcmp(app->build_session.disc_id, game->disc_id) == 0 &&
@@ -5031,7 +5038,9 @@ static PlayerUiPrimaryAction player_ui_fill_title(PlayerUiNk *player,
         can_build && player_ui_host_is_pc(nk_platform_host_kind()) && !android_import_ready &&
         game->executable_eboot_kind == NK_ISO_EXEC_PSP_ENCRYPTED &&
         game->executable_selection == NK_ISO_EXEC_SELECTION_NONE
-            ? NK_UI_STR(ADAPTER_TITLE_DECRYPT_LOCALLY)
+            ? (nk_device_is_pc(nk_platform_host_kind(), nk_platform_device_form())
+                   ? NK_UI_STR(ADAPTER_TITLE_DECRYPT_LOCALLY)
+                   : NK_UI_STR(ADAPTER_TITLE_DECRYPT_LOCALLY_DEVICE))
             : "";
     if (starting) {
         out->library_status = NK_UI_STR(ADAPTER_LIBRARY_STARTING);
@@ -5041,6 +5050,10 @@ static PlayerUiPrimaryAction player_ui_fill_title(PlayerUiNk *player,
         /* Launcher review B4: until the background check has looked at the
            package, the card does not know it needs setup. */
         out->library_status = NK_UI_STR(ADAPTER_LIBRARY_CHECKING);
+        out->status_rgba = PLAYER_UI_INFO;
+        out->status_marker = "◆";
+    } else if (running && player_app_game_stopping(app)) {
+        out->library_status = NK_UI_STR(ADAPTER_LIBRARY_STOPPING);
         out->status_rgba = PLAYER_UI_INFO;
         out->status_marker = "◆";
     } else if (running) {
@@ -5189,6 +5202,9 @@ static PlayerUiPrimaryAction player_ui_fill_title(PlayerUiNk *player,
     if (app->launch_pending) {
         /* The launch worker hands back STOP GAME or an error card. */
         out->primary_action_label = NK_UI_STR(ADAPTER_TITLE_ACTION_STARTING);
+    } else if (player_app_game_stopping(app)) {
+        /* Stopped, and its program still ends: nothing to press until it is gone. */
+        out->primary_action_label = NK_UI_STR(ADAPTER_TITLE_ACTION_STOPPING);
     } else if (app->is_game_running) {
         out->primary_action_label = NK_UI_STR(ADAPTER_TITLE_ACTION_STOP);
         out->primary_action_enabled = true;
@@ -5396,6 +5412,8 @@ static PlayerUiLibraryModel player_ui_library_view(const PlayerUiNk *player, siz
     view.grid = player->library_grid;
     view.grid_count = player->library_grid_count;
     view.host = nk_platform_host_kind();
+    view.form = nk_platform_device_form();
+    view.build_unavailable = !title_page_can_build_here(view.host);
     view.image_labels = player->image_labels;
     return view;
 }
@@ -6458,11 +6476,13 @@ bool player_ui_nk_render(PlayerUiNk *player, PlayerApp *app,
             const GameRecord *game = &app->games[index];
             memset(&model, 0, sizeof(model));
             model.host = nk_platform_host_kind();
+            model.form = nk_platform_device_form();
 #ifdef NK_PLAYER_UI_REGRESSION_TEST
             if (getenv("NK_UI_TEST_ANDROID_TITLE")) model.host = NK_HOST_ANDROID;
 #endif
             const bool can_build = title_page_can_build_here(model.host);
             model.build_unavailable = !can_build;
+            model.vulkan_missing = app->vulkan_missing;
             /* The page plays this game's own startup clip (player_ui_snd0.h). */
             player->snd0_index = (size_t)index;
             if (can_build && !app->launch_pending && !app->is_game_running &&
@@ -6551,8 +6571,9 @@ bool player_ui_nk_render(PlayerUiNk *player, PlayerApp *app,
                 static PlayerUiAchievementRow rows[PLAYER_ACHIEVEMENTS_LIST_MAX];
                 if (app->achievements_list_loaded &&
                     strcmp(app->achievements_list_disc_id, game->disc_id) == 0) {
-                    model.achievements_status = app->achievements_status[0]
-                        ? app->achievements_status : NK_UI_STR(ADAPTER_ACHIEVEMENT_SET_READY);
+                    model.achievements_status = player_app_achievements_status_line(app);
+                    if (!model.achievements_status[0])
+                        model.achievements_status = NK_UI_STR(ADAPTER_ACHIEVEMENT_SET_READY);
                     model.achievement_count = app->achievements_list_count <
                             PLAYER_ACHIEVEMENTS_LIST_MAX
                         ? app->achievements_list_count : PLAYER_ACHIEVEMENTS_LIST_MAX;
@@ -6640,7 +6661,8 @@ bool player_ui_nk_render(PlayerUiNk *player, PlayerApp *app,
                                       ? player_app_package_build_input(app, index) : NULL,
                                   player->title_input_summary,
                                   sizeof(player->title_input_summary));
-            model.startup_stop = app->is_game_running && app->startup_stop[0] &&
+            model.startup_stop = app->is_game_running && !player_app_game_stopping(app) &&
+                app->startup_stop[0] &&
                 player_app_find_built_game(app, app->launch_session.disc_id, app->running_iso_path) == index
                 ? app->startup_stop : NULL;
             model.stalled_game_notice_visible = app->stalled_game_notice_visible &&
@@ -6771,7 +6793,8 @@ bool player_ui_nk_render(PlayerUiNk *player, PlayerApp *app,
                 action.kind = PLAYER_UI_ACTION_NONE;
             } else if (action.kind == PLAYER_UI_ACTION_STALL_STOP_GAME && model.startup_stop) {
                 player_app_stop_game(app);
-                (void)nk_ui_router_pop(player->router);
+                /* While the game still ends, its page stays and says so. */
+                if (!app->is_game_running) (void)nk_ui_router_pop(player->router);
                 action.kind = PLAYER_UI_ACTION_NONE;
             } else if (action.kind == PLAYER_UI_ACTION_TOGGLE_60FPS) {
                 if (player->titles[index].enhancement_enabled) {
@@ -6861,7 +6884,7 @@ bool player_ui_nk_render(PlayerUiNk *player, PlayerApp *app,
         int index = player_app_resolve_game(app, &player->title_game);
         /* The question goes when there is nothing left to stop: the game
            ended by itself, or its title left the library. */
-        if (!app->is_game_running || index < 0) {
+        if (!app->is_game_running || player_app_game_stopping(app) || index < 0) {
             (void)nk_ui_router_pop(player->router);
         } else {
             PlayerUiStopModel model;
@@ -6900,7 +6923,7 @@ bool player_ui_nk_render(PlayerUiNk *player, PlayerApp *app,
 #endif
         /* On Android the setting hides the system bars: there is no window to go back to. */
         model.full_screen = app->settings.launcher_fullscreen && player_ui_host_is_pc(host);
-        if (app->is_game_running) {
+        if (app->is_game_running && !player_app_game_stopping(app)) {
             /* The close box's words, on one line: this card is that question too. */
             (void)player_app_quit_confirmation_message(app, running, sizeof(running));
             for (char *at = running; (at = strchr(at, '\n')) != NULL;) *at = ' ';
