@@ -1349,8 +1349,8 @@ FILE *sr_fopen_utf8(const char *path, const wchar_t *mode);
 extern uint32_t s_main_module_uid;
 extern const SrMainModuleRecord *s_main_module_record;
 int another_record_references_image(const LoadedModule *mod);
-int loadexec_ms0_path(const char *path);
-int loadexec_manifest_file_safe(const char *file);
+int loadexec_declared_program(const char *guest_path, char *declared, size_t size,
+                              const char **file_out);
 extern uint32_t s_exit_cb_uid;
 extern int s_exit_request_pending;
 extern uint64_t s_exit_request_deadline_us;
