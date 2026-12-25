@@ -41725,6 +41725,154 @@ static void test_callback_table_reuses_deleted_slots_in_creation_order(void) {
     s_cur = -1;
 }
 
+/* #5797: a thread that ends inside its callback, or is still inside it, does not stop the callback
+ * table from dropping deleted slots. Real scheduler threads; the main thread churns callbacks
+ * after each worker, and once more while a worker sleeps inside its callback. */
+#define CBE_MAIN_ENTRY   0x08a38200u
+#define CBE_WORKER_ENTRY 0x08a38240u
+enum { CBE_EXIT, CBE_EXIT_NESTED, CBE_EXIT_ZERO_DELAY, CBE_TERMINATED, CBE_WAYS };
+static struct { int way; unsigned outer, inner, returned; uint32_t inner_uid, rc; int main_done;
+                size_t len[CBE_WAYS], len_inside; } s_cbe;
+
+static void cbe_end_thread(void) {
+    (void)b1_call(NID_SCE_KERNEL_EXIT_DELETE_THREAD, 0u, 0u, 0u, 0u);
+}
+
+static void cbe_outer_fn(CpuState *cpu) {
+    s_cbe.outer++;
+    if (s_cbe.way == CBE_EXIT_NESTED) {
+        (void)wakeup_notify(s_cbe.inner_uid, 0u);
+        (void)b1_call(hle_selftest_nid("sceKernelDelayThreadCB"), 1000u, 0u, 0u, 0u);
+    } else if (s_cbe.way == CBE_TERMINATED) {
+        (void)b1_call(NID_SCE_KERNEL_DELAY_THREAD, 1000000u, 0u, 0u, 0u);
+    } else {
+        cbe_end_thread();
+    }
+    s_cbe.returned++;   /* never reached: the thread ends inside this callback */
+    cpu->r[2] = 0u;
+}
+
+static void cbe_inner_fn(CpuState *cpu) {
+    s_cbe.inner++;
+    cbe_end_thread();
+    cpu->r[2] = 0u;
+}
+
+static void cbe_worker_fn(CpuState *cpu) {
+    const uint32_t outer = wakeup_create_callback(WAKEUP_FIRST_NAME, "cbe-outer", WAKEUP_FIRST_ENTRY, 0u);
+    s_cbe.inner_uid = wakeup_create_callback(WAKEUP_FIRST_NAME, "cbe-inner", WAKEUP_SECOND_ENTRY, 0u);
+    (void)wakeup_notify(outer, 0u);
+    if (s_cbe.way == CBE_EXIT_ZERO_DELAY)
+        (void)b1_call(hle_selftest_nid("sceKernelDelayThreadCB"), 0u, 0u, 0u, 0u);
+    else
+        (void)b1_call(hle_selftest_nid("sceKernelCheckCallback"), 0u, 0u, 0u, 0u);
+    s_cbe.returned++;
+    cpu->r[2] = 0u;
+}
+
+static size_t cbe_churn(void) {
+    extern size_t s_callbacks_len;   /* the table's length (hle.c) */
+    for (unsigned i = 0; i < 100u; i++)
+        wakeup_delete_callback(wakeup_create_callback(WAKEUP_SECOND_NAME, "cbe-churn", WAKEUP_SECOND_ENTRY, 0u));
+    return s_callbacks_len;
+}
+
+static void cbe_main_fn(CpuState *cpu) {
+    for (s_cbe.way = 0; s_cbe.way < CBE_WAYS; s_cbe.way++) {
+        title_hle_write_cstr(WAKEUP_SECOND_NAME, "cbe-worker");
+        const uint32_t w = b1_call(NID_SCE_KERNEL_CREATE_THREAD, WAKEUP_SECOND_NAME, CBE_WORKER_ENTRY,
+                                   0x18u, 0x1000u);
+        (void)b1_call(NID_SCE_KERNEL_START_THREAD, w, 0u, 0u, 0u);
+        (void)b1_call(NID_SCE_KERNEL_DELAY_THREAD, 5000u, 0u, 0u, 0u);
+        if (s_cbe.way == CBE_TERMINATED) {
+            s_cbe.len_inside = cbe_churn();
+            s_cbe.rc = b1_call(NID_SCE_KERNEL_TERMINATE_DELETE_THREAD, w, 0u, 0u, 0u);
+        }
+        s_cbe.len[s_cbe.way] = cbe_churn();
+    }
+    s_cbe.main_done = 1;
+    cpu->r[2] = 0u;
+}
+
+static void test_callback_table_after_a_thread_ends_inside_a_callback(void) {
+    static const char *const way[CBE_WAYS] = {
+        "sceKernelExitDeleteThread in a callback", "the same in a nested callback",
+        "the same in a callback of sceKernelDelayThreadCB(0)", "a thread terminated inside its callback" };
+    reset_fixture();
+    sr_hle_init();
+    sr_test_guest_fn_reset();
+    sr_test_register_guest_fn(WAKEUP_FIRST_ENTRY, cbe_outer_fn);
+    sr_test_register_guest_fn(WAKEUP_SECOND_ENTRY, cbe_inner_fn);
+    sr_test_register_guest_fn(CBE_WORKER_ENTRY, cbe_worker_fn);
+    sr_test_register_guest_fn(CBE_MAIN_ENTRY, cbe_main_fn);
+    memset(&s_cbe, 0, sizeof s_cbe);
+    s_cbe.rc = 0xffffffffu;
+    sched_run(CBE_MAIN_ENTRY, 0u, 0u);
+    expect(s_cbe.main_done && s_cbe.outer == CBE_WAYS && s_cbe.inner == 1u && s_cbe.returned == 0u &&
+               s_cbe.rc == 0u,
+           "callback exit: every worker ends inside its callback");
+    char msg[192];
+    for (int i = 0; i < CBE_WAYS; i++) {
+        snprintf(msg, sizeof msg, "callback exit: after %s, 100 callbacks created and deleted stay "
+                 "within one growth step (len %zu)", way[i], s_cbe.len[i]);
+        expect(s_cbe.len[i] <= 64u, msg);
+    }
+    snprintf(msg, sizeof msg, "callback exit: a thread asleep inside its callback does not make the "
+             "table grow either (len %zu)", s_cbe.len_inside);
+    expect(s_cbe.len_inside <= 64u, msg);
+    sr_test_guest_fn_reset();
+    s_cur = -1;
+}
+
+/* The single pass of sceKernelDelayThreadCB(0) keeps its place when a body makes the table drop
+ * deleted slots. A deleted callback stands before both, so the second one's slot moves down while
+ * the first runs. A callback the body creates and notifies waits for the next pump. */
+static uint32_t s_cbp_new;
+static void cbp_churn_fn(CpuState *cpu) {
+    wakeup_record(1u, cpu);
+    if (s_cbp_new) return;
+    (void)cbe_churn();
+    s_cbp_new = wakeup_create_callback(WAKEUP_FIRST_NAME, "cbp-new", WAKEUP_SECOND_ENTRY, 0x99u);
+    (void)wakeup_notify(s_cbp_new, 0x77u);
+}
+
+static void test_callback_single_pass_survives_dropped_slots(void) {
+    reset_fixture();
+    sr_hle_init();
+    sr_test_guest_fn_reset();
+    sr_test_register_guest_fn(WAKEUP_FIRST_ENTRY, cbp_churn_fn);
+    sr_test_register_guest_fn(WAKEUP_SECOND_ENTRY, wakeup_second_guest_fn);
+    s_wakeup_log_len = 0u;
+    s_cbp_new = 0u;
+    TCB *owner = fixture_thread(0x3419u, TH_RUNNING, 32);
+    owner->started = 1;
+    s_cur = (int)(owner - s_tcb);
+    (void)cbe_churn();   /* leaves deleted slots at the start of the table */
+    const uint32_t gone = wakeup_create_callback(WAKEUP_FIRST_NAME, "cbp-gone", WAKEUP_FIRST_ENTRY, 0u);
+    const uint32_t first = wakeup_create_callback(WAKEUP_FIRST_NAME, "cbp-first",
+                                                  WAKEUP_FIRST_ENTRY, WAKEUP_FIRST_COMMON);
+    const uint32_t second = wakeup_create_callback(WAKEUP_SECOND_NAME, "cbp-second",
+                                                   WAKEUP_SECOND_ENTRY, WAKEUP_SECOND_COMMON);
+    wakeup_delete_callback(gone);
+    const int slot = sr_callback_find_in_table(second);
+    expect(wakeup_notify(second, WAKEUP_SECOND_NOTIFY) == 0u &&
+               wakeup_notify(first, WAKEUP_FIRST_NOTIFY) == 0u, "callback pass: both are notified");
+    const uint32_t delay_cb = hle_selftest_nid("sceKernelDelayThreadCB");
+    expect(b1_call(delay_cb, 0u, 0u, 0u, 0u) == 0u && sr_callback_find_in_table(second) < slot,
+           "callback pass: the second callback's slot moved while the first one ran");
+    expect(s_wakeup_log_len == 2u && wakeup_log_is(0u, 1u, WAKEUP_FIRST_NOTIFY, WAKEUP_FIRST_COMMON) &&
+               wakeup_log_is(1u, 2u, WAKEUP_SECOND_NOTIFY, WAKEUP_SECOND_COMMON),
+           "callback pass: each callback runs once, in creation order, and the new one does not");
+    expect(b1_call(delay_cb, 0u, 0u, 0u, 0u) == 0u && s_wakeup_log_len == 3u &&
+               wakeup_log_is(2u, 2u, 0x77u, 0x99u),
+           "callback pass: the new callback runs in the next pass");
+    wakeup_delete_callback(first);
+    wakeup_delete_callback(second);
+    wakeup_delete_callback(s_cbp_new);
+    sr_test_guest_fn_reset();
+    s_cur = -1;
+}
+
 /* A player quit request (#1392) notifies the callback registered with
  * sceKernelRegisterExitCallback once, through sr_callback_notify, and its body runs on the
  * owner thread at the next callback-servicing point. A repeat request does not notify again;
@@ -59445,6 +59593,89 @@ static void test_msgpipe_safety(void) {
     expect(sr_syscall(&cpu, NID_SCE_KERNEL_DELETE_MSG_PIPE) == 0u, "ceiling pipe deletes cleanly");
 }
 
+/* What a failed pipe call does to the caller's result word: pspautotests tests/threads/msgpipe
+ * send, trysend, receive and tryreceive.expected (PSP-recorded). A call refused for its arguments
+ * and a poll for all of its bytes that finds too few leave it alone (bytes=1337); a partial poll of a
+ * pipe without a buffer and a call that timed out write 0. */
+static void test_msgpipe_failed_call_result_word(void) {
+    enum { NAME = 0x08030000u, BUF = 0x08010000u, RES = 0x08040000u, TMO = 0x08050000u, KEPT = 1337u };
+    static const struct { uint32_t nid; const char *who; int send, poll; } call[] = {
+        { NID_SCE_KERNEL_TRY_SEND_MSG_PIPE, "TrySendMsgPipe", 1, 1 },
+        { NID_SCE_KERNEL_TRY_RECEIVE_MSG_PIPE, "TryReceiveMsgPipe", 0, 1 },
+        { NID_SCE_KERNEL_SEND_MSG_PIPE, "SendMsgPipe", 1, 0 },
+        { NID_SCE_KERNEL_RECEIVE_MSG_PIPE, "ReceiveMsgPipe", 0, 0 },
+        { NID_SCE_KERNEL_SEND_MSG_PIPE_CB, "SendMsgPipeCB", 1, 0 },
+        { NID_SCE_KERNEL_RECEIVE_MSG_PIPE_CB, "ReceiveMsgPipeCB", 0, 0 },
+    };
+    reset_fixture();
+    sr_hle_init();
+    TCB *self = fixture_thread(0x206u, TH_RUNNING, 32);
+    self->started = 1;
+    s_cur = (int)(self - s_tcb);
+    title_hle_write_cstr(NAME, "result-word");
+    const uint32_t gone = b1_call(NID_SCE_KERNEL_CREATE_MSG_PIPE, NAME, 2u, 0u, 16u);
+    (void)b1_call(NID_SCE_KERNEL_DELETE_MSG_PIPE, gone, 0u, 0u, 0u);
+    const uint32_t pipe = b1_call(NID_SCE_KERNEL_CREATE_MSG_PIPE, NAME, 2u, 0u, 16u);
+    const uint32_t direct = b1_call(NID_SCE_KERNEL_CREATE_MSG_PIPE, NAME, 2u, 0u, 0u);
+    const struct { uint32_t uid, size, mode, rc; const char *what; } refused[] = {
+        { 0u, 8u, 0u, SCE_KERNEL_ERROR_UNKNOWN_MPPID, "pipe 0" },
+        { 0xdeadbeefu, 8u, 0u, SCE_KERNEL_ERROR_UNKNOWN_MPPID, "an invalid pipe" },
+        { gone, 8u, 0u, SCE_KERNEL_ERROR_UNKNOWN_MPPID, "a deleted pipe" },
+        { pipe, 17u, 0u, SCE_KERNEL_ERROR_ILLEGAL_SIZE, "a size above the buffer's" },
+        { pipe, 17u, 1u, SCE_KERNEL_ERROR_ILLEGAL_SIZE, "a partial size above the buffer's" },
+        /* Recorded as 0x800200D3, which is another code than this one. */
+        { pipe, 0xffffffffu, 0u, SCE_KERNEL_ERROR_ILLEGAL_ADDR, "a negative size" },
+        { direct, 0xffffffffu, 0u, SCE_KERNEL_ERROR_ILLEGAL_ADDR, "a negative size without a buffer" },
+        { pipe, 8u, 2u, 0x80020195u, "wait mode 2" },
+        { pipe, 8u, 0xffffffffu, 0x80020195u, "wait mode -1" },
+        { pipe, 8u, 0x101u, 0x80020195u, "wait mode 0x101" },
+    };
+    char msg[192];
+    CpuState cpu;
+    for (size_t i = 0; i < sizeof call / sizeof call[0]; i++) {
+        for (size_t k = 0; k < sizeof refused / sizeof refused[0]; k++) {
+            MEM_W32(RES, KEPT);
+            MEM_W32(TMO, 1000u);
+            msgpipe_wait_setup(&cpu, refused[k].uid, BUF, refused[k].size, refused[k].mode, RES,
+                               call[i].poll ? 0u : TMO);
+            const uint32_t rc = sr_syscall(&cpu, call[i].nid);
+            snprintf(msg, sizeof msg, "%s with %s leaves the result word alone (0x%08x, word %u)",
+                     call[i].who, refused[k].what, rc, MEM_R32(RES));
+            expect(rc == refused[k].rc && MEM_R32(RES) == KEPT, msg);
+        }
+        /* Nothing to receive, no room to send. */
+        if (call[i].send) {
+            msgpipe_setup(&cpu, pipe, BUF, 16u, 0u, RES);
+            expect(sr_syscall(&cpu, NID_SCE_KERNEL_TRY_SEND_MSG_PIPE) == 0u && MEM_R32(RES) == 16u,
+                   "pipe result word: a send that fills the pipe writes its size");
+        }
+        for (int buffered = 0; buffered < 2; buffered++) {
+            for (uint32_t mode = 0; mode < 2u; mode++) {
+                if (call[i].poll && buffered && mode) continue;   /* not recorded */
+                const uint32_t want = call[i].poll && mode == 0u ? KEPT : 0u;
+                const uint32_t want_rc = !call[i].poll ? 0x800201a8u : call[i].send ? 0x800201b3u : 0x800201b4u;
+                MEM_W32(RES, KEPT);
+                MEM_W32(TMO, 0u);   /* "0us: Failed (800201a8, bytes=0)" */
+                msgpipe_wait_setup(&cpu, buffered ? pipe : direct, BUF, 8u, mode, RES, call[i].poll ? 0u : TMO);
+                const uint32_t rc = sr_syscall(&cpu, call[i].nid);
+                snprintf(msg, sizeof msg, "%s that moves nothing (%s, wait mode %u) leaves %u in the "
+                         "result word (0x%08x, word %u)", call[i].who, buffered ? "buffer" : "no buffer",
+                         (unsigned)mode, (unsigned)want, rc, MEM_R32(RES));
+                expect(rc == want_rc && MEM_R32(RES) == want, msg);
+            }
+        }
+        if (call[i].send) {
+            MEM_W32(RES, KEPT);
+            msgpipe_setup(&cpu, pipe, BUF, 16u, 0u, RES);
+            expect(sr_syscall(&cpu, NID_SCE_KERNEL_TRY_RECEIVE_MSG_PIPE) == 0u && MEM_R32(RES) == 16u,
+                   "pipe result word: a poll that gets all of its bytes writes its size");
+        }
+    }
+    (void)b1_call(NID_SCE_KERNEL_DELETE_MSG_PIPE, pipe, 0u, 0u, 0u);
+    (void)b1_call(NID_SCE_KERNEL_DELETE_MSG_PIPE, direct, 0u, 0u, 0u);
+    s_cur = -1;
+}
+
 typedef struct {
     TCB *tcb;
     uint32_t pipe_uid, buffer, size, wait_mode, resultp, toptr;
@@ -59535,8 +59766,8 @@ static void test_msgpipe_blocking(void) {
     msgpipe_wait_setup(&cpu, 0x7ffffffeu, GUEST_BUF, 1u, 0u, GUEST_RES, 0u);
     expect(sr_syscall(&cpu, NID_SCE_KERNEL_SEND_MSG_PIPE) == SCE_KERNEL_ERROR_UNKNOWN_MPPID,
            "blocking send preserves unknown-pipe lookup error");
-    expect(MEM_R32(GUEST_RES) == 0u,
-           "blocking send zeros resultSize before pipe lookup");
+    expect(MEM_R32(GUEST_RES) == 0xaabbccddu,
+           "blocking send of an unknown pipe leaves resultSize alone (send.expected)");
     msgpipe_wait_setup(&cpu, 0x7ffffffeu, GUEST_BUF, 1u, 0u, GUEST_RES, ARENA_END - 1u);
     expect(sr_syscall(&cpu, NID_SCE_KERNEL_RECEIVE_MSG_PIPE) == SCE_KERNEL_ERROR_UNKNOWN_MPPID,
            "blocking receive looks up the pipe before validating timeout");
@@ -59547,8 +59778,8 @@ static void test_msgpipe_blocking(void) {
     msgpipe_wait_setup(&cpu, pipe, GUEST_BUF, 1u, 2u, GUEST_RES, 0u);
     expect(sr_syscall(&cpu, NID_SCE_KERNEL_RECEIVE_MSG_PIPE) == 0x80020195u,
            "blocking receive rejects an illegal wait mode");
-    expect(MEM_R32(GUEST_RES) == 0u,
-           "blocking receive zeros resultSize before parameter rejection");
+    expect(MEM_R32(GUEST_RES) == 0xaabbccddu,
+           "blocking receive with a refused mode leaves resultSize alone (receive.expected)");
     msgpipe_wait_setup(&cpu, pipe, GUEST_BUF, 0u, 0u, GUEST_RES, 0u);
     expect(sr_syscall(&cpu, NID_SCE_KERNEL_SEND_MSG_PIPE) == SCE_KERNEL_ERROR_ILLEGAL_SIZE,
            "blocking send rejects size zero");
@@ -68711,6 +68942,79 @@ static void test_pool_cb_waiter_takes_block_freed_by_its_callback(void) {
         s_cur = (int)(owner - s_tcb);
         (void)(vpl ? selftest_vpl_delete(pool) : selftest_fpl_delete(pool));
         s_cur = -1;
+    }
+}
+
+/* A callback notified while its thread waits, when the wait is over before the thread runs again:
+ * satisfied right after the notification, or past its deadline. Whether the callback runs before the
+ * call returns is PSP-recorded for sceKernelWaitSemaCB alone (pspautotests
+ * tests/threads/callbacks/combos.expected, "Notify, then signal"), so for these calls the order is
+ * printed and not checked. Checked is what holds in both orders: the call's result, and that the
+ * callback runs once, in the call or at the thread's next sceKernelCheckCallback. */
+static void test_cb_wait_over_before_the_notified_thread_runs(void) {
+    enum { TMO = 0x08058000u, OUT = 0x08058010u, HELD = 0x08058014u, US = 1000u };
+    extern void sr_hle_test_partition_reset(void);
+    extern void sr_callback_unregister_owner(uint32_t thread_uid);
+    static const char *const who[] = { "ReceiveMbxCB", "LockLwMutexCB", "AllocateFplCB",
+                                       "WaitSemaCB" };
+    for (int late = 0; late < 2; late++) {
+        for (int k = 0; k < 4; k++) {
+            if (!late && k > 2) continue;
+            char msg[192];
+            TCB *self = wsv_begin();
+            sr_hle_test_partition_reset();
+            sr_test_register_guest_fn(RV_CB_ENTRY, rv_cb_count_fn);
+            s_rv_cb_calls = 0;
+            s_vbl_next_us = s_vtime_us + 100000u;   /* keep VBLANK out of the window */
+            const uint32_t wa = B1_LW_WORKAREA;
+            const uint32_t mbx = selftest_mbx_create(0u);
+            (void)b1_call(NID_B1_CREATE_LWMUTEX, wa, WSV_NAMEBUF, 0u, 1u);
+            const uint32_t fpl = selftest_fpl_create(64u, 1u);
+            expect(selftest_fpl_try_allocate(fpl, HELD) == 0u, "over before it runs: the pool's block is held");
+            const uint32_t sema = wsv_create(0, 1);
+            const uint32_t toptr = late ? TMO : 0u;
+            MEM_W32(TMO, US);
+            const RvCall calls[4] = {
+                { NID_MBX_RECV_CB, { mbx, OUT, toptr, 0u }, 0u, 0 },
+                { NID_RV_LOCK_LWMUTEX_CB, { wa, 1u, toptr, 0u }, 0u, 0 },
+                { NID_FPL_ALLOCATE_CB, { fpl, OUT, toptr, 0u }, 0u, 0 },
+                { NID_CNW_WAIT_SEMA_CB, { sema, 1u, toptr, 0u }, 0u, 0 },
+            };
+            RvCall c = calls[k];
+            TCB *t = rv_spawn(&c, 0x1f1u, 40);
+            snprintf(msg, sizeof msg, "over before it runs (%s): the thread waits", who[k]);
+            expect(!c.returned && t->state == TH_WAIT_OBJ, msg);
+            (void)rv_make_pending_callback(t);
+            uint32_t rc = 0u;
+            if (late) sr_hle_advance_time(US + 1u);
+            else if (k == 0) rc = selftest_mbx_send(mbx, MBX_MSG_BASE);
+            else if (k == 1) rc = b1_call(NID_B1_UNLOCK_LWMUTEX, wa, 1u, 0u, 0u);
+            else rc = selftest_fpl_free(fpl, MEM_R32(HELD));
+            snprintf(msg, sizeof msg, "over before it runs (%s): it has not run yet", who[k]);
+            expect(rc == 0u && s_rv_cb_calls == 0u && !c.returned && t->state == TH_READY, msg);
+            rv_resume(t);
+            const unsigned in_call = s_rv_cb_calls;
+            snprintf(msg, sizeof msg, "over before it runs (%s%s): the call returns its result (0x%08x)",
+                     who[k], late ? ", timed out" : "", c.ret);
+            expect(c.returned && c.ret == (late ? 0x800201a8u : 0u), msg);
+            s_cur = (int)(t - s_tcb);
+            const uint32_t check = b1_call(hle_selftest_nid("sceKernelCheckCallback"), 0u, 0u, 0u, 0u);
+            printf("  %s, %s: the callback ran %s\n", who[k],
+                   late ? "notified, then past its deadline" : "notified, then satisfied",
+                   in_call ? "before the call returned" : "at the next sceKernelCheckCallback");
+            snprintf(msg, sizeof msg, "over before it runs (%s%s): the callback runs once in all",
+                     who[k], late ? ", timed out" : "");
+            expect(s_rv_cb_calls == 1u && check == (in_call ? 0u : 1u), msg);
+            s_cur = (int)(self - s_tcb);
+            sr_callback_unregister_owner(t->uid);
+            rv_end(t);
+            (void)selftest_mbx_delete(mbx);
+            (void)b1_call(NID_B1_DELETE_LWMUTEX, wa, 0u, 0u, 0u);
+            (void)selftest_fpl_delete(fpl);
+            wsv_delete(sema);
+            sr_test_guest_fn_reset();
+            s_cur = -1;
+        }
     }
 }
 
@@ -87294,6 +87598,8 @@ static int hle_selftest_main(int argc, char **argv) {
     test_delay_threadcb_zero_bounds_a_self_renotifying_callback();
     test_callback_check_pump_services_pending_in_slot_order();
     test_callback_table_reuses_deleted_slots_in_creation_order();
+    test_callback_table_after_a_thread_ends_inside_a_callback();
+    test_callback_single_pass_survives_dropped_slots();
     test_quit_request_notifies_registered_exit_callback();
     test_quit_stop_decision();
     test_io_devctl_memstick_callback_notify();
@@ -87468,6 +87774,7 @@ static int hle_selftest_main(int argc, char **argv) {
     test_sas_pcm_voice_follows_a_low_pitch();
     test_msgpipe_rendezvous();
     test_msgpipe_safety();
+    test_msgpipe_failed_call_result_word();
     test_msgpipe_blocking();
     test_psp_oracle_refusal_is_a_fail_record();
     test_guest_module_fixture_path_needs_its_directory();
@@ -87512,6 +87819,7 @@ static int hle_selftest_main(int argc, char **argv) {
     test_psp_measured_safe_scalar_tls_20261117();
     test_vpl_blocking_waits();
     test_pool_cb_waiter_takes_block_freed_by_its_callback();
+    test_cb_wait_over_before_the_notified_thread_runs();
     test_fpl_create_size_product_does_not_wrap();
     test_pool_released_waiter_leaves_queue();
     test_vpl_free_serves_every_waiter_that_fits();

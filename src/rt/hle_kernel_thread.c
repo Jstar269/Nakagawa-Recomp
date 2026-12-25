@@ -596,10 +596,9 @@ static uint32_t h_ResumeDispatchThread(CpuState *s) {
 size_t s_callbacks_cap;
 
 /* Drop the deleted (unused) slots from the table, keeping the live callbacks in creation order.
- * Only between dispatch passes: a pass in progress holds slot indices (the once-pass visits the
- * slots below the length it captured), so no index may shift under it. */
+ * It may run while a callback is on the stack, and a thread may end inside a callback, so no
+ * dispatch pass holds a slot index across one (#5797). */
 static void sr_callback_table_compact(void) {
-    if (s_callback_dispatch_depth != 0) return;
     size_t kept = 0;
     for (size_t i = 0; i < s_callbacks_len; i++) {
         if (!s_callbacks[i].used) continue;
@@ -662,23 +661,26 @@ static int sr_thread_dispatch_callbacks_once(uint32_t thread_uid) {
     CpuState *cpu = sr_cpu_for_callbacks();
     if (!cpu) return 0;
 
-    /* This non-blocking caller gets one slot-order pass over the table length captured before
-     * guest code runs. Re-read each slot after the preceding callback because dispatch may
-     * realloc the table. Re-notifications of visited slots and newly appended slots wait for
-     * the next pump. */
-    const size_t slot_limit = s_callbacks_len;
+    /* This non-blocking caller gets one pass, in creation order, over the callbacks that exist
+     * before guest code runs. A body may create and delete callbacks, which moves the table and
+     * its slots, so the pass keeps its place by UID: UIDs rise with creation. Re-notifications
+     * of visited callbacks and new callbacks wait for the next pump. */
+    uint32_t last_uid = 0u;
+    for (size_t i = 0; i < s_callbacks_len; i++)
+        if (s_callbacks[i].used) last_uid = s_callbacks[i].uid;
     int total_dispatched = 0;
-    s_callback_dispatch_depth++;   /* the pass holds slot indices: no compaction until it ends */
-    for (size_t i = 0; i < slot_limit; i++) {
+    for (uint32_t visited_uid = 0u;;) {
         uint32_t selected_uid = 0u;
-        if (i < s_callbacks_len && s_callbacks[i].used &&
-            s_callbacks[i].owner_thread_uid == thread_uid && s_callbacks[i].pending) {
-            selected_uid = s_callbacks[i].uid;
+        for (size_t i = 0; i < s_callbacks_len && selected_uid == 0u; i++) {
+            const CallbackEntry *cb = &s_callbacks[i];
+            if (cb->used && cb->owner_thread_uid == thread_uid && cb->pending &&
+                cb->uid > visited_uid && cb->uid <= last_uid)
+                selected_uid = cb->uid;
         }
-        if (selected_uid != 0u)
-            total_dispatched += sr_thread_dispatch_callback_uid(thread_uid, cpu, selected_uid);
+        if (selected_uid == 0u) break;
+        visited_uid = selected_uid;
+        total_dispatched += sr_thread_dispatch_callback_uid(thread_uid, cpu, selected_uid);
     }
-    if (s_callback_dispatch_depth > 0) s_callback_dispatch_depth--;   /* a reset may have run */
     return total_dispatched;
 }
 /* h_NotifyCallback: 0xc11ba8c4 — synchronously dispatch a registered callback entry from
