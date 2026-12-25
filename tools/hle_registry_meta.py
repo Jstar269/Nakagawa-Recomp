@@ -622,7 +622,7 @@ HANDLER_METADATA: dict[str, HandlerMetadata] = {
     # boundary through sceMpeg.
     "h_PsmfGetVideo": {
         "status": "partial",
-        "limitation": "host HLE player; requires host codec backend; no hardware comparison tier measured (#341)",
+        "limitation": "host HLE player; requires host codec backend; no hardware comparison tier measured (#341); a paused player gives its last picture again, as pspautotests video/psmfplayer getvideodata.expected and playmode.expected (49ed32cd, corroboration only) record, without the one further picture they show after the pause (#5639)",
     },
     "h_PsmfGetAudio": {
         "status": "partial",
@@ -1370,7 +1370,7 @@ HANDLER_METADATA: dict[str, HandlerMetadata] = {
     # accepted and refused reserve shapes listed in docs/HARDWARE_ORACLE.md.
     "h_AudioSRCChReserve": {
         "status": "partial",
-        "limitation": "the returns for an unreserved slot, a held slot (0x80268002, including Output2 holding it), sample counts 0 (0x80000104), 65 and 4096 (accepted), 48000 Hz (accepted) and channel counts 1 (0x80000104) and 4 (0x80000003) are measured (PSP-HLE-AUDIO-SRC-001); the upper sample-count bound reuses the Output2 range 17..4111, channel counts other than 1, 2 and 4 take the code measured for 4, and rates other than 44100 and 48000 are refused with that same code and a message, all unmeasured (#339)",
+        "limitation": "the returns for an unreserved slot, a held slot (0x80268002, including Output2 holding it), sample counts 0 (0x80000104), 65 and 4096 (accepted), 48000 Hz (accepted) and channel counts 1 (0x80000104) and 4 (0x80000003) are measured (PSP-HLE-AUDIO-SRC-001); the upper sample-count bound reuses the Output2 range 17..4111, channel counts other than 1, 2 and 4 take the code measured for 4, both unmeasured (#339); the nine sample rates from 8000 to 48000 Hz, 0 as 44100 Hz, and 0x8026000a for any other rate follow PSPAutotests tests/audio/output2/reserve.expected and frequency.expected (49ed32cd, corroboration only) (#5650)",
     },
     "h_AudioSRCChRelease": {
         "status": "partial",
@@ -1378,19 +1378,22 @@ HANDLER_METADATA: dict[str, HandlerMetadata] = {
     },
     "h_AudioSRCOutputBlocking": {
         "status": "partial",
-        "limitation": "returns 0x80260008 with nothing reserved and the reserved sample count after a reserve (0x400), both measured (PSP-HLE-AUDIO-SRC-001); the volume bound 0xFFFFF (shared with Output2, from PPSSPP caa91b54b535 Core/HLE/sceAudio.cpp) and the NULL or unreadable buffer result, which follows the regular output, are both unmeasured; the host mixer runs at 44100 Hz, so a 48000 Hz block passes through a band-limited converter and keeps its source-rate pacing (#339)",
+        "limitation": "returns 0x80260008 with nothing reserved and the reserved sample count after a reserve (0x400), both measured (PSP-HLE-AUDIO-SRC-001); the volume bound 0xFFFFF (shared with Output2, from PPSSPP caa91b54b535 Core/HLE/sceAudio.cpp) and the NULL or unreadable buffer result, which follows the regular output, are both unmeasured; the host mixer runs at 44100 Hz, so a block at any other rate passes through a band-limited converter and keeps its source-rate pacing (#339)",
     },
     # sceVaudio* (#286): played through the SRC slot above. No PSP measurement; the
     # behaviour follows the public reference named at h_VaudioChReserve.
     "h_VaudioChReserve": {
         "status": "partial",
-        "limitation": "reserves the SRC slot with the SRC reserve's exclusion (0x80268002) and rates (44100 and 48000 Hz; a rate of 0 is taken as 44100 Hz); the sample counts 256, 576, 1024, 1152 and 2048 (others 0x80000104), stereo format 2 only (others 0x80000108) and the second-reserve word 0x80000021 follow the public reference and are unmeasured on a PSP",
+        "limitation": "reserves the SRC slot with the SRC reserve's exclusion (0x80268002) and its rates (0 plays at 44100 Hz; others than the PSP's nine 0x8026000a); the sample counts 256, 576, 1024, 1152 and 2048 (others 0x80000104), stereo format 2 only (others 0x80000108) and the second-reserve word 0x80000021 follow the public reference and are unmeasured on a PSP",
         "evidence": ["tests/native/hle_thread_selftest.c:test_vaudio_plays_through_the_src_slot"],
     },
     "h_VaudioChRelease": {
         "status": "partial",
-        "limitation": "releases only a Vaudio reservation (0x80260008 otherwise, so an SRC reservation stays); whether a release waits for queued samples, and whether it frees an SRC reservation as the public reference does, are unmeasured",
-        "evidence": ["tests/native/hle_thread_selftest.c:test_vaudio_plays_through_the_src_slot"],
+        "limitation": "releases only a Vaudio reservation (0x80260008 otherwise, so an SRC reservation stays); it returns at once, also while a thread waits in an output, where PSPAutotests tests/audio/blocking/vaudio.expected (49ed32cd, corroboration only) shows a PSP wait for the queued samples (#5649); whether it frees an SRC reservation as the public reference does is unmeasured",
+        "evidence": [
+            "tests/native/hle_thread_selftest.c:test_vaudio_plays_through_the_src_slot",
+            "tests/native/hle_thread_selftest.c:test_vaudio_reserved_again_under_a_waiting_thread",
+        ],
     },
     "h_VaudioOutputBlocking": {
         "status": "partial",
@@ -1436,7 +1439,7 @@ HANDLER_METADATA: dict[str, HandlerMetadata] = {
             "tests/fixtures/psp_oracle/probe.c:run_audio_query",
             "PSP-AUDIO-001 cells: audio-out2-query-before, audio-out2-query-after",
         ],
-        "limitation": "the cells query rest samples on one valid 1024-sample Output2 reservation before and after one blocking output; the not-reserved code and other queue states are unmeasured (#341)",
+        "limitation": "the cells query rest samples on one valid 1024-sample Output2 reservation before and after one blocking output; it answers on an SRC or Vaudio reservation too, and returns 0x80260008 with nothing reserved, as PSPAutotests tests/audio/output2/rest.expected and tests/audio/blocking/vaudio.expected (49ed32cd, corroboration only) record (#5652); other queue states are unmeasured, and a console counts whole blocks of the current length where this counts the queue (#341)",
     },
     "h_AudioOutput2Blocking": {
         "status": "partial",
@@ -1445,7 +1448,7 @@ HANDLER_METADATA: dict[str, HandlerMetadata] = {
             "tests/fixtures/psp_oracle/probe.c:run_audio_query",
             "PSP-AUDIO-001 cell: audio-out2-output-blocking",
         ],
-        "limitation": "audio-out2-output-blocking measures one valid silent 1024-sample block at volume 0x8000 and makes no acoustic claim; volumes above 0xFFFFF are refused with 0x8026000b following PPSSPP caa91b54b535 Core/HLE/sceAudio.cpp, unmeasured; an unreadable buffer returns audio_output's 0x80000103 to the guest, a host contract that is unmeasured; the not-reserved code is not covered (#341)",
+        "limitation": "audio-out2-output-blocking measures one valid silent 1024-sample block at volume 0x8000 and makes no acoustic claim; volumes above 0xFFFFF are refused with 0x8026000b following PPSSPP caa91b54b535 Core/HLE/sceAudio.cpp, unmeasured; an unreadable buffer returns audio_output's 0x80000103 to the guest, a host contract that is unmeasured; the sample count it returns, and 0 for a NULL buffer, follow PSPAutotests tests/audio/sceaudio/output.expected (49ed32cd, corroboration only) (#5652); the not-reserved code is not covered (#341)",
     },
     "h_AudioOutput2Release": {
         "status": "partial",
@@ -1473,7 +1476,20 @@ HANDLER_METADATA: dict[str, HandlerMetadata] = {
             "tests/fixtures/psp_oracle/probe.c:run_audio_query",
             "PSP-AUDIO-001 cells: audio-ch-output-blocking-0, audio-ch-output-blocking-1",
         ],
-        "limitation": "the cells exercise two maximum-volume outputs with a valid silent stereo buffer and record timing and rest-length values, not audible output; mono, other volumes, invalid buffers, and error precedence are unmeasured; a channel of 8 or more (0x80260003) and an unreserved channel (0x80260001) are refused following PPSSPP caa91b54b535, corroborated by PSPAutotests output.expected for channel -1 and unreserved channel 5 (#341)",
+        "limitation": "the cells exercise two maximum-volume outputs with a valid silent stereo buffer and record timing and rest-length values, not audible output; mono, other volumes, invalid buffers, and error precedence are unmeasured; a channel of 8 or more (0x80260003) and an unreserved channel (0x80260001) are refused following PPSSPP caa91b54b535, corroborated by PSPAutotests output.expected for channel -1 and unreserved channel 5 (#341); while another thread waits in an output on the channel the call returns 0x80260002 at once and plays nothing, as PSPAutotests tests/audio/blocking/contend.expected (49ed32cd, corroboration only) records (#5649)",
+    },
+    "h_AudioOutput": {
+        "status": "partial",
+        "evidence": [
+            "tests/native/hle_thread_selftest.c:test_audio_channel_volume_and_plain_output",
+            "PSPAutotests tests/audio/sceaudio/output.expected "
+            "(49ed32cd5890d3817d18d253fa7ea95b7faa8279, a third-party expectation file; corroboration "
+            "only): the length for a first output and for NULL data, 0x80260002 for one straight after "
+            "it, 0x8026000b for a volume of 65536 and up, and the length for a negative one",
+        ],
+        "limitation": "the non-blocking output with one volume; no PSP measurement of this API; a "
+        "negative volume plays at the channel's own, PPSSPP-derived (caa91b54b535 "
+        "`Core/HLE/__sceAudio.cpp` `__AudioEnqueue`) (#5652)",
     },
     # sceAudioOutputPannedBlocking (#341): no PSP record measures this API. The refusal codes
     # follow PPSSPP as a behaviour reference; PSPAutotests output.expected corroborates the
