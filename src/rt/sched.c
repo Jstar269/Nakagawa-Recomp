@@ -4927,6 +4927,8 @@ int (*sr_sched_state_restore)(void);
 static uint32_t sched_thread_sleep_result(void);
 static uint32_t sched_thread_sleep_cb_loop(TCB *t);
 static int sched_block_timed_out(TCB *t);
+static WaitInvocation *sched_wait_find(SrWaitHandle handle);
+static void sched_wait_block_ended(WaitInvocation *w);
 
 uint32_t sched_finish_parked_wait(void) {
     if (s_cur < 0) return 0u;
@@ -4962,6 +4964,15 @@ int sched_finish_parked_block(int timed, uint64_t words[SR_PARK_WORDS]) {
     return timed ? sched_block_timed_out(t) : 0;
 }
 
+int sched_finish_parked_wait_block(int timed, uint64_t words[SR_PARK_WORDS], SrWaitHandle *handle) {
+    *handle = s_tcb[s_cur].active_wait;
+    const int expired = sched_finish_parked_block(timed, words);
+    WaitInvocation *w = sched_wait_find(*handle);
+    if (!w) abort();   /* sched_state_walk checked it */
+    sched_wait_block_ended(w);
+    return expired;
+}
+
 int sched_finish_parked_delay(uint64_t *word0, uint32_t *released) {
     TCB *t = &s_tcb[s_cur];
     t->park_wait = SR_PARK_NONE;
@@ -4982,6 +4993,13 @@ uint32_t sched_preempt_answer(uint32_t answer) {
     return answer;
 }
 
+/* A wait record with a policy of its object's own (SrWaitDetach), whose table no segment holds. */
+static int sched_wait_object_policy(void) {
+    for (WaitInvocation *w = s_wait_invocations; w; w = w->next)
+        if (w->detach) return 1;
+    return 0;
+}
+
 int sched_state_quiet(char *why, size_t cap) {
     const char *what = NULL;
     if (s_cur >= 0) what = "a guest thread is running";
@@ -4989,7 +5007,7 @@ int sched_state_quiet(char *why, size_t cap) {
     else if (s_guest_reset_requested) what = "the program is being replaced (sceKernelLoadExec)";
     else if (s_alarm_live) what = "a kernel alarm is set";
     else if (s_xfer_obj != 0u || s_xfer_queued) what = "a DMA transfer is pending";
-    else if (s_wait_invocations) what = "a message pipe wait is open";
+    else if (sched_wait_object_policy()) what = "a pool, mutex or message pipe wait is open";
     else if (sr_nested_frame_live()) what = "a nested guest call is live";
     else if (sr_guest_lane_hold.held) what = "the comparison lane holds the scheduler";
     for (int i = 0; what == NULL && i < s_ntcb; i++)
@@ -5001,7 +5019,7 @@ int sched_state_quiet(char *why, size_t cap) {
 
 /* One thread. Left out, because a load makes them again: the coroutine, its unwind buffer and
  * call records (the FRMS segment), the registers (the CPU segment), the performance counters'
- * phase and tier. sched_state_quiet refuses a service thread and an open semantic wait. */
+ * phase and tier. sched_state_quiet refuses a service thread. */
 static void sched_state_walk_thread(SrStateIo *io, TCB *t) {
     SR_STATE_FIELD(io, t->uid);
     SR_STATE_FIELD(io, t->state);
@@ -5062,6 +5080,47 @@ static void sched_state_walk_thread(SrStateIo *io, TCB *t) {
     SR_STATE_FIELD(io, t->park_next);
     SR_STATE_FIELD(io, t->park_words);
     SR_STATE_FIELD(io, t->park_deadline);
+    SR_STATE_FIELD(io, t->active_wait);
+}
+
+/* The wait records, in list order: a thread that ends completes its waiters in that order. */
+static void sched_state_walk_waits(SrStateIo *io) {
+    uint32_t count = 0u;
+    for (WaitInvocation *w = s_wait_invocations; w; w = w->next) count++;
+    SR_STATE_FIELD(io, count);
+    if (!io->failed && count > MAXTHREADS) sr_state_fail(io, "%u wait records", count);
+    if (io->failed) return;
+    if (io->loading) {
+        while (s_wait_invocations) {
+            WaitInvocation *w = s_wait_invocations;
+            s_wait_invocations = w->next;
+            free(w);
+        }
+    }
+    WaitInvocation **link = &s_wait_invocations;
+    for (uint32_t i = 0; i < count && !io->failed; i++) {
+        if (io->loading) *link = (WaitInvocation *)calloc(1, sizeof **link);
+        WaitInvocation *w = *link;
+        if (!w) { sr_state_fail(io, "out of memory"); return; }
+        SR_STATE_FIELD(io, w->handle);
+        SR_STATE_FIELD(io, w->owner_uid);
+        SR_STATE_FIELD(io, w->object);
+        SR_STATE_FIELD(io, w->deadline);
+        SR_STATE_FIELD(io, w->callback_enabled);
+        SR_STATE_FIELD(io, w->result_valid);
+        SR_STATE_FIELD(io, w->thread_join);
+        SR_STATE_FIELD(io, w->result);
+        SR_STATE_FIELD(io, w->state);
+        if (io->failed) return;
+        if (io->loading) w->owner = tcb_by_uid(w->owner_uid);
+        /* No callback runs at a save point, so every record is one its owner is blocked in. */
+        if (!w->owner || !w->handle || w->owner->active_wait != w->handle || (uint32_t)w->state > SR_WAIT_TERMINAL)
+            sr_state_fail(io, "a wait record belongs to no blocked thread");
+        link = &w->next;
+    }
+    for (int i = 0; i < s_ntcb && !io->failed; i++)
+        if (s_tcb[i].active_wait && !sched_wait_find(s_tcb[i].active_wait))
+            sr_state_fail(io, "a thread waits in a record that is not there");
 }
 
 void sched_state_walk(SrStateIo *io) {
@@ -5083,6 +5142,7 @@ void sched_state_walk(SrStateIo *io) {
         s_cur = -1;
     }
     for (int i = 0; i < count; i++) sched_state_walk_thread(io, &s_tcb[i]);
+    sched_state_walk_waits(io);
     SR_STATE_FIELD(io, s_last_pick);
     SR_STATE_FIELD(io, s_hold_expiry);
     SR_STATE_FIELD(io, s_interrupts_enabled);
@@ -5485,7 +5545,10 @@ int sched_wait_block(SrWaitHandle handle, uint32_t remaining, int timed) {
     WaitInvocation *w = sched_wait_find(handle);
     if (!w || s_cur < 0 || w->owner != &s_tcb[s_cur] ||
         w->owner->active_wait || w->owner->uid != w->owner_uid) abort();
-    if (w->result_valid) return 0;
+    if (w->result_valid) {
+        s_tcb[s_cur].park_next = SR_PARK_NONE;   /* the block it named does not happen */
+        return 0;
+    }
     TCB *owner = w->owner;
     owner->active_wait = handle;
     owner->is_cb_wait = w->callback_enabled;
@@ -5493,8 +5556,14 @@ int sched_wait_block(SrWaitHandle handle, uint32_t remaining, int timed) {
     int expired = 0;
     if (timed) expired = sched_block_on_timeout(w->object, remaining);
     else sched_block_on(w->object);
-    /* No callbacks execute between block return and outcome capture. The
-     * existing thread result slot is transport, not durable invocation storage. */
+    sched_wait_block_ended(w);
+    return expired;
+}
+
+/* No callbacks execute between block return and outcome capture. The
+ * existing thread result slot is transport, not durable invocation storage. */
+static void sched_wait_block_ended(WaitInvocation *w) {
+    TCB *owner = w->owner;
     uint32_t result = 0;
     if (sched_take_wake_result(&result) && !w->result_valid) {
         w->result = result;
@@ -5503,7 +5572,6 @@ int sched_wait_block(SrWaitHandle handle, uint32_t remaining, int timed) {
     owner->active_wait = 0u;
     owner->is_cb_wait = 0;
     w->state = w->result_valid ? SR_WAIT_TERMINAL : SR_WAIT_EXECUTING;
-    return expired;
 }
 
 void sched_wait_callback(SrWaitHandle handle, int active) {

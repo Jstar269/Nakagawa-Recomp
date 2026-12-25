@@ -79,6 +79,16 @@ static const uint32_t k_held_imports[] = {
     0x58b1f937u, /* sceKernelPollSema */
     0x8ffdf9a2u, /* sceKernelCancelSema */
     0xbc6febc5u, /* sceKernelReferSemaStatus */
+    0x278c0df5u, /* sceKernelWaitThreadEnd */
+    0x840e8133u, /* sceKernelWaitThreadEndCB */
+    0xe81caf8fu, /* sceKernelCreateCallback */
+    0xedba5844u, /* sceKernelDeleteCallback */
+    0xc11ba8c4u, /* sceKernelNotifyCallback */
+    0x349d6d6cu, /* sceKernelCheckCallback */
+    0xba4051d6u, /* sceKernelCancelCallback */
+    0x2a3d44ffu, /* sceKernelGetCallbackCount */
+    0x730ed8bcu, /* sceKernelReferCallbackStatus */
+    0x4ac57943u, /* sceKernelRegisterExitCallback */
 };
 
 static uint32_t s_other_nid;      /* the first import called outside the list */
@@ -112,6 +122,8 @@ static const struct {
     {0x82826f70u, SR_PARK_SLEEP_CB}, /* sceKernelSleepThreadCB */
     {0x4e3a1105u, SR_PARK_SEMA},     /* sceKernelWaitSema */
     {0x6d212bacu, SR_PARK_SEMA},     /* sceKernelWaitSemaCB */
+    {0x278c0df5u, SR_PARK_JOIN},     /* sceKernelWaitThreadEnd */
+    {0x840e8133u, SR_PARK_JOIN},     /* sceKernelWaitThreadEndCB */
 };
 
 static int import_continues(uint32_t nid, SrParkWait wait) {
@@ -130,6 +142,9 @@ static void finish_import(CpuState *s, uint32_t nid) {
     switch (sched_parked_wait()) {
     case SR_PARK_SEMA:
         result = hle_sema_wait_restored(s, nid == 0x6d212bacu);
+        break;
+    case SR_PARK_JOIN:
+        result = hle_thread_end_wait_restored(s, nid == 0x840e8133u);
         break;
     case SR_PARK_DELAY_CB:
         result = hle_delay_cb_restored();
@@ -363,6 +378,7 @@ static Walk s_settings_walk = {settings_walk};
 static Walk s_sched_walk = {sched_state_walk};
 static Walk s_kernel_walk = {hle_kernel_state_walk};
 static Walk s_sync_walk = {hle_sync_state_walk};
+static Walk s_callback_walk = {hle_callback_state_walk};
 static Walk s_ctrl_walk = {hle_ctrl_state_walk};
 static Walk s_display_walk = {hle_display_state_walk};
 static Walk s_ge_walk = {ge_state_walk};
@@ -376,6 +392,7 @@ static const NkStateExporter k_exporters[] = {
     {NKSTATE_PAGES_TAG, "guest memory", NKSTATE_PAGES_VERSION, pages_save, pages_load, NULL},
     {"KERN", "kernel object ids", 1u, walk_save, walk_load, &s_kernel_walk},
     {"SYNC", "semaphores", 1u, walk_save, walk_load, &s_sync_walk},
+    {"CALB", "callbacks", 1u, walk_save, walk_load, &s_callback_walk},
     {"CTRL", "pad", 1u, walk_save, walk_load, &s_ctrl_walk},
     {"DISP", "display", 1u, walk_save, walk_load, &s_display_walk},
     {"GE  ", "GE registers and depth", 1u, walk_save, walk_load, &s_ge_walk},
@@ -427,7 +444,8 @@ static void save_at_point(void) {
         return;
     }
     NkStateStatus status = NKSTATE_OK;
-    if (!sched_state_quiet(detail, sizeof detail) || !hle_ge_state_quiet(detail, sizeof detail)) {
+    if (!sched_state_quiet(detail, sizeof detail) || !hle_callback_state_quiet(detail, sizeof detail) ||
+        !hle_ge_state_quiet(detail, sizeof detail)) {
         status = NKSTATE_NOT_QUIET;
     } else if (!frame_set_open(&s_frames)) {
         status = NKSTATE_NO_MEMORY;

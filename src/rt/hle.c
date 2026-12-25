@@ -2590,6 +2590,51 @@ VplPool *vpl_lookup(uint32_t uid) {
     return NULL;
 }
 
+/* The wait of sceKernelWaitThreadEnd[CB] once its record stands. `restored`: a direct save state put
+ * the thread back inside the block, which has just ended; the record and the deadline are with it. */
+static uint32_t thread_end_wait(CpuState *s, SrWaitHandle invocation, uint64_t deadline, int is_cb,
+                                int restored) {
+    const uint32_t uid = A0, toptr = A1;
+    const uint32_t self = sched_current_uid();
+    uint32_t status = 0u;
+    for (;;) {
+        int expired;
+        if (restored) {
+            uint64_t words[SR_PARK_WORDS];
+            expired = sched_finish_parked_wait_block(toptr != 0u, words, &invocation);
+            deadline = words[0];
+            restored = 0;
+        } else {
+            if (sched_wait_take_result(invocation, &status)) break;
+            if (is_cb && sr_thread_has_pending_callbacks(self)) {
+                sched_wait_callback(invocation, 1);
+                sr_thread_dispatch_callbacks();
+                sched_wait_callback(invocation, 0);
+                if (sched_wait_take_result(invocation, &status)) break;
+            }
+            status = sched_thread_exit_status(uid);
+            if (status != 0x800201A4u) break;
+            uint32_t remaining = 0u;
+            if (toptr) {
+                sched_vtime_refresh();
+                uint64_t now = sched_vtime_us();
+                if (now >= deadline) { status = SCE_KERNEL_ERROR_WAIT_TIMEOUT; break; }
+                remaining = (uint32_t)(deadline - now);
+            }
+            sched_park_next_block(SR_PARK_JOIN, deadline, 0u);
+            expired = sched_wait_block(invocation, remaining, toptr != 0u);
+        }
+        if (sched_wait_take_result(invocation, &status)) break;
+        if (expired) { status = SCE_KERNEL_ERROR_WAIT_TIMEOUT; break; }
+    }
+    if (toptr) {
+        sched_vtime_refresh();
+        uint64_t now = sched_vtime_us();
+        MEM_W32(toptr, now < deadline ? (uint32_t)(deadline - now) : 0u);
+    }
+    (void)sched_wait_finish(invocation);
+    return status;
+}
 uint32_t h_WaitThreadEnd_impl(CpuState *s, int is_cb) {
     uint32_t uid = A0, toptr = A1;
     uint32_t self = sched_current_uid();
@@ -2616,34 +2661,10 @@ uint32_t h_WaitThreadEnd_impl(CpuState *s, int is_cb) {
      * allow this target to exit/delete before this invocation first blocks. */
     SrWaitHandle invocation = sched_wait_begin_join(uid, deadline, is_cb);
     if (!invocation) return 0x80020190u;
-    for (;;) {
-        if (sched_wait_take_result(invocation, &status)) break;
-        if (is_cb && sr_thread_has_pending_callbacks(self)) {
-            sched_wait_callback(invocation, 1);
-            sr_thread_dispatch_callbacks();
-            sched_wait_callback(invocation, 0);
-            if (sched_wait_take_result(invocation, &status)) break;
-        }
-        status = sched_thread_exit_status(uid);
-        if (status != 0x800201A4u) break;
-        uint32_t remaining = 0u;
-        if (toptr) {
-            sched_vtime_refresh();
-            uint64_t now = sched_vtime_us();
-            if (now >= deadline) { status = SCE_KERNEL_ERROR_WAIT_TIMEOUT; break; }
-            remaining = (uint32_t)(deadline - now);
-        }
-        int expired = sched_wait_block(invocation, remaining, toptr != 0u);
-        if (sched_wait_take_result(invocation, &status)) break;
-        if (expired) { status = SCE_KERNEL_ERROR_WAIT_TIMEOUT; break; }
-    }
-    if (toptr) {
-        sched_vtime_refresh();
-        uint64_t now = sched_vtime_us();
-        MEM_W32(toptr, now < deadline ? (uint32_t)(deadline - now) : 0u);
-    }
-    (void)sched_wait_finish(invocation);
-    return status;
+    return thread_end_wait(s, invocation, deadline, is_cb, 0);
+}
+uint32_t hle_thread_end_wait_restored(CpuState *s, int is_cb) {
+    return thread_end_wait(s, 0u, 0u, is_cb, 1);
 }
 
 /* Forward declaration for nested-frame guest execution. */

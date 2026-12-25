@@ -635,6 +635,34 @@ static int sr_callback_reserve_one(void) {
     return 1;
 }
 
+int hle_callback_state_quiet(char *why, size_t cap) {
+    if (s_callback_dispatch_depth == 0) return 1;
+    snprintf(why, cap, "a callback is running");
+    return 0;
+}
+
+void hle_callback_state_walk(SrStateIo *io) {
+    uint64_t count = s_callbacks_len;
+    SR_STATE_FIELD(io, count);
+    if (!io->failed && io->loading) {
+        if (count > (io->in_len - io->in_pos) / sizeof(*s_callbacks)) {
+            sr_state_fail(io, "%llu callbacks do not fit the segment", (unsigned long long)count);
+            return;
+        }
+        s_callbacks_len = 0;
+        while (s_callbacks_len < count) {
+            if (!sr_callback_reserve_one()) { sr_state_fail(io, "out of memory"); return; }
+            s_callbacks[s_callbacks_len++].used = 1;   /* so that a full table grows and is not packed */
+        }
+    }
+    for (size_t i = 0; i < count && !io->failed; i++) {
+        SR_STATE_FIELD(io, s_callbacks[i]);
+        if (!io->failed && memchr(s_callbacks[i].name, 0, sizeof s_callbacks[i].name) == NULL)
+            sr_state_fail(io, "a callback's name does not end");
+    }
+    SR_STATE_FIELD(io, s_exit_cb_uid);
+}
+
 uint32_t sr_callback_table_register(uint32_t name_addr, uint32_t entry,
                                     uint32_t arg, uint32_t *error_out) {
     if (error_out) *error_out = 0x80020190u;

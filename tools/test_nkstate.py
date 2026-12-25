@@ -370,7 +370,8 @@ class DirectStateImportListTest(unittest.TestCase):
             "sceKernelDelayThread": "SR_PARK_DELAY", "sceKernelDelaySysClockThread": "SR_PARK_DELAY",
             "sceKernelDelayThreadCB": "SR_PARK_DELAY_CB", "sceKernelDelaySysClockThreadCB": "SR_PARK_DELAY_CB",
             "sceKernelSleepThread": "SR_PARK_SLEEP", "sceKernelSleepThreadCB": "SR_PARK_SLEEP_CB",
-            "sceKernelWaitSema": "SR_PARK_SEMA", "sceKernelWaitSemaCB": "SR_PARK_SEMA"})
+            "sceKernelWaitSema": "SR_PARK_SEMA", "sceKernelWaitSemaCB": "SR_PARK_SEMA",
+            "sceKernelWaitThreadEnd": "SR_PARK_JOIN", "sceKernelWaitThreadEndCB": "SR_PARK_JOIN"})
         cases = {nid: name for nid, _, name in rows}
         self.assertEqual(cases, {nid: self.held().get(nid) for nid in cases})
 

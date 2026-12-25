@@ -116,6 +116,7 @@ typedef enum SrParkWait {
     SR_PARK_SLEEP_CB, /* sched_thread_sleep_cb: its loop goes on */
     SR_PARK_ANSWER,   /* sched_preempt_answer: a stronger thread runs, then this answer */
     SR_PARK_SEMA,     /* sceKernelWaitSema[CB]: hle_sema_wait_restored */
+    SR_PARK_JOIN,     /* sceKernelWaitThreadEnd[CB]: hle_thread_end_wait_restored */
 } SrParkWait;
 
 typedef struct SrStateThreadRef {
@@ -168,6 +169,8 @@ void sched_park_next_block(SrParkWait kind, uint64_t word0, uint64_t word1);
 /* The current thread, restored in such a block: its words, and the rest of the block. Returns what
  * the block returns: 1 when a timed one (`timed`) ran out. */
 int sched_finish_parked_block(int timed, uint64_t words[SR_PARK_WORDS]);
+/* The same for sched_wait_block: `*handle` is the wait record the thread was blocked in. */
+int sched_finish_parked_wait_block(int timed, uint64_t words[SR_PARK_WORDS], SrWaitHandle *handle);
 /* The same for a delay: 1 with `*released` when sceKernelReleaseWaitThread ended it. */
 int sched_finish_parked_delay(uint64_t *word0, uint32_t *released);
 /* What the current thread, restored, waits in. */
@@ -194,6 +197,12 @@ void hle_sync_state_walk(SrStateIo *io);
 uint32_t hle_sema_wait_restored(CpuState *s, int is_cb);
 /* hle_kernel_thread.c: the rest of sceKernelDelayThreadCB and sceKernelDelaySysClockThreadCB. */
 uint32_t hle_delay_cb_restored(void);
+/* The callbacks a program made and the one it named for its exit; quiet: 1 when none is running,
+ * otherwise 0 and why. */
+void hle_callback_state_walk(SrStateIo *io);
+int hle_callback_state_quiet(char *why, size_t cap);
+/* hle.c: the rest of sceKernelWaitThreadEnd[CB] for a thread restored inside its block. */
+uint32_t hle_thread_end_wait_restored(CpuState *s, int is_cb);
 
 /* hle_input.c and hle_route.c: the pad's sample ring and the scripted-input player. */
 int hle_ctrl_state_quiet(char *why, size_t cap);

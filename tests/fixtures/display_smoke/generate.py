@@ -3103,6 +3103,11 @@ def savestate_smoke(build_dir: Path) -> int:
 #   waiter, strongest    waits on a semaphore that main signals once a frame, with and without
 #                        callbacks: until the time runs out, until the signal, and without a limit
 #   sleeper, stronger    sleeps in sceKernelSleepThread and sceKernelSleepThreadCB
+#   joiner, stronger     starts a child that ends some 4 ms later and waits for its end, with and
+#                        without callbacks: too short a time, a longer one, and without a limit
+#
+# The last four own a callback each, which main notifies once a frame: it runs in the owner's next or
+# current wait that serves callbacks, and adds what it is given to a sum.
 #
 # What each of their waits answers goes into a sum that main logs.
 #
@@ -3124,7 +3129,8 @@ DIRECT_PAD_TICKER = DIRECT_PAD + 0xC0
 DIRECT_PEEKED = 8
 DIRECT_SHOWN_STEP = 0x80000        # main shows FRAMEBUFFER and, every other frame, this far behind it
 DIRECT_DEPTH_OFFSET = 0x110000     # the depth surface's offset in VRAM
-DIRECT_MODE_NORMAL, DIRECT_MODE_NOT_HELD, DIRECT_MODE_PAD_WAIT, DIRECT_MODE_STALLED_LIST = range(4)
+DIRECT_MODE_NORMAL, DIRECT_MODE_NOT_HELD, DIRECT_MODE_PAD_WAIT, DIRECT_MODE_STALLED_LIST, DIRECT_MODE_LONG_CALLBACK = \
+    range(5)
 
 DIRECT_IMPORTS = (
     ("sceDisplay", (("sceDisplaySetMode", 0x0E20F177), ("sceDisplaySetFrameBuf", 0x289D82FE),
@@ -3138,6 +3144,9 @@ DIRECT_IMPORTS = (
                           ("sceKernelSleepThread", 0x9ACE131E), ("sceKernelSleepThreadCB", 0x82826F70),
                           ("sceKernelWakeupThread", 0xD59EAD2F), ("sceKernelDelayThreadCB", 0x68DA9E36),
                           ("sceKernelSuspendThread", 0x9944F31F), ("sceKernelResumeThread", 0x75156E8F),
+                          ("sceKernelWaitThreadEnd", 0x278C0DF5), ("sceKernelWaitThreadEndCB", 0x840E8133),
+                          ("sceKernelCreateCallback", 0xE81CAF8F), ("sceKernelNotifyCallback", 0xC11BA8C4),
+                          ("sceKernelGetCallbackCount", 0x2A3D44FF), ("sceKernelCheckCallback", 0x349D6D6C),
                           ("sceKernelCreateVpl", 0x56C039B5))),
     ("sceCtrl", (("sceCtrlSetSamplingMode", 0x1F4011E6), ("sceCtrlPeekBufferPositive", 0x3A622550),
                  ("sceCtrlReadBufferPositive", 0x1F803938))),
@@ -3205,12 +3214,15 @@ class _Assembler:
         return _words(self.words), relocations
 
 
+DIRECT_CALLBACK_OWNERS = ("ticker", "waiter", "sleeper", "joiner")
+
+
 def _direct_data() -> tuple[bytes, dict[str, int], tuple[_PrxSection, ...], list[tuple[int, int]], int]:
     """The data segment, the offsets of its named words, its sections, its relocations (the stub
     table's text words are relocated by the caller's stub offset) and its size in memory."""
     names = bytearray()
     offsets: dict[str, int] = {}
-    for text in ("worker", "ticker", "waiter", "sleeper", *(library for library, _ in DIRECT_IMPORTS)):
+    for text in ("worker", "ticker", "waiter", "sleeper", "joiner", "child", *(library for library, _ in DIRECT_IMPORTS)):
         offsets[text] = MODULE_INFO_SIZE + len(names)
         names += text.encode("ascii") + b"\0"
     libstub = (MODULE_INFO_SIZE + len(names) + 3) & ~3
@@ -3219,7 +3231,9 @@ def _direct_data() -> tuple[bytes, dict[str, int], tuple[_PrxSection, ...], list
     end = config + 8
     offsets.update(libstub=libstub, nids=nids, frames=config, mode=config + 4)
     for index, name in enumerate(("stop", "count", "value", "ticks", "tick_sum", "sema", "timeout", "wait_sum",
-                                  "sleep_sum", "worker_id", "ticker_id", "waiter_id", "sleeper_id")):
+                                  "sleep_sum", "worker_id", "ticker_id", "waiter_id", "sleeper_id", "joiner_id",
+                                  "child_id", "join_sum", "join_timeout", "ended", "callback_sum",
+                                  *(f"{owner}_callback" for owner in DIRECT_CALLBACK_OWNERS))):
         offsets[name] = end + 4 * index
     data = bytearray(end)
     data[0:MODULE_INFO_SIZE] = struct.pack("<HH28s5I", 0, 0x0100, DIRECT_BUILD_STEM.encode("ascii"), 0, 0, 0,
@@ -3244,7 +3258,7 @@ def _direct_data() -> tuple[bytes, dict[str, int], tuple[_PrxSection, ...], list
         _PrxSection(".rodata.sceNid", 1, 2, nids, config - nids, 4),
         _PrxSection(".data", 1, 3, config, end - config, 4),
     )
-    return bytes(data), offsets, sections, relocations, end + 64
+    return bytes(data), offsets, sections, relocations, end + 128
 
 
 def _direct_code(at: dict[str, int]) -> _Assembler:
@@ -3271,6 +3285,12 @@ def _direct_code(at: dict[str, int]) -> _Assembler:
         for word in more:
             asm.emit(_i(0x23, S1, T1, shared(word)), _r(T0, T1, T0, 0, 0x21))
         asm.emit(_i(0x2B, S1, T0, shared(name)))
+
+    def own_callback(owner: str) -> None:
+        asm.li(A0, BASE + DATA_VADDR + at[owner])
+        asm.la(A1, "callback")
+        asm.call("sceKernelCreateCallback", _i(0x09, ZERO, A2, 1 + DIRECT_CALLBACK_OWNERS.index(owner)))
+        asm.emit(_i(0x2B, S1, V0, shared(f"{owner}_callback")))
 
     # main
     asm.prologue(S0, S1, S2)
@@ -3311,7 +3331,8 @@ def _direct_code(at: dict[str, int]) -> _Assembler:
     asm.emit(_i(0x09, ZERO, A1, 2), _i(0x09, ZERO, A2, 0))
     asm.call("sceKernelCreateVpl", _i(0x09, ZERO, A3, 0x1000))
     asm.label("threads")
-    for name, priority in (("worker", 0x30), ("ticker", 0x18), ("waiter", 0x14), ("sleeper", 0x16)):
+    for name, priority in (("worker", 0x30), ("ticker", 0x18), ("waiter", 0x14), ("sleeper", 0x16),
+                           ("joiner", 0x17)):
         asm.li(A0, BASE + DATA_VADDR + at[name])
         asm.la(A1, name)
         asm.emit(_i(0x09, ZERO, A2, priority), _i(0x09, ZERO, A3, 0x1000))
@@ -3387,6 +3408,14 @@ def _direct_code(at: dict[str, int]) -> _Assembler:
     asm.call("sceKernelSignalSema", _i(0x09, ZERO, A1, 1))
     asm.emit(_i(0x23, S1, T0, shared("wait_sum")), _i(0x23, S1, T1, shared("sleep_sum")),
              _i(0x2B, S2, V0, 44), _i(0x2B, S2, T0, 48), _i(0x2B, S2, T1, 52))
+    # How often each callback was notified and not run, then one more time. The two sums: 56 and 60.
+    for owner in DIRECT_CALLBACK_OWNERS:
+        asm.call("sceKernelGetCallbackCount", _i(0x23, S1, A0, shared(f"{owner}_callback")))
+        add_answer("callback_sum")
+        asm.emit(_i(0x23, S1, A0, shared(f"{owner}_callback")))
+        asm.call("sceKernelNotifyCallback", _r(S0, ZERO, A1, 0, 0x21))
+    asm.emit(_i(0x23, S1, T0, shared("callback_sum")), _i(0x23, S1, T1, shared("join_sum")),
+             _i(0x2B, S2, T0, 56), _i(0x2B, S2, T1, 60))
     asm.li(A0, FRAMEBUFFER)
     asm.emit(_i(0x0C, S0, T0, 1), _r(ZERO, T0, T0, DIRECT_SHOWN_STEP.bit_length() - 1, 0x00), _r(A0, T0, A0, 0, 0x21))
     asm.emit(_i(0x09, ZERO, A1, STRIDE), _i(0x09, ZERO, A2, PIXEL_FORMAT))
@@ -3444,10 +3473,66 @@ def _direct_code(at: dict[str, int]) -> _Assembler:
         asm.emit(_r(ZERO, A0, T0, shift, function), _r(A0, T0, A0, 0, 0x26))
     asm.emit(_r(RA, 0, 0, 0, 0x08), _r(A0, A1, V0, 0, 0x21))
 
+    # callback(count, argument, common): it stays as long as it returns 0.
+    asm.label("callback")
+    asm.prologue(S1)
+    shared_base(S1)
+    asm.emit(_r(A0, A1, V0, 0, 0x21), _r(V0, A2, V0, 0, 0x21))
+    add_answer("callback_sum")
+    asm.emit(_i(0x23, S1, T0, shared("mode")), _i(0x09, ZERO, T1, DIRECT_MODE_LONG_CALLBACK))
+    asm.branch(0x05, T0, T1, "called")
+    asm.label("still_called")   # until the run's end
+    asm.call("sceKernelDelayThread", _i(0x09, ZERO, A0, 3000))
+    asm.emit(_i(0x23, S1, T2, shared("stop")))
+    asm.branch(0x04, T2, ZERO, "still_called")
+    asm.label("called")
+    asm.move(V0, ZERO)
+    asm.epilogue(S1)
+
+    # child(arglen, argp): its end's answer is how many ended before it.
+    asm.label("child")
+    asm.prologue(S1)
+    shared_base(S1)
+    asm.call("sceKernelDelayThread", _i(0x09, ZERO, A0, 4000))
+    asm.emit(_i(0x23, S1, V0, shared("ended")), _i(0x09, V0, V0, 1), _i(0x2B, S1, V0, shared("ended")))
+    asm.epilogue(S1)
+
+    # joiner
+    asm.label("joiner")
+    asm.prologue(S1)
+    shared_base(S1)
+    own_callback("joiner")
+    asm.li(A0, BASE + DATA_VADDR + at["child"])
+    asm.la(A1, "child")
+    asm.emit(_i(0x09, ZERO, A2, 0x15), _i(0x09, ZERO, A3, 0x1000))
+    asm.call("sceKernelCreateThread", _r(ZERO, ZERO, T0, 0, 0x21))
+    asm.emit(_i(0x2B, S1, V0, shared("child_id")))
+    asm.label("join")
+    for limits in ((("sceKernelWaitThreadEnd", 1500), ("sceKernelWaitThreadEndCB", 1200),
+                    ("sceKernelWaitThreadEndCB", 30000)),
+                   (("sceKernelWaitThreadEnd", 30000),), (("sceKernelWaitThreadEnd", 0),),
+                   (("sceKernelWaitThreadEndCB", 0),)):
+        asm.emit(_i(0x23, S1, A0, shared("child_id")), _i(0x09, ZERO, A1, 4))
+        asm.call("sceKernelStartThread", _i(0x09, S1, A2, shared("frames")))
+        for call, limit in limits:
+            asm.emit(_i(0x09, ZERO, T0, limit), _i(0x2B, S1, T0, shared("join_timeout")),
+                     _i(0x23, S1, A0, shared("child_id")))
+            asm.call(call, _i(0x09, S1, A1, shared("join_timeout")) if limit else _r(ZERO, ZERO, A1, 0, 0x21))
+            add_answer("join_sum", "join_timeout")
+        asm.call("sceKernelCheckCallback")
+        add_answer("join_sum")
+        asm.emit(_i(0x23, S1, T2, shared("stop")))
+        asm.branch(0x05, T2, ZERO, "join_end")
+    asm.branch(0x04, ZERO, ZERO, "join")
+    asm.label("join_end")
+    asm.move(V0, ZERO)
+    asm.epilogue(S1)
+
     # ticker
     asm.label("ticker")
     asm.prologue(S1)
     shared_base(S1)
+    own_callback("ticker")
     asm.label("tick")
     asm.emit(_i(0x23, S1, T0, shared("mode")), _i(0x09, ZERO, T1, DIRECT_MODE_PAD_WAIT))
     asm.branch(0x04, T0, T1, "tick_pad")
@@ -3492,6 +3577,7 @@ def _direct_code(at: dict[str, int]) -> _Assembler:
     asm.label("waiter")
     asm.prologue(S1)
     shared_base(S1)
+    own_callback("waiter")
     asm.label("wait")
     for call, limit in (("sceKernelWaitSema", 5000), ("sceKernelWaitSema", 40000),
                         ("sceKernelWaitSemaCB", 7000), ("sceKernelWaitSemaCB", 40000),
@@ -3511,6 +3597,7 @@ def _direct_code(at: dict[str, int]) -> _Assembler:
     asm.label("sleeper")
     asm.prologue(S1)
     shared_base(S1)
+    own_callback("sleeper")
     asm.label("sleep")
     for call in ("sceKernelSleepThread", "sceKernelSleepThreadCB"):
         asm.call(call)
@@ -3596,11 +3683,12 @@ def _direct_stream(path: Path) -> dict[int, str]:
 
 # The points passed over after DIRECT_POINTS_FRAME, and the calls a thread must have been saved in.
 DIRECT_POINTS_FRAME = 7
-DIRECT_POINTS = (0, 1, 2, 6, 7, 32)
+DIRECT_POINTS = (0, 5, 11, 13, 16, 49)
 DIRECT_WAITS = frozenset((
     "sceDisplayWaitVblankStart", "sceKernelDelayThread", "sceKernelDelayThreadCB", "sceKernelSignalSema",
     "sceKernelSleepThread", "sceKernelSleepThreadCB", "sceKernelWaitSema", "sceKernelWaitSemaCB",
-    "sceKernelWakeupThread"))
+    "sceKernelWakeupThread", "sceKernelStartThread", "sceKernelWaitThreadEnd",
+    "sceKernelWaitThreadEndCB"))
 
 
 def _direct_waits(payload: bytes) -> set[str]:
@@ -3806,6 +3894,7 @@ def direct_state_smoke(build_dir: Path, plain_build_dir: Path | None = None) -> 
         holds = [
             ("a memory pool", {"mode": DIRECT_MODE_NOT_HELD}, "missing-exporter", "sceKernelCreateVpl"),
             ("a wait in sceCtrlReadBufferPositive", {"mode": DIRECT_MODE_PAD_WAIT}, "not-quiet", "0x1f803938"),
+            ("a callback that does not end", {"mode": DIRECT_MODE_LONG_CALLBACK}, "not-quiet", "a callback is running"),
             ("a stalled display list", {"mode": DIRECT_MODE_STALLED_LIST}, "not-quiet", "display list"),
             ("an input script", {"SR_PADSCRIPT": load("pad", b"5 0008 4\n")}, "missing-exporter", "input script"),
             ("an enhanced run", {"SR_ACE": TIMING_ACE_LINE}, "missing-exporter", "Ace Mode"),
