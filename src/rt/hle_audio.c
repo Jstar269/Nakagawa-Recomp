@@ -1151,6 +1151,7 @@ typedef struct {
     int on;                       /* sounding: keyed on, a release included, and source not exhausted */
     int keyed;                    /* the key is down: from KeyOn to KeyOff, a new source or the voice's end */
     int waits;                    /* keyed on without a source, and no grain has run since */
+    int falls;                    /* stopped by a PCM sound: the next grain ends its envelope */
     int paused;                   /* playback pause bit */
     SasVoiceType type;            /* explicit source kind; never inferred from vag */
     uint32_t vag, vag_size;       /* VAG stream base and byte size */
@@ -1200,7 +1201,7 @@ static int s_sas_max_voices = SAS_VOICES;
 static int s_sas_withmix_raw_noted, s_sas_withmix_gain_noted;
 static int s_sas_reverb_noted;   /* likewise, once per process */
 static int s_sas_loop_start_noted, s_sas_pitch_zero_noted;   /* likewise: the two PPSSPP-derived rules */
-static int s_sas_key_before_source_noted;   /* likewise */
+static int s_sas_key_before_source_noted, s_sas_set_while_playing_noted;   /* likewise */
 /* The noise voices' shared generator. A guest reset starts it again, so a program's noise does not
  * depend on how much noise the program before it mixed (audit 2026-11-17). */
 #define SAS_NOISE_SEED 0x12345678u
@@ -1292,7 +1293,7 @@ void sr_hle_test_sas_reset(void) {
     s_sas_withmix_raw_noted = s_sas_withmix_gain_noted = 0;   /* observe the once-per-process notes */
     s_sas_reverb_noted = 0;
     s_sas_loop_start_noted = s_sas_pitch_zero_noted = 0;
-    s_sas_key_before_source_noted = 0;
+    s_sas_key_before_source_noted = s_sas_set_while_playing_noted = 0;
 }
 #endif
 
@@ -1651,6 +1652,10 @@ static void sas_mix_stateful(uint32_t out, int add, int32_t in_gain_l, int32_t i
     for (int vi = 0; vi < s_sas_max_voices; vi++) {
         SasVoice *v = &s_sasv[vi];
         v->waits = 0;
+        if (v->falls) {
+            v->falls = 0;
+            sas_voice_data_ended(v);
+        }
         if (!v->on || v->paused) continue;
         int rs = s_sas_band_limited && v->type == SAS_VOICE_VAG;
         SasVoice pre;
@@ -1801,14 +1806,15 @@ static void sas_voice_restart(SasVoice *v) {
 /* The voice's source plays from its start, its envelope with it. */
 static void sas_voice_start(SasVoice *v) {
     sas_voice_restart(v);
-    sas_envelope_key_on(&v->envelope); v->env_level = 0; v->on = 1;
+    sas_envelope_key_on(&v->envelope); v->env_level = v->falls = 0; v->on = 1;
 }
 
 /* What a voice does whose sound is set while its key is down (#5651). PSP-SAS-005 (sas-key), PSP-measured
  * on one PSP-3000 with custom firmware ARK 5.3.1, 2026-12-25:
  *   a VAG over a playing VAG: the output stays at the first sound's level for the four grains recorded, the
  *     key stays down and the voice stays on; nothing of the new sound is heard (h_SasSetVoice);
- *   a PCM sound over a playing VAG: the voice stops and its key is up (sas_voice_clear_source);
+ *   a PCM sound over a playing VAG: the voice stops and its key is up (sas_voice_clear_source). Its
+ *     height is still at the top right after the setter and 0 after the next grains (h_SasSetVoicePCM);
  *   a VAG on a voice keyed on without a sound: with no grain in between it starts by itself and the key
  *     stays down (h_SasSetVoice); after two grains it is silent and the key is up (sas_voice_clear_source).
  * NOT measured:
@@ -1816,7 +1822,8 @@ static void sas_voice_start(SasVoice *v) {
  *     the same. It plays on here. What comes at its end or loop end, and that the next accepted key-on
  *     starts the new sound, are this runtime's too. sas-next (PSP-SAS-006, not run yet) asks a PSP.
  *   - A sound set over a PCM or noise voice, on a paused voice or in the release, and a PCM or noise sound
- *     for a voice that waits for one: the voice stops, as before the record. */
+ *     for a voice that waits for one: the voice stops, as before the record, and its height stays.
+ *     The one grain after which the height falls is ours too: the record has it after two. */
 
 /* Before a setter gives a voice its new source: the voice stops, and no VAG, PCM or noise source, loop
  * setting or decoder state is left from the one before, and the key is up. That drops a key-on the voice
@@ -1845,6 +1852,12 @@ static uint32_t h_SasSetVoice(CpuState *s) {
     if (!A2 || !sr_guest_span_readable(A2, (uint32_t)size)) return SAS_ERROR_ADDRESS;
     if (v->type == SAS_VOICE_VAG && v->on && v->keyed && !v->paused) {
         v->next_vag = A2; v->next_size = (uint32_t)size; v->next_loop = loop;
+        if (!s_sas_set_while_playing_noted) {
+            s_sas_set_while_playing_noted = 1;
+            fputs("HLE: SAS_SOUND_SET_WHILE_PLAYING: a sound was set on a SAS voice that still plays another "
+                  "one. The voice stays on without the new one, as on a PSP; it waits for the next key-on "
+                  "that is accepted. What a PSP does when the first sound ends is not measured.\n", stderr);
+        }
         return 0;
     }
     const int starts = v->waits && !v->paused;
@@ -1863,6 +1876,7 @@ static uint32_t h_SasSetVoicePCM(CpuState *s) {
     if (samples <= 0 || !sr_size_mul_ok((uint32_t)samples, 2u, &bytes)) return SAS_ERROR_ADPCM_SIZE;
     if (loop_start < -1 || loop_start >= samples) return SAS_ERROR_LOOP_MODE;
     if (!A2 || !sr_guest_span_readable(A2, bytes)) return SAS_ERROR_ADDRESS;
+    v->falls |= v->type == SAS_VOICE_VAG && v->on && v->keyed && !v->paused;
     sas_voice_clear_source(v);
     v->type = SAS_VOICE_PCM; v->pcm = A2; v->pcm_samples = (uint32_t)samples;
     v->pcm_loop_start = loop_start; v->loop_requested = loop_start >= 0;

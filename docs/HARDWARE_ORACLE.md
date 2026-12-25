@@ -4862,9 +4862,8 @@ The voice is a flat VAG of sample `0x0700`, whose full-scale output is `0x06fe`.
 
 `sas-key` (case 218, `run_sas_key` in `tests/fixtures/psp_oracle/probe.c`) measures #5651: a voice is keyed on, with a
 sound or without one, another sound is set with no key-off, two grains run, the voice is keyed on again and two more
-grains run. The run itself is described above, under "PSP-3000 single-case run of `sas-key`". The table and the
-samples below are what the run's report gave; the heights (out5, out7, out8, out11) and the other samples stay with
-the raw log, which is private.
+grains run. The run itself is described above, under "PSP-3000 single-case run of `sas-key`". The tables and the
+samples below are the words of the run that this project uses; the rest stays with the raw log, which is private.
 
 | Cell | Setter (out6) | End flag after it (out9) | Second key-on (out10) | First sample heard after the setter (out14) | After the second key-on (out15) |
 | --- | --- | --- | --- | --- | --- |
@@ -4873,14 +4872,22 @@ the raw log, which is private.
 | `wait-vag` | 0 | `0xfffffffe` | `0x80420016` | `0x21` | not entered |
 | `wait-core-vag` | 0 | `0xffffffff` | 0 | `0xffffffff` (none) | `0x21` |
 
+| Cell | Height before the setter (out5) | Right after it (out7) | After its two grains (out8) | At the end (out11) | End flag at the end (out12) |
+| --- | --- | --- | --- | --- | --- |
+| `play-vag` | `0x3ff00000` | `0x3ff00000` | `0x3ff00000` | `0x3ff00000` | `0xfffffffe` |
+| `play-pcm` | `0x3ff00000` | `0x3ff00000` | 0 | `0x3ff00000` | `0xfffffffe` |
+| `wait-vag` | 0 | 0 | `0x3ff00000` | `0x3ff00000` | `0xfffffffe` |
+| `wait-core-vag` | 0 | 0 | 0 | `0x3ff00000` | `0xfffffffe` |
+
 - *`play-vag`, a VAG set over a playing VAG:* the voice stays on and its key stays down. All 32 samples of `-set` and
   all 32 of `-key` are `0x06fe`. That is the level of the first sound: its samples are all `0x0700`, and at the
   envelope height `0x3ff00000` (PSP-SAS-003) `0x0700` comes out as floor(1792 * 1023 / 1024) = `0x06fe`. The new sound
   has another value in every 28 samples, so none of it is heard. **Open:** whether the first sound plays on or its
   last sample is held, because every sample of it is the same, and what comes at its loop end, which lies 1792 samples
   in and the record ends before it.
-- *`play-pcm`, a PCM sound set over a playing VAG:* silence, and the key is up. The second key-on starts the PCM ramp
-  (`0x1000` + 8 i) at its start: `0000 0000 0000 107b 10fb 117b 11fb 127b`, every 16th sample.
+- *`play-pcm`, a PCM sound set over a playing VAG:* silence, and the key is up. The height is still at the top right
+  after the setter and 0 after the two grains. The second key-on starts the PCM ramp (`0x1000` + 8 i) at its start:
+  `0000 0000 0000 107b 10fb 117b 11fb 127b`, every 16th sample.
 - *`wait-vag`, a key-on without a sound, then the VAG with no grain in between:* the sound starts by itself after 33
   zeros, from block 0 (`f901`, which is -`0x0700` at that height), and the key stays down.
 - *`wait-core-vag`, the same with two grains in between:* silence, and the key is up. The second key-on plays the VAG

@@ -23696,7 +23696,8 @@ class Record20261015Tests(unittest.TestCase):
                      "PSP-SAS-006"):
             self.assertIn(term, section)
         cells = [line for line in section.splitlines() if line.startswith("| `")]
-        self.assertEqual([line.split("`")[1] for line in cells], list(parse_golden.SAS_KEY_CELLS))
+        self.assertEqual([line.split("`")[1] for line in cells], list(parse_golden.SAS_KEY_CELLS) * 2)
+        self.assertIn("| `play-pcm` | `0x3ff00000` | `0x3ff00000` | 0 | `0x3ff00000` | `0xfffffffe` |", cells)
 
     def test_the_owner_reads_of_2026_11_12_keep_their_evidence_classes(self) -> None:
         # hle-std-handles: the game-context launch (boot 200) adds to the XMB measurement (boot 135).
