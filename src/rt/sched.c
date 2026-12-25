@@ -178,9 +178,19 @@ _Static_assert(SR_VBLANK_STACK_TOP == SR_NESTED_FRAME_BASE,
                "the VBLANK reservation must end exactly at the nested-frame region base");
 /* The arena's free ranges are disjoint and coalesced, so a live extent separates any two of them:
  * there is at most one more range than live extents. The extents are the thread stacks (one per
- * TCB, MAXTHREADS) and the user partition's High blocks (sched_partition_alloc_high, at most
- * SR_SCHED_ARENA_HIGH_BLOCK_MAX live, recomp.h), so neither a release nor a split finds it full. */
-#define SR_STACK_RANGE_MAX   (MAXTHREADS + SR_SCHED_ARENA_HIGH_BLOCK_MAX + 1)
+ * TCB, MAXTHREADS, and up to SCHED_STACK_EXTEND_MAX extensions of each) and the user partition's
+ * High blocks (sched_partition_alloc_high, at most SR_SCHED_ARENA_HIGH_BLOCK_MAX live, recomp.h), so
+ * neither a release nor a split finds it full. */
+#define SCHED_STACK_EXTEND_MAX 4
+#define SR_STACK_RANGE_MAX   (MAXTHREADS * (1 + SCHED_STACK_EXTEND_MAX) + SR_SCHED_ARENA_HIGH_BLOCK_MAX + 1)
+
+/* One guest stack: its user-visible range, the bytes taken for it and where they came from. */
+typedef struct {
+    uint32_t base;
+    uint32_t size;
+    uint32_t reservation;
+    int      in_partition;
+} SchedStack;
 
 typedef struct {
     uint32_t base;
@@ -249,6 +259,10 @@ typedef struct {
     uint32_t stack_reservation;   /* user stack plus synthetic TLS reservation */
     int      stack_in_partition;  /* the stack is a block taken from the user partition's free
                                    * list below its bump pointer, not from the arena above it */
+    /* sceKernelExtendThreadStack: the stacks under the current one, outermost first. While a
+     * function runs on an extension the four fields above describe that extension. */
+    SchedStack under[SCHED_STACK_EXTEND_MAX];
+    int      extensions;
     /* Flight-recorder thread snapshot (schema 6). import_active/import_nid hold this
      * thread's sr_import_active/sr_import_nid while it is switched out, so a block records
      * the import the thread itself is inside, never another thread's. */
@@ -738,6 +752,12 @@ uint32_t sched_guest_stack_floor_above(uint32_t addr) {
         if (t->stack_reservation == 0u || t->stack_released || t->stack_in_partition) continue;
         if (t->stack_base >= addr && t->stack_base < floor) floor = t->stack_base;
     }
+    for (int i = 0; i < s_ntcb; i++) {
+        const TCB *t = &s_tcb[i];
+        for (int k = 0; k < t->extensions; k++)
+            if (!t->under[k].in_partition && t->under[k].base >= addr && t->under[k].base < floor)
+                floor = t->under[k].base;
+    }
     return floor;
 }
 
@@ -749,6 +769,8 @@ int sched_guest_stack_overlaps(uint32_t base, uint32_t end) {
         const TCB *t = &s_tcb[i];
         if (t->stack_reservation == 0u || t->stack_released) continue;
         if (t->stack_base < end && t->stack_base + t->stack_reservation > base) return 1;
+        for (int k = 0; k < t->extensions; k++)
+            if (t->under[k].base < end && t->under[k].base + t->under[k].reservation > base) return 1;
     }
     return 0;
 }
@@ -3373,8 +3395,19 @@ static void stack_reservation_release(uint32_t base, uint32_t size, int in_parti
     s_partition_hole_release(base, size);
 }
 
+/* Give the extension the thread's code ran on back and make the stack under it current. */
+static void sched_pop_stack_extension(TCB *t) {
+    stack_reservation_release(t->stack_base, t->stack_reservation, t->stack_in_partition);
+    const SchedStack *under = &t->under[--t->extensions];
+    t->stack_base = under->base;
+    t->stack_size = under->size;
+    t->stack_reservation = under->reservation;
+    t->stack_in_partition = under->in_partition;
+}
+
 static void sched_release_thread_stack(TCB *t) {
     if (!t || t->stack_released) return;
+    while (t->extensions > 0) sched_pop_stack_extension(t);
     stack_reservation_release(t->stack_base, t->stack_reservation, t->stack_in_partition);
     t->stack_released = 1;
 }
@@ -3566,6 +3599,90 @@ void sched_service_kick(uint32_t uid) {
 /* Continuation of sched_create_thread: stack/UID seeding + libc/reent registration.
  * Split out from the main function so the MAXTHREADS-reclaim path can share it
  * without a goto-forward-over-init. Returns the new thread's uid. */
+/* Take `reservation` bytes for a guest stack where a PSP does: the highest free range of the user
+ * partition that holds them, a block the guest freed included. 1 with the low end and its source;
+ * 0 when nothing holds it, said once on stderr for each refused range. */
+static int sched_carve_stack(const char *who, uint32_t reservation, uint32_t *base_out,
+                             int *in_partition_out) {
+    uint32_t user_base = 0;
+    int in_partition = 0;
+    int overlapped = 0;
+    uint32_t overlap_base = 0;
+    int stack_ok = stack_range_alloc(reservation, &user_base);
+    if (stack_ok && s_stack_range_refusal &&
+        s_stack_range_refusal(user_base, user_base + reservation)) {
+        /* The descending arena reached memory the user partition has handed out: no range
+         * above the partition's bump pointer holds the stack. The range never had an owner, so it
+         * goes back to the arena without telling the partition (stack_range_return): the hook
+         * would hand the partition pieces a live stack in a freed block holds. */
+        overlapped = 1;
+        overlap_base = user_base;
+        stack_range_return(user_base, reservation);
+        stack_ok = 0;
+    }
+    if (!stack_ok && s_partition_hole_alloc && s_partition_hole_alloc(reservation, &user_base)) {
+        /* The PSP's rule (stack_range_alloc) is the highest free block that holds the stack,
+         * and a block the guest freed below the bump pointer is one. */
+        in_partition = 1;
+        stack_ok = 1;
+    }
+    if (!stack_ok && overlapped)
+        fprintf(stderr, "%s: stack [0x%08x,0x%08x) would overlap live "
+                "user-partition memory and no free partition block holds it -- failing "
+                "(maps to SCE_KERNEL_ERROR_NO_MEMORY)\n",
+                who, overlap_base, overlap_base + reservation);
+    /* The 0xFF fill and the k0/TLS seeding below write through host pointers over the
+     * whole reservation, so the span is checked before anything is written. */
+    if (stack_ok && !sr_guest_span_writable(user_base, reservation)) {
+        fprintf(stderr, "%s: stack [0x%08x,0x%08x) is not writable guest "
+                "memory -- failing (maps to SCE_KERNEL_ERROR_NO_MEMORY)\n",
+                who, user_base, user_base + reservation);
+        /* Nobody owned it yet: a freed partition block goes back to the partition, an arena
+         * range to the arena without the release hook. */
+        if (in_partition) stack_reservation_release(user_base, reservation, 1);
+        else stack_range_return(user_base, reservation);
+        stack_ok = 0;
+    }
+    *base_out = user_base;
+    *in_partition_out = in_partition;
+    return stack_ok;
+}
+
+/* What a new stack holds: evidence at sched_thread_stack_free_size and PSP-THREAD-K0-001. */
+static void sched_fill_stack(const TCB *t, uint32_t base, uint32_t size) {
+    if (t->attr & SCHED_THREAD_ATTR_NO_FILLSTACK) return;
+    memset(SR_HOST(base), SCHED_STACK_FILL_BYTE, size);
+    MEM_W32(base, t->uid);
+}
+
+/* sceKernelExtendThreadStack's stack (hle_kernel_thread.c has the evidence). The calling thread's
+ * stack becomes a new one of `size` bytes, taken, rounded and filled as at creation; its k0 block stays
+ * in the first stack. 1 with the function's first $sp: 16 bytes under the top, the o32 argument area.
+ * 0 when no free memory holds it; -1 when the thread is already SCHED_STACK_EXTEND_MAX deep. */
+int sched_extend_stack(uint32_t size, uint32_t *sp_out) {
+    TCB *t = tcb_by_uid(resolve_thread_uid(0u));
+    if (!t || t->stack_reservation == 0u || size > UINT32_MAX - 0xffu) return 0;
+    if (t->extensions >= SCHED_STACK_EXTEND_MAX) return -1;
+    const uint32_t rounded = (size + 0xffu) & ~0xffu;
+    uint32_t base = 0;
+    int in_partition = 0;
+    if (!sched_carve_stack("sceKernelExtendThreadStack", rounded, &base, &in_partition)) return 0;
+    t->under[t->extensions++] =
+        (SchedStack){ t->stack_base, t->stack_size, t->stack_reservation, t->stack_in_partition };
+    t->stack_base = base;
+    t->stack_size = t->stack_reservation = rounded;
+    t->stack_in_partition = in_partition;
+    sched_fill_stack(t, base, rounded);
+    *sp_out = base + rounded - 0x10u;
+    return 1;
+}
+
+/* The function returned: its stack goes back and the one under it is current again. */
+void sched_end_stack_extension(void) {
+    TCB *t = tcb_by_uid(resolve_thread_uid(0u));
+    if (t && t->extensions > 0) sched_pop_stack_extension(t);
+}
+
 static uint32_t sched_create_thread_finish(TCB *t, uint32_t entry, int priority, uint32_t stack_size) {
     (void)priority;
     /* Stack fit check FIRST: a create whose stack cannot be carved out of the descending
@@ -3597,43 +3714,7 @@ static uint32_t sched_create_thread_finish(TCB *t, uint32_t entry, int priority,
     uint32_t reservation = user_sz;
     uint32_t user_base = 0;
     int in_partition = 0;
-    int overlapped = 0;
-    uint32_t overlap_base = 0;
-    int stack_ok = stack_range_alloc(reservation, &user_base);
-    if (stack_ok && s_stack_range_refusal &&
-        s_stack_range_refusal(user_base, user_base + reservation)) {
-        /* The descending arena reached memory the user partition has handed out: no range
-         * above the partition's bump pointer holds the stack. The range never had an owner, so it
-         * goes back to the arena without telling the partition (stack_range_return): the hook
-         * would hand the partition pieces a live stack in a freed block holds. */
-        overlapped = 1;
-        overlap_base = user_base;
-        stack_range_return(user_base, reservation);
-        stack_ok = 0;
-    }
-    if (!stack_ok && s_partition_hole_alloc && s_partition_hole_alloc(reservation, &user_base)) {
-        /* The PSP's rule (stack_range_alloc) is the highest free block that holds the stack,
-         * and a block the guest freed below the bump pointer is one. */
-        in_partition = 1;
-        stack_ok = 1;
-    }
-    if (!stack_ok && overlapped)
-        fprintf(stderr, "sched_create_thread: stack [0x%08x,0x%08x) would overlap live "
-                "user-partition memory and no free partition block holds it -- failing create "
-                "(maps to SCE_KERNEL_ERROR_NO_MEMORY)\n",
-                overlap_base, overlap_base + reservation);
-    /* The 0xFF fill and the k0/TLS seeding below write through host pointers over the
-     * whole reservation, so the span is checked before anything is written. */
-    if (stack_ok && !sr_guest_span_writable(user_base, reservation)) {
-        fprintf(stderr, "sched_create_thread: stack [0x%08x,0x%08x) is not writable guest "
-                "memory -- failing create (maps to SCE_KERNEL_ERROR_NO_MEMORY)\n",
-                user_base, user_base + reservation);
-        /* Nobody owned it yet: a freed partition block goes back to the partition, an arena
-         * range to the arena without the release hook. */
-        if (in_partition) stack_reservation_release(user_base, reservation, 1);
-        else stack_range_return(user_base, reservation);
-        stack_ok = 0;
-    }
+    int stack_ok = sched_carve_stack("sched_create_thread", reservation, &user_base, &in_partition);
     if (!stack_ok) {
         fprintf(stderr, "sched_create_thread: stack_size=0x%08x exceeds available "
                 "free guest stack ranges below s_stack_top=0x%08x (entry=0x%08x) -- failing create "
@@ -3682,15 +3763,13 @@ static uint32_t sched_create_thread_finish(TCB *t, uint32_t entry, int priority,
     t->stack_size = user_sz;
     t->stack_reservation = reservation;
     t->stack_in_partition = in_partition;
+    t->extensions = 0;
     t->stack_released = 0;
     /* A new stack is filled with 0xFF unless the creation attribute has NO_FILLSTACK
      * (evidence at sched_thread_stack_free_size). On a filled stack the lowest word holds the
      * thread's UID (PSP-THREAD-K0-001, default attribute; the next word reads 0xFFFFFFFF, the
      * fill). Whether a NO_FILLSTACK stack gets that word is not measured, so it is not written. */
-    if (!(t->attr & SCHED_THREAD_ATTR_NO_FILLSTACK)) {
-        memset(SR_HOST(user_base), SCHED_STACK_FILL_BYTE, user_sz);
-        MEM_W32(user_base, t->uid);
-    }
+    sched_fill_stack(t, user_base, user_sz);
     /* The kernel writes the whole block for every attribute, also over a reused stack that a
      * previous thread dirtied (PSP-THREAD-K0-001 K0-REUSE-*): zero except the UID, the stack
      * base and two all-ones words. In particular k0+4 starts at 0: a title's libc stores its
@@ -3734,6 +3813,8 @@ uint32_t sched_start_thread(uint32_t uid, uint32_t arglen, uint32_t argp) {
      * register file so the scheduler re-enters the body fresh. */
     if (t->started && t->state == TH_DORMANT) {
         sched_destroy_thread_coro(t);
+        /* A thread that ended inside sceKernelExtendThreadStack starts again on its own stack. */
+        while (t->extensions > 0) sched_pop_stack_extension(t);
         t->started = 0;
         t->wakeups = 0; t->sleeping = 0; t->wait_obj = 0; t->wake = 0; t->guest_delay = 0;
         /* The re-seeded pc is the entry, where the thread really resumes: the "switched out
@@ -5533,6 +5614,13 @@ int sched_wake_one_object_waiter_with_result(uint32_t thread_uid, uint32_t resul
         return 1;
     }
     return 0;
+}
+
+/* The same, but only for a thread parked on `obj` itself: a CB waiter that is still queued on a pool can
+ * be parked on another object from inside its callback, and that wait is not the pool's to end. */
+int sched_wake_waiter_of_object_with_result(uint32_t obj, uint32_t thread_uid, uint32_t result) {
+    const TCB *t = tcb_by_uid(thread_uid);
+    return t && t->wait_obj == obj && sched_wake_one_object_waiter_with_result(thread_uid, result);
 }
 
 uint64_t sched_vtime_us(void) {

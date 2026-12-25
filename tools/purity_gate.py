@@ -81,6 +81,12 @@ ALLOWLIST: tuple[Allowed, ...] = (
     Allowed("src/rt/sched.c", 0x08800000, 1,
             "SR_STACK_ARENA_FLOOR: start of the PSP user partition, the generic floor of the "
             "thread-stack arena"),
+    Allowed("src/rt/hle_kernel_utils.c", 0x895CD7BE, 1,
+            "MD5 sine constant (RFC 1321 section 3.4) of sceKernelUtilsMd5*, not an address"),
+    Allowed("src/rt/hle_kernel_utils.c", 0x49B40821, 1,
+            "MD5 sine constant (RFC 1321 section 3.4) of sceKernelUtilsMd5*, not an address"),
+    Allowed("src/rt/hle_kernel_utils.c", 0xA9E3E905, 1,
+            "MD5 sine constant (RFC 1321 section 3.4) of sceKernelUtilsMd5*, not an address"),
     Allowed("src/rt/hle_kernel_memory.c", 0x08800000, 1,
             "VOLATILE_PART_END: the end of partition 5, the 4 MiB volatile region below the "
             "user partition (pspautotests tests/sysmem/volatile.expected, #1383)"),

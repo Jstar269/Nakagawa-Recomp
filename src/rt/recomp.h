@@ -3207,6 +3207,7 @@ void     sched_wake_with_result(uint32_t obj, uint32_t result); /* sched_wake + 
 int      sched_take_wake_result(uint32_t *result_out); /* 1 + code when a wake result is pending, else 0 */
 int      sched_count_waiters(uint32_t obj);         /* threads currently blocked on obj */
 int      sched_wake_one_object_waiter_with_result(uint32_t thread_uid, uint32_t result);
+int      sched_wake_waiter_of_object_with_result(uint32_t obj, uint32_t thread_uid, uint32_t result);
 int      sched_wake_one_object_waiter(uint32_t obj, uint32_t thread_uid); /* ready single thread blocked on obj */
 /* Device transfer channel (#303): begin starts the current thread's transfer of
  * duration_us guest microseconds (0 when another thread holds the channel, waiters are
@@ -3384,6 +3385,8 @@ typedef void (*SrUidVisitor)(uint32_t uid, void *ctx);
 int      sched_visit_threadman_ids(int tmid, SrUidVisitor visit, void *ctx);
 uint32_t sched_thread_exit_status(uint32_t uid);
 uint32_t sched_thread_stack_free_size(uint32_t uid);  /* sceKernelGetThreadStackFreeSize */
+int      sched_extend_stack(uint32_t size, uint32_t *sp_out);  /* 1; 0 no memory; -1 too deep */
+void     sched_end_stack_extension(void);
 /* The calling thread's user-visible stack range (sceKernelCheckThreadStack); 0 with no thread. */
 int      sched_current_thread_stack_range(uint32_t *base_out, uint32_t *size_out);
 /* High user-partition blocks, carved from the top of the thread-stack arena (sched.c). At most

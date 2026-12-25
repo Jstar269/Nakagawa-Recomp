@@ -1254,6 +1254,9 @@ int guest_cstr(uint32_t addr, char *out, int max);
 uint32_t free_block(uint32_t uid);
 /* sceNet state (hle_network.c): reset at LoadExec and by the self-tests. */
 void hle_net_reset(void);
+/* A sceUtility module was unloaded: the library it holds (sceHttp, sceSsl) ends with it. */
+enum { UTILITY_NET_HTTP = 0x105u, UTILITY_NET_SSL = 0x106u };
+void hle_net_module_unloaded(uint32_t module);
 int hle_net_inet_initialized(void);
 /* sceUtilityNetconf's ad hoc actions (hle_utility.c) run the ad hoc control library
  * (hle_network.c): Connect (2), Create (4) and Join (5), PPSSPP's action numbers. */
@@ -1433,6 +1436,7 @@ extern UtilityDialog s_net_dialog;
 extern UtilityDialog s_gamedata_dialog;
 extern UtilityDialog s_sharing_dialog;
 void utility_dialogs_reset_locked(void);
+void hle_htmlviewer_reset_locked(void);
 void utility_slot_settle_locked(void);
 int utility_slot_busy(void);   /* the utility slot's holder is active (takes dialog_lock) */
 extern int s_osk_status;

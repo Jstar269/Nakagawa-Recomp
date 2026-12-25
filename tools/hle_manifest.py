@@ -1940,6 +1940,29 @@ def evidence_tier(entry: dict) -> tuple[str, str]:
     return "STATICALLY_SUPPORTED", "dedicated handler registered; no executable coverage"
 
 
+_PPSSPP_ROW_RE = re.compile(r'\{\s*0[xX]([0-9a-fA-F]{1,8})\s*,\s*([^"{}]*?)\s*,\s*"(\w+)"')
+
+
+def ppsspp_gaps(checkout: Path, registered: set[int]) -> list[dict[str, str]]:
+    """The functions a PPSSPP checkout implements and this runtime has no handler for (#5680).
+
+    PPSSPP's Core/HLE/*.cpp tables name each function as `{NID, handler, "name", ...}`; a row with
+    `nullptr` for its handler has no implementation there either and is left out. This says that
+    another implementation exists to read, not what a PSP does.
+    """
+    sources = sorted((checkout / "Core" / "HLE").glob("*.cpp"))
+    if not sources:
+        raise ManifestError(f"no Core/HLE/*.cpp below {checkout}: not a PPSSPP checkout")
+    gaps: dict[int, dict[str, str]] = {}
+    for source in sources:
+        text = _strip_comments(source.read_text(encoding="utf-8", errors="replace"))
+        for nid_text, handler, name in _PPSSPP_ROW_RE.findall(text):
+            nid = int(nid_text, 16)
+            if handler != "nullptr" and nid not in registered:
+                gaps.setdefault(nid, {"nid": f"0x{nid:08x}", "name": name, "source": source.name})
+    return sorted(gaps.values(), key=lambda row: (row["source"], row["name"]))
+
+
 def load_imports(path: Path | None) -> dict[int, dict[str, str]]:
     """Optional imported-NID side of the chain.
 
@@ -2570,6 +2593,13 @@ def main(argv: list[str]) -> int:
              "hle_registry_meta.PROFILE_ZERO_UNREVIEWED_IMPORTS, or when an entry there is "
              "stale (#341)",
     )
+    ap.add_argument(
+        "--ppsspp-gaps",
+        type=Path,
+        metavar="CHECKOUT",
+        help="list the functions a local PPSSPP source checkout implements and this runtime has "
+             "no handler for, only those the --imports module imports when one is given",
+    )
     args = ap.parse_args(argv)
     if args.check_profile_zero_imports and args.imports is None:
         ap.error("--check-profile-zero-imports needs --imports <profile-zero guest module>")
@@ -2585,6 +2615,14 @@ def main(argv: list[str]) -> int:
             if args.check_profile_zero_imports
             else None
         )
+        gaps = (
+            ppsspp_gaps(args.ppsspp_gaps, {int(r["nid"], 16) for r in manifest["registrations"]})
+            if args.ppsspp_gaps is not None
+            else []
+        )
+        if gaps and args.imports is not None:
+            imported = load_imports(args.imports)
+            gaps = [row for row in gaps if int(row["nid"], 16) in imported]
     except (ManifestError, OSError, UnicodeDecodeError) as e:
         print(f"hle_manifest: {e}", file=sys.stderr)
         return 1
@@ -2605,6 +2643,10 @@ def main(argv: list[str]) -> int:
             args.census_markdown.parent.mkdir(parents=True, exist_ok=True)
             args.census_markdown.write_text(md_text, encoding="utf-8")
             print(f"hle_manifest: census markdown -> {args.census_markdown} ({summary})")
+    if args.ppsspp_gaps is not None:
+        for row in gaps:
+            print(f"{row['nid']} {row['name']} ({row['source']})")
+        print(f"hle_manifest: {len(gaps)} functions PPSSPP implements have no handler here")
     if args.write_baseline is not None:
         dump_json(manifest_to_baseline(manifest), args.write_baseline)
         print(f"hle_manifest: baseline -> {args.write_baseline}")
