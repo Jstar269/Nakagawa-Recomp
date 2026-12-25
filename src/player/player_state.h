@@ -797,6 +797,7 @@ typedef enum {
     PLAYER_PICK_DISC = 0,      /* Add disc, Choose another disc, the wizard's Choose */
     PLAYER_PICK_APK,           /* Build for Android > Choose APK */
     PLAYER_PICK_ANDROID_FILE,  /* an Android game's page > Choose exported file (#4212) */
+    PLAYER_PICK_SAVE,          /* Saves > Add a save, on a desktop (#4824) */
     PLAYER_PICK_KIND_COUNT
 } PlayerPickKind;
 
@@ -2053,6 +2054,9 @@ typedef struct {
 } PlayerSaveUnitSummary;
 
 #if defined(NK_PLAYER_STATE_TEST_SEAMS)
+/* Test seam: the most rows the list of refused saves may grow to; growing past it fails as it
+   does when memory runs out (#4851). */
+extern size_t g_player_state_test_save_refused_rows_max;
 /* Test seam (player-state test build only): called in player_app_monitor_game_session
    after its live read of the session file and before it checks whether the child
    still runs, so a test can append what a child wrote between those two points. */
