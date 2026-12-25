@@ -8574,8 +8574,10 @@ class NativePlayerUiTests(unittest.TestCase):
             )
 
             # 1. Off by default: toggling nothing keeps download_cover_art == False and fetches nothing.
+            # Every step waits until the covers have settled (#6028): after a fixed pause a slow
+            # worker's cover was missing, and one that must not be fetched was not looked for.
             add_events = ("WAIT_VIEW=experimental|unsupported|supported|error,15000",
-                          "WAIT_MS=100", "KEY_RETURN", "WAIT_MS=1500")
+                          "WAIT_MS=100", "KEY_RETURN", "WAIT_VIEW=library,5000", "WAIT_COVER_ART=15000")
             off_run = self.next_ui_run(
                 "library", add_events, drop_bytes=("source-owned.iso", iso),
                 disc_list=disc_list, env_extra={"NK_UI_TEST_COVER_ART_DIR": str(cover_dir)},
@@ -8607,7 +8609,7 @@ class NativePlayerUiTests(unittest.TestCase):
 
             # 3. With opt-in ON, verified disc requests sanitized libretro PNG, caches & renders it.
             on_run = self.next_ui_run(
-                "library", add_events + ("KEY_RETURN", "WAIT_MS=800"),
+                "library", add_events + ("KEY_RETURN", "WAIT_COVER_ART=15000"),
                 drop_bytes=("source-owned.iso", iso), disc_list=disc_list,
                 settings={"download_cover_art": True},
                 env_extra={"NK_UI_TEST_COVER_ART_DIR": str(cover_dir)},
@@ -8643,7 +8645,7 @@ class NativePlayerUiTests(unittest.TestCase):
             clear_run = self.next_ui_run(
                 "build-cache",
                 ("WAIT_MS=100", "KEY_TAB", "KEY_TAB", "KEY_TAB", "KEY_TAB", "KEY_RETURN",
-                 "WAIT_MS=200"),
+                 "WAIT_COVER_ART=15000"),
                 settings={"download_cover_art": True},
                 cover_cache={f"{sha1}.png": cover_png},
             )
@@ -8662,7 +8664,7 @@ class NativePlayerUiTests(unittest.TestCase):
                             *self.TO_SETTINGS_BUTTONS, "KEY_RIGHT", "KEY_RETURN",
                             "WAIT_VIEW=build_cache,5000", "WAIT_MS=400",
                             "KEY_TAB", "KEY_TAB", "KEY_TAB", "KEY_TAB", "KEY_RETURN",
-                            "WAIT_MS=1000"),
+                            "WAIT_COVER_ART=15000"),
                 drop_bytes=("source-owned.iso", iso), disc_list=disc_list,
                 settings={"download_cover_art": True}, cover_cache={f"{sha1}.png": cover_png},
                 env_extra={"NK_UI_TEST_COVER_ART_DIR": str(cover_dir)})
