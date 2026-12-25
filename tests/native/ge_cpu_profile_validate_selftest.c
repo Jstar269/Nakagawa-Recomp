@@ -3990,12 +3990,12 @@ static void test_ge_bounding_box_branch(void) {
         { "partial",   VT_TRANSFORM, box_on,    16, 0, 0, 0 },   /* box_on then box_right */
         { "indexed",   VT_TRANSFORM | VT_INDEX8, box_on, 8, 0, 0, 1 },
         { "stalled",   VT_TRANSFORM, box_right,  8, 0, 1, 1 },
+        { "zero",      VT_TRANSFORM, box_right,  0, 0, 0, 1 },
         /* UNMEASURED on the PSP, so the object runs (the behaviour before BJUMP was
-         * emulated): no single edge, a corner behind the eye, through mode, zero count. */
+         * emulated): no single edge, a corner behind the eye, through mode. */
         { "spans",     VT_TRANSFORM, box_spans,  8, 0, 0, 0 },
         { "behind",    VT_TRANSFORM, box_behind, 8, 0, 0, 0 },
         { "through",   BBOX_THROUGH16, box_through, 2, 0, 0, 0 },
-        { "zero",      VT_TRANSFORM, box_right,  0, 0, 0, 0 },
         /* Vertices past the end of guest memory: no test is possible, so the object runs. */
         { "outside",   VT_TRANSFORM, 0x0BFFFFF0u, 8, 0, 0, 0 },
     };
@@ -4053,6 +4053,171 @@ static void test_ge_bounding_box_branch(void) {
     }
     ge_set_gpu_hooks(NULL);
     printf("BBOX cases=%u (software and GPU hooks)\n", (unsigned)(sizeof cases / sizeof cases[0]));
+}
+
+/* The rows of the public PSP recordings pspautotests gpu/bounding count.expected and
+ * planes.expected (#5778), each under its own name: the box, then a BJUMP past a red sprite. */
+#define BBOX_REC_VERTS  0x08700000u          /* up to 0xFFFF positions of three floats */
+
+static void bbox_rec_vertex(uint32_t i, float x, float y, float z) {
+    const float p[3] = { x, y, z };
+    memcpy(SR_HOST(BBOX_REC_VERTS + i * 12u), p, sizeof p);
+}
+
+/* `proj` NULL keeps emit_setup's perspective. */
+static void bbox_rec_run(const char *group, const char *row, const float *proj, int clip,
+                         uint32_t count, int skip) {
+    GeGpuHooks hooks;
+    memset(&hooks, 0, sizeof hooks);
+    hooks.tri = hook_tri; hooks.sprite = hook_sprite; hooks.line = hook_line;
+    hooks.point = hook_point; hooks.flush = hook_flush; hooks.vram_dirty = hook_vram_dirty;
+    for (int hooked = 0; hooked < 2; hooked++) {
+        char name[128];
+        snprintf(name, sizeof name, "bbox_%s[%s] %s", group, row, hooked ? "gpu_hooks" : "software");
+        s_pc = LIST_BBOX;
+        emit_setup();
+        W(0x9C, BBOX_FB_A & 0xFFFFFFu); W(0x9D, 512u); W(0xD2, 3u);
+        W(0x1D, 0); W(0x1F, 0); W(0x20, 0); W(0x21, 0); W(0x22, 0);   /* cull, fog, dither, */
+        W(0x24, 0); W(0x27, 0); W(0x28, 0); W(0xD3, 0);               /* blend, tests, logic op, */
+        W(0xE8, 0); W(0xE9, 0);                                       /* clear mode, masks off */
+        if (proj) matrix(0x3E, 0x3F, proj, 16);
+        W(0x1C, clip ? 1u : 0u);
+        W(0x12, 3u << 7);
+        W(0x10, (BBOX_REC_VERTS >> 8) & 0x0F0000u);
+        W(0x01, BBOX_REC_VERTS & 0xFFFFFFu);
+        W(0x07, count);
+        W(0x09, (s_pc + 16u) & 0xFFFFFFu);                            /* BJUMP past the PRIM */
+        W(0x12, BBOX_THROUGH16);
+        prim(6u, 2u, BBOX_SPRITES);
+        W(0x0F, 0); W(0x0C, 0);
+        MEM_W32(bbox_px(BBOX_FB_A, 11u, 11u), BBOX_SENTINEL);
+        ge_set_gpu_hooks(hooked ? &hooks : NULL);
+        unsigned hook_prims = s_hook_prims;
+        expect(ge_run_list(LIST_BBOX, 0) == 0, name, "list did not reach END");
+        expect(g_ge_prim_count == (skip ? 0ul : 1ul), name,
+               skip ? "the object of a box that is not visible ran"
+                    : "the object of a visible box was skipped");
+        if (hooked)
+            expect(s_hook_prims - hook_prims == (skip ? 0u : 1u), name,
+                   "GPU hooks did not receive the same primitives");
+        else
+            expect(MEM_R32(bbox_px(BBOX_FB_A, 11u, 11u)) == (skip ? BBOX_SENTINEL : BBOX_RED), name,
+                   "the object's pixel does not match the box's answer");
+    }
+    ge_set_gpu_hooks(NULL);
+}
+
+static void test_ge_bounding_box_recordings(void) {
+    uint32_t v = depth_test_vertex(BBOX_SPRITES, 10u, 10u, 0u, BBOX_RED);
+    (void)depth_test_vertex(v, 14u, 14u, 0u, BBOX_RED);
+
+    /* count.expected: `count` vertices at the centre of the screen (inside) or at -999 on every
+     * axis, `swapped` of them from `from` on the other way round. */
+    static const struct { const char *row; uint32_t count; int inside; uint32_t from, swapped; int skip; } counts[] = {
+        { "Single inside", 1u, 1, 0u, 0u, 0 },
+        { "Single outside", 1u, 0, 0u, 0u, 1 },
+        { "Zero", 0u, 1, 0u, 0u, 1 },
+        { "0x100 inside", 0x100u, 1, 0u, 0u, 0 },
+        { "0x100 outside", 0x100u, 0, 0u, 0u, 1 },
+        { "0x1000 inside", 0x1000u, 1, 0u, 0u, 0 },
+        { "0x1000 outside", 0x1000u, 0, 0u, 0u, 1 },
+        { "0xFFFF inside", 0xFFFFu, 1, 0u, 0u, 0 },
+        { "0xFFFF outside", 0xFFFFu, 0, 0u, 0u, 1 },
+        { "0x10000 inside", 0x10000u, 1, 0u, 0u, 1 },
+        { "0x10000 outside", 0x10000u, 0, 0u, 0u, 1 },
+        { "0x10100 inside", 0x10100u, 1, 0u, 0u, 0 },
+        { "0x10100 outside", 0x10100u, 0, 0u, 0u, 1 },
+        { "0xFF outside, 0xFF00 inside", 0xFFFFu, 0, 0xFFu, 0xFF00u, 0 },
+        { "0x100 outside, 0xFEFF inside", 0xFFFFu, 0, 0x100u, 0xFEFFu, 0 },
+        { "0x101 outside, 0xFEFE inside", 0xFFFFu, 0, 0x101u, 0xFEFEu, 0 },
+        { "0xE00 outside, 0x100 inside, 0x100 outside", 0x1000u, 0, 0xE00u, 0x100u, 0 },
+        { "0xE00 outside, 1 inside, 0x1FF outside", 0x1000u, 0, 0xE00u, 1u, 0 },
+        { "0xEFF outside, 1 inside, 0x100 outside", 0x1000u, 0, 0xEFFu, 1u, 0 },
+        { "0xF00 outside, 1 inside, 0xFF outside", 0x1000u, 0, 0xF00u, 1u, 1 },
+        { "0x1E00 outside, 0x100 inside, 0x100 outside", 0x2000u, 0, 0x1E00u, 0x100u, 0 },
+        { "0x1DFF outside, 1 inside, 0x200 outside", 0x2000u, 0, 0x1DFFu, 1u, 1 },
+        { "0x1E00 outside, 1 inside, 0x1FF outside", 0x2000u, 0, 0x1E00u, 1u, 0 },
+        { "0x1EFF outside, 1 inside, 0x100 outside", 0x2000u, 0, 0x1EFFu, 1u, 0 },
+        { "0x1F00 outside, 1 inside, 0xFF outside", 0x2000u, 0, 0x1F00u, 1u, 1 },
+        { "0x100 inside, last outside", 0x100u, 1, 0xFFu, 1u, 0 },
+        { "0x100 outside, last inside", 0x100u, 0, 0xFFu, 1u, 0 },
+        { "0x101 inside, last outside", 0x101u, 1, 0x100u, 1u, 0 },
+        { "0x101 outside, last inside", 0x101u, 0, 0x100u, 1u, 1 },
+        { "1 inside, 0x100 outside", 0x101u, 1, 1u, 0x100u, 0 },
+        { "1 outside, 0x100 inside", 0x101u, 0, 1u, 0x100u, 1 },
+        { "0xFFFF inside, last outside", 0xFFFFu, 1, 0xFFFEu, 1u, 0 },
+        { "0xFFFF outside, last inside", 0xFFFFu, 0, 0xFFFEu, 1u, 1 },
+        /* The names of these two say the reverse of what the recorded program sent: one vertex
+         * outside, all others inside. */
+        { "0xFDFE outside, 1 inside, 0x200 outside", 0xFFFFu, 1, 0xFDFEu, 1u, 0 },
+        { "0xFDFF outside, 1 inside, 0x1FF outside", 0xFFFFu, 1, 0xFDFFu, 1u, 0 },
+    };
+    float proj[16] = { 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1 };
+    for (size_t k = 0; k < sizeof counts / sizeof counts[0]; k++) {
+        /* The program's array holds as many vertices as the count it names, 0x10000 included. */
+        for (uint32_t i = 0; i < counts[k].count; i++) {
+            int swap = i >= counts[k].from && i - counts[k].from < counts[k].swapped;
+            float p = counts[k].inside != swap ? 0.0f : -999.0f;
+            bbox_rec_vertex(i, p, p, p);
+        }
+        bbox_rec_run("count", counts[k].row, proj, 1, counts[k].count, counts[k].skip);
+    }
+
+    /* planes.expected: one vertex at (1, 1, 1) and an identity projection with one diagonal entry
+     * changed. */
+    static const struct { const char *row; int axis; float value; int clip; int skip; } planes[] = {
+        { "X outside negative", 0, -1.01f, 1, 1 },
+        { "X inside negative", 0, -1.0f, 1, 0 },
+        { "X inside positive", 0, 1.0f, 1, 0 },
+        { "X outside positive", 0, 1.01f, 1, 1 },
+        { "Y outside negative", 1, -1.01f, 1, 1 },
+        { "Y inside negative", 1, -1.0f, 1, 0 },
+        { "Y inside positive", 1, 1.0f, 1, 0 },
+        { "Y outside positive", 1, 1.01f, 1, 1 },
+        { "Z outside negative, clamp", 2, -1.01f, 1, 1 },
+        { "Z inside negative, clamp", 2, -1.0f, 1, 0 },
+        { "Z inside positive, clamp", 2, 1.0f, 1, 0 },
+        { "Z outside positive, clamp", 2, 1.01f, 1, 1 },
+        { "Z inside very negative, noclamp", 2, -65535.999f, 0, 0 },
+        { "Z inside negative, noclamp", 2, -1.0f, 0, 0 },
+        { "Z inside positive, noclamp", 2, 1.0f, 0, 0 },
+        { "Z inside very positive, noclamp", 2, 65535.999f, 0, 0 },
+        { "W outside negative", 3, -0.01f, 1, 1 },
+        { "W inside negative", 3, -0.0f, 1, 1 },
+        { "W inside positive", 3, 1.0f, 1, 0 },
+        { "W inside very positive", 3, 65535.999f, 1, 0 },
+    };
+    for (size_t k = 0; k < sizeof planes / sizeof planes[0]; k++) {
+        bbox_rec_vertex(0u, 1.0f, 1.0f, 1.0f);
+        proj[planes[k].axis * 5] = planes[k].value;
+        bbox_rec_run("planes", planes[k].row, proj, planes[k].clip, 1u, planes[k].skip);
+        proj[planes[k].axis * 5] = 1.0f;
+    }
+
+    /* Not in the recordings: whole boxes under a perspective with near 1 and far 100, half of the
+     * corners at depth `a` and half at depth `b`. A box is skipped only when all of it is past one
+     * plane, and never on a case the recordings leave open. */
+    static const struct { const char *name; float a, b; int clip; int skip; } boxes[] = {
+        { "past-far", -110.0f, -120.0f, 1, 1 },
+        { "past-far-clip-off", -110.0f, -120.0f, 0, 0 },
+        { "across-far", -90.0f, -120.0f, 1, 0 },
+        { "before-near", -0.2f, -0.8f, 1, 1 },
+        { "before-near-clip-off", -0.2f, -0.8f, 0, 0 },
+        { "across-near", -0.5f, -2.0f, 1, 0 },
+        { "near-to-far", -0.5f, -120.0f, 1, 0 },
+        { "around-camera", 5.0f, -5.0f, 1, 0 },
+        { "behind-camera", 5.0f, 6.0f, 1, 1 },
+        { "behind-camera-clip-off", 5.0f, 6.0f, 0, 0 },
+    };
+    for (size_t k = 0; k < sizeof boxes / sizeof boxes[0]; k++) {
+        for (uint32_t i = 0; i < 8u; i++)
+            bbox_rec_vertex(i, (i & 1u) ? 0.1f : -0.1f, (i & 2u) ? 0.1f : -0.1f,
+                            (i & 4u) ? boxes[k].b : boxes[k].a);
+        bbox_rec_run("whole", boxes[k].name, NULL, boxes[k].clip, 8u, boxes[k].skip);
+    }
+    printf("BBOX_RECORDINGS count=%u planes=%u whole=%u (software and GPU hooks)\n",
+           (unsigned)(sizeof counts / sizeof counts[0]), (unsigned)(sizeof planes / sizeof planes[0]),
+           (unsigned)(sizeof boxes / sizeof boxes[0]));
 }
 
 /* ---- Render-state motion tap (#2081) on the production GE object ----
@@ -6335,6 +6500,7 @@ int main(int argc, char **argv) {
     test_ge_fb_direct_access();
     test_ge_vram_depth_bit13_absolute_xor();
     test_ge_bounding_box_branch();
+    test_ge_bounding_box_recordings();
     test_ge_vram_view_decode();
     test_ge_vram_view_sources();
     test_ge_vertex_cache(strip_cache);
