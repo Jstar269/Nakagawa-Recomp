@@ -976,24 +976,66 @@ static bool player_display_home_matches(const char *at, const char *home, size_t
            next == ')' || next == ']' || next == ',';
 }
 
+/* The profile folder as given and as nk_platform_real_path resolves it, each with its length
+   without trailing separators; a length of 0 is a spelling not to look for. */
+typedef struct {
+    const char *text[2];
+    size_t length[2];
+} PlayerHomeSpellings;
+
+/* A profile folder can lie behind a link (/home itself is one on some Linux systems), or be given
+   by a short 8.3 name on Windows; a path that was resolved then starts with another spelling of it.
+   This runs for every text drawn and logged, so the folder is resolved only when it is not the one
+   this thread resolved last: once per run. Fewer than three characters is a root ("/", "C:") or too
+   short to tell from other text, as in the report ZIP (_path_regex). `home` must outlive the result. */
+static PlayerHomeSpellings player_home_spellings(const char *home) {
+    static _Thread_local char s_home[MAX_PATH_LEN];
+    static _Thread_local char s_real[MAX_PATH_LEN];
+    PlayerHomeSpellings found = {{home, s_real}, {0u, 0u}};
+    if (!home || !home[0]) return found;
+    if (strcmp(home, s_home) != 0) {
+        size_t size = strlen(home) + 1u;
+        s_real[0] = '\0';
+        s_home[0] = '\0';
+        if (size <= sizeof(s_home)) {
+            memcpy(s_home, home, size);
+            if (!nk_platform_path_is_absolute(home) ||
+                !nk_platform_real_path(home, s_real, sizeof(s_real))) s_real[0] = '\0';
+        }
+    }
+    for (size_t i = 0; i < 2u; ++i) {
+        size_t length = player_display_home_length(found.text[i]);
+        found.length[i] = length < 3u ? 0u : length;
+    }
+    return found;
+}
+
+/* The length of the profile folder at `at`, in the longer spelling that matches; 0 for none. */
+static size_t player_display_home_at(const char *at, const PlayerHomeSpellings *home) {
+    size_t longest = 0;
+    for (size_t i = 0; i < 2u; ++i) {
+        if (home->length[i] > longest &&
+            player_display_home_matches(at, home->text[i], home->length[i]))
+            longest = home->length[i];
+    }
+    return longest;
+}
+
 size_t player_display_text_with_home(const char *in, const char *home,
                                      char *out, size_t out_size) {
     if (!out || out_size == 0) return 0;
     out[0] = '\0';
     if (!in) return 0;
-    size_t home_len = home ? player_display_home_length(home) : 0;
+    const PlayerHomeSpellings spellings = player_home_spellings(home);
     size_t used = 0;
     const char *p = in;
     while (*p) {
-        bool hit = false;
+        /* A match must start a path component, not continue a name. */
+        bool at_boundary = p == in ||
+            !(isalnum((unsigned char)p[-1]) || p[-1] == '_' ||
+              p[-1] == '.' || p[-1] == '-');
+        size_t home_len = at_boundary ? player_display_home_at(p, &spellings) : 0u;
         if (home_len > 0) {
-            /* A match must start a path component, not continue a name. */
-            bool at_boundary = p == in ||
-                !(isalnum((unsigned char)p[-1]) || p[-1] == '_' ||
-                  p[-1] == '.' || p[-1] == '-');
-            hit = at_boundary && player_display_home_matches(p, home, home_len);
-        }
-        if (hit) {
             if (used + 2 > out_size) break;
             out[used++] = '~';
             p += home_len;
@@ -5979,16 +6021,11 @@ bool player_dev_log_redact(const char *in, const char *profile, const char *user
                            char *out, size_t out_size) {
     size_t used = 0;
     bool fits = true;
-    size_t profile_len = profile ? strlen(profile) : 0;
+    const PlayerHomeSpellings spellings = player_home_spellings(profile);
     size_t user_len = user ? strlen(user) : 0;
     const char *p = in ? in : "";
     bool audio = false;   /* past "audio: " on this line, before its first quote */
     if (!out || out_size == 0) return false;
-    /* A trailing separator on the profile path would stop a match at the end
-       of a line; trim it. */
-    while (profile_len > 0 && (profile[profile_len - 1] == '\\' || profile[profile_len - 1] == '/')) {
-        --profile_len;
-    }
     while (*p != '\0') {
         const char *put = NULL;
         size_t skip = 0;
@@ -6002,10 +6039,8 @@ bool player_dev_log_redact(const char *in, const char *profile, const char *user
         /* The profile folder as whole path components only: a profile that is the start
            of another folder's name (a profile folder "Al" beside a folder "Alice") is not it
            (player_display_home_matches; audit 2026-11-17). */
-        if (put == NULL && profile_len >= 3 && player_display_home_matches(p, profile, profile_len)) {
-            skip = profile_len;
+        if (put == NULL && (skip = player_display_home_at(p, &spellings)) > 0)
             put = "%USERPROFILE%";
-        }
         /* A name of two letters or more is replaced as a whole word: text meant for a public
            report must not show it (AGENTS.md section 5). A single letter is left, so the
            words "a" and "I" stay. */
