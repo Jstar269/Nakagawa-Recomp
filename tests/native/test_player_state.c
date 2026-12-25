@@ -1813,6 +1813,9 @@ static const NkEnhancementDeclarationIdentity *g_fixture_hook_declaration = NULL
    record (NULL: none, as an authentic build records), the way
    tools/nk_core/package_cache.py writes them; <timing id>+<hook id> records the timing
    package and the code-hook package beside it (contract section 9.9). */
+/* The build report's count of ad hoc play imports. Below 0: none, as an older Nakagawa's. */
+static int g_fixture_ad_hoc = -1;
+
 static void write_runtime_package_fixture_variant(
     const char *user_root, const char *disc_id, const char *title_id,
     uint32_t abi_version, const char *executable_relative_path,
@@ -2036,16 +2039,20 @@ static void write_runtime_package_fixture_variant(
         "\"current_epoch\":%d,\"generated_code_reusable\":true}}",
         cache_key_json, codegen_options_json, NK_AOT_RUNTIME_ABI_EPOCH);
     assert(cache_length > 0 && (size_t)cache_length < sizeof(cache_json));
+    char coverage_json[64] = "{}";
+    if (g_fixture_ad_hoc >= 0)
+        snprintf(coverage_json, sizeof(coverage_json), "{\"ad_hoc_play_import_count\":%d}",
+                 g_fixture_ad_hoc);
     int report_length = snprintf(report_json, sizeof(report_json),
         "{\"format\":\"nakagawa-build-report\",\"schema_version\":1,"
         "\"title_id\":\"%s\",\"runtime_abi\":{\"name\":\"CpuState\",\"version\":%u},"
         "\"cache\":%s,"
         "\"input_hashes\":{\"manifest\":{\"sha256\":\"%s\"},"
         "\"executable\":{\"sha256\":\"%s\"},\"modules\":%s,\"psp_header\":null},"
-        "\"tools\":{},\"coverage\":{},\"unsupported\":{\"imports\":[],"
+        "\"tools\":{},\"coverage\":%s,\"unsupported\":{\"imports\":[],"
         "\"instructions\":[],\"regions\":[]},\"analysis_diagnostics\":[],\"artifacts\":{}%s}\n",
         title_id, (unsigned)abi_version, cache_json, manifest_hash, input_executable_sha256, input_modules,
-        g_fixture_report_extra);
+        coverage_json, g_fixture_report_extra);
     assert(report_length > 0 && (size_t)report_length < sizeof(report_json));
     char report_path[1100];
     snprintf(report_path, sizeof(report_path), "%s%cbuild-report.json", package_dir,
@@ -4244,6 +4251,138 @@ static void test_settings_save_that_did_not_reach_the_disk_keeps_the_file(void) 
  * before its window came up never handed the window over.
  *
  * Failing before: the marker after 16 KB of output was never seen. */
+/* #5842: Play online on a game's page. The first press opens the consent card for the shared
+ * default server and TURN ON goes on with the start; the next one starts at once; NOT NOW leaves
+ * everything as it was. The start is the original game for that launch only: the stock package,
+ * Ace as Enhanced with the presentation parts, no cheats. The saved choices do not change.
+ *
+ * Failing before: there was no such start; TURN ON ended on the Online play page. */
+static void test_play_online_starts_the_original_game(void) {
+    static const PlayerOnlinePackageFacts ready = {.original_available = true, .original_ad_hoc = true};
+    static const PlayerOnlinePackageFacts no_ad_hoc = {.original_available = true};
+    static const char ace_package[] = "fixture-60hz";
+    PlayerApp *app = (PlayerApp *)calloc(1, sizeof(PlayerApp));
+    PlayerLaunchWork *work = (PlayerLaunchWork *)calloc(1, sizeof(*work));
+    PlayerPlayResolved play;
+    printf("[PLAYER_STATE_TEST] Subtest: Play online starts the original game\n");
+    assert(app != NULL && work != NULL);
+    player_app_init(app);
+    app->settings_path[0] = '\0';
+    app->settings.save_backup_keep = 0;
+    app->game_count = 1;
+    GameRecord *game = &app->games[0];
+    snprintf(game->disc_id, sizeof(game->disc_id), "TEST95842");
+    snprintf(game->title_id, sizeof(game->title_id), "test95842");
+    snprintf(game->title_name, sizeof(game->title_name), "Play Online Fixture");
+    /* The game's page is on Ace with 60 FPS, filtering is set, and cheats are on, stored and for
+       the session. */
+    app->settings.enhanced.library = PLAYER_PLAY_ENHANCED;
+    app->settings.enhanced.part[PLAYER_PART_FILTERING] = 8;
+    app->settings.cheats = true;
+    app->cheats_session = true;
+    player_app_set_title_60hz(app, 0, true);
+    assert(player_app_title_play_mode(app, 0) == PLAYER_PLAY_ACE);
+    snprintf(game->enhancement_package_id, sizeof(game->enhancement_package_id), "%s", ace_package);
+    app->active_view = VIEW_LIBRARY;
+
+    /* Nothing says the game has ad hoc play, or its package says it has none: no button, and a
+       press does nothing. */
+    assert(player_app_online_start(app, 0) == PLAYER_ONLINE_START_NONE);
+    player_app_runtime_package_cache_store(app, 0, game, true, "fixture", NK_RUNTIME_PACKAGE_OK,
+                                           true, 1u);
+    assert(player_app_online_start(app, 0) == PLAYER_ONLINE_START_NONE);
+    player_app_runtime_package_cache_set_online(app, 0, &no_ad_hoc);
+    assert(player_app_online_start(app, 0) == PLAYER_ONLINE_START_NONE);
+    assert(!player_app_play_online(app, 0) && app->active_view == VIEW_LIBRARY);
+    assert(player_app_online_start(app, 1) == PLAYER_ONLINE_START_NONE &&
+           player_app_online_start(app, -1) == PLAYER_ONLINE_START_NONE);
+    player_app_runtime_package_cache_set_online(app, 0, &ready);
+    assert(player_app_online_start(app, 0) == PLAYER_ONLINE_START_READY);
+
+    /* NOT NOW: back on the game's page, no start, nothing turned on. */
+    assert(player_app_play_online(app, 0));
+    assert(app->active_view == VIEW_ONLINE_PLAY_CARD && !app->request_launch);
+    assert(strcmp(app->online_play_card_server, NK_ADHOC_DEFAULT_SERVER) == 0);
+    player_app_online_play_not_now(app);
+    assert(app->active_view == VIEW_LIBRARY && !app->request_launch && !app->settings.online_play &&
+           !app->settings.online_play_consent[0] && !app->online_play_card_starts_game);
+
+    /* The card left by another way starts nothing later: Settings' own card ends in Settings. */
+    assert(player_app_play_online(app, 0));
+    player_app_set_view(app, VIEW_SETTINGS);
+    player_app_set_online_play(app, true);
+    assert(player_app_online_play_turn_on(app));
+    assert(app->active_view == VIEW_ONLINE_PLAY_SETTINGS && !app->request_launch);
+    player_app_set_online_play(app, false);
+    player_app_set_view(app, VIEW_LIBRARY);
+
+    /* First use, with another server picked on the way: TURN ON starts without a second press.
+       The picker's Back returns to the card. */
+    assert(player_app_play_online(app, 0));
+    player_app_set_view(app, VIEW_ONLINE_PLAY_SERVERS);
+    player_app_online_play_leave_servers(app);
+    assert(app->active_view == VIEW_ONLINE_PLAY_CARD && app->online_play_card_starts_game);
+    player_app_set_view(app, VIEW_ONLINE_PLAY_SERVERS);
+    assert(player_app_open_online_play_card(app, "relay.arenaanywhere.site"));
+    assert(player_app_online_play_turn_on(app));
+    assert(app->active_view == VIEW_LIBRARY && player_app_online_play_consented(&app->settings));
+    assert(app->request_launch && app->request_launch_index == 0 &&
+           strcmp(app->launch_online, "TEST95842") == 0);
+
+    /* That launch, and only its own copies. */
+    assert(player_app_take_launch_request(app, false) == 0);
+    assert(player_app_launch_begin(app, 0, work));
+    assert(!work->game.enhancement_package_id[0] && !player_game_has_timing_package(&work->game));
+    assert(!work->settings.cheats && !work->cheats_session && !work->cheats_file[0]);
+    player_play_resolve(&work->settings, game->disc_id, &play);
+    assert(play.on && play.mode == PLAYER_PLAY_ENHANCED && !play.logic_60 &&
+           play.part[PLAYER_PART_FILTERING] == 8 && "presentation options stay");
+    assert(player_launch_achievements_block(work) == NULL);
+    player_launch_work_release(work);
+    assert(app->settings.cheats && app->cheats_session);
+    assert(player_app_title_play_mode(app, 0) == PLAYER_PLAY_ACE &&
+           player_app_title_60hz_saved(app, game->disc_id));
+    assert(strcmp(game->enhancement_package_id, ace_package) == 0);
+    assert(!app->launch_online[0] && "the choice covers one launch");
+
+    /* Restart game on that launch's card is the same start again. */
+    player_app_set_error(app, "RUNTIME_PREMATURE_EXIT", "Stopped", "fixture", "Back", VIEW_LIBRARY);
+    snprintf(app->last_error.subject_disc_id, sizeof(app->last_error.subject_disc_id), "%s",
+             game->disc_id);
+    app->last_error.retry = PLAYER_ERROR_RETRY_RESTART_GAME;
+    assert(player_app_retry_from_error(app) && app->request_launch && app->launch_online[0]);
+    app->request_launch = false;
+    app->launch_online[0] = '\0';
+
+    /* Later uses start at once, in a session with the 60 FPS switch too; the plain PLAY stays. */
+    assert(player_app_play_online(app, 0) && app->active_view == VIEW_LIBRARY);
+    assert(app->request_launch && app->launch_online[0]);
+    assert(player_app_request_play(app, 0) && app->request_launch && !app->launch_online[0]);
+    memset(app->title_enhancements, 0, sizeof(app->title_enhancements[0]));
+    app->title_enhancements[0].available = true;
+    assert(player_app_launch_begin(app, 0, work));
+    assert(strcmp(work->game.enhancement_package_id, ace_package) == 0);
+    assert(work->settings.cheats && work->cheats_session && !app->started_online[0]);
+    player_launch_work_release(work);
+
+    /* Never while a game starts or runs. */
+    app->launch_pending = true;
+    assert(!player_app_play_online(app, 0));
+    app->launch_pending = false;
+    app->is_game_running = true;
+    assert(!player_app_play_online(app, 0));
+    app->is_game_running = false;
+
+    /* A game that left the library while its card was open starts nothing. */
+    player_app_set_online_play(app, false);
+    assert(player_app_play_online(app, 0));
+    app->game_count = 0;
+    assert(player_app_online_play_turn_on(app));
+    assert(app->active_view == VIEW_LIBRARY && !app->request_launch);
+    free(work);
+    free(app);
+}
+
 /* #5103: Android 17 blocks Local play's TCP to the home network unless the player allows Nearby
  * devices. TURN ON, the moment Local play is needed, asks the host once; nothing else asks. While
  * the host refuses, Local play's row says what is missing, and Local play stays on.
@@ -4858,6 +4997,8 @@ static int player_state_package_builder_child(int argc, char **argv) {
     if (mode && strcmp(mode, "success") == 0) {
         const char *title_id = getenv("NAKAGAWA_TEST_PACKAGE_REBUILD_TITLE_ID");
         const char *source_media = getenv("NAKAGAWA_TEST_PACKAGE_REBUILD_SOURCE_MEDIA");
+        const char *ad_hoc = getenv("NAKAGAWA_TEST_PACKAGE_REBUILD_AD_HOC");
+        g_fixture_ad_hoc = ad_hoc && strcmp(ad_hoc, "1") == 0 ? 3 : -1;
         if (!title_id || !title_id[0]) return 92;
         /* A real build records the Nakagawa it ran from: the source tree above
            tools/nk_cli.py (argv[1]). A tree without the tool files records
@@ -11212,6 +11353,168 @@ static void test_rebuild_package_choice(PlayerApp *app, const char *user_root, c
     printf("[PLAYER_STATE_TEST] one confirmation rebuilds Authentic and Ace PASS\n");
 }
 
+/* What the package check does for games[0]'s Play online: the package PLAY starts, then the
+   original game's. */
+static PlayerOnlineStart read_online_start(PlayerApp *app, const char *user_root) {
+    const GameRecord *game = &app->games[0];
+    PlayerOnlinePackageFacts facts = app->runtime_package_cache[0].online;
+    NkRuntimePackageInfo info;
+    char reason[2048];
+    memset(&info, 0, sizeof(info));
+    const NkRuntimePackageStatus status =
+        player_app_validate_runtime_package(app, game, &info, reason, sizeof(reason));
+    player_online_package_facts_read(user_root, game, status == NK_RUNTIME_PACKAGE_OK, &info, &facts);
+    player_app_runtime_package_cache_store(app, 0, game, true, "fixture", status,
+                                           status == NK_RUNTIME_PACKAGE_OK, 1u);
+    player_app_runtime_package_cache_set_online(app, 0, &facts);
+    return player_app_online_start(app, 0);
+}
+
+/* #5842: Play online asks before it starts an outdated original package, and Play anyway then
+ * starts the original game, with no cheats, as the button itself does. PLAY's own Play anyway
+ * keeps the player's choices. */
+static void test_play_online_play_anyway(PlayerApp *app, const char *user_root, const char *media,
+                                         const NkPackageBuildIdentity *older, const char *ace) {
+    GameRecord *game = &app->games[0];
+    const PlayerSettings saved_settings = app->settings;
+    PlayerLaunchWork *work = (PlayerLaunchWork *)calloc(1, sizeof(*work));
+    assert(work != NULL);
+    g_fixture_ad_hoc = 3;
+    g_fixture_build_identity = older;
+    write_runtime_package_fixture_with_source_media(user_root, game->disc_id, game->title_id,
+        SR_CPUSTATE_ABI_VERSION, "experimental-ulus99998.exe", FIXTURE_SHA256, NULL, media);
+    g_fixture_build_identity = NULL;
+    g_fixture_ad_hoc = -1;
+    game->enhancement_package_id[0] = '\0';
+    assert(read_online_start(app, user_root) == PLAYER_ONLINE_START_READY);
+    app->settings.cheats = true;
+    app->settings.save_backup_keep = 0;
+    app->settings.online_play = true;
+    snprintf(app->settings.online_play_server, sizeof(app->settings.online_play_server), "%s",
+             NK_ADHOC_DEFAULT_SERVER);
+    snprintf(app->settings.online_play_consent, sizeof(app->settings.online_play_consent), "%s",
+             NK_ADHOC_DEFAULT_SERVER);
+    assert(player_app_online_play_consented(&app->settings));
+    app->active_view = VIEW_LIBRARY;
+
+    for (int online = 1; online >= 0; --online) {
+        app->outdated.played_anyway_count = 0;
+        app->request_launch = false;
+        assert(!(online ? player_app_play_online(app, 0) : player_app_request_play(app, 0)));
+        assert(player_app_rebuild_reminder_visible(app) && !app->request_launch);
+        player_app_rebuild_reminder_play_anyway(app);
+        assert(app->request_launch && app->request_launch_index == 0);
+        assert(player_app_take_launch_request(app, false) == 0);
+        assert(player_app_launch_begin(app, 0, work));
+        assert(work->settings.cheats == !online && "Play anyway keeps what was pressed");
+        player_launch_work_release(work);
+    }
+
+    /* On an Ace page Rebuild now would build the Ace package, so the original starts at once. */
+    snprintf(game->enhancement_package_id, sizeof(game->enhancement_package_id), "%s", ace);
+    app->outdated.played_anyway_count = 0;
+    assert(read_online_start(app, user_root) == PLAYER_ONLINE_START_READY);
+    assert(player_app_play_online(app, 0) && !player_app_rebuild_reminder_visible(app));
+    app->request_launch = false;
+    app->launch_online[0] = '\0';
+    app->settings = saved_settings;
+    free(work);
+}
+
+/* #5842: a package says whether its game has ad hoc play (its build report counts the imports),
+ * and Play online starts the original game's package, whichever one PLAY starts. With only the
+ * Ace package there, it builds the original one as BUILD GAME does, and PLAY keeps Ace.
+ *
+ * Failing before: nothing recorded ad hoc play, and a build always followed PLAY's choice. */
+static void test_play_online_reads_and_builds_packages(PlayerApp *app, const char *user_root,
+                                                       const char *media,
+                                                       const NkPackageBuildIdentity *older,
+                                                       const char *ace) {
+    static const char exe[] = "experimental-ulus99998.exe";
+    /* The counts of the original package and the Ace one beside it (below 0: none), and the
+       button on a page in Ace and on one that is not. */
+    static const struct {
+        int original, ace;
+        PlayerOnlineStart on_ace, on_original;
+    } counts[] = {
+        /* A game without ad hoc play. */
+        {0, 0, PLAYER_ONLINE_START_NONE, PLAYER_ONLINE_START_NONE},
+        /* Only the package PLAY starts was rebuilt since the count: it answers for both. */
+        {-1, 3, PLAYER_ONLINE_START_READY, PLAYER_ONLINE_START_NONE},
+        {-1, 0, PLAYER_ONLINE_START_NONE, PLAYER_ONLINE_START_NONE},
+        {3, -1, PLAYER_ONLINE_START_READY, PLAYER_ONLINE_START_READY},
+        {3, 3, PLAYER_ONLINE_START_READY, PLAYER_ONLINE_START_READY},
+    };
+    GameRecord *game = &app->games[0];
+    GameRecord built;
+    char path[NATIVE_TEST_PATH_MAX + 192];
+    snprintf(path, sizeof(path), "%s/packages/%s", user_root, game->disc_id);
+
+    /* Neither package says anything of ad hoc play: no button, in Ace or not. */
+    snprintf(game->enhancement_package_id, sizeof(game->enhancement_package_id), "%s", ace);
+    assert(read_online_start(app, user_root) == PLAYER_ONLINE_START_NONE);
+    game->enhancement_package_id[0] = '\0';
+    assert(read_online_start(app, user_root) == PLAYER_ONLINE_START_NONE);
+
+    for (size_t i = 0; i < sizeof(counts) / sizeof(counts[0]); ++i) {
+        g_fixture_ad_hoc = counts[i].original;
+        write_runtime_package_fixture_with_source_media(user_root, game->disc_id, game->title_id,
+            SR_CPUSTATE_ABI_VERSION, exe, FIXTURE_SHA256, NULL, media);
+        g_fixture_ad_hoc = counts[i].ace;
+        write_runtime_package_fixture_for_ace(user_root, game->disc_id, game->title_id, exe, media,
+                                              ace, false);
+        game->enhancement_package_id[0] = '\0';
+        assert(read_online_start(app, user_root) == counts[i].on_original);
+        snprintf(game->enhancement_package_id, sizeof(game->enhancement_package_id), "%s", ace);
+        assert(read_online_start(app, user_root) == counts[i].on_ace);
+    }
+    g_fixture_ad_hoc = -1;
+    test_play_online_play_anyway(app, user_root, media, older, ace);
+
+    /* Only the Ace package is left: the press builds the original, on the build's own page. */
+    assert(nk_platform_remove_tree(path, NULL));
+    assert(read_online_start(app, user_root) == PLAYER_ONLINE_START_BUILD);
+    nk_ps_set_env("NAKAGAWA_TEST_PACKAGE_REBUILD_AD_HOC", "1");
+    app->active_view = VIEW_LIBRARY;
+    app->request_launch = false;
+    assert(player_app_play_online(app, 0));
+    assert(app->build_session.is_building && app->active_view == VIEW_BUILDING_PACKAGE);
+    assert(player_app_build_is_original(app) && !player_app_rebuild_queue_owns_build(app));
+    assert(!app->build_session.enhancement_package_id[0] && !app->request_launch);
+    assert(strcmp(game->enhancement_package_id, ace) == 0 && "PLAY keeps the Ace package");
+    assert(!player_app_play_online(app, 0) && "nothing starts while the game builds");
+    poll_player_package_build_to_terminal(app);
+    nk_ps_set_env("NAKAGAWA_TEST_PACKAGE_REBUILD_AD_HOC", NULL);
+    assert(app->build_session.is_complete && !app->build_session.is_failed);
+    /* Its check looks at the package that was built, not at PLAY's. */
+    assert(player_app_rebuild_check_target(app, 0, &built) && !built.enhancement_package_id[0]);
+    assert(read_online_start(app, user_root) == PLAYER_ONLINE_START_READY);
+
+    /* A failed build's Try again builds the original again, never the Ace package. */
+    player_app_set_package_revalidation_error(app, "fixture", "");
+    nk_ps_set_env("NAKAGAWA_TEST_PACKAGE_REBUILD_AD_HOC", "1");
+    assert(player_app_retry_from_error(app) && player_app_build_is_original(app));
+    assert(!app->build_session.enhancement_package_id[0]);
+    poll_player_package_build_to_terminal(app);
+    nk_ps_set_env("NAKAGAWA_TEST_PACKAGE_REBUILD_AD_HOC", NULL);
+    /* So does the build that waited for the build tools' download. */
+    app->prerequisites.from_queue = false;
+    app->prerequisites.pinned = true;
+    snprintf(app->prerequisites.disc_id, sizeof(app->prerequisites.disc_id), "%s", game->disc_id);
+    snprintf(app->prerequisites.iso_path, sizeof(app->prerequisites.iso_path), "%s", game->iso_path);
+    assert(player_app_prereq_resume_build(app) && player_app_build_is_original(app));
+    assert(!app->build_session.enhancement_package_id[0]);
+    poll_player_package_build_to_terminal(app);
+    app->prerequisites.pinned = false;
+    /* The next ordinary build is not taken for it. */
+    assert(player_app_start_package_build(app, 0) && !player_app_build_is_original(app));
+    assert(strcmp(app->build_session.enhancement_package_id, ace) == 0);
+    poll_player_package_build_to_terminal(app);
+    app->active_view = VIEW_LIBRARY;
+    game->enhancement_package_id[0] = '\0';
+    printf("[PLAYER_STATE_TEST] Play online reads the packages and builds the original PASS\n");
+}
+
 static void test_outdated_judges_the_selected_package(PlayerApp *app, const char *user_root,
                                                       const char *source_media_json,
                                                       const NkPackageBuildIdentity *current,
@@ -11403,6 +11706,7 @@ static void test_outdated_judges_the_selected_package(PlayerApp *app, const char
     assert(!queue->active);
     game->enhancement_package_id[0] = '\0';
     test_rebuild_package_choice(app, user_root, source_media_json, current, older, ace);
+    test_play_online_reads_and_builds_packages(app, user_root, source_media_json, older, ace);
     *game = saved_game;
     nk_ps_set_env("NAKAGAWA_TEST_PACKAGE_REBUILD_ENHANCEMENT_ID",
                   had_enhancement_env ? saved_enhancement_env : NULL);
@@ -34146,6 +34450,7 @@ int main(int argc, char **argv) {
     test_ssaa_guard();
     test_play_mode_mips_settings();
     test_play_mode_pad_settings();
+    test_play_online_starts_the_original_game();
     test_local_play_asks_for_the_network();
     test_play_mode_tess_settings();
     test_play_mode_twin_settings();

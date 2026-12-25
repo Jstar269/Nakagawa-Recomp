@@ -481,6 +481,7 @@ def synthetic_ready_package(
     title_id: str = "display-smoke-v1",
     built_by: str | None = None,
     ace: bool = False,
+    ad_hoc_play: int | None = None,
 ) -> None:
     """Write a source-owned package accepted by the real native validator.
 
@@ -603,7 +604,7 @@ def synthetic_ready_package(
         "cache": cache,
         "input_hashes": inputs,
         "tools": {},
-        "coverage": {},
+        "coverage": {} if ad_hoc_play is None else {"ad_hoc_play_import_count": ad_hoc_play},
         "unsupported": {"imports": [], "instructions": [], "regions": []},
         "analysis_diagnostics": [],
         "artifacts": {},
@@ -2444,6 +2445,8 @@ class NativePlayerUiTests(unittest.TestCase):
         experimental_build_ready: bool = False,
         post_build_ready: bool = False,
         ace_ready: bool | None = None,
+        ad_hoc_play: int | None = None,
+        original_package: bool = True,
         downloaded_tool_payload: bool = False,
         shared_cache: dict[str, bytes] | None = None,
         shared_cache_hard_links: dict[str, str] | None = None,
@@ -2690,10 +2693,13 @@ class NativePlayerUiTests(unittest.TestCase):
                     synthetic_ready_package(
                         runtime_root, source_executable,
                         data_root_present=data_root_present,
-                        built_by=package_built_by,
+                        built_by=package_built_by, ad_hoc_play=ad_hoc_play,
                     )
                 if ace_ready:
-                    synthetic_ready_package(runtime_root, source_executable, ace=True)
+                    synthetic_ready_package(runtime_root, source_executable, ace=True,
+                                            ad_hoc_play=ad_hoc_play)
+                    if not original_package:
+                        shutil.rmtree(runtime_root / "packages" / "TEST00006")
             catalog_overlay: Path | None = None
             if catalog_reload_count:
                 catalog_overlay = scratch / "catalog-overlay.json"
@@ -13805,6 +13811,144 @@ class NativePlayerUiTests(unittest.TestCase):
                  if page.get("title") == "TEST00006"]
         self.assertTrue(modes and all(str(mode).startswith("Library") for mode in modes),
                         f"Enter on Enhanced options opens them in the new mode: {modes}")
+
+    TITLE_PLAY_ONLINE = str(0x2031)
+    ORIGINAL_GAME = "variant=none mode=Enhanced cheats=0"
+
+    def play_online_run(self, events: tuple[str, ...], *, ad_hoc_play: int | None = 3,
+                        settings: dict[str, object] | None = None,
+                        **kwargs: object) -> tuple[dict[str, object], list[str]]:
+        """A game on Ace with 60 FPS game logic and cheats on, both its packages built: the run
+        and what each launch was prepared to start."""
+        run = self.next_ui_run(
+            "ready", ("WAIT_PACKAGE_STATUS=OK,10000", "WAIT_LAID_OUT=5000", *events),
+            post_build_ready=True, wait_background=True, ace_ready=True, ad_hoc_play=ad_hoc_play,
+            enhancement_packages={"TEST00006": "display-smoke-v1"},
+            settings={"cheats": True, "title_play": {"TEST00006": {"mode": "ace"}},
+                      **(settings or {})}, **kwargs)
+        started = re.findall(r"^\[PLAYER_UI_TEST\] launch_work disc=TEST00006 (.*?)\r?$",
+                             str(run["stdout"]), re.M)
+        saved = run["settings"]
+        if isinstance(saved, dict):  # None while nothing was saved
+            self.assertIs(saved["cheats"], True, "the Cheats setting stays as it was")
+            self.assertEqual(saved["title_play"]["TEST00006"]["mode"], "ace",
+                             "the game's Play mode stays as it was")
+        return run, started
+
+    def test_next_ui_play_online_first_use_with_the_keyboard(self) -> None:
+        """#5842: the first Play online opens the consent card, and TURN ON starts the original
+        game with no further press. NOT NOW comes back to the game's page and starts nothing.
+        Failing before: the page had no such button, and TURN ON ended in Settings."""
+        reach = ("KEY_RETURN", "WAIT_LAID_OUT=5000", "KEY_DOWN", "WAIT_LAID_OUT=5000",
+                 "KEY_RETURN", "WAIT_VIEW=online_play_card,10000", "WAIT_LAID_OUT=5000")
+        run, started = self.play_online_run(
+            (*reach, "KEY_LEFT", "WAIT_LAID_OUT=5000", "KEY_RETURN", "WAIT_MS=1500"))
+        self.assertIn(self.TITLE_PLAY_ONLINE, self.focus_trail(run))
+        self.assertEqual(started, [self.ORIGINAL_GAME], run["stdout"])
+        settings = run["settings"]
+        assert isinstance(settings, dict)
+        self.assertEqual((settings["online_play"], settings["online_play_consent"]),
+                         (True, "socom.cc"))
+
+        run, started = self.play_online_run((*reach, "KEY_RETURN", "WAIT_MS=800"))
+        self.assertEqual(started, [], "NOT NOW starts nothing")
+        frames = run["frames"]
+        assert isinstance(frames, list)
+        self.assertEqual((frames[-1]["next_route"], frames[-1]["next_focus"]),
+                         ("2", self.TITLE_PLAY_ONLINE), "back on the button of the game's page")
+        self.assertEqual({frame["online_play"] for frame in frames}, {"0"})
+
+    def test_next_ui_play_online_comes_back_from_the_server_picker(self) -> None:
+        """#5842: CHANGE SERVER on the card Play online opened goes to the picker, and Escape or its
+        BACK button comes back to the card with the game still waiting: TURN ON starts it. With
+        either way out going to Settings instead, no card is there and nothing starts."""
+        reach = ("KEY_RETURN", "WAIT_LAID_OUT=5000", "KEY_DOWN", "WAIT_LAID_OUT=5000",
+                 "KEY_RETURN", "WAIT_VIEW=online_play_card,10000", "WAIT_LAID_OUT=5000",
+                 "KEY_RIGHT", "WAIT_LAID_OUT=5000", "KEY_RETURN",
+                 "WAIT_VIEW=online_play_servers,5000", "WAIT_LAID_OUT=5000")
+        back = f"MOUSE_ON={int(self.SETTINGS_FOCUS['back'])}"
+        for way, steps in (("Escape", ("KEY_ESCAPE",)),
+                           ("BACK", (back, "WAIT_MS=60", "MOUSE_DOWN", "WAIT_MS=60", "MOUSE_UP"))):
+            with self.subTest(way=way):
+                run, started = self.play_online_run(
+                    (*reach, *steps, "WAIT_VIEW=online_play_card,5000", "WAIT_LAID_OUT=5000",
+                     "KEY_LEFT", "WAIT_LAID_OUT=5000", "KEY_RETURN", "WAIT_MS=1500"))
+                self.assertNotIn("online_play_settings", [view for view, _ in self.screens(run)])
+                self.assertEqual(started, [self.ORIGINAL_GAME], run["stdout"])
+
+    def test_next_ui_play_online_says_that_local_play_turns_off(self) -> None:
+        """#5842: with Local play on, the card Play online opens says that TURN ON ends it, and
+        TURN ON does. NOT NOW leaves Local play on."""
+        address = "192.168.1.20/24"
+        local = {"local_play": True, "local_play_address": address, "local_play_consent": address}
+        prefix = "[PLAYER_UI_TEST] page_text "
+        reach = ("KEY_RETURN", "WAIT_LAID_OUT=5000", "KEY_DOWN", "WAIT_LAID_OUT=5000",
+                 "KEY_RETURN", "WAIT_VIEW=online_play_card,10000", "WAIT_LAID_OUT=5000")
+        for turn_on in (True, False):
+            with self.subTest(turn_on=turn_on):
+                run, started = self.play_online_run(
+                    (*reach, *(("KEY_LEFT", "WAIT_LAID_OUT=5000") if turn_on else ()), "KEY_RETURN",
+                     "WAIT_MS=1500"), settings=local, env_extra={"NK_UI_TEST_PAGE_TEXT": "1"})
+                drawn = " ".join(line[len(prefix):] for line in str(run["stdout"]).splitlines()
+                                 if line.startswith(prefix))
+                self.assertIn("Local play is on now. It turns off when you choose TURN ON.", drawn)
+                self.assertEqual(started, [self.ORIGINAL_GAME] if turn_on else [], run["stdout"])
+                saved = run["settings"]
+                if turn_on:
+                    assert isinstance(saved, dict)
+                    self.assertEqual((saved["online_play"], saved["local_play"]), (True, False))
+                elif isinstance(saved, dict):  # None while nothing was saved
+                    self.assertEqual((saved["online_play"], saved["local_play"]), (False, True))
+
+    def test_next_ui_play_online_later_use_with_a_controller(self) -> None:
+        """#5842: with the server agreed to before, a controller alone starts the original game
+        in one press, in a 640 x 480 window at 150% text too, where the row above wraps and
+        takes one more Down; PLAY beside it starts Ace."""
+        consented = {"online_play": True, "online_play_server": "socom.cc",
+                     "online_play_consent": "socom.cc", "online_play_consent_card": 2,
+                     "text_size": 150}
+        opened = ("PAD_SOUTH", "WAIT_LAID_OUT=5000")
+        for width, height in ((1280, 720), (640, 480)):
+            with self.subTest(width=width):
+                run, started = self.play_online_run(
+                    (*opened, *("PAD_DPAD_DOWN", "WAIT_LAID_OUT=5000") * 2, "PAD_SOUTH",
+                     "WAIT_MS=1500"), settings=consented, width=width, height=height)
+                trail = self.focus_trail(run)
+                self.assertIn(self.TITLE_PLAY_ONLINE, trail, trail)
+                self.assertNotIn("online_play_card", [view for view, _ in self.screens(run)])
+                self.assertEqual(started, [self.ORIGINAL_GAME], run["stdout"])
+        _run, started = self.play_online_run((*opened, "PAD_SOUTH", "WAIT_MS=1500"),
+                                             settings=consented)
+        self.assertEqual(started, ["variant=fixture-60hz mode=Ace cheats=1"],
+                         "PLAY starts what the game's page is set to")
+
+    def test_next_ui_play_online_build_ends_on_its_own_package(self) -> None:
+        """#5842: a build of the original game, while PLAY starts Ace, is settled by the package
+        it made. A good one ends on the game's page like any build; a missing one shows its card,
+        though the Ace package is fine. Failing before: only the package PLAY starts was checked,
+        and the page stayed on the build."""
+        for original, view, error in ((True, "ready_library", "NONE"),
+                                      (False, "error", "PACKAGE_REVALIDATION_FAILED")):
+            with self.subTest(original=original):
+                run, _started = self.play_online_run(
+                    ("FINISH_ORIGINAL_BUILD", f"WAIT_VIEW={view},10000", "WAIT_MS=300"),
+                    original_package=original)
+                frames = run["frames"]
+                assert isinstance(frames, list)
+                self.assertIn("building_package", [name for name, _ in self.screens(run)])
+                self.assertEqual((frames[-1]["view"], frames[-1]["error"]), (view, error),
+                                 run["stdout"])
+
+    def test_next_ui_play_online_needs_ad_hoc_play(self) -> None:
+        """#5842: a game whose packages count no ad hoc import, or have no count, shows no Play
+        online."""
+        for count in (0, None):
+            with self.subTest(count=count):
+                run, started = self.play_online_run(
+                    ("KEY_RETURN", "WAIT_LAID_OUT=5000", *("KEY_DOWN", "WAIT_LAID_OUT=5000") * 3),
+                    ad_hoc_play=count)
+                self.assertNotIn(self.TITLE_PLAY_ONLINE, self.focus_trail(run))
+                self.assertEqual(started, [])
 
     def test_next_ui_right_from_enhanced_options_reaches_the_60_fps_switch(self) -> None:
         """#4530 review: the game page's 60 FPS switch is not as wide as the button it

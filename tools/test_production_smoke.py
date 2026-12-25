@@ -1562,6 +1562,7 @@ class TestProductionSmokePackage(unittest.TestCase):
             "aot_entries",
             "fallback_entries",
             "unsupported_import_count",
+            "ad_hoc_play_import_count",
         ):
             self.assertIsInstance(report["coverage"][field], int)
         self.assertEqual(

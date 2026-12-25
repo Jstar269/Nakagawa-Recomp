@@ -537,6 +537,11 @@ int player_ui_test_next_event(const char *script, size_t *cursor,
         event->user.windowID = strcmp(token, "START_OTHER_PACKAGE_BUILD") == 0;
         return 1;
     }
+    if (strcmp(token, "FINISH_ORIGINAL_BUILD") == 0) {
+        event->type = SDL_EVENT_USER;
+        event->user.code = PLAYER_UI_TEST_ACTION_FINISH_ORIGINAL_BUILD;
+        return 1;
+    }
     if (strcmp(token, "QUEUE_BEHIND_BUILD_CHECK") == 0 ||
         strcmp(token, "SYNC_DURING_BUILD_CHECK") == 0) {
         event->type = SDL_EVENT_USER;
@@ -2404,6 +2409,26 @@ void player_ui_test_step_script(PlayerUiTest *t, PlayerApp *app, SDL_Window *win
             }
             session->is_building = start;
         } else if (scripted_event.type == SDL_EVENT_USER &&
+                   scripted_event.user.code == PLAYER_UI_TEST_ACTION_FINISH_ORIGINAL_BUILD) {
+            /* Play online's build of the original game's package has just ended while PLAY starts
+               the Ace package. Only the finished session is supplied: the player's own check of
+               the package on disk decides where it goes. */
+            PackageBuildSession *session = &app->build_session;
+            int index = app->selected_game_index;
+            if (index < 0 || index >= app->game_count || session->is_building ||
+                !app->games[index].enhancement_package_id[0]) {
+                fprintf(stderr, "[PLAYER_UI_TEST] unexpected original package build state\n");
+                t->failed = true;
+                *running = false;
+                return;
+            }
+            const GameRecord *game = &app->games[index];
+            package_builder_init_session(session, game->disc_id, game->title_name);
+            SDL_strlcpy(session->iso_path, game->iso_path, sizeof(session->iso_path));
+            session->is_complete = true;
+            app->original_build_generation = session->session_generation;
+            player_app_set_view(app, VIEW_BUILDING_PACKAGE);
+        } else if (scripted_event.type == SDL_EVENT_USER &&
                    scripted_event.user.code == PLAYER_UI_TEST_ACTION_QUEUE_BEHIND_BUILD_CHECK) {
             /* Slot 0 is the startup worker. Slot 1 is a completed manual build.
                Queue the remaining titles while leaving the filtered library in view. */
@@ -3228,6 +3253,15 @@ void player_ui_test_report_launch_worker(bool launcher_audio_closed) {
            player_ui_nk_music_state_name(g_ui_test_next_ui),
            player_ui_nk_music_decoding(g_ui_test_next_ui) ? "running" : "idle",
            player_ui_nk_ui_sounds_hold_audio(g_ui_test_next_ui) ? "open" : "closed");
+}
+
+void player_ui_test_report_launch_work(const PlayerLaunchWork *work) {
+    PlayerPlayResolved play;
+    player_play_resolve(&work->settings, work->game.disc_id, &play);
+    printf("[PLAYER_UI_TEST] launch_work disc=%s variant=%s mode=%s cheats=%d\n",
+           work->game.disc_id,
+           work->game.enhancement_package_id[0] ? work->game.enhancement_package_id : "none",
+           player_play_mode_name(play.mode), work->settings.cheats || work->cheats_session ? 1 : 0);
 }
 
 /* The headless regression cannot open a modal box, so it reads the dialog

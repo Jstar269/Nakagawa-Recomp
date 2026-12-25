@@ -475,6 +475,18 @@ default 10000).
 - **A paused game keeps its place** ([#5954](https://github.com/Jstar269/nakagawa-recomp/issues/5954)). The pause
   keeps the connections going and still tells the lobby every five seconds that the player is there. The place can be
   lost when the system stops the whole program for longer than the server waits.
+- **Play online on a game's page** ([#5842](https://github.com/Jstar269/nakagawa-recomp/issues/5842)). A game with
+  ad hoc play has the button under PLAY. The first press opens the card, and **TURN ON** then starts the game; **NOT
+  NOW** goes back to the game's page and starts nothing. Later presses start the game at once.
+  - It starts the original game: the game's own package with no Ace package, no 60 FPS game logic and no cheats. A game
+    set to Ace starts as Enhanced, so the presentation options stay and the options made for that game in Ace (Wider
+    culling, Stick dead zone, Late pad sampling, Soft shadows) are off. That holds for this start only; the game's Play
+    mode and the Cheats setting do not change. PLAY is unchanged.
+  - The launcher knows a game has ad hoc play from the build report of its installed package, which counts the imports
+    that open an ad hoc socket or a peer search (`coverage.ad_hoc_play_import_count`). The original
+    game's package and the Ace package answer for each other, as both come from the same disc. A package built before
+    that count says nothing; when no installed package has the count, there is no button.
+  - With only the Ace package installed, the button builds the original game's package first, on the build page.
 - **Two connections, both unencrypted.** The protocol is plain TCP. It has no encryption and no sign-in.
   - **Lobby** (port 27312): log in, find groups, join one, and learn who is in it.
   - **Data relay** (port 27313): one connection per ad hoc socket, carrying the game's own packets.
@@ -622,7 +634,8 @@ client already speaks, so the same client serves Local play and Online play.
   device's address and subnet, `a.b.c.d` to join); Local play is on only while `local_play_consent` names that
   address. **Host here** offers this device's private
   or link-local IPv4 addresses one at a time; **Join another device** opens the address editor. No broadcast
-  discovery. Turning Local play on turns Online play off, and the other way round.
+  discovery. Turning Local play on turns Online play off, and the other way round:
+  both cards say so, Online play's while Local play is on.
 - **The host** (`src/core/nk_adhoc_lan_host.c`; its lobby adapted from PPSSPP's `proAdhocServer.cpp` at
   `3bc60270`, `derived-translated`; its data relay written from the wire format the project's own client
   implements) runs inside the hosting game, from the game's ad hoc start (`sceNetAdhocctlInit`) to its end (Term,
