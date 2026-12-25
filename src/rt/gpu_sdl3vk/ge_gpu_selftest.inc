@@ -17309,6 +17309,7 @@ int gegpu_selftest_startup_fail(int started) {
  *                            frames' hash goes to DIR/cache/gegpu/prewarm-frames.txt. Shutdown writes the list.
  *   pipeline-prewarm-warm    the worker makes the listed pipelines; once it is done the same scene must
  *                            make none on this thread, take every one, and give the same frames.
+ *   pipeline-prewarm-exit    exit() while the worker makes a pipeline: it is joined before older exit handlers run.
  *   pipeline-prewarm-reject  every kind of refused list, the switches, a key of each field out of range, and
  *                            a scene drawn while the worker stands in the middle of its first pipeline: the
  *                            draws make their own without waiting. */
@@ -17550,6 +17551,46 @@ static int coherence_run_prewarm_reject(void) {
     }
     free(corrupt); free(old); free(range); free(wide); free(set); free(driver); free(good);
     return ok;
+}
+
+/* A run that ends by exit() with the worker inside a pipeline: this handler was registered before the
+ * worker's own, as gui_shutdown and the driver's exit code are, so it runs after it and must find no worker. */
+static int s_prewarm_exit_armed;
+static void prewarm_exit_check(void) {
+    if (!s_prewarm_exit_armed) return;   /* the case failed before its exit(), and said so */
+    const int running = s_prewarm_thread != NULL;
+    if (running) fprintf(stderr, "gpu coherence selftest [pipeline-prewarm-exit]: FAIL the worker still runs when the "
+                                 "exit handlers before its own run\n");
+    else printf("gpu coherence selftest: PASS %-24s %-22s the worker was joined first\n", "pipeline-prewarm-exit", "exit()");
+    fflush(NULL);
+    if (running) abort();   /* a failed status; exit(0) goes on otherwise */
+}
+
+static int coherence_run_prewarm_exit(void) {
+    const char *name = "pipeline-prewarm-exit";
+    uint64_t hash = 0;
+    if (!s_prewarm || s_prewarm_n || !prewarm_scene(1, &hash) || s_pipe_n < 2) {
+        fprintf(stderr, "gpu coherence selftest [%s]: FAIL the scene did not run, or prewarm is off or found a list (run "
+                        "with --prewarm 1 and a --pipeline-cache DIR no run has used)\n", name);
+        return 0;
+    }
+    PrewarmRec recs[8];
+    uint32_t count = 0;
+    /* Entry 0 is gegpu_init's clear, which is there already. */
+    for (int i = 1; i < s_pipe_n && count < 8u; i++) count = prewarm_put(recs, count, &s_pipes[i].key, 0);
+    size_t n = 0;
+    uint8_t *good = nk_pkeys_pack(&s_pcache_key, recs, (uint32_t)sizeof(PrewarmRec), count, &n);
+    atomic_store(&s_selftest_prewarm_hold, 1);
+    int held = good && atexit(prewarm_exit_check) == 0 && prewarm_reopen(good, n) && s_prewarm_thread;
+    free(good);
+    for (int ms = 0; held && ms < 10000 && atomic_load(&s_selftest_prewarm_hold) != 2; ms++) SDL_Delay(1);
+    if (held && atomic_load(&s_selftest_prewarm_hold) == 2) {
+        s_prewarm_exit_armed = 1;
+        exit(0);   /* a failure in prewarm_exit_check still fails the run */
+    }
+    fprintf(stderr, "gpu coherence selftest [%s]: FAIL no worker stands in a pipeline\n", name);
+    prewarm_stop();
+    return 0;
 }
 
 /* Clears through all-or-nothing pixel masks, one per framebuffer format: the GPU draws them
@@ -22025,6 +22066,7 @@ static int coherence_selftest_cases(void) {
         if (strcmp(only, "pipeline-prewarm-cold") == 0) return coherence_run_prewarm(0);
         if (strcmp(only, "pipeline-prewarm-warm") == 0) return coherence_run_prewarm(1);
         if (strcmp(only, "pipeline-prewarm-reject") == 0) return coherence_run_prewarm_reject();
+        if (strcmp(only, "pipeline-prewarm-exit") == 0) return coherence_run_prewarm_exit();
         if (strcmp(only, "pipeline-clear-prewarm-cold") == 0) return coherence_run_pipeline_clear_prewarm(0, 0);
         if (strcmp(only, "pipeline-clear-prewarm-warm") == 0) return coherence_run_pipeline_clear_prewarm(1, 0);
         if (strcmp(only, "pipeline-clear-prewarm-retry") == 0) return coherence_run_pipeline_clear_prewarm(0, 1);

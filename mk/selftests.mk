@@ -1528,7 +1528,8 @@ $(HIDDEN_WINDOW_TARGETS): export SR_WINDOW_HIDDEN ?= 1
 # ahead (`--prewarm 1`): the first run writes the list, the second starts its worker from it. kill-variants,
 # which draws each PSP test on both sides of its border, on the snapshot path, where the stencil cells
 # take those pipelines too, runs alone there. pipeline-prewarm-cold, -warm and -reject run in that order over one
-# data root. startup-check holds the start-up check's pictures to ge.c's and to the
+# data root, and pipeline-prewarm-exit ends its process by exit() while the worker makes a pipeline.
+# startup-check holds the start-up check's pictures to ge.c's and to the
 # device's on both destination-read paths, and `--startup-check fail` its way back to the software
 # renderer. The pipeline
 # cache (#2149) runs last, as three processes over one empty data root: a cold run saves the
@@ -1839,6 +1840,7 @@ gpu-coherence-selftest: $(GPU_COHERENCE_BIN)
 	$(GPU_COHERENCE_RUN) --pipeline-cache $(BUILD_DIR)/pipeline_cache_test/ahead --prewarm 1 --case pipeline-prewarm-cold
 	$(GPU_COHERENCE_RUN) --pipeline-cache $(BUILD_DIR)/pipeline_cache_test/ahead --prewarm 1 --case pipeline-prewarm-warm
 	$(GPU_COHERENCE_RUN) --pipeline-cache $(BUILD_DIR)/pipeline_cache_test/ahead --prewarm 1 --case pipeline-prewarm-reject
+	$(GPU_COHERENCE_RUN) --pipeline-cache $(BUILD_DIR)/pipeline_cache_test/ahead_exit --prewarm 1 --case pipeline-prewarm-exit
 	$(GPU_COHERENCE_RUN) --validation --dst-read snapshot --pipeline-cache $(BUILD_DIR)/pipeline_cache_test/ahead_snap --prewarm 1 --case pipeline-prewarm-cold
 	$(GPU_COHERENCE_RUN) --validation --dst-read snapshot --pipeline-cache $(BUILD_DIR)/pipeline_cache_test/ahead_snap --prewarm 1 --case pipeline-prewarm-warm
 	$(GPU_COHERENCE_RUN) --kill-variants 1 --pipeline-cache $(BUILD_DIR)/pipeline_cache_test/suite --prewarm 1

@@ -814,7 +814,8 @@ presents and compare with the rule.
   (GPU, driver, shader set, size, checksum) and a schema of its own, and every field of every key is
   checked before use. At the next start one low-priority worker thread makes them while the game loads. A
   draw takes a finished pipeline, and makes its own when the worker has not finished it: it never waits.
-  A refused list is one line and a new list at exit. It needs the pipeline cache. A new `PipeKey` field
+  The renderer's shutdown and a run that ends by `exit()` join the worker before anything it uses goes
+  (`docs/ARCHITECTURE.md`, "Runtime host-thread audit"). A refused list is one line and a new list at exit. It needs the pipeline cache. A new `PipeKey` field
   needs its range in `prewarm_rec_valid`, which a static assertion asks for. One start line and one
   exit line give the counts.
 - `SR_VIDEO=gdi` — Phase-0 fallback to the classic GDI window.

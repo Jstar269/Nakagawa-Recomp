@@ -42,6 +42,7 @@
 #include <limits.h>
 #include <math.h>
 #include <stdarg.h>
+#include <stdatomic.h>
 #include <stddef.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -486,7 +487,8 @@ static int      s_pad_present;
 /* ---- validation layer (issue #57) --------------------------------------------------- */
 
 static int         s_validation_on;      /* SR_VULKAN_VALIDATION requested AND enabled */
-static int         s_validation_errors;  /* ERROR-severity messages since init */
+static atomic_int  s_validation_errors;  /* ERROR-severity messages since init; the layer calls back on
+                                          * the thread that called Vulkan, ge_gpu.c's nk-prewarm too */
 static VkDebugUtilsMessengerEXT s_validation_msgr;
 static PFN_vkDestroyDebugUtilsMessengerEXT s_validation_destroy;
 
@@ -495,14 +497,14 @@ static VKAPI_ATTR VkBool32 VKAPI_CALL s_validation_cb(
     VkDebugUtilsMessageTypeFlagsEXT type,
     const VkDebugUtilsMessengerCallbackDataEXT *data, void *user) {
     (void)type; (void)user;
-    if (severity & VK_DEBUG_UTILS_MESSAGE_SEVERITY_ERROR_BIT_EXT) s_validation_errors++;
+    if (severity & VK_DEBUG_UTILS_MESSAGE_SEVERITY_ERROR_BIT_EXT) atomic_fetch_add(&s_validation_errors, 1);
     fprintf(stderr, "[VulkanValidation] %s: %s\n",
             (severity & VK_DEBUG_UTILS_MESSAGE_SEVERITY_ERROR_BIT_EXT) ? "ERROR" : "WARNING",
             data && data->pMessage ? data->pMessage : "(no message)");
     return VK_FALSE;
 }
 
-int sdl3vk_validation_error_count(void) { return s_validation_errors; }
+int sdl3vk_validation_error_count(void) { return atomic_load(&s_validation_errors); }
 
 #define VK_TRY(expr) do { VkResult vr_ = (expr); if (vr_ != VK_SUCCESS) { \
     fprintf(stderr, "sdl3vk: %s failed: %d\n", #expr, (int)vr_); return 0; } } while (0)

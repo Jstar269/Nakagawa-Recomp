@@ -2840,7 +2840,7 @@ static void pipe_index_free(PipeIndex *ix) {
  * threads with one VkPipelineCache unless the cache was made with EXTERNALLY_SYNCHRONIZED
  * (VUID-vkCreateGraphicsPipelines-pipelineCache-02876); this one is not. Destroying the cache needs
  * external synchronization, and so do the modules, layouts and render passes the worker reads:
- * gegpu_shutdown joins it first.
+ * gegpu_shutdown joins it first. A run that ends by exit() joins it in prewarm_open's atexit handler.
  *
  * The list is data from a file. After the header's checks (pipeline_cache.h) every field of every key
  * is checked (prewarm_rec_valid), and one bad key refuses the list. A refused list is one line, never
@@ -2928,7 +2928,8 @@ static VkPipeline prewarm_take(const PipeKey *k, int rmw) {
     return VK_NULL_HANDLE;
 }
 
-/* Joins the worker: at most the one pipeline it is making is waited for. */
+/* Joins the worker: at most the one pipeline it is making is waited for. Also an atexit handler
+ * (prewarm_open), so it does nothing without a worker. */
 static void prewarm_stop(void) {
     if (!s_prewarm_thread) return;
     atomic_store_explicit(&s_prewarm_stop, 1, memory_order_release);
@@ -2996,7 +2997,12 @@ static void prewarm_open(void) {
         return;
     }
     s_prewarm_n = (int)count;
-    if (useful) {
+    /* A stop that calls exit() (a refused replay does) runs the exit code of the graphics driver's
+     * libraries before gui_shutdown, which was registered first, and the worker must be out of the
+     * driver by then. The driver is loaded here, so this handler runs before that code. */
+    static int s_exit_joins;
+    if (useful && !s_exit_joins) s_exit_joins = atexit(prewarm_stop) == 0;
+    if (useful && s_exit_joins) {
         atomic_store(&s_prewarm_stop, 0);
         s_prewarm_thread = SDL_CreateThread(prewarm_worker, "nk-prewarm", NULL);
     }

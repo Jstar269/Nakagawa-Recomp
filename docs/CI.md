@@ -1070,7 +1070,8 @@ that every leg ran. The lavapipe step first requires
 and mutants always run their path. The
 whole suite runs twice more with the discard-free pipelines on (#2578, `--kill-variants 1`) and pipelines made ahead
 (`--prewarm 1`: the first run writes the key list, the second starts from it), `pipeline-prewarm-cold`, `-warm` and
-`-reject` check that list and its worker alone, and `kill-variants`, each
+`-reject` check that list and its worker alone, `pipeline-prewarm-exit` ends its process by `exit()` while the worker
+makes a pipeline and must join it first, and `kill-variants`, each
 PSP test drawn on both sides of its border, on the snapshot path, again under the validation layer. `startup-check`
 then holds the start-up check's six pictures to `ge.c` and to the device on both destination-read paths, and
 `--startup-check fail` pretends a wrong picture: the renderer must not start and the software renderer draws. The
