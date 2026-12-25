@@ -1090,8 +1090,10 @@ first reads each scripted state.
 On the SDL3/Vulkan presenter (the default window) the keyboard a title opens is drawn in the
 game window (`src/rt/osk_overlay.c` for the state, `src/rt/osk_overlay_paint.c` for the
 drawing), and a person answers it with the pad or the keyboard: the d-pad or arrow keys move,
-Cross or Enter types the highlighted key, Circle or Esc cancels, Start or Tab confirms, and
-L/R switch letter case. A physical keyboard also types directly, and Backspace deletes. The
+Cross types the highlighted key, Circle or Esc cancels, Start or Tab confirms, and L/R switch
+letter case. On a physical keyboard a key bound in the input profile acts as its PSP button and
+does not type its letter: by default X is Cross, Z is Circle, Enter is Start, Q and W are L and
+R, and A and S do nothing here. The other keys type directly, and Backspace deletes. The
 field's maximum length and its inputtype (`SceUtilityOskData` at +0x10, PSPSDK layout) limit
 what it accepts. While it is open the title's pad reads nothing, including the sample whose
 press confirms or cancels it, and guest time keeps running. A button still held when the
@@ -1603,7 +1605,8 @@ frames are byte-identical to an ungated run.
 | `0`, negative or non-numeric | either | none: an explicit `0` still disables FBSNAP |
 
 A host refresh of a static framebuffer counts as a present for FBSNAP. The cadence permits at
-most one capture attempt per VBLANK, preserving the filename of the first attempt.
+most one accepted capture per VBLANK, preserving the filename of the first. A request the busy
+capture slot refuses is reported as `SKIPPED` and asked for again at the next present.
 
 `SR_FBSNAP_AFTER` applies in every row, and `SR_FBDUMP` still takes the capture slot when it
 is set. A window whose text does not parse leaves no window active (reported on stderr as

@@ -46,13 +46,13 @@ names #341 on every entry and only shrinks: reviewing a handler retires its entr
 <!-- BEGIN GENERATED HLE STATUS CENSUS -->
 ### HLE Semantic Status Census
 
-Registered NIDs: **731** (dedicated **683**, fake_success **3**, controlled_unsupported **45**).
-Semantic handler census: **660** handlers across **30** API families, covering **690** handler-associated NID registrations.
+Registered NIDs: **732** (dedicated **684**, fake_success **3**, controlled_unsupported **45**).
+Semantic handler census: **661** handlers across **30** API families, covering **691** handler-associated NID registrations.
 
 | Semantic Status | Handlers | NID Registrations |
 | :--- | :---: | :---: |
 | `complete` | 14 | 23 |
-| `partial` | 433 | 446 |
+| `partial` | 434 | 447 |
 | `compatibility` | 1 | 1 |
 | `controlled_unsupported` | 3 | 7 |
 | `unreviewed` | 209 | 213 |
@@ -62,7 +62,7 @@ Semantic handler census: **660** handlers across **30** API families, covering *
 | `newlib` | 0 | 0 | 0 | 0 | 1 | 1 | 1 |
 | `other` | 1 | 2 | 0 | 0 | 0 | 3 | 3 |
 | `sceAtrac` | 0 | 0 | 0 | 0 | 34 | 34 | 35 |
-| `sceAudio` | 0 | 12 | 0 | 0 | 5 | 17 | 18 |
+| `sceAudio` | 0 | 13 | 0 | 0 | 5 | 18 | 19 |
 | `sceAudiocodec` | 0 | 5 | 0 | 0 | 0 | 5 | 5 |
 | `sceCtrl` | 0 | 12 | 0 | 0 | 0 | 12 | 12 |
 | `sceDisplay` | 1 | 15 | 0 | 0 | 1 | 17 | 17 |
@@ -89,7 +89,7 @@ Semantic handler census: **660** handlers across **30** API families, covering *
 | `sceVaudio` | 0 | 3 | 0 | 0 | 0 | 3 | 3 |
 | `sceVideocodec` | 0 | 10 | 0 | 0 | 0 | 10 | 10 |
 | `sceWlan` | 0 | 1 | 0 | 0 | 1 | 2 | 3 |
-| **Total** | **14** | **433** | **1** | **3** | **209** | **660** | **690** |
+| **Total** | **14** | **434** | **1** | **3** | **209** | **661** | **691** |
 
 #### Complete Handlers (Evidence-Backed)
 
@@ -177,8 +177,12 @@ Semantic handler census: **660** handlers across **30** API families, covering *
   - Evidence: tools/psp_oracle/manifest.json:PSP-AUDIO-001
   - Evidence: tests/fixtures/psp_oracle/probe.c:run_audio_query
   - Evidence: PSP-AUDIO-001 cell: audio-ch-reserve
+- **`h_AudioOutput`** (`sceAudio`): `sceAudioOutput` (0x8c1009b2)
+  - Limitation: the non-blocking output with one volume; no PSP measurement of this API; a negative volume plays at the channel's own, PPSSPP-derived (caa91b54b535 `Core/HLE/__sceAudio.cpp` `__AudioEnqueue`) (#5652)
+  - Evidence: tests/native/hle_thread_selftest.c:test_audio_channel_volume_and_plain_output
+  - Evidence: PSPAutotests tests/audio/sceaudio/output.expected (49ed32cd5890d3817d18d253fa7ea95b7faa8279, a third-party expectation file; corroboration only): the length for a first output and for NULL data, 0x80260002 for one straight after it, 0x8026000b for a volume of 65536 and up, and the length for a negative one
 - **`h_AudioOutput2Blocking`** (`sceAudio`): `sceAudioOutput2OutputBlocking` (0x2d53f36e)
-  - Limitation: audio-out2-output-blocking measures one valid silent 1024-sample block at volume 0x8000 and makes no acoustic claim; volumes above 0xFFFFF are refused with 0x8026000b following PPSSPP caa91b54b535 Core/HLE/sceAudio.cpp, unmeasured; an unreadable buffer returns audio_output's 0x80000103 to the guest, a host contract that is unmeasured; the not-reserved code is not covered (#341)
+  - Limitation: audio-out2-output-blocking measures one valid silent 1024-sample block at volume 0x8000 and makes no acoustic claim; volumes above 0xFFFFF are refused with 0x8026000b following PPSSPP caa91b54b535 Core/HLE/sceAudio.cpp, unmeasured; an unreadable buffer returns audio_output's 0x80000103 to the guest, a host contract that is unmeasured; the sample count it returns, and 0 for a NULL buffer, follow PSPAutotests tests/audio/sceaudio/output.expected (49ed32cd, corroboration only) (#5652); the not-reserved code is not covered (#341)
   - Evidence: tools/psp_oracle/manifest.json:PSP-AUDIO-001
   - Evidence: tests/fixtures/psp_oracle/probe.c:run_audio_query
   - Evidence: PSP-AUDIO-001 cell: audio-out2-output-blocking
@@ -194,12 +198,12 @@ Semantic handler census: **660** handlers across **30** API families, covering *
   - Evidence: tests/fixtures/psp_oracle/probe.c:run_audio_query
   - Evidence: PSP-AUDIO-001 cell: audio-out2-reserve
 - **`h_AudioOutput2Rest`** (`sceAudio`): `sceAudioOutput2GetRestSample` (0x647cef33)
-  - Limitation: the cells query rest samples on one valid 1024-sample Output2 reservation before and after one blocking output; the not-reserved code and other queue states are unmeasured (#341)
+  - Limitation: the cells query rest samples on one valid 1024-sample Output2 reservation before and after one blocking output; it answers on an SRC or Vaudio reservation too, and returns 0x80260008 with nothing reserved, as PSPAutotests tests/audio/output2/rest.expected and tests/audio/blocking/vaudio.expected (49ed32cd, corroboration only) record (#5652); other queue states are unmeasured, and a console counts whole blocks of the current length where this counts the queue (#341)
   - Evidence: tools/psp_oracle/manifest.json:PSP-AUDIO-001
   - Evidence: tests/fixtures/psp_oracle/probe.c:run_audio_query
   - Evidence: PSP-AUDIO-001 cells: audio-out2-query-before, audio-out2-query-after
 - **`h_AudioOutputBlocking`** (`sceAudio`): `sceAudioOutputBlocking` (0x136caf51)
-  - Limitation: the cells exercise two maximum-volume outputs with a valid silent stereo buffer and record timing and rest-length values, not audible output; mono, other volumes, invalid buffers, and error precedence are unmeasured; a channel of 8 or more (0x80260003) and an unreserved channel (0x80260001) are refused following PPSSPP caa91b54b535, corroborated by PSPAutotests output.expected for channel -1 and unreserved channel 5 (#341)
+  - Limitation: the cells exercise two maximum-volume outputs with a valid silent stereo buffer and record timing and rest-length values, not audible output; mono, other volumes, invalid buffers, and error precedence are unmeasured; a channel of 8 or more (0x80260003) and an unreserved channel (0x80260001) are refused following PPSSPP caa91b54b535, corroborated by PSPAutotests output.expected for channel -1 and unreserved channel 5 (#341); while another thread waits in an output on the channel the call returns 0x80260002 at once and plays nothing, as PSPAutotests tests/audio/blocking/contend.expected (49ed32cd, corroboration only) records (#5649)
   - Evidence: tools/psp_oracle/manifest.json:PSP-AUDIO-001
   - Evidence: tests/fixtures/psp_oracle/probe.c:run_audio_query
   - Evidence: PSP-AUDIO-001 cells: audio-ch-output-blocking-0, audio-ch-output-blocking-1
@@ -220,9 +224,9 @@ Semantic handler census: **660** handlers across **30** API families, covering *
 - **`h_AudioSRCChRelease`** (`sceAudio`): `sceAudioSRCChRelease` (0x5c37c0ae)
   - Limitation: release after a blocking output (0) and release with nothing reserved (0x80260008) are measured (PSP-HLE-AUDIO-SRC-001); whether a release succeeds while samples are still queued, as the Output2 busy rule does, and releasing a reservation made through the other API (refused here as not reserved) are unmeasured (#339)
 - **`h_AudioSRCChReserve`** (`sceAudio`): `sceAudioSRCChReserve` (0x38553111)
-  - Limitation: the returns for an unreserved slot, a held slot (0x80268002, including Output2 holding it), sample counts 0 (0x80000104), 65 and 4096 (accepted), 48000 Hz (accepted) and channel counts 1 (0x80000104) and 4 (0x80000003) are measured (PSP-HLE-AUDIO-SRC-001); the upper sample-count bound reuses the Output2 range 17..4111, channel counts other than 1, 2 and 4 take the code measured for 4, and rates other than 44100 and 48000 are refused with that same code and a message, all unmeasured (#339)
+  - Limitation: the returns for an unreserved slot, a held slot (0x80268002, including Output2 holding it), sample counts 0 (0x80000104), 65 and 4096 (accepted), 48000 Hz (accepted) and channel counts 1 (0x80000104) and 4 (0x80000003) are measured (PSP-HLE-AUDIO-SRC-001); the upper sample-count bound reuses the Output2 range 17..4111, channel counts other than 1, 2 and 4 take the code measured for 4, both unmeasured (#339); the nine sample rates from 8000 to 48000 Hz, 0 as 44100 Hz, and 0x8026000a for any other rate follow PSPAutotests tests/audio/output2/reserve.expected and frequency.expected (49ed32cd, corroboration only) (#5650)
 - **`h_AudioSRCOutputBlocking`** (`sceAudio`): `sceAudioSRCOutputBlocking` (0xe0727056)
-  - Limitation: returns 0x80260008 with nothing reserved and the reserved sample count after a reserve (0x400), both measured (PSP-HLE-AUDIO-SRC-001); the volume bound 0xFFFFF (shared with Output2, from PPSSPP caa91b54b535 Core/HLE/sceAudio.cpp) and the NULL or unreadable buffer result, which follows the regular output, are both unmeasured; the host mixer runs at 44100 Hz, so a 48000 Hz block passes through a band-limited converter and keeps its source-rate pacing (#339)
+  - Limitation: returns 0x80260008 with nothing reserved and the reserved sample count after a reserve (0x400), both measured (PSP-HLE-AUDIO-SRC-001); the volume bound 0xFFFFF (shared with Output2, from PPSSPP caa91b54b535 Core/HLE/sceAudio.cpp) and the NULL or unreadable buffer result, which follows the regular output, are both unmeasured; the host mixer runs at 44100 Hz, so a block at any other rate passes through a band-limited converter and keeps its source-rate pacing (#339)
 - **`h_AudiocodecCheckNeedMem`** (`sceAudiocodec`): `sceAudiocodecCheckNeedMem` (0x9d3f790c)
   - Limitation: codec 0x1000 (ATRAC3plus) only; the wrapper checks follow uofw, except that an in-range codec other than 0x1000 (0x1001-0x1005) is refused with 0x80000004, a project-chosen synthetic code (uofw goes on; the W-LLE-1 read returned 0 for 0x1001 and 0x1002, synthetic); every call writes +0 = 0x05100601 as uofw does; the words are synthetic, from a W-LLE-1 read PSP-VCODEC-001 does not record yet, for the three halfwords at +40 it was given: 0x5C28 (+16 = 0x7BC0, +52 = 44100, +60 = 2, +64 = 0x2E8), 0x5C5C (+16 = 0x1F6C0, +52 = 48000, +60 = 7, +64 = 0x2E8), and 0 (0x807F00FD; +8 = 0x20F, +52 = 0x7D00, +64 = 8); any other halfword is refused
   - Evidence: tests/native/videocodec_selftest.c:test_audiocodec
@@ -1409,7 +1413,7 @@ Semantic handler census: **660** handlers across **30** API families, covering *
   - Evidence: PSPAutotests tests/net/inet/offline (e37443a681c6a4d562f32b6b48e1f4e36cd69c97, source and expected capture): with Apctl initialized and disconnected, a first and a second handler get ids; with those two added, the second function again and NULL return 0x80410a0f; a freed id is given again
   - Evidence: PPSSPP Core/HLE/sceNet.cpp:sceNetApctlAddHandler and NetApctl_AddHandler (3bc60270eae3069f13dfbfdb7292a7e1375de6f6): two handlers for a game, checked first, and the lowest free id from 0
 - **`h_NetApctlDelHandler`** (`sceNet`): `sceNetApctlDelHandler` (0x5963991b)
-  - Limitation: 0x80410a82 for ids from 2 up other than 2, 99, 100 and -1 is PPSSPP-derived. Each modelled error logs once. Calls outside initialized Apctl stop by name
+  - Limitation: 0x80410a82 for ids from 2 up other than 2, 99, 100 and -1 is PPSSPP-derived. Each modelled error logs once. Outside initialized Apctl it returns 0x80010086, a project decision (UNMEASURED), and deletes nothing
   - Evidence: tests/native/hle_thread_selftest.c:test_net_apctl_lifecycle_without_network
   - Evidence: PSP #4323 case 205 (PSP-3000, 6.61, WLAN on, Resolver first): ids 2 and 99 return 0x80410a82. Deleting the duplicate registration succeeds
   - Evidence: PSPAutotests tests/net/inet/offline (e37443a681c6a4d562f32b6b48e1f4e36cd69c97, source and expected capture): DelHandler of an added id returns 0, again on the freed id 0x80410a09, and ids 100 and -1 return 0x80410a82
@@ -1568,7 +1572,7 @@ Semantic handler census: **660** handlers across **30** API families, covering *
   - Evidence: tests/native/psmf_media_selftest.c:test_player_get_psmf_info
   - Evidence: tests/native/hle_thread_selftest.c:test_runtime_placed_modules
 - **`h_PsmfGetVideo`** (`scePsmf`): `scePsmfPlayerGetVideoData` (0x46f61f8b)
-  - Limitation: host HLE player; requires host codec backend; no hardware comparison tier measured (#341)
+  - Limitation: host HLE player; requires host codec backend; no hardware comparison tier measured (#341); a paused player gives its last picture again, as pspautotests video/psmfplayer getvideodata.expected and playmode.expected (49ed32cd, corroboration only) record, without the one further picture they show after the pause (#5639)
 - **`h_RegCloseCategory`** (`sceReg`): `sceRegCloseCategory` (0x0cae832b)
   - Limitation: frees a category handle slot, including one made stale by sceRegRemoveCategory; closed handles get the bad-handle code 0x8008272E (measured on sceRegGetKeysNum, applied by analogy)
 - **`h_RegCloseRegistry`** (`sceReg`): `sceRegCloseRegistry` (0xfa8a5739)
@@ -1837,10 +1841,11 @@ Semantic handler census: **660** handlers across **30** API families, covering *
   - Evidence: tests/native/hle_thread_selftest.c:test_utility_av_module_state
   - Evidence: tests/native/hle_thread_selftest.c:test_utility_module_table
 - **`h_VaudioChRelease`** (`sceVaudio`): `sceVaudioChRelease` (0x67585dfd)
-  - Limitation: releases only a Vaudio reservation (0x80260008 otherwise, so an SRC reservation stays); whether a release waits for queued samples, and whether it frees an SRC reservation as the public reference does, are unmeasured
+  - Limitation: releases only a Vaudio reservation (0x80260008 otherwise, so an SRC reservation stays); it returns at once, also while a thread waits in an output, where PSPAutotests tests/audio/blocking/vaudio.expected (49ed32cd, corroboration only) shows a PSP wait for the queued samples (#5649); whether it frees an SRC reservation as the public reference does is unmeasured
   - Evidence: tests/native/hle_thread_selftest.c:test_vaudio_plays_through_the_src_slot
+  - Evidence: tests/native/hle_thread_selftest.c:test_vaudio_reserved_again_under_a_waiting_thread
 - **`h_VaudioChReserve`** (`sceVaudio`): `sceVaudioChReserve` (0x03b6807d)
-  - Limitation: reserves the SRC slot with the SRC reserve's exclusion (0x80268002) and rates (44100 and 48000 Hz; a rate of 0 is taken as 44100 Hz); the sample counts 256, 576, 1024, 1152 and 2048 (others 0x80000104), stereo format 2 only (others 0x80000108) and the second-reserve word 0x80000021 follow the public reference and are unmeasured on a PSP
+  - Limitation: reserves the SRC slot with the SRC reserve's exclusion (0x80268002) and its rates (0 plays at 44100 Hz; others than the PSP's nine 0x8026000a); the sample counts 256, 576, 1024, 1152 and 2048 (others 0x80000104), stereo format 2 only (others 0x80000108) and the second-reserve word 0x80000021 follow the public reference and are unmeasured on a PSP
   - Evidence: tests/native/hle_thread_selftest.c:test_vaudio_plays_through_the_src_slot
 - **`h_VaudioOutputBlocking`** (`sceVaudio`): `sceVaudioOutputBlocking` (0x8986295e)
   - Limitation: the SRC blocking output for a Vaudio reservation: returns the reserved sample count, 0x80260008 with no Vaudio reservation, and 0x8026000b above volume 0xFFFFF, a project choice by analogy with the Output2 and SRC bound because this model plays Vaudio through the SRC output (the public reference checks no Vaudio volume); unmeasured on a PSP (#1986)

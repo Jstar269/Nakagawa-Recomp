@@ -11,7 +11,7 @@ import hashlib
 import io
 import json
 import os
-from pathlib import Path
+from pathlib import Path, PureWindowsPath
 import re
 import shutil
 import subprocess
@@ -89,6 +89,8 @@ PSPDEV_LOCK_PATH = ROOT / "assets" / "upstream" / "pspdev.lock.json"
 PSPDEV_EVIDENCE_PATH = ROOT / "assets" / "upstream" / "pspdev.evidence.json"
 PSPDEV_README_PATH = ROOT / "tests" / "fixtures" / "profile_zero" / "README.md"
 PSPDEV_REQUIRED_TOOLS = ("psp-config", "psp-gcc", "psp-prxgen", "pack-pbp")
+# Where docs/SETUP.md and docs/LINUX_DEVELOPMENT.md install PSPDEV.
+PSPDEV_DEFAULT_BIN = Path("/usr/local/pspdev/bin")
 
 
 def _manifest(path: Path) -> dict:
@@ -101,9 +103,18 @@ def _wsl_executable() -> str | None:
 
 
 def _pspdev_backend() -> tuple[str, str | None] | None:
-    required = ("psp-config", "psp-gcc", "psp-prxgen", "pack-pbp")
-    if all(shutil.which(tool) for tool in required):
+    """Where PSPDEV runs: ("host", its folder when that is not on PATH) or ("wsl", wsl.exe).
+
+    WSL holds the tools of a Windows host only. A Linux shell inside WSL finds wsl.exe too, but
+    its own PSPDEV is on the host it runs on, whose paths need no conversion (#4800).
+    """
+    if all(shutil.which(tool) for tool in PSPDEV_REQUIRED_TOOLS):
         return ("host", None)
+    if sys.platform != "win32":
+        folder = str(PSPDEV_DEFAULT_BIN)
+        if all(shutil.which(tool, path=folder) for tool in PSPDEV_REQUIRED_TOOLS):
+            return ("host", folder)
+        return None
     wsl = _wsl_executable()
     if not wsl:
         return None
@@ -133,7 +144,25 @@ def _pspdev_backend() -> tuple[str, str | None] | None:
     return ("wsl", wsl) if check.returncode == 0 else None
 
 
+def _pspdev_host_environment(folder: str | None) -> dict[str, str]:
+    """The environment of a PSPDEV build on this host, with its folder first on PATH when given.
+
+    The guest build is its own make, not a submake of `make profile-zero-e2e`: an inherited
+    MAKEFLAGS carries that command line's overrides (CC=gcc on Linux), which beat PSPSDK's
+    CC=psp-gcc and fail the build with "gcc: unrecognized option -G0".
+    """
+    environment = os.environ.copy()
+    for key in ("MAKEFLAGS", "MFLAGS", "MAKELEVEL", "MAKEOVERRIDES"):
+        environment.pop(key, None)
+    if folder:
+        environment["PATH"] = folder + os.pathsep + environment.get("PATH", "")
+    return environment
+
+
 def _wsl_path(wsl: str, path: Path) -> str:
+    """The path as Ubuntu in WSL spells it. A path that is not a Windows one is already that."""
+    if not PureWindowsPath(path).drive:
+        return path.as_posix()
     converted = subprocess.run(
         [wsl, "-d", "Ubuntu", "--", "wslpath", "-u", path.as_posix()],
         capture_output=True,
@@ -142,7 +171,9 @@ def _wsl_path(wsl: str, path: Path) -> str:
         check=False,
     )
     if converted.returncode:
-        raise AssertionError(f"WSL path conversion failed for {path}: {converted.stderr}")
+        raise AssertionError(
+            f"WSL path conversion failed (Windows to Linux) for {path}: {converted.stderr.strip()}"
+        )
     return converted.stdout.strip()
 
 
@@ -191,12 +222,7 @@ def _build_guest(manifest: dict, output_dir: Path, backend: tuple[str, str | Non
         make = shutil.which("mingw32-make") or shutil.which("make")
         if not make:
             raise AssertionError("PSPDEV is installed but GNU Make is unavailable")
-        environment = os.environ.copy()
-        # The guest build is its own make, not a submake of `make profile-zero-e2e`: an
-        # inherited MAKEFLAGS carries that command line's overrides (CC=gcc on Linux), which
-        # beat PSPSDK's CC=psp-gcc and fail the build with "gcc: unrecognized option -G0".
-        for key in ("MAKEFLAGS", "MFLAGS", "MAKELEVEL", "MAKEOVERRIDES"):
-            environment.pop(key, None)
+        environment = _pspdev_host_environment(backend[1])
         ucrt = Path("C:/msys64/ucrt64/bin")
         if os.name == "nt" and ucrt.is_dir():
             environment["PATH"] = str(ucrt) + os.pathsep + environment.get("PATH", "")
@@ -417,7 +443,7 @@ def _verify_backend_matches_authority(backend: tuple[str, str | None]) -> None:
             assert backend[1] is not None
             actual_size, actual_sha = _wsl_tool_identity(backend[1], name)
         else:
-            located = shutil.which(name)
+            located = shutil.which(name, path=backend[1])
             if not located:
                 raise AssertionError(f"PSPDEV tool {name} disappeared from PATH")
             resolved = Path(located)
@@ -906,6 +932,7 @@ class ProfileZeroManifestTests(unittest.TestCase):
 
     def test_pspdev_wsl_probe_timeout_leaves_the_backend_unavailable_for_this_call(self) -> None:
         with (
+            mock.patch.object(sys, "platform", "win32"),
             mock.patch.object(shutil, "which", side_effect={"wsl.exe": "wsl.exe"}.get),
             mock.patch.object(subprocess, "run", side_effect=[
                 subprocess.TimeoutExpired("wsl.exe", 20),
@@ -916,6 +943,45 @@ class ProfileZeroManifestTests(unittest.TestCase):
             self.assertIsNone(_pspdev_backend())
             self.assertIn("PSPDEV probe in WSL timed out", diagnostics.getvalue())
             self.assertEqual(_pspdev_backend(), ("wsl", "wsl.exe"))
+
+    def test_a_linux_host_uses_its_own_pspdev_and_never_wsl(self) -> None:
+        """#4800: Linux inside WSL finds wsl.exe on PATH. Failing before: its PSPDEV, installed
+        where the guide says but not on PATH, was run through wsl.exe with converted paths."""
+        with scratch_dir.TemporaryDirectory(prefix="pspdev_host_") as tmp:
+            folder = Path(tmp)
+
+            def which(tool: str, path: str | None = None) -> str | None:
+                if path is not None:
+                    found = Path(path) / tool
+                    return str(found) if found.is_file() else None
+                return "/mnt/c/Windows/System32/wsl.exe" if tool == "wsl.exe" else None
+
+            with (
+                mock.patch.object(sys, "platform", "linux"),
+                mock.patch.object(sys.modules[__name__], "PSPDEV_DEFAULT_BIN", folder),
+                mock.patch.object(shutil, "which", side_effect=which),
+                mock.patch.object(subprocess, "run", side_effect=AssertionError("ran wsl.exe")),
+            ):
+                self.assertIsNone(_pspdev_backend())
+                for tool in PSPDEV_REQUIRED_TOOLS:
+                    (folder / tool).write_bytes(b"")
+                self.assertEqual(_pspdev_backend(), ("host", str(folder)))
+            path = _pspdev_host_environment(str(folder))["PATH"]
+            self.assertEqual(path.split(os.pathsep)[0], str(folder))
+
+    def test_wsl_path_converts_a_windows_path_only(self) -> None:
+        with mock.patch.object(subprocess, "run", return_value=subprocess.CompletedProcess(
+                "wsl.exe", 0, stdout="/mnt/d/src/repo\n", stderr="")) as run:
+            self.assertEqual(_wsl_path("wsl.exe", Path("/srv/repo")), "/srv/repo")
+            run.assert_not_called()
+            self.assertEqual(_wsl_path("wsl.exe", Path("D:/src/repo")), "/mnt/d/src/repo")
+            self.assertEqual(run.call_args.args[0][-3:], ["wslpath", "-u", "D:/src/repo"])
+        with mock.patch.object(subprocess, "run", return_value=subprocess.CompletedProcess(
+                "wsl.exe", 1, stdout="", stderr="wslpath: bad path\n")):
+            with self.assertRaisesRegex(
+                    AssertionError,
+                    r"\(Windows to Linux\) for D:.src.repo: wslpath: bad path$"):
+                _wsl_path("wsl.exe", Path("D:/src/repo"))
 
     def test_required_route_fails_a_skip_raised_inside_a_manifest_subtest(self) -> None:
         """NK_PROFILE_ZERO_REQUIRED=1 turns a per-manifest SKIP into a failure.

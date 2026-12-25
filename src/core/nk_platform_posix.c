@@ -143,6 +143,10 @@ int nk_rename_noreplace_utf8(const char *from, const char *to) {
     return rename_folder_noreplace(from, to);
 }
 
+int nk_rename_wait_utf8(const char *from, const char *to) {
+    return nk_rename_noreplace_utf8(from, to);
+}
+
 bool nk_platform_file_exists(const char *path) {
     if (!path || !*path) return false;
     struct stat st;
@@ -2767,6 +2771,15 @@ NkHostKind nk_platform_host_kind(void) {
 #else
     return NK_HOST_OTHER_POSIX;
 #endif
+}
+
+bool nk_platform_folder_is_read_only(const char *path) {
+    struct statvfs info;
+    if (!path || !path[0] || statvfs(path, &info) != 0) return false;
+    if (info.f_flag & ST_RDONLY) return true;
+    /* A read-only btrfs subvolume on a writable mount has no mount flag; only the
+       write check answers, with EROFS before any permission. */
+    return access(path, W_OK) != 0 && errno == EROFS;
 }
 
 bool nk_platform_linux_steam_find_root(char *root, size_t root_cap,

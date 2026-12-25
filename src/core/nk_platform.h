@@ -62,6 +62,12 @@ int nk_rename_utf8(const char *from, const char *to);
  * is then moved by rename(), which can only take the place of an empty directory. */
 int nk_rename_noreplace_utf8(const char *from, const char *to);
 
+/* The same move for a finished folder. On Windows a folder cannot be moved while any program has
+ * a file in it open, as a virus scanner has for a moment after it was written, so the move is
+ * tried again for up to three seconds (#5571). Not for the UI thread. Elsewhere an open file
+ * blocks no move, and it is tried once. */
+int nk_rename_wait_utf8(const char *from, const char *to);
+
 /* Filesystem and path utilities (all paths in UTF-8) */
 char nk_platform_path_separator(void);
 /* The separator between entries of a PATH-style list: ';' on Windows, ':' elsewhere. */
@@ -991,6 +997,12 @@ typedef enum {
 } NkHostKind;
 
 NkHostKind nk_platform_host_kind(void);
+
+/* Whether nobody can write to this folder because its file system is read-only, rather than
+   for want of permission: true for /usr on a Linux system that is updated as one image, where
+   the usual package install does not work. False when the folder is missing or the host
+   does not say (Windows). */
+bool nk_platform_folder_is_read_only(const char *path);
 
 /* What kind of device this is, beside which system it runs (#5109): a Steam Deck is a Linux PC
    and a TV box runs Android, but neither is used like a desk computer. Decided once, from what
