@@ -39222,10 +39222,10 @@ int main(int argc, char **argv) {
             ANSWER_IS(0, NK_COVER_ART_UNSUPPORTED);
             assert(!s_app2->cover_art_available);
             assert(s_app2->cover_art_state[0] == PLAYER_COVER_CACHED);
-            ENDS_WITH("This version can't download cover art.");
+            ENDS_WITH("Cover art can't be downloaded on this device.");
             player_app_refresh_cover_art(s_app2);
             assert(!s_app2->cover_art_refresh.active);
-            assert(strcmp(s_app2->settings_result, "This version can't download cover art.") == 0);
+            assert(strcmp(s_app2->settings_result, "Cover art can't be downloaded on this device.") == 0);
             s_app2->cover_art_available = true;
             /* Off means no connection: the press asks for nothing and removes nothing. */
             s_app2->settings.download_cover_art = false;
