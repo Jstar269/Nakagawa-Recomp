@@ -9413,10 +9413,11 @@ static int coherence_write_device(VkImage img, VkImageAspectFlags aspect, VkImag
 
 /* A white-box write of a whole authentic image (coherence_write_device) is a write the host
  * twin (#2050) does not mirror: count it and seed the twin from the image, as an upload from
- * VRAM does, so the twin stays in step. Nothing to do with the twin off. */
+ * VRAM does, so the twin stays in step. Nothing to do with the twin off. For a depth buffer it stands for a
+ * draw over all of it, whose box a write-back writes. */
 static int coherence_wrote_device(Target *t, DepthEnt *d) {
     if (t) t->wgen++;
-    if (d) d->wgen++;
+    if (d) { d->wgen++; d->drew = d->owed = (SnapRect){ 0, 0, FB_W, FB_H }; }
     if (!s_twin || !cmd_begin()) return !s_twin;
     if (t) (void)twin_seed_target(t, 1);
     if (d) (void)twin_seed_depth(d, 1);
@@ -18166,7 +18167,7 @@ static int coherence_run_host_depth(void) {
             ok = 0;
         }
         DepthEnt *d = ok ? hd_depth() : NULL;
-        if (d) d->guest_dirty = 1;
+        if (d) { d->guest_dirty = 1; d->owed = (SnapRect){ 0, 0, FB_W, FB_H }; }   /* the undrawn rows too */
         ok = d && depth_readback_to_guest(d);
         uint32_t first = 0, end = 0;
         ok = ok && ge_zbuf_guest_span_bounds(0x04000000u + HD_ZBA, 512u, &first, &end);
@@ -21997,6 +21998,400 @@ static int coherence_run_depth_view_dirty(void) {
     return 1;
 }
 
+/* overlap-order (#5936): pictures at different addresses that share guest bytes, against ge.c. Each cell is
+ * a script of display lists and guest accesses, run once on the GPU and once through ge.c over the same
+ * VRAM. Every picture a step shows, and all of VRAM at the end, must be ge.c's, pixel by pixel. The places:
+ * S, M and A lie apart; P starts 32 rows inside A, H is P's place as 5650, and Z is a depth buffer inside A
+ * and P (Y: its ninth row). Steps: 'd' a clear-mode box, 'b' the same with the depth buffer at `src` bound and
+ * not written, 't' a 1:1 sprite textured from `src`, 'z' a depth-only box in a depth buffer at the place, drawn
+ * with M as the colour target, 'x' a block transfer from `src`, 's' the display shows the place, 'r' a guest load,
+ * 'w' a guest store. A draw stays queued until something submits it. For 't', `c` is the texture's side as a
+ * power of two (0: 512 texels). */
+enum { OVO_S, OVO_M, OVO_A, OVO_P, OVO_H, OVO_Z, OVO_Y, OVO_PLACES };
+typedef struct { uint32_t fba, fmt; } OvoPlace;
+static const OvoPlace k_ovo_place[OVO_PLACES] = {
+    { 0x000000u, 3u }, { 0x088000u, 3u }, { 0x110000u, 3u }, { 0x120000u, 3u }, { 0x120000u, 0u }, { 0x150000u, 3u },
+    { 0x152000u, 3u },
+};
+#define OVO_ZFAR 0x1A8000u                       /* the depth buffer of every draw but 'z' and 'b' */
+#define OVO_STEPS 15
+#define OVO_SHOWS 3
+typedef struct { char op; uint8_t k; int16_t x, y, w, h; uint8_t c, src; int16_t sx, sy; } OvoStep;
+/* `m_only`: 1, the pixels of M alone are compared at the end; OVO_DIRECT, all of VRAM is, and the sprite must bind
+ * its picture's image, which keeps the detail of a higher render scale. */
+#define OVO_DIRECT 2
+typedef struct { const char *name; OvoStep steps[OVO_STEPS]; int m_only; } OvoCell;
+typedef struct { uint32_t *shown[OVO_SHOWS], *vram; int shows; } OvoRun;
+
+static uint32_t ovo_at(uint8_t k, int x, int y) {
+    const uint32_t bpp = k_ovo_place[k].fmt == 3u ? 4u : 2u;
+    return 0x04000000u | (k_ovo_place[k].fba + ((uint32_t)y * 512u + (uint32_t)x) * bpp);
+}
+
+static uint32_t ovo_list(const OvoStep *s) {
+    const OvoPlace *t = &k_ovo_place[s->op == 'z' ? OVO_M : s->k];
+    const OvoPlace *f = &k_ovo_place[s->src];
+    StpList l = { (uint32_t *)SR_HOST(0x08040000u), 0 };
+    if (s->op == 'x') {
+        stp_emit(&l, 0xB2, f->fba); stp_emit(&l, 0xB3, 512u | (0x04u << 16));
+        stp_emit(&l, 0xB4, t->fba); stp_emit(&l, 0xB5, 512u | (0x04u << 16));
+        stp_emit(&l, 0xEB, (uint32_t)s->sx | ((uint32_t)s->sy << 10));
+        stp_emit(&l, 0xEC, (uint32_t)s->x | ((uint32_t)s->y << 10));
+        stp_emit(&l, 0xEE, (uint32_t)(s->w - 1) | ((uint32_t)(s->h - 1) << 10));
+        stp_emit(&l, 0xEA, t->fmt == 3u ? 1u : 0u);
+        stp_end(&l);
+        return 0x08040000u;
+    }
+    const uint32_t zba = s->op == 'z' ? k_ovo_place[s->k].fba : s->op == 'b' ? f->fba : OVO_ZFAR;
+    stp_emit(&l, 0x10, 0x080000u);
+    stp_emit(&l, 0x9C, t->fba); stp_emit(&l, 0x9D, 512u | (0x04u << 16));
+    stp_emit(&l, 0x9E, zba); stp_emit(&l, 0x9F, 512u | (0x04u << 16));
+    stp_emit(&l, 0xD2, t->fmt);
+    static const uint8_t off[] = { 0x1D, 0x1F, 0x20, 0x21, 0x22, 0x23, 0x24, 0x27, 0x28, 0xE6, 0xE8, 0xE9, 0x15, 0xD4,
+                                   0x4C, 0x4D, 0xD6 };
+    for (size_t i = 0; i < sizeof off; i++) stp_emit(&l, off[i], 0);
+    stp_emit(&l, 0xD7, 0xFFFFu);
+    stp_emit(&l, 0xE7, 1);
+    stp_emit(&l, 0x16, ((FB_H - 1) << 10) | (FB_W - 1)); stp_emit(&l, 0xD5, ((FB_H - 1) << 10) | (FB_W - 1));
+    stp_emit(&l, 0x1E, s->op == 't');
+    if (s->op == 't') {
+        stp_emit(&l, 0xD3, 0);
+        const uint32_t side = s->c ? s->c : 9u;
+        stp_emit(&l, 0xA0, f->fba); stp_emit(&l, 0xA8, 512u | (0x04u << 16));
+        stp_emit(&l, 0xB8, side | (side << 8));
+        stp_emit(&l, 0xC0, 0); stp_emit(&l, 0xC2, 0); stp_emit(&l, 0xC3, f->fmt);
+        stp_emit(&l, 0xC6, 0); stp_emit(&l, 0xC7, 0x101u); stp_emit(&l, 0xC9, 3u | 0x100u);
+        stp_emit(&l, 0xCB, 0);
+        RawSpriteVtx *v = (RawSpriteVtx *)SR_HOST(0x08060000u);
+        v[0] = (RawSpriteVtx){ s->sx, s->sy, s->x, s->y, 0.0f };
+        v[1] = (RawSpriteVtx){ (float)(s->sx + s->w), (float)(s->sy + s->h), (float)(s->x + s->w), (float)(s->y + s->h), 0.0f };
+        stp_emit(&l, 0x12, 3u | (3u << 7) | (1u << 23));
+        stp_emit(&l, 0x01, 0x060000u);
+        stp_emit(&l, 0x04, (6u << 16) | 2u);
+    } else {
+        uint32_t vaddr = 0x08060000u;
+        stp_emit(&l, 0xD3, s->op == 'z' ? 0x401u : 0x301u);        /* clear mode: depth, or colour and alpha */
+        stp_emit(&l, 0x12, (7u << 2) | (3u << 7) | (1u << 23));
+        stp_sprite(&l, &vaddr, tch_colour(s->c, 5u), s->x, s->y, (float)(s->x + s->w), (float)(s->y + s->h),
+                   (float)(1000 * s->c + 77));
+        stp_emit(&l, 0xD3, 0);
+    }
+    stp_end(&l);
+    return 0x08040000u;
+}
+
+/* What the display shows at place `k`: the presenter's image on the GPU, whose every device pixel must
+ * be its guest pixel's, or guest VRAM converted for ge.c. */
+static int ovo_show(uint8_t k, int gpu, uint32_t *out) {
+    const OvoPlace *p = &k_ovo_place[k];
+    if (!gpu) {
+        sr_ge_vram_read_prepare(ovo_at(k, 0, 0), 512u * FB_H * (p->fmt == 3u ? 4u : 2u));
+        for (uint32_t i = 0; i < DRAW_W * FB_H; i++) {
+            uint32_t raw = 0;
+            memcpy(&raw, SR_HOST(ovo_at(k, (int)(i % DRAW_W), (int)(i / DRAW_W))), p->fmt == 3u ? 4u : 2u);
+            out[i] = fb_unpack(raw, p->fmt);
+        }
+        return 1;
+    }
+    if (gegpu_present(0x04000000u | p->fba, (int)p->fmt, 512u) != GEGPU_PRESENT_SHOWN) return 0;
+    Target *t = target_find_by_fba(p->fba);
+    if (!t || !sdl3vk_wait_image((void *)present_image(t))) return 0;
+    const uint32_t sc = (uint32_t)present_scale(t), w = FB_W * sc, h = FB_H * sc;
+    uint32_t *dev = (uint32_t *)malloc((size_t)w * h * 4u);
+    int ok = dev && twin_read_image(present_image(t), VK_IMAGE_ASPECT_COLOR_BIT, present_layout(t),
+                                    VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, 4u, w, h, dev);
+    for (uint32_t i = 0; ok && i < DRAW_W * FB_H; i++)
+        out[i] = dev[(size_t)(i / DRAW_W * sc) * w + i % DRAW_W * sc];
+    for (uint32_t i = 0; ok && i < DRAW_W * sc * h; i++) {
+        const uint32_t x = i % (DRAW_W * sc), y = i / (DRAW_W * sc);
+        if (dev[(size_t)y * w + x] != out[y / sc * DRAW_W + x / sc]) out[y / sc * DRAW_W + x / sc] ^= 0x01010101u;
+    }
+    free(dev);
+    return ok;
+}
+
+static int ovo_step(const OvoStep *s, int gpu, OvoRun *r) {
+    switch (s->op) {
+        case 's': return r->shows < OVO_SHOWS && ovo_show(s->k, gpu, r->shown[r->shows++]);
+        case 'r': (void)MEM_R32(ovo_at(s->k, s->x, s->y)); return 1;
+        case 'w': MEM_W32(ovo_at(s->k, s->x, s->y), tch_colour(s->c, 5u)); return 1;
+        default: return ge_run_list(ovo_list(s), 0) == 0;
+    }
+}
+
+static int ovo_run(const OvoCell *cell, int gpu, OvoRun *r) {
+    coherence_reset_targets();
+    coherence_reset_depths();
+    ge_set_gpu_hooks(gpu ? &k_hooks : NULL);
+    sr_ge_vram_write_prepare(0x04000000u, GEGPU_VRAM_BYTES);
+    memset(SR_HOST(0x04000000u), 0, GEGPU_VRAM_BYTES);
+    sr_ge_vram_write_commit(0x04000000u, GEGPU_VRAM_BYTES);
+    r->shows = 0;
+    int ok = 1, step = 0;
+    for (; ok && step < OVO_STEPS && cell->steps[step].op; step++) ok = ovo_step(&cell->steps[step], gpu, r);
+    if (ok) {
+        sr_ge_vram_read_prepare(0x04000000u, GEGPU_VRAM_BYTES);
+        memcpy(r->vram, SR_HOST(0x04000000u), GEGPU_VRAM_BYTES);
+    } else {
+        fprintf(stderr, "gpu coherence selftest [overlap-order %s]: FAIL %s step %d ('%c') did not run\n", cell->name,
+                gpu ? "GPU" : "ge.c", step, cell->steps[step - 1].op);
+    }
+    ge_set_gpu_hooks(&k_hooks);
+    return ok;
+}
+
+/* The pixels of one picture that are not ge.c's, the first of them printed. */
+static unsigned ovo_differ(const char *cell, const char *what, int n, const uint32_t *got, const uint32_t *want,
+                           uint32_t count, uint32_t width) {
+    unsigned bad = 0;
+    for (uint32_t i = 0; i < count; i++)
+        if (got[i] != want[i] && !bad++)
+            fprintf(stderr, "gpu coherence selftest [overlap-order %s]: %s %d: (%u,%u) = 0x%08x, ge.c 0x%08x\n", cell,
+                    what, n, i % width, i / width, got[i], want[i]);
+    return bad;
+}
+
+/* overlap-plain (#5936): asking who holds the newest pixels costs a frame without overlaps nothing. Frames of
+ * 300 sprites over two display buffers and a tile, none sharing a byte: the tile drawn, 300 sprites textured from
+ * it into the back buffer, a transfer from the back buffer into the tile, and the back buffer shown. Each
+ * present's readback is landed at once, so that no count depends on the GPU's speed. The wanted
+ * counts are those of the renderer before the question was asked; a larger render scale fills the upload
+ * ring sooner, so the queue's submits and waits are compared at 1x, where the host twin adds one submit
+ * per present. */
+#define OVO_PLAIN_FRAMES 4u
+static int coherence_run_overlap_plain(void) {
+    const char *name = "overlap-plain";
+    coherence_reset_targets();
+    coherence_reset_depths();
+    if (!cmd_drain(GEGPU_BOUNDARY_LIFETIME)) return 0;
+    ge_set_gpu_hooks(&k_hooks);
+    memset(SR_HOST(0x04000000u), 0, GEGPU_VRAM_BYTES);
+    GeState saved = *s_ge;
+    const GeGpuReplayStats before = s_replay_stats;
+    const unsigned long submit0 = s_cnt_submit, back0 = s_cnt_readback, up0 = s_cnt_upload, blit0 = s_cnt_xferblit;
+    int ok = 1;
+    for (uint32_t f = 0; ok && f < OVO_PLAIN_FRAMES; f++) {
+        const uint8_t back = f & 1u ? OVO_M : OVO_S;
+        const OvoStep tile = { 'd', OVO_A, 0, 0, 64, 64, (uint8_t)(f + 1u), 0, 0, 0 };
+        ok = ovo_step(&tile, 1, NULL);
+        for (uint32_t i = 0; ok && i < 300u; i++) {
+            const OvoStep s = { 't', back, (int16_t)(i % 30u * 16u), (int16_t)(i / 30u * 16u), 16, 16, 0, OVO_A,
+                                (int16_t)(i % 4u * 16u), 0 };
+            ok = ovo_step(&s, 1, NULL);
+        }
+        const OvoStep copy = { 'x', OVO_A, 128, 0, 32, 32, 0, back, 16, 16 };
+        ok = ok && ovo_step(&copy, 1, NULL) &&
+             gegpu_present(0x04000000u | k_ovo_place[back].fba, 3, 512u) == GEGPU_PRESENT_SHOWN;
+        for (int i = 0; ok && i < READBACK_FRAMES; i++) ok = readback_finish(&s_readback[i], 1, 1) > 0;
+    }
+    unsigned long long waits = 0;
+    for (int i = 0; i < GEGPU_BOUNDARY_COUNT; i++) waits += s_replay_stats.boundary[i].waits - before.boundary[i].waits;
+    const unsigned long long got[5] = { s_cnt_readback - back0, s_cnt_submit - submit0,
+                                        s_replay_stats.queue_submits - before.queue_submits, waits, s_cnt_upload - up0 };
+    const unsigned long long want[5] = { 4, 8, s_scale > 1 ? got[2] : s_twin ? 16 : 12, s_scale > 1 ? got[3] : 4, 3 };
+    const unsigned long blits = s_cnt_xferblit - blit0;
+    *s_ge = saved;
+    coherence_reset_targets();
+    coherence_reset_depths();
+    if (!ok || blits != OVO_PLAIN_FRAMES || memcmp(got, want, sizeof got) != 0) {
+        fprintf(stderr, "gpu coherence selftest [%s]: FAIL ran=%d, transfers on the GPU %lu (want %u), write-backs %llu, "
+                "render submits %llu, queue submits %llu, waits %llu, uploads %llu (want %llu, %llu, %llu, %llu, %llu)\n",
+                name, ok, blits, OVO_PLAIN_FRAMES, got[0], got[1], got[2], got[3], got[4], want[0], want[1], want[2],
+                want[3], want[4]);
+        return 0;
+    }
+    printf("gpu coherence selftest: PASS %s %u frames of 300 sprites without overlaps: write-backs %llu, render submits "
+           "%llu, queue submits %llu, waits %llu, uploads %llu, as before\n", name, OVO_PLAIN_FRAMES, got[0], got[1],
+           got[2], got[3], got[4]);
+    return 1;
+}
+
+static int coherence_run_overlap_order(void) {
+    static const OvoCell cells[] = {
+        /* the display shows P, whose newest pixels are in A's picture: P has none of its own, then has */
+        { "show-inside", { { 'd', OVO_A, 10, 40, 40, 20, 1, 0, 0, 0 }, { 's', OVO_P, 0, 0, 0, 0, 0, 0, 0, 0 },
+                           { 'd', OVO_A, 30, 50, 40, 20, 2, 0, 0, 0 }, { 's', OVO_P, 0, 0, 0, 0, 0, 0, 0, 0 } } },
+        { "show-inside-5650", { { 'd', OVO_A, 10, 40, 40, 20, 1, 0, 0, 0 }, { 's', OVO_H, 0, 0, 0, 0, 0, 0, 0, 0 } } },
+        /* two pictures drawn over each other, each shown, the later one still queued */
+        { "show-both", { { 'd', OVO_A, 10, 40, 40, 20, 1, 0, 0, 0 }, { 'd', OVO_P, 30, 10, 40, 20, 2, 0, 0, 0 },
+                         { 's', OVO_A, 0, 0, 0, 0, 0, 0, 0, 0 }, { 's', OVO_P, 0, 0, 0, 0, 0, 0, 0, 0 },
+                         { 'd', OVO_A, 20, 45, 8, 30, 3, 0, 0, 0 }, { 's', OVO_P, 0, 0, 0, 0, 0, 0, 0, 0 } } },
+        /* a transfer out of A, whose pixels P has drawn over: P submitted, then P still queued */
+        { "copy-newer", { { 'd', OVO_M, 0, 0, 100, 100, 4, 0, 0, 0 }, { 'd', OVO_A, 10, 40, 40, 20, 1, 0, 0, 0 },
+                          { 'd', OVO_P, 30, 10, 40, 20, 2, 0, 0, 0 }, { 'd', OVO_M, 0, 0, 8, 8, 5, 0, 0, 0 },
+                          { 'x', OVO_M, 20, 20, 64, 32, 0, OVO_A, 8, 36 } } },
+        { "copy-queued", { { 'd', OVO_M, 0, 0, 100, 100, 4, 0, 0, 0 }, { 'd', OVO_A, 10, 40, 40, 20, 1, 0, 0, 0 },
+                           { 'd', OVO_P, 30, 10, 40, 20, 2, 0, 0, 0 },
+                           { 'x', OVO_M, 20, 20, 64, 32, 0, OVO_A, 8, 36 } } },
+        /* a transfer from A into P, which shares A's bytes, while a draw into P waits */
+        { "copy-into-queued", { { 'd', OVO_A, 10, 4, 40, 20, 1, 0, 0, 0 }, { 'd', OVO_P, 30, 10, 40, 20, 2, 0, 0, 0 },
+                                { 'x', OVO_P, 20, 5, 48, 20, 0, OVO_A, 8, 3 }, { 's', OVO_A, 0, 0, 0, 0, 0, 0, 0, 0 },
+                                { 's', OVO_P, 0, 0, 0, 0, 0, 0, 0, 0 } } },
+        /* a transfer from A into P's part of its own source, a row at a time in ge.c */
+        { "copy-over-source", { { 'd', OVO_A, 10, 34, 40, 6, 1, 0, 0, 0 }, { 'd', OVO_A, 10, 40, 40, 6, 2, 0, 0, 0 },
+                                { 'd', OVO_P, 200, 100, 8, 8, 3, 0, 0, 0 },
+                                { 'x', OVO_P, 12, 8, 40, 30, 0, OVO_A, 10, 34 } } },
+        /* a sprite waits with A as its texture; a transfer then writes A */
+        { "sample-then-copy", { { 'd', OVO_S, 0, 0, 80, 80, 6, 0, 0, 0 }, { 'd', OVO_A, 10, 40, 40, 20, 1, 0, 0, 0 },
+                                { 't', OVO_M, 100, 100, 40, 20, 0, OVO_A, 10, 40 },
+                                { 'x', OVO_A, 8, 36, 64, 32, 0, OVO_S, 0, 0 } } },
+        /* the same, the transfer writing P over A's texels, which a guest load then brings into A */
+        { "sample-then-copy-over", { { 'd', OVO_S, 0, 0, 80, 80, 6, 0, 0, 0 }, { 'd', OVO_P, 200, 10, 8, 8, 2, 0, 0, 0 },
+                                     { 'd', OVO_A, 10, 40, 40, 20, 1, 0, 0, 0 },
+                                     { 't', OVO_M, 100, 100, 40, 20, 0, OVO_A, 10, 40 },
+                                     { 'x', OVO_P, 8, 4, 64, 32, 0, OVO_S, 0, 0 }, { 'r', OVO_P, 20, 14, 0, 0, 0, 0, 0, 0 },
+                                     { 't', OVO_M, 200, 100, 40, 20, 0, OVO_A, 10, 40 } } },
+        /* a texture read of depth buffer Z, drawn after the pictures at its place, once P has taken A's
+         * write-back or a guest store made before the depth was drawn */
+        { "depth-write-back", { { 'd', OVO_P, 200, 10, 8, 8, 2, 0, 0, 0 }, { 'd', OVO_A, 10, 40, 40, 20, 1, 0, 0, 0 },
+                                { 'z', OVO_Z, 0, 0, 512, 272, 9, 0, 0, 0 }, { 'd', OVO_S, 0, 0, 8, 8, 3, 0, 0, 0 },
+                                { 'r', OVO_A, 20, 50, 0, 0, 0, 0, 0, 0 },
+                                { 't', OVO_M, 100, 100, 40, 20, 0, OVO_Z, 0, 0 } } },
+        { "depth-store", { { 'd', OVO_P, 200, 10, 8, 8, 2, 0, 0, 0 }, { 'w', OVO_P, 20, 20, 0, 0, 3, 0, 0, 0 },
+                           { 'z', OVO_Z, 0, 0, 512, 272, 9, 0, 0, 0 }, { 't', OVO_M, 100, 100, 40, 20, 0, OVO_Z, 0, 0 } } },
+        /* a store, or A's write-back, after the depth, of bytes that the texture does not read */
+        { "depth-then-store", { { 'd', OVO_P, 200, 10, 8, 8, 2, 0, 0, 0 }, { 'z', OVO_Z, 0, 0, 512, 272, 9, 0, 0, 0 },
+                                { 'w', OVO_P, 20, 20, 0, 0, 3, 0, 0, 0 }, { 't', OVO_M, 100, 100, 40, 20, 0, OVO_Z, 0, 0 } } },
+        { "depth-then-write-back", { { 'd', OVO_P, 200, 10, 8, 8, 2, 0, 0, 0 }, { 'z', OVO_Z, 0, 0, 512, 272, 9, 0, 0, 0 },
+                                     { 'd', OVO_A, 10, 34, 8, 8, 1, 0, 0, 0 }, { 'r', OVO_A, 12, 36, 0, 0, 0, 0, 0, 0 },
+                                     { 't', OVO_M, 100, 100, 40, 20, 0, OVO_Z, 0, 0 } } },
+        /* the depth drawn over pixels that A's write-back brought to P: the depth is the newer */
+        { "colour-then-depth", { { 'd', OVO_P, 200, 10, 8, 8, 2, 0, 0, 0 }, { 'd', OVO_A, 0, 120, 128, 160, 1, 0, 0, 0 },
+                                 { 'r', OVO_A, 12, 122, 0, 0, 0, 0, 0, 0 }, { 'z', OVO_Z, 0, 0, 512, 272, 9, 0, 0, 0 },
+                                 { 't', OVO_M, 100, 100, 40, 20, 0, OVO_Z, 0, 0 } } },
+        /* A drawn over the depth that the texture reads, and written back into P: the colour is the newer.
+         * M alone: the depth, written back last, covers A's pixels in VRAM, as before #5936 */
+        { "depth-then-colour", { { 'd', OVO_P, 200, 10, 8, 8, 2, 0, 0, 0 }, { 'd', OVO_A, 28, 128, 8, 8, 3, 0, 0, 0 },
+                                 { 'z', OVO_Z, 0, 0, 512, 272, 9, 0, 0, 0 }, { 'd', OVO_A, 0, 120, 128, 160, 1, 0, 0, 0 },
+                                 { 'r', OVO_A, 12, 122, 0, 0, 0, 0, 0, 0 },
+                                 { 't', OVO_M, 100, 100, 40, 20, 0, OVO_Z, 0, 0 } }, 1 },
+        /* the same, and the newer colour is still found: after a second write-back of other bytes, when it
+         * starts right of the texture's first texel or fills only its last columns, and after more write-backs than a picture remembers */
+        { "colour-then-small", { { 'd', OVO_P, 200, 10, 8, 8, 2, 0, 0, 0 }, { 'd', OVO_A, 28, 128, 8, 8, 3, 0, 0, 0 },
+                                 { 'z', OVO_Z, 0, 0, 512, 272, 9, 0, 0, 0 }, { 'd', OVO_A, 0, 120, 128, 160, 1, 0, 0, 0 },
+                                 { 'r', OVO_A, 12, 122, 0, 0, 0, 0, 0, 0 }, { 'd', OVO_A, 10, 34, 8, 8, 4, 0, 0, 0 },
+                                 { 'r', OVO_A, 12, 36, 0, 0, 0, 0, 0, 0 },
+                                 { 't', OVO_M, 100, 100, 40, 20, 0, OVO_Z, 0, 0 } }, 1 },
+        { "colour-right-of-start", { { 'd', OVO_P, 200, 10, 8, 8, 2, 0, 0, 0 }, { 'd', OVO_A, 28, 128, 8, 8, 3, 0, 0, 0 },
+                                     { 'z', OVO_Z, 0, 0, 512, 272, 9, 0, 0, 0 }, { 'd', OVO_A, 4, 120, 128, 160, 1, 0, 0, 0 },
+                                     { 'r', OVO_A, 12, 122, 0, 0, 0, 0, 0, 0 },
+                                     { 't', OVO_M, 100, 100, 40, 20, 0, OVO_Z, 8, 4 } }, 1 },
+        { "colour-in-last-columns", { { 'd', OVO_P, 200, 10, 8, 8, 2, 0, 0, 0 }, { 'd', OVO_A, 28, 128, 8, 8, 3, 0, 0, 0 },
+                                      { 'z', OVO_Z, 0, 0, 512, 272, 9, 0, 0, 0 }, { 'd', OVO_A, 40, 120, 128, 160, 1, 0, 0, 0 },
+                                      { 'r', OVO_A, 42, 122, 0, 0, 0, 0, 0, 0 },
+                                      { 't', OVO_M, 100, 100, 20, 20, 6, OVO_Z, 42, 4 } }, 1 },
+        { "colour-then-many", { { 'd', OVO_P, 200, 10, 8, 8, 2, 0, 0, 0 }, { 'd', OVO_A, 28, 128, 8, 8, 3, 0, 0, 0 },
+                                { 'z', OVO_Z, 0, 0, 512, 272, 9, 0, 0, 0 }, { 'd', OVO_A, 0, 120, 128, 160, 1, 0, 0, 0 },
+                                { 'r', OVO_A, 12, 122, 0, 0, 0, 0, 0, 0 }, { 'd', OVO_A, 10, 34, 8, 8, 4, 0, 0, 0 },
+                                { 'r', OVO_A, 12, 36, 0, 0, 0, 0, 0, 0 }, { 'd', OVO_A, 30, 34, 8, 8, 5, 0, 0, 0 },
+                                { 'r', OVO_A, 32, 36, 0, 0, 0, 0, 0, 0 }, { 'd', OVO_A, 50, 34, 8, 8, 6, 0, 0, 0 },
+                                { 'r', OVO_A, 52, 36, 0, 0, 0, 0, 0, 0 }, { 'd', OVO_A, 70, 34, 8, 8, 7, 0, 0, 0 },
+                                { 'r', OVO_A, 72, 36, 0, 0, 0, 0, 0, 0 },
+                                { 't', OVO_M, 100, 100, 40, 20, 0, OVO_Z, 0, 0 } }, 1 },
+        /* the depth is the newer in the texture: A's newer box lies right of its columns, or below its rows; A
+         * was drawn before the depth and only written back after it; and write-backs of other bytes
+         * follow as many older ones as a picture remembers */
+        { "depth-left-of-colour", { { 'd', OVO_P, 200, 10, 8, 8, 2, 0, 0, 0 }, { 'z', OVO_Z, 0, 0, 512, 272, 9, 0, 0, 0 },
+                                    { 'd', OVO_A, 100, 128, 8, 40, 1, 0, 0, 0 }, { 'r', OVO_A, 102, 130, 0, 0, 0, 0, 0, 0 },
+                                    { 't', OVO_M, 100, 100, 40, 20, 6, OVO_Z, 0, 0 } }, 1 },
+        { "depth-above-colour", { { 'd', OVO_P, 200, 10, 8, 8, 2, 0, 0, 0 }, { 'z', OVO_Z, 0, 0, 512, 272, 9, 0, 0, 0 },
+                                  { 'd', OVO_A, 0, 200, 64, 8, 1, 0, 0, 0 }, { 'r', OVO_A, 2, 202, 0, 0, 0, 0, 0, 0 },
+                                  { 't', OVO_M, 100, 100, 40, 20, 6, OVO_Z, 0, 0 } }, 1 },
+        { "depth-over-unwritten", { { 'd', OVO_P, 200, 10, 8, 8, 2, 0, 0, 0 }, { 'z', OVO_Z, 0, 0, 512, 272, 9, 0, 0, 0 },
+                                 { 'b', OVO_A, 0, 120, 128, 160, 1, OVO_Z, 0, 0 }, { 'z', OVO_Z, 0, 0, 512, 272, 12, 0, 0, 0 },
+                                 { 'd', OVO_S, 0, 0, 8, 8, 3, 0, 0, 0 }, { 'r', OVO_A, 12, 122, 0, 0, 0, 0, 0, 0 },
+                                 { 't', OVO_M, 100, 100, 40, 20, 0, OVO_Z, 0, 0 } }, 1 },
+        { "depth-after-many", { { 'd', OVO_P, 200, 10, 8, 8, 2, 0, 0, 0 }, { 'd', OVO_A, 0, 120, 128, 160, 1, 0, 0, 0 },
+                                { 'r', OVO_A, 12, 122, 0, 0, 0, 0, 0, 0 }, { 'd', OVO_A, 10, 34, 8, 8, 4, 0, 0, 0 },
+                                { 'r', OVO_A, 12, 36, 0, 0, 0, 0, 0, 0 }, { 'd', OVO_A, 30, 34, 8, 8, 5, 0, 0, 0 },
+                                { 'r', OVO_A, 32, 36, 0, 0, 0, 0, 0, 0 }, { 'd', OVO_A, 50, 34, 8, 8, 6, 0, 0, 0 },
+                                { 'r', OVO_A, 52, 36, 0, 0, 0, 0, 0, 0 }, { 'z', OVO_Z, 0, 0, 512, 272, 9, 0, 0, 0 },
+                                { 'd', OVO_A, 70, 34, 8, 8, 7, 0, 0, 0 }, { 'r', OVO_A, 72, 36, 0, 0, 0, 0, 0, 0 },
+                                { 'd', OVO_A, 90, 34, 8, 8, 8, 0, 0, 0 }, { 'r', OVO_A, 92, 36, 0, 0, 0, 0, 0, 0 },
+                                { 't', OVO_M, 100, 100, 40, 20, 0, OVO_Z, 0, 0 } }, 1 },
+        /* a render target P behind its own depth buffer, at A's place; 64 rows of each are used, so no byte is
+         * used twice. The second pass clears the depth again and samples P. With an upload behind P's rows, and
+         * without */
+        { "small-depth-upload", { { 'z', OVO_A, 0, 0, 512, 64, 9, 0, 0, 0 }, { 'b', OVO_P, 0, 0, 512, 64, 1, OVO_A, 0, 0 },
+                                  { 'w', OVO_P, 0, 150, 0, 0, 3, 0, 0, 0 }, { 'w', OVO_P, 40, 150, 0, 0, 4, 0, 0, 0 },
+                                  { 'z', OVO_A, 0, 0, 512, 64, 9, 0, 0, 0 },
+                                  { 't', OVO_M, 100, 100, 40, 20, 6, OVO_P, 0, 0 } }, OVO_DIRECT },
+        { "small-depth", { { 'z', OVO_A, 0, 0, 512, 64, 9, 0, 0, 0 }, { 'b', OVO_P, 0, 0, 512, 64, 1, OVO_A, 0, 0 },
+                           { 'z', OVO_A, 0, 0, 512, 64, 9, 0, 0, 0 }, { 't', OVO_M, 100, 100, 40, 20, 6, OVO_P, 0, 0 } }, OVO_DIRECT },
+        /* the other way round: a depth buffer behind the 64 rows of P, which is drawn last */
+        { "depth-behind-colour", { { 'd', OVO_P, 0, 0, 512, 64, 1, 0, 0, 0 }, { 'z', OVO_Z, 0, 0, 512, 64, 9, 0, 0, 0 },
+                                   { 'd', OVO_P, 0, 0, 512, 64, 2, 0, 0, 0 },
+                                   { 't', OVO_M, 100, 100, 16, 8, 5, OVO_Z, 0, 0 } } },
+        /* the CPU sees the first eight rows of a depth buffer where the next eight lie */
+        { "depth-swapped-rows", { { 'd', OVO_P, 200, 10, 8, 8, 2, 0, 0, 0 }, { 'z', OVO_Z, 0, 0, 512, 8, 9, 0, 0, 0 },
+                                  { 't', OVO_M, 100, 100, 4, 4, 2, OVO_Y, 0, 0 } } },
+        /* depth drawn beside P's pixels, in the same buffer: writing it back leaves them, and pixels older
+         * than the depth do not follow it */
+        { "depth-beside-colour", { { 'b', OVO_A, 33, 116, 67, 158, 3, OVO_Z, 0, 0 }, { 'd', OVO_P, 156, 101, 33, 26, 5, 0, 0, 0 },
+                                   { 'z', OVO_Z, 69, 6, 13, 37, 5, 0, 0, 0 }, { 'w', OVO_P, 103, 114, 0, 0, 3, 0, 0, 0 },
+                                   { 't', OVO_M, 100, 100, 40, 20, 0, OVO_Z, 59, 3 } } },
+        { "depth-over-colour-read", { { 'z', OVO_Z, 300, 0, 8, 8, 5, 0, 0, 0 }, { 'd', OVO_P, 28, 90, 17, 24, 1, 0, 0, 0 },
+                                      { 'z', OVO_Z, 0, 0, 512, 272, 9, 0, 0, 0 },
+                                      { 'r', OVO_P, 300, 120, 0, 0, 0, 0, 0, 0 } } },
+        /* the same with P the newer; a depth box written back once is not written again over newer colour */
+        { "colour-over-depth-read", { { 'd', OVO_P, 28, 100, 17, 24, 2, 0, 0, 0 }, { 'z', OVO_Z, 0, 0, 512, 272, 9, 0, 0, 0 },
+                                      { 'd', OVO_P, 28, 100, 17, 24, 1, 0, 0, 0 },
+                                      { 'r', OVO_P, 300, 120, 0, 0, 0, 0, 0, 0 } } },
+        { "depth-written-once", { { 'z', OVO_Z, 0, 0, 40, 40, 9, 0, 0, 0 }, { 'r', OVO_P, 300, 120, 0, 0, 0, 0, 0, 0 },
+                                  { 'd', OVO_P, 0, 96, 20, 20, 1, 0, 0, 0 }, { 'z', OVO_Z, 300, 0, 8, 8, 5, 0, 0, 0 } } },
+        /* P made again from another format: what the old picture drew is not P's */
+        { "depth-after-rekey", { { 'd', OVO_H, 0, 100, 128, 100, 3, 0, 0, 0 }, { 'd', OVO_P, 200, 10, 8, 8, 2, 0, 0, 0 },
+                                 { 'z', OVO_Z, 0, 0, 512, 272, 9, 0, 0, 0 }, { 'd', OVO_P, 200, 10, 8, 8, 4, 0, 0, 0 },
+                                 { 't', OVO_M, 100, 100, 40, 20, 0, OVO_Z, 0, 0 } } },
+        /* the depth that the texture reads is not the first drawn into the buffer */
+        { "depth-second-box", { { 'd', OVO_P, 200, 10, 8, 8, 2, 0, 0, 0 }, { 'z', OVO_Z, 0, 200, 8, 8, 5, 0, 0, 0 },
+                                { 'd', OVO_S, 0, 0, 8, 8, 3, 0, 0, 0 }, { 'z', OVO_Z, 0, 0, 512, 64, 9, 0, 0, 0 }, { 't', OVO_M, 100, 100, 20, 20, 5, OVO_Z, 0, 0 } } },
+        /* a colour draw that writes no depth is queued with one that does, over P's pixels */
+        { "depth-queued-with-colour", { { 'z', OVO_Z, 300, 0, 8, 8, 5, 0, 0, 0 }, { 'd', OVO_P, 0, 96, 40, 40, 1, 0, 0, 0 },
+                                        { 'b', OVO_M, 0, 0, 100, 60, 3, OVO_Z, 0, 0 },
+                                        { 'z', OVO_Z, 300, 0, 8, 8, 9, 0, 0, 0 } } },
+        /* P itself drawn over the depth; M alone, as in depth-then-colour */
+        { "colour-drawn-last", { { 'd', OVO_P, 200, 10, 8, 8, 2, 0, 0, 0 }, { 'z', OVO_Z, 0, 0, 512, 272, 9, 0, 0, 0 },
+                                 { 'd', OVO_P, 0, 96, 128, 100, 1, 0, 0, 0 },
+                                 { 't', OVO_M, 100, 100, 40, 20, 0, OVO_Z, 0, 0 } }, 1 },
+    };
+    uint32_t *mem = (uint32_t *)malloc(2u * (OVO_SHOWS * DRAW_W * FB_H * 4u + (size_t)GEGPU_VRAM_BYTES));
+    if (!mem) return 0;
+    OvoRun run[2];
+    uint32_t *p = mem;
+    for (int g = 0; g < 2; g++) {
+        for (int i = 0; i < OVO_SHOWS; i++, p += DRAW_W * FB_H) run[g].shown[i] = p;
+        run[g].vram = p;
+        p += GEGPU_VRAM_BYTES / 4u;
+    }
+    GeState saved = *s_ge;
+    int ok = 1;
+    for (size_t c = 0; c < sizeof cells / sizeof cells[0]; c++) {
+        unsigned bad = 0;
+        const uint32_t from = cells[c].m_only == 1 ? k_ovo_place[OVO_M].fba / 4u : 0u;
+        const uint32_t words = cells[c].m_only == 1 ? 512u * FB_H : GEGPU_VRAM_BYTES / 4u;
+        const unsigned long direct0 = s_cnt_rtt_direct;
+        const int ran = ovo_run(&cells[c], 0, &run[0]) && ovo_run(&cells[c], 1, &run[1]);
+        const int bound = cells[c].m_only != OVO_DIRECT || s_cnt_rtt_direct > direct0;
+        for (int i = 0; ran && i < run[0].shows; i++)
+            bad += ovo_differ(cells[c].name, "shown picture", i + 1, run[1].shown[i], run[0].shown[i], DRAW_W * FB_H, DRAW_W);
+        if (ran) bad += ovo_differ(cells[c].name, "VRAM as words of", 512, run[1].vram + from, run[0].vram + from, words, 512u);
+        if (!ran || bad || !bound) {
+            fprintf(stderr, "gpu coherence selftest [overlap-order %s]: FAIL %u pixels are not ge.c's (scale %d)%s\n",
+                    cells[c].name, bad, s_scale, bound ? "" : "; the sprite did not bind its picture");
+            ok = 0;
+        } else {
+            printf("gpu coherence selftest: PASS overlap-order %s %d shown pictures and %s are ge.c's\n",
+                   cells[c].name, run[0].shows, cells[c].m_only == 1 ? "the sprite" : "all of VRAM");
+        }
+    }
+    free(mem);
+    *s_ge = saved;
+    coherence_reset_targets();
+    coherence_reset_depths();
+    return ok;
+}
+
 /* write-back-order (#3972): targets that share guest bytes, as tiles 128 pixels apart in one 512-pixel
  * 8888 stride do: X at 0x158000, Y at 0x158200 (X's x 128 is Y's x 0) and Z at 0x158400 (X's x 256); S at
  * 0x020000 shares no bytes with them and is only a block transfer's source.
@@ -22554,6 +22949,8 @@ static int coherence_selftest_cases(void) {
         if (strcmp(only, "tile-box-margin") == 0) return coherence_run_tile_box_margin();
         if (strcmp(only, "tile-present-commit") == 0) return coherence_run_tile_present_commit();
         if (strcmp(only, "depth-view-dirty") == 0) return coherence_run_depth_view_dirty();
+        if (strcmp(only, "overlap-order") == 0) return coherence_run_overlap_order();
+        if (strcmp(only, "overlap-plain") == 0) return coherence_run_overlap_plain();
         if (strcmp(only, "write-back-order") == 0) return coherence_run_write_back_order();
         if (strcmp(only, "stacked-pictures") == 0) return coherence_run_stacked_pictures();
         if (strcmp(only, "detail-kept") == 0) return coherence_run_detail_kept();
@@ -22694,6 +23091,9 @@ static int coherence_selftest_cases(void) {
     if (!coherence_run_rtt_edge()) ok = 0;
     if (!coherence_run_rtt_palette()) ok = 0;
     if (!coherence_run_rtt_depth_alias()) ok = 0;
+    /* After the twin cells: the twin check prints its first eight mismatches, which the twin mutants name. */
+    if (!coherence_run_overlap_order()) ok = 0;
+    if (!coherence_run_overlap_plain()) ok = 0;
     if (!coherence_run_rtt_1x_reads()) ok = 0;
     if (!coherence_run_rtt_own_format()) ok = 0;
     if (!coherence_run_rtt_vram_view()) ok = 0;

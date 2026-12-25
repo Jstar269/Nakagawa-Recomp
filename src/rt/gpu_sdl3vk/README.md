@@ -70,6 +70,18 @@ Enabled with `SR_GPU_GE=1`. Implementation:
   blend/depth/cull/write-mask key, dynamic viewport/scissor/blend-constants, vertices
   pre-snapped to the 28.4 grid, noperspective interpolation of (u·rw, v·rw, rw) to
   match the software inner loop exactly.
+- Targets at different addresses may share guest bytes. At most one of them owes a byte to guest VRAM, and
+  among the colour targets it holds the newest pixels there (#3972). `vram_box_settle` asks who that is
+  before a box is drawn over, copied by a block transfer or shown, and writes that target back (#5936). A
+  texture read of a place that is colour and depth is a depth read when the depth was written there after the
+  colour. No register gives the height of a depth buffer or a target, so each spans 272 rows, but only what was
+  drawn counts: the box of the depth batches, the box of the target's own draws, and the pixels that a newer
+  target's write-back brought (the last four write-backs are kept; past that, one newer than the depth counts
+  wherever it lay). A guest store counts as no drawing. A depth read decodes at 1x. A depth write-back writes
+  the drawn box alone, after the older colour that shares its bytes.
+  Showing or copying a place whose newest bytes are depth still gives the colour target's pixels. The
+  `overlap-order` cell of `gpu-coherence-selftest` compares such orders with `ge.c`, and `overlap-plain`
+  checks that frames without overlaps cost no more write-backs, submits or waits.
 - **Guest VRAM stays authoritative**: at every flush point (GE list END, framebuffer
   retarget, texture-from-VRAM, CLUT-from-VRAM, present, software fallback) the target
   is rendered and written back to guest VRAM + the software z-buffer in the native
