@@ -4680,13 +4680,15 @@ static void raster_tri(const Vtx *A, const Vtx *B, const Vtx *C, int persp) {
                 float rw0 = (float)(e1 - dy1 * 16 * d) * inv, rw1 = (float)(e2 - dy2 * 16 * d) * inv;
                 lod_q = VC->rw + rw0 * irw_ac + rw1 * irw_bc;
                 const float lod_div = proj ? div_c + rw0 * div_ac + rw1 * div_bc : lod_q;
-                auto16 = lod_div > 0.0f || !proj ? lod_rho16 - ge_lod_log16(lod_div) : ge_lod_log16(0.0f);
+                const float idiv = div_c + w0f * div_ac + w1f * div_bc;
+                /* A pixel behind the projection takes one texel, below. That is asked of the pixel: the
+                 * reference pixel can lie outside a thin triangle, and behind, for a pixel in front. */
+                auto16 = proj && !(idiv > 0.0f) ? ge_lod_log16(0.0f) : lod_rho16 - ge_lod_log16(lod_div);
                 AT_PIX(iu, u); AT_PIX(iv, v);
                 float iu_dx = w0_dx * iu_ac + w1_dx * iu_bc;
                 float iv_dx = w0_dx * iv_ac + w1_dx * iv_bc;
                 float iu_dy = w0_dy * iu_ac + w1_dy * iu_bc;
                 float iv_dy = w0_dy * iv_ac + w1_dy * iv_bc;
-                const float idiv = div_c + w0f * div_ac + w1f * div_bc;
                 if (proj && !(idiv > 0.0f)) {   /* behind the projection: one texel, no footprint */
                     ge_tex_divide(1, idiv, ge.tex_w, ge.tex_h, &u, &fv);
                     iu_dx = iv_dx = iu_dy = iv_dy = 0.0f;
