@@ -8157,8 +8157,6 @@ static VkDescriptorSet tex_get(void) {
 
 /* ---- capture --------------------------------------------------------------------------- */
 
-static float snap16(float v) { return floorf(v * 16.0f + 0.375f) * (1.0f / 16.0f); }
-
 /* ---- edge clamp above 1x -------------------------------------------------------------------
  * The PSP samples a primitive's texture coordinate at the centre of each pixel it covers
  * (PSP-GE-SAMPLE-001). Above 1x each device pixel samples at its own centre, so the outer half of
@@ -8203,7 +8201,7 @@ static int uv_edge_applies(int persp) { return uv_edge_applies_at(s_scale, persp
 static void tri_uv_edge_box(const GeVtx *A, const GeVtx *B, const GeVtx *C) {
     const GeVtx *p[3] = { A, B, C };
     float x[3], y[3];
-    for (int i = 0; i < 3; i++) { x[i] = snap16(p[i]->x); y[i] = snap16(p[i]->y); }
+    for (int i = 0; i < 3; i++) { x[i] = ge_corner_snap(p[i]->x, p[i]->rw); y[i] = ge_corner_snap(p[i]->y, p[i]->rw); }
     int hz = -1, vt = -1;   /* the legs, as edges i -> i + 1 */
     for (int i = 0; i < 3; i++) {
         const int j = (i + 1) % 3;
@@ -8282,7 +8280,7 @@ static void tri_lod_box(const GeVtx *A, const GeVtx *B, const GeVtx *C, int pers
 static void put_vert(float x, float y, float z, float rw, float u, float v, float fog,
                      int r, int g, int b, int a) {
     GpuVert *o = &s_vcpu[s_nverts++];
-    o->x = snap16(x); o->y = snap16(y); o->z = z; o->rw = rw;
+    o->x = ge_corner_snap(x, rw); o->y = ge_corner_snap(y, rw); o->z = z; o->rw = rw;
     o->u = u; o->v = v; o->fog = fog;
     memcpy(o->box, s_uv_box, sizeof o->box);
     uint32_t cr = (uint32_t)(r < 0 ? 0 : r > 255 ? 255 : r);
@@ -9900,7 +9898,7 @@ static int tri_own_forced(const GeVtx *A, const GeVtx *B, const GeVtx *C, int pe
     double x[3], y[3], q[3];
     TexelBox s = { HUGE_VAL, -HUGE_VAL, HUGE_VAL, -HUGE_VAL };
     for (int i = 0; i < 3; i++) {
-        x[i] = snap16(p[i]->x); y[i] = snap16(p[i]->y);
+        x[i] = ge_corner_snap(p[i]->x, p[i]->rw); y[i] = ge_corner_snap(p[i]->y, p[i]->rw);
         q[i] = p[i]->rw != 0.0f ? p[i]->rw : 1.0;
         s.u0 = fmin(s.u0, p[i]->u / q[i]); s.u1 = fmax(s.u1, p[i]->u / q[i]);
         s.v0 = fmin(s.v0, p[i]->v / q[i]); s.v1 = fmax(s.v1, p[i]->v / q[i]);
@@ -9934,15 +9932,19 @@ static int tri_own_forced(const GeVtx *A, const GeVtx *B, const GeVtx *C, int pe
     return tex_own_forced(persp, 0, (float)bx0, (float)by0, (float)bx1, (float)by1, &s);
 }
 
-/* The coordinates `*c0` to `*c1` that a sprite's first and last pixel centres sample on an axis between its
- * corners `a` and `b`, as ge.c's fill_sprite finds them. A through-mode corner off the pixel grid moves
- * the first centre nearer to it than half a pixel (ge_sprite_axis); a transform-mode one is truncated. */
-static void sprite_sampled_axis(float a, float b, float ca, float cb, int persp, double *c0, double *c1) {
-    int first, end;
+/* The pixels [*first, *end) that a sprite covers on an axis between its corners `a` and `b`, and the
+ * coordinates `*c0` to `*c1` that the first and the last of them sample, as ge.c's fill_sprite and hook_sprite
+ * find them: a through-mode corner off the pixel grid moves the first centre nearer to it than half a pixel
+ * (ge_sprite_axis; `columns`: ge_sprite_columns). In transform mode the texture runs from edge to edge of the
+ * covered pixels: the same ones with w 1 at both corners (`grid`), else between the floored corners. */
+static void sprite_sampled_axis(float a, float b, float ca, float cb, int persp, int grid, int columns,
+                                int *first, int *end, double *c0, double *c1) {
     float lo, hi;
-    if (persp) { a = floorf(a); b = floorf(b); }
-    ge_sprite_axis(a, b, ca, cb, &first, &end, &lo, &hi);
-    const double half = end > first ? ((double)hi - lo) / (end - first) * 0.5 : 0.0;
+    if (persp && !grid) { a = floorf(a); b = floorf(b); }
+    if (columns) ge_sprite_columns(a, b, ca, cb, first, end, &lo, &hi);
+    else ge_sprite_axis(a, b, ca, cb, first, end, &lo, &hi);
+    if (persp) { lo = a <= b ? ca : cb; hi = a <= b ? cb : ca; }
+    const double half = *end > *first ? ((double)hi - lo) / (*end - *first) * 0.5 : 0.0;
     *c0 = fmin(lo + half, hi - half);
     *c1 = fmax(lo + half, hi - half);
 }
@@ -9950,13 +9952,13 @@ static void sprite_sampled_axis(float a, float b, float ca, float cb, int persp,
 /* tex_own_forced for a sprite. */
 static int sprite_own_forced(const GeVtx *a, const GeVtx *b, int persp) {
     if (!tex_decoded_over_own_fb()) return -1;
-    float x0 = fminf(a->x, b->x), x1 = fmaxf(a->x, b->x), y0 = fminf(a->y, b->y), y1 = fmaxf(a->y, b->y);
-    if (persp) { x0 = floorf(x0); x1 = floorf(x1); y0 = floorf(y0); y1 = floorf(y1); }
     const float qa = persp && a->rw != 0.0f ? a->rw : 1.0f, qb = persp && b->rw != 0.0f ? b->rw : 1.0f;
+    const int grid = ge_sprite_on_grid(a, b);
+    int x0, x1, y0, y1;
     TexelBox s;
-    sprite_sampled_axis(a->x, b->x, a->u / qa, b->u / qb, persp, &s.u0, &s.u1);
-    sprite_sampled_axis(a->y, b->y, a->v / qa, b->v / qb, persp, &s.v0, &s.v1);
-    return tex_own_forced(persp, 1, x0, y0, x1, y1, &s);
+    sprite_sampled_axis(a->x, b->x, a->u / qa, b->u / qb, persp, grid, !persp || grid, &x0, &x1, &s.u0, &s.u1);
+    sprite_sampled_axis(a->y, b->y, a->v / qa, b->v / qb, persp, grid, 0, &y0, &y1, &s.v0, &s.v1);
+    return tex_own_forced(persp, 1, (float)x0, (float)y0, (float)x1, (float)y1, &s);
 }
 
 /* tex_own_forced for a point: one pixel, one texel. */
@@ -10381,7 +10383,7 @@ static int hook_sprite(const GeVtx *p0, const GeVtx *p1, int persp) {
     float qx[2] = { 0.0f, 0.0f }, qy[2] = { 0.0f, 0.0f }, qu[2] = { 0.0f, 0.0f }, qv[2] = { 0.0f, 0.0f };
     if (!persp) {
         int ixa, ixb, iya, iyb;
-        ge_sprite_axis(p0->x, p1->x, p0->u, p1->u, &ixa, &ixb, &thru_u[0], &thru_u[1]);
+        ge_sprite_columns(p0->x, p1->x, p0->u, p1->u, &ixa, &ixb, &thru_u[0], &thru_u[1]);
         ge_sprite_axis(p0->y, p1->y, p0->v, p1->v, &iya, &iyb, &thru_v[0], &thru_v[1]);
         xa = (float)ixa; xb = (float)ixb; ya = (float)iya; yb = (float)iyb;
         const int xl = p0->x <= p1->x ? 0 : 1, yt = p0->y <= p1->y ? 0 : 1;
@@ -10390,7 +10392,19 @@ static int hook_sprite(const GeVtx *p0, const GeVtx *p1, int persp) {
         qy[0] = ge_sprite_snap(pv[yt]->y); qy[1] = ge_sprite_snap(pv[1 - yt]->y);
         qu[0] = pv[xl]->u; qu[1] = pv[1 - xl]->u;
         qv[0] = pv[yt]->v; qv[1] = pv[1 - yt]->v;
+        if (ixb > ixa && qx[0] > xa + 0.5f) {   /* the extra column: its centre is on the quad's edge */
+            qu[0] -= (qu[1] - qu[0]) * (qx[0] - (xa + 0.5f)) / (qx[1] - qx[0]);
+            qx[0] = xa + 0.5f;
+        }
         frac = qx[0] != xa || qx[1] != xb || qy[0] != ya || qy[1] != yb;
+    } else if (ge_sprite_on_grid(p0, p1)) {
+        /* In transform mode, as fill_sprite does it: the same pixels, and the texture from edge to edge
+         * of them. */
+        int ixa, ixb, iya, iyb;
+        float unused[2];
+        ge_sprite_columns(p0->x, p1->x, 0.0f, 0.0f, &ixa, &ixb, &unused[0], &unused[1]);
+        ge_sprite_axis(p0->y, p1->y, 0.0f, 0.0f, &iya, &iyb, &unused[0], &unused[1]);
+        xa = (float)ixa; xb = (float)ixb; ya = (float)iya; yb = (float)iyb;
     }
     /* The draw can cover device samples even when an axis spans no guest pixel centre.
      * Cull on the quad's extent, including when the twin renders above the guest target's scale. */

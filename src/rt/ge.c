@@ -1126,7 +1126,7 @@ uint32_t ge_get_cmd(uint32_t cmd) {
 enum {
     GE_RASTER_MUTANT_NONE = 0,
     GE_RASTER_MUTANT_FILL_BOTTOM_RIGHT = 1, /* keep E == 0 pixels on bottom and right edges */
-    GE_RASTER_MUTANT_SNAP_HALF = 2,         /* snap vertices to 28.4 with +0.5, not +0.375 */
+    GE_RASTER_MUTANT_SNAP_HALF = 2,         /* round corners to the nearest sixteenth, not down */
     GE_RASTER_MUTANT_DITHER_SHIFTED = 3,    /* read the dither matrix at (x + 1, y + 1) */
     GE_RASTER_MUTANT_DEPTH_STOPS_AT_ZBW = 4, /* refuse depth writes at columns at or past zbw */
     GE_RASTER_MUTANT_THROUGH_NAN_ZERO = 5,  /* a through-mode z of NaN 0x7fc00000 stores 0 */
@@ -4444,6 +4444,11 @@ static void ge_time_transfer(uint32_t src, uint64_t bytes) {
     s_ge_run_clk += (edram ? GE_T_XFER_EDRAM_CLK : GE_T_XFER_RAM_CLK) * (double)bytes;
 }
 
+static long long tri_corner16(float v, float rw) {
+    if (s_raster_mutant == GE_RASTER_MUTANT_SNAP_HALF) return (long long)floorf(v * 16.0f + 0.5f);
+    return (long long)ge_corner16(v, rw);
+}
+
 /* One triangle into the current target, or, during a wing pass (s_wing), into that wing
  * canvas: a host-only draw, so it charges no GE time and leaves guest depth alone. */
 static void raster_tri(const Vtx *A, const Vtx *B, const Vtx *C, int persp) {
@@ -4497,11 +4502,9 @@ static void raster_tri(const Vtx *A, const Vtx *B, const Vtx *C, int persp) {
      * evaluated shared edges with different rounding in each neighbouring triangle, so dense
      * meshes both dropped pixels (cracks -> models dissolve into noise) and double-drew them
      * (blended seams). Integer edges give each edge pixel to exactly one triangle. */
-    /* Hardware rounding: (int)(x*16 + 0.375) per PPSSPP ClipToScreenInternal. */
-    const float snap = s_raster_mutant == GE_RASTER_MUTANT_SNAP_HALF ? 0.5f : 0.375f;
-    long long ax=(long long)floorf(A->x*16.0f+snap), ay=(long long)floorf(A->y*16.0f+snap);
-    long long bx=(long long)floorf(B->x*16.0f+snap), by=(long long)floorf(B->y*16.0f+snap);
-    long long cxx=(long long)floorf(C->x*16.0f+snap), cyy=(long long)floorf(C->y*16.0f+snap);
+    long long ax=tri_corner16(A->x,A->rw), ay=tri_corner16(A->y,A->rw);
+    long long bx=tri_corner16(B->x,B->rw), by=tri_corner16(B->y,B->rw);
+    long long cxx=tri_corner16(C->x,C->rw), cyy=tri_corner16(C->y,C->rw);
     long long area2 = (bx-ax)*(cyy-ay) - (cxx-ax)*(by-ay);
     if (area2 == 0) { if (persp) s_stat.deg3d++; return; }
     const Vtx *VA=A, *VB=B, *VC=C;
@@ -4715,8 +4718,7 @@ static void raster_tri_and_wings(const Vtx *A, const Vtx *B, const Vtx *C, int p
  * alpha flat shading picks. So is how a line's vertices reach the 1/16 grid: every vertex, through
  * or transform mode, is rounded to the nearest 1/16 (line_aa_grid). Every published vertex lies on
  * the grid, so the measurement cannot tell that rule from another, and it differs from the
- * triangle snap (floor(x * 16 + 0.375) in raster_tri and wide_tri, itself taken from PPSSPP, not
- * from a PSP measurement). An immediate-mode line (VAP, ge_imm_draw) takes
+ * corners of triangles and sprites, which are rounded down (ge_corner16, ge_shared.h). An immediate-mode line (VAP, ge_imm_draw) takes
  * antialiasing from 0x25 like any other: VAP's own antialias flag is not applied, and how the PSP
  * combines the two is not measured.
  *
@@ -5843,6 +5845,17 @@ static void project_cvtx(const CVtx *c, Vtx *o) {
     o->r = c->r; o->g = c->g; o->b = c->b; o->a = c->a;
 }
 
+/* project_cvtx for the corner of a triangle or sprite: with w 1 it goes where a PSP puts it (ge_shared.h,
+ * line_end_grid). Points and lines keep project_cvtx. */
+static void project_corner_cvtx(const CVtx *c, Vtx *o) {
+    project_cvtx(c, o);
+    if (o->rw != 1.0f) return;
+    o->x = line_end_grid(c->cx * decode_float24(ge.viewport_raw[0]), decode_float24(ge.viewport_raw[3])) -
+           (float)(ge.offsetx & 0xFFFF) / 16.0f;
+    o->y = line_end_grid(c->cy * decode_float24(ge.viewport_raw[1]), decode_float24(ge.viewport_raw[4])) -
+           (float)(ge.offsety & 0xFFFF) / 16.0f;
+}
+
 /* ---- render-state motion tap (#2081): what the sites hand to the listener -----------------
  * Each helper runs only behind a test of s_motion_tap and only copies values out. */
 
@@ -5906,8 +5919,8 @@ static void motion_tap_sprite_clip(int i, int decision) {
     s_motion_corners = 0;
 }
 
-/* Compatibility wrapper for points/lines/sprites: reject behind-camera vertices. */
-static int transform_vtx_3d(uint32_t addr, const VFmt *vf, Vtx *o) {
+/* A point (`corner` 0) or a sprite's corner (1): reject behind-camera vertices. */
+static int transform_vtx_3d(uint32_t addr, const VFmt *vf, int corner, Vtx *o) {
     CVtx c;
     transform_vtx_clip(addr, vf, &c);
     if (s_motion_tap) motion_tap_cvtx(&c, &s_motion_corner[s_motion_corners++ & 1u]);
@@ -5931,7 +5944,7 @@ static int transform_vtx_3d(uint32_t addr, const VFmt *vf, Vtx *o) {
         if (s_primitive_profile_counting) s_cpu_profile_stats.primitive_profile_vertex_rejects++;
         s_stat.nearclip++; return 0;
     }
-    project_cvtx(&c, o);
+    if (corner) project_corner_cvtx(&c, o); else project_cvtx(&c, o);
     return 1;
 }
 
@@ -6276,8 +6289,8 @@ static void fill_sprite(const Vtx *p0, const Vtx *p1, int persp) {
          p0->y != floorf(p0->y) || p1->y != floorf(p1->y))) {
         s_sprite_subpixel_noted = 1;
         fprintf(stderr, "GE: through-mode sprite with sub-pixel corners: pixel centres inside its "
-                "28.4 corners are covered and sampled there (#1300; not PSP-measured, matches "
-                "PPSSPP's software renderer)\n");
+                "28.4 corners are covered and sampled there (which pixels: PSP-measured, #5832; "
+                "which texels: not measured, matches PPSSPP's software renderer, #1300)\n");
     }
     if (s_gpu && s_gpu->sprite && !wing) {
         uint64_t profile_started = ge_cpu_profile_begin();
@@ -6290,11 +6303,17 @@ static void fill_sprite(const Vtx *p0, const Vtx *p1, int persp) {
     int xa=(int)fminf(p0->x,p1->x), xb=(int)fmaxf(p0->x,p1->x);
     int ya=(int)fminf(p0->y,p1->y), yb=(int)fmaxf(p0->y,p1->y);
     /* A through-mode sprite covers the pixel centres inside its 28.4 corners and samples from
-     * them (ge_sprite_axis, #1300); a transform-mode sprite keeps the truncated corners. */
+     * them (ge_sprite_axis, #1300). A transform-mode sprite covers the same pixels when its corners
+     * have w 1 and keeps the truncated corners otherwise; either way its texture runs from edge to edge
+     * of the pixels it covers, because how a PSP moves it with the corner is not measured. */
     float thru_u[2] = { 0.0f, 0.0f }, thru_v[2] = { 0.0f, 0.0f };
     if (!persp) {
-        ge_sprite_axis(p0->x, p1->x, p0->u, p1->u, &xa, &xb, &thru_u[0], &thru_u[1]);
+        ge_sprite_columns(p0->x, p1->x, p0->u, p1->u, &xa, &xb, &thru_u[0], &thru_u[1]);
         ge_sprite_axis(p0->y, p1->y, p0->v, p1->v, &ya, &yb, &thru_v[0], &thru_v[1]);
+    } else if (ge_sprite_on_grid(p0, p1)) {
+        float unused[2];
+        ge_sprite_columns(p0->x, p1->x, 0.0f, 0.0f, &xa, &xb, &unused[0], &unused[1]);
+        ge_sprite_axis(p0->y, p1->y, 0.0f, 0.0f, &ya, &yb, &unused[0], &unused[1]);
     }
 
     if (ge.clear) {
@@ -6342,7 +6361,7 @@ static void fill_sprite(const Vtx *p0, const Vtx *p1, int persp) {
      * u of the vertex on the left edge to the u of the vertex on the right edge, whichever
      * endpoint each is, and likewise v. A through-mode sprite takes its rectangle and edge
      * coordinates from ge_sprite_axis, as the GPU hook does, so both paths cover and sample
-     * the same pixels; a transform-mode one keeps the truncated corners. */
+     * the same pixels; a transform-mode one runs from edge to edge of [xa, xb) and [ya, yb). */
     float u_left = (p0->x <= p1->x) ? u0 : u1, u_right = (p0->x <= p1->x) ? u1 : u0;
     float v_top = (p0->y <= p1->y) ? v0 : v1, v_bottom = (p0->y <= p1->y) ? v1 : v0;
     if (!persp) {   /* the coordinates at the covered pixels' edges (ge_sprite_axis) */
@@ -6501,7 +6520,7 @@ static void wide_tri(const Vtx *A, const Vtx *B, const Vtx *C, int persp) {
     Vtx snap[3] = { *A, *B, *C }, v[3];
     float lo = 0.0f, hi = 0.0f;
     for (int i = 0; i < 3; i++) {
-        snap[i].x = floorf(snap[i].x * 16.0f + 0.375f) * (1.0f / 16.0f);
+        snap[i].x = ge_corner_snap(snap[i].x, snap[i].rw);
         if (i == 0 || snap[i].x < lo) lo = snap[i].x;
         if (i == 0 || snap[i].x > hi) hi = snap[i].x;
     }
@@ -6531,17 +6550,24 @@ static void wide_sprite(const Vtx *p0, const Vtx *p1, int persp) {
     const int ya = (int)fminf(p0->y, p1->y), yb = (int)fmaxf(p0->y, p1->y);
     Vtx v[2] = { *p0, *p1 };
     if (persp) {
-        /* fill_sprite's rectangle is its corners truncated toward zero, which a wider
+        /* With w 1 the corners are on the 28.4 grid and shift exactly. Otherwise
+         * fill_sprite's rectangle is its corners truncated toward zero, which a wider
          * screen would apply to the shifted, non-negative corner. Flooring before the
          * whole-pixel shift gives that column, keeps the texture span, and leaves an
          * integer that the software truncation and a GPU backend's floor agree on even
          * where the canvas x is negative. */
-        const float x0 = floorf(p0->x), x1 = floorf(p1->x);
-        if (xa < 0) {
+        const int on_grid = ge_sprite_on_grid(p0, p1);
+        const float x0 = on_grid ? p0->x : floorf(p0->x), x1 = on_grid ? p1->x : floorf(p1->x);
+        int c0 = xa, c1 = xb;
+        if (on_grid) {
+            float unused[2];
+            ge_sprite_columns(p0->x, p1->x, 0.0f, 0.0f, &c0, &c1, &unused[0], &unused[1]);
+        }
+        if (c0 < 0) {
             v[0].x = x0 + (float)d; v[1].x = x1 + (float)d;
             wide_pass(w, 0, d - 1, v, 1, persp);
         }
-        if (xb > 480) {
+        if (c1 > 480) {
             v[0].x = x0 + (float)(d - 480); v[1].x = x1 + (float)(d - 480);
             wide_pass(w, d, 2 * d - 1, v, 1, persp);
         }
@@ -6840,10 +6866,10 @@ static void submit_model_triangle(const ModelVtx *a,const ModelVtx *b,const Mode
     if((!ge.depth_clip&&zp+zn>0)||zp>=3||zn>=3)return;
     if(clip_d_nearz(&cv[0])>=0&&clip_d_nearz(&cv[1])>=0&&clip_d_nearz(&cv[2])>=0){
         if(cv[0].cw<=NEAR_W||cv[1].cw<=NEAR_W||cv[2].cw<=NEAR_W)return;
-        Vtx x,y,z;project_cvtx(&cv[0],&x);project_cvtx(&cv[1],&y);project_cvtx(&cv[2],&z);raster_tri_and_wings(&x,&y,&z,1);
+        Vtx x,y,z;project_corner_cvtx(&cv[0],&x);project_corner_cvtx(&cv[1],&y);project_corner_cvtx(&cv[2],&z);raster_tri_and_wings(&x,&y,&z,1);
     }else{
         int n=clip_poly_near(cv,3,cl);Vtx p[4];int bad[4]={1,1,1,1};
-        for(int i=0;i<n&&i<4;i++){bad[i]=cl[i].nf||cl[i].cw<=NEAR_W||clip_vtx_out_of_range(&cl[i]);if(!bad[i])project_cvtx(&cl[i],&p[i]);}
+        for(int i=0;i<n&&i<4;i++){bad[i]=cl[i].nf||cl[i].cw<=NEAR_W||clip_vtx_out_of_range(&cl[i]);if(!bad[i])project_corner_cvtx(&cl[i],&p[i]);}
         for(int i=2;i<n&&i<4;i++)if(!bad[0]&&!bad[i-1]&&!bad[i])raster_tri_and_wings(&p[0],&p[i-1],&p[i],1);
     }
 }
@@ -7042,7 +7068,7 @@ static void draw_patch(uint32_t op,int spline){
  *
  * draw_prim offers a transform-mode triangle PRIM to the backend's tnl_prim hook when
  * ge_tnl_try_prim proves that the backend's vertex shader, repeating transform_model_vtx_clip,
- * project_cvtx and the backend's own vertex capture, reaches the rasterizer with the bits this
+ * project_corner_cvtx and the backend's own vertex capture, reaches the rasterizer with the bits this
  * file would give it. Everything below either establishes that or declines, and a declined PRIM
  * takes the CPU path exactly as before. */
 static int s_tnl_on = -1;                   /* SR_GPU_TNL=1, read once */
@@ -7433,7 +7459,7 @@ int ge_scene_project_for_test(const GeSceneRecord *rec, uint32_t i, GeVtx *out) 
     decode_model_vtx(a, &vf, &m);
     transform_model_vtx_clip(&m, &c);
     if (c.nf || !(c.cw > NEAR_W)) return 0;
-    project_cvtx(&c, out);
+    project_corner_cvtx(&c, out);
     return 1;
 }
 
@@ -8082,7 +8108,7 @@ static void draw_prim_xform_points(const DrawPrimCtx *c) {
     const uint32_t ibase = c->ibase;
     for (int i = 0; i < count; i++) {
         Vtx a;
-        if (!transform_vtx_3d(prim_vtx_addr(vbase,ibase,idxfmt,i,vf.stride),&vf,&a)) continue;
+        if (!transform_vtx_3d(prim_vtx_addr(vbase,ibase,idxfmt,i,vf.stride),&vf,0,&a)) continue;
         draw_point_vtx(&a, 1);
     }
 }
@@ -8296,7 +8322,7 @@ static void draw_prim_xform_triangles(const DrawPrimCtx *c, int rt) {
 #ifdef SR_GE_FRONTEND_PROFILE
             primitive_profile_note_assembly();
 #endif
-            project_cvtx(&cv[0],&a); project_cvtx(&cv[1],&b); project_cvtx(&cv[2],&c);
+            project_corner_cvtx(&cv[0],&a); project_corner_cvtx(&cv[1],&b); project_corner_cvtx(&cv[2],&c);
             if (assembly_started)
                 primitive_profile_end(GE_PRIM_PROFILE_ASSEMBLY, assembly_started);
             primitive_profile_finish_total();
@@ -8315,7 +8341,7 @@ static void draw_prim_xform_triangles(const DrawPrimCtx *c, int rt) {
 #endif
                 for (int k = 0; k < m && k < 4; k++) {
                     bad[k] = cl[k].nf || (cl[k].cw <= NEAR_W) || clip_vtx_out_of_range(&cl[k]);
-                    if (!bad[k]) project_cvtx(&cl[k], &p[k]);
+                    if (!bad[k]) project_corner_cvtx(&cl[k], &p[k]);
                 }
                 if (assembly_started)
                     primitive_profile_end(GE_PRIM_PROFILE_ASSEMBLY, assembly_started);
@@ -8370,11 +8396,11 @@ static void draw_prim_xform_sprites(const DrawPrimCtx *c) {
      * The Z/depth comes from the second vertex. */
     for (int i = 1; i < count; i += 2) {
         Vtx p0, p1;
-        if (!transform_vtx_3d(prim_vtx_addr(vbase,ibase,idxfmt,i-1,vf.stride),&vf,&p0)) {
+        if (!transform_vtx_3d(prim_vtx_addr(vbase,ibase,idxfmt,i-1,vf.stride),&vf,1,&p0)) {
             if (s_motion_tap) motion_tap_sprite_clip(i, GE_MOTION_DROP);
             continue;
         }
-        if (!transform_vtx_3d(prim_vtx_addr(vbase,ibase,idxfmt,i,  vf.stride),&vf,&p1)) {
+        if (!transform_vtx_3d(prim_vtx_addr(vbase,ibase,idxfmt,i,  vf.stride),&vf,1,&p1)) {
             if (s_motion_tap) motion_tap_sprite_clip(i, GE_MOTION_DROP);
             continue;
         }

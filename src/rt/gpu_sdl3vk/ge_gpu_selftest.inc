@@ -17481,6 +17481,248 @@ static int coherence_run_psp_raster(void) {
     return ok;
 }
 
+/* ---- the corners of triangles and sprites (#5832) ----
+ * The cells and the mesh of ge-cpu-profile-validate-selftest's test_ge_corner_cells and test_ge_corner_mesh,
+ * drawn by ge.c alone, by this backend with ge.c's transform and lighting, and with psp_tnl.vert's. The 48 cells of the
+ * probe case ge-corner-grid, PSP-GE-FAMILY-003, with the count of pixels a PSP-3000 lit in each. A cell
+ * draws 16 rectangles in a 64x32 window. One edge of rectangle i lies (i - 8) / 64 of a pixel past a
+ * pixel's centre, the other three on whole pixels, so the count gives the first i whose pixel by that
+ * edge changes, and with it the whole picture. arg: bit 0 through mode, bit 1 sprites, bit 2 the top or
+ * bottom edge instead of the left or right one, bit 3 the far side of the viewport's centre (x 32, y 16),
+ * bit 4 a negative viewport scale, bits 5 and 6 the centre's x at 1000 or 3000 instead of 2048, bit 7 the
+ * right or bottom edge. */
+static const struct { uint8_t arg; uint16_t lit; } k_corner_cells[48] = {
+    {0u, 242u}, {8u, 248u}, {4u, 356u}, {12u, 368u}, {1u, 248u}, {9u, 248u}, {5u, 368u}, {13u, 368u},
+    {2u, 250u}, {10u, 256u}, {6u, 356u}, {14u, 368u}, {3u, 256u}, {11u, 256u}, {7u, 368u}, {15u, 368u},
+    {16u, 242u}, {24u, 248u}, {20u, 356u}, {28u, 368u}, {32u, 248u}, {40u, 248u}, {64u, 242u}, {72u, 248u},
+    {128u, 206u}, {136u, 200u}, {132u, 156u}, {140u, 144u}, {129u, 200u}, {137u, 200u}, {133u, 144u},
+    {141u, 144u}, {130u, 206u}, {138u, 200u}, {134u, 156u}, {142u, 144u}, {131u, 200u}, {139u, 200u},
+    {135u, 144u}, {143u, 144u}, {18u, 250u}, {26u, 256u}, {34u, 256u}, {42u, 256u}, {146u, 206u}, {154u, 200u},
+    {162u, 200u}, {170u, 200u},
+};
+#define CORNER_COLOR 0xff4080c0u
+
+/* The rectangle i of a cell, in pixels of the window. */
+static void corner_rect(uint32_t arg, uint32_t i, float r[4]) {
+    const int down = (arg & 4u) != 0u, high = (arg & 8u) != 0u, end = (arg & 128u) != 0u;
+    const float edge = (down ? high ? 20.5f : 4.5f : high ? 44.5f : 12.5f) + ((float)i - 8.0f) / 64.0f;
+    const float whole = end ? down ? high ? 18.0f : 2.0f : high ? 38.0f : 6.0f
+                            : down ? high ? 26.0f : 10.0f : high ? 52.0f : 20.0f;
+    const float from = down ? 4.0f * (float)i : 2.0f * (float)i, to = from + (down ? 4.0f : 2.0f);
+    r[0] = down ? from : end ? whole : edge;
+    r[1] = down ? end ? whole : edge : from;
+    r[2] = down ? to : end ? edge : whole;
+    r[3] = down ? end ? edge : whole : to;
+}
+
+/* Is pixel (x, y) of the window lit on a PSP? */
+static int corner_lit(uint32_t arg, uint32_t lit, uint32_t x, uint32_t y) {
+    const int down = (arg & 4u) != 0u, high = (arg & 8u) != 0u, end = (arg & 128u) != 0u;
+    const uint32_t i = down ? x / 4u : y / 2u, at = down ? y : x;
+    const uint32_t centre = down ? high ? 20u : 4u : high ? 44u : 12u;   /* the pixel by the edge */
+    const uint32_t deep = down ? end ? 2u : 5u : end ? 6u : 7u;          /* the pixels beside it */
+    const uint32_t wide = down ? 4u : 2u, n = lit / wide - 16u * deep;   /* rectangles that light it */
+    if (at == centre) return end ? i >= 16u - n : i < n;
+    return end ? at < centre && at + deep >= centre : at > centre && at <= centre + deep;
+}
+
+/* A mesh of 10 x 6 quads over x 20..460, y 16..256, its inner points moved by up to a third of a quad and
+ * each quad cut along either diagonal, wound either way. Vertex k of triangle t; form 0 through mode, 1
+ * transform mode with w 1, 2 with w 1 and 2 in the same triangles (the model z). */
+#define MESH_TRIS 120u
+#define MESH_FORMS 3
+static uint32_t mesh_hash(uint32_t seed, uint32_t i) {
+    uint32_t x = seed * 0x9e3779b9u + i * 0x85ebca6bu + 0x165667b1u;
+    x ^= x >> 15; x *= 0x2c1b3c6du; x ^= x >> 12; x *= 0x297a2d39u; x ^= x >> 15;
+    return x;
+}
+static void mesh_vertex(uint32_t seed, int form, uint32_t t, uint32_t k, float pos[3]) {
+    static const uint8_t cut[2][6] = { { 0, 1, 2, 2, 1, 3 }, { 0, 1, 3, 3, 2, 0 } };
+    const uint32_t quad = t / 2u, h = mesh_hash(seed, 1000u + quad);
+    if (((h >> (1u + t % 2u)) & 1u) != 0u) k = 2u - k;                  /* the other winding */
+    const uint32_t corner = cut[h & 1u][(t % 2u) * 3u + k];
+    const uint32_t gx = quad % 10u + (corner & 1u), gy = quad / 10u + (corner >> 1), g = gy * 11u + gx;
+    float x = 20.0f + 44.0f * (float)gx, y = 16.0f + 40.0f * (float)gy;
+    if (gx > 0u && gx < 10u) x += ((float)(mesh_hash(seed, 2u * g) & 0xffffu) / 32768.0f - 1.0f) * 14.6f;
+    if (gy > 0u && gy < 6u) y += ((float)(mesh_hash(seed, 2u * g + 1u) & 0xffffu) / 32768.0f - 1.0f) * 13.3f;
+    const float w = form == 2 && (mesh_hash(seed, 500u + g) & 1u) != 0u ? 2.0f : 1.0f;
+    pos[0] = form ? (x - 240.0f) / 240.0f * w : x;
+    pos[1] = form ? (136.0f - y) / 136.0f * w : y;
+    pos[2] = form ? w - 1.0f : 0.0f;
+}
+
+/* The list's state, over a cleared 512-wide 8888 target. Smooth shading, so that psp_tnl.vert may take it. */
+static void corner_begin(TnlpList *L) {
+    TNLP_W(L, 0x10, 0); TNLP_W(L, 0x13, 0);
+    TNLP_W(L, 0x9C, TNLP_FBA); TNLP_W(L, 0x9D, (0x04u << 16) | TNLP_STRIDE);
+    TNLP_W(L, 0x9E, TNLP_ZBA); TNLP_W(L, 0x9F, (0x04u << 16) | TNLP_STRIDE);
+    TNLP_W(L, 0xD2, 3);
+    TNLP_W(L, 0x15, 0); TNLP_W(L, 0x16, (271u << 10) | 479u);
+    TNLP_W(L, 0xD4, 0); TNLP_W(L, 0xD5, (271u << 10) | 479u);
+    TNLP_W(L, 0xD6, 0); TNLP_W(L, 0xD7, 0xFFFF);
+    for (uint32_t cmd = 0x17; cmd <= 0x28; cmd++) TNLP_W(L, cmd, 0);
+    TNLP_W(L, 0xD3, 0); TNLP_W(L, 0xE7, 1);
+    TNLP_W(L, 0xE8, 0); TNLP_W(L, 0xE9, 0);
+    TNLP_W(L, 0x50, 1);
+    TNLP_W(L, 0x12, (7u << 2) | (3u << 7) | (1u << 23));
+}
+
+/* Transform mode: w is 1 plus the model z. */
+static void corner_viewport(TnlpList *L, float sx, float sy, float cx, float cy, float half_w, float half_h) {
+    static const float ident43[12] = { 1, 0, 0, 0, 1, 0, 0, 0, 1, 0, 0, 0 };
+    static const float proj[16] = { 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 0, 1, 0, 0, 0, 1 };
+    tnlp_matrix(L, 0x3A, ident43, 12);
+    tnlp_matrix(L, 0x3C, ident43, 12);
+    tnlp_matrix(L, 0x3E, proj, 16);
+    TNLP_W(L, 0x42, tnlp_f24(sx)); TNLP_W(L, 0x43, tnlp_f24(sy)); TNLP_W(L, 0x44, 0);
+    TNLP_W(L, 0x45, tnlp_f24(cx)); TNLP_W(L, 0x46, tnlp_f24(cy)); TNLP_W(L, 0x47, tnlp_f24(32768.0f));
+    TNLP_W(L, 0x4C, (uint32_t)((cx - half_w) * 16.0f)); TNLP_W(L, 0x4D, (uint32_t)((cy - half_h) * 16.0f));
+    TNLP_W(L, 0x12, (7u << 2) | (3u << 7));
+}
+
+static void corner_put(uint32_t *n, uint32_t color, float x, float y, float z) {
+    const float pos[3] = { x, y, z };
+    uint8_t *d = (uint8_t *)SR_HOST(TNLP_VTX) + (size_t)*n * 16u;
+    memcpy(d, &color, 4);
+    memcpy(d + 4, pos, 12);
+    ++*n;
+}
+
+/* Draw the list one way (0 ge.c alone, 1 this backend, 2 with psp_tnl.vert). Returns 0 when it did not reach
+ * the target; *taken counts the PRIMs psp_tnl.vert took. */
+static int corner_draw(TnlpList *L, uint32_t prim, uint32_t n, int route, unsigned long long *taken) {
+    const uint32_t fb = 0x04000000u | TNLP_FBA;
+    TNLP_W(L, 0x10, (TNLP_VTX >> 8) & 0x000F0000u);
+    TNLP_W(L, 0x01, TNLP_VTX & 0x00FFFFFFu);
+    TNLP_W(L, 0x04, (prim << 16) | n);
+    TNLP_W(L, 0x0F, 0);
+    TNLP_W(L, 0x0C, 0);
+    coherence_reset_targets();
+    memset(SR_HOST(fb), 0, TNLP_STRIDE * FB_H * 4u);
+    sr_gpu_vram_dirty(fb, TNLP_STRIDE * FB_H * 4u);
+    ge_tnl_set_enabled(route == 2);
+    ge_tnl_counts(NULL, NULL, 1);
+    ge_set_gpu_hooks(route ? &k_hooks : NULL);
+    const int ran = ge_run_list(TNLP_LIST, 0) == 0;
+    ge_set_gpu_hooks(&k_hooks);
+    ge_tnl_counts(taken, NULL, 0);
+    ge_tnl_set_enabled(-1);
+    GeGpuFbDescriptor desc = { .addr = fb, .format = 3, .stride = TNLP_STRIDE, .width = 480, .height = FB_H };
+    return ran && (!route || gegpu_sync_guest_fb(&desc) == GEGPU_SYNC_OK);
+}
+
+static int coherence_run_corner_grid(void) {
+    static const char *const routes[3] = { "ge.c", "the GPU", "the GPU with its own T&L" };
+    const uint32_t *fb = (const uint32_t *)SR_HOST(0x04000000u | TNLP_FBA);
+    GeState saved = *s_ge;
+    unsigned tnl_cells = 0;
+    int ok = 1;
+    for (uint32_t c = 0; c < 48u; c++) {
+        const uint32_t arg = k_corner_cells[c].arg;
+        const int through = (arg & 1u) != 0u, sprite = (arg & 2u) != 0u, down = (arg & 4u) != 0u;
+        const float neg = (arg & 16u) != 0u ? -1.0f : 1.0f;
+        for (int route = 0; route < 3; route++) {
+            TnlpList L = { (uint32_t *)SR_HOST(TNLP_LIST), 0 };
+            uint32_t n = 0, lit = 0, bad = 0;
+            unsigned long long taken = 0;
+            corner_begin(&L);
+            if (!through)
+                corner_viewport(&L, down ? 32.0f : 32.0f * neg, down ? 16.0f * neg : 16.0f,
+                                (arg & 32u) ? 1000.0f : (arg & 64u) ? 3000.0f : 2048.0f, 2048.0f, 32.0f, 16.0f);
+            for (uint32_t i = 0; i < 16u; i++) {
+                float q[4];
+                corner_rect(arg, i, q);
+                for (uint32_t k = 0; k < 4u && !through; k++) {
+                    q[k] = (k & 1u) ? (q[k] - 16.0f) / 16.0f : (q[k] - 32.0f) / 32.0f;
+                    if ((int)(k & 1u) == down) q[k] *= neg;
+                }
+                static const uint8_t corner[8] = { 0, 1, 2, 2, 1, 3, 0, 3 };
+                for (uint32_t k = sprite ? 6u : 0u; k < (sprite ? 8u : 6u); k++)
+                    corner_put(&n, CORNER_COLOR, q[(corner[k] & 1u) * 2u], q[(corner[k] >> 1) * 2u + 1u], 0.0f);
+            }
+            const int drawn = corner_draw(&L, sprite ? 6u : 3u, n, route, &taken);
+            for (uint32_t i = 0; i < TNLP_STRIDE * FB_H; i++) {
+                const uint32_t x = i % TNLP_STRIDE, y = i / TNLP_STRIDE, on = (fb[i] & 0x00FFFFFFu) != 0u;
+                const int want = x < 64u && y < 32u && corner_lit(arg, k_corner_cells[c].lit, x, y);
+                lit += on;
+                bad += (int)on != want;
+            }
+            tnl_cells += taken > 0;
+            if (drawn && !bad && lit == k_corner_cells[c].lit) continue;
+            fprintf(stderr, "gpu coherence selftest [corner-grid]: cell %u (arg %u) on %s: %u pixels lit, %u on a "
+                    "PSP; %u differ%s\n", c, arg, routes[route], lit, (unsigned)k_corner_cells[c].lit, bad,
+                    drawn ? "" : " (the draw did not reach the target)");
+            ok = 0;
+        }
+    }
+    for (int form = 0; form < MESH_FORMS; form++)
+        for (uint32_t seed = 1; seed <= 6u; seed++)
+            for (int route = 0; route < 3; route++) {
+                TnlpList L = { (uint32_t *)SR_HOST(TNLP_LIST), 0 };
+                uint32_t n = 0, gaps = 0, twice = 0, outside = 0;
+                unsigned long long taken = 0;
+                corner_begin(&L);
+                TNLP_W(&L, 0x21, 1);                 /* add: FIX white times source and destination */
+                TNLP_W(&L, 0xDF, 0xAA);
+                TNLP_W(&L, 0xE0, 0xFFFFFF);
+                TNLP_W(&L, 0xE1, 0xFFFFFF);
+                if (form) corner_viewport(&L, 240.0f, -136.0f, 2048.0f, 2048.0f, 240.0f, 136.0f);
+                for (uint32_t t = 0; t < MESH_TRIS; t++)
+                    for (uint32_t k = 0; k < 3u; k++) {
+                        float pos[3];
+                        mesh_vertex(seed, form, t, k, pos);
+                        corner_put(&n, 0xff010101u, pos[0], pos[1], pos[2]);
+                    }
+                const int drawn = corner_draw(&L, 3u, n, route, &taken);
+                for (uint32_t i = 0; i < TNLP_STRIDE * FB_H; i++) {
+                    const uint32_t x = i % TNLP_STRIDE, y = i / TNLP_STRIDE, v = fb[i] & 0xFFu;
+                    if (x < 20u || x >= 460u || y < 16u || y >= 256u) outside += v != 0u;
+                    else if (v != 1u) { if (v) twice++; else gaps++; }
+                }
+                if (drawn && !gaps && !twice && !outside && (route < 2 || !form || !s_vs_tnl || taken)) continue;
+                fprintf(stderr, "gpu coherence selftest [corner-grid]: mesh form %d seed %u on %s: %u pixels "
+                        "missing, %u drawn twice, %u outside, %llu PRIMs on the GPU's own T&L%s\n", form, seed,
+                        routes[route], gaps, twice, outside, taken,
+                        drawn ? "" : " (the draw did not reach the target)");
+                ok = 0;
+            }
+    /* The texel of a sprite's extra column (unmeasured: this pins the choice, the same on both renderers). From
+     * 12.5625 with u 1 at one texel per pixel, column x shows texel x - 12. */
+    for (uint32_t i = 0; i < 16u; i++) ((uint32_t *)SR_HOST(TNLP_IDX))[i] = 0xff000001u + i;
+    for (int route = 0; route < 2; route++) {
+        TnlpList L = { (uint32_t *)SR_HOST(TNLP_LIST), 0 };
+        unsigned long long taken = 0;
+        static const float v[2][5] = { { 1.0f, 0.0f, 12.5625f, 4.0f, 0.0f }, { 9.0f, 1.0f, 20.5625f, 8.0f, 0.0f } };
+        corner_begin(&L);
+        TNLP_W(&L, 0x1E, 1);
+        TNLP_W(&L, 0xC2, 0); TNLP_W(&L, 0xC3, 3);
+        TNLP_W(&L, 0xA0, TNLP_IDX); TNLP_W(&L, 0xA8, ((TNLP_IDX >> 8) & 0x000F0000u) | 16u); TNLP_W(&L, 0xB8, 4);
+        TNLP_W(&L, 0xC6, 0); TNLP_W(&L, 0xC7, 0x101); TNLP_W(&L, 0xC8, 0); TNLP_W(&L, 0xC9, 0x103);
+        TNLP_W(&L, 0xCB, 0);
+        TNLP_W(&L, 0x12, 3u | (3u << 7) | (1u << 23));
+        memcpy(SR_HOST(TNLP_VTX), v, sizeof v);
+        const int drawn = corner_draw(&L, 6u, 2u, route, &taken);
+        for (uint32_t x = 11u; x < 22u; x++) {
+            const uint32_t want = x >= 12u && x < 21u ? x - 11u : 0u, got = fb[4u * TNLP_STRIDE + x] & 0xFFu;
+            if (drawn && got == want) continue;
+            fprintf(stderr, "gpu coherence selftest [corner-grid]: extra column on %s: column %u holds %u, want %u%s\n",
+                    routes[route], x, got, want, drawn ? "" : " (the draw did not reach the target)");
+            ok = 0;
+        }
+    }
+    *s_ge = saved;
+    coherence_reset_targets();
+    if (s_vs_tnl && !tnl_cells) {
+        fprintf(stderr, "gpu coherence selftest [corner-grid]: no cell was drawn with the GPU's own T&L\n");
+        ok = 0;
+    }
+    if (ok)
+        printf("gpu coherence selftest: PASS %-22s PSP-GE-FAMILY-003: 48 cells on both renderers light the "
+               "PSP's pixels (%u with the GPU's own T&L); 18 meshes with no gap and no overlap\n",
+               "corner-grid", tnl_cells);
+    return ok;
+}
+
 /* The measured DXT windows of PSP-GE-FAMILY-001 (#5608; hle_thread_selftest.c s_dxt_psp has the same
  * rows for ge.c alone): generated blocks drawn 1:1, or over white with blend factors FIX 0 and
  * source alpha, which shows the alpha. ge.c gives the PSP's window; the GPU gives it too, or for
@@ -21995,6 +22237,7 @@ static int coherence_selftest_cases(void) {
         if (strcmp(only, "movie-target") == 0) return coherence_run_movie_target();
         if (strcmp(only, "movie-strip-coverage") == 0) return coherence_run_movie_strip_coverage();
         if (strcmp(only, "psp-raster") == 0) return coherence_run_psp_raster();
+        if (strcmp(only, "corner-grid") == 0) return coherence_run_corner_grid();
         if (strcmp(only, "psp-dxt") == 0) return coherence_run_psp_dxt();
         if (strcmp(only, "clear-masks") == 0) return coherence_run_clear_masks();
         if (strcmp(only, "soft-shadow") == 0) return coherence_run_soft_shadow();
@@ -22124,6 +22367,7 @@ static int coherence_selftest_cases(void) {
     if (!coherence_run_mip_levels()) ok = 0;
     if (!coherence_run_psp_sample_points()) ok = 0;
     if (!coherence_run_psp_raster()) ok = 0;
+    if (!coherence_run_corner_grid()) ok = 0;
     if (!coherence_run_psp_dxt()) ok = 0;
     if (!coherence_run_clear_masks()) ok = 0;
     if (!coherence_run_sprite_scaled()) ok = 0;

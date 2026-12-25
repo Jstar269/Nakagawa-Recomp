@@ -45855,7 +45855,7 @@ static const struct {
     const char *cells[GR_MUTANT_CELLS];
 } s_gr_mutants[] = {
     {1, "top-left fill rule replaced by bottom-right", {"e-tri1", "e-tri3", "e-tri5", NULL}},
-    {2, "vertex snap bias +0.5 instead of +0.375", {"e-tri3", NULL}},
+    {2, "corners rounded to the nearest sixteenth instead of down", {"e-tri3", NULL}},
     {3, "dither matrix read at (x + 1, y + 1)",
      {"dth-565", "dth-5551", "dth-4444", "dth-8888", "dth-565-b", "clr-ca-dth565",
       "clr-ca-dth8888", NULL}},

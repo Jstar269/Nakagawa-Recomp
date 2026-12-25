@@ -27,14 +27,14 @@
  * triangle or sprite B handed to the rasterizer, the vertices of the frame between them:
  *
  *   clip(t) = clip_A (1 - t) + clip_B t          per PRIM position, a value equal in A and B kept as it is
- *   x, y    = snap16(project(clip(t)))           ge.c's project_cvtx with B's viewport and offset,
- *                                                then the backend's 28.4 snap
+ *   x, y    = snap(project(clip(t)))             ge.c's project_corner_cvtx with B's viewport and
+ *                                                offset, then ge_corner_snap (ge_shared.h)
  *   z, rw   = of that projection                 u, v = B's raw texel coordinate times rw
  *   fog     = clamp01(arg_A (1 - t) + arg_B t)   the unclamped arguments, so fog starts where it should
  *   colour  = the lit colours mixed the same way, clamped to 0..255 and packed
  *
  * Through mode mixes the screen positions with rw = 1. A sprite's two corners are placed that
- * way and then floored to whole pixels as the backend floors them.
+ * way and then give the whole pixels the backend covers between them.
  *
  * Every draw of B is carried in B's order. A draw the matcher paired gets values; one it did
  * not pair, or whose pair the gates here refuse (different index bytes; a different type, mode,
