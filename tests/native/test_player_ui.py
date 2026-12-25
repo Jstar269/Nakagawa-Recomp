@@ -12874,6 +12874,25 @@ class NativePlayerUiTests(unittest.TestCase):
         after = [frame["next_route"] for frame in frames if frame["games"] == last["games"]]
         self.assertEqual(set(after), {"1"}, "nothing opened over the library")
 
+    def test_a_removal_stops_the_older_save_check_until_it_is_done(self) -> None:
+        """#5919 with #5531: the check for older saves reads the old folders, so a removal stops
+        it first, it does not start again while the removal runs, and it does afterwards.
+        Failing-before: neither branch alone knew the other's worker, and on Windows a folder
+        that is being read can't be moved or deleted."""
+        run = self.next_ui_run(
+            "library", (*self.OPEN_FIRST, *self.DOWN_TO_REMOVE, "KEY_RETURN", "WAIT_MS=200",
+                        "KEY_RIGHT", "WAIT_MS=100", "KEY_RETURN", "WAIT_MS=1800"),
+            dedicated_data_root=True,
+            env_extra={**self.HOLD_OLDER_SAVES, "NK_UI_TEST_REMOVE_HOLD_MS": "900"},
+            **self.older_save_fixture("TEST00005", "TEST00006"))
+        marks = []
+        for line in str(run["stdout"]).splitlines():
+            for text, mark in (("older_saves reading", "read"), ("older_saves stopped", "stop"),
+                               ("Keep Nakagawa open", "remove")):
+                if text in line and marks[-1:] != [mark]:
+                    marks.append(mark)
+        self.assertEqual(marks, ["read", "stop", "remove", "read", "stop"], run["stdout"])
+
     def test_closing_during_a_removal_stops_it_and_keeps_the_game(self) -> None:
         """#5531: closing the player while a game is removed waits only for a safe point: the
         saves that were to go are untouched here, and the removal is not finished behind it."""
