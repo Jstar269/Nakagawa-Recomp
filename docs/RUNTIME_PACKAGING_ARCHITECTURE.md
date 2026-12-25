@@ -444,7 +444,7 @@ entry; a cross-volume promotion copies them. Cleanup protects every cache entry
 named by an installed package variant and retains at most one unreferenced
 previous entry per disc. AOT-stage directories share generated C by its
 generated-code digest and keep the active stages plus at most one previous
-stage. Cleanup never follows symlinks. The completion manifest contains the
+stage. Cleanup never follows symlinks or junctions. The completion manifest contains the
 canonical cache key and a SHA-256 record for every retained package file.
 Because hard-linked package and cache files share bytes, damage to an installed
 artifact also invalidates its cache copy. The next build verifies the AOT stage
@@ -482,6 +482,15 @@ the build folder: the runtime finds its own folder at run time for its exit
 diagnostics. The runtime
 therefore compiles once and serves every game, and a rebuild of an unchanged game
 compiles nothing.
+
+Each cached file (`<key>.nko`) starts with the SHA-256 of its object and is written to
+the disk before it gets its name. An object that does not match its digest is removed
+and compiled again, and the build log says how many there were. The `.o` files that
+older versions kept in the same folders have no digest: they are never used, and the
+first build that finishes compiling removes them (#5702).
+Either folder below may itself be a symlink or a junction, for example to another drive:
+builds read, store and prune through it, so its limit holds there too. A link inside the
+folder is neither used nor pruned.
 
 * `<user data>/cache/objects/` holds runtime and game objects.
   `NK_OBJECT_CACHE_MAX_BYTES` bounds it (default 2 GiB, least recently used first).

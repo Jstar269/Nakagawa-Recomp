@@ -14,6 +14,7 @@ from pathlib import Path, PurePosixPath
 import re
 import shlex
 import shutil
+import stat
 import struct
 import subprocess
 import sys
@@ -385,8 +386,8 @@ def write_local_title_input_identity(
         raise PackageCacheError("title input identity must be stored outside the public repository")
     destination = local_title_input_identity_path(user_root, disc_id)
     for directory in (destination.parent.parent, destination.parent):
-        if directory.is_symlink():
-            raise PackageCacheError("title input identity directory is a symlink")
+        if is_link(directory):
+            raise PackageCacheError("title input identity directory is a link to another folder")
     destination.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
     if user_root not in destination.parent.resolve(strict=True).parents:
         raise PackageCacheError("title input identity path escaped the user data directory")
@@ -842,6 +843,24 @@ def _is_cache_entry_key(value: str) -> bool:
             all(char in "0123456789abcdef" for char in value))
 
 
+# Windows' reparse tags for a symlink and a junction. The stat module names them only on Windows.
+_LINK_REPARSE_TAGS = frozenset({0xA000000C, 0xA0000003})
+
+
+def is_link_entry(details: os.stat_result) -> bool:
+    """A symlink or a junction. Another reparse point, such as a cloud-synced folder, is not one."""
+    return (stat.S_ISLNK(details.st_mode)
+            or getattr(details, "st_reparse_tag", 0) in _LINK_REPARSE_TAGS)
+
+
+def is_link(path: Path) -> bool:
+    """Whether path is a symlink or a junction, which Path.is_symlink() does not report."""
+    try:
+        return is_link_entry(path.lstat())
+    except FileNotFoundError:
+        return False
+
+
 def cache_root_is_private(user_data_root: Path | str, repository_root: Path | str) -> bool:
     root = Path(user_data_root).expanduser().resolve(strict=False)
     repository = Path(repository_root).expanduser().resolve(strict=False)
@@ -892,12 +911,12 @@ def prune_cache(
         raise PackageCacheError("cache entry limit must be a positive integer")
     root = Path(cache_root_path).expanduser().resolve(strict=False)
     entries_root = root.joinpath("entries")
-    if not entries_root.is_dir() or entries_root.is_symlink():
+    if not entries_root.is_dir() or is_link(entries_root):
         return 0, 0
     candidates: list[tuple[int, Path]] = []
     try:
         for entry in list(entries_root.iterdir()):
-            if not entry.is_dir() or entry.is_symlink():
+            if not entry.is_dir() or is_link(entry):
                 continue
             if _is_cache_digest(entry.name):
                 # The old two-level layout (entries/<aot>/<native>): its paths
@@ -928,9 +947,9 @@ def prune_cache(
     for _, entry in candidates[max_entries:]:
         if _path_key(entry) in protected:
             continue
-        if entry.is_symlink():
-            continue
         try:
+            if is_link(entry):
+                continue
             shutil.rmtree(entry)
         except OSError:
             continue
@@ -949,7 +968,7 @@ def prune_aot_stages(
         raise PackageCacheError("AOT stage history limit must be a non-negative integer")
     cache_root = Path(cache_root_path).expanduser().resolve(strict=False)
     root = cache_root / "aot-stages"
-    if root.is_symlink() or not root.is_dir():
+    if not root.is_dir() or is_link(root):
         return 0, 0
     protected = set()
     for value in protected_stage_keys:
@@ -962,7 +981,7 @@ def prune_aot_stages(
     candidates: list[tuple[int, Path]] = []
     try:
         for entry in root.iterdir():
-            if entry.is_symlink() or not entry.is_dir() or not _is_cache_entry_key(entry.name):
+            if not entry.is_dir() or is_link(entry) or not _is_cache_entry_key(entry.name):
                 continue
             try:
                 modified = entry.stat().st_mtime_ns
@@ -978,9 +997,11 @@ def prune_aot_stages(
     keep_count = protected_count + max_previous
     removed = 0
     for _modified, entry in candidates[keep_count:]:
-        if entry.name in protected or entry.is_symlink():
+        if entry.name in protected:
             continue
         try:
+            if is_link(entry):
+                continue
             shutil.rmtree(entry)
         except OSError:
             continue
@@ -2631,7 +2652,14 @@ OBJECT_CACHE_LIMIT_ENV = "NK_OBJECT_CACHE_MAX_BYTES"
 DEFAULT_OBJECT_CACHE_MAX_BYTES = 2 * 1024**3
 OBJECT_CACHE_KEY_EPOCH = "nakagawa-object-cache-v2"
 _OBJECT_CACHE_SHARD_RE = re.compile(r"[0-9a-f]{2}")
-_OBJECT_CACHE_ENTRY_RE = re.compile(r"[0-9a-f]{64}\.o")
+# A cached file is this line, then the object. The digest is the SHA-256 of the object's bytes;
+# in the same file, the two are renamed into place, and removed, together.
+_OBJECT_CACHE_HEADER = b"nakagawa-cached-object-1 %s\n"
+_OBJECT_CACHE_HEADER_BYTES = len(_OBJECT_CACHE_HEADER % (b"0" * 64))
+_OBJECT_CACHE_ENTRY_RE = re.compile(r"[0-9a-f]{64}\.nko")
+# The bare objects that older versions kept in the same folders. Without a digest they are
+# never used; the next prune removes them.
+_OLD_OBJECT_CACHE_ENTRY_RE = re.compile(r"[0-9a-f]{64}\.o")
 _BUILD_DIR_PLACEHOLDER = "<BUILD_DIR>"
 # Options whose value is the next argument.
 _SEPARATE_VALUE_OPTIONS = frozenset(
@@ -2866,63 +2894,90 @@ def object_cache_key(
 
 
 class ObjectCache:
-    """Objects stored as ``<root>/<key[:2]>/<key>.o``; reads and writes never fail a build."""
+    """Objects stored as ``<root>/<key[:2]>/<key>.nko``; reads and writes never fail a build.
+
+    The root may be a link, so that the user can keep it on another drive: it is read, written
+    and pruned through the link. A linked folder inside it is not the cache's and is not used.
+    """
 
     def __init__(self, root: Path | str):
         self.root = Path(root)
+        self.damaged = 0  # cached objects that fetch found damaged
 
     def path_for(self, key: str) -> Path:
         if not _is_cache_digest(key):
             raise PackageCacheError("object cache key must be a SHA-256 digest")
-        return self.root / key[:2] / f"{key}.o"
+        return self.root / key[:2] / f"{key}.nko"
 
     def fetch(self, key: str, destination: Path | str) -> bool:
-        """Copy a cached object to ``destination``; False when there is none."""
+        """Copy a cached object to ``destination``; False when there is none to use.
+
+        A damaged one is removed, so that the compile replaces it. Another build may have
+        replaced it in the meantime; removing that one costs one more compile.
+        """
         cached = self.path_for(key)
-        if cached.is_symlink() or not cached.is_file():
+        try:
+            if is_link(cached.parent) or is_link(cached) or not cached.is_file():
+                return False
+            stored = cached.read_bytes()
+        except OSError:
+            return False
+        data = memoryview(stored)[_OBJECT_CACHE_HEADER_BYTES:]
+        header = _OBJECT_CACHE_HEADER % hashlib.sha256(data).hexdigest().encode("ascii")
+        if not data or stored[:_OBJECT_CACHE_HEADER_BYTES] != header:
+            self.damaged += 1
+            try:
+                cached.unlink()
+            except OSError:
+                pass  # In use or gone; store replaces it.
             return False
         destination = Path(destination)
         temporary = destination.with_name(destination.name + ".nkcache-tmp")
         try:
             destination.parent.mkdir(parents=True, exist_ok=True)
-            shutil.copyfile(cached, temporary)
+            temporary.write_bytes(data)
             os.replace(temporary, destination)
-            os.utime(cached)  # the most recently used survive pruning
         except OSError:
             temporary.unlink(missing_ok=True)
             return False
+        try:
+            os.utime(cached)  # the most recently used survive pruning
+        except OSError:
+            pass
         return True
 
     def store(self, key: str, source: Path | str) -> bool:
-        """Copy a freshly compiled object into the cache."""
+        """Copy a freshly compiled object into the cache, on the disk before it has its name."""
         cached = self.path_for(key)
         source = Path(source)
-        if source.is_symlink() or not source.is_file() or source.stat().st_size == 0:
-            return False
-        temporary: str | None = None
         try:
-            cached.parent.mkdir(parents=True, exist_ok=True)
-            handle, temporary = tempfile.mkstemp(prefix=".store-", suffix=".tmp", dir=cached.parent)
-            os.close(handle)
-            shutil.copyfile(source, temporary)
-            os.replace(temporary, cached)
+            if is_link(cached.parent) or is_link(source) or not source.is_file():
+                return False
+            data = source.read_bytes()
+            if not data:
+                return False
+            _atomic_write(cached, _OBJECT_CACHE_HEADER % sha256_bytes(data).encode("ascii") + data)
         except OSError:
-            if temporary is not None:
-                Path(temporary).unlink(missing_ok=True)
             return False
         return True
 
     def entries(self) -> list[Path]:
         """Every object the cache wrote; nothing else under the root is ever touched."""
-        if self.root.is_symlink() or not self.root.is_dir():
+        return self._files(_OBJECT_CACHE_ENTRY_RE)
+
+    def _files(self, *names: re.Pattern[str]) -> list[Path]:
+        try:
+            if not self.root.is_dir():
+                return []
+        except OSError:
             return []
         found: list[Path] = []
-        for shard in self.root.iterdir():
-            if shard.is_symlink() or not shard.is_dir() or not _OBJECT_CACHE_SHARD_RE.fullmatch(shard.name):
+        for shard in self._listing(self.root):
+            if not _OBJECT_CACHE_SHARD_RE.fullmatch(shard.name) or not self._is_folder(shard):
                 continue
-            for entry in shard.iterdir():
+            for entry in self._listing(shard):
                 if (
-                    _OBJECT_CACHE_ENTRY_RE.fullmatch(entry.name)
+                    any(name.fullmatch(entry.name) for name in names)
                     and entry.name.startswith(shard.name)
                     and entry.is_file()
                     and not entry.is_symlink()
@@ -2930,9 +2985,25 @@ class ObjectCache:
                     found.append(entry)
         return found
 
+    @staticmethod
+    def _listing(folder: Path) -> list[Path]:
+        """What the folder holds; nothing when it cannot be listed."""
+        try:
+            return list(folder.iterdir())
+        except OSError:
+            return []
+
+    @staticmethod
+    def _is_folder(path: Path) -> bool:
+        """A folder of the cache itself: not a link, and one that can be looked at."""
+        try:
+            return path.is_dir() and not is_link(path)
+        except OSError:
+            return False
+
     def size(self) -> int:
         total = 0
-        for entry in self.entries():
+        for entry in self._files(_OBJECT_CACHE_ENTRY_RE, _OLD_OBJECT_CACHE_ENTRY_RE):
             try:
                 total += entry.stat().st_size
             except OSError:
@@ -2940,7 +3011,11 @@ class ObjectCache:
         return total
 
     def prune(self, max_bytes: int) -> int:
-        """Keep the most recently used objects that fit the byte budget; return removals."""
+        """Keep the most recently used objects that fit the byte budget; return removals.
+
+        Objects without a digest, from older versions, all go.
+        """
+        removed = self._remove(self._files(_OLD_OBJECT_CACHE_ENTRY_RE))
         sized: list[tuple[int, int, Path]] = []
         for entry in self.entries():
             try:
@@ -2950,7 +3025,6 @@ class ObjectCache:
             sized.append((stat.st_mtime_ns, stat.st_size, entry))
         sized.sort(key=lambda item: item[0], reverse=True)
         kept = 0
-        removed = 0
         for _mtime, size, entry in sized:
             if kept + size <= max_bytes:
                 kept += size
@@ -2964,8 +3038,12 @@ class ObjectCache:
 
     def clear(self) -> int:
         """Remove every cached object; return how many."""
+        return self._remove(self._files(_OBJECT_CACHE_ENTRY_RE, _OLD_OBJECT_CACHE_ENTRY_RE))
+
+    @staticmethod
+    def _remove(entries: Iterable[Path]) -> int:
         removed = 0
-        for entry in self.entries():
+        for entry in entries:
             try:
                 entry.unlink()
                 removed += 1

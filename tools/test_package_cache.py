@@ -4,7 +4,9 @@
 from __future__ import annotations
 
 import ast
+import contextlib
 import hashlib
+import io
 import json
 import multiprocessing
 import os
@@ -17,7 +19,7 @@ import sys
 import tempfile
 import types
 import unittest
-from typing import Any
+from typing import Any, Iterator
 from unittest import mock
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -3023,6 +3025,135 @@ class PackageCacheTests(unittest.TestCase):
         self.assertFalse(entries[1].exists())
         self.assertFalse(entries[3].exists())
 
+    @contextlib.contextmanager
+    def _real_link(self, path: Path) -> Iterator[None]:
+        """Path moved away, with a real link in its place: a junction on Windows."""
+        moved = self.root.resolve() / "moved"
+        path.rename(moved)
+        _link_folder(path, moved)
+        try:
+            yield
+        finally:
+            if sys.platform == "win32":
+                path.rmdir()
+            else:
+                path.unlink()
+            moved.rename(path)
+
+    @contextlib.contextmanager
+    def _junction_mark(self, path: Path) -> Iterator[None]:
+        """Path with the mark that Windows gives a junction, which is_symlink() does not know."""
+        lstat = Path.lstat
+
+        def marked(checked: Path) -> Any:
+            if checked == path:
+                return types.SimpleNamespace(st_mode=stat.S_IFDIR, st_reparse_tag=JUNCTION_TAG)
+            return lstat(checked)
+
+        with mock.patch.object(Path, "lstat", marked):
+            yield
+
+    def test_cache_cleanup_leaves_linked_folders_alone(self) -> None:
+        """#5447: a junction is a link too. Nothing is pruned through one."""
+        for link in (self._junction_mark, self._real_link):
+            cache_root = package_cache.cache_root(self.root / link.__name__, "TEST00001")
+            for name, prune, keep_one in (
+                ("entries", package_cache.prune_cache, {"max_entries": 1}),
+                ("aot-stages", package_cache.prune_aot_stages, {"max_previous": 1}),
+            ):
+                parent = cache_root / name
+                folders = [parent / (digit * 16) for digit in "123"]
+                for index, folder in enumerate(folders):
+                    folder.mkdir(parents=True)
+                    os.utime(folder, (index + 1, index + 1))
+                with self.subTest(name, link=link.__name__):
+                    with link(parent):
+                        self.assertEqual(prune(cache_root, **keep_one), (0, 0))
+                    with link(folders[0]):
+                        self.assertEqual(prune(cache_root, **keep_one), (1, 1),
+                                         "a linked folder is not one of the cache's")
+                    self.assertEqual([folder.is_dir() for folder in folders], [True, False, True])
+
+            objects = package_cache.ObjectCache(self.root / link.__name__ / "objects")
+            source = self.root / "a.o"
+            source.write_bytes(b"object bytes")
+            key = "1" * 64
+            self.assertTrue(objects.store(key, source))
+            with self.subTest("object folder", link=link.__name__), link(objects.path_for(key).parent):
+                self.assertEqual(objects.entries(), [])
+                self.assertEqual((objects.size(), objects.prune(0), objects.clear()), (0, 0, 0))
+                # What cleanup cannot see is not read or written either, so it cannot grow.
+                self.assertFalse(objects.fetch(key, self.root / "b.o"))
+                self.assertFalse(objects.store("11" + "2" * 62, source))
+            self.assertEqual(objects.entries(), [objects.path_for(key)])
+
+    def test_an_object_cache_moved_to_another_drive_keeps_its_limit(self) -> None:
+        """The user may link the cache's own folder: reads, writes and cleanup all go through."""
+        source = self.root / "a.o"
+        source.write_bytes(b"object bytes")
+        keys = [digit * 64 for digit in "1234"]
+        for link in (self._junction_mark, self._real_link):
+            objects = package_cache.ObjectCache(self.root.resolve() / link.__name__ / "objects")
+            objects.root.mkdir(parents=True)
+            with self.subTest(link=link.__name__), link(objects.root):
+                for index, key in enumerate(keys):
+                    self.assertTrue(objects.store(key, source))
+                    os.utime(objects.path_for(key), (index + 1, index + 1))
+                old = objects.path_for(keys[0]).with_suffix(".o")
+                old.write_bytes(b"an object without a digest")
+                size = objects.path_for(keys[0]).stat().st_size
+                self.assertEqual(objects.size(), 4 * size + old.stat().st_size)
+                self.assertEqual(objects.prune(2 * size), 3)
+                self.assertEqual(objects.size(), 2 * size)
+                self.assertFalse(objects.fetch(keys[0], self.root / "b.o"))
+                self.assertTrue(objects.fetch(keys[3], self.root / "b.o"))
+                self.assertEqual(objects.clear(), 2)
+                self.assertEqual([path for path in objects.root.rglob("*") if path.is_file()], [])
+
+    def test_title_identity_is_not_written_into_a_linked_folder(self) -> None:
+        for link in (self._junction_mark, self._real_link):
+            user_root = self.root.resolve() / link.__name__
+            path = package_cache.write_local_title_input_identity(user_root, self.identity)
+            path.unlink()
+            for folder in (path.parent, path.parent.parent):
+                with self.subTest(folder.name, link=link.__name__), link(folder):
+                    # Inside the data folder, so only the link check can refuse it.
+                    with self.assertRaisesRegex(package_cache.PackageCacheError, "is a link"):
+                        package_cache.write_local_title_input_identity(user_root, self.identity)
+                self.assertFalse(path.exists())
+
+    def test_installed_packages_behind_a_link_stop_the_cleanup(self) -> None:
+        user_root = self.root.resolve() / "user-data"
+        cache_root = package_cache.cache_root(user_root, "TEST00001")
+        key = self.key()
+        entry = package_cache.cache_entry_root(cache_root, key)
+        entry.mkdir(parents=True)
+        package = user_root / "packages" / "TEST00001"
+        package.mkdir(parents=True)
+        document = package / "package.json"
+        document.write_text(package_cache.canonical_json({
+            "format": "nakagawa-aot-package", "schema_version": 3, "cache": {"key": key},
+        }), encoding="utf-8")
+        stages = {package_cache.aot_stage_cache_key(key)}
+        references = nk_cli._installed_package_cache_references
+        self.assertEqual(references(cache_root), ({entry}, stages))
+        for link in (self._junction_mark, self._real_link):
+            for path in (cache_root, package.parent, package):
+                with self.subTest(path.name, link=link.__name__), link(path):
+                    self.assertIsNone(references(cache_root))
+            with self.subTest("entry", link=link.__name__), link(entry):
+                self.assertEqual(references(cache_root), (set(), stages))
+        with self._junction_mark(document):
+            self.assertIsNone(references(cache_root))
+
+        # A folder that cannot be looked at may be a link: nothing is pruned, and the build goes on.
+        with mock.patch.object(Path, "lstat", side_effect=PermissionError(13, "Permission denied")), \
+                mock.patch.object(package_cache, "prune_cache") as prune, \
+                contextlib.redirect_stdout(io.StringIO()) as output:
+            nk_cli._prune_package_cache(cache_root)
+        prune.assert_not_called()
+        self.assertIn("CACHE_PRUNE_SKIPPED", output.getvalue())
+
     def test_runtime_package_v3_validates_without_generated_objects(self) -> None:
         package_dir, key, cache = self._new_package_dir("runtime-v3")
         package_path = package_dir / "package.json"
@@ -3914,16 +4045,166 @@ class ObjectCacheTests(unittest.TestCase):
             self.assertEqual(destination.read_bytes(), b"\x01" * 100)
             self.assertFalse(cache.fetch(format(8, "064x"), destination))
 
+            stored_size = cache.path_for(keys[0]).stat().st_size
             unrelated = root / keys[1][:2] / "notes.txt"
             unrelated.write_text("kept", encoding="utf-8")
             # keys[0] was just used, so the oldest unused object goes first.
-            self.assertEqual(cache.prune(200), 1)
+            self.assertEqual(cache.prune(2 * stored_size), 1)
             self.assertFalse(cache.path_for(keys[1]).exists())
             self.assertTrue(cache.path_for(keys[0]).exists())
-            self.assertEqual(cache.size(), 200)
+            self.assertEqual(cache.size(), 2 * stored_size)
             self.assertEqual(cache.clear(), 2)
             self.assertEqual(cache.entries(), [])
             self.assertEqual(unrelated.read_text(encoding="utf-8"), "kept")
+
+    def test_a_damaged_object_is_removed_and_never_handed_out(self) -> None:
+        """#5702: a file with the right name and wrong bytes, such as a power cut leaves."""
+        with tempfile.TemporaryDirectory() as scratch:
+            cache = package_cache.ObjectCache(Path(scratch) / "objects")
+            source = Path(scratch) / "a.o"
+            source.write_bytes(b"object bytes" * 100)
+            key = format(1, "064x")
+            cached = cache.path_for(key)
+            destination = Path(scratch) / "build" / "a.o"
+            self.assertTrue(cache.store(key, source))
+            whole = cached.read_bytes()
+            header = whole[:-len(source.read_bytes())]
+            for name, damage in {
+                "zeros": bytes(len(whole)),
+                "zeros after the digest": header + bytes(len(whole) - len(header)),
+                "cut": whole[:-1],
+                "cut in the digest": whole[:20],
+                "only the digest": header,
+                "a digest of nothing": header.replace(
+                    package_cache.sha256_bytes(source.read_bytes()).encode("ascii"),
+                    package_cache.sha256_bytes(b"").encode("ascii")),
+                "empty": b"",
+                "no digest": source.read_bytes(),
+                "one bit": whole[:-1] + bytes([whole[-1] ^ 1]),
+            }.items():
+                with self.subTest(name):
+                    cached.write_bytes(damage)
+                    before = cache.damaged
+                    self.assertFalse(cache.fetch(key, destination))
+                    self.assertEqual(cache.damaged, before + 1)
+                    self.assertFalse(destination.exists())
+                    self.assertFalse(cached.exists())
+                    self.assertFalse(cache.fetch(key, destination))
+                    self.assertEqual(cache.damaged, before + 1, "a missing object is not damaged")
+                    self.assertTrue(cache.store(key, source))
+                    self.assertTrue(cache.fetch(key, destination))
+                    self.assertEqual(destination.read_bytes(), source.read_bytes())
+                    destination.unlink()
+
+            # Another build has the damaged file open, which Windows does not let go of: it is a
+            # miss all the same, and the new object takes its place.
+            cached.write_bytes(b"")
+            with mock.patch.object(Path, "unlink", side_effect=PermissionError(13, "in use")):
+                self.assertFalse(cache.fetch(key, destination))
+            self.assertTrue(cache.store(key, source))
+            self.assertTrue(cache.fetch(key, destination))
+
+    def test_a_file_system_error_in_a_fetch_never_ends_the_build(self) -> None:
+        with tempfile.TemporaryDirectory() as scratch:
+            cache = package_cache.ObjectCache(Path(scratch) / "objects")
+            source = Path(scratch) / "a.o"
+            source.write_bytes(b"object bytes")
+            key = format(1, "064x")
+            destination = Path(scratch) / "build" / "a.o"
+            self.assertTrue(cache.store(key, source))
+            for error in (PermissionError(13, "Permission denied"), OSError(5, "I/O error")):
+                with self.subTest("read", error=error), \
+                        mock.patch.object(Path, "read_bytes", side_effect=error):
+                    self.assertFalse(cache.fetch(key, destination))
+                self.assertFalse(destination.exists())
+                self.assertEqual(cache.damaged, 0, "an unreadable object is not known to be damaged")
+                self.assertTrue(cache.path_for(key).is_file())
+
+            # The object is in place although its last use could not be recorded.
+            with mock.patch.object(package_cache.os, "utime",
+                                   side_effect=PermissionError(13, "Permission denied")) as utime:
+                self.assertTrue(cache.fetch(key, destination))
+            utime.assert_called_once()
+            self.assertEqual(destination.read_bytes(), source.read_bytes())
+
+    def test_a_folder_that_cannot_be_listed_counts_as_empty(self) -> None:
+        """The cache's own folder, or one inside it: cleanup and size go on with the others."""
+        listed = Path.iterdir
+        with tempfile.TemporaryDirectory() as scratch:
+            cache = package_cache.ObjectCache(Path(scratch) / "objects")
+            source = Path(scratch) / "a.o"
+            source.write_bytes(b"object bytes")
+            closed, readable = (cache.path_for(digit * 64) for digit in "12")
+            for digit in "12":
+                self.assertTrue(cache.store(digit * 64, source))
+            size = readable.stat().st_size
+
+            def refuse(folder: Path) -> Any:
+                def iterdir(path: Path) -> Any:
+                    if path == folder:
+                        raise PermissionError(13, "Permission denied")
+                    return listed(path)
+                return mock.patch.object(Path, "iterdir", iterdir)
+
+            with refuse(cache.root):
+                self.assertEqual((cache.entries(), cache.size(), cache.prune(0), cache.clear()), ([], 0, 0, 0))
+            with refuse(closed.parent):
+                self.assertEqual((cache.entries(), cache.size()), ([readable], size))
+                self.assertEqual(cache.prune(0), 1)
+            self.assertEqual(cache.entries(), [closed])
+
+    def test_an_object_is_on_the_disk_before_it_has_its_name(self) -> None:
+        with tempfile.TemporaryDirectory() as scratch:
+            cache = package_cache.ObjectCache(Path(scratch) / "objects")
+            source = Path(scratch) / "a.o"
+            source.write_bytes(b"object bytes")
+            key = format(1, "064x")
+            steps = []
+            fsync, replace = os.fsync, os.replace
+
+            def flushed(descriptor: int) -> None:
+                steps.append(("flush", os.fstat(descriptor).st_size))
+                fsync(descriptor)
+
+            def renamed(old: Any, new: Any) -> None:
+                steps.append(("rename", Path(old).stat().st_size))
+                replace(old, new)
+
+            with mock.patch.object(package_cache.os, "fsync", flushed), \
+                    mock.patch.object(package_cache.os, "replace", renamed):
+                self.assertTrue(cache.store(key, source))
+            size = cache.path_for(key).stat().st_size
+            self.assertEqual(steps, [("flush", size), ("rename", size)])
+
+            # A write that fails leaves no part of an object behind, and the build goes on.
+            other = format(2, "064x")
+            with mock.patch.object(package_cache.os, "fsync", side_effect=OSError(28, "disk full")):
+                self.assertFalse(cache.store(other, source))
+            self.assertEqual([path.name for path in cache.root.rglob("*") if path.is_file()],
+                             [cache.path_for(key).name])
+
+    def test_objects_of_older_versions_are_not_used_and_are_removed(self) -> None:
+        with tempfile.TemporaryDirectory() as scratch:
+            cache = package_cache.ObjectCache(Path(scratch) / "objects")
+            source = Path(scratch) / "a.o"
+            source.write_bytes(b"object bytes")
+            old_key, key = format(1, "064x"), format(2, "064x")
+            old = cache.path_for(old_key).with_suffix(".o")
+            old.parent.mkdir(parents=True)
+            old.write_bytes(b"an object without a digest")
+            unrelated = old.with_name("notes.o")
+            unrelated.write_bytes(b"kept")
+            self.assertTrue(cache.store(key, source))
+
+            self.assertFalse(cache.fetch(old_key, Path(scratch) / "b.o"))
+            self.assertEqual(cache.entries(), [cache.path_for(key)])
+            self.assertEqual(cache.size(), old.stat().st_size + cache.path_for(key).stat().st_size)
+            self.assertEqual(cache.prune(10**9), 1)
+            self.assertFalse(old.exists())
+            self.assertTrue(cache.path_for(key).exists())
+            old.write_bytes(b"an object without a digest")
+            self.assertEqual(cache.clear(), 2)
+            self.assertEqual(unrelated.read_bytes(), b"kept")
 
     def test_limit_and_root(self) -> None:
         self.assertEqual(package_cache.object_cache_limit({}), package_cache.DEFAULT_OBJECT_CACHE_MAX_BYTES)
