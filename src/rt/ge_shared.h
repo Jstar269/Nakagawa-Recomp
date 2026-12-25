@@ -1151,6 +1151,8 @@ int       sr_movie_held(void);
 void      sr_vram_mark_renderer_pending(void);
 int       ge_zbuf_prepare_current(void);
 int       ge_zbuf_materialize_current(void);
+/* The rows of a depth buffer at `base` (0x04......): 272, or the whole ones before the end of VRAM. */
+uint32_t  ge_zbuf_rows(uint32_t base, uint32_t stride);
 int       ge_zbuf_guest_span_bounds(uint32_t base, uint32_t stride,
                                      uint32_t *first, uint32_t *end);
 void      ge_zbuf_invalidate_guest_span(uint32_t addr, uint32_t bytes);
@@ -1163,6 +1165,9 @@ uint32_t  ge_state_serial(void);
  * the writer calls this before the next draw, or the consumers keep values derived from the
  * old state (ge.c's lighting inputs, the Vulkan backend's per-draw state template). */
 void      ge_state_note_external_write(void);
+/* Changes at each ge_run_list call, a resumed list's included. Guest code runs only between two
+ * calls, so main RAM a consumer has read in this run has not been rewritten by the guest since. */
+uint32_t  ge_run_serial(void);
 uint16_t *ge_zbuf_ptr(void);        /* 272*512 entries, row stride = ge_zbuf_stride() */
 uint32_t  ge_zbuf_stride(void);
 /* Colour-target pixel accesses the GE made in place and through the guest accessors. */
