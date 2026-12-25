@@ -4,7 +4,7 @@
 /* Remove from library (#1304): the game, what Nakagawa built for it with
    sizes, the promise about the disc image, and two boxes that stay off until
    the user ticks them: the saves, and the decrypted files and disc copy
-   (#2003). Cancel holds focus first.
+   (#2003). Cancel holds focus first. While the removal runs, how far it is (#5531).
 
    Saves (#1883), Add to Steam (#2152) and Cheats (#2639), the title page's other
    dialogs, are here too: player_ui_screen_saves, player_ui_screen_steam and
@@ -18,8 +18,8 @@
 #include <math.h>
 #include <stdio.h>
 
-/* English retains the existing control. A translated choice that needs more
-   room grows vertically and keeps its original action and focus ID. */
+/* A choice too wide for the card, at a large text size or in a longer language, wraps and
+   grows vertically; it keeps its action and focus ID (#5531). */
 static bool remove_choice_button(NkUi *ui, NkUiId id, const char *label, float width) {
     NkUiLayout layout;
     NkUiStyle style;
@@ -27,7 +27,7 @@ static bool remove_choice_button(NkUi *ui, NkUiId id, const char *label, float w
     NkUiTextStyle text = nk_ui_type(nk_ui_button_role(0u), nk_ui_button_text_rgba(ui, 0u));
     bool focused;
     float min_height;
-    if (!NK_UI_ALTERNATE_CATALOG || nk_ui_button_width(ui, label, 0u) <= width) {
+    if (nk_ui_button_width(ui, label, 0u) <= width) {
         return nk_ui_button(ui, id, label, 0u);
     }
     nk_ui_button_configuration(ui, 0u, &layout, &style);
@@ -52,6 +52,48 @@ static bool remove_choice_button(NkUi *ui, NkUiId id, const char *label, float w
     return nk_ui_take_activation(ui, id);
 }
 
+/* A size, or that it is still being measured. */
+static const char *remove_size(char out[32], const PlayerUiRemoveModel *model,
+                               unsigned long long bytes) {
+    if (model->measuring) return NK_UI_STR(REMOVE_MEASURING);
+    scr_flow_bytes(out, 32u, bytes);
+    return out;
+}
+
+/* The line under a choice: its size, then what ticking it means. The size is not on the
+   button, which so says the same before and after the sizes are known. */
+static const char *remove_choice_note(NkUi *ui, const PlayerUiRemoveModel *model,
+                                      unsigned long long bytes, const char *note) {
+    char size[32];
+    char text[320];
+    (void)snprintf(text, sizeof(text), NK_UI_STR(REMOVE_SIZE_NOTE_FORMAT),
+                   remove_size(size, model, bytes), note);
+    return nk_ui_frame_text(ui, text);
+}
+
+/* The card while the removal runs (#5531): what goes, how far it is, and both buttons off. */
+static void remove_running(NkUi *ui, const PlayerUiRemoveModel *model) {
+    const NkUiTheme *theme = nk_ui_theme(ui);
+    NkUiLayout row = layout_make(NK_UI_LAYOUT_ROW, sizing_fit(), sizing_fit(), NK_UI_SPACE_3);
+    char text[320];
+    (void)snprintf(text, sizeof(text), NK_UI_STR(REMOVE_RUNNING_FORMAT),
+                   safe_text(model->title, NK_UI_STR(REMOVE_GAME_FALLBACK)));
+    nk_ui_text_role(ui, FLOW_ID_TITLE, nk_ui_frame_text(ui, text), NK_UI_TYPE_TITLE,
+                    theme->paper);
+    nk_ui_text_role(ui, FLOW_ID_LEAD, safe_text(model->progress, NK_UI_STR(REMOVE_RUNNING_START)),
+                    NK_UI_TYPE_BODY, theme->paper);
+    nk_ui_text_role(ui, FLOW_ID_DETAILS, NK_UI_STR(REMOVE_RUNNING_NOTE), NK_UI_TYPE_BODY_S,
+                    theme->muted);
+    if (nk_ui_begin_container(ui, FLOW_ID_ACTIONS, &row, NULL)) {
+        (void)nk_ui_button(ui, PLAYER_UI_ID_REMOVE_CANCEL, NK_UI_STR(REMOVE_CANCEL),
+                           NK_UI_BUTTON_DISABLED);
+        (void)nk_ui_button(ui, PLAYER_UI_ID_REMOVE_CONFIRM, NK_UI_STR(REMOVE_CONFIRM),
+                           NK_UI_BUTTON_DANGER | NK_UI_BUTTON_DISABLED);
+        nk_ui_end_container(ui);
+    }
+    scr_flow_end(ui, "", NULL, 0u);
+}
+
 PlayerUiAction player_ui_screen_remove(NkUi *ui, const PlayerUiRemoveModel *model) {
     static const NkUiPromptItem prompts[] = {
         {NK_UI_PROMPT_ACT_MOVE, NK_UI_STR(REMOVE_MOVE)}, {NK_UI_PROMPT_ACT_CONFIRM, NK_UI_STR(REMOVE_SELECT)},
@@ -70,6 +112,10 @@ PlayerUiAction player_ui_screen_remove(NkUi *ui, const PlayerUiRemoveModel *mode
                        model->logical_height > 80.0f ? model->logical_height : 800.0f, 640.0f);
     if (inner <= 0.0f) return result;
     scr_flow_eyebrow(ui, FLOW_MARK_TRIANGLE, NK_UI_STR(REMOVE_HEADING), theme->warning);
+    if (model->removing) {
+        remove_running(ui, model);
+        return result;
+    }
     (void)snprintf(text, sizeof(text), NK_UI_STR(REMOVE_CONFIRM_FORMAT), safe_text(model->title, NK_UI_STR(REMOVE_GAME_FALLBACK)));
     nk_ui_text_role(ui, FLOW_ID_TITLE, nk_ui_frame_text(ui, text), NK_UI_TYPE_TITLE,
                     theme->paper);
@@ -107,9 +153,10 @@ PlayerUiAction player_ui_screen_remove(NkUi *ui, const PlayerUiRemoveModel *mode
                                     NK_UI_TYPE_BODY_S, theme->paper);
                     nk_ui_spacer(ui, (NkUiId)(FLOW_ID_ITEMS + 0x20u + (NkUiId)i),
                                  sizing_grow(), sizing_fixed(1.0f));
-                    scr_flow_bytes(size, sizeof(size), model->items[i].bytes);
                     nk_ui_text_role(ui, (NkUiId)(FLOW_ID_ITEMS + 0x30u + (NkUiId)i),
-                                    nk_ui_frame_text(ui, size), NK_UI_TYPE_DATA, theme->muted);
+                                    nk_ui_frame_text(ui, remove_size(size, model,
+                                                                     model->items[i].bytes)),
+                                    NK_UI_TYPE_DATA, theme->muted);
                     nk_ui_end_container(ui);
                 }
             }
@@ -123,8 +170,10 @@ PlayerUiAction player_ui_screen_remove(NkUi *ui, const PlayerUiRemoveModel *mode
         total += model->disc_copy_bytes;
     }
     if (shown > 0u || total > 0ull) {
+        /* The line keeps its place while the sizes are measured, so nothing moves. */
         scr_flow_bytes(size, sizeof(size), total);
-        (void)snprintf(text, sizeof(text), NK_UI_STR(REMOVE_FREED_SPACE_FORMAT), size);
+        if (model->measuring) (void)snprintf(text, sizeof(text), "%s", NK_UI_STR(REMOVE_MEASURING));
+        else (void)snprintf(text, sizeof(text), NK_UI_STR(REMOVE_FREED_SPACE_FORMAT), size);
         nk_ui_text_role(ui, FLOW_ID_TOTAL, nk_ui_caps(ui, text), NK_UI_TYPE_LABEL_S,
                         theme->warning);
     }
@@ -145,37 +194,41 @@ PlayerUiAction player_ui_screen_remove(NkUi *ui, const PlayerUiRemoveModel *mode
                    nk_ui_text_break(ui, text, &disc, inner), &disc);
     }
     if (model->has_saves) {
-        scr_flow_bytes(size, sizeof(size), model->saves_bytes);
         (void)snprintf(text, sizeof(text), NK_UI_STR(REMOVE_INCLUDE_SAVES_FORMAT),
-                       model->delete_saves ? FLOW_MARK_CHECK : "", size);
+                       model->delete_saves ? FLOW_MARK_CHECK : "");
         if (remove_choice_button(ui, PLAYER_UI_ID_REMOVE_SAVES, text, inner)) {
             result = action(PLAYER_UI_ACTION_REMOVE_TOGGLE_SAVES, model->title_index,
                             PLAYER_UI_PRIMARY_NONE);
         }
         nk_ui_text_role(ui, FLOW_ID_MESSAGE,
-                        model->delete_saves
-                            ? NK_UI_STR(REMOVE_DELETE_SAVES_NOTE)
-                            : NK_UI_STR(REMOVE_KEEP_SAVES_NOTE),
+                        remove_choice_note(ui, model, model->saves_bytes,
+                                           model->delete_saves
+                                               ? NK_UI_STR(REMOVE_DELETE_SAVES_NOTE)
+                                               : NK_UI_STR(REMOVE_KEEP_SAVES_NOTE)),
                         NK_UI_TYPE_BODY_S, model->delete_saves ? theme->error : theme->muted);
     } else if (!model->files_shared) {
         nk_ui_text_role(ui, FLOW_ID_MESSAGE, NK_UI_STR(REMOVE_NO_SAVES_NOTE), NK_UI_TYPE_BODY_S,
                         theme->muted);
     }
     if (model->has_disc_copy && !model->files_shared) {
-        scr_flow_bytes(size, sizeof(size), model->disc_copy_bytes);
         (void)snprintf(text, sizeof(text),
                        NK_UI_STR(REMOVE_INCLUDE_DISC_COPY_FORMAT),
-                       model->delete_disc_copy ? FLOW_MARK_CHECK : "", size);
+                       model->delete_disc_copy ? FLOW_MARK_CHECK : "");
         if (remove_choice_button(ui, PLAYER_UI_ID_REMOVE_DISC_COPY, text, inner)) {
             result = action(PLAYER_UI_ACTION_REMOVE_TOGGLE_DISC_COPY, model->title_index,
                             PLAYER_UI_PRIMARY_NONE);
         }
         nk_ui_text_role(ui, FLOW_ID_NOTICE,
-                        model->delete_disc_copy
-                            ? NK_UI_STR(REMOVE_DELETE_DISC_COPY_NOTE)
-                            : NK_UI_STR(REMOVE_KEEP_DISC_COPY_NOTE),
+                        remove_choice_note(ui, model, model->disc_copy_bytes,
+                                           model->delete_disc_copy
+                                               ? NK_UI_STR(REMOVE_DELETE_DISC_COPY_NOTE)
+                                               : NK_UI_STR(REMOVE_KEEP_DISC_COPY_NOTE)),
                         NK_UI_TYPE_BODY_S,
                         model->delete_disc_copy ? theme->error : theme->muted);
+    }
+    if (model->wait != NULL) {
+        nk_ui_text_role(ui, nk_ui_child_id(FLOW_ID_ACTIONS, 1u), model->wait, NK_UI_TYPE_BODY_S,
+                        theme->warning);
     }
     {
         NkUiLayout row = layout_make(NK_UI_LAYOUT_ROW, sizing_fit(), sizing_fit(),
@@ -185,7 +238,9 @@ PlayerUiAction player_ui_screen_remove(NkUi *ui, const PlayerUiRemoveModel *mode
                 result = action(PLAYER_UI_ACTION_BACK, model->title_index,
                                 PLAYER_UI_PRIMARY_NONE);
             }
-            if (nk_ui_button(ui, PLAYER_UI_ID_REMOVE_CONFIRM, NK_UI_STR(REMOVE_CONFIRM), NK_UI_BUTTON_DANGER)) {
+            if (nk_ui_button(ui, PLAYER_UI_ID_REMOVE_CONFIRM, NK_UI_STR(REMOVE_CONFIRM),
+                             NK_UI_BUTTON_DANGER |
+                                 (model->wait != NULL ? NK_UI_BUTTON_DISABLED : 0u))) {
                 unsigned also =
                     (model->delete_saves ? PLAYER_UI_REMOVE_ALSO_SAVES : 0u) |
                     (model->delete_disc_copy && model->has_disc_copy && !model->files_shared
@@ -206,7 +261,8 @@ PlayerUiAction player_ui_screen_remove(NkUi *ui, const PlayerUiRemoveModel *mode
    question Restore and a replacing Add ask first, which holds the card until it
    is answered (Cancel holds its focus). A game that runs keeps every change off.
    On a READY shared stick (#2744) it lists the game's saves there and asks before
-   adding a save whose name is not the game's. */
+   adding a save whose name is not the game's. A save the last run could not use
+   has Set this save aside, which asks first (#4850). */
 PlayerUiAction player_ui_screen_saves(NkUi *ui, const PlayerUiSavesModel *model) {
     static const NkUiPromptItem prompts[] = {
         {NK_UI_PROMPT_ACT_MOVE, NK_UI_STR(REMOVE_MOVE)}, {NK_UI_PROMPT_ACT_CONFIRM, NK_UI_STR(REMOVE_SELECT)},
@@ -245,10 +301,13 @@ PlayerUiAction player_ui_screen_saves(NkUi *ui, const PlayerUiSavesModel *model)
                        size);
     } else {
         (void)snprintf(text, sizeof(text), NK_UI_STR(REMOVE_SAVES_EMPTY_FORMAT),
-                       NK_UI_STR(REMOVE_SAVES_EMPTY));
+                       model->saves_unsure ? NK_UI_STR(REMOVE_SAVES_EMPTY_UNSURE)
+                                           : NK_UI_STR(REMOVE_SAVES_EMPTY));
     }
-    /* Saves that can't be used are not "no saves": units_problem says what is wrong. */
-    if (!model->unusable) {
+    /* With a problem reading them, or saves that can't be used, the line below says so: that is
+       not "no saves". */
+    if (!model->unusable && (model->has_saves || model->saves_part_unread ||
+                             model->units_problem == NULL || model->units_problem[0] == '\0')) {
         nk_ui_text_role(ui, FLOW_ID_LEAD, nk_ui_frame_text(ui, text), NK_UI_TYPE_BODY_S,
                         theme->muted);
     }
@@ -283,6 +342,12 @@ PlayerUiAction player_ui_screen_saves(NkUi *ui, const PlayerUiSavesModel *model)
                            safe_text(model->ask_name, NK_UI_STR(REMOVE_SAVES_OTHER_NAME_FALLBACK)));
             confirm = NK_UI_STR(REMOVE_SAVES_OTHER_NAME_ADD);
             note = NK_UI_STR(REMOVE_SAVES_OTHER_NAME_NOTE);
+            style = NK_UI_BUTTON_PRIMARY;
+        } else if (model->ask == PLAYER_UI_SAVES_ASK_ASIDE) {
+            (void)snprintf(text, sizeof(text), NK_UI_STR(REMOVE_SAVES_ASIDE_ASK_FORMAT),
+                           safe_text(model->ask_name, ""));
+            confirm = NK_UI_STR(REMOVE_SAVES_ASIDE_CONFIRM);
+            note = NK_UI_STR(REMOVE_SAVES_ASIDE_ASK_NOTE);
             style = NK_UI_BUTTON_PRIMARY;
         } else {
             (void)snprintf(text, sizeof(text), NK_UI_STR(REMOVE_SAVES_REPLACE_FORMAT),
@@ -357,6 +422,41 @@ PlayerUiAction player_ui_screen_saves(NkUi *ui, const PlayerUiSavesModel *model)
     if (model->bring_in_problem != NULL && model->bring_in_problem[0] != '\0') {
         nk_ui_text_role(ui, FLOW_ID_DETAILS, model->bring_in_problem, NK_UI_TYPE_BODY_S, theme->warning);
     }
+    /* The saves the last run could not use, each with its own button. */
+    if (model->refused != NULL && model->refused_count > 0u) {
+        const size_t refused = model->refused_count < PLAYER_UI_SAVES_UNIT_CAP
+                                   ? model->refused_count : PLAYER_UI_SAVES_UNIT_CAP;
+        nk_ui_text_role(ui, FLOW_ID_ASIDE,
+                        refused + model->refused_more == 1u
+                            ? NK_UI_STR(REMOVE_SAVES_ASIDE_NOTE)
+                            : NK_UI_STR(REMOVE_SAVES_ASIDE_NOTE_MANY),
+                        NK_UI_TYPE_BODY_S, theme->warning);
+        for (size_t i = 0u; i < refused; ++i) {
+            const NkUiId row = FLOW_ID_ASIDE + 4u * (NkUiId)(i + 1u);
+            NkUiLayout line = layout_make(NK_UI_LAYOUT_ROW, sizing_grow(), sizing_fit(),
+                                          NK_UI_SPACE_3);
+            line.align_y = NK_UI_ALIGN_CENTER;
+            if (nk_ui_begin_container(ui, row, &line, NULL)) {
+                nk_ui_text_role(ui, row + 1u, safe_text(model->refused[i], ""),
+                                NK_UI_TYPE_BODY_S, theme->paper);
+                nk_ui_spacer(ui, row + 2u, sizing_grow(), sizing_fixed(1.0f));
+                if (nk_ui_button(ui, (NkUiId)(PLAYER_UI_ID_SAVES_ASIDE_BASE + (NkUiId)i),
+                                 NK_UI_STR(REMOVE_SAVES_ASIDE),
+                                 NK_UI_BUTTON_SMALL | NK_UI_BUTTON_NOT_DEFAULT |
+                                     (blocked ? NK_UI_BUTTON_DISABLED : 0u))) {
+                    result = action(PLAYER_UI_ACTION_SAVES, model->title_index,
+                                    (PlayerUiPrimaryAction)(PLAYER_UI_SAVES_ASIDE_BASE + (int)i));
+                }
+                nk_ui_end_container(ui);
+            }
+        }
+        if (model->refused_more > 0u) {
+            (void)snprintf(text, sizeof(text), NK_UI_STR(REMOVE_SAVES_UNITS_MORE_FORMAT),
+                           (unsigned long)model->refused_more);
+            nk_ui_text_role(ui, FLOW_ID_ASIDE + 1u, nk_ui_frame_text(ui, text),
+                            NK_UI_TYPE_BODY_S, theme->muted);
+        }
+    }
     /* A READY shared stick: the game's saves there, then how many belong to no game. */
     if (model->units != NULL) {
         size_t units = model->unit_count < PLAYER_UI_SAVES_UNIT_CAP ? model->unit_count
@@ -372,7 +472,7 @@ PlayerUiAction player_ui_screen_saves(NkUi *ui, const PlayerUiSavesModel *model)
                             nk_ui_frame_text(ui, text), NK_UI_TYPE_BODY_S, theme->muted);
         }
     }
-    /* The game's kept copies from the first move, under a short heading. */
+    /* The game's kept copies, under a short heading. */
     if (model->kept != NULL && model->kept_count + model->kept_more > 0u) {
         size_t kept = model->kept_count < PLAYER_UI_SAVES_UNIT_CAP ? model->kept_count
                                                                    : PLAYER_UI_SAVES_UNIT_CAP;

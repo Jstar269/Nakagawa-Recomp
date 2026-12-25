@@ -7354,7 +7354,31 @@ static void test_memstick_claims_record(const char *base) {
            !strcmp(back.game_names[0], "NKSAVE") && back.path_count == 1u &&
            !strcmp(back.paths[0], "PSP/COMMON/a \"b\".bin"));
     nk_memstick_claims_free(&back);
+    /* A record without save folders says nothing of them, as before the list (#5918). */
+    assert(!strstr(text, "save_folders"));
     free(text);
+    assert(nk_memstick_claims_add_save_folder(&claims, "SLOT1", &added) == NK_MEMSTICK_CLAIMS_OK &&
+           added);
+    assert(nk_memstick_claims_add_save_folder(&claims, "slot1", &added) == NK_MEMSTICK_CLAIMS_OK &&
+           !added);
+    assert(nk_memstick_claims_add_save_folder(&claims, "a/b", &added) == NK_MEMSTICK_CLAIMS_INVALID &&
+           !added);
+    assert(nk_memstick_claims_format(&claims, &text, &length) == NK_MEMSTICK_CLAIMS_OK);
+    assert(nk_memstick_claims_parse(text, length, &back, NULL, 0u) == NK_MEMSTICK_CLAIMS_OK);
+    assert(back.game_name_count == 1u && back.path_count == 1u && back.save_folder_count == 1u &&
+           !strcmp(back.save_folders[0], "SLOT1"));
+    nk_memstick_claims_free(&back);
+    free(text);
+#define CLAIMS_WITH_SAVE_FOLDERS(value) \
+    "{\"schema_version\": 1, \"disc_id\": \"ULUS90001\", \"game_names\": [], \"paths\": [], " \
+    "\"save_folders\": " value "}"
+    assert(claims_fixture_parse(CLAIMS_WITH_SAVE_FOLDERS("[\"SLOT1\", \"SLOT10\"]")) ==
+           NK_MEMSTICK_CLAIMS_OK);
+    assert(claims_fixture_parse(CLAIMS_WITH_SAVE_FOLDERS("[\"SLOT1\", \"slot1\"]")) ==
+           NK_MEMSTICK_CLAIMS_DAMAGED);
+    assert(claims_fixture_parse(CLAIMS_WITH_SAVE_FOLDERS("[\"..\"]")) == NK_MEMSTICK_CLAIMS_DAMAGED);
+    assert(claims_fixture_parse(CLAIMS_WITH_SAVE_FOLDERS("\"SLOT1\"")) == NK_MEMSTICK_CLAIMS_DAMAGED);
+#undef CLAIMS_WITH_SAVE_FOLDERS
     assert(claims_fixture_parse("{\"schema_version\": 1, \"disc_id\": \"ULUS90001\", "
                                 "\"game_names\": [], \"paths\": [], \"later\": {\"x\": 1}}") ==
            NK_MEMSTICK_CLAIMS_OK);
@@ -7641,6 +7665,34 @@ static void test_memstick_ownership(const char *base) {
     assert(!owner_fixture_find(units.units, units.unit_count, "PSP/SAVEDATA/LATER001"));
     nk_memstick_game_units_free(&units);
 
+    /* #5945: a save brought in for Alpha that Beta already has there with the same bytes is used
+       by both. One that no game claims is only Alpha's to use, never to delete. */
+    static const char *const same[] = {"NKNAMEXYZ01", "STRAY00001"};
+    static const char *const same_text[] = {"beta's named save", "nobody's save"};
+    for (size_t i = 0; i < 2u; ++i) {
+        char relative[96], stick_unit[64];
+        snprintf(relative, sizeof(relative), "ULUS90001/PSP/SAVEDATA/%s/DATA.BIN", same[i]);
+        snprintf(stick_unit, sizeof(stick_unit), "PSP/SAVEDATA/%s", same[i]);
+        owner_fixture_file(saves, relative, same_text[i]);
+        assert(nk_memstick_savedata_bring_in_offer(saves, "ULUS90001", &offer) ==
+               NK_MEMSTICK_COLLISION_COPIED);
+        assert(!strcmp(offer.name, same[i]) && offer.decision == NK_MEMSTICK_PLAN_DEDUPLICATE);
+        assert(nk_memstick_savedata_bring_in(saves, "ULUS90001", &offer) ==
+               NK_MEMSTICK_COLLISION_COPIED);
+        assert(nk_memstick_read_game_units(saves, games, 3u, 0u, &units, error, sizeof(error)) ==
+               NK_MEMSTICK_OWNERSHIP_OK);
+        unit = owner_fixture_find(units.units, units.unit_count, stick_unit);
+        assert(unit && unit->rules == NK_MEMSTICK_RULE_SAME &&
+               unit->owner == (i == 0u ? NK_MEMSTICK_OWNER_SHARED : NK_MEMSTICK_OWNER_USED));
+        nk_memstick_game_units_free(&units);
+    }
+    assert(nk_memstick_read_game_units(saves, games, 3u, 1u, &units, error, sizeof(error)) ==
+           NK_MEMSTICK_OWNERSHIP_OK);
+    unit = owner_fixture_find(units.units, units.unit_count, "PSP/SAVEDATA/NKNAMEXYZ01");
+    assert(unit && unit->owner == NK_MEMSTICK_OWNER_SHARED);
+    assert(units.names_recorded && units.left_out_count == 0u);
+    nk_memstick_game_units_free(&units);
+
     /* A stick that is not READY, and input the reader refuses. */
     memstick_fixture_path(path, base, "memstick-ownership-none");
     assert(nk_platform_mkdir_p(path));
@@ -7655,6 +7707,122 @@ static void test_memstick_ownership(const char *base) {
 }
 
 #if !defined(_WIN32) && !defined(_WIN64)
+/* #5945: one odd entry does not hide every game's saves. It is left out by name, and it counts as
+   a game's when the rules say so; only an odd PSP/SAVEDATA still refuses the stick. */
+static void test_memstick_ownership_leaves_odd_entries_out(const char *base) {
+    puts("[LAUNCH_TEST] The ownership reader leaves odd entries out by name and reads the rest");
+    char saves[NK_MAX_PATH], path[NK_MAX_PATH], to[NK_MAX_PATH], error[512], file[NK_MAX_PATH];
+    memstick_fixture_path(saves, base, "memstick-ownership-odd");
+    (void)nk_platform_remove_tree(saves, NULL);
+    owner_fixture_file(saves, "ULUS90001/PSP/SAVEDATA/ULUS90001A/DATA.BIN", "alpha");
+    owner_fixture_file(saves, "ULES90002/PSP/SAVEDATA/ULES90002A/DATA.BIN", "beta");
+    owner_fixture_file(saves, "ULUS90001/PSP/MUSIC/A/B/OWN.CFG", "only the plan knows whose");
+    const NkMemstickPlanInput inputs[] = {{"ULES90002", "ULES90002"}, {"ULUS90001", "ULUS90001"}};
+    NkMemstickSavePlan plan;
+    NkMemstickPaths paths;
+    NkFileLock lock;
+    assert(nk_memstick_plan_legacy(saves, inputs, 2u, NULL, 0u, &plan));
+    assert(nk_memstick_layout_paths(saves, &paths));
+    assert(nk_platform_file_lock_acquire(&lock, paths.lock, 0u));
+    assert(nk_memstick_prepare_shared(saves, &plan, "test", error, sizeof(error)) ==
+           NK_MEMSTICK_SHARED_READY);
+    nk_platform_file_lock_release(&lock);
+    nk_memstick_save_plan_free(&plan);
+
+    owner_fixture_file(paths.stick, "notes.", "a name with a dot at its end");
+    owner_fixture_file(paths.stick, "bad\x01\xff.txt", "a name no screen can show");
+    memstick_fixture_path(path, paths.stick, "PSP/SAVEDATA/LINKED01");
+    assert(symlink(saves, path) == 0);
+    /* Two spellings of Beta's save, and a claimed file in a folder that is there twice. */
+    owner_fixture_file(paths.stick, "PSP/SAVEDATA/ULES90002B/DATA.BIN", "one");
+    owner_fixture_file(paths.stick, "PSP/SAVEDATA/ules90002b/DATA.BIN", "two");
+    owner_fixture_file(paths.stick, "PSP/COMMON/BETA.CFG", "one");
+    owner_fixture_file(paths.stick, "PSP/common/OTHER.CFG", "two");
+    NkMemstickClaims claims;
+    bool added;
+    assert(nk_memstick_claims_init(&claims, "ULES90002"));
+    assert(nk_memstick_claims_add_path(&claims, "PSP/COMMON/BETA.CFG", &added) ==
+           NK_MEMSTICK_CLAIMS_OK);
+    assert(nk_memstick_claims_file(saves, "ULES90002", file));
+    assert(nk_memstick_claims_write_file(file, &claims, NULL) == NK_MEMSTICK_CLAIMS_OK);
+    nk_memstick_claims_free(&claims);
+
+    const char *const alpha_slots[] = {"ULUS90001"};
+    const char *const beta_slots[] = {"ULES90002"};
+    const NkMemstickOwnerGame games[] = {
+        {"ULUS90001", "ULUS90001", alpha_slots, 1u, NULL, 0u},
+        {"ULES90002", "ULES90002", beta_slots, 1u, NULL, 0u},
+    };
+    NkMemstickGameUnits units;
+    assert(nk_memstick_read_game_units(saves, games, 2u, 0u, &units, error, sizeof(error)) ==
+           NK_MEMSTICK_OWNERSHIP_OK);
+    assert(units.unit_count == 2u &&
+           owner_fixture_find(units.units, units.unit_count, "PSP/SAVEDATA/ULUS90001A") &&
+           owner_fixture_find(units.units, units.unit_count, "PSP/MUSIC/A/B/OWN.CFG") &&
+           units.unclaimed_count == 0u && !units.names_recorded);
+    /* Alpha hears of the three no game owns, and not of Beta's. */
+    assert(units.left_out && units.left_out_count == 3u);
+    static const char *const nobodys[] = {"notes.", "bad??.txt", "PSP/SAVEDATA/LINKED01"};
+    for (size_t i = 0; i < 3u; ++i) {
+        const NkMemstickOwnedUnit *odd =
+            owner_fixture_find(units.left_out, units.left_out_count, nobodys[i]);
+        assert(odd && odd->rules == 0u && odd->owner == NK_MEMSTICK_OWNER_UNCLAIMED);
+    }
+    nk_memstick_game_units_free(&units);
+
+    assert(nk_memstick_read_game_units(saves, games, 2u, 1u, &units, error, sizeof(error)) ==
+           NK_MEMSTICK_OWNERSHIP_OK);
+    assert(units.unit_count == 1u && !strcmp(units.units[0].path, "PSP/SAVEDATA/ULES90002A"));
+    assert(units.left_out && units.left_out_count == 7u);
+    static const char *const betas[] = {"PSP/SAVEDATA/ULES90002B", "PSP/SAVEDATA/ules90002b",
+                                        "PSP/COMMON", "PSP/common"};
+    for (size_t i = 0; i < 4u; ++i) {
+        const NkMemstickOwnedUnit *odd =
+            owner_fixture_find(units.left_out, units.left_out_count, betas[i]);
+        assert(odd && odd->rules != 0u);
+    }
+    nk_memstick_game_units_free(&units);
+
+    /* A file only the first move's plan knows, in a folder that turns odd: by a link, or by a second
+       spelling, right above it or higher up. The folder is then Alpha's, and not Beta's. */
+    static const char *const above[] = {"PSP/MUSIC", "PSP/MUSIC/A/B"};
+    static const char *const twice[] = {"PSP/music/OTHER.CFG", "PSP/MUSIC/A/b/OTHER.CFG"};
+    for (size_t i = 0; i < 4u; ++i) {
+        const char *folder = above[i % 2u];
+        memstick_fixture_path(path, paths.stick, folder);
+        memstick_fixture_path(to, saves, "moved-folder");
+        if (i < 2u) assert(rename(path, to) == 0 && symlink(to, path) == 0);
+        else owner_fixture_file(paths.stick, twice[i % 2u], "another spelling");
+        for (size_t g = 0; g < 2u; ++g) {
+            assert(nk_memstick_read_game_units(saves, games, 2u, g, &units, error,
+                                               sizeof(error)) == NK_MEMSTICK_OWNERSHIP_OK);
+            assert(units.left_out);
+            const NkMemstickOwnedUnit *odd =
+                owner_fixture_find(units.left_out, units.left_out_count, folder);
+            assert(g == 0u ? odd && odd->rules == NK_MEMSTICK_RULE_PLAN &&
+                                 odd->owner == NK_MEMSTICK_OWNER_OWN
+                           : !odd);
+            nk_memstick_game_units_free(&units);
+        }
+        if (i < 2u) {
+            assert(unlink(path) == 0 && rename(to, path) == 0);
+        } else {
+            memstick_fixture_path(to, paths.stick, i == 2u ? "PSP/music" : "PSP/MUSIC/A/b");
+            assert(nk_platform_remove_tree(to, NULL));
+        }
+    }
+
+    /* PSP/SAVEDATA itself behind a link hides every save: still a refusal, and it names it. */
+    memstick_fixture_path(path, paths.stick, "PSP/SAVEDATA");
+    memstick_fixture_path(to, saves, "moved-away");
+    assert(rename(path, to) == 0 && symlink(to, path) == 0);
+    assert(nk_memstick_read_game_units(saves, games, 2u, 0u, &units, error, sizeof(error)) ==
+           NK_MEMSTICK_OWNERSHIP_STICK_UNREADABLE);
+    assert(strstr(error, "SAVES_STICK_UNREADABLE") && strstr(error, "PSP/SAVEDATA") &&
+           units.unit_count == 0u && units.left_out_count == 0u);
+    assert(unlink(path) == 0);
+}
+
 /* A stock-form folder name that is a link is not read, and it is not left out without
    a word either: the plan names it unreadable and the move does not begin. */
 static void test_memstick_stock_discovery_reports_a_linked_slot(const char *base) {
@@ -10195,6 +10363,7 @@ int main(int argc, char **argv) {
     test_memstick_kept_copy_for_two_folders(base);
     test_memstick_stock_plan_source_limit(base);
 #if !defined(_WIN32) && !defined(_WIN64)
+    test_memstick_ownership_leaves_odd_entries_out(base);
     test_memstick_stock_discovery_reports_a_linked_slot(base);
 #endif
 

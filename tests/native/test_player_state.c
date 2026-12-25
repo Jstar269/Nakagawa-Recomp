@@ -5074,6 +5074,7 @@ static void test_every_error_code_has_a_friendly_card(void) {
         "CLI_NOT_FOUND", "GAME_FILES_NOT_READY", "EXPERIMENTAL_LAUNCH_UNAVAILABLE",
         "EXPERIMENTAL_PROFILE_FAILED", "FACTORY_RESET_BUSY", "FACTORY_RESET_FAILED",
         "SAVES_ADD_FAILED", "SAVES_BACKUP_FAILED", "SAVES_PICKER_FAILED", "SAVES_RESTORE_FAILED",
+        "SAVES_SET_ASIDE_FAILED",
         "PACKAGE_BUILD_IN_PROGRESS", "PROCESS_SPAWN_FAILED", "DISC_NOT_PSP",
         "DISC_IMAGE_TRUNCATED", "PBP_PACKAGE_UNSUPPORTED", "PREREQUISITE_FETCH_START_FAILED",
         "PYTHON_BOOTSTRAP_FAILED", "DISK_FULL", "OFFLINE_OR_NETWORK_ERROR", "HASH_MISMATCH",
@@ -9736,6 +9737,10 @@ static void test_build_queue(PlayerApp *app, const char *user_root) {
     nk_ps_set_env("NAKAGAWA_TEST_PACKAGE_REBUILD_MODE", "failure");
     app->active_view = VIEW_LIBRARY;
     app->last_error.error_code[0] = '\0';
+    app->removal.running = true;                                   /* not while a game is removed (#5531) */
+    player_app_rebuild_queue_step(app);
+    assert(!app->build_session.is_building && queue->entries[0].state == PLAYER_REBUILD_PENDING);
+    app->removal.running = false;
     player_app_rebuild_queue_step(app);
     assert(app->build_session.is_building && app->active_view == VIEW_LIBRARY);
     assert(queue->entries[0].state == PLAYER_REBUILD_ACTIVE);
@@ -14435,6 +14440,14 @@ static PlayerApp *removal_test_app(const RemovalFixture *f, const char *disc) {
     return app;
 }
 
+/* The fixture's library file and the .bak its second save leaves, which a load falls back to. */
+static void removal_test_drop_library(const PlayerApp *app) {
+    char backup[NK_MAX_PATH + 8];
+    snprintf(backup, sizeof(backup), "%s.bak", app->library.library_path);
+    remove(backup);
+    remove(app->library.library_path);
+}
+
 /* The tree helpers behind Remove from library walk a deep tree without
    running out of stack, keep the named top-level child, and delete a link as
    itself, never what it points at. */
@@ -15965,8 +15978,9 @@ static void test_saves_refuse_a_stick_without_its_record(void) {
     assert(player_app_saves_place(&code) == PLAYER_SAVES_REFUSED);
     assert(code && strcmp(code, "SAVES_LAYOUT_RECORD_MISSING") == 0);
     assert(player_app_list_save_units(s.app, 0, NULL, 0u, &summary) == 0u);
-    assert(summary.place == PLAYER_SAVES_REFUSED && summary.record_missing &&
-           strcmp(summary.problem, code) == 0);
+    assert(summary.place == PLAYER_SAVES_REFUSED && summary.record_missing);
+    snprintf(error, sizeof(error), "%s: %.60s", code, sentence);
+    assert(strncmp(summary.problem, error, strlen(error)) == 0);
 
     assert(player_app_back_up_saves(s.app, 0, "20261223-100100", PLAYER_SAVE_BACKUP_MANUAL, made,
                                     sizeof(made), error, sizeof(error)) == PLAYER_SAVES_FAILED);
@@ -16105,8 +16119,8 @@ static void test_saves_on_a_ready_shared_stick(void) {
         /* #5029: a launch that finds an interrupted swap and cannot take the lock says so, the
            sentence ending where it ends ("... could not be opened."), with no space after it. */
         char marker[NK_MAX_PATH * 2];
-        static const char *const lock_io = "SAVES_LAYOUT_IO: the lock file of the shared Memory "
-                                           "Stick could not be opened.";
+        static const char *const lock_io = "The lock file of the shared Memory Stick could not be "
+                                           "opened.";
         PlayerLaunchWork *work = (PlayerLaunchWork *)calloc(1, sizeof(*work));
         assert(work);
         stick_test_path(marker, sizeof(marker), s.paths.saves, ".nakagawa-save-swap");
@@ -16118,6 +16132,8 @@ static void test_saves_on_a_ready_shared_stick(void) {
         if (strcmp(app->last_error.message, lock_io) != 0)
             fprintf(stderr, "lock I/O card: \"%s\"\n", app->last_error.message);
         assert(strcmp(app->last_error.message, lock_io) == 0);
+        /* #5918: the code is the details', not the start of the sentence. */
+        assert(strcmp(player_error_card_details(&app->last_error), "SAVES_LAYOUT_IO") == 0);
         assert(nk_remove_utf8(marker) == 0);
         free(work);
     }
@@ -16202,6 +16218,16 @@ static void test_saves_on_a_ready_shared_stick(void) {
     snprintf(relative, sizeof(relative), "%s/DATA.BIN", s.own);
     assert(stick_test_has_text(kept, relative, "changed own"));
     assert(stick_test_has_text(kept, "PSP/SAVEDATA/STRAY00001/DATA.BIN", "nobody's"));
+    /* #5918: the save whose name does not begin with the disc ID came from the game's own backup,
+       so it is the game's: the page lists it and the next backup holds it. Failing before: it
+       belonged to no game, and a restore of only such saves showed an empty page. */
+    assert(player_app_list_save_units(app, 0, units, 8u, &summary) == 4u &&
+           summary.unclaimed_count == 0u);
+    assert(player_app_list_save_units(app, 1, units, 8u, &summary) == 2u);
+    assert(player_app_back_up_saves(app, 0, "20261129-100250", PLAYER_SAVE_BACKUP_BEFORE_ADD, backup,
+                                    sizeof(backup), error, sizeof(error)) == PLAYER_SAVES_DONE);
+    assert(stick_test_zip_text(backup, "PSP/SAVEDATA/STRAY00001/DATA.BIN", "restored stray"));
+    assert(nk_remove_utf8(backup) == 0);
     assert(player_app_list_save_backups(app, 0, list, 16u, &total) == 3u);
     assert(list[0].kind == PLAYER_SAVE_BACKUP_BEFORE_RESTORE &&
            strcmp(list[0].stamp, "20261129-100200") == 0);
@@ -16249,9 +16275,9 @@ static void test_saves_on_a_ready_shared_stick(void) {
 
     /* Remove with saves: a backup of its units first, then only its own units go; the shared
        one, the other game's and the unclaimed ones stay, and the result says how many. */
-    assert(player_app_list_save_units(app, 0, units, 8u, &summary) == 3u &&
-           summary.unit_count == 3u && summary.shared_count == 1u &&
-           summary.unclaimed_count == 2u);
+    assert(player_app_list_save_units(app, 0, units, 8u, &summary) == 4u &&
+           summary.unit_count == 4u && summary.shared_count == 1u &&
+           summary.unclaimed_count == 1u);
 
     /* Another window added a game to the library file since this window read it: its saves
        on the stick were not counted, so Remove with saves refuses and deletes nothing. */
@@ -16285,15 +16311,15 @@ static void test_saves_on_a_ready_shared_stick(void) {
     assert(stick_test_missing(s.paths.stick, s.own) && stick_test_missing(s.paths.stick, s.own_new));
     assert(stick_test_has_text(s.paths.stick, "PSP/SAVEDATA/SHARED01/DATA.BIN", "shared"));
     assert(stick_test_has_text(s.paths.stick, "PSP/SAVEDATA/RMV01305DATA00/DATA.BIN", "other's"));
-    assert(stick_test_has_text(s.paths.stick, "PSP/SAVEDATA/STRAY00001/DATA.BIN",
-                               "restored stray"));
+    assert(stick_test_missing(s.paths.stick, "PSP/SAVEDATA/STRAY00001"));
     assert(stick_test_has_text(s.paths.stick, "PSP/SAVEDATA/FOREIGN001/DATA.BIN", "foreign"));
     {
         char stayed[256];
-        snprintf(stayed, sizeof(stayed), NK_UI_STR(REMOVE_SAVES_STICK_STAYED), 1ul, 2ul);
-        assert(strstr(app->library_notice, stayed) != NULL);
+        snprintf(stayed, sizeof(stayed), " %s %s", NK_UI_STR(REMOVE_SAVES_STICK_SHARED_ONE),
+                 NK_UI_STR(REMOVE_SAVES_STICK_UNCLAIMED_ONE));
+        assert(strstr(app->removed_notice, stayed) != NULL);
     }
-    /* The stick's before-remove backup holds the three units the title had there. */
+    /* The stick's before-remove backup holds the four units the title had there. */
     {
         StickTestFind find;
         size_t holding = 0u;
@@ -16309,7 +16335,7 @@ static void test_saves_on_a_ready_shared_stick(void) {
             assert(stick_test_zip_count(path, "PSP/SAVEDATA/SHARED01/") == 2u);
             assert(stick_test_zip_count(path, s.own) == 3u && stick_test_zip_count(path, s.own_new) == 2u);
             assert(stick_test_zip_count(path, "PSP/SAVEDATA/FOREIGN001") == 0u &&
-                   stick_test_zip_count(path, "PSP/SAVEDATA/STRAY00001") == 0u);
+                   stick_test_zip_count(path, "PSP/SAVEDATA/STRAY00001") == 2u);
         }
         assert(holding == 1u);
     }
@@ -16322,11 +16348,68 @@ static void test_saves_on_a_ready_shared_stick(void) {
 
 /* #3511: another game's own save stays even when there are no shared or unclaimed
    saves to report. Use a separate title for each case so its backups start empty. */
+/* #5918: a restore makes the saves it put back the game's by their whole names, and only those
+   that no other library game has. Failing before: the restored SLOT1 made SLOT10, which was never
+   the game's, the game's too, so Remove with saves deleted it; and a restored save whose name
+   begins with the other game's disc ID became a shared one, which the other game's Restore and
+   Remove then leave. */
+static void test_saves_restore_claims_only_what_it_restored(void) {
+    StickFixture s;
+    PlayerSaveUnit units[8];
+    PlayerSaveUnitSummary summary;
+    char source[NK_MAX_PATH * 2], crafted[NK_MAX_PATH * 2], kept[NK_MAX_PATH], backup[NK_MAX_PATH];
+    char error[NK_MAX_PATH * 2 + 512], expected[512];
+    static const char *const parts[] = {"PSP/SAVEDATA/SLOT1", "PSP/SAVEDATA/RMV01305DATA05"};
+    stick_fixture_make(&s, "SVC05918");
+    stick_test_file(s.paths.stick, "PSP/SAVEDATA/SLOT10/DATA.BIN", "never the game's");
+    removal_test_path(source, sizeof(source), native_test_get_root(), "stickc5918src", NULL, NULL);
+    stick_test_file(source, "PSP/SAVEDATA/SLOT1/DATA.BIN", "restored slot");
+    stick_test_file(source, "PSP/SAVEDATA/RMV01305DATA05/DATA.BIN", "restored other's");
+    stick_test_backup(&s, source, parts, 2u, "20261224-110000", crafted, sizeof(crafted));
+    assert(player_app_restore_saves(s.app, 0, crafted, "20261224-110100", kept, sizeof(kept), error,
+                                    sizeof(error)) == PLAYER_SAVES_DONE);
+    /* The page does not list the other game's, so the result says where it went. */
+    snprintf(expected, sizeof(expected), NK_UI_STR(ADAPTER_SAVES_RESTORE_OTHERS_FORMAT),
+             "RMV01305DATA05");
+    assert(strcmp(error, expected) == 0);
+    /* A name that also begins with SLOT1 and comes later is nobody's too. */
+    stick_test_file(s.paths.stick, "PSP/SAVEDATA/SLOT11/DATA.BIN", "later");
+    assert(player_app_list_save_units(s.app, 0, units, 8u, &summary) == 3u &&
+           summary.shared_count == 1u && summary.unclaimed_count == 3u);
+
+    /* The other game's own: its Back up and Restore take it, and only SHARED01 is shared. */
+    assert(player_app_list_save_units(s.app, 1, units, 8u, &summary) == 3u &&
+           summary.shared_count == 1u);
+    assert(player_app_back_up_saves(s.app, 1, "20261224-110200", PLAYER_SAVE_BACKUP_MANUAL, backup,
+                                    sizeof(backup), error, sizeof(error)) == PLAYER_SAVES_DONE);
+    stick_test_file(s.paths.stick, "PSP/SAVEDATA/RMV01305DATA05/DATA.BIN", "changed");
+    assert(player_app_restore_saves(s.app, 1, backup, "20261224-110300", kept, sizeof(kept), error,
+                                    sizeof(error)) == PLAYER_SAVES_DONE);
+    assert(strstr(error, "SHARED01") && !strstr(error, "RMV01305DATA05"));
+    assert(stick_test_has_text(s.paths.stick, "PSP/SAVEDATA/RMV01305DATA05/DATA.BIN",
+                               "restored other's"));
+
+    /* Remove with saves takes the restored save and none of the others. */
+    const bool removed = player_app_remove_game_and_data(s.app, 0, PLAYER_REMOVE_ALSO_SAVES, error,
+                                                         sizeof(error));
+    if (!removed) fprintf(stderr, "remove: %s\n", error);
+    assert(removed);
+    assert(stick_test_missing(s.paths.stick, "PSP/SAVEDATA/SLOT1"));
+    assert(stick_test_has_text(s.paths.stick, "PSP/SAVEDATA/SLOT10/DATA.BIN", "never the game's"));
+    assert(stick_test_has_text(s.paths.stick, "PSP/SAVEDATA/SLOT11/DATA.BIN", "later"));
+    assert(stick_test_has_text(s.paths.stick, "PSP/SAVEDATA/RMV01305DATA05/DATA.BIN",
+                               "restored other's"));
+    (void)nk_platform_remove_tree(source, NULL);
+    stick_fixture_free(&s);
+    puts("[PLAYER_STATE_TEST] a restore claims only the saves it put back PASS");
+}
+
 static void test_remove_stick_notice(const char *disc, bool shared, bool unclaimed) {
     StickFixture s;
     PlayerSaveUnit units[2];
     PlayerSaveUnitSummary summary;
     char path[NK_MAX_PATH * 3], error[NK_MAX_PATH * 2 + 512], own_data[64];
+    char title[NK_MAX_TITLE_LEN];
     StickTestFind backup = {.text = "-before-remove"};
     stick_fixture_make(&s, disc);
     snprintf(own_data, sizeof(own_data), "%s/DATA.BIN", s.own);
@@ -16342,6 +16425,8 @@ static void test_remove_stick_notice(const char *disc, bool shared, bool unclaim
     assert(player_app_list_save_units(s.app, 0, units, 2u, &summary) == (shared ? 2u : 1u));
     assert(summary.place == PLAYER_SAVES_SHARED_STICK && !summary.problem[0] &&
            summary.shared_count == (size_t)shared && summary.unclaimed_count == (size_t)unclaimed);
+    snprintf(title, sizeof(title), "%s", s.app->games[0].title_name);
+    snprintf(s.app->library_notice, sizeof(s.app->library_notice), "a problem with the library");
     assert(player_app_remove_game_and_data(s.app, 0, PLAYER_REMOVE_ALSO_SAVES, error,
                                            sizeof(error)));
     assert(s.app->game_count == 1 && stick_test_missing(s.paths.stick, s.own));
@@ -16358,17 +16443,220 @@ static void test_remove_stick_notice(const char *disc, bool shared, bool unclaim
         if (stick_test_zip_text(path, own_data, "own new")) backed_up = true;
     }
     assert(backed_up);
-    assert(error[0] && strcmp(s.app->library_notice, error) == 0);
-    if (shared || unclaimed) {
-        char expected[sizeof(s.app->library_notice)];
-        snprintf(expected, sizeof(expected), NK_UI_STR(REMOVE_SAVES_STICK_STAYED),
-                 (unsigned long)shared, (unsigned long)unclaimed);
-        assert(strcmp(error, expected) == 0);
-    } else {
-        assert(strcmp(error, NK_UI_STR(REMOVE_SAVES_STICK_DONE)) == 0);
-    }
+    char expected[sizeof(s.app->removed_notice)];
+    int length = snprintf(expected, sizeof(expected), NK_UI_STR(REMOVE_SAVES_STICK_DONE_FORMAT),
+                          title);
+    snprintf(expected + length, sizeof(expected) - (size_t)length, "%s%s%s%s", shared ? " " : "",
+             shared ? NK_UI_STR(REMOVE_SAVES_STICK_SHARED_ONE) : "", unclaimed ? " " : "",
+             unclaimed ? NK_UI_STR(REMOVE_SAVES_STICK_UNCLAIMED_ONE) : "");
+    assert(strcmp(error, expected) == 0 && strcmp(s.app->removed_notice, expected) == 0);
+    /* #5918: it goes away as the other short notes do, and a problem with the library file that
+       was there before is still said. Failing before: "Removed." took the place of that problem
+       and stayed until the next start. */
+    assert(strcmp(s.app->library_notice, "a problem with the library") == 0);
+    player_app_set_view(s.app, VIEW_LIBRARY);
+    player_app_set_view(s.app, VIEW_SETTINGS);
+    player_app_set_view(s.app, VIEW_LIBRARY);
+    assert(s.app->removed_notice[0] == '\0' && s.app->library_notice[0] != '\0');
     stick_fixture_free(&s);
 }
+
+/* A backup of game `index` on the shared stick, which must succeed: its path in `out`. */
+static void stick_test_back_up(PlayerApp *app, int index, const char *stamp, char *out,
+                               size_t out_size) {
+    char error[NK_MAX_PATH * 2 + 512] = "";
+    PlayerSavesResult result = player_app_back_up_saves(
+        app, index, stamp, PLAYER_SAVE_BACKUP_MANUAL, out, out_size, error, sizeof(error));
+    if (result != PLAYER_SAVES_DONE) fprintf(stderr, "backup %s: %s\n", stamp, error);
+    assert(result == PLAYER_SAVES_DONE);
+}
+
+/* #5945: every save a game made is in its backup, or the page says that it can't know, and
+   removing one game never deletes a save another one uses.
+   Failing before: the brought-in save was only the second game's, so it was missing from the
+   first game's backup and went with the second; and nothing said that saves are unaccounted for. */
+static void test_saves_two_games_use_and_unrecorded_ones(void) {
+    StickFixture s;
+    PlayerSaveUnitSummary summary;
+    NkMemstickPlanUnit offer;
+    char error[NK_MAX_PATH * 2 + 512];
+    char backup[NK_MAX_PATH];
+    stick_fixture_make(&s, "SVO05945");
+    /* The first game has no claims record, as a build of v0.0.4 leaves it: STRAY00001 may be its. */
+    assert(player_app_list_save_units(s.app, 0, NULL, 0u, &summary) == 0u);
+    assert(!summary.problem[0] && summary.unclaimed_count == 1u && summary.unsure_count == 1u);
+    /* A plain file there is no save, so it is not one that may be the game's. */
+    stick_test_file(s.paths.stick, "PSP/SAVEDATA/desktop.ini", "a desktop's own file");
+    (void)player_app_list_save_units(s.app, 0, NULL, 0u, &summary);
+    assert(summary.unclaimed_count == 2u && summary.unsure_count == 1u);
+    {
+        char desktop[NK_MAX_PATH * 3];
+        stick_test_path(desktop, sizeof(desktop), s.paths.stick, "PSP/SAVEDATA/desktop.ini");
+        assert(nk_remove_utf8(desktop) == 0);
+    }
+    /* With a record that names a save, the others are not its. A record of files alone says
+       nothing about saves. */
+    {
+        NkMemstickClaims claims;
+        char file[NK_MAX_PATH];
+        bool added = false;
+        assert(nk_memstick_claims_init(&claims, "SVO05945") &&
+               nk_memstick_claims_file(s.paths.saves, "SVO05945", file));
+        assert(nk_memstick_claims_add_path(&claims, "PSP/COMMON/SVO.CFG", &added) ==
+               NK_MEMSTICK_CLAIMS_OK);
+        assert(nk_memstick_claims_write_file(file, &claims, NULL) == NK_MEMSTICK_CLAIMS_OK);
+        (void)player_app_list_save_units(s.app, 0, NULL, 0u, &summary);
+        assert(summary.unsure_count == 1u);
+        assert(nk_memstick_claims_add_game_name(&claims, "SVONAME", &added) ==
+               NK_MEMSTICK_CLAIMS_OK);
+        assert(nk_memstick_claims_write_file(file, &claims, NULL) == NK_MEMSTICK_CLAIMS_OK);
+        (void)player_app_list_save_units(s.app, 0, NULL, 0u, &summary);
+        assert(summary.unsure_count == 0u && summary.unclaimed_count == 1u);
+        nk_memstick_claims_free(&claims);
+    }
+    /* Its old folder gets the save the second game already has on the stick, and Bring in finds
+       the same bytes there. */
+    stick_test_file(s.f.saves, "PSP/SAVEDATA/RMV01305DATA00/DATA.BIN", "other's");
+    assert(player_app_bring_in_offer(s.app, 0, &offer) == NK_MEMSTICK_COLLISION_COPIED);
+    assert(strcmp(offer.name, "RMV01305DATA00") == 0 &&
+           offer.decision == NK_MEMSTICK_PLAN_DEDUPLICATE);
+    assert(player_app_bring_in(s.app, 0, &offer) == NK_MEMSTICK_COLLISION_COPIED);
+    stick_test_back_up(s.app, 0, "20261223-100000", backup, sizeof(backup));
+    assert(stick_test_zip_text(backup, "PSP/SAVEDATA/RMV01305DATA00/DATA.BIN", "other's"));
+    stick_test_back_up(s.app, 1, "20261223-100000", backup, sizeof(backup));
+    assert(stick_test_zip_text(backup, "PSP/SAVEDATA/RMV01305DATA00/DATA.BIN", "other's"));
+    /* Removing the second game with its saves leaves the one the first game uses. */
+    assert(player_app_remove_game_and_data(s.app, 1, PLAYER_REMOVE_ALSO_SAVES, error,
+                                           sizeof(error)));
+    assert(s.app->game_count == 1);
+    assert(stick_test_has_text(s.paths.stick, "PSP/SAVEDATA/RMV01305DATA00/DATA.BIN", "other's"));
+    stick_test_back_up(s.app, 0, "20261223-100100", backup, sizeof(backup));
+    assert(stick_test_zip_text(backup, "PSP/SAVEDATA/RMV01305DATA00/DATA.BIN", "other's"));
+    /* Now only the first game uses it: a restore puts its backup back, the replaced one kept. */
+    char kept[NK_MAX_PATH];
+    stick_test_file(s.paths.stick, "PSP/SAVEDATA/RMV01305DATA00/DATA.BIN", "played on");
+    error[0] = '\0';
+    assert(player_app_restore_saves(s.app, 0, backup, "20261223-100200", kept, sizeof(kept),
+                                    error, sizeof(error)) == PLAYER_SAVES_DONE);
+    assert(!strstr(error, "RMV01305DATA00") && kept[0]);
+    assert(stick_test_has_text(s.paths.stick, "PSP/SAVEDATA/RMV01305DATA00/DATA.BIN", "other's"));
+    assert(stick_test_has_text(kept, "PSP/SAVEDATA/RMV01305DATA00/DATA.BIN", "played on"));
+    /* It did not put the save there, so its removal keeps it too. */
+    assert(player_app_remove_game_and_data(s.app, 0, PLAYER_REMOVE_ALSO_SAVES, error,
+                                           sizeof(error)));
+    assert(stick_test_missing(s.paths.stick, s.own));
+    assert(stick_test_has_text(s.paths.stick, "PSP/SAVEDATA/RMV01305DATA00/DATA.BIN", "other's"));
+    stick_fixture_free(&s);
+    printf("PASS: saves: a save two games use is in both backups and stays, and unrecorded saves "
+           "are counted as unsure\n");
+}
+
+#if !defined(_WIN32) && !defined(_WIN64)
+/* #5945: a link and a name with a dot at its end leave every game's saves working and are named;
+   only the game whose own save is the odd one is refused, by that name.
+   Failing before: each action of every game refused with SAVES_STICK_UNREADABLE and no name.
+   POSIX only: Windows makes neither such a name nor, without rights, a link. */
+static void test_saves_odd_stick_entry(void) {
+    StickFixture s;
+    PlayerSaveUnitSummary summary;
+    char error[NK_MAX_PATH * 2 + 512];
+    char backup[NK_MAX_PATH], kept[NK_MAX_PATH], added[72];
+    char pick[NK_MAX_PATH * 2], link_path[NK_MAX_PATH * 3], own_data[64];
+    stick_fixture_make(&s, "SVN05945");
+    snprintf(own_data, sizeof(own_data), "%s/DATA.BIN", s.own);
+    stick_test_file(s.paths.stick, "notes.", "a note");
+    stick_test_path(link_path, sizeof(link_path), s.paths.stick, "PSP/SAVEDATA/LINKED01");
+    assert(symlink(s.f.saves, link_path) == 0);
+
+    assert(player_app_list_save_units(s.app, 0, NULL, 0u, &summary) == 0u);
+    assert(!summary.problem[0] && summary.unit_count == 2u && summary.left_out_count == 2u &&
+           !summary.left_out_own && summary.left_out[0]);
+    /* Back up, Restore and Add a save work, and the log names the entry once. */
+    size_t named = dev_log_count(s.app, "SAVES_ENTRY_LEFT_OUT");
+    stick_test_back_up(s.app, 0, "20261223-110000", backup, sizeof(backup));
+    assert(stick_test_zip_text(backup, own_data, "own old") &&
+           stick_test_zip_count(backup, "PSP/SAVEDATA/SHARED01/") == 2u &&
+           stick_test_zip_count(backup, "notes.") == 0u &&
+           stick_test_zip_count(backup, "PSP/SAVEDATA/LINKED01") == 0u);
+    stick_test_file(s.paths.stick, own_data, "changed");
+    assert(player_app_restore_saves(s.app, 0, backup, "20261223-110100", kept, sizeof(kept),
+                                    error, sizeof(error)) == PLAYER_SAVES_DONE);
+    assert(stick_test_has_text(s.paths.stick, own_data, "own old"));
+    removal_test_path(pick, sizeof(pick), native_test_get_root(), "pick5945", NULL, NULL);
+    stick_test_file(pick, "SVN05945NEW0/PARAM.SFO", "PSF added");
+    stick_test_path(pick, sizeof(pick), native_test_get_root(), "pick5945/SVN05945NEW0");
+    assert(player_app_add_save(s.app, 0, pick, false, false, "20261223-110200", added,
+                               sizeof(added), error, sizeof(error)) == PLAYER_SAVES_DONE);
+    assert(stick_test_has_text(s.paths.stick, "PSP/SAVEDATA/SVN05945NEW0/PARAM.SFO", "PSF added"));
+    assert(dev_log_count(s.app, "SAVES_ENTRY_LEFT_OUT") == named + 1u);
+
+    /* Onto a name that is a link itself, Add a save and Restore refuse by name and leave the link
+       and what it leads to alone. */
+    stick_test_path(pick, sizeof(pick), native_test_get_root(), "pick5945/LINKED01");
+    stick_test_file(pick, "PARAM.SFO", "PSF onto a link");
+    assert(player_app_add_save(s.app, 0, pick, true, true, "20261223-110210", added,
+                               sizeof(added), error, sizeof(error)) == PLAYER_SAVES_FAILED);
+    assert(strstr(error, "No save was added.") != NULL);
+    {
+        const char *const unit = "PSP/SAVEDATA/LINKED01";
+        char source[NK_MAX_PATH * 2], crafted[NK_MAX_PATH * 2];
+        removal_test_path(source, sizeof(source), native_test_get_root(), "src5945", NULL, NULL);
+        stick_test_file(source, "PSP/SAVEDATA/LINKED01/DATA.BIN", "from a backup");
+        stick_test_backup(&s, source, &unit, 1u, "20261223-110220", crafted, sizeof(crafted));
+        assert(player_app_restore_saves(s.app, 0, crafted, "20261223-110230", kept, sizeof(kept),
+                                        error, sizeof(error)) == PLAYER_SAVES_FAILED);
+        assert(strstr(error, unit) != NULL);
+        (void)nk_platform_remove_tree(source, NULL);
+    }
+    assert(nk_platform_path_missing(s.f.saves) == false &&
+           stick_test_missing(s.f.saves, "PARAM.SFO") && stick_test_missing(s.f.saves, "DATA.BIN"));
+
+    /* A second spelling of one of its saves: the first game is refused by name and nothing of it
+       goes, and the other game still backs up. */
+    stick_test_file(s.paths.stick, "PSP/SAVEDATA/svn05945new0/PARAM.SFO", "PSF twice");
+    (void)player_app_list_save_units(s.app, 0, NULL, 0u, &summary);
+    assert(!summary.problem[0] && summary.left_out_own &&
+           nk_ascii_casecmp(summary.left_out, "PSP/SAVEDATA/SVN05945NEW0") == 0);
+    assert(player_app_back_up_saves(s.app, 0, "20261223-110300", PLAYER_SAVE_BACKUP_MANUAL,
+                                    backup, sizeof(backup), error, sizeof(error)) ==
+           PLAYER_SAVES_FAILED);
+    assert(strstr(error, summary.left_out) != NULL);
+    assert(!player_app_remove_game_and_data(s.app, 0, PLAYER_REMOVE_ALSO_SAVES, error,
+                                            sizeof(error)));
+    assert(strstr(error, summary.left_out) != NULL && s.app->game_count == 2);
+    assert(stick_test_has_text(s.paths.stick, own_data, "own old"));
+    stick_test_back_up(s.app, 1, "20261223-110300", backup, sizeof(backup));
+    assert(stick_test_zip_text(backup, "PSP/SAVEDATA/RMV01305DATA00/DATA.BIN", "other's"));
+    stick_test_path(link_path, sizeof(link_path), s.paths.stick, "PSP/SAVEDATA/svn05945new0");
+    assert(nk_platform_remove_tree(link_path, NULL));
+
+    /* A link inside a save: that game is refused with the link's own name. */
+    char inside[80];
+    snprintf(inside, sizeof(inside), "%s/LINK.BIN", s.own);
+    stick_test_path(link_path, sizeof(link_path), s.paths.stick, inside);
+    assert(symlink(s.f.saves, link_path) == 0);
+    assert(player_app_back_up_saves(s.app, 0, "20261223-110400", PLAYER_SAVE_BACKUP_MANUAL,
+                                    backup, sizeof(backup), error, sizeof(error)) ==
+           PLAYER_SAVES_FAILED);
+    assert(strstr(error, inside) != NULL);
+    stick_test_back_up(s.app, 1, "20261223-110400", backup, sizeof(backup));
+    assert(nk_remove_utf8(link_path) == 0);
+
+    /* Remove with saves works again and leaves what it does not know. */
+    assert(player_app_remove_game_and_data(s.app, 0, PLAYER_REMOVE_ALSO_SAVES, error,
+                                           sizeof(error)));
+    assert(stick_test_missing(s.paths.stick, s.own) &&
+           stick_test_missing(s.paths.stick, "PSP/SAVEDATA/SVN05945NEW0"));
+    assert(stick_test_has_text(s.paths.stick, "notes.", "a note"));
+    assert(!stick_test_missing(s.paths.stick, "PSP/SAVEDATA/LINKED01"));
+    assert(stick_test_has_text(s.paths.stick, "PSP/SAVEDATA/SHARED01/DATA.BIN", "shared"));
+    removal_test_path(pick, sizeof(pick), native_test_get_root(), "pick5945", NULL, NULL);
+    (void)nk_platform_remove_tree(pick, NULL);
+    stick_fixture_free(&s);
+    printf("PASS: saves: an odd entry on the shared stick is named and left out, and only its own "
+           "game is refused\n");
+}
+#endif
 
 /* #2744: while the saves are being moved (MOVING), Back up and Open save folder still use the
    old folder, and Restore, Add a save and Remove with saves refuse by name; a damaged record
@@ -16476,8 +16764,23 @@ static void test_saves_refuse_while_the_stick_is_moving(void) {
     assert(strcmp(folder, f.saves) == 0);
     assert(player_app_restore_saves(app, 0, backup, "20261129-120100", kept, sizeof(kept), error,
                                     sizeof(error)) == PLAYER_SAVES_FAILED);
-    assert(strstr(error, "SAVES_NOT_MOVED: the saves are being moved to the shared Memory Stick") !=
-           NULL);
+    /* #5918: nobody holds the stick lock, so nothing is moving: a start finishes the move.
+       Failing before: "The saves are being moved. Try again when the move is done." */
+    assert(strcmp(error, "SAVES_NOT_MOVED: " NK_UI_STR(ADAPTER_SAVES_MOVE_STOPPED)
+                         " Nothing was restored.") == 0);
+    {
+        NkFileLock mover;
+        assert(nk_platform_file_lock_acquire(&mover, paths.lock, 0u));
+        assert(player_app_restore_saves(app, 0, backup, "20261129-120150", kept, sizeof(kept),
+                                        error, sizeof(error)) == PLAYER_SAVES_FAILED);
+        assert(strcmp(error, "SAVES_NOT_MOVED: " NK_UI_STR(ADAPTER_SAVES_MOVING)
+                             " Nothing was restored.") == 0);
+        nk_platform_file_lock_release(&mover);
+        assert(player_app_restore_saves(app, 0, backup, "20261129-120160", kept, sizeof(kept),
+                                        error, sizeof(error)) == PLAYER_SAVES_FAILED);
+        assert(strstr(error, NK_UI_STR(ADAPTER_SAVES_MOVE_STOPPED)) != NULL);
+        if (!nk_platform_path_missing(paths.lock)) assert(nk_remove_utf8(paths.lock) == 0);
+    }
     removal_test_path(pick, sizeof(pick), native_test_get_root(), "pickm2744", "SAVEDATA",
                       "SVM02744DATA09");
     assert(nk_platform_mkdir_p(pick));
@@ -16500,6 +16803,26 @@ static void test_saves_refuse_while_the_stick_is_moving(void) {
     assert(!player_app_open_save_folder_path(app, 0, folder, sizeof(folder), error,
                                              sizeof(error)));
     assert(strstr(error, code) != NULL);
+    /* #5918: the card and the page say the sentence; the code is the card's details. */
+    {
+        char named[48];
+        const char *sentence = player_saves_error_split(error, named, sizeof(named));
+        assert(strcmp(named, code) == 0 &&
+               strcmp(sentence, "The record of the shared Memory Stick (nakagawa-saves.json) is "
+                                "damaged. The save folder was not opened.") == 0);
+        player_app_set_saves_error(app, "FOLDER_OPEN_FAILED", "title", error, "Back", VIEW_LIBRARY);
+        assert(strcmp(app->last_error.message, sentence) == 0 &&
+               strcmp(player_error_card_details(&app->last_error), code) == 0);
+        player_app_set_view(app, VIEW_LIBRARY);
+        assert(strcmp(player_saves_error_split("PSP/SAVEDATA: gone.", named, sizeof(named)),
+                      "PSP/SAVEDATA: gone.") == 0 && named[0] == '\0');
+        /* A word in capitals is no code: every code has a '_'. */
+        assert(strcmp(player_saves_error_split("PSP: gone.", named, sizeof(named)),
+                      "PSP: gone.") == 0 && named[0] == '\0');
+        assert(player_app_list_save_units(app, 0, NULL, 0u, &summary) == 0u &&
+               strcmp(player_saves_error_split(summary.problem, named, sizeof(named)),
+                      "The record of the shared Memory Stick (nakagawa-saves.json) is damaged.") == 0);
+    }
 
     assert(nk_remove_utf8(paths.record) == 0);
     assert(nk_platform_path_missing(paths.record) && nk_platform_path_missing(paths.stick) &&
@@ -16641,7 +16964,10 @@ static void test_saves_interrupted_swaps(void) {
             assert(nk_platform_file_lock_acquire(&other, s.paths.lock, 0u));
             assert(player_app_list_save_units(s.app, 0, NULL, 0u, &summary) == 0u);
             assert(summary.place == PLAYER_SAVES_REFUSED);
-            assert(strstr(summary.problem, "STICK_IN_USE") != NULL);
+            char code[48];
+            assert(strncmp(player_saves_error_split(summary.problem, code, sizeof(code)),
+                           "The shared Memory Stick is in use", 33u) == 0 &&
+                   strcmp(code, "STICK_IN_USE") == 0);
             assert(summary.problem_kind == PLAYER_SAVE_UNITS_PROBLEM_OTHER);
             assert(summary.recovery_path[0] == '\0');
             nk_platform_file_lock_release(&other);
@@ -16690,6 +17016,296 @@ static void test_saves_interrupted_swaps(void) {
     assert(failed == 0u);
 }
 
+/* The end of a run of games[0] whose save recovery refused `names`: the boot events the runtime
+   writes, read as the player reads them when the game stops. `root` is the Memory Stick the run
+   used; shared says it was the shared one. */
+static void aside_test_run(StickFixture *s, bool shared, const char *root,
+                           const char *const *names, size_t count) {
+    PlayerApp *app = s->app;
+    NkLaunchSession *session = &app->launch_session;
+    char events[NK_MAX_PATH];
+    removal_test_path(events, sizeof(events), native_test_get_root(), "aside-events.txt", NULL, NULL);
+    FILE *f = nk_fopen_utf8(events, "wb");
+    assert(f && fputs("BOOT_EVENT phase=first_frame source=gpu presented=1 t_ns=100\n", f) >= 0);
+    for (size_t i = 0u; i < count; ++i)
+        assert(fprintf(f, "BOOT_EVENT phase=savedata_recovery_refused save=%s refused=%lu\n",
+                       names[i], (unsigned long)i + 1ul) > 0);
+    assert(fclose(f) == 0);
+    memset(session, 0, sizeof(*session));
+    snprintf(session->disc_id, sizeof(session->disc_id), "%s", app->games[0].disc_id);
+    snprintf(session->memstick_root, sizeof(session->memstick_root), "%s", root);
+    if (shared)
+        snprintf(session->shared_stick_saves, sizeof(session->shared_stick_saves), "%s",
+                 s->paths.saves);
+    snprintf(session->boot_event_file_path, sizeof(session->boot_event_file_path), "%s", events);
+    snprintf(app->boot_event_file_path, sizeof(app->boot_event_file_path), "%s", events);
+    app->boot_event_read_offset = 0u;
+    app->is_game_running = true;
+    player_app_stop_game(app);
+    assert(!app->is_game_running);
+}
+
+static bool aside_test_whole(const char *folder, const char *text) {
+    return stick_test_has_text(folder, "PARAM.SFO", "PSF broken") &&
+           stick_test_has_text(folder, "DATA.BIN", text) &&
+           stick_test_has_text(folder, ".nakagawa-prev-DATA.BIN", "previous") &&
+           saves_test_entries_containing(folder, "") == 3u;
+}
+
+static void aside_test_make(const char *folder, const char *text) {
+    stick_test_file(folder, "PARAM.SFO", "PSF broken");
+    stick_test_file(folder, "DATA.BIN", text);
+    stick_test_file(folder, ".nakagawa-prev-DATA.BIN", "previous");
+}
+
+/* #4850: Set this save aside, on the shared stick and in a game's own folder. A save the last run
+   refused is offered; an ordinary one, a shared one, a gone one, a restored one and one from a run
+   that used another Memory Stick are not. It moves whole and unchanged under a name nothing has,
+   the game can make a new save in its place, and it is listed with the kept copies. Stopped at
+   any step, the save is whole in one of the two places, and only there.
+
+   MUTANT: player_app_publish_save_refusals does not remember the names -- nothing is offered.
+   MUTANT: a finished restore does not settle them -- a restored save is offered.
+   MUTANT: player_swap_live does not know "-aside-" -- no move starts.
+   MUTANT: a run that refuses nothing leaves the library's notice -- it names a save that works.
+   MUTANT: a save that a waiting swap moved is forgotten -- it is not offered once it is back.
+   MUTANT: player_swap_is_for does not know "-aside-" -- the page names no old folder.
+   MUTANT: a refused save's place (on_stick) is ignored -- the stick's save of that name is offered.
+   MUTANT: a name with a '/' is remembered. */
+static void test_saves_set_aside(void) {
+    for (int shared = 1; shared >= 0; --shared) {
+        StickFixture s = {0};
+        char root[NK_MAX_PATH], store[NK_MAX_PATH], live[2][NK_MAX_PATH * 2], plain[NK_MAX_PATH * 2];
+        char marker[NK_MAX_PATH], taken[NK_MAX_PATH * 2], kept[NK_MAX_PATH * 2], error[NK_MAX_PATH * 2];
+        char backup[NK_MAX_PATH], other[NK_MAX_PATH];
+        char names[4][NK_SAVEDATA_EVENT_NAME_MAX];
+        char copies[4][NK_MAX_PATH];
+        size_t total = 9u;
+        static const char *const refused[] = {"SVE04850DATA00", "SVE04850DATA01", "SHARED01"};
+        if (shared) {
+            stick_fixture_make(&s, "SVE04850");
+            snprintf(root, sizeof(root), "%s", s.paths.stick);
+            snprintf(store, sizeof(store), "%s", s.paths.kept_copies);
+        } else {
+            removal_fixture_make(&s.f, "SVE04850");
+            s.app = removal_test_app(&s.f, "SVE04850");
+            assert(nk_memstick_layout_paths(s.f.saves_root, &s.paths));
+            snprintf(root, sizeof(root), "%s", s.f.saves);
+            snprintf(store, sizeof(store), "%s", s.f.saves_root);
+        }
+        PlayerApp *app = s.app;
+        stick_test_path(live[0], sizeof(live[0]), root, "PSP/SAVEDATA/SVE04850DATA00");
+        stick_test_path(live[1], sizeof(live[1]), root, "PSP/SAVEDATA/SVE04850DATA01");
+        stick_test_path(plain, sizeof(plain), root, "PSP/SAVEDATA/SVE04850DATA02");
+        stick_test_path(marker, sizeof(marker), s.f.saves_root, ".nakagawa-save-swap");
+        (void)nk_platform_remove_tree(live[0], NULL);
+        aside_test_make(live[0], "first");
+        aside_test_make(live[1], "second");
+        stick_test_file(plain, "DATA.BIN", "ordinary");
+
+        /* No run refused anything yet. */
+        assert(player_app_list_refused_saves(app, 0, names, 4u, &total) == 0u && total == 0u);
+        /* A run on another Memory Stick says nothing about these saves. */
+        removal_test_path(other, sizeof(other), native_test_get_root(), "aside-stick", NULL, NULL);
+        assert(nk_platform_mkdir_p(other));
+        aside_test_run(&s, false, other, refused, 2u);
+        assert(app->save_refused_notice[0]);
+        assert(player_app_list_refused_saves(app, 0, names, 4u, &total) == 0u);
+
+        /* A name that is a path is not remembered. */
+        static const char *const path_name[] = {"..%2FSAVEDATA%2FSVE04850DATA00"};
+        aside_test_run(&s, shared, root, path_name, 1u);
+        assert(app->save_refused_notice[0] && app->refused_save_count == 0u);
+        if (shared) {
+            /* Refused in the game's own folder, before the first move: not the stick's save. */
+            aside_test_run(&s, false, s.f.saves, refused, 1u);
+            assert(app->refused_save_count == 1u);
+            assert(player_app_list_refused_saves(app, 0, names, 4u, &total) == 0u && total == 0u);
+            assert(player_app_set_save_aside(app, 0, refused[0], "20261224-101400", NULL, 0u, error,
+                                             sizeof(error)) == PLAYER_SAVES_FAILED);
+            assert(aside_test_whole(live[0], "first"));
+        }
+
+        aside_test_run(&s, shared, root, refused, shared ? 3u : 2u);
+        assert(player_app_list_refused_saves(app, 0, names, 4u, &total) == 2u && total == 2u);
+        assert(strcmp(names[0], refused[0]) == 0 && strcmp(names[1], refused[1]) == 0);
+        assert(player_app_list_refused_saves(app, 0, names, 1u, &total) == 1u && total == 2u);
+        assert(player_app_list_refused_saves(app, 1, names, 4u, &total) == 0u);
+
+        /* Refused, with nothing changed: not a refused save, another game's too, a running game,
+           a stick in use, a first move that is not finished. */
+        static const char stamp[] = "20261224-101500";
+#define ASIDE(name) player_app_set_save_aside(app, 0, name, stamp, kept, sizeof(kept), error, \
+                                              sizeof(error))
+        assert(ASIDE("SVE04850DATA02") == PLAYER_SAVES_FAILED && error[0] && !kept[0]);
+        assert(ASIDE("../SVE04850DATA00") == PLAYER_SAVES_FAILED);
+        if (shared) {
+            assert(ASIDE("SHARED01") == PLAYER_SAVES_FAILED && strstr(error, "Another game uses"));
+        }
+        app->is_game_running = true;
+        assert(ASIDE(refused[0]) == PLAYER_SAVES_FAILED && strstr(error, "Stop the game first"));
+        app->is_game_running = false;
+        NkFileLock lock;
+        assert(nk_platform_file_lock_acquire(&lock, s.paths.lock, 0u));
+        assert(ASIDE(refused[0]) == PLAYER_SAVES_FAILED && strstr(error, "STICK_IN_USE"));
+        nk_platform_file_lock_release(&lock);
+        if (!shared) {
+            NkMemstickLayout layout;
+            assert(nk_memstick_layout_init(&layout, NK_MEMSTICK_STATE_MOVING, "test"));
+            assert(nk_memstick_layout_write(s.f.saves_root, &layout, NULL, 0u) == NK_MEMSTICK_LAYOUT_OK);
+            nk_memstick_layout_free(&layout);
+            assert(ASIDE(refused[0]) == PLAYER_SAVES_FAILED && strstr(error, "SAVES_NOT_MOVED"));
+            assert(player_app_list_refused_saves(app, 0, names, 4u, &total) == 0u);
+            assert(nk_remove_utf8(s.paths.record) == 0);
+        }
+        assert(aside_test_whole(live[0], "first"));
+        assert(saves_test_entries_containing(store, "-aside-") == 0u);
+
+        /* A folder that does not reach the disk before the move stops it: the new folders (three
+           in Kept copies, two beside the game's folder), then the swap record. */
+        const unsigned before = shared ? 4u : 3u;
+        for (unsigned step = 1u; step <= before; ++step) {
+            player_saves_test_fail_sync_dir(step);
+            assert(ASIDE(refused[0]) == PLAYER_SAVES_FAILED && error[0]);
+            player_saves_test_fail_sync_dir(0u);
+            assert(aside_test_whole(live[0], "first") && nk_platform_path_missing(marker));
+            assert(saves_test_entries_containing(store, "-aside-") == 0u);
+        }
+        /* The move itself refused, as a full or read-only drive refuses it. */
+        player_saves_test_fail_rename(1u);
+        assert(ASIDE(refused[0]) == PLAYER_SAVES_FAILED && strstr(error, "Nothing was changed"));
+        player_saves_test_fail_rename(0u);
+        assert(aside_test_whole(live[0], "first") && nk_platform_path_missing(marker));
+        assert(saves_test_entries_containing(store, "-aside-") == 0u);
+        /* The swap record cannot go: the save goes back at once. */
+        player_saves_test_fail_swap_finish(true);
+        assert(ASIDE(refused[0]) == PLAYER_SAVES_FAILED && strstr(error, "it was put back"));
+        assert(aside_test_whole(live[0], "first"));
+        assert(saves_test_entries_containing(store, "-aside-") == 0u);
+        player_saves_test_fail_swap_finish(false);
+        /* A stop between the move and the end of its record: whole in the new place, and the next
+           look at the saves puts it back. */
+        assert(player_app_list_refused_saves(app, 0, names, 4u, &total) == 2u);
+        PlayerSaveUnitSummary summary;
+        (void)player_app_list_save_units(app, 0, NULL, 0u, &summary);
+        assert(nk_platform_path_missing(marker));
+        player_saves_test_fail_swap_finish(true);
+        player_saves_test_fail_renames_from(2u);
+        assert(ASIDE(refused[0]) == PLAYER_SAVES_FAILED && strstr(error, "puts it back"));
+        player_saves_test_fail_rename(0u);
+        player_saves_test_fail_swap_finish(false);
+        stick_test_path(taken, sizeof(taken), store,
+                        "SVE04850-aside-20261224-101500/PSP/SAVEDATA/SVE04850DATA00");
+        assert(nk_platform_path_missing(live[0]) && aside_test_whole(taken, "first"));
+        assert(nk_platform_file_exists(marker));
+        /* The recovery fails too: the page says where the save is, and the save, which only looks
+           gone, is not offered but not forgotten either. */
+        player_saves_test_fail_renames_from(1u);
+        (void)player_app_list_save_units(app, 0, NULL, 0u, &summary);
+        player_saves_test_fail_rename(0u);
+        assert(summary.place == PLAYER_SAVES_REFUSED &&
+               summary.problem_kind == (shared ? PLAYER_SAVE_UNITS_RECOVERY_SHARED
+                                               : PLAYER_SAVE_UNITS_RECOVERY_OLD));
+        assert(player_app_list_refused_saves(app, 0, names, 4u, &total) == 1u && total == 1u &&
+               strcmp(names[0], refused[1]) == 0);
+        (void)player_app_list_save_units(app, 0, NULL, 0u, &summary);
+        assert(summary.place == (shared ? PLAYER_SAVES_SHARED_STICK : PLAYER_SAVES_OLD_FOLDER));
+        assert(aside_test_whole(live[0], "first") && nk_platform_path_missing(taken) &&
+               nk_platform_path_missing(marker));
+        assert(player_app_list_refused_saves(app, 0, names, 4u, &total) == 2u);
+
+        /* The name is taken: the next free one, and what holds the name is not touched. */
+        stick_test_file(taken, "DATA.BIN", "someone's");
+        assert(app->save_refused_notice[0]);
+        assert(ASIDE(refused[0]) == PLAYER_SAVES_DONE && !error[0]);
+        assert(strstr(kept, "SVE04850-aside-20261224-101500-2") && aside_test_whole(kept, "first"));
+        char first[NK_MAX_PATH * 2];
+        snprintf(first, sizeof(first), "%s", kept);
+        assert(nk_platform_path_missing(live[0]) && nk_platform_path_missing(marker));
+        assert(stick_test_has_text(taken, "DATA.BIN", "someone's"));
+        assert(aside_test_whole(live[1], "second") && stick_test_has_text(plain, "DATA.BIN", "ordinary"));
+        /* The other one is still refused, so the library's notice stays for it. */
+        assert(player_app_list_refused_saves(app, 0, names, 4u, &total) == 1u && total == 1u &&
+               strcmp(names[0], refused[1]) == 0 && app->save_refused_notice[0]);
+        /* The game's new save in that place is an ordinary one. */
+        stick_test_file(live[0], "DATA.BIN", "new save");
+        assert(player_app_list_refused_saves(app, 0, names, 4u, &total) == 1u);
+        assert(ASIDE(refused[0]) == PLAYER_SAVES_FAILED);
+        assert(stick_test_has_text(live[0], "DATA.BIN", "new save"));
+
+        /* The second: moved although the disk does not confirm the end of it, which is said. */
+        player_saves_test_fail_sync_dir(before + 1u);
+        assert(ASIDE(refused[1]) == PLAYER_SAVES_DONE && strstr(error, "could not be confirmed"));
+        player_saves_test_fail_sync_dir(0u);
+        assert(aside_test_whole(kept, "second") && aside_test_whole(first, "first") &&
+               nk_platform_path_missing(live[1]));
+        /* On the shared stick the save another game uses is still refused: the notice stays. */
+        assert(player_app_list_refused_saves(app, 0, names, 4u, &total) == 0u &&
+               (app->save_refused_notice[0] != '\0') == (shared != 0));
+        /* All three folders are the game's kept copies, the newest first. */
+        assert(player_app_list_kept_copies(app, 0, copies, 4u, &total) == 3u && total == 3u);
+        assert(strcmp(copies[0], shared ? "Kept copies/SVE04850-aside-20261224-101500-3/PSP/SAVEDATA/SVE04850DATA01"
+                                        : "SVE04850-aside-20261224-101500-3/PSP/SAVEDATA/SVE04850DATA01") == 0);
+        assert(player_app_list_kept_copies(app, 0, copies, 1u, &total) == 1u && total == 3u);
+        assert(player_app_list_kept_copies(app, 1, copies, 4u, &total) == 0u);
+
+        /* A restore puts a good save there: offered no more, and the notice goes. */
+        assert(player_app_back_up_saves(app, 0, "20261224-102000", PLAYER_SAVE_BACKUP_MANUAL, backup,
+                                        sizeof(backup), error, sizeof(error)) == PLAYER_SAVES_DONE);
+        aside_test_run(&s, shared, root, refused, 1u);
+        assert(player_app_list_refused_saves(app, 0, names, 4u, &total) == 1u && app->save_refused_notice[0]);
+        assert(player_app_restore_saves(app, 0, backup, "20261224-102100", NULL, 0u, error,
+                                        sizeof(error)) == PLAYER_SAVES_DONE);
+        assert(player_app_list_refused_saves(app, 0, names, 4u, &total) == 0u &&
+               !app->save_refused_notice[0]);
+        /* So does a save added over it. */
+        char pick[NK_MAX_PATH * 2];
+        aside_test_run(&s, shared, root, refused, 1u);
+        stick_test_path(pick, sizeof(pick), other, "SAVEDATA/SVE04850DATA00");
+        stick_test_file(pick, "PARAM.SFO", "PSF picked");
+        assert(player_app_add_save(app, 0, pick, true, true, "20261224-102200", NULL, 0u, error,
+                                   sizeof(error)) == PLAYER_SAVES_DONE);
+        assert(player_app_list_refused_saves(app, 0, names, 4u, &total) == 0u);
+        /* A folder that went is forgotten, also when another one comes back later. */
+        aside_test_run(&s, shared, root, refused, 1u);
+        assert(nk_platform_remove_tree(live[0], NULL));
+        assert(player_app_list_refused_saves(app, 0, names, 4u, &total) == 0u);
+        stick_test_file(live[0], "DATA.BIN", "another");
+        assert(player_app_list_refused_saves(app, 0, names, 4u, &total) == 0u);
+        /* And the next run of the game that refuses nothing ends it, the library's notice too,
+           which a run of another game leaves. */
+        aside_test_run(&s, shared, root, refused, 1u);
+        assert(player_app_list_refused_saves(app, 0, names, 4u, &total) == 1u);
+        char notice[sizeof(app->save_refused_notice)], disc[sizeof(app->games[0].disc_id)];
+        memcpy(notice, app->save_refused_notice, sizeof(notice));
+        memcpy(disc, app->games[0].disc_id, sizeof(disc));
+        snprintf(app->games[0].disc_id, sizeof(app->games[0].disc_id), "%s", "SVE04851");
+        aside_test_run(&s, shared, root, NULL, 0u);
+        memcpy(app->games[0].disc_id, disc, sizeof(disc));
+        assert(notice[0] && strcmp(app->save_refused_notice, notice) == 0);
+        assert(player_app_list_refused_saves(app, 0, names, 4u, &total) == 1u);
+        aside_test_run(&s, shared, root, NULL, 0u);
+        assert(player_app_list_refused_saves(app, 0, names, 4u, &total) == 0u);
+        assert(!app->save_refused_notice[0] && !app->save_refused_notice_visible);
+#undef ASIDE
+        (void)nk_platform_remove_tree(other, NULL);
+        /* Every folder this test left beside the game's own. */
+        for (unsigned n = 1u; !shared && n <= 3u; ++n) {
+            char left[96];
+            snprintf(left, sizeof(left), n == 1u ? "SVE04850-aside-%s" : "SVE04850-aside-%s-%u", stamp, n);
+            stick_test_path(taken, sizeof(taken), store, left);
+            assert(nk_platform_remove_tree(taken, NULL));
+        }
+        if (!shared) {
+            stick_test_path(taken, sizeof(taken), store, "SVE04850-backup-20261224-102100");
+            assert(nk_platform_remove_tree(taken, NULL));
+        }
+        stick_fixture_free(&s);
+    }
+    puts("PASS: a refused save is set aside whole, on the shared stick and beside a game's own "
+         "folder, and is whole in one place at every stop");
+}
+
 /* #2744: a restore onto the shared stick whose rename fails part way. A refused rename of a
    unit stops the restore with the units before it restored and that one as it was; with the
    renames failing from the one that puts a unit in place on (a crash between the two renames
@@ -16724,11 +17340,26 @@ static void test_saves_ready_stick_restore_stops_part_way(void) {
     assert(player_app_restore_saves(s.app, 0, crafted, "20261129-110100", kept, sizeof(kept),
                                     error, sizeof(error)) == PLAYER_SAVES_FAILED);
     player_saves_test_fail_rename(0u);
-    assert(strstr(error, "1 of the backup's 2 saves were restored") != NULL);
+    assert(strstr(error, "Saves restored: 1 of 2. What it replaced is in "
+                         "Kept copies/SVR02744-restore-20261129-110100: SVR02744DATA00. "
+                         "The newest backup also has SVR02744DATA00.") != NULL);
     assert(stick_test_has_text(s.paths.stick, own_data, "restored own"));
     assert(stick_test_missing(s.paths.stick, s.own_new));
     assert(saves_test_entries_named(s.f.saves_root, ".SVR02744-restore-") == 0u);
     assert(kept[0] != '\0' && stick_test_has_text(kept, own_data, "changed own"));
+
+    /* Only the third fails: the own save goes back, so nothing is said to be in Kept copies. */
+    stick_test_file(s.paths.stick, own_data, "changed own");
+    player_saves_test_fail_rename(3u);
+    assert(player_app_restore_saves(s.app, 0, crafted, "20261129-110150", kept, sizeof(kept),
+                                    error, sizeof(error)) == PLAYER_SAVES_FAILED);
+    player_saves_test_fail_rename(0u);
+    {
+        static const char end[] = "It is as it was. Saves restored: 0 of 2.";
+        assert(strlen(error) > strlen(end) &&
+               strcmp(error + strlen(error) - strlen(end), end) == 0);
+    }
+    assert(stick_test_has_text(s.paths.stick, own_data, "changed own"));
 
     /* From the third rename on every one fails, so the own save cannot go back either. */
     stick_test_file(s.paths.stick, own_data, "changed again");
@@ -16736,7 +17367,9 @@ static void test_saves_ready_stick_restore_stops_part_way(void) {
     assert(player_app_restore_saves(s.app, 0, crafted, "20261129-110200", kept, sizeof(kept),
                                     error, sizeof(error)) == PLAYER_SAVES_FAILED);
     player_saves_test_fail_rename(0u);
-    assert(strstr(error, "could not be moved back") != NULL);
+    assert(strstr(error, "could not be moved back. Saves restored: 0 of 2. What it replaced is in "
+                         "Kept copies/SVR02744-restore-20261129-110200: SVR02744DATA00. "
+                         "The newest backup also has SVR02744DATA00.") != NULL);
     assert(stick_test_missing(s.paths.stick, s.own));
     assert(kept[0] != '\0' && strstr(kept, "SVR02744-restore-20261129-110200") != NULL);
     assert(stick_test_has_text(kept, own_data, "changed again"));
@@ -16748,6 +17381,49 @@ static void test_saves_ready_stick_restore_stops_part_way(void) {
     assert(player_app_back_up_saves(s.app, 0, "20261129-110300", PLAYER_SAVE_BACKUP_MANUAL,
                                     NULL, 0u, error, sizeof(error)) == PLAYER_SAVES_DONE);
     assert(stick_test_has_text(s.paths.stick, own_data, "changed again"));
+
+    /* #5918: the backup made first holds the game's saves, not the one no game had claimed. Each
+       replaced save is said to be where it is. Failing before: "your saves from before are the
+       newest backup". The renames are 1 the backup's name, 2 and 3 the own save, 4 and 5 the
+       unclaimed one, 6 the new save, which fails. */
+    stick_test_file(source, "PSP/SAVEDATA/STRAY00001/DATA.BIN", "restored stray");
+    {
+        const char *const parts[] = {s.own, "PSP/SAVEDATA/STRAY00001", s.own_new};
+        stick_test_backup(&s, source, parts, 3u, "20261129-110400", crafted, sizeof(crafted));
+    }
+    player_saves_test_fail_rename(6u);
+    assert(player_app_restore_saves(s.app, 0, crafted, "20261129-110500", kept, sizeof(kept),
+                                    error, sizeof(error)) == PLAYER_SAVES_FAILED);
+    player_saves_test_fail_rename(0u);
+    if (!strstr(error, "Saves restored: 2 of 3.")) fprintf(stderr, "stopped restore: %s\n", error);
+    assert(strstr(error, "It is as it was. Saves restored: 2 of 3. What it replaced is in "
+                         "Kept copies/SVR02744-restore-20261129-110500: SVR02744DATA00, STRAY00001. "
+                         "The newest backup also has SVR02744DATA00.") != NULL);
+    assert(stick_test_has_text(kept, "PSP/SAVEDATA/STRAY00001/DATA.BIN", "nobody's"));
+    assert(player_app_list_save_backups(s.app, 0, list, 16u, &total) >= 1u);
+    assert(strcmp(list[0].stamp, "20261129-110500") == 0 &&
+           stick_test_zip_count(list[0].path, "PSP/SAVEDATA/STRAY00001") == 0u);
+    /* What it did restore is the game's. */
+    PlayerSaveUnitSummary summary;
+    assert(player_app_list_save_units(s.app, 0, NULL, 0u, &summary) == 0u &&
+           summary.unclaimed_count == 0u);
+
+    /* A claims record that cannot be written leaves the saves restored and says so. */
+    char claims[NK_MAX_PATH];
+    assert(nk_memstick_claims_file(s.paths.saves, "SVR02744", claims));
+    strncat(claims, ".tmp", sizeof(claims) - strlen(claims) - 1u);
+    assert(nk_platform_mkdir_p(claims));
+    stick_test_file(claims, "in-the-way", "x");
+    stick_test_file(source, "PSP/SAVEDATA/NKODD01/DATA.BIN", "odd name");
+    {
+        const char *const parts[] = {"PSP/SAVEDATA/NKODD01"};
+        stick_test_backup(&s, source, parts, 1u, "20261129-110600", crafted, sizeof(crafted));
+    }
+    assert(player_app_restore_saves(s.app, 0, crafted, "20261129-110700", kept, sizeof(kept),
+                                    error, sizeof(error)) == PLAYER_SAVES_DONE);
+    assert(strcmp(error, NK_UI_STR(ADAPTER_SAVES_RESTORE_NOT_RECORDED)) == 0);
+    assert(stick_test_has_text(s.paths.stick, "PSP/SAVEDATA/NKODD01/DATA.BIN", "odd name"));
+    assert(nk_platform_remove_tree(claims, NULL));
     (void)nk_platform_remove_tree(source, NULL);
     stick_fixture_free(&s);
     printf("PASS: saves: a restore onto the shared stick that stops part way leaves each unit "
@@ -16859,10 +17535,231 @@ static void test_removal_says_when_the_card_stays(void) {
     assert(strstr(error, "files were deleted") != NULL);
     assert(strstr(error, "could not be taken out of the library") != NULL);
     assert(!nk_platform_dir_exists(f.package));
+    assert(app->game_count == 2 && !player_app_removal_running(app));
     assert(nk_platform_remove_tree(blocker, NULL));
-    remove(app->library.library_path);
+    /* Nothing is left to delete, and Remove still finishes the job. */
+    assert(player_app_remove_game_and_data(app, 0, 0u, error, sizeof(error)));
+    assert(app->game_count == 1);
+    removal_test_drop_library(app);
     free(app);
     printf("PASS: remove game and data says when the card could not be removed\n");
+}
+
+/* Both places of a fixture's saves, with their files. */
+static void removal_test_saves_are_there(const RemovalFixture *f) {
+    char file[NK_MAX_PATH * 2];
+    removal_test_path(file, sizeof(file), f->saves, "SAVE.BIN", NULL, NULL);
+    assert(nk_platform_file_exists(file));
+    removal_test_path(file, sizeof(file), f->memstick, "DATA.BIN", NULL, NULL);
+    assert(nk_platform_file_exists(file));
+}
+
+/* #5921: Remove with saves meets a folder that cannot be deleted: the package, which goes first,
+ * or a disc copy that stopped part way, which goes after the extracted files that hold the Memory
+ * Stick folder. The saves are deleted last, so they are all still there. A file open without
+ * delete sharing is such a folder on Windows, a folder that may not be written elsewhere (root
+ * may, so that is NOT_RUN).
+ *
+ * Failing before: the saves were deleted first, and then the removal stopped.
+ * MUTANT: keep no child in the first pass -- the late folder's case loses the Memory Stick folder. */
+static void test_removal_that_stops_keeps_the_saves(void) {
+    static const char *const discs[] = {"RMVE05921", "RMVL05921"};
+#if !defined(_WIN32) && !defined(_WIN64)
+    if (geteuid() == 0) {
+        note_case_not_run("a folder that cannot be deleted: root deletes any");
+        return;
+    }
+#endif
+    for (int late = 0; late < 2; ++late) {
+        RemovalFixture f;
+        char error[NK_MAX_PATH + 256];
+        removal_fixture_make(&f, discs[late]);
+        const char *stuck = late ? f.staging : f.package;
+        PlayerApp *app = removal_test_app(&f, discs[late]);
+#if defined(_WIN32) || defined(_WIN64)
+        char held_path[NK_MAX_PATH * 2];
+        removal_test_path(held_path, sizeof(held_path), stuck, late ? "partial.bin" : "package.json",
+                          NULL, NULL);
+        FILE *held = fopen(held_path, "rb");
+        assert(held != NULL);
+#else
+        /* One descriptor for both changes, so they apply to the folder made here. */
+        int stuck_fd = open(stuck, O_RDONLY | O_DIRECTORY);
+        assert(stuck_fd >= 0 && fchmod(stuck_fd, 0500) == 0);
+#endif
+        assert(!player_app_remove_game_and_data(app, 0, PLAYER_REMOVE_ALSO_SAVES, error,
+                                                sizeof(error)));
+        assert(strstr(error, "could not be deleted") != NULL);
+        assert(app->game_count == 2 && nk_platform_dir_exists(stuck));
+        assert(nk_platform_dir_exists(f.package) == !late);
+        removal_test_saves_are_there(&f);
+#if defined(_WIN32) || defined(_WIN64)
+        fclose(held);
+#else
+        assert(fchmod(stuck_fd, 0700) == 0 && close(stuck_fd) == 0);
+#endif
+        /* Tried again from its card, it all goes, the emptied disc folder too. */
+        assert(player_app_remove_game_and_data(app, 0, PLAYER_REMOVE_ALSO_SAVES, error,
+                                               sizeof(error)));
+        assert(!nk_platform_dir_exists(f.package) && !nk_platform_dir_exists(f.saves) &&
+               !nk_platform_dir_exists(f.games) && !nk_platform_dir_exists(f.staging) &&
+               app->game_count == 1);
+        remove(app->library.library_path);
+        free(app);
+    }
+    printf("PASS: a removal with saves that stops part way keeps the saves\n");
+}
+
+/* Ends a removal once the disc copy that stopped part way has gone but for the saves in it, the
+ * last thing before the saves. */
+static bool removal_test_stop_before_the_saves(void *context, PlayerRemovalPhase phase,
+                                               uint32_t files, int percent) {
+    (void)phase;
+    (void)files;
+    (void)percent;
+    return nk_platform_file_exists((const char *)context);
+}
+
+/* The order of both changes together (#5921, #5531), on any host and as any user: a removal that
+ * is stopped when everything Nakagawa made is gone has touched no place of the saves, the disc
+ * copy that stopped part way included (#5614), and the next one takes them. */
+static void test_removal_stopped_before_the_saves_keeps_them(void) {
+    RemovalFixture f;
+    PlayerRemovalWork work;
+    char error[NK_MAX_PATH + 512], partial[NK_MAX_PATH * 2], held[NK_MAX_PATH * 2];
+    removal_fixture_make(&f, "RMVS05921");
+    removal_test_path(partial, sizeof(partial), f.staging, "partial.bin", NULL, NULL);
+    removal_test_path(held, sizeof(held), f.staging, "memstick", NULL, NULL);
+    removal_test_tree(held, "HELD.BIN", 3u);
+    removal_test_path(held, sizeof(held), f.staging, "memstick", "HELD.BIN", NULL);
+    PlayerApp *app = removal_test_app(&f, "RMVS05921");
+    assert(player_app_removal_begin(app, 0, PLAYER_REMOVE_ALSO_SAVES, &work, error, sizeof(error)));
+    work.step = removal_test_stop_before_the_saves;
+    work.step_context = partial;
+    player_removal_work_run(&work);
+    assert(!player_app_removal_finish(app, &work, error, sizeof(error)));
+    assert(strstr(error, "Choose Remove again") != NULL && app->game_count == 2);
+    assert(!nk_platform_dir_exists(f.package) && !nk_platform_file_exists(partial));
+    removal_test_saves_are_there(&f);
+    assert(nk_platform_file_exists(held));
+    assert(player_app_remove_game_and_data(app, 0, PLAYER_REMOVE_ALSO_SAVES, error, sizeof(error)));
+    assert(!nk_platform_dir_exists(f.saves) && !nk_platform_dir_exists(f.games) &&
+           !nk_platform_dir_exists(f.staging) && app->game_count == 1);
+    removal_test_drop_library(app);
+    free(app);
+    printf("PASS: a removal stopped before the saves keeps them, and the next takes them\n");
+}
+
+#define REMOVAL_MANY_FOLDERS 40
+#define REMOVAL_MANY_FILES 50   /* in each folder */
+
+static bool removal_test_stop_measuring(void *context) {
+    return ++*(uint32_t *)context > 100u;
+}
+
+typedef struct {
+    uint32_t calls, last, stop_at;
+} RemovalStepProbe;
+
+static bool removal_test_step(void *context, PlayerRemovalPhase phase, uint32_t files,
+                              int percent) {
+    RemovalStepProbe *probe = (RemovalStepProbe *)context;
+    (void)percent;
+    assert(files >= probe->last && phase != PLAYER_REMOVAL_CHECKING_DISC);
+    probe->calls++;
+    probe->last = files;
+    return probe->stop_at == 0u || files < probe->stop_at;
+}
+
+/* #5531: a removal of many files counts them as they go, touches the app only when it begins
+ * and ends, and can stop at any file. The game then stays in the library, in memory and in the
+ * file, and the next Remove takes the rest. The sizes are apart from the list, and measuring
+ * them can stop too.
+ *
+ * Failing before: there was one call, which measured and deleted everything on the thread that
+ * draws. */
+static void test_removal_of_many_files_stops_and_resumes(void) {
+    RemovalFixture f;
+    PlayerRemovalPlan plan;
+    PlayerRemovalWork work;
+    RemovalStepProbe probe = {0};
+    NkLibrary *disk = (NkLibrary *)malloc(sizeof(*disk));
+    char error[NK_MAX_PATH + 512], folder[NK_MAX_PATH * 2], name[16];
+    uint64_t left = 0u;
+    uint32_t asked = 0u;
+    assert(disk != NULL);
+    removal_fixture_make(&f, "RMVM05531");
+    for (int d = 0; d < REMOVAL_MANY_FOLDERS; ++d) {
+        snprintf(name, sizeof(name), "d%02d", d);
+        removal_test_path(folder, sizeof(folder), f.games, name, NULL, NULL);
+        for (int i = 0; i < REMOVAL_MANY_FILES; ++i) {
+            snprintf(name, sizeof(name), "f%02d.bin", i);
+            removal_test_tree(folder, name, 1u);
+        }
+    }
+    PlayerApp *app = removal_test_app(&f, "RMVM05531");
+    assert(nk_library_save(&app->library, app->library.library_path) == NK_OK);
+
+    assert(player_app_list_game_removal(app, 0, &plan));
+    assert(plan.kind_present[PLAYER_REMOVAL_EXTRACTED] && plan.has_saves && plan.has_disc_copy);
+    assert(plan.kind_bytes[PLAYER_REMOVAL_EXTRACTED] == 0u && plan.saves_bytes == 0u);
+    PlayerRemovalPlan stopped = plan;
+    assert(!player_app_measure_game_removal(app, 0, &stopped, removal_test_stop_measuring, &asked));
+    assert(asked > 100u && asked < 200u);
+    assert(player_app_measure_game_removal(app, 0, &plan, NULL, NULL));
+    assert(plan.kind_bytes[PLAYER_REMOVAL_EXTRACTED] ==
+           1007u + (uint64_t)REMOVAL_MANY_FOLDERS * REMOVAL_MANY_FILES);
+
+    probe.stop_at = 700u;
+    assert(player_app_removal_begin(app, 0, PLAYER_REMOVE_ALSO_SAVES, &work, error, sizeof(error)));
+    work.step = removal_test_step;
+    work.step_context = &probe;
+    /* What must wait while it runs. */
+    assert(player_app_removal_running(app) && strcmp(app->removal.title, "Removal Fixture") == 0);
+    assert(player_app_removal_blocker(app, 1) != NULL);
+    app->request_launch = true;
+    app->request_launch_index = 1;
+    assert(player_app_take_launch_request(app, false) == -1 && !app->request_launch);
+    snprintf(app->disc_check.queue[0].disc_id, sizeof(app->disc_check.queue[0].disc_id), "RMV01305");
+    app->disc_check.count = 1;
+    PlayerDiscCheckItem item;
+    assert(!player_app_disc_check_take(app, &item, NULL) && app->disc_check.count == 1);
+    app->disc_check.count = 0;
+    assert(!player_app_factory_reset(app, "20261224-000000"));
+    assert(app->active_view == VIEW_ERROR && nk_platform_dir_exists(f.games));
+    app->active_view = VIEW_LIBRARY;
+
+    player_removal_work_run(&work);
+    assert(app->game_count == 2 && player_app_removal_running(app));
+    assert(!player_app_removal_finish(app, &work, error, sizeof(error)));
+    assert(!player_app_removal_running(app) && work.app == NULL);
+    assert(probe.last == 700u && strstr(error, "Choose Remove again") != NULL);
+    assert(app->game_count == 2 && player_app_find_game_by_disc_id(app, "RMVM05531") == 0);
+    assert(nk_library_load(disk, app->library.library_path) == NK_OK);
+    assert(nk_library_find_by_disc_id(disk, "RMVM05531") != NULL);
+    /* The saves go last (#5921), so they are all there, and their backup is too. */
+    removal_test_saves_are_there(&f);
+    PlayerSaveBackup backups[4];
+    size_t total = 0u;
+    assert(player_app_list_save_backups(app, 0, backups, 4u, &total) > 0u);
+    assert(nk_platform_tree_size(f.games, NULL, &left) && left > 0u);
+
+    memset(&probe, 0, sizeof(probe));
+    assert(player_app_removal_begin(app, 0, PLAYER_REMOVE_ALSO_SAVES, &work, error, sizeof(error)));
+    work.step = removal_test_step;
+    work.step_context = &probe;
+    player_removal_work_run(&work);
+    assert(player_app_removal_finish(app, &work, error, sizeof(error)));
+    assert(probe.last >= (uint32_t)(REMOVAL_MANY_FOLDERS * REMOVAL_MANY_FILES) - 700u);
+    assert(app->game_count == 1 && nk_platform_path_missing(f.games));
+    assert(nk_platform_path_missing(f.saves));
+    assert(nk_platform_path_missing(f.package) && nk_platform_file_exists(f.iso));
+    assert(nk_library_load(disk, app->library.library_path) == NK_OK);
+    assert(nk_library_find_by_disc_id(disk, "RMVM05531") == NULL);
+    removal_test_drop_library(app);
+    free(disk);
+    free(app);
+    printf("PASS: a removal of many files stops at a file and the next Remove takes the rest\n");
 }
 
 /* Audit 2026-11-17: with no library path of its own and a data folder that cannot be
@@ -17146,8 +18043,29 @@ static void test_remove_from_library_deletes_what_nakagawa_built(void) {
     app->is_game_running = false;
     app->build_session.is_building = true;
     assert(player_app_removal_blocker(app, 0) != NULL);
+    assert(!player_app_removal_offered(app, 0));
     app->build_session.is_building = false;
     assert(nk_platform_dir_exists(f.package));
+
+    /* #5921: a cancelled build that has not ended yet holds the removal too, and says so.
+       Remove stays offered, for a card that waits. Failing before: the removal went ahead. */
+    app->build_session.stop_pending = true;
+    assert(!player_app_remove_game_and_data(app, 0, PLAYER_REMOVE_ALSO_SAVES, error,
+                                            sizeof(error)));
+    assert(strcmp(error, NK_UI_STR(BUILD_STOPPING)) == 0);
+    assert(strcmp(player_app_build_stopping_text(app), NK_UI_STR(BUILD_STOPPING)) == 0);
+    assert(player_app_removal_offered(app, 0) && player_app_plan_game_removal(app, 0, &plan));
+    app->build_session.stop_overdue = true;
+    assert(strcmp(player_app_removal_blocker(app, 0), NK_UI_STR(BUILD_STOP_OVERDUE)) == 0);
+    assert(player_app_removal_offered(app, 0));
+    app->is_game_running = true; /* a reason that does not pass by itself */
+    assert(!player_app_removal_offered(app, 0));
+    app->is_game_running = false;
+    assert(nk_platform_dir_exists(f.package) && nk_platform_dir_exists(f.saves) &&
+           nk_platform_dir_exists(f.memstick) && app->game_count == 2);
+    app->build_session.stop_pending = app->build_session.stop_overdue = false;
+    assert(player_app_removal_blocker(app, 0) == NULL &&
+           player_app_build_stopping_text(app) == NULL);
 
     assert(player_app_remove_game_and_data(app, 0, 0u, error, sizeof(error)));
     assert(app->game_count == 1 && strcmp(app->games[0].disc_id, "RMV01305") == 0);
@@ -17550,6 +18468,12 @@ static void test_build_cache_notices_have_one_owner(void) {
                   "A package is building. Clear the shared library cache when it finishes.") == 0);
     assert(nk_platform_file_exists(objects) && nk_platform_dir_exists(libraries));
     app->build_session.is_building = false;
+    /* #5921: a cancelled build may still write there until it has ended. */
+    app->build_session.stop_pending = true;
+    player_app_clear_shared_library_cache(app);
+    assert(strcmp(app->settings_result, NK_UI_STR(BUILD_STOPPING)) == 0);
+    assert(nk_platform_file_exists(objects) && nk_platform_dir_exists(libraries));
+    app->build_session.stop_pending = false;
     player_app_clear_shared_library_cache(app);
     assert(strcmp(app->settings_result,
                   "Shared library cache cleared. The next build compiles its libraries again.") == 0);
@@ -20762,6 +21686,250 @@ static void test_homebrew_package_becomes_a_private_disc(void) {
     assert(test_remove_tree(base));
 }
 
+/* One homebrew program picked from `source` as `title`: its import, and its entry for the library. */
+typedef struct {
+    NkGameEntry entry;
+    char beside[NK_MAX_PATH];   /* the import's path without .iso */
+} UnreadImport;
+
+static void unread_import_make(UnreadImport *made, const char *source, const char *title,
+                               const uint8_t *program) {
+    char path[NK_MAX_PATH * 3], code[64], message[512];
+    PlayerPsnPackage package;
+    PlayerPsnConvertCallbacks hooks = { NULL, psn_test_never, NULL };
+    size_t pbp_len = 0;
+    uint8_t *pbp = homebrew_pbp(title, program, 88u, NULL, 0, &pbp_len);
+    assert(nk_platform_mkdir_p(source));
+    stick_test_path(path, sizeof(path), source, "EBOOT.PBP");
+    write_binary_file(path, pbp, pbp_len);
+    free(pbp);
+    assert(player_psn_package_inspect(path, &package, code, sizeof(code), message,
+                                      sizeof(message)));
+    assert(package.homebrew && !package.iso_ready);
+    assert(player_psn_package_convert(&package, &hooks, code, sizeof(code), message,
+                                      sizeof(message)));
+    seed_entry(&made->entry, package.disc_id, title);
+    snprintf(made->entry.iso_path, sizeof(made->entry.iso_path), "%s", package.iso_path);
+    snprintf(made->beside, sizeof(made->beside), "%.*s", (int)strlen(package.iso_path) - 4,
+             package.iso_path);
+}
+
+static void unread_import_path(const UnreadImport *made, const char *suffix, char *out,
+                               size_t out_size) {
+    int n = snprintf(out, out_size, "%s%s", made->beside, suffix);
+    assert(n > 0 && (size_t)n < out_size);
+}
+
+typedef enum { UNREAD_OWN, UNREAD_SHARED, UNREAD_UNSURE } UnreadFolder;
+
+/* Remove `made` with its saves. Its folder on the stick goes when it is its own. It stays when
+   another program is known to use it, which the Saves page shows, and when one only may. */
+static void unread_import_remove(StickFixture *s, const UnreadImport *made, UnreadFolder folder) {
+    char error[NK_MAX_PATH * 2 + 512], expected[sizeof(s->app->removed_notice)];
+    PlayerSaveUnit units[2];
+    PlayerSaveUnitSummary summary;
+    assert(nk_library_add_or_update(&s->app->library, &made->entry) == NK_OK);
+    player_app_sync_library(s->app);
+    assert(player_app_list_save_units(s->app, player_app_find_game_by_disc_id(
+                                          s->app, made->entry.disc_id), units, 2u, &summary) == 1u);
+    assert(strcmp(units[0].path, "PSP/GAME/COOL") == 0 &&
+           units[0].shared == (folder == UNREAD_SHARED));
+    assert(player_app_remove_game_and_data(
+        s->app, player_app_find_game_by_disc_id(s->app, made->entry.disc_id),
+        PLAYER_REMOVE_ALSO_SAVES, error, sizeof(error)));
+    assert(player_app_find_game_by_disc_id(s->app, made->entry.disc_id) < 0);
+    if (folder == UNREAD_OWN) {
+        assert(stick_test_missing(s->paths.stick, "PSP/GAME/COOL"));
+        return;
+    }
+    assert(stick_test_has_text(s->paths.stick, "PSP/GAME/COOL/PROGRESS.SAV", "version 1's save"));
+    /* The words a shared save already has; the one unclaimed save is the fixture's own. */
+    snprintf(expected, sizeof(expected), NK_UI_STR(REMOVE_SAVES_STICK_DONE_FORMAT) " %s %s",
+             made->entry.title_name, NK_UI_STR(REMOVE_SAVES_STICK_SHARED_ONE),
+             NK_UI_STR(REMOVE_SAVES_STICK_UNCLAIMED_ONE));
+    assert(strcmp(error, expected) == 0 && strcmp(s->app->removed_notice, expected) == 0);
+}
+
+typedef struct {
+    uint32_t files, stop_at;
+} UnreadStop;
+
+static bool unread_import_stop(void *context, PlayerRemovalPhase phase, uint32_t files,
+                               int percent) {
+    UnreadStop *stop = (UnreadStop *)context;
+    (void)phase;
+    (void)percent;
+    stop->files = files;
+    return files < stop->stop_at;
+}
+
+/* #6002: a homebrew version whose import can't be read may still have its saves in the PSP/GAME
+   folder it shares with another version. Failing before: it counted as a program without a
+   folder, and removing the other version with its saves deleted them.
+   Version 1 played first; its folder on the stick then got version 2's EBOOT.PBP by hand, as a
+   PSP owner updates a program, and version 2 was added and played. */
+static void test_homebrew_import_that_cannot_be_read_keeps_its_saves(void) {
+    StickFixture s;
+    UnreadImport one, two, other;
+    PlayerSaveUnit units[2];
+    PlayerSaveUnitSummary summary;
+    char cool[NK_MAX_PATH * 2], warm[NK_MAX_PATH * 2], path[NK_MAX_PATH * 3];
+    char kept[NK_MAX_PATH * 3], problem[512];
+    uint8_t program[128];
+    size_t pbp_len = 0;
+    printf("[PLAYER_STATE_TEST] Subtest: a homebrew import that can't be read keeps its saves\n");
+    memset(program, 0, sizeof(program));
+    build_synthetic_mips_elf(program);
+    memset(program + 64, 0, 4); /* the program declares no module info */
+    stick_fixture_make(&s, "SVH06002");
+    stick_test_path(cool, sizeof(cool), native_test_get_root(), "hb-unread-6002/COOL");
+    stick_test_path(warm, sizeof(warm), native_test_get_root(), "hb-unread-6002/WARM");
+    program[84] ^= 3u;
+    unread_import_make(&one, cool, "Cool 1", program);
+    assert(nk_pbp_homebrew_seed_memstick(one.entry.iso_path, "COOL", s.paths.stick, problem,
+                                         sizeof(problem)));
+    stick_test_file(s.paths.stick, "PSP/GAME/COOL/PROGRESS.SAV", "version 1's save");
+    program[84] ^= 1u;
+    unread_import_make(&two, cool, "Cool 2", program);
+    uint8_t *pbp = homebrew_pbp("Cool 2", program, 88u, NULL, 0, &pbp_len);
+    stick_test_path(path, sizeof(path), s.paths.stick, "PSP/GAME/COOL/EBOOT.PBP");
+    write_binary_file(path, pbp, pbp_len);
+    free(pbp);
+    assert(nk_pbp_homebrew_seed_memstick(two.entry.iso_path, "COOL", s.paths.stick, problem,
+                                         sizeof(problem)));
+    assert(strcmp(one.entry.disc_id, two.entry.disc_id) != 0);
+    assert(nk_library_add_or_update(&s.app->library, &one.entry) == NK_OK);
+
+    /* The record of what version 1 put on the stick is damaged. */
+    StickTestFind record = {.text = ""};
+    unread_import_path(&one, ".seeded", path, sizeof(path));
+    if (nk_platform_dir_exists(path)) {
+        assert(nk_platform_list_dir(path, stick_test_find_named, &record) && record.found == 1u);
+        stick_test_file(path, record.names[0], "damaged");
+    }
+    unread_import_remove(&s, &two, UNREAD_SHARED);
+
+    /* The list of its files is damaged too. The folder isn't offered as version 1's own. */
+    unread_import_path(&one, ".ms0", path, sizeof(path));
+    stick_test_file(path, "view.manifest", "damaged");
+    unread_import_remove(&s, &two, UNREAD_SHARED);
+    assert(player_app_list_save_units(s.app, player_app_find_game_by_disc_id(
+                                          s.app, one.entry.disc_id), units, 2u, &summary) == 0u);
+
+    /* Without the record of where it was picked, the damaged copy itself still has the name;
+       with that record alone, too, also once the disc image is gone. */
+    unread_import_path(&one, ".source", path, sizeof(path));
+    unread_import_path(&one, ".source-away", kept, sizeof(kept));
+    assert(nk_platform_file_exists(path) && nk_rename_utf8(path, kept) == 0);
+    unread_import_remove(&s, &two, UNREAD_SHARED);
+    assert(nk_rename_utf8(kept, path) == 0);
+    unread_import_path(&one, ".ms0", path, sizeof(path));
+    assert(nk_platform_remove_tree(path, NULL));
+    unread_import_remove(&s, &two, UNREAD_SHARED);
+    unread_import_path(&one, ".iso-away", kept, sizeof(kept));
+    assert(nk_rename_utf8(one.entry.iso_path, kept) == 0);
+    unread_import_remove(&s, &two, UNREAD_SHARED);
+    assert(nk_rename_utf8(kept, one.entry.iso_path) == 0);
+
+    /* Nothing says any more which folder was version 1's, only that it played; then nothing at
+       all is left of its import. It could be this folder, so it stays. */
+    unread_import_path(&one, ".source", path, sizeof(path));
+    assert(nk_remove_utf8(path) == 0);
+    unread_import_path(&one, ".seeded", path, sizeof(path));
+    assert(nk_platform_mkdir_p(path));
+    unread_import_remove(&s, &two, UNREAD_UNSURE);
+    assert(nk_platform_remove_tree(path, NULL) && nk_remove_utf8(one.entry.iso_path) == 0);
+    unread_import_remove(&s, &two, UNREAD_UNSURE);
+
+    /* Version 1 is removed with its disc copy and without its saves, and library.json can't be
+       written: its card stays, and its import's whole folder is gone.
+       Failing before: the folder's place in the data folder could no longer be told, so version 1
+       counted as a program that has no folder. */
+    char error[NK_MAX_PATH * 2 + 512], blocker[NK_MAX_PATH + 8], discs[NK_MAX_PATH];
+    program[84] ^= 1u;
+    unread_import_make(&one, cool, "Cool 1", program);
+    program[84] ^= 1u;
+    assert(nk_library_save(&s.app->library, s.app->library.library_path) == NK_OK);
+    snprintf(blocker, sizeof(blocker), "%s.tmp", s.app->library.library_path);
+    assert(nk_platform_mkdir_p(blocker));
+    assert(!player_app_remove_game_and_data(
+        s.app, player_app_find_game_by_disc_id(s.app, one.entry.disc_id),
+        PLAYER_REMOVE_ALSO_DISC_COPY, error, sizeof(error)));
+    assert(strstr(error, "could not be taken out of the library") != NULL);
+    assert(nk_platform_remove_tree(blocker, NULL));
+    snprintf(discs, sizeof(discs), "%s", one.entry.iso_path);
+    *strrchr(discs, nk_platform_path_separator()) = '\0';
+    assert(nk_platform_path_missing(discs) &&
+           player_app_find_game_by_disc_id(s.app, one.entry.disc_id) >= 0);
+    unread_import_remove(&s, &two, UNREAD_UNSURE);
+
+    /* The same removal, stopped after each file in turn (#5531): the record with the folder's name
+       goes last, so the name is known until nothing is left of the import.
+       Failing before: when the disc image was all that was left, version 1 counted as a program
+       that has no folder. */
+    for (uint32_t stop_at = 1u, stopped = 1u; stopped; ++stop_at) {
+        PlayerRemovalWork work;
+        UnreadStop stop = {0u, stop_at};
+        int index;
+        assert(stop_at < 100u);
+        program[84] ^= 1u;
+        unread_import_make(&one, cool, "Cool 1", program);
+        program[84] ^= 1u;
+        assert(nk_pbp_homebrew_seed_memstick(one.entry.iso_path, "COOL", s.paths.stick, problem,
+                                             sizeof(problem)));
+        assert(nk_library_add_or_update(&s.app->library, &one.entry) == NK_OK);
+        player_app_sync_library(s.app);
+        index = player_app_find_game_by_disc_id(s.app, one.entry.disc_id);
+        assert(player_app_removal_begin(s.app, index, PLAYER_REMOVE_ALSO_DISC_COPY, &work, error,
+                                        sizeof(error)));
+        work.step = unread_import_stop;
+        work.step_context = &stop;
+        player_removal_work_run(&work);
+        stopped = work.stopped ? 1u : 0u;
+        assert(player_app_removal_finish(s.app, &work, error, sizeof(error)) == !stopped);
+        if (!stopped) {
+            assert(stop_at > 5u);
+            break;
+        }
+        assert(player_app_find_game_by_disc_id(s.app, one.entry.disc_id) >= 0);
+        unread_import_path(&one, ".source", path, sizeof(path));
+        const bool named = nk_platform_file_exists(path);
+        assert(named || nk_platform_path_missing(one.entry.iso_path));
+        unread_import_remove(&s, &two, named ? UNREAD_SHARED : UNREAD_UNSURE);
+        assert(stick_test_has_text(s.paths.stick, "PSP/GAME/COOL/PROGRESS.SAV",
+                                   "version 1's save"));
+    }
+
+    /* A damaged program with a folder of another name has no say, nor has a disc image that is no
+       import. */
+    assert(player_app_find_game_by_disc_id(s.app, one.entry.disc_id) < 0);
+    program[84] ^= 7u;
+    unread_import_make(&other, warm, "Warm", program);
+    unread_import_path(&other, ".ms0", path, sizeof(path));
+    stick_test_file(path, "view.manifest", "damaged");
+    assert(nk_library_add_or_update(&s.app->library, &other.entry) == NK_OK);
+    NkGameEntry plain = other.entry;
+    snprintf(plain.disc_id, sizeof(plain.disc_id), "%.4s60021", other.entry.disc_id);
+    snprintf(plain.iso_path, sizeof(plain.iso_path), "%s", s.f.iso);
+    assert(nk_library_add_or_update(&s.app->library, &plain) == NK_OK);
+    unread_import_remove(&s, &two, UNREAD_OWN);
+
+    assert(nk_pbp_homebrew_seed_memstick(two.entry.iso_path, "COOL", s.paths.stick, problem,
+                                         sizeof(problem)));
+    stick_test_file(s.paths.stick, "PSP/GAME/COOL/PROGRESS.SAV", "version 1's save");
+    assert(nk_platform_remove_tree(path, NULL));
+    unread_import_path(&other, ".source", path, sizeof(path));
+    assert(nk_remove_utf8(path) == 0);
+    /* A program added before Nakagawa kept such a folder looks like one whose removal stopped with
+       the disc image left, so the folder stays. */
+    unread_import_remove(&s, &two, UNREAD_UNSURE);
+
+    assert(nk_pbp_homebrew_delete_import(one.entry.iso_path, problem, sizeof(problem)));
+    assert(nk_pbp_homebrew_delete_import(two.entry.iso_path, problem, sizeof(problem)));
+    assert(nk_pbp_homebrew_delete_import(other.entry.iso_path, problem, sizeof(problem)));
+    stick_fixture_free(&s);
+}
+
 /* payload sealed under one built-in game tag recipe with the given module attribute
    (0x0800 is the VSH level), as seal_with_builtin_recipe seals it otherwise. */
 static size_t seal_with_builtin_recipe_as(uint8_t *out, size_t cap, const uint8_t *payload,
@@ -21045,6 +22213,88 @@ static void test_setup_text_by_host(void) {
     }
     free(app);
     assert(ok);
+}
+
+/* #5921: a conversion that is canceled, or fails, gives back what was on screen before it.
+ * Failing before: the card came back with the package's disc ID, title and path, and its Add
+ * to library made an entry that cannot be built. */
+static void test_canceled_conversion_puts_the_disc_back(const PlayerPsnPackage *package) {
+    static const PlayerView cards[] = {VIEW_SUPPORTED_TITLE, VIEW_EXPERIMENTAL_TITLE,
+                                       VIEW_UNSUPPORTED_TITLE};
+    PlayerApp *app = (PlayerApp *)calloc(1, sizeof(PlayerApp));
+    GameRecord shown;
+    assert(app != NULL);
+    memset(&shown, 0, sizeof(shown));
+    snprintf(shown.disc_id, sizeof(shown.disc_id), "ULUS99998");
+    snprintf(shown.title_id, sizeof(shown.title_id), "synthetic-title");
+    snprintf(shown.title_name, sizeof(shown.title_name), "Shown Disc");
+    snprintf(shown.disc_version, sizeof(shown.disc_version), "1.01");
+    snprintf(shown.iso_path, sizeof(shown.iso_path), "shown.iso");
+    snprintf(shown.source_image_path, sizeof(shown.source_image_path), "shown.cso");
+    snprintf(shown.selected_executable, sizeof(shown.selected_executable), "EBOOT.BIN");
+    snprintf(shown.prepared_root, sizeof(shown.prepared_root), "prepared");
+    shown.iso_size_bytes = 123456u;
+    shown.status = NK_STATUS_VERIFIED;
+    shown.is_experimental = true;
+    shown.assets_staged = true;
+    shown.extracted_asset_count = 7;
+    for (size_t i = 0; i < sizeof(cards) / sizeof(cards[0]); ++i) {
+        app->inspecting_game = shown;
+        app->active_view = cards[i];
+        player_app_psn_conversion_begin(app, package);
+        assert(strcmp(app->inspecting_game.disc_id, package->disc_id) == 0);
+        /* A second begin on the way does not take the package for the card's disc. */
+        if (i == 1u) player_app_psn_conversion_begin(app, package);
+        player_app_wizard_cancel(app);
+        player_app_psn_conversion_finish(app);
+        player_app_psn_conversion_canceled(app, "The conversion was canceled.");
+        assert(app->active_view == cards[i]);
+        const GameRecord *back = &app->inspecting_game;
+        assert(strcmp(back->disc_id, shown.disc_id) == 0);
+        assert(strcmp(back->title_id, shown.title_id) == 0);
+        assert(strcmp(back->title_name, shown.title_name) == 0);
+        assert(strcmp(back->disc_version, shown.disc_version) == 0);
+        assert(strcmp(back->iso_path, shown.iso_path) == 0);
+        assert(strcmp(back->source_image_path, shown.source_image_path) == 0);
+        assert(strcmp(back->selected_executable, shown.selected_executable) == 0);
+        assert(strcmp(back->prepared_root, shown.prepared_root) == 0);
+        assert(back->iso_size_bytes == shown.iso_size_bytes && back->status == shown.status);
+        assert(back->is_experimental && back->assets_staged && back->extracted_asset_count == 7);
+        /* And every field not named above. */
+        assert(memcmp(back, &shown, sizeof(shown)) == 0);
+    }
+
+    /* Without a conversion there is nothing to put back: the card stays as it is. */
+    player_app_psn_conversion_finish(app);
+    assert(app->active_view == cards[2] && memcmp(&app->inspecting_game, &shown, sizeof(shown)) == 0);
+
+    /* The card's disc is gone (the picked file's import took it): the library, and what the
+       cancel says is on it. */
+    memset(&app->inspecting_game, 0, sizeof(app->inspecting_game));
+    app->active_view = VIEW_EXPERIMENTAL_TITLE;
+    player_app_psn_conversion_begin(app, package);
+    player_app_psn_conversion_finish(app);
+    player_app_psn_conversion_canceled(app, "The conversion was canceled.");
+    assert(app->active_view == VIEW_LIBRARY && app->inspecting_game.disc_id[0] == '\0');
+    assert(app->cancel_notice_visible &&
+           strcmp(app->cancel_notice, "The conversion was canceled.") == 0);
+
+    /* The setup wizard shows its chosen disc again, or none when it had none. */
+    for (int chosen = 0; chosen < 2; ++chosen) {
+        memset(&app->inspecting_game, 0, sizeof(app->inspecting_game));
+        if (chosen) app->inspecting_game = shown;
+        app->active_view = VIEW_SETUP_WIZARD;
+        app->wizard.step = WIZARD_STEP_SELECT_GAME;
+        app->wizard.iso_selected = chosen != 0;
+        player_app_psn_conversion_begin(app, package);
+        player_app_psn_conversion_finish(app);
+        assert(app->active_view == VIEW_SETUP_WIZARD &&
+               app->wizard.step == WIZARD_STEP_SELECT_GAME);
+        assert(app->wizard.iso_selected == (chosen != 0));
+        assert(strcmp(app->inspecting_game.iso_path, chosen ? shown.iso_path : "") == 0);
+    }
+    free(app);
+    printf("[PLAYER_STATE_TEST] a canceled conversion puts the shown disc back PASS\n");
 }
 
 /* A synthetic PSN package imports as its ISO: converted once into
@@ -21383,6 +22633,8 @@ static void test_psn_package_imports_as_its_iso(void) {
     assert(!app->wizard.is_extracting && !app->psn_conversion_active);
     assert(!player_app_wizard_cancel_requested(app));
     free(app);
+
+    test_canceled_conversion_puts_the_disc_back(&package);
 
     /* #5125: an image a packaging tool made (a block its table marks so) stays refused, by
        name and saying what it is, and nothing is kept. */
@@ -25363,6 +26615,117 @@ static void test_save_recovery_refused_notice(void) {
     free(work);
     puts("[PLAYER_STATE_TEST] a save the run's recovery refused is named on the library after the "
          "run PASS");
+}
+
+/* The fixture's run ends as one of disc `disc` on the shared stick. */
+static void save_refused_stick_run_ends(StickFixture *s, const char *disc) {
+    NkLaunchSession *session = &s->app->launch_session;
+    snprintf(session->memstick_root, sizeof(session->memstick_root), "%s", s->paths.stick);
+    snprintf(session->disc_id, sizeof(session->disc_id), "%s", disc);
+    player_app_stop_game(s->app);
+}
+
+/* #5918: the notice about refused saves ends when they are restored, or when a later run of the
+   same game leaves nothing unfinished in them; another game's run, or a run that did not touch the
+   save, settles nothing. Failing before: it stayed after the restore and after every later run,
+   as long as the library was open. */
+static void test_save_refused_notice_ends_when_settled(void) {
+    StickFixture s;
+    PlayerLaunchWork *work = (PlayerLaunchWork *)calloc(1, sizeof(*work));
+    char good[NK_MAX_PATH], kept[NK_MAX_PATH], error[NK_MAX_PATH * 2 + 512];
+    char first[96], second[96], events[512] = "";
+    static const char played[] = "BOOT_EVENT phase=first_frame source=gpu presented=1\n";
+    stick_fixture_make(&s, "SVN05918");
+    assert(work);
+    player_app_set_view(s.app, VIEW_LIBRARY);
+    snprintf(first, sizeof(first), "%s/DATA.BIN", s.own_new);
+    stick_test_file(s.paths.stick, first, "second save");
+    assert(player_app_back_up_saves(s.app, 0, "20261224-100000", PLAYER_SAVE_BACKUP_MANUAL, good,
+                                    sizeof(good), error, sizeof(error)) == PLAYER_SAVES_DONE);
+    snprintf(first, sizeof(first), "%s/.nakagawa-prev-DATA.BIN", s.own);
+    snprintf(second, sizeof(second), "%s/.nakagawa-journal", s.own_new);
+    stick_test_file(s.paths.stick, first, "half a save");
+    stick_test_file(s.paths.stick, second, "half a save");
+    save_refused_append(events, sizeof(events), "savedata_recovery_refused", "SVN05918DATA00", 1u);
+    save_refused_append(events, sizeof(events), "savedata_recovery_refused", "SVN05918DATA01", 2u);
+
+    save_refused_run(s.app, work, events);
+    save_refused_stick_run_ends(&s, "SVN05918");
+    assert(strstr(s.app->save_refused_notice, "SVN05918DATA00, SVN05918DATA01"));
+    char notice[sizeof(s.app->save_refused_notice)];
+    snprintf(notice, sizeof(notice), "%s", s.app->save_refused_notice);
+
+    /* A clean run that never touched them leaves them refused: the notice is still true. */
+    save_refused_run(s.app, work, played);
+    save_refused_stick_run_ends(&s, "SVN05918");
+    save_refused_expect(s.app, notice, "a run that left the saves unfinished settles nothing");
+
+    /* A later run finished the second one: only the first is still named. A copy recovery put
+       aside is no reason to keep it. A run that ended before its first picture settles nothing. */
+    char path[NK_MAX_PATH * 3];
+    stick_test_path(path, sizeof(path), s.paths.stick, second);
+    assert(nk_remove_utf8(path) == 0);
+    save_refused_run(s.app, work, NULL);
+    save_refused_stick_run_ends(&s, "SVN05918");
+    save_refused_expect(s.app, notice, "a run that showed no picture settles nothing");
+    snprintf(second, sizeof(second), "%s/.nakagawa-kept-0-DATA.BIN", s.own_new);
+    stick_test_file(s.paths.stick, second, "kept aside");
+    save_refused_run(s.app, work, played);
+    save_refused_stick_run_ends(&s, "RMV01305");
+    save_refused_expect(s.app, notice, "another game's run settles nothing");
+    save_refused_run(s.app, work, played);
+    save_refused_stick_run_ends(&s, "SVN05918");
+    assert(strstr(s.app->save_refused_notice, "SVN05918DATA00") &&
+           !strstr(s.app->save_refused_notice, "SVN05918DATA01"));
+
+    /* The restored save ends it. */
+    assert(player_app_restore_saves(s.app, 0, good, "20261224-100100", kept, sizeof(kept), error,
+                                    sizeof(error)) == PLAYER_SAVES_DONE);
+    save_refused_expect(s.app, "", "a restored save is settled");
+    assert(s.app->save_noted == NULL && !s.app->save_refused_notice_visible);
+    free(work);
+    stick_fixture_free(&s);
+    puts("[PLAYER_STATE_TEST] the notice about refused saves ends when they are settled PASS");
+}
+
+/* The same in the game's old folder (no shared stick), and the notices of a game that left the
+   library: the Saves page they send the player to is gone with it. */
+static void test_save_notices_end_without_a_stick_or_a_game(void) {
+    RemovalFixture f;
+    PlayerLaunchWork *work = (PlayerLaunchWork *)calloc(1, sizeof(*work));
+    char good[NK_MAX_PATH], kept[NK_MAX_PATH], error[NK_MAX_PATH * 2 + 512], events[256] = "";
+    assert(work);
+    removal_fixture_make(&f, "SVO05918");
+    PlayerApp *app = removal_test_app(&f, "SVO05918");
+    assert(player_app_saves_place(NULL) == PLAYER_SAVES_OLD_FOLDER);
+    stick_test_file(f.saves, "PSP/SAVEDATA/SVO05918DATA00/DATA.BIN", "good");
+    assert(player_app_back_up_saves(app, 0, "20261224-120000", PLAYER_SAVE_BACKUP_MANUAL, good,
+                                    sizeof(good), error, sizeof(error)) == PLAYER_SAVES_DONE);
+    stick_test_file(f.saves, "PSP/SAVEDATA/SVO05918DATA00/.nakagawa-journal", "half a save");
+    save_refused_append(events, sizeof(events), "savedata_recovery_refused", "SVO05918DATA00", 1u);
+    for (int removed = 0; removed < 2; ++removed) {
+        player_app_set_view(app, VIEW_LIBRARY);
+        save_refused_run(app, work, events);
+        snprintf(app->launch_session.disc_id, sizeof(app->launch_session.disc_id), "SVO05918");
+        player_app_stop_game(app);
+        assert(strstr(app->save_refused_notice, "SVO05918DATA00"));
+        if (!removed) {
+            assert(player_app_restore_saves(app, 0, good, "20261224-120100", kept, sizeof(kept),
+                                            error, sizeof(error)) == PLAYER_SAVES_DONE);
+            save_refused_expect(app, "", "a save restored into the old folder is settled");
+        }
+    }
+    app->save_backup_failed = true;
+    snprintf(app->save_backup_disc_id, sizeof(app->save_backup_disc_id), "SVO05918");
+    snprintf(app->save_backup_notice, sizeof(app->save_backup_notice), "not backed up");
+    assert(player_app_remove_game_and_data(app, 0, 0u, error, sizeof(error)));
+    save_refused_expect(app, "", "a removed game's refused saves are not named");
+    assert(!app->save_backup_failed && !app->save_backup_notice[0]);
+    (void)nk_platform_remove_tree(f.saves, NULL);
+    remove(app->library.library_path);
+    free(app);
+    free(work);
+    puts("[PLAYER_STATE_TEST] save notices end in the old folder and with their game PASS");
 }
 
 static void test_graphics_preset_twin_refusal(const char *event_path) {
@@ -29526,6 +30889,190 @@ static void test_content_uri_remove_title(void) {
     free(app);
 }
 
+#ifdef NK_PLAYER_STATE_TEST_SEAMS
+static bool test_removal_stop_at_disc(void *context, PlayerRemovalPhase phase, uint32_t files,
+                                      int percent) {
+    (void)files;
+    (void)percent;
+    if (phase != PLAYER_REMOVAL_CHECKING_DISC) return true;
+    *(bool *)context = true;
+    return false;
+}
+
+/* #5531: listing and measuring a removal read none of an imported disc copy, and the removal
+ * reads it once. Stopped during that read, the game and its copy stay for the next Remove.
+ *
+ * Failing before: the plan alone read the copy twice, and the removal four times more. */
+static void test_content_uri_remove_reads_once(void) {
+    RemovalFixture f;
+    removal_fixture_make(&f, "RMV05531");
+    PlayerApp *app = removal_test_app(&f, "RMV05531");
+    char dir[NK_MAX_PATH], path[NK_MAX_PATH], digest[NK_MAX_PATH], sha[65], error[NK_MAX_PATH + 512];
+    test_content_uri_path(dir, f.data_root, "imports");
+    TestContentUriStream stream = { kImportAbc, sizeof(kImportAbc), 0, NULL };
+    PlayerStageImportOptions options = {
+        .max_bytes = sizeof(kImportAbc), .expected_bytes = sizeof(kImportAbc), .keep_digest = true,
+    };
+    assert(test_content_uri_copy(dir, "Once.iso", &stream, &options, path, sha, error));
+    test_content_uri_path(digest, dir, ".Once.iso.sha256");
+    snprintf(app->games[0].source_image_path, sizeof(app->games[0].source_image_path), "%s", path);
+    snprintf(app->library.entries[0].source_image_path, sizeof(app->library.entries[0].source_image_path), "%s", path);
+    assert(nk_library_save(&app->library, NULL) == NK_OK);
+    const uint64_t before = player_stage_test_hashed_bytes();
+    PlayerRemovalPlan plan;
+    assert(player_app_list_game_removal(app, 0, &plan));
+    assert(strcmp(plan.imported_discs[1], path) == 0);
+    assert(player_app_measure_game_removal(app, 0, &plan, NULL, NULL));
+    assert(player_stage_test_hashed_bytes() == before);
+
+    PlayerRemovalWork work;
+    bool reached = false;
+    assert(player_app_removal_begin(app, 0, 0u, &work, error, sizeof(error)));
+    work.step = test_removal_stop_at_disc;
+    work.step_context = &reached;
+    player_removal_work_run(&work);
+    assert(!player_app_removal_finish(app, &work, error, sizeof(error)));
+    assert(reached && strstr(error, "Choose Remove again") != NULL);
+    assert(app->game_count == 2 && nk_library_find_by_disc_id(&app->library, "RMV05531") != NULL);
+    assert(nk_platform_file_exists(path) && nk_platform_file_exists(digest));
+
+    const uint64_t again = player_stage_test_hashed_bytes();
+    assert(player_app_remove_game_and_data(app, 0, 0u, error, sizeof(error)));
+    assert(player_stage_test_hashed_bytes() - again == sizeof(kImportAbc));
+    assert(app->game_count == 1 && !app->library_notice[0]);
+    assert(nk_platform_path_missing(path) && nk_platform_path_missing(digest));
+    free(app);
+}
+
+/* A removal whose steps are asked while a declined copy still holds the imports lock. */
+typedef struct {
+    PlayerStageImportLease *lease;
+    const char *package;      /* a folder the removal deletes: still there while it waits */
+    unsigned waits, finish_at, stop_at;
+} DeclinedWaitProbe;
+
+static bool test_removal_waits_for_declined(void *context, PlayerRemovalPhase phase, uint32_t files,
+                                            int percent) {
+    DeclinedWaitProbe *probe = (DeclinedWaitProbe *)context;
+    (void)percent;
+    if (!probe->lease) return true;
+    assert(phase == PLAYER_REMOVAL_STARTING && files == 0u);
+    assert(nk_platform_dir_exists(probe->package));
+    probe->waits++;
+    if (probe->stop_at && probe->waits >= probe->stop_at) return false;
+    if (probe->finish_at && probe->waits >= probe->finish_at) {
+        assert(player_stage_finish_import(probe->lease, false));
+        probe->lease = NULL;
+    }
+    return true;
+}
+
+/* Review of #5531: a declined copy holds the imports lock while another worker reads it. A
+ * removal whose own disc copy goes waits for it before it deletes anything; closing ends the
+ * wait, and a wait that runs out refuses the removal with the game and its files untouched. A
+ * picked disc that is still being copied refuses it at once.
+ *
+ * Failing before: the game left the library, its copy could not be locked and stayed on the
+ * disk, and no later Remove or start took it. */
+static void test_content_uri_remove_waits_for_declined(void) {
+    RemovalFixture f;
+    removal_fixture_make(&f, "WAT05531");
+    PlayerApp *app = removal_test_app(&f, "WAT05531");
+    char dir[NK_MAX_PATH], path[NK_MAX_PATH], digest[NK_MAX_PATH], declined[NK_MAX_PATH];
+    char sha[65], error[NK_MAX_PATH + 512];
+    test_content_uri_path(dir, f.data_root, "imports");
+    TestContentUriStream stream = { kImportAbc, sizeof(kImportAbc), 0, NULL };
+    PlayerStageImportOptions options = {
+        .max_bytes = sizeof(kImportAbc), .expected_bytes = sizeof(kImportAbc), .keep_digest = true,
+    };
+    assert(test_content_uri_copy(dir, "Mine.iso", &stream, &options, path, sha, error));
+    test_content_uri_path(digest, dir, ".Mine.iso.sha256");
+    snprintf(app->games[0].source_image_path, sizeof(app->games[0].source_image_path), "%s", path);
+    snprintf(app->library.entries[0].source_image_path, sizeof(app->library.entries[0].source_image_path), "%s", path);
+    assert(nk_library_save(&app->library, NULL) == NK_OK);
+    DeclinedWaitProbe probe = { .package = f.package };
+    options.lease = &probe.lease;
+    options.library_path = app->library.library_path;
+    stream.pos = 0;
+    assert(test_content_uri_copy(dir, "Declined.iso", &stream, &options, declined, sha, error));
+
+    PlayerRemovalWork work;
+    for (int stop = 0; stop < 2; ++stop) {
+        if (stop) {
+            assert(player_app_removal_begin(app, 0, 0u, &work, error, sizeof(error)));
+            assert(work.imports_wait_ms > 0u);
+            probe.waits = 0u;
+            probe.stop_at = 4u;
+            work.step = test_removal_waits_for_declined;
+            work.step_context = &probe;
+            player_removal_work_run(&work);
+            assert(!player_app_removal_finish(app, &work, error, sizeof(error)));
+            assert(probe.waits == 4u && strstr(error, "Choose Remove again") != NULL);
+        } else {
+            assert(!player_app_remove_game_and_data(app, 0, 0u, error, sizeof(error)));
+            assert(strstr(error, "Wait for the disc copy") != NULL);
+        }
+        assert(app->game_count == 2 && nk_library_find_by_disc_id(&app->library, "WAT05531") != NULL);
+        assert(nk_platform_dir_exists(f.package) && nk_platform_dir_exists(f.games));
+        assert(nk_platform_file_exists(path) && nk_platform_file_exists(digest));
+        assert(!app->library_notice[0]);
+    }
+
+    app->disc_copy_running = true;
+    assert(player_app_removal_blocker(app, 0) != NULL);
+    assert(!player_app_removal_begin(app, 0, 0u, &work, error, sizeof(error)));
+    app->disc_copy_running = false;
+
+    assert(player_app_removal_begin(app, 0, 0u, &work, error, sizeof(error)));
+    probe.waits = probe.stop_at = 0u;
+    probe.finish_at = 4u;
+    work.step = test_removal_waits_for_declined;
+    work.step_context = &probe;
+    player_removal_work_run(&work);
+    assert(player_app_removal_finish(app, &work, error, sizeof(error)));
+    assert(probe.waits == 4u && !probe.lease && !app->library_notice[0]);
+    assert(app->game_count == 1 && nk_platform_path_missing(f.package));
+    assert(nk_platform_path_missing(path) && nk_platform_path_missing(digest));
+    assert(nk_platform_path_missing(declined));
+    /* The lock is free again. */
+    stream.pos = 0;
+    options.lease = NULL;
+    assert(test_content_uri_copy(dir, "After.iso", &stream, &options, path, sha, error));
+    assert(player_stage_remove_imported_disc(path) && nk_platform_path_missing(path));
+    free(app);
+}
+
+/* #5531: in the launcher a declined copy is handed to a worker: declining reads nothing, and
+ * the worker's finish checks the copy and deletes it. Failing before: it was read there. */
+static void test_content_uri_declined_waits_for_worker(void) {
+    RemovalFixture f;
+    removal_fixture_make(&f, "TXN05531");
+    PlayerApp *app = removal_test_app(&f, "TXN05531");
+    char dir[NK_MAX_PATH], path[NK_MAX_PATH], pending[NK_MAX_PATH], sha[65], error[256];
+    test_content_uri_path(dir, f.data_root, "imports");
+    test_content_uri_path(pending, dir, ".Declined.iso.pending");
+    PlayerStageImportLease *lease = NULL;
+    PlayerStageImportOptions options = {
+        .max_bytes = 8, .expected_bytes = 3, .keep_digest = true, .lease = &lease,
+        .library_path = app->library.library_path,
+    };
+    TestContentUriStream stream = { kImportAbc, sizeof(kImportAbc), 0, NULL };
+    assert(test_content_uri_copy(dir, "Declined.iso", &stream, &options, path, sha, error));
+    app->pending_content_import = lease;
+    snprintf(app->pending_content_path, sizeof(app->pending_content_path), "%s", path);
+    app->declines_on_worker = true;
+    const uint64_t before = player_stage_test_hashed_bytes();
+    player_app_finish_content_import(app, false);
+    assert(player_stage_test_hashed_bytes() == before);
+    assert(!app->pending_content_import && app->declined_content_import == lease);
+    assert(nk_platform_file_exists(path) && nk_platform_file_exists(pending));
+    assert(player_stage_finish_import(app->declined_content_import, false));
+    assert(player_stage_test_hashed_bytes() - before == sizeof(kImportAbc));
+    assert(nk_platform_path_missing(path) && nk_platform_path_missing(pending));
+    free(app);
+}
+#endif
+
 /* Removing one title keeps an imported copy another library entry still uses,
  * with its record (review of #3547, mutant P8). */
 static void test_content_uri_shared_import(void) {
@@ -29583,6 +31130,39 @@ static void test_content_uri_outside_imports(void) {
     assert(nk_platform_file_exists(other));
 }
 
+/* Review of #5531: a copy written over in place, at the same size, after its check and before
+ * the deletion is not the checked file any more. The deletion refuses it, and refuses without
+ * the imports lock. */
+static void test_content_uri_rewritten_after_check(void) {
+    char root[NK_MAX_PATH], dir[NK_MAX_PATH], path[NK_MAX_PATH], digest[NK_MAX_PATH];
+    char sha[65], error[256];
+    assert(nk_platform_get_app_data_dir(root, sizeof(root)));
+    test_content_uri_path(dir, root, "imports");
+    TestContentUriStream stream = { kImportAbc, sizeof(kImportAbc), 0, NULL };
+    PlayerStageImportOptions options = {
+        .max_bytes = sizeof(kImportAbc), .expected_bytes = sizeof(kImportAbc), .keep_digest = true,
+    };
+    assert(test_content_uri_copy(dir, "Checked.iso", &stream, &options, path, sha, error));
+    test_content_uri_path(digest, dir, ".Checked.iso.sha256");
+    PlayerStageImportHold *hold = NULL;
+    PlayerStageImportProof proof;
+    assert(player_stage_hold_imports(&hold, 0u, NULL, NULL) == 1 && hold);
+    assert(player_stage_check_imported_disc(path, NULL, NULL, &proof));
+    assert(!player_stage_remove_checked_import(path, &proof, NULL));
+    /* A volume stamps changes in steps of a few milliseconds. */
+#if defined(_WIN32) || defined(_WIN64)
+    Sleep(100);
+#else
+    struct timespec delay = { .tv_sec = 0, .tv_nsec = 100 * 1000 * 1000 };
+    (void)nanosleep(&delay, NULL);
+#endif
+    FILE *file = nk_fopen_utf8(path, "r+b");
+    assert(file && fwrite("abd", 1, 3, file) == 3 && fclose(file) == 0);
+    assert(!player_stage_remove_checked_import(path, &proof, hold));
+    assert(nk_platform_file_exists(path) && nk_platform_file_exists(digest));
+    player_stage_release_imports(hold);
+}
+
 /* An import renamed together with its record is no longer that import: the
  * record names the file it was written as (review of #3547, P2). */
 static void test_content_uri_renamed_import(void) {
@@ -29628,10 +31208,32 @@ static void test_content_uri_preserve_original(bool changed) {
     snprintf(app->library.entries[0].source_image_path, sizeof(app->library.entries[0].source_image_path), "%s", path);
     assert(nk_library_save(&app->library, NULL) == NK_OK);
     PlayerRemovalPlan plan;
+    if (changed) {
+        /* Another size tells it apart without reading it. */
+        write_text_file(path, "abcd");
+        assert(player_app_plan_game_removal(app, 0, &plan) && plan.imported_discs[1][0] == '\0');
+        write_text_file(path, "abd");
+    }
     assert(player_app_plan_game_removal(app, 0, &plan));
-    assert(plan.imported_discs[1][0] == '\0');
-    assert(player_app_remove_game(app, 0));
-    assert(nk_platform_file_exists(path));
+    /* A file with no write record is never named. One written over in place at the same size
+       can only be told by reading it all, which the plan never does (#5531): it is named, and
+       the full check before the deletion keeps it. */
+    assert(strcmp(plan.imported_discs[1], changed ? path : "") == 0);
+    if (changed) {
+        char error[NK_MAX_PATH + 512];
+        assert(player_app_remove_game_and_data(app, 0, 0u, error, sizeof(error)));
+        assert(strstr(app->library_notice, "Rewritten.iso was not deleted") != NULL);
+        /* What the removal's own copy of the app logged is in the player's log. */
+        assert(dev_log_contains(app, "The imported disc copy could not be deleted."));
+        assert(app->game_count == 1);
+    } else {
+        assert(player_app_remove_game(app, 0));
+        assert(!app->library_notice[0]);
+    }
+    FILE *kept = nk_fopen_utf8(path, "rb");
+    char bytes[4] = {0};
+    assert(kept && fread(bytes, 1, sizeof(bytes), kept) == 3 && fclose(kept) == 0);
+    assert(memcmp(bytes, "abd", 3) == 0);
     free(app);
 }
 
@@ -29924,9 +31526,15 @@ static bool test_content_uri_import_verified(const char *only) {
 #endif
         { "font-cleanup", test_content_uri_font_cleanup },
         { "remove-title", test_content_uri_remove_title },
+#ifdef NK_PLAYER_STATE_TEST_SEAMS
+        { "remove-reads-once", test_content_uri_remove_reads_once },
+        { "declined-on-worker", test_content_uri_declined_waits_for_worker },
+        { "remove-waits-for-declined", test_content_uri_remove_waits_for_declined },
+#endif
         { "shared-import", test_content_uri_shared_import },
         { "outside-imports", test_content_uri_outside_imports },
         { "renamed-import", test_content_uri_renamed_import },
+        { "rewritten-after-check", test_content_uri_rewritten_after_check },
     };
     bool ran = false;
     for (size_t i = 0; i < sizeof(cases)/sizeof(cases[0]); ++i) {
@@ -31400,6 +33008,12 @@ static void test_older_saves_more_text(void) {
     assert(strstr(text, "1 more game has") && !strstr(text, "games"));
     player_older_saves_more_text(2u, text, sizeof(text));
     assert(strstr(text, "2 more games have"));
+    /* #5918: one save is not "1 saves". */
+    char line[160];
+    player_saves_unclaimed_text(1u, line, sizeof(line));
+    assert(strstr(line, " 1 save that belongs ") && !strstr(line, "saves"));
+    player_saves_unclaimed_text(2u, line, sizeof(line));
+    assert(strstr(line, " 2 saves that belong "));
 }
 
 /* The library's one notice line holds every notice at its longest: the older-saves notice comes
@@ -31418,14 +33032,53 @@ static void test_library_notices_all_fit(void) {
     FILL_NOTICE(kept_copies_notice, 'f');
     FILL_NOTICE(save_refused_notice, 'g');
     FILL_NOTICE(cancel_notice, 'h');
+    FILL_NOTICE(removed_notice, 'j');
     FILL_NOTICE(older_saves_notice, 'i');
 #undef FILL_NOTICE
-    app->save_backup_failed = true;
+    memset(app->save_backup_notice, 'k', sizeof(app->save_backup_notice) - 1u);
     player_app_library_notices_join(app, joined, sizeof(joined));
     const char *last = strrchr(joined, ' ');
     assert(last && strcmp(last + 1, app->older_saves_notice) == 0);
     free(app);
     puts("[PLAYER_STATE_TEST] ALL LIBRARY NOTICES FIT PASSED");
+}
+
+/* #5918: the start that finishes the first move can still fail for another reason. The library
+   names the kept copies after the card, once. Failing before: only a start that ran the game set
+   the notice, and no later start moves anything, so it never came. */
+static void test_kept_copies_notice_survives_a_failed_start(void) {
+    static const char kept[] = "PSP/SAVEDATA/COMMON01\tTEST59180\tTEST59181\tTEST59181";
+    PlayerApp *app = (PlayerApp *)calloc(1, sizeof(*app));
+    PlayerLaunchWork *work = (PlayerLaunchWork *)calloc(1, sizeof(*work));
+    assert(app && work);
+    player_app_settings_init_default(&app->settings);
+    app->game_count = 1;
+    snprintf(app->games[0].disc_id, sizeof(app->games[0].disc_id), "TEST59180");
+    app->games[0].is_sample = true;
+    player_app_set_view(app, VIEW_LIBRARY);
+    assert(player_app_launch_begin(app, 0, work));
+    work->failed_step = PLAYER_LAUNCH_STEP_START;
+    work->result = NK_ERROR_GENERIC;
+    snprintf(work->session.last_error, sizeof(work->session.last_error), "no such program");
+    snprintf(work->session.stick_kept, sizeof(work->session.stick_kept), "%s", kept);
+    work->session.stick_kept_count = 1u;
+    assert(!player_app_launch_finish(app, work) && app->active_view == VIEW_ERROR);
+    assert(strstr(app->kept_copies_notice, "Kept copies/TEST59181/PSP/SAVEDATA/COMMON01"));
+
+    /* Another failed start, with nothing kept, leaves it for the library. */
+    assert(player_app_launch_begin(app, 0, work));
+    work->failed_step = PLAYER_LAUNCH_STEP_START;
+    work->result = NK_ERROR_GENERIC;
+    assert(!player_app_launch_finish(app, work));
+    assert(app->kept_copies_notice[0]);
+    player_app_set_view(app, VIEW_LIBRARY);
+    assert(app->kept_copies_notice[0] && app->kept_copies_notice_visible);
+    player_app_set_view(app, VIEW_SETTINGS);
+    player_app_set_view(app, VIEW_LIBRARY);
+    assert(!app->kept_copies_notice[0]);
+    free(work);
+    free(app);
+    puts("[PLAYER_STATE_TEST] KEPT COPIES NOTICE SURVIVES A FAILED START PASSED");
 }
 
 /* #4585: after the move, an older Nakagawa (v0.0.4, from a pinned shortcut) still saves into
@@ -31732,6 +33385,15 @@ static void test_older_saves_found_after_the_window(void) {
     app->is_game_running = true;
     assert(!player_app_older_saves_check_due(app, 1u));
     app->is_game_running = false;
+    /* Nor while a removal or a waiting factory reset has the folders it reads (#5531, #5921): on
+       Windows a folder that is being read can't be moved or deleted. */
+    app->removal.running = true;
+    assert(!player_app_older_saves_check_due(app, 1u));
+    app->removal.running = false;
+    app->request_factory_reset = true;
+    assert(!player_app_older_saves_check_due(app, 1u));
+    app->request_factory_reset = false;
+    assert(player_app_older_saves_check_due(app, 1u));
     app->active_view = VIEW_LIBRARY;
     app->game_count = OLDER_SAVES_MANY;
     for (int i = 0; i < OLDER_SAVES_MANY; ++i) {
@@ -33757,6 +35419,34 @@ static void test_automatic_launch_save_backups(const char *self) {
     saves_test_launch(app, saves);
     player_saves_test_fail_rename(0);
     assert(app->save_backup_failed);
+    /* #5918: the library names the game and the reason, not the developer log. */
+    {
+        static char joined[PLAYER_LIBRARY_NOTICES_MAX];
+        player_app_library_notices_join(app, joined, sizeof(joined));
+        assert(app->games[0].title_name[0] && strstr(joined, app->games[0].title_name));
+        assert(strstr(joined, "The backup could not be saved as ") &&
+               strstr(joined, "Back up saves") && !strstr(joined, "developer log"));
+        /* Another game's launch settles nothing; a backup of this one does. */
+        PlayerLaunchWork *work = (PlayerLaunchWork *)calloc(1, sizeof(*work));
+        assert(work);
+        snprintf(work->game.disc_id, sizeof(work->game.disc_id), "TEST59189");
+        work->failed_step = PLAYER_LAUNCH_STEP_START;
+        assert(!player_app_launch_finish(app, work) && app->save_backup_failed);
+        free(work);
+        /* Nor does a start of this one that made no backup, because backups are off. */
+        app->settings.save_backup_keep = 0;
+        saves_test_launch(app, saves);
+        assert(app->save_backup_failed && app->save_backup_notice[0]);
+        app->settings.save_backup_keep = 1;
+        player_app_set_view(app, VIEW_LIBRARY);
+        assert(player_app_back_up_saves(app, 0, "20260101-000005", PLAYER_SAVE_BACKUP_MANUAL,
+                                        manual, sizeof(manual), error, sizeof(error)) ==
+               PLAYER_SAVES_DONE);
+        assert(!app->save_backup_failed);
+        assert(remove(manual) == 0);
+        player_app_library_notices_join(app, joined, sizeof(joined));
+        assert(!strstr(joined, app->games[0].title_name));
+    }
     assert(dev_log_count(app, "SAVE_BACKUP_FAILED") == failures_before + 1u);
     assert(saves_test_entries_containing(backups, "-before-launch") == 3u);
     assert(saves_test_entries_containing(backups, ".part") == 0u);
@@ -33857,13 +35547,18 @@ static void test_automatic_launch_save_backups(const char *self) {
     assert(nk_platform_mkdir_p(redirected));
     removal_test_path(other_save, sizeof(other_save), redirected, "OTHER.BIN", NULL, NULL);
     write_text_file(other_save, "redirected save");
+    /* The backup of the start above failed, and a start that skips its backup settles nothing. */
+    const bool failed_still = app->save_backup_failed;
+#if defined(NK_SAVES_TEST_SEAMS)
+    assert(failed_still);
+#endif
     set_environment_value("SR_MEMSTICK", redirected);
     size_t skipped_before = dev_log_count(app, "SAVE_BACKUP_SKIPPED");
     size_t failed_before = dev_log_count(app, "SAVE_BACKUP_FAILED");
     saves_test_launch(app, redirected);
     assert(dev_log_count(app, "SAVE_BACKUP_SKIPPED") == skipped_before + 1u);
     assert(dev_log_count(app, "SAVE_BACKUP_FAILED") == failed_before);
-    assert(!app->save_backup_failed);
+    assert(app->save_backup_failed == failed_still);
     assert(dev_log_contains(app, "different save folder"));
     assert(saves_test_has_text(other_save, "redirected save"));
     assert(saves_test_entries_containing(backups, "-before-launch") == 1u);
@@ -33985,6 +35680,37 @@ static void test_automatic_launch_save_backups_shared_stick(const char *self) {
     assert(stick_test_zip_count(list[0].path, "PSP/SAVEDATA/TEST05555") == 0u);
     puts("AUTO_SAVE_BACKUP shared stick: the title's units only PASS");
 
+    /* #5945: a save no game is known to have made may be this one's while nothing records its
+       saves. The backup does not guess: it leaves the save out and says so in the log. */
+    assert(dev_log_count(app, "SAVE_BACKUP_UNSURE") == 0u);
+    stick_test_file(paths.stick, "PSP/SAVEDATA/NAMED0001/DATA.BIN", "made by an old build");
+    saves_test_launch(app, paths.stick);
+    assert(!app->save_backup_failed && dev_log_count(app, "SAVE_BACKUP_UNSURE") == 1u);
+    assert(saves_test_entries_containing(backups, "-before-launch") == 2u);
+    removal_test_path(marker, sizeof(marker), paths.stick, "PSP/SAVEDATA/NAMED0001", NULL, NULL);
+    assert(nk_platform_remove_tree(marker, NULL));
+    puts("AUTO_SAVE_BACKUP shared stick: saves of an unknown game are logged PASS");
+
+#if !defined(_WIN32) && !defined(_WIN64)
+    /* #5945: one of the title's own saves behind a link would be missing from the backup, so the
+       backup fails by its name and makes no snapshot; the game still starts. */
+    {
+        char linked[NK_MAX_PATH * 3], unit[64];
+        snprintf(unit, sizeof(unit), "PSP/SAVEDATA/%sLINK", entry.disc_id);
+        stick_test_path(linked, sizeof(linked), paths.stick, unit);
+        assert(symlink(scratch, linked) == 0);
+        stick_test_file(paths.stick, own_file, "changed beside a link");
+        size_t failed_before = dev_log_count(app, "SAVE_BACKUP_FAILED");
+        saves_test_launch(app, paths.stick);
+        assert(app->save_backup_failed && dev_log_contains(app, unit));
+        assert(dev_log_count(app, "SAVE_BACKUP_FAILED") == failed_before + 1u);
+        assert(saves_test_entries_containing(backups, "-before-launch") == 2u);
+        assert(nk_remove_utf8(linked) == 0);
+        stick_test_file(paths.stick, own_file, "second");
+        puts("AUTO_SAVE_BACKUP shared stick: the title's own odd save refuses the backup PASS");
+    }
+#endif
+
     /* Nothing of the title's changed: no snapshot. Another game's save changed: still none. */
     saves_test_launch(app, paths.stick);
     assert(!app->save_backup_failed);
@@ -34025,10 +35751,19 @@ static void test_automatic_launch_save_backups_shared_stick(const char *self) {
         assert(app->save_backup_failed);
         assert(dev_log_count(app, "SAVE_BACKUP_FAILED") == failed_before + 1u);
         assert(dev_log_count(app, "STICK_IN_USE") > in_use_before);
+        assert(strstr(app->save_backup_notice, "The shared Memory Stick is in use") &&
+               !strstr(app->save_backup_notice, "STICK_IN_USE"));
         assert(dev_log_contains(app, "Nothing was backed up."));
         assert(dev_log_count(app, "started ") == started_before);
         assert(saves_test_entries_containing(backups, "-before-launch") == 3u);
         nk_platform_file_lock_release(&other);
+        /* The advice followed: a manual backup on the stick settles the notice. */
+        char manual[NK_MAX_PATH];
+        assert(player_app_back_up_saves(app, index, "20260101-000004", PLAYER_SAVE_BACKUP_MANUAL,
+                                        manual, sizeof(manual), error, sizeof(error)) ==
+               PLAYER_SAVES_DONE);
+        assert(!app->save_backup_failed && !app->save_backup_notice[0]);
+        assert(remove(manual) == 0);
         puts("AUTO_SAVE_BACKUP shared stick: another holder's lock refuses the backup PASS");
     }
 
@@ -34300,6 +36035,7 @@ int main(int argc, char **argv) {
         test_older_saves_after_move();
         test_older_saves_found_after_the_window();
         test_library_notices_all_fit();
+        test_kept_copies_notice_survives_a_failed_start();
         return 0;
     }
     if (argc == 5 && strcmp(argv[1], "--wrap-psn-fixture") == 0) {
@@ -34360,6 +36096,7 @@ int main(int argc, char **argv) {
         native_test_create_root("save-swaps");
         native_test_isolate_user_data_roots();
         test_saves_interrupted_swaps();
+        test_saves_set_aside();
         return 0;
     }
 #endif
@@ -34597,6 +36334,9 @@ int main(int argc, char **argv) {
     test_removal_takes_every_enhanced_build();
     test_removal_takes_the_android_import_record();
     test_removal_says_when_the_card_stays();
+    test_removal_that_stops_keeps_the_saves();
+    test_removal_stopped_before_the_saves_keeps_them();
+    test_removal_of_many_files_stops_and_resumes();
     test_removal_without_a_library_file_deletes_nothing();
     test_error_card_names_its_own_image();
     test_boot_event_file_is_deleted_under_non_ascii_folder();
@@ -34620,20 +36360,30 @@ int main(int argc, char **argv) {
     test_saves_on_a_ready_shared_stick();
     test_saves_refuse_a_stick_without_its_record();
     test_homebrew_versions_share_their_stick_folder();
+    test_saves_two_games_use_and_unrecorded_ones();
+#if !defined(_WIN32) && !defined(_WIN64)
+    test_saves_odd_stick_entry();
+#endif
     test_remove_stick_notice("SVS03511", true, false);
     test_remove_stick_notice("SVU03511", false, true);
     test_remove_stick_notice("SVZ03511", false, false);
+    test_saves_restore_claims_only_what_it_restored();
     test_saves_refuse_while_the_stick_is_moving();
     test_saves_shared_folder_not_made_names_a_step();
     test_saves_folder_refuses_when_the_stick_is_gone();
+    test_homebrew_import_that_cannot_be_read_keeps_its_saves();
 #if defined(NK_SAVES_TEST_SEAMS)
     test_saves_interrupted_swaps();
+    test_saves_set_aside();
     test_saves_ready_stick_restore_stops_part_way();
 #endif
+    test_save_refused_notice_ends_when_settled();
+    test_save_notices_end_without_a_stick_or_a_game();
     test_older_saves_after_move();
     test_older_saves_found_after_the_window();
     test_older_saves_more_text();
     test_library_notices_all_fit();
+    test_kept_copies_notice_survives_a_failed_start();
     test_single_instance_per_data_folder();
     test_disc_picker_failure_shows_a_card();
     test_ignored_argument_text_is_shown_visibly();
@@ -44021,6 +45771,75 @@ int main(int argc, char **argv) {
         assert(!reset->factory_reset_done && !reset->should_quit);
         for (size_t i = 0; i < 4u; ++i) assert(nk_platform_file_exists(marks[i]));
         reset->is_game_running = false;
+
+        /* #5921: nor under a cancelled build that has not ended. Failing before: the folders
+           moved away under it. */
+        reset->build_session.stop_pending = true;
+        memset(&reset->last_error, 0, sizeof(reset->last_error));
+        assert(!player_app_factory_reset(reset, "20261029-010203"));
+        assert(strcmp(reset->last_error.error_code, "FACTORY_RESET_BUSY") == 0);
+        assert(!reset->factory_reset_done);
+        for (size_t i = 0; i < 4u; ++i) assert(nk_platform_file_exists(marks[i]));
+        reset->build_session.stop_pending = false;
+
+#if defined(_WIN32) || defined(_WIN64)
+        /* #5921: nor while the Python install's worker runs, whose flag a new consent card has
+           cleared. Only Windows has that worker; the poll reads its "done" and not the handle. */
+        memset(&reset->last_error, 0, sizeof(reset->last_error));
+        reset->bootstrap_session.thread_handle = reset;
+        assert(!reset->prerequisite_job_started);
+        assert(!player_app_factory_reset(reset, "20261029-010203"));
+        assert(strcmp(reset->last_error.error_code, "FACTORY_RESET_BUSY") == 0);
+        assert(!reset->factory_reset_done);
+        reset->bootstrap_session.thread_handle = NULL;
+#endif
+
+        /* #5921: the event loop's own workers. While a measurement of a folder's size still
+           runs, a pressed Reset waits, with no card; once it has ended the reset may go. */
+        memset(&reset->last_error, 0, sizeof(reset->last_error));
+        assert(player_app_factory_reset_step(reset, false, false, 5u) == PLAYER_FACTORY_RESET_NONE);
+        player_app_set_view(reset, VIEW_CONFIRM_FACTORY_RESET);
+        reset->request_factory_reset = true;
+        assert(player_app_factory_reset_step(reset, false, true, 0u) == PLAYER_FACTORY_RESET_WAIT);
+        assert(player_app_factory_reset_step(reset, false, true, PLAYER_FACTORY_RESET_WAIT_MS) ==
+               PLAYER_FACTORY_RESET_WAIT);
+        assert(reset->request_factory_reset && reset->last_error.error_code[0] == '\0' &&
+               reset->active_view == VIEW_CONFIRM_FACTORY_RESET);
+        assert(player_app_factory_reset_step(reset, false, false, PLAYER_FACTORY_RESET_WAIT_MS) ==
+               PLAYER_FACTORY_RESET_GO);
+        assert(!reset->request_factory_reset && reset->last_error.error_code[0] == '\0');
+        /* A worker that does not end: the card, once the wait's bound is reached. */
+        reset->request_factory_reset = true;
+        assert(player_app_factory_reset_step(reset, false, true, 100u) == PLAYER_FACTORY_RESET_WAIT);
+        assert(player_app_factory_reset_step(reset, false, true,
+                                             100u + PLAYER_FACTORY_RESET_WAIT_MS) ==
+               PLAYER_FACTORY_RESET_NONE);
+        assert(strcmp(reset->last_error.error_code, "FACTORY_RESET_BUSY") == 0 &&
+               !reset->request_factory_reset);
+        /* The next Reset has a wait of its own.
+           MUTANT: keep factory_reset_waiting_since_ms -- the card again, at once. */
+        player_app_set_view(reset, VIEW_CONFIRM_FACTORY_RESET);
+        reset->request_factory_reset = true;
+        assert(player_app_factory_reset_step(reset, false, true,
+                                             200u + PLAYER_FACTORY_RESET_WAIT_MS) ==
+               PLAYER_FACTORY_RESET_WAIT);
+        assert(player_app_factory_reset_step(reset, false, false,
+                                             300u + PLAYER_FACTORY_RESET_WAIT_MS) ==
+               PLAYER_FACTORY_RESET_GO);
+        /* A job that takes minutes: the card at once. Leaving the page: no reset, no card. */
+        memset(&reset->last_error, 0, sizeof(reset->last_error));
+        player_app_set_view(reset, VIEW_CONFIRM_FACTORY_RESET);
+        reset->request_factory_reset = true;
+        assert(player_app_factory_reset_step(reset, true, false, 1u) == PLAYER_FACTORY_RESET_NONE);
+        assert(strcmp(reset->last_error.error_code, "FACTORY_RESET_BUSY") == 0);
+        memset(&reset->last_error, 0, sizeof(reset->last_error));
+        player_app_set_view(reset, VIEW_CONFIRM_FACTORY_RESET);
+        reset->request_factory_reset = true;
+        assert(player_app_factory_reset_step(reset, false, true, 1u) == PLAYER_FACTORY_RESET_WAIT);
+        player_app_set_view(reset, VIEW_SETTINGS);
+        assert(player_app_factory_reset_step(reset, false, false, 2u) == PLAYER_FACTORY_RESET_NONE);
+        assert(!reset->request_factory_reset && reset->last_error.error_code[0] == '\0');
+        for (size_t i = 0; i < 4u; ++i) assert(nk_platform_file_exists(marks[i]));
 
         /* Audit 2026-11-17: a problem report and a package age scan work in the user
            data too. Failing before: the reset moved the folders out from under both. */

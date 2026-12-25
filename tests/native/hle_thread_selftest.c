@@ -48746,6 +48746,33 @@ static void test_saves_claims_record(void) {
     expect(!strstr(log, CLAIMS_ROOT) && !strstr(log, "NKCLAIMA") && !strstr(log, "BLOCKED"),
            "the write-failure note names no path and no save");
 
+    /* #5945: once it can be written, the next write to the same file, with no new name, puts
+     * every name the run could not write into the record; so does the next SAVE of the same
+     * game. MUTANT: drop claims_retry_locked -- both records stay missing. */
+    nk_platform_remove_tree(blocker, NULL);
+    remove(blocker);
+    nk_platform_mkdir_p(blocker);
+    expect(claims_test_open("ms0:/PSP/COMMON/BLOCKED.BIN", 0x0002u) < 0x80000000u,
+           "a file that exists opens for writing");
+    read = nk_memstick_claims_read_file(blocked, &claims, err, sizeof(err));
+    expect(read == NK_MEMSTICK_CLAIMS_OK && claims.game_name_count == 1u &&
+               strcmp(claims.game_names[0], "NKCLAIMA") == 0 && claims.path_count == 2u &&
+               strcmp(claims.paths[0], "PSP/COMMON/BLOCKED.BIN") == 0 &&
+               strcmp(claims.paths[1], "PSP/COMMON/BLOCKED2.BIN") == 0,
+           "a claims record that could not be written is written at the next write to the same file");
+    nk_memstick_claims_free(&claims);
+    nk_platform_remove_tree(blocker, NULL);
+    claims_test_write(blocker, "not a folder");
+    sr_hle_test_saves_claims_reset();
+    (void)claims_test_save("NKCLAIMA");
+    remove(blocker);
+    nk_platform_mkdir_p(blocker);
+    (void)claims_test_save("NKCLAIMA");
+    read = nk_memstick_claims_read_file(blocked, &claims, err, sizeof(err));
+    expect(read == NK_MEMSTICK_CLAIMS_OK && claims.game_name_count == 1u,
+           "the next SAVE of the same game writes a claims record that could not be written");
+    nk_memstick_claims_free(&claims);
+
     hle_test_setenv("SR_SAVES_CLAIMS", saved_claims);
     hle_test_setenv("SR_MEMSTICK", saved_ms);
     sr_hle_test_saves_claims_reset();

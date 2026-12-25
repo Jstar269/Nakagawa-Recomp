@@ -79,6 +79,8 @@ void player_ui_art_invalidate_covers(PlayerUiArt *art);
 
 /* True while the worker may still have a cached cover file open: a cache delete
    waits for it to finish (Windows refuses to delete an open file). */
+/* Whether the worker reads a disc image or a cover now. */
+bool player_ui_art_reading(const PlayerUiArt *art);
 bool player_ui_art_reading_cover(const PlayerUiArt *art);
 
 /* True while a read runs or one is waiting to start (tests wait on it). */

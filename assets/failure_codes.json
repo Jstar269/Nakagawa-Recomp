@@ -1958,6 +1958,12 @@
         "player"
       ]
     },
+    "SAVES_SET_ASIDE_FAILED": {
+      "stage": "host",
+      "in": [
+        "player"
+      ]
+    },
     "TEXTURE_PACK_PICKER_FAILED": {
       "stage": "host",
       "in": [

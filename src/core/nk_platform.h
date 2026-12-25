@@ -241,6 +241,10 @@ typedef struct {
        file it cannot open keeps 0 (not known) and still counts, instead of failing
        the walk. */
     bool want_links;
+    /* Set before the first walk to be able to end one: asked at each file, and true
+       fails the walk (#5531). */
+    bool (*stop)(void *ctx);
+    void *stop_ctx;
     /* Every name met: what a copy of the trees writes, links not kept. */
     uint64_t name_bytes;
     /* Entries the listings could not size (skipped_name of nk_platform_list_dir_sized). */
@@ -266,6 +270,13 @@ void nk_platform_tree_tally_free(NkTreeTally *tally);
  * top-level child named skip_child (NULL for none) is kept, and then so is
  * path. A missing path is already gone: true. */
 bool nk_platform_remove_tree(const char *path, const char *skip_child);
+/* Asked after each file, link or folder nk_platform_remove_tree_steps deleted;
+ * false stops the removal there. */
+typedef bool (*NkRemoveStepFn)(void *ctx);
+/* nk_platform_remove_tree with a step (NULL for none). False too when a step
+ * stopped it: what is left can be removed by another call (#5531). */
+bool nk_platform_remove_tree_steps(const char *path, const char *skip_child,
+                                   NkRemoveStepFn step, void *ctx);
 /* Remove the directory at path only when it is empty: one call the host refuses
  * for a directory that holds anything, so an entry another program adds at the
  * same moment is never removed (Win32 RemoveDirectoryW, POSIX rmdir). False when
@@ -642,6 +653,8 @@ void nk_platform_file_lock_release(NkFileLock *lock);
    descriptor (nk_platform_spawn_locked_process) keeps the lock until it exits. Win32 has no
    inherited reference, so this is nk_platform_file_lock_release there. */
 void nk_platform_file_lock_drop(NkFileLock *lock);
+/* A worker's pause between two tries, under a second. Never on the thread that draws. */
+void nk_platform_sleep_ms(unsigned ms);
 
 /* Structured path routing */
 bool nk_platform_get_path(NkPathType type, char *out_path, size_t max_len);

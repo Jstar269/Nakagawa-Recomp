@@ -356,6 +356,9 @@ struct PlayerUiNk {
     /* Remove from library (#1304): the title the dialog is for, what it lists,
        and the saves box, which every dialog opens unticked. */
     PlayerRemovalPlan remove_plan;
+    struct PlayerUiRemoveSizes *remove_sizes; /* the worker that adds the plan's sizes (#5531) */
+    bool remove_sized;                        /* the plan has its sizes */
+    char remove_progress[96];
     PlayerUiRemoveItem remove_items[PLAYER_UI_REMOVE_ITEM_CAP];
     size_t remove_item_count;
     bool remove_delete_saves;
@@ -382,13 +385,19 @@ struct PlayerUiNk {
     bool saves_ask_other_name;          /* the save's foreign name was confirmed (#2744) */
     PlayerSavesPlace saves_place;
     bool saves_record_missing;  /* a shared stick without its record: nothing is offered (#5943) */
+    bool saves_read_blocked;   /* read while a game started or ran, which can change the saves */
     char saves_unit_text[PLAYER_UI_SAVES_UNIT_CAP][NK_MAX_PATH + 64];
     const char *saves_units[PLAYER_UI_SAVES_UNIT_CAP];
     size_t saves_unit_count;
     size_t saves_units_more;
-    char saves_units_note[160];
+    char saves_units_note[NK_MAX_PATH + 320];
+    bool saves_unsure;
     char saves_units_problem[NK_MAX_PATH * 2 + 128]; /* holds a whole recovery path */
-    char saves_kept_text[PLAYER_UI_SAVES_UNIT_CAP][NK_MAX_PATH]; /* the first move's kept copies */
+    char saves_refused_text[PLAYER_UI_SAVES_UNIT_CAP][NK_SAVEDATA_EVENT_NAME_MAX]; /* #4850 */
+    const char *saves_refused[PLAYER_UI_SAVES_UNIT_CAP];
+    size_t saves_refused_count;
+    size_t saves_refused_more;
+    char saves_kept_text[PLAYER_UI_SAVES_UNIT_CAP][NK_MAX_PATH]; /* the game's kept copies */
     const char *saves_kept[PLAYER_UI_SAVES_UNIT_CAP];
     size_t saves_kept_count;
     size_t saves_kept_more;
@@ -859,6 +868,8 @@ PlayerUiNk *player_ui_nk_create(SDL_Renderer *renderer, SDL_Window *window, Play
     return player;
 }
 
+static void player_ui_remove_sizes_end(PlayerUiNk *player);
+
 void player_ui_nk_destroy(PlayerUiNk *player) {
     if (player == NULL) return;
     if (player->inbox_check.job) {
@@ -869,6 +880,7 @@ void player_ui_nk_destroy(PlayerUiNk *player) {
         free(player->inbox_check.job);
     }
     player_ui_nk_stop_older_saves(player);
+    player_ui_remove_sizes_end(player);
     player_ui_sign_in_wipe(&player->ra_form);
     /* The editor's buffer may still hold a password typed into it. */
     {
@@ -903,6 +915,12 @@ void player_ui_nk_invalidate_cover_art(PlayerUiNk *player) {
 
 bool player_ui_nk_cover_art_reading(const PlayerUiNk *player) {
     return player != NULL && player_ui_art_reading_cover(player->art);
+}
+
+bool player_ui_nk_reading_files(const PlayerUiNk *player) {
+    return player != NULL &&
+           (player_ui_art_reading(player->art) || player_ui_snd0_decoding(player->snd0) ||
+            player->inbox_check.job != NULL);
 }
 
 static bool player_ui_disc_view(PlayerView view) {
@@ -1988,6 +2006,8 @@ static PlayerUiAction player_ui_render_settings(PlayerUiNk *player, PlayerApp *a
     model.cover_art_cache_size = app->cover_art_cache_size_label[0] || !app->cover_storage_measuring
                                      ? app->cover_art_cache_size_label
                                      : NK_UI_STR(SETTINGS_MEASURING);
+    model.build_stopping = player_app_build_stopping_text(app);
+    model.reset_waiting = app->request_factory_reset;
     model.share_system_libraries = app->settings.share_system_libraries;
     /* A warning about the settings file or the launcher window shows on every Settings page,
        since none of them saves while it stands (#4763). What Clear, Remove or Refresh just did
@@ -3149,14 +3169,50 @@ size_t player_ui_nk_test_dump(const PlayerUiNk *player, char *out, size_t cap) {
 }
 #endif
 
-/* Opens the Remove from library dialog for a title, listing what Nakagawa
-   built for it as it is on disk now. */
-static bool player_ui_open_remove(PlayerUiNk *player, const PlayerApp *app, int index) {
+/* The sizes of the Remove from library dialog, added up on a worker of its own (#5531). */
+typedef struct PlayerUiRemoveSizes {
+    SDL_Thread *thread;
+    SDL_AtomicInt done;
+    SDL_AtomicInt cancel;
+    PlayerApp *app;   /* a copy for the worker */
+    int index;
+    PlayerRemovalPlan plan;
+} PlayerUiRemoveSizes;
+
+static bool player_ui_remove_sizes_stopped(void *ctx) {
+    return SDL_GetAtomicInt(&((PlayerUiRemoveSizes *)ctx)->cancel) != 0;
+}
+
+static int SDLCALL player_ui_remove_sizes_worker(void *userdata) {
+    PlayerUiRemoveSizes *job = (PlayerUiRemoveSizes *)userdata;
+#ifdef NK_PLAYER_UI_REGRESSION_TEST
+    const char *hold = getenv("NK_UI_TEST_REMOVE_MEASURE_HOLD_MS");
+    const uint64_t held_until = SDL_GetTicks() + (hold ? strtoul(hold, NULL, 10) : 0u);
+    while (SDL_GetTicks() < held_until && !SDL_GetAtomicInt(&job->cancel)) SDL_Delay(1u);
+#endif
+    (void)player_app_measure_game_removal(job->app, job->index, &job->plan,
+                                          player_ui_remove_sizes_stopped, job);
+    SDL_SetAtomicInt(&job->done, 1);
+    return 0;
+}
+
+/* Ends the worker. Bounded: it asks at every file. */
+static void player_ui_remove_sizes_end(PlayerUiNk *player) {
+    PlayerUiRemoveSizes *job = player->remove_sizes;
+    if (job == NULL) return;
+    SDL_SetAtomicInt(&job->cancel, 1);
+    SDL_WaitThread(job->thread, NULL);
+    free(job->app);
+    free(job);
+    player->remove_sizes = NULL;
+}
+
+/* The plan's kinds as the dialog's rows. */
+static void player_ui_remove_rows(PlayerUiNk *player) {
     static const char *const labels[PLAYER_REMOVAL_KIND_COUNT] = {
         NK_UI_STR(ADAPTER_REMOVE_BUILT_PACKAGE), NK_UI_STR(ADAPTER_REMOVE_BUILD_CACHE),
         NK_UI_STR(ADAPTER_REMOVE_COPIED_DISC_FILES)
     };
-    if (!player_app_plan_game_removal(app, index, &player->remove_plan)) return false;
     player->remove_item_count = 0u;
     for (int kind = 0; kind < PLAYER_REMOVAL_KIND_COUNT; ++kind) {
         if (!player->remove_plan.kind_present[kind] ||
@@ -3168,6 +3224,44 @@ static bool player_ui_open_remove(PlayerUiNk *player, const PlayerApp *app, int 
             player->remove_plan.kind_bytes[kind];
         ++player->remove_item_count;
     }
+}
+
+/* Takes the sizes once the worker has them. */
+static void player_ui_remove_sizes_poll(PlayerUiNk *player) {
+    PlayerUiRemoveSizes *job = player->remove_sizes;
+    if (job == NULL || !SDL_GetAtomicInt(&job->done)) return;
+    player->remove_plan = job->plan;
+    player->remove_sized = true;
+    player_ui_remove_rows(player);
+    player_ui_remove_sizes_end(player);
+}
+
+/* Opens the Remove from library dialog for a title, listing what Nakagawa
+   built for it as it is on disk now. A worker adds the sizes. */
+static bool player_ui_open_remove(PlayerUiNk *player, const PlayerApp *app, int index) {
+    PlayerUiRemoveSizes *job;
+    player_ui_remove_sizes_end(player);
+    if (!player_app_list_game_removal(app, index, &player->remove_plan)) return false;
+    player->remove_sized = false;
+    job = (PlayerUiRemoveSizes *)calloc(1u, sizeof(*job));
+    if (job != NULL) {
+        job->app = player_app_worker_copy(app);
+        job->index = index;
+        job->plan = player->remove_plan;
+        if (job->app != NULL) {
+            job->thread = SDL_CreateThread(player_ui_remove_sizes_worker, NULL, job);
+        }
+    }
+    if (job != NULL && job->thread != NULL) {
+        player->remove_sizes = job;
+    } else {
+        /* Without a worker they are added up here, as the launcher always did. */
+        if (job != NULL) free(job->app);
+        free(job);
+        (void)player_app_measure_game_removal(app, index, &player->remove_plan, NULL, NULL);
+        player->remove_sized = true;
+    }
+    player_ui_remove_rows(player);
     player->remove_delete_saves = false;
     player->remove_delete_disc_copy = false;
     player->remove_focus_pending = true;
@@ -3188,7 +3282,15 @@ static void player_ui_saves_bytes(char *out, size_t cap, uint64_t bytes) {
     }
 }
 
-static void player_ui_saves_reload(PlayerUiNk *player, const PlayerApp *app, int index) {
+/* Why the game's saves are not listed: the page says the sentence, the log keeps its code. */
+static void player_ui_saves_problem(PlayerUiNk *player, const char *problem) {
+    char code[48];
+    (void)snprintf(player->saves_units_problem, sizeof(player->saves_units_problem), "%s",
+                   player_saves_error_split(problem, code, sizeof(code)));
+    fprintf(stderr, "[PLAYER] The Saves page could not list the saves: %s\n", problem);
+}
+
+static void player_ui_saves_reload(PlayerUiNk *player, PlayerApp *app, int index) {
     static const char *const kinds[PLAYER_SAVE_BACKUP_KIND_COUNT] = {
         NK_UI_STR(ADAPTER_SAVES_BACKUP_REGULAR), NK_UI_STR(ADAPTER_SAVES_BACKUP_BEFORE_RESTORE),
         NK_UI_STR(ADAPTER_SAVES_BACKUP_BEFORE_ADD), NK_UI_STR(ADAPTER_SAVES_BACKUP_BEFORE_REMOVE),
@@ -3199,15 +3301,19 @@ static void player_ui_saves_reload(PlayerUiNk *player, const PlayerApp *app, int
     PlayerSaveUnit units[PLAYER_UI_SAVES_UNIT_CAP];
     PlayerSaveUnitSummary summary;
     size_t listed;
+    player->saves_read_blocked = player_app_saves_blocker(app, index) != NULL;
     player->saves_has = false;
     player->saves_part_unread = false;
     player->saves_bytes = 0u;
     player->saves_unit_count = 0u;
     player->saves_units_more = 0u;
     player->saves_units_note[0] = '\0';
+    player->saves_unsure = false;
     player->saves_units_problem[0] = '\0';
     player->saves_kept_count = 0u;
     player->saves_kept_more = 0u;
+    player->saves_refused_count = 0u;
+    player->saves_refused_more = 0u;
     /* A READY shared stick (#2744): the game's saves are its units there. */
     listed = player_app_list_save_units(app, index, units, PLAYER_UI_SAVES_UNIT_CAP, &summary);
     player->saves_place = summary.place;
@@ -3230,28 +3336,37 @@ static void player_ui_saves_reload(PlayerUiNk *player, const PlayerApp *app, int
         }
         player->saves_unit_count = listed;
         player->saves_units_more = summary.unit_count > listed ? summary.unit_count - listed : 0u;
-        if (summary.unclaimed_count > 0u) {
+        player->saves_unsure = summary.unsure_count > 0u;
+        if (player->saves_unsure) {
             (void)snprintf(player->saves_units_note, sizeof(player->saves_units_note),
-                           NK_UI_STR(REMOVE_SAVES_UNCLAIMED_FORMAT),
-                           (unsigned long)summary.unclaimed_count);
+                           NK_UI_STR(REMOVE_SAVES_UNSURE_FORMAT),
+                           (unsigned long)summary.unsure_count);
+        } else if (summary.unclaimed_count > 0u) {
+            player_saves_unclaimed_text((unsigned long)summary.unclaimed_count,
+                                        player->saves_units_note, sizeof(player->saves_units_note));
         }
-        if (summary.problem[0] != '\0') {
+        if (summary.left_out_own) {
             (void)snprintf(player->saves_units_problem, sizeof(player->saves_units_problem),
-                           NK_UI_STR(REMOVE_SAVES_UNITS_PROBLEM_FORMAT), summary.problem);
+                           NK_UI_STR(ADAPTER_SAVES_LEFT_OUT_OWN_FORMAT), summary.left_out);
+        } else if (summary.left_out_count > 0u) {
+            size_t used = strlen(player->saves_units_note);
+            char *at = player->saves_units_note + used;
+            size_t room = sizeof(player->saves_units_note) - used;
+            if (summary.left_out_count == 1u) {
+                (void)snprintf(at, room, NK_UI_STR(REMOVE_SAVES_LEFT_OUT_FORMAT), used ? " " : "",
+                               summary.left_out);
+            } else {
+                (void)snprintf(at, room, NK_UI_STR(REMOVE_SAVES_LEFT_OUT_MORE_FORMAT),
+                               used ? " " : "", summary.left_out,
+                               (unsigned long)(summary.left_out_count - 1u));
+            }
         }
+        if (summary.problem[0] != '\0') player_ui_saves_problem(player, summary.problem);
         if (summary.unit_count > 0u) {
             player->saves_has = true;
             player->saves_bytes = summary.bytes;
         }
         player->saves_part_unread = summary.part_unread || summary.problem[0] != '\0';
-        /* The game's kept copies from the first move, under their own heading. */
-        size_t kept_total = 0u;
-        player->saves_kept_count = player_app_list_kept_copies(
-            app, index, player->saves_kept_text, PLAYER_UI_SAVES_UNIT_CAP, &kept_total);
-        for (size_t i = 0u; i < player->saves_kept_count; ++i)
-            player->saves_kept[i] = player->saves_kept_text[i];
-        player->saves_kept_more = kept_total > player->saves_kept_count
-            ? kept_total - player->saves_kept_count : 0u;
     } else if (summary.place == PLAYER_SAVES_REFUSED) {
         player->saves_part_unread = true;
         if (summary.problem_kind != PLAYER_SAVE_UNITS_PROBLEM_OTHER &&
@@ -3268,14 +3383,27 @@ static void player_ui_saves_reload(PlayerUiNk *player, const PlayerApp *app, int
             (void)snprintf(player->saves_units_problem, sizeof(player->saves_units_problem),
                            NK_UI_STR(REMOVE_SAVES_RECORD_MISSING_FORMAT), folder);
         } else {
-            (void)snprintf(player->saves_units_problem, sizeof(player->saves_units_problem),
-                           NK_UI_STR(REMOVE_SAVES_UNITS_PROBLEM_FORMAT), summary.problem);
+            player_ui_saves_problem(player, summary.problem);
         }
     } else if (player_app_save_folder(&app->games[index], folder, sizeof(folder))) {
         /* Back up stays on for a folder that was not read whole: it names the save it can't read. */
         player->saves_part_unread = !player_app_measure_saves(folder, &bytes);
         player->saves_has = bytes > 0u || player->saves_part_unread;
         player->saves_bytes = bytes;
+    }
+    /* The game's kept copies, and the saves its last run could not use (#4850). */
+    size_t total = 0u;
+    if (summary.place == PLAYER_SAVES_SHARED_STICK || summary.place == PLAYER_SAVES_OLD_FOLDER) {
+        player->saves_kept_count = player_app_list_kept_copies(
+            app, index, player->saves_kept_text, PLAYER_UI_SAVES_UNIT_CAP, &total);
+        for (size_t i = 0u; i < player->saves_kept_count; ++i)
+            player->saves_kept[i] = player->saves_kept_text[i];
+        player->saves_kept_more = total - player->saves_kept_count;
+        player->saves_refused_count = player_app_list_refused_saves(
+            app, index, player->saves_refused_text, PLAYER_UI_SAVES_UNIT_CAP, &total);
+        for (size_t i = 0u; i < player->saves_refused_count; ++i)
+            player->saves_refused[i] = player->saves_refused_text[i];
+        player->saves_refused_more = total - player->saves_refused_count;
     }
     NkMemstickCollisionResult offer = player_app_bring_in_offer(app, index, &player->saves_bring_in);
     player->saves_bring_in_problem[0] = '\0';
@@ -3457,7 +3585,7 @@ static void player_ui_android_op(PlayerUiNk *player, PlayerApp *app, int index, 
     }
 }
 
-static void player_ui_open_saves(PlayerUiNk *player, const PlayerApp *app, int index) {
+static void player_ui_open_saves(PlayerUiNk *player, PlayerApp *app, int index) {
     player->saves_first = 0u;
     player->saves_ask = PLAYER_UI_SAVES_ASK_NONE;
     player->saves_waiting_pick = false;
@@ -3715,7 +3843,7 @@ static void player_ui_saves_add(PlayerUiNk *player, PlayerApp *app, int index,
         return;
     }
     player_ui_saves_status(player, PLAYER_UI_NOTE_NEUTRAL, "");
-    player_app_set_error(app, "SAVES_ADD_FAILED", NK_UI_STR(ADAPTER_SAVES_ADD_ERROR_TITLE),
+    player_app_set_saves_error(app, "SAVES_ADD_FAILED", NK_UI_STR(ADAPTER_SAVES_ADD_ERROR_TITLE),
                          error[0] != '\0' ? error : NK_UI_STR(ADAPTER_SAVES_ADD_ERROR),
                          NK_UI_STR(ADAPTER_RECOVERY_BACK),
                          VIEW_LIBRARY);
@@ -3751,11 +3879,40 @@ static void player_ui_saves_bring_in(PlayerUiNk *player, PlayerApp *app, int ind
             player->saves_status);
 }
 
+/* Set this save aside, confirmed: the save saves_ask_name (#4850). */
+static void player_ui_saves_set_aside(PlayerUiNk *player, PlayerApp *app, int index) {
+    char stamp[24];
+    char error[NK_MAX_PATH + 160];
+    char text[sizeof(player->saves_status)];
+    player->saves_ask = PLAYER_UI_SAVES_ASK_NONE;
+    player_app_save_stamp_now(stamp, sizeof(stamp));
+    player_ui_nk_stop_older_saves(player); /* it reads in the old folder the save can be in */
+    const PlayerSavesResult result = player_app_set_save_aside(
+        app, index, player->saves_ask_name, stamp, NULL, 0u, error, sizeof(error));
+    player_ui_saves_reload(player, app, index);
+    player->saves_focus = player_ui_saves_initial_focus(player);
+    if (result == PLAYER_SAVES_DONE) {
+        (void)snprintf(text, sizeof(text), NK_UI_STR(REMOVE_SAVES_ASIDE_DONE_FORMAT),
+                       player->saves_ask_name, error[0] != '\0' ? " " : "");
+        if (error[0] != '\0') {
+            const size_t used = strlen(text);
+            (void)snprintf(text + used, sizeof(text) - used, "%s", error);
+        }
+        player_ui_saves_status(player, error[0] != '\0' ? PLAYER_UI_NOTE_WARNING
+                                                         : PLAYER_UI_NOTE_DONE, text);
+        return;
+    }
+    player_ui_saves_status(player, PLAYER_UI_NOTE_NEUTRAL, "");
+    player_app_set_error(app, "SAVES_SET_ASIDE_FAILED", NK_UI_STR(REMOVE_SAVES_ASIDE_ERROR_TITLE),
+                         error[0] != '\0' ? error : NK_UI_STR(REMOVE_SAVES_ASIDE_ERROR),
+                         NK_UI_STR(ADAPTER_RECOVERY_BACK), VIEW_LIBRARY);
+}
+
 static void player_ui_saves_op(PlayerUiNk *player, PlayerApp *app, int index, unsigned op,
                                PlayerUiAction *out_action) {
     char stamp[24];
     char path[NK_MAX_PATH];
-    char error[NK_MAX_PATH + 160];
+    char error[sizeof(app->last_error.message)];
     char text[sizeof(player->saves_status)];
     PlayerSavesResult result;
     bool blocked = player_app_saves_blocker(app, index) != NULL || player->saves_record_missing;
@@ -3793,10 +3950,12 @@ static void player_ui_saves_op(PlayerUiNk *player, PlayerApp *app, int index, un
                                    NK_UI_STR(ADAPTER_SAVES_BACKUP_SUCCESS));
         } else if (result == PLAYER_SAVES_NOTHING) {
             player_ui_saves_status(player, PLAYER_UI_NOTE_NEUTRAL,
-                                   NK_UI_STR(ADAPTER_SAVES_NONE_TO_BACK_UP));
+                                   player->saves_unsure
+                                       ? NK_UI_STR(ADAPTER_SAVES_UNSURE_TO_BACK_UP)
+                                       : NK_UI_STR(ADAPTER_SAVES_NONE_TO_BACK_UP));
         } else {
             player_ui_saves_status(player, PLAYER_UI_NOTE_NEUTRAL, "");
-            player_app_set_error(app, "SAVES_BACKUP_FAILED", NK_UI_STR(ADAPTER_SAVES_BACKUP_ERROR_TITLE),
+            player_app_set_saves_error(app, "SAVES_BACKUP_FAILED", NK_UI_STR(ADAPTER_SAVES_BACKUP_ERROR_TITLE),
                                  error[0] != '\0' ? error
                                                   : NK_UI_STR(ADAPTER_SAVES_BACKUP_ERROR),
                                  NK_UI_STR(ADAPTER_RECOVERY_BACK), VIEW_LIBRARY);
@@ -3812,6 +3971,14 @@ static void player_ui_saves_op(PlayerUiNk *player, PlayerApp *app, int index, un
     } else if (op == PLAYER_UI_SAVES_BRING_IN && !blocked && player->saves_bring_in.name[0]) {
         player->saves_ask = PLAYER_UI_SAVES_ASK_BRING_IN;
         player->saves_focus = PLAYER_UI_ID_SAVES_CANCEL;
+    } else if (op >= PLAYER_UI_SAVES_ASIDE_BASE) {
+        size_t row = (size_t)(op - PLAYER_UI_SAVES_ASIDE_BASE);
+        if (row < player->saves_refused_count) {
+            (void)snprintf(player->saves_ask_name, sizeof(player->saves_ask_name), "%s",
+                           player->saves_refused_text[row]);
+            player->saves_ask = PLAYER_UI_SAVES_ASK_ASIDE;
+            player->saves_focus = PLAYER_UI_ID_SAVES_CANCEL;
+        }
     } else if (op >= PLAYER_UI_SAVES_RESTORE_BASE) {
         size_t row = (size_t)(op - PLAYER_UI_SAVES_RESTORE_BASE);
         if (row < player_ui_saves_page_rows(player)) {
@@ -3826,6 +3993,8 @@ static void player_ui_saves_op(PlayerUiNk *player, PlayerApp *app, int index, un
         player->saves_ask = PLAYER_UI_SAVES_ASK_NONE;
     } else if (op == PLAYER_UI_SAVES_CONFIRM && player->saves_ask == PLAYER_UI_SAVES_ASK_BRING_IN) {
         player_ui_saves_bring_in(player, app, index);
+    } else if (op == PLAYER_UI_SAVES_CONFIRM && player->saves_ask == PLAYER_UI_SAVES_ASK_ASIDE) {
+        player_ui_saves_set_aside(player, app, index);
     } else if (op == PLAYER_UI_SAVES_CONFIRM &&
                player->saves_ask == PLAYER_UI_SAVES_ASK_REPLACE) {
         (void)snprintf(path, sizeof(path), "%s", player->saves_ask_path);
@@ -3868,7 +4037,7 @@ static void player_ui_saves_op(PlayerUiNk *player, PlayerApp *app, int index, un
                                                               : PLAYER_UI_NOTE_DONE, text);
         } else {
             player_ui_saves_status(player, PLAYER_UI_NOTE_NEUTRAL, "");
-            player_app_set_error(app, "SAVES_RESTORE_FAILED", NK_UI_STR(ADAPTER_SAVES_RESTORE_ERROR_TITLE),
+            player_app_set_saves_error(app, "SAVES_RESTORE_FAILED", NK_UI_STR(ADAPTER_SAVES_RESTORE_ERROR_TITLE),
                                  error[0] != '\0' ? error
                                                   : NK_UI_STR(ADAPTER_SAVES_RESTORE_ERROR),
                                  NK_UI_STR(ADAPTER_RECOVERY_BACK), VIEW_LIBRARY);
@@ -5158,7 +5327,7 @@ static PlayerUiPrimaryAction player_ui_fill_title(PlayerUiNk *player,
     }
 #endif
     out->save_folder_enabled = game->disc_id[0] != '\0';
-    out->can_remove = player_app_removal_blocker(app, index) == NULL;
+    out->can_remove = player_app_removal_offered(app, index);
     /* Only the title page offers Add to Steam, so only it pays for the shared
        disc ID scan (player_ui_fill_title_page): the library fills every title
        each frame. */
@@ -6062,6 +6231,7 @@ bool player_ui_nk_render(PlayerUiNk *player, PlayerApp *app,
         player->update_question_pushed = false;
         route = nk_ui_router_current(player->router);
     }
+    if (route != PLAYER_UI_ROUTE_REMOVE) player_ui_remove_sizes_end(player);
     if (route != PLAYER_UI_ROUTE_TITLE || player_ui_nk_flow_view(app->active_view)) {
         player->ace_offer_disc[0] = '\0';
         player->ace_build.disc_id[0] = '\0';
@@ -6943,12 +7113,33 @@ bool player_ui_nk_render(PlayerUiNk *player, PlayerApp *app,
             player->update_question_pushed = false;
             action.kind = PLAYER_UI_ACTION_NONE;
         }
+    } else if (route == PLAYER_UI_ROUTE_REMOVE && player_app_removal_running(app)) {
+        PlayerUiRemoveModel model;
+        memset(&model, 0, sizeof(model));
+        model.title = app->removal.title;
+        model.removing = true;
+        model.progress = player->remove_progress;
+        if (app->removal.phase == PLAYER_REMOVAL_CHECKING_DISC) {
+            (void)snprintf(player->remove_progress, sizeof(player->remove_progress),
+                           NK_UI_STR(REMOVE_RUNNING_DISC_FORMAT), app->removal.percent);
+        } else if (app->removal.phase == PLAYER_REMOVAL_DELETING) {
+            (void)snprintf(player->remove_progress, sizeof(player->remove_progress),
+                           NK_UI_STR(REMOVE_RUNNING_FILES_FORMAT),
+                           (unsigned long)app->removal.files);
+        } else {
+            (void)snprintf(player->remove_progress, sizeof(player->remove_progress), "%s",
+                           NK_UI_STR(REMOVE_RUNNING_START));
+        }
+        model.logical_width = scale.logical_w;
+        model.logical_height = scale.logical_h;
+        action = player_ui_screen_remove(player->ui, &model);
     } else if (route == PLAYER_UI_ROUTE_REMOVE) {
         int index = player_app_resolve_game(app, &player->title_game);
+        player_ui_remove_sizes_poll(player);
         /* The dialog closes if its title left the library or can no longer
-           be removed (a build or a launch started under it). */
-        if (index < 0 ||
-            player_app_removal_blocker(app, index) != NULL) {
+           be removed (a build or a launch started under it). A cancelled build that is
+           still ending keeps it open: Remove waits for that (#5921). */
+        if (index < 0 || !player_app_removal_offered(app, index)) {
             (void)nk_ui_router_pop(player->router);
         } else {
             PlayerUiRemoveModel model;
@@ -6963,6 +7154,7 @@ bool player_ui_nk_render(PlayerUiNk *player, PlayerApp *app,
             model.title_index = (size_t)index;
             model.items = player->remove_items;
             model.item_count = player->remove_item_count;
+            model.measuring = !player->remove_sized;
             model.has_saves = player->remove_plan.has_saves;
             model.saves_bytes = player->remove_plan.saves_bytes;
             model.delete_saves = player->remove_delete_saves;
@@ -6970,6 +7162,7 @@ bool player_ui_nk_render(PlayerUiNk *player, PlayerApp *app,
             model.disc_copy_bytes = player->remove_plan.disc_copy_bytes;
             model.delete_disc_copy = player->remove_delete_disc_copy;
             model.files_shared = player->remove_plan.files_shared;
+            model.wait = player_app_build_stopping_text(app);
             for (size_t i = 0; i < sizeof(model.imported_discs) / sizeof(model.imported_discs[0]); i++) {
                 const char *path = player->remove_plan.imported_discs[i];
                 const char *name = path + strlen(path);
@@ -6989,13 +7182,11 @@ bool player_ui_nk_render(PlayerUiNk *player, PlayerApp *app,
                 player->remove_delete_disc_copy = !player->remove_delete_disc_copy;
                 action.kind = PLAYER_UI_ACTION_NONE;
             } else if (action.kind == PLAYER_UI_ACTION_REMOVE_CONFIRM) {
-                /* The removal runs after this frame; the library then
-                   focuses the tile that takes this one's place. */
+                /* The removal starts after this frame, and this card shows it until
+                   player_ui_nk_removal_ended; the library then focuses the tile that takes
+                   this one's place. The size worker holds none of the files it deletes. */
                 if (out_action != NULL) *out_action = action;
-                while (nk_ui_router_depth(player->router) > 1u) {
-                    (void)nk_ui_router_pop(player->router);
-                }
-                player->library_focus_pending = true;
+                player_ui_remove_sizes_end(player);
                 player->library_focus_index = (size_t)index;
                 action.kind = PLAYER_UI_ACTION_NONE;
             }
@@ -7011,6 +7202,7 @@ bool player_ui_nk_render(PlayerUiNk *player, PlayerApp *app,
             PlayerUiSavesModel model;
             const char *blocked = player_app_saves_blocker(app, index);
             if (blocked != NULL) player->saves_ask = PLAYER_UI_SAVES_ASK_NONE;
+            else if (player->saves_read_blocked) player_ui_saves_reload(player, app, index);
             if (player->saves_focus != 0u) {
                 nk_ui_focus(player->ui, player->saves_focus);
                 player->saves_focus = 0u;
@@ -7020,6 +7212,7 @@ bool player_ui_nk_render(PlayerUiNk *player, PlayerApp *app,
             model.title_index = (size_t)index;
             model.host = nk_platform_host_kind();
             model.has_saves = player->saves_has;
+            model.saves_unsure = player->saves_unsure;
             model.saves_bytes = player->saves_bytes;
             model.saves_part_unread = player->saves_part_unread;
             model.rows = player->saves_rows;
@@ -7041,10 +7234,13 @@ bool player_ui_nk_render(PlayerUiNk *player, PlayerApp *app,
                 model.unit_count = player->saves_unit_count;
                 model.units_more = player->saves_units_more;
                 model.units_note = player->saves_units_note;
-                model.kept = player->saves_kept;
-                model.kept_count = player->saves_kept_count;
-                model.kept_more = player->saves_kept_more;
             }
+            model.refused = player->saves_refused;
+            model.refused_count = player->saves_refused_count;
+            model.refused_more = player->saves_refused_more;
+            model.kept = player->saves_kept;
+            model.kept_count = player->saves_kept_count;
+            model.kept_more = player->saves_kept_more;
             model.units_problem = player->saves_units_problem;
             model.unusable = player->saves_record_missing;
             model.status = player->saves_status;
@@ -7522,6 +7718,12 @@ bool player_ui_nk_render(PlayerUiNk *player, PlayerApp *app,
     player->presented_count++;
     player_ui_nk_note_offer_seen(player, app);
     return true;
+}
+
+void player_ui_nk_removal_ended(PlayerUiNk *player) {
+    if (player == NULL) return;
+    while (nk_ui_router_depth(player->router) > 1u) (void)nk_ui_router_pop(player->router);
+    player->library_focus_pending = true;
 }
 
 void player_ui_nk_set_window_seen(PlayerUiNk *player, bool seen) {

@@ -309,8 +309,8 @@ the new player. If **Bring in** appears, check the name and the proposed result,
 again only if it is the save you want. It looks in this player's own save folders, not an external backup.
 If it is missing, do not overwrite the active save to make it appear.
 
-If **Kept copies from the Memory Stick move** appears, it lists this game's surviving
-first-copy entries. They are not the active saves. Leave `saves\Kept copies` in place until you have
+If **Kept copies** appears, it lists this game's surviving first-copy entries and any save you
+[set aside](SETUP.md#your-saves-the-shared-memory-stick). They are not the active saves. Leave `saves\Kept copies` in place until you have
 checked your separate backup. It can also hold later **Bring in** copies that the heading does not list.
 
 **Going back?** Progress made on the shared stick stays there. Follow [the rollback steps](SETUP.md#your-saves-the-shared-memory-stick)

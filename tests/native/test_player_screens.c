@@ -17284,6 +17284,77 @@ static void test_remove_from_library(void) {
           "the disc copy box toggles");
     action = activate_remove_button(PLAYER_UI_ID_REMOVE_CANCEL, &remove);
     CHECK(action.kind == PLAYER_UI_ACTION_BACK, "Cancel leaves the dialog");
+    /* #5531: until the sizes are known the card says so in their place, the choices read the
+       same, and everything on it works. Failing before: the card opened only with its sizes. */
+    remove.measuring = true;
+    nk_ui_begin(ui, 0.0);
+    (void)player_ui_screen_remove(ui, &remove);
+    (void)end_frame(ui);
+    (void)dump_frame(ui, dump, sizeof(dump));
+    CHECK(strstr(dump, "Built package") != NULL && strstr(dump, "\"Measuring\xE2\x80\xA6\"") != NULL &&
+              strstr(dump, " MB") == NULL && strstr(dump, " KB") == NULL &&
+              strstr(dump, "FREES") == NULL,
+          "the card shows no size while the files are measured");
+    CHECK(strstr(dump, "\"ALSO DELETE THIS GAME'S SAVES\"") != NULL &&
+              strstr(dump, "\"ALSO DELETE THE DECRYPTED FILES AND DISC COPY\"") != NULL &&
+              dump_says(dump, "Measuring\xE2\x80\xA6 \xC2\xB7 Your saves stay."),
+          "the choices do not wait for a size");
+    CHECK(activate_remove_button(PLAYER_UI_ID_REMOVE_CONFIRM, &remove).kind ==
+                  PLAYER_UI_ACTION_REMOVE_CONFIRM &&
+              activate_remove_button(PLAYER_UI_ID_REMOVE_DISC_COPY, &remove).kind ==
+                  PLAYER_UI_ACTION_REMOVE_TOGGLE_DISC_COPY &&
+              activate_remove_button(PLAYER_UI_ID_REMOVE_CANCEL, &remove).kind ==
+                  PLAYER_UI_ACTION_BACK,
+          "the buttons work while the files are measured");
+    remove.measuring = false;
+    /* While it runs: what goes, how far it is, and no button that acts. */
+    remove.removing = true;
+    remove.progress = "Files deleted: 1234";
+    nk_ui_begin(ui, 0.0);
+    (void)player_ui_screen_remove(ui, &remove);
+    (void)end_frame(ui);
+    (void)dump_frame(ui, dump, sizeof(dump));
+    CHECK(dump_says(dump, "Removing Synthetic Untested Fixture\xE2\x80\xA6") &&
+              strstr(dump, "Files deleted: 1234") != NULL &&
+              strstr(dump, "Keep Nakagawa open until this is done.") != NULL &&
+              strstr(dump, "ALSO DELETE") == NULL,
+          "a running removal says so and shows how far it is");
+    CHECK(activate_remove_button(PLAYER_UI_ID_REMOVE_CONFIRM, &remove).kind ==
+                  PLAYER_UI_ACTION_NONE &&
+              activate_remove_button(PLAYER_UI_ID_REMOVE_CANCEL, &remove).kind ==
+                  PLAYER_UI_ACTION_NONE,
+          "nothing on the card acts while the removal runs");
+    remove.removing = false;
+    /* The disc copy's choice at every text size: whole inside the card, with the size below.
+       The window is tall, so the card shows it all without a scroll. Failing before: at Larger
+       the label ran past its button's edge. */
+    for (int pct = 100; pct <= 150; pct += 25) {
+        NkUiViewport window = {1280, 2000, 1.0f, 100, pct, 0.0f, 0.0f};
+        const NkUiScale scale = nk_ui_scale_for_viewport(&window);
+        const NkUiDrawList *draw = NULL;
+        NkUiRect card, choice, label;
+        bool cut = false;
+        nk_ui_set_viewport(ui, &window);
+        nk_ui_begin(ui, 0.0);
+        remove.logical_width = scale.logical_w;
+        remove.logical_height = scale.logical_h;
+        remove.delete_disc_copy = true;
+        (void)player_ui_screen_remove(ui, &remove);
+        draw = end_frame(ui);
+        (void)dump_frame(ui, dump, sizeof(dump));
+        CHECK(nk_ui_element_rect(ui, FLOW_ID_CARD, &card) &&
+                  nk_ui_element_rect(ui, PLAYER_UI_ID_REMOVE_DISC_COPY, &choice) &&
+                  rect_inside(choice, card), "the disc copy choice stays inside its card");
+        CHECK(drawn_text_rect(ui, draw, 1280, PLAYER_UI_ID_REMOVE_DISC_COPY, &label, &cut) &&
+                  label.x >= choice.x && label.x + label.w <= choice.x + choice.w + 0.5f,
+              "its label stays inside its button at every text size");
+        CHECK(dump_says(dump, "5.0 MB \xC2\xB7 This can remove the copied disc"),
+              "the disc copy's size is shown under the choice at every text size");
+    }
+    remove.delete_disc_copy = false;
+    remove.logical_width = 1280.0f;
+    remove.logical_height = 800.0f;
+    set_test_viewport(ui, 1280, 800);
     remove.delete_saves = true;
     nk_ui_begin(ui, 0.0);
     (void)player_ui_screen_remove(ui, &remove);
@@ -17302,8 +17373,8 @@ static void test_remove_from_library(void) {
     (void)player_ui_screen_remove(ui, &remove);
     g_remove_draw = end_frame(ui);
     (void)dump_frame(ui, dump, sizeof(dump));
-    CHECK(strstr(dump, "This can remove the copied disc and decrypted files,") != NULL &&
-              strstr(dump, "including files you added.") != NULL,
+    CHECK(dump_says(dump, "This can remove the copied disc and decrypted files, "
+                         "including files you added."),
           "a ticked disc copy box warns about manually added files too");
     CHECK(remove_disc_line_is(ui, g_remove_draw, dump, true),
           "with the disc copy box ticked, the line is a warning and has no check mark");
@@ -17386,6 +17457,82 @@ static void test_remove_from_library(void) {
               "Remove wraps the longest imported disc name inside the card padding");
     }
     nk_ui_destroy(ui);
+}
+
+/* #5921: what a card's button waits for is on the card, and the button does nothing until then.
+ * Failing before: Remove, Reset and Clear shared library cache worked under a cancelled build
+ * that had not ended yet. */
+static void test_buttons_wait_for_a_canceled_build(void) {
+    static const struct {
+        PlayerUiSettingsPage page;
+        NkUiId button;
+        PlayerUiSettingsOp op;
+    } pages[] = {
+        {PLAYER_UI_SETTINGS_PAGE_FACTORY_RESET, PLAYER_UI_ID_SETTINGS_CONFIRM_RESET,
+         PLAYER_UI_SETTINGS_FACTORY_RESET},
+        {PLAYER_UI_SETTINGS_PAGE_BUILD_CACHE, PLAYER_UI_ID_SETTINGS_CLEAR_LIBRARIES,
+         PLAYER_UI_SETTINGS_CLEAR_SHARED_LIBRARIES}
+    };
+    static const char *const texts[] = {NULL, NK_UI_STR(BUILD_STOPPING),
+                                        NK_UI_STR(BUILD_STOP_OVERDUE),
+                                        NK_UI_STR(SETTINGS_FACTORY_RESET_WAITING)};
+    static char dump[DUMP_CAP];
+    NkUiTextBackend text = screen_test_text_backend();
+    PlayerUiRemoveModel remove;
+    memset(&remove, 0, sizeof(remove));
+    remove.title = "Synthetic Untested Fixture";
+    remove.disc_id = "TEST00005";
+    remove.logical_width = 1280.0f;
+    remove.logical_height = 800.0f;
+    /* t: nothing to wait for, the build ends, it does not end, the player's own work. */
+    for (size_t t = 0u; t < sizeof(texts) / sizeof(texts[0]); ++t) {
+        for (size_t p = 0u; p <= sizeof(pages) / sizeof(pages[0]); ++p) {
+            const bool on_remove = p == sizeof(pages) / sizeof(pages[0]);
+            const bool own_work = t == 3u;
+            NkUiConfig config;
+            NkUiEvent activate;
+            PlayerUiSettingsModel settings;
+            PlayerUiAction result = {PLAYER_UI_ACTION_NONE, PLAYER_UI_PRIMARY_NONE, 0u, -1};
+            if (own_work && p != 0u) continue; /* only Reset waits for that */
+            memset(&config, 0, sizeof(config));
+            config.host = NK_UI_HOST_LAUNCHER;
+            config.text = &text;
+            NkUi *ui = screen_ui_create(&config);
+            CHECK(ui != NULL, "create the waiting-button UI");
+            if (ui == NULL) return;
+            set_test_viewport(ui, 1280, 800);
+            memset(&settings, 0, sizeof(settings));
+            settings.logical_width = 1280.0f;
+            settings.logical_height = 800.0f;
+            settings.reset_folders[0] = "C:/synthetic/Nakagawa/data";
+            settings.reset_folder_count = 1u;
+            settings.build_stopping = own_work ? NULL : texts[t];
+            settings.reset_waiting = own_work;
+            if (!on_remove) settings.page = pages[p].page;
+            remove.wait = texts[t];
+            nk_ui_focus(ui, on_remove ? PLAYER_UI_ID_REMOVE_CONFIRM : pages[p].button);
+            memset(&activate, 0, sizeof(activate));
+            activate.type = NK_UI_EV_ACTIVATE;
+            activate.down = true;
+            nk_ui_push_event(ui, &activate);
+            nk_ui_begin(ui, 0.0);
+            result = on_remove ? player_ui_screen_remove(ui, &remove)
+                               : player_ui_screen_settings(ui, &settings);
+            (void)end_frame(ui);
+            (void)dump_frame(ui, dump, sizeof(dump));
+            if (texts[t] == NULL) {
+                CHECK(on_remove ? result.kind == PLAYER_UI_ACTION_REMOVE_CONFIRM
+                                : settings_op_is(result, pages[p].op),
+                      "with nothing to wait for the button works");
+                CHECK(!dump_says(dump, texts[1]) && !dump_says(dump, texts[3]),
+                      "and the card names no wait");
+            } else {
+                CHECK(result.kind == PLAYER_UI_ACTION_NONE, "the button waits");
+                CHECK(dump_says(dump, texts[t]), "and the card says what for");
+            }
+            nk_ui_destroy(ui);
+        }
+    }
 }
 
 /* Whether the dump has a step chip naming `step` ("5  READY" or a check mark
@@ -17631,6 +17778,7 @@ static void test_saves_dialog(void) {
     CHECK(strncmp(shown, "Check", 5u) == 0 &&
               strcmp(shown + 5u, problem + 6u) == 0,
           "the complete Saves recovery path reaches the draw list");
+    const bool had_saves = saves.has_saves;
     /* #5943: a shared stick without its record. The page says so and every button that would
        use the old saves is off; it does not say that there are none. */
     saves.unusable = true;
@@ -17649,7 +17797,14 @@ static void test_saves_dialog(void) {
     CHECK(activate_saves_button(PLAYER_UI_ID_SAVES_BACK, &saves).kind == PLAYER_UI_ACTION_BACK,
           "Back still leaves the page");
     saves.unusable = false;
-    saves.has_saves = true;
+    /* #5918: saves that could not be read are not said to be none. */
+    nk_ui_begin(ui, 0.0);
+    (void)player_ui_screen_saves(ui, &saves);
+    (void)end_frame(ui);
+    (void)dump_frame(ui, dump, sizeof(dump));
+    CHECK(!dump_says(dump, NK_UI_EN_REMOVE_SAVES_EMPTY),
+          "a problem reading the saves does not claim that there are none");
+    saves.has_saves = had_saves;
     saves.units_problem = NULL;
     saves.total = 9u;
     saves.first_row = 4u;
@@ -17749,6 +17904,80 @@ static void test_saves_dialog(void) {
         saves.unit_count = 0u;
         saves.units_more = 0u;
         saves.units_note = NULL;
+        /* #5945: a game whose saves were never recorded is not said to have none. */
+        const bool had_saves = saves.has_saves;
+        saves.has_saves = false;
+        for (int unsure = 0; unsure < 2; ++unsure) {
+            saves.saves_unsure = unsure != 0;
+            nk_ui_begin(ui, 0.0);
+            (void)player_ui_screen_saves(ui, &saves);
+            (void)end_frame(ui);
+            (void)dump_frame(ui, dump, sizeof(dump));
+            CHECK(dump_says(dump, NK_UI_EN_REMOVE_SAVES_EMPTY) == !unsure &&
+                      dump_says(dump, NK_UI_EN_REMOVE_SAVES_EMPTY_UNSURE) == (unsure != 0),
+                  "the Saves card says it can't tell instead of naming no saves");
+        }
+        saves.saves_unsure = false;
+        saves.has_saves = had_saves;
+    }
+    /* #4850: only a save the last run could not use has Set this save aside, on its own row with
+       the reason above; it asks first. The kept copies need no shared stick to be listed. */
+    CHECK(strstr(dump, "SET THIS SAVE ASIDE") == NULL, "an ordinary save has no Set aside");
+    {
+        static const char *const refused[] = {"ULUS99999DATA00", "ULUS99999DATA01"};
+        static const char *const kept[] = {
+            "ULUS99999-aside-20261224-101500/PSP/SAVEDATA/ULUS99999DATA02"
+        };
+        const unsigned aside = PLAYER_UI_ID_SAVES_ASIDE_BASE;
+        saves.refused = refused;
+        saves.refused_count = 1u;
+        saves.kept = kept;
+        saves.kept_count = 1u;
+        nk_ui_begin(ui, 0.0);
+        (void)player_ui_screen_saves(ui, &saves);
+        (void)end_frame(ui);
+        (void)dump_frame(ui, dump, sizeof(dump));
+        CHECK(dump_says(dump, NK_UI_EN_REMOVE_SAVES_ASIDE_NOTE) &&
+                  strstr(dump, "ULUS99999DATA00") != NULL &&
+                  strstr(dump, "ULUS99999DATA01") == NULL &&
+                  strstr(dump, "SET THIS SAVE ASIDE") != NULL,
+              "a refused save is named with the reason and its button");
+        CHECK(strstr(dump, "Kept copies") != NULL &&
+                  strstr(dump, "ULUS99999-aside-20261224-101500") != NULL,
+              "a save set aside from the game's own folder is listed as a kept copy");
+        saves.refused_count = 2u;
+        saves.refused_more = 3u;
+        nk_ui_begin(ui, 0.0);
+        (void)player_ui_screen_saves(ui, &saves);
+        (void)end_frame(ui);
+        (void)dump_frame(ui, dump, sizeof(dump));
+        CHECK(dump_says(dump, NK_UI_EN_REMOVE_SAVES_ASIDE_NOTE_MANY) &&
+                  strstr(dump, "ULUS99999DATA01") != NULL && strstr(dump, "and 3 more") != NULL,
+              "several refused saves are named, and the rest counted");
+        action = activate_saves_button((NkUiId)(aside + 1u), &saves);
+        CHECK(saves_op(action) == PLAYER_UI_SAVES_ASIDE_BASE + 1u && action.title_index == 2u,
+              "Set this save aside names its row (and only asks)");
+        saves.blocked = "Stop the game first: it uses its save folder while it runs.";
+        action = activate_saves_button((NkUiId)aside, &saves);
+        CHECK(action.kind == PLAYER_UI_ACTION_NONE, "a running game keeps Set aside off");
+        saves.blocked = NULL;
+        saves.ask = PLAYER_UI_SAVES_ASK_ASIDE;
+        saves.ask_name = refused[0];
+        nk_ui_begin(ui, 0.0);
+        (void)player_ui_screen_saves(ui, &saves);
+        (void)end_frame(ui);
+        (void)dump_frame(ui, dump, sizeof(dump));
+        CHECK(strstr(dump, "Set ULUS99999DATA00 aside?") != NULL &&
+                  dump_says(dump, NK_UI_EN_REMOVE_SAVES_ASIDE_ASK_NOTE) &&
+                  strstr(dump, "\"SET ASIDE\"") != NULL && strstr(dump, "BACK UP SAVES") == NULL,
+              "the question names the save, says nothing is deleted, and holds the card");
+        action = activate_saves_button(PLAYER_UI_ID_SAVES_CONFIRM, &saves);
+        CHECK(saves_op(action) == PLAYER_UI_SAVES_CONFIRM, "the question's Set aside confirms");
+        saves.ask = PLAYER_UI_SAVES_ASK_NONE;
+        saves.refused = NULL;
+        saves.refused_count = saves.refused_more = 0u;
+        saves.kept = NULL;
+        saves.kept_count = 0u;
     }
     saves.blocked = "Stop the game first: it uses its save folder while it runs.";
     nk_ui_begin(ui, 0.0);
@@ -22916,6 +23145,7 @@ int main(int argc, char **argv) {
     test_tier_table_matches_the_docs();
     test_setting_label_holds_a_long_value();
     test_remove_from_library();
+    test_buttons_wait_for_a_canceled_build();
     test_saves_dialog();
     test_cheats_panel();
     test_cheats_page_turn_slides_nothing();

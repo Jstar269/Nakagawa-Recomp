@@ -1612,6 +1612,25 @@ static void zip_listing_free(ZipListing *list) {
 typedef NkZipStatus (*ZipTreeEntryFn)(void *ctx, const char *name, const char *path,
                                       bool folder, NkZipError *err);
 
+static bool zip_no_entry(const char *name, bool is_dir, void *ctx) {
+    (void)name;
+    (void)is_dir;
+    (void)ctx;
+    return true;
+}
+
+typedef struct {
+    const char *relative;
+    char name[NK_ZIP_MAX_NAME_BYTES + 2];
+} ZipLeftOut;
+
+static bool zip_first_left_out(const char *name, void *ctx) {
+    ZipLeftOut *left = (ZipLeftOut *)ctx;
+    snprintf(left->name, sizeof(left->name), "%s%s%s", left->relative,
+             left->relative[0] ? "/" : "", name);
+    return false;
+}
+
 static NkZipStatus zip_walk_tree(const char *host, const char *relative, unsigned depth,
                                  ZipTreeEntryFn entry, void *ctx, NkZipError *err) {
     ZipListing list;
@@ -1630,8 +1649,12 @@ static NkZipStatus zip_walk_tree(const char *host, const char *relative, unsigne
     /* An entry the listing left out would be missing from the backup without a word,
        and whatever deletes the folder after a backup would delete it unsaved. */
     if (skipped > 0u) {
+        /* The error names the entry; the folder, when the second listing no longer has it. */
+        ZipLeftOut left = {relative, ""};
         zip_listing_free(&list);
-        return zip_fail(err, NK_ZIP_ERR_LEFT_OUT, relative, strlen(relative));
+        (void)nk_platform_list_dir_report_skipped(host, zip_no_entry, zip_first_left_out, &left);
+        const char *named = left.name[0] ? left.name : relative;
+        return zip_fail(err, NK_ZIP_ERR_LEFT_OUT, named, strlen(named));
     }
     nk_zip_sort(list.items, list.count, sizeof(list.items[0]), zip_listed_compare);
     for (size_t i = 0; i < list.count && status == NK_ZIP_OK; ++i) {

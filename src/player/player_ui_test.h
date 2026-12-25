@@ -232,6 +232,8 @@ bool player_ui_test_drop_worker_event(void);
 
 /* The package-status worker. */
 void player_ui_test_delay_package_status_worker(bool (*closing)(void *user));
+/* Holds the folder-size worker as a large folder would, until it is cancelled. */
+void player_ui_test_delay_storage_worker(SDL_AtomicInt *cancel);
 void player_ui_test_package_gate_wait(const GameRecord *game);
 void player_ui_test_package_gate_release(void);
 void player_ui_test_package_gate_destroy(void);
@@ -250,6 +252,8 @@ void player_ui_test_report_post_build_validation(int status, const char *reason,
 void player_ui_test_report_post_build_transition(PlayerApp *app, const char *disc_id,
                                                  int current_index);
 void player_ui_test_hold_disc_check(void);
+/* The removal worker waits NK_UI_TEST_REMOVE_HOLD_MS before it starts, or until stop is set. */
+void player_ui_test_hold_removal(SDL_AtomicInt *stop);
 /* The host file picker, answered by the script's PICK_FILE=<path> the way SDL answers it: the
    callback runs on a thread of its own, as SDL's dialog thread calls it on Windows. False, and
    the picker stays open, until the script has picked a file. */
@@ -366,6 +370,7 @@ static inline bool player_ui_test_drop_worker_event(void) { return false; }
 static inline void player_ui_test_delay_package_status_worker(bool (*closing)(void *user)) {
     (void)closing;
 }
+static inline void player_ui_test_delay_storage_worker(SDL_AtomicInt *cancel) { (void)cancel; }
 static inline void player_ui_test_catalog_begin(PlayerUiTestCatalog *c) { (void)c; }
 static inline void player_ui_test_package_gate_wait(const GameRecord *game) { (void)game; }
 static inline void player_ui_test_package_gate_release(void) {}
@@ -404,6 +409,7 @@ static inline void player_ui_test_report_post_build_transition(PlayerApp *app,
     (void)app; (void)disc_id; (void)current_index;
 }
 static inline void player_ui_test_hold_disc_check(void) {}
+static inline void player_ui_test_hold_removal(SDL_AtomicInt *stop) { (void)stop; }
 static inline bool player_ui_test_answer_picker(SDL_DialogFileCallback callback,
                                                 void *userdata) {
     (void)callback; (void)userdata;

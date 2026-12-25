@@ -199,11 +199,28 @@ bool nk_pbp_homebrew_other_source(const char *pbp_path, const char *iso_path, ch
  * false, with a sentence in problem, when a part could not be deleted. */
 bool nk_pbp_homebrew_delete_import(const char *iso_path, char *problem, size_t problem_size);
 
+/* The file name of that source record, which stands beside the image. It holds the name of the
+ * program's folder on the Memory Stick, so what deletes an import deletes it last (#6002). */
+bool nk_pbp_homebrew_record_name(const char *iso_path, char *out, size_t out_size);
+
 /* Whether anything of an import of the image at iso_path is on the disk: the image, its
  * source record, its view, a staging copy or its seed records. True also when the paths
  * cannot be formed, so a caller that cleans up after a failure keeps what it cannot name.
  * Reads only. */
 bool nk_pbp_homebrew_import_present(const char *iso_path);
+
+/* The PSP/GAME folder a program may have on the Memory Stick although its import can't tell,
+ * because a part of it is missing, damaged or unreadable (#6002). */
+typedef enum {
+    NK_PBP_HB_UNREAD_NONE,  /* the import can be read, or it has no folder there */
+    NK_PBP_HB_UNREAD_NAMED, /* it may be this one, whose name is still known */
+    NK_PBP_HB_UNREAD_ANY    /* no name is left: it may be any */
+} NkPbpHomebrewUnread;
+
+/* What the import of iso_path may have at memstick_root. folder, for at least
+ * NK_PBP_HOMEBREW_FOLDER_NAME_MAX + 1 bytes, gets the name for UNREAD_NAMED. Reads only. */
+NkPbpHomebrewUnread nk_pbp_homebrew_unread_folder(const char *iso_path, const char *memstick_root,
+                                                  char *folder, size_t folder_size);
 
 /* Whether the view at view_root is the folder pbp_path is in as it is now: the
  * folder passes nk_pbp_homebrew_check_folder and its manifest, every file read
