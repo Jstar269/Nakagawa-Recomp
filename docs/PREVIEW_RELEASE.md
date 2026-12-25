@@ -429,7 +429,7 @@ The third rule is for pictures and maps of flat areas, in which nearly everythin
 as an outline: the rest, and the first 16 bytes and the length of every left-out part. Runs with the same outline
 count once. The runs are reported when they have 4,096 bytes or more and their outlines need 400 bytes or more after
 deflate. A left-out part of up to 4,000 bytes stays inside a run of 8 KiB or more, and one of up to 32,000 bytes
-inside a run of 64 KiB or more. A longer one divides the run.
+inside a run of 64 KiB or more. A longer one may divide the run.
 
 The bytes of a ZIP or APK outside its entries' data are scanned too: anything before the first entry or between two,
 the headers, a signing block and the comment. They are listed as `(archive bytes outside the entries, from <offset>)`.
@@ -437,7 +437,7 @@ the headers, a signing block and the comment. They are listed as `(archive bytes
 What the scan does not show:
 
 - A shorter or simpler run than the three rules report is missed, also beside or between such stretches. Examples are
-  a single small icon of flat colours, and a large picture that holds only a rectangle.
+  a small icon of flat colours, however many files hold one each, and a large picture that holds only a rectangle.
 - A module that is still encrypted inside a disc image or an `EBOOT.PBP` is compared as it is stored, and nothing says
   so. Give its decrypted module as well.
 - The bytes of a `.tar.gz` outside its files, such as the headers and the padding, are not scanned.
