@@ -311,7 +311,7 @@ static inline void ge_sprite_axis(float a, float b, float ca, float cb,
  * the rule predicts every marked draw of the ge-aa-line probe (lines, strips, end pixels by direction
  * and end fraction, short and zero-length segments) and the e-line cells of PSP-GE-RASTER-001. The
  * vertices of those draws lie on the 1/16 grid, so taking a position to the nearest 1/16 (ge.c
- * line_aa_grid) is this file's choice, not a measurement.
+ * ge_line_aa_grid) is this file's choice, not a measurement.
  *
  * Along its major axis a segment draws one pixel per pixel column (or row) it crosses, and only
  * the first and last can be left out, so the rule reduces to a first pixel and a count. All
@@ -395,6 +395,63 @@ static inline void ge_line_span(float ax, float ay, float bx, float by, int xmaj
     while (hi != lo && !ge_line_draws(am, an, bm, bn, hi)) hi -= dir;
     *first = (int)(pm + lo);
     *count = (int)((hi - lo) * dir + 1);
+}
+
+/* ---- An antialiased line's coverage and texel point (PSP-GE-AALINE-001, #3325) ----
+ * The measured rule stands above ge.c line_aa_on; ge.c draw_line_vtx and the Vulkan backend's
+ * hook_line take its arithmetic from here. */
+
+/* The coverage alpha of a pixel whose centre lies `dist` pixels from the line on the minor axis. */
+static inline int ge_line_aa_alpha(float dist) {
+    const int a = (int)floorf(128.0f - 256.0f * fabsf(dist) + 0.5f);
+    return a < 0 ? 0 : a > 128 ? 128 : a;
+}
+
+/* The level-0 texel coordinate an antialiased line's pixel (x, y) samples. */
+static inline void ge_line_aa_texel(int x, int y, int xmajor, float dist, int tex_w, int tex_h,
+                                    float *u, float *v) {
+#if defined(SR_GE_AA_LINE_MUTANT) && SR_GE_AA_LINE_MUTANT == 3
+    const int step = dist < 0.0f ? -1 : 1;      /* moved the other way */
+#elif defined(SR_GE_AA_LINE_MUTANT) && SR_GE_AA_LINE_MUTANT == 4
+    const int step = dist > 0.0f ? -1 : 1;      /* a centre on the line moved +1 */
+#else
+    const int step = dist < 0.0f ? 1 : -1;
+#endif
+#if defined(SR_GE_AA_LINE_MUTANT) && SR_GE_AA_LINE_MUTANT == 8
+    if (xmajor) x += step; else y += step;      /* moved along the line */
+#else
+    if (xmajor) y += step; else x += step;
+#endif
+#if defined(SR_GE_AA_LINE_MUTANT) && SR_GE_AA_LINE_MUTANT == 6
+    const float px = (float)x + 0.5f, py = (float)y + 0.5f;   /* the pixel's centre */
+#else
+    const float px = (float)x, py = (float)y;
+#endif
+#if defined(SR_GE_AA_LINE_MUTANT) && SR_GE_AA_LINE_MUTANT == 7
+    *u = px; *v = py;                           /* not scaled by size / 512 */
+#elif defined(SR_GE_AA_LINE_MUTANT) && SR_GE_AA_LINE_MUTANT == 11
+    *u = px * (float)tex_h / 512.0f;         /* u scaled by the height */
+    *v = py * (float)tex_h / 512.0f;
+#else
+    *u = px * (float)tex_w / 512.0f;
+    *v = py * (float)tex_h / 512.0f;
+#endif
+}
+
+/* A line coordinate on the GE's 1/16-pixel grid, rounded to the nearest 1/16: ge.c's choice,
+ * which the measurement cannot distinguish (see the rule in ge.c), not the triangle snap's +0.375. */
+static inline long long ge_line_aa_grid(float v) { return (long long)floorf(v * 16.0f + 0.5f); }
+
+/* The minor-axis distance in pixels from the centre of pixel (major p, minor q) to the line through
+ * (amaj, amin) with deltas (dmaj, dmin), all on the 1/16 grid: positive below or right of the line,
+ * and exactly 0 on it. Positions are within ge.c's GE_RASTER_COORD_LIMIT (2^28 on the grid), so each
+ * product stays inside 64 bits. */
+static inline float ge_line_aa_dist(long long amaj, long long amin, long long dmaj, long long dmin,
+                                    int p, int q) {
+    const long long cmaj = 16LL * p + 8, cmin = 16LL * q + 8;
+    if (dmaj == 0) return (float)(cmin - amin) / 16.0f;
+    const long long num = (cmin - amin) * dmaj - dmin * (cmaj - amaj);   /* 16 * dmaj * d */
+    return (float)((double)num / (16.0 * (double)dmaj));
 }
 
 typedef enum GeCpuPhase {
@@ -563,7 +620,20 @@ typedef struct GeGpuHooks {
      * and invalidates nothing.
      * NULL: the caller asks vram_read for every read. */
     int  (*vram_read_quiet)(uint32_t addr, uint32_t bytes);
+    /* Colour targets in main RAM (#3286). The guest's loads and stores of main RAM call no hook, so
+     * a backend may hold such a target's pixels only while no guest code runs: inside one
+     * ge_run_list. It names the span they lie in by g_ge_ram_lo and g_ge_ram_hi. ram_prepare writes
+     * the pixels that overlap a RAM span back to guest memory before ge.c reads the span, and
+     * ram_release writes every one back and gives the targets up, before ge.c moves guest bytes
+     * itself (a block transfer) and before the run returns. Each returns 0 when the pixels could not
+     * be written back. A backend that never sets the span may leave both NULL. */
+    int  (*ram_prepare)(uint32_t addr, uint32_t bytes);
+    int  (*ram_release)(void);
 } GeGpuHooks;
+
+/* The span of physical RAM addresses [lo, hi) that holds a backend's colour targets in main RAM:
+ * empty (hi 0) when it has none. Only the thread that runs GE lists reads or writes it. */
+extern uint32_t g_ge_ram_lo, g_ge_ram_hi;
 
 /* ---- GPU transform and lighting (#318) ----------------------------------------------------
  *

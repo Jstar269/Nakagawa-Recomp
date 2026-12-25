@@ -2918,8 +2918,8 @@ static void test_ge_aa_lines(void) {
     aal_end("aa_line[alpha-flat-shading]");
     aal_check_steep_alpha_msg("aa_line[alpha-flat-shading]", -1, "a coverage alpha is not the rule's");
 
-    /* ge.c's own choices where the measurement is silent (see line_aa_alpha, line_aa_grid and
-     * line_aa_dist in ge.c), held so that a change to one is made on purpose, not by accident:
+    /* ge.c's own choices where the measurement is silent (see ge_line_aa_alpha,
+     * ge_line_aa_grid and ge_line_aa_dist in ge_shared.h), held so that a change to one is made on purpose, not by accident:
      * none of these values is a PSP measurement. */
     /* the alpha's last unit rounds to the nearest: (100, 50) to (103, 51) puts the centres of
      * (100, 50) and (102, 50) a third of a pixel off the line, 128 - 256/3 = 42.67 -> 43 */

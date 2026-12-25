@@ -73,10 +73,9 @@ Enabled with `SR_GPU_GE=1`. Implementation:
 - **Guest VRAM stays authoritative**: at every flush point (GE list END, framebuffer
   retarget, texture-from-VRAM, CLUT-from-VRAM, present, software fallback) the target
   is rendered and written back to guest VRAM + the software z-buffer in the native
-  format (16-bit round trip is lossless). Anything unsupported — textured lines, clear-mode
-  points, textured points with mip levels,
-  doubled-alpha blend factors, min/max/absdiff blend equations, two distinct FIX
-  constants, partial-byte write masks — flushes and falls back to the software
+  format (16-bit round trip is lossless). Anything unsupported — clear-mode lines and
+  points, textured ones with mip levels, lines textured from the framebuffer they draw,
+  partial-channel write masks — flushes and falls back to the software
   rasterizer in correct order. Presentation/snapshot code is unchanged.
 - A target is known by its address. When the GE draws at that address with another stride or format,
   as a glow pass draws its smaller 8888 copies over the 5650 back buffer several times a frame, the
@@ -85,6 +84,27 @@ Enabled with `SR_GPU_GE=1`. Implementation:
   Freeing it and making another drained the device and made those objects again each time. The
   `target-rekey` cell of `gpu-coherence-selftest` checks guest VRAM and every device pixel on both
   sides of each change, at render scales 1, 2 and 4 and with the twin, and that no target is made.
+- A target's rows may be wider than its image, up to 1024 pixels (#3287). The image holds the first 512
+  pixels of each row, the only ones `ge.c` draws at any stride (`raster_columns`; what a PSP draws past
+  them is not measured), and the rest of the row stays in guest VRAM alone, where another buffer of the
+  same stride may stand beside it. A wider stride stays on `ge.c`, and so does a depth stride (`zbw`, or
+  the colour stride when `zbw` is 0) above 512, which no depth surface holds (`wide_stride`).
+  `wide-stride` in `gpu-coherence-selftest` compares the whole span.
+- A framebuffer in main RAM is a target too (#3286), but only inside one `ge_run_list`. The guest's loads
+  and stores of main RAM call no hook, and no guest code runs inside a run, so the run's end writes every
+  RAM target back and gives it up (`hook_ram_release`), and the next run that draws there seeds it from
+  guest memory again: one upload and one readback a run, however many primitives it draws. Inside the run
+  a draw may bind its image as a texture if every texel lies in the image, once any texel another RAM target
+  drew is written back and copied into it, and with a buffer width of 0 only if the texture is as wide as
+  the stride, because `ge.c` then reads rows of the texture's own width (a VRAM target's bind has none of
+  these rules), and any other read of its bytes by the GE (a decoded texture, vertices, indices, a palette,
+  list words) has them written back first (`hook_ram_prepare`, by the span in `g_ge_ram_lo` and
+  `g_ge_ram_hi`). A framebuffer whose 272 rows leave main RAM stays on `ge.c` (`ram_fb`), and so does a draw
+  into one that textures, at any level, from rows of it inside the scissor, where `ge.c` samples pixels the
+  same draw has stored. A blend into an 8888 RAM framebuffer that fixed function can express uses the
+  fixed-function blend, as one in VRAM does, so guest memory may then differ from `ge.c`'s by up to 2 a colour
+  channel for each blend over a pixel (the bound below), never in alpha. `ram-target` in `gpu-coherence-selftest`
+  compares guest memory at each run's end, and holds its blended 8888 cell to that bound.
 - Ordered dithering is reproduced: `psp.frag` adds the GE's 4x4 matrix (the `dith` push
   constant, enabled by flag bit 512) at the guest pixel position, after the shader blend and
   before the 16-bit store quantization, as `ge.c` does. Fixed-function
@@ -554,8 +574,9 @@ rows (`target_containing` in `ge_gpu.c`). The direct
 bind then needs all of these: the texture format equals the target's pixel format (or the read
 is the palette read below), the texture is
 not swizzled and mipmapping is not active (a mipmap filter with a maximum level above 0), its
-buffer width equals the target's stride (or is 0), the texture address is pixel-aligned inside the
-target and in the 0x04000000 or 0x04400000 view of VRAM, and the target's image holds the guest's
+buffer width equals the target's stride (or is 0), that stride is a whole number of a texture row's
+16-byte lines, the texture lies inside the image's 512 columns where the rows are wider, the texture
+address is pixel-aligned inside the target and in the 0x04000000 or 0x04400000 view of VRAM, and the target's image holds the guest's
 latest CPU writes. Any other read of a render
 target reads the target back to guest VRAM and decodes it there at 1x, the way the GE drew it, so
 the effect shows 1x detail at any render scale. Those reads include:
@@ -715,7 +736,7 @@ readback (120 x 24 = 2,880 µs) never is.
 
 Reading the counts and stepping the rule change nothing the renderer draws: `fallback-notice` in
 `gpu-coherence-selftest` draws 361 frames that fall back through `ge.c` and `hook_tri`, with the rule
-run after each frame and without it, and requires one `logic_op` report on the last frame with the
+run after each frame and without it, and requires one `color_test` report on the last frame with the
 frames' exact counts, and the same picture both ways, equal to `ge.c`'s alone.
 
 ### The values and their basis (2026-11-12)

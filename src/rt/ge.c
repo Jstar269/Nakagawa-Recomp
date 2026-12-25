@@ -80,6 +80,21 @@ static uint32_t ge_r32(uint32_t addr) {
     return sr_r32(addr);
 }
 
+/* The GE's reads of main RAM a backend's colour target may cover (#3286, ge_shared.h). */
+uint32_t g_ge_ram_lo, g_ge_ram_hi;
+static void ge_ram_target_failure(void);
+
+static inline int ge_ram_target_overlaps(uint32_t addr, uint32_t bytes) {
+    const uint32_t phys = addr & 0x0FFFFFFFu;
+    return __builtin_expect(g_ge_ram_hi != 0u, 0) && phys < g_ge_ram_hi && (uint64_t)phys + bytes > g_ge_ram_lo;
+}
+
+static __attribute__((noinline)) void ge_ram_target_prepare(uint32_t addr, uint32_t bytes);
+
+static inline void ge_ram_read_prepare(uint32_t addr, uint32_t bytes) {
+    if (ge_ram_target_overlaps(addr, bytes)) ge_ram_target_prepare(addr, bytes);
+}
+
 /* Keep fixture tracking local to the GE implementation: generated guest code and unrelated
  * HLE memory accesses retain their normal zero-overhead accessors. */
 static uint8_t ge_capture_r8(uint32_t addr) { ge_capture_note_memory(addr, 1); return sr_r8(addr); }
@@ -135,9 +150,9 @@ static uint32_t ge_vram_cli_read32(uint32_t addr) {
 #define MEM_W16(a, v) ((void)(a), (void)(v))
 #define MEM_W32(a, v) ((void)(a), (void)(v))
 #else
-#define MEM_R8(a) (g_ge_capture_active ? ge_capture_r8((a)) : sr_r8((a)))
-#define MEM_R16(a) (g_ge_capture_active ? ge_capture_r16((a)) : sr_r16((a)))
-#define MEM_R32(a) (g_ge_capture_active ? ge_capture_r32((a)) : ge_r32((a)))
+#define MEM_R8(a) (ge_ram_read_prepare((a), 1u), g_ge_capture_active ? ge_capture_r8((a)) : sr_r8((a)))
+#define MEM_R16(a) (ge_ram_read_prepare((a), 2u), g_ge_capture_active ? ge_capture_r16((a)) : sr_r16((a)))
+#define MEM_R32(a) (ge_ram_read_prepare((a), 4u), g_ge_capture_active ? ge_capture_r32((a)) : ge_r32((a)))
 #define MEM_W16(a, v) (g_ge_capture_active ? ge_capture_w16((a), (uint16_t)(v)) : sr_w16((a), (uint16_t)(v)))
 #define MEM_W32(a, v) (g_ge_capture_active ? ge_capture_w32((a), (uint32_t)(v)) : sr_w32((a), (uint32_t)(v)))
 #endif
@@ -1391,6 +1406,20 @@ static void ge_vram_coherence_failure(const char *code, const char *sentence) {
     exit(EXIT_FAILURE);
 }
 
+static void ge_ram_target_failure(void) {
+    ge_vram_coherence_failure("RAM_RENDERER_READBACK_FAILED",
+                              "a picture the renderer drew into main RAM could not be written back yet.");
+}
+
+static void ge_ram_target_prepare(uint32_t addr, uint32_t bytes) {
+    if (s_gpu && s_gpu->ram_prepare && !s_gpu->ram_prepare(addr, bytes)) ge_ram_target_failure();
+}
+
+/* Every colour target in main RAM back to guest memory, and given up (GeGpuHooks.ram_release). */
+static void ge_ram_target_release(void) {
+    if (g_ge_ram_hi && s_gpu && s_gpu->ram_release && !s_gpu->ram_release()) ge_ram_target_failure();
+}
+
 void sr_ge_vram_read_prepare(uint32_t physical_addr, uint32_t width) {
     if (s_zbuf_guest_dirty && ge_zbuf_range_overlaps(physical_addr, width) &&
         !ge_zbuf_materialize_current())
@@ -1719,15 +1748,18 @@ static void decode_vtype(uint32_t vt, VFmt *v) {
     v->stride = v->one_stride * v->morph_n;
 }
 
-/* Host bytes of a guest span wholly inside main RAM, or NULL when the span leaves RAM or a
- * capture must see each read: there MEM_R* has no side effect a plain load would skip. */
+/* Host bytes of a guest span wholly inside main RAM, or NULL when the span leaves RAM, a capture
+ * must see each read, or a backend's colour target in RAM overlaps it (#3286: each MEM_R* then has
+ * that target's pixels written back first): elsewhere MEM_R* has no side effect a plain load would
+ * skip. */
 static const uint8_t *ge_ram_span(uint32_t addr, uint32_t bytes) {
 #ifdef SR_GE_VRAM_DECODER_CLI
     (void)addr; (void)bytes;
     return NULL;
 #else
     const uint32_t phys = SR_PHYS(addr);
-    if (g_ge_capture_active || phys < SR_RAM_BASE || phys >= SR_GUEST_RAM_END || bytes > SR_GUEST_RAM_END - phys)
+    if (g_ge_capture_active || phys < SR_RAM_BASE || phys >= SR_GUEST_RAM_END || bytes > SR_GUEST_RAM_END - phys ||
+        ge_ram_target_overlaps(phys, bytes))
         return NULL;
     return SR_HOST_LINEAR(addr);
 #endif
@@ -4738,7 +4770,7 @@ static void raster_tri_and_wings(const Vtx *A, const Vtx *B, const Vtx *C, int p
  *   - the texture's own filter samples that point (nearest: one texel; bilinear: a texel
  *     boundary on a 512-texel axis, so the two texels either side).
  * d and its sign come from the vertices on the GE's 1/16-pixel grid in integer arithmetic
- * (line_aa_dist), so a centre exactly on the line is exactly on it: in float32 some centres of a
+ * (ge_line_aa_dist), so a centre exactly on the line is exactly on it: in float32 some centres of a
  * long exact diagonal land a hair to either side and would move their texel the wrong way.
  * The rounding of the alpha's last unit, other slopes, lengths, texture sizes and wrap modes than
  * those drawn, clear mode, flat shading and mip levels are not measured; which pixels a segment
@@ -4746,7 +4778,7 @@ static void raster_tri_and_wings(const Vtx *A, const Vtx *B, const Vtx *C, int p
  * choice within the measured +-1, and so are leaving clear mode unantialiased (which shows nowhere
  * here yet: a clear-mode line writes no fragment alpha in this file, #3249) and replacing the
  * alpha flat shading picks. So is how a line's vertices reach the 1/16 grid: every vertex, through
- * or transform mode, is rounded to the nearest 1/16 (line_aa_grid). Every published vertex lies on
+ * or transform mode, is rounded to the nearest 1/16 (ge_line_aa_grid). Every published vertex lies on
  * the grid, so the measurement cannot tell that rule from another, and it differs from the
  * triangle snap (floor(x * 16 + 0.375) in raster_tri and wide_tri, itself taken from PPSSPP, not
  * from a PSP measurement). An immediate-mode line (VAP, ge_imm_draw) takes
@@ -4755,7 +4787,8 @@ static void raster_tri_and_wings(const Vtx *A, const Vtx *B, const Vtx *C, int p
  *
  * SR_GE_AA_LINE_MUTANT (ge-aa-line-mutants in mk/selftests.mk) breaks the rule one way per value,
  * each of which ge-cpu-profile-validate-selftest's antialiased-line cases must catch; 0, the
- * default, is the real code. 14 sits in ge_line_before_end (ge_shared.h), 15 in draw_line_vtx. */
+ * default, is the real code. 3, 4, 6, 7, 8 and 11 sit in ge_line_aa_texel and 14 in ge_line_before_end
+ * (ge_shared.h, where the Vulkan backend takes the rule too), 15 in draw_line_vtx. */
 #ifndef SR_GE_AA_LINE_MUTANT
 #define SR_GE_AA_LINE_MUTANT 0
 #endif
@@ -4766,57 +4799,6 @@ static int line_aa_on(void) {
 #else
     return ge.line_aa && !ge.clear;
 #endif
-}
-
-/* The coverage alpha of a pixel whose centre lies `dist` pixels from the line on the minor axis. */
-static int line_aa_alpha(float dist) {
-    const int a = (int)floorf(128.0f - 256.0f * fabsf(dist) + 0.5f);
-    return a < 0 ? 0 : a > 128 ? 128 : a;
-}
-
-/* The level-0 texel coordinate an antialiased line's pixel (x, y) samples. */
-static void line_aa_texel(int x, int y, int xmajor, float dist, float *u, float *v) {
-#if SR_GE_AA_LINE_MUTANT == 3
-    const int step = dist < 0.0f ? -1 : 1;      /* moved the other way */
-#elif SR_GE_AA_LINE_MUTANT == 4
-    const int step = dist > 0.0f ? -1 : 1;      /* a centre on the line moved +1 */
-#else
-    const int step = dist < 0.0f ? 1 : -1;
-#endif
-#if SR_GE_AA_LINE_MUTANT == 8
-    if (xmajor) x += step; else y += step;      /* moved along the line */
-#else
-    if (xmajor) y += step; else x += step;
-#endif
-#if SR_GE_AA_LINE_MUTANT == 6
-    const float px = (float)x + 0.5f, py = (float)y + 0.5f;   /* the pixel's centre */
-#else
-    const float px = (float)x, py = (float)y;
-#endif
-#if SR_GE_AA_LINE_MUTANT == 7
-    *u = px; *v = py;                           /* not scaled by size / 512 */
-#elif SR_GE_AA_LINE_MUTANT == 11
-    *u = px * (float)ge.tex_h / 512.0f;         /* u scaled by the height */
-    *v = py * (float)ge.tex_h / 512.0f;
-#else
-    *u = px * (float)ge.tex_w / 512.0f;
-    *v = py * (float)ge.tex_h / 512.0f;
-#endif
-}
-
-/* A line coordinate on the GE's 1/16-pixel grid, rounded to the nearest 1/16: this file's choice,
- * which the measurement cannot distinguish (see the rule above), not the triangle snap's +0.375. */
-static long long line_aa_grid(float v) { return (long long)floorf(v * 16.0f + 0.5f); }
-
-/* The minor-axis distance in pixels from the centre of pixel (major p, minor q) to the line through
- * (amaj, amin) with deltas (dmaj, dmin), all on the 1/16 grid: positive below or right of the line,
- * and exactly 0 on it. Positions are within GE_RASTER_COORD_LIMIT (2^28 on the grid), so each
- * product stays inside 64 bits. */
-static float line_aa_dist(long long amaj, long long amin, long long dmaj, long long dmin, int p, int q) {
-    const long long cmaj = 16LL * p + 8, cmin = 16LL * q + 8;
-    if (dmaj == 0) return (float)(cmin - amin) / 16.0f;
-    const long long num = (cmin - amin) * dmaj - dmin * (cmaj - amaj);   /* 16 * dmaj * d */
-    return (float)((double)num / (16.0 * (double)dmaj));
 }
 
 /* Line rasterizer (DDA), used for prim types 1/2 in both modes. */
@@ -4856,10 +4838,10 @@ static void draw_line_vtx(const Vtx *A, const Vtx *B, int persp) {
     ge_line_span(A->x, A->y, B->x, B->y, xmajor, &p0, &steps);
 #endif
     if (steps>2048) steps=2048;
-    /* The antialiased line on the 1/16 grid (line_aa_dist). */
-    const long long g_amaj = line_aa_grid(a_major), g_amin = line_aa_grid(a_minor);
-    const long long g_dmaj = line_aa_grid(xmajor ? B->x : B->y) - g_amaj;
-    const long long g_dmin = line_aa_grid(xmajor ? B->y : B->x) - g_amin;
+    /* The antialiased line on the 1/16 grid (ge_line_aa_dist). */
+    const long long g_amaj = ge_line_aa_grid(a_major), g_amin = ge_line_aa_grid(a_minor);
+    const long long g_dmaj = ge_line_aa_grid(xmajor ? B->x : B->y) - g_amaj;
+    const long long g_dmin = ge_line_aa_grid(xmajor ? B->y : B->x) - g_amin;
     for (int i=0; i<steps; i++) {
         int p = p0 + i * dir;
         float t = d_major != 0.0f ? ((float)p + 0.5f - a_major) / d_major : 0.0f;
@@ -4869,18 +4851,18 @@ static void draw_line_vtx(const Vtx *A, const Vtx *B, int persp) {
         int x = xmajor ? p : q, y = xmajor ? q : p;
         float u=0, fv=0;
         float rho2 = 0.0f, lq = 1.0f;
-        /* An antialiased line's coverage alpha and texel point (line_aa_texel): the distance of
+        /* An antialiased line's coverage alpha and texel point (ge_line_aa_texel): the distance of
          * the pixel's centre from the line along the minor axis, positive below or right of it. */
 #if SR_GE_AA_LINE_MUTANT == 10
         const float aa_dist = (float)q + 0.5f - minor_at;                 /* float32, not the grid */
-        (void)g_amaj; (void)g_amin; (void)g_dmaj; (void)g_dmin; (void)line_aa_dist;
+        (void)g_amaj; (void)g_amin; (void)g_dmaj; (void)g_dmin; (void)ge_line_aa_dist;
 #elif SR_GE_AA_LINE_MUTANT == 12
-        const float aa_dist = (float)dir * line_aa_dist(g_amaj, g_amin, g_dmaj, g_dmin, p, q);   /* side flipped in reverse */
+        const float aa_dist = (float)dir * ge_line_aa_dist(g_amaj, g_amin, g_dmaj, g_dmin, p, q);   /* side flipped in reverse */
 #else
-        const float aa_dist = aa ? line_aa_dist(g_amaj, g_amin, g_dmaj, g_dmin, p, q) : 0.0f;
+        const float aa_dist = aa ? ge_line_aa_dist(g_amaj, g_amin, g_dmaj, g_dmin, p, q) : 0.0f;
 #endif
         if (aa && textured) {
-            line_aa_texel(x, y, xmajor, aa_dist, &u, &fv);
+            ge_line_aa_texel(x, y, xmajor, aa_dist, ge.tex_w, ge.tex_h, &u, &fv);
         } else if (textured) {
             float du_dt = B->u - A->u;
             float dv_dt = B->v - A->v;
@@ -4902,13 +4884,13 @@ static void draw_line_vtx(const Vtx *A, const Vtx *B, int persp) {
         int r=(int)(A->r+(B->r-A->r)*t), g=(int)(A->g+(B->g-A->g)*t);
         int b=(int)(A->b+(B->b-A->b)*t), a=(int)(A->a+(B->a-A->a)*t);
 #if SR_GE_AA_LINE_MUTANT == 13
-        if (aa) a = line_aa_alpha(aa_dist);         /* before flat shading picks the alpha */
+        if (aa) a = ge_line_aa_alpha(aa_dist);         /* before flat shading picks the alpha */
 #endif
         if (!ge.shade_gouraud) { r=B->r; g=B->g; b=B->b; a=B->a; }
 #if SR_GE_AA_LINE_MUTANT == 2
-        if (aa) (void)line_aa_alpha(aa_dist);       /* the vertex alpha kept */
+        if (aa) (void)ge_line_aa_alpha(aa_dist);       /* the vertex alpha kept */
 #elif SR_GE_AA_LINE_MUTANT != 9 && SR_GE_AA_LINE_MUTANT != 13
-        if (aa) a = line_aa_alpha(aa_dist);
+        if (aa) a = ge_line_aa_alpha(aa_dist);
 #endif
         float lz = A->z+(B->z-A->z)*t;
         if (!zrange_ok(lz, persp)) { if (s_stat_on > 0) s_stat.zrange++; continue; }
@@ -4924,7 +4906,7 @@ static void draw_line_vtx(const Vtx *A, const Vtx *B, int persp) {
         if (!shade(u,fv,rho2,ge_lod_log16(sqrtf(rho2)),lq,fog,r,g,b,a,&sr,&sg,&sb,&sa)) continue;
 #endif
 #if SR_GE_AA_LINE_MUTANT == 9
-        if (aa) sa = line_aa_alpha(aa_dist);        /* coverage after the texture function */
+        if (aa) sa = ge_line_aa_alpha(aa_dist);        /* coverage after the texture function */
 #endif
         put_px_rgba_tested(x,y,clamp_z(lz),use_z,sr,sg,sb,sa);
     }
@@ -8868,6 +8850,7 @@ uint32_t ge_run_list(uint32_t addr, int resume) {
     sr_rt_phase = SR_RT_PHASE_GE;
     uint32_t next_addr = ge_run_list_inner(addr, resume);
     if (g_ge_capture_active) ge_capture_note_run_end(next_addr, g_ge_list_commands);
+    ge_ram_target_release();   /* guest code runs next, and its RAM accesses call no hook */
     sr_rt_phase = rt_phase_saved;
     if (perf_started) sr_perf_ge_cpu(perf_started);
     if (sr_perf_enabled && s_cpu_profile) {
@@ -9033,6 +9016,7 @@ static void ge_block_transfer(uint32_t startdata) {
                          ge_span_touches_swizzled_view(dst.first, dst.total_bytes);
     if (!any_view && s_gpu && s_gpu->xfer && s_gpu->xfer(startdata)) return;   /* GPU-side blit */
     if (s_gpu && s_gpu->flush) s_gpu->flush("xfersrc");
+    ge_ram_target_release();   /* the copy below reads and writes host bytes */
     for (uint32_t y = 0; y < h; y++) {
         uint32_t so = src.first + y * src.row_pitch;
         uint32_t dofs = dst.first + y * dst.row_pitch;
