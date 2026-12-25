@@ -1470,7 +1470,7 @@ static void player_go_back(PlayerApp *app, SDL_Window *window, bool *running,
         player_app_close_achievements_sign_in(app);
     } else if (app->active_view == VIEW_PREREQ_ABOUT) {
         player_app_close_notices(app);
-    } else if (app->active_view == VIEW_BUILD_CACHE ||
+    } else if (app->performance_page || app->active_view == VIEW_BUILD_CACHE ||
                app->active_view == VIEW_UPDATES ||
                app->active_view == VIEW_CONFIRM_FACTORY_RESET ||
                app->active_view == VIEW_ONLINE_SETTINGS ||
@@ -3421,6 +3421,8 @@ static void player_ui_settings_apply(PlayerApp *app, PlayerUiSettingsOp op, size
         case PLAYER_UI_SETTINGS_MUSIC_VOLUME_UP:
             player_app_adjust_launcher_music_volume(app, 5);
             break;
+        case PLAYER_UI_SETTINGS_OPEN_PERFORMANCE: player_app_open_performance_page(app); break;
+        case PLAYER_UI_SETTINGS_TOGGLE_PERFORMANCE: player_app_toggle_performance_mode(app); break;
         case PLAYER_UI_SETTINGS_OPEN_ACCESSIBILITY:
             player_app_set_view(app, VIEW_ACCESSIBILITY_SETTINGS);
             break;
@@ -5491,19 +5493,29 @@ static void player_cover_art_unlock_cache(PlayerCoverArt *cover_art) {
     if (cover_art && cover_art->cache_mutex) SDL_UnlockMutex(cover_art->cache_mutex);
 }
 
+/* Ends a download under way; its discs are looked at again when downloads are back on. */
+static void player_cover_art_stop(PlayerApp *app, PlayerCoverArt *cover_art) {
+    if (!cover_art->job) return;
+    player_cover_art_retire(cover_art);
+    for (int g = 0; g < app->game_count; g++) {
+        if (app->cover_art_state[g] == PLAYER_COVER_FETCHING) {
+            app->cover_art_state[g] = PLAYER_COVER_UNCHECKED;
+        }
+    }
+}
+
 static void player_cover_art_tick(PlayerApp *app, PlayerCoverArt *cover_art) {
     if (!app || !cover_art) return;
     player_cover_art_reap(cover_art);
     if (!app->settings.download_cover_art) {
-        if (cover_art->job) {
-            player_cover_art_retire(cover_art);
-            for (int g = 0; g < app->game_count; g++) {
-                if (app->cover_art_state[g] == PLAYER_COVER_FETCHING) {
-                    app->cover_art_state[g] = PLAYER_COVER_UNCHECKED;
-                }
-            }
-        }
+        player_cover_art_stop(app, cover_art);
         return;
+    }
+    /* Performance mode ends a download under way; covers already here are still found below. */
+    const bool downloads = player_app_cover_downloads_on(app);
+    if (!downloads) player_cover_art_stop(app, cover_art);
+    for (int g = 0; downloads && g < app->game_count; g++) {
+        if (app->cover_art_state[g] == PLAYER_COVER_HELD) app->cover_art_state[g] = PLAYER_COVER_UNCHECKED;
     }
 
     if (cover_art->job && SDL_GetAtomicInt(&cover_art->job->done) != 0) {
@@ -5589,6 +5601,10 @@ static void player_cover_art_tick(PlayerApp *app, PlayerCoverArt *cover_art) {
                                     cache_path, sizeof(cache_path)) &&
             nk_platform_file_exists(cache_path)) {
             app->cover_art_state[g] = PLAYER_COVER_CACHED;
+            continue;
+        }
+        if (!downloads) {
+            app->cover_art_state[g] = PLAYER_COVER_HELD;
             continue;
         }
         if (!batch) {

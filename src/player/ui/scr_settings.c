@@ -156,8 +156,15 @@ static void settings_help_line(NkUi *ui, const SettingsRows *rows) {
     nk_ui_end_container(ui);
 }
 
+/* A row's value while Performance mode (#5339) holds it: the player's own choice, marked. */
+static const char *settings_held(NkUi *ui, const char *choice) {
+    char text[96];
+    (void)snprintf(text, sizeof(text), NK_UI_STR(SETTINGS_PERFORMANCE_HELD_FORMAT), choice);
+    return nk_ui_frame_text(ui, text);
+}
+
 /* NULL selects a switch. Launcher music can also name an audio problem
-   in its state label. Other values open a page or cycle through choices.
+   in its state label, and a switch Performance mode holds says so in its. Other values open a page or cycle through choices.
    A switch takes the small button's box, so the page keeps its rows. */
 static bool settings_row(NkUi *ui, uint32_t k, NkUiId button, const char *name,
                          const char *sentence, const char *value, bool on, SettingsRows *rows) {
@@ -189,7 +196,9 @@ static bool settings_row(NkUi *ui, uint32_t k, NkUiId button, const char *name,
     /* Left and Right stay in the row, so Right from a GAME row reaches the
        LAUNCHER AND SOUND row beside it (Controls among them), not the top bar. */
     uint32_t flags = NK_UI_BUTTON_SMALL | NK_UI_BUTTON_GROW | NK_UI_BUTTON_ROW;
-    pressed = value == NULL || button == PLAYER_UI_ID_SETTINGS_LAUNCHER_MUSIC
+    pressed = value == NULL || button == PLAYER_UI_ID_SETTINGS_LAUNCHER_MUSIC ||
+                      button == PLAYER_UI_ID_SETTINGS_UI_SOUNDS ||
+                      button == PLAYER_UI_ID_SETTINGS_GAME_MUSIC
         ? nk_ui_toggle(ui, button, value, on, flags)
         : nk_ui_button(ui, button, value, flags);
     settings_row_help(ui, rows, base, sentence, nk_ui_button_focused(ui, button), pressed);
@@ -297,13 +306,17 @@ static void settings_main(NkUi *ui, const PlayerUiSettingsModel *model, float wi
     float name_width;
     char line[192];
     NkUiLayout layout;
+    const char *resolution = safe_text(model->resolution, NK_UI_STR(SETTINGS_DEFAULT_RESOLUTION));
+    const char *held_on = model->performance_mode ? settings_held(ui, settings_on_off(true)) : NULL;
+    /* The first resolution is the one Performance mode uses, so it has nothing to hold there. */
+    if (model->performance_mode && !model->resolution_native) resolution = settings_held(ui, resolution);
     if (column > 1040.0f) column = 1040.0f;
     card = (column - NK_UI_SPACE_4) * 0.5f;
     {
         /* The names take what the widest value button leaves, at least its
            design 190 px; at a larger text size the names wrap instead. */
         const char *values[] = {
-            safe_text(model->resolution, NK_UI_STR(SETTINGS_DEFAULT_RESOLUTION)), safe_text(model->scaling,
+            resolution, safe_text(model->scaling,
                 NK_UI_STR(SETTINGS_SHARP)),
             NK_UI_STR(SETTINGS_SIZE_CONTRAST_MOTION),
             NK_UI_STR(SETTINGS_CONTROLLER_AND_KEYBOARD), NK_UI_STR(SETTINGS_CHECK_FOR_UPDATES),
@@ -342,7 +355,9 @@ static void settings_main(NkUi *ui, const PlayerUiSettingsModel *model, float wi
             bool has_notice = model->notice != NULL && model->notice[0] != '\0';
             nk_ui_text_role(ui, SET_ID_TEXT + 1u,
                             has_notice ? model->notice
-                                       : NK_UI_STR(SETTINGS_SETTINGS_APPLY_ON_NEXT_GAME),
+                            : model->performance_mode
+                                ? NK_UI_STR(SETTINGS_PERFORMANCE_HELD_LINE)
+                                : NK_UI_STR(SETTINGS_SETTINGS_APPLY_ON_NEXT_GAME),
                             NK_UI_TYPE_BODY_S,
                             has_notice ? theme->warning : theme->muted);
             if (advisory[0] != '\0') {
@@ -357,8 +372,7 @@ static void settings_main(NkUi *ui, const PlayerUiSettingsModel *model, float wi
         if (nk_ui_card_begin(ui, SET_ID_GAME, sizing_fixed(card), sizing_grow(), NK_UI_SPACE_2)) {
             nk_ui_eyebrow(ui, SET_ID_TEXT + 0x10u, NK_UI_STR(SETTINGS_GAME));
             if (settings_row(ui, 0u, PLAYER_UI_ID_SETTINGS_RESOLUTION, NK_UI_STR(SETTINGS_RESOLUTION),
-                             NK_UI_STR(SETTINGS_HELP_RESOLUTION),
-                             safe_text(model->resolution, NK_UI_STR(SETTINGS_DEFAULT_RESOLUTION)), false, rows)) {
+                             NK_UI_STR(SETTINGS_HELP_RESOLUTION), resolution, false, rows)) {
                 *result = settings_op(PLAYER_UI_SETTINGS_CYCLE_RESOLUTION);
             }
             if (settings_row(ui, 2u, PLAYER_UI_ID_SETTINGS_VSYNC, NK_UI_STR(SETTINGS_VSYNC),
@@ -394,6 +408,14 @@ static void settings_main(NkUi *ui, const PlayerUiSettingsModel *model, float wi
                                PLAYER_UI_ID_SETTINGS_SAVE_BACKUPS_UP, SET_ID_TEXT + 0x13u,
                                PLAYER_UI_SETTINGS_SAVE_BACKUPS_DOWN,
                                PLAYER_UI_SETTINGS_SAVE_BACKUPS_UP, rows, result);
+            /* Last, so the rows above keep their places beside the other card's (#5339). */
+            if (settings_row(ui, 18u, PLAYER_UI_ID_SETTINGS_PERFORMANCE, NK_UI_STR(SETTINGS_PERFORMANCE),
+                             NK_UI_STR(SETTINGS_PERFORMANCE_SENTENCE),
+                             model->performance_mode ? NK_UI_STR(SETTINGS_ON_OPTIONS)
+                                                     : NK_UI_STR(SETTINGS_OFF_OPTIONS),
+                             false, rows)) {
+                *result = settings_op(PLAYER_UI_SETTINGS_OPEN_PERFORMANCE);
+            }
             nk_ui_end_container(ui);
         }
         if (nk_ui_card_begin(ui, SET_ID_LAUNCHER, sizing_fixed(card), sizing_grow(),
@@ -419,7 +441,7 @@ static void settings_main(NkUi *ui, const PlayerUiSettingsModel *model, float wi
             }
             if (settings_row(ui, 8u, PLAYER_UI_ID_SETTINGS_UI_SOUNDS, NK_UI_STR(SETTINGS_MENU_SOUNDS),
                              NK_UI_STR(SETTINGS_HELP_MENU_SOUNDS),
-                             NULL, model->ui_sounds, rows)) {
+                             model->ui_sounds ? held_on : NULL, model->ui_sounds, rows)) {
                 *result = settings_op(PLAYER_UI_SETTINGS_TOGGLE_UI_SOUNDS);
             }
             if (settings_row(ui, 9u, PLAYER_UI_ID_SETTINGS_CONTROLLER, NK_UI_STR(SETTINGS_CONTROLS),
@@ -437,7 +459,8 @@ static void settings_main(NkUi *ui, const PlayerUiSettingsModel *model, float wi
                is: Game volume is the game's. */
             if (settings_row(ui, 14u, PLAYER_UI_ID_SETTINGS_LAUNCHER_MUSIC, NK_UI_STR(SETTINGS_LAUNCHER_MUSIC),
                              NK_UI_STR(SETTINGS_HELP_LAUNCHER_MUSIC),
-                             model->launcher_music_value,
+                             model->launcher_music && held_on != NULL ? held_on
+                                                                      : model->launcher_music_value,
                              model->launcher_music, rows)) {
                 *result = settings_op(PLAYER_UI_SETTINGS_TOGGLE_LAUNCHER_MUSIC);
             }
@@ -452,7 +475,8 @@ static void settings_main(NkUi *ui, const PlayerUiSettingsModel *model, float wi
             /* A game's own startup clip on its page (SND0.AT3), at the Music volume. */
             if (settings_row(ui, 16u, PLAYER_UI_ID_SETTINGS_GAME_MUSIC, NK_UI_STR(SETTINGS_GAME_PAGE_MUSIC),
                              NK_UI_STR(SETTINGS_HELP_GAME_PAGE_MUSIC),
-                             NULL, model->game_music, rows)) {
+                             model->game_music ? held_on : NULL, model->game_music,
+                             rows)) {
                 *result = settings_op(PLAYER_UI_SETTINGS_TOGGLE_GAME_MUSIC);
             }
             {
@@ -488,6 +512,7 @@ static void settings_main(NkUi *ui, const PlayerUiSettingsModel *model, float wi
             {PLAYER_UI_ID_SETTINGS_SCALING, PLAYER_UI_ID_SETTINGS_UI_SOUNDS},
             {PLAYER_UI_ID_SETTINGS_ACE_OPEN, PLAYER_UI_ID_SETTINGS_CONTROLLER},
             {PLAYER_UI_ID_SETTINGS_SAVE_BACKUPS_UP, PLAYER_UI_ID_SETTINGS_UPDATES},
+            {PLAYER_UI_ID_SETTINGS_PERFORMANCE, PLAYER_UI_ID_SETTINGS_LAUNCHER_MUSIC},
         };
         for (size_t i = 0u; i < sizeof(beside) / sizeof(beside[0]); ++i) {
             nk_ui_focus_beside(ui, beside[i][0], 0u, beside[i][1]);
@@ -526,9 +551,19 @@ static void settings_main(NkUi *ui, const PlayerUiSettingsModel *model, float wi
                     model->build_unavailable) continue;
                 nk_ui_flow_item(ui, &flow,
                                 nk_ui_button_width(ui, actions[i].label, actions[i].flags));
+                /* Up from the first line of buttons, where one sits under the GAME card, is that
+                   card's last row: by position alone the small - above it, nearer to the
+                   button's middle, would win over the full-width button. */
+                NkUiRect first, own, game;
+                const bool under_game =
+                    nk_ui_element_rect(ui, actions[0].id, &first) &&
+                    nk_ui_element_rect(ui, actions[i].id, &own) &&
+                    nk_ui_element_rect(ui, SET_ID_GAME, &game) && fabsf(own.y - first.y) < 1.0f &&
+                    own.x + own.w * 0.5f < game.x + game.w;
                 /* Left and Right stay on this row: the cards' last rows end just above it. */
-                if (nk_ui_button(ui, actions[i].id, actions[i].label,
-                                 actions[i].flags | NK_UI_BUTTON_ROW)) {
+                if (nk_ui_button_between(ui, actions[i].id, actions[i].label,
+                                         actions[i].flags | NK_UI_BUTTON_ROW,
+                                         under_game ? PLAYER_UI_ID_SETTINGS_PERFORMANCE : 0u, 0u)) {
                     *result = settings_op(actions[i].op);
                 }
             }
@@ -1067,6 +1102,10 @@ static void settings_accessibility(NkUi *ui, const PlayerUiSettingsModel *model,
                    NK_UI_STR(SETTINGS_ACCESSIBILITY_MOTION_FORMAT),
                    system, model->system_reduced_motion ? NK_UI_STR(SETTINGS_OFF_LOWERCASE)
                                                         : NK_UI_STR(SETTINGS_ON_LOWERCASE));
+    if (model->performance_mode) {
+        (void)snprintf(motion_line, sizeof(motion_line), "%s",
+                       NK_UI_STR(SETTINGS_PERFORMANCE_MOTION_SENTENCE));
+    }
     if (scr_wizard_box_begin(ui, 0u)) {
         const WizardRow rows[] = {
             {NK_UI_STR(SETTINGS_INTERFACE), safe_text(model->interface_size, NK_UI_STR(SETTINGS_AUTOMATIC)),
@@ -1112,6 +1151,59 @@ static void settings_accessibility(NkUi *ui, const PlayerUiSettingsModel *model,
         }
         nk_ui_end_container(ui);
     }
+    {
+        NkUiLayout row = layout_make(NK_UI_LAYOUT_ROW, sizing_fit(), sizing_fit(), NK_UI_SPACE_3);
+        row.padding_top = NK_UI_SPACE_1;
+        if (nk_ui_begin_container(ui, FLOW_ID_ACTIONS, &row, NULL)) {
+            if (nk_ui_button(ui, PLAYER_UI_ID_SETTINGS_BACK, NK_UI_STR(SETTINGS_BACK), NK_UI_BUTTON_PRIMARY)) {
+                *result = settings_op(PLAYER_UI_SETTINGS_BACK);
+            }
+            nk_ui_end_container(ui);
+        }
+    }
+}
+
+/* Settings > Performance mode (#5339): the switch, then everything it turns off, by what that
+   saves. */
+static void settings_performance(NkUi *ui, const PlayerUiSettingsModel *model, float inner,
+                                 PlayerUiAction *result) {
+    const NkUiTheme *theme = nk_ui_theme(ui);
+    const float width = inner - 32.0f;
+    scr_flow_eyebrow(ui, FLOW_MARK_DIAMOND, NK_UI_STR(SETTINGS_SECTION), theme->accent_dark);
+    nk_ui_text_role(ui, FLOW_ID_TITLE, NK_UI_STR(SETTINGS_PERFORMANCE), NK_UI_TYPE_TITLE, theme->paper);
+    nk_ui_text_role(ui, FLOW_ID_LEAD, NK_UI_STR(SETTINGS_PERFORMANCE_LEAD), NK_UI_TYPE_BODY_S,
+                    theme->muted);
+    if (scr_wizard_box_begin(ui, 0u)) {
+        const WizardRow row = {NK_UI_STR(SETTINGS_PERFORMANCE), settings_on_off(model->performance_mode),
+                               NK_UI_STR(SETTINGS_PERFORMANCE_SENTENCE)};
+        const WizardColumn column = scr_wizard_column(ui, &row, 1u, width, false);
+        if (scr_wizard_switch(ui, PLAYER_UI_ID_SETTINGS_PERFORMANCE_TOGGLE, SET_ID_TEXT + 0x320u,
+                              row.name, row.sentence, model->performance_mode, width, &column)) {
+            *result = settings_op(PLAYER_UI_SETTINGS_TOGGLE_PERFORMANCE);
+        }
+        char graphics[320];
+        const struct { const char *saves; const char *items; } list[] = {
+            {NK_UI_STR(SETTINGS_PERFORMANCE_GPU), graphics},
+            {NK_UI_STR(SETTINGS_PERFORMANCE_GPU_MEMORY), safe_text(model->performance_gpu_memory, "")},
+            {NK_UI_STR(SETTINGS_PERFORMANCE_CPU), safe_text(model->performance_cpu, "")},
+            {NK_UI_STR(SETTINGS_PERFORMANCE_LAUNCHER), NK_UI_STR(SETTINGS_PERFORMANCE_LAUNCHER_ITEMS)}
+        };
+        (void)snprintf(graphics, sizeof(graphics), NK_UI_STR(SETTINGS_PERFORMANCE_GPU_ITEMS_FORMAT),
+                       safe_text(model->performance_gpu, ""));
+        nk_ui_eyebrow(ui, SET_ID_TEXT + 0x330u, NK_UI_STR(SETTINGS_PERFORMANCE_LIST));
+        for (size_t i = 0u; i < sizeof(list) / sizeof(list[0]); ++i) {
+            const NkUiId id = SET_ID_TEXT + 0x331u + (NkUiId)(3u * i);
+            NkUiLayout item = layout_make(NK_UI_LAYOUT_COLUMN, sizing_grow(), sizing_fit(), 0.0f);
+            if (!nk_ui_begin_container(ui, id, &item, NULL)) continue;
+            nk_ui_text_role(ui, id + 1u, list[i].saves, NK_UI_TYPE_BODY, theme->paper);
+            nk_ui_text_role(ui, id + 2u, nk_ui_frame_text(ui, list[i].items), NK_UI_TYPE_BODY_S,
+                            theme->muted);
+            nk_ui_end_container(ui);
+        }
+        nk_ui_end_container(ui);
+    }
+    nk_ui_text_role(ui, SET_ID_TEXT + 0x340u, NK_UI_STR(SETTINGS_PERFORMANCE_ACE_NOTE),
+                    NK_UI_TYPE_BODY_S, theme->muted);
     {
         NkUiLayout row = layout_make(NK_UI_LAYOUT_ROW, sizing_fit(), sizing_fit(), NK_UI_SPACE_3);
         row.padding_top = NK_UI_SPACE_1;
@@ -3268,8 +3360,10 @@ static void settings_dialog(NkUi *ui, const PlayerUiSettingsModel *model, float 
             /* One button column for every row the page shows, so a sentence of any of them
                that would be cut makes them all stack. The Nickname button's value is clamped
                to half the column, so only its name counts for the column's width. */
-            static const char k_cover_art_sentence[] =
-                NK_UI_STR(SETTINGS_COVER_ART_EXPLANATION);
+            const char *cover_art_sentence =
+                model->performance_mode && model->download_cover_art
+                    ? NK_UI_STR(SETTINGS_PERFORMANCE_HELD_SENTENCE)
+                    : NK_UI_STR(SETTINGS_COVER_ART_EXPLANATION);
             /* Cheats (#2639): the user's own CWCheat file; the game marks a run that applies one. */
             static const char k_cheats_sentence[] =
                 NK_UI_STR(SETTINGS_CHEATS_EXPLANATION);
@@ -3294,7 +3388,7 @@ static void settings_dialog(NkUi *ui, const PlayerUiSettingsModel *model, float 
                                             settings_on_off(model->local_play), local_play_sentence};
             rows[row_count++] = (WizardRow){NK_UI_STR(SETTINGS_DOWNLOAD_COVER_ART),
                                             settings_on_off(model->download_cover_art),
-                                            k_cover_art_sentence};
+                                            cover_art_sentence};
             if (news_row) {
                 rows[row_count++] = (WizardRow){NK_UI_STR(SETTINGS_SHOW_NEWS),
                                                 settings_on_off(model->online_news), ""};
@@ -3388,7 +3482,7 @@ static void settings_dialog(NkUi *ui, const PlayerUiSettingsModel *model, float 
             }
             column.down = settings_online_down(&nav, PLAYER_UI_ID_SETTINGS_COVER_ART);
             if (scr_wizard_switch(ui, PLAYER_UI_ID_SETTINGS_COVER_ART, SET_ID_TEXT + 0xB8u,
-                                  NK_UI_STR(SETTINGS_DOWNLOAD_COVER_ART), k_cover_art_sentence,
+                                  NK_UI_STR(SETTINGS_DOWNLOAD_COVER_ART), cover_art_sentence,
                                   model->download_cover_art, inner - 32.0f, &column)) {
                 *result = settings_op(PLAYER_UI_SETTINGS_TOGGLE_COVER_ART);
             }
@@ -4251,6 +4345,9 @@ static void settings_dialog(NkUi *ui, const PlayerUiSettingsModel *model, float 
     }
     case PLAYER_UI_SETTINGS_PAGE_ACCESSIBILITY:
         settings_accessibility(ui, model, inner, result);
+        break;
+    case PLAYER_UI_SETTINGS_PAGE_PERFORMANCE:
+        settings_performance(ui, model, inner, result);
         break;
     case PLAYER_UI_SETTINGS_PAGE_ACE:
         settings_ace(ui, model, inner, height, result);

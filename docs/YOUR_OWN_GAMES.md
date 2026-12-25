@@ -339,13 +339,30 @@ window is larger than the game's picture, and where the graphics card can't run 
 other Enhanced options, such as **Smooth motion**, **Widescreen** and **Texture filtering**, stay as you set them under
 every preset.
 
-If a session cannot use a preset's FSR 1 or Full 32-bit colour, focus **Graphics preset** to read
+If a session cannot use a preset's resolution, FSR 1 or Full 32-bit colour, focus **Graphics preset** to read
 the reason in its detail panel. The preset stays selected and saved. A Full 32-bit colour refusal
-uses native colour; an FSR 1 startup refusal uses normal scaling. If FSR 1 starts but cannot make
+uses native colour; an FSR 1 startup refusal uses normal scaling; without the GPU renderer the game
+is drawn at 1x. If FSR 1 starts but cannot make
 an image at a later size, the note says that affected frames used normal scaling; another size may
-still work. Both reasons appear when both parts fail. Starting a new session clears these session
+still work. Every reason appears when several parts fail. Starting a new session clears these session
 notes. An Authentic launch or a game's explicit Full 32-bit colour **Off** does not produce a
 preset-refusal note for that part.
+
+## Performance mode
+
+**Settings > Performance mode** is one switch for slower PCs, handhelds and phones. It turns off extras so that games get
+the most speed:
+
+- games run at **1x**, whatever your **Resolution** or preset says, in Authentic too;
+- the Enhanced options that cost time or memory are off in every game, such as Smooth motion, Supersampling, Sharper
+  enlarging and texture packs;
+- the launcher drops its animations, background pictures, music and sounds, and doesn't download cover art.
+
+The page lists everything it turns off and what that saves. The launcher changes at once, and a game changes the next
+time it starts. Your own settings are kept: you can still change them, a setting it holds says so, and they come back
+when you turn Performance mode off. It doesn't change how a game plays or skip any of its frames. Ace features, such as
+60 FPS game logic, stay as you set them; they can slow a game down, so turn them off too if a game is still slow. How
+much faster a game gets has not been measured yet.
 
 ## Texture packs
 
