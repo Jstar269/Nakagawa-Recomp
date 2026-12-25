@@ -1394,6 +1394,31 @@ class PaceAndPlayPausedWiringSourceTests(unittest.TestCase):
                          "gui.c sets the play-paused state outside enter and leave")
 
 
+class RemovalPackageCheckWiringSourceTests(unittest.TestCase):
+    """main.c holds a package check's result while a game is removed (review of #5531)."""
+
+    def test_a_check_that_ends_during_a_removal_is_taken_after_it(self) -> None:
+        """The result can write the library, whose older copy the removal's end puts back. The
+        frame's recovery of a lost completion takes the held result. Failing-before: the result
+        was applied while the removal ran."""
+        source = (ROOT / "src" / "player" / "main.c").read_text(encoding="utf-8")
+        finish = source.split("static void player_package_status_finish(", 1)[1].split("\n}", 1)[0]
+        held = ("if (player_app_removal_running(app)) {\n"
+                "        SDL_SetAtomicInt(&job->handoff_failed, 1);\n        return;")
+        self.assertIn(held, finish)
+        self.assertLess(finish.index(held), finish.index("SDL_WaitThread("))
+        recover = source.split("static void player_package_status_recover_lost_handoff(", 1)[1]
+        self.assertIn("handoff_failed)) return;", recover.split("\n}", 1)[0])
+
+    def test_a_factory_reset_does_not_wait_for_a_removal_or_a_declined_copy(self) -> None:
+        """Both can take minutes, so a pressed Reset gives the card at once (#5921 and #5531
+        joined). Failing-before: neither branch alone knew the other's jobs."""
+        source = (ROOT / "src" / "player" / "main.c").read_text(encoding="utf-8")
+        busy = source.split("static bool player_factory_reset_busy(", 1)[1].split("\n}", 1)[0]
+        for job in ("run->removal_job", "s_import_discard"):
+            self.assertIn(job, busy)
+
+
 class LauncherControllerSelectionWiringSourceTests(unittest.TestCase):
     """#4287 with #4481: the launcher chooses a controller over a remote and labels the pad it
     chose with its recognised name. No harness attaches SDL devices to the launcher, so these
@@ -4498,6 +4523,62 @@ class NativePlayerUiTests(unittest.TestCase):
                          1 if sys.platform == "win32" else 0,
                          "the token is deleted once, from the run's own store, where the PC "
                          "has a credential store")
+
+    def test_factory_reset_waits_for_the_players_own_workers(self) -> None:
+        """#5921: a pressed Reset waits for the launcher's own short jobs, with no card.
+
+        A package check that takes 1.5 s runs: Reset waits for it and then goes ahead by itself.
+        The Settings page's folder-size measurement would run for 20 s: Reset ends it and does
+        not move the folders before it has ended (Windows can't move a folder being listed).
+
+        Failing before: the check gave the FACTORY_RESET_BUSY card, and the measurement still
+        ran when the folders moved."""
+        checked = self.run_player(
+            "factory-reset", ("WAIT_MS=100", "KEY_RIGHT", "WAIT_MS=50", "KEY_RETURN",
+                              "WAIT_MS=4000"),
+            runtime_ready=True,
+            env_extra={"NK_UI_TEST_PACKAGE_STATUS_WORKER_DELAY_MS": "1500"},
+        )
+        frames = checked["frames"]
+        assert isinstance(frames, list)
+        self.assertGreaterEqual(int(frames[-1]["package_status_thread_attempts"]), 1)
+        self.assertEqual([view for view, _ in self.screens(checked)], ["confirm_factory_reset"],
+                         "no card on the way")
+        self.assertGreater(int(frames[-1]["ticks_ms"]) - int(frames[0]["ticks_ms"]), 1000,
+                           "the reset waited for the check")
+        self.assertIn("[PLAYER] Factory reset: moved ", str(checked["stdout"]))
+
+        measured = self.run_player(
+            "build-cache",
+            ("WAIT_MS=200", "KEY_ESCAPE", "WAIT_VIEW=settings,5000", "WAIT_LAID_OUT=5000",
+             "KEY_DOWN", "WAIT_MS=50", "KEY_RETURN",
+             "WAIT_VIEW=confirm_factory_reset,5000", "WAIT_LAID_OUT=5000", "KEY_RIGHT",
+             "WAIT_MS=50", "KEY_RETURN", "WAIT_MS=5000"),
+            env_extra={"NK_UI_TEST_STORAGE_WORKER_DELAY_MS": "20000"},
+        )
+        stdout = str(measured["stdout"])
+        self.assertEqual([view for view, _ in self.screens(measured)],
+                         ["build_cache", "settings", "confirm_factory_reset"], "no card on the way")
+        ended = stdout.find("[PLAYER_UI_TEST] storage_measure ended cancelled=1")
+        moved = stdout.find("[PLAYER] Factory reset: moved ")
+        self.assertGreaterEqual(ended, 0, stdout)
+        self.assertGreater(moved, ended, "the measurement ended before the folders moved")
+
+    def test_clear_shared_library_cache_ends_the_measurement_first(self) -> None:
+        """#5921: the page measures the folder that Clear shared library cache deletes.
+
+        Failing before: the measurement still ran when the folder was deleted, which Windows
+        refuses for a folder being listed."""
+        run = self.run_player(
+            "build-cache", ("WAIT_MS=200", "WAIT_LAID_OUT=5000", "KEY_TAB", "KEY_TAB",
+                            "KEY_RETURN", "WAIT_MS=300"),
+            env_extra={"NK_UI_TEST_STORAGE_WORKER_DELAY_MS": "20000"},
+        )
+        stdout = str(run["stdout"])
+        ended = stdout.find("[PLAYER_UI_TEST] storage_measure ended cancelled=1")
+        cleared = stdout.find("Shared library cache cleared.")
+        self.assertGreaterEqual(ended, 0, stdout)
+        self.assertGreater(cleared, ended, stdout)
 
     def test_factory_reset_view_refuses_an_explicit_data_root(self) -> None:
         refused = self.run_player("factory-reset", dedicated_data_root=True)
@@ -12463,6 +12544,78 @@ class NativePlayerUiTests(unittest.TestCase):
         # TEST00005 was the first tile, so TEST00006 now holds its place.
         self.assertEqual(last["next_focus"], self.library_item(0))
         self.assertEqual(last["selected_disc"], "TEST00006")
+
+    def test_remove_opens_while_its_sizes_are_measured(self) -> None:
+        """#5531: the dialog opens before the sizes are known, says that they are measured, and
+        its buttons work meanwhile. Failing-before: the sizes were added up before the dialog
+        opened, on the thread that draws."""
+        saves = {"TEST00005/PSP/SAVEDATA/TEST00005_SLOT/PARAM.SFO": b"x" * 2048}
+        for hold, sized in (("60000", False), ("300", True)):
+            with self.subTest(hold=hold):
+                started = time.monotonic()
+                run = self.next_ui_run(
+                    "library", (*self.OPEN_FIRST, *self.DOWN_TO_REMOVE, "KEY_RETURN", "WAIT_MS=900",
+                                "KEY_UP", "WAIT_MS=100", "KEY_RETURN", "WAIT_MS=200",
+                                "KEY_ESCAPE", "WAIT_MS=200"),
+                    wait_background=True, dedicated_data_root=True, save_fixture=saves,
+                    env_extra={"NK_UI_TEST_REMOVE_MEASURE_HOLD_MS": hold,
+                               "NK_UI_TEST_PAGE_TEXT": "1"})
+                pages = [line for line in str(run["stdout"]).splitlines()
+                         if "page_text" in line and "ALSO DELETE THIS GAME" in line]
+                self.assertIn("Measuring\u2026 \u00b7 Your saves stay.", pages[0])
+                self.assertIn("\u2713", pages[-1], "the saves box was ticked meanwhile")
+                self.assertEqual("2.0 KB" in pages[-1], sized, pages[-1])
+                self.assertEqual("Measuring" in pages[-1], not sized, pages[-1])
+                frames = run["frames"]
+                assert isinstance(frames, list)
+                self.assertEqual(frames[-1]["next_route"], "2", "Back closed the dialog")
+                self.assertLess(time.monotonic() - started, 50.0, "closing ends the measuring")
+
+    def test_remove_keeps_drawing_and_drops_presses_made_meanwhile(self) -> None:
+        """#5531: while a game is removed the card says so and frames go on, and presses made
+        then do nothing on the library that follows. Failing-before: the removal ran on the
+        thread that draws, and the presses waiting in the queue acted on the library: Esc asked
+        to leave, Return opened the next game, S opened Settings, O the file picker."""
+        run = self.next_ui_run(
+            "library", (*self.OPEN_FIRST, *self.DOWN_TO_REMOVE, "KEY_RETURN", "WAIT_MS=200",
+                        "KEY_RIGHT", "WAIT_MS=100", "KEY_RETURN", "WAIT_MS=300",
+                        "KEY_RETURN", "KEY_ESCAPE", "KEY_S", "KEY_O", "PAD_SOUTH", "PAD_EAST",
+                        self.FIRST_TILE, "MOUSE_DOWN", "MOUSE_UP", "KEY_RETURN", "WAIT_MS=1800"),
+            wait_background=True,
+            env_extra={"NK_UI_TEST_REMOVE_HOLD_MS": "1200", "NK_UI_TEST_PAGE_TEXT": "1"})
+        frames = run["frames"]
+        assert isinstance(frames, list)
+        lines = str(run["stdout"]).splitlines()
+        running = [line for line in lines if "page_text" in line and "Keep Nakagawa open" in line]
+        self.assertGreater(len(running), 8, "the card goes on drawing while the worker is held")
+        self.assertIn("Removing", running[0])
+        last = frames[-1]
+        self.assertEqual(int(last["games"]), int(frames[0]["games"]) - 1, "the title left once")
+        self.assertEqual((last["next_route"], last["next_at_root"], last["next_focus"]),
+                         ("1", "1", self.library_item(0)))
+        self.assertEqual(self.opened_titles(frames), ["TEST00005"], "no other game's page opened")
+        self.assertNotIn("settings", [frame["view"] for frame in frames])
+        after = [frame["next_route"] for frame in frames if frame["games"] == last["games"]]
+        self.assertEqual(set(after), {"1"}, "nothing opened over the library")
+
+    def test_closing_during_a_removal_stops_it_and_keeps_the_game(self) -> None:
+        """#5531: closing the player while a game is removed waits only for a safe point: the
+        saves that were to go are untouched here, and the removal is not finished behind it."""
+        saves = {"TEST00005/PSP/SAVEDATA/TEST00005_SLOT/PARAM.SFO": b"kept"}
+        started = time.monotonic()
+        run = self.next_ui_run(
+            "library", (*self.OPEN_FIRST, *self.DOWN_TO_REMOVE, "KEY_RETURN", "WAIT_MS=200",
+                        "KEY_UP", "WAIT_MS=100", "KEY_RETURN", "WAIT_MS=120", "KEY_DOWN",
+                        "WAIT_MS=100", "KEY_LEFT", "WAIT_MS=100", "KEY_RIGHT", "WAIT_MS=100",
+                        "KEY_RETURN", "WAIT_MS=300"),
+            wait_background=True, dedicated_data_root=True, save_fixture=saves,
+            env_extra={"NK_UI_TEST_REMOVE_HOLD_MS": "60000", "NK_UI_TEST_PAGE_TEXT": "1"})
+        self.assertIn("Keep Nakagawa open", str(run["stdout"]), "the removal was running")
+        self.assertLess(time.monotonic() - started, 50.0, "closing does not wait for its end")
+        self.assertNotIn("Closing without waiting for the removal", str(run["stderr"]),
+                         "the removal was told to stop, not left behind at the bound")
+        self.assertEqual({name: data for name, data in run["save_fixture"].items()
+                          if name in saves}, saves)
 
     def test_remove_confirmed_on_a_frame_that_cannot_be_drawn_still_removes(self) -> None:
         """Audit F-47574cfb: the frame that confirms Remove from library closes the
