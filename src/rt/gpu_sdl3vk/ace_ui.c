@@ -390,10 +390,10 @@ static const int s_toast_mark_ground[] = {0, 1, 0, 0};
 /* The toast: a fixed width (ACE_UI_HOST_TOAST_WIDTH, less where the window is narrower), at the
  * top right where it always stood, on the chip's opaque dark fill so it reads over a bright game
  * frame, with an accent edge down its left side. The icon slot, then the eyebrow in the accent,
- * the title in the strong style on at most two lines (an ellipsis ends a longer one), and the
- * detail in the dim style. It fades out with host_toast_alpha. */
+ * the title in the strong style on at most `lines` lines (an ellipsis ends a longer one), and
+ * the detail in the dim style. It fades out with host_toast_alpha. */
 static void host_toast_layout(NkUi *ui, const NkUiTheme *theme, const AceUiFrame *f,
-                              float logical_w) {
+                              float logical_w, int lines) {
     const float a = f->host_toast_alpha;
     const float edge = 4.0f;
     float chip_w = logical_w - 2.0f * NK_UI_SPACE_4;
@@ -484,10 +484,9 @@ static void host_toast_layout(NkUi *ui, const NkUiTheme *theme, const AceUiFrame
                            one_line(ui, nk_ui_text_clamp(ui, f->host_toast_head, &head, inner, 1)),
                            &head);
             const char *rest = f->host_toast;
-            for (int line = 0; line < ACE_UI_HOST_TOAST_LINES && rest && rest[0]; line++)
+            for (int line = 0; line < lines && rest && rest[0]; line++)
                 nk_ui_text(ui, ACE_UI_ID_HOST_TOAST_TEXT + (NkUiId)line,
-                           words_line(ui, &rest, &words, inner,
-                                      line + 1 == ACE_UI_HOST_TOAST_LINES), &words);
+                           words_line(ui, &rest, &words, inner, line + 1 == lines), &words);
             if (f->host_toast_detail && f->host_toast_detail[0])
                 nk_ui_text(ui, ACE_UI_ID_HOST_TOAST_DETAIL,
                            one_line(ui, nk_ui_text_clamp(ui, f->host_toast_detail, &detail,
@@ -1112,7 +1111,9 @@ static int ace_ui_layout_frame(NkUi *ui, const AceUiFrame *f) {
                                    sizing(NK_UI_SIZE_FIXED, 1.0f), 0.0f);
         if (nk_ui_begin_container(ui, ACE_UI_ID_SPACER, &spacer, NULL)) nk_ui_end_container(ui);
         if (show_toast) {
-            host_toast_layout(ui, theme, f, scale.logical_w);
+            host_toast_layout(ui, theme, f, scale.logical_w,
+                              keyboard_open || save_list_open(f) ? ACE_UI_HOST_TOAST_LINES_SHORT
+                                                                 : ACE_UI_HOST_TOAST_LINES);
         } else if (show_notice) {
             NkUiLayout chip = layout(NK_UI_LAYOUT_COLUMN, sizing(NK_UI_SIZE_FIT, 0.0f),
                                      sizing(NK_UI_SIZE_FIT, 0.0f), 2.0f);
