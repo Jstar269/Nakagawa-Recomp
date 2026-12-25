@@ -5375,16 +5375,19 @@ static int depth_finish_partial(uint32_t first, uint32_t bytes, const DepthEnt *
     return 1;
 }
 
-/* Before ge.c takes the current depth surface, whose image is `own`'s or nobody's: another depth buffer may
- * owe bytes in the surface's span, whether an access came since its last draw or not. ge.c's depth reaches
- * guest VRAM later and as a whole, so all of them, `own` too, are written there first, the one drawn last on
- * top, and ge.c loads the surface from guest VRAM: the image of `own` never got the others' bytes. */
+/* Before ge.c takes the current depth surface, whose image is `own`'s or nobody's. ge.c's depth reaches guest
+ * VRAM later and as a whole, and two things there can be missing in that image: what another depth buffer
+ * owes in the span, whether an access came since its last draw or not, and what was written there from
+ * elsewhere since it was loaded (guest_moved), ge.c's previous surface included. Then every buffer that owes
+ * bytes in the span, `own` too, is written to guest VRAM, the one drawn last on top, and ge.c loads the
+ * surface from there. */
 static int depth_finish_under_software(DepthEnt *own) {
     const uint32_t stride = s_ge->zbw ? s_ge->zbw : (s_ge->fbw ? s_ge->fbw : 512u);
     uint32_t first, end;
     DepthEnt *order[MAX_DEP];
     int n = 0, others = 0;
     if (!ge_zbuf_guest_span_bounds(0x04000000u + vram_off(s_ge->zbp), stride, &first, &end)) return 1;
+    if (own && !depth_all_stale(own) && !ge_zbuf_materialize_current()) return 0;
     for (int i = 0; i < MAX_DEP; i++) {
         DepthEnt *d = &s_deps[i];
         if (!depth_owes_span(d, first, end - first)) continue;
@@ -5393,7 +5396,7 @@ static int depth_finish_under_software(DepthEnt *own) {
         for (; at > 0 && order[at - 1]->zseq > d->zseq; at--) order[at] = order[at - 1];
         order[at] = d;
     }
-    if (!others) return 1;
+    if (!others && !(own && own->guest_moved)) return 1;
     for (int i = 0; i < n; i++)
         if (!depth_readback_rows(order[i], 0, FB_H, DEPTH_RB_REST, 0u)) return 0;
     if (own) depth_stale_but_owed(own);

@@ -10904,6 +10904,32 @@ static int coherence_run_depth_partial_order(void) {
         const SdaStep s[4] = { made, loaded, waits, again };
         ok = sda_compare("depth-order-target-queued", s, 4) && ok;
     }
+    {   /* ge.c still holds a surface it drew when the GPU draws into the same one and ge.c takes another
+         * that shares its rows: the first is written to guest VRAM before the second is loaded */
+        SdaStep first = depth, soft = depth, gpu = depth, last = depth;
+        soft.fbp = gpu.fbp = last.fbp = 0x04068000u;
+        soft.fmt = gpu.fmt = last.fmt = 0u;
+        soft.how = last.how = SDA_SOFT;
+        soft.zbp = gpu.zbp = SDA_Z + 0x10000u;
+        first.y0 = 150;
+        first.y1 = 158;
+        first.access = SDA_LOAD;
+        first.at = 0x0400BD58u;
+        soft.x0 = 221;
+        soft.y0 = 30;
+        soft.x1 = 241;
+        soft.y1 = 220;
+        soft.z = 0x1111u;
+        gpu.test = SDA_EQUAL;
+        gpu.x0 = 172;
+        gpu.y0 = 128;
+        gpu.x1 = 192;
+        gpu.y1 = 188;
+        last.test = SDA_EQUAL;
+        last.z = 0x3333u;
+        const SdaStep s[4] = { first, soft, gpu, last };
+        ok = sda_compare("depth-order-soft-moved", s, 4) && ok;
+    }
     {   /* a depth buffer 256 wide: its rows are narrower than the image, whose columns past the stride hold
          * the bytes of the next row. A store must bring those along, first with every row owed and then
          * with none, and a draw over the whole width tests them (it writes none: ge.c would put the columns
