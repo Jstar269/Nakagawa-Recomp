@@ -50,9 +50,10 @@
  * reasons:
  *
  *   - the matcher's cut, no previous frame, or a failure;
- *   - a moving triangle or sprite ge.c did not draw whole in both frames (MOTION_WHY_NOT_PLAIN),
- *     or one the near plane cut in either (MOTION_WHY_NEAR_CLIP): whether and how it is drawn
- *     at t needs ge.c's acceptance and clip at clip(t), which this builder does not run;
+ *   - a moving triangle or sprite ge.c did not draw whole in both frames, or with a corner whose w
+ *     changes sign between them (MOTION_WHY_NOT_PLAIN), or one the near plane cut in either
+ *     (MOTION_WHY_NEAR_CLIP): whether and how it is drawn at t needs ge.c's
+ *     acceptance and clip at clip(t), which this builder does not run;
  *   - a moving one whose viewport, offset or depth-clip switch differs between the frames
  *     (MOTION_WHY_STATE): being inside the screen grid in both frames says nothing about t then;
  *   - a point or line PRIM, any point or line raster call, a patch's or an immediate-mode

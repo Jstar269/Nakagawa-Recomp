@@ -1061,6 +1061,26 @@ static void cell_reasons(void) {
     motion_tap_frame_free(fa);
     motion_tap_frame_free(fb);
 
+    /* A corner whose w is negative in A and positive in B: a w mixed between them can be 0. With
+     * the same sign in both, the triangle is mixed as any other. */
+    for (int both = 0; both < 2; both++) {
+        two_tris(d, 10, GE_MOTION_DRAW, GE_MOTION_DRAW, 0.05f);
+        for (int f = 0; f <= both; f++) {
+            d[f].v[4].clip[2] = 1.0f;
+            d[f].v[4].clip[3] = -1.0f;
+        }
+        fa = frame(&d[0], 1);
+        fb = frame(&d[1], 1);
+        if (!both) {
+            expect_stopped("w changes sign", b, fa, fb, MOTION_WHY_NOT_PLAIN);
+        } else {
+            CHECK(plan(b, fa, fb) == 1 && motion_build_result(b)->built == 2,
+                  "a w negative in both frames is mixed (why %#x)", (unsigned)motion_build_result(b)->why);
+        }
+        motion_tap_frame_free(fa);
+        motion_tap_frame_free(fb);
+    }
+
     /* A line PRIM in B: the tap names nothing of what it drew. One with a single vertex draws
      * nothing and stops nothing; a line in A alone does not matter. */
     Draw with_line[2][2];

@@ -764,8 +764,9 @@ presents and compare with the rule.
 
 - `SR_GPU_GE=1` — enable the GPU rasterizer (SDL3 build only). The runtime's default is off,
   but the player sets it for every launch, so a player run always has it on.
-- `SR_GPU_SCALE=1..4` — the integer render scale (`SR_RESOLUTION_SCALE` is the other spelling);
-  default 1. See [Render scale and render targets read as textures](#render-scale-and-render-targets-read-as-textures-2052).
+- `SR_GPU_SCALE=1..4` — the integer render scale the renderer starts with (`SR_RESOLUTION_SCALE` is the
+  other spelling); default 1. An Enhanced or Ace run can change it from the pause menu
+  (`gegpu_set_render_scale`, `docs/ENHANCEMENT_CONTRACT.md` 10.25). See [Render scale and render targets read as textures](#render-scale-and-render-targets-read-as-textures-2052).
 - `SR_GPU_NORTT=1` — read every render target used as a texture back through guest VRAM at 1x,
   instead of binding the target image (debug bisect).
 - `SR_GPU_LOG=1` — one line per flush (reason, batches, verts, target).
