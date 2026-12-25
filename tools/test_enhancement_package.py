@@ -12527,9 +12527,37 @@ class TestFormatVersion2(unittest.TestCase):
                     validate_package(copy.deepcopy(doc))
                 self.assertNotEqual(errors(doc), [])
 
-    # -- building is a later change -----------------------------------------------------------
+    def test_a_gate_keeps_the_button_press_options(self) -> None:
+        """runs_on_press, press_flag_offset and follows_gate (#5720) in version 2 words, under the
+        version 1 rules for them."""
+        def gated(transform: str, **fields: Any) -> dict[str, Any]:
+            pkg = self._towers()
+            site = next(s for s in pkg["sites"] if s["id"] == "A1")
+            site.update(transform=transform, **fields)
+            return pkg
 
-    def test_a_build_refuses_a_version_2_package_by_name(self) -> None:
+        tick = {"alternates": ["syn_unit_move"]}
+        for pkg in (gated("gate", runs_on_press=True), gated("gate", runs_on_press=True, press_flag_offset=12),
+                    gated("gate_alt", follows_gate=True, runs_on_press=True, **tick)):
+            validate_package(copy.deepcopy(pkg))
+            published = self._publish(pkg)
+            resolved, _ = enhancement_package.resolve_published_package(
+                published, executable=self.EXECUTABLE, read_words_fn=self._read_words, read_data_fn=self._read_data)
+            kept = {k: v for k, v in resolved["sites"][-1].items() if k in ("runs_on_press", "press_flag_offset",
+                                                                            "follows_gate")}
+            self.assertEqual(kept, {k: v for k, v in pkg["sites"][-1].items() if k in kept})
+            self.assertTrue(kept)
+        for pkg, message in (
+            (gated("gate_hold", runs_on_press=True), r"runs_on_press belongs only to gate, gate_alt"),
+            (gated("gate", follows_gate=True), r"follows_gate belongs only to gate_alt"),
+            (gated("gate", press_flag_offset=4), r"press_flag_offset belongs only to a site with runs_on_press"),
+            (gated("gate", runs_on_press=False), r"leave it out for a plain gate"),
+        ):
+            self._refused(pkg, message)
+
+    # -- the version 1 resolvers never read it -----------------------------------------------
+
+    def test_a_version_1_resolver_refuses_a_version_2_package_by_name(self) -> None:
         private = self._towers()
         published = self._publish(private)
         resolved, symbols = enhancement_package.resolve_published_package(

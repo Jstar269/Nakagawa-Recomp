@@ -438,7 +438,9 @@ constants in `tools/provenance_mode.py` are changed to its own.
   package, today its 60 FPS game logic package (section 9): draft one with
   `python tools/enhancement_package.py --draft <selected.elf> --title-id <title_id> --out <package.json>`,
   validate it with `python tools/enhancement_package.py <package.json>`, and build it with
-  `python tools/nk_cli.py build-package <DISC_ID> --enhancement-package <package>`.
+  `python tools/nk_cli.py build-package <DISC_ID> --enhancement-package <package>`. A game with another
+  stock rate than 30 updates a second has
+  [its own commands](ENHANCEMENT_CONTRACT.md#911-format-version-2-any-stock-rate).
 - **Title profiles.** Public title manifests live in [`assets/titles/`](../assets/titles/README.md),
   validated by `python tools/title_manifest.py <manifest>`; they hold configuration only, never game
   bytes or hashes of private inputs. [`TITLE_PROFILE_ARCHITECTURE.md`](TITLE_PROFILE_ARCHITECTURE.md)

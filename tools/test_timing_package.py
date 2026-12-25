@@ -15,19 +15,24 @@ import copy
 import decimal
 from fractions import Fraction
 import hashlib
+from io import StringIO
 import json
 from pathlib import Path
 import random
 import re
 import struct
 import sys
+import tempfile
 from typing import Any
 import unittest
+from unittest import mock
 
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT / "tools"))
 
 import enhancement_package as ep
+from nk_core import package_cache
+import test_enhancement_package as tep
 import timing_package as tp
 
 RATES = (2, 3, 4)
@@ -192,7 +197,7 @@ class TestCountStepAndGate(unittest.TestCase):
         self.assertEqual(plan("step", lui(1.5), 3), {"kind": "word", "word": lui(0.5)})
         # A step that does not divide: the gate by default, the split as an opt-in.
         self.assertEqual(plan("step", ADDIU_ACC | 2, 3), {"kind": "gate", "period": 3, "phase": 0})
-        split = plan("step", ADDIU_ACC | 2, 3, integer_split=True)
+        split = plan("step", ADDIU_ACC | 2, 3, split=True)
         self.assertEqual([w & 0xFFFF for w in split["words"]], [1, 1, 0])
 
     def test_split_is_exact_at_every_block_end(self) -> None:
@@ -221,7 +226,7 @@ class TestCountStepAndGate(unittest.TestCase):
             for phase in range(rate):
                 runs = [u for u in range(rate * 10) if tp.gate_runs(u, rate, phase)]
                 self.assertEqual(runs, list(range(phase, rate * 10, rate)))
-                self.assertEqual(plan("gate", JAL_3000, rate, phase=phase),
+                self.assertEqual(plan("gate", JAL_3000, rate, gate_phase=phase),
                                  {"kind": "gate", "period": rate, "phase": phase})
             counter = tp.PhaseCounter(rate)
             seen = []
@@ -267,15 +272,15 @@ class TestDecayAndProbability(unittest.TestCase):
             q = Fraction(3, 4)
             p_once = tp.f32_nearest(1 - q ** rate)
             assert p_once is not None
-            image = tp.float_image("probability", p_once, rate, "t", model="one_shot")
+            image = tp.float_image("probability_once", p_once, rate, "t")
             self.assertEqual(exact(image), 1 - q)
             self.assertEqual(1 - (1 - exact(image)) ** rate, exact(p_once))
-            self.assertEqual(plan("probability", LWC1, rate, model="one_shot"),
+            self.assertEqual(plan("probability_once", LWC1, rate),
                              {"kind": "map_f_reg", "reg": 2, "map": "decay", "root": rate})
             # The two models agree to first order: they differ by less than p^2.
             small = f32(1 / 64)
             rate_model = exact(tp.float_image("probability", small, rate, "t"))
-            shot_model = exact(tp.float_image("probability", small, rate, "t", model="one_shot"))
+            shot_model = exact(tp.float_image("probability_once", small, rate, "t"))
             self.assertLess(abs(rate_model - shot_model), exact(small) ** 2)
         self.assertEqual(plan("probability", SLTI_8, 4)["word"] & 0xFFFF, 2)
 
@@ -302,39 +307,41 @@ class TestRefusalsByName(unittest.TestCase):
     def test_every_refusal_has_a_named_case(self) -> None:
         r = self._refused
         r("schema_version", lambda: tp.check_core_package(self._pkg(schema_version=1)))
-        r("published_v2", lambda: tp.check_core_package(self._pkg(published_package=True)))
-        r("unknown_key", lambda: tp.check_core_package(self._pkg(
-            sites=[site("G", "gate", function="f", insn_offset=0, stock_digest="0" * 64, bound="after")])))
-        r("logic", lambda: tp.check_core_package(self._pkg(logic={"intervals": []})))
         logic = self._pkg()["logic"]
-        r("target_interval", lambda: tp.check_core_package(self._pkg(logic=dict(logic, target_interval=2))))
-        two = dict(logic, intervals=logic["intervals"] * 2)
-        r("several_intervals", lambda: tp.check_core_package(self._pkg(logic=two)))
-        for k in (1, 9, True):
-            bad = copy.deepcopy(logic)
-            bad["intervals"][0]["stock_interval"] = k
-            r("stock_interval_range", lambda bad=bad: tp.check_core_package(self._pkg(logic=bad)))
-        long_note = self._pkg()
-        long_note["sites"][0]["note"] = "n" * (tp.NOTE_MAX + 1)
-        r("note_length", lambda: tp.check_core_package(long_note))
-        at_limit = self._pkg()
-        at_limit["sites"][0]["note"] = "n" * tp.NOTE_MAX
-        tp.check_core_package(at_limit)
-        r("transform", lambda: tp.check_core_package(self._pkg(
-            sites=[site("X", "count_x2", function="f", insn_offset=0, stock_digest="0" * 64)])))
-        r("rng_mode", lambda: tp.check_core_package(self._pkg(rng_policy={"mode": "subtick_30hz", "reason": "r"})))
-        r("probability_unmodified", lambda: tp.check_core_package(self._pkg(
-            rng_policy={"mode": "unmodified", "reason": "r"},
-            sites=[site("P", "probability", function="f", insn_offset=0, stock_digest="0" * 64)])))
+        menu = {"id": "menu", "stock_interval": 1, "boundary": dict(logic["intervals"][0]["boundary"], insn_offset=4)}
+        two = self._pkg(logic=dict(logic, intervals=[*logic["intervals"], menu]))
+        two["sites"][0]["intervals"] = ["game"]
+        r("several_intervals", lambda: tp.check_core_package(two))
+        key = ep.published_digest_key(b"synthetic")
+        published = self._pkg(published_package=1, disc_id="ULUS99999", disc_version="1.00",
+                              digest_scheme=ep.PUBLISHED_DIGEST_SCHEME,
+                              site_map={"syn_fn": "0x00002000", "syn_loop": "0x00001000"})
+        for owner in (published["sites"][0], published["logic"]["intervals"][0]["boundary"]):
+            owner["stock_digest"] = ep.keyed_stock_digest(key, b"word")
+        r("published_v2", lambda: tp.check_core_package(published))
+        # A form only the version-1 planner has is refused at any other rate, and at R = 2 beside a
+        # site with no version-1 form.
+        mul_s = 0x46000002 | (2 << 16) | (1 << 11)
+        r("not_planned", lambda: _resolve(_package(3, [_code_site("O", "offset", 0)]), {0x2000: mul_s}))
+        r("not_planned", lambda: _resolve(_package(2, [
+            _code_site("E", "gate_hold", 0), _code_site("C", "count", 8, bound="after")]),
+            {0x2000: JAL_3000, 0x2008: SLTI_45}))
+        # Nor is a field_type dropped on the way to the version-1 planner, which does not know it.
+        stored = _code_site("V", "count", 0, bound="first_at", stock_values=[30, 90])
+        self.assertTrue(_resolve(_package(2, [stored]), {0x2000: SW})["delegated"])
+        r("not_planned", lambda: _resolve(_package(2, [dict(stored, field_type="u8")]), {0x2000: SW}))
+        unbounded = _package(3, [_code_site("C", "count", 0)])
+        del unbounded["logic"]["intervals"][0]["boundary"]
+        r("boundary_missing", lambda: _resolve(unbounded, {0x2000: COUNTDOWN}))
         for rate in RATES:
-            r("phase_range", lambda rate=rate: plan("gate", JAL_3000, rate, phase=rate))
-            r("phase_range", lambda rate=rate: plan("gate", JAL_3000, rate, phase=-1))
+            r("phase_range", lambda rate=rate: plan("gate", JAL_3000, rate, gate_phase=rate))
+            r("phase_range", lambda rate=rate: plan("gate", JAL_3000, rate, gate_phase=-1))
             r("bound_missing", lambda rate=rate: plan("count", SLTI_45, rate))
             r("bound_missing", lambda rate=rate: plan("count", LW, rate))
             r("wait_immediate", lambda rate=rate: plan("wait_interval", SLTIU_WAIT | (rate + 1), rate))
             r("count_accumulator", lambda rate=rate: plan("count", ADDIU_ACC | 1, rate))
             r("immediate_range", lambda rate=rate: plan("count", 0x28627FFF, rate, bound="first_at"))
-            r("one_shot_integer", lambda rate=rate: plan("probability", SLTI_12, rate, model="one_shot"))
+            r("one_shot_integer", lambda rate=rate: plan("probability_once", SLTI_12, rate))
             r("float_domain", lambda rate=rate: plan("decay", lui(1.5), rate))
             r("float_domain", lambda rate=rate: plan("retention", LUI_AT, rate))
             r("instruction_class", lambda rate=rate: plan("count", SW, rate, bound="first_at"))
@@ -351,8 +358,6 @@ class TestRefusalsByName(unittest.TestCase):
             _code_site("S", "step", 0)]), {0x2000: lui(1.0), 0x2004: ORI_AT | 0x1234}))
         r("gate_on_clock_import", lambda: tp.plan_word(site("G", "gate"), JAL_3000, 3, pc=0x2000,
                                                        imports={0x3000: "sceRtcGetCurrentTick"}))
-        r("word_count", lambda: tp.check_core_package(self._pkg(
-            sites=[site("C", "count", function="f", insn_offset=0, stock_digest="0" * 64, word_count=3)])))
         r("data_type", lambda: tp.plan_data_value(site("D", "decay", type="u16"), b"\x01\x00", 3))
         self.assertEqual(self.covered, set(tp.REFUSALS))
 
@@ -405,7 +410,7 @@ class TestEdgesOfTheRules(unittest.TestCase):
         for rate in (0, tp.STOCK_INTERVAL_MAX + 1):
             with self.assertRaises(ValueError):
                 tp.PhaseCounter(rate)
-        self._refused("phase_range", lambda: plan("gate", JAL_3000, 2, phase=True))
+        self._refused("phase_range", lambda: plan("gate", JAL_3000, 2, gate_phase=True))
 
     def test_accumulating_forms(self) -> None:
         addu_v0_v1_v0 = 0x00621021   # addu v0, v1, v0: the destination is the second source
@@ -458,17 +463,24 @@ class TestEdgesOfTheRules(unittest.TestCase):
         self.assertEqual(tp.plan_data_value(site("D", "count", type="s8", bound="first_at"),
                                             struct.pack("<b", -64), 2), struct.pack("<b", -128))
         self._refused("data_type", lambda: tp.plan_data_value(
-            site("D", "probability", type="u16", model="one_shot"), b"\x04\x00", 2))
+            site("D", "probability_once", type="u16"), b"\x04\x00", 2))
 
-    def test_a_note_is_a_string(self) -> None:
-        pkg = _package(3, [site("C", "count", function="f", insn_offset=0, stock_digest="0" * 64,
-                                bound="first_at", note=5)])
-        self._refused("note_length", lambda: tp.check_core_package(pkg))
+    def test_the_formats_own_rules_come_first(self) -> None:
+        """What a declaration may say is ep.validate_package's to decide, and the core asks it."""
+        for change, message in (
+            ({"note": 5}, "note must be plain text"),
+            ({"phase": 1}, "Unknown properties"),
+            ({"transform": "count_x2"}, "a version 1 transform name"),
+            ({"word_count": 3}, "word_count"),
+        ):
+            pkg = _package(3, [dict(_code_site("C", "count", 0, bound="first_at", stock_digest="0" * 64), **change)])
+            with self.subTest(change=change), self.assertRaisesRegex(ep.EnhancementPackageError, message):
+                tp.check_core_package(pkg)
 
 
 # --- the resolver and the delegation ---------------------------------------------------------
 
-BOUNDARY_WORD = JR_RA
+BOUNDARY_WORD = 0x27BDFFF0  # addiu sp, sp, -16
 
 
 def _package(k: int, sites: list[dict[str, Any]], data_sites: list[dict[str, Any]] | None = None,
@@ -612,12 +624,12 @@ class TestResolverAndDelegation(unittest.TestCase):
         self.assertEqual(tp.version1_form(pkg), _hand_written_v1_package())
 
     def test_r2_without_a_version1_form_is_planned_natively(self) -> None:
-        for changes in ({"G1": {"phase": 1}}, {"C1": {"bound": "after"}}):
+        for changes in ({"G1": {"gate_phase": 1}}, {"C1": {"bound": "after"}}):
             with self.subTest(changes=changes):
                 got = _resolve(_v2_form_package(2, **changes), dict(V1_FORM_WORDS), TABLE)
                 self.assertFalse(got["delegated"])
                 self.assertEqual(got["epoch"], tp.TIMING_PACKAGE_EPOCH)
-        got = _resolve(_v2_form_package(2, G1={"phase": 1}), dict(V1_FORM_WORDS), TABLE)
+        got = _resolve(_v2_form_package(2, G1={"gate_phase": 1}), dict(V1_FORM_WORDS), TABLE)
         self.assertEqual(got["sites"][0x2010]["rewrite"], {"kind": "gate", "period": 2, "phase": 1})
         # A data site with no version-1 form (a count with bound after) also plans natively.
         pkg = _v2_form_package(2)
@@ -674,8 +686,399 @@ class TestResolverAndDelegation(unittest.TestCase):
                                read_data_fn=lambda a, n: TABLE[a - 0x8000:a - 0x8000 + n])
 
 
+# --- built packages --------------------------------------------------------------------------
+
+def _inverse_names() -> dict[str, str]:
+    return {v1: v2 for v2, v1 in ep.V2_RENAMED_TRANSFORMS.items()}
+
+
+class TestBuiltPackages(unittest.TestCase):
+    """A version-2 package through tools/codegen.py: the generated C, compiled and run."""
+
+    ENTRY, UPDATE, CALLEE = 0x3000, 0x1000, 0x2000
+    UPDATES = 24   # stock updates each run covers
+    LV_S_V0 = 0xC8800020   # lv.s, 32(a0)
+    ADD_S_F1_F2 = 0x46000000 | (2 << 16) | (1 << 11) | (1 << 6)
+    ADD_S_F5_F6 = 0x46000000 | (6 << 16) | (5 << 11) | (5 << 6)
+
+    def _generate(self, tmp: Path, name: str, elf: Path, pkg: dict[str, Any],
+                  symbols: dict[str, str] | None = None) -> dict[str, bytes]:
+        path = tmp / f"{name}.json"
+        path.write_text(json.dumps(pkg), encoding="utf-8")
+        if symbols is not None:
+            (tmp / f"{name}.symbols.json").write_text(json.dumps(symbols), encoding="utf-8")
+        out = tmp / name
+        out.mkdir()
+        files: dict[str, bytes]
+        rc, output, files = tep.TestEnhancementAotCodegenAndCache._run_codegen(
+            elf, out / "out.c", [f"--enhancement-package={path}"])
+        self.assertEqual(rc, 0, output)
+        return files
+
+    def test_an_r2_package_generates_the_version_1_code(self) -> None:
+        """The same title declared in both versions: every generated file is the same, apart from the
+        comment that names the declaration's digest."""
+        fixture = tep.TestEnhancementAotCodegenAndCache("test_authentic_mode_output_and_transforms_and_fail_closed_digest")
+        fixture.setUp()
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            tmp = Path(tmp_dir)
+            elf = tmp / "synth.elf"
+            raw = tep._write_synthetic_mips_elf(elf, fixture.words, fixture.entry)
+            v1, symbols = fixture._make_package_and_symbols(raw)
+            v2 = {key: value for key, value in v1.items() if key != "update_boundary"}
+            v2.update(schema_version=2, capabilities=["logic_rescale"], site_map=symbols, logic={
+                "target_interval": 1,
+                "intervals": [{"id": "game", "stock_interval": 2, "boundary": v1["update_boundary"]}]})
+            v2["sites"] = [dict(s, transform=_inverse_names()[s["transform"]], note="Synthetic.") for s in v1["sites"]]
+            next(s for s in v2["sites"] if s["transform"] == "count")["bound"] = "first_at"
+            files = [self._generate(tmp, "one", elf, v1, symbols), self._generate(tmp, "two", elf, v2)]
+        self.assertEqual(set(files[0]), set(files[1]))
+        stripped = [{name: re.sub(rb"sha256=[0-9a-f]{64} \*/", b"", text) for name, text in each.items()}
+                    for each in files]
+        self.assertEqual(stripped[0], stripped[1])
+        self.assertNotEqual(files[0]["out.c"], files[1]["out.c"])
+        self.assertNotIn(b"nk_enhancement_phase", b"".join(files[1].values()))
+
+    def _title(self, tmp: Path, rate: int) -> tuple[Path, dict[str, Any]]:
+        """One logic update as a straight line of sites, and its package at a stock interval."""
+        jal = 0x0C000000 | (self.CALLEE >> 2)
+        body: list[tuple[int, str | None, dict[str, Any]]] = [
+            (0x27BDFFF0, None, {}),                                    # addiu sp, sp, -16: the boundary
+            (0x28620000 | rate, "wait_interval", {}),                  # slti v0, v1, k
+            (lui(1.0), "step", {}),
+            (0x24A50002, "step", {"split": True}),                     # addiu a1, a1, 2
+            (0x8C860010, "count", {"bound": "after"}),                 # lw a2, 16(a0)
+            (0xC4820014, "step", {}),                                  # lwc1 f2, 20(a0)
+            (self.ADD_S_F1_F2, None, {}),
+            (0xC4830018, "retention", {}),                             # lwc1 f3, 24(a0)
+            (0xC484001C, "decay", {}),                                 # lwc1 f4, 28(a0)
+            (0x24E7FFFF, "count", {}),                                 # addiu a3, a3, -1
+            (self.ADD_S_F5_F6, "step", {}),
+            (self.LV_S_V0, "count", {"bound": "first_at"}),
+            (0xC4870020, "count", {"bound": "after"}),                 # lwc1 f7, 32(a0)
+            (jal, "gate", {"runs_on_press": True}), (NOP, None, {}),
+            (0x27BD0010, None, {}), (JR_RA, None, {}), (NOP, None, {}),
+        ]
+        words = {self.UPDATE + 4 * i: word for i, (word, _tf, _extra) in enumerate(body)}
+        words.update({self.CALLEE: 0x25080001, self.CALLEE + 4: JR_RA, self.CALLEE + 8: NOP,
+                      self.ENTRY: 0x0C000000 | (self.UPDATE >> 2), self.ENTRY + 4: NOP,
+                      self.ENTRY + 8: JR_RA, self.ENTRY + 12: NOP})
+        elf = tmp / f"title{rate}.elf"
+        raw = tep._write_synthetic_mips_elf(elf, words, self.ENTRY)
+        pkg = _package(rate, [
+            dict({"id": f"S{i}", "function": "syn_update", "insn_offset": 4 * i, "stock_digest": DIGEST([word]),
+                  "transform": tf}, **extra)
+            for i, (word, tf, extra) in enumerate(body) if tf is not None])
+        pkg["executable_sha256"] = hashlib.sha256(raw).hexdigest()
+        pkg["logic"]["intervals"][0]["boundary"]["function"] = "syn_update"
+        pkg["site_map"] = {"syn_update": f"0x{self.UPDATE:08x}"}
+        return elf, pkg
+
+    def _run_update(self, tmp: Path, files: dict[str, bytes], rate: int) -> dict[str, list[list[int]]]:
+        """Compile the generated update and print its state after every update, toggle off and on."""
+        chunk = files["out_0.c"].decode("utf-8")
+        start = chunk.index(f"void f_{self.UPDATE:08x}(CpuState *s) {{")
+        body = chunk[start:chunk.index("\n}\n", start) + 3]
+        header = files["out_funcs.h"].decode("utf-8")
+        declared = header[header.index("int nk_enhancement_on(void);"):header.rindex("#endif")]
+        lane = tep.codegen.vreg_indices(0, 1)[0]
+        source = tmp / f"run{rate}.c"
+        source.write_text(
+            '#include "recomp.h"\n#include <math.h>\n'
+            "#undef MEM_R32\n#undef SR_TAIL_DRAIN\n#undef SR_YIELD\n#undef SR_HOST_STACK_CHECK\n"
+            "#undef SR_AOT_RETURN_CAPTURE\n"
+            "static const float mem[] = {0.75f, 0.5f, 0.25f, 5.0f};\n"
+            "static uint32_t read32(uint32_t a) { uint32_t w = 45u; if (a >= 20u) memcpy(&w, &mem[(a - 20u) / 4u], 4); return w; }\n"
+            "#define MEM_R32(a) read32(a)\n#define SR_TAIL_DRAIN(s) ((void)0)\n#define SR_YIELD(s, pc) ((void)0)\n"
+            "#define SR_HOST_STACK_CHECK(pc) ((void)0)\n#define SR_AOT_RETURN_CAPTURE(s, pc) ((void)(pc))\n"
+            "#define sr_aot_return_boundary_begin(s, r, c, k) 0\n#define sr_aot_return_boundary_end(s) 0\n"
+            f"{declared}\n"
+            "static int on, press; static unsigned calls, kept;\n"
+            "int nk_enhancement_on(void) { return on; }\n"
+            "uint32_t nk_enhancement_updates, nk_enhancement_phase;\n"
+            "void sr_enhancement_update_begin(void) {}\n"
+            "int sr_enhancement_pad_press(void) { return press; }\n"
+            "void nk_enhancement_factor_kept(int *r, const char *i, uint32_t p, float v) "
+            "{ (void)r; (void)i; (void)p; (void)v; kept++; }\n"
+            f"static void f_{self.CALLEE:08x}(CpuState *s) {{ (void)s; calls++; }}\n"
+            f"{body}\n"
+            "int main(void) {\n"
+            "    static CpuState st; CpuState *s = &st; float sixth = 0.375f;\n"
+            "    for (int mode = 0; mode < 3; mode++) {\n"
+            "        memset(s, 0, sizeof *s); on = mode > 0; calls = 0; nk_enhancement_phase = 0;\n"
+            "        s->r[3] = 1u; s->r[7] = 1000u; s->f[6] = sixth;\n"
+            f"        for (unsigned u = 1; u <= {self.UPDATES}u * (on ? {rate}u : 1u); u++) {{\n"
+            "            press = mode == 2 && u == 1u;\n"
+            f"            f_{self.UPDATE:08x}(s);\n"
+            '            printf("%d %u %u %u %u %u %u %u %u %u %u %u %u %u %u\\n", mode, s->r[1], s->r[2], s->r[5],\n'
+            "                   s->r[6], s->r[7], calls, s->fi[1], s->fi[2], s->fi[3], s->fi[4], s->fi[5],\n"
+            f"                   s->vi[{lane}], s->fi[7], s->r[29]);\n"
+            "        }\n    }\n    return (int)kept;\n}\n", encoding="utf-8")
+        exe = tmp / f"run{rate}.exe"
+        assert tep.GCC is not None, "skipUnless(GCC) runs this test only with a compiler"
+        built = tep._run([tep.GCC, "-std=gnu11", "-Wall", "-Werror", "-Wno-unused-function",
+                          "-Wno-misleading-indentation", f"-I{ROOT / 'src' / 'rt'}", "-o", str(exe), str(source), "-lm"],
+                         capture_output=True, text=True)
+        self.assertEqual(built.returncode, 0, built.stderr)
+        run = tep._run([str(exe)], capture_output=True, text=True)
+        self.assertEqual(run.returncode, 0, run.stderr)   # no factor was left at its stock value
+        out: dict[str, list[list[int]]] = {"stock": [], "on": [], "press": []}
+        for line in run.stdout.splitlines():
+            mode, *values = (int(v) for v in line.split())
+            out[("stock", "on", "press")[mode]].append(values)
+        return out
+
+    @unittest.skipUnless(tep.GCC, "TOOLCHAIN_MISSING: needs a host C compiler")
+    def test_k_updates_do_what_one_stock_update_does(self) -> None:
+        """At every block end the enhanced state is the stock state: the timers, the split step, the
+        gated call and the float sums, for each stock interval."""
+        for rate in (2, 3, 4, 8):
+            with self.subTest(rate=rate), tempfile.TemporaryDirectory() as tmp_dir:
+                tmp = Path(tmp_dir)
+                elf, pkg = self._title(tmp, rate)
+                got = self._run_update(tmp, self._generate(tmp, "k", elf, pkg), rate)
+                stock, enhanced = got["stock"], got["on"]
+                self.assertEqual((len(stock), len(enhanced)), (self.UPDATES, self.UPDATES * rate))
+                for j, before in enumerate(stock):
+                    after = enhanced[(j + 1) * rate - 1]
+                    at, wait, a1, a2, a3, calls, f1, f2, f3, f4, f5, vfpu, f7, _sp = after
+                    self.assertEqual((a1, a3, calls), (before[2], before[4], before[5]))
+                    self.assertEqual((a1, a3, calls), (2 * (j + 1), 1000 - (j + 1), j + 1))
+                    self.assertEqual((before[1], wait), (1, 0))              # 1 VBLANK ends the wait, not k
+                    self.assertEqual((before[3], a2), (45, 45 * rate + rate - 1))
+                    self.assertEqual(at, tp.f32_nearest(Fraction(1, rate)))
+                    self.assertEqual(f2, tp.f32_nearest(Fraction(3, 4 * rate)))
+                    self.assertEqual(exact(vfpu), 5 * rate)
+                    self.assertEqual(exact(f7), 5 * rate + rate - 1)
+                    for value, kind, constant in ((f3, "retention", 0.5), (f4, "decay", 0.25)):
+                        image = tp.root_image(kind, f32(constant), rate)
+                        self.assertLessEqual(abs(value - image), 0 if rate in (2, 4, 8) else 1, kind)
+                    for value, was in ((f1, before[6]), (f5, before[10])):
+                        self.assertLess(abs(exact(value) / exact(was) - 1), Fraction(1, 2 ** 18))
+                # Between block ends the sums move: the picture is smoother, not only faster.
+                self.assertEqual(len({row[6] for row in enhanced}), len(enhanced))
+                # A press on an update the gate skips makes one call more, and the phase stays.
+                self.assertEqual([row[5] - quiet[5] for row, quiet in zip(got["press"], enhanced, strict=True)],
+                                 [1] * len(enhanced))
+
+    def test_a_refused_package_names_the_site(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            tmp = Path(tmp_dir)
+            elf, pkg = self._title(tmp, 3)
+            pkg["sites"][0]["stock_digest"] = "0" * 64
+            path = tmp / "bad.json"
+            path.write_text(json.dumps(pkg), encoding="utf-8")
+            rc, output, files = tep.TestEnhancementAotCodegenAndCache._run_codegen(
+                elf, tmp / "out.c", [f"--enhancement-package={path}"])
+        self.assertNotEqual(rc, 0)
+        self.assertIn("sites[0](S1).stock_digest: Stock instruction digest mismatch", output)
+        self.assertEqual(files, {})
+
+    def test_the_cache_key_records_the_planner_epoch(self) -> None:
+        self.assertEqual(package_cache.AOT_TIMING_PACKAGE_EPOCH, tp.TIMING_PACKAGE_EPOCH)
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            path = Path(tmp_dir) / "k.json"
+            path.write_text(json.dumps(_with_digests(_v2_form_package(3), dict(V1_FORM_WORDS))), encoding="utf-8")
+            options = package_cache.enhancement_package_options({"ENHANCEMENT_PACKAGE": str(path)})
+        self.assertEqual(options["enhancement_package_epoch"], tp.TIMING_PACKAGE_EPOCH)
+
+    def test_binary_file_cells_scale_by_the_interval(self) -> None:
+        stock = struct.pack("<HHf4B", 10, 7, 1.5, 1, 2, 3, 4)
+        entry: dict[str, Any] = {"id": "F", "path": "data/waves.bin", "sha256": hashlib.sha256(stock).hexdigest(), "format": "binary",
+                 "cells": [{"offset": 0, "type": "u16", "count": 1, "transform": "count", "bound": "after"},
+                           {"offset": 4, "type": "f32", "count": 1, "transform": "step"},
+                           {"offset": 8, "type": "u8", "count": 3, "transform": "count", "bound": "first_at"}]}
+        self.assertEqual(tp.rescale_binary_file(entry, stock, 3), struct.pack("<HHf4B", 32, 7, 0.5, 3, 6, 9, 4))
+        with self.assertRaisesRegex(ep.EnhancementPackageError, "does not match its sha256"):
+            tp.rescale_binary_file(entry, stock + b"\0", 3)
+        entry["cells"][2]["count"] = 5
+        with self.assertRaisesRegex(ep.EnhancementPackageError, "cell 2 ends at byte 13, past the end"):
+            tp.rescale_binary_file(entry, stock, 3)
+
+
+# --- the author's commands -------------------------------------------------------------------
+
+class TestAuthorCommands(unittest.TestCase):
+    """draft, add, check and rates, on synthetic executables."""
+
+    def _run(self, *args: Any) -> tuple[int, str]:
+        out = StringIO()
+        with mock.patch("sys.stdout", new=out), mock.patch("sys.stderr", new=out):
+            rc = tp.main([str(arg) for arg in args])
+        return rc, out.getvalue()
+
+    def _counter_title(self, interval: int) -> dict[int, int]:
+        words: dict[int, int] = tep.TestEnhancementDraft("test_counter_poll_through_a_registration_wrapper")._counter_title()
+        self.assertEqual(words[0x1210] & 0xFFFF, 2)
+        words[0x1210] = (words[0x1210] & 0xFFFF0000) | interval
+        words.update({0x1300: 0x27BDFFF0, 0x1304: 0x0C000480, 0x1308: NOP, 0x130C: JR_RA, 0x1310: 0x27BD0010})
+        return words
+
+    def _draft(self, words: dict[int, int], **options: Any) -> tuple[dict[str, Any], list[str]]:
+        drafted: tuple[dict[str, Any], list[str]] = tp.draft_package(
+            words, tep.TestEnhancementDraft.IMPORTS, package_id="syn-60hz", title_id="synthetic-v1",
+            executable_sha256="a" * 64, game_version="1.00", **options)
+        return drafted
+
+    def test_draft_finds_the_wait_for_every_interval(self) -> None:
+        for interval in range(2, 9):
+            with self.subTest(interval=interval):
+                words = self._counter_title(interval)
+                package, review = self._draft(words)
+                self.assertEqual(tp.stock_interval(package), interval)
+                self.assertEqual(package["logic"]["intervals"][0]["boundary"]["function"], "draft_fn_00001300")
+                self.assertEqual([s["insn_offset"] for s in package["sites"]], [0x10])
+                self.assertTrue(any("confirm that this function runs once" in line for line in review), review)
+                plan = tp.plan_word(package["sites"][0], words[0x1210], interval)
+                self.assertEqual(plan["word"] & 0xFFFF, 1)
+        # The version 1 draft still looks for 2 only.
+        self.assertEqual(ep.draft_timing_package(self._counter_title(3), tep.TestEnhancementDraft.IMPORTS)["pacing_sites"], [])
+
+    def test_draft_asks_when_waits_differ_and_leaves_out_other_counters(self) -> None:
+        title = tep.TestEnhancementDraft
+        words = self._counter_title(4)
+        words.update({0x2000: 0x24040002, 0x2004: 0x0C000000 | (title.STUB_MULTI >> 2), 0x2008: NOP,
+                      0x200C: JR_RA, 0x2010: NOP,
+                      0x2100: 0x0C000800, 0x2104: NOP, 0x2108: JR_RA, 0x210C: NOP})
+        with self.assertRaisesRegex(ep.EnhancementPackageError, "waits of 2, 4 VBLANKs were found: choose"):
+            self._draft(words)
+        package, review = self._draft(words, interval=4)
+        self.assertEqual([s["insn_offset"] for s in package["sites"]], [0x10])
+        self.assertIn("wait of 2 VBLANKs at 0x00002000 is left out", review)
+        with self.assertRaisesRegex(ep.EnhancementPackageError, "no wait of 3 VBLANKs was found, only of 2, 4"):
+            self._draft(words, interval=3)
+        # A frame body that starts with a jump holds no boundary there: the author chooses.
+        jumps = {**self._counter_title(4), 0x1300: 0x0C000480}
+        package, review = self._draft(jumps)
+        self.assertNotIn("boundary", package["logic"]["intervals"][0])
+        self.assertTrue(any("boundary not chosen: the wait is called from 0x00001300" in line for line in review), review)
+        # Without its registration the counter is only a counter, and the certain wait wins.
+        words[0x1190] = NOP
+        package, review = self._draft(words)
+        self.assertEqual(tp.stock_interval(package), 2)
+        # The only known caller is the wait's own function, which begins no update.
+        self.assertNotIn("boundary", package["logic"]["intervals"][0])
+        self.assertTrue(any("compare with 4 at 0x00001210" in line for line in review), review)
+
+    def test_from_a_draft_to_a_checked_and_built_package(self) -> None:
+        """The whole way: draft, add a timer and a step, see a refusal, check, build, publish, check."""
+        words = self._counter_title(3)
+        words[0x1200] = words[0x1190] = NOP             # no import stubs in this executable
+        words.update({0x1300: 0x27BDFFF0, 0x1304: 0x0C000480, 0x1308: NOP, 0x130C: 0x2484FFFF,   # frame body
+                      0x1310: 0x24A50001, 0x1314: 0x2862002D, 0x1318: 0x27BD0010, 0x131C: JR_RA, 0x1320: NOP})
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            tmp = Path(tmp_dir)
+            elf, package = tmp / "title.elf", tmp / "syn-60hz.json"
+            tep._write_synthetic_mips_elf(elf, words, 0x1400)
+            rc, out = self._run("draft", elf, "--title-id", "synthetic-v1", "--out", package)
+            self.assertEqual(rc, 0, out)
+            self.assertIn("20 updates a second (one per 3 VBLANKs), 1 pacing site(s)", out)
+            rc, out = self._run("draft", elf, "--title-id", "synthetic-v1", "--out", package)
+            self.assertEqual((rc, "never replaces a package" in out), (1, True), out)
+            # The boundary is the first word of the frame body, so the sites after it can gate.
+            add = ("add", package, "--elf", elf, "--at")
+            rc, out = self._run(*add, "frame+0xc", "--id", "TIMER", "--transform", "count")
+            self.assertIn("no symbol map names 'frame': give --address", out)
+            rc, out = self._run(*add, "frame+0xc", "--address", "0x1300", "--id", "TIMER", "--transform", "count",
+                                "--note", "Round timer.")
+            self.assertEqual((rc, "runs on 1 update in 3" in out), (0, True), out)
+            rc, out = self._run(*add, "frame+0x10", "--id", "STEP", "--transform", "step", "--split")
+            self.assertEqual((rc, "adds 1, 0, 0 in turn" in out), (0, True), out)
+            # A refused site leaves the file as it was.
+            before = package.read_bytes()
+            rc, out = self._run(*add, "frame+0x14", "--id", "SPAWN", "--transform", "count")
+            self.assertEqual((rc, "declare bound first_at (x == n) or after (x > n)" in out), (1, True), out)
+            self.assertEqual(package.read_bytes(), before)
+            rc, out = self._run(*add, "frame+0x14", "--id", "SPAWN", "--transform", "count", "--bound", "first_at")
+            self.assertEqual((rc, "45 becomes 135" in out), (0, True), out)
+            self.assertEqual(sorted(p.name for p in tmp.iterdir()), ["syn-60hz.json", "title.elf"])
+
+            rc, out = self._run("check", package, "--elf", elf)
+            self.assertEqual(rc, 0, out)
+            self.assertIn("20 updates a second become 60, 4 rewritten word(s)", out)
+            (tmp / "out").mkdir()
+            rc, out, files = tep.TestEnhancementAotCodegenAndCache._run_codegen(
+                elf, tmp / "out" / "out.c", [f"--enhancement-package={package}"])
+            self.assertEqual(rc, 0, out)
+            self.assertIn(b"nk_enhancement_phase + 1u) % 3u", files["out_0.c"])
+
+            # The published form passes the same check, and a changed game is named as such.
+            published = tmp / "ulus99999-60hz.json"
+            with mock.patch("sys.stdout", new=StringIO()):
+                rc = ep.main(["--publish", str(package), "--elf", str(elf), "--disc-id", "ULUS99999",
+                              "--disc-version", "1.00", "--out", str(published)])
+            self.assertEqual(rc, 0)
+            rc, out = self._run("check", published, "--elf", elf)
+            self.assertEqual(rc, 0, out)
+            rc, out = self._run("add", published, "--elf", elf, "--at", "frame+0x14", "--id", "X", "--transform", "count")
+            self.assertEqual((rc, "a published package is not edited" in out), (1, True), out)
+            tep._write_synthetic_mips_elf(elf, {**words, 0x1400: NOP}, 0x1400)
+            rc, out = self._run("check", published, "--elf", elf)
+            self.assertEqual((rc, "modified_executable" in out), (1, True), out)
+
+    def test_check_names_every_problem_at_once(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            tmp = Path(tmp_dir)
+            elf, pkg = TestBuiltPackages("test_a_refused_package_names_the_site")._title(tmp, 3)
+            pkg["sites"][0]["stock_digest"] = "0" * 64              # another word at the wait
+            del pkg["sites"][3]["bound"]                             # a loaded count with no bound
+            pkg["sites"][-1]["function"] = "syn_other"               # a name no map has
+            path = tmp / "syn-60hz.json"
+            path.write_text(json.dumps(pkg), encoding="utf-8")
+            rc, out = self._run("check", path, "--elf", elf)
+            self.assertEqual(rc, 1)
+            for text in ("sites[0](S1).stock_digest", "site S4: ", "[bound_missing]", "'syn_other'",
+                         "3 problem(s) in syn-60hz.json", "S2: step at syn_update+0x8: float 1 becomes 0.333333"):
+                self.assertIn(text, out)
+
+    def test_check_reads_data_files_and_relocatable_executables(self) -> None:
+        stock = struct.pack("<2H", 10, 20)
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            tmp = Path(tmp_dir)
+            elf, pkg = TestBuiltPackages("test_a_refused_package_names_the_site")._title(tmp, 3)
+            pkg["data_files"] = [{"id": "F", "path": "data/waves.bin", "sha256": hashlib.sha256(stock).hexdigest(),
+                                  "format": "binary", "cells": [
+                                      {"offset": 0, "type": "u16", "count": 2, "transform": "step"}]}]
+            path = tmp / "syn-60hz.json"
+            path.write_text(json.dumps(pkg), encoding="utf-8")
+            (tmp / "disc" / "data").mkdir(parents=True)
+            (tmp / "disc" / "data" / "waves.bin").write_bytes(stock)
+            rc, out = self._run("check", path, "--elf", elf)
+            self.assertEqual((rc, "data_files(F): give --data-root" in out), (1, True), out)
+            rc, out = self._run("check", path, "--elf", elf, "--data-root", tmp / "disc")
+            self.assertEqual((rc, "10 has no exact quotient by 3" in out), (1, True), out)
+            relocatable = bytearray(elf.read_bytes())
+            struct.pack_into("<H", relocatable, 16, 0xFFA0)
+            elf.write_bytes(relocatable)
+            rc, out = self._run("check", path, "--elf", elf)
+            self.assertEqual((rc, "give --base" in out), (1, True), out)
+
+    def test_rates_takes_the_stock_rate_from_the_package(self) -> None:
+        """A run at 15 updates a second against one at 60 passes when the events per second agree, and
+        the package, not the author, says what the stock rate is."""
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            tmp = Path(tmp_dir)
+            path = tmp / "syn-60hz.json"
+            path.write_text(json.dumps(_with_digests(_v2_form_package(4), dict(V1_FORM_WORDS))), encoding="utf-8")
+            for name, hz, per_event in (("stock", 15, 3), ("good", 60, 12), ("fast", 60, 3)):
+                tep._sample_csv(tmp / f"{name}.csv", hz=hz, seconds=30,
+                                columns={"score": lambda u, _v, per_event=per_event: str(u // per_event)})
+            for name, verdict, code in (("good", "rates: PASS", 0), ("fast", "rates: FAIL", 1)):
+                rc, out = self._run("rates", path, tmp / "stock.csv", tmp / f"{name}.csv", "--event", "count:score")
+                self.assertEqual((rc, verdict in out), (code, True), out)
+
+    def test_clock_gates_are_refused_by_library_or_by_name(self) -> None:
+        names = tp.import_names({0x3000: ("sceSasCore", 0xA3589D81), 0x3010: ("ThreadManForUser", 0xCEADEB47),
+                                 0x3020: ("SomeLibrary", 0x00000001)})
+        self.assertEqual(names, {0x3000: "sceSasCore", 0x3010: "sceKernelDelayThread", 0x3020: "SomeLibrary"})
+        for transform in ("gate", "gate_hold"):
+            with self.assertRaises(tp.TimingRefusal) as ctx:
+                _resolve(_package(2, [_code_site("G", transform, 0)]), {0x2000: JAL_3000}, imports=names)
+            self.assertEqual(ctx.exception.refusal, "gate_on_clock_import")
+
+
 class TestShippedPackagesAndEpoch(unittest.TestCase):
-    INVERSE = {v1: v2 for v2, v1 in tp.V1_FORMS.items()}
+    INVERSE = {v1: v2 for v2, v1 in ep.V2_RENAMED_TRANSFORMS.items() if v2 in tp.SITE_TRANSFORMS}
 
     def test_shipped_packages_round_trip_through_the_version1_form(self) -> None:
         """The delegation hands today's resolver the shipped sites unchanged, key for key."""
@@ -700,7 +1103,7 @@ class TestShippedPackagesAndEpoch(unittest.TestCase):
         self.assertEqual(tp.TIMING_PACKAGE_EPOCH, "aot-enhancement-package-v2")
         self.assertNotEqual(tp.TIMING_PACKAGE_EPOCH, ep.AOT_ENHANCEMENT_PACKAGE_EPOCH)
         self.assertEqual(tp.plan_corpus_digest(),
-                         "600b3b3c2742976f75a1aafc2a52838c4879cda02e5be15ea1ce9d1d0f7f9b34")
+                         "62cd35c78db206b9f00b396ab301e5729bfa918bc85a6b993176c9ac4f394133")
 
     def test_enhancement_package_does_not_import_the_core(self) -> None:
         source = (ROOT / "tools" / "enhancement_package.py").read_text(encoding="utf-8")
