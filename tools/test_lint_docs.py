@@ -2108,11 +2108,11 @@ class TestFontUpdaterLimit(unittest.TestCase):
         self.assertEqual(lint_font_updater_limit(ROOT), [])
 
     def test_a_changed_limit_or_doc_is_reported(self) -> None:
-        moved = self.lint_with(self.HEADER, '"3.52"', '"3.80"')
+        moved = self.lint_with(self.HEADER, '"6.61"', '"6.62"')
         self.assertEqual([error.split(":", 1)[0] for error in moved], list(self.DOCS))
         for rel in self.DOCS:
             with self.subTest(doc=rel):
-                errors = self.lint_with(rel, "updaters up to version 3.52", "updaters")
+                errors = self.lint_with(rel, "updaters up to version 6.61", "updaters")
                 self.assertEqual([error.split(":", 1)[0] for error in errors], [rel])
         # Said elsewhere in the guide, it no longer covers the section that needs it.
         moved = self.lint_with("docs/SETUP.md", "\n### Your own firmware\n",

@@ -46,8 +46,10 @@ typedef struct NkPspFirmwareTag {
     const char *what;
 } NkPspFirmwareTag;
 
-/* Experimental PSAR reader only. Raw block recipe (144 bytes) and outer AES key
- * (16 bytes), deliberately outside the game recipes and flat KeyStore values. */
+/* Experimental PSAR reader only. Raw block recipe (144 bytes), outer AES key (16 bytes) and
+ * the file lists' DES key and IV (8 bytes each; NULL past the last set), deliberately outside
+ * the game recipes and flat KeyStore values. */
+const uint8_t *nk_psar_list_key(size_t set);
 const uint8_t *nk_psar_updater_key(void);
 const uint8_t *nk_psar_demangle_key(void);
 
