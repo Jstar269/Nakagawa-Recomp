@@ -2820,6 +2820,7 @@ class NativePlayerUiTests(unittest.TestCase):
                           else userprofile / "data" / "Nakagawa" / "config")
                 config.mkdir(parents=True, exist_ok=True)
                 for name, text in config_files.items():
+                    (config / name).parent.mkdir(parents=True, exist_ok=True)
                     (config / name).write_text(text, encoding="utf-8")
             if stale_package:
                 synthetic_stale_package(runtime_root)
@@ -4339,6 +4340,34 @@ class NativePlayerUiTests(unittest.TestCase):
         self.assertTrue(fits, run["stdout"])
         for right, width in fits:
             self.assertLessEqual(float(right), float(width) + 0.5, fits)
+
+    def test_next_ui_says_what_became_of_a_stopped_removals_saves(self) -> None:
+        """#6038: a removal was stopped while it deleted saves. The next start deletes the rest and the
+        library says so, also at 150 % text; with their backup gone it deletes nothing and names the
+        folder. Failing before: the folder stayed and nothing said so."""
+        head = "TEST00005-remove-20261225-120000"
+        rest = f"saves/.{head}/PSP/SAVEDATA/SAVE00/DATA.BIN"
+        gone = "backup 100 TEST00005-saves-20261225-120000-before-remove.zip"
+        for backup, says in (("no backup", "Its saves are now deleted, and there is no backup."),
+                             (gone, "Some of its saves were not deleted. They are in ")):
+            with self.subTest(backup=backup):
+                run = self.next_ui_run(
+                    "library", ("WAIT_MS=300",), wait_background=True, settings={"text_size": 150},
+                    width=960, height=540,
+                    config_files={f"../{rest}": "left",
+                                  "../saves/.nakagawa-save-delete": f"{head}\nfolder .{head}\n{backup}\n"})
+                notice = self.library_notices(run["stdout"])[-1]
+                self.assertIn("Nakagawa closed while it was removing ", notice)
+                self.assertIn(says, notice)
+                files = run["default_profile_files"]
+                assert isinstance(files, list)
+                self.assertEqual(any(name.endswith(rest) for name in files), backup == gone, files)
+                self.assertFalse(any(name.endswith("/.nakagawa-save-delete") for name in files), files)
+                fits = re.findall(r"^\[PLAYER_UI_TEST\] library_notice_fit frame=\d+ right=([0-9.]+) "
+                                  r"width=([0-9.]+)$", str(run["stdout"]), re.M)
+                self.assertTrue(fits, run["stdout"])
+                for right, width in fits:
+                    self.assertLessEqual(float(right), float(width) + 0.5, notice)
 
     def test_prepare_refuses_a_command_line_it_cannot_finish(self) -> None:
         """--prepare is a launcher's headless setup step (RecompLauncher's prepare): it needs a

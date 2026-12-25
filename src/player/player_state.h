@@ -1770,8 +1770,9 @@ struct PlayerApp {
     char cancel_notice[192];
     bool cancel_notice_visible; /* the library has shown it; leaving it clears it */
     /* A game removed with its saves on the shared stick (#3511, #5918): its title, and how many
-     * saves stayed there, as the library shows it once. */
-    char removed_notice[512];
+     * saves stayed there, as the library shows it once. Or what became of the saves of a removal
+     * that stopped (#6038), with room for the path of the ones that are left. */
+    char removed_notice[NK_MAX_PATH * 3 + 128];
     bool removed_notice_visible; /* the library has shown it; leaving it clears it */
     /* The old save folders an older Nakagawa wrote to after the move (#4585), as
      * player_app_older_saves_check_finish last kept them, every one, ordered by folder name
@@ -2241,6 +2242,9 @@ void player_saves_test_fail_swap_finish(bool fails);
 /* As if Nakagawa stopped at the nth rename: it and every later one fail, and the record of the
  * saves on their way stays. 0 ends it. */
 void player_saves_test_stop_at_rename(unsigned nth);
+/* As if Nakagawa stopped at the nth delete of a save moved aside: it and every later one fail, and
+ * the record stays. 0 ends it. */
+void player_saves_test_stop_at_remove(unsigned nth);
 /* Told of each step whose order on the disk matters: "sync" a folder, "end" the recovery record,
    "delete" a save a removal moved aside, each just before it is done. */
 extern void (*g_player_saves_test_watch_disk)(const char *step, const char *path);
