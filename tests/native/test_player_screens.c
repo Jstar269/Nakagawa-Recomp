@@ -17544,6 +17544,79 @@ static void check_saves_folder(NkUi *ui, PlayerUiSavesModel saves) {
     }
 }
 
+/* #4886: the Saves page's problem line and the error card show their whole text, the step at its
+   end included, at 100% and 150% text in the smallest window and a common one. */
+static void test_saves_steps_are_readable(void) {
+    static char dump[CASE_DUMP_CAP];
+    static const char *const cards[] = {
+        NK_UI_EN_ERROR_SAVES_NOT_MOVED_MESSAGE, NK_UI_EN_ADAPTER_SAVES_ADD_ERROR,
+        NK_UI_EN_ADAPTER_SAVES_BACKUP_ERROR,
+        NK_UI_EN_ADAPTER_SAVES_FOLDER_ERROR, NK_UI_EN_ERROR_PACKAGE_PATH_LONG,
+        "The backup was written, but could not be confirmed on the disk. "
+        NK_UI_EN_ADAPTER_SAVES_FOLDER_STEP
+    };
+    static const char *const lines[] = {
+        NK_UI_EN_REMOVE_SAVES_BRING_IN_FAILED " " NK_UI_EN_ADAPTER_SAVES_FOLDER_STEP,
+        NK_UI_EN_REMOVE_SAVES_BRING_IN_INSPECT_FAILED " " NK_UI_EN_ADAPTER_SAVES_REOPEN_STEP_DEVICE,
+        NK_UI_EN_REMOVE_SAVES_BRING_IN_FAILED " " NK_UI_EN_REMOVE_SAVES_BRING_IN_STEP_CONFLICT,
+        "Could not bring in the older save. Go back, choose Report a problem and give this code: "
+        "BRING_IN_DESTINATION_CONFLICT"
+    };
+    static const struct { int w, h, text; } views[] = {
+        {960, 540, 100}, {960, 540, 150}, {1280, 720, 150}};
+    char expected[256];
+    (void)snprintf(expected, sizeof(expected), NK_UI_STR(REMOVE_SAVES_BRING_IN_REPORT_FORMAT),
+                   NK_UI_STR(REMOVE_SAVES_BRING_IN_FAILED), "BRING_IN_DESTINATION_CONFLICT");
+    CHECK(strcmp(lines[3], expected) == 0, "the report line is the page's own");
+    for (size_t v = 0u; v < sizeof(views) / sizeof(views[0]); ++v) {
+        const size_t card_count = sizeof(cards) / sizeof(cards[0]);
+        const size_t total = card_count + sizeof(lines) / sizeof(lines[0]);
+        for (size_t i = 0u; i < total; ++i) {
+            const bool card = i < card_count;
+            const char *want = card ? cards[i] : lines[i - card_count];
+            NkUiConfig config;
+            NkUiTextBackend text = screen_test_text_backend();
+            NkUiViewport viewport = {views[v].w, views[v].h, 1.0f, 100, views[v].text, 0.0f, 0.0f};
+            memset(&config, 0, sizeof(config));
+            config.host = NK_UI_HOST_LAUNCHER;
+            config.text = &text;
+            NkUi *ui = screen_ui_create(&config);
+            CHECK(ui != NULL, "create the UI for the save steps");
+            if (ui == NULL) return;
+            nk_ui_set_viewport(ui, &viewport);
+            nk_ui_begin(ui, 0.0);
+            if (card) {
+                PlayerUiErrorModel error;
+                memset(&error, 0, sizeof(error));
+                error.title = "Your saves were not backed up";
+                error.message = want;
+                error.recovery_label = NK_UI_STR(ADAPTER_RECOVERY_BACK);
+                error.logical_width = (float)views[v].w;
+                error.logical_height = (float)views[v].h;
+                (void)player_ui_screen_error(ui, &error);
+            } else {
+                PlayerUiSavesModel saves;
+                memset(&saves, 0, sizeof(saves));
+                saves.title = "Synthetic Untested Fixture";
+                saves.has_saves = true;
+                saves.host = i == total - 1u ? NK_HOST_ANDROID : NK_HOST_WINDOWS;
+                saves.bring_in_problem = want;
+                saves.logical_width = (float)views[v].w;
+                saves.logical_height = (float)views[v].h;
+                (void)player_ui_screen_saves(ui, &saves);
+            }
+            (void)end_frame(ui);
+            (void)dump_frame(ui, dump, sizeof(dump));
+            char message[256];
+            (void)snprintf(message, sizeof(message), "%dx%d %d%% shows whole: %.150s", views[v].w,
+                           views[v].h, views[v].text, want);
+            CHECK(dump_says(dump, want) && strstr(dump, "\xE2\x80\xA6") == NULL, message);
+            CHECK(strstr(dump, "\"BACK\"") != NULL, "and Back is there");
+            nk_ui_destroy(ui);
+        }
+    }
+}
+
 /* #1883: the Saves dialog's controls say what they ask for, Restore and a
    replacing Add ask first, and a running game keeps every change off. */
 static void test_saves_dialog(void) {
@@ -22858,6 +22931,7 @@ int main(int argc, char **argv) {
     test_setting_label_holds_a_long_value();
     test_remove_from_library();
     test_saves_dialog();
+    test_saves_steps_are_readable();
     test_cheats_panel();
     test_cheats_page_turn_slides_nothing();
     test_cheats_lead_bounds_the_file_name();

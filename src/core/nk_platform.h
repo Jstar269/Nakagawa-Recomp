@@ -657,6 +657,10 @@ bool nk_platform_resolve_path(NkPathType type, char *out_path, size_t max_len);
 bool nk_platform_get_executable_path(char *out_path, size_t max_len);
 /* Get/create the canonical per-user data directory. */
 bool nk_platform_get_app_data_dir(char *out_path, size_t max_len);
+/* What a refusal says when a path under that folder does not fit (#4886). */
+#define NK_DATA_FOLDER_PATH_LONG_TEXT \
+    "The path to Nakagawa's data folder is too long. Use a shorter data folder location, "  \
+    "then try again."
 /* Resolve the pre-canonical Windows profile location used by older builds.
  * Returns false on non-Windows hosts or when USERPROFILE is unavailable. */
 bool nk_platform_get_legacy_app_data_dir(char *out_path, size_t max_len);

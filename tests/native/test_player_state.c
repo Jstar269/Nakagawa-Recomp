@@ -98,6 +98,7 @@
 #include <fcntl.h>
 #include <unistd.h>
 #include <pthread.h>
+#include <sys/resource.h>
 #include <sys/stat.h>
 #include <sys/wait.h>
 #include <unistd.h>
@@ -6022,6 +6023,16 @@ static void test_platform_cards_name_this_platform(void) {
         assert(strstr(reason, "LOCALAPPDATA") == NULL);
         assert(strstr(reason, player_data_dir_unavailable_text(nk_platform_host_kind())) != NULL);
         assert(strstr(reason, "package discovery cannot run.") != NULL);
+    }
+    /* A kept program's files with no data folder: the same reason, and what to do (#4886).
+       Failing before: "Nakagawa's data folder could not be found." and no more. */
+    {
+        char error[512];
+        char expected[512];
+        snprintf(expected, sizeof(expected), NK_UI_STR(ERROR_DATA_FOLDER_NOT_FOUND_FORMAT),
+                 player_data_dir_unavailable_text(nk_platform_host_kind()));
+        assert(!player_app_delete_kept_homebrew(app, "XABC00001", error, sizeof(error)));
+        assert(strcmp(error, expected) == 0);
     }
     /* The wizard's checks with no data folder: the disc's encrypted program is not decrypted
        into the working directory's titles/ folder; the step stops by name before any
@@ -15753,6 +15764,7 @@ static void test_saves_change_nothing_without_a_whole_backup(void) {
     assert(!player_app_remove_game_and_data(app, 0, PLAYER_REMOVE_ALSO_SAVES, error,
                                             sizeof(error)));
     assert(strstr(error, "could not be backed up first") != NULL);
+    assert(strstr(error, NK_UI_STR(ADAPTER_SAVES_FOLDER_STEP)) != NULL); /* #4886 */
     assert(saves_test_has_text(data_bin, "changed bytes") && app->game_count == 2);
     nk_zip_test_fail(NK_ZIP_SEAM_SYNC_FAIL, 0u);
 
@@ -15798,6 +15810,7 @@ static void test_saves_change_nothing_without_a_whole_backup(void) {
     assert(player_app_restore_saves(app, 0, good, "20261105-100600", kept, sizeof(kept), error,
                                     sizeof(error)) == PLAYER_SAVES_FAILED);
     assert(strstr(error, "Your saves are as they were") != NULL);
+    assert(strstr(error, NK_UI_STR(ADAPTER_SAVES_IN_USE_STEP)) != NULL); /* #4886 */
     assert(kept[0] == '\0');
     assert(saves_test_has_text(data_bin, "changed bytes"));
     assert(saves_test_entries_named(f.saves_root, "SVR01883-backup-20261105-100600") == 0u);
@@ -15807,6 +15820,7 @@ static void test_saves_change_nothing_without_a_whole_backup(void) {
     assert(player_app_restore_saves(app, 0, good, "20261105-100610", kept, sizeof(kept), error,
                                     sizeof(error)) == PLAYER_SAVES_FAILED);
     assert(strstr(error, "Nothing was restored") != NULL);
+    assert(strstr(error, NK_UI_STR(ADAPTER_SAVES_IN_USE_STEP)) != NULL);
     assert(saves_test_has_text(data_bin, "changed bytes"));
     assert(saves_test_entries_named(f.saves_root, restore_prefix) == 0u);
     /* Add-replace refused at the last rename (the before-add backup, the save there aside,
@@ -15815,6 +15829,7 @@ static void test_saves_change_nothing_without_a_whole_backup(void) {
     assert(player_app_add_save(app, 0, pick, true, false, "20261105-100700", added, sizeof(added),
                                error, sizeof(error)) == PLAYER_SAVES_FAILED);
     assert(strstr(error, "Nothing was changed") != NULL);
+    assert(strstr(error, NK_UI_STR(ADAPTER_SAVES_IN_USE_STEP)) != NULL);
     assert(saves_test_has_text(data_bin, "changed bytes"));
     assert(saves_test_entries_named(savedata, ".") == 0u);
     player_saves_test_fail_rename(0u);
@@ -15826,6 +15841,7 @@ static void test_saves_change_nothing_without_a_whole_backup(void) {
                                     sizeof(error)) == PLAYER_SAVES_FAILED);
     assert(nk_zip_test_calls(NK_ZIP_SEAM_EXTRACT_FAIL) == 2u);
     assert(strstr(error, "could not be unpacked") != NULL);
+    assert(strstr(error, NK_UI_STR(ADAPTER_SAVES_FOLDER_STEP)) != NULL);
     assert(saves_test_has_text(data_bin, "changed bytes"));
     assert(saves_test_entries_named(f.saves_root, "SVR01883-backup-20261105-100800") == 0u);
     assert(saves_test_entries_named(f.saves_root, restore_prefix) == 0u);
@@ -16044,6 +16060,91 @@ static void stick_fixture_free(StickFixture *s) {
     free(s->app);
     s->app = NULL;
 }
+
+/* #4886: every Bring in result but success says what to do, on a PC and on Android, where there is
+   no folder to open and no drive to connect. The code is in the sentence only where the step is
+   to report it. Failing before: the code and no step. */
+static void test_bring_in_problem_names_a_step(void) {
+    static const NkHostKind hosts[] = {NK_HOST_WINDOWS, NK_HOST_LINUX, NK_HOST_ANDROID};
+    char text[256];
+    for (size_t h = 0; h < sizeof(hosts) / sizeof(hosts[0]); ++h) {
+        const bool android = hosts[h] == NK_HOST_ANDROID;
+        for (int i = NK_MEMSTICK_COLLISION_INVALID; i <= NK_MEMSTICK_COLLISION_PATH_TOO_LONG; ++i) {
+            const NkMemstickCollisionResult result = (NkMemstickCollisionResult)i;
+            const bool report = result == NK_MEMSTICK_COLLISION_JOURNAL_MISSING ||
+                                result == NK_MEMSTICK_COLLISION_JOURNAL_DAMAGED ||
+                                (android && (result == NK_MEMSTICK_COLLISION_DESTINATION_CONFLICT ||
+                                             result == NK_MEMSTICK_COLLISION_PATH_TOO_LONG));
+            for (int checking = 0; checking < 2; ++checking) {
+                player_bring_in_problem(hosts[h], result, checking != 0, text, sizeof(text));
+                assert(strlen(text) + 1u < sizeof(text));
+                if (result == NK_MEMSTICK_COLLISION_STICK_IN_USE) {
+                    assert(strcmp(text, NK_UI_STR(REMOVE_SAVES_BRING_IN_BUSY)) == 0);
+                    continue;
+                }
+                const char *failed = checking ? NK_UI_STR(REMOVE_SAVES_BRING_IN_INSPECT_FAILED)
+                                              : NK_UI_STR(REMOVE_SAVES_BRING_IN_FAILED);
+                assert(strncmp(text, failed, strlen(failed)) == 0 && text[strlen(failed)] == ' ');
+                assert((strstr(text, "BRING_IN_") != NULL) == report);
+                assert(!report || strstr(text, NK_UI_STR(TITLE_REPORT_PROBLEM)) != NULL);
+                /* Bring in is on the page only after a look that worked. */
+                assert(!checking || strstr(text, "Choose Bring in") == NULL);
+                assert(!android || (!strstr(text, "folder") && !strstr(text, "drive")));
+            }
+        }
+    }
+    player_bring_in_problem(NK_HOST_WINDOWS, NK_MEMSTICK_COLLISION_IO, false, text, sizeof(text));
+    assert(strstr(text, NK_UI_STR(ADAPTER_SAVES_FOLDER_STEP)) != NULL);
+    player_bring_in_problem(NK_HOST_WINDOWS, NK_MEMSTICK_COLLISION_IO, true, text, sizeof(text));
+    assert(strstr(text, NK_UI_STR(ADAPTER_SAVES_DRIVE_STEP)) != NULL);
+}
+
+/* #4886: a step names free space only when something could not be written, and on Android nothing
+   a player can't reach there. */
+static void test_saves_step_fits_the_host(void) {
+    for (int step = PLAYER_SAVES_STEP_WRITE; step <= PLAYER_SAVES_STEP_IN_USE; ++step) {
+        const char *pc = player_saves_step(NK_HOST_LINUX, (PlayerSavesStep)step);
+        const char *phone = player_saves_step(NK_HOST_ANDROID, (PlayerSavesStep)step);
+        assert(strstr(pc, "try again.") && strstr(phone, "try again."));
+        assert((strstr(pc, "space") != NULL) == (step == PLAYER_SAVES_STEP_WRITE));
+        assert((strstr(phone, "space") != NULL) == (step == PLAYER_SAVES_STEP_WRITE));
+        assert(!strstr(phone, "drive") && !strstr(phone, "program") && !strstr(phone, "folder"));
+    }
+    assert(player_saves_step(NK_HOST_LINUX, PLAYER_SAVES_STEP_NONE)[0] == '\0');
+}
+
+#if !defined(_WIN32) && !defined(_WIN64)
+/* #4886: Add a save when the picked save's files can't be written, as on a full drive: a file
+   size limit makes the same write fail. Failing before: the file's path and no step. */
+static void test_add_save_not_written_names_a_step(void) {
+    StickFixture s;
+    char pick[NK_MAX_PATH * 2];
+    char error[NK_MAX_PATH * 2 + 512];
+    char big[65536];
+    struct rlimit before;
+    struct rlimit small;
+    stick_fixture_make(&s, "SVF14886");
+    stick_test_path(pick, sizeof(pick), native_test_get_root(), "full4886/SAVEDATA/SVF14886DATA09");
+    stick_test_file(pick, "PARAM.SFO", "PSF new");
+    memset(big, 'x', sizeof(big));
+    big[sizeof(big) - 1u] = '\0';
+    stick_test_file(pick, "DATA.BIN", big);
+    assert(getrlimit(RLIMIT_FSIZE, &before) == 0);
+    small = before;
+    small.rlim_cur = 32768;
+    void (*old_signal)(int) = signal(SIGXFSZ, SIG_IGN);
+    assert(old_signal != SIG_ERR && setrlimit(RLIMIT_FSIZE, &small) == 0);
+    PlayerSavesResult result =
+        player_app_add_save(s.app, 0, pick, false, false, "20261105-110000", NULL, 0u, error,
+                            sizeof(error));
+    assert(setrlimit(RLIMIT_FSIZE, &before) == 0 && signal(SIGXFSZ, old_signal) != SIG_ERR);
+    assert(result == PLAYER_SAVES_FAILED);
+    assert(strstr(error, "could not be copied. No save was added. ") != NULL &&
+           strstr(error, NK_UI_STR(ADAPTER_SAVES_FOLDER_STEP)) != NULL);
+    assert(stick_test_missing(s.paths.stick, "PSP/SAVEDATA/SVF14886DATA09"));
+    stick_fixture_free(&s);
+}
+#endif
 
 /* A backup of `count` units of the tree at `root`, named as the title's backup at `stamp`. */
 static void stick_test_backup(const StickFixture *s, const char *root, const char *const *units,
@@ -16431,6 +16532,16 @@ static void test_saves_shared_folder_not_made_names_a_step(void) {
                                              sizeof(error)));
     assert(strstr(error, "PSP/SAVEDATA folder could not be made. ") != NULL &&
            strstr(error, NK_UI_STR(ADAPTER_SAVES_FOLDER_STEP)) != NULL);
+    /* So does Add a save there, which is refused before it copies. */
+    char pick[NK_MAX_PATH * 2];
+    stick_test_path(pick, sizeof(pick), native_test_get_root(), "pick4886/SAVEDATA/SVF04886DATA00");
+    stick_test_file(pick, "PARAM.SFO", "PSF new");
+    assert(player_app_add_save(s.app, 0, pick, false, false, "20261105-100000", NULL, 0u, error,
+                               sizeof(error)) == PLAYER_SAVES_FAILED);
+    assert(strstr(error, "could not be read. No save was added. ") != NULL &&
+           strstr(error, NK_UI_STR(ADAPTER_SAVES_DRIVE_STEP)) != NULL);
+    /* The generic start card for saves that could not be made ready names one too. */
+    assert(strstr(NK_UI_STR(ERROR_SAVES_NOT_MOVED_MESSAGE), "start the game again") != NULL);
     assert(nk_remove_utf8(savedata) == 0);
     stick_fixture_free(&s);
 }
@@ -19844,6 +19955,21 @@ static void test_homebrew_package_becomes_a_private_disc(void) {
     assert(package.homebrew && !package.iso_ready);
     assert(nk_disc_id_is_non_retail_key(package.disc_id));
     assert(strcmp(package.title, "My Homebrew") == 0);
+    {
+        /* #4886: a data folder that can't hold the program's image is refused with a step.
+           Failing before: "The path to Nakagawa's data folder is too long." and no more. */
+        PlayerPsnPackage refused;
+        char long_root[NK_MAX_PATH];
+        memset(long_root, 'a', sizeof(long_root));
+        long_root[sizeof(long_root) - 8u] = '\0';
+        assert(nk_platform_set_app_data_dir_override(long_root));
+        assert(!player_psn_package_inspect(pbp_path, &refused, code, sizeof(code), message,
+                                           sizeof(message)));
+        assert(strcmp(code, "IO_FAILURE") == 0 &&
+               strcmp(message, NK_DATA_FOLDER_PATH_LONG_TEXT) == 0);
+        assert(nk_platform_set_app_data_dir_override(data_root));
+        code[0] = '\0';
+    }
     snprintf(expected_iso, sizeof(expected_iso), "%s%cdiscs%c%s%c%s.iso", data_root, sep, sep,
              package.disc_id, sep, package.disc_id);
     assert(strcmp(package.iso_path, expected_iso) == 0);
@@ -34403,6 +34529,11 @@ int main(int argc, char **argv) {
     test_removal_without_a_library_file_deletes_nothing();
     test_error_card_names_its_own_image();
     test_boot_event_file_is_deleted_under_non_ascii_folder();
+    test_bring_in_problem_names_a_step();
+    test_saves_step_fits_the_host();
+#if !defined(_WIN32) && !defined(_WIN64)
+    test_add_save_not_written_names_a_step();
+#endif
     test_user_identity_is_redacted_in_utf8();
     test_saves_back_up_restore_and_add();
     test_automatic_launch_save_backups(self_executable);
