@@ -29,6 +29,7 @@
 
 #include <stdbool.h>
 #include <stddef.h>
+#include <stdint.h>
 
 #include "nk_adhoc_relay.h"
 #include "package_builder.h"
@@ -104,6 +105,118 @@ bool nk_adhoc_list_downloadable(PackageHttpOpen transport);
 NkAdhocListStatus nk_adhoc_list_fetch(PackageHttpOpen transport, void *transport_context,
                                       bool online_play_on, NkAdhocServerList *out,
                                       NkAdhocListLogFn log, void *log_context);
+
+/* ---- How many people are playing (#5842) -----------------------------------------------------
+ *
+ * Many servers of PPSSPP's list publish a status file. It counts everyone on the server, whatever
+ * they play on. While Online play is on, the launcher asks the selected server for it while the
+ * library or a game's page is open (NkAdhocCountBoard says when). Only the addresses shipped here
+ * are asked, all https://. Nothing is sent but the GET and its user agent.
+ *
+ * The file comes from a stranger and holds players' names. It is bounded in size and time and read
+ * strictly: a count that is negative, not a whole number or absurd refuses the whole file. The
+ * reader passes over every room and player name, and only counts the names that carry Nakagawa's mark
+ * (nk_adhoc_relay.h): a report holds counts alone, and no log line quotes the file. */
+#define NK_ADHOC_STATUS_MAX_BYTES (512u * 1024u)
+#define NK_ADHOC_STATUS_MAX_GAMES 8192u      /* games in one file */
+#define NK_ADHOC_STATUS_MAX_PLAYERS 1000000u /* in a game and in the file */
+#define NK_ADHOC_STATUS_TIMEOUT_MS 8000u     /* a server's whole answer */
+#define NK_ADHOC_STATUS_INTERVAL_MS 300000u  /* a server is asked at most this often */
+#define NK_ADHOC_STATUS_RETRY_MS 600000u     /* and this long after an answer that failed */
+/* A count older than this is not "now": the next answer has the time to come first. */
+#define NK_ADHOC_STATUS_KEEP_MS (NK_ADHOC_STATUS_INTERVAL_MS + 2u * NK_ADHOC_STATUS_TIMEOUT_MS)
+
+typedef enum NkAdhocStatusFormat {
+    NK_ADHOC_STATUS_XML = 1, /* <prometheus usercount><game name usercount><group><user> */
+    NK_ADHOC_STATUS_JSON     /* {"games": [{"name", "usercount", "game_ids", "groups"}]} */
+} NkAdhocStatusFormat;
+
+/* Where a server says how many people are playing, and in which of the two public forms. */
+typedef struct NkAdhocStatusSource {
+    const char *server; /* the relay server */
+    NkAdhocStatusFormat format;
+    const char *host; /* the status address's host, the only one that may answer */
+    const char *url;
+} NkAdhocStatusSource;
+
+typedef enum NkAdhocStatusResult {
+    NK_ADHOC_STATUS_OK = 0,
+    NK_ADHOC_STATUS_OFF,         /* Online play is off: nothing was asked */
+    NK_ADHOC_STATUS_UNREACHABLE, /* no transport, no answer, an HTTP error or a failed read */
+    NK_ADHOC_STATUS_REDIRECTED,  /* the answer came from another host */
+    NK_ADHOC_STATUS_TOO_LARGE,
+    NK_ADHOC_STATUS_STOPPED,     /* the caller's keep_going said no: too slow, or not wanted */
+    NK_ADHOC_STATUS_MALFORMED,   /* cut off, or not one of the two forms */
+    NK_ADHOC_STATUS_NO_MEMORY
+} NkAdhocStatusResult;
+
+/* For the developer log, never shown to the player. */
+const char *nk_adhoc_status_result_name(NkAdhocStatusResult result);
+
+/* The games known to meet online, each with its regions (s_title_groups in adhoc_servers.c). */
+#define NK_ADHOC_TITLE_GROUPS 1u
+
+/* What one status file says. */
+typedef struct NkAdhocStatusReport {
+    uint32_t players;                       /* of all games, known or not */
+    uint32_t nakagawa;                      /* of those, the names listed with Nakagawa's mark */
+    uint32_t titles[NK_ADHOC_TITLE_GROUPS]; /* of each known game */
+} NkAdhocStatusReport;
+
+/* The shipped status address of `server`, or NULL when it has none or names its own ports. */
+const NkAdhocStatusSource *nk_adhoc_status_source_for(const char *server);
+
+/* Reads text[0..len) into out, which is all 0 unless the answer is OK. */
+NkAdhocStatusResult nk_adhoc_status_parse(NkAdhocStatusFormat format, const char *text, size_t len,
+                                          NkAdhocStatusReport *out);
+
+/* Asked before the request and between reads; false ends it. */
+typedef bool (*NkAdhocKeepGoing)(void *context);
+
+/* Downloads and reads one status file; online_play_on false touches no transport. A NULL transport
+ * selects the player's own, which `cancel` (may be NULL) can end while it waits. Blocks: call it
+ * from a worker thread. */
+NkAdhocStatusResult nk_adhoc_status_fetch(PackageHttpOpen transport, void *transport_context,
+                                          PackageHttpCancel *cancel, bool online_play_on,
+                                          const NkAdhocStatusSource *source,
+                                          NkAdhocKeepGoing keep_going, void *keep_going_context,
+                                          NkAdhocStatusReport *out);
+
+/* The selected server, when each server may be asked next, and what each last said. */
+typedef struct NkAdhocCountServer {
+    const NkAdhocStatusSource *source; /* NULL: free */
+    uint64_t next_ms;                  /* not asked before this */
+    bool answered;                     /* report holds the last good one */
+    uint64_t answered_ms;
+    NkAdhocStatusReport report;
+} NkAdhocCountServer;
+
+typedef struct NkAdhocCountBoard {
+    NkAdhocCountServer servers[8];
+    NkAdhocCountServer *selected; /* NULL: a server without a count */
+} NkAdhocCountBoard;
+
+/* Makes `server` the selected one. A server picked again keeps what it said and when it may be
+ * asked. With no place free, one that may be asked again gives way; without one, nothing is asked. */
+void nk_adhoc_counts_select(NkAdhocCountBoard *board, const char *server, uint64_t now_ms);
+
+/* The address to ask now, or NULL. It then counts as asked. */
+const NkAdhocStatusSource *nk_adhoc_counts_ask(NkAdhocCountBoard *board, uint64_t now_ms);
+
+/* Notes an answer from `source`, NULL for one that failed. */
+void nk_adhoc_counts_answer(NkAdhocCountBoard *board, const NkAdhocStatusSource *source,
+                            const NkAdhocStatusReport *report, uint64_t now_ms);
+
+/* Forgets every count, but not when each server may be asked: turning Online play off and on asks
+ * none again early. */
+void nk_adhoc_counts_clear(NkAdhocCountBoard *board);
+
+/* What the selected server last said, or NULL while it has no count. */
+const NkAdhocStatusReport *nk_adhoc_counts_now(const NkAdhocCountBoard *board, uint64_t now_ms);
+
+/* How many people play the disc's game, its other regions included; 0 for a game that is not one of
+ * the known ones. */
+uint32_t nk_adhoc_status_players(const NkAdhocStatusReport *report, const char *disc_id);
 
 /* The console ID Online play sends (#1139; owner decision of 2026-11-19): the random WLAN MAC
  * address the runtime made for this installation the first time a game asked for it, kept in the

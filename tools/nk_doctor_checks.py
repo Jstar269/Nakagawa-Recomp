@@ -1329,7 +1329,8 @@ def linux_vulkan_gaps(environ: Mapping[str, str], *,
                       make_command: str | None = None) -> tuple[bool, bool]:
     """(header found, loader library found), asked of the build itself.
 
-    Make evaluates the Makefile as the build will, in `environ`, and runs two recipe lines:
+    Make evaluates the Makefile as the build will, in `environ` but for the language of the
+    messages, and runs two recipe lines:
     one preprocesses `#include <vulkan/vulkan.h>` with the compile flags, the other links a
     program that calls vkGetInstanceProcAddr as the title's link line does, with its whole
     LIBS, and the linker reports who references and who defines that symbol. Its build folder
@@ -1354,7 +1355,9 @@ def linux_vulkan_gaps(environ: Mapping[str, str], *,
                 [make, "--no-print-directory", f"BUILD_ROOT={Path(build_root).as_posix()}",
                  *(argument for text in _VULKAN_PROBE_EVALS for argument in ("--eval", text)),
                  _VULKAN_PROBE_GOAL],
-                cwd=root, env=dict(environ), capture_output=True, text=True, errors="replace",
+                # The linker's words are read below, so this check alone runs in English.
+                cwd=root, env={**environ, "LC_ALL": "C", "LANGUAGE": ""},
+                capture_output=True, text=True, errors="replace",
                 check=False,
                 timeout=120,
             )

@@ -24,6 +24,7 @@ from __future__ import annotations
 
 from collections.abc import Iterable, Mapping
 import contextlib
+import functools
 import hashlib
 import io
 import json
@@ -142,14 +143,18 @@ def _unconditional_definitions(text: str, variable: str) -> set[str]:
 
 # The licence texts the APK carries, which the app unpacks to <files>/assets/licenses (#4541).
 APK_LICENCE_DIR = "assets/app/assets/licenses/"
-# The six of the SDL3_ttf build the APK bundles: (path in the pinned checkout, name in the APK).
-SDL3_TTF_LICENCE_TEXTS = (
+# Those of the SDL3 and SDL3_ttf builds the APK bundles: (path in the pinned checkout, name in the APK).
+DEPS_LICENCE_TEXTS = (
     ("SDL_ttf/LICENSE.txt", "SDL_ttf-LICENSE.txt"),
     ("SDL_ttf/external/freetype/LICENSE.TXT", "FreeType-LICENSE.TXT"),
     ("SDL_ttf/external/freetype/docs/FTL.TXT", "FreeType-FTL.TXT"),
     ("SDL_ttf/external/harfbuzz/COPYING", "HarfBuzz-COPYING"),
     ("SDL_ttf/external/plutosvg/LICENSE", "plutosvg-LICENSE"),
     ("SDL_ttf/external/plutovg/LICENSE", "plutovg-LICENSE"),
+    ("SDL/src/video/yuv2rgb/LICENSE", "yuv2rgb-LICENSE"),
+    ("SDL_ttf/external/freetype/src/bdf/README", "FreeType-bdf-README"),
+    ("SDL_ttf/external/freetype/src/pcf/README", "FreeType-pcf-README"),
+    ("SDL_ttf/external/harfbuzz/src/ms-use/COPYING", "HarfBuzz-ms-use-COPYING"),
 )
 # android/app/build.gradle.kts as the source check knows it (#4541). The check is fail-closed: the
 # staging task and the asset pattern must read exactly as below, and any other line of the Android
@@ -164,6 +169,7 @@ APK_STAGING_TASK = (
     'val stageBundledAssets = tasks.register<Sync>("stageBundledAssets") {',
     '    dependsOn(fetchNativeDeps)',
     '    dependsOn(generateProjectFonts)',
+    '    dependsOn(generateProjectNotices)',
     '    into(bundledAssets)',
     '    from(File(repoRoot, "assets/fonts/ui")) { into("app/assets/fonts/ui") }',
     '    from(projectFontDir) {',
@@ -176,9 +182,14 @@ APK_STAGING_TASK = (
     '    from(File(depsDir, "SDL_ttf/external/harfbuzz/COPYING")) { into("app/assets/licenses"); rename { "HarfBuzz-COPYING" } }',
     '    from(File(depsDir, "SDL_ttf/external/plutosvg/LICENSE")) { into("app/assets/licenses"); rename { "plutosvg-LICENSE" } }',
     '    from(File(depsDir, "SDL_ttf/external/plutovg/LICENSE")) { into("app/assets/licenses"); rename { "plutovg-LICENSE" } }',
+    '    from(File(depsDir, "SDL/src/video/yuv2rgb/LICENSE")) { into("app/assets/licenses"); rename { "yuv2rgb-LICENSE" } }',
+    '    from(File(depsDir, "SDL_ttf/external/freetype/src/bdf/README")) { into("app/assets/licenses"); rename { "FreeType-bdf-README" } }',
+    '    from(File(depsDir, "SDL_ttf/external/freetype/src/pcf/README")) { into("app/assets/licenses"); rename { "FreeType-pcf-README" } }',
+    '    from(File(depsDir, "SDL_ttf/external/harfbuzz/src/ms-use/COPYING")) { into("app/assets/licenses"); rename { "HarfBuzz-ms-use-COPYING" } }',
     '    from(File(repoRoot, "LICENSE")) { into("app/assets/licenses") }',
     '    from(File(repoRoot, "NOTICE.md")) { into("app/assets/licenses") }',
     '    from(File(repoRoot, "CREDITS.md")) { into("app/assets/licenses") }',
+    '    from(File(projectNotices, "THIRD_PARTY_NOTICES")) { into("app/assets/licenses/THIRD_PARTY_NOTICES") }',
     '    from(File(repoRoot, "assets/music/launcher/ChillLofi.ogg")) { into("app/assets/music/launcher") }',
     '    from(File(repoRoot, "assets/redump")) { into("app/assets/redump") }',
     '    from(vfpuTables) { into("app/assets/vfpu") }',
@@ -369,16 +380,31 @@ def apk_licence_steps() -> list[tuple[str, str, str]]:
     return steps
 
 
+@functools.cache
+def generated_notice_texts() -> dict[str, bytes | None]:
+    """The third-party notices tools/package_notices.py generates for every package, by their name
+    in the APK. The index and the source page name the commit built from, so they are None."""
+    import package_notices  # noqa: PLC0415
+
+    with tempfile.TemporaryDirectory(prefix="nk-apk-notices-") as folder:
+        root = Path(folder)
+        package_notices.generate_package_notices(root, repo_root=ROOT, toolchain_root=root / "no-toolchain")
+        return {path.relative_to(root).as_posix(): None if path.name in ("index.json", "SOURCE.txt") else path.read_bytes()
+                for path in sorted((root / "THIRD_PARTY_NOTICES").rglob("*")) if path.is_file()}
+
+
 def apk_expected_licence_texts(deps_dir: Path | None) -> dict[str, bytes | None]:
     """Each licence text an APK built from this checkout must carry, by its name in the APK, with
     the bytes it must hold, independent of the Gradle script that stages them: the project's
-    root documents (project_root_documents), the repository's bytes, and the SDL3_ttf texts
-    (SDL3_TTF_LICENCE_TEXTS), the pinned checkout's bytes (deps_dir, Gradle's nk.depsDir), or
+    root documents (project_root_documents), the repository's bytes, the generated third-party
+    notices (generated_notice_texts), and the SDL3 and SDL3_ttf texts
+    (DEPS_LICENCE_TEXTS), the pinned checkout's bytes (deps_dir, Gradle's nk.depsDir), or
     None (present and not empty) without one. A staging that copies the wrong file under a
     right name, or stages a text not listed here, fails against it."""
     expected: dict[str, bytes | None] = {name: (ROOT / name).read_bytes()
                                          for name in project_root_documents()}
-    for source, name in SDL3_TTF_LICENCE_TEXTS:
+    expected.update(generated_notice_texts())
+    for source, name in DEPS_LICENCE_TEXTS:
         expected[name] = (deps_dir / source).read_bytes() if deps_dir is not None else None
     return expected
 
@@ -914,11 +940,15 @@ class AndroidAppContractTests(unittest.TestCase):
                              ("SDL_ttf/external/freetype/docs/FTL.TXT", "FreeType-FTL.TXT"),
                              ("SDL_ttf/external/harfbuzz/COPYING", "HarfBuzz-COPYING"),
                              ("SDL_ttf/external/plutosvg/LICENSE", "plutosvg-LICENSE"),
-                             ("SDL_ttf/external/plutovg/LICENSE", "plutovg-LICENSE")):
+                             ("SDL_ttf/external/plutovg/LICENSE", "plutovg-LICENSE"),
+                             ("SDL/src/video/yuv2rgb/LICENSE", "yuv2rgb-LICENSE"),
+                             ("SDL_ttf/external/freetype/src/bdf/README", "FreeType-bdf-README"),
+                             ("SDL_ttf/external/freetype/src/pcf/README", "FreeType-pcf-README"),
+                             ("SDL_ttf/external/harfbuzz/src/ms-use/COPYING", "HarfBuzz-ms-use-COPYING")):
             self.assertIn(f'from(File(depsDir, "{source}"))', body)
             self.assertIn(f'rename {{ "{name}" }}', body)
-        # Six third-party texts and the project's own three (the case below).
-        self.assertEqual(len(re.findall(r'into\("app/assets/licenses"\)', body)), 9)
+        # Ten third-party texts and the project's own three (the case below).
+        self.assertEqual(len(re.findall(r'into\("app/assets/licenses"\)', body)), 13)
         # Every submodule deps.cmake pins is one the APK names the licence of.
         deps = (ANDROID / "app" / "deps.cmake").read_text(encoding="utf-8")
         for path in re.findall(r'"(external/[a-z]+)=[0-9a-f]{40}"', deps):
@@ -930,7 +960,7 @@ class AndroidAppContractTests(unittest.TestCase):
         GPL-3.0-or-later, NOTICE.md) and its notices and credits, as every Windows package does
         (#4541). The Gradle files read exactly as the source check knows them (apk_gradle_problems,
         fail-closed), and the staging it knows copies exactly the project's root documents a
-        package must hold and the six SDL3_ttf texts, each once. A built APK's check
+        package must hold and the SDL3 and SDL3_ttf texts, each once. A built APK's check
         (AndroidApkLicenceTextTests) is the one that proves what a build ships."""
         gradle = (ROOT / APK_GRADLE).read_text(encoding="utf-8")
         self.assertEqual(apk_gradle_problems(gradle, android_other_gradle_files()), [],
@@ -941,14 +971,18 @@ class AndroidAppContractTests(unittest.TestCase):
         names = [name for _, _, name in steps]
         project = project_root_documents()
         self.assertLessEqual({"LICENSE", "NOTICE.md", "CREDITS.md"}, set(project))
-        self.assertEqual(sorted(names), sorted([*project, *(name for _, name in SDL3_TTF_LICENCE_TEXTS)]))
+        self.assertEqual(sorted(names), sorted([*project, *(name for _, name in DEPS_LICENCE_TEXTS)]))
         for name in project:
             self.assertGreater((ROOT / name).stat().st_size, 0, name)
             self.assertIn(("repoRoot", name, name), steps)
-        for source, name in SDL3_TTF_LICENCE_TEXTS:
+        for source, name in DEPS_LICENCE_TEXTS:
             self.assertIn(("depsDir", source, name), steps)
-        # Every copy into the licence folder is one of those steps.
-        self.assertEqual(sum("app/assets/licenses" in line for line in APK_STAGING_TASK), len(steps))
+        # Every copy into the licence folder is one of those steps, or the generated notices.
+        self.assertEqual(sum("app/assets/licenses" in line for line in APK_STAGING_TASK), len(steps) + 1)
+        self.assertIn('    commandLine(pythonProgram, "tools/package_notices.py", projectNotices.path)\n', gradle)
+        # They hold the text of each library linked into libmain.so (v0.1.0 review).
+        self.assertLessEqual({f"THIRD_PARTY_NOTICES/{name}.txt" for name in (
+            "libchdr", "libchdr-zstd", "libchdr-miniz", "rcheevos", "FFmpeg-ATRAC3P")}, set(generated_notice_texts()))
         # Nothing in the known task changes a staged file's name or bytes, or leaves one out.
         task = "\n".join(APK_STAGING_TASK)
         self.assertNotRegex(task, r"\b(filter|expand|filteringCharset|eachFile|filesMatching|exclude"
@@ -1100,7 +1134,8 @@ class AndroidAppContractTests(unittest.TestCase):
         fonts = re.search(r"val projectFonts: List<String> = listOf\((.*?)\)", gradle, flags=re.S)
         assert fonts is not None
         notices = [APK_LICENCE_DIR.removeprefix("assets/") + name
-                   for name in [*project_root_documents(), *(name for _, name in SDL3_TTF_LICENCE_TEXTS)]]
+                   for name in apk_expected_licence_texts(None)]
+        licences = len(notices)
         notices += [f"app/font/{name}-OFL.txt" for name in re.findall(r'"([a-z0-9]+)"', fonts.group(1))]
         ui = ROOT / "assets" / "fonts" / "ui"
         notices += ["app/assets/fonts/ui/" + path.relative_to(ui).as_posix()
@@ -1110,7 +1145,7 @@ class AndroidAppContractTests(unittest.TestCase):
         # The model sees the patterns that would drop them (#4541 reviews): a folder above the
         # licence texts, the OFL texts by suffix, one file by name, files only, and a bare
         # wildcard, which matches every name.
-        self.assertEqual(len(aapt_ignored_paths(notices, pattern + ":!LICENSE*")), 9)
+        self.assertEqual(len(aapt_ignored_paths(notices, pattern + ":!LICENSE*")), licences)
         self.assertEqual(len(aapt_ignored_paths(notices, pattern + ":!*OFL.txt")), 22)
         self.assertEqual(aapt_ignored_paths(notices, pattern + ":notice.MD"),
                          ["app/assets/licenses/NOTICE.md"])
@@ -1128,10 +1163,11 @@ class AndroidAppContractTests(unittest.TestCase):
         APK it builds); without NK_ANDROID_DEPS_DIR it checks the SDL3_ttf texts present and not
         empty only."""
         unpinned = apk_expected_licence_texts(None)
-        # The inventory is the project's root documents and the SDL3_ttf texts, from their own
+        # The inventory is the project's root documents, the generated notices and the pinned
+        # SDL3 and SDL3_ttf texts, from their own
         # files: nothing the Gradle script stages adds to it or changes its bytes.
-        self.assertEqual(set(unpinned), {*project_root_documents(),
-                                         *(name for _, name in SDL3_TTF_LICENCE_TEXTS)})
+        self.assertEqual(set(unpinned), {*project_root_documents(), *generated_notice_texts(),
+                                         *(name for _, name in DEPS_LICENCE_TEXTS)})
         for name in project_root_documents():
             self.assertEqual(unpinned[name], (ROOT / name).read_bytes(), name)
         with mock.patch(f"{__name__}.apk_licence_steps", side_effect=AssertionError("read Gradle")), \
@@ -3850,7 +3886,7 @@ class TitleActivity extends Host {
         a.data = new File(args[0]);
         File log = new File(a.data, "cache/player-boot-1-2.events");
         Files.createDirectories(log.getParentFile().toPath());
-        Files.writeString(log.toPath(), "SEMANTIC_BOUNDARY: PGD_SETUP_UNAVAILABLE: detail\n");
+        Files.writeString(log.toPath(), "BOOT_EVENT phase=stop reason=semantic-boundary boundary=unsupported-interpreter-form\n");
         a.watchStartup(log);
         a.mStartupObserver.onEvent(FileObserver.MODIFY, log.getName());
         a.focus = args[1].equals("queued");
@@ -4045,7 +4081,10 @@ class AndroidTitleLibraryTests(unittest.TestCase):
         return out.splitlines()
 
     def test_startup_stop_returns_to_the_launcher_only_before_a_frame(self) -> None:
-        boundary = "SEMANTIC_BOUNDARY: PGD_SETUP_UNAVAILABLE: synthetic detail\n"
+        boundary = ("BOOT_EVENT phase=stop reason=semantic-boundary "
+                    "boundary=unsupported-interpreter-form issue=308\n")
+        self.assertEqual(self._probe("--startup", "SEMANTIC_BOUNDARY: PGD_SETUP_UNAVAILABLE: error returned\n"),
+                         ["WAIT"])
         frame = "BOOT_EVENT phase=first_frame source=gpu presented=1\n"
         self.assertEqual(self._probe("--startup", "BOOT_EVENT phase=window_ready\n",
                                      boundary[:-1], "\n"), ["WAIT", "WAIT", "STOP"])
@@ -4055,6 +4094,14 @@ class AndroidTitleLibraryTests(unittest.TestCase):
                                      "BOOT_EVENT phase=stop reason=semantic-boundary "
                                      "boundary=unsupported-interpreter-form issue=308\n"),
                          ["WAIT", "WAIT", "STOP"])
+
+    def test_a_title_is_never_covered_by_the_launcher_at_startup(self) -> None:
+        """A stop ends the game's process, which brings the launcher back by itself, so onCreate
+        leaves the watcher off; the tests around this one keep its own rules."""
+        source = (ANDROID / "app/src/main/java/io/github/jstar269/nakagawa/TitleActivity.java").read_text(
+            encoding="utf-8")
+        code = re.sub(r"/\*.*?\*/|//[^\n]*", "", source, flags=re.S)
+        self.assertEqual(re.findall(r"[^\n]*\bwatchStartup\(", code), ["    private void watchStartup("])
 
     def test_startup_stop_handoff_rechecks_recovery(self) -> None:
         for sequence, requests in (("live", "1"), ("focus", "0"), ("queued", "0")):
@@ -4073,7 +4120,7 @@ class AndroidTitleLibraryTests(unittest.TestCase):
     def test_startup_stop_diagnostic_is_not_a_frame(self) -> None:
         self.assertEqual(self._probe(
             "--startup",
-            "SEMANTIC_BOUNDARY: PGD_SETUP_UNAVAILABLE: diagnostic BOOT_EVENT phase=first_frame\n",
+            "BOOT_EVENT phase=stop reason=semantic-boundary boundary=unsupported-interpreter-form\n",
             "BOOT_EVENT phase=first_frame source=gpu presented=1 extra\n",
             "BOOT_EVENT phase=first_frame source=cpu nonzero_pixels=0 total_pixels=12 t_ns=1\r\n"),
             ["STOP", "STOP", "FRAME"])
