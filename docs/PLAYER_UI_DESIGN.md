@@ -532,8 +532,10 @@ since its file may hold other bytes now.
 Aside: the hero, then a GAME BUILD card (eyebrow, status pill, the status detail in `BODY_S` `muted`, and any input
 note in an inset `info` box). The detail follows the package state (ready, checking, building, check failed,
 missing, starting, running), never the primary action: while its game runs, a ready package says "Running now.
-Stop the game to rebuild or change settings." The input note about decrypted files shows only while the package
-still needs them. Main column: eyebrow LIBRARY › TITLE, the name in `TITLE_XL`, the disc ID in `DATA`, the status
+Stop the game to rebuild or change settings." Only the card whose disc image was started is starting or running;
+the page of another image with the same disc ID, which shares the package and the saves, says "Another version of
+this game is running. Stop it to rebuild, remove or change this one." The input note about decrypted files shows
+only while the package still needs them. Main column: eyebrow LIBRARY › TITLE, the name in `TITLE_XL`, the disc ID in `DATA`, the status
 pill and tag (YOUR DISC, BETA / UNOFFICIAL or the disc check's word, as on the card), then for a checked disc
 one `BODY_S` `muted` sentence on what the check found (for UNKNOWN DUMP: not in the disc list, which doesn't
 mean bad, only not shown to be retail, and its disc ID isn't one the list names), then a PICTURE card when the last run of this game fell back to a

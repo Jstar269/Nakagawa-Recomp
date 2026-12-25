@@ -1724,6 +1724,8 @@ void player_ui_test_prepare_app(PlayerUiTest *t, PlayerApp *app) {
                 snprintf(app->launch_session.game_title,
                          sizeof(app->launch_session.game_title), "%s",
                          app->games[running_index].title_name);
+                snprintf(app->running_iso_path, sizeof(app->running_iso_path), "%s",
+                         app->games[running_index].iso_path);
             }
             app->child_window_ready = !starting;
             app->child_first_frame = !starting;

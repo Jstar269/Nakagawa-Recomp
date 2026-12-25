@@ -529,6 +529,14 @@ bool nk_title_manifest_aot_package_build_identity(const char *user_data_root,
                                                   const char *enhancement_package_id,
                                                   NkPackageBuildIdentity *out);
 
+/* Whether one package of a game (as above) was built from the disc image at iso_path: *matches
+ * is true when the image holds the executable and modules the package records. False when there
+ * is no package or it records no source media. The digests may come from the memo
+ * (NK_SOURCE_MEDIA_DISPLAY): this picks a disc to build from, and approves nothing. */
+bool nk_title_manifest_aot_package_source_disc(const char *user_data_root, const char *disc_id,
+                                               const char *enhancement_package_id,
+                                               const char *iso_path, bool *matches);
+
 bool nk_package_build_identity_equal(const NkPackageBuildIdentity *a,
                                      const NkPackageBuildIdentity *b);
 
