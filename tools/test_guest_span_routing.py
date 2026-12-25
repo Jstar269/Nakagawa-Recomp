@@ -232,8 +232,10 @@ class TestGuestSpanRouting(unittest.TestCase):
                                       "sr_guest_span_readable_current(so, src.row_bytes)"),
                 "ge_vramdump_write": ("sr_guest_span_readable",),
                 "ge_tr_hash_span": ("sr_guest_span_readable",),
-                "sr_movie_rows_hash": ("sr_guest_span_readable",),
-                "sr_movie_find_copy": ("sr_guest_span_readable",),
+                # A movie picture's row, inside the span movie_span proved whole when the picture
+                # was noted or the texture was compared (test_movie_rows_are_read_only_inside_a_
+                # proved_span); through a reordering VRAM view, one run a host pointer covers at a time.
+                "movie_row": ("movie_reordered(at)", "sr_guest_host_run(at + i, bytes - i)"),
                 "movie_mutant_fold": ("sr_guest_span_readable",),
                 "sr_enhancement_widen_clip_x": ("sr_guest_span_writable_at",),
                 "cull_sweep": ("sr_guest_span_readable",),
@@ -309,6 +311,31 @@ class TestGuestSpanRouting(unittest.TestCase):
                     len(containing), 1,
                     f"{path.name}:{text.count(chr(10), 0, match.start()) + 1} has an unowned direct guest host pointer",
                 )
+
+    def test_movie_rows_are_read_only_inside_a_proved_span(self) -> None:
+        """movie_row checks nothing itself: movie_span proves the whole picture, and every reader of rows
+        is handed a span it proved (a note's own, or the one just checked)."""
+        text = (ROOT / "src" / "rt" / "ge.c").read_text(encoding="utf-8")
+        span = _body(text, "movie_span")
+        in_arena = span.find("sr_inrange_n(addr, (uint32_t)total)")
+        one_view = span.find("if ((at ^ last) & ~0x001FFFFFu) return 0;")
+        plain = span.find("!sr_guest_span_readable(at, (uint32_t)total)")
+        self.assertTrue(0 <= in_arena < one_view < plain < span.find("*canon = at;"))
+        readers = [name for name in ("movie_hash_rows", "movie_one_colour", "sr_movie_find_copy")
+                   if "movie_row(" in _body(text, name)]
+        self.assertEqual(readers, ["movie_hash_rows", "movie_one_colour", "sr_movie_find_copy"])
+        ranges = [_range(text, name) for name in (*readers, "movie_row")]
+        for match in re.finditer(r"\bmovie_row\(", text):
+            self.assertTrue(any(lo <= match.start() < hi for lo, hi in ranges) or
+                            text.startswith("static const uint8_t *", text.rfind("\n", 0, match.start()) + 1),
+                            f"ge.c:{text.count(chr(10), 0, match.start()) + 1} reads a movie row outside its readers")
+        note = _body(text, "sr_movie_note_strip")
+        proved = note.find("if (!movie_span(addr, stride, fmt, width, height, &canon, &bytes)) return;")
+        self.assertTrue(0 <= proved < note.find("movie_hash_rows(canon") and proved < note.find("movie_one_colour(canon"))
+        self.assertIn("movie_span(n->addr, stride, fmt, width, n->height + height, &grown_at, &grown)", note)
+        copy = _body(text, "sr_movie_find_copy")
+        self.assertTrue(0 <= copy.find("if (!movie_span(addr, stride, fmt, n->width, n->height, &canon, &bytes)")
+                        < copy.find("movie_row(canon"))
 
     def test_host_pointer_census_counts_every_raw_form(self) -> None:
         text = chr(10).join([

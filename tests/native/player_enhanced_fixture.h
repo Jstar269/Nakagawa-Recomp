@@ -61,6 +61,10 @@ static const EnhancedPartFixture k_enhanced_parts[] = {
      "Far surfaces flicker less, but decals can speckle. Uses more GPU memory. Save pictures show "
      "it too."},
     {"Picture shape", "Adaptive", "Sets how wide the extra view gets. Adaptive follows your window."},
+    {"Sharp game text", "Off",
+     "Sharper text when the render scale is above 1x. Some soft shapes may get double edges."},
+    {"Sharper movies", "Off",
+     "Uses Anime4K or FSR 1 to make movies sharper."},
 };
 typedef char player_enhanced_fixture_matches_parts[
     sizeof(k_enhanced_parts) / sizeof(k_enhanced_parts[0]) == PLAYER_PART_COUNT ? 1 : -1];

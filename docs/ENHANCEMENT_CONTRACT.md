@@ -70,8 +70,11 @@ Presentation enhancements operate strictly after or alongside the host graphics 
   off (`display-smoke-anime4k`, which needs a Vulkan device and a display, so it is a local gate).
   A run with it on is stamped as `SR_PRESENT_UPSCALE` is (`ACE_MODE: present upscale
   movie-anime4k`, the `phase=present_upscale` boot event and `runtime.enhancements`), so neither
-  `flight_diff.py` nor `boot_gate.py` takes it as authentic evidence. An Authentic launcher session,
-  the picture gate and the library sweep run with it `off`, whatever the environment says.
+  `flight_diff.py` nor `boot_gate.py` takes it as authentic evidence. In the player it is the
+  Enhanced part "Sharper movies" (`"movie"`: `anime4k`, `fsr1` or `off`, off for a new library) on
+  Settings > Enhanced and each title's page, and no graphics preset sets it. The launcher exports the
+  part's value for an Enhanced or Ace session and `off` for an Authentic one, never an inherited
+  value; the picture gate and the library sweep run with it `off`.
   GPU cost at 4K: 0.75 ms per present for a 480x272 frame to 3811x2160 on an RTX 3080
   (`anime4k-selftest`).
 - **Movie frames the GE presents (#2111).** With the movie upscaler on, the Vulkan GE renderer also
@@ -95,16 +98,27 @@ Presentation enhancements operate strictly after or alongside the host graphics 
   - the GE state the renderer already holds: the texture address, stride and format, the descriptor
     set a draw binds, and the presented target's address, stride, format and write order.
 
+  *Three more reads.* The settled forms below also use three things that the list above does not name.
+  The owner confirmed all three on 2026-12-23, for this part only and on the same terms: exactly these
+  spans are read, only read and never written, and only while the option is on:
+  - the same noted rows are compared once with the picture's first pixel, to know a picture of one
+    colour;
+  - a picture written through one of the two VRAM views that reorder bytes (0x042, 0x046) is noted,
+    and read at its address in that view, as a CPU load there reads it;
+  - a note of an 8888 `sceMpegAvcCsc` also keeps where the converted rows lie in the decoded picture
+    (a luma plane pointer and the picture's height, from the YCbCr header the call reads anyway), to
+    know the strips of one picture.
+
   Every read is read-only, through checked guest spans and never through the read path that prepares
-  VRAM, so it pulls no GPU-held write back into guest memory. Nothing is written to guest memory,
-  guest VRAM, a guest register, a GE command or a readback, and no guest call waits on it. It adds
-  host work on the emulation thread: one hash of each picture when it is noted; for each qualifying
-  upload, a comparison with each held note of its stride and format, up to the first differing byte;
-  and a re-hash of a note when such a comparison matches, when an upload's first texel lies in the
-  picture, when a cached texture is checked again after a newer note, and when a GE present looks for
-  a picture written into its target. All of it is host work, so by design no guest-visible timing
-  depends on it under `SR_DETERMINISTIC_CLOCK=1`; that has not been measured. Under the wall clock it
-  takes host time as any host work does. It chooses only which upscaler enlarges the shown picture.
+  VRAM, so it pulls no GPU-held write back into guest memory. Nothing is written to guest memory, guest VRAM, a guest register, a GE command or a readback,
+  and no guest call waits on it. It adds host work on the emulation thread: one hash of each picture
+  when it is noted; for each qualifying upload, a comparison with each held note of its stride and
+  format, up to the first differing byte; and a re-hash of a note when such a comparison matches,
+  when an upload's first texel lies in the picture, when a cached texture is checked again after a
+  newer note, and when a GE present looks for a picture written into its target. All of it is host
+  work, so no guest-visible timing depends on it under `SR_DETERMINISTIC_CLOCK=1`
+  (`display-smoke-movie`, below). Under the wall clock it takes host time as any host work does. It
+  chooses only which upscaler enlarges the shown picture.
 
   *When a frame is a movie frame.* The movie covers at least half of the shown 480 x 272 under
   the rule for its route into the GE:
@@ -124,34 +138,69 @@ Presentation enhancements operate strictly after or alongside the host graphics 
     block transfer after it, even one pixel of UI, leaves the frame to the GE (a CPU copy into VRAM
     outside the picture does not).
 
+  A picture can be converted in strips. The y of `sceMpegAvcCsc`'s range never selects source rows
+  (measured, PSP-MPEG-001): the call converts from the top of the planes the YCbCr header points to,
+  so a strip lower in the picture is one whose header has its plane pointers moved down. That moved
+  pointers give those rows follows from the measured plane layout and from the call reading the planes
+  through the header; it was not measured itself, and no title is known to convert in strips. Rows
+  right below a held note's, in the decoder's planes and in guest memory alike, of the same decoder and
+  up to the picture's height, extend that note, so a picture is one note however many strips it took.
+  Calls that move only the range's y write the picture's top rows again and stay separate notes. Under the target rule a GE write between two of its
+  strips counts as one after the first, and leaves the frame to the GE.
+
   A note stops matching when its rows' hash changes (a probabilistic change detector: a CPU, DMA or
   software-GE write over the picture, or the buffer reused, ends it; a GE write held only in the
   GPU's image is not seen, which the target rule covers with its write order and the texture rule by
   never matching a texture served from a target), when a later picture is written over it, when its
   decoder is deleted or released, when eight newer pictures were noted (counted as dropped), and
-  when the upscaler is off. A picture behind a swizzled VRAM view, a copy that is converted, scaled,
-  partial or copied into a GE target, a 16-bit `sceMpegAvcCsc`, and a picture sampled from a render
-  target do not match. The renderer holds eight notes. When a picture is written in more than
-  eight strips, a texture starting in an evicted strip loses that address match, but surviving
-  strips can still match when drawn separately. Two distant strips whose rectangles together cover
-  less than half the frame stay GE. Known limit: a picture of one solid colour (a fade to black)
-  is matched by any texture of its stride and format that starts with the same bytes, so while that
-  note is held, a frame that draws such a texture (a plain black background) over half the screen
-  goes to the movie upscaler, UI drawn over it included. Only the presented picture changes.
+  when the upscaler is off.
+
+  *Settled forms.* Each form a picture can reach the screen in is decided one way. When a form cannot
+  be told from ordinary graphics by what is read above, it stays a GE frame: a miss leaves today's
+  picture, a wrong match would put a menu through a movie upscaler.
+  - Movie frames: a picture in strips (above); one decoded through the 0x042 or 0x046 view of VRAM and
+    drawn through the same view; a byte-exact copy; a letterboxed one; one with UI over part of it.
+  - GE frames: a copy that is converted (a palette format included), scaled, GE-swizzled or partial; a
+    16-bit `sceMpegAvcCsc`, which writes 32-pixel blocks 64 pixels apart, not a picture; a picture
+    copied into a render target or sampled from one; a picture read through another VRAM view than it
+    was written through; strips whose drawn rectangles cover less than half the frame together (two
+    distant strips, the maintainer's rule on #2111).
+  - A picture of one colour (a fade to black) is found at its own address and never as a copy: any
+    plain texture of its stride and format would match it.
+  - Strips of a picture written out of order are separate notes of the eight held. A picture written in
+    columns keeps only its last column's note, so it stays a GE frame.
+
+  Known limit: the upscaler enlarges the frame the GE drew. Above render scale 1 the GE has already
+  stretched the movie with the game's own filter, and there is less left to enlarge: at 4x a movie on a
+  1080p screen is not enlarged at all, so the upscaler does nothing there. Anime4K runs only while its
+  doubled picture fits the picture's place.
 
   Evidence: `gpu-coherence-selftest`'s `movie-texture` and `movie-target` cases present each way
   through the production path, check every way a note stops matching, and compare one frame's guest
   VRAM with tracking on and off; `movie-strip-coverage` checks sparse, overlapping and contiguous
   strips, the half-screen threshold, overlays and framebuffer equality with tracking on and off;
-  `gpu-mips-selftest`'s `movie` cell draws a transformed, linearly
-  filtered movie quad with the mip chain bound and without it; `gpu-coherence-selftest-movie-mutant`
-  builds the renderer without the match (both cases must fail) and with the copy judged by a
-  word-wise hash (the alpha-bit cell must fail); `psmf-media-selftest` checks the notes each HLE
-  writer makes. A run's `GEGPU stats` line (`SR_GPU_STATS`) and its shutdown line (`gegpu: movie
-  frames (#2111)`) count movie frames, presents that stayed GE frames while a picture was held, and
-  dropped notes. Not measured: the guest flight events with it on and off (no flight recording has
-  been compared), guest timing with it on and off under `SR_DETERMINISTIC_CLOCK=1`, and the upscaled
-  picture itself.
+  `movie-forms` checks seventeen strips into a texture and into the target, which rows join a note
+  and which do not, a picture whose first strip is black, a reordering view, a black picture, a
+  swizzled read and a partial copy; `gpu-mips-selftest`'s `movie` cell draws a
+  transformed, linearly filtered movie quad with the mip chain bound and without it;
+  `gpu-coherence-selftest-movie-mutant` builds the renderer without the match (both cases must
+  fail), with the copy judged by a word-wise hash (the alpha-bit cell must fail), with every strip a
+  picture of its own, and with a one-colour picture matched as a copy (`movie-forms` must fail);
+  `psmf-media-selftest` checks the notes each HLE writer makes, and that the strips it joins are byte
+  for byte the picture a whole conversion makes. `display-smoke-movie` (a local gate
+  that needs a Vulkan device; NOT_RUN without one) runs the whole runtime: a guest that converts a
+  picture a frame with its own `sceMpegAvcCsc` calls, in seventeen strips, and shows it each way, on the deterministic
+  clock, recorded at 960x544 with the upscaler off, `fsr1` and `anime4k`. The three runs are one to
+  the guest (registers, scheduler, main RAM, VRAM, calls and results, guest clock, flight events,
+  readbacks), the window's and the recording's upscaler each take every movie frame, every recorded
+  movie picture changes, Anime4K makes of them what it makes of the same pictures when the CPU
+  presents them, a guest that converts each picture whole shows and records the same pictures, and a
+  scene with no movie records the same pictures. The same guest on a renderer
+  without the match fails for both ways. A run's `GEGPU stats` line (`SR_GPU_STATS`) and its
+  shutdown line (`gegpu: movie frames (#2111)`) count movie frames, presents that stayed GE frames
+  while a picture was held, and dropped notes. Not measured: a title's own movies (the
+  *LittleBigPlanet* and *Hot Shots Tennis* intros #2111 asks for), how the upscaled picture looks on
+  them, and the cost of a movie frame at 4K with the window and a recording both upscaling.
 - **Forbidden:** Mutating GE display list commands, intercepting guest draw calls to alter gameplay geometry, or feeding host input back into the guest controller state.
 
 ### 2.3. Guest Memory and Code Hooks (`guest_memory_code_hook`)
@@ -1026,10 +1075,10 @@ launch with that part on, `;load=fast`, `;shadow=soft` and `;cull=on` only for a
 `;depth=32` for an Enhanced or Ace launch with the 32-bit depth part on,
 `;ssaa=2` or `;ssaa=4` for an Enhanced or Ace launch with supersampling on (the factor after section 10.21's 4x
 guard), `;peak=limit` for an Enhanced or Ace
-launch with the Unclipped sound part on, `;texpack=on` for an Enhanced or Ace
+launch with the Unclipped sound part on, `;glyphs=on` for an Enhanced or Ace launch with the Sharp game text part on
+(section 11.3.5), `;texpack=on` for an Enhanced or Ace
 launch with the Texture pack part on for a title that has a pack, and `;texscale=<factor>` and `;smart2d=on` for an
-Enhanced or Ace launch with the Texture scaling or the Smart 2D filter part on, and no launcher writes
-`glyphs` (section 11.3.5) yet: a line that carries it is written by hand. A line writes
+Enhanced or Ace launch with the Texture scaling or the Smart 2D filter part on. A line writes
 them only when on, in that order, `mips` right after `twin`, `shadow` after `texpack` (and after `pad`, below),
 `texscale` and then `smart2d` after `shadow`, and `cull` last, so a line with
 them off is the line without them, byte for byte. No environment variable switches a part the line carries:
@@ -1051,12 +1100,12 @@ part's value is the title's own, else the graphics preset's where it sets the pa
 Low and High off), else the library's. Crisp text (`text`) and full 32-bit colour (`twin`, section 10.11) are
 resolved the same way: every preset turns crisp text on, and Ultra turns full 32-bit colour on while the other
 presets leave it to the library.
+Sharper movies (`"movie"`, #2111) travels the same way, as `SR_MOVIE_UPSCALE`: `anime4k` or `fsr1` for an
+Enhanced or Ace run with the part on, `off` otherwise and always for Authentic. No preset sets it.
 Performance mode (#5339, `docs/PLAYER_UI_DESIGN.md`) comes last: while it is on, every part
 `player_performance_part_saving` names is resolved to off, whoever set it, and the session starts at render scale 1x in
 every play mode, a title's own scale (section 10.25) included. It turns nothing on and adds no key, so its lines are
 ones the player could have chosen by hand.
-The launcher also exports `SR_MOVIE_UPSCALE=off` for an Authentic session; an Enhanced or Ace session
-keeps the inherited value, as the movie upscaler has no setting.
 
 A Nakagawa Lite build (#3492; `make LITE_PROFILE=1`, which defines `SR_LITE_PROFILE`) is one game with its settings
 fixed when it is built, and no launcher starts it. Before the runtime reads any setting, `ace_lite_profile_apply`
@@ -1450,7 +1499,8 @@ that builds one clip-space matrix per camera and tests object bounds against it.
     "wide": "off", "smooth": "off", "sas": "off", "tess": "off", "cull": "off",
     "upscale": "off", "stick": "off", "load": "off", "twin": "off", "ssaa": "off",
     "mips": "off", "texpack": "off", "pad": "off", "shadow": "off", "peak": "off",
-    "texscale": "off", "smart2d": "off", "depth": "off"
+    "texscale": "off", "smart2d": "off", "depth": "off", "wideshape": "adaptive",
+    "glyphs": "off", "movie": "off"
   },
   "title_play": {
     "ULUS10000": {"mode": "ace", "af": "8", "texpack": "on"},
@@ -1501,14 +1551,16 @@ choice), and writes the new keys from then on:
 
 `tests/native/test_player_state.c` (`test_play_mode_settings`, `test_play_mode_settings_mapping`) checks the names,
 the precedence, the off switches at both levels and this mapping; `test_play_mode_upscale_settings` checks sharper
-enlarging (`"upscale"`: `fsr1` or `off`) and the upscaler it sets for the launch; `test_play_mode_ssaa_settings`
+enlarging (`"upscale"`: `fsr1` or `off`) and the upscaler it sets for the launch, and
+`test_play_mode_movie_settings` sharper movies (`"movie"`: `anime4k`, `fsr1` or `off`); `test_play_mode_ssaa_settings`
 checks supersampling (`"ssaa"`: `2`, `4` or `off`) and its place on the launch line; `test_play_mode_mips_settings`
 checks smooth far textures (`"mips"`: `on` or `off`) and the `mips=on` it adds to the launch line;
 `test_play_mode_texscale_settings` checks texture scaling and the smart 2D filter (`"texscale"`: `2` to `6` or `off`;
 `"smart2d"`: `on` or `off`), their place on the launch line, and that the runtime's parser reads the player's values
 back from the line a session is configured with; `test_play_mode_depth_settings` checks 32-bit depth (`"depth"`: `32`
 or `off`), the `depth=32` it adds to the launch line after `load` and before `ssaa`, and that the runtime's parser
-reads it back.
+reads it back; `test_play_mode_glyphs_settings` checks the same of sharp game text (`"glyphs"`: `on` or `off`) and the
+`glyphs=on` it adds after `peak` and before `texpack`.
 
 ### 10.10. Texture Scaling and the Smart 2D Filter
 
@@ -2207,7 +2259,9 @@ and not yet admitted under section 11.2: section 11.3.5 is its entry, and this s
   to 4)`, and the report names `glyphs` unavailable with that reason. A run on the software GE, which has no
   rebuild, names it unavailable at exit (`did not run: its renderer or presenter did not start`). It is not the
   launch line's `text` key, which only sets the on-screen keyboard to the window's resolution; neither reads or
-  implies the other. It has no library or per-title setting yet; section 11.3.5 says what admission needs. The
+  implies the other. In the player it is the part "Sharp game text" (`"glyphs"`: `on` or `off`) on the library's
+  Settings > Enhanced page and on each game's own page (section 10.9), off in a fresh settings file and set by no
+  graphics preset; the launch line carries `;glyphs=on` only for an Enhanced or Ace launch with the part on. The
   `SR_GLYPHS` environment variable that switched it before the key is retired: set to any value, the run refuses to
   start with one line that names `glyphs=on` and exits 1, as an invalid `SR_NOVBPACE` does, so a script that set it
   is told rather than silently losing the part.
@@ -2307,7 +2361,7 @@ and not yet admitted under section 11.2: section 11.3.5 is its entry, and this s
   dither, the common 4444 case, is clean), a glow with a 1.25-texel falloff (1.02 to 1.18) by 64 to 69, and a soft shape
   sharing a rectangle with text (an H and a glow, 1.02 to 1.12) by up to 100. A crisp anti-aliased box or disk at a
   sub-texel offset also runs back at its corners (19, 49, 81 and 159 of 255 for a box at factors 2, 3, 4 and 6), in
-  the edge rebuild and not only in soft art. The feature is on the launch line and not on the settings pages. It is off unless the
+  the edge rebuild and not only in soft art. It is off unless the
   line carries `glyphs=on`; turning it on by default or putting it in a preset needs the owner's decision, to which these costs apply.
 - **Tests.** `glyph-recon-selftest` checks the setting and its Ace gate, every named refusal, the classifier, and the
   rebuild at every factor for 4444, 8888, indexed 4-bit and indexed 8-bit pages (block means, colour, repeatability,
@@ -2338,6 +2392,13 @@ and not yet admitted under section 11.2: section 11.3.5 is its entry, and this s
   process stops with exit 1 and the line that names `glyphs=on`. `gpu-glyph-mutant` removes the content check of a bound tile, keys the tiles on the
   cache's sampled content hash instead of its generation, removes the per-present count, and the VRAM, hard-edge and
   colour guards, and builds a renderer that ignores the key, each of which must fail its own cell.
+  `display-smoke-glyphs` (part of `display-smoke-run`; NOT_RUN without a Vulkan device) runs the whole runtime: a
+  guest that draws text for 24 frames through the import calls a game makes, on the turbo clock (`SR_NOVBPACE=1`) and
+  on the deterministic one, at render scale 4. Authentic, a line with no `glyphs` key and `glyphs=off` must be one
+  run: every thread's registers, the scheduler, main RAM and VRAM at each checkpoint, the calls in order with their
+  arguments and results, the guest clock, the renderer's readback count and both framebuffers. `glyphs=on` must bind
+  a rebuilt glyph for all 576 sprites, build four tiles (two, and two more when the page's glyphs change places
+  halfway) and change the framebuffers and nothing else on that list.
 
 ### 10.14. Finer Bezier and Spline Patches
 
@@ -3784,14 +3845,16 @@ The feature of section 10.12 (#1880). Its presentation is described there; this 
 The feature of section 10.13 (#2110). Its presentation is described there; this entry is what the guest can observe.
 
 - **Status: guest-visible, not yet admitted under section 11.2.** Each present commits the frame it shows to guest
-  VRAM, so a frame drawn with a rebuilt glyph is the frame the guest keeps. Of what section 11.2 asks, the key exists
-  and the library and per-title switches and the private runs of item 4 do not (below); the admission is the owner's.
+  VRAM, so a frame drawn with a rebuilt glyph is the frame the guest keeps. Of what section 11.2 asks, the key, the
+  library and per-title settings and this entry exist (items 2, 3 and 6) and the private runs of item 4 do not
+  (below); the admission is the owner's.
 - **Key and off switch.** `glyphs=on` on the launch line (section 10.1), an optional key: a line without it, or with
   `glyphs=off`, is off and formats byte for byte as a line from before the key, and any other value refuses the line.
   It needs no `tier=ace`: it is an Enhanced part. Its off switch is the key off or missing, and an authentic run,
-  which has no valid line with Ace on. It has no library or per-title setting, and the player never writes it, so a
-  player launch cannot turn it on: only a title's runtime started directly, with `SR_ACE` set by hand to a line that
-  carries `;glyphs=on`, can. Admission under section 11.2 needs both switches. The `SR_GLYPHS` environment
+  which has no valid line with Ace on. The library and each title can turn it on or off alone (section 11.2, item 2):
+  the part "Sharp game text" (`"glyphs"`: `on` or `off`) on Settings > Enhanced and on each game's own page (section
+  10.9); a missing or unknown value in a settings file reads as off, no graphics preset sets it, and the acceptance
+  checkpoint runs Authentic (`test_play_mode_glyphs_settings`). The `SR_GLYPHS` environment
   variable it replaces is retired: set, the run refuses to start and names the key (section 10.13).
 - **How it relates to the `text` key.** Not at all. `text` (section 10.1) draws the on-screen keyboard at the window's
   resolution on the presented image and changes no guest frame; `glyphs` rebuilds the game's own text inside the
@@ -3806,8 +3869,8 @@ The feature of section 10.13 (#2110). Its presentation is described there; this 
   report's `glyphs` field, the feature words, the exit check that names a part no renderer started, and
   `ace-selftest`'s cells and worst-case line. A line with every part on is longer by `;glyphs=on` (10 characters);
   `ace-selftest` builds the worst-case report from that line and checks it fits `ACE_REPORT_MAX`, and checks that
-  the longest line the key table makes fits `ACE_SPEC_MAX`. Still to come for admission: the settings pages and per-title
-  precedence of sections 10.5 and 10.9.
+  the longest line the key table makes fits `ACE_SPEC_MAX`. In the player it cost one row in the part table, its place
+  in the launch line and one row on the Picture tab.
 - **Never silent.** A run with the feature on prints `ACE_MODE: glyphs on (...)` with the other Ace lines and,
   after its `GLYPHS: on` line, one line naming it as guest-visible, on through the launch line's `glyphs` key and not
   admitted under section 11.2. The `glyph-recon-selftest` settings cell pins it, and the report carries `glyphs`.
@@ -3818,13 +3881,17 @@ The feature of section 10.13 (#2110). Its presentation is described there; this 
   Texture readbacks and render-to-texture results are unchanged: a render target is never a page, and a page in VRAM
   is never read. The feature adds no renderer readback. With the key off or missing, and in an authentic run, every
   glyph branch sits behind one switch that stays 0, and `gpu-glyph-selftest` shows the picture of a scene is the same
-  byte for byte authentic, with no key and with `glyphs=off`, and differs with `glyphs=on`.
+  byte for byte authentic, with no key and with `glyphs=off`, and differs with `glyphs=on`. `display-smoke-glyphs`
+  shows the same of a whole run on the turbo and the deterministic clock, registers, memory, calls, guest clock and
+  readback count included (section 10.13).
 - **Timing:** differs. A rectangle is checked or rebuilt on the renderer thread, the thread the guest runs on, at
   most 48 per present (section 10.13), so a scene that first draws many new glyphs takes a little longer for its
-  first frames. Not measured on a title. The VBLANK schedule, the GE timing model and the media clocks are unchanged.
+  first frames. Not measured on a title. The VBLANK schedule, the GE timing model and the media clocks are unchanged,
+  and on the turbo and the deterministic clock, which the host's speed does not reach, so is every guest clock value
+  (`display-smoke-glyphs`).
 - **I/O speed:** unchanged.
-- **Tier:** Enhanced. **Default:** off: only a line with `glyphs=on` turns it on, and an authentic run has no valid
-  line with Ace on.
+- **Tier:** Enhanced. **Default:** off, and in no graphics preset: only a line with `glyphs=on` turns it on, and an
+  authentic run has no valid line with Ace on.
   Turning it on by default, or putting it in a preset, needs the owner's decision first, because of the trade-off in
   section 10.13 (some small, dense or filtered text is drawn smooth, and some soft art can still rib).
 - **Nothing worse (section 11.2, item 4):** not shown. The tests are synthetic. The private runs item 4 lists, before

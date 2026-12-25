@@ -993,8 +993,8 @@ Short waits requires Ace and a package with declared loading waits. On the page 
 SOFT SHADOWS stay listed when that game's own package has none, and the row's sentence says so (#4964). On a game's page TEXTURE PACK FOLDER (EXPERIMENTAL) and, with a folder chosen,
 REMOVE TEXTURE PACK are the last rows of Picture.
 Each option has one focus stop and its name on the left, with an ACE ONLY tag where it applies. An Experimental
-option (LOADING SPEED and TEXTURE PACK, #5067) carries an EXPERIMENTAL tag the same way, and the panel repeats it. A library
-row with just On and Off uses the shared switch. A game also offers Library, so it keeps the value boxes.
+option (LOADING SPEED and TEXTURE PACK, #5067; SHARP GAME TEXT and SHARPER MOVIES) carries an EXPERIMENTAL tag the same
+way, and the panel repeats it. A library row with just On and Off uses the shared switch. A game also offers Library, so it keeps the value boxes.
 Other choices, including FSR 1 and Off, keep their 34 px boxes. The current choice uses the accent with
 `ink` text when on or chosen (16X, ON, FSR 1).
 A current OFF is never filled with the accent: it is marked by the raised box (`surface_high`) with a
@@ -1091,7 +1091,7 @@ second draw of each render op and its GPU memory stay off unless asked for. Wher
 1, the normal scaling filter stays, as for the part. `fsr1-selftest` reports the pass's cost at each of these sizes
 (`docs/SETUP.md`). No preset sets frame pacing, the play mode, SMOOTH MOTION, WIDESCREEN, TEXTURE FILTERING, CLEAN
 PITCHED SOUND, FINER PATCHES, STICK DEAD ZONE, LOADING SPEED, WIDER CULLING, LATE PAD SAMPLING, SOFT SHADOWS, UNCLIPPED
-SOUND, TEXTURE SCALING, the SMART 2D FILTER, 32-BIT DEPTH, the SPEED READOUT or
+SOUND, TEXTURE SCALING, the SMART 2D FILTER, 32-BIT DEPTH, SHARP GAME TEXT, SHARPER MOVIES, the SPEED READOUT or
 the GAME BADGE: they change timing, framing, input, sound, guest-visible output or the HUD, or have no measured cost on
 low-end GPUs, so they stay the library's and each game's. FULL 32-BIT COLOUR stays out of every preset but ULTRA for
 the same reason: its cost (a second draw of each render op and the twin's GPU memory) is not measured on any GPU, so
@@ -1421,7 +1421,8 @@ on its button; say what is sent and what is not; describe what the build does, n
 or in the sound and what it costs, in the words a player would use, not how it works inside. An Enhanced part
 that changes the frame the game itself keeps
 ([guest-visible](ENHANCEMENT_CONTRACT.md#111-what-makes-an-item-guest-visible)) says so with the effect a player
-can see ("Save pictures show it too."). One thing has one name on every screen: build tools, never prerequisites;
+can see ("Save pictures show it too."). SHARP GAME TEXT is the exception: its approved text leaves that to
+[`YOUR_OWN_GAMES.md`](YOUR_OWN_GAMES.md) and [`SETUP.md`](SETUP.md). One thing has one name on every screen: build tools, never prerequisites;
 copying a game's files, never staging or extracting assets. A rule against blaming the user, and a check on
 wording, do not exist yet.
 

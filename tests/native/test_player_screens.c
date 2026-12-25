@@ -88,6 +88,7 @@ static const char k_render_effects_all[] =
 static const char *const k_enhanced_af_labels[] = {"16x", "8x", "4x", "2x", "Off"};
 static const char *const k_enhanced_switch_labels[] = {"On", "Off"};
 static const char *const k_enhanced_upscale_labels[] = {"FSR 1", "Off"};
+static const char *const k_enhanced_movie_labels[] = {"Anime4K", "FSR 1", "Off"};
 static const char *const k_enhanced_tess_labels[] = {"2x", "3x", "4x", "Off"};
 /* Each part's words by part id. A part added to player_state.h has none (count 0) until it
    is listed here: the screen builder then gives its row no words, never another part's, and
@@ -128,7 +129,9 @@ static const EnhancedWords k_enhanced_words[PLAYER_PART_COUNT] = {
     [PLAYER_PART_TEXSCALE] = ENHANCED_WORDS(k_enhanced_texscale_labels),
     [PLAYER_PART_SMART2D] = ENHANCED_WORDS(k_enhanced_switch_labels),
     [PLAYER_PART_DEPTH] = ENHANCED_WORDS(k_enhanced_switch_labels),
-    [PLAYER_PART_WIDE_SHAPE] = ENHANCED_WORDS(k_enhanced_wideshape_labels)};
+    [PLAYER_PART_WIDE_SHAPE] = ENHANCED_WORDS(k_enhanced_wideshape_labels),
+    [PLAYER_PART_GLYPHS] = ENHANCED_WORDS(k_enhanced_switch_labels),
+    [PLAYER_PART_MOVIE] = ENHANCED_WORDS(k_enhanced_movie_labels)};
 #undef ENHANCED_WORDS
 /* The most words any part has, for the stays-put test's steps. */
 enum { ENHANCED_MAX_WORDS = 6 };
@@ -812,7 +815,8 @@ static PlayerUiAction draw_settings_case(NkUi *ui, FlowCase which) {
                 part == PLAYER_PART_SHADOW ? "Ace only" : NULL;
             /* As player_enhanced_part_experimental names them (test_player_state.c pins it). */
             settings.enhanced_rows[i].experimental =
-                part == PLAYER_PART_LOAD || part == PLAYER_PART_TEXPACK;
+                part == PLAYER_PART_LOAD || part == PLAYER_PART_TEXPACK ||
+                part == PLAYER_PART_GLYPHS || part == PLAYER_PART_MOVIE;
             CHECK(k_enhanced_words[part].count > 0,
                   "every Settings > Enhanced part has its words in this test");
             settings.enhanced_rows[i].labels = k_enhanced_words[part].labels;
@@ -5168,12 +5172,13 @@ static bool online_play_card_reads(int width, int height, int text_pct, bool mus
 static const struct {
     const char *tab;
     int count;
-    int parts[12];
+    int parts[PLAYER_PART_COUNT];
 } k_enhanced_shown[PLAYER_UI_ENHANCED_GROUP_COUNT] = {
-    {"PICTURE", 12,
+    {"PICTURE", 14,
      {PLAYER_PART_FILTERING, PLAYER_PART_WIDE, PLAYER_PART_WIDE_SHAPE, PLAYER_PART_UPSCALE,
       PLAYER_PART_TEXPACK, PLAYER_PART_TWIN, PLAYER_PART_SSAA, PLAYER_PART_MIPS,
-      PLAYER_PART_TEXSCALE, PLAYER_PART_SMART2D, PLAYER_PART_DEPTH, PLAYER_PART_TEXT}},
+      PLAYER_PART_TEXSCALE, PLAYER_PART_SMART2D, PLAYER_PART_DEPTH, PLAYER_PART_TEXT,
+      PLAYER_PART_GLYPHS, PLAYER_PART_MOVIE}},
     {"MOTION", 1, {PLAYER_PART_SMOOTH}},
     {"SOUND", 2, {PLAYER_PART_SAS, PLAYER_PART_PEAK}},
     {"CONTROLS", 1, {PLAYER_PART_STICK}},
@@ -6117,7 +6122,9 @@ static void test_settings_pages(void) {
               PLAYER_UI_ID_ENHANCED_PART(PLAYER_PART_SMART2D) == 0x4687u &&
               PLAYER_UI_ID_ENHANCED_PART(PLAYER_PART_DEPTH) == 0x4688u &&
               PLAYER_UI_ID_ENHANCED_PART(PLAYER_PART_WIDE_SHAPE) == 0x4689u &&
-              PLAYER_PART_COUNT >= 23,
+              PLAYER_UI_ID_ENHANCED_PART(PLAYER_PART_GLYPHS) == 0x468Au &&
+              PLAYER_UI_ID_ENHANCED_PART(PLAYER_PART_MOVIE) == 0x468Bu &&
+              PLAYER_PART_COUNT >= 25,
           "the part rows' ids: 13 in the first range, the rest in the second, in part order");
     /* Every part's row, on the tab that shows it: the select button steps the part, Left and
        Right set the value before and after the one marked, and a click on a value sets that
@@ -6361,7 +6368,7 @@ static void test_settings_pages(void) {
                                  PLAYER_UI_ID_ENHANCED_PART(PLAYER_PART_FILTERING),
                                  PLAYER_PART_FILTERING, "Texture filtering", "16x"),
           "with the library Authentic the parts keep their values");
-    CHECK(dump_flow_case_sized(FLOW_SETTINGS_ACE_TITLE, 1600, 1200, dump, sizeof(dump)) &&
+    CHECK(dump_flow_case_sized(FLOW_SETTINGS_ACE_TITLE, 1600, 1300, dump, sizeof(dump)) &&
               dump_says(dump, enhanced_title_lead) &&
               strstr(dump, "Library (16x)") != NULL &&
               strstr(dump, "Library (Enhanced)") != NULL &&
@@ -6409,7 +6416,9 @@ static void test_settings_pages(void) {
         static const int text_sizes[] = {100, 125, 150};
         static const struct { int part; PlayerUiEnhancedGroup tab; } parts[] = {
             {PLAYER_PART_LOAD, PLAYER_UI_ENHANCED_GROUP_ADVANCED},
-            {PLAYER_PART_TEXPACK, PLAYER_UI_ENHANCED_GROUP_PICTURE}};
+            {PLAYER_PART_TEXPACK, PLAYER_UI_ENHANCED_GROUP_PICTURE},
+            {PLAYER_PART_GLYPHS, PLAYER_UI_ENHANCED_GROUP_PICTURE},
+            {PLAYER_PART_MOVIE, PLAYER_UI_ENHANCED_GROUP_PICTURE}};
         static const FlowCase pages[] = {FLOW_SETTINGS_ACE, FLOW_SETTINGS_ACE_TITLE};
         const int saved = g_flow_text_size_pct;
         bool whole = true;
@@ -6436,8 +6445,9 @@ static void test_settings_pages(void) {
             }
         }
         g_flow_text_size_pct = saved;
-        CHECK(whole, "Loading speed and Texture pack show the EXPERIMENTAL tag whole beside "
-                     "their names at every window and text size, and the panel tags them too");
+        CHECK(whole, "Loading speed, Texture pack, Sharp game text and Sharper movies show the "
+                     "EXPERIMENTAL tag whole beside their names at every window and text size, "
+                     "and the panel tags them too");
         /* Texture pack's values fit beside its name and tag at every size, so Loading speed is
            the row whose stepper form is checked. */
         CHECK(load_stepper && load_stepper_at_150,
@@ -9758,7 +9768,9 @@ static const char k_enhanced_panel_long_sentence[] =
     "the same textures as their worlds, and those menus look a little softer or sharper too. "
     "A game that draws text into a texture keeps that text as it was. If a surface flickers "
     "where it did not before, choose a lower level or turn the part off for that game alone "
-    "on its own page, and the library keeps its own choice for every other game. This sentence "
+    "on its own page, and the library keeps its own choice for every other game. The list "
+    "beside this panel grows with every option it gains, and the panel grows with the list, so "
+    "this text has to stay longer than the tallest of them. This sentence "
     "is long on purpose, to be taller than the panel in every window, " ENHANCED_PANEL_LAST_WORDS;
 
 /* Sets the fixture for one stress case (or back to the plain fixture with which < 0). */
@@ -10173,8 +10185,8 @@ static void test_enhanced_walk_at_every_text_size(void) {
         for (size_t w = 0u; w < sizeof(windows) / sizeof(windows[0]); ++w) {
             for (int tab = 0; tab < PLAYER_UI_ENHANCED_GROUP_COUNT; ++tab) {
                 /* The stops from the tab down to Back, then the two rows above the strip. */
-                NkUiId stops[16];
-                const char *names[16];
+                NkUiId stops[PLAYER_PART_COUNT + 4];
+                const char *names[PLAYER_PART_COUNT + 4];
                 int count = 0;
                 NkUiViewport viewport = launcher_viewport(windows[w].w, windows[w].h, 1.0f);
                 NkUiScale scale;
