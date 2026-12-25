@@ -314,6 +314,9 @@ runs out, a game that saves gets the PSP's "no free space" error and shows its o
 longer need from the folder, or free up space on the drive, then save again. A game sees at most 2 GB, because
 some games misread a larger stick as full, so the free space a game shows can be less than there really is.
 
+**How full it is.** A game's **Saves** page says how much of the shared stick is used, for all games together.
+With less than 512 MB left, on the stick or on its drive, the page says so and names the largest folders.
+
 **One game at a time.** A game holds the stick while it runs. Starting another game, from this or
 another copy of Nakagawa that uses the same data folder, stops with `STICK_IN_USE` and names the game
 that is running when it can: close it, then start the other. While a game holds the stick, the Saves page does not
@@ -504,9 +507,14 @@ can clear the shared library cache at `<data root>/cache/shared-libraries/`.
 A build that was stopped can also leave a small folder `nakagawa-build-…` in `C:\ProgramData`, if the user folder
 has a name such as `Łukasz` or `O'Brien`. It holds only links to folders, and the next such build removes it.
 
-Before play, Nakagawa backs up the saves shown on the game's **Saves** page if they changed
-since the last automatic backup. On the shared Memory Stick these are only this game's saves,
-the ones **Back up saves** on that page takes, so another game's saves never start or fill one.
+Before play, Nakagawa backs up the game's saves if they changed since the last automatic backup.
+On the shared Memory Stick these are only this game's saves, so another game's saves never start or
+fill one. Files that a disc game installed in `PSP/GAME` are not in it: the game can copy them from its
+disc again. A homebrew program's own folder there is in it, because it holds the program's saves;
+when it is too big for a backup, the library says that the automatic backup failed.
+A backup holds up to 512 MB and 4,096 files. **Back up saves** also takes the game's folders in
+`PSP/GAME` when they fit beside the saves; one that doesn't is left out and named. **Remove from library**
+never deletes a folder it could not back up: it stays on the shared stick, and the message names it.
 **Settings > Game > Auto save backups** keeps five versions per game by
 default. Use **−** and **+** to choose **Off** or one to twenty versions. **Off** stops taking and rotating
 automatic backups. Only **Before play**

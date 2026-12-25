@@ -16142,6 +16142,261 @@ static void test_saves_on_a_ready_shared_stick(void) {
            "the title's units, and a held stick lock refuses each write\n");
 }
 
+/* Gives the stick's file `relative` the write time `seconds`. */
+static void stick_test_set_time(const char *root, const char *relative, int64_t seconds) {
+    char path[NK_MAX_PATH * 3];
+    const NkFileWriteTime when = {seconds, 0u};
+    stick_test_path(path, sizeof(path), root, relative);
+    FILE *file = nk_fopen_utf8(path, "rb+");
+    assert(file && nk_platform_set_file_write_time(file, when) && fclose(file) == 0);
+}
+
+static int64_t stick_test_time(const char *root, const char *relative) {
+    char path[NK_MAX_PATH * 3];
+    NkFileWriteTime when = {0};
+    stick_test_path(path, sizeof(path), root, relative);
+    FILE *file = nk_platform_open_regular_file(path);
+    assert(file && nk_platform_file_write_time(file, &when) && fclose(file) == 0);
+    return when.seconds;
+}
+
+/* #5626: Back up saves and Restore keep the date of each save, which the game's list shows and
+   sorts by. Failing before: both saves had the time of the restore. An older backup, whose
+   archive holds no such times, still restores (saves_test_raw_zip writes one). */
+static void test_saves_restore_keeps_each_date(void) {
+    StickFixture s;
+    char first[96], second[96], backup[NK_MAX_PATH], kept[NK_MAX_PATH], old[NK_MAX_PATH * 2];
+    char error[NK_MAX_PATH * 2 + 512];
+    stick_fixture_make(&s, "SVD05626");
+    snprintf(first, sizeof(first), "%s/PARAM.SFO", s.own);
+    snprintf(second, sizeof(second), "%s/PARAM.SFO", s.own_new);
+    stick_test_file(s.paths.stick, second, "PSF second save");
+    stick_test_set_time(s.paths.stick, first, 1700000500);
+    stick_test_set_time(s.paths.stick, second, 1600000000);
+    assert(player_app_back_up_saves(s.app, 0, "20261223-100000", PLAYER_SAVE_BACKUP_MANUAL, backup,
+                                    sizeof(backup), error, sizeof(error)) == PLAYER_SAVES_DONE);
+    stick_test_file(s.paths.stick, first, "PSF changed");
+    stick_test_file(s.paths.stick, second, "PSF changed too");
+    assert(player_app_restore_saves(s.app, 0, backup, "20261223-100100", kept, sizeof(kept), error,
+                                    sizeof(error)) == PLAYER_SAVES_DONE);
+    assert(stick_test_has_text(s.paths.stick, second, "PSF second save"));
+    assert(stick_test_time(s.paths.stick, first) == 1700000500);
+    assert(stick_test_time(s.paths.stick, second) == 1600000000);
+
+    removal_test_path(old, sizeof(old), s.backups, "SVD05626-saves-20261223-090000.zip", NULL,
+                      NULL);
+    saves_test_raw_zip(old, second, "PSF older backup", false);
+    assert(player_app_restore_saves(s.app, 0, old, "20261223-100200", kept, sizeof(kept), error,
+                                    sizeof(error)) == PLAYER_SAVES_DONE);
+    assert(stick_test_has_text(s.paths.stick, second, "PSF older backup"));
+    assert(stick_test_time(s.paths.stick, first) == 1700000500);
+    stick_fixture_free(&s);
+    printf("PASS: saves: a restore keeps the date of each save, and an older backup restores\n");
+}
+
+/* Records that the game wrote `path` on the stick, as the runtime does. */
+static void stick_test_claim(const NkMemstickPaths *paths, const char *disc, const char *path) {
+    char file[NK_MAX_PATH];
+    NkMemstickClaims claims;
+    bool added = false;
+    int os_error = 0;
+    assert(nk_memstick_claims_file(paths->saves, disc, file));
+    if (nk_memstick_claims_read_file(file, &claims, NULL, 0u) != NK_MEMSTICK_CLAIMS_OK) {
+        assert(nk_memstick_claims_init(&claims, disc));
+    }
+    assert(nk_memstick_claims_add_path(&claims, path, &added) == NK_MEMSTICK_CLAIMS_OK && added);
+    assert(nk_memstick_claims_write_file(file, &claims, &os_error) == NK_MEMSTICK_CLAIMS_OK);
+    nk_memstick_claims_free(&claims);
+}
+
+/* A file one byte longer than a backup may hold, written at its end alone, so a file system with
+   sparse files stores next to nothing. */
+static void stick_test_big_file(const char *root, const char *relative) {
+    char path[NK_MAX_PATH * 3];
+    stick_test_file(root, relative, "");
+    stick_test_path(path, sizeof(path), root, relative);
+    FILE *file = nk_fopen_utf8(path, "rb+");
+    assert(file && nk_fseek64(file, (int64_t)NK_ZIP_MAX_TOTAL_BYTES, SEEK_SET) == 0 &&
+           fputc('x', file) == 'x' && fclose(file) == 0);
+}
+
+/* #5625: a data install of more than 512 MB in PSP/GAME stopped every backup of the game, its
+   small saves included, and with it Restore, a replacing Add a save and Remove with saves. Now the
+   saves are backed up, and what doesn't fit is left out, named and never deleted. */
+static void test_saves_beside_a_big_install(void) {
+    StickFixture s;
+    PlayerApp *app;
+    char save[96], backup[NK_MAX_PATH], small[NK_MAX_PATH], kept[NK_MAX_PATH];
+    char error[NK_MAX_PATH * 2 + 512], expected[256];
+    static const char *const installed = "PSP/GAME/SVG05625INST/DATA.BIN";
+    static const char *const addon = "PSP/GAME/SVG05625ADD/ADD.BIN";
+    stick_fixture_make(&s, "SVG05625");
+    app = s.app;
+    snprintf(save, sizeof(save), "%s/DATA.BIN", s.own);
+    stick_test_file(s.paths.stick, addon, "small add-on");
+    stick_test_claim(&s.paths, "SVG05625", "PSP/GAME/SVG05625ADD");
+    stick_test_file(s.paths.stick, installed, "small install");
+    stick_test_claim(&s.paths, "SVG05625", "PSP/GAME/SVG05625INST");
+
+    /* What fits goes along, as before. */
+    assert(player_app_back_up_saves(app, 0, "20261223-110000", PLAYER_SAVE_BACKUP_MANUAL, small,
+                                    sizeof(small), error, sizeof(error)) == PLAYER_SAVES_DONE);
+    assert(error[0] == '\0' && stick_test_zip_text(small, installed, "small install"));
+
+    stick_test_big_file(s.paths.stick, installed);
+    snprintf(expected, sizeof(expected), NK_UI_STR(ADAPTER_SAVES_LEFT_OUT_FORMAT),
+             "PSP/GAME/SVG05625INST");
+    PlayerSavesResult result = player_app_back_up_saves(
+        app, 0, "20261223-110100", PLAYER_SAVE_BACKUP_MANUAL, backup, sizeof(backup), error,
+        sizeof(error));
+    if (result != PLAYER_SAVES_DONE) fprintf(stderr, "big install: %s\n", error);
+    assert(result == PLAYER_SAVES_DONE && strcmp(error, expected) == 0);
+    assert(stick_test_zip_text(backup, save, "own old"));
+    assert(stick_test_zip_text(backup, addon, "small add-on"));
+    assert(stick_test_zip_count(backup, "PSP/GAME/SVG05625INST") == 0u);
+
+    /* Restore puts the save back and leaves the install where it is. */
+    stick_test_file(s.paths.stick, save, "changed");
+    assert(player_app_restore_saves(app, 0, backup, "20261223-110200", kept, sizeof(kept), error,
+                                    sizeof(error)) == PLAYER_SAVES_DONE);
+    assert(stick_test_has_text(s.paths.stick, save, "own old"));
+    assert(!stick_test_missing(s.paths.stick, installed));
+    /* A backup that holds the install replaces it: the big one goes to Kept copies, whole. */
+    assert(player_app_restore_saves(app, 0, small, "20261223-110300", kept, sizeof(kept), error,
+                                    sizeof(error)) == PLAYER_SAVES_DONE);
+    assert(stick_test_has_text(s.paths.stick, installed, "small install"));
+    assert(!stick_test_missing(kept, installed));
+
+    /* Saves that are too big themselves: refused, naming the save and what to do. */
+    char big_save[96];
+    snprintf(big_save, sizeof(big_save), "%s/BIG.BIN", s.own_new);
+    stick_test_big_file(s.paths.stick, big_save);
+    assert(player_app_back_up_saves(app, 0, "20261223-110400", PLAYER_SAVE_BACKUP_MANUAL, backup,
+                                    sizeof(backup), error, sizeof(error)) == PLAYER_SAVES_FAILED);
+    player_saves_room_text(nk_platform_host_kind(), PLAYER_SAVES_TEXT_TOO_BIG, s.own_new, expected,
+                           sizeof(expected));
+    assert(strcmp(error, expected) == 0 && backup[0] == '\0');
+    assert(!player_app_remove_game_and_data(app, 0, PLAYER_REMOVE_ALSO_SAVES, error,
+                                            sizeof(error)));
+    assert(strstr(error, expected) != NULL && !stick_test_missing(s.paths.stick, big_save));
+    stick_test_file(s.paths.stick, big_save, "small again");
+
+    /* Remove with saves: what the backup holds goes, the big install stays and is named. */
+    stick_test_big_file(s.paths.stick, installed);
+    assert(player_app_remove_game_and_data(app, 0, PLAYER_REMOVE_ALSO_SAVES, error,
+                                           sizeof(error)));
+    assert(app->game_count == 1);
+    assert(stick_test_missing(s.paths.stick, s.own) && stick_test_missing(s.paths.stick, s.own_new));
+    assert(stick_test_missing(s.paths.stick, "PSP/GAME/SVG05625ADD"));
+    assert(!stick_test_missing(s.paths.stick, installed));
+    snprintf(expected, sizeof(expected), NK_UI_STR(REMOVE_SAVES_STICK_TOO_BIG_FORMAT),
+             "PSP/GAME/SVG05625INST");
+    assert(strstr(app->library_notice, expected) != NULL && strstr(error, expected) != NULL);
+    stick_fixture_free(&s);
+    printf("PASS: saves: a game with a big install is backed up, restored and removed\n");
+}
+
+/* `count` empty files in the folder `relative` of `root`, named from `first` on. */
+static void stick_test_many_files(const char *root, const char *relative, size_t first,
+                                  size_t count) {
+    char folder[NK_MAX_PATH * 3];
+    stick_test_path(folder, sizeof(folder), root, relative);
+    assert(nk_platform_mkdir_p(folder));
+    for (size_t i = first; i < first + count; ++i) {
+        char path[NK_MAX_PATH * 3 + 32];
+        snprintf(path, sizeof(path), "%s%cF%05lu", folder, nk_platform_path_separator(),
+                 (unsigned long)i);
+        FILE *file = nk_fopen_utf8(path, "wb");
+        assert(file && fclose(file) == 0);
+    }
+}
+
+/* The limit by files (#5625 review): an install of too many files beside the saves is left out as
+   one of too many bytes is. Two saves that fit alone but not together are not each called too big:
+   the message is about the saves together and names the largest. Failing before: it said that the
+   largest save, or on the old folder the save the limit fell in, "is too big for a backup". */
+static void test_saves_past_the_file_limit(void) {
+    StickFixture s;
+    RemovalFixture f;
+    PlayerApp *app;
+    char backup[NK_MAX_PATH], error[NK_MAX_PATH * 2 + 512], expected[256];
+    stick_fixture_make(&s, "SVF05625");
+    stick_test_many_files(s.paths.stick, s.own_new, 0u, NK_ZIP_MAX_ENTRIES * 5u / 8u);
+    stick_test_many_files(s.paths.stick, "PSP/GAME/SVF05625INST", 0u, NK_ZIP_MAX_ENTRIES / 2u);
+    stick_test_claim(&s.paths, "SVF05625", "PSP/GAME/SVF05625INST");
+    assert(player_app_back_up_saves(s.app, 0, "20261223-120000", PLAYER_SAVE_BACKUP_MANUAL, backup,
+                                    sizeof(backup), error, sizeof(error)) == PLAYER_SAVES_DONE);
+    player_saves_room_text(nk_platform_host_kind(), PLAYER_SAVES_TEXT_LEFT_OUT,
+                           "PSP/GAME/SVF05625INST", expected, sizeof(expected));
+    assert(strcmp(error, expected) == 0);
+    assert(stick_test_zip_count(backup, "PSP/GAME/SVF05625INST") == 0u);
+
+    stick_test_many_files(s.paths.stick, s.own, 0u, NK_ZIP_MAX_ENTRIES / 2u);
+    assert(player_app_back_up_saves(s.app, 0, "20261223-120100", PLAYER_SAVE_BACKUP_MANUAL, backup,
+                                    sizeof(backup), error, sizeof(error)) == PLAYER_SAVES_FAILED);
+    player_saves_room_text(nk_platform_host_kind(), PLAYER_SAVES_TEXT_TOO_BIG, s.own_new, expected,
+                           sizeof(expected));
+    assert(strcmp(error, expected) == 0);
+    assert(strstr(error, "This game's saves are too big for one backup") == error);
+    stick_fixture_free(&s);
+
+    /* The old per-game folder, used until the first move: no save is named. */
+    removal_fixture_make(&f, "SVO05625");
+    app = removal_test_app(&f, "SVO05625");
+    stick_test_many_files(f.saves, "PSP/SAVEDATA/SVO05625A", 0u, NK_ZIP_MAX_ENTRIES / 2u);
+    stick_test_many_files(f.saves, "PSP/SAVEDATA/SVO05625B", 0u, NK_ZIP_MAX_ENTRIES / 2u);
+    assert(player_app_back_up_saves(app, 0, "20261223-120200", PLAYER_SAVE_BACKUP_MANUAL, backup,
+                                    sizeof(backup), error, sizeof(error)) == PLAYER_SAVES_FAILED);
+    player_saves_room_text(nk_platform_host_kind(), PLAYER_SAVES_TEXT_TOO_BIG, NULL, expected,
+                           sizeof(expected));
+    assert(strstr(error, expected) != NULL && strstr(error, "SVO05625") == NULL);
+    /* There the backup holds the whole folder, so an install alone can fill it. */
+    {
+        char half[NK_MAX_PATH];
+        removal_test_path(half, sizeof(half), f.saves, "PSP/SAVEDATA/SVO05625B", NULL, NULL);
+        assert(nk_platform_remove_tree(half, NULL));
+        stick_test_many_files(f.saves, "PSP/GAME/SVO05625INST", 0u, NK_ZIP_MAX_ENTRIES);
+        assert(player_app_back_up_saves(app, 0, "20261223-120300", PLAYER_SAVE_BACKUP_MANUAL, backup,
+                                        sizeof(backup), error, sizeof(error)) == PLAYER_SAVES_FAILED);
+        assert(strstr(error, "saves and installed data are too big for one backup") != NULL);
+    }
+    assert(nk_platform_remove_tree(f.saves, NULL));
+    remove(app->library.library_path);
+    free(app);
+    printf("PASS: saves: past a backup's file limit, the install or the saves together\n");
+}
+
+/* #5716 review: on Android the stick is in the app's private storage, so no sentence asks for a
+   folder there to be deleted, moved or copied, and the drive is "this device". */
+static void test_saves_room_text_by_host(void) {
+    static const NkHostKind pcs[] = {NK_HOST_WINDOWS, NK_HOST_LINUX};
+    static const char *const steps[] = {"Delete", "delete", "Move", "copy", "drive", "yourself"};
+    char text[512];
+    for (int which = PLAYER_SAVES_TEXT_STICK_LOW; which <= PLAYER_SAVES_TEXT_STAYED; ++which) {
+        player_saves_room_text(NK_HOST_ANDROID, (PlayerSavesText)which, "WHAT", text,
+                               sizeof(text));
+        assert(strstr(text, "WHAT") != NULL);
+        for (size_t i = 0u; i < sizeof(steps) / sizeof(steps[0]); ++i) {
+            assert(strstr(text, steps[i]) == NULL);
+        }
+    }
+    player_saves_room_text(NK_HOST_ANDROID, PLAYER_SAVES_TEXT_TOO_BIG, NULL, text, sizeof(text));
+    assert(strcmp(text, NK_UI_STR(ADAPTER_SAVES_TOO_BIG_DEVICE)) == 0);
+    for (size_t i = 0u; i < sizeof(pcs) / sizeof(pcs[0]); ++i) {
+        player_saves_room_text(pcs[i], PLAYER_SAVES_TEXT_STICK_LOW, "1 MB", text, sizeof(text));
+        assert(strstr(text, "Delete folders on it") != NULL);
+        player_saves_room_text(pcs[i], PLAYER_SAVES_TEXT_DRIVE_LOW, "1 MB", text, sizeof(text));
+        assert(strstr(text, "Free up space on that drive") != NULL);
+        player_saves_room_text(pcs[i], PLAYER_SAVES_TEXT_TOO_BIG, "A", text, sizeof(text));
+        assert(strstr(text, "The largest is A. Move it") != NULL);
+        player_saves_room_text(pcs[i], PLAYER_SAVES_TEXT_LEFT_OUT, "A", text, sizeof(text));
+        assert(strstr(text, "copy it yourself: A.") != NULL);
+        player_saves_room_text(pcs[i], PLAYER_SAVES_TEXT_STAYED, "A", text, sizeof(text));
+        assert(strstr(text, "delete it there: A.") != NULL);
+    }
+    printf("PASS: saves: on Android no sentence asks for the stick's folders\n");
+}
+
 /* #3511: another game's own save stays even when there are no shared or unclaimed
    saves to report. Use a separate title for each case so its backups start empty. */
 static void test_remove_stick_notice(const char *disc, bool shared, bool unclaimed) {
@@ -16575,6 +16830,58 @@ static void test_saves_ready_stick_restore_stops_part_way(void) {
     printf("PASS: saves: a restore onto the shared stick that stops part way leaves each unit "
            "whole on the stick, or in Kept copies and the newest backup\n");
 }
+
+/* #5716: the Saves page tells how full the shared stick is, by the runtime's count, and with
+   little room left which folders are the largest. */
+static void test_saves_shared_stick_room(void) {
+    StickFixture s;
+    PlayerStickUsage usage;
+    const uint64_t cluster = NK_MEMSTICK_CLUSTER_BYTES, plenty = 1ull << 40;
+    stick_fixture_make(&s, "SVR05716");
+    /* From the fixture: the own save's two files, SHARED01, the other game's and the stray one. */
+    player_saves_test_stick_room(1ull << 31, plenty);
+    assert(player_app_stick_usage(&usage) && usage.readable);
+    assert(usage.used == 5u * cluster && usage.size == 1ull << 31 && !usage.low);
+    assert(usage.free_bytes == usage.size - usage.used && !usage.drive_limits);
+
+    /* A file one byte past a cluster takes two; a loose file counts and is no folder. */
+    char big[2 * NK_MEMSTICK_CLUSTER_BYTES + 2];
+    memset(big, 'x', sizeof(big) - 1u);
+    big[sizeof(big) - 1u] = '\0';
+    stick_test_file(s.paths.stick, "PSP/GAME/INSTALL/A/B/DATA.BIN", big);
+    stick_test_file(s.paths.stick, "MUSIC/A.BIN", "a");
+    stick_test_file(s.paths.stick, "MUSIC/SUB/B.BIN", "b");
+    stick_test_file(s.paths.stick, "LOOSE.BIN", big);
+    assert(player_app_stick_usage(&usage) && usage.used == (5u + 3u + 2u + 3u) * cluster);
+    assert(usage.largest_count == 3u);
+    assert(!strcmp(usage.largest[0].path, "PSP/GAME/INSTALL") &&
+           usage.largest[0].bytes == 3u * cluster);
+    for (size_t i = 1u; i < 3u; ++i) {
+        assert(usage.largest[i].bytes == 2u * cluster);
+        assert(!strcmp(usage.largest[i].path, "MUSIC") || !strcmp(usage.largest[i].path, s.own));
+    }
+
+    /* Little room: one byte less than the limit, by the stick and by its drive; then full. */
+    player_saves_test_stick_room(usage.used + PLAYER_STICK_LOW_BYTES, plenty);
+    assert(player_app_stick_usage(&usage) && !usage.low);
+    player_saves_test_stick_room(usage.used + PLAYER_STICK_LOW_BYTES - 1u, plenty);
+    assert(player_app_stick_usage(&usage) && usage.low && !usage.drive_limits);
+    player_saves_test_stick_room(1ull << 31, PLAYER_STICK_LOW_BYTES - 1u);
+    assert(player_app_stick_usage(&usage) && usage.low && usage.drive_limits &&
+           usage.free_bytes == PLAYER_STICK_LOW_BYTES - 1u);
+    player_saves_test_stick_room(cluster, plenty);
+    assert(player_app_stick_usage(&usage) && usage.low && usage.free_bytes == 0u);
+
+    /* The real size is the one the runtime refuses a write past. */
+    player_saves_test_stick_room(0u, 0u);
+    assert(player_app_stick_usage(&usage) &&
+           usage.size == (uint64_t)NK_MEMSTICK_CLUSTERS * NK_MEMSTICK_CLUSTER_BYTES);
+    assert(usage.size == 32ull << 30);   /* #5615: not the 2 GB a game is shown */
+    stick_fixture_free(&s);
+    assert(!player_app_stick_usage(&usage));
+    printf("PASS: saves: how full the shared stick is, and its largest folders\n");
+}
+
 #endif /* NK_SAVES_TEST_SEAMS */
 
 /* Audit 2026-11-17: Remove game and data listed one enhanced build, the timing
@@ -33250,12 +33557,26 @@ static void test_automatic_launch_save_backups_shared_stick(const char *self) {
     assert(saves_test_entries_containing(backups, "-before-launch") == 2u);
     puts("AUTO_SAVE_BACKUP shared stick: unchanged units and another game's change PASS");
 
+    /* #5625: a data install the game made, however it changes, never makes or fills a snapshot. */
+    stick_test_file(paths.stick, "PSP/GAME/AUTOINST/DATA.BIN", "installed from the disc");
+    stick_test_claim(&paths, entry.disc_id, "PSP/GAME/AUTOINST");
+    {
+        PlayerSaveUnitSummary units;
+        (void)player_app_list_save_units(app, index, NULL, 0u, &units);
+        assert(units.unit_count == 2u);
+    }
+    saves_test_launch(app, paths.stick);
+    assert(!app->save_backup_failed);
+    assert(saves_test_entries_containing(backups, "-before-launch") == 2u);
+    puts("AUTO_SAVE_BACKUP shared stick: a data install makes no snapshot PASS");
+
     /* A changed unit again makes one, and the snapshot restores through the Saves page. */
     stick_test_file(paths.stick, own_file, "third");
     saves_test_launch(app, paths.stick);
     assert(!app->save_backup_failed);
     assert(saves_test_entries_containing(backups, "-before-launch") == 3u);
     assert(player_app_list_save_backups(app, index, list, 4, NULL) == 3u);
+    assert(stick_test_zip_count(list[0].path, "PSP/GAME") == 0u);
     stick_test_file(paths.stick, own_file, "after the launch");
     char kept[NK_MAX_PATH], error[384];
     assert(player_app_restore_saves(app, index, list[0].path, "20260101-000003", kept,
@@ -33309,6 +33630,43 @@ static void test_automatic_launch_save_backups_shared_stick(const char *self) {
         free(record);
         assert(player_app_saves_place(NULL) == PLAYER_SAVES_SHARED_STICK);
         puts("AUTO_SAVE_BACKUP shared stick: a refused layout record fails visibly PASS");
+    }
+
+    /* #5625 review: a homebrew program keeps its saves in its PSP/GAME folder, so the backup
+       before play takes that folder, and one it can't hold is a failed backup the library shows,
+       not a line in the log alone. */
+    {
+        static const char *const program = "PSP/GAME/AUTOHB";
+        static const char *const program_save = "PSP/GAME/AUTOHB/SAVE.DAT";
+        char joined[1024];
+        snprintf(app->games[index].disc_id, sizeof(app->games[index].disc_id), "XAUT05625");
+        snprintf(app->games[index].title_id, sizeof(app->games[index].title_id),
+                 "experimental-xaut05625");
+        app->games[index].is_experimental = true;
+        removal_test_path(data, sizeof(data), scratch, "data", NULL, NULL);
+        assert(nk_platform_mkdir_p(data));
+        write_experimental_profile_fixture(scratch, "XAUT05625", "experimental-xaut05625",
+                                           "EBOOT.BIN", FIXTURE_SHA256);
+        write_runtime_package_fixture_with_source_media(
+            scratch, "XAUT05625", "experimental-xaut05625", SR_CPUSTATE_ABI_VERSION,
+            "experimental-xaut05625.exe", FIXTURE_SHA256, self, source);
+        assert(player_app_save_backup_folder(&app->games[index], backups, sizeof(backups)));
+        stick_test_file(paths.stick, program_save, "homebrew save");
+        stick_test_claim(&paths, "XAUT05625", program);
+        saves_test_launch(app, paths.stick);
+        assert(!app->save_backup_failed);
+        assert(player_app_list_save_backups(app, index, list, 4, NULL) == 1u);
+        assert(stick_test_zip_text(list[0].path, program_save, "homebrew save"));
+
+        stick_test_many_files(paths.stick, program, 0u, NK_ZIP_MAX_ENTRIES);
+        size_t left_out_before = dev_log_count(app, "SAVE_BACKUP_LEFT_OUT");
+        saves_test_launch(app, paths.stick);
+        assert(app->save_backup_failed);
+        assert(dev_log_count(app, "SAVE_BACKUP_LEFT_OUT") == left_out_before + 1u);
+        assert(dev_log_contains(app, program));
+        player_app_library_notices_join(app, joined, sizeof(joined));
+        assert(strstr(joined, NK_UI_STR(ADAPTER_SAVE_BACKUP_FAILED)) != NULL);
+        puts("AUTO_SAVE_BACKUP shared stick: a homebrew folder, and one too big, PASS");
     }
 
     restore_environment_value("SR_MEMSTICK", old_memstick_env, had_memstick_env);
@@ -33868,6 +34226,10 @@ int main(int argc, char **argv) {
     test_saves_change_nothing_without_a_whole_backup();
 #endif
     test_saves_on_a_ready_shared_stick();
+    test_saves_restore_keeps_each_date();
+    test_saves_beside_a_big_install();
+    test_saves_past_the_file_limit();
+    test_saves_room_text_by_host();
     test_remove_stick_notice("SVS03511", true, false);
     test_remove_stick_notice("SVU03511", false, true);
     test_remove_stick_notice("SVZ03511", false, false);
@@ -33877,6 +34239,7 @@ int main(int argc, char **argv) {
 #if defined(NK_SAVES_TEST_SEAMS)
     test_saves_interrupted_swaps();
     test_saves_ready_stick_restore_stops_part_way();
+    test_saves_shared_stick_room();
 #endif
     test_older_saves_after_move();
     test_older_saves_more_text();

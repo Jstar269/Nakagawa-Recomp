@@ -370,6 +370,8 @@ struct PlayerUiNk {
     size_t saves_unit_count;
     size_t saves_units_more;
     char saves_units_note[160];
+    char saves_stick_usage[128];
+    char saves_stick_low[PLAYER_STICK_LARGEST_CAP * (NK_MAX_PATH + 40u) + 256u];
     char saves_units_problem[NK_MAX_PATH * 2 + 128]; /* holds a whole recovery path */
     char saves_kept_text[PLAYER_UI_SAVES_UNIT_CAP][NK_MAX_PATH]; /* the first move's kept copies */
     const char *saves_kept[PLAYER_UI_SAVES_UNIT_CAP];
@@ -3170,6 +3172,43 @@ static void player_ui_saves_bytes(char *out, size_t cap, uint64_t bytes) {
     }
 }
 
+/* The shared stick's room (#5716). It walks the whole stick, so it is read when the card opens
+   and after an action that changed the stick, not when only the backups or their page did. */
+static void player_ui_saves_reload_stick(PlayerUiNk *player) {
+    PlayerStickUsage usage;
+    char used[24], size[24], room[24];
+    char *low = player->saves_stick_low;
+    const size_t cap = sizeof(player->saves_stick_low);
+    player->saves_stick_usage[0] = '\0';
+    low[0] = '\0';
+    if (!player_app_stick_usage(&usage)) return;
+    if (!usage.readable) {
+        (void)snprintf(player->saves_stick_usage, sizeof(player->saves_stick_usage), "%s",
+                       NK_UI_STR(REMOVE_SAVES_STICK_UNREADABLE));
+        return;
+    }
+    player_ui_saves_bytes(used, sizeof(used), usage.used);
+    player_ui_saves_bytes(size, sizeof(size), usage.size);
+    (void)snprintf(player->saves_stick_usage, sizeof(player->saves_stick_usage),
+                   NK_UI_STR(REMOVE_SAVES_STICK_USAGE_FORMAT), used, size);
+    if (!usage.low) return;
+    player_ui_saves_bytes(room, sizeof(room), usage.free_bytes);
+    player_saves_room_text(nk_platform_host_kind(),
+                           usage.drive_limits ? PLAYER_SAVES_TEXT_DRIVE_LOW
+                                              : PLAYER_SAVES_TEXT_STICK_LOW, room, low, cap);
+    for (size_t i = 0u; i < usage.largest_count; ++i) {
+        size_t at = strlen(low);
+        player_ui_saves_bytes(size, sizeof(size), usage.largest[i].bytes);
+        (void)snprintf(low + at, cap - at, NK_UI_STR(REMOVE_SAVES_STICK_LARGEST_ITEM_FORMAT),
+                       i == 0u ? NK_UI_STR(REMOVE_SAVES_STICK_LARGEST) : ", ",
+                       usage.largest[i].path, size);
+    }
+    if (usage.largest_count > 0u) {
+        size_t at = strlen(low);
+        (void)snprintf(low + at, cap - at, ".");
+    }
+}
+
 static void player_ui_saves_reload(PlayerUiNk *player, const PlayerApp *app, int index) {
     static const char *const kinds[PLAYER_SAVE_BACKUP_KIND_COUNT] = {
         NK_UI_STR(ADAPTER_SAVES_BACKUP_REGULAR), NK_UI_STR(ADAPTER_SAVES_BACKUP_BEFORE_RESTORE),
@@ -3437,6 +3476,7 @@ static void player_ui_open_saves(PlayerUiNk *player, const PlayerApp *app, int i
     player->saves_status[0] = '\0';
     player->saves_status_kind = PLAYER_UI_NOTE_NEUTRAL;
     player_ui_saves_reload(player, app, index);
+    player_ui_saves_reload_stick(player);
     player->saves_focus = player_ui_saves_initial_focus(player);
 }
 
@@ -3672,6 +3712,7 @@ static void player_ui_saves_add(PlayerUiNk *player, PlayerApp *app, int index,
     if (result == PLAYER_SAVES_DONE) {
         player->saves_first = 0u;
         player_ui_saves_reload(player, app, index);
+        player_ui_saves_reload_stick(player);
         (void)snprintf(text, sizeof(text), NK_UI_STR(ADAPTER_SAVES_ADD_RESULT),
                        replace ? NK_UI_STR(ADAPTER_SAVES_REPLACED) : NK_UI_STR(ADAPTER_SAVES_ADDED), added,
                        !replace ? ""
@@ -3702,6 +3743,7 @@ static void player_ui_saves_bring_in(PlayerUiNk *player, PlayerApp *app, int ind
     /* A save brought in is no longer one the library marks (#4585). */
     if (result == NK_MEMSTICK_COLLISION_COPIED) player_app_check_older_saves(app, false);
     player_ui_saves_reload(player, app, index);
+    player_ui_saves_reload_stick(player);
     player->saves_focus = player_ui_saves_initial_focus(player);
     if (result == NK_MEMSTICK_COLLISION_COPIED) {
         if (selected.decision == NK_MEMSTICK_PLAN_KEEP)
@@ -3760,8 +3802,10 @@ static void player_ui_saves_op(PlayerUiNk *player, PlayerApp *app, int index, un
         player->saves_first = 0u;
         player_ui_saves_reload(player, app, index);
         if (result == PLAYER_SAVES_DONE) {
-            player_ui_saves_status(player, PLAYER_UI_NOTE_DONE,
-                                   NK_UI_STR(ADAPTER_SAVES_BACKUP_SUCCESS));
+            (void)snprintf(text, sizeof(text), "%s%s%s", NK_UI_STR(ADAPTER_SAVES_BACKUP_SUCCESS),
+                           error[0] != '\0' ? " " : "", error);
+            player_ui_saves_status(player, error[0] != '\0' ? PLAYER_UI_NOTE_WARNING
+                                                             : PLAYER_UI_NOTE_DONE, text);
         } else if (result == PLAYER_SAVES_NOTHING) {
             player_ui_saves_status(player, PLAYER_UI_NOTE_NEUTRAL,
                                    NK_UI_STR(ADAPTER_SAVES_NONE_TO_BACK_UP));
@@ -3823,6 +3867,7 @@ static void player_ui_saves_op(PlayerUiNk *player, PlayerApp *app, int index, un
                                           sizeof(error));
         player->saves_first = 0u;
         player_ui_saves_reload(player, app, index);
+        player_ui_saves_reload_stick(player);
         if (result == PLAYER_SAVES_DONE) {
             (void)snprintf(text, sizeof(text),
                            NK_UI_STR(ADAPTER_SAVES_RESTORE_RESULT), when,
@@ -6917,6 +6962,8 @@ bool player_ui_nk_render(PlayerUiNk *player, PlayerApp *app,
                 model.unit_count = player->saves_unit_count;
                 model.units_more = player->saves_units_more;
                 model.units_note = player->saves_units_note;
+                model.stick_usage = player->saves_stick_usage;
+                model.stick_low = player->saves_stick_low;
                 model.kept = player->saves_kept;
                 model.kept_count = player->saves_kept_count;
                 model.kept_more = player->saves_kept_more;
