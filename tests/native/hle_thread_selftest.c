@@ -55194,8 +55194,8 @@ static void test_at3_set_data_delay_2048_1096(void) {
  * Set calls take, and the end sample sceAtracGetSoundSample then gives. The tracks have that file's frame
  * counts and synthetic frames; no game data. */
 static void test_atrac_fact_fit_3703(void) {
-    enum { TRACK = 0x08100000u, OUT = 0x08004100u, HALFWAY = 0x0fae370eu, BAD_PARAMS = 0x80630008u,
-           NO_DATA = 0x80630010u, FACT_END = 68u };
+    enum { TRACK = 0x08100000u, OUT_PTR = 0x08004100u, HALFWAY = 0x0fae370eu, BAD_PARAMS = 0x80630008u,
+           NO_TRACK_DATA = 0x80630010u, FACT_END = 68u };
     static const uint32_t offsets[2][6] = {{0u, 1u, 0x200u, 0x400u, 0x500u, 0x1000u},
                                            {0u, 1u, 0x400u, 0x800u, 0x900u, 0x1000u}};
     reset_fixture();
@@ -55220,9 +55220,9 @@ static void test_atrac_fact_fit_3703(void) {
                         ok = ok && id == BAD_PARAMS;
                     } else {
                         ok = ok && id < 8u &&
-                             td24b_dispatch4(NID_SCE_ATRAC_GET_SOUND_SAMPLE, id, OUT, OUT + 4u, OUT + 8u) == 0u &&
-                             MEM_R32(OUT) == limit - 1u && MEM_R32(OUT + 4u) == 0xffffffffu &&
-                             MEM_R32(OUT + 8u) == 0xffffffffu;
+                             td24b_dispatch4(NID_SCE_ATRAC_GET_SOUND_SAMPLE, id, OUT_PTR, OUT_PTR + 4u, OUT_PTR + 8u) == 0u &&
+                             MEM_R32(OUT_PTR) == limit - 1u && MEM_R32(OUT_PTR + 4u) == 0xffffffffu &&
+                             MEM_R32(OUT_PTR + 8u) == 0xffffffffu;
                     }
                     if (id < 8u) (void)td24b_dispatch4(NID_SCE_ATRAC_RELEASE_ID, id, 0u, 0u, 0u);
                 }
@@ -55250,9 +55250,9 @@ static void test_atrac_fact_fit_3703(void) {
         if (id < 8u) (void)td24b_dispatch4(NID_SCE_ATRAC_RELEASE_ID, id, 0u, 0u, 0u);
     }
     const uint32_t empty = td24b_dispatch4(NID_SCE_ATRAC_GET_ID, ATRAC_CODEC_AT3PLUS, 0u, 0u, 0u);
-    MEM_W32(OUT, 0xdeadbeefu);
-    expect(empty == 0u && td24b_dispatch4(NID_SCE_ATRAC_GET_SOUND_SAMPLE, empty, OUT, OUT, OUT) == NO_DATA &&
-               MEM_R32(OUT) == 0xdeadbeefu,
+    MEM_W32(OUT_PTR, 0xdeadbeefu);
+    expect(empty == 0u && td24b_dispatch4(NID_SCE_ATRAC_GET_SOUND_SAMPLE, empty, OUT_PTR, OUT_PTR, OUT_PTR) == NO_TRACK_DATA &&
+               MEM_R32(OUT_PTR) == 0xdeadbeefu,
            "sceAtracGetSoundSample on an ID with no track returns 0x80630010 and writes nothing");
     if (empty < 8u) (void)td24b_dispatch4(NID_SCE_ATRAC_RELEASE_ID, empty, 0u, 0u, 0u);
 }
