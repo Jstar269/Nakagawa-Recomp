@@ -4231,8 +4231,10 @@ static void settings_dialog(NkUi *ui, const PlayerUiSettingsModel *model, float 
         if (cache == NULL) break;
         total_rows = cache->row_count;
         end = cache->total_height > box_h ? cache->total_height - box_h : 0.0f;
-        if (nk_ui_scroll_state(ui, doc_box_id, &scroll)) offset = scroll.offset;
+        const bool known = nk_ui_scroll_state(ui, doc_box_id, &scroll);
+        if (known) offset = scroll.offset;
         while (nk_ui_take_event(ui, NK_UI_EV_PAGE, &page_dir)) {
+            if (!known) continue; /* pressed before the document showed: it opens at its start */
             offset += page_dir == NK_UI_DIR_RIGHT ? box_h - line_h : line_h - box_h;
             if (offset > end) offset = end;
             if (offset < 0.0f) offset = 0.0f;

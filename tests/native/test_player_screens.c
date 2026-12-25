@@ -7298,6 +7298,72 @@ static void test_controller_back_prompt(void) {
     }
 }
 
+/* A Page key or a pad's trigger pressed before a page is first laid out does nothing there
+   (#6001): the press can come between the frame that opens the page and the page's own first
+   one. A licence document opens at its first line and the developer log at its newest, each
+   for both keys. The next press scrolls as ever.
+
+   Failing before: Page Down opened the document 442 px down, a whole page, and Page Up opened
+   the log a page above its newest line, where it stopped following new ones. */
+static const NkUiDrawList *early_page_frame(NkUi *ui, bool log, const PlayerUiSettingsModel *doc) {
+    nk_ui_begin(ui, 0.0);
+    if (log) (void)draw_flow_case(ui, FLOW_DEVLOG);
+    else (void)player_ui_screen_settings(ui, doc);
+    return end_frame(ui);
+}
+
+static void test_page_key_before_a_document_or_the_log_shows(void) {
+    static char text[400][48];
+    static const char *lines[400];
+    PlayerUiSettingsModel doc;
+    for (size_t i = 0u; i < sizeof(lines) / sizeof(lines[0]); ++i) {
+        (void)snprintf(text[i], sizeof(text[i]), "Synthetic document line %zu.", i);
+        lines[i] = text[i];
+    }
+    memset(&doc, 0, sizeof(doc));
+    doc.page = PLAYER_UI_SETTINGS_PAGE_LICENSE_DOC;
+    doc.license_doc_kind = PLAYER_UI_LICENSE_DOC_LICENSE;
+    doc.license_doc_lines = lines;
+    doc.license_doc_line_count = sizeof(lines) / sizeof(lines[0]);
+    doc.logical_width = 1280.0f;
+    doc.logical_height = 800.0f;
+    for (int c = 0; c < 4; ++c) {
+        const bool log = (c & 1) != 0;
+        const bool down = (c & 2) != 0;
+        const NkUiId box = log ? NK_UI_ID(NK_UI_ID_SCREEN_DEVELOPER_LOG, 0x000022u)
+                               : NK_UI_ID(NK_UI_ID_SCREEN_SETTINGS, 0x002001u);
+        NkUi *ui = NULL;
+        NkUiScrollState state;
+        NkUiEvent page;
+        float opened;
+        memset(&state, 0, sizeof(state));
+        memset(&page, 0, sizeof(page));
+        page.type = NK_UI_EV_PAGE;
+        page.down = true;
+        page.dir = down ? NK_UI_DIR_RIGHT : NK_UI_DIR_LEFT;
+        (void)flow_case_layout(FLOW_SETTINGS_ONLINE_PLAY, 1280, 800, &ui);
+        CHECK(ui != NULL && !nk_ui_scroll_state(ui, box, &state), "the page is not laid out yet");
+        if (ui == NULL) continue;
+        nk_ui_push_event(ui, &page);
+        for (int frame = 0; frame < 3; ++frame) (void)early_page_frame(ui, log, &doc);
+        CHECK(nk_ui_scroll_state(ui, box, &state) && state.max_offset > 1000.0f,
+              "the page scrolls");
+        opened = log ? state.max_offset : 0.0f;
+        if (fabsf(state.offset - opened) >= 0.5f) {
+            fprintf(stderr, "  %s, Page %s: offset %.1f of %.1f\n", log ? "log" : "document",
+                    down ? "Down" : "Up", (double)state.offset, (double)state.max_offset);
+        }
+        CHECK(fabsf(state.offset - opened) < 0.5f,
+              "a Page key pressed before a page shows leaves it where it opens");
+        page.dir = log ? NK_UI_DIR_LEFT : NK_UI_DIR_RIGHT;
+        nk_ui_push_event(ui, &page);
+        for (int frame = 0; frame < 2; ++frame) (void)early_page_frame(ui, log, &doc);
+        CHECK(nk_ui_scroll_state(ui, box, &state) && fabsf(state.offset - opened) > 300.0f,
+              "the next Page key scrolls it a page");
+        nk_ui_destroy(ui);
+    }
+}
+
 static void test_controller_and_developer_log_pages(void) {
     static char dump[CASE_DUMP_CAP];
     static const struct { FlowCase which; NkUiId id; PlayerUiControllerOp op; const char *what; }
@@ -22901,6 +22967,7 @@ int main(int argc, char **argv) {
     test_accessibility_settings_reach_the_design_system();
     test_controller_back_prompt();
     test_controller_and_developer_log_pages();
+    test_page_key_before_a_document_or_the_log_shows();
     test_controller_keyboard_page();
     test_controller_mouse_aim();
     test_build_cache_up_down_reach_every_control();
