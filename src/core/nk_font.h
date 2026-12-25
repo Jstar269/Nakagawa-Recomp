@@ -270,13 +270,15 @@ bool nk_font_check_named_file(const char *folder, const char *name, NkFontImport
 bool nk_font_is_psp_font_filename(const char *name);
 
 /* Remove the imported font for each slot with remove[slot] set. Deletes only the cache's slot
- * files. A slot's manifest entry is dropped once its file is gone, deleted now or already
- * absent; a file that cannot be deleted keeps its entry, and the other named slots are still
- * processed. The manifest is rewritten only when an entry was dropped, and removed when no
- * entry is left. Returns the number of slot files removed. Returns -1 with out_error when a
- * named file could not be deleted or the manifest could not be rewritten or removed; out_error
- * then names each file that stayed and the manifest problem, and gives the count of files that
- * were removed when there were any. */
+ * files, and an empty folder that has the name of one. The manifest stops naming the slots first,
+ * and is removed when no entry is left; when that fails, nothing is removed. A file that then
+ * cannot be deleted gets its entry back, and the other named slots are still processed. When
+ * every entry is back, the manifest has the bytes it had. Returns the number of slot files
+ * removed. Returns -1 with out_error when a named file could not be deleted or the manifest could
+ * not be rewritten or removed; out_error then gives the count of files that were removed when
+ * there were any, what to do about a folder, the manifest problem, and each file that stayed, in
+ * that order. A manifest that is there and cannot be read stops a call that
+ * does not name every slot, before it removes anything; a damaged one is removed. */
 #ifdef NK_PLAYER_STATE_TEST_SEAMS
 /* Observe the import with its manifest snapshot and transaction lock held. */
 void nk_font_test_on_manifest_read(void (*hook)(void *), void *ctx);
