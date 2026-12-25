@@ -8380,6 +8380,626 @@ static void test_fast_forward_paces_the_guest_clock(void) {
     g_ace_on = ace_was;
 }
 
+/* ---- the pace on a screen near 60 Hz (#5856, #4298) ------------------------------------------
+ * A made-up screen on the test clock: it refreshes every period_ns, shows the next picture of a
+ * FIFO queue at each refresh and has room for two waiting ones, or as many as screen.room says. It can
+ * hold each picture for hold_ns first (a compositor, or a GPU still at work); a held picture keeps
+ * its place in the queue. One that finds no room is dropped, as a present that never waits is. The game hands a picture over up to 1.5 ms after each
+ * VBLANK, and each one's time on the screen is noticed up to 0.3 ms late. */
+typedef struct {
+    double   period_ns, next_ns;
+    double   variable_min_ns;       /* above 0: a picture is shown when it comes, this far apart */
+    double   hold_ns;               /* a picture is ready for a refresh this long after it came */
+    uint64_t queue[4];              /* when each waiting picture was handed over */
+    unsigned waiting, steps;        /* steps: refreshes one picture should stay */
+    unsigned stayed;                /* refreshes of the picture on the screen so far */
+    unsigned uneven, dropped;       /* pictures that stayed longer or shorter; not shown */
+    int      counting;
+    SrScreen screen;
+    SrShown  shown[32];
+    unsigned shown_n;
+    uint32_t rng;
+    double   audio_rate;
+    double   slow_ns;               /* the next picture shown is ready this much later, once */
+    uint64_t late_ns;               /* the next picture comes this much later, once */
+    unsigned every, vblank;         /* every above 1: a new picture at every so many VBLANKs */
+    double   waited_ns;             /* from hand-over to screen, summed over waited_n pictures */
+    unsigned waited_n;
+} FakeScreen;
+static FakeScreen g_screen;
+
+static uint64_t screen_random(uint64_t below) {
+    g_screen.rng = g_screen.rng * 1664525u + 1013904223u;
+    return (uint64_t)(g_screen.rng >> 8) % below;
+}
+
+static void screen_put(uint64_t queued, double shown) {
+    if (g_screen.shown_n < 32u)
+        g_screen.shown[g_screen.shown_n++] = (SrShown){ queued, (uint64_t)shown + screen_random(300000u) };
+}
+
+static void screen_run_to(uint64_t now) {
+    if (g_screen.variable_min_ns > 0.0) return;
+    for (; g_screen.next_ns <= (double)now; g_screen.next_ns += g_screen.period_ns) {
+        if (!g_screen.waiting || (double)g_screen.queue[0] + g_screen.hold_ns + g_screen.slow_ns > g_screen.next_ns) {
+            g_screen.stayed++;
+            continue;
+        }
+        if (g_screen.counting && g_screen.stayed != g_screen.steps) g_screen.uneven++;
+        g_screen.stayed = 1u;
+        screen_put(g_screen.queue[0], g_screen.next_ns);
+        g_screen.waited_ns += g_screen.next_ns - (double)g_screen.queue[0];
+        g_screen.waited_n++;
+        g_screen.slow_ns = 0.0;
+        g_screen.waiting--;
+        memmove(g_screen.queue, g_screen.queue + 1, g_screen.waiting * sizeof(g_screen.queue[0]));
+    }
+}
+
+static void screen_present(uint64_t now) {
+    screen_run_to(now);
+    if (g_screen.variable_min_ns > 0.0) {
+        const double at = (double)now > g_screen.next_ns ? (double)now : g_screen.next_ns;
+        screen_put(now, at);
+        g_screen.next_ns = at + g_screen.variable_min_ns;
+    } else if (g_screen.waiting < g_screen.screen.room) {
+        g_screen.queue[g_screen.waiting++] = now;
+    } else if (g_screen.counting) {
+        g_screen.dropped++;
+    }
+}
+
+static unsigned screen_take(SrShown *out, unsigned cap, SrScreen *screen) {
+    const unsigned n = g_screen.shown_n < cap ? g_screen.shown_n : cap;
+    memcpy(out, g_screen.shown, n * sizeof(*out));
+    g_screen.shown_n -= n;
+    memmove(g_screen.shown, g_screen.shown + n, g_screen.shown_n * sizeof(*out));
+    *screen = g_screen.screen;
+    return n;
+}
+
+static void screen_audio_rate(double rate) { g_screen.audio_rate = rate; }
+
+static double g_queue_frames, g_queue_min, g_queue_max;   /* a sound queue in and out by the clocks */
+
+/* `seconds` of guest time, one VBLANK and one picture at a time. */
+static void screen_play(unsigned seconds) {
+    const uint64_t end = s_vtime_us + (uint64_t)seconds * 1000000u;
+    while (s_vtime_us < end) {
+        const uint64_t host = g_test_host_ns, guest = s_vtime_us;
+        const uint64_t due = s_vbl_next_us;
+        vblank_pace();
+        /* After a picture that is late by more than a period the pacer catches up without a wait. */
+        if (s_ff_speed == 1u && g_test_host_ns != host && s_vtime_us < due) expect(0, "screen: every wait reaches its VBLANK");
+        s_pending_vblanks = 0u;
+        g_test_host_ns += screen_random(1500000u) + g_screen.late_ns;
+        g_screen.late_ns = 0u;
+        if (g_screen.every < 2u || g_screen.vblank++ % g_screen.every == 0u) screen_present(g_test_host_ns);
+        vtime_refresh();
+        /* The rate as the output keeps it, in whole Hz (audio_sdl3.c). */
+        const double hz = (double)(int)(g_screen.audio_rate * 44100.0 + 0.5);
+        g_queue_frames += (double)(s_vtime_us - guest) * 44100.0 / 1e6 -
+                          (double)(g_test_host_ns - host) * hz / 1e9;
+        if (g_queue_frames < g_queue_min) g_queue_min = g_queue_frames;
+        if (g_queue_frames > g_queue_max) g_queue_max = g_queue_frames;
+    }
+}
+
+static SrPauseHost g_screen_host;
+
+static void screen_begin(double hz, double named_hz, unsigned steps, double phase, int ace) {
+    reset_sched();
+    ff_reset();
+    begin_clock_fixture(1, 1000000u);
+    s_clock_epoch_ns = s_vbl_next_ns = g_test_host_ns;
+    s_det_clock = 0;
+    s_pace_period3 = PACE_PSP_PERIOD3;
+    s_pace_follows = 0;
+    memset(&s_screen, 0, sizeof(s_screen));
+    memset(&g_screen, 0, sizeof(g_screen));
+    g_screen.period_ns = 1e9 / hz;
+    g_screen.next_ns = (double)g_test_host_ns + phase * g_screen.period_ns;
+    g_screen.steps = steps;
+    g_screen.rng = 0x5856u;
+    g_screen.audio_rate = 1.0;
+    g_screen.screen = (SrScreen){ (uint64_t)(1e9 / named_hz), 1u, 2u };
+    g_screen_host = (SrPauseHost){ .take_shown = screen_take, .audio_rate = screen_audio_rate };
+    sr_sched_pause_host = &g_screen_host;
+    g_queue_frames = g_queue_min = g_queue_max = 0.0;
+    g_ace_on = ace;
+}
+
+static void screen_end(int ace_was) {
+    sr_sched_pause_host = NULL;
+    s_pace_period3 = PACE_PSP_PERIOD3;
+    s_pace_follows = 0;
+    memset(&s_screen, 0, sizeof(s_screen));
+    ff_reset();
+    s_host_ns_fn = NULL;
+    g_ace_on = ace_was;
+}
+
+/* Ten minutes on each screen, the first 20 seconds of them not counted, wherever the first refresh
+ * falls. A followed screen shows every picture for the same number of refreshes and the sound queue
+ * stays level; at the PSP's rate, as in an Authentic run, about 35 pictures of a 60 Hz screen stay
+ * twice as long.
+ * MUTANT: return PACE_PSP_PERIOD3 from screen_pace_period3 -- 35 uneven pictures at 60 Hz.
+ * MUTANT: leave m->lean at 0 -- thousands of uneven pictures at 120 Hz in one phase of the four. */
+static void test_pace_follows_a_screen_near_the_psps_rate(void) {
+    static const struct { double hz, named; unsigned steps; int ace, follows; } cases[] = {
+        { 60.0, 60.0, 1, 1, 1 },     { 120.0, 120.0, 2, 1, 1 },   { 240.0, 240.0, 4, 1, 1 },
+        { 59.99, 60.0, 1, 1, 1 },    { 60.0, 59.94, 1, 1, 1 },    { 119.95, 120.0, 2, 1, 1 },
+        { 59.0, 59.0, 1, 1, 0 },     { 61.0, 61.0, 1, 1, 0 },     { 144.0, 144.0, 2, 1, 0 },
+        { 60000.0 / 1001.0, 60.0, 1, 1, 0 }, { 60.0, 60.0, 1, 0, 0 },
+    };
+    const int ace_was = g_ace_on;
+    for (size_t i = 0; i < sizeof cases / sizeof cases[0]; i++) {
+        for (unsigned p = 0; p < 4u; p++) {
+            char what[160];
+            screen_begin(cases[i].hz, cases[i].named, cases[i].steps, (double)p / 4.0 + 0.01, cases[i].ace);
+            screen_play(20u);
+            g_screen.counting = 1;
+            const uint64_t host = g_test_host_ns, guest = s_vtime_us;
+            g_queue_min = g_queue_max = g_queue_frames;
+            screen_play(600u);
+            const double rate = (double)(s_vtime_us - guest) * 1000.0 / (double)(g_test_host_ns - host);
+            const double want = cases[i].follows
+                ? cases[i].hz / cases[i].steps / (60000.0 / 1001.0) : 1.0;
+            snprintf(what, sizeof what, "screen %.2f Hz (ace %d, phase %u): %u uneven, %u dropped, rate %.7f "
+                     "(want %.7f), sound queue %.0f to %.0f", cases[i].hz, cases[i].ace, p, g_screen.uneven,
+                     g_screen.dropped, rate, want, g_queue_min, g_queue_max);
+            printf("%s\n", what);
+            expect(rate > want - 0.00002 && rate < want + 0.00002, what);
+            expect(g_queue_max - g_queue_min < 1000.0, what);
+            if (cases[i].follows) expect(g_screen.uneven == 0u && g_screen.dropped == 0u, what);
+            else expect(s_pace_period3 == PACE_PSP_PERIOD3 && !s_pace_follows && pace_ns() == g_test_host_ns, what);
+            if (!cases[i].ace) expect(g_screen.uneven >= 33u, what);
+        }
+    }
+    screen_end(ace_was);
+}
+
+/* What ends the pace that follows the screen, each without a jump of guest time: another screen, no
+ * screen to pace by (VSync off, a recording), fast forward, a room, a rate that turns variable. A
+ * pause and the host times other code asks for stay exact while it is followed. */
+static void test_pace_leaves_the_screen_without_a_jump(void) {
+    const int ace_was = g_ace_on;
+    pause_test_set_env("SR_ADHOC_ENABLED", NULL);
+    screen_begin(60.0, 60.0, 1u, 0.3, 1);
+    screen_play(3u);
+    expect(!s_pace_follows, "screen: the PSP's rate until the screen is measured");
+    screen_play(60u);
+    expect(s_pace_follows && g_screen.audio_rate > 1.0005,
+           "screen: a 60 Hz screen is followed, and the sound with it");
+    expect(sched_vblank_period_ns() == s_pace_period3 / 3u, "screen: the presenter's and the pad's period");
+
+    /* A wait for guest time ends at it, not before and not a microsecond of guest time later. */
+    for (unsigned us = 1u; us < 40000u; us += 777u) {
+        const uint64_t target = host_us() + us;
+        sleep_until_us(target);
+        if (host_us() != target) expect(0, "screen: a wait ends at its guest time");
+    }
+    s_vbl_latch_ns = g_test_host_ns;
+    const uint64_t deadline = sched_vblank_deadline_ns(), before_ns = g_test_host_ns;
+    g_test_host_ns = deadline;
+    expect(deadline > before_ns && host_us() >= s_vbl_next_us, "screen: the next VBLANK's host time");
+
+    /* The preemption timer's deadline is a host time, and it moves with the rate.
+     * MUTANT: drop sched_preempt_timer_rearm() from pace_set_period -- it keeps the old rate's. */
+    s_preempt_timer_mode = SCHED_PREEMPT_TIMER_MANUAL;
+    s_preempt_timer_at_ns = s_preempt_timer_published = UINT64_MAX;
+    s_cur = mk(0x3a0u, TH_RUNNING, 32);
+    const int waiter = mk(0x3a1u, TH_WAIT_DELAY, 16);
+    s_tcb[waiter].wake = host_us() + 1000000u;
+    sched_preempt_timer_arm();
+    const uint64_t at_screens_rate = s_preempt_timer_at_ns;
+    const uint32_t screens = s_pace_period3;
+    pace_set_period(PACE_PSP_PERIOD3, 0);
+    expect(s_preempt_timer_at_ns > at_screens_rate + 400000u &&
+               s_preempt_timer_at_ns == sched_preempt_timer_host_ns(s_tcb[waiter].wake),
+           "screen: the preemption timer's deadline moves with the rate");
+    pace_set_period(screens, 1);
+    s_preempt_timer_mode = SCHED_PREEMPT_TIMER_OFF;
+    s_preempt_timer_at_ns = s_preempt_timer_published = UINT64_MAX;
+    s_cur = -1;
+    s_ntcb = 0;
+
+    /* A pause takes no guest time, however long. */
+    const uint64_t paused_at = pace_ns() - s_clock_epoch_ns;
+    const uint64_t t0 = sched_pause_begin();
+    g_test_host_ns += 7777777777ull;
+    sched_pause_end(t0, SR_PAUSE_EXIT_RESUME);
+    expect(pace_ns() - s_clock_epoch_ns == paused_at, "screen: no guest time passes while paused");
+    screen_run_to(g_test_host_ns);
+
+    /* Fast forward runs from the PSP's rate; the screen is followed again after it. */
+    ace_ff_hold(1);
+    screen_play(1u);
+    expect(sched_fast_forward_on() && s_pace_period3 == PACE_PSP_PERIOD3 && g_screen.audio_rate == 1.0,
+           "screen: fast forward keeps the PSP's period");
+    ace_ff_hold(0);
+    screen_play(10u);
+    expect(s_pace_follows, "screen: followed again after fast forward");
+
+    pause_test_set_env("SR_ADHOC_ENABLED", "1");
+    screen_play(1u);
+    expect(s_pace_period3 == PACE_PSP_PERIOD3 && g_screen.audio_rate == 1.0,
+           "screen: a room keeps the PSP's rate on both sides");
+    pause_test_set_env("SR_ADHOC_ENABLED", NULL);
+    screen_play(1u);
+    expect(s_pace_follows, "screen: followed without a room");
+
+    /* The window moves to another screen: measured anew, guest time where it stood. */
+    g_screen.screen.epoch++;
+    const uint64_t at_change = pace_ns();
+    pace_follow_screen();
+    expect(!s_pace_follows && pace_ns() == at_change,
+           "screen: another screen starts from the PSP's rate, without a jump");
+    screen_play(3u);
+    expect(!s_pace_follows, "screen: and is measured before it is followed");
+    screen_play(3u);
+    expect(s_pace_follows, "screen: then followed");
+
+    const SrScreen screen = g_screen.screen;
+    g_screen.screen.period_ns = 0u;
+    pace_follow_screen();
+    expect(!s_pace_follows, "screen: none to pace by, the PSP's rate");
+    g_screen.screen = screen;
+
+    /* The followed screen turns variable: it now shows what the pace gives it. */
+    screen_play(6u);
+    expect(s_pace_follows, "screen: followed before it turns variable");
+    g_screen.variable_min_ns = 1e9 / 120.0;
+    g_screen.next_ns = (double)g_test_host_ns;
+    unsigned left = 0u;
+    for (unsigned s = 0u; s < 120u; s++) {
+        screen_play(1u);
+        if (s >= 12u && s_pace_follows) left++;
+    }
+    expect(left == 0u, "screen: a variable rate is left for the PSP's");
+
+    /* The same behind a pause, so that no picture off the line gives it away: the screen then seems
+     * to run at the pace, which leans on after itself.
+     * MUTANT: drop the SCREEN_MOVED test in screen_measure
+     * -- followed for one fit, four seconds, longer. */
+    screen_begin(60.0, 60.0, 1u, 0.3, 1);
+    screen_play(60u);
+    expect(s_pace_follows, "screen: followed before the pause it turns variable in");
+    const uint64_t t1 = sched_pause_begin();
+    g_test_host_ns += 1000000000ull;
+    sched_pause_end(t1, SR_PAUSE_EXIT_RESUME);
+    screen_run_to(g_test_host_ns);
+    g_screen.variable_min_ns = 1e9 / 120.0;
+    g_screen.next_ns = (double)g_test_host_ns;
+    unsigned until = 0u;
+    for (unsigned s = 1u; s <= 60u; s++) {
+        screen_play(1u);
+        if (s_pace_follows) until = s;
+    }
+    printf("screen: a rate that turns variable in a pause is followed for %u s more\n", until);
+    expect(until <= 10u, "screen: a rate that turns variable in a pause is left for the PSP's");
+
+    /* A variable screen from the start, whichever rate its mode names. */
+    static const double named[] = { 60.0, 120.0, 144.0, 165.0, 240.0 };
+    for (size_t i = 0; i < sizeof named / sizeof named[0]; i++) {
+        screen_begin(named[i], named[i], 1u, 0.3, 1);
+        g_screen.variable_min_ns = 1e9 / (named[i] > 60.0 ? named[i] : 75.0);
+        for (unsigned s = 0u; s < 60u; s++) {
+            screen_play(1u);
+            expect(!s_pace_follows, "screen: a variable rate is never followed");
+        }
+    }
+    screen_end(ace_was);
+}
+
+/* The mean time from hand-over to screen over the next ten seconds, in milliseconds. */
+static double screen_mean_wait_ms(void) {
+    g_screen.waited_ns = 0.0;
+    g_screen.waited_n = 0u;
+    screen_play(10u);
+    return g_screen.waited_n ? g_screen.waited_ns / 1e6 / (double)g_screen.waited_n : 1e9;
+}
+
+/* How long pictures wait for the screen: two thirds of a refresh, and a refresh too many, from an
+ * unlucky start or one late picture, is worked off without another uneven picture.
+ * MUTANT: take `whole` out of screen_fit -- 27.6 ms on a 60 Hz screen to the end of the run. */
+static void test_pace_works_off_a_refresh_too_many(void) {
+    static const struct { double hz, named; unsigned steps; double most_ms; } cases[] = {
+        { 60.0, 60.0, 1u, 13.0 }, { 59.99, 60.0, 1u, 13.0 }, { 120.0, 120.0, 2u, 6.5 },
+    };
+    static const uint64_t late[] = { 0u, 12000000u, 25000000u, 40000000u };
+    const int ace_was = g_ace_on;
+    for (size_t i = 0; i < sizeof cases / sizeof cases[0]; i++) {
+        for (unsigned p = 0; p < 4u; p++) {
+            for (size_t l = 0; l < sizeof late / sizeof late[0]; l++) {
+                char what[200];
+                screen_begin(cases[i].hz, cases[i].named, cases[i].steps, (double)p / 4.0 + 0.01, 1);
+                screen_play(50u);
+                const double before = screen_mean_wait_ms();
+                g_screen.counting = 1;
+                g_screen.late_ns = late[l];
+                const double hit = screen_mean_wait_ms();
+                screen_play(40u);
+                const double after = screen_mean_wait_ms();
+                snprintf(what, sizeof what, "screen %.2f Hz (phase %u, one picture %.0f ms late): waits %.1f ms, "
+                         "then %.1f, then %.1f; %u uneven, %u dropped", cases[i].hz, p, (double)late[l] / 1e6,
+                         before, hit, after, g_screen.uneven, g_screen.dropped);
+                printf("%s\n", what);
+                expect(before < cases[i].most_ms && after < cases[i].most_ms, what);
+                expect(late[l] ? g_screen.uneven + g_screen.dropped <= 4u
+                               : g_screen.uneven == 0u && g_screen.dropped == 0u, what);
+            }
+        }
+    }
+    screen_end(ace_was);
+}
+
+/* A screen that holds every picture for most of a refresh or longer: its shortest wait is learned
+ * with two missed refreshes and kept for ten minutes. The pace does not try again every half minute, a
+ * late picture later is still worked off, and a game with a picture every second VBLANK never
+ * misses. Where a missed refresh needs more room than the queue has, pictures are dropped until the
+ * pace is off that wait again, but never after it.
+ * MUTANT: never set m->least -- an uneven picture about every 20 seconds.
+ * MUTANT: drop the `every` case in screen_measure -- uneven pictures in the 30 a second game.
+ * MUTANT: always aim SCREEN_AHEAD above m->least -- thousands dropped at 1.3 refreshes, room for 2.
+ * MUTANT: count the whole refreshes in screen_fit from all pictures since the last fit -- pictures
+ * dropped for good at 0.8 refreshes with room for 2. */
+static void test_pace_learns_how_long_a_screen_holds_a_picture(void) {
+    static const struct { double hold; unsigned room, every, learned; } cases[] = {
+        { 0.6, 2u, 1u, 3u }, { 0.8, 2u, 1u, 2u }, { 1.0, 2u, 1u, 10u }, { 1.3, 2u, 1u, 10u }, { 1.0, 2u, 2u, 0u },
+        { 0.8, 3u, 1u, 2u }, { 1.0, 3u, 1u, 2u }, { 1.3, 3u, 1u, 2u }, { 2.0, 3u, 1u, 10u }, { 2.0, 4u, 1u, 2u },
+    };
+    const int ace_was = g_ace_on;
+    for (size_t i = 0; i < sizeof cases / sizeof cases[0]; i++) {
+        for (unsigned p = 0; p < 4u; p++) {
+            char what[240];
+            screen_begin(60.0, 60.0, cases[i].every, (double)p / 4.0 + 0.01, 1);
+            g_screen.hold_ns = cases[i].hold * g_screen.period_ns;
+            g_screen.screen.room = cases[i].room;
+            g_screen.every = cases[i].every;
+            screen_play(20u);
+            g_screen.counting = 1;
+            screen_play(100u);
+            const unsigned learned = g_screen.uneven, dropped = g_screen.dropped;
+            screen_play(480u);
+            const unsigned later = g_screen.uneven - learned + g_screen.dropped - dropped;
+            /* The first try without the least wait falls in here. */
+            g_screen.uneven = g_screen.dropped = 0u;
+            screen_play(90u);
+            const unsigned tried = g_screen.uneven;
+            const double before = screen_mean_wait_ms();
+            g_screen.uneven = g_screen.dropped = 0u;
+            g_screen.late_ns = cases[i].every == 1u ? 14000000u : 0u;
+            screen_play(60u);
+            const double after = screen_mean_wait_ms();
+            snprintf(what, sizeof what, "screen that holds a picture %.1f refreshes, room for %u (phase %u, every %u): "
+                     "%u uneven, %u dropped, then %u in 8 minutes, %u at a new try, waits %.1f ms, after a late one %.1f; "
+                     "%u uneven, %u dropped for it",
+                     cases[i].hold, cases[i].room, p, cases[i].every, learned, dropped, later, tried, before,
+                     after, g_screen.uneven, g_screen.dropped);
+            printf("%s\n", what);
+            expect(later == 0u && learned <= cases[i].learned && dropped <= learned, what);
+            if (cases[i].learned <= 3u) expect(dropped == 0u, what);
+            expect(tried <= (cases[i].learned > 3u ? 40u : cases[i].every == 1u ? 1u : 0u), what);
+            expect(before < (cases[i].hold + 0.85) * 1000.0 / 60.0 && after < before + 1.5, what);
+            /* A refresh more than the queue has room for ends in a dropped picture as well. */
+            expect(g_screen.uneven <= (cases[i].learned > 3u ? 5u : cases[i].every == 1u ? 2u : 0u) &&
+                       g_screen.dropped <= (cases[i].learned > 3u ? 5u : 1u), what);
+        }
+    }
+    screen_end(ace_was);
+}
+
+/* The next `minutes` have no uneven or dropped picture, and then pictures wait as on a fast screen. */
+static void screen_expect_as_new(unsigned minutes, const char *after) {
+    char what[200];
+    g_screen.uneven = g_screen.dropped = 0u;
+    screen_play(minutes * 60u);
+    const double wait = screen_mean_wait_ms();
+    snprintf(what, sizeof what, "screen with room for %u, %u minutes after %s: waits %.1f ms, %u uneven, %u dropped",
+             g_screen.screen.room, minutes, after, wait, g_screen.uneven, g_screen.dropped);
+    printf("%s\n", what);
+    expect(wait < 13.0 && !g_screen.uneven && !g_screen.dropped, what);
+}
+
+/* Two pictures the GPU was slow with while one refresh too many is worked off say nothing of the
+ * screen either, and the wait comes down as before. */
+static void test_pace_takes_no_slow_picture_for_the_screen(void) {
+    const int ace_was = g_ace_on;
+    screen_begin(60.0, 60.0, 1u, 0.3, 1);
+    screen_play(60u);
+    g_screen.late_ns = 12000000u;
+    screen_play(5u);
+    g_screen.slow_ns = 2.0 * g_screen.period_ns;
+    screen_play(9u);
+    g_screen.slow_ns = 2.5 * g_screen.period_ns;
+    screen_play(62u);
+    const double wait = screen_mean_wait_ms();
+    expect(s_screen.least == 0.0 && wait < 13.0, "screen: two slow pictures while a refresh is worked off");
+    screen_end(ace_was);
+}
+
+/* A picture that waited `wait` refreshes, shown `refreshes` after the one before it. */
+static void screen_watch(ScreenMeter *m, double wait, uint64_t refreshes) {
+    const uint64_t shown = m->pic[m->n - 1u].shown_ns + refreshes * 16666667u;
+    const SrShown pic = { shown - (uint64_t)(wait * 16666667.0), shown };
+    screen_watch_wait(m, pic, refreshes);
+    m->pic[m->n++] = pic;
+}
+
+/* Pictures shown one to a refresh, their waits getting shorter from `from` to `to`: 0.7 of a refresh
+ * takes longer than SCREEN_SPAN_NS, so what was shown before that no longer counts. */
+static void screen_watch_down(ScreenMeter *m, double from, double to) {
+    for (double wait = from; wait > to; wait -= 0.0025) screen_watch(m, wait, 1u);
+}
+
+/* What counts as a missed refresh, and which two of them make a least wait.
+ * MUTANT: drop the SCREEN_NOISE test of a missed wait, the SCREEN_SAME_WAIT test of two, the
+ * SCREEN_MISS_NS test, or either of the two tests for a picture shown sooner -- one line each. */
+static void test_pace_what_a_missed_refresh_says(void) {
+    static ScreenMeter m;
+    for (unsigned c = 0u; c < 5u; c++) {
+        memset(&m, 0, sizeof(m));
+        m.period_ns = 16666667.0;
+        m.screen.room = 4u;
+        m.pic[m.n++] = (SrShown){ 1000000000000ull, 1000000000000ull + 26666667ull };
+        screen_watch_down(&m, 1.60, 1.505);
+        if (c == 0u) {
+            screen_watch(&m, 2.58, 2u);   /* 1.51 was shown in time just before: this one was slow */
+            expect(m.missed == 0.0, "screen: sooner pictures before a slow one tell it from a missed refresh");
+            continue;
+        }
+        screen_watch(&m, 2.50, 2u);
+        expect(m.missed > 1.49 && m.missed < 1.51 && m.least == 0.0, "screen: one missed refresh is no least wait");
+        if (c == 1u) {
+            screen_watch_down(&m, 2.49, 1.805);
+            screen_watch(&m, 2.80, 2u);
+            expect(m.least == 0.0 && m.missed > 1.79, "screen: nor are two at different waits");
+        } else if (c == 2u) {
+            screen_watch_down(&m, 2.49, 1.505);
+            m.missed_ns -= SCREEN_MISS_NS;
+            screen_watch(&m, 2.50, 2u);
+            expect(m.least == 0.0, "screen: nor two more than a minute apart");
+        } else if (c == 3u) {
+            screen_watch_down(&m, 2.49, 1.405);
+            expect(m.missed == 0.0, "screen: a picture shown sooner disproves the missed wait");
+        } else {
+            screen_watch_down(&m, 2.49, 1.505);
+            screen_watch(&m, 2.50, 2u);
+            expect(m.least > 1.49 && m.least < 1.52, "screen: two at the same wait are the least wait");
+            screen_watch(&m, 1.49, 1u);
+            expect(m.least > 1.49, "screen: which a picture as soon as that does not change");
+            screen_watch(&m, 1.40, 1u);
+            expect(m.least == 0.0, "screen: and one shown sooner disproves");
+        }
+    }
+}
+
+/* What was slow for a while is not taken for the screen's own for good: pictures the GPU was slow
+ * with, a scene too heavy for it, pictures the game handed over late, and another screen.
+ * MUTANT: drop the retry in screen_measure -- a heavy scene's wait stays to the end of the run.
+ * MUTANT: drop the test for a picture far below the soonest in screen_watch_wait
+ * -- a late picture every five seconds is taken for the screen. */
+static void test_pace_forgets_what_was_slow_for_a_while(void) {
+    static const unsigned gaps[] = { 60u, 960u };
+    static const double heavy[] = { 0.8, 1.3 };
+    const int ace_was = g_ace_on;
+    for (unsigned room = 2u; room <= 3u; room++) {
+        for (size_t i = 0; i < 2u; i++) {
+            /* A refresh too many, and while it is worked off a picture two refreshes late; twice. */
+            screen_begin(60.0, 60.0, 1u, 0.26, 1);
+            g_screen.screen.room = room;
+            g_screen.counting = 1;
+            screen_play(60u);
+            for (unsigned pair = 0u; pair < 2u; pair++) {
+                g_screen.late_ns = 12000000u;
+                screen_play(5u);
+                g_screen.slow_ns = 2.0 * g_screen.period_ns;
+                screen_play(gaps[i]);
+            }
+            expect(s_screen.least == 0.0, "screen: two slow pictures are not the screen's least wait");
+            screen_expect_as_new(1u, "two pairs of slow pictures");
+
+            screen_begin(60.0, 60.0, 1u, 0.26, 1);
+            g_screen.screen.room = room;
+            g_screen.counting = 1;
+            screen_play(60u);
+            /* The second scene is over as soon as the first: only a try that fails puts the next off.
+             * MUTANT: never set m->retry_after_ns back -- twenty minutes after the second. */
+            for (unsigned scene = 0u; scene < 2u; scene++) {
+                g_screen.hold_ns = heavy[i] * g_screen.period_ns;
+                screen_play(90u);
+                expect(s_screen.least > heavy[i] - 0.02 && s_screen.least < heavy[i] + 0.1,
+                       "screen: a heavy scene's wait is learned");
+                g_screen.hold_ns = 0.0;
+                screen_expect_as_new(11u, "a heavy scene");
+            }
+        }
+    }
+
+    screen_begin(60.0, 60.0, 1u, 0.26, 1);
+    screen_play(60u);
+    for (unsigned n = 0u; n < 20u; n++) {
+        g_screen.late_ns = 12000000u + screen_random(4000000u);
+        screen_play(5u);
+        expect(s_screen.least == 0.0, "screen: pictures that came late say nothing of the screen");
+    }
+    screen_play(50u);
+    g_screen.counting = 1;
+    screen_expect_as_new(1u, "a late picture every five seconds");
+
+    /* MUTANT: keep m->missed or m->least in pace_follow_screen -- the old screen's wait goes along. */
+    screen_begin(60.0, 60.0, 1u, 0.26, 1);
+    g_screen.screen.room = 3u;
+    g_screen.hold_ns = 1.3 * g_screen.period_ns;
+    screen_play(120u);
+    expect(s_screen.least > 1.2, "screen: the first screen's wait is learned");
+    s_screen.missed = 1.3;
+    g_screen.hold_ns = 0.0;
+    g_screen.screen.epoch++;
+    screen_play(1u);
+    expect(s_screen.least == 0.0 && s_screen.missed == 0.0, "screen: another screen starts without it");
+    screen_play(60u);
+    g_screen.counting = 1;
+    screen_expect_as_new(1u, "another screen");
+    screen_end(ace_was);
+}
+
+/* A screen that holds every picture for good pays one missed refresh for each try without its least
+ * wait, and the tries get rarer: after 10, 30 and 70 minutes.
+ * MUTANT: leave m->retry_after_ns at ten minutes -- five tries in the hour. */
+static void test_pace_tries_a_slow_screen_ever_less_often(void) {
+    const int ace_was = g_ace_on;
+    screen_begin(60.0, 60.0, 1u, 0.26, 1);
+    g_screen.screen.room = 3u;
+    g_screen.hold_ns = g_screen.period_ns;
+    screen_play(120u);
+    g_screen.counting = 1;
+    screen_play(3600u);
+    char what[120];
+    snprintf(what, sizeof what, "screen that holds a picture for good: %u uneven, %u dropped in an hour",
+             g_screen.uneven, g_screen.dropped);
+    printf("%s\n", what);
+    expect(g_screen.uneven == 2u && g_screen.dropped == 0u && s_screen.least > 0.9, what);
+    screen_end(ace_was);
+}
+
+/* The lean can bring the followed period to exactly the PSP's. The log goes by whether the screen is
+ * followed, not by the period.
+ * MUTANT: take `period3 != PACE_PSP_PERIOD3` for `follows` in pace_set_period. */
+static void test_pace_log_goes_by_the_screen_not_the_rate(void) {
+    const int ace_was = g_ace_on;
+    screen_begin(60.0, 60.0, 1u, 0.26, 1);
+    screen_play(20u);
+    expect(s_pace_follows, "screen: followed");
+    pace_set_period(PACE_PSP_PERIOD3, 1);
+    expect(s_pace_follows, "screen: still followed at a period that equals the PSP's");
+    pace_set_period(PACE_PSP_PERIOD3, 0);
+    expect(!s_pace_follows, "screen: not followed, at the same period");
+    screen_end(ace_was);
+}
+
+/* The rate a mode names is 0.1 % off the screen's own here, so the refreshes of a long time without
+ * pictures are miscounted: 16.7 s of it hide one. The count starts over, and the pace goes on.
+ * MUTANT: drop the SCREEN_GAP_NS restart in screen_shown -- the next fit gives the screen up. */
+static void test_pace_follows_on_after_a_long_gap(void) {
+    const int ace_was = g_ace_on;
+    screen_begin(60.0, 59.94, 1u, 0.3, 1);
+    screen_play(30u);
+    expect(s_pace_follows, "screen: followed before the gap");
+    const uint64_t t0 = sched_pause_begin();
+    g_test_host_ns += 16700000000ull;
+    sched_pause_end(t0, SR_PAUSE_EXIT_RESUME);
+    screen_run_to(g_test_host_ns);
+    unsigned lost = 0u;
+    for (unsigned s = 0u; s < 30u; s++) {
+        screen_play(1u);
+        if (!s_pace_follows) lost++;
+    }
+    expect(lost == 0u, "screen: and all the time after it");
+    screen_end(ace_was);
+}
+
 /* S19 (#4657): the away hold of #4515 with fast forward on. Both lifecycle edges come in one poll
  * while guest time runs SCHED_FAST_FORWARD_SPEED times the host clock. The guest clock stands where
  * the game left it, not the time away times the speed on: the read before the boundary leaves the
@@ -9079,6 +9699,16 @@ int main(int argc, char **argv) {
     test_module_start_thread_is_deleted_on_return();
     test_paced_vtime_is_host_anchored();
     test_fast_forward_paces_the_guest_clock();
+    test_pace_follows_a_screen_near_the_psps_rate();
+    test_pace_leaves_the_screen_without_a_jump();
+    test_pace_works_off_a_refresh_too_many();
+    test_pace_learns_how_long_a_screen_holds_a_picture();
+    test_pace_takes_no_slow_picture_for_the_screen();
+    test_pace_what_a_missed_refresh_says();
+    test_pace_forgets_what_was_slow_for_a_while();
+    test_pace_tries_a_slow_screen_ever_less_often();
+    test_pace_log_goes_by_the_screen_not_the_rate();
+    test_pace_follows_on_after_a_long_gap();
     test_pause_s19_away_hold_at_fast_forward_speed();
     test_auto_load_clock_gates_and_stops();
     test_preempt_timer_deadline_is_a_host_time_after_fast_forward();

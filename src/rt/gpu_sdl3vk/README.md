@@ -306,6 +306,11 @@ UNDEFINED-layout image and published a PPM under a `.png` name. It is gone. In i
   one), and every present in a deterministic-clock or turbo run (`SR_DETERMINISTIC_CLOCK=1`,
   `SR_NOVBPACE=1`), which has no real-time clock to protect and keeps every frame. `fbcap-selftest` covers the presenter-neutral service itself
   without a GPU.
+- Shown pictures (#5856): in an Enhanced or Ace run with VSync on, a device with `VK_KHR_present_id` and
+  `VK_KHR_present_wait` gets both, each game frame carries an id, and one thread (`nk-shown`) waits for the ids in
+  turn and notes when each picture reached the screen. `sdl3vk_take_shown` hands those times to the scheduler, which
+  paces the run by the screen (`docs/ENHANCEMENT_CONTRACT.md` section 10.15.2). An Authentic run asks for neither.
+  `gpu-capture-selftest` runs the thread against a pretend screen.
 
 ## Widescreen Fill wings (#1881)
 

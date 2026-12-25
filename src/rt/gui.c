@@ -362,7 +362,8 @@ static void gui_headless_acceptance_record_present(int accepted) {
 
 /* A guest may call sceDisplaySetFrameBuf several times during one scanout interval;
  * presenting more often than the display refresh wastes GPU/WSI work. The default
- * period uses the same 60000/1001 Hz scanout rate as the scheduler. */
+ * period is the scheduler's own VBLANK period on the host clock: 60000/1001 Hz, or the
+ * screen's rate while the pace follows it (#5856), or a flip would be dropped every 17 s. */
 static int present_cap_from_value(const char *value) {
     if (!value || !value[0] || strcmp(value, "native") == 0) {
         return PRESENT_CAP_SCANOUT;
@@ -375,7 +376,7 @@ static int present_cap_from_value(const char *value) {
 }
 
 static uint64_t present_period_for_cap(int cap) {
-    if (cap == PRESENT_CAP_SCANOUT) return PSP_SCANOUT_PERIOD_NS;
+    if (cap == PRESENT_CAP_SCANOUT) return sched_vblank_period_ns();
     return cap ? 1000000000ull / (uint64_t)cap : 0;
 }
 
@@ -4282,6 +4283,9 @@ void gui_dialog_render_test_stop(void) {
 #define SELFTEST_T0_NS 1000000000000ull
 #define SELFTEST_MS_NS 1000000ull
 
+static uint64_t s_stub_vblank_period_ns = PSP_SCANOUT_PERIOD_NS;
+uint64_t sched_vblank_period_ns(void) { return s_stub_vblank_period_ns; }
+
 static void selftest_reset_slots(const char *cap) {
     s_present_cap = present_cap_from_value(cap);
     s_present_next_ns = 0;
@@ -4594,6 +4598,26 @@ static void selftest_jittered_scanout_flips_are_all_presented(void) {
         presented += (unsigned)present_slot_due_at(now);
     }
     assert(presented == 3600u);
+}
+
+/* A game whose pace follows a 60 Hz screen (#5856) flips 0.1 % sooner than on a PSP. Ten minutes of
+ * flips: with the scheduler's period every one is presented; the PSP's own period would drop one
+ * about every 17 seconds, which is the picture that stays twice as long. */
+static void selftest_pace_of_a_60_hz_screen_drops_no_flip(void) {
+    const uint64_t period = 16666667u;
+    for (int follows = 0; follows < 2; follows++) {
+        s_stub_vblank_period_ns = follows ? period : PSP_SCANOUT_PERIOD_NS;
+        selftest_reset_slots(NULL);
+        uint64_t rng = 0x5856u;
+        unsigned dropped = 0;
+        for (unsigned k = 0; k < 36000u; k++) {
+            const uint64_t jitter = (uint64_t)selftest_next_random(&rng) % (2u * SELFTEST_MS_NS);
+            dropped += !present_slot_due_at(SELFTEST_T0_NS + (uint64_t)k * period + jitter);
+        }
+        if (follows) assert(dropped == 0u);
+        else assert(dropped >= 34u && dropped <= 38u);
+    }
+    s_stub_vblank_period_ns = PSP_SCANOUT_PERIOD_NS;
 }
 
 /* Two flips in every scanout, a tenth and six tenths of the way through it: the cap still
@@ -7101,6 +7125,7 @@ int main(int argc, char **argv) {
 #endif
 
     selftest_jittered_scanout_flips_are_all_presented();
+    selftest_pace_of_a_60_hz_screen_drops_no_flip();
     selftest_two_flips_per_scanout_present_once_per_scanout();
     selftest_burst_presents_once();
     selftest_explicit_cap_halves_scanout_flips();

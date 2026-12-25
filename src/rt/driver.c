@@ -56,6 +56,7 @@ extern void sr_audio_pause_leave(void);
 extern int sr_audio_pause_script_ready(void);
 extern int sr_audio_host_hold(void);
 extern int sr_audio_host_release(void);
+extern void sr_audio_set_rate(double rate);
 extern int sr_audio_init(void);
 /* Ace Mode's peak=limit (#2137): the host audio backend's true-peak limiter (audio_sdl3.c). */
 extern int sr_audio_set_true_peak_limiter(int on);
@@ -80,6 +81,7 @@ static SrPauseHost s_driver_pause_host = {
     .busy_reason = gui_pause_busy_reason,
     .audio_hold = sr_audio_host_hold,
     .audio_release = sr_audio_host_release,
+    .audio_rate = sr_audio_set_rate,
 };
 
 /* A scheduler run that ends without the guest ending it stops at the scheduler's next
@@ -1008,6 +1010,7 @@ have_image:;
         s_driver_pause_host.backgrounded = sdl3vk_app_backgrounded;
         s_driver_pause_host.drain = gui_pump;
         s_driver_pause_host.take_away_periods = sdl3vk_take_away_periods;
+        s_driver_pause_host.take_shown = sdl3vk_take_shown;
 #endif
     }
     sr_sched_pause_host = &s_driver_pause_host;
