@@ -217,7 +217,18 @@ void hle_lock(void) {
 }
 void hle_unlock(void) { atomic_flag_clear_explicit(&s_hle_lock, memory_order_release); }
 
-/* The guest address a loaded image exports for nid, or 0. The caller holds hle_lock. */
+/* Whether addr lies in a resident image whose module has started. */
+static int started_image_holds(uint32_t addr) {
+    for (unsigned i = 0; i < s_prx_image_count; i++)
+        if (s_prx_images[i].started && addr >= s_prx_images[i].base && addr < s_prx_images[i].end)
+            return 1;
+    return 0;
+}
+
+/* The guest address a loaded image exports for nid, or 0. When several resident images export
+ * it, the last loaded of the started ones answers, else the last loaded: loading a second
+ * provider, or a start of it that fails, leaves the running one in place (#5333). Which of two
+ * started providers a PSP links is not measured. The caller holds hle_lock. */
 static uint32_t late_import_target_locked(uint32_t nid) {
     unsigned lo = 0, hi = s_late_import_n;
     while (lo < hi) {
@@ -225,7 +236,13 @@ static uint32_t late_import_target_locked(uint32_t nid) {
         if (s_late_imports[mid].nid < nid) lo = mid + 1;
         else hi = mid;
     }
-    return lo < s_late_import_n && s_late_imports[lo].nid == nid ? s_late_imports[lo].target : 0u;
+    if (lo == s_late_import_n || s_late_imports[lo].nid != nid) return 0u;
+    unsigned last = lo;
+    while (last + 1u < s_late_import_n && s_late_imports[last + 1u].nid == nid) last++;
+    if (last != lo)
+        for (unsigned i = last + 1u; i-- > lo;)
+            if (started_image_holds(s_late_imports[i].target)) return s_late_imports[i].target;
+    return s_late_imports[last].target;
 }
 
 uint32_t sr_hle_resolve_late_import(uint32_t nid) {
@@ -2687,10 +2704,7 @@ static uint32_t started_module_export(uint32_t nid) {
     if (main_export) return main_export;
     if (atomic_load_explicit(&s_prx_started_count, memory_order_acquire) == 0) return 0;
     uint32_t t = late_import_target(nid);
-    if (!t) return 0;
-    for (unsigned i = 0; i < s_prx_image_count; i++)
-        if (s_prx_images[i].started && t >= s_prx_images[i].base && t < s_prx_images[i].end) return t;
-    return 0;
+    return t && started_image_holds(t) ? t : 0u;
 }
 
 SrVarExport s_var_exports[SR_VAR_EXPORT_MAX];
@@ -2848,18 +2862,6 @@ static void hle_module_thread_exit(uint32_t uid) {
     retire_loaded_module(mod);
     fprintf(stderr, "PRX_SELFSTOP_UNLOADED_SYNTHETIC: uid=0x%x caller thread exited; "
                     "retired the stopped module\n", modid);
-}
-
-int loadexec_ms0_path(const char *path) {
-    static const char prefix[] = "ms0:/";
-    if (!path) return 0;
-    for (size_t i = 0; i < sizeof(prefix) - 1u; i++) {
-        char c = path[i];
-        if (!c) return 0;
-        if (c >= 'A' && c <= 'Z') c = (char)(c - 'A' + 'a');
-        if (c != prefix[i]) return 0;
-    }
-    return 1;
 }
 
 /* Player quit request (#1392). PSPSDK documents the exit callback as the game's notice that
@@ -3258,6 +3260,7 @@ void sr_hle_release_thread_resources(uint32_t thread_uid) {
         if (abandoned) savedata_dialog_work_abandoned(abandoned);
         io_cwd_release_thread(thread_uid);
         hle_io_release_thread(thread_uid);
+        hle_audio_release_thread(thread_uid);
         mbx_remove_thread_waiters(thread_uid);
         sr_hle_lwmutex_release_thread(thread_uid);
 
@@ -3906,7 +3909,6 @@ int hle_fd_allocate(void) {
  * a PSP-3000 6.61 by PSP-KERNEL-SEM-001 io-seek64 and io-seek64-rdwr, 2026-10-31, probe
  * 0c3cf0da). Other devices keep the named not-supported boundary there (UNMEASURED). A refused
  * seek leaves the position unchanged. WHENCE is already validated (< 3). */
-int loadexec_ms0_path(const char *path);
 
 /* SR_CALLCOUNT instrumentation: per-NID call tallies, dumped at the capture point. */
 static struct { uint32_t nid; const char *nm; unsigned long n; } g_cc[512];
@@ -4964,20 +4966,17 @@ void loadexec_reset_user_partition(void) {
 
 int sr_hle_loadexec_boot_module(const char *guest_path, uint32_t *entry_out,
                                 uint32_t *gp_out) {
+    char program[sizeof(s_loadexec_program_path)];
     const char *file = NULL;
-    int required = 0;
-    SrGuestModulePlacement placement = SR_GUEST_MODULE_FIXED;
-    if (!guest_path || !entry_out || !gp_out || !loadexec_ms0_path(guest_path) ||
-        !sr_title_config_guest_module(guest_path, &file, NULL, &required, &placement) ||
-        !required || placement != SR_GUEST_MODULE_RUNTIME ||
-        !loadexec_manifest_file_safe(file) ||
+    if (!guest_path || !entry_out || !gp_out ||
+        !loadexec_declared_program(guest_path, program, sizeof(program), &file) ||
         !loadexec_module_file_matches_translation(file)) {
         fprintf(stderr, "LOAD_EXEC_PACKAGE_PATH_REFUSED: program is absent from the "
                         "required runtime-module list\n");
         return 0;
     }
 
-    uint32_t uid = load_module_by_guest_path(guest_path, 0u);
+    uint32_t uid = load_module_by_guest_path(program, 0u);
     if (uid == 0u || (uid & 0x80000000u)) {
         fprintf(stderr, "LOAD_EXEC_PROGRAM_LOAD_FAILED: declared package program refused "
                         "by its runtime module loader\n");
@@ -5002,7 +5001,7 @@ int sr_hle_loadexec_boot_module(const char *guest_path, uint32_t *entry_out,
     mod->start_entry_ran = 1;
     mark_module_started(mod->module_start);
     s_loadexec_boot_uid = uid;
-    snprintf(s_loadexec_program_path, sizeof(s_loadexec_program_path), "%s", guest_path);
+    snprintf(s_loadexec_program_path, sizeof(s_loadexec_program_path), "%s", program);
     *entry_out = mod->module_start;
     *gp_out = mod->gp;
     return 1;

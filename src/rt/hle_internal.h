@@ -411,6 +411,8 @@ typedef struct {
     int auPtsHead, auPtsCount; uint64_t auPtsLost;
     int64_t displayPts;                        /* last displaypts handed to the guest */
     int displayPtsValid;                       /* a picture has actually reached the guest */
+    /* The last picture handed to the guest, rows packed, for a paused player to hand out again. */
+    uint8_t *heldPicture; uint32_t heldCapacity, heldWidth, heldHeight, heldBpp; int heldPixelMode, heldValid;
     int64_t audioDisplayPts;                   /* last audio-block pts handed to the guest */
     int audioDisplayPtsValid;
     Atrac3pBridge *atrac; int atracChannels, atracAlign;
@@ -1349,8 +1351,8 @@ FILE *sr_fopen_utf8(const char *path, const wchar_t *mode);
 extern uint32_t s_main_module_uid;
 extern const SrMainModuleRecord *s_main_module_record;
 int another_record_references_image(const LoadedModule *mod);
-int loadexec_ms0_path(const char *path);
-int loadexec_manifest_file_safe(const char *file);
+int loadexec_declared_program(const char *guest_path, char *declared, size_t size,
+                              const char **file_out);
 extern uint32_t s_exit_cb_uid;
 extern int s_exit_request_pending;
 extern uint64_t s_exit_request_deadline_us;
@@ -1522,6 +1524,7 @@ void hle_register_iofilemgr_handlers(void);
 extern uint32_t g_audio_bufs[9][4];
 extern int g_audio_nbufs[9];
 void hle_audio_guest_reset(void);
+void hle_audio_release_thread(uint32_t thread_uid);
 void hle_mp3_guest_reset(void);
 void hle_register_regular_audio_handlers(void);
 void hle_register_output2_audio_handlers(void);

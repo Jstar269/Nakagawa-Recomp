@@ -1424,7 +1424,17 @@ static int osk_collect(void) {
     if (!p) return 1;
     int nf = (int)MEM_R32(p + 0x30);                       /* datacount */
     uint32_t fields = MEM_R32(p + 0x34);                   /* SceUtilityOskData[] */
-    if (nf < 1 || nf > 8 || !fields) return 1;
+    if (nf < 1 || nf > 8) {
+        fprintf(stderr, "osk: %d fields at 0x%08" PRIx32 " cannot be shown (1 to 8 fields are "
+                "taken); no field is read or written, the result words included, and the keyboard "
+                "ends (unmeasured)\n", nf, fields);
+        return 1;
+    }
+    if (!fields) {
+        fprintf(stderr, "osk: no field array (field count %d); no field is read or written, the "
+                "result words included, and the keyboard ends (unmeasured)\n", nf);
+        return 1;
+    }
     uint32_t array_bytes;
     if (!sr_size_mul_ok((uint32_t)nf, OSK_DATA_BYTES, &array_bytes) ||
         !sr_guest_span_readable(fields, array_bytes) || !sr_guest_span_writable(fields, array_bytes)) {

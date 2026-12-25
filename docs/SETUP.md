@@ -580,7 +580,9 @@ distributions have not been tried, so their package names are not listed here.
 You do not need SDL3 from your distribution: when the system has none, the build uses the archive's own. When
 something is missing, BUILD GAME stops before it starts and names it (`BUILD_TOOLCHAIN_MISSING` for the compiler,
 Make or Python; `BUILD_LIBRARIES_MISSING` for Vulkan or SDL3, whose Fedora package is
-`SDL3-devel`). Build tools are downloaded only on Windows; on Linux the build uses the ones your system has.
+`SDL3-devel`). Build tools are downloaded only on Windows; on Linux the build uses the ones your system has. On a
+system where the usual package install does not work, such as the Steam Deck's, see
+[Build games on a read-only system](#build-games-on-a-read-only-system).
 
 **Install.**
 
@@ -627,6 +629,51 @@ exist and are untested on a real desktop.
 distribution, desktop and GPU, and which of these worked: the launcher window opens; a disc image imports and BUILD GAME
 finishes; a game shows its picture and plays its sound; a controller works in the launcher and in the game;
 fullscreen; an **Open folder** button; **Add to Steam**; the desktop entry starts the player.
+
+### Build games on a read-only system
+
+SteamOS (the Steam Deck), Fedora Silverblue and Bazzite keep the system's own files read-only and ship no compiler,
+so the packages above cannot simply be installed there. This route builds each game in an Ubuntu 24.04 container and
+plays it outside, with the system's own graphics driver
+([#4057](https://github.com/Jstar269/nakagawa-recomp/issues/4057)). It is **Experimental**: its commands come from the
+table above and from [distrobox's documentation](https://github.com/89luca89/distrobox/blob/main/docs/README.md),
+and nobody has yet reported a run on such a system.
+
+You need [distrobox](https://github.com/89luca89/distrobox/blob/main/docs/compatibility.md#host-distros). Its
+documentation says that SteamOS has included it since version 3.5. If `distrobox --version` finds nothing, install it
+first as that page shows for your system. The container's image comes from Docker Hub and the tools from Ubuntu and the
+deadsnakes PPA; distrobox and `apt` download them, not Nakagawa.
+
+1. Unpack the Linux x64 archive somewhere in your home folder. The container shares that folder, so your library,
+   your games and your saves are the same inside and outside.
+2. Create the container, once:
+
+   ```sh
+   distrobox create --name nakagawa --image docker.io/library/ubuntu:24.04
+   ```
+
+3. Open it from the unpacked folder with `distrobox enter nakagawa`, then install the build tools in it, once:
+
+   ```sh
+   sudo apt update
+   sudo apt install build-essential libvulkan-dev software-properties-common
+   sudo add-apt-repository ppa:deadsnakes/ppa
+   sudo apt install python3.15
+   ```
+
+4. Close Nakagawa if it is open outside the container: one launcher at a time uses your library. Then start
+   `bin/nakagawa_player` in the container, add your disc image and select **BUILD GAME**. If no window opens there,
+   this builds a game from Nakagawa's title list without one: `bin/nakagawa_player --iso=<your disc image> --prepare`.
+5. When the build is done, close the player, leave the container with `exit`, and start `bin/nakagawa_player`
+   as usual to play.
+
+Keep Ubuntu 24.04 as the image: a game built with a newer system's C library may not start outside the container. After
+an update that asks you to build a game again, repeat steps 4 and 5. `distrobox rm nakagawa` removes the container and
+its tools, and keeps your games and saves. A game that was built this way needs only the Vulkan loader and driver
+to run.
+
+If you try it, please tell us in [#4057](https://github.com/Jstar269/nakagawa-recomp/issues/4057): the device, the
+system and its version, and whether the build finished in the container and the game then started outside it.
 
 ## Wine and Proton
 
@@ -801,7 +848,7 @@ The archive's glibc minimum comes from its bundled programs, not from the build 
 `LINUX_PORTABLE_GLIBC_TOO_OLD` and names that version. It can be older than the build system's glibc:
 one built on Ubuntu 24.04 (glibc 2.39) needs glibc 2.38 and is refused on Ubuntu 22.04 (glibc 2.35).
 Build on an older distribution to reach older systems. Building a game for this PC still uses the
-system's build tools; the route without a compiler is [#4057](https://github.com/Jstar269/nakagawa-recomp/issues/4057). No Steam Deck and no
+system's build tools, or [a container's](#build-games-on-a-read-only-system) where the system is read-only. No Steam Deck and no
 game disc has been tried with the archive. `tools/test_linux_portable.py` checks the archive and the
 launcher; its module docstring names the switch that also runs `make linux-portable` and checks every
 `ldd` need against `bin/` and the host libraries (`host_library_patterns` in
@@ -2560,12 +2607,11 @@ installs that script into a user `Scripts/` directory that is frequently absent 
 Windows, so the bare form fails with "command not found" immediately after a successful install.
 The module form works regardless of `PATH`.
 
-These hooks install their own pinned Ruff and Betterleaks environments. The
-Betterleaks hook runs at the commit stage in directory mode over the staged files, which works the
-same on Windows and Linux; it is not a pre-push hook, because pre-commit passes no file names at
-that stage and directory mode would then scan the whole working tree, including the private input
-directories (the pushed history is scanned in hosted CI); its upstream git mode sets `GIT_CONFIG_GLOBAL=NUL`,
-which Git for Windows rejects, so that mode scanned nothing on Windows. C formatting is defined by
+These hooks install their own pinned Ruff and Betterleaks environments. Betterleaks
+uses Go 1.26 or newer to build. At the commit stage, the hook scans the staged
+files in filesystem mode with the repository config, redaction enabled,
+provider validation and analysis disabled, and inline allow markers ignored.
+Hosted CI also scans reachable history. C formatting is defined by
 `.clang-format` but is not currently an automatic pre-commit hook. Mypy 2.4.1 is a shared check for
 the issue #1391 import/VFPU scope. Before this work, the full `tools/` scan used
 `python -m mypy --no-incremental --no-error-summary --no-pretty --python-version 3.15 --platform linux --explicit-package-bases tools`
