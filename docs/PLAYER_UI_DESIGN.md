@@ -653,7 +653,8 @@ case: nothing is removed and the error card says why. Before anything is deleted
 aside and straight back, by a rename that a full drive has room for too. When one can't move, because a program has a
 file in it open or the drive has no room even for the rename, nothing is removed and the error card names it. The saves
 themselves go last, together or not at all. One opened since the try sends them all back: they and the game stay, and
-the card says that what Nakagawa made for the game is already deleted. If a
+the card says that what Nakagawa made for the game is already deleted. When Nakagawa or the PC stops while a save is on
+its way, the next start puts it back. If a
 save can't go back, or can't be deleted once it is aside, the error card names the folder it is in (the first six,
 or fewer when their paths are very long, then "and *N* more"; the developer log has them all), and no later removal deletes that folder. A backup that finds the saves gone since the removal looked at them stops it too, and
 nothing is removed (#4946). A game with nothing

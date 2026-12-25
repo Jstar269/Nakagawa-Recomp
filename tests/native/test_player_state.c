@@ -17905,6 +17905,114 @@ static void test_saves_ready_stick_removal_asks_when_no_backup_can_be_made(void)
     printf("PASS: saves: a removal from the shared stick asks when no backup can be made\n");
 }
 
+/* The next start: a new launcher on the same folders. */
+static void saves_test_next_start(void) {
+    PlayerApp *next = (PlayerApp *)calloc(1, sizeof(*next));
+    assert(next);
+    player_app_init(next);
+    free(next);
+}
+
+static void saves_test_write_record(const char *marker, const char *text) {
+    FILE *file = nk_fopen_utf8(marker, "wb");
+    assert(file && fputs(text, file) >= 0 && fclose(file) == 0);
+}
+
+/* #4947: Nakagawa or the PC stops while a removal has a save aside, in the try before anything is
+   deleted or when the saves go. The next start puts every save back in its place, from the
+   record that save-set-aside, a restore and Add a save use too. In a game's own folder, on the
+   shared stick, and on a drive with no room for the units' folder.
+   Failing before: no record named them, so they stayed hidden beside their place. */
+static void test_saves_removal_that_stops_puts_the_saves_back(void) {
+    for (int mode = 0; mode < 3; ++mode) {
+        StickFixture s = {0};
+        const bool shared = mode > 0;
+        char error[PLAYER_ERROR_DETAILS_MAX], games_root[NK_MAX_PATH], marker[NK_MAX_PATH * 2];
+        char own[NK_MAX_PATH * 2], own_new[NK_MAX_PATH * 2];
+        unsigned stop, aside = 0u;
+        if (shared) {
+            stick_fixture_make(&s, "SVH04947");
+            stick_test_path(own, sizeof(own), s.paths.stick, s.own);
+            stick_test_path(own_new, sizeof(own_new), s.paths.stick, s.own_new);
+        } else {
+            removal_fixture_make(&s.f, "SVH04947");
+            s.app = removal_test_app(&s.f, "SVH04947");
+            assert(nk_memstick_layout_paths(s.f.saves_root, &s.paths));
+            stick_test_path(own, sizeof(own), s.f.saves, "PSP/SAVEDATA/SVH04947DATA00");
+            stick_test_path(own_new, sizeof(own_new), s.f.saves, "PSP/SAVEDATA/SVH04947DATA01");
+        }
+        stick_test_file(own, "DATA.BIN", "first");
+        stick_test_file(own_new, "DATA.BIN", "second");
+        stick_test_file(s.f.memstick, "DATA.BIN", "copied disc");
+        removal_test_path(games_root, sizeof(games_root), s.f.data_root, "games", NULL, NULL);
+        stick_test_path(marker, sizeof(marker), s.f.saves_root, ".nakagawa-save-swap");
+        saves_test_aside_errors(mode == 2 ? SAVES_TEST_FULL : 0, 0, 0);
+        /* Renames 1 and 2 are the backups' names. */
+        for (stop = 3u;; ++stop) {
+            assert(stop < 40u);
+            player_saves_test_stop_at_rename(stop);
+            const bool removed = player_app_remove_game_and_data(
+                s.app, 0, PLAYER_REMOVE_ALSO_SAVES, error, sizeof(error));
+            player_saves_test_stop_at_rename(0u);
+            if (removed) break;
+            assert(s.app->game_count == 2 && nk_platform_file_exists(marker));
+            if (nk_platform_path_missing(own) || nk_platform_path_missing(own_new) ||
+                nk_platform_path_missing(s.f.memstick)) ++aside;
+            saves_test_next_start();
+            assert(nk_platform_path_missing(marker));
+            assert(stick_test_has_text(own, "DATA.BIN", "first"));
+            assert(stick_test_has_text(own_new, "DATA.BIN", "second"));
+            assert(stick_test_has_text(s.f.memstick, "DATA.BIN", "copied disc"));
+            assert(saves_test_entries_containing(s.f.saves_root, "-remove-") == 0u);
+            assert(saves_test_entries_containing(games_root, "-remove-") == 0u);
+        }
+        saves_test_aside_errors(0, 0, 0);
+        /* Two moves a save in the try, then one; every second stop of the try has one aside, and
+           all of the others but the first have. */
+        assert(stop == (shared ? 12u : 9u) && aside == (shared ? 5u : 3u));
+        assert(nk_platform_path_missing(marker) && nk_platform_path_missing(own));
+
+        if (mode == 2) {
+            /* The second of two units with one last name, each by itself; then a record that names
+               a place outside, which moves nothing and says where to look. */
+            char apart[NK_MAX_PATH * 2], text[NK_MAX_PATH];
+            PlayerSaveUnitSummary summary;
+            const char *leaf = strrchr(s.own, '/') + 1;
+            snprintf(text, sizeof(text), ".SVH04947-remove-20261225-110200-%s-2", leaf);
+            stick_test_path(apart, sizeof(apart), s.f.saves_root, text);
+            stick_test_file(apart, "DATA.BIN", "second of two");
+            snprintf(text, sizeof(text), "SVH04947-remove-20261225-110200\nunit 1 %s\n", s.own);
+            saves_test_write_record(marker, text);
+            saves_test_next_start();
+            assert(stick_test_has_text(own, "DATA.BIN", "second of two"));
+            assert(nk_platform_path_missing(apart) && nk_platform_path_missing(marker));
+
+            static const char *const outside[] = {
+                "SVH04947-remove-20261225-110200\nunit 0 ../../SVH04947\n",
+                "SVH04947-remove-20261225-110200\nunit 0 PSP//SAVEDATA\n",
+                "SVH04947-remove-20261225-110200\nfolder .SVH04947-remove-20261225-110200/x\n",
+                "SVH04947-remove-20261225-110200\ndisc ..-memstick-remove-20261225-110200\n",
+                "SVH04947-aside-20261225-110200\nunit 0 PSP/SAVEDATA/A\n",
+            };
+            for (size_t i = 0; i < sizeof(outside) / sizeof(outside[0]); ++i) {
+                saves_test_write_record(marker, outside[i]);
+                (void)player_app_list_save_units(s.app, 0, NULL, 0u, &summary);
+                assert(summary.place == PLAYER_SAVES_REFUSED &&
+                       strcmp(summary.recovery_path, marker) == 0);
+                assert(nk_platform_file_exists(marker) && nk_remove_utf8(marker) == 0);
+            }
+        }
+        if (shared) {
+            stick_fixture_free(&s);
+        } else {
+            remove(s.app->library.library_path);
+            free(s.app);
+        }
+    }
+    printf("PASS: saves: a removal that stops with saves on their way has them back at the next "
+           "start\n");
+}
+
 /* #4947 on a READY shared stick: the title's own units and the copied disc's Memory Stick
    folder go together or not at all.
    Failing before: the units were deleted one at a time, so one that could not be deleted left
@@ -36746,6 +36854,7 @@ int main(int argc, char **argv) {
     test_saves_change_nothing_without_a_whole_backup();
     test_saves_removal_is_all_or_nothing();
     test_saves_removal_keeps_saves_left_aside();
+    test_saves_removal_that_stops_puts_the_saves_back();
     test_saves_removal_stops_when_the_backup_finds_nothing();
     test_saves_removal_asks_when_no_backup_can_be_made();
 #endif

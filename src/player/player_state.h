@@ -2221,6 +2221,9 @@ void player_saves_test_fail_rename(unsigned nth);
 void player_saves_test_fail_renames_from(unsigned nth);
 /* While set, the swap record stays when a swap ends, as a stop before its removal leaves it. */
 void player_saves_test_fail_swap_finish(bool fails);
+/* As if Nakagawa stopped at the nth rename: it and every later one fail, and the record of the
+ * saves on their way stays. 0 ends it. */
+void player_saves_test_stop_at_rename(unsigned nth);
 /* As the renames, for the folder syncs the saves code makes (not nk_zip's own): the nth from now
    fails, as a folder that cannot be put on the disk would; 0 turns it off. */
 void player_saves_test_fail_sync_dir(unsigned nth);
