@@ -5421,7 +5421,9 @@ class NativePlayerUiTests(unittest.TestCase):
         for view in ("online_play_card", "online_settings"):
             run = self.next_ui_run(
                 "settings",
-                ("WAIT_LAID_OUT=5000", f"MOUSE_ON={online}", "WAIT_MS=60", "MOUSE_DOWN", "WAIT_MS=60",
+                # The row of buttons is at the page's foot: focus brings it into view.
+                ("WAIT_LAID_OUT=5000",) + self.TO_SETTINGS_BUTTONS +
+                ("WAIT_MS=400", f"MOUSE_ON={online}", "WAIT_MS=60", "MOUSE_DOWN", "WAIT_MS=60",
                  "MOUSE_UP", "WAIT_MS=600"),
                 settings=settings,
             )
