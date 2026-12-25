@@ -1207,7 +1207,7 @@ static void settings_performance(NkUi *ui, const PlayerUiSettingsModel *model, f
     }
     nk_ui_text_role(ui, SET_ID_TEXT + 0x340u, NK_UI_STR(SETTINGS_PERFORMANCE_ACE_NOTE),
                     NK_UI_TYPE_BODY_S, theme->muted);
-    {
+    if (scr_flow_foot(ui)) {
         NkUiLayout row = layout_make(NK_UI_LAYOUT_ROW, sizing_fit(), sizing_fit(), NK_UI_SPACE_3);
         row.padding_top = NK_UI_SPACE_1;
         if (nk_ui_begin_container(ui, FLOW_ID_ACTIONS, &row, NULL)) {
@@ -1216,6 +1216,7 @@ static void settings_performance(NkUi *ui, const PlayerUiSettingsModel *model, f
             }
             nk_ui_end_container(ui);
         }
+        nk_ui_end_container(ui); /* the foot */
     }
 }
 
@@ -4733,6 +4734,7 @@ static void settings_dialog(NkUi *ui, const PlayerUiSettingsModel *model, float 
                         NK_UI_TYPE_TITLE, theme->paper);
         nk_ui_text_role(ui, FLOW_ID_LEAD, NK_UI_STR(SETTINGS_REMOVE_FONTS_LEAD),
                         NK_UI_TYPE_BODY, theme->muted);
+        if (!scr_flow_foot(ui)) break;
         if (nk_ui_begin_container(ui, FLOW_ID_ACTIONS, &row, NULL)) {
             if (nk_ui_button(ui, PLAYER_UI_ID_SETTINGS_BACK, NK_UI_STR(SETTINGS_CANCEL),
                              NK_UI_BUTTON_PRIMARY)) {
@@ -4744,6 +4746,7 @@ static void settings_dialog(NkUi *ui, const PlayerUiSettingsModel *model, float 
             }
             nk_ui_end_container(ui);
         }
+        nk_ui_end_container(ui); /* the foot */
         break;
     }
     case PLAYER_UI_SETTINGS_PAGE_FACTORY_RESET:
