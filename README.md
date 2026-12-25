@@ -12,10 +12,10 @@
 
 **[Download](https://github.com/Jstar269/Nakagawa-Recomp/releases/tag/v0.1.0) · [Your first game](docs/FIRST_GAME.md) · [How it works](#how-it-works) · [Which games work](docs/COMPATIBILITY.md) · [Website](https://jstar269.github.io/Nakagawa-Recomp/) · [Discussions](https://github.com/Jstar269/Nakagawa-Recomp/discussions)**
 
-[![Latest release: v0.0.4](docs/images/badges/release.svg)](https://github.com/Jstar269/Nakagawa-Recomp/releases)
+[![Latest release: v0.1.0](docs/images/badges/release.svg)](https://github.com/Jstar269/Nakagawa-Recomp/releases)
 [![CI](https://github.com/Jstar269/Nakagawa-Recomp/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/Jstar269/Nakagawa-Recomp/actions/workflows/ci.yml)
 [![License: GPL-3.0-or-later](docs/images/badges/license.svg)](LICENSE)
-[![Platform: Windows 11](docs/images/badges/platform.svg)](docs/SETUP.md)
+[![Platform: Windows 11 · Linux and Android (Experimental)](docs/images/badges/platform.svg)](docs/SETUP.md)
 
 <img src="docs/media/readme-four-games-960.png" width="100%" alt="Four PSP games running in Nakagawa Recomp: Hot Shots Tennis, God of War: Chains of Olympus, LittleBigPlanet and Guilty Gear XX Accent Core Plus">
 
