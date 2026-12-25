@@ -172,7 +172,7 @@ PLAYER_NOT_CODES = {
     "AUDIO_OUTPUT", "DATA_ROOT", "DISC_SFO", "GAME_BUILD", "GUEST_MODULES", "RUNTIME_PACKAGE", "SYSTEM_FONTS",
     "TITLE_PROFILE",
     # PARAM.SFO keys, disc folders and placeholders
-    "DISC_ID", "DISC_VERSION", "PSP_GAME",
+    "DISC_ID", "DISC_VERSION", "PSP_GAME", "SAVEDATA_PARAMS",
     # the success status of a decrypt (nk_psp_status_name for NK_PSP_OK)
     "VALIDATED_DECRYPTED",
     # how a disc check ended, in the player's DISC_CHECK log line (NkDiscVerifyResult)
