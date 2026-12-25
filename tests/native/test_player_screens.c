@@ -14867,11 +14867,18 @@ static void test_go_offline(void) {
     CHECK(settings_op_is(activate_flow_button(PLAYER_UI_ID_UPDATE_PAGE, FLOW_SETTINGS_UPDATES),
                          PLAYER_UI_SETTINGS_OPEN_RELEASE_PAGE),
           "a link still opens in the browser");
-    g_go_offline_game = NK_UI_EN_SETTINGS_GO_OFFLINE_GAME;
-    CHECK(flow_case_fits(FLOW_SETTINGS_ONLINE, 960, 540, dump, sizeof(dump)) &&
-              dump_flow_case(FLOW_SETTINGS_ONLINE, dump, sizeof(dump)) &&
-              dump_says(dump, NK_UI_EN_SETTINGS_GO_OFFLINE_GAME),
-          "a game that ran online is named on the switch's row");
+    {
+        static const char *const rows[] = {
+            NK_UI_EN_SETTINGS_GO_OFFLINE_GAME, NK_UI_EN_SETTINGS_GO_OFFLINE_SENTENCE_ANDROID,
+            NK_UI_EN_SETTINGS_GO_OFFLINE_STILL_OFF, NK_UI_EN_SETTINGS_GO_OFFLINE_STILL_ON};
+        for (size_t i = 0u; i < sizeof(rows) / sizeof(rows[0]); ++i) {
+            g_go_offline_game = rows[i];
+            CHECK(flow_case_fits(FLOW_SETTINGS_ONLINE, 960, 540, dump, sizeof(dump)) &&
+                      dump_flow_case(FLOW_SETTINGS_ONLINE, dump, sizeof(dump)) &&
+                      dump_says(dump, rows[i]),
+                  "the switch's row says what holds, whole");
+        }
+    }
     g_go_offline_game = NULL;
     g_go_offline = false;
 }

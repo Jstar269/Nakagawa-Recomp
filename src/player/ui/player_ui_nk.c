@@ -1688,8 +1688,8 @@ static PlayerUiAction player_ui_render_settings(PlayerUiNk *player, PlayerApp *a
     model.host = nk_platform_host_kind();
     /* Settings > Online and developer builds its Discord status row from these (#4896); they
        are set for every page, not only Updates. */
-    model.go_offline = app->settings.go_offline;
-    model.go_offline_game = player_app_go_offline_game_text(app);
+    model.go_offline = nk_offline();
+    model.go_offline_game = player_app_go_offline_text(app, model.host);
     model.discord_presence = app->settings.discord_presence;
     model.discord_available = nk_discord_available();
     model.build_unavailable = !title_page_can_build_here(model.host);
@@ -1920,7 +1920,7 @@ static PlayerUiAction player_ui_render_settings(PlayerUiNk *player, PlayerApp *a
     if (model.achievements_enabled) {
         const char *blocked = player_app_achievements_block(app, -1);
         if (blocked) model.achievements_status = blocked;
-        if (app->settings.go_offline) model.achievements_status = NK_UI_STR(SHARED_OFFLINE);
+        if (nk_offline()) model.achievements_status = NK_UI_STR(SHARED_OFFLINE);
     }
 #ifdef NK_PLAYER_UI_REGRESSION_TEST
     {
@@ -1963,7 +1963,7 @@ static PlayerUiAction player_ui_render_settings(PlayerUiNk *player, PlayerApp *a
     model.cheat_db_import = app->cheat_db.import_path[0] != '\0';
     model.cheat_db_replace = app->cheat_db.replace;
     model.cheat_db_download_available = app->cheat_db.download_available &&
-                                        !app->settings.go_offline;
+                                        !nk_offline();
     model.cheat_db_busy = app->cheat_db.busy || app->cheat_db.picking;
     model.cheat_db_fetching_sources = app->cheat_db.fetching_sources;
     /* An empty label is "Measuring…" while its result is on the way, else unknown. */
@@ -2694,7 +2694,7 @@ static PlayerUiAction player_ui_render_flow(PlayerUiNk *player, PlayerApp *app,
         model.in_progress = app->active_view == VIEW_PREREQ_PROGRESS;
         model.asking_cancel = app->asking_cancel;
         model.repair = pre->repair;
-        model.go_offline = app->settings.go_offline;
+        model.go_offline = nk_offline();
         model.items = player->prereq_items;
         model.item_count = count;
         model.total_bytes = (unsigned long long)pre->total_bytes;
@@ -2883,7 +2883,7 @@ static void player_ui_flow_focus(PlayerUiNk *player, const PlayerApp *app) {
                     case PLAYER_UPDATE_INSTALLING: focus = PLAYER_UI_ID_SETTINGS_BACK; break;
                     default: focus = PLAYER_UI_ID_UPDATE_CHECK; break;
                 }
-                if (app->settings.go_offline && (focus == PLAYER_UI_ID_UPDATE_CHECK ||
+                if (nk_offline() && (focus == PLAYER_UI_ID_UPDATE_CHECK ||
                                                  focus == PLAYER_UI_ID_UPDATE_DOWNLOAD)) {
                     focus = PLAYER_UI_ID_SETTINGS_BACK;
                 }
@@ -2906,7 +2906,7 @@ static void player_ui_flow_focus(PlayerUiNk *player, const PlayerApp *app) {
                 break;
             case VIEW_CHEAT_DB:
                 focus = app->cheat_db.download_available && !app->cheat_db.busy &&
-                        !app->settings.go_offline
+                        !nk_offline()
                     ? PLAYER_UI_ID_CHEAT_DB_DOWNLOAD : PLAYER_UI_ID_CHEAT_DB_IMPORT;
                 break;
             case VIEW_CHEAT_DB_BUSY:
@@ -6472,7 +6472,7 @@ bool player_ui_nk_render(PlayerUiNk *player, PlayerApp *app,
                 } else {
                     model.achievements_status = NK_UI_STR(ADAPTER_ACHIEVEMENT_PLAY_TO_LOAD);
                 }
-                if (app->settings.go_offline) model.achievements_status = NK_UI_STR(SHARED_OFFLINE);
+                if (nk_offline()) model.achievements_status = NK_UI_STR(SHARED_OFFLINE);
                 /* With cheats, the 60 FPS game-logic package or a game whose memory is not
                    where a PSP has it nothing is earned, and the page
                    says why before the game starts (player_app_achievements_block), in the
@@ -7129,7 +7129,7 @@ bool player_ui_nk_render(PlayerUiNk *player, PlayerApp *app,
         model.love_all = player_app_has_theme_unlock(app, LAUNCHER_THEME_UNLOCK_WAVE);
         /* Stored On in a build that cannot fetch the news shows no card (#5061). */
         model.news_on = app->settings.online_news && app->news_available;
-        model.go_offline = app->settings.go_offline;
+        model.go_offline = nk_offline();
         model.news_state = app->news_state;
         model.news_feed = &app->news_feed;
         model.news_error = app->news_error;

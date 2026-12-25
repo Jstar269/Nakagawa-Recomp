@@ -2676,6 +2676,7 @@ static NkResult launch_start_child(NkLaunchSession *session) {
     char env_adhoc_server[sizeof(session->config.online_play_server) + 24];
     char env_adhoc_offset[32];
     char env_adhoc_off_file[NK_MAX_PATH + 32];
+    char env_offline_file[NK_OFFLINE_FILE_MAX + 32u];
     char env_local_play_host[sizeof(session->config.local_play_host) + 24];
     char env_guest_memory_channel[NK_GUEST_MEMORY_CHANNEL_NAME_MAX + 32u];
     char env_cheats_file[NK_MAX_PATH + 24];
@@ -2856,8 +2857,11 @@ static NkResult launch_start_child(NkLaunchSession *session) {
     /* Likewise developer mode (#314): the game's developer HUD and pause pages follow the
        launcher's setting, never an inherited value. */
     envp[env_count++] = session->config.developer_mode ? "SR_DEVELOPER_MODE=1" : "SR_DEVELOPER_MODE=0";
-    /* Go offline (#4959): the runtime's nk_offline() reads it before every connection. */
-    envp[env_count++] = session->config.offline ? "SR_OFFLINE=1" : "SR_OFFLINE=0";
+    /* Go offline (#4959): the switch's file, which the game's nk_offline() looks for itself, so it
+       leaves also when another launcher turns the switch on. Always exported, so an inherited name
+       never counts. */
+    snprintf(env_offline_file, sizeof(env_offline_file), "SR_OFFLINE_FILE=%s", nk_offline_file());
+    envp[env_count++] = env_offline_file;
     /* Online ad hoc play (#1139): off unless opted in with a syntactically valid server spec,
        always exported so an inherited value can never opt a launch in. */
     {

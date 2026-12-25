@@ -207,7 +207,7 @@
     X("SR_NOINPUT", "flag-presence", "off", "hle_route.c", "Treats input as already present so the route does not wait for pad input.") \
     X("SR_NOLIGHT", "flag-presence", "off", "ge.c", "Diagnostic switch read in ge.c that disables lighting in the GE transform path.") \
     X("SR_NOVBPACE", "string", "empty or 0 (paced)", "sched.c", "Value 1 turns vblank pacing off (turbo); empty or 0 keeps pacing; anything else is rejected.") \
-    X("SR_OFFLINE", "string", "0 (not set)", "core/nk_shared_helpers.c", "Exactly 1 keeps the run from connecting to anything, online or on the home network. The launcher sets it from Go offline.") \
+    X("SR_OFFLINE_FILE", "path", "unset", "core/nk_shared_helpers.c", "The file of the launcher's Go offline: once the run has seen it, it connects to nothing, online or on the home network, until it ends.") \
     X("SR_OORLOG", "flag-presence", "off", "debug.h,recomp.c", "Logs out-of-range guest memory accesses to stderr and enables the memory debug category.") \
     X("SR_OSK_SCRIPT", "path", "unset", "hle_thread_selftest.c,hle_utility.c", "Path to a script of scripted answers for the on-screen keyboard dialog.") \
     X("SR_OSK_TEXT", "string", "unset: on-screen keyboard is answered by a person", "hle_thread_selftest.c,hle_utility.c", "Answers every on-screen keyboard field with this text; CANCEL cancels every field.") \

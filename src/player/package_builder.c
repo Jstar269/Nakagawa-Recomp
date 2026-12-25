@@ -3174,6 +3174,7 @@ NkResult package_builder_start_prerequisite_fetch(
     char data_env[NK_MAX_PATH + 40];
     char progress_env[NK_MAX_PATH + 40];
     char cancel_env[NK_MAX_PATH + 40];
+    char offline_env[NK_OFFLINE_FILE_MAX + 32u];
     snprintf(base_env, sizeof(base_env), "NK_PREREQ_PROGRESS_BASE=%llu",
              (unsigned long long)progress_base);
     snprintf(total_env, sizeof(total_env), "NK_PREREQ_TOTAL_BYTES=%llu",
@@ -3183,8 +3184,9 @@ NkResult package_builder_start_prerequisite_fetch(
     snprintf(data_env, sizeof(data_env), "NK_PREREQ_DATA_ROOT=%s", data_root);
     snprintf(progress_env, sizeof(progress_env), "NK_PREREQ_PROGRESS_FILE=%s", session->progress_file_path);
     snprintf(cancel_env, sizeof(cancel_env), "NK_PREREQ_CANCEL_FILE=%s", session->cancel_file_path);
+    snprintf(offline_env, sizeof(offline_env), "SR_OFFLINE_FILE=%s", nk_offline_file());
     const char *envp[] = {
-        base_env, total_env, source_env, manifest_env, data_env, progress_env, cancel_env, NULL
+        base_env, total_env, source_env, manifest_env, data_env, progress_env, cancel_env, offline_env, NULL
     };
     const char *code =
         "import os,runpy,sys; "

@@ -2740,7 +2740,7 @@ static void test_curl_offline(const PackageCurlApi *api) {
     size_t got = 0u;
     FakeCurlAnswer *answer;
     assert(cancel);
-    nk_offline_set(true);
+    nk_offline_force_for_test(true);
     fake_curl_reset();
     assert(!curl_transport_open(&transport, NK_UPDATE_RELEASES_URL, NK_UPDATE_API_HOSTS, &response));
     assert(response.refused && strcmp(response.refused, PACKAGE_HTTP_REFUSED_OFFLINE) == 0);
@@ -2764,13 +2764,13 @@ static void test_curl_offline(const PackageCurlApi *api) {
         assert(response.refused && strcmp(response.refused, PACKAGE_HTTP_REFUSED_OFFLINE) == 0);
     }
     /* Turned on while an answer is read: no more of it is taken. */
-    nk_offline_set(false);
+    nk_offline_force_for_test(false);
     fake_curl_reset();
     answer = fake_curl_answer(OK_HEADERS, k_latest_release);
     answer->chunk = 4u;
     assert(curl_transport_open(&transport, NK_UPDATE_RELEASES_URL, NK_UPDATE_API_HOSTS, &response));
     assert(response.read(response.context, part, sizeof(part), &got) && got > 0u);
-    nk_offline_set(true);
+    nk_offline_force_for_test(true);
     package_http_end_all();
     got = 1u;
     while (got > 0u && response.read(response.context, part, sizeof(part), &got)) {
@@ -2780,7 +2780,7 @@ static void test_curl_offline(const PackageCurlApi *api) {
     response.close(response.context);
     assert_curl_idle();
     /* Off again: nothing was used up. */
-    nk_offline_set(false);
+    nk_offline_force_for_test(false);
     fake_curl_reset();
     (void)fake_curl_answer(OK_HEADERS, k_latest_release);
     assert(curl_transport_open(&transport, NK_UPDATE_RELEASES_URL, NK_UPDATE_API_HOSTS, &response));
@@ -2797,9 +2797,9 @@ static void test_offline_call_slot(void) {
     PackageHttpCallSlot slot = { &handle, NULL, false };
     PackageHttpCancel *cancel = package_http_cancel_create();
     assert(cancel);
-    nk_offline_set(true);
+    nk_offline_force_for_test(true);
     assert(!package_http_call_begin(cancel, &slot) && !package_http_call_begin(NULL, &slot));
-    nk_offline_set(false);
+    nk_offline_force_for_test(false);
     assert(package_http_call_begin(cancel, &slot) && package_http_call_end(cancel, &slot));
     package_http_cancel_destroy(cancel);
     printf("[UPDATE_CHECK_TEST] Go offline and a request's calls: PASS\n");

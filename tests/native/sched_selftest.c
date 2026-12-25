@@ -7430,6 +7430,42 @@ static void pause_test_home_in_play(CpuState *s) {
     g_pause_test_stop = 1;
 }
 
+/* The pause loop gives the host a pass each time round, in front of the menu and while the app is
+ * away: a paused game leaves online play without its own threads (#4959).
+ * MUTANT: drop the paused_pass call in sched_pause_run -- no pass is counted. */
+static unsigned g_paused_passes, g_paused_passes_away;
+static void pause_test_paused_pass(void) {
+    g_paused_passes++;
+    g_paused_passes_away += g_app_away ? 1u : 0u;
+}
+
+static void test_pause_passes_while_paused(void) {
+    for (int away = 0; away < 2; away++) {
+        pause_test_reset(1, 2000u);
+        SrPauseHost host = s_pause_test_host;
+        host.backgrounded = pause_test_backgrounded;
+        host.drain = pause_test_drain;
+        host.paused_pass = pause_test_paused_pass;
+        sr_sched_pause_host = &host;
+        g_test_gui_on = 1;
+        g_away_polls = 0;
+        g_home_on_drain = 0;
+        g_app_away = away;
+        g_paused_passes = g_paused_passes_away = 0u;
+        s_clock_epoch_ns = 1000000u;
+        s_vtime_us = 1000u;   /* as pause_test_drain expects it to stay */
+        s_vbl_next_us = UINT64_MAX;
+        const uint64_t before = s_vtime_us;
+        expect(sched_pause_request(SR_PAUSE_SRC_USER) == SR_PAUSE_ACCEPTED && g_paused_passes == 0u,
+               "paused pass: none before the pause");
+        expect(sched_pause_run() == SR_PAUSE_EXIT_RESUME, "paused pass: the pause runs");
+        expect(g_paused_passes >= 1u && (g_paused_passes_away != 0u) == (away != 0),
+               "paused pass: one each time round, also while the app is away");
+        expect(s_vtime_us == before, "paused pass: guest time stands still");
+    }
+    g_app_away = 0;
+}
+
 static void test_pause_s16_background_ownership(void) {
     enum { KEYBOARD, DIALOG, PLAYING, MENU, RESUMING };
     for (int mode = KEYBOARD; mode <= RESUMING; mode++) {
@@ -9172,6 +9208,7 @@ int main(int argc, char **argv) {
     test_pause_s14_idle_vblank_request_enters_before_guest_resumes();
     test_pause_s15_scripted_length_with_presenter_frame();
     test_pause_s16_background_ownership();
+    test_pause_passes_while_paused();
     test_pause_s17_both_edges_in_one_poll();
     test_pause_s18_away_and_held_pump_overlap();
     test_pause_s20_away_never_takes_back_a_read_clock();

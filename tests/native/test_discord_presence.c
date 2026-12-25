@@ -340,12 +340,12 @@ static void test_offline_never_connects(void) {
     nk_discord_client_init(&s_client, TEST_APP_ID, &t, s_fake.prefix);
     NkDiscordActivity a;
     assert(nk_discord_activity_make(&a, "Test Game", "Authentic", 1));
-    nk_offline_set(true);
+    nk_offline_force_for_test(true);
     for (uint64_t now = 0; now < 3u * NK_DISCORD_RETRY_MS; now += 1000u) {
         nk_discord_client_update(&s_client, &a, now);
     }
     assert(s_fake.opens == 0 && s_fake.out_used == 0);
-    nk_offline_set(false);
+    nk_offline_force_for_test(false);
     nk_discord_client_update(&s_client, &a, 4u * NK_DISCORD_RETRY_MS);
     assert(s_fake.opens == 1 && s_fake.out_used > 0);
     nk_discord_client_shutdown(&s_client);

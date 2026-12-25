@@ -2483,6 +2483,7 @@ class NativePlayerUiTests(unittest.TestCase):
         portable_layout: str | None = None,
         move_portable_marker: bool = False,
         data_root_in_scratch: str | None = None,
+        go_offline: bool = False,
     ) -> dict[str, object]:
         with tempfile.TemporaryDirectory(prefix=".player-ui-test-", dir=ROOT) as tmp:
             scratch = Path(tmp)
@@ -2774,6 +2775,12 @@ class NativePlayerUiTests(unittest.TestCase):
                 config.mkdir(parents=True, exist_ok=True)
                 (config / "settings.json").write_text(
                     json.dumps({"schema_version": 2, **settings}), encoding="utf-8")
+            # Go offline's own file beside settings.json (#4959): on while it is there.
+            offline_file = (localappdata if os.name == "nt" else userprofile / "data") / "Nakagawa" / \
+                "config" / "go-offline"
+            if go_offline:
+                offline_file.parent.mkdir(parents=True, exist_ok=True)
+                offline_file.write_bytes(b"")
             if config_files:
                 # Other files in the player's settings folder (the report tool lists every
                 # *.json there), written beside settings.json.
@@ -2982,6 +2989,7 @@ class NativePlayerUiTests(unittest.TestCase):
                 "legacy_root_exists": legacy_root.is_dir(),
                 "settings": persisted_settings,
                 "settings_json": persisted_settings_json,
+                "go_offline": offline_file.is_file(),
                 "library": persisted_library,
                 "default_profile_files": default_profile_files(),
                 "data_folder_files": files_under(data_folder),
@@ -10241,36 +10249,46 @@ class NativePlayerUiTests(unittest.TestCase):
             online = self.next_ui_run("library", walk, settings=chosen, **library)
             self.assertLessEqual({"update_request", "adhoc_status_request", "news_get"}, set(asked(online)))
 
-            offline = {**chosen, "go_offline": True}
-            run = self.next_ui_run("library", walk, settings=offline, **library)
+            offline = {"settings": chosen, "go_offline": True}
+            run = self.next_ui_run("library", walk, **offline, **library)
             self.assertEqual(asked(run), [], run["stdout"])
             self.assertIn("Go offline is on in Settings.", page(run))
             # The button that would connect, by mouse and with Enter where focus starts.
             run = self.next_ui_run("updates", self.news_click(0x4521) + ("KEY_RETURN", "WAIT_MS=400"),
-                                   settings=offline, env_extra=env, **self.TALL)
+                                   **offline, env_extra=env, **self.TALL)
             self.assertEqual(asked(run), [], run["stdout"])
             self.assertIn("Go offline is on in Settings.", page(run))
 
-            # Turned off, About's news and RetroAchievements' stored sign-in go on by themselves.
-            run = self.next_ui_run("online-settings", switch("KEY_ESCAPE", "WAIT_VIEW=settings,5000") + about,
-                                   settings=offline, env_extra=env, **self.TALL)
-            before, _, after = str(run["stdout"]).rpartition("DOWNLOAD COVER ART: OFFLINE")
-            self.assertEqual(self.ONLINE_REQUEST.findall(before), [])
-            self.assertLessEqual({"news_get", "ach_credential"}, set(self.ONLINE_REQUEST.findall(after)))
-            saved = run["settings"]
-            assert isinstance(saved, dict)
-            self.assertIs(saved["go_offline"], False)
-            self.assertEqual({key: saved[key] for key in chosen}, chosen)
+            # Turned off, here or in another launcher (#4959), About's news and RetroAchievements'
+            # stored sign-in go on by themselves.
+            for there in (False, True):
+                off = ("WAIT_LAID_OUT=5000", "OTHER_LAUNCHER_OFFLINE=0", "WAIT_MS=500") if there else switch()
+                run = self.next_ui_run(
+                    "online-settings", (*off, "KEY_ESCAPE", "WAIT_VIEW=settings,5000", *about),
+                    **offline, env_extra=env, **self.TALL)
+                before, _, after = str(run["stdout"]).rpartition("DOWNLOAD COVER ART: OFFLINE")
+                self.assertEqual(self.ONLINE_REQUEST.findall(before), [])
+                self.assertLessEqual({"news_get", "ach_credential"}, set(self.ONLINE_REQUEST.findall(after)))
+                self.assertIs(run["go_offline"], False)
+                saved = run["settings"]
+                if isinstance(saved, dict):
+                    self.assertEqual({key: saved[key] for key in chosen}, chosen)
 
-            # Turned on, nothing else in the file changes, and the rows say so.
-            run = self.next_ui_run("online-settings", switch(), settings=chosen, env_extra=env, **self.TALL)
-            saved = run["settings"]
-            assert isinstance(saved, dict)
-            self.assertIs(saved["go_offline"], True)
-            self.assertEqual({key: saved[key] for key in chosen}, chosen)
-            for row in ("ONLINE PLAY: OFFLINE", "DOWNLOAD COVER ART: OFFLINE", "SHOW NEWS: OFFLINE",
-                        "ACHIEVEMENTS: OFFLINE", "LOCAL PLAY: OFF"):
-                self.assertIn(row, page(run).upper())
+            # Turned on, nothing in the settings changes, and the rows say so. In another launcher
+            # it holds here too, and a setting saved here afterwards does not turn it off.
+            for there in (False, True):
+                on = (("WAIT_LAID_OUT=5000", "OTHER_LAUNCHER_OFFLINE=1", "WAIT_MS=500", "KEY_RETURN",
+                       "WAIT_MS=200", "KEY_RETURN", "WAIT_MS=400") if there else switch())
+                run = self.next_ui_run("online-settings", on, settings=chosen, env_extra=env, **self.TALL)
+                self.assertIs(run["go_offline"], True)
+                saved = run["settings"]
+                self.assertEqual(saved is not None, there, "only the other setting changed here is saved")
+                if isinstance(saved, dict):
+                    self.assertNotIn("go_offline", saved)
+                    self.assertEqual({key: saved[key] for key in chosen}, chosen)
+                for row in ("ONLINE PLAY: OFFLINE", "DOWNLOAD COVER ART: OFFLINE", "SHOW NEWS: OFFLINE",
+                            "ACHIEVEMENTS: OFFLINE", "LOCAL PLAY: OFF"):
+                    self.assertIn(row, page(run).upper())
 
     UPDATE_QUESTION_VIEW = ("library", "16")  # PLAYER_UI_ROUTE_UPDATE_QUESTION
     UPDATE_QUESTION_YES = str(0x4418)  # PLAYER_UI_ID_UPDATE_QUESTION_YES

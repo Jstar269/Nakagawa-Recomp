@@ -502,11 +502,11 @@ static void test_refused_start_opens_nothing(void) {
     cfg.prefix_len = 8u;
     cfg.any_port_for_test = true;
     char why[160] = "unset";
-    nk_offline_set(true);
+    nk_offline_force_for_test(true);
     CHECK(nk_lan_host_start(&cfg, why, sizeof why) == NULL && strcmp(why, "Go offline is on") == 0,
           "offline: hosting is refused (%s)", why);
     CHECK(nk_lan_host_listeners_opened() == before, "offline: nothing listens");
-    nk_offline_set(false);
+    nk_offline_force_for_test(false);
     NkLanHost *host = nk_lan_host_start(&cfg, why, sizeof why);
     CHECK(host != NULL && nk_lan_host_listeners_opened() == before + 2u, "online again: the room opens");
     nk_lan_host_stop(host);

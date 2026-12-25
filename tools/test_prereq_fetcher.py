@@ -31,6 +31,7 @@ REPOSITORY_ROOT_FOR_TESTS = Path(__file__).resolve().parent.parent
 from nk_core.prereq_fetcher import (
     PrerequisiteFetchError,
     default_data_root,
+    _refuse_when_offline,
     download_verified_item,
     install_items,
     _pinned_sources,
@@ -2318,14 +2319,35 @@ class TestGoOffline(unittest.TestCase):
         self.assertEqual(source.count("_allow_listed_opener("), 2, "one definition, one use")
         self.assertEqual(re.findall(r"\w+\.open\(\w+, timeout", source), ["opener.open(request, timeout"])
         body = source.split("def download_verified_item(", 1)[1]
-        self.assertLess(body.index('os.environ.get("SR_OFFLINE") == "1"'), body.index("_allow_listed_opener("))
-        with tempfile.TemporaryDirectory() as scratch, patch.dict(os.environ, {"SR_OFFLINE": "1"}), \
-                patch("nk_core.prereq_fetcher._allow_listed_opener") as opener:
-            with self.assertRaisesRegex(PrerequisiteFetchError, "Go offline is on"):
-                download_verified_item({"id": "tool", "size_bytes": 4, "sha256": "0" * 64, "filename": "tool",
-                                        "url": "https://repo.msys2.org/tool", "host": "repo.msys2.org",
-                                        "allowed_hosts": ["repo.msys2.org"]}, Path(scratch) / "tool")
-            opener.assert_not_called()
+        self.assertLess(body.index("_refuse_when_offline()"), body.index("_allow_listed_opener("))
+        item = {"id": "tool", "size_bytes": 4, "sha256": "0" * 64, "filename": "tool",
+                "url": "https://repo.msys2.org/tool", "host": "repo.msys2.org",
+                "allowed_hosts": ["repo.msys2.org"]}
+        with tempfile.TemporaryDirectory() as scratch:
+            switch, target = Path(scratch) / "go-offline", Path(scratch) / "tool"
+            switch.write_bytes(b"")
+            with patch.dict(os.environ, {"SR_OFFLINE_FILE": str(switch)}), \
+                    patch("nk_core.prereq_fetcher._allow_listed_opener") as opener:
+                with self.assertRaisesRegex(PrerequisiteFetchError, "Go offline is on"):
+                    download_verified_item(item, target)
+                opener.assert_not_called()
+                # Turned on while it downloads: no more is read, and nothing is kept.
+                switch.unlink()
+                response = opener.return_value.open.return_value.__enter__.return_value
+                response.headers.get.return_value = None
+
+                def read(_size: int) -> bytes:
+                    switch.write_bytes(b"")
+                    return b"a"
+
+                response.read.side_effect = read
+                with self.assertRaisesRegex(PrerequisiteFetchError, "Go offline is on"):
+                    download_verified_item(item, target)
+                self.assertEqual((opener.return_value.open.call_count, response.read.call_count), (1, 1))
+                self.assertEqual([path.name for path in Path(scratch).iterdir()], ["go-offline"])
+            for name in ("", str(Path(scratch) / "none"), str(switch / "below")):
+                with self.subTest(name=name), patch.dict(os.environ, {"SR_OFFLINE_FILE": name}):
+                    _refuse_when_offline()
 
     def test_android_code_opens_no_connection(self) -> None:
         self.assertTrue(list((REPO_ROOT / "android").rglob("*.java")), "the app's Java code is read")
@@ -2336,9 +2358,14 @@ class TestGoOffline(unittest.TestCase):
 
     def test_the_games_are_told(self) -> None:
         launch = (REPO_ROOT / "src/core/nk_launch.c").read_text(encoding="utf-8")
-        self.assertIn('session->config.offline ? "SR_OFFLINE=1" : "SR_OFFLINE=0"', launch)
-        self.assertIn('getenv("SR_OFFLINE")',
+        self.assertIn('"SR_OFFLINE_FILE=%s", nk_offline_file()', launch)
+        builder = (REPO_ROOT / "src/player/package_builder.c").read_text(encoding="utf-8")
+        self.assertIn('"SR_OFFLINE_FILE=%s", nk_offline_file()', builder)
+        self.assertIn('getenv("SR_OFFLINE_FILE")',
                       (REPO_ROOT / "src/core/nk_shared_helpers.c").read_text(encoding="utf-8"))
+        # A paused game's own threads stand still, so the pause looks for it.
+        self.assertIn(".paused_pass = sr_net_paused_look,",
+                      (REPO_ROOT / "src/rt/driver.c").read_text(encoding="utf-8"))
 
 
 class TestNetworkEgressAllowlist(unittest.TestCase):
@@ -2499,7 +2526,7 @@ class TestNetworkEgressAllowlist(unittest.TestCase):
         # Cover art: off by default, and a tick with the switch off returns before any batch.
         self.assertIn("settings->download_cover_art = false;", pstate)
         tick = main.split("static void player_cover_art_tick(", 1)[1]
-        off = tick.index("if (!app->settings.download_cover_art || app->settings.go_offline) {")
+        off = tick.index("if (!app->settings.download_cover_art || nk_offline()) {")
         self.assertIn("        return;\n    }\n", tick[off:tick.index("\n    }\n", off) + 7])
         self.assertLess(off, tick.index("batch->transport = player_ui_test_cover_art_transport();"))
         # The server list: Online play is off by default, and its consent comes before the
@@ -2524,7 +2551,7 @@ class TestNetworkEgressAllowlist(unittest.TestCase):
         # switch is off.
         self.assertIn("settings->online_news = false;", pstate)
         news = main.split("static void player_news_start(", 1)[1]
-        self.assertLess(news.index("if (!app->news_available || !app->settings.online_news || app->settings.go_offline ||"),
+        self.assertLess(news.index("if (!app->news_available || !app->settings.online_news || nk_offline() ||"),
                         news.index("SDL_CreateThread(player_news_thread"))
         self.assertEqual(len(re.findall(r"SDL_CreateThread\(player_news_thread", main)), 1)
         self.assertEqual(len(re.findall(r"\bplayer_news_native_get\b", main)), 2)

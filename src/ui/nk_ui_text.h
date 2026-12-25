@@ -951,8 +951,10 @@ NkUiTextBackend nk_ui_text_fixed(void);
    state of a feature that is on, and the reason on a page that would connect. */
 #define NK_UI_EN_SETTINGS_GO_OFFLINE "Go offline"
 #define NK_UI_EN_SETTINGS_GO_OFFLINE_SENTENCE "Stops everything Nakagawa does online. Your choices below stay saved."
-#define NK_UI_EN_SETTINGS_GO_OFFLINE_GAME "The running game leaves online play until you start it again."
-#define NK_UI_EN_SETTINGS_GO_OFFLINE_GAME_NOT_TOLD "The running game couldn't be told. Close it to end its connection."
+#define NK_UI_EN_SETTINGS_GO_OFFLINE_SENTENCE_ANDROID "Stops everything Nakagawa does online. A game in the background goes offline when you go back to it."
+#define NK_UI_EN_SETTINGS_GO_OFFLINE_GAME "The running game stays out of online play until you start it again."
+#define NK_UI_EN_SETTINGS_GO_OFFLINE_STILL_OFF "Go offline is still off. Nakagawa couldn't save it. Try again."
+#define NK_UI_EN_SETTINGS_GO_OFFLINE_STILL_ON "Go offline is still on. Nakagawa couldn't save it. Try again."
 #define NK_UI_EN_SHARED_OFFLINE "Offline"
 #define NK_UI_EN_SHARED_OFFLINE_REASON "Go offline is on in Settings."
 #define NK_UI_EN_SETTINGS_ONLINE_AND_DEVELOPER_OPTIONS "Online and developer options"

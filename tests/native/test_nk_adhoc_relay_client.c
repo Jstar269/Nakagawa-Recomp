@@ -1285,7 +1285,7 @@ static void test_offline_opens_nothing(void) {
         TSock ds = t_listen_loopback(&dp);
         NkAdhocRelayConfig cfg = {hosts[i], lp, dp, NK_RELAY_PORT_OFFSET};
         CHECK(ls != T_INV && ds != T_INV, "offline: server ready");
-        nk_offline_set(true);
+        nk_offline_force_for_test(true);
         offline_hook_calls = 0;
         nk_relay_client_set_resolve_hook_for_test(offline_resolve_hook, NULL);
         NkAdhocRelayClient *c = nk_relay_client_create(&cfg);
@@ -1304,7 +1304,7 @@ static void test_offline_opens_nothing(void) {
         CHECK(offline_hook_calls == 0, "offline: no name is looked up");
         nk_relay_client_destroy(c);
         nk_relay_client_set_resolve_hook_for_test(NULL, NULL);
-        nk_offline_set(false);
+        nk_offline_force_for_test(false);
         t_close(lobby);
         t_close(data);
         t_close(ls);

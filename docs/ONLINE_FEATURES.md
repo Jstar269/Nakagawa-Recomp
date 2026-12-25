@@ -69,19 +69,26 @@ on either: it is the one switch that stops everything.
 The page's first row ([#4959](https://github.com/Jstar269/nakagawa-recomp/issues/4959)), off by default. While it is on,
 nothing in the launcher or in a game connects, listens or sends, on the internet, on the home network or to Discord.
 
-- **Choices stay.** It changes no other setting. The other rows say "Offline" while it is on, and turning it off brings
+- **Choices stay.** It changes no setting. The other rows say "Offline" while it is on, and turning it off brings
   back exactly what was chosen before.
+- **A file, not a setting.** The switch is the file `go-offline` beside `settings.json`: it is on while the file is
+  there. Every launcher and every game looks for it, at most every 250 ms. So a second launcher that saves its older
+  settings can't turn it off, a game that another launcher started finds it, and a damaged `settings.json` does not
+  lose it. A name that can't be looked up counts as there. When the file can't be written or deleted, the switch
+  stays as it was and the row says so.
 - **One check.** Every place that opens a connection calls `nk_offline()` (`src/core/nk_shared_helpers.h`) itself, in the
   same function. `tools/test_prereq_fetcher.py` (`TestGoOffline`) fails for a new one that does not.
 - **Under way.** A request that is open is ended, and a build tools download stops. An unpack or an install that needs
   no connection goes on.
-- **A running game.** It is told to leave ad hoc play and connects to nothing until it is started again, also when the
-  switch goes off meanwhile. A paused game leaves when it goes on. If it can't be told, the row says so.
-- **A game started while it is on** gets `SR_OFFLINE=1` and no ad hoc server.
+- **A running game** gets the file's name in `SR_OFFLINE_FILE`. Once it has seen the file it leaves ad hoc play, closes a
+  room it hosts and connects to nothing until it ends, also when the switch goes off meanwhile. The pause looks
+  for the file too, so a paused game leaves as well.
+- **On Android** a game that is not on the screen stands still, its pause included. It leaves when you go back to it,
+  and the row says so.
+- **A game started while it is on** gets no ad hoc server.
 - **Links** open in your browser, which is not Nakagawa's connection. They still work.
-- **Setting.** `go_offline` in `settings.json`; a value that is not true or false counts as on. It does not use the
-  reserved `network_mode`: every settings file already holds `"offline"` there, so all players would have been taken
-  offline.
+- **Not `network_mode`.** Every settings file already holds `"offline"` in that reserved key, so using it would have
+  taken all players offline.
 
 ## Update check
 

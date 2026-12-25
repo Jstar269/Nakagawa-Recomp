@@ -558,7 +558,7 @@ PackageHttpCancel *package_http_cancel_create(void);
 void package_http_cancel(PackageHttpCancel *cancel);
 void package_http_cancel_destroy(PackageHttpCancel *cancel);
 
-/* Go offline (#4959), called once nk_offline_set(true) has stopped new requests: ends each native
+/* Go offline (#4959), called once nk_offline() has stopped new requests: ends each native
  * request on its way now, as package_http_cancel ends one, but leaves its cancel usable, so later
  * requests work once the player is online again. Off Windows there is nothing to do here: the
  * libcurl client reads nk_offline() wherever it reads its cancel. */
