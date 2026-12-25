@@ -564,6 +564,7 @@ static const char *g_go_offline_game; /* what became of the game that ran online
 static bool g_news_stored_on = false;
 static bool g_cover_art_unavailable = false;
 static bool g_cover_art_stored_on = false;
+static bool g_performance_on = false; /* Performance mode (#5339) on every page a case draws */
 
 /* The check rows player_state.c gives a disc, in its words (#1302). */
 static const PlayerUiCheckRow k_disc_rows_ready[] = {
@@ -901,7 +902,8 @@ static PlayerUiAction draw_settings_case(NkUi *ui, FlowCase which) {
             settings.online_check[i] = (PlayerUiOnlineCheckLine){
                 names[i], "The server took too long to answer. Try again later.", "TIMED_OUT", PLAYER_UI_ONLINE_CHECK_BAD};
     }
-    settings.performance_mode = which == FLOW_SETTINGS_PERFORMANCE || which == FLOW_SETTINGS_HELD;
+    settings.performance_mode = g_performance_on || which == FLOW_SETTINGS_PERFORMANCE ||
+                                which == FLOW_SETTINGS_HELD;
     if (which == FLOW_SETTINGS_HELD) settings.ui_sounds = settings.launcher_music = true;
     settings.performance_gpu = "Texture filtering, Widescreen, Smooth motion, Sharper enlarging, "
                                "Supersampling and Smart 2D filter";
@@ -13520,6 +13522,14 @@ static void test_cover_art_row_asks_the_transport(void) {
                       strstr(dump, "thumbnails.libretro.com") != NULL &&
                       !dump_says(dump, NK_UI_STR(SETTINGS_COVER_ART_STORED_ON)),
                   "a build that can download covers offers the switch and names its host");
+            /* #5339: Performance mode holds the choice only while it is On, and the row says so. */
+            g_performance_on = true;
+            const bool held = dump_flow_case(pages[p], dump, sizeof(dump)) &&
+                              dump_says(dump, NK_UI_STR(SETTINGS_PERFORMANCE_HELD_SENTENCE));
+            CHECK(held == (stored != 0) &&
+                      (strstr(dump, "thumbnails.libretro.com") != NULL) == (stored == 0),
+                  "with Performance mode on, Download cover art says so exactly when it is On");
+            g_performance_on = false;
         }
         g_cover_art_unavailable = true;
         g_cover_art_stored_on = false;

@@ -9235,6 +9235,31 @@ class NativePlayerUiTests(unittest.TestCase):
                     self.assertEqual(frames[-1]["next_route"], "2", "the game's page is open")
                     self.assertEqual({frame["error"] for frame in frames}, {"NONE"})
 
+    def test_next_ui_cover_art_download_ends_and_comes_back_with_go_offline_and_performance_mode(self) -> None:
+        """#4959 #5339: a cover download under way ends when Go offline or Performance mode comes on,
+        and its cover is asked for again once neither is on. The server never answers here, so
+        a download that isn't ended is still the first one, and none is counted as no cover."""
+        with tempfile.TemporaryDirectory(prefix=".cover-art-", dir=ROOT) as tmp:
+            iso, _, _, cover_dir, disc_list = self.verified_cover_disc(Path(tmp))
+            offline, online = (("OTHER_LAUNCHER_OFFLINE=1", "WAIT_MS=600"),
+                               ("OTHER_LAUNCHER_OFFLINE=0", "WAIT_MS=900"))
+            switch = ("KEY_RETURN", "WAIT_MS=600")  # Performance mode's, focused as its page opens
+            run = self.next_ui_run(
+                "library",
+                ("WAIT_VIEW=experimental|unsupported|supported|error,15000", "WAIT_MS=100", "KEY_RETURN",
+                 "WAIT_MS=900", *offline, *online,
+                 "KEY_S", "WAIT_VIEW=settings,5000", "WAIT_LAID_OUT=5000",
+                 f"KEY_DOWN_TO={self.SETTINGS_FOCUS['performance']},12", "KEY_RETURN", "WAIT_LAID_OUT=5000",
+                 *switch, *switch, "WAIT_MS=300",
+                 # Both on: Performance mode still holds it when Go offline ends.
+                 *switch, *offline, *online),
+                drop_bytes=("source-owned.iso", iso), disc_list=disc_list, timeout=90,
+                settings={"download_cover_art": True},
+                env_extra={"NK_UI_TEST_COVER_ART_DIR": str(cover_dir), "NK_UI_TEST_HTTP_FAILURE": "stall"})
+        self.assertIn(self.SETTINGS_FOCUS["performance_toggle"], self.focus_trail(run))
+        self.assertEqual(str(run["stdout"]).count("[PLAYER_UI_TEST] cover_art_request="), 3,
+                         "at first, after Go offline, and after Performance mode")
+
     # Check online features (#4759): the wheel brings the last row into view, and a click opens
     # its page, where CHECK NOW has the focus.
     ONLINE_CHECK_OPEN = ("WAIT_LAID_OUT=5000", "MOUSE_MOVE=640,300", "MOUSE_WHEEL=-8",
@@ -11335,6 +11360,38 @@ class NativePlayerUiTests(unittest.TestCase):
                     self.assertEqual(phases, ["available", "downloaded", "installed"], run["stdout"])
                     self.assertEqual(requests.count(UPDATE_RELEASES_URL), 2, "it asked again")
                     self.assertEqual(len(requests), 6, "the release's four files, each once")
+
+    @unittest.skipUnless(sys.platform == "linux" and platform.machine() == "x86_64",
+                         "a check that waits for its answer needs a named pipe, and the update's file is Linux's")
+    def test_update_download_is_kept_when_go_offline_ends_the_next_check(self) -> None:
+        """#4959 #5920: the page was left and opened again, and Go offline comes on while its check
+        waits for GitHub. The finished download is still there, with Install focused."""
+        with tempfile.TemporaryDirectory(prefix=".update-next-", dir=ROOT) as tmp:
+            answer = Path(tmp) / "releases.json"
+            os.mkfifo(answer)
+            waited: list[bool] = []
+
+            def server() -> None:
+                # Opens when the check does; the check's answer, nothing, comes after the switch.
+                with answer.open("wb"):
+                    waited.append(True)
+                    time.sleep(2.5)
+
+            thread = threading.Thread(target=server, daemon=True)
+            thread.start()
+            run, steps, requests = self.update_run(
+                "updates", (*self.UPDATE_DOWNLOADED_THEN_LEFT, "WAIT_MS=300", "OTHER_LAUNCHER_OFFLINE=1",
+                            f"WAIT_UPDATE=downloaded,{UPDATE_STEP_TIMEOUT_MS}", "WAIT_MS=200",
+                            "KEY_RETURN", f"WAIT_UPDATE=installed,{UPDATE_STEP_TIMEOUT_MS}"),
+                {}, env_extra={"NK_UI_TEST_UPDATE_NEXT_DIR": tmp,
+                               "NK_UI_TEST_UPDATE_NEXT_AFTER_DOWNLOAD": "1"})
+            thread.join(timeout=10)
+        self.assertEqual(waited, [True], "the second check waited")
+        self.assertIs(run["go_offline"], True)
+        phases = [phase for phase, _ in itertools.groupby(
+            step["update"] for step in steps if step["update"] != "checking")]
+        self.assertEqual(phases, ["available", "downloaded", "installed"], run["stdout"])
+        self.assertEqual(requests.count(UPDATE_RELEASES_URL), 2, "it asked again")
 
     def test_update_download_that_is_out_of_date_or_changed_is_forgotten(self) -> None:
         """#5920: a newer release replaces the finished download, and one that changed or was

@@ -991,6 +991,54 @@ static void test_a_slow_player_at_the_end(void) {
     }
 }
 
+/* A connection the host is already ending when the switch goes on: its player has left the room and still has much to
+ * read. It goes with the host too, and what waits is not left to the system to send.
+ * MUTANT: ending_free closes its socket as after a normal end. */
+static void test_go_offline_drops_an_ending_connection(void) {
+    Rig r;
+    if (!rig_start(&r, NULL)) return;
+    Raw a, b, pa, pb;
+    CHECK(raw_login(&r, &a, MAC_A, "Sender", PRODUCT, 0u) && raw_login(&r, &b, MAC_B, "Reader", PRODUCT, 0u),
+          "offline, ending: both log in");
+    raw_data(&r, &pa, NK_RELAY_INIT_PDP, MAC_A, 0x5000u, NULL, 0u, 0u, 0);
+    raw_data(&r, &pb, NK_RELAY_INIT_PDP, MAC_B, 0x5000u, NULL, 0u, 0u, 4096);
+    SPIN_UNTIL(&r, stats(&r).data_conns == 2u, 1000u);
+    static uint8_t block[NK_RELAY_PDP_MAX];
+    size_t given = 0u;
+    for (unsigned i = 0u; i < 60u; i++) {
+        if (!raw_pdp_send(&r, &pa, MAC_B, 0x5000u, block, sizeof block)) break;
+        given += NK_RELAY_PDP_HEADER_SIZE + sizeof block;
+    }
+    rig_spin(&r, 50u);
+    raw_close(&b); /* its data socket stays open, so the player leaves at the time limit */
+    SPIN_UNTIL(&r, stats(&r).data_conns == 1u, 3000u);
+    const size_t arrived = t_waiting(pb.fd);
+    CHECK(stats(&r).data_conns == 1u && arrived < given / 2u,
+          "offline, ending: the host ends it while much still waits (%u of %u arrived)", (unsigned)arrived,
+          (unsigned)given);
+    nk_offline_force_for_test(true);
+    nk_lan_host_stop(r.h);
+    r.h = NULL;
+    size_t got = 0u;
+    int closed = 0;
+    const uint64_t end = test_now_ms() + 2000u;
+    while (!closed && test_now_ms() < end) {
+        static char bytes[65536];
+        const long n = (long)recv(pb.fd, bytes, sizeof bytes, 0);
+        if (n > 0) got += (size_t)n;
+        else if (n == 0 || !t_would_block()) closed = 1;
+        else test_sleep_ms(1u);
+    }
+    nk_offline_force_for_test(false);
+    CHECK(closed && got <= arrived, "offline, ending: %u bytes went out after the switch",
+          (unsigned)(got > arrived ? got - arrived : 0u));
+    raw_close(&pa);
+    raw_close(&pb);
+    raw_close(&a);
+    raw_close(&b);
+    rig_stop(&r);
+}
+
 /* One player connects from one port to three listeners: these are three sockets, and none replaces
  * another. */
 static void test_one_port_to_three_listeners(void) {
@@ -3230,6 +3278,7 @@ int main(void) {
     test_a_waiting_login_is_no_flood();
     test_go_offline_ends_at_once();
     test_a_slow_player_at_the_end();
+    test_go_offline_drops_an_ending_connection();
     test_one_port_to_three_listeners();
     test_reopened_socket_order();
     test_leaving_is_bounded();
