@@ -1321,45 +1321,81 @@ LLVM_BACKEND_SOURCES = ("tools/codegen_llvm.py", "tools/llvm_ir.py", "tools/lowe
                         "src/rt/llvm_abi.c", "src/rt/llvm_abi.h")
 
 
-#: One word of Make's flags: Make splits at white space that has no backslash before it.
-_MAKE_FLAG_WORD = re.compile(r"(?:\\.|[^\s\\]|\\\Z)+", re.DOTALL)
+#: One word of Make's flags: Make splits at blanks, and a backslash hides the character after it.
+_MAKE_FLAG_WORD = re.compile(r"(?:\\.|[^ \t\\]|\\\Z)+", re.DOTALL)
 #: A setting among them: NAME, then =, :=, ::=, :::=, +=, ?= or !=, then the value.
-_MAKE_FLAG_SETTING = re.compile(r"([^\s:#=+?!]+)(:{1,3}|[+?!])?=(.*)", re.DOTALL)
+_MAKE_FLAG_SETTING = re.compile(r"\s*([^\s:#=+?!]+)\s*(:{1,3}|[+?!])?=\s*(.*)", re.DOTALL)
+#: --eval, shortened or not, and -E, also behind other short options. Group 1 is what stands in the
+#: same word, None when the text is the next one.
+_MAKE_FLAG_EVAL = re.compile(r"(?:--e(?:v(?:al?)?)?(?:=(.*))?|-(?!-)[^CEfIjlOoW]*E(.*))", re.DOTALL)
+#: The options whose argument can be the next word: a setting there is the argument.
+_MAKE_FLAG_TAKES_NEXT = re.compile(r"-(?!-)[^CEfIjlOoW]*[CfIoW]|--(?:as|di|f|inc|m|ne|ol|wh)[a-z-]*")
 
 
 class _MakeSetting(NamedTuple):
     value: str
     source: str | None   #: the variable that sets it: `name` itself, MAKEFLAGS or GNUMAKEFLAGS
-    computed: bool       #: Make works the value out itself (`!=` runs a command, `$` names a variable)
+    computed: bool       #: only Make can work the value out
+
+
+def _without_dollars(text: str) -> tuple[str, bool]:
+    """`text` as Make expands it, and whether it holds a reference, which only Make can follow."""
+    parts = text.split("$$")
+    return "$".join(parts), any("$" in part for part in parts)
 
 
 def _make_setting(environment: Mapping[str, str], name: str) -> _MakeSetting:
-    """What GNU make reads for `name` with this environment, by the rules of its own flags.
+    """What GNU make reads for `name` with this environment, or that only Make can say.
 
     Make takes the settings of GNUMAKEFLAGS and then those of MAKEFLAGS as its command line, so they
     win over a variable of the environment and the last one wins; `+=` adds to what is there and `?=`
-    sets only what is not. `--eval=NAME=value` sets it too, before the command line does. Every
-    question about a variable of the build goes through here, so no spelling is seen by one of them
-    and missed by another.
+    sets only what is not. `--eval=NAME=value` sets it too, before the command line does.
+
+    This follows no more of Make than that. Where the flags hold anything that could set a variable in
+    another way, a `$` reference or an --eval that is not one plain setting, every variable counts as
+    computed: what isn't understood is never taken for "not set". Every question about a variable of
+    the build goes through here, so no spelling is seen by one of them and missed by another.
     """
-    setting = _MakeSetting(environment.get(name, ""), name if name in environment else None, False)
+    value, computed = _without_dollars(environment.get(name, ""))
+    setting = _MakeSetting(value, name if name in environment else None, computed)
     evaluated: list[tuple[str, str]] = []
     command_line: list[tuple[str, str]] = []
     for source in ("GNUMAKEFLAGS", "MAKEFLAGS"):
-        for word in _MAKE_FLAG_WORD.findall(environment.get(source, "")):
-            # A path on Windows can stand here as it is, so only what Make's own quoting doubles or
-            # hides is taken back: a space and the backslash itself.
-            text = re.sub(r"\\([\s\\])", r"\1", word)
-            if text.startswith("--eval="):
-                evaluated.append((source, re.sub(r"\A(?:(?:override|export)\s+)+", "",
-                                                 text.removeprefix("--eval=").strip())))
+        flags, unknown = _without_dollars(environment.get(source, ""))
+        words = [re.sub(r"\\(.)", r"\1", word, flags=re.DOTALL) for word in _MAKE_FLAG_WORD.findall(flags)]
+        if words and words[0][0] != "-" and "=" not in words[0]:
+            words[0] = f"-{words[0]}"
+        ended = False   # after "--" nothing is an option
+        while words:
+            word = words.pop(0)
+            option = _MAKE_FLAG_EVAL.fullmatch(word)
+            if option is not None:
+                text = option[1] if option[1] is not None else (option[2] or (words.pop(0) if words else ""))
+                plain = _MAKE_FLAG_SETTING.fullmatch(text)
+                unknown |= (ended or plain is None or plain[2] in ("+", "?", "!") or
+                            re.search(r"[#$\\\n]", text) is not None)
+                evaluated.append((source, text))
+            elif _MAKE_FLAG_TAKES_NEXT.fullmatch(word):
+                unknown |= bool(words) and "=" in words[0]
+            elif word == "--":
+                ended = True
             else:
-                command_line.append((source, text))
+                command_line.append((source, word))
+                unknown |= "$" in word.partition("=")[0]
+        if unknown:
+            return _MakeSetting(setting.value, source, True)
+    evaluated_name = any(re.match(rf"\s*{re.escape(name)}\s*:*=", text) for _, text in evaluated)
     for source, text in evaluated + command_line:
         found = _MAKE_FLAG_SETTING.fullmatch(text)
-        if found is None or found[1] != name or (found[2] == "?" and setting.source is not None):
+        if found is None or found[1] != name:
             continue
-        value, computed = found[3], found[2] == "!" or "$" in found[3]
+        if evaluated_name and setting.source is not None:
+            # -e, += and ?= decide which one counts when an --eval and something else set it.
+            return _MakeSetting(setting.value, source, True)
+        if found[2] == "?" and setting.source is not None:
+            continue
+        value, computed = _without_dollars(found[3])
+        computed |= found[2] == "!"
         if found[2] == "+" and setting.source is not None:
             value, computed = f"{setting.value} {value}", computed or setting.computed
         setting = _MakeSetting(value, source, computed)
@@ -1371,8 +1407,8 @@ def _package_make_variable(environment: Mapping[str, str], name: str) -> str:
     setting = _make_setting(environment, name)
     if setting.computed:
         raise PackageCacheError(
-            f"{setting.source} sets {name} with != or a $ reference, so its value isn't known here; "
-            f"set {name} to the plain value")
+            f"{setting.source} holds something only Make can work out (!=, a $ reference or --eval), so "
+            f"the value of {name} isn't known here; set {name} to the plain value")
     return setting.value
 
 
@@ -1440,15 +1476,15 @@ def _package_option_value(arguments: str, option: str) -> str | None:
 def _locate_make_codegen_input(
     environment: Mapping[str, str], variable: str, option: str
 ) -> tuple[str, str] | None:
-    setting = _make_setting(environment, variable)
-    if setting.value.strip():
-        source = variable if setting.source == variable else f"{setting.source} {variable}"
-        return source, setting.value.strip()
+    named = _package_make_variable(environment, variable).strip()
+    if named:
+        source = _make_setting(environment, variable).source
+        return variable if source == variable else f"{source} {variable}", named
     # Make's flags can empty a variable of the environment. It still names one, so it still counts.
     value = environment.get(variable, "").strip()
     if value:
         return variable, value
-    option_value = _package_option_value(_make_setting(environment, "CODEGEN_USER_ARGS").value, option)
+    option_value = _package_option_value(package_codegen_user_args(environment), option)
     if option_value:
         return f"CODEGEN_USER_ARGS {option}", option_value
     return None
@@ -1466,6 +1502,10 @@ def ambient_enhancement_package(environment: Mapping[str, str] | None = None) ->
     env = os.environ if environment is None else environment
     for variable, option in (("ENHANCEMENT_PACKAGE", "--enhancement-package"),
                              ("ENHANCEMENT_CODE_HOOK_PACKAGE", "--code-hook-package")):
+        for name in (variable, "CODEGEN_USER_ARGS"):
+            setting = _make_setting(env, name)
+            if setting.computed:
+                return f"{setting.source}, which only Make can work out"
         location = _locate_make_codegen_input(env, variable, option)
         if location is not None:
             return location[0]

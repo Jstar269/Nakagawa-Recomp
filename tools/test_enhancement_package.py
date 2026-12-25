@@ -4245,6 +4245,12 @@ class TestEnhancementBuildPackageWiring(unittest.TestCase):
             {"MAKEFLAGS": f"-j3 ENHANCEMENT_PACKAGE={path}"},
             {"MAKEFLAGS": f"ENHANCEMENT_PACKAGE:={path}"},
             {"MAKEFLAGS": f"--eval=ENHANCEMENT_PACKAGE={path}"},
+            {"MAKEFLAGS": f"-EENHANCEMENT_PACKAGE={path}"},
+            {"MAKEFLAGS": f"\\ENHANCEMENT_PACKAGE={path}"},
+            {"MAKEFLAGS": f"ENHANCEMENT_PACKAGE\\ =\\ {path}"},
+            {"MAKEFLAGS": "$(HIDDEN)", "HIDDEN": f"ENHANCEMENT_PACKAGE={path}"},
+            {"MAKEFLAGS": "--eval=include\\ hidden.mk"},
+            {"CODEGEN_USER_ARGS": "$(HIDDEN)"},
             {"MAKEFLAGS": "ENHANCEMENT_PACKAGE!=type\\ package.txt"},
             {"MAKEFLAGS": f"CODEGEN_USER_ARGS+=--enhancement-package={path}"},
             {"GNUMAKEFLAGS": f"-j3 ENHANCEMENT_PACKAGE={path}"},
@@ -4254,6 +4260,9 @@ class TestEnhancementBuildPackageWiring(unittest.TestCase):
                 with self.subTest(environment=environment, explicit=explicit):
                     with self.assertRaisesRegex(self.nk_cli.PackageBuildError, "environment"):
                         self._select(explicit, environment=environment)
+        # Make's own flags as a build hands them on name none.
+        self.assertEqual(self._select(environment={"MAKEFLAGS": " -j4 --jobserver-auth=3,4 -- CC=gcc A=b$$$$c"}),
+                         (None, self.root / "packages" / self.DISC))
         # Empty values name no package.
         self.assertEqual(
             self._select(environment={"ENHANCEMENT_PACKAGE": " ", "CODEGEN_USER_ARGS": "--static-verify"}),

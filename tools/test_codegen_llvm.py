@@ -607,11 +607,12 @@ class PackageCacheTests(unittest.TestCase):
         for env in ({"CODEGEN_BACKEND": "llvm"}, {"MAKEFLAGS": "-j4 CODEGEN_BACKEND=llvm"},
                     {"CODEGEN_USER_ARGS": "--stack-census --backend=llvm"},
                     {"GNUMAKEFLAGS": "CODEGEN_BACKEND=llvm"}, {"MAKEFLAGS": "CODEGEN_BACKEND:=llvm"},
-                    {"MAKEFLAGS": "-j4 -- CODEGEN_USER_ARGS+=--backend=llvm"}):
+                    {"MAKEFLAGS": "-j4 -- CODEGEN_USER_ARGS+=--backend=llvm"},
+                    {"MAKEFLAGS": "-ECODEGEN_BACKEND=llvm"}, {"MAKEFLAGS": "CODEGEN_BACKEND\\ =\\ llvm"}):
             self.assertTrue(self.pc.llvm_backend_enabled(env), env)
         # The flags win over the environment, so this one is a C build.
         self.assertFalse(self.pc.llvm_backend_enabled({"CODEGEN_BACKEND": "llvm", "MAKEFLAGS": "CODEGEN_BACKEND=c"}))
-        with self.assertRaisesRegex(self.pc.PackageCacheError, "MAKEFLAGS sets CODEGEN_BACKEND with !="):
+        with self.assertRaisesRegex(self.pc.PackageCacheError, "the value of CODEGEN_BACKEND isn't known here"):
             self.pc.llvm_backend_options({"MAKEFLAGS": "CODEGEN_BACKEND!=echo\\ llvm"})
 
     def test_a_missing_toolchain_fails_closed(self):

@@ -1582,35 +1582,45 @@ class PackageCacheTests(unittest.TestCase):
             {"V": "env", "MAKEFLAGS": "V="},
             {"GNUMAKEFLAGS": "V=a"}, {"GNUMAKEFLAGS": "V=a", "MAKEFLAGS": "V=b"},
             {"GNUMAKEFLAGS": "V=a", "MAKEFLAGS": "V+=b"}, {"GNUMAKEFLAGS": "V=a", "MAKEFLAGS": "V?=b"},
-            {"MAKEFLAGS": "--eval=V:=a"}, {"MAKEFLAGS": "--eval=V=a -j2"}, {"MAKEFLAGS": "V=a --eval=V=b"},
-            {"MAKEFLAGS": "--eval=override\\ V=a"}, {"V": "env", "MAKEFLAGS": "--eval=V=a"},
+            {"MAKEFLAGS": "--eval=V:=a"}, {"MAKEFLAGS": "--eval=V=a -j2"}, {"MAKEFLAGS": "--eval V=a"},
+            {"MAKEFLAGS": "--ev=V=a"}, {"MAKEFLAGS": "-EV=a"}, {"MAKEFLAGS": "-kEV=a"}, {"MAKEFLAGS": "kE V=a"},
+            {"MAKEFLAGS": "--eval=V\\ =\\ a"}, {"MAKEFLAGS": "--eval=W=b V=a"},
+            {"MAKEFLAGS": "V\\ =\\ a"}, {"MAKEFLAGS": "V\\ :=a"}, {"MAKEFLAGS": "V=a\\ "},
+            {"MAKEFLAGS": "\\V=a"}, {"MAKEFLAGS": "V\\=a"}, {"MAKEFLAGS": r"V=ll\vm"}, {"MAKEFLAGS": r"V=C:\Games\x"},
+            {"MAKEFLAGS": "V=a\nb"}, {"MAKEFLAGS": "V=a$$$$b"}, {"V": "a$$b"},
+            {"MAKEFLAGS": "-j2 --no-print-directory --output-sync=none -- V=a"},
         )
         make = shutil.which("mingw32-make") or shutil.which("make")
         if make is None:
             self.skipTest("TOOLCHAIN_MISSING: no make on PATH")
         makefile = self.root / "flags.mk"
-        makefile.write_text("$(info [$(V)])\nall:\n", encoding="utf-8")
+        makefile.write_text("$(info [$(V)]end)\nall:\n", encoding="utf-8")
         plain = {name: value for name, value in os.environ.items()
                  if name.upper() not in ("V", "MAKEFLAGS", "GNUMAKEFLAGS", "MFLAGS", "MAKELEVEL")}
         for case in cases:
             with self.subTest(case=case):
                 run = subprocess.run([make, "-f", str(makefile)], env=plain | case, capture_output=True, text=True,
                                      timeout=60)
-                self.assertEqual(run.stdout.splitlines()[:1], [f"[{package_cache._package_make_variable(case, 'V')}]"],
-                                 run.stderr)
+                self.assertEqual(run.stdout.partition("]end")[0],
+                                 f"[{package_cache._package_make_variable(case, 'V')}", run.stderr)
 
     def test_a_value_only_make_can_work_out_is_refused(self) -> None:
-        """A command's output or a reference isn't known here, so no cache key is made from a guess."""
-        for flags in ("V!=echo\\ a", "V=$(W)", "V=$(W) V+=b"):
-            with self.subTest(flags=flags), self.assertRaisesRegex(package_cache.PackageCacheError,
-                                                                   "MAKEFLAGS sets V with != or a "):
-                package_cache._package_make_variable({"MAKEFLAGS": flags}, "V")
-        self.assertEqual(package_cache._package_make_variable({"MAKEFLAGS": "V=$(W) V=b W!=echo"}, "V"), "b")
+        """What the reader doesn't follow is never "not set": no gate and no cache key guesses. Most of
+        these set V in Make itself, and the others are refused because they look as if they did."""
+        for case in (
+                "V!=echo\\ a", "V=$(W)", "V=$(W) V+=b", "V=a$$b", "$(X)", "V$(N)=a", "V$$(N)=a", "kI V=a", "W=$(X)", "--eval=$(X)",
+                "--eval=override\\ V=a", "--eval=include\\ x.mk", "--eval=undefine\\ V", "--eval=V=a\\ \\#c",
+                "--eval=V+=a", "--eval=V=a V+=b", "V=b --eval=V=a", "-- --eval=V=a", "--eval=", "-E",
+                "-I V=a", "-W V=a", "-o V=a", "-C V=a", "--directory V=a"):
+            for flags in ("MAKEFLAGS", "GNUMAKEFLAGS"):
+                with self.subTest(flags=flags, case=case), self.assertRaisesRegex(
+                        package_cache.PackageCacheError, f"{flags} holds something only Make can work out .* V isn't"):
+                    package_cache._package_make_variable({flags: case}, "V")
+        for environment in ({"V": "$(W)"}, {"V": "env", "MAKEFLAGS": "--eval=V=a"}):
+            with self.subTest(environment=environment), self.assertRaises(package_cache.PackageCacheError):
+                package_cache._package_make_variable(environment, "V")
         # `:::=` came with GNU make 4.4; an older one ignores it, and a setting too many is the safe side.
         self.assertEqual(package_cache._package_make_variable({"MAKEFLAGS": "V:::=a"}, "V"), "a")
-        # A Windows path that stands in the flags as it is keeps its backslashes.
-        self.assertEqual(package_cache._package_make_variable({"MAKEFLAGS": r"V=C:\Games\x.json"}, "V"),
-                         r"C:\Games\x.json")
 
     def test_a_trapped_build_is_seen_in_makes_flags(self) -> None:
         for environment in ({"NAN_TRAP": "1"}, {"MAKEFLAGS": "NAN_TRAP=1"}, {"GNUMAKEFLAGS": "NAN_TRAP:=1"}):
@@ -1626,7 +1636,7 @@ class PackageCacheTests(unittest.TestCase):
             "capabilities": ["hud_overlay", "fps_counter"],
         }), encoding="utf-8")
         environments = (
-            ({"MAKEFLAGS": f"-j3 ENHANCEMENT_PACKAGE={package_path}"},
+            ({"MAKEFLAGS": f"-j3 ENHANCEMENT_PACKAGE={package_path.as_posix()}"},
              "MAKEFLAGS ENHANCEMENT_PACKAGE"),
             ({"CODEGEN_USER_ARGS": f"--enhancement-package {package_path}"},
              "CODEGEN_USER_ARGS --enhancement-package"),
