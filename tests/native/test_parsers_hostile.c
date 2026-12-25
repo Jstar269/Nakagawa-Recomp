@@ -3660,6 +3660,22 @@ static void test_iso_stage_escapes_non_ascii_names(const char *test_dir) {
         assert(!nk_platform_dir_exists(host_root));
     }
 
+    /* The search for an archive's unpack folder needs the members in the order of their stored
+     * names: these five sort before FOO.XB as stored ("%B1.DAT") and after it as the disc
+     * spells them, which puts them in the middle of the search. */
+    static const StageDataFile sorted[] = {
+        { "FOO.XB;1", "archive" }, { "FOO.XB.D;1", "loose" }, { "\xB1.DAT;1", "1" },
+        { "\xB2.DAT;1", "2" }, { "\xB3.DAT;1", "3" }, { "\xB4.DAT;1", "4" },
+        { "\xB5.DAT;1", "5" },
+    };
+    snprintf(log_path, sizeof(log_path), "%s%cnon_ascii_sorted.log", test_dir, sep);
+    int saved = stage_stderr_begin(log_path);
+    stage_data_files(test_dir, "non_ascii_sorted", sorted, sizeof(sorted) / sizeof(sorted[0]),
+                     roots, NK_ERROR_INVALID_ISO, host_root, sizeof(host_root), NULL);
+    assert(stage_stderr_end(saved, log_path, "[STAGE_XB_FOLDER_COLLISION] DATA/FOO.XB and "
+                            "DATA/FOO.XB.D"));
+    assert(!nk_platform_dir_exists(host_root));
+
     /* 85 such bytes fill a host's 255 characters. One more, or an archive whose ".d" folder no
      * longer fits, is refused by name with nothing written; a name is never cut. */
     char most[96], over[96], archive[96];
@@ -3670,17 +3686,23 @@ static void test_iso_stage_escapes_non_ascii_names(const char *test_dir) {
     memset(archive, 0xB1, 84);   /* 252 stored characters and ".XB" are 255 */
     memcpy(archive + 84, ".XB;1", 6);
     StageDataFile longest = { most, "longest" };
-    stage_data_files(test_dir, "non_ascii_longest", &longest, 1, roots, NK_OK, host_root,
-                     sizeof(host_root), &planned);
-    size_t used = (size_t)snprintf(probe, sizeof(probe), "%s%cDATA%c", host_root, sep, sep);
+    /* The name fits every host, but Windows without long paths takes 259 characters for the
+     * whole path: there the member is refused for its path, with nothing written. */
+    size_t used = (size_t)snprintf(probe, sizeof(probe), "%s%cstage_non_ascii_longest%cDATA%c",
+                                   test_dir, sep, sep, sep);
     for (size_t i = 0; i < 85; i++)
         used += (size_t)snprintf(probe + used, sizeof(probe) - used, "%%B1");
-    assert(host_file_holds(probe, "longest"));
+    const bool path_fits = !nk_platform_path_exceeds_limit(probe, false);
+    stage_data_files(test_dir, "non_ascii_longest", &longest, 1, roots,
+                     path_fits ? NK_OK : NK_ERROR_PATH_TOO_LONG, host_root, sizeof(host_root),
+                     NULL);
+    if (path_fits) assert(host_file_holds(probe, "longest"));
+    else assert(!nk_platform_dir_exists(host_root));
     const char *const too_long[] = { over, archive };
     for (size_t i = 0; i < 2; i++) {
         StageDataFile pair[2] = { { "PLAIN.DAT;1", "plain" }, { too_long[i], "long" } };
         snprintf(log_path, sizeof(log_path), "%s%cnon_ascii_long.log", test_dir, sep);
-        int saved = stage_stderr_begin(log_path);
+        saved = stage_stderr_begin(log_path);
         stage_data_files(test_dir, "non_ascii_too_long", pair, 2, roots, NK_ERROR_INVALID_ISO,
                          host_root, sizeof(host_root), NULL);
         assert(stage_stderr_end(saved, log_path, "[STAGE_NAME_TOO_LONG] DATA/\\xB1\\xB1"));

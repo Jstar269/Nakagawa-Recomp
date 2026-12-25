@@ -31486,6 +31486,36 @@ static void test_title_config_data_census(void) {
     if (loose_root[0]) rmdir(loose_root);
 }
 
+/* Lists `folder` through sceIo: bit i of the result is set when names[i] was listed, and *others
+ * counts the entries that are none of them. */
+static unsigned hle_stored_name_listing(const char *folder, const char *const *names,
+                                        size_t count, unsigned *others) {
+    CpuState cpu;
+    const uint32_t entry_addr = 0x0910e000u;
+    unsigned seen = 0u;
+    *others = 0u;
+    hle_archive_set_path(&cpu, 0x0910b000u, folder);
+    uint32_t fd = sr_hle_test_io_dopen(&cpu);
+    expect(fd >= 3u && fd < 64u, "the folder opens for listing");
+    if (fd < 3u || fd >= 64u) return 0u;
+    for (unsigned reads = 0; reads < 32u; reads++) {
+        memset(&cpu, 0, sizeof(cpu));
+        cpu.r[4] = fd;
+        cpu.r[5] = entry_addr;
+        MEM_W32(entry_addr + 0x15cu, 0u);
+        if (sr_hle_test_io_dread(&cpu) != 1u) break;
+        const char *name = (const char *)SR_HOST_LINEAR(entry_addr + 0x58u);
+        size_t match = 0;
+        while (match < count && strcmp(name, names[match]) != 0) match++;
+        if (match < count) seen |= 1u << match;
+        else (*others)++;
+    }
+    memset(&cpu, 0, sizeof(cpu));
+    cpu.r[4] = fd;
+    expect(sr_hle_test_io_dclose(&cpu) == 0u, "the listing closes");
+    return seen;
+}
+
 /* #3572: setup stores a disc file whose name is not plain ASCII under an ASCII name made from the
  * disc's bytes (tools/test_iso_parity.py stages the same names). Opening, sizing and listing it
  * through sceIo use the disc's own bytes, with the extracted-data index and beside an archive. */
@@ -31546,30 +31576,17 @@ static void test_loose_names_outside_ascii(void) {
         expect(hle_archive_route_open_result("disc0:/PSP_GAME/USRDIR/names/%C3%A9.dat") ==
                    0x80010002u, "a name that only looks stored opens no other file");
 
-        CpuState cpu;
-        const uint32_t entry_addr = 0x0910e000u;
-        unsigned seen = 0u, others = 0u;
-        hle_archive_set_path(&cpu, 0x0910b000u, "disc0:/PSP_GAME/USRDIR/names");
-        uint32_t fd = sr_hle_test_io_dopen(&cpu);
-        expect(fd >= 3u && fd < 64u, "the folder opens for listing");
-        for (unsigned reads = 0; fd < 64u && reads < 32u; reads++) {
-            memset(&cpu, 0, sizeof(cpu));
-            cpu.r[4] = fd;
-            cpu.r[5] = entry_addr;
-            MEM_W32(entry_addr + 0x15cu, 0u);
-            if (sr_hle_test_io_dread(&cpu) != 1u) break;
-            const char *name = (const char *)SR_HOST_LINEAR(entry_addr + 0x58u);
-            size_t match = 0;
-            while (match < FILES &&
-                   strcmp(name, match == 8u ? "\x83\\" : files[match].guest) != 0) match++;
-            if (match < FILES) seen |= 1u << match;
-            else others++;
-        }
+        const char *names[FILES];
+        unsigned others = 0u;
+        for (size_t i = 0; i < FILES; i++) names[i] = i == 8u ? "\x83\\" : files[i].guest;
+        unsigned seen = hle_stored_name_listing("disc0:/PSP_GAME/USRDIR/names", names, FILES,
+                                                &others);
         expect(seen == (1u << FILES) - 1u, "the listing gives every file the disc's own bytes");
         expect(others == (archive ? 1u : 0u), "and names nothing else but the archive's member");
-        memset(&cpu, 0, sizeof(cpu));
-        cpu.r[4] = fd;
-        expect(sr_hle_test_io_dclose(&cpu) == 0u, "the listing closes");
+        static const char *const inner[] = { "in.dat" };
+        seen = hle_stored_name_listing("disc0:/PSP_GAME/USRDIR/names/\x83\\", inner, 1u, &others);
+        expect(seen == 1u && others == 0u,
+               "a folder stored escaped lists its file under the disc's own name");
     }
     (void)nk_remove_utf8(path);
     for (size_t i = 0; i < FILES; i++) {

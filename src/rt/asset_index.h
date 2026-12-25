@@ -329,8 +329,9 @@ static inline void sr_vfs_disc_path_from_host(char *path) {
 
 /* Convert an extracted-tree relative path to the guest lookup key and retain
  * the archive variant.  A name setup stored in its escaped form gives the key of the
- * disc's own name; an unpacked archive's members keep the names the archive gave them.  Keeping this in the portable core makes the synthetic
- * tree selftest exercise the same key contract as the Windows walker. */
+ * disc's own name; an unpacked archive's members keep the names the archive gave them.
+ * Keeping this in the portable core makes the synthetic tree selftest exercise the same
+ * key contract as the Windows walker. */
 static inline int sr_asset_index_key_from_rel(const char *relative,
                                               char **key_out, int *variant_out) {
     if (!relative || !key_out || !variant_out) return 0;
@@ -769,9 +770,9 @@ static inline int sr_asset_index_dir_prefix(const char *dir_key, char *out,
  * key's tail and the host path's tail describe the same component sequence, so
  * the child is the component `depth` positions from the end of the host path
  * (depth 1 = last component).  A name setup stored in its escaped form is reported as the
- * disc spells it, when that is the name the key was made from.  Falls back to the folded key component when the
- * host path cannot supply one, which keeps the listing complete rather than
- * dropping a real entry. */
+ * disc spells it, when that is the name the key was made from.  Falls back to the folded
+ * key component when the host path cannot supply one, which keeps the listing complete
+ * rather than dropping a real entry. */
 static inline void sr_asset_index_child_name(const char *host, size_t depth,
                                              const char *folded, size_t folded_len,
                                              char *out, size_t cap) {
