@@ -1062,7 +1062,7 @@ NkUiTextBackend nk_ui_text_fixed(void);
 #define NK_UI_EN_SETTINGS_PRESET_TWIN_ALLOCATION_REFUSED "Full 32-bit color is off: its extra buffers could not be allocated. This session uses native color."
 #define NK_UI_EN_SETTINGS_PRESET_TWIN_UNKNOWN_REFUSED "Full 32-bit color could not be used. This session uses native color."
 #define NK_UI_EN_SETTINGS_PRESET_HANDHELD "Handheld"
-#define NK_UI_EN_SETTINGS_PRESET_HELD "Performance mode is on. It keeps games at 1x and this preset's extras off."
+#define NK_UI_EN_SETTINGS_PRESET_HELD "Performance mode is on. Games stay at 1x, and the extras it holds stay off."
 #define NK_UI_EN_SETTINGS_PRESET_HIGH "High"
 #define NK_UI_EN_SETTINGS_PRESET_LOW "Low"
 #define NK_UI_EN_SETTINGS_PRESET_MEDIUM "Medium"

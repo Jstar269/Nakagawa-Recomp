@@ -1487,7 +1487,8 @@ static void player_go_back(PlayerApp *app, SDL_Window *window, bool *running,
         player_app_close_achievements_sign_in(app);
     } else if (app->active_view == VIEW_PREREQ_ABOUT) {
         player_app_close_notices(app);
-    } else if (app->performance_page || app->active_view == VIEW_BUILD_CACHE ||
+    } else if ((app->active_view == VIEW_SETTINGS && app->performance_page) ||
+               app->active_view == VIEW_BUILD_CACHE ||
                app->active_view == VIEW_UPDATES ||
                app->active_view == VIEW_CONFIRM_FACTORY_RESET ||
                app->active_view == VIEW_ONLINE_SETTINGS ||

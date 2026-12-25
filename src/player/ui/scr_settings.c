@@ -355,11 +355,13 @@ static void settings_main(NkUi *ui, const PlayerUiSettingsModel *model, float wi
             bool has_notice = model->notice != NULL && model->notice[0] != '\0';
             nk_ui_text_role(ui, SET_ID_TEXT + 1u,
                             has_notice ? model->notice
-                            : model->performance_mode
-                                ? NK_UI_STR(SETTINGS_PERFORMANCE_HELD_LINE)
-                                : NK_UI_STR(SETTINGS_SETTINGS_APPLY_ON_NEXT_GAME),
+                                       : NK_UI_STR(SETTINGS_SETTINGS_APPLY_ON_NEXT_GAME),
                             NK_UI_TYPE_BODY_S,
                             has_notice ? theme->warning : theme->muted);
+            if (model->performance_mode && !has_notice) {
+                nk_ui_text_role(ui, SET_ID_TEXT + 3u, NK_UI_STR(SETTINGS_PERFORMANCE_HELD_LINE),
+                                NK_UI_TYPE_BODY_S, theme->muted);
+            }
             if (advisory[0] != '\0') {
                 nk_ui_text_role(ui, SET_ID_TEXT + 2u, advisory, NK_UI_TYPE_BODY_S,
                                 theme->warning);

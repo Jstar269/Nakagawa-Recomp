@@ -8496,8 +8496,8 @@ class NativePlayerUiTests(unittest.TestCase):
         self.assertIn("|ssaa=4x|", page, "the row keeps the player's choice")
         self.assertIn("|ssaa_sentence=Performance mode keeps this off.", page)
         self.assertEqual(self.preset_lines(run)[-1],
-                         {"value": "Ultra", "note": "Performance mode is on. It keeps games at 1x "
-                                                    "and this preset's extras off."})
+                         {"value": "Ultra", "note": "Performance mode is on. Games stay at 1x, and "
+                                                    "the extras it holds stay off."})
 
     def test_next_ui_text_size_steps_and_is_saved(self) -> None:
         """Settings > Accessibility's Text size, under Interface size, steps Standard

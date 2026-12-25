@@ -5898,6 +5898,25 @@ static void test_settings_pages(void) {
               strstr(dump, "Launcher work") != NULL && strstr(dump, "cover art") != NULL &&
               strstr(dump, "Ace features, such as 60 FPS game logic") != NULL,
           "Performance mode lists what it turns off by what that saves, and names Ace's parts");
+    /* With Performance mode on the page says so, and still says when a change applies. */
+    {
+        static const struct { int w; int h; int text; } views[] = {
+            {1280, 720, 100}, {1280, 720, 150}, {960, 540, 150}, {800, 480, 150}};
+        const int saved_text = g_flow_text_size_pct;
+        for (size_t v = 0u; v < sizeof(views) / sizeof(views[0]); ++v) {
+            char message[160];
+            g_flow_text_size_pct = views[v].text;
+            (void)snprintf(message, sizeof(message),
+                           "Settings in Performance mode shows both of its lines whole at %d x %d, "
+                           "%d%% text", views[v].w, views[v].h, views[v].text);
+            CHECK(flow_case_fits(FLOW_SETTINGS_HELD, views[v].w, views[v].h, dump, sizeof(dump)) &&
+                      strstr(dump, "Changes are saved as you make them.") != NULL &&
+                      strstr(dump, "Performance mode is on.") != NULL &&
+                      strstr(dump, "until you turn it off.") != NULL,
+                  message);
+        }
+        g_flow_text_size_pct = saved_text;
+    }
     CHECK(dump_flow_case(FLOW_SETTINGS_HELD, dump, sizeof(dump)) &&
               strstr(dump, "Settings marked (held) wait") != NULL &&
               strstr(dump, "\"2X (960X544) (HELD)\"") != NULL && strstr(dump, "\"ON (HELD)\"") != NULL &&

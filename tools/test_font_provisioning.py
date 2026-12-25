@@ -1002,6 +1002,23 @@ class FontProvisioningTests(unittest.TestCase):
         self.assertEqual(own_slots["japanese"]["detail"], "Japanese: your imported font.")
         self.assertEqual(own_latin[0]["detail"], "L1 exact ltn0.pgf")
 
+    def test_a_font_changed_at_the_same_size_is_read_again(self) -> None:
+        """The verdict kept for a file goes with its time too: other bytes of the same size,
+        written later, are read again without anyone forgetting the first ones."""
+        fonts_module._inspect_file_cached.cache_clear()
+        self.addCleanup(fonts_module._inspect_file_cached.cache_clear)
+        font = self.temp_path / "jpn0.pgf"
+        whole = self._psp_set("Nakagawa Test ")["jpn0.pgf"]
+        font.write_bytes(whole)
+        os.utime(font, ns=(1_700_000_000_000_000_000,) * 2)
+        first = fonts_module._inspect_path(font)
+        font.write_bytes(bytes(len(whole)))
+        os.utime(font, ns=(1_700_000_001_000_000_000,) * 2)
+        self.assertEqual(font.stat().st_size, len(whole))
+        second = fonts_module._inspect_path(font)
+        self.assertNotEqual(first, second)
+        self.assertEqual(second, fonts_module._inspect(bytes(len(whole))))
+
     def test_a_replacement_digest_imports_as_a_stand_in(self) -> None:
         """The digest list reaches the import and the status exactly as the name rule does."""
         files = self._psp_set("Nakagawa Test ")
