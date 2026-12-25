@@ -1461,8 +1461,10 @@ $(HIDDEN_WINDOW_TARGETS): export SR_WINDOW_HIDDEN ?= 1
 # overlap persistent GPU targets. The harness owns synthetic guest memory only; target
 # acquire, dirty notification, reacquire, and readback all execute ge_gpu.c's real path.
 # The scaled-upload case (#1296), the per-fragment mip level case (#1373), the readback-rows
-# case (#323, also on its SR_GPU_READBACK_FULL reference path), the undrawn-rows case and the
-# widescreen Fill case (#1881) run again alone at render scales 2 and 4, and so does mip-span
+# case (#323, also on its SR_GPU_READBACK_FULL reference path), the undrawn-rows case, the
+# widescreen Fill case (#1881), the write-back-order and stacked-pictures cases (#3972, #5937: pictures
+# that share guest bytes, and the write-backs they cost) and detail-kept (#5937: a write-back keeps the
+# other picture's detail beside it) run again alone at render scales 2 and 4, and so does mip-span
 # (#5779: a triangle's mip level is ge.c's, one per 4-pixel span; its random meshes at 1x only); the sprite-scaled and
 # uv-edge-clamp cases (#2110) run alone at scales 2, 3 and 4; rtt-scale and rtt-scale-offset (#2052:
 # a quarter-size render target, its own or a sub-rectangle of a larger one, sampled back, linear,
@@ -1643,6 +1645,12 @@ gpu-coherence-selftest: $(GPU_COHERENCE_BIN)
 	$(GPU_COHERENCE_RUN) --scale 2 --case target-rekey
 	$(GPU_COHERENCE_RUN) --scale 4 --case target-rekey
 	$(GPU_COHERENCE_RUN) --twin native --scale 2 --case target-rekey
+	$(GPU_COHERENCE_RUN) --scale 2 --case write-back-order
+	$(GPU_COHERENCE_RUN) --scale 4 --case write-back-order
+	$(GPU_COHERENCE_RUN) --scale 2 --case stacked-pictures
+	$(GPU_COHERENCE_RUN) --scale 4 --case stacked-pictures
+	$(GPU_COHERENCE_RUN) --scale 2 --case detail-kept
+	$(GPU_COHERENCE_RUN) --scale 4 --case detail-kept
 	$(GPU_COHERENCE_RUN) --scale 2 --case mip-lod
 	$(GPU_COHERENCE_RUN) --scale 4 --case mip-lod
 	$(GPU_COHERENCE_RUN) --scale 2 --case mip-span
@@ -1678,6 +1686,8 @@ gpu-coherence-selftest: $(GPU_COHERENCE_BIN)
 	$(GPU_COHERENCE_RUN) --twin native --case rtt-palette
 	$(GPU_COHERENCE_RUN) --dst-read snapshot --case rtt-palette
 	$(GPU_COHERENCE_RUN) --scale 4 --case rtt-depth-alias
+	$(GPU_COHERENCE_RUN) --scale 4 --case overlap-order
+	$(GPU_COHERENCE_RUN) --twin native --scale 2 --case overlap-order
 	$(GPU_COHERENCE_RUN) --scale 2 --case rtt-1x-reads
 	$(GPU_COHERENCE_RUN) --scale 4 --case rtt-1x-reads
 	$(GPU_COHERENCE_RUN) --scale 2 --case rtt-own-format

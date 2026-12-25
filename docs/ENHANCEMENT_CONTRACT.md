@@ -1550,7 +1550,8 @@ The code is `src/rt/gpu_sdl3vk/tex_scale.c` and its hook in `ge_gpu.c`'s texture
 - **Budget.** The copies hold at most `SR_TEX_SCALE_BUDGET_MB` of GPU memory. A copy that would not fit first frees
   copies that no draw has bound for 60 presents (one to two seconds), the longest idle first, until a quarter of the
   budget is spare besides the new copy. Freeing waits for nothing: a freed copy's GPU memory goes once the GPU has
-  finished the work already submitted that may sample it (#2623). A copy bound in those 60
+  finished the work already submitted that may sample it (#2623). A texture that has left the texture cache keeps
+  its share until the GPU has finished that work, and goes first when the budget is short. A copy bound in those 60
   presents is never freed, so when the copies in use fill the budget, the new texture is drawn unscaled. It is
   offered again on a later draw, at most once per present and only when it could fit, and so is a texture whose
   copy was freed.

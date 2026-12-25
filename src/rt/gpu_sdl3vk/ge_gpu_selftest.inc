@@ -2316,8 +2316,9 @@ static int coherence_run_psp_sample_points(void) {
  * - A nearest-filtered sprite at one texel per pixel, either direction, shows the PSP's texel
  *   for each guest pixel (PSP-GE-SAMPLE-001: floor of the coordinate at the pixel centre) in
  *   every device pixel of that pixel, whatever its origin: on a texel edge, half a texel off
- *   (+0.5, PSP-GE-SAMPLE-001's "+0.5-texel" mapping) or a quarter off. Guest VRAM gets that
- *   texel at every scale.
+ *   (+0.5, PSP-GE-SAMPLE-001's "+0.5-texel" mapping) or a quarter off, and whether its corners lie
+ *   on whole pixels or between two. Guest VRAM gets that texel, ge.c's, at every scale.
+ * - Every sprite, textured or not, covers the pixels ge.c covers, so two that abut stay closed.
  * - Every other sprite samples at each device pixel's own centre, as a triangle does, except
  *   that a sample in an edge pixel's outer half takes that pixel's centre (uv-edge-clamp): a
  *   minified nearest one, and linear ones (exact within 2 of the filtered value). Guest VRAM
@@ -2347,20 +2348,34 @@ static float coherence_spr_expect(SprAxis ax, int nearest, uint32_t d, uint32_t 
     return 16.0f * floorf(pos);
 }
 
-typedef struct { int x, n; uint32_t tflt; float u0, u1, v0, v1; const char *name; } SprCell;
+/* (fx, fy): how far the sprite's corners lie from the pixel edges of the pixels (x, y0 + row) it covers. */
+typedef struct { int x, n; uint32_t tflt; float u0, u1, v0, v1; const char *name; float fx, fy; int row; } SprCell;
 
 /* Every sample stays inside texels 0..15, so clamping never decides a value. */
 static const SprCell k_spr_cells[] = {
-    { 100, 12, 0x000u, 2.0f, 14.0f, 2.0f, 14.0f, "nearest-1to1" },
-    { 120, 12, 0x000u, 2.5f, 14.5f, 2.5f, 14.5f, "nearest-half-origin" },
-    { 140, 12, 0x000u, 2.25f, 14.25f, 2.75f, 14.75f, "nearest-quarter-origin" },
-    { 160, 12, 0x000u, 2.0f, 14.0f, 14.5f, 2.5f, "nearest-flipped-v" },
-    { 180, 6, 0x000u, 2.25f, 14.25f, 2.25f, 14.25f, "nearest-minified" },
-    { 200, 12, 0x101u, 2.0f, 14.0f, 2.0f, 14.0f, "linear-1to1" },
-    { 220, 12, 0x101u, 2.5f, 14.5f, 2.5f, 14.5f, "linear-half-origin" },
-    { 240, 12, 0x101u, 2.0f, 14.0f, 14.5f, 2.5f, "linear-flipped-v" },
+    { 100, 12, 0x000u, 2.0f, 14.0f, 2.0f, 14.0f, "nearest-1to1", 0.0f, 0.0f, 0 },
+    { 120, 12, 0x000u, 2.5f, 14.5f, 2.5f, 14.5f, "nearest-half-origin", 0.0f, 0.0f, 0 },
+    { 140, 12, 0x000u, 2.25f, 14.25f, 2.75f, 14.75f, "nearest-quarter-origin", 0.0f, 0.0f, 0 },
+    { 160, 12, 0x000u, 2.0f, 14.0f, 14.5f, 2.5f, "nearest-flipped-v", 0.0f, 0.0f, 0 },
+    /* Between two pixels (#5937): 1x covers the pixels whose centres the corners hold, and the guest
+     * reads the same texels back above 1x. */
+    { 260, 12, 0x000u, 2.0f, 14.0f, 2.0f, 14.0f, "nearest-between-pixels", 0.5f, 0.5f, 0 },
+    { 280, 12, 0x000u, 2.0f, 14.0f, 14.0f, 2.0f, "nearest-between-flipped-v", 0.25f, 0.5f, 0 },
+    { 300, 12, 0x000u, 2.0f, 14.0f, 2.0f, 14.0f, "nearest-between-below", -0.25f, 0.4375f, 0 },
+    { 320, 12, 0x000u, 2.0f, 14.0f, 2.0f, 14.0f, "nearest-between-in-x", 0.5f, 0.0f, 0 },
+    { 180, 6, 0x000u, 2.25f, 14.25f, 2.25f, 14.25f, "nearest-minified", 0.0f, 0.0f, 0 },
+    { 200, 12, 0x101u, 2.0f, 14.0f, 2.0f, 14.0f, "linear-1to1", 0.0f, 0.0f, 0 },
+    { 220, 12, 0x101u, 2.5f, 14.5f, 2.5f, 14.5f, "linear-half-origin", 0.0f, 0.0f, 0 },
+    { 240, 12, 0x101u, 2.0f, 14.0f, 14.5f, 2.5f, "linear-flipped-v", 0.0f, 0.0f, 0 },
+    /* Other sprites between two pixels cover the pixels 1x covers too. The first three abut the
+     * nearest 1:1 one at x 260, to its right, below it and at its corner: no line opens between them. */
+    { 272, 6, 0x000u, 2.0f, 5.0f, 2.0f, 5.0f, "stretched-abuts-right", 0.5f, 0.5f, 0 },
+    { 260, 12, 0x000u, 2.0f, 8.0f, 2.0f, 8.0f, "stretched-abuts-below", 0.5f, 0.5f, 12 },
+    { 272, 12, 0x101u, 2.0f, 14.0f, 2.0f, 14.0f, "linear-abuts-corner", 0.5f, 0.5f, 12 },
+    { 340, 12, 0x101u, 2.0f, 14.0f, 14.0f, 2.0f, "linear-between-flipped-v", 0.25f, 0.5f, 0 },
+    { 360, 12, 0x101u, 2.0f, 8.0f, 2.0f, 8.0f, "linear-stretched-between", -0.25f, 0.4375f, 0 },
 };
-#define SPR_NEAREST_1TO1 4   /* the first four cells: nearest, one texel per pixel */
+#define SPR_NEAREST_1TO1 8   /* the first eight cells: nearest, one texel per pixel */
 
 /* The 16x16 gradient texture and a display list drawing `cells` as through-mode sprites at row y0 of
  * the 8888 target at fba (stride 512), through ge.c's interpreter and the production hooks. */
@@ -2390,7 +2405,51 @@ static int coherence_run_sprite_scaled(void) {
     Target *t = ok ? target_find_by_fba(fba) : NULL;
     ok = t != NULL && coherence_read_device(t->img, VK_IMAGE_ASPECT_COLOR_BIT, &t->layout,
                                             VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, 4u, dev);
-    return coherence_sprite_check(cells, ncells, y0, fb, stride, dev, ok);
+    ok = coherence_sprite_check(cells, ncells, y0, fb, stride, dev, ok);
+    if (!ok) return 0;
+    /* ge.c's picture at 1x: every nearest 1:1 cell is what the guest read back at this scale, and every
+     * cell drew the pixels ge.c draws and none in the ring of one pixel around it (the check above left
+     * guest VRAM as the readback wrote it; no texel these cells sample is black). */
+    uint32_t *gpu = (uint32_t *)malloc(bytes);
+    if (!gpu) return 0;
+    memcpy(gpu, fb, bytes);
+    memset(fb, 0, bytes);
+    ge_set_gpu_hooks(NULL);
+    ge_run_list(COH_SAMPLE_LIST, 0);
+    ge_set_gpu_hooks(&k_hooks);
+    int bad = 0;
+    for (int c = 0; c < ncells; c++)
+        for (int y = y0 + cells[c].row - 1; y <= y0 + cells[c].row + cells[c].n; y++)
+            for (int x = cells[c].x - 1; x <= cells[c].x + cells[c].n; x++) {
+                const size_t at = (size_t)y * stride + (size_t)x;
+                const uint32_t got = gpu[at] & 0x00FFFFFFu, soft = fb[at] & 0x00FFFFFFu;
+                const int exact = c < SPR_NEAREST_1TO1 && x >= cells[c].x && x < cells[c].x + cells[c].n &&
+                                  y >= y0 + cells[c].row && y < y0 + cells[c].row + cells[c].n;
+                if ((exact ? got != soft : !got != !soft) && bad++ < 8)
+                    fprintf(stderr, "gpu coherence selftest [sprite-scaled/%s/ge.c]: scale=%d pixel (%d,%d) read "
+                            "back %06x, ge.c draws %06x\n", cells[c].name, s_scale, x, y, gpu[at] & 0x00FFFFFFu,
+                            fb[at] & 0x00FFFFFFu);
+            }
+    free(gpu);
+    sr_gpu_vram_dirty(base, (uint32_t)bytes);
+    /* The same for a sprite without a texture, at (400.5, 10.25): the guest reads pixels 400 to 411 of rows 10 to 21. */
+    s_ge->tex_enable = 0;
+    ge_state_note_external_write();
+    GeVtx p0 = { 400.5f, 10.25f, 0.0f, 1.0f, 0.0f, 0.0f, 1.0f, 0x40, 0x80, 0xc0, 0xff }, p1 = p0;
+    p1.x += 12.0f;
+    p1.y += 12.0f;
+    if (hook_sprite(&p0, &p1, 0) != 1 || !submit_pending()) bad++;
+    for (uint32_t y = 9; y < 23u; y++)
+        for (uint32_t x = 399; x < 413u; x++) {
+            const uint32_t got = MEM_R32(base + (y * stride + x) * 4u) & 0x00FFFFFFu;
+            const uint32_t want = x >= 400u && x < 412u && y >= 10u && y < 22u ? 0x00C08040u : 0u;
+            if (got != want && bad++ < 8)
+                fprintf(stderr, "gpu coherence selftest [sprite-scaled/untextured/ge.c]: scale=%d pixel (%u,%u) read back "
+                        "%06x, want %06x\n", s_scale, x, y, got, want);
+        }
+    coherence_reset_targets();
+    if (bad) fprintf(stderr, "gpu coherence selftest [sprite-scaled]: %d pixel(s) differ from ge.c\n", bad);
+    return !bad;
 }
 
 static void coherence_sprite_list(const SprCell *cells, int ncells, int y0, uint32_t fba, uint32_t stride) {
@@ -2431,9 +2490,10 @@ static void coherence_sprite_list(const SprCell *cells, int ncells, int y0, uint
         uint32_t first = COH_SAMPLE_VERTS + (uint32_t)nv * (uint32_t)sizeof(RawSpriteVtx);
         DL_EMIT(0xC6, cells[c].tflt);
         DL_EMIT(0xCB, 0);                                  /* TEXFLUSH */
-        vtx[nv++] = (RawSpriteVtx){ cells[c].u0, cells[c].v0, (float)cells[c].x, (float)y0, 0.0f };
-        vtx[nv++] = (RawSpriteVtx){ cells[c].u1, cells[c].v1, (float)(cells[c].x + cells[c].n),
-                                    (float)(y0 + cells[c].n), 0.0f };
+        const float x = (float)cells[c].x + cells[c].fx, y = (float)(y0 + cells[c].row) + cells[c].fy,
+                    n = (float)cells[c].n;
+        vtx[nv++] = (RawSpriteVtx){ cells[c].u0, cells[c].v0, x, y, 0.0f };
+        vtx[nv++] = (RawSpriteVtx){ cells[c].u1, cells[c].v1, x + n, y + n, 0.0f };
         DL_EMIT(0x01, first & 0x00FFFFFFu);
         DL_EMIT(0x04, (6u << 16) | 2u);
     }
@@ -2451,8 +2511,9 @@ static int coherence_sprite_check(const SprCell *cells, int ncells, int y0, cons
     for (int c = 0; ok && c < ncells; c++) {
         const int nearest = cells[c].tflt == 0u;
         const float n = (float)cells[c].n;
-        const SprAxis ax = { cells[c].u0, (cells[c].u1 - cells[c].u0) / n };
-        const SprAxis ay = { cells[c].v0, (cells[c].v1 - cells[c].v0) / n };
+        const float wu = (cells[c].u1 - cells[c].u0) / n, wv = (cells[c].v1 - cells[c].v0) / n;
+        const SprAxis ax = { cells[c].u0 - cells[c].fx * wu, wu };
+        const SprAxis ay = { cells[c].v0 - cells[c].fy * wv, wv };
         const int exact_readback = nearest && fabsf(fabsf(ax.w) - 1.0f) < 1e-6f &&
                                    fabsf(fabsf(ay.w) - 1.0f) < 1e-6f;
         /* Linear: the filter's weight and rounding are within 2 of the exact value; the old
@@ -2462,7 +2523,7 @@ static int coherence_sprite_check(const SprCell *cells, int ncells, int y0, cons
             for (uint32_t dx = 0; dx < (uint32_t)cells[c].n * s; dx++) {
                 const float wr = coherence_spr_expect(ax, nearest, dx, s, (uint32_t)cells[c].n);
                 const float wg = coherence_spr_expect(ay, nearest, dy, s, (uint32_t)cells[c].n);
-                const uint32_t X = (uint32_t)cells[c].x * s + dx, Y = (uint32_t)y0 * s + dy;
+                const uint32_t X = (uint32_t)cells[c].x * s + dx, Y = (uint32_t)(y0 + cells[c].row) * s + dy;
                 const uint32_t got = dev[(size_t)Y * SCL_W + X];
                 const float er = fabsf((float)(got & 0xFFu) - wr);
                 const float eg = fabsf((float)((got >> 8) & 0xFFu) - wg);
@@ -2476,14 +2537,14 @@ static int coherence_sprite_check(const SprCell *cells, int ncells, int y0, cons
          * otherwise the top-left device sample of each pixel. At scale 1 both are the PSP's. */
         for (uint32_t gy = 0; gy < (uint32_t)cells[c].n; gy++) {
             for (uint32_t gx = 0; gx < (uint32_t)cells[c].n; gx++) {
-                const uint32_t got = fb[(size_t)(y0 + gy) * stride + (size_t)cells[c].x + gx] & 0x00FFFFFFu;
+                const uint32_t got = fb[(size_t)((uint32_t)(y0 + cells[c].row) + gy) * stride + (size_t)cells[c].x + gx] & 0x00FFFFFFu;
                 uint32_t want;
                 if (exact_readback) {
                     const uint32_t r = (uint32_t)floorf(ax.a0 + ((float)gx + 0.5f) * ax.w);
                     const uint32_t g = (uint32_t)floorf(ay.a0 + ((float)gy + 0.5f) * ay.w);
                     want = ((16u * g) << 8) | (16u * r);
                 } else {
-                    const uint32_t X = ((uint32_t)cells[c].x + gx) * s, Y = ((uint32_t)y0 + gy) * s;
+                    const uint32_t X = ((uint32_t)cells[c].x + gx) * s, Y = ((uint32_t)(y0 + cells[c].row) + gy) * s;
                     want = dev[(size_t)Y * SCL_W + X] & 0x00FFFFFFu;
                 }
                 if (got != want && bad++ < 16)
@@ -2623,15 +2684,15 @@ static int coherence_run_uv_edge_clamp(void) {
         { 60.75f, 72.75f, 70.25f, 82.25f, 0x101u, 0.0f, 16.0f, 16.0f, 0.0f, "strip-three-quarter-edges" },
         { 80.5f, 92.5f, 70.5f, 82.5f, 0x000u, 0.0f, 16.0f, 16.0f, 0.0f, "strip-ties-nearest" },
         { 100.5f, 112.5f, 70.5f, 82.5f, 0x101u, 16.0f, 0.0f, 0.0f, 16.0f, "strip-ties-flipped-u" },
-        /* The same rectangles as through-mode sprites (#1300): a sprite covers and samples as the
-         * strip over its rectangle does, its corners kept on the 28.4 grid (ge_sprite_axis). */
+        /* The same rectangles as through-mode sprites (#1300): a sprite samples as the strip over its
+         * rectangle does, on the whole pixels it covers at 1x (ge_sprite_axis, #5937). */
         { 20.5f, 32.5f, 90.5f, 102.5f, 0x101u, 0.0f, 16.0f, 16.0f, 0.0f, "sprite-ties-flipped-v", 1 },
         { 40.25f, 52.25f, 90.75f, 102.75f, 0x101u, 0.0f, 16.0f, 16.0f, 0.0f, "sprite-quarter-edges", 1 },
         { 60.75f, 72.75f, 90.25f, 102.25f, 0x101u, 0.0f, 16.0f, 16.0f, 0.0f, "sprite-three-quarter-edges", 1 },
         { 80.5f, 92.5f, 90.5f, 102.5f, 0x000u, 0.0f, 16.0f, 16.0f, 0.0f, "sprite-ties-nearest", 1 },
         { 100.5f, 112.5f, 90.5f, 102.5f, 0x101u, 16.0f, 0.0f, 0.0f, 16.0f, "sprite-ties-flipped-u", 1 },
         { 120.1875f, 133.75f, 90.3125f, 102.875f, 0x101u, 0.0f, 12.0f, 0.0f, 11.0f, "sprite-glyph-magnified", 1 },
-        /* No 1x pixel centre lies in this x span. At 2x and 4x both primitives draw it. */
+        /* No 1x pixel centre lies in this x span: the strip draws it at 2x and 4x, the sprite never. */
         { 140.0625f, 140.4375f, 70.3125f, 82.875f, 0x101u, 0.0f, 12.0f, 0.0f, 11.0f, "strip-thin", 0 },
         { 140.0625f, 140.4375f, 90.3125f, 102.875f, 0x101u, 0.0f, 12.0f, 0.0f, 11.0f, "sprite-thin", 1 },
         /* A short y span exercises the other axis with x still covering guest pixel centres. */
@@ -2769,16 +2830,20 @@ static int coherence_run_uv_edge_clamp(void) {
         const FracCell *f = &fcells[c];
         const int nearest = f->tflt == 0u;
         int cell_bad = 0;
+        /* A sprite covers whole pixels, the ones whose centres its corners hold (#5937). */
+        const int px0 = (int)ceil((double)f->x0 - 0.5), px1 = (int)ceil((double)f->x1 - 0.5);
+        const int py0 = (int)ceil((double)f->y0 - 0.5), py1 = (int)ceil((double)f->y1 - 0.5);
         const int gx0 = (int)floor(f->x0) - 1, gx1 = (int)ceil(f->x1) + 1;
         const int gy0 = (int)floor(f->y0) - 1, gy1 = (int)ceil(f->y1) + 1;
         for (uint32_t Y = (uint32_t)gy0 * s; Y < (uint32_t)gy1 * s; Y++) {
             const double py = ((double)Y + 0.5) / (double)s;
-            if (py == f->y0 || py == f->y1) continue;
+            if (!f->sprite && (py == f->y0 || py == f->y1)) continue;
             for (uint32_t X = (uint32_t)gx0 * s; X < (uint32_t)gx1 * s; X++) {
                 const double qx = ((double)X + 0.5) / (double)s;
-                if (qx == f->x0 || qx == f->x1) continue;
+                if (!f->sprite && (qx == f->x0 || qx == f->x1)) continue;
                 const uint32_t got = dev[(size_t)Y * SCL_W + X];
-                const int covered = qx >= f->x0 && qx < f->x1 && py >= f->y0 && py < f->y1;
+                const int covered = f->sprite ? qx >= px0 && qx < px1 && py >= py0 && py < py1
+                                              : qx >= f->x0 && qx < f->x1 && py >= f->y0 && py < f->y1;
                 float wr = 0.0f, wg = 0.0f;
                 int fail;
                 if (covered) {
@@ -12288,7 +12353,7 @@ static int coherence_run_ssaa_edge(void) {
 }
 
 /* ssaa-sprite: sprite-scaled's nearest one-texel-per-pixel sprites (on a texel edge, half and a quarter
- * of a texel off, flipped), drawn and presented through the production path. The PSP shows one texel
+ * of a texel off, flipped, between two pixels), drawn and presented through the production path. The PSP shows one texel
  * across each guest pixel, and above 1x every device pixel of it does too (sprite_nearest_axis), so
  * each guest pixel's samples are equal and their average is that texel: the shown image equals the
  * authentic device image at every pixel of the sprites, at 2x and 4x as without supersampling. At
@@ -22013,6 +22078,51 @@ static int wbo_cell(const WboCell *cell) {
     return 1;
 }
 
+/* The same rule over a long mixed run: boxes drawn into X, Y and Z at places a fixed sequence picks, submitted
+ * or left queued, with guest reads and guest stores between them, against a model that keeps the last write of
+ * each pixel. Every read, and every pixel of the shared rows at the end, must be the model's. */
+static int wbo_mixed(void) {
+    enum { STEPS = 600, ROWS = 96, STRIDE = 512 };
+    uint32_t *model = (uint32_t *)calloc((size_t)ROWS * STRIDE, sizeof(*model));
+    if (!model) return 0;
+    coherence_reset_targets();
+    coherence_reset_depths();
+    memset(SR_HOST(0x04000000u), 0, GEGPU_VRAM_BYTES);
+    GeState saved = *s_ge;
+    uint32_t rng = 5937u;
+    int ok = 1, bad = 0;
+    for (int i = 0; ok && i < STEPS && !bad; i++) {
+        rng = rng * 1664525u + 1013904223u;
+        const uint8_t k = (uint8_t)((rng >> 8) % 3u);                /* 128 pixels apart: Z starts at X's x 256 */
+        const int x = 1 + (int)((rng >> 12) % 200u), y = 1 + (int)((rng >> 21) % (ROWS - 9u));
+        const uint32_t at = (uint32_t)y * STRIDE + (uint32_t)x + 128u * k, colour = 0xFF000000u | (uint32_t)(i + 1) * 97u;
+        const uint32_t what = (rng >> 28) & 15u;
+        if (what < 12u) {
+            ge_state_note_external_write();
+            ok = tch_draw(s_wbo_fba[k], 479, 271, x, y, colour, ~0u) && (what < 6u || submit_pending());
+            for (uint32_t p = 0; p < 64u; p++) model[at + (p >> 3) * STRIDE + (p & 7u)] = colour;
+        } else if (what < 14u) {
+            MEM_W32(wbo_at(k, x, y), colour);
+            model[at] = colour;
+        } else {
+            bad = MEM_R32(wbo_at(k, x, y)) != model[at];
+        }
+    }
+    for (uint32_t p = 0; ok && p < (uint32_t)ROWS * STRIDE; p++) bad += MEM_R32(0x04000000u | (s_wbo_fba[0] + p * 4u)) != model[p];
+    *s_ge = saved;
+    free(model);
+    coherence_reset_targets();
+    coherence_reset_depths();
+    if (!ok || bad) {
+        fprintf(stderr, "gpu coherence selftest [write-back-order mixed]: FAIL scale=%d drawn=%d, %d pixel(s) hold an "
+                "older write\n", s_scale, ok, bad);
+        return 0;
+    }
+    printf("gpu coherence selftest: PASS write-back-order mixed %d draws, stores and reads: every pixel holds its last "
+           "write\n", STEPS);
+    return 1;
+}
+
 static int coherence_run_write_back_order(void) {
     /* end of steps: op 0; end of wants: c 0xff */
 #define WBO_END { 0, 0, 0, 0, 0 }
@@ -22074,7 +22184,182 @@ static int coherence_run_write_back_order(void) {
     int ok = 1;
     for (size_t i = 0; i < sizeof cells / sizeof cells[0]; i++)
         if (!wbo_cell(&cells[i])) ok = 0;
+    if (!wbo_mixed()) ok = 0;
     return ok;
+}
+
+/* stacked-pictures (#5937): two pictures of one 512-pixel 8888 stride, Y some rows below X, each drawn
+ * into in four places every frame and read by nobody. "stacked": Y starts below X's last row, with a
+ * box in each corner of both. "between": Y's boxes lie between X's upper and lower ones. No draw touches
+ * the other picture, so at every scale no frame writes one back, which waits for the GPU: the space
+ * between two draws, and a margin around them, do not count as drawn (before, 5 and 11 write-backs).
+ * Only what X drew before Y was there is one box, which Y's first draws write back. Every box then
+ * reads back with its last colour. */
+static int coherence_run_stacked_pictures(void) {
+    const char *name = "stacked-pictures";
+    static const struct { const char *name; uint32_t rows; int y[2][2]; unsigned long write_backs; } cells[] = {
+        { "stacked", 136u, { { 1, 128 }, { 1, 128 } }, 0u },
+        { "between", 96u, { { 1, 200 }, { 10, 90 } }, 1u },
+    };
+    const uint32_t x = 0x100000u, frames = 6u;
+    int ok = 1;
+    for (size_t c = 0; c < sizeof cells / sizeof cells[0]; c++) {
+        const uint32_t fbas[2] = { x, x + cells[c].rows * 2048u };
+        coherence_reset_targets();
+        coherence_reset_depths();
+        memset(SR_HOST(0x04000000u), 0, GEGPU_VRAM_BYTES);
+        GeState saved = *s_ge;
+        const unsigned long rb0 = s_cnt_readback;
+        const uint64_t waits0 = s_replay_stats.boundary[GEGPU_BOUNDARY_READBACK].waits;
+        int drew = 1, bad = 0;
+        for (uint32_t f = 0; drew && f < frames; f++) {
+            for (uint32_t k = 0; drew && k < 2u; k++)
+                for (int b = 0; drew && b < 4; b++)
+                    drew = tch_draw(fbas[k], 479, 271, b & 1 ? 472 : 1, cells[c].y[k][b >> 1],
+                                    tch_colour(k * 4u + (uint32_t)b, f), ~0u);
+            drew = drew && submit_pending();
+        }
+        const unsigned long readbacks = s_cnt_readback - rb0;
+        const uint64_t waits = s_replay_stats.boundary[GEGPU_BOUNDARY_READBACK].waits - waits0;
+        for (uint32_t k = 0; drew && k < 2u; k++)
+            for (int b = 0; b < 4; b++)
+                for (int i = 0; i < 8; i++) {   /* the box's diagonal */
+                    const uint32_t row = (uint32_t)(cells[c].y[k][b >> 1] + i), col = (b & 1 ? 472u : 1u) + (uint32_t)i;
+                    bad += MEM_R32(0x04000000u | (fbas[k] + (row * 512u + col) * 4u)) !=
+                           tch_colour(k * 4u + (uint32_t)b, frames - 1u);
+                }
+        *s_ge = saved;
+        coherence_reset_targets();
+        coherence_reset_depths();
+        const unsigned long want = cells[c].write_backs;
+        if (!drew || bad || readbacks != want || waits != want) {
+            fprintf(stderr, "gpu coherence selftest [%s %s]: FAIL scale=%d drawn=%d, %d pixels lost their last box, "
+                    "%lu write-backs (want %lu) and %llu waits for a readback over %u frames\n", name, cells[c].name,
+                    s_scale, drew, bad, readbacks, want, (unsigned long long)waits, frames);
+            ok = 0;
+            continue;
+        }
+        printf("gpu coherence selftest: PASS %s %s scale=%d: %lu write-backs over %u frames, every box holds its last "
+               "colour\n", name, cells[c].name, s_scale, readbacks, frames);
+    }
+    return ok;
+}
+
+/* A clear-mode box of `w` x `h` pixels at (x, y) of the target at `fba`. */
+static int dkp_box(uint32_t fba, uint32_t stride, uint32_t fmt, float x, float y, float w, float h, uint32_t raw) {
+    memset(s_ge, 0, sizeof(*s_ge));
+    s_ge->fbp = 0x04000000u | fba;
+    s_ge->fbw = stride;
+    s_ge->fbfmt = fmt;
+    s_ge->zbp = TCH_ZBP;
+    s_ge->zbw = 512u;
+    s_ge->scis_x2 = (int)stride - 1;
+    s_ge->scis_y2 = FB_H - 1;
+    s_ge->maxz = 65535;
+    s_ge->clear = 1;
+    s_ge->clear_mode = 0x301;
+    ge_state_note_external_write();
+    GeVtx p0 = { x, y, 1.0f, 1.0f, 0.0f, 0.0f, 1.0f, (int)(raw & 0xffu), (int)((raw >> 8) & 0xffu),
+                 (int)((raw >> 16) & 0xffu), (int)(raw >> 24) };
+    GeVtx p1 = p0;
+    p1.x = x + w;
+    p1.y = y + h;
+    return hook_sprite(&p0, &p1, 0) == 1;
+}
+
+/* detail-kept (#5937): picture X holds stripes half a pixel wide, which guest VRAM cannot, and is written back.
+ * Another picture over the same bytes, or the CPU, then writes rows of it that do not touch. Above 1x the pixels
+ * written take the guest's value, whole, and every device pixel of the others stays as it was. Before, the bytes
+ * between two rows came from guest VRAM too. At 1x they are taken with it.
+ * Cells: a box and a tall box of a tile 128 pixels into X's rows; boxes at rows 1 and 100 of one; a box over the
+ * end of X's rows; two of a picture with rows half as long, one of them 64 rows tall; one of a 16-bit picture, whose edges cut X's
+ * pixels; and the CPU's writes to rows 0 and 100. Each box is one piece. */
+static int coherence_run_detail_kept(void) {
+    const char *name = "detail-kept";
+    enum { X = 0x100000, ROWS = 140, STRIDE = 512 };
+    static const struct { const char *name; uint32_t off, stride; int x, y[2], w, h; unsigned long at_1x, above; uint32_t fmt; } cells[] = {
+        { "tile", 0x200u, 512u, 10, { 10, -1 }, 8, 8, 1u, 1u, 3u },
+        { "tall-tile", 0x200u, 512u, 10, { 4, -1 }, 100, 128, 1u, 1u, 3u },
+        { "rows-1-and-100", 0x200u, 512u, 10, { 1, 100 }, 300, 1, 2u, 2u, 3u },
+        { "row-end", 500u * 4u, 512u, 8, { 10, -1 }, 8, 8, 1u, 1u, 3u },
+        { "half-stride", 0x200u, 256u, 10, { 10, -1 }, 8, 8, 1u, 1u, 3u },
+        { "half-stride-tall", 0x200u, 256u, 100, { 10, -1 }, 64, 64, 1u, 1u, 3u },   /* some rows run over X's row end */
+        { "cut-pixels", 0x200u, 512u, 11, { 10, -1 }, 8, 40, 1u, 1u, 0u },
+        { "cpu-rows-0-and-100", 0u, 0u, 0, { 0, 100 }, 512, 1, 2u, 2u, 3u },
+    };
+    uint32_t *was = (uint32_t *)malloc((size_t)SCL_W * SCL_H * 4u), *dev = (uint32_t *)malloc((size_t)SCL_W * SCL_H * 4u);
+    uint8_t *wrote = (uint8_t *)malloc((size_t)ROWS * STRIDE);
+    const int ok = was && dev && wrote;
+    int failed = !ok;
+    const uint32_t colour = 0xFF2040E0u;
+    GeState saved = *s_ge;
+    for (size_t c = 0; ok && c < sizeof cells / sizeof cells[0]; c++) {
+        coherence_reset_targets();
+        coherence_reset_depths();
+        memset(SR_HOST(0x04000000u), 0, GEGPU_VRAM_BYTES);
+        memset(wrote, 0, (size_t)ROWS * STRIDE);
+        const uint32_t base = 0x04000000u | X;
+        int drew = 1;
+        for (int i = 0; drew && i < STRIDE; i++) {
+            /* a base colour, then triangles, which keep an edge between two pixels as a sprite does not */
+            const uint32_t raw = 0xFF000000u | (uint32_t)(i * 37 + 11);
+            drew = dkp_box(X, STRIDE, 3u, (float)i, 0.0f, 1.0f, (float)ROWS, 0xFF000000u);
+            GeVtx q[4];
+            for (int k = 0; k < 4; k++)
+                q[k] = (GeVtx){ (float)i + (k & 1 ? 1.0f : 0.5f), k & 2 ? (float)ROWS : 0.0f, 1.0f, 1.0f, 0.0f, 0.0f, 1.0f,
+                                (int)(raw & 0xffu), (int)((raw >> 8) & 0xffu), (int)((raw >> 16) & 0xffu), 255 };
+            drew = drew && hook_tri(&q[0], &q[1], &q[2], 0) && hook_tri(&q[1], &q[3], &q[2], 0);
+        }
+        drew = drew && submit_pending();
+        (void)MEM_R32(base);                                       /* X is written back */
+        Target *t = target_find_by_fba(X);
+        drew = drew && t && t->clean_gen == t->render_gen &&
+               coherence_read_device(t->img, VK_IMAGE_ASPECT_COLOR_BIT, &t->layout,
+                                     VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, 4u, was);
+        const unsigned long patch0 = s_cnt_patch;
+        const uint32_t y_base = 0x04000000u | (X + cells[c].off), ystride = cells[c].stride ? cells[c].stride : STRIDE;
+        for (int b = 0; drew && b < 2 && cells[c].y[b] >= 0; b++) {
+            if (cells[c].stride)
+                drew = dkp_box(X + cells[c].off, ystride, cells[c].fmt, (float)cells[c].x, (float)cells[c].y[b], (float)cells[c].w,
+                               (float)cells[c].h, colour);
+            for (int v = 0; v < cells[c].h; v++)
+                for (int u = 0; u < cells[c].w; u++) {
+                    const uint32_t at = (uint32_t)(cells[c].y[b] + v) * ystride + (uint32_t)(cells[c].x + u);
+                    if (!cells[c].stride) MEM_W32(base + at * 4u, colour);
+                    wrote[(cells[c].off + at * (cells[c].fmt == 3u ? 4u : 2u)) / 4u] = 1;
+                }
+        }
+        drew = drew && submit_pending();
+        if (cells[c].stride) (void)MEM_R32(y_base + ((uint32_t)cells[c].y[0] * ystride + (uint32_t)cells[c].x) * (cells[c].fmt == 3u ? 4u : 2u));
+        drew = drew && target_sync_cpu_writes(t) && t->gpu_valid &&
+               coherence_read_device(t->img, VK_IMAGE_ASPECT_COLOR_BIT, &t->layout,
+                                     VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, 4u, dev);
+        const unsigned long patches = s_cnt_patch - patch0;
+        int lost = 0, stale = 0;
+        const uint32_t s = (uint32_t)s_scale;
+        for (uint32_t y = 0; drew && y < ROWS * s; y++)
+            for (uint32_t x = 0; x < STRIDE * s; x++) {
+                const size_t at = (size_t)y * SCL_W + x;
+                const size_t px = (size_t)(y / s) * STRIDE + x / s;
+                if (wrote[px]) stale += dev[at] != ((const uint32_t *)SR_HOST(base))[px];
+                else lost += dev[at] != was[at];
+            }
+        if (!drew || lost || stale || patches != (s_tscale == 1 ? cells[c].at_1x : cells[c].above)) {
+            fprintf(stderr, "gpu coherence selftest [%s %s]: FAIL scale=%d drawn=%d: %d device pixels nobody wrote "
+                    "changed, %d written ones do not show the write, %lu pieces taken (want %lu)\n", name,
+                    cells[c].name, s_scale, drew, lost, stale, patches,
+                    s_tscale == 1 ? cells[c].at_1x : cells[c].above);
+            failed = 1;
+        } else {
+            printf("gpu coherence selftest: PASS %s %s scale=%d: every pixel nobody wrote kept its detail (%lu pieces)\n",
+                   name, cells[c].name, s_scale, patches);
+        }
+    }
+    *s_ge = saved;
+    free(was); free(dev); free(wrote);
+    coherence_reset_targets();
+    coherence_reset_depths();
+    return !failed;
 }
 
 static int coherence_run_xfer_stride(void) {
@@ -22270,6 +22555,8 @@ static int coherence_selftest_cases(void) {
         if (strcmp(only, "tile-present-commit") == 0) return coherence_run_tile_present_commit();
         if (strcmp(only, "depth-view-dirty") == 0) return coherence_run_depth_view_dirty();
         if (strcmp(only, "write-back-order") == 0) return coherence_run_write_back_order();
+        if (strcmp(only, "stacked-pictures") == 0) return coherence_run_stacked_pictures();
+        if (strcmp(only, "detail-kept") == 0) return coherence_run_detail_kept();
         if (strcmp(only, "xfer-stride") == 0) return coherence_run_xfer_stride();
         if (strcmp(only, "tex-make-fail") == 0) return coherence_run_tex_make_fail();
         if (strcmp(only, "pcache-shader-set") == 0) return coherence_run_pcache_shader_set();
@@ -22356,6 +22643,8 @@ static int coherence_selftest_cases(void) {
     if (!coherence_run_tile_present_commit()) ok = 0;
     if (!coherence_run_depth_view_dirty()) ok = 0;
     if (!coherence_run_write_back_order()) ok = 0;
+    if (!coherence_run_stacked_pictures()) ok = 0;
+    if (!coherence_run_detail_kept()) ok = 0;
     if (!coherence_run_xfer_stride()) ok = 0;
     if (!coherence_run_tex_make_fail()) ok = 0;
     if (!coherence_run_pcache_shader_set()) ok = 0;
