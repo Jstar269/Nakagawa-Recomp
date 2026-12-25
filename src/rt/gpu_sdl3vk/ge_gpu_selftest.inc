@@ -10632,8 +10632,8 @@ static int coherence_run_readback_rows(void) {
  * own frame puts their copies (left-wing column c is frame column c - D + WIDE_K, right-wing
  * column c is frame column c - D + 480 - WIDE_K); the two canvases must agree byte for byte; a
  * narrower scissor must reach no wing; a shown canvas must be cleared by the next wing draw;
- * and a frame whose every wing primitive this backend drops (a logic op: the software
- * rasterizer's state) must leave the canvas undrawn and black. */
+ * and a frame whose every wing primitive this backend drops (a depth stride above 512:
+ * the software rasterizer's state) must leave the canvas undrawn and black. */
 #define WIDE_LIST      0x002C0000u
 #define WIDE_VTX       0x002C8000u
 #define WIDE_FB        0x04000000u
@@ -10728,15 +10728,8 @@ static uint32_t wide_build(int flags) {
     TNLP_W(&L, 0x4C, (2048u - 240u) << 4);
     TNLP_W(&L, 0x4D, (2048u - 136u) << 4);
     TNLP_W(&L, 0x12, transform);
-    if (flags & WF_SOFT) {                      /* a logic op with stencil passes: drawn in software (logic_op) */
-        TNLP_W(&L, 0xE6, 6u);
-        TNLP_W(&L, 0xDC, 2u);
-        TNLP_W(&L, 0xDD, 4u);
-        TNLP_W(&L, 0xDE, 1u);
-        TNLP_W(&L, 0x23, 1);
-        TNLP_W(&L, 0x24, 1);
-        TNLP_W(&L, 0x28, 1);
-    }
+    /* A depth stride that no depth surface holds: drawn in software (wide_stride). */
+    if (flags & WF_SOFT) TNLP_W(&L, 0x9F, 1024u | (0x04000000u >> 8));
     if (!(flags & WF_NOCLEAR)) {
         at = s_wide_vc;                         /* clip x -2..2 is guest x -240..720 */
         wide_vtx(WIDE_QUAD, -2.0f, 0.5f); wide_vtx(WIDE_QUAD, 2.0f, 0.5f); wide_vtx(WIDE_QUAD, -2.0f, -0.5f);
@@ -10755,12 +10748,12 @@ static uint32_t wide_build(int flags) {
         wide_shape(&L, &k_wide_shapes[i], 0.0f);
         wide_shape(&L, &k_wide_shapes[i], k_wide_shapes[i].right ? -(float)WIDE_K : (float)WIDE_K);
     }
-    if (flags & (WF_ZSTENCIL | WF_SOFT)) {
+    if (flags & WF_ZSTENCIL) {
         TNLP_W(&L, 0x23, 0);
         TNLP_W(&L, 0x24, 0);
     }
+    if (flags & WF_SOFT) TNLP_W(&L, 0x9F, 512u | (0x04000000u >> 8));
     TNLP_W(&L, 0x50, 0);
-    TNLP_W(&L, 0x28, 0);
 
     at = s_wide_vc;
     wide_vtx(WIDE_BAR, 0.0f, 100.0f); wide_vtx(WIDE_BAR, 480.0f, 140.0f);
