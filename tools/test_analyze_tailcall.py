@@ -284,6 +284,26 @@ class TestAddressTakenEntries(unittest.TestCase):
         self.assertIn(0x1048, starts)
         self.assertTrue(analyze.in_ranges(0x1054, ranges))
 
+    def test_branch_into_executable_bytes_outside_text_is_an_entry(self):
+        # A taken branch reaches such code as a jump or a call does (#5961). A branch into the
+        # bytes of a data section names no code.
+        for name, branch in (("beq", 0x10800000), ("beql", 0x50800000), ("b", 0x10000000)):
+            for section, found in ((None, True), (".rodata", False)):
+                with self.subTest(name, section=section):
+                    elf = self._fini_elf(0x24020001)  # addiu $v0, $zero, 1: no entry shape
+                    words = {**elf.words, 0x1008: 0, 0x1010: 0,
+                             0x1014: branch | ((0x1048 - 0x1018) >> 2),
+                             0x1018: 0x8FBF0000, 0x101C: 0x03E00008, 0x1020: 0x27BD0010}
+                    elf = FakeElf(words)
+                    elf.sections[0]["size"] = 0x40
+                    if section is not None:
+                        elf.sections.append({"nm": section, "typ": 1, "flags": 2, "addr": 0x1040,
+                                             "off": 0x40, "size": 0x20})
+                    starts, ranges = analyze.analyze(elf)
+                    self.assertEqual(0x1048 in starts, found)
+                    self.assertEqual(analyze.in_ranges(0x1054, ranges), found)
+                    self.assertFalse(analyze.in_ranges(0x1040, ranges))  # only what it reaches
+
     def test_pointer_outside_text_to_a_non_entry_word_is_ignored(self):
         starts, _ = analyze.analyze(self._fini_elf(0x8C820000))  # lw $v0, 0($a0)
         self.assertNotIn(0x1048, starts)
