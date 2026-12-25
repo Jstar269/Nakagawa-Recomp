@@ -802,7 +802,7 @@ BACK.
 
 CHEATS on the title page, between SAVES and BACK, opens a flow card, 720 px wide, over it (#2639). The button is
 there for a disc the user added, not for the showcase demos, and reads "CHEATS (2 ON)" while the Cheats setting is on
-and a start would apply cheats. The eyebrow is CHEATS with an `accent_dark` diamond, then the game's name in `TITLE`
+and a start would apply cheats. The eyebrow is CHEATS (EXPERIMENTAL) with an `accent_dark` diamond, then the game's name in `TITLE`
 and one `BODY_S` `muted` line saying where the list is from ("From your file cheats/*DISC_ID*.ini.", or the cheat
 database) and that a change applies the next time the game starts; a game with no cheat file gets where to put one
 instead. A `warning` line follows when the file or the saved choices cannot be used. The next `BODY_S` line says
@@ -925,6 +925,9 @@ one that is not its control's in the catalog, and for a row the line pushes out 
 Below the cards are DONE (saves and returns to the Library), ONLINE AND DEVELOPER,
 THIRD-PARTY NOTICES and BUILD TOOLS AND CACHE (#1306: the share libraries switch, CLEAR SHARED LIBRARY CACHE and
 REMOVE BUILD TOOLS); the online options, the notices, build tools and cache and the removal check are dialog cards.
+REMOVE IMPORTED FONTS (#5592), a `DANGER` button on PSP fonts and on the setup wizard's fonts step, opens one shared
+question: what goes, that it can be imported again, and CANCEL (focused) beside REMOVE FONTS. Back is CANCEL. An answer
+returns to the same page or step. The button is disabled while no font is imported.
 A warning about the settings file or the launcher window (#4796) shows on every Settings page while its cause stands
 (#4797). On Android the online options name Online play ONLINE PLAY (EXPERIMENTAL) (#5043); a server host too wide
 for the button beside that name goes into the row's sentence.

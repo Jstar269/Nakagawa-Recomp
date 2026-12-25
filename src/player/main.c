@@ -682,15 +682,30 @@ static void player_open_next_dropped_disc(PlayerApp *app) {
     player_take_picked_file(app, path);
 }
 
+/* The nickname question is open, or a first launch is about to show it (#4650): the prompt and
+   the editor that Settings opens, which its other fields share. What would put another screen
+   under it waits: the developer log is not opened, and a dropped file or an import opens once
+   it is answered. */
+static bool player_nickname_question_open(PlayerApp *app, const PlayerUiNk *ui) {
+    return player_ui_nk_nickname_open(ui) ||
+           (player_ui_nk_view_active(ui, app) && player_app_nickname_prompt_visible(app));
+}
+
 /* The end of a drop, whether SDL bracketed it with begin and complete or sent a lone file: a
    worker that owns the current game's files ignores it, as a dropped file always was then
    (nothing waits to open later). During build tools setup even the first image
-   or a long-path refusal waits for the library. */
-static void player_finish_drop(PlayerApp *app) {
+   or a long-path refusal waits for the library. Over the nickname question they wait for its
+   answer. */
+static void player_finish_drop(PlayerApp *app, const PlayerUiNk *ui) {
     player_app_drop_finish(app);
     if (app->active_view == VIEW_PREREQ_CONSENT || app->active_view == VIEW_PREREQ_PROGRESS) return;
     if (app->wizard.is_extracting || app->psn_conversion_active) {
         player_app_drop_discard(app, "a game is being set up");
+        return;
+    }
+    if (player_nickname_question_open(app, ui)) {
+        app->drop_held = true;
+        app->drop_held_view = app->active_view;
         return;
     }
     player_app_drop_show_refusal(app);
@@ -1436,7 +1451,9 @@ static bool player_controls_buttons_shown(const PlayerApp *app) {
    quit at the library, where the next UI asks instead (PLAYER_UI_ROUTE_LEAVE). */
 static void player_go_back(PlayerApp *app, SDL_Window *window, bool *running,
                            bool from_keyboard) {
-    if (app->active_view == VIEW_SETUP_WIZARD) {
+    if (player_app_asking_remove_fonts(app)) {
+        player_app_answer_remove_fonts(app, false);
+    } else if (app->active_view == VIEW_SETUP_WIZARD) {
         player_app_wizard_back(app);
     } else if (app->active_view == VIEW_CONTROLLER_SETTINGS) {
         if (from_keyboard && input_settings_is_capturing(&app->input_settings)) {
@@ -1612,7 +1629,7 @@ static bool player_dispatch_ui_event(PlayerApp *app, PlayerUiNk *next_ui,
             return true;
         }
         if (!event->key.repeat && event->key.key == SDLK_F12 &&
-            app->settings.developer_mode) {
+            app->settings.developer_mode && !player_nickname_question_open(app, next_ui)) {
             /* The developer log panel, from any launcher view. */
             if (app->active_view == VIEW_DEVELOPER_LOG) {
                 player_app_close_developer_log(app);
@@ -1683,7 +1700,8 @@ static bool player_dispatch_ui_event(PlayerApp *app, PlayerUiNk *next_ui,
             s_pad_select_held = true;
         } else if (event->gbutton.button == SDL_GAMEPAD_BUTTON_RIGHT_SHOULDER &&
                    s_pad_select_held && app->settings.developer_mode &&
-                   app->active_view != VIEW_CONTROLLER_SETTINGS) {
+                   app->active_view != VIEW_CONTROLLER_SETTINGS &&
+                   !player_nickname_question_open(app, next_ui)) {
             /* Select + R: the developer log panel, except where buttons are tried. */
             if (app->active_view == VIEW_DEVELOPER_LOG) {
                 player_app_close_developer_log(app);
@@ -1761,11 +1779,11 @@ static bool player_dispatch_ui_event(PlayerApp *app, PlayerUiNk *next_ui,
             /* A host that sends no begin and complete delivers a lone file. */
             const bool in_batch = app->drop_active;
             if (event->drop.data) player_app_drop_add(app, event->drop.data);
-            if (!in_batch) player_finish_drop(app);
+            if (!in_batch) player_finish_drop(app, next_ui);
         }
         return true;
     case SDL_EVENT_DROP_COMPLETE:
-        player_finish_drop(app);
+        player_finish_drop(app, next_ui);
         return true;
     case SDL_EVENT_RENDER_DEVICE_RESET:
         /* Every texture is lost: the next UI's backend drops its own, whichever view
@@ -1868,7 +1886,7 @@ static void player_ui_wizard_apply(PlayerApp *app, PlayerUiWizardOp op) {
             app->request_font_folder_picker = true;
             break;
         case PLAYER_UI_WIZARD_REMOVE_FONTS:
-            player_app_fonts_remove_imports(app);
+            player_app_ask_remove_fonts(app);
             break;
         case PLAYER_UI_WIZARD_PSP_FONTS:
             player_app_fonts_import_from_psp(app);
@@ -3572,7 +3590,9 @@ static void player_ui_settings_apply(PlayerApp *app, PlayerUiSettingsOp op, size
         case PLAYER_UI_SETTINGS_TOGGLE_FONT_DETAILS:
             if (app->active_view == VIEW_PSP_FONTS) app->fonts_page_details = !app->fonts_page_details;
             break;
-        case PLAYER_UI_SETTINGS_REMOVE_FONTS: player_app_fonts_remove_imports(app); break;
+        case PLAYER_UI_SETTINGS_REMOVE_FONTS: player_app_ask_remove_fonts(app); break;
+        case PLAYER_UI_SETTINGS_KEEP_FONTS: player_app_answer_remove_fonts(app, false); break;
+        case PLAYER_UI_SETTINGS_CONFIRM_REMOVE_FONTS: player_app_answer_remove_fonts(app, true); break;
         case PLAYER_UI_SETTINGS_PSP_FONTS: (void)player_app_fonts_import_from_psp(app); break;
         case PLAYER_UI_SETTINGS_NONE:
         default:
@@ -10075,11 +10095,17 @@ static void player_frame_requests(PlayerRun *run) {
          (app->active_view == VIEW_SETUP_WIZARD && app->wizard.step == WIZARD_STEP_SELECT_GAME))) {
         player_app_finish_content_import(app, false);
     }
-    content_import_poll(app);
-    player_take_disc_pick(app, player_ui_nk_nav_serial(run->next_ui));
-    /* A held drop, or the rest of a batch, when the library is showing again. */
-    if (player_view_is_library(app->active_view) && !app->drop_active &&
+    if (!player_nickname_question_open(app, run->next_ui)) {
+        content_import_poll(app);
+        player_take_disc_pick(app, player_ui_nk_nav_serial(run->next_ui));
+    }
+    /* A held drop, or the rest of a batch, when the library is showing again. One dropped over
+       the nickname question also opens where it was dropped, once that is answered. */
+    if ((player_view_is_library(app->active_view) ||
+         (app->drop_held && app->active_view == app->drop_held_view)) &&
+        !app->drop_active && !player_nickname_question_open(app, run->next_ui) &&
         (app->drop_long_pending || app->drop_next < app->drop_count)) {
+        app->drop_held = false;
         player_app_drop_show_refusal(app);
         player_open_next_dropped_disc(app);
     }

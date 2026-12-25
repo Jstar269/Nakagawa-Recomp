@@ -1155,6 +1155,7 @@ static PlayerUiAction player_ui_render_wizard(PlayerUiNk *player, PlayerApp *app
             model.font_message = app->wizard.font_message;
             model.font_message_kind = player_ui_note_kind(app->wizard.font_message_kind);
             model.font_summary = app->wizard.font_summary;
+            model.font_imports_present = app->wizard.font_imports_present;
             model.fonts_all_own = app->wizard.font_own_count >= NK_FONT_PSP_FONT_COUNT;
             break;
         case WIZARD_STEP_READY_LAUNCH:
@@ -1764,6 +1765,7 @@ static PlayerUiAction player_ui_render_settings(PlayerUiNk *player, PlayerApp *a
             model.font_message = app->wizard.font_message;
             model.font_message_kind = player_ui_note_kind(app->wizard.font_message_kind);
             model.font_own_count = app->wizard.font_own_count;
+            model.font_imports_present = app->wizard.font_imports_present;
             model.font_disc_title = disc ? (disc->title_name[0] ? disc->title_name : disc->disc_id)
                                          : NULL;
             model.font_details = app->fonts_page_details;
@@ -1787,6 +1789,7 @@ static PlayerUiAction player_ui_render_settings(PlayerUiNk *player, PlayerApp *a
         model.performance_gpu_memory = player->performance_parts[PLAYER_SPARES_GPU_MEMORY];
         model.performance_cpu = player->performance_parts[PLAYER_SPARES_CPU];
     }
+    if (player_app_asking_remove_fonts(app)) model.page = PLAYER_UI_SETTINGS_PAGE_REMOVE_FONTS;
     model.resolution = player_ui_resolution_word(app->settings.resolution_scale);
     model.pacing = app->settings.fps_cap < 0 ? NK_UI_STR(SETTINGS_PACING_PSP_TIMING)
                                             : NK_UI_STR(SETTINGS_PACING_NO_EXTRA_CAP);
@@ -2612,6 +2615,9 @@ static PlayerUiAction player_ui_render_queue(PlayerUiNk *player, const PlayerApp
 static PlayerUiAction player_ui_render_flow(PlayerUiNk *player, PlayerApp *app,
                                             NkUiScale scale, double now_s) {
     PlayerUiAction none = {PLAYER_UI_ACTION_NONE, PLAYER_UI_PRIMARY_NONE, 0u, -1};
+    if (player_app_asking_remove_fonts(app)) {
+        return player_ui_render_settings(player, app, scale);
+    }
     if (app->active_view == VIEW_SETUP_WIZARD) {
         return player_ui_render_wizard(player, app, scale);
     }
@@ -2769,6 +2775,9 @@ static PlayerUiAction player_ui_render_flow(PlayerUiNk *player, PlayerApp *app,
 typedef char player_ui_aim_screen_follows_the_calibration_steps[
     PLAYER_UI_CONTROLLER_AIM_SCREEN > (unsigned)CALIBRATION_STAGE_RESULT ? 1 : -1];
 
+/* Past every step the setup wizard's own screens count (#5592). */
+#define PLAYER_UI_REMOVE_FONTS_SCREEN 62u
+
 static unsigned player_ui_flow_screen(const PlayerApp *app) {
     unsigned screen;
     if (!player_ui_nk_flow_view(app->active_view)) return 0u;
@@ -2776,6 +2785,7 @@ static unsigned player_ui_flow_screen(const PlayerApp *app) {
     if (app->asking_cancel && (app->active_view == VIEW_BUILDING_PACKAGE ||
                                app->active_view == VIEW_PREREQ_PROGRESS))
         return screen + 2u;
+    if (player_app_asking_remove_fonts(app)) return screen + PLAYER_UI_REMOVE_FONTS_SCREEN;
     switch (app->active_view) {
         case VIEW_SETUP_WIZARD:
             screen += (unsigned)app->wizard.step * 2u + (app->wizard.is_extracting ? 1u : 0u);
@@ -2981,6 +2991,15 @@ static void player_ui_flow_focus(PlayerUiNk *player, const PlayerApp *app) {
     }
     if (screen == player->flow_screen) return;
     player_ui_access_page(player->access);
+    if (player_app_asking_remove_fonts(app)) {
+        focus = PLAYER_UI_ID_SETTINGS_BACK; /* the question's Cancel */
+    } else if (app->wizard.font_imports_present &&
+               player->flow_screen == (unsigned)app->active_view * 64u + 1u +
+                                          PLAYER_UI_REMOVE_FONTS_SCREEN) {
+        /* Canceled, or a font that could not be removed: the button that asked. */
+        focus = app->active_view == VIEW_SETUP_WIZARD ? PLAYER_UI_ID_WIZARD_REMOVE_FONTS
+                                                      : PLAYER_UI_ID_SETTINGS_REMOVE_FONTS;
+    }
     if (app->asking_cancel && (app->active_view == VIEW_BUILDING_PACKAGE ||
                                app->active_view == VIEW_PREREQ_PROGRESS)) {
         player->job_screen = player->flow_screen;

@@ -417,7 +417,8 @@ typedef enum { FLOW_NONE = 0, FLOW_BUILD, FLOW_BUILT, FLOW_BUILD_PARTS, FLOW_CON
                FLOW_SETTINGS_ACHIEVEMENTS_CARD, FLOW_SETTINGS_ACHIEVEMENTS_SIGN_IN,
                FLOW_SETTINGS_ONLINE_DISCORD_ON, FLOW_SETTINGS_ONLINE_NO_DISCORD,
                FLOW_SETTINGS_NOTICES,
-               FLOW_SETTINGS_REMOVE, FLOW_SETTINGS_BUILD_CACHE, FLOW_SETTINGS_FONTS,
+               FLOW_SETTINGS_REMOVE, FLOW_SETTINGS_REMOVE_FONTS, FLOW_SETTINGS_BUILD_CACHE,
+               FLOW_SETTINGS_FONTS,
                /* PSP fonts on Android (#4031). */
                FLOW_SETTINGS_FONTS_DEVICE,
                FLOW_SETTINGS_UPDATES, FLOW_SETTINGS_UPDATE_FAILED,
@@ -651,6 +652,7 @@ static PlayerUiAction draw_disc_case(NkUi *ui, FlowCase which) {
 
 static const char *const k_font_lines[18];
 static bool g_fonts_missing;
+static bool g_fonts_none_imported;
 static bool g_fonts_disc_added;
 static bool g_fonts_details;
 /* A failed import's message on the PSP fonts page, in place of the done one, when set. */
@@ -715,6 +717,7 @@ static PlayerUiAction draw_settings_case(NkUi *ui, FlowCase which) {
             ? PLAYER_UI_SETTINGS_PAGE_ACHIEVEMENTS_SIGN_IN
         : which == FLOW_SETTINGS_NOTICES ? PLAYER_UI_SETTINGS_PAGE_NOTICES
         : which == FLOW_SETTINGS_REMOVE ? PLAYER_UI_SETTINGS_PAGE_REMOVE_TOOLS
+        : which == FLOW_SETTINGS_REMOVE_FONTS ? PLAYER_UI_SETTINGS_PAGE_REMOVE_FONTS
         : which == FLOW_SETTINGS_BUILD_CACHE ? PLAYER_UI_SETTINGS_PAGE_BUILD_CACHE
         : which == FLOW_SETTINGS_FONTS || which == FLOW_SETTINGS_FONTS_DEVICE
             ? PLAYER_UI_SETTINGS_PAGE_FONTS
@@ -1027,6 +1030,7 @@ static PlayerUiAction draw_settings_case(NkUi *ui, FlowCase which) {
                                 : g_fonts_missing ? NULL : "Imported 3 fonts from C:/synthetic/psp-fonts.";
         settings.font_message_kind = g_fonts_failure ? PLAYER_UI_NOTE_WARNING : PLAYER_UI_NOTE_DONE;
         settings.font_own_count = g_fonts_missing ? 0 : 3;
+        settings.font_imports_present = !g_fonts_none_imported;
         settings.font_disc_title = g_fonts_disc_added ? "Synthetic disc" : NULL;
         settings.font_details = g_fonts_details;
     }
@@ -1296,6 +1300,7 @@ static PlayerUiAction draw_wizard_case(NkUi *ui, FlowCase which) {
                 wizard.font_lines[wizard.font_line_count++] = font_line(i);
             }
             wizard.font_summary = k_no_fonts_summary;
+            wizard.font_imports_present = !g_fonts_none_imported;
             break;
         case FLOW_WIZ_READY:
         case FLOW_WIZ_STAGED:
@@ -3446,7 +3451,7 @@ static void test_wizard_actions(void) {
         {FLOW_WIZ_FONTS, PLAYER_UI_ID_WIZARD_IMPORT_FONTS, PLAYER_UI_WIZARD_IMPORT_FONTS,
          "Import fonts folder opens the folder picker"},
         {FLOW_WIZ_FONTS, PLAYER_UI_ID_WIZARD_REMOVE_FONTS, PLAYER_UI_WIZARD_REMOVE_FONTS,
-         "Remove imported fonts removes them"},
+         "Remove imported fonts asks first"},
         {FLOW_WIZ_READY, PLAYER_UI_ID_WIZARD_PRIMARY, PLAYER_UI_WIZARD_FINISH,
          "Play now finishes the wizard"},
         {FLOW_WIZ_STAGED, PLAYER_UI_ID_WIZARD_SECOND, PLAYER_UI_WIZARD_GO_TO_LIBRARY,
@@ -5362,7 +5367,8 @@ static void test_settings_pages(void) {
          "Keep them leaves the tools alone and returns to build tools and cache"}
     };
     static const FlowCase pages[] = {FLOW_SETTINGS, FLOW_SETTINGS_ONLINE, FLOW_SETTINGS_NOTICES,
-                                     FLOW_SETTINGS_REMOVE, FLOW_SETTINGS_BUILD_CACHE,
+                                     FLOW_SETTINGS_REMOVE, FLOW_SETTINGS_REMOVE_FONTS,
+                                     FLOW_SETTINGS_BUILD_CACHE,
                                      FLOW_SETTINGS_UPDATES, FLOW_SETTINGS_UPDATE_FAILED,
                                      FLOW_SETTINGS_UPDATE_NO_KEY, FLOW_SETTINGS_UPDATE_REFUSED,
                                      FLOW_SETTINGS_UPDATE_DISTRUSTED, FLOW_SETTINGS_UPDATE_AGAIN,
@@ -7200,7 +7206,45 @@ static void test_psp_fonts_page(void) {
     CHECK((PlayerUiSettingsOp)activate_flow_button(PLAYER_UI_ID_SETTINGS_REMOVE_FONTS,
                                                    FLOW_SETTINGS_FONTS).primary ==
               PLAYER_UI_SETTINGS_REMOVE_FONTS,
-          "Remove imported fonts removes them");
+          "Remove imported fonts asks first");
+    /* #5592: the question says what goes and that it can come back, whole at the smallest window
+       and the largest text, with Cancel first; each answer is its own request. */
+    {
+        static const char *const words[] = {"deletes", "every", "imported", "stay", "import",
+                                            "them", "again."};
+        int saved = g_flow_text_size_pct;
+        for (int pct = 100; pct <= 150; pct += 50) {
+            g_flow_text_size_pct = pct;
+            CHECK(flow_case_text_whole(FLOW_SETTINGS_REMOVE_FONTS, 960, 540, FLOW_ID_CARD, words,
+                                       sizeof(words) / sizeof(words[0])) &&
+                      flow_case_fits(FLOW_SETTINGS_REMOVE_FONTS, 960, 540, dump, sizeof(dump)),
+                  "the question about the imported fonts fits and is drawn whole");
+        }
+        g_flow_text_size_pct = saved;
+        CHECK(dump_flow_case(FLOW_SETTINGS_REMOVE_FONTS, dump, sizeof(dump)) &&
+                  strstr(dump, "Remove the imported fonts?") != NULL &&
+                  strstr(dump, "\"CANCEL\"") != NULL &&
+                  strstr(dump, "\"REMOVE FONTS\"") != NULL &&
+                  strstr(dump, "\"CANCEL\"") < strstr(dump, "\"REMOVE FONTS\""),
+              "the question offers Cancel, then Remove fonts");
+        CHECK(strstr(dump, "BACK TO SETTINGS") == NULL,
+              "the question says Back is Cancel: it may have come from the setup wizard");
+        CHECK(settings_op_is(activate_flow_button(PLAYER_UI_ID_SETTINGS_BACK,
+                                                  FLOW_SETTINGS_REMOVE_FONTS),
+                             PLAYER_UI_SETTINGS_KEEP_FONTS),
+              "Cancel keeps the fonts");
+        CHECK(settings_op_is(activate_flow_button(PLAYER_UI_ID_SETTINGS_CONFIRM_REMOVE,
+                                                  FLOW_SETTINGS_REMOVE_FONTS),
+                             PLAYER_UI_SETTINGS_CONFIRM_REMOVE_FONTS),
+              "only Remove fonts removes them");
+        g_fonts_none_imported = true;
+        CHECK(activate_flow_button(PLAYER_UI_ID_SETTINGS_REMOVE_FONTS, FLOW_SETTINGS_FONTS).kind ==
+                      PLAYER_UI_ACTION_NONE &&
+                  activate_flow_button(PLAYER_UI_ID_WIZARD_REMOVE_FONTS, FLOW_WIZ_FONTS).kind ==
+                      PLAYER_UI_ACTION_NONE,
+              "with no imported font there is nothing to press");
+        g_fonts_none_imported = false;
+    }
     CHECK(dump_flow_case(FLOW_SETTINGS_FONTS, dump, sizeof(dump)) &&
               strstr(dump, "3 of 18 PSP fonts imported.") != NULL &&
               strstr(dump, "Optional.") != NULL &&
@@ -8490,6 +8534,36 @@ static void test_tall_title_page_scrolls(void) {
     /* A tall window has room for all of it: nothing to scroll. */
     CHECK(tall_title_shows(1920, 1200, 0u, &scrolls) && !scrolls,
           "the tallest title page fits a 1920 x 1200 window with nothing to scroll");
+}
+
+/* #5548: Cheats says Experimental in the panel's heading and as the first word of its row in
+   Settings, each whole at every text size. The button on the game's page stays short, so its row
+   does not wrap. */
+static void test_cheats_say_experimental(void) {
+    static const struct { int w; int h; } sizes[] = {{1280, 720}, {960, 540}};
+    static const char *const row[] = {"Experimental.", "CWCheat", "file", "shows", "a", "marker."};
+    const NkUiId sentence = NK_UI_ID(NK_UI_ID_SCREEN_SETTINGS, 0x0010BEu);
+    const NkUiId ids[] = {sentence, sentence, sentence, sentence, sentence, sentence};
+    const int saved = g_flow_text_size_pct;
+    for (int pct = 100; pct <= 150; pct += 25) {
+        g_flow_text_size_pct = pct;
+        for (size_t s = 0u; s < sizeof(sizes) / sizeof(sizes[0]); ++s) {
+            const int w = sizes[s].w, h = sizes[s].h;
+            CHECK(flow_case_shows_whole(FLOW_PAGE_CHEATS, w, h,
+                                        "\xE2\x97\x86 CHEATS (EXPERIMENTAL)"),
+                  "the panel's heading says it");
+            /* At 100% some other rows end in an ellipsis on purpose, so only this one is read. */
+            CHECK(pct == 100
+                      ? flow_case_text_holds(FLOW_SETTINGS_ONLINE, w, h, sentence, "Experimental. ") &&
+                            flow_case_text_holds(FLOW_SETTINGS_ONLINE, w, h, sentence,
+                                                 "shows a marker.")
+                      : flow_case_text_whole_by_id(
+                            FLOW_SETTINGS_ONLINE, w, h, NK_UI_ID(NK_UI_ID_SCREEN_SETTINGS, 0x000560u),
+                            row, sizeof(row) / sizeof(row[0]), ids),
+                  "the Cheats row in Settings says it, with its sentence whole");
+        }
+    }
+    g_flow_text_size_pct = saved;
 }
 
 static bool title_end_shows_after_scroll(FlowCase which, int width, int height,
@@ -14769,7 +14843,8 @@ static void test_settings_switch_slides(int w, int h, int pct) {
    switch, the developer log and Settings > Enhanced (the library's rows on every tab), each
    switch, and the card it sits in, keeps the top and bottom that origin/main gave the button
    or row there, at four window and text sizes. The numbers are origin/main's own (b903b0e6f):
-   except Build tools and cache, measured on 51a6af322 after #4594 added the size rows.
+   except Build tools and cache, measured on 51a6af322 after #4594 added the size rows, and the
+   Cheats and Achievements rows, measured after #5548 made the Cheats sentence shorter.
    The probes used this file's flow cases and this selftest's flags (-O2: at -O0 one
    Enhanced card at 960x540/150% rounds a pixel differently), in device pixels (x0, y0, x1,
    y1); only the tops and bottoms are compared, since a switch reads ON or OFF where the button had a longer
@@ -14796,8 +14871,8 @@ static const SwitchPagePlace k_switch_page_places[] = {
     {FLOW_SETTINGS_ONLINE, -1, 1280, 720, 100, 0x004515u, 304, 225, 551, 269},
     {FLOW_SETTINGS_ONLINE, -1, 1280, 720, 100, 0x004556u, 304, 275, 551, 319},
     {FLOW_SETTINGS_ONLINE, -1, 1280, 720, 100, 0x004563u, 304, 475, 551, 519},
-    {FLOW_SETTINGS_ONLINE, -1, 1280, 720, 100, 0x004565u, 304, 643, 551, 687},
-    {FLOW_SETTINGS_ONLINE, -1, 1280, 720, 100, 0x00455Cu, 304, 702, 551, 746},
+    {FLOW_SETTINGS_ONLINE, -1, 1280, 720, 100, 0x004565u, 304, 633, 551, 677},
+    {FLOW_SETTINGS_ONLINE, -1, 1280, 720, 100, 0x00455Cu, 304, 683, 551, 727},
     {FLOW_SETTINGS_ONLINE, -1, 1280, 720, 100, 0x60000021u, 260, 80, 1020, 648},
     {FLOW_SETTINGS_ONLINE_PLAY, -1, 1280, 720, 100, 0x00456Du, 304, 246, 524, 290},
     {FLOW_SETTINGS_ONLINE_PLAY, -1, 1280, 720, 100, 0x60000021u, 260, 80, 1020, 648},
@@ -14903,7 +14978,7 @@ static const SwitchPagePlace k_switch_page_places[] = {
     {FLOW_SETTINGS_ONLINE, -1, 960, 540, 150, 0x004556u, 228, 290, 497, 323},
     {FLOW_SETTINGS_ONLINE, -1, 960, 540, 150, 0x004563u, 228, 704, 497, 737},
     {FLOW_SETTINGS_ONLINE, -1, 960, 540, 150, 0x004565u, 228, 899, 497, 932},
-    {FLOW_SETTINGS_ONLINE, -1, 960, 540, 150, 0x00455Cu, 228, 1021, 497, 1054},
+    {FLOW_SETTINGS_ONLINE, -1, 960, 540, 150, 0x00455Cu, 228, 997, 497, 1030},
     {FLOW_SETTINGS_ONLINE, -1, 960, 540, 150, 0x60000021u, 195, 60, 765, 486},
     {FLOW_SETTINGS_ONLINE_PLAY, -1, 960, 540, 150, 0x00456Du, 228, 241, 430, 274},
     {FLOW_SETTINGS_ONLINE_PLAY, -1, 960, 540, 150, 0x60000021u, 195, 60, 765, 486},
@@ -14956,7 +15031,7 @@ static const SwitchPagePlace k_switch_page_places[] = {
     {FLOW_SETTINGS_ONLINE, -1, 640, 480, 150, 0x004556u, 152, 194, 335, 216},
     {FLOW_SETTINGS_ONLINE, -1, 640, 480, 150, 0x004563u, 152, 470, 335, 492},
     {FLOW_SETTINGS_ONLINE, -1, 640, 480, 150, 0x004565u, 152, 600, 335, 622},
-    {FLOW_SETTINGS_ONLINE, -1, 640, 480, 150, 0x00455Cu, 152, 681, 335, 703},
+    {FLOW_SETTINGS_ONLINE, -1, 640, 480, 150, 0x00455Cu, 152, 665, 335, 687},
     {FLOW_SETTINGS_ONLINE, -1, 640, 480, 150, 0x60000021u, 130, 40, 510, 444},
     {FLOW_SETTINGS_ONLINE_PLAY, -1, 640, 480, 150, 0x00456Du, 152, 177, 289, 199},
     {FLOW_SETTINGS_ONLINE_PLAY, -1, 640, 480, 150, 0x60000021u, 130, 40, 510, 444},
@@ -16738,6 +16813,7 @@ static int capture_screens(const char *directory) {
              PLAYER_UI_ID_ONLINE_PLAY_SERVER_BASE},
             {FLOW_SETTINGS_NOTICES, "settings-notices", PLAYER_UI_ID_SETTINGS_BACK},
             {FLOW_SETTINGS_REMOVE, "settings-remove-tools", PLAYER_UI_ID_SETTINGS_BACK},
+            {FLOW_SETTINGS_REMOVE_FONTS, "settings-remove-fonts", PLAYER_UI_ID_SETTINGS_BACK},
             {FLOW_SETTINGS_BUILD_CACHE, "settings-build-cache",
              PLAYER_UI_ID_SETTINGS_SHARE_LIBRARIES},
             {FLOW_SETTINGS_UPDATES, "settings-updates", PLAYER_UI_ID_UPDATE_DOWNLOAD},
@@ -23219,6 +23295,7 @@ int main(int argc, char **argv) {
     test_error_card_hint_shows_whole();
     test_every_screen_fits_the_window();
     test_tall_title_page_scrolls();
+    test_cheats_say_experimental();
     test_page_scroll_bar();
     test_title_page_lists_256_achievements();
     test_small_text_colours();

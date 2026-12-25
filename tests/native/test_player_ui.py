@@ -2454,6 +2454,7 @@ class NativePlayerUiTests(unittest.TestCase):
         runtime_ready: bool = False,
         invalid_profile: bool = False,
         invalid_font_cache: bool = False,
+        imported_font: bool = False,
         drop_invalid_iso: bool = False,
         drop_pbp_iso: bool = False,
         drop_bytes: tuple[str, bytes] | None = None,
@@ -2550,6 +2551,10 @@ class NativePlayerUiTests(unittest.TestCase):
                 manifest = data_folder / "fonts" / "v2" / "manifest.json"
                 manifest.parent.mkdir(parents=True)
                 manifest.write_text("not a font manifest", encoding="utf-8")
+            if imported_font:
+                font_file = data_folder / "fonts" / "v2" / "nkjpn.pgf"
+                font_file.parent.mkdir(parents=True, exist_ok=True)
+                font_file.write_bytes(b"synthetic PGF stand-in, not a font")
             if cheat_db_seed is not None:
                 cheat_db.parent.mkdir(parents=True)
                 cheat_db.write_bytes(cheat_db_seed)
@@ -4357,6 +4362,53 @@ class NativePlayerUiTests(unittest.TestCase):
         back = self.run_player("psp-fonts", ("WAIT_MS=100", "KEY_ESCAPE", "WAIT_MS=100"))
         self.assertEqual(self.screens(back)[-1][0], "settings", "Esc goes back to Settings")
 
+    def test_remove_imported_fonts_asks_first(self) -> None:
+        """#5592: Remove imported fonts asks on Settings > PSP fonts and in the setup wizard, with
+        Cancel focused. Enter there, Esc and the pad's B all keep the fonts and go back to the
+        same page or step, on the button. Only Remove fonts deletes them.
+        Failing before: the first press deleted every imported font."""
+        cancel, confirm = self.SETTINGS_FOCUS["back"], str(0x4519)
+        font = "fonts/v2/nkjpn.pgf"
+        for view, shown, button in (("psp-fonts", "psp_fonts", str(0x451F)),
+                                    ("wizard4", "wizard", str(0x4306))):
+            ask = ("WAIT_LAID_OUT=5000", f"MOUSE_ON={button}", "WAIT_MS=50", "MOUSE_DOWN",
+                   "WAIT_MS=50", "MOUSE_UP", "WAIT_MS=200")
+            for name, answer in (("Enter", "KEY_RETURN"), ("Esc", "KEY_ESCAPE"), ("B", "PAD_EAST")):
+                with self.subTest(view=view, answer=name):
+                    kept = self.next_ui_run(view, (*ask, answer, "WAIT_MS=200"),
+                                            imported_font=True)
+                    self.assertIn(font, kept["data_folder_files"], kept["stdout"])
+                    self.assertEqual({page for page, _ in self.screens(kept)}, {shown})
+                    trail = self.focus_trail(kept)
+                    self.assertEqual(trail[-3:], [button, cancel, button], trail)
+                    frames = kept["frames"]
+                    assert isinstance(frames, list)
+                    self.assertEqual(frames[-1]["wizard_step"], frames[0]["wizard_step"])
+            with self.subTest(view=view, answer="Remove fonts"):
+                gone = self.next_ui_run(
+                    view, (*ask, "KEY_RIGHT", "WAIT_MS=50", "KEY_RETURN", "WAIT_MS=200"),
+                    imported_font=True)
+                self.assertNotIn(font, gone["data_folder_files"], gone["stdout"])
+                self.assertIn(confirm, self.focus_trail(gone))
+                self.assertEqual({page for page, _ in self.screens(gone)}, {shown})
+                self.assertNotIn(self.focus_trail(gone)[-1], (button, cancel, confirm),
+                                 "the button has nothing left to remove, so focus is elsewhere")
+
+    def test_remove_imported_fonts_clears_a_record_without_fonts(self) -> None:
+        """#5592: an unreadable record of the imports with no font file stops Get fonts from a
+        game disc, which names Remove imported fonts, so that button works on both pages.
+        Failing before: the button was off, because it looked for font files only."""
+        record = "fonts/v2/manifest.json"
+        for view, button in (("psp-fonts", str(0x451F)), ("wizard4", str(0x4306))):
+            with self.subTest(view=view):
+                run = self.next_ui_run(
+                    view, ("WAIT_LAID_OUT=5000", f"MOUSE_ON={button}", "WAIT_MS=50", "MOUSE_DOWN",
+                           "WAIT_MS=50", "MOUSE_UP", "WAIT_MS=200", "KEY_RIGHT", "WAIT_MS=50",
+                           "KEY_RETURN", "WAIT_MS=200"),
+                    invalid_font_cache=True)
+                self.assertIn(str(0x4519), self.focus_trail(run), "the question was asked")
+                self.assertNotIn(record, run["data_folder_files"], run["stdout"])
+
     @unittest.skipUnless(sys.platform == "win32", "the Windows shell's Open folder (player_host.c)")
     def test_open_folder_reports_a_folder_the_shell_could_not_open(self) -> None:
         """Audit 2026-11-17: Open folder handed the UTF-8 path to ShellExecuteA, which reads
@@ -5399,6 +5451,66 @@ class NativePlayerUiTests(unittest.TestCase):
         saved = capped["settings"]
         assert isinstance(saved, dict)
         self.assertEqual(saved.get("nickname"), "x" * 32, "the editor keeps the first 32 bytes")
+
+    def test_next_ui_other_actions_wait_for_the_nickname_question(self) -> None:
+        """#4650: while the first-launch nickname prompt or the editor in Settings is open, F12 and
+        Select + R do not open the developer log and a dropped file does not open under it. The
+        dropped file opens as soon as the question is answered, and F12 works again.
+        Failing before: the log or the file's card replaced the page behind the question."""
+        editor = ("WAIT_MS=100", *self.DISCORD_ROW_DOWNS, "KEY_DOWN", "KEY_RETURN", "WAIT_MS=100")
+        openings: tuple[tuple[str, tuple[str, ...], dict[str, object], str], ...] = (
+            ("nickname-prompt", ("WAIT_MS=300",), {"developer_mode": True}, "library"),
+            ("online-settings", editor, {"developer_mode": True, "nickname_asked": True},
+             "online_settings"),
+        )
+        disc, folder = "DROP_FILE=Z:/dropped/missing.iso", "DROP_FILE=Z:/dropped/folder"
+        long_path = "DROP_FILE=Z:/" + "folder/" * 80 + "missing.iso"
+        batch = ("DROP_BEGIN", disc, "DROP_FILE=Z:/dropped/second.iso", "DROP_COMPLETE")
+        log = "developer_log"
+        cases: tuple[tuple[str, tuple[str, ...], str, str, str], ...] = (
+            # name, the action, then what shows once the question is closed, its error, what waits
+            ("F12", ("KEY_F12",), "", "NONE", "0"),
+            ("Select + R", ("PAD_BACK_HOLD", "PAD_RIGHT_SHOULDER", "PAD_BACK_UP"), "", "NONE", "0"),
+            ("disc", (disc,), "error", "SOURCE_NOT_FOUND", "1"),
+            ("folder", (folder,), "error", "SOURCE_NOT_FOUND", "1"),
+            ("long path", (long_path,), "error", "DISC_PATH_TOO_LONG", "0"),
+            ("two discs", batch, "error", "SOURCE_NOT_FOUND", "2"),
+        )
+        for view, opening, settings, page in openings:
+            for name, action, after, error, waiting in cases:
+                with self.subTest(view=view, action=name):
+                    asked = (*opening, *action, "WAIT_MS=100")
+                    run = self.next_ui_run(view, (*asked, "KEY_ESCAPE", "WAIT_MS=200"),
+                                           settings=settings)
+                    frames = run["frames"]
+                    assert isinstance(frames, list)
+                    during = [f for f in frames if int(f["script_step"]) <= len(asked)]
+                    self.assertEqual({f["view"] for f in during}, {page}, run["stdout"])
+                    self.assertEqual(during[-1]["drop_pending"], waiting)
+                    self.assertEqual(frames[-1]["view"], after or page)
+                    self.assertEqual(frames[-1]["error"], error)
+                    # Only the first of several opens; the others wait for the library, as always.
+                    self.assertEqual(frames[-1]["drop_pending"], "1" if waiting == "2" else "0")
+            with self.subTest(view=view, action="F12 after the answer"):
+                run = self.next_ui_run(
+                    view, (*opening, "KEY_ESCAPE", "WAIT_MS=200", "KEY_F12", "WAIT_MS=100"),
+                    settings=settings)
+                self.assertEqual([shown for shown, _ in self.screens(run)], [page, log])
+
+    def test_next_ui_a_late_disc_reply_leaves_the_nickname_editor_alone(self) -> None:
+        """#4650: a disc picker asked for on the library that answers only while Settings' nickname
+        editor is open changes nothing, then or after the editor closes."""
+        run = self.next_ui_run(
+            "library",
+            ("KEY_O", "WAIT_MS=100", "KEY_S", "WAIT_MS=200", "WAIT_LAID_OUT=5000",
+             *self.TO_SETTINGS_BUTTONS, "KEY_LEFT", "KEY_RETURN", "WAIT_MS=100",
+             *self.DISCORD_ROW_DOWNS, "KEY_DOWN", "KEY_RETURN", "WAIT_MS=100",
+             "PICK_FILE=Z:/picked/missing.iso", "WAIT_MS=100", "KEY_ESCAPE", "WAIT_MS=200"))
+        self.assertIn("pick_file answered", str(run["stdout"]))
+        self.assertIn(self.NICKNAME_KEY_Q, self.focus_trail(run))
+        self.assertEqual([view for view, _ in self.screens(run)],
+                         ["library", "settings", "online_settings"])
+        self.assertIn("PICK_DROPPED", str(run["stderr"]))
 
     # What the owner's report (#4758) is about: nothing that goes online, deletes or records is on
     # unless the player turned it on.

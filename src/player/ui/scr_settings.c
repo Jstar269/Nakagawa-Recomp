@@ -4706,11 +4706,35 @@ static void settings_dialog(NkUi *ui, const PlayerUiSettingsModel *model, float 
         }
         if (nk_ui_begin_container(ui, SET_ID_TEXT + 0x219u, &front, NULL)) {
             if (nk_ui_button(ui, PLAYER_UI_ID_SETTINGS_REMOVE_FONTS,
-                             NK_UI_STR(SETTINGS_REMOVE_IMPORTED_FONTS), 0u)) {
+                             NK_UI_STR(SETTINGS_REMOVE_IMPORTED_FONTS),
+                             NK_UI_BUTTON_DANGER |
+                                 (model->font_imports_present ? 0u : NK_UI_BUTTON_DISABLED))) {
                 *result = settings_op(PLAYER_UI_SETTINGS_REMOVE_FONTS);
             }
             if (nk_ui_button(ui, PLAYER_UI_ID_SETTINGS_BACK, NK_UI_STR(SETTINGS_BACK), 0u)) {
                 *result = settings_op(PLAYER_UI_SETTINGS_BACK);
+            }
+            nk_ui_end_container(ui);
+        }
+        break;
+    }
+    case PLAYER_UI_SETTINGS_PAGE_REMOVE_FONTS: {
+        NkUiLayout row = layout_make(NK_UI_LAYOUT_ROW, sizing_fit(), sizing_fit(), NK_UI_SPACE_3);
+        row.padding_top = NK_UI_SPACE_1;
+        scr_flow_eyebrow(ui, FLOW_MARK_TRIANGLE, NK_UI_STR(SETTINGS_REMOVE_IMPORTED_FONTS),
+                         theme->warning);
+        nk_ui_text_role(ui, FLOW_ID_TITLE, NK_UI_STR(SETTINGS_REMOVE_FONTS_TITLE),
+                        NK_UI_TYPE_TITLE, theme->paper);
+        nk_ui_text_role(ui, FLOW_ID_LEAD, NK_UI_STR(SETTINGS_REMOVE_FONTS_LEAD),
+                        NK_UI_TYPE_BODY, theme->muted);
+        if (nk_ui_begin_container(ui, FLOW_ID_ACTIONS, &row, NULL)) {
+            if (nk_ui_button(ui, PLAYER_UI_ID_SETTINGS_BACK, NK_UI_STR(SETTINGS_CANCEL),
+                             NK_UI_BUTTON_PRIMARY)) {
+                *result = settings_op(PLAYER_UI_SETTINGS_KEEP_FONTS);
+            }
+            if (nk_ui_button(ui, PLAYER_UI_ID_SETTINGS_CONFIRM_REMOVE,
+                             NK_UI_STR(SETTINGS_REMOVE_FONTS), NK_UI_BUTTON_DANGER)) {
+                *result = settings_op(PLAYER_UI_SETTINGS_CONFIRM_REMOVE_FONTS);
             }
             nk_ui_end_container(ui);
         }
@@ -4799,6 +4823,11 @@ static void settings_dialog(NkUi *ui, const PlayerUiSettingsModel *model, float 
     } else if (model->notices_from_about) {
         scr_flow_end(ui, "", from_about_prompts,
                      sizeof(from_about_prompts) / sizeof(from_about_prompts[0]));
+    } else if (model->page == PLAYER_UI_SETTINGS_PAGE_REMOVE_FONTS) {
+        /* Over PSP fonts or the setup wizard: Back is Cancel, not a way to Settings. */
+        const NkUiPromptItem question[] = {
+            prompts[0], prompts[1], {NK_UI_PROMPT_ACT_BACK, NK_UI_STR(SETTINGS_CANCEL)}};
+        scr_flow_end(ui, "", question, sizeof(question) / sizeof(question[0]));
     } else {
         scr_flow_end(ui, "", prompts, sizeof(prompts) / sizeof(prompts[0]));
     }

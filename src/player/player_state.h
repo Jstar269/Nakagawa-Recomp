@@ -1085,6 +1085,7 @@ typedef struct {
     /* How many of the eighteen PSP fonts are the user's own, in plain words, and that count. */
     char font_summary[160];
     int font_own_count;
+    bool font_imports_present; /* there is an import to remove (nk_font_has_imports) */
 } SetupWizardState;
 
 /* A file the player turns into a private ISO once, on its conversion worker,
@@ -1614,6 +1615,9 @@ struct PlayerApp {
     /* The third-party notices were opened from About, so Back goes there. Any other view clears it. */
     bool notices_from_about;
     bool fonts_page_details;
+    /* "Remove the imported fonts?" is up, over the PSP fonts page or the wizard's fonts step
+       (#5592). The view under it stays, so an answer goes back to it as it was. */
+    bool asking_remove_fonts;
     /* The build whose written card shows its output lines (its session_generation; 0 for
        none), so the next build's card starts with them hidden (#5357). */
     uint64_t build_details_generation;
@@ -1685,6 +1689,8 @@ struct PlayerApp {
     char drop_long_name[96]; /* the first of them, by its file name */
     bool drop_long_pending;  /* a lone file was refused for its path; player_app_drop_show_refusal says so */
     bool drop_active;        /* between player_app_drop_begin and player_app_drop_finish */
+    bool drop_held;          /* dropped over the nickname question, which goes first (#4650) */
+    PlayerView drop_held_view; /* the view it was dropped on, where it opens afterwards */
     char drop_notice[512];
     bool drop_notice_visible; /* the library has shown it; leaving the library clears it */
     /* What a start that opens the launcher ignored on its command line (an unknown option, or a
@@ -3615,6 +3621,11 @@ bool player_app_fonts_import_from_psp_roots(PlayerApp *app, const char *const *r
    .pgf files to the device and choose them, and no PC is named (#4034). */
 const char *player_psp_fonts_not_found_text(NkHostKind host);
 bool player_app_fonts_remove_imports(PlayerApp *app);
+/* Remove imported fonts asks first (#5592): the question, whether it is up, and its answer. Only
+   an answer of true removes the fonts. */
+void player_app_ask_remove_fonts(PlayerApp *app);
+bool player_app_asking_remove_fonts(const PlayerApp *app);
+void player_app_answer_remove_fonts(PlayerApp *app, bool remove);
 void player_app_refresh_font_status(PlayerApp *app);
 
 /* Package build actions */
