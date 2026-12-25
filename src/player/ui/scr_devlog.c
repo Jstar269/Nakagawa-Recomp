@@ -115,6 +115,7 @@ PlayerUiAction player_ui_screen_developer_log(NkUi *ui, const PlayerUiDeveloperL
     offset = s_follow || !known ? end : scroll.offset;
     paged = false;
     while (nk_ui_take_event(ui, NK_UI_EV_PAGE, &page)) {
+        if (!known) continue; /* pressed before the log showed: it opens on its newest lines */
         offset += page == NK_UI_DIR_RIGHT ? lines_height - line_h : line_h - lines_height;
         paged = true;
     }
