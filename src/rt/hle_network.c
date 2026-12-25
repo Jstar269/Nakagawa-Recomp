@@ -704,6 +704,14 @@ static void adhoc_lan_host_stop(const char *why) {
     adhoc_lan_host_event("%s", NK_LOCAL_PLAY_ROOM_CLOSED_EVENT);
 }
 
+/* The lobby is gone because Local play's host refused this console: another player has its MAC
+ * address, as when a portable folder was copied to a second PC (#5896). The game only hears that its
+ * request failed, so the player is told what to do. */
+static void adhoc_tell_login_refused(void) {
+    if (nk_relay_client_login_refused(s_adhoc_relay_client) != NK_LOBBY_REFUSED_SAME_ADDRESS) return;
+    gui_toast(NK_LOCAL_PLAY_SAME_ID_HEAD, NK_LOCAL_PLAY_SAME_ID_TEXT);
+}
+
 /* 1 when this run does not host, or hosts already, or the host has just started on `address`
  * (SR_ADHOC_SERVER's host part) with the given ports; 0, with the reason logged, when
  * SR_LOCAL_PLAY_HOST does not name that address or the ports cannot be bound. */
@@ -1200,6 +1208,7 @@ static void adhoc_pump_lobby(CpuState *s, uint32_t gen, uint32_t sp, uint32_t gp
             const char *err = nk_relay_client_last_error(s_adhoc_relay_client);
             fprintf(stderr, "HLE: online ad hoc lobby disconnected: %s\n",
                     (err && err[0]) ? err : "connection closed");
+            adhoc_tell_login_refused();
         }
         if (pending && sched_vtime_us() + ADHOCCTL_ONLINE_REQUEST_TIMEOUT_US <
                            s_adhocctl.request_due + ADHOC_UNANSWERED_US)
@@ -1734,6 +1743,7 @@ static uint32_t adhocctl_start(const char *name, int request, uint32_t group_add
                                       : NULL;
                 fprintf(stderr, "HLE: online %s failed%s%s\n", name,
                         (err && err[0]) ? ": " : "", (err && err[0]) ? err : "");
+                adhoc_tell_login_refused();
             }
             /* The lobby is gone: the request ends in adhoc_pump_lobby like one nobody answered. */
             if (!s_adhoc_relay_client || t != nk_relay_client_transport(s_adhoc_relay_client) ||

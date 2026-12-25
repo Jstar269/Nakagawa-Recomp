@@ -37,6 +37,10 @@
  *     peers' silence.
  *   - Left out: the product-code overrides (game_product_override), the status log and the
  *     shutdown chat message.
+ *   - 2026-12-24 (#5894, #5896): a player whose connection ends leaves once its data connections
+ *     have ended too, and a connection that ends is sent what waits for it first (Ending). A login
+ *     with the MAC of a player who is leaving waits for that (login_waits); one refused for its
+ *     MAC gets one CHAT that says so (nk_lobby_login_refusal) before the close.
  *
  * The data relay (data_*) is this project's own, written from the wire format of
  * nk_adhoc_relay.h as nk_adhoc_relay_client.c implements it: no aemu_postoffice code is used. Its
@@ -71,6 +75,7 @@
 #  include <windows.h>
 typedef SOCKET HostSock;
 #  define HOST_BAD_SOCK INVALID_SOCKET
+#  define HOST_END_SENDING SD_SEND
 #  define HOST_SEND_FLAGS 0
 static uint64_t host_now_ms(void) { return (uint64_t)GetTickCount64(); }
 static int host_sock_err(void) { return WSAGetLastError(); }
@@ -85,6 +90,7 @@ static bool host_net_ref(void) {
     return WSAStartup(MAKEWORD(2, 2), &wsa) == 0;
 }
 static void host_net_unref(void) { (void)WSACleanup(); }
+static void host_sleep_1ms(void) { Sleep(1u); }
 /* Non-blocking, not inherited by child processes. */
 static bool host_sock_setup(HostSock fd) {
     u_long on = 1u;
@@ -138,6 +144,7 @@ static void host_list_ipv4(void (*fn)(uint32_t address, uint32_t mask, void *ctx
 #  include <unistd.h>
 typedef int HostSock;
 #  define HOST_BAD_SOCK (-1)
+#  define HOST_END_SENDING SHUT_WR
 #  ifdef MSG_NOSIGNAL
 #    define HOST_SEND_FLAGS MSG_NOSIGNAL
 #  else
@@ -158,6 +165,10 @@ static void host_close_sock(HostSock fd) {
 }
 static bool host_net_ref(void) { return true; }
 static void host_net_unref(void) {}
+static void host_sleep_1ms(void) {
+    const struct timespec ts = {0, 1000000L};
+    (void)nanosleep(&ts, NULL);
+}
 static bool host_sock_setup(HostSock fd) {
     const int fl = fcntl(fd, F_GETFL, 0);
     if (fl < 0 || fcntl(fd, F_SETFL, fl | O_NONBLOCK) < 0) return false;
@@ -196,6 +207,20 @@ static void host_list_ipv4(void (*fn)(uint32_t address, uint32_t mask, void *ctx
 #define LAN_HOST_CHAT_C2S_SIZE 65u             /* opcode, message 64 */
 #define LAN_HOST_LOG_PER_REASON 4u
 
+/* How long an end may take (#5894). Choices of this project, not measured on a PSP. */
+#define LAN_HOST_END_MS UINT64_C(2000)  /* one connection: until its peer has closed too */
+#define LAN_HOST_LEAVE_MS UINT64_C(500) /* a player whose lobby connection ended: until its data
+                                         * connections have ended too */
+#define LAN_HOST_STOP_MS UINT64_C(250)  /* nk_lan_host_stop, for every connection together */
+#define LAN_HOST_STOP_RELAY_MS UINT64_C(200) /* of which relaying what still arrives may take this
+                                              * much; the rest is for the ends */
+#define LAN_HOST_SETTLE_MS UINT64_C(5)  /* relaying lasts at least this long, and as long after a PTP
+                                         * stream last moved: the hosting game's own last bytes may
+                                         * still cross loopback */
+#define LAN_HOST_SETTLE_STREAM_MS UINT64_C(50) /* the same while a PTP stream is open: another player's
+                                                * next block may still cross the network */
+#define LAN_HOST_END_READS 16u          /* reads thrown away per ending connection and pump */
+
 /* Why a connection closed or was refused: each has a stats counter and logs its first few. */
 enum {
     WHY_NOT_LOCAL = 0,
@@ -203,6 +228,7 @@ enum {
     WHY_BAD_PACKET,
     WHY_WRONG_STATE,
     WHY_BAD_LOGIN,
+    WHY_SAME_ADDRESS,  /* told to the peer before it closes (nk_lobby_login_refusal) */
     WHY_FLOOD,
     WHY_SLOW,
     WHY_HANDSHAKE,
@@ -238,9 +264,26 @@ typedef struct Link {
     int win_over;     /* something waited for the end of this second */
     uint64_t over_ms; /* the first of the seconds in a row in which something waited */
     int eof;
+    int rx_got;    /* the last link_read took bytes from the socket */
     int closing;   /* 0, or 1 + a WHY_ reason */
     int drain;     /* 0, or 1 + a WHY_ reason: closes once what is queued to it is sent */
+    int reset;     /* the socket failed: nothing more can be sent, what arrived is still used */
 } Link;
+
+/* A connection that is over for the host but not yet for its peer (#5894): what was queued is
+ * sent, then the sending side is shut down, and what still comes is read and dropped until the
+ * peer closes. Closing a socket with unread bytes instead sends a reset, and a reset can take the
+ * last bytes on their way to the peer with it. */
+typedef struct Ending {
+    int used;
+    HostSock fd;
+    uint8_t *tx;
+    size_t tx_off;
+    size_t tx_len;
+    int sent_all; /* everything is sent and the sending side is shut down */
+    uint64_t until_ms;
+} Ending;
+#define LAN_HOST_ENDINGS (NK_LAN_HOST_MAX_LOBBY + NK_LAN_HOST_MAX_DATA) /* a stop ends them all */
 
 enum { LOBBY_FREE = 0, LOBBY_WAIT_LOGIN, LOBBY_PLAYER };
 
@@ -248,6 +291,9 @@ typedef struct Player {
     int state;
     Link link;
     uint8_t rx_store[LAN_HOST_LOBBY_RX];
+    int leaving; /* its lobby connection ended (finish_leaving), at left_ms */
+    uint64_t left_ms;
+    int returning; /* it is leaving, and a login with its MAC waits for that (login_waits) */
     uint32_t id;
     uint8_t mac[NK_RELAY_MAC_LEN];
     uint8_t name[NK_RELAY_NICKNAME_LEN];
@@ -271,6 +317,7 @@ enum {
     DATA_UNBOUND,      /* opened, waiting for its player's login */
     DATA_PDP,
     DATA_LISTEN,
+    DATA_EARLY_CONNECT, /* a PTP connect whose listener is not there yet (#5895) */
     DATA_CONNECT_WAIT, /* a PTP connect told to its listener, waiting for the accept */
     DATA_STREAM
 };
@@ -310,6 +357,7 @@ struct NkLanHost {
     Player players[NK_LAN_HOST_MAX_LOBBY];
     Group groups[NK_LAN_HOST_MAX_LOBBY];
     DataConn data[NK_LAN_HOST_MAX_DATA];
+    Ending endings[LAN_HOST_ENDINGS];
     unsigned data_first;  /* the data slot each pass starts at: where the last budget ran out */
     int budget_out_at;    /* this pump: the slot where the budget ran out, or -1 */
     uint32_t frames_left; /* this pump's budget (NK_LAN_HOST_FRAMES_PER_PUMP, _BYTES_PER_PUMP) */
@@ -397,7 +445,8 @@ static const char *const s_why_text[WHY_COUNT] = {
     "too many connections",
     "a packet the protocol does not have, or one over its size limit",
     "a packet its state does not take",
-    "a login with a bad game code, MAC or nickname, or a MAC already playing",
+    "a login with a bad game code, MAC or nickname",
+    "another player has the same MAC address (a copied data folder?); New console ID makes a new one",
     "too many packets per second",
     "it did not read what the host sent it",
     "it did not log in or open in time",
@@ -415,7 +464,8 @@ static void count_why(NkLanHost *h, int why) {
     case WHY_FULL: h->st.refused_full++; break;
     case WHY_BAD_PACKET: h->st.closed_bad_packet++; break;
     case WHY_WRONG_STATE: h->st.closed_wrong_state++; break;
-    case WHY_BAD_LOGIN: h->st.closed_bad_login++; break;
+    case WHY_BAD_LOGIN:
+    case WHY_SAME_ADDRESS: h->st.closed_bad_login++; break;
     case WHY_FLOOD: h->st.closed_flood++; break;
     case WHY_SLOW: h->st.closed_slow++; break;
     case WHY_HANDSHAKE: h->st.closed_handshake++; break;
@@ -465,6 +515,70 @@ static void link_free(Link *l, bool rx_owned) {
     l->rx = NULL;
     l->tx = NULL;
     l->rx_off = l->rx_len = l->tx_len = l->tx_cap = 0u;
+}
+
+/* One step of an ending connection; false once it is over. */
+static bool ending_step(Ending *e, uint64_t now) {
+    while (e->tx_off < e->tx_len) {
+        const long sent = host_send(e->fd, e->tx + e->tx_off, e->tx_len - e->tx_off);
+        if (sent <= 0) {
+            if (sent < 0 && host_would_block(host_sock_err())) break;
+            return false;
+        }
+        e->tx_off += (size_t)sent;
+    }
+    if (!e->sent_all && e->tx_off == e->tx_len) {
+        (void)shutdown(e->fd, HOST_END_SENDING);
+        e->sent_all = 1;
+    }
+    for (unsigned n = 0u; n < LAN_HOST_END_READS; n++) {
+        uint8_t dropped[4096];
+        const long got = host_recv(e->fd, dropped, sizeof dropped);
+        if (got > 0) continue;
+        if (got == 0 && e->sent_all) return false;
+        if (got < 0 && !host_would_block(host_sock_err())) return false;
+        break;
+    }
+    return now < e->until_ms;
+}
+
+static void ending_free(Ending *e) {
+    host_close_sock(e->fd);
+    free(e->tx);
+    memset(e, 0, sizeof *e);
+}
+
+/* Steps every ending connection; how many are left. */
+static unsigned endings_step(NkLanHost *h, uint64_t now) {
+    unsigned left = 0u;
+    for (unsigned i = 0u; i < LAN_HOST_ENDINGS; i++) {
+        Ending *e = &h->endings[i];
+        if (!e->used) continue;
+        if (ending_step(e, now)) left++;
+        else ending_free(e);
+    }
+    return left;
+}
+
+/* Frees a link whose connection is over. One that kept to the rules ends as Ending says; one closed
+ * for what it sent or did not do is closed at once, and so is any while no place is free. */
+static void link_end(NkLanHost *h, Link *l, int why, uint64_t now, bool rx_owned) {
+    const bool gently = why == WHY_PEER_CLOSED || why == WHY_FOLLOWS || why == WHY_REPLACED ||
+                        why == WHY_SAME_ADDRESS;
+    const bool over = l->reset || (l->eof && l->tx_len == 0u);
+    for (unsigned i = 0u; i < LAN_HOST_ENDINGS && gently && !over; i++) {
+        Ending *e = &h->endings[i];
+        if (e->used) continue;
+        e->used = 1;
+        e->fd = l->fd;
+        e->tx = l->tx;
+        e->tx_len = l->tx_len;
+        e->until_ms = now + LAN_HOST_END_MS;
+        l->fd = HOST_BAD_SOCK;
+        l->tx = NULL;
+        break;
+    }
+    link_free(l, rx_owned);
 }
 
 static void link_mark(Link *l, int why) {
@@ -538,8 +652,15 @@ static void link_make_room(NkLanHost *h, Link *l) {
     l->rx_len = unread;
 }
 
+/* The socket failed. What arrived before is still used, and then the link ends as at its EOF. */
+static void link_reset(Link *l) {
+    l->reset = 1;
+    l->tx_len = 0u;
+}
+
 /* Reads what fits in the receive buffer. */
 static void link_read(NkLanHost *h, Link *l, uint64_t now) {
+    l->rx_got = 0;
     if (l->closing || l->eof) return;
     link_make_room(h, l);
     while (l->rx_len < l->rx_cap) {
@@ -547,19 +668,24 @@ static void link_read(NkLanHost *h, Link *l, uint64_t now) {
         if (got > 0) {
             l->rx_len += (size_t)got;
             l->last_rx_ms = now;
+            l->rx_got = 1;
             continue;
         }
         if (got == 0) {
             l->eof = 1;
             return;
         }
-        if (!host_would_block(host_sock_err())) link_mark(l, WHY_PEER_CLOSED);
+        if (!host_would_block(host_sock_err())) {
+            link_reset(l);
+            l->eof = 1;
+        }
         return;
     }
 }
 
 static void link_flush(Link *l, uint64_t now) {
     if (l->closing) return;
+    if (l->reset) l->tx_len = 0u;
     while (l->tx_len > 0u) {
         const long sent = host_send(l->fd, l->tx, l->tx_len);
         if (sent > 0) {
@@ -570,7 +696,7 @@ static void link_flush(Link *l, uint64_t now) {
             continue;
         }
         if (sent < 0 && host_would_block(host_sock_err())) return;
-        link_mark(l, WHY_PEER_CLOSED);
+        link_reset(l); /* link_read then finds what is left, and the end */
         return;
     }
 }
@@ -775,6 +901,33 @@ static uint32_t new_player_id(NkLanHost *h) {
     }
 }
 
+/* The same player again, before the host has let the last connection go: its lobby connection has
+ * ended, so the login waits until finish_leaving lets it go, LAN_HOST_LEAVE_MS at most. What that
+ * player sent last still reaches the others, and they hear that it left before it is back. A MAC
+ * matches as in the games' runtime (hle_network.c, is_mac_match). */
+static bool login_waits(NkLanHost *h, int pi, const uint8_t mac[NK_RELAY_MAC_LEN]) {
+    bool waits = false;
+    for (unsigned i = 0u; i < NK_LAN_HOST_MAX_LOBBY; i++) {
+        Player *o = &h->players[i];
+        if ((int)i == pi || o->state != LOBBY_PLAYER || o->link.closing ||
+            memcmp(o->mac + 1, mac + 1, NK_RELAY_MAC_LEN - 1u) != 0)
+            continue;
+        link_read(h, &o->link, h->clock_ms); /* its end may not have been read yet */
+        if (!o->link.eof) continue;
+        o->returning = 1;
+        waits = true;
+    }
+    return waits;
+}
+
+/* Tells the peer why its login is refused, for the closing that follows (link_end). */
+static int refuse_same_address(Link *l, uint64_t now) {
+    uint8_t pkt[NK_LOBBY_S2C_CHAT_SIZE];
+    (void)nk_lobby_login_refusal(pkt, NK_LOBBY_REFUSED_SAME_ADDRESS);
+    (void)link_queue(l, now, pkt, sizeof pkt, NULL, 0u);
+    return WHY_SAME_ADDRESS;
+}
+
 /* login_user_data: the product code (nine characters A-Z or 0-9), then the MAC (neither all ones
  * nor all zero), then the nickname, in PPSSPP's order; then this project's rules: no group MAC,
  * no MAC another player holds. A login that fails any closes the connection. */
@@ -787,6 +940,7 @@ static void host_login(NkLanHost *h, int pi, const uint8_t *pkt) {
     const uint8_t *name = pkt + 1 + NK_RELAY_MAC_LEN;
     bool ok = nk_relay_product_ok(product) && nk_relay_mac_ok(mac) && (mac[0] & 1u) == 0u &&
               nickname_field_ok(name);
+    const bool valid = ok;
     for (unsigned i = 0u; i < NK_LAN_HOST_MAX_LOBBY && ok; i++) {
         const Player *o = &h->players[i];
         if ((int)i != pi && o->state == LOBBY_PLAYER && !o->link.closing &&
@@ -794,7 +948,7 @@ static void host_login(NkLanHost *h, int pi, const uint8_t *pkt) {
             ok = false;
     }
     if (!ok) {
-        link_mark(&p->link, WHY_BAD_LOGIN);
+        link_mark(&p->link, valid ? refuse_same_address(&p->link, h->clock_ms) : WHY_BAD_LOGIN);
         return;
     }
     memcpy(p->mac, mac, NK_RELAY_MAC_LEN);
@@ -840,6 +994,7 @@ static void lobby_process(NkLanHost *h, int pi, uint64_t now) {
             l->rx_need = need;
             return;
         }
+        if (op == NK_LOBBY_LOGIN && login_waits(h, pi, link_next(l) + 1)) return;
         if (!link_rate_ok(l, now, h->lim.lobby_packets_per_s, UINT64_MAX, h->lim.flood_ms, need)) return;
         link_rate_count(l, need);
         uint8_t pkt[NK_LOBBY_LOGIN_SIZE];
@@ -882,8 +1037,8 @@ static const Player *data_owner(const NkLanHost *h, const DataConn *d) {
 }
 
 static bool data_bound(const DataConn *d) {
-    return d->state == DATA_PDP || d->state == DATA_LISTEN || d->state == DATA_CONNECT_WAIT ||
-           d->state == DATA_STREAM;
+    return d->state == DATA_PDP || d->state == DATA_LISTEN || d->state == DATA_EARLY_CONNECT ||
+           d->state == DATA_CONNECT_WAIT || d->state == DATA_STREAM;
 }
 
 static bool same_game(const NkLanHost *h, const DataConn *a, const DataConn *b) {
@@ -892,21 +1047,41 @@ static bool same_game(const NkLanHost *h, const DataConn *a, const DataConn *b) 
     return pa && pb && strcmp(pa->product, pb->product) == 0;
 }
 
-/* Closes the other bound connection of the same player in `state` on the same local port (and,
- * for a PTP connect, the same remote end): the client closed it and opened it again, and the
- * new one is the one it uses. */
-static void data_replace_older(NkLanHost *h, int di) {
-    const DataConn *d = &h->data[di];
-    for (unsigned i = 0u; i < NK_LAN_HOST_MAX_DATA; i++) {
-        DataConn *o = &h->data[i];
-        if ((int)i == di || o->state != d->state || o->link.closing || o->owner_id != d->owner_id ||
-            o->sport != d->sport)
-            continue;
-        if (d->state == DATA_CONNECT_WAIT &&
-            (o->dport != d->dport || memcmp(o->dst, d->dst, NK_RELAY_MAC_LEN) != 0))
-            continue;
-        link_mark(&o->link, WHY_REPLACED);
+static void data_process(NkLanHost *h, int di, uint64_t now);
+
+/* Two bound connections of one player for the same socket: the same kind and local port, and for a
+ * PTP connect the same remote end. */
+static bool data_same_socket(const DataConn *a, const DataConn *b) {
+    return a->kind == b->kind && a->owner_id == b->owner_id && a->sport == b->sport &&
+           (a->kind != NK_RELAY_INIT_PTP_CONNECT ||
+            (a->dport == b->dport && memcmp(a->dst, b->dst, NK_RELAY_MAC_LEN) == 0));
+}
+
+/* Ends a connection whose socket was opened again. What the client sent on a PDP socket before it
+ * closed it goes on first. */
+static void data_replace(NkLanHost *h, int di) {
+    DataConn *d = &h->data[di];
+    if (d->state == DATA_PDP) {
+        link_read(h, &d->link, h->clock_ms);
+        data_process(h, di, h->clock_ms);
     }
+    link_mark(&d->link, WHY_REPLACED);
+}
+
+/* The client closed a socket and opened it again: the connection that came last is the one it uses,
+ * whichever of them starts first here. Closes the others in the same state; true when `di` itself
+ * is an older one, and closed. */
+static bool data_replace_older(NkLanHost *h, int di) {
+    const DataConn *d = &h->data[di];
+    bool older = false;
+    for (unsigned i = 0u; i < NK_LAN_HOST_MAX_DATA; i++) {
+        const DataConn *o = &h->data[i];
+        if ((int)i == di || !data_bound(o) || o->link.closing || !data_same_socket(o, d)) continue;
+        if (o->serial > d->serial) older = true;
+        else if (o->state == d->state) data_replace(h, (int)i);
+    }
+    if (older) data_replace(h, di);
+    return older;
 }
 
 static void put_ptp_note(uint8_t out[NK_RELAY_PTP_CONNECT_SIZE], const uint8_t mac[NK_RELAY_MAC_LEN],
@@ -916,6 +1091,22 @@ static void put_ptp_note(uint8_t out[NK_RELAY_PTP_CONNECT_SIZE], const uint8_t m
     put_u16le(out + 8, port);
 }
 
+/* A PTP connect finds no listener (#5895): the other game may be about to open one, so the connect
+ * waits NK_LAN_HOST_PTP_EARLY_MS and data_process tries it again. True while it may wait. */
+static bool data_wait_early(NkLanHost *h, int di, uint64_t now) {
+    DataConn *d = &h->data[di];
+    if (d->state == DATA_EARLY_CONNECT) return now - d->state_ms < NK_LAN_HOST_PTP_EARLY_MS;
+    unsigned early = 0u;
+    for (unsigned i = 0u; i < NK_LAN_HOST_MAX_DATA; i++) {
+        const DataConn *o = &h->data[i];
+        if (o->state == DATA_EARLY_CONNECT && !o->link.closing && o->owner_id == d->owner_id) early++;
+    }
+    if (early >= NK_LAN_HOST_MAX_PTP_EARLY) return false;
+    d->state = DATA_EARLY_CONNECT;
+    d->state_ms = now;
+    return true;
+}
+
 /* A bound connection starts its kind's work: PDP and listen sockets register, a PTP connect is
  * told to its listener, and a PTP accept is paired with the connect it answers. */
 static void data_start(NkLanHost *h, int di, uint64_t now) {
@@ -923,11 +1114,11 @@ static void data_start(NkLanHost *h, int di, uint64_t now) {
     switch (d->kind) {
     case NK_RELAY_INIT_PDP:
         d->state = DATA_PDP;
-        data_replace_older(h, di);
+        (void)data_replace_older(h, di);
         break;
     case NK_RELAY_INIT_PTP_LISTEN:
         d->state = DATA_LISTEN;
-        data_replace_older(h, di);
+        (void)data_replace_older(h, di);
         break;
     case NK_RELAY_INIT_PTP_CONNECT: {
         int li = -1;
@@ -938,8 +1129,9 @@ static void data_start(NkLanHost *h, int di, uint64_t now) {
                 memcmp(o->src, d->dst, NK_RELAY_MAC_LEN) == 0 && same_game(h, o, d))
                 li = (int)i;
         }
+        if (data_replace_older(h, di)) return; /* its listener hears only of the newer one */
         if (li < 0) {
-            link_mark(&d->link, WHY_PTP_REFUSED);
+            if (!data_wait_early(h, di, now)) link_mark(&d->link, WHY_PTP_REFUSED);
             return;
         }
         for (unsigned i = 0u; i < NK_LAN_HOST_MAX_DATA; i++) {
@@ -958,7 +1150,7 @@ static void data_start(NkLanHost *h, int di, uint64_t now) {
         d->state_ms = now;
         d->partner = li;
         d->partner_serial = h->data[li].serial;
-        data_replace_older(h, di);
+        (void)data_replace_older(h, di);
         break;
     }
     case NK_RELAY_INIT_PTP_ACCEPT: {
@@ -1035,14 +1227,15 @@ static void data_parse_init(NkLanHost *h, int di, uint64_t now) {
 }
 
 /* An opened connection becomes its player's once a player logged in from the same address holds
- * its MAC. */
+ * its MAC. While that player is leaving and logs in again, one that is still open is the new
+ * login's and waits for it. */
 static void data_try_bind(NkLanHost *h, int di, uint64_t now) {
     DataConn *d = &h->data[di];
     int owner = -1;
     for (unsigned i = 0u; i < NK_LAN_HOST_MAX_LOBBY && owner < 0; i++) {
         const Player *p = &h->players[i];
         if (p->state == LOBBY_PLAYER && !p->link.closing && p->link.addr == d->link.addr &&
-            memcmp(p->mac, d->src, NK_RELAY_MAC_LEN) == 0)
+            !(p->returning && !d->link.eof) && memcmp(p->mac, d->src, NK_RELAY_MAC_LEN) == 0)
             owner = (int)i;
     }
     if (owner < 0) return;
@@ -1182,10 +1375,12 @@ static void data_process(NkLanHost *h, int di, uint64_t now) {
     if (d->link.closing) return;
     switch (d->state) {
     case DATA_PDP: data_pdp(h, di, now); break;
+    case DATA_EARLY_CONNECT:
     case DATA_LISTEN:
     case DATA_CONNECT_WAIT:
         /* Nothing comes from a listener or a connect before its accept. */
         if (link_unread(&d->link) > 0u) link_mark(&d->link, WHY_WRONG_STATE);
+        else if (d->state == DATA_EARLY_CONNECT && !d->link.eof) data_start(h, di, now);
         break;
     case DATA_STREAM: data_stream(h, di, now); break;
     default: break;
@@ -1330,6 +1525,26 @@ static void check_times(NkLanHost *h, uint64_t now) {
     }
 }
 
+/* A player whose lobby connection has ended leaves once its data connections have ended too, or
+ * after LAN_HOST_LEAVE_MS: what it sent last on them ("I'm leaving") still reaches the others, and
+ * before they hear that it left. */
+static void finish_leaving(NkLanHost *h, uint64_t now) {
+    for (unsigned i = 0u; i < NK_LAN_HOST_MAX_LOBBY; i++) {
+        Player *p = &h->players[i];
+        if (p->state != LOBBY_PLAYER || p->link.closing || !p->link.eof) continue;
+        if (!p->leaving) {
+            p->leaving = 1;
+            p->left_ms = now;
+        }
+        bool open = false;
+        for (unsigned k = 0u; k < NK_LAN_HOST_MAX_DATA && !open; k++) {
+            const DataConn *d = &h->data[k];
+            open = data_bound(d) && !d->link.closing && d->owner_id == p->id;
+        }
+        if (!open || now - p->left_ms >= LAN_HOST_LEAVE_MS) link_mark(&p->link, WHY_PEER_CLOSED);
+    }
+}
+
 /* Closes what is marked, and what follows from it: a player's leaving tells its group and ends its
  * data connections; a stream's end drains the other end, which then closes; a listener's end
  * refuses the connects that wait on it. Repeats until nothing more is marked. */
@@ -1350,7 +1565,7 @@ static void sweep(NkLanHost *h, uint64_t now) {
                     if (data_bound(d) && d->owner_id == p->id) link_mark(&d->link, WHY_FOLLOWS);
                 }
             }
-            link_free(&p->link, false);
+            link_end(h, &p->link, why, now, false);
             memset(p, 0, sizeof *p);
             p->group = -1;
             again = true;
@@ -1371,7 +1586,7 @@ static void sweep(NkLanHost *h, uint64_t now) {
                         link_mark(&c->link, WHY_PTP_REFUSED);
                 }
             }
-            link_free(&d->link, true);
+            link_end(h, &d->link, why, now, true);
             memset(d, 0, sizeof *d);
             d->owner = -1;
             d->partner = -1;
@@ -1493,12 +1708,70 @@ NkLanHost *nk_lan_host_start(const NkLanHostConfig *cfg, char *err, size_t err_c
     return h;
 }
 
+/* A PTP stream still moves: it delivered bytes in the last pump, or holds a whole block that waits for
+ * room at the other end. */
+static bool stream_moves(const NkLanHost *h) {
+    for (unsigned i = 0u; i < NK_LAN_HOST_MAX_DATA; i++) {
+        const DataConn *d = &h->data[i];
+        if (d->state == DATA_STREAM && !d->link.closing && !d->link.drain &&
+            (d->link.rx_got || !stream_input_done(&d->link)))
+            return true;
+    }
+    return false;
+}
+
+/* How long relaying goes on without a stream that moves. Only a room with an open PTP stream waits for
+ * the network: a stream whose sender has closed has nothing more to come. */
+static uint64_t settle_ms(const NkLanHost *h) {
+    for (unsigned i = 0u; i < NK_LAN_HOST_MAX_DATA; i++) {
+        const DataConn *d = &h->data[i];
+        if (d->state == DATA_STREAM && !d->link.closing && !d->link.drain && !d->link.eof)
+            return LAN_HOST_SETTLE_STREAM_MS;
+    }
+    return LAN_HOST_SETTLE_MS;
+}
+
+/* The end of hosting (#5894): what the players have sent is relayed, then every connection ends as
+ * Ending says, within LAN_HOST_STOP_MS for all of them together. */
+static void finish_all(NkLanHost *h) {
+    NkLanHostStats held;
+    nk_lan_host_stats(h, &held);
+    if (held.lobby_conns == 0u && held.data_conns == 0u && endings_step(h, h->clock_ms) == 0u) return;
+    const uint64_t begin = host_now_ms();
+    uint64_t spent = 0u, moved = 0u; /* since `begin`: now, and when a stream last moved */
+    bool more = true;
+    for (unsigned n = 0u; more && n < LAN_HOST_STOP_RELAY_MS && spent < LAN_HOST_STOP_RELAY_MS; n++) {
+        nk_lan_host_pump(h);
+        if (stream_moves(h)) moved = spent;
+        more = spent - moved < settle_ms(h) || h->budget_out_at >= 0;
+        for (unsigned i = 0u; i < NK_LAN_HOST_MAX_LOBBY; i++) more = more || h->players[i].leaving;
+        if (more) host_sleep_1ms();
+        spent = host_now_ms() - begin;
+    }
+    host_close_sock(h->lobby_fd);
+    host_close_sock(h->data_fd);
+    h->lobby_fd = h->data_fd = HOST_BAD_SOCK;
+    for (unsigned i = 0u; i < NK_LAN_HOST_MAX_LOBBY; i++)
+        if (h->players[i].state == LOBBY_PLAYER) link_mark(&h->players[i].link, WHY_FOLLOWS);
+    for (unsigned i = 0u; i < NK_LAN_HOST_MAX_DATA; i++)
+        if (data_bound(&h->data[i])) link_mark(&h->data[i].link, WHY_FOLLOWS);
+    sweep(h, h->clock_ms);
+    for (unsigned n = 0u; endings_step(h, h->clock_ms) > 0u && n < LAN_HOST_STOP_MS &&
+                          spent < LAN_HOST_STOP_MS; n++) {
+        host_sleep_1ms();
+        spent = host_now_ms() - begin;
+    }
+}
+
 void nk_lan_host_stop(NkLanHost *h) {
     if (!h) return;
+    finish_all(h);
     for (unsigned i = 0u; i < NK_LAN_HOST_MAX_LOBBY; i++)
         if (h->players[i].state != LOBBY_FREE) link_free(&h->players[i].link, false);
     for (unsigned i = 0u; i < NK_LAN_HOST_MAX_DATA; i++)
         if (h->data[i].state != DATA_FREE) link_free(&h->data[i].link, true);
+    for (unsigned i = 0u; i < LAN_HOST_ENDINGS; i++)
+        if (h->endings[i].used) ending_free(&h->endings[i]);
     host_close_sock(h->lobby_fd);
     host_close_sock(h->data_fd);
     if (h->net_ref) host_net_unref();
@@ -1529,7 +1802,7 @@ void nk_lan_host_pump(NkLanHost *h) {
         if (p->state == LOBBY_FREE) continue;
         link_read(h, &p->link, now);
         lobby_process(h, (int)i, now);
-        if (p->link.eof) link_mark(&p->link, WHY_PEER_CLOSED);
+        if (p->link.eof && p->state != LOBBY_PLAYER) link_mark(&p->link, WHY_PEER_CLOSED);
     }
     for (unsigned n = 0u; n < NK_LAN_HOST_MAX_DATA; n++) {
         const unsigned i = (first + n) % NK_LAN_HOST_MAX_DATA;
@@ -1552,6 +1825,7 @@ void nk_lan_host_pump(NkLanHost *h) {
     }
     if (h->budget_out_at >= 0) h->data_first = (unsigned)h->budget_out_at;
     h->frames_last_pump = NK_LAN_HOST_FRAMES_PER_PUMP - h->frames_left;
+    finish_leaving(h, now);
     check_times(h, now);
     sweep(h, now);
     for (unsigned i = 0u; i < NK_LAN_HOST_MAX_LOBBY; i++)
@@ -1563,6 +1837,7 @@ void nk_lan_host_pump(NkLanHost *h) {
         if (l->drain && l->tx_len == 0u) link_mark(l, l->drain - 1);
     }
     sweep(h, now);
+    (void)endings_step(h, now);
 }
 
 #ifdef NK_LAN_HOST_TEST_HOOKS

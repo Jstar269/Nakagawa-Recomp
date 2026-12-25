@@ -57,6 +57,10 @@ extern "C" {
 #define NK_LAN_HOST_MAX_DATA_PER_PLAYER 40u /* data connections one player may hold */
 #define NK_LAN_HOST_MAX_UNBOUND_PER_ADDR 8u /* data connections from one address not yet a player's */
 #define NK_LAN_HOST_MAX_PTP_PENDING 16u    /* PTP connects waiting on one listener */
+#define NK_LAN_HOST_MAX_PTP_EARLY 8u       /* PTP connects of one player waiting for a listener */
+/* How long a PTP connect waits for the other game to listen before it is refused (#5895). A choice,
+ * not a measurement: how long a PSP tries is not known. */
+#define NK_LAN_HOST_PTP_EARLY_MS 300u
 #define NK_LAN_HOST_LOBBY_TX_CAP (16u * 1024u)  /* bytes queued to one lobby connection */
 #define NK_LAN_HOST_DATA_TX_CAP (128u * 1024u)  /* bytes queued to one data connection */
 /* What one nk_lan_host_pump relays, across every data connection: PDP datagrams and PTP blocks,
@@ -128,7 +132,9 @@ typedef struct NkLanHost NkLanHost;
 /* Starts serving. Returns NULL, with a reason in err (if not NULL), when the configuration is
  * refused (no socket is opened then) or a port cannot be bound. */
 NkLanHost *nk_lan_host_start(const NkLanHostConfig *cfg, char *err, size_t err_cap);
-/* Closes every connection and both listeners, then frees the host. NULL is ignored. */
+/* Relays what the players have sent, sends what is queued, closes every connection and both
+ * listeners, then frees the host (#5894). It returns at once when nobody is connected, and waits at
+ * most about 250 ms in all for the others to close. NULL is ignored. */
 void nk_lan_host_stop(NkLanHost *host);
 /* Accepts, reads, relays, times out and writes, without blocking. */
 void nk_lan_host_pump(NkLanHost *host);

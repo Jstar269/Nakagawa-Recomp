@@ -29,6 +29,8 @@
  *   - 2026-11-20: a PDP socket whose queue is full leaves the rest of its stream unread instead
  *     of dropping datagrams; nk_relay_client_is_shut_down.
  *   - 2026-12-23: Nakagawa's mark on the login's nickname, taken off the names received (#5842).
+ *   - 2026-12-24: what a closed socket still had to send goes out (chan_end, #5894), and the reason
+ *     a Local play host gives for a refused login (nk_relay_client_login_refused, #5896).
  */
 
 #ifndef _WIN32
@@ -52,6 +54,7 @@
 #  include <windows.h>
 typedef SOCKET NkSockFd;
 #  define NK_INVALID_SOCK INVALID_SOCKET
+#  define NK_END_SENDING SD_SEND
 #  define NK_SEND_FLAGS 0
 typedef CRITICAL_SECTION RelayLock;
 #  define relay_lock_init(m) InitializeCriticalSection(m)
@@ -78,6 +81,8 @@ static bool relay_net_ref(void) {
     return WSAStartup(MAKEWORD(2, 2), &wsa) == 0;
 }
 static void relay_net_unref(void) { (void)WSACleanup(); }
+static void relay_sleep_1ms(void) { Sleep(1u); }
+static long sock_recv(NkSockFd fd, uint8_t *p, size_t n) { return (long)recv(fd, (char *)p, (int)n, 0); }
 /* A process-wide counter that any thread may change. */
 typedef volatile LONG RelayCounter;
 static void relay_counter_add(RelayCounter *c, int delta) {
@@ -100,6 +105,7 @@ static unsigned relay_counter_read(RelayCounter *c) {
 #  include <unistd.h>
 typedef int NkSockFd;
 #  define NK_INVALID_SOCK (-1)
+#  define NK_END_SENDING SHUT_WR
 #  ifdef MSG_NOSIGNAL
 #    define NK_SEND_FLAGS MSG_NOSIGNAL
 #  else
@@ -123,6 +129,11 @@ static void relay_thread_finish(RelayThread t, bool wait) {
 /* POSIX sockets need no library reference. */
 static bool relay_net_ref(void) { return true; }
 static void relay_net_unref(void) {}
+static void relay_sleep_1ms(void) {
+    const struct timespec ts = {0, 1000000L};
+    (void)nanosleep(&ts, NULL);
+}
+static long sock_recv(NkSockFd fd, uint8_t *p, size_t n) { return (long)recv(fd, p, n, 0); }
 typedef unsigned RelayCounter;
 static pthread_mutex_t s_relay_counter_lock = PTHREAD_MUTEX_INITIALIZER;
 static void relay_counter_add(RelayCounter *c, int delta) {
@@ -144,6 +155,10 @@ static unsigned relay_counter_read(RelayCounter *c) {
 #define NK_RELAY_PTP_BACKLOG 8u
 #define NK_RELAY_PING_INTERVAL_MS UINT64_C(5000)
 #define NK_RELAY_MAX_ADDRS 8u
+/* The ends of the client's own connections (#5894; choices, not measured on a PSP). */
+#define NK_RELAY_ENDINGS 16u               /* closed sockets still sending */
+#define NK_RELAY_END_MS UINT64_C(2000)     /* how long one of them may take */
+#define NK_RELAY_LOGOUT_MS UINT64_C(250)   /* the most a logout waits for all of them together */
 
 /* A lobby connect that has not ended after this long gives way to the next address, if one is
  * left: a server may drop the connections to one of its addresses without an answer, and the system
@@ -253,6 +268,9 @@ struct NkAdhocRelayClient {
 
     RelayPdpSocket pdp[NK_NET_PDP_SOCKETS];
     RelayPtpSocket ptp[NK_RELAY_PTP_SOCKETS];
+    TcpChan endings[NK_RELAY_ENDINGS];
+    uint64_t ending_until_ms[NK_RELAY_ENDINGS];
+    NkLobbyLoginRefusal refused; /* what the server said when it refused the login */
     uint16_t next_ptp_port;
     int shut_down; /* nk_relay_client_shutdown: every socket closed, none opened again */
     char last_error[160];
@@ -321,8 +339,28 @@ static void chan_init(TcpChan *ch) {
     ch->fd = NK_INVALID_SOCK;
 }
 
+/* Before a close, as far as it goes without waiting (#5894): what is queued is sent, the sending
+ * side is shut down and what has arrived is read and dropped. A close with unread bytes sends a
+ * reset, which can take the last bytes on their way to the server with it. */
+static void chan_flush_tx(TcpChan *ch);
+static void chan_last_words(TcpChan *ch) {
+    if (ch->fd == NK_INVALID_SOCK || ch->dead) return;
+    chan_flush_tx(ch);
+    if (!ch->connected || ch->dead) return;
+    if (ch->tx_len == 0u) (void)shutdown(ch->fd, NK_END_SENDING);
+    uint8_t dropped[4096];
+    for (unsigned n = 0u; n < NK_RELAY_CHAN_MAX_BUF / sizeof dropped && !ch->remote_eof; n++) {
+        const long got = sock_recv(ch->fd, dropped, sizeof dropped);
+        if (got > 0) continue;
+        if (got == 0) ch->remote_eof = 1;
+        else if (!err_would_block(sock_last_err())) ch->dead = 1;
+        break;
+    }
+}
+
 static void chan_close(TcpChan *ch) {
     if (!ch) return;
+    chan_last_words(ch);
     sock_close_fd(ch->fd);
     ch->fd = NK_INVALID_SOCK;
     ch->connecting = 0;
@@ -477,7 +515,11 @@ static void chan_pump_rx(TcpChan *ch) {
             continue;
         }
         if (got == 0) {
+            /* The server is done and forwards nothing more: end this side too, so that a host
+             * that stops need not wait for the game to close its socket (#5894). */
             ch->remote_eof = 1;
+            ch->tx_len = 0u;
+            (void)shutdown(ch->fd, NK_END_SENDING);
             break;
         }
         if (err_would_block(sock_last_err())) break;
@@ -727,6 +769,52 @@ static void queue_lobby_event(NkAdhocRelayClient *c, const NkLobbyEvent *ev) {
     c->ev_count++;
 }
 
+/* Steps the closed sockets that still send; how many have bytes left to send. */
+static unsigned pump_endings(NkAdhocRelayClient *c) {
+    unsigned sending = 0u;
+    for (unsigned i = 0u; i < NK_RELAY_ENDINGS; i++) {
+        TcpChan *ch = &c->endings[i];
+        if (ch->fd == NK_INVALID_SOCK) continue;
+        chan_last_words(ch);
+        if (ch->dead || ch->remote_eof || monotonic_ms() >= c->ending_until_ms[i]) chan_close(ch);
+        else if (ch->tx_len > 0u) sending++;
+    }
+    return sending;
+}
+
+/* The game closes a socket: its connection goes on ending by itself. With no place free, or no
+ * connection yet, it is closed as it is. */
+static void chan_end(NkAdhocRelayClient *c, TcpChan *ch) {
+    for (unsigned i = 0u; i < NK_RELAY_ENDINGS; i++) {
+        if (ch->fd == NK_INVALID_SOCK || ch->dead || ch->remote_eof) break;
+        if (c->endings[i].fd != NK_INVALID_SOCK) continue;
+        c->endings[i] = *ch;
+        c->ending_until_ms[i] = monotonic_ms() + NK_RELAY_END_MS;
+        chan_init(ch);
+        (void)pump_endings(c);
+        break;
+    }
+    chan_close(ch);
+}
+
+/* The game leaves: every socket ends as chan_end says. Only bytes the system has not taken yet are
+ * waited for, NK_RELAY_LOGOUT_MS at most. */
+static void end_all_sockets(NkAdhocRelayClient *c) {
+    if (!c->lobby.connected || c->lobby.dead || c->lobby.remote_eof) return;
+    for (unsigned i = 0u; i < NK_NET_PDP_SOCKETS; i++)
+        if (c->pdp[i].used) chan_end(c, &c->pdp[i].chan);
+    for (unsigned i = 0u; i < NK_RELAY_PTP_SOCKETS; i++)
+        if (c->ptp[i].used) chan_end(c, &c->ptp[i].chan);
+    const uint64_t begin = monotonic_ms();
+    for (unsigned n = 0u; pump_endings(c) > 0u && n < NK_RELAY_LOGOUT_MS &&
+                          monotonic_ms() - begin < NK_RELAY_LOGOUT_MS; n++)
+        relay_sleep_1ms();
+}
+
+static void close_endings(NkAdhocRelayClient *c) {
+    for (unsigned i = 0u; i < NK_RELAY_ENDINGS; i++) chan_close(&c->endings[i]);
+}
+
 static void free_pdp_queue(RelayPdpSocket *s) {
     for (unsigned i = 0u; i < s->count; i++) {
         PdpDatagram *d = &s->queue[(s->head + i) % NK_NET_PDP_QUEUE];
@@ -766,6 +854,7 @@ static void close_ptp_slot(NkAdhocRelayClient *c, int handle) {
 }
 
 static void close_all_sockets(NkAdhocRelayClient *c) {
+    close_endings(c);
     for (unsigned i = 0u; i < NK_NET_PDP_SOCKETS; i++) close_pdp_slot(&c->pdp[i]);
     for (unsigned i = 0u; i < NK_RELAY_PTP_SOCKETS; i++) close_ptp_slot(c, (int)i);
 }
@@ -855,6 +944,7 @@ static bool lobby_connect_next(NkAdhocRelayClient *c) {
         c->lobby.remote_eof = 0;
         c->lobby.dead = 0;
         c->lobby.rx_len = 0u;
+        c->refused = NK_LOBBY_NOT_REFUSED;
         c->addr_since_ms = monotonic_ms();
         if (c->addrs.silent[i]) {
             c->lobby.connecting = 1;
@@ -891,6 +981,15 @@ static bool ensure_data_chan_connected(NkAdhocRelayClient *c, TcpChan *ch) {
     return true;
 }
 
+/* The lobby frame at the front may say why the server refuses the login (#5896). A server passes a
+ * player's chat on only inside a group, so one there never counts. */
+static void note_login_refusal(NkAdhocRelayClient *c) {
+    if (c->lobby.rx[0] != NK_LOBBY_CHAT || c->in_group) return;
+    c->refused = nk_lobby_login_refused(c->lobby.rx);
+    if (c->refused == NK_LOBBY_REFUSED_SAME_ADDRESS)
+        set_error(c, "the host refused the login: another player in the room has the same MAC address");
+}
+
 /* Decodes the lobby frames received so far while the event queue has room. A frame the queue
  * cannot hold stays in lobby.rx: the receive buffer then fills, chan_pump_rx stops reading at
  * NK_RELAY_CHAN_MAX_BUF and TCP holds the rest at the server, so a burst (a scan answer of more
@@ -908,6 +1007,7 @@ static void parse_lobby_rx(NkAdhocRelayClient *c) {
             set_error(c, "lobby rejected invalid server frame");
             break;
         }
+        note_login_refusal(c);
         chan_consume_rx(&c->lobby, (size_t)used);
         if (ev.kind == NK_LOBBY_CONNECT_BSSID) c->in_group = 1;
         if (ev.kind == NK_LOBBY_SCAN_COMPLETE) c->scanning = 0;
@@ -1143,6 +1243,7 @@ static void rc_pump(NkAdhocTransport *t) {
     NkAdhocRelayClient *c = as_client(t);
     if (!c || !c->logged_in) return;
     pump_lobby(c);
+    (void)pump_endings(c);
     for (unsigned i = 0u; i < NK_NET_PDP_SOCKETS; i++) pump_pdp_socket(c, &c->pdp[i]);
     for (unsigned i = 0u; i < NK_RELAY_PTP_SOCKETS; i++) pump_ptp_socket(c, (int)i);
 }
@@ -1228,6 +1329,7 @@ static int queue_lobby_cmd(NkAdhocRelayClient *c, const uint8_t *bytes, size_t n
 static int rc_logout(NkAdhocTransport *t) {
     NkAdhocRelayClient *c = as_client(t);
     if (!c || !c->logged_in) return NK_NET_NOT_LOGGED_IN;
+    end_all_sockets(c);
     if (c->in_group && c->lobby.connected && !c->lobby.dead) {
         uint8_t disc[NK_LOBBY_BARE_SIZE];
         if (nk_lobby_bare(disc, NK_LOBBY_DISCONNECT) == NK_LOBBY_BARE_SIZE) {
@@ -1377,6 +1479,7 @@ static int rc_pdp_close(NkAdhocTransport *t, int handle) {
     NkAdhocRelayClient *c = as_client(t);
     if (handle < 0 || (unsigned)handle >= NK_NET_PDP_SOCKETS || !c->pdp[handle].used)
         return NK_NET_NO_SOCKET;
+    chan_end(c, &c->pdp[handle].chan);
     close_pdp_slot(&c->pdp[handle]);
     return NK_NET_OK;
 }
@@ -1554,6 +1657,7 @@ static int rc_ptp_close(NkAdhocTransport *t, int handle) {
     NkAdhocRelayClient *c = as_client(t);
     if (handle < 0 || (unsigned)handle >= NK_RELAY_PTP_SOCKETS || !c->ptp[handle].used)
         return NK_NET_NO_SOCKET;
+    chan_end(c, &c->ptp[handle].chan);
     close_ptp_slot(c, handle);
     return NK_NET_OK;
 }
@@ -1586,6 +1690,7 @@ NkAdhocRelayClient *nk_relay_client_create(const NkAdhocRelayConfig *cfg) {
     c->data_port = cfg->data_port ? cfg->data_port : NK_RELAY_DATA_PORT;
     c->port_offset = cfg->port_offset;
     chan_init(&c->lobby);
+    for (unsigned i = 0u; i < NK_RELAY_ENDINGS; i++) chan_init(&c->endings[i]);
     for (unsigned i = 0u; i < NK_NET_PDP_SOCKETS; i++) chan_init(&c->pdp[i].chan);
     for (unsigned i = 0u; i < NK_RELAY_PTP_SOCKETS; i++) {
         chan_init(&c->ptp[i].chan);
@@ -1617,6 +1722,11 @@ bool nk_relay_client_lobby_connected(const NkAdhocRelayClient *client) {
 
 bool nk_relay_client_lobby_dead(const NkAdhocRelayClient *client) {
     return !client || client->lobby.dead || client->lobby.remote_eof;
+}
+
+NkLobbyLoginRefusal nk_relay_client_login_refused(const NkAdhocRelayClient *client) {
+    return client && client->resolved && nk_relay_client_lobby_dead(client) ? client->refused
+                                                                             : NK_LOBBY_NOT_REFUSED;
 }
 
 void nk_relay_client_shutdown(NkAdhocRelayClient *client, const char *reason) {

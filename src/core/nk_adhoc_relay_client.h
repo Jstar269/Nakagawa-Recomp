@@ -30,6 +30,9 @@ void nk_relay_client_destroy(NkAdhocRelayClient *client);
 NkAdhocTransport *nk_relay_client_transport(NkAdhocRelayClient *client);
 bool nk_relay_client_lobby_connected(const NkAdhocRelayClient *client);
 bool nk_relay_client_lobby_dead(const NkAdhocRelayClient *client);
+/* Why a Local play host refused the last login, once the lobby is dead; NK_LOBBY_NOT_REFUSED when
+ * it gave no reason this version knows (#5896). */
+NkLobbyLoginRefusal nk_relay_client_login_refused(const NkAdhocRelayClient *client);
 const char *nk_relay_client_last_error(const NkAdhocRelayClient *client);
 /* Ends every connection now (the lobby and each data stream) and opens none again: the lobby
  * reads as dead, reason becomes the last error, and login and new sockets are refused. Used when

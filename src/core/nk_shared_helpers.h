@@ -284,6 +284,12 @@ NkSavedataEvent nk_savedata_event_parse(const char *line, char *name, size_t nam
 #define NK_LOCAL_PLAY_ROOM_CLOSED_EVENT "BOOT_EVENT phase=local_play_room state=closed"
 /* 1 for the open line, 0 for the closed line, -1 for any other line. */
 int nk_local_play_room_event_parse(const char *line);
+/* The message over the game when the room refuses this console because another player in it has the
+ * same console ID (#5896). It has the toast's one line and two lines (ACE_UI_HOST_TOAST_LINES); a longer
+ * text is cut, so ace-ui-selftest checks that every word of these shows. */
+#define NK_LOCAL_PLAY_SAME_ID_HEAD "Another player has your console ID"
+#define NK_LOCAL_PLAY_SAME_ID_TEXT \
+    "Quit, then Settings > Online and developer > Online play > New console ID"
 
 /* What the GPU GE renderer, while it runs, hands to the software renderer instead of drawing it
  * (#2151), in the order of ge_gpu.h's GEGPU_FALLBACK_* reasons (ge_gpu.h checks that they

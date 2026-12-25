@@ -630,7 +630,24 @@ client already speaks, so the same client serves Local play and Online play.
 - **Unencrypted.** The traffic is plain TCP: devices on the network can read it, and any program that speaks this
   protocol can join the room. The card says so.
 - **Rates.** What is over a connection's per-second limits, such as the data that piled up during a pause, waits for
-  the next second. Only a connection over them for a minute is closed.
+  the next second. Only a connection over them for a minute is closed. A player who logs out, or closes a socket and
+  opens it again, leaves within that second, so what is still over the limit then is lost.
+- **Ends** ([#5894](https://github.com/Jstar269/nakagawa-recomp/issues/5894)). What a game sent just before it closed
+  a socket, left the room or ended still goes out: a connection is sent what waits for it, its sending side is shut
+  down, and what still comes is read and dropped until the other end closes, for two seconds at most. A player whose
+  game ends stays in the room until its data connections have ended, half a second at most; a login that brings the
+  same player back waits for that. When hosting stops, all connections share one limit of a quarter of a second: PTP
+  streams that still move are relayed for the first 200 ms of it, and the rest is for the ends. An open PTP stream
+  that brings nothing for 50 ms counts as finished, so a block that takes longer than that to reach the host is lost;
+  without an open stream the host relays for 5 ms. Both times are choices, not measured on a Wi-Fi network. The hosting
+  game's own sockets have a quarter of a second of their own before that.
+- **A connect before the listener** ([#5895](https://github.com/Jstar269/nakagawa-recomp/issues/5895)). A PTP connect
+  waits up to 300 ms on the host for the other game to listen, at most eight for each player, and is refused after
+  that. The 300 ms are a choice: how long a PSP tries has not been measured.
+- **Two players with one console ID** ([#5896](https://github.com/Jstar269/nakagawa-recomp/issues/5896)). A copied
+  portable folder has the same made-up MAC address. The host refuses the second player, and a message over that
+  player's game names the way to **New console ID**. The lobby has no packet for a refusal, so the host sends its reason
+  as a chat message before it closes the connection. PPSSPP shows the text; an older Nakagawa reads past it.
 - **Launch.** The launcher exports `SR_LOCAL_PLAY_HOST` (`a.b.c.d/nn`) beside `SR_ADHOC_ENABLED=1` and
   `SR_ADHOC_SERVER` (that address), empty unless this launch hosts; the runtime hosts only when the two name the
   same address. `network_mode` stays `"offline"`.
