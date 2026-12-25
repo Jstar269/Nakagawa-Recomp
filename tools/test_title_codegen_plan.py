@@ -2331,7 +2331,7 @@ class FolderNamesTests(unittest.TestCase):
             def short(path: Path, home: Path = home, link: Path = link) -> Path:
                 return link / path.relative_to(home)
 
-            def look(*goals: str, text: bool = True, home: Path = home, compiler: Path = compiler,
+            def look(*goals: str, text: bool = True, user: str = user, home: Path = home, compiler: Path = compiler,
                      names: plain_names.PlainNames = names) -> subprocess.CompletedProcess[str]:
                 here = {"CC": compiler.as_posix(), "NK_TARGET": "android",
                         "ANDROID_SDL3_INCLUDE": (home / "SDL" / "include").as_posix(),
@@ -2351,6 +2351,11 @@ class FolderNamesTests(unittest.TestCase):
                             other.enter_context(mock.patch.object(sys, "platform", "win32"))
                             other.enter_context(mock.patch.object(plain_names, "windows_short_path", short))
                         plain_names.use_for_tools()
+                    if not windows and user != "John Doe":
+                        # $(wildcard) finds these names off Windows, so look at the names themselves.
+                        for variable in here:
+                            if variable.startswith("ANDROID_SDL3"):
+                                self.assertIn("PLAIN~", os.environ[variable], variable)
                     probe = ("nk-names-probe: ; @$(CC) $(or $(SDL3_VERSION),no-header)"
                              "-$(or $(SDL3_TTF_AVAILABLE),no-text)")
                     return subprocess.run([make, "--no-print-directory", "--eval", probe, *goals], cwd=ROOT,
