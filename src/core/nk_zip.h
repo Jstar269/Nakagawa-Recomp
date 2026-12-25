@@ -104,10 +104,19 @@ typedef enum {
     NK_ZIP_STATUS_COUNT
 } NkZipStatus;
 
+/* Whether a NK_ZIP_ERR_IO was the writer's own file: ZIP_IO is also a file that
+   goes into the archive and cannot be read, such as one another program holds. */
+typedef enum {
+    NK_ZIP_OUTPUT_OK = 0,         /* not the archive being written */
+    NK_ZIP_OUTPUT_FAILED,
+    NK_ZIP_OUTPUT_FULL            /* the disk or the user's share of it is full */
+} NkZipOutput;
+
 /* What went wrong and, when an entry did, its name (printable bytes only,
    cut to fit), so a message can say which file was refused. */
 typedef struct {
     NkZipStatus status;
+    NkZipOutput output;
     char entry[160];
 } NkZipError;
 
@@ -279,7 +288,7 @@ NkZipFolderState nk_zip_folder_state(const char *folder);
 typedef enum {
     NK_ZIP_SEAM_LIST_FAIL = 0,  /* a folder listing fails */
     NK_ZIP_SEAM_LIST_SKIP,      /* a folder listing leaves one entry out */
-    NK_ZIP_SEAM_SYNC_FAIL,      /* putting a written file on the disk fails */
+    NK_ZIP_SEAM_SYNC_FAIL,      /* putting a written file on the disk fails, as on a full disk */
     NK_ZIP_SEAM_EXTRACT_FAIL,   /* writing an extracted file fails */
     NK_ZIP_SEAM_COUNT
 } NkZipSeam;

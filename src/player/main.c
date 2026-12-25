@@ -2091,7 +2091,7 @@ static void player_ui_open_report_link(PlayerApp *app, PlayerUiActionKind kind,
 
 /* Copy details: the error card's report goes to the clipboard and nowhere else. */
 static void player_ui_copy_error_details(PlayerApp *app) {
-    char report[PLAYER_ERROR_DETAILS_MAX + 4096];
+    char report[PLAYER_ERROR_DETAILS_MAX * 2 + 4096]; /* the sentence and the details */
     (void)player_app_format_error_report(app, player_report_version(), report, sizeof(report));
     bool copied = report[0] && SDL_SetClipboardText(report);
     player_ui_test_report_copied_details(copied, report);
@@ -4124,6 +4124,8 @@ static void player_ui_nk_apply_action(PlayerRun *run, PlayerApp *app,
         unsigned picked = (unsigned)action->primary;
         unsigned also = ((picked & PLAYER_UI_REMOVE_ALSO_SAVES) ? PLAYER_REMOVE_ALSO_SAVES : 0u) |
                         ((picked & PLAYER_UI_REMOVE_ALSO_DISC_COPY) ? PLAYER_REMOVE_ALSO_DISC_COPY
+                                                                    : 0u) |
+                        ((picked & PLAYER_UI_REMOVE_WITHOUT_BACKUP) ? PLAYER_REMOVE_WITHOUT_BACKUP
                                                                     : 0u);
         player_removal_start(run, index, also);
     } else if (action->kind == PLAYER_UI_ACTION_PRIMARY) {
@@ -7184,7 +7186,8 @@ static void player_removal_poll(PlayerRun *run) {
     run->removal_job = NULL;
     run->removal_result_undrawn = true;
     player_ui_nk_removal_ended(run->next_ui);
-    if (!removed) player_removal_failed(run, reason);
+    /* With remove_ask set, the launcher asks whether to go on without a backup (#5807). */
+    if (!removed && app->remove_ask.why == PLAYER_NO_BACKUP_NONE) player_removal_failed(run, reason);
 }
 
 /* Closing stops a removal at its next file. Its game stays in the library, where the next

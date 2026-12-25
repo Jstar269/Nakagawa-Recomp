@@ -403,7 +403,7 @@ typedef enum { FLOW_NONE = 0, FLOW_BUILD, FLOW_BUILT, FLOW_BUILD_PARTS, FLOW_CON
                FLOW_PROGRESS, FLOW_CANCEL_BUILD, FLOW_CANCEL_DOWNLOAD,
                FLOW_ERROR, FLOW_ERROR_LONG, FLOW_ERROR_REASON_591,
                FLOW_ERROR_REASON_2047, FLOW_ERROR_SENTENCE_PATH,
-               FLOW_ERROR_SENTENCE_PATH_DETAILS, FLOW_WIZ_WELCOME, FLOW_WIZ_CHOOSE,
+               FLOW_ERROR_SENTENCE_PATH_DETAILS, FLOW_ERROR_SENTENCE_2047, FLOW_WIZ_WELCOME, FLOW_WIZ_CHOOSE,
                FLOW_WIZ_BAD_DISC, FLOW_WIZ_CHOSEN,
                FLOW_WIZ_COPYING, FLOW_WIZ_VERIFY, FLOW_WIZ_EXPERIMENTAL, FLOW_WIZ_FONTS,
                FLOW_WIZ_READY, FLOW_WIZ_STAGED, FLOW_WIZ_OPTIONS, FLOW_WIZ_BLOCKED,
@@ -435,7 +435,7 @@ typedef enum { FLOW_NONE = 0, FLOW_BUILD, FLOW_BUILT, FLOW_BUILD_PARTS, FLOW_CON
                FLOW_PAGE_LIBRARY, FLOW_PAGE_LIBRARY_FIND, FLOW_PAGE_TITLE, FLOW_PAGE_ABOUT,
                FLOW_ABOUT_NEWS_LOADING, FLOW_ABOUT_NEWS_READY, FLOW_ABOUT_NEWS_FAILED,
                FLOW_ABOUT_NEWS_EMPTY,
-               FLOW_PAGE_REMOVE,
+               FLOW_PAGE_REMOVE, FLOW_PAGE_REMOVE_NO_BACKUP,
                FLOW_PAGE_STOP, FLOW_PAGE_TITLE_ACE, FLOW_PAGE_TITLE_ENHANCED,
                FLOW_PAGE_TITLE_AUTHENTIC, FLOW_PAGE_TITLE_RENDER,
                FLOW_PAGE_TITLE_RENDER_EFFECTS, FLOW_PAGE_TITLE_FONT_NOTE,
@@ -1602,7 +1602,7 @@ static PlayerUiAction draw_page_case(NkUi *ui, FlowCase which) {
         about.logical_height = g_flow_height;
         return player_ui_screen_about(ui, &about);
     }
-    if (which == FLOW_PAGE_REMOVE) {
+    if (which == FLOW_PAGE_REMOVE || which == FLOW_PAGE_REMOVE_NO_BACKUP) {
         static const PlayerUiRemoveItem items[] = {
             {"Built package", 3u * 1024u * 1024u}, {"Build cache", 512u * 1024u},
             {"Disc files Nakagawa copied", 40u * 1024u * 1024u}
@@ -1617,6 +1617,10 @@ static PlayerUiAction draw_page_case(NkUi *ui, FlowCase which) {
         remove.disc_copy_bytes = 700u * 1024u * 1024u;
         remove.items = items;
         remove.item_count = sizeof(items) / sizeof(items[0]);
+        if (which == FLOW_PAGE_REMOVE_NO_BACKUP) {
+            remove.delete_saves = true;
+            remove.no_backup = NK_UI_STR(REMOVE_NO_BACKUP_NAME);
+        }
         remove.logical_width = g_flow_width;
         remove.logical_height = g_flow_height;
         return player_ui_screen_remove(ui, &remove);
@@ -2254,6 +2258,19 @@ static PlayerUiAction draw_flow_case(NkUi *ui, FlowCase which) {
                         "build is running, delete this lock file, then try again: "
                         ERROR_SENTENCE_PATH;
         error.details = which == FLOW_ERROR_SENTENCE_PATH_DETAILS ? "Synthetic details." : NULL;
+        error.recovery_label = "Back to library";
+        error.logical_width = g_flow_width;
+        error.logical_height = g_flow_height;
+        return player_ui_screen_error(ui, &error);
+    }
+    if (which == FLOW_ERROR_SENTENCE_2047) {
+        /* #5807: the sentence names the folders a removal left saves in, as long as the card's
+           text can be. Synthetic text, no real folder. */
+        PlayerUiErrorModel error;
+        memset(&error, 0, sizeof(error));
+        error.badge = "Problem";
+        error.title = "The game was not removed";
+        error.message = error_long_reason(2047u);
         error.recovery_label = "Back to library";
         error.logical_width = g_flow_width;
         error.logical_height = g_flow_height;
@@ -13142,6 +13159,27 @@ static void test_error_card_sentence_keeps_a_long_path(void) {
     g_flow_text_size_pct = 100;
 }
 
+/* #5807: a sentence as long as the card's text can be is drawn whole, and its last words are read
+   by scrolling the card and by Page Down. */
+static void test_error_card_keeps_a_long_sentence(void) {
+    static const struct { int w; int h; } sizes[] = {{1280, 720}, {960, 540}, {640, 480}};
+    static const int text_sizes[] = {100, 150};
+    static const char *const words[] = {ERROR_REASON_END};
+    for (size_t t = 0u; t < sizeof(text_sizes) / sizeof(text_sizes[0]); ++t) {
+        g_flow_text_size_pct = text_sizes[t];
+        for (size_t s = 0u; s < sizeof(sizes) / sizeof(sizes[0]); ++s) {
+            char what[160];
+            (void)snprintf(what, sizeof(what), "a sentence of 2,047 bytes, %d x %d window, %d%% text",
+                           sizes[s].w, sizes[s].h, text_sizes[t]);
+            CHECK(flow_case_text_whole(FLOW_ERROR_SENTENCE_2047, sizes[s].w, sizes[s].h,
+                                       FLOW_ID_CARD, words, 1u), what);
+            CHECK(error_card_paged_shows(FLOW_ERROR_SENTENCE_2047, sizes[s].w, sizes[s].h,
+                                         ERROR_REASON_END), what);
+        }
+    }
+    g_flow_text_size_pct = 100;
+}
+
 /* The error card `which` in a width x height window at the test's text size, laid out for
    `frames` frames a sixtieth of a second apart with `focus` (when not 0) focused before the
    first: the card as a person sees it once it has settled. The caller destroys *out_ui. */
@@ -15885,6 +15923,7 @@ static bool capture_text_size(const char *directory, const NkUiTextBackend *text
         {FLOW_PAGE_TITLE_ANDROID_FILE, "android-file-working", PLAYER_UI_ID_TITLE_SAVES, true},
         {FLOW_PAGE_ANDROID_READY, "android-ready", PLAYER_UI_ID_ANDROID_OPEN_FOLDER, false},
         {FLOW_PAGE_LEAVE, "leave", PLAYER_UI_ID_LEAVE_CANCEL, false},
+        {FLOW_PAGE_REMOVE_NO_BACKUP, "remove-no-backup", PLAYER_UI_ID_REMOVE_NO_BACKUP_BACK, false},
         {FLOW_PAGE_ADD_BUILD, "add-build", PLAYER_UI_ID_ADD_BUILD_CANCEL, false},
         {FLOW_PAGE_UPDATE_QUESTION, "update-question", PLAYER_UI_ID_UPDATE_QUESTION_YES, false}
     };
@@ -19371,6 +19410,49 @@ static void test_leave_asks_first(void) {
         CHECK(flow_case_text_holds(FLOW_PAGE_LEAVE, sizes[i].w, sizes[i].h, FLOW_ID_LEAD,
                                    "Synthetic"),
               "the running game is still named");
+    }
+    g_flow_text_size_pct = saved;
+}
+
+/* The question a removal asks when the saves could not be backed up (#5807): the approved words
+   and the reason, Back drawn before the danger button, what each answers, and whole buttons in
+   small windows and with big text. */
+static void test_remove_no_backup_question(void) {
+    static const struct { int w, h, pct; } sizes[] = {
+        {1280, 720, 100}, {960, 540, 100}, {960, 540, 150}, {640, 480, 150}};
+    static const char *const labels[] = {"BACK", "DELETE WITHOUT A BACKUP"};
+    static char dump[65536];
+    const int saved = g_flow_text_size_pct;
+    PlayerUiAction result;
+    CHECK(dump_flow_case(FLOW_PAGE_REMOVE_NO_BACKUP, dump, sizeof(dump)) &&
+              dump_says(dump, "The saves couldn't be backed up.") &&
+              dump_says(dump, "Delete them anyway? This can't be undone.") &&
+              dump_says(dump, "One save has a name that can't be backed up."),
+          "the question says what failed, why, and what deleting means");
+    CHECK(strstr(dump, "\"BACK\"") != NULL &&
+              strstr(dump, "\"BACK\"") < strstr(dump, "\"DELETE WITHOUT A BACKUP\""),
+          "Back comes before Delete without a backup");
+    CHECK(!dump_says(dump, "Remove Synthetic Untested Fixture?"),
+          "the question takes the dialog's place");
+    result = activate_flow_button(PLAYER_UI_ID_REMOVE_NO_BACKUP_BACK, FLOW_PAGE_REMOVE_NO_BACKUP);
+    CHECK(result.kind == PLAYER_UI_ACTION_REMOVE_NO_BACKUP_BACK, "Back removes nothing");
+    result = activate_flow_button(PLAYER_UI_ID_REMOVE_NO_BACKUP_DELETE,
+                                  FLOW_PAGE_REMOVE_NO_BACKUP);
+    CHECK(result.kind == PLAYER_UI_ACTION_REMOVE_CONFIRM &&
+              (unsigned)result.primary ==
+                  (PLAYER_UI_REMOVE_ALSO_SAVES | PLAYER_UI_REMOVE_WITHOUT_BACKUP),
+          "Delete without a backup removes the saves too, and says so");
+    result = activate_flow_button(PLAYER_UI_ID_REMOVE_CONFIRM, FLOW_PAGE_REMOVE);
+    CHECK(result.kind == PLAYER_UI_ACTION_REMOVE_CONFIRM &&
+              ((unsigned)result.primary & PLAYER_UI_REMOVE_WITHOUT_BACKUP) == 0u,
+          "the dialog's own Remove always asks for the backup");
+    for (size_t i = 0u; i < sizeof(sizes) / sizeof(sizes[0]); ++i) {
+        g_flow_text_size_pct = sizes[i].pct;
+        for (size_t b = 0u; b < sizeof(labels) / sizeof(labels[0]); ++b) {
+            CHECK(flow_case_scrolled_shows_whole(FLOW_PAGE_REMOVE_NO_BACKUP, sizes[i].w,
+                                                 sizes[i].h, labels[b]),
+                  "the question's buttons are whole");
+        }
     }
     g_flow_text_size_pct = saved;
 }
@@ -23013,6 +23095,7 @@ int main(int argc, char **argv) {
     test_error_details_fit_the_minimum_window();
     test_error_card_keeps_a_long_reason();
     test_error_card_sentence_keeps_a_long_path();
+    test_error_card_keeps_a_long_sentence();
     test_error_card_details_take_the_room();
     test_error_card_focus_ring_settles();
     test_error_card_hint_shows_whole();
@@ -23110,6 +23193,7 @@ int main(int argc, char **argv) {
     test_cancel_job_questions();
     test_stop_game_asks_first();
     test_leave_asks_first();
+    test_remove_no_backup_question();
     test_add_build_asks_first();
     test_update_question();
     test_rebuild_prompt_reminder_and_banner();

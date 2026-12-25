@@ -643,8 +643,20 @@ image on the user's PC is not touched. The game's saves are the copied disc's Me
 per-user save folder. They get their own box, unticked every time the dialog opens; under it, its size and "Your saves stay." in
 `muted`, or in `error` once the box is ticked, "Your saves for this game will be deleted too. A backup of them is
 kept first: Saves can restore it if you add the game again." REMOVE backs those folders up before it deletes
-anything, into the backup folder [Saves](#saves-built) lists, which a removal leaves alone; when a backup can't be
-written, nothing is removed and the error card says why. A game with nothing
+anything, into the backup folder [Saves](#saves-built) lists, which a removal leaves alone. When that backup can't be
+made (not enough free space, saves that are too big or too many, a name that can't be backed up, a backup folder
+Nakagawa can't write to, or a backup that couldn't be checked), nothing is removed and the card asks instead (#5807):
+the title "The saves couldn't be backed up.", why in `muted`, "Delete them anyway? This can't be undone.", then BACK
+(first focus) and DELETE WITHOUT A BACKUP (`DANGER`). Back returns to the card with its boxes as they were. The
+question comes every time, and no setting answers it. A save that can't be read, or a Memory Stick in use, is no such
+case: nothing is removed and the error card says why. Before anything is deleted, every save is tried (#4947): it moves
+aside and straight back, by a rename that a full drive has room for too. When one can't move, because a program has a
+file in it open or the drive has no room even for the rename, nothing is removed and the error card names it. The saves
+themselves go last, together or not at all. One opened since the try sends them all back: they and the game stay, and
+the card says that what Nakagawa made for the game is already deleted. If a
+save can't go back, or can't be deleted once it is aside, the error card names the folder it is in (the first six,
+or fewer when their paths are very long, then "and *N* more"; the developer log has them all), and no later removal deletes that folder. A backup that finds the saves gone since the removal looked at them stops it too, and
+nothing is removed (#4946). A game with nothing
 built and no saves says so. A second box, also unticked every time, reads "Also delete the decrypted files and disc
 copy" (#2003): the decrypted files the disc check wrote (`titles/<DISC_ID>/decrypted`, the folder where a
 user may also put their own) and the disc image Nakagawa expanded or converted (`<user data>/discs/<DISC_ID>`).
@@ -683,13 +695,16 @@ under them says what the last action did, in `ready` when it worked. A `LABEL_S`
 RESTORE asks first, in the same card: "Restore the backup from *date*?" in `BODY` `paper`, "Your current saves
 are backed up first and kept, so you can go back to them." in `muted`, then CANCEL (first focus) and RESTORE
 (`PRIMARY`). On desktop, ADD A SAVE opens the system's folder picker. Pick one save's own folder
-containing `PARAM.SFO`; it can be a backup stored outside `SAVEDATA`. The player copies the selected folder into
+containing `PARAM.SFO`; it can be a backup stored outside `SAVEDATA`. A save that is encrypted, or whose `PARAM.SFO`
+can't be read, is refused with the error card before anything is copied or replaced, because no game could load it or
+save over it (#2577). The player copies the selected folder into
 `PSP/SAVEDATA` for the game. On Experimental Android,
 ADD A SAVE asks for a folder picker, but the on-device round trip is not verified. A save of the same name
 already there asks "A save named *name* is already here. Replace it?" with CANCEL (first focus) and REPLACE
 (`DANGER`). Back answers a question with Cancel; with no question up, Back closes the card.
 
-Restore and Add a save back the saves up first. A restore checks the whole backup before it touches anything, writes it into
+Restore and Add a save back the saves up first. A restore whose backup finds that the saves have gone since it looked at
+them stops, and nothing is restored (#4946). A restore checks the whole backup before it touches anything, writes it into
 a new folder beside the save folder, and only then renames the save folder to `<folder>-backup-<date>` and puts the
 new one in its place; any failure before that swap leaves the saves as they were, and a failed swap puts the old
 folder back. A failure shows the error card ("Your saves were not backed up", "Your saves were not restored" or "The
