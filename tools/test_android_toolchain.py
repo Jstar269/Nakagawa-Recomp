@@ -28,6 +28,7 @@ import tempfile
 import unittest
 from collections.abc import Callable
 from pathlib import Path
+from typing import Any
 from unittest import mock
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -1633,6 +1634,7 @@ class ChangeDuringBuildTests(unittest.TestCase):
         self.changes: dict[str, Callable[[], object]] = {}
         sysroot = toolchain.android_sysroot
         package = toolchain.PythonPackage({}, {}, {}, b"psf")
+        patch: Any
         for patch in (
                 mock.patch.object(toolchain, "_run", self._run),
                 mock.patch.object(toolchain, "verify_tarball"),
