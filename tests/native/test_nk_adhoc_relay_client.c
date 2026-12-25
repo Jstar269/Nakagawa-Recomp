@@ -38,6 +38,7 @@ static uint64_t test_now_ms(void) { return (uint64_t)GetTickCount64(); }
 #  include <netinet/in.h>
 #  include <netinet/tcp.h>
 #  include <pthread.h>
+#  include <sys/ioctl.h>
 #  include <sys/resource.h>
 #  include <sys/select.h>
 #  include <sys/socket.h>
@@ -237,6 +238,17 @@ static size_t t_drain(TSock fd, uint8_t *buf, size_t len, size_t cap, int *close
         break;
     }
     return len;
+}
+
+/* Bytes that have arrived on `fd` and were not read. */
+static size_t t_waiting(TSock fd) {
+#ifdef _WIN32
+    u_long n = 0u;
+    return ioctlsocket(fd, FIONREAD, &n) == 0 ? (size_t)n : 0u;
+#else
+    int n = 0;
+    return ioctl(fd, FIONREAD, &n) == 0 ? (size_t)n : 0u;
+#endif
 }
 
 static void srv_init(TestServer *s) {
@@ -1278,57 +1290,83 @@ static void *sink_thread(void *arg) {
 
 enum { CLOSE_PDP, CLOSE_PTP, CLOSE_LEAVE };
 
+/* A client in a room whose one socket holds all it takes: the server at its other end reads nothing. */
+typedef struct {
+    TSock ls, ds, lobby, data;
+    NkAdhocRelayClient *c;
+    NkAdhocTransport *t;
+    int sock;
+    size_t want; /* every byte the client was given for the socket */
+} Full;
+static const uint8_t FULL_TO[6] = {0x02, 1, 2, 3, 4, 6};
+
+static bool full_begin(Full *f, const char *what, bool ptp, bool small_window) {
+    uint16_t lp = 0u, dp = 0u;
+    f->ls = t_listen_loopback(&lp);
+    f->ds = t_listen_loopback(&dp);
+    int small = 4096;
+    if (small_window) (void)setsockopt(f->ds, SOL_SOCKET, SO_RCVBUF, (const char *)&small, sizeof small);
+    NkAdhocRelayConfig cfg = {"127.0.0.1", lp, dp, NK_RELAY_PORT_OFFSET};
+    f->c = nk_relay_client_create(&cfg);
+    CHECK(f->c != NULL, "%s: client", what);
+    NkAdhocTransport *t = f->t = nk_relay_client_transport(f->c);
+    static const uint8_t mac[6] = {0x02, 1, 2, 3, 4, 5};
+    CHECK(t->ops->login(t, mac, "Tester", "ULUS10000") == NK_NET_OK, "%s: login", what);
+    f->lobby = accept_from(f->ls, t);
+    f->sock = ptp ? t->ops->ptp_open(t, 0x1000u, FULL_TO, 0x1000u) : t->ops->pdp_open(t, 0x1000u);
+    f->data = accept_from(f->ds, t);
+    CHECK(f->lobby != T_INV && f->data != T_INV && f->sock >= 0, "%s: connected", what);
+    if (f->data == T_INV || f->sock < 0) return false;
+    static uint8_t block[NK_RELAY_PDP_MAX];
+    f->want = NK_RELAY_INIT_SIZE;
+    if (ptp) { /* the other end accepted */
+        uint8_t note[NK_RELAY_PTP_CONNECT_SIZE] = {0x02, 1, 2, 3, 4, 6, 0, 0, 0x00, 0x10};
+        t_send_all(f->data, note, sizeof note);
+        int up = 0;
+        for (int i = 0; i < 200 && up == 0; i++) {
+            up = t->ops->ptp_connect_poll(t, f->sock);
+            if (up == 0) test_sleep_ms(1u);
+        }
+        CHECK(up == 1, "%s: the stream opens", what);
+    }
+    /* Until the client itself holds a full buffer. */
+    int rc = NK_NET_OK;
+    for (unsigned i = 0u; i < 4096u && rc == NK_NET_OK; i++) {
+        uint32_t sent = 0u;
+        rc = ptp ? t->ops->ptp_send(t, f->sock, block, sizeof block, &sent)
+                 : t->ops->pdp_send(t, f->sock, FULL_TO, 0x1000u, block, sizeof block);
+        if (rc == NK_NET_OK)
+            f->want += ptp ? NK_RELAY_PTP_DATA_HEADER_SIZE + sent : NK_RELAY_PDP_HEADER_SIZE + sizeof block;
+    }
+    CHECK(rc == NK_NET_AGAIN, "%s: the client's buffer is full (%u bytes sent)", what, (unsigned)f->want);
+    return true;
+}
+
+static void full_end(Full *f) {
+    t_close(f->data);
+    t_close(f->lobby);
+    t_close(f->ls);
+    t_close(f->ds);
+    nk_relay_client_destroy(f->c);
+}
+
 /* A socket closed with more queued than the system takes at once still sends all of it (#5894): a
  * PDP or a PTP socket of a game that goes on, or a PDP socket still open when the game leaves. */
 static void test_close_sends_what_waits(int mode) {
     const bool leave = mode == CLOSE_LEAVE, ptp = mode == CLOSE_PTP;
     const char *what = leave ? "leave" : (ptp ? "PTP close" : "PDP close");
-    uint16_t lp = 0u, dp = 0u;
-    TSock ls = t_listen_loopback(&lp);
-    TSock ds = t_listen_loopback(&dp);
+    Full f;
     /* A small window: the client's own buffers have to hold the rest. Not when leaving, where all of
      * it has to go within the logout's limit. */
-    int small = 4096;
-    if (!leave) (void)setsockopt(ds, SOL_SOCKET, SO_RCVBUF, (const char *)&small, sizeof small);
-    NkAdhocRelayConfig cfg = {"127.0.0.1", lp, dp, NK_RELAY_PORT_OFFSET};
-    NkAdhocRelayClient *c = nk_relay_client_create(&cfg);
-    CHECK(c != NULL, "%s: client", what);
-    NkAdhocTransport *t = nk_relay_client_transport(c);
-    static const uint8_t mac[6] = {0x02, 1, 2, 3, 4, 5};
-    static const uint8_t to[6] = {0x02, 1, 2, 3, 4, 6};
-    CHECK(t->ops->login(t, mac, "Tester", "ULUS10000") == NK_NET_OK, "%s: login", what);
-    TSock lobby = accept_from(ls, t);
-    const int sock = ptp ? t->ops->ptp_open(t, 0x1000u, to, 0x1000u) : t->ops->pdp_open(t, 0x1000u);
-    TSock data = accept_from(ds, t);
-    CHECK(lobby != T_INV && data != T_INV && sock >= 0, "%s: connected", what);
-    if (data != T_INV && sock >= 0) {
-        static uint8_t block[NK_RELAY_PDP_MAX];
-        size_t want = NK_RELAY_INIT_SIZE;
-        if (ptp) { /* the other end accepted */
-            uint8_t note[NK_RELAY_PTP_CONNECT_SIZE] = {0x02, 1, 2, 3, 4, 6, 0, 0, 0x00, 0x10};
-            t_send_all(data, note, sizeof note);
-            int up = 0;
-            for (int i = 0; i < 200 && up == 0; i++) {
-                up = t->ops->ptp_connect_poll(t, sock);
-                if (up == 0) test_sleep_ms(1u);
-            }
-            CHECK(up == 1, "%s: the stream opens", what);
-        }
-        /* Until the client itself holds a full buffer. */
-        int rc = NK_NET_OK;
-        for (unsigned i = 0u; i < 4096u && rc == NK_NET_OK; i++) {
-            uint32_t sent = 0u;
-            rc = ptp ? t->ops->ptp_send(t, sock, block, sizeof block, &sent)
-                     : t->ops->pdp_send(t, sock, to, 0x1000u, block, sizeof block);
-            if (rc == NK_NET_OK)
-                want += ptp ? NK_RELAY_PTP_DATA_HEADER_SIZE + sent : NK_RELAY_PDP_HEADER_SIZE + sizeof block;
-        }
-        CHECK(rc == NK_NET_AGAIN, "%s: the client's buffer is full (%u bytes sent)", what, (unsigned)want);
+    if (full_begin(&f, what, ptp, !leave)) {
+        NkAdhocTransport *t = f.t;
+        const int sock = f.sock;
+        const size_t want = f.want;
         /* Something the game never reads is on the socket too: a plain close would be a reset. */
         uint8_t unread[NK_RELAY_PDP_HEADER_SIZE];
-        (void)nk_relay_pdp_header(unread, to, 0x1000u, 0u);
-        t_send_all(data, unread, sizeof unread);
-        Sink sink = {data, 0u, 0};
+        (void)nk_relay_pdp_header(unread, FULL_TO, 0x1000u, 0u);
+        t_send_all(f.data, unread, sizeof unread);
+        Sink sink = {f.data, 0u, 0};
         if (leave) {
             /* The logout itself waits for the bytes, so the server reads beside it. */
 #ifdef _WIN32
@@ -1351,12 +1389,12 @@ static void test_close_sends_what_waits(int mode) {
         } else {
             CHECK((ptp ? t->ops->ptp_close(t, sock) : t->ops->pdp_close(t, sock)) == NK_NET_OK,
                   "%s: closed at once", what);
-            CHECK((ptp ? t->ops->ptp_open(t, 0x1000u, to, 0x1000u) : t->ops->pdp_open(t, 0x1000u)) >= 0,
+            CHECK((ptp ? t->ops->ptp_open(t, 0x1000u, FULL_TO, 0x1000u) : t->ops->pdp_open(t, 0x1000u)) >= 0,
                   "%s: the port is free again", what);
             static uint8_t bytes[65536];
             const uint64_t end = test_now_ms() + 1500u;
             while (!sink.closed && test_now_ms() < end) {
-                const size_t n = t_drain(data, bytes, 0u, sizeof bytes, &sink.closed);
+                const size_t n = t_drain(f.data, bytes, 0u, sizeof bytes, &sink.closed);
                 sink.got += n;
                 t->ops->pump(t);
                 if (n == 0u) test_sleep_ms(1u);
@@ -1366,11 +1404,117 @@ static void test_close_sends_what_waits(int mode) {
               "%s: the server gets everything, then the end (%u of %u bytes)", what, (unsigned)sink.got,
               (unsigned)want);
     }
-    t_close(data);
-    t_close(lobby);
+    full_end(&f);
+}
+
+enum { OFFLINE_PUMP, OFFLINE_SHUTDOWN, OFFLINE_CLOSE, OFFLINE_CLOSED_BEFORE, OFFLINE_LEAVE, OFFLINE_WAYS };
+
+/* Go offline (#4959) with a full socket: from then on the server gets nothing, neither what the client
+ * holds nor what the system has not sent yet, whichever way the client meets the switch. `arrived` had
+ * left before it. */
+static void test_offline_drops_what_waits(int way, bool ptp) {
+    static const char *const ways[OFFLINE_WAYS] = {"pump", "end of the session", "close", "socket closed before",
+                                                   "leave"};
+    char what[64];
+    snprintf(what, sizeof what, "offline, %s, %s", ptp ? "PTP" : "PDP", ways[way]);
+    Full f;
+    if (full_begin(&f, what, ptp, true)) {
+        NkAdhocTransport *t = f.t;
+        const uint8_t group[NK_RELAY_GROUP_LEN] = "ROOM";
+        CHECK(t->ops->connect(t, group) == NK_NET_OK, "%s: asked for a room", what);
+        if (way == OFFLINE_CLOSED_BEFORE)
+            (void)(ptp ? t->ops->ptp_close(t, f.sock) : t->ops->pdp_close(t, f.sock));
+        test_sleep_ms(20u);
+        const size_t arrived = t_waiting(f.data), told = t_waiting(f.lobby);
+        CHECK(arrived < f.want, "%s: bytes wait on this side (%u of %u arrived)", what, (unsigned)arrived,
+              (unsigned)f.want);
+        nk_offline_force_for_test(true);
+        if (way == OFFLINE_SHUTDOWN) nk_relay_client_shutdown(f.c, "test");
+        if (way == OFFLINE_CLOSE) (void)(ptp ? t->ops->ptp_close(t, f.sock) : t->ops->pdp_close(t, f.sock));
+        if (way == OFFLINE_LEAVE) (void)t->ops->logout(t);
+        t->ops->pump(t);
+        Sink sink = {f.data, 0u, 0};
+        static uint8_t bytes[65536];
+        const uint64_t end = test_now_ms() + 500u;
+        while (!sink.closed && test_now_ms() < end) {
+            const size_t n = t_drain(f.data, bytes, 0u, sizeof bytes, &sink.closed);
+            sink.got += n;
+            t->ops->pump(t);
+            if (n == 0u) test_sleep_ms(1u);
+        }
+        CHECK(sink.closed && sink.got <= arrived, "%s: %u bytes went out after the switch (closed %d)", what,
+              (unsigned)(sink.got > arrived ? sink.got - arrived : 0u), sink.closed);
+        uint8_t late[256];
+        int lobby_closed = 0;
+        size_t lobby = 0u;
+        for (int i = 0; i < 100 && !lobby_closed; i++) {
+            lobby = t_drain(f.lobby, late, lobby, sizeof late, &lobby_closed);
+            test_sleep_ms(1u);
+        }
+        CHECK(lobby_closed && lobby == told, "%s: the lobby ends with no word after the switch (%u bytes of %u)",
+              what, (unsigned)lobby, (unsigned)told);
+        nk_offline_force_for_test(false);
+    }
+    full_end(&f);
+}
+
+/* A login that waits for its connection when the switch goes on is never sent. The server's queue is full,
+ * so the connection is not up yet, and there is room again right after the switch: the system would then
+ * finish the connection by itself, after a second. */
+static void test_offline_drops_a_waiting_login(void) {
+#ifdef _WIN32
+    printf("SKIP offline, waiting login: Windows refuses a connection to a full queue\n");
+#else
+    uint16_t lp = 0u, dp = 0u;
+    TSock ls = t_listen_loopback(&lp);
+    TSock ds = t_listen_loopback(&dp);
+    CHECK(listen(ls, 0) == 0, "waiting login: a short queue");
+    TSock fill[8];
+    for (unsigned i = 0u; i < 8u; i++) {
+        struct sockaddr_in to;
+        memset(&to, 0, sizeof to);
+        to.sin_family = AF_INET;
+        to.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+        to.sin_port = htons(lp);
+        fill[i] = socket(AF_INET, SOCK_STREAM, 0);
+        t_nonblock(fill[i]);
+        (void)connect(fill[i], (struct sockaddr *)&to, sizeof to);
+    }
+    test_sleep_ms(20u);
+    NkAdhocRelayConfig cfg = {"127.0.0.1", lp, dp, NK_RELAY_PORT_OFFSET};
+    NkAdhocRelayClient *c = nk_relay_client_create(&cfg);
+    NkAdhocTransport *t = nk_relay_client_transport(c);
+    static const uint8_t mac[6] = {0x02, 1, 2, 3, 4, 5};
+    CHECK(t->ops->login(t, mac, "Tester", "ULUS10000") == NK_NET_OK, "waiting login: login");
+    test_sleep_ms(20u);
+    t->ops->pump(t);
+    CHECK(!nk_relay_client_lobby_connected(c) && !nk_relay_client_lobby_dead(c), "waiting login: it waits");
+    nk_offline_force_for_test(true);
+    for (unsigned i = 0u; i < 8u; i++) t_close(fill[i]);
+    size_t got = 0u;
+    const uint64_t end = test_now_ms() + 1800u;
+    while (got == 0u && test_now_ms() < end) {
+        t->ops->pump(t);
+        TSock lobby = accept(ls, NULL, NULL);
+        if (lobby == T_INV) {
+            test_sleep_ms(5u);
+            continue;
+        }
+        t_nonblock(lobby);
+        for (int i = 0; i < 20; i++) {
+            uint8_t bytes[256];
+            t->ops->pump(t);
+            got += t_drain(lobby, bytes, 0u, sizeof bytes, NULL);
+            test_sleep_ms(1u);
+        }
+        t_close(lobby);
+    }
+    CHECK(got == 0u, "waiting login: %u bytes went out after the switch", (unsigned)got);
+    nk_offline_force_for_test(false);
+    nk_relay_client_destroy(c);
     t_close(ls);
     t_close(ds);
-    nk_relay_client_destroy(c);
+#endif
 }
 
 /* Local play's refusal (#5896) counts as one only from a server that then ends the lobby, and not
@@ -2426,6 +2570,11 @@ int main(void) {
     test_probe_cancelled_while_waiting();
     test_probe_tries_each_address();
     test_offline_opens_nothing();
+    for (int way = 0; way < OFFLINE_WAYS; way++) {
+        test_offline_drops_what_waits(way, false);
+        test_offline_drops_what_waits(way, true);
+    }
+    test_offline_drops_a_waiting_login();
     test_posix_high_fd_above_fd_setsize();
     test_async_dns_resolve_nonblocking_and_failure();
     test_destroy_detaches_pending_resolve();

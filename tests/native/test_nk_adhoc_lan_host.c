@@ -59,6 +59,7 @@ static void t_nonblock(TSock s) {
 #  include <netinet/in.h>
 #  include <netinet/tcp.h>
 #  include <pthread.h>
+#  include <sys/ioctl.h>
 #  include <sys/socket.h>
 #  include <time.h>
 #  include <unistd.h>
@@ -905,6 +906,7 @@ static void test_go_offline_ends_at_once(void) {
         CHECK(raw_pdp_send(&r, &pa, MAC_B, 0x5000u, "last", 4u), "offline end: A sends");
         test_sleep_ms(20u); /* it is at the host, which has not looked yet */
         nk_offline_force_for_test(offline != 0);
+        if (offline) nk_lan_host_pump(r.h);   /* a pump that comes before the stop relays nothing either */
         nk_lan_host_stop(r.h);
         r.h = NULL;
         nk_offline_force_for_test(false);
@@ -919,6 +921,62 @@ static void test_go_offline_ends_at_once(void) {
         raw_close(&b);
         rig_stop(&r);
     }
+}
+
+/* Bytes that have arrived on `fd` and were not read. */
+static size_t t_waiting(TSock fd) {
+#ifdef _WIN32
+    u_long n = 0u;
+    return ioctlsocket(fd, FIONREAD, &n) == 0 ? (size_t)n : 0u;
+#else
+    int n = 0;
+    return ioctl(fd, FIONREAD, &n) == 0 ? (size_t)n : 0u;
+#endif
+}
+
+/* The same with a player that reads slowly: the host and the system hold much for it when the switch goes on, and
+ * none of it goes out after that. */
+static void test_go_offline_drops_what_waits(void) {
+    Rig r;
+    if (!rig_start(&r, NULL)) return;
+    Raw a, b, pa, pb;
+    CHECK(raw_login(&r, &a, MAC_A, "Sender", PRODUCT, 0u) && raw_login(&r, &b, MAC_B, "Reader", PRODUCT, 0u),
+          "offline, slow reader: both log in");
+    raw_data(&r, &pa, NK_RELAY_INIT_PDP, MAC_A, 0x5000u, NULL, 0u, 0u, 0);
+    raw_data(&r, &pb, NK_RELAY_INIT_PDP, MAC_B, 0x5000u, NULL, 0u, 0u, 4096);
+    SPIN_UNTIL(&r, stats(&r).data_conns == 2u, 1000u);
+    static uint8_t block[NK_RELAY_PDP_MAX];
+    size_t given = 0u;
+    for (unsigned i = 0u; i < 60u; i++) {
+        if (!raw_pdp_send(&r, &pa, MAC_B, 0x5000u, block, sizeof block)) break;
+        given += NK_RELAY_PDP_HEADER_SIZE + sizeof block;
+    }
+    rig_spin(&r, 50u);
+    const size_t arrived = t_waiting(pb.fd), told = t_waiting(b.fd);
+    CHECK(arrived < given / 2u, "offline, slow reader: much of it waits on the host's side (%u of %u arrived)",
+          (unsigned)arrived, (unsigned)given);
+    nk_offline_force_for_test(true);
+    nk_lan_host_stop(r.h);
+    r.h = NULL;
+    size_t got = 0u;
+    int closed = 0;
+    for (int i = 0; i < 600 && !closed; i++) {
+        static char bytes[65536];
+        const long n = (long)recv(pb.fd, bytes, sizeof bytes, 0);
+        if (n > 0) got += (size_t)n;
+        else if (n == 0 || !t_would_block()) closed = 1;
+        else test_sleep_ms(1u);
+    }
+    nk_offline_force_for_test(false);
+    CHECK(closed, "offline, slow reader: its connection ends");
+    CHECK(got <= arrived, "offline, slow reader: %u bytes went out after the switch",
+          (unsigned)(got > arrived ? got - arrived : 0u));
+    CHECK(t_waiting(b.fd) <= told, "offline, slow reader: the lobby says nothing more");
+    raw_close(&pa);
+    raw_close(&pb);
+    raw_close(&a);
+    raw_close(&b);
+    rig_stop(&r);
 }
 
 /* One player connects from one port to three listeners: these are three sockets, and none replaces
@@ -3159,6 +3217,7 @@ int main(void) {
     test_back_with_a_short_socket();
     test_a_waiting_login_is_no_flood();
     test_go_offline_ends_at_once();
+    test_go_offline_drops_what_waits();
     test_one_port_to_three_listeners();
     test_reopened_socket_order();
     test_leaving_is_bounded();

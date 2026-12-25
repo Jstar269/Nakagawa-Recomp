@@ -500,6 +500,16 @@ static void note_why(NkLanHost *h, int why, const char *what, uint32_t addr, uin
 
 /* ---- links --------------------------------------------------------------------------------- */
 
+/* Closes a player's connection. After a plain close the system goes on sending what it holds; while Go offline
+ * (#4959) is on it drops that and ends the connection with a reset. */
+static void link_close_sock(HostSock fd) {
+    if (fd != HOST_BAD_SOCK && nk_offline()) {
+        const struct linger drop = {1, 0};
+        (void)setsockopt(fd, SOL_SOCKET, SO_LINGER, (const char *)&drop, sizeof drop);
+    }
+    host_close_sock(fd);
+}
+
 static void link_init(Link *l, HostSock fd, uint32_t addr, uint16_t port, uint64_t now,
                       uint8_t *rx, size_t rx_cap, size_t tx_limit) {
     memset(l, 0, sizeof *l);
@@ -516,7 +526,7 @@ static void link_init(Link *l, HostSock fd, uint32_t addr, uint16_t port, uint64
 }
 
 static void link_free(Link *l, bool rx_owned) {
-    host_close_sock(l->fd);
+    link_close_sock(l->fd);
     l->fd = HOST_BAD_SOCK;
     if (rx_owned) free(l->rx);
     free(l->tx);
@@ -551,7 +561,7 @@ static bool ending_step(Ending *e, uint64_t now) {
 }
 
 static void ending_free(Ending *e) {
-    host_close_sock(e->fd);
+    link_close_sock(e->fd);
     free(e->tx);
     memset(e, 0, sizeof *e);
 }
@@ -1813,7 +1823,7 @@ void nk_lan_host_stop(NkLanHost *h) {
 }
 
 void nk_lan_host_pump(NkLanHost *h) {
-    if (!h) return;
+    if (!h || nk_offline()) return;   /* Go offline (#4959): nothing is relayed; nk_lan_host_stop follows */
     const uint64_t real = host_now_ms();
     uint64_t step = real >= h->last_real_ms ? real - h->last_real_ms : 0u;
     if (step > LAN_HOST_CLOCK_STEP_MS) step = LAN_HOST_CLOCK_STEP_MS;

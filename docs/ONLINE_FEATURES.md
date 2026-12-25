@@ -86,7 +86,8 @@ nothing in the launcher or in a game connects, listens or sends, on the internet
 - **Under way.** A request that is open is ended, and a build tools download stops. An unpack or an install that needs
   no connection goes on.
 - **A running game** gets the file's name in `SR_OFFLINE_FILE`. Once it has seen the file it leaves ad hoc play, closes a
-  room it hosts and connects to nothing until it ends, also when the switch goes off meanwhile. The pause looks
+  room it hosts and connects to nothing until it ends, also when the switch goes off meanwhile. What still waits to
+  be sent is dropped, in the game and in the system: a login, a player's data, a room's last words. The pause looks
   for the file too, so a paused game leaves as well.
 - **On Android** a game that is not on the screen stands still, its pause included. It leaves when you go back to it,
   and the row says so.

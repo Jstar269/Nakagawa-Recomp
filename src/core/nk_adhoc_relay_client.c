@@ -338,8 +338,14 @@ static bool err_would_block(int err) {
 #endif
 }
 
+/* After a plain close the system goes on sending what it holds, megabytes when the server reads slowly.
+ * While Go offline (#4959) is on it drops that and ends the connection with a reset. */
 static void sock_close_fd(NkSockFd fd) {
     if (fd == NK_INVALID_SOCK) return;
+    if (nk_offline()) {
+        const struct linger drop = {1, 0};
+        (void)setsockopt(fd, SOL_SOCKET, SO_LINGER, (const char *)&drop, sizeof drop);
+    }
 #ifdef _WIN32
     closesocket(fd);
 #else
@@ -506,7 +512,16 @@ static void chan_poll_connect(TcpChan *ch) {
     }
 }
 
+/* Everything this client sends goes through here. With Go offline (#4959) on, nothing more does: what waits
+ * goes, a login or a closed socket's last bytes too, and the connection ends at once. */
 static void chan_flush_tx(TcpChan *ch) {
+    if (ch->fd != NK_INVALID_SOCK && nk_offline()) {
+        sock_close_fd(ch->fd);
+        ch->fd = NK_INVALID_SOCK;
+        ch->tx_len = 0u;
+        ch->dead = 1;
+        return;
+    }
     chan_poll_connect(ch);
     if (!ch->connected || ch->dead || ch->fd == NK_INVALID_SOCK) return;
     while (ch->tx_len > 0u) {
