@@ -10254,7 +10254,7 @@ class NativePlayerUiTests(unittest.TestCase):
             # Turned off, About's news and RetroAchievements' stored sign-in go on by themselves.
             run = self.next_ui_run("online-settings", switch("KEY_ESCAPE", "WAIT_VIEW=settings,5000") + about,
                                    settings=offline, env_extra=env, **self.TALL)
-            before, _, after = str(run["stdout"]).partition("DOWNLOAD COVER ART: ON")
+            before, _, after = str(run["stdout"]).rpartition("DOWNLOAD COVER ART: OFFLINE")
             self.assertEqual(self.ONLINE_REQUEST.findall(before), [])
             self.assertLessEqual({"news_get", "ach_credential"}, set(self.ONLINE_REQUEST.findall(after)))
             saved = run["settings"]

@@ -2190,7 +2190,8 @@ required.
 
 Nakagawa works offline. The player and the runtime make no network connection unless you
 agree to one, and ordinary single-player play reaches no host. Every connection the player or
-runtime can make is listed below, and each is opt-in and off by default.
+runtime can make is listed below, and each is opt-in and off by default. **Go offline** (Settings > Online and
+developer) stops all of them at once and keeps your choices ([details](ONLINE_FEATURES.md#go-offline)).
 
 | What | Host | When | Controlled by |
 | --- | --- | --- | --- |
@@ -2433,7 +2434,8 @@ There is no telemetry or crash upload. The `network_mode` entry in
 `settings.json` is reserved and always reads `"offline"`; a build treats any other value as
 offline. `tools/test_prereq_fetcher.py` fails if shipped code outside the explicit egress allowlist
 (`package_builder.c`, `prereq_fetcher.py`, opt-in `nk_adhoc_relay_client.c` and the other modules it
-names) uses a network API, if a pinned download, update check, cover art host, shipped relay preset or
+names) uses a network API, if a place that opens a connection does not ask `nk_offline()` first (Go offline), if a
+pinned download, update check, cover art host, shipped relay preset or
 other opt-in feature names a host or port not listed in this section, or if new code calls the native
 download transport without adding its own documented opt-in.
 
@@ -2453,7 +2455,8 @@ feature, each of which needs its own maintainer decision. A host that an approve
 added without a separate decision when all of this holds: it is contacted only after that feature's opt-in; it
 receives nothing beyond what the feature's consent text names; and the pull request names the host and lists it
 in the feature's public issue, its consent text, `docs/SETUP.md` Network use and the allowlist test
-`tools/test_prereq_fetcher.py`. A first-run question may offer a documented opt-in feature: nothing connects
+`tools/test_prereq_fetcher.py`. Whatever opens the connection asks `nk_offline()` first, so that **Go offline** stops
+it too. A first-run question may offer a documented opt-in feature: nothing connects
 before the player answers, and no answer means off. Each feature's public issue must name its hosts, payload,
 consent and data boundaries; before it ships it is off by default, listed in `docs/SETUP.md` Network use and in
 the allowlist test. Anything outside this checklist needs a maintainer decision.

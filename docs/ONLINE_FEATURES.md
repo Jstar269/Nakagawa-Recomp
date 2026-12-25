@@ -61,8 +61,27 @@ A stored `online_reports: true` is not consent either. No build sends reports, a
 ship, only the choice made then turns them on.
 
 The `online_mode` setting that earlier versions stored is gone (#4834): it gated nothing, a settings file that
-still has the key loads without error, the key is ignored, and the next save leaves it out. A single switch that
-turns every online feature off is proposed in #4959.
+still has the key loads without error, the key is ignored, and the next save leaves it out. **Go offline** turns nothing
+on either: it is the one switch that stops everything.
+
+### Go offline
+
+The page's first row ([#4959](https://github.com/Jstar269/nakagawa-recomp/issues/4959)), off by default. While it is on,
+nothing in the launcher or in a game connects, listens or sends, on the internet, on the home network or to Discord.
+
+- **Choices stay.** It changes no other setting. The other rows say "Offline" while it is on, and turning it off brings
+  back exactly what was chosen before.
+- **One check.** Every place that opens a connection calls `nk_offline()` (`src/core/nk_shared_helpers.h`) itself, in the
+  same function. `tools/test_prereq_fetcher.py` (`TestGoOffline`) fails for a new one that does not.
+- **Under way.** A request that is open is ended, and a build tools download stops. An unpack or an install that needs
+  no connection goes on.
+- **A running game.** It is told to leave ad hoc play and connects to nothing until it is started again, also when the
+  switch goes off meanwhile. A paused game leaves when it goes on. If it can't be told, the row says so.
+- **A game started while it is on** gets `SR_OFFLINE=1` and no ad hoc server.
+- **Links** open in your browser, which is not Nakagawa's connection. They still work.
+- **Setting.** `go_offline` in `settings.json`; a value that is not true or false counts as on. It does not use the
+  reserved `network_mode`: every settings file already holds `"offline"` there, so all players would have been taken
+  offline.
 
 ## Update check
 

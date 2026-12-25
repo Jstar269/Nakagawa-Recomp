@@ -8251,8 +8251,8 @@ static void player_go_offline(PlayerRun *run, bool on) {
     if (!on) {
         if (!run->achievements) {
             /* It started offline. A UI regression run signs in only from its own files. */
-            if (run->interactive_window && (!player_ui_test_active(&run->ui_test) ||
-                                            player_ui_test_achievements_from_files())) {
+            if (player_ui_test_active(&run->ui_test) ? player_ui_test_achievements_from_files()
+                                                     : run->interactive_window) {
                 player_achievements_start(run);
             }
         } else if (app->settings.achievements_enabled) {
