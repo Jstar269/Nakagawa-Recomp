@@ -5228,6 +5228,8 @@ class PspDmacProbeTests(unittest.TestCase):
             {
                 # Captured only: the runner classified its envelope as not acceptance-eligible.
                 "PSP-TEARDOWN-001",
+                # 2026-12-25: complete, but its boot number and runner verdict are not entered yet (#5651).
+                "PSP-SAS-005",
                 # b5d6fc5b, 2026-10-15: an incomplete NULL-pointer stream. (The pool-bounds
                 # capture of the same day belongs to a revision since replaced and measured.)
                 "PSP-HLE-NULL-OUT-001",
@@ -23508,7 +23510,7 @@ class Record20261015Tests(unittest.TestCase):
             ("hle-savedata-nodata", "PSP-HLE-SAVEDATA-NODATA-001", "CAPTURED"),
             ("sas-adsr", "PSP-SAS-002", "MEASURED"),
             ("sas-mix", "PSP-SAS-003", "MEASURED"),
-            ("sas-key", "PSP-SAS-005", "NOT_RUN"),
+            ("sas-key", "PSP-SAS-005", "CAPTURED"),
             ("vcodec-words", "PSP-VCODEC-001", "NOT_RUN"),
             ("hle-utility-dialogs", "PSP-HLE-UTILITY-DIALOG-001", "NOT_RUN"),
             ("hle-utility-netconf-sharing", "PSP-HLE-UTILITY-DIALOG-002", "CAPTURED"),
@@ -23643,6 +23645,21 @@ class Record20261015Tests(unittest.TestCase):
         for term in ("0x80420018", "0x80000004", "boot 147", "boot 191", "That rerun ran on 2026-11-12"):
             self.assertIn(term, section)
         self.assertNotIn("no such rerun has been made", section)
+
+    def test_the_sas_key_run_is_captured_and_names_what_it_leaves_open(self) -> None:
+        # #5651: the values are published; without a boot number and a runner verdict the row is not MEASURED.
+        row = self.rows["PSP-SAS-005"]
+        self.assertEqual(row["hardware_evidence"], "CAPTURED")
+        self.assertNotIn("measurement_note", row)
+        section = self.doc.split("### PSP-SAS-005 capture 2026-12-25", 1)[1].split("\n### ", 1)[0]
+        for term in ("972c8d53f", "ARK 5.3.1", "0x06fe", "0x80420016"):
+            self.assertIn(term, row["evidence_note"])
+            self.assertIn(term, section)
+        for term in ("0000 0000 0000 107b 10fb 117b 11fb 127b", "f901", "**Open:**", "Not entered here yet",
+                     "The smallest further run"):
+            self.assertIn(term, section)
+        cells = [line for line in section.splitlines() if line.startswith("| `")]
+        self.assertEqual([line.split("`")[1] for line in cells], list(parse_golden.SAS_KEY_CELLS))
 
     def test_the_owner_reads_of_2026_11_12_keep_their_evidence_classes(self) -> None:
         # hle-std-handles: the game-context launch (boot 200) adds to the XMB measurement (boot 135).

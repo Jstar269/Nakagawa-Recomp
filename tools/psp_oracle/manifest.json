@@ -8651,8 +8651,8 @@
     {
       "id": "PSP-SAS-005",
       "status": "implemented",
-      "hardware_evidence": "NOT_RUN",
-      "evidence_note": "Built as case 218: four cells that set a voice's sound while its key is down. No hardware run is cited.",
+      "hardware_evidence": "CAPTURED",
+      "evidence_note": "Built as case 218: four cells that set a voice's sound while its key is down. Captured by the 2026-12-25 PSP-3000 run of commit 972c8d53f, custom firmware ARK 5.3.1 (operator-declared): complete, 13 of 13 records. The boot number, the launch context, the PSPLink version and the runner's acceptance verdict are not entered yet, so no cell is MEASURED here. A VAG set over a playing VAG: the end flag stays 0xfffffffe, the second key-on returns 0x80420016 and all 64 samples recorded are 0x06fe, the first sound's level; whether that sound plays on or its last sample is held is open. A PCM sound set over a playing VAG: silence, the key is up, and the second key-on plays the PCM from its start. A VAG set on a voice keyed on without a sound: with no grain in between it starts by itself after 33 zeros and the key stays down; after two grains it is silent and the key is up. The values are in docs/HARDWARE_ORACLE.md under PSP-SAS-005.",
       "group": "audio",
       "source": "tests/fixtures/psp_oracle/probe.c",
       "prx": "nakagawa_psp_oracle.prx",
