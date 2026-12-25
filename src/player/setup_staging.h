@@ -198,6 +198,9 @@ typedef struct {
     /* For an inbox of its own (fonts, program files): process exactly this file
      * under the import lock, then remove the temporary copy unless it was moved. */
     bool (*consume)(void *ctx, const char *path, const char *name, char *error, size_t error_size);
+    /* consume's answer stands when the temporary copy cannot be deleted: that is only logged, and
+     * the next import into the folder sweeps it. Without this the import fails. */
+    bool copy_may_stay;
     void *callback_ctx;
 } PlayerStageImportOptions;
 

@@ -584,6 +584,16 @@ the real file size with overflow-safe arithmetic before it reserves memory or wr
 `.unpack` folder inside the inbox while checking each entry's SHA-256, asks the inbox's own reader whether both
 records are there, and only then moves the two folders into place (a folder already there for that disc is
 replaced, and put back if anything fails). A file that fails any check adds nothing and leaves nothing behind.
+If the app is killed while it unpacks, the next start removes the `.unpack` folder.
+
+A copy the app unpacked this way is its own: `unpacked-packages/<DISC_ID>.json` in the inbox holds the SHA-256 of
+its completion record. When **Import and play** or **Replace and play** has checked that build and put it in place,
+the app removes the game's two folders from the inbox, so the game is not stored twice
+([#4577](https://github.com/Jstar269/nakagawa-recomp/issues/4577)). It removes nothing when the record is missing or
+names another build, as for folders copied there by `adb` or a file manager, or when a folder holds a link or
+anything that is not on the package's own list; the whole copy then stays. If a file is added while the folders
+are being removed and they cannot be put back, the copy moves to `kept/` in the inbox, which the app never clears,
+and the log names the folder.
 
 #### Build the package on the PC (Experimental)
 
@@ -726,14 +736,22 @@ not confirm" notice, which offers nothing.
   install a package: `imported-packages/<DISC>.json` in the player's data folder holds the SHA-256 of the
   package's completion record, and **Remove from library** deletes it with the installed build. Nothing else
   reads it, and a package imported before the record existed gets the other notices instead
-  ([#4942](https://github.com/Jstar269/nakagawa-recomp/issues/4942)).
+  ([#4942](https://github.com/Jstar269/nakagawa-recomp/issues/4942)). The page says the same of a recorded copy
+  that this version of the app refuses, for example after an app update, while the installed build passes its
+  checks ([#5423](https://github.com/Jstar269/nakagawa-recomp/issues/5423)).
+- **The build is already installed.** Only right after a file was chosen that holds the installed build
+  ([#5532](https://github.com/Jstar269/nakagawa-recomp/issues/5532)). The line goes with the next action or when
+  the page changes; a copy of the installed build found in the inbox at any other time does not bring it up.
+- **The space a copy takes.** For an older build as above, and for a copy of the installed build itself, the page
+  says how much space the copy takes and that it can be deleted. The app does not delete it: a person put it there,
+  or it came from a file chosen again after it was installed.
 - **A build is waiting, but it cannot replace the installed one from here.** Either its record of your disc
   does not match the one the app keeps, even only in formatting (Import keeps the record already in the app),
   or another library entry uses the same disc ID, in this app's library or in the library file the check
   reads (the two entries share the package). Nothing is offered.
 - **Some files are missing or still changing.** The copy is incomplete or still arriving. The page looks again
   every two seconds while it is open.
-- **It cannot be used.** The copy did not change while it was checked but fails the checks: it may be damaged
+- **It cannot be used.** The import record does not name the copy. It did not change while it was checked but fails the checks: it may be damaged
   or cut short, made from a different dump of the disc, built for another device, or built by a different
   Nakagawa version. Copy it again, or build it again on the PC from this disc with the matching version.
 - **The app could not confirm that it can replace the installed build.** Nothing is offered, and a second
@@ -766,9 +784,9 @@ build is in place, and the game is not started. The button is not shown while a 
 app is killed between the two moves, the game has no installed build and the old one stays in the private staging
 folder. The next start of the app moves an old build back when its game has no installed one, and removes the staging
 folders that killed imports left. Until then the page offers **Import and play** again. Saves, the library entry, an
-experimental game's profile and the disc's identity record are untouched, and the inbox keeps its copy. A refusal before
-the swap (no build in the inbox, or one that can't be copied or staged) has its own sentence, which says that the
-installed build was kept.
+experimental game's profile and the disc's identity record are untouched. The inbox keeps its copy unless the app
+unpacked it from an exported file ([above](#the-exported-file)). A refusal before the swap (no build in the inbox, or one
+that can't be copied or staged) has its own sentence, which says that the installed build was kept.
 
 A build on the device also needs a C compiler, GNU Make and CPython in the APK. Android lets an
 app run only the programs it ships in its native library folder, so those would ship there as

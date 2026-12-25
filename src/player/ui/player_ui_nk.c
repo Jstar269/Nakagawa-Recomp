@@ -139,6 +139,7 @@ typedef struct PlayerUiInboxJob {
     NkInboxCopy copy;
     NkAndroidInboxReport previous;
     NkAndroidInboxReport report;
+    unsigned file_serial;      /* the exported files unpacked before this check started */
 } PlayerUiInboxJob;
 
 struct PlayerUiNk {
@@ -160,6 +161,7 @@ struct PlayerUiNk {
         bool checked_this_visit;      /* a check started on this title-page visit finished */
         bool visit;                   /* the title page is open */
         unsigned file_serial;         /* the exported-file jobs this page already looked after */
+        unsigned report_file_serial;  /* `report`'s job's file_serial */
         uint64_t next_ms;             /* when to look at the inbox again */
         bool unreadable_logged;       /* the log has said that the inbox can't be read */
     } inbox_check;
@@ -4831,6 +4833,7 @@ void player_ui_nk_update_inbox(PlayerUiNk *player, const PlayerApp *app) {
             player->inbox_check.game = job->game;
             player->inbox_check.report = job->report;
             player->inbox_check.copy = job->copy;
+            player->inbox_check.report_file_serial = job->file_serial;
             player->inbox_check.report_valid = true;
             player->inbox_check.checked_this_visit = true;
             player_ui_nk_request_present(player);
@@ -4858,6 +4861,7 @@ void player_ui_nk_update_inbox(PlayerUiNk *player, const PlayerApp *app) {
         return;
     }
     job->game = *game;
+    job->file_serial = app->android_file.finished_serial;
     job->inbox = nk_platform_android_package_inbox();
     if (same) job->previous = player->inbox_check.report;
     if (!job->inbox || !player_app_data_root(app, job->root, sizeof(job->root)) ||
@@ -6505,16 +6509,21 @@ bool player_ui_nk_render(PlayerUiNk *player, PlayerApp *app,
                         model.android_file_working = NK_UI_STR(TITLE_ANDROID_FILE_WORKING);
                     }
                 }
+                model.android_file_busy = app->android_file.busy && model.android_file_working == NULL;
             }
-            PlayerAndroidInboxNotice inbox_notice;
+            static PlayerAndroidInboxNotice inbox_notice; /* the model points at its space line */
+            NkAndroidInboxReport inbox_report = player->inbox_check.report;
+            inbox_report.just_added = player_app_android_file_just_added(
+                app, game, player->inbox_check.report_file_serial);
             if (player->inbox_check.checked_this_visit &&
                 player_android_inbox_notice(
-                    &player->inbox_check.game, game, &player->inbox_check.report,
+                    &player->inbox_check.game, game, &inbox_report,
                     player_app_count_games_with_disc_id(app, game->disc_id) > 1,
                     &inbox_notice)) {
                 model.android_inbox_state = inbox_notice.state;
                 model.android_inbox_plays = inbox_notice.plays;
                 model.android_inbox_reason = inbox_notice.reason;
+                model.android_inbox_space = inbox_notice.space[0] ? inbox_notice.space : NULL;
                 /* Not while a game runs or starts: the launch would be dropped. Not while a file
                    is being added for this game: it takes the place of the build shown here. */
                 if (player_app_can_replace_and_play(app, index) && model.android_file_working == NULL)

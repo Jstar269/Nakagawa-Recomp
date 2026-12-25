@@ -2506,7 +2506,10 @@ bool player_stage_import_stream_verified(PlayerStageReadFn read_fn, void *read_c
             consumed = options->consume(options->callback_ctx, final, filename, error, error_size);
             bool removed = nk_platform_path_missing(final) || nk_remove_utf8(final) == 0;
             bool synced = nk_platform_sync_dir(dest_dir);
-            if (!removed || !synced) {
+            if ((!removed || !synced) && options->copy_may_stay) {
+                fprintf(stderr, "[PLAYER] A temporary import copy could not be cleared; the next "
+                                "import clears it.\n");
+            } else if (!removed || !synced) {
                 stage_import_refuse(error, error_size, "Nakagawa could not clear its temporary copy.");
                 consumed = false;
             }

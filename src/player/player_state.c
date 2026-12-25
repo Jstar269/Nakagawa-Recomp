@@ -9291,9 +9291,12 @@ bool player_android_inbox_library_path(const PlayerApp *app, char *out, size_t o
 }
 
 bool player_android_inbox_pending(NkAndroidInboxReport *report) {
+    /* What the copy took, and that it can be deleted, may no longer hold either. */
+    const bool space = report->inbox_bytes != 0u;
+    report->inbox_bytes = 0u;
     if (!report->inbox_imported && !player_android_inbox_offers(report) &&
         report->result != NK_ANDROID_INBOX_BLOCKED &&
-        report->result != NK_ANDROID_INBOX_UNUSABLE) return false;
+        report->result != NK_ANDROID_INBOX_UNUSABLE) return space;
     report->result = NK_ANDROID_INBOX_UNKNOWN;
     report->doubt = NK_ANDROID_INBOX_DOUBT_READ;
     report->installed_plays = false;
@@ -9324,15 +9327,25 @@ bool player_android_inbox_notice(const GameRecord *checked, const GameRecord *sh
     /* A folder that can't be read shows no build, so the page claims none (#5902). The log
        names it (player_ui_nk_update_inbox). */
     if (report->result == NK_ANDROID_INBOX_UNREADABLE) return false;
+    if (report->inbox_bytes && report->installed_plays) {
+        char size[32];
+        nk_shared_format_size(size, sizeof(size), report->inbox_bytes);
+        snprintf(out->space, sizeof(out->space), NK_UI_STR(TITLE_INBOX_SPACE), size);
+    }
     /* The inbox copy is the build Import or Replace installed before, and the installed build
        that plays has replaced it (#4942): it is older and not needed. One line, and no offer of
-       Replace and play, which would switch back to it. The comparison sets this only for a
-       DIFFERENT result. */
+       Replace and play, which would switch back to it. The comparison sets this for a DIFFERENT
+       result, and for a copy this app now refuses (#5423), which no longer reads as damaged. */
     if (report->inbox_imported && report->installed_plays) {
         out->state = NK_UI_STR(TITLE_INBOX_IMPORTED);
         return true;
     }
-    if (report->result == NK_ANDROID_INBOX_SAME && !player_android_inbox_offers(report)) return false;
+    /* The installed build itself: nothing to offer, only what its copy takes and, right after the
+       user chose its file, that it is installed (#5532). */
+    if (report->result == NK_ANDROID_INBOX_SAME && !player_android_inbox_offers(report)) {
+        if (report->just_added) out->state = NK_UI_STR(TITLE_INBOX_INSTALLED);
+        return out->state || out->space[0];
+    }
     switch (report->result) {
     case NK_ANDROID_INBOX_SAME:
     case NK_ANDROID_INBOX_DIFFERENT:
@@ -16727,6 +16740,7 @@ void player_app_android_file_end(PlayerApp *app, bool unpacked) {
            about another game stays (#5923). */
         if (strcmp(app->add_build_ask.game.disc_id, app->android_file.disc_id) == 0)
             app->add_build_ask.visible = false;
+        app->android_file.note = true;
     }
 }
 
@@ -16734,6 +16748,22 @@ void player_app_android_file_remember_yes(PlayerApp *app, const char *stamp) {
     if (!stamp[0]) return;
     snprintf(app->android_file.yes[app->android_file.yes_next++ % PLAYER_ANDROID_FILE_YES_MAX],
              sizeof(app->android_file.yes[0]), "%s", stamp);
+}
+
+void player_app_android_file_page(PlayerApp *app, unsigned nav_serial) {
+    if (app->android_file.page == nav_serial) return;
+    app->android_file.page = nav_serial;
+    app->android_file.note = false;
+}
+
+void player_app_android_file_note_end(PlayerApp *app) {
+    app->android_file.note = false;
+}
+
+bool player_app_android_file_just_added(const PlayerApp *app, const GameRecord *game,
+                                        unsigned checked_serial) {
+    return app->android_file.note && checked_serial == app->android_file.finished_serial &&
+           strcmp(app->android_file.disc_id, game->disc_id) == 0;
 }
 
 /* The copy's callbacks get this, which forwards to the job's. */
@@ -16799,6 +16829,7 @@ bool player_android_file_run(const PlayerAndroidFileJob *job, char *error, size_
         .cancelled = android_file_cancelled,
         .progress = android_file_progress,
         .consume = android_file_consume,
+        .copy_may_stay = true, /* what was unpacked is in the inbox either way (#5085) */
         .callback_ctx = &ctx,
     };
     const bool ok = job->copy(job->source, job->dest_dir, &options, error, error_size);
