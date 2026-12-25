@@ -34314,16 +34314,24 @@ static void test_can_not_wait_semantics(void) {
     uint32_t token;
 
     /* ---- 1. dispatch-disabled alone rejects, with interrupts still enabled --- */
-    for (int i = 0; i < 2; i++) {
-        const uint32_t nid = i ? NID_CNW_DELAY_THREAD_CB : NID_CNW_DELAY_THREAD;
-        const char *who = i ? "sceKernelDelayThreadCB" : "sceKernelDelayThread";
+    static const struct { uint32_t nid, a0; const char *who; } delays[] = {
+        { NID_CNW_DELAY_THREAD, 200u, "sceKernelDelayThread" },
+        { NID_CNW_DELAY_THREAD_CB, 200u, "sceKernelDelayThreadCB" },
+        { NID_SCE_KERNEL_DELAY_SYSCLOCK_THREAD, TEST_SYSCLOCK_DELAY_ADDR, "sceKernelDelaySysClockThread" },
+        { NID_SCE_KERNEL_DELAY_SYSCLOCK_THREAD_CB, TEST_SYSCLOCK_DELAY_ADDR, "sceKernelDelaySysClockThreadCB" },
+    };
+    for (size_t i = 0; i < sizeof(delays) / sizeof(delays[0]); i++) {
+        const uint32_t nid = delays[i].nid;
+        const char *who = delays[i].who;
         TCB *self = cnw_begin(0, &token);
         expect(sched_interrupts_enabled(),
                "dispatch-disabled leg leaves CPU interrupts ENABLED");
         expect(!sched_dispatch_enabled(), "dispatch is suspended");
 
         memset(&cpu, 0, sizeof cpu);
-        cpu.r[4] = 200u;
+        cpu.r[4] = delays[i].a0;
+        MEM_W32(TEST_SYSCLOCK_DELAY_ADDR, 200u);
+        MEM_W32(TEST_SYSCLOCK_DELAY_ADDR + 4u, 0u);
         uint32_t rc = sr_syscall(&cpu, nid);
 
         char msg[192];
@@ -34335,6 +34343,12 @@ static void test_can_not_wait_semantics(void) {
         expect(self->state == TH_RUNNING, msg);
         snprintf(msg, sizeof msg, "%s: rejected call armed no wake deadline", who);
         expect(self->wake == (uint64_t)-1, msg);
+        if (delays[i].a0 == TEST_SYSCLOCK_DELAY_ADDR) {
+            /* Which refusal wins for a NULL clock is this runtime's order, not measured. */
+            memset(&cpu, 0, sizeof cpu);
+            snprintf(msg, sizeof msg, "%s checks the context before a NULL clock pointer", who);
+            expect(sr_syscall(&cpu, nid) == CNW_ERR, msg);
+        }
         cnw_end(0, token);
     }
 
@@ -36549,8 +36563,9 @@ static void test_lwmutex_delete_schedules_released_waiter(int waiter_priority) {
 }
 
 /* ---- LockLwMutexCB runs the thread's callbacks while it waits ----------------------
- * PPSSPP-derived, not PSP-measured: a callback pending when the lock would block runs
- * before the block, the wait is callback-capable, and the lock is still granted after.
+ * PSPAutotests tests/threads/lwmutex/callbacks.expected (e37443a6, recorded on a PSP): a
+ * callback pending when the lock would block runs before the block, and the lock is still
+ * granted after. That the wait is marked callback-capable is this runtime's own state.
  * MUTANT: route h_LockLwMutexCB through the plain wait -- the callback never runs and the
  * wait is not marked callback-capable. */
 #define RV_CB_ENTRY 0x089b8000u
@@ -39794,6 +39809,21 @@ static void test_refer_run_and_callback_status_check_their_span(void) {
     expect(sr_hle_test_refer_callback_status(&cpu) == 0u && MEM_R32(CB_INFO) == 56u &&
                memcmp((const void *)SR_HOST(CB_INFO + 4u), "span-callback", 14u) == 0,
            "ReferCallbackStatus fills a mapped 56-byte record");
+    /* PSPAutotests tests/threads/callbacks/refer.expected (e37443a6, recorded on a PSP): a size
+     * word of 0 leaves the record alone, every other one gets the 56-byte record, and both answer
+     * 0; NULL, invalid and deleted ids answer 0x800201A1. */
+    static const uint32_t cb_sizes[] = { 0u, 1u, 2u, 4u, 8u, 0x2cu, 0x34u, 0x3cu, 0x400u, 0x80000001u, 0xffffffffu };
+    for (size_t i = 0; i < sizeof(cb_sizes) / sizeof(cb_sizes[0]); i++) {
+        memset((void *)SR_HOST(CB_INFO), 0xa5, 64u);
+        MEM_W32(CB_INFO, cb_sizes[i]);
+        cpu.r[4] = cb;
+        cpu.r[5] = CB_INFO;
+        expect(sr_hle_test_refer_callback_status(&cpu) == 0u &&
+                   MEM_R32(CB_INFO) == (cb_sizes[i] ? 56u : 0u) &&
+                   MEM_R32(CB_INFO + 36u) == (cb_sizes[i] ? self->uid : 0xa5a5a5a5u) &&
+                   MEM_R32(CB_INFO + 56u) == 0xa5a5a5a5u,
+               "ReferCallbackStatus writes the recorded sizes (refer.expected Sizes)");
+    }
     memset((void *)SR_HOST(CB_EDGE), 0xa5, 0x20u);
     MEM_W32(CB_EDGE, 56u);
     memset(&cpu, 0, sizeof cpu);
@@ -39808,6 +39838,13 @@ static void test_refer_run_and_callback_status_check_their_span(void) {
     expect(sr_hle_test_refer_callback_status(&cpu) == TEST_ILLEGAL_ADDR,
            "ReferCallbackStatus answers ILLEGAL_ADDR for an unmapped info pointer");
     (void)b1_call(0xedba5844u, cb, 0u, 0u, 0u);
+    const uint32_t bad_cbs[] = { 0u, 0xdeadbeefu, cb };
+    for (size_t i = 0; i < sizeof(bad_cbs) / sizeof(bad_cbs[0]); i++) {
+        cpu.r[4] = bad_cbs[i];
+        cpu.r[5] = CB_INFO;
+        expect(sr_hle_test_refer_callback_status(&cpu) == 0x800201a1u,
+               "ReferCallbackStatus refuses NULL, invalid and deleted ids (refer.expected Objects)");
+    }
     s_cur = -1;
 }
 
@@ -54914,7 +54951,9 @@ static void test_atrac_set_entry_points_1379(void) {
  * check the OMA/AA3 header and fail closed for a well-formed one (the AA3
  * container is not modelled). sceAtracReinit(at3Count, at3plusCount) ignored
  * its counts; it now reserves ID slots per codec. Error codes and the Reinit
- * budget come from the public PPSSPP reference and are not measured on a PSP. */
+ * budget come from the public PPSSPP reference. The NO_MEMORY pinned here is this
+ * runtime's answer: PSPAutotests tests/audio/atrac/ids.expected (e37443a6, recorded
+ * on a PSP) has 0x80000022 beyond the budget (#2807). */
 #define NID_SCE_ATRAC_SET_AA3_DATA_AND_GET_ID             0x5622b7c1u
 #define NID_SCE_ATRAC_SET_AA3_HALFWAY_BUFFER_AND_GET_ID   0x5dd66588u
 #define AT1379_NID_REINIT          0x132f1ecau
@@ -55890,6 +55929,7 @@ static void test_impose_language_mode_pair(void) {
 #define NID_SAS_SET_NOISE      0xb7660a23u
 #define NID_SAS_REV_TYPE       0x33d4ab37u
 #define NID_SAS_REV_EVOL       0xd5a229c9u
+#define NID_SAS_REV_PARAM      0x267a6dd2u
 #define NID_SAS_REV_VON        0xf983b186u
 #define SAS_ERROR_ADDRESS      0x80420005u
 #define SAS_ERROR_VOICE_INDEX  0x80420010u
@@ -57203,6 +57243,15 @@ static void test_sas_reverb_first_active_request(void) {
     reset_fixture(); sr_hle_init();
 
     sas_test_init(&cpu, core, 0);
+    /* PSPAutotests tests/audio/reverb/basic.expected (e37443a6, recorded on a PSP). It refuses
+     * 128 too, which this handler accepts, so 128 is left out here. */
+    static const uint32_t rev_param[][3] = {
+        { 0u, 0u, 0u }, { 127u, 0u, 0u }, { 0u, 127u, 0u }, { 0xffffffffu, 0u, 0x80420022u },
+        { 129u, 0u, 0x80420022u }, { 0u, 0xffffffffu, 0x80420021u }, { 0u, 129u, 0x80420021u },
+    };
+    for (size_t i = 0; i < sizeof(rev_param) / sizeof(rev_param[0]); i++)
+        sas_check_reverb_call(&cpu, core, NID_SAS_REV_PARAM, rev_param[i][0], rev_param[i][1], rev_param[i][2], 0,
+                              "SAS reverb: RevParam delay and feedback follow the recorded range");
     sas_check_reverb_call(&cpu, core, NID_SAS_REV_EVOL, 0, 1, 0, 0, "SAS reverb: type off stays quiet");
     sas_check_reverb_call(&cpu, core, NID_SAS_REV_TYPE, 9, 0, 0x80420020u, 0, "SAS reverb: invalid type rejected");
     sas_check_reverb_call(&cpu, core, NID_SAS_REV_TYPE, 0, 0, 0, 1, "SAS reverb: RevType activates right only");

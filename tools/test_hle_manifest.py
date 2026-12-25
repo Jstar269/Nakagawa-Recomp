@@ -929,11 +929,10 @@ class LiveManifestTests(unittest.TestCase):
         self.assertRegex(source, r"(?m)^#define MUTEX_INTR_ILLEGAL_CONTEXT[ \t]+0x80020064u$")
         self.assertRegex(source, r"(?m)^#define MUTEX_INTR_TRIALS[ \t]+20$")
         # sceKernelDeleteMutex is in the record's API list only as probe teardown: the probe
-        # discards every DeleteMutex result and no case deletes a mutex with a waiter, so it
-        # stays unreviewed.
-        self.assertNotIn("h_DeleteMutex", meta.HANDLER_METADATA)
+        # discards every DeleteMutex result and no case deletes a mutex with a waiter, so its
+        # status may not cite this record.
         self.assertEqual(self.regs[0xF8170FBE]["handler"], "h_DeleteMutex")
-        self.assertEqual(self.regs[0xF8170FBE]["status"], "unreviewed")
+        self.assertFalse(any("PSP-MUTEX-001" in item for item in meta.HANDLER_EVIDENCE["h_DeleteMutex"]))
 
     def test_measured_single_imports_are_partial_on_their_cells(self) -> None:
         """#2807: four single handlers are reviewed on the cells a MEASURED record publishes a result for."""
@@ -1112,17 +1111,21 @@ class LiveManifestTests(unittest.TestCase):
         # Listed by a MEASURED record but left unreviewed: the runtime's sceKernelTotalFreeMemSize
         # subtracts a 0x100 tail per partition block slot ever used, so where a call opens a new
         # slot it does not reproduce the published falls (0x200 for two 0x100 brackets, 0 at
-        # cleanup; h_CreateTlspl's limitation says so too), and the HARDWARE_ORACLE.md rows of
-        # PSP-DISPLAY-004 publish no sceDisplayGetCurrentHcount word.
+        # cleanup; h_CreateTlspl's limitation says so too).
         for nid, handler, name, record_id in (
             (0xF919F628, "h_TotalFreeMemSize", "sceKernelTotalFreeMemSize", "PSP-SAFE-SCALAR-001"),
-            (0x773DD3A3, "h_DisplayGetCurrentHcount", "sceDisplayGetCurrentHcount", "PSP-DISPLAY-004"),
         ):
             with self.subTest(left=handler):
                 self.assertIn(name, records[record_id]["apis"])
                 self.assertEqual(self.regs[nid]["handler"], handler)
                 self.assertEqual(self.regs[nid]["status"], "unreviewed")
                 self.assertNotIn(handler, meta.HANDLER_METADATA)
+
+        # The HARDWARE_ORACLE.md rows of PSP-DISPLAY-004 publish no sceDisplayGetCurrentHcount word,
+        # so its status rests on the PSPAutotests recording alone and says so.
+        self.assertIn("sceDisplayGetCurrentHcount", records["PSP-DISPLAY-004"]["apis"])
+        self.assertFalse(any("PSP-DISPLAY-004" in e for e in meta.HANDLER_EVIDENCE["h_DisplayGetCurrentHcount"]))
+        self.assertIn("publishes no line value", meta.HANDLER_LIMITATIONS["h_DisplayGetCurrentHcount"])
 
     def test_sce_atrac_get_channel_uses_the_canonical_nid(self) -> None:
         """Regression for the 0x31668bba -> 0x31668baa transcription fix."""
@@ -2195,16 +2198,150 @@ class LiveManifestTests(unittest.TestCase):
         self.assertNotIn(nid, meta.PROFILE_ZERO_UNREVIEWED_IMPORTS)
 
     def test_route_a_batches_eleven_and_twelve_leave_uncovered_contracts_unreviewed(self) -> None:
-        # The WritebackInvalidate range variant is not measured. It may not ride along with the
+        # The instruction-cache range call is not measured. It may not ride along with the
         # batches above.
         # AllocPartitionMemory left this list in the later #341 batch: its partition and type
         # refusals now follow partition.expected, and the NULL-name and placement divergences
         # are named in its partial limitation instead of keeping it unreviewed.
-        for nid, handler in ((0x34B9FA9E, "h_DcacheWritebackInvalidateRange"),):
+        for nid, handler in ((0xC2DF770E, "h_CacheInvalidateRangeOther"),):
             with self.subTest(handler=handler):
                 self.assertEqual(self.regs[nid]["handler"], handler)
                 self.assertEqual(self.regs[nid]["status"], "unreviewed")
                 self.assertNotIn(handler, meta.HANDLER_METADATA)
+
+    def test_every_unreviewed_handler_names_what_its_review_needs(self) -> None:
+        """#2807: a dedicated handler has a reviewed status, or a named reason it has none."""
+        handlers = {registration["handler"] for registration in self.regs.values()}
+        unreviewed = {
+            registration["handler"]
+            for registration in self.regs.values()
+            if registration["classification"] == "dedicated" and registration["status"] == "unreviewed"
+        }
+        self.assertEqual(unreviewed - set(meta.UNREVIEWED_REASONS), set())
+        self.assertEqual(set(meta.UNREVIEWED_REASONS) - handlers, set())
+        for handler, reason in meta.UNREVIEWED_REASONS.items():
+            with self.subTest(handler=handler):
+                self.assertGreater(len(reason.split()), 5)
+
+    def test_public_abi_evidence_is_never_passed_off_as_a_psp_result(self) -> None:
+        """#2807: a partial status with no PSP recording behind it says so in its limitation."""
+        sources = ("PSPAutotests", "docs/HARDWARE_ORACLE.md", "PSP-3000", "uOFW")
+        for handler, evidence in meta.HANDLER_EVIDENCE.items():
+            if meta.HANDLER_METADATA[handler]["status"] != "partial" or not any(
+                item.startswith("public ABI (PSPSDK") for item in evidence
+            ) or any(source in item for item in evidence for source in sources):
+                continue
+            with self.subTest(handler=handler):
+                self.assertRegex(
+                    meta.HANDLER_LIMITATIONS[handler],
+                    r"no PSP measurement|no recorded cell|nothing here is measured|not PSP-measured|[Uu]nmeasured|not (hardware[- ])?measured",
+                )
+
+    def test_recorded_differences_stay_named(self) -> None:
+        """#2807: where a PSP recording and the handler differ, the limitation gives both answers."""
+        differences = {
+            "h_StartModule": "0x800200D2",
+            "h_StopModule_Trace": "0x80020136",
+            "h_UnloadModule_Trace": "where the PSP measured the module's UID",
+            "h_GeGetCmd": "where the PSP recorded 0x80000102",
+            "h_AudioChangeChannelConfig": "where the PSP recorded 0x80260008",
+            "h_AudioChangeChannelVolume": "where the PSP recorded 0",
+            "h_SasSetOutputmode": "where the PSP recorded 0x80420003",
+            "h_SasSetKeyOff": "where the PSP recorded 0x80420016",
+            "h_MpegRingbufferDestruct": "where the PSP recorded them unchanged",
+            "h_DcacheWritebackInvalidateRange": "where the PSP recorded 0x80000104",
+            "h_AtracReinit": "0x80020190 here where the PSP recorded 0x80000022",
+            "h_ReceiveMsgPipeCB": "0x80000103 here where the PSP recorded 0x800200D3",
+            "h_SendMsgPipeCB": "0x80000103 here where the PSP recorded 0x800200D3",
+        }
+        for handler, needle in differences.items():
+            with self.subTest(handler=handler):
+                self.assertIn(needle, meta.HANDLER_LIMITATIONS[handler])
+
+    # Words an evidence line quotes that the handler itself does not return, each with where it
+    # comes from. An entry the check below no longer needs fails it.
+    EVIDENCE_WORDS_FROM_ELSEWHERE: ClassVar[dict[tuple[str, int], str]] = {
+        ("h_Mp3TermResource", 0x80671201): "a later sceMp3ReserveMp3Handle answers it",
+        ("h_MpegDelete", 0x80618009): "a later sceMpegRingbufferAvailableSize answers it",
+        ("h_SasSetPause", 0x80000000): "a pause value the recording passes in",
+        ("h_GetThreadIdSched", 0x800201A4): "sceKernelStartThread answers it for the returned id",
+        ("h_SleepThreadCB", 0x800201AA): "sceKernelReleaseWaitThread hands it to the sleeper",
+        ("h_WaitEventFlagCB", 0x800201A9): "sceKernelCancelEventFlag hands it to the waiter",
+        ("h_WaitSemaCB", 0x800201A9): "sceKernelCancelSema hands it to the waiter",
+        ("h_UmdWaitDriveStat", 0x800201A9): "sceUmdCancelWaitDriveStat hands it to the waiter",
+        ("h_UmdWaitDriveStatCB", 0x800201A9): "sceUmdCancelWaitDriveStat hands it to the waiter",
+    }
+
+    def test_evidence_result_codes_are_answered_or_named_as_a_difference(self) -> None:
+        """#2807: a code quoted as evidence is in the handler, or its limitation names it.
+
+        "In the handler" is its body and the functions it calls, two calls deep, with constants
+        resolved. That is a tripwire for a hidden difference, not a proof of when a code is returned.
+        """
+        code = re.compile(r"0x8[0-9A-Fa-f]{7}(?![0-9A-Fa-f])")
+        constants: dict[str, list[str]] = {}
+        bodies: dict[str, list[str]] = {}
+        sources = [text for _, text in hle_manifest.runtime_hle_sources()]
+        # What the handlers call or name outside their own files. A code that moves elsewhere fails here.
+        sources += [
+            (ROOT / "src" / "rt" / name).read_text(encoding="utf-8")
+            for name in ("evf.h", "hle_internal.h", "sce_kernel_errors.h", "mpeg.c", "sched.c")
+        ]
+        for text in map(hle_manifest._strip_comments, sources):
+            for found in re.finditer(
+                r"(?m)^[ \t]*#[ \t]*define[ \t]+(\w+)(?:\([^)]*\))?[ \t]+((?:.*\\\n)*.*)$", text
+            ):
+                constants.setdefault(found[1], []).append(found[2])
+            for found in re.finditer(r"\b([A-Z][A-Z0-9_]+)\s*=\s*(0x[0-9A-Fa-f]+)", text):
+                constants.setdefault(found[1], []).append(found[2])
+            # A definition starts in column 0; its body ends on its own line or at a "}" in column 0.
+            for found in re.finditer(
+                r"(?m)^[A-Za-z_][\w \t*]*?\b(\w+)[ \t]*\([^;{}]*\)[ \t\n]*"
+                r"\{((?:[^\n]*\}[ \t]*$)|(?:[^\n]*\n(?:(?!\}).*\n)*))",
+                text,
+            ):
+                bodies.setdefault(found[1], []).append(found[2])
+
+        def codes_in(handler: str) -> set[int]:
+            codes: set[int] = set()
+            seen = {handler}
+            level = {handler}
+            for _ in range(3):
+                pending = [body for name in level for body in bodies.get(name, [])]
+                level = set()
+                resolved: set[str] = set()
+                while pending:
+                    text = pending.pop()
+                    codes |= {int(word, 16) for word in code.findall(text)}
+                    level |= {name for name in re.findall(r"\b(\w+)\s*\(", text) if name in bodies}
+                    for name in set(re.findall(r"\b[A-Z]\w+\b", text)) & constants.keys() - resolved:
+                        resolved.add(name)
+                        pending += constants[name]
+                level -= seen
+                seen |= level
+            return codes
+
+        unexplained = set()
+        for handler, evidence in meta.HANDLER_EVIDENCE.items():
+            quoted = {int(word, 16) for item in evidence for word in code.findall(item)}
+            quoted -= {int(word, 16) for word in code.findall(meta.HANDLER_LIMITATIONS.get(handler, ""))}
+            if quoted:
+                unexplained |= {(handler, word) for word in quoted - codes_in(handler)}
+        self.assertEqual(
+            {(handler, hex(word)) for handler, word in unexplained},
+            {(handler, hex(word)) for handler, word in self.EVIDENCE_WORDS_FROM_ELSEWHERE},
+        )
+
+    def test_a_recorded_handler_does_not_report_itself_as_unmeasured(self) -> None:
+        """#2807: a handler reviewed on a PSP recording does not log "not PSP-measured"."""
+        bodies: dict[str, str] = {}
+        for _, source in hle_manifest.runtime_hle_sources():
+            bodies.update(hle_manifest._handler_bodies(hle_manifest.active_source(source)))
+        self.assertIn("h_LockLwMutexCB", bodies)
+        for handler, evidence in meta.HANDLER_EVIDENCE.items():
+            if any("recorded on a PSP" in item for item in evidence):
+                with self.subTest(handler=handler):
+                    self.assertNotIn("not PSP-measured", re.sub(r'"\s*"', "", bodies.get(handler, "")))
 
     def _assert_cited_cells_are_manifest_cells(self, evidence: list[str]) -> None:
         """Every `(PSP-ID: cell, cell, prefixN..prefixM)` citation names cells of that oracle record."""
@@ -4014,9 +4151,9 @@ class CensusTests(unittest.TestCase):
             self.assertIn("has no named limitation", str(ctx.exception))
 
     def test_new_partial_without_evidence_is_rejected(self) -> None:
-        self.assertNotIn("h_AllocateFplCB", meta.HANDLER_EVIDENCE)
-        with mock.patch.dict(meta.HANDLER_STATUS, {"h_AllocateFplCB": "partial"}), \
-                mock.patch.dict(meta.HANDLER_LIMITATIONS, {"h_AllocateFplCB": "a limit (#341)"}):
+        self.assertNotIn("h_CreateNotifyCallback", meta.HANDLER_EVIDENCE)
+        with mock.patch.dict(meta.HANDLER_STATUS, {"h_CreateNotifyCallback": "partial"}), \
+                mock.patch.dict(meta.HANDLER_LIMITATIONS, {"h_CreateNotifyCallback": "a limit (#341)"}):
             with self.assertRaises(ManifestError) as ctx:
                 hle_manifest.validate_meta(self.raw_regs)
         self.assertIn("cites no evidence", str(ctx.exception))

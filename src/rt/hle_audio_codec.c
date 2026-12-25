@@ -1825,12 +1825,14 @@ static uint32_t h_AtracGetBufferInfoForResetting(CpuState *s) {
  * Counts are signed ints; a count of zero or below reserves nothing for that
  * codec ((0, 0) reserves nothing at all, so every sceAtracGetAtracID then
  * reports ATRAC_ERROR_NO_ATRACID). Slot cost and budget follow the public
- * PPSSPP reference (GPL-2.0-or-later, Core/HLE/sceAtrac.cpp sceAtracReinit),
- * UNMEASURED on a PSP: an ATRAC3+ context costs two units, an ATRAC3 context
- * one, against a budget of six (four for the oldest ATRAC library, whose SDK
- * version this runtime does not track). Requests are granted in order, ATRAC3+
- * first; those that do not fit are dropped and the call returns
- * SCE_KERNEL_ERROR_NO_MEMORY (0x80020190) after granting the ones that fit. */
+ * PPSSPP reference (GPL-2.0-or-later, Core/HLE/sceAtrac.cpp sceAtracReinit):
+ * an ATRAC3+ context costs two units, an ATRAC3 context one, against a budget
+ * of six (four for the oldest ATRAC library, whose SDK version this runtime
+ * does not track). Requests are granted in order, ATRAC3+ first; those that do
+ * not fit are dropped and the call returns SCE_KERNEL_ERROR_NO_MEMORY
+ * (0x80020190) after granting the ones that fit. PSPAutotests
+ * tests/audio/atrac/ids.expected (e37443a6, recorded on a PSP, not by this
+ * project) shows the same grants, but 0x80000022 beyond the budget (#2807). */
 #define ATRAC_REINIT_BUDGET 6
 static uint32_t s_atrac_reinit_count = 0u;
 static uint32_t h_AtracReinit(CpuState *s) {
