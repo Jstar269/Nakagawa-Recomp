@@ -5160,7 +5160,7 @@ static void test_flight_recorder_does_not_perturb_scheduling(void) {
  * that exist with the values the scheduler holds. Both blocks here happen outside any
  * import, so each records a null block_nid, never a stale one.
  *
- * MUTANT: drop sched_note_block(t) from sched_block_on -- the object waiter loses its
+ * MUTANT: drop sched_note_block(t, obj) from sched_block_on -- the object waiter loses its
  *   waited_us (and keeps no block record), and the exact entry below no longer matches. */
 enum {
     FLIGHT_THREADS_OBJ = 0x46000002u,
