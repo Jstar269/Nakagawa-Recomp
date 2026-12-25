@@ -9128,34 +9128,83 @@ static int coherence_run_fallback_reasons(void) {
                 ok = 0;
             }
         }
+    /* The same draws where the scissor leaves the texture out: a 64x32 texture at (128, 200) of the
+     * framebuffer, or, in the last rows, one whose texels are not the framebuffer's pixels. */
+    struct { const char *what; int sx1, sy1, sx2, sy2; uint32_t at, bufw, tfmt; int swz, want; uint32_t mips; } sc[] = {
+        {"scissor above the texture", 0, 0, 479, 199, 0u, 512u, 3u, 0, -1, 0u},
+        {"scissor meets the texture's first row", 0, 0, 479, 200, 0u, 512u, 3u, 0, GEGPU_FALLBACK_STENCIL, 0u},
+        {"scissor below the texture", 0, 232, 479, 271, 0u, 512u, 3u, 0, -1, 0u},
+        {"scissor meets the texture's last row", 0, 231, 479, 271, 0u, 512u, 3u, 0, GEGPU_FALLBACK_STENCIL, 0u},
+        {"scissor left of the texture", 0, 0, 127, 271, 0u, 512u, 3u, 0, -1, 0u},
+        {"scissor meets the texture's first column", 0, 0, 128, 271, 0u, 512u, 3u, 0, GEGPU_FALLBACK_STENCIL, 0u},
+        {"scissor right of the texture", 192, 0, 479, 271, 0u, 512u, 3u, 0, -1, 0u},
+        {"scissor meets the texture's last column", 191, 0, 479, 271, 0u, 512u, 3u, 0, GEGPU_FALLBACK_STENCIL, 0u},
+        {"texture past the framebuffer's rows", 0, 0, 479, 100, 60u * 2048u, 512u, 3u, 0, GEGPU_FALLBACK_STENCIL, 0u},
+        {"texture across the stride", 0, 0, 479, 100, 340u * 4u, 512u, 3u, 0, GEGPU_FALLBACK_STENCIL, 0u},
+        {"texture at another stride", 0, 0, 479, 100, 0u, 256u, 3u, 0, GEGPU_FALLBACK_STENCIL, 0u},
+        {"texture in another format", 0, 0, 479, 100, 0u, 512u, 1u, 0, GEGPU_FALLBACK_STENCIL, 0u},
+        {"swizzled texture", 0, 0, 479, 100, 0u, 512u, 3u, 1, GEGPU_FALLBACK_STENCIL, 0u},
+        {"mip levels on", 0, 0, 479, 100, 0u, 512u, 3u, 0, GEGPU_FALLBACK_STENCIL, 1u},
+        /* the same pixels, addressed through a view of VRAM that reorders them (bit 21) */
+        {"texture in a reordering view", 0, 0, 479, 100, 0x00200000u, 512u, 3u, 0, GEGPU_FALLBACK_STENCIL, 0u},
+        {"framebuffer in a reordering view", 0, 0, 479, 100, 0u, 512u, 3u, 0, GEGPU_FALLBACK_STENCIL, 0u},
+    };
+    const uint32_t saved_fbp = s_ge->fbp;
+    const unsigned scs = (unsigned)(sizeof(sc) / sizeof(sc[0]));
+    for (unsigned i = 0; i < 2u * scs; i++) {
+        const unsigned c = i / 2u;
+        coherence_stencil_fallback_state(1);
+        s_ge->stencil_op = multi[i & 1u].op;
+        s_ge->fbfmt = 3u;
+        s_ge->tex_addr = saved_fbp + (200u * 512u + 128u) * 4u + sc[c].at;
+        s_ge->tex_bufw = sc[c].bufw; s_ge->tex_fmt = sc[c].tfmt; s_ge->tex_swizzle = sc[c].swz;
+        s_ge->fbp = saved_fbp | (c == scs - 1u ? 0x00200000u : 0u);
+        s_ge->tex_max_level = sc[c].mips;
+        s_ge->tex_filter = sc[c].mips ? 4u : 0u;   /* nearest, with mip levels */
+        s_ge->tex_w = 64; s_ge->tex_h = 32;
+        s_ge->scis_x1 = sc[c].sx1; s_ge->scis_y1 = sc[c].sy1; s_ge->scis_x2 = sc[c].sx2; s_ge->scis_y2 = sc[c].sy2;
+        const int got = gpu_state_unsupported_reason();
+        if (got != sc[c].want) {
+            fprintf(stderr, "gpu coherence selftest [fallback-reasons]: %s, alpha-tested texture in the "
+                            "framebuffer, %s: gave %d, want %d\n", multi[i & 1u].what, sc[c].what, got, sc[c].want);
+            ok = 0;
+        }
+    }
+    s_ge->fbp = saved_fbp; s_ge->tex_max_level = 0u; s_ge->tex_filter = saved.tex_filter;
+    s_ge->scis_x1 = saved.scis_x1; s_ge->scis_y1 = saved.scis_y1;
+    s_ge->scis_x2 = saved.scis_x2; s_ge->scis_y2 = saved.scis_y2;
+    s_ge->tex_swizzle = saved.tex_swizzle; s_ge->fbfmt = saved.fbfmt;
     s_ge->tex_enable = 0; s_ge->atest_enable = 0;
-    /* Write masks: a channel whose native bits are all masked or all written is the colour write
-     * mask's; any other falls back. Clear mode checks RGB when it writes colour (0x100) and alpha
-     * when it writes alpha (0x200); a draw's alpha is the stencil plane. */
-    struct { const char *what; int clear; uint32_t mode, fmt, rgb, alpha; int want; } wm[] = {
-        {"draw 8888 green masked", 0, 0u, 3u, 0x00ff00u, 0x00u, -1},
-        {"draw 8888 partial green", 0, 0u, 3u, 0x00f000u, 0x00u, GEGPU_FALLBACK_WRITE_MASK},
-        {"draw 8888 partial alpha", 0, 0u, 3u, 0x000000u, 0x7fu, -1},
-        {"clear 8888 alpha 0xff", 1, 0x300u, 3u, 0x000000u, 0xffu, -1},
-        {"clear 8888 alpha 0x7f", 1, 0x300u, 3u, 0x000000u, 0x7fu, GEGPU_FALLBACK_WRITE_MASK},
-        {"clear 4444 alpha 0x0f", 1, 0x300u, 2u, 0x000000u, 0x0fu, -1},
-        {"clear 4444 alpha 0x1f", 1, 0x300u, 2u, 0x000000u, 0x1fu, GEGPU_FALLBACK_WRITE_MASK},
-        {"clear 5551 alpha 0x7f", 1, 0x300u, 1u, 0x000000u, 0x7fu, -1},
-        {"clear 565 rgb 0x070307", 1, 0x300u, 0u, 0x070307u, 0x00u, -1},
-        {"clear 565 rgb 0x070707", 1, 0x300u, 0u, 0x070707u, 0x00u, GEGPU_FALLBACK_WRITE_MASK},
-        {"clear alpha only, partial rgb", 1, 0x200u, 3u, 0x0f55f0u, 0x00u, -1},
-        {"clear colour only, partial alpha", 1, 0x100u, 3u, 0x000000u, 0xc3u, -1},
-        {"clear colour, partial rgb", 1, 0x100u, 3u, 0x0f55f0u, 0x00u, GEGPU_FALLBACK_WRITE_MASK},
-        {"clear depth only, partial masks", 1, 0x400u, 3u, 0x0f55f0u, 0xc3u, -1},
+    /* Write masks: none falls back. A channel whose native bits are all masked or all written is
+     * the colour write mask's; `merge` marks the states with a partial one, which psp.frag merges
+     * from the destination (write_mask_partial, #3294). Clear mode checks RGB when it writes colour
+     * (0x100) and alpha when it writes alpha (0x200); a draw's alpha is the stencil plane. */
+    struct { const char *what; int clear; uint32_t mode, fmt, rgb, alpha; int merge; } wm[] = {
+        {"draw 8888 green masked", 0, 0u, 3u, 0x00ff00u, 0x00u, 0},
+        {"draw 8888 partial green", 0, 0u, 3u, 0x00f000u, 0x00u, 1},
+        {"draw 8888 partial alpha", 0, 0u, 3u, 0x000000u, 0x7fu, 0},
+        {"clear 8888 alpha 0xff", 1, 0x300u, 3u, 0x000000u, 0xffu, 0},
+        {"clear 8888 alpha 0x7f", 1, 0x300u, 3u, 0x000000u, 0x7fu, 1},
+        {"clear 4444 alpha 0x0f", 1, 0x300u, 2u, 0x000000u, 0x0fu, 0},
+        {"clear 4444 alpha 0x1f", 1, 0x300u, 2u, 0x000000u, 0x1fu, 1},
+        {"clear 5551 alpha 0x7f", 1, 0x300u, 1u, 0x000000u, 0x7fu, 0},
+        {"clear 565 rgb 0x070307", 1, 0x300u, 0u, 0x070307u, 0x00u, 0},
+        {"clear 565 rgb 0x070707", 1, 0x300u, 0u, 0x070707u, 0x00u, 1},
+        {"clear alpha only, partial rgb", 1, 0x200u, 3u, 0x0f55f0u, 0x00u, 0},
+        {"clear colour only, partial alpha", 1, 0x100u, 3u, 0x000000u, 0xc3u, 0},
+        {"clear colour, partial rgb", 1, 0x100u, 3u, 0x0f55f0u, 0x00u, 1},
+        {"clear depth only, partial masks", 1, 0x400u, 3u, 0x0f55f0u, 0xc3u, 0},
     };
     s_ge->stencil_enable = 0; s_ge->ztest_enable = 0;
     for (unsigned i = 0; i < sizeof(wm) / sizeof(wm[0]); i++) {
         s_ge->clear = wm[i].clear; s_ge->clear_mode = wm[i].mode; s_ge->fbfmt = wm[i].fmt;
         s_ge->mask_rgb = wm[i].rgb; s_ge->mask_alpha = (int)wm[i].alpha;
         const int got = gpu_state_unsupported_reason();
-        if (got != wm[i].want) {
-            fprintf(stderr, "gpu coherence selftest [fallback-reasons]: %s gave %d, want %d\n",
-                    wm[i].what, got, wm[i].want);
+        const NativeMask m = native_write_mask(s_ge);
+        const int merge = write_mask_partial(s_ge, &m);
+        if (got != -1 || merge != wm[i].merge) {
+            fprintf(stderr, "gpu coherence selftest [fallback-reasons]: %s gave %d, want -1; merged in the "
+                            "shader %d, want %d\n", wm[i].what, got, merge, wm[i].merge);
             ok = 0;
         }
     }
@@ -9260,7 +9309,7 @@ static void coherence_point_mip_state(void) {
 /* psp.frag runs every logic op (#3285), so nothing falls back for GEGPU_FALLBACK_LOGIC_OP: it stays
  * in the counts, at 0. */
 static int fallback_reason_given(int r) {
-    return r != GEGPU_FALLBACK_LOGIC_OP;
+    return r != GEGPU_FALLBACK_LOGIC_OP && r != GEGPU_FALLBACK_WRITE_MASK;   /* #3285, #3294 */
 }
 
 static int fallback_counts_scene(int r, GeGpuFallbackCounts c[3]) {
@@ -9286,7 +9335,6 @@ static int fallback_counts_scene(int r, GeGpuFallbackCounts c[3]) {
         s_ge->tex_enable = 1; s_ge->tex_addr = 0x04180000u; s_ge->tex_w = s_ge->tex_h = 8;
         s_ge->tex_func = 0x100u; s_ge->tex_filter = 4u; s_ge->tex_max_level = 1u;
         break;
-    case GEGPU_FALLBACK_WRITE_MASK: s_ge->mask_rgb = 0x0000F0u; break;   /* half of red */
     case GEGPU_FALLBACK_RAM_FB: s_ge->fbp = SR_GUEST_RAM_END - 0x1000u; break;   /* its rows leave main RAM */
     case GEGPU_FALLBACK_WIDE_STRIDE: s_ge->fbw = 1024u; s_ge->zbw = 0u; break;   /* the depth stride too */
     case GEGPU_FALLBACK_MIPS:          /* level 7 of an 8x8 texture: no Vulkan chain holds it */
@@ -9544,7 +9592,7 @@ enum {
     TNLC_MORPH2, TNLC_SKIN1, TNLC_SKIN2_U8, TNLC_SKIN4_U16, TNLC_SKIN8_F, TNLC_LIGHT_DIR,
     TNLC_LIGHT_POINT, TNLC_LIGHT4_MATUPD, TNLC_LIGHT_SKIN, TNLC_OFFSET_VIEWPORT,
     TNLC_NEAR_CROSS, TNLC_SPECULAR, TNLC_FLAT, TNLC_TEXGEN, TNLC_LIGHT_SUBNORMAL,
-    TNLC_SPECULAR_EXACT, TNLC_LIGHT4_POW, TNLC_STENCIL_FAN, TNLC_TEX_OWN, TNLC_FAR_WORLD,
+    TNLC_SPECULAR_EXACT, TNLC_LIGHT4_POW, TNLC_STENCIL_FAN, TNLC_STENCIL_OWN_FAN, TNLC_TEX_OWN, TNLC_FAR_WORLD,
 };
 
 /* The colour a cell draws over. The far-world cell has no clear: a full-screen clear would put
@@ -9669,6 +9717,7 @@ static void tnlp_rot(float *m, float ax, float ay, float az, float ang, float tx
 static uint32_t tnlp_build(const TnlCell *c) {
     TnlpList L = { (uint32_t *)SR_HOST(TNLP_LIST), 0 };
     s_tnlp_seed = 0x1234567u + (uint32_t)c->kind * 7919u;
+    const int stencil_fan = c->kind == TNLC_STENCIL_FAN || c->kind == TNLC_STENCIL_OWN_FAN;
     const uint32_t fb = 0x04000000u | TNLP_FBA;
     TNLP_W(&L, 0x10, 0);
     TNLP_W(&L, 0x9C, fb & 0x00FFFFFFu);
@@ -9809,7 +9858,7 @@ static uint32_t tnlp_build(const TnlCell *c) {
         }
     }
 
-    if (c->kind == TNLC_DEPTH || c->kind == TNLC_STATIC || c->kind == TNLC_STENCIL_FAN) {
+    if (c->kind == TNLC_DEPTH || c->kind == TNLC_STATIC || stencil_fan) {
         TNLP_W(&L, 0x23, 1);
         TNLP_W(&L, 0xDE, c->kind == TNLC_DEPTH ? 4u : 6u);   /* LESS / GREATER */
     }
@@ -9822,6 +9871,13 @@ static uint32_t tnlp_build(const TnlCell *c) {
         TNLP_W(&L, 0x24, 1);
         TNLP_W(&L, 0xDC, 4u | (0xFDu << 8) | (0xFFu << 16));
         TNLP_W(&L, 0xDD, 4u | (3u << 8) | (5u << 16));
+    }
+    if (c->kind == TNLC_STENCIL_OWN_FAN) {
+        /* The same test with DECR on a pass and KEEP otherwise: one batch, whose later triangles read
+         * the stencil the earlier ones left (#3297). A pixel passes twice (0xFF, 0xFE), then no more. */
+        TNLP_W(&L, 0x24, 1);
+        TNLP_W(&L, 0xDC, 4u | (0xFDu << 8) | (0xFFu << 16));
+        TNLP_W(&L, 0xDD, 5u << 16);
     }
     if (c->kind == TNLC_STRIP_CULL0 || c->kind == TNLC_STRIP_CULL1) {
         TNLP_W(&L, 0x1D, 1);
@@ -9932,16 +9988,16 @@ static uint32_t tnlp_build(const TnlCell *c) {
     uint32_t vt_idx = 0;
     uint32_t prim = 0, count = 0;
     TNLP_W(&L, 0x10, (TNLP_VTX >> 8) & 0x000F0000u);
-    if (c->kind == TNLC_FAN_IDX16 || c->kind == TNLC_STENCIL_FAN || c->kind == TNLC_LIST_IDX8) {
+    if (c->kind == TNLC_FAN_IDX16 || stencil_fan || c->kind == TNLC_LIST_IDX8) {
         /* An index buffer over the grid's vertices. */
         uint8_t *ib = (uint8_t *)SR_HOST(TNLP_IDX);
         uint32_t ni = 0;
-        if (c->kind == TNLC_FAN_IDX16 || c->kind == TNLC_STENCIL_FAN) {
+        if (c->kind == TNLC_FAN_IDX16 || stencil_fan) {
             /* A fan around the grid's centre through a ring of vertices. The stencil cell's ring
              * goes round three times, each turn on a smaller or larger ring, so the triangles of
              * one PRIM cover each other. */
             static const float rx[3] = { 5.0f, 4.0f, 3.0f }, ry[3] = { 3.0f, 2.0f, 3.0f };
-            const int turns = c->kind == TNLC_STENCIL_FAN ? 3 : 1;
+            const int turns = stencil_fan ? 3 : 1;
             uint16_t centre = (uint16_t)((gh / 2) * (gw + 1) + gw / 2);
             memcpy(ib + 2u * ni++, &centre, 2);
             for (int k = 0; k <= 16 * turns; k++) {
@@ -10046,7 +10102,7 @@ static int tnlp_run(const TnlCell *c, int mode, TnlpOut *out, unsigned long long
 }
 
 static int coherence_run_tnl_parity(void) {
-    static const TnlCell cells[] = {
+    const TnlCell cells[] = {
         { "static-list-ztest", TNLC_STATIC, 1 },
         { "strip-cull0", TNLC_STRIP_CULL0, 1 },
         { "strip-cull1", TNLC_STRIP_CULL1, 1 },
@@ -10078,6 +10134,8 @@ static int coherence_run_tnl_parity(void) {
         { "light-4-ge-powf", TNLC_LIGHT4_POW, 1 },
         { "stencil-passes-fan", TNLC_STENCIL_FAN, 0 },
         { "textured-own-target", TNLC_TEX_OWN, 0 },   /* judged by the triangle (tex_own_forced, #5780) */
+        /* its depth writes under a stencil-fail KEEP keep it off the interlock with depth=32 */
+        { "stencil-own-writes-fan", TNLC_STENCIL_OWN_FAN, s_dst_interlock && !s_depth32 },
     };
     const size_t px = (size_t)TNLP_STRIDE * FB_H;
     TnlpOut sw = { (uint32_t *)malloc(px * 4u), (uint16_t *)malloc(px * 2u) };
@@ -10134,36 +10192,93 @@ static int coherence_run_tnl_parity(void) {
     free(sw.color); free(sw.depth); free(cpu.color); free(cpu.depth); free(gpu.color); free(gpu.depth);
     /* hook_tnl_prim's decision for the stencil states (tnl_prim_declined), on every device: one
      * without fp32 subnormal preservation has no T&L stage and never reaches it, so the cells above
-     * show that the stencil-passes-fan cell is declined only where GPU T&L runs. A batch of
-     * each state as build_state leaves it: the stencil flag, test and ops, a depth test. */
-    static const struct { const char *what; uint32_t test, ops; uint8_t zfunc; uint32_t ntri; int want; } dec[] = {
+     * show that the stencil fans are declined only where GPU T&L runs. A batch of each state as
+     * build_state leaves it: the stencil flag, test and ops, a depth test, and 5551 blending in the
+     * shader (`shblend`). `want` is the verdict on the snapshot path, `ordered` on the interlock
+     * path (#3297), for a target that has its interlock objects. */
+    static const struct {
+        const char *what; uint32_t test, ops; uint8_t zfunc; uint32_t ntri; int want, ordered, shblend;
+    } dec[] = {
         { "the fan's stencil passes", 4u | (0xFDu << 8) | (0xFFu << 16), 4u | (3u << 8) | (5u << 16),
-          VK_COMPARE_OP_GREATER, 48u, 1 },
+          VK_COMPARE_OP_GREATER, 48u, 1, 1, 0 },
         { "the fan's state, one triangle", 4u | (0xFDu << 8) | (0xFFu << 16), 4u | (3u << 8) | (5u << 16),
-          VK_COMPARE_OP_GREATER, 1u, 0 },
+          VK_COMPARE_OP_GREATER, 1u, 0, 0, 0 },
         { "ALWAYS, depth-fail REPLACE, GEQUAL", 1u | (0x80u << 8) | (0x80u << 16), 1u | (2u << 8) | (1u << 16),
-          VK_COMPARE_OP_GREATER_OR_EQUAL, 2u, 1 },
+          VK_COMPARE_OP_GREATER_OR_EQUAL, 2u, 1, 1, 0 },
         { "depth-blind INCR", 1u | (0x80u << 8) | (0xFFu << 16), 4u | (4u << 8) | (4u << 16),
-          VK_COMPARE_OP_GREATER, 2u, 1 },
-        { "depth-blind REPLACE", 1u | (0x80u << 8) | (0xFFu << 16), 0x020202u, VK_COMPARE_OP_GREATER, 2u, 0 },
-        { "stencil-fail and depth-fail KEEP", 4u | (0xFDu << 8) | (0xFFu << 16), 5u << 16,
-          VK_COMPARE_OP_GREATER, 48u, 0 },
+          VK_COMPARE_OP_GREATER, 2u, 1, 1, 0 },
+        { "depth-blind REPLACE", 1u | (0x80u << 8) | (0xFFu << 16), 0x020202u, VK_COMPARE_OP_GREATER, 2u, 0, 0, 0 },
+        { "LESS, stencil-fail and depth-fail KEEP, DECR", 4u | (0xFDu << 8) | (0xFFu << 16), 5u << 16,
+          VK_COMPARE_OP_GREATER, 48u, 1, 0, 0 },
+        { "LESS, KEEP, KEEP, DECR, one triangle", 4u | (0xFDu << 8) | (0xFFu << 16), 5u << 16,
+          VK_COMPARE_OP_GREATER, 1u, 0, 0, 0 },
+        { "ALWAYS, every op KEEP, blended in the shader", 1u | (0x80u << 8) | (0x80u << 16), 0u,
+          VK_COMPARE_OP_GREATER_OR_EQUAL, 48u, 1, 0, 1 },
+        { "ALWAYS, REPLACE", 1u | (0x80u << 8) | (0xFFu << 16), 2u << 16, VK_COMPARE_OP_ALWAYS, 48u, 0, 0, 0 },
     };
+    /* interlock_orders asks the current target for its interlock objects. */
+    GeState saved = *s_ge;
+    coherence_reset_targets();
+    if (!coherence_queue_g1_batch(0x04100000u, 512u, 3u) || !s_cur) {
+        fprintf(stderr, "gpu coherence selftest [tnl-parity]: the decisions' target was not made\n");
+        ok = 0;
+    }
     for (size_t i = 0; i < sizeof dec / sizeof dec[0]; i++) {
         Batch b;
         memset(&b, 0, sizeof b);
-        b.pc.cfg[0] = (int32_t)((uint32_t)F_STENCIL << 8);
+        b.pc.cfg[0] = (int32_t)((uint32_t)(F_STENCIL | (dec[i].shblend ? F_SHBLEND : 0)) << 8);
         b.pc.bl[2] = (int32_t)dec[i].test;
         b.pc.bl[3] = (int32_t)dec[i].ops;
         b.key.ztest = 1;
         b.key.zfunc = dec[i].zfunc;
         b.key.tnl = 1;
-        if (tnl_prim_declined(&b, dec[i].ntri) != dec[i].want) {
-            fprintf(stderr, "gpu coherence selftest [tnl-parity]: %s, %u triangles: hook_tnl_prim %s it, want %s\n",
-                    dec[i].what, dec[i].ntri, dec[i].want ? "takes" : "declines", dec[i].want ? "declined" : "taken");
+        const int want = s_dst_interlock ? dec[i].ordered : dec[i].want;
+        if (tnl_prim_declined(&b, dec[i].ntri) != want) {
+            fprintf(stderr, "gpu coherence selftest [tnl-parity]: %s, %u triangles, %s path: hook_tnl_prim %s it, "
+                            "want %s\n", dec[i].what, dec[i].ntri, s_dst_interlock ? "interlock" : "snapshot",
+                    want ? "takes" : "declines", want ? "declined" : "taken");
             ok = 0;
         }
     }
+    /* A T&L primitive the interlock takes names its batch as one that must take it (Batch.ordered),
+     * so submit_list keeps it off a snapshot op that a refused batch of the same list needs. One
+     * triangle needs no order. Last, two triangles whose box does not meet the one-triangle primitive
+     * before them join its batch, which must then take the interlock too. */
+    for (uint32_t step = 1; ok && s_dst_interlock && step <= 3u; step++) {
+        const uint32_t tris = step == 1u ? 1u : 2u;
+        /* a device without the T&L stage has no box array */
+        TnlBox boxes[2] = { { 0u, 3u, 10.0f, 10.0f, 20.0f, 20.0f }, { 3u, 9u, 100.0f, 100.0f, 120.0f, 120.0f } };
+        TnlBox *const own_boxes = s_tnl_box;
+        Batch b;
+        memset(&b, 0, sizeof b);
+        b.sw = (int32_t)FB_W; b.sh = (int32_t)FB_H;
+        b.pc.cfg[0] = (int32_t)((uint32_t)F_STENCIL << 8);
+        b.pc.bl[2] = (int32_t)(4u | (0xFDu << 8) | (0xFFu << 16));
+        b.pc.bl[3] = (int32_t)(5u << 16);
+        b.key.tnl = 1;
+        const uint32_t nb = s_nbatch, first = step == 3u ? 3u : 0u;
+        if (step == 3u) {
+            s_tnl_box = boxes;
+            s_ntnlp = 2u;
+            append(&b, 0u, 3u);
+        }
+        append(&b, first, 3u * tris);
+        if (s_nbatch != nb + 1u || s_batch[nb].count != first + 3u * tris) {
+            fprintf(stderr, "gpu coherence selftest [tnl-parity]: T&L primitives of one state whose boxes do not "
+                            "meet did not share one batch (step %u)\n", step);
+            ok = 0;
+        } else if (s_batch[nb].ordered != (tris > 1u)) {
+            fprintf(stderr, "gpu coherence selftest [tnl-parity]: a T&L primitive of %u triangle(s) that reads its "
+                            "own writes%s: its batch %s the interlock, want the opposite\n", tris,
+                    step == 3u ? ", joining the batch of a one-triangle one" : "",
+                    s_batch[nb].ordered ? "requires" : "does not require");
+            ok = 0;
+        }
+        batches_reset();   /* never submitted: it names T&L vertices nothing staged */
+        s_tnl_box = own_boxes;
+    }
+    *s_ge = saved;
+    coherence_reset_targets();
     if (ok)
         printf("gpu coherence selftest: PASS %-22s cells=%zu gpu_tnl_cells=%u%s\n", "tnl-parity",
                sizeof(cells) / sizeof(cells[0]), taken_cells,
@@ -10530,7 +10645,7 @@ static int coherence_run_readback_rows(void) {
 #define WIDE_QUAD      0xff20c040u
 #define WIDE_BAR       0xff0000ffu
 #define WIDE_FADE      0xff808080u
-enum { WF_FADE = 1, WF_NARROW = 2, WF_NOCLEAR = 4, WF_SOFTMASK = 8, WF_ZSTENCIL = 16 };
+enum { WF_FADE = 1, WF_NARROW = 2, WF_NOCLEAR = 4, WF_SOFT = 8, WF_ZSTENCIL = 16 };
 
 typedef struct { float x0, x1, y0, y1; uint32_t c0, c1; int sprite, right; } WideShape;
 static const WideShape k_wide_shapes[] = {
@@ -10613,8 +10728,15 @@ static uint32_t wide_build(int flags) {
     TNLP_W(&L, 0x4C, (2048u - 240u) << 4);
     TNLP_W(&L, 0x4D, (2048u - 136u) << 4);
     TNLP_W(&L, 0x12, transform);
-    if (flags & WF_SOFTMASK)                    /* red's lowest bit kept: drawn in software (write_mask) */
-        TNLP_W(&L, 0xE8, 0x000001u);
+    if (flags & WF_SOFT) {                      /* a logic op with stencil passes: drawn in software (logic_op) */
+        TNLP_W(&L, 0xE6, 6u);
+        TNLP_W(&L, 0xDC, 2u);
+        TNLP_W(&L, 0xDD, 4u);
+        TNLP_W(&L, 0xDE, 1u);
+        TNLP_W(&L, 0x23, 1);
+        TNLP_W(&L, 0x24, 1);
+        TNLP_W(&L, 0x28, 1);
+    }
     if (!(flags & WF_NOCLEAR)) {
         at = s_wide_vc;                         /* clip x -2..2 is guest x -240..720 */
         wide_vtx(WIDE_QUAD, -2.0f, 0.5f); wide_vtx(WIDE_QUAD, 2.0f, 0.5f); wide_vtx(WIDE_QUAD, -2.0f, -0.5f);
@@ -10633,13 +10755,12 @@ static uint32_t wide_build(int flags) {
         wide_shape(&L, &k_wide_shapes[i], 0.0f);
         wide_shape(&L, &k_wide_shapes[i], k_wide_shapes[i].right ? -(float)WIDE_K : (float)WIDE_K);
     }
-    if (flags & WF_ZSTENCIL) {
+    if (flags & (WF_ZSTENCIL | WF_SOFT)) {
         TNLP_W(&L, 0x23, 0);
         TNLP_W(&L, 0x24, 0);
     }
     TNLP_W(&L, 0x50, 0);
     TNLP_W(&L, 0x28, 0);
-    if (flags & WF_SOFTMASK) TNLP_W(&L, 0xE8, 0);
 
     at = s_wide_vc;
     wide_vtx(WIDE_BAR, 0.0f, 100.0f); wide_vtx(WIDE_BAR, 480.0f, 140.0f);
@@ -11040,7 +11161,7 @@ static int wide_frames(const WideBufs *B) {
         if (ok && gpu) {
             ge_wide_shown(WIDE_FB);
             gegpu_wide_counts(&drawn0, &dropped0);
-            if (!wide_frame(gpu, WF_NOCLEAR | WF_SOFTMASK, vram, canvas)) ok = 0;
+            if (!wide_frame(gpu, WF_NOCLEAR | WF_SOFT, vram, canvas)) ok = 0;
             gegpu_wide_counts(&drawn1, &dropped1);
             int black = 1;
             for (size_t i = 0; ok && i < (size_t)512u * FB_H; i++) if (canvas[i]) { black = 0; break; }
@@ -15846,7 +15967,8 @@ static int coherence_run_dst_read_one(const char *name) {
  *  - depth legs: the draw-once state under the depth test, over a depth wall that hides the first
  *    sprite in part of the overlap. With depth writes off, or the depth test ALWAYS and depth writes
  *    on, it merges, and colour and depth equal ge.c. Under GEQUAL with depth writes on it must
- *    split: drawn last to first, the second sprite's depth would hide the first. With the
+ *    split on the snapshot path: drawn last to first, the second sprite's depth would hide the first.
+ *    On the interlock path it merges in interlock order. With the
  *    depth-fail op REPLACE as well (a depth-blind state, two batches), the hidden part of the
  *    first sprite still writes the stencil that rejects the second there: it must split too;
  *  - kill legs: the alpha test rejects the first sprite of the pair, then the second: the pair
@@ -15920,6 +16042,7 @@ static int son_run_both(uint32_t fmt, uint32_t list, int structured, uint8_t *gp
     const unsigned long long m0 = s_cnt_ordered_merges;
     ge_set_gpu_hooks(&k_hooks);
     ge_run_list(list, 0);
+    run->fallbacks = s_replay_stats.fallback_prims - f0;   /* first: a list ge.c drew alone does not sync */
     GeGpuFbDescriptor desc = { .addr = SON_BASE, .format = fmt, .stride = 512u,
                                .width = 480, .height = FB_H };
     if (gegpu_sync_guest_fb(&desc) != GEGPU_SYNC_OK) return 0;
@@ -15933,7 +16056,6 @@ static int son_run_both(uint32_t fmt, uint32_t list, int structured, uint8_t *gp
     run->splits = s_replay_stats.stencil_splits - s0;
     run->once_batches = s_cnt_once_batches - b0;
     run->once_tris = s_cnt_once_tris - t0;
-    run->fallbacks = s_replay_stats.fallback_prims - f0;
     run->rmw_ops = s_cnt_rmw_ops - o0;
     run->ordered = s_cnt_ordered_merges - m0;
     coherence_reset_targets();
@@ -16276,11 +16398,12 @@ static int coherence_run_stencil_once(void) {
          * stencil-fail KEEP can run: rmw_shader_depth), which depth=32 keeps on the snapshot path. */
         const int leg_ordered = ordered && !(s_depth32 && leg->zwrite);
         const unsigned want = son_want_splits(leg->once, leg->zfail != 0u, leg_ordered);
-        if (differing || zdiff || run.fallbacks || run.splits != want) {
+        const unsigned want_ordered = leg->once || want ? 0u : 1u;
+        if (differing || zdiff || run.fallbacks || run.splits != want || run.ordered != want_ordered) {
             fprintf(stderr, "gpu coherence selftest [stencil-once]: depth leg '%s' fmt=%u: colour differs "
-                            "from ge.c in %u pixels, depth in %u; %llu splits (want %u), %llu fallback "
-                            "primitives\n", leg->name, fmt, differing, zdiff, run.splits,
-                    want, run.fallbacks);
+                            "from ge.c in %u pixels, depth in %u; %llu splits (want %u), %llu merged in "
+                            "interlock order (want %u), %llu fallback primitives\n", leg->name, fmt, differing,
+                    zdiff, run.splits, want, run.ordered, want_ordered, run.fallbacks);
             if (differing)
                 fprintf(stderr, "gpu coherence selftest [stencil-once]: the first at x=%u y=%u gpu=%0*x "
                                 "ge_c=%0*x\n", at & 0xFFFFu, at >> 16, fmt == 3u ? 8 : 4, g, fmt == 3u ? 8 : 4, w);
@@ -16347,7 +16470,11 @@ static int coherence_run_stencil_once(void) {
  *  - mixed (8888): the GEQUAL list's sprites, dro_feedback_emit's pair (a state that textures from
  *    its own target, which rmw_refuses keeps on the snapshot path), then the sprites again, all in
  *    one list. On the interlock path submit_list records the runs apart: the sprites in interlock
- *    ops, the pair on the snapshot path, where it splits once. */
+ *    ops, the pair on the snapshot path, where it splits once;
+ *  - ordered, then depth (8888): the GEQUAL list's sprites without the depth test, then the same state
+ *    with depth writes and the alpha test, in one list. With depth=32 the interlock refuses the second
+ *    (its depth is the shader's: rmw_shader_depth), so submit_list must record the first apart, in an
+ *    interlock op, with the refused run after it. */
 #define SOR_SPRITES 96u
 #define SOR_VERTS 0x08070000u
 #define SOR_MESH_TRIS 160u
@@ -16355,8 +16482,10 @@ static int coherence_run_stencil_once(void) {
 typedef struct SorList {
     const char *name;
     uint32_t fmt, func, ref, smask, ops, amask;
-    int blend, dither, depth, atest, mixed;
+    int blend, dither, depth, atest;
+    int mixed;                             /* SOR_FEEDBACK or SOR_DEPTH_AFTER: more than one state */
 } SorList;
+enum { SOR_FEEDBACK = 1, SOR_DEPTH_AFTER = 2 };
 
 static const SorList k_sor_lists[] = {
     { "5551 ALWAYS KEEP, blended, dithered, GEQUAL with depth writes, alpha test",
@@ -16366,7 +16495,9 @@ static const SorList k_sor_lists[] = {
     { "8888 EQUAL 0x50 mask 0xF0, INVERT, alpha mask 0x0F", 3u, 2u, 0x50u, 0xF0u, 3u | (3u << 16), 0x0Fu,
       0, 0, 0, 0, 0 },
     { "mixed 8888: GEQUAL 0x80 INCR, the feedback pair, GEQUAL again", 3u, 7u, 0x80u, 0xFFu, 4u << 16, 0x00u,
-      1, 0, 0, 0, 1 },
+      1, 0, 0, 0, SOR_FEEDBACK },
+    { "ordered, then depth, 8888: GEQUAL 0x80 INCR, then with depth writes and the alpha test",
+      3u, 7u, 0x80u, 0xFFu, 4u << 16, 0x00u, 1, 0, 1, 1, SOR_DEPTH_AFTER },
 };
 
 /* SOR_SPRITES hashed sprites at whole pixels inside x 96-336, y 16-176, 8 to 47 pixels a side, so
@@ -16432,13 +16563,16 @@ static uint32_t sor_list(const SorList *s, int mesh) {
         stp_emit(&l, 0xDB, 6u | (0xFFu << 16));             /* GREATER 0 */
     }
     stp_emit(&l, 0x50, 0);                                  /* flat shading */
-    for (int part = 0; part < (s->mixed ? 3 : 1); part++) {
-        if (part == 1) { dro_feedback_emit(&l); continue; }
+    for (int part = 0; part < (s->mixed == SOR_FEEDBACK ? 3 : s->mixed ? 2 : 1); part++) {
+        if (s->mixed == SOR_FEEDBACK && part == 1) { dro_feedback_emit(&l); continue; }
+        const int depth_part = s->depth && (s->mixed != SOR_DEPTH_AFTER || part == 1);
+        if (s->mixed == SOR_DEPTH_AFTER) { stp_emit(&l, 0x23, (uint32_t)part); stp_emit(&l, 0x22, (uint32_t)part); }
         stp_emit(&l, 0xDC, s->func | (s->ref << 8) | (s->smask << 16));
         stp_emit(&l, 0xDD, s->ops);
         stp_emit(&l, 0xE9, s->amask);
         stp_emit(&l, 0x21, s->blend ? 1u : 0u);
-        sor_sprites(&l, &vaddr, 0x50A0u + (uint32_t)part * 977u + s->fmt * 131u, s->depth, s->atest);
+        sor_sprites(&l, &vaddr, 0x50A0u + (uint32_t)part * 977u + s->fmt * 131u, depth_part,
+                    s->atest);
     }
     if (mesh) sor_mesh(&l, &vaddr, 0x50B0u);
     stp_emit(&l, 0x22, 0);
@@ -16464,7 +16598,7 @@ static int coherence_run_stencil_order(void) {
     unsigned lists = 0;
     for (unsigned i = 0; i < sizeof k_sor_lists / sizeof k_sor_lists[0]; i++) {
         const SorList *s = &k_sor_lists[i];
-        for (int mesh = 0; mesh < (s->depth && s_scale == 1 ? 2 : 1); mesh++) {
+        for (int mesh = 0; mesh < (s->depth && !s->mixed && s_scale == 1 ? 2 : 1); mesh++) {
             SonRun run = {0};
             uint32_t at = 0, g = 0, w = 0;
             const char *name = mesh ? "5551 Ace Combat state, with the triangle mesh" : s->name;
@@ -16497,9 +16631,13 @@ static int coherence_run_stencil_order(void) {
             /* The mixed list's feedback pair splits on either path. With depth=32 the depth list's
              * shader-owned depth keeps it on the snapshot path (rmw_refuses), so it splits there. */
             const int list_ordered = ordered && !(s_depth32 && s->depth);
-            const unsigned long long want_splits_max = s->mixed ? 1u : 0u;
+            const unsigned long long want_splits_max = s->mixed == SOR_FEEDBACK ? 1u : 0u;
+            /* The list whose second state alone depth=32 keeps off the interlock does both: its first
+             * state's sprites merge, its second's split. */
+            const int half_ordered = ordered && !list_ordered && s->mixed == SOR_DEPTH_AFTER;
             const int counts_ok = list_ordered ? run.splits == want_splits_max && run.ordered > 0u &&
-                                                     run.rmw_ops >= (s->mixed ? 2u : 1u)
+                                                     run.rmw_ops >= (s->mixed == SOR_FEEDBACK ? 2u : 1u)
+                                : half_ordered ? run.splits > 0u && run.ordered > 0u && run.rmw_ops >= 1u
                                                : run.splits > want_splits_max && run.ordered == 0u;
             if (differing || zdiff || run.fallbacks || drawn < 4096u || !counts_ok) {
                 fprintf(stderr, "gpu coherence selftest [stencil-order]: %s: colour differs from ge.c in %u "
@@ -16507,9 +16645,10 @@ static int coherence_run_stencil_order(void) {
                                 "least 4096); %llu stencil splits, %llu sprites merged in interlock order, %llu "
                                 "interlock ops (want %s)\n", name, differing, zdiff, run.fallbacks, drawn,
                         run.splits, run.ordered, run.rmw_ops,
-                        list_ordered ? (s->mixed ? "1 split, some merged, at least 2 interlock ops"
-                                                 : "no split, some merged, an interlock op")
-                                : "splits, none merged");
+                        half_ordered ? "splits, some merged, an interlock op"
+                        : !list_ordered ? "splits, none merged"
+                        : s->mixed == SOR_FEEDBACK ? "1 split, some merged, at least 2 interlock ops"
+                                                   : "no split, some merged, an interlock op");
                 if (differing)
                     fprintf(stderr, "gpu coherence selftest [stencil-order]: the first at x=%u y=%u gpu=%0*x "
                                     "ge_c=%0*x\n", at & 0xFFFFu, at >> 16, s->fmt == 3u ? 8 : 4, g,
@@ -16525,6 +16664,318 @@ static int coherence_run_stencil_order(void) {
         printf("gpu coherence selftest: PASS %-22s lists=%u exact (colour, and depth where written), %llu "
                "stencil splits, %llu sprites merged in interlock order (%s path)\n",
                "stencil-order", lists, splits, merged, ordered ? "interlock" : "snapshot");
+    return ok;
+}
+
+/* stencil-own-texture (#3282): depth-tested stencil states of more than one batch that texture,
+ * under the alpha test, from a part of their own framebuffer that the scissor keeps them off
+ * (tex_outside_scissor). Each list is SOT_CELLS cells of two overlapping sprites in one state, half
+ * with agreeing depth-fail and depth-pass ops (append_depth_blind) and half with stencil passes
+ * (append_stencil_passes), over a striped depth buffer, reading a 64x32 texture at rows 200-231 of
+ * the hashed background; before each half an untextured sprite redraws part of that texture, so the
+ * texels must be the target's current ones. Every framebuffer format, bit for bit equal to ge.c,
+ * with no software fallback. */
+#define SOT_CELLS 48u
+#define SOT_TY 200u
+static uint32_t sot_list(uint32_t fmt) {
+    static const uint32_t ops[2][3] = {
+        { 0x040400u, 0x030302u, 0x020200u },               /* INCR; INVERT, stencil-fail REPLACE; REPLACE */
+        { 0x000504u, 0x020003u, 0x050201u },               /* INCR/DECR/KEEP; INVERT/KEEP/REPLACE; ZERO/REPLACE/DECR */
+    };
+    const uint32_t bpp = fmt == 3u ? 4u : 2u, tex = SON_BASE + SOT_TY * 512u * bpp;
+    StpList l;
+    stp_begin(&l, SON_BASE, fmt, 0);
+    uint32_t vaddr = SON_VERTS;
+    stp_emit(&l, 0x24, 0);
+    stp_emit(&l, 0xD3, 1u | 0x400u);                       /* depth alone, in stripes */
+    for (uint32_t x = 0; x < STP_CELLS_X * STP_PITCH; x += 2u)
+        stp_sprite(&l, &vaddr, 0u, (float)(STP_ORIGIN + x), (float)STP_ORIGIN, (float)(STP_ORIGIN + x + 2u),
+                   (float)(STP_ORIGIN + 4u * STP_PITCH), (x & 2u) ? 49152.0f : 16384.0f);
+    stp_emit(&l, 0xD3, 0);
+    stp_emit(&l, 0xA0, tex & 0x00FFFFFFu);
+    stp_emit(&l, 0xA8, 512u | ((tex & 0xFF000000u) >> 8));
+    stp_emit(&l, 0xB8, 6u | (5u << 8));                    /* 64 x 32 */
+    stp_emit(&l, 0xC0, 0); stp_emit(&l, 0xC2, 0); stp_emit(&l, 0xC3, fmt);
+    stp_emit(&l, 0xC6, 0); stp_emit(&l, 0xC7, 0);
+    stp_emit(&l, 0xC9, 3u | 0x100u);                      /* REPLACE, colour and alpha */
+    stp_emit(&l, 0xCB, 0);
+    stp_emit(&l, 0xDB, 6u | (0x40u << 8) | (0xFFu << 16)); /* GREATER 0x40 */
+    stp_emit(&l, 0x50, 0);
+    for (uint32_t cell = 0; cell < SOT_CELLS; cell++) {
+        const uint32_t half = cell * 2u / SOT_CELLS;
+        if (cell % (SOT_CELLS / 2u) == 0u) {
+            stp_emit(&l, 0xD5, ((FB_H - 1u) << 10) | (FB_W - 1u));
+            stp_emit(&l, 0x1E, 0); stp_emit(&l, 0x22, 0); stp_emit(&l, 0x23, 0); stp_emit(&l, 0x24, 0);
+            stp_emit(&l, 0xD3, 0x301u);                    /* a clear of 16 x 16 texels, alpha too */
+            stp_sprite(&l, &vaddr, half ? 0xC0A05030u : 0x902060E0u, (float)(8u + 24u * half), (float)(SOT_TY + 4u),
+                       (float)(24u + 24u * half), (float)(SOT_TY + 20u), 0.0f);
+            stp_emit(&l, 0xD3, 0);
+            stp_emit(&l, 0xD5, ((SOT_TY - 1u) << 10) | (FB_W - 1u));   /* the scissor stops above the texture */
+            stp_emit(&l, 0x1E, 1); stp_emit(&l, 0x22, 1); stp_emit(&l, 0x23, 1); stp_emit(&l, 0x24, 1);
+        }
+        const uint32_t h = wrap_hash(0x3282u + cell);
+        stp_emit(&l, 0xDC, (h % 7u + 1u) | (h & 0xFF00u) | ((cell & 1u ? 0xF0u : 0xFFu) << 16));
+        stp_emit(&l, 0xDD, ops[half][cell % 3u]);
+        stp_emit(&l, 0xDE, 4u + (cell / 3u) % 4u);        /* LESS, LEQUAL, GREATER, GEQUAL */
+        stp_emit(&l, 0xE7, (cell / 12u) & 1u);
+        stp_emit(&l, 0x21, 0);
+        const float x = (float)(STP_ORIGIN + STP_PITCH * (cell % STP_CELLS_X));
+        const float y = (float)(STP_ORIGIN + STP_PITCH * (cell / STP_CELLS_X));
+        stp_emit(&l, 0x12, 3u | (7u << 2) | (3u << 7) | (1u << 23));
+        DroTexVtx *v = (DroTexVtx *)SR_HOST(vaddr);
+        for (uint32_t i = 0; i < 2u; i++) {
+            const float o = i ? 3.0f : 1.0f, u = (float)((h >> (16u + 4u * i)) % 58u), t = (float)((h >> (8u + 4u * i)) % 26u);
+            v[2u * i] = (DroTexVtx){ u, t, 0xFFFFFFFFu, x + o, y + o, 32768.0f };
+            v[2u * i + 1u] = (DroTexVtx){ u + 6.0f, t + 6.0f, 0xFFFFFFFFu, x + o + 6.0f, y + o + 6.0f, 32768.0f };
+        }
+        stp_emit(&l, 0x01, vaddr & 0x00FFFFFFu);
+        stp_emit(&l, 0x04, (6u << 16) | 4u);
+        vaddr += 4u * (uint32_t)sizeof(DroTexVtx);
+        stp_emit(&l, 0x12, (7u << 2) | (3u << 7) | (1u << 23));
+    }
+    stp_emit(&l, 0xD5, ((FB_H - 1u) << 10) | (FB_W - 1u));
+    stp_emit(&l, 0x1E, 0); stp_emit(&l, 0x22, 0); stp_emit(&l, 0x23, 0); stp_emit(&l, 0x24, 0);
+    stp_emit(&l, 0x50, 1);
+    stp_end(&l);
+    return SON_LIST;
+}
+
+static int coherence_run_stencil_own_texture(void) {
+    uint8_t *gpu_out = (uint8_t *)malloc(FB_W * FB_H * 4u);
+    uint16_t *gz = (uint16_t *)malloc(480u * FB_H * 2u), *wz = (uint16_t *)malloc(480u * FB_H * 2u);
+    if (!gpu_out || !gz || !wz) { free(gpu_out); free(gz); free(wz); return 0; }
+    GeState saved = *s_ge;
+    int ok = 1;
+    unsigned min_drawn = ~0u;
+    for (uint32_t fmt = 0; fmt < 4u; fmt++) {
+        SonRun run = {0};
+        uint32_t at = 0, g = 0, w = 0;
+        if (!son_run_both(fmt, sot_list(fmt), 1, gpu_out, gz, wz, &run)) {
+            fprintf(stderr, "gpu coherence selftest [stencil-own-texture]: fmt=%u: the GPU run failed; %llu "
+                            "primitives took the software fallback\n", fmt, run.fallbacks);
+            ok = 0;
+            continue;
+        }
+        const unsigned differing = son_differing(fmt, gpu_out, &at, &g, &w);
+        unsigned zdiff = 0, drawn = 0;
+        for (uint32_t p = 0; p < 480u * FB_H; p++) zdiff += gz[p] != wz[p];
+        /* What the cells changed of the background, in ge.c's picture */
+        const uint32_t bpp = fmt == 3u ? 4u : 2u, bytes = 4u * STP_PITCH * FB_W * bpp;
+        uint8_t *cells = (uint8_t *)SR_HOST(SON_BASE) + STP_ORIGIN * FB_W * bpp;
+        memcpy(gpu_out, cells, bytes);
+        son_fill_background(fmt);
+        for (uint32_t p = 0; p < 4u * STP_PITCH * FB_W; p++) drawn += memcmp(gpu_out + p * bpp, cells + p * bpp, bpp) != 0;
+        if (drawn < min_drawn) min_drawn = drawn;
+        if (differing || zdiff || run.fallbacks || drawn < 256u) {
+            fprintf(stderr, "gpu coherence selftest [stencil-own-texture]: fmt=%u: colour differs from ge.c in %u "
+                            "pixels (the first at x=%u y=%u gpu=%08x ge_c=%08x), depth in %u; %llu primitives took "
+                            "the software fallback; the cells changed %u pixels (want at least 256)\n", fmt,
+                    differing, at & 0xFFFFu, at >> 16, g, w, zdiff, run.fallbacks, drawn);
+            ok = 0;
+        }
+    }
+    *s_ge = saved;
+    coherence_reset_targets();
+    free(gpu_out); free(gz); free(wz);
+    if (ok)
+        printf("gpu coherence selftest: PASS %-22s 4 formats x %u cells exact to ge.c (colour and depth), 0 "
+               "software primitives, min drawn=%u\n", "stencil-own-texture", SOT_CELLS, min_drawn);
+    return ok;
+}
+
+/* write-mask (#3294): a pixel mask that keeps some bits of a channel and writes others, merged by
+ * psp.frag (BL_WMASK), against ge.c bit for bit in every framebuffer format. Each cell is one state
+ * drawing two overlapping sprites onto a hashed background. Every mask of k_wmk_masks has a partial
+ * channel on each format, but for WMK_8888_ONLY, whose bits a 16-bit pixel does not store: only the 8888
+ * list draws it. Each draws under WMK_STATES states: plain; alpha-blended (fixed function on an 8888
+ * target without the mask); dithered; the logic operation NOR; blended under a stencil test that
+ * fails on part of the background; the state #3294 reports (blended, stencil ALWAYS through reference
+ * and mask 0x80 with KEEP, depth GEQUAL without depth writes); the reported state with INCR and DECR
+ * as the stencil-fail and depth-fail ops of a NOTEQUAL test, drawn as stencil passes; the write-once
+ * stencil state; and the reported state with INCR as both the depth-fail and the depth-pass op, drawn
+ * as a depth-blind pair. Four clears a mask follow, whose alpha mask is partial too on 8888 and
+ * 4444. No primitive may take the software fallback. `plain` leaves the masks out, to show that each
+ * one changes ge.c's picture. A second list (wmk_tex_list) draws each mask textured. */
+#define WMK_MASKS 8u
+#define WMK_STATES 9u
+#define WMK_CLEARS 4u
+#define WMK_CELLS (WMK_MASKS * (WMK_STATES + WMK_CLEARS))
+#define WMK_8888_ONLY 6u
+static const uint32_t k_wmk_masks[WMK_MASKS] = {   /* PMSKC: blue, green, red */
+    0x808080u, 0x7F7F7Fu, 0x0F55F0u, 0x10A8C8u, 0xF87838u, 0x00FF40u, 0x010101u, 0xE0FCF3u,
+};
+static const uint32_t k_wmk_amasks[WMK_MASKS] = { 0x80u, 0x7Fu, 0x5Au, 0x0Fu, 0xF0u, 0x31u, 0x01u, 0xFFu };
+
+static uint32_t wmk_list(uint32_t fmt, int plain) {
+    StpList l; stp_begin(&l, SON_BASE, fmt, 0);
+    uint32_t vaddr = SON_VERTS;
+    stp_emit(&l, 0x24, 0);
+    stp_emit(&l, 0xE2, 0xC0D1u); stp_emit(&l, 0xE3, 0x2E3Fu);   /* dither offsets -4..3 */
+    stp_emit(&l, 0xE4, 0xD0C1u); stp_emit(&l, 0xE5, 0x3F2Eu);
+    stp_emit(&l, 0xE6, 8u);                                     /* NOR */
+    stp_emit(&l, 0xD3, 1u | 0x400u);                            /* depth alone, in stripes */
+    for (uint32_t x = 0; x < STP_CELLS_X * STP_PITCH; x += 2u)
+        stp_sprite(&l, &vaddr, 0u, (float)(STP_ORIGIN + x), (float)STP_ORIGIN, (float)(STP_ORIGIN + x + 2u),
+                   (float)(STP_ORIGIN + 5u * STP_PITCH), (x & 2u) ? 49152.0f : 16384.0f);
+    stp_emit(&l, 0xD3, 0);
+    for (uint32_t cell = 0; cell < WMK_CELLS; cell++) {
+        const uint32_t m = cell % WMK_MASKS, st = cell / WMK_MASKS;
+        if (m == WMK_8888_ONLY && fmt != 3u) continue;
+        stp_emit(&l, 0xE8, plain ? 0u : k_wmk_masks[m]);
+        stp_emit(&l, 0xE9, plain ? 0u : k_wmk_amasks[m]);
+        stp_emit(&l, 0x21, st == 1u || (st >= 4u && st < WMK_STATES) ? 1u : 0u);
+        stp_emit(&l, 0x20, st == 2u ? 1u : 0u);
+        stp_emit(&l, 0x28, st == 3u ? 1u : 0u);
+        stp_emit(&l, 0x24, st >= 4u && st < WMK_STATES ? 1u : 0u);
+        stp_emit(&l, 0x23, st == 5u || st == 6u || st == 8u ? 1u : 0u);
+        stp_emit(&l, 0xDE, 7u);                                 /* GEQUAL */
+        stp_emit(&l, 0xE7, 1u);                                 /* no depth writes */
+        if (st == 4u) {                                         /* GEQUAL 0x80; ZERO, REPLACE */
+            stp_emit(&l, 0xDC, 7u | (0x80u << 8) | (0xFFu << 16)); stp_emit(&l, 0xDD, 1u | (2u << 16));
+        } else if (st == 5u) {                                  /* ALWAYS; KEEP */
+            stp_emit(&l, 0xDC, 1u | (0x80u << 8) | (0x80u << 16)); stp_emit(&l, 0xDD, 0u);
+        } else if (st == 6u) {                                  /* NOTEQUAL bit 7; INCR, DECR, KEEP */
+            stp_emit(&l, 0xDC, 3u | (0x80u << 8) | (0x80u << 16)); stp_emit(&l, 0xDD, 4u | (5u << 8));
+        } else if (st == 7u) {                                  /* NOTEQUAL bit 7; REPLACE */
+            stp_emit(&l, 0xDC, 3u | (0x80u << 8) | (0x80u << 16)); stp_emit(&l, 0xDD, 2u << 16);
+            stp_emit(&l, 0xE9, 0u);
+        } else if (st == 8u) {                                  /* ALWAYS; KEEP, INCR, INCR */
+            stp_emit(&l, 0xDC, 1u | (0x80u << 8) | (0x80u << 16)); stp_emit(&l, 0xDD, (4u << 8) | (4u << 16));
+        }
+        static const uint32_t mode[WMK_CLEARS] = { 0x101u, 0x201u, 0x301u, 0x701u };
+        stp_emit(&l, 0xD3, st >= WMK_STATES ? mode[st - WMK_STATES] : 0u);
+        stp_cell_sprites(&l, &vaddr, cell, 32768.0f);
+    }
+    stp_emit(&l, 0xD3, 0); stp_emit(&l, 0xE8, 0); stp_emit(&l, 0xE9, 0);
+    stp_emit(&l, 0x23, 0); stp_emit(&l, 0x24, 0);
+    stp_end(&l);
+    return SON_LIST;
+}
+
+/* Every texture function, with the texture's alpha and without, and with the doubled colour, over a
+ * flat vertex colour and a hashed 32 x 32 texture read nearest, every other cell blended. A colour
+ * one away from ge.c's before the merge differs from it by the highest bit the mask lets through, so
+ * psp.frag must run the function in ge.c's integers under a partial mask. */
+#define WMK_TEX_FUNCS 20u
+#define WMK_TEX_CELLS (WMK_MASKS * WMK_TEX_FUNCS)
+#define WMK_TEX 0x08090000u
+static uint32_t wmk_tex_list(uint32_t fmt, int plain) {
+    for (uint32_t i = 0; i < 32u * 32u; i++)
+        ((uint32_t *)SR_HOST(WMK_TEX))[i] = wrap_hash(0x3294u + i * 40503u);
+    StpList l; stp_begin(&l, SON_BASE, fmt, 0);
+    uint32_t vaddr = SON_VERTS;
+    stp_emit(&l, 0x24, 0);
+    stp_emit(&l, 0xA0, WMK_TEX & 0x00FFFFFFu);
+    stp_emit(&l, 0xA8, 32u | ((WMK_TEX & 0xFF000000u) >> 8));
+    stp_emit(&l, 0xB8, 5u | (5u << 8));                         /* 32 x 32 */
+    stp_emit(&l, 0xC0, 0); stp_emit(&l, 0xC2, 0); stp_emit(&l, 0xC3, 3u);
+    stp_emit(&l, 0xC6, 0); stp_emit(&l, 0xC7, 0); stp_emit(&l, 0xCA, 0x3C96E1u);
+    stp_emit(&l, 0xCB, 0);
+    stp_emit(&l, 0x1E, 1); stp_emit(&l, 0x50, 0);
+    stp_emit(&l, 0x12, 3u | (7u << 2) | (3u << 7) | (1u << 23));
+    for (uint32_t cell = 0; cell < WMK_TEX_CELLS; cell++) {
+        const uint32_t m = cell % WMK_MASKS, fn = cell / WMK_MASKS;
+        if (m == WMK_8888_ONLY && fmt != 3u) continue;
+        stp_emit(&l, 0xE8, plain ? 0u : k_wmk_masks[m]);
+        stp_emit(&l, 0x21, (m + fn) & 1u);
+        stp_emit(&l, 0xC9, fn % 5u | ((fn / 5u) % 2u) << 8 | (fn / 10u) << 16);
+        const float x = (float)(STP_ORIGIN + STP_PITCH * (cell % STP_CELLS_X));
+        const float y = (float)(STP_ORIGIN + STP_PITCH * (cell / STP_CELLS_X));
+        DroTexVtx *v = (DroTexVtx *)SR_HOST(vaddr);
+        for (uint32_t i = 0; i < 2u; i++) {
+            const uint32_t h = wrap_hash(0x7E17u + cell * 2u + i);
+            const float o = i ? 3.0f : 1.0f, u = (float)(h % 26u), t = (float)((h >> 8) % 26u);
+            v[2u * i] = (DroTexVtx){ u, t, h, x + o, y + o, 32768.0f };
+            v[2u * i + 1u] = (DroTexVtx){ u + 6.0f, t + 6.0f, h, x + o + 6.0f, y + o + 6.0f, 32768.0f };
+        }
+        stp_emit(&l, 0x01, vaddr & 0x00FFFFFFu);
+        stp_emit(&l, 0x04, (6u << 16) | 4u);
+        vaddr += 4u * (uint32_t)sizeof(DroTexVtx);
+    }
+    stp_emit(&l, 0xE8, 0); stp_emit(&l, 0x1E, 0); stp_emit(&l, 0x50, 1);
+    stp_emit(&l, 0x12, (7u << 2) | (3u << 7) | (1u << 23));
+    stp_end(&l);
+    return SON_LIST;
+}
+
+static int coherence_run_write_mask(void) {
+    if (dro_interlock_refused()) {
+        printf("gpu coherence selftest: SKIP write-mask (SR_GPU_DST_READ=interlock was refused; the "
+               "reason is printed above)\n");
+        return 1;
+    }
+    uint8_t *gpu_out = (uint8_t *)malloc(FB_W * FB_H * 4u), *unmasked = (uint8_t *)malloc(FB_W * FB_H * 4u);
+    if (!gpu_out || !unmasked) { free(gpu_out); free(unmasked); return 0; }
+    GeState saved = *s_ge;
+    const int ordered = dro_ordered();
+    int ok = 1;
+    unsigned long long splits = 0, merged = 0, fallbacks = 0;
+    for (uint32_t run_i = 0; run_i < 8u; run_i++) {
+        const uint32_t fmt = run_i & 3u, textured = run_i >> 2;
+        uint32_t (*const list)(uint32_t, int) = textured ? wmk_tex_list : wmk_list;
+        const uint32_t cells = textured ? WMK_TEX_CELLS : WMK_CELLS;
+        const char *const what = textured ? "texture function" : "state";
+        const uint32_t bpp = fmt == 3u ? 4u : 2u;
+        SonRun run = {0};
+        uint32_t at = 0, g = 0, w = 0;
+        /* ge.c's picture without the masks, to show that each cell's mask keeps something. */
+        coherence_reset_targets();
+        son_fill_background(fmt);
+        ge_set_gpu_hooks(NULL);
+        ge_run_list(list(fmt, 1), 0);
+        ge_set_gpu_hooks(&k_hooks);
+        memcpy(unmasked, SR_HOST(SON_BASE), FB_W * FB_H * bpp);
+        if (!son_run_both(fmt, list(fmt, 0), 1, gpu_out, NULL, NULL, &run)) {
+            fprintf(stderr, "gpu coherence selftest [write-mask]: %ss, fmt=%u: the GPU run failed; %llu "
+                            "primitives took the software fallback\n", what, fmt, run.fallbacks);
+            ok = 0;
+            continue;
+        }
+        splits += run.splits; merged += run.ordered; fallbacks += run.fallbacks;
+        const unsigned differing = son_differing(fmt, gpu_out, &at, &g, &w);
+        if (differing || run.fallbacks) {
+            const uint32_t x = at & 0xFFFFu, y = at >> 16;
+            const uint32_t cell = (y - STP_ORIGIN) / STP_PITCH * STP_CELLS_X + (x - STP_ORIGIN) / STP_PITCH;
+            fprintf(stderr, "gpu coherence selftest [write-mask]: %ss, fmt=%u: %u pixels differ from ge.c, %llu "
+                            "primitives took the software fallback\n", what, fmt, differing, run.fallbacks);
+            if (differing)
+                fprintf(stderr, "gpu coherence selftest [write-mask]: fmt=%u cell=%u (mask %u, %s %u) x=%u y=%u "
+                                "gpu=%08x ge_c=%08x\n", fmt, cell, cell % WMK_MASKS, what, cell / WMK_MASKS, x,
+                        y, g, w);
+            ok = 0;
+        }
+        for (uint32_t cell = 0; cell < cells; cell++) {
+            const uint32_t m = cell % WMK_MASKS, st = cell / WMK_MASKS;
+            if ((m == WMK_8888_ONLY && fmt != 3u) || (!textured && st == WMK_STATES + 1u)) continue;   /* 0x201: alpha alone */
+            const uint32_t x0 = STP_ORIGIN + STP_PITCH * (cell % STP_CELLS_X);
+            const uint32_t y0 = STP_ORIGIN + STP_PITCH * (cell / STP_CELLS_X);
+            unsigned kept = 0;
+            for (uint32_t i = 0; i < STP_PITCH * STP_PITCH; i++) {
+                const size_t p = ((size_t)(y0 + i / STP_PITCH) * FB_W + x0 + i % STP_PITCH) * bpp;
+                kept += memcmp(unmasked + p, (const uint8_t *)SR_HOST(SON_BASE) + p, bpp) != 0;
+            }
+            if (!kept) {
+                fprintf(stderr, "gpu coherence selftest [write-mask]: fmt=%u cell=%u (mask %u, %s %u): the mask "
+                                "changes nothing in ge.c's picture\n", fmt, cell, m, what, st);
+                ok = 0;
+            }
+        }
+    }
+    *s_ge = saved;
+    coherence_reset_targets();
+    free(gpu_out); free(unmasked);
+    /* A blended state reads what the first sprite stored: a batch of its own on the snapshot path,
+     * interlock order on the other. */
+    if (ok && !(ordered ? merged : splits)) {
+        fprintf(stderr, "gpu coherence selftest [write-mask]: no blended state %s\n",
+                ordered ? "was ordered on the interlock path" : "split its batch on the snapshot path");
+        ok = 0;
+    }
+    if (ok)
+        printf("gpu coherence selftest: PASS %-22s 4 formats x %u cells (%u masks x %u states, %u clears and %u "
+               "texture functions) exact to ge.c, %llu software primitives, %llu splits, %llu merged in interlock order (%s path)\n",
+               "write-mask", WMK_CELLS + WMK_TEX_CELLS, WMK_MASKS, WMK_STATES, WMK_CLEARS, WMK_TEX_FUNCS, fallbacks, splits, merged,
+               ordered ? "interlock" : "snapshot");
     return ok;
 }
 
@@ -19395,30 +19846,21 @@ static const struct {
 /* PSP-GE-RASTER-001 (#343) on the Vulkan path at render scale 1. Every cell of the block above
  * runs the probe's own list, vertices, textures and destination pattern through ge.c with the
  * GPU hooks on, and the window read back from the GPU is compared with the digest the PSP-3000
- * gave (s_gr_psp, the table test_ge_raster_cells_match_psp also reads). Each cell is in exactly
- * one class, and a cell that changes class fails the case, so neither a new fallback nor a new
- * divergence can hide:
+ * gave (s_gr_psp, the table test_ge_raster_cells_match_psp also reads). A cell drawn by the software
+ * fallback fails the case, and so does one that leaves its class, so neither a new fallback nor a
+ * new divergence can hide:
  *  - drawn on the GPU and equal to the PSP (every cell not named below);
  *  - drawn on the GPU within a bound (k_gr_vk_divergent): the Vulkan blend and texture-function
  *    arithmetic most likely rounds in floating point where the PSP truncates integer products
  *    (not measured), so these may differ by 1 or 2 per channel; each pixel must stay within
  *    GR_VK_DIVERGENT_MAX_DELTA of ge.c's, which equals the PSP's (docs/HARDWARE_ORACLE.md, "GE raster pixel
  *    corpus"). Whether a cell lands on the PSP's value depends on the driver's rounding (lavapipe
- *    draws tf-mod-rgba-1 exact, an RTX 3080 does not), so equal passes too and is counted;
- *  - drawn by the software fallback (k_gr_vk_software): the backend refuses a primitive and
- *    ge.c draws it, which proves nothing about Vulkan's raster, but the window must still
- *    equal the PSP's after the readback. */
+ *    draws tf-mod-rgba-1 exact, an RTX 3080 does not), so equal passes too and is counted. */
 static const char *const k_gr_vk_divergent[] = {
     "b-sa-isa", "b-dc-sc", "b-idc-isc", "b-da-ida", "b-sub-sa-fix", "b-rsub-sa-isa",
     "tf-mod-rgb", "tf-mod-rgb-x2", "tf-mod-rgba", "tf-mod-rgba-x2", "tf-dec-rgba",
     "tf-dec-rgba-x2", "tf-bld-rgb", "tf-bld-rgb-x2", "tf-bld-rgba", "tf-bld-rgba-x2",
     "tf-mod-rgba-1", "tfa-mod-rgba", "tfa-bld-rgba", "tfa-add-rgba",
-};
-static const char *const k_gr_vk_software[] = {
-    /* Partial write masks (clear mode included). The Z-tested stencil cells (z-lt-st, z-gt-st)
-     * are drawn on the GPU as stencil passes (#3282), and the logic-op cells (lo-*) by psp.frag
-     * (#3285). */
-    "msk-8888", "msk-565", "clr-ca-msk",
 };
 
 static int gr_vk_named(const char *const *names, size_t n, const char *cell) {
@@ -19644,8 +20086,7 @@ static int coherence_run_psp_raster(void) {
                         "scale 1, not %d\n", s_scale);
         return 0;
     }
-    enum { GR_VK_SOFTWARE = sizeof(k_gr_vk_software) / sizeof(k_gr_vk_software[0]),
-           GR_VK_DIVERGENT = sizeof(k_gr_vk_divergent) / sizeof(k_gr_vk_divergent[0]) };
+    enum { GR_VK_DIVERGENT = sizeof(k_gr_vk_divergent) / sizeof(k_gr_vk_divergent[0]) };
     const uint32_t clut = 0x08618000u;
     uint32_t tex[GR_T_COUNT];
     for (uint32_t t = 0; t < GR_T_COUNT; t++) {
@@ -19654,7 +20095,7 @@ static int coherence_run_psp_raster(void) {
     }
     gr_clut((uint8_t *)SR_HOST(clut));
     GeState saved = *s_ge;
-    unsigned gpu_match = 0, gpu_div = 0, sw_cells = 0, div_exact = 0;
+    unsigned gpu_match = 0, gpu_div = 0, div_exact = 0;
     uint32_t worst_div = 0;
     int ok = 1;
     for (uint32_t k = 0; k < GR_CELL_COUNT; k++) {
@@ -19676,7 +20117,6 @@ static int coherence_run_psp_raster(void) {
             ok = 0;
             continue;
         }
-        const int want_sw = gr_vk_named(k_gr_vk_software, GR_VK_SOFTWARE, c->name);
         const int want_div = gr_vk_named(k_gr_vk_divergent, GR_VK_DIVERGENT, c->name);
         const int ref_ok = gr_digest(ref) == s_gr_psp[k].psp;
         const int matches = gr_digest(px) == s_gr_psp[k].psp;
@@ -19696,7 +20136,6 @@ static int coherence_run_psp_raster(void) {
                         : "neither drawn on the GPU nor by the fallback";
         int pass;
         if (!ref_ok) pass = 0;
-        else if (want_sw) pass = on_sw && matches;
         else if (want_div) pass = on_gpu && delta <= GR_VK_DIVERGENT_MAX_DELTA;   /* equal included */
         else pass = on_gpu && matches;
         if (on_gpu && !matches) {
@@ -19705,24 +20144,21 @@ static int coherence_run_psp_raster(void) {
         } else if (on_gpu) {
             gpu_match++;
             if (want_div) div_exact++;
-        } else if (on_sw) {
-            sw_cells++;
         }
         if (pass) continue;
         ok = 0;
         fprintf(stderr, "gpu coherence selftest [psp-raster/%s]: %s (fell %llu, sync %d), expected %s; "
                 "largest field difference from ge.c %u; ge.c %s the PSP; gpu=0x%016llx psp=0x%016llx",
                 c->name, got, fell, sync,
-                want_sw ? "software fallback, equal to the PSP"
-                        : want_div ? "GPU, within 2 per field of ge.c (which equals the PSP)" : "GPU, equal to the PSP",
+                want_div ? "GPU, within 2 per field of ge.c (which equals the PSP)" : "GPU, equal to the PSP",
                 (unsigned)delta, ref_ok ? "equals" : "does not equal",
                 (unsigned long long)gr_digest(px), (unsigned long long)s_gr_psp[k].psp);
         for (uint32_t i = 0; i < GR_N; i++)
             fprintf(stderr, "%s%08x", i % GR_WW ? " " : "\n  ", (unsigned)px[i]);
         fprintf(stderr, "\n");
     }
-    for (size_t n = 0; n < GR_VK_SOFTWARE + GR_VK_DIVERGENT; n++) {
-        const char *name = n < GR_VK_SOFTWARE ? k_gr_vk_software[n] : k_gr_vk_divergent[n - GR_VK_SOFTWARE];
+    for (size_t n = 0; n < GR_VK_DIVERGENT; n++) {
+        const char *name = k_gr_vk_divergent[n];
         uint32_t k = 0;
         while (k < GR_CELL_COUNT && strcmp(gr_cells[k].name, name) != 0) k++;
         if (k == GR_CELL_COUNT) {
@@ -19736,9 +20172,8 @@ static int coherence_run_psp_raster(void) {
     if (ok)
         printf("gpu coherence selftest: PASS %-22s PSP-GE-RASTER-001 at 1x: %u cells drawn on the GPU "
                "equal the PSP (%u of them pinned as rounding cells, exact on this driver), %u differ as "
-               "pinned (at most %u per field), %u drawn by the software fallback equal the PSP (%u cells)\n",
-               "psp-raster", gpu_match, div_exact, gpu_div, (unsigned)worst_div, sw_cells,
-               (unsigned)GR_CELL_COUNT);
+               "pinned (at most %u per field), none drawn by the software fallback (%u cells)\n",
+               "psp-raster", gpu_match, div_exact, gpu_div, (unsigned)worst_div, (unsigned)GR_CELL_COUNT);
     return ok;
 }
 
@@ -27757,6 +28192,8 @@ static int coherence_selftest_cases(void) {
         if (strcmp(only, "stencil-once") == 0) return coherence_run_stencil_once();
         if (strcmp(only, "tnl-parity") == 0) return coherence_run_tnl_parity();
         if (strcmp(only, "stencil-order") == 0) return coherence_run_stencil_order();
+        if (strcmp(only, "stencil-own-texture") == 0) return coherence_run_stencil_own_texture();
+        if (strcmp(only, "write-mask") == 0) return coherence_run_write_mask();
         if (strcmp(only, "stencil-parity") == 0) return coherence_run_stencil_parity();
         if (strcmp(only, "logic-op") == 0) return coherence_run_logic_op();
         if (strcmp(only, "fallback-reasons") == 0) return coherence_run_fallback_reasons();
@@ -27954,6 +28391,8 @@ static int coherence_selftest_cases(void) {
     if (!coherence_run_dst_read()) ok = 0;
     if (!coherence_run_stencil_once()) ok = 0;
     if (!coherence_run_stencil_order()) ok = 0;
+    if (!coherence_run_stencil_own_texture()) ok = 0;
+    if (!coherence_run_write_mask()) ok = 0;
     if (!coherence_run_tnl_parity()) ok = 0;
     /* Last: it rewrites ge.c's depth surface. */
     if (!coherence_run_scaled_upload()) ok = 0;

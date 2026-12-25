@@ -86,8 +86,8 @@ Enabled with `SR_GPU_GE=1`. Implementation:
   retarget, texture-from-VRAM, CLUT-from-VRAM, present, software fallback) the target
   is rendered and written back to guest VRAM + the software z-buffer in the native
   format (16-bit round trip is lossless). Anything unsupported — clear-mode lines and
-  points, textured ones with mip levels, lines textured from the framebuffer they draw,
-  partial-channel write masks — flushes and falls back to the software
+  points, textured ones with mip levels, lines textured from the framebuffer they
+  draw — flushes and falls back to the software
   rasterizer in correct order. Presentation/snapshot code is unchanged.
 - A target is known by its address. When the GE draws at that address with another stride or format,
   as a glow pass draws its smaller 8888 copies over the 5650 back buffer several times a frame, the
@@ -117,6 +117,17 @@ Enabled with `SR_GPU_GE=1`. Implementation:
   fixed-function blend, as one in VRAM does, so guest memory may then differ from `ge.c`'s by up to 2 a colour
   channel for each blend over a pixel (the bound below), never in alpha. `ram-target` in `gpu-coherence-selftest`
   compares guest memory at each run's end, and holds its blended 8888 cell to that bound.
+- A write mask that keeps some bits of a channel and writes others (#3294) is applied in
+  `psp.frag`, as the last step of the pixel, from the destination it reads (`BL_WMASK`); the
+  Vulkan colour write mask takes the channels that are kept or written whole, judged on the bits
+  the framebuffer format stores. Blended primitives of such a state split where they meet on the
+  snapshot path; unblended ones share a batch, because none of them changes a kept bit.
+  Under such a mask the texture function runs in `ge.c`'s integers, because a colour one step away
+  before the merge can differ in the highest bit the mask lets through. The `write-mask` cell of
+  `gpu-coherence-selftest` compares it with `ge.c` bit for bit, for flat colours and for every
+  texture function over a flat colour and a nearest-filtered texture. A linear-filtered or mipmapped
+  texel, an interpolated vertex colour and a fog factor can still be a step away, and the mask can
+  then show that as a larger difference.
 - Ordered dithering is reproduced: `psp.frag` adds the GE's 4x4 matrix (the `dith` push
   constant, enabled by flag bit 512) at the guest pixel position, after the shader blend and
   before the 16-bit store quantization, as `ge.c` does. Fixed-function

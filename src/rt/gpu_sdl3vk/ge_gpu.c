@@ -77,7 +77,8 @@
  *    stencil passes and a colour batch over one snapshot (append_stencil_passes, #3282): each
  *    pass writes alpha alone on the pixels one op owns, picked by the inverted stencil test or
  *    the inverted depth test. A draw of more than one batch that textures from its own
- *    framebuffer with the alpha or colour test on takes the software rasterizer. A stencil
+ *    framebuffer with the alpha or colour test on takes the software rasterizer, unless its
+ *    scissor leaves the texture out (tex_outside_scissor). A stencil
  *    state whose result depends on the stencil it overwrites (stencil_reads_own_writes), and
  *    every set of stencil passes, never shares a batch between primitives whose boxes meet on
  *    the snapshot path, so each reads a snapshot holding the ones before it. On the interlock
@@ -93,8 +94,8 @@
  *    store 0, with no snapshot; a blended colour is then the fixed-function blend's, within
  *    blend-parity-ff's bound of ge.c, as for a draw without the stencil test.
  *  - Write masks: a channel whose native bits are all masked or all written maps to the
- *    colour write mask; any other mask (and in clear mode an alpha mask that is not) falls
- *    back to ge.c (gpu_state_unsupported_reason).
+ *    colour write mask. Any other mask (and in clear mode an alpha mask that is not) is merged
+ *    per bit in psp.frag from the destination it reads (BL_WMASK, #3294).
  *  - Lines: a line runs ge.c draw_line_vtx's DDA here and draws its pixels as one-pixel
  *    quads (hook_line), a textured one at the texel each pixel samples in ge.c. A point is a
  *    one-pixel quad with ge.c's values (hook_point). Lines textured from
@@ -313,9 +314,9 @@ typedef struct {
     /* 1: a write-once stencil state (stencil_write_once). Primitives that overlap share the batch,
      * and the snapshot path draws its triangles last to first (submit_range). */
     uint8_t once;
-    /* 1: primitives whose boxes meet share this stencil batch that reads its own writes, because
-     * the interlock orders its fragments (interlock_orders). Its op must take the interlock
-     * (submit_list). */
+    /* 1: primitives whose boxes meet, or the triangles of one T&L primitive, share this stencil batch
+     * that reads its own writes, because the interlock orders its fragments (interlock_orders). Its
+     * op must take the interlock (submit_list). */
     uint8_t ordered;
     /* With a scaled copy bound (tex_scale.h): the entry's unscaled set, which a draw that maps one
      * texel to one pixel binds instead (xs_onetoone_plain). VK_NULL_HANDLE otherwise. */
@@ -3294,6 +3295,13 @@ static int ge_logic_active(const GeState *g) {
 #endif
 }
 
+/* A write mask that keeps some bits of a channel and writes others (#3294): the colour write mask
+ * is per channel, so psp.frag merges the kept bits from the destination (bl[0] BL_WMASK), as the
+ * last step of the pixel. bl[1] bits 8-31 carry the RGB mask on the framebuffer's native lattice, above the
+ * render scale; a clear's alpha mask rides in bl[3] bits 24-31. */
+#define BL_WMASK (1u << 29)
+#define BL_WMASK_RGB_SHIFT 8
+
 /* Does logic operation `op` read the destination? CLEAR (0), COPY_INVERTED (12) and SET (15)
  * store a value of the source colour alone. */
 static int logic_op_reads_dst(uint32_t op) {
@@ -3313,7 +3321,8 @@ static int batch_logic_reads_dst(const Batch *b) {
 }
 
 static int batch_reads_dst(const Batch *b) {
-    return (((uint32_t)b->pc.cfg[0] >> 8) & (F_SHBLEND | F_STENCIL)) != 0 || batch_logic_reads_dst(b);
+    return (((uint32_t)b->pc.cfg[0] >> 8) & (F_SHBLEND | F_STENCIL)) != 0 || batch_logic_reads_dst(b) ||
+           ((uint32_t)b->pc.bl[0] & BL_WMASK) != 0u;
 }
 
 /* Which destination-reading batches keep their op on the snapshot path (#2109). A batch that
@@ -3384,12 +3393,17 @@ static void rmw_target_fallback(const char *what) {
     fprintf(stderr, "gegpu: a target could not make %s; its ops keep the destination snapshot\n", what);
 }
 
+/* Can an op into `t` take the interlock at all? The device must have it, and the target its RMW
+ * objects (a target in s_tgts; a wing canvas has none). The one test op_rmw, which routes an op, and
+ * interlock_orders, which predicts it when a batch is built, share. */
+static int target_has_rmw(const Target *t) { return s_dst_interlock && t && t->rmw_set && t->fb_rmw; }
+
 /* Does the op [0, n) of `arr` into `t` take the interlock? It must read the destination, no batch
- * that does may be one rmw_refuses names, and the target must have its RMW objects (a target in
- * s_tgts; a wing canvas has none). The host twin does not enter the decision: the image is drawn
+ * that does may be one rmw_refuses names, and the target must have its RMW objects
+ * (target_has_rmw). The host twin does not enter the decision: the image is drawn
  * as in a twin-off run, and the twin's pass follows the op (submit_range). */
 static int op_rmw(const Target *t, const Batch *arr, uint32_t n) {
-    if (!s_dst_interlock || !t->rmw_set || !t->fb_rmw) return 0;
+    if (!target_has_rmw(t)) return 0;
 #if SR_GPU_DSTREAD_MUTANT == 8
     if (s_twin) return 0;
 #endif
@@ -4127,6 +4141,14 @@ static int submit_list_ops(Target *t, const Batch *arr, uint32_t n) {
         }
         if (ok) s_cnt_rmw_ops++;
         return ok;
+    }
+    for (uint32_t j = 0; j < n; j++) {
+        /* interlock_orders promised this batch an interlock op, and submit_list keeps the promise. */
+        static int said;
+        if (!arr[j].ordered || said) continue;
+        said = 1;
+        fprintf(stderr, "gegpu: a batch built for the interlock is drawn from the destination snapshot; its "
+                "overlapping primitives miss each other's pixels\n");
     }
     int ok = 1;
     uint32_t i = 0;
@@ -5253,7 +5275,8 @@ static VkDescriptorSet twin_dset(const Batch *b) {
 /* The twin pass's push constants for batch `b`: the authentic ones with the picture options. */
 static void twin_pc(const Batch *b, PushPC *out) {
     *out = b->pc;
-    out->bl[1] = (int32_t)s_tscale;        /* guest-pixel dither keying at the twin's scale */
+    /* guest-pixel dither keying at the twin's scale; the bits above it are the write mask */
+    out->bl[1] = (int32_t)(((uint32_t)b->pc.bl[1] & ~0xFFu) | (uint32_t)s_tscale);
     if (s_twin_color) {
         uint32_t cfg = (uint32_t)out->cfg[0];
         cfg &= ~((uint32_t)F_DITHER << 8);
@@ -9558,6 +9581,34 @@ static int tex_is_target_image(uint32_t stride, uint32_t fmt, uint32_t toff) {
  * target it starts in (tex_bind_span): the whole texture is decoded from guest VRAM. */
 static int s_tex_span;
 
+/* The GE write mask (PMSKC, PMSKA) in the framebuffer format's native bits, each channel expanded
+ * back to eight by bit replication (ge.c fb_write_mask_native): 0 writes the whole channel, 0xFF
+ * keeps it, anything else is partial. Mask bits below the stored ones never count: 0x070307 on a
+ * 5650 target masks nothing. A 5650 pixel has no alpha bits, so its alpha is never masked. */
+typedef struct { uint32_t c[4]; } NativeMask;   /* R, G, B, A */
+static NativeMask native_write_mask(const GeState *g) {
+    static const uint8_t bits[4][4] = { { 5, 6, 5, 0 }, { 5, 5, 5, 1 }, { 4, 4, 4, 4 }, { 8, 8, 8, 8 } };
+    const uint32_t mask = (g->mask_rgb & 0x00FFFFFFu) | (((uint32_t)g->mask_alpha & 0xFFu) << 24);
+    NativeMask m;
+    for (int i = 0; i < 4; i++) {
+        const uint32_t n = bits[g->fbfmt & 3u][i];
+        uint32_t v = n ? ((mask >> (8 * i)) & 0xFFu) >> (8u - n) << (8u - n) : 0u;
+        for (uint32_t have = n; n && have < 8u; have *= 2u) v |= v >> have;
+        m.c[i] = v;
+    }
+    return m;
+}
+
+/* Does the state need psp.frag's write mask merge (BL_WMASK)? It does when a channel it writes has a
+ * partial mask: colour outside clear mode, and in clear mode the planes the clear writes. A draw's
+ * alpha is the stencil, which the shader stores under its own mask. */
+static int write_mask_partial(const GeState *g, const NativeMask *m) {
+    const int color = !g->clear || (g->clear_mode & 0x100u), alpha = g->clear && (g->clear_mode & 0x200u);
+    for (int i = 0; i < 4; i++)
+        if ((i < 3 ? color : alpha) && m->c[i] != 0u && m->c[i] != 0xFFu) return 1;
+    return 0;
+}
+
 /* Build pipeline key + push constants for the current GE state. Always succeeds. */
 /* ---- palettes of render targets read as CLUT32 (#3216) -----------------------------------
  * A title may draw into an 8888 target and then sample it as a CLUT32 texture: each texel's four
@@ -9650,16 +9701,17 @@ static void build_state(int persp, int sprite, Batch *b) {
     if (sx1 > sx2 || sy1 > sy2) { b->sw = 0; return; }   /* nothing drawable */
     b->sx = sx1; b->sy = sy1; b->sw = sx2 - sx1 + 1; b->sh = sy2 - sy1 + 1;
 
-    /* Color write mask. gpu_state_unsupported_reason sends every mask that is not all or
-     * nothing per native channel to ge.c, so here a byte >= 0x80 means the channel is masked.
+    /* Color write mask: a channel whose native bits are all masked is left out of it, and one with
+     * some of them masked is written whole, with the kept bits merged in by psp.frag (BL_WMASK).
      * Clear mode honours PMSKC/PMSKA as a draw does (ge.c clear sprites; PSP-GE-RASTER-001
      * clr-ca-msk). */
-    const uint32_t mr = g->mask_rgb & 0xFF, mg = (g->mask_rgb >> 8) & 0xFF, mb = (g->mask_rgb >> 16) & 0xFF;
-    const uint32_t ma = (uint32_t)g->mask_alpha & 0xFF;
-    const uint32_t rgb_bits = (mr >= 0x80 ? 0 : VK_COLOR_COMPONENT_R_BIT) | (mg >= 0x80 ? 0 : VK_COLOR_COMPONENT_G_BIT)
-                            | (mb >= 0x80 ? 0 : VK_COLOR_COMPONENT_B_BIT);
+    const NativeMask nm = native_write_mask(g);
+    const int wmask = write_mask_partial(g, &nm);
+    const uint32_t rgb_bits = (nm.c[0] == 0xFFu ? 0 : VK_COLOR_COMPONENT_R_BIT) |
+                              (nm.c[1] == 0xFFu ? 0 : VK_COLOR_COMPONENT_G_BIT) |
+                              (nm.c[2] == 0xFFu ? 0 : VK_COLOR_COMPONENT_B_BIT);
     if (clear) {
-        *k = pipe_clear_key(g->clear_mode, rgb_bits, ma < 0x80);
+        *k = pipe_clear_key(g->clear_mode, rgb_bits, nm.c[3] != 0xFFu);
     } else {
         /* Outside clear mode PSP alpha is the stencil plane: a draw without the stencil
          * test preserves destination alpha, and one with it stores the shader's stencil
@@ -9693,6 +9745,7 @@ static void build_state(int persp, int sprite, Batch *b) {
 #if SR_GPU_LOGIC_MUTANT != 2
                   logic ||
 #endif
+                  wmask ||
                   blend_needs_shader(sfp, dfp, eq, g->blend_fixa, g->blend_fixb);
         if (shblend) {
             if (sr_perf_enabled) sr_perf_ge_event(SR_PERF_GE_SHBLEND_STATE, 1);
@@ -9811,6 +9864,12 @@ static void build_state(int persp, int sprite, Batch *b) {
         b->pc.bl[0] = (int32_t)((uint32_t)b->pc.bl[0] | BL_LOGIC | (op << BL_LOGIC_SHIFT));
     }
     b->pc.bl[1] = (int32_t)s_scale;   /* guest-pixel dither keying at higher scales */
+    if (wmask) {
+        const uint32_t rgb = nm.c[0] | (nm.c[1] << 8) | (nm.c[2] << 16);
+        b->pc.bl[0] = (int32_t)((uint32_t)b->pc.bl[0] | BL_WMASK);
+        b->pc.bl[1] = (int32_t)((uint32_t)b->pc.bl[1] | (rgb << BL_WMASK_RGB_SHIFT));
+        if (clear) b->pc.bl[3] = (int32_t)(nm.c[3] << 24);
+    }
     if (stencil) {
         flags |= F_STENCIL;
         b->pc.bl[2] = (int32_t)(g->stencil_test & 0xFFFFFFu);
@@ -10044,7 +10103,7 @@ static void build_state(int persp, int sprite, Batch *b) {
      * the batch reads what a copy taken here would have held. Draws batched under this one
      * state blend against that snapshot (intra-batch overlap reads the pre-batch destination,
      * the documented shader-blend hazard). */
-    if (shblend || stencil || (logic && logic_op_reads_dst(g->logic_op))) {
+    if (shblend || stencil || wmask || (logic && logic_op_reads_dst(g->logic_op))) {
         s_replay_stats.snapshot_requests++;
         if (s_cpu_profile) s_cpu_profile_stats.snapshot_requests++;
         if (sr_perf_enabled) sr_perf_ge_event(SR_PERF_GE_SNAPSHOT_REQUEST, 1);
@@ -10176,9 +10235,12 @@ static void state_get(int persp, int sprite, Batch *out) {
  * blending keeps its documented intra-batch hazard (header). A logic-op state that reads the
  * destination, through its operation or its blend, reads its own writes too (#3285): its primitives
  * split where they meet on the snapshot path, as a stencil state's do, so each one's operation sees
- * the pixels the one before it stored, as in ge.c. */
+ * the pixels the one before it stored, as in ge.c. So does a blended state with a partial write
+ * mask (BL_WMASK, #3294). An unblended one does not: every primitive of the batch keeps the same
+ * bits, which none of them changes, so the bits from before the batch are the ones ge.c keeps. */
 static int stencil_reads_own_writes(const Batch *b) {
     const uint32_t flags = (uint32_t)b->pc.cfg[0] >> 8;
+    if (((uint32_t)b->pc.bl[0] & BL_WMASK) && (flags & F_SHBLEND)) return 1;
 #if SR_GPU_LOGIC_MUTANT != 1
     if (((uint32_t)b->pc.bl[0] & BL_LOGIC) && batch_reads_dst(b)) return 1;
 #endif
@@ -10407,7 +10469,7 @@ static void append_depth_blind(const Batch *b, uint32_t first, uint32_t count, i
  * order, or in the shader inside the interlock (rmw_shader_depth), so a primitive reads the
  * colour, stencil and depth that the primitives before it in the batch left, as in ge.c. */
 static int interlock_orders(const Batch *b) {
-    return s_dst_interlock && s_cur && s_cur->rmw_set && s_cur->fb_rmw && !rmw_refuses(b);
+    return target_has_rmw(s_cur) && !rmw_refuses(b);
 }
 
 /* Set when ge.c is handed a primitive (software_fallback_handover), cleared when the GPU queues
@@ -10432,7 +10494,9 @@ static void append(Batch *b, uint32_t first, uint32_t count) {
     const int self_dep = passes || (!(b->once && !b->key.tnl) && stencil_reads_own_writes(b));
     SnapRect prim = !self_dep ? k_snap_rect_empty
                   : b->key.tnl ? tnl_rect(b, first, count) : verts_rect(b, first, count);
-    b->ordered = 0;
+    /* A T&L primitive of several triangles that reads its own writes is here only because the
+     * interlock orders them (tnl_prim_declined), so its batch must take it, whatever it meets. */
+    b->ordered = (uint8_t)(self_dep && b->key.tnl && count > 3u);
     if (passes) {
         append_stencil_passes(b, first, count, &prim);
         return;
@@ -10453,6 +10517,7 @@ static void append(Batch *b, uint32_t first, uint32_t count) {
             if (!meets || interlock_orders(b)) {
                 last->count += count;
                 if (self_dep) snap_rect_union(&s_tail_prims, &prim);
+                last->ordered |= b->ordered;
                 if (meets) { last->ordered = 1; s_cnt_ordered_merges++; }
                 if (s_cpu_profile) s_cpu_profile_stats.append_merges++;
                 return;
@@ -10474,38 +10539,16 @@ static void ensure_room(uint32_t verts) {
     }
 }
 
-static int native_rgb_mask_exact(void) {
-    uint32_t mr=s_ge->mask_rgb&0xFF, mg=(s_ge->mask_rgb>>8)&0xFF, mb=(s_ge->mask_rgb>>16)&0xFF;
-    uint32_t rm,gm,bm,rfull,gfull,bfull;
-    switch (s_ge->fbfmt&3) {
-        case 0: rm=mr>>3; gm=mg>>2; bm=mb>>3; rfull=bfull=31; gfull=63; break;
-        case 1: rm=mr>>3; gm=mg>>3; bm=mb>>3; rfull=gfull=bfull=31; break;
-        case 2: rm=mr>>4; gm=mg>>4; bm=mb>>4; rfull=gfull=bfull=15; break;
-        default:rm=mr; gm=mg; bm=mb; rfull=gfull=bfull=255; break;
-    }
-    return (rm==0||rm==rfull)&&(gm==0||gm==gfull)&&(bm==0||bm==bfull);
-}
-
-/* The alpha (stencil) write mask in native bits is all or nothing: 565 has no alpha and 5551
- * one bit; 4444 keeps the top nibble and 8888 the byte. */
-static int native_alpha_mask_exact(void) {
-    const uint32_t ma = (uint32_t)s_ge->mask_alpha & 0xFF;
-    switch (s_ge->fbfmt & 3) {
-        case 0: case 1: return 1;
-        case 2: return (ma >> 4) == 0 || (ma >> 4) == 15;
-        default: return ma == 0 || ma == 255;
-    }
-}
-
 /* Vulkan now carries EVERY blend state: exact fixed function where it maps, shader
  * blending against a destination snapshot everywhere else (including post-blend 16-bit
  * quantization and post-blend dither, which run in the shader in hardware order — see
  * build_state). Only states the batch model cannot express at all remain on ge.c, the
- * behavioral arbiter: per-bit write masks and the stencil states below (both of which
- * read-modify-write destination bits per pixel). The color test reads no destination: psp.frag
- * runs it (F_CTEST). psp.frag also runs every logic op against the destination it reads
- * (BL_LOGIC), in every batch that writes colour: GEGPU_FALLBACK_LOGIC_OP keeps its place in the
- * counts, and no state gives it (#3285). */
+ * behavioral arbiter: the stencil states below, which read-modify-write destination bits per
+ * pixel. The color test reads no destination: psp.frag runs it (F_CTEST). psp.frag also runs every
+ * logic op (BL_LOGIC) in every batch that writes colour, and per-bit write masks (BL_WMASK), against
+ * the destination it reads. No state gives GEGPU_FALLBACK_LOGIC_OP (#3285) or
+ * GEGPU_FALLBACK_WRITE_MASK (#3294); both keep their place in the counts, whose columns and names
+ * other tools read. */
 
 /* Whether a texture level's bytes meet rows [row0, row1) of the framebuffer the draw writes. */
 static int tex_level_meets_own_fb(uint32_t addr, uint32_t bufw, int w, int h, uint32_t row0, uint32_t row1) {
@@ -10523,12 +10566,35 @@ static int tex_level_meets_own_fb(uint32_t addr, uint32_t bufw, int w, int h, ui
  * every other state whose ops can run there a set of stencil passes (append_stencil_passes),
  * except for a draw that textures from the framebuffer it draws with the alpha or colour test
  * on: a later batch of the draw would test texels an earlier one may have drawn, so that draw
- * stays on ge.c. Clear mode ignores the stencil test (ge.c put_px_rgba). */
+ * stays on ge.c, unless its scissor keeps it off the texture (tex_outside_scissor, #3282). Clear
+ * mode ignores the stencil test (ge.c put_px_rgba). */
+
+/* Does the scissor keep every pixel this state can draw off its texture, a rectangle of the same
+ * framebuffer (an off-screen part of the buffer used as a texture)? Then no batch of the draw, and
+ * no primitive before it in the same state, changes a texel. Answered only where the texture's
+ * texels are the framebuffer's pixels: the same format and stride, a whole pixel offset from the base, no
+ * swizzle, no mip level and no reordering view of VRAM. The texture unit clamps or wraps each texel
+ * index inside the texture's size (ge.c tex_coord), so it reads nothing outside the rectangle. */
+static int tex_outside_scissor(void) {
+    const GeState *g = s_ge;
+    const uint32_t stride = g->fbw ? g->fbw : 512u, bpp = (g->fbfmt & 3u) == 3u ? 4u : 2u;
+    if (g->tex_fmt != (g->fbfmt & 3u) || g->tex_bufw != stride || g->tex_swizzle || ge_tex_mip_active(g) ||
+        (is_vram(g->tex_addr) && (g->tex_addr & 0x00200000u)) || (is_vram(g->fbp) && (g->fbp & 0x00200000u)) ||
+        g->tex_w <= 0 || g->tex_h <= 0)
+        return 0;
+    const uint32_t fb0 = tgt_key(g->fbp), t0 = tgt_key(g->tex_addr);
+    if (t0 < fb0 || (t0 - fb0) % bpp != 0u) return 0;
+    const int x0 = (int)((t0 - fb0) / bpp % stride), y0 = (int)((t0 - fb0) / bpp / stride);
+    const int x1 = x0 + g->tex_w, y1 = y0 + g->tex_h;
+    if (x1 > (int)stride || y1 > FB_H) return 0;
+    return x1 <= (int)g->scis_x1 || (int)g->scis_x2 < x0 || y1 <= (int)g->scis_y1 || (int)g->scis_y2 < y0;
+}
+
 static int tex_reads_own_fb_tested(void) {
     const GeState *g = s_ge;
     if (!g->tex_enable || !g->tex_addr) return 0;
     if (!(g->atest_enable && (g->atest & 7u) != 1u) && !color_test_active(g)) return 0;
-    return tex_level_meets_own_fb(g->tex_addr, g->tex_bufw, g->tex_w, g->tex_h, 0u, FB_H);
+    return tex_level_meets_own_fb(g->tex_addr, g->tex_bufw, g->tex_w, g->tex_h, 0u, FB_H) && !tex_outside_scissor();
 }
 
 /* A draw into a framebuffer in main RAM that textures, at any level, from rows of it that the scissor
@@ -10560,12 +10626,6 @@ static int stencil_gpu_supported(void) {
 
 static int gpu_state_unsupported_reason(void) {
     if (!stencil_gpu_supported()) return GEGPU_FALLBACK_STENCIL;
-    if ((!s_ge->clear || (s_ge->clear_mode & 0x100)) && !native_rgb_mask_exact())
-        return GEGPU_FALLBACK_WRITE_MASK;
-    /* Only clear mode needs this: outside it, the stencil value the shader stores already
-     * carries the alpha write mask. */
-    if (s_ge->clear && (s_ge->clear_mode & 0x200) && !native_alpha_mask_exact())
-        return GEGPU_FALLBACK_WRITE_MASK;
     /* Framebuffer placements the persistent-target model cannot represent: a color buffer whose
      * rows leave main RAM or that lies in no memory, one in main RAM the draw also textures from
      * (ram_fb_feedback), a stride above the largest a target takes, and a depth stride (zbw, or with
@@ -11522,14 +11582,18 @@ static int tnl_alloc(void) {
     return 1;
 }
 
-/* Does hook_tnl_prim decline a GPU T&L primitive of `ntri` triangles in state `b`? A depth-blind
- * state whose stencil reads its own writes (append_depth_blind) splits primitives that meet, but a
- * T&L primitive is one append: its colour batch would test every triangle against the stencil from
- * before the primitive. A set of stencil passes (append_stencil_passes) splits every pair of
- * primitives that meet, so its triangles must reach append one by one too. Declined, ge.c's T&L
- * sends each triangle to hook_tri, which splits them. */
+/* Does hook_tnl_prim decline a GPU T&L primitive of `ntri` triangles in state `b`, for the target
+ * begin_target made current? A T&L primitive is one append, and append splits only between appends:
+ * where the state reads its own writes (stencil_reads_own_writes), each triangle would read the
+ * destination from before the primitive, not what an earlier triangle of it stored (#3297). Only
+ * the interlock orders the triangles inside one batch (interlock_orders), and not in a depth-blind
+ * pair, whose colour batch draws every triangle before the stencil batch writes, nor in a set of
+ * stencil passes, which splits every pair of primitives that meet. Declined, ge.c's T&L sends each
+ * triangle to hook_tri, which splits them. */
 static int tnl_prim_declined(const Batch *b, uint32_t ntri) {
-    return ntri > 1u && ((stencil_depth_blind(b) && stencil_reads_own_writes(b)) || stencil_passes(b));
+    if (ntri <= 1u) return 0;
+    return stencil_passes(b) ||
+           (stencil_reads_own_writes(b) && (stencil_depth_blind(b) || !interlock_orders(b)));
 }
 
 /* ge.c proved the PRIM's triangles reach the rasterizer from psp_tnl.vert with the bits its
@@ -11568,7 +11632,6 @@ static int hook_tnl_prim(const GeTnlPrim *p) {
     state_get(1, 0, &b);
     if (nocull) b.key.cull = VK_CULL_MODE_NONE;
     b.key.tnl = 1;
-    if (tnl_prim_declined(&b, p->ntri)) return cpu_profile_hook_leave(0);
     /* A level of detail picked per fragment needs its triangle's three positions (tri_lod_box),
      * which psp_tnl.vert, one vertex at a time, does not have: ge.c's T&L sends each to hook_tri. */
     if (((uint32_t)b.pc.cfg[0] >> 8) & F_LODFRAG) return cpu_profile_hook_leave(0);
@@ -11579,6 +11642,7 @@ static int hook_tnl_prim(const GeTnlPrim *p) {
     /* Without a target, decline: ge.c's own T&L then reaches hook_tri, which decides the
      * draw exactly as it does when GPU T&L is off. */
     if (!begin_target()) return cpu_profile_hook_leave(0);
+    if (tnl_prim_declined(&b, p->ntri)) return cpu_profile_hook_leave(0);
     /* Room for the batches one append adds: three for a set of stencil passes. */
     if (s_ntnl + nv > MAX_TNL_VERTS || s_ntnlp >= MAX_TNL_PARAMS || s_nbatch >= MAX_BATCH - 2)
         submit_pending();
