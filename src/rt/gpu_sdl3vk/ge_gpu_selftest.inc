@@ -11485,6 +11485,32 @@ static int coherence_run_depth_partial_order(void) {
         const SdaStep s[5] = { held, depth, over, again, store };
         ok = sda_compare("depth-order-both-sides", s, 5) && ok;
     }
+    {   /* the depth is drawn over the target's pixels: only where the CPU sees it, eight rows from its place;
+         * and first, before more boxes elsewhere than the buffer remembers. A load beside the pixels then takes
+         * the depth of those rows to guest VRAM. The buffer is there before the target is drawn */
+        const SdaStep beside = { .access = SDA_LOAD, .at = sda_px(SDA_Z, 300u, 140u) };
+        SdaStep corner = depth, late = depth, over_low = over;
+        corner.x0 = 400;
+        corner.y1 = 8;
+        over_low.y0 = 1;
+        over_low.y1 = 7;
+        late.y0 = 136;
+        late.y1 = 144;
+        SdaStep s[9] = { corner, over_low, late, beside };
+        ok = sda_compare("depth-order-over-swapped", s, 4) && ok;
+        s[1] = over;
+        s[2].y0 = 128;
+        s[2].y1 = 176;
+        for (int i = 3; i < 8; i++) {
+            s[i] = depth;
+            s[i].x0 = 300;
+            s[i].x1 = 340;
+            s[i].y0 = 24 * (i - 3);
+            s[i].y1 = s[i].y0 + 8;
+        }
+        s[8] = beside;
+        ok = sda_compare("depth-order-over-forgotten", s, 9) && ok;
+    }
     {   /* a target made after the access takes the depth for the pixels it does not draw: a picture of it
          * shows them */
         const SdaStep s[4] = { depth, load, over, { .fbp = SDA_C, .fmt = 3u, .zbp = 0x04190000u, .test = SDA_ALWAYS,
@@ -23338,6 +23364,10 @@ static int coherence_run_overlap_order(void) {
                                   { 't', OVO_M, 100, 100, 40, 20, 6, OVO_P, 0, 0 } }, OVO_DIRECT },
         { "small-depth", { { 'z', OVO_A, 0, 0, 512, 64, 9, 0, 0, 0 }, { 'b', OVO_P, 0, 0, 512, 64, 1, OVO_A, 0, 0 },
                            { 'z', OVO_A, 0, 0, 512, 64, 9, 0, 0, 0 }, { 't', OVO_M, 100, 100, 40, 20, 6, OVO_P, 0, 0 } }, OVO_DIRECT },
+        /* depth over P, read back; what was drawn into the buffer since lies beside the texture */
+        { "depth-read-back-before", { { 'd', OVO_P, 0, 0, 512, 136, 9, 0, 0, 0 }, { 'z', OVO_P, 0, 0, 512, 16, 7, 0, 0, 0 },
+                                      { 'r', OVO_P, 8, 2, 0, 0, 0, 0, 0, 0 }, { 'z', OVO_P, 300, 200, 100, 40, 4, 0, 0, 0 },
+                                      { 't', OVO_M, 100, 100, 16, 8, 3, OVO_P, 0, 0 } } },
         /* the other way round: a depth buffer behind the 64 rows of P, which is drawn last */
         { "depth-behind-colour", { { 'd', OVO_P, 0, 0, 512, 64, 1, 0, 0, 0 }, { 'z', OVO_Z, 0, 0, 512, 64, 9, 0, 0, 0 },
                                    { 'd', OVO_P, 0, 0, 512, 64, 2, 0, 0, 0 },
