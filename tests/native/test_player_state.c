@@ -18291,10 +18291,8 @@ static void test_blocked_python_is_not_a_missing_one(const char *self_executable
     };
 #if defined(_WIN32) || defined(_WIN64)
     static const char bundle_python_rel[] = "prereqs/python/python.exe";
-    static const char not_a_python[] = "C:/Windows/System32/where.exe";
 #else
     static const char bundle_python_rel[] = "prereqs/python/python";
-    static const char not_a_python[] = "/bin/sh";
 #endif
     const char sep = nk_platform_path_separator();
     char cache[NK_MAX_PATH];
@@ -18355,6 +18353,22 @@ static void test_blocked_python_is_not_a_missing_one(const char *self_executable
     bool had_override = false;
     char *saved_override = capture_environment_value("NK_INSTALL_ROOT", &had_override);
     nk_ps_set_env("NK_INSTALL_ROOT", NULL);
+
+    /* Every Python here is a copy of this program. Where the system really refuses to start one
+       (a Windows Defender rule, a policy), the cases below can't be told apart. */
+    PackagePythonStatus unblocked =
+        package_builder_check_python_in_root(install_root, user_root, found, sizeof(found), &check);
+    if (unblocked == PACKAGE_PYTHON_BLOCKED) {
+        assert(check.spawn_error != 0 && strcmp(check.path, user_python) == 0);
+        printf("[PLAYER_STATE_TEST] SKIP a blocked Python is not a missing one: this system refuses "
+               "to start a copy of the test program (error %d)\n", check.spawn_error);
+        restore_environment_value("NK_INSTALL_ROOT", saved_override, had_override);
+        free(saved_override);
+        free(app);
+        assert(native_test_remove_tree(root));
+        return;
+    }
+    assert(unblocked == PACKAGE_PYTHON_OK && strcmp(found, user_python) == 0);
     package_builder_test_download_available = true;
 
     g_tool_spawn_probe = user_python;
@@ -18402,12 +18416,12 @@ static void test_blocked_python_is_not_a_missing_one(const char *self_executable
     assert(package_builder_check_python_in_root(install_root, user_root, found, sizeof(found),
                                                 &check) == PACKAGE_PYTHON_OK);
     assert(strcmp(found, user_python) == 0 && check.spawn_error == 0 && check.path[0] == '\0');
-    copy_executable_file(not_a_python, user_python);
+    /* From here a copy that starts answers as another program, not as a Python. No system tool is
+       copied for that: Windows Defender has a rule that blocks such a copy. */
+    nk_ps_set_env("NAKAGAWA_TEST_NOT_A_PYTHON", "1");
     assert(package_builder_check_python_in_root(install_root, user_root, found, sizeof(found),
                                                 &check) == PACKAGE_PYTHON_BLOCKED);
     assert(strcmp(check.path, bundle_python) == 0);
-    copy_executable_file(not_a_python, bundle_python);
-    copy_executable_file(self_executable, user_python);
     g_tool_spawn_probe = user_python;
     assert(package_builder_check_python_in_root(install_root, user_root, found, sizeof(found),
                                                 &check) == PACKAGE_PYTHON_BLOCKED);
@@ -18418,6 +18432,7 @@ static void test_blocked_python_is_not_a_missing_one(const char *self_executable
     assert(package_builder_check_python_in_root(install_root, user_root, found, sizeof(found),
                                                 &check) == PACKAGE_PYTHON_WRONG_VERSION);
     assert(strcmp(check.path, bundle_python) == 0);
+    nk_ps_set_env("NAKAGAWA_TEST_NOT_A_PYTHON", NULL);
     snprintf(path, sizeof(path), "%s%cprereqs", release, sep);
     assert(native_test_remove_tree(path));
     copy_executable_file(self_executable, user_python);
@@ -34497,6 +34512,8 @@ int main(int argc, char **argv) {
                 fclose(starts);
             }
         }
+        /* A test that needs a program which is no Python: it starts and ends with an error. */
+        if (getenv("NAKAGAWA_TEST_NOT_A_PYTHON")) return 1;
         if (strstr(argv[2], "tools.nk_core.prereq_fetcher") != NULL) {
             return player_state_prerequisite_fetcher_child();
         }
