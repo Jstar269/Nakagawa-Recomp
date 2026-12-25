@@ -71,7 +71,7 @@ static bool disc_fail(NkDiscExpandStatus *status, const char *code, const char *
 const char *nk_disc_folder_step(NkHostKind host) {
     return host == NK_HOST_ANDROID
                ? "Check that this device has free space, then add the disc image again."
-               : "Check that the folder is writable, then add the disc image again.";
+               : "Check that you can change files in that folder, then add the disc image again.";
 }
 
 static void disc_status_clear(NkDiscExpandStatus *status) {
@@ -1342,8 +1342,8 @@ static bool place_expansion(const char *data_root, const NkDiscImportPaths *path
         unplace(paths->ref, out->iso_path);
         ok = disc_fail(status, NK_DISC_WRITE_FAILED,
                        "The disc image was expanded, but its record could not be written in "
-                       "Nakagawa's data folder, so it was removed again. Check that the "
-                       "folder is writable, then add the disc image again.");
+                       "Nakagawa's data folder, so it was removed again. Check that you "
+                       "can change files in that folder, then add the disc image again.");
     }
     nk_platform_file_lock_release(&name_lock);
     if (!ok) {
@@ -1392,20 +1392,22 @@ static bool move_expansion(const char *data_root, const NkDiscImportPaths *paths
             return disc_fail(status, NK_DISC_WRITE_FAILED,
                              "The record of the disc image expanded earlier could not be "
                              "written in Nakagawa's data folder, so the image was put back "
-                             "where it was. Check that the folder is writable, then add the "
-                             "disc image again.");
+                             "where it was. Check that you can change files in that folder, "
+                             "then add the disc image again.");
         }
         if (image_back) {
             return disc_fail(status, NK_DISC_WRITE_FAILED,
                              "The record of the disc image expanded earlier could not be "
                              "written in Nakagawa's data folder. The image is back where it "
                              "was, but its own record could not be written again. Check that "
-                             "the folder is writable, then add the disc image again.");
+                             "you can change files in that folder, then add the disc image "
+                             "again.");
         }
         return disc_fail(status, NK_DISC_WRITE_FAILED,
                          "The record of the disc image expanded earlier could not be written in "
                          "Nakagawa's data folder, and the image could not be put back where it "
-                         "was. Check that the folder is writable, then add the disc image again.");
+                         "was. Check that you can change files in that folder, then add the disc "
+                         "image again.");
     }
     nk_platform_file_lock_release(&name_lock);
     (void)nk_remove_utf8(old_sidecar);

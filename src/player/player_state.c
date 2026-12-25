@@ -6870,8 +6870,7 @@ const char *player_data_dir_unavailable_text(NkHostKind host) {
         case NK_HOST_ANDROID:
             /* nk_platform_get_app_data_dir reads only NK_ANDROID_DATA_DIR there, which the
                app's activity sets (NakagawaHost.prepare); HOME and XDG are not used. */
-            return "Nakagawa could not find the app's data folder, which Android names in "
-                   "NK_ANDROID_DATA_DIR when the app starts. Start Nakagawa from its app icon";
+            return "Nakagawa could not find its data folder. Start Nakagawa from its app icon";
         case NK_HOST_LINUX:
         case NK_HOST_OTHER_POSIX:
         default:
@@ -13004,7 +13003,7 @@ static PlayerSavesResult player_saves_zip_into(PlayerApp *app, const GameRecord 
     }
     if (status != NK_ZIP_OK) {
         (void)nk_remove_utf8(part);
-        player_saves_zip_step_error(error, error_size, "The backup did not read back whole.", &zerr,
+        player_saves_zip_step_error(error, error_size, "The backup could not be read back.", &zerr,
                                     PLAYER_SAVES_STEP_READ);
         return PLAYER_SAVES_FAILED;
     }

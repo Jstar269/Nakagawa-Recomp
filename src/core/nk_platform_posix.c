@@ -1194,6 +1194,12 @@ static bool layout_old_in_use(NkUserDataLayout *out) {
 }
 #endif
 
+#if defined(__ANDROID__)
+static void android_data_dir_unset(void) {
+    fprintf(stderr, "[PLAYER] The app's data folder is not known: NK_ANDROID_DATA_DIR is not set\n");
+}
+#endif
+
 static bool resolve_posix_path(NkPathType type, char *out_path, size_t max_len) {
     if (!out_path || max_len == 0) return false;
     if (s_app_data_dir_override[0]) {
@@ -1204,7 +1210,12 @@ static bool resolve_posix_path(NkPathType type, char *out_path, size_t max_len) 
     /* No HOME or XDG folders on Android: the per-user folders are in the app's private files
        folder, which the activity names in NK_ANDROID_DATA_DIR, laid out as an override is. */
     const char *android_root = getenv("NK_ANDROID_DATA_DIR");
-    if (!android_root || !android_root[0]) return false;
+    if (!android_root || !android_root[0]) {
+        /* The player's card does not name the variable; the log does, once. */
+        static pthread_once_t said = PTHREAD_ONCE_INIT;
+        (void)pthread_once(&said, android_data_dir_unset);
+        return false;
+    }
     return resolve_rooted_path(android_root, type, '/', out_path, max_len);
 #else
     return layout_old_in_use(NULL) ? resolve_old_layout_path(type, out_path, max_len)
