@@ -245,13 +245,13 @@ class PlayerUiIdSourceTests(unittest.TestCase):
                 self.assertIn("PLAYER_UI_ID_PLANTED", found[0])
                 self.assertIn(hit, found[0])
         verify = "#define PLAYER_UI_ID_PLANTED ((NkUiId)(PLAYER_UI_ID_DISC_VERIFY_BASE + 0x02u))\n"
-        (found,) = problems(header.replace(span, verify + span))
-        self.assertIn("PLAYER_UI_ID_PLANTED", found)
-        self.assertIn("PLAYER_UI_ID_DISC_VERIFY_HIDE", found)
-        (found,) = problems(header.replace(last, "    PLAYER_UI_ID_PLANTED,\n" + last))
-        self.assertIn("PLAYER_UI_ID_PLANTED", found)
-        (found,) = problems(header.replace(span, ""))
-        self.assertIn("PLAYER_UI_ID_CHEATS_ROW_BASE", found)
+        (problem,) = problems(header.replace(span, verify + span))
+        self.assertIn("PLAYER_UI_ID_PLANTED", problem)
+        self.assertIn("PLAYER_UI_ID_DISC_VERIFY_HIDE", problem)
+        (problem,) = problems(header.replace(last, "    PLAYER_UI_ID_PLANTED,\n" + last))
+        self.assertIn("PLAYER_UI_ID_PLANTED", problem)
+        (problem,) = problems(header.replace(span, ""))
+        self.assertIn("PLAYER_UI_ID_CHEATS_ROW_BASE", problem)
 
     def test_segmented_rows_declare_the_span_their_options_use(self) -> None:
         """overlay_quick.c's segmented_row makes one id per option by adding to the id
