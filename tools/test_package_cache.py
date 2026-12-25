@@ -1589,6 +1589,7 @@ class PackageCacheTests(unittest.TestCase):
             {"MAKEFLAGS": "\\V=a"}, {"MAKEFLAGS": "V\\=a"}, {"MAKEFLAGS": r"V=ll\vm"}, {"MAKEFLAGS": r"V=C:\Games\x"},
             {"MAKEFLAGS": "V=a\nb"}, {"MAKEFLAGS": "V=a$$$$b"}, {"V": "a$$b"},
             {"MAKEFLAGS": "-j2 --no-print-directory --output-sync=none -- V=a"},
+            {"MAKEFLAGS": "\n-EV=llvm"}, {"MAKEFLAGS": "\r\v\f-EV=a"}, {"MAKEFLAGS": "\nV=a"},
         )
         make = shutil.which("mingw32-make") or shutil.which("make")
         if make is None:
@@ -1614,11 +1615,14 @@ class PackageCacheTests(unittest.TestCase):
                 "-I V=a", "-W V=a", "-o V=a", "-C V=a", "--directory V=a"):
             for flags in ("MAKEFLAGS", "GNUMAKEFLAGS"):
                 with self.subTest(flags=flags, case=case), self.assertRaisesRegex(
-                        package_cache.PackageCacheError, f"{flags} holds something only Make can work out .* V isn't"):
+                        package_cache.PackageCacheError,
+                        f"{flags} holds something only Make can work out .* V isn't known here; take it out of {flags}$"):
                     package_cache._package_make_variable({flags: case}, "V")
         for environment in ({"V": "$(W)"}, {"V": "env", "MAKEFLAGS": "--eval=V=a"}):
             with self.subTest(environment=environment), self.assertRaises(package_cache.PackageCacheError):
                 package_cache._package_make_variable(environment, "V")
+        with self.assertRaisesRegex(package_cache.PackageCacheError, "^V holds .*; set V to the plain value$"):
+            package_cache._package_make_variable({"V": "$(W)"}, "V")
         # `:::=` came with GNU make 4.4; an older one ignores it, and a setting too many is the safe side.
         self.assertEqual(package_cache._package_make_variable({"MAKEFLAGS": "V:::=a"}, "V"), "a")
 
@@ -1642,6 +1646,8 @@ class PackageCacheTests(unittest.TestCase):
              "CODEGEN_USER_ARGS --enhancement-package"),
             ({"CODEGEN_USER_ARGS": f"--enhancement-package={package_path}"},
              "CODEGEN_USER_ARGS --enhancement-package"),
+            ({"MAKEFLAGS": f"CODEGEN_USER_ARGS=--enhancement-package={package_path.as_posix()}"},
+             "MAKEFLAGS CODEGEN_USER_ARGS --enhancement-package"),
         )
         for environment, expected_source in environments:
             with self.subTest(environment=environment):
@@ -1653,6 +1659,24 @@ class PackageCacheTests(unittest.TestCase):
                 self.assertEqual(
                     options["enhancement_package_id"], "synthetic.enhancement"
                 )
+
+    def test_an_ambient_refusal_says_what_is_known_and_where_it_is_set(self) -> None:
+        def refusal(environment: dict[str, str]) -> str:
+            place = package_cache.ambient_enhancement_package(environment)
+            assert place is not None
+            return package_cache.ambient_package_refusal(place)
+
+        self.assertEqual(refusal({"ENHANCEMENT_PACKAGE": "x"}),
+                         "the environment names an enhancement package (ENHANCEMENT_PACKAGE); unset it")
+        self.assertEqual(refusal({"CODEGEN_USER_ARGS": "--enhancement-package=x"}),
+                         "the environment names an enhancement package (CODEGEN_USER_ARGS --enhancement-package); unset it")
+        self.assertEqual(refusal({"GNUMAKEFLAGS": "\n-EENHANCEMENT_PACKAGE=x"}),
+                         "the environment names an enhancement package (GNUMAKEFLAGS ENHANCEMENT_PACKAGE); "
+                         "take it out of GNUMAKEFLAGS")
+        # An unrelated reference: nobody but Make knows whether it names a package.
+        self.assertEqual(refusal({"MAKEFLAGS": "W=$(X)"}),
+                         "the environment may name an enhancement package (MAKEFLAGS, which only Make can work out); "
+                         "take it out of MAKEFLAGS")
 
     def test_completion_manifest_checks_aot_key_components_once(self) -> None:
         package_dir, key, _ = self._new_package_dir("single-aot-key-check")

@@ -1362,7 +1362,8 @@ def _make_setting(environment: Mapping[str, str], name: str) -> _MakeSetting:
     command_line: list[tuple[str, str]] = []
     for source in ("GNUMAKEFLAGS", "MAKEFLAGS"):
         flags, unknown = _without_dollars(environment.get(source, ""))
-        words = [re.sub(r"\\(.)", r"\1", word, flags=re.DOTALL) for word in _MAKE_FLAG_WORD.findall(flags)]
+        words = [re.sub(r"\\(.)", r"\1", word, flags=re.DOTALL)
+                 for word in _MAKE_FLAG_WORD.findall(flags.lstrip(" \t\n\v\f\r"))]
         if words and words[0][0] != "-" and "=" not in words[0]:
             words[0] = f"-{words[0]}"
         ended = False   # after "--" nothing is an option
@@ -1406,9 +1407,10 @@ def _package_make_variable(environment: Mapping[str, str], name: str) -> str:
     """The value Make gives `name` (`_make_setting`); refused when only Make can work it out."""
     setting = _make_setting(environment, name)
     if setting.computed:
+        fix = f"set {name} to the plain value" if setting.source == name else f"take it out of {setting.source}"
         raise PackageCacheError(
             f"{setting.source} holds something only Make can work out (!=, a $ reference or --eval), so "
-            f"the value of {name} isn't known here; set {name} to the plain value")
+            f"the value of {name} isn't known here; {fix}")
     return setting.value
 
 
@@ -1486,8 +1488,22 @@ def _locate_make_codegen_input(
         return variable, value
     option_value = _package_option_value(package_codegen_user_args(environment), option)
     if option_value:
-        return f"CODEGEN_USER_ARGS {option}", option_value
+        source = _make_setting(environment, "CODEGEN_USER_ARGS").source
+        origin = "" if source == "CODEGEN_USER_ARGS" else f"{source} "
+        return f"{origin}CODEGEN_USER_ARGS {option}", option_value
     return None
+
+
+#: Ends a place from ambient_enhancement_package that may name a package: only Make can tell.
+_ONLY_MAKE = ", which only Make can work out"
+
+
+def ambient_package_refusal(place: str) -> str:
+    """What a refusal says about a place `ambient_enhancement_package` found, and what to do."""
+    verb = "may name" if place.endswith(_ONLY_MAKE) else "names"
+    variable = re.split(r"[ ,]", place, maxsplit=1)[0]
+    fix = f"take it out of {variable}" if variable in ("MAKEFLAGS", "GNUMAKEFLAGS") else "unset it"
+    return f"the environment {verb} an enhancement package ({place}); {fix}"
 
 
 def ambient_enhancement_package(environment: Mapping[str, str] | None = None) -> str | None:
@@ -1505,7 +1521,7 @@ def ambient_enhancement_package(environment: Mapping[str, str] | None = None) ->
         for name in (variable, "CODEGEN_USER_ARGS"):
             setting = _make_setting(env, name)
             if setting.computed:
-                return f"{setting.source}, which only Make can work out"
+                return f"{setting.source}{_ONLY_MAKE}"
         location = _locate_make_codegen_input(env, variable, option)
         if location is not None:
             return location[0]
