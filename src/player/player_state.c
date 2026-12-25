@@ -6885,6 +6885,18 @@ static bool player_view_shows_library(PlayerView view) {
     return view == VIEW_LIBRARY || view == PLAYER_VIEW_READY_LIBRARY;
 }
 
+static const char k_cover_art_refreshing[] = "Updating covers…";
+
+/* A cover refresh goes on while Build tools and cache is closed: the page says that it still
+   runs, or once how it went. */
+static void player_app_show_cover_art_refresh(PlayerApp *app) {
+    PlayerCoverArtRefresh *refresh = &app->cover_art_refresh;
+    if (!refresh->active && !refresh->result[0]) return;
+    snprintf(app->settings_result, sizeof(app->settings_result), "%s",
+             refresh->active ? k_cover_art_refreshing : refresh->result);
+    refresh->result[0] = '\0';
+}
+
 void player_app_set_view(PlayerApp *app, PlayerView view) {
     if (!app) return;
     if (app->active_view == VIEW_LIBRARY && view != VIEW_LIBRARY && app->request_launch)
@@ -6945,6 +6957,7 @@ void player_app_set_view(PlayerApp *app, PlayerView view) {
     if (view != VIEW_BUILD_CACHE ||
         (app->active_view != VIEW_BUILD_CACHE && app->active_view != VIEW_CONFIRM_REMOVE_TOOLS)) {
         app->settings_result[0] = '\0';
+        if (view == VIEW_BUILD_CACHE) player_app_show_cover_art_refresh(app);
     }
     app->active_view = view;
 }
@@ -15770,32 +15783,111 @@ void player_app_toggle_download_cover_art(PlayerApp *app) {
     maybe_persist_settings(app);
 }
 
-void player_app_refresh_cover_art_cache(PlayerApp *app) {
+void player_app_refresh_cover_art(PlayerApp *app) {
     char data_root[NK_MAX_PATH];
-    char code[48];
     if (!app) return;
-    app->settings_result[0] = '\0';
-    if (!nk_platform_resolve_path(NK_PATH_DATA, data_root, sizeof(data_root))) {
-        snprintf(app->settings_result, sizeof(app->settings_result),
-                 "Nakagawa's data folder isn't available. No cover art was removed.");
-        return;
+    app->cover_art_refresh.active = false;
+    app->cover_art_refresh.result[0] = '\0';
+    const char *refused = NULL;
+    if (!app->cover_art_available) {
+        refused = NK_UI_STR(SETTINGS_COVER_ART_STORED_ON);
+    } else if (!app->settings.download_cover_art) {
+        refused = "Turn on Download cover art in Online and developer first.";
+    } else if (!nk_platform_resolve_path(NK_PATH_DATA, data_root, sizeof(data_root))) {
+        refused = "Nakagawa's data folder isn't available. No covers were changed.";
     }
-    /* A failed removal may have cleared part of the folder. */
-    player_app_request_storage_sizes(app, false, true);
-    if (!nk_cover_art_clear_cache(data_root, code, sizeof(code),
-                                  app->settings_result, sizeof(app->settings_result))) {
-        return;
-    }
-    memset(app->cover_art_state, 0, sizeof(app->cover_art_state));
-    nk_cover_art_misses_clear(&app->cover_art_misses);
-    app->cover_art_generation++;
-    nk_cover_art_format_size(0u, app->cover_art_cache_size_label,
-                             sizeof(app->cover_art_cache_size_label));
     snprintf(app->settings_result, sizeof(app->settings_result), "%s",
-             app->settings.download_cover_art
-                 ? "Cover art cache cleared. Covers for every verified disc download again now."
-                 : "Cover art cache cleared.");
-    player_dev_log_add(app, "settings", "cover art cache cleared");
+             refused ? refused : k_cover_art_refreshing);
+    if (refused) return;
+    /* A cover that is shown stays shown; every other disc is looked at again. */
+    for (int g = 0; g < app->game_count; g++) {
+        if (app->cover_art_state[g] != PLAYER_COVER_CACHED) {
+            app->cover_art_state[g] = PLAYER_COVER_UNCHECKED;
+        }
+    }
+    nk_cover_art_misses_clear(&app->cover_art_misses);
+    memset(&app->cover_art_refresh, 0, sizeof(app->cover_art_refresh));
+    app->cover_art_refresh.active = true;
+    app->cover_art_generation++;
+    player_dev_log_add(app, "covers", "refresh started");
+}
+
+bool player_app_cover_art_refresh_due(const PlayerApp *app, const char *sha1) {
+    return app && app->cover_art_refresh.active &&
+           !nk_cover_art_misses_contains(&app->cover_art_refresh.done, sha1);
+}
+
+void player_app_cover_art_result(PlayerApp *app, const char *sha1, NkCoverArtStatus status,
+                                 bool had_picture) {
+    if (!app || !sha1) return;
+    const bool there = had_picture || status == NK_COVER_ART_OK ||
+                       status == NK_COVER_ART_UNCHANGED || status == NK_COVER_ART_OWN_PICTURE;
+    const bool cancelled = status == NK_COVER_ART_CANCELLED;
+    const char *disc_id = "";
+    /* Linux found no libcurl it can use: nothing is asked for again this session. */
+    if (status == NK_COVER_ART_UNSUPPORTED) app->cover_art_available = false;
+    for (int g = 0; g < app->game_count; g++) {
+        if (strcmp(app->games[g].content_sha1, sha1) != 0) continue;
+        disc_id = app->games[g].disc_id;
+        if (there && !cancelled) {
+            app->cover_art_state[g] = PLAYER_COVER_CACHED;
+        } else if (app->cover_art_state[g] == PLAYER_COVER_FETCHING) {
+            app->cover_art_state[g] = cancelled ? PLAYER_COVER_UNCHECKED
+                                                : PLAYER_COVER_UNAVAILABLE;
+        }
+    }
+    if (cancelled) return;
+    /* Not requested again this session (a library sync resets cover_art_state); Refresh
+       forgets it. */
+    if (!there) (void)nk_cover_art_misses_add(&app->cover_art_misses, sha1);
+    player_dev_log_add(app, "covers", "%s: %s%s", disc_id, nk_cover_art_status_name(status),
+                       had_picture && status != NK_COVER_ART_OK ? ", the old cover stays" : "");
+    if (!player_app_cover_art_refresh_due(app, sha1)) return;
+    PlayerCoverArtRefresh *refresh = &app->cover_art_refresh;
+    if (!nk_cover_art_misses_add(&refresh->done, sha1)) return;
+    switch (status) {
+        case NK_COVER_ART_OK: refresh->updated++; break;
+        case NK_COVER_ART_UNCHANGED: refresh->unchanged++; break;
+        case NK_COVER_ART_OWN_PICTURE: refresh->kept++; break;
+        case NK_COVER_ART_NO_MATCH:
+        case NK_COVER_ART_NOT_FOUND: refresh->missing++; break;
+        case NK_COVER_ART_UNREACHABLE: refresh->unreachable++; break;
+        default: refresh->failed++; break;
+    }
+}
+
+void player_app_finish_cover_art_refresh(PlayerApp *app) {
+    if (!app || !app->cover_art_refresh.active) return;
+    PlayerCoverArtRefresh *refresh = &app->cover_art_refresh;
+    const int failed = refresh->unreachable + refresh->failed;
+    char *out = refresh->result;
+    const size_t cap = sizeof(refresh->result);
+    refresh->active = false;
+    if (!app->cover_art_available) {
+        snprintf(out, cap, "%s", NK_UI_STR(SETTINGS_COVER_ART_STORED_ON));
+    } else if (failed > 0 && refresh->updated > 0) {
+        snprintf(out, cap, "%d cover%s updated. %d couldn't be downloaded. Try again later.",
+                 refresh->updated, refresh->updated == 1 ? "" : "s", failed);
+    } else if (failed > 0 && refresh->unchanged + refresh->kept + refresh->missing > 0) {
+        snprintf(out, cap, "%d cover%s couldn't be downloaded. Try again later.", failed,
+                 failed == 1 ? "" : "s");
+    } else if (failed > 0) {
+        snprintf(out, cap, "Couldn't download covers. Nothing was removed. %s",
+                 refresh->unreachable == failed
+                     ? "Check your internet connection, then try again." : "Try again later.");
+    } else if (refresh->updated > 0) {
+        snprintf(out, cap, "%d cover%s updated.", refresh->updated,
+                 refresh->updated == 1 ? "" : "s");
+    } else if (refresh->unchanged > 0) {
+        snprintf(out, cap, "Your covers are up to date.");
+    } else {
+        snprintf(out, cap, "No new covers found.");
+    }
+    player_dev_log_add(app, "covers",
+                       "refresh ended: %d updated, %d the same, %d your own, %d not at the source, "
+                       "%d out of reach, %d failed", refresh->updated, refresh->unchanged,
+                       refresh->kept, refresh->missing, refresh->unreachable, refresh->failed);
+    if (app->active_view == VIEW_BUILD_CACHE) player_app_show_cover_art_refresh(app);
 }
 
 void player_app_set_build_error(

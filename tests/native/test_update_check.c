@@ -2635,12 +2635,16 @@ static void test_curl_binding(void) {
     {
         const PackageCurlApi *system_api = package_http_curl_system();
         assert(package_http_curl_system() == system_api);
+        /* #5663: whether this device can download is libcurl's answer on Linux, not whether the
+           build has a transport, which it always does there. */
 #if defined(__linux__) && !defined(__ANDROID__)
+        assert(package_builder_can_download() == (system_api != NULL));
         assert(package_builder_native_transport() != NULL);
         printf("[UPDATE_CHECK_TEST] this system's libcurl: %s\n",
                system_api ? "loaded" : "not installed");
 #else
         assert(system_api == NULL);
+        assert(package_builder_can_download() == (package_builder_native_transport() != NULL));
 #endif
     }
     printf("[UPDATE_CHECK_TEST] libcurl binding: PASS\n");
@@ -4616,6 +4620,7 @@ static void test_curl_resolved_origin(const char *origin) {
                "only the canonical system filename may reach dlopen");
     }
     assert(g_curl_candidate_resolutions == 1);
+    assert(package_builder_native_transport() != NULL && !package_builder_can_download());
     if (outside) {
         NkUpdateCheckResult result;
         NkUpdateError error;
@@ -4638,6 +4643,7 @@ int main(int argc, char **argv) {
         NkUpdateError error;
         /* Assert first so a regression that selects the real library cannot send a request. */
         assert(package_http_curl_system() == NULL);
+        assert(!package_builder_can_download());
         assert(!nk_update_check(NULL, NULL, NULL, "0.1.0", &result, &error));
         assert(strcmp(error.code, "UPDATE_TRANSPORT_MISSING") == 0);
         assert(strstr(error.title, "libcurl beside Nakagawa") != NULL);

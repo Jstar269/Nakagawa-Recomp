@@ -40169,6 +40169,12 @@ int main(int argc, char **argv) {
             char data_root[NK_MAX_PATH];
             char cover_dir[NK_MAX_PATH];
             char cover_path[NK_MAX_PATH];
+            static const char k_no_cover[] = "1111111111111111111111111111111111111111";
+            static const char *const k_covers[4] = {
+                "0123456789abcdef0123456789abcdef01234567",
+                "2222222222222222222222222222222222222222",
+                "3333333333333333333333333333333333333333",
+                "4444444444444444444444444444444444444444"};
             uint8_t png[33] = {
                 0x89u, 'P', 'N', 'G', 0x0Du, 0x0Au, 0x1Au, 0x0Au,
                 0u, 0u, 0u, 13u, 'I', 'H', 'D', 'R',
@@ -40191,58 +40197,120 @@ int main(int argc, char **argv) {
             player_app_set_view(s_app2, VIEW_BUILD_CACHE);
             assert(s_app2->measure_build_storage && s_app2->measure_cover_storage);
             assert(s_app2->cover_art_cache_size_label[0] == '\0');
-            /* A disc remembered as having no art this session is requested again
-               only after Refresh forgets it. */
-            assert(nk_cover_art_misses_add(&s_app2->cover_art_misses,
-                                           "1111111111111111111111111111111111111111"));
-            player_app_refresh_cover_art_cache(s_app2);
-            assert(nk_cover_art_cache_size(data_root, &bytes) && bytes == 0u);
-            assert(strcmp(s_app2->cover_art_cache_size_label, "0 KB") == 0);
+            /* Refresh keeps every cover there and asks for each disc once more; a disc
+               remembered as having no art this session is forgotten. */
+            assert(nk_cover_art_misses_add(&s_app2->cover_art_misses, k_no_cover));
+            s_app2->cover_art_available = true;
+            s_app2->game_count = 4;
+            memset(s_app2->games, 0, 4u * sizeof(s_app2->games[0]));
+            for (int g = 0; g < 4; g++) {
+                snprintf(s_app2->games[g].disc_id, sizeof(s_app2->games[g].disc_id),
+                         "TEST0000%d", g);
+                snprintf(s_app2->games[g].content_sha1, sizeof(s_app2->games[g].content_sha1),
+                         "%s", k_covers[g]);
+            }
+#define START_REFRESH() do { \
+                player_app_refresh_cover_art(s_app2); \
+                assert(s_app2->cover_art_refresh.active); \
+                assert(strcmp(s_app2->settings_result, "Updating covers…") == 0); \
+                s_app2->cover_art_state[0] = s_app2->cover_art_state[1] = \
+                    s_app2->cover_art_state[2] = PLAYER_COVER_CACHED; \
+                s_app2->cover_art_state[3] = PLAYER_COVER_FETCHING; \
+            } while (0)
+#define ANSWER_IS(g, status) \
+            player_app_cover_art_result(s_app2, k_covers[g], (status), (g) != 3)
+#define ENDS_WITH(text) do { \
+                player_app_finish_cover_art_refresh(s_app2); \
+                assert(!s_app2->cover_art_refresh.active); \
+                if (strcmp(s_app2->settings_result, (text)) != 0) { \
+                    printf("[PLAYER_STATE_TEST] refresh said: %s\n", s_app2->settings_result); \
+                    assert(0); \
+                } \
+            } while (0)
+            START_REFRESH();
+            assert(nk_cover_art_cache_size(data_root, &bytes) && bytes == sizeof(png));
             assert(s_app2->cover_art_generation == 1u);
-            assert(!nk_cover_art_misses_contains(&s_app2->cover_art_misses,
-                                                 "1111111111111111111111111111111111111111"));
+            assert(!nk_cover_art_misses_contains(&s_app2->cover_art_misses, k_no_cover));
+            /* One failing of three, and one the source does not have: every cover that was shown
+               stays shown, and each disc counts once. */
+            ANSWER_IS(0, NK_COVER_ART_OK);
+            assert(!player_app_cover_art_refresh_due(s_app2, k_covers[0]));
+            assert(player_app_cover_art_refresh_due(s_app2, k_covers[1]));
+            ANSWER_IS(0, NK_COVER_ART_OK);
+            ANSWER_IS(1, NK_COVER_ART_UNREACHABLE);
+            ANSWER_IS(2, NK_COVER_ART_OK);
+            ANSWER_IS(3, NK_COVER_ART_NOT_FOUND);
+            for (int g = 0; g < 3; g++) assert(s_app2->cover_art_state[g] == PLAYER_COVER_CACHED);
+            assert(s_app2->cover_art_state[3] == PLAYER_COVER_UNAVAILABLE);
+            assert(nk_cover_art_misses_contains(&s_app2->cover_art_misses, k_covers[3]));
+            /* A library sync must find the old cover again, so its failure is no miss. */
+            assert(!nk_cover_art_misses_contains(&s_app2->cover_art_misses, k_covers[1]));
+            ENDS_WITH("2 covers updated. 1 couldn't be downloaded. Try again later.");
+
+            START_REFRESH();
+            for (int g = 0; g < 4; g++) ANSWER_IS(g, NK_COVER_ART_UNREACHABLE);
+            for (int g = 0; g < 3; g++) assert(s_app2->cover_art_state[g] == PLAYER_COVER_CACHED);
+            ENDS_WITH("Couldn't download covers. Nothing was removed. Check your internet "
+                      "connection, then try again.");
+            /* A damaged answer is not blamed on the connection. */
+            START_REFRESH();
+            for (int g = 0; g < 4; g++) ANSWER_IS(g, NK_COVER_ART_INVALID_PNG);
+            ENDS_WITH("Couldn't download covers. Nothing was removed. Try again later.");
+            START_REFRESH();
+            ANSWER_IS(0, NK_COVER_ART_UNCHANGED);
+            ANSWER_IS(1, NK_COVER_ART_INVALID_PNG);
+            ENDS_WITH("1 cover couldn't be downloaded. Try again later.");
+            START_REFRESH();
+            ANSWER_IS(0, NK_COVER_ART_OK);
+            ANSWER_IS(1, NK_COVER_ART_UNCHANGED);
+            ENDS_WITH("1 cover updated.");
+            START_REFRESH();
+            ANSWER_IS(0, NK_COVER_ART_UNCHANGED);
+            ANSWER_IS(1, NK_COVER_ART_OWN_PICTURE);
+            ENDS_WITH("Your covers are up to date.");
+            START_REFRESH();
+            ANSWER_IS(0, NK_COVER_ART_OWN_PICTURE);
+            ANSWER_IS(3, NK_COVER_ART_NO_MATCH);
+            ENDS_WITH("No new covers found.");
+
+            /* The page may be closed meanwhile: it says that the refresh runs, then how it
+               went, once. */
+            START_REFRESH();
+            player_app_set_view(s_app2, VIEW_SETTINGS);
+            player_app_set_view(s_app2, VIEW_BUILD_CACHE);
+            assert(strcmp(s_app2->settings_result, "Updating covers…") == 0);
+            player_app_set_view(s_app2, VIEW_SETTINGS);
+            ANSWER_IS(0, NK_COVER_ART_OK);
+            player_app_finish_cover_art_refresh(s_app2);
+            assert(s_app2->settings_result[0] == '\0');
+            player_app_set_view(s_app2, VIEW_BUILD_CACHE);
+            assert(strcmp(s_app2->settings_result, "1 cover updated.") == 0);
+            player_app_set_view(s_app2, VIEW_SETTINGS);
+            player_app_set_view(s_app2, VIEW_BUILD_CACHE);
+            assert(s_app2->settings_result[0] == '\0');
+
+            /* #5663: a device that turns out to have nothing to download with says so, and so
+               does the next press, which starts nothing. */
+            START_REFRESH();
+            ANSWER_IS(0, NK_COVER_ART_UNSUPPORTED);
+            assert(!s_app2->cover_art_available);
+            assert(s_app2->cover_art_state[0] == PLAYER_COVER_CACHED);
+            ENDS_WITH("This version can't download cover art.");
+            player_app_refresh_cover_art(s_app2);
+            assert(!s_app2->cover_art_refresh.active);
+            assert(strcmp(s_app2->settings_result, "This version can't download cover art.") == 0);
+            s_app2->cover_art_available = true;
+            /* Off means no connection: the press asks for nothing and removes nothing. */
+            s_app2->settings.download_cover_art = false;
+            player_app_refresh_cover_art(s_app2);
+            assert(!s_app2->cover_art_refresh.active);
             assert(strcmp(s_app2->settings_result,
-                          "Cover art cache cleared. Covers for every verified disc download "
-                          "again now.") == 0);
-            /* #4313: a clear that fails part way asks for a new size, as the shared
-               library cache's clear does, instead of keeping the old one on screen. */
-            assert(nk_platform_mkdir_p(cover_dir));
-            {
-                FILE *f = nk_platform_fopen_private(cover_path, "wb");
-                assert(f && fwrite(png, 1u, sizeof(png), f) == sizeof(png));
-                fclose(f);
-            }
-            snprintf(s_app2->cover_art_cache_size_label,
-                     sizeof(s_app2->cover_art_cache_size_label), "1 KB");
-            s_app2->measure_cover_storage = false;
-            bool clear_refused = true;
-#if defined(_WIN32) || defined(_WIN64)
-            /* No sharing: the cover cannot be deleted while this handle is open. */
-            FILE *held_cover = fopen(cover_path, "rb");
-            assert(held_cover);
-            player_app_refresh_cover_art_cache(s_app2);
-            fclose(held_cover);
-#else
-            int cover_dir_fd = open(cover_dir, O_RDONLY | O_DIRECTORY);
-            assert(cover_dir_fd >= 0);
-            assert(fchmod(cover_dir_fd, 0500) == 0);
-            player_app_refresh_cover_art_cache(s_app2);
-            assert(fchmod(cover_dir_fd, 0700) == 0);
-            assert(close(cover_dir_fd) == 0);
-            /* root removes the file whatever the folder's mode. */
-            clear_refused = geteuid() != 0;
-#endif
-            if (clear_refused) {
-                assert(strstr(s_app2->settings_result, "Couldn't delete every file") != NULL);
-                assert(s_app2->measure_cover_storage);
-                assert(s_app2->cover_art_cache_size_label[0] == '\0');
-                assert(s_app2->cover_art_generation == 1u);
-                player_app_refresh_cover_art_cache(s_app2);
-                assert(s_app2->cover_art_generation == 2u);
-            } else {
-                printf("[PLAYER_STATE_TEST] a failed cover art clear asks for a new size SKIP (root)\n");
-            }
-            assert(nk_cover_art_cache_size(data_root, &bytes) && bytes == 0u);
+                          "Turn on Download cover art in Online and developer first.") == 0);
+            assert(nk_cover_art_cache_size(data_root, &bytes) && bytes == sizeof(png));
+            s_app2->game_count = 0;
+#undef ENDS_WITH
+#undef ANSWER_IS
+#undef START_REFRESH
         }
 
         /* Both opt-in network settings (#1139 and #2632) persist and default to off

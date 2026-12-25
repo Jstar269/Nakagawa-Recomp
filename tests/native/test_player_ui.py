@@ -352,11 +352,13 @@ def write_large_library(scratch: Path, data: Path, count: int,
                         first_title_name: str | None = None,
                         first_disc_id: str | None = None,
                         missing_sources: tuple[int, ...] = (),
-                        first_fields: dict[str, object] | None = None) -> None:
+                        first_fields: dict[str, object] | None = None,
+                        verified_sha1s: tuple[str, ...] = ()) -> None:
     """A saved library of `count` experimental titles, each on its own synthetic
     disc with its own one-pixel ICON0.PNG, in the player's data folder `data`.
     The first title can have a specific name and disc ID for compatibility checks, and other
-    saved fields (`first_fields`), such as the status a launch leaves."""
+    saved fields (`first_fields`), such as the status a launch leaves. `verified_sha1s` are the
+    SHA-1s the first titles were verified with against the disc list."""
     discs = scratch / "large-library"
     discs.mkdir()
     games = []
@@ -375,10 +377,12 @@ def write_large_library(scratch: Path, data: Path, count: int,
             "iso_path": str(iso), "title_id": f"experimental-{disc_id.lower()}",
             "is_experimental": True, "selected_executable": "EBOOT.BIN",
             **((first_fields or {}) if index == 0 else {}),
+            **({"content_sha1": verified_sha1s[index], "content_crc32": f"{index:08x}",
+                "disc_verification": "VERIFIED_RETAIL"} if index < len(verified_sha1s) else {}),
         })
     if first_fields:
         games[0].update(first_fields)
-    data.mkdir(parents=True)
+    data.mkdir(parents=True, exist_ok=True)
     (data / "library.json").write_text(
         json.dumps({"schema_version": 1, "games": games}), encoding="utf-8")
 
@@ -2462,6 +2466,7 @@ class NativePlayerUiTests(unittest.TestCase):
         library_first_disc_id: str | None = None,
         library_missing_sources: tuple[int, ...] = (),
         library_first_fields: dict[str, object] | None = None,
+        library_verified_sha1s: tuple[str, ...] = (),
         dedicated_data_root: bool = False,
         settings: dict[str, object] | None = None,
         package_built_by: str | None = None,
@@ -2773,6 +2778,7 @@ class NativePlayerUiTests(unittest.TestCase):
                     library_first_disc_id,
                     library_missing_sources,
                     library_first_fields,
+                    library_verified_sha1s,
                 )
             if settings is not None:
                 # A settings.json saved before this run, where the player reads it.
@@ -2999,6 +3005,8 @@ class NativePlayerUiTests(unittest.TestCase):
                 "library": persisted_library,
                 "default_profile_files": default_profile_files(),
                 "data_folder_files": files_under(data_folder),
+                "cover_files": {path.name: path.read_bytes()
+                                for path in (data_folder / "cache" / "cover-art").glob("*")},
                 "cheat_db_bytes": cheat_db.read_bytes() if cheat_db.is_file() else None,
                 "dedicated_files": files_under(dedicated),
                 "save_fixture": ({name: (saves / name).read_bytes() for name in files_under(saves)}
@@ -8543,7 +8551,7 @@ class NativePlayerUiTests(unittest.TestCase):
             )
 
             # 4. Cached cover art loads from disk without a second download, and Build tools
-            #    and cache shows non-zero size + Refresh cover art clears it.
+            #    and cache shows its size; Refresh cover art puts a newer one in its place.
             offline_hit = self.next_ui_run(
                 "library", add_events, drop_bytes=("source-owned.iso", iso),
                 disc_list=disc_list, settings={"download_cover_art": True},
@@ -8554,36 +8562,44 @@ class NativePlayerUiTests(unittest.TestCase):
             self.assertIn("[PLAYER_UI_TEST] next_ui_cover_art index=2 width=2 height=2",
                           str(offline_hit["stdout"]))
 
-            clear_run = self.next_ui_run(
-                "build-cache",
-                ("WAIT_MS=100", "KEY_TAB", "KEY_TAB", "KEY_TAB", "KEY_TAB", "KEY_RETURN",
-                 "WAIT_MS=200"),
-                settings={"download_cover_art": True},
-                cover_cache={f"{sha1}.png": cover_png},
-            )
-            clear_stdout = str(clear_run["stdout"])
-            self.assertIn(
-                "[PLAYER_UI_TEST] next_ui_cover_cache size=0 KB|notice=Cover art cache cleared. Covers for every verified disc download again now.",
-                clear_stdout,
-            )
-            self.assertFalse(any(p.startswith("cache/cover-art/")
-                                 for p in clear_run["data_folder_files"]))
+            # #5663: On in a build with no transport, or on Linux with no libcurl to use, nothing is
+            # requested: a disc with no cached cover settles on its icon, one with a cached cover
+            # still shows it.
+            for missing, cached in itertools.product(("TRANSPORT", "CLIENT"), (False, True)):
+                with self.subTest(missing=missing, cached=cached):
+                    no_transport = self.next_ui_run(
+                        "library", add_events, drop_bytes=("source-owned.iso", iso),
+                        disc_list=disc_list, settings={"download_cover_art": True},
+                        cover_cache={f"{sha1}.png": cover_png} if cached else None,
+                        env_extra={"NK_UI_TEST_COVER_ART_DIR": str(cover_dir),
+                                   f"NK_UI_TEST_COVER_ART_NO_{missing}": "1"},
+                    )
+                    out = str(no_transport["stdout"])
+                    self.assertNotIn("cover_art_request=", out)
+                    self.assertIn("[PLAYER_UI_TEST] next_ui_disc_icon index=2 width=1 height=1", out)
+                    self.assertEqual("next_ui_cover_art index=2" in out, cached, out)
 
-            # Stay on Build tools and cache while the verified cover downloads again.
+            # Refresh on Build tools and cache: the old cover is shown until the new one is there,
+            # and the library then shows the new one.
+            old_png = png_pixel(1, 2, 3)
             refill = self.next_ui_run(
                 "library", (*add_events, "KEY_S",
                             "WAIT_VIEW=settings,5000", "WAIT_LAID_OUT=5000",
                             *self.TO_SETTINGS_BUTTONS, "KEY_RIGHT", "KEY_RETURN",
                             "WAIT_VIEW=build_cache,5000", "WAIT_MS=400",
                             "KEY_TAB", "KEY_TAB", "KEY_TAB", "KEY_TAB", "KEY_RETURN",
-                            "WAIT_MS=1000"),
+                            "WAIT_MS=1000", "KEY_ESCAPE", "WAIT_VIEW=settings,5000",
+                            "WAIT_MS=200", "KEY_ESCAPE", "WAIT_VIEW=library,5000", "WAIT_MS=800"),
                 drop_bytes=("source-owned.iso", iso), disc_list=disc_list,
-                settings={"download_cover_art": True}, cover_cache={f"{sha1}.png": cover_png},
+                settings={"download_cover_art": True},
+                cover_cache={f"{sha1}.png": old_png, f"{sha1}.png.sha256":
+                             hashlib.sha256(old_png).hexdigest().encode("ascii")},
                 env_extra={"NK_UI_TEST_COVER_ART_DIR": str(cover_dir)})
-            sizes = re.findall(r"next_ui_cover_cache size=([^|]+)", str(refill["stdout"]))
-            self.assertIn("0 KB", sizes, self.screens(refill))
-            self.assertIn("1 KB", sizes[sizes.index("0 KB") + 1:])
-            self.assertEqual(self.screens(refill)[-1][0], "build_cache")
+            self.assertIn("cover_art_request=", str(refill["stdout"]))
+            self.assertIn("|notice=1 cover updated.|", str(refill["stdout"]))
+            self.assertNotIn("next_ui_cover_cache size=0 KB", str(refill["stdout"]))
+            shown = re.findall(r"next_ui_cover_art index=2 width=(\d)", str(refill["stdout"]))
+            self.assertEqual((shown[0], shown[-1]), ("1", "2"), shown)
 
             # 5. Unmatched / unverified disc keeps ICON0 even with Download cover art on.
             other_iso = iso[:-1] + bytes([iso[-1] ^ 1])
@@ -8644,6 +8660,86 @@ class NativePlayerUiTests(unittest.TestCase):
             demo = [page for page in pages if page[2] == shown[-1][2] and page[0] != "TEST00043"]
             self.assertTrue(demo, f"no demo opened in the removed game's place: {pages}")
             self.assertEqual({page[1] for page in demo}, {"0"}, pages)
+
+    def test_next_ui_cover_art_refresh_keeps_what_it_cannot_replace(self) -> None:
+        """Refresh cover art with no connection, with one failing of three, with damaged answers
+        and with a picture of the person's own: no cover is lost, and the page says how it went.
+        Failing before: the press deleted every picture first, and the page never said that
+        nothing came back."""
+        sha1s = tuple(character * 40 for character in "abc")
+        names = tuple(f"{sha1}.png" for sha1 in sha1s)
+        old = {name: png_pixel(index, 1, 1) for index, name in enumerate(names)}
+        new = {name: png_pixel(index, 2, 2) for index, name in enumerate(names)}
+        records = {f"{name}.sha256": hashlib.sha256(data).hexdigest().encode("ascii")
+                   for name, data in old.items()}
+        disc_list = ("<?xml version=\"1.0\"?>\n<datafile>\n"
+                     "<header><name>Synthetic</name><version>1</version></header>\n" + "".join(
+                         f"<game name=\"Cover {index}\"><rom name=\"{index}.iso\" size=\"2048\" "
+                         f"crc=\"{index:08x}\" sha1=\"{sha1}\"/></game>\n"
+                         for index, sha1 in enumerate(sha1s)) + "</datafile>\n")
+        own = png_pixel(200, 100, 50)
+        refresh = ("WAIT_MS=200", "KEY_TAB", "KEY_TAB", "KEY_TAB", "KEY_TAB", "KEY_RETURN",
+                   "WAIT_MS=1200")
+
+        def run(server: Path | None, covers: dict[str, bytes]) -> tuple[dict[str, bytes], str]:
+            env = {"NK_UI_TEST_COVER_ART_DIR": str(server)} if server else {}
+            result = self.next_ui_run(
+                "build-cache", refresh, library_titles=3, library_verified_sha1s=sha1s,
+                disc_list=disc_list, settings={"download_cover_art": True}, env_extra=env,
+                cover_cache={**records, **covers})
+            stdout = str(result["stdout"])
+            self.assertEqual(stdout.count("cover_art_request="), 3, stdout)
+            files = result["cover_files"]
+            assert isinstance(files, dict)
+            return {name: files.get(name, b"") for name in names}, stdout
+
+        def server(folder: str, answers: dict[int, bytes | None]) -> Path:
+            """None: the connection fails for that one; a disc left out is a 404."""
+            path = Path(tmp) / folder
+            path.mkdir()
+            for index, answer in answers.items():
+                name = f"Cover {index}.png"
+                (path / (name if answer is not None else f"{name}.down")).write_bytes(answer or b"")
+            return path
+
+        first, second, third = (new[name] for name in names)
+        with tempfile.TemporaryDirectory(prefix=".cover-refresh-", dir=ROOT) as tmp:
+            damaged = first[:45] + bytes([first[45] ^ 1]) + first[46:]
+            cases: tuple[tuple[str, Path | None, dict[str, bytes], dict[str, bytes], str], ...] = (
+                ("no connection", None, old, old,
+                 "Couldn't download covers. Nothing was removed. Check your internet "
+                 "connection, then try again."),
+                ("one of three fails", server("one", {0: first, 1: None, 2: third}), old,
+                 {**new, names[1]: old[names[1]]},
+                 "2 covers updated. 1 couldn't be downloaded. Try again later."),
+                ("the source has none any more", server("gone", {0: first}), old,
+                 {**old, names[0]: first}, "1 cover updated."),
+                ("damaged answers", server("damaged", {
+                    0: b"<html>Too many requests</html>", 1: second[:40], 2: damaged}), old, old,
+                 "Couldn't download covers. Nothing was removed. Try again later."),
+                ("the person's own picture", server("own", {0: first, 1: second, 2: third}),
+                 {**old, names[2]: own}, {**new, names[2]: own}, "2 covers updated."),
+            )
+            for name, folder, before, after, notice in cases:
+                with self.subTest(name):
+                    kept, stdout = run(folder, before)
+                    self.assertEqual(kept, after)
+                    self.assertIn(f"|notice={notice}|", stdout)
+
+    def test_next_ui_cover_art_switch_asks_whether_covers_can_download(self) -> None:
+        """#5663: Linux always has a transport, so only libcurl says whether covers can download.
+        Without one the page doesn't offer Download cover art; stored On, the row stays so it can
+        be turned off. Failing before: the row was offered and nothing ever downloaded."""
+        for missing in (None, "TRANSPORT", "CLIENT"):
+            env = {f"NK_UI_TEST_COVER_ART_NO_{missing}": "1"} if missing else {}
+            for stored in (False, True):
+                with self.subTest(missing=missing, stored=stored):
+                    page = self.next_ui_run(
+                        "online-settings", ("WAIT_MS=200",),
+                        settings={"download_cover_art": stored}, env_extra=env)
+                    names = self.wizard_rows(page)
+                    self.assertIn("Local play", names)
+                    self.assertEqual("Download cover art" in names, stored or not missing, names)
 
     def test_next_ui_cheats_switch_is_off_until_turned_on(self) -> None:
         """The Cheats switch (#2639) on Settings > Online and developer options: a run that

@@ -605,6 +605,10 @@ typedef struct {
  * context is NULL or a PackageHttpOptions. A status other than 200 fails, and the response
  * then carries it in http_status. */
 PackageHttpOpen package_builder_native_transport(void);
+/* Whether that transport can send a request on this device: there is one and, on Linux, the
+ * system's libcurl loads (package_http_curl_system). The first call loads it, so ask when the
+ * answer is needed, never at start. Connects to nothing. */
+bool package_builder_can_download(void);
 
 /* One HTTPS request through the same native implementation used by the download
  * transport. The caller supplies an exact allowed-host set; redirects are refused, and

@@ -191,10 +191,10 @@ PLAYER_NOT_CODES = {
     # an environment variable the package builder reads to find the MSYS2 UCRT64 bin, and the
     # one it removes from a release-bundle build's environment (#4199)
     "MSYS_PATH", "VK_SDK_PATH",
-    # cover art: fetch status names (nk_cover_art_status_name, used by tests only) and the cache-clear
-    # error code, which the Refresh notice replaces with its own text; neither reaches the problem report
-    "COVER_ART_CLEAR_FAILED", "INVALID_PNG", "IO_ERROR", "NOT_FOUND", "NO_MATCH", "REDIRECT_REFUSED",
-    "TOO_LARGE",
+    # cover art: fetch status names (nk_cover_art_status_name), which the developer log carries
+    # and the problem report does not
+    "INVALID_PNG", "IO_ERROR", "NOT_FOUND", "NO_MATCH", "OWN_PICTURE", "REDIRECT_REFUSED",
+    "TOO_LARGE", "UNCHANGED", "UNREACHABLE",
     # Remove build tools with no download folder: a success the Settings notice words itself
     # (#4798); it never reaches the problem report
     "TOOLS_NOT_DOWNLOADED",
