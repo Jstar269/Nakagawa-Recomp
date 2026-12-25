@@ -16497,6 +16497,7 @@ typedef struct {
     uint32_t peer_id;
     uint8_t mac[6], group[8], nick[128], rx[2048];
     size_t rx_len;
+    uint64_t heard_ms; /* host time of its last lobby byte */
 } MiniRelayPeer;
 
 typedef struct {
@@ -16531,6 +16532,8 @@ typedef struct {
     volatile int closed_unmatched_ptp_connects;
     volatile int last_login_ok;
     char last_login_nick[129], last_login_game[10];
+    atomic_int silence_limit_ms; /* closes a lobby connection silent for this long; 0 never */
+    atomic_int silence_drops;    /* lobby connections closed for that */
 #ifdef _WIN32
     uintptr_t th;
 #else
@@ -16593,6 +16596,7 @@ static void mr_pump_once(AdhP2MiniRelay *r) {
             if (!r->peers[i].active) {
                 memset(&r->peers[i], 0, sizeof(r->peers[i]));
                 r->peers[i].fd = c; r->peers[i].active = 1; r->peers[i].peer_id = (uint32_t)(i + 1);
+                r->peers[i].heard_ms = sr_host_monotonic_ms();
                 placed = 1; break;
             }
         }
@@ -16630,8 +16634,13 @@ static void mr_pump_once(AdhP2MiniRelay *r) {
         }
         while (p->rx_len < sizeof(p->rx)) {
             int n = recv(p->fd, (char *)(p->rx + p->rx_len), (int)(sizeof(p->rx) - p->rx_len), 0);
-            if (n > 0) p->rx_len += (size_t)n;
+            if (n > 0) { p->rx_len += (size_t)n; p->heard_ms = sr_host_monotonic_ms(); }
             else { if (n == 0) closed = 1; break; }
+        }
+        const int silence_limit = atomic_load(&r->silence_limit_ms);
+        if (silence_limit && sr_host_monotonic_ms() - p->heard_ms >= (uint64_t)silence_limit) {
+            closed = 1;
+            atomic_fetch_add(&r->silence_drops, 1);
         }
         while (p->rx_len > 0u) {
             const uint8_t op = p->rx[0];
@@ -16841,6 +16850,8 @@ static int mr_start(AdhP2MiniRelay *r) {
     r->data_port = ntohs(sa.sin_port);
     mr_nonblock(r->lobby_lsn); mr_nonblock(r->data_lsn);
     r->group_bssid[0] = 0x02u; r->group_bssid[5] = 0x77u;
+    atomic_init(&r->silence_limit_ms, 0);
+    atomic_init(&r->silence_drops, 0);
     for (int i = 0; i < 6; i++) r->peers[i].fd = ADH_P2_BAD_SOCK;
     for (int i = 0; i < 24; i++) { r->conns[i].fd = ADH_P2_BAD_SOCK; r->conns[i].kind = -1; r->conns[i].partner = -1; }
 #ifdef _WIN32
@@ -17306,6 +17317,240 @@ static void d3_main_fn(CpuState *cpu) {
     s_d3_done = 1;
 }
 
+/* ---- #5954: a lobby lost in a match ends the game's sockets ------------------------------- */
+static AdhP2MiniRelay *s_lost_srv;
+static NkAdhocTransport *s_lost_peer;
+static int s_lost_done;
+
+static void lost_step(CpuState *cpu) {
+    s_lost_peer->ops->pump(s_lost_peer);
+    d3_step(cpu);
+}
+
+/* PdpRecv into ADH_P2_BUF; `timeout_us` 0 asks without waiting. */
+static uint32_t lost_pdp_recv(CpuState *cpu, int32_t pdp, uint32_t timeout_us) {
+    MEM_W32(ADH_P2_LEN, 64u);
+    return adh_call_full(0xdfe53e03u /* PdpRecv */, cpu->r[29], (uint32_t)pdp, ADH_P2_STAT, ADH_P2_PORT,
+                         ADH_P2_BUF, ADH_P2_LEN, timeout_us, timeout_us ? 0u : 1u /* nonblock */, 0u);
+}
+
+static uint32_t lost_pdp_send(CpuState *cpu, int32_t pdp) {
+    return adh_call_full(0xabed3790u /* PdpSend */, cpu->r[29], (uint32_t)pdp, ADH_P2_PEER_MAC, 0x5501u,
+                         ADH_P2_BUF, 4u, 0u, 1u /* nonblock */, 0u);
+}
+
+/* The peer's datagram of one byte reaches the game's socket. */
+static bool lost_pdp_works(CpuState *cpu, int peer_pdp, const uint8_t self_mac[6], int32_t pdp, char tag) {
+    if (s_lost_peer->ops->pdp_send(s_lost_peer, peer_pdp, self_mac, 0x5500u, &tag, 1u) != NK_NET_OK) return false;
+    uint32_t rc = 0x80410709u;
+    for (int w = 0; w < 400 && rc == 0x80410709u; w++) {
+        lost_step(cpu);
+        rc = lost_pdp_recv(cpu, pdp, 0u);
+    }
+    return rc == 0u && MEM_R8(ADH_P2_BUF) == (uint8_t)tag;
+}
+
+/* The server closes every lobby connection that is silent for half a second (a PING goes out every
+ * five). True once it closed `conns` of them. */
+static bool lost_by_silence(CpuState *cpu, int conns) {
+    const int before = atomic_load(&s_lost_srv->silence_drops);
+    atomic_store(&s_lost_srv->silence_limit_ms, 500);
+    const bool closed = adh_p2_wait_peer(cpu, &s_lost_srv->silence_drops, before + conns);
+    atomic_store(&s_lost_srv->silence_limit_ms, 0);
+    return closed;
+}
+
+/* A pause of LOST_PAUSE_MS of host time, longer than the server lets a player be silent. The other
+ * player's game goes on. */
+enum { LOST_PAUSE_LIMIT_MS = 8000, LOST_PAUSE_MS = 9000 };
+static uint64_t s_lost_pause_end;
+static SrPauseFrame lost_pause_frame(void) {
+    if (!s_lost_pause_end) s_lost_pause_end = sr_host_monotonic_ms() + (uint64_t)LOST_PAUSE_MS;
+    s_lost_peer->ops->pump(s_lost_peer);
+#ifdef _WIN32
+    Sleep(10u);
+#else
+    adh_p2_usleep(10000ul);
+#endif
+    return sr_host_monotonic_ms() >= s_lost_pause_end ? SR_PAUSE_FRAME_RESUME : SR_PAUSE_FRAME_CONTINUE;
+}
+
+static void lost_main_fn(CpuState *cpu) {
+    static const uint8_t peer_mac[6] = {0x02u, 0x54u, 0x54u, 0x54u, 0x54u, 0x54u};
+    const uint8_t grp[8] = {'L', 'O', 'S', 'T', 'G', 'R', 'P', '1'};
+    char msg[320];
+    NkAdhocRelayConfig pcfg = {"127.0.0.1", s_lost_srv->lobby_port, s_lost_srv->data_port, 0u};
+    NkAdhocRelayClient *peer_rc = nk_relay_client_create(&pcfg);
+    s_lost_peer = peer_rc ? nk_relay_client_transport(peer_rc) : NULL;
+    const bool peer_up = s_lost_peer &&
+                         s_lost_peer->ops->login(s_lost_peer, peer_mac, "LostPeer", "TEST00001") == NK_NET_OK &&
+                         s_lost_peer->ops->connect(s_lost_peer, grp) == NK_NET_OK;
+    expect(peer_up, "lost: the peer logs in");
+    if (!peer_up) goto cleanup;
+    const int peer_pdp = s_lost_peer->ops->pdp_open(s_lost_peer, 0x5501u);
+    const int peer_lsn = s_lost_peer->ops->ptp_listen(s_lost_peer, 0x5503u, 4);
+    for (int w = 0; w < 400 && atomic_load(&s_lost_srv->joins_answered) == 0; w++) lost_step(cpu);
+
+    /* In a match: a PDP socket, a PTP stream to the peer and a PTP listener. */
+    for (uint32_t i = 0u; i < 6u; i++) MEM_W8(ADH_P2_PEER_MAC + i, peer_mac[i]);
+    s_adh_events = 0u;
+    expect(adh_startup() && adh(ADH_NID_WLAN_ETHER, ADH_P2_SELF_MAC, 0u, 0u) == 0u &&
+               adh(ADH_NID_CREATE, adh_name(0, "LOSTGRP1"), 0u, 0u) == 0u &&
+               adh(0xe1d621d7u /* AdhocInit */, 0x20000u, 0u, 0u) == 0u, "lost: the game asks for the group");
+    uint8_t self_mac[6];
+    for (uint32_t i = 0u; i < 6u; i++) self_mac[i] = MEM_R8(ADH_P2_SELF_MAC + i);
+    for (int w = 0; w < 400 && adh_state() != 1u; w++) lost_step(cpu);
+    const int32_t pdp = (int32_t)adh(0x6f92741bu /* PdpCreate */, ADH_P2_SELF_MAC, 0x5500u, 0x1000u);
+    const int32_t lsn = (int32_t)adh_call_full(0xe08bdac1u /* PtpListen */, cpu->r[29], ADH_P2_SELF_MAC,
+                                               0x5504u, 0x1000u, 100000u, 3u, 2u, 0u, 0u);
+    const int32_t ptp = (int32_t)adh_call_full(0x877f6d66u /* PtpOpen */, cpu->r[29], ADH_P2_SELF_MAC, 0x5502u,
+                                               ADH_P2_PEER_MAC, 0x5503u, 0x1000u, 100000u, 3u, 0u);
+    uint32_t conn_rc = 0xffffffffu;
+    for (int w = 0; w < 400 && conn_rc != 0u; w++) {
+        lost_step(cpu);
+        conn_rc = adh(0xfc6fc07bu /* PtpConnect */, (uint32_t)ptp, 0u, 1u /* nonblock */);
+    }
+    const bool in_match = adh_state() == 1u && s_adh_events == 1u && pdp > 0 && lsn > 0 && ptp > 0 &&
+                          conn_rc == 0u && peer_pdp >= 0 && peer_lsn >= 0 &&
+                          lost_pdp_works(cpu, peer_pdp, self_mac, pdp, 'a') && lost_pdp_send(cpu, pdp) == 0u;
+    snprintf(msg, sizeof(msg), "lost: in the group with working sockets (state=%u events=%u pdp=%d listen=%d "
+             "ptp=%d connect=0x%08x)", adh_state(), s_adh_events, pdp, lsn, ptp, conn_rc);
+    expect(in_match, msg);
+    if (!in_match) goto cleanup;
+
+    /* A paused game keeps its place: the server closes a lobby silent for 8 seconds, the pause takes 9.
+     * MUTANT: no sr_sched_pause_keep_alive -- the server closes the game's lobby in the pause. */
+    static const SrPauseHost pause_host = {.frame = lost_pause_frame};
+    const SrPauseHost *old_host = sr_sched_pause_host;
+    const int drops0 = atomic_load(&s_lost_srv->silence_drops);
+    const uint64_t pauses0 = sched_pause_count();
+    s_lost_pause_end = 0u;
+    atomic_store(&s_lost_srv->silence_limit_ms, LOST_PAUSE_LIMIT_MS);
+    sr_sched_pause_host = &pause_host;
+    const SrPauseVerdict asked = sched_pause_request(SR_PAUSE_SRC_SCRIPT);
+    for (int w = 0; w < 20 && sched_pause_count() == pauses0; w++) lost_step(cpu);
+    sr_sched_pause_host = old_host;
+    atomic_store(&s_lost_srv->silence_limit_ms, 0);
+    for (int w = 0; w < 20; w++) lost_step(cpu);
+    const int drops = atomic_load(&s_lost_srv->silence_drops) - drops0;
+    snprintf(msg, sizeof(msg), "lost: a paused game keeps its place in the match (verdict %d pauses %u closed %d "
+             "state %u events %u)", (int)asked, (unsigned)(sched_pause_count() - pauses0), drops, adh_state(),
+             s_adh_events);
+    expect(asked == SR_PAUSE_ACCEPTED && sched_pause_count() == pauses0 + 1u && drops == 0 && adh_state() == 1u &&
+               s_adh_events == 1u, msg);
+    expect(lost_pdp_works(cpu, peer_pdp, self_mac, pdp, 'p') && lost_pdp_send(cpu, pdp) == 0u,
+           "lost: its socket still works after the pause");
+    if (drops) goto cleanup;
+
+    /* The server closes the silent lobby and leaves the data streams open. The game gets its event
+     * and, if it ignores that, the answer of a lost data stream from every socket. What a PDP socket
+     * had received can still be read.
+     * MUTANT: adhoc_pump_lobby does not end the sockets -- each call below waits or succeeds. */
+    expect(s_lost_peer->ops->pdp_send(s_lost_peer, peer_pdp, self_mac, 0x5500u, "b", 1u) == NK_NET_OK,
+           "lost: a datagram is on its way");
+    for (int w = 0; w < 40; w++) lost_step(cpu);
+    expect(lost_by_silence(cpu, 2), "lost: the server closed the silent lobby connections");
+    for (int w = 0; w < 400 && s_adh_events < 2u; w++) lost_step(cpu);
+    expect(s_adh_events == 2u && ADH_AT(1).event == 2 && ADH_AT(1).error == 0x80410b09u && adh_state() == 0u,
+           "lost: the game gets one DISCONNECT");
+    const uint32_t queued_rc = lost_pdp_recv(cpu, pdp, 0u);
+    const uint8_t queued = MEM_R8(ADH_P2_BUF);
+    expect(queued_rc == 0u && queued == 'b', "lost: the datagram that had arrived is still read");
+    MEM_W32(ADH_P2_SDS, (uint32_t)pdp);
+    MEM_W32(ADH_P2_SDS + 4u, 0x0003u);
+    MEM_W32(ADH_P2_SDS + 8u, 0u);
+    const uint32_t poll_rc = adh(0x7a662d6bu /* PollSocket */, ADH_P2_SDS, 1u, 100000u);
+    const uint32_t poll_ev = MEM_R32(ADH_P2_SDS + 8u);
+    const uint32_t recv_rc = lost_pdp_recv(cpu, pdp, 1000000u);
+    const uint32_t send_rc = lost_pdp_send(cpu, pdp);
+    MEM_W32(ADH_P2_LEN, 4u);
+    const uint32_t ptp_recv_rc = adh_call5(0x8bea2b3eu /* PtpRecv */, (uint32_t)ptp, ADH_P2_BUF, ADH_P2_LEN,
+                                           1000000u, 0u);
+    MEM_W32(ADH_P2_LEN, 4u);
+    const uint32_t ptp_send_rc = adh_call5(0x4da4c788u /* PtpSend */, (uint32_t)ptp, ADH_P2_BUF, ADH_P2_LEN,
+                                           1000000u, 0u);
+    const uint32_t accept_rc = adh_call5(0x9df81198u /* PtpAccept */, (uint32_t)lsn, 0u, 0u, 1000000u, 0u);
+    snprintf(msg, sizeof(msg), "lost: every socket answers DISCONNECTED (PdpRecv 0x%08x PdpSend 0x%08x PtpRecv "
+             "0x%08x PtpSend 0x%08x PtpAccept 0x%08x)", recv_rc, send_rc, ptp_recv_rc, ptp_send_rc, accept_rc);
+    expect(recv_rc == 0x8041070cu && send_rc == 0x8041070cu && ptp_recv_rc == 0x8041070cu &&
+               ptp_send_rc == 0x8041070cu && accept_rc == 0x8041070cu, msg);
+    snprintf(msg, sizeof(msg), "lost: PollSocket raises DISCONNECT (rc 0x%08x events 0x%x)", poll_rc, poll_ev);
+    expect(poll_rc == 0x80410717u && (poll_ev & 0x0800u) != 0u, msg);
+    for (int w = 0; w < 60; w++) lost_step(cpu);
+    expect(s_adh_events == 2u, "lost: no second event follows");
+
+    /* The game connects again and is in a group: the old sockets stay ended, a new one works. */
+    for (uint32_t i = 0u; i < 6u; i++) MEM_W8(ADH_P2_SELF_MAC + i, self_mac[i]);
+    s_adh_events = 0u;
+    expect(adh(ADH_NID_TERM, 0u, 0u, 0u) == 0u && adh_init(0x2000u, 0x30u, ADH_ID) == 0u &&
+               adh(ADH_NID_ADD_HANDLER, ADH_HANDLER, 0u, 0u) == 0u &&
+               adh(ADH_NID_CREATE, adh_name(0, "LOSTGRP1"), 0u, 0u) == 0u, "lost: the game connects again");
+    for (int w = 0; w < 400 && adh_state() != 1u; w++) lost_step(cpu);
+    const uint32_t old_recv = lost_pdp_recv(cpu, pdp, 0u), old_send = lost_pdp_send(cpu, pdp);
+    MEM_W32(ADH_P2_LEN, 4u);
+    const uint32_t old_ptp = adh_call5(0x8bea2b3eu /* PtpRecv */, (uint32_t)ptp, ADH_P2_BUF, ADH_P2_LEN, 0u, 1u);
+    snprintf(msg, sizeof(msg), "lost: in a group again, the old sockets stay DISCONNECTED (state %u PdpRecv "
+             "0x%08x PdpSend 0x%08x PtpRecv 0x%08x)", adh_state(), old_recv, old_send, old_ptp);
+    expect(adh_state() == 1u && old_recv == 0x8041070cu && old_send == 0x8041070cu && old_ptp == 0x8041070cu, msg);
+    expect(adh(0x7f27bb5eu /* PdpDelete */, (uint32_t)pdp, 0u, 0u) == 0u, "lost: the old socket is deleted");
+    const int32_t pdp2 = (int32_t)adh(0x6f92741bu /* PdpCreate */, ADH_P2_SELF_MAC, 0x5500u, 0x1000u);
+    for (int w = 0; w < 40; w++) lost_step(cpu); /* the new stream reaches the server */
+    expect(pdp2 > 0 && lost_pdp_works(cpu, peer_pdp, self_mac, pdp2, 'c'), "lost: a new socket receives");
+
+    /* Out of a group nothing changes: the sockets of a game that left its group stay as they are. */
+    s_adh_events = 0u;
+    expect(adh(ADH_NID_DISCONNECT, 0u, 0u, 0u) == 0u, "lost: the game leaves its group");
+    for (int w = 0; w < 400 && s_adh_events < 1u; w++) lost_step(cpu);
+    const bool left = s_adh_events == 1u && ADH_AT(0).event == 2 && ADH_AT(0).error == 0u;
+    expect(left && lost_by_silence(cpu, 1), "lost: the server closed the lobby of a game in no group");
+    for (int w = 0; w < 60; w++) lost_step(cpu);
+    const uint32_t idle_recv = lost_pdp_recv(cpu, pdp2, 0u), idle_send = lost_pdp_send(cpu, pdp2);
+    snprintf(msg, sizeof(msg), "lost: outside a group the socket waits as before (events %u PdpRecv 0x%08x "
+             "PdpSend 0x%08x)", s_adh_events, idle_recv, idle_send);
+    expect(s_adh_events == 1u && idle_recv == 0x80410709u && idle_send == 0u, msg);
+cleanup:
+    nk_relay_client_destroy(peer_rc);
+    s_lost_peer = NULL;
+    (void)adh(0xa62c6f57u /* AdhocTerm */, 0u, 0u, 0u);
+    (void)adh(ADH_NID_TERM, 0u, 0u, 0u);
+    (void)net_call(ADH_NID_NET_TERM, 0u, 0u, 0u, 0u, 0u);
+    expect(sr_sched_pause_keep_alive == NULL, "lost: no pause calls into an ended session");
+    s_lost_done = 1;
+}
+
+static void test_adhoc_lobby_lost_in_a_match(void) {
+#ifdef _WIN32
+    WSADATA wsa;
+    expect(WSAStartup(MAKEWORD(2, 2), &wsa) == 0, "lost: WSAStartup");
+#endif
+    AdhP2MiniRelay srv;
+    expect(mr_start(&srv), "lost: mini relay started");
+    if (srv.running) {
+        s_lost_srv = &srv;
+        char srv_spec[64];
+        snprintf(srv_spec, sizeof(srv_spec), "127.0.0.1:%u,%u", (unsigned)srv.lobby_port,
+                 (unsigned)srv.data_port);
+        s_lost_done = 0;
+        const uint32_t loaded_end = adh_fixture_begin();
+        hle_test_setenv("SR_ADHOC_ENABLED", "1");
+        hle_test_setenv("SR_ADHOC_SERVER", srv_spec);
+        hle_test_setenv("SR_ADHOC_PORT_OFFSET", "0");
+        hle_net_reset();
+        adh_run(ADH_P2_MAIN, lost_main_fn);
+        expect(s_lost_done == 1, "lost: flow completed");
+        hle_net_reset();
+        hle_test_setenv("SR_ADHOC_ENABLED", NULL);
+        hle_test_setenv("SR_ADHOC_SERVER", NULL);
+        hle_test_setenv("SR_ADHOC_PORT_OFFSET", NULL);
+        adh_fixture_end(loaded_end);
+        mr_stop(&srv);
+        s_lost_srv = NULL;
+    }
+#ifdef _WIN32
+    WSACleanup();
+#endif
+}
+
 /* ---- Online play turned off in the launcher while the game runs (#1139) ------------------- */
 static AdhP2MiniRelay *s_off_srv;
 static const char *s_off_path;
@@ -17422,7 +17667,7 @@ static void test_adhoc_turned_off_in_launcher(void) {
 }
 
 /* ---- Online play turned off after the lobby is gone: the data streams end too (#1139) ------ */
-/* The lobby can be lost while a game's data streams still run (they use their own connections to
+/* A game can still open data streams after the lobby was lost (they use their own connections to
  * the relay). Turning Online play off must end those as well, and no socket may open after it.
  * (a) a PDP socket's stream, (b) a live PTP stream the game is sending on, (c) new sockets. */
 static int s_offd_case;
@@ -17497,15 +17742,15 @@ static void offd_main_fn(CpuState *cpu) {
     expect(adh(0xe1d621d7u /* AdhocInit */, 0x20000u, 0u, 0u) == 0u, "offd: AdhocInit");
 
     if (s_offd_case == 0) {
-        /* (a) A PDP socket whose stream outlives the lobby. */
+        /* (a) A PDP socket made after the lobby was lost. */
+        offd_kill_lobby(cpu);
         const int32_t pdp = (int32_t)adh_call_full(0x6f92741bu /* PdpCreate */, cpu->r[29],
                                                    ADH_P2_SELF_MAC, 0x5100u, 0x2000u, 0u, 0u, 0u, 0u, 0u);
         for (int w = 0; w < 200 && offd_guest_conns(peer_mac) != 1; w++) d3_step(cpu);
         snprintf(msg, sizeof(msg), "offd.a: PdpCreate opens one data stream (id=%d streams=%d)", pdp,
                  offd_guest_conns(peer_mac));
         expect(pdp > 0 && offd_guest_conns(peer_mac) == 1, msg);
-        offd_kill_lobby(cpu);
-        snprintf(msg, sizeof(msg), "offd.a: the lobby is lost and the PDP stream still runs "
+        snprintf(msg, sizeof(msg), "offd.a: the lobby is lost and the PDP stream runs "
                                    "(events=%u state=%u streams=%d)",
                  s_adh_events, adh_state(), offd_guest_conns(peer_mac));
         expect(s_adh_events == 2u && ADH_AT(1).event == 2 && adh_state() == 0u &&
@@ -17531,7 +17776,8 @@ static void offd_main_fn(CpuState *cpu) {
                                    "(rc=0x%08x streams=%d)", again, offd_guest_conns(peer_mac));
         expect(again == 0x8041070fu && offd_guest_conns(peer_mac) == 0, msg);
     } else if (s_offd_case == 1) {
-        /* (b) A PTP stream the game is sending on, still live after the lobby is lost. */
+        /* (b) A PTP stream the game is sending on, opened after the lobby was lost. */
+        offd_kill_lobby(cpu);
         const int peer_lsn = tp->ops->ptp_listen(tp, 0x5201u, 4);
         for (int w = 0; w < 40; w++) {
             tp->ops->pump(tp);
@@ -17556,7 +17802,6 @@ static void offd_main_fn(CpuState *cpu) {
         const char *chunks[3] = {"AAAA", "BBBB", "CCCC"};
         uint32_t send_rc[3] = {0xffffffffu, 0xffffffffu, 0xffffffffu};
         for (int k = 0; k < 3; k++) {
-            if (k == 1) offd_kill_lobby(cpu);
             if (k == 2) {
                 offd_turn_off();
                 for (int w = 0; w < 600 && offd_guest_conns(peer_mac) != 0; w++) {
@@ -17581,7 +17826,7 @@ static void offd_main_fn(CpuState *cpu) {
                 d3_step(cpu);
             }
             if (k == 1) {
-                snprintf(msg, sizeof(msg), "offd.b: after the lobby is lost the stream still carries "
+                snprintf(msg, sizeof(msg), "offd.b: with the lobby lost the stream carries "
                                            "data (events=%u state=%u send=0x%08x streams=%d)",
                          s_adh_events, adh_state(), send_rc[1], offd_guest_conns(peer_mac));
                 expect(s_adh_events == 2u && adh_state() == 0u && send_rc[1] == 0u &&
@@ -81814,14 +82059,18 @@ static unsigned s_adh2p_pdp_sent;
 
 /* Sends this console's datagram to the peer every call, and reads one if one is waiting. Done
  * once the peer's datagram came in and this console has sent at least 20 after that, so the peer,
- * which may have opened its socket later, gets one too. */
+ * which may have opened its socket later, gets one too. A Local play host that has its datagram may
+ * leave first, which closes the room: the joiner's send then answers DISCONNECTED (#5954), and it is
+ * done as well. Whether the host got its datagram is the host's own check. */
 static int adh2p_pdp_exchanged(int role) {
     const char *mine = role == ADH2P_ROLE_HOST ? "FROM_HOST" : "FROM_JOIN";
     const char *theirs = role == ADH2P_ROLE_HOST ? "FROM_JOIN" : "FROM_HOST";
     for (uint32_t i = 0u; i < 9u; i++) MEM_W8(ADH_P2_BUF + 256u + i, (uint8_t)mine[i]);
-    if (adh_call_full(0xabed3790u /* PdpSend */, s_adh2p_sp, (uint32_t)s_adh2p_pdp_id, ADH_P2_PEER_MAC,
-                      ADH2P_PDP_PORT, ADH_P2_BUF + 256u, 9u, 0u, 1u /* NONBLOCK */, 0u) == 0u)
-        s_adh2p_pdp_sent++;
+    const uint32_t send_rc =
+        adh_call_full(0xabed3790u /* PdpSend */, s_adh2p_sp, (uint32_t)s_adh2p_pdp_id, ADH_P2_PEER_MAC,
+                      ADH2P_PDP_PORT, ADH_P2_BUF + 256u, 9u, 0u, 1u /* NONBLOCK */, 0u);
+    if (send_rc == 0u) s_adh2p_pdp_sent++;
+    const int room_closed = s_adh2p_local_ready && role == ADH2P_ROLE_JOIN && send_rc == 0x8041070cu;
     MEM_W32(ADH_P2_LEN, 64u);
     MEM_W16(ADH_P2_PORT, 0u);
     if (adh_call_full(0xdfe53e03u /* PdpRecv */, s_adh2p_sp, (uint32_t)s_adh2p_pdp_id, ADH_P2_BUF + 512u,
@@ -81837,7 +82086,7 @@ static int adh2p_pdp_exchanged(int role) {
             s_adh2p_pdp_sent = 0u;
         }
     }
-    return s_adh2p_pdp_got && s_adh2p_pdp_sent >= 20u;
+    return s_adh2p_pdp_got && (s_adh2p_pdp_sent >= 20u || room_closed);
 }
 
 static void adh2p_main_fn(CpuState *cpu) {
@@ -86659,6 +86908,7 @@ static int hle_selftest_main(int argc, char **argv) {
         test_adhoc_d1_lifetime_across_term();
         test_adhoc_d4_ptp_open_connect_regression();
         test_adhoc_d3_dead_and_silent_lobby();
+        test_adhoc_lobby_lost_in_a_match();
         test_adhoc_turned_off_in_launcher();
         test_adhoc_turned_off_ends_data_streams();
         test_adhoc_d8_d9_regressions();
@@ -86910,6 +87160,7 @@ static int hle_selftest_main(int argc, char **argv) {
     test_adhoc_d1_lifetime_across_term();
     test_adhoc_d4_ptp_open_connect_regression();
     test_adhoc_d3_dead_and_silent_lobby();
+    test_adhoc_lobby_lost_in_a_match();
     test_adhoc_turned_off_in_launcher();
     test_adhoc_turned_off_ends_data_streams();
     test_adhoc_d8_d9_regressions();

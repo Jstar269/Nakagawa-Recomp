@@ -465,6 +465,14 @@ default 10000).
   shorter loads do nothing. Playing alone is as before, with Online play turned on too, and picture settings
   (resolution, widescreen, textures, smooth motion, VSync) are not affected. The check runs on the player's own
   device, so a person who changes the program can still cheat, and players on other programs are not checked.
+- **A connection lost in a match** ([#5954](https://github.com/Jstar269/nakagawa-recomp/issues/5954)).
+  When the server closes the lobby connection while a game is in a group, the game gets the DISCONNECT event and every
+  ad hoc socket it holds ends: its calls answer "disconnected", as after a lost data stream, and the log says so once.
+  A connection made later does not bring those sockets back. Outside a group the sockets stay as they are. What a
+  PSP's sockets answer here is not measured.
+- **A paused game keeps its place** ([#5954](https://github.com/Jstar269/nakagawa-recomp/issues/5954)). The pause
+  keeps the connections going and still tells the lobby every five seconds that the player is there. The place can be
+  lost when the system stops the whole program for longer than the server waits.
 - **Two connections, both unencrypted.** The protocol is plain TCP. It has no encryption and no sign-in.
   - **Lobby** (port 27312): log in, find groups, join one, and learn who is in it.
   - **Data relay** (port 27313): one connection per ad hoc socket, carrying the game's own packets.
@@ -626,7 +634,7 @@ client already speaks, so the same client serves Local play and Online play.
   file, a host call, guest memory or an outbound connection.
 - **Pauses.** The host is pumped with the game's own ad hoc threads, and its clock advances at most 250 ms a pump,
   so while the hosting game is paused the room waits and nobody is timed out for it. A joining player whose game
-  stays paused for more than 15 seconds leaves the room, as a PSP that stops answering does (after 20 without a word).
+  is paused keeps its place, as in [Online play](#online-play).
 - **Unencrypted.** The traffic is plain TCP: devices on the network can read it, and any program that speaks this
   protocol can join the room. The card says so.
 - **Rates.** What is over a connection's per-second limits, such as the data that piled up during a pause, waits for
