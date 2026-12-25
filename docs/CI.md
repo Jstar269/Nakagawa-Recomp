@@ -1314,7 +1314,8 @@ disposition in [`docs/INDEPENDENCE_CAMPAIGN.md`](INDEPENDENCE_CAMPAIGN.md). Path
 `status=missing` fail closed. A reviewed baseline (`KNOWN_DISPOSITION_GAPS`)
 allows existing gaps to shrink but never grow; stale baseline entries fail
 closed. The check is wired into `make check`, `make readiness`, pre-commit, and
-hosted CI (`native_tools` and the main smoke steps of `hygiene`).
+hosted CI (`native_tools` and the main smoke steps of `hygiene`). The pre-commit hook alone passes a new path that only
+[awaits its admission](PUBLICATION_READINESS.md#pushing-before-admission); a hosted run ignores that option.
 
 The base defaults to `merge-base(HEAD, origin/main)`. When the pull request's
 exact base differs, set `PROVENANCE_BASE_SHA` to its full 40-character commit
