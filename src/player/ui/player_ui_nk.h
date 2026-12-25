@@ -1035,8 +1035,10 @@ typedef struct {
     bool texpack_chosen;
     const char *texpack_value;      /* "HD pack · 1,204 textures", "None" */
     const char *texpack_sentence;
-    /* A title's page only: its Render scale row's value ("Library (2x)", "3x"), or NULL for no row. */
+    /* A title's page only: its Render scale row's value ("Library (2x)", "3x", "3x (held)"), or NULL for
+       no row, and why it is held, or NULL. */
     const char *render_scale_value;
+    const char *render_scale_note;
     const char *controller_line;    /* "Keyboard ready" or the pad's name */
     const char *saves_folder;
     const char *notice;             /* a settings notice (a failed save), or NULL */

@@ -91,10 +91,11 @@ LEFT_ALONE = {
                                "SR_LOOSE_CONTENT_ROOTS", "SR_MEMSTICK", "SR_MODULE_DIR",
                                "SR_SAVES_CLAIMS", "SR_UI_ROOT", "SR_USER_DATA_ROOT"),
     # Routes only a launcher has: the benchmark's logging, headless acceptance, the player's
-    # guest-memory channel (a name no player serves is refused by name, gui.c), and the stop when
-    # no window opens for a game the player started (#5083).
+    # guest-memory channel (a name no player serves is refused by name, gui.c), whether it keeps
+    # the pause menu's render scale (it only picks the row's words), and the stop when no window
+    # opens for a game the player started (#5083).
     "launcher-only routes": ("SR_DEBUG", "SR_GUEST_MEMORY_CHANNEL", "SR_HEADLESS_ACCEPT_PRESENTED_FRAMES",
-                             "SR_VIDEO", "SR_WINDOW_REQUIRED"),
+                             "SR_RENDER_SCALE_NOT_KEPT", "SR_VIDEO", "SR_WINDOW_REQUIRED"),
 }
 
 # Fixed although the launcher never writes it: the runtime reads SR_GPU_SCALE before

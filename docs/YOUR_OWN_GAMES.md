@@ -353,7 +353,8 @@ preset-refusal note for that part.
 **Settings > Performance mode** is one switch for slower PCs, handhelds and phones. It turns off extras so that games get
 the most speed:
 
-- games run at **1x**, whatever your **Resolution** or preset says, in Authentic too;
+- games start at **1x**, whatever your **Resolution**, preset or the game's own **Render scale** says, in Authentic too.
+  A render scale you pick in the pause menu lasts until you close the game;
 - the Enhanced options that cost time or memory are off in every game, such as Smooth motion, Supersampling, Sharper
   enlarging and texture packs;
 - the launcher drops its animations, background pictures, music and sounds, and doesn't download cover art.

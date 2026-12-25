@@ -430,6 +430,8 @@ typedef enum { FLOW_NONE = 0, FLOW_BUILD, FLOW_BUILT, FLOW_BUILD_PARTS, FLOW_CON
                FLOW_SETTINGS_PERFORMANCE, FLOW_SETTINGS_HELD,
                FLOW_SETTINGS_ACE, FLOW_SETTINGS_ACE_OFF,
                FLOW_SETTINGS_ACE_TITLE,
+               /* A game's page with its own render scale while Performance mode is on. */
+               FLOW_SETTINGS_ACE_TITLE_HELD,
                FLOW_SETTINGS_REPORT, FLOW_SETTINGS_REPORT_NO_PYTHON, FLOW_SETTINGS_REFRESH,
                FLOW_SETTINGS_PRESET,
                FLOW_CONTROLLER,
@@ -733,7 +735,7 @@ static PlayerUiAction draw_settings_case(NkUi *ui, FlowCase which) {
         : which == FLOW_SETTINGS_ACCESSIBILITY ? PLAYER_UI_SETTINGS_PAGE_ACCESSIBILITY
         : which == FLOW_SETTINGS_PERFORMANCE ? PLAYER_UI_SETTINGS_PAGE_PERFORMANCE
         : which == FLOW_SETTINGS_ACE || which == FLOW_SETTINGS_ACE_OFF ||
-                which == FLOW_SETTINGS_ACE_TITLE
+                which == FLOW_SETTINGS_ACE_TITLE || which == FLOW_SETTINGS_ACE_TITLE_HELD
             ? PLAYER_UI_SETTINGS_PAGE_ACE
         : which == FLOW_SETTINGS_REPORT || which == FLOW_SETTINGS_REPORT_NO_PYTHON
             ? PLAYER_UI_SETTINGS_PAGE_PROBLEM_REPORT
@@ -747,7 +749,7 @@ static PlayerUiAction draw_settings_case(NkUi *ui, FlowCase which) {
     /* Settings > Enhanced (#2055): the library's default Enhanced (Authentic for its off
        case) with the fresh parts; the title case is one game's page, following it. */
     {
-        bool title = which == FLOW_SETTINGS_ACE_TITLE;
+        bool title = which == FLOW_SETTINGS_ACE_TITLE || which == FLOW_SETTINGS_ACE_TITLE_HELD;
         settings.enhanced_library_on = which != FLOW_SETTINGS_ACE_OFF;
         settings.enhanced_on = settings.enhanced_library_on;
         settings.enhanced_title =
@@ -773,6 +775,10 @@ static PlayerUiAction draw_settings_case(NkUi *ui, FlowCase which) {
         settings.enhanced_tab_chosen = &g_enhanced_tab_chosen;
         settings.texpack_row = title;
         settings.render_scale_value = title ? "Library (2x)" : NULL;
+        if (which == FLOW_SETTINGS_ACE_TITLE_HELD) {
+            settings.render_scale_value = "3x (held)";
+            settings.render_scale_note = NK_UI_STR(SETTINGS_PRESET_HELD);
+        }
         settings.texpack_chosen = false;
         settings.texpack_value =
             g_enhanced_texpack_value != NULL ? g_enhanced_texpack_value : "None";
@@ -874,6 +880,7 @@ static PlayerUiAction draw_settings_case(NkUi *ui, FlowCase which) {
     /* The game page's SND0.AT3 clip: on, the default. */
     settings.game_music = true;
     settings.performance_mode = which == FLOW_SETTINGS_PERFORMANCE || which == FLOW_SETTINGS_HELD;
+    if (which == FLOW_SETTINGS_HELD) settings.ui_sounds = settings.launcher_music = true;
     settings.performance_gpu = "Texture filtering, Widescreen, Smooth motion, Sharper enlarging, "
                                "Supersampling and Smart 2D filter";
     settings.performance_gpu_memory = "Full 32-bit color, Texture pack and 32-bit depth";
@@ -3680,7 +3687,8 @@ static const NkUiDrawList *flow_case_layout(FlowCase which, int width, int heigh
         (void)draw_flow_case(ui, which);
         draw = end_frame(ui);
         if (frame == 0 && (which == FLOW_SETTINGS_ACE || which == FLOW_SETTINGS_ACE_OFF ||
-                           which == FLOW_SETTINGS_ACE_TITLE) && g_enhanced_focus_id != 0u) {
+                           which == FLOW_SETTINGS_ACE_TITLE ||
+                           which == FLOW_SETTINGS_ACE_TITLE_HELD) && g_enhanced_focus_id != 0u) {
             nk_ui_focus(ui, g_enhanced_focus_id);
         }
     }
@@ -5800,6 +5808,7 @@ static void test_settings_pages(void) {
                                      FLOW_SETTINGS_ACCESSIBILITY, FLOW_SETTINGS_PERFORMANCE,
                                      FLOW_SETTINGS_HELD, FLOW_SETTINGS_ACE,
                                      FLOW_SETTINGS_ACE_OFF, FLOW_SETTINGS_ACE_TITLE,
+                                     FLOW_SETTINGS_ACE_TITLE_HELD,
                                      FLOW_SETTINGS_REPORT, FLOW_SETTINGS_REPORT_NO_PYTHON};
     for (size_t i = 0u; i < sizeof(cases) / sizeof(cases[0]); ++i) {
         CHECK(settings_op_is(activate_flow_button(cases[i].id, cases[i].which), cases[i].op),
@@ -5950,6 +5959,28 @@ static void test_settings_pages(void) {
               strstr(dump, "\"2X (960X544) (HELD)\"") != NULL && strstr(dump, "\"ON (HELD)\"") != NULL &&
               strstr(dump, "\"ON: OPTIONS\"") != NULL && strstr(dump, "OFF (HELD)") == NULL,
           "with Performance mode on, Settings marks the choices it holds and leaves the rest");
+    {
+        /* Each switch it holds, by its own button: one row's mark says nothing of the others. */
+        static const struct { NkUiId id; const char *name; } k_held[] = {
+            {PLAYER_UI_ID_SETTINGS_UI_SOUNDS, "Menu sounds"},
+            {PLAYER_UI_ID_SETTINGS_LAUNCHER_MUSIC, "Launcher music"},
+            {PLAYER_UI_ID_SETTINGS_GAME_MUSIC, "Game page music"}};
+        NkUi *ui = NULL;
+        const NkUiDrawList *draw = flow_case_layout(FLOW_SETTINGS_HELD, 1280, 1200, &ui);
+        for (size_t k = 0u; k < sizeof(k_held) / sizeof(k_held[0]); ++k) {
+            char message[96];
+            bool marked = false;
+            for (uint32_t i = 0u; draw != NULL && i < draw->ncmd; ++i) {
+                const NkUiTextRun *run = draw->cmd[i].kind == NK_UI_DRAW_TEXT
+                    ? (const NkUiTextRun *)draw->cmd[i].custom : NULL;
+                marked = marked || (run != NULL && draw->cmd[i].element_id == k_held[k].id &&
+                                    strstr(run->text, "ON (HELD)") != NULL);
+            }
+            (void)snprintf(message, sizeof(message), "Performance mode marks %s as held", k_held[k].name);
+            CHECK(marked, message);
+        }
+        if (ui != NULL) nk_ui_destroy(ui);
+    }
     CHECK(dump_flow_case(FLOW_SETTINGS, dump, sizeof(dump)) && strstr(dump, "(HELD)") == NULL,
           "with Performance mode off, Settings marks nothing");
     CHECK(flow_case_fits(FLOW_SETTINGS_REPORT, 960, 540, dump, sizeof(dump)) &&
@@ -6247,6 +6278,25 @@ static void test_settings_pages(void) {
         CHECK(enhanced_panel_reads(FLOW_SETTINGS_ACE_TITLE, 1280, 720, "Render scale", "Library (2x)",
                                    NK_UI_STR(SETTINGS_TITLE_RENDER_SCALE_EXPLANATION), NULL, true),
               "focusing a game's Render scale shows its value and what it changes");
+        /* Performance mode holds it (#5339): the choice, marked, and why; both fit at 150% text. */
+        {
+            static const struct { int w; int h; int text; } views[] = {
+                {1280, 720, 100}, {960, 540, 100}, {1280, 720, 150}, {960, 540, 150}};
+            const int saved_text = g_flow_text_size_pct;
+            for (size_t v = 0u; v < sizeof(views) / sizeof(views[0]); ++v) {
+                char message[160];
+                g_flow_text_size_pct = views[v].text;
+                (void)snprintf(message, sizeof(message),
+                               "a held Render scale says so and why at %d x %d, %d%% text",
+                               views[v].w, views[v].h, views[v].text);
+                CHECK(enhanced_panel_reads(FLOW_SETTINGS_ACE_TITLE_HELD, views[v].w, views[v].h,
+                                           "Render scale", "3x (held)",
+                                           NK_UI_STR(SETTINGS_TITLE_RENDER_SCALE_EXPLANATION),
+                                           NK_UI_STR(SETTINGS_PRESET_HELD), true),
+                      message);
+            }
+            g_flow_text_size_pct = saved_text;
+        }
         g_enhanced_focus_id = 0u;
         g_enhanced_tab = PLAYER_UI_ENHANCED_GROUP_MOTION;
         CHECK(settings_op_is(activate_flow_button(PLAYER_UI_ID_SETTINGS_PACING,
@@ -17332,6 +17382,8 @@ static int capture_screens(const char *directory) {
              ENHANCED_TEST_CHOICE_ID(PLAYER_PART_SMART2D, 0)},
             {FLOW_SETTINGS_ACE_TITLE, "settings-enhanced-title-texture-scaling",
              ENHANCED_TEST_CHOICE_ID(PLAYER_PART_SMART2D, 0)},
+            {FLOW_SETTINGS_ACE_TITLE_HELD, "settings-enhanced-title-held",
+             PLAYER_UI_ID_SETTINGS_TITLE_RENDER_SCALE},
             /* #2639: the Cheats panel with every row state, with the setting off, and empty. */
             {FLOW_PAGE_CHEATS, "flow-cheats", PLAYER_UI_ID_CHEATS_SWITCH},
             {FLOW_PAGE_CHEATS_OFF, "flow-cheats-off", PLAYER_UI_ID_CHEATS_SWITCH},

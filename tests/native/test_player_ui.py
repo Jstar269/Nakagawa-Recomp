@@ -4357,6 +4357,22 @@ class NativePlayerUiTests(unittest.TestCase):
                 self.assertNotIn(self.focus_trail(gone)[-1], (button, cancel, confirm),
                                  "the button has nothing left to remove, so focus is elsewhere")
 
+    def test_canceling_remove_imported_fonts_shows_its_button(self) -> None:
+        """#5592, #4817: at a larger text size the button that asked is further down than the page
+        shows, and the page scrolls to it when the question is canceled.
+        Failing before: focus was back on the button, but the page had opened at its top."""
+        cancel = self.SETTINGS_FOCUS["back"]
+        for view, button, tabs, width, height in (("psp-fonts", str(0x451F), 2, 800, 480),
+                                                  ("wizard4", str(0x4306), 6, 960, 540)):
+            for name, answer in (("Cancel", "KEY_RETURN"), ("Esc", "KEY_ESCAPE"), ("B", "PAD_EAST")):
+                with self.subTest(view=view, answer=name):
+                    run = self.next_ui_run(
+                        view, ("WAIT_LAID_OUT=5000", *("KEY_TAB", "WAIT_MS=60") * tabs, "KEY_RETURN",
+                               "WAIT_MS=200", answer, "WAIT_MS=300"),
+                        imported_font=True, settings={"text_size": 150}, width=width, height=height)
+                    self.assertEqual(self.focus_trail(run)[-3:], [button, cancel, button])
+                    self.assertEqual(self.focus_rests(run, "1")[-1], (button, "1"))
+
     def test_remove_imported_fonts_clears_a_record_without_fonts(self) -> None:
         """#5592: an unreadable record of the imports with no font file stops Get fonts from a
         game disc, which names Remove imported fonts, so that button works on both pages.
@@ -8484,6 +8500,31 @@ class NativePlayerUiTests(unittest.TestCase):
         assert isinstance(enhanced, dict), settings
         self.assertEqual(enhanced.get("ssaa"), "4-anyway", "the confirmation is saved for the library")
 
+    def test_next_ui_performance_mode_holds_a_games_own_render_scale(self) -> None:
+        """#5339 with #3391: a game's Enhanced options show its own render scale, or the library's, as
+        held while Performance mode is on, and stepping the row still changes the saved choice."""
+        # Down from Play mode: the Picture tab, its parts, then Render scale.
+        to_row = ("KEY_DOWN", "WAIT_MS=50") * (len(self.enhanced_tab_rows(0, False)) + 3)
+        cases: tuple[tuple[str, dict[str, object], str, str, int], ...] = (
+            ("its own", {"mode": "enhanced", "render_scale": 3}, "3x (held)", "4x (held)", 4),
+            ("the library's", {"mode": "enhanced"}, "Library (2x) (held)", "1x", 1),
+        )
+        for name, play, held, after, stored in cases:
+            with self.subTest(name):
+                run = self.next_ui_run(
+                    "library", (*self.OPEN_FIRST, *self.TITLE_TO_PLAY_MODE, "KEY_TAB", "WAIT_MS=80",
+                                "KEY_RETURN", "WAIT_MS=250", *to_row, "KEY_RIGHT", "WAIT_MS=150"),
+                    wait_background=True,
+                    settings={"performance_mode": True, "resolution_scale": 2,
+                              "title_play": {"TEST00005": play}})
+                shown = [page["render_scale"] for page in self.enhanced_pages(run) if "render_scale" in page]
+                self.assertEqual((shown[0], shown[-1]), (held, after), self.focus_trail(run)[-3:])
+                settings = run["settings"]
+                assert isinstance(settings, dict)
+                title_play = settings["title_play"]
+                assert isinstance(title_play, dict)
+                self.assertEqual(title_play["TEST00005"]["render_scale"], stored)
+
     @staticmethod
     def enhanced_panels(run: dict[str, object]) -> list[dict[str, str]]:
         """Each Settings > Enhanced detail panel the run drew, as player_ui_nk.c reports it:
@@ -8617,6 +8658,36 @@ class NativePlayerUiTests(unittest.TestCase):
         self.assertEqual(self.preset_lines(run)[-1],
                          {"value": "Ultra", "note": "Performance mode is on. Games stay at 1x, and "
                                                     "the extras it holds stay off."})
+
+    def test_next_ui_a_page_over_performance_mode_goes_back_to_it(self) -> None:
+        """#5339: Back from the developer log, opened from Settings > Performance mode, goes back to
+        that page, and the next Back to Settings, on the row that opens it. A file's error card leaves
+        for the library, and Settings then opens as itself.
+        Failing before: Back from the log skipped the page and went to Settings."""
+        focus = self.SETTINGS_FOCUS
+        page = ("WAIT_MS=100", *("KEY_DOWN",) * 6, "KEY_RETURN", "WAIT_MS=150")
+        back = {"Esc": "KEY_ESCAPE", "B": "PAD_EAST"}
+        for name, key in back.items():
+            with self.subTest("developer log", back=name):
+                run = self.next_ui_run(
+                    "settings", (*page, "KEY_F12", "WAIT_VIEW=developer_log,5000", "WAIT_MS=100", key,
+                                 "WAIT_MS=200", key, "WAIT_MS=200"),
+                    settings={"developer_mode": True})
+                views = [view for view, _ in self.screens(run)]
+                self.assertIn("developer_log", views)
+                self.assertEqual(views[-1], "settings")
+                after = self.focus_trail(run)
+                last = len(after) - 1 - after[::-1].index(focus["performance_toggle"])
+                self.assertGreater(after.count(focus["performance_toggle"]), 1, after)
+                self.assertEqual(after[last + 1:], [focus["performance"]], after)
+            with self.subTest("error card", back=name):
+                run = self.next_ui_run(
+                    "settings", (*page, "DROP_FILE=Z:/dropped/missing.iso", "WAIT_VIEW=error,5000",
+                                 "WAIT_MS=100", key, "WAIT_MS=300", "KEY_S", "WAIT_MS=200"))
+                self.assertEqual([view for view, _ in self.screens(run)],
+                                 ["settings", "error", "library", "settings"])
+                self.assertEqual(self.focus_trail(run).count(focus["performance_toggle"]), 1,
+                                 "Settings opens as itself, not on the Performance mode page")
 
     def test_next_ui_text_size_steps_and_is_saved(self) -> None:
         """Settings > Accessibility's Text size, under Interface size, steps Standard

@@ -2627,7 +2627,8 @@ static void settings_ace(NkUi *ui, const PlayerUiSettingsModel *model, float inn
                             if (focused) {
                                 settings_enhanced_control_detail(
                                     &detail, NK_UI_STR(SETTINGS_TITLE_RENDER_SCALE), model->render_scale_value,
-                                    NK_UI_STR(SETTINGS_TITLE_RENDER_SCALE_EXPLANATION), NULL,
+                                    NK_UI_STR(SETTINGS_TITLE_RENDER_SCALE_EXPLANATION),
+                                    model->render_scale_note,
                                     NK_UI_STR(SETTINGS_THIS_GAME));
                                 have_detail = true;
                             }

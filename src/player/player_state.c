@@ -4523,18 +4523,21 @@ const PlayerTitlePlay *player_settings_title_play(const PlayerSettings *settings
     return index >= 0 ? &settings->title_play[index] : NULL;
 }
 
+/* The library's choice for its Enhanced and Ace sessions, also while Performance mode holds it. */
+static int player_settings_library_render_scale(const PlayerSettings *settings) {
+    const PlayerGraphicsPresetRow *row = settings ? player_graphics_preset_row(settings->graphics_preset) : NULL;
+    return row ? row->resolution_scale : settings ? settings->resolution_scale : 1;
+}
+
 int player_settings_enhanced_render_scale(const PlayerSettings *settings) {
-    const PlayerGraphicsPresetRow *row =
-        settings && !settings->performance_mode ? player_graphics_preset_row(settings->graphics_preset)
-                                                : NULL;
-    return row ? row->resolution_scale : player_settings_render_scale(settings);
+    return !settings || settings->performance_mode ? 1 : player_settings_library_render_scale(settings);
 }
 
 int player_settings_title_render_scale(const PlayerSettings *settings, const char *disc_id, bool *own) {
     const PlayerTitlePlay *title = player_settings_title_play(settings, disc_id);
     const bool has = title && title->render_scale >= 1 && title->render_scale <= NK_RENDER_SCALE_MAX;
     if (own) *own = has;
-    return has ? title->render_scale : player_settings_enhanced_render_scale(settings);
+    return has ? title->render_scale : player_settings_library_render_scale(settings);
 }
 
 int player_ssaa_factor(int value, int render_scale) {
@@ -4575,7 +4578,8 @@ void player_play_resolve(const PlayerSettings *settings, const char *disc_id,
     }
     /* Supersampling's guard (owner, 2026-11-15): the factor the launch uses at the render scale
        the session runs at. Here, once, so the launch line, the pages and the log agree. */
-    out->render_scale = player_settings_title_render_scale(settings, disc_id, NULL);
+    out->render_scale = settings->performance_mode ? 1
+                                                   : player_settings_title_render_scale(settings, disc_id, NULL);
     {
         const int chosen = out->part[PLAYER_PART_SSAA];
         out->part[PLAYER_PART_SSAA] = player_ssaa_factor(chosen, out->render_scale);
@@ -5069,8 +5073,10 @@ void player_app_enhanced_page_step_render_scale(PlayerApp *app, int step) {
 }
 
 /* A scale the player picked in the running game's pause menu: the game keeps it. The library's own
-   scale is no choice of the game's, so picking that goes back to following the library. */
+   scale is no choice of the game's, so picking that goes back to following the library. A game that
+   started in Performance mode (#5339) keeps none, as its pause menu says. */
 static void player_keep_session_render_scale(PlayerApp *app, int scale) {
+    if (app->launch_session.config.render_scale_not_kept) return;
     const PlayerTitlePlay *saved = player_settings_title_play(&app->settings, app->launch_session.disc_id);
     PlayerTitlePlay entry;
     if (saved) {
@@ -5080,7 +5086,7 @@ static void player_keep_session_render_scale(PlayerApp *app, int scale) {
         if (!player_disc_id_key(app->launch_session.disc_id, entry.key)) return;
     }
     (void)title_render_scale_store(app, &entry,
-                                   scale == player_settings_enhanced_render_scale(&app->settings) ? 0 : scale);
+                                   scale == player_settings_library_render_scale(&app->settings) ? 0 : scale);
 }
 
 bool player_app_title_can_choose_short_waits(const PlayerApp *app, int game_index) {
@@ -10403,6 +10409,7 @@ void player_app_apply_settings_to_session(const PlayerSettings *settings,
                                           NkRuntimeConfig *config) {
     if (!settings || !config) return;
     config->resolution_scale = player_settings_render_scale(settings);
+    config->render_scale_not_kept = settings->performance_mode;
     config->present_scaling = settings->present_scaling;
     config->fps_cap = settings->fps_cap;
     config->vsync = settings->vsync;

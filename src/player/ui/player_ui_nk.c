@@ -270,7 +270,7 @@ struct PlayerUiNk {
     const char *enhanced_modes[4];
     char enhanced_values[PLAYER_UI_ENHANCED_ROWS][48];
     char texpack_value[200];
-    char title_render_scale[32];   /* a title's Enhanced page: "Library (2x)", "3x" */
+    char title_render_scale[96];   /* a title's Enhanced page: "Library (2x)", "3x", "3x (held)" */
     char texpack_sentence[sizeof(((PlayerTexturePackInfo *)0)->error) +
                           sizeof(NK_UI_STR(ADAPTER_TEXPACK_REFUSAL_DETAILS))];
     char enhanced_library_values[PLAYER_UI_ENHANCED_ROWS][48];
@@ -1351,6 +1351,7 @@ static void player_ui_fill_enhanced(PlayerUiNk *player, const PlayerApp *app,
     model->enhanced_library_on = library_on;
     model->enhanced_title = NULL;
     model->render_scale_value = NULL;
+    model->render_scale_note = NULL;
     model->enhanced_on = library_on;
     model->enhanced_mode_index = library_on ? 1 : 0;
     model->enhanced_mode_sentence =
@@ -1422,13 +1423,18 @@ static void player_ui_fill_enhanced(PlayerUiNk *player, const PlayerApp *app,
         }
         {
             /* The title's own render scale (#3391), kept from its pause menu too. */
-            char scale[16];
+            char scale[16], value[64];
             bool own = false;
-            snprintf(scale, sizeof(scale), NK_UI_STR(ADAPTER_RENDER_SCALE_VALUE),
-                     player_settings_title_render_scale(settings, game->disc_id, &own));
+            const int chosen_scale = player_settings_title_render_scale(settings, game->disc_id, &own);
+            snprintf(scale, sizeof(scale), NK_UI_STR(ADAPTER_RENDER_SCALE_VALUE), chosen_scale);
+            snprintf(value, sizeof(value), own ? "%s" : NK_UI_STR(ADAPTER_MODE_LIBRARY_VALUE), scale);
+            /* Performance mode (#5339) starts the game at 1x and keeps the choice, which can still be
+               changed here. At 1x there is nothing to hold, as on the Settings page. */
+            const bool held = settings->performance_mode && chosen_scale != 1;
             snprintf(player->title_render_scale, sizeof(player->title_render_scale),
-                     own ? "%s" : NK_UI_STR(ADAPTER_MODE_LIBRARY_VALUE), scale);
+                     held ? NK_UI_STR(SETTINGS_PERFORMANCE_HELD_FORMAT) : "%s", value);
             model->render_scale_value = player->title_render_scale;
+            if (held) model->render_scale_note = NK_UI_STR(SETTINGS_PRESET_HELD);
         }
         model->texpack_value = player->texpack_value;
         model->texpack_sentence = player->texpack_sentence;
@@ -1576,6 +1582,10 @@ static void player_ui_fill_enhanced(PlayerUiNk *player, const PlayerApp *app,
             used += snprintf(line + used, sizeof(line) - (size_t)used, "|%s=%s",
                              player_enhanced_part(model->enhanced_rows[p].part)->key,
                              model->enhanced_rows[p].value);
+        }
+        if (model->render_scale_value != NULL && used > 0 && (size_t)used < sizeof(line)) {
+            used += snprintf(line + used, sizeof(line) - (size_t)used, "|render_scale=%s",
+                             model->render_scale_value);
         }
         /* Supersampling's sentence, which warns at a render scale of 3x or 4x. */
         for (int p = 0; p < (int)model->enhanced_row_count; p++) {
@@ -3035,6 +3045,7 @@ static void player_ui_flow_focus(PlayerUiNk *player, const PlayerApp *app) {
         /* Canceled, or a font that could not be removed: the button that asked. */
         focus = app->active_view == VIEW_SETUP_WIZARD ? PLAYER_UI_ID_WIZARD_REMOVE_FONTS
                                                       : PLAYER_UI_ID_SETTINGS_REMOVE_FONTS;
+        returns = true;
     }
     if (app->asking_cancel && (app->active_view == VIEW_BUILDING_PACKAGE ||
                                app->active_view == VIEW_PREREQ_PROGRESS)) {

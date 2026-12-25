@@ -127,7 +127,8 @@ final class TitleLibrary {
                     "SR_HOST_TIME_ZONE", "SR_LAUNCHER_DISPLAY_BOUNDS", "SR_LOCAL_PLAY_HOST",
                     "SR_LOOSE_CONTENT_ROOTS", "SR_MASTER_VOLUME", "SR_MEMSTICK", "SR_MODULE_DIR",
                     "SR_MOVIE_UPSCALE", "SR_NICKNAME", "SR_PRESENT_SCALING", "SR_PRESENT_UPSCALE",
-                    "SR_REDUCE_MOTION", "SR_RESOLUTION_SCALE", "SR_SAVES_CLAIMS", "SR_SMART_2D",
+                    "SR_REDUCE_MOTION", "SR_RENDER_SCALE_NOT_KEPT", "SR_RESOLUTION_SCALE",
+                    "SR_SAVES_CLAIMS", "SR_SMART_2D",
                     "SR_TEX_DUMP", "SR_TEX_REPLACE", "SR_TEX_SCALE", "SR_UI_ROOT",
                     "SR_USER_DATA_ROOT", "SR_VIDEO", "SR_VSYNC", "SR_WINDOW_REQUIRED")));
 
