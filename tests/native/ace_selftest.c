@@ -1147,10 +1147,16 @@ static void cell_switch(void) {
           strstr(json, "\"ssaa_requested\": 4") != NULL, "a lowered factor reports 2 of 4:\n%s", json);
     CHECK(ace_feature_words(json, sizeof(json)) > 0 && strstr(json, "2x supersampling") != NULL,
           "the badge words follow the lowered factor: '%s'", json);
+    ace_set_ssaa_effective(4, "");   /* a lower render scale has room again (#3391) */
+    CHECK(ace_effective()->ssaa == 4 && ace_report_json(json, sizeof(json)) > 0 &&
+          strstr(json, "\"ssaa\": 4") != NULL && strstr(json, "ssaa_requested") == NULL &&
+          strstr(json, "too big: test") == NULL, "the full factor given again reports 4 as asked:\n%s", json);
     ace_set_ssaa_effective(1, "nothing fits: test");
     CHECK(ace_effective()->ssaa == 0 && ace_report_json(json, sizeof(json)) > 0 &&
           strstr(json, "\"ssaa\": 1") != NULL && strstr(json, "nothing fits: test") != NULL,
           "an unavailable ssaa reports 1 and why:\n%s", json);
+    ace_set_ssaa_effective(4, "");
+    CHECK(ace_effective()->ssaa == 0, "an unavailable ssaa stays off for the run");
     CHECK(ace_init_spec(k_good, NULL) == 1, "back to the plain line");
     ace_set_ssaa_effective(1, "not asked: test");
     CHECK(ace_effective()->ssaa == 0 && ace_report_json(json, sizeof(json)) > 0 &&
@@ -1205,6 +1211,9 @@ static void cell_switch(void) {
           "load feature words: '%s'", words);
     CHECK(load_fast() == 1 && load_fast() == 1 && load_fast() == 1 &&
           ace_load_waits_skipped() == 3, "each call skips one wait and is counted");
+    ace_online_room(1);
+    CHECK(load_fast() == 0 && ace_load_waits_skipped() == 3u, "in an online room every load wait runs (#5841)");
+    ace_online_room(0);
     CHECK(ace_report_json(json, sizeof(json)) > 0 && strstr(json, "\"load\": true") != NULL &&
           strstr(json, "\"load_waits_skipped\": 3") != NULL, "the report counts skipped waits:\n%s", json);
     ace_finish();   /* reached: confirmed, stays on */

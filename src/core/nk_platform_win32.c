@@ -112,6 +112,19 @@ int nk_rename_noreplace_utf8(const char *from, const char *to) {
     return error == ERROR_ALREADY_EXISTS || error == ERROR_FILE_EXISTS ? 1 : -1;
 }
 
+int nk_rename_wait_utf8(const char *from, const char *to) {
+    const ULONGLONG start = GetTickCount64();
+    for (;;) {
+        SetLastError(ERROR_SUCCESS);
+        const int moved = nk_rename_noreplace_utf8(from, to);
+        const DWORD error = GetLastError();
+        if (moved != -1 || (error != ERROR_ACCESS_DENIED && error != ERROR_SHARING_VIOLATION &&
+                            error != ERROR_LOCK_VIOLATION) ||
+            GetTickCount64() - start >= 3000u) return moved;
+        Sleep(50);
+    }
+}
+
 bool nk_platform_file_exists(const char *path) {
     if (!path || !*path) return false;
     WCHAR wpath[32768];
@@ -799,7 +812,8 @@ bool nk_platform_tree_size(const char *path, const char *skip_child, uint64_t *o
 }
 
 bool nk_platform_sync_file(FILE *f) {
-    if (!f || fflush(f) != 0) return false;
+    /* A flush that failed before this one emptied the buffer, so only ferror still knows of it. */
+    if (!f || fflush(f) != 0 || ferror(f)) return false;
     intptr_t os = _get_osfhandle(_fileno(f));
     if (os == -1) return false;
     return FlushFileBuffers((HANDLE)os) != 0;
@@ -2564,6 +2578,16 @@ bool nk_platform_file_write_time(FILE *file, NkFileWriteTime *out) {
     return true;
 }
 
+bool nk_platform_set_file_write_time(FILE *file, NkFileWriteTime when) {
+    if (!file || when.seconds < -INT64_C(11644473600) || fflush(file) != 0) return false;
+    const intptr_t raw = _get_osfhandle(_fileno(file));
+    if (raw == -1) return false;
+    const uint64_t ticks = (uint64_t)(when.seconds + INT64_C(11644473600)) * 10000000u +
+                           when.nanoseconds / 100u;
+    const FILETIME modified = {(DWORD)(ticks & 0xffffffffu), (DWORD)(ticks >> 32)};
+    return SetFileTime((HANDLE)raw, NULL, NULL, &modified) != 0;
+}
+
 FILE *nk_platform_open_read_deny_writes(const char *path, bool *opened_shared) {
     if (opened_shared) *opened_shared = false;
     if (!path || !*path) {
@@ -2709,6 +2733,11 @@ const char *nk_platform_android_package_inbox(void) {
 
 NkHostKind nk_platform_host_kind(void) {
     return NK_HOST_WINDOWS;
+}
+
+bool nk_platform_folder_is_read_only(const char *path) {
+    (void)path;
+    return false;
 }
 
 NkDeviceForm nk_platform_device_form(void) {
@@ -3027,14 +3056,22 @@ static void attach_standard_streams(const char *fallback_log_name) {
        without standard handles has stdout and stderr bound to no descriptor
        (_fileno returns -2), so pointing descriptors 1 and 2 at the file with
        _dup2 left both streams writing nowhere and the file empty. Each run
-       starts the file afresh; both streams then append, so their lines
-       interleave in order instead of overwriting each other. */
+       starts the file afresh, unless another process still writes to it: opening
+       it without sharing writes then fails before anything is erased, and this
+       run's lines go after the other's (#5590). Both streams append, so their
+       lines interleave in order instead of overwriting each other. */
     WCHAR wpath[NK_MAX_PATH];
     if (!utf8_to_wide(path, wpath, sizeof(wpath) / sizeof(wpath[0]))) return;
-    FILE *fresh = _wfopen(wpath, L"wb");
-    if (!fresh) return;
-    fclose(fresh);
-    if (!_wfreopen(wpath, L"ab", stdout)) return;
+    HANDLE fresh = CreateFileW(wpath, GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_DELETE, NULL,
+                               CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, NULL);
+    if (fresh != INVALID_HANDLE_VALUE) CloseHandle(fresh);
+    else if (GetLastError() != ERROR_SHARING_VIOLATION) return;
+    if (!_wfreopen(wpath, L"ab", stdout)) {
+        /* Another start at the same moment may hold the file as `fresh` did above, which refuses
+           this writer: that handle is gone a moment later. */
+        Sleep(50);
+        if (!_wfreopen(wpath, L"ab", stdout)) return;
+    }
     if (!_wfreopen(wpath, L"ab", stderr)) return;
     /* Code that writes to the process's standard handles rather than the CRT
        streams reaches the same file. */

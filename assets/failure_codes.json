@@ -2113,6 +2113,12 @@
         "player"
       ]
     },
+    "UPDATE_GITHUB_REFUSED": {
+      "stage": "host",
+      "in": [
+        "player"
+      ]
+    },
     "UPDATE_HASH_MISMATCH": {
       "stage": "host",
       "in": [

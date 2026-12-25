@@ -134,12 +134,14 @@ public class LauncherActivity extends SDLActivity {
             final String id, name;
             final boolean directory;
             final long size;
+            final long modified; // milliseconds since 1970, or 0 when the provider doesn't say
 
-            Entry(String id, String name, boolean directory, long size) {
+            Entry(String id, String name, boolean directory, long size, long modified) {
                 this.id = id;
                 this.name = name;
                 this.directory = directory;
                 this.size = size;
+                this.modified = modified;
             }
         }
 
@@ -278,6 +280,8 @@ public class LauncherActivity extends SDLActivity {
                 }
             }
             if (!MessageDigest.isEqual(received, digest.digest())) throw new IOException("Incomplete save copy");
+            // The save's date, which the game's list shows and sorts by (#5559).
+            if (entry.modified > 0) file.setLastModified(entry.modified);
         }
 
         static void remove(File folder) {
@@ -299,7 +303,8 @@ public class LauncherActivity extends SDLActivity {
         private final CancellationSignal signal;
         private static final String[] COLUMNS = {
             Document.COLUMN_DOCUMENT_ID, Document.COLUMN_DISPLAY_NAME,
-            Document.COLUMN_MIME_TYPE, Document.COLUMN_SIZE, Document.COLUMN_FLAGS
+            Document.COLUMN_MIME_TYPE, Document.COLUMN_SIZE, Document.COLUMN_FLAGS,
+            Document.COLUMN_LAST_MODIFIED
         };
 
         SaveDocuments(ContentResolver resolver, Uri tree, CancellationSignal signal) {
@@ -325,7 +330,9 @@ public class LauncherActivity extends SDLActivity {
             }
             int column = cursor.getColumnIndex(Document.COLUMN_SIZE);
             long size = column < 0 || cursor.isNull(column) ? -1 : cursor.getLong(column);
-            return new SaveTree.Entry(id, name, Document.MIME_TYPE_DIR.equals(mime), size);
+            column = cursor.getColumnIndex(Document.COLUMN_LAST_MODIFIED);
+            long modified = column < 0 || cursor.isNull(column) ? 0 : cursor.getLong(column);
+            return new SaveTree.Entry(id, name, Document.MIME_TYPE_DIR.equals(mime), size, modified);
         }
 
         private Cursor query(Uri uri) throws IOException {

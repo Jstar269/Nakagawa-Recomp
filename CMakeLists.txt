@@ -293,6 +293,10 @@ if(NOT MSVC AND NOT APPLE)
     # to look at the file at that moment.
     target_compile_definitions(test_disc_expand PRIVATE NK_TEST_WRAP_LOCK_RELEASE)
     target_link_options(test_disc_expand PRIVATE "-Wl,--wrap=nk_platform_file_lock_release")
+    # An import whose flush to the disk fails: the two flushes are wrapped to fail one of them.
+    target_compile_definitions(test_disc_expand PRIVATE NK_TEST_WRAP_SYNC)
+    target_link_options(test_disc_expand PRIVATE
+        "-Wl,--wrap=nk_platform_sync_file" "-Wl,--wrap=nk_platform_sync_dir")
     target_compile_definitions(test_shared_helpers PRIVATE NK_TEST_WRAP_MALLOC)
     target_link_options(test_shared_helpers PRIVATE "-Wl,--wrap=malloc")
 endif()
@@ -481,6 +485,7 @@ set(NK_UI_PLAYER_TITLE_SOURCES
 )
 set(NK_UI_PLAYER_C5_SOURCES
     src/player/ui/player_ui_nk.c
+    src/player/ui/player_ui_access.c
     src/player/ui/ui_router.c
     src/player/ui/scr_library.c
     ${NK_UI_PLAYER_TITLE_SOURCES}
@@ -558,6 +563,7 @@ set_tests_properties(nk_ui_core_test PROPERTIES WORKING_DIRECTORY ${CMAKE_SOURCE
 add_executable(test_player_screens
     tests/native/test_player_screens.c
     ${NK_UI_CORE_SOURCES}
+    src/player/ui/player_ui_access.c
     src/player/ui/ui_router.c
     src/player/ui/scr_library.c
     ${NK_UI_PLAYER_TITLE_SOURCES}
@@ -839,7 +845,9 @@ else()
     target_link_libraries(test_update_check PRIVATE ${CMAKE_DL_LIBS})
 endif()
 add_test(NAME update_check_test COMMAND test_update_check)
-set_tests_properties(update_check_test PROPERTIES WORKING_DIRECTORY ${CMAKE_SOURCE_DIR})
+# Exit 77: every other case passed, but one could not run here: the undeletable download as root on
+# Linux, or the link case where Windows makes no junction.
+set_tests_properties(update_check_test PROPERTIES WORKING_DIRECTORY ${CMAKE_SOURCE_DIR} SKIP_RETURN_CODE 77)
 if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
     target_compile_definitions(test_update_check PRIVATE NK_TEST_CURL_ORIGIN)
     target_link_options(test_update_check PRIVATE
@@ -993,6 +1001,8 @@ add_executable(test_portable_mode
 target_include_directories(test_portable_mode PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src/core)
 target_link_libraries(test_portable_mode PRIVATE nakagawa_core)
 add_test(NAME portable_mode_test COMMAND test_portable_mode)
+# Exit 77: every other case passed, but Windows could not make the too-long folder.
+set_tests_properties(portable_mode_test PROPERTIES SKIP_RETURN_CODE 77)
 
 add_executable(test_data_migrate
     tests/native/test_data_migrate.c

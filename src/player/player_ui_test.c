@@ -90,6 +90,8 @@ static bool player_ui_test_parse_package_status(
 }
 
 /* The name each update phase has in the "update=" lines and WAIT_UPDATE steps. */
+static bool s_ui_test_update_failed;   /* an update step failed (NK_UI_TEST_UPDATE_NEXT_DIR) */
+
 static const char *player_update_phase_name(PlayerUpdatePhase phase) {
     switch (phase) {
         case PLAYER_UPDATE_CHECKING: return "checking";
@@ -796,6 +798,15 @@ int player_ui_test_next_event(const char *script, size_t *cursor,
         event->gaxis.value = (Sint16)(percent * 32767 / 100);
         return 1;
     }
+    if (strcmp(token, "PAD_LEFT_TRIGGER=100") == 0 || strcmp(token, "PAD_LEFT_TRIGGER=0") == 0 ||
+        strcmp(token, "PAD_RIGHT_TRIGGER=100") == 0 || strcmp(token, "PAD_RIGHT_TRIGGER=0") == 0) {
+        /* A trigger pressed all the way, or let go. */
+        event->type = SDL_EVENT_GAMEPAD_AXIS_MOTION;
+        event->gaxis.axis = token[4] == 'L' ? SDL_GAMEPAD_AXIS_LEFT_TRIGGER
+                                            : SDL_GAMEPAD_AXIS_RIGHT_TRIGGER;
+        event->gaxis.value = strstr(token, "=100") != NULL ? 32767 : 0;
+        return 1;
+    }
     if (strncmp(token, "TEXT=", 5) == 0) {
         /* Typed text, as SDL reports it while text input is on. */
         static char text[64];
@@ -896,6 +907,7 @@ int player_ui_test_next_event(const char *script, size_t *cursor,
             { "DPAD_UP", SDL_GAMEPAD_BUTTON_DPAD_UP },
             { "DPAD_DOWN", SDL_GAMEPAD_BUTTON_DPAD_DOWN },
             { "START", SDL_GAMEPAD_BUTTON_START },
+            { "BACK", SDL_GAMEPAD_BUTTON_BACK },
             { "LEFT_SHOULDER", SDL_GAMEPAD_BUTTON_LEFT_SHOULDER },
             { "RIGHT_SHOULDER", SDL_GAMEPAD_BUTTON_RIGHT_SHOULDER }
         };
@@ -1988,6 +2000,28 @@ bool player_ui_test_fail_report_thread_create(void) {
     return flag != NULL && flag[0] == '1';
 }
 
+/* NK_UI_TEST_UPDATE_BLOCK_INSTALL=1: a folder that is not Nakagawa's stands where the downloaded
+   file would unpack, until the install that meets it has failed. */
+static void player_ui_test_block_install(const PlayerApp *app) {
+    const char *flag = getenv("NK_UI_TEST_UPDATE_BLOCK_INSTALL");
+    const char *zip = app->update.zip_path;
+    const char *end = strstr(zip, ".tar.gz");
+    char folder[NK_MAX_PATH];
+    bool done;
+    if (flag == NULL || flag[0] != '1' ||
+        (app->update.phase != PLAYER_UPDATE_DOWNLOADED && app->update.phase != PLAYER_UPDATE_FAILED)) {
+        return;
+    }
+    if (end == NULL) end = strstr(zip, ".zip");
+    done = end != NULL && snprintf(folder, sizeof(folder), "%.*s.partial", (int)(end - zip), zip) <
+                              (int)sizeof(folder);
+    if (done) {
+        done = app->update.phase == PLAYER_UPDATE_DOWNLOADED ? nk_platform_mkdir_p(folder)
+                                                             : nk_platform_remove_empty_dir(folder);
+    }
+    if (!done) fprintf(stderr, "[PLAYER_UI_TEST] the install could not be blocked or unblocked\n");
+}
+
 void player_ui_test_report_update_phase(const PlayerUiTest *t, const PlayerApp *app) {
     static PlayerUpdatePhase reported = PLAYER_UPDATE_IDLE;
     static PlayerReportPhase reported_report = PLAYER_REPORT_IDLE;
@@ -2006,6 +2040,8 @@ void player_ui_test_report_update_phase(const PlayerUiTest *t, const PlayerApp *
     }
     if (t->mode && app->update.phase != reported) {
         reported = app->update.phase;
+        /* No update job runs while a failure is shown, so its thread never races this. */
+        if (reported == PLAYER_UPDATE_FAILED) s_ui_test_update_failed = true;
         printf("[PLAYER_UI_TEST] update=%s error=%s notice=%d newest=%s zip=%s "
                "install=%s\n",
                player_update_phase_name(app->update.phase),
@@ -2015,6 +2051,7 @@ void player_ui_test_report_update_phase(const PlayerUiTest *t, const PlayerApp *
                app->update.zip_path[0] ? app->update.zip_path : "none",
                app->update.install_dir[0] ? app->update.install_dir : "none");
         fflush(stdout);
+        player_ui_test_block_install(app);
         /* NK_UI_TEST_UPDATE_CHANGE_ZIP=append or remove: what happens to the downloaded file
            between its check and Install. */
         const char *change = getenv("NK_UI_TEST_UPDATE_CHANGE_ZIP");
@@ -2053,7 +2090,8 @@ void player_ui_test_step_script(PlayerUiTest *t, PlayerApp *app, SDL_Window *win
                                 bool background_pending) {
     if (!t->mode) return;
     if (t->fake_game_running && app->is_game_running && !app->boot_event_file_path[0] &&
-        player_ui_nk_test_route(g_ui_test_next_ui) == PLAYER_UI_ROUTE_TITLE) {
+        (player_ui_nk_test_route(g_ui_test_next_ui) == PLAYER_UI_ROUTE_TITLE ||
+         getenv("NK_UI_TEST_GAME_EVENTS_IN_LIBRARY"))) {
         const char *events = getenv("NK_UI_TEST_GAME_EVENTS");
         if (events && strlen(events) < sizeof(app->boot_event_file_path) &&
             strlen(events) < sizeof(app->launch_session.boot_event_file_path)) {
@@ -3312,10 +3350,13 @@ static bool player_ui_test_file_response(const char *path, const char *url,
 static bool player_update_test_open(void *context, const char *url, const char *allowed_hosts,
                                     PackageHttpResponse *out) {
     const char *dir = getenv("NK_UI_TEST_UPDATE_DIR");
+    /* NK_UI_TEST_UPDATE_NEXT_DIR: the answers from the first failed step on. */
+    const char *next = s_ui_test_update_failed ? getenv("NK_UI_TEST_UPDATE_NEXT_DIR") : NULL;
     const char *name = strrchr(url, '/');
     char path[NK_MAX_PATH];
     (void)context;
     (void)allowed_hosts;
+    if (next) dir = next;
     if (!dir || !name) return false;
     /* A busy machine: each download request (not the release list) answers only
        after NK_UI_TEST_UPDATE_REQUEST_DELAY_MS, so a script that waits a fixed
@@ -3422,6 +3463,48 @@ static bool player_adhoc_list_test_open(void *context, const char *url, const ch
 
 PackageHttpOpen player_ui_test_adhoc_list_transport(void) {
     return player_adhoc_list_test_open;
+}
+
+/* NK_UI_TEST_ADHOC_STATUS_READ_MS: a server that takes this long for each 16 bytes. The close says
+   how much of the file was read, so a test sees whether the player ended the request. */
+static bool player_adhoc_status_test_read(void *context, unsigned char *buffer, size_t capacity,
+                                          size_t *bytes_read) {
+    const char *slow = getenv("NK_UI_TEST_ADHOC_STATUS_READ_MS");
+    if (slow) {
+        SDL_Delay((Uint32)strtoul(slow, NULL, 10));
+        if (capacity > 16u) capacity = 16u;
+    }
+    return player_update_test_read(context, buffer, capacity, bytes_read);
+}
+
+static void player_adhoc_status_test_close(void *context) {
+    PlayerUpdateTestResponse *response = (PlayerUpdateTestResponse *)context;
+    printf("[PLAYER_UI_TEST] adhoc_status_closed whole=%d\n", feof(response->file) ? 1 : 0);
+    fflush(stdout);
+    player_update_test_close(context);
+}
+
+/* The servers' player counts (#5842): NK_UI_TEST_ADHOC_STATUS_DIR holds one made-up status file per
+   host, named as the host. A host without one does not answer; nothing goes online. */
+static bool player_adhoc_status_test_open(void *context, const char *url, const char *allowed_hosts,
+                                          PackageHttpResponse *out) {
+    const char *dir = getenv("NK_UI_TEST_ADHOC_STATUS_DIR");
+    char path[NK_MAX_PATH];
+    (void)context;
+    printf("[PLAYER_UI_TEST] adhoc_status_request=%s\n", url ? url : "(none)");
+    fflush(stdout);
+    if (!package_builder_url_allowed(url, allowed_hosts) || !dir || !dir[0]) return false;
+    if (snprintf(path, sizeof(path), "%s/%s", dir, allowed_hosts) >= (int)sizeof(path) ||
+        !nk_platform_file_exists(path) || !player_ui_test_file_response(path, url, out)) {
+        return false;
+    }
+    out->read = player_adhoc_status_test_read;
+    out->close = player_adhoc_status_test_close;
+    return true;
+}
+
+PackageHttpOpen player_ui_test_adhoc_status_transport(void) {
+    return player_adhoc_status_test_open;
 }
 
 /* NK_UI_TEST_ADHOC_LIST_NO_TRANSPORT: the player starts as a build with no HTTPS transport does
