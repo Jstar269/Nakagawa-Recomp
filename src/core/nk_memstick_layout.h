@@ -103,8 +103,8 @@
  * old folder, or a Bring In receipt of one of the game's old folders says Bring In put that
  * PSP/SAVEDATA folder on the stick, (b) a PSP/SAVEDATA name begins with the game's disc ID,
  * (c) a PSP/SAVEDATA name begins with one of the game names in the game's claims record, or the
- * unit holds a path that record lists, (d) a homebrew game's seed record lists the PSP/GAME
- * folder.
+ * unit holds a path that record lists, (d) the PSP/GAME folder belongs to the
+ * homebrew game's program, in any of its versions (nk_pbp_homebrew_stick_owner).
  *
  * The Saves page works on a READY stick through this reader (player_state.h): Back up and
  * Restore take a game's own and shared units, Remove deletes only its own, and every write holds
@@ -725,8 +725,8 @@ typedef struct {
     /* Its old per-game folders in <saves> (rule a): disc ID, title ID or homebrew key. */
     const char *const *slots;
     size_t slot_count;
-    /* The PSP/GAME folders its homebrew seed record lists (rule d), as
-       nk_pbp_homebrew_stick_owner verified them. */
+    /* The PSP/GAME folders that are its homebrew program's (rule d), as
+       nk_pbp_homebrew_stick_owner verified them. Two versions of one program list the same. */
     const char *const *homebrew_folders;
     size_t homebrew_folder_count;
 } NkMemstickOwnerGame;

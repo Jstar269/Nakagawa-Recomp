@@ -731,7 +731,10 @@ done:
 #define HB_MANIFEST_NAME "view.manifest"
 /* The path the picked folder really had, one line (nk_pbp_homebrew_other_source). */
 #define HB_MANIFEST_HEADER "nakagawa-homebrew-view 1"
+/* The seed record up to v0.0.4, one per image and Memory Stick; read, no longer written. */
 #define HB_SEEDED_HEADER "nakagawa-homebrew-seeded 2"
+/* The record of one PSP/GAME folder, whichever image was put there last. */
+#define HB_FOLDER_HEADER "nakagawa-homebrew-folder 1"
 #define HB_TEXT_MAX (8u * 1024u * 1024u)
 #define HB_HEX_LEN 64u
 #define HB_TEMP_TRIES 10
@@ -785,6 +788,12 @@ static bool hb_path_within(const char *path, const char *folder)
         if (!nk_platform_path_chars_equal(path[i], folder[i])) return false;
     }
     return path[length] == '\0' || hb_is_separator(path[length]);
+}
+
+/* Whether two paths name one folder, compared as the host compares names. */
+static bool hb_path_same(const char *a, const char *b)
+{
+    return hb_path_within(a, b) && hb_path_within(b, a);
 }
 
 /* The package's folder: its absolute path as picked (whose last part is the name the
@@ -1761,15 +1770,21 @@ static bool hb_real_within(const char *path, const char *folder_real)
     return nk_platform_real_path(path, real, sizeof(real)) && hb_path_within(real, folder_real);
 }
 
+/* The data folder's discs/. */
+static bool hb_discs_dir(char *out, size_t out_size)
+{
+    char data[HB_PATH_MAX];
+    return nk_platform_get_app_data_dir(data, sizeof(data)) &&
+           hb_join(out, out_size, data, "discs");
+}
+
 /* Whether the image lies in the data folder's discs/, where only the import writes images
    (review of #2426, N1): the volume identifier alone is a label any image can carry. */
 static bool hb_image_in_data(const char *iso_path)
 {
-    char data[HB_PATH_MAX];
     char discs[HB_PATH_MAX];
     char discs_real[HB_PATH_MAX];
-    return nk_platform_get_app_data_dir(data, sizeof(data)) &&
-           hb_join(discs, sizeof(discs), data, "discs") &&
+    return hb_discs_dir(discs, sizeof(discs)) &&
            nk_platform_real_path(discs, discs_real, sizeof(discs_real)) &&
            hb_real_within(iso_path, discs_real);
 }
@@ -1877,8 +1892,7 @@ bool nk_pbp_homebrew_other_source(const char *pbp_path, const char *iso_path, ch
         /* The same folder, by the path it really has (on Windows as hb_path_within compares)
            and by the name it is picked by, which names its folder on the Memory Stick
            (review of #2426, N2). Every view and staging copy came from it. */
-        differs = !hb_path_within(source.real, stored_real) ||
-                  !hb_path_within(stored_real, source.real) || strcmp(stored_name, name) != 0;
+        differs = !hb_path_same(source.real, stored_real) || strcmp(stored_name, name) != 0;
         if (differs) snprintf(other, other_size, "%s", stored_real);
         free(text);
         return differs;
@@ -1962,7 +1976,7 @@ static bool hb_join_rel(char *out, size_t out_size, const char *base, const char
     return true;
 }
 
-/* The digest the seed record holds for rel, or NULL. Lines: "<hex> <rel>". */
+/* The digest a record holds for rel, or NULL. Lines: "<hex> <rel>". */
 static const char *hb_seeded_digest(char *const *lines, size_t count, const char *rel)
 {
     for (size_t i = 0; i < count; ++i) {
@@ -1971,47 +1985,76 @@ static const char *hb_seeded_digest(char *const *lines, size_t count, const char
     return NULL;
 }
 
-/* Read the seed record for the stick folder whose real path is stick: NULL lines and true
-   when there is none yet, or when it describes another Memory Stick (then nothing on this
-   one counts as placed, and the seed adopts by content). */
-static bool hb_seeded_read(const char *path, const char *stick, char **text, char ***lines,
-                           size_t *count)
+/* What a record says Nakagawa put in one PSP/GAME folder. Everything points into text. */
+typedef struct {
+    char *text;
+    char **lines;        /* "<hex> <rel>" */
+    size_t count;
+    const char *stick;   /* the folder's real path; NULL without a record */
+    /* The folder record only, else NULL: where its program was picked from, as its ".source"
+       has it ("" when unknown), and the digest of that program's EBOOT.PBP. */
+    const char *real;
+    const char *name;
+    const char *program;
+} HbPlaced;
+
+static void hb_placed_free(HbPlaced *placed)
 {
+    free(placed->text);
+    free(placed->lines);
+    memset(placed, 0, sizeof(*placed));
+}
+
+/* Split text, which placed takes over, into a record's lines. */
+static bool hb_placed_parse(char *text, bool folder_record, HbPlaced *placed)
+{
+    static const char *const labels[] = { "", "stick ", "source ", "name ", "program " };
+    const size_t header = folder_record ? 5u : 2u;
+    const char *head[5] = { NULL };
     size_t capacity = 0, n = 0;
-    char *line;
-    *text = NULL;
-    *lines = NULL;
-    *count = 0;
+    memset(placed, 0, sizeof(*placed));
+    placed->text = text;
+    for (const char *c = text; *c; ++c) capacity += *c == '\n';
+    if ((placed->lines = (char **)calloc(capacity + 1u, sizeof(char *))) == NULL) return false;
+    for (char *line = text; *line; ++n) {
+        char *end = strchr(line, '\n');
+        if (end == NULL) return false;
+        *end = '\0';
+        if (n < header) {
+            size_t length = strlen(labels[n]);
+            if (strncmp(line, labels[n], length) != 0) return false;
+            head[n] = line + length;
+        } else if (strlen(line) <= HB_HEX_LEN + 1u || !hb_is_hex(line) ||
+                   line[HB_HEX_LEN] != ' ') {
+            return false;
+        } else {
+            placed->lines[placed->count++] = line;
+        }
+        line = end + 1;
+    }
+    if (n < header || strcmp(head[0], folder_record ? HB_FOLDER_HEADER : HB_SEEDED_HEADER) != 0)
+        return false;
+    placed->stick = head[1];
+    placed->real = head[2];
+    placed->name = head[3];
+    placed->program = head[4];
+    return true;
+}
+
+/* Read the record at path: true with no stick when there is none. */
+static bool hb_placed_read(const char *path, bool folder_record, HbPlaced *placed)
+{
+    char *text;
+    memset(placed, 0, sizeof(*placed));
     switch (hb_state(path)) {
     case HB_MISSING: return true;
     case HB_FILE: break;
     default: return false;
     }
-    if ((*text = hb_read_text(path)) == NULL) return false;
-    for (const char *c = *text; *c; ++c) capacity += *c == '\n';
-    if ((*lines = (char **)calloc(capacity + 1u, sizeof(char *))) == NULL) return false;
-    line = *text;
-    while (*line) {
-        char *end = strchr(line, '\n');
-        if (end == NULL) return false;
-        *end = '\0';
-        if (n == 0u) {
-            if (strcmp(line, HB_SEEDED_HEADER) != 0) return false;
-        } else if (n == 1u) {
-            if (strncmp(line, "stick ", 6) != 0) return false;
-            if (strcmp(line + 6, stick) != 0) {
-                *count = 0;
-                return true;
-            }
-        } else {
-            if (strlen(line) <= HB_HEX_LEN + 1u || !hb_is_hex(line) || line[HB_HEX_LEN] != ' ')
-                return false;
-            (*lines)[(*count)++] = line;
-        }
-        n++;
-        line = end + 1;
-    }
-    return n >= 2u;
+    if ((text = hb_read_text(path)) == NULL) return false;
+    if (hb_placed_parse(text, folder_record, placed)) return true;
+    hb_placed_free(placed);
+    return false;
 }
 
 /* Whether rel lies under one of the kept prefixes (a folder of the view the program
@@ -2025,10 +2068,9 @@ static bool hb_under(const char *rel, const char *const *prefixes, size_t count)
     return false;
 }
 
-/* The seed record for one Memory Stick: "<image>.seeded/<first 128 bits of the SHA-256 of
-   the stick folder's real path>", so each stick a title runs on keeps its own. */
-static bool hb_seeded_record_path(const char *dir, const char *stick, char *out,
-                                  size_t out_size)
+/* The record in dir for the PSP/GAME folder whose real path is stick: "<dir>/<first 128 bits
+   of the SHA-256 of that path>", so each folder a title runs from has its own. */
+static bool hb_stick_record_path(const char *dir, const char *stick, char *out, size_t out_size)
 {
     NkSha256 sha;
     uint8_t digest[32];
@@ -2041,14 +2083,235 @@ static bool hb_seeded_record_path(const char *dir, const char *stick, char *out,
     return hb_join(out, out_size, dir, hex);
 }
 
+/* The folder records' own folder. Not beside an image: the record outlives the import that
+   wrote it, so a new version still finds it once the old one has left the library. */
+static bool hb_folder_records_dir(char *out, size_t out_size)
+{
+    char discs[HB_PATH_MAX];
+    return hb_discs_dir(discs, sizeof(discs)) && hb_join(out, out_size, discs, "homebrew-folders");
+}
+
 static void hb_record(HbText *record, const char *hex, const char *rel)
 {
     hb_text_add(record, hex, " ", rel);
     hb_text_add(record, "\n", NULL, NULL);
 }
 
+/* The digest of the program's own EBOOT.PBP in manifest, or "". */
+static const char *hb_manifest_program(const HbManifest *manifest)
+{
+    for (size_t i = 0; i < manifest->count; ++i) {
+        if (manifest->items[i].kind == 'F' && !strcmp(manifest->items[i].rel, "EBOOT.PBP"))
+            return manifest->items[i].hex;
+    }
+    return "";
+}
+
+/* Where an import was picked from (its ".source"); an empty real when that is not known. */
+typedef struct {
+    char real[HB_PATH_MAX];
+    char name[NK_PBP_HOMEBREW_FOLDER_NAME_MAX + 1u];
+} HbPlace;
+
+static void hb_place_read(const char *iso_path, HbPlace *place)
+{
+    char root[HB_PATH_MAX], path[HB_PATH_MAX];
+    char *text = NULL;
+    const char *real, *name;
+    memset(place, 0, sizeof(*place));
+    if (nk_pbp_homebrew_view_root(iso_path, root, sizeof(root)) &&
+        hb_record_path(root, path, sizeof(path)) &&
+        hb_record_read(path, &text, &real, &name) == HB_RECORD_READ &&
+        strlen(real) < sizeof(place->real) && strlen(name) < sizeof(place->name)) {
+        memcpy(place->real, real, strlen(real) + 1u);
+        memcpy(place->name, name, strlen(name) + 1u);
+    }
+    free(text);
+}
+
+/* One place, one program: the version now in a folder follows the one that was there. */
+static bool hb_place_is(const HbPlace *place, const char *real, const char *name)
+{
+    return place->real[0] != '\0' && real[0] != '\0' && hb_path_same(place->real, real) &&
+           strcmp(place->name, name) == 0;
+}
+
+/* Whether the file at path is a plain file whose bytes have the digest hex. */
+static bool hb_file_is(const char *path, const char *hex)
+{
+    char actual[HB_HEX_LEN + 1u];
+    uint8_t digest[32];
+    int64_t size = nk_platform_get_file_size(path);
+    if (size < 0 || !hb_read_file(path, (uint64_t)size, NULL, digest, NULL, 0u)) return false;
+    hb_hex(digest, actual);
+    return strncmp(actual, hex, HB_HEX_LEN) == 0;
+}
+
+/* Whether stick is the PSP/GAME folder of target's name in an old per-game Memory Stick,
+   <saves>/<game>/, beside the shared one at stick_real, <saves>/Memory Stick: the first move
+   copied such a folder to target and left its record naming the old path. */
+static bool hb_moved_from(const char *stick, const char *stick_real, const char *target)
+{
+    char saves[HB_PATH_MAX], old_saves[HB_PATH_MAX], old_root[HB_PATH_MAX];
+    size_t root = strlen(stick_real), tail = strlen(target) - root, length = strlen(stick);
+    if (length <= tail || length - tail >= sizeof(old_root)) return false;
+    memcpy(old_root, stick, length - tail);
+    old_root[length - tail] = '\0';
+    return hb_path_same(stick + length - tail, target + root) &&
+           !hb_path_same(old_root, stick_real) && hb_parent(stick_real, saves, sizeof(saves)) &&
+           hb_parent(old_root, old_saves, sizeof(old_saves)) && hb_path_same(old_saves, saves);
+}
+
+/* What the imports say about a folder that has no folder record yet (every one put on a stick
+   up to v0.0.4), and which import the installed EBOOT.PBP came from. */
+typedef struct {
+    const char *iso_path;
+    char iso_real[HB_PATH_MAX];
+    const char *stick_real;
+    const char *target;      /* the PSP/GAME folder's real path */
+    HbPlace place;           /* where iso_path was picked from */
+    const char *boot_hex;    /* asked who owns the folder: its EBOOT.PBP's digest */
+    HbText *placed;          /* asked what was put there: "<hex> <rel>" lines */
+    /* [0] this program, any version from its place; [1] another program. */
+    bool installed[2];       /* the installed EBOOT.PBP is that import's */
+    bool recorded[2];        /* a record says that import's EBOOT.PBP was put there */
+} HbSearch;
+
+/* A file one version of this program was given: Nakagawa's while the stick holds those bytes. */
+static void hb_search_file(HbSearch *search, const char *hex, const char *rel)
+{
+    char path[HB_PATH_MAX];
+    if (hb_rel_ok(rel) && hb_join_rel(path, sizeof(path), search->target, rel) &&
+        hb_real_within(path, search->target) && hb_file_is(path, hex)) {
+        char digest[HB_HEX_LEN + 1u];
+        memcpy(digest, hex, HB_HEX_LEN);
+        digest[HB_HEX_LEN] = '\0';
+        hb_record(search->placed, digest, rel);
+    }
+}
+
+typedef struct {
+    HbSearch *search;
+    const char *dir;
+    bool other;
+} HbSearchRecords;
+
+static bool hb_search_record(const char *name, bool is_dir, void *ctx)
+{
+    const HbSearchRecords *records = (const HbSearchRecords *)ctx;
+    HbSearch *search = records->search;
+    char path[HB_PATH_MAX];
+    HbPlaced placed;
+    if (is_dir || strlen(name) != 32u || !hb_join(path, sizeof(path), records->dir, name) ||
+        !hb_placed_read(path, false, &placed))
+        return true;
+    if (placed.stick != NULL) {
+        const bool here = hb_path_same(placed.stick, search->target);
+        if (here || hb_moved_from(placed.stick, search->stick_real, search->target)) {
+            if (search->placed != NULL) {
+                for (size_t i = 0; i < placed.count; ++i)
+                    hb_search_file(search, placed.lines[i], placed.lines[i] + HB_HEX_LEN + 1u);
+            } else if (hb_seeded_digest(placed.lines, placed.count, "EBOOT.PBP") != NULL &&
+                       /* Of several old folders the move took one: this one, if its
+                          EBOOT.PBP, which the program may have changed, is the installed one. */
+                       (here || (hb_join(path, sizeof(path), placed.stick, "EBOOT.PBP") &&
+                                 hb_file_is(path, search->boot_hex)))) {
+                search->recorded[records->other] = true;
+            }
+        }
+    }
+    hb_placed_free(&placed);
+    return true;
+}
+
+static void hb_search_import(HbSearch *search, const char *iso_path, bool other)
+{
+    char root[HB_PATH_MAX], dir[HB_PATH_MAX];
+    HbSearchRecords records = { search, dir, other };
+    HbManifest manifest;
+    if (search->placed != NULL && other) return;
+    if (nk_pbp_homebrew_view_root(iso_path, root, sizeof(root)) &&
+        hb_manifest_read(root, &manifest)) {
+        if (search->placed == NULL) {
+            if (strcmp(hb_manifest_program(&manifest), search->boot_hex) == 0)
+                search->installed[other] = true;
+        } else {
+            for (size_t i = 0; i < manifest.count; ++i) {
+                if (manifest.items[i].kind == 'F')
+                    hb_search_file(search, manifest.items[i].hex, manifest.items[i].rel);
+            }
+        }
+        hb_manifest_free(&manifest);
+    }
+    if (hb_beside_image(iso_path, ".seeded", dir, sizeof(dir)) && hb_state(dir) == HB_FOLDER)
+        (void)nk_platform_list_dir(dir, hb_search_record, &records);
+}
+
+typedef struct {
+    HbSearch *search;
+    const char *discs;
+} HbSearchDiscs;
+
+/* discs/<key>/: a program's import when it has <key>.source beside its image's name. */
+static bool hb_search_disc(const char *key, bool is_dir, void *ctx)
+{
+    const HbSearchDiscs *walk = (const HbSearchDiscs *)ctx;
+    char dir[HB_PATH_MAX], base[HB_PATH_MAX], iso_path[HB_PATH_MAX], real[HB_PATH_MAX];
+    HbPlace place;
+    if (!is_dir || !hb_join(dir, sizeof(dir), walk->discs, key) ||
+        !hb_join(base, sizeof(base), dir, key) ||
+        snprintf(iso_path, sizeof(iso_path), "%s.iso", base) >= (int)sizeof(iso_path) ||
+        (nk_platform_real_path(iso_path, real, sizeof(real)) &&
+         hb_path_same(real, walk->search->iso_real)))
+        return true;
+    hb_place_read(iso_path, &place);
+    if (place.real[0] != '\0')
+        hb_search_import(walk->search, iso_path,
+                         !hb_place_is(&walk->search->place, place.real, place.name));
+    return true;
+}
+
+static void hb_search(HbSearch *search)
+{
+    char discs[HB_PATH_MAX];
+    HbSearchDiscs walk = { search, discs };
+    if (!nk_platform_real_path(search->iso_path, search->iso_real, sizeof(search->iso_real)))
+        search->iso_real[0] = '\0';
+    hb_search_import(search, search->iso_path, false);
+    if (hb_discs_dir(discs, sizeof(discs)) && hb_state(discs) == HB_FOLDER)
+        (void)nk_platform_list_dir(discs, hb_search_disc, &walk);
+}
+
+/* Read the record of the PSP/GAME folder at target; without one, what v0.0.4 kept for it
+   beside the image, which has no placed->real. On false, path names the unreadable record. */
+static bool hb_folder_record_read(const char *iso_path, const char *target, HbPlaced *placed,
+                                  char *path, size_t path_size)
+{
+    char dir[HB_PATH_MAX];
+    path[0] = '\0';
+    memset(placed, 0, sizeof(*placed));
+    if (!hb_folder_records_dir(dir, sizeof(dir)) ||
+        !hb_stick_record_path(dir, target, path, path_size) ||
+        !hb_placed_read(path, true, placed))
+        return false;
+    return placed->stick != NULL ||
+           (hb_beside_image(iso_path, ".seeded", dir, sizeof(dir)) &&
+            hb_stick_record_path(dir, target, path, path_size) &&
+            hb_placed_read(path, false, placed));
+}
+
+/* Whether the folder record is of this program: picked from the same place, or the same
+   EBOOT.PBP added again from another. */
+static bool hb_record_is_program(const HbPlaced *placed, const HbPlace *place,
+                                 const char *program)
+{
+    return hb_place_is(place, placed->real, placed->name) ||
+           (program[0] != '\0' && strcmp(placed->program, program) == 0);
+}
+
 typedef struct {
     const char *expected;
+    char *other; /* NK_PBP_HOMEBREW_FOLDER_NAME_MAX + 1 bytes, or NULL */
     bool alias;
 } HbSlotSpelling;
 
@@ -2068,6 +2331,8 @@ static bool hb_other_spelling(const char *name, bool is_dir, void *opaque)
         ++b;
     }
     slot->alias = *a == *b;
+    if (slot->alias && slot->other)
+        snprintf(slot->other, NK_PBP_HOMEBREW_FOLDER_NAME_MAX + 1u, "%s", name);
     return !slot->alias;
 }
 
@@ -2081,7 +2346,7 @@ NkPbpHomebrewStickOwner nk_pbp_homebrew_stick_owner(const char *iso_path, const 
         !hb_join(boot, sizeof(boot), target, "EBOOT.PBP"))
         return NK_PBP_HB_STICK_UNREADABLE;
     if (hb_state(game) == HB_FOLDER) {
-        HbSlotSpelling spelling = {folder, false};
+        HbSlotSpelling spelling = {folder, NULL, false};
         size_t skipped = 0u;
         if (!nk_platform_list_dir_counted(game, hb_other_spelling, &spelling, &skipped) ||
             (skipped && nk_platform_path_missing(target)))
@@ -2093,44 +2358,57 @@ NkPbpHomebrewStickOwner nk_pbp_homebrew_stick_owner(const char *iso_path, const 
     if (state != HB_FILE) return NK_PBP_HB_STICK_UNREADABLE;
 
     char stick_real[HB_PATH_MAX], target_real[HB_PATH_MAX];
-    char seed_dir[HB_PATH_MAX], seed_path[HB_PATH_MAX], root[HB_PATH_MAX];
+    char record_path[HB_PATH_MAX], root[HB_PATH_MAX];
+    char hex[HB_HEX_LEN + 1u], program[HB_HEX_LEN + 1u];
     uint8_t digest[32];
     int64_t size = nk_platform_get_file_size(boot);
     if (size < 0 || !nk_platform_real_path(memstick_root, stick_real, sizeof(stick_real)) ||
         !nk_platform_real_path(target, target_real, sizeof(target_real)) ||
         !hb_path_within(target_real, stick_real) || !hb_real_within(boot, target_real) ||
-        !hb_beside_image(iso_path, ".seeded", seed_dir, sizeof(seed_dir)) ||
-        !hb_seeded_record_path(seed_dir, target_real, seed_path, sizeof(seed_path)) ||
         !hb_read_file(boot, (uint64_t)size, NULL, digest, NULL, 0u))
         return NK_PBP_HB_STICK_UNREADABLE;
-
-    char hex[HB_HEX_LEN + 1u];
     hb_hex(digest, hex);
-    char *text = NULL, **lines = NULL;
-    size_t count = 0u;
-    bool read = hb_seeded_read(seed_path, target_real, &text, &lines, &count);
-    const char *seeded = read ? hb_seeded_digest(lines, count, "EBOOT.PBP") : NULL;
-    bool owned = seeded && !strncmp(seeded, hex, HB_HEX_LEN);
-    free(lines);
-    free(text);
-    if (!read) return NK_PBP_HB_STICK_UNREADABLE;
-    if (owned) return NK_PBP_HB_STICK_SEEDED;
 
     HbManifest manifest;
     if (!nk_pbp_homebrew_view_root(iso_path, root, sizeof(root)) ||
         !hb_manifest_read(root, &manifest)) return NK_PBP_HB_STICK_UNREADABLE;
-    bool identical = false;
-    if (!strcmp(manifest.folder, folder)) {
-        for (size_t i = 0; i < manifest.count; ++i) {
-            const HbEntry *entry = &manifest.items[i];
-            if (entry->kind == 'F' && !strcmp(entry->rel, "EBOOT.PBP")) {
-                identical = !strcmp(entry->hex, hex);
-                break;
-            }
-        }
-    }
+    snprintf(program, sizeof(program), "%s",
+             !strcmp(manifest.folder, folder) ? hb_manifest_program(&manifest) : "");
     hb_manifest_free(&manifest);
-    return identical ? NK_PBP_HB_STICK_SAME_PROGRAM : NK_PBP_HB_STICK_OTHER_PROGRAM;
+
+    HbPlaced placed;
+    if (!hb_folder_record_read(iso_path, target_real, &placed, record_path, sizeof(record_path)))
+        return NK_PBP_HB_STICK_UNREADABLE;
+    HbSearch search;
+    memset(&search, 0, sizeof(search));
+    search.iso_path = iso_path;
+    search.stick_real = stick_real;
+    search.target = target_real;
+    search.boot_hex = hex;
+    hb_place_read(iso_path, &search.place);
+
+    NkPbpHomebrewStickOwner owner;
+    const char *put = hb_seeded_digest(placed.lines, placed.count, "EBOOT.PBP");
+    if (!strcmp(hex, program)) {
+        /* This version's own bytes: put there by it, or found there. */
+        owner = put && !strncmp(put, hex, HB_HEX_LEN) ? NK_PBP_HB_STICK_SEEDED
+                                                      : NK_PBP_HB_STICK_SAME_PROGRAM;
+    } else {
+        /* Bytes an import has tell whose they are; bytes none has are a change the recorded
+           program made to its own EBOOT.PBP, or a version that has left the library. */
+        bool same;
+        hb_search(&search);
+        if (search.installed[0] || search.installed[1]) {
+            same = !search.installed[1];
+        } else if (placed.real != NULL) {
+            same = hb_record_is_program(&placed, &search.place, program);
+        } else {
+            same = search.recorded[0] && !search.recorded[1];
+        }
+        owner = same ? NK_PBP_HB_STICK_SAME_PROGRAM : NK_PBP_HB_STICK_OTHER_PROGRAM;
+    }
+    hb_placed_free(&placed);
+    return owner;
 }
 
 /* Make path, a folder below root, one missing folder at a time: each folder on the way, made or
@@ -2156,6 +2434,47 @@ static bool hb_mkdirs_within(const char *root, const char *root_real, const char
     return true;
 }
 
+/* Whether one of the manifest's first count entries is the file rel. */
+static bool hb_manifest_ships(const HbManifest *manifest, size_t count, const char *rel)
+{
+    for (size_t i = 0; i < count; ++i) {
+        if (manifest->items[i].kind == 'F' && strcmp(manifest->items[i].rel, rel) == 0) return true;
+    }
+    return false;
+}
+
+/* Turn what hb_folder_record_read gave for the folder at target into what Nakagawa put there
+   for this program: the folder record as it is, nothing when it is another program's, and
+   without one the files there now that an import of this program or its old records account
+   for. False when memory ran out. */
+static bool hb_seeded_for(const char *iso_path, const char *stick_real, const char *target,
+                          const HbPlace *place, const char *program, HbPlaced *seeded)
+{
+    HbSearch search;
+    HbText found;
+    if (seeded->real != NULL) {
+        if (!hb_record_is_program(seeded, place, program)) seeded->count = 0;
+        return true;
+    }
+    hb_placed_free(seeded);
+    memset(&search, 0, sizeof(search));
+    memset(&found, 0, sizeof(found));
+    search.iso_path = iso_path;
+    search.stick_real = stick_real;
+    search.target = target;
+    search.place = *place;
+    search.placed = &found;
+    hb_text_add(&found, HB_SEEDED_HEADER "\nstick ", target, "\n");
+    hb_search(&search);
+    if (found.failed) {
+        free(found.text);
+        return false;
+    }
+    if (hb_placed_parse(found.text, false, seeded)) return true;
+    hb_placed_free(seeded);
+    return false;
+}
+
 bool nk_pbp_homebrew_seed_memstick(const char *iso_path, const char *folder,
                                    const char *memstick_root,
                                    char *problem, size_t problem_size)
@@ -2167,20 +2486,20 @@ bool nk_pbp_homebrew_seed_memstick(const char *iso_path, const char *folder,
     char target[HB_PATH_MAX];
     char target_real[HB_PATH_MAX];
     char stick_real[HB_PATH_MAX];
-    char seeded_dir[HB_PATH_MAX];
-    char seeded_path[HB_PATH_MAX];
+    char records_dir[HB_PATH_MAX];
+    char record_path[HB_PATH_MAX];
     char manifest_path[HB_PATH_MAX];
     HbManifest manifest;
     HbText record;
-    char *seeded_text = NULL;
-    char **seeded = NULL;
-    size_t seeded_count = 0;
+    HbPlaced seeded;
+    HbPlace place;
     const char **kept = NULL;
     size_t kept_count = 0;
     size_t done = 0;
     bool ok = true;
     bool record_ok = false;
     bool view_damaged = false;
+    memset(&seeded, 0, sizeof(seeded));
     if (memstick_root == NULL || memstick_root[0] == '\0' ||
         !nk_platform_path_is_absolute(memstick_root)) {
         hb_problem(problem, problem_size, "%s",
@@ -2188,7 +2507,7 @@ bool nk_pbp_homebrew_seed_memstick(const char *iso_path, const char *folder,
         return false;
     }
     if (folder == NULL || !nk_pbp_homebrew_view_root(iso_path, root, sizeof(root)) ||
-        !hb_beside_image(iso_path, ".seeded", seeded_dir, sizeof(seeded_dir)) ||
+        !hb_folder_records_dir(records_dir, sizeof(records_dir)) ||
         !hb_join(manifest_path, sizeof(manifest_path), root, HB_MANIFEST_NAME) ||
         !hb_game_dir(root, game, sizeof(game)) || !hb_join(source, sizeof(source), game, folder) ||
         !hb_game_dir(memstick_root, stick_game, sizeof(stick_game)) ||
@@ -2204,6 +2523,7 @@ bool nk_pbp_homebrew_seed_memstick(const char *iso_path, const char *folder,
                    "the program's EBOOT.PBP again.");
         return false;
     }
+    hb_place_read(iso_path, &place);
     if (hb_state(target) == HB_FILE || hb_state(target) == HB_UNKNOWN ||
         (hb_state(memstick_root) == HB_MISSING && !nk_platform_mkdir_p_private(memstick_root))) {
         hb_problem(problem, problem_size, "%.400s could not be made on the Memory Stick.",
@@ -2227,23 +2547,29 @@ bool nk_pbp_homebrew_seed_memstick(const char *iso_path, const char *folder,
                    "%.400s leads outside the title's Memory Stick (a link or junction is in "
                    "the way); nothing was put there.", target);
         ok = false;
-    } else if (!hb_seeded_record_path(seeded_dir, target_real, seeded_path,
-                                      sizeof(seeded_path))) {
-        hb_problem(problem, problem_size, "%s",
-                   "The program's Memory Stick folder has a path too long to use.");
-        ok = false;
-    } else if (!hb_seeded_read(seeded_path, target_real, &seeded_text, &seeded, &seeded_count)) {
+    } else if (!hb_folder_record_read(iso_path, target_real, &seeded, record_path,
+                                      sizeof(record_path))) {
         hb_problem(problem, problem_size,
                    "%.400s, the record of what was put on the Memory Stick, could not be "
                    "read. Remove it and start the program again; nothing on the Memory Stick "
-                   "is replaced without it.", seeded_path);
+                   "is replaced without it.", record_path);
+        ok = false;
+    } else if (!hb_stick_record_path(records_dir, target_real, record_path,
+                                     sizeof(record_path)) ||
+               !hb_seeded_for(iso_path, stick_real, target_real, &place,
+                              hb_manifest_program(&manifest), &seeded)) {
+        hb_problem(problem, problem_size, "%s", "Nakagawa ran out of memory.");
         ok = false;
     } else {
         record_ok = true;
     }
     kept = (const char **)calloc(manifest.count + 1u, sizeof(*kept));
     memset(&record, 0, sizeof(record));
-    if (record_ok) hb_text_add(&record, HB_SEEDED_HEADER "\nstick ", target_real, "\n");
+    if (record_ok) {
+        hb_text_add(&record, HB_FOLDER_HEADER "\nstick ", target_real, "\nsource ");
+        hb_text_add(&record, place.real, "\nname ", place.name);
+        hb_text_add(&record, "\nprogram ", hb_manifest_program(&manifest), "\n");
+    }
     if (kept == NULL) {
         hb_problem(problem, problem_size, "%s", "Nakagawa ran out of memory.");
         ok = false;
@@ -2300,7 +2626,7 @@ bool nk_pbp_homebrew_seed_memstick(const char *iso_path, const char *folder,
             /* A file the stick has: the seed's while it holds what a seed put there (or the
                view's own bytes); replaced only then, when the view brings others. Anything
                else is the program's and stays. */
-            const char *placed = hb_seeded_digest(seeded, seeded_count, entry->rel);
+            const char *placed = hb_seeded_digest(seeded.lines, seeded.count, entry->rel);
             int64_t size = nk_platform_get_file_size(stick);
             uint8_t digest[32];
             if (placed != NULL && strncmp(placed, entry->hex, HB_HEX_LEN) == 0) {
@@ -2339,23 +2665,67 @@ bool nk_pbp_homebrew_seed_memstick(const char *iso_path, const char *folder,
         }
     }
     if (record_ok) {
-        /* What a seed stopped part way did place is recorded too, and what it did not reach
-           keeps its earlier record, so a later release still reaches it. */
-        for (size_t i = done; i < manifest.count; ++i) {
-            const char *placed = manifest.items[i].kind == 'F'
-                ? hb_seeded_digest(seeded, seeded_count, manifest.items[i].rel) : NULL;
-            if (placed != NULL) hb_text_add(&record, placed, "\n", NULL);
+        /* What a seed stopped part way did place is recorded too. What it did not reach, and
+           what only another version of the program ships, keeps its earlier record, so a later
+           release still reaches it. */
+        for (size_t i = 0; i < seeded.count; ++i) {
+            if (!hb_manifest_ships(&manifest, done, seeded.lines[i] + HB_HEX_LEN + 1u))
+                hb_text_add(&record, seeded.lines[i], "\n", NULL);
         }
-        if (!nk_platform_sync_dir(target) || !nk_platform_mkdir_p_private(seeded_dir) ||
-            !hb_write_text(seeded_path, &record)) {
-            if (ok) hb_problem(problem, problem_size, "%.400s could not be written.", seeded_path);
+        if (!nk_platform_sync_dir(target) || !nk_platform_mkdir_p_private(records_dir) ||
+            !hb_write_text(record_path, &record)) {
+            if (ok) hb_problem(problem, problem_size, "%.400s could not be written.", record_path);
             ok = false;
         }
     }
     free(record.text);
     free(kept);
-    free(seeded);
-    free(seeded_text);
+    hb_placed_free(&seeded);
     hb_manifest_free(&manifest);
     return ok;
+}
+
+/* The title a package's PARAM.SFO gives, or "" when it has none that is one line of text. */
+static void hb_package_title(const char *pbp_path, char *title, size_t title_size)
+{
+    FILE *f = nk_platform_open_regular_file(pbp_path);
+    NkIsoMetadata *meta = (NkIsoMetadata *)calloc(1u, sizeof(*meta));
+    uint8_t *sfo = NULL;
+    uint32_t size = 0;
+    NkPspCtx ctx;
+    HbPackage package;
+    title[0] = '\0';
+    nk_psp_ctx_init(&ctx, NULL);
+    if (f != NULL && meta != NULL && hb_read_package(&ctx, f, &package) == NK_PSP_OK) {
+        size = package.offsets[1] - package.offsets[0];
+        if (size > 0u && size <= HB_CHUNK) sfo = (uint8_t *)malloc(size);
+    }
+    if (sfo != NULL && hb_read_at(f, package.offsets[0], sfo, size) == 0 &&
+        nk_iso_parse_sfo_buffer(sfo, size, meta)) {
+        const char *c = meta->title_name;
+        while ((unsigned char)*c >= 0x20u && *c != 0x7F) ++c;
+        if (*c == '\0') snprintf(title, title_size, "%s", meta->title_name);
+    }
+    free(sfo);
+    free(meta);
+    if (f != NULL) fclose(f);
+}
+
+void nk_pbp_homebrew_stick_occupant(const char *folder, const char *memstick_root, char *out,
+                                    size_t out_size)
+{
+    char game[HB_PATH_MAX], target[HB_PATH_MAX], boot[HB_PATH_MAX];
+    char name[NK_PBP_HOMEBREW_FOLDER_NAME_MAX + 1u];
+    char title[NK_MAX_TITLE_LEN] = "";
+    HbSlotSpelling spelling = {folder, name, false};
+    size_t skipped = 0u;
+    snprintf(name, sizeof(name), "%s", folder);
+    if (hb_game_dir(memstick_root, game, sizeof(game))) {
+        (void)nk_platform_list_dir_counted(game, hb_other_spelling, &spelling, &skipped);
+        if (hb_join(target, sizeof(target), game, name) &&
+            hb_join(boot, sizeof(boot), target, "EBOOT.PBP"))
+            hb_package_title(boot, title, sizeof(title));
+    }
+    snprintf(out, out_size, "PSP/GAME/%s%s%s%s", name, title[0] ? " (" : "", title,
+             title[0] ? ")" : "");
 }

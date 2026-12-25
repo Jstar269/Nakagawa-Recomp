@@ -2115,8 +2115,8 @@ static bool launch_stick_slot_portable(const char *slot) {
     return true;
 }
 
-/* The old per-game folders the library and the catalog name, and the homebrew programs whose
-   seed record owns a PSP/GAME folder in them. The stock planner adds every stock-form folder
+/* The old per-game folders the library and the catalog name, and the homebrew programs that
+   own a PSP/GAME folder in them. The stock planner adds every stock-form folder
    on disk besides. */
 typedef struct {
     NkMemstickPlanInput inputs[NK_MEMSTICK_LAYOUT_MAX_SOURCES - 1u];
@@ -2153,8 +2153,10 @@ static void launch_stick_add_game(LaunchStickInventory *inventory, const NkMemst
             inventory->overflow = true;
             return;
         }
-        if (!launch_join_path(paths->saves, slot, old, sizeof(old)) ||
-            nk_pbp_homebrew_stick_owner(iso, folder, old) != NK_PBP_HB_STICK_SEEDED) continue;
+        if (!launch_join_path(paths->saves, slot, old, sizeof(old))) continue;
+        /* SAME_PROGRAM: also a program that changed its own EBOOT.PBP there. */
+        NkPbpHomebrewStickOwner owned = nk_pbp_homebrew_stick_owner(iso, folder, old);
+        if (owned != NK_PBP_HB_STICK_SEEDED && owned != NK_PBP_HB_STICK_SAME_PROGRAM) continue;
         size_t k = inventory->owner_count++;
         snprintf(inventory->owner_names[k], sizeof(inventory->owner_names[k]), "%s", folder);
         inventory->owners[k] = (NkMemstickHomebrewOwner){slot, inventory->owner_names[k]};
@@ -2832,12 +2834,21 @@ static NkResult launch_start_child(NkLaunchSession *session) {
             return NK_ERROR_FILE_NOT_FOUND;
         }
         if (view == NK_PBP_HB_VIEW_FOUND && session->shared_stick_lock.held) {
-            /* A PSP/GAME folder of that name that another program owns is never seeded over. */
+            /* A PSP/GAME folder of that name that another program owns is never seeded over;
+               another version from the same place takes it over. */
             NkPbpHomebrewStickOwner owned = nk_pbp_homebrew_stick_owner(
                 session->iso_path, homebrew_folder, session->memstick_root);
             if (owned == NK_PBP_HB_STICK_OTHER_PROGRAM || owned == NK_PBP_HB_STICK_UNREADABLE) {
+                char occupant[NK_MAX_TITLE_LEN + NK_PBP_HOMEBREW_FOLDER_NAME_MAX + 16u];
+                /* What could not be read is not called another program's. */
+                if (owned == NK_PBP_HB_STICK_OTHER_PROGRAM) {
+                    nk_pbp_homebrew_stick_occupant(homebrew_folder, session->memstick_root,
+                                                   occupant, sizeof(occupant));
+                } else {
+                    snprintf(occupant, sizeof(occupant), "PSP/GAME/%s", homebrew_folder);
+                }
                 snprintf(session->last_error, sizeof(session->last_error),
-                         "HOMEBREW_FOLDER_TAKEN: PSP/GAME/%s", homebrew_folder);
+                         "HOMEBREW_FOLDER_TAKEN: %s", occupant);
                 return NK_ERROR_ALREADY_EXISTS;
             }
         }

@@ -14052,7 +14052,8 @@ static void player_stick_lock_refusal(bool io, const char *tail, char *error,
 /* Every library game once (two images of one disc ID, a retail disc and its fan translation,
    are one owner: they use the same saves), with its disc ID (rule b), its claims record
    (rule c), its old folders (rule a: the disc ID and a different title ID) and, for an imported
-   homebrew program whose seed record claims the stick's copy, its PSP/GAME folder (rule d). */
+   homebrew program whose files are in the stick's copy, its PSP/GAME folder (rule d): two
+   versions of one program, picked from the same place, share it. */
 static NkMemstickOwnershipResult player_stick_read_units(const PlayerStickLibraryGame *library,
                                                          size_t library_count, size_t game_index,
                                                          PlayerStick *stick, char *detail,
@@ -14099,12 +14100,15 @@ static NkMemstickOwnershipResult player_stick_read_units(const PlayerStickLibrar
         entry->slot_count = slots;
         if (game->iso_path[0] && player_homebrew_key_valid(game->disc_id) &&
             nk_pbp_homebrew_find_view(game->iso_path, owner->homebrew, sizeof(owner->homebrew)) ==
-                NK_PBP_HB_VIEW_FOUND &&
-            nk_pbp_homebrew_stick_owner(game->iso_path, owner->homebrew, stick->paths.stick) ==
-                NK_PBP_HB_STICK_SEEDED) {
-            owner->homebrew_folders[0] = owner->homebrew;
-            entry->homebrew_folders = owner->homebrew_folders;
-            entry->homebrew_folder_count = 1u;
+                NK_PBP_HB_VIEW_FOUND) {
+            /* SAME_PROGRAM: another version of it started last, or it changed its EBOOT.PBP. */
+            NkPbpHomebrewStickOwner owned = nk_pbp_homebrew_stick_owner(
+                game->iso_path, owner->homebrew, stick->paths.stick);
+            if (owned == NK_PBP_HB_STICK_SEEDED || owned == NK_PBP_HB_STICK_SAME_PROGRAM) {
+                owner->homebrew_folders[0] = owner->homebrew;
+                entry->homebrew_folders = owner->homebrew_folders;
+                entry->homebrew_folder_count = 1u;
+            }
         }
         if (i == game_index) queried = used;
         ++used;
