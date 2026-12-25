@@ -21488,12 +21488,12 @@ static int coherence_run_stacked_pictures(void) {
     return ok;
 }
 
-/* A clear-mode box of `w` x `h` pixels at (x, y) of the 8888 target at `fba`. */
-static int dkp_box(uint32_t fba, uint32_t stride, float x, float y, float w, float h, uint32_t raw) {
+/* A clear-mode box of `w` x `h` pixels at (x, y) of the target at `fba`. */
+static int dkp_box(uint32_t fba, uint32_t stride, uint32_t fmt, float x, float y, float w, float h, uint32_t raw) {
     memset(s_ge, 0, sizeof(*s_ge));
     s_ge->fbp = 0x04000000u | fba;
     s_ge->fbw = stride;
-    s_ge->fbfmt = 3u;
+    s_ge->fbfmt = fmt;
     s_ge->zbp = TCH_ZBP;
     s_ge->zbw = 512u;
     s_ge->scis_x2 = (int)stride - 1;
@@ -21513,19 +21513,22 @@ static int dkp_box(uint32_t fba, uint32_t stride, float x, float y, float w, flo
 /* detail-kept (#5937): picture X holds stripes half a pixel wide, which guest VRAM cannot, and is written back.
  * Another picture over the same bytes, or the CPU, then writes rows of it that do not touch. Above 1x the pixels
  * written take the guest's value, whole, and every device pixel of the others stays as it was. Before, the bytes
- * between two rows came from guest VRAM too. At 1x a box is one piece.
+ * between two rows came from guest VRAM too. At 1x they are taken with it.
  * Cells: a box and a tall box of a tile 128 pixels into X's rows; boxes at rows 1 and 100 of one; a box over the
- * end of X's rows; one of a picture with rows half as long; and the CPU's writes to rows 0 and 100. */
+ * end of X's rows; two of a picture with rows half as long, one of them 64 rows tall; one of a 16-bit picture, whose edges cut X's
+ * pixels; and the CPU's writes to rows 0 and 100. Each box is one piece. */
 static int coherence_run_detail_kept(void) {
     const char *name = "detail-kept";
     enum { X = 0x100000, ROWS = 140, STRIDE = 512 };
-    static const struct { const char *name; uint32_t off, stride; int x, y[2], w, h; unsigned long at_1x; } cells[] = {
-        { "tile", 0x200u, 512u, 10, { 10, -1 }, 8, 8, 1u },
-        { "tall-tile", 0x200u, 512u, 10, { 4, -1 }, 100, 128, 1u },
-        { "rows-1-and-100", 0x200u, 512u, 10, { 1, 100 }, 300, 1, 2u },
-        { "row-end", 500u * 4u, 512u, 8, { 10, -1 }, 8, 8, 1u },
-        { "half-stride", 0x200u, 256u, 10, { 10, -1 }, 8, 8, 1u },
-        { "cpu-rows-0-and-100", 0u, 0u, 0, { 0, 100 }, 512, 1, 2u },
+    static const struct { const char *name; uint32_t off, stride; int x, y[2], w, h; unsigned long at_1x, above; uint32_t fmt; } cells[] = {
+        { "tile", 0x200u, 512u, 10, { 10, -1 }, 8, 8, 1u, 1u, 3u },
+        { "tall-tile", 0x200u, 512u, 10, { 4, -1 }, 100, 128, 1u, 1u, 3u },
+        { "rows-1-and-100", 0x200u, 512u, 10, { 1, 100 }, 300, 1, 2u, 2u, 3u },
+        { "row-end", 500u * 4u, 512u, 8, { 10, -1 }, 8, 8, 1u, 1u, 3u },
+        { "half-stride", 0x200u, 256u, 10, { 10, -1 }, 8, 8, 1u, 1u, 3u },
+        { "half-stride-tall", 0x200u, 256u, 100, { 10, -1 }, 64, 64, 1u, 1u, 3u },   /* some rows run over X's row end */
+        { "cut-pixels", 0x200u, 512u, 11, { 10, -1 }, 8, 40, 1u, 1u, 0u },
+        { "cpu-rows-0-and-100", 0u, 0u, 0, { 0, 100 }, 512, 1, 2u, 2u, 3u },
     };
     uint32_t *was = (uint32_t *)malloc((size_t)SCL_W * SCL_H * 4u), *dev = (uint32_t *)malloc((size_t)SCL_W * SCL_H * 4u);
     uint8_t *wrote = (uint8_t *)malloc((size_t)ROWS * STRIDE);
@@ -21543,7 +21546,7 @@ static int coherence_run_detail_kept(void) {
         for (int i = 0; drew && i < STRIDE; i++) {
             /* a base colour, then triangles, which keep an edge between two pixels as a sprite does not */
             const uint32_t raw = 0xFF000000u | (uint32_t)(i * 37 + 11);
-            drew = dkp_box(X, STRIDE, (float)i, 0.0f, 1.0f, (float)ROWS, 0xFF000000u);
+            drew = dkp_box(X, STRIDE, 3u, (float)i, 0.0f, 1.0f, (float)ROWS, 0xFF000000u);
             GeVtx q[4];
             for (int k = 0; k < 4; k++)
                 q[k] = (GeVtx){ (float)i + (k & 1 ? 1.0f : 0.5f), k & 2 ? (float)ROWS : 0.0f, 1.0f, 1.0f, 0.0f, 0.0f, 1.0f,
@@ -21560,17 +21563,17 @@ static int coherence_run_detail_kept(void) {
         const uint32_t y_base = 0x04000000u | (X + cells[c].off), ystride = cells[c].stride ? cells[c].stride : STRIDE;
         for (int b = 0; drew && b < 2 && cells[c].y[b] >= 0; b++) {
             if (cells[c].stride)
-                drew = dkp_box(X + cells[c].off, ystride, (float)cells[c].x, (float)cells[c].y[b], (float)cells[c].w,
+                drew = dkp_box(X + cells[c].off, ystride, cells[c].fmt, (float)cells[c].x, (float)cells[c].y[b], (float)cells[c].w,
                                (float)cells[c].h, colour);
             for (int v = 0; v < cells[c].h; v++)
                 for (int u = 0; u < cells[c].w; u++) {
                     const uint32_t at = (uint32_t)(cells[c].y[b] + v) * ystride + (uint32_t)(cells[c].x + u);
                     if (!cells[c].stride) MEM_W32(base + at * 4u, colour);
-                    wrote[cells[c].off / 4u + at] = 1;
+                    wrote[(cells[c].off + at * (cells[c].fmt == 3u ? 4u : 2u)) / 4u] = 1;
                 }
         }
         drew = drew && submit_pending();
-        if (cells[c].stride) (void)MEM_R32(y_base + ((uint32_t)cells[c].y[0] * ystride + (uint32_t)cells[c].x) * 4u);
+        if (cells[c].stride) (void)MEM_R32(y_base + ((uint32_t)cells[c].y[0] * ystride + (uint32_t)cells[c].x) * (cells[c].fmt == 3u ? 4u : 2u));
         drew = drew && target_sync_cpu_writes(t) && t->gpu_valid &&
                coherence_read_device(t->img, VK_IMAGE_ASPECT_COLOR_BIT, &t->layout,
                                      VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, 4u, dev);
@@ -21580,13 +21583,15 @@ static int coherence_run_detail_kept(void) {
         for (uint32_t y = 0; drew && y < ROWS * s; y++)
             for (uint32_t x = 0; x < STRIDE * s; x++) {
                 const size_t at = (size_t)y * SCL_W + x;
-                if (wrote[(size_t)(y / s) * STRIDE + x / s]) stale += dev[at] != colour;
+                const size_t px = (size_t)(y / s) * STRIDE + x / s;
+                if (wrote[px]) stale += dev[at] != ((const uint32_t *)SR_HOST(base))[px];
                 else lost += dev[at] != was[at];
             }
-        if (!drew || lost || stale || (s_tscale == 1 && patches != cells[c].at_1x)) {
+        if (!drew || lost || stale || patches != (s_tscale == 1 ? cells[c].at_1x : cells[c].above)) {
             fprintf(stderr, "gpu coherence selftest [%s %s]: FAIL scale=%d drawn=%d: %d device pixels nobody wrote "
-                    "changed, %d written ones do not show the write, %lu pieces taken (at 1x want %lu)\n", name,
-                    cells[c].name, s_scale, drew, lost, stale, patches, cells[c].at_1x);
+                    "changed, %d written ones do not show the write, %lu pieces taken (want %lu)\n", name,
+                    cells[c].name, s_scale, drew, lost, stale, patches,
+                    s_tscale == 1 ? cells[c].at_1x : cells[c].above);
             failed = 1;
         } else {
             printf("gpu coherence selftest: PASS %s %s scale=%d: every pixel nobody wrote kept its detail (%lu pieces)\n",
