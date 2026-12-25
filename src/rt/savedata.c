@@ -918,6 +918,7 @@ static int is_system_file(const char *n);  /* below, with FILES */
 #define SAVEDATA_KEPT_MAX 1000u
 #define SAVEDATA_REPLACED_NEWEST 3u          /* the newest R numbers that stay, beside the lowest */
 #define SAVEDATA_REPLACED_NUMBER_MAX 999999u /* past it a copy goes to a K name */
+#define SAVEDATA_REPLACED_WHY "the version a save replaced that nobody was shown" /* in the log */
 
 /* Test builds only: a fault seam over every host operation that changes a save directory
  * (#1387). Each such operation counts one step; ONCE fails step k without doing it, FROM fails
@@ -1407,11 +1408,10 @@ static int sd_replaced_range(SavedataDir *d, unsigned *lowest, unsigned *highest
 static int sd_keep_replaced(SavedataDir *d, const char *name, const char *member, unsigned number) {
     char kept[64];
     if (replaced_name(kept, sizeof(kept), number, member) && sd_rename(d, name, kept, 0)) {
-        fprintf(stderr, "savedata: kept %s/%s as %s (the version an automatic list overwrite "
-                "replaced)\n", d->dir, name, kept);
+        fprintf(stderr, "savedata: kept %s/%s as %s (" SAVEDATA_REPLACED_WHY ")\n", d->dir, name, kept);
         return 1;
     }
-    return sd_keep(d, name, member, "the version an automatic list overwrite replaced");
+    return sd_keep(d, name, member, SAVEDATA_REPLACED_WHY);
 }
 
 static void sd_toast_trimmed(const char *dir);   /* below, with the other messages */
@@ -1448,7 +1448,7 @@ static int sd_drop(SavedataDir *d, const char *name, const char *member) {
 /* ---- the transaction record ----------------------------------------------------------------- */
 #define SD_RECORD_MAGIC   0x4a534b4eu   /* "NKSJ" */
 #define SD_RECORD_VERSION 1u
-#define SD_RECORD_FLAG_KEEP_PREVIOUS 1u /* keep the replaced version (an automatic list overwrite) */
+#define SD_RECORD_FLAG_KEEP_PREVIOUS 1u /* keep the replaced version, which nobody was shown */
 #define SD_RECORD_HEAD    16u           /* magic, version, flags, slot count */
 #define SD_RECORD_SLOT    56u           /* name[16], prev, pad[7], old size/hash, new size/hash */
 #define SD_RECORD_MAX     (SD_RECORD_HEAD + SD_RECORD_SLOT * SAVEDATA_STAGE_MAX + 8u)
@@ -1643,14 +1643,22 @@ static int sd_roll_back(SavedataDir *d, const SdRecord *r, int *leftover) {
 }
 
 /* The R number for the previous versions this record's save replaced, 0 for none. A recovery that
- * goes on after some of them were kept takes their number, the highest there, so that one save's
- * members stay together. */
+ * goes on after some of them were kept takes their number, so that one save's members stay together.
+ * That is the highest there, and only when a previous version gone from its place is found under it:
+ * it may have gone to a K name, and the number may be another save's. */
 static unsigned sd_replaced_next(SavedataDir *d, const SdRecord *r, const SdContent p[]) {
     unsigned lowest, highest;
     int resumed = 0;
     if (!sd_replaced_range(d, &lowest, &highest)) return 0;
-    for (unsigned i = 0; i < r->n; i++) resumed |= r->s[i].prev && !p[i].present;
-    return resumed && highest ? highest : highest < SAVEDATA_REPLACED_NUMBER_MAX ? highest + 1u : 0u;
+    for (unsigned i = 0; highest && !resumed && i < r->n; i++) {
+        const SdSlot *sl = &r->s[i];
+        char kept[64];
+        SdContent c;
+        if (!sl->prev || p[i].present) continue;
+        if (!replaced_name(kept, sizeof(kept), highest, sl->name) || !sd_content(d, kept, &c)) return 0;
+        resumed = sd_is(&c, sl->old_size, sl->old_hash);
+    }
+    return resumed ? highest : highest < SAVEDATA_REPLACED_NUMBER_MAX ? highest + 1u : 0u;
 }
 
 /* Finish a committed SAVE (C valid), never undoing it: complete each lost rename, then delete
@@ -1697,7 +1705,7 @@ static int sd_roll_forward(SavedataDir *d, const SdRecord *r, int *leftover) {
             const int superseded = done && sd_is(&p[i], sl->old_size, sl->old_hash);
             int ok = superseded && !keep_previous ? sd_drop(d, pn, sl->name)
                    : superseded ? sd_keep_replaced(d, pn, sl->name, number)
-                   : sd_keep(d, pn, sl->name, keep_previous ? "the version an automatic list overwrite replaced"
+                   : sd_keep(d, pn, sl->name, keep_previous ? SAVEDATA_REPLACED_WHY
                                                             : "a previous copy it cannot prove superseded");
             if (!ok) *leftover = 1;
         }

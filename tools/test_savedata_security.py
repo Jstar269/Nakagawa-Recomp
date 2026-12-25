@@ -2946,7 +2946,7 @@ class TestSavedataSecurityProduction(unittest.TestCase):
             self.assertEqual((saves / "ULUS99999SLOT01" / "DATA.BIN").read_bytes(), b"SECOND")
             self.assertTrue((slot / kept).is_file(), "LISTSAVE lost the intervening save")
             self.assertEqual((slot / kept).read_bytes(), b"ORIGINAL")
-            self.assertIn(f"as {kept} (the version an automatic list overwrite replaced)", run.stderr)
+            self.assertIn(f"as {kept} (the version a save replaced that nobody was shown)", run.stderr)
 
     @unittest.skipIf(os.name == "nt", "POSIX descriptor cases run in the WSL POSIX lane")
     def test_posix_open_and_symlink_regressions(self):

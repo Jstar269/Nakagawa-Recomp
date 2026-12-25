@@ -23071,9 +23071,10 @@ static void test_savedata_list_unavailable_row_keeps_the_save(void) {
     sdt_root_end(root, old);
 }
 
-/* A LISTSAVE of `text` onto SLOT1's row, shown as unavailable while its save stands aside, and the
+/* A LISTSAVE of `text`, with a picture of `icon` when there is one, onto SLOT1's row, shown as unavailable while its save stands aside, and the
  * same save with all its copies back before the person says Yes. 1 when all of that is in place. */
-static int sdt_save_onto_held_row(CpuState *cpu, const char *root, const char *text) {
+static int sdt_save_with_icon_onto_held_row(CpuState *cpu, const char *root, const char *text,
+                                            const char *icon) {
     static const char *const listed[] = { "SLOT1", NULL };
     const SaveListOverlay *view = sr_savelist_overlay_view();
     char slot[600], aside[600];
@@ -23082,12 +23083,22 @@ static int sdt_save_onto_held_row(CpuState *cpu, const char *root, const char *t
     int ok = rename(slot, aside) == 0 && sdt_write(slot, "HELD", 4u);
     sdt_list(5u /* LISTSAVE */, 1u, "SLOT1", listed);
     sd_ui_save_text(text);
+    if (icon) {
+        fd_guest_copy(SDT_BLOBS, icon, (uint32_t)strlen(icon));
+        MEM_W32(SDT_PARAM + 0x584u, SDT_BLOBS);
+        MEM_W32(SDT_PARAM + 0x588u, 0x100u);
+        MEM_W32(SDT_PARAM + 0x58cu, (uint32_t)strlen(icon));
+    }
     ok = sd_ui_open(cpu) == 2u && view->count == 1 && !strcmp(view->rows[0].when, "Unavailable") && ok;
     ok = remove(slot) == 0 && rename(aside, slot) == 0 && ok;
     sd_ui_choose_yes(cpu);
     ok = sd_ui_frame(cpu, 0u) == 3u && ok;
     sr_hle_test_osk_slot_reset();
     return ok;
+}
+
+static int sdt_save_onto_held_row(CpuState *cpu, const char *root, const char *text) {
+    return sdt_save_with_icon_onto_held_row(cpu, root, text, NULL);
 }
 
 /* SLOT1 holding `live` and nothing else, or also the copies 1 to 4 of earlier unseen saves ("OLD",
@@ -23117,7 +23128,9 @@ static int sdt_plant_kept_slot(const char *root, const char *slot, const char *l
  * the first copy and the newest three stay: the one between them goes, and the person is told.
  * MUTANT: a copy replaces the one before -- "OLD" is in no file after the second save.
  * MUTANT: the limit deletes the lowest number -- "OLD" is gone after the fifth.
- * MUTANT: nothing is said when a copy is deleted -- no toast. */
+ * MUTANT: nothing is said when a copy is deleted -- no toast.
+ * MUTANT: a save that goes on takes the highest number without a look at the file there -- the
+ * picture of "TWO" lies beside the files of "OLD". */
 static void test_savedata_kept_copies_stay(void) {
     static const char root[] = HLE_BUILD_ROOT "/hle_savedata_kept_copies";
     static const int modes[] = { SDT_FAULT_ONCE, SDT_FAULT_FROM, SDT_FAULT_EFFECT };
@@ -23205,6 +23218,37 @@ static void test_savedata_kept_copies_stay(void) {
     }
     expect(read_ok && short_reads > 0,
            "a listing that fails partway deletes neither the first copy nor a newest one");
+
+    /* Two faults: a listing that fails, so that "TWO" gets no number and its data file goes to a K
+     * name, and a stop at step k. What goes on then finds the number of "OLD", which is another save's:
+     * the picture of "TWO" never lies beside the files of "OLD", which had none. */
+    int apart = 1, pairs = 0, unnumbered = 0;
+    char old_icon[700], two[700];
+    snprintf(old_icon, sizeof(old_icon), "%s/.nakagawa-kept-replaced-ICON0.PNG", slot);
+    snprintf(two, sizeof(two), "%s/.nakagawa-kept-0-DATA.BIN", slot);
+    for (int listing = 0; listing < 6; listing++) {
+        for (int k = 1; k <= 40; k++) {
+            int ok = sdt_plant_kept_slot(root, slot, "OLD", 0) && sdt_save_onto_held_row(&cpu, root, "TWO") &&
+                     sdt_plant(root, "NKLISTSLOT1", "ICON0.PNG", "TWO's picture");
+            sr_savedata_test_dir_read_error("NKLISTSLOT1", listing, 0);
+            sr_savedata_test_fault(SDT_FAULT_FROM, k);
+            ok = sdt_save_with_icon_onto_held_row(&cpu, root, "LAST", "LAST's picture") && ok;
+            sr_savedata_test_fault(SDT_FAULT_OFF, 0);
+            sr_savedata_test_dir_read_error(NULL, 0, 0);
+            ok = sdt_list_load(0u, "SLOT1", NULL) == 0u && sdt_read(data, text, sizeof(text)) && ok;
+            sr_hle_test_osk_slot_reset();
+            ok = ok && !nk_platform_file_exists(old_icon) && sdt_copy_holds(slot, "OLD") &&
+                 (!strcmp(text, "TWO") || sdt_copy_holds(slot, "TWO"));
+            if (!ok) printf("  listing %d fails, stop at step %d: \"%s\" is live, pictures %x, data files %x\n",
+                            listing, k, text, sdt_replaced_set(slot, "ICON0.PNG"),
+                            sdt_replaced_set(slot, "DATA.BIN"));
+            unnumbered += nk_platform_file_exists(two);
+            pairs++;
+            apart = apart && ok;
+        }
+    }
+    expect(apart && pairs == 240 && unnumbered > 0,
+           "files of two saves never meet under one number, whatever two faults come in a row");
 
     /* The limit without a fault: copy 2 goes, 1 and the newest three stay, and it is said. */
     const unsigned said = s_test_toasts;
