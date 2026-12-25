@@ -231,25 +231,31 @@ the files for the SD card:
 python tools/nk_cli.py build-package <DISC_ID> --target n3ds --n3ds-sdl3 <folder>
 ```
 
-It needs two things and downloads neither:
+It needs the tools of a PC build ([setup](SETUP.md)) and two things more, and downloads neither:
 
 - devkitPro with its **3DS Development** package. It is looked for in the folder `DEVKITPRO`
   names, then where the installer puts it (`C:\devkitPro` on Windows, `/opt/devkitpro`
   elsewhere). On Windows the installer sets `DEVKITPRO` to `/opt/devkitpro`, which is no
-  Windows folder; that value is skipped. The search path is not used, and not changed: only
-  the build's own processes get devkitPro's shell.
+  Windows folder; that value is skipped. devkitPro need not be on the search path, which stays
+  as it is: only the build's own processes get devkitPro's shell. Elsewhere the system's own
+  `awk`, `sha256sum` and the other shell tools are used.
 - SDL3 built for the 3DS as a static library: a folder with `include/SDL3/` and
   `lib/libSDL3.a`, named by `--n3ds-sdl3` or `NK_N3DS_SDL3`. devkitPro has no such package.
+
+Make cannot carry a space in the name of either folder; such a folder is refused by name
+(`PACKAGE_UNSUPPORTED_PATH`).
 
 The game's generated C is shared with the PC build, whose own package stays as it is
 (`tools/nk_core/n3ds_export.py`). The build folder is kept in
 `<user data>/cache/n3ds/<DISC_ID>/`, so a stopped build goes on where it was and a second one
-compiles only what changed. The result is
+compiles only what changed. A new Nakagawa, SDL3 or devkitPro compiles everything again: their
+content is compared, not their file dates. The result is
 `<user data>/exports/n3ds/<DISC_ID>/sd/`: copy the `3ds` folder in it to the top of the SD
 card. The folder holds the disc image, the fonts and everything in the table below except the
 saves and the log, which the console writes. It is replaced as a whole, and only when the
-build has passed every check. Refusals have names
-([failure codes](FAILURE_CODES.md)): a missing tool, a game that asks for the 64 MB of a
+build has passed every check. Files you put in it yourself, such as saves copied back from the
+console, are taken along to the new one; `files.json` beside `sd` lists what the build wrote.
+Refusals have names ([failure codes](FAILURE_CODES.md)): a missing tool, a game that asks for the 64 MB of a
 later PSP, and a game whose program is too big are all refused before a file is written for
 the card. An enhanced or Ace build is refused too (`N3DS_EXPORT_STOCK_ONLY`).
 

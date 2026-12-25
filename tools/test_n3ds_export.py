@@ -15,6 +15,7 @@ import struct
 import subprocess
 import sys
 import tempfile
+from types import SimpleNamespace
 import unittest
 from unittest import mock
 
@@ -51,6 +52,7 @@ int main(int argc, char **argv) {
     const char *image = getenv("NK_TEST_3DS_IMAGE_BYTES");
     if (strstr(argv[0], "eabi-gcc")) {
         for (int i = 1; i < argc; ++i) {
+            if (!strcmp(argv[i], "-c") && getenv("NK_TEST_3DS_COMPILE_FAILS")) return 1;
             if (!strncmp(argv[i], "-print-file-name=", 17)) {
                 char folder[4096];
                 snprintf(folder, sizeof(folder), "%s", argv[0]);
@@ -189,7 +191,7 @@ class FindToolchainTests(TemporaryFolderCase):
         found = n3ds_export.find_toolchain(self.sdl3, environ, windows=False)
         self.assertIsNone(found.shell_dir)
         self.assertEqual(n3ds_export.child_environment(found, environ)["PATH"], environ["PATH"])
-        with self.refused("N3DS_DEVKITPRO_INCOMPLETE") as caught:
+        with self.refused("PACKAGE_TOOLCHAIN_MISSING") as caught:
             n3ds_export.find_toolchain(self.sdl3, {**environ, "PATH": str(self.work)}, windows=False)
         self.assertIn("sha256sum", str(caught.exception))
 
@@ -250,6 +252,115 @@ class BuildInputTests(TemporaryFolderCase):
             nk_cli._run_package_build_stages(state)
 
 
+class BuildSettingsTests(TemporaryFolderCase):
+    """What decides whether a second build compiles again, and what a failed one is called."""
+
+    def test_no_setting_of_an_outer_make_reaches_the_build(self) -> None:
+        # GNUMAKEFLAGS=-i would turn every size refusal into a finished export.
+        toolchain = n3ds_export.Toolchain(self.work, self.sdl3, None)
+        outer = {name: "-i" for name in ("MAKEFLAGS", "GNUMAKEFLAGS", "MFLAGS", "MAKEFILES",
+                                         "MAKELEVEL", "CC", "CFLAGS", "LDFLAGS")}
+        environment = n3ds_export.child_environment(toolchain, {**outer, "HOME": "h"})
+        self.assertEqual(environment, {"HOME": "h", "DEVKITPRO": self.work.as_posix()})
+
+    def test_the_digest_follows_the_content_and_not_the_date(self) -> None:
+        root, devkitpro = self.work / "root", self.work / "devkitPro"
+        names = {"source": root / "src/platform/n3ds/a.c", "rule": root / "mk/lite_3ds.mk",
+                 "sdl3": self.sdl3 / "lib/libSDL3.a", "header": self.sdl3 / "include/SDL3/SDL.h",
+                 "libctru": devkitpro / "libctru/lib/libctru.a"}
+        for path in names.values():
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_bytes(b"old")
+        toolchain = n3ds_export.Toolchain(devkitpro, self.sdl3, None)
+        last = n3ds_export.input_digest(root, toolchain)
+        self.assertEqual(n3ds_export.input_digest(root, toolchain), last)
+        for name, path in names.items():
+            with self.subTest(changed=name):
+                before = path.stat()
+                path.write_bytes(b"new")
+                os.utime(path, ns=(before.st_atime_ns, before.st_mtime_ns))
+                now = n3ds_export.input_digest(root, toolchain)
+                self.assertNotEqual(now, last)
+                last = now
+
+    def test_the_size_refusals_are_known_by_the_makefiles_own_words(self) -> None:
+        makefile = (ROOT / "mk" / "lite_3ds.mk").read_text(encoding="utf-8")
+        self.assertIn("echo 'LITE_MEMORY_BUDGET_EXCEEDED'", makefile)
+        budget = n3ds_export.refusal_from_output("x\nLITE_MEMORY_BUDGET_EXCEEDED\n")
+        assert budget is not None
+        self.assertEqual(budget.code, "N3DS_MEMORY_BUDGET_EXCEEDED")
+        room = n3ds_export.CODE_WINDOW_BYTES
+        window = n3ds_export.refusal_from_output(
+            f"LITE_CODE_WINDOW_EXCEEDED: {room + 4096} of {room} bytes")
+        self.assertIn("needs 66.1 MB and a 3DS program has room for 66.0 MB", str(window))
+        self.assertIsNone(n3ds_export.refusal_from_output("src/a.c:1: error: x"))
+
+
+class RefusedBeforeTheBuildTests(TemporaryFolderCase):
+    """What the route can know from the start is refused before the long build."""
+
+    def refusal(self, **changed: object) -> str:
+        user_root = self.work / "user"
+        user_root.mkdir(exist_ok=True)
+        disc = self.work / "disc.iso"
+        disc.write_bytes(b"x" * 100)
+        devkitpro = self.work / "devkitPro"
+        stage = SimpleNamespace(
+            reporter=mock.Mock(), disc_id="TEST00001", user_root=user_root, iso_path=disc,
+            n3ds_toolchain=n3ds_export.Toolchain(devkitpro, self.sdl3, None),
+            manifest={"disc": {"id": "TEST00001"}}, args=SimpleNamespace(),
+            metadata=SimpleNamespace(disc_id="TEST00001", title="T"))
+        for name, value in changed.items():
+            setattr(stage, name, value)
+        with mock.patch.object(nk_cli.n3ds_export, "require_psp_ram") as psp_ram, \
+                mock.patch.object(nk_cli, "_n3ds_generated_code") as generate:
+            if "later_psp" in changed:
+                psp_ram.side_effect = n3ds_export.N3dsExportError("N3DS_PSP_64M_RAM_REQUIRED", "x")
+            with self.assertRaises((n3ds_export.N3dsExportError, nk_cli.PackageBuildError,
+                                    PackageRouteError)) as caught:
+                nk_cli._run_n3ds_export(stage)
+        generate.assert_not_called()
+        return f"{getattr(caught.exception, 'code', '')} {caught.exception}"
+
+    def link(self, name: str) -> None:
+        elsewhere, link = self.work / "elsewhere", self.work / "user" / name
+        elsewhere.mkdir()
+        link.parent.mkdir(parents=True)
+        if WINDOWS:
+            import _winapi
+
+            _winapi.CreateJunction(str(elsewhere), str(link))  # type: ignore[attr-defined,unused-ignore]
+            self.addCleanup(os.rmdir, link)
+        else:
+            link.symlink_to(elsewhere, target_is_directory=True)
+
+    def test_a_game_for_a_later_psp(self) -> None:
+        self.assertIn("N3DS_PSP_64M_RAM_REQUIRED", self.refusal(later_psp=True))
+
+    def test_a_link_in_place_of_the_export_folder(self) -> None:
+        self.link("exports/n3ds/TEST00001")
+        self.assertIn("exports/n3ds/TEST00001 in the Nakagawa data folder is a link", self.refusal())
+
+    def test_a_link_in_place_of_the_build_folder(self) -> None:
+        self.link("cache/n3ds/TEST00001")
+        self.assertIn("cache/n3ds/TEST00001 in the Nakagawa data folder is a link", self.refusal())
+
+    def test_a_full_disk(self) -> None:
+        with mock.patch.object(nk_cli.shutil, "disk_usage", return_value=SimpleNamespace(free=99)):
+            self.assertIn("PACKAGE_DISK_FULL", self.refusal())
+
+    def test_a_folder_name_make_would_cut_in_two(self) -> None:
+        for label, folders in {
+            "The SDL3 folder": (self.work, self.work / "John Smith"),
+            "The devkitPro folder": (self.work / "John Smith", self.sdl3),
+        }.items():
+            with self.subTest(label):
+                toolchain = n3ds_export.Toolchain(*folders, None)
+                refusal = self.refusal(n3ds_toolchain=toolchain)
+                self.assertIn(f"PACKAGE_UNSUPPORTED_PATH {label}", refusal)
+                self.assertIn("John Smith", refusal)
+
+
 class SdFolderTests(TemporaryFolderCase):
     def content(self) -> n3ds_export.SdContent:
         source = self.work / "source"
@@ -265,6 +376,7 @@ class SdFolderTests(TemporaryFolderCase):
         files = sorted(path.relative_to(destination).as_posix()
                        for path in destination.rglob("*") if path.is_file())
         self.assertEqual(files, [
+            "files.json",
             "sd/3ds/TEST00001/TEST00001.3dsx",
             "sd/3ds/nakagawa-lite/TEST00001/disc.iso",
             "sd/3ds/nakagawa-lite/TEST00001/modules/m.prx",
@@ -273,7 +385,7 @@ class SdFolderTests(TemporaryFolderCase):
             "sd/3ds/nakagawa-lite/fonts/a.json",
             "sd/3ds/nakagawa-lite/fonts/a.pgf",
         ])
-        self.assertEqual(size, len(files))
+        self.assertEqual(size, len(files) - 1)
         self.assertEqual([path.name for path in destination.parent.iterdir()], ["TEST00001"])
 
     def test_a_copy_that_fails_leaves_the_last_export(self) -> None:
@@ -291,11 +403,88 @@ class SdFolderTests(TemporaryFolderCase):
         destination = self.work / "exports" / "TEST00001"
         content = self.content()
         n3ds_export.write_sd_folder(content, destination)
-        os.replace(destination, destination.with_name(".TEST00001.previous"))
+        os.replace(destination, destination.with_name(".TEST00001.previous-7"))
         with mock.patch.object(n3ds_export.shutil, "copyfile", side_effect=OSError(28, "full")):
             with self.assertRaises(OSError):
                 n3ds_export.write_sd_folder(content, destination)
         self.assertTrue((destination / "sd/3ds/TEST00001/TEST00001.3dsx").is_file())
+
+    def test_the_users_own_files_go_along_to_the_new_export(self) -> None:
+        destination = self.work / "exports" / "TEST00001"
+        content = self.content()
+        n3ds_export.write_sd_folder(content, destination)
+        game = destination / "sd/3ds/nakagawa-lite/TEST00001"
+        saves = game / "ms0/PSP/SAVEDATA/X"
+        saves.mkdir(parents=True)
+        (saves / "DATA.BIN").write_bytes(b"save")
+        os.utime(saves / "DATA.BIN", (1_000_000_000, 1_000_000_000))
+        (game / "ms0/PSP/GAME").mkdir()
+        (destination / "note.txt").write_bytes(b"note")
+        assert content.modules is not None
+        (content.modules / "m.prx").unlink()  # the game has another module now
+        (content.modules / "n.prx").write_bytes(b"x")
+        self.assertEqual(n3ds_export.users_own_size(destination), 8)
+
+        for _build in range(2):  # and to the one after that
+            n3ds_export.write_sd_folder(content, destination)
+            self.assertEqual((saves / "DATA.BIN").read_bytes(), b"save")
+            self.assertEqual((saves / "DATA.BIN").stat().st_mtime, 1_000_000_000)
+            self.assertTrue((game / "ms0/PSP/GAME").is_dir())
+            self.assertEqual((destination / "note.txt").read_bytes(), b"note")
+            self.assertEqual([path.name for path in (game / "modules").iterdir()], ["n.prx"])
+
+    def test_a_users_file_in_the_place_of_an_exports_is_named_and_kept(self) -> None:
+        destination = self.work / "exports" / "TEST00001"
+        content = self.content()
+        n3ds_export.write_sd_folder(content, destination)
+        own = destination / "sd/3ds/nakagawa-lite/TEST00001/modules/n.prx"
+        own.write_bytes(b"mine")
+        assert content.modules is not None
+        (content.modules / "n.prx").write_bytes(b"x")
+        with self.refused("N3DS_EXPORT_FILE_IN_THE_WAY") as caught:
+            n3ds_export.write_sd_folder(content, destination)
+        self.assertIn(str(own), str(caught.exception))
+        self.assertEqual(own.read_bytes(), b"mine")
+        self.assertEqual([path.name for path in destination.parent.iterdir()], ["TEST00001"])
+
+    def test_a_swap_that_fails_puts_the_last_export_back(self) -> None:
+        destination = self.work / "exports" / "TEST00001"
+        content = self.content()
+        n3ds_export.write_sd_folder(content, destination)
+        content.disc_image.write_bytes(b"new")
+
+        def locked(source: Path, target: Path) -> None:
+            if ".partial-" in source.name:
+                raise nk_cli.PackageBuildError("PACKAGE_FOLDER_LOCKED: x")
+            os.replace(source, target)
+
+        with self.assertRaises(nk_cli.PackageBuildError):
+            n3ds_export.write_sd_folder(content, destination, locked)
+        self.assertEqual((destination / "sd/3ds/nakagawa-lite/TEST00001/disc.iso").read_bytes(), b"x")
+        self.assertEqual([path.name for path in destination.parent.iterdir()], ["TEST00001"])
+
+    @unittest.skipUnless(WINDOWS, "only Windows keeps an open file in its folder")
+    def test_an_open_file_in_an_old_leftover_does_not_stop_a_build(self) -> None:
+        destination = self.work / "exports" / "TEST00001"
+        content = self.content()
+        n3ds_export.write_sd_folder(content, destination)
+        leftover = destination.with_name(".TEST00001.previous-7")
+        write_files(leftover, ["files.json", "sd/open"])
+        with (leftover / "sd/open").open("rb"):
+            n3ds_export.write_sd_folder(content, destination)
+        self.assertTrue(leftover.is_dir())
+        n3ds_export.write_sd_folder(content, destination)
+        self.assertFalse(leftover.exists())
+
+    @unittest.skipUnless(WINDOWS, "only Windows keeps an open file in its folder")
+    def test_the_route_waits_for_a_file_a_scanner_has_open(self) -> None:
+        folder = self.work / "folder"
+        write_files(folder, ["scanned"])
+        scanner = (folder / "scanned").open("rb")
+        self.addCleanup(scanner.close)
+        nk_cli._replace_package_folder(folder, self.work / "moved",
+                                       sleeper=lambda _seconds: scanner.close(), delays=(0,))
+        self.assertTrue((self.work / "moved" / "scanned").is_file())
 
 
 @unittest.skipUnless(CC and MAKE, "TOOLCHAIN_MISSING: gcc and make are needed")
@@ -375,7 +564,18 @@ class ExportRouteTests(TemporaryFolderCase):
         self.assertIn("Compiling ", built.stdout)
         self.assertNotIn("Compiling ", again.stdout)
 
-        self.link_more_objects_than_a_windows_command_line_holds()
+        # A changed library is compiled in although its date is old, and a compiler that fails
+        # leaves the last export: no object of the last build passes for a new one.
+        application_bytes = application.read_bytes()
+        library = self.sdl3 / "lib" / "libSDL3.a"
+        library.write_bytes(b"new")
+        os.utime(library, (1_000_000_000, 1_000_000_000))
+        failed = self.build(NK_TEST_3DS_COMPILE_FAILS="1")
+        self.assertEqual(failed.returncode, 1, (failed.stdout + failed.stderr)[-4000:])
+        self.assertIn("PACKAGE_BUILD_FAILED", failed.stderr)
+        self.assertEqual(application.read_bytes(), application_bytes)
+
+        self.link_more_objects_than_a_windows_command_line_holds(built.stdout.count("Compiling "))
 
         # One page over the room a 3DS program has: refused before the card folder is touched.
         before = application.stat().st_mtime_ns
@@ -387,7 +587,7 @@ class ExportRouteTests(TemporaryFolderCase):
         self.assertEqual(application.stat().st_mtime_ns, before)
         self.assertEqual([path.name for path in self.export.parent.iterdir()], [route.DISC_ID])
 
-    def link_more_objects_than_a_windows_command_line_holds(self) -> None:
+    def link_more_objects_than_a_windows_command_line_holds(self, first_build: int) -> None:
         work = n3ds_export.work_root(self.user_root, route.DISC_ID)
         linked = next((work / "lite-3ds").glob("*/*.elf"))
         for number in range(200):
@@ -396,16 +596,34 @@ class ExportRouteTests(TemporaryFolderCase):
             self.sdl3, {"DEVKITPRO": str(self.devkitpro)}, windows=WINDOWS)
         command = n3ds_export.make_command(
             str(MAKE), toolchain, game=linked.stem, work=work, manifest=work / "title.json",
-            python=Path(sys.executable).as_posix(), jobs=2, title=route.DISC_ID)
-        returncode, output = n3ds_export.build_application(
-            command, root=ROOT, environment=n3ds_export.child_environment(toolchain, os.environ),
-            log=lambda line: None, compiled=lambda count, name: None)
+            python=Path(sys.executable).as_posix(), jobs=2, title=route.DISC_ID,
+            inputs=n3ds_export.input_digest(ROOT, toolchain))
+        compiled: list[str] = []
+
+        def run() -> tuple[int, str]:
+            status, printed = n3ds_export.build_application(
+                command, root=ROOT,
+                environment=n3ds_export.child_environment(toolchain, os.environ),
+                log=lambda line: None, compiled=lambda count, name: compiled.append(name))
+            return int(status), str(printed)
+
+        returncode, output = run()
         self.assertEqual(returncode, 0, output[-4000:])
+        # Everything again, for the changed library, and the new units.
+        self.assertEqual(len(compiled), first_build + 200)
         objects = linked.with_suffix(".rsp").read_text(encoding="utf-8")
         self.assertGreater(len(objects), 32767)
         self.assertEqual(objects.count("/nk_lib_"), 200)
         arguments = [name.casefold() for name in linked.read_text(encoding="utf-8").splitlines()]
         self.assertIn(f"@{linked.with_suffix('.rsp').as_posix()}".casefold(), arguments)
+
+        # A finished program is not up to date without its library (.SECONDARY hides that).
+        library = self.sdl3 / "lib" / "libSDL3.a"
+        library.rename(library.with_suffix(".away"))
+        returncode, output = run()
+        library.with_suffix(".away").rename(library)
+        self.assertNotEqual(returncode, 0)
+        self.assertIn(library.as_posix(), output)
 
     def test_an_enhanced_build_and_a_missing_devkitpro_are_refused_first(self) -> None:
         enhanced = self.build("--ace-cull")

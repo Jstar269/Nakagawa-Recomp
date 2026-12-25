@@ -13,7 +13,8 @@ for a PC build, then hands over to this module, which
    where it was and a second build compiles only what changed (``build_application``);
 3. writes ``<user data>/exports/n3ds/<DISC_ID>/sd/``, whose ``3ds`` folder the user copies to the
    SD card (``write_sd_folder``). The folder is swapped in whole: a build that is refused, a game
-   too big for a 3DS program included, leaves the last export as it was.
+   too big for a 3DS program included, leaves the last export as it was. A file the user put in
+   it, such as a save copied back from the console, goes along to the new one.
 
 Everything here comes from the user's own disc and stays in their data folder (AGENTS.md
 Section 5).
@@ -22,15 +23,20 @@ Section 5).
 from __future__ import annotations
 
 from collections.abc import Callable, Mapping
+import contextlib
 from dataclasses import dataclass
 import filecmp
+import hashlib
+import json
+import math
 import os
 from pathlib import Path
 import re
 import shutil
 import subprocess
+import time
 
-from . import iso_inspect
+from . import iso_inspect, package_cache
 
 #: The 3DS maps a program from 0x00100000, and its heap starts at 0x04000000.
 CODE_WINDOW_BYTES = 0x04000000 - 0x00100000
@@ -47,6 +53,11 @@ _LIBRARY_FILES = ("libctru/include/3ds.h", "libctru/lib/libctru.a", "libctru/def
 _SDL3_FILES = ("include/SDL3/SDL.h", "lib/libSDL3.a")
 #: The programs mk/lite_3ds.mk's recipes run besides the compiler.
 _SHELL_TOOLS = ("sh", "awk", "cp", "cut", "grep", "mkdir", "mktemp", "rm", "rmdir", "sha256sum", "wc")
+#: What make reads from the environment, and a host compiler's flags: none is for this build.
+_OUTER_BUILD = ("MAKEFLAGS", "GNUMAKEFLAGS", "MFLAGS", "MAKEFILES", "MAKELEVEL",
+                "CC", "CFLAGS", "LDFLAGS")
+#: The list of the files an export wrote, beside its ``sd`` folder.
+EXPORT_LIST = "files.json"
 _COMPILED = re.compile(r' -c "([^"]+)" -o ')
 
 
@@ -119,14 +130,20 @@ def find_toolchain(sdl3: Path | None, environ: Mapping[str, str], *, windows: bo
             *(_program(shell_dir, name, windows) for name in _SHELL_TOOLS if shell_dir),
         ) if not path.is_file()
     ]
-    if shell_dir is None:
-        missing += [name for name in _SHELL_TOOLS if not shutil.which(name, path=environ.get("PATH"))]
     if missing:
         raise N3dsExportError(
             "N3DS_DEVKITPRO_INCOMPLETE",
             f"devkitPro in {devkitpro} lacks {', '.join(missing)}. "
             "Install its 3DS Development package, then build again.",
         )
+    if shell_dir is None:
+        absent = [name for name in _SHELL_TOOLS if not shutil.which(name, path=environ.get("PATH"))]
+        if absent:
+            raise N3dsExportError(
+                "PACKAGE_TOOLCHAIN_MISSING",
+                f"{', '.join(absent)} not found on PATH. Install it from your system's packages, "
+                "then build again.",
+            )
     named = sdl3 or (Path(environ[SDL3_ENV]) if environ.get(SDL3_ENV) else None)
     if named is None:
         raise N3dsExportError(
@@ -145,8 +162,7 @@ def find_toolchain(sdl3: Path | None, environ: Mapping[str, str], *, windows: bo
 def child_environment(toolchain: Toolchain, environ: Mapping[str, str]) -> dict[str, str]:
     """The environment of the build's own processes; the caller's is not changed."""
     environment = dict(environ)
-    # An outer make's settings and a host compiler's flags are not for this build.
-    for name in ("MAKEFLAGS", "MFLAGS", "MAKELEVEL", "CC", "CFLAGS", "LDFLAGS"):
+    for name in _OUTER_BUILD:
         environment.pop(name, None)
     environment[DEVKITPRO_ENV] = toolchain.devkitpro.as_posix()
     if toolchain.shell_dir is not None:
@@ -154,6 +170,22 @@ def child_environment(toolchain: Toolchain, environ: Mapping[str, str]) -> dict[
         environment["PATH"] = os.pathsep.join(
             part for part in (str(toolchain.shell_dir), environ.get("PATH", "")) if part)
     return environment
+
+
+def input_digest(root: Path, toolchain: Toolchain) -> str:
+    """One name for our sources and for the libraries that end up in the program.
+
+    File dates cannot tell what changed: a release dates its files at the source commit.
+    """
+    digest = hashlib.sha256()
+    digest.update(package_cache.source_tree_digest(root, ("src", "third_party")).encode("ascii"))
+    for folder in (toolchain.sdl3, toolchain.devkitpro / "libctru"):
+        for path in sorted(path for part in ("include", "lib")
+                           for path in (folder / part).rglob("*") if path.is_file()):
+            digest.update(path.relative_to(folder).as_posix().encode("utf-8") + b"\0")
+            with path.open("rb") as stream:
+                digest.update(hashlib.file_digest(stream, "sha256").digest())
+    return digest.hexdigest()
 
 
 def require_psp_ram(iso_path: Path) -> None:
@@ -218,7 +250,7 @@ def take_generated_code(stage: Path, build_dir: Path) -> None:
 
 
 def make_command(make: str, toolchain: Toolchain, *, game: str, work: Path, manifest: Path,
-                 python: str, jobs: int, title: str) -> list[str]:
+                 python: str, jobs: int, title: str, inputs: str) -> list[str]:
     """The one make call that builds the application and the project's fonts."""
     return [
         make, "--no-print-directory", f"-j{jobs}", "-f", "mk/lite_3ds.mk",
@@ -231,6 +263,7 @@ def make_command(make: str, toolchain: Toolchain, *, game: str, work: Path, mani
         f"LITE_CTRU={(toolchain.devkitpro / 'libctru').as_posix()}",
         f"LITE_SDL_PREFIX={toolchain.sdl3.as_posix()}",
         f"LITE_SMDH_TITLE={title}",
+        f"LITE_INPUT_DIGEST={inputs}",
         f"PYTHON={python}",
         "lite-3ds", "project-fonts",
     ]
@@ -240,7 +273,9 @@ def refusal_from_output(output: str) -> N3dsExportError | None:
     """The build's own size refusals, which are about the game and not a compile error."""
     window = re.search(r"LITE_CODE_WINDOW_EXCEEDED: (\d+) of (\d+) bytes", output)
     if window:
-        needed, room = (int(value) / 1_000_000 for value in window.groups())
+        # Rounded apart, so that a game one page too big does not read "needs 66.1, room for 66.1".
+        needed = math.ceil(int(window.group(1)) / 100_000) / 10
+        room = math.floor(int(window.group(2)) / 100_000) / 10
         return N3dsExportError(
             "N3DS_CODE_WINDOW_EXCEEDED",
             f"this game is too big for a 3DS program: its code needs {needed:.1f} MB and a 3DS "
@@ -275,10 +310,6 @@ def build_application(command: list[str], *, root: Path, environment: Mapping[st
     return process.returncode, "".join(lines)
 
 
-def _tree_bytes(folder: Path) -> int:
-    return sum(path.stat().st_size for path in folder.rglob("*") if path.is_file())
-
-
 @dataclass(frozen=True)
 class SdContent:
     """What one export puts on the SD card."""
@@ -311,32 +342,106 @@ class SdContent:
         return sum(source.stat().st_size for source, _place in self.files())
 
 
-def write_sd_folder(content: SdContent, destination: Path) -> int:
-    """Write the export beside the last one and swap it in whole; returns its size in bytes."""
+def _is_link(path: Path) -> bool:
+    return path.is_symlink() or path.is_junction()
+
+
+def users_own(destination: Path) -> list[Path]:
+    """What an export folder holds that no export wrote: files, links and empty folders.
+
+    A save copied back from the console is the usual case. An export lists the files it wrote; in
+    a folder without that list everything counts as the user's.
+    """
+    try:
+        written = {str(place) for place in
+                   json.loads((destination / EXPORT_LIST).read_text(encoding="utf-8"))}
+    except (OSError, ValueError, TypeError):
+        written = set()
+    own: list[Path] = []
+
+    def visit(folder: Path) -> None:
+        for path in sorted(folder.iterdir()):
+            relative = path.relative_to(destination)
+            if path.is_dir() and not _is_link(path) and any(path.iterdir()):
+                visit(path)
+            elif relative.as_posix() not in written and relative != Path(EXPORT_LIST):
+                own.append(relative)
+
+    if destination.is_dir():
+        visit(destination)
+    return own
+
+
+def users_own_size(destination: Path) -> int:
+    """The bytes a new export needs for the files it takes along from the last one."""
+    return sum(path.stat().st_size for path in map(destination.joinpath, users_own(destination))
+               if path.is_file())
+
+
+def _take_users_own(destination: Path, partial: Path) -> None:
+    """Copy the user's own files from the last export into the new one, each to the same place."""
+    for relative in users_own(destination):
+        source, target = destination / relative, partial / relative
+        if _is_link(source) or target.exists():
+            raise N3dsExportError(
+                "N3DS_EXPORT_FILE_IN_THE_WAY",
+                f"{source} isn't from Nakagawa. "
+                "Move it out of the export folder, then build again.",
+            )
+        if source.is_dir():
+            target.mkdir(parents=True)
+        else:
+            target.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copy2(source, target)
+
+
+def _restore_stopped_swap(destination: Path) -> None:
+    """Put the last export back when a build was stopped between the two renames of its swap."""
+    # A half deleted one has no list any more, so it is never put back.
+    whole = [folder for folder in destination.parent.glob(f".{destination.name}.previous-*")
+             if (folder / EXPORT_LIST).is_file()]
+    if whole and not destination.exists():
+        os.replace(max(whole, key=lambda folder: folder.name), destination)
+
+
+def write_sd_folder(content: SdContent, destination: Path,
+                    move: Callable[[Path, Path], None] = os.replace) -> int:
+    """Write the export beside the last one and swap it in whole; returns its size in bytes.
+
+    ``move`` renames a folder, and may try again while a virus scanner has a file in it open.
+    """
     parent = destination.parent
     parent.mkdir(parents=True, exist_ok=True, mode=0o700)
-    partial = parent / f".{destination.name}.partial"
-    previous = parent / f".{destination.name}.previous"
-    if previous.is_dir() and not destination.exists():
-        os.replace(previous, destination)  # a swap that was stopped half way
-    for leftover in (partial, previous):
-        if leftover.exists():
+    _restore_stopped_swap(destination)
+    for leftover in parent.glob(f".{destination.name}.p*-*"):
+        # One that a program still has open waits for the next build.
+        with contextlib.suppress(OSError):
+            (leftover / EXPORT_LIST).unlink(missing_ok=True)
             shutil.rmtree(leftover)
+    stamp = f"{time.time_ns():020}"
+    partial = parent / f".{destination.name}.partial-{stamp}"
+    previous = parent / f".{destination.name}.previous-{stamp}"
     try:
-        for source, place in content.files():
-            target = partial / "sd" / place
+        rows = [(source, f"sd/{place}") for source, place in content.files()]
+        for source, place in rows:
+            target = partial / place
             target.parent.mkdir(parents=True, exist_ok=True)
             shutil.copyfile(source, target)
-        size = _tree_bytes(partial)
+        (partial / EXPORT_LIST).write_text(
+            json.dumps([place for _source, place in rows], indent=1) + "\n", encoding="utf-8")
+        _take_users_own(destination, partial)
+        size = sum(path.stat().st_size for path in (partial / "sd").rglob("*") if path.is_file())
         if destination.exists():
-            os.replace(destination, previous)
+            move(destination, previous)
         try:
-            os.replace(partial, destination)
-        except OSError:
+            move(partial, destination)
+        except BaseException:
             if previous.exists():
-                os.replace(previous, destination)
+                move(previous, destination)
             raise
     finally:
         shutil.rmtree(partial, ignore_errors=True)
+    with contextlib.suppress(OSError):
+        (previous / EXPORT_LIST).unlink(missing_ok=True)
     shutil.rmtree(previous, ignore_errors=True)
     return size

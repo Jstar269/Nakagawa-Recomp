@@ -120,15 +120,20 @@ LITE_3DSX := $(LITE_OUT)/$(LITE_APP).3dsx
 
 LITE_DRIVER_CFLAGS := -Dmain=nk_lite_driver_main
 LITE_GENERATED_CFLAGS := -fno-var-tracking -ftrack-macro-expansion=0
-# A change to the compiler or its flags recompiles the objects. A correction
-# confined to the link or package recipes only relinks/repackages the title.
+# A change to the compiler, its flags or LITE_INPUT_DIGEST recompiles the objects. Build for 3DS
+# passes a digest of the sources and libraries there, because a release dates its files at the
+# source commit: a newer file can have an older date than an object.
+LITE_INPUT_DIGEST ?=
 LITE_COMPILE_HASH := $(shell "$(PYTHON)" $(BUILD_PROFILE_TOOL) hash --compiler "$(LITE_ARM)-gcc" \
-	--entry "flags=$(LITE_CFLAGS)" --entry "driver=$(LITE_DRIVER_CFLAGS)" --entry "generated=$(LITE_GENERATED_CFLAGS)")
+	--entry "flags=$(LITE_CFLAGS)" --entry "driver=$(LITE_DRIVER_CFLAGS)" --entry "generated=$(LITE_GENERATED_CFLAGS)" \
+	--entry "inputs=$(LITE_INPUT_DIGEST)")
 ifeq ($(strip $(LITE_COMPILE_HASH)),)
 $(error Could not calculate the Lite ARM compile profile)
 endif
 LITE_COMPILE_STAMP := $(LITE_OUT)/arm/.lite-compile-$(LITE_COMPILE_HASH)
-$(LITE_COMPILE_STAMP): $(BUILD_PROFILE_TOOL)
+# With global .SECONDARY (mk/public_targets.mk), make can take a missing stamp for made and keep
+# the objects of the last flags. FORCE makes a missing one; a repeat build leaves it alone.
+$(LITE_COMPILE_STAMP): $(BUILD_PROFILE_TOOL) $(if $(wildcard $(LITE_COMPILE_STAMP)),,FORCE)
 	"$(PYTHON)" $(BUILD_PROFILE_TOOL) stamp --output "$@" --stale-glob ".lite-compile-*" --value "$(LITE_COMPILE_HASH)"
 
 $(LITE_OUT)/arm/src/rt/driver.o: private LITE_CFLAGS += $(LITE_DRIVER_CFLAGS)
@@ -145,9 +150,11 @@ $(LITE_OUT)/arm/generated/%.o: $(BUILD_DIR)/%.c $(LITE_COMPILE_STAMP) $(BUILD_DI
 # object with the original SDK link script; its .crt0 is first in .text.
 LITE_CRT0 := $(shell $(LITE_ARM)-gcc $(LITE_ARCH) -print-file-name=3dsx_crt0.o)
 LITE_SCRIPT := $(shell $(LITE_ARM)-gcc $(LITE_ARCH) -print-file-name=3dsx.ld)
-# The objects go through a response file: a title with many generated units
-# is longer than a Windows command line, which the linker gets cut off.
-$(LITE_ELF): $(LITE_OBJS) $(LITE_GUEST_OBJS) $(LITE_SDL) $(LITE_CTRU)/lib/libctru.a $(LITE_CRT0) $(LITE_SCRIPT) mk/lite_3ds.mk
+# The objects go through a response file, because the names of a title's many
+# generated units are longer than a Windows command line can be. The stamp
+# relinks when a library changed, whatever its date. FORCE makes make look for
+# an SDL3 that is not there; it would take a finished program for up to date.
+$(LITE_ELF): $(LITE_OBJS) $(LITE_GUEST_OBJS) $(LITE_SDL) $(LITE_CTRU)/lib/libctru.a $(LITE_CRT0) $(LITE_SCRIPT) $(LITE_COMPILE_STAMP) mk/lite_3ds.mk $(if $(wildcard $(LITE_SDL)),,FORCE)
 	$(file >$(@:.elf=.rsp),$(subst \,/,$(LITE_OBJS) $(LITE_GUEST_OBJS)))
 	$(LITE_ARM)-gcc $(LITE_ARCH) -specs=sync-cp15dmb.specs \
 		-Wl,-T,"$(LITE_SCRIPT)",-d,--emit-relocs,--use-blx,--gc-sections \
@@ -200,7 +207,7 @@ lite-3ds-image: $(LITE_ELF) $(LITE_PROGRAM) lite-3ds-abi
 		130023424 "$$image" "$$guest" "$$stacks" "$$guards" "$$workers" "$$linear" "$$input" "$$vfpu" "$$free"; \
 	test "$$free" -gt 0 || { echo 'LITE_MEMORY_BUDGET_EXCEEDED' >&2; exit 1; }
 
-$(LITE_SMDH): $(LITE_CTRU)/default_icon.png mk/lite_3ds.mk | lite-3ds-image
+$(LITE_SMDH): $(LITE_CTRU)/default_icon.png $(LITE_COMPILE_STAMP) mk/lite_3ds.mk | lite-3ds-image
 	@mkdir -p "$(@D)"
 ifeq ($(LITE_TITLE),1)
 	$(LITE_TOOLS)/smdhtool --create "$(LITE_SMDH_TITLE)" 'Single-title Nakagawa Lite' 'Nakagawa Recomp' "$<" "$@"

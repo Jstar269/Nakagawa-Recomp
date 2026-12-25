@@ -9,7 +9,7 @@ from __future__ import annotations
 import argparse
 from collections import Counter
 from collections.abc import Callable, Mapping
-from dataclasses import dataclass
+from dataclasses import dataclass, replace as _dataclass_replace
 import contextlib
 import copy
 import errno
@@ -5261,6 +5261,34 @@ def _n3ds_generated_code(st: Any, build_environment: dict[str, str]) -> tuple[in
     return 0, kept
 
 
+def _n3ds_make_safe_toolchain(toolchain: Any) -> Any:
+    """The same tools by folder names that make can carry, or a refusal that names the folder.
+
+    Make reads a space as the end of a name, and would go on without the library.
+    """
+    import title_codegen_plan
+
+    def named(folder: Path, label: str) -> Path:
+        plain: Path = title_codegen_plan._require_make_safe(
+            title_codegen_plan._plain_name(folder), label)
+        return plain
+
+    return _dataclass_replace(
+        toolchain, devkitpro=named(toolchain.devkitpro, "The devkitPro folder"),
+        sdl3=named(toolchain.sdl3, "The SDL3 folder"))
+
+
+def _n3ds_export_folder(st: Any, needed: int) -> Path:
+    """The folder the export goes to, if it is a real one and ``needed`` bytes fit beside it."""
+    destination = _require_package_directory(
+        st.user_root, n3ds_export.export_root(st.user_root, st.disc_id), "3DS export")
+    needed += n3ds_export.users_own_size(destination)
+    free = shutil.disk_usage(st.user_root).free
+    if needed > free:
+        raise PackageDiskFullError(_package_disk_space_message(needed, free))
+    return destination
+
+
 def _n3ds_work_folder(user_root: Path, disc_id: str) -> Path:
     """The disc's 3DS build folder, by a name that make can carry."""
     import title_codegen_plan
@@ -5278,8 +5306,12 @@ def _run_n3ds_export(st: Any) -> int:
     """Build for 3DS: generate, compile, check the size, then write the folder for the SD card."""
     import title_codegen_plan
 
-    reporter, disc_id, toolchain = st.reporter, st.disc_id, st.n3ds_toolchain
+    reporter, disc_id = st.reporter, st.disc_id
+    toolchain = _n3ds_make_safe_toolchain(st.n3ds_toolchain)
     n3ds_export.require_psp_ram(st.iso_path)
+    # Asked before the long build, and again with the finished files.
+    _n3ds_export_folder(st, Path(st.iso_path).stat().st_size)
+    work = _n3ds_work_folder(st.user_root, disc_id)
     manifest = n3ds_export.title_for_disc(st.manifest, st.metadata.disc_id)
     build_environment = _runtime_build_environment()
     speed = getattr(st.args, "build_speed", None) or _BUILD_SPEED_DEFAULT
@@ -5289,7 +5321,6 @@ def _run_n3ds_export(st: Any) -> int:
         return rc
 
     game = title_codegen_plan._package_game_name(st.manifest, None)
-    work = _n3ds_work_folder(st.user_root, disc_id)
     generated = work / "generated"
     n3ds_export.take_generated_code(stage_dir, generated)
     program = generated / f"{game}_image.bin"
@@ -5318,6 +5349,7 @@ def _run_n3ds_export(st: Any) -> int:
         title_codegen_plan._plain_program(make), toolchain, game=game, work=work,
         manifest=title_file, python=Path(sys.executable).as_posix(), jobs=plan.jobs,
         title=n3ds_export.display_title(st.metadata.title, disc_id),
+        inputs=n3ds_export.input_digest(ROOT, toolchain),
     )
     reporter.report("compile", "START", "Compiling the game for the 3DS")
     _log_build_command(reporter, command)
@@ -5345,12 +5377,8 @@ def _run_n3ds_export(st: Any) -> int:
         fonts=work / "project-font",
         modules=st.module_dir,
     )
-    destination = _require_package_directory(
-        st.user_root, n3ds_export.export_root(st.user_root, disc_id), "3DS export")
-    needed, free = content.size(), shutil.disk_usage(st.user_root).free
-    if needed > free:
-        raise PackageDiskFullError(_package_disk_space_message(needed, free))
-    size = n3ds_export.write_sd_folder(content, destination)
+    destination = _n3ds_export_folder(st, content.size())
+    size = n3ds_export.write_sd_folder(content, destination, _replace_package_folder)
     message = (f"N3DS_EXPORT: {destination / 'sd'} ({size / 1_000_000:.0f} MB): copy the 3ds folder "
                "in it to the top of your console's SD card")
     if not reporter.is_json_stdout:

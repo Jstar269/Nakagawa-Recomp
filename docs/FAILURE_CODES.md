@@ -254,6 +254,7 @@ Do not rename, remove or rewrite modules in the original image.
 | `ENHANCEMENT_UNAVAILABLE` | player | 60 FPS game logic is on for the game, but its enhancement package is missing or not valid. |
 | `N3DS_CODE_WINDOW_EXCEEDED` | route | Build for 3DS: the compiled game is bigger than the 63 MiB a 3DS program can have. No files are written for the SD card. |
 | `N3DS_DISC_UNREADABLE` | route | Build for 3DS: the disc image has no `PARAM.SFO`, or the game's title file names no disc. |
+| `N3DS_EXPORT_FILE_IN_THE_WAY` | route | Build for 3DS: a file or a link in the last export's folder is not from Nakagawa, and the new export cannot take it along to the same place. The last export stays as it was. Move the file the message names, then build again. |
 | `N3DS_EXPORT_STOCK_ONLY` | route | Build for 3DS: an enhanced or Ace build was asked for. A 3DS build makes the unchanged game only. |
 | `N3DS_MEMORY_BUDGET_EXCEEDED` | route | Build for 3DS: the program, the game's memory and the working memory together are more than a New 3DS gives a program. No files are written for the SD card. |
 | `N3DS_PSP_64M_RAM_REQUIRED` | route | Build for 3DS: the game asks for the 64 MB of memory of a later PSP. A 3DS build has room for 32 MB. Refused before anything is compiled. |

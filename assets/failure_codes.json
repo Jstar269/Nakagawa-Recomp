@@ -2017,6 +2017,12 @@
         "route"
       ]
     },
+    "N3DS_EXPORT_FILE_IN_THE_WAY": {
+      "stage": "package",
+      "in": [
+        "route"
+      ]
+    },
     "N3DS_EXPORT_STOCK_ONLY": {
       "stage": "package",
       "in": [
