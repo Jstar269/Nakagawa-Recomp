@@ -2181,12 +2181,12 @@ def scramble_table_row(mac: bytes, offset: int, size: int, flag: int, unk: int) 
     return struct.pack("<8I", *w)
 
 
-class LzrcLiteralWriter:
-    """An LZRC stream of raw characters and the end marker (no matches).
+class LzrcWriter:
+    """An LZRC stream of raw characters, copies and the end marker.
 
-    The inverse of nk_psp_lzrc.c's range decoder for those two symbols: a range
-    encoder that normalises before each bit, as the decoder does, and whose
-    'bit 1' is the lower part of the range.
+    The inverse of nk_psp_lzrc.c's range decoder: a range encoder that
+    normalises before each bit, as the decoder does, and whose 'bit 1' is the
+    lower part of the range.
     """
 
     def __init__(self, lc: int = 5):
@@ -2200,6 +2200,8 @@ class LzrcLiteralWriter:
         self.literal_probs = [[0x80] * 256 for _ in range(8)]
         self.match_probs = [[0x80] * 8 for _ in range(8)]
         self.len_probs = [[0x80] * 31 for _ in range(8)]
+        self.dist_class_probs = [[0x80] * 51 for _ in range(8)]
+        self.dist_probs = [[0x80] * 8 for _ in range(44)]
 
     def _shift_low(self) -> None:
         if (self.low & 0xFFFFFFFF) < 0xFF000000 or (self.low >> 32) != 0:
@@ -2220,18 +2222,62 @@ class LzrcLiteralWriter:
             self.range = (self.range << 8) & 0xFFFFFFFF
             self._shift_low()
 
-    def _bit(self, probs: list, index: int, bit: int) -> None:
+    def _bit(self, probs: list, index: int, bit: int, decay: int = 3, bonus: int = 31) -> None:
         self._normalize()
         prob = probs[index]
         bound = (self.range >> 8) * prob
-        prob -= prob >> 3
+        prob -= prob >> decay
         if bit:
             self.range = bound
-            prob += 31
+            prob += bonus
         else:
             self.low += bound
             self.range -= bound
         probs[index] = prob & 0xFF
+
+    def _number(self, probs: list, base: int, step: int, value: int) -> None:
+        """``value`` below its leading 1: two bits that share a probability, then bits without
+        one, then three with one each. A short number has only the last of these."""
+        width = value.bit_length() - 1
+        for place in range(width - 1, -1, -1):
+            bit = (value >> place) & 1
+            if place < 3:
+                self._bit(probs, base + step * (min(width, 3) - 1 - place), bit)
+            elif width - place <= 2:
+                self._bit(probs, base + step * 3, bit)
+            else:
+                if width - place == 3:
+                    self._normalize()
+                self.range >>= 1
+                if not bit:
+                    self.low += self.range
+
+    def _tree(self, probs: list, base: int, step: int, leaf: int) -> None:
+        """A bit tree from its root, 1, to ``leaf``; node n has its probability at base + n * step."""
+        for place in range(leaf.bit_length() - 2, -1, -1):
+            self._bit(probs, base + step * (leaf >> (place + 1)), (leaf >> place) & 1)
+
+    def match(self, distance: int, length: int, last: int) -> None:
+        """Copy ``length`` bytes (2 to 255) from ``distance`` bytes back; the copy ends in ``last``."""
+        code = length - 1
+        width = code.bit_length() - 1
+        probs = self.match_probs[self.state]
+        self._bit(probs, 0, 1)
+        for step in range(width):
+            self._bit(probs, step + 1, 1)
+        if width < 7:
+            self._bit(probs, width + 1, 0)
+        if width:
+            base = ((width - 1) << 2) + ((self.count << (width - 1)) & 3)
+            self._number(self.len_probs[self.state], base, 1, code)
+        # A copy of two or three bytes reaches back at most 255.
+        base, leaves = (0, 8) if code <= 2 else (7, 44)
+        far = distance.bit_length() - 1
+        self._tree(self.dist_class_probs[width], base, 1, leaves + far)
+        self._number(self.dist_probs[far], 0, 1, distance)
+        self.count += length
+        self.state = 6 + ((self.count + 1) & 1)
+        self.last = last
 
     def literal(self, byte: int) -> None:
         self._bit(self.match_probs[self.state], 0, 0)
@@ -2264,11 +2310,115 @@ class LzrcLiteralWriter:
         return bytes([self.lc]) + bytes(self.out[1:])
 
 
+class KleWriter(LzrcWriter):
+    """A KL4E or KL3E stream after its magic: the inverse of nk_psp_kle.c's decoder.
+
+    The coder is LZRC's. What differs is the header (``shift`` and the starting probability), the
+    first character, which has no flag of its own, the slower flag probabilities, where each
+    probability sits, and how far back a copy may reach.
+    """
+
+    def __init__(self, kl4e: bool, shift: int, start: int):
+        super().__init__()
+        self.header = (start << 3) | shift
+        self.shift = shift
+        prob = 128 - (start << 4)
+        self.literals = [prob] * 2040
+        self.flags = [prob] * 64
+        self.lengths = [prob] * 256
+        self.classes = [prob] * 305
+        self.distances = [prob] * 144
+        self.far_leaves = 32 if kl4e else 16
+
+    def literal(self, byte: int) -> None:
+        if self.count:
+            self._bit(self.flags, self.state, 0, 4, 15)
+            self.state = max(self.state - 1, 0)
+        context = ((((self.count & 7) << 8) | self.last) >> self.shift) & 7
+        self._tree(self.literals, context * 255 - 1, 1, 0x100 | byte)
+        self.last = byte
+        self.count += 1
+
+    def _length(self, code: int) -> int:
+        """The flag, how many bits the length has, and the length: ``code`` is one less."""
+        width = code.bit_length() - 1
+        self._bit(self.flags, self.state, 1, 4, 15)
+        for step in range(width):
+            self._bit(self.flags, self.state + 8 * (step + 1), 1, 4, 15)
+        if width < 7:
+            self._bit(self.flags, self.state + 8 * (width + 1), 0, 4, 15)
+        if width:
+            base = ((width - 1) << 5) | (((self.count & 3) << (width + 2)) & 0x18) | self.state
+            self._number(self.lengths, base, 8, code)
+        return width
+
+    def match(self, distance: int, length: int, last: int) -> None:
+        code = length - 1
+        width = self._length(code)
+        base, leaves = (0, 8) if code <= 2 else (56, self.far_leaves)
+        far = distance.bit_length() - 1
+        # Node n of the tree is 8n - 7 past the table's base for this length.
+        self._tree(self.classes, base + width - 1 - 7 + 1, 8, leaves + far)
+        if far:
+            self._number(self.distances, 8 * (far - 1), 1, distance)
+        self.count += length
+        self.state = 6 + ((self.count - 1) & 1)
+        self.last = last
+
+    def finish(self) -> bytes:
+        self._length(0xFF)
+        for _ in range(5):
+            self._shift_low()
+        return bytes([self.header]) + bytes(self.out[1:])
+
+
 def lzrc_literals(data: bytes) -> bytes:
-    writer = LzrcLiteralWriter()
+    writer = LzrcWriter()
     for byte in data:
         writer.literal(byte)
     return writer.finish()
+
+
+def coded_with_copies(writer: LzrcWriter, farthest: int) -> tuple[bytes, bytes]:
+    """(stream, clear text): characters, then a copy of every length size at every distance size.
+
+    The clear text is worked out here, copy by copy, and never read back from a decoder. Each size
+    (a number's count of bits, 1 to 7 for a length and 0 to ``farthest`` for a distance) is used at
+    its smallest and largest value and at one between them.
+    """
+    state = 5736
+    clear = bytearray()
+
+    def pick(low: int, high: int) -> int:
+        nonlocal state
+        state = (state * 1103515245 + 12345) & 0x7FFFFFFF
+        return low + (state >> 8) % (high - low + 1)
+
+    def literal() -> None:
+        clear.append(pick(0, 255) if pick(0, 3) == 0 else pick(0x61, 0x7A))
+        writer.literal(clear[-1])
+
+    def copy(distance: int, length: int) -> None:
+        for _ in range(length):
+            clear.append(clear[-distance])
+        writer.match(distance, length, clear[-1])
+
+    for _ in range(40):
+        literal()
+    for far in range(farthest + 1):
+        while len(clear) < (2 << far):
+            copy(pick(1, len(clear)), pick(200, 255))
+            literal()
+        for width in range(8):
+            shortest, longest = (1 << width) + 1, min(2 << width, 255)
+            for distance, length in ((1 << far, longest), ((2 << far) - 1, shortest),
+                                     (pick(1 << far, (2 << far) - 1), pick(shortest, longest))):
+                if far > 7:
+                    length = max(length, 4)  # two or three bytes reach back at most 255
+                copy(distance, length)
+                for _ in range(pick(0, 3)):  # the flag and literal contexts differ after a copy
+                    literal()
+    return writer.finish(), bytes(clear)
 
 
 def build_sfo(fields: dict) -> bytes:
@@ -4319,6 +4469,74 @@ int main(int argc, char **argv) {
         out = run_bounded([str(exe), str(stream), str(len(clear) - 1), str(result)],
                           capture_output=True)
         self.assertEqual(out.returncode, 1, out.stdout)
+
+    def test_a_stream_with_copies_decodes_to_its_known_text(self):
+        """Copies of every length and distance size, to 128 KB back, give the exact bytes (#5736)."""
+        for lc in (0, 5):
+            with self.subTest(lc=lc):
+                stream, clear = coded_with_copies(LzrcWriter(lc), 16)
+                self.assertGreater(len(clear), 3 * len(stream))
+                self.assertEqual(self._decode_copies("lzrc", stream, len(clear)), clear)
+
+    def test_kl4e_and_kl3e_streams_with_copies_decode_to_their_known_text(self):
+        """The coded form of both variants, at every alignment of the output (#5736)."""
+        for name, farthest in (("kl4e", 16), ("kl3e", 15)):
+            for shift, start in ((0, 0), (3, 1), (5, 2), (7, 3)):
+                with self.subTest(variant=name, shift=shift, start=start):
+                    stream, clear = coded_with_copies(KleWriter(name == "kl4e", shift, start), farthest)
+                    self.assertGreater(len(clear), 3 * len(stream))
+                    self.assertEqual(self._decode_copies(name, stream, len(clear)), clear)
+
+    def _decode_copies(self, codec: str, stream: bytes, size: int) -> bytes:
+        """``size`` bytes decoded from ``stream`` by the production decoder, or a failed test."""
+        exe = self.tmp / "coded_copies.exe"
+        if not exe.is_file():
+            harness = self.tmp / "coded_copies.c"
+            harness.write_text(r"""
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include "nk_psp_kle.h"
+#include "nk_psp_lzrc.h"
+static unsigned char in[1 << 18], out[(1 << 18) + 8], first[1 << 18];
+int main(int argc, char **argv) {
+    FILE *f;
+    size_t n;
+    int want, at;
+    if (argc != 5) return 2;
+    want = atoi(argv[3]);
+    f = fopen(argv[2], "rb");
+    if (f == NULL || want < 1 || want > (int)sizeof(first)) return 2;
+    n = fread(in, 1, sizeof(in), f);
+    fclose(f);
+    for (at = 0; at < 8; at++) {
+        void *end = NULL;
+        int got;
+        memset(out, 0xA5, sizeof(out));
+        got = strcmp(argv[1], "lzrc") == 0
+            ? nk_psp_lzrc_decompress(out + at, (size_t)want, in, n)
+            : decompress_kle(out + at, want, in, (int)n, &end, strcmp(argv[1], "kl4e") == 0);
+        if (got != want) { printf("decoded %d of %d bytes at offset %d\n", got, want, at); return 1; }
+        if (end != NULL && (unsigned char *)end > in + n) { printf("end past the stream\n"); return 1; }
+        if (at == 0) memcpy(first, out, (size_t)want);
+        else if (memcmp(first, out + at, (size_t)want) != 0) { printf("offset %d differs\n", at); return 1; }
+    }
+    f = fopen(argv[4], "wb");
+    if (f == NULL || fwrite(first, 1, (size_t)want, f) != (size_t)want) return 2;
+    return fclose(f) == 0 ? 0 : 2;
+}
+""", encoding="utf-8")
+            sources = [str(ROOT / "src" / "core" / name) for name in ("nk_psp_lzrc.c", "nk_psp_kle.c")]
+            proc = run_bounded([CC, "-std=c99", "-O2", "-I", str(ROOT / "src" / "core"), str(harness),
+                                *sources, "-o", str(exe)], timeout=COMPILE_TIMEOUT_S,
+                               capture_output=True, text=True)
+            self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+        source, result = self.tmp / "copies.bin", self.tmp / "copies.out"
+        source.write_bytes(stream)
+        out = run_bounded([str(exe), codec, str(source), str(size), str(result)], capture_output=True)
+        self.assertEqual(out.returncode, 0, out.stdout)
+        decoded: bytes = result.read_bytes()
+        return decoded
 
     def test_stored_stream_that_overstates_its_size_fails(self):
         """A stored (plain-text) stream is a 0x80 flag byte, a big-endian length and the
