@@ -81,6 +81,8 @@ typedef struct {
     int fps_cap; /* -1 = PSP scanout pacing, 0 = uncapped host presentation */
     bool fullscreen;
     bool vsync;
+    bool pause_in_background; /* SR_PAUSE_IN_BACKGROUND: the pause menu opens when the player
+                                 goes to another window (#5865) */
     bool developer_mode;    /* exports SR_DEVELOPER_MODE=1: the runtime's developer HUD and pages (#314) */
     int reduce_motion;      /* NK_REDUCE_MOTION_*, exported as SR_REDUCE_MOTION for the overlay */
     int high_contrast_focus; /* NK_HIGH_CONTRAST_FOCUS_*, exported as SR_HIGH_CONTRAST_FOCUS */

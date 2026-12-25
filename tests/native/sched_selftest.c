@@ -7225,6 +7225,14 @@ static void test_pause_s11_refusal_verdicts(void) {
     }
     expect(sched_pause_request(SR_PAUSE_SRC_USER) == SR_PAUSE_REFUSED_NO_PRESENTER,
            "S11 a user request without a presenter is refused");
+    /* The player in another window (#5865) is refused as the player's own request is. */
+    pause_test_set_env(automation[0], "1");
+    expect(sched_pause_request(SR_PAUSE_SRC_FOCUS_LOST) == SR_PAUSE_REFUSED_AUTOMATION,
+           "S11 an automated run refuses the pause for another window");
+    pause_test_set_env(automation[0], NULL);
+    expect(sched_pause_request(SR_PAUSE_SRC_FOCUS_LOST) == SR_PAUSE_REFUSED_NO_PRESENTER &&
+           strcmp(sched_pause_source_name(SR_PAUSE_SRC_FOCUS_LOST), "focus_lost") == 0,
+           "S11 the pause for another window needs a presenter and is named focus_lost");
     expect(strcmp(sched_pause_source_name(SR_PAUSE_SRC_BACKGROUND), "background") == 0,
            "S11 background pause source is named background");
     expect(sched_pause_request(SR_PAUSE_SRC_BACKGROUND) == SR_PAUSE_REFUSED_NO_PRESENTER,
@@ -7690,8 +7698,10 @@ static void test_pause_s17_both_edges_in_one_poll(void) {
         s_alarm_live = 1;
         g_test_body = pause_test_alarm_body;
         if (mode == IN_MENU) {
-            expect(sched_pause_request(SR_PAUSE_SRC_USER) == SR_PAUSE_ACCEPTED,
-                   "S17 the player opens the menu");
+            /* #5865: the menu opens for a player in another window too, the same way. */
+            expect(sched_pause_request(SR_PAUSE_SRC_FOCUS_LOST) == SR_PAUSE_ACCEPTED &&
+                   sched_pause_source() == SR_PAUSE_SRC_FOCUS_LOST,
+                   "S17 the player goes to another window and the menu opens");
             expect(sched_pause_run() == SR_PAUSE_EXIT_RESUME, "S17 the menu hold ends on Resume");
         } else {
             g_test_body = mode == IN_PRESENT ? pause_test_away_in_present

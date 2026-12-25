@@ -217,6 +217,7 @@
     X("SR_PADSTART", "number", "0", "hle_route.c", "Frame number before which the automatic input pulses are held back.") \
     X("SR_PADWIDTH", "number", "4", "hle_route.c", "Width in frames of each automatic pad pulse; 0 or less disables the pulse.") \
     X("SR_PARTITION_TOP", "string", "unset", "hle.c", "Read with SR_HEAP_BASE when initializing the user memory partition bounds.") \
+    X("SR_PAUSE_IN_BACKGROUND", "flag-nonzero", "off", "gpu_sdl3vk/sdl3vk.c", "Nonzero: the pause menu opens once the player is in another window; never in an online session, a driven or recorded run, a hidden window or on Android.") \
     X("SR_PAUSE_SCRIPT", "string", "unset: no pause script", "sched.c", "Pause script of <vcount>:<host_ms>[:user] entries separated by commas; an invalid value exits with an error.") \
     X("SR_PCSAMPLE", "flag-presence", "off", "sched.c", "When set, enables scheduler PC sampling.") \
     X("SR_PERF", "flag-nonzero", "off", "perf.c", "Enables runtime performance counters with stderr reporting; an explicit 0 also keeps CSV/JSON output off.") \

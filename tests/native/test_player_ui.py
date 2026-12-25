@@ -5266,10 +5266,11 @@ class NativePlayerUiTests(unittest.TestCase):
         "launcher_music": str(0x4557), "music_volume_down": str(0x4558),
         "music_volume_up": str(0x4559),
         "save_backups_down": str(0x45BA), "save_backups_up": str(0x45BB),
+        "pause_in_background": str(0x45C9),
     }
-    # From Resolution, Down passes VSync, fullscreen, scaling, Play mode and Auto save backups
-    # before entering the button row at Third-party notices.
-    TO_SETTINGS_BUTTONS = ("KEY_DOWN",) * 6
+    # From Resolution, Down passes VSync, fullscreen, scaling, Play mode, Auto save backups and
+    # Pause in background before entering the button row at Third-party notices.
+    TO_SETTINGS_BUTTONS = ("KEY_DOWN",) * 7
 
     def focus_trail(self, run: dict[str, object]) -> list[str]:
         """The controls the next UI focused, with repeats collapsed."""
@@ -6470,6 +6471,28 @@ class NativePlayerUiTests(unittest.TestCase):
                 assert isinstance(settings, dict)
                 self.assertEqual(settings.get("save_backup_keep"), expected)
 
+    def test_next_ui_settings_pause_in_background_is_saved(self) -> None:
+        """#5865: the row under Auto save backups turns the saved setting on and off again, and
+        shows the value it has."""
+        for initial, expected in ((False, True), (True, False)):
+            with self.subTest(initial=initial):
+                run = self.next_ui_run(
+                    "settings",
+                    ("WAIT_MS=100",) + ("KEY_DOWN",) * 6 + ("KEY_RETURN", "WAIT_MS=100"),
+                    settings={"pause_in_background": initial},
+                )
+                self.assertEqual(self.focus_trail(run)[-1],
+                                 self.SETTINGS_FOCUS["pause_in_background"])
+                settings = run["settings"]
+                assert isinstance(settings, dict)
+                self.assertIs(settings.get("pause_in_background"), expected)
+        still = {"reduce_motion_choice": "on", "nickname_asked": True}
+        off, _ = self.bare_screenshot("settings", {**still, "pause_in_background": False})
+        same, _ = self.bare_screenshot("settings", {**still, "pause_in_background": False})
+        on, _ = self.bare_screenshot("settings", {**still, "pause_in_background": True})
+        self.assertTrue(off == same, "two pictures of the same settings differ")
+        self.assertTrue(off != on, "the row draws the same switch for off and on")
+
     def test_next_ui_settings_changes_are_saved_and_done_returns(self) -> None:
         """#1302: Settings in the next UI runs the same handlers and saves each change."""
         focus = self.SETTINGS_FOCUS
@@ -6818,8 +6841,8 @@ class NativePlayerUiTests(unittest.TestCase):
     ACHIEVEMENTS_MOVED_REASON = "Achievements don't work in this game yet."
     # Settings > Online and developer. Tab goes by the order the hub declares its controls in,
     # whatever the window and text size (the arrows go by position, which Larger text moves):
-    # nineteen stops from Resolution to Online and developer.
-    TO_ONLINE_PAGE = ("WAIT_MS=100", *(("KEY_TAB", "WAIT_MS=40") * 19), "KEY_RETURN",
+    # twenty stops from Resolution to Online and developer.
+    TO_ONLINE_PAGE = ("WAIT_MS=100", *(("KEY_TAB", "WAIT_MS=40") * 20), "KEY_RETURN",
                       "WAIT_MS=100", "WAIT_LAID_OUT=5000")
     OPEN_TITLE = ("WAIT_MS=300", "KEY_RETURN", "WAIT_MS=300")
     # Tab follows declaration order at every text size. Before an Ace package is found,

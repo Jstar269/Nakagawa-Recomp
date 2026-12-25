@@ -13444,6 +13444,8 @@ static void adh_main_fn(CpuState *cpu) {
     adh_delay_until(cpu, t2 + ADH_CREATE_US + ADH_SLACK_US);
     expect(adh_state() == 1u && ADH_AT(s_adh_events - 1u).event == 1,
            "adhocctl: that Create still completes");
+    expect(!sr_hle_net_online_session(),
+           "adhocctl: a group of this console alone, offline, is no online session (#5865)");
     adh_expect_request(cpu, "adhocctl Disconnect from BUSYA", ADH_NID_DISCONNECT, 0u,
                        ADH_DISCONNECT_US, 1u, 1u, 2, 0u);
     const uint64_t t3 = sched_vtime_us();
@@ -14140,13 +14142,17 @@ static void adh_p2_loop_main_fn(CpuState *cpu) {
     uint8_t self_mac[6];
     for (uint32_t i = 0u; i < 6u; i++) self_mac[i] = MEM_R8(ADH_P2_SELF_MAC + i);
 
+    expect(!sr_hle_net_online_session(), "adhoc loopnet: no online session before Init (#5865)");
     expect(adh_init(0x2000u, 0x30u, ADH_ID) == 0u &&
            adh(ADH_NID_ADD_HANDLER, ADH_HANDLER, 0u, 0u) == 0u,
            "adhoc loopnet: AdhocctlInit + AddHandler succeed");
+    expect(sr_hle_net_online_session(), "adhoc loopnet: Init opens the online session (#5865)");
 
     /* Scan for NKLOOP01. */
     expect(adh(ADH_NID_SCAN, 0u, 0u, 0u) == 0u, "adhoc loopnet: Scan starts");
     adh_p2_wait_state(cpu, 0u, 1u);
+    expect(sr_hle_net_online_session(),
+           "adhoc loopnet: a game looking for groups is in an online session (#5865)");
     expect(ADH_AT(0).event == 3 && ADH_AT(0).error == 0u, "adhoc loopnet: SCAN_COMPLETE fired");
     adh_p2_ask_for_menu(cpu, 0, "pauses a game that only looked for rooms");
     MEM_W32(ADH_P2_LEN, 256u);
@@ -14162,6 +14168,7 @@ static void adh_p2_loop_main_fn(CpuState *cpu) {
     expect(adh(0x5e7f79c9u /* Join */, ADH_P2_BUF, 0u, 0u) == 0u,
            "adhoc loopnet: Join starts");
     adh_p2_wait_state(cpu, 1u, 2u);
+    expect(sr_hle_net_online_session(), "adhoc loopnet: a joined game is in the session (#5865)");
     expect(adh_state() == 1u && ADH_AT(1).event == 1, "adhoc loopnet: Join reaches CONNECTED");
     adh_p2_ask_for_menu(cpu, 1, "leaves a game in a room running");
     MEM_W32(ADH_P2_LEN, 512u);
@@ -14377,8 +14384,11 @@ static void adh_p2_loop_main_fn(CpuState *cpu) {
            "adhoc loopnet: AdhocTerm + Disconnect succeed");
     adh_p2_wait_state(cpu, 0u, 3u);
     adh_p2_ask_for_menu(cpu, 0, "pauses a game that left its room");
+    expect(sr_hle_net_online_session(),
+           "adhoc loopnet: a game that left its group is still in its online session (#5865)");
     expect(adh(ADH_NID_TERM, 0u, 0u, 0u) == 0u && net_call(ADH_NID_NET_TERM, 0u, 0u, 0u, 0u, 0u) == 0u,
            "adhoc loopnet: AdhocctlTerm + NetTerm succeed");
+    expect(!sr_hle_net_online_session(), "adhoc loopnet: Term ends the online session (#5865)");
     s_adh_p2_loop_done = 1;
 }
 
@@ -15416,6 +15426,7 @@ static void test_adhoc_online_real_tcp_loopback_e2e(void) {
 static int s_lp_wait_connected;
 static int s_lp_connected;
 static int s_lp_in_room, s_lp_room_ended;   /* sr_net_in_room in the group, and 0 after Term */
+static int s_lp_session_open, s_lp_session_ended;   /* sr_hle_net_online_session before the Create, and 0 after Term */
 static int s_lp_freed_at_term;
 static uint16_t s_lp_ports[2];
 
@@ -15442,10 +15453,12 @@ static void lp_main_fn(CpuState *cpu) {
     for (uint32_t i = 0u; i < 9u; i++) MEM_W8(ADH_ID + 4u + i, (uint8_t)product[i]);
     s_adh_events = 0u;
     s_lp_connected = 0;
+    s_lp_session_open = s_lp_session_ended = 0;
     const bool started = net_call(ADH_NID_NET_INIT, 0x20000u, 0x20u, 0x1000u, 0x20u, 0x1000u) == 0u &&
                          adh(0x0c622081u /* sceWlanGetEtherAddr */, ADH_P2_SELF_MAC, 0u, 0u) == 0u &&
                          adh_init(0x2000u, 0x30u, ADH_ID) == 0u &&
                          adh(ADH_NID_ADD_HANDLER, ADH_HANDLER, 0u, 0u) == 0u &&
+                         ((s_lp_session_open = sr_hle_net_online_session()), true) &&
                          adh(ADH_NID_CREATE, adh_name(0, "LOCALGRP"), 0u, 0u) == 0u;
     if (started && s_lp_wait_connected) adh_p2_wait_state(cpu, 1u, 1u);
     s_lp_connected = started && adh_state() == 1u && s_adh_events >= 1u &&
@@ -15454,6 +15467,7 @@ static void lp_main_fn(CpuState *cpu) {
     (void)adh(ADH_NID_TERM, 0u, 0u, 0u);
     s_lp_room_ended = !sr_net_in_room();
     /* Term ends the session, and the room with it. */
+    s_lp_session_ended = !sr_hle_net_online_session();
     s_lp_freed_at_term = lp_port_free(s_lp_ports[0]) && lp_port_free(s_lp_ports[1]);
     (void)net_call(ADH_NID_NET_TERM, 0u, 0u, 0u, 0u, 0u);
 }
@@ -15520,6 +15534,7 @@ static void test_local_play_host_lifecycle(void) {
     lp_run(NULL, spec, "127.0.0.1/8", 1);
     expect(s_lp_connected, "local play: off, the game's group still completes offline");
     expect(!s_lp_in_room, "local play: a group of this console alone is no room: the menu pauses (#5853)");
+    expect(!s_lp_session_open && s_lp_session_ended, "local play: off, the game is in no online session (#5865)");
     expect(nk_lan_host_listeners_opened() == opened,
            "local play: without SR_ADHOC_ENABLED=1 the host address opens no listener");
     expect(!lp_inbound(watch), "local play: without SR_ADHOC_ENABLED=1 nothing connects");
@@ -15592,6 +15607,8 @@ static void test_local_play_host_lifecycle(void) {
     expect(s_lp_freed_at_term,
            "local play: sceNetAdhocctlTerm stops the host and frees both ports");
     expect(s_lp_in_room && s_lp_room_ended, "local play: a hosting game is in a room until Term (#5853)");
+    expect(s_lp_session_open && s_lp_session_ended,
+           "local play: hosting is an online session before the game's own group, until Term (#5865)");
 #ifdef _WIN32
     WSACleanup();
 #endif

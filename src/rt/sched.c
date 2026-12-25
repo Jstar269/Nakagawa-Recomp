@@ -6331,6 +6331,7 @@ static const char *sched_pause_source_name(SrPauseSource source) {
         case SR_PAUSE_SRC_PAD_LOST: return "pad_lost";
         case SR_PAUSE_SRC_SCRIPT: return "script";
         case SR_PAUSE_SRC_BACKGROUND: return "background";
+        case SR_PAUSE_SRC_FOCUS_LOST: return "focus_lost";
         default: return "unknown";
     }
 }
@@ -6428,7 +6429,7 @@ static SrPauseVerdict sched_pause_latch_request(SrPauseSource source,
                                                 int log_request) {
     if (s_pause_requested || s_pause_active) return SR_PAUSE_ALREADY;
     if (source != SR_PAUSE_SRC_USER && source != SR_PAUSE_SRC_PAD_LOST &&
-        source != SR_PAUSE_SRC_SCRIPT) {
+        source != SR_PAUSE_SRC_SCRIPT && source != SR_PAUSE_SRC_FOCUS_LOST) {
         sched_pause_log_refusal(source, SR_PAUSE_REFUSED_STOPPING);
         return SR_PAUSE_REFUSED_STOPPING;
     }

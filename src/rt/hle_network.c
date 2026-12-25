@@ -862,6 +862,12 @@ static void adhoc_fill_nickname(uint8_t out[128]) {
     }
 }
 
+/* recomp.h. From Init to Term, whatever the group: only the game's ad hoc thread keeps the lobby
+ * login alive, so a game paused between two groups is logged out as idle (nk_adhoc_lan_host.c),
+ * and its data streams can outlive its group. A room this device hosts opens in Init and closes
+ * with the session. */
+int sr_hle_net_online_session(void) { return s_adhocctl.online_active; }
+
 static void adhoc_close_sockets_and_matching(void);
 static void adhoc_detach_transport_slots(void);
 

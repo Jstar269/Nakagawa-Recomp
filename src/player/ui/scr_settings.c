@@ -284,6 +284,14 @@ static void settings_main(NkUi *ui, const PlayerUiSettingsModel *model, float wi
                                PLAYER_UI_ID_SETTINGS_SAVE_BACKUPS_UP, SET_ID_TEXT + 0x13u,
                                PLAYER_UI_SETTINGS_SAVE_BACKUPS_DOWN,
                                PLAYER_UI_SETTINGS_SAVE_BACKUPS_UP, name_width, result);
+            /* At the card's end, so the rows above keep their places. Android pauses a game
+               by itself when the app is left. */
+            if (player_ui_host_is_pc(model->host) &&
+                settings_row(ui, 18u, PLAYER_UI_ID_SETTINGS_PAUSE_IN_BACKGROUND,
+                             NK_UI_STR(SETTINGS_PAUSE_IN_BACKGROUND), NULL,
+                             model->pause_in_background, name_width)) {
+                *result = settings_op(PLAYER_UI_SETTINGS_TOGGLE_PAUSE_IN_BACKGROUND);
+            }
             nk_ui_end_container(ui);
         }
         if (nk_ui_card_begin(ui, SET_ID_LAUNCHER, sizing_fixed(card), sizing_grow(),
@@ -370,8 +378,11 @@ static void settings_main(NkUi *ui, const PlayerUiSettingsModel *model, float wi
             {PLAYER_UI_ID_SETTINGS_SCALING, PLAYER_UI_ID_SETTINGS_UI_SOUNDS},
             {PLAYER_UI_ID_SETTINGS_ACE_OPEN, PLAYER_UI_ID_SETTINGS_CONTROLLER},
             {PLAYER_UI_ID_SETTINGS_SAVE_BACKUPS_UP, PLAYER_UI_ID_SETTINGS_UPDATES},
+            {PLAYER_UI_ID_SETTINGS_PAUSE_IN_BACKGROUND, PLAYER_UI_ID_SETTINGS_LAUNCHER_MUSIC},
         };
-        for (size_t i = 0u; i < sizeof(beside) / sizeof(beside[0]); ++i) {
+        size_t rows = sizeof(beside) / sizeof(beside[0]);
+        if (!player_ui_host_is_pc(model->host)) rows--;   /* the last row is not there */
+        for (size_t i = 0u; i < rows; ++i) {
             nk_ui_focus_beside(ui, beside[i][0], 0u, beside[i][1]);
             nk_ui_focus_beside(ui, beside[i][1], beside[i][0], 0u);
         }

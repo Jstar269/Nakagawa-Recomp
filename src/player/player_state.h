@@ -512,6 +512,9 @@ typedef struct {
     bool fullscreen;
     bool launcher_fullscreen;
     bool vsync;
+    /* A game pauses when the player goes to another window (#5865): "pause_in_background" in
+       settings.json, off by default. Not on Android, where leaving the app pauses already. */
+    bool pause_in_background;
     /* PLAYER_PRESET_*: the graphics preset chosen (#2150), for Enhanced and Ace sessions
        only. Editing a row it sets makes it Custom. */
     int graphics_preset;
@@ -2657,6 +2660,7 @@ bool player_window_fit_to_display(PlayerWindowRect requested,
                                   bool requested_position_valid,
                                   PlayerWindowRect *out);
 void player_app_toggle_vsync(PlayerApp *app);
+void player_app_toggle_pause_in_background(PlayerApp *app);
 /* Settings > Accessibility. Each choice cycles Automatic, On, Off; the interface
  * size cycles Automatic, 100, 125, 150 and 200%; the text size cycles Standard
  * (100%), Large (125%) and Larger (150%). Each change is saved. */

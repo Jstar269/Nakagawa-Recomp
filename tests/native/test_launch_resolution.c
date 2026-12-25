@@ -314,6 +314,7 @@ static int write_launch_environment_probe(void) {
     const char *unrelated = getenv("NK_LAUNCH_TEST_UNRELATED");
     const char *fps = getenv("SR_FPS_CAP");
     const char *vsync = getenv("SR_VSYNC");
+    const char *pause_in_background = getenv("SR_PAUSE_IN_BACKGROUND");
     const char *scale = getenv("SR_RESOLUTION_SCALE");
     const char *present_scaling = getenv("SR_PRESENT_SCALING");
     const char *present_upscale = getenv("SR_PRESENT_UPSCALE");
@@ -444,6 +445,9 @@ static int write_launch_environment_probe(void) {
                      cheats ? cheats : "<unset>",
                      cheats_file ? cheats_file : "<unset>") >= 0;
     if (fprintf(f, "SR_CHEATS_CHOICES=%s\n", cheats_choices ? cheats_choices : "<unset>") < 0) ok = 0;
+    if (fprintf(f, "SR_PAUSE_IN_BACKGROUND=%s\n",
+                pause_in_background ? pause_in_background : "<unset>") < 0)
+        ok = 0;
     if (fprintf(f, "SR_WINDOW_REQUIRED=%s\n", window_required ? window_required : "<unset>") < 0)
         ok = 0;
     if (fclose(f) != 0) ok = 0;
@@ -632,6 +636,11 @@ static void test_no_iso_child_environment(const char *test_executable,
     bool had_reduce_motion;
     char *old_reduce_motion = capture_environment_value("SR_REDUCE_MOTION", &had_reduce_motion);
     set_environment_value("SR_REDUCE_MOTION", "on");
+    /* Nor an inherited Pause in background (#5865). */
+    bool had_pause_in_background;
+    char *old_pause_in_background = capture_environment_value("SR_PAUSE_IN_BACKGROUND",
+                                                              &had_pause_in_background);
+    set_environment_value("SR_PAUSE_IN_BACKGROUND", "1");
     /* Nor an inherited nickname (#2197): the session's, the neutral "Player" that
        nk_launch_prepare_session gives a launch the player did not configure, masks it. */
     bool had_nickname;
@@ -784,6 +793,7 @@ static void test_no_iso_child_environment(const char *test_executable,
     session.config.present_upscale = NK_PRESENT_UPSCALE_FSR1;  /* the setting; authentic still exports off */
     session.config.fps_cap = 30;
     session.config.vsync = false;
+    assert(!session.config.pause_in_background);
     session.config.fullscreen = true;
     session.config.master_volume = 55;
     /* The launcher window is on a second display, to the right of the primary and
@@ -868,6 +878,7 @@ static void test_no_iso_child_environment(const char *test_executable,
        frame cap, vsync, render scale, frame scaling, fullscreen and master volume. */
     assert(strstr(observed, "SR_FPS_CAP=30\n") != NULL);
     assert(strstr(observed, "SR_VSYNC=0\n") != NULL);
+    assert(strstr(observed, "SR_PAUSE_IN_BACKGROUND=0\n") != NULL);   /* off, whatever the parent set */
     assert(strstr(observed, "SR_RESOLUTION_SCALE=2\n") != NULL);
     assert(strstr(observed, "SR_PRESENT_SCALING=integer\n") != NULL);
     /* Authentic: off, though the parent says fsr1 and the setting asks for it. */
@@ -1008,6 +1019,7 @@ static void test_no_iso_child_environment(const char *test_executable,
     }
     /* Cheats turned on name the title's own file under the per-user data directory (#2639). */
     session.config.cheats = true;
+    session.config.pause_in_background = true;
     /* An Ace Mode session exports its line and, with it, the report path. */
     snprintf(session.config.ace_spec, sizeof(session.config.ace_spec),
              "v1;af=8;text=on;readout=off;notice=on;wide=off;smooth=off;sas=off;tess=off;twin=off");
@@ -1037,6 +1049,7 @@ static void test_no_iso_child_environment(const char *test_executable,
     assert(strstr(observed, "SR_EXPERIMENTAL_60HZ=1\n") != NULL);
     assert(strstr(observed, "SR_DEVELOPER_MODE=1\n") != NULL);
     assert(strstr(observed, "SR_REDUCE_MOTION=off\n") != NULL);
+    assert(strstr(observed, "SR_PAUSE_IN_BACKGROUND=1\n") != NULL);
     assert(strstr(observed, "SR_NICKNAME=Kaz \xE3\x83\x8A\n") != NULL);
     assert(strstr(observed, "SR_ADHOC_ENABLED=1\n") != NULL);
     assert(strstr(observed, "SR_ADHOC_SERVER=socom.cc\n") != NULL);
@@ -1903,6 +1916,8 @@ static void test_no_iso_child_environment(const char *test_executable,
     restore_environment_value("SR_EXPERIMENTAL_60HZ", old_60hz, had_60hz);
     restore_environment_value("SR_REDUCE_MOTION", old_reduce_motion, had_reduce_motion);
     free(old_reduce_motion);
+    restore_environment_value("SR_PAUSE_IN_BACKGROUND", old_pause_in_background, had_pause_in_background);
+    free(old_pause_in_background);
     free(old_60hz);
     restore_environment_value("SR_DEVELOPER_MODE", old_developer, had_developer);
     restore_environment_value("SR_NICKNAME", old_nickname, had_nickname);
