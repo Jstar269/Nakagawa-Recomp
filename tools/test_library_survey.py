@@ -13,6 +13,7 @@ import contextlib
 import io
 import os
 from pathlib import Path
+import re
 import shutil
 import struct
 import subprocess
@@ -30,12 +31,14 @@ if str(TOOLS) not in sys.path:
 import boot_gate  # noqa: E402
 import compat_table  # noqa: E402
 import evidence_model  # noqa: E402
+import import_fixtures  # noqa: E402
 import library_regress  # noqa: E402
 import library_survey as survey  # noqa: E402
 
 REFUSED = "HLE: controlled refusal: {} (NID 0x{:08x}) returned 0x80010086; in the works (#341)"
 UNKNOWN = "HLE: unimplemented nid 0x00000007 (sceFooSeven) (thread uid 0x111)"
 UNMODELLED = "UNSUPPORTED_IMPORT: sceFooEight with mode 9 is not measured; the run stops here (#308)"
+UNTRANSLATED = "sr_unimplemented: function 0x{:08x}: SPECIAL funct 0x2e at 0x{:08x}"
 FRAME = "HOST_PRESENT_SUBMITTED f=2 buf=0x04000000 fmt=3 stride=512"
 REJECT = ("  INTERP_REJECT: target=0x08900000 result=NOT_EXECUTABLE fault_pc=0x08900000 "
           "opcode=unavailable/0x00000000 address=0x08900000")
@@ -124,6 +127,28 @@ class GapTests(unittest.TestCase):
         self.assertEqual([gap["name"] for gap in record["gaps"]], names[:survey.TAINT_LIMIT])
         self.assertEqual(record["ended"], "taint_limit")
 
+    def test_a_translation_gap_is_named_without_the_guest_address(self) -> None:
+        """The record keeps the generator's whole reason; the name is what titles have in common."""
+        gap, = read([UNTRANSLATED.format(0x08804000, 0x08804ABC)], 1)["gaps"]
+        self.assertEqual((gap["kind"], gap["name"], gap["guest_pc"], gap["detail"]),
+                         ("translation", "SPECIAL funct 0x2e", "0x08804000",
+                          "SPECIAL funct 0x2e at 0x08804abc"))
+        gap, = read(["sr_unimplemented: function 0x08804000: import stub without NID mapping"], 1)["gaps"]
+        self.assertEqual(gap["name"], "import stub without NID mapping")
+
+    def test_no_reason_of_the_generator_puts_an_address_in_a_name(self) -> None:
+        source = (ROOT / "tools" / "codegen.py").read_text(encoding="utf-8")
+        reasons = [reason for reason in re.findall(r'Unsupported\(\s*f"([^"\n]*)"', source) if ":08x}" in reason]
+        self.assertGreater(len(reasons), 20)
+        for reason in reasons:
+            text = re.sub(r"\{[^{}]*\}", "1", re.sub(r"\{[^{}]*:08x\}", "08804abc", reason))
+            with self.subTest(reason=reason):
+                gap = survey.parse_gap(f"sr_unimplemented: function 0x08804000: {text}")
+                assert gap is not None
+                self.assertEqual(gap.detail, text)
+                self.assertEqual(gap.name, text.replace(" at 0x08804abc", ""))
+                self.assertNotIn("08804abc", gap.name)
+
     def test_the_parsed_lines_are_the_ones_the_runtime_prints(self) -> None:
         hle = (ROOT / "src" / "rt" / "hle.c").read_text(encoding="utf-8")
         recomp = (ROOT / "src" / "rt" / "recomp.c").read_text(encoding="utf-8")
@@ -174,6 +199,40 @@ class RunTests(unittest.TestCase):
             self.run_program([], "print([os.environ.get(k) for k in "
                                  "('SR_BOOT_EVENT_FILE', 'SR_FLIGHT_TRIGGER', 'SR_VIDEO')])")
         self.assertIn("[None, None, 'offscreen']", self.log())
+
+    def test_relative_paths_are_the_callers_and_not_the_out_folders(self) -> None:
+        """The program starts in --out, so its own path and the flight recorder's are made whole."""
+        tool = self.out / "bin" / "python"
+        tool.parent.mkdir()
+        tool.write_text("", encoding="utf-8")
+        seen: list[tuple[str, str]] = []
+
+        def popen(command: list[str], *, env: dict[str, str], **_: object) -> None:
+            seen.append((command[0], env["SR_FLIGHT_OUTPUT"]))
+            raise FileNotFoundError(command[0])
+
+        before = Path.cwd()
+        self.addCleanup(os.chdir, before)
+        os.chdir(self.out)
+        here = Path.cwd()
+        for command in ("./bin/python", "bin/python", str(here / "bin" / "python"), "python"):
+            with self.subTest(command=command), mock.patch.object(survey.subprocess, "Popen", popen), \
+                    self.assertRaises(FileNotFoundError):
+                survey.run_title([command, "-V"], Path("survey"), title="Silver Lantern")
+        whole = str(here / "bin" / "python")
+        self.assertEqual([command for command, _flight in seen], [whole, whole, whole, "python"])
+        self.assertEqual({flight for _command, flight in seen},
+                         {str(here / "survey" / "library-survey-flight.json")})
+
+    @unittest.skipUnless(os.name == "posix", "a script with a #! line is a program on POSIX only")
+    def test_a_program_named_from_the_callers_folder_runs(self) -> None:
+        program = self.out / "game"
+        program.write_text(f"#!/bin/sh\necho '{refused('sceFooOne')[0]}'\n", encoding="utf-8")
+        program.chmod(0o755)
+        self.addCleanup(os.chdir, Path.cwd())
+        os.chdir(self.out)
+        record = survey.run_title(["./game"], Path("survey"), title="Silver Lantern", timeout=30)
+        self.assertEqual([gap["name"] for gap in record["gaps"]], ["sceFooOne"])
 
     def test_a_log_that_would_pass_the_boot_gate_is_refused(self) -> None:
         phases = [f"BOOT_EVENT phase={phase}" for phase in boot_gate.EXPECTED]
@@ -250,6 +309,18 @@ class LibraryTests(unittest.TestCase):
         with self.assertRaises(survey.SurveyError):
             survey.collect({"format": "something-else", "titles": []})
 
+    def test_the_imports_without_a_handler_come_from_the_images(self) -> None:
+        nid = 0x11000001
+        blob = import_fixtures.build_import_elf([("SynthAlpha", [nid, nid + 1, nid + 2])])
+        with tempfile.TemporaryDirectory() as folder:
+            image = Path(folder) / "EBOOT.elf"
+            image.write_bytes(blob)
+            with mock.patch.object(survey.import_stub_census, "handled_nids", return_value=frozenset({nid + 1})), \
+                    mock.patch.object(survey.import_audit, "_corpus_nid_names", return_value={nid: "sceSynthOne"}):
+                found = survey.census_imports([image])
+        self.assertEqual(found, [{"library": "SynthAlpha", "name": "sceSynthOne"},
+                                 {"library": "SynthAlpha", "name": f"nid 0x{nid + 2:08x}"}])
+
     def test_the_table_ranks_by_titles_and_names_none(self) -> None:
         static = [{"library": "sceFoo", "name": "sceFooSeven"}]
         first, second = read([FRAME, *refused("sceFooOne"), UNKNOWN], 7), read([UNKNOWN], 7, "Copper Reed")
@@ -262,6 +333,13 @@ class LibraryTests(unittest.TestCase):
         self.assertIn("never evidence", text)
         for private in ("Silver Lantern", "Copper Reed", "Paper Harbor", "TEST00042", "0x"):
             self.assertNotIn(private, text)
+        # Code that could not be translated is one gap in both titles, wherever each has it.
+        rows = survey.rank([survey.survey([
+            read([UNTRANSLATED.format(0x08804000, 0x08804ABC)], 1),
+            read([UNTRANSLATED.format(0x08900000, 0x08912344)], 1, "Copper Reed")])])
+        text = survey.render(rows, 2)
+        self.assertIn("| 2 | SPECIAL funct 0x2e | translation | 2 | 0 | 0 | clean lead |", text)
+        self.assertNotRegex(text, r"[0-9a-fA-F]{8}")
         tainted_only = survey.render(survey.rank([survey.survey([first])]), 1)
         self.assertIn("| 1 | sceFooSeven | no-handler | 0 | 1 | 1 | TAINTED lead |", tainted_only)
 

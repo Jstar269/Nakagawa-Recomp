@@ -82,6 +82,8 @@ _REFUSAL = re.compile(r"^HLE: controlled refusal: ([A-Za-z_][A-Za-z0-9_]{0,95}) 
 _NO_HANDLER = re.compile(r"^HLE: unimplemented nid (0x[0-9a-f]{8}) \(([A-Za-z_][A-Za-z0-9_.$-]{0,95})\) ")
 _REJECT = re.compile(r"^INTERP_REJECT: target=0x[0-9a-f]{8} result=\S+ fault_pc=(0x[0-9a-f]{8}) ")
 _TRANSLATION = re.compile(r"^sr_unimplemented: function (0x[0-9a-f]{8}): ([ -~]{1,120})$")
+#: Where in the title the generator stopped. It differs per title, so it is no part of a gap's name.
+_REASON_ADDRESS = re.compile(r"(?: at)? 0x[0-9A-Fa-f]{8}\b")
 _ELIDED = re.compile(r"^\[\.\.\. \d+ bytes elided to keep the launch log bounded \.\.\.\]$")
 
 
@@ -96,6 +98,7 @@ class Gap:
     nid: str | None = None
     result: str | None = None
     guest_pc: str | None = None
+    detail: str | None = None    # the generator's whole reason, which can hold a guest address
     frames: int = 0
 
 
@@ -107,7 +110,7 @@ def parse_gap(line: str) -> Gap | None:
     if match := _NO_HANDLER.match(line):
         return Gap(NO_HANDLER, f"nid {match[1]}" if match[2] == "unknown" else match[2], nid=match[1])
     if match := _TRANSLATION.match(line):
-        return Gap(TRANSLATION, match[2], guest_pc=match[1])
+        return Gap(TRANSLATION, _REASON_ADDRESS.sub("", match[2]), guest_pc=match[1], detail=match[2])
     if match := nk_cli._RUNTIME_IMPORT_STOP.fullmatch(line):
         return Gap(UNMODELLED, match[1])
     if name := nk_cli._runtime_refusal(line):
@@ -171,7 +174,8 @@ def title_record(title: str, disc_id: str | None, reader: RunReader | None, ende
     for index, gap in enumerate(gaps):
         rows.append({
             "order": index + 1, "kind": gap.kind, "name": gap.name, "nid": gap.nid,
-            "result": gap.result, "guest_pc": gap.guest_pc, "frames_before": gap.frames,
+            "result": gap.result, "guest_pc": gap.guest_pc, "detail": gap.detail,
+            "frames_before": gap.frames,
             "continued": not (ended == "named_stop" and index == len(gaps) - 1),
             "tainted": index > 0,
         })
@@ -284,6 +288,10 @@ def run_title(command: list[str], out: Path, *, title: str, disc_id: str | None 
               imports: Iterable[dict[str, Any]] = (),
               timeout: float = DEFAULT_TIMEOUT_SECONDS) -> dict[str, Any]:
     """Run one built program to its end, its time limit or its last allowed gap."""
+    # The program starts in `out`, so the paths it is given and is started by are made whole first.
+    out = out.absolute()
+    if os.path.dirname(command[0]):   # a bare name is looked up on PATH
+        command = [str(Path(command[0]).absolute()), *command[1:]]
     out.mkdir(parents=True, exist_ok=True)
     flight = out / "library-survey-flight.json"
     flight.unlink(missing_ok=True)
@@ -425,7 +433,8 @@ def main(argv: list[str] | None = None) -> int:
     one.add_argument("--image", type=Path, action="append", default=[],
                      help="a plain executable or module whose imports to list (repeatable)")
     one.add_argument("--timeout", type=_timeout, default=DEFAULT_TIMEOUT_SECONDS)
-    one.add_argument("command", nargs="+", help="the runtime command, after --")
+    one.add_argument("command", nargs="+", help="the runtime command, after --; it runs in --out, so give its own file "
+                          "arguments as whole paths")
     many = commands.add_parser("collect", help="read the launch logs of a library_build.py run")
     many.add_argument("--out", type=Path, required=True, help="private folder outside the repository")
     many.add_argument("manifest", type=Path)
