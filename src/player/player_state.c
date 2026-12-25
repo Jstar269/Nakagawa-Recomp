@@ -8323,6 +8323,34 @@ const char *player_runtime_stop_feature(const char *boundary) {
     return "a system feature";
 }
 
+bool player_vulkan_missing(NkHostKind host, const char *answer) {
+    return host == NK_HOST_ANDROID && answer && strcmp(answer, "0") == 0;
+}
+
+void player_early_exit_details(NkHostKind host, int exit_code, uint64_t elapsed_ms, char *out,
+                               size_t out_size) {
+    /* Elsewhere a program's own 126 and 127 mean nothing the player knows. */
+    const char *meaning = host != NK_HOST_ANDROID ? ""
+                          : exit_code == 126 ? NK_UI_STR(ERROR_EXIT_FILES_REFUSED)
+                          : exit_code == 127 ? NK_UI_STR(ERROR_EXIT_LIBRARY_NOT_LOADED)
+                                             : "";
+    if (!out || out_size == 0u) return;
+    snprintf(out, out_size, "%s%sExit code %d after %llu ms.", meaning, meaning[0] ? " " : "",
+             exit_code, (unsigned long long)elapsed_ms);
+}
+
+#if defined(NK_PLAYER_STATE_TEST_SEAMS)
+NkHostKind (*g_player_state_test_run_host)(void) = NULL;
+#endif
+
+/* The host whose exit codes a finished run's card reads. */
+static NkHostKind player_run_host(void) {
+#if defined(NK_PLAYER_STATE_TEST_SEAMS)
+    if (g_player_state_test_run_host) return g_player_state_test_run_host();
+#endif
+    return nk_platform_host_kind();
+}
+
 void player_app_set_game_stop_error(PlayerApp *app, const char *code,
                                     const char *boundary, unsigned int issue,
                                     int exit_code, uint64_t elapsed_ms,
@@ -8371,7 +8399,8 @@ void player_app_set_game_stop_error(PlayerApp *app, const char *code,
            gui_window_unavailable_stop). The card says what to check; the cause is in the log,
            whose path the card shows. */
         player_app_set_error(app, code, NK_UI_STR(ERROR_WINDOW_UNAVAILABLE_TITLE),
-                             NK_UI_STR(ERROR_WINDOW_UNAVAILABLE_MESSAGE),
+                             app->vulkan_missing ? NK_UI_STR(ERROR_NO_VULKAN)
+                                                 : NK_UI_STR(ERROR_WINDOW_UNAVAILABLE_MESSAGE),
                              NK_UI_STR(ERROR_BACK_TO_LIBRARY), VIEW_LIBRARY);
         snprintf(app->last_error.boundary_text, sizeof(app->last_error.boundary_text),
                  NK_UI_STR(ERROR_WINDOW_UNAVAILABLE_REASON_FORMAT), where);
@@ -8437,8 +8466,8 @@ void player_app_set_game_stop_error(PlayerApp *app, const char *code,
                              "again. If it keeps happening, use Copy details and include the "
                              "report when you ask for help.",
                              "Back to library", VIEW_LIBRARY);
-        snprintf(app->last_error.details, sizeof(app->last_error.details),
-                 "Exit code %d after %llu ms.", exit_code, (unsigned long long)elapsed_ms);
+        player_early_exit_details(player_run_host(), exit_code, elapsed_ms,
+                                  app->last_error.details, sizeof(app->last_error.details));
     } else if (strcmp(code, "RUNTIME_START_TIMEOUT") == 0) {
         player_app_set_error(app, code, "Game couldn't start",
                              "The game didn't start, so it was stopped. Press Restart game to "
@@ -11005,6 +11034,12 @@ bool player_app_monitor_game_session(PlayerApp *app, uint64_t now_ms) {
        exit 0 after the first frame is a short but successful run (#306).
        window_ready alone is not that: it is written before guest code runs. */
     bool premature_exit = elapsed_ms < 500 && (code != 0 || !app->child_first_frame);
+    /* On Android the title's process says itself that its runtime never ran. It may take longer
+       than 500 ms to say so: the process, its activity and SDL start first (#4872). */
+    if (player_run_host() == NK_HOST_ANDROID && (code == 126 || code == 127) &&
+        !player_session_has_boot_event(app->boot_event_file_path)) {
+        premature_exit = true;
+    }
     bool runtime_failed = premature_exit || code != 0 || has_semantic_stop;
     /* The run failed before its first frame without a stop event: its last diagnostic names why. */
     if (runtime_failed && !app->startup_stop[0] && app->startup_reason[0]) {
@@ -12484,8 +12519,10 @@ void player_app_remove_prerequisites(PlayerApp *app) {
                  "A package build you cancelled has not stopped yet, so it may still be "
                  "using the build tools. Wait a moment, then try again. If it does not "
                  "stop, end process %d in your system's task manager or restart the "
-                 "computer, then remove the build tools.",
-                 app->build_session.process.process_id);
+                 "%s, then remove the build tools.",
+                 app->build_session.process.process_id,
+                 nk_device_is_pc(nk_platform_host_kind(), nk_platform_device_form()) ? "computer"
+                                                                                     : "device");
         player_app_set_error(app, "TOOLS_IN_USE", "Build tools are in use", why,
                              "Back to settings", VIEW_SETTINGS);
         return;
@@ -16049,6 +16086,33 @@ void player_app_disc_picker_failed(PlayerApp *app, const char *reason) {
                                                                      : app->active_view);
 }
 
+void player_app_save_copy_failed(PlayerApp *app, const char *check) {
+    static const struct { const char *check; const char *message; } reasons[] = {
+        {"folder-name", NK_UI_STR(ERROR_SAVE_FOLDER)},
+        {"param-sfo", NK_UI_STR(ERROR_SAVE_NO_PARAM_SFO)},
+        {"too-large", NK_UI_STR(ERROR_SAVE_TOO_LARGE)},
+        {"file-name", NK_UI_STR(ERROR_SAVE_FILE_NAME)},
+        {"changed", NK_UI_STR(ERROR_SAVE_CHANGED)},
+        {"storage", NK_UI_STR(ERROR_SAVE_NO_ROOM)},
+        {"busy", NK_UI_STR(ERROR_SAVE_BUSY)},
+    };
+    const char *message = NK_UI_STR(ERROR_SAVE_UNREADABLE);
+    const char *known = "read";
+    char details[64];
+    if (!app) return;
+    for (size_t i = 0; check && i < sizeof(reasons) / sizeof(reasons[0]); ++i) {
+        if (strcmp(check, reasons[i].check) == 0) {
+            message = reasons[i].message;
+            known = reasons[i].check;
+        }
+    }
+    snprintf(details, sizeof(details), "Failed check: %s.", known);
+    player_app_set_error_with_details(app, "SAVES_ADD_FAILED", NK_UI_STR(ERROR_SAVE_NOT_ADDED),
+                                      message, details, "Back",
+                                      app->active_view == VIEW_ERROR ? VIEW_LIBRARY
+                                                                     : app->active_view);
+}
+
 bool player_pick_reply_begin(PlayerPickReply *reply, unsigned serial) {
     const bool dropped = reply->state != PLAYER_PICK_REPLY_NONE;
     reply->latest = serial;
@@ -16172,6 +16236,7 @@ bool player_android_file_run(const PlayerAndroidFileJob *job, char *error, size_
     PlayerStageImportOptions options = {
         .max_bytes = NK_ANDROID_FILE_MAX_BYTES,
         .expected_bytes = -1,
+        .too_large = NK_UI_STR(ANDROID_FILE_TOO_LARGE),
         .keep_digest = false,
         .lease = NULL,
         .library_path = NULL,
@@ -19254,11 +19319,15 @@ static void psp_font_source_words(const char *folder, char *out, size_t out_size
     }
 }
 
-const char *player_psp_fonts_not_found_text(NkHostKind host) {
+const char *player_psp_fonts_not_found_text(NkHostKind host, NkDeviceForm form) {
     if (host == NK_HOST_ANDROID) {
         return "No PSP fonts were found on this device. Copy the .pgf files from flash0:/font "
                "on your PSP to this device as docs/SETUP.md, \"Copying the fonts from your "
                "PSP\", describes, then pick them with Choose font files.";
+    }
+    if (!nk_device_is_pc(host, form)) {
+        return "No PSP fonts were found on this device's drives. Connect your PSP by USB as "
+               "docs/SETUP.md, \"Copying the fonts from your PSP\", describes, then try again.";
     }
     return "No PSP fonts were found on this PC's drives. Connect your PSP by USB as "
            "docs/SETUP.md, \"Copying the fonts from your PSP\", describes, then try again.";
@@ -19276,7 +19345,8 @@ bool player_app_fonts_import_from_psp_roots(PlayerApp *app, const char *const *r
                           : nk_font_find_psp_folder(folder, sizeof(folder));
     if (found <= 0) {
         snprintf(app->wizard.font_message, sizeof(app->wizard.font_message), "%s",
-                 player_psp_fonts_not_found_text(nk_platform_host_kind()));
+                 player_psp_fonts_not_found_text(nk_platform_host_kind(),
+                                                 nk_platform_device_form()));
         app->wizard.font_message_kind = PLAYER_NOTE_WARNING;
         player_app_refresh_font_status(app);
         return false;

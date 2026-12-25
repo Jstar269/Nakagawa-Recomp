@@ -106,6 +106,9 @@ typedef struct {
     int repeat_device;
     NkUiPadFamily repeat_family;
     bool have_device;
+    /* Set by the owner after nk_ui_input_init: this device has a controller built in (#5109),
+       so with no input used yet and no pad reported the prompts name its buttons. */
+    bool pad_first;
     int last_device;
     NkUiPadFamily last_family;
     bool have_pointer;
@@ -188,7 +191,8 @@ int nk_ui_input_last_device(const NkUiInput *input);
    - the device last used (a key, a click, the wheel, a pad button or stick);
      a pad that connects counts as used, so connecting one switches at once;
    - with no device used yet, or after the last-used pad disconnects: the most
-     recently connected pad still present, else the keyboard and mouse.
+     recently connected pad still present, else the keyboard and mouse (with
+     pad_first, the letter buttons a handheld has built in).
    Pointer motion alone never switches, so a nudged mouse does not override a
    controller. Keyboard and mouse give NK_UI_PROMPT_KEYCAPS; a pad gives its
    family's set (nk_ui_prompt_style_for_family). */

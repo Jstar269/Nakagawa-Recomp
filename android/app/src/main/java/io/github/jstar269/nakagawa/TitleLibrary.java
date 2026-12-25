@@ -17,6 +17,7 @@ import java.util.Arrays;
 import java.util.Collections;
 import java.util.HashSet;
 import java.util.Set;
+import java.util.function.Consumer;
 import java.util.regex.Pattern;
 
 /**
@@ -79,8 +80,12 @@ final class TitleLibrary {
     private TitleLibrary() {
     }
 
-    /** The library named by {@code library}, or null when it may not be loaded. */
-    static Choice resolve(String library, String nativeLibraryDir, String filesDir) {
+    /**
+     * The library named by {@code library}, or null when it may not be loaded. {@code failure}
+     * takes the exception when it could not be looked at.
+     */
+    static Choice resolve(String library, String nativeLibraryDir, String filesDir,
+                          Consumer<Exception> failure) {
         if (library == null || library.isEmpty() || library.indexOf('\0') >= 0) return null;
         try {
             File libDir = real(new File(nativeLibraryDir));
@@ -97,6 +102,7 @@ final class TitleLibrary {
             if (libDir.equals(file.getParentFile())) return bundled(file, libDir);
             return inFolder(file.getPath(), ANY_NAME, filesDir, true) ? new Choice(file.getPath(), "") : null;
         } catch (IOException | SecurityException | InvalidPathException e) {
+            failure.accept(e);
             return null;
         }
     }
@@ -244,9 +250,9 @@ final class TitleLibrary {
      * Records {@code status} in {@code path} as nk_android_title.c does: written to a temporary
      * name, then renamed, so the launcher never reads a partial number. The temporary file is
      * always a new one: a link or file left at its name is removed, never written through.
-     * Returns whether it is recorded.
+     * Returns whether it is recorded; {@code failure} takes the exception that stopped it.
      */
-    static boolean writeStatus(String path, int status) {
+    static boolean writeStatus(String path, int status, Consumer<Exception> failure) {
         try {
             Path temp = Paths.get(path + ".tmp");
             if (Files.isSymbolicLink(temp) || Files.isRegularFile(temp, LinkOption.NOFOLLOW_LINKS)) {
@@ -259,6 +265,7 @@ final class TitleLibrary {
             // Nothing is renamed into place after a failed write: the launcher never reads it.
             return temp.toFile().renameTo(new File(path));
         } catch (IOException | SecurityException | InvalidPathException e) {
+            failure.accept(e);
             return false;
         }
     }

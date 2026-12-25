@@ -2382,7 +2382,7 @@ static int repeat_launch_child_mode(void) {
     if (code_text && *code_text) {
         char *end = NULL;
         long parsed = strtol(code_text, &end, 10);
-        if (!end || *end || parsed < 0 || parsed > 125) return 2;
+        if (!end || *end || parsed < 0 || parsed > 127) return 2;
         exit_code = (int)parsed;
     }
     const char *memstick = getenv("SR_MEMSTICK");
@@ -14931,6 +14931,92 @@ static void test_disc_picker_failure_shows_a_card(void) {
     free(app);
 }
 
+/* #4872: Add a save on Android says which check refused the folder, in its sentence and its details,
+ * and goes back to the screen that asked. A word this player does not know, or none, reads as a save
+ * that could not be read, and is not shown.
+ *
+ * Failing before: one card for every cause (player_app_save_copy_failed did not exist). */
+static void test_save_copy_failure_names_its_check(void) {
+    printf("[PLAYER_STATE_TEST] Subtest: Add a save says which check refused the folder\n");
+    fflush(stdout);
+    static const struct { const char *check; const char *says; const char *known; } cases[] = {
+        {"folder-name", "folder of one save", "folder-name"},
+        {"param-sfo", "no PARAM.SFO", "param-sfo"},
+        {"too-large", "more than Nakagawa can copy", "too-large"},
+        {"file-name", "has a name Nakagawa can't use", "file-name"},
+        {"changed", "wasn't complete", "changed"},
+        {"storage", "free space", "storage"},
+        {"busy", "earlier copy", "busy"},
+        {"read", "couldn't read the whole save", "read"},
+        {"", "couldn't read the whole save", "read"},
+        {"content://someone", "couldn't read the whole save", "read"},
+        {NULL, "couldn't read the whole save", "read"},
+    };
+    PlayerApp *app = (PlayerApp *)calloc(1, sizeof(PlayerApp));
+    assert(app != NULL);
+    for (size_t i = 0u; i < sizeof(cases) / sizeof(cases[0]); ++i) {
+        char details[64];
+        app->active_view = VIEW_LIBRARY;
+        player_app_save_copy_failed(app, cases[i].check);
+        assert(app->active_view == VIEW_ERROR && app->last_error.return_view == VIEW_LIBRARY);
+        assert(strcmp(app->last_error.error_code, "SAVES_ADD_FAILED") == 0);
+        assert(strcmp(app->last_error.title, "Save not added") == 0);
+        assert(strstr(app->last_error.message, cases[i].says) != NULL);
+        snprintf(details, sizeof(details), "Failed check: %s.", cases[i].known);
+        assert(strcmp(app->last_error.details, details) == 0);
+    }
+    free(app);
+}
+
+/* #4872: the exit codes the title's process gives on Android are named in the details; another
+ * system's 126 and 127, and any other code, stay a number.
+ *
+ * Failing before: the details had the number only (player_early_exit_details did not exist). */
+static void test_early_exit_details_name_android_codes(void) {
+    printf("[PLAYER_STATE_TEST] Subtest: an early exit's details name Android's codes\n");
+    fflush(stdout);
+    char out[128];
+    player_early_exit_details(NK_HOST_ANDROID, 126, 300u, out, sizeof(out));
+    assert(strcmp(out, "The game's files were refused. Exit code 126 after 300 ms.") == 0);
+    player_early_exit_details(NK_HOST_ANDROID, 127, 300u, out, sizeof(out));
+    assert(strcmp(out, "The game's library didn't load. Exit code 127 after 300 ms.") == 0);
+    player_early_exit_details(NK_HOST_ANDROID, 1, 300u, out, sizeof(out));
+    assert(strcmp(out, "Exit code 1 after 300 ms.") == 0);
+    player_early_exit_details(NK_HOST_LINUX, 127, 300u, out, sizeof(out));
+    assert(strcmp(out, "Exit code 127 after 300 ms.") == 0);
+}
+
+#if defined(NK_PLAYER_STATE_TEST_SEAMS)
+static NkHostKind g_test_run_host;
+
+static NkHostKind test_run_host(void) { return g_test_run_host; }
+
+/* #4872: the card itself, for a run whose child ended after `elapsed_ms` with `exit_code`. */
+static void check_run_exit_card(PlayerApp *app, NkHostKind host, int exit_code,
+                                const char *boot_phase, uint64_t elapsed_ms, const char *error_code,
+                                const char *title, const char *details) {
+    char code[8];
+    snprintf(code, sizeof(code), "%d", exit_code);
+    memset(&app->last_error, 0, sizeof(app->last_error));
+    app->active_view = VIEW_LIBRARY;
+    set_environment_value("NK_REPEAT_LAUNCH_EXIT_CODE", code);
+    set_environment_value("NK_REPEAT_LAUNCH_BOOT_PHASE", boot_phase);
+    assert(player_app_launch_game(app, 0));
+    app->launch_time_ms = 1000u;
+    assert(nk_launch_wait(&app->launch_session, 10000) == exit_code);
+    g_test_run_host = host;
+    g_player_state_test_run_host = test_run_host;
+    assert(player_app_monitor_game_session(app, 1000u + elapsed_ms));
+    g_player_state_test_run_host = NULL;
+    assert(!app->is_game_running);
+    assert_session_released(&app->launch_session);
+    assert(app->active_view == VIEW_ERROR);
+    assert(strcmp(app->last_error.error_code, error_code) == 0);
+    assert(strcmp(app->last_error.title, title) == 0);
+    assert(strcmp(app->last_error.details, details) == 0);
+}
+#endif /* NK_PLAYER_STATE_TEST_SEAMS */
+
 /* #3781: a stray argument or an unknown option the launcher ignores is named in the Library's
  * notice and the log. A control or bidirectional character in it is shown as '?': an escape
  * sequence cannot recolour the console, and a right-to-left override cannot make "exe.iso" read
@@ -19428,6 +19514,20 @@ static void test_homebrew_stop_cards_name_their_limit(void) {
     assert(strcmp(app->last_error.stop_boundary, "window-unavailable") == 0);
     assert(app->last_error.retry == PLAYER_ERROR_RETRY_RESTART_GAME);
     assert(player_error_offers_report(&app->last_error));
+
+    /* #4872: where Android says it has no Vulkan 1.1 the same stop names that. Only Android's own
+       "no" counts: no answer says nothing, and no other system is asked. */
+    assert(player_vulkan_missing(NK_HOST_ANDROID, "0"));
+    assert(!player_vulkan_missing(NK_HOST_ANDROID, "1"));
+    assert(!player_vulkan_missing(NK_HOST_ANDROID, ""));
+    assert(!player_vulkan_missing(NK_HOST_ANDROID, NULL));
+    assert(!player_vulkan_missing(NK_HOST_LINUX, "0"));
+    app->vulkan_missing = true;
+    player_app_set_game_stop_error(app, "RUNTIME_SEMANTIC_BOUNDARY", "window-unavailable", 0u,
+                                   2, 300u, "ULUS10041", NULL);
+    assert(strcmp(app->last_error.message,
+                  "This device can't run games yet: it needs Vulkan 1.1.") == 0);
+    assert(strcmp(app->last_error.stop_boundary, "window-unavailable") == 0);
     free(app);
 }
 
@@ -20808,12 +20908,15 @@ static void test_setup_text_by_host(void) {
         NkHostKind host = hosts[i];
         PlayerPsnPackage package = {0};
         PlayerPreflightCheck check = {0};
-        ok &= setup_text_matches(host, player_stage_extraction_text(host, NK_ERROR_IO),
+        ok &= setup_text_matches(host, player_stage_extraction_text(host, NK_DEVICE_UNKNOWN, NK_ERROR_IO),
             NK_UI_EN_WIZARD_STORAGE_IO, NK_UI_EN_WIZARD_STORAGE_IO_DEVICE);
-        ok &= setup_text_matches(host, player_stage_extraction_text(host, NK_ERROR_OUT_OF_MEMORY),
+        ok &= setup_text_matches(host, player_stage_extraction_text(host, NK_DEVICE_UNKNOWN, NK_ERROR_OUT_OF_MEMORY),
             "[STAGE_MEMORY] The computer ran out of memory while setting up the game. "
             "Close other programs and try again.",
             "[STAGE_MEMORY] This device ran out of memory during setup. Close other apps and try again.");
+        /* #5109: a handheld is called a device on every system. */
+        ok &= strcmp(player_stage_extraction_text(host, NK_DEVICE_HANDHELD, NK_ERROR_OUT_OF_MEMORY),
+                     NK_UI_EN_WIZARD_MEMORY_DEVICE) == 0;
 
         strcpy(check.code, "RUNTIME_PACKAGE");
         check.status = PREFLIGHT_MISSING;
@@ -29242,7 +29345,22 @@ static void test_content_uri_bounds(void) {
 
     options.max_bytes = 2;
     assert(!test_content_uri_copy(dir, "Too big.iso", &stream, &options, path, sha, error));
-    assert(strstr(error, "supported import limit"));
+    assert(strcmp(error, "That file is over 2 bytes. Nakagawa can't copy files that big. "
+                         "Choose a smaller one.") == 0);
+    /* #4872: a size the provider gives is refused before a byte is read, and the card names the
+       limit from the import's own maximum.
+       Failing before: "larger than the supported import limit", with no number. */
+    static const struct { uint64_t max; const char *limit; } limits[] = {
+        {2ULL << 30, "over 2 GB."}, {64ULL << 20, "over 64 MB."},
+        {1536ULL << 20, "over 1536 MB."}, {2560ULL << 10, "over 2.50 MB."},
+    };
+    for (size_t i = 0; i < sizeof(limits) / sizeof(limits[0]); ++i) {
+        PlayerStageImportOptions known = { .max_bytes = limits[i].max,
+                                           .expected_bytes = (int64_t)limits[i].max + 1 };
+        stream.pos = 0;
+        assert(!test_content_uri_copy(dir, "Known.iso", &stream, &known, path, sha, error));
+        assert(stream.pos == 0 && strstr(error, limits[i].limit) && strstr(error, "Choose a smaller"));
+    }
     stream.pos = stream.len;
     assert(!test_content_uri_copy(dir, "Empty.iso", &stream, &options, path, sha, error));
     assert(strstr(error, "empty"));
@@ -30227,10 +30345,12 @@ static void test_android_file_job(void) {
     assert(!player_android_file_run(&job, error, sizeof(error)));
     assert(error[0] != '\0' && test_android_file_left_over(dest) == 0u);
 
-    /* A file over the size cap is refused before the unpacker is called. */
+    /* A file over the size cap is refused before the unpacker is called. A game's export has one
+       size, so no smaller file is asked for (#4872). */
     memset(&t, 0, sizeof(t));
     t.claim_bytes = (int64_t)NK_ANDROID_FILE_MAX_BYTES + 1;
     assert(!player_android_file_run(&job, error, sizeof(error)));
+    assert(strcmp(error, "This file is too large for the app to read.") == 0);
     assert(t.unpack_calls == 0u && error[0] != '\0' && test_android_file_left_over(dest) == 0u);
 
     /* A job cancelled before it starts copies and unpacks nothing. */
@@ -34148,6 +34268,8 @@ int main(int argc, char **argv) {
     test_library_notices_all_fit();
     test_single_instance_per_data_folder();
     test_disc_picker_failure_shows_a_card();
+    test_save_copy_failure_names_its_check();
+    test_early_exit_details_name_android_codes();
     test_ignored_argument_text_is_shown_visibly();
     test_second_start_says_what_it_did_not_do();
     test_build_identity_matches_the_python_digest();
@@ -36620,16 +36742,21 @@ int main(int argc, char **argv) {
         assert(psp_app->wizard.font_message_kind == PLAYER_NOTE_WARNING);
         /* #4034: Android cannot see a PSP connected by USB, so its words name no PC and no USB
            and send the user to Choose font files; every PC keeps the USB route. */
-        assert(strstr(player_psp_fonts_not_found_text(NK_HOST_ANDROID), "this device") != NULL);
-        assert(strstr(player_psp_fonts_not_found_text(NK_HOST_ANDROID), "Choose font files") !=
+        assert(strstr(player_psp_fonts_not_found_text(NK_HOST_ANDROID, NK_DEVICE_UNKNOWN), "this device") != NULL);
+        assert(strstr(player_psp_fonts_not_found_text(NK_HOST_ANDROID, NK_DEVICE_UNKNOWN), "Choose font files") !=
                NULL);
-        assert(strstr(player_psp_fonts_not_found_text(NK_HOST_ANDROID), "PC") == NULL);
-        assert(strstr(player_psp_fonts_not_found_text(NK_HOST_ANDROID), "USB") == NULL);
-        assert(strstr(player_psp_fonts_not_found_text(NK_HOST_WINDOWS), "by USB") != NULL);
-        assert(strstr(player_psp_fonts_not_found_text(NK_HOST_LINUX), "by USB") != NULL);
-        assert(strstr(player_psp_fonts_not_found_text(NK_HOST_MACOS), "by USB") != NULL);
+        assert(strstr(player_psp_fonts_not_found_text(NK_HOST_ANDROID, NK_DEVICE_UNKNOWN), "PC") == NULL);
+        assert(strstr(player_psp_fonts_not_found_text(NK_HOST_ANDROID, NK_DEVICE_UNKNOWN), "USB") == NULL);
+        assert(strstr(player_psp_fonts_not_found_text(NK_HOST_WINDOWS, NK_DEVICE_UNKNOWN), "by USB") != NULL);
+        assert(strstr(player_psp_fonts_not_found_text(NK_HOST_LINUX, NK_DEVICE_UNKNOWN), "by USB") != NULL);
+        assert(strstr(player_psp_fonts_not_found_text(NK_HOST_MACOS, NK_DEVICE_UNKNOWN), "by USB") != NULL);
+        /* #5109: a handheld still looks for a PSP by USB, but it is not called a PC. */
+        const char *deck = player_psp_fonts_not_found_text(NK_HOST_LINUX, NK_DEVICE_HANDHELD);
+        assert(strstr(deck, "this device's drives") != NULL && strstr(deck, "by USB") != NULL &&
+               strstr(deck, "PC") == NULL);
         assert(strcmp(psp_app->wizard.font_message,
-                      player_psp_fonts_not_found_text(nk_platform_host_kind())) == 0);
+                      player_psp_fonts_not_found_text(nk_platform_host_kind(),
+                                                      nk_platform_device_form())) == 0);
 
         /* The message names the storage and the drive's own name, never the folder's path: a
            Linux mount point such as /media/<user>/<drive> holds the user's name (#1630). */
@@ -41531,6 +41658,29 @@ int main(int argc, char **argv) {
         /* The same seam appending only window_ready is still a premature exit. */
         short_exit_run(rep, "0", "", 0, 8000u, append_window_ready_after_live_read);
         assert(strcmp(rep->last_error.error_code, "RUNTIME_PREMATURE_EXIT") == 0);
+
+        /* #4872: Android's two codes for a title that never ran are a failed start with their
+           meaning in the details, however long its process took to give them.
+           Failing before: from 500 ms on, "Game closed unexpectedly" and the bare number. */
+        static const struct { int code; uint64_t ms; const char *details; } failed_starts[] = {
+            {126, 499u, "The game's files were refused. Exit code 126 after 499 ms."},
+            {126, 900u, "The game's files were refused. Exit code 126 after 900 ms."},
+            {127, 499u, "The game's library didn't load. Exit code 127 after 499 ms."},
+            {127, 500u, "The game's library didn't load. Exit code 127 after 500 ms."},
+            {127, 20000u, "The game's library didn't load. Exit code 127 after 20000 ms."},
+        };
+        for (size_t i = 0u; i < sizeof(failed_starts) / sizeof(failed_starts[0]); ++i) {
+            check_run_exit_card(rep, NK_HOST_ANDROID, failed_starts[i].code, "",
+                                failed_starts[i].ms, "RUNTIME_PREMATURE_EXIT",
+                                "Game couldn't start", failed_starts[i].details);
+        }
+        /* A runtime that ran, another code and another system keep the ordinary card. */
+        check_run_exit_card(rep, NK_HOST_ANDROID, 127, "window_ready", 900u, "RUNTIME_ERROR_EXIT",
+                            "Game closed unexpectedly", "Exit code 127 after 900 ms.");
+        check_run_exit_card(rep, NK_HOST_ANDROID, 1, "", 900u, "RUNTIME_ERROR_EXIT",
+                            "Game closed unexpectedly", "Exit code 1 after 900 ms.");
+        check_run_exit_card(rep, NK_HOST_LINUX, 127, "", 900u, "RUNTIME_ERROR_EXIT",
+                            "Game closed unexpectedly", "Exit code 127 after 900 ms.");
 #endif /* NK_PLAYER_STATE_TEST_SEAMS */
         set_environment_value("NK_REPEAT_LAUNCH_EXIT_CODE", "0");
         set_environment_value("NK_REPEAT_LAUNCH_BOOT_PHASE", "");

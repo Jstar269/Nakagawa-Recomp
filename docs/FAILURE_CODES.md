@@ -352,12 +352,12 @@ Do not rename, remove or rewrite modules in the original image.
 | `PROCESS_SPAWN_FAILED` | player | The game could not be started: a last check before start refused it, or the operating system did not start the process. |
 | `RUNTIME_ARGUMENT_FAILURE` | report | The runtime refused its launch arguments. |
 | `RUNTIME_ELF_REJECTED` | report | The runtime refused the executable's load layout. |
-| `RUNTIME_ERROR_EXIT` | player | The game's process exited with a non-zero code at or after 500 ms, without naming a stop boundary. |
+| `RUNTIME_ERROR_EXIT` | player | The game's process exited with a non-zero code at or after 500 ms, without naming a stop boundary. On Android, exit 126 or 127 without a boot event is `RUNTIME_PREMATURE_EXIT` instead. |
 | `RUNTIME_INPUT_UNAVAILABLE` | report | The runtime could not read a packaged input. |
 | `RUNTIME_NOT_FOUND` | player | Preparing the launch failed. The game program or its settings may be unavailable, or the recorded source image or staged files may no longer be at their saved paths. Read the card and **Copy details** before rebuilding. If this followed a move, keep the old folder and check the saved paths. |
 | `RUNTIME_NO_NEW_FRAMES` | player | The game presented no new frame for a long stretch, and it was stopped from the stall notice. |
 | `RUNTIME_NO_PICTURE` | player | The game kept presenting frames, but every one was dark for a long stretch, and it was stopped from the stall notice. |
-| `RUNTIME_PREMATURE_EXIT` | player | The game's process exited under 500 ms after starting, with a non-zero exit code or before the game presented its first frame, without a named stop boundary. A clean exit 0 after the first frame is a short successful run, not this code. |
+| `RUNTIME_PREMATURE_EXIT` | player | The game's process exited under 500 ms after starting, with a non-zero exit code or before the game presented its first frame, without a named stop boundary. A clean exit 0 after the first frame is a short successful run, not this code. On Android, also exit 126 (the title's files were refused) or 127 (its library did not start) at any time, when the game wrote no boot event. |
 | `RUNTIME_SEMANTIC_BOUNDARY` | report, player | The game reached a feature Nakagawa does not run; the [stop boundary](#stop-boundaries) names it. |
 | `RUNTIME_START_TIMEOUT` | player | The game's process wrote no boot event within the start time limit, so the player stopped it. |
 | `RUNTIME_TRACE_UNAVAILABLE` | report | The runtime could not read a usable reference trace. |

@@ -106,6 +106,7 @@
 #define TITLE_ID_COMPAT_ISSUES TITLE_ID(0x00002Eu)
 #define TITLE_ID_COMPAT_CATEGORY TITLE_ID(0x00002Du)
 #define TITLE_ID_COMPAT_UNKNOWN TITLE_ID(0x00002Bu) /* no test results: one line by PLAY */
+#define TITLE_ID_NO_VULKAN TITLE_ID(0x0000D8u)      /* the device has no Vulkan 1.1: one line by PLAY */
 #define TITLE_ID_REMOVE_ROW TITLE_ID(0x00002Fu)
 #define TITLE_ID_ENH_CARD TITLE_ID(0x000060u)
 #define TITLE_ID_ENH_HEAD TITLE_ID(0x000061u)
@@ -209,8 +210,8 @@ void player_ui_package_action(PlayerUiTitle *title, bool can_build, NkRuntimePac
 static const char *package_state_text(const PlayerUiTitleModel *model) {
     switch (model->title->package_state) {
         case PLAYER_UI_PACKAGE_READY:
-            return player_ui_host_is_pc(model->host) ? NK_UI_STR(TITLE_PACKAGE_READY)
-                                                     : NK_UI_STR(TITLE_PACKAGE_READY_DEVICE);
+            return nk_device_is_pc(model->host, model->form) ? NK_UI_STR(TITLE_PACKAGE_READY)
+                                                             : NK_UI_STR(TITLE_PACKAGE_READY_DEVICE);
         case PLAYER_UI_PACKAGE_CHECKING: return NK_UI_STR(TITLE_PACKAGE_CHECKING);
         case PLAYER_UI_PACKAGE_BUILDING: return NK_UI_STR(TITLE_PACKAGE_BUILDING);
         case PLAYER_UI_PACKAGE_CHECK_FAILED: return NK_UI_STR(TITLE_PACKAGE_CHECK_FAILED);
@@ -1063,6 +1064,12 @@ PlayerUiAction player_ui_screen_title(NkUi *ui,
                     }
                     nk_ui_flow_end(ui, &flow);
                 }
+            }
+            /* Android has no Vulkan 1.1 (#4872): said before a start that can't work. PLAY stays,
+               and a start that fails names it too. */
+            if (model->vulkan_missing) {
+                nk_ui_text_role(ui, TITLE_ID_NO_VULKAN, NK_UI_STR(ERROR_NO_VULKAN),
+                                NK_UI_TYPE_BODY_S, theme->warning);
             }
             /* Nothing is known about this game (#4320): no What to expect card, and one plain
                line under PLAY says so, unless the game is running. */

@@ -1316,6 +1316,22 @@ static void test_device_form(void) {
     CHECK(strcmp(nk_device_form_name(NK_DEVICE_HANDHELD), "handheld") == 0, "strcmp(nk_device_form_name(NK_DEVICE_HANDHELD), \"handheld\") == 0");
     CHECK(strcmp(nk_device_form_name(NK_DEVICE_TV), "TV") == 0, "strcmp(nk_device_form_name(NK_DEVICE_TV), \"TV\") == 0");
     CHECK(strcmp(nk_device_form_name(99), "unknown") == 0, "strcmp(nk_device_form_name(99), \"unknown\") == 0");
+
+    /* The words for the machine: "this PC" only on a desktop, and an unknown form goes by the
+       host alone, as before the form existed. */
+    static const NkHostKind hosts[] = {NK_HOST_WINDOWS, NK_HOST_LINUX, NK_HOST_MACOS,
+                                       NK_HOST_ANDROID, NK_HOST_OTHER_POSIX};
+    for (size_t i = 0; i < sizeof(hosts) / sizeof(hosts[0]); ++i) {
+        const bool pc = hosts[i] != NK_HOST_ANDROID;
+        CHECK(nk_device_is_pc(hosts[i], NK_DEVICE_UNKNOWN) == pc, "an unknown form goes by the host");
+        CHECK(nk_device_is_pc(hosts[i], NK_DEVICE_DESKTOP) == pc, "a desktop is a PC, Android never");
+        CHECK(!nk_device_is_pc(hosts[i], NK_DEVICE_HANDHELD), "a handheld is not called a PC");
+        CHECK(!nk_device_is_pc(hosts[i], NK_DEVICE_PHONE_OR_TABLET), "a phone is not called a PC");
+        CHECK(!nk_device_is_pc(hosts[i], NK_DEVICE_TV), "a TV is not called a PC");
+    }
+    CHECK(strcmp(nk_device_word(NK_HOST_LINUX, NK_DEVICE_DESKTOP), "PC") == 0, "a desktop is a PC");
+    CHECK(strcmp(nk_device_word(NK_HOST_LINUX, NK_DEVICE_HANDHELD), "device") == 0,
+          "a handheld is a device");
 }
 
 int main(void) {
