@@ -1624,16 +1624,12 @@ static void dialog_track(const AceUiFrame *f, const DialogPlan *plan, NkUiVkTrac
     }
 }
 
-/* Whether everything the dialog must show lies inside the image, with `slack` pixels of rounding. */
-static int dialog_in_view(const NkUiDrawList *list, const NkUiVkTrack *track, int width, int height,
-                          int slack) {
+/* Whether the panel of a list or a notice, the one element tracked for it, lies inside the image. */
+static int panel_in_view(const NkUiDrawList *list, const NkUiVkTrack *track, int width, int height) {
     for (uint32_t i = 0; i < list->ncmd; i++) {
         const NkUiDrawCmd *c = &list->cmd[i];
-        int tracked = 0;
-        for (uint32_t k = 0; k < track->required_count; k++) tracked |= track->required[k] == c->element_id;
-        for (uint32_t k = 0; k < track->optional_count; k++) tracked |= track->optional[k] == c->element_id;
-        if (tracked && (c->bounds[0] < -slack || c->bounds[1] < -slack ||
-                        c->bounds[2] > width + slack || c->bounds[3] > height + slack))
+        if (c->element_id == track->required[0] &&
+            (c->bounds[0] < 0 || c->bounds[1] < 0 || c->bounds[2] > width || c->bounds[3] > height))
             return 0;
     }
     return 1;
@@ -1722,7 +1718,7 @@ int ace_ui_record(AceUi *ui, const AceUiTarget *t, const AceUiFrame *f,
         /* With both labels drawn the display and its fonts work, so what a question lacks is its
          * own. Without them, or with nothing drawn, nothing shows that a later one would do better. */
         dialog->lines = plan.lines;
-        if (labels && (!plan.whole || !dialog_in_view(list, &track, frame.pixel_w, frame.pixel_h, 1)))
+        if (labels && !plan.whole)
             dialog->result = DIALOG_UI_NO_ROOM;
         else if (result.tracked)
             dialog->result = DIALOG_UI_DRAWN;
@@ -1730,7 +1726,7 @@ int ace_ui_record(AceUi *ui, const AceUiTarget *t, const AceUiFrame *f,
             dialog->result = DIALOG_UI_NO_GLYPH;
         /* A list's or a notice's panel that reaches past the window lost an edge there: the
          * window is too small for this one, and the display works. */
-        else if (!labels && result.any && !dialog_in_view(list, &track, frame.pixel_w, frame.pixel_h, 0))
+        else if (!labels && result.any && !panel_in_view(list, &track, frame.pixel_w, frame.pixel_h))
             dialog->result = DIALOG_UI_NO_ROOM;
     }
     if (notice_drawn) *notice_drawn = track_notice && result.tracked;
