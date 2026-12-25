@@ -1398,21 +1398,19 @@ static void expect(int ok, const char *scenario, const char *what) {
 
 /* ---- Black specular terms (#1296) ----
  *
- * light_vertex skips the power of a specular term where, in each channel, the light's or the
- * material's specular colour is zero, so the term adds +0, but only for ndh <= 1, where the power is
- * finite. One lit triangle per case through the production T&L, its lit vertex colours read at
- * a backend stand-in: a red-only, a green-only and a blue-only material specular (the skip must
- * test every channel), the specular colour from the vertex (MATERIALUPDATE bit 2) over a black
- * register, a black material specular beside a lit diffuse colour, and a black specular term
- * whose power is infinite. Two cases also read g_ge_specular_skips, the power calls avoided (the
- * output alone cannot show a skip that never happens): light 0 with a black specular beside light
- * 1 with a white one, where each vertex avoids light 0's power call and makes light 1's (3), and
- * a black material at coefficients 0 and -1, where no path calls a power, so none is avoided (0). The
- * infinite normal is (t, 0, t) with t = (1 + 2^-10) * 2^-72: t * t rounds in the
- * subnormal range, the normalized normal comes out longer than 1, and against light (1, 0, 0)
- * ndh is about 1.001, so a 2^100 coefficient makes the power infinite, the term 0 * inf NaN
- * and the vertex non-finite: the triangle must stay dropped. ge-specular-skip-mutants requires
- * each SR_GE_SPECULAR_SKIP_MUTANT to fail here with its own message. */
+ * light_vertex skips the half vector and power of a specular term where, in each channel, the
+ * light's or the material's specular colour is zero, so the term adds +0. One lit triangle per
+ * case through the production T&L, its lit vertex colours read at a backend stand-in: a red-only,
+ * a green-only and a blue-only material specular (the skip must test every channel), the specular
+ * colour from the vertex (MATERIALUPDATE bit 2) over a black register, and a black material
+ * specular beside a lit diffuse colour. One case also reads g_ge_specular_skips, the terms skipped
+ * (the output alone cannot show a skip that never happens): light 0 with a black specular beside
+ * light 1 with a white one, where each vertex skips light 0's term and computes light 1's (3).
+ * Last, a power that would be infinite: the normal (t, 0, t) with t = (1 + 2^-10) * 2^-72 has t * t
+ * rounding in the subnormal range, so the normalized normal comes out longer than 1 and N.H is
+ * about 1.001 against light (1, 0, 0); a 2^100 exponent must still give 1, as every power
+ * at or above 1 does (ge_light_pow). ge-specular-skip-mutants requires each
+ * SR_GE_SPECULAR_SKIP_MUTANT to fail here with its own message. */
 #define LIST_SPECULAR  0x08140000u
 #define SPECULAR_VERTS 0x08148000u
 
@@ -1428,9 +1426,8 @@ typedef struct {
     const char *name;
     uint32_t mat_update, mat_diffuse, mat_specular, light_specular, vertex_color;
     float normal[3], light[3], coef;
-    int drawn;          /* 0: the triangle must be dropped as non-finite */
-    int r, g, b;        /* the lit colour of every vertex when drawn */
-    int skips;          /* the power calls the draw must avoid, or -1: not checked */
+    int r, g, b;        /* the lit colour of every vertex */
+    int skips;          /* the terms the draw must skip, or -1: not checked */
     int light1;         /* 1: light 1 on too, directional along +z, specular light1_specular */
     uint32_t light1_specular;
 } SpecCase;
@@ -1450,7 +1447,7 @@ static void spec_run(const SpecCase *k) {
     W(0x92, 0); W(0x93, 0); W(0x94, k->light1_specular);
     W(0x53, k->mat_update);
     W(0x54, 0);                                        /* emissive */
-    W(0x56, k->mat_diffuse);                           /* also sets the ambient register */
+    W(0x56, k->mat_diffuse);
     W(0x55, 0);                                        /* ambient */
     W(0x57, k->mat_specular);
     W(0x58, 0xFF);                                     /* material alpha */
@@ -1483,10 +1480,6 @@ static void spec_run(const SpecCase *k) {
     expect(ge_run_list(LIST_SPECULAR, 0) == 0, scenario, "list did not reach END");
     ge_set_gpu_hooks(NULL);
     s_scenarios++;
-    if (!k->drawn) {
-        expect(s_spec_tris == 0u, scenario, "a vertex whose specular power is infinite was drawn");
-        return;
-    }
     if (s_spec_tris != 1u) {
         expect(0, scenario, "the lit triangle did not reach the backend once");
         return;
@@ -1502,10 +1495,9 @@ static void spec_run(const SpecCase *k) {
     }
     expect(!bad, scenario, "a lit colour is not the specular term's");
     if (k->skips >= 0 && g_ge_specular_skips - skips_before != (unsigned long)k->skips) {
-        fprintf(stderr, "specular_skip[%s]: %lu specular powers skipped, want %d\n", k->name,
+        fprintf(stderr, "specular_skip[%s]: %lu specular terms skipped, want %d\n", k->name,
                 g_ge_specular_skips - skips_before, k->skips);
-        expect(0, scenario, k->skips > 0 ? "a black specular term's power was computed"
-                                         : "a power call no path makes was counted as avoided");
+        expect(0, scenario, "a black specular term's power was computed");
     }
 }
 
@@ -1513,25 +1505,514 @@ static void test_ge_specular_skip(void) {
     const float t = ldexpf(1.0f + ldexpf(1.0f, -10), -72);
     const SpecCase cases[] = {
         { "red-material", 0u, 0x000000u, 0x0000FFu, 0xFFFFFFu, 0xFFFFFFFFu,
-          { 0.0f, 0.0f, 1.0f }, { 0.0f, 0.0f, 1.0f }, 1.0f, 1, 255, 0, 0, -1, 0, 0u },
+          { 0.0f, 0.0f, 1.0f }, { 0.0f, 0.0f, 1.0f }, 1.0f, 255, 0, 0, -1, 0, 0u },
         { "green-material", 0u, 0x000000u, 0x00FF00u, 0xFFFFFFu, 0xFFFFFFFFu,
-          { 0.0f, 0.0f, 1.0f }, { 0.0f, 0.0f, 1.0f }, 1.0f, 1, 0, 255, 0, -1, 0, 0u },
+          { 0.0f, 0.0f, 1.0f }, { 0.0f, 0.0f, 1.0f }, 1.0f, 0, 255, 0, -1, 0, 0u },
         { "blue-material", 0u, 0x000000u, 0xFF0000u, 0xFFFFFFu, 0xFFFFFFFFu,
-          { 0.0f, 0.0f, 1.0f }, { 0.0f, 0.0f, 1.0f }, 1.0f, 1, 0, 0, 255, -1, 0, 0u },
+          { 0.0f, 0.0f, 1.0f }, { 0.0f, 0.0f, 1.0f }, 1.0f, 0, 0, 255, -1, 0, 0u },
         { "vertex-colour", 4u, 0x000000u, 0x000000u, 0xFFFFFFu, 0xFFFFFFFFu,
-          { 0.0f, 0.0f, 1.0f }, { 0.0f, 0.0f, 1.0f }, 1.0f, 1, 255, 255, 255, -1, 0, 0u },
+          { 0.0f, 0.0f, 1.0f }, { 0.0f, 0.0f, 1.0f }, 1.0f, 255, 255, 255, -1, 0, 0u },
         { "black-material", 0u, 0x000080u, 0x000000u, 0xFFFFFFu, 0xFFFFFFFFu,
-          { 0.0f, 0.0f, 1.0f }, { 0.0f, 0.0f, 1.0f }, 1.0f, 1, 128, 0, 0, -1, 0, 0u },
+          { 0.0f, 0.0f, 1.0f }, { 0.0f, 0.0f, 1.0f }, 1.0f, 128, 0, 0, -1, 0, 0u },
         { "mixed-lights", 0u, 0x000000u, 0xFFFFFFu, 0x000000u, 0xFFFFFFFFu,
-          { 0.0f, 0.0f, 1.0f }, { 0.0f, 0.0f, 1.0f }, 1.0f, 1, 255, 255, 255, 3, 1, 0xFFFFFFu },
-        { "black-material-coef0", 0u, 0x000080u, 0x000000u, 0xFFFFFFu, 0xFFFFFFFFu,
-          { 0.0f, 0.0f, 1.0f }, { 0.0f, 0.0f, 1.0f }, 0.0f, 1, 128, 0, 0, 0, 0, 0u },
-        { "black-material-coef-negative", 0u, 0x000080u, 0x000000u, 0xFFFFFFu, 0xFFFFFFFFu,
-          { 0.0f, 0.0f, 1.0f }, { 0.0f, 0.0f, 1.0f }, -1.0f, 1, 128, 0, 0, 0, 0, 0u },
-        { "infinite-power", 0u, 0x000080u, 0x000000u, 0xFFFFFFu, 0xFFFFFFFFu,
-          { t, 0.0f, t }, { 1.0f, 0.0f, 0.0f }, ldexpf(1.0f, 100), 0, 0, 0, 0, -1, 0, 0u },
+          { 0.0f, 0.0f, 1.0f }, { 0.0f, 0.0f, 1.0f }, 1.0f, 255, 255, 255, 3, 1, 0xFFFFFFu },
+        { "infinite-power", 0u, 0x000000u, 0xFFFFFFu, 0xFFFFFFu, 0xFFFFFFFFu,
+          { t, 0.0f, t }, { 1.0f, 0.0f, 0.0f }, ldexpf(1.0f, 100), 255, 255, 255, -1, 0, 0u },
     };
     for (size_t i = 0; i < sizeof cases / sizeof cases[0]; i++) spec_run(&cases[i]);
+}
+
+/* ---- Lighting against PSP recordings ----
+ *
+ * One lit triangle per cell through the production T&L, read at the backend stand-in. light_draw
+ * writes the common state, then the cell's own command words, then a triangle whose vertices share
+ * one normal and, when `color` is given, one 8888 colour. */
+#define LIST_LIGHT  0x08150000u
+#define LIGHT_VERTS 0x08158000u
+#define LIGHT_WORDS 24
+#define LIST_HIGHLIGHT  0x08160000u
+#define HIGHLIGHT_VERTS 0x08168000u
+#define HIGHLIGHT_TEX   0x08170000u
+
+static int light_draw(const char *scenario, const uint32_t *words, int n, const float normal[3],
+                      const uint32_t *color) {
+    s_pc = LIST_LIGHT;
+    emit_setup();
+    W(0x1D, 0);                                        /* no culling */
+    W(0x50, 1);                                        /* gouraud */
+    W(0x17, 1);                                        /* LIGHTINGENABLE */
+    W(0x18, 0); W(0x19, 0); W(0x1A, 0); W(0x1B, 0);
+    W(0x53, 0);                                        /* MATERIALUPDATE */
+    for (uint32_t cmd = 0x54; cmd <= 0x57; cmd++) W(cmd, 0);
+    W(0x58, 0xFF); W(0x5B, f24(1.0f));
+    W(0xC0, 0);                                        /* texture map mode 0 */
+    W(0x5C, 0); W(0x5D, 0xFF); W(0x5E, 0);
+    W(0x5F, 0);                                        /* light 0 directional along +z */
+    W(0x63, f24(0.0f)); W(0x64, f24(0.0f)); W(0x65, f24(1.0f));
+    W(0x7B, f24(1.0f)); W(0x7C, 0); W(0x7D, 0);
+    W(0x8F, 0); W(0x90, 0); W(0x91, 0);
+    W(0x1E, 0);
+    for (int i = 0; i < n; i++)
+        if (words[i]) W(words[i] >> 24, words[i] & 0xFFFFFFu);
+    W(0x12, color ? VT_TRANSFORM : VT_TRANSFORM & ~(7u << 2));
+    static const float pos[3][2] = { { -1.0f, -1.0f }, { 1.0f, -1.0f }, { 0.0f, 1.0f } };
+    uint32_t at = LIGHT_VERTS;
+    for (int i = 0; i < 3; i++) {
+        const float p[3] = { pos[i][0], pos[i][1], FRONT };
+        if (color) { memcpy(SR_HOST(at), color, 4); at += 4u; }
+        memcpy(SR_HOST(at), normal, 12); at += 12u;
+        memcpy(SR_HOST(at), p, 12); at += 12u;
+    }
+    prim(3, 3, LIGHT_VERTS);
+    W(0x17, 0);
+    W(0x0F, 0);                                        /* FINISH */
+    W(0x0C, 0);                                        /* END */
+
+    GeGpuHooks hooks;
+    memset(&hooks, 0, sizeof hooks);
+    hooks.tri = spec_tri;
+    hooks.flush = hook_flush;
+    hooks.vram_dirty = hook_vram_dirty;
+    s_spec_tris = 0;
+    ge_set_gpu_hooks(&hooks);
+    expect(ge_run_list(LIST_LIGHT, 0) == 0, scenario, "list did not reach END");
+    ge_set_gpu_hooks(NULL);
+    s_scenarios++;
+    if (s_spec_tris == 1u) return 1;
+    expect(0, scenario, "the triangle did not reach the backend once");
+    return 0;
+}
+
+/* The material's ambient and diffuse colours are two registers, in whichever order they are set, and
+ * MATERIALUPDATE does nothing for a vertex without a colour. MEASURED on a PSP-3000 (#5669, the
+ * probe's ma-* cells; colours below are GE words, 0xBBGGRR). */
+static void test_ge_material_colours(void) {
+    static const float front[3] = { 0.0f, 0.0f, 1.0f };
+    static const uint32_t vertex = 0xFF4080C0u;
+    static const struct { const char *name; uint32_t w[LIGHT_WORDS]; int color; int r, g, b; } cells[] = {
+        { "ambient-diffuse-lit", { 0x5CFFFFFFu, 0x550000FFu, 0x5600FF00u }, 0, 0xFF, 0, 0 },
+        { "diffuse-ambient-lit", { 0x5CFFFFFFu, 0x5600FF00u, 0x550000FFu }, 0, 0xFF, 0, 0 },
+        { "ambient-diffuse-unlit", { 0x17000000u, 0x550000FFu, 0x5600FF00u }, 0, 0xFF, 0, 0 },
+        { "diffuse-ambient-unlit", { 0x17000000u, 0x5600FF00u, 0x550000FFu }, 0, 0xFF, 0, 0 },
+        { "update-without-colour", { 0x53000007u, 0x5C404040u, 0x550000FFu, 0x5600FF00u, 0x18000001u,
+                                     0x90FFFFFFu }, 0, 0x40, 0xFF, 0 },
+        { "update-with-colour", { 0x53000007u, 0x5C404040u, 0x550000FFu, 0x5600FF00u, 0x18000001u,
+                                  0x90FFFFFFu }, 1, 0xF0, 0xA0, 0x50 },
+    };
+    for (size_t i = 0; i < sizeof cells / sizeof cells[0]; i++) {
+        char scenario[64];
+        snprintf(scenario, sizeof scenario, "material[%s]", cells[i].name);
+        if (!light_draw(scenario, cells[i].w, LIGHT_WORDS, front, cells[i].color ? &vertex : NULL)) continue;
+        const GeVtx *v = &s_spec_vtx[0];
+        if (v->r != cells[i].r || v->g != cells[i].g || v->b != cells[i].b) {
+            fprintf(stderr, "%s: %02x%02x%02x, a PSP gives %02x%02x%02x\n", scenario, (unsigned)v->r,
+                    (unsigned)v->g, (unsigned)v->b, (unsigned)cells[i].r, (unsigned)cells[i].g, (unsigned)cells[i].b);
+            expect(0, scenario, "the colour is not the PSP's");
+        }
+    }
+}
+
+/* A camera turned by `deg` about y, as the recordings below turn it. Only the view matrix: the
+ * stand-in reads lit vertices, so where they land does not matter. */
+static int light_words_view(uint32_t *w, int deg) {
+    const float a = (float)deg * (3.14159265f / 180.0f), c = cosf(a), s = sinf(a);
+    const float view[12] = { c, 0, -s, 0, 1, 0, s, 0, c, 0, 0, 0 };
+    int n = 0;
+    w[n++] = 0x3C000000u;
+    for (int i = 0; i < 12; i++) w[n++] = (0x3Du << 24) | f24(view[i]);
+    return n;
+}
+
+/* Highlights and powered diffuse light as a PSP computes them (#5687): every cell of the public
+ * recording pspautotests gpu/lighting/specular (tests at revision 49ed32cd, normals (nx, 0, nz)),
+ * which prints each value as a step of four. */
+static void test_ge_specular_recording(void) {
+    static const struct { float e; int comp, slanted, view_deg; float nx, nz; int lo; } cells[] = {
+        { 1.0f, 1, 0, 0, 0.31936815f, 0.9476307f, 240 },
+        { 1.0f, 1, 0, 0, 0.49396285f, 0.86948299f, 220 },
+        { 1.0f, 1, 0, 0, 0.64987391f, 0.76004201f, 192 },
+        { 2.0f, 1, 0, 0, 0.31118634f, 0.95034891f, 228 },
+        { 2.0f, 1, 0, 0, 0.48907378f, 0.87224239f, 188 },
+        { 2.0f, 1, 0, 0, 0.64666802f, 0.76277161f, 132 },
+        { 4.0f, 1, 0, 0, 0.29552022f, 0.95533651f, 208 },
+        { 4.0f, 1, 0, 0, 0.47960147f, 0.87748641f, 128 },
+        { 4.0f, 1, 0, 0, 0.64666802f, 0.76277161f, 68 },
+        { 8.0f, 1, 0, 0, 0.29858342f, 0.95438355f, 160 },
+        { 8.0f, 1, 0, 0, 0.47960147f, 0.87748641f, 64 },
+        { 8.0f, 1, 0, 0, 0.64987391f, 0.76004201f, 16 },
+        { 16.0f, 1, 0, 0, 0.29858342f, 0.95438355f, 96 },
+        { 16.0f, 1, 0, 0, 0.49396285f, 0.86948299f, 12 },
+        { 16.0f, 1, 0, 0, 0.64421767f, 0.76484221f, 0 },
+        { 5.1f, 1, 0, 0, 0.29628628f, 0.95509917f, 196 },
+        { 5.1f, 1, 0, 0, 0.47942555f, 0.87758255f, 112 },
+        { 5.1f, 1, 0, 0, 0.65215683f, 0.75808406f, 48 },
+        { 0.3f, 1, 0, 0, 0.3703618f, 0.92888761f, 248 },
+        { 0.3f, 1, 0, 0, 0.48188704f, 0.87623334f, 244 },
+        { 0.3f, 1, 0, 0, 0.64421767f, 0.76484221f, 236 },
+        { 4.0f, 1, 1, 0, -0.29552022f, 0.95533651f, 72 },
+        { 4.0f, 1, 1, 0, 0.10322432f, 0.99465811f, 212 },
+        { 4.0f, 1, 1, 0, 0.47942555f, 0.87758255f, 248 },
+        { 4.0f, 1, 1, 0, 0.84492022f, 0.53489232f, 96 },
+        { 4.0f, 1, 1, 0, -0.80000001f, 0.60000002f, 0 },
+        { 4.0f, 1, 0, 30, -0.56464249f, 0.82533562f, 196 },
+        { 4.0f, 1, 0, 30, 0.0094234198f, 0.99995559f, 216 },
+        { 4.0f, 1, 0, 30, 0.3050825f, 0.95232594f, 108 },
+        { 4.0f, 2, 1, 0, 0.2080922f, 0.97810924f, 108 },
+        { 4.0f, 2, 1, 0, 0.47942555f, 0.87758255f, 212 },
+        { 4.0f, 2, 1, 0, 0.89120734f, 0.45359612f, 204 },
+    };
+    for (size_t i = 0; i < sizeof cells / sizeof cells[0]; i++) {
+        const float l = cells[i].slanted ? 0.70710677f : 0.0f;
+        const float normal[3] = { cells[i].nx, 0.0f, cells[i].nz };
+        uint32_t w[32];
+        int n = light_words_view(w, cells[i].view_deg);
+        w[n++] = 0x56FFFFFFu; w[n++] = 0x57FFFFFFu;
+        w[n++] = (0x5Bu << 24) | f24(cells[i].e);
+        w[n++] = 0x18000001u;
+        w[n++] = 0x5F000000u | (uint32_t)cells[i].comp;
+        w[n++] = (0x63u << 24) | f24(l);
+        w[n++] = (0x65u << 24) | f24(cells[i].slanted ? l : 1.0f);
+        w[n++] = cells[i].comp == 2 ? 0x90FFFFFFu : 0x91FFFFFFu;
+        char scenario[64];
+        snprintf(scenario, sizeof scenario, "specular_recording[%u]", (unsigned)i);
+        if (!light_draw(scenario, w, n, normal, NULL)) continue;
+        const GeVtx *v = &s_spec_vtx[0];
+        if (v->r < cells[i].lo || v->r > cells[i].lo + 3 || v->g != v->r || v->b != v->r) {
+            fprintf(stderr, "%s: e=%g view=%d N=(%.3f, 0, %.3f): %d, a PSP gives %d to %d\n", scenario,
+                    (double)cells[i].e, cells[i].view_deg, (double)normal[0], (double)normal[2], v->r, cells[i].lo,
+                    cells[i].lo + 3);
+            expect(0, scenario, "the highlight is not the PSP's");
+        }
+    }
+    /* The power itself where the recording does not reach. */
+    expect(ge_light_pow_for_test(0.0f, 0.0f) == 1.0f && ge_light_pow_for_test(-1.0f, 0.0f) == 1.0f &&
+               ge_light_pow_for_test(0.0f, 2.0f) == 0.0f && ge_light_pow_for_test(0.5f, -1.0f) == 1.0f &&
+               ge_light_pow_for_test(0.5f, 0x1p64f) == 0.0f && ge_light_pow_for_test(1.0f, 0x1p64f) == 1.0f &&
+               ge_light_pow_for_test(0.75f, 2.0f) == 0.5f,
+           "specular_recording", "the power's edges are not the PSP's");
+    /* The exponent's cut to 4 mantissa bits, which the recording's source states and none of its
+     * values shows: 17.9 acts as 17, so N.H = 0.96 gives 105 where an uncut 17.9 gives 100. */
+    const float normal[3] = { 0.28f, 0.0f, 0.96f };
+    const uint32_t w[] = { 0x57FFFFFFu, (0x5Bu << 24) | f24(17.9f), 0x18000001u, 0x5F000001u, 0x91FFFFFFu };
+    if (light_draw("specular_exponent_cut", w, (int)(sizeof w / sizeof w[0]), normal, NULL))
+        expect(s_spec_vtx[0].r == 105, "specular_exponent_cut", "the exponent keeps more than 4 mantissa bits");
+}
+
+/* Texture map mode 2 as a PSP computes it (#5687): every cell of the public recording pspautotests
+ * gpu/lighting/shademap (same revision, normals (nx, 0.6, nz)). S comes from a light along
+ * (size, 0, size) and T from one along (0, 0, size); the recorded values are texels of 256. */
+static void test_ge_shade_map_recording(void) {
+    static const struct { int comp, size, lighting, lights, view_deg; float nx, nz; int s, t; } cells[] = {
+        { 0, 1, 1, 1, 0, -0.57388484f, 0.55736536f, 126, 199 },
+        { 0, 1, 1, 1, 0, -0.22385438f, 0.76804245f, 177, 226 },
+        { 0, 1, 1, 1, 0, 0.15893546f, 0.78405327f, 213, 228 },
+        { 0, 1, 1, 1, 0, 0.53834993f, 0.59175956f, 230, 203 },
+        { 1, 1, 1, 1, 0, -0.57122761f, 0.5600884f, 166, 199 },
+        { 1, 1, 1, 1, 0, -0.22539194f, 0.76759267f, 207, 226 },
+        { 1, 1, 1, 1, 0, 0.15893546f, 0.78405327f, 228, 228 },
+        { 1, 1, 1, 1, 0, 0.51537412f, 0.61187375f, 225, 206 },
+        { 2, 1, 1, 1, 0, -0.57388484f, 0.55736536f, 126, 199 },
+        { 2, 1, 1, 1, 0, -0.22385438f, 0.76804245f, 177, 226 },
+        { 2, 1, 1, 1, 0, 0.15893546f, 0.78405327f, 213, 228 },
+        { 2, 1, 1, 1, 0, 0.53834993f, 0.59175956f, 230, 203 },
+        { 1, 1, 0, 1, 0, -0.57122761f, 0.5600884f, 166, 199 },
+        { 1, 1, 0, 1, 0, -0.22539194f, 0.76759267f, 207, 226 },
+        { 1, 1, 0, 1, 0, 0.15893546f, 0.78405327f, 228, 228 },
+        { 1, 1, 0, 1, 0, 0.51537412f, 0.61187375f, 225, 206 },
+        { 1, 1, 1, 0, 0, -0.57122761f, 0.5600884f, 166, 199 },
+        { 1, 1, 1, 0, 0, -0.22539194f, 0.76759267f, 207, 226 },
+        { 1, 1, 1, 0, 0, 0.15893546f, 0.78405327f, 228, 228 },
+        { 1, 1, 1, 0, 0, 0.51537412f, 0.61187375f, 225, 206 },
+        { 1, 0, 1, 1, 0, -0.57388484f, 0.55736536f, 199, 199 },
+        { 1, 0, 1, 1, 0, -0.22539194f, 0.76759267f, 226, 226 },
+        { 1, 0, 1, 1, 0, 0.15893546f, 0.78405327f, 228, 228 },
+        { 1, 0, 1, 1, 0, 0.51537412f, 0.61187375f, 206, 206 },
+        { 1, 3, 1, 1, 0, -0.57122761f, 0.5600884f, 166, 199 },
+        { 1, 3, 1, 1, 0, -0.22539194f, 0.76759267f, 207, 226 },
+        { 1, 3, 1, 1, 0, 0.15893546f, 0.78405327f, 228, 228 },
+        { 1, 3, 1, 1, 0, 0.51537412f, 0.61187375f, 225, 206 },
+        { 1, 1, 1, 1, 30, -0.57038575f, 0.56094569f, 189, 216 },
+        { 1, 1, 1, 1, 30, -0.23258708f, 0.76544315f, 221, 230 },
+        { 1, 1, 1, 1, 30, 0.19302012f, 0.7763654f, 229, 217 },
+        { 1, 1, 1, 1, 30, 0.51537412f, 0.61187375f, 214, 186 },
+    };
+    for (size_t i = 0; i < sizeof cells / sizeof cells[0]; i++) {
+        const float normal[3] = { cells[i].nx, 0.6f, cells[i].nz };
+        const float len = cells[i].size == 1 ? 0.70710677f : (float)cells[i].size;
+        uint32_t w[48];
+        int n = light_words_view(w, cells[i].view_deg);
+        w[n++] = 0x17000000u | (uint32_t)cells[i].lighting;
+        for (uint32_t l = 0; l < 2u; l++) {
+            w[n++] = ((0x18u + l) << 24) | (uint32_t)cells[i].lights;
+            w[n++] = ((0x5Fu + l) << 24) | (uint32_t)cells[i].comp;
+            w[n++] = ((0x63u + 3u * l) << 24) | f24(l ? len : 0.0f);
+            w[n++] = ((0x64u + 3u * l) << 24);
+            w[n++] = ((0x65u + 3u * l) << 24) | f24(l ? len : (float)cells[i].size);
+        }
+        w[n++] = 0xC0000002u;                         /* texture map mode 2 */
+        w[n++] = 0xC1000001u;                         /* S from light 1, T from light 0 */
+        w[n++] = 0xB8000808u;                         /* 256 x 256 */
+        char scenario[64];
+        snprintf(scenario, sizeof scenario, "shade_map_recording[%u]", (unsigned)i);
+        if (!light_draw(scenario, w, n, normal, NULL)) continue;
+        const int s = (int)floorf(s_spec_vtx[0].u / s_spec_vtx[0].rw), t = (int)floorf(s_spec_vtx[0].v / s_spec_vtx[0].rw);
+        if (s != cells[i].s || t != cells[i].t) {
+            fprintf(stderr, "%s: S %d T %d, a PSP gives S %d T %d\n", scenario, s, t, cells[i].s, cells[i].t);
+            expect(0, scenario, "the texel is not the PSP's");
+        }
+    }
+}
+
+/* One light of each type and component set as a PSP lights with it (#5671): the public recording
+ * pspautotests gpu/commands/light (same revision). Left out are "Attenuation large" and "Spot 1.0
+ * cutoff=1.0", whose values hang on where inside a two-pixel quad the PSP samples. `add` is the light's position from the vertex (its direction for a
+ * directional light); the spot and exponent registers are raw words, so that NaN and infinity are
+ * the recording's. Every cell runs on each of the four lights in turn; the other three stay off, with
+ * a direction, exponent and cutoff that would leave a spot light dark. Colours are GE words, 0xBBGGRR: ambient blue, diffuse green, specular red. A
+ * value may be one unit off: the PSP rounds its products in a way the recording does not explain. */
+static void test_ge_light_recording(void) {
+    enum { NONE = -1 };
+    static const struct {
+        const char *name; float add[3], att[3]; uint32_t dir[3], spot_exp, spot_cut, coef; int nz;
+        int want[9];        /* directional, point, spot: each diffuse, + specular, powered diffuse */
+    } cells[] = {
+        { "Diffuse 1.0", { 0, 0, 1 }, { 1, 0, 0 }, { 0x000000u, 0x000000u, 0x3F8000u },
+          0x3F8000u, 0x000000u, 0x3F8000u, 1, { 0xFFFF00, 0xFFFFFF, 0xFFFF00, 0xFFFF00, 0xFFFFFF, 0xFFFF00, 0xFFFF00, 0xFFFFFF, 0xFFFF00 } },
+        { "Diffuse 0.0", { 0.5f, 0.5f, 0 }, { 1, 0, 0 }, { 0x000000u, 0x000000u, 0x3F8000u },
+          0x3F8000u, 0x000000u, 0x3F8000u, 1, { 0xFF0000, 0xFF00B5, 0xFF0000, 0xFF0000, 0xFF00B5, 0xFF0000, 0x000000, 0x000000, 0x000000 } },
+        { "Diffuse 0.5", { 1, 1, 0.817f }, { 1, 0, 0 }, { 0x000000u, 0x000000u, 0x3F8000u },
+          0x3F8000u, 0x000000u, 0x3F8000u, 1, { 0xFF8000, 0xFF80DD, 0xFF8000, 0xFF7F00, 0xFF7FDD, 0xFF7F00, 0x7F3F00, 0x7F3F6E, 0x7F3F00 } },
+        { "Diffuse -0.5", { 1, 1, -0.817f }, { 1, 0, 0 }, { 0x000000u, 0x000000u, 0x3F8000u },
+          0x3F8000u, 0x000000u, 0x3F8000u, 1, { 0xFF0000, 0xFF0000, 0xFF0000, 0xFF0000, 0xFF0000, 0xFF0000, 0x000000, 0x000000, 0x000000 } },
+        { "Attenuation 0.5", { 0, 0, 2 }, { 0, 1, 0 }, { 0x000000u, 0x000000u, 0x3F8000u },
+          0x3F8000u, 0x000000u, 0x3F8000u, 1, { 0xFFFF00, 0xFFFFFF, 0xFFFF00, 0x808000, 0x808080, 0x808000, 0x808000, 0x808080, 0x808000 } },
+        { "Attenuation pow(0.5)", { 0, 0, 2 }, { 0, 0, 1 }, { 0x000000u, 0x000000u, 0x3F8000u },
+          0x3F8000u, 0x000000u, 0x3F8000u, 1, { 0xFFFF00, 0xFFFFFF, 0xFFFF00, 0x3F3F00, 0x3F3F3F, 0x3F3F00, 0x3F3F00, 0x3F3F3F, 0x3F3F00 } },
+        { "Attenuation tiny", { 0, 0, 1000 }, { 0, 1, 0 }, { 0x000000u, 0x000000u, 0x3F8000u },
+          0x3F8000u, 0x000000u, 0x3F8000u, 1, { 0xFFFF00, 0xFFFFFF, 0xFFFF00, 0x000000, 0x000000, 0x000000, 0x000000, 0x000000, 0x000000 } },
+        { "Attenuation -1.0", { 0, 0, 1 }, { -1, 0, 0 }, { 0x000000u, 0x000000u, 0x3F8000u },
+          0x3F8000u, 0x000000u, 0x3F8000u, 1, { 0xFFFF00, 0xFFFFFF, 0xFFFF00, 0x000000, 0x000000, 0x000000, 0x000000, 0x000000, 0x000000 } },
+        { "Spot z=1", { 0, 0, 1 }, { 1, 0, 0 }, { 0x3F8000u, 0x3F8000u, 0x3F8000u },
+          0x3F8000u, 0x000000u, 0x3F8000u, 1, { NONE, NONE, NONE, NONE, NONE, NONE, 0x949400, 0x949494, 0x949400 } },
+        { "Spot z=-1", { 0, 0, -1 }, { 1, 0, 0 }, { 0x3F8000u, 0x3F8000u, 0x3F8000u },
+          0x3F8000u, 0x000000u, 0x3F8000u, 1, { NONE, NONE, NONE, NONE, NONE, NONE, 0x000000, 0x000000, 0x000000 } },
+        { "Spot xyz=1", { 1, 1, 1 }, { 1, 0, 0 }, { 0x3F8000u, 0x3F8000u, 0x3F8000u },
+          0x3F8000u, 0x000000u, 0x3F8000u, 1, { NONE, NONE, NONE, NONE, NONE, NONE, 0xFF9300, 0xFF93E3, 0xFF9300 } },
+        { "Spot z=0", { 1, 0, 0 }, { 1, 0, 0 }, { 0x000000u, 0x000000u, 0x3F8000u },
+          0x3F8000u, 0x000000u, 0x3F8000u, 1, { NONE, NONE, NONE, NONE, NONE, NONE, 0x000000, 0x000000, 0x000000 } },
+        { "Spot zero vector", { 1, 1, 1 }, { 1, 0, 0 }, { 0x000000u, 0x000000u, 0x000000u },
+          0x3F8000u, 0x000000u, 0x3F8000u, 1, { NONE, NONE, NONE, NONE, NONE, NONE, 0x000000, 0x000000, 0x000000 } },
+        { "Spot NAN", { 1, 1, 1 }, { 1, 0, 0 }, { 0x7FC000u, 0x7FC000u, 0x7FC000u },
+          0x3F8000u, 0x000000u, 0x3F8000u, 1, { NONE, NONE, NONE, NONE, NONE, NONE, 0xFF9300, 0xFF93E3, 0xFF9300 } },
+        { "Spot -NAN", { 1, 1, 1 }, { 1, 0, 0 }, { 0xFFC000u, 0xFFC000u, 0xFFC000u },
+          0x3F8000u, 0x000000u, 0x3F8000u, 1, { NONE, NONE, NONE, NONE, NONE, NONE, 0x000000, 0x000000, 0x000000 } },
+        { "Spot INFINITY", { 1, 1, 1 }, { 1, 0, 0 }, { 0x7F8000u, 0x7F8000u, 0x7F8000u },
+          0x3F8000u, 0x000000u, 0x3F8000u, 1, { NONE, NONE, NONE, NONE, NONE, NONE, 0xFF9300, 0xFF93E3, 0xFF9300 } },
+        { "Spot -INFINITY", { 1, 1, 1 }, { 1, 0, 0 }, { 0xFF8000u, 0xFF8000u, 0xFF8000u },
+          0x3F8000u, 0x000000u, 0x3F8000u, 1, { NONE, NONE, NONE, NONE, NONE, NONE, 0x000000, 0x000000, 0x000000 } },
+        { "Spot e=2", { 0, 0, 1 }, { 1, 0, 0 }, { 0x3F8000u, 0x3F8000u, 0x3F8000u },
+          0x400000u, 0x000000u, 0x3F8000u, 1, { NONE, NONE, NONE, NONE, NONE, NONE, 0x545400, 0x545454, 0x545400 } },
+        { "Spot e=0.5", { 0, 0, 1 }, { 1, 0, 0 }, { 0x3F8000u, 0x3F8000u, 0x3F8000u },
+          0x3F0000u, 0x000000u, 0x3F8000u, 1, { NONE, NONE, NONE, NONE, NONE, NONE, 0xCACA00, 0xCACACA, 0xCACA00 } },
+        { "Spot e=0.0", { 0, 0, 1 }, { 1, 0, 0 }, { 0x3F8000u, 0x3F8000u, 0x3F8000u },
+          0x000000u, 0x000000u, 0x3F8000u, 1, { NONE, NONE, NONE, NONE, NONE, NONE, 0xFFFF00, 0xFFFFFF, 0xFFFF00 } },
+        { "Spot zero vector e=0.0", { 0, 0, 1 }, { 1, 0, 0 }, { 0x000000u, 0x000000u, 0x000000u },
+          0x000000u, 0x000000u, 0x3F8000u, 1, { NONE, NONE, NONE, NONE, NONE, NONE, 0xFFFF00, 0xFFFFFF, 0xFFFF00 } },
+        { "Spot e=NAN", { 0, 0, 1 }, { 1, 0, 0 }, { 0x3F8000u, 0x3F8000u, 0x3F8000u },
+          0x7FC000u, 0x000000u, 0x3F8000u, 1, { NONE, NONE, NONE, NONE, NONE, NONE, 0x000000, 0x000000, 0x000000 } },
+        { "Spot e=-NAN", { 0, 0, 1 }, { 1, 0, 0 }, { 0x3F8000u, 0x3F8000u, 0x3F8000u },
+          0xFFC000u, 0x000000u, 0x3F8000u, 1, { NONE, NONE, NONE, NONE, NONE, NONE, 0xFFFF00, 0xFFFFFF, 0xFFFF00 } },
+        { "Spot e=INF", { 0, 0, 1 }, { 1, 0, 0 }, { 0x3F8000u, 0x3F8000u, 0x3F8000u },
+          0x7F8000u, 0x000000u, 0x3F8000u, 1, { NONE, NONE, NONE, NONE, NONE, NONE, 0x000000, 0x000000, 0x000000 } },
+        { "Spot e=-INF", { 0, 0, 1 }, { 1, 0, 0 }, { 0x3F8000u, 0x3F8000u, 0x3F8000u },
+          0xFF8000u, 0x000000u, 0x3F8000u, 1, { NONE, NONE, NONE, NONE, NONE, NONE, 0xFFFF00, 0xFFFFFF, 0xFFFF00 } },
+        { "Spot negative cutoff + e=0.0", { 0, 0, 1 }, { 1, 0, 0 }, { 0x000000u, 0x000000u, 0xBF8000u },
+          0x000000u, 0xC2C800u, 0x3F8000u, 1, { NONE, NONE, NONE, NONE, NONE, NONE, 0xFFFF00, 0xFFFFFF, 0xFFFF00 } },
+        { "Spot negative cutoff + e=2.0", { 0, 0, 1 }, { 1, 0, 0 }, { 0x000000u, 0x000000u, 0xBF8000u },
+          0x400000u, 0xC2C800u, 0x3F8000u, 1, { NONE, NONE, NONE, NONE, NONE, NONE, 0x000000, 0x000000, 0x000000 } },
+        { "Spot 1.0 cutoff=2.0", { 0, 0, 1 }, { 1, 0, 0 }, { 0x000000u, 0x000000u, 0x3F8000u },
+          0x000000u, 0x400000u, 0x3F8000u, 1, { NONE, NONE, NONE, NONE, NONE, NONE, 0x000000, 0x000000, 0x000000 } },
+        { "Spot 1.0 cutoff=-NAN", { 0, 0, 1 }, { 1, 0, 0 }, { 0x000000u, 0x000000u, 0x3F8000u },
+          0x000000u, 0xFFC000u, 0x3F8000u, 1, { NONE, NONE, NONE, NONE, NONE, NONE, 0xFFFF00, 0xFFFFFF, 0xFFFF00 } },
+        { "Spot 1.0 cutoff=-INF", { 0, 0, 1 }, { 1, 0, 0 }, { 0x000000u, 0x000000u, 0x3F8000u },
+          0x000000u, 0xFF8000u, 0x3F8000u, 1, { NONE, NONE, NONE, NONE, NONE, NONE, 0xFFFF00, 0xFFFFFF, 0xFFFF00 } },
+        { "Spot 1.0 cutoff=NAN", { 0, 0, 1 }, { 1, 0, 0 }, { 0x000000u, 0x000000u, 0x3F8000u },
+          0x000000u, 0x7FC000u, 0x3F8000u, 1, { NONE, NONE, NONE, NONE, NONE, NONE, 0x000000, 0x000000, 0x000000 } },
+        { "Spot 1.0 cutoff=INF", { 0, 0, 1 }, { 1, 0, 0 }, { 0x000000u, 0x000000u, 0x3F8000u },
+          0x000000u, 0x7F8000u, 0x3F8000u, 1, { NONE, NONE, NONE, NONE, NONE, NONE, 0x000000, 0x000000, 0x000000 } },
+        { "Diffuse 1.0 pow e=1.0", { 0, 0, 1 }, { 1, 0, 0 }, { 0x000000u, 0x000000u, 0x3F8000u },
+          0x3F8000u, 0x000000u, 0x3F8000u, 1, { NONE, NONE, 0xFFFF00, NONE, NONE, 0xFFFF00, NONE, NONE, 0xFFFF00 } },
+        { "Diffuse 1.0 pow e=0.0", { 0, 0, 1 }, { 1, 0, 0 }, { 0x000000u, 0x000000u, 0x3F8000u },
+          0x3F8000u, 0x000000u, 0x000000u, 1, { NONE, NONE, 0xFFFF00, NONE, NONE, 0xFFFF00, NONE, NONE, 0xFFFF00 } },
+        { "Diffuse -1.0 pow e=0.0", { 0, 0, -1 }, { 1, 0, 0 }, { 0x3F8000u, 0x3F8000u, 0x3F8000u },
+          0x000000u, 0xC2C800u, 0x000000u, 1, { NONE, NONE, 0xFFFF00, NONE, NONE, 0xFFFF00, NONE, NONE, 0xFFFF00 } },
+        { "Diffuse -1.0 pow e=2.0", { 0, 0, -1 }, { 1, 0, 0 }, { 0x3F8000u, 0x3F8000u, 0x3F8000u },
+          0x000000u, 0xC2C800u, 0x400000u, 1, { NONE, NONE, 0xFF0000, NONE, NONE, 0xFF0000, NONE, NONE, 0xFF0000 } },
+        { "Diffuse 0.5 pow e=2.0", { 1, 1, 0.817f }, { 1, 0, 0 }, { 0x000000u, 0x000000u, 0x3F8000u },
+          0x3F8000u, 0x000000u, 0x400000u, 1, { NONE, NONE, 0xFF4000, NONE, NONE, 0xFF3F00, NONE, NONE, 0x7F1F00 } },
+        { "Diffuse 0.5 pow e=0.5", { 1, 1, 0.817f }, { 1, 0, 0 }, { 0x000000u, 0x000000u, 0x3F8000u },
+          0x3F8000u, 0x000000u, 0x3F0000u, 1, { NONE, NONE, 0xFFC000, NONE, NONE, 0xFFBF00, NONE, NONE, 0x7F5F00 } },
+        { "Diffuse 0.5 pow e=-1.0", { 1, 1, 0.817f }, { 1, 0, 0 }, { 0x000000u, 0x000000u, 0x3F8000u },
+          0x3F8000u, 0x000000u, 0xBF8000u, 1, { NONE, NONE, 0xFFFF00, NONE, NONE, 0xFFFF00, NONE, NONE, 0x7F7F00 } },
+        { "Diffuse 0.0 spec e=0.0", { 0.5f, 0.5f, 0 }, { 1, 0, 0 }, { 0x3F8000u, 0x3F8000u, 0x3F8000u },
+          0x000000u, 0xC2C800u, 0x000000u, 1, { NONE, 0xFF00FF, NONE, NONE, 0xFF00FF, NONE, NONE, 0xFF00FF, NONE } },
+        { "Diffuse -0.5 spec e=0.0", { 1, 1, -0.817f }, { 1, 0, 0 }, { 0x3F8000u, 0x3F8000u, 0x3F8000u },
+          0x000000u, 0xC2C800u, 0x000000u, 1, { NONE, 0xFF0000, NONE, NONE, 0xFF0000, NONE, NONE, 0xFF0000, NONE } },
+        { "Diffuse 0.5 spec e=0.5", { 1, 1, 0.817f }, { 1, 0, 0 }, { 0x3F8000u, 0x3F8000u, 0x3F8000u },
+          0x000000u, 0xC2C800u, 0x3F0000u, 1, { NONE, 0xFF80EE, NONE, NONE, 0xFF7FEE, NONE, NONE, 0xFF7FEE, NONE } },
+        { "Diffuse 0.5 spec e=2.0", { 1, 1, 0.817f }, { 1, 0, 0 }, { 0x3F8000u, 0x3F8000u, 0x3F8000u },
+          0x000000u, 0xC2C800u, 0x400000u, 1, { NONE, 0xFF80BB, NONE, NONE, 0xFF7FBB, NONE, NONE, 0xFF7FBB, NONE } },
+        { "Diffuse 0.5 spec e=-2.0", { 1, 1, 0.817f }, { 1, 0, 0 }, { 0x3F8000u, 0x3F8000u, 0x3F8000u },
+          0x000000u, 0xC2C800u, 0xC00000u, 1, { NONE, 0xFF80FF, NONE, NONE, 0xFF7FFF, NONE, NONE, 0xFF7FFF, NONE } },
+        { "Diffuse 0.5 spec=-0.5 e=0.0", { 1, 1, -0.817f }, { 1, 0, 0 }, { 0x3F8000u, 0x3F8000u, 0x3F8000u },
+          0x000000u, 0xC2C800u, 0x000000u, -1, { NONE, 0xFF80FF, NONE, NONE, 0xFF7FFF, NONE, NONE, 0xFF7FFF, NONE } },
+        { "Diffuse 0.5 spec=-0.5 e=1.0", { 1, 1, -0.817f }, { 1, 0, 0 }, { 0x3F8000u, 0x3F8000u, 0x3F8000u },
+          0x000000u, 0xC2C800u, 0x3F8000u, -1, { NONE, 0xFF8000, NONE, NONE, 0xFF7F00, NONE, NONE, 0xFF7F00, NONE } },
+        { "Diffuse 0.5 spec=-0.5 e=2.0", { 1, 1, -0.817f }, { 1, 0, 0 }, { 0x3F8000u, 0x3F8000u, 0x3F8000u },
+          0x000000u, 0xC2C800u, 0x400000u, -1, { NONE, 0xFF8000, NONE, NONE, 0xFF7F00, NONE, NONE, 0xFF7F00, NONE } },
+    };
+    for (size_t i = 0; i < sizeof cells / sizeof cells[0]; i++) {
+        for (uint32_t run = 0; run < 36u; run++) {
+            const uint32_t k = run % 9u, light = run / 9u;
+            if (cells[i].want[k] == NONE) continue;
+            const uint32_t type = k / 3u, comp = k % 3u;
+            const float at[3] = { -1.0f, -1.0f, FRONT };      /* light_draw's first vertex */
+            const float normal[3] = { 0.0f, 0.0f, (float)cells[i].nz };
+            uint32_t w[48];
+            int n = 0;
+            w[n++] = 0x55FFFFFFu; w[n++] = 0x56FFFFFFu; w[n++] = 0x57FFFFFFu;
+            w[n++] = 0x5B000000u | cells[i].coef;
+            for (uint32_t other = 0; other < 4u; other++) {
+                if (other == light) continue;
+                for (uint32_t c = 0; c < 3u; c++) w[n++] = ((0x6Fu + 3u * other + c) << 24) | f24(-1.0f);
+                w[n++] = ((0x87u + other) << 24) | f24(64.0f);
+                w[n++] = ((0x8Bu + other) << 24) | f24(2.0f);
+            }
+            w[n++] = ((0x18u + light) << 24) | 1u;
+            w[n++] = ((0x5Fu + light) << 24) | (type << 8) | comp;
+            for (uint32_t c = 0; c < 3u; c++) {
+                w[n++] = ((0x63u + 3u * light + c) << 24) | f24(cells[i].add[c] + (type ? at[c] : 0.0f));
+                w[n++] = ((0x6Fu + 3u * light + c) << 24) | cells[i].dir[c];
+                w[n++] = ((0x7Bu + 3u * light + c) << 24) | f24(cells[i].att[c]);
+            }
+            w[n++] = ((0x87u + light) << 24) | cells[i].spot_exp;
+            w[n++] = ((0x8Bu + light) << 24) | cells[i].spot_cut;
+            w[n++] = ((0x8Fu + 3u * light) << 24) | 0xFF0000u;
+            w[n++] = ((0x90u + 3u * light) << 24) | 0x00FF00u;
+            w[n++] = ((0x91u + 3u * light) << 24) | 0x0000FFu;
+            char scenario[96];
+            snprintf(scenario, sizeof scenario, "light_recording[light%u/%s/%u]", (unsigned)light, cells[i].name,
+                     (unsigned)k);
+            if (!light_draw(scenario, w, n, normal, NULL)) continue;
+            const GeVtx *v = &s_spec_vtx[0];
+            const int want = cells[i].want[k];
+            if (abs(v->r - (want & 0xFF)) > 1 || abs(v->g - ((want >> 8) & 0xFF)) > 1 ||
+                abs(v->b - (want >> 16)) > 1) {
+                fprintf(stderr, "%s: %02x%02x%02x, a PSP gives %06x\n", scenario, (unsigned)v->b, (unsigned)v->g,
+                        (unsigned)v->r, (unsigned)want);
+                expect(0, scenario, "the light is not the PSP's");
+            }
+        }
+    }
+}
+
+/* LIGHTMODE 1 keeps the highlight out of a textured draw's vertex colour and hands it over apart; an
+ * untextured draw lights as with LIGHTMODE 0. MEASURED on a PSP-3000 (#5671): grey light 404040 and a
+ * full highlight of 606060. The pixels are gpu-coherence-selftest's lighting case. */
+static void test_ge_separate_highlight(void) {
+    static const float front[3] = { 0.0f, 0.0f, 1.0f };
+    static const struct { uint32_t mode, tex; int rgb; uint32_t highlight; } cells[] = {
+        { 0u, 1u, 0xA0, 0u }, { 1u, 1u, 0x40, 0x606060u }, { 0u, 0u, 0xA0, 0u }, { 1u, 0u, 0xA0, 0u },
+    };
+    for (size_t i = 0; i < sizeof cells / sizeof cells[0]; i++) {
+        const uint32_t w[] = { 0x5E000000u | cells[i].mode, 0x1E000000u | cells[i].tex, 0x56FFFFFFu, 0x57FFFFFFu,
+                               0x18000001u, 0x5F000001u, 0x90404040u, 0x91606060u };
+        char scenario[64];
+        snprintf(scenario, sizeof scenario, "separate_highlight[mode%u-tex%u]", (unsigned)cells[i].mode,
+                 (unsigned)cells[i].tex);
+        if (!light_draw(scenario, w, (int)(sizeof w / sizeof w[0]), front, NULL)) continue;
+        const GeVtx *v = &s_spec_vtx[0];
+        expect(v->r == cells[i].rgb && v->g == v->r && v->b == v->r && v->highlight == cells[i].highlight,
+               scenario, "the vertex colour and the highlight are not the PSP's");
+    }
+}
+
+/* A separate highlight that differs from vertex to vertex, drawn by the software renderer as each
+ * primitive that carries one. The vertex colour is the specular material (MATERIALUPDATE bit 2)
+ * under a full highlight, and every other term is black, so with LIGHTMODE 1 and a texture the
+ * picture is the highlight alone, and with LIGHTMODE 0 and no texture it is the same colours as
+ * vertex colours. The two must be one picture: the highlight is interpolated, clipped and picked
+ * per primitive as a vertex colour is. The Vulkan half is gpu-coherence-selftest's lighting case. */
+static void test_ge_highlight_shapes(void) {
+    static const struct { const char *name; uint32_t type; int flat; int n; float p[3][3]; int px, colours; } shapes[] = {
+        { "triangle", 3, 0, 3, { { -1, -1, FRONT }, { 1, -1, FRONT }, { 0, 1, FRONT } }, 1000, 100 },
+        { "flat-triangle", 3, 1, 3, { { -1, -1, FRONT }, { 1, -1, FRONT }, { 0, 1, FRONT } }, 1000, 1 },
+        { "near-crossing", 3, 0, 3, { { -1, -1, FRONT }, { 1, -1, FRONT }, { 0, 1, BEHIND } }, 1000, 100 },
+        { "line", 1, 0, 2, { { -1, -1, FRONT }, { 1, 0.5f, FRONT } }, 60, 60 },
+        { "sprite", 6, 0, 2, { { -1, 1, FRONT }, { 1, -1, FRONT } }, 1000, 1 },
+        { "point", 0, 0, 1, { { 0, 0, FRONT } }, 1, 1 },
+    };
+    static const uint32_t colour[3] = { 0xFF0020F0u, 0xFF40C010u, 0xFFE06080u };
+    static uint32_t picture[2][512u * 272u];
+    for (size_t i = 0; i < sizeof shapes / sizeof shapes[0]; i++) {
+        char scenario[64];
+        snprintf(scenario, sizeof scenario, "highlight_shape[%s]", shapes[i].name);
+        for (uint32_t separate = 0; separate < 2u; separate++) {
+            s_pc = LIST_HIGHLIGHT;
+            emit_setup();
+            W(0xD6, 0); W(0xD7, 0xFFFF);
+            W(0x1D, 0);
+            W(0x50, shapes[i].flat ? 0u : 1u);
+            W(0x17, 1);
+            W(0x18, 1); W(0x19, 0); W(0x1A, 0); W(0x1B, 0);
+            W(0x53, 4);                                /* specular material from the vertex */
+            for (uint32_t cmd = 0x54; cmd <= 0x57; cmd++) W(cmd, 0);
+            W(0x58, 0xFF); W(0x5B, f24(1.0f));
+            W(0x5C, 0); W(0x5D, 0xFF); W(0x5E, separate);
+            W(0x5F, 1);                                /* directional along +z, with a highlight */
+            W(0x63, 0); W(0x64, 0); W(0x65, f24(1.0f));
+            W(0x8F, 0); W(0x90, 0); W(0x91, 0xFFFFFFu);
+            W(0xC0, 0);
+            W(0x1E, separate);
+            W(0xA0, HIGHLIGHT_TEX & 0x00FFFFFFu);
+            W(0xA8, 8u | ((HIGHLIGHT_TEX & 0xFF000000u) >> 8));
+            W(0xB8, (3u << 8) | 3u);
+            W(0xC2, 0); W(0xC3, 3); W(0xC6, 0); W(0xC7, 0); W(0xC9, 0); W(0xCB, 0);
+            memset(SR_HOST(HIGHLIGHT_TEX), 0xFF, 64u * 4u);
+            W(0x12, VT_TRANSFORM);
+            const float normal[3] = { 0.0f, 0.0f, 1.0f };
+            for (int v = 0; v < shapes[i].n; v++) {
+                const uint32_t at = HIGHLIGHT_VERTS + (uint32_t)v * VSTRIDE;
+                memcpy(SR_HOST(at), &colour[v], 4);
+                memcpy(SR_HOST(at + 4u), normal, 12);
+                memcpy(SR_HOST(at + 16u), shapes[i].p[v], 12);
+            }
+            prim(shapes[i].type, (uint32_t)shapes[i].n, HIGHLIGHT_VERTS);
+            W(0x17, 0); W(0x1E, 0); W(0x5E, 0); W(0x53, 0); W(0x50, 1);
+            W(0x0F, 0);                                /* FINISH */
+            W(0x0C, 0);                                /* END */
+            memset(SR_HOST(0x04044000u), 0, sizeof picture[0]);
+            ge_set_gpu_hooks(NULL);
+            expect(ge_run_list(LIST_HIGHLIGHT, 0) == 0, scenario, "list did not reach END");
+            memcpy(picture[separate], SR_HOST(0x04044000u), sizeof picture[0]);
+            s_scenarios++;
+        }
+        int px = 0, colours = 0, off = 0;
+        uint32_t last = 0u;
+        for (size_t at = 0; at < sizeof picture[0] / sizeof picture[0][0]; at++) {
+            const uint32_t want = picture[0][at] & 0xFFFFFFu, got = picture[1][at] & 0xFFFFFFu;
+            if (want) { px++; if (want != last) { colours++; last = want; } }
+            for (int sh = 0; sh < 24; sh += 8) {
+                const int d = abs((int)((want >> sh) & 0xFFu) - (int)((got >> sh) & 0xFFu));
+                if (d > off) off = d;
+            }
+        }
+        if (px < shapes[i].px || colours < shapes[i].colours || off > 1) {
+            fprintf(stderr, "%s: %d pixels, %d colour changes, %d off at most\n", scenario, px, colours, off);
+            expect(0, scenario, off > 1 ? "the highlight is not drawn as the vertex colour is"
+                                        : "the primitive drew too little to show its highlight");
+        }
+    }
 }
 
 /* Widescreen Fill (#1881), the software rasterizer's wing canvases. One list on a display
@@ -6366,6 +6847,12 @@ int main(int argc, char **argv) {
     test_ge_rgb_only_clear();
     test_ge_rgb_clear_twin();
     test_ge_specular_skip();
+    test_ge_material_colours();
+    test_ge_specular_recording();
+    test_ge_shade_map_recording();
+    test_ge_light_recording();
+    test_ge_separate_highlight();
+    test_ge_highlight_shapes();
 
     printf("ge_cpu_profile_validate_selftest: strip_cache=%s vertex_cache=%s scenarios=%u faults=%u "
            "failures=%d\n", strip_cache ? "on" : "off", vertex_cache ? "on" : "off", s_scenarios,

@@ -8230,7 +8230,7 @@ static int coherence_run_fallback_notice(void) {
  * GPU T&L on, through the backend with it off (ge.c's T&L, then hook_tri), and in software.
  * The first two must leave byte-identical colour and depth, and the T&L run must count every
  * transform PRIM as drawn by psp_tnl.vert, or, for a cell whose state ge.c declines (a
- * near-plane crossing, specular light, texgen, flat shading) or hook_tnl_prim declines (a fan
+ * near-plane crossing, texgen, flat shading) or hook_tnl_prim declines (a fan
  * whose triangles meet in a state drawn as stencil passes, #3282), as declined: a run that
  * silently took the other route would prove nothing. The software run is reported, not asserted: the
  * Vulkan rasterizer's own tolerances against ge.c are the blend and sample-point fixtures'. On a
@@ -8242,11 +8242,8 @@ enum {
     TNLC_MORPH2, TNLC_SKIN1, TNLC_SKIN2_U8, TNLC_SKIN4_U16, TNLC_SKIN8_F, TNLC_LIGHT_DIR,
     TNLC_LIGHT_POINT, TNLC_LIGHT4_MATUPD, TNLC_LIGHT_SKIN, TNLC_OFFSET_VIEWPORT,
     TNLC_NEAR_CROSS, TNLC_SPECULAR, TNLC_FLAT, TNLC_TEXGEN, TNLC_LIGHT_SUBNORMAL,
-    TNLC_SPECULAR_EXACT, TNLC_LIGHT4_POW, TNLC_STENCIL_FAN,
+    TNLC_SPECULAR_FRACTION, TNLC_LIGHT4_POW, TNLC_LIGHT4_SPOT, TNLC_STENCIL_FAN,
 };
-
-/* The cells whose specular and powered-diffuse power is ge_powf on both routes. */
-static int tnlc_pow_exact(int kind) { return kind == TNLC_SPECULAR_EXACT || kind == TNLC_LIGHT4_POW; }
 
 typedef struct TnlCell {
     const char *name;
@@ -8444,7 +8441,8 @@ static uint32_t tnlp_build(const TnlCell *c) {
     TNLP_W(&L, 0xC0, c->kind == TNLC_TEXGEN ? 1u : 0u);
 
     /* Texture for the textured cells. */
-    if (c->kind == TNLC_TEXTURED || c->kind == TNLC_TEXGEN || c->kind == TNLC_FIXED_FMT) {
+    if (c->kind == TNLC_TEXTURED || c->kind == TNLC_TEXGEN || c->kind == TNLC_FIXED_FMT ||
+        c->kind == TNLC_LIGHT4_SPOT) {
         uint32_t *tex = (uint32_t *)SR_HOST(TNLP_TEX);
         for (int v = 0; v < 8; v++)
             for (int u = 0; u < 8; u++)
@@ -8526,7 +8524,8 @@ static uint32_t tnlp_build(const TnlCell *c) {
     /* Lighting. */
     int lit = c->kind == TNLC_LIGHT_DIR || c->kind == TNLC_LIGHT_POINT ||
               c->kind == TNLC_LIGHT4_MATUPD || c->kind == TNLC_LIGHT_SKIN || c->kind == TNLC_SPECULAR ||
-              c->kind == TNLC_LIGHT_SUBNORMAL || tnlc_pow_exact(c->kind);
+              c->kind == TNLC_LIGHT_SUBNORMAL || c->kind == TNLC_SPECULAR_FRACTION || c->kind == TNLC_LIGHT4_POW ||
+              c->kind == TNLC_LIGHT4_SPOT;
     if (lit) {
         TNLP_W(&L, 0x17, 1);
         TNLP_W(&L, 0x53, c->kind == TNLC_LIGHT4_MATUPD ? 3u : c->kind == TNLC_LIGHT4_POW ? 7u : 0u);
@@ -8535,24 +8534,30 @@ static uint32_t tnlp_build(const TnlCell *c) {
         TNLP_W(&L, 0x56, 0x00c0a0e0u);
         TNLP_W(&L, 0x57, 0x00ffffffu);
         TNLP_W(&L, 0x58, 0xb0);
-        /* A positive power where the cell means to decline (the C library's powf) or to run
-           ge_powf on both routes; the powered-diffuse light of the matupdate cell then lights
-           as plain diffuse. A fractional power exercises the whole of ge_powf. */
-        TNLP_W(&L, 0x5B, tnlp_f24(c->kind == TNLC_SPECULAR ? 8.0f : c->kind == TNLC_SPECULAR_EXACT ? 10.5f :
-                                  c->kind == TNLC_LIGHT4_POW ? 3.25f : 0.0f));
+        /* The matupdate cell's exponent of 0 gives its powered-diffuse light full strength. */
+        TNLP_W(&L, 0x5B, tnlp_f24(c->kind == TNLC_SPECULAR ? 8.0f : c->kind == TNLC_SPECULAR_FRACTION ? 10.5f :
+                                  c->kind == TNLC_LIGHT4_POW || c->kind == TNLC_LIGHT4_SPOT ? 3.25f : 0.0f));
         TNLP_W(&L, 0x5C, 0x00303030u);
         TNLP_W(&L, 0x5D, 0xc0);
-        int four = c->kind == TNLC_LIGHT4_MATUPD || c->kind == TNLC_LIGHT4_POW;
+        if (c->kind == TNLC_LIGHT4_SPOT) TNLP_W(&L, 0x5E, 1);   /* textured: the highlight goes apart */
+        int four = c->kind == TNLC_LIGHT4_MATUPD || c->kind == TNLC_LIGHT4_POW || c->kind == TNLC_LIGHT4_SPOT;
         int nl = four ? 4 : 1;
         for (int i = 0; i < nl; i++) {
             int point = c->kind == TNLC_LIGHT_POINT || (four && (i & 1));
-            /* The ge_powf four-light cell: specular, powered diffuse, specular, diffuse. */
+            int spot = c->kind == TNLC_LIGHT4_SPOT && i < 3;
+            /* The four-light power cell: specular, powered diffuse, specular, diffuse. */
             static const uint32_t pow_comps[4] = { 1u, 2u, 3u, 0u };
-            uint32_t comp = c->kind == TNLC_SPECULAR || c->kind == TNLC_SPECULAR_EXACT ? 1u :
-                            c->kind == TNLC_LIGHT4_POW ? pow_comps[i] :
+            uint32_t comp = c->kind == TNLC_SPECULAR || c->kind == TNLC_SPECULAR_FRACTION ? 1u :
+                            c->kind == TNLC_LIGHT4_POW || c->kind == TNLC_LIGHT4_SPOT ? pow_comps[i] :
                             (c->kind == TNLC_LIGHT4_MATUPD && i == 2 ? 2u : 0u);
             TNLP_W(&L, 0x18 + (uint32_t)i, 1);
-            TNLP_W(&L, 0x5F + (uint32_t)i, comp | ((uint32_t)(point ? 1 : 0) << 8));
+            TNLP_W(&L, 0x5F + (uint32_t)i, comp | ((uint32_t)(spot ? 2 : point ? 1 : 0) << 8));
+            if (spot) {
+                float dir[3] = { tnlp_rand(-0.4f, 0.4f), tnlp_rand(-0.4f, 0.4f), 1.0f };
+                for (int k = 0; k < 3; k++) TNLP_W(&L, 0x6F + (uint32_t)(3 * i + k), tnlp_f24(dir[k]));
+                TNLP_W(&L, 0x87 + (uint32_t)i, tnlp_f24(i ? 2.5f : 6.0f));
+                TNLP_W(&L, 0x8B + (uint32_t)i, tnlp_f24(i == 2 ? 0.9f : 0.5f));
+            }
             float pos[3] = { tnlp_rand(-3, 3), tnlp_rand(-3, 3), tnlp_rand(1, 4) };
             for (int k = 0; k < 3; k++) TNLP_W(&L, 0x63 + (uint32_t)(3 * i + k), tnlp_f24(pos[k]));
             float att[3] = { 0.6f, 0.15f, 0.02f };
@@ -8696,7 +8701,6 @@ static int tnlp_run(const TnlCell *c, int mode, TnlpOut *out, unsigned long long
     sr_gpu_vram_dirty(fb, TNLP_STRIDE * FB_H * 4u);
     sr_gpu_vram_dirty(zb, TNLP_STRIDE * FB_H * 2u);
     uint32_t list = tnlp_build(c);
-    ge_pow_set_exact(tnlc_pow_exact(c->kind));
     ge_tnl_set_enabled(mode == 2);
     ge_tnl_counts(NULL, NULL, 1);
     ge_set_gpu_hooks(mode ? &k_hooks : NULL);
@@ -8704,7 +8708,6 @@ static int tnlp_run(const TnlCell *c, int mode, TnlpOut *out, unsigned long long
     ge_set_gpu_hooks(&k_hooks);
     ge_tnl_counts(taken, NULL, 0);
     ge_tnl_set_enabled(-1);
-    ge_pow_set_exact(0);
     if (mode) {
         GeGpuFbDescriptor desc = { .addr = fb, .format = 3, .stride = TNLP_STRIDE, .width = 480, .height = FB_H };
         if (gegpu_sync_guest_fb(&desc) != GEGPU_SYNC_OK) return 0;
@@ -8746,12 +8749,13 @@ static int coherence_run_tnl_parity(void) {
         { "light-skinned", TNLC_LIGHT_SKIN, 1 },
         { "offset-viewport", TNLC_OFFSET_VIEWPORT, 1 },
         { "near-crossing", TNLC_NEAR_CROSS, 0 },
-        { "specular", TNLC_SPECULAR, 0 },
+        { "specular", TNLC_SPECULAR, 1 },
         { "flat", TNLC_FLAT, 0 },
         { "texgen", TNLC_TEXGEN, 0 },
         { "light-subnormal-length", TNLC_LIGHT_SUBNORMAL, 1 },
-        { "specular-ge-powf", TNLC_SPECULAR_EXACT, 1 },
-        { "light-4-ge-powf", TNLC_LIGHT4_POW, 1 },
+        { "specular-fraction", TNLC_SPECULAR_FRACTION, 1 },
+        { "light-4-power", TNLC_LIGHT4_POW, 1 },
+        { "light-4-spot-separate", TNLC_LIGHT4_SPOT, 1 },
         { "stencil-passes-fan", TNLC_STENCIL_FAN, 0 },
     };
     const size_t px = (size_t)TNLP_STRIDE * FB_H;
@@ -8843,6 +8847,329 @@ static int coherence_run_tnl_parity(void) {
         printf("gpu coherence selftest: PASS %-22s cells=%zu gpu_tnl_cells=%u%s\n", "tnl-parity",
                sizeof(cells) / sizeof(cells[0]), taken_cells,
                s_vs_tnl ? "" : " (no fp32 subnormal preservation: every cell checked on ge.c's route)");
+    return ok;
+}
+
+/* Lighting against PSP recordings: each cell is one display list of project-written words that
+ * draws a 4x4 pixel fan with one normal (and one vertex colour when `color` is set, one 8x8
+ * texture of one colour when `tex` is), and its middle pixel must be the PSP's, within `tol` per
+ * channel, in the software GE, on the backend with ge.c's T&L, and with GPU T&L where the device
+ * runs it. Colours are GE words, 0xBBGGRR. The CPU half, with every recorded cell, is
+ * ge-cpu-profile-validate-selftest's. */
+#define LITC_WORDS 20
+#define LITC_VTX   0x00210000u
+#define LITC_TEX   0x04180000u
+typedef struct LitCell {
+    const char *name;
+    uint32_t w[LITC_WORDS];     /* after the common state; a 0 word is skipped */
+    float n[3];
+    uint32_t color, tex, want;
+    int tol;
+    int view_deg;               /* the camera turned about y; the projection turns it back */
+} LitCell;
+
+/* The words that make light i the spot light of the "spot-front" cell. */
+#define LITC_SPOT(i) \
+    ((0x18u + (i)) << 24) | 1u, ((0x5Fu + (i)) << 24) | 0x200u, ((0x65u + 3u * (i)) << 24) | 0x3F8000u, \
+    ((0x6Fu + 3u * (i)) << 24) | 0x3F8000u, ((0x70u + 3u * (i)) << 24) | 0x3F8000u, \
+    ((0x71u + 3u * (i)) << 24) | 0x3F8000u, ((0x7Bu + 3u * (i)) << 24) | 0x3F8000u, \
+    ((0x87u + (i)) << 24) | 0x3F8000u, ((0x8Fu + 3u * (i)) << 24) | 0xFF0000u, \
+    ((0x90u + 3u * (i)) << 24) | 0x00FF00u
+
+/* The common state, then the cell's words. */
+static TnlpList litc_state(const LitCell *c) {
+    TnlpList L = { (uint32_t *)SR_HOST(TNLP_LIST), 0 };
+    const uint32_t fb = 0x04000000u | TNLP_FBA;
+    TNLP_W(&L, 0x9C, fb & 0x00FFFFFFu);
+    TNLP_W(&L, 0x9D, TNLP_STRIDE | ((fb & 0xFF000000u) >> 8));
+    TNLP_W(&L, 0xD2, 3);
+    TNLP_W(&L, 0x15, 0);
+    TNLP_W(&L, 0x16, ((FB_H - 1u) << 10) | (480u - 1u));
+    TNLP_W(&L, 0xD4, 0);
+    TNLP_W(&L, 0xD5, ((FB_H - 1u) << 10) | (480u - 1u));
+    TNLP_W(&L, 0xD6, 0);
+    TNLP_W(&L, 0xD7, 0xFFFF);
+    for (uint32_t cmd = 0x17; cmd <= 0x28; cmd++) TNLP_W(&L, cmd, 0);
+    TNLP_W(&L, 0xD3, 0);
+    TNLP_W(&L, 0x50, 1);
+    TNLP_W(&L, 0x51, 0);
+    TNLP_W(&L, 0xE8, 0);
+    TNLP_W(&L, 0xE9, 0);
+    const float a = (float)c->view_deg * (3.14159265f / 180.0f), cs = cosf(a), sn = sinf(a);
+    const float world[12] = { 1, 0, 0, 0, 1, 0, 0, 0, 1, 0, 0, 0 };
+    const float view[12] = { cs, 0, -sn, 0, 1, 0, sn, 0, cs, 0, 0, 0 };
+    const float proj[16] = { cs, 0, sn, 0, 0, 1, 0, 0, -sn, 0, cs, 0, 0, 0, 0, 1 };
+    tnlp_matrix(&L, 0x3A, world, 12);
+    tnlp_matrix(&L, 0x3C, view, 12);
+    tnlp_matrix(&L, 0x3E, proj, 16);
+    TNLP_W(&L, 0x42, tnlp_f24(240.0f)); TNLP_W(&L, 0x43, tnlp_f24(-136.0f)); TNLP_W(&L, 0x44, tnlp_f24(-32000.0f));
+    TNLP_W(&L, 0x45, tnlp_f24(2048.0f)); TNLP_W(&L, 0x46, tnlp_f24(2048.0f)); TNLP_W(&L, 0x47, tnlp_f24(32767.0f));
+    TNLP_W(&L, 0x4C, (2048u - 240u) << 4);
+    TNLP_W(&L, 0x4D, (2048u - 136u) << 4);
+    TNLP_W(&L, 0x48, tnlp_f24(1.0f)); TNLP_W(&L, 0x49, tnlp_f24(1.0f));
+    TNLP_W(&L, 0x4A, 0); TNLP_W(&L, 0x4B, 0);
+    TNLP_W(&L, 0xC0, 0);
+    if (c->tex) {
+        uint32_t *t = (uint32_t *)SR_HOST(LITC_TEX);
+        for (int i = 0; i < 64; i++) t[i] = 0xFF000000u | c->tex;
+        sr_gpu_vram_dirty(LITC_TEX, 64u * 4u);
+        TNLP_W(&L, 0x1E, 1);
+        TNLP_W(&L, 0xA0, LITC_TEX & 0x00FFFFFFu);
+        TNLP_W(&L, 0xA8, 8u | ((LITC_TEX & 0xFF000000u) >> 8));
+        TNLP_W(&L, 0xB8, (3u << 8) | 3u);
+        TNLP_W(&L, 0xC2, 0); TNLP_W(&L, 0xC3, 3); TNLP_W(&L, 0xC6, 0); TNLP_W(&L, 0xC7, 0);
+        TNLP_W(&L, 0xC9, 0);                      /* MODULATE, RGB */
+        TNLP_W(&L, 0xCB, 0);
+    }
+    /* Lit by nothing until the cell says so: light 0 directional along +z, black colours. */
+    TNLP_W(&L, 0x17, 1);
+    TNLP_W(&L, 0x53, 0);
+    for (uint32_t cmd = 0x54; cmd <= 0x57; cmd++) TNLP_W(&L, cmd, 0);
+    TNLP_W(&L, 0x58, 0xFF); TNLP_W(&L, 0x5B, tnlp_f24(1.0f));
+    TNLP_W(&L, 0x5C, 0); TNLP_W(&L, 0x5D, 0xFF); TNLP_W(&L, 0x5E, 0);
+    for (uint32_t cmd = 0x5F; cmd <= 0x9A; cmd++) TNLP_W(&L, cmd, 0);
+    TNLP_W(&L, 0x65, tnlp_f24(1.0f));
+    TNLP_W(&L, 0x7B, tnlp_f24(1.0f));
+    for (int i = 0; i < LITC_WORDS; i++)
+        if (c->w[i]) TNLP_W(&L, c->w[i] >> 24, c->w[i]);
+    return L;
+}
+
+static uint32_t litc_build(const LitCell *c) {
+    TnlpList L = litc_state(c);
+    static const float xy[4][2] = { { -2, -2 }, { 2, -2 }, { 2, 2 }, { -2, 2 } };
+    uint8_t *d = (uint8_t *)SR_HOST(LITC_VTX);
+    for (int i = 0; i < 4; i++) {
+        const float uv[2] = { 0.5f, 0.5f };
+        const float p[3] = { xy[i][0] / 240.0f, -xy[i][1] / 136.0f, 0.0f };
+        memcpy(d, uv, 8); d += 8;
+        if (c->color) { memcpy(d, &c->color, 4); d += 4; }
+        memcpy(d, c->n, 12); d += 12;
+        memcpy(d, p, 12); d += 12;
+    }
+    TNLP_W(&L, 0x12, 3u | (c->color ? 7u << 2 : 0u) | (3u << 5) | (3u << 7));
+    TNLP_W(&L, 0x10, (LITC_VTX >> 8) & 0x000F0000u);
+    TNLP_W(&L, 0x01, LITC_VTX & 0x00FFFFFFu);
+    TNLP_W(&L, 0x04, (5u << 16) | 4u);
+    TNLP_W(&L, 0x0F, 0);
+    TNLP_W(&L, 0x0C, 0);
+    return TNLP_LIST;
+}
+
+/* A separate highlight that differs from vertex to vertex, in each primitive that carries one. The
+ * vertex colour is the specular material (MATERIALUPDATE bit 2) under a full highlight and every
+ * other term is black, so with LIGHTMODE 1 and a texture the picture is the highlight alone, and
+ * with LIGHTMODE 0 and no texture the same colours are vertex colours. Each renderer must draw the
+ * two as one picture, within a unit. The backend must not hand either to ge.c, except the triangle
+ * under the colour test: its colour differs from pixel to pixel, so both go there (GOURAUD). */
+typedef struct LitShape {
+    const char *name;
+    uint32_t prim, flat, crosses, ctest, n;
+    float p[3][3];              /* pixels from the middle of the screen, and view z when `crosses` */
+    int px, colours;            /* at least this many pixels and colour changes along the rows */
+} LitShape;
+
+static uint32_t lits_build(const LitShape *s, uint32_t separate) {
+    static const uint32_t colour[3] = { 0xFF0020F0u, 0xFF40C010u, 0xFFE06080u };
+    const LitCell c = { s->name, { 0x53000004u, 0x18000001u, 0x5F000001u, 0x91FFFFFFu, 0x5E000000u | separate,
+                                   0x50000000u | !s->flat, 0x1C000000u | s->crosses, 0x27000000u | s->ctest,
+                                   0xD8000003u, 0xD9123456u, 0xDAFFFFFFu },
+                        { 0, 0, 1 }, 1u, separate ? 0xFFFFFFu : 0u, 0u, 0, 0 };
+    TnlpList L = litc_state(&c);
+    if (s->crosses) {
+        const float zn = 0.5f, zf = 100.0f;
+        const float proj[16] = { 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, (zf + zn) / (zn - zf), -1,
+                                 0, 0, 2.0f * zf * zn / (zn - zf), 0 };
+        tnlp_matrix(&L, 0x3E, proj, 16);
+    }
+    uint8_t *d = (uint8_t *)SR_HOST(LITC_VTX);
+    for (uint32_t i = 0; i < s->n; i++) {
+        const float uv[2] = { 0.5f, 0.5f };
+        const float p[3] = { s->p[i][0] / 240.0f, -s->p[i][1] / 136.0f, s->p[i][2] };
+        memcpy(d, uv, 8); d += 8;
+        memcpy(d, &colour[i], 4); d += 4;
+        memcpy(d, c.n, 12); d += 12;
+        memcpy(d, p, 12); d += 12;
+    }
+    TNLP_W(&L, 0x12, 3u | (7u << 2) | (3u << 5) | (3u << 7));
+    TNLP_W(&L, 0x10, (LITC_VTX >> 8) & 0x000F0000u);
+    TNLP_W(&L, 0x01, LITC_VTX & 0x00FFFFFFu);
+    TNLP_W(&L, 0x04, (s->prim << 16) | s->n);
+    TNLP_W(&L, 0x0F, 0);
+    TNLP_W(&L, 0x0C, 0);
+    return TNLP_LIST;
+}
+
+static int coherence_run_highlight_shapes(void) {
+    static const LitShape shapes[] = {
+        { "triangle", 3, 0, 0, 0, 3, { { -60, 40, 0 }, { 60, 40, 0 }, { 0, -40, 0 } }, 1000, 100 },
+        { "flat-triangle", 3, 1, 0, 0, 3, { { -60, 40, 0 }, { 60, 40, 0 }, { 0, -40, 0 } }, 1000, 1 },
+        { "triangle-colour-test", 3, 0, 0, 1, 3, { { -60, 40, 0 }, { 60, 40, 0 }, { 0, -40, 0 } }, 1000, 100 },
+        { "near-crossing", 3, 0, 1, 0, 3, { { -60, 40, -1 }, { 60, 40, -1 }, { 0, -120, 1 } }, 1000, 100 },
+        { "line", 1, 0, 0, 0, 2, { { -60, 30, 0 }, { 60, -10, 0 } }, 60, 60 },
+        { "sprite", 6, 0, 0, 0, 2, { { -40, -30, 0 }, { 40, 30, 0 } }, 1000, 1 },
+        { "point", 0, 0, 0, 0, 1, { { 0, 0, 0 } }, 1, 1 },
+    };
+    static const char *const route[3] = { "software", "backend", "GPU T&L" };
+    const size_t n = (size_t)TNLP_STRIDE * FB_H;
+    const uint32_t fb = 0x04000000u | TNLP_FBA;
+    uint32_t *picture = (uint32_t *)malloc(2u * n * sizeof *picture);
+    if (!picture) return 0;
+    int ok = 1;
+    for (size_t k = 0; k < sizeof shapes / sizeof shapes[0]; k++) {
+        const LitShape *s = &shapes[k];
+        for (int mode = 0; mode < 3; mode++) {
+            GeGpuFallbackCounts before, after;
+            GeGpuColorTestCounts ctest_before, ctest_after;
+            gegpu_fallback_counts(&before);
+            gegpu_color_test_counts(&ctest_before);
+            int drawn = 1;
+            for (uint32_t separate = 0; separate < 2u; separate++) {
+                coherence_reset_targets();
+                memset(SR_HOST(fb), 0, n * 4u);
+                sr_gpu_vram_dirty(fb, (uint32_t)(n * 4u));
+                const uint32_t list = lits_build(s, separate);
+                ge_tnl_set_enabled(mode == 2);
+                ge_set_gpu_hooks(mode ? &k_hooks : NULL);
+                ge_run_list(list, 0);
+                ge_set_gpu_hooks(&k_hooks);
+                ge_tnl_set_enabled(-1);
+                if (mode) {
+                    GeGpuFbDescriptor desc = { .addr = fb, .format = 3, .stride = TNLP_STRIDE, .width = 480, .height = FB_H };
+                    const int sync = gegpu_sync_guest_fb(&desc);
+                    /* What ge.c drew is in guest memory already, with no target to read back. */
+                    if (sync != GEGPU_SYNC_OK && !(s->ctest && sync == GEGPU_SYNC_NO_TARGET)) drawn = 0;
+                }
+                memcpy(picture + separate * n, SR_HOST(fb), n * 4u);
+            }
+            gegpu_fallback_counts(&after);
+            gegpu_color_test_counts(&ctest_after);
+            int px = 0, colours = 0, off = 0;
+            uint32_t last = 0u;
+            for (size_t at = 0; at < n; at++) {
+                const uint32_t want = picture[at] & 0xFFFFFFu, got = picture[n + at] & 0xFFFFFFu;
+                if (want) { px++; if (want != last) { colours++; last = want; } }
+                for (int sh = 0; sh < 24; sh += 8) {
+                    const int d = abs((int)((want >> sh) & 255u) - (int)((got >> sh) & 255u));
+                    if (d > off) off = d;
+                }
+            }
+            unsigned long long soft = 0;
+            for (int e = 0; e < NK_RENDER_EFFECT_COUNT; e++) soft += after.sw_prims[e] - before.sw_prims[e];
+            const unsigned long long gouraud =
+                ctest_after.sw_prims[GEGPU_CTEST_GOURAUD] - ctest_before.sw_prims[GEGPU_CTEST_GOURAUD];
+            const int by_rule = !mode ? soft == 0u : s->ctest ? soft == 2u && gouraud == 2u
+                                                   : soft == 0u && after.gpu_prims != before.gpu_prims;
+            if (!drawn || !by_rule || px < s->px || colours < s->colours || off > 1) {
+                fprintf(stderr, "gpu coherence selftest [lighting/highlight-%s]: FAIL %s: %d pixels, %d colour changes, "
+                                "%d off the vertex colours at most, readback=%d by_ge_c=%llu\n", s->name, route[mode],
+                        px, colours, off, drawn, soft);
+                ok = 0;
+            }
+        }
+    }
+    free(picture);
+    coherence_reset_targets();
+    if (ok)
+        printf("gpu coherence selftest: PASS %-22s shapes=%zu, each separate highlight drawn as the vertex colours "
+               "are\n", "lighting-highlight", sizeof shapes / sizeof shapes[0]);
+    return ok;
+}
+
+static int coherence_run_lighting(void) {
+    static const LitCell cells[] = {
+        /* Material colours, MEASURED on a PSP-3000 (#5669). */
+        { "ambient-diffuse-lit", { 0x5CFFFFFFu, 0x550000FFu, 0x5600FF00u }, { 0, 0, 1 }, 0, 0, 0x0000FFu, 0, 0 },
+        { "ambient-diffuse-unlit", { 0x17000000u, 0x550000FFu, 0x5600FF00u }, { 0, 0, 1 }, 0, 0, 0x0000FFu, 0, 0 },
+        { "update-without-colour", { 0x53000007u, 0x5C404040u, 0x550000FFu, 0x5600FF00u, 0x18000001u, 0x90FFFFFFu },
+          { 0, 0, 1 }, 0, 0, 0x00FF40u, 0, 0 },
+        { "update-with-colour", { 0x53000007u, 0x5C404040u, 0x550000FFu, 0x5600FF00u, 0x18000001u, 0x90FFFFFFu },
+          { 0, 0, 1 }, 0xFF4080C0u, 0, 0x50A0F0u, 0, 0 },
+        /* Highlights, from pspautotests gpu/lighting/specular (a PSP recording in steps of four:
+         * the middle of each step). The cameras turned by 30 degrees are #5687. */
+        { "specular-e4", { 0x57FFFFFFu, 0x18000001u, 0x5F000001u, 0x91FFFFFFu, 0x5B408000u },
+          { 0.29552022f, 0, 0.95533651f }, 0, 0, 0xD2D2D2u, 2, 0 },
+        { "specular-e16", { 0x57FFFFFFu, 0x18000001u, 0x5F000001u, 0x91FFFFFFu, 0x5B418000u },
+          { 0.29858342f, 0, 0.95438355f }, 0, 0, 0x626262u, 2, 0 },
+        { "specular-e5.1", { 0x57FFFFFFu, 0x18000001u, 0x5F000001u, 0x91FFFFFFu, 0x5B40A333u },
+          { 0.47942555f, 0, 0.87758255f }, 0, 0, 0x727272u, 2, 0 },
+        { "specular-e4-turned-left", { 0x57FFFFFFu, 0x18000001u, 0x5F000001u, 0x91FFFFFFu, 0x5B408000u },
+          { -0.56464249f, 0, 0.82533562f }, 0, 0, 0xC6C6C6u, 2, 30 },
+        { "specular-e4-turned", { 0x57FFFFFFu, 0x18000001u, 0x5F000001u, 0x91FFFFFFu, 0x5B408000u },
+          { 0.0094234198f, 0, 0.99995559f }, 0, 0, 0xDADADAu, 2, 30 },
+        { "specular-e4-turned-right", { 0x57FFFFFFu, 0x18000001u, 0x5F000001u, 0x91FFFFFFu, 0x5B408000u },
+          { 0.3050825f, 0, 0.95232594f }, 0, 0, 0x6E6E6Eu, 2, 30 },
+        { "powered-diffuse-e4", { 0x56FFFFFFu, 0x18000001u, 0x5F000002u, 0x90FFFFFFu, 0x5B408000u, 0x633F3504u, 0x653F3504u },
+          { 0.2080922f, 0, 0.97810924f }, 0, 0, 0x6E6E6Eu, 2, 0 },
+        /* Spot lights, from pspautotests gpu/commands/light: direction (1, 1, 1), the light one unit
+         * before or behind the quad, exponents 1 and 2, and a cutoff it does not reach. */
+        { "spot-front", { 0x55FFFFFFu, 0x56FFFFFFu, 0x18000001u, 0x5F000200u, 0x6F3F8000u, 0x703F8000u, 0x713F8000u, 0x8FFF0000u, 0x9000FF00u, 0x873F8000u }, { 0, 0, 1 }, 0, 0, 0x949400u, 1, 0 },
+        { "spot-front-e2", { 0x55FFFFFFu, 0x56FFFFFFu, 0x18000001u, 0x5F000200u, 0x6F3F8000u, 0x703F8000u, 0x713F8000u, 0x8FFF0000u, 0x9000FF00u, 0x87400000u }, { 0, 0, 1 }, 0, 0, 0x545400u, 1, 0 },
+        { "spot-behind", { 0x55FFFFFFu, 0x56FFFFFFu, 0x18000001u, 0x5F000200u, 0x6F3F8000u, 0x703F8000u, 0x713F8000u, 0x8FFF0000u, 0x9000FF00u, 0x873F8000u, 0x65BF8000u }, { 0, 0, 1 }, 0, 0, 0x000000u, 0, 0 },
+        { "spot-cutoff", { 0x55FFFFFFu, 0x56FFFFFFu, 0x18000001u, 0x5F000200u, 0x6F3F8000u, 0x703F8000u, 0x713F8000u, 0x8FFF0000u, 0x9000FF00u, 0x873F8000u, 0x8B3F6666u }, { 0, 0, 1 }, 0, 0, 0x000000u, 0, 0 },
+        /* The first of them on each other light, with light 0 off and its direction, exponent and cutoff such
+         * that a light reading them would be dark. */
+        { "spot-light-1", { 0x55FFFFFFu, 0x56FFFFFFu, 0x6FBF8000u, 0x70BF8000u, 0x71BF8000u, 0x87428000u, 0x8B400000u,
+          LITC_SPOT(1u) }, { 0, 0, 1 }, 0, 0, 0x949400u, 1, 0 },
+        { "spot-light-2", { 0x55FFFFFFu, 0x56FFFFFFu, 0x6FBF8000u, 0x70BF8000u, 0x71BF8000u, 0x87428000u, 0x8B400000u,
+          LITC_SPOT(2u) }, { 0, 0, 1 }, 0, 0, 0x949400u, 1, 0 },
+        { "spot-light-3", { 0x55FFFFFFu, 0x56FFFFFFu, 0x6FBF8000u, 0x70BF8000u, 0x71BF8000u, 0x87428000u, 0x8B400000u,
+          LITC_SPOT(3u) }, { 0, 0, 1 }, 0, 0, 0x949400u, 1, 0 },
+        /* Separate highlights, MEASURED on a PSP-3000 (#5671): light 404040, highlight 606060. The
+         * texel is 8040c0 (0xBBGGRR), and REPLACE clips where the sum passes ff. */
+        { "highlight-mixed", { 0x56FFFFFFu, 0x57FFFFFFu, 0x18000001u, 0x5F000001u, 0x90404040u, 0x91606060u }, { 0, 0, 1 }, 0, 0x8040C0u, 0x502878u, 1, 0 },
+        { "highlight-separate", { 0x5E000001u, 0x56FFFFFFu, 0x57FFFFFFu, 0x18000001u, 0x5F000001u, 0x90404040u, 0x91606060u }, { 0, 0, 1 }, 0, 0x8040C0u, 0x807090u, 1, 0 },
+        { "highlight-separate-replace", { 0x5E000001u, 0xC9000003u, 0x56FFFFFFu, 0x57FFFFFFu, 0x18000001u, 0x5F000001u, 0x90404040u, 0x91606060u }, { 0, 0, 1 }, 0, 0x8040C0u,
+          0xE0A0FFu, 0, 0 },
+        { "highlight-separate-untextured", { 0x5E000001u, 0x56FFFFFFu, 0x57FFFFFFu, 0x18000001u, 0x5F000001u, 0x90404040u, 0x91606060u }, { 0, 0, 1 }, 0, 0, 0xA0A0A0u, 0, 0 },
+    };
+    static const char *const route[3] = { "software", "backend", "GPU T&L" };
+    const uint32_t fb = 0x04000000u | TNLP_FBA;
+    int ok = 1;
+    unsigned taken_cells = 0;
+    for (size_t k = 0; k < sizeof cells / sizeof cells[0]; k++) {
+        const LitCell *c = &cells[k];
+        for (int mode = 0; mode < 3; mode++) {
+            unsigned long long taken = 0;
+            coherence_reset_targets();
+            memset(SR_HOST(fb), 0, TNLP_STRIDE * FB_H * 4u);
+            sr_gpu_vram_dirty(fb, TNLP_STRIDE * FB_H * 4u);
+            const uint32_t list = litc_build(c);
+            ge_tnl_set_enabled(mode == 2);
+            ge_tnl_counts(NULL, NULL, 1);
+            ge_set_gpu_hooks(mode ? &k_hooks : NULL);
+            ge_run_list(list, 0);
+            ge_set_gpu_hooks(&k_hooks);
+            ge_tnl_counts(&taken, NULL, 0);
+            ge_tnl_set_enabled(-1);
+            if (mode) {
+                GeGpuFbDescriptor desc = { .addr = fb, .format = 3, .stride = TNLP_STRIDE, .width = 480, .height = FB_H };
+                if (gegpu_sync_guest_fb(&desc) != GEGPU_SYNC_OK) {
+                    fprintf(stderr, "gpu coherence selftest [lighting/%s]: the readback failed\n", c->name);
+                    ok = 0;
+                    continue;
+                }
+            }
+            const uint32_t got = ((const uint32_t *)SR_HOST(fb))[136u * TNLP_STRIDE + 240u] & 0x00FFFFFFu;
+            int off = 0;
+            for (int ch = 0; ch < 24; ch += 8) {
+                const int d = abs((int)((got >> ch) & 255u) - (int)((c->want >> ch) & 255u));
+                if (d > off) off = d;
+            }
+            const int want_tnl = mode == 2 && s_vs_tnl != VK_NULL_HANDLE;
+            if (off > c->tol || (taken > 0) != want_tnl) {
+                fprintf(stderr, "gpu coherence selftest [lighting/%s]: FAIL %s gives %06x, a PSP %06x "
+                                "(gpu_tnl_prims=%llu)\n", c->name, route[mode], (unsigned)got, (unsigned)c->want, taken);
+                ok = 0;
+            }
+            taken_cells += taken > 0;
+        }
+    }
+    coherence_reset_targets();
+    if (ok)
+        printf("gpu coherence selftest: PASS %-22s cells=%zu gpu_tnl_cells=%u, each the PSP's colour in software "
+               "and on the backend\n", "lighting", sizeof cells / sizeof cells[0], taken_cells);
+    if (!coherence_run_highlight_shapes()) ok = 0;
     return ok;
 }
 
@@ -22150,6 +22477,7 @@ static int coherence_selftest_cases(void) {
         if (strncmp(only, "dst-read-", 9) == 0) return coherence_run_dst_read_one(only);
         if (strcmp(only, "stencil-once") == 0) return coherence_run_stencil_once();
         if (strcmp(only, "tnl-parity") == 0) return coherence_run_tnl_parity();
+        if (strcmp(only, "lighting") == 0) return coherence_run_lighting();
         if (strcmp(only, "stencil-order") == 0) return coherence_run_stencil_order();
         if (strcmp(only, "stencil-parity") == 0) return coherence_run_stencil_parity();
         if (strcmp(only, "logic-op") == 0) return coherence_run_logic_op();
@@ -22319,6 +22647,7 @@ static int coherence_selftest_cases(void) {
     if (!coherence_run_stencil_once()) ok = 0;
     if (!coherence_run_stencil_order()) ok = 0;
     if (!coherence_run_tnl_parity()) ok = 0;
+    if (!coherence_run_lighting()) ok = 0;
     /* Last: it rewrites ge.c's depth surface. */
     if (!coherence_run_scaled_upload()) ok = 0;
     if (!coherence_run_readback_rows()) ok = 0;
