@@ -307,6 +307,16 @@ void     sr_perf_note_render(uint32_t addr, uint32_t bytes);
  * scheduler thread, which runs the guest, GE lists and the presenter: the CPU time that thread
  * used from one new frame to the next is the frame's host work. */
 void     sr_perf_present_frame(uint32_t buffer, uint32_t bytes, uint32_t vcount);
+/* SR_CONTENT_CADENCE=1 (developer only, off by default, needs the counters on): whether the
+ * picture itself changed from one shown frame to the next, which neither presents nor new_frames
+ * says. sr_perf_content_on is the one test a presenter makes. For each frame it showed it passes
+ * the host pixels it already has (0xXXRRGGBB words, `stride` of them per row), or NULL when the
+ * frame exists only on the GPU: that one counts as missing, and nothing is read back for it. Only
+ * the colours of the width x height picture count, not the top byte or the words past the
+ * width. A sample is compared with the last frame sampled, so with frames missing in between
+ * `changed` is a lower bound. Costs host time on the calling thread; no guest clock is touched. */
+extern int sr_perf_content_on;
+void     sr_perf_content_frame(const uint32_t *px, uint32_t width, uint32_t height, uint32_t stride);
 void     sr_perf_aot_begin(uint32_t pc);
 void     sr_perf_aot_end(void);
 void     sr_perf_aot_instruction(uint32_t pc, uint32_t opcode);
@@ -367,6 +377,9 @@ typedef struct SrPerfLiveInterval {
     uint64_t vk_pipeline_ns;
     uint64_t vk_readback_ns;
     uint64_t audio_underruns;     /* summed over the PERF_AUDIO channels */
+    uint64_t content_changed;     /* the PERF_CONTENT line's counts; all 0 without SR_CONTENT_CADENCE */
+    uint64_t content_repeated;
+    uint64_t content_missing;
 } SrPerfLiveInterval;
 
 /* The closed intervals, newest last, in a fixed ring: a full ring drops its oldest. */

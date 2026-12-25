@@ -501,6 +501,7 @@ does not make this file stale. `--details` prints them to stdout.
 | `sr_profile_test_block_count` | `rt/recomp.c` | yes | none | `rt/recomp.c`: upstream_derived |
 | `sr_profile_test_lookup_drops` | `rt/recomp.c` | yes | none | `rt/recomp.c`: upstream_derived |
 | `sr_profile_test_reset` | `rt/recomp.c` | yes | none | `rt/recomp.c`: upstream_derived |
+| `sr_profile_top_blocks` | `rt/gui.c`, `rt/recomp.c` | yes | production-runtime-only | `rt/gui.c`: upstream_derived; `rt/recomp.c`: upstream_derived |
 | `sr_r16` | `rt/recomp.h` | yes | emitter-reached (via `MEM_R16`) | `rt/recomp.h`: upstream_derived |
 | `sr_r16_slow` | `rt/recomp.h` | yes | production-runtime-only | `rt/recomp.h`: upstream_derived |
 | `sr_r32` | `rt/recomp.h` | yes | emitter-reached (via `MEM_R32`) | `rt/recomp.h`: upstream_derived |

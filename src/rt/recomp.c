@@ -147,6 +147,26 @@ void sr_profile_block(uint32_t target_pc) {
     }
 }
 
+unsigned sr_profile_top_blocks(SrProfBlock *out, unsigned max, uint64_t *total) {
+    unsigned n = 0;
+    *total = 0;
+    if (!g_prof_enabled) return 0;
+    for (int i = 0; i < PROF_HASH_SIZE; i++) {
+        const SrProfEntry *e = &g_prof_table[i];
+        if (!e->used || e->block_count == 0) continue;
+        *total += e->block_count;
+        unsigned at = n;
+        while (at > 0 && (out[at - 1u].count < e->block_count ||
+                          (out[at - 1u].count == e->block_count && out[at - 1u].pc > e->pc))) at--;
+        if (at >= max) continue;
+        if (n < max) n++;
+        memmove(&out[at + 1u], &out[at], (n - at - 1u) * sizeof(*out));
+        out[at].pc = e->pc;
+        out[at].count = e->block_count;
+    }
+    return n;
+}
+
 #ifdef SR_PROFILER_SELFTEST
 void sr_profile_test_reset(void) {
     memset(g_prof_table, 0, sizeof(g_prof_table));
