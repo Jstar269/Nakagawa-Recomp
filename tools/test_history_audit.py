@@ -364,15 +364,16 @@ class TestHistoryAudit(unittest.TestCase):
                     binary = b"\0\xff" + data
                     self.assertEqual(
                         signature.found_in(history_audit.Content(binary)),
-                        signature.in_binary and signature.pattern.search(binary.decode("latin-1")) is not None,
+                        signature in history_audit.SECRETS
+                        and signature.pattern.search(binary.decode("latin-1")) is not None,
                         f"{binary!r}")
             self.assertEqual(verdicts, {True, False}, f"signature {number} needs matches and near-misses")
 
     def test_a_private_root_outside_ascii_has_no_needle(self):
         # Bytes lowercase only ASCII letters, so a capital E acute in a root would never be
         # found through a needle that spells it.
-        signature, = history_audit.private_root_signatures(("Q:/\u00c9tude",))
-        for text, expected in (("see q:/\u00e9tude/x", True), ("see Q:/\u00c9TUDE", True), ("Q:/etude", False)):
+        signature, = history_audit.private_root_signatures(("Q:/\u00c9tude/a",))
+        for text, expected in (("see q:/\u00e9tude/a", True), ("see Q:/\u00c9TUDE/A", True), ("Q:/etude/a", False)):
             self.assertIs(signature.found_in(history_audit.Content(text.encode("utf-8"))), expected, text)
 
     def test_the_payload_test_rules_out_no_base64_or_whitespace_character(self):
