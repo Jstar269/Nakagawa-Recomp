@@ -115,7 +115,7 @@ Roadmap items decided with the table:
   state homes. A Linux or macOS install from before
   [#324](https://github.com/Jstar269/nakagawa-recomp/issues/324) keeps its `nakagawa-recomp` or
   `NakagawaRecomp` folders while they exist; no move is offered.
-* **Code signing:** v0.0.1, v0.0.2, v0.0.3 and v0.0.4 ship unsigned. Until a build is signed, each
+* **Code signing:** Windows releases through v0.1.0 lack an Authenticode signature. Until a build is signed, each
   release publishes the ZIP's SHA-256 and GitHub build attestations for every binary, and the release notes
   explain the SmartScreen prompt. The signing procedure is prepared
   ([`RELEASE_SIGNING.md`](RELEASE_SIGNING.md#sign-the-windows-binaries-authenticode)) and waits for the
@@ -846,7 +846,7 @@ below against the option table and the variables in `docs/SETUP.md`.
 | --- | --- | --- |
 | Build and toolchain inputs | `BUILD_DIR`, `BUILD_ROOT`, `CC`, `GAME_NAME`, `MSYS_PATH`, `NK_BUILD_ROOT`, `NK_INSTALL_ROOT`, `NK_PACKAGE_JOBS`, `NK_POWERSHELL`, `PYTHON`, `SDL3_DIR`, `SDL3_DLL`, `SDL3_PATH`, `SDL3_TTF_DLL`, `TITLE_MANIFEST`, `VULKAN_SDK` | These inputs select compilers, interpreters, dependency paths, or build inputs and outputs. The Vulkan tool uses `VULKAN_SDK` after an explicit SDK path (`tools/vulkan_sdk.py`). SDL discovery consults `SDL3_DIR`, then `SDL3_PATH`, when no explicit path was given (`tools/nk_doctor_checks.py`). The staged SDL library overrides are `SDL3_DLL` and `SDL3_TTF_DLL`. |
 | Documented runtime overrides | `SR_ACE`, `SR_CHEATS`, `SR_CHEATS_FILE`, `SR_FPS_CAP`, `SR_GPU_PIPELINE_CACHE`, `SR_MEMSTICK`, `SR_MOVIE_UPSCALE`, `SR_PRESENT_SCALING`, `SR_PRESENT_UPSCALE`, `SR_RECORD`, `SR_REPLAY`, `SR_SYSTEM_REGISTRY`, `SR_TEX_SCALE_BUDGET_MB`, `SR_USER_DATA_ROOT`, `SR_VIDEO`, `SR_VIDEOREC_DIR`, `SR_WATCHDOG_EXIT` | These listed runtime controls are user-facing and follow the notice policy below. The registry carries each name's kind and default. An invalid `SR_USER_DATA_ROOT` is refused by name. Point `SR_MEMSTICK` at a folder on the computer, never at a real Memory Stick, an SD card or a network drive: the game writes and deletes files there. `SR_SYSTEM_REGISTRY` overrides the registry overlay path (`src/rt/hle_data.c:107-144`): an empty value falls back to the default, and a configured file that cannot be read leaves the change in memory only (`src/rt/hle.c:2190-2200`). |
-| Launcher-owned, not user knobs | `NK_INPUT_PROFILE`, `PSP_ISO`, `SR_ADHOC_ENABLED`, `SR_ADHOC_OFF_FILE`, `SR_ADHOC_PORT_OFFSET`, `SR_ADHOC_SERVER`, `SR_CHEATS`, `SR_CHEATS_CHOICES`, `SR_CHEATS_FILE`, `SR_DATAROOT`, `SR_DISC_ID`, `SR_GAME_TITLE`, `SR_LOCAL_PLAY_HOST`, `SR_MODULE_DIR`, `SR_SAVES_CLAIMS`, `SR_TEX_REPLACE`, `SR_USER_DATA_ROOT` | For player starts, settings and validated launch paths determine the child values for cheats, online ad hoc and Local play, guest modules, texture packs and the data directories (`src/core/nk_launch.c`). `SR_SAVES_CLAIMS` names the game's saves claims record on the shared Memory Stick (#2744); the launcher sets it only for a package launch on the shared stick, and an unset value records nothing. `NK_INPUT_PROFILE` is the path the launcher exports for the child. When it has none, it exports the bare name so an inherited value is removed (`src/core/nk_launch.c:1869-1873`, `:1998-2006`). The direct-runtime uses of these variables do not change the player launch contract. |
+| Launcher-owned, not user knobs | `NK_INPUT_PROFILE`, `PSP_ISO`, `SR_ADHOC_ENABLED`, `SR_ADHOC_NAME_MARK`, `SR_ADHOC_OFF_FILE`, `SR_ADHOC_PORT_OFFSET`, `SR_ADHOC_SERVER`, `SR_CHEATS`, `SR_CHEATS_CHOICES`, `SR_CHEATS_FILE`, `SR_DATAROOT`, `SR_DISC_ID`, `SR_GAME_TITLE`, `SR_LOCAL_PLAY_HOST`, `SR_MODULE_DIR`, `SR_SAVES_CLAIMS`, `SR_TEX_REPLACE`, `SR_USER_DATA_ROOT` | For player starts, settings and validated launch paths determine the child values for cheats, online ad hoc and Local play, guest modules, texture packs and the data directories (`src/core/nk_launch.c`). `SR_SAVES_CLAIMS` names the game's saves claims record on the shared Memory Stick (#2744); the launcher sets it only for a package launch on the shared stick, and an unset value records nothing. `NK_INPUT_PROFILE` is the path the launcher exports for the child. When it has none, it exports the bare name so an inherited value is removed (`src/core/nk_launch.c:1869-1873`, `:1998-2006`). The direct-runtime uses of these variables do not change the player launch contract. |
 | Inherited fallback, not a launcher export | `SR_INPUT_PROFILE` | The runtime reads it only when `NK_INPUT_PROFILE` is unset or empty (`src/core/nk_input_profile.c:2491-2493`; `src/rt/env_registry.h:173`). It is the older name and a fallback, not an alias the launcher writes; an inherited value can reach a launch whose `NK_INPUT_PROFILE` is unset. |
 | Retired runtime overrides | `SR_GLYPHS`, `SR_SMART_2D`, `SR_TEX_SCALE` | Nonempty inherited values are masked on player starts. A directly started runtime refuses nonempty values by name. These controls now use keys in `SR_ACE` (`src/rt/ace.c`). |
 | Diagnostic and developer-only | `SR_DEBUG`, `SR_GE_TIMING`, `SR_HEADLESS_ACCEPT_PRESENTED_FRAMES`, `SR_WINDOW_HIDDEN` | Diagnostic logging, the GE timing model and the frame-acceptance checkpoint are developer controls. `SR_WINDOW_HIDDEN` keeps a test or scripted run off the desktop: hidden presenter windows, and the player's message boxes written to stderr instead. `docs/DEBUGGING.md` describes other registry families, including log, flight recorder and snapshot controls. |
@@ -886,7 +886,7 @@ existing contract in effect. The earliest removal is in a later release.
 
 Maintainers check the notice at release review. The player and the readers
 enforce the option parsing and file checks described in this section. The
-draft [v0.1.0 release notes](RELEASE_NOTES_v0.1.0.md#player-stability-policy) summarize this policy
+[v0.1.0 release notes](RELEASE_NOTES_v0.1.0.md#player-stability-policy) summarize this policy
 ([#2745](https://github.com/Jstar269/nakagawa-recomp/issues/2745)).
 
 ### The remaining contracts in detail
@@ -1016,6 +1016,12 @@ The attestation workflow writes and attests it with the binaries, and
 its size and SHA-256 (`RUNTIME_FILE_MISSING`, `RUNTIME_FILE_CHANGED`), no unlisted `.exe` or
 `.dll` (`RUNTIME_FILE_UNLISTED`), imports unchanged (`RUNTIME_IMPORTS_CHANGED`) and a licence
 record in `THIRD_PARTY_NOTICES/index.json` for every DLL (`RUNTIME_LICENCE_RECORD_MISSING`).
+Writing and checking both refuse a file named as libcurl in `bin/` (`libcurl.so` or
+`libcurl-gnutls.so`, alone or with numeric version parts such as `libcurl.so.4.8.0`), whatever it
+holds (`RUNTIME_HOST_ONLY_LIBRARY`); a companion such as `libcurl.so.4.LICENSE` is not refused.
+The Linux HTTPS transport of [#5102](https://github.com/Jstar269/nakagawa-recomp/issues/5102) loads
+the host's libcurl by name, and the player's `$ORIGIN` run path would find such a copy first
+([#5169](https://github.com/Jstar269/nakagawa-recomp/issues/5169)).
 `tools/stage_install.py` writes the same file into an installed `bin/`, so portable and
 installed layouts share one identity contract. The player does not read it yet; a start-time
 check is open under #324.
@@ -1098,8 +1104,8 @@ save-root semantics unchanged.
 
 Updates today: Check for updates (`src/player/update_check.c`) asks GitHub for a newer release. Only a build
 that carries both update-signing keys downloads it, and only when the release carries both signatures of its
-checksum file ([`RELEASE_SIGNING.md`](RELEASE_SIGNING.md)); no release and no build of `main` carries those
-keys yet, so the player links to the release page instead. Where the download is available it puts the
+checksum file ([`RELEASE_SIGNING.md`](RELEASE_SIGNING.md)); no release up to v0.0.4 carries those
+keys, and a player without them links to the release page instead. Where the download is available it puts the
 release ZIP into
 `<user data>\downloads\`, keeps it only when its SHA-256 matches the signed `.sha256`, and
 INSTALL unpacks it into `<folder>.partial` beside the running version, checks every file

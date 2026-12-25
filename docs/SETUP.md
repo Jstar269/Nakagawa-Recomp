@@ -1,6 +1,6 @@
 # Setup: requirements, install and build
 
-> **Which version is this?** These pages describe the development version (`main`), so a feature described here may be newer than the latest release. To read the pages as they were at a release, pick that release's tag in the branch menu on GitHub, for example [`v0.0.4`](https://github.com/Jstar269/Nakagawa-Recomp/tree/v0.0.4/docs).
+> **Which version is this?** These pages describe the development version (`main`), so a feature described here may be newer than the latest release. To read the pages as they were at a release, pick that release's tag in the branch menu on GitHub, for example [`v0.1.0`](https://github.com/Jstar269/Nakagawa-Recomp/tree/v0.1.0/docs).
 
 Windows 11 x64 remains the supported desktop baseline. A Linux x64 archive is Experimental
 ([install it](#linux-x64-archive-experimental)). To play a game you own, start with
@@ -223,10 +223,10 @@ In short: 8 GB of RAM is the minimum and 16 GB is recommended. The details below
   the cache in `~/.cache/nakagawa-recomp` and the logs in `~/.local/state/nakagawa-recomp/logs` (or under
   `$XDG_CACHE_HOME` and `$XDG_STATE_HOME`); an XDG variable that is not an absolute path is ignored, as
   the XDG specification says. Without `HOME` (or an absolute `$XDG_DATA_HOME`) there is no data folder,
-  and the Python tools stop with `DATA_DIR_UNAVAILABLE`. On `main`, desktop games launched from packages
+  and the Python tools stop with `DATA_DIR_UNAVAILABLE`. Desktop games launched from packages
   normally use one shared Memory Stick in the active profile's `saves` folder:
   [Your saves: the shared Memory Stick](#your-saves-the-shared-memory-stick).
-  The v0.0.4 player keeps each game's saves in its own `saves/<DISC_ID>` folder.
+  v0.0.4 and older keep each game's saves in its own `saves/<DISC_ID>` folder.
 - **If you used an earlier Linux or macOS build.** While any of its folders exists, Nakagawa keeps
   using it, even an empty one: on Linux `~/.local/share/nakagawa-recomp` (or
   `$XDG_DATA_HOME/nakagawa-recomp`), its `saves` folder, and `~/.config/nakagawa-recomp` (or
@@ -407,7 +407,7 @@ when the lock can be handed to the game's process.
 ## Install, update and uninstall (Windows)
 
 Nakagawa is a portable ZIP ([#324](https://github.com/Jstar269/nakagawa-recomp/issues/324)), and a release can also
-carry a per-user installer, [`Setup.exe`](#windows-installer-setupexe); v0.0.4, like v0.0.3, is the ZIP only. In a normal install the unpacked folder, or the installed
+carry a per-user installer, [`Setup.exe`](#windows-installer-setupexe). v0.1.0 has both; v0.0.3 and v0.0.4 are the ZIP only. In a normal install the unpacked folder, or the installed
 program, holds nothing you create, so installing and removing it never touches your games or saves.
 [Portable mode](#portable-mode-portabletxt) is the exception: there your library, saves and settings are in the
 `data` folder beside `nakagawa_player.exe`, so deleting the program folder deletes them. Copy that `data` folder
@@ -415,8 +415,8 @@ somewhere safe before you delete or replace a portable copy.
 
 **Install.** Unpack `nakagawa-recomp-<version>-windows-x64.zip` into a folder of your choice (a read-only folder
 works) and start `bin\nakagawa_player.exe`. On the first start the player asks for a nickname (**Skip** keeps
-**Player**), then opens the library; [`FIRST_GAME.md`](FIRST_GAME.md) goes on from there with a demo and your
-first game. For a Start-menu or Desktop entry, right-click the executable and
+**Player**) and whether to tell you when a newer version is out ([Network use](#network-use)), then opens the
+library; [`FIRST_GAME.md`](FIRST_GAME.md) goes on from there with a demo and your first game. For a Start-menu or Desktop entry, right-click the executable and
 choose **Pin to Start**, or send a shortcut to the Desktop. From a source checkout,
 `python tools/stage_install.py --dest "<folder>" --start-menu-shortcut --desktop-shortcut` stages the same layout and writes
 both shortcuts with the player's taskbar identity, so the player and the games it starts share one taskbar
@@ -464,8 +464,7 @@ picture cannot be written after the list changed, the list is put back and the f
 put back, its saved copy is kept and named. Nakagawa never removes a shortcut or the pictures it copied.
 
 **Update.** A copy installed with `Setup.exe` updates by running the next release's Setup (see [below](#windows-installer-setupexe)). For a ZIP copy, **CHECK FOR UPDATES** only looks for a newer release. A build that carries an update-signing key ([`RELEASE_SIGNING.md`](RELEASE_SIGNING.md)) can then download its ZIP and install it, two more clicks; installing unpacks the verified ZIP into a new folder next to the running one and leaves the old
-one. No release and no build of `main` carries that key yet, so the player doesn't download updates itself and
-links to the release page. Unpack the new ZIP into a new folder. A separate ZIP folder still uses the same
+one. Players through v0.0.4 lack the key. Download v0.1.0 by hand from the release page. Unpack the new ZIP into a new folder. A separate ZIP folder still uses the same
 default profile.
 Back up the active profile before starting the new version. For a portable profile, follow the
 [copy and verification steps below](#portable-mode-portabletxt). If you already use `--user-data-root=<folder>`,
@@ -1270,7 +1269,7 @@ can find the file on case-sensitive systems. Experimental entries require the ma
 
 A release can also carry `nakagawa-recomp-<version>-windows-x64-setup.exe`
 ([#2208](https://github.com/Jstar269/nakagawa-recomp/issues/2208)), a per-user installer with the same files as the
-ZIP. v0.0.3 and v0.0.4 do not carry it. It needs no administrator and installs to `%LOCALAPPDATA%\Programs\Nakagawa Recomp` (you can choose another
+ZIP. v0.1.0 carries it; v0.0.3 and v0.0.4 do not. It needs no administrator and installs to `%LOCALAPPDATA%\Programs\Nakagawa Recomp` (you can choose another
 folder). It adds a Start-menu entry and, if you tick it, a Desktop one, both with the player's taskbar identity, and
 an entry under Apps & features. It makes no network call.
 
@@ -1541,8 +1540,8 @@ To verify that system fonts are in place:
 
 ## 3. Build
 
-**Quick start.** A checkout of `main` is the development version, toward v0.1.0. To build the released version, check out the
-`v0.0.4` tag, whose player calls itself `0.0.4`.
+**Quick start.** A checkout of `main` is the development version, whose player calls itself `0.1.1-dev`. To build
+the released version, check out the `v0.1.0` tag, whose player calls itself `0.1.0`.
 
 1. Get the source and build the player from its folder:
    `git clone https://github.com/Jstar269/Nakagawa-Recomp.git`, then `cd Nakagawa-Recomp`, then
@@ -1644,11 +1643,11 @@ output directory contains spaces, the route builds in a Make-safe workspace—re
 the finished package to the destination. If neither fallback is available, or if the path contains
 characters that Make recipes cannot quote, the route stops with the named `PACKAGE_UNSUPPORTED_PATH`
 boundary.
-An enhancement data root is read in place rather than copied. When its path has a space or another
-character Make cannot take, the route uses its 8.3 short form on Windows, and stops with
-`PACKAGE_UNSUPPORTED_PATH` naming the data root when no short form exists (a volume with 8.3 names
-turned off, or any other platform). `NK_BUILD_ROOT` does not help there; move the data root to a
-location without such characters.
+An enhancement data root is read in place rather than copied. When its path has a space, the route uses
+its 8.3 short form on Windows. A letter or another character Make cannot take gives it a plain name there,
+as for the other folders. The route stops with `PACKAGE_UNSUPPORTED_PATH` naming the data root when a spaced
+path has no short form (a volume with 8.3 names turned off), and on any other platform. `NK_BUILD_ROOT` does
+not help there; move the data root to a location without such characters.
 On Windows, a folder with a letter outside plain ASCII, or with an apostrophe, a bracket or another character Make
 or cmd.exe takes for something else, gets a plain name for the build: `José`, `O'Brien` or `Łukasz`, for example
 ([#5618](https://github.com/Jstar269/Nakagawa-Recomp/issues/5618)). That is its 8.3 short name where it is plain,
@@ -1914,6 +1913,9 @@ notes it, and the `_L` lines after it stay with the cheat before it.
 `Cheats on: 2 (1 refused)` when the file also turned on a cheat that cannot run. The marker cannot
 be hidden. It is drawn on the window only, not into captures, recordings or the game's own frame.
 The run's log says what the file held and names every refusal on lines that start `CHEATS:`.
+
+**Not online.** A game whose cheats have been applied does not connect in Online play or Local play until you turn
+cheats off and start it again. A message in the game says so.
 
 **When they apply.** The cheats that are on are applied once per VBLANK, 59.94 times a second,
 after that VBLANK's interrupt handlers and its pad sample. A button condition reads that sample,
@@ -2193,7 +2195,7 @@ runtime can make is listed below, and each is opt-in and off by default.
 | What | Host | When | Controlled by |
 | --- | --- | --- | --- |
 | Build-tool download | `www.python.org`, `repo.msys2.org` (HTTPS) | Only after you select **DOWNLOAD** on the BUILD GAME consent card, which BUILD FOR ANDROID opens too when the tools are missing | That consent card, per build |
-| Check for updates | `api.github.com` (HTTPS) | When you select **CHECK FOR UPDATES** (Settings > Updates), or once at start if you turn on **Check at start** (off by default) | That button, and that switch |
+| Check for updates | `api.github.com` (HTTPS) | When you select **CHECK FOR UPDATES** (Settings > Updates), or once at start if you turn on **Check at start** (off by default). **Yes** to "Tell me when a newer version is out?", which the player asks once, turns it on and checks right away; no answer means off, and Android doesn't ask | That button, that switch, and that question |
 | Update download | `github.com`, which redirects to `release-assets.githubusercontent.com` (HTTPS) | Only after a check finds a newer version and you select **DOWNLOAD** | That button, per download |
 | RetroAchievements | `retroachievements.org`, and `media.retroachievements.org` for badge pictures (HTTPS) | Only after you enable **Achievements** in Settings > Online and developer options and accept the consent screen; sign-in, achievement-set, session, unlock and Rich Presence requests follow while it is enabled, and the badge pictures of a loaded set while you are signed in | The Achievements switch and its consent screen |
 | Download cover art | `thumbnails.libretro.com` (HTTPS) | When **Download cover art** is on (Settings > Online and developer, off by default), once per verified Redump disc not yet cached | That switch, and **Refresh cover art** (Settings > Build tools and cache) |
@@ -2201,6 +2203,7 @@ runtime can make is listed below, and each is opt-in and off by default.
 | Show news | `raw.githubusercontent.com` (HTTPS) | The first time you open About after turning **Show news** on or starting with it on, and when you select **Refresh** in the News card | **Settings > Online and developer > Show news**, off by default |
 | Online play (ad hoc relay) | The shipped servers `socom.cc`, `relay.arenaanywhere.site`, `relay-usa.arenaanywhere.site`, `relay-sa.arenaanywhere.site` and `relay-asia.arenaanywhere.site`, a relay server you pick from PPSSPP's list (any host it names), or a server you enter yourself (`27312` lobby, `27313` data, plain TCP) | Only after you select **TURN ON** on the Online play card, which names that exact server, and only while a game that starts PSP ad hoc networking runs | The Online play card; **Settings > Online and developer > Online play** (`online_play` in `settings.json`, off by default) turns it off and ends the connection |
 | Online play server list | `metadata.ppsspp.org` (HTTPS) | Only while Online play is on, when you open the server picker or select **Refresh list** in it | Online play being on; no download starts at start, in the background, or while Online play is off, and one already under way when you turn it off finishes but its list is thrown away |
+| Online player count | The selected server's public status address, HTTPS only, where the player ships one: `www.socom.cc`, `po.mgn.pub`, `adhoc.eahub.eu`, `relay-sa.arenaanywhere.site`, `relay.arenaanywhere.site`, `relay-asia.arenaanywhere.site`, `adhoc.gamesnexus.ovh`, `adhoc.cvn-play.top`, `cat.wjg.jp`, `status-brazil-01.sprawl-relay.link`, `pspbrasil.duckdns.org` or `132.226.189.224` | Only while Online play is on and the library or a game's page is open, at most once every 5 minutes, and 10 minutes after a failed answer | The Online play card, which says so; turning Online play off stops it |
 | Local play (home network, Experimental) | No internet host. Hosting: this device listens on the one home-network address you chose (`27312` lobby, `27313` data, plain TCP) and accepts only devices on that address's subnet. Joining: the hosting device's address you typed, same ports | Only after you select **TURN ON** on the Local play card, which names that exact address and role, and only while a game that starts PSP ad hoc networking runs; a hosting game listens from its ad hoc start to its end | The Local play card; the **Local play** switch on **Settings > Online and developer > Online play** (`local_play` in `settings.json`, off by default) turns it off and ends the running game's room |
 | Download cheat database | `raw.githubusercontent.com` (HTTPS) | Only when you select **DOWNLOAD** on **Cheat database** (Settings > Online and developer): one request for the project's list of sources, then, after you confirm the source it names, one for that database | That button and its confirmation, per download |
 
@@ -2256,20 +2259,26 @@ server, opens the card, which names that exact server and lists what is sent, wi
 Its two connections are **unencrypted plain TCP** with no sign-in: lobby port `27312` and data
 relay port `27313` by default, so anyone on the network path or operating the server can read the
 traffic. Only the ID of the game you start, the console nickname (your **Nickname** setting, or
-the one a game saved in its place, as a PSP game can), the random console ID (a MAC address
+the one a game saved in its place, as a PSP game can) with Nakagawa's mark, the random console ID (a MAC address
 Nakagawa made, never the PC's), the name of the ad hoc group (room) the game makes or joins, and
 the game's PDP/PTP packets are sent (`ONLINE_FEATURES.md` details the exact protocol); no game
-files, saves, guest memory, host paths, or PC identifiers are sent. **New console ID** replaces
-that random ID. The advanced **Port offset** (default `10000`, the value PPSSPP uses) shifts the
+files, saves, guest memory, host paths, or PC identifiers are sent. The mark is two spaces after the
+name, the same for every player ([#5842](https://github.com/Jstar269/nakagawa-recomp/issues/5842)). It lets
+Nakagawa players be counted in the servers' public status lists, holds no ID and says nothing else. A
+name longer than 30 bytes goes without it, and Local play never sends it. If you turned Online play on
+in a version whose card did not name the mark and the player count, it reads as off until you select **TURN ON** again.
+**New console ID** replaces that random ID. The advanced **Port offset** (default `10000`, the value PPSSPP uses) shifts the
 game's ports on the relay; players who want to play together need the same value. Turning Online
 play off ends every connection of a running game within a moment (the lobby and each of the
 game's data streams, even after the lobby was lost), and the game opens no new one until it is
-started again. Custom server entries stay local in `settings.json`. When Online play and Local play are
+started again. A game with 60 FPS game logic or cheats on does not connect, in Online play or Local play: online,
+everyone plays the original game ([`ONLINE_FEATURES.md`](ONLINE_FEATURES.md#online-play)). The check runs on your
+own device, so it cannot stop a person who changes the program. Custom server entries stay local in `settings.json`. When Online play and Local play are
 both off, no host socket opens and strictly-online ad hoc imports stay fail-closed.
 
 The card, the turn-off and the masking of inherited values are the player's. It always sets
-`SR_ADHOC_ENABLED`, `SR_ADHOC_SERVER`, `SR_ADHOC_PORT_OFFSET` and `SR_ADHOC_OFF_FILE` for the game
-it starts (`src/core/nk_launch.c`), off unless Online play or Local play is on, so an inherited value
+`SR_ADHOC_ENABLED`, `SR_ADHOC_NAME_MARK`, `SR_ADHOC_SERVER`, `SR_ADHOC_PORT_OFFSET` and
+`SR_ADHOC_OFF_FILE` for the game it starts (`src/core/nk_launch.c`), off unless Online play or Local play is on, so an inherited value
 never turns either on. A developer who runs a game executable directly with `SR_ADHOC_ENABLED=1` and
 `SR_ADHOC_SERVER` set connects to that server without the card, and without a turn-off file
 (`SR_ADHOC_OFF_FILE`) nothing but closing the game ends the connection.
@@ -2295,6 +2304,18 @@ entries of PPSSPP's list at revision `3bc60270`: `socom.cc`, `psp.mgn.pub`, `eah
 any host (a maintainer decision of 2026-11-20 on #1139), so these are only its shipped copy. No entry
 ever connects by itself: a server from either list is reached only after you pick it and select
 **TURN ON** on the card that names it.
+
+**Online player count** ([#5842](https://github.com/Jstar269/nakagawa-recomp/issues/5842)): while Online play
+is on, the library page says how many people are playing on the selected server, and a game's page how many of
+them play that game. The numbers are the server's own: its public status file counts everyone on it, on a PSP,
+PPSSPP or anything else. The request is one plain GET with the user agent `NakagawaRecomp/OnlinePlay` and no
+ID, nickname or game; the server sees your IP address, as any web host does. No other server is asked.
+A server is asked at most once every 5 minutes, and not for 10 minutes after an answer that failed; none is
+asked while a game runs or the window is out of sight, and starting a game ends a request on its way.
+An answer that takes over 8 seconds, is over 512 KiB, comes from another host or is not one of the two known forms is refused whole. The files hold players' names:
+the reader passes over them, only counting those with Nakagawa's mark, and they are never shown, logged or saved.
+From 10 on, the library page also shows how many play on Nakagawa. A server with no HTTPS status address
+shipped with the player has no count.
 
 **Local play** (Experimental; the **Local play** switch on Settings > Online and developer, under
 Online play, off by default; [#4085](https://github.com/Jstar269/nakagawa-recomp/issues/4085)) plays the
@@ -2401,9 +2422,10 @@ are present at build time (committing them is an owner step, tracked in
 `linux-x64.tar.gz` archive), and it keeps the
 file in the `downloads` folder of Nakagawa's data folder (on Windows `%LOCALAPPDATA%\Nakagawa\data\downloads`) only
 if its SHA-256 matches that signed checksum file, and GitHub's own checksum of the ZIP when GitHub lists
-one; on any mismatch the file is deleted. A release without both signatures, a signature that doesn't
-match, or a build without both signing keys gets no download from the player: the Updates page offers the release
-page instead. **INSTALL** is a separate click: it unpacks the checked file into a new folder
+one; on any mismatch the file is deleted. A release without both signatures or a build without both signing keys
+gets no download from the player: the Updates page offers the release page instead. A signature that doesn't match
+or that was made with another key gets no download either, and the page then doesn't offer the release page.
+**INSTALL** is a separate click: it unpacks the checked file into a new folder
 beside the running version (or in the downloads folder when Nakagawa doesn't run from a release folder) and
 tells you to start the new `bin\nakagawa_player.exe` (on Linux, `bin/nakagawa_player`) yourself. It never
 replaces the running version. Windows' own `tar.exe` unpacks the ZIP. On Linux x86-64 (Experimental until it
@@ -2431,8 +2453,9 @@ below 1 byte per second for 30 seconds. The speed limit can also apply while wai
 With a synchronous DNS resolver, the lookup can exceed the connection timeout. The player checks for
 cancellation between libcurl calls, so a synchronous lookup can also delay cancellation until it returns.
 The same
-transport carries **Download cover art**, Steam artwork, the Online play server list, **Download cheat database** and
-**Show news** on Linux, each under the control the table names; it sends no POST, so RetroAchievements stays on Windows.
+transport carries **Download cover art**, Steam artwork, the Online play server list and player count, **Download
+cheat database** and **Show news** on Linux, each under the control the table names; it sends no POST, so
+RetroAchievements stays on Windows.
 
 There is no telemetry or crash upload. The `network_mode` entry in
 `settings.json` is reserved and always reads `"offline"`; a build treats any other value as

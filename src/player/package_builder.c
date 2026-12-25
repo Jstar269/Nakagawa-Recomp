@@ -2555,8 +2555,6 @@ static DWORD WINAPI bootstrap_python_thread(void *context) {
     char item_dir[NK_MAX_PATH];
     char final_python_dir[NK_MAX_PATH];
     char staged_python[NK_MAX_PATH];
-    WCHAR wstaging[NK_MAX_PATH];
-    WCHAR wfinal[NK_MAX_PATH];
     char code[48] = "";
     char message[512] = "";
     int n;
@@ -2637,10 +2635,7 @@ static DWORD WINAPI bootstrap_python_thread(void *context) {
         snprintf(message, sizeof(message), "The downloaded Python is incomplete. Download the build tools again.");
         goto finished;
     }
-    if (!bootstrap_remove_tree(final_python_dir) ||
-        !bootstrap_utf8_to_wide(session->staging_path, wstaging, NK_MAX_PATH) ||
-        !bootstrap_utf8_to_wide(final_python_dir, wfinal, NK_MAX_PATH) ||
-        !MoveFileExW(wstaging, wfinal, MOVEFILE_WRITE_THROUGH)) {
+    if (!package_builder_replace_tree(session->staging_path, final_python_dir)) {
         snprintf(code, sizeof(code), "DISK_WRITE_FAILED");
         snprintf(message, sizeof(message), "Nakagawa couldn't install the downloaded Python. Check that it can write to its data folder, then try again.");
         goto finished;
@@ -2692,6 +2687,27 @@ static bool bootstrap_remove_tree(const char *path) {
     return rmdir(path) == 0 || errno == ENOENT;
 }
 #endif
+
+bool package_builder_replace_tree(const char *staged_dir, const char *final_dir) {
+    char old_dir[NK_MAX_PATH + 8];
+    if (!staged_dir || !staged_dir[0] || !final_dir || !final_dir[0]) return false;
+    int written = snprintf(old_dir, sizeof(old_dir), "%s.old", final_dir);
+    if (written < 0 || (size_t)written >= sizeof(old_dir)) return false;
+    if (nk_platform_path_missing(final_dir) && !nk_platform_path_missing(old_dir)) {
+        /* The only whole tree there is: when it can't go back, it stays where it is. */
+        if (nk_rename_wait_utf8(old_dir, final_dir) != 0) return false;
+    }
+    if (!bootstrap_remove_tree(old_dir)) return false;
+    const bool replaces = !nk_platform_path_missing(final_dir);
+    if (replaces && nk_rename_wait_utf8(final_dir, old_dir) != 0) return false;
+    if (nk_rename_wait_utf8(staged_dir, final_dir) != 0) {
+        if (replaces) (void)nk_rename_wait_utf8(old_dir, final_dir);
+        return false;
+    }
+    /* What can't be removed now goes with the next replacement. */
+    (void)bootstrap_remove_tree(old_dir);
+    return true;
+}
 
 /* A build in another process (#4456): nk_cli.py build-package holds
    <data>/locks/build-package-<DISC>.lock while it builds (flock on POSIX, a lock on
@@ -3777,7 +3793,12 @@ static bool python_candidate_runs_required_version(const char *executable_path,
     const char *probe = only_315 ? probe_315 : probe_314_or_315;
     NkProcessHandle process;
     char log_path[NK_MAX_PATH];
-    const char *argv[] = { executable_path, "-c", probe, NULL };
+    /* -I: -c alone looks for modules in the current folder first, so a sysconfig.py there would run.
+     * Not on Android, where the app's own Python finds its library through PYTHONHOME, which -I
+     * ignores. */
+    const char *isolated[] = { executable_path, "-I", "-c", probe, NULL };
+    const char *plain[] = { executable_path, "-c", probe, NULL };
+    const char *const *argv = nk_platform_host_kind() == NK_HOST_ANDROID ? plain : isolated;
     if (!executable_path || !executable_path[0] ||
         !package_builder_developer_log_path(log_path, sizeof(log_path)) ||
         !nk_platform_spawn_tool(executable_path, argv, NULL, NULL,

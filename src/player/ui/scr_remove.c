@@ -128,9 +128,15 @@ PlayerUiAction player_ui_screen_remove(NkUi *ui, const PlayerUiRemoveModel *mode
         nk_ui_text_role(ui, FLOW_ID_TOTAL, nk_ui_caps(ui, text), NK_UI_TYPE_LABEL_S,
                         theme->warning);
     }
+    /* A warning only when a disc image goes: the ticked copy, or an imported disc listed below. */
+    bool deletes_disc = model->delete_disc_copy && model->has_disc_copy && !model->files_shared;
+    for (size_t i = 0; i < sizeof(model->imported_discs) / sizeof(model->imported_discs[0]); i++) {
+        if (model->imported_discs[i] && *model->imported_discs[i]) deletes_disc = true;
+    }
     nk_ui_text_role(ui, FLOW_ID_DETAILS,
-                    FLOW_MARK_CHECK NK_UI_STR(REMOVE_DISC_UNTOUCHED),
-                    NK_UI_TYPE_BODY_S, theme->ready);
+                    deletes_disc ? NK_UI_STR(REMOVE_DISC_DELETED)
+                                 : FLOW_MARK_CHECK NK_UI_STR(REMOVE_DISC_UNTOUCHED),
+                    NK_UI_TYPE_BODY_S, deletes_disc ? theme->warning : theme->ready);
     for (size_t i = 0; i < sizeof(model->imported_discs) / sizeof(model->imported_discs[0]); i++) {
         if (!model->imported_discs[i] || !*model->imported_discs[i]) continue;
         NkUiTextStyle disc = nk_ui_type(NK_UI_TYPE_BODY_S, theme->warning);

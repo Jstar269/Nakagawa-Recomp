@@ -2703,6 +2703,27 @@ static void write_title_fixture_iso(const char *path, bool with_xbdata,
     free(image);
 }
 
+/* Another write time, with the bytes as they are. */
+static void title_age_file(const char *path) {
+#if defined(_WIN32) || defined(_WIN64)
+    WCHAR wide[NATIVE_TEST_PATH_MAX];
+    ULARGE_INTEGER ticks;
+    FILETIME time;
+    assert(MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, path, -1, wide, NATIVE_TEST_PATH_MAX) > 0);
+    HANDLE file = CreateFileW(wide, FILE_WRITE_ATTRIBUTES, FILE_SHARE_READ, NULL, OPEN_EXISTING,
+                              FILE_ATTRIBUTE_NORMAL, NULL);
+    assert(file != INVALID_HANDLE_VALUE);
+    ticks.QuadPart = (1700000000ull + 11644473600ull) * 10000000ull;
+    time.dwLowDateTime = ticks.LowPart;
+    time.dwHighDateTime = ticks.HighPart;
+    assert(SetFileTime(file, NULL, NULL, &time));
+    assert(CloseHandle(file));
+#else
+    const struct timespec times[2] = {{1700000000, 0}, {1700000000, 0}};
+    assert(utimensat(AT_FDCWD, path, times, 0) == 0);
+#endif
+}
+
 static void title_join(char *out, size_t out_size, const char *root,
                        const char *relative) {
     int written = snprintf(out, out_size, "%s%c%s", root,
@@ -2938,6 +2959,38 @@ static void test_title_staging_transaction(void) {
     assert(memcmp(&reused, &summary, sizeof(summary)) == 0);
     assert(nk_platform_file_exists(marker));
 
+    /* 2b. An image patched in place, with its size unchanged, is extracted again (#5570). A record
+     * an older version wrote has no write time, and its tree is still reused. */
+    {
+        char record[NATIVE_TEST_PATH_MAX], text[4096], *line;
+        assert(!player_stage_image_changed(paths.final_root, request.iso_path));
+        title_age_file(request.iso_path);
+        assert(player_stage_image_changed(paths.final_root, request.iso_path));
+        assert(run_title_stage(&request, NULL, &reused, &outcome, prepared_root,
+                               sizeof(prepared_root), message, sizeof(message)) == NK_OK);
+        assert(outcome == PLAYER_STAGE_TITLE_STAGED);
+        assert(!nk_platform_file_exists(marker));
+        assert(!player_stage_image_changed(paths.final_root, request.iso_path));
+
+        title_join(record, sizeof(record), paths.final_root, "EXTRACTED/staging-record.txt");
+        FILE *file = fopen(record, "rb");
+        assert(file != NULL);
+        size_t length = fread(text, 1, sizeof(text) - 1u, file);
+        assert(fclose(file) == 0 && length < sizeof(text) - 1u);
+        text[length] = '\0';
+        line = strstr(text, "\niso_time=");
+        assert(line != NULL);
+        char *next = strchr(line + 1, '\n');
+        assert(next != NULL);
+        memmove(line, next, strlen(next) + 1u);
+        write_file_bytes(record, text, strlen(text));
+        write_file_bytes(marker, "kept", 4);
+        assert(!player_stage_image_changed(paths.final_root, request.iso_path));
+        assert(run_title_stage(&request, NULL, &reused, &outcome, prepared_root,
+                               sizeof(prepared_root), message, sizeof(message)) == NK_OK);
+        assert(outcome == PLAYER_STAGE_TITLE_REUSED && nk_platform_file_exists(marker));
+    }
+
     /* 3. What an interrupted run leaves (an unpromoted staging tree and a
      * replaced tree not yet removed) is cleared, never promoted. */
     title_join(path, sizeof(path), paths.staging_root, "partial.bin");
@@ -2981,11 +3034,80 @@ static void test_title_staging_transaction(void) {
     assert(nk_platform_file_exists(path));
     assert(!nk_platform_dir_exists(paths.retired_root));
 
-    /* A different disc revision does not reuse the earlier revision's files. */
+    /* A different disc revision does not reuse the earlier revision's files. The saves of a game
+     * started from the tree itself come along (#5614). */
+    char save[NATIVE_TEST_PATH_MAX];
+    title_join(save, sizeof(save), paths.final_root, "memstick/PSP/SAVEDATA/TEST");
+    assert(nk_platform_mkdir_p(save));
+    title_join(save, sizeof(save), paths.final_root, "memstick/PSP/SAVEDATA/TEST/DATA.BIN");
+    write_file_bytes(save, "save", 4);
     request.disc_version = "1.01";
     assert(run_title_stage(&request, NULL, &summary, &outcome, prepared_root,
                            sizeof(prepared_root), message, sizeof(message)) == NK_OK);
     assert(outcome == PLAYER_STAGE_TITLE_STAGED);
+    assert(nk_platform_file_exists(save));
+    assert(!nk_platform_dir_exists(paths.retired_root));
+    /* Saves in a leftover beside a tree without any: the next setup brings them, and does not
+     * delete them with the leftover. */
+    char moved[NATIVE_TEST_PATH_MAX], left[NATIVE_TEST_PATH_MAX];
+    title_join(moved, sizeof(moved), paths.final_root, "memstick");
+    title_join(left, sizeof(left), paths.retired_root, "memstick");
+    assert(nk_platform_mkdir_p(paths.retired_root));
+    assert(rename(moved, left) == 0);
+    assert(run_title_stage(&request, NULL, &summary, &outcome, prepared_root,
+                           sizeof(prepared_root), message, sizeof(message)) == NK_OK);
+    assert(outcome == PLAYER_STAGE_TITLE_REUSED && nk_platform_file_exists(save));
+    assert(!nk_platform_dir_exists(paths.retired_root));
+    /* A stop after the old tree was set aside, its saves still in it: the finished new tree is put
+     * in place with them. */
+    char old_stick[NATIVE_TEST_PATH_MAX], new_stick[NATIVE_TEST_PATH_MAX], kept[NATIVE_TEST_PATH_MAX];
+    title_join(old_stick, sizeof(old_stick), paths.retired_root, "memstick");
+    title_join(new_stick, sizeof(new_stick), paths.staging_root, "memstick");
+    assert(nk_platform_mkdir_p(paths.retired_root));
+    assert(rename(moved, old_stick) == 0);
+    assert(rename(paths.final_root, paths.staging_root) == 0);
+    assert(run_title_stage(&request, NULL, &summary, &outcome, prepared_root,
+                           sizeof(prepared_root), message, sizeof(message)) == NK_OK);
+    assert(outcome == PLAYER_STAGE_TITLE_REUSED && nk_platform_file_exists(save));
+    /* The same stop with the saves already in the new tree, and then another version is set up:
+     * the old tree is put back, and gets them first. */
+    assert(nk_platform_mkdir_p(paths.retired_root));
+    assert(rename(paths.final_root, paths.staging_root) == 0);
+    request.disc_version = "1.02";
+    assert(run_title_stage(&request, NULL, &summary, &outcome, prepared_root,
+                           sizeof(prepared_root), message, sizeof(message)) == NK_OK);
+    assert(outcome == PLAYER_STAGE_TITLE_STAGED && nk_platform_file_exists(save));
+    assert(!nk_platform_dir_exists(paths.staging_root) && !nk_platform_dir_exists(paths.retired_root));
+    /* Saves in both trees: neither goes. */
+    assert(nk_platform_mkdir_p(old_stick));
+    title_join(kept, sizeof(kept), paths.retired_root, "memstick/OTHER.BIN");
+    write_file_bytes(kept, "other", 5);
+    assert(run_title_stage(&request, NULL, &summary, &outcome, prepared_root,
+                           sizeof(prepared_root), message, sizeof(message)) == NK_OK);
+    assert(outcome == PLAYER_STAGE_TITLE_REUSED);
+    assert(nk_platform_file_exists(save) && nk_platform_file_exists(kept));
+    request.disc_version = "1.01";
+    assert(run_title_stage(&request, NULL, &summary, &outcome, prepared_root,
+                           sizeof(prepared_root), message, sizeof(message)) == NK_ERROR_IO);
+    assert(strstr(message, "[STAGE_CLEANUP_BLOCKED]") != NULL);
+    assert(nk_platform_file_exists(save) && nk_platform_file_exists(kept));
+    assert(native_test_remove_tree(paths.retired_root));
+    /* The game was removed after a stop, and only the saves in the unfinished tree stayed. */
+    assert(nk_platform_mkdir_p(paths.staging_root));
+    assert(rename(moved, new_stick) == 0);
+    assert(native_test_remove_tree(paths.final_root));
+    assert(run_title_stage(&request, NULL, &summary, &outcome, prepared_root,
+                           sizeof(prepared_root), message, sizeof(message)) == NK_OK);
+    assert(outcome == PLAYER_STAGE_TITLE_STAGED && nk_platform_file_exists(save));
+    /* The game was removed and only its saves stayed: adding the disc again keeps them. */
+    assert(nk_platform_mkdir_p(paths.staging_root));
+    title_join(left, sizeof(left), paths.staging_root, "memstick");
+    assert(rename(moved, left) == 0);
+    assert(native_test_remove_tree(paths.final_root));
+    assert(rename(paths.staging_root, paths.final_root) == 0);
+    assert(run_title_stage(&request, NULL, &summary, &outcome, prepared_root,
+                           sizeof(prepared_root), message, sizeof(message)) == NK_OK);
+    assert(outcome == PLAYER_STAGE_TITLE_STAGED && nk_platform_file_exists(save));
     assert(run_title_stage(&request, NULL, &summary, &outcome, prepared_root,
                            sizeof(prepared_root), message, sizeof(message)) == NK_OK);
     assert(outcome == PLAYER_STAGE_TITLE_REUSED);
@@ -3322,6 +3444,37 @@ static void test_title_staging_reuses_past_a_stuck_leftover(void) {
     printf("[XB_TEST] A stuck leftover does not block a matching staged tree PASSED\n");
 }
 
+#if defined(_WIN32) || defined(_WIN64)
+static DWORD WINAPI stage_let_go(void *handle) {
+    Sleep(400);
+    return CloseHandle((HANDLE)handle) ? 0u : 1u;
+}
+
+/* #5571: a scanner holds a file of the old tree for a moment while the new one is finished. */
+static void test_player_stage_title_waits_for_a_held_file(void) {
+    TitleStageFixture fixture;
+    PlayerStageSummary summary;
+    PlayerStageTitleOutcome outcome;
+    char prepared_root[NK_MAX_PATH], message[1024], path[NATIVE_TEST_PATH_MAX];
+    title_stage_fixture(&fixture, "TEST90019");
+    assert(run_title_stage(&fixture.request, NULL, &summary, &outcome, prepared_root,
+                           sizeof(prepared_root), message, sizeof(message)) == NK_OK);
+    fixture.request.disc_version = "1.02";
+    title_join(path, sizeof(path), fixture.paths.final_root, "EBOOT.BIN");
+    HANDLE holder = CreateFileA(path, GENERIC_READ, FILE_SHARE_READ, NULL, OPEN_EXISTING,
+                                FILE_ATTRIBUTE_NORMAL, NULL);
+    assert(holder != INVALID_HANDLE_VALUE);
+    HANDLE thread = CreateThread(NULL, 0, stage_let_go, holder, 0, NULL);
+    assert(thread != NULL);
+    NkResult result = run_title_stage(&fixture.request, NULL, &summary, &outcome, prepared_root,
+                                      sizeof(prepared_root), message, sizeof(message));
+    assert(WaitForSingleObject(thread, INFINITE) == WAIT_OBJECT_0 && CloseHandle(thread));
+    if (result != NK_OK) fprintf(stderr, "[XB_TEST] held file: %s\n", message);
+    assert(result == NK_OK && outcome == PLAYER_STAGE_TITLE_STAGED);
+    printf("[XB_TEST] A file held for a moment does not discard the copied files PASSED\n");
+}
+#endif
+
 /* Replacing a tree takes two renames. An interruption between them leaves no
  * games/<disc>: the previous tree in .retired and, when the new one was
  * complete, the new tree with its staging record in .staging. The next staging
@@ -3591,6 +3744,9 @@ int main(void) {
     test_title_staging_names_a_long_data_folder();
     test_title_staging_skips_a_broken_support_prx();
     test_title_staging_reuses_past_a_stuck_leftover();
+#if defined(_WIN32) || defined(_WIN64)
+    test_player_stage_title_waits_for_a_held_file();
+#endif
     test_title_staging_recovers_an_interrupted_promotion();
 #if defined(_WIN32) || defined(_WIN64)
     test_title_staging_refuses_device_paths();
