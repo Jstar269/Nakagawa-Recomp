@@ -3179,6 +3179,10 @@ static void settings_dialog(NkUi *ui, const PlayerUiSettingsModel *model, float 
         {NK_UI_PROMPT_ACT_MOVE, NK_UI_STR(SETTINGS_MOVE)}, {NK_UI_PROMPT_ACT_CONFIRM, NK_UI_STR(SETTINGS_SELECT)},
         {NK_UI_PROMPT_ACT_BACK, NK_UI_STR(SETTINGS_BACK_TO_SETTINGS)}
     };
+    static const NkUiPromptItem from_about_prompts[] = {
+        {NK_UI_PROMPT_ACT_MOVE, NK_UI_STR(SETTINGS_MOVE)}, {NK_UI_PROMPT_ACT_CONFIRM, NK_UI_STR(SETTINGS_SELECT)},
+        {NK_UI_PROMPT_ACT_BACK, NK_UI_STR(SETTINGS_BACK)}
+    };
     static const NkUiPromptItem enhanced_prompts[] = {
         {NK_UI_PROMPT_ACT_MOVE, NK_UI_STR(SETTINGS_MOVE)}, {NK_UI_PROMPT_ACT_TAB_PREV, NK_UI_STR(SETTINGS_PREV_TAB)},
         {NK_UI_PROMPT_ACT_TAB_NEXT, NK_UI_STR(SETTINGS_NEXT_TAB)},
@@ -3213,7 +3217,7 @@ static void settings_dialog(NkUi *ui, const PlayerUiSettingsModel *model, float 
         const char *online_line = model->achievements_enabled ? NULL
             : model->achievements_available
             ? NK_UI_STR(SETTINGS_ACHIEVEMENTS_OFF_PENDING_CONSENT)
-            : SCR_ONLINE_OFF_UNTIL_ON_LINE;
+            : NK_UI_STR(SETTINGS_ONLINE_FEATURES_BELOW);
         if (online_line != NULL) {
             nk_ui_text_role(ui, FLOW_ID_LEAD, online_line, NK_UI_TYPE_BODY_S, theme->warning);
         }
@@ -3754,6 +3758,12 @@ static void settings_dialog(NkUi *ui, const PlayerUiSettingsModel *model, float 
             if (compact) {
                 settings_online_play_card_sees(ui, server_line, &line_style, inner - 32.0f,
                                                theme->paper);
+            }
+            /* First in the box, so it shows without scrolling: TURN ON ends something. */
+            if (model->local_play) {
+                nk_ui_text_role(ui, SET_ID_TEXT + 0x793u,
+                                NK_UI_STR(SETTINGS_ONLINE_CONSENT_LOCAL_PLAY_ENDS),
+                                NK_UI_TYPE_BODY_S, theme->warning);
             }
             nk_ui_text_role(ui, SET_ID_TEXT + 0x781u, NK_UI_STR(SETTINGS_ONLINE_CONSENT_DATA_HEADING),
                             NK_UI_TYPE_BODY, theme->paper);
@@ -4689,6 +4699,9 @@ static void settings_dialog(NkUi *ui, const PlayerUiSettingsModel *model, float 
     if (model->page == PLAYER_UI_SETTINGS_PAGE_ACE) {
         scr_flow_end(ui, "", enhanced_prompts,
                      sizeof(enhanced_prompts) / sizeof(enhanced_prompts[0]));
+    } else if (model->notices_from_about) {
+        scr_flow_end(ui, "", from_about_prompts,
+                     sizeof(from_about_prompts) / sizeof(from_about_prompts[0]));
     } else {
         scr_flow_end(ui, "", prompts, sizeof(prompts) / sizeof(prompts[0]));
     }

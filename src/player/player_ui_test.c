@@ -90,7 +90,7 @@ static bool player_ui_test_parse_package_status(
 }
 
 /* The name each update phase has in the "update=" lines and WAIT_UPDATE steps. */
-static bool s_ui_test_update_failed;   /* an update step failed (NK_UI_TEST_UPDATE_NEXT_DIR) */
+static bool s_ui_test_update_next;   /* NK_UI_TEST_UPDATE_NEXT_DIR answers from here on */
 
 static const char *player_update_phase_name(PlayerUpdatePhase phase) {
     switch (phase) {
@@ -214,6 +214,7 @@ static char s_ui_test_pick[1024];
 static int s_ui_test_pick_count;
 static bool s_ui_test_pick_pending;
 static SDL_AtomicInt s_ui_test_cheat_db_background;
+static SDL_AtomicInt s_ui_test_ach_form;   /* sign-in form: +1 when it shows, +1 when it is left */
 static SDL_ThreadID s_ui_test_main_thread;
 /* ENHANCEMENT_ARRIVES=<disc ID>: the title whose declaration appears, and whether it has
    (a disc check held for it waits on that). */
@@ -2018,8 +2019,13 @@ void player_ui_test_report_update_phase(const PlayerUiTest *t, const PlayerApp *
     }
     if (t->mode && app->update.phase != reported) {
         reported = app->update.phase;
-        /* No update job runs while a failure is shown, so its thread never races this. */
-        if (reported == PLAYER_UPDATE_FAILED) s_ui_test_update_failed = true;
+        /* No update job runs while a failure or a finished download is shown, so its thread
+           never races this. */
+        if (reported == PLAYER_UPDATE_FAILED ||
+            (reported == PLAYER_UPDATE_DOWNLOADED &&
+             getenv("NK_UI_TEST_UPDATE_NEXT_AFTER_DOWNLOAD") != NULL)) {
+            s_ui_test_update_next = true;
+        }
         printf("[PLAYER_UI_TEST] update=%s error=%s notice=%d newest=%s zip=%s "
                "install=%s\n",
                player_update_phase_name(app->update.phase),
@@ -2081,8 +2087,17 @@ void player_ui_test_step_script(PlayerUiTest *t, PlayerApp *app, SDL_Window *win
             app->child_first_frame = false;
         }
     }
-    if (app->active_view == VIEW_ONLINE_SETTINGS && app->cheat_db.busy) {
-        SDL_SetAtomicInt(&s_ui_test_cheat_db_background, 1);
+    const bool ach_form_was_shown = SDL_GetAtomicInt(&s_ui_test_ach_form) % 2 != 0;
+    if ((app->active_view == VIEW_ACHIEVEMENTS_SIGN_IN) != ach_form_was_shown) {
+        (void)SDL_AddAtomicInt(&s_ui_test_ach_form, 1);
+    }
+    if (app->cheat_db.busy) {
+        /* 1: a cheat database job runs while another page shows; 2: its page shows again. */
+        const int background = SDL_GetAtomicInt(&s_ui_test_cheat_db_background);
+        const bool page = app->active_view == VIEW_CHEAT_DB || app->active_view == VIEW_CHEAT_DB_BUSY;
+        if (page ? background == 1 : background == 0) {
+            SDL_SetAtomicInt(&s_ui_test_cheat_db_background, background + 1);
+        }
     }
     uint64_t ui_test_now = SDL_GetTicks();
     bool ui_test_block_script = false;
@@ -3349,8 +3364,9 @@ static bool player_ui_test_file_response(const char *path, const char *url,
 static bool player_update_test_open(void *context, const char *url, const char *allowed_hosts,
                                     PackageHttpResponse *out) {
     const char *dir = getenv("NK_UI_TEST_UPDATE_DIR");
-    /* NK_UI_TEST_UPDATE_NEXT_DIR: the answers from the first failed step on. */
-    const char *next = s_ui_test_update_failed ? getenv("NK_UI_TEST_UPDATE_NEXT_DIR") : NULL;
+    /* NK_UI_TEST_UPDATE_NEXT_DIR: the answers from the first failed step on, or with
+       NK_UI_TEST_UPDATE_NEXT_AFTER_DOWNLOAD from the first finished download on. */
+    const char *next = s_ui_test_update_next ? getenv("NK_UI_TEST_UPDATE_NEXT_DIR") : NULL;
     const char *name = strrchr(url, '/');
     char path[NK_MAX_PATH];
     (void)context;
@@ -3512,7 +3528,19 @@ bool player_ui_test_adhoc_list_no_transport(void) {
     return getenv("NK_UI_TEST_ADHOC_LIST_NO_TRANSPORT") != NULL;
 }
 
-/* Every request from the regression build arrives here, even without a fixture. */
+/* Holds only the fake answer until the page was really left (1) or opened again (2). */
+static bool player_cheat_db_test_wait(int background) {
+    const uint64_t expired = SDL_GetTicks() + 10000u;
+    while (SDL_GetAtomicInt(&s_ui_test_cheat_db_background) < background) {
+        if (SDL_GetTicks() >= expired) return false;
+        SDL_Delay(1u);
+    }
+    return true;
+}
+
+/* Every request from the regression build arrives here, even without a fixture.
+   NK_UI_TEST_CHEAT_DB_LIST_WAIT=left or =back holds the list's answer until the page was left,
+   or until it was left and opened again. */
 static bool player_cheat_db_test_open(void *context, const char *url, const char *allowed_host,
                                      PackageHttpResponse *out) {
     const PackageHttpOptions *options = (const PackageHttpOptions *)context;
@@ -3525,16 +3553,14 @@ static bool player_cheat_db_test_open(void *context, const char *url, const char
     if (!url || !allowed_host || strcmp(allowed_host, NK_CHEAT_DB_HOST) != 0 ||
         strcmp(user_agent, NK_CHEAT_DB_USER_AGENT) != 0) return false;
     if (strcmp(url, NK_CHEAT_DB_SOURCES_URL) == 0) {
+        const char *wait = getenv("NK_UI_TEST_CHEAT_DB_LIST_WAIT");
+        if (wait && !player_cheat_db_test_wait(strcmp(wait, "back") == 0 ? 2 : 1)) return false;
         path = getenv("NK_UI_TEST_CHEAT_DB_LIST");
     } else if (database_url && strcmp(url, database_url) == 0) {
-        if (getenv("NK_UI_TEST_CHEAT_DB_WAIT_FOR_BACK")) {
-            /* Hold only the fake response until the real Back action leaves the screen. */
-            uint64_t expired = SDL_GetTicks() + 10000u;
-            while (SDL_GetAtomicInt(&s_ui_test_cheat_db_background) == 0) {
-                if (SDL_GetTicks() >= expired) return false;
-                SDL_Delay(1u);
-            }
-        }
+        /* NK_UI_TEST_CHEAT_DB_WAIT_FOR_BACK=1 holds the file until the page was left, 2 until it
+           was left and opened again. */
+        const char *wait = getenv("NK_UI_TEST_CHEAT_DB_WAIT_FOR_BACK");
+        if (wait && !player_cheat_db_test_wait(atoi(wait))) return false;
         path = getenv("NK_UI_TEST_CHEAT_DB_FILE");
     }
     return path && path[0] && player_ui_test_file_response(path, url, out);
@@ -3653,6 +3679,17 @@ static bool player_ach_test_request(void *options, const char *url, const char *
            allowed_hosts ? allowed_hosts : "(none)", content_type ? content_type : "(none)",
            user_agent, fields[0] ? fields : "(none)");
     fflush(stdout);
+    static SDL_AtomicInt posts;
+    const char *hold = getenv("NK_UI_TEST_ACH_HOLD_FOR_FORM");
+    if (post && hold != NULL && SDL_AddAtomicInt(&posts, 1) + 1 == atoi(hold)) {
+        /* NK_UI_TEST_ACH_HOLD_FOR_FORM=n holds only the n-th POST's fake answer, until the sign-in
+           form was really shown and left n times. */
+        const uint64_t expired = SDL_GetTicks() + 10000u;
+        while (SDL_GetAtomicInt(&s_ui_test_ach_form) < 2 * atoi(hold)) {
+            if (SDL_GetTicks() >= expired) return false;
+            SDL_Delay(1u);
+        }
+    }
     if (!dir || !dir[0] || !name[0]) return false;
     const int written = snprintf(path, sizeof(path), "%s%c%s%s", dir,
                                  nk_platform_path_separator(), name, post ? ".json" : "");
@@ -3675,8 +3712,9 @@ bool player_ui_test_achievements_from_files(void) {
     return dir && dir[0];
 }
 
-/* The run's own credential store: the account name and token one sign-in brought, in memory
-   only, wiped by a delete. It prints whether each call worked and the token's length, never
+/* The run's own credential store: the account name and token one sign-in brought, or the made-up
+   token NK_UI_TEST_ACH_STORED_TOKEN names, as an earlier session left it, in memory only, wiped
+   by a delete. It prints whether each call worked and the token's length, never
    the token. */
 static char s_ui_test_ach_username[256];
 static char s_ui_test_ach_token[1024];
@@ -3684,6 +3722,14 @@ static bool s_ui_test_ach_stored;
 
 bool player_ui_test_credential_read(char *username, size_t username_size, char *token,
                                     size_t token_size) {
+    static bool seeded;
+    const char *stored = getenv("NK_UI_TEST_ACH_STORED_TOKEN");
+    if (!seeded && stored && stored[0]) {
+        snprintf(s_ui_test_ach_username, sizeof(s_ui_test_ach_username), "player_one");
+        snprintf(s_ui_test_ach_token, sizeof(s_ui_test_ach_token), "%s", stored);
+        s_ui_test_ach_stored = true;
+    }
+    seeded = true;
     const size_t username_length = strlen(s_ui_test_ach_username);
     const size_t token_length = strlen(s_ui_test_ach_token);
     const bool ok = s_ui_test_ach_stored && username && token &&

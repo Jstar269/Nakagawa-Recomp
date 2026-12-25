@@ -2621,6 +2621,8 @@ static void repeat_launch_and_settle(PlayerApp *app, int game_index,
     assert(app->running_play_mode == PLAYER_PLAY_AUTHENTIC ||
            app->running_play_mode == PLAYER_PLAY_ENHANCED ||
            app->running_play_mode == PLAYER_PLAY_ACE);
+    /* #5920: whether it can have a Local play room. */
+    assert(app->running_local_play == player_app_local_play_consented(&app->settings));
     app->launch_time_ms = launch_tick;
     assert(nk_launch_wait(&app->launch_session, 10000) == 0);
     assert(player_app_monitor_game_session(app, settle_tick));
@@ -2628,6 +2630,47 @@ static void repeat_launch_and_settle(PlayerApp *app, int game_index,
     assert_session_released(&app->launch_session);
     assert(app->last_error.error_code[0] == '\0');
     assert(app->active_view != VIEW_ERROR);
+}
+
+/* #5920: a start takes its copy of the settings when it begins, so Local play (address) or Online
+   play (server) turned off before the game runs has to be told to that game. Failing before: with
+   the note made only once the game ran, no turn-off file was made, and the game opened its room. */
+static void turn_play_off_while_a_launch_begins(PlayerApp *app, const char *address,
+                                                const char *server) {
+    char off_path[NK_MAX_PATH + 32];
+    const PlayerSettings before = app->settings;
+    PlayerLaunchWork *work = (PlayerLaunchWork *)calloc(1, sizeof(*work));
+    assert(work);
+    app->settings.local_play = address != NULL;
+    app->settings.online_play = server != NULL;
+    snprintf(app->settings.local_play_address, sizeof(app->settings.local_play_address), "%s",
+             address ? address : "");
+    snprintf(app->settings.local_play_consent, sizeof(app->settings.local_play_consent), "%s",
+             address ? address : "");
+    snprintf(app->settings.online_play_server, sizeof(app->settings.online_play_server), "%s",
+             server ? server : "");
+    snprintf(app->settings.online_play_consent, sizeof(app->settings.online_play_consent), "%s",
+             server ? server : "");
+    app->running_local_play = app->running_online_play = false;
+    assert(player_app_launch_begin(app, 0, work));
+    app->launch_pending = true;
+    assert(app->running_local_play == (address != NULL) &&
+           app->running_online_play == (server != NULL));
+    assert(nk_launch_adhoc_off_path(app->boot_event_file_path, off_path, sizeof(off_path)));
+    assert(!nk_platform_file_exists(off_path));
+    if (address) player_app_set_local_play(app, false);
+    else player_app_set_online_play(app, false);
+    assert(nk_platform_file_exists(off_path));
+    assert(strcmp(address ? app->local_play_notice : app->online_play_notice,
+                  address ? "Local play is off." : "Online play is off.") == 0);
+    assert(!app->running_local_play && !app->running_online_play);
+    app->launch_pending = false;
+    player_launch_work_release(work);
+    free(work);
+    assert(remove(off_path) == 0);
+    app->settings = before;
+    printf("[PLAYER_STATE_TEST] %s turned off while a game starts PASS\n",
+           address ? "Local play" : "Online play");
 }
 
 /* #306: launch the repeat-launch child with `exit_code`, after it writes the
@@ -17326,6 +17369,15 @@ static void test_tools_cards_lead_with_cause_from_settings(void) {
                       "folder is gone, choose Remove build tools in Settings.") == 0);
         assert(strstr(app->last_error.details, "cannot be found; is its drive connected?"));
         assert(player_error_retry_label(&app->last_error) == NULL);
+        assert(strcmp(app->last_error.recovery_action_label, "Back to settings") == 0);
+        /* #5920: from About the card is the same, and its button goes back to About. */
+        player_app_set_view(app, VIEW_LIBRARY);
+        assert(!player_app_open_notices_from_about(app));
+        assert(app->active_view == VIEW_ERROR && !app->notices_from_about);
+        assert(strcmp(app->last_error.error_code, "BUILD_TOOLS_BLOCKED") == 0);
+        assert(strcmp(app->last_error.recovery_action_label, "Back to About") == 0);
+        player_app_error_recover(app);
+        assert(app->active_view == VIEW_LIBRARY);
         /* The link is something to remove: it goes, and the notice says only the link went. */
         player_app_set_view(app, VIEW_CONFIRM_REMOVE_TOOLS);
         player_app_remove_prerequisites(app);
@@ -17337,6 +17389,21 @@ static void test_tools_cards_lead_with_cause_from_settings(void) {
         assert(strcmp(app->settings_result, "There are no downloaded build tools to remove.") == 0);
     }
 #endif
+    /* #5920: About and Settings open the notices the same way, with the tools read from disk, and
+       Back returns to the one they were opened from; an open document closes first. */
+    for (int from_about = 0; from_about < 2; ++from_about) {
+        const PlayerView from = from_about ? VIEW_LIBRARY : VIEW_SETTINGS;
+        memset(&app->prerequisites.items, 0, sizeof(app->prerequisites.items));
+        player_app_set_view(app, from);
+        assert(from_about ? player_app_open_notices_from_about(app)
+                          : player_app_open_prerequisite_about(app));
+        assert(app->active_view == VIEW_PREREQ_ABOUT && app->prerequisites.items.count == 1u);
+        app->license_doc.open = true;
+        player_app_close_notices(app);
+        assert(app->active_view == VIEW_PREREQ_ABOUT && !app->license_doc.open);
+        player_app_close_notices(app);
+        assert(app->active_view == from && !app->notices_from_about);
+    }
     free(app);
     assert(test_remove_tree(root));
     puts("[PLAYER_STATE_TEST] tools cards lead with the cause from Settings PASS");
@@ -17632,6 +17699,10 @@ static void test_bundled_prerequisite_build(const char *self_executable) {
     assert(player_app_open_prerequisite_about(app));
     assert(app->prerequisites.item_count == 1);
     assert(strcmp(app->prerequisites.bundle_root, expected_root) == 0);
+    app->prerequisites.item_count = 0;
+    app->prerequisites.items.items[0].installed = false;
+    assert(player_app_open_notices_from_about(app)); /* #5920: About lists it too */
+    assert(app->prerequisites.item_count == 1 && app->prerequisites.items.items[0].installed);
     assert(player_app_request_license_folder(app));
     snprintf(path, sizeof(path), "%s%cnotices", expected_root, sep);
     assert(strcmp(app->requested_open_path, path) == 0);
@@ -38920,6 +38991,7 @@ int main(int argc, char **argv) {
             player_app_set_online_play(s_app2, true);
             assert(player_app_online_play_turn_on(s_app2));
             s_app2->is_game_running = true;
+            s_app2->running_online_play = true;
             snprintf(s_app2->boot_event_file_path, sizeof(s_app2->boot_event_file_path), "%s",
                      boot_path);
             assert(!nk_platform_file_exists(off_path));
@@ -38931,7 +39003,13 @@ int main(int argc, char **argv) {
             player_app_set_online_play(s_app2, true);
             assert(player_app_online_play_turn_on(s_app2));
             assert(strstr(s_app2->online_play_notice, "next game") != NULL);
+            /* That game has no connection any more, and one started without Online play never had
+               one: nothing is said of it (#5920). Failing before: "The running game's connection
+               has ended." again. */
+            player_app_set_online_play(s_app2, false);
+            assert(strcmp(s_app2->online_play_notice, "Online play is off.") == 0);
             /* With no boot-event path the running game cannot be told, and the page says so. */
+            s_app2->running_online_play = true;
             s_app2->boot_event_file_path[0] = '\0';
             player_app_set_online_play(s_app2, false);
             assert(strstr(s_app2->online_play_notice, "could not be told") != NULL);
@@ -39062,34 +39140,95 @@ int main(int argc, char **argv) {
                 assert(player_app_local_play_card_join(s_app2, "192.168.1.20"));
                 assert(player_app_local_play_turn_on(s_app2));
                 s_app2->is_game_running = true;
+                s_app2->running_local_play = true;
                 snprintf(s_app2->boot_event_file_path, sizeof(s_app2->boot_event_file_path), "%s",
                          boot_path);
                 player_app_set_local_play(s_app2, false);
                 assert(!s_app2->settings.local_play && s_app2->settings.local_play_consent[0] == '\0');
                 assert(nk_platform_file_exists(off_path));
-                assert(strstr(s_app2->local_play_notice, "left its room") != NULL);
+                /* A joining game reports no room, so the sentence does not claim one (#5920). */
+                assert(strcmp(s_app2->local_play_notice,
+                              "Local play is off. If the running game is in a room, it leaves "
+                              "it.") == 0);
+                /* #5920: Local play turned on while that game runs is for the next one, so turning
+                   it off again, here or with Online play's TURN ON, says nothing of a room. */
+                for (int with_online = 0; with_online < 2; ++with_online) {
+                    assert(player_app_local_play_card_join(s_app2, "192.168.1.20"));
+                    assert(player_app_local_play_turn_on(s_app2));
+                    if (with_online) {
+                        assert(player_app_open_online_play_card(s_app2, "socom.cc"));
+                        assert(player_app_online_play_turn_on(s_app2));
+                    } else {
+                        player_app_set_local_play(s_app2, false);
+                    }
+                    assert(!s_app2->settings.local_play);
+                    assert(strcmp(s_app2->local_play_notice, "Local play is off.") == 0);
+                }
+                /* #5920: only a hosting game's open room is named as left. A hosting game with no
+                   room gets the turn-off file all the same, as it could open one later. When the
+                   file cannot be made (no event path here), the game keeps what it has.
+                   Failing before: each case spoke of the running game's room. */
+                static const struct {
+                    bool hosts, room, told;
+                    const char *said;
+                } turned_off[] = {
+                    {true, true, true, "Local play is off. The running game has left its room."},
+                    {true, false, true, "Local play is off."},
+                    {true, true, false, "Local play is off from the next game; the running game "
+                                        "keeps its room until it closes."},
+                    {true, false, false, "Local play is off from the next game; the running game "
+                                         "can use it until it closes."},
+                    {false, false, false, "Local play is off from the next game; the running game "
+                                          "can use it until it closes."},
+                };
+                for (size_t i = 0u; i < sizeof(turned_off) / sizeof(turned_off[0]); ++i) {
+                    (void)remove(off_path);
+                    s_app2->settings.local_play = true;
+                    s_app2->running_local_play = true;
+                    snprintf(s_app2->launch_session.config.local_play_host,
+                             sizeof(s_app2->launch_session.config.local_play_host), "%s",
+                             turned_off[i].hosts ? "192.168.1.20/24" : "");
+                    s_app2->local_play_room_open = turned_off[i].room;
+                    snprintf(s_app2->boot_event_file_path, sizeof(s_app2->boot_event_file_path),
+                             "%s", turned_off[i].told ? boot_path : "");
+                    player_app_set_local_play(s_app2, false);
+                    assert(!s_app2->settings.local_play);
+                    assert(nk_platform_file_exists(off_path) == turned_off[i].told);
+                    assert(s_app2->running_local_play == !turned_off[i].told);
+                    assert(strcmp(s_app2->local_play_notice, turned_off[i].said) == 0);
+                }
                 s_app2->is_game_running = false;
                 (void)remove(off_path);
-                /* A game that is starting took its copy of the settings when its launch began.
-                   Off makes the same file, so it connects to nothing; a room
-                   or server turned on meanwhile is the next game's.
+                /* A game that is starting took its copy of the settings when its launch began. Off
+                   makes the same file, so it connects to nothing; a room or server turned on
+                   meanwhile is the next game's, and turning that off again leaves the game alone.
                    MUTANT: launch_pending is not looked at: no file, and the game connects. */
                 s_app2->launch_pending = true;
-                assert(player_app_local_play_card_join(s_app2, "192.168.1.21"));
-                assert(player_app_local_play_turn_on(s_app2));
-                assert(strstr(s_app2->local_play_notice, "from the next game you start") != NULL);
-                player_app_set_local_play(s_app2, false);
-                assert(nk_platform_file_exists(off_path));
-                assert(strcmp(s_app2->local_play_notice, "Local play is off.") == 0);
-                (void)remove(off_path);
-                assert(player_app_open_online_play_card(s_app2, "socom.cc"));
-                assert(player_app_online_play_turn_on(s_app2));
-                assert(strstr(s_app2->online_play_notice, "from the next game you start") != NULL);
-                player_app_set_online_play(s_app2, false);
-                assert(nk_platform_file_exists(off_path));
-                assert(strcmp(s_app2->online_play_notice, "Online play is off.") == 0);
-                (void)remove(off_path);
+                s_app2->local_play_room_open = true;    /* left over from a hosting game */
+                snprintf(s_app2->launch_session.config.local_play_host,
+                         sizeof(s_app2->launch_session.config.local_play_host), "192.168.1.20/24");
+                snprintf(s_app2->boot_event_file_path, sizeof(s_app2->boot_event_file_path), "%s",
+                         boot_path);
+                for (int had = 1; had >= 0; --had) {
+                    s_app2->running_local_play = had != 0;
+                    assert(player_app_local_play_card_join(s_app2, "192.168.1.21"));
+                    assert(player_app_local_play_turn_on(s_app2));
+                    assert(strstr(s_app2->local_play_notice, "from the next game you start") != NULL);
+                    player_app_set_local_play(s_app2, false);
+                    assert(nk_platform_file_exists(off_path) == (had != 0));
+                    assert(strcmp(s_app2->local_play_notice, "Local play is off.") == 0);
+                    (void)remove(off_path);
+                    s_app2->running_online_play = had != 0;
+                    assert(player_app_open_online_play_card(s_app2, "socom.cc"));
+                    assert(player_app_online_play_turn_on(s_app2));
+                    assert(strstr(s_app2->online_play_notice, "from the next game you start") != NULL);
+                    player_app_set_online_play(s_app2, false);
+                    assert(nk_platform_file_exists(off_path) == (had != 0));
+                    assert(strcmp(s_app2->online_play_notice, "Online play is off.") == 0);
+                    (void)remove(off_path);
+                }
                 /* No file can be made: the notice does not promise it. */
+                s_app2->running_online_play = true;
                 s_app2->boot_event_file_path[0] = '\0';
                 player_app_set_online_play(s_app2, false);
                 assert(strstr(s_app2->online_play_notice, "could not be told") != NULL);
@@ -40938,8 +41077,19 @@ int main(int argc, char **argv) {
         assert(dev_log_contains(rep, run_log_name));
 
         /* Launch 2 in the same process: same save root, and the child sees
-           the savedata the first launch wrote. */
+           the savedata the first launch wrote. This one joins a Local play room. */
+        assert(!rep->running_local_play);
+        const PlayerSettings without_room = rep->settings;
+        rep->settings.local_play = true;
+        snprintf(rep->settings.local_play_address, sizeof(rep->settings.local_play_address),
+                 "192.168.1.20");
+        snprintf(rep->settings.local_play_consent, sizeof(rep->settings.local_play_consent),
+                 "192.168.1.20");
         repeat_launch_and_settle(rep, 0, 2000, 2500, memstick1);
+        assert(rep->running_local_play);
+        rep->settings = without_room;
+        turn_play_off_while_a_launch_begins(rep, "192.168.1.20", NULL);
+        turn_play_off_while_a_launch_begins(rep, NULL, "socom.cc");
         {
             RepeatLaunchReport report = read_repeat_launch_report(report_path);
             assert(report.valid);

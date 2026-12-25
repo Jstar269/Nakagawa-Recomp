@@ -1300,7 +1300,9 @@ struct PlayerApp {
         char detail[256];   /* a refusal's code and reason, shown small beneath it */
         char installed[16]; /* YYYY-MM-DD the installed database was written; "" when none */
         bool status_ok;     /* the result line is a success */
-        bool status_seen;   /* the page was open when the result came */
+        bool status_seen;   /* the page has shown the result */
+        bool confirm_waiting; /* a database was found or a file chosen: the page asks about it */
+        unsigned installs;  /* databases installed in this run: a game's page counts again */
         bool replace;
         bool download_available;
         bool picking;
@@ -1373,8 +1375,8 @@ struct PlayerApp {
     bool achievements_signed_in;
     /* A sign-in is on its way (main.c copies it each frame): the sign-in form's SIGN IN waits. */
     bool achievements_sign_in_pending;
-    /* Leaving the sign-in form while its sign-in is on its way abandons it: main.c ends the
-       request and drops its answer, so nothing is stored and nobody is signed in. */
+    /* The sign-in form was left while a sign-in was on its way: if it was the form's own, main.c
+       ends the request and drops its answer, so nothing is stored and nobody is signed in. */
     bool achievements_sign_in_abandoned;
     /* --view=achievements-sign-in shows the form as AGREE leaves it without turning the switch
        on: never saved, and SIGN IN is refused while it is set. A real AGREE clears it. */
@@ -1605,6 +1607,8 @@ struct PlayerApp {
     /* Settings > PSP fonts was opened from a game's page (its font note's Get fonts from my
        PSP), so Back goes to that page rather than to Settings. Any other view clears it. */
     bool fonts_page_from_title;
+    /* The third-party notices were opened from About, so Back goes there. Any other view clears it. */
+    bool notices_from_about;
     bool fonts_page_details;
     /* The build whose written card shows its output lines (its session_generation; 0 for
        none), so the next build's card starts with them hidden (#5357). */
@@ -1796,6 +1800,10 @@ struct PlayerApp {
        client that sends it (player_app_discord_tick). */
     char running_title[NK_MAX_TITLE_LEN];
     PlayerPlayMode running_play_mode;
+    /* The game that runs, or is starting, took its settings with Online play or Local play on,
+       and was not told to stop (player_app_launch_begin). */
+    bool running_online_play;
+    bool running_local_play;
     int64_t running_start_ms;      /* Unix time in milliseconds */
     NkDiscordClient discord;
     bool discord_ready;            /* discord is initialised */
@@ -3903,7 +3911,13 @@ bool player_app_apply_android_export_outcome(PlayerApp *app);
    ("ANDROID_NDK_MISSING: ..."); *rest (optional) gets the plain sentence after it. NULL, *rest
    the whole message, when the message starts with no code the player knows. */
 const char *player_android_export_code(const char *message, const char **rest);
+/* The third-party notices with the build tools there are, read from disk now; false, with an
+   error card, when they cannot be read. A device that never builds shows its documents alone. */
 bool player_app_open_prerequisite_about(PlayerApp *app);
+/* The same from About, where Back and the error card's button then return. */
+bool player_app_open_notices_from_about(PlayerApp *app);
+/* Back on the notices: an open document closes, else the page they were opened from shows. */
+void player_app_close_notices(PlayerApp *app);
 /* Asks the main loop to open the downloaded tools' licence texts folder. Asks
    nothing, and returns false, when the per-user data folder can't be found. */
 bool player_app_request_open_folder(PlayerApp *app, const char *path);

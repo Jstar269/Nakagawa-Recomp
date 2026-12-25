@@ -1468,10 +1468,9 @@ static void player_go_back(PlayerApp *app, SDL_Window *window, bool *running,
         player_app_achievements_card_not_now(app);
     } else if (app->active_view == VIEW_ACHIEVEMENTS_SIGN_IN) {
         player_app_close_achievements_sign_in(app);
-    } else if (app->active_view == VIEW_PREREQ_ABOUT && app->license_doc.open) {
-        player_app_close_license_document(app);
-    } else if (app->active_view == VIEW_PREREQ_ABOUT ||
-               app->active_view == VIEW_BUILD_CACHE ||
+    } else if (app->active_view == VIEW_PREREQ_ABOUT) {
+        player_app_close_notices(app);
+    } else if (app->active_view == VIEW_BUILD_CACHE ||
                app->active_view == VIEW_UPDATES ||
                app->active_view == VIEW_CONFIRM_FACTORY_RESET ||
                app->active_view == VIEW_ONLINE_SETTINGS ||
@@ -2038,6 +2037,7 @@ typedef struct {
     char log_path[NK_MAX_PATH];
     bool ok;
     NkUpdateCheckResult check;
+    bool download_good;          /* a check: zip_path is still the download of `release` */
     NkUpdateError error;
 } PlayerUpdateJob;
 
@@ -2070,6 +2070,9 @@ static int SDLCALL player_update_thread_main(void *userdata) {
             /* NULL: this build's platform, on the Early Release channel. */
             job->ok = nk_update_check(NULL, job->transport, job->transport_context,
                                       NK_PLAYER_VERSION, &job->check, &job->error);
+            /* The download an earlier step left, checked as Install checks it again. */
+            job->download_good = job->zip_path[0] != '\0' &&
+                                 nk_update_download_unchanged(job->zip_path, &job->archive_identity);
             break;
         case PLAYER_UPDATE_JOB_DOWNLOAD:
             job->ok = nk_update_download(job->transport, job->transport_context, &job->release,
@@ -2125,8 +2128,12 @@ static void player_update_start(PlayerApp *app, PlayerUpdateJobKind kind) {
     job->transport = player_ui_test_update_transport();
     job->release = app->update.check.newest;
     job->has_signing_keys = player_update_signing_keys(&job->signing_keys);
-    snprintf(job->zip_path, sizeof(job->zip_path), "%s", app->update.zip_path);
-    job->archive_identity = app->update.archive_identity;
+    /* A download that is unpacked is done with: a check does not keep it, or the page would offer
+       an Install that ends in "Already unpacked". */
+    if (kind != PLAYER_UPDATE_JOB_CHECK || !app->update.install_dir[0]) {
+        snprintf(job->zip_path, sizeof(job->zip_path), "%s", app->update.zip_path);
+        job->archive_identity = app->update.archive_identity;
+    }
     if (!nk_platform_get_path(NK_PATH_DATA, data_dir, sizeof(data_dir)) ||
         snprintf(job->downloads_dir, sizeof(job->downloads_dir), "%s%cdownloads", data_dir,
                  nk_platform_path_separator()) >= (int)sizeof(job->downloads_dir)) {
@@ -2192,6 +2199,20 @@ static void player_update_start(PlayerApp *app, PlayerUpdateJobKind kind) {
                        : kind == PLAYER_UPDATE_JOB_DOWNLOAD ? "update download" : "update install");
 }
 
+/* Whether a finished check leaves the download made before it (#5920): the file is as it was
+   checked, and the newest release still lists that file or the check failed. A newer
+   release, a replaced file or a release taken back forgets it. */
+static bool player_update_keeps_download(const PlayerUpdateJob *job) {
+    const NkUpdateRelease *newest = &job->check.newest;
+    if (job->kind != PLAYER_UPDATE_JOB_CHECK || !job->download_good) return false;
+    if (!job->ok) return true;
+    return job->check.newer && newest->has_zip && strcmp(newest->tag, job->release.tag) == 0 &&
+           strcmp(newest->zip_name, job->release.zip_name) == 0 &&
+           newest->zip_size == job->archive_identity.size_bytes &&
+           (!newest->zip_digest[0] ||
+            strcmp(newest->zip_digest, job->archive_identity.sha256) == 0);
+}
+
 /* The main loop's half: progress, then the finished step's result. */
 static void player_update_poll(PlayerApp *app) {
     PlayerUpdateJob *job = s_update_job;
@@ -2205,6 +2226,18 @@ static void player_update_poll(PlayerApp *app) {
     if (!job->ok) {
         player_dev_log_add(app, "update", "%s: %s%s%s", job->error.code, job->error.message,
                            job->error.detail[0] ? " Transport: " : "", job->error.detail);
+    }
+    if (player_update_keeps_download(job)) {
+        /* As the download left it, so the page offers Install, which checks the file once more. */
+        if (job->ok) app->update.check = job->check;
+        else app->update.check.newest = job->release;
+        app->update.check.newer = true;
+        snprintf(app->update.zip_path, sizeof(app->update.zip_path), "%s", job->zip_path);
+        app->update.archive_identity = job->archive_identity;
+        app->update.received_bytes = job->release.zip_size;
+        app->update.phase = PLAYER_UPDATE_DOWNLOADED;
+        player_dev_log_add(app, "update", "the download of %s is kept", job->release.tag);
+    } else if (!job->ok) {
         if (job->kind == PLAYER_UPDATE_JOB_CHECK && app->update.from_start) {
             /* The check at start never shows a failure; Check for updates does. */
             app->update.phase = PLAYER_UPDATE_IDLE;
@@ -2456,20 +2489,21 @@ static void player_cheat_db_say(PlayerApp *app, NkCheatDbStatus status,
     app->cheat_db.status_ok = status == NK_CHEAT_DB_OK;
 }
 
+static void player_cheat_db_clear_status(PlayerApp *app) {
+    app->cheat_db.status[0] = '\0';
+    app->cheat_db.detail[0] = '\0';
+    app->cheat_db.status_ok = false;
+}
+
 static void player_cheat_db_open(PlayerApp *app) {
     app->cheat_db.download_available = player_ui_test_cheat_db_transport() != NULL ||
                                        package_builder_native_transport() != NULL;
     /* A result already shown is not repeated on a later visit. One that arrived while the page
-       was closed (a download left running with Back) is shown once; a job still running keeps
-       its own line. */
-    if (!app->cheat_db.busy && app->cheat_db.status_seen) {
-        app->cheat_db.status[0] = '\0';
-        app->cheat_db.detail[0] = '\0';
-        app->cheat_db.status_ok = false;
-    }
-    app->cheat_db.status_seen = true;
+       was closed is shown once (player_cheat_db_show); a job still running keeps its own line
+       and its own Cancel or Back. */
+    if (!app->cheat_db.busy && app->cheat_db.status_seen) player_cheat_db_clear_status(app);
     player_cheat_db_refresh_installed(app);
-    player_app_set_view(app, VIEW_CHEAT_DB);
+    player_app_set_view(app, app->cheat_db.busy ? VIEW_CHEAT_DB_BUSY : VIEW_CHEAT_DB);
 }
 
 static void player_cheat_db_cancel_job(PlayerCheatDbJob *job) {
@@ -2481,7 +2515,7 @@ static void player_cheat_db_close(PlayerApp *app) {
     if (app->active_view == VIEW_CHEAT_DB_CONFIRM) {
         memset(&app->cheat_db.source, 0, sizeof(app->cheat_db.source));
         app->cheat_db.import_path[0] = '\0';
-        app->cheat_db.status[0] = '\0';
+        player_cheat_db_clear_status(app);
         player_app_set_view(app, VIEW_CHEAT_DB);
     } else if (app->active_view == VIEW_CHEAT_DB_BUSY &&
                s_cheat_db_job && s_cheat_db_job->kind == PLAYER_CHEAT_DB_LIST) {
@@ -2548,6 +2582,21 @@ static bool player_cheat_db_prepare_confirmation(PlayerApp *app) {
     return true;
 }
 
+/* What a job or the file picker left for the page, once the page shows: its result line, or the
+   question about the database found or the file chosen. */
+static void player_cheat_db_show(PlayerApp *app) {
+    if (app->active_view == VIEW_CHEAT_DB_BUSY && !s_cheat_db_job) {
+        player_app_set_view(app, VIEW_CHEAT_DB);
+    }
+    if (app->active_view != VIEW_CHEAT_DB) return;
+    app->cheat_db.status_seen = true;
+    if (app->cheat_db.confirm_waiting) {
+        app->cheat_db.confirm_waiting = false;
+        (void)player_cheat_db_prepare_confirmation(app);
+    }
+}
+
+/* Takes a finished job whichever page shows: the result waits for player_cheat_db_show. */
 static void player_cheat_db_poll(PlayerApp *app) {
     PlayerCheatDbJob *job = s_cheat_db_job;
     if (!job || !SDL_GetAtomicInt(&job->done)) return;
@@ -2555,26 +2604,21 @@ static void player_cheat_db_poll(PlayerApp *app) {
     s_cheat_db_job = NULL;
     app->cheat_db.busy = false;
     app->cheat_db.fetching_sources = false;
-    bool showing = app->active_view == VIEW_CHEAT_DB_BUSY;
-    if (showing) player_app_set_view(app, VIEW_CHEAT_DB);
-    if (job->kind == PLAYER_CHEAT_DB_LIST) {
-        app->cheat_db.status[0] = '\0';
-        if (showing && !player_cheat_db_cancelled(job)) {
-            if (job->result != NK_CHEAT_DB_OK) {
-                player_cheat_db_say(app, job->result, NULL, job->error);
-            } else {
-                /* The source list is ordered. Confirm the first source before using its URL. */
-                app->cheat_db.source = job->sources.sources[0];
-                app->cheat_db.import_path[0] = '\0';
-                (void)player_cheat_db_prepare_confirmation(app);
-            }
-        }
-    } else {
+    app->cheat_db.status_seen = false;
+    if (job->kind != PLAYER_CHEAT_DB_LIST) {
         player_cheat_db_say(app, job->result, &job->counts, job->error);
-        app->cheat_db.status_seen = app->active_view == VIEW_CHEAT_DB ||
-                                    app->active_view == VIEW_CHEAT_DB_BUSY ||
-                                    app->active_view == VIEW_CHEAT_DB_CONFIRM;
+        if (job->result == NK_CHEAT_DB_OK) app->cheat_db.installs++;
         player_cheat_db_refresh_installed(app);
+    } else if (player_cheat_db_cancelled(job)) {
+        player_cheat_db_clear_status(app);
+    } else if (job->result != NK_CHEAT_DB_OK) {
+        player_cheat_db_say(app, job->result, NULL, job->error);
+    } else {
+        /* The source list is ordered. Confirm the first source before using its URL. */
+        player_cheat_db_clear_status(app);
+        app->cheat_db.source = job->sources.sources[0];
+        app->cheat_db.import_path[0] = '\0';
+        app->cheat_db.confirm_waiting = true;
     }
     package_http_cancel_destroy(job->http_cancel);
     free(job);
@@ -2611,14 +2655,15 @@ static void player_cheat_db_poll_picker(PlayerApp *app) {
     if (!result) return;
     SDL_SetAtomicInt(&s_cheat_db_pick_result, 0);
     app->cheat_db.picking = false;
-    if (app->active_view != VIEW_CHEAT_DB) return;
     if (result == 1) {
         memcpy(app->cheat_db.import_path, s_cheat_db_pick, sizeof(app->cheat_db.import_path));
-        (void)player_cheat_db_prepare_confirmation(app);
+        app->cheat_db.confirm_waiting = true;
     } else if (result == 3) {
+        app->cheat_db.status_seen = false;
         player_cheat_db_say(app, NK_CHEAT_DB_IO_ERROR, NULL,
                             "CHEAT_DB_IO_ERROR: the file picker could not read the selected path.");
     }
+    player_cheat_db_show(app);
 }
 
 /* Online play (#1139): the server picker's list and the console ID.
@@ -3429,8 +3474,8 @@ static void player_ui_settings_apply(PlayerApp *app, PlayerUiSettingsOp op, size
                 player_app_achievements_card_not_now(app);
             } else if (app->active_view == VIEW_ACHIEVEMENTS_SIGN_IN) {
                 player_app_close_achievements_sign_in(app);
-            } else if (app->active_view == VIEW_PREREQ_ABOUT && app->license_doc.open) {
-                player_app_close_license_document(app);
+            } else if (app->active_view == VIEW_PREREQ_ABOUT) {
+                player_app_close_notices(app);
             } else player_app_set_view(app, VIEW_SETTINGS);
             break;
         case PLAYER_UI_SETTINGS_OPEN_ONLINE_PLAY: player_online_play_open_page(app); break;
@@ -3971,9 +4016,7 @@ static void player_ui_nk_apply_action(PlayerRun *run, PlayerApp *app,
         return;
     }
     if (action->kind == PLAYER_UI_ACTION_OPEN_NOTICES) {
-        /* The third-party notices are the existing licences screen. */
-        player_app_close_license_document(app);
-        player_app_set_view(app, VIEW_PREREQ_ABOUT);
+        (void)player_app_open_notices_from_about(app);
         return;
     }
     if (action->title_index >= (size_t)app->game_count) return;
@@ -6889,6 +6932,8 @@ struct PlayerRun {
     bool guest_memory_channel_checked;
     bool achievements_shutting_down;
     bool achievements_login_pending;
+    /* That sign-in is the form's own, not the automatic one with the stored token. */
+    bool achievements_login_from_form;
     /* The sign-in form was left while this sign-in was on its way: it was ended
        (nk_ach_logout), and its answer, whatever it is, stores nothing and signs nobody in. */
     bool achievements_login_abandoned;
@@ -7636,10 +7681,11 @@ static void player_achievements_collect_events(PlayerRun *run) {
     if (!run || !run->achievements) return;
     PlayerApp *app = &run->app;
     if (app->achievements_sign_in_abandoned) {
-        /* Cancel or Back on the sign-in form while its SIGN IN was on its way. */
+        /* Cancel or Back on the sign-in form while its SIGN IN was on its way. One with the
+           stored token goes on (#5920): the form did not start it. */
         app->achievements_sign_in_abandoned = false;
-        if (run->achievements_login_pending && !run->achievements_signout_pending &&
-            !run->achievements_login_abandoned) {
+        if (run->achievements_login_pending && run->achievements_login_from_form &&
+            !run->achievements_signout_pending && !run->achievements_login_abandoned) {
             run->achievements_login_abandoned = true;
             nk_ach_logout(run->achievements);
             snprintf(app->achievements_status, sizeof app->achievements_status,
@@ -7866,6 +7912,7 @@ static void player_achievements_sign_in_stored(PlayerRun *run) {
     app->achievements_signed_in = false;
     run->achievements_login_pending =
         nk_ach_begin_login(run->achievements, username, token);
+    run->achievements_login_from_form = false;
     nk_secure_zero(token, sizeof token);
     nk_secure_zero(username, sizeof username);
     snprintf(app->achievements_status, sizeof app->achievements_status,
@@ -7936,6 +7983,7 @@ static bool player_achievements_submit_sign_in(PlayerRun *run) {
     nk_secure_zero(username, sizeof username);
     if (!started) return false;
     run->achievements_login_pending = true;
+    run->achievements_login_from_form = true;
     run->achievements_login_abandoned = false;
     run->achievements_signout_pending = false;
     run->app.achievements_sign_in_abandoned = false;
@@ -9713,6 +9761,7 @@ static void player_frame_begin(PlayerRun *run) {
     player_online_play_list_poll(app);
     player_counts_poll(app);
     player_cheat_db_poll(app);
+    player_cheat_db_show(app);
     player_report_poll(app);
     player_ui_test_report_update_phase(&run->ui_test, app);
     /* A worker that could not queue its own completion has no other way

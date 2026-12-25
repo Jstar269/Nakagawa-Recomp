@@ -5526,8 +5526,10 @@ void player_app_set_online_play(PlayerApp *app, bool on) {
     app->settings.online_play = false;
     app->settings.online_play_consent[0] = '\0';
     app->online_play_card_server[0] = '\0';
-    if (player_game_has_settings(app)) {
+    if (player_game_has_settings(app) && app->running_online_play) {
+        /* A game started without Online play never had a connection (#5920). */
         if (player_online_play_end_running(app)) {
+            app->running_online_play = false;
             snprintf(app->online_play_notice, sizeof(app->online_play_notice), "%s",
                      app->is_game_running
                          ? "Online play is off. The running game's connection has ended."
@@ -5774,19 +5776,28 @@ void player_app_set_local_play(PlayerApp *app, bool on) {
     app->settings.local_play_consent[0] = '\0';
     app->local_play_card = false;
     app->local_play_card_address[0] = '\0';
-    if (player_game_has_settings(app)) {
-        /* The same file Online play's switch uses: the running game leaves its room, and a
-           hosting game stops serving it. */
+    if (player_game_has_settings(app) && app->running_local_play) {
+        /* The same file Online play's switch uses: the running game leaves its room, a hosting
+           game stops serving it, and one that has no room yet, or is still starting, opens or
+           joins none later. Only a hosting game reports its room (player_app_local_play_hosting),
+           so a room is named as a fact for that one alone (#5920). A game started without Local
+           play never had one. */
+        const bool joins = app->is_game_running &&
+                           app->launch_session.config.local_play_host[0] == '\0';
+        const bool room_open = player_app_local_play_hosting(app);
+        const char *said;
         if (player_online_play_end_running(app)) {
-            snprintf(app->local_play_notice, sizeof(app->local_play_notice), "%s",
-                     app->is_game_running
-                         ? "Local play is off. The running game has left its room."
-                         : "Local play is off.");
+            app->running_local_play = false;
+            said = room_open ? "Local play is off. The running game has left its room."
+                   : joins   ? "Local play is off. If the running game is in a room, it leaves it."
+                             : "Local play is off.";
         } else {
-            snprintf(app->local_play_notice, sizeof(app->local_play_notice), "%s",
-                     "Local play is off from the next game; the running game keeps its room "
-                     "until it closes.");
+            said = room_open ? "Local play is off from the next game; the running game keeps its "
+                               "room until it closes."
+                             : "Local play is off from the next game; the running game can use it "
+                               "until it closes.";
         }
+        snprintf(app->local_play_notice, sizeof(app->local_play_notice), "%s", said);
     } else {
         snprintf(app->local_play_notice, sizeof(app->local_play_notice), "%s",
                  "Local play is off.");
@@ -6811,6 +6822,7 @@ void player_app_set_view(PlayerApp *app, PlayerView view) {
         app->fonts_page_from_title = false;
         app->fonts_page_details = false;
     }
+    if (view != VIEW_PREREQ_ABOUT) app->notices_from_about = false;
     if (view == VIEW_BUILD_CACHE) player_app_request_storage_sizes(app, true, true);
     /* What an action on Build tools and cache reported is for that page and shown once: it goes
        when the player leaves. The removal card hands its result to the page it returns to. */
@@ -8840,6 +8852,9 @@ bool player_app_launch_begin(PlayerApp *app, int game_index, PlayerLaunchWork *w
         work->has_package_root = true;
     }
     work->settings = app->settings;
+    /* From here on this game can go online, or have a room, whatever the switches say later. */
+    app->running_online_play = player_app_online_play_consented(&work->settings);
+    app->running_local_play = player_app_local_play_consented(&work->settings);
     if (work->settings.save_backup_keep > 0) {
         player_app_save_stamp_now(work->save_backup_stamp, sizeof(work->save_backup_stamp));
     }
@@ -12080,6 +12095,15 @@ bool player_app_open_prerequisite_about(PlayerApp *app) {
                              unavailable, "Back to settings", VIEW_SETTINGS);
         return false;
     }
+    if (!title_page_can_build_here(nk_platform_host_kind())) {
+        /* A device that never builds has no tools to list: the page shows its own documents. */
+        memset(&app->prerequisites.items, 0, sizeof(app->prerequisites.items));
+        app->prerequisites.bundle_root[0] = '\0';
+        app->prerequisites.item_count = 0;
+        player_app_close_license_document(app);
+        player_app_set_view(app, VIEW_PREREQ_ABOUT);
+        return true;
+    }
     if (!package_builder_find_cli(app->install_root, cli_path, sizeof(cli_path))) {
         player_app_set_cli_not_found_error(app, "Back to settings",
                                            VIEW_SETTINGS);
@@ -12132,6 +12156,25 @@ bool player_app_open_prerequisite_about(PlayerApp *app) {
     player_app_close_license_document(app);
     player_app_set_view(app, VIEW_PREREQ_ABOUT);
     return true;
+}
+
+bool player_app_open_notices_from_about(PlayerApp *app) {
+    if (!app) return false;
+    if (player_app_open_prerequisite_about(app)) {
+        app->notices_from_about = true;
+        return true;
+    }
+    /* About is still the library's screen under the card. */
+    snprintf(app->last_error.recovery_action_label, sizeof(app->last_error.recovery_action_label),
+             "%s", "Back to About");
+    app->last_error.return_view = VIEW_LIBRARY;
+    return false;
+}
+
+void player_app_close_notices(PlayerApp *app) {
+    if (!app) return;
+    if (app->license_doc.open) player_app_close_license_document(app);
+    else player_app_set_view(app, app->notices_from_about ? VIEW_LIBRARY : VIEW_SETTINGS);
 }
 
 bool player_app_request_open_folder(PlayerApp *app, const char *path) {

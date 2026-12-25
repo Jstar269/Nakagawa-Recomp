@@ -4609,6 +4609,29 @@ class NativePlayerUiTests(unittest.TestCase):
         self.assertEqual(self.screens(from_title), [library, title, about, title, library],
                          "Back from About returns to the title page it was opened from")
 
+    def test_next_ui_notices_opened_from_about_go_back_to_about(self) -> None:
+        """#5920: Esc, the pad's B and the page's own Back leave the third-party notices for
+        About when About opened them. Failing before: each went to Settings."""
+        open_notices = (*self.news_click(0x0F02), *self.news_click(0x3001),
+                        "WAIT_VIEW=prereq_about,5000", "WAIT_LAID_OUT=5000")
+        for back in ("KEY_ESCAPE", "PAD_EAST", "KEY_RETURN"):  # Back has the page's focus
+            with self.subTest(back=back):
+                run = self.next_ui_run(
+                    "library", (*open_notices, back, "WAIT_MS=200"),
+                    env_extra={**self.CLI_INSTALL_ROOT, "NK_UI_TEST_PAGE_TEXT": "1"})
+                self.assertNotIn("BACK TO SETTINGS", str(run["stdout"]))
+                self.assertEqual(self.screens(run)[-2:], [("prereq_about", "3"), ("library", "3")])
+                self.assertEqual(self.focus_trail(run)[-1], str(0x3001),
+                                 "the button that opened the notices has the focus again")
+        # With no CLI to read the build tools with, About says so, as Settings does: the page
+        # never opens on tools that were not read.
+        unread = self.next_ui_run(
+            "library", (*open_notices[:-2], "WAIT_VIEW=error,5000", "WAIT_LAID_OUT=5000",
+                        "KEY_ESCAPE", "WAIT_MS=200"), env_extra={"NK_UI_TEST_PAGE_TEXT": "1"})
+        self.assertIn("BACK TO ABOUT", str(unread["stdout"]))
+        self.assertEqual([view for view, _ in self.screens(unread)][-2:], ["error", "library"])
+        self.assertEqual(self.screens(unread)[-1], ("library", "3"))
+
     NEWS_GET = ("url=https://raw.githubusercontent.com/Jstar269/nakagawa-recomp/main/assets/news.json "
                 "allow=raw.githubusercontent.com user_agent=NakagawaRecomp/News")
     NEWS_LINK = "https://github.com/Jstar269/nakagawa-recomp/releases"
@@ -5965,6 +5988,35 @@ class NativePlayerUiTests(unittest.TestCase):
                                  picker["stdout"])
                 self.assertEqual(reason in drawn(picker), not transport, drawn(picker))
 
+    def test_next_ui_online_pages_say_what_their_choices_do(self) -> None:
+        """#5920: the Online play card says that TURN ON ends Local play, only while that is on;
+        the server list says that TURN ON saves the choice; and where achievements can't run the
+        page points to its own rows, not to Settings. Failing before: none of it was said."""
+        ends = catalog_text("SETTINGS_ONLINE_CONSENT_LOCAL_PLAY_ENDS")
+        off = {"nickname": "Player", "nickname_asked": True}
+        local = {**off, "local_play": True, "local_play_address": "192.168.1.20",
+                 "local_play_consent": "192.168.1.20"}
+        env = {"NK_UI_TEST_PAGE_TEXT": "1"}
+
+        def drawn(run: dict[str, object]) -> str:
+            return [line for line in str(run["stdout"]).splitlines()
+                    if line.startswith("[PLAYER_UI_TEST] page_text ")][-1]
+
+        for settings, said in ((local, True), (off, False)):
+            with self.subTest(local_play=said):
+                card = self.next_ui_run("online-play-settings",
+                                        ("WAIT_MS=100", "KEY_RETURN", "WAIT_MS=200"),
+                                        settings=settings, env_extra=env)
+                self.assertEqual(self.screens(card)[-1][0], "online_play_card")
+                self.assertEqual(ends in drawn(card), said, drawn(card))
+        servers = self.next_ui_run("online-play-servers", ("WAIT_MS=200",), settings=off,
+                                   env_extra=env)
+        self.assertIn("TURN ON saves it. A game connects when it goes online.", drawn(servers))
+        page = self.next_ui_run("online-settings", ("WAIT_MS=200",), settings=off, env_extra=env)
+        self.assertNotIn("in Settings", drawn(page))
+        if os.name != "nt":
+            self.assertIn(catalog_text("SETTINGS_ONLINE_FEATURES_BELOW"), drawn(page))
+
     def test_next_ui_player_counts(self) -> None:
         """#5842: with Online play on, by a card that said so, the selected server alone is asked
         how many people play, once, and the library and the game's page say it. Off, or on by an
@@ -6579,6 +6631,7 @@ class NativePlayerUiTests(unittest.TestCase):
     SETTINGS_NEWS = str(0x4513)
     SETTINGS_CHEATS = str(0x4565)
     SETTINGS_ACHIEVEMENTS = str(0x455C)
+    SETTINGS_ACHIEVEMENTS_ACCOUNT = str(0x455D)
 
     ACHIEVEMENTS_AGREE = str(0x45B5)
     ACHIEVEMENTS_NOT_NOW = str(0x455F)
@@ -6869,6 +6922,47 @@ class NativePlayerUiTests(unittest.TestCase):
             "without NK_UI_TEST_ACH_DIR the regression run still refuses the switch")
         self.assertNotIn("[PLAYER_UI_TEST] ach_", str(refused_run["stdout"]),
                          "and nothing is sent or stored")
+
+    def test_next_ui_achievements_cancel_ends_only_the_forms_own_sign_in(self) -> None:
+        """#5920: leaving the sign-in form while the automatic sign-in with the stored token is
+        on its way leaves that one alone; leaving it after its own SIGN IN ends that one, and
+        its token is not kept. Failing before: Cancel ended the automatic one too ("Sign-in
+        canceled."), and games earned nothing until the player signed in again."""
+        agree = self.achievements_switch_steps() + ("KEY_LEFT", "WAIT_MS=100", "KEY_RETURN")
+        fill = ("WAIT_VIEW=achievements_sign_in,5000", "WAIT_LAID_OUT=5000", "KEY_RETURN",
+                "WAIT_MS=100", "TEXT=player_one", "KEY_RETURN", "WAIT_MS=100", "KEY_DOWN",
+                "WAIT_MS=100", "KEY_RETURN", "WAIT_MS=100", "TEXT=hunter2", "KEY_RETURN",
+                "WAIT_MS=200", "KEY_RETURN", "WAIT_MS=200")
+        leave = ("KEY_ESCAPE", "WAIT_VIEW=online_settings,5000", "WAIT_MS=1000")
+        with tempfile.TemporaryDirectory(prefix=".achievements-", dir=ROOT) as tmp:
+            (Path(tmp) / "login2.json").write_bytes(self.ACH_LOGIN_OK)
+            env = {"NK_UI_TEST_ACH_DIR": tmp, "NK_UI_TEST_ACH_HOLD_FOR_FORM": "1"}
+            stored = self.next_ui_run(
+                "settings",
+                (*agree, "WAIT_VIEW=online_settings,5000", "WAIT_LAID_OUT=5000",
+                 *(("KEY_DOWN", "WAIT_MS=40") * (8 + len(self.DISCORD_ROW_FOCUS))), "KEY_RETURN",
+                 "WAIT_VIEW=achievements_sign_in,5000", "WAIT_MS=200", *leave),
+                env_extra={**env, "NK_UI_TEST_ACH_STORED_TOKEN": self.ACH_TOKEN}, **self.TALL)
+            own = self.next_ui_run("settings", (*agree, *fill, *leave), env_extra=env, **self.TALL)
+            # The form signs in; Off and AGREE then sign in with the token it stored, and the
+            # form, opened and left while that is on its way, did not start this one either.
+            again = self.next_ui_run(
+                "settings",
+                (*agree, *fill, "WAIT_VIEW=online_settings,5000", "WAIT_MS=500",
+                 *self.news_click(self.SETTINGS_ACHIEVEMENTS), "WAIT_MS=200",
+                 *self.news_click(self.SETTINGS_ACHIEVEMENTS), "WAIT_MS=200",
+                 "KEY_LEFT", "WAIT_MS=100", "KEY_RETURN", "WAIT_VIEW=online_settings,5000",
+                 "WAIT_MS=200", *self.news_click(self.SETTINGS_ACHIEVEMENTS_ACCOUNT),
+                 "WAIT_VIEW=achievements_sign_in,5000", "WAIT_MS=200", *leave),
+                env_extra={**env, "NK_UI_TEST_ACH_HOLD_FOR_FORM": "2"}, **self.TALL)
+        self.assertEqual(self.achievements_statuses(stored),
+                         ["Sign in to connect.", "Signing in.", "Signed in."])
+        self.assertEqual(self.achievements_statuses(own),
+                         ["Sign in to connect.", "Signing in.", "Sign-in canceled."])
+        self.assertNotIn("ach_credential write", str(own["stdout"]))
+        self.assertEqual(self.achievements_statuses(again),
+                         ["Sign in to connect.", "Signing in.", "Signed in.",
+                          "RetroAchievements is off.", "Signing in.", "Signed in."])
 
     # #1316: why a title earns nothing (player_state.c achievements_block_reason).
     # The page's notice heading says "No achievements this session"; the reason does not repeat it.
@@ -8828,6 +8922,154 @@ class NativePlayerUiTests(unittest.TestCase):
             self.assertIsNone(none["cheat_db_bytes"])
             self.assertIn("ok=0 installed= status=That file isn't a cheat database.", page_lines(none)[-1])
 
+    CHEAT_DB_HOST = "raw.githubusercontent.com"
+    CHEAT_DB_CONTENTS = b"_S TEST-00005\n_G Synthetic\n_C0 Off\n_L 0x20001000 0x00000001\n"
+    CHEAT_DB_NEVER_ASKED = "ok=0 installed= status= detail="
+
+    def cheat_db_env(self, folder: Path, contents: bytes) -> dict[str, str]:
+        """The test transport's list of one source and its database, written to folder."""
+        commit = "3" * 40
+        url = f"https://{self.CHEAT_DB_HOST}/test/fixture/{commit}/cheat.db"
+        (folder / "sources.json").write_text(json.dumps({
+            "format": "nakagawa-cheat-db-sources", "schema_version": 1, "sources": [{
+                "id": "fixture", "name": "Fixture database", "maintainer": "Fixture maintainer",
+                "licence": "No licence stated", "homepage": "https://example.invalid/fixture",
+                "commit": commit, "url": url, "size": len(contents),
+                "sha256": hashlib.sha256(contents).hexdigest()}]}), encoding="utf-8")
+        (folder / "database.db").write_bytes(contents)
+        return {"NK_UI_TEST_CHEAT_DB_LIST": str(folder / "sources.json"),
+                "NK_UI_TEST_CHEAT_DB_FILE": str(folder / "database.db"),
+                "NK_UI_TEST_CHEAT_DB_URL": url}
+
+    @staticmethod
+    def cheat_db_lines(run: dict[str, object]) -> list[str]:
+        """What the Cheat database page had to say, each time it changed."""
+        return re.findall(r"next_ui_cheat_db (ok=.*)", str(run["stdout"]))
+
+    def cheat_db_from_settings(self) -> tuple[str, ...]:
+        """The SETTINGS tab, Online and developer, then Cheat database."""
+        return (*self.news_click(0x0F03), "WAIT_VIEW=settings,5000", "WAIT_LAID_OUT=5000",
+                *self.TO_SETTINGS_BUTTONS, "KEY_LEFT", "KEY_RETURN", "WAIT_VIEW=online_settings,5000",
+                *self.news_click(0x45B6))
+
+    def test_next_ui_cheat_database_cancel_clears_an_earlier_error(self) -> None:
+        """#5920: after a refused download, choosing a file and then Cancel leaves neither the
+        refusal nor its code on the page. Failing before: the code and reason stayed."""
+        with tempfile.TemporaryDirectory(prefix=".cheat-db-", dir=ROOT) as tmp:
+            folder = Path(tmp)
+            env = self.cheat_db_env(folder, b"nothing here is a cheat\n")
+            run = self.next_ui_run(
+                "online-settings",
+                (*self.news_click(0x45B6), "WAIT_VIEW=cheat_db,5000",
+                 *self.news_click(0x45B7), "WAIT_VIEW=cheat_db_confirm,5000",
+                 *self.news_click(0x45B9), "WAIT_VIEW=cheat_db,5000", "WAIT_MS=200",
+                 *self.news_click(0x45B8), f"PICK_FILE={folder / 'database.db'}",
+                 "WAIT_VIEW=cheat_db_confirm,5000", "WAIT_LAID_OUT=5000", "KEY_ESCAPE",
+                 "WAIT_VIEW=cheat_db,5000", "WAIT_MS=200"),
+                env_extra=env, **self.TALL)
+        lines = self.cheat_db_lines(run)
+        self.assertIn("detail=CHEAT_DB_NOT_A_DATABASE: ", "\n".join(lines[:-1]))
+        self.assertEqual(lines[-1], self.CHEAT_DB_NEVER_ASKED, lines)
+
+    def test_next_ui_cheat_database_answer_waits_for_its_page(self) -> None:
+        """#5920: the list of sources that arrives while the developer log covers the page is not
+        lost: the page asks about the database, or says why there is none, when it shows again.
+        So does a file chosen meanwhile. An answer that arrives after the page is back is taken
+        as ever. Failing before: the answer or the file was dropped, and the page that came back
+        had a Download and a Use my own file that did nothing."""
+        log = {"developer_mode": True}
+        start = (*self.news_click(0x45B6), "WAIT_VIEW=cheat_db,5000", *self.news_click(0x45B7),
+                 "WAIT_VIEW=cheat_db_busy,5000", "KEY_F12", "WAIT_VIEW=developer_log,5000",
+                 "WAIT_MS=300", "KEY_F12")
+        with tempfile.TemporaryDirectory(prefix=".cheat-db-", dir=ROOT) as tmp:
+            folder = Path(tmp)
+            env = self.cheat_db_env(folder, self.CHEAT_DB_CONTENTS)
+            for wait in ("left", "back"):
+                with self.subTest(answer_after=wait):
+                    run = self.next_ui_run(
+                        "online-settings", (*start, "WAIT_VIEW=cheat_db_confirm,5000"),
+                        settings=log, env_extra={**env, "NK_UI_TEST_CHEAT_DB_LIST_WAIT": wait},
+                        **self.TALL)
+                    self.assertEqual(str(run["stdout"]).count("cheat_db_get "), 1)
+                    self.assertIsNone(run["cheat_db_bytes"], "nothing is installed unasked")
+            with self.subTest(answer="a file chosen"):
+                run = self.next_ui_run(
+                    "online-settings",
+                    (*self.news_click(0x45B6), "WAIT_VIEW=cheat_db,5000",
+                     *self.news_click(0x45B8), "WAIT_MS=100", "KEY_F12",
+                     "WAIT_VIEW=developer_log,5000", f"PICK_FILE={folder / 'database.db'}",
+                     "WAIT_MS=200", "KEY_F12", "WAIT_VIEW=cheat_db_confirm,5000"),
+                    settings=log, env_extra=env, **self.TALL)
+                self.assertNotIn("cheat_db_get ", str(run["stdout"]))
+            (folder / "sources.json").write_text("not a list", encoding="utf-8")
+            with self.subTest(answer="not a list"):
+                failed = self.next_ui_run(
+                    "online-settings", (*start, "WAIT_VIEW=cheat_db,5000", "WAIT_MS=200"),
+                    settings=log, env_extra={**env, "NK_UI_TEST_CHEAT_DB_LIST_WAIT": "left"},
+                    **self.TALL)
+                self.assertRegex(self.cheat_db_lines(failed)[-1], r"status=\S.* detail=CHEAT_DB_")
+
+    def test_next_ui_cheat_database_download_that_ends_elsewhere_is_shown_once(self) -> None:
+        """#5920: a confirmed download goes on when Back leaves the page. Opened again while it
+        runs, the page shows that; opened after it ended, the page shows its result, and a later
+        visit does not repeat it."""
+        added = catalog_text("SETTINGS_CHEAT_DB_ADDED_ONE")
+
+        def visits(run: dict[str, object]) -> list[bool]:
+            """Whether the pages drawn, one after another, said the result, repeats collapsed."""
+            pages = [line for line in str(run["stdout"]).splitlines()
+                     if line.startswith("[PLAYER_UI_TEST] page_text ")]
+            shown = [added.upper() in line.upper() for line in pages]
+            return [said for said, _ in itertools.groupby(shown)]
+
+        page = self.news_click(0x45B6)
+        start = (*page, "WAIT_VIEW=cheat_db,5000", *self.news_click(0x45B7),
+                 "WAIT_VIEW=cheat_db_confirm,5000", *self.news_click(0x45B9),
+                 "WAIT_VIEW=cheat_db_busy,5000", "WAIT_LAID_OUT=5000", "KEY_ESCAPE",
+                 "WAIT_VIEW=online_settings,5000")
+        with tempfile.TemporaryDirectory(prefix=".cheat-db-", dir=ROOT) as tmp:
+            env = {**self.cheat_db_env(Path(tmp), self.CHEAT_DB_CONTENTS),
+                   "NK_UI_TEST_PAGE_TEXT": "1"}
+            running = self.next_ui_run(
+                "online-settings", (*start, *page, "WAIT_VIEW=cheat_db,5000", "WAIT_MS=200"),
+                env_extra={**env, "NK_UI_TEST_CHEAT_DB_WAIT_FOR_BACK": "2"}, **self.TALL)
+            ended = self.next_ui_run(
+                "online-settings",
+                (*start, "WAIT_MS=1000", *page, "WAIT_VIEW=cheat_db,5000", "WAIT_MS=200",
+                 "KEY_ESCAPE", "WAIT_VIEW=online_settings,5000", *page,
+                 "WAIT_VIEW=cheat_db,5000", "WAIT_MS=200"),
+                env_extra={**env, "NK_UI_TEST_CHEAT_DB_WAIT_FOR_BACK": "1"}, **self.TALL)
+        self.assertEqual([view for view, _ in self.screens(running)][-3:],
+                         ["online_settings", "cheat_db_busy", "cheat_db"])
+        self.assertEqual(visits(running), [False, True], "the result is on the page")
+        self.assertEqual([view for view, _ in self.screens(ended)][-4:],
+                         ["online_settings", "cheat_db", "online_settings", "cheat_db"])
+        self.assertEqual(visits(ended), [False, True, False], "on the first visit only")
+
+    def test_next_ui_game_page_counts_cheats_again_after_a_new_database(self) -> None:
+        """#5920: the seeded database has one cheat on; the downloaded one replaces it with every
+        cheat off, and the game's page says so without its panel being opened. Failing before:
+        the button kept "Cheats (1 on)"."""
+        seed = self.CHEAT_DB_CONTENTS.replace(b"_C0", b"_C1")
+        with tempfile.TemporaryDirectory(prefix=".cheat-db-", dir=ROOT) as tmp:
+            env = self.cheat_db_env(Path(tmp), self.CHEAT_DB_CONTENTS)
+            run = self.next_ui_run(
+                "library",
+                (*self.OPEN_TITLE, *self.cheat_db_from_settings(), "WAIT_VIEW=cheat_db,5000",
+                 *self.news_click(0x45B7), "WAIT_VIEW=cheat_db_confirm,5000",
+                 *self.news_click(0x45B9), "WAIT_VIEW=cheat_db,5000",
+                 "KEY_ESCAPE", "WAIT_VIEW=online_settings,5000", "KEY_ESCAPE",
+                 "WAIT_VIEW=settings,5000", "KEY_ESCAPE", "WAIT_VIEW=library,5000", "WAIT_MS=300"),
+                settings={"cheats": True}, cheat_db_seed=seed,
+                env_extra={**env, "NK_UI_TEST_PAGE_TEXT": "1"}, **self.TALL)
+        self.assertEqual(run["cheat_db_bytes"], self.CHEAT_DB_CONTENTS)
+        shown = [line for line in str(run["stdout"]).splitlines()
+                 if line.startswith("[PLAYER_UI_TEST] page_text ")]
+        self.assertTrue(any("CHEATS (1 ON)" in line for line in shown), "the seeded cheat is counted")
+        self.assertEqual(self.screens(run)[-1], ("library", "2"))
+        self.assertIn("CHEATS", shown[-1])
+        self.assertNotIn("CHEATS (", shown[-1])
+
     # The next UI's controller page (player_ui_nk.h), as the frame line prints it.
     CONTROLLER_FOCUS = {
         "select": str(0x4600), "start": str(0x4601), "rtrigger": str(0x4607),
@@ -10117,7 +10359,8 @@ class NativePlayerUiTests(unittest.TestCase):
 
     def test_a_repaired_release_and_a_newer_one_offer_the_release_page_again(self) -> None:
         """The same release, repaired, downloads and passes the check, and the release page is
-        offered for it again. A newer version found by Check again offers its own at once."""
+        offered for it again, here once its download was removed from the folder. A newer version
+        found by Check again offers its own at once."""
         page = "open_url=https://github.com/Jstar269/nakagawa-recomp/releases/tag/v"
         with tempfile.TemporaryDirectory(prefix=".update-next-", dir=ROOT) as tmp:
             write_update_fixture(Path(tmp))
@@ -10127,7 +10370,8 @@ class NativePlayerUiTests(unittest.TestCase):
                     "KEY_ESCAPE", "WAIT_MS=200", "KEY_RETURN",
                     f"WAIT_UPDATE=available,{UPDATE_STEP_TIMEOUT_MS}", "WAIT_MS=200",
                     "KEY_RIGHT", "KEY_RETURN", "WAIT_MS=200"),
-                {"bad_signature": True}, env_extra={"NK_UI_TEST_UPDATE_NEXT_DIR": tmp})
+                {"bad_signature": True}, env_extra={"NK_UI_TEST_UPDATE_NEXT_DIR": tmp,
+                                                    "NK_UI_TEST_UPDATE_CHANGE_ZIP": "remove"})
         self.assertEqual([step["update"] for step in steps],
                          ["available", "failed", "available", "downloaded", "available"], run["stdout"])
         self.assertIn(page + UPDATE_NEWER_VERSION, str(run["stdout"]))
@@ -10140,6 +10384,82 @@ class NativePlayerUiTests(unittest.TestCase):
                 {"bad_signature": True}, env_extra={"NK_UI_TEST_UPDATE_NEXT_DIR": tmp})
         self.assertEqual(steps[-1]["newest"], f"v{newer}")
         self.assertIn(page + newer, str(run["stdout"]))
+
+    # Leaves the Updates page with a finished download and opens it again, which asks GitHub.
+    UPDATE_DOWNLOADED_THEN_LEFT = UPDATE_TO_DOWNLOAD + (
+        f"WAIT_UPDATE=downloaded,{UPDATE_STEP_TIMEOUT_MS}", "WAIT_MS=200", "KEY_ESCAPE",
+        "WAIT_MS=200", "KEY_RETURN", "WAIT_MS=200")
+
+    def test_update_download_is_kept_when_the_page_is_left(self) -> None:
+        """#5920: a finished download is still there, with Install focused, when the page is left
+        and opened again: the check finds the same release, or cannot ask, and the file is as it
+        was checked. Failing before: it had to be downloaded again."""
+        if sys.platform != "win32" and not (sys.platform == "linux" and platform.machine() == "x86_64"):
+            self.skipTest("the update install runs on Windows and Linux x86-64 only")
+        with tempfile.TemporaryDirectory(prefix=".update-next-", dir=ROOT) as tmp:
+            for case, env in (("the same release", {}),
+                              ("GitHub does not answer", {"NK_UI_TEST_UPDATE_NEXT_DIR": tmp,
+                                                           "NK_UI_TEST_UPDATE_NEXT_AFTER_DOWNLOAD": "1"})):
+                with self.subTest(case=case):
+                    run, steps, requests = self.update_run(
+                        "updates", self.UPDATE_DOWNLOADED_THEN_LEFT + (
+                            f"WAIT_UPDATE=downloaded,{UPDATE_STEP_TIMEOUT_MS}", "WAIT_MS=200",
+                            "KEY_RETURN", f"WAIT_UPDATE=installed,{UPDATE_STEP_TIMEOUT_MS}"),
+                        {}, env_extra=env)
+                    # The quick check between the two may pass unseen by the phase report.
+                    phases = [phase for phase, _ in itertools.groupby(
+                        step["update"] for step in steps if step["update"] != "checking")]
+                    self.assertEqual(phases, ["available", "downloaded", "installed"], run["stdout"])
+                    self.assertEqual(requests.count(UPDATE_RELEASES_URL), 2, "it asked again")
+                    self.assertEqual(len(requests), 6, "the release's four files, each once")
+
+    def test_update_download_that_is_out_of_date_or_changed_is_forgotten(self) -> None:
+        """#5920: a newer release replaces the finished download, and one that changed or was
+        removed in its folder is not kept: the page offers Download. So does the same release when
+        it now lists another file, by its checksum or, with none listed, by its size."""
+        major, minor, patch = (int(part) for part in UPDATE_NEWER_VERSION.split("-")[0].split("."))
+        newer = f"{major}.{minor}.{patch + 1}"
+        with tempfile.TemporaryDirectory(prefix=".update-next-", dir=ROOT) as tmp:
+            def answers_next(name: str) -> dict[str, str]:
+                folder = Path(tmp) / name
+                folder.mkdir()
+                write_update_fixture(folder, newer if name == "newer" else UPDATE_NEWER_VERSION,
+                                     digest_conflict=name == "checksum")
+                if name == "size":
+                    listing = folder / "releases.json"
+                    release = json.loads(listing.read_text(encoding="utf-8"))
+                    release["assets"][0]["size"] += 1
+                    listing.write_text(json.dumps(release), encoding="utf-8")
+                return {"NK_UI_TEST_UPDATE_NEXT_DIR": str(folder),
+                        "NK_UI_TEST_UPDATE_NEXT_AFTER_DOWNLOAD": "1"}
+
+            for case, env, version in (
+                    ("newer", answers_next("newer"), newer),
+                    ("another checksum", answers_next("checksum"), UPDATE_NEWER_VERSION),
+                    ("another size", answers_next("size"), UPDATE_NEWER_VERSION),
+                    ("append", {"NK_UI_TEST_UPDATE_CHANGE_ZIP": "append"}, UPDATE_NEWER_VERSION),
+                    ("remove", {"NK_UI_TEST_UPDATE_CHANGE_ZIP": "remove"}, UPDATE_NEWER_VERSION)):
+                with self.subTest(case=case):
+                    run, steps, _ = self.update_run(
+                        "updates", self.UPDATE_DOWNLOADED_THEN_LEFT + (
+                            f"WAIT_UPDATE=available,{UPDATE_STEP_TIMEOUT_MS}",), {}, env_extra=env)
+                    self.assertEqual([step["update"] for step in steps],
+                                     ["available", "downloaded", "available"], run["stdout"])
+                    self.assertEqual((steps[-1]["newest"], steps[-1]["zip"]), (f"v{version}", "none"))
+
+    def test_update_that_is_unpacked_is_not_offered_for_install_again(self) -> None:
+        """Leaving Updates after Install and opening it again offers Download, as before #5920,
+        not an Install that would end in "Already unpacked"."""
+        if sys.platform != "win32" and not (sys.platform == "linux" and platform.machine() == "x86_64"):
+            self.skipTest("the update install runs on Windows and Linux x86-64 only")
+        run, steps, _ = self.update_run(
+            "updates", self.UPDATE_TO_DOWNLOAD + (
+                f"WAIT_UPDATE=downloaded,{UPDATE_STEP_TIMEOUT_MS}", "WAIT_MS=200", "KEY_RETURN",
+                f"WAIT_UPDATE=installed,{UPDATE_STEP_TIMEOUT_MS}", "WAIT_MS=200", "KEY_ESCAPE",
+                "WAIT_MS=200", "KEY_RETURN", f"WAIT_UPDATE=available,{UPDATE_STEP_TIMEOUT_MS}"), {})
+        self.assertEqual([step["update"] for step in steps],
+                         ["available", "downloaded", "installed", "available"], run["stdout"])
+        self.assertEqual(steps[-1]["zip"], "none")
 
     def test_update_install_checks_the_download_again(self) -> None:
         """A download that changed after it was checked is refused as one that never matched: no
