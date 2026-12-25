@@ -4915,11 +4915,36 @@ class NativePlayerUiTests(unittest.TestCase):
                 path = shown[len(before):-len(after)].replace("\\", "/")
                 self.assertTrue(path.endswith("/dedicated-data-root/saves/" + "".join(record.split())), path)
 
+    @staticmethod
+    def save_sfo(mode: int = 0) -> bytes:
+        """A save's PARAM.SFO holding only SAVEDATA_PARAMS, whose first byte is the encryption mode."""
+        entry_name = b"SAVEDATA_PARAMS\0"
+        return (b"\0PSF" + struct.pack("<4I", 0x101, 36, 36 + len(entry_name), 1) +
+                struct.pack("<2H3I", 0, 4, 128, 128, 0) + entry_name + bytes([mode]) + bytes(127))
+
+    def test_next_ui_add_save_refuses_an_encrypted_save(self) -> None:
+        """An encrypted save gets the error card, not the question to replace, and changes nothing (#2577)."""
+        unit = "TEST00005/PSP/SAVEDATA/TEST00005_SLOT"
+        initial = {f"{unit}/PARAM.SFO": self.save_sfo(), f"{unit}/DATA.BIN": b"working save"}
+        with tempfile.TemporaryDirectory(prefix="encrypted-save-") as folder:
+            picked = Path(folder) / "TEST00005_SLOT"
+            picked.mkdir()
+            (picked / "PARAM.SFO").write_bytes(self.save_sfo(0x41))
+            run = self.next_ui_run(
+                "library",
+                ("WAIT_MS=200", "KEY_RETURN", "WAIT_MS=200", "KEY_RETURN", "WAIT_MS=200",
+                 "KEY_RIGHT", "WAIT_MS=100", "KEY_RETURN", "WAIT_MS=100", f"PICK_FILE={picked}",
+                 "WAIT_MS=400"),
+                dedicated_data_root=True, save_fixture=initial,
+            )
+        self.assertEqual(run["save_fixture"], {".nakagawa-stick.lock": b"", **initial})
+        self.assertIn("error", [screen for screen, _ in self.screens(run)], run["stdout"])
+
     def test_next_ui_add_save_picker_and_replacement(self) -> None:
         """A desktop pick is borrowed through the entire confirmation and survives either answer."""
         name = "TEST00005_SLOT"
         unit = f"TEST00005/PSP/SAVEDATA/{name}"
-        files = {"PARAM.SFO": b"metadata", "nested/data.bin": b"new contents", "empty": b""}
+        files = {"PARAM.SFO": self.save_sfo(), "nested/data.bin": b"new contents", "empty": b""}
         with tempfile.TemporaryDirectory(prefix="picked-save-") as folder:
             picked = Path(folder) / name
             for relative, data in files.items():
@@ -4955,7 +4980,7 @@ class NativePlayerUiTests(unittest.TestCase):
         with tempfile.TemporaryDirectory(prefix="save-input-") as folder:
             picked = Path(folder) / "TEST00005_SLOT"
             picked.mkdir()
-            (picked / "PARAM.SFO").write_bytes(b"new")
+            (picked / "PARAM.SFO").write_bytes(self.save_sfo())
             for key in ("KEY_AC_BACK", "TOUCH_UP", "KEY_RETURN"):
                 with self.subTest(key=key):
                     touch = ("MOUSE_MOVE=100,692", "TOUCH_DOWN", "TOUCH_UP", "WAIT_MS=200",
@@ -4969,7 +4994,8 @@ class NativePlayerUiTests(unittest.TestCase):
                     )
                     if key == "KEY_RETURN":
                         self.assertEqual(run["save_fixture"], {
-                            ".nakagawa-stick.lock": b"", "TEST00005/PSP/SAVEDATA/TEST00005_SLOT/PARAM.SFO": b"new"})
+                            ".nakagawa-stick.lock": b"",
+                            "TEST00005/PSP/SAVEDATA/TEST00005_SLOT/PARAM.SFO": self.save_sfo()})
                         self.assertEqual(str(run["stdout"]).count("pick_file answered"), 1)
                     else:
                         self.assertEqual(run["save_fixture"], {})
@@ -5366,7 +5392,7 @@ class NativePlayerUiTests(unittest.TestCase):
         "enhanced_controls": str((0x63 << 24) + 0x50C),
         "enhanced_on_screen": str((0x63 << 24) + 0x510),
         "enhanced_advanced": str((0x63 << 24) + 0x514),
-        "pacing": str(0x4502), "texpack_choose": str(0x455A),
+        "pacing": str(0x4502), "texpack_choose": str(0x455A), "title_render_scale": str(0x4535),
         "texpack_remove": str(0x455B),
         "launcher_music": str(0x4557), "music_volume_down": str(0x4558),
         "music_volume_up": str(0x4559),
@@ -10260,6 +10286,25 @@ class NativePlayerUiTests(unittest.TestCase):
                 self.assertEqual((steps[-1]["zip"], steps[-1]["install"]), ("none", "none"))
                 self.assert_no_release_page(run)
 
+    def test_update_install_that_failed_starts_again_without_a_download(self) -> None:
+        """#5567: an install stopped by a folder in its way leaves the checked download. Install is
+        focused on the failure's card, and pressing it again installs, with nothing asked of
+        GitHub again."""
+        if sys.platform != "win32" and not (sys.platform == "linux" and platform.machine() == "x86_64"):
+            self.skipTest("the update install runs on Windows and Linux x86-64 only")
+        run, steps, requests = self.update_run(
+            "updates",
+            self.UPDATE_TO_DOWNLOAD + (
+                f"WAIT_UPDATE=downloaded,{UPDATE_STEP_TIMEOUT_MS}", "KEY_RETURN",
+                f"WAIT_UPDATE=failed,{UPDATE_STEP_TIMEOUT_MS}", "WAIT_MS=200", "KEY_RETURN",
+                f"WAIT_UPDATE=installed,{UPDATE_STEP_TIMEOUT_MS}"),
+            {}, env_extra={"NK_UI_TEST_UPDATE_BLOCK_INSTALL": "1"})
+        self.assertEqual([step["update"] for step in steps],
+                         ["available", "downloaded", "failed", "installed"], run["stdout"])
+        self.assertEqual(steps[2]["error"], "UPDATE_INSTALL_LEFTOVER")
+        self.assertEqual(steps[2]["zip"], steps[1]["zip"])
+        self.assertEqual(len(requests), 5, "the release and its four files, each once")
+
     def test_update_without_a_signing_key_or_signature_offers_only_the_release_page(self) -> None:
         """A build without both update-signing keys, or a release without both
         signatures (a classic-only .minisig included, #3949), still shows the newer
@@ -13185,11 +13230,13 @@ class NativePlayerUiTests(unittest.TestCase):
 
     def enhanced_tab_rows(self, tab: int, own_page: bool) -> list[str]:
         """One tab's rows as the page lists them, top to bottom: its parts, then Frame pacing
-        on Motion and, on a game's own page, the Texture pack folder row on Picture."""
+        on Motion and, on a game's own page, Render scale and the Texture pack folder row on
+        Picture."""
         rows = [self.enhanced_row_focus(part) for part in self.ENHANCED_GROUPS[tab][1]]
         if tab == 1:
             rows.append(self.SETTINGS_FOCUS["pacing"])
         if tab == 0 and own_page:
+            rows.append(self.SETTINGS_FOCUS["title_render_scale"])
             rows.append(self.SETTINGS_FOCUS["texpack_choose"])
         return rows
     @staticmethod
@@ -16688,7 +16735,9 @@ class PlayerUiStringSourceTests(unittest.TestCase):
             if call in {"json_string", "nk_json_obj_get"}:
                 return re.fullmatch(r'"[a-z_]+"', token) is not None
             if call == "snprintf":
-                return token in cls.UPDATE_CHECK_FILE_NAMES
+                # The status of a refused request goes to the developer log's detail only (#5568).
+                return token in cls.UPDATE_CHECK_FILE_NAMES or (
+                    token in {'"HTTP %d"', '"HTTP 407 (proxy sign-in)"'} and "error->detail" in before)
             if call == "fputs":
                 return token == '"Nakagawa is unpacking an update here.\\n"'
             if call == "fdopen":
