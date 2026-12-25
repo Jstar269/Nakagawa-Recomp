@@ -4447,7 +4447,8 @@ static int SDLCALL sched_preempt_timer_main(void *unused) {
 #endif
 
 /* End the timer's thread and wait for it. The driver's teardown calls this before the host window
- * and SDL go away, and every exit() does (sched_preempt_timer_start registers it). The 3DS needs
+ * goes away, and every exit() does (sched_preempt_timer_start registers it). No SDL_Quit may run
+ * before it: after one, SDL_WaitThread returns without waiting. The 3DS needs
  * it most: there the program gives its memory back before the process ends, and a timer still
  * running then writes to a stack that is gone. The thread wakes within a millisecond. The mutex and
  * the condition stay: an exit() from another host thread may find the scheduler publishing. */

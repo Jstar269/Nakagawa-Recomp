@@ -66,9 +66,11 @@ static SDL_ThreadID g_prio_first_thread, g_prio_second_thread;
 /* SDL runs a thread's TLS destructors as the thread ends: the one way to see a thread go. This one
  * takes its time, so a caller that did not wait for the thread reads the count too early. */
 static SDL_TLSID g_prio_thread_tls;
-static SDL_AtomicInt g_prio_threads_ended;
+static SDL_AtomicInt g_prio_threads_ending;   /* counted at once */
+static SDL_AtomicInt g_prio_threads_ended;    /* counted after the delay */
 static void SDLCALL prio_thread_ended(void *unused) {
     (void)unused;
+    SDL_AddAtomicInt(&g_prio_threads_ending, 1);
     SDL_Delay(100);
     SDL_AddAtomicInt(&g_prio_threads_ended, 1);
 }
@@ -2311,7 +2313,8 @@ static void test_preempt_timer_hands_cpu_to_stronger_due_thread(void) {
  * no request from this thread. MUTANT: drop it in sched_preempt_timer_main -- no second thread
  * asks. The timer's thread ends before the program does, also while a deadline is far away; on the
  * 3DS a timer left running writes to memory the program has given back. MUTANT: drop the
- * SDL_WaitThread in sched_preempt_timer_stop, or the atexit in sched_preempt_timer_start. */
+ * SDL_WaitThread in sched_preempt_timer_stop, or the atexit in sched_preempt_timer_start, or let
+ * the thread's loop end at once. */
 static void test_paced_host_threads_ask_for_high_priority(void) {
     const int saved_pace = s_pace_on;
     s_pace_on = 0;
@@ -2337,7 +2340,7 @@ static void test_paced_host_threads_ask_for_high_priority(void) {
     SDL_SignalCondition(s_preempt_timer_cond);
     SDL_UnlockMutex(s_preempt_timer_mutex);
     SDL_Delay(20);   /* most likely inside its timed wait now; every other place ends the same way */
-    expect(SDL_GetAtomicInt(&g_prio_threads_ended) == 0, "the timer's thread runs until it is stopped");
+    expect(SDL_GetAtomicInt(&g_prio_threads_ending) == 0, "the timer's thread runs until it is stopped");
     const uint64_t stop_at = SDL_GetTicksNS();
     sched_preempt_timer_stop();
     expect(SDL_GetAtomicInt(&g_prio_threads_ended) == 1,

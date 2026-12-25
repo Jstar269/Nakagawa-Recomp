@@ -159,8 +159,7 @@ static int g_loadexec_boot_refused = 0;
 /* The run's ordered teardown (driver.c): how often each ran, and whether the presenter was
  * shut down when the trace closed. */
 static int g_gui_shutdown_calls = 0;
-/* The scheduler's timer thread ended (sched.c), and whether it had when the presenter, and SDL with
- * it, shut down. */
+/* The scheduler's timer thread ended (sched.c), and whether it had when the presenter shut down. */
 static int g_timer_stop_calls = 0;
 static int g_timer_stopped_at_gui_shutdown = 0;
 static int g_trace_close_calls = 0;

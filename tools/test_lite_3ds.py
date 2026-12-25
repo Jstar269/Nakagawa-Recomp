@@ -373,7 +373,13 @@ int main(void) {
         timer = code[start:code.index("\n}\n", start) + 3]
         body = code[code.index("static int SDLCALL sched_preempt_timer_main("):]
         self.assertIn("sched_preempt_timer_above_scheduler();", body[:body.index("while (!s_preempt_timer_quit)")])
+        # The scheduler's priority must be read after it was raised: before that it is the program's
+        # own, and the timer would end up weaker than the scheduler. The start's lines as written.
+        begin = code.index("#if SCHED_HOST_SDL3\n", code.index("void sched_preempt_timer_start(void) {"))
+        begin = code.index("\n", begin) + 1
+        read = code[begin:code.index("    s_preempt_timer_mutex = SDL_CreateMutex();", begin)]
         harness = r"""
+#define __3DS__ 1
 #include <assert.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -385,9 +391,12 @@ typedef uint32_t Handle;
 static s32 asked;
 static Handle asked_for;
 static Result svcSetThreadPriority(Handle thread, s32 priority) { asked_for = thread; asked = priority; return 0; }
-""" + timer + r"""
+static s32 scheduler_priority = 0x30;   /* as the program starts */
+static void sched_host_thread_raise(const char *which) { (void)which; scheduler_priority = 0x19; }
+static Result svcGetThreadPriority(s32 *out, Handle thread) { (void)thread; *out = scheduler_priority; return 0; }
+""" + timer + "static void scheduler_starts(void) {\n" + read + r"""}
 int main(void) {
-    s_sched_thread_priority = 0x19;
+    scheduler_starts();
     sched_preempt_timer_above_scheduler();
     assert(asked_for == CUR_THREAD_HANDLE && asked == 0x18);
     return 0;
