@@ -724,7 +724,7 @@ typedef struct Sdl3VkInfo {
     /* SDL3VK_DST_READ_*: the path the device was made for. */
     int      dst_read;
     /* What vkCreateDevice was given, for the selftests' fallback pins: the extension count,
-     * whether pEnabledFeatures was set, and whether a VkPhysicalDeviceFeatures2 chain was. */
+     * whether pEnabledFeatures was set, and how many structures of features its chain had. */
     uint32_t device_extensions;
     int      device_features, device_features2;
     int      present_ids;            /* VK_KHR_present_id and VK_KHR_present_wait are on */

@@ -2449,7 +2449,8 @@ static int vulkan_start(void) {
     }
     s_dev_extensions = dci.enabledExtensionCount;
     s_dev_features = dci.pEnabledFeatures != NULL;
-    s_dev_features2 = dci.pNext != NULL;
+    s_dev_features2 = 0;
+    for (const VkBaseInStructure *s = (const VkBaseInStructure *)dci.pNext; s; s = s->pNext) s_dev_features2++;
     INIT_VK(vkCreateDevice(s_pdev, &dci, NULL, &s_dev));
     vkGetDeviceQueue(s_dev, s_qfam, 0, &s_queue);
     if (s_present_ids)

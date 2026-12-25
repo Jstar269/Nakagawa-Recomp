@@ -13357,8 +13357,9 @@ static int coherence_run_dst_read_pins(void) {
         return 0;
     }
     /* An Ace run on a device with VK_KHR_present_id and VK_KHR_present_wait turns on both, with
-     * their features in the chain on either path. */
+     * their features in the chain on either path. An Authentic run never does. */
     const uint32_t base_ext = (vi.denorm_preserve_f32 ? 2u : 1u) + (vi.present_ids ? 2u : 0u);
+    const int base_chain = vi.present_ids ? 2 : 0;
     const int storage = (s_target_usage & VK_IMAGE_USAGE_STORAGE_BIT) != 0;
     const int objects = s_rp_rmw != VK_NULL_HANDLE || s_fs_rmw != VK_NULL_HANDLE ||
                         s_playout_rmw != VK_NULL_HANDLE || s_dpool_rmw != VK_NULL_HANDLE ||
@@ -13370,21 +13371,24 @@ static int coherence_run_dst_read_pins(void) {
                         "runs %s\n", vi.dst_read, s_dst_interlock ? "interlock" : "snapshot");
         ok = 0;
     }
+    if (vi.present_ids && !g_ace_on) {
+        fprintf(stderr, "gpu coherence selftest [dst-read-pins]: an Authentic run has present_id and present_wait on\n");
+        ok = 0;
+    }
     if (!s_dst_interlock) {
-        if (vi.device_extensions != base_ext || (vi.device_features2 != 0) != (vi.present_ids != 0) ||
-            storage || objects || rmw_pipes) {
+        if (vi.device_extensions != base_ext || vi.device_features2 != base_chain || storage || objects || rmw_pipes) {
             fprintf(stderr, "gpu coherence selftest [dst-read-pins]: the snapshot path made interlock state: "
-                            "extensions %u (want %u), features chain %d, STORAGE_BIT %d, objects %d, RMW "
-                            "pipelines %d\n", vi.device_extensions, base_ext, vi.device_features2, storage,
-                    objects, rmw_pipes);
+                            "extensions %u (want %u), features chain %d (want %d), STORAGE_BIT %d, objects "
+                            "%d, RMW pipelines %d\n", vi.device_extensions, base_ext, vi.device_features2, base_chain,
+                    storage, objects, rmw_pipes);
             ok = 0;
         }
-    } else if (vi.device_extensions != base_ext + 1u || !vi.device_features2 || vi.device_features ||
+    } else if (vi.device_extensions != base_ext + 1u || vi.device_features2 != base_chain + 2 || vi.device_features ||
                !storage || !s_rp_rmw || !s_fs_rmw || !s_playout_rmw || !s_dpool_rmw || !s_rmw_dlayout ||
                !s_rmw_zbuf) {
         fprintf(stderr, "gpu coherence selftest [dst-read-pins]: the interlock path lacks state: extensions "
-                        "%u (want %u), features chain %d, pEnabledFeatures %d, STORAGE_BIT %d\n",
-                vi.device_extensions, base_ext + 1u, vi.device_features2, vi.device_features, storage);
+                        "%u (want %u), features chain %d (want %d), pEnabledFeatures %d, STORAGE_BIT %d\n",
+                vi.device_extensions, base_ext + 1u, vi.device_features2, base_chain + 2, vi.device_features, storage);
         ok = 0;
     }
     if (ok)
