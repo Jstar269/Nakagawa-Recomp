@@ -20,6 +20,10 @@
 // Last, a render-state motion tap (#2081, GeMotionTap in ge_shared.h): while one is set the route
 // is not offered the eligible PRIM and counts nothing, and ge.c's own T&L draws it.
 //
+// Between them, the draw bound (#5437): a PRIM placed by a large translation that a later matrix
+// cancels is drawn on both routes, and every vertex the CPU route hands the backend, whose bits
+// the shader repeats, must lie in the box the PRIM was offered with (GeTnlPrim).
+//
 // The test removes every SR_ variable from its environment first (ge.c latches SR_NOLIGHT,
 // SR_NOFOG, SR_RTRACE, SR_GE_PRIM_PROFILE and others once per process), then sets SR_GESTAT.
 //
@@ -34,6 +38,7 @@
 #include "ge_shared.h"
 
 #include <inttypes.h>
+#include <math.h>
 #include <stddef.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -142,14 +147,19 @@ static void expect(int ok, const char *scenario, const char *what) {
 
 static int s_decline;
 static unsigned s_tnl_calls, s_cpu_tris;
+static float s_box[4];       /* the box of the last PRIM offered */
+static GeVtx s_tri[3];       /* the last triangle ge.c's own T&L drew */
 
 static int hook_tnl_prim(const GeTnlPrim *p) {
-    (void)p;
+    memcpy(s_box, p->box, sizeof s_box);
     s_tnl_calls++;
     return !s_decline;
 }
 static int hook_tri(const GeVtx *a, const GeVtx *b, const GeVtx *c, int persp) {
-    (void)a; (void)b; (void)c; (void)persp;
+    (void)persp;
+    s_tri[0] = *a;
+    s_tri[1] = *b;
+    s_tri[2] = *c;
     s_cpu_tris++;
     return 1;
 }
@@ -343,6 +353,114 @@ static void run_scenario(const Scenario *sc, int reset_by_reason) {
                            : "a reset through ge_tnl_counts left counts behind");
 }
 
+/* ---- The box a PRIM is offered with (#5437) ---- */
+
+typedef struct {
+    const char *name;
+    float shift, depth;   /* the x and y, and the z translation that one matrix adds and another
+                           * takes away: WORLD and VIEW, or two bones */
+    int skinned, perspective;   /* perspective: w is the distance, else w is 1 */
+    float centre;         /* the viewport centre x: 2048 mid-grid, as games place it, or near its edge */
+    float near_z;         /* added to z / w without perspective: -1.045 puts it by the near limit */
+    int taken;            /* 1: the route must take every PRIM of the case */
+} BoxCase;
+
+static const BoxCase k_box_cases[] = {
+    { "box-shift-0", 0.0f, 0.0f, 0, 0, 2048.0f, 0.0f, 1 },
+    { "box-shift-4096", 4096.0f, 4096.0f, 0, 0, 2048.0f, 0.0f, 1 },
+    { "box-shift-65536", 65536.0f, 65536.0f, 0, 0, 2048.0f, 0.0f, 1 },
+    { "box-shift-65536-perspective", 65536.0f, 65536.0f, 0, 1, 2048.0f, 0.0f, 1 },
+    { "box-shift-65536-skinned", 65536.0f, 65536.0f, 1, 0, 2048.0f, 0.0f, 1 },
+    { "box-shift-2^20", 0x1p20f, 0x1p20f, 0, 0, 2048.0f, 0.0f, 1 },
+    { "box-shift-2^20-skinned", 0x1p20f, 0x1p20f, 1, 0, 2048.0f, 0.0f, 1 },
+    { "box-shift-2^22-grid-edge", 0x1p22f, 0.0f, 0, 0, 100.0f, 0.0f, 0 },
+    { "box-shift-2^24", 0x1p24f, 0x1p24f, 0, 0, 2048.0f, 0.0f, 0 },
+    { "box-depth-2^24-perspective", 0.0f, 0x1p24f, 0, 1, 2048.0f, 0.0f, 0 },
+    { "box-depth-2^25-near-limit", 0.0f, 0x1p25f, 0, 0, 2048.0f, -1.045f, 0 },
+};
+
+static uint32_t s_seed;
+static float rnd(float lo, float hi) {
+    s_seed = s_seed * 1664525u + 1013904223u;
+    return lo + (hi - lo) * (float)(s_seed >> 8) * 0x1p-24f;
+}
+
+static void put_matrix(uint32_t num_cmd, const float *m, int n) {
+    W(num_cmd, 0);
+    for (int i = 0; i < n; i++) W(num_cmd + 1u, f24(m[i]));
+}
+
+/* 256 random triangles in the case's state, each drawn by the route and by ge.c. A PRIM the
+ * route takes is one ge.c draws whole, with every vertex, as the backend snaps it to 1/16 pixel,
+ * inside the box. A PRIM the route declines makes no promise. */
+static void run_box_case(const BoxCase *bc) {
+    static const float identity43[12] = { 1, 0, 0, 0, 1, 0, 0, 0, 1, 0, 0, 0 };
+    const float ortho[16] = { 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, -0.01f, 0, 0, 0, bc->near_z, 1 };
+    unsigned missed = 0, dropped = 0, declined = 0;
+    float worst = 0.0f;
+    s_seed = 5437u;
+    for (int k = 0; k < 256; k++) {
+        const float angle = rnd(-3.0f, 3.0f), c = cosf(angle), s = sinf(angle);
+        const float add[12] = { c, s, 0, -s, c, 0, 0, 0, 1, bc->shift, -bc->shift, bc->depth };
+        /* Turned, so that its products and sums round too; every entry is exact in float24. */
+        const float cancel[12] = { 0.75f, 0.5f, 0, -0.5f, 0.75f, 0, 0, 0, 1,
+                                   -1.25f * bc->shift, 0.25f * bc->shift, -bc->depth };
+        const float bone1[12] = { 0, 0, 0, 0, 0, 0, 0, 0, 0, -bc->shift, bc->shift, -bc->depth };
+        const uint32_t stride = bc->skinned ? 36u : 28u;
+        for (uint32_t i = 0; i < 3u; i++) {
+            const uint32_t at = VERTS + i * stride;
+            const float weights[2] = { 1.0f, 1.0f };
+            memcpy(SR_HOST(at), weights, sizeof weights);   /* without skinning, the vertex overwrites them */
+            const float x = rnd(-0.6f, 0.6f), y = rnd(-0.6f, 0.6f);
+            put_vtx(at + stride - 28u, x, y, bc->perspective ? rnd(-4.0f, -1.5f) : rnd(-6.0f, -4.6f));
+        }
+        s_pc = LIST;
+        base_state();
+        W(0x45, f24(bc->centre)); W(0x46, f24(2048.0f));
+        W(0x4C, bc->centre > 240.0f ? (2048u - 240u) << 4 : 0u); W(0x4D, (2048u - 136u) << 4);
+        if (!bc->perspective) put_matrix(0x3E, ortho, 16);
+        if (bc->skinned) {
+            put_matrix(0x2A, add, 12);
+            for (int i = 0; i < 12; i++) W(0x2B, f24(bone1[i]));
+            put_matrix(0x3A, identity43, 12);
+            W(0x12, VT_PLAIN | (3u << 9) | (1u << 14));   /* two float weights */
+        } else {
+            put_matrix(0x3A, add, 12);
+            put_matrix(0x3C, cancel, 12);
+        }
+        W(0x01, VERTS);
+        W(0x04, (3u << 16) | 3u);
+        W(0x0F, 0);
+        W(0x0C, 0);
+        s_tnl_calls = 0;
+        s_decline = 0;
+        expect(ge_run_list(LIST, 0) == 0, bc->name, "list did not reach END");
+        if (!s_tnl_calls) { declined++; continue; }
+        ge_tnl_set_enabled(0);
+        s_cpu_tris = 0;
+        expect(ge_run_list(LIST, 0) == 0, bc->name, "list did not reach END");
+        ge_tnl_set_enabled(1);
+        if (s_cpu_tris != 1u) { dropped++; continue; }
+        float out = 0.0f;
+        for (int i = 0; i < 3; i++) {
+            const float x = floorf(s_tri[i].x * 16.0f + 0.375f) / 16.0f;
+            const float y = floorf(s_tri[i].y * 16.0f + 0.375f) / 16.0f;
+            out = fmaxf(out, fmaxf(fmaxf(s_box[0] - x, x - s_box[2]), fmaxf(s_box[1] - y, y - s_box[3])));
+        }
+        if (out > 0.0f) missed++;
+        worst = fmaxf(worst, out);
+    }
+    char what[128];
+    snprintf(what, sizeof what, "%u of 256 PRIMs have a vertex outside their box, by up to %.4f pixels",
+             missed, (double)worst);
+    expect(missed == 0u, bc->name, what);
+    snprintf(what, sizeof what, "the route took %u PRIMs that ge.c does not draw whole", dropped);
+    expect(dropped == 0u, bc->name, what);
+    snprintf(what, sizeof what, "the route declined %u of 256 PRIMs", declined);
+    expect(!bc->taken || declined == 0u, bc->name, what);
+    ge_tnl_counts(NULL, NULL, 1);
+}
+
 /* ---- SR_GESTAT's window line ---- */
 
 /* ge_set_frame(frame) with stderr read back into out. Returns 0, or -1 if stderr could not be
@@ -500,6 +618,8 @@ int main(void) {
      * did not follow the clock the runtime paces frames by, so this window read 0 ms. */
     s_clock_ns = 7000000000u;
     expect_gestat_wall(180u, "window-3", "GESTAT f=180 wall=5000ms ");
+
+    for (size_t i = 0; i < sizeof k_box_cases / sizeof k_box_cases[0]; i++) run_box_case(&k_box_cases[i]);
 
     /* A motion tap (#2081) needs ge.c's clip positions, which this route never forms: while one
      * is set the eligible PRIM is not offered and is in neither count, ge.c's own T&L draws it,
