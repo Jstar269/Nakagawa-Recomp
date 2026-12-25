@@ -9,6 +9,7 @@ pass) when the pinned compiler is not installed.
 
 from __future__ import annotations
 
+import contextlib
 import copy
 import io
 import json
@@ -19,6 +20,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import types
 import unittest
 import unittest.mock
 from typing import Any
@@ -898,6 +900,174 @@ class VerifierPureTests(unittest.TestCase):
         (self.package / "SHA256SUMS.txt").write_text(f"{'0' * 64}  ../outside\n", encoding="utf-8")
         with self.assertRaisesRegex(build_installer.InstallerError, "INSTALLER_PACKAGE_INVALID"):
             build_installer.read_sums(self.package)
+
+    def _starts(self, answer):
+        """Run ``check_player_starts`` on ``self.installed`` with ``answer(exe, arguments) -> (code, output)`` as
+        the player; return its result (or the InstallerError it raised) and each start's folder and keywords."""
+        (self.installed / "bin" / "nakagawa_player.exe").write_bytes(b"player")
+        (self.installed / "bin" / verify_installer.CONTROL_DLL).write_bytes(b"sdl")
+        disc = self.root / "TEST00007.iso"
+        disc.write_bytes(b"disc")
+        work = self.root / "work"
+        work.mkdir()
+        calls = []
+
+        def run(command, **kwargs):
+            exe = Path(command[0])
+            self.assertTrue(exe.is_file(), exe)
+            self.assertTrue(Path(kwargs["cwd"]).is_dir())
+            calls.append((exe.parent.parent, command[1:], kwargs))
+            code, output = answer(exe, command[1:])
+            return subprocess.CompletedProcess(command, code, output, "")
+
+        with unittest.mock.patch.object(verify_installer.subprocess, "run", side_effect=run):
+            try:
+                result = verify_installer.check_player_starts(self.installed, disc, work)
+            except build_installer.InstallerError as exc:
+                result = exc
+        self.assertEqual(list(work.iterdir()), [], "the check left something behind")
+        self.assertTrue((self.installed / "bin" / verify_installer.CONTROL_DLL).is_file(), "the install lost a DLL")
+        return result, calls
+
+    @staticmethod
+    def _working_player(exe, arguments):
+        """A complete package's player: Windows refuses it without its DLL, and it answers each start."""
+        if not (exe.parent / verify_installer.CONTROL_DLL).is_file():
+            return verify_installer.DLL_NOT_FOUND, ""
+        return 0, {"--version": "Nakagawa Recomp 0.0.0-test", "--help": "Usage: nakagawa_player [options]",
+                   "--stage-only": "STAGING_RESULT status=PASS disc_id=TEST00007"}[arguments[-1]]
+
+    def test_the_player_starts_from_the_install_and_from_an_accented_folder(self):
+        result, calls = self._starts(self._working_player)
+        self.assertEqual(result, ["installed folder", "accented folder", "refused without SDL3.dll"])
+        self.assertEqual([arguments[-1] for _, arguments, _ in calls],
+                         ["--version", "--help", "--stage-only"] * 2 + ["--version"])
+        self.assertEqual({folder for folder, _, _ in calls[:3]}, {self.installed.resolve()})
+        accented = {folder for folder, _, _ in calls[3:]}
+        self.assertEqual(len(accented), 1)
+        self.assertIn(verify_installer.ACCENTED_FOLDER, accented.pop().parts)
+        self.assertRegex(verify_installer.ACCENTED_FOLDER, r"[^\x00-\x7f].* ")
+        # The disc and the data folders of the second start are below the accented name too.
+        self.assertIn(verify_installer.ACCENTED_FOLDER, calls[5][1][0])
+        self.assertIn(verify_installer.ACCENTED_FOLDER, calls[5][2]["env"]["LOCALAPPDATA"])
+
+    def test_a_started_player_sees_only_windows_own_folders(self):
+        with unittest.mock.patch.dict(os.environ, {"SystemRoot": "C:\\Windows", "MSYSTEM": "UCRT64",
+                                                   "SDL3_TTF_DLL": "C:\\msys64\\ucrt64\\bin\\SDL3_ttf.dll"}):
+            _, calls = self._starts(self._working_player)
+        for folder, arguments, kwargs in calls:
+            with self.subTest(folder=folder, arguments=arguments):
+                environment = kwargs["env"]
+                self.assertEqual(environment["PATH"],
+                                 "C:\\Windows\\System32;C:\\Windows;C:\\Windows\\System32\\Wbem;"
+                                 "C:\\Windows\\System32\\WindowsPowerShell\\v1.0")
+                self.assertEqual(set(environment), {
+                    "SystemRoot", "windir", "SystemDrive", "ComSpec", "PATH", "PATHEXT", "USERPROFILE", "APPDATA",
+                    "LOCALAPPDATA", "TEMP", "TMP", "SDL_VIDEODRIVER"})
+                for name in ("USERPROFILE", "APPDATA", "LOCALAPPDATA", "TEMP", "TMP"):
+                    self.assertTrue(Path(environment[name]).is_relative_to((self.root / "work").resolve()), name)
+                self.assertFalse(Path(kwargs["cwd"]).is_relative_to(folder), "started from its own folder")
+                self.assertEqual(kwargs["timeout"], verify_installer.START_TIMEOUT)
+
+    def test_a_missing_dll_is_named_by_its_code(self):
+        result, _ = self._starts(lambda _exe, _arguments: (0xC0000135, ""))
+        self.assertIsInstance(result, build_installer.InstallerError)
+        self.assertRegex(str(result), r"INSTALLER_PLAYER_DOES_NOT_START: --version in .*: exit code 0xC0000135 "
+                                      r"\(STATUS_DLL_NOT_FOUND: .*\): no output")
+        # The same code as a signed number, and one that is not Windows' own.
+        self.assertIn("0xC0000135 (STATUS_DLL_NOT_FOUND", verify_installer.explain_exit(0xC0000135 - (1 << 32)))
+        self.assertEqual(verify_installer.explain_exit(4), "exit code 0x00000004")
+
+    def test_a_start_that_answers_wrongly_or_never_ends_fails(self):
+        def refuses_staging(exe, arguments):
+            code, output = self._working_player(exe, arguments)
+            return code, output.replace("status=PASS", "status=FAIL")
+        result, _ = self._starts(refuses_staging)
+        self.assertIn("--stage-only in ", str(result))
+        self.assertIn("did not print 'STAGING_RESULT status=PASS'", str(result))
+        shutil.rmtree(self.root / "work")
+
+        def hangs(exe, _arguments):
+            raise subprocess.TimeoutExpired([str(exe)], verify_installer.START_TIMEOUT)
+        result, _ = self._starts(hangs)
+        self.assertIn("did not end in 60 s", str(result))
+
+    def test_a_player_that_starts_without_its_dll_fails_the_control(self):
+        def finds_it_elsewhere(_exe, arguments):
+            return 0, {"--version": "Nakagawa Recomp 0.0.0-test", "--help": "Usage: nakagawa_player [options]",
+                       "--stage-only": "STAGING_RESULT status=PASS"}[arguments[-1]]
+        result, _ = self._starts(finds_it_elsewhere)
+        self.assertRegex(str(result), "INSTALLER_START_CONTROL_FAILED: without SDL3.dll .* but: exit code 0x00000000")
+
+    def test_start_only_needs_a_disc_and_no_installer(self):
+        for arguments in (["--start-only", "x"], ["--start-only", "x", "--start-disc", "d", "--installer", "s.exe"],
+                          ["--package-dir", "x"]):
+            with self.subTest(arguments=arguments), unittest.mock.patch("sys.stderr", new=io.StringIO()), \
+                    self.assertRaises(SystemExit):
+                verify_installer.main(arguments)
+
+    @staticmethod
+    def _as_on_windows():
+        """``verify_installer`` alone sees Windows, on every host: pathlib and subprocess keep the real ``os``."""
+        return unittest.mock.patch.object(
+            verify_installer, "os", types.SimpleNamespace(name="nt", environ=os.environ))
+
+    def test_the_whole_check_starts_the_player_it_installed(self):
+        """``--start-disc`` goes from the command line through the install to the starts, and a wrong start fails
+        the check. Setup, its uninstaller and the per-user places are stand-ins, so this runs on every host."""
+        disc = self.root / "TEST00007.iso"
+        disc.write_bytes(b"disc")
+        (self.package / "bin" / "nakagawa_player.exe").write_bytes(b"player")
+        stage_install.write_sha256sums(self.package)
+        shortcut = self.root / f"{verify_installer.DEFAULT_SHORTCUT_NAME}.lnk"
+        entry = []  # the uninstall entry: there while the list holds something
+
+        def run(command, **_kwargs):
+            if Path(command[0]).name == "unins000.exe":
+                entry.clear()
+                shortcut.unlink()
+            elif shortcut.exists():  # another copy's: Setup refuses
+                return subprocess.CompletedProcess(command, 1, "", "")
+            else:
+                folder = Path(next(part for part in command if part.startswith("/DIR=")).removeprefix("/DIR="))
+                shutil.copytree(self.package, folder)
+                (folder / "unins000.exe").write_bytes(b"u")
+                shortcut.write_bytes(b"lnk")
+                entry.append(folder)
+            return subprocess.CompletedProcess(command, 0, "", "")
+
+        def wrong_start(folder, start_disc, _temp):
+            self.assertEqual([folder], entry, "the player was not started from the install")
+            self.assertEqual(start_disc, disc.resolve())
+            raise build_installer.InstallerError("INSTALLER_PLAYER_DOES_NOT_START: synthetic")
+
+        patch = unittest.mock.patch.object
+        with self._as_on_windows(), \
+                unittest.mock.patch.dict(os.environ, {"LOCALAPPDATA": str(self.root / "local")}), \
+                patch(stage_install, "start_menu_folder", return_value=self.root), \
+                patch(stage_install, "write_shortcut", side_effect=lambda path, _folder: path.write_bytes(b"other")), \
+                patch(stage_install, "read_shortcut_app_id", return_value=stage_install.APP_USER_MODEL_ID), \
+                patch(build_installer, "build_installer", return_value={"installer": "older-setup.exe"}), \
+                patch(verify_installer, "_hkcu_key_exists", side_effect=lambda: bool(entry)), \
+                patch(verify_installer, "_hklm_key_exists", return_value=False), \
+                patch(verify_installer.subprocess, "run", side_effect=run), \
+                patch(verify_installer, "check_player_starts", side_effect=wrong_start) as starts, \
+                unittest.mock.patch("sys.stderr", new=io.StringIO()) as err:
+            code = verify_installer.main(["--installer", "setup.exe", "--package-dir", str(self.package),
+                                          "--start-disc", str(disc)])
+        self.assertEqual(starts.call_count, 1, f"the installed player was never started: {err.getvalue()}")
+        self.assertEqual((code, err.getvalue()), (1, "INSTALLER_PLAYER_DOES_NOT_START: synthetic\n"))
+
+    def test_start_only_names_a_folder_without_the_player(self):
+        disc = self.root / "TEST00007.iso"
+        disc.write_bytes(b"disc")
+        for folder in (self.installed, self.root / "no-such-folder"):
+            with self.subTest(folder=folder.name), self._as_on_windows(), \
+                    unittest.mock.patch.object(verify_installer, "_no_error_boxes", contextlib.nullcontext), \
+                    unittest.mock.patch("sys.stderr", new=io.StringIO()) as err:
+                self.assertEqual(
+                    verify_installer.main(["--start-only", str(folder), "--start-disc", str(disc)]), 1)
+                self.assertRegex(err.getvalue(), r"\AINSTALLER_START_NO_PLAYER: .*nakagawa_player\.exe does not exist\n\Z")
 
     def test_the_check_refuses_to_run_off_windows(self):
         if os.name == "nt":
