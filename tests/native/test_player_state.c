@@ -14946,6 +14946,55 @@ static void test_removal_keeps_saves_it_cannot_back_up_for_their_path(void) {
     printf("PASS: saves whose path is over MAX_PATH stop a removal that would delete them\n");
 }
 
+/* #6040: a backup says which path is too long: its own file, or a folder of the save that fits and
+   whose files can't be listed. Failing before: "A file could not be read or written." */
+static void test_a_backup_names_the_path_that_is_too_long(void) {
+    static const char disc[] = "RMVL06041";
+    /* The backup's file, <root>\\titles\\<disc>\\save-backups\\<disc>-saves-<stamp>.zip.part, is 71
+       characters longer than the root. inner: the full length of a folder in the save, or 0. */
+    static const struct { size_t root, inner; const char *names; } cases[] = {
+        {188u, 0u, NULL}, {189u, 0u, ".zip.part"}, {180u, 258u, "The file or folder: IIII"}
+    };
+    for (size_t i = 0u; i < sizeof(cases) / sizeof(cases[0]); ++i) {
+        RemovalFixture f;
+        char data[NK_MAX_PATH], saves[NK_MAX_PATH], folder[NK_MAX_PATH], inner[NK_MAX_PATH];
+        char leaf[32], error[NK_MAX_PATH + 512], out[NK_MAX_PATH * 2];
+        removal_fixture_make(&f, disc);
+        snprintf(leaf, sizeof(leaf), "names6040-%u", (unsigned)i);
+        deep_root(data, sizeof(data), leaf, cases[i].root);
+        removal_test_path(saves, sizeof(saves), data, "saves", NULL, NULL);
+        deep_folder(saves);
+        removal_test_path(folder, sizeof(folder), saves, disc, NULL, NULL);
+        deep_folder(folder);
+        deep_file(folder, "SAVE.BIN");
+        if (cases[i].inner) {
+            char name[128];
+            const size_t length = cases[i].inner - strlen(folder) - 1u;
+            assert(length < sizeof(name));
+            memset(name, 'I', length);
+            name[length] = '\0';
+            removal_test_path(inner, sizeof(inner), folder, name, NULL, NULL);
+            deep_folder(inner);
+            assert(nk_platform_dir_exists(inner));
+        }
+        PlayerApp *app = removal_test_app(&f, disc);
+        assert(nk_platform_set_app_data_dir_override(data));
+        const PlayerSavesResult made = player_app_back_up_saves(
+            app, 0, "20261225-101010", PLAYER_SAVE_BACKUP_MANUAL, out, sizeof(out), error, sizeof(error));
+        if (!cases[i].names) {
+            assert(made == PLAYER_SAVES_DONE && nk_platform_file_exists(out));
+        } else {
+            assert(made == PLAYER_SAVES_FAILED && strstr(error, "is too long for Windows") != NULL &&
+                   strstr(error, cases[i].names) != NULL);
+        }
+        assert(nk_platform_set_app_data_dir_override(NULL));
+        remove(app->library.library_path);
+        free(app);
+        deep_remove(leaf);
+    }
+    printf("PASS: a backup names the path that is over MAX_PATH\n");
+}
+
 /* #6040: the same answer let the setup of a disc delete what a stopped setup had left, with the
    saves in it. Failing before: the leftover and its saves were gone. */
 static void test_setup_keeps_leftover_saves_over_the_limit(void) {
@@ -34058,6 +34107,7 @@ int main(int argc, char **argv) {
     test_remove_tree_deeper_than_max_path();
     test_a_path_over_the_limit_is_not_missing();
     test_removal_keeps_saves_it_cannot_back_up_for_their_path();
+    test_a_backup_names_the_path_that_is_too_long();
     test_setup_keeps_leftover_saves_over_the_limit();
 #endif
     test_remove_from_library_deletes_what_nakagawa_built();
