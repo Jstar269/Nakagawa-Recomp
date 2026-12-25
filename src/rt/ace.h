@@ -527,6 +527,60 @@ typedef struct {
 } AceCounters;
 void ace_counters(AceCounters *out);
 
+/* ---- the game's own rate in every mode, and the work limit from it (#5939) ------------------- */
+
+/* The display flipped to the buffer at `fb`, with Ace on or off. A flip to another buffer than the
+ * one before it is a new picture; the drawing is not watched, so a title that redraws one buffer
+ * and flips to it again counts no pictures here, and its rate stays unknown. Costs a comparison a
+ * flip and a sum over ACE_DET_WINDOW intervals a picture. */
+void ace_note_title_flip(uint32_t fb, uint32_t vcount);
+/* The class the game's new pictures come at: ace_flip's detector with Ace on, which sees the
+ * drawing too, else the flips above. And how many new pictures there were. */
+AceRate ace_title_rate(void);
+uint64_t ace_title_pictures(void);
+
+/* The work limit a presenter gives the system for one picture (Android's performance hint, #4578),
+ * and the work it reports against it. The limit is that of 59.94, or that of the rate the screen
+ * gets pictures at (ace_display_rate_hz) while that is slower and the work shows that the game
+ * means it. The rate alone does not: a 60 FPS game that needs 20 ms for a picture misses every
+ * second VBLANK and reads as 30 too, and with a longer limit nothing would tell the system that
+ * it is late. So:
+ *  - A longer limit needs ACE_WORK_LIMIT_PICTURES in a row at the class, most of them with less
+ *    work than the 59.94 limit: such a game could have shown more pictures, and did not. All the
+ *    work since the picture before counts, however often the title set its buffer meanwhile.
+ *  - It is dropped when that has not been seen again for ACE_WORK_LIMIT_HOLD_NS. With the longer
+ *    limit the system may slow the thread until the pictures no longer fit; under the short one
+ *    a game that means its rate then shows it again within a second or two, and one that has
+ *    since become a slow 60 FPS game does not.
+ *  - A faster class, or none, takes it away at once, and then a longer one waits for the same
+ *    time, so a game that goes back and forth does not send one change after another.
+ *  - STATIC says nothing about the game's rate, so a still picture leaves the limit alone.
+ * The work is the thread's own processor time. A 60 FPS game held back by something else, such as
+ * the GPU, still reads as one that means its rate. */
+#define ACE_WORK_LIMIT_HOLD_NS 30000000000ull
+#define ACE_WORK_LIMIT_PICTURES 32u
+typedef struct {
+    int64_t ns;              /* the limit in force; 0 before the first present */
+    int64_t cpu_ns;          /* the thread's processor time at the last present */
+    int64_t work_ns;         /* the work not reported yet */
+    int64_t picture_work_ns; /* all work since the last new picture, reported or not */
+    uint64_t pictures;       /* ace_title_pictures at the last present, */
+    uint64_t picture_ns;     /* and when it last changed */
+    AceRate judged;          /* the class the pictures below came at */
+    uint32_t seen, fitting;  /* pictures judged so far, and those within the 59.94 limit */
+    int means_it;            /* the last ACE_WORK_LIMIT_PICTURES fitted */
+    uint64_t means_it_ns;    /* when that was last so with the longer limit in force */
+    int held;                /* a faster class took a longer limit away, at held_ns */
+    uint64_t held_ns;
+} AceWorkLimit;
+/* One present at now_ns, after `pictures` new ones, with the thread's processor time at cpu_ns (0
+ * when it cannot be read). Sets l->ns and returns the work to report against it, or 0 for none: a
+ * title may hand the window the same picture again, so with a longer limit the work of such a
+ * present belongs to the next new picture. A picture that stands for longer than two limits is no
+ * longer being worked on: from then on each present counts for itself. */
+int64_t ace_work_limit_present(AceWorkLimit *l, AceRate rate, int smooth, uint64_t pictures,
+                               uint64_t now_ns, int64_t cpu_ns);
+
 /* ---- smooth motion: which frame each present shows ------------------------------------------- */
 
 /* A title that flips a new frame every second VBLANK leaves every other VBLANK without a present.

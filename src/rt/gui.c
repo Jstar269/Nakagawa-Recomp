@@ -52,8 +52,10 @@
 #include "nk_platform.h"           /* the system's Reduce motion, and SR_UI_ROOT in UTF-8 */
 #include "nk_ui_image.h"           /* an achievement toast's badge picture (#1316) */
 #endif
-#if defined(SR_SDL3VK) && !defined(SR_GUI_PRESENT_SELFTEST)
+#ifdef SR_SDL3VK
 #include "nk_ui_theme.h"         /* the pause overlay's scrim token */
+#endif
+#if defined(SR_SDL3VK) && !defined(SR_GUI_PRESENT_SELFTEST)
 #include "overlay/overlay_host.h" /* the pause overlay's pages (C9c) */
 #include <SDL3/SDL_events.h>
 #include <SDL3/SDL_render.h>
@@ -3385,6 +3387,78 @@ pace:
 
 #endif /* !SR_GUI_PRESENT_SELFTEST */
 
+#if defined(SR_SDL3VK) && !(defined(SR_GUI_PRESENT_SELFTEST) && defined(SR_GUI_DIALOG_RENDER_SELFTEST))
+/* The pause menu's base picture. It is kept between frames, so what it was placed for is kept
+ * with it: the swapchain's size and the strips a display cutout takes from it. */
+#ifdef SR_GUI_PRESENT_SELFTEST
+static uint32_t s_px[PSP_W * PSP_H];
+#endif
+static int          s_pause_have_frame;  /* s_px holds the frozen game frame */
+static SDL_Surface  *s_pause_base;       /* the frozen frame under the scrim, at the canvas size */
+static int          s_pause_base_w, s_pause_base_h;
+static Sdl3VkInsets s_pause_base_inset;
+
+/* Composes the base at the overlay image's size (cw x ch, the swapchain's w x h or the smaller
+ * canvas the GPU scales up to it, #4621): the frozen frame placed where a game frame would be
+ * on the swapchain (with the scaling in force), then the scrim over all of it. In a smaller
+ * canvas the frame is placed in proportion and filtered linearly, since it is scaled again. */
+static int gui_pause_compose_base(int cw, int ch, SDL_PixelFormat format, int w, int h) {
+    if (!s_pause_base || s_pause_base->w != cw || s_pause_base->h != ch ||
+        s_pause_base->format != format) {
+        if (s_pause_base) SDL_DestroySurface(s_pause_base);
+        s_pause_base = SDL_CreateSurface(cw, ch, format);
+        if (!s_pause_base) return 0;
+    }
+    SDL_Renderer *ren = SDL_CreateSoftwareRenderer(s_pause_base);
+    if (!ren) return 0;
+    s_pause_base_w = w;
+    s_pause_base_h = h;
+    s_pause_base_inset = sdl3vk_present_inset(w, h);
+    int ok = 1;
+    SDL_SetRenderDrawBlendMode(ren, SDL_BLENDMODE_NONE);
+    SDL_SetRenderDrawColor(ren, 0, 0, 0, 255);
+    SDL_RenderClear(ren);
+    if (s_pause_have_frame) {
+        SDL_Texture *tex = SDL_CreateTexture(ren, SDL_PIXELFORMAT_XRGB8888, SDL_TEXTUREACCESS_STATIC,
+                                             PSP_W, PSP_H);
+        if (!tex || !SDL_UpdateTexture(tex, NULL, s_px, PSP_W * 4)) {
+            ok = 0;
+        } else {
+            Sdl3VkPresentPlan plan = sdl3vk_present_plan_inset(sdl3vk_present_scaling(), PSP_W, PSP_H, w, h,
+                                                               sdl3vk_present_inset(w, h), INT32_MAX);
+            if (plan.w > 0 && plan.h > 0) {
+                const int same = cw == w && ch == h;
+                const float sx = same ? 1.0f : (float)cw / (float)w;
+                const float sy = same ? 1.0f : (float)ch / (float)h;
+                SDL_FRect dst = { (float)plan.x * sx, (float)plan.y * sy, (float)plan.w * sx,
+                                  (float)plan.h * sy };
+                SDL_SetTextureScaleMode(tex, plan.nearest && same ? SDL_SCALEMODE_NEAREST
+                                                                  : SDL_SCALEMODE_LINEAR);
+                SDL_RenderTexture(ren, tex, NULL, &dst);
+            }
+        }
+        if (tex) SDL_DestroyTexture(tex);
+    }
+    const uint32_t scrim = nk_ui_theme_n1()->scrim;
+    SDL_SetRenderDrawBlendMode(ren, SDL_BLENDMODE_BLEND);
+    SDL_SetRenderDrawColor(ren, (Uint8)(scrim >> 24), (Uint8)(scrim >> 16),
+                           (Uint8)(scrim >> 8), (Uint8)scrim);
+    SDL_RenderFillRect(ren, NULL);
+    SDL_RenderPresent(ren);
+    SDL_DestroyRenderer(ren);
+    return ok;
+}
+
+/* Whether the cutout lies elsewhere than where the base keeps clear of it. A phone turned from one
+ * landscape to the other keeps its size, so no size event says so (#5939). */
+static int gui_pause_cutout_moved(void) {
+    if (!s_pause_base) return 0;
+    const Sdl3VkInsets now = sdl3vk_present_inset(s_pause_base_w, s_pause_base_h);
+    return now.left != s_pause_base_inset.left || now.top != s_pause_base_inset.top ||
+           now.right != s_pause_base_inset.right || now.bottom != s_pause_base_inset.bottom;
+}
+#endif
+
 #ifndef SR_GUI_DIALOG_RENDER_SELFTEST
 /* ---- in-game pause presenter (#1159) -------------------------------------------------
  * The scheduler stops the game at a switch point and calls these from its pause loop
@@ -3400,10 +3474,8 @@ static int          s_pause_resume;      /* the overlay asked to resume */
 static int          s_pause_dirty;       /* the overlay image must be drawn again */
 static int          s_pause_base_dirty;  /* the frozen frame under the scrim must be composed again */
 static int          s_pause_base_upload; /* s_pause_base changed and must be uploaded to the GPU */
-static int          s_pause_have_frame;  /* s_px holds the frozen game frame */
 static int          s_pause_failure_reported;
 static uint64_t     s_pause_next_ns;
-static SDL_Surface  *s_pause_base;       /* the frozen frame under the scrim, at the canvas size */
 static SDL_Surface  *s_pause_surface;    /* transparent premultiplied-alpha menu layer (#5041) */
 static SDL_Renderer *s_pause_ren;        /* draws the pages into s_pause_surface */
 
@@ -3526,54 +3598,6 @@ static int gui_pause_freeze(void) {
     if (!display_cpu_source_current(s_shown_fb.addr, s_shown_fb.fmt, s_shown_fb.stride)) return 0;
     convert_fb_pixels(s_shown_fb.addr, s_shown_fb.fmt, s_shown_fb.stride);
     return 1;
-}
-
-/* Composes the base at the overlay image's size (cw x ch, the swapchain's w x h or the smaller
- * canvas the GPU scales up to it, #4621): the frozen frame placed where a game frame would be
- * on the swapchain (with the scaling in force), then the scrim over all of it. In a smaller
- * canvas the frame is placed in proportion and filtered linearly, since it is scaled again. */
-static int gui_pause_compose_base(int cw, int ch, SDL_PixelFormat format, int w, int h) {
-    if (!s_pause_base || s_pause_base->w != cw || s_pause_base->h != ch ||
-        s_pause_base->format != format) {
-        if (s_pause_base) SDL_DestroySurface(s_pause_base);
-        s_pause_base = SDL_CreateSurface(cw, ch, format);
-        if (!s_pause_base) return 0;
-    }
-    SDL_Renderer *ren = SDL_CreateSoftwareRenderer(s_pause_base);
-    if (!ren) return 0;
-    int ok = 1;
-    SDL_SetRenderDrawBlendMode(ren, SDL_BLENDMODE_NONE);
-    SDL_SetRenderDrawColor(ren, 0, 0, 0, 255);
-    SDL_RenderClear(ren);
-    if (s_pause_have_frame) {
-        SDL_Texture *tex = SDL_CreateTexture(ren, SDL_PIXELFORMAT_XRGB8888, SDL_TEXTUREACCESS_STATIC,
-                                             PSP_W, PSP_H);
-        if (!tex || !SDL_UpdateTexture(tex, NULL, s_px, PSP_W * 4)) {
-            ok = 0;
-        } else {
-            Sdl3VkPresentPlan plan = sdl3vk_present_plan_inset(sdl3vk_present_scaling(), PSP_W, PSP_H, w, h,
-                                                               sdl3vk_present_inset(w, h), INT32_MAX);
-            if (plan.w > 0 && plan.h > 0) {
-                const int same = cw == w && ch == h;
-                const float sx = same ? 1.0f : (float)cw / (float)w;
-                const float sy = same ? 1.0f : (float)ch / (float)h;
-                SDL_FRect dst = { (float)plan.x * sx, (float)plan.y * sy, (float)plan.w * sx,
-                                  (float)plan.h * sy };
-                SDL_SetTextureScaleMode(tex, plan.nearest && same ? SDL_SCALEMODE_NEAREST
-                                                                  : SDL_SCALEMODE_LINEAR);
-                SDL_RenderTexture(ren, tex, NULL, &dst);
-            }
-        }
-        if (tex) SDL_DestroyTexture(tex);
-    }
-    const uint32_t scrim = nk_ui_theme_n1()->scrim;
-    SDL_SetRenderDrawBlendMode(ren, SDL_BLENDMODE_BLEND);
-    SDL_SetRenderDrawColor(ren, (Uint8)(scrim >> 24), (Uint8)(scrim >> 16),
-                           (Uint8)(scrim >> 8), (Uint8)scrim);
-    SDL_RenderFillRect(ren, NULL);
-    SDL_RenderPresent(ren);
-    SDL_DestroyRenderer(ren);
-    return ok;
 }
 
 static int gui_pause_scaling_to_overlay(int mode) {
@@ -4144,6 +4168,12 @@ SrPauseFrame gui_pause_frame(void) {
     if (wait_ms) sdl3vk_wait_events(wait_ms);
     if (!sdl3vk_poll()) return gui_pause_quit();
     if (s_pause_resume) return SR_PAUSE_FRAME_RESUME;
+    /* The poll above read the cutout again. */
+    if (!s_pause_base_dirty && gui_pause_cutout_moved()) {
+        s_pause_dirty = 1;
+        s_pause_base_dirty = 1;
+        s_pause_next_ns = 0;
+    }
     now = SDL_GetTicksNS();
     if (sdl3vk_window_minimized() || now < s_pause_next_ns) return SR_PAUSE_FRAME_CONTINUE;
     s_pause_stats.loops++;
@@ -6802,6 +6832,88 @@ int ace_ui_record(AceUi *ui, const AceUiTarget *target, const AceUiFrame *frame,
     return s_stub_ace_ui_record_result;
 }
 
+/* ---- the pause menu's base picture and the display cutout (#5939) ------------------------------
+ * A phone turned from one landscape to the other while paused: the window keeps its size and the
+ * cutout changes sides. The kept picture must say that it is out of date and, composed again,
+ * match one made fresh. */
+static Sdl3VkInsets s_stub_inset;
+
+Sdl3VkInsets sdl3vk_present_inset(int dw, int dh) {
+    (void)dw;
+    (void)dh;
+    return s_stub_inset;
+}
+int sdl3vk_present_scaling(void) { return SDL3VK_SCALING_BILINEAR; }
+/* The picture beside the strips; the real fit is sdl3vk.c's, tested there. */
+Sdl3VkPresentPlan sdl3vk_present_plan_inset(int mode, int srcw, int srch, int dw, int dh,
+                                            Sdl3VkInsets inset, int max_dim) {
+    (void)mode;
+    (void)srcw;
+    (void)srch;
+    (void)max_dim;
+    return (Sdl3VkPresentPlan){ .x = inset.left, .y = inset.top, .w = dw - inset.left - inset.right,
+                                .h = dh - inset.top - inset.bottom, .prescale = 1 };
+}
+const NkUiTheme *nk_ui_theme_n1(void) {
+    static const NkUiTheme theme = { .scrim = 0x00000080u };
+    return &theme;
+}
+
+static int pause_base_same(const SDL_Surface *a, const SDL_Surface *b) {
+    assert(a->w == b->w && a->h == b->h && a->format == b->format);
+    for (int y = 0; y < a->h; y++)
+        if (memcmp((const uint8_t *)a->pixels + y * a->pitch,
+                   (const uint8_t *)b->pixels + y * b->pitch, (size_t)a->w * 4u) != 0)
+            return 0;
+    return 1;
+}
+
+static SDL_Surface *pause_base_fresh(int cw, int ch, int w, int h) {
+    SDL_DestroySurface(s_pause_base);
+    s_pause_base = NULL;
+    assert(gui_pause_compose_base(cw, ch, SDL_PIXELFORMAT_RGBA32, w, h));
+    SDL_Surface *copy = SDL_DuplicateSurface(s_pause_base);
+    assert(copy);
+    return copy;
+}
+
+static void selftest_pause_base_follows_the_cutout(void) {
+    static const Sdl3VkInsets left = { 110, 0, 0, 0 }, right = { 0, 0, 110, 0 };
+    static const int canvas[][2] = { { 1200, 540 }, { 600, 270 } };   /* the window's size, and smaller */
+    s_pause_have_frame = 1;
+    for (int i = 0; i < PSP_W * PSP_H; i++) s_px[i] = 0x00FFFFFFu;
+    assert(!gui_pause_cutout_moved());   /* no picture yet: nothing to be out of date */
+    for (size_t c = 0; c < sizeof(canvas) / sizeof(canvas[0]); c++) {
+        const int cw = canvas[c][0], ch = canvas[c][1];
+        s_stub_inset = right;
+        SDL_Surface *want = pause_base_fresh(cw, ch, 1200, 540);
+        s_stub_inset = left;
+        SDL_Surface *before = pause_base_fresh(cw, ch, 1200, 540);
+        assert(!pause_base_same(before, want));
+        assert(!gui_pause_cutout_moved());
+        s_stub_inset = right;
+        assert(gui_pause_cutout_moved());
+        assert(gui_pause_compose_base(cw, ch, SDL_PIXELFORMAT_RGBA32, 1200, 540));
+        assert(pause_base_same(s_pause_base, want));
+        assert(!gui_pause_cutout_moved());
+        SDL_DestroySurface(before);
+        SDL_DestroySurface(want);
+    }
+    /* Each strip on its own: a turn changes two of them at once, so it hides one not looked at. */
+    static const Sdl3VkInsets one[] = { { 40, 0, 0, 0 }, { 0, 40, 0, 0 }, { 0, 0, 40, 0 }, { 0, 0, 0, 40 } };
+    for (size_t i = 0; i < sizeof(one) / sizeof(one[0]); i++) {
+        s_stub_inset = (Sdl3VkInsets){ 0, 0, 0, 0 };
+        assert(gui_pause_compose_base(600, 270, SDL_PIXELFORMAT_RGBA32, 1200, 540));
+        assert(!gui_pause_cutout_moved());
+        s_stub_inset = one[i];
+        assert(gui_pause_cutout_moved());
+    }
+    SDL_DestroySurface(s_pause_base);
+    s_pause_base = NULL;
+    s_pause_have_frame = 0;
+    s_stub_inset = (Sdl3VkInsets){ 0, 0, 0, 0 };
+}
+
 /* ---- the system screen keyboard's Enter (#4003): sr_gui_feed_keyboard as the presenter calls
  * it. With the in-window keyboard open, a physical Enter types the highlighted key (SELECT), and
  * the screen keyboard's Enter (DONE) and Tab answer with the text (CONFIRM), the same confirm
@@ -8019,6 +8131,7 @@ int main(int argc, char **argv) {
     selftest_pause_display_rows();
 #ifdef SR_SDL3VK
     selftest_pause_notice_layout_and_paint(argv[0]);
+    selftest_pause_base_follows_the_cutout();
 #endif
 
     selftest_jittered_scanout_flips_are_all_presented();

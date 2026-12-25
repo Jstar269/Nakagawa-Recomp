@@ -444,9 +444,11 @@ static void display_present_active(int guest_flip) {
         s_vcount - s_picture_probe_vcount >= SR_PICTURE_PROBE_EVERY &&
         display_host_span_valid(&s_display_active))
         probe = sr_capture_arm_probe();
-    /* Ace Mode's 30 Hz detector (ace.h) sees every flip here, before the presenter's own slot
-     * rule can drop a second flip in one VBLANK. Off, nothing is read. */
+    /* The game's own rate (ace.h) and Ace Mode's 30 Hz detector see every flip here, before the
+     * presenter's own slot rule can drop a second flip in one VBLANK. With Ace off, only the
+     * buffer's address and the VBLANK are read. */
     int new_frame = 0;
+    if (guest_flip && s_display_active.addr) ace_note_title_flip(s_display_active.addr, s_vcount);
     if (guest_flip && g_ace_on && s_display_active.addr) {
         uint32_t bytes = (uint32_t)(s_display_active.stride > 0 ? s_display_active.stride : 512) *
                          272u * (s_display_active.fmt == 3 ? 4u : 2u);

@@ -1838,6 +1838,243 @@ static void cell_display_rate(void) {
                   smooth ? "on" : "off", (double)ace_display_rate_hz(none[i], smooth));
 }
 
+/* The work limit for one picture (#5939), fed as the display feeds it with Ace off: a 60 Hz VBLANK
+ * clock, a flip to the other of two buffers every `every` VBLANKs, each with work_ms of the
+ * thread's time before it, and with `again` the same buffer set once more in the VBLANK after. */
+typedef struct {
+    AceWorkLimit limit;
+    uint32_t vc, fb;
+    uint64_t ns;
+    int64_t cpu;
+    double work_ms;
+    unsigned changes, reports, late, presents, held_short;
+    int64_t reported;
+} WorkRun;
+
+static void work_present(WorkRun *r) {
+    ace_note_title_flip(0x04000000u + r->fb, r->vc);
+    const int64_t before = r->limit.ns;
+    const int64_t work = ace_work_limit_present(&r->limit, ace_title_rate(), 0, ace_title_pictures(), r->ns, r->cpu);
+    r->changes += before != 0 && r->limit.ns != before;
+    r->reports += work > 0;
+    r->reported += work;
+    r->late += work > r->limit.ns;
+    r->presents++;
+    r->held_short += r->limit.ns < 17000000;
+}
+
+static double work_run(WorkRun *r, uint32_t every, int again, uint32_t vblanks) {
+    const uint32_t end = r->vc + vblanks;
+    for (uint32_t i = 0; r->vc < end; r->vc++, i++, r->ns += 16683333u) {
+        const int flip = i % every == 0;
+        if (!flip && !(again && i % every == 1u)) continue;
+        if (flip) {
+            r->fb ^= 0x44000u;
+            r->cpu += (int64_t)(r->work_ms * 1e6);
+        }
+        work_present(r);
+    }
+    return (double)r->limit.ns / 1e6;
+}
+
+/* A buffer set at every VBLANK, a new picture every `every` of them. The thread starts on a picture
+ * at the flip before it and works on it without a pause, or a part of it in each VBLANK. */
+static double work_each_vblank(WorkRun *r, uint32_t every, int in_parts, uint32_t vblanks) {
+    const int64_t picture = (int64_t)(r->work_ms * 1e6);
+    int64_t left = 0;
+    for (uint32_t i = 0; i < vblanks; i++, r->vc++, r->ns += 16683333u) {
+        const int64_t most = in_parts ? picture / (int64_t)every : 16683333, part = left < most ? left : most;
+        r->cpu += part;
+        left -= part;
+        if (i % every == 0) {
+            r->fb ^= 0x44000u;
+            left = picture;
+        }
+        work_present(r);
+    }
+    return (double)r->limit.ns / 1e6;
+}
+
+/* The same picture set again at each of `vblanks`, with `ms` of work each time. */
+static void work_still(WorkRun *r, uint32_t vblanks, double ms) {
+    for (const uint32_t end = r->vc + vblanks; r->vc < end; r->vc++, r->ns += 16683333u) {
+        r->cpu += (int64_t)(ms * 1e6);
+        work_present(r);
+    }
+}
+
+/* A run from its start, with Ace off, of a title that needs work_ms for a picture. */
+static WorkRun work_start(double work_ms) {
+    WorkRun r;
+    (void)ace_init_spec("off", NULL);
+    memset(&r, 0, sizeof(r));
+    r.cpu = 1000000;
+    r.work_ms = work_ms;
+    return r;
+}
+
+static int limit_near(double ms, double want) { return ms > want - 0.02 && ms < want + 0.02; }
+
+static void cell_work_limit(void) {
+    WorkRun r = work_start(10.0);
+    CHECK(ace_title_rate() == ACE_RATE_NONE && ace_rate_stable() == ACE_RATE_NONE, "a run starts with no rate");
+    /* 30 pictures a second, each set twice: today's limit until the rate is steady, then 33.4 ms,
+     * and one report a picture, not one a present. */
+    CHECK(limit_near(work_run(&r, 2, 1, 40), 16.68), "before the rate is known: %.2f ms", (double)r.limit.ns / 1e6);
+    CHECK(limit_near(work_run(&r, 2, 1, 200), 33.37), "30 pictures a second: %.2f ms", (double)r.limit.ns / 1e6);
+    CHECK(!g_ace_on && ace_title_rate() == ACE_RATE_K2, "the rate with Ace off: %s", ace_rate_name(ace_title_rate()));
+    CHECK(ace_rate_stable() == ACE_RATE_NONE, "Ace's own detector watched an authentic run");
+    r.reports = 0;
+    (void)work_run(&r, 2, 1, 200);
+    CHECK(r.reports == 100u, "100 pictures presented twice each gave %u reports", r.reports);
+    /* A menu at 60 has its own limit within a second, and the game's comes back once. */
+    r.changes = 0;
+    CHECK(limit_near(work_run(&r, 1, 0, 60), 16.68), "a menu at 60: %.2f ms", (double)r.limit.ns / 1e6);
+    CHECK(limit_near(work_run(&r, 2, 0, 300), 16.68), "back at 30 a moment later: %.2f ms", (double)r.limit.ns / 1e6);
+    CHECK(limit_near(work_run(&r, 2, 0, 1800), 33.37), "and half a minute later: %.2f ms", (double)r.limit.ns / 1e6);
+    CHECK(r.changes == 2u, "one menu changed the limit %u times", r.changes);
+    /* Three seconds of each for five minutes: at most four changes in any minute. */
+    unsigned most = 0;
+    for (int minute = 0; minute < 5; minute++) {
+        r.changes = 0;
+        for (int i = 0; i < 10; i++) {
+            (void)work_run(&r, 2, 0, 180);
+            (void)work_run(&r, 1, 0, 180);
+        }
+        if (r.changes > most) most = r.changes;
+    }
+    CHECK(most >= 1u && most <= 4u, "a game that goes back and forth changed the limit %u times a minute", most);
+    /* A new run knows nothing of the title before it. */
+    r = work_start(5.0);
+    CHECK(ace_title_rate() == ACE_RATE_NONE && ace_title_pictures() == 0u, "a second run starts at %s with %u pictures",
+          ace_rate_name(ace_title_rate()), (unsigned)ace_title_pictures());
+    /* 60 pictures a second from the start, and a title that sets one buffer again and again. */
+    CHECK(limit_near(work_run(&r, 1, 0, 400), 16.68) && r.changes == 0u && r.reports == 399u,
+          "60 pictures a second: %.2f ms, %u changes, %u reports", (double)r.limit.ns / 1e6, r.changes, r.reports);
+    r = work_start(5.0);
+    work_still(&r, 400, 5.0);
+    CHECK(limit_near((double)r.limit.ns / 1e6, 16.68) && r.reports == 399u, "one buffer: %.2f ms, %u reports",
+          (double)r.limit.ns / 1e6, r.reports);
+    /* Smooth motion shows an in-between for each picture at 30, so each present is one. */
+    memset(&r.limit, 0, sizeof(r.limit));
+    unsigned smooth_reports = 0;
+    for (uint32_t i = 0; i < 400; i++)
+        smooth_reports += ace_work_limit_present(&r.limit, ACE_RATE_K2, 1, i / 2u, i * 16683333ull,
+                                                 1 + (int64_t)i * 4000000) > 0;
+    CHECK(limit_near((double)r.limit.ns / 1e6, 16.68) && smooth_reports == 399u,
+          "smooth motion at 30: %.2f ms, %u reports", (double)r.limit.ns / 1e6, smooth_reports);
+    /* The pictures judged at one class say nothing about the next. */
+    memset(&r.limit, 0, sizeof(r.limit));
+    for (uint32_t i = 0; i < 53u; i++) {
+        (void)ace_work_limit_present(&r.limit, i < 20u ? ACE_RATE_K2 : ACE_RATE_K3, 0, i + 1u, i * 33366667ull,
+                                     1 + (int64_t)i * 4000000);
+        CHECK(limit_near((double)r.limit.ns / 1e6, i < 52u ? 16.68 : 50.05), "picture %u of two classes: %.2f ms", i,
+              (double)r.limit.ns / 1e6);
+    }
+    /* A thread whose processor time cannot be read has shown nothing. */
+    r = work_start(0.0);
+    r.cpu = 0;
+    CHECK(limit_near(work_run(&r, 2, 1, 600), 16.68) && r.reports == 0u, "no processor time: %.2f ms, %u reports",
+          (double)r.limit.ns / 1e6, r.reports);
+    /* With Ace on the rate is its detector's, which sees one buffer drawn anew. */
+    (void)ace_init_spec(k_good, NULL);
+    for (uint32_t vc = 1; vc <= 400; vc++) {
+        if (vc % 2 == 0) ace_note_target_draw(0u);
+        ace_note_title_flip(0x04000000u, vc);
+        (void)ace_flip(0u, 0x22000u, vc, vc * 16683333ull);
+    }
+    CHECK(ace_title_rate() == ACE_RATE_K2 && ace_title_pictures() == 201u, "Ace on, one buffer at 30: %s, %u pictures",
+          ace_rate_name(ace_title_rate()), (unsigned)ace_title_pictures());
+    (void)ace_init_spec("off", NULL);
+}
+
+/* What a flip count cannot tell apart: a 60 FPS game that needs 20 or 36 ms for a picture reads as
+ * 30 or 20, and it is late. Its limit stays, so the system hears of it. */
+static void cell_work_limit_slow_game(void) {
+    static const struct { double ms; uint32_t every; AceRate rate; } slow[] = {
+        {20.0, 2, ACE_RATE_K2}, {36.0, 3, ACE_RATE_K3}};
+    for (size_t i = 0; i < sizeof(slow) / sizeof(slow[0]); i++) {
+        WorkRun r = work_start(slow[i].ms);
+        (void)work_run(&r, slow[i].every, 0, 3600);
+        CHECK(ace_title_rate() == slow[i].rate, "%.0f ms a picture reads %s", slow[i].ms, ace_rate_name(ace_title_rate()));
+        CHECK(r.changes == 0u && limit_near((double)r.limit.ns / 1e6, 16.68) && r.late == r.reports && r.late > 1000u,
+              "a 60 FPS game with %.0f ms a picture: limit %.2f ms, %u changes, %u of %u reports late", slow[i].ms,
+              (double)r.limit.ns / 1e6, r.changes, r.late, r.reports);
+    }
+    /* The same when the game sets its buffer at every VBLANK: a picture is judged by all of its
+     * work, also when it takes longer than two of the short limits. */
+    static const struct { double ms; uint32_t every; AceRate rate; } each[] = {
+        {20.0, 2, ACE_RATE_K2}, {36.0, 3, ACE_RATE_K3}, {52.0, 4, ACE_RATE_K4}};
+    for (size_t i = 0; i < 2u * sizeof(each) / sizeof(each[0]); i++) {
+        const size_t c = i / 2u;
+        WorkRun s = work_start(each[c].ms);
+        (void)work_each_vblank(&s, each[c].every, (int)(i % 2u), 7200);
+        CHECK(ace_title_rate() == each[c].rate, "%.0f ms, set at every VBLANK, reads %s", each[c].ms,
+              ace_rate_name(ace_title_rate()));
+        CHECK(s.changes == 0u && limit_near((double)s.limit.ns / 1e6, 16.68),
+              "%.0f ms a picture %s, set at every VBLANK: limit %.2f ms, %u changes", each[c].ms,
+              i % 2u ? "in parts" : "at a stretch", (double)s.limit.ns / 1e6, s.changes);
+    }
+    /* A 30 FPS game that does so has its longer limit, and one report a picture with all its work. */
+    WorkRun parts = work_start(12.0);
+    CHECK(limit_near(work_each_vblank(&parts, 2, 1, 600), 33.37), "6 and 6 ms a picture: %.2f ms",
+          (double)parts.limit.ns / 1e6);
+    /* The first of these 100 flips ends a picture of which only the second part ran. */
+    parts.reports = 0;
+    parts.reported = 0;
+    (void)work_each_vblank(&parts, 2, 1, 200);
+    CHECK(parts.reports == 100u && parts.reported == 6000000ll + 99 * 12000000ll, "100 pictures of 6 and 6 ms: %u reports, %.1f ms",
+          parts.reports, (double)parts.reported / 1e6);
+    /* A 30 FPS scene first, then 60 FPS play on a thread that has been slowed: it never reaches
+     * 60, and still has its short limit back within about half a minute, for good. */
+    WorkRun r = work_start(10.0);
+    CHECK(limit_near(work_run(&r, 2, 0, 600), 33.37), "the scene at 30: %.2f ms", (double)r.limit.ns / 1e6);
+    r.work_ms = 20.0;
+    CHECK(limit_near(work_run(&r, 2, 0, 1900), 16.68), "slow play after it: %.2f ms", (double)r.limit.ns / 1e6);
+    r.changes = 0;
+    (void)work_run(&r, 2, 0, 3600);
+    CHECK(r.changes == 0u, "a minute later the limit had changed %u times", r.changes);
+    /* A game that means 30, on a thread the longer limit slows to 25 ms a picture and the short
+     * one speeds up to 12: the longer limit is asked for again now and then, and mostly holds. */
+    r = work_start(12.0);
+    (void)work_run(&r, 2, 0, 600);
+    r.changes = r.presents = r.held_short = 0;
+    for (int i = 0; i < 18000; i++) {
+        r.work_ms = r.limit.ns > 17000000 ? 25.0 : 12.0;
+        (void)work_run(&r, 2, 0, 2);
+    }
+    CHECK(r.changes >= 2u && r.changes <= 40u && r.held_short * 20u < r.presents,
+          "a slowed 30 FPS game: %u changes in ten minutes, the short limit at %u of %u presents", r.changes,
+          r.held_short, r.presents);
+}
+
+/* A picture that stands still says nothing about the game's rate. */
+static void cell_work_limit_still(void) {
+    for (int gap = 10; gap <= 40; gap += 10) {
+        WorkRun r = work_start(10.0);
+        (void)work_run(&r, 2, 1, 600);
+        CHECK(limit_near((double)r.limit.ns / 1e6, 33.37), "before the still picture: %.2f ms", (double)r.limit.ns / 1e6);
+        r.changes = r.late = 0;
+        for (int s = 0; s < 600; s += gap) {
+            work_still(&r, 36, 5.0);
+            CHECK(ace_title_rate() == ACE_RATE_STATIC, "a picture that stands 0.6 s reads %s", ace_rate_name(ace_title_rate()));
+            (void)work_run(&r, 2, 1, (uint32_t)gap * 60u - 36u);
+        }
+        CHECK(r.changes == 0u && r.late == 0u, "one still picture every %d s: %u changes, %u late reports", gap,
+              r.changes, r.late);
+    }
+    /* One that stands for good, which a title that turns to redrawing one buffer looks like. */
+    WorkRun r = work_start(10.0);
+    (void)work_run(&r, 2, 1, 600);
+    r.reports = 0;
+    work_still(&r, 120, 5.0);
+    CHECK(r.reports >= 115u, "a still picture gave %u reports in 120 presents", r.reports);
+    work_still(&r, 1800, 5.0);
+    CHECK(limit_near((double)r.limit.ns / 1e6, 16.68), "one picture for half a minute: %.2f ms", (double)r.limit.ns / 1e6);
+    CHECK(limit_near(work_run(&r, 2, 1, 4), 16.68), "the game goes on, not yet judged: %.2f ms", (double)r.limit.ns / 1e6);
+    CHECK(limit_near(work_run(&r, 2, 1, 126), 33.37), "and the game goes on: %.2f ms", (double)r.limit.ns / 1e6);
+}
+
 static void cell_detector(void) {
     AceDetector d;
     uint32_t vc = 1000;
@@ -3481,6 +3718,9 @@ int main(int argc, char **argv) {
     cell_switch();
     cell_detector();
     cell_display_rate();
+    cell_work_limit();
+    cell_work_limit_slow_game();
+    cell_work_limit_still();
     cell_feed();
     cell_readout();
     cell_readout_clock_boundaries();

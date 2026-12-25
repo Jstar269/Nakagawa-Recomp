@@ -539,6 +539,13 @@ static void win_reset(uint64_t now_ns) {
     s_win_display_unqualified = 0;
     s_win_motion_milli = 0; s_win_gpu_wait_ns = 0;
 }
+/* ace_note_title_flip, in every mode. */
+static struct {
+    AceDetector det;
+    uint64_t pictures;
+    uint32_t fb;
+    int have_fb;
+} s_title;
 static uint32_t s_last_flip_vcount, s_last_flip_fb;
 static int s_have_flip;
 static uint64_t s_rate_vblanks[ACE_RATE_COUNT];
@@ -560,6 +567,7 @@ static uint32_t s_target_clock;
 
 static void observation_reset(void) {
     ace_det_reset(&s_det);
+    memset(&s_title, 0, sizeof(s_title));
     s_display_host_paced = 0;
     memset(&s_view, 0, sizeof(s_view));
     s_have_view = 0;
@@ -1419,6 +1427,82 @@ int ace_readout_view(AceReadoutView *out) {
 }
 
 AceRate ace_rate_stable(void) { return g_ace_on ? s_det.stable : ACE_RATE_NONE; }
+
+void ace_note_title_flip(uint32_t fb, uint32_t vcount) {
+    const int new_picture = !s_title.have_fb || fb != s_title.fb;
+    s_title.have_fb = 1;
+    s_title.fb = fb;
+    s_title.pictures += (uint64_t)new_picture;
+    (void)ace_det_flip(&s_title.det, vcount, new_picture);
+}
+
+AceRate ace_title_rate(void) { return g_ace_on ? s_det.stable : s_title.det.stable; }
+
+uint64_t ace_title_pictures(void) { return g_ace_on ? s_counters.new_frames : s_title.pictures; }
+
+static int64_t rate_period_ns(AceRate rate, int smooth) {
+    return (int64_t)(1.0e9 / (double)ace_display_rate_hz(rate, smooth));
+}
+
+/* Counts one new picture of `work` ns towards the longer limit (ace.h). */
+static void work_limit_judge(AceWorkLimit *l, int64_t work, uint64_t now_ns) {
+    l->seen++;
+    l->fitting += work > 0 && work < rate_period_ns(ACE_RATE_K1, 0);
+    if (l->seen < ACE_WORK_LIMIT_PICTURES) return;
+    l->means_it = l->fitting > ACE_WORK_LIMIT_PICTURES / 2u;
+    if (l->means_it) l->means_it_ns = now_ns;
+    l->seen = l->fitting = 0;
+}
+
+int64_t ace_work_limit_present(AceWorkLimit *l, AceRate rate, int smooth, uint64_t pictures,
+                               uint64_t now_ns, int64_t cpu_ns) {
+    const int64_t shortest = rate_period_ns(ACE_RATE_K1, 0), want = rate_period_ns(rate, smooth);
+    const int64_t since = l->cpu_ns > 0 && cpu_ns > l->cpu_ns ? cpu_ns - l->cpu_ns : 0;
+    const int new_picture = pictures != l->pictures;
+    if (!l->ns) {
+        l->ns = shortest;
+        l->picture_ns = now_ns;
+    }
+    if (cpu_ns > 0) l->cpu_ns = cpu_ns;
+    l->pictures = pictures;
+    l->work_ns += since;
+    l->picture_work_ns += since;
+    int64_t work = l->work_ns;
+    int due = new_picture;
+    if (new_picture) {
+        l->picture_ns = now_ns;
+        l->work_ns = 0;
+    } else if (now_ns - l->picture_ns >= 2u * (uint64_t)l->ns) {
+        work = since;
+        l->work_ns = 0;
+        due = 1;
+    }
+    if (rate != ACE_RATE_STATIC) {
+        if (rate != l->judged || want <= shortest) {
+            l->judged = rate;
+            l->seen = l->fitting = 0;
+            l->means_it = 0;
+        } else if (new_picture) {
+            work_limit_judge(l, l->picture_work_ns, now_ns);
+        }
+        if (want < l->ns) {
+            l->ns = want;
+            l->held = 1;
+            l->held_ns = now_ns;
+        } else if (want > l->ns && l->means_it &&
+                   (!l->held || now_ns - l->held_ns >= ACE_WORK_LIMIT_HOLD_NS)) {
+            l->ns = want;
+            l->means_it_ns = now_ns;
+        }
+    }
+    if (new_picture) l->picture_work_ns = 0;
+    if (l->ns > shortest && now_ns - l->means_it_ns >= ACE_WORK_LIMIT_HOLD_NS) {
+        l->ns = shortest;
+        l->means_it = 0;
+    }
+    if (l->ns <= shortest) return since;   /* every present is due */
+    return due ? work : 0;
+}
 
 void ace_counters(AceCounters *out) {
     if (out) *out = s_counters;

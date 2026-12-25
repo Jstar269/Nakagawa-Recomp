@@ -1333,6 +1333,21 @@ class AndroidAppContractTests(unittest.TestCase):
         self.assertIn("s_adr.set_rate(window, hz,", match.group(1))
         self.assertNotIn("SDL_PROP_WINDOW_ANDROID_WINDOW_POINTER", match.group(1))
 
+    def test_the_performance_hint_follows_the_games_own_rate(self) -> None:
+        """#5939: with Ace off the hint always had a 60 FPS game's limit. ace-selftest checks the
+        choice of the limit; only Android compiles the caller, so this checks that it asks for it,
+        and that the frame rate request still follows Ace's detector alone."""
+        source = (ROOT / "src" / "rt" / "gpu_sdl3vk" / "sdl3vk.c").read_text(encoding="utf-8")
+        hint = re.search(r"^static void android_hint_frame\(void\) \{\n(.*?)^\}$", source, re.S | re.M)
+        rate = re.search(r"^static float android_title_rate_hz\(void\) \{\n(.*?)^\}$", source, re.S | re.M)
+        assert hint is not None and rate is not None
+        self.assertIn("AceWorkLimit *limit = &s_adr.hint_limit;", hint.group(1))
+        self.assertRegex(hint.group(1), r"work_ns = ace_work_limit_present\(limit, ace_title_rate\(\), [^;]*"
+                                        r"ace_title_pictures\(\), SDL_GetTicksNS\(\),\s*android_thread_cpu_ns\(\)\);")
+        self.assertIn("s_adr.hint_update(s_adr.hint_session, limit->ns)", hint.group(1))
+        self.assertIn("if (work_ns > 0) (void)s_adr.hint_report(s_adr.hint_session, work_ns);", hint.group(1))
+        self.assertIn("ace_display_rate_hz(ace_rate_stable(),", rate.group(1))
+
     def test_the_swapchain_line_is_not_added_to_desktop_output(self) -> None:
         """Every desktop swapchain replacement printed a new line: it is now Android's, and a
         desktop surface's only when its transform is not the identity."""
@@ -1767,6 +1782,12 @@ class AndroidAppContractTests(unittest.TestCase):
         self.assertIn("sdl3vk_present_plan_inset(sdl3vk_present_scaling(), PSP_W, PSP_H, w, h,\n"
                       "                                                               "
                       "sdl3vk_present_inset(w, h), INT32_MAX)", pause)
+        # A turned phone keeps its size, so the pause loop asks after each poll whether the cutout
+        # moved (#5939). gui-present-selftest checks the answer and the picture, not this call.
+        frame = gui[gui.index("SrPauseFrame gui_pause_frame(void) {"):]
+        frame = frame[:frame.index("\n}\n")]
+        self.assertRegex(frame, r"(?s)sdl3vk_poll\(\).*gui_pause_cutout_moved\(\)\) \{\s*s_pause_dirty = 1;"
+                                r"\s*s_pause_base_dirty = 1;\s*s_pause_next_ns = 0;\s*\}.*now < s_pause_next_ns")
 
     def test_reduce_motion_follows_remove_animations(self) -> None:
         """#4027: on Android, Reduce motion "Automatic" follows the system's Remove animations.
