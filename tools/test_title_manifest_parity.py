@@ -195,7 +195,7 @@ class TitleManifestParityTests(unittest.TestCase):
         """The player's list and the build tools' name the same files in the same order (#5696)."""
         source = (ROOT / "src" / "core" / "nk_title_manifest.c").read_text(encoding="utf-8")
         found = re.search(r"PACKAGE_ANALYZER_SOURCES\[\] = \{(.*?)\};", source, re.S)
-        self.assertIsNotNone(found)
+        assert found is not None
         self.assertEqual(tuple(re.findall(r'"([^"]+)"', found.group(1))), package_cache.ANALYZER_SOURCES)
 
     def test_a_change_to_any_generator_file_moves_both_digests_alike(self) -> None:
