@@ -1286,7 +1286,8 @@ int iso_lookup(const char *guest_path, uint32_t *out_lba, uint32_t *out_size) {
          * does (iso_normalize_path), to show that the caller doesn't ask for one. */
         if (s_umd_io_ms0_alias_enabled && strcmp(guest_path, "ms0:/UMD_DATA.BIN") == 0)
             guest_path = "disc0:/UMD_DATA.BIN";
-        for (uint32_t i = 0; i < sizeof(paths) / sizeof(paths[0]); i++) {
+        /* The first two are folders: iso_list knows them, and a lookup finds files only. */
+        for (uint32_t i = 2; i < sizeof(paths) / sizeof(paths[0]); i++) {
             if (strcmp(guest_path, paths[i]) == 0) {
                 if (out_lba) *out_lba = 0x1000u + i;
                 if (out_size) *out_size = 2048u;
@@ -1377,7 +1378,8 @@ int iso_list(const char *guest_path, uint32_t index, IsoDirEntry *out) {
     if (s_disc_image_enabled) return disc_image_list(guest_path, index, out);
     if (s_umd_io_synthetic_enabled && guest_path && index == 0u &&
         (strcmp(guest_path, "disc0:/") == 0 ||
-         strcmp(guest_path, "disc0:/PSP_GAME") == 0))
+         strcmp(guest_path, "disc0:/PSP_GAME") == 0 ||
+         strcmp(guest_path, "disc0:/PSP_GAME/SYSDIR") == 0))
         return 0;
     if (s_umd_io_synthetic_enabled && guest_path && strcmp(guest_path, "disc0:/FOLDERS") == 0) {
         if (index > 0u) return 0;
@@ -33193,6 +33195,206 @@ static void test_disc_route_serves_archive_and_loose_content_in_one_namespace(vo
 
     prewarm_env_restore();
     sr_hle_test_data_reset(0);
+}
+
+static uint32_t folder_test_path_call(uint32_t (*call)(CpuState *), const char *path) {
+    CpuState cpu;
+    hle_archive_set_path(&cpu, 0x09105000u, path);
+    return call(&cpu);
+}
+
+/* The stat sceIoDread gives for `name` in the folder `parent`, left at `entry`. */
+static int folder_test_dread(const char *parent, const char *name, uint32_t entry) {
+    int found = 0;
+    const uint32_t fd = folder_test_path_call(sr_hle_test_io_dopen, parent);
+    if (fd < 3u || fd >= 64u) return 0;
+    while (!found) {
+        CpuState cpu = {.r = {[4] = fd, [5] = entry}};
+        if (sr_hle_test_io_dread(&cpu) != 1u) break;
+        found = strcmp((const char *)SR_HOST_LINEAR(entry + 0x58u), name) == 0;
+    }
+    CpuState cpu = {.r = {[4] = fd}};
+    return sr_hle_test_io_dclose(&cpu) == 0u && found;
+}
+
+/* sceIoGetstat of `path` gives the stat the listing of `parent` gives for `name`. */
+static int folder_test_stat_is_listed(const char *path, const char *parent, const char *name) {
+    static const uint32_t entry = 0x09108000u;
+    for (uint32_t b = 0; b < 0x5cu; b++) MEM_W8(MS_CELL_STAT + b, 0xccu);
+    if (!folder_test_dread(parent, name, entry) ||
+        ms_cell_path_call(MS_CELL_GETSTAT, path, 0u) != 0u ||
+        MEM_R32(MS_CELL_STAT) != 0x1124u || MEM_R32(MS_CELL_STAT + 4u) != 0x10u) return 0;
+    for (uint32_t b = 0; b < 0x58u; b++)
+        if (MEM_R8(MS_CELL_STAT + b) != MEM_R8(entry + b)) return 0;
+    return MEM_R32(MS_CELL_STAT + 0x58u) == 0xccccccccu;
+}
+
+/* PSP-UMDIO-001: sceIoOpen of a disc folder gives a descriptor that closes with 0. A read of it is
+ * unmeasured and stops at the boundary. */
+static int folder_test_opens_as_file(const char *path) {
+    const uint32_t fd = ms_cell_path_call(MS_CELL_OPEN, path, 1u);
+    if (fd < 3u || fd >= 64u) return 0;
+    const int stopped = ms_cell_fd_call(MS_CELL_READ, fd, MS_CELL_BACK, 16u) == 0x80010086u;
+    return ms_cell_fd_call(MS_CELL_CLOSE, fd, 0u, 0u) == 0u && stopped;
+}
+
+/* From `folder`, sceIoChdir to `step` leads to where `file` opens by its bare name. */
+static int folder_test_chdir_opens(const char *folder, const char *step, const char *file) {
+    return folder_test_path_call(sr_hle_test_io_chdir, folder) == 0u &&
+           folder_test_path_call(sr_hle_test_io_chdir, step) == 0u &&
+           hle_archive_route_open_result(file) == 0u;
+}
+
+/* A link in a middle folder of the unpacked files: 1 made, 0 when this host makes none. */
+static int folder_test_link(const char *link, const char *target) {
+#ifdef _WIN32
+    return hle_loose_junction(link, target) == 1;
+#else
+    return symlink(target, link) == 0;
+#endif
+}
+
+/* 2b-2. The calls that take a path answer alike for a folder on the disc, in the unpacked files, in
+ *       an archive and on the Memory Stick (#5928). */
+static void test_folder_calls_agree_between_places(void) {
+    char root[MAX_PATH], path[4][MAX_PATH + 32], memstick[MAX_PATH + 32];
+    char *old_memstick = hle_archive_route_env_copy(getenv("SR_MEMSTICK"));
+    reset_fixture();
+    sr_hle_init();
+    sr_hle_test_register_iofilemgr();
+    int made = hle_archive_fixture_make(root, sizeof(root));
+    snprintf(path[0], sizeof(path[0]), "%s/data/loose", root);
+    snprintf(path[1], sizeof(path[1]), "%s/data/loose/inner", root);
+    snprintf(path[2], sizeof(path[2]), "%s2", root);
+    snprintf(path[3], sizeof(path[3]), "%s2/inner", root);
+    snprintf(memstick, sizeof(memstick), "%s2/ms", root);
+    for (size_t i = 0; i < 4u; i++) made = made && hle_make_directory(path[i]);
+    made = made && hle_make_directory(memstick);
+    expect(made, "the folder fixture was created");
+    hle_test_setenv("SR_DATAROOT", root);
+    hle_test_setenv("SR_MEMSTICK", memstick);
+    s_umd_io_synthetic_enabled = 1;
+    sr_hle_test_data_reset(0);
+    expect(sr_host_data_prepare() == SR_DATA_TEST_STATE_READY, "the folder fixture reaches READY");
+
+#define FOLDER_DATA "disc0:/PSP_GAME/USRDIR/data"
+    expect(folder_test_stat_is_listed(FOLDER_DATA "/loose/inner", FOLDER_DATA "/loose", "inner"),
+           "sceIoGetstat finds a folder of the unpacked files, as sceIoDread lists it");
+    expect(folder_test_stat_is_listed(FOLDER_DATA "/menu/nested", FOLDER_DATA "/menu", "nested"),
+           "sceIoGetstat finds a folder that only an archive has, as sceIoDread lists it");
+    static const char *const spellings[] = {
+        FOLDER_DATA "/loose/inner/", FOLDER_DATA "/menu/nested/", "disc0:/psp_game/usrdir/DATA/Loose",
+        "DISC0:/PSP_GAME/USRDIR/DATA/MENU/NESTED", "disc0:/PSP_GAME/USRDIR/", "disc0:/PSP_GAME/USRDIR",
+        FOLDER_DATA "/loose/./inner", FOLDER_DATA "/menu/./nested/."
+    };
+    for (size_t i = 0; i < sizeof(spellings) / sizeof(spellings[0]); i++)
+        expect(ms_cell_path_call(MS_CELL_GETSTAT, spellings[i], 0u) == 0u &&
+                   MEM_R32(MS_CELL_STAT) == 0x1124u &&
+                   hle_archive_route_dopen_result(spellings[i]) == 0u,
+               "a slash at the end, a . part and capital letters name the same folder in stat and listing");
+    expect(folder_test_dread("disc0:/PSP_GAME/USRDIR", "data", 0x09108000u),
+           "the top folder without a slash at the end lists the unpacked files");
+    expect(ms_cell_path_call(MS_CELL_GETSTAT, FOLDER_DATA "/menu/overridden.to", 0u) == 0u &&
+               MEM_R32(MS_CELL_STAT) == 0x2124u && MEM_R32(MS_CELL_STAT + 8u) == 14u &&
+               ms_cell_path_call(MS_CELL_GETSTAT, FOLDER_DATA "/menu/archived.to", 0u) == 0u &&
+               MEM_R32(MS_CELL_STAT) == 0x2124u,
+           "a file of the unpacked files or an archive stays a file");
+    expect(ms_cell_path_call(MS_CELL_GETSTAT, FOLDER_DATA "/none", 0u) == 0x80010002u &&
+               ms_cell_path_call(MS_CELL_GETSTAT, FOLDER_DATA "/men", 0u) == 0x80010002u &&
+               ms_cell_path_call(MS_CELL_GETSTAT, "ms0:/data/menu/nested", 0u) == 0x80010002u,
+           "a missing folder, part of a name and the Memory Stick's name are not found");
+
+    expect(folder_test_opens_as_file("disc0:/PSP_GAME/SYSDIR"), "a disc folder opens as on a PSP");
+    expect(folder_test_opens_as_file(FOLDER_DATA "/loose/inner"),
+           "a folder of the unpacked files opens as a disc folder does");
+    expect(folder_test_opens_as_file(FOLDER_DATA "/menu/nested"),
+           "an archive's folder opens as a disc folder does");
+    expect(ms_cell_path_call(MS_CELL_OPEN, "disc0:/", 1u) == 0x80010002u &&
+               ms_cell_path_call(MS_CELL_OPEN, FOLDER_DATA "/none", 1u) == 0x80010002u,
+           "the disc's root and a missing folder do not open");
+
+    CpuState cpu;
+    hle_archive_set_path(&cpu, 0x09105000u, "ms0:/ONE");
+    expect(sr_hle_test_io_mkdir(&cpu) == 0u, "a Memory Stick folder is made");
+    hle_archive_set_path(&cpu, 0x09105000u, "ms0:/ONE/TWO");
+    expect(sr_hle_test_io_mkdir(&cpu) == 0u, "a second Memory Stick folder is made in it");
+    const uint32_t ms_fd = ms_cell_path_call(MS_CELL_OPEN, "ms0:/ONE/A.TXT", 0x0602u);
+    expect(ms_fd < 64u && ms_cell_fd_call(MS_CELL_CLOSE, ms_fd, 0u, 0u) == 0u, "a file is made there");
+    expect(folder_test_chdir_opens("ms0:/ONE/TWO", "..", "A.TXT") &&
+               folder_test_chdir_opens("ms0:/ONE", "./././/TWO/../../ONE", "A.TXT"),
+           "sceIoChdir resolves . and .. on the Memory Stick as a PSP does");
+    expect(folder_test_chdir_opens("disc0:/PSP_GAME/SYSDIR", "../..", "UMD_DATA.BIN"),
+           "sceIoChdir resolves .. on the disc");
+    expect(folder_test_chdir_opens(FOLDER_DATA "/loose/inner", "../../menu", "overridden.to"),
+           "sceIoChdir resolves .. in the unpacked files");
+    expect(folder_test_chdir_opens(FOLDER_DATA "/menu/nested", "..", "archived.to"),
+           "sceIoChdir resolves .. in an archive");
+    expect(folder_test_path_call(sr_hle_test_io_chdir, "disc0:/PSP_GAME") == 0u &&
+               folder_test_path_call(sr_hle_test_io_chdir, "../..") != 0u &&
+               folder_test_path_call(sr_hle_test_io_chdir, "none") != 0u &&
+               folder_test_path_call(sr_hle_test_io_dopen, "SYSDIR") < 64u,
+           "a failed sceIoChdir, also one above the device, leaves the current folder");
+    expect(ms_cell_path_call(MS_CELL_GETSTAT, "ms0:/ONE", 0u) == 0u &&
+               ms_cell_path_call(MS_CELL_GETSTAT, "ms0:/", 0u) == 0x80010016u &&
+               ms_cell_path_call(MS_CELL_GETSTAT, "ms0:", 0u) == 0x80010016u,
+           "the Memory Stick's top folder has no stat, as on a PSP");
+    expect(ms_cell_path_call(MS_CELL_GETSTAT, "ms0:/ONE/", 0u) == 0x80010016u &&
+               ms_cell_path_call(MS_CELL_GETSTAT, "ms0:/ONE/A.TXT", 0u) == 0u &&
+               ms_cell_path_call(MS_CELL_GETSTAT, "ms0:/ONE/A.TXT/", 0u) == 0x80010016u &&
+               ms_cell_path_call(MS_CELL_GETSTAT, "ms0:/NONE/", 0u) == 0x80010002u,
+           "a Memory Stick folder or file named with a slash at the end is refused, as on a PSP");
+
+    char link[MAX_PATH + 32];
+    snprintf(link, sizeof(link), "%s/data/loose/link", root);
+    if (folder_test_link(link, path[2])) {
+        FILE *capture = NULL;
+        int saved_stderr = -1;
+        char captured[2048] = {0};
+        const int capturing = hle_data_stderr_capture_begin(&capture, &saved_stderr);
+        const uint32_t listed = hle_archive_route_dopen_result(FOLDER_DATA "/loose/link/inner");
+        const uint32_t stated = ms_cell_path_call(MS_CELL_GETSTAT, FOLDER_DATA "/loose/link/inner", 0u);
+        if (capturing)
+            (void)hle_data_stderr_capture_end(capture, saved_stderr, captured, sizeof(captured));
+        expect(listed == 0x80010005u && stated == 0x80010005u,
+               "a folder behind a link in the unpacked files is refused in listing and stat");
+        expect(capturing && strstr(captured, "LOOSE_DATA_OUTSIDE_ROOT") != NULL,
+               "the refused folder is named in the log");
+#ifdef _WIN32
+        rmdir(link);
+#else
+        unlink(link);
+#endif
+    } else {
+        fprintf(stderr, "SKIP: this host makes no folder link; the refused listing was not run\n");
+    }
+#undef FOLDER_DATA
+
+    /* The same folders from an index of extracted files, with no archive present. */
+    expect(prewarm_make_fixture(1), "the extracted-tree fixture was created");
+    hle_test_setenv("SR_DATAROOT", s_prewarm_root);
+    sr_hle_test_data_reset(0);
+    expect(sr_host_data_prepare() == SR_DATA_TEST_STATE_READY, "the extracted tree reaches READY");
+    expect(folder_test_stat_is_listed("disc0:/data/menu", "disc0:/data", "menu") &&
+               folder_test_opens_as_file("disc0:/data/menu") &&
+               folder_test_chdir_opens("disc0:/data/menu", "text/../text", "common.to"),
+           "stat, open and sceIoChdir find a folder of the extracted files");
+
+    s_umd_io_synthetic_enabled = 0;
+    prewarm_env_restore();
+    hle_archive_route_set_env("SR_MEMSTICK", old_memstick);
+    free(old_memstick);
+    hle_test_setenv("SR_DATAROOT", NULL);
+    sr_hle_test_data_reset(0);
+    hle_fd_init();   /* no current folder is left for the next test */
+    static const char *const left[] = { "/ms/ONE/A.TXT", "/ms/ONE/TWO", "/ms/ONE", "/ms", "/inner", "" };
+    for (size_t i = 0; i < sizeof(left) / sizeof(left[0]); i++) {
+        snprintf(link, sizeof(link), "%s2%s", root, left[i]);
+        if (i == 0u) nk_remove_utf8(link);
+        else rmdir(link);
+    }
+    rmdir(path[1]);
+    rmdir(path[0]);
+    hle_archive_fixture_remove(root);
 }
 
 /* 2c. Archive discovery skips an unpack folder ("<archive>.d" beside the archive
@@ -87194,6 +87396,7 @@ static int hle_selftest_main(int argc, char **argv) {
     test_route_sample_reads_vram_not_the_ge_status_port();
     test_extracted_data_prepares_before_guest_and_lookup_never_builds();
     test_disc_route_serves_archive_and_loose_content_in_one_namespace();
+    test_folder_calls_agree_between_places();
     test_archive_discovery_skips_unpack_folders_only();
     test_archive_discovery_parallel_open_keeps_order();
     test_archive_discovery_walks_past_a_vanished_directory();

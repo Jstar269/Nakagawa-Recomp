@@ -203,27 +203,14 @@ static uint32_t hle_io_raw_umd_read(uint32_t fd, uint32_t dst, uint32_t sectors)
 static int data_loose_merge_dir(const char *key, SrVfsDirList *list, int *found_out) {
     if (found_out) *found_out = 0;
     if (!s_data_root_utf8 || !list) return -1;
-    char *path = data_loose_path_alloc(s_data_root_utf8, key ? key : "");
-    if (!path) return -1;
+    char *path = NULL;
+    const int found = data_loose_folder_find(key, &path, NULL);
+    if (found != SR_DATA_FOLDER_FOUND) return found == SR_DATA_FOLDER_MISSING ? 0 : -1;
     wchar_t *wide = NULL;
     wchar_t *pattern = NULL;
     if (!sr_wide_path_alloc(path, &wide) || !sr_wide_join_alloc(wide, L"*", &pattern)) {
         free(wide);
         free(pattern);
-        free(path);
-        return -1;
-    }
-    WIN32_FILE_ATTRIBUTE_DATA attributes;
-    if (!GetFileAttributesExW(wide, GetFileExInfoStandard, &attributes)) {
-        free(pattern);
-        free(wide);
-        free(path);
-        return 0;
-    }
-    if (!(attributes.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) ||
-        (attributes.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT)) {
-        free(pattern);
-        free(wide);
         free(path);
         return -1;
     }
@@ -277,24 +264,20 @@ static int data_loose_merge_dir(const char *key, SrVfsDirList *list, int *found_
 static int data_loose_merge_dir(const char *key, SrVfsDirList *list, int *found_out) {
     if (found_out) *found_out = 0;
     if (!s_data_root_utf8 || !list) return -1;
-    char *path = data_loose_path_alloc(s_data_root_utf8, key ? key : "");
-    if (!path) return -1;
-    struct stat st, link;
-    int is_link = lstat(path, &link) == 0 && S_ISLNK(link.st_mode);
-    if (stat(path, &st) != 0) {
-        free(path);
-        return 0;
-    }
-    if (!S_ISDIR(st.st_mode) || is_link) {
+    char *path = NULL;
+    int fd = -1;
+    const int found = data_loose_folder_find(key, &path, &fd);
+    if (found != SR_DATA_FOLDER_FOUND) return found == SR_DATA_FOLDER_MISSING ? 0 : -1;
+    if (found_out) *found_out = 1;
+#ifdef SR_CD_BACKEND_3DS
+    DIR *dir = opendir(path);
+#else
+    DIR *dir = fdopendir(fd);   /* the folder that was checked, not its name again */
+    if (!dir) close(fd);
+#endif
+    if (!dir) {
         free(path);
         return -1;
-    }
-    if (found_out) *found_out = 1;
-    DIR *dir = opendir(path);
-    if (!dir) {
-        int missing = errno == ENOENT;
-        free(path);
-        return missing ? 0 : -1;
     }
     int result = 0;
     for (;;) {
@@ -307,23 +290,23 @@ static int data_loose_merge_dir(const char *key, SrVfsDirList *list, int *found_
         if (!strcmp(entry->d_name, ".") || !strcmp(entry->d_name, "..")) continue;
         int variant = -1;
         if (!sr_archive_variant_from_name(entry->d_name, &variant)) {
+            struct stat cst;
+#ifdef SR_CD_BACKEND_3DS
             char *child = sr_utf8_join_alloc(path, entry->d_name, '/');
-            if (!child) {
+            const int child_ok = child && lstat(child, &cst) == 0;
+            free(child);
+#else
+            const int child_ok = fstatat(dirfd(dir), entry->d_name, &cst, AT_SYMLINK_NOFOLLOW) == 0;
+#endif
+            if (!child_ok || S_ISLNK(cst.st_mode) ||
+                !(S_ISDIR(cst.st_mode) || S_ISREG(cst.st_mode))) {
                 result = -1;
-            } else {
-                struct stat cst;
-                if (lstat(child, &cst) != 0 || S_ISLNK(cst.st_mode) ||
-                    !(S_ISDIR(cst.st_mode) || S_ISREG(cst.st_mode))) {
-                    result = -1;
-                } else if (S_ISDIR(cst.st_mode)) {
-                    if (!sr_vfs_dirlist_merge(list, entry->d_name, 1, 0u)) result = -1;
-                } else if ((uint64_t)cst.st_size > UINT32_MAX) {
-                    list->skipped++;
-                } else if (!sr_vfs_dirlist_merge(list, entry->d_name, 0,
-                                                 (uint64_t)cst.st_size)) {
-                    result = -1;
-                }
-                free(child);
+            } else if (S_ISDIR(cst.st_mode)) {
+                if (!sr_vfs_dirlist_merge(list, entry->d_name, 1, 0u)) result = -1;
+            } else if ((uint64_t)cst.st_size > UINT32_MAX) {
+                list->skipped++;
+            } else if (!sr_vfs_dirlist_merge(list, entry->d_name, 0, (uint64_t)cst.st_size)) {
+                result = -1;
             }
         }
         if (result != 0) break;
@@ -2853,10 +2836,44 @@ static uint32_t h_IoRmdir(CpuState *s) {
     return sr_cd_psp_error(status);
 }
 
+/* Resolve ".", ".." and repeated slashes after the device name, as sceIoChdir does on a PSP
+ * (PSPAutotests tests/io/cwd/cwd.expected: from ms0:/PSP/GAME, ".." goes to ms0:/PSP and
+ * "../SAVEDATA" to ms0:/PSP/SAVEDATA). Recorded on the Memory Stick only; the other devices take
+ * the same rule. A path that climbs above its device is unmeasured and left as it is. */
+static void io_chdir_resolve(char *path) {
+    char out[512];
+    const char *colon = strchr(path, ':');
+    size_t base = colon ? (size_t)(colon - path) + 1u : 0u;
+    if (strlen(path) >= sizeof(out)) return;
+    memcpy(out, path, base);
+    const char *p = path + base;
+    if (*p == '/' || *p == '\\') out[base++] = '/';
+    size_t n = base;
+    while (*p) {
+        while (*p == '/' || *p == '\\') p++;
+        const char *part = p;
+        while (*p && *p != '/' && *p != '\\') p += sr_vfs_sjis_pair(p) ? 2 : 1;
+        const size_t length = (size_t)(p - part);
+        if (length == 0u || (length == 1u && part[0] == '.')) continue;
+        if (length == 2u && part[0] == '.' && part[1] == '.') {
+            if (n == base) return;
+            while (n > base && out[n - 1u] != '/') n--;
+            if (n > base) n--;
+            continue;
+        }
+        if (n > base) out[n++] = '/';
+        memcpy(out + n, part, length);
+        n += length;
+    }
+    out[n] = '\0';
+    memcpy(path, out, n + 1u);
+}
+
 static uint32_t h_IoChdir(CpuState *s) {
     char path[512];
     uint32_t rc = io_guest_path(A0, path, sizeof(path));
     if (rc != 0u) return rc;
+    io_chdir_resolve(path);
     uint32_t dirfd = h_io_dopen_path(path);
     if (!hle_fd_is_directory(dirfd))
         return dirfd;
@@ -2979,6 +2996,16 @@ static int data_stat_write(uint32_t st, uint64_t size, uint32_t lbn) {
     MEM_W32(st + 4, 0x0004u | 0x0001u);
     MEM_W32(st + 8, (uint32_t)size);
     MEM_W32(st + 0x40, lbn);
+    return 1;
+}
+
+/* A folder in the shape sceIoDread gives it on every device but the Memory Stick: mode 0x1124,
+ * attr 0x0010 and zero for the size, the dates and the start sector. */
+static int data_folder_stat_write(uint32_t st) {
+    if (!st) return 0;
+    for (uint32_t i = 0; i < 0x58u; i++) MEM_W8(st + i, 0);
+    MEM_W32(st + 0, 0x1000u | 0x0124u);
+    MEM_W32(st + 4, 0x0010u);
     return 1;
 }
 
@@ -3108,13 +3135,7 @@ static uint32_t h_io_getstat_flash0(const char *path, uint32_t st) {
     flash0_font_sources(&sources);
     uint32_t rc = sr_flash0_font_stat(path, &sources, &font_size, &font_is_dir);
     if (rc != 0u) return rc;
-    if (font_is_dir) {
-        for (int i = 0; i < 0x58; i++) MEM_W8(st + (uint32_t)i, 0);
-        MEM_W32(st + 0, 0x1000u | 0x0124u);
-        MEM_W32(st + 4, 0x0010u);
-        MEM_W32(st + 0x40, 0);
-        return 0u;
-    }
+    if (font_is_dir) return data_folder_stat_write(st) ? 0u : 0x80010005u;
     return data_stat_write(st, font_size, 0u) ? 0u : 0x80010005u;
 }
 
@@ -3153,8 +3174,19 @@ static uint32_t h_IoGetstat(CpuState *s) {
         int is_dir = 0;
         uint64_t fsize = 0;
         uint32_t refused = 0;
-        const int ms0 = ms0_stat_contained(path, &is_dir, &fsize, &refused);
+        /* Looked up without the slash at the end, which Windows takes for a missing file. */
+        char ms0_path[sizeof(path)];
+        size_t ms0_length = strlen(path);
+        memcpy(ms0_path, path, ms0_length + 1u);
+        while (ms0_length > 0u && path[ms0_length - 1u] == '/') ms0_path[--ms0_length] = '\0';
+        const int ms0 = ms0_stat_contained(ms0_path, &is_dir, &fsize, &refused);
         if (ms0 < 0) return refused;
+        /* A PSP answers EINVAL for the Memory Stick's top folder (stat.expected, "the volume root")
+         * and for a folder or file named with a slash at the end (PSP-3000, #5619 and #5622; on
+         * fatms0: inferred). A missing name with such a slash is unmeasured and stays not found. */
+        if (ms0 > 0 && sr_ms0_device_path(path) &&
+            (path[ms0_length] || ms0_path[ms0_length - 1u] == ':'))
+            return 0x80010016u;
         if (ms0 > 0) {
             ms0_stat_write(path, st, is_dir, fsize);
             return 0;
@@ -3165,6 +3197,14 @@ static uint32_t h_IoGetstat(CpuState *s) {
         int wanted_variant = -2;
         if (s_data_archive_mode && data_archive_guest_path_allowed(path))
             key = data_normalize_guest_key(path, &wanted_variant);
+        /* A folder that only the unpacked files or the archives have, asked for before the file
+         * lookups, which refuse one (#5928). */
+        const int folder = data_guest_folder(path);
+        if (folder != 0) {
+            free(key);
+            if (folder < 0 || !data_folder_stat_write(st)) return 0x80010005u;
+            return 0u;
+        }
         if (key) {
             FILE *loose = NULL;
             uint32_t loose_size = 0;

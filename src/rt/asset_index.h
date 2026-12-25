@@ -627,6 +627,20 @@ static inline void sr_asset_index_child_name(const char *host, size_t depth,
     }
 }
 
+/* 1 when `dir_key` names a directory of the index: the `exists` answer of
+ * sr_asset_index_list_dir, without building a listing. */
+static inline int sr_asset_index_has_dir(const SrAssetIndex *index, const char *dir_key) {
+    char prefix[512];
+    size_t prefix_len = 0;
+    if (!index || !index->entries || index->count == 0u ||
+        !sr_asset_index_dir_prefix(dir_key, prefix, sizeof(prefix), &prefix_len)) return 0;
+    for (size_t i = sr_asset_index_lower_bound(index, prefix); i < index->count; i++) {
+        if (strncmp(index->entries[i].key, prefix, prefix_len) != 0) return 0;
+        if (index->entries[i].key[prefix_len]) return 1;
+    }
+    return 0;
+}
+
 /* Enumerate the direct children of a normalized directory key.
  *
  * `dir_key` is a folded, forward-slashed guest key ("data/chara/model"), with

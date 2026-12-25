@@ -43,6 +43,19 @@ Seek, partial reads, `sceIoGetstat`, and `sceIoDread` use the same indexed
 metadata as reads. A decoder or cache failure returns an I/O failure; it never
 returns fabricated bytes or silently falls through to an unrelated source.
 
+## Folders
+
+`sceIoGetstat`, `sceIoDopen`, `sceIoChdir` and a read-only `sceIoOpen` look for a folder in the same
+places and in the same order: the disc, then the Memory Stick for a name that can be there, then the
+loose files, the index and the archives. `sceIoGetstat` reports what `sceIoDread` lists for that
+folder: mode `0x1124`, attribute `0x0010`, and zero for the size, the dates and the start sector.
+A loose folder behind a link that leads out of the data root is refused with `0x80010005` and
+`LOOSE_DATA_OUTSIDE_ROOT`, in listings and in `sceIoGetstat`.
+
+A PSP opens a folder of the disc with `sceIoOpen` and closes it with 0 (`PSP-UMDIO-001`), so a folder
+of the loose files or an archive does the same through `disc0:`. Every other call on that descriptor
+is unmeasured and stops at `IO_FOLDER_OPERATION`.
+
 ## Startup boundary
 
 `sr_host_data_prepare` discovers archive files in the declared data root before
