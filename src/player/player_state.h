@@ -1897,7 +1897,7 @@ typedef enum {
     PLAYER_REMOVAL_KIND_COUNT
 } PlayerRemovalKind;
 
-/* The fixed paths (thirteen folders and the import record, fourteen at most) and the
+/* The fixed paths (thirteen folders, the import record and the disc's record, fifteen at most) and the
    title's enhanced builds, one folder per variant left in packages/. */
 #define PLAYER_REMOVAL_PATH_CAP 32
 
@@ -1909,6 +1909,7 @@ typedef struct {
     PlayerRemovalKind kind;
     bool saves;              /* this path is save data */
     bool disc_copy;          /* this path is the opt-in disc copy and decrypted files */
+    bool input_record;       /* this file is the disc's record: deleted last, if unused */
     uint64_t bytes;
 } PlayerRemovalPath;
 
@@ -3219,6 +3220,9 @@ bool player_android_inbox_library_path(const PlayerApp *app, char *out, size_t o
    (`inbox_imported`), no longer holds, so it reads as being checked again, with no
    offer. True when it changed the report. */
 bool player_android_inbox_pending(NkAndroidInboxReport *report);
+/* True for the first report of a folder that can't be read, false for every later one, whatever
+   came between: the player's log says it once per run (#5902). `logged` remembers it. */
+bool player_android_inbox_log_unreadable(const NkAndroidInboxReport *report, bool *logged);
 bool player_android_inbox_same_game(const GameRecord *checked, const GameRecord *shown);
 /* What the title page says, in the order it is drawn; NULL lines are not drawn. Replace
    and play (`replace`, its line; the page draws the button with it) is offered only for

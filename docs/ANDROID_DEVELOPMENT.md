@@ -689,7 +689,10 @@ package check finishes, for a stock library disc without an installed package an
 in the inbox. If the matching package is already ready, the button is **Play** instead; import does not replace
 an installed package, and **Replace and play** does that ([below](#import-a-pc-package-for-a-disc-in-the-library)). The launcher copies the listed files into private staging and checks them against the
 completion manifest and registered disc. If accepted, the launcher installs the package and attempts to start
-the game through the normal Play path. A different existing identity record is not replaced. Register the matching
+the game through the normal Play path. A different identity record already in the library is not replaced while a
+package of the disc is installed, or when `packages/` can't be read. One that no installed package needs any more is
+replaced, and **Remove from library** deletes the record after the disc's last package
+([#5902](https://github.com/Jstar269/nakagawa-recomp/issues/5902)). Register the matching
 disc before importing. Import installs the package without adding the disc or staging its game data; if required
 data is missing, the subsequent launch can still stop.
 
@@ -734,6 +737,10 @@ not confirm" notice, which offers nothing.
     play, it takes the offer away until the new check finishes;
   - the installed build's completion record is missing or is not a valid list of files, so the two builds
     cannot be compared.
+
+When the app may not read the inbox, its `packages/` folder or this disc's folder there, it can't tell whether a
+build is in it, so the page says nothing about one, and the player's log says once that the folder can't be read
+([#5902](https://github.com/Jstar269/nakagawa-recomp/issues/5902)).
 
 **Import and play** and **Replace and play** both ask **Add this game build?** first, with **Cancel** in focus. Only
 the launch that follows **Add** installs a build from the inbox (`player_app_add_build_answer`); any other launch

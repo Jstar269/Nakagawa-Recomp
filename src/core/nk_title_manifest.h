@@ -332,7 +332,8 @@ bool nk_title_manifest_unpack_android_file(const char *file_path, const char *di
 /* Import a stock PC-built arm64 Android package for an existing library disc.
  * The inbox mirrors packages/ and title-input-identities/. Validate a private
  * staging copy against the live disc before publishing it, without replacing a
- * package or a different identity already in the library. Once it is in place, the
+ * package already in the library, or a different identity record that a package there
+ * needs; one that no installed package needs is replaced. Once it is in place, the
  * import record (imported-packages/<DISC>.json) names it for the title page (#4942). */
 bool nk_title_manifest_import_android_package(
     const char *inbox, const char *user_data_root, const char *disc_id,
@@ -351,6 +352,13 @@ bool nk_title_manifest_replace_android_package(
     const char *title_id, bool is_experimental, const char *selected_executable,
     const char *disc_version, const char *iso_path, uint32_t player_abi_version,
     char *reason, size_t reason_size);
+
+/* Remove from library's last step for a disc (#5902): deletes its identity record,
+ * title-input-identities/<DISC>/title-input-identity.json, and the folder when that leaves it
+ * empty. Nothing else is deleted, and nothing through a link. The record stays, and this is
+ * true, while packages/ holds a package of the disc or can't be read. False only when the
+ * record could not be looked up or deleted; calling it again is safe. */
+bool nk_title_manifest_remove_unused_identity(const char *user_data_root, const char *disc_id);
 
 /* How a validation checks the source disc image against the digests its title input identity
  * records (its "source_media": the executable and the modules).
@@ -401,7 +409,8 @@ typedef enum {
     NK_ANDROID_INBOX_ARRIVING,  /* inbox files missing, or changing while read */
     NK_ANDROID_INBOX_UNUSABLE,  /* complete and unchanged, but Import would refuse it */
     NK_ANDROID_INBOX_BLOCKED,   /* differs, but Import refuses its identity record */
-    NK_ANDROID_INBOX_CANCELLED
+    NK_ANDROID_INBOX_CANCELLED,
+    NK_ANDROID_INBOX_UNREADABLE /* a folder can't be searched: nothing is known of a build */
 } NkAndroidInboxComparison;
 
 /* Why a result is UNKNOWN. READ is looked at again on every check; the others hold for
@@ -548,12 +557,15 @@ void nk_title_manifest_test_set_validation_checkpoint(
 void nk_title_manifest_test_fail_android_file_step(unsigned step);
 /* Folders for which this returns false are as unusable as one another user owns (#5535). */
 extern bool (*nk_title_manifest_test_folder_usable)(const char *path);
+/* Folders for which this returns true can't be searched for the inbox comparison (#5902). */
+extern bool (*nk_title_manifest_test_folder_denied)(const char *folder);
 /* Fail the steps of nk_title_manifest_replace_android_package's swap whose bits are set: 1 the
    installed package's move aside, 2 the new one's move into place, 4 the old one's move back
    after that fails, 8 the packages folder's sync after both moves (0 turns it off). */
 void nk_title_manifest_test_fail_android_replace_steps(unsigned steps);
 /* Runs where the inbox comparison has its result and is about to read every input's
-   stamp again before giving it. */
+   stamp again before giving it, and where Import has found a record in the library and is
+   about to look again whether it may replace it. */
 void nk_title_manifest_test_set_android_inbox_checkpoint(
     NkPackageValidationCheckpointFn checkpoint, void *ctx);
 /* How many files package_hash_file has hashed in this process. */
