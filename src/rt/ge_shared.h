@@ -238,7 +238,43 @@ static inline int ge_alpha_test_compare(uint32_t atest, int a) {
 /* A rasterized vertex: screen position, reciprocal clip-w (for persp-correct interp), UV,
  * colour, and per-vertex fog factor (1 = no fog). In transform mode u/v are stored
  * pre-multiplied by rw (texel coords over w). */
-typedef struct GeVtx { float x, y, z, rw; float u, v; float fog; int r, g, b, a; } GeVtx;
+/* TEXSIZE may declare a side of up to 32768 texels. The coordinates follow the declared size, but
+ * the GE reads at most 512 texels a side: a clamped axis repeats texel 511 past it (the public
+ * pspautotests recording gpu/textures/size, #5675), and a repeating axis takes the index's low nine
+ * bits. Both are what a side of 512 gives the same texel coordinate, so a backend may hold this
+ * many texels and sample them with the unchanged coordinate. */
+#define GE_TEX_FETCH_MAX 512
+static inline int ge_tex_fetch_size(int size) { return size > GE_TEX_FETCH_MAX ? GE_TEX_FETCH_MAX : size; }
+
+typedef struct GeVtx {
+    float x, y, z, rw; float u, v; float fog; int r, g, b, a;
+    /* 1: a projected texture coordinate (texture map mode 1, TEXGENMATRIX). Its u and v are then
+     * s and t in texels over w, not yet divided by the matrix's q, and rq is q over w: each pixel
+     * divides by the interpolated rq instead of rw (ge_tex_divide). 0: u and v are over rw. */
+    int proj;
+    float rq;
+} GeVtx;
+
+/* The texel coordinate of one pixel, from the u, v and divisor interpolated there (rq of a
+ * projected coordinate, else rw). The PSP divides s and t by q at every pixel, and where q is zero
+ * or below it takes the last texel of the texture. Evidence: the public pspautotests recording
+ * gpu/texmtx/negq (#5673), not a measurement of this project; PPSSPP agrees with it. */
+static inline void ge_tex_divide(int proj, float d, int tex_w, int tex_h, float *u, float *v) {
+    if (proj && !(d > 0.0f)) {
+        *u = (float)tex_w - 0.5f;
+        *v = (float)tex_h - 0.5f;
+    } else if (d != 0.0f) {
+        *u /= d;
+        *v /= d;
+    }
+}
+
+/* The divisor of a transform-mode sprite's corner. A sprite is divided at its two corners and runs
+ * linearly between them; how a PSP divides a projected one is unmeasured. A q of 0 counts as 1. */
+static inline float ge_vtx_corner_div(const GeVtx *v) {
+    if (v->proj && v->rq != 0.0f) return v->rq;
+    return v->rw != 0.0f ? v->rw : 1.0f;
+}
 
 /* The one fail-closed rule for a vertex that is about to be rasterized, shared by the
  * software rasterizer (ge.c) and the Vulkan rasterizer (gpu_sdl3vk/ge_gpu.c) so the two
@@ -671,7 +707,9 @@ void      ge_set_draw_observer(GeDrawObserver fn, void *ctx);
 /* One vertex reference before the perspective divide. */
 typedef struct GeMotionVtx {
     float clip[4];                     /* clip x, y, z, w; through mode: screen x, y, z and 1 */
-    float u, v;                        /* texel coordinate, not yet multiplied by 1/w */
+    float u, v;                        /* texel coordinate, not yet multiplied by 1/w; of a projected one
+                                        * (GeVtx.proj) s and t before the division by q, which the tap
+                                        * does not pass */
     float fog_arg;                     /* the fog factor before its clamp to 0..1 (1 with fog off) */
     int   r, g, b, a;                  /* lit colour */
 } GeMotionVtx;
@@ -989,8 +1027,9 @@ uint32_t  ge_zbuf_stride(void);
 /* Colour-target pixel accesses the GE made in place and through the guest accessors. */
 void ge_fb_access_counts(unsigned long long *direct, unsigned long long *accessor);
 /* Decode the CURRENT texture (ge.tex_addr, tex_w x tex_h) to RGBA8 through the exact
- * sampler path the software rasterizer uses (swizzle + CLUT + format). out must hold
- * tex_w*tex_h words; layout is row-major, r|g<<8|b<<16|a<<24. */
+ * sampler path the software rasterizer uses (swizzle + CLUT + format). A side declared above
+ * GE_TEX_FETCH_MAX decodes that many texels (ge_tex_fetch_size). out must hold that many words
+ * a side; layout is row-major, r|g<<8|b<<16|a<<24. */
 void      ge_decode_tex_rgba(uint32_t *out);
 /* Decode mip level `level` (1-7) of the CURRENT texture the same way: the level's own
  * address, buffer width and size (tex_mip_*), with level 0's format, swizzle and CLUT

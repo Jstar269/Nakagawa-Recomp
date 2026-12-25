@@ -649,6 +649,249 @@ static void test_ge_mip_use_trace_routes(void) {
            "the GE mip: line was not printed exactly once");
 }
 
+/* ---- Projected texture coordinates (#5673) ----
+ *
+ * Texture map mode 1 gives s, t and q from a matrix. Each case draws a quad of two triangles whose
+ * q changes along x, over a 256 x 8 texture whose texel holds its own u and v, and checks every
+ * pixel against s / q and t / q worked out at that pixel's centre; where q is zero or below, the
+ * PSP takes the last texel (the public pspautotests recording gpu/texmtx/negq). The same formula
+ * is checked across a line and at points. Every vertex lands on the 1/16 pixel grid. */
+#define PRJ_LIST  0x08116000u
+#define PRJ_VERTS 0x08118000u
+#define PRJ_TEX   0x08320000u
+#define PRJ_FB    0x04150000u
+#define PRJ_TW    256u
+#define PRJ_TH    8u
+#define PRJ_ROWS  16u
+#define PRJ_NONE  0xFF00FF00u   /* the target before the draw: no texel has a green of 255 */
+
+typedef struct {
+    const char *name;
+    float s1, s0, q1, q0;     /* s = s1 * x + s0, q = q1 * x + q0, t = 1/2 + y/2 */
+    float w1;                 /* clip w = 1 + w1 * (x + 1) */
+    float near_x;             /* pixels whose x lies below this are cut by the near plane */
+    uint32_t type;            /* 4 a strip of two triangles, 1 a line, 0 points */
+    uint32_t wrap;            /* TEXWRAP: 0x101 clamps both axes */
+} ProjCase;
+
+static void proj_draw(const ProjCase *c) {
+    static const float identity43[12] = { 1, 0, 0, 0, 1, 0, 0, 0, 1, 0, 0, 0 };
+    const float tgen[12] = { c->s1, 0, c->q1,  0, 0.5f, 0,  0, 0, 0,  c->s0, 0.5f, c->q0 };
+    /* w = 1 + w1 + w1 x; z puts the near plane (z + w = 0) at near_x. */
+    const float cz = c->near_x > -1.0f ? -(1.0f + c->w1 + c->w1 * c->near_x) : 0.0f;
+    const float proj[16] = { 1, 0, 0, c->w1,  0, 1, 0, 0,  0, 0, 0, 0,  0, 0, cz, 1.0f + c->w1 };
+    const unsigned count = c->type == 0u ? 9u : c->type == 1u ? 2u : 4u;
+    for (unsigned i = 0; i < count; i++) {
+        float v[3] = { (i & 1u) ? 1.0f : -1.0f, (i & 2u) ? 1.0f : -1.0f, 0.0f };
+        if (c->type == 0u) v[0] = -0.875f + 0.21f * (float)i;
+        if (c->type != 4u) v[1] = 0.0625f;
+        memcpy(SR_HOST(PRJ_VERTS + i * 12u), v, sizeof v);
+    }
+    for (uint32_t i = 0; i < 256u * PRJ_ROWS; i++) MEM_W32(PRJ_FB + i * 4u, PRJ_NONE);
+    s_pc = PRJ_LIST;
+    W(0x10, 0x080000); W(0x13, 0);
+    W(0x9C, PRJ_FB & 0xFFFFFFu); W(0x9D, ((PRJ_FB >> 8) & 0xFF0000u) | 256u);
+    W(0xD2, 3); W(0xD3, 0);
+    W(0xD4, 0); W(0xD5, ((PRJ_ROWS - 1u) << 10) | 255u);
+    W(0xD6, 0); W(0xD7, 0xFFFF);
+    W(0x1C, 1); W(0x1D, 0); W(0x17, 0); W(0x1F, 0);
+    for (uint32_t r = 0x20; r <= 0x28; r++) W(r, 0);
+    W(0xE7, 1); W(0xE8, 0); W(0xE9, 0); W(0x50, 1);
+    W(0x42, f24(128.0f)); W(0x43, f24(8.0f)); W(0x44, f24(100.0f));   /* x -1..1 over columns 0..255 */
+    W(0x45, f24(128.0f)); W(0x46, f24(8.0f)); W(0x47, f24(30000.0f));
+    W(0x4C, 0); W(0x4D, 0);
+    matrix(0x3A, 0x3B, identity43, 12);
+    matrix(0x3C, 0x3D, identity43, 12);
+    matrix(0x3E, 0x3F, proj, 16);
+    matrix(0x40, 0x41, tgen, 12);
+    W(0xA0, PRJ_TEX & 0xFFFFFFu); W(0xA8, ((PRJ_TEX >> 8) & 0xFF0000u) | PRJ_TW);
+    W(0xB8, (3u << 8) | 8u);
+    W(0xC0, 1); W(0xC2, 0); W(0xC3, 3); W(0xC6, 0); W(0xC7, c->wrap); W(0xC8, 0);
+    W(0xC9, 3u | 0x100u); W(0xCB, 0);
+    W(0x54, 0xFFFFFF); W(0x55, 0xFFFFFF); W(0x58, 0xFF);
+    W(0x1E, 1);
+    W(0x12, 3u << 7);                                /* float position, transform mode */
+    prim(c->type, count, PRJ_VERTS);
+    W(0x0C, 0);
+    expect(ge_run_list(PRJ_LIST, 0) == 0, c->name, "list did not reach END");
+}
+
+static double proj_texel(double num, double q, uint32_t size, uint32_t clamped) {
+    double f = num / q * (double)size;
+    if (!clamped) f -= floor(f / (double)size) * (double)size;
+    return f < 0.0 ? 0.0 : f > (double)size - 0.5 ? (double)size - 0.5 : f;
+}
+
+/* Whether `got` is the texel that holds coordinate `f`, or the next one within rounding of it. */
+static int proj_texel_is(uint32_t got, double f) {
+    return got == (uint32_t)floor(f - 0.005 < 0.0 ? 0.0 : f - 0.005) || got == (uint32_t)floor(f + 0.005);
+}
+
+static void test_ge_projected_texture(void) {
+    static const ProjCase cases[] = {
+        { "projected_texture[in-front]", 0.5f, 0.5f, 1.0f, 1.5f, 0.0f, -2.0f, 4u, 0x101u },
+        { "projected_texture[repeat]", 3.0f, 0.5f, 1.0f, 1.5f, 0.0f, -2.0f, 4u, 0u },
+        { "projected_texture[crossing]", 0.125f, 0.125f, 1.0f, 0.25f, 0.0f, -2.0f, 4u, 0x101u },
+        { "projected_texture[crossing, repeat]", 0.125f, 0.125f, -1.0f, 0.25f, 0.0f, -2.0f, 4u, 0u },
+        { "projected_texture[behind]", 0.5f, 0.5f, 1.0f, -2.0f, 0.0f, -2.0f, 4u, 0x101u },
+        { "projected_texture[perspective]", 0.5f, 0.5f, 1.0f, 1.5f, 0.5f, -2.0f, 4u, 0x101u },
+        { "projected_texture[perspective, crossing]", 0.125f, 0.125f, 1.0f, 0.25f, 0.5f, -2.0f, 4u, 0x101u },
+        { "projected_texture[near plane]", 0.5f, 0.5f, 1.0f, 1.5f, 0.5f, -1.0f / 3.0f, 4u, 0x101u },
+        { "projected_texture[parallel]", 0.5f, 0.5f, 0.0f, 2.0f, 0.5f, -2.0f, 4u, 0x101u },
+        { "projected_texture[line]", 0.5f, 0.5f, 1.0f, 1.5f, 0.0f, -2.0f, 1u, 0x101u },
+        { "projected_texture[line, crossing]", 0.125f, 0.125f, 1.0f, 0.25f, 0.5f, -2.0f, 1u, 0x101u },
+        { "projected_texture[points]", 0.125f, 0.125f, 1.0f, 0.25f, 0.0f, -2.0f, 0u, 0x101u },
+    };
+    for (uint32_t v = 0; v < PRJ_TH; v++)
+        for (uint32_t u = 0; u < PRJ_TW; u++)
+            MEM_W32(PRJ_TEX + (v * PRJ_TW + u) * 4u, 0xFF000000u | u | (v << 8));
+    for (size_t k = 0; k < sizeof cases / sizeof cases[0]; k++) {
+        const ProjCase *c = &cases[k];
+        proj_draw(c);
+        unsigned drawn = 0, wrong = 0, behind = 0;
+        char what[200] = "";
+        for (uint32_t y = 0; y < PRJ_ROWS; y++)
+            for (uint32_t px = 0; px < 256u; px++) {
+                const uint32_t got = MEM_R32(PRJ_FB + (y * 256u + px) * 4u);
+                /* The pixel's centre in clip space over w, and the x and y it came from; a point
+                 * samples its own vertex. */
+                double n = ((double)px + 0.5 - 128.0) / 128.0, m = ((double)y + 0.5 - 8.0) / 8.0;
+                if (c->type != 4u) m = 0.0625;
+                double x = n * (1.0 + c->w1) / (1.0 - n * c->w1);
+                if (c->type == 0u) x = -0.875 + 0.21 * floor((x + 0.875) / 0.21 + 0.5);
+                const double w = 1.0 + c->w1 + c->w1 * x, yy = c->type == 4u ? m * w : m;
+                if (got == PRJ_NONE) {
+                    if (c->type == 4u && x > (c->near_x > -1.0f ? c->near_x : -1.0f) + 0.02 && x < 0.98 &&
+                        fabs(yy) < 0.98 && !wrong++)
+                        snprintf(what, sizeof what, "pixel (%u,%u) was not drawn", (unsigned)px, (unsigned)y);
+                    continue;
+                }
+                drawn++;
+                const double q = c->q1 * x + c->q0;
+                if (fabs(q) < 0.004) continue;       /* q = 0 passes through this pixel */
+                double u = 255.5, v = 7.5;           /* behind the projection: the last texel */
+                if (q > 0.0) {
+                    u = proj_texel(c->s1 * x + c->s0, q, PRJ_TW, c->wrap & 1u);
+                    v = proj_texel(0.5 * yy + 0.5, q, PRJ_TH, (c->wrap >> 8) & 1u);
+                } else {
+                    behind++;
+                }
+                if ((!proj_texel_is(got & 0xFFu, u) || !proj_texel_is((got >> 8) & 0xFFu, v)) && !wrong++)
+                    snprintf(what, sizeof what, "pixel (%u,%u) shows texel (%u,%u), s/q and t/q there give (%.2f,%.2f)",
+                             (unsigned)px, (unsigned)y, (unsigned)(got & 0xFFu), (unsigned)((got >> 8) & 0xFFu), u, v);
+            }
+        char all[256];
+        snprintf(all, sizeof all, "%u of %u pixels wrong, the first: %s", wrong, drawn, what);
+        expect(wrong == 0u, c->name, all);
+        expect(drawn >= (c->type == 0u ? 9u : c->type == 1u ? 120u : 900u), c->name, "too little drawn to compare");
+        if (c->q0 < c->q1 || c->q1 < 0.0f) expect(behind > 0u, c->name, "no pixel behind the projection");
+    }
+    /* A matrix whose q row gives 0 for every vertex keeps q = 1, as before #5673 (unmeasured). */
+    const ProjCase flat = { "projected_texture[no q row]", 0.5f, 0.5f, 0.0f, 0.0f, 0.0f, -2.0f, 4u, 0x101u };
+    proj_draw(&flat);
+    const uint32_t mid = MEM_R32(PRJ_FB + (8u * 256u + 128u) * 4u);
+    expect((mid & 0xFFu) == 128u, flat.name, "a matrix that leaves q at 0 does not sample s itself");
+    printf("PROJECTED_TEXTURE cases=%u\n", (unsigned)(sizeof cases / sizeof cases[0]) + 1u);
+}
+
+/* ---- Textures declared larger than 512 (#5675) ----
+ *
+ * The coordinates follow the size TEXSIZE declares, but the GE reads 512 texels a side: a clamped
+ * axis repeats texel 511 past it (the public pspautotests recording gpu/textures/size) and a
+ * repeating one takes the index modulo 512. The texture's rows and columns past 511 hold a colour
+ * no pixel may show. */
+#define TSZ_LIST  0x08116000u
+#define TSZ_VERTS 0x08118000u
+#define TSZ_TEX   0x08800000u
+#define TSZ_FB    0x04150000u
+#define TSZ_STRAY 0xFFFF00FFu
+
+static void test_ge_texture_declared_size(void) {
+    static const struct {
+        const char *name;
+        uint32_t wlog2, hlog2, wrap;
+        int along_v, xform;       /* the coordinate that runs over the declared size; transform mode */
+        uint32_t filter;
+    } cases[] = {
+        { "declared_size[1024x1 clamp]", 10u, 0u, 0x101u, 0, 0, 0u },
+        { "declared_size[1024x1 clamp, linear]", 10u, 0u, 0x101u, 0, 0, 0x101u },
+        { "declared_size[1024x1 repeat]", 10u, 0u, 0u, 0, 0, 0u },
+        { "declared_size[1x1024 clamp]", 0u, 10u, 0x101u, 1, 0, 0u },
+        { "declared_size[1x1024 repeat]", 0u, 10u, 0u, 1, 0, 0u },
+        { "declared_size[32768x1 clamp]", 15u, 0u, 0x101u, 0, 0, 0u },
+        { "declared_size[1024x1 clamp, transform]", 10u, 0u, 0x101u, 0, 1, 0u },
+        { "declared_size[512x1 clamp]", 9u, 0u, 0x101u, 0, 0, 0u },
+    };
+    static const float identity43[12] = { 1, 0, 0, 0, 1, 0, 0, 0, 1, 0, 0, 0 };
+    static const float identity44[16] = { 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1 };
+    for (size_t k = 0; k < sizeof cases / sizeof cases[0]; k++) {
+        const uint32_t w = 1u << cases[k].wlog2, h = 1u << cases[k].hlog2;
+        const uint32_t bufw = w < 4u ? 4u : w > 1024u ? 1024u : w;
+        const uint32_t rows = h > 1024u ? 1024u : h, size = cases[k].along_v ? h : w;
+        for (uint32_t y = 0; y < rows; y++)
+            for (uint32_t x = 0; x < bufw; x++) {
+                const uint32_t i = cases[k].along_v ? y : x;
+                MEM_W32(TSZ_TEX + (y * bufw + x) * 4u, i > 511u ? TSZ_STRAY : 0xFF000000u | (i & 0xFFu) | ((i >> 8) << 8));
+            }
+        for (uint32_t i = 0; i < 256u * 2u; i++) MEM_W32(TSZ_FB + i * 4u, 0u);
+        const float s1 = cases[k].xform ? 1.0f : (float)size;
+        const float x0 = cases[k].xform ? -1.0f : 0.0f, x1 = cases[k].xform ? 1.0f : 256.0f;
+        const float y0 = cases[k].xform ? -1.0f : 0.0f, y1 = cases[k].xform ? 1.0f : 2.0f;
+        for (unsigned i = 0; i < 4u; i++) {
+            const float a = (i & 1u) ? s1 : 0.0f;
+            const float v[5] = { cases[k].along_v ? 0.0f : a, cases[k].along_v ? a : 0.0f,
+                                 (i & 1u) ? x1 : x0, (i & 2u) ? y1 : y0, 0.0f };
+            memcpy(SR_HOST(TSZ_VERTS + i * 20u), v, sizeof v);
+        }
+        s_pc = TSZ_LIST;
+        W(0x10, 0x080000); W(0x13, 0);
+        W(0x9C, TSZ_FB & 0xFFFFFFu); W(0x9D, ((TSZ_FB >> 8) & 0xFF0000u) | 256u);
+        W(0xD2, 3); W(0xD3, 0);
+        W(0xD4, 0); W(0xD5, (1u << 10) | 255u);
+        W(0xD6, 0); W(0xD7, 0xFFFF);
+        W(0x1C, 1); W(0x1D, 0); W(0x17, 0); W(0x1F, 0);
+        for (uint32_t r = 0x20; r <= 0x28; r++) W(r, 0);
+        W(0xE7, 1); W(0xE8, 0); W(0xE9, 0); W(0x50, 1);
+        W(0x42, f24(128.0f)); W(0x43, f24(1.0f)); W(0x44, f24(100.0f));
+        W(0x45, f24(128.0f)); W(0x46, f24(1.0f)); W(0x47, f24(30000.0f));
+        W(0x4C, 0); W(0x4D, 0);
+        matrix(0x3A, 0x3B, identity43, 12);
+        matrix(0x3C, 0x3D, identity43, 12);
+        matrix(0x3E, 0x3F, identity44, 16);
+        W(0x48, f24(1.0f)); W(0x49, f24(1.0f)); W(0x4A, 0); W(0x4B, 0);
+        W(0xA0, TSZ_TEX & 0xFFFFFFu); W(0xA8, ((TSZ_TEX >> 8) & 0xFF0000u) | bufw);
+        W(0xB8, (cases[k].hlog2 << 8) | cases[k].wlog2);
+        W(0xC0, 0); W(0xC2, 0); W(0xC3, 3); W(0xC6, cases[k].filter); W(0xC7, cases[k].wrap); W(0xC8, 0);
+        W(0xC9, 3u | 0x100u); W(0xCB, 0);
+        W(0x1E, 1);
+        W(0x12, 3u | (3u << 7) | (cases[k].xform ? 0u : 1u << 23));
+        prim(4u, 4u, TSZ_VERTS);
+        W(0x0C, 0);
+        expect(ge_run_list(TSZ_LIST, 0) == 0, cases[k].name, "list did not reach END");
+        unsigned wrong = 0;
+        char what[160] = "";
+        for (uint32_t px = 0; px < 256u; px++) {
+            const uint32_t got = MEM_R32(TSZ_FB + px * 4u) & 0xFFFFFFu;   /* alpha keeps the stencil */
+            /* Texel floor(u); linear: the tap floor(u - 0.5) and, at a step of 2, half the next one. */
+            const double u = ((double)px + 0.5) * (double)size / 256.0;
+            const int clamped = cases[k].wrap != 0u;
+            int texel = (int)floor(cases[k].filter ? u - 0.5 : u), next = texel + 1;
+            texel = clamped ? (texel > 511 ? 511 : texel) : texel & 511;
+            next = clamped ? (next > 511 ? 511 : next) : next & 511;
+            int r = texel & 0xFF, g = texel >> 8;
+            if (cases[k].filter) { r = (r + (next & 0xFF)) / 2; g = (g + (next >> 8)) / 2; }
+            const uint32_t want = (uint32_t)r | ((uint32_t)g << 8);
+            if (got != want && !wrong++)
+                snprintf(what, sizeof what, "pixel %u shows %06x, texel %d is %06x", (unsigned)px, (unsigned)got,
+                         texel, (unsigned)want);
+        }
+        char all[200];
+        snprintf(all, sizeof all, "%u of 256 pixels wrong, the first: %s", wrong, what);
+        expect(wrong == 0u, cases[k].name, all);
+    }
+    printf("TEXTURE_DECLARED_SIZE cases=%u\n", (unsigned)(sizeof cases / sizeof cases[0]));
+}
+
 static void test_ge_texture_mip_levels(void) {
     enum { RED = 0, GREEN = 1, BLUE = 2 };
     static const struct {
@@ -5051,7 +5294,8 @@ static void vc_state(void) {
     static const float perspective[16] = {
         1, 0, 0, 0,  0, 1, 0, 0,  0, 0, -101.0f / 99.0f, -1,  0, 0, -200.0f / 99.0f, 0,
     };
-    static const float tgen[12] = { 0.31f, 0.05f, 0, -0.04f, 0.27f, 0, 0.11f, 0.09f, 1, 0.5f, 0.25f, 0 };
+    /* q = -z, above 0 for the vertices drawn: below it every pixel shows one texel (#5673). */
+    static const float tgen[12] = { 0.31f, 0.05f, 0, -0.04f, 0.27f, 0, 0.11f, 0.09f, -1, 0.5f, 0.25f, 0 };
     static const float bones[24] = {
         1, 0, 0,  0, 1, 0,  0, 0, 1,  0, 0, 0,
         0.9f, 0.2f, 0,  -0.2f, 0.9f, 0,  0, 0, 1,  0.1f, -0.05f, 0.2f,
@@ -5436,7 +5680,7 @@ static void vc_change_bones(void) {
     matrix(0x2A, 0x2B, bones, 24);
 }
 static void vc_change_texgen(void) {
-    static const float tgen[12] = { -0.2f, 0.4f, 0, 0.3f, 0.1f, 0, 0.05f, -0.2f, 1, 0.1f, 0.6f, 0 };
+    static const float tgen[12] = { -0.2f, 0.4f, 0, 0.3f, 0.1f, 0, 0.05f, -0.2f, -1, 0.1f, 0.6f, 0 };
     matrix(0x40, 0x41, tgen, 12);
 }
 static void vc_change_viewport(void) { W(0x42, f24(48.0f)); W(0x43, f24(-52.0f)); }
@@ -6205,6 +6449,8 @@ int main(int argc, char **argv) {
     g_mem = arena + 0x08000000u;
     test_vram_mirror_cpu_stores();
     test_ge_zbuf_span_bounds_cache();
+    test_ge_projected_texture();
+    test_ge_texture_declared_size();
     test_ge_texture_mip_levels();
     test_ge_mip_use_trace_routes();
     test_ge_matrix_cursors();

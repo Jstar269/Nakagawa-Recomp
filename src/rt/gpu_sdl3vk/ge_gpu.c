@@ -1084,6 +1084,7 @@ unsigned long s_cnt_present_gpu = 0;
  * Unused by the recomp/runtime; kept available for downstream tools/diffing. */
 unsigned long sr_submit_count(void) { return s_cnt_submit; }
 static unsigned long s_cnt_present_cpu = 0, s_cnt_rtt = 0, s_cnt_rtt_direct = 0;
+static unsigned long s_cnt_rtt_span = 0;     /* textures decoded for texels below a target's rows (#3311) */
 /* One count over every target image change and depth write, so a texture read whose address lies
  * in both a colour target and a depth buffer can tell which was written last (depth_containing). */
 static uint64_t s_write_seq = 0;
@@ -2127,7 +2128,7 @@ static int texture_rows_held(void) {
     const Target *src = target_containing(off);
     if (!src || !src->gpu_valid || tgt_rows(src) >= FB_H) return 1;
     const uint32_t bpp = src->fmt == 3u ? 4u : 2u;
-    return (off - src->fba) / bpp / src->stride + (uint32_t)s_ge->tex_h <= tgt_rows(src);
+    return (off - src->fba) / bpp / src->stride + (uint32_t)ge_tex_fetch_size(s_ge->tex_h) <= tgt_rows(src);
 }
 
 /* Guest memory keeps the top-left device pixel of each scale x scale cell, so a readback takes
@@ -3898,7 +3899,7 @@ static void stats_emit(int final) {
     if (!final && now - last_ms < 5000) return;
     last_ms = now;
     fprintf(stderr, "GEGPU stats: submits=%lu batches=%llu verts=%llu avg_batches=%.2f "
-            "tris=%lu spr=%lu lines=%lu points=%lu point_splits=%llu nonfinite=%lu tnl[prims=%lu tris=%lu] rtt=%lu snap=%lu "
+            "tris=%lu spr=%lu lines=%lu points=%lu point_splits=%llu nonfinite=%lu tnl[prims=%lu tris=%lu] rtt=%lu rtt_span=%lu snap=%lu "
             "present[gpu=%lu cpu=%lu] upload=%lu readback=%lu texup=%lu dirty=%lu xferblit=%lu "
             "targets[made=%lu rekeyed=%lu] pipes=%d texs=%d "
             "shadow[invalidations=%llu checks=%llu hits=%llu misses=%llu bytes=%llu avoided=%llu required=%llu] "
@@ -3906,7 +3907,7 @@ static void stats_emit(int final) {
             s_cnt_submit, (unsigned long long)s_cnt_batches, (unsigned long long)s_cnt_verts,
             s_cnt_submit ? (double)s_cnt_batches / (double)s_cnt_submit : 0.0,
             s_cnt_tri, s_cnt_spr, s_cnt_line, s_cnt_point, s_cnt_point_splits, s_cnt_nonfinite, s_cnt_tnl_prims, s_cnt_tnl_tris,
-            s_cnt_rtt, s_cnt_snap,
+            s_cnt_rtt, s_cnt_rtt_span, s_cnt_snap,
             s_cnt_present_gpu, s_cnt_present_cpu, s_cnt_upload, s_cnt_readback, s_cnt_texup,
             s_cnt_dirty, s_cnt_xferblit, s_cnt_target_made, s_cnt_target_rekeyed, s_pipe_n, s_tex_n,
             (unsigned long long)s_cnt_tex_invalidations,
@@ -5270,7 +5271,8 @@ static int begin_target(void) {
 
 /* ---- texture cache (RAM textures, decoded by ge.c's reference sampler) ------------------- */
 
-/* Source bytes of one texture level (level 0, or a mip level: same format and swizzle). */
+/* Source bytes of one texture level (level 0, or a mip level: same format and swizzle) of the
+ * declared size tw x th, of which the GE reads at most 512 x 512 texels (ge_tex_fetch_size). */
 static uint32_t tex_span_size(uint32_t bufw, int tw, int th) {
     uint32_t bpp_num;
     switch (s_ge->tex_fmt) {
@@ -5280,8 +5282,8 @@ static uint32_t tex_span_size(uint32_t bufw, int tw, int th) {
         default: bpp_num = 16; break;
     }
     uint32_t stride = bufw ? bufw : (uint32_t)tw;
-    uint32_t w = tw > 0 ? (uint32_t)tw : 1u;
-    uint32_t h = th > 0 ? (uint32_t)th : 1u;
+    uint32_t w = tw > 0 ? (uint32_t)ge_tex_fetch_size(tw) : 1u;
+    uint32_t h = th > 0 ? (uint32_t)ge_tex_fetch_size(th) : 1u;
     uint64_t bytes;
     if (s_ge->tex_fmt >= 8 && s_ge->tex_fmt <= 10) {
         uint32_t blocks_per_row = stride / 4u ? stride / 4u : 1u;
@@ -6326,7 +6328,9 @@ static uint32_t log2_pow2(uint32_t v) {
 static int tex_mip_chain_supported(void) {
     const GeState *g = s_ge;
     if (!g->tex_enable || g->clear || !g->tex_addr || !ge_tex_mip_active(g)) return 1;
-    if (g->tex_w <= 0 || g->tex_h <= 0 || g->tex_w > 512 || g->tex_h > 512) return 1;
+    if (g->tex_w <= 0 || g->tex_h <= 0) return 1;
+    /* The image holds level 0's first 512 texels a side (ge_tex_fetch_size): no halving chain. */
+    if (g->tex_w > GE_TEX_FETCH_MAX || g->tex_h > GE_TEX_FETCH_MAX) return 0;
     uint32_t wl = log2_pow2((uint32_t)g->tex_w), hl = log2_pow2((uint32_t)g->tex_h);
     if (g->tex_max_level > (wl > hl ? wl : hl)) return 0;
     for (uint32_t level = 1; level <= g->tex_max_level; level++) {
@@ -7817,8 +7821,8 @@ static uint64_t tex_movie_match(uint32_t levels) {
     SrMoviePicture pic;
     const uint32_t at = tex_canonical(s_ge->tex_addr);
     if (!sr_movie_find_pixel(at, s_ge->tex_bufw, s_ge->tex_fmt, &pic, NULL, NULL) &&
-        !sr_movie_find_copy(at, s_ge->tex_bufw, s_ge->tex_fmt, (uint32_t)s_ge->tex_w, (uint32_t)s_ge->tex_h,
-                            &pic))
+        !sr_movie_find_copy(at, s_ge->tex_bufw, s_ge->tex_fmt, (uint32_t)ge_tex_fetch_size(s_ge->tex_w),
+                            (uint32_t)ge_tex_fetch_size(s_ge->tex_h), &pic))
         return 0;
     s_cnt_movie_tex++;
     return pic.seq;
@@ -8003,7 +8007,7 @@ static const char *tex_capture_cached_source(const TexEnt *e) {
     if (!sparse) return NULL; /* Every active byte is covered by the eager VRAM copy. */
     if (vram) return "mixed sparse memory and VRAM mip chain";
     if (!e->shadow || e->shadow_gen != e->gen) return "missing current resident source";
-    if (e->addr != s_ge->tex_addr || e->w != s_ge->tex_w || e->h != s_ge->tex_h ||
+    if (e->addr != s_ge->tex_addr || e->w != ge_tex_fetch_size(s_ge->tex_w) || e->h != ge_tex_fetch_size(s_ge->tex_h) ||
         e->bufw != s_ge->tex_bufw || e->shadow_fmt != s_ge->tex_fmt ||
         e->shadow_swizzle != s_ge->tex_swizzle)
         return "resident texture layout differs";
@@ -8037,8 +8041,10 @@ static VkDescriptorSet tex_get(void) {
     s_tex_cur = NULL;
     s_hm_scratch = NULL;
     tex_xs_collect();
-    int w = s_ge->tex_w, h = s_ge->tex_h;
-    if (w <= 0 || h <= 0 || w > 512 || h > 512) return s_white_set;
+    /* A side declared above 512 holds its first 512 texels, sampled with the declared size's
+     * coordinates (ge_tex_fetch_size, #5675). */
+    int w = ge_tex_fetch_size(s_ge->tex_w), h = ge_tex_fetch_size(s_ge->tex_h);
+    if (w <= 0 || h <= 0) return s_white_set;
     unsigned filter = tex_filter_variant(s_ge->tex_filter);
     int min_linear = (filter & 2u) != 0, mag_linear = (filter & 1u) != 0;
     int clamp_u = s_ge->tex_wrap & 1, clamp_v = (s_ge->tex_wrap >> 8) & 1;
@@ -8046,7 +8052,7 @@ static VkDescriptorSet tex_get(void) {
                  | ((uint64_t)(uint32_t)w << 36) | ((uint64_t)(uint32_t)h << 46)
                  | ((uint64_t)s_ge->tex_swizzle << 56) | ((uint64_t)filter << 57)
                  | ((uint64_t)(unsigned)clamp_u << 59) | ((uint64_t)(unsigned)clamp_v << 60);
-    key ^= (uint64_t)s_ge->tex_bufw << 16;
+    key ^= (uint64_t)(s_ge->tex_bufw ? s_ge->tex_bufw : (uint32_t)s_ge->tex_w) << 16;   /* the pitch */
     if (s_ge->tex_fmt >= 4 && s_ge->tex_fmt <= 7)
         key ^= clut_hash() | 1;        /* distinct entry per (texture, palette) pair */
     /* Mip levels (#1373): every field that shapes the chain or its sampler is compared
@@ -8522,6 +8528,10 @@ static DepthEnt *depth_containing(uint32_t a) {
 
 static int hook_vram_read(uint32_t addr, uint32_t bytes);
 
+/* 1 while build_state binds a texture whose texels the primitive reads below the rows of the render
+ * target it starts in (tex_bind_span): the whole texture is decoded from guest VRAM. */
+static int s_tex_span;
+
 /* Build pipeline key + push constants for the current GE state. Always succeeds. */
 /* ---- palettes of render targets read as CLUT32 (#3216) -----------------------------------
  * A title may draw into an 8888 target and then sample it as a CLUT32 texture: each texel's four
@@ -8742,8 +8752,8 @@ static void build_state(int persp, int sprite, Batch *b) {
         if (g->tex_func & 0x100)   flags |= F_RGBA;
         if (g->tex_func & 0x10000) flags |= F_DBL;
         if (filter_variant == 0u) flags |= F_NEAREST;
-        b->pc.texsize[0] = (float)g->tex_w;
-        b->pc.texsize[1] = (float)g->tex_h;
+        b->pc.texsize[0] = (float)ge_tex_fetch_size(g->tex_w);
+        b->pc.texsize[1] = (float)ge_tex_fetch_size(g->tex_h);
         /* Automatic or slope level of detail, per fragment in psp.frag (#1373). Such a state
          * always samples a cached chain: a render target bound directly has no levels. */
         if (ge_tex_mip_active(g) && tex_lod_per_fragment(g->tex_level_mode)) {
@@ -8879,7 +8889,7 @@ static void build_state(int persp, int sprite, Batch *b) {
              * It decodes guest VRAM through the view, as ge.c does, once every target's pixels the
              * view can reach are there. */
             const int view_read = (g->tex_addr & 0x00200000u) != 0u;
-            const int plain_read = src->gpu_valid && !depth_read && !view_read && !nortt && !ge_tex_mip_active(g) &&
+            const int plain_read = src->gpu_valid && !depth_read && !view_read && !nortt && !s_tex_span && !ge_tex_mip_active(g) &&
                 !g->tex_swizzle && (g->tex_bufw == src->stride || g->tex_bufw == 0) && (toff % bpp_s) == 0;
             /* An 8888 target read as CLUT32 with nearest filtering both ways (#3216): the same
              * direct bind, with the palette as set 3 (pal_get). A filtered read would blend
@@ -8891,8 +8901,8 @@ static void build_state(int persp, int sprite, Batch *b) {
                 /* The texture's own size and clamp bits (#2052): psp.frag clamps or wraps each texel
                  * index at them, as ge.c does, not at the image's edge. A direct bind never has mip
                  * levels, so these per-fragment LOD lanes are free (F_LODFRAG is off). */
-                b->pc.texenv[3] = (float)g->tex_w;
-                b->pc.fogcol[3] = (float)g->tex_h;
+                b->pc.texenv[3] = (float)ge_tex_fetch_size(g->tex_w);
+                b->pc.fogcol[3] = (float)ge_tex_fetch_size(g->tex_h);
                 b->pc.cfg[1] |= (int32_t)(((g->tex_wrap & 1u) | (((g->tex_wrap >> 8) & 1u) << 1) |
                                            ((g->tex_filter & 1u) << 2) | (((g->tex_filter >> 8) & 1u) << 3)) << 24);
                 s_cnt_rtt_direct++;
@@ -8943,16 +8953,17 @@ static void build_state(int persp, int sprite, Batch *b) {
                 b->pc.texsize[2] = (float)(pix % src->stride);
                 b->pc.texsize[3] = (float)(pix / src->stride);
             } else {
-                /* incompatible stride/format reinterpretation, mip levels or a reordering view:
-                 * VRAM + decoder. A render target is drawn as the GE drew it: never from a scaled
-                 * copy. A depth read commits what a CPU read would (the targets' pixels, then the
-                 * depth). */
+                /* incompatible stride/format reinterpretation, mip levels, a reordering view or
+                 * texels below the target's rows: VRAM + decoder. A render target is drawn as the
+                 * GE drew it: never from a scaled copy. A depth read, and one below the rows, where
+                 * another target or a depth buffer may lie, commit what a CPU read would (the
+                 * targets' pixels, then the depth). */
                 uint32_t off = vram_off(g->tex_addr), span = tex_span_size(g->tex_bufw, g->tex_w, g->tex_h);
                 if (view_read) vram_view_envelope(off, span, &off, &span);
-                if (depth_read) {
+                if (depth_read || s_tex_span) {
                     if (!hook_vram_read(0x04000000u + off, span))
-                        fprintf(stderr, "gegpu: a depth read at 0x%06x could not commit the depth to guest "
-                                "VRAM: it decodes what guest VRAM holds\n", vram_off(g->tex_addr));
+                        fprintf(stderr, "gegpu: a texture read at 0x%06x could not commit the GPU's pixels or depth to "
+                                "guest VRAM: it decodes what guest VRAM holds\n", vram_off(g->tex_addr));
                 } else if (view_read) {
                     for (int i = 0; i < MAX_TGT; i++)
                         if (s_tgts[i].used && s_tgts[i].gpu_valid) (void)target_readback_span(&s_tgts[i], off, span);
@@ -9856,9 +9867,10 @@ static void wing_drop(int cause) {
 
 /* The state of a wing primitive: the one its own draw used, with the canvas columns for the
  * scissor's and the scissor's rows. A state this backend would hand to the software
- * rasterizer is dropped here instead, with no flush or readback: the wings lack that draw. */
-static int wing_state(int persp, int sprite, int soft_ctest, Batch *b) {
-    const int reason = soft_ctest ? GEGPU_FALLBACK_COLOR_TEST : gpu_state_unsupported_reason();
+ * rasterizer, or a primitive it would (`forced`, a GEGPU_FALLBACK_* reason or -1), is dropped here
+ * instead, with no flush or readback: the wings lack that draw. */
+static int wing_state(int persp, int sprite, int forced, Batch *b) {
+    const int reason = forced >= 0 ? forced : gpu_state_unsupported_reason();
     if (reason >= 0) { wing_drop(reason); return 0; }
     state_get(persp, sprite, b);
     if (!begin_target()) { wing_drop(-1); return 0; }
@@ -9873,12 +9885,164 @@ static int wing_state(int persp, int sprite, int soft_ctest, Batch *b) {
     return 1;
 }
 
+/* ---- texels below a render target's rows (#3311) --------------------------------------------
+ * The GE has no buffer height, so a texture that starts in a render target may declare rows past the
+ * 272 (FB_H) the target's image holds: Dead or Alive Paradise reads a 512 x 512 texture at one 5551
+ * frame buffer, whose rows 272 to 511 are the other's first. ge.c reads guest VRAM there; the image
+ * bound directly clamps to its last row. Many titles declare 512 rows and read only the 272 they
+ * drew, so each primitive is judged by the coordinates its pixel centres sample: one that stays on
+ * the target's rows keeps the direct bind, and one that reads below them gets the whole texture
+ * decoded from guest VRAM (at 1x), after the pixels and depth the GPU holds there are written
+ * back. */
+
+/* Whether batch `b` binds a render target directly and texel rows `lo` to `hi` (the coordinates at a
+ * primitive's first and last pixel centres) reach a row the target does not hold, once clamped or
+ * repeated at the texture's height as ge.c does. */
+static int tex_reads_below(const Batch *b, double lo, double hi) {
+    if (!b->tsrc && !b->tsnap) return 0;
+    const int h = ge_tex_fetch_size(s_ge->tex_h), rows = (int)FB_H - (int)b->pc.texsize[3];
+    if (h <= rows || !isfinite(lo) || !isfinite(hi) || !(lo <= hi)) return 0;
+    double first = floor(lo), last = floor(hi);
+    if (s_ge->tex_filter & 0x101u) {   /* the second tap, unless its weight truncates to 0 */
+        first = floor(lo - 0.5);
+        last = floor(hi - 0.5);
+        if (hi - 0.5 - last >= 1.0 / 16.0) last += 1.0;
+    }
+    if ((s_ge->tex_wrap >> 8) & 1u) return last >= (double)rows;
+    return first - (double)h * floor(first / (double)h) + (last - first) >= (double)rows;
+}
+
+/* The v coordinates a triangle's covered pixel centres can sample: v / rw is monotone along every
+ * line where rw > 0, so it lies between its values at the vertices, and between those at the corners
+ * of the box of pixel centres the triangle and the scissor allow. Empty (lo > hi) for no pixel. */
+static void tri_v_range(const GeVtx *A, const GeVtx *B, const GeVtx *C, const Batch *b, double *lo, double *hi) {
+    const GeVtx *p[3] = { A, B, C };
+    double x[3], y[3], c0 = HUGE_VAL, c1 = -HUGE_VAL;
+    double bx0 = HUGE_VAL, bx1 = -HUGE_VAL, by0 = HUGE_VAL, by1 = -HUGE_VAL;
+    *lo = HUGE_VAL; *hi = -HUGE_VAL;
+    for (int i = 0; i < 3; i++) {
+        x[i] = snap16(p[i]->x); y[i] = snap16(p[i]->y);
+        bx0 = fmin(bx0, x[i]); bx1 = fmax(bx1, x[i]);
+        by0 = fmin(by0, y[i]); by1 = fmax(by1, y[i]);
+        const double v = (double)p[i]->v / (p[i]->rw != 0.0f ? (double)p[i]->rw : 1.0);
+        *lo = fmin(*lo, v); *hi = fmax(*hi, v);
+    }
+    const double det = (x[1] - x[0]) * (y[2] - y[0]) - (x[2] - x[0]) * (y[1] - y[0]);
+    bx0 = fmax(ceil(bx0 - 0.5), b->sx) + 0.5; bx1 = fmin(floor(bx1 - 0.5), b->sx + b->sw - 1) + 0.5;
+    by0 = fmax(ceil(by0 - 0.5), b->sy) + 0.5; by1 = fmin(floor(by1 - 0.5), b->sy + b->sh - 1) + 0.5;
+    if (det == 0.0 || bx0 > bx1 || by0 > by1) { *lo = 1.0; *hi = 0.0; return; }
+    for (int k = 0; k < 4; k++) {
+        const double ex = ((k & 1) ? bx1 : bx0) - x[0], ey = ((k & 2) ? by1 : by0) - y[0];
+        const double w1 = (ex * (y[2] - y[0]) - (x[2] - x[0]) * ey) / det;
+        const double w2 = ((x[1] - x[0]) * ey - ex * (y[1] - y[0])) / det;
+        const double q = A->rw + w1 * ((double)B->rw - A->rw) + w2 * ((double)C->rw - A->rw);
+        const double v = A->v + w1 * ((double)B->v - A->v) + w2 * ((double)C->v - A->v);
+        if (!(q > 0.0)) return;   /* past the horizon: the vertices' range stands */
+        c0 = fmin(c0, v / q); c1 = fmax(c1, v / q);
+    }
+    *lo = fmax(*lo, c0); *hi = fmin(*hi, c1);
+}
+
+static int line_tex_reads_own_fb(void);
+
+/* Bind the whole texture, rows below the render target included, to `b`, the state of a primitive
+ * that reads them (tex_reads_below): the scissor and culling of `b` stay. The primitives of one PRIM
+ * share the bind, as they share s_tri_state. Returns -1, or GEGPU_FALLBACK_TEXTURE when ge.c has to
+ * draw the primitive: the texture overlaps the colour target or the depth buffer it writes, whose
+ * bytes its own PRIM may change between two reads, or it runs past the end of VRAM. */
+static int tex_bind_span(int persp, int sprite, Batch *b) {
+    static struct {
+        int valid, persp, sprite;
+        uint32_t serial, flushgen;
+        const Target *target;
+        Batch batch;
+    } last;
+    const uint64_t t0 = vram_off(s_ge->tex_addr), t1 = t0 + tex_source_size();
+    if (t1 > GEGPU_VRAM_BYTES || line_tex_reads_own_fb()) return GEGPU_FALLBACK_TEXTURE;
+    if (s_ge->ztest_enable && !s_ge->zwrite_disable) {
+        /* The GE stores a depth value inside the 16 KiB block of its linear address. */
+        const uint64_t zs = s_ge->zbw ? s_ge->zbw : s_ge->fbw ? s_ge->fbw : 512u;
+        const uint64_t z0 = vram_off(s_ge->zbp) & ~(uint64_t)0x3FFFu;
+        const uint64_t z1 = (vram_off(s_ge->zbp) + zs * FB_H * 2u + 0x3FFFu) & ~(uint64_t)0x3FFFu;
+        if (t0 < z1 && z0 < t1) return GEGPU_FALLBACK_TEXTURE;
+    }
+    const Batch was = *b;
+    if (last.valid && last.persp == persp && last.sprite == sprite && s_cur && last.target == s_cur &&
+        last.serial == ge_state_serial() && last.flushgen == s_flushgen) {
+        *b = last.batch;
+    } else {
+        last.valid = 0;
+        s_tri_state.valid = 0;   /* the readback may move the target its batch samples to another layout */
+        s_tex_span = 1;
+        s_tmpl_ok = 0;
+        state_get(persp, sprite, b);
+        s_tmpl_ok = 0;
+        s_tex_span = 0;
+        if (!begin_target()) return GEGPU_FALLBACK_TEXTURE;
+        s_cnt_rtt_span++;
+        last.valid = 1;
+        last.persp = persp;
+        last.sprite = sprite;
+        last.serial = ge_state_serial();
+        last.flushgen = s_flushgen;
+        last.target = s_cur;
+        last.batch = *b;
+    }
+    b->sx = was.sx; b->sy = was.sy; b->sw = was.sw; b->sh = was.sh;
+    b->key.cull = was.key.cull;
+    b->key.tnl = was.key.tnl;
+    return -1;
+}
+
+/* tex_bind_span for a primitive whose pixel centres sample v from `lo` to `hi`, when it reads below
+ * the target's rows. Returns the hook's result when the GPU does not draw it (ge.c does, or a wing
+ * canvas drops it), else -1. */
+static int tex_span_hook(int persp, int sprite, double lo, double hi, Batch *b) {
+    if (!tex_reads_below(b, lo, hi)) return -1;
+    const int reason = tex_bind_span(persp, sprite, b);
+    if (reason < 0) return -1;
+    if (s_wing_dst) { wing_drop(reason); return 1; }
+    s_tri_state.valid = 0;
+    return fallback_hook_result(software_fallback_begin_counted(reason, -1, 1));
+}
+
 /* nk_smart2d_triangle on a screen-space triangle: its texels map one to one onto pixel centres. */
 static int tri_onetoone(const GeVtx *A, const GeVtx *B, const GeVtx *C) {
     const float x[3] = { A->x, B->x, C->x }, y[3] = { A->y, B->y, C->y };
     const float u[3] = { A->u, B->u, C->u }, v[3] = { A->v, B->v, C->v };
-    const float rw[3] = { A->rw, B->rw, C->rw };
+    const float rw[3] = { A->proj ? A->rq : A->rw, B->proj ? B->rq : B->rw, C->proj ? C->rq : C->rw };
     return nk_smart2d_triangle(x, y, u, v, rw);
+}
+
+/* A projected texture coordinate (GeVtx.proj, texture map mode 1, #5673). psp.frag divides the
+ * interpolated u and v by the interpolated v_rw at each pixel and reads v_rw nowhere else than for
+ * the texture, so q over w in its place gives ge.c's per-pixel division: `in` is replaced by `out`
+ * with rw = rq. Behind the projection, where q <= 0, ge.c takes the texture's last texel: a
+ * triangle all behind it gets that coordinate at its vertices, and one that q = 0 crosses stays on
+ * ge.c, as does a slope level of detail, which reads 1/w (tex_detail16) and not q/w. Returns the
+ * GEGPU_FALLBACK_* reason of a triangle ge.c draws, or -1. */
+static int tri_project(const GeVtx *in[3], GeVtx out[3]) {
+    int front = 0, behind = 0, plain = 1;
+    for (int i = 0; i < 3; i++) {
+        if (in[i]->rq > 0.0f) front++;
+        else behind++;
+        plain = plain && in[i]->rq == in[i]->rw;
+    }
+    if (plain) return -1;
+    if (front && behind) return GEGPU_FALLBACK_TEXTURE;
+    if (ge_tex_mip_active(s_ge) && s_ge->tex_level_mode == 2u) return GEGPU_FALLBACK_TEXTURE;
+    for (int i = 0; i < 3; i++) {
+        out[i] = *in[i];
+        out[i].proj = 0;
+        if (front) {
+            out[i].rw = in[i]->rq;
+        } else {
+            ge_tex_divide(1, in[i]->rq, s_ge->tex_w, s_ge->tex_h, &out[i].u, &out[i].v);
+            out[i].rw = 1.0f;
+        }
+        in[i] = &out[i];
+    }
+    return -1;
 }
 
 static int hook_tri(const GeVtx *A, const GeVtx *B, const GeVtx *C, int persp) {
@@ -9886,6 +10050,13 @@ static int hook_tri(const GeVtx *A, const GeVtx *B, const GeVtx *C, int persp) {
     cpu_profile_hook_enter();
     { const GeVtx *vv[3] = { A, B, C };
       if (!hook_finite(vv, 3)) return cpu_profile_hook_leave(1); }
+    int proj_reason = -1;
+    GeVtx proj[3];
+    if (__builtin_expect(C->proj, 0) && persp && s_ge->tex_enable && !s_ge->clear && s_ge->tex_addr) {
+        const GeVtx *in[3] = { A, B, C };
+        proj_reason = tri_project(in, proj);
+        A = in[0]; B = in[1]; C = in[2];
+    }
     Batch b;
     /* Under the color test the verdict depends on this triangle's vertex colours (and on where the
      * last primitive went: color_test_soft), so the cached state serves only a triangle the test
@@ -9897,14 +10068,15 @@ static int hook_tri(const GeVtx *A, const GeVtx *B, const GeVtx *C, int persp) {
                                                         : color_test_soft(vary, persp);
     const int soft_ctest = ctest_cause >= 0;
     if (__builtin_expect(s_wing_dst != NULL, 0)) {
-        if (!wing_state(persp, 0, soft_ctest, &b)) return cpu_profile_hook_leave(1);
-    } else if (!soft_ctest && s_tri_state.valid && s_tri_state.persp == persp && s_cur &&
+        if (!wing_state(persp, 0, soft_ctest ? GEGPU_FALLBACK_COLOR_TEST : proj_reason, &b)) return cpu_profile_hook_leave(1);
+    } else if (!soft_ctest && proj_reason < 0 && s_tri_state.valid && s_tri_state.persp == persp && s_cur &&
         s_tri_state.target == s_cur && s_tri_state.serial == ge_state_serial() &&
         s_tri_state.flushgen == s_flushgen) {
         b = s_tri_state.batch;
     } else {
         s_tri_state.valid = 0;
-        const int fb = fallback_hook_result(software_fallback_begin_ctest(ctest_cause));
+        const int fb = fallback_hook_result(software_fallback_begin_counted(
+            soft_ctest ? GEGPU_FALLBACK_COLOR_TEST : proj_reason, ctest_cause, 1));
         if (fb >= 0) return cpu_profile_hook_leave(fb);
         static int nocull = -1;
         if (nocull < 0) nocull = getenv("SR_NOCULL") ? 1 : 0;
@@ -9917,6 +10089,12 @@ static int hook_tri(const GeVtx *A, const GeVtx *B, const GeVtx *C, int persp) {
         s_tri_state.flushgen = s_flushgen;
         s_tri_state.target = s_cur;
         s_tri_state.batch = b;
+    }
+    if (b.tsrc || b.tsnap) {   /* a render target bound directly */
+        double lo, hi;
+        tri_v_range(A, B, C, &b, &lo, &hi);
+        const int spanned = tex_span_hook(persp, 0, lo, hi, &b);
+        if (spanned >= 0) return cpu_profile_hook_leave(spanned);
     }
     const int movie = movie_draw_samples(&b);   /* before smart 2D or a 1:1 draw rebinds the set */
     int onetoone = -1;   /* tri_onetoone's verdict, taken once: unknown until a candidate needs it */
@@ -10037,6 +10215,10 @@ static int hook_tnl_prim(const GeTnlPrim *p) {
     if (nocull) b.key.cull = VK_CULL_MODE_NONE;
     b.key.tnl = 1;
     if (tnl_prim_declined(&b, p->ntri)) return cpu_profile_hook_leave(0);
+    /* A render target bound directly whose texture has rows below it: ge.c's T&L sends each triangle
+     * to hook_tri, which knows the rows it reads (tex_reads_below). */
+    if ((b.tsrc || b.tsnap) && ge_tex_fetch_size(s_ge->tex_h) > (int)FB_H - (int)b.pc.texsize[3])
+        return cpu_profile_hook_leave(0);
     /* Without a target, decline: ge.c's own T&L then reaches hook_tri, which decides the
      * draw exactly as it does when GPU T&L is off. */
     if (!begin_target()) return cpu_profile_hook_leave(0);
@@ -10081,7 +10263,7 @@ static int hook_sprite(const GeVtx *p0, const GeVtx *p1, int persp) {
       if (!hook_finite(vv, 2)) return cpu_profile_hook_leave(1); }
     Batch b;
     if (__builtin_expect(s_wing_dst != NULL, 0)) {
-        if (!wing_state(persp, 1, color_test_colour_inexact(0, persp) >= 0, &b)) return cpu_profile_hook_leave(1);
+        if (!wing_state(persp, 1, color_test_colour_inexact(0, persp) >= 0 ? GEGPU_FALLBACK_COLOR_TEST : -1, &b)) return cpu_profile_hook_leave(1);
     } else {
         const int fb = fallback_hook_result(software_fallback_begin_ctest(color_test_soft(0, persp)));
         if (fb >= 0) return cpu_profile_hook_leave(fb);
@@ -10121,10 +10303,9 @@ static int hook_sprite(const GeVtx *p0, const GeVtx *p1, int persp) {
 
     float u0 = p0->u, v0 = p0->v, u1 = p1->u, v1 = p1->v;
     if (persp) {
-        u0 = p0->u / (p0->rw != 0.0f ? p0->rw : 1.0f);
-        v0 = p0->v / (p0->rw != 0.0f ? p0->rw : 1.0f);
-        u1 = p1->u / (p1->rw != 0.0f ? p1->rw : 1.0f);
-        v1 = p1->v / (p1->rw != 0.0f ? p1->rw : 1.0f);
+        const float d0 = ge_vtx_corner_div(p0), d1 = ge_vtx_corner_div(p1);
+        u0 = p0->u / d0; v0 = p0->v / d0;
+        u1 = p1->u / d1; v1 = p1->v / d1;
     }
     /* The coordinate is linear across the rectangle, from the u of the vertex on the left
      * edge to the u of the one on the right (likewise v), and the PSP samples it at each
@@ -10138,6 +10319,13 @@ static int hook_sprite(const GeVtx *p0, const GeVtx *p1, int persp) {
     float ul = (p0->x <= p1->x) ? u0 : u1, ur = (p0->x <= p1->x) ? u1 : u0;
     float vt = (p0->y <= p1->y) ? v0 : v1, vbm = (p0->y <= p1->y) ? v1 : v0;
     if (!persp) { ul = thru_u[0]; ur = thru_u[1]; vt = thru_v[0]; vbm = thru_v[1]; }
+    if ((b.tsrc || b.tsnap) && guest_span) {   /* a render target bound directly: the rows it samples */
+        const double dv = ((double)vbm - vt) / ((double)yb - ya);
+        const double r0 = fmax(ya, b.sy) + 0.5 - ya, r1 = fmin((double)yb, (double)b.sy + b.sh) - 0.5 - ya;
+        const double va0 = vt + r0 * dv, va1 = vt + r1 * dv;
+        const int spanned = r0 > r1 ? -1 : tex_span_hook(persp, 1, fmin(va0, va1), fmax(va0, va1), &b);
+        if (spanned >= 0) return cpu_profile_hook_leave(spanned);
+    }
     const int movie = movie_draw_samples(&b);   /* before smart 2D, a 1:1 draw or a glyph rebinds the set */
     if (guest_span && hm_level0_candidate(&b) &&
         (nk_smart2d_sprite(xa, ya, xb, yb, ul, vt, ur, vbm) ||
@@ -10307,12 +10495,14 @@ static int line_texel(const GeVtx *A, const GeVtx *B, int persp, float t, float 
     float u = A->u + du_dt * t;
     float v = A->v + dv_dt * t;
     if (persp) {
-        const float rw = A->rw + (B->rw - A->rw) * t;
-        if (rw != 0.0f) {
-            const float drw_dt = B->rw - A->rw;
-            u /= rw; v /= rw;
-            du_dt = (du_dt - u * drw_dt) / rw;
-            dv_dt = (dv_dt - v * drw_dt) / rw;
+        const float da = A->proj ? A->rq : A->rw, db = A->proj ? B->rq : B->rw;
+        const float d = da + (db - da) * t;
+        ge_tex_divide(A->proj, d, s_ge->tex_w, s_ge->tex_h, &u, &v);
+        if (A->proj && !(d > 0.0f)) {
+            du_dt = dv_dt = 0.0f;
+        } else if (d != 0.0f) {
+            du_dt = (du_dt - u * (db - da)) / d;
+            dv_dt = (dv_dt - v * (db - da)) / d;
         }
     }
     const float inv_len = 1.0f / (len > 0.0f ? len : 1.0f);
@@ -10436,6 +10626,13 @@ static int hook_line(const GeVtx *A, const GeVtx *B, int persp) {
     /* ge.c draw_line_vtx, expression for expression. */
     LineDda d;
     line_dda(A, B, &d);
+    if (textured && (b.tsrc || b.tsnap)) {   /* a render target bound directly: the rows between the ends */
+        float u, va, vb;
+        (void)line_texel(A, B, persp, 0.0f, d.len, &u, &va);
+        (void)line_texel(A, B, persp, 1.0f, d.len, &u, &vb);
+        const int spanned = tex_span_hook(persp, 1, fminf(va, vb), fmaxf(va, vb), &b);
+        if (spanned >= 0) return cpu_profile_hook_leave(spanned);
+    }
     int steps = d.steps;
 #if SR_GPU_LINE_MUTANT == 1
     if (textured) steps++;
@@ -10626,7 +10823,9 @@ static int hook_point(const GeVtx *A, int persp) {
     float u = 0.0f, v = 0.0f;
     if (textured) {
         u = A->u; v = A->v;
-        if (persp && A->rw != 0.0f) { u /= A->rw; v /= A->rw; }
+        if (persp) ge_tex_divide(A->proj, A->proj ? A->rq : A->rw, s_ge->tex_w, s_ge->tex_h, &u, &v);
+        const int spanned = tex_span_hook(persp, 1, v, v, &b);
+        if (spanned >= 0) return cpu_profile_hook_leave(spanned);
         const int linear = (s_ge->tex_filter >> 8) & 1u;   /* no footprint: magnification */
         u = point_texel_axis(u, linear);
         v = point_texel_axis(v, linear);
