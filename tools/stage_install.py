@@ -106,8 +106,8 @@ Usage::
 
 ``--original-bytes`` (repeatable) makes either archive writer compare every file of the
 finished archive with a game's own files and refuse one that shares a run of 64 or more
-bytes (``ORIGINAL_BYTES_FOUND``, #3907). Filler and public tables do not count, and data of
-few byte values counts only in a long run: "Scan for original game bytes" in
+bytes (``ORIGINAL_BYTES_FOUND``, #3907). Filler and public tables do not count, and simple
+data, such as a mask or a flat picture, counts only when there is enough of it: "Scan for original game bytes" in
 ``docs/PREVIEW_RELEASE.md`` has the exact limits. Without the option the printed event says
 ``"original_bytes_scan": "NOT_RUN"``.
 ``--scan-package`` runs the same scan on a package that already exists. The inputs are
@@ -128,6 +128,7 @@ import itertools
 import json
 import contextlib
 import functools
+import heapq
 import math
 import mmap
 import os
@@ -1179,6 +1180,12 @@ ORIGINAL_LONG_RUN_BYTES = 1024
 _ORIGINAL_LONG_WINDOW = ORIGINAL_LONG_RUN_BYTES // 2
 #: What such a stretch must still need after deflate, its plain parts (``_is_plain``) left out.
 _ORIGINAL_LONG_DEFLATED = 128
+#: Pictures and maps of flat areas are plain nearly everywhere, and what they say is where each area
+#: ends. Wider windows beside a block join such data across its flat parts. What no other rule reports
+#: of a file is then judged together: this many bytes, whose outline needs this many after deflate.
+_ORIGINAL_WINDOWS = (_ORIGINAL_LONG_WINDOW, 8 * _ORIGINAL_LONG_WINDOW, 64 * _ORIGINAL_LONG_WINDOW)
+_ORIGINAL_TOGETHER_BYTES = 4096
+_ORIGINAL_TOGETHER_DEFLATED = 400
 #: How much of the package is indexed at a time (about 2 GB of memory at the peak, more when
 #: most of it is masks or pictures of few values), and how much of an original is compared with that
 #: index in one step.
@@ -1307,25 +1314,44 @@ def _holds_original_run(run: bytes) -> bool:
     return len(run) - start >= ORIGINAL_RUN_BYTES
 
 
-def _holds_long_run(run: bytes) -> bool:
-    """Whether a long ``run`` says something as a whole, however few byte values it has: what is left
-    of it outside its plain parts still needs ``_ORIGINAL_LONG_DEFLATED`` bytes after deflate."""
-    if len(run) < _ORIGINAL_LONG_WINDOW:
-        return False
-    rest = bytearray()
+def _long_run_outline(run: bytes) -> bytes | None:
+    """None when a long ``run`` says something by itself, however few byte values it has: what is left of
+    it outside its plain parts still needs ``_ORIGINAL_LONG_DEFLATED`` bytes after deflate.
+
+    Otherwise its outline, for ``_say_enough_together``: that rest, and of every plain part the first 16
+    bytes and the length. A whole ramp or table is one short entry there, a flat picture one for each edge.
+    """
+    rest, outline = bytearray(), bytearray()
     kept, enough = 0, 4096  # everything before ``kept`` is in ``rest`` or plain
+    first = last = -_ORIGINAL_BLOCK  # where the first and the latest plain block of the current plain part begin
     for at in range(len(run) - _ORIGINAL_BLOCK + 1):
         if _is_plain(run[at:at + _ORIGINAL_BLOCK]):
             rest += run[kept:at]
+            outline += run[kept:at]
             kept = at + _ORIGINAL_BLOCK
+            if at - last > 8:  # a number ramp is plain only where a whole number begins
+                outline += (last - first).to_bytes(4, "little") + run[at:at + _ORIGINAL_BLOCK // 2]
+                first = at
+            last = at
         elif at - kept >= _ORIGINAL_BLOCK:  # no later plain block reaches back to these bytes
             rest += run[kept:at]
+            outline += run[kept:at]
             kept = at
         if len(rest) >= enough:
             if len(zlib.compress(rest, 9)) >= _ORIGINAL_LONG_DEFLATED:
-                return True
+                return None
             enough *= 2
-    return len(zlib.compress(rest + run[kept:], 9)) >= _ORIGINAL_LONG_DEFLATED
+    if len(zlib.compress(rest + run[kept:], 9)) >= _ORIGINAL_LONG_DEFLATED:
+        return None
+    return bytes(outline + (last - first).to_bytes(4, "little") + run[kept:])
+
+
+def _say_enough_together(simple: dict[_OriginalRun, bytes]) -> bool:
+    """Whether the simple shared runs of one file, given with their outlines, say something together.
+    Runs with the same outline count once."""
+    once = {outline: run.length for run, outline in simple.items()}
+    return (sum(once.values()) >= _ORIGINAL_TOGETHER_BYTES
+            and len(zlib.compress(b"".join(once), 9)) >= _ORIGINAL_TOGETHER_DEFLATED)
 
 
 def _is_project_record(path: Path) -> bool:
@@ -1480,14 +1506,36 @@ def _long_starts(size: int, at: int) -> list[int]:
             if 0 <= start <= size - _ORIGINAL_LONG_WINDOW]
 
 
-def _windows(data: bytes | mmap.mmap, at: int) -> Iterator[tuple[int, bytes]]:
-    """Every window to look up around the block at ``at``: the long ones, and unless the block is
-    filler each one of ``ORIGINAL_RUN_BYTES`` that holds it."""
-    for start in _long_starts(len(data), at):
-        yield start, data[start:start + _ORIGINAL_LONG_WINDOW]
+def _windows(data: bytes | mmap.mmap, at: int,
+             known: Callable[[int | bytes], object]) -> Iterator[tuple[int, int, int | bytes]]:
+    """Every window around the block at ``at`` as (start, length, key) whose key is ``known``: the long
+    ones on each side, by their hash and only while the next shorter one is known, and unless the block
+    is filler each one of ``ORIGINAL_RUN_BYTES`` that holds it."""
+    for before in (True, False):
+        for length in _ORIGINAL_WINDOWS:
+            start = at + _ORIGINAL_BLOCK - length if before else at
+            if start < 0 or start + length > len(data):
+                break
+            key = hash(data[start:start + length])
+            if not known(key):
+                break
+            yield start, length, key
     if not _is_filler(data[at:at + _ORIGINAL_BLOCK]):
         for start in range(max(0, at - _ORIGINAL_BLOCK), min(at, len(data) - ORIGINAL_RUN_BYTES) + 1):
-            yield start, data[start:start + ORIGINAL_RUN_BYTES]
+            window = data[start:start + ORIGINAL_RUN_BYTES]
+            if known(window):
+                yield start, ORIGINAL_RUN_BYTES, window
+
+
+def _flat_edges(data: bytes, plain: set[bytes]) -> Iterator[int]:
+    """Where a 32-byte piece begins that holds the end of one plain part and the start of another, when
+    both blocks beside that edge are plain. Without it, flat areas in whole blocks have nothing to look up."""
+    parts = struct.unpack_from(f"{_ORIGINAL_BLOCK}s" * (len(data) // _ORIGINAL_BLOCK), data)
+    half = _ORIGINAL_BLOCK // 2
+    for place, (left, right) in enumerate(itertools.pairwise(parts)):
+        if (left != right or left[:half] != left[half:]) and left in plain and right in plain:
+            if not _is_plain(left[half:] + right[:half]):
+                yield place * _ORIGINAL_BLOCK + half
 
 
 def _original_runs(batch: list[tuple[str, bytes]],
@@ -1496,12 +1544,18 @@ def _original_runs(batch: list[tuple[str, bytes]],
     blocks: set[bytes] = set()
     for _name, data in batch:
         blocks.update(struct.unpack_from(f"{_ORIGINAL_BLOCK}s" * (len(data) // _ORIGINAL_BLOCK), data))
-    few = {block for block in blocks if _is_filler(block) and not _is_plain(block)}
+    plain = {block for block in blocks if _is_filler(block) and _is_plain(block)}
+    few = {block for block in blocks if _is_filler(block) and block not in plain}
     blocks = {block for block in blocks if not _is_filler(block)}
     # A block of few byte values is in every picture and table. It counts only with a long window beside it.
     beside = {hash(data[start:start + _ORIGINAL_LONG_WINDOW]) for _name, data in batch
               for at in range(0, len(data) - _ORIGINAL_BLOCK + 1, _ORIGINAL_BLOCK)
               if data[at:at + _ORIGINAL_BLOCK] in few for start in _long_starts(len(data), at)}
+    edges = [list(_flat_edges(data, plain)) for _name, data in batch]
+    for (_name, data), places_here in zip(batch, edges, strict=True):
+        for at in places_here:
+            few.add(data[at:at + _ORIGINAL_BLOCK])
+            beside.update(hash(data[start:start + _ORIGINAL_LONG_WINDOW]) for start in _long_starts(len(data), at))
     shared: set[bytes] = set()
     places: list[tuple[int, Path, array[int]]] = []  # where each original holds a shared block
     layouts: dict[int, struct.Struct] = {}
@@ -1529,9 +1583,9 @@ def _original_runs(batch: list[tuple[str, bytes]],
                                 found.append(at)
         if found:
             places.append((number, path, found))
-    del blocks, few, beside
-    spots = ((name, data, at) for name, data in batch
-             for at in range(0, len(data) - _ORIGINAL_BLOCK + 1, _ORIGINAL_BLOCK)
+    del blocks, plain, few, beside
+    spots = ((name, data, at) for (name, data), places_here in zip(batch, edges, strict=True)
+             for at in heapq.merge(range(0, len(data) - _ORIGINAL_BLOCK + 1, _ORIGINAL_BLOCK), places_here)
              if data[at:at + _ORIGINAL_BLOCK] in shared)
     group = list(itertools.islice(spots, _ORIGINAL_GROUP_BLOCKS))
     while group:
@@ -1550,21 +1604,20 @@ def _group_runs(group: list[tuple[str, bytes, int]],
     the two sides added, not multiplied, however often one block repeats in both.
     """
     blocks = {data[at:at + _ORIGINAL_BLOCK] for _name, data, at in group}
-    windows = {window: 0 for _name, data, at in group for _start, window in _windows(data, at)}
+    windows = {key: 0 for _name, data, at in group for _start, _length, key in _windows(data, at, lambda _key: True)}
     for number, path, found in places:
         with path.open("rb") as stream, mmap.mmap(stream.fileno(), 0, access=mmap.ACCESS_READ) as original:
             for at in found:
                 if original[at:at + _ORIGINAL_BLOCK] not in blocks:
                     continue
-                for _start, window in _windows(original, at):
-                    if windows.get(window) == 0:
-                        windows[window] = number
+                for _start, _length, key in _windows(original, at, windows.__contains__):
+                    windows[key] = windows[key] or number
     runs: list[_OriginalRun] = []
     for _file, spots in itertools.groupby(group, key=lambda spot: id(spot[1])):
         places_here = list(spots)
         name, data, _at = places_here[0]
-        shared = {(start, len(window), windows[window]) for _name, _data, at in places_here
-                  for start, window in _windows(data, at) if windows[window]}
+        shared = {(start, length, windows[key]) for _name, _data, at in places_here
+                  for start, length, key in _windows(data, at, windows.__getitem__)}
         found_here: list[_OriginalRun] = []
         for start, length, number in sorted(shared):
             # Windows that touch or overlap are listed as one run, wherever each lies in the originals.
@@ -1573,10 +1626,19 @@ def _group_runs(group: list[tuple[str, bytes, int]],
                 found_here[-1] = last._replace(length=max(last.length, start + length - last.offset))
             else:
                 found_here.append(_OriginalRun(name, start, length, number))
+        simple: dict[_OriginalRun, bytes] = {}
         for run in found_here:
             content = data[run.offset:run.offset + run.length]
-            if _holds_original_run(content) or _holds_long_run(content):
+            if _holds_original_run(content):
                 runs.append(run)
+            elif run.length >= _ORIGINAL_LONG_WINDOW:
+                outline = _long_run_outline(content)
+                if outline is None:
+                    runs.append(run)
+                else:
+                    simple[run] = outline
+        if _say_enough_together(simple):
+            runs += simple
     return runs
 
 
@@ -1586,8 +1648,8 @@ def scan_original_bytes(package: Path, originals: list[tuple[int, Path]]) -> int
     ``originals`` comes from ``original_input_files``. Every shared run of ``ORIGINAL_RUN_BYTES`` or more
     is found wherever it starts; it counts when that many bytes in a row are left outside its common
     stretches (``_is_common``: filler, constant steps and the public tables of ``_public_tables``). A
-    long shared stretch also counts as a whole, however few byte values it has (``_holds_long_run``). A
-    file is compared as the package stores it: what a compressed or encrypted file inside the package
+    long shared stretch also counts as a whole, however few byte values it has (``_long_run_outline``),
+    and simple stretches of one file count together (``_say_enough_together``). A file is compared as the package stores it: what a compressed or encrypted file inside the package
     holds is not seen. Other public code or data that a game also carries is a hit like any other. The
     refusal lists each run by the package's own file name, offset and length, and nothing of an original.
     """
@@ -2348,8 +2410,8 @@ def main(argv=None) -> int:
                         help="with --portable-zip, --portable-tar or --scan-package: an uncompressed disc image, a "
                              "decrypted module or a folder of them, on this PC only; a package file that shares "
                              f"{ORIGINAL_RUN_BYTES} or more bytes in a row with one is refused, filler and public tables "
-                             f"left out; simple data, such as a mask, counts from about {ORIGINAL_LONG_RUN_BYTES} bytes "
-                             "(limits: docs/PREVIEW_RELEASE.md; repeat for each input)")
+                             f"left out; simple data, such as masks and flat pictures, counts only when there "
+                             "is enough of it (limits: docs/PREVIEW_RELEASE.md; repeat for each input)")
     parser.add_argument("--scan-package", type=Path, metavar="PACKAGE",
                         help="instead of installing, scan a finished package (a folder, .zip, .apk or .tar.gz) for "
                              "bytes of the --original-bytes inputs")

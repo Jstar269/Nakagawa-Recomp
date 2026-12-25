@@ -10,6 +10,7 @@ import contextlib
 import hashlib
 import io
 import json
+import math
 import os
 from pathlib import Path
 import random
@@ -2571,6 +2572,98 @@ class OriginalBytesTests(unittest.TestCase):
             with self.subTest(lead):
                 self._assert_found(self._package(self.own[:lead] + run + self.own[400:]), self.disc)
 
+    def _assert_simple_data_found(self, data: bytes) -> None:
+        """``data`` is found whole, with its blocks at multiples of 32 of the package file and beside them."""
+        self.disc.write_bytes(self.disc_bytes[:501] + data + self.disc_bytes[501:])
+        for lead in (64, 77):
+            with self.subTest(lead):
+                self._assert_found(self._package(self.own[:lead] + data + self.own[400:500]), self.disc)
+
+    @staticmethod
+    def _rows(width: int, rows: list[list[tuple[int, int, bytes]]]) -> bytes:
+        """An RGBA picture, transparent but for each row's areas (first pixel, end, colour)."""
+        picture = bytearray(4 * width * len(rows))
+        for y, areas in enumerate(rows):
+            for first, end, colour in areas:
+                picture[4 * (y * width + first):4 * (y * width + end)] = colour * (end - first)
+        return bytes(picture)
+
+    def test_a_white_shape_in_wide_empty_margins_is_found(self):
+        half = [math.isqrt(max(0, 90 ** 2 - (y - 256) ** 2)) for y in range(512)]
+        self._assert_simple_data_found(self._rows(512, [[(256 - w, 256 + w, b"\xff" * 4)] for w in half]))
+
+    def test_a_picture_of_flat_shapes_is_found(self):
+        rng = random.Random(21)
+        rows: list[list[tuple[int, int, bytes]]] = [[] for _ in range(256)]
+        for _ in range(12):
+            left, top, size = rng.randrange(200), rng.randrange(200), rng.randint(20, 56)
+            slope, colour = rng.randint(1, 3), rng.choice([rng.randbytes(3) + b"\xff" for _ in range(6)])
+            for y in range(size):
+                rows[top + y].append((left, left + max(1, size - y // slope), colour))
+        self._assert_simple_data_found(self._rows(256, rows))
+
+    def _spans(self, seed: int, values: int, shortest: int, longest: int, size: int) -> bytes:
+        rng, data = random.Random(seed), bytearray()
+        while len(data) < size:
+            data += bytes([rng.randrange(values)]) * rng.randint(shortest, longest)
+        return bytes(data)
+
+    def test_a_map_of_wide_spans_is_found(self):
+        self._assert_simple_data_found(self._spans(22, 2, 32, 90, 60000))
+
+    def test_an_8_bit_picture_of_one_colour_spans_is_found(self):
+        self._assert_simple_data_found(self._spans(23, 9, 32, 64, 30000))
+
+    def test_short_gradients_are_found_from_4096_bytes(self):
+        rng = random.Random(24)
+        gradients = b"".join(bytes((start + step * at) & 0xFF for at in range(32))
+                             for start, step in ((rng.randrange(256), rng.randrange(1, 256)) for _ in range(400)))
+        self._assert_simple_data_found(gradients)
+        self._assert_simple_data_found(gradients[:4224])
+        self.disc.write_bytes(self.disc_bytes[:501] + gradients[:3968] + self.disc_bytes[501:])
+        self.assertEqual(self._scan(self._package(self.own[:64] + gradients[:3968] + self.own[400:]), self.disc), 2)
+
+    def test_enlarged_pixel_art_in_whole_blocks_is_found(self):
+        # Every 32-byte block at a multiple of 32 is one colour here, so only the edges between blocks tell.
+        rng = random.Random(25)
+        colours = [rng.randbytes(3) + b"\xff" for _ in range(4)]
+        rows = [b"".join(rng.choice(colours) * 8 for _ in range(16)) * 8 for _ in range(16)]
+        self._assert_simple_data_found(b"".join(rows))
+
+    def test_small_simple_pictures_count_together(self):
+        icons = [self._spans(30 + number, 5, 33, 70, 1000) for number in range(12)]
+        self.disc.write_bytes(b"".join(self.disc_bytes[at * 70:at * 70 + 70] + icon for at, icon in enumerate(icons)))
+        package = self._package(b"".join(self.own[at * 70:at * 70 + 70] + icon for at, icon in enumerate(icons)))
+        with self.assertRaisesRegex(stage_install.InstallError, "ORIGINAL_BYTES_FOUND: 1 ") as caught:
+            self._scan(package, self.disc)
+        self.assertEqual(len(str(caught.exception).splitlines()) - 1, len(icons))
+        # One of them, however often the package holds it, says too little.
+        rng = random.Random(29)
+        self.assertEqual(self._scan(self._package(b"".join(rng.randbytes(70) + icons[0] for _ in range(150))),
+                                    self.disc), 2)
+
+    def test_short_pieces_between_flat_parts_all_count(self):
+        rng = random.Random(26)
+        self._assert_simple_data_found(b"".join(bytes(rng.choices(range(1, 6), k=20)) + bytes(40) for _ in range(25)))
+
+    def test_a_long_run_is_listed_whole_when_other_bytes_lie_near_its_end(self):
+        rng = random.Random(27)
+        run = bytes(rng.choices((1, 2, 3), k=900)) + self.module_bytes[:32] + bytes(rng.choices((1, 2, 3), k=92))
+        self.disc.write_bytes(self.disc_bytes[:501] + run + self.disc_bytes[501:])
+        message = self._assert_found(self._package(self.own[:320] + run + self.own[400:]), self.disc)
+        self.assertIn("at offset 320, 1024 bytes ", message)
+
+    def test_a_mixed_run_counts_from_512_bytes(self):
+        for pieces, found in ((7, False), (9, True)):
+            run = b"".join(self.module_bytes[at * 40:at * 40 + 40] + bytes(24) for at in range(pieces))
+            self.disc.write_bytes(self.disc_bytes[:501] + run + self.disc_bytes[501:])
+            package = self._package(self.own[:320] + run + self.own[400:])
+            with self.subTest(size=len(run)):
+                if found:
+                    self._assert_found(package, self.disc)
+                else:
+                    self.assertEqual(self._scan(package, self.disc), 2)
+
     def test_long_filler_and_other_pictures_of_the_same_colours_are_not_a_run(self):
         distance_codes = [0, 1, 2, 3] + [code for code in range(4, 16) for _ in range(1 << (code // 2 - 1))]
         fillers = {
@@ -2583,6 +2676,9 @@ class OriginalBytesTests(unittest.TestCase):
             "floats 0 to 255": struct.pack("<256f", *range(256)),
             "DEFLATE distance codes (RFC 1951)": bytes(900) + bytes(distance_codes) + bytes(900),
             "public tables": b"".join(stage_install._public_tables().values()),
+            "number ramps": b"".join(struct.pack("<600H", *range(at * 997, at * 997 + 600)) + bytes(40)
+                                     for at in range(9)),
+            "32-bit steps": struct.pack("<2000I", *range(0, 18000, 9)),
         }
         for label, filler in fillers.items():
             with self.subTest(label):
@@ -2657,6 +2753,8 @@ class OriginalBytesTests(unittest.TestCase):
             "the ~SCE one": ({"2.elf": second, "3.elf": third}, "1 .*number 1 of its 2 "),
             "another version": ({"1.elf": first + bytes(4), "2.elf": second}, "1 .*number 1 of its 2 "),
             "none": ({}, "2 .*number 1, 2 of its 2 "),
+            "a header without a name": ({"1.elf": first, "2.elf": second,
+                                         "c.prx": self._encrypted(b"", first, b"")}, "1 .*number 3 of its 3 "),
         }
         for label, (decrypted, refusal) in cases.items():
             with self.subTest(label):
