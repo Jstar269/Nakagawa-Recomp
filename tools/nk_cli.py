@@ -192,9 +192,10 @@ def _build_vram_decoder(temp_dir: Path) -> Path:
     compiler = shutil.which("gcc")
     if compiler is None:
         raise ValueError("vram decoder requires GCC on PATH (UCRT64 GCC on Windows)")
+    sources = [ROOT / "src" / "rt" / "ge.c", ROOT / "src" / "rt" / "ge_vram_cli.c"]
     # One translation unit with -fwhole-program: the compiler drops the rest of ge.c, which names
     # symbols this program lacks. The release's own build tools have no link-time optimiser for it.
-    unit = '#include "ge.c"\n#include "ge_vram_cli.c"\n'
+    unit = "".join(f'#include "{source.relative_to(ROOT).as_posix()}"\n' for source in sources)
     executable = temp_dir / ("ge-vram-decoder.exe" if os.name == "nt" else "ge-vram-decoder")
     command = [
         compiler, "-std=c99", "-O2", "-fwhole-program", "-ffunction-sections", "-fdata-sections",
