@@ -151,7 +151,11 @@ int nk_rename_wait_utf8(const char *from, const char *to) {
 
 int nk_replace_wait_utf8(const char *from, const char *to) {
     NkMoveWait wait = {MOVE_WAIT_MS, false};
-    return move_wait(from, to, nk_rename_utf8, &wait);
+    return nk_replace_within_utf8(from, to, &wait);
+}
+
+int nk_replace_within_utf8(const char *from, const char *to, NkMoveWait *wait) {
+    return move_wait(from, to, nk_rename_utf8, wait);
 }
 
 int nk_rename_locked_within_utf8(const char *from, const char *to, NkMoveWait *wait) {

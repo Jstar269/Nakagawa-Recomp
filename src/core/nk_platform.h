@@ -86,6 +86,8 @@ typedef struct {
 } NkMoveWait;
 /* nk_rename_noreplace_locked_utf8, waiting as above within `wait`. The caller holds that lock. */
 int nk_rename_locked_within_utf8(const char *from, const char *to, NkMoveWait *wait);
+/* nk_replace_wait_utf8 within `wait`. */
+int nk_replace_within_utf8(const char *from, const char *to, NkMoveWait *wait);
 /* The launcher closes: every wait of these moves ends after one more try, on any thread, and later
  * ones try once. `end` is false only in a test. */
 void nk_platform_end_move_waits(bool end);

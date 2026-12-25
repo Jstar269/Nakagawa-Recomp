@@ -6662,9 +6662,11 @@ static struct PlayerStick *player_saves_remove_stick_open(PlayerApp *app, int ga
    whether what Nakagawa made is gone already. `backup` is false when the person chose to go
    without one (#5807); `folders_backed_up`: a backup of those folders was made first. `wait` is what
    the moves of the whole removal may wait for programs that have a save open (#5900); each call's
-   way back has PLAYER_REMOVAL_BACK_WAIT_MS of its own, also while the launcher closes. */
+   way back has PLAYER_REMOVAL_BACK_WAIT_MS of its own, also while the launcher closes, and so have
+   the two renames of its record together (player_removal_record_end). */
 #define PLAYER_REMOVAL_WAIT_MS 5000u
 #define PLAYER_REMOVAL_BACK_WAIT_MS 3000u
+#define PLAYER_REMOVAL_RECORD_WAIT_MS 2000u
 static bool player_saves_remove_all(PlayerApp *app, const struct PlayerStick *stick,
                                     const PlayerRemovalPlan *plan, bool try_only, bool backup,
                                     bool folders_backed_up, const char *stamp,
@@ -16312,11 +16314,12 @@ static bool player_removal_record(const char *saves, const char *units_aside,
 /* The end of that record, on the disk before the first save is deleted: after a power cut it must
    not be back and put a half deleted save in its place. With saves back in their places, those
    are on the disk first. It ends by a rename to a name no recovery reads, so that one move brings it
-   back when the drive doesn't confirm that. False: it is there still, or again, for the saves to go
-   back under. */
+   back when the drive doesn't confirm that. Both wait within `wait` for a program that has the new
+   file open, as a virus scanner has for a moment (#5900). False: it is there still, or again, for the
+   saves to go back under. */
 static bool player_removal_record_end(const char *saves, const char *units_aside,
                                       const PlayerSavesAside *items, size_t count,
-                                      const char *marker) {
+                                      const char *marker, NkMoveWait *wait) {
     char parent[NK_MAX_PATH * 2], last[NK_MAX_PATH * 2] = "", ended[NK_MAX_PATH * 2];
     for (size_t i = 0; i < count; ++i) {
         if (items[i].moved || !player_path_parent_folder(items[i].live, parent, sizeof(parent)) ||
@@ -16335,9 +16338,12 @@ static bool player_removal_record_end(const char *saves, const char *units_aside
     if (g_player_saves_test_watch_disk) g_player_saves_test_watch_disk("end", marker);
 #endif
     if (!player_saves_free_path(ended, sizeof(ended), marker, ".part", 1u, PLAYER_SWAP_PARTS) ||
-        nk_rename_utf8(marker, ended) != 0) return false;
+        nk_replace_within_utf8(marker, ended, wait) != 0) return false;
     if (!player_saves_sync_dir(saves)) {
-        (void)nk_rename_utf8(ended, marker);
+        /* Also while the launcher closes: saves that are aside need it. */
+        NkMoveWait back = {wait->left_ms, true};
+        (void)nk_replace_within_utf8(ended, marker, &back);
+        wait->left_ms = back.left_ms;
         return false;
     }
     (void)nk_remove_utf8(ended);   /* one that stays goes with the next start's recovery */
@@ -16518,6 +16524,7 @@ static bool player_saves_remove_all(PlayerApp *app, const struct PlayerStick *st
     bool unconfirmed = false;      /* the drive didn't confirm the record, the moves or its end */
     bool ok = false;
     NkMoveWait back = {PLAYER_REMOVAL_BACK_WAIT_MS, true};
+    NkMoveWait record_wait = {PLAYER_REMOVAL_RECORD_WAIT_MS, false};
     PlayerSavesAsideResult moved;
     *stayed_shared = 0u;
     *stayed_unclaimed = stick ? stick->units.unclaimed_count : 0u;
@@ -16598,13 +16605,15 @@ static bool player_saves_remove_all(PlayerApp *app, const struct PlayerStick *st
         unconfirmed = true;
     }
     if (recorded) {
-        bool ended = player_removal_record_end(paths.saves, units_aside, items, count, marker);
+        bool ended = player_removal_record_end(paths.saves, units_aside, items, count, marker,
+                                               &record_wait);
         if (!ended && moved == PLAYER_SAVES_ASIDE_ALL) {
             /* The next recovery could look for these saves, so they are not deleted. */
             moved = player_saves_put_back(items, count, &back);
             refused = 0u;
             unconfirmed = true;
-            ended = player_removal_record_end(paths.saves, units_aside, items, count, marker);
+            ended = player_removal_record_end(paths.saves, units_aside, items, count, marker,
+                                              &record_wait);
         }
         if (!ended) player_swap_finish(marker);
     }

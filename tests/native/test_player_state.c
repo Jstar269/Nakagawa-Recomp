@@ -19275,6 +19275,97 @@ static void test_saves_removal_goes_back_under_a_record(void) {
     printf("PASS: saves: saves that go back after a removal have a record, and one that can't is named\n");
 }
 
+/* #5900: a program that has the record of a removal open: its end for `end_ms` from the `from`th record
+   on, and its way back for `back_ms`. */
+static struct {
+    uint64_t end_ms, back_ms, until;
+    unsigned from, ended;
+    bool open;
+} s_held_record;
+
+static bool held_record_seam(const char *from, const char *to, uint64_t now_ms) {
+    static const char record[] = ".nakagawa-save-swap";
+    const char *old = strrchr(from, nk_platform_path_separator());
+    const char *new_name = strrchr(to, nk_platform_path_separator());
+    const bool ends = old && strcmp(old + 1, record) == 0;
+    if (!ends && !(new_name && strcmp(new_name + 1, record) == 0)) return false;
+    if (ends && s_held_record.ended + 1u < s_held_record.from) {
+        ++s_held_record.ended;
+        return false;
+    }
+    const uint64_t ms = ends ? s_held_record.end_ms : s_held_record.back_ms;
+    if (!s_held_record.open) s_held_record.until = ms == UINT64_MAX ? UINT64_MAX : now_ms + ms;
+    s_held_record.open = now_ms < s_held_record.until;
+    if (!s_held_record.open && ends) ++s_held_record.ended;
+    return s_held_record.open;
+}
+
+/* #5900: a virus scanner opens the fresh record of a removal. Both of its renames wait for that, two
+   seconds in all for each record; after that the removal is called off, with every save in its place.
+   The one that brings the record back waits also while the launcher closes: with a stop after it, the
+   next start needs the record to put the saves back.
+   Failing before: each was tried once, so a file held for a moment called the removal off, or left the
+   saves in a hidden folder without a record. */
+static void test_saves_removal_record_waits_for_an_open_file(void) {
+    static const struct {
+        uint64_t end_ms, back_ms, took;
+        unsigned from;
+        bool refused, stops, closing, removed;
+    } k_cases[] = {
+        /* For a moment, in the try and in the removal: it goes. */
+        {1500u, 0u, 3000u, 1u, false, false, false, true},
+        /* For good: in the try, and in the removal after it. While closing it ends at once. */
+        {UINT64_MAX, 0u, 2000u, 1u, false, false, false, false},
+        {UINT64_MAX, 0u, 2000u, 2u, false, false, false, false},
+        {UINT64_MAX, 0u, 0u, 1u, false, false, true, false},
+        /* The drive doesn't confirm the end. The record comes back, and is there after a stop. */
+        {0u, 1500u, 1500u, 1u, true, true, false, false},
+        {0u, 1500u, 1500u, 1u, true, true, true, false},
+        /* The two renames share the time: one second, and one of the second and a half. */
+        {1000u, 1500u, 2000u, 2u, true, false, false, false},
+    };
+    for (size_t c = 0u; c < 2u * sizeof(k_cases) / sizeof(k_cases[0]); ++c) {
+        SavesTestRemoval r;
+        char error[PLAYER_ERROR_DETAILS_MAX] = "";
+        const size_t i = c / 2u;
+        saves_test_removal_make(&r, c % 2u != 0u);
+        memset(&s_held_record, 0, sizeof(s_held_record));
+        s_held_record.end_ms = k_cases[i].end_ms;
+        s_held_record.back_ms = k_cases[i].back_ms;
+        s_held_record.from = k_cases[i].from;
+        memset(&s_saves_test_back, 0, sizeof(s_saves_test_back));
+        s_saves_test_back.back = k_cases[i].stops ? SAVES_TEST_BACK_STOP : SAVES_TEST_BACK_NO_REPLY;
+        if (k_cases[i].refused) g_player_saves_test_watch_disk = saves_test_refuse_the_end;
+        nk_platform_end_move_waits(k_cases[i].closing);
+        g_nk_platform_test_move_clock_ms = 0u;
+        g_nk_platform_test_move_held = held_record_seam;
+        const bool removed = player_app_remove_game_and_data(
+            r.s.app, 0, PLAYER_REMOVE_ALSO_SAVES | PLAYER_REMOVE_WITHOUT_BACKUP, error, sizeof(error));
+        g_nk_platform_test_move_held = NULL;
+        g_player_saves_test_watch_disk = NULL;
+        nk_platform_end_move_waits(false);
+        player_saves_test_stop_at_rename(0u);
+        player_saves_test_fail_sync_dir(0u);
+        assert(removed == k_cases[i].removed && g_nk_platform_test_move_clock_ms == k_cases[i].took);
+        if (k_cases[i].stops) {
+            assert(saves_test_removal_whole(&r) == 0u && nk_platform_file_exists(r.marker));
+            saves_test_next_start();
+        } else if (!removed) {
+            assert(strstr(error, "The drive didn't confirm the change, ") == error);
+            assert(saves_test_removal_whole(&r) == 2u && nk_platform_path_missing(r.marker));
+            /* Only a record that couldn't come back leaves its file, which no recovery reads. */
+            assert(saves_test_entries_named(r.s.f.saves_root, ".nakagawa-save-swap") ==
+                   (k_cases[i].refused ? 1u : 0u));
+            saves_test_next_start();
+        }
+        assert(saves_test_removal_whole(&r) == (removed ? 0u : 2u));
+        assert(saves_test_removal_hidden(&r, NULL, 0u) == 0u);
+        assert(saves_test_entries_named(r.s.f.saves_root, ".nakagawa-save-swap") == 0u);
+        saves_test_removal_free(&r);
+    }
+    printf("PASS: saves: the record of a removal waits for a program that has it open\n");
+}
+
 static void test_saves_removal_record_rules(void) {
     static const char head[] = "SVI04947-remove-20261225-120000";
     StickFixture s = {0};
@@ -39069,6 +39160,7 @@ int main(int argc, char **argv) {
         test_saves_removal_way_back_has_its_own_time();
         test_saves_removal_counts_a_move_done_in_the_wait();
         test_saves_removal_never_replaces_on_its_way_back();
+        test_saves_removal_record_waits_for_an_open_file();
 #endif
         return 0;
     }
@@ -39348,6 +39440,7 @@ int main(int argc, char **argv) {
     test_saves_removal_move_that_only_says_it_failed();
     test_saves_removal_deletes_only_empty_folders();
     test_saves_removal_goes_back_under_a_record();
+    test_saves_removal_record_waits_for_an_open_file();
     test_saves_removal_moves_are_on_the_disk_first();
 #if !defined(_WIN32) && !defined(_WIN64)
     test_sync_of_a_folder_a_drive_does_not_know();
