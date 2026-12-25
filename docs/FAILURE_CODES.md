@@ -535,11 +535,17 @@ Do not rename, remove or rewrite modules in the original image.
 
 When a running game reaches something Nakagawa does not run, the runtime stops it at a
 named boundary and the player's problem report says `RUNTIME_SEMANTIC_BOUNDARY`. The boundary
-name is written as `BOOT_EVENT phase=stop reason=semantic-boundary boundary=<name>`.
+name is written as `BOOT_EVENT phase=stop reason=semantic-boundary boundary=<name>`. That spelling is
+the stop's name everywhere in the player. The log line of an `aot-return-` or `resume-` stop spells it
+in capitals (`SEMANTIC_BOUNDARY: AOT_RETURN_TARGET_MISMATCH`); the player reads both as one name.
 
 | Boundary | Issue | Meaning |
 | --- | --- | --- |
+| `aot-return-scope-corrupt` | 1034 | A guest callback or interrupt handler returned with the calls of the code it interrupted changed. This is a defect in Nakagawa. |
+| `aot-return-scope-pop` | 1034 | A guest callback or interrupt handler ended a call that belongs to the code it interrupted. This is a defect in Nakagawa. |
 | `aot-return-target-mismatch` | 1034 | A translated function returned to an address that is neither its caller's resume point nor the resume point of an enclosing call. |
+| `aot-return-tracking-corrupt` | 1034 | A translated call ended and the runtime's record of it was gone. This is a defect in Nakagawa. |
+| `aot-return-tracking-unavailable` | 1034 | The host had no memory for the record of another nested call. |
 | `display-unsupported` | 4545 | The game window cannot use the display: it offers no picture mode the window can show the game, its pause menu and its HUD in (a display set to HDR only, for example), its picture modes lack a use the window draws with, or their list kept changing while it was read. At the start no window opens and the game does not start; while the game runs, the display changed or the window moved to such a display. The runtime prints `DISPLAY_UNSUPPORTED`; the launcher's card says the game can't be shown on this display and to try HDR off or another display. |
 | `graphics-device-lost` | 3741 | The graphics device was lost (the driver may have reset) or presenting could not recover, so no more frames can be shown. The runtime prints `RENDERER_LOST` and stops as a closed window does; the launcher's card says the graphics device was lost. |
 | `guest-deadlock` | 3382 | A game thread waits on a kernel object, another thread's end, the pad or the VBLANK, and nothing the runtime runs can wake one. While a VBLANK handler of the game is enabled, the run ends only after the handler ran on 64 VBLANKs and no thread became ready, and the line says that it ran. The runtime prints `GUEST_DEADLOCK` with each thread's wait and ends with status 12; a bring-up report names it `RUNTIME_SEMANTIC_BOUNDARY` with the runtime boundary `GUEST_DEADLOCK`. |
@@ -554,6 +560,7 @@ name is written as `BOOT_EVENT phase=stop reason=semantic-boundary boundary=<nam
 | `misaligned-guest-memory-access` | 118 | The game made a misaligned memory access. |
 | `null-code-pointer` | 1375 | The game jumped to address 0, a null code pointer. |
 | `null-data-pointer` | 363 | The game read or wrote through a null pointer. |
+| `resume-fault` | 2172 | A thread restored from a direct save state (a developer switch) could not go on where it was saved. |
 | `target-not-executable` | 118 | The game jumped to an address outside executable code. |
 | `unsupported-import-<name>` | 308 | The game called the system function `<name>`, which Nakagawa does not provide. The runtime's stop line and boot event cite 1139 instead for a `sceNetAdhoc` function, and 4323 for another `sceNet`, `sceHttp` or `sceSsl` function. |
 | `unsupported-interpreter-form` | 118 | The interpreter met an instruction form it does not run. |

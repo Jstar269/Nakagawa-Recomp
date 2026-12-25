@@ -2483,7 +2483,19 @@
   },
   "stop_boundaries": {
     "names": {
+      "aot-return-scope-corrupt": {
+        "issue": 1034
+      },
+      "aot-return-scope-pop": {
+        "issue": 1034
+      },
       "aot-return-target-mismatch": {
+        "issue": 1034
+      },
+      "aot-return-tracking-corrupt": {
+        "issue": 1034
+      },
+      "aot-return-tracking-unavailable": {
         "issue": 1034
       },
       "display-unsupported": {
@@ -2527,6 +2539,9 @@
       },
       "null-data-pointer": {
         "issue": 363
+      },
+      "resume-fault": {
+        "issue": 2172
       },
       "target-not-executable": {
         "issue": 118

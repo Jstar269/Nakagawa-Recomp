@@ -41,6 +41,15 @@
 #include "guest_interp.h"     /* executable-span interpreter floor (issue #116) */
 #include "strbuf.h"
 #include "flight_recorder.h"
+/* dispatch_record_semantic_stop_issue writes its line without stdio. */
+#include <fcntl.h>
+#include <sys/stat.h>
+#if defined(_WIN32)
+#include <io.h>
+#include <wchar.h>
+#else
+#include <unistd.h>
+#endif
 
 uint8_t *g_mem = NULL;
 int sr_hit_hle = 0;
@@ -2164,15 +2173,32 @@ static const char *dispatch_validated_boundary_name(const char *boundary) {
 /* Every semantic stop names the public issue that tracks lifting it, so the event
  * line keeps one shape for every parser. */
 static void dispatch_record_semantic_stop_issue(const char *boundary, unsigned issue) {
-    const char *path = getenv("SR_BOOT_EVENT_FILE");
-    if (!path || !path[0] || !boundary || !boundary[0]) return;
-    boundary = dispatch_validated_boundary_name(boundary);
-    FILE *events = fopen(path, "ab");
-    if (!events) return;
-    fprintf(events,
+    if (!boundary || !boundary[0]) return;
+    /* No stdio stream: a stop for want of host memory (AOT_RETURN_TRACKING_UNAVAILABLE) must
+     * not need memory to say so. */
+    char line[192];
+    const int length = snprintf(line, sizeof line,
             "BOOT_EVENT phase=stop reason=semantic-boundary boundary=%s issue=%u\n",
-            boundary, issue);
-    fclose(events);
+            dispatch_validated_boundary_name(boundary), issue);
+    if (length <= 0 || (size_t)length >= sizeof line) return;
+#if defined(_WIN32)
+    /* The player's path comes in a Unicode environment (sched_record_deadlock_stop). */
+    const wchar_t *path = _wgetenv(L"SR_BOOT_EVENT_FILE");
+    if (!path || !path[0]) return;
+    const int events = _wopen(path, _O_WRONLY | _O_APPEND | _O_CREAT | _O_BINARY,
+                              _S_IREAD | _S_IWRITE);
+    if (events < 0) return;
+    (void)_write(events, line, (unsigned)length);
+    (void)_close(events);
+#else
+    const char *path = getenv("SR_BOOT_EVENT_FILE");
+    if (!path || !path[0]) return;
+    const int events = open(path, O_WRONLY | O_APPEND | O_CREAT, 0666);
+    if (events < 0) return;
+    const ssize_t written = write(events, line, (size_t)length);
+    (void)written;
+    (void)close(events);
+#endif
 }
 
 static void dispatch_record_semantic_stop(const char *boundary) {
@@ -2513,6 +2539,17 @@ static int dispatch_run_interp(
     return (int)interp_result;
 }
 
+/* A stop of the linked-call tracking itself: raises its fatal flow and records its name for the
+ * launcher. A flow that is fatal already belongs to a stop with a name: the records it discarded
+ * (sr_aot_return_boundary_discard_to_floor) are missed again by every enclosing call on the way
+ * out, and that is the same stop. */
+static void aot_return_stop(CpuState *s, const char *boundary, uint32_t call_pc) {
+    if (s->flow_kind == SR_FLOW_FATAL) return;
+    dispatch_record_semantic_stop_issue(boundary, 1034u);
+    s->flow_kind = SR_FLOW_FATAL;
+    s->flow_target = call_pc;
+}
+
 SrAotReturnBoundary *sr_aot_return_boundary_top;
 static SrAotReturnBoundary *sr_aot_return_boundaries;
 static size_t sr_aot_return_boundary_depth;
@@ -2594,8 +2631,7 @@ int sr_aot_return_boundary_scope_end(CpuState *s,
                 owner && owner[0] ? owner : "guest callback/interrupt",
                 scope->depth, sr_aot_return_boundary_depth);
         if (s) {
-            s->flow_kind = SR_FLOW_FATAL;
-            s->flow_target = call_pc;
+            aot_return_stop(s, "aot-return-scope-corrupt", call_pc);
             sr_flight_fatal(SR_FLIGHT_KIND_FATAL_DISPATCH, call_pc, 0u, 0u);
         }
     }
@@ -2655,8 +2691,7 @@ failed:
             "linked-call boundary stack at 0x%08" PRIx32 "\n",
             call_pc);
     sr_aot_return_boundary_discard_to_floor();
-    s->flow_kind = SR_FLOW_FATAL;
-    s->flow_target = call_pc;
+    aot_return_stop(s, "aot-return-tracking-unavailable", call_pc);
     sr_flight_fatal(SR_FLIGHT_KIND_FATAL_DISPATCH, call_pc, 0u, resume_pc);
     return 1;
 }
@@ -2851,9 +2886,10 @@ int sr_aot_return_boundary_end(CpuState *s) {
                     " lost its host return boundary\n",
                     call_pc);
         }
+        const char *name = sr_aot_return_boundary_floor != 0u ? "aot-return-scope-pop"
+                                                              : "aot-return-tracking-corrupt";
         sr_aot_return_boundary_discard_to_floor();
-        s->flow_kind = SR_FLOW_FATAL;
-        s->flow_target = call_pc;
+        aot_return_stop(s, name, call_pc);
         sr_flight_fatal(SR_FLIGHT_KIND_FATAL_DISPATCH, call_pc, 0u, 0u);
         return 1;
     }
@@ -2867,8 +2903,7 @@ int sr_aot_return_boundary_end(CpuState *s) {
                 " lost its host return boundary\n",
                 call_pc);
         sr_aot_return_boundary_discard_to_floor();
-        s->flow_kind = SR_FLOW_FATAL;
-        s->flow_target = call_pc;
+        aot_return_stop(s, "aot-return-tracking-corrupt", call_pc);
         sr_flight_fatal(SR_FLIGHT_KIND_FATAL_DISPATCH, call_pc, 0u, 0u);
         return 1;
     }
@@ -3667,6 +3702,7 @@ static struct {
 static void resume_fatal(CpuState *s, const char *what, uint32_t body, uint32_t pc) {
     fprintf(stderr, "SEMANTIC_BOUNDARY: RESUME_FAULT: %s body=0x%08" PRIx32 " pc=0x%08" PRIx32 "\n",
             what, body, pc);
+    dispatch_record_semantic_stop_issue("resume-fault", 2172u);
     if (s != NULL) {
         s->flow_kind = SR_FLOW_FATAL;
         s->flow_target = pc;
