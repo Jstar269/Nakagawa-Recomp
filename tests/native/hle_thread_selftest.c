@@ -5184,9 +5184,9 @@ static void test_io_file_patch(void) {
     const unsigned reports = g_end_report_count;
     /* Every span near each edge, against a file patched whole by this test. */
     int same = 1;
-    static const uint32_t near[] = {0u, 2040u, FILE_PATCH_SIZE - 8u};
+    static const uint32_t near_end[] = {0u, 2040u, FILE_PATCH_SIZE - 8u};
     for (size_t e = 0; e < 3u; e++)
-        for (uint32_t offset = near[e]; same && offset < near[e] + 16u && offset < FILE_PATCH_SIZE; offset++)
+        for (uint32_t offset = near_end[e]; same && offset < near_end[e] + 16u && offset < FILE_PATCH_SIZE; offset++)
             for (uint32_t count = 1u; same && count <= 20u; count++)
                 same = file_patch_read_is(fd, offset, count, want);
     expect(same, "file patch: reads across, inside and beside a range give the patched bytes");
