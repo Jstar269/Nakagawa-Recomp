@@ -366,6 +366,11 @@ void sdl3vk_set_show_done(Sdl3VkShowDone done);
  * submitted to that queue before it. So what a show pass left in a buffer of its own may be read
  * once this has reached its submission's serial. */
 uint64_t sdl3vk_present_completed(void);
+/* The present submissions the GPU has not finished now, asked of their fences without a wait. 0
+ * while presents may wait for the display (sdl3vk_set_present_nowait(0)): those runs keep every
+ * frame. A display with room lets go of an image within one of its refreshes, so one unfinished
+ * submission is usual, and two say that the GPU or the display is behind. */
+int sdl3vk_present_backlog(void);
 /* Presents what the show pass returns for no source. It pumps the SDL event loop and samples
  * window input as every present does; it takes no capture (an armed capture fails: there is no
  * source image). Returns as the other presents do, and 0 with nothing to show or no pass. */
@@ -466,6 +471,11 @@ int  sdl3vk_renderer_terminal(void);
 void     sdl3vk_set_present_nowait(int on);
 /* Game-frame presents that returned SDL3VK_PRESENT_DISPLAY_BUSY since sdl3vk_init. */
 uint64_t sdl3vk_present_busy_count(void);
+/* 1 when the newest game-frame present met a window that can show nothing: it is minimized or has
+ * no pixels, it has no surface, or the app is in the background. Such a present may report any
+ * result (a minimized window's swapchain is out of date, so it fails), and none of them says that
+ * the device is too slow. */
+int      sdl3vk_present_unseen(void);
 
 /* Test-only present fault injection seam for selftests. Takes an int so this header
  * stays vulkan.h-free (pass VkResult value). */
