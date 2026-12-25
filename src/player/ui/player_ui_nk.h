@@ -52,7 +52,8 @@ typedef enum {
     PLAYER_UI_ROUTE_ANDROID = 13,  /* a title's Build for Android (#3956, Experimental) */
     PLAYER_UI_ROUTE_LEAVE = 14,    /* Back at the library: leave full screen or quit (#5343) */
     PLAYER_UI_ROUTE_ADD_BUILD = 15, /* "Add this game build?" before a build from the inbox */
-    PLAYER_UI_ROUTE_UPDATE_QUESTION = 16 /* "Tell me when a newer version is out?" (#5840) */
+    PLAYER_UI_ROUTE_UPDATE_QUESTION = 16, /* "Tell me when a newer version is out?" (#5840) */
+    PLAYER_UI_ROUTE_ONLINE_UPDATE = 18 /* "Nakagawa 0.1.2 is out" before an online game (#5839) */
 } PlayerUiRoute;
 
 /* The player's version: the one place it is written. The About page shows
@@ -191,6 +192,9 @@ typedef enum {
                                            1 for Add, 0 for Cancel */
     PLAYER_UI_ACTION_UPDATE_QUESTION,   /* the answer to "Tell me when a newer version is out?":
                                            .choice_index is 1 for Yes, 0 for No */
+    PLAYER_UI_ACTION_ONLINE_UPDATE,     /* the answer to "Nakagawa 0.1.2 is out": .choice_index
+                                           is 1 for Update, 2 for Play anyway, 0 for Cancel
+                                           (PlayerOnlineUpdateAnswer) */
     PLAYER_UI_ACTION_CANCEL_SAVES_MOVE, /* the start card's Cancel while the saves move (#2744) */
     PLAYER_UI_ACTION_BUILD_FOR_ANDROID, /* the title page's Build for Android (#3956) */
     PLAYER_UI_ACTION_ANDROID,           /* a Build for Android dialog control; .primary carries
@@ -1134,6 +1138,7 @@ typedef struct {
     bool online_play_list_busy;           /* a download is running: Refresh waits */
     bool online_play_list_live;           /* the list was downloaded, not the shipped copy */
     bool online_play_list_downloadable;   /* this build has a transport for it */
+    bool update_check_available;          /* so the card says a game's start asks GitHub (#5839) */
     /* Local play (#4085, Experimental): its switch on the Online and developer page, and its card,
        which the card page shows instead of Online play's while local_play_card is set. */
     bool local_play;
@@ -1569,6 +1574,8 @@ enum {
     PLAYER_UI_ID_ADD_BUILD_ADD = 0x4417u,
     PLAYER_UI_ID_UPDATE_QUESTION_YES = 0x4418u,
     PLAYER_UI_ID_UPDATE_QUESTION_NO = 0x4419u,
+    PLAYER_UI_ID_ONLINE_UPDATE_UPDATE = 0x441Au,
+    PLAYER_UI_ID_ONLINE_UPDATE_PLAY = 0x441Bu,
     PLAYER_UI_ID_SAVES_BACK_UP = 0x4421u,
     PLAYER_UI_ID_SAVES_ADD = 0x4422u,
     PLAYER_UI_ID_SAVES_OPEN_FOLDER = 0x4423u,
@@ -1953,6 +1960,16 @@ typedef struct {
 } PlayerUiAddBuildModel;
 
 PlayerUiAction player_ui_screen_add_build(NkUi *ui, const PlayerUiAddBuildModel *model);
+
+/* "Nakagawa 0.1.2 is out", before a game starts with Online play on (#5839). UPDATE holds focus
+   first; Back cancels the launch. */
+typedef struct {
+    const char *version;
+    float logical_width;
+    float logical_height;
+} PlayerUiOnlineUpdateModel;
+
+PlayerUiAction player_ui_screen_online_update(NkUi *ui, const PlayerUiOnlineUpdateModel *model);
 bool player_ui_beside_flow_card(const NkUi *ui, float x, float y);
 
 /* "Tell me when a newer version is out?", once after the nickname prompt (#5840). YES holds

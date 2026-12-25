@@ -3713,6 +3713,11 @@ static void settings_dialog(NkUi *ui, const PlayerUiSettingsModel *model, float 
                the day it can (#5842). */
             nk_ui_text_role(ui, SET_ID_TEXT + 0x791u, NK_UI_STR(SETTINGS_ONLINE_CONSENT_PLAYER_COUNT),
                             NK_UI_TYPE_BODY_S, theme->paper);
+            if (model->update_check_available) {
+                nk_ui_text_role(ui, SET_ID_TEXT + 0x793u,
+                                NK_UI_STR(SETTINGS_ONLINE_CONSENT_UPDATE_CHECK),
+                                NK_UI_TYPE_BODY_S, theme->paper);
+            }
             nk_ui_text_role(ui, SET_ID_TEXT + 0x78Bu,
                             NK_UI_STR(SETTINGS_ONLINE_CONSENT_UNSHARED_DATA),
                             NK_UI_TYPE_BODY_S, theme->paper);

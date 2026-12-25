@@ -465,6 +465,7 @@ typedef enum { FLOW_NONE = 0, FLOW_BUILD, FLOW_BUILT, FLOW_BUILD_PARTS, FLOW_CON
                FLOW_PAGE_ACE_OFFER,
                /* The library's Back question (#5343), at its longest. */
                FLOW_PAGE_LEAVE, FLOW_PAGE_ADD_BUILD, FLOW_PAGE_UPDATE_QUESTION,
+               FLOW_PAGE_ONLINE_UPDATE,
 #ifdef NK_UI_PSEUDO_LAYOUT_TEST
                FLOW_PAGE_LOVE_ALL,
 #endif
@@ -940,6 +941,7 @@ static PlayerUiAction draw_settings_case(NkUi *ui, FlowCase which) {
                                        : "Downloaded now from the list's host.";
         settings.online_play_list_live = !g_online_play_list_shipped;
         settings.online_play_list_downloadable = g_online_play_list_downloadable;
+        settings.update_check_available = g_online_play_list_downloadable;
     }
     settings.share_system_libraries = true;
     settings.build_speed = "Background";
@@ -2001,6 +2003,10 @@ static PlayerUiAction draw_page_case(NkUi *ui, FlowCase which) {
     if (which == FLOW_PAGE_UPDATE_QUESTION) {
         PlayerUiUpdateQuestionModel question = {g_flow_width, g_flow_height};
         return player_ui_screen_update_question(ui, &question);
+    }
+    if (which == FLOW_PAGE_ONLINE_UPDATE) {
+        PlayerUiOnlineUpdateModel update = {"0.1.2", g_flow_width, g_flow_height};
+        return player_ui_screen_online_update(ui, &update);
     }
     if (which == FLOW_PAGE_STOP) {
         PlayerUiStopModel stop;
@@ -3342,7 +3348,7 @@ static void test_router(void) {
           !nk_ui_router_push(router, (PlayerUiRoute)0) &&
           !nk_ui_router_replace(router, (PlayerUiRoute)(PLAYER_UI_ROUTE_REMOVE + 1)) &&
           !nk_ui_router_push(router, (PlayerUiRoute)(PLAYER_UI_ROUTE_REMOVE + 1)) &&
-          !nk_ui_router_push(router, (PlayerUiRoute)(PLAYER_UI_ROUTE_UPDATE_QUESTION + 1)),
+          !nk_ui_router_push(router, (PlayerUiRoute)(PLAYER_UI_ROUTE_ONLINE_UPDATE + 1)),
           "router refuses routes it does not draw");
     CHECK(nk_ui_router_current(router) == PLAYER_UI_ROUTE_ABOUT &&
           nk_ui_router_depth(router) == 1u, "a refused route leaves the stack alone");
@@ -12631,7 +12637,7 @@ static void test_online_play_text_is_never_cut(void) {
            and that a nickname a game saved goes in place of the setting's (review of #2832,
            2026-11-20), whole at the minimum window with Larger text and at 1280 x 720. */
         static const char *const told[] = {"metadata.ppsspp.org", "- The name of the room",
-                                           "instead.", "how many people"};
+                                           "instead.", "how many people", "Nakagawa asks GitHub"};
         static const struct { int w; int h; int pct; } at[] = {{960, 540, 150},
                                                                {1280, 720, 100}};
         for (size_t i = 0u; i < sizeof(at) / sizeof(at[0]); ++i) {
@@ -12663,6 +12669,14 @@ static void test_online_play_text_is_never_cut(void) {
               "without a download the Online play card says the shipped list is used, whole at "
               "960 x 540, 150% text");
         g_flow_text_size_pct = saved;
+        /* Nor does it name the version check at a game's start (#5839), which it never makes. */
+        for (int can = 0; can < 2; ++can) {
+            g_online_play_list_downloadable = can == 1;
+            CHECK(flow_case_fits(FLOW_SETTINGS_ONLINE_PLAY_CARD, 2560, 1440, dump, sizeof(dump)) &&
+                      dump_says(dump, "Nakagawa never sends saves") &&
+                      dump_says(dump, "Nakagawa asks GitHub whether a newer version is out.") == (can == 1),
+                  "the Online play card names the version check only in a build that can make it");
+        }
         g_online_play_list_downloadable = true;
     }
     CHECK(online_play_console_button_stays_in_view(),
@@ -15949,7 +15963,8 @@ static bool capture_text_size(const char *directory, const NkUiTextBackend *text
         {FLOW_PAGE_ANDROID_READY, "android-ready", PLAYER_UI_ID_ANDROID_OPEN_FOLDER, false},
         {FLOW_PAGE_LEAVE, "leave", PLAYER_UI_ID_LEAVE_CANCEL, false},
         {FLOW_PAGE_ADD_BUILD, "add-build", PLAYER_UI_ID_ADD_BUILD_CANCEL, false},
-        {FLOW_PAGE_UPDATE_QUESTION, "update-question", PLAYER_UI_ID_UPDATE_QUESTION_YES, false}
+        {FLOW_PAGE_UPDATE_QUESTION, "update-question", PLAYER_UI_ID_UPDATE_QUESTION_YES, false},
+        {FLOW_PAGE_ONLINE_UPDATE, "online-update", PLAYER_UI_ID_ONLINE_UPDATE_UPDATE, false}
     };
     SDL_Surface *surface = SDL_CreateSurface(pixel_w, pixel_h, SDL_PIXELFORMAT_RGBA32);
     SDL_Renderer *renderer = surface != NULL ? SDL_CreateSoftwareRenderer(surface) : NULL;
@@ -19192,6 +19207,66 @@ static void test_update_question(void) {
         }
         CHECK(flow_case_text_holds(FLOW_PAGE_UPDATE_QUESTION, sizes[i].w, sizes[i].h, FLOW_ID_LEAD,
                                    "Updates."), "its text is there to the last word");
+    }
+    g_flow_text_size_pct = saved;
+}
+
+static PlayerUiAction online_update_frame(NkUi *ui, NkUiId activate_id, char *dump, size_t dump_size) {
+    PlayerUiOnlineUpdateModel model = {"0.1.2", 1280.0f, 800.0f};
+    if (activate_id != 0u) {
+        NkUiEvent activate;
+        nk_ui_focus(ui, activate_id);
+        memset(&activate, 0, sizeof(activate));
+        activate.type = NK_UI_EV_ACTIVATE;
+        activate.down = true;
+        nk_ui_push_event(ui, &activate);
+    }
+    nk_ui_begin(ui, 0.0);
+    PlayerUiAction result = player_ui_screen_online_update(ui, &model);
+    (void)end_frame(ui);
+    (void)dump_frame(ui, dump, dump_size);
+    return result;
+}
+
+/* "Nakagawa 0.1.2 is out" before an online game (#5839): the version, why it matters, UPDATE first
+   and in focus, then PLAY ANYWAY, each with its answer. Whole in small windows and with big text. */
+static void test_online_update_asks_before_the_game(void) {
+    static char dump[CASE_DUMP_CAP];
+    NkUiTextBackend text = screen_test_text_backend();
+    NkUiConfig config = {0};
+    config.host = NK_UI_HOST_LAUNCHER;
+    config.text = &text;
+    NkUi *ui = screen_ui_create(&config);
+    CHECK(ui != NULL, "create the question about a newer version");
+    if (ui == NULL) return;
+    set_test_viewport(ui, 1280, 800);
+    for (int frame = 0; frame < 2; ++frame) (void)online_update_frame(ui, 0u, dump, sizeof(dump));
+    CHECK(nk_ui_focused(ui) == PLAYER_UI_ID_ONLINE_UPDATE_UPDATE, "Update has the first focus");
+    CHECK(dump_says(dump, "Nakagawa 0.1.2 is out"), "the title names the version");
+    CHECK(dump_says(dump, "Everyone in an online room needs the same version. Do you want to update "
+                          "first?"), "and why it is asked now");
+    const char *update = strstr(dump, "\"UPDATE\""), *play = strstr(dump, "\"PLAY ANYWAY\"");
+    CHECK(update != NULL && play != NULL && update < play, "Update, then Play anyway");
+    PlayerUiAction act = online_update_frame(ui, PLAYER_UI_ID_ONLINE_UPDATE_UPDATE, dump, sizeof(dump));
+    CHECK(act.kind == PLAYER_UI_ACTION_ONLINE_UPDATE && act.choice_index == 1, "Update's answer");
+    act = online_update_frame(ui, PLAYER_UI_ID_ONLINE_UPDATE_PLAY, dump, sizeof(dump));
+    CHECK(act.kind == PLAYER_UI_ACTION_ONLINE_UPDATE && act.choice_index == 2, "Play anyway's answer");
+    nk_ui_destroy(ui);
+    static const struct { int w, h, pct; } sizes[] = {
+        {1280, 720, 100}, {960, 540, 100}, {1280, 720, 150}, {960, 540, 150}, {640, 480, 150},
+        {800, 360, 150}};
+    static const char *const labels[] = {"UPDATE", "PLAY ANYWAY"};
+    const int saved = g_flow_text_size_pct;
+    for (size_t i = 0u; i < sizeof(sizes) / sizeof(sizes[0]); ++i) {
+        g_flow_text_size_pct = sizes[i].pct;
+        for (size_t b = 0u; b < sizeof(labels) / sizeof(labels[0]); ++b) {
+            CHECK(flow_case_scrolled_shows_whole(FLOW_PAGE_ONLINE_UPDATE, sizes[i].w, sizes[i].h,
+                                                 labels[b]),
+                  "the question's buttons are whole");
+        }
+        CHECK(flow_case_text_holds(FLOW_PAGE_ONLINE_UPDATE, sizes[i].w, sizes[i].h, FLOW_ID_LEAD,
+                                   "first?"),
+              "its text is there to the last word");
     }
     g_flow_text_size_pct = saved;
 }
@@ -23012,6 +23087,7 @@ int main(int argc, char **argv) {
     test_leave_asks_first();
     test_add_build_asks_first();
     test_update_question();
+    test_online_update_asks_before_the_game();
     test_rebuild_prompt_reminder_and_banner();
     test_rebuild_choice_goldens();
     test_build_queue_screens();
