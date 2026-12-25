@@ -5885,13 +5885,29 @@ static void project_cvtx(const CVtx *c, Vtx *o) {
 }
 
 /* project_cvtx for the corner of a triangle or sprite: with w 1 it goes where a PSP puts it (ge_shared.h,
- * line_end_grid). Points and lines keep project_cvtx. */
+ * line_end_grid). Points keep project_cvtx; the ends of a line have project_line_cvtx. */
 static void project_corner_cvtx(const CVtx *c, Vtx *o) {
     project_cvtx(c, o);
     if (o->rw != 1.0f) return;
     o->x = line_end_grid(c->cx * decode_float24(ge.viewport_raw[0]), decode_float24(ge.viewport_raw[3])) -
            (float)(ge.offsetx & 0xFFFF) / 16.0f;
     o->y = line_end_grid(c->cy * decode_float24(ge.viewport_raw[1]), decode_float24(ge.viewport_raw[4])) -
+           (float)(ge.offsety & 0xFFFF) / 16.0f;
+}
+
+/* Where a PSP puts the end of a transform-mode line (ge_shared.h, line_end_grid).
+ * Measured for lines (PSP-GE-FAMILY-002, #5777) with centres 2048 and 3832 only: 33 lines of 58 to 3760
+ * pixels, 18 of them with ends off the grid, half of those drawn from the other end; rounding to the nearest
+ * or the lower sixteenth misses up to six pixels of a line. For a centre below 2048 the rule is carried over
+ * from triangles and sprites (PSP-GE-FAMILY-003, centres 1000, 2048 and 3000); no line was measured there.
+ * The position is multiplied by the scale before the divide by w, as in transform_model_vtx_clip's range check:
+ * times 1/w, or divided first, an end exactly on a pixel row can come out one float step short, and the cut
+ * makes a whole sixteenth of it. What a PSP does with w other than 1 is not measured. */
+static void project_line_cvtx(const CVtx *c, Vtx *o) {
+    project_cvtx(c, o);
+    o->x = line_end_grid(c->cx * decode_float24(ge.viewport_raw[0]) / c->cw, decode_float24(ge.viewport_raw[3])) -
+           (float)(ge.offsetx & 0xFFFF) / 16.0f;
+    o->y = line_end_grid(c->cy * decode_float24(ge.viewport_raw[1]) / c->cw, decode_float24(ge.viewport_raw[4])) -
            (float)(ge.offsety & 0xFFFF) / 16.0f;
 }
 
@@ -7045,7 +7061,7 @@ static void submit_model_line(const ModelVtx *a,const ModelVtx *b,int through){
     if(dx<0){CVtx t;clip_lerp_cvtx(&x,&y,dx/(dx-dy),&t);x=t;}
     else if(dy<0){CVtx t;clip_lerp_cvtx(&y,&x,dy/(dy-dx),&t);y=t;}
     if(x.cw<=NEAR_W||y.cw<=NEAR_W||clip_vtx_out_of_range(&x)||clip_vtx_out_of_range(&y))return;
-    Vtx vx,vy;project_cvtx(&x,&vx);project_cvtx(&y,&vy);draw_line_vtx(&vx,&vy,1);
+    Vtx vx,vy;project_line_cvtx(&x,&vx);project_line_cvtx(&y,&vy);draw_line_vtx(&vx,&vy,1);
 }
 
 static void submit_model_point(const ModelVtx *a,int through){
@@ -8365,7 +8381,7 @@ static void draw_prim_xform_lines(const DrawPrimCtx *c) {
         /* PPSSPP ProcessLine: clip-created endpoints outside the screen grid kill the line. */
         if (clip_vtx_out_of_range(&ca) || clip_vtx_out_of_range(&cb)) { s_stat.nearclip++; continue; }
         Vtx a, b;
-        project_cvtx(&ca,&a); project_cvtx(&cb,&b);
+        project_line_cvtx(&ca,&a); project_line_cvtx(&cb,&b);
         draw_line_vtx(&a,&b,1);
     }
 }
