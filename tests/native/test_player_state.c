@@ -39501,6 +39501,14 @@ int main(int argc, char **argv) {
             assert(player_launch_achievements_block(&block_work) != NULL &&
                    strstr(player_launch_achievements_block(&block_work), "Cheats are on") != NULL);
             block_work.cheats_session = false;
+            /* Mods, which the game takes from this program's environment (#6047). */
+            native_test_set_env("SR_MODS", "Better text");
+            assert(player_launch_achievements_block(&block_work) != NULL &&
+                   strcmp(player_launch_achievements_block(&block_work),
+                          "Mods are on, and a changed game earns nothing.") == 0);
+            assert(player_app_achievements_block(s_app2, -1) != NULL);
+            native_test_set_env("SR_MODS", NULL);
+            assert(player_launch_achievements_block(&block_work) == NULL);
             snprintf(block_work.game.enhancement_package_id,
                      sizeof(block_work.game.enhancement_package_id), "%s", "synthetic-cull");
             block_work.game.enhancement_hook_only = true;

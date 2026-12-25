@@ -4019,7 +4019,7 @@ bool player_app_open_achievements_sign_in(PlayerApp *app);
 void player_app_close_achievements_sign_in(PlayerApp *app);
 /* Why RetroAchievements is off for a game, or NULL when nothing stops it (#1316, maintainer
  * decision 2026-11-20): an unlock is earned only in the game as released. Cheats on (the stored
- * switch or this session's --cheats) or a launch with the title's 60 FPS game-logic package,
+ * switch or this session's --cheats), mods (SR_MODS in this program's environment, #6047) or a launch with the title's 60 FPS game-logic package,
  * which changes the game's speed, turn it off for that launch: no achievement set is loaded and
  * no frame is evaluated. So does a title file that loads the game below PSP user memory, where an
  * achievement's PSP addresses are not the game's (#5659). The text says so in the UI. Presentation-only parts (filtering,

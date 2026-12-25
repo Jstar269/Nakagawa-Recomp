@@ -232,7 +232,7 @@ static size_t s_placed_count;
 static ModFile **s_moved;      /* the ones with new sectors, sorted by old_lba */
 static size_t s_moved_count;
 static ModPatch *s_patches;    /* sorted by position */
-static size_t s_patch_count;
+static size_t s_patch_count, s_patch_capacity;
 static ModOpen s_open[MODS_OPEN_MAX];
 static uint64_t s_open_clock;
 static uint64_t s_first_new, s_end;    /* the first byte after the image's sectors, and the last new one's end */
@@ -288,7 +288,7 @@ void iso_mods_clear(void) {
     s_moved_count = 0;
     free(s_patches);
     s_patches = NULL;
-    s_patch_count = 0;
+    s_patch_count = s_patch_capacity = 0;
     s_end = s_first_new = 0;
     s_lost_mod = NULL;
     free(s_names);
@@ -299,6 +299,17 @@ void iso_mods_clear(void) {
 /* ---- Reading ---- */
 
 uint64_t iso_mods_end(uint64_t file_size) { return iso_mods_active ? s_end : file_size; }
+
+bool iso_mods_one_file(uint64_t record, uint64_t joliet_record) {
+    size_t low = 0, high = iso_mods_active ? s_files.count : 0u;
+    while (low < high) {
+        size_t mid = low + (high - low) / 2u;
+        if (s_files.items[mid].record < record) low = mid + 1u;
+        else high = mid;
+    }
+    return iso_mods_active && low < s_files.count && s_files.items[low].record == record &&
+           s_files.items[low].joliet_record == joliet_record;
+}
 
 /* A name for the log: a mod's folder can hold any byte, and the log is a terminal. */
 static const char *mods_shown(const char *name, char out[256]) {
@@ -850,11 +861,35 @@ static void mods_put_both(uint8_t *p, uint32_t value) {
     for (unsigned i = 0; i < 4u; i++) p[i] = p[7u - i] = (uint8_t)(value >> (8u * i));
 }
 
-static void mods_patch_record(uint64_t record, const ModFile *f) {
+static ModPatch *mods_patch_add(uint64_t at) {
+    if (!mods_grow((void **)&s_patches, s_patch_count, &s_patch_capacity, sizeof(ModPatch))) return NULL;
     ModPatch *p = &s_patches[s_patch_count++];
-    p->at = record + 2u;
+    p->at = at;
+    return p;
+}
+
+static bool mods_patch_record(uint64_t record, const ModFile *f) {
+    ModPatch *p = mods_patch_add(record + 2u);
+    if (!p) return false;
     mods_put_both(p->bytes, f->lba);
     mods_put_both(p->bytes + 8, f->size);
+    return true;
+}
+
+/* The disc's new size, in the descriptor of every volume (ECMA-119 8.4.8 and 8.5.8): the plain names have one and
+ * the long names (Joliet) another. The field is eight bytes; the eight behind it stay as they are. */
+static bool mods_patch_volumes(void) {
+    for (uint64_t at = 16u * SECTOR_SIZE; at + SECTOR_SIZE <= s_reader->file_size; at += SECTOR_SIZE) {
+        uint8_t head[6];
+        if (nk_iso_reader_read(s_reader, 0u, at, head, sizeof(head)) != (int)sizeof(head)) return false;
+        if (memcmp(head + 1, "CD001", 5) != 0 || head[0] == 255u) return true;
+        if (head[0] != 1u && head[0] != 2u) continue;
+        ModPatch *p = mods_patch_add(at + 80u);
+        if (!p || nk_iso_reader_read(s_reader, 0u, p->at, p->bytes, MODS_PATCH_BYTES) != (int)MODS_PATCH_BYTES)
+            return false;
+        mods_put_both(p->bytes, (uint32_t)(s_end / SECTOR_SIZE));
+    }
+    return true;
 }
 
 /* Lay out the chosen files, and only then serve them. */
@@ -863,25 +898,18 @@ static bool mods_serve(void) {
     if (!mods_place(&s_files, &s_extents)) return false;
     s_placed = malloc(s_files.count * sizeof(*s_placed));
     s_moved = malloc(s_files.count * sizeof(*s_moved));
-    s_patches = malloc((2u * s_files.count + 1u) * sizeof(*s_patches));
-    if (!s_placed || !s_moved || !s_patches) return false;
+    if (!s_placed || !s_moved) return false;
     for (size_t i = 0; i < s_files.count; i++) {
         ModFile *f = &s_files.items[i];
-        mods_patch_record(f->record, f);
-        if (f->joliet_record) mods_patch_record(f->joliet_record, f);
+        if (!mods_patch_record(f->record, f)) return false;
+        if (f->joliet_record && !mods_patch_record(f->joliet_record, f)) return false;
         if (f->sectors) s_placed[s_placed_count++] = f;
         if (f->lba != f->old_lba && f->old_sectors && !f->shared) s_moved[s_moved_count++] = f;
     }
     qsort(s_placed, s_placed_count, sizeof(*s_placed), mods_by_lba);
     qsort(s_moved, s_moved_count, sizeof(*s_moved), mods_by_old_lba);
     if (s_end > s_reader->file_size && s_end != s_first_new) {
-        /* The volume's own size (ECMA-119 8.4.8), eight bytes; the other eight are zero there. */
-        ModPatch *p = &s_patches[s_patch_count];
-        const uint64_t at = 16u * SECTOR_SIZE + 80u;
-        if (nk_iso_reader_read(s_reader, 0u, at, p->bytes, MODS_PATCH_BYTES) != (int)MODS_PATCH_BYTES) return false;
-        p->at = at;
-        mods_put_both(p->bytes, (uint32_t)(s_end / SECTOR_SIZE));
-        s_patch_count++;
+        if (!mods_patch_volumes()) return false;
     } else {
         s_end = s_reader->file_size;
     }
@@ -924,7 +952,7 @@ static bool mods_take(ModFiles *files) {
 static void mods_left_out(const char *mod, const ModFault *fault) {
     char name[256];
     if (!s_state.left_out++) {
-        snprintf(s_state.first_left_out, sizeof(s_state.first_left_out), "%s", mod);
+        (void)mods_shown(mod, s_state.first_left_out);
         s_state.first_reason = fault->why;
     }
     fprintf(stderr, "DISC_MODS: '%s' is left out: %s%s%s%s\n", mods_shown(mod, name), fault->why,
@@ -944,6 +972,7 @@ void iso_mods_load(void) {
     }
     char *root = mods_env("SR_MODS_DIR");
     if (!root) {
+        s_state.off = ISO_MODS_OFF_NO_FOLDER;
         fprintf(stderr, "DISC_MODS: SR_MODS names mods, but SR_MODS_DIR names no folder; no mod is used\n");
         free(list);
         return;
@@ -997,11 +1026,11 @@ void iso_mods_state(IsoModsState *out) {
     ISO_UNLOCK();
 }
 
-int iso_mods_lost(char *mod, size_t size) {
+int iso_mods_lost(char mod[256]) {
     ISO_LOCK();
     const char *name = s_lost_mod;
     s_lost_mod = NULL;
-    if (name) snprintf(mod, size, "%s", name);
+    if (name) (void)mods_shown(name, mod);
     ISO_UNLOCK();
     return name != NULL;
 }

@@ -835,8 +835,14 @@ void sr_mods_start(void) {
     char text[192];
     if (mods.off == ISO_MODS_OFF_ONLINE) {
         gui_toast(SR_MODS_OFF_HEAD, "With Online play or Local play on, everyone plays the original game.");
-    } else if (mods.off) {
+    } else if (mods.off == ISO_MODS_OFF_RECORDING) {
         gui_toast(SR_MODS_OFF_HEAD, "This start records or replays the game, so it runs without mods.");
+    } else if (mods.off == ISO_MODS_OFF_STATES) {
+        gui_toast(SR_MODS_OFF_HEAD, "This start saves or loads states, so the game runs without mods.");
+    } else if (mods.off == ISO_MODS_OFF_NO_FOLDER) {
+        gui_toast(SR_MODS_OFF_HEAD, "SR_MODS_DIR names no folder, so the game runs without mods.");
+    } else if (mods.off) {
+        gui_toast(SR_MODS_OFF_HEAD, "This start checks the game as it is, so it runs without mods.");
     } else if (mods.failed) {
         gui_toast(SR_MODS_OFF_HEAD, "The disc's folders can't all be read, so the game runs without mods.");
     } else if (mods.left_out > 1u) {
@@ -853,7 +859,7 @@ void sr_mods_start(void) {
 /* A read that failed because a mod's file is not the one the game started with. */
 static void io_mod_lost_note(void) {
     char mod[256], text[192];
-    if (!iso_mods_lost(mod, sizeof(mod))) return;
+    if (!iso_mods_lost(mod)) return;
     snprintf(text, sizeof(text), "%s was changed or removed while the game runs. Start the game again.",
              strlen(mod) > 60u ? "A mod" : mod);
     gui_toast("Mod file missing", text);

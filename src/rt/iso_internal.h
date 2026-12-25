@@ -108,6 +108,8 @@ int iso_mods_read(uint32_t lba, uint32_t offset, uint8_t *dst, uint32_t bytes);
 void iso_mods_patch(uint64_t at, uint8_t *dst, uint32_t bytes);
 /* Where the disc ends, in bytes: after the new sectors. */
 uint64_t iso_mods_end(uint64_t file_size);
+/* Whether a plain and a long name's record are one file of a mod, which tells also for an empty one. */
+bool iso_mods_one_file(uint64_t record, uint64_t joliet_record);
 int nk_iso_reader_read(NkIsoReader *reader, uint32_t lba, uint64_t offset, void *dst, uint32_t bytes);
 
 uint16_t iso_volume_sequence(const uint8_t *p);

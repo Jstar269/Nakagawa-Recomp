@@ -3604,7 +3604,7 @@ int iso_sector_count(uint32_t *out_sectors) {
 
 int iso_init(void) { return -1; }
 void iso_mods_state(IsoModsState *out) { memset(out, 0, sizeof(*out)); }
-int iso_mods_lost(char *mod, size_t size) { (void)mod; (void)size; return 0; }
+int iso_mods_lost(char mod[256]) { (void)mod; return 0; }
 int iso_mods_keep_disc_file(const char *usrdir_path) { (void)usrdir_path; return 1; }
 
 /* scePsmfPlayer NIDs and results (public PSP NIDs; same values the executable HLE harness

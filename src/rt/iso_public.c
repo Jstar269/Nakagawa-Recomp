@@ -455,7 +455,7 @@ static bool iso_merge_joliet(IsoDirectory *dir, IsoDirectory *extra) {
                 taken = true;
                 break;
             }
-            if (k < primary && iso_same_file(p, j)) {
+            if (k < primary && (iso_same_file(p, j) || iso_mods_one_file(p->record, j->record))) {
                 match = p;
                 same++;
             }

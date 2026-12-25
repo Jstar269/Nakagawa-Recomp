@@ -5300,12 +5300,20 @@ static bool achievements_game_moved(const GameRecord *game) {
     return moved;
 }
 
+/* A game started from here inherits this environment, and SR_MODS turns its mods on (#6047, src/rt/iso_mods.c). */
+static bool achievements_mods_on(void) {
+    const char *mods = getenv("SR_MODS");
+    return mods && mods[0];
+}
+
 /* The game's layout comes first: turning cheats or 60 FPS game logic off would not help there. */
 static const char *achievements_block_reason(bool moved, bool cheats, bool timing_package) {
     if (moved)
         return "Achievements don't work in this game yet.";
     if (cheats)
         return "Cheats are on, and a changed game earns nothing.";
+    if (achievements_mods_on())
+        return "Mods are on, and a changed game earns nothing.";
     if (timing_package)
         return "60 FPS game logic changes the game's speed, so it earns nothing.";
     return NULL;

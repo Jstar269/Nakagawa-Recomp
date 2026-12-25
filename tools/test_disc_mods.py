@@ -72,7 +72,7 @@ int main(void) {
                    s.overruled);
         } else if (!strcmp(line, "lost")) {
             char mod[256];
-            printf("%s\n", iso_mods_lost(mod, sizeof mod) ? mod : "-");
+            printf("%s\n", iso_mods_lost(mod) ? mod : "-");
         } else printf("?\n");
         fflush(stdout);
     }
@@ -179,10 +179,12 @@ def make_disc(tail: int = 0, long_names: bool = False, odd: bool = False) -> byt
     return bytes(image[:len(image) - tail])
 
 
-def read_volume(image: bytes) -> dict[str, tuple[int, bytes]]:
-    """Every file of an image, by this file's own reading of the primary volume."""
-    head = image[16 * SECTOR:17 * SECTOR]
+def read_volume(image: bytes, sector: int = 16) -> dict[str, tuple[int, bytes]]:
+    """Every file of an image, by this file's own reading of the volume described at `sector`, whose
+    size must hold all of the image."""
+    head = image[sector * SECTOR:(sector + 1) * SECTOR]
     assert head[1:6] == b"CD001"
+    names = "utf-16-be" if head[0] == 2 else "ascii"
     assert int.from_bytes(head[80:84], "little") == int.from_bytes(head[84:88], "big")
     assert int.from_bytes(head[80:84], "little") * SECTOR >= len(image)
     files: dict[str, tuple[int, bytes]] = {}
@@ -197,7 +199,7 @@ def read_volume(image: bytes) -> dict[str, tuple[int, bytes]]:
             data = image[lba * SECTOR:lba * SECTOR + size]
             assert len(data) == size
             if name not in (b"\0", b"\1"):
-                path = prefix + name.decode().removesuffix(";1")
+                path = prefix + name.decode(names).removesuffix(";1")
                 if entry[25] & 2:
                     walk(path + "/", data)
                 else:
@@ -416,6 +418,21 @@ class DiscModsTests(unittest.TestCase):
         self.assertEqual(reader.read(END - 1, 0, 60000), image[(END - 1) * SECTOR:])
         self.assertEqual(reader.read(END + 9, 0, 16), b"")
 
+    def test_reads_that_begin_or_end_inside_a_changed_field(self) -> None:
+        """A folder's record names the new place and size, 16 bytes. Read from each byte to each byte
+        around them, as a game that reads the folder by sector may, and the same for the disc's size."""
+        self.mod("a", {f"{DATA}/ONE.BIN": pattern(59, 9000)})
+        reader = self.start("a")
+        expected = {23: record(b"ONE.BIN;1", END, 9000), 16: both(END + 5, 4)}
+        for sector, field in expected.items():
+            whole = reader.read(sector, 0, SECTOR) or b""
+            self.assertEqual(whole.count(field), 1)
+            at = whole.index(field)
+            first, last = max(at - 2, 0), at + (20 if sector == 23 else 10)
+            for start in range(first, last):
+                for end in range(start + 1, last + 1):
+                    self.assertEqual(reader.read(sector, start, end - start), whole[start:end], (start, end))
+
     def test_the_first_question_after_the_start(self) -> None:
         # Checking the mod has just read this folder from the disc's own records.
         self.mod("a", {f"{DATA}/ONE.BIN": pattern(58, 9000)})
@@ -483,6 +500,18 @@ class DiscModsTests(unittest.TestCase):
                     self.assertEqual(reader.lookup(f"{DATA}/{path}"), (END, 4097), reader.log())
                     self.assertEqual(reader.file(f"{DATA}/{path}"), new)
                 self.assertEqual(reader.file(f"{DATA}/one.bin"), FILES[f"{DATA}/ONE.BIN"][1])
+                # Both volumes hold the new sectors, and the rest of the second one's descriptor is the disc's.
+                image, was = reader.image(), disc.read_bytes()
+                self.assertEqual(read_volume(image, 16)[f"{DATA}/TWO.BIN"], (END, new))
+                self.assertEqual(read_volume(image, 17)[f"{DATA}/the second file.bin"], (END, new))
+                self.assertEqual(image[17 * SECTOR:17 * SECTOR + 80], was[17 * SECTOR:17 * SECTOR + 80])
+                self.assertEqual(image[17 * SECTOR + 88:20 * SECTOR], was[17 * SECTOR + 88:20 * SECTOR])
+                # An emptied file still has one entry, not one for each of its names.
+                shutil.rmtree(self.mods / name)
+                self.mod(name, {f"{DATA}/{name}": b""})
+                reader = self.start(name, disc)
+                listed = [reader.ask(f"list {i} {DATA}").split(" ", 3)[-1] for i in range(12)]
+                self.assertEqual(len([entry for entry in listed if entry in ("TWO.BIN", "the second file.bin")]), 1)
         # Two plain names and one long name for the same sectors: one of them would stay old.
         self.mod("twin", {f"{DATA}/SHORT.BIN": b"new"})
         reader = self.start("twin", disc)

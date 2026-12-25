@@ -6972,7 +6972,8 @@ static void test_io_split_file_of_a_disc_image(void) {
  * reads it, by sector name, through the block device and with a queued read, and finds one file.
  * MUTANT: iso_physical_lba or sceIoGetstat gives the old sector -- the sector name reads the disc's bytes.
  * MUTANT: iso_sector_count leaves the new sectors out -- the block device ends before the file.
- * MUTANT: io_iso_read says nothing of a lost file -- the player never learns why the game stops. */
+ * MUTANT: io_iso_read says nothing of a lost file -- the player never learns why the game stops.
+ * MUTANT: sr_enhancement_file_register does not tell iso_mods.c -- the mod replaces the package's file. */
 #define DISC_MODS_ROOT HLE_BUILD_ROOT "/hle_disc_mods"
 enum { DISC_MODS_NEW_BYTES = 5000, DISC_MODS_NEW_LBA = 40 };
 
@@ -7063,6 +7064,22 @@ static void test_io_disc_mods(void) {
     expect(disc_mods_start(image, "better text") == 1u && strstr(s_test_toast_text, "records or replays") != NULL,
            "disc mods: so does a recording");
     hle_test_setenv("SR_RECORD", NULL);
+    static const struct { const char *name, *value, *text; } offs[] = {
+        { "SR_LOADSTATE", "x.nkstate", "This start saves or loads states, so the game runs without mods." },
+        { "SR_HEADLESS_ACCEPT_PRESENTED_FRAMES", "3", "This start checks the game as it is, so it runs without mods." },
+        { "SR_MODS_DIR", NULL, "SR_MODS_DIR names no folder, so the game runs without mods." },
+    };
+    for (size_t i = 0; i < sizeof(offs) / sizeof(offs[0]); i++) {
+        char *was = hle_test_env_save(offs[i].name);
+        hle_test_setenv(offs[i].name, offs[i].value);
+        expect(disc_mods_start(image, "better text") == 1u && strcmp(s_test_toast_head, "Mods are off") == 0 &&
+                   strcmp(s_test_toast_text, offs[i].text) == 0,
+               "disc mods: a start that takes no mod gives its own reason");
+        hle_test_env_restore(offs[i].name, was);
+    }
+    expect(disc_mods_start(image, "a\nb\033[31m") == 1u &&
+               strcmp(s_test_toast_text, "a?b?[31m: it is not a folder's name.") == 0,
+           "disc mods: a mod's name is shown without its control characters");
     expect(disc_mods_start(image, "empty/better text") == 1u && strcmp(s_test_toast_head, "Mod left out") == 0 &&
                strcmp(s_test_toast_text, "empty: it holds no file under PSP_GAME.") == 0,
            "disc mods: a mod that is left out is named with its reason");
@@ -7145,6 +7162,19 @@ static void test_io_disc_mods(void) {
            "disc mods: the player is told once, with the mod's name");
     (void)ms_cell_fd_call(MS_CELL_CLOSE, fd, 0u, 0u);
     (void)ms_cell_fd_call(MS_CELL_CLOSE, raw, 0u, 0u);
+
+    /* An enhancement package rewrites LONG.BIN: a mod of the same file is left out, or the package would find
+     * other bytes than the disc's and stop the run. */
+    extern void sr_hle_test_enhancement_files_reset(void);
+    static const uint8_t disc_digest[32] = { 0 };
+    sr_hle_test_enhancement_files_reset();
+    expect(sr_enhancement_file_register("LONG.bin", disc_digest, data, 1u) == 1 &&
+               disc_mods_start(image, "better text") == 1u &&
+               strcmp(s_test_toast_text, "better text: an enhancement package of this game rewrites the same "
+                                         "file.") == 0 &&
+               ms_cell_path_call(MS_CELL_GETSTAT, guest, 0u) == 0u && MEM_R32(MS_CELL_STAT + 8u) == 2048u,
+           "disc mods: a file that an enhancement package registers stays the disc's");
+    sr_hle_test_enhancement_files_reset();
 
     hle_test_setenv("SR_MODS", NULL);
     hle_test_setenv("SR_MODS_DIR", NULL);

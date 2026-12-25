@@ -52,8 +52,8 @@ int iso_read(uint32_t lba, uint32_t offset, void *dst, uint32_t bytes) {
 
 void iso_mods_state(IsoModsState *out) { *out = (IsoModsState){0}; }
 
-int iso_mods_lost(char *mod, size_t size) {
-    (void)mod; (void)size;
+int iso_mods_lost(char mod[256]) {
+    (void)mod;
     return 0;
 }
 

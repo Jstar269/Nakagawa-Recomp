@@ -2141,10 +2141,13 @@ the disc's sectors for it.
 
 **Leave the folder alone while the game runs.** A file that is changed or removed then fails its reads, and a message
 names the mod. The game never gets the disc's bytes in its place, because it may have read a part of the file already.
+A change is seen by the file's size and its time of change. A program that writes into the file and sets both back as
+they were is not noticed, and the game then reads the new bytes.
 
 **Some starts run without mods**, and the log and a message say why: Online play and Local play, because there everyone
 plays the original game; recordings, replays and save states, because they have to work without a folder beside them; and
-acceptance runs.
+acceptance runs. A game started with `SR_MODS` set earns no
+[achievements](ONLINE_FEATURES.md), as with cheats.
 
 ### Public synthetic verification routes
 

@@ -48,6 +48,7 @@ typedef enum {
     ISO_MODS_OFF_RECORDING,
     ISO_MODS_OFF_STATES,
     ISO_MODS_OFF_ACCEPTANCE,
+    ISO_MODS_OFF_NO_FOLDER,    /* SR_MODS_DIR is not set */
 } IsoModsOff;
 
 typedef struct {
@@ -57,13 +58,14 @@ typedef struct {
     unsigned mods, files;      /* in use */
     unsigned left_out;         /* mods left out, whole */
     unsigned overruled;        /* files of a mod that an upper mod has too */
-    char first_left_out[256];  /* the first mod left out, and why */
+    char first_left_out[256];  /* the first mod left out, as the log names it, and why */
     const char *first_reason;
 } IsoModsState;
 
 void iso_mods_state(IsoModsState *out);
-/* 1 and the mod's name, once, when a read failed because a mod's file was changed or taken away. */
-int iso_mods_lost(char *mod, size_t size);
+/* 1 and the mod's name, as the log names it, once, when a read failed because a mod's file was
+ * changed or taken away. */
+int iso_mods_lost(char mod[256]);
 /* No mod may replace this file, named below PSP_GAME/USRDIR. Asked before the image opens. */
 int iso_mods_keep_disc_file(const char *usrdir_path);
 
