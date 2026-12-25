@@ -104,6 +104,11 @@ static uint32_t atrac_file_sample(const Atrac *a, int pos) {
     if (a->leadSamples) pos += a->leadSamples - a->at3SkipApplied;
     return pos > 0 ? (uint32_t)pos : 0u;
 }
+/* Whether the calls return exactly the track's samples, the last one what is left.  A play-once ATRAC3
+ * track does not yet: it keeps the decoder position until #3776 settles its end. */
+static int atrac_counts_output(const Atrac *a) {
+    return a->leadSamples && (a->codecType == ATRAC_CODEC_AT3PLUS || a->loopNum != 0);
+}
 /* The first frame to decode for output from track sample `sample`: the frames from it up to the one
  * that holds the sample only warm up the decoder. */
 static uint32_t atrac_warm_frame(const Atrac *a, int sample) {
@@ -1720,10 +1725,9 @@ static uint32_t atrac_decode_data(CpuState *s) {
         if (a->at3FirstFramePending) a->at3SkipApplied = skip;
         a->at3FirstFramePending = 0;
         if (atrac_streamed_state(a)) atrac_consume_frame(a);
-        if (a->leadSamples && (a->codecType == ATRAC_CODEC_AT3PLUS || a->loopNum != 0)) {
+        if (atrac_counts_output(a)) {
             /* posSample counts the samples returned. The call that reaches the end returns the
-             * rest of the track, also when the track then loops (stream.expected: 61 samples). A
-             * play-once ATRAC3 track keeps the decoder position until #3776 settles its end. */
+             * rest of the track, also when the track then loops (stream.expected: 61 samples). */
             const int pos = first_call ? 0 : a->posSample - a->at3SkipApplied;
             if (n > a->endSample - pos) n = a->endSample - pos;
             a->posSample = pos + n;
@@ -1914,10 +1918,12 @@ static uint32_t h_AtracGetNextSample(CpuState *s) {
      * sceAtracSetData accepts, including those whose decode is then refused. */
     if (a->codecType == ATRAC_CODEC_AT3 && a->at3FirstFramePending &&
         (a->at3FactSize == 8u || a->leadSamples)) {
-        MEM_W32(A1, (uint32_t)(ATRAC3_SAMPLES_PER_FRAME - atrac3_first_frame_drop(a->at3FactDelay)));
+        const int first = ATRAC3_SAMPLES_PER_FRAME - atrac3_first_frame_drop(a->at3FactDelay);
+        MEM_W32(A1, (uint32_t)(atrac_counts_output(a) && a->endSample < first ? a->endSample : first));
         return 0;
     }
-    int remain = a->endSample - a->posSample;
+    /* A loop count set after a shortened first call: the samples it dropped are not played ones. */
+    int remain = a->endSample - (atrac_counts_output(a) ? a->posSample - a->at3SkipApplied : a->posSample);
     if (remain < 0) remain = 0;
     /* At most the rest of the frame that holds the next sample. */
     const int spf = atrac_samples_per_frame(a);

@@ -87,6 +87,7 @@ instrumentation is this test's protection against the historical RAM runaway."
 #include "../core/nk_font.h"    /* owner font import/cache path */
 #include "../core/nk_memstick_layout.h" /* the saves claims record the runtime writes (#2744) */
 #include "nk_platform.h"        /* per-user data directory override for the font cache */
+#include "atrac3p_bridge.h"    /* the ATRAC tests decode their own reference */
 #include "audio_resample.h"
 #include "vfpu_tables.h"        /* sr_vfpu_sha256: enhancement data-file digests */
 #include "../../src/core/nk_shared_helpers.h" /* nk_sha256_*: the oracle artifact digest */
@@ -54909,6 +54910,174 @@ static void test_atrac_start_rules_5685(void) {
     }
 }
 
+/* ---- every sample of a track with sound (#5685, #5634) ----
+ *
+ * ATRAC3 and ATRAC3+, mono and stereo; loaded whole, halfway and streamed. Each call must announce and
+ * return the samples from the position on: as many as the frame or the track has left, and the very
+ * sound a decoder of the test's own gives for them. After a seek or a loop that decoder starts where the
+ * recorded refill does (resetting.expected, stream.expected): one frame before the one that holds
+ * sample + offset. That is all a PSP has there, so ATRAC3+ may differ from the track played in one go. */
+enum { TKS_FRAMES = 20u, TKS_WHOLE = 0u, TKS_HALFWAY = 1u, TKS_STREAM = 2u, TKS_SET_HALFWAY = 0x3f6e26b5u };
+typedef struct { uint32_t at3, ch, align, spf, offset, lead, samples, data, size; int start, end; } TksTrack;
+static int16_t s_tks_ref[TKS_FRAMES * 2048u][2];
+static int s_tks_loud;   /* the track played so far was not silent */
+/* `loop_start`, `loop_end`: track samples, 0 and 0 for none. `spare`: samples the data holds after the last. */
+static TksTrack tks_build(uint32_t at3, uint32_t ch, uint32_t offset, uint32_t spare, int loop_start, int loop_end) {
+    /* Synthetic ATRAC3+ units: atrac3p_selftest.c's mono one, and two stereo ones found by trying random
+     * bytes until the decoder took them and gave a moderate, different sound on both channels. */
+    static const uint8_t mono[9] = {0x10, 0x5b, 0x7f, 0xcf, 0xf6, 0x7f, 0x67, 0xcb, 0x40};
+    static const uint8_t stereo[2][24] = {
+        {0x33, 0x62, 0x7f, 0xdd, 0x65, 0x07, 0x58, 0xd7, 0x32, 0xb0, 0xf9, 0x47,
+         0xc7, 0x36, 0x3d, 0x75, 0x85, 0xfb, 0x5e, 0x86, 0x6b, 0xe8, 0x1b, 0xe3},
+        {0x37, 0x55, 0x3c, 0x62, 0x40, 0x17, 0x21, 0x8c, 0x95, 0x94, 0xab, 0x2c,
+         0x13, 0xee, 0x79, 0xf3, 0xad, 0x3a, 0xed, 0xf0, 0x60, 0x60, 0x20, 0x6f}};
+    TksTrack t = {.at3 = at3, .ch = ch, .offset = offset, .start = loop_start, .end = loop_end};
+    uint8_t *f = &g_mem[TK_FILE - 0x08000000u];
+    t.spf = at3 ? 1024u : 2048u;
+    t.align = at3 ? (ch == 2u ? 304u : 96u) : (ch == 2u ? 24u : 9u);
+    t.lead = (offset ? offset : t.spf) + (at3 ? 69u : 368u);
+    t.samples = TKS_FRAMES * t.spf - t.lead - spare;
+    if (at3) (void)td_build_at3_mono(TK_FILE, 1u);
+    else (void)tk_build_at3p(offset);
+    t.data = at3 ? TD1096_HEADER : 0x60u;
+    t.size = t.data + TKS_FRAMES * t.align;
+    fixture_wr32(f + 4u, t.size - 8u);
+    fixture_wr16(f + 22u, (uint16_t)ch);
+    fixture_wr16(f + 32u, (uint16_t)t.align);
+    if (at3) fixture_wr32(f + 40u, 2048u * ch);
+    fixture_wr32(f + t.data - 16u, t.samples);
+    fixture_wr32(f + t.data - 12u, offset);
+    fixture_wr32(f + t.data - 4u, TKS_FRAMES * t.align);
+    for (uint32_t i = 0; i < TKS_FRAMES; i++) {
+        uint8_t *frame = f + t.data + i * t.align;
+        memset(frame, 0, t.align);
+        for (uint32_t c = 0; at3 && c < ch; c++) td_put_at3_mono_tone(frame + c * 152u, 30u + (i * 5u + c * 3u) % 11u);
+        if (!at3 && i % 5u == 4u) frame[0] = 0x60u;   /* a silent one */
+        else if (!at3) memcpy(frame, ch == 2u ? stereo[i % 3u == 1u] : mono, t.align);
+    }
+    if (loop_end > 0) {
+        const uint32_t shift = offset ? offset : t.spf;   /* smpl points count from the fact offset */
+        t.size = tk_add_loop(t.size, t.data - 8u, (uint32_t)loop_start + shift, (uint32_t)loop_end + shift);
+        t.data += 68u;
+    }
+    return t;
+}
+/* Decode the file from frame `from` on with a new decoder. */
+static int tks_reference(const TksTrack *t, uint32_t from) {
+    static int16_t pcm[2 * 2048];
+    Atrac3Bridge *a3 = NULL;
+    Atrac3pBridge *a3p = NULL;
+    const uint8_t *f = &g_mem[TK_FILE - 0x08000000u];
+    int ret = t->at3 ? atrac3_bridge_create((int)t->ch, (int)t->align, f + 38u, &a3)
+                     : atrac3p_bridge_create((int)t->ch, (int)t->align, &a3p);
+    for (uint32_t i = from; ret == 0 && i < TKS_FRAMES; i++) {
+        uint8_t frame[304 + 64] = {0};   /* the decoders read past a frame's end */
+        int n = 0;
+        memcpy(frame, f + t->data + i * t->align, t->align);
+        ret = t->at3 ? atrac3_bridge_decode(a3, frame, (int)t->align, pcm, &n)
+                     : atrac3p_bridge_decode(a3p, frame, (int)t->align, pcm, &n);
+        for (uint32_t s = 0; ret == 0 && s < t->spf; s++)
+            for (uint32_t c = 0; c < 2u; c++) s_tks_ref[i * t->spf + s][c] = pcm[s * t->ch + (t->ch == 2u ? c : 0u)];
+    }
+    atrac3_bridge_destroy(a3);
+    atrac3p_bridge_destroy(a3p);
+    return ret == 0;
+}
+static int tks_jump(const TksTrack *t, uint32_t to) {
+    const uint32_t frame = (to + t->lead - (t->at3 ? 69u : 368u)) / t->spf;
+    return tks_reference(t, frame ? frame - 1u : 0u);
+}
+static uint32_t tks_open(const TksTrack *t, unsigned how) {
+    const uint32_t part = t->data + 5u * t->align + 3u;
+    const uint32_t id = tk_call(NID_SCE_ATRAC_GET_ID, t->at3 ? ATRAC_CODEC_AT3 : ATRAC_CODEC_AT3PLUS, 0u, 0u, 0u);
+    s_tks_loud = 0;
+    memset(&g_mem[TK_RING - 0x08000000u], 0xee, t->size);
+    memcpy(&g_mem[TK_RING - 0x08000000u], &g_mem[TK_FILE - 0x08000000u], how == TKS_WHOLE ? t->size : part);
+    const uint32_t ret = how == TKS_HALFWAY ? tk_call(TKS_SET_HALFWAY, id, TK_RING, part, t->size)
+                         : tk_call(NID_SCE_ATRAC_SET_DATA, id, TK_RING, how == TKS_WHOLE ? t->size : part, 0u);
+    return ret == 0u ? id : 0xffffffffu;
+}
+static int tks_seek(uint32_t id, const TksTrack *t, uint32_t to) {
+    if (tk_call(TK_RESET_INFO, id, to, TK_OUT + 32u, 0u) != 0u) return 0;
+    const uint32_t n = MEM_R32(TK_OUT + 40u);   /* no more than the call wants */
+    memcpy(&g_mem[MEM_R32(TK_OUT + 32u) - 0x08000000u], &g_mem[TK_FILE - 0x08000000u + MEM_R32(TK_OUT + 44u)], n);
+    return tk_call(TK_RESET, id, to, n, 0u) == 0u && tks_jump(t, to);
+}
+/* Play from `*pos` for at most `calls` calls or to the end flag, with `*loops` loops left; adds what the
+ * game got to `*heard`. */
+static int tks_play(uint32_t id, const TksTrack *t, uint32_t *pos, int *loops, unsigned calls, uint32_t *heard) {
+    uint32_t end = 0u;
+    while (calls-- && !end) {
+        const uint32_t frame_left = t->spf - (*pos + t->lead) % t->spf, left = t->samples - *pos;
+        const uint32_t want = frame_left < left ? frame_left : left;
+        if (tk_word(NID_SCE_ATRAC_GET_NEXT_DECODE_POSITION, id) != *pos || !tk_feed(id)) return 0;
+        const uint32_t next = tk_word(NID_SCE_ATRAC_GET_NEXT_SAMPLE, id);
+        if (td1096_decode(id, TK_PCM, TK_OUT, TK_OUT + 4u, TK_OUT + 8u) != 0u || MEM_R32(TK_OUT) != want) return 0;
+        /* sceAtracGetNextSample announces the last call of a play-once ATRAC3 track short until #3776. */
+        if (next != want && !(t->at3 && t->end == 0 && *pos + want == t->samples)) return 0;
+        end = MEM_R32(TK_OUT + 4u);
+        for (uint32_t i = 0; i < want * 2u; i++) {
+            const int got = (int16_t)MEM_R16(TK_PCM + i * 2u), ref = s_tks_ref[*pos + t->lead + i / 2u][i % 2u];
+            if (got - ref > 8 || ref - got > 8) return 0;
+            if (ref > 200) s_tks_loud = 1;
+        }
+        *pos += want;
+        *heard += want;
+        const int back = *loops != 0 && (*pos == t->samples || (t->end > 0 && *pos > (uint32_t)t->end));
+        if (end != (uint32_t)(*pos == t->samples && !back)) return 0;
+        if (back) {
+            *pos = (uint32_t)t->start;
+            if (*loops > 0) --*loops;
+            if (!tks_jump(t, *pos)) return 0;
+        }
+    }
+    return 1;
+}
+static void tks_reset(void) {
+    reset_fixture();
+    sr_hle_init();
+    sr_hle_test_atrac_caps_reset();
+}
+/* A track played once and after seeks. ATRAC3's samples fill the data here: #3776 has the other ends. */
+static void test_atrac_every_sample_5685(void) {
+    static const char *const what[2][3] = {
+        {"#5685: every sample of a whole ATRAC3+ track", "#5685: every sample of a halfway ATRAC3+ track",
+         "#5685: every sample of a streamed ATRAC3+ track"},
+        {"#5685: every sample of a whole ATRAC3 track", "#5685: every sample of a halfway ATRAC3 track",
+         "#5685: every sample of a streamed ATRAC3 track"}};
+    tks_reset();
+    for (unsigned r = 0; r < 24u; r++) {
+        const uint32_t at3 = r & 1u, ch = 1u + (r >> 1u & 1u), other = r >> 2u & 1u, how = r / 8u;
+        const TksTrack t = tks_build(at3, ch, other ? (at3 ? 1797u : 0x400u) : 0u, at3 ? 0u : 700u, 0, 0);
+        const uint32_t id = tks_open(&t, how), seeks[] = {0u, 5000u, t.samples - 1u, 9999u};
+        uint32_t pos = 0u, heard = 0u;
+        int loops = 0, ok = id < 8u && tks_reference(&t, 0u);
+        ok = ok && tks_play(id, &t, &pos, &loops, 99u, &heard) && heard == t.samples;
+        for (unsigned s = 0; ok && s < sizeof(seeks) / sizeof(seeks[0]); s++) {
+            pos = seeks[s];
+            heard = 0u;
+            ok = tks_seek(id, &t, pos) && tks_play(id, &t, &pos, &loops, 99u, &heard) && heard == t.samples - seeks[s];
+        }
+        expect(ok && s_tks_loud, what[at3][how]);
+        tk_close(id);
+    }
+    /* sceAtracGetNextSample announces the call that comes, before the first call of a looped sound shorter
+     * than that call and after a loop count set behind a shortened one. No recording has either; #3703
+     * found the announced and the returned count equal for every track it tried. */
+    for (unsigned late = 0; late < 2u; late++) {
+        const uint32_t samples = late ? 1053u : 454u;
+        const TksTrack t = tks_build(1u, 1u, 1024u, TKS_FRAMES * 1024u - 1093u - samples, 183, (int)samples - 1);
+        const uint32_t id = tks_open(&t, TKS_WHOLE);
+        uint32_t pos = 0u, heard = 0u;
+        int loops = 0, ok = id < 8u && tks_reference(&t, 0u);
+        if (late) ok = ok && tks_play(id, &t, &pos, &loops, 1u, &heard) && pos == 955u;
+        loops = 2;
+        ok = ok && tk_call(TK_SET_LOOP, id, 2u, 0u, 0u) == 0u && tks_play(id, &t, &pos, &loops, 2u, &heard);
+        expect(ok, late ? "#5685: the count after a loop count set behind the first call is the one announced"
+                        : "#5685: a looped sound shorter than the first call announces its own length");
+        tk_close(id);
+    }
+}
 /* getremainframe.expected, a halfway buffer: the frames from the next one to be returned on. And
  * getsoundsample.expected: loop points count from the first real sample, below 0 included. */
 static void test_atrac3plus_queries_5685(void) {
@@ -87981,6 +88150,7 @@ static int hle_selftest_main(int argc, char **argv) {
     test_at3_largest_sample_count_5432();
     test_atrac_start_rules_5685();
     test_atrac3plus_queries_5685();
+    test_atrac_every_sample_5685();
     test_atrac_second_buffer_5686();
     test_at3_set_data_delay_2048_1096();
     test_atrac_set_entry_points_1379();
