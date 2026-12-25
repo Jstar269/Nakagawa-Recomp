@@ -1993,6 +1993,54 @@
         "player"
       ]
     },
+    "N3DS_DEVKITPRO_MISSING": {
+      "stage": "host",
+      "in": [
+        "route"
+      ]
+    },
+    "N3DS_DEVKITPRO_INCOMPLETE": {
+      "stage": "host",
+      "in": [
+        "route"
+      ]
+    },
+    "N3DS_SDL3_MISSING": {
+      "stage": "host",
+      "in": [
+        "route"
+      ]
+    },
+    "N3DS_DISC_UNREADABLE": {
+      "stage": "package",
+      "in": [
+        "route"
+      ]
+    },
+    "N3DS_EXPORT_STOCK_ONLY": {
+      "stage": "package",
+      "in": [
+        "route"
+      ]
+    },
+    "N3DS_PSP_64M_RAM_REQUIRED": {
+      "stage": "package",
+      "in": [
+        "route"
+      ]
+    },
+    "N3DS_CODE_WINDOW_EXCEEDED": {
+      "stage": "package",
+      "in": [
+        "route"
+      ]
+    },
+    "N3DS_MEMORY_BUDGET_EXCEEDED": {
+      "stage": "package",
+      "in": [
+        "route"
+      ]
+    },
     "ANDROID_EXPORT_STOCK_ONLY": {
       "stage": "package",
       "in": [

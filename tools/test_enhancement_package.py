@@ -12571,7 +12571,6 @@ class TestPackageRefusalStatus(unittest.TestCase):
             args=SimpleNamespace(no_shared_libraries=True, target="windows"),
             build_environment={},
             command=["planner"],
-            log_command=lambda _command: None,
             reporter=self.nk_cli._BuildProgressReporter(None),
             reuse_source=None,
             reuse_cache_stage=False,

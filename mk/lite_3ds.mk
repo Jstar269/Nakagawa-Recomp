@@ -30,6 +30,11 @@ LITE_LINEAR_BYTES := 33554432
 else
 $(error LITE_TITLE must be 0 or 1)
 endif
+# The name the Homebrew Launcher shows for a disc title.
+LITE_SMDH_TITLE ?= $(LITE_APP)
+# A 3DS program is mapped from 0x00100000 and the heap starts at 0x04000000, so the whole image
+# (code, data and bss) has to fit in between.
+LITE_CODE_WINDOW_BYTES := 66060288
 PSPDEV ?= /usr/local/pspdev
 DEVKITPRO ?= /opt/devkitpro
 LITE_SDL_PREFIX ?= $(LITE_ROOT)/sdk/sdl3-3ds-3.4.22-ctru2.7.1
@@ -140,12 +145,15 @@ $(LITE_OUT)/arm/generated/%.o: $(BUILD_DIR)/%.c $(LITE_COMPILE_STAMP) $(BUILD_DI
 # object with the original SDK link script; its .crt0 is first in .text.
 LITE_CRT0 := $(shell $(LITE_ARM)-gcc $(LITE_ARCH) -print-file-name=3dsx_crt0.o)
 LITE_SCRIPT := $(shell $(LITE_ARM)-gcc $(LITE_ARCH) -print-file-name=3dsx.ld)
+# The objects go through a response file: a title with many generated units
+# is longer than a Windows command line, which the linker gets cut off.
 $(LITE_ELF): $(LITE_OBJS) $(LITE_GUEST_OBJS) $(LITE_SDL) $(LITE_CTRU)/lib/libctru.a $(LITE_CRT0) $(LITE_SCRIPT) mk/lite_3ds.mk
+	$(file >$(@:.elf=.rsp),$(subst \,/,$(LITE_OBJS) $(LITE_GUEST_OBJS)))
 	$(LITE_ARM)-gcc $(LITE_ARCH) -specs=sync-cp15dmb.specs \
 		-Wl,-T,"$(LITE_SCRIPT)",-d,--emit-relocs,--use-blx,--gc-sections \
 		-Wl,--require-defined=__sync_synchronize_cp15dmb,-Map,"$(@:.elf=.map)" \
 		-Wl,--wrap=exit,--wrap=_Exit,--wrap=ge_run_list_until,--wrap=mappableInit \
-		"$(LITE_CRT0)" $(LITE_OBJS) $(LITE_GUEST_OBJS) $(LITE_SDL) $(LITE_CTRU)/lib/libctru.a -lm -o "$@"
+		"$(LITE_CRT0)" @"$(@:.elf=.rsp)" $(LITE_SDL) $(LITE_CTRU)/lib/libctru.a -lm -o "$@"
 
 # Check the merged ELF, which also carries the ISA of extracted SDK members.
 lite-3ds-abi: $(LITE_ELF)
@@ -162,13 +170,16 @@ lite-3ds-abi: $(LITE_ELF)
 			print "LITE_ARM11_BARRIER_REFUSED" > "/dev/stderr"; exit 1 } }'
 
 lite-3ds-image: $(LITE_ELF) $(LITE_PROGRAM) lite-3ds-abi
-	$(LITE_ARM)-size $(LITE_GUEST_OBJS) "$<"
+	$(LITE_ARM)-size @"$(<:.elf=.rsp)" "$<"
 	$(LITE_ARM)-readelf -lW "$<"
 	@set -eu; \
 	start=$$($(LITE_ARM)-nm "$<" | awk '$$3 == "__start__" {print "0x" $$1}'); \
 	end=$$($(LITE_ARM)-nm "$<" | awk '$$3 == "__end__" {print "0x" $$1}'); \
 	test -n "$$start" && test -n "$$end"; \
 	image=$$(( (end - start + 4095) / 4096 * 4096 )); \
+	if [ "$$image" -gt $(LITE_CODE_WINDOW_BYTES) ]; then \
+		echo "LITE_CODE_WINDOW_EXCEEDED: $$image of $(LITE_CODE_WINDOW_BYTES) bytes" >&2; exit 1; \
+	fi; \
 	low=0; \
 	if [ "$(LITE_TITLE)" = 1 ]; then \
 		low=$$(awk '$$2 == "SR_LITE_FLAT_IMAGE_BYTES" {print $$3}' "$(LITE_LAYOUT)"); \
@@ -192,7 +203,7 @@ lite-3ds-image: $(LITE_ELF) $(LITE_PROGRAM) lite-3ds-abi
 $(LITE_SMDH): $(LITE_CTRU)/default_icon.png mk/lite_3ds.mk | lite-3ds-image
 	@mkdir -p "$(@D)"
 ifeq ($(LITE_TITLE),1)
-	$(LITE_TOOLS)/smdhtool --create "$(LITE_APP)" 'Single-title Nakagawa Lite' 'Nakagawa Recomp' "$<" "$@"
+	$(LITE_TOOLS)/smdhtool --create "$(LITE_SMDH_TITLE)" 'Single-title Nakagawa Lite' 'Nakagawa Recomp' "$<" "$@"
 else
 	$(LITE_TOOLS)/smdhtool --create 'GU Cube' 'PSPSDK gu-cube on Nakagawa Lite' 'Nakagawa Recomp' "$<" "$@"
 endif
