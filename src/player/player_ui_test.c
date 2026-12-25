@@ -730,6 +730,14 @@ int player_ui_test_next_event(const char *script, size_t *cursor,
         event->user.code = PLAYER_UI_TEST_ACTION_ENHANCEMENT_ARRIVES;
         return 1;
     }
+    /* OTHER_LAUNCHER_OFFLINE=1|0: another launcher turns Go offline on or off (#4959), here by the
+       switch's file alone. */
+    if (strcmp(token, "OTHER_LAUNCHER_OFFLINE=1") == 0 || strcmp(token, "OTHER_LAUNCHER_OFFLINE=0") == 0) {
+        event->type = SDL_EVENT_USER;
+        event->user.code = PLAYER_UI_TEST_ACTION_OTHER_LAUNCHER_OFFLINE;
+        event->user.data1 = token[23] == '1' ? (void *)(uintptr_t)1u : NULL;
+        return 1;
+    }
     if (strncmp(token, "DROP_FILE=", 10) == 0) {
         event->type = SDL_EVENT_DROP_FILE;
         event->drop.data = SDL_strdup(token + 10);
@@ -1447,6 +1455,7 @@ void player_ui_test_report_frame(int frame_number, const PlayerApp *app,
 
 #include "nk_platform.h"
 #include "nk_psp_keystore.h"
+#include "nk_shared_helpers.h"
 #include "nk_title_manifest.h"
 #include "update_check.h"
 #include "cover_art.h"
@@ -2611,6 +2620,13 @@ void player_ui_test_step_script(PlayerUiTest *t, PlayerApp *app, SDL_Window *win
                    scripted_event.user.code == PLAYER_UI_TEST_ACTION_WINDOW_MINIMIZED) {
             t->window_minimized = scripted_event.user.windowID != 0u;
             printf("[PLAYER_UI_TEST] window minimized=%d\n", t->window_minimized ? 1 : 0);
+        } else if (scripted_event.type == SDL_EVENT_USER &&
+                   scripted_event.user.code == PLAYER_UI_TEST_ACTION_OTHER_LAUNCHER_OFFLINE) {
+            const char *file = nk_offline_file();
+            FILE *f = scripted_event.user.data1 ? nk_platform_fopen_private(file, "wb") : NULL;
+            bool ok = scripted_event.user.data1 ? f && fclose(f) == 0 : nk_remove_utf8(file) == 0;
+            printf("[PLAYER_UI_TEST] other_launcher_offline=%d result=%s\n",
+                   scripted_event.user.data1 ? 1 : 0, ok ? "PASS" : "FAIL");
         } else if (scripted_event.type == SDL_EVENT_USER &&
                    scripted_event.user.code == PLAYER_UI_TEST_ACTION_ENHANCEMENT_ARRIVES) {
             bool wrote = player_ui_test_write_enhancement(app, s_ui_test_arrival_disc);

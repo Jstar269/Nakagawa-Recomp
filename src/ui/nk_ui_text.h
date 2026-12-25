@@ -979,6 +979,16 @@ NkUiTextBackend nk_ui_text_fixed(void);
 #define NK_UI_EN_SETTINGS_ON_LOWERCASE "on"
 #define NK_UI_EN_SETTINGS_ON_SCREEN "On-screen"
 #define NK_UI_EN_SETTINGS_ONLINE_AND_DEVELOPER "Online and developer"
+/* Go offline (#4959): the switch and its sentence, what it says about a game that ran online, the
+   state of a feature that is on, and the reason on a page that would connect. */
+#define NK_UI_EN_SETTINGS_GO_OFFLINE "Go offline"
+#define NK_UI_EN_SETTINGS_GO_OFFLINE_SENTENCE "Stops everything Nakagawa does online. Your choices below stay saved."
+#define NK_UI_EN_SETTINGS_GO_OFFLINE_SENTENCE_ANDROID "Stops everything Nakagawa does online. A game in the background goes offline when you go back to it."
+#define NK_UI_EN_SETTINGS_GO_OFFLINE_GAME "The running game stays out of online play until you start it again."
+#define NK_UI_EN_SETTINGS_GO_OFFLINE_STILL_OFF "Go offline is still off. Nakagawa couldn't save it. Try again."
+#define NK_UI_EN_SETTINGS_GO_OFFLINE_STILL_ON "Go offline is still on. Nakagawa couldn't save it. Try again."
+#define NK_UI_EN_SHARED_OFFLINE "Offline"
+#define NK_UI_EN_SHARED_OFFLINE_REASON "Go offline is on in Settings."
 #define NK_UI_EN_SETTINGS_ONLINE_AND_DEVELOPER_OPTIONS "Online and developer options"
 #define NK_UI_EN_SETTINGS_ONLINE_CONSENT_ALREADY_ON "Online play is already on, and stays on if you choose NOT NOW. Then the build ID isn't sent. Turn it off any time in Settings > Online and developer > Online play. That ends the connection."
 #define NK_UI_EN_SETTINGS_ONLINE_CONSENT_BUILD_ID "- Your game's build ID: which version of Nakagawa built it. It's the same for everyone with that version."

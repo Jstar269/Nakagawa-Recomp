@@ -2348,8 +2348,7 @@ static const char *player_settings_target(const PlayerApp *app, const char *file
     return resolved;
 }
 
-NkResult player_app_load_settings(PlayerApp *app, const char *file_path) {
-    if (!app) return NK_ERROR_GENERIC;
+static NkResult player_read_settings(PlayerApp *app, const char *file_path) {
     app->settings_newer_schema = false;
     app->settings_unreadable = false;
     int packs_dropped = 0;   /* "texture_packs" members not kept (texture_packs_read) */
@@ -2920,6 +2919,40 @@ NkResult player_app_load_settings(PlayerApp *app, const char *file_path) {
                            font_notes_dropped, font_notes_dropped == 1 ? "y" : "ies");
     }
     return NK_OK;
+}
+
+/* Go offline's file (#4959): "go-offline" beside the settings file, by its full path, which a game
+   with another working folder is given too. Neither the file nor its folder need exist. */
+static bool player_go_offline_path(const PlayerApp *app, char *out, size_t out_size) {
+    static const char name[] = "go-offline";
+    char folder[MAX_PATH_LEN];
+    size_t used = 0u;
+    if (!player_path_parent_folder(app->settings_path, folder, sizeof(folder)))
+        snprintf(folder, sizeof(folder), ".");   /* a bare file name */
+    if (!nk_platform_path_is_absolute(folder)) {
+        char absolute[MAX_PATH_LEN];
+        if (nk_platform_absolute_path(folder, absolute, sizeof(absolute)))
+            snprintf(folder, sizeof(folder), "%s", absolute);
+    }
+    used = strlen(folder);
+    if (used + 1u + sizeof(name) > out_size) return false;
+    memcpy(out, folder, used);
+    if (out[used - 1u] != '/' && out[used - 1u] != '\\') out[used++] = nk_platform_path_separator();
+    memcpy(out + used, name, sizeof(name));
+    return true;
+}
+
+NkResult player_app_load_settings(PlayerApp *app, const char *file_path) {
+    if (!app) return NK_ERROR_GENERIC;
+    const NkResult result = player_read_settings(app, file_path);
+    /* Before anything can connect: no feature starts until the settings are read. The switch has a
+       file of its own beside them, so neither a damaged settings file nor another launcher that
+       saves its older settings changes it. */
+    char offline_file[MAX_PATH_LEN + 16];
+    (void)nk_offline_use_file(app->settings_path[0] &&
+                                      player_go_offline_path(app, offline_file, sizeof(offline_file))
+                                  ? offline_file : NULL);
+    return result;
 }
 
 /* Writes `"key": "value",` with the value escaped for JSON, as the library
@@ -5536,7 +5569,7 @@ bool player_app_discord_activity(const PlayerApp *app, NkDiscordActivity *out) {
 
 void player_app_discord_tick(PlayerApp *app, uint64_t now_ms) {
     if (!app) return;
-    if (!app->settings.discord_presence || !nk_discord_available()) {
+    if (nk_offline() || !app->settings.discord_presence || !nk_discord_available()) {
         player_app_discord_shutdown(app);
         return;
     }
@@ -5657,8 +5690,65 @@ void player_app_set_online_play(PlayerApp *app, bool on) {
     maybe_persist_settings(app);
 }
 
+/* Puts Go offline's file there, on the disk before this returns. The file being there is the
+   switch; its words are for someone who finds it. */
+static void player_write_go_offline(const char *file) {
+    char folder[MAX_PATH_LEN + 16];
+    if (!player_path_parent_folder(file, folder, sizeof(folder))) return;
+    if (!nk_platform_dir_exists(folder)) (void)nk_platform_mkdir_p(folder);
+    FILE *f = nk_platform_fopen_private(file, "wb");
+    if (!f) return;
+    (void)fputs("Go offline is on in Nakagawa. Without this file it is off.\n", f);
+    (void)nk_platform_sync_file(f);
+    (void)fclose(f);
+    (void)nk_platform_sync_dir(folder);
+}
+
+void player_app_set_go_offline(PlayerApp *app, bool on) {
+    if (!app) return;
+    const char *file = nk_offline_file();
+    if (file[0] && on) {
+        player_write_go_offline(file);
+    } else if (file[0] && !nk_platform_path_missing(file)) {
+        (void)nk_remove_utf8(file);
+    }
+    /* What the file says is what holds, here and in every other launcher and game. */
+    const bool now = nk_offline_look_now();
+    app->go_offline_wish = now == on ? PLAYER_OFFLINE_WISH_NONE
+                           : on      ? PLAYER_OFFLINE_WISH_ON : PLAYER_OFFLINE_WISH_OFF;
+    player_dev_log_add(app, "settings", "go offline %s%s", on ? "on" : "off",
+                       now == on ? "" : ": its file could not be changed");
+}
+
+void player_app_go_offline_changed(PlayerApp *app) {
+    if (!app || !nk_offline()) return;
+    /* A game whose launch has begun has the settings of that moment (player_game_has_settings). */
+    const bool online_game = app->is_game_running ? app->launch_session.config.online_play
+        : app->launch_pending && (player_app_online_play_consented(&app->settings) ||
+                                  player_app_local_play_consented(&app->settings));
+    if (!online_game) return;
+    /* The game finds the switch's own file. This one reaches it as well when the switch goes off
+       again before the game looked. */
+    (void)player_online_play_end_running(app);
+    snprintf(app->go_offline_game, sizeof(app->go_offline_game), "%s", app->boot_event_file_path);
+}
+
+const char *player_app_go_offline_text(const PlayerApp *app, NkHostKind host) {
+    if (!app) return NULL;
+    if (app->go_offline_wish != PLAYER_OFFLINE_WISH_NONE &&
+        nk_offline() != (app->go_offline_wish == PLAYER_OFFLINE_WISH_ON))
+        return app->go_offline_wish == PLAYER_OFFLINE_WISH_ON ? NK_UI_STR(SETTINGS_GO_OFFLINE_STILL_OFF)
+                                                              : NK_UI_STR(SETTINGS_GO_OFFLINE_STILL_ON);
+    /* Android stops a game that is not on screen, and this page can be another launcher's than the
+       one that started it. */
+    if (host == NK_HOST_ANDROID) return NK_UI_STR(SETTINGS_GO_OFFLINE_SENTENCE_ANDROID);
+    return player_game_has_settings(app) && app->go_offline_game[0] &&
+                   strcmp(app->go_offline_game, app->boot_event_file_path) == 0
+               ? NK_UI_STR(SETTINGS_GO_OFFLINE_GAME) : NULL;
+}
+
 bool player_app_online_counts_allowed(const PlayerApp *app) {
-    return app != NULL && app->online_play_list_downloadable &&
+    return app != NULL && !nk_offline() && app->online_play_list_downloadable &&
            player_app_online_play_consented(&app->settings);
 }
 
@@ -10700,6 +10790,14 @@ void player_app_apply_settings_to_session(const PlayerSettings *settings,
                      settings->local_play_address);
         }
     }
+    config->offline = nk_offline();
+    if (config->offline) {
+        config->online_play = false;
+        config->online_play_name_mark = false;
+        config->adhoc_room_tag = false;
+        config->online_play_server[0] = '\0';
+        config->local_play_host[0] = '\0';
+    }
     config->cheats = settings->cheats;
     snprintf(config->nickname, sizeof(config->nickname), "%s", settings->nickname);
     config->reduce_motion = settings->reduce_motion_choice == PLAYER_SYSTEM_CHOICE_ON
@@ -12454,7 +12552,7 @@ bool player_app_prereq_begin(PlayerApp *app, int game_index,
 }
 
 void player_app_prereq_accept(PlayerApp *app, bool bootstrap_python) {
-    if (!app || app->prerequisites.phase != PLAYER_PREREQ_CONSENT) return;
+    if (!app || app->prerequisites.phase != PLAYER_PREREQ_CONSENT || nk_offline()) return;
     app->prerequisite_cancel_sent = false;
     app->prerequisites.phase = bootstrap_python
         ? PLAYER_PREREQ_BOOTSTRAP : PLAYER_PREREQ_DOWNLOAD;
@@ -16228,7 +16326,8 @@ void player_app_cheat_db_replaced(PlayerApp *app, bool downloaded) {
     maybe_persist_settings(app);
 }
 
-bool player_app_online_check_on(const PlayerApp *app, PlayerOnlineCheckFeature feature) {
+/* The user turned the feature on, whether or not Go offline holds it. */
+static bool player_online_check_chosen(const PlayerApp *app, PlayerOnlineCheckFeature feature) {
     if (!app) return false;
     switch (feature) {
         case PLAYER_ONLINE_CHECK_ONLINE_PLAY: return player_app_online_play_consented(&app->settings);
@@ -16244,8 +16343,13 @@ bool player_app_online_check_on(const PlayerApp *app, PlayerOnlineCheckFeature f
     return false;
 }
 
+bool player_app_online_check_on(const PlayerApp *app, PlayerOnlineCheckFeature feature) {
+    return !nk_offline() && player_online_check_chosen(app, feature);
+}
+
 PlayerOnlineCheckState player_app_online_check_off(const PlayerApp *app,
                                                    PlayerOnlineCheckFeature feature) {
+    if (player_online_check_chosen(app, feature)) return PLAYER_ONLINE_CHECK_OFFLINE;
     return app && feature == PLAYER_ONLINE_CHECK_CHEAT_DB && app->settings.cheats
                ? PLAYER_ONLINE_CHECK_NO_DATABASE : PLAYER_ONLINE_CHECK_OFF;
 }
@@ -16284,6 +16388,7 @@ const char *player_online_check_text(PlayerOnlineCheckFeature feature,
                    : feature == PLAYER_ONLINE_CHECK_UPDATES
                        ? NK_UI_STR(SETTINGS_ONLINE_CHECK_OFF_UPDATES)
                        : NK_UI_STR(SETTINGS_ONLINE_CHECK_OFF);
+        case PLAYER_ONLINE_CHECK_OFFLINE: return NK_UI_STR(SHARED_OFFLINE);
         case PLAYER_ONLINE_CHECK_NO_DATABASE:
             return NK_UI_STR(SETTINGS_ONLINE_CHECK_OFF_DATABASE);
         case PLAYER_ONLINE_CHECK_READY: return NK_UI_STR(SETTINGS_ONLINE_CHECK_READY);
@@ -21233,7 +21338,8 @@ PlayerOnlineStart player_app_online_start(const PlayerApp *app, int game_index) 
 
 bool player_app_play_online(PlayerApp *app, int game_index) {
     const PlayerOnlineStart start = player_app_online_start(app, game_index);
-    if (start == PLAYER_ONLINE_START_NONE || app->launch_pending || app->is_game_running ||
+    /* Go offline (#4959): the button says so, and nothing starts, also from TURN ON on the card. */
+    if (start == PLAYER_ONLINE_START_NONE || nk_offline() || app->launch_pending || app->is_game_running ||
         player_app_game_build_running(app, &app->games[game_index])) return false;
     if (start == PLAYER_ONLINE_START_BUILD) {
         return player_app_start_original_build(app, game_index);
@@ -22275,7 +22381,7 @@ bool player_app_nickname_prompt_answer(PlayerApp *app, const char *nickname) {
 }
 
 bool player_app_update_question_visible(const PlayerApp *app) {
-    return app && !app->settings.update_question_asked &&
+    return app && !nk_offline() && !app->settings.update_question_asked &&
            !app->settings.check_updates_at_start && !app->update_question_held &&
            !app->settings_newer_schema && !app->settings_unreadable &&
            !player_app_nickname_prompt_visible(app) &&

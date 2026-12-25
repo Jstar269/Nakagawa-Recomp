@@ -586,4 +586,30 @@ static inline void nk_sha256_finish(NkSha256 *ctx, uint8_t digest[32]) {
     }
 }
 
+/* Go offline (#4959): the one check in front of every connection this project makes. While it is
+   true, nothing connects, listens or sends, whatever the online features' own settings say. Each
+   place that opens a connection calls nk_offline() itself, in the same function, before it does
+   (tools/test_prereq_fetcher.py, TestGoOffline, fails for one that does not).
+
+   The switch is a file beside the launcher's settings.json: it is on while the file is there. Every
+   launcher and every game asks for the file itself, at most every NK_OFFLINE_LOOK_MS, so a second
+   launcher, a game that another launcher started and a damaged settings.json all find the same
+   answer. A name that can't be looked up counts as there. Any thread may call these.
+
+   A launcher names the file with nk_offline_use_file and follows it both ways. A process that did
+   not, such as a game, takes the name from SR_OFFLINE_FILE, and once it has seen the file it stays
+   offline until it ends. With no name it is never offline. */
+#define NK_OFFLINE_LOOK_MS 250u
+#define NK_OFFLINE_FILE_MAX 4096u   /* with its end */
+bool nk_offline(void);
+/* The file of this launcher, looked for at once; NULL or "" for none. False when the name is too
+   long, and then there is none. */
+bool nk_offline_use_file(const char *path);
+/* The file in use, for the environment of a child; "" for none. Valid until the next use_file. */
+const char *nk_offline_file(void);
+/* Looks now, however short ago the last look was: this process just changed the file. */
+bool nk_offline_look_now(void);
+/* true: offline, whatever the file says. false: the file decides again. */
+void nk_offline_force_for_test(bool offline);
+
 #endif

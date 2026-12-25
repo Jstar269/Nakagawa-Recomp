@@ -65,8 +65,35 @@ A stored `online_reports: true` is not consent either. No build sends reports, a
 ship, only the choice made then turns them on.
 
 The `online_mode` setting that earlier versions stored is gone (#4834): it gated nothing, a settings file that
-still has the key loads without error, the key is ignored, and the next save leaves it out. A single switch that
-turns every online feature off is proposed in #4959.
+still has the key loads without error, the key is ignored, and the next save leaves it out. **Go offline** turns nothing
+on either: it is the one switch that stops everything.
+
+### Go offline
+
+The page's first row ([#4959](https://github.com/Jstar269/nakagawa-recomp/issues/4959)), off by default. While it is on,
+nothing in the launcher or in a game connects, listens or sends, on the internet, on the home network or to Discord.
+
+- **Choices stay.** It changes no setting. The other rows say "Offline" while it is on, and turning it off brings
+  back exactly what was chosen before.
+- **A file, not a setting.** The switch is the file `go-offline` beside `settings.json`: it is on while the file is
+  there. Every launcher and every game looks for it, at most every 250 ms. So a second launcher that saves its older
+  settings can't turn it off, a game that another launcher started finds it, and a damaged `settings.json` does not
+  lose it. Each data folder has its own switch: a portable copy beside an installed one has another, and a launcher
+  older than the switch knows none. A name that can't be looked up counts as there. When the file can't be written
+  or deleted, the switch stays as it was and the row says so.
+- **One check.** Every place that opens a connection calls `nk_offline()` (`src/core/nk_shared_helpers.h`) itself, in the
+  same function. `tools/test_prereq_fetcher.py` (`TestGoOffline`) fails for a new one that does not.
+- **Under way.** A request that is open is ended, and a build tools download stops. An unpack or an install that needs
+  no connection goes on.
+- **A running game** gets the file's name in `SR_OFFLINE_FILE`. Once it has seen the file it leaves ad hoc play, closes a
+  room it hosts and connects to nothing until it ends, also when the switch goes off meanwhile. The pause looks
+  for the file too, so a paused game leaves as well.
+- **On Android** a game that is not on the screen stands still, its pause included. It leaves when you go back to it,
+  and the row says so.
+- **A game started while it is on** gets no ad hoc server.
+- **Links** open in your browser, which is not Nakagawa's connection. They still work.
+- **Not `network_mode`.** Every settings file already holds `"offline"` in that reserved key, so using it would have
+  taken all players offline.
 
 ## Update check
 
@@ -493,6 +520,7 @@ default 10000).
     game's package and the Ace package answer for each other, as both come from the same disc. A package built before
     that count says nothing; when no installed package has the count, there is no button.
   - With only the Ace package installed, the button builds the original game's package first, on the build page.
+  - While [**Go offline**](#go-offline) is on, the button is off and the line under it says so.
 - **Two connections, both unencrypted.** The protocol is plain TCP. It has no encryption and no sign-in.
   - **Lobby** (port 27312): log in, find groups, join one, and learn who is in it.
   - **Data relay** (port 27313): one connection per ad hoc socket, carrying the game's own packets.
@@ -774,8 +802,9 @@ not contacted. The code is in `src/player/main.c` (`player_online_check_start`).
 | Update check | **Check at start** is on | The request of **CHECK FOR UPDATES**. |
 
 Each feature has 20 seconds. **CANCEL**, leaving the page and closing Nakagawa end the check without waiting for a
-request. A failure is one sentence that says what to do, with its code small under it. Discord status and Local
-play are not on the page: neither uses a server on the internet.
+request. A failure is one sentence that says what to do, with its code small under it. While
+[**Go offline**](#go-offline) is on, the page says so, **CHECK NOW** is off and each feature that is on reads
+**Offline**. Discord status and Local play are not on the page: neither uses a server on the internet.
 
 ## Testing online features
 

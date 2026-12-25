@@ -633,15 +633,22 @@ static int adhoc_parse_port_offset(uint16_t *out) {
  * open look for it, at most every 250 ms of host time; once it exists adhoc_apply_turn_off ends
  * every connection (the lobby and each data stream, even after the lobby was lost), the lobby-lost
  * path below tells the game if it had not been told, and no new connection is made in this run.
- * Log lines name it. */
+ * Go offline (#4959) ends it the same way: every launcher's games find its file (nk_offline).
+ * A paused game looks too (sr_net_paused_look). Log lines name it. */
 #define ADHOC_OFF_CHECK_MS 250u
 static int s_adhoc_off_state;       /* 0 not read yet, 1 no file named, 2 file named */
 static char *s_adhoc_off_path;
 static int s_adhoc_turned_off;
+static int s_adhoc_was_online;      /* the game got an online answer in this run */
 static uint64_t s_adhoc_off_next_ms;
 
 static int adhoc_turned_off(void) {
     if (s_adhoc_turned_off) return 1;
+    if (nk_offline()) {
+        s_adhoc_turned_off = 1;
+        fprintf(stderr, "HLE: online ad hoc play ends: Go offline is on\n");
+        return 1;
+    }
     if (s_adhoc_off_state == 0) {
         int present = 0;
         char *path = NULL;
@@ -666,10 +673,15 @@ static int adhoc_turned_off(void) {
 
 static int adhoc_online_mode(void) {
     if (s_adhoc_test_transport) return 1;
+    /* A game that Go offline finds before its first online call plays alone, as with online play
+     * off. A later one keeps the online answers it began with and finds its connection gone. */
+    if (!s_adhoc_was_online && nk_offline()) return 0;
     const char *en = getenv("SR_ADHOC_ENABLED");
     const char *srv = getenv("SR_ADHOC_SERVER");
     if (!en || strcmp(en, "1") != 0) return 0;
-    return nk_adhoc_relay_parse_server(srv, NULL, 0u, NULL, NULL) ? 1 : 0;
+    if (!nk_adhoc_relay_parse_server(srv, NULL, 0u, NULL, NULL)) return 0;
+    s_adhoc_was_online = 1;
+    return 1;
 }
 
 /* Local play's host (#4085). When the launcher starts a game that hosts Local play, it sets
@@ -924,6 +936,9 @@ static void adhoc_pause_keep_alive(void) {
     t->ops->pump(t);
 }
 #endif
+/* The game's threads stand still in a pause, so nothing of theirs would look: without this a paused
+ * game kept its room open to the others until somebody played on (#4959). */
+void sr_net_paused_look(void) { adhoc_apply_turn_off(); }
 
 static void adhoc_release_transport(void) {
     adhocctl_set_lobby_group(0);
@@ -4568,6 +4583,7 @@ void hle_net_reset(void) {
     s_adhoc_off_path = NULL;
     s_adhoc_off_state = 0;
     s_adhoc_turned_off = 0;
+    s_adhoc_was_online = 0;
     s_adhoc_off_next_ms = 0u;
 #endif
 }

@@ -1,6 +1,10 @@
 /* SPDX-License-Identifier: GPL-3.0-or-later */
 /* Copyright (C) 2026 the Nakagawa Recomp authors */
 
+#if !defined(_WIN32) && !defined(_POSIX_C_SOURCE)
+#define _POSIX_C_SOURCE 200809L   /* lstat, clock_gettime */
+#endif
+
 #include "nk_shared_helpers.h"
 #include "nk_platform.h"
 
@@ -10,6 +14,10 @@
 
 #if defined(_WIN32) || defined(_WIN64)
 #include <windows.h>
+#elif !defined(__3DS__)
+#include <errno.h>
+#include <sys/stat.h>
+#include <time.h>
 #endif
 
 typedef struct NkSharedPathJoinPlan {
@@ -986,3 +994,119 @@ int nk_shared_boot_event_format_path(char *out, size_t out_capacity,
     }
     return written;
 }
+
+/* ---- Go offline (#4959) --------------------------------------------------------------------- */
+#ifdef __3DS__
+/* The 3DS build has no network code. */
+bool nk_offline(void) { return false; }
+bool nk_offline_use_file(const char *path) { (void)path; return false; }
+const char *nk_offline_file(void) { return ""; }
+bool nk_offline_look_now(void) { return false; }
+void nk_offline_force_for_test(bool offline) { (void)offline; }
+#else
+/* This source is linked without a host backend too (nk_fopen_utf8 above), so it looks by itself. */
+static char     s_offline_file[NK_OFFLINE_FILE_MAX];
+static int      s_offline_named;      /* s_offline_file was set or read from the environment */
+static int      s_offline_keep;       /* a game: once offline, offline until it ends */
+static int      s_offline_busy;       /* one thread looks at a time; the others take its last answer */
+static int      s_offline_answer;
+static int      s_offline_forced;
+static uint64_t s_offline_next_ms;    /* 0: look at the next question */
+
+static uint64_t offline_clock_ms(void) {
+#if defined(_WIN32) || defined(_WIN64)
+    return GetTickCount64();
+#else
+    struct timespec now;
+    if (clock_gettime(CLOCK_MONOTONIC, &now) != 0) return 0u;
+    return (uint64_t)now.tv_sec * 1000u + (uint64_t)now.tv_nsec / 1000000u;
+#endif
+}
+
+/* False only when the system says that there is no such name. */
+static bool offline_file_there(void) {
+    if (!s_offline_file[0]) return false;
+#if defined(_WIN32) || defined(_WIN64)
+    WCHAR wide[sizeof(s_offline_file)];
+    if (MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, s_offline_file, -1, wide,
+                            (int)(sizeof(wide) / sizeof(wide[0]))) <= 0) return true;
+    if (GetFileAttributesW(wide) != INVALID_FILE_ATTRIBUTES) return true;
+    const DWORD why = GetLastError();
+    return why != ERROR_FILE_NOT_FOUND && why != ERROR_PATH_NOT_FOUND;
+#else
+    struct stat info;
+    return lstat(s_offline_file, &info) == 0 || (errno != ENOENT && errno != ENOTDIR);
+#endif
+}
+
+static void offline_read_environment(void) {
+    s_offline_named = 1;
+    s_offline_keep = 1;
+#if defined(_WIN32) || defined(_WIN64)
+    WCHAR wide[sizeof(s_offline_file)];
+    const DWORD got = GetEnvironmentVariableW(L"SR_OFFLINE_FILE", wide,
+                                              (DWORD)(sizeof(wide) / sizeof(wide[0])));
+    if (got == 0u || got >= sizeof(wide) / sizeof(wide[0]) ||
+        WideCharToMultiByte(CP_UTF8, WC_ERR_INVALID_CHARS, wide, -1, s_offline_file,
+                            (int)sizeof(s_offline_file), NULL, NULL) <= 0) s_offline_file[0] = '\0';
+#else
+    const char *name = getenv("SR_OFFLINE_FILE");
+    if (name && strlen(name) < sizeof(s_offline_file)) memcpy(s_offline_file, name, strlen(name) + 1u);
+#endif
+}
+
+static bool offline_claim(void) {
+    return __atomic_exchange_n(&s_offline_busy, 1, __ATOMIC_ACQUIRE) == 0;
+}
+static void offline_release(void) { __atomic_store_n(&s_offline_busy, 0, __ATOMIC_RELEASE); }
+/* A look takes microseconds, so the few callers that must have the turn wait for it. */
+static void offline_claim_wait(void) { while (!offline_claim()) { } }
+
+/* With the turn claimed. */
+static bool offline_look(void) {
+    if (!s_offline_named) offline_read_environment();
+    const bool on = offline_file_there() ||
+                    (s_offline_keep && __atomic_load_n(&s_offline_answer, __ATOMIC_ACQUIRE) != 0);
+    __atomic_store_n(&s_offline_answer, on ? 1 : 0, __ATOMIC_RELEASE);
+    __atomic_store_n(&s_offline_next_ms, offline_clock_ms() + NK_OFFLINE_LOOK_MS, __ATOMIC_RELEASE);
+    return on;
+}
+
+bool nk_offline(void) {
+    if (__atomic_load_n(&s_offline_forced, __ATOMIC_ACQUIRE) != 0) return true;
+    const uint64_t next = __atomic_load_n(&s_offline_next_ms, __ATOMIC_ACQUIRE);
+    if (next != 0u && offline_clock_ms() < next)
+        return __atomic_load_n(&s_offline_answer, __ATOMIC_ACQUIRE) != 0;
+    if (next == 0u) offline_claim_wait();   /* there is no answer yet to take */
+    else if (!offline_claim()) return __atomic_load_n(&s_offline_answer, __ATOMIC_ACQUIRE) != 0;
+    const bool on = offline_look();
+    offline_release();
+    return on;
+}
+
+bool nk_offline_look_now(void) {
+    offline_claim_wait();
+    const bool on = offline_look();
+    offline_release();
+    return on;
+}
+
+bool nk_offline_use_file(const char *path) {
+    const size_t length = path ? strlen(path) : 0u;
+    const bool fits = length < sizeof(s_offline_file);
+    offline_claim_wait();
+    s_offline_named = 1;
+    s_offline_keep = 0;
+    if (fits && length) memcpy(s_offline_file, path, length + 1u);
+    else s_offline_file[0] = '\0';
+    (void)offline_look();
+    offline_release();
+    return fits;
+}
+
+const char *nk_offline_file(void) { return s_offline_file; }
+
+void nk_offline_force_for_test(bool offline) {
+    __atomic_store_n(&s_offline_forced, offline ? 1 : 0, __ATOMIC_RELEASE);
+}
+#endif

@@ -1074,13 +1074,16 @@ PlayerUiAction player_ui_screen_title(NkUi *ui,
                                                 NK_UI_SPACE_2);
                 if (nk_ui_begin_container(ui, TITLE_ID_PLAY_ONLINE, &online, NULL)) {
                     if (nk_ui_button(ui, PLAYER_UI_ID_TITLE_PLAY_ONLINE,
-                                     NK_UI_STR(TITLE_PLAY_ONLINE), NK_UI_BUTTON_LARGE)) {
+                                     NK_UI_STR(TITLE_PLAY_ONLINE),
+                                     NK_UI_BUTTON_LARGE |
+                                         (model->play_online_offline ? NK_UI_BUTTON_DISABLED : 0u))) {
                         result = action(PLAYER_UI_ACTION_PLAY_ONLINE, model->title_index,
                                         PLAYER_UI_PRIMARY_NONE);
                     }
                     nk_ui_focus_shows(ui, PLAYER_UI_ID_TITLE_PLAY_ONLINE, TITLE_ID_PLAY_ONLINE);
                     nk_ui_text_role(ui, TITLE_ID_PLAY_ONLINE_TEXT,
-                                    model->play_online_builds
+                                    model->play_online_offline ? NK_UI_STR(SHARED_OFFLINE_REASON)
+                                    : model->play_online_builds
                                         ? NK_UI_STR(TITLE_PLAY_ONLINE_BUILD_DETAIL)
                                         : NK_UI_STR(TITLE_PLAY_ONLINE_DETAIL),
                                     NK_UI_TYPE_BODY_S, theme->muted);

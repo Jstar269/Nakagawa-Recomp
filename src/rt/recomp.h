@@ -2660,6 +2660,9 @@ void     gui_toast(const char *head, const char *text);
  * that would change the game, must not be switched on then (#5841). The refusal is logged by that
  * name and the player is told. 0, with nothing said, otherwise (hle_network.c). */
 int      sr_net_refuses_during_session(const char *what);
+/* While the game is paused (SrPauseHost.paused_pass): ends its online play when Go offline or Online
+ * play was turned to that in the launcher. The game hears of it when it goes on. */
+void     sr_net_paused_look(void);
 uint32_t gui_buttons(void);
 uint32_t gui_consume_button_pulses(void);          /* after one PSP VBLANK sample: the pulses it cleared */
 uint64_t gui_input_poll_ns(void);                  /* host clock of the last input poll (ace.h) */
@@ -2763,6 +2766,9 @@ typedef struct SrPauseHost {
      * supplies only one gets neither called. */
     int (*audio_hold)(void);
     int (*audio_release)(void);
+    /* Called on each pass of the pause loop, before its frame or while away: what must go on
+     * although the guest stands still. It must not run guest code or wake a guest thread. */
+    void (*paused_pass)(void);
 } SrPauseHost;
 extern const SrPauseHost *sr_sched_pause_host;
 /* Called on every turn of an open pause, the app in the background included; NULL when nothing

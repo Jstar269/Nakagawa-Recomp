@@ -558,6 +558,12 @@ PackageHttpCancel *package_http_cancel_create(void);
 void package_http_cancel(PackageHttpCancel *cancel);
 void package_http_cancel_destroy(PackageHttpCancel *cancel);
 
+/* Go offline (#4959), called once nk_offline() has stopped new requests: ends each native
+ * request on its way now, as package_http_cancel ends one, but leaves its cancel usable, so later
+ * requests work once the player is online again. Off Windows there is nothing to do here: the
+ * libcurl client reads nk_offline() wherever it reads its cancel. */
+void package_http_end_all(void);
+
 /* How the native transport uses one request's handle with a cancel (review of #2890): only the
  * call in progress may have its handle closed by package_http_cancel, and once a cancel came no
  * call starts and the handle is closed once, by one side, so no call starts on a handle the
@@ -656,6 +662,8 @@ typedef bool (*PackageHttpGetOnce)(void *context, const char *url, const char *u
 /* PackageHttpResponse.refused when a host's HTTPS client is not there to send anything
    (Linux: the system's libcurl is missing, or lacks a function the transport needs). */
 #define PACKAGE_HTTP_REFUSED_NO_CLIENT "refused: this device has no HTTPS client to use"
+/* PackageHttpResponse.refused, and PackageHttpHop's, while Go offline is on (nk_offline). */
+#define PACKAGE_HTTP_REFUSED_OFFLINE "refused: Go offline is on"
 #define PACKAGE_HTTP_REFUSED_LOCAL_CURL "refused: libcurl beside the Nakagawa executable"
 
 /* The redirect rule the WinHTTP transport keeps, for any host's one-request client: url

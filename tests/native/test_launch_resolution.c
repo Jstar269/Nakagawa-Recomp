@@ -345,6 +345,7 @@ static int write_launch_environment_probe(void) {
     const char *code_capture = getenv("SR_CODE_CAPTURE");
     const char *boot_path = getenv("SR_BOOT_PATH");
     const char *adhoc_enabled = getenv("SR_ADHOC_ENABLED");
+    const char *offline = getenv("SR_OFFLINE_FILE");
     const char *adhoc_name_mark = getenv("SR_ADHOC_NAME_MARK");
     const char *adhoc_server = getenv("SR_ADHOC_SERVER");
     const char *adhoc_offset = getenv("SR_ADHOC_PORT_OFFSET");
@@ -396,6 +397,7 @@ static int write_launch_environment_probe(void) {
                      "SR_BOOT_PATH=%s\n"
                      "SR_NICKNAME=%s\n"
                      "SR_ADHOC_ENABLED=%s\n"
+                     "SR_OFFLINE_FILE=%s\n"
                      "SR_ADHOC_NAME_MARK=%s\n"
                      "SR_ADHOC_SERVER=%s\n"
                      "SR_ADHOC_PORT_OFFSET=%s\n"
@@ -442,6 +444,7 @@ static int write_launch_environment_probe(void) {
                      boot_path ? boot_path : "<unset>",
                      nickname ? nickname : "<unset>",
                      adhoc_enabled ? adhoc_enabled : "<unset>",
+                     offline ? offline : "<unset>",
                      adhoc_name_mark ? adhoc_name_mark : "<unset>",
                      adhoc_server ? adhoc_server : "<unset>",
                      adhoc_offset ? adhoc_offset : "<unset>",
@@ -1100,6 +1103,27 @@ static void test_no_iso_child_environment(const char *test_executable,
                  "%s", "192.168.1.20");
         run_probe(&session, report_path, observed, sizeof(observed));
         assert(strstr(observed, "SR_ADHOC_NAME_MARK=0\n") != NULL);
+        /* Go offline (#4959): the game gets the name of the launcher's file, never an inherited one,
+           and with the switch on Online play and Local play stay out of it, whatever the session
+           says. */
+        bool had_offline;
+        char *old_offline = capture_environment_value("SR_OFFLINE_FILE", &had_offline);
+        set_environment_value("SR_OFFLINE_FILE", "inherited/go-offline");
+        assert(nk_offline_use_file("this/launcher/go-offline") && !nk_offline());
+        assert(strstr(observed, "SR_LOCAL_PLAY_HOST=192.168.1.20/24\n") != NULL);
+        run_probe(&session, report_path, observed, sizeof(observed));
+        assert(strstr(observed, "SR_OFFLINE_FILE=this/launcher/go-offline\n") &&
+               strstr(observed, "SR_ADHOC_ENABLED=1\n"));
+        session.config.offline = true;
+        run_probe(&session, report_path, observed, sizeof(observed));
+        assert(strstr(observed, "SR_ADHOC_ENABLED=0\n"));
+        assert(strstr(observed, "SR_ADHOC_SERVER=\n") && strstr(observed, "SR_LOCAL_PLAY_HOST=\n"));
+        assert(strstr(observed, "SR_ADHOC_OFF_FILE=\n"));
+        session.config.offline = false;
+        assert(nk_offline_use_file(NULL));
+        run_probe(&session, report_path, observed, sizeof(observed));
+        assert(strstr(observed, "SR_OFFLINE_FILE=\n"));
+        restore_environment_value("SR_OFFLINE_FILE", old_offline, had_offline);
         session.config.online_play_name_mark = false;
         session.config.local_play_host[0] = '\0';
         snprintf(session.config.online_play_server, sizeof(session.config.online_play_server),

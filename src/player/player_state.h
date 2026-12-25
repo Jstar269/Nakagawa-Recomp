@@ -201,6 +201,7 @@ typedef enum {
 typedef enum {
     PLAYER_ONLINE_CHECK_OFF = 0,        /* the feature is off: never contacted */
     PLAYER_ONLINE_CHECK_NO_DATABASE,    /* off: Cheats is on, but DOWNLOAD fetched no database */
+    PLAYER_ONLINE_CHECK_OFFLINE,        /* on, but Go offline is too (#4959): never contacted */
     PLAYER_ONLINE_CHECK_READY,          /* on, not checked yet */
     PLAYER_ONLINE_CHECK_RUNNING,
     PLAYER_ONLINE_CHECK_OK,
@@ -1496,6 +1497,11 @@ struct PlayerApp {
        its page. Only while the card or its server picker is open (player_app_set_view). */
     bool online_play_card_starts_game;
     PlayerGameIdentity online_play_card_game;
+    /* Go offline (#4959). A change its file did not take, until it does or the next one; and the
+       boot event file of the game that ran online when the switch was seen on. */
+    enum { PLAYER_OFFLINE_WISH_NONE = 0, PLAYER_OFFLINE_WISH_ON, PLAYER_OFFLINE_WISH_OFF }
+        go_offline_wish;
+    char go_offline_game[MAX_PATH_LEN];
     char online_play_notice[256];
     /* The settings file's answer to the card is from before PLAYER_ONLINE_PLAY_CARD: the next visit
        to Online play's page opens the card (player_app_online_play_ask_again). Online play stays on
@@ -4073,9 +4079,10 @@ void player_app_cheat_db_replaced(PlayerApp *app, bool downloaded);
 /* Check online features (#4759). Whether the user has turned the feature on. The cheat database
    has no switch of its own: it counts as on while Cheats is on and a database that DOWNLOAD
    fetched is installed (cheat_db.installed), so nothing goes to GitHub before that button. The
-   update check is on while Check at start is. */
+   update check is on while Check at start is. No feature is on while Go offline is (#4959). */
 bool player_app_online_check_on(const PlayerApp *app, PlayerOnlineCheckFeature feature);
-/* What the line of a feature that is not on says: PLAYER_ONLINE_CHECK_OFF or _NO_DATABASE. */
+/* What the line of a feature that is not on says: PLAYER_ONLINE_CHECK_OFF, _NO_DATABASE or, for
+   one the user turned on, _OFFLINE. */
 PlayerOnlineCheckState player_app_online_check_off(const PlayerApp *app,
                                                    PlayerOnlineCheckFeature feature);
 /* Every line back to Off or not checked yet, as the page opens and as a check starts. */
@@ -4196,6 +4203,18 @@ bool player_app_online_play_consented(const PlayerSettings *settings);
 /* Whether the server may be asked how many people play (#5842): Online play is on, and this build
    can ask. */
 bool player_app_online_counts_allowed(const PlayerApp *app);
+/* Go offline (#4959): off by default. While it is on nothing connects (nk_offline), and no setting
+   changes, so off brings back exactly what the player had chosen. It is a file beside settings.json,
+   not a setting: every launcher and every game looks for it, and one launcher that saves its settings
+   can't turn it off for another. This writes or deletes the file; whether that worked is
+   nk_offline()'s answer. main.c ends what is on its way. */
+void player_app_set_go_offline(PlayerApp *app, bool on);
+/* nk_offline() changed, here or in another launcher: a game of this one that runs with Online play or
+   Local play is told to leave it. It stays out until it is started again. */
+void player_app_go_offline_changed(PlayerApp *app);
+/* The sentence under the switch in place of its own: the change that did not work, what is true on
+   Android, or the running game. NULL for its own. */
+const char *player_app_go_offline_text(const PlayerApp *app, NkHostKind host);
 /* Local play (#4085, Experimental): a home network's devices play together, one hosting the
    room (src/core/nk_adhoc_lan_host.h) and the others joining it by its address. Its consent
    card (VIEW_ONLINE_PLAY_CARD with local_play_card set) is the only way to turn it on and names

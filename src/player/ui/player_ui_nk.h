@@ -782,6 +782,7 @@ typedef enum {
     PLAYER_UI_SETTINGS_OPEN_REMOVE_TOOLS,
     PLAYER_UI_SETTINGS_DONE,              /* save, back to the library */
     PLAYER_UI_SETTINGS_BACK,              /* a Settings page, back to the main page */
+    PLAYER_UI_SETTINGS_TOGGLE_GO_OFFLINE, /* Settings > Online and developer (#4959) */
     PLAYER_UI_SETTINGS_TOGGLE_NEWS,
     PLAYER_UI_SETTINGS_TOGGLE_REPORTS,
     PLAYER_UI_SETTINGS_TOGGLE_DEVELOPER,
@@ -1127,6 +1128,10 @@ typedef struct {
     const char *report_command;     /* what to run by hand without Python */
     const char *report_message;     /* why it failed */
     /* Online and developer options */
+    /* Go offline (#4959), on every page: nothing that would connect can be chosen. The text is
+       what became of a game that ran online, or NULL. */
+    bool go_offline;
+    const char *go_offline_game;
     bool online_news;
     /* The build can fetch the news (#5061); without it the Show news row shows only while stored
        On, so it can be turned off, as the Discord status row does. */
@@ -1410,6 +1415,7 @@ typedef struct {
     bool asking_cancel;
     /* Installed tools were found incomplete: the card offers to download them again. */
     bool repair;
+    bool go_offline;            /* the card says so and Download is off (#4959) */
     const PlayerUiPrereqItem *items;
     size_t item_count;
     unsigned long long total_bytes;
@@ -1501,6 +1507,7 @@ typedef struct {
        button and the line that says what it does, or that it builds the original game first. */
     bool play_online;
     bool play_online_builds;
+    bool play_online_offline;   /* Go offline is on (#4959): the line says so, the button is off */
     /* The font note (player_app_font_note): in Authentic, the sentence that the game's text uses
        stand-in fonts, with Get fonts from my PSP and Hide; NULL hides it. */
     const char *font_note_text;
@@ -1530,6 +1537,7 @@ typedef struct {
     const char *data_root_line; /* which data folder is in use (#1850), or NULL / "" */
     bool love_all;              /* the classic cheat code was found: About offers Love All */
     bool news_on;
+    bool go_offline;            /* the news card says so and Refresh is off (#4959) */
     NkNewsState news_state;
     const NkNewsFeed *news_feed;
     const char *news_error;
@@ -1773,6 +1781,7 @@ enum {
     PLAYER_UI_ID_SETTINGS_ONLINE_CHECK = 0x45C2u,     /* Online and developer: the last row */
     PLAYER_UI_ID_ONLINE_CHECK_START = 0x45C3u,        /* its page: CHECK NOW, or CANCEL */
     PLAYER_UI_ID_SETTINGS_CROSS_PLAY = 0x45C4u,       /* Settings > Online: Play with PSP and PPSSPP players */
+    PLAYER_UI_ID_SETTINGS_GO_OFFLINE = 0x45E4u,       /* Settings > Online: Go offline (#4959) */
     PLAYER_UI_ID_CONTROLLER_BUTTON_BASE = 0x4600u,   /* + the control, 0-18 */
     PLAYER_UI_ID_CONTROLLER_DEADZONE_DOWN = 0x4621u,
     PLAYER_UI_ID_CONTROLLER_DEADZONE_UP = 0x4622u,

@@ -6868,6 +6868,7 @@ static int sched_pause_run(void) {
             reason = SR_PAUSE_EXIT_STOP;
             break;
         }
+        if (sr_sched_pause_host && sr_sched_pause_host->paused_pass) sr_sched_pause_host->paused_pass();
         if (sr_sched_pause_keep_alive) sr_sched_pause_keep_alive();
         /* Neither the menu nor the guest gets input while away. Keep the
          * same audio hold and time interval even if Resume was just chosen. */

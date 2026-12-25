@@ -506,6 +506,7 @@ static bool g_flow_title_ace_mode_in_card;
 static bool g_storage_measuring;
 /* FLOW_PAGE_TITLE_ONLINE for a game whose original package must be built first. */
 static bool g_online_builds;
+static bool g_online_offline;
 #ifdef NK_UI_PSEUDO_LAYOUT_TEST
 /* Count formatting events from the second frame, after layout and focus settle. */
 static bool g_pseudo_report_frame;
@@ -545,6 +546,8 @@ static const char *g_online_play_note = NULL;
 static bool g_online_play_picker_off = false;
 /* Show news (#5061): a build with no news transport, and one where Show news is stored On. */
 static bool g_news_unavailable = false;
+static bool g_go_offline;            /* Go offline (#4959) on every page a case draws */
+static const char *g_go_offline_game; /* what became of the game that ran online */
 static bool g_news_stored_on = false;
 static bool g_cover_art_unavailable = false;
 static bool g_cover_art_stored_on = false;
@@ -875,6 +878,8 @@ static PlayerUiAction draw_settings_case(NkUi *ui, FlowCase which) {
     settings.discord_available = which == FLOW_SETTINGS_ONLINE;
     settings.discord_presence = which == FLOW_SETTINGS_ONLINE_DISCORD_ON;
     settings.news_available = !g_news_unavailable;
+    settings.go_offline = g_go_offline;
+    settings.go_offline_game = g_go_offline_game;
     settings.online_news = g_news_stored_on;
     settings.cover_art_available = !g_cover_art_unavailable;
     settings.download_cover_art = g_cover_art_stored_on;
@@ -1449,6 +1454,7 @@ static PlayerUiAction draw_page_case(NkUi *ui, FlowCase which) {
         title.play_online = true;
         title.online_players = g_online_players;
         title.play_online_builds = g_online_builds;
+        title.play_online_offline = g_online_offline;
         return player_ui_screen_title(ui, &title);
     }
     if (which == FLOW_PAGE_TITLE_ACE) {
@@ -1630,6 +1636,7 @@ static PlayerUiAction draw_page_case(NkUi *ui, FlowCase which) {
         about.version_line = line;
         about.build_commit = "0123abc";
         about.news_on = which != FLOW_PAGE_ABOUT;
+        about.go_offline = g_go_offline;
         if (which == FLOW_ABOUT_NEWS_READY || which == FLOW_ABOUT_NEWS_EMPTY) {
             about.news_state = NK_NEWS_READY;
             about.news_feed = which == FLOW_ABOUT_NEWS_READY ? &feed : &empty_feed;
@@ -2040,6 +2047,7 @@ static PlayerUiAction draw_page_case(NkUi *ui, FlowCase which) {
             total += g_full_prereqs[i].bytes;
         }
         memset(&pre, 0, sizeof(pre));
+        pre.go_offline = g_go_offline;
         pre.items = g_full_prereqs;
         pre.item_count = sizeof(g_full_prereqs) / sizeof(g_full_prereqs[0]);
         pre.total_bytes = total;
@@ -2050,6 +2058,7 @@ static PlayerUiAction draw_page_case(NkUi *ui, FlowCase which) {
     if (which == FLOW_CONSENT_REPAIR) {
         PlayerUiPrereqModel pre;
         memset(&pre, 0, sizeof(pre));
+        pre.go_offline = g_go_offline;
         pre.repair = true;
         pre.items = k_prereqs;
         pre.item_count = sizeof(k_prereqs) / sizeof(k_prereqs[0]);
@@ -2219,6 +2228,7 @@ static PlayerUiAction draw_flow_case(NkUi *ui, FlowCase which) {
     if (which == FLOW_CONSENT || which == FLOW_PROGRESS || which == FLOW_CANCEL_DOWNLOAD) {
         PlayerUiPrereqModel pre;
         memset(&pre, 0, sizeof(pre));
+        pre.go_offline = g_go_offline;
         pre.in_progress = which != FLOW_CONSENT;
         pre.asking_cancel = which == FLOW_CANCEL_DOWNLOAD;
         pre.items = k_prereqs;
@@ -6172,6 +6182,7 @@ static void test_settings_pages(void) {
     {
         /* Focus reaches every active row in order, including Cheat database. */
         static const NkUiId expected_order[] = {
+            PLAYER_UI_ID_SETTINGS_GO_OFFLINE,
             PLAYER_UI_ID_SETTINGS_DEVELOPER,
             PLAYER_UI_ID_SETTINGS_DISCORD,
             PLAYER_UI_ID_SETTINGS_NICKNAME,
@@ -6188,7 +6199,7 @@ static void test_settings_pages(void) {
         NkUi *ui = NULL;
         (void)flow_case_layout(FLOW_SETTINGS_ONLINE, 1280, 1000, &ui);
         CHECK(ui != NULL && nk_ui_focused(ui) == expected_order[0],
-              "Online and developer starts focus on Developer mode");
+              "Online and developer starts with Go offline");
         for (size_t step = 1u;
              ui != NULL && step < sizeof(expected_order) / sizeof(expected_order[0]); ++step) {
             push_nav(ui, NK_UI_DIR_DOWN);
@@ -6215,6 +6226,7 @@ static void test_settings_pages(void) {
         PlayerUiSettingsModel six;
         const NkUiDrawList *draw = NULL;
         static const NkUiId full_order[] = {
+            PLAYER_UI_ID_SETTINGS_GO_OFFLINE,
             PLAYER_UI_ID_SETTINGS_DEVELOPER,
             PLAYER_UI_ID_SETTINGS_DISCORD,
             PLAYER_UI_ID_SETTINGS_NICKNAME,
@@ -12056,7 +12068,7 @@ static void test_online_page_on_state_and_lead(void) {
         NkUi *ui = screen_ui_create(&config);
         CHECK(ui != NULL, "create UI for the Online and developer on-state checks");
         if (ui == NULL) return;
-        set_test_viewport(ui, 1280, 720);
+        set_test_viewport(ui, 1280, 960);
         set_still_prefs(ui, nk_ui_prompt_style(ui));
         memset(&model, 0, sizeof(model));
         model.page = PLAYER_UI_SETTINGS_PAGE_ONLINE;
@@ -12071,7 +12083,7 @@ static void test_online_page_on_state_and_lead(void) {
         model.achievements_available = true;
         model.achievements_enabled = long_host;
         model.logical_width = 1280.0f;
-        model.logical_height = 720.0f;
+        model.logical_height = 960.0f;
         for (int frame = 0; frame < 2; ++frame) {
             nk_ui_begin(ui, 0.0);
             (void)player_ui_screen_settings(ui, &model);
@@ -12263,6 +12275,28 @@ static void test_online_check_page_draws_each_line(void) {
               strstr(dump, "\"CHECK NOW\"") == NULL && strstr(dump, "\"CANCEL\"") != NULL,
           "while a check runs its button cancels it");
     if (ui != NULL) nk_ui_destroy(ui);
+    /* While Go offline is on (#4959), CHECK NOW is off and the page says why. */
+    model.online_check_running = false;
+    model.go_offline = true;
+    model.online_check[0].text = "Offline";
+    draw = settings_model_layout(&model, &ui);
+    CHECK(ui != NULL && nk_ui_dump(ui, dump, sizeof(dump)) > 0u &&
+              strstr(dump, "\"CHECK NOW\"") != NULL && dump_says(dump, "Go offline is on in Settings.") &&
+              draw_shows(draw, "Online play: Offline"),
+          "with Go offline on, Check online features says why it does nothing");
+    if (ui != NULL) {
+        nk_ui_focus(ui, PLAYER_UI_ID_ONLINE_CHECK_START);
+        NkUiEvent activate;
+        memset(&activate, 0, sizeof(activate));
+        activate.type = NK_UI_EV_ACTIVATE;
+        activate.down = true;
+        nk_ui_push_event(ui, &activate);
+        nk_ui_begin(ui, 0.0);
+        const PlayerUiAction action = player_ui_screen_settings(ui, &model);
+        (void)nk_ui_end(ui);
+        CHECK(!settings_op_is(action, PLAYER_UI_SETTINGS_START_ONLINE_CHECK), "and CHECK NOW can't be pressed");
+        nk_ui_destroy(ui);
+    }
 }
 
 /* #5068, #5833: Online play's row is named "Online play (Experimental)", so a host that fits on
@@ -12696,7 +12730,7 @@ static void test_news_card(void) {
               "a build with no news transport hides the Show news row");
         (void)flow_case_layout(FLOW_SETTINGS_ONLINE, 1280, 1000, &ui);
         if (ui != NULL) {
-            for (int step = 0; step < 7; ++step) {
+            for (int step = 0; step < 8; ++step) {
                 push_nav(ui, NK_UI_DIR_DOWN);
                 nk_ui_begin(ui, 0.0);
                 (void)draw_flow_case(ui, FLOW_SETTINGS_ONLINE);
@@ -12861,7 +12895,7 @@ static void test_cover_art_row_asks_the_transport(void) {
         NkUi *ui = NULL;
         g_cover_art_unavailable = true;
         (void)flow_case_layout(FLOW_SETTINGS_ONLINE, 1280, 800, &ui);
-        for (int step = 0; ui != NULL && step < 6; ++step) {
+        for (int step = 0; ui != NULL && step < 7; ++step) {
             push_nav(ui, NK_UI_DIR_DOWN);
             nk_ui_begin(ui, 0.0);
             (void)draw_flow_case(ui, FLOW_SETTINGS_ONLINE);
@@ -14759,7 +14793,8 @@ static void test_settings_switch_slides(int w, int h, int pct) {
    switch, the developer log and Settings > Enhanced (the library's rows on every tab), each
    switch, and the card it sits in, keeps the top and bottom that origin/main gave the button
    or row there, at four window and text sizes. The numbers are origin/main's own (b903b0e6f):
-   except Build tools and cache, measured on 51a6af322 after #4594 added the size rows.
+   except Build tools and cache, measured on 51a6af322 after #4594 added the size rows, and
+   Settings > Online, whose rows moved down one row when Go offline came first (#4959).
    The probes used this file's flow cases and this selftest's flags (-O2: at -O0 one
    Enhanced card at 960x540/150% rounds a pixel differently), in device pixels (x0, y0, x1,
    y1); only the tops and bottoms are compared, since a switch reads ON or OFF where the button had a longer
@@ -14786,11 +14821,11 @@ static const SwitchPagePlace k_switch_page_places[] = {
     {FLOW_CONTROLLER_AIM_ON, -1, 1280, 720, 100, 0x60000021u, 280, 109, 1000, 619},
     {FLOW_WIZ_OPTIONS, -1, 1280, 720, 100, 0x004308u, 254, 361, 474, 405},
     {FLOW_WIZ_OPTIONS, -1, 1280, 720, 100, 0x60000021u, 210, 193, 1070, 536},
-    {FLOW_SETTINGS_ONLINE, -1, 1280, 720, 100, 0x004515u, 304, 225, 609, 269},
-    {FLOW_SETTINGS_ONLINE, -1, 1280, 720, 100, 0x004556u, 304, 295, 609, 339},
-    {FLOW_SETTINGS_ONLINE, -1, 1280, 720, 100, 0x004563u, 304, 711, 609, 755},
-    {FLOW_SETTINGS_ONLINE, -1, 1280, 720, 100, 0x004565u, 304, 888, 609, 932},
-    {FLOW_SETTINGS_ONLINE, -1, 1280, 720, 100, 0x00455Cu, 304, 947, 609, 991},
+    {FLOW_SETTINGS_ONLINE, -1, 1280, 720, 100, 0x004515u, 304, 275, 609, 319},
+    {FLOW_SETTINGS_ONLINE, -1, 1280, 720, 100, 0x004556u, 304, 345, 609, 389},
+    {FLOW_SETTINGS_ONLINE, -1, 1280, 720, 100, 0x004563u, 304, 761, 609, 805},
+    {FLOW_SETTINGS_ONLINE, -1, 1280, 720, 100, 0x004565u, 304, 938, 609, 982},
+    {FLOW_SETTINGS_ONLINE, -1, 1280, 720, 100, 0x00455Cu, 304, 997, 609, 1041},
     {FLOW_SETTINGS_ONLINE, -1, 1280, 720, 100, 0x60000021u, 260, 80, 1020, 648},
     {FLOW_SETTINGS_ONLINE_PLAY, -1, 1280, 720, 100, 0x00456Du, 304, 246, 524, 290},
     {FLOW_SETTINGS_ONLINE_PLAY, -1, 1280, 720, 100, 0x60000021u, 260, 80, 1020, 648},
@@ -14839,11 +14874,11 @@ static const SwitchPagePlace k_switch_page_places[] = {
     {FLOW_CONTROLLER_AIM_ON, -1, 960, 540, 100, 0x60000021u, 210, 82, 750, 464},
     {FLOW_WIZ_OPTIONS, -1, 960, 540, 100, 0x004308u, 191, 270, 356, 303},
     {FLOW_WIZ_OPTIONS, -1, 960, 540, 100, 0x60000021u, 158, 144, 803, 402},
-    {FLOW_SETTINGS_ONLINE, -1, 960, 540, 100, 0x004515u, 228, 176, 459, 209},
-    {FLOW_SETTINGS_ONLINE, -1, 960, 540, 100, 0x004556u, 228, 236, 459, 269},
-    {FLOW_SETTINGS_ONLINE, -1, 960, 540, 100, 0x004563u, 228, 547, 459, 580},
-    {FLOW_SETTINGS_ONLINE, -1, 960, 540, 100, 0x004565u, 228, 680, 459, 713},
-    {FLOW_SETTINGS_ONLINE, -1, 960, 540, 100, 0x00455Cu, 228, 732, 459, 765},
+    {FLOW_SETTINGS_ONLINE, -1, 960, 540, 100, 0x004515u, 228, 213, 459, 246},
+    {FLOW_SETTINGS_ONLINE, -1, 960, 540, 100, 0x004556u, 228, 273, 459, 306},
+    {FLOW_SETTINGS_ONLINE, -1, 960, 540, 100, 0x004563u, 228, 585, 459, 618},
+    {FLOW_SETTINGS_ONLINE, -1, 960, 540, 100, 0x004565u, 228, 717, 459, 750},
+    {FLOW_SETTINGS_ONLINE, -1, 960, 540, 100, 0x00455Cu, 228, 769, 459, 802},
     {FLOW_SETTINGS_ONLINE, -1, 960, 540, 100, 0x60000021u, 195, 60, 765, 486},
     {FLOW_SETTINGS_ONLINE_PLAY, -1, 960, 540, 100, 0x00456Du, 228, 185, 393, 218},
     {FLOW_SETTINGS_ONLINE_PLAY, -1, 960, 540, 100, 0x60000021u, 195, 60, 765, 486},
@@ -14892,11 +14927,11 @@ static const SwitchPagePlace k_switch_page_places[] = {
     {FLOW_CONTROLLER_AIM_ON, -1, 960, 540, 150, 0x60000021u, 210, 53, 750, 493},
     {FLOW_WIZ_OPTIONS, -1, 960, 540, 150, 0x004308u, 191, 247, 402, 280},
     {FLOW_WIZ_OPTIONS, -1, 960, 540, 150, 0x60000021u, 158, 100, 803, 446},
-    {FLOW_SETTINGS_ONLINE, -1, 960, 540, 150, 0x004515u, 228, 193, 556, 226},
-    {FLOW_SETTINGS_ONLINE, -1, 960, 540, 150, 0x004556u, 228, 290, 556, 323},
-    {FLOW_SETTINGS_ONLINE, -1, 960, 540, 150, 0x004563u, 228, 850, 556, 883},
-    {FLOW_SETTINGS_ONLINE, -1, 960, 540, 150, 0x004565u, 228, 1045, 556, 1078},
-    {FLOW_SETTINGS_ONLINE, -1, 960, 540, 150, 0x00455Cu, 228, 1166, 556, 1199},
+    {FLOW_SETTINGS_ONLINE, -1, 960, 540, 150, 0x004515u, 228, 290, 556, 323},
+    {FLOW_SETTINGS_ONLINE, -1, 960, 540, 150, 0x004556u, 228, 388, 556, 421},
+    {FLOW_SETTINGS_ONLINE, -1, 960, 540, 150, 0x004563u, 228, 947, 556, 980},
+    {FLOW_SETTINGS_ONLINE, -1, 960, 540, 150, 0x004565u, 228, 1142, 556, 1175},
+    {FLOW_SETTINGS_ONLINE, -1, 960, 540, 150, 0x00455Cu, 228, 1264, 556, 1297},
     {FLOW_SETTINGS_ONLINE, -1, 960, 540, 150, 0x60000021u, 195, 60, 765, 486},
     {FLOW_SETTINGS_ONLINE_PLAY, -1, 960, 540, 150, 0x00456Du, 228, 241, 430, 274},
     {FLOW_SETTINGS_ONLINE_PLAY, -1, 960, 540, 150, 0x60000021u, 195, 60, 765, 486},
@@ -14945,11 +14980,11 @@ static const SwitchPagePlace k_switch_page_places[] = {
     {FLOW_CONTROLLER_AIM_ON, -1, 640, 480, 150, 0x60000021u, 140, 96, 500, 389},
     {FLOW_WIZ_OPTIONS, -1, 640, 480, 150, 0x004308u, 127, 225, 271, 247},
     {FLOW_WIZ_OPTIONS, -1, 640, 480, 150, 0x60000021u, 105, 127, 535, 357},
-    {FLOW_SETTINGS_ONLINE, -1, 640, 480, 150, 0x004515u, 152, 129, 374, 151},
-    {FLOW_SETTINGS_ONLINE, -1, 640, 480, 150, 0x004556u, 152, 194, 374, 216},
-    {FLOW_SETTINGS_ONLINE, -1, 640, 480, 150, 0x004563u, 152, 567, 374, 589},
-    {FLOW_SETTINGS_ONLINE, -1, 640, 480, 150, 0x004565u, 152, 697, 374, 719},
-    {FLOW_SETTINGS_ONLINE, -1, 640, 480, 150, 0x00455Cu, 152, 778, 374, 800},
+    {FLOW_SETTINGS_ONLINE, -1, 640, 480, 150, 0x004515u, 152, 194, 374, 216},
+    {FLOW_SETTINGS_ONLINE, -1, 640, 480, 150, 0x004556u, 152, 259, 374, 281},
+    {FLOW_SETTINGS_ONLINE, -1, 640, 480, 150, 0x004563u, 152, 632, 374, 654},
+    {FLOW_SETTINGS_ONLINE, -1, 640, 480, 150, 0x004565u, 152, 762, 374, 784},
+    {FLOW_SETTINGS_ONLINE, -1, 640, 480, 150, 0x00455Cu, 152, 843, 374, 865},
     {FLOW_SETTINGS_ONLINE, -1, 640, 480, 150, 0x60000021u, 130, 40, 510, 444},
     {FLOW_SETTINGS_ONLINE_PLAY, -1, 640, 480, 150, 0x00456Du, 152, 177, 289, 199},
     {FLOW_SETTINGS_ONLINE_PLAY, -1, 640, 480, 150, 0x60000021u, 130, 40, 510, 444},
@@ -15117,6 +15152,16 @@ static void test_title_play_online(void) {
               dump_says(dump, "3 playing") && strstr(dump, "PLAY ONLINE") != NULL,
           "the player count and Play online are on the page together");
     g_online_players = 0u;
+    /* While Go offline is on (#4959) the button is off, and the line under it says why. */
+    g_online_offline = true;
+    CHECK(flow_case_fits(FLOW_PAGE_TITLE_ONLINE, 1280, 720, dump, sizeof(dump)) &&
+              flow_case_fits(FLOW_PAGE_TITLE_ONLINE, 640, 480, dump, sizeof(dump)) &&
+              strstr(dump, "PLAY ONLINE") != NULL && dump_says(dump, "Go offline is on in Settings.") &&
+              !dump_says(dump, lines[0]) &&
+              activate_flow_button(PLAYER_UI_ID_TITLE_PLAY_ONLINE, FLOW_PAGE_TITLE_ONLINE).kind ==
+                  PLAYER_UI_ACTION_NONE,
+          "with Go offline on, Play online does nothing and says why");
+    g_online_offline = false;
     for (int builds = 0; builds <= 1; ++builds) {
         g_online_builds = builds != 0;
         for (size_t k = 0u; k < sizeof(sizes) / sizeof(sizes[0]); ++k) {
@@ -15244,6 +15289,134 @@ static void test_title_ace_vertical_wrap(void) {
     }
 }
 
+/* Go offline (#4959): the switch is the page's first row. While it is on, an online feature that the
+   player turned on reads Offline, none can be changed or opened, and focus passes them by. Every
+   page with a button that would connect says why it cannot be chosen, and nothing else is off. */
+static void test_go_offline(void) {
+    static char dump[CASE_DUMP_CAP];
+    static const NkUiId order[] = {PLAYER_UI_ID_SETTINGS_GO_OFFLINE, PLAYER_UI_ID_SETTINGS_DEVELOPER,
+                                   PLAYER_UI_ID_SETTINGS_NICKNAME, PLAYER_UI_ID_SETTINGS_CHEATS,
+                                   PLAYER_UI_ID_SETTINGS_CHEAT_DB, PLAYER_UI_ID_SETTINGS_ONLINE_CHECK,
+                                   PLAYER_UI_ID_SETTINGS_BACK};
+    static const NkUiId held[] = {
+        PLAYER_UI_ID_SETTINGS_DISCORD, PLAYER_UI_ID_SETTINGS_ONLINE_PLAY,
+        PLAYER_UI_ID_SETTINGS_CROSS_PLAY,
+        PLAYER_UI_ID_SETTINGS_LOCAL_PLAY_TOGGLE, PLAYER_UI_ID_SETTINGS_COVER_ART,
+        PLAYER_UI_ID_SETTINGS_NEWS, PLAYER_UI_ID_SETTINGS_ACHIEVEMENTS,
+        PLAYER_UI_ID_SETTINGS_ACHIEVEMENTS_ACCOUNT};
+    NkUiConfig config;
+    NkUiTextBackend text = screen_test_text_backend();
+    PlayerUiSettingsModel page;
+    memset(&page, 0, sizeof(page));
+    page.page = PLAYER_UI_SETTINGS_PAGE_ONLINE;
+    page.discord_available = page.discord_presence = true;
+    page.nickname = "Player";
+    page.online_play = page.cross_play = true;
+    page.online_play_server = "socom.cc";
+    page.online_play_row_value = "On (socom.cc)";
+    page.cover_art_available = page.news_available = page.online_news = true;
+    page.achievements_available = page.achievements_enabled = page.achievements_signed_in = true;
+    page.achievements_account = "TestPlayer";
+    page.achievements_status = "Offline";
+    page.logical_width = 1280.0f;
+    page.logical_height = 1400.0f;
+    memset(&config, 0, sizeof(config));
+    config.host = NK_UI_HOST_LAUNCHER;
+    config.text = &text;
+    for (int on = 0; on < 2; ++on) {
+        NkUi *ui = screen_ui_create(&config);
+        CHECK(ui != NULL, "create the Go offline page");
+        if (ui == NULL) return;
+        page.go_offline = on != 0;
+        set_test_viewport(ui, 1280, 1400);
+        for (int frame = 0; frame < 2; ++frame) {
+            nk_ui_begin(ui, 0.0);
+            (void)player_ui_screen_settings(ui, &page);
+            (void)end_frame(ui);
+        }
+        (void)dump_frame(ui, dump, sizeof(dump));
+        CHECK(strstr(dump, on ? "\"GO OFFLINE: ON\"" : "\"GO OFFLINE: OFF\"") != NULL &&
+                  dump_says(dump, "Stops everything Nakagawa does online."),
+              "the switch and what it does");
+        CHECK((strstr(dump, "\"DISCORD STATUS: OFFLINE\"") != NULL) == (on != 0) &&
+                  (strstr(dump, "\"ONLINE PLAY (EXPERIMENTAL): OFFLINE\"") != NULL) == (on != 0) &&
+                  dump_says(dump, "PLAY WITH PSP AND PPSSPP PLAYERS: OFFLINE") == (on != 0) &&
+                  (strstr(dump, "\"SHOW NEWS: OFFLINE\"") != NULL) == (on != 0) &&
+                  (strstr(dump, "\"ACHIEVEMENTS: OFFLINE\"") != NULL) == (on != 0),
+              "a feature the player turned on reads Offline while the switch is on");
+        CHECK(strstr(dump, "\"DOWNLOAD COVER ART: OFF\"") != NULL &&
+                  strstr(dump, "\"LOCAL PLAY: OFF\"") != NULL,
+              "a feature the player left off stays Off");
+        for (size_t i = 0u; i < sizeof(held) / sizeof(held[0]); ++i) {
+            nk_ui_focus(ui, held[i]);
+            NkUiEvent activate;
+            memset(&activate, 0, sizeof(activate));
+            activate.type = NK_UI_EV_ACTIVATE;
+            activate.down = true;
+            nk_ui_push_event(ui, &activate);
+            nk_ui_begin(ui, 0.0);
+            const PlayerUiAction action = player_ui_screen_settings(ui, &page);
+            (void)end_frame(ui);
+            CHECK((action.kind == PLAYER_UI_ACTION_NONE) == (on != 0),
+                  "an online row can be chosen only while the switch is off");
+        }
+        if (on) {
+            nk_ui_focus(ui, order[0]);
+            nk_ui_begin(ui, 0.0);
+            (void)player_ui_screen_settings(ui, &page);
+            (void)end_frame(ui);
+            for (size_t step = 0u; step < sizeof(order) / sizeof(order[0]); ++step) {
+                CHECK(nk_ui_focused(ui) == order[step], "Down passes the held rows by");
+                push_nav(ui, NK_UI_DIR_DOWN);
+                nk_ui_begin(ui, 0.0);
+                (void)player_ui_screen_settings(ui, &page);
+                (void)end_frame(ui);
+            }
+        }
+        nk_ui_destroy(ui);
+    }
+    CHECK(settings_op_is(activate_flow_button(PLAYER_UI_ID_SETTINGS_GO_OFFLINE, FLOW_SETTINGS_ONLINE),
+                         PLAYER_UI_SETTINGS_TOGGLE_GO_OFFLINE), "the switch turns it on");
+    CHECK(activate_flow_button(PLAYER_UI_ID_UPDATE_DOWNLOAD, FLOW_SETTINGS_UPDATES).kind !=
+                  PLAYER_UI_ACTION_NONE &&
+              activate_flow_button(PLAYER_UI_ID_PREREQ_ACCEPT, FLOW_CONSENT).kind !=
+                  PLAYER_UI_ACTION_NONE, "online, the downloads can be chosen");
+    g_go_offline = true;
+    CHECK(settings_op_is(activate_flow_button(PLAYER_UI_ID_SETTINGS_GO_OFFLINE, FLOW_SETTINGS_ONLINE),
+                         PLAYER_UI_SETTINGS_TOGGLE_GO_OFFLINE), "and off again");
+    {
+        static const struct { FlowCase page; NkUiId button; } connects[] = {
+            {FLOW_SETTINGS_UPDATES, PLAYER_UI_ID_UPDATE_DOWNLOAD},
+            {FLOW_SETTINGS_UPDATE_FAILED, PLAYER_UI_ID_UPDATE_CHECK},
+            {FLOW_ABOUT_NEWS_READY, PLAYER_UI_ID_ABOUT_NEWS_REFRESH},
+            {FLOW_CONSENT, PLAYER_UI_ID_PREREQ_ACCEPT}};
+        for (size_t i = 0u; i < sizeof(connects) / sizeof(connects[0]); ++i) {
+            CHECK(activate_flow_button(connects[i].button, connects[i].page).kind ==
+                      PLAYER_UI_ACTION_NONE, "offline, a button that would connect does nothing");
+            CHECK(dump_flow_case(connects[i].page, dump, sizeof(dump)) &&
+                      dump_says(dump, NK_UI_EN_SHARED_OFFLINE_REASON), "and its page says why");
+            CHECK(flow_case_fits(connects[i].page, 960, 540, NULL, 0u), "the reason fits the page");
+        }
+    }
+    CHECK(settings_op_is(activate_flow_button(PLAYER_UI_ID_UPDATE_PAGE, FLOW_SETTINGS_UPDATES),
+                         PLAYER_UI_SETTINGS_OPEN_RELEASE_PAGE),
+          "a link still opens in the browser");
+    {
+        static const char *const rows[] = {
+            NK_UI_EN_SETTINGS_GO_OFFLINE_GAME, NK_UI_EN_SETTINGS_GO_OFFLINE_SENTENCE_ANDROID,
+            NK_UI_EN_SETTINGS_GO_OFFLINE_STILL_OFF, NK_UI_EN_SETTINGS_GO_OFFLINE_STILL_ON};
+        for (size_t i = 0u; i < sizeof(rows) / sizeof(rows[0]); ++i) {
+            g_go_offline_game = rows[i];
+            CHECK(flow_case_fits(FLOW_SETTINGS_ONLINE, 960, 540, dump, sizeof(dump)) &&
+                      dump_flow_case(FLOW_SETTINGS_ONLINE, dump, sizeof(dump)) &&
+                      dump_says(dump, rows[i]),
+                  "the switch's row says what holds, whole");
+        }
+    }
+    g_go_offline_game = NULL;
+    g_go_offline = false;
+}
+
 static void test_settings_main_page_keeps_its_shape(void) {
     static const struct { int w, h, pct; } sizes[] = {
         {1280, 720, 100}, {1280, 720, 150}, {960, 540, 150}, {640, 480, 150}, {1920, 1080, 100}};
@@ -15268,6 +15441,7 @@ static void test_settings_main_page_keeps_its_shape(void) {
     g_flow_title_ace_mode_in_card = true;
     test_switch_pages_keep_main_rows();
     test_title_play_online();
+    test_go_offline();
     test_title_ace_row_keeps_its_order();
     test_title_ace_vertical_wrap();
     g_flow_title_ace_mode_in_card = false;

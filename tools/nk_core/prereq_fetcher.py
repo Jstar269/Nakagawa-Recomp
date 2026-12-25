@@ -239,6 +239,20 @@ def _install_write_error(error: OSError) -> PrerequisiteFetchError:
     )
 
 
+def _refuse_when_offline() -> None:
+    """The launcher's Go offline (#4959): its file is there, as nk_offline() looks for it in the games."""
+    name = os.environ.get("SR_OFFLINE_FILE", "")
+    if not name:
+        return
+    try:
+        os.lstat(name)
+    except (FileNotFoundError, NotADirectoryError):
+        return
+    except (OSError, ValueError):
+        pass
+    raise PrerequisiteFetchError("OFFLINE_OR_NETWORK_ERROR: Go offline is on")
+
+
 def download_verified_item(
     item: dict,
     destination: Path,
@@ -263,6 +277,8 @@ def download_verified_item(
             return destination
         destination.unlink()
 
+    _refuse_when_offline()
+
     from http.client import HTTPException
     from urllib.error import HTTPError, URLError
     from urllib.request import Request
@@ -275,6 +291,7 @@ def download_verified_item(
         received = 0
         request = Request(url, headers={"Accept-Encoding": "identity", "User-Agent": "NakagawaRecomp/PrerequisiteFetcher"})
         try:
+            _refuse_when_offline()
             with opener.open(request, timeout=30) as response:
                 response_length = response.headers.get("Content-Length")
                 if response_length is not None:
@@ -294,6 +311,7 @@ def download_verified_item(
                     raise _install_write_error(exc) from exc
                 try:
                     while True:
+                        _refuse_when_offline()
                         block = response.read(CHUNK_SIZE)
                         if not block:
                             break

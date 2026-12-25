@@ -14,6 +14,7 @@
 
 #include "discord_presence.h"
 #include "nk_platform.h"
+#include "nk_shared_helpers.h"
 #include "native_test_isolation.h"
 
 #ifdef NDEBUG
@@ -331,6 +332,26 @@ static void test_retry_once_a_minute(void) {
     printf("[DISCORD_PRESENCE_TEST] retry once a minute: PASS\n");
 }
 
+/* Go offline (#4959): the pipe is not opened, and Discord status comes back with the switch. */
+static void test_offline_never_connects(void) {
+    NkDiscordTransport t;
+    fake_init(&s_fake, &t);
+    s_fake.serve[0] = true;
+    nk_discord_client_init(&s_client, TEST_APP_ID, &t, s_fake.prefix);
+    NkDiscordActivity a;
+    assert(nk_discord_activity_make(&a, "Test Game", "Authentic", 1));
+    nk_offline_force_for_test(true);
+    for (uint64_t now = 0; now < 3u * NK_DISCORD_RETRY_MS; now += 1000u) {
+        nk_discord_client_update(&s_client, &a, now);
+    }
+    assert(s_fake.opens == 0 && s_fake.out_used == 0);
+    nk_offline_force_for_test(false);
+    nk_discord_client_update(&s_client, &a, 4u * NK_DISCORD_RETRY_MS);
+    assert(s_fake.opens == 1 && s_fake.out_used > 0);
+    nk_discord_client_shutdown(&s_client);
+    printf("[DISCORD_PRESENCE_TEST] Go offline, no connection: PASS\n");
+}
+
 static void test_session(void) {
     NkDiscordTransport t;
     char want[1024];
@@ -608,6 +629,7 @@ int main(void) {
     test_unavailable_never_connects();
     test_project_application_id();
     test_retry_once_a_minute();
+    test_offline_never_connects();
     test_session();
     test_dropped_connections();
 #if defined(_WIN32) || defined(_WIN64)

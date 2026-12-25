@@ -15087,6 +15087,15 @@ static int adh_p2_send_all(adh_p2_sock_t s, const void *buf, size_t n) {
 
 extern uint64_t sr_host_monotonic_ms(void);
 
+/* Host time only: no guest thread gets a turn. */
+static void net_test_sleep_ms(unsigned ms) {
+#ifdef _WIN32
+    Sleep(ms);
+#else
+    adh_p2_usleep((unsigned long)ms * 1000ul);
+#endif
+}
+
 /* How far a synthetic real-TCP peer thread has got. Each stage is set after the bytes it names
  * have been read or sent, so a guest that sees it can count on them being on the socket. */
 enum {
@@ -15358,6 +15367,8 @@ static void test_adhoc_online_real_tcp_loopback_e2e(void) {
 static int s_lp_wait_connected;
 static int s_lp_connected;
 static int s_lp_freed_at_term;
+static const char *s_lp_offline_path;   /* Go offline is turned on while the game hosts, paused (#4959) */
+static int s_lp_freed_while_paused;
 static uint16_t s_lp_ports[2];
 
 /* Whether nothing has 127.0.0.1:port bound: a bind of it succeeds. */
@@ -15377,6 +15388,8 @@ static bool lp_port_free(uint16_t port) {
 
 /* The game's ad hoc session as a game opens it: Net, Adhocctl, a handler and Create; with
  * s_lp_wait_connected, the wait for CONNECTED; then Term, which ends the session. */
+static bool lp_room_closed(void) { return lp_port_free(s_lp_ports[0]) && lp_port_free(s_lp_ports[1]); }
+
 static void lp_main_fn(CpuState *cpu) {
     const char product[9] = {'T', 'E', 'S', 'T', '0', '0', '0', '0', '1'};
     for (uint32_t i = 0u; i < 4u; i++) MEM_W8(ADH_ID + i, 0u);
@@ -15391,6 +15404,17 @@ static void lp_main_fn(CpuState *cpu) {
     if (started && s_lp_wait_connected) adh_p2_wait_state(cpu, 1u, 1u);
     s_lp_connected = started && adh_state() == 1u && s_adh_events >= 1u &&
                      ADH_AT(0).event == 1 && ADH_AT(0).error == 0u;
+    if (s_lp_offline_path) {
+        const bool open = !lp_room_closed();
+        FILE *f = fopen(s_lp_offline_path, "wb");
+        if (f) fclose(f);
+        s_lp_freed_while_paused = 0;
+        for (int w = 0; open && w < 600 && !s_lp_freed_while_paused; w++) {
+            sr_net_paused_look();
+            s_lp_freed_while_paused = lp_room_closed();
+            net_test_sleep_ms(5u);
+        }
+    }
     (void)adh(ADH_NID_TERM, 0u, 0u, 0u);
     /* Term ends the session, and the room with it. */
     s_lp_freed_at_term = lp_port_free(s_lp_ports[0]) && lp_port_free(s_lp_ports[1]);
@@ -15486,6 +15510,16 @@ static void test_local_play_host_lifecycle(void) {
     expect(nk_lan_host_listeners_opened() == opened && !lp_inbound(watch),
            "local play: a host address without its prefix is refused the same way");
 
+    /* Go offline (#4959): the same settings that connect or host below do neither, and the game
+     * plays alone as with online play off. */
+    nk_offline_force_for_test(true);
+    lp_run("1", spec, "127.0.0.1/8", 1);
+    expect(s_lp_connected, "offline: the game's group still completes alone");
+    lp_run("1", spec, NULL, 1);
+    expect(s_lp_connected && nk_lan_host_listeners_opened() == opened && !lp_inbound(watch),
+           "offline: nothing listens and nothing connects");
+    nk_offline_force_for_test(false);
+
     /* Not hosting: Online play as before; no listener of the runtime's. */
     lp_run("1", spec, NULL, 0);
     expect(nk_lan_host_listeners_opened() == opened,
@@ -15529,6 +15563,22 @@ static void test_local_play_host_lifecycle(void) {
            "local play: the game's own client creates its group on its own host (CONNECTED)");
     expect(s_lp_freed_at_term,
            "local play: sceNetAdhocctlTerm stops the host and frees both ports");
+
+    /* Go offline (#4959), turned on by any launcher while the hosting game is paused: its room
+     * closes with no guest thread running. Failing before: both ports took connections until
+     * somebody played on. */
+    static char offline_path[512];
+    snprintf(offline_path, sizeof(offline_path), "%s/hle_go_offline.file", HLE_BUILD_ROOT);
+    (void)remove(offline_path);
+    expect(nk_offline_use_file(offline_path) && !nk_offline(), "offline: not on yet");
+    s_lp_offline_path = offline_path;
+    opened = nk_lan_host_listeners_opened();
+    lp_run("1", spec, "127.0.0.1/8", 1);
+    expect(s_lp_connected && nk_lan_host_listeners_opened() == opened + 2u && s_lp_freed_while_paused,
+           "offline: a paused game closes the room it hosts");
+    s_lp_offline_path = NULL;
+    (void)remove(offline_path);
+    (void)nk_offline_use_file(NULL);
 #ifdef _WIN32
     WSACleanup();
 #endif
@@ -17705,12 +17755,27 @@ static void test_adhoc_lobby_lost_in_a_match(void) {
 static AdhP2MiniRelay *s_off_srv;
 static const char *s_off_path;
 static int s_off_done;
+/* How online play is turned off: by the launcher that started the game (SR_ADHOC_OFF_FILE), or by
+ * Go offline's own file, which any launcher may write (#4959), with the game going on or paused. */
+enum { OFF_BY_LAUNCHER, OFF_BY_GO_OFFLINE, OFF_BY_GO_OFFLINE_PAUSED };
+static int s_off_how;
 
 static int off_active_peers(void) {
     int n = 0;
     for (int i = 0; i < 6; i++) n += s_off_srv->peers[i].active ? 1 : 0;
     return n;
 }
+
+/* What the pause loop does, for up to 3 s and until `done`: no guest thread gets a turn. */
+static bool off_paused_until(bool (*done)(void)) {
+    for (int w = 0; w < 600; w++) {
+        sr_net_paused_look();
+        if (done()) return true;
+        net_test_sleep_ms(5u);
+    }
+    return false;
+}
+static bool off_server_empty(void) { return off_active_peers() == 0; }
 
 static void off_main_fn(CpuState *cpu) {
     char msg[288];
@@ -17746,6 +17811,10 @@ static void off_main_fn(CpuState *cpu) {
     FILE *marker = fopen(s_off_path, "wb");
     expect(marker != NULL, "off: the marker file is written");
     if (marker) fclose(marker);
+    if (s_off_how == OFF_BY_GO_OFFLINE_PAUSED) {
+        expect(off_paused_until(off_server_empty) && s_adh_events == 1u,
+               "off: a paused game leaves the relay with no guest thread running");
+    }
     /* The runtime looks at most every 250 ms of host time; give it up to 3 s. */
     for (int w = 0; w < 600 && (s_adh_events < 2u || off_active_peers() != 0); w++) d3_step(cpu);
     snprintf(msg, sizeof(msg),
@@ -17756,6 +17825,8 @@ static void off_main_fn(CpuState *cpu) {
     expect(s_adh_events == 2u && ADH_AT(1).event == 2 && ADH_AT(1).error == 0x80410b09u &&
            adh_state() == 0u && off_active_peers() == 0, msg);
     expect(adh_ff_works(), "off: fast forward works again after online play was turned off");
+    expect(nk_offline() == (s_off_how != OFF_BY_LAUNCHER),
+           "off: only Go offline refuses every connection of the run (#4959)");
     expect(adh(ADH_NID_TERM, 0u, 0u, 0u) == 0u &&
            net_call(ADH_NID_NET_TERM, 0u, 0u, 0u, 0u, 0u) == 0u, "off: Term");
     /* The game starts ad hoc again in the same run: no connection is made. */
@@ -17775,7 +17846,8 @@ static void off_main_fn(CpuState *cpu) {
     s_off_done = 1;
 }
 
-static void test_adhoc_turned_off_in_launcher(void) {
+static void test_adhoc_turned_off_in_launcher(int how) {
+    s_off_how = how;
 #ifdef _WIN32
     WSADATA wsa;
     expect(WSAStartup(MAKEWORD(2, 2), &wsa) == 0, "off: WSAStartup");
@@ -17796,10 +17868,12 @@ static void test_adhoc_turned_off_in_launcher(void) {
         hle_test_setenv("SR_ADHOC_ENABLED", "1");
         hle_test_setenv("SR_ADHOC_SERVER", srv_spec);
         hle_test_setenv("SR_ADHOC_PORT_OFFSET", "0");
-        hle_test_setenv("SR_ADHOC_OFF_FILE", path);
+        if (how == OFF_BY_LAUNCHER) hle_test_setenv("SR_ADHOC_OFF_FILE", path);
+        else expect(nk_offline_use_file(path) && !nk_offline(), "off: online before the file is there");
         hle_net_reset();
         adh_run(ADH_P2_MAIN, off_main_fn);
         expect(s_off_done == 1, "off: turned-off regression finished");
+        (void)nk_offline_use_file(NULL);
         hle_net_reset();
         hle_test_setenv("SR_ADHOC_ENABLED", NULL);
         hle_test_setenv("SR_ADHOC_SERVER", NULL);
@@ -87941,7 +88015,8 @@ static int hle_selftest_main(int argc, char **argv) {
         test_adhoc_room_rule();
         test_adhoc_d3_dead_and_silent_lobby();
         test_adhoc_lobby_lost_in_a_match();
-        test_adhoc_turned_off_in_launcher();
+        for (int how = OFF_BY_LAUNCHER; how <= OFF_BY_GO_OFFLINE_PAUSED; how++)
+            test_adhoc_turned_off_in_launcher(how);
         test_adhoc_turned_off_ends_data_streams();
         test_adhoc_d8_d9_regressions();
         test_adhoc_online_all_39_handlers_real_tcp();
@@ -88194,7 +88269,8 @@ static int hle_selftest_main(int argc, char **argv) {
     test_adhoc_room_rule();
     test_adhoc_d3_dead_and_silent_lobby();
     test_adhoc_lobby_lost_in_a_match();
-    test_adhoc_turned_off_in_launcher();
+    for (int how = OFF_BY_LAUNCHER; how <= OFF_BY_GO_OFFLINE_PAUSED; how++)
+        test_adhoc_turned_off_in_launcher(how);
     test_adhoc_turned_off_ends_data_streams();
     test_adhoc_d8_d9_regressions();
     test_adhoc_online_all_39_handlers_real_tcp();

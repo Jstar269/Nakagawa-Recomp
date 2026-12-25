@@ -1697,6 +1697,8 @@ static PlayerUiAction player_ui_render_settings(PlayerUiNk *player, PlayerApp *a
     model.host = nk_platform_host_kind();
     /* Settings > Online and developer builds its Discord status row from these (#4896); they
        are set for every page, not only Updates. */
+    model.go_offline = nk_offline();
+    model.go_offline_game = player_app_go_offline_text(app, model.host);
     model.discord_presence = app->settings.discord_presence;
     model.discord_available = nk_discord_available();
     model.build_unavailable = !title_page_can_build_here(model.host);
@@ -1947,6 +1949,7 @@ static PlayerUiAction player_ui_render_settings(PlayerUiNk *player, PlayerApp *a
     if (model.achievements_enabled) {
         const char *blocked = player_app_achievements_block(app, -1);
         if (blocked) model.achievements_status = blocked;
+        if (nk_offline()) model.achievements_status = NK_UI_STR(SHARED_OFFLINE);
     }
 #ifdef NK_PLAYER_UI_REGRESSION_TEST
     {
@@ -1988,7 +1991,8 @@ static PlayerUiAction player_ui_render_settings(PlayerUiNk *player, PlayerApp *a
     model.cheat_db_licence = app->cheat_db.source.licence;
     model.cheat_db_import = app->cheat_db.import_path[0] != '\0';
     model.cheat_db_replace = app->cheat_db.replace;
-    model.cheat_db_download_available = app->cheat_db.download_available;
+    model.cheat_db_download_available = app->cheat_db.download_available &&
+                                        !nk_offline();
     model.cheat_db_busy = app->cheat_db.busy || app->cheat_db.picking;
     model.cheat_db_fetching_sources = app->cheat_db.fetching_sources;
     for (int i = 0; i < PLAYER_ONLINE_CHECK_COUNT; i++) {
@@ -2002,6 +2006,7 @@ static PlayerUiAction player_ui_render_settings(PlayerUiNk *player, PlayerApp *a
             case PLAYER_ONLINE_CHECK_NOT_SIGNED_IN: row->tone = PLAYER_UI_ONLINE_CHECK_PLAIN; break;
             case PLAYER_ONLINE_CHECK_OFF:
             case PLAYER_ONLINE_CHECK_NO_DATABASE:
+            case PLAYER_ONLINE_CHECK_OFFLINE:
             case PLAYER_ONLINE_CHECK_READY:
             case PLAYER_ONLINE_CHECK_RUNNING:
             case PLAYER_ONLINE_CHECK_UNAVAILABLE:
@@ -2756,6 +2761,7 @@ static PlayerUiAction player_ui_render_flow(PlayerUiNk *player, PlayerApp *app,
         model.in_progress = app->active_view == VIEW_PREREQ_PROGRESS;
         model.asking_cancel = app->asking_cancel;
         model.repair = pre->repair;
+        model.go_offline = nk_offline();
         model.items = player->prereq_items;
         model.item_count = count;
         model.total_bytes = (unsigned long long)pre->total_bytes;
@@ -2944,13 +2950,17 @@ static void player_ui_flow_focus(PlayerUiNk *player, const PlayerApp *app) {
                     case PLAYER_UPDATE_INSTALLING: focus = PLAYER_UI_ID_SETTINGS_BACK; break;
                     default: focus = PLAYER_UI_ID_UPDATE_CHECK; break;
                 }
+                if (nk_offline() && (focus == PLAYER_UI_ID_UPDATE_CHECK ||
+                                                 focus == PLAYER_UI_ID_UPDATE_DOWNLOAD)) {
+                    focus = PLAYER_UI_ID_SETTINGS_BACK;
+                }
                 break;
             case VIEW_PROBLEM_REPORT:
                 focus = app->report.phase == PLAYER_REPORT_PREVIEWED
                     ? PLAYER_UI_ID_REPORT_CREATE : PLAYER_UI_ID_SETTINGS_BACK;
                 break;
             case VIEW_ONLINE_SETTINGS:
-                /* Developer mode is the first row. Coming back from the Online play
+                /* The first row below Go offline, so that Enter does not turn it on. Coming back from the Online play
                    page returns to its row. */
                 if (player->last_view == VIEW_ONLINE_PLAY_SETTINGS) {
                     focus = PLAYER_UI_ID_SETTINGS_ONLINE_PLAY;
@@ -2963,9 +2973,12 @@ static void player_ui_flow_focus(PlayerUiNk *player, const PlayerApp *app) {
                     focus = PLAYER_UI_ID_SETTINGS_DEVELOPER;
                 }
                 break;
-            case VIEW_ONLINE_CHECK: focus = PLAYER_UI_ID_ONLINE_CHECK_START; break;
+            case VIEW_ONLINE_CHECK:
+                focus = nk_offline() ? PLAYER_UI_ID_SETTINGS_BACK : PLAYER_UI_ID_ONLINE_CHECK_START;
+                break;
             case VIEW_CHEAT_DB:
-                focus = app->cheat_db.download_available && !app->cheat_db.busy
+                focus = app->cheat_db.download_available && !app->cheat_db.busy &&
+                        !nk_offline()
                     ? PLAYER_UI_ID_CHEAT_DB_DOWNLOAD : PLAYER_UI_ID_CHEAT_DB_IMPORT;
                 break;
             case VIEW_CHEAT_DB_BUSY:
@@ -6531,6 +6544,7 @@ bool player_ui_nk_render(PlayerUiNk *player, PlayerApp *app,
                 } else {
                     model.achievements_status = NK_UI_STR(ADAPTER_ACHIEVEMENT_PLAY_TO_LOAD);
                 }
+                if (nk_offline()) model.achievements_status = NK_UI_STR(SHARED_OFFLINE);
                 /* With cheats, the 60 FPS game-logic package or a game whose memory is not
                    where a PSP has it nothing is earned, and the page
                    says why before the game starts (player_app_achievements_block), in the
@@ -6632,6 +6646,7 @@ bool player_ui_nk_render(PlayerUiNk *player, PlayerApp *app,
                 const PlayerOnlineStart online = player_app_online_start(app, index);
                 model.play_online = online != PLAYER_ONLINE_START_NONE;
                 model.play_online_builds = online == PLAYER_ONLINE_START_BUILD;
+                model.play_online_offline = nk_offline();
             }
             /* The font note is about the next start, so a running game's page leaves it out. */
             if (!app->is_game_running) {
@@ -7202,6 +7217,7 @@ bool player_ui_nk_render(PlayerUiNk *player, PlayerApp *app,
         model.love_all = player_app_has_theme_unlock(app, LAUNCHER_THEME_UNLOCK_WAVE);
         /* Stored On in a build that cannot fetch the news shows no card (#5061). */
         model.news_on = app->settings.online_news && app->news_available;
+        model.go_offline = nk_offline();
         model.news_state = app->news_state;
         model.news_feed = &app->news_feed;
         model.news_error = app->news_error;

@@ -4370,6 +4370,37 @@ static void test_play_online_starts_the_original_game(void) {
     assert(work->settings.cheats && work->cheats_session && !app->started_online[0]);
     player_launch_work_release(work);
 
+    /* Never while Go offline is on (#4959), also from TURN ON on the card; the button still stands
+       there and says why. The check page's lines read Offline for what the player turned on, and
+       a session gets nothing of either feature. */
+    nk_offline_force_for_test(true);
+    app->request_launch = false;
+    assert(player_app_online_start(app, 0) == PLAYER_ONLINE_START_READY);
+    assert(!player_app_play_online(app, 0) && !app->request_launch && app->active_view == VIEW_LIBRARY);
+    app->settings.download_cover_art = true;
+    assert(!player_app_online_check_on(app, PLAYER_ONLINE_CHECK_ONLINE_PLAY) &&
+           !player_app_online_check_on(app, PLAYER_ONLINE_CHECK_COVER_ART));
+    player_app_online_check_reset(app);
+    assert(app->online_check.lines[PLAYER_ONLINE_CHECK_ONLINE_PLAY].state == PLAYER_ONLINE_CHECK_OFFLINE &&
+           app->online_check.lines[PLAYER_ONLINE_CHECK_COVER_ART].state == PLAYER_ONLINE_CHECK_OFFLINE &&
+           app->online_check.lines[PLAYER_ONLINE_CHECK_NEWS].state == PLAYER_ONLINE_CHECK_OFF);
+    assert(strcmp(player_online_check_text(PLAYER_ONLINE_CHECK_COVER_ART, PLAYER_ONLINE_CHECK_OFFLINE),
+                  "Offline") == 0);
+    {
+        static NkRuntimeConfig session;
+        memset(&session, 0, sizeof(session));
+        player_app_apply_settings_to_session(&app->settings, &session);
+        assert(session.offline && !session.online_play && !session.adhoc_room_tag &&
+               !session.online_play_server[0] && !session.local_play_host[0]);
+    }
+    player_app_set_online_play(app, false);
+    nk_offline_force_for_test(false);
+    assert(player_app_play_online(app, 0) && app->active_view == VIEW_ONLINE_PLAY_CARD);
+    nk_offline_force_for_test(true);     /* in another launcher, while the card is open */
+    assert(player_app_online_play_turn_on(app) && app->active_view == VIEW_LIBRARY && !app->request_launch);
+    nk_offline_force_for_test(false);
+    app->settings.download_cover_art = false;
+
     /* Never while a game starts or runs. */
     app->launch_pending = true;
     assert(!player_app_play_online(app, 0));
@@ -5265,6 +5296,10 @@ static int player_state_prerequisite_fetcher_child(void) {
     const char *progress_path = getenv("NK_PREREQ_PROGRESS_FILE");
     const char *mode = getenv("NAKAGAWA_TEST_PREREQ_FETCH_MODE");
     if (!data_root || !data_root[0] || !progress_path || !progress_path[0]) return 99;
+    /* It looks for Go offline's file itself, so it must be told the name (#4959). */
+    const char *offline = getenv("SR_OFFLINE_FILE");
+    if (getenv("NAKAGAWA_TEST_PREREQ_OFFLINE_NAMED") &&
+        (!offline || strstr(offline, "queue-go-offline") == NULL)) return 99;
     if (mode && strcmp(mode, "cancelled") == 0) {
         const char *cancel_path = getenv("NK_PREREQ_CANCEL_FILE");
         if (!cancel_path || !cancel_path[0]) return 99;
@@ -10544,8 +10579,15 @@ static void queue_run_tool_download(PlayerApp *app, const char *user_root, bool 
     assert(player_app_logs_dir(logs, sizeof(logs)));
     nk_ps_set_env("NAKAGAWA_TEST_PREREQ_FETCH_MODE", cancel ? "cancelled" : NULL);
     app->prerequisite_session_generation = app->build_session.session_generation;
+    char offline_name[NK_MAX_PATH + 32];
+    snprintf(offline_name, sizeof(offline_name), "%s%cqueue-go-offline", user_root,
+             nk_platform_path_separator());
+    assert(nk_offline_use_file(offline_name) && !nk_offline());
+    nk_ps_set_env("NAKAGAWA_TEST_PREREQ_OFFLINE_NAMED", "1");
     assert(package_builder_start_prerequisite_fetch(&app->build_session, python, cli, user_root,
                                                     logs, false) == NK_OK);
+    nk_ps_set_env("NAKAGAWA_TEST_PREREQ_OFFLINE_NAMED", NULL);
+    assert(nk_offline_use_file(NULL));
     app->prerequisite_fetcher_started = true;
     assert(app->build_session.is_building);
     player_app_rebuild_queue_step(app);
@@ -39698,6 +39740,215 @@ int main(int argc, char **argv) {
             assert(strstr(s_app2->online_play_notice, "could not be told") != NULL);
             s_app2->is_game_running = false;
             (void)remove(off_path);
+        }
+
+        /* Go offline (#4959): off by default. On, no game is started online, nothing is asked for
+           and every choice stays as it was; off again, all of it is back, also after a restart. */
+        {
+            char boot_path[MAX_PATH_LEN], off_path[MAX_PATH_LEN + 32u];
+            char switch_path[MAX_PATH_LEN + 64u], saved[8192];
+            static const char boot_suffix[] = ".boot-events.log";
+            static const char k_chosen[] =
+                "{\"schema_version\": 2, \"online_play\": true, \"online_play_server\": \"socom.cc\", "
+                "\"online_play_consent\": \"socom.cc\", \"online_play_consent_card\": 2, "
+                "\"online_news\": true, \"news_area_version\": 1, \"check_updates_at_start\": false, "
+                "\"nickname_asked\": true, \"discord_presence\": true, "
+                "\"achievements_enabled\": true, \"download_cover_art\": true}";
+            const size_t settings_len = strlen(test_settings_path);
+            PlayerSettings chosen;
+            NkRuntimeConfig config;
+            assert(settings_len + sizeof(boot_suffix) <= sizeof(boot_path));
+            memcpy(boot_path, test_settings_path, settings_len);
+            memcpy(boot_path + settings_len, boot_suffix, sizeof(boot_suffix));
+            assert(nk_launch_adhoc_off_path(boot_path, off_path, sizeof(off_path)));
+            (void)remove(off_path);
+            write_text_file(test_settings_path, k_chosen);
+            player_app_init(s_app2);
+            assert(player_app_load_settings(s_app2, test_settings_path) == NK_OK);
+            /* The switch is a file of its own beside the settings, which every game is told. */
+            snprintf(switch_path, sizeof(switch_path), "%s", nk_offline_file());
+            assert(nk_platform_path_is_absolute(switch_path) &&
+                   strcmp(switch_path + strlen(switch_path) - strlen("go-offline"), "go-offline") == 0);
+            assert(!nk_offline() && nk_platform_path_missing(switch_path));
+            assert(player_app_go_offline_text(s_app2, NK_HOST_LINUX) == NULL);
+            s_app2->online_play_list_downloadable = true;
+            s_app2->active_view = VIEW_LIBRARY;
+            assert(player_app_update_question_visible(s_app2));
+            assert(player_app_online_counts_allowed(s_app2));
+            memset(&config, 0, sizeof(config));
+            player_app_apply_settings_to_session(&s_app2->settings, &config);
+            assert(config.online_play && config.online_play_name_mark && !config.offline);
+            chosen = s_app2->settings;
+
+            player_app_set_go_offline(s_app2, true);
+            assert(nk_offline() && nk_platform_file_exists(switch_path));
+            assert(!player_app_online_counts_allowed(s_app2));
+            assert(!player_app_update_question_visible(s_app2));
+            player_app_go_offline_changed(s_app2);
+            assert(player_app_go_offline_text(s_app2, NK_HOST_LINUX) == NULL);   /* no game runs */
+            assert(!nk_platform_file_exists(off_path));
+            player_app_apply_settings_to_session(&s_app2->settings, &config);
+            assert(config.offline && !config.online_play && !config.online_play_name_mark);
+            assert(!config.online_play_server[0] && !config.local_play_host[0]);
+            assert(memcmp(&chosen, &s_app2->settings, sizeof(chosen)) == 0);   /* no setting changed */
+
+            /* The next start is offline before any feature can begin, with the choices kept; so is
+               one whose settings file is damaged, empty, from a newer Nakagawa or gone. */
+            static const char *const k_files[] = {
+                k_chosen, "{\"schema_version\": 2, \"online_ne", "", "{\"online_news\": true}",
+                "{\"schema_version\": 999}", NULL};
+            for (size_t f = 0; f < sizeof(k_files) / sizeof(k_files[0]); f++) {
+                if (k_files[f]) write_text_file(test_settings_path, k_files[f]);
+                else (void)remove(test_settings_path);
+                assert(nk_offline_use_file(NULL) && !nk_offline());
+                player_app_init(s_app2);
+                assert(nk_offline_use_file(NULL) && !nk_offline());
+                (void)player_app_load_settings(s_app2, test_settings_path);
+                assert(nk_offline());
+                if (f == 0)
+                    assert(player_app_online_play_consented(&s_app2->settings) &&
+                           s_app2->settings.online_news && s_app2->settings.discord_presence &&
+                           s_app2->settings.achievements_enabled && s_app2->settings.download_cover_art);
+            }
+            write_text_file(test_settings_path, k_chosen);
+            player_app_init(s_app2);
+            assert(player_app_load_settings(s_app2, test_settings_path) == NK_OK && nk_offline());
+
+            /* The build tools' Download does nothing. */
+            s_app2->prerequisites.phase = PLAYER_PREREQ_CONSENT;
+            player_app_prereq_accept(s_app2, false);
+            assert(s_app2->prerequisites.phase == PLAYER_PREREQ_CONSENT);
+            s_app2->prerequisites.phase = PLAYER_PREREQ_IDLE;
+
+            s_app2->online_play_list_downloadable = true;
+            player_app_set_go_offline(s_app2, false);
+            assert(!nk_offline() && nk_platform_path_missing(switch_path) &&
+                   player_app_online_counts_allowed(s_app2));
+            player_app_apply_settings_to_session(&s_app2->settings, &config);
+            assert(config.online_play && strcmp(config.online_play_server, "socom.cc") == 0);
+            assert(player_app_load_settings(s_app2, test_settings_path) == NK_OK && !nk_offline());
+
+            /* Two launchers on one settings file, the switch turned on in either, then off in the
+               other, and each saving its own settings in between. Failing before: the switch was a
+               setting, so the other launcher wrote it away and the next start was online. */
+            for (int first = 0; first < 2; first++) {
+                PlayerApp *two[2] = {s_app2, (PlayerApp *)calloc(1, sizeof(PlayerApp))};
+                assert(two[1]);
+                for (int w = 0; w < 2; w++) {
+                    player_app_init(two[w]);
+                    assert(player_app_load_settings(two[w], test_settings_path) == NK_OK);
+                }
+                PlayerApp *one = two[first], *other = two[1 - first];
+                player_app_set_go_offline(one, true);
+                player_app_apply_settings_to_session(&other->settings, &config);
+                assert(config.offline && !config.online_play);
+                player_app_cycle_resolution_scale(other, 1);
+                player_app_cycle_resolution_scale(one, 1);
+                assert(nk_offline_look_now() && player_app_load_settings(other, test_settings_path) == NK_OK);
+                assert(nk_offline() && other->settings.online_news);
+                player_app_set_go_offline(other, false);
+                player_app_cycle_resolution_scale(one, 1);
+                assert(!nk_offline_look_now() && player_app_load_settings(one, test_settings_path) == NK_OK);
+                assert(!nk_offline() && player_app_online_play_consented(&one->settings));
+                free(two[1]);
+            }
+
+            /* A first start: neither the settings file nor its folder is there yet. */
+            {
+                char fresh[NATIVE_TEST_PATH_MAX];
+                snprintf(fresh, sizeof(fresh), "%s.new/settings.json", test_settings_path);
+                assert(player_app_load_settings(s_app2, fresh) == NK_OK && !nk_offline());
+                player_app_set_go_offline(s_app2, true);
+                assert(nk_offline() && nk_platform_file_exists(nk_offline_file()));
+                player_app_set_go_offline(s_app2, false);
+                assert(!nk_offline());
+                snprintf(fresh, sizeof(fresh), "%s.new", test_settings_path);
+                assert(nk_platform_remove_tree(fresh, NULL));
+            }
+
+            /* The file can't be written, or not deleted: the row says what holds, never the wish. */
+            {
+                char blocked[NATIVE_TEST_PATH_MAX];
+                snprintf(blocked, sizeof(blocked), "%s.blocked", test_settings_path);
+                (void)remove(blocked);
+                write_text_file(blocked, "a file where the folder should be");
+                snprintf(blocked, sizeof(blocked), "%s.blocked/settings.json", test_settings_path);
+                assert(player_app_load_settings(s_app2, blocked) == NK_OK && !nk_offline());
+                player_app_set_go_offline(s_app2, true);
+                assert(!nk_offline());
+                assert(strcmp(player_app_go_offline_text(s_app2, NK_HOST_LINUX),
+                              NK_UI_STR(SETTINGS_GO_OFFLINE_STILL_OFF)) == 0);
+                assert(strcmp(player_app_go_offline_text(s_app2, NK_HOST_ANDROID),
+                              NK_UI_STR(SETTINGS_GO_OFFLINE_STILL_OFF)) == 0);
+                snprintf(blocked, sizeof(blocked), "%s.blocked", test_settings_path);
+                (void)remove(blocked);
+                s_app2->settings_path[0] = '\0';
+                assert(player_app_load_settings(s_app2, test_settings_path) == NK_OK);
+                assert(nk_platform_mkdir_p(switch_path));   /* a folder of that name can't be deleted */
+                assert(nk_offline_look_now());
+                player_app_set_go_offline(s_app2, false);
+                assert(nk_offline());
+                assert(strcmp(player_app_go_offline_text(s_app2, NK_HOST_LINUX),
+                              NK_UI_STR(SETTINGS_GO_OFFLINE_STILL_ON)) == 0);
+                assert(nk_platform_remove_tree(switch_path, NULL) && !nk_offline_look_now());
+                assert(player_app_go_offline_text(s_app2, NK_HOST_LINUX) == NULL);   /* the wish came true */
+            }
+
+            /* The running game. One of this launcher that plays online is told, and the page says so
+               while it runs, also once the switch is off again; one that plays alone is left alone.
+               A game of another launcher looks for the switch's file itself (hle_thread_selftest). */
+            snprintf(s_app2->boot_event_file_path, sizeof(s_app2->boot_event_file_path), "%s",
+                     boot_path);
+            s_app2->is_game_running = true;
+            s_app2->launch_session.config.online_play = false;
+            player_app_set_go_offline(s_app2, true);
+            player_app_go_offline_changed(s_app2);
+            assert(!nk_platform_file_exists(off_path) && !player_app_go_offline_text(s_app2, NK_HOST_LINUX));
+            player_app_set_go_offline(s_app2, false);
+            player_app_go_offline_changed(s_app2);
+            s_app2->launch_session.config.online_play = true;
+            player_app_set_go_offline(s_app2, true);
+            player_app_go_offline_changed(s_app2);
+            assert(nk_platform_file_exists(off_path));
+            for (int on = 1; on >= 0; on--) {
+                player_app_set_go_offline(s_app2, on != 0);
+                player_app_go_offline_changed(s_app2);
+                assert(strcmp(player_app_go_offline_text(s_app2, NK_HOST_LINUX),
+                              NK_UI_STR(SETTINGS_GO_OFFLINE_GAME)) == 0);
+                assert(strcmp(player_app_go_offline_text(s_app2, NK_HOST_ANDROID),
+                              NK_UI_STR(SETTINGS_GO_OFFLINE_SENTENCE_ANDROID)) == 0);
+            }
+            s_app2->is_game_running = false;
+            assert(player_app_go_offline_text(s_app2, NK_HOST_LINUX) == NULL);
+            s_app2->is_game_running = true;   /* the next game is another one */
+            snprintf(s_app2->boot_event_file_path, sizeof(s_app2->boot_event_file_path), "%.*s.next",
+                     (int)(sizeof(s_app2->boot_event_file_path) - 8u), boot_path);
+            assert(player_app_go_offline_text(s_app2, NK_HOST_LINUX) == NULL);
+            s_app2->is_game_running = false;
+            (void)remove(off_path);
+            /* A game whose launch has begun is told as well. */
+            snprintf(s_app2->boot_event_file_path, sizeof(s_app2->boot_event_file_path), "%s",
+                     boot_path);
+            s_app2->launch_session.config.online_play = false;
+            s_app2->launch_pending = true;
+            player_app_set_go_offline(s_app2, true);
+            player_app_go_offline_changed(s_app2);
+            assert(nk_platform_file_exists(off_path));
+            player_app_set_go_offline(s_app2, false);
+            s_app2->launch_pending = false;
+            (void)remove(off_path);
+
+            /* Nothing in the settings file turns it on: not the reserved network_mode, "offline" in
+               every file, and no key of the switch's own. */
+            assert(player_app_save_settings(s_app2, test_settings_path) == NK_OK);
+            {
+                FILE *f = fopen(test_settings_path, "rb");
+                assert(f);
+                saved[fread(saved, 1u, sizeof(saved) - 1u, f)] = '\0';
+                (void)fclose(f);
+            }
+            assert(strstr(saved, "\"network_mode\": \"offline\"") && !strstr(saved, "go_offline"));
+            assert(player_app_load_settings(s_app2, test_settings_path) == NK_OK && !nk_offline());
         }
 
         /* Local play (#4085, Experimental): off by default; only its card's TURN ON, for the

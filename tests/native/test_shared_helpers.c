@@ -13,12 +13,14 @@
 #ifndef SR_SELFTEST_BUILD_ROOT
 #define SR_SELFTEST_BUILD_ROOT "build"
 #endif
+#define SELFTEST_OFFLINE_FILE SR_SELFTEST_BUILD_ROOT "/shared-helpers.go-offline"
 
 #if defined(_WIN32) || defined(_WIN64)
 #include <windows.h>
 #include <fcntl.h> /* _O_BINARY: the test pipe */
 #include <io.h>    /* _pipe, _write, _close */
 #else
+#include <time.h>
 #include <unistd.h>
 #endif
 
@@ -1318,7 +1320,81 @@ static void test_device_form(void) {
     CHECK(strcmp(nk_device_form_name(99), "unknown") == 0, "strcmp(nk_device_form_name(99), \"unknown\") == 0");
 }
 
+/* Go offline (#4959): the switch is a file, and each process looks for it itself. */
+static void offline_file(const char *path, bool there) {
+    if (there) {
+        FILE *f = fopen(path, "wb");
+        CHECK(f != NULL, "the switch's file is written");
+        if (f) (void)fclose(f);
+    } else {
+        (void)remove(path);
+    }
+}
+
+static void offline_wait(void) {
+#if defined(_WIN32) || defined(_WIN64)
+    Sleep(NK_OFFLINE_LOOK_MS + 100u);
+#else
+    const struct timespec wait = {0, (long)(NK_OFFLINE_LOOK_MS + 100u) * 1000000L};
+    (void)nanosleep(&wait, NULL);
+#endif
+}
+
+static void test_offline(void) {
+    static const char inherited[] = SELFTEST_OFFLINE_FILE ".game", used[] = SELFTEST_OFFLINE_FILE;
+    char too_long[NK_OFFLINE_FILE_MAX + 1u];
+    offline_file(inherited, false);
+    offline_file(used, false);
+    /* A game: the launcher names the file, and what turns it on is not asked. It is on within one
+       look, and stays on for the game also when the file goes. First here: the name is read once. */
+#if defined(_WIN32) || defined(_WIN64)
+    (void)_putenv_s("SR_OFFLINE_FILE", inherited);
+#else
+    (void)setenv("SR_OFFLINE_FILE", inherited, 1);
+#endif
+    CHECK(!nk_offline() && strcmp(nk_offline_file(), inherited) == 0, "a game: online without the file");
+    offline_file(inherited, true);
+    offline_wait();
+    CHECK(nk_offline(), "a game: offline once the file is there");
+    offline_file(inherited, false);
+    offline_wait();
+    CHECK(nk_offline() && nk_offline_look_now(), "a game stays offline until it ends");
+
+    /* A launcher follows its own file both ways, whatever it inherited. */
+    CHECK(nk_offline_use_file(used) && !nk_offline(), "a launcher: online without the file");
+    offline_file(used, true);
+    CHECK(!nk_offline(), "between two looks the last answer holds");
+    CHECK(nk_offline_look_now() && nk_offline(), "looked for now: offline");
+    offline_file(used, false);
+    offline_wait();
+    CHECK(!nk_offline(), "another process took the file away: online");
+    offline_file(used, true);
+    CHECK(nk_offline_use_file(used) && nk_offline(), "the file is looked for as soon as it is named");
+    CHECK(nk_offline_use_file(SELFTEST_OFFLINE_FILE "/below") && !nk_offline(),
+          "a name below a file does not exist");
+    offline_file(used, false);
+    CHECK(nk_offline_use_file(".") && nk_offline(), "anything of that name counts");
+#if !defined(_WIN32) && !defined(_WIN64)
+    {
+        /* A name the system can't look up: nobody knows whether the file is there, so it counts. */
+        char part[320];
+        memset(part, 'a', sizeof(part) - 1u);
+        part[sizeof(part) - 1u] = '\0';
+        CHECK(nk_offline_use_file(part) && nk_offline(), "a name that can't be looked up counts as there");
+    }
+#endif
+    CHECK(nk_offline_use_file(NULL) && !nk_offline() && nk_offline_file()[0] == '\0', "no file: never offline");
+    memset(too_long, 'a', sizeof(too_long) - 1u);
+    too_long[sizeof(too_long) - 1u] = '\0';
+    CHECK(!nk_offline_use_file(too_long) && !nk_offline(), "a name that does not fit is refused");
+    nk_offline_force_for_test(true);
+    CHECK(nk_offline(), "the tests' own switch");
+    nk_offline_force_for_test(false);
+    CHECK(!nk_offline(), "and off again");
+}
+
 int main(void) {
+    test_offline();
     test_device_form();
     test_path_joins();
     test_legacy_path_contracts();

@@ -22,6 +22,7 @@
 
 #include "nk_adhoc_lan_host.h"
 #include "nk_adhoc_relay_client.h"
+#include "nk_shared_helpers.h"
 
 #include <stdarg.h>
 #include <stdio.h>
@@ -502,6 +503,20 @@ static void test_refused_start_opens_nothing(void) {
     CHECK(nk_lan_host_start(NULL, NULL, 0u) == NULL, "no configuration is refused");
     CHECK(nk_lan_host_listeners_opened() == before, "a refused start opened no socket (%u -> %u)",
           before, nk_lan_host_listeners_opened());
+    /* Go offline (#4959): a room that would open does not, and does again once online. */
+    memset(&cfg, 0, sizeof cfg);
+    cfg.address = "127.0.0.1";
+    cfg.prefix_len = 8u;
+    cfg.any_port_for_test = true;
+    char why[160] = "unset";
+    nk_offline_force_for_test(true);
+    CHECK(nk_lan_host_start(&cfg, why, sizeof why) == NULL && strcmp(why, "Go offline is on") == 0,
+          "offline: hosting is refused (%s)", why);
+    CHECK(nk_lan_host_listeners_opened() == before, "offline: nothing listens");
+    nk_offline_force_for_test(false);
+    NkLanHost *host = nk_lan_host_start(&cfg, why, sizeof why);
+    CHECK(host != NULL && nk_lan_host_listeners_opened() == before + 2u, "online again: the room opens");
+    nk_lan_host_stop(host);
 }
 
 /* ---- the real client as two players -------------------------------------------------------- */
@@ -843,6 +858,67 @@ static void test_back_with_a_short_socket(void) {
     raw_close(&pb);
     raw_close(&b);
     rig_stop(&r);
+}
+
+/* A login that waits for the player's old one is looked at on every pump. Only the login itself counts
+ * for the packet rate, not each look: with one packet a second it would be a flood before its turn came.
+ * MUTANT: the rate check before login_waits in lobby_process. */
+static void test_a_waiting_login_is_no_flood(void) {
+    NkLanHostLimits lim;
+    memset(&lim, 0, sizeof lim);
+    lim.lobby_packets_per_s = 1u;
+    lim.flood_ms = 100u;
+    Rig r;
+    if (!rig_start(&r, &lim)) return;
+    Raw a, held, again;
+    CHECK(raw_login(&r, &a, MAC_A, "Again", PRODUCT, 0u), "waiting login: A logs in");
+    raw_data(&r, &held, NK_RELAY_INIT_PDP, MAC_A, 0x5000u, NULL, 0u, 0u, 0);
+    SPIN_UNTIL(&r, stats(&r).data_conns == 1u, 1000u);
+    raw_close(&a); /* its socket stays open, so the player leaves only at the time limit */
+    raw_open(&again, nk_lan_host_lobby_port(r.h), 0u, 0);
+    uint8_t login[NK_LOBBY_LOGIN_SIZE];
+    (void)nk_lobby_login(login, MAC_A, "Again", PRODUCT);
+    CHECK(raw_send(&r, &again, login, sizeof login), "waiting login: A logs in again");
+    rig_spin(&r, 200u);
+    CHECK(!raw_closed(&again) && stats(&r).lobby_conns == 2u, "waiting login: the login waits");
+    SPIN_UNTIL(&r, stats(&r).lobby_conns == 1u, 3000u);
+    rig_spin(&r, 20u);
+    CHECK(!raw_closed(&again) && stats(&r).players == 1u && stats(&r).closed_flood == 0u,
+          "waiting login: it is taken, and its waiting was no flood");
+    raw_close(&held);
+    raw_close(&again);
+    rig_stop(&r);
+}
+
+/* Go offline (#4959): a host that stops for it sends nothing more, neither what waits nor a stream's rest,
+ * where a host that stops by itself relays for a moment. */
+static void test_go_offline_ends_at_once(void) {
+    for (int offline = 0; offline < 2; offline++) {
+        Rig r;
+        if (!rig_start(&r, NULL)) return;
+        Raw a, b, pa, pb;
+        CHECK(raw_login(&r, &a, MAC_A, "Sender", PRODUCT, 0u) && raw_login(&r, &b, MAC_B, "Reader", PRODUCT, 0u),
+              "offline end: both log in");
+        raw_data(&r, &pa, NK_RELAY_INIT_PDP, MAC_A, 0x5000u, NULL, 0u, 0u, 0);
+        raw_data(&r, &pb, NK_RELAY_INIT_PDP, MAC_B, 0x5000u, NULL, 0u, 0u, 0);
+        SPIN_UNTIL(&r, stats(&r).data_conns == 2u, 1000u);
+        CHECK(raw_pdp_send(&r, &pa, MAC_B, 0x5000u, "last", 4u), "offline end: A sends");
+        test_sleep_ms(20u); /* it is at the host, which has not looked yet */
+        nk_offline_force_for_test(offline != 0);
+        nk_lan_host_stop(r.h);
+        r.h = NULL;
+        nk_offline_force_for_test(false);
+        for (int i = 0; i < 300 && !raw_closed(&pb); i++) {
+            test_sleep_ms(1u);
+        }
+        CHECK(raw_closed(&pb) && (pb.in_len == NK_RELAY_PDP_HEADER_SIZE + 4u) == (offline == 0),
+              "offline end: what A sent %s B (%u bytes)", offline ? "does not reach" : "reaches", (unsigned)pb.in_len);
+        raw_close(&pa);
+        raw_close(&pb);
+        raw_close(&a);
+        raw_close(&b);
+        rig_stop(&r);
+    }
 }
 
 /* One player connects from one port to three listeners: these are three sockets, and none replaces
@@ -3081,6 +3157,8 @@ int main(void) {
     test_last_message(false, true);
     test_back_at_once();
     test_back_with_a_short_socket();
+    test_a_waiting_login_is_no_flood();
+    test_go_offline_ends_at_once();
     test_one_port_to_three_listeners();
     test_reopened_socket_order();
     test_leaving_is_bounded();
