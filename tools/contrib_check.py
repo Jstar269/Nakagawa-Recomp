@@ -463,13 +463,16 @@ SOURCE_TEST_ROOTS = ("src/", "tests/native/")
 _INLINE_C_INCLUDE = re.compile(r'#\s*include\s*"([^"]+)"')
 
 #: ``tools/test_*.py`` modules that mention literal paths under ``src/`` or
-#: ``tests/native/`` but are intentionally NOT selected by ``contrib-check``
+#: ``tests/native/`` but are intentionally NOT selected whole by ``contrib-check``
 #: when those source files change.  Every exclusion carries its explicit reason
 #: and is verified by ``tools/test_contrib_check.py`` so no miss hides here.
+#: A class of such a module that names the changed file still runs, unless
+#: ``SAMPLE_PATH_CLASSES`` says that it does not depend on it.
 SOURCE_TEST_EXCLUSIONS: dict[str, str] = {
     "tools.test_production_smoke": (
-        "too slow for the local fast path (~971 s in hosted CI); runs full "
-        "multi-fixture codegen and native smoke builds"
+        "builds whole packages from many sources it does not name (about 65 s measured in hosted CI, "
+        "tools/ci_test_weights.json); a change it reads only through a helper is left to hosted CI "
+        "and named (HOSTED_FOR_TIME)"
     ),
     "tools.test_ci_paths": (
         "passes source paths only as synthetic inputs to ci_paths.classify(); "
@@ -484,8 +487,8 @@ SOURCE_TEST_EXCLUSIONS: dict[str, str] = {
         "inputs; never reads, compiles, or mutates those files"
     ),
     "tools.test_lint_docs": (
-        "writes synthetic src/player/main.c links in temporary Markdown "
-        "fixtures; contrib-check runs tools/lint_docs.py directly on docs"
+        "mostly writes synthetic Markdown fixtures; contrib-check runs "
+        "tools/lint_docs.py directly on docs"
     ),
     "tools.test_public_export": (
         "uses src/rt/recomp.c only in synthetic export fixtures (~78 s); "
@@ -517,6 +520,37 @@ SOURCE_TEST_EXCLUSIONS: dict[str, str] = {
     ),
 }
 
+#: The classes of ``SOURCE_TEST_EXCLUSIONS`` modules that name a source file and do not run when it
+#: changes, by module.  Each was run on its own while the files it opened were recorded: it opens none
+#: of those it names (they are sample paths for a router, an audit or a policy), or it only compiles or
+#: scans them as this run's own gates do (``c_gate``, ``purity_gate``: the last four of
+#: ``tools.test_contrib_check``).  A class that is not listed here runs, so a new test that reads a
+#: source file is chosen without an entry.
+SAMPLE_PATH_CLASSES: dict[str, tuple[str, ...]] = {
+    "tools.test_admit_paths": ("HookCheckTest",),
+    "tools.test_ci_paths": (
+        "CiPathAdversarialTests", "CiPathClassificationTests", "CodeqlScopeTests", "DraftLightRoutingTests",
+        "MakefileRecipeOnlyRoutingTests", "MergeGroupRoutingTests", "PrecommitPathCoverageTests",
+        "QuickTierRoutingTests", "SelfHostedRunnerRoutingTests", "TierRoutingTests"),
+    "tools.test_contrib_check": (
+        "TestClassLevelRouting", "TestDocumentClassRouting", "TestImportedHelperSelection",
+        "TestSourceFileTestSelection", "TestStrictCompileUnavailableInputs",
+        "TestGateStatusVocabulary", "TestStrictCompileFlagsMirrorTheMakefile", "TestStrictCompileOnUnchangedMain",
+        "TestVendoredFilesUseTheirBuildFlags"),
+    "tools.test_dco_policy": ("TestGovernanceSurfaces",),
+    "tools.test_hst_manager_manifest": ("HstManagerManifestTests",),
+    "tools.test_lint_docs": ("TestNativeUiMatrixEvidence",),
+    "tools.test_provenance_ledger": ("GeneratorClassMappingRegressions",),
+    "tools.test_provenance_record_gap": ("TestInventoryShape", "TestOutput"),
+    "tools.test_public_export": ("TestPublicExport",),
+    "tools.test_publication_policy_gate": ("TestPolicyIntegrity", "TestPositiveControls"),
+}
+
+#: The ``SOURCE_TEST_EXCLUSIONS`` modules left out for their time, not because their paths are samples:
+#: a change that one reads leaves the rest of it to hosted CI, and the run says so
+#: (``hosted_tree_readers``).
+HOSTED_FOR_TIME = ("tools.test_production_smoke",)
+
 #: Changed paths that select a ``tools/test_*.py`` module which reads a ``src/`` or ``tests/native/``
 #: tree without naming the changed file (#3609): it globs the folder itself (``tools.test_env_registry``
 #: walks ``src/rt``) or through a tools helper (``tools.test_hle_sources`` through
@@ -527,12 +561,14 @@ SOURCE_TEST_EXCLUSIONS: dict[str, str] = {
 TREE_READER_TESTS: dict[str, tuple[str, ...]] = {
     "src/": ("tools.test_failure_codes", "tools.test_fsr3_port", "tools.test_workspace_paths",
              "tools.test_prereq_fetcher.TestNetworkEgressAllowlist", "tools.test_platform_seam",
-             "tools.test_third_party_notices"),
-    "src/core/": ("tools.test_dispatch_fatal_policy",),
-    "src/rt/": ("tools.test_env_registry", "tools.test_dispatch_c", "tools.test_dispatch_fatal_policy"),
+             "tools.test_third_party_notices", "tools.test_debug"),
+    "src/core/": ("tools.test_dispatch_fatal_policy", "tools.test_title_manifest"),
+    "src/rt/": ("tools.test_env_registry", "tools.test_dispatch_c", "tools.test_dispatch_fatal_policy",
+                "tools.test_title_manifest"),
     "src/rt/*.c": ("tools.test_perf_attribution", "tools.test_native_driver_hardening.TestRuntimeSetjmp"),
     "src/rt/*.h": ("tools.test_perf_attribution", "tools.test_native_driver_hardening.TestRuntimeSetjmp"),
     "src/rt/hle*.c": ("tools.test_hle_sources",),
+    "tests/native/": ("tools.test_debug",),
     "tests/native/*_selftest.c": ("tools.test_env_registry",),
 }
 
@@ -572,6 +608,7 @@ TREE_READER_HOSTED_ONLY: dict[str, str] = {
     "tools.test_prereq_fetcher": (
         "rglobs src, src/player and src/rt for a few of its tests (its TestNetworkEgressAllowlist class is "
         "in TREE_READER_TESTS); 39 s hosted"),
+    "tools.test_public_ci_wiring": "lists the tracked names in src/rt for one of its tests; 15 s hosted",
     "tools.test_title_runtime_config": (
         "globs src/rt/*.c and tests/native/*.c for a few of its tests; 13 s hosted"),
 }
@@ -1518,20 +1555,43 @@ def _folder_of(node: ast.AST, env: dict[str, str], anchors: frozenset[str]) -> s
 
 def _loop_scans(tree: ast.AST, env: dict[str, str], anchors: frozenset[str], root: Path) -> set[_Scan]:
     """The scans of a loop over a written list of folders, for each folder the loop name takes
-    (``for directory in (RT, CORE): directory.rglob("*.c")``; review of #3706).  A list the module
-    computes, or a parameter, is not followed."""
+    (``for directory in (RT, CORE): directory.rglob("*.c")``; review of #3706), in a statement or a
+    comprehension.  A list the module computes, or a parameter, is not followed."""
+    loops: list[tuple[ast.expr, ast.expr, list[ast.AST]]] = []
+    for node in ast.walk(tree):
+        if isinstance(node, ast.For):
+            loops.append((node.target, node.iter, list(node.body)))
+        elif isinstance(node, (ast.ListComp, ast.SetComp, ast.DictComp, ast.GeneratorExp)):
+            loops.extend((generator.target, generator.iter, [node]) for generator in node.generators)
     found: set[_Scan] = set()
-    for loop in ast.walk(tree):
-        if not (isinstance(loop, ast.For) and isinstance(loop.target, ast.Name)
-                and isinstance(loop.iter, (ast.Tuple, ast.List))):
+    for target, folders, body in loops:
+        if not (isinstance(target, ast.Name) and isinstance(folders, (ast.Tuple, ast.List))):
             continue
-        for element in loop.iter.elts:
+        for element in folders.elts:
             folder = _folder_of(element, env, anchors)
             if folder is None:
                 continue
-            bound = {**env, loop.target.id: folder}
-            found.update(scan for stmt in loop.body for node in ast.walk(stmt)
+            bound = {**env, target.id: folder}
+            found.update(scan for part in body for node in ast.walk(part)
                          if (scan := _scan_of(node, bound, anchors, root)) is not None)
+    return found
+
+
+def _ls_files_scans(tree: ast.AST, root: Path) -> set[_Scan]:
+    """The folders a written ``git ls-files`` command lists: each ``src/`` or ``tests/native/`` folder it
+    names, or that lies in one it names (``["git", "ls-files", "--", "src", "tests"]``).  A command that names
+    no path lists the whole checkout, mostly to count or to filter it, and is not followed."""
+    found: set[_Scan] = set()
+    for node in ast.walk(tree):
+        if not isinstance(node, (ast.List, ast.Tuple)):
+            continue
+        words = [e.value for e in node.elts if isinstance(e, ast.Constant) and isinstance(e.value, str)]
+        if "ls-files" not in words:
+            continue
+        for word in map(_normalise_repo_path, words[words.index("ls-files") + 1:]):
+            roots = [top for top in map(_normalise_repo_path, SOURCE_TEST_ROOTS) if (top + "/").startswith(word + "/")]
+            named = roots if word and roots else [word] if word.startswith(SOURCE_TEST_ROOTS) else []
+            found.update((folder, "*", True) for folder in named if (root / folder).is_dir())
     return found
 
 
@@ -1572,7 +1632,7 @@ def _module_scanned_trees(root: Path, module_path: Path, text: str) -> frozenset
     anchors = _root_anchors(tree)
     env = _source_path_env(tree, anchors)
     scans = {scan for node in ast.walk(tree) if (scan := _scan_of(node, env, anchors, root)) is not None}
-    return frozenset(scans | _loop_scans(tree, env, anchors, root))
+    return frozenset(scans | _loop_scans(tree, env, anchors, root) | _ls_files_scans(tree, root))
 
 
 @lru_cache(maxsize=4)
@@ -1673,6 +1733,7 @@ def tree_reading_modules(
     """Every ``tools/test_*.py`` module that globs a ``src/`` or ``tests/native/`` folder of the checkout,
     itself or through a tools helper, with the scans it runs (#3609).
 
+    A folder that a written ``git ls-files`` command names counts as listed (``_ls_files_scans``).
     Not seen: ``iterdir``, ``os.walk`` and ``glob.glob`` (``glob.glob(str(ROOT / "src" / "rt" / "*.c"))``),
     a glob of the root whose pattern the module computes, a folder from a parameter or a computed
     list, a helper loaded with ``importlib``, and a helper chain: a helper that reaches the tree
@@ -1687,7 +1748,8 @@ def tree_reading_modules(
     helpers = _helper_tree_scans(active_root)
     found: dict[str, frozenset[_Scan]] = {}
     for module_name, module_path, text in _test_module_texts(active_root):
-        scans = set(_module_scanned_trees(active_root, module_path, text)) if "glob(" in text else set()
+        lists = "glob(" in text or "ls-files" in text
+        scans = set(_module_scanned_trees(active_root, module_path, text)) if lists else set()
         if any(helper in text for helper in helpers):
             scans |= _helper_scans_used(ast.parse(text, filename=str(module_path)), helpers)
         if module_name in declared and "glob(" in text:
@@ -1929,6 +1991,113 @@ def _helper_source_paths(root: Path, helper: str) -> frozenset[str]:
         return _module_source_paths(root, Path(helper), _helper_text(helper))
     except (SyntaxError, ValueError):
         return frozenset()
+
+
+def _source_targets(paths: list[str]) -> set[str]:
+    return {path for path in map(_normalise_repo_path, paths) if path.startswith(SOURCE_TEST_ROOTS)}
+
+
+def _excluded_module_classes(paths: list[str], root: Path | None = None) -> set[str]:
+    """The classes of ``SOURCE_TEST_EXCLUSIONS`` modules that name a changed ``src/`` or ``tests/native/``
+    file, as ``tools.test_x.TestClass`` entries, less the ``SAMPLE_PATH_CLASSES``.
+
+    The exclusion is about the module: one class of ``tools.test_production_smoke`` checks
+    ``ge_gpu.c`` in a tenth of a second, and leaving it out with the rest hid its failure through
+    several reviews.  A name at module scope selects nothing: which class uses it is not known."""
+    active_root = ROOT if root is None else root
+    targets = _source_targets(paths)
+    entries: set[str] = set()
+    if not targets:
+        return entries
+    for module_name, module_path, text in _test_module_texts(active_root):
+        if module_name not in SOURCE_TEST_EXCLUSIONS:
+            continue
+        try:
+            scopes = _module_source_scopes(active_root, module_path, text)
+        except (SyntaxError, ValueError):
+            entries.add(module_name)  # it does not parse: its own run fails and names it
+            continue
+        samples = SAMPLE_PATH_CLASSES.get(module_name, ())
+        entries.update(f"{module_name}.{scope}" for scope, found in scopes.items()
+                       if scope != MODULE_SCOPE and scope not in samples and found & targets)
+    return entries
+
+
+#: The most measured seconds (``tools/ci_test_weights.json``) of a module that a change selects only
+#: through what a source it names includes (``_include_reader_tests``).  At 2 s that is no module for
+#: the median file under ``src/``, 2 modules and 2 s for one in ten, 18 and 16 s at most.
+INCLUDE_READER_SECONDS = 2
+
+_QUOTED_INCLUDE = re.compile(r'^[ \t]*#[ \t]*include[ \t]*"([^"\n]+)"', re.M)
+
+
+@lru_cache(maxsize=4)
+def _includers(root: Path) -> dict[str, frozenset[str]]:
+    """For each file under ``src/`` and ``tests/native/``, the ones there that include it with quotes: beside
+    it, or by a path that ends one file's path only (the build's include folders are not read)."""
+    existing, by_basename = _existing_source_files(root)
+    found: dict[str, set[str]] = {}
+    for path in existing:
+        if not path.endswith(_TOOLS_C_SUFFIXES):
+            continue
+        for name in _QUOTED_INCLUDE.findall(_helper_text(str(root / path))):
+            beside = os.path.normpath(os.path.join(os.path.dirname(path), name)).replace("\\", "/")
+            matches = [beside] if beside in existing else [
+                other for other in by_basename.get(PurePosixPath(name).name, ()) if other.endswith("/" + name)]
+            if len(matches) == 1:
+                found.setdefault(matches[0], set()).add(path)
+    return {path: frozenset(includers) for path, includers in found.items()}
+
+
+def _include_reader_tests(paths: list[str], root: Path | None = None) -> set[str]:
+    """The quick test modules that compile a changed ``src/`` or ``tests/native/`` file without naming it: each
+    names a source that includes it, directly or through other headers, starts a process, and is
+    measured at ``INCLUDE_READER_SECONDS`` or less.  A module that is not measured, or that only a
+    ``tools/`` helper connects to the source, is left to hosted CI."""
+    active_root = ROOT if root is None else root
+    targets = _source_targets(paths)
+    if not targets:
+        return set()
+    includers = _includers(active_root)
+    reached: set[str] = set()
+    pending = list(targets)
+    while pending:
+        for path in includers.get(pending.pop(), frozenset()) - reached:
+            reached.add(path)
+            pending.append(path)
+    names = {PurePosixPath(path).name for path in reached}
+    if not names:
+        return set()
+    try:
+        data = ci_test_shards.load_weight_data()
+    except ci_test_shards.ShardDataError:
+        return set()  # unit_gate reports the unreadable weights and runs nothing
+    modules: set[str] = set()
+    for module_name, module_path, text in _test_module_texts(active_root):
+        if (module_name in SOURCE_TEST_EXCLUSIONS or module_name.removeprefix("tools.") not in data.weights
+                or _module_weight(module_name, data) > INCLUDE_READER_SECONDS
+                or "subprocess" not in text or not any(name in text for name in names)):
+            continue
+        try:
+            if _module_source_paths(active_root, module_path, text) & reached:
+                modules.add(module_name)
+        except (SyntaxError, ValueError):
+            modules.add(module_name)  # it does not parse: its own run fails and names it
+    return modules
+
+
+def _hosted_for_time(paths: list[str], root: Path | None = None) -> set[str]:
+    """The ``HOSTED_FOR_TIME`` modules that name a changed source file, themselves or through a
+    ``tools/`` helper they import."""
+    active_root = ROOT if root is None else root
+    targets = _source_targets(paths)
+    helpers = _imported_helpers(active_root) if targets else {}
+    return {
+        module_name for module_name, module_path, text in _test_module_texts(active_root)
+        if targets and module_name in HOSTED_FOR_TIME and (
+            _module_source_paths(active_root, module_path, text) & targets
+            or any(_helper_source_paths(active_root, helper) & targets for helper in helpers.get(module_name, ())))
+    }
 
 
 #: The C sources and headers under ``tools/`` (``tools/gate_stub.c``) that tools compile.
@@ -2278,6 +2447,8 @@ def _python_test_modules_without_sources(paths: list[str], *, documents: bool = 
         if (ROOT / f"tools/test_{name}").is_file():
             modules.add(f"tools.test_{name[:-3]}")
     modules.update(_tree_reader_tests_for_paths(paths))
+    modules.update(_excluded_module_classes(paths, ROOT))
+    modules.update(_include_reader_tests(paths, ROOT))
     modules.update(_tools_data_tests_for_paths(paths, ROOT))
     modules.update(_tools_source_tests_for_paths(paths, ROOT))
     modules.update(_registry_tests_for_paths(paths, ROOT))
@@ -2287,11 +2458,12 @@ def _python_test_modules_without_sources(paths: list[str], *, documents: bool = 
 
 
 def hosted_tree_readers(paths: list[str], modules: list[str]) -> list[str]:
-    """The ``TREE_READER_HOSTED_ONLY`` modules a ``src/`` or ``tests/native/`` change leaves to hosted CI:
-    every one that *modules* (the local selection) does not run whole."""
+    """The ``TREE_READER_HOSTED_ONLY`` modules a ``src/`` or ``tests/native/`` change leaves to hosted CI,
+    and the ``HOSTED_FOR_TIME`` ones that read a changed file: every one that *modules* (the local
+    selection) does not run whole."""
     if not any(_normalise_repo_path(path).startswith(SOURCE_TEST_ROOTS) for path in paths):
         return []
-    return sorted(set(TREE_READER_HOSTED_ONLY) - set(modules))
+    return sorted((set(TREE_READER_HOSTED_ONLY) | _hosted_for_time(paths, ROOT)) - set(modules))
 
 
 def _run(label: str, command: list[str], *, timeout: int, expected_banner: str = "") -> Gate:

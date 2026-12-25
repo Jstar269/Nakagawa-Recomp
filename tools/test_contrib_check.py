@@ -644,6 +644,119 @@ class TestSourceFileTestSelection(unittest.TestCase):
                 # Direct edits to an excluded test module itself must still run that module.
                 self.assertIn(module, contrib_check.python_test_modules([rel]))
 
+    def test_a_class_of_an_excluded_module_that_names_the_file_runs(self) -> None:
+        """tools.test_production_smoke was left out whole for its time, so nobody saw its check of
+        gegpu_present fail for a changed ge_gpu.c: one class, a tenth of a second."""
+        for path, entry in (
+                ("src/rt/gpu_sdl3vk/ge_gpu.c", "tools.test_production_smoke.TestPresenterContract"),
+                ("src/player/ui/scr_about.c", "tools.test_production_smoke.TestProductStatusCopy"),
+                ("src/ui/nk_ui_input.c", "tools.test_lint_docs.TestAccessibilityInputGuide"),
+                ("src/core/nk_psp_aes.c", "tools.test_provenance_ledger.EditorConfigImportByteTests")):
+            with self.subTest(path=path):
+                self.assertIn(entry, contrib_check.python_test_modules([path]))
+        # The module itself, edited in the same change, runs whole and not one class again.
+        both = contrib_check.python_test_modules(["src/rt/gui.c", "tools/test_production_smoke.py"])
+        self.assertIn("tools.test_production_smoke", both)
+        self.assertNotIn("tools.test_production_smoke.TestPresenterContract", both)
+
+    def test_every_class_of_an_excluded_module_that_names_a_source_runs_or_is_a_sample(self) -> None:
+        entries: set[str] = set()
+        for module in contrib_check.SOURCE_TEST_EXCLUSIONS:
+            path = ROOT / f"tools/{module.removeprefix('tools.')}.py"
+            text = path.read_text(encoding="utf-8")
+            scopes = contrib_check._module_source_scopes(ROOT, path, text)
+            naming = {scope for scope, found in scopes.items() if scope and found}
+            samples = set(contrib_check.SAMPLE_PATH_CLASSES.get(module, ()))
+            with self.subTest(module=module):
+                self.assertEqual(sorted(samples - naming), [], "listed as a sample but names no source file")
+            for scope in naming - samples:
+                entries.add(f"{module}.{scope}")
+                with self.subTest(module=module, scope=scope):
+                    for source in sorted(scopes[scope]):
+                        self.assertIn(f"{module}.{scope}", contrib_check.python_test_modules([source]))
+        self.assertEqual(sorted(set(contrib_check.SAMPLE_PATH_CLASSES) - set(contrib_check.SOURCE_TEST_EXCLUSIONS)), [])
+        # unittest must find tests under each name: a mixin would run none.
+        for entry in sorted(entries):
+            with self.subTest(entry=entry):
+                module, _, name = entry.rpartition(".")
+                tree = ast.parse((ROOT / f"tools/{module.removeprefix('tools.')}.py").read_text(encoding="utf-8"))
+                node = next(n for n in tree.body if isinstance(n, ast.ClassDef) and n.name == name)
+                self.assertTrue(any(contrib_check._TESTCASE_BASES.search(ast.unparse(b)) for b in node.bases), entry)
+
+    def test_a_new_class_that_names_a_source_runs_without_an_entry(self) -> None:
+        excluded = "tools.test_dco_policy"
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "src" / "rt").mkdir(parents=True)
+            (root / "tools").mkdir()
+            (root / "src" / "rt" / "gui.c").write_text("", encoding="utf-8")
+            (root / "tools" / "test_dco_policy.py").write_text(dedent("""\
+                import unittest
+
+                class TestGovernanceSurfaces(unittest.TestCase):
+                    SAMPLE = "src/rt/gui.c"
+
+                class NewReader(unittest.TestCase):
+                    def test_it(self):
+                        open("src/rt/gui.c").close()
+                """), encoding="utf-8")
+            self.assertEqual(contrib_check._excluded_module_classes(["src/rt/gui.c"], root), {f"{excluded}.NewReader"})
+            self.assertEqual(contrib_check._excluded_module_classes(["src/rt/other.c", "docs/x.md"], root), set())
+
+    def test_a_header_selects_the_quick_tests_that_compile_a_source_including_it(self) -> None:
+        def module(source: str, body: str = "subprocess.run(['gcc', SOURCE])") -> str:
+            return dedent(f"""\
+                from pathlib import Path
+                import subprocess
+                import unittest
+                SOURCE = Path(__file__).resolve().parents[1] / "src" / "rt" / "{source}"
+
+                class T(unittest.TestCase):
+                    def test_it(self):
+                        {body}
+                """)
+
+        weights = {"test_quick": 0.5, "test_slow": contrib_check.INCLUDE_READER_SECONDS + 1.0, "test_other": 0.5,
+                   "test_reads": 0.5}
+        data = dataclasses.replace(contrib_check.ci_test_shards.load_weight_data(), weights=weights, split=())
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            for name, text in (
+                    ("src/rt/a.c", '#include "a.h"\n'), ("src/rt/a.h", '#  include "sub/deep.h"\n#include "loop.h"\n'),
+                    ("src/rt/loop.h", '#include "a.h"\n'), ("src/core/sub/deep.h", ""), ("src/rt/b.c", '#include <a.h>\n'),
+                    ("tools/test_quick.py", module("a.c")), ("tools/test_slow.py", module("a.c")),
+                    ("tools/test_other.py", module("b.c")), ("tools/test_unmeasured.py", module("a.c")),
+                    ("tools/test_reads.py", module("a.c", "SOURCE.read_text()").replace("import subprocess\n", ""))):
+                (root / name).parent.mkdir(parents=True, exist_ok=True)
+                (root / name).write_text(text, encoding="utf-8")
+            with mock.patch.object(contrib_check.ci_test_shards, "load_weight_data", return_value=data):
+                # Included by a.c, by a header it includes (found in another folder), and in a circle.
+                for path in ("src/rt/a.h", "src/core/sub/deep.h", "src/rt/loop.h"):
+                    with self.subTest(path=path):
+                        self.assertEqual(contrib_check._include_reader_tests([path], root), {"tools.test_quick"})
+                # The source itself is found by its name (_source_tests_for_paths), not here.
+                self.assertEqual(contrib_check._include_reader_tests(["src/rt/a.c", "docs/x.md"], root), set())
+        self.assertIn("tools.test_pgf_writer", contrib_check.python_test_modules(["src/rt/recomp.h"]))
+
+    def test_the_tree_readers_run_locally_are_quick(self) -> None:
+        """TREE_READER_TESTS run for every file of a tree, so each is measured, and in seconds."""
+        data = contrib_check.ci_test_shards.load_weight_data()
+        for module in {entry for entries in contrib_check.TREE_READER_TESTS.values() for entry in entries
+                       if entry.count(".") == 1}:
+            with self.subTest(module=module):
+                self.assertIn(module.removeprefix("tools."), data.weights)
+                self.assertLessEqual(contrib_check._module_weight(module, data), 15)
+
+    def test_a_module_left_out_for_its_time_is_named(self) -> None:
+        """A change it reads, itself or through a helper, leaves it to hosted CI in the output."""
+        self.assertLessEqual(set(contrib_check.HOSTED_FOR_TIME), set(contrib_check.SOURCE_TEST_EXCLUSIONS))
+        for path in ("src/rt/gpu_sdl3vk/ge_gpu.c", "src/rt/hle_power.c"):
+            with self.subTest(path=path):
+                chosen = contrib_check.python_test_modules([path])
+                self.assertIn("tools.test_production_smoke", contrib_check.hosted_tree_readers([path], chosen))
+        self.assertNotIn("tools.test_production_smoke", contrib_check.hosted_tree_readers(
+            ["src/rt/gpu_sdl3vk/ge_gpu.c"], ["tools.test_production_smoke"]))
+
     def test_selection_stays_focused_on_affected_modules(self) -> None:
         all_test_modules = list((ROOT / "tools").glob("test_*.py"))
         selected = contrib_check.python_test_modules(["tests/native/dispatch_isolation_selftest.c"])
@@ -651,7 +764,7 @@ class TestSourceFileTestSelection(unittest.TestCase):
         self.assertLess(len(selected), len(all_test_modules) // 10)
         # A file no module names and no TREE_READER_TESTS key matches selects nothing.
         self.assertEqual(
-            contrib_check.python_test_modules(["tests/native/nonexistent_unreferenced_file.txt"]),
+            contrib_check.python_test_modules(["tests/fuzzers/nonexistent_unreferenced_file.txt"]),
             [],
         )
         # A runtime change stays focused (review of #3706: a one-line src/rt/ace.c change had grown
@@ -771,6 +884,10 @@ class TestSourceFileTestSelection(unittest.TestCase):
                 for directory in folders:
                     yield from directory.glob("*.inl")
 
+            COMPREHENDED = [path for directory in (RT, ROOT / "src" / "ui") for path in directory.rglob("*.S")]
+            TRACKED = ["git", "ls-files", "-z", "--", "src/gen", "tests", "tools", "src/missing"]
+            WHOLE = ["git", "ls-files"]
+
             class T(unittest.TestCase):
                 def setUp(self):
                     self.audio = ROOT / "src" / "audio"
@@ -792,6 +909,10 @@ class TestSourceFileTestSelection(unittest.TestCase):
                 ("src/audio", "*.c", True),       # self.audio (the ast.Attribute owner)
                 ("src/rt", "*.h", True),          # a loop over a written list of folders (review of #3706)
                 ("src/core", "*.h", True),        # ... each folder the loop name takes; not a parameter's
+                ("src/rt", "*.S", True),          # the same loop in a comprehension
+                ("src/ui", "*.S", True),
+                ("src/gen", "*", True),           # a folder a written git ls-files names
+                ("tests/native", "*", True),      # ... or that lies in one it names
             })})
 
     def test_a_tree_built_on_a_temporary_folder_is_not_the_checkout(self) -> None:
