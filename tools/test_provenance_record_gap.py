@@ -15,6 +15,8 @@ committed ledger, rather than against a list frozen into the test.
 
 from __future__ import annotations
 
+from contextlib import redirect_stderr, redirect_stdout
+import io
 import json
 import os
 from pathlib import Path
@@ -482,104 +484,6 @@ class TestOutput(unittest.TestCase):
         self.assertEqual(rc, 0)
         self.assertEqual(seen.get("trusted_classifications"), {"src/a.c": "upstream_derived"})
 
-    def test_a_new_path_without_a_record_awaits_admission(self) -> None:
-        """``--admission-pending-base``, the local hooks' option (#6052; owner decision 2026-12-01).
-
-        Failing before: a branch that adds a file could not be pushed before the file's admission, and the
-        advice sent it to the plan for rewriting upstream code.
-        """
-        import io
-        from contextlib import redirect_stderr, redirect_stdout
-
-        new, old, derived, risky = ("tools/nk_probe_new.py", "tools/nk_probe_old.py", "tools/nk_probe_derived.py",
-                                    "tools/nk_probe_secret.py")
-        with tempfile.TemporaryDirectory() as tmp:
-            repo = Path(tmp)
-
-            def git(*args: str) -> str:
-                return subprocess.run(["git", "-c", "user.name=t", "-c", "user.email=t@example.invalid", *args],
-                                      cwd=repo, check=True, capture_output=True, text=True).stdout.strip()
-
-            def add(*names: str) -> None:
-                for name in names:
-                    (repo / name).parent.mkdir(parents=True, exist_ok=True)
-                    (repo / name).write_text("# probe\n", encoding="utf-8")
-                git("add", "--", *names)
-
-            def check(*args: str, hosted: str = "") -> tuple[int, str]:
-                out = io.StringIO()
-                with (mock.patch.dict(os.environ, {"GITHUB_ACTIONS": hosted}),
-                      mock.patch.object(gap, "KNOWN_DISPOSITION_GAPS", {}),
-                      redirect_stderr(out), redirect_stdout(out)):
-                    rc = gap.main(["--repo", str(repo), "--check", *args])
-                return rc, out.getvalue()
-
-            def record(*entries: tuple[str, str]) -> None:
-                (repo / gap.LEDGER_PATH).write_text(json.dumps({"entries": [
-                    {"path": path, "classification": kind, "id": "PROV-TEST"} for path, kind in entries]}),
-                    encoding="utf-8")
-
-            policy = json.loads((ROOT / gap.POLICY_PATH).read_text(encoding="utf-8"))
-            policy["include_paths"] = sorted([new, old, derived, risky])
-            (repo / "assets").mkdir()
-            (repo / "docs").mkdir()
-            (repo / gap.POLICY_PATH).write_text(json.dumps(policy), encoding="utf-8")
-            (repo / gap.INDEPENDENCE_PLAN_PATH).write_text("# Campaign\n", encoding="utf-8")
-            record((old, "project_authored_attested"))
-            git("init", "-q")
-            add(old)
-            git("commit", "-qm", "base")
-            base = git("rev-parse", "HEAD")
-            option = ("--admission-pending-base", base)
-            self.assertEqual(check()[0], 0, check()[1])
-
-            add(new)
-            rc, text = check()
-            self.assertEqual(rc, 1, text)
-            self.assertIn("Pushing before admission", text)
-            self.assertNotIn(gap.INDEPENDENCE_PLAN_PATH, text)
-            rc, text = check(*option)
-            self.assertEqual(rc, 0, text)
-            self.assertIn(f"ADMISSION_PENDING (warning): {new}: new on this branch", text)
-            git("commit", "-qm", "the branch adds it")
-            self.assertEqual(check(*option)[0], 0, "a committed path is as new as a staged one")
-
-            with self.subTest("hosted CI ignores the option"):
-                rc, text = check(*option, hosted="true")
-                self.assertEqual((rc, "ADMISSION_PENDING" in text), (1, False), text)
-                self.assertIn("ignored on a hosted runner", text)
-            for ref in ("refs/heads/no-such-branch", "-x", ""):
-                with self.subTest("a base that cannot be read", ref=ref):
-                    rc, text = check(f"--admission-pending-base={ref}")
-                    self.assertEqual((rc, "ADMISSION_PENDING" in text), (1, False), text)
-            with self.subTest("a record that main has gets lost"):
-                record()
-                rc, text = check(*option)
-                self.assertEqual(rc, 1, text)
-                self.assertIn(f"  {old} (no record", text)
-                self.assertNotIn(f"  {new} (", text)
-            with self.subTest("a new path that the ledger calls upstream-derived"):
-                record((old, "project_authored_attested"), (derived, "upstream_derived"))
-                add(derived)
-                rc, text = check(*option)
-                self.assertEqual(rc, 1, text)
-                self.assertIn(f"{derived} (status=missing; derived from upstream", text)
-                git("rm", "-q", "--cached", "--", derived)
-            with self.subTest("a high-risk name"):
-                add(risky)
-                rc, text = check(*option)
-                self.assertEqual(rc, 1, text)
-                self.assertIn(f"  {risky} (no record", text)
-
-    def test_the_admission_option_goes_with_the_disposition_check_alone(self) -> None:
-        import io
-        from contextlib import redirect_stderr
-
-        for args in (["--check-records"], [], ["--check", "--trusted-ledger", str(LEDGER)]):
-            with self.subTest(args=args), redirect_stderr(io.StringIO()) as err:
-                self.assertEqual(gap.main([*args, "--admission-pending-base", "origin/main"]), 2)
-                self.assertIn("goes with --check alone", err.getvalue())
-
     def test_documented_flag_behaviour_is_described(self) -> None:
         doc = gap.__doc__ or ""
         self.assertIn("--check-records", doc)
@@ -623,6 +527,167 @@ class TestOutput(unittest.TestCase):
             [item["path"] for item in gap.record_gaps(covered=covered)],
         )
 
+
+
+class AdmissionPendingTests(unittest.TestCase):
+    """``--admission-pending-base``, the local hooks' option (#6052; owner decision 2026-12-01), in a repository of
+    its own: one project-authored and one upstream-derived path that ``main`` carries, and what a branch adds."""
+
+    OLD, UPSTREAM = "tools/nk_probe_old.py", "tools/nk_probe_upstream.py"
+    PROJECT, DERIVED = "project_authored_attested", "upstream_derived"
+    REVIEWED = {"issue": "#1", "reason": "the probe's reviewed gap"}
+
+    def setUp(self) -> None:
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        self.repo = Path(temp.name)
+        (self.repo / "assets").mkdir()
+        (self.repo / "docs").mkdir()
+        (self.repo / gap.INDEPENDENCE_PLAN_PATH).write_text("# Campaign\n", encoding="utf-8")
+        self.publish(self.OLD, self.UPSTREAM)
+        self.record((self.OLD, self.PROJECT), (self.UPSTREAM, self.DERIVED))
+        self.write(self.OLD, "# probe\n")
+        self.write(self.UPSTREAM, "".join(f"value_{n} = {n * n}\n" for n in range(40)))
+        self.git("init", "-q")
+        self.git("add", "-A")
+        self.git("commit", "-qm", "base")
+        self.option = ("--admission-pending-base", self.git("rev-parse", "HEAD"))
+        self.baseline = {self.UPSTREAM: dict(self.REVIEWED)}
+
+    def git(self, *args: str) -> str:
+        return subprocess.run(["git", "-c", "user.name=t", "-c", "user.email=t@example.invalid", *args],
+                              cwd=self.repo, check=True, capture_output=True, text=True).stdout.strip()
+
+    def write(self, name: str, text: str) -> None:
+        (self.repo / name).parent.mkdir(parents=True, exist_ok=True)
+        (self.repo / name).write_text(text, encoding="utf-8")
+
+    def add(self, name: str, text: str = "# probe\n") -> None:
+        self.write(name, text)
+        self.git("add", "--", name)
+
+    def publish(self, *names: str) -> None:
+        """The profile lists exactly these paths."""
+        policy = json.loads((ROOT / gap.POLICY_PATH).read_text(encoding="utf-8"))
+        policy["include_paths"] = sorted(names)
+        self.write(gap.POLICY_PATH, json.dumps(policy))
+
+    def record(self, *entries: tuple[str, str]) -> None:
+        """The branch's ledger holds exactly these."""
+        self.write(gap.LEDGER_PATH, json.dumps({"entries": [
+            {"path": path, "classification": kind, "id": "PROV-TEST"} for path, kind in entries]}))
+
+    def check(self, *args: str, hosted: str = "") -> tuple[int, str]:
+        out = io.StringIO()
+        with (mock.patch.dict(os.environ, {"GITHUB_ACTIONS": hosted}),
+              mock.patch.object(gap, "KNOWN_DISPOSITION_GAPS", self.baseline),
+              redirect_stderr(out), redirect_stdout(out)):
+            rc = gap.main(["--repo", str(self.repo), "--check", *args])
+        return rc, out.getvalue()
+
+    def test_a_new_path_without_a_record_awaits_admission(self) -> None:
+        """Failing before: a branch that adds a file could not be pushed before the file's admission, and the
+        advice sent it to the plan for rewriting upstream code."""
+        new, derived, risky = "tools/nk_probe_new.py", "tools/nk_probe_derived.py", "tools/nk_probe_secret.py"
+        self.publish(self.OLD, self.UPSTREAM, new, derived, risky)
+        self.assertEqual(self.check()[0], 0, self.check()[1])
+
+        self.add(new)
+        rc, text = self.check()
+        self.assertEqual(rc, 1, text)
+        self.assertIn("Pushing before admission", text)
+        self.assertNotIn(gap.INDEPENDENCE_PLAN_PATH, text)
+        rc, text = self.check(*self.option)
+        self.assertEqual(rc, 0, text)
+        self.assertIn(f"ADMISSION_PENDING (warning): {new}: new on this branch", text)
+        self.git("commit", "-qm", "the branch adds it")
+        self.assertEqual(self.check(*self.option)[0], 0, "a committed path is as new as a staged one")
+
+        with self.subTest("hosted CI ignores the option"):
+            rc, text = self.check(*self.option, hosted="true")
+            self.assertEqual((rc, "ADMISSION_PENDING" in text), (1, False), text)
+            self.assertIn("ignored on a hosted runner", text)
+        for ref in ("refs/heads/no-such-branch", "-x", ""):
+            with self.subTest("a base that cannot be read", ref=ref):
+                rc, text = self.check(f"--admission-pending-base={ref}")
+                self.assertEqual((rc, "ADMISSION_PENDING" in text), (1, False), text)
+        with self.subTest("a stale baseline entry"):
+            self.baseline["tools/nk_probe_gone.py"] = dict(self.REVIEWED)
+            rc, text = self.check(*self.option)
+            del self.baseline["tools/nk_probe_gone.py"]
+            self.assertEqual(rc, 1, text)
+            self.assertIn("are stale", text)
+        with self.subTest("a record that main has gets lost"):
+            self.record((self.UPSTREAM, self.DERIVED))
+            rc, text = self.check(*self.option)
+            self.assertEqual(rc, 1, text)
+            self.assertIn(f"  {self.OLD} (no record", text)
+            self.assertNotIn(f"  {new} (", text)
+        with self.subTest("a new path that the ledger calls upstream-derived"):
+            self.record((self.OLD, self.PROJECT), (self.UPSTREAM, self.DERIVED), (derived, self.DERIVED))
+            self.add(derived)
+            rc, text = self.check(*self.option)
+            self.assertEqual(rc, 1, text)
+            self.assertIn(f"{derived} (status=missing; derived from upstream", text)
+            self.git("rm", "-q", "--cached", "--", derived)
+        with self.subTest("a high-risk name"):
+            self.add(risky)
+            rc, text = self.check(*self.option)
+            self.assertEqual(rc, 1, text)
+            self.assertIn(f"  {risky} (no record", text)
+
+    def test_an_upstream_file_under_a_new_name_is_no_new_file(self) -> None:
+        """Failing before (review of #6052's first round): each of these passed as "new on this branch"."""
+        source = (self.repo / self.UPSTREAM).read_text(encoding="utf-8")
+        edited = source.replace("value_7 = 49", "value_7 = 7 * 7") + "# more\n"
+        renamed, capitals = "tools/nk_probe_core.py", "tools/nk_probe_Upstream.py"
+        for name, how, text_of in ((renamed, "renamed", source), (renamed, "renamed", edited),
+                                   (capitals, "renamed", source), (renamed, "copied", source),
+                                   (renamed, "copied", edited)):
+            with self.subTest(name=name, how=how, edited=text_of is edited):
+                self.git("reset", "-q", "--hard", self.option[1])
+                kept = [self.UPSTREAM] if how == "copied" else []
+                if not kept:
+                    self.git("rm", "-q", "--", self.UPSTREAM)
+                self.add(name, text_of)
+                self.publish(self.OLD, name, *kept)
+                # The branch's own ledger has dropped the old name with the rename.
+                self.record((self.OLD, self.PROJECT), *((path, self.DERIVED) for path in kept))
+                self.baseline = {path: dict(self.REVIEWED) for path in kept}
+                for state in ("staged", "committed"):
+                    self.write(name, "# not what the commit holds\n")
+                    rc, text = self.check(*self.option)
+                    self.write(name, text_of)
+                    self.assertEqual((rc, "ADMISSION_PENDING" in text), (1, False), (state, text))
+                    self.assertIn(f"  {name} ({how} from {self.UPSTREAM}, which is derived from upstream", text)
+                    self.git("commit", "-qam", state, "--allow-empty")
+                hosted = self.check(*self.option, hosted="true")[1]
+                self.assertNotIn(f"{how} from", hosted, "a hosted run says what it said before")
+
+    def test_a_project_file_under_a_new_name_still_awaits_admission(self) -> None:
+        name = "tools/nk_probe_moved.py"
+        self.git("mv", self.OLD, name)
+        self.publish(name, self.UPSTREAM)
+        self.record((self.UPSTREAM, self.DERIVED))
+        rc, text = self.check(*self.option)
+        self.assertEqual(rc, 0, text)
+        self.assertIn(f"ADMISSION_PENDING (warning): {name}", text)
+
+    def test_a_base_without_a_ledger_makes_nothing_pending(self) -> None:
+        new = "tools/nk_probe_new.py"
+        self.git("rm", "-q", "--cached", "--", gap.LEDGER_PATH)
+        self.git("commit", "-qm", "no ledger")
+        self.publish(self.OLD, self.UPSTREAM, new)
+        self.add(new)
+        rc, text = self.check("--admission-pending-base", self.git("rev-parse", "HEAD"))
+        self.assertEqual((rc, "ADMISSION_PENDING" in text), (1, False), text)
+        self.assertIn("cannot be read", text)
+
+    def test_the_admission_option_goes_with_the_disposition_check_alone(self) -> None:
+        for args in (["--check-records"], [], ["--check", "--trusted-ledger", str(LEDGER)]):
+            with self.subTest(args=args), redirect_stderr(io.StringIO()) as err:
+                self.assertEqual(gap.main([*args, "--admission-pending-base", "origin/main"]), 2)
+                self.assertIn("goes with --check alone", err.getvalue())
 
 
 class TestInventoryPrintsOnlyItsFields(unittest.TestCase):

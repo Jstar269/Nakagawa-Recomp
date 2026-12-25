@@ -46,7 +46,8 @@ reports a path that has no record at all, that ``merge-base(HEAD, REF)`` does no
 carry, and whose name is not high-risk, as awaiting the maintainer's admission
 instead of failing: a branch may be pushed before it (rules relief, owner decision
 2026-12-01, as in ``policy_sync.py``). A path that the ledger calls upstream-derived
-keeps failing, new or not. A hosted run (``GITHUB_ACTIONS=true``) ignores the option.
+keeps failing, new or not, and so does a new path that Git finds to be a renamed or
+copied one of those: the failure names both. A hosted run (``GITHUB_ACTIONS=true``) ignores the option.
 
 ``--check`` and ``--check-records`` are mutually exclusive: passing both exits 2
 without running either gate, so run them as two invocations.
@@ -598,15 +599,52 @@ def paths_without_record(gaps: list[dict[str, object]]) -> set[str]:
     return {str(gap["path"]) for gap in gaps if gap.get("deterministic_class") == "unresolved"}
 
 
-def admission_pending(unlisted: list[str], without_record: set[str], base: frozenset[str] | None) -> list[str]:
-    """The unlisted paths that only await admission: no record, new since ``base``, no high-risk name.
+def from_upstream_since(repo: Path, ref: str) -> dict[str, tuple[str, str]] | None:
+    """New path -> (``renamed`` or ``copied``, the upstream-derived path it comes from), since the merge base.
 
-    ``base`` is every path of the merge base, or ``None`` when it cannot be read; nothing is pending then.
+    The index is compared with ``merge-base(HEAD, ref)``, so a rename counts whether it is staged, committed or
+    spread over several commits. Whether the old path is derived from upstream is read from the merge base's own
+    ledger: the branch's may have dropped the old path with the rename. ``None`` when the base, its ledger or the
+    comparison cannot be read. Git calls two files alike from half of their lines on; ``--find-copies-harder``
+    also finds the copy of a file that the branch leaves as it is.
     """
-    if base is None:
+    def git(*args: str) -> bytes | None:
+        run = subprocess.run(["git", *args], cwd=repo, capture_output=True, check=False)
+        return run.stdout if run.returncode == 0 else None
+
+    if not ref.strip() or ref.startswith("-"):
+        return None
+    base = (git("merge-base", "HEAD", ref) or b"").decode("ascii", errors="replace").strip()
+    ledger = git("show", f"{base}:{LEDGER_PATH}") if base else None
+    changes = git("diff", "--cached", "--no-ext-diff", "--no-relative", "--name-status", "-z", "--diff-filter=CR",
+                  "--find-renames", "--find-copies-harder", "-l0", base) if ledger is not None else None
+    if ledger is None or changes is None:
+        return None
+    try:
+        classes = public_classifications(Path(LEDGER_PATH), document=json.loads(ledger))
+    except (ValueError, AttributeError):
+        return None
+    fields = [item.decode("utf-8", errors="surrogateescape") for item in changes.split(b"\0")[:-1]]
+    found: dict[str, tuple[str, str]] = {}
+    for kind, old, new in zip(fields[0::3], fields[1::3], fields[2::3], strict=True):
+        if classes.get(old) == "upstream_derived":
+            found[new] = ("renamed" if kind.startswith("R") else "copied", old)
+    return found
+
+
+def admission_pending(unlisted: list[str], without_record: set[str], base: frozenset[str] | None,
+                      from_upstream: dict[str, tuple[str, str]] | None) -> list[str]:
+    """The unlisted paths that only await admission: no record, new since ``base``, no high-risk name, and no
+    upstream-derived file under a new name.
+
+    ``base`` is every path of the merge base and ``from_upstream`` what `from_upstream_since` found; with either
+    ``None``, because it cannot be read, nothing is pending.
+    """
+    if base is None or from_upstream is None:
         return []
     return [path for path in unlisted
-            if path in without_record and path not in base and not policy_sync.is_high_risk(path)]
+            if path in without_record and path not in base and path not in from_upstream
+            and not policy_sync.is_high_risk(path)]
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -632,9 +670,9 @@ def main(argv: list[str] | None = None) -> int:
     )
     parser.add_argument(
         "--admission-pending-base", metavar="REF", default=None,
-        help="local hooks, with --check: a path without any record, absent from merge-base(HEAD, REF) and with a "
-             "name that is not high-risk, awaits admission and does not fail the check; ignored on a hosted "
-             "runner (GITHUB_ACTIONS=true)",
+        help="local hooks, with --check: a path without any record, absent from merge-base(HEAD, REF), with a "
+             "name that is not high-risk and not a renamed or copied upstream-derived file, awaits admission and "
+             "does not fail the check; ignored on a hosted runner (GITHUB_ACTIONS=true)",
     )
     args = parser.parse_args(sys.argv[1:] if argv is None else argv)
     if args.admission_pending_base is not None and (not args.check or args.trusted_ledger is not None):
@@ -679,16 +717,19 @@ def main(argv: list[str] | None = None) -> int:
         open_gaps = disposition_gaps(repo=repo, trusted_classifications=ledger_classes)
         unlisted, stale = check_disposition_gaps(open_gaps, baseline=KNOWN_DISPOSITION_GAPS)
         without_record = paths_without_record(open_gaps)
+        from_upstream: dict[str, tuple[str, str]] | None = {}
         if unlisted and args.admission_pending_base is not None:
             hosted = policy_sync.hosted_runner()
             base = None if hosted else policy_sync.base_paths(repo, args.admission_pending_base)
             if hosted:
                 print("--admission-pending-base is ignored on a hosted runner (GITHUB_ACTIONS=true); every "
                       "path without a disposition stays a failure", file=sys.stderr)
-            elif base is None:
+            else:
+                from_upstream = from_upstream_since(repo, args.admission_pending_base)
+            if not hosted and (base is None or from_upstream is None):
                 print(f"no admission-pending base (merge-base of HEAD and {args.admission_pending_base!r} cannot "
                       "be read); every path without a disposition stays a failure", file=sys.stderr)
-            pending = admission_pending(unlisted, without_record, base)
+            pending = admission_pending(unlisted, without_record, base, from_upstream)
             for path in pending:
                 print(f"ADMISSION_PENDING (warning): {path}: new on this branch and without a record yet; the push "
                       "may go ahead, and hosted CI stays red until the maintainer admits it")
@@ -701,6 +742,11 @@ def main(argv: list[str] | None = None) -> int:
                     file=sys.stderr,
                 )
                 for path in unlisted:
+                    if from_upstream and path in from_upstream:
+                        how, old = from_upstream[path]
+                        print(f"  {path} ({how} from {old}, which is derived from upstream; add the new path to its "
+                              f"owner group and disposition in {INDEPENDENCE_PLAN_PATH})", file=sys.stderr)
+                        continue
                     advice = (
                         f"no record: a new file waits for the maintainer's admission, {ADMISSION_DOC_PATH} "
                         "(\"Pushing before admission\"); a file that had a record has lost it"

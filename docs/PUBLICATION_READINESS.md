@@ -1002,7 +1002,10 @@ print on every `git commit`, `git push` and `python -m pre_commit run`. Those fi
 * `POLICY_UNCLASSIFIED`, and the `UNRESOLVED_PUBLIC` it causes: the profile does not list the path yet;
 * `PROVENANCE_MISSING`: step 1 added the path to the profile, and the ledger has no entry for it yet;
 * a production path without a disposition in `docs/INDEPENDENCE_CAMPAIGN.md`, while no ledger entry speaks for it. A
-  path that the ledger calls upstream-derived needs one before the push, new or not.
+  path that the ledger calls upstream-derived needs one before the push, new or not. So does a renamed or copied
+  one, also when only capitals changed: the hook compares the branch with `merge-base(HEAD, origin/main)` as
+  `git diff --find-renames --find-copies-harder` does, fails for such a path and names both. Git calls two files
+  alike when at least half of their content is the same; a file changed more than that prints as a new one.
 
 Everything else still fails the hook:
 
