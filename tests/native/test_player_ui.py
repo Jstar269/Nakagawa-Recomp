@@ -14322,10 +14322,10 @@ class NativePlayerUiTests(unittest.TestCase):
                   "WAIT_MS=100", "KEY_RETURN", "WAIT_MS=400")
         # Down past the action row's wrapped line, which 100 % text at 1280 has none of, and
         # Build for Android to the Fonts card's GET FONTS FROM MY PSP, below the action row since
-        # PLAY first (#4890), up to the action row and down again.
+        # PLAY first (#4890), up to the page's main button, BUILD GAME (#4969), and down again.
         def before(size: int) -> tuple[str, ...]:
-            return ("PAD_DPAD_DOWN", pause) * (2 if size == 100 else 3) + (
-                "PAD_DPAD_UP", pause, "PAD_DPAD_DOWN", pause)
+            down = ("PAD_DPAD_DOWN", pause) * (2 if size == 100 else 3)
+            return down + ("PAD_DPAD_UP", pause) + down
 
         # The declaration arrives; the held disc check reads it and the offer replaces the
         # Fonts card while focus sits on GET FONTS. Then down the whole page and back up.
