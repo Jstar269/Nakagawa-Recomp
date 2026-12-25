@@ -1444,10 +1444,14 @@ Here the library defaults to Enhanced with texture replacement off. `ULUS10000` 
 replacement off even when a folder is saved.
 
 `"texture_packs"` maps a disc ID to the folder of the texture pack the player chose for it (section 10.12), at most
-256 of them; choosing one more is refused with a message. A member that is not a disc ID and a full UTF-8 folder
-path under 512 bytes is skipped, as is a Windows device path (section 10.12); the settings notice counts the
-choices skipped. Choosing a pack sets that title's `"texpack"` part on; removing it forgets the folder (the folder
-itself is untouched) and returns the part to the library's.
+256 of them; choosing one more is refused with a message. A member that is not a disc ID and a full UTF-8 folder path
+under 512 bytes is skipped, as is a Windows device path (section 10.12); the settings notice counts the choices
+skipped. In a portable copy, a pack inside the folder that holds the program, `portable.txt` and `data` is saved
+relative to that folder with `/` between the parts (`"packs/My HD pack"`), so it is found again after the folder
+moves; a pack anywhere else keeps its full path, and a full path from an older version is read as it is. A relative
+path that is not made of plain names, or that a copy which is not portable reads, is skipped. Choosing a pack sets
+that title's `"texpack"` part on; removing it forgets the folder (the folder itself is untouched) and returns the part
+to the library's.
 
 `"font_note_hidden": ["ULUS10000"]` lists the games whose Authentic page no longer shows the font note (the Hide on
 its FONTS card, [`docs/SETUP.md`](SETUP.md#verification-and-player-status)), at most as many as the library holds. A
@@ -1721,9 +1725,10 @@ memory, no network; ZIP packs through the project's own `src/core/nk_zip.c` and 
   a chosen ZIP's. Nothing is unpacked. Any refusal, a cancel or a full disk leaves the earlier pack as it was. The
   window that adds the pack keeps `imports/texture-pack` locked (`player_stage_take_inbox`) until the copy is in its
   place, also while it waits for a game to stop, so a second Nakagawa that starts meanwhile leaves the copy alone. A
-  copy that a crash left is deleted at the next start. Removing the pack or the game, or choosing another folder,
-  deletes that file only; choosing the folder the file is in keeps it as the pack. `test_texture_pack_zip` in
-  `test_player_state` covers it.
+  copy that a crash left is deleted at the next start. The copy has a name of its own there
+  (`PLAYER_STAGE_INBOX_COPY`), and no other file in the folder is ever deleted: a pack a player keeps and picks there
+  is copied like any other. Removing the pack or the game, or choosing another folder, deletes that file only;
+  choosing the folder the file is in keeps it as the pack. `test_texture_pack_zip` in `test_player_state` covers it.
 - **The pack.** The project ships none and never downloads one: it is a folder or a ZIP file the user made or took
   from a community, kept locally. `SR_TEX_REPLACE` names either.
   - *A folder* is read as it is, unless it holds a `textures.zip`: then that ZIP is the pack and the folder's own

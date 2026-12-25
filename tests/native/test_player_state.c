@@ -26546,12 +26546,12 @@ static bool test_texpack_zip_copy(const char *source, const char *dest_dir,
 
 static bool test_texpack_zip_count(const char *name, bool is_dir, void *ctx) {
     (void)is_dir;
-    if (strcmp(name, ".import.lock") != 0) ++*(unsigned *)ctx;
+    if (strcmp(name, ".import.lock") != 0 && strncmp(name, "mine", 4u) != 0) ++*(unsigned *)ctx;
     return true;
 }
 
-/* Runs the job as the worker does and ends it as the main thread does. Nothing is ever left in
-   the inbox. */
+/* Runs the job as the worker does and ends it as the main thread does. Nothing but a player's own
+   file ("mine...") is ever left in the inbox. */
 static bool test_texpack_zip_add(PlayerApp *app, const char *source, PlayerTexpackZipError *error) {
     char inbox[NK_MAX_PATH], copy[NK_MAX_PATH];
     PlayerStageInbox *held;
@@ -26571,6 +26571,8 @@ static bool test_texpack_zip_add(PlayerApp *app, const char *source, PlayerTexpa
     assert(!player_app_texpack_zip_ask(app));   /* one at a time */
     const bool ran = player_texpack_zip_run(&job, copy, &held, error);
     assert(ran == (copy[0] != '\0') && ran == (held != NULL));
+    /* The next start knows the copy by its name. */
+    assert(!ran || player_stage_is_inbox_copy(inbox, copy));
     if (ran && g_texpack_zip.second_start) {
         /* Another Nakagawa starts while the checked copy waits. It neither deletes the copy nor
            adds a pack of its own, and says why. */
@@ -26616,6 +26618,148 @@ static void test_texpack_zip_refused(PlayerApp *app, const char *source, const c
     if (pack) assert(nk_disc_file_identity(before, NULL, after, NULL, NULL) &&
                      strcmp(digest, after) == 0);
 }
+
+#if defined(NK_PLAYER_STATE_TEST_SEAMS)
+/* One settings.json with one pack, read as a start reads it. NULL when the choice was not kept. */
+static const char *test_portable_pack_read(PlayerApp *app, const char *settings, const char *saved) {
+    char json[2400];
+    const int n = snprintf(json, sizeof(json), "{\"schema_version\": 2, \"texture_packs\": "
+                                               "{\"TEST95021\": \"%s\"}}", saved);
+    assert(n > 0 && (size_t)n < sizeof(json));
+    write_text_file(settings, json);
+    memset(app, 0, sizeof(*app));
+    assert(player_app_load_settings(app, settings) == NK_OK);
+    const char *pack = player_settings_title_pack(&app->settings, "TEST95021");
+    assert((pack == NULL) == (strstr(app->settings_notice, "texture pack choice") != NULL));
+    return pack;
+}
+
+/* A pack inside a portable copy's folder moves with it (#6037). Failing before: settings.json kept the
+   full path, so the pack was lost with the first move. */
+static void test_texture_pack_portable(void) {
+    const char sep = nk_platform_path_separator();
+    char root[NK_MAX_PATH], here[NK_MAX_PATH], there[NK_MAX_PATH], path[NK_MAX_PATH];
+    char inside[NK_MAX_PATH], outside[NK_MAX_PATH], copy[NK_MAX_PATH], settings[NK_MAX_PATH];
+    char part[96];
+    test_content_uri_path(root, native_test_get_root(), "texpack-portable");
+    test_content_uri_path(here, root, "Nakagawa");
+    test_content_uri_path(there, root, "Moved");
+    test_content_uri_path(settings, root, "settings.json");
+    snprintf(part, sizeof(part), "packs%cMy HD pack", sep);
+    test_content_uri_path(inside, here, part);
+    /* Its name starts like the copy's folder and is not in it. */
+    test_content_uri_path(outside, root, "Nakagawa packs");
+    snprintf(part, sizeof(part), "data%ctexture-packs%cTEST95023", sep, sep);
+    test_content_uri_path(copy, here, part);
+    const char *const packs[] = {inside, outside, copy};
+    for (size_t i = 0; i < 3u; ++i) {
+        assert(nk_platform_mkdir_p(packs[i]));
+        test_content_uri_path(path, packs[i], "textures.ini");
+        write_text_file(path, "[options]\nversion = 1\nhash = quick\n");
+    }
+    PlayerApp *app = (PlayerApp *)calloc(1, sizeof(PlayerApp));
+    assert(app);
+    player_app_settings_init_default(&app->settings);
+    test_content_uri_path(app->settings_path, root, "settings.json");
+    nk_library_init(&app->library);
+    test_content_uri_path(app->library.library_path, root, "library.json");
+    {
+        static const char *const ids[] = {"TEST95021", "TEST95022", "TEST95023"};
+        for (size_t i = 0; i < 3u; ++i) {
+            NkGameEntry entry;
+            seed_entry(&entry, ids[i], "Synthetic Portable Title");
+            assert(nk_library_add_or_update(&app->library, &entry) == NK_OK);
+        }
+        player_app_sync_library(app);
+        player_test_set_portable_folder(here);
+        for (size_t i = 0; i < 3u; ++i)
+            assert(player_app_set_title_pack(app, player_app_find_game_by_disc_id(app, ids[i]), packs[i]));
+    }
+    /* In this session the paths are full ones; the file keeps the two inside relative. */
+    assert(strcmp(player_settings_title_pack(&app->settings, "TEST95021"), inside) == 0);
+    assert(player_app_save_settings(app, settings) == NK_OK);
+    {
+        char *saved = read_text_file(settings);
+        assert(saved && strstr(saved, "\"TEST95021\": \"packs/My HD pack\"") != NULL &&
+               strstr(saved, "\"TEST95023\": \"data/texture-packs/TEST95023\"") != NULL &&
+               strstr(saved, "\"TEST95022\": \"packs") == NULL &&
+               strstr(saved, "Nakagawa packs\"") != NULL);
+        free(saved);
+    }
+    /* The whole copy moves. The packs in it are found there, the one elsewhere where it was. */
+    assert(nk_rename_utf8(here, there) == 0);
+    player_test_set_portable_folder(there);
+    memset(app, 0, sizeof(*app));
+    assert(player_app_load_settings(app, settings) == NK_OK && app->settings.title_pack_count == 3);
+    snprintf(part, sizeof(part), "packs%cMy HD pack", sep);
+    test_content_uri_path(path, there, part);
+    PlayerTexturePackInfo info;
+    assert(strcmp(player_settings_title_pack(&app->settings, "TEST95021"), path) == 0 &&
+           player_texture_pack_inspect(path, "TEST95021", &info));
+    assert(strcmp(player_settings_title_pack(&app->settings, "TEST95022"), outside) == 0);
+    assert(player_texture_pack_inspect(player_settings_title_pack(&app->settings, "TEST95023"),
+                                       "TEST95023", &info));
+
+    /* An older version's full path is read as it is and saved relative from then on. The copy's folder
+       itself can be the pack. */
+    char escaped[NK_MAX_PATH * 2];
+    size_t at = 0u;
+    for (const char *c = path; *c; ++c) {
+        if (*c == '\\') escaped[at++] = '\\';
+        escaped[at++] = *c;
+    }
+    escaped[at] = '\0';
+    const char *pack = test_portable_pack_read(app, settings, escaped);
+    assert(pack && strcmp(pack, path) == 0);
+    assert(player_app_save_settings(app, settings) == NK_OK);
+    {
+        char *saved = read_text_file(settings);
+        assert(saved && strstr(saved, "\"TEST95021\": \"packs/My HD pack\"") != NULL);
+        free(saved);
+    }
+    pack = test_portable_pack_read(app, settings, ".");
+    assert(pack && strcmp(pack, there) == 0);
+#if !defined(_WIN32)
+    /* Chosen through a link from elsewhere: it is the same pack inside the copy. */
+    {
+        char link[NK_MAX_PATH];
+        test_content_uri_path(link, root, "link");
+        assert(symlink(path, link) == 0 && test_portable_pack_read(app, settings, link) != NULL);
+        assert(player_app_save_settings(app, settings) == NK_OK);
+        char *saved = read_text_file(settings);
+        assert(saved && strstr(saved, "\"TEST95021\": \"packs/My HD pack\"") != NULL);
+        free(saved);
+        assert(remove(link) == 0);
+    }
+#endif
+    /* A relative path that would leave the folder is not kept, */
+    static const char *const bad[] = {"..", "../Nakagawa packs", "packs/../../x", "packs//x", "./packs",
+                                      "packs/", "packs/."};
+    for (size_t i = 0; i < sizeof(bad) / sizeof(bad[0]); ++i)
+        assert(test_portable_pack_read(app, settings, bad[i]) == NULL);
+    /* nor any relative path in a copy that is not portable, */
+    player_test_set_portable_folder(NULL);
+    assert(test_portable_pack_read(app, settings, "packs/My HD pack") == NULL);
+    /* and what makes one is portable.txt beside its data folder. */
+    char data[NK_MAX_PATH], marker[NK_MAX_PATH];
+    test_content_uri_path(data, there, "data");
+    test_content_uri_path(marker, there, "portable.txt");
+    assert(nk_platform_set_app_data_dir_override(data));
+    assert(test_portable_pack_read(app, settings, "packs/My HD pack") == NULL);
+    write_text_file(marker, "");
+    pack = test_portable_pack_read(app, settings, "packs/My HD pack");
+    assert(pack && strcmp(pack, path) == 0);
+    assert(nk_platform_set_app_data_dir_override(NULL));
+    free(app);
+    assert(nk_platform_remove_tree(root, NULL));
+    printf("[PLAYER_STATE_TEST] a pack inside a portable copy moves with it PASSED\n");
+}
+#else
+static void test_texture_pack_portable(void) {
+    printf("[PLAYER_STATE_TEST] a pack inside a portable copy NOT_RUN: built without "
+           "NK_PLAYER_STATE_TEST_SEAMS\n");
+}
+#endif
 
 /* Failing before: there was no way to add a .zip. */
 static void test_texture_pack_zip(void) {
@@ -26805,16 +26949,45 @@ static void test_texture_pack_zip(void) {
 
     /* What a crash left in the inbox goes at the next start, */
     assert(player_texpack_zip_inbox(inbox, sizeof(inbox)));
-    test_content_uri_path(path, inbox, "pack.zip");
+    test_content_uri_path(path, inbox, PLAYER_STAGE_INBOX_COPY);
     write_text_file(path, "half a pack");
+    /* but a player's own files there stay (#6036). Failing before: every file in the folder went. */
+    char mine[NK_MAX_PATH], mine_bad[NK_MAX_PATH], writing[NK_MAX_PATH];
+    test_content_uri_path(writing, inbox, "." PLAYER_STAGE_INBOX_COPY ".tmp");
+    write_text_file(writing, "half a copy");
+    test_content_uri_path(mine, inbox, "mine.zip");
+    test_zip_write(mine, good, 3u, 0u);
+    test_content_uri_path(mine_bad, inbox, "mine too.zip");
+    write_text_file(mine_bad, "not a pack");
     {
         PlayerApp *next = (PlayerApp *)calloc(1, sizeof(PlayerApp));
         assert(next);
         player_app_init(next);
         free(next);
-        assert(!nk_platform_file_exists(path));
+        assert(!nk_platform_file_exists(path) && !nk_platform_file_exists(writing));
+        assert(nk_platform_file_exists(mine) && nk_platform_file_exists(mine_bad));
     }
-    /* and does not stop the next one. */
+    /* A pack picked in that folder is added like any other, and one that is refused stays too.
+       Failing before: the folder was emptied before the copy, so the picked file was gone. */
+    assert(nk_disc_file_identity(mine, NULL, digest, NULL, NULL));
+    assert(test_texpack_zip_add(app, mine, &error));
+    assert(nk_disc_file_identity(mine, NULL, copied, NULL, NULL) && strcmp(digest, copied) == 0 &&
+           nk_disc_file_identity(installed, NULL, copied, NULL, NULL) && strcmp(digest, copied) == 0);
+    test_texpack_zip_refused(app, mine_bad, "This file isn't a ZIP.");
+    assert(nk_platform_file_exists(mine_bad));
+    /* Only the copy's own name is Nakagawa's. A file of that name is refused and stays. */
+    write_text_file(path, "named like the copy");
+    {
+        const PlayerTexpackZipJob job = {.source = path, .disc_id = "TEST95011", .dest_dir = inbox,
+                                         .copy = test_texpack_zip_copy};
+        char copy[NK_MAX_PATH];
+        PlayerStageInbox *held;
+        assert(!player_texpack_zip_run(&job, copy, &held, &error) && !held && !copy[0]);
+        assert(strcmp(error.message, "This .zip has a file name that isn't safe to use.") == 0 &&
+               nk_platform_file_exists(path));
+    }
+    assert(remove(mine) == 0 && remove(mine_bad) == 0);
+    /* A crash's copy does not stop the next one. */
     write_text_file(path, "half a pack");
     /* Another pack takes the old one's place, also when a second Nakagawa starts meanwhile.
        Failing before: that start deleted the checked copy, and the card blamed the disk. */
@@ -34023,6 +34196,7 @@ int main(int argc, char **argv) {
     test_play_mode_upscale_settings();
     test_play_mode_texpack_settings();
     test_texture_pack_zip();
+    test_texture_pack_portable();
     test_texture_pack_path_rules();
     test_play_mode_texscale_settings();
     test_play_mode_depth_settings();

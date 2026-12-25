@@ -1717,6 +1717,7 @@ static void stage_format_sha256_hex(const uint8_t digest[32], char out_hex[65]) 
 typedef struct {
     const char *dir;
     bool fonts;
+    const char *copy;   /* only this file and its temporary one are swept: PLAYER_STAGE_INBOX_COPY */
 } StageImportSweep;
 
 /* The lock files an inbox can hold: a running copy's, and the window's that took the inbox. */
@@ -1726,13 +1727,22 @@ static bool stage_import_lock_name(const char *name) {
     return strcmp(name, ".import.lock") == 0 || strcmp(name, STAGE_INBOX_LOCK) == 0;
 }
 
+/* `name` is `copy`, or the ".<copy>.tmp" it is written as (stage_import_receipt_path). */
+static bool stage_import_copy_name(const char *name, const char *copy) {
+    const size_t len = strlen(copy);
+    return strcmp(name, copy) == 0 ||
+           (name[0] == '.' && strncmp(name + 1, copy, len) == 0 && strcmp(name + 1 + len, ".tmp") == 0);
+}
+
 static bool stage_import_sweep_entry(const char *name, bool is_dir, void *ctx) {
     const StageImportSweep *sweep = (const StageImportSweep *)ctx;
     size_t len = strlen(name);
     bool temp = name[0] == '.' && len > 5u && strcmp(name + len - 4, ".tmp") == 0;
-    /* An inbox (the fonts', a texture pack's) holds only unpublished copies, including a copy left by
+    /* The font inbox holds only unpublished copies, including a copy left by
      * a crash during font-cache import. The same lock guards consumption. */
-    if (!is_dir && (temp || (sweep->fonts && !stage_import_lock_name(name)))) {
+    const bool swept = sweep->copy ? stage_import_copy_name(name, sweep->copy)
+                                   : temp || (sweep->fonts && !stage_import_lock_name(name));
+    if (!is_dir && swept) {
         char path[NK_MAX_PATH];
         if (stage_title_join(path, sizeof(path), sweep->dir, name)) (void)nk_remove_utf8(path);
     }
@@ -1740,16 +1750,17 @@ static bool stage_import_sweep_entry(const char *name, bool is_dir, void *ctx) {
 }
 
 static bool stage_import_left_entry(const char *name, bool is_dir, void *ctx) {
-    if (!is_dir && !stage_import_lock_name(name)) *(bool *)ctx = true;
+    if (!is_dir && stage_import_copy_name(name, PLAYER_STAGE_INBOX_COPY)) *(bool *)ctx = true;
     return true;
 }
 
+/* Deletes the copy a crash left; false when it is still there or the folder can't be read. */
 static bool stage_inbox_empty(const char *dir) {
     char lock_path[NK_MAX_PATH];
     PlayerStageLock lock;
     if (!stage_title_join(lock_path, sizeof(lock_path), dir, ".import.lock") ||
         stage_lock_acquire(dir, lock_path, &lock) != 1) return false;
-    StageImportSweep sweep = { dir, true };
+    StageImportSweep sweep = { dir, false, PLAYER_STAGE_INBOX_COPY };
     bool left = false;
     bool ok = nk_platform_list_dir(dir, stage_import_sweep_entry, &sweep) &&
               nk_platform_list_dir(dir, stage_import_left_entry, &left);
@@ -1790,6 +1801,14 @@ bool player_stage_clear_inbox(const char *dir) {
     PlayerStageInbox *inbox = player_stage_take_inbox(dir, &in_use);
     player_stage_release_inbox(inbox);
     return inbox != NULL;
+}
+
+bool player_stage_is_inbox_copy(const char *dir, const char *path) {
+    char copy[NK_MAX_PATH], temp[NK_MAX_PATH];
+    return (stage_title_join(copy, sizeof(copy), dir, PLAYER_STAGE_INBOX_COPY) &&
+            player_stage_same_import_path(path, copy)) ||
+           (stage_title_join(temp, sizeof(temp), dir, "." PLAYER_STAGE_INBOX_COPY ".tmp") &&
+            player_stage_same_import_path(path, temp));
 }
 
 static bool stage_import_cancelled(const PlayerStageImportOptions *options) {
@@ -2083,7 +2102,7 @@ static bool stage_import_recover_locked(const char *dir, const char *library_pat
         !stage_title_join(expected, sizeof(expected), real_dir, STAGE_IMPORT_INCOMING) ||
         !nk_platform_real_path(incoming, real_incoming, sizeof(real_incoming)) ||
         nk_platform_compare_file_names(expected, real_incoming) != 0) return false;
-    StageImportSweep sweep = { incoming, false };
+    StageImportSweep sweep = { incoming, false, NULL };
     return nk_platform_list_dir(incoming, stage_import_sweep_entry, &sweep);
 }
 
@@ -2142,6 +2161,7 @@ bool player_stage_import_stream_verified(PlayerStageReadFn read_fn, void *read_c
     if (out_path && out_path_size) out_path[0] = '\0';
     if (out_sha256) out_sha256[0] = '\0';
     if (error && error_size) error[0] = '\0';
+    if (options && options->save_as) filename = options->save_as;
     if (!read_fn || !dest_dir || !*dest_dir || !options || options->max_bytes == 0 ||
         !stage_import_filename_safe(filename) || (options->keep_digest && options->consume) ||
         (options->lease && !options->keep_digest)) {
@@ -2195,7 +2215,7 @@ bool player_stage_import_stream_verified(PlayerStageReadFn read_fn, void *read_c
     }
     const char *receipt = lease ? pending : digest;
     /* Resolve pending receipts before sweeping their temporary names. */
-    StageImportSweep sweep = { dest_dir, options->consume != NULL };
+    StageImportSweep sweep = { dest_dir, options->consume != NULL, options->save_as };
     const char *failure = NULL;
     if (lease ? !stage_import_recover_locked(dest_dir, options->library_path)
               : !nk_platform_list_dir(dest_dir, stage_import_sweep_entry, &sweep)) {

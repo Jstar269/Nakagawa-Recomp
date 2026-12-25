@@ -2026,6 +2026,9 @@ extern void (*g_player_state_test_after_live_read)(PlayerApp *app);
 /* Test seam: the first move's step callback of a start whose caller sets none (a start
    through player_app_launch_game), so a test can change an old folder during the copy. */
 extern bool (*g_player_state_test_stick_move_step)(void *context, size_t done, size_t total);
+/* Test seam: the folder of a portable copy, whose packs settings.json keeps relative (#6037), in
+   place of the running program's; NULL turns it off. */
+void player_test_set_portable_folder(const char *folder);
 #endif
 
 #if defined(NK_SAVES_TEST_SEAMS)

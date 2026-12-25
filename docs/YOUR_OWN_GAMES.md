@@ -373,10 +373,12 @@ the page while it copies, and **Cancel** stops it.
 - **Remove texture pack** deletes Nakagawa's copy. The ZIP you picked is never changed or deleted. Removing the game
   from the library deletes the copy too, and the Remove page lists its size.
 - A pack isn't changed while a game runs: stop the game first. One that finishes copying then waits until you stop it.
+- Don't keep files of your own in the `imports` and `texture-packs` folders of Nakagawa's data folder, because Nakagawa
+  replaces and deletes files there.
 
 **From a folder.**
 
-1. Put the pack's folder anywhere on your PC.
+1. Put the pack's folder anywhere on your PC. In a portable copy, a pack inside the copy's own folder moves with it.
 2. On the game's page, open **Enhanced options** and choose **Texture pack folder**. Pick the folder that holds the
    `textures.ini`, the PNG files or the `textures.zip`. The row then shows the folder's name and how many textures
    it lists, and **Texture pack** turns on for that game.

@@ -238,11 +238,12 @@ void player_app_init(PlayerApp *app) {
     }
     {
         /* A texture pack's copy a crash left, up to 4 GB (#4081). One that another window makes,
-           checks or keeps until its game stops is that window's: the folder is taken then. */
+           checks or keeps until its game stops is that window's: the folder is taken then. Any
+           other file in the folder is the player's and stays (#6036). */
         char inbox[NK_MAX_PATH];
         if (player_texpack_zip_inbox(inbox, sizeof(inbox)) &&
             !player_stage_clear_inbox(inbox)) {
-            fprintf(stderr, "[PLAYER] The texture pack import folder was not emptied.\n");
+            fprintf(stderr, "[PLAYER] The texture pack import folder still holds an old copy.\n");
         }
     }
 
@@ -2118,16 +2119,121 @@ static const char *texpack_path_problem(const char *path) {
     return NULL;
 }
 
+/* ---- A portable copy's own folder (#6037) ----
+   A pack inside it is saved relative to it, with '/' between the parts, so that the choice moves with
+   the copy. In memory every path is a full one. */
+
+#ifdef NK_PLAYER_STATE_TEST_SEAMS
+static char s_test_portable_folder[NK_MAX_PATH];
+void player_test_set_portable_folder(const char *folder) {
+    snprintf(s_test_portable_folder, sizeof(s_test_portable_folder), "%s", folder ? folder : "");
+}
+#endif
+
+/* The folder that holds the program, portable.txt and `data`. False for a copy that is not portable.
+   Another Nakagawa started on a portable copy's data (--user-data-root) reads its choices too. */
+static bool texpack_portable_folder(char folder[NK_MAX_PATH]) {
+#ifdef NK_PLAYER_STATE_TEST_SEAMS
+    if (s_test_portable_folder[0]) {
+        memcpy(folder, s_test_portable_folder, sizeof(s_test_portable_folder));
+        return true;
+    }
+#endif
+    char marker[NK_MAX_PATH];
+    if (!nk_platform_resolve_app_data_dir(folder, NK_MAX_PATH)) return false;
+    const size_t length = nk_portable_folder_length(folder);
+    if (length == 0u || strcmp(folder + length + 1u, NK_PORTABLE_DATA_LEAF) != 0) return false;
+    folder[length] = '\0';
+    if (nk_portable_root_in_effect()) return true;
+    const int n = snprintf(marker, sizeof(marker), "%s%c%s", folder, nk_platform_path_separator(),
+                           NK_PORTABLE_MARKER);
+    return n > 0 && (size_t)n < sizeof(marker) && nk_platform_file_exists(marker);
+}
+
+static bool texpack_separator(char c) {
+    return c == '/' || (c == '\\' && nk_platform_path_separator() == '\\');
+}
+
+/* A path of plain names, so it can't leave the folder it is joined to; "." is that folder. */
+static bool texpack_relative_ok(const char *path) {
+    if (strcmp(path, ".") == 0) return true;
+    for (const char *part = path;;) {
+        const char *end = part;
+        while (*end && !texpack_separator(*end)) end++;
+        const size_t length = (size_t)(end - part);
+        if (length == 0u || (length == 1u && part[0] == '.') ||
+            (length == 2u && part[0] == '.' && part[1] == '.')) return false;
+        if (nk_platform_path_separator() == '\\' && memchr(part, ':', length)) return false;
+        if (!*end) return true;
+        part = end + 1;
+    }
+}
+
+/* What is left of `path` below `folder`, both full paths; false when it is not below it. */
+static bool texpack_path_below(const char *folder, const char *path, char out[NK_MAX_PATH]) {
+    char start[NK_MAX_PATH];
+    const size_t length = strlen(folder);
+    size_t end = strlen(path);
+    if (length == 0u || end < length || end >= sizeof(start)) return false;
+    memcpy(start, path, length);
+    start[length] = '\0';
+    if (nk_platform_compare_file_names(start, folder) != 0 ||
+        (path[length] && !texpack_separator(path[length]))) return false;
+    while (end > length && texpack_separator(path[end - 1u])) end--;
+    if (end == length) {
+        snprintf(out, NK_MAX_PATH, ".");
+        return true;
+    }
+    snprintf(out, NK_MAX_PATH, "%.*s", (int)(end - length - 1u), path + length + 1u);
+    if (!texpack_relative_ok(out)) return false;
+    for (char *c = out; *c; c++) {
+        if (texpack_separator(*c)) *c = '/';
+    }
+    return true;
+}
+
+/* What settings.json keeps for the pack at `path`. */
+static void texpack_path_to_saved(const char *path, char out[NK_MAX_PATH]) {
+    char folder[NK_MAX_PATH], real_folder[NK_MAX_PATH], real[NK_MAX_PATH];
+    if (texpack_portable_folder(folder) &&
+        (texpack_path_below(folder, path, out) ||
+         (nk_platform_real_path(folder, real_folder, sizeof(real_folder)) &&
+          nk_platform_real_path(path, real, sizeof(real)) &&
+          texpack_path_below(real_folder, real, out)))) return;
+    snprintf(out, NK_MAX_PATH, "%s", path);
+}
+
+/* The full path of a saved one. False for one that is no usable pack path (texpack_path_problem), such as
+   a relative one outside a portable copy. */
+static bool texpack_path_from_saved(const char *saved, char out[NK_MAX_PATH]) {
+    char folder[NK_MAX_PATH];
+    int n;
+    if (!saved) return false;
+    if (nk_platform_path_is_absolute(saved) || !texpack_relative_ok(saved) ||
+        !texpack_portable_folder(folder)) {
+        n = snprintf(out, NK_MAX_PATH, "%s", saved);
+    } else if (strcmp(saved, ".") == 0) {
+        n = snprintf(out, NK_MAX_PATH, "%s", folder);
+    } else {
+        n = snprintf(out, NK_MAX_PATH, "%s%c%s", folder, nk_platform_path_separator(), saved);
+        for (char *c = out + strlen(folder); n > 0 && n < NK_MAX_PATH && *c; c++) {
+            if (texpack_separator(*c)) *c = nk_platform_path_separator();
+        }
+    }
+    return n > 0 && n < NK_MAX_PATH && texpack_path_problem(out) == NULL;
+}
+
 /* Reads "texture_packs": {"<disc ID>": "<folder>"}. A member that is not a disc ID and a usable
-   folder (texpack_path_problem) is not kept; the return says how many, so the player is told. */
+   folder (texpack_path_from_saved) is not kept; the return says how many, so the player is told. */
 static int texture_packs_read(PlayerSettings *settings, const NkJsonNode *packs) {
     int dropped = 0;
     if (!packs || !nk_json_is_object(packs)) return 0;
     for (size_t i = 0; i < packs->u.obj.count; i++) {
         const NkJsonMember *member = &packs->u.obj.members[i];
         char key[PLAYER_DISC_ID_KEY_LEN];
-        const char *path = nk_json_get_string(member->val);
-        if (!member->key || !player_disc_id_key(member->key, key) || texpack_path_problem(path) ||
+        char path[NK_MAX_PATH];
+        if (!member->key || !player_disc_id_key(member->key, key) ||
+            !texpack_path_from_saved(nk_json_get_string(member->val), path) ||
             !title_pack_store(settings, key, path)) {
             dropped++;
         }
@@ -2198,7 +2304,9 @@ static void play_settings_write(FILE *f, const PlayerSettings *settings) {
     fprintf(f, "  \"texture_packs\": {");
     for (int i = 0; i < settings->title_pack_count; i++) {
         fprintf(f, "%s\"%s\": ", i ? ", " : "", settings->title_packs[i].key);
-        settings_write_json_string(f, settings->title_packs[i].path);
+        char saved[NK_MAX_PATH];
+        texpack_path_to_saved(settings->title_packs[i].path, saved);
+        settings_write_json_string(f, saved);
     }
     fprintf(f, "},\n");
     fprintf(f, "  \"font_note_hidden\": [");
@@ -4819,6 +4927,7 @@ static bool texpack_zip_copy_and_check(const PlayerTexpackZipJob *job, char copy
     const PlayerStageImportOptions options = {
         .max_bytes = UINT64_MAX,   /* the progress report bounds it, with its own sentence */
         .expected_bytes = -1,
+        .save_as = PLAYER_STAGE_INBOX_COPY,
         .cancelled = texpack_zip_copy_stopped,
         .progress = texpack_zip_copy_progress,
         .callback_ctx = &ctx,
@@ -4854,6 +4963,9 @@ bool player_texpack_zip_run(const PlayerTexpackZipJob *job, char copy_path[NK_MA
         return texpack_zip_refuse(error, NK_UI_STR(TEXPACK_ZIP_UNREADABLE), NULL);
     }
     if (texpack_zip_job_cancelled((void *)job)) return false;
+    /* The name of the copy itself: what lies there is deleted next, so it can't be the source. */
+    if (player_stage_is_inbox_copy(job->dest_dir, job->source))
+        return texpack_zip_refuse(error, NK_UI_STR(TEXPACK_ZIP_UNSAFE), NULL);
     /* Emptied too: a copy a crash left would keep its name taken. */
     bool in_use;
     *inbox = player_stage_take_inbox(job->dest_dir, &in_use);
