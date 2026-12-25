@@ -19530,6 +19530,9 @@ static void test_saves_removal_record_name_and_place(void) {
         assert(removed == (kind != 1u) && saves_test_removal_whole(&r) == (removed ? 0u : 2u));
         assert((s_recorded_moves.moves != 0u) == (kind != 1u));
         assert(s_recorded_moves.unrecorded == (kind == 2u ? s_recorded_moves.moves : 0u));
+        /* The try and the removal each say that they had none. */
+        assert(dev_log_count(r.s.app, "SVN04947: the saves are moved without a recovery record") ==
+               (kind == 2u ? 2u : 0u));
         assert(kind != 0u || (s_held_record.asked[RECORD_NAME] == 2u && s_held_record.asked[RECORD_END] == 2u));
         assert(saves_test_removal_hidden(&r, NULL, 0u) == 0u);
         assert(saves_test_entries_named(r.s.f.saves_root, ".nakagawa-save-swap") == 0u);
