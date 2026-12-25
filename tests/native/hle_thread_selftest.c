@@ -1166,6 +1166,8 @@ static int s_umd_io_synthetic_enabled;
 static const uint32_t s_pgd_fixture_lba = 47u;
 static uint8_t s_pgd_fixture[0x90 + 80];
 static uint32_t s_pgd_size = sizeof(s_pgd_fixture);
+/* Where the PGD starts in that member (#5928); the bytes before it are the disc's pattern. */
+static uint32_t s_pgd_shift;
 /* A read of the PGD member at or past this offset fails as a host I/O error (#4939); none does
  * while it is UINT32_MAX. */
 static uint32_t s_pgd_fail_offset = UINT32_MAX;
@@ -1280,8 +1282,8 @@ int iso_lookup(const char *guest_path, uint32_t *out_lba, uint32_t *out_size) {
             "disc0:/PSP_GAME/SYSDIR",
             "disc0:/UMD_DATA.BIN",
         };
-        /* The production lookup drops any device prefix (iso_normalize_path), so an ms0: name
-         * that is also on the disc finds the disc row; the alias mode models that. */
+        /* The alias mode answers an ms0: name with the disc row, which the production lookup never
+         * does (iso_normalize_path), to show that the caller doesn't ask for one. */
         if (s_umd_io_ms0_alias_enabled && strcmp(guest_path, "ms0:/UMD_DATA.BIN") == 0)
             guest_path = "disc0:/UMD_DATA.BIN";
         for (uint32_t i = 0; i < sizeof(paths) / sizeof(paths[0]); i++) {
@@ -1301,6 +1303,14 @@ int iso_lookup(const char *guest_path, uint32_t *out_lba, uint32_t *out_size) {
     (void)guest_path; (void)out_lba; (void)out_size;
     return -1;
 }
+/* The synthetic disc's folders: its root and one folder in "disc0:/FOLDERS", which iso_list
+ * reports too. As the disc reader's, the answer covers a slash at the end. */
+int iso_is_folder(const char *guest_path) {
+    return s_umd_io_synthetic_enabled && guest_path &&
+           (strcmp(guest_path, "disc0:/") == 0 ||
+            strcmp(guest_path, "disc0:/FOLDERS/FOLDER") == 0 ||
+            strcmp(guest_path, "disc0:/FOLDERS/FOLDER/") == 0);
+}
 /* The umd-io test's synthetic disc, served only while that test enables it: 64 sectors, with
  * the ISO 9660 primary volume descriptor header at the start of sector 16 and every other byte
  * a function of its sector and offset, so a read from the wrong sector is visible. */
@@ -1317,8 +1327,9 @@ static atomic_uint s_umd_synthetic_reads;   /* reads of the synthetic disc */
 static uint8_t umd_synthetic_byte(uint64_t position) {
     static const uint8_t pvd[8] = {0x01u, 'C', 'D', '0', '0', '1', 0x01u, 0x00u};
     const uint64_t sector = position / 2048u, offset = position % 2048u;
-    if (sector == s_pgd_fixture_lba && offset < sizeof(s_pgd_fixture))
-        return s_pgd_fixture[offset];
+    if (sector == s_pgd_fixture_lba && offset >= s_pgd_shift &&
+        offset - s_pgd_shift < sizeof(s_pgd_fixture))
+        return s_pgd_fixture[offset - s_pgd_shift];
     if (sector == s_edata_fixture_lba && offset < sizeof(s_edata_fixture))
         return s_edata_fixture[offset];
     if (sector == 16u && offset < sizeof(pvd)) return pvd[offset];
@@ -1368,6 +1379,15 @@ int iso_list(const char *guest_path, uint32_t index, IsoDirEntry *out) {
         (strcmp(guest_path, "disc0:/") == 0 ||
          strcmp(guest_path, "disc0:/PSP_GAME") == 0))
         return 0;
+    if (s_umd_io_synthetic_enabled && guest_path && strcmp(guest_path, "disc0:/FOLDERS") == 0) {
+        if (index > 0u) return 0;
+        memset(out, 0, sizeof(*out));
+        strcpy(out->name, "FOLDER");
+        out->lba = 0x2345u;
+        out->size = 2048u;
+        out->is_dir = 1;
+        return 1;
+    }
     if (guest_path && strcmp(guest_path, "disc0:/data/menu/text") == 0) {
         if (index > 0u) return 0;
         memset(out, 0, sizeof(*out));
@@ -6417,6 +6437,41 @@ static void test_io_ioctl_pgd(void) {
         expect(!ms_cell_fd_call(MS_CELL_READ, fd, MS_CELL_BACK, 1), "PGD logical EOF");
         (void)ms_cell_fd_call(MS_CELL_CLOSE, fd, 0, 0);
     }
+    /* #5928: the start set with 0x04100002, by pointer (4 bytes) or as the value itself, is where
+     * the setup reads the header, and the data counts from it. */
+    s_pgd_shift = 0x123u;
+    s_pgd_size = s_pgd_shift + (uint32_t)sizeof(s_pgd_fixture);
+    expect(pgd_fixture_make(&ctx, 1, 32, key), "PGD start: the fixture is made");
+    for (int by_value = 0; by_value < 2; by_value++) {
+        fd = pgd_open_fixture();
+        MEM_W32(MS_CELL_IOCTL_OUT, s_pgd_shift);
+        expect(ms_cell_ioctl(fd, 0x04100002u, by_value ? s_pgd_shift : MS_CELL_IOCTL_OUT,
+                             by_value ? 0u : 4u, 0u, 0u) == 0u &&
+                   pgd_setup_call(fd, MS_CELL_IOCTL_IN, 16) == 0u,
+               "PGD start: a setup finds the header at the start the game set");
+        int same = ms_cell_seek64(fd, 29, 0, &high) == 29 &&
+                   ms_cell_fd_call(MS_CELL_READ, fd, MS_CELL_BACK, 64) == 40;
+        for (unsigned i = 0; i < 40; i++)
+            if (MEM_R8(MS_CELL_BACK + i) != (29 + i) * 3 + 7) same = 0;
+        expect(same, "PGD start: the data is read from the same start");
+        (void)ms_cell_fd_call(MS_CELL_CLOSE, fd, 0, 0);
+    }
+    static const uint32_t bad_starts[] = {0u, 0x122u, 0x123u + 80u, 0x123u + 81u, UINT32_MAX};
+    for (unsigned i = 0; i < sizeof(bad_starts) / sizeof(bad_starts[0]); i++) {
+        fd = pgd_open_fixture();
+        MEM_W32(MS_CELL_IOCTL_OUT, bad_starts[i]);
+        expect(ms_cell_ioctl(fd, 0x04100002u, MS_CELL_IOCTL_OUT, 4u, 0u, 0u) == 0u &&
+                   pgd_setup_call(fd, MS_CELL_IOCTL_IN, 16) == invalid,
+               "PGD start: a start without a header, or outside the file, fails the setup");
+        /* The failed setup put the start back to 0, so the next one finds a header there. */
+        s_pgd_shift = 0u;
+        expect(pgd_setup_call(fd, MS_CELL_IOCTL_IN, 16) == 0u,
+               "PGD start: a failed setup puts the start back to 0");
+        s_pgd_shift = 0x123u;
+        (void)ms_cell_fd_call(MS_CELL_CLOSE, fd, 0, 0);
+    }
+    s_pgd_shift = 0u;
+    s_pgd_size = sizeof(s_pgd_fixture);
     fd = ms_cell_path_call(MS_CELL_OPEN, "ms0:/PGDTEST.BIN", 0x0603u);
     expect(fd >= 3 && fd < 64, "PGD host refusal fixture opens");
     fd_guest_copy(MS_CELL_BACK, s_pgd_fixture, sizeof(s_pgd_fixture));
@@ -6746,6 +6801,52 @@ finish:
     sr_pgd_test_use_keys(NULL);
     nk_keystore_free(other);
     nk_keystore_free(ks);
+    s_umd_io_synthetic_enabled = 0;
+}
+
+/* #5890: sceIoGetstat finds a folder on the disc, with and without a slash at the end, and the
+ * disc's root, and reports for it what sceIoDread reports for the same folder. */
+static void test_io_getstat_disc_folder(void) {
+    static const char *const folders[] = {
+        "disc0:/FOLDERS/FOLDER", "disc0:/FOLDERS/FOLDER/", "disc0:/",
+    };
+    static const uint32_t entry = MS_CELL_IOCTL_IN + 0x100u;
+    CpuState cpu;
+    sr_hle_init();
+    sr_hle_test_register_iofilemgr();
+    s_umd_io_synthetic_enabled = 1;
+    fd_guest_copy(MS_CELL_PATH, "disc0:/FOLDERS", sizeof("disc0:/FOLDERS"));
+    memset(&cpu, 0, sizeof(cpu));
+    cpu.r[4] = MS_CELL_PATH;
+    const uint32_t list = sr_hle_test_io_dopen(&cpu);
+    memset(&cpu, 0, sizeof(cpu));
+    cpu.r[4] = list;
+    cpu.r[5] = entry;
+    expect(list < 64u && sr_hle_test_io_dread(&cpu) == 1u, "sceIoDread lists the disc folder");
+    memset(&cpu, 0, sizeof(cpu));
+    cpu.r[4] = list;
+    (void)sr_hle_test_io_dclose(&cpu);
+    for (unsigned i = 0; i < sizeof(folders) / sizeof(folders[0]); i++) {
+        for (uint32_t b = 0; b < 0x60u; b++) MEM_W8(MS_CELL_STAT + b, 0xccu);
+        const uint32_t rc = ms_cell_path_call(MS_CELL_GETSTAT, folders[i], MS_CELL_STAT);
+        expect(rc == 0u && (MEM_R32(MS_CELL_STAT) & 0xf000u) == 0x1000u &&
+                   MEM_R32(MS_CELL_STAT + 4u) == 0x10u,
+               "sceIoGetstat says that a disc folder is a folder");
+        int same = 1;
+        for (uint32_t b = 0; b < 0x58u; b++)
+            if (MEM_R8(MS_CELL_STAT + b) != MEM_R8(entry + b)) same = 0;
+        expect(same && MEM_R32(MS_CELL_STAT + 0x58u) == 0xccccccccu,
+               "a disc folder's stat is sceIoDread's, and nothing after it is written");
+    }
+    expect(ms_cell_path_call(MS_CELL_GETSTAT, "disc0:/UMD_DATA.BIN", MS_CELL_STAT) == 0u &&
+               (MEM_R32(MS_CELL_STAT) & 0xf000u) == 0x2000u &&
+               MEM_R32(MS_CELL_STAT + 8u) == 2048u,
+           "sceIoGetstat still reports a disc file as a file");
+    expect(ms_cell_path_call(MS_CELL_GETSTAT, "disc0:/FOLDERS/NONE", MS_CELL_STAT) == 0x80010002u &&
+               ms_cell_path_call(MS_CELL_GETSTAT, "disc0:", MS_CELL_STAT) == 0x80010002u &&
+               ms_cell_path_call(MS_CELL_GETSTAT, "ms0:/FOLDERS/FOLDER", MS_CELL_STAT) ==
+                   0x80010002u,
+           "a name that is not there, and the same name on the Memory Stick, stay 0x80010002");
     s_umd_io_synthetic_enabled = 0;
 }
 
@@ -8291,6 +8392,7 @@ static void test_fd_namespace(void) {
     test_loadstate_replay_writes_nothing();
     test_io_assign_through_syscall();
     test_io_memory_stick_cells_through_syscall();
+    test_io_getstat_disc_folder();
     test_io_ioctl_disc0_seek_range_and_position();
     test_io_split_file_of_a_disc_image();
     test_io_ioctl_pgd();
@@ -32545,7 +32647,6 @@ static void test_archive_mode_preserves_loose_routes(void) {
     int archive_ready = 0;
     uint32_t loose_stat = UINT32_MAX;
     uint32_t archive_stat = UINT32_MAX;
-    uint32_t loose_size = 0;
     uint32_t archive_size = 0;
     uint32_t loose_dopen = UINT32_MAX;
     uint32_t archive_dopen = UINT32_MAX;
@@ -32567,7 +32668,7 @@ static void test_archive_mode_preserves_loose_routes(void) {
             expect(hle_archive_route_file_matches("host0:data/menu/loose.to",
                                                   "primary-route"),
                    "the primary extracted tree wins the migration-root duplicate in loose mode");
-            loose_stat = hle_archive_route_stat_result(paths[0], &loose_size);
+            loose_stat = hle_archive_route_stat_result(paths[0], NULL);
             loose_dopen = hle_archive_route_dopen_result("ms0:/PSP/SAVEDATA");
         }
     }
@@ -32595,7 +32696,7 @@ static void test_archive_mode_preserves_loose_routes(void) {
             expect(hle_archive_route_file_matches("host0:data/menu/archived.to",
                                                   "loose-over-archive-route"),
                    "a loose sibling file wins a matching mounted archive member");
-            archive_stat = hle_archive_route_stat_result(paths[0], &archive_size);
+            archive_stat = hle_archive_route_stat_result(paths[0], NULL);
             archive_dopen = hle_archive_route_dopen_result("ms0:/PSP/SAVEDATA");
         }
     }
@@ -32609,7 +32710,11 @@ static void test_archive_mode_preserves_loose_routes(void) {
         for (size_t i = 0; i < path_count; i++) {
             if (loose_results[i] == 0u) loose_mask |= 1u << i;
             if (archive_results[i] == 0u) archive_mask |= 1u << i;
-            expected_mask |= 1u << i;
+            /* The unpacked tree's PSP/SAVEDATA file is the disc's: neither Memory Stick name of it
+             * finds it (#5928), and the disc's own name (the last path) does. */
+            if (!strstr(paths[i], "ms0:")) expected_mask |= 1u << i;
+            else expect(loose_results[i] == 0x80010002u,
+                        "a Memory Stick name never opens an unpacked disc file");
             expect(loose_results[i] == archive_results[i],
                    "loose and archive modes return the same guest result code");
         }
@@ -32618,12 +32723,13 @@ static void test_archive_mode_preserves_loose_routes(void) {
         expect(loose_mask == expected_mask && archive_mask == expected_mask,
                "the shared synthetic route set is resolvable in both modes");
 
-        expect(loose_stat == archive_stat && loose_stat == 0u,
-               "the save-data path has the same stat result in both modes");
-        expect(loose_size == archive_size && loose_size == strlen("savedata-route"),
-               "the save-data path reports the same synthetic size in both modes");
-        expect(loose_dopen == archive_dopen && loose_dopen == 0u,
-               "the save-data directory has the same result in both modes");
+        expect(loose_stat == archive_stat && loose_stat == 0x80010002u,
+               "the save-data path on the Memory Stick has no stat in either mode");
+        expect(hle_archive_route_stat_result(paths[4], &archive_size) == 0u &&
+                   archive_size == strlen("savedata-route"),
+               "the disc's own name of that file has its stat and size");
+        expect(loose_dopen == archive_dopen && loose_dopen == 0x80010014u,
+               "the save-data directory on the Memory Stick is not the disc's in either mode");
         expect(hle_archive_route_open_result("ms0:/data/menu/archive-only.to") ==
                    0x80010002u,
                "archive members still do not shadow the Memory Stick namespace");
@@ -32890,6 +32996,34 @@ static void test_extracted_data_prepares_before_guest_and_lookup_never_builds(vo
     cpu.r[4] = dir_fd;
     expect(sr_hle_test_io_dclose(&cpu) == 0u,
            "the full disc0 indexed directory descriptor closes cleanly");
+
+    /* #5928: the unpacked files are the disc's. The Memory Stick's name of one is not found, and
+     * its folder isn't listed, also through a path that takes its device from the current one. */
+    uint32_t stat_size = 0u;
+    expect(hle_archive_route_open_result("disc0:/data/menu/text/common.to") == 0u &&
+               hle_archive_route_stat_result("disc0:/data/menu/text/common.to", &stat_size) == 0u &&
+               stat_size == 6u,
+           "the disc's name of an unpacked file opens and has a stat");
+    static const char *const devices[] = {"ms0:", "fatms0:", "MS0:", ""};
+    for (unsigned i = 0; i < sizeof(devices) / sizeof(devices[0]); i++) {
+        char file[64], folder[64];
+        snprintf(file, sizeof(file), "%s/data/menu/text/common.to", devices[i]);
+        snprintf(folder, sizeof(folder), "%s/data/menu/text", devices[i]);
+        if (!devices[i][0]) {
+            hle_archive_set_path(&cpu, dir_path_addr, "ms0:/");
+            expect(sr_hle_test_io_chdir(&cpu) == 0u, "the current folder is on the Memory Stick");
+        }
+        expect(hle_archive_route_open_result(file) == 0x80010002u &&
+                   hle_archive_route_stat_result(file, NULL) == 0x80010002u,
+               "a missing Memory Stick file is not found, though the disc has one of that name");
+        expect(hle_archive_route_dopen_result(folder) == 0x80010014u,
+               "a missing Memory Stick folder doesn't list the disc's files");
+    }
+    hle_archive_set_path(&cpu, dir_path_addr, "disc0:/");
+    expect(sr_hle_test_io_chdir(&cpu) == 0u &&
+               hle_archive_route_open_result("/data/menu/text/common.to") == 0u &&
+               hle_archive_route_open_result("data/menu/text/common.to") == 0u,
+           "with the current folder on the disc, a path without a device finds the disc's file");
     hle_test_setenv("SR_FSDIR", old_fs ? old_fs : NULL);
     rmdir(HLE_BUILD_ROOT "/hle_dopen_vfs_fs");
     free(old_fs);

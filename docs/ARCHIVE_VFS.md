@@ -24,9 +24,11 @@ consulting the archive index. A directory listing merges loose children first,
 then archive children, using the existing first-source-wins VFS merge rule.
 This makes a user override win for both `sceIoOpen` and `sceIoDread` without
 inventing a path alias. Archive lookup is limited to `disc0:`/`umd:` and
-unqualified relative keys; it never shadows `ms0:`/`fatms0:` storage. A
-malformed archive aborts preparation; a missing member is not an error. The
-provider never creates, writes, or repacks files.
+unqualified relative keys; it never shadows `ms0:`/`fatms0:` storage. Nor do the
+loose and unpacked files: a missing `ms0:` name is not found, in opens, stats and
+folder lists, even when the disc has that name. A malformed archive aborts
+preparation; a missing member is not an error. The provider never creates,
+writes, or repacks files.
 
 ## Read path and cache
 

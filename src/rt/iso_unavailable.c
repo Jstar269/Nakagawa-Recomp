@@ -42,6 +42,11 @@ int iso_lookup(const char *guest_path, uint32_t *out_lba, uint32_t *out_size) {
     return -1;
 }
 
+int iso_is_folder(const char *guest_path) {
+    warn_public_safe_iso("iso_is_folder", guest_path);
+    return 0;
+}
+
 int iso_read(uint32_t lba, uint32_t offset, void *dst, uint32_t bytes) {
     (void)lba;
     (void)offset;

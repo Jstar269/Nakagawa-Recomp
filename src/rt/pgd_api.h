@@ -31,7 +31,8 @@ typedef int (*SrPgdReadAt)(void *source, uint32_t offset, uint8_t *dst, uint32_t
 int sr_pgd_selftest(void);
 int sr_pgd_keys_available(void);
 const char *sr_pgd_keys_path(void);
-SrPgd *sr_pgd_open(const uint8_t header[0x90], const uint8_t vkey[16],
+/* header is the 0x90 bytes at byte `start` of the stored file; its data offset counts from there. */
+SrPgd *sr_pgd_open(const uint8_t header[0x90], const uint8_t vkey[16], uint32_t start,
                    uint32_t member_size, SrPgdError *error);
 /* 1 when the first eight bytes are the PSP-EDAT magic "\0PSPEDAT". */
 int sr_pgd_is_edata(const uint8_t *head, size_t len);

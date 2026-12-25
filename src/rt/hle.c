@@ -3754,7 +3754,13 @@ static void io_cwd_release_thread(uint32_t thread_uid) {
     }
 }
 
-/* PSP relative file-manager paths resolve against the calling thread's CWD.
+/* PSP relative file-manager paths resolve against the calling thread's CWD. A path that starts
+ * with a slash and names no device is taken to be on the CWD's device, so it never reaches another
+ * device's file of that name (#5928). A PSP does that for sceIoChdir (PSPAutotests io/cwd: from
+ * ms0:, "/PSP/./GAME" goes to ms0:/PSP/GAME), but not for sceIoOpen and sceIoGetstat: with the CWD
+ * on ms0:, "/FOLDER/A.TXT" gave 0x80010002 on a PSP-3000 although the file exists (#5619), and
+ * here it is still found. With the CWD on the disc, and for every other call, it is unmeasured.
+ * Without a CWD that names a device the path is passed on as it is.
  * Device-qualified paths keep their explicit device and never pass through the
  * host filesystem before the existing contained VFS validates them. A resolved path
  * on a device the game unassigned is NO_SUCH_DEVICE (hle_io_assign_path_check). */
@@ -3763,9 +3769,13 @@ uint32_t io_guest_path(uint32_t guest_addr, char *out, size_t capacity) {
     if (!out || capacity == 0u || !guest_cstr(guest_addr, input, (int)sizeof(input)))
         return 0x80010016u;
     if (strchr(input, ':') || input[0] == '/' || input[0] == '\\') {
-        size_t len = strlen(input);
-        if (len >= capacity) return 0x80010024u;
-        memcpy(out, input, len + 1u);
+        size_t len = strlen(input), device = 0u;
+        const IoCwd *at = strchr(input, ':') ? NULL : io_cwd_find(sched_current_uid(), 0);
+        const char *colon = at ? strchr(at->path, ':') : NULL;
+        if (colon) device = (size_t)(colon - at->path) + 1u;
+        if (device + len >= capacity) return 0x80010024u;
+        if (device) memcpy(out, at->path, device);
+        memcpy(out + device, input, len + 1u);
         return hle_io_assign_path_check(out);
     }
     IoCwd *cwd = io_cwd_find(sched_current_uid(), 1);
