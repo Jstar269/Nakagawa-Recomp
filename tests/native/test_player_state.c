@@ -897,23 +897,65 @@ static void copy_executable_file(const char *source_path,
     assert(fclose(source) == 0);
 }
 
-/* This run's own scratch folder, made on first use and removed at the end: two runs at once in
-   one checkout shared fixed names, and one of them could fail (#5852). It is below
-   NK_TEST_SCRATCH_DIR, which CMake points into its binary tree so that an out-of-source build
-   never depends on <source>/build existing, else below SR_SELFTEST_BUILD_ROOT. */
+/* This run's own scratch folder, made on first use: two runs at once in one checkout shared fixed
+   names below build/ and broke each other. It is below NK_TEST_SCRATCH_DIR, which CMake points
+   into its binary tree so that an out-of-source build never depends on <source>/build existing,
+   else below SR_SELFTEST_BUILD_ROOT. The create is exclusive, so a folder this run did not make is
+   never used or removed. main() removes it when the run passed; a run that stops anywhere keeps it
+   and names it. */
 static char s_run_scratch[NK_MAX_PATH - 64];
-static void remove_run_scratch(void) {
-    (void)nk_platform_remove_tree(s_run_scratch, NULL);
+static bool s_run_passed = false;
+
+/* Also called while a failed assertion aborts, so it only writes: nothing here allocates. */
+static void name_kept_folder(const char *path) {
+    static const char kept[] = "[PLAYER_STATE_TEST] this run's files are kept in ";
+    if (!path[0]) return;
+#if defined(_WIN32) || defined(_WIN64)
+    (void)_write(2, kept, (unsigned)(sizeof(kept) - 1u));
+    (void)_write(2, path, (unsigned)strlen(path));
+    (void)_write(2, "\n", 1u);
+#else
+    ssize_t written = write(STDERR_FILENO, kept, sizeof(kept) - 1u);
+    written = write(STDERR_FILENO, path, strlen(path));
+    written = write(STDERR_FILENO, "\n", 1u);
+    (void)written;
+#endif
 }
+
+/* A failed assertion: the temporary root stays too, because abort() runs no atexit cleanup. The
+   default action ends the program as before once this returns. */
+static void name_kept_folders_on_abort(int signal_number) {
+    (void)signal_number;
+    name_kept_folder(native_test_get_root());
+    name_kept_folder(s_run_scratch);
+}
+
+static void finish_run_scratch(void) {
+    if (!s_run_scratch[0]) return;
+    if (!s_run_passed) {
+        name_kept_folder(s_run_scratch);
+    } else if (!nk_platform_remove_tree(s_run_scratch, NULL)) {
+        fprintf(stderr, "[PLAYER_STATE_TEST] could not remove this run's folder %s\n", s_run_scratch);
+    }
+}
+
 static const char *run_scratch_root(void) {
     if (!s_run_scratch[0]) {
         const char *base = getenv("NK_TEST_SCRATCH_DIR");
+        char path[sizeof(s_run_scratch)];
+        int made = 1;
         if (base == NULL || base[0] == '\0') base = SR_SELFTEST_BUILD_ROOT;
-        int n = snprintf(s_run_scratch, sizeof(s_run_scratch), "%s/player-state-%lu", base,
-                         nk_platform_process_id());
-        assert(n > 0 && (size_t)n < sizeof(s_run_scratch));
-        assert(nk_platform_mkdir_p(s_run_scratch));
-        assert(atexit(remove_run_scratch) == 0);
+        assert(nk_platform_mkdir_p(base));
+        /* A run that was stopped may have left a folder with this process's number. */
+        for (unsigned attempt = 0; attempt < 1000u && made == 1; ++attempt) {
+            int n = snprintf(path, sizeof(path), "%s/player-state-%lu-%u", base,
+                             nk_platform_process_id(), attempt);
+            assert(n > 0 && (size_t)n < sizeof(path));
+            made = nk_platform_mkdir_exclusive_private(path);
+        }
+        assert(made == 0);
+        memcpy(s_run_scratch, path, sizeof(path));
+        assert(atexit(finish_run_scratch) == 0);
     }
     return s_run_scratch;
 }
@@ -956,6 +998,9 @@ static bool can_hide_build_tools(const char *what) {
     if (!hidden) note_case_left_out(what, "NK_PLAYER_STATE_TEST_SEAMS to hide the PC's own build tools");
     return hidden;
 }
+
+/* Defined with its counter further down; cases above it name what they leave out as well. */
+static void note_case_not_run(const char *what);
 
 /* #4854: the fixture packages hold placeholder bytes ("fixture"), not a program. Windows answers
    each one passed to CreateProcessW with an "Unsupported 16-Bit Application" dialog that blocks
@@ -4032,7 +4077,7 @@ static void test_settings_file_that_could_not_be_read_is_kept(void) {
 #else
     if (geteuid() == 0) {
         /* root opens a file whatever its mode: nothing here can refuse the read. */
-        printf("[PLAYER_STATE_TEST] a settings file that could not be read is kept SKIP (root)\n");
+        note_case_not_run("a settings file that could not be read is kept: root reads any file");
         remove(path);
         free(held);
         free(app);
@@ -8281,7 +8326,7 @@ static void test_android_inbox_results_hold_only_while_read(void) {
     for (size_t i = 0; i < sizeof(held_paths) / sizeof(held_paths[0]); ++i) {
         AndroidInboxHold hold;
         if (!android_inbox_hold(held_paths[i], &hold)) {
-            puts("[PLAYER_STATE_TEST] Android inbox unreadable file NOT_RUN: this host reads any file");
+            note_case_not_run("Android inbox unreadable file: this host reads any file");
             break;
         }
         NkAndroidInboxReport held;
@@ -8357,7 +8402,7 @@ static void test_android_inbox_results_hold_only_while_read(void) {
     for (size_t i = 0; i < sizeof(held_paths) / sizeof(held_paths[0]); ++i) {
         AndroidInboxHold hold;
         if (!android_inbox_hold(held_paths[i], &hold)) {
-            puts("[PLAYER_STATE_TEST] Android inbox reused result, unreadable file NOT_RUN: this host reads any file");
+            note_case_not_run("Android inbox reused result, unreadable file: this host reads any file");
             break;
         }
         int calls = 0;
@@ -8388,7 +8433,7 @@ static void test_android_inbox_results_hold_only_while_read(void) {
         AndroidInboxHold hold;
         write_text_file(unread[i], "{}");
         if (!android_inbox_hold(unread[i], &hold)) {
-            puts("[PLAYER_STATE_TEST] Android inbox unread file NOT_RUN: this host reads any file");
+            note_case_not_run("Android inbox unread file: this host reads any file");
             assert(nk_remove_utf8(unread[i]) == 0);
             break;
         }
@@ -8433,7 +8478,7 @@ static void test_android_inbox_results_hold_only_while_read(void) {
             assert(report.doubt == NK_ANDROID_INBOX_DOUBT_READ);
             android_inbox_release(&hold);
         } else {
-            puts("[PLAYER_STATE_TEST] Android inbox unreadable library file NOT_RUN: this host reads any file");
+            note_case_not_run("Android inbox unreadable library file: this host reads any file");
         }
     }
     android_inbox_library(root, "held");
@@ -8696,7 +8741,7 @@ static void test_android_exported_file_gets_past_unusable_folders(void) {
         snprintf(path, sizeof(path), "%s/%s/left", inbox, left.name);
         assert(chmod(path, 0700) == 0);
     } else {
-        puts("[PLAYER_STATE_TEST] SKIP: a folder without permissions, because root may use every folder");
+        note_case_not_run("a folder without permissions: root may use every folder");
     }
 #endif
     puts("[PLAYER_STATE_TEST] An exported file gets past folders the app may not use PASS");
@@ -14444,7 +14489,8 @@ static void test_android_export_outcome(void) {
 /* Set when test_package_build_lifecycle skips its package rebuild steps (Android only). */
 static bool s_package_rebuild_skipped = false;
 
-/* Cases this host could not run (a junction cmd could not make, a git that does not answer): each
+/* Cases this host could not run (a junction cmd could not make, a git that does not answer, a
+   refused file or folder when the run is root's, whom no permission stops): each
    prints a NOT_RUN line naming itself, and the run then ends in exit 77 rather than ALL PASSED,
    so a case that did not run is never counted as a pass. */
 static int s_cases_not_run = 0;
@@ -15709,7 +15755,7 @@ static void test_tree_tally_keeps_what_it_can_read(void) {
 #endif
     }
     if (!rolled_back)
-        printf("SKIP: this host lists a mode-0 folder (superuser), so a failed walk is not made\n");
+        note_case_not_run("a tally walk that fails: this host lists a mode-0 folder (superuser)");
 
     nk_platform_tree_tally_files(&tally, tally_test_sum, &counted);
     assert(counted == kept_bytes);
@@ -16487,6 +16533,8 @@ static void test_saves_backup_refuses_what_it_cannot_hold(void) {
         assert(saves_test_has_text(data_bin, "linked bytes"));
         assert(fchmod(locked_fd, 0700) == 0);
         assert(close(locked_fd) == 0);
+    } else {
+        note_case_not_run("a backup of a folder that cannot be listed: root lists every folder");
     }
 #endif
     remove(app->library.library_path);
@@ -16992,7 +17040,7 @@ static void test_saves_on_a_ready_shared_stick(void) {
         assert(player_app_list_save_backups(app, 0, list, 16u, &total) == 0u && total == 0u);
         assert(stick_test_has_text(s.paths.stick, relative, "own old"));
     } else {
-        puts("[PLAYER_STATE_TEST] SKIP lock refused by a read-only saves folder: running as root");
+        note_case_not_run("lock refused by a read-only saves folder: running as root");
     }
 #endif
 
@@ -22107,8 +22155,8 @@ static void test_psn_package_imports_as_its_iso(void) {
                 assert(false);
             }
         } else {
-            printf("[PLAYER_STATE_TEST] SKIP access denied: this user reads a file it has no "
-                   "permission for\n");
+            note_case_not_run("a package that may not be read: this user reads a file it has no "
+                              "permission for");
         }
 #if defined(_WIN32) || defined(_WIN64)
         /* No descriptor list at all: everyone may again. */
@@ -34687,7 +34735,7 @@ static void test_fonts_disc_action(const char *updater_iso) {
     puts("Player disc font action PASS");
 }
 
-int main(int argc, char **argv) {
+static int run_player_state_test(int argc, char **argv) {
     /* As the player does: a route test passes folders the PC's code page can't hold (#5618). */
     (void)nk_platform_init_utf8_main(&argc, &argv);
     /* The build tools lookups see only what a test puts on PATH or names in MSYS_PATH, never
@@ -34917,7 +34965,7 @@ int main(int argc, char **argv) {
 #else
         note_case_left_out("an Android build is added only after a yes", "NK_PLAYER_STATE_TEST_SEAMS");
 #endif
-        return 0;
+        return s_cases_not_run > 0 ? 77 : 0;
     }
     if (argc == 2 && strcmp(argv[1], "--remove-moved-tools") == 0) {
         native_test_create_root("moved-tools");
@@ -40748,7 +40796,7 @@ int main(int argc, char **argv) {
                 player_app_refresh_cover_art_cache(s_app2);
                 assert(s_app2->cover_art_generation == 2u);
             } else {
-                printf("[PLAYER_STATE_TEST] a failed cover art clear asks for a new size SKIP (root)\n");
+                note_case_not_run("a failed cover art clear asks for a new size: root deletes any file");
             }
             assert(nk_cover_art_cache_size(data_root, &bytes) && bytes == 0u);
         }
@@ -44974,7 +45022,7 @@ int main(int argc, char **argv) {
         return 77;
     }
     if (s_cases_not_run > 0) {
-        printf("[PLAYER_STATE_TEST] SKIP: %d case(s) did not run on this host, each named by a "
+        printf("SKIP test_player_state: %d case(s) did not run on this host, each named by a "
                "NOT_RUN line above (exit 77)\n", s_cases_not_run);
         return 77;
     }
@@ -44985,4 +45033,12 @@ int main(int argc, char **argv) {
     }
     printf("[PLAYER_STATE_TEST] ALL PLAYER STATE TESTS PASSED!\n");
     return 0;
+}
+
+/* The run's exit code decides about its scratch folder: a skip (77) passed what it ran. */
+int main(int argc, char **argv) {
+    (void)signal(SIGABRT, name_kept_folders_on_abort);
+    int result = run_player_state_test(argc, argv);
+    s_run_passed = result == 0 || result == 77;
+    return result;
 }

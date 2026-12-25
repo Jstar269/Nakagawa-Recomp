@@ -25,6 +25,13 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#if defined(_WIN32) || defined(_WIN64)
+#include <process.h>
+#define test_process_id() ((unsigned long)_getpid())
+#else
+#include <unistd.h>
+#define test_process_id() ((unsigned long)getpid())
+#endif
 
 #ifndef SR_SELFTEST_BUILD_ROOT
 #define SR_SELFTEST_BUILD_ROOT "build"
@@ -359,7 +366,9 @@ static int test_player_states(const char *track) {
 
     /* A damaged file is named too. */
     {
-        const char *damaged = SR_SELFTEST_BUILD_ROOT "/test_player_ui_music_damaged.ogg";
+        char damaged[512];
+        (void)snprintf(damaged, sizeof(damaged), "%s/test_player_ui_music_damaged_%lu.ogg",
+                       SR_SELFTEST_BUILD_ROOT, test_process_id());
         SDL_IOStream *io = SDL_IOFromFile(damaged, "wb");
         CHECK(io != NULL && SDL_WriteIO(io, "OggS but not really", 19u) == 19u, "write junk");
         SDL_CloseIO(io);
@@ -572,8 +581,12 @@ static int test_decode_release_and_transitions(const char *track) {
 
     /* A file too large to be the track, and a folder where the file should be. */
     {
-        const char *big = SR_SELFTEST_BUILD_ROOT "/test_player_ui_music_big.ogg";
-        const char *folder = SR_SELFTEST_BUILD_ROOT "/test_player_ui_music_folder.ogg";
+        char big[512];
+        (void)snprintf(big, sizeof(big), "%s/test_player_ui_music_big_%lu.ogg",
+                       SR_SELFTEST_BUILD_ROOT, test_process_id());
+        char folder[512];
+        (void)snprintf(folder, sizeof(folder), "%s/test_player_ui_music_folder_%lu.ogg",
+                       SR_SELFTEST_BUILD_ROOT, test_process_id());
         SDL_IOStream *io = SDL_IOFromFile(big, "wb");
         CHECK(io != NULL, "create the large file");
         CHECK(SDL_SeekIO(io, (Sint64)PLAYER_UI_MUSIC_MAX_FILE_BYTES, SDL_IO_SEEK_SET) >= 0 &&

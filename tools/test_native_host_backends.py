@@ -480,6 +480,17 @@ class NativeHostBackendTests(unittest.TestCase):
         disc = Path(runtime_root) / "fonts.iso"
         archive, _ = synthetic_psar(psar_font_entries(psar_pgfs()), seal=psar_sealer(type1=True))
         disc.write_bytes(build_disc_image({PSAR_DISC_MEMBER: wrap_psar(archive)}))
+        # Its scratch files go in a folder of the run's own, which a run that passes or skips
+        # removes, so runs at once in one checkout share nothing. Below build/ and relative, as
+        # the make target's.
+        (ROOT / "build").mkdir(exist_ok=True)
+        scratch = Path(self.enterContext(tempfile.TemporaryDirectory(
+            prefix="nk_backend_state_", dir=ROOT / "build")))
+        self.enterContext(mock.patch.dict(
+            os.environ, {"NK_TEST_SCRATCH_DIR": scratch.relative_to(ROOT).as_posix()}))
+        self.addCleanup(lambda: self.assertEqual(
+            sorted(path.name for path in scratch.iterdir()), [],
+            "test_player_state left files in its scratch folder"))
         stdout = _build_and_run(
             self, "tests/native/test_player_state.c", "test_player_state",
             extra_sources=(
