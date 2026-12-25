@@ -7582,10 +7582,20 @@ static void android_replace_stopped_while_cleaning(const char *inbox, const char
         int left = 0;
         nk_title_manifest_test_fail_android_replace_steps(16u);
         assert(nk_launch_replace_android_package(inbox, destination, game, reason, sizeof(reason)));
-        if (stops == 2) nk_title_manifest_settle_android_imports(destination);
-        nk_title_manifest_test_fail_android_replace_steps(0u);
         assert(nk_platform_list_dir(destination, android_staging_name, staging) && staging[0]);
-        int written = snprintf(gone, sizeof(gone), "%s/%s/title-input-identities", destination, staging);
+        int written;
+        if (stops == 2) {
+            /* As if the swap had stopped before it began to delete: the start does, and stops too. */
+            char old[NK_MAX_PATH * 2];
+            written = snprintf(old, sizeof(old), "%s/%s/old", destination, staging);
+            assert(written > 0 && (size_t)written < sizeof(old));
+            written = snprintf(gone, sizeof(gone), "%s/%s/replaced", destination, staging);
+            assert(written > 0 && (size_t)written < sizeof(gone));
+            assert(nk_rename_noreplace_utf8(old, gone) == 0);
+            nk_title_manifest_settle_android_imports(destination);
+        }
+        nk_title_manifest_test_fail_android_replace_steps(0u);
+        written = snprintf(gone, sizeof(gone), "%s/%s/title-input-identities", destination, staging);
         assert(written > 0 && (size_t)written < sizeof(gone));
         assert(nk_platform_dir_exists(gone) && nk_platform_remove_tree(gone, NULL));
         written = snprintf(gone, sizeof(gone), "%s/%s/old/%s", destination, staging, ANDROID_DEMO_IMAGE);
