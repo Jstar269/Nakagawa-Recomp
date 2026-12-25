@@ -338,10 +338,20 @@ size_t nk_ui_input_stick(NkUiInput *input, float x, float y, int device,
     if (previous != NK_UI_DIR_NONE) {
         nk_ui_input_dir_release(input, 1, previous, device, now_s);
     }
-    if (next != NK_UI_DIR_NONE) {
+    if (next != NK_UI_DIR_NONE && !input->sticks_held) {
         used = nk_ui_input_dir_press(input, 1, next, device, family, now_s, out, cap, used);
     }
     return used;
+}
+
+void nk_ui_input_hold_sticks(NkUiInput *input, bool hold, double now_s) {
+    if (input == NULL || input->sticks_held == hold) {
+        return;
+    }
+    input->sticks_held = hold;
+    if (hold && input->stick_dir != NK_UI_DIR_NONE) {
+        nk_ui_input_dir_release(input, 1, input->stick_dir, input->repeat_device, now_s);
+    }
 }
 
 size_t nk_ui_input_scroll(NkUiInput *input, float y, int device, NkUiPadFamily family,
@@ -353,7 +363,7 @@ size_t nk_ui_input_scroll(NkUiInput *input, float y, int device, NkUiPadFamily f
         (input->scroll_push != 0.0f && input->scroll_device != device)) {
         return 0u;
     }
-    push = fabsf(y) <= NK_UI_STICK_SCROLL_DEAD ? 0.0f
+    push = input->sticks_held || fabsf(y) <= NK_UI_STICK_SCROLL_DEAD ? 0.0f
          : (fminf(fabsf(y), 1.0f) - NK_UI_STICK_SCROLL_DEAD) / (1.0f - NK_UI_STICK_SCROLL_DEAD);
     push = copysignf(push, y);
     if (push == input->scroll_push) {

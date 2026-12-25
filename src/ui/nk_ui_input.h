@@ -98,6 +98,7 @@ typedef struct {
     uint32_t dir_seq[4];       /* press order of the held directions */
     uint32_t seq;
     NkUiNavDir stick_dir;
+    bool sticks_held;          /* nk_ui_input_hold_sticks */
     float scroll_push;         /* the right stick past its dead zone, and the pad holding it */
     int scroll_device;
     bool repeating;
@@ -140,6 +141,11 @@ size_t nk_ui_input_button(NkUiInput *input, NkUiInputButton button, bool down,
 size_t nk_ui_input_stick(NkUiInput *input, float x, float y, int device,
                          NkUiPadFamily family, double now_s,
                          NkUiEvent *out, size_t cap);
+/* While `hold` is true the page reads the sticks itself: they press no direction and start no
+   scroll, but are still followed, so one let go meanwhile is known to be let go. A direction
+   the stick held when the hold began ends there, and comes back only when the stick is pushed
+   again. Buttons and keys work as always. */
+void nk_ui_input_hold_sticks(NkUiInput *input, bool hold, double now_s);
 /* The right stick's vertical axis, down positive, in [-1, 1]: emits NK_UI_EV_SCROLL when the
    push past NK_UI_STICK_SCROLL_DEAD changes, scaled so it starts from 0 there. The stick
    leaving its rest makes its pad the active input. While one pad holds it, another pad's

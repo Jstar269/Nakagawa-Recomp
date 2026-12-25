@@ -1085,6 +1085,7 @@ static void test_guided_calibration_and_resting_extremes(void) {
     assert(started);
     assert(input_settings_is_calibrating(&state));
     assert(input_settings_get_calibration_stage(&state) == CALIBRATION_STAGE_REST);
+    assert(input_settings_reads_sticks(&state));
 
     /* Advance time during rest stage with host axes at resting drift */
     int16_t rest_axes[NK_HOST_AXIS_COUNT] = {0};
@@ -1117,6 +1118,7 @@ static void test_guided_calibration_and_resting_extremes(void) {
     bool finished = input_settings_finish_calibration_extremes(&state);
     assert(finished);
     assert(input_settings_get_calibration_stage(&state) == CALIBRATION_STAGE_RESULT);
+    assert(!input_settings_reads_sticks(&state));            /* the sticks move the page again */
 
     /* User clicks Accept */
     bool accepted = input_settings_accept_calibration(&state);
@@ -1884,6 +1886,11 @@ static void test_stick_keys_and_saving(void) {
     assert(input_settings_assign_key(&state, INPUT_CONTROL_BTN_START, nk_host_key_from_name("x")));
     assert(state.note[0] != '\0' && input_settings_save_if_dirty(&state) != NK_OK);
     assert(state.has_save_diagnostic && state.unsaved);
+    /* Leaving stays once to say so (#5915), then goes; a change makes it stay once more. */
+    assert(!input_settings_leave(&state) && state.leave_unsaved && state.has_save_diagnostic);
+    assert(input_settings_leave(&state) && !state.leave_unsaved && state.unsaved);
+    input_settings_set_stick(&state, true);
+    assert(!input_settings_leave(&state) && input_settings_leave(&state));
     remove(file_path);
     snprintf(state.profile_path, sizeof(state.profile_path), "%s", file_path);
     assert(input_settings_start_capture(&state, INPUT_CONTROL_STICK_UP));
@@ -1893,6 +1900,7 @@ static void test_stick_keys_and_saving(void) {
     assert(loaded.profile.psp_keys[NK_PSP_BTN_START].primary == nk_host_key_from_name("x"));
     assert(input_settings_stick_is_right(&loaded));
     assert(input_settings_flush(&state) == NK_OK);           /* nothing left to write */
+    assert(input_settings_leave(&state) && !state.leave_unsaved);
 
     remove(file_path);
     printf("[INPUT_SETTINGS_TEST] Subtest 12b PASSED!\n");
