@@ -3064,6 +3064,97 @@ class NativePlayerUiTests(unittest.TestCase):
             text = outputs[0].read_text(encoding="utf-8", errors="replace")
             self.assertIn("Usage: nakagawa_player", text)
 
+    @unittest.skipUnless(sys.platform == "win32", "player-output.txt is the Windows GUI player's console stand-in")
+    def test_a_second_start_keeps_the_open_launchers_output_file(self) -> None:
+        """#5590: a second start on the same data folder, a plain one or a Steam shortcut's, adds
+        its lines to the open launcher's logs/player-output.txt. Once that launcher is closed, the
+        next start begins the file afresh. Failing before: each second start emptied the file."""
+        with tempfile.TemporaryDirectory(prefix=".player-ui-test-", dir=ROOT) as tmp:
+            scratch = Path(tmp)
+            env = {**os.environ, "SDL_VIDEODRIVER": "dummy", "SDL_RENDER_DRIVER": "software",
+                   "SDL_AUDIO_DRIVER": "dummy", "SR_WINDOW_HIDDEN": "1"}
+            for name in ("APPDATA", "LOCALAPPDATA", "USERPROFILE"):
+                folder = scratch / name.lower()
+                folder.mkdir()
+                env[name] = str(folder)
+            data = scratch / "data"
+            log = data / "logs" / "player-output.txt"
+
+            def start(*args: str) -> "subprocess.Popen[bytes]":
+                return subprocess.Popen(
+                    [sys.executable, "-I", "-c", CONSOLE_LESS_LAUNCHER, str(PLAYER_EXE),
+                     f"--user-data-root={data}", *args],
+                    cwd=ROOT, env=env, creationflags=subprocess.DETACHED_PROCESS,
+                    stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+
+            def read() -> str:
+                return log.read_text(encoding="utf-8", errors="replace") if log.is_file() else ""
+
+            first = start("--empty")
+            try:
+                # Printed once the launcher's window has drawn, after it claimed the data folder.
+                drawn = "next_ui_focus_drawn"
+                deadline = time.monotonic() + 45
+                while drawn not in read() and time.monotonic() < deadline:
+                    self.assertIsNone(first.poll(), read())
+                    time.sleep(0.05)
+                self.assertIn(drawn, read())
+                for args, said in (((), "Nakagawa Recomp is already open; showing that window."),
+                                   (("--launch-title=TEST00007",),
+                                    "--launch-title: Nakagawa Recomp is already open")):
+                    with self.subTest(args=args):
+                        self.assertEqual(start(*args).wait(timeout=90), 0, read())
+                        self.assertIn(drawn, read(), "the open launcher's log was emptied")
+                        self.assertIn(said, read())
+                self.assertIsNone(first.poll(), "the first launcher closed during the test")
+            finally:
+                subprocess.run(["taskkill", "/F", "/T", "/PID", str(first.pid)],
+                               capture_output=True, check=False)
+                first.wait(timeout=30)
+            self.assertEqual(start("--version").wait(timeout=90), 0, read())
+            self.assertTrue(read().startswith("Nakagawa Recomp "), read())
+            self.assertNotIn(drawn, read())
+
+    @unittest.skipUnless(sys.platform == "win32", "player-output.txt is the Windows GUI player's console stand-in")
+    def test_a_refused_data_folder_is_said_without_a_console(self) -> None:
+        """#5591: a --user-data-root that can't be used (here a file stands in its place) is named
+        in the default profile's player-output.txt and in a box, and the player exits 2. A run
+        without a window only logs it: nobody is there to close a box. Failing before: the reason
+        was printed before the output file was open, so nothing was said at all."""
+        with tempfile.TemporaryDirectory(prefix=".player-ui-test-", dir=ROOT) as tmp:
+            scratch = Path(tmp)
+            env = {**os.environ, "SDL_VIDEODRIVER": "dummy", "SDL_AUDIO_DRIVER": "dummy",
+                   "SR_WINDOW_HIDDEN": "1"}
+            for name in ("APPDATA", "LOCALAPPDATA", "USERPROFILE"):
+                folder = scratch / name.lower()
+                folder.mkdir()
+                env[name] = str(folder)
+            taken = scratch / "taken"
+            taken.write_bytes(b"a file")
+            reason = (f"The data folder given with --user-data-root could not be used: '{taken}'. "
+                      "Choose a short folder path you can write to and try again.")
+            for args, boxed in (((), True), (("--launch-title=TEST00007",), True),
+                                (("--launch-now",), True), (("--stage-only",), False),
+                                (("--prepare",), False), (("--screenshot=never.bmp",), False),
+                                (("--launch-title=TEST00007", "--headless-launch"), False),
+                                (("--version",), False)):
+                with self.subTest(args=args):
+                    completed = subprocess.run(
+                        [sys.executable, "-I", "-c", CONSOLE_LESS_LAUNCHER, str(PLAYER_EXE),
+                         f"--user-data-root={taken}", *args],
+                        cwd=ROOT, env=env, creationflags=subprocess.DETACHED_PROCESS,
+                        stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                        stderr=subprocess.DEVNULL, timeout=90, check=False)
+                    self.assertEqual(completed.returncode, 2)
+                    outputs = list(scratch.rglob("player-output.txt"))
+                    self.assertEqual(len(outputs), 1, outputs)
+                    text = outputs[0].read_text(encoding="utf-8", errors="replace")
+                    self.assertIn(f"[PLAYER] {reason}\n", text)
+                    box = f"no box opened): Nakagawa Recomp can't start: {reason} [answered: OK]"
+                    self.assertEqual(box in text, boxed, text)
+                    self.assertEqual("DIALOG_HIDDEN" in text, boxed, text)
+            self.assertEqual(taken.read_bytes(), b"a file")
+
     @unittest.skipUnless(sys.platform == "win32", "the console-less launcher is Windows-only")
     def test_console_less_launcher_ends_a_child_that_outlives_its_wait(self) -> None:
         """A child still running when the console-less launcher's wait ends is a hang: the
