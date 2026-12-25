@@ -10350,6 +10350,17 @@ class NativePlayerUiTests(unittest.TestCase):
                 self.assertIn("Invalid synthetic event script", run["stderr"], run["stdout"])
                 self.assertNotIn("wait_update target=", run["stdout"])
 
+    def test_wait_ms_also_waits_for_a_late_build_check(self) -> None:
+        """A busy computer can run a build check long after the time a script allows for it.
+        WAIT_MS is the shortest wait: it ends once the check is in and a frame shows it."""
+        run = self.next_ui_run(
+            "ready", ("WAIT_MS=100",), post_build_ready=True,
+            env_extra={"NK_UI_TEST_PACKAGE_STATUS_WORKER_DELAY_MS": "1500"})
+        frames = run["frames"]
+        assert isinstance(frames, list)
+        self.assertEqual(frames[-1]["selected_runtime"], "1", run["stdout"])
+        self.assertGreaterEqual(int(frames[-1]["ticks_ms"]), 1500)
+
     def test_wait_package_failure_fails_on_timeout_and_refuses_bad_steps(self) -> None:
         """WAIT_PACKAGE_FAILURE is a ceiling like every other wait: a count that never comes
         fails the run by name instead of blocking it until the outer timeout, and a step
@@ -13488,14 +13499,14 @@ class NativePlayerUiTests(unittest.TestCase):
             shots = {arrives: Path(tmp) / f"arrives-{arrives}.bmp" for arrives in (False, True)}
             runs = {}
             for arrives, shot in shots.items():
-                # Until the check has ended and a frame after it is drawn, however long the
-                # check takes, then time for the page's scroll to settle before the capture.
-                events = opened + (("ENHANCEMENT_ARRIVES=TEST00043",) if arrives else ()) + (
-                    "WAIT_DISC_CHECK=30000", "WAIT_MS=1500")
+                # The check is held until this game's declaration, or another game's, arrives:
+                # a check that ended during the walk would move its stops. Then until it has
+                # ended and a frame after it is drawn, and time for the page's scroll to settle.
+                events = opened + ("ENHANCEMENT_ARRIVES=TEST000" + ("43" if arrives else "05"),
+                                   "WAIT_DISC_CHECK=30000", "WAIT_MS=1500")
                 runs[arrives] = self.next_ui_run(
                     "library", events, drop_bytes=("synthetic.iso", iso), disc_list=disc_list,
-                    env_extra={"NK_UI_TEST_DISC_CHECK_HOLD_MS": "arrival" if arrives
-                               else "1500"},
+                    env_extra={"NK_UI_TEST_DISC_CHECK_HOLD_MS": "arrival"},
                     settings=settings, screenshot_path=shot, width=960, height=540)
             strokes = {arrives: self.focus_ring_strokes(shot) for arrives, shot in shots.items()}
         for arrives, run in runs.items():
@@ -13947,8 +13958,10 @@ class NativePlayerUiTests(unittest.TestCase):
         events = ("WAIT_LAID_OUT=5000", "KEY_RETURN", "WAIT_LAID_OUT=5000", "KEY_DOWN",
                   "WAIT_LAID_OUT=5000", "KEY_RETURN", "KEY_RIGHT", "WAIT_LAID_OUT=5000",
                   "KEY_RETURN", "WAIT_VIEW=ace_settings,10000", "WAIT_MS=150")
+        # The page's build check moves its controls; WAIT_MS waits for it too.
         run = self.next_ui_run(
-            "ready", events, width=1280, height=720, post_build_ready=True,
+            "ready", (*events[:2], "WAIT_MS=100", *events[2:]), width=1280, height=720,
+            post_build_ready=True,
             wait_background=True, settings=settings,
             enhancement_packages={"TEST00006": "display-smoke-v1"})
         trail = self.focus_trail(run)

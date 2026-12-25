@@ -9803,6 +9803,7 @@ static void player_frame_begin(PlayerRun *run) {
         &run->build_check_cache_generation,
         &run->build_check_pending);
     if (player_ui_test_active(&run->ui_test)) {
+        player_ui_test_note_work(&run->ui_test, run->package_status_job != NULL, s_count_job != NULL);
         player_ui_test_step_script(&run->ui_test, app, run->window, &run->running,
                                    run->package_status_job != NULL || s_cheat_db_job != NULL);
     }

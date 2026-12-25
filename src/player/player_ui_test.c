@@ -2071,6 +2071,29 @@ void player_ui_test_report_update_phase(const PlayerUiTest *t, const PlayerApp *
     }
 }
 
+void player_ui_test_note_work(PlayerUiTest *t, bool build_check_runs, bool player_count_runs) {
+    t->build_check_runs = build_check_runs;
+    t->player_count_runs = player_count_runs;
+}
+
+/* How much longer than its time a WAIT_MS lets late work take before the run fails. */
+#define PLAYER_UI_TEST_LATE_LIMIT_MS 30000u
+
+/* What a WAIT_MS whose time is over still waits for, or NULL. On a busy computer the time alone
+   does not mean that the launcher has caught up: a build check, a size or a player count can
+   still be on its way, or the page not laid out. A player count that the run itself slows down is
+   left out. */
+static const char *player_ui_test_wait_ms_late(const PlayerUiTest *t, const PlayerApp *app) {
+    if (t->build_check_runs) return "build_check";
+    if (t->player_count_runs && getenv("NK_UI_TEST_ADHOC_STATUS_READ_MS") == NULL) {
+        return "player_count";
+    }
+    if (app->active_view == VIEW_BUILD_CACHE &&
+        (app->build_storage_measuring || app->cover_storage_measuring)) return "size";
+    if (g_ui_test_next_ui != NULL && !player_ui_nk_test_laid_out(g_ui_test_next_ui)) return "layout";
+    return NULL;
+}
+
 static void player_ui_test_push_modal_expose(SDL_Window *window) {
     /* SDL calls the event watch synchronously, outside the frame's event pump. */
     uint32_t before = player_ui_nk_presented_count(g_ui_test_next_ui);
@@ -2294,9 +2317,15 @@ void player_ui_test_step_script(PlayerUiTest *t, PlayerApp *app, SDL_Window *win
         }
     }
     if (t->waiting_for_time) {
-        if (ui_test_now >= t->wait_deadline) {
+        const char *late = player_ui_test_wait_ms_late(t, app);
+        if (ui_test_now >= t->wait_deadline && !late) {
             printf("[PLAYER_UI_TEST] wait_ms result=PASS\n");
             t->waiting_for_time = false;
+        } else if (ui_test_now >= t->wait_deadline + PLAYER_UI_TEST_LATE_LIMIT_MS) {
+            fprintf(stderr, "[PLAYER_UI_TEST] wait_ms result=FAIL late=%s frame=%d\n", late, t->frame);
+            t->failed = true;
+            t->quit_queued = true;
+            *running = false;
         } else {
             ui_test_block_script = true;
         }
