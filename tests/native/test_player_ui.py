@@ -5747,7 +5747,8 @@ class NativePlayerUiTests(unittest.TestCase):
                 self.assertEqual(run["frames"][-1][name], "1")  # type: ignore[index]
 
     def test_mouse_on_refuses_a_control_outside_the_window(self) -> None:
-        """#4832: MOUSE_ON refuses a laid-out control below the window until it is scrolled in."""
+        """#4832: MOUSE_ON refuses a laid-out control below the window, or behind the page's
+        foot, until it is scrolled in."""
         settings = {"text_size": 150, "reduce_motion": True}
         compact = {"width": 800, "height": 480}
         laid_out = ("WAIT_LAID_OUT=5000",)
@@ -5760,6 +5761,14 @@ class NativePlayerUiTests(unittest.TestCase):
         self.assertIn("Invalid synthetic event script", str(run["stderr"]), run["stdout"])
 
         rows_below = (8 if os.name == "nt" else 7) + len(self.DISCORD_ROW_FOCUS)
+        # Inside the window, but behind the page's foot: a click there would land on the foot, as
+        # it did in the Windows runs of the Cancel test below.
+        hidden = self.next_ui_run("online-settings", laid_out + (f"MOUSE_ON={self.SETTINGS_CHEATS}",),
+                                  settings={"reduce_motion": True}, expect_failure=True, timeout=60,
+                                  width=1280, height=720)
+        self.assertIn(f"MOUSE_ON control={self.SETTINGS_CHEATS} scrolled out of sight",
+                      str(hidden["stderr"]))
+
         scroll = ("KEY_DOWN", "WAIT_MS=40") * rows_below + laid_out
         visible = self.next_ui_run("online-settings", laid_out + scroll + aim,
                                     settings=settings, **compact)
@@ -7047,6 +7056,9 @@ class NativePlayerUiTests(unittest.TestCase):
                 "WAIT_MS=100", "KEY_RETURN", "WAIT_MS=100", "TEXT=hunter2", "KEY_RETURN",
                 "WAIT_MS=200", "KEY_RETURN", "WAIT_MS=200")
         leave = ("KEY_ESCAPE", "WAIT_VIEW=online_settings,5000", "WAIT_MS=1000")
+        # The page opens at its top (#4817), and with Windows' Discord row the Achievements row is
+        # then partly behind the foot: the wheel brings it into view, as a player's would.
+        to_foot = ("WAIT_LAID_OUT=5000", "MOUSE_MOVE=640,300", "MOUSE_WHEEL=-8", "WAIT_MS=200")
         with tempfile.TemporaryDirectory(prefix=".achievements-", dir=ROOT) as tmp:
             (Path(tmp) / "login2.json").write_bytes(self.ACH_LOGIN_OK)
             env = {"NK_UI_TEST_ACH_DIR": tmp, "NK_UI_TEST_ACH_HOLD_FOR_FORM": "1"}
@@ -7062,10 +7074,10 @@ class NativePlayerUiTests(unittest.TestCase):
             again = self.next_ui_run(
                 "settings",
                 (*agree, *fill, "WAIT_VIEW=online_settings,5000", "WAIT_MS=500",
-                 *self.news_click(self.SETTINGS_ACHIEVEMENTS), "WAIT_MS=200",
-                 *self.news_click(self.SETTINGS_ACHIEVEMENTS), "WAIT_MS=200",
+                 *to_foot, *self.news_click(self.SETTINGS_ACHIEVEMENTS), "WAIT_MS=200",
+                 *to_foot, *self.news_click(self.SETTINGS_ACHIEVEMENTS), "WAIT_MS=200",
                  "KEY_LEFT", "WAIT_MS=100", "KEY_RETURN", "WAIT_VIEW=online_settings,5000",
-                 "WAIT_MS=200", *self.news_click(self.SETTINGS_ACHIEVEMENTS_ACCOUNT),
+                 "WAIT_MS=200", *to_foot, *self.news_click(self.SETTINGS_ACHIEVEMENTS_ACCOUNT),
                  "WAIT_VIEW=achievements_sign_in,5000", "WAIT_MS=200", *leave),
                 env_extra={**env, "NK_UI_TEST_ACH_HOLD_FOR_FORM": "2"}, **self.TALL)
         self.assertEqual(self.achievements_statuses(stored),

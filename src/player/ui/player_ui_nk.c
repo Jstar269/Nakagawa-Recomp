@@ -218,6 +218,7 @@ struct PlayerUiNk {
     int build_details;
 #ifdef NK_PLAYER_UI_REGRESSION_TEST
     bool test_no_start_note; /* the title page drawn last had a recorded does-not-start (#5355) */
+    const NkUiDrawList *test_draw;     /* the last frame, whole until the next begins */
 #endif
     /* The build card's scrolling, kept for the build whose session_generation is
        build_scroll_session: a new build starts it again. */
@@ -3082,6 +3083,21 @@ bool player_ui_nk_test_focus_rect(const PlayerUiNk *player, NkUiRect *rect) {
     return focused != 0u && rect != NULL && nk_ui_element_rect(player->ui, focused, rect);
 }
 
+/* Whether everything the last frame drew for control `id` is cut away at this device px. */
+static bool player_ui_test_point_cut(const NkUiDrawList *draw, unsigned id, int x, int y) {
+    bool cut = false;
+    for (uint32_t i = 0u; draw != NULL && i < draw->ncmd; ++i) {
+        const NkUiDrawCmd *cmd = &draw->cmd[i];
+        if (cmd->element_id != id || cmd->kind == NK_UI_DRAW_SCISSOR_START ||
+            cmd->kind == NK_UI_DRAW_SCISSOR_END) continue;
+        if (x >= cmd->clip[0] && y >= cmd->clip[1] && x < cmd->clip[2] && y < cmd->clip[3]) {
+            return false;
+        }
+        cut = true;
+    }
+    return cut;
+}
+
 bool player_ui_nk_test_control_point(const PlayerUiNk *player, unsigned id, float *x, float *y) {
     NkUiRect rect;
     NkUiScale scale;
@@ -3095,6 +3111,13 @@ bool player_ui_nk_test_control_point(const PlayerUiNk *player, unsigned id, floa
     if (rect.x + rect.w * 0.5f < 0.0f || rect.x + rect.w * 0.5f >= scale.logical_w ||
         rect.y + rect.h * 0.5f < 0.0f || rect.y + rect.h * 0.5f >= scale.logical_h) {
         fprintf(stderr, "[PLAYER_UI_TEST] MOUSE_ON control=%u outside window\n", id);
+        return false;
+    }
+    /* Nor is one the page has scrolled under its foot or past its list's edge. */
+    if (player_ui_test_point_cut(player->test_draw, id,
+                                 (int)((rect.x + rect.w * 0.5f) * scale.density),
+                                 (int)((rect.y + rect.h * 0.5f) * scale.density))) {
+        fprintf(stderr, "[PLAYER_UI_TEST] MOUSE_ON control=%u scrolled out of sight\n", id);
         return false;
     }
     /* The inverse of nk_ui_sdl_x: logical = (window - origin) * scale. */
@@ -7253,6 +7276,9 @@ bool player_ui_nk_render(PlayerUiNk *player, PlayerApp *app,
     player_ui_secret_draw(player, scale, now_s);
     if (app->close_confirmation_pending) player_ui_quit_notice(player->ui, scale);
     draw_list = nk_ui_end(player->ui);
+#ifdef NK_PLAYER_UI_REGRESSION_TEST
+    player->test_draw = draw_list;
+#endif
     if (nk_ui_take_prompt_back(player->ui)) {
         if (player->saves_waiting_pick) player_ui_nk_cancel_save_pick(player, app);
         player_ui_push_system_back(player);
