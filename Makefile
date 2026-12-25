@@ -515,9 +515,10 @@ endif
 # the define and the flag out and each test prints a named SKIP for its case (CMakeLists.txt
 # makes the same choice for test_disc_expand, the only one of the two it builds). The same
 # variable wraps nk_platform_file_lock_release for test_disc_expand, which checks that a failed
-# import deletes its lock file before it lets the lock go (NK_TEST_WRAP_LOCK_RELEASE). The
-# shared-helpers-selftest's bounded-reader out-of-memory case wraps malloc the same way
-# (SHARED_HELPERS_WRAP_MALLOC; CMakeLists.txt makes the same choice for test_shared_helpers).
+# import deletes its lock file before it lets the lock go (NK_TEST_WRAP_LOCK_RELEASE), and
+# nk_platform_sync_file and nk_platform_sync_dir, whose failure must fail an import
+# (NK_TEST_WRAP_SYNC). The shared-helpers-selftest's bounded-reader out-of-memory case wraps
+# malloc the same way (SHARED_HELPERS_WRAP_MALLOC; CMakeLists.txt makes the same choice for test_shared_helpers).
 ifeq ($(NK_TARGET_OS)-$(HOST_KIND),posix-Darwin)
 LD_GC_SECTIONS := -Wl,-dead_strip
 DISC_EXPAND_WRAP_MALLOC :=
@@ -527,7 +528,7 @@ NK_ZIP_WRAP_FREAD :=
 PACKAGE_BUILDER_WRAP_KILL :=
 else
 LD_GC_SECTIONS := -Wl,--gc-sections
-DISC_EXPAND_WRAP_MALLOC := -DNK_TEST_WRAP_MALLOC -Wl,--wrap=malloc -DNK_TEST_WRAP_LOCK_RELEASE -Wl,--wrap=nk_platform_file_lock_release
+DISC_EXPAND_WRAP_MALLOC := -DNK_TEST_WRAP_MALLOC -Wl,--wrap=malloc -DNK_TEST_WRAP_LOCK_RELEASE -Wl,--wrap=nk_platform_file_lock_release -DNK_TEST_WRAP_SYNC -Wl,--wrap=nk_platform_sync_file -Wl,--wrap=nk_platform_sync_dir
 GE_PATCH_TESS_WRAP_MALLOC := -DNK_TEST_WRAP_MALLOC -Wl,--wrap=malloc
 SHARED_HELPERS_WRAP_MALLOC := -DNK_TEST_WRAP_MALLOC -Wl,--wrap=malloc
 NK_ZIP_WRAP_FREAD := -DNK_TEST_WRAP_FREAD -Wl,--wrap=fread

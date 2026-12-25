@@ -592,6 +592,25 @@ not matched yet. The list is derived from a title's code, so keep it with the ti
 build inputs and out of the repository. A changed list is not a Makefile prerequisite, so
 rebuild the title's `_recomp.c` after merging.
 
+**Seeds from an executable's symbols (#3912).** A few discs carry an executable with its symbol table.
+`miss_seeds.py symbols` adds that table's function symbols to a seed list and keeps the seeds the list
+already holds. The build takes and judges the list through `--miss-seeds` as above:
+
+```powershell
+python tools/miss_seeds.py symbols --elf <executable> [--base <hex>] --out <seed list>
+```
+
+It accepts a function symbol only with an aligned start and a nonzero aligned size, inside one allocated
+executable section and the file bytes of exactly one executable segment. Every other symbol is counted under
+one named reason, and accepted plus rejected is the table's total. Two extents that overlap are both left
+out, and a size is never guessed. Code addresses that only a relocation names are counted
+(`relocation_candidates`) and never written. The count reads absolute words, jumps and a LO16 record right
+after its HI16, from the PSP tables and from the standard tables a `-Wl,-q` link keeps. It prints `not-read`
+with the reason when it cannot resolve them, as for a module with PSP relocations but no `--base`. When the
+file has `.debug_frame`, the DWARF ranges are compared with the accepted symbols; a form the reader does not
+know prints `debug_frame not-read` with the reason, and the seeds are still written. `.debug_info` is not
+read. The list and the counts come from the user's own disc, so they stay private like any other seed list.
+
 **Code a game installs at run time (#1933).** Some games copy code into their BSS or heap from their
 own data files and call it. No translation covers that code, so the call stops as
 `target-not-executable`, and no interpreter runs it (the PR #118 floor). Setting
@@ -836,6 +855,7 @@ coverage classes, such as `unverified` and `synthetic`, are defined in [`HLE_COV
 | `SR_GPU_TWIN_COLOR=1\|native\|0\|off` | Developer override of the launch line's `twin` key (the player's "Full 32-bit colour", #2050), for the Vulkan and the software renderer. It wins whenever it is set, so it overrides the player's setting: `1` turns on full 32-bit colour without dither (also when the player left it off), `native` keeps the authentic colour (for identity checks), `0` and `off` turn off a twin the line asked for (the Ace report names `twin` unavailable: SR_GPU_TWIN_COLOR overrides it); unset or empty leaves the choice to the line. Ace Mode only. Any other value is refused. Guest VRAM is unchanged ([ENHANCEMENT_CONTRACT.md 10.11](ENHANCEMENT_CONTRACT.md#1011-full-32-bit-colour-the-host-twin)). Prints `TWIN:` lines at start and exit |
 | `SR_GPU_TWIN_CAPTURE=authentic` | With the twin on, present and capture the authentic image instead of the twin |
 | `SR_GPU_TWIN_DUMP=PREFIX` | `gpu-coherence-selftest` twin-scene: write each shown image as `PREFIX_t<n>_s<scale>.raw` (RGBA) |
+| `SR_GPU_LIVE_SCALE_REF=PATH` | `gpu-coherence-selftest` live-scale cases: `live-scale-ref` writes `PATH.sN` at each fixed render scale N, and `live-scale` checks its changes of scale against them (the harness's `--live-scale-ref`) |
 | `SR_GPU_DEPTH_REF=PATH` | `gpu-coherence-selftest` host-depth case: a run without `depth=32` writes this reference (its depth readback hash), a `depth=32` run at the same scale checks against it (the harness's `--depth-ref`) |
 | `SR_GPU_SSAA_REF=PATH` | `gpu-coherence-selftest` ssaa-edge case: a run without supersampling writes this reference (its guest VRAM hash), a supersampled run at the same scale checks against it (the harness's `--ssaa-ref`) |
 | `SR_GPU_TWIN_REF=PATH` | `gpu-coherence-selftest` twin cases: a twin-off run writes this reference, a twin-on run at the same scale checks against it (the harness's `--twin-ref`) |
@@ -1090,8 +1110,10 @@ first reads each scripted state.
 On the SDL3/Vulkan presenter (the default window) the keyboard a title opens is drawn in the
 game window (`src/rt/osk_overlay.c` for the state, `src/rt/osk_overlay_paint.c` for the
 drawing), and a person answers it with the pad or the keyboard: the d-pad or arrow keys move,
-Cross or Enter types the highlighted key, Circle or Esc cancels, Start or Tab confirms, and
-L/R switch letter case. A physical keyboard also types directly, and Backspace deletes. The
+Cross types the highlighted key, Circle or Esc cancels, Start or Tab confirms, and L/R switch
+letter case. On a physical keyboard a key bound in the input profile acts as its PSP button and
+does not type its letter: by default X is Cross, Z is Circle, Enter is Start, Q and W are L and
+R, and A and S do nothing here. The other keys type directly, and Backspace deletes. The
 field's maximum length and its inputtype (`SceUtilityOskData` at +0x10, PSPSDK layout) limit
 what it accepts. While it is open the title's pad reads nothing, including the sample whose
 press confirms or cancels it, and guest time keeps running. A button still held when the
@@ -1603,7 +1625,8 @@ frames are byte-identical to an ungated run.
 | `0`, negative or non-numeric | either | none: an explicit `0` still disables FBSNAP |
 
 A host refresh of a static framebuffer counts as a present for FBSNAP. The cadence permits at
-most one capture attempt per VBLANK, preserving the filename of the first attempt.
+most one accepted capture per VBLANK, preserving the filename of the first. A request the busy
+capture slot refuses is reported as `SKIPPED` and asked for again at the next present.
 
 `SR_FBSNAP_AFTER` applies in every row, and `SR_FBDUMP` still takes the capture slot when it
 is set. A window whose text does not parse leaves no window active (reported on stderr as
