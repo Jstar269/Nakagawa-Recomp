@@ -832,8 +832,10 @@ alloca free in a piece keeps the restore of the body that handed it the frame. A
 a lower address, another stack, and then loads or moves `$sp` back between where it left and its
 entry `$sp` is in its own live frame again, and owes its restore as if it had never left (#5961).
 Generated code (`_SP_RETURNS`) and the interpreter (`sp_returns_to_frame`) decide this alike. A
-body that comes back from a higher address still releases: from there neither can tell another
-stack from a longjmp, which ends the frame. A write of `$sp`
+copy of `$sp` taken on that other stack (`move s2, sp`, `addiu s2, sp, imm`) counts as a loaded
+word, so a move of it into `$sp` after the return leaves the frame again. A body that comes back
+from a higher address still releases: from there neither can tell another stack from a longjmp,
+which ends the frame. A write of `$sp`
 from two other registers gets the same verdict as a load. A write that moves `$sp` by a
 register, `addu sp, sp, reg` or `add`, leaves the frame only when it lands at or above the
 body's entry `$sp`, as GCC's `eh_return` epilogue `addu sp, sp, v1` does (#3576), and its

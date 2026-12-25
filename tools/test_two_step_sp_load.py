@@ -41,7 +41,7 @@ MUTATED_SOURCES = {
     "guest_interp.c": ROOT / "src" / "rt" / "guest_interp.c",
 }
 
-_A1, _A2, _S0, _S1, _T8, _T9, _SP, _V0, _RA = 5, 6, 16, 17, 24, 25, 29, 2, 31
+_A1, _A2, _S0, _S1, _S2, _S3, _T8, _T9, _SP, _V0, _RA = 5, 6, 16, 17, 18, 19, 24, 25, 29, 2, 31
 _NOP = 0
 _PROBE_SP = boundary._PROBE_SP
 _SWITCHED = _PROBE_SP - 0x60   # the other stack's $sp each switch below loads
@@ -346,6 +346,128 @@ def _there_and_back(back: str) -> tuple[tuple[int, ...], tuple[int, int]]:
     return words, (g, p)
 
 
+def _leaves_again(shape: str, back: str = "move") -> tuple[tuple[int, ...], tuple[int, int], int]:
+    """F goes to another stack, saves that stack's $sp in s2, comes back to its own and goes
+    there again by s2; the words, the entries G and P, and the $sp P is reached with.
+
+    ``shape`` is "move" (`move s2, sp`), "addiu" (`addiu s2, sp, -0x10`), "slot" (the copy and
+    the second leave in delay slots), "again" (a copy of the copy), "known" (F lowers $sp to an
+    address the walk knows before the copy) or "j" (F reaches P by `j`, not by a computed jump).
+    P is a leaf that writes no $sp: v0 = 0x5A, v1 = that $sp.
+    """
+    g, p = 0x1060, 0x1068
+    offset = -0x10 if shape == "addiu" else 0
+    first = _S3 if shape == "again" else _S2
+    copy = boundary._addiu(first, _SP, offset) if offset else boundary._addu(first, _SP, 0)
+    keep = boundary._sw(_SP, 0x14, _S1) if back == "load" else boundary._addu(_S0, _SP, 0)
+    come_back = boundary._lw(_SP, 0x14, _S1) if back == "load" else boundary._addu(_SP, _S0, 0)
+    leave = boundary._addu(_SP, _S2, 0)
+    slot = shape == "slot"
+    words = boundary._probe_program([
+        boundary._addiu(_SP, _SP, -0x20), boundary._sw(_RA, 0x1C, _SP),        # 0x1010 F
+        boundary._addiu(_T8, _SP, -0x200), boundary._ori(_S1, _SP, 0),
+        boundary._sw(_T8, 0x10, _S1), keep, boundary._addiu(_S3, _SP, -0x300),
+        boundary._lw(_SP, 0x10, _S1),                                          # the other stack
+        boundary._addu(_SP, _S3, 0) if shape == "known" else _NOP,
+        _NOP if slot else copy,
+        boundary._jal(g), copy if slot else _NOP,
+        boundary._addu(_S2, _S3, 0) if shape == "again" else _NOP,
+        come_back,
+        boundary._jal(g), _NOP,
+        boundary._ori(_T9, 0, p), _NOP if slot else leave,                     # there again
+        boundary._j(p) if shape == "j" else boundary._jr(_T9), leave if slot else _NOP,
+        boundary._jr(_RA), _NOP,                                               # 0x1060 G
+        boundary._lw(_RA, 0x1C, _S1), boundary._addiu(_V0, 0, 0x5A),           # 0x1068 P
+        boundary._jr(_RA), _NOP,
+        boundary._jal(g), _NOP, boundary._jal(p), _NOP,                        # both are entries
+    ])
+    assert len(words) == (p + 0x20 - boundary._PROBE_BASE) // 4, "the fixture's labels moved"
+    return words, (g, p), _PROBE_SP - (0x320 if shape == "known" else 0x220) + offset
+
+
+def _a_copy_one_way_takes_on_another_stack() -> tuple[tuple[int, ...], tuple[int, int]]:
+    """F lowers $sp to a copy of it, less 0x10, that it took on another stack with a0 = 0 and on
+    its own with another a0; the words, and the entries T and U.
+
+    With a0 = 0 the move leaves F's frame: T returns there, v0 = 0x5A, v1 = _PROBE_SP - 0x230.
+    With another a0 it is an alloca: U frees F's frame, v0 = 0x5B, v1 = _PROBE_SP.
+    """
+    t, u = 0x1058, 0x1064
+    words = boundary._probe_program([
+        boundary._addiu(_SP, _SP, -0x20), boundary._sw(_RA, 0x1C, _SP),        # 0x1010 F
+        boundary._addiu(_T8, _SP, -0x200), boundary._ori(_S1, _SP, 0),
+        boundary._sw(_T8, 0x10, _S1), boundary._addu(_S0, _SP, 0),
+        boundary._i(0x05, 4, 0, (0x1034 - 0x102C) >> 2), _NOP,                 # bne a0, $zero
+        boundary._lw(_SP, 0x10, _S1),                                          # the other stack
+        boundary._addiu(_S2, _SP, -0x10),                                      # 0x1034 both ways
+        boundary._addu(_SP, _S0, 0), boundary._addu(_SP, _S2, 0),
+        boundary._i(0x05, 4, 0, (0x1050 - 0x1044) >> 2),
+        boundary._lw(_RA, 0x1C, _S1),
+        boundary._j(t), _NOP,
+        boundary._j(u), _NOP,                                                  # 0x1050
+        boundary._addiu(_V0, 0, 0x5A), boundary._jr(_RA), _NOP,                # 0x1058 T
+        boundary._addiu(_V0, 0, 0x5B), boundary._jr(_RA),                      # 0x1064 U
+        boundary._addiu(_SP, _SP, 0x30),
+        boundary._jal(t), _NOP, boundary._jal(u), _NOP,
+    ])
+    assert len(words) == (u + 0x1C - boundary._PROBE_BASE) // 4, "the fixture's labels moved"
+    return words, (t, u)
+
+
+def _through_other_stacks(*offsets: int) -> tuple[tuple[int, ...], tuple[int]]:
+    """F leaves its frame, 0x20 deep, for each stack of ``offsets`` in turn (from the $sp it was
+    entered at) by `lw sp` and hands on to P on the last one; the words, and the entry P. P
+    writes no $sp: v0 = 0x5A, v1 = the last stack."""
+    p = 0x1020 + 0xC * len(offsets) + 0xC
+    words = boundary._probe_program([
+        boundary._addiu(_SP, _SP, -0x20), boundary._sw(_RA, 0x1C, _SP),        # 0x1010 F
+        boundary._ori(_S1, _SP, 0), _NOP,
+        *(word for at, offset in enumerate(offsets) for word in (
+            boundary._addiu(_T8, _S1, offset + 0x20), boundary._sw(_T8, 4 * at, _S1),
+            boundary._lw(_SP, 4 * at, _S1))),
+        boundary._ori(_T9, 0, p), boundary._jr(_T9), _NOP,
+        boundary._lw(_RA, 0x1C, _S1), boundary._addiu(_V0, 0, 0x5A),           # P
+        boundary._jr(_RA), _NOP,
+        boundary._jal(p), _NOP,
+    ])
+    assert len(words) == (p + 0x18 - boundary._PROBE_BASE) // 4, "the fixture's labels moved"
+    return words, (p,)
+
+
+def _one_way_loses_the_loaded_word(by: str) -> tuple[tuple[int, ...], tuple[int, int, int]]:
+    """F loads the other stack's pointer into a register on both ways and moves it into $sp once
+    they joined, but with a0 not 0 the register holds no loaded word any more: a call that may
+    change t9 (``by`` = "call"), or the link of a `jal` to the next word written over $ra
+    ("link"), came between. The words, and the entries T, U and G.
+
+    With a0 = 0 T returns on the other stack, v0 = 0x5A, v1 = _SWITCHED. With another a0 F owes
+    its entry $sp: U sets it back by s0, v0 = 0x5B, v1 = _PROBE_SP.
+    """
+    held = _RA if by == "link" else _T9
+    t, u, g = 0x1068, 0x1074, 0x1080
+    words = boundary._probe_program([
+        boundary._addu(_S0, _SP, 0), boundary._addiu(_SP, _SP, -0x20),         # 0x1010 F
+        boundary._addiu(_T8, _SP, -0x40), boundary._ori(_S1, _SP, 0),
+        boundary._sw(_T8, 0x10, _S1), boundary._sw(_RA, 0x1C, _S1),
+        boundary._beq(4, 0, 0x1028, 0x1044), _NOP,
+        boundary._lw(held, 0x10, _S1),                                         # 0x1030 one way
+        boundary._jal(0x103C if by == "link" else g), _NOP,
+        boundary._beq(0, 0, 0x103C, 0x1048), _NOP,
+        boundary._lw(held, 0x10, _S1),                                         # 0x1044 the other
+        boundary._addu(_SP, held, 0),                                          # 0x1048 both
+        boundary._lw(_RA, 0x1C, _S1),
+        boundary._i(0x05, 4, 0, (0x1060 - 0x1054) >> 2), _NOP,                 # 0x1050
+        boundary._j(t), _NOP, boundary._j(u), _NOP,                            # 0x1058, 0x1060
+        boundary._addiu(_V0, 0, 0x5A), boundary._jr(_RA), _NOP,                # 0x1068 T
+        boundary._addiu(_V0, 0, 0x5B), boundary._jr(_RA),                      # 0x1074 U
+        boundary._addu(_SP, _S0, 0),
+        boundary._jr(_RA), _NOP,                                               # 0x1080 G
+        boundary._jal(t), _NOP, boundary._jal(u), _NOP, boundary._jal(g), _NOP,
+    ])
+    assert len(words) == (g + 0x20 - boundary._PROBE_BASE) // 4, "the fixture's labels moved"
+    return words, (t, u, g)
+
+
 def _one_way_loads(shape: str) -> tuple[tuple[int, ...], tuple[int, int, int]]:
     """F moves a1 into $sp after two ways joined; the words, and the entries T, U and G.
 
@@ -444,6 +566,39 @@ class RareShapeTests(unittest.TestCase):
                 words, entries = _there_and_back(back)
                 self._assert_as_interpreted(words, entries, 0x5A, _PROBE_SP,
                                             also=(("--stack-census",),))
+
+    def test_a_stack_left_again_by_a_copy_of_its_sp(self) -> None:
+        # A copy of $sp that F took on the other stack leaves F's frame again once F is back in
+        # it: F owes no restore, and P stays on that stack.
+        for shape, back in (("move", "move"), ("move", "load"), ("addiu", "move"), ("slot", "move"),
+                            ("again", "move"), ("known", "move"), ("j", "move")):
+            with self.subTest(shape=shape, back=back):
+                words, entries, sp = _leaves_again(shape, back)
+                self._assert_as_interpreted(words, entries, 0x5A, sp,
+                                            also=(("--stack-census",),) if shape == "move" else ())
+
+    def test_a_copy_of_sp_that_one_of_two_ways_took_on_another_stack(self) -> None:
+        # Only the way through the other stack makes the copy that stack's $sp.
+        words, entries = _a_copy_one_way_takes_on_another_stack()
+        for a0, v0, v1 in ((0, 0x5A, _PROBE_SP - 0x230), (1, 0x5B, _PROBE_SP)):
+            with self.subTest(a0=a0):
+                self._assert_as_interpreted(words, entries, v0, v1, a0=a0)
+
+    def test_a_change_between_two_other_stacks_is_no_return(self) -> None:
+        # F is back only at or above where it left its frame ($sp = _PROBE_SP - 0x20), whichever
+        # way it goes from one other stack to the next, and however low the stack before it lay.
+        for offsets in ((-0x400, -0x200), (-0x200, -0x400), (-0x400, -0x500, -0x300)):
+            with self.subTest(offsets=offsets):
+                words, entries = _through_other_stacks(*offsets)
+                self._assert_as_interpreted(words, entries, 0x5A, _PROBE_SP + offsets[-1])
+
+    def test_a_loaded_word_that_one_of_two_ways_replaced(self) -> None:
+        # The marks generated code keeps end where the walk's and the interpreter's do.
+        for by in ("call", "link"):
+            words, entries = _one_way_loses_the_loaded_word(by)
+            for a0, v0, v1 in ((0, 0x5A, _SWITCHED), (1, 0x5B, _PROBE_SP)):
+                with self.subTest(by=by, a0=a0):
+                    self._assert_as_interpreted(words, entries, v0, v1, a0=a0)
 
     def test_a_move_into_sp_that_one_of_two_ways_loaded(self) -> None:
         # Before #5961 the walk kept the loaded mark only where every way had it, so F restored

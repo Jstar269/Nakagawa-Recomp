@@ -1599,8 +1599,8 @@ _KNOWN = 0x100
 _LOADED = 64
 #: _UNLOADED + r: a pseudo-register the walk keeps, for the registers a move into $sp can read
 #: (_sp_move_sources), while on no path to a word GPR r holds such a loaded word. With neither
-#: this nor _LOADED + r, some ways to the word loaded one and others did not (#5961). Only the
-#: walk's third pass (_sp_notes) keeps it.
+#: this nor _LOADED + r, some ways to the word loaded one and others did not, or r holds a copy
+#: of $sp that may be another stack's (#5961). Only the walk's third pass (_sp_notes) keeps it.
 _UNLOADED = 128
 #: A pseudo-register _sp_notes keeps while $sp stood at the entry $sp whenever a path to a word
 #: left the frame: such a body kept no frame of its own that a later write could come back to.
@@ -1636,14 +1636,16 @@ def _moves_sp_by_a_constant(w):
 def _sp_move_sources(elf, insns):
     """The registers whose loaded word can reach $sp through copies: the source of each move
     into $sp in the body, and of each copy into one of those. Empty when the body loads no word
-    into any of them, so no two ways can differ (#5961)."""
+    into any of them and has no way to another stack whose $sp it could copy, so no two ways can
+    differ (#5961)."""
     words = [w for w in (read32(elf, addr) for addr in insns) if w is not None]
     sources = {_copy_source(w) for w in words if _moves_into_sp(w)}
     copies = [((rd(w) if w >> 26 == 0 else rt(w)), _copy_source(w)) for w in words
               if sources and _copy_source(w) not in (0, 29)]
     while found := {source for target, source in copies if target in sources} - sources:
         sources |= found
-    return frozenset(sources if any(w >> 26 == 0x23 and rt(w) in sources for w in words) else ())
+    return frozenset(sources if any(w >> 26 == 0x23 and rt(w) in sources | {29}
+                                    or _writes_sp_from_registers(w) for w in words) else ())
 
 
 def _writes_sp_from_registers(w, regs=None):
@@ -1820,13 +1822,16 @@ class _SpNotes:
     have left the frame: such a word may bring the body back into it. ``mixed`` holds the moves
     into $sp of a register that holds a loaded word on some ways to it and not on others.
     ``sources`` are the registers such a word can come from, and ``loads`` the words that load
-    one of them; ``links`` maps a transfer that links in one to it, and ``calls`` are the calls.
+    one of them. ``copies`` are the copies of $sp into one of them that a path reaches after it
+    may have left the frame: on another stack such a copy counts as a loaded word, since moving
+    it into $sp from the frame leaves the frame again. ``links`` maps a transfer that links in one to it, and ``calls`` are the calls.
     ``foreign`` is _sp_exit_walk's third set. The walk's own pass puts in ``mixed`` every move
     that may belong there, and _sp_notes those that do.
     """
     again: set = dataclass_field(default_factory=set)
     mixed: set = dataclass_field(default_factory=set)
     loads: set = dataclass_field(default_factory=set)
+    copies: set = dataclass_field(default_factory=set)
     links: dict = dataclass_field(default_factory=dict)
     calls: set = dataclass_field(default_factory=set)
     sources: frozenset = frozenset()
@@ -1983,10 +1988,11 @@ def _sp_walk_pass(elf, start, insns, labels, ranges, known, work, notes=None,
         # One word's effect (_frame_step), with what it adds to the notes and their keys.
         after, kept = _frame_step(w, regs, slots, before)
         moves, source = _moves_into_sp(w), _copy_source(w)
-        if _OWN_SP not in regs and _NO_FRAME not in regs and (
-                moves or (w >> 26 == 0x23 and rt(w) == 29)):
+        left = _OWN_SP not in regs and _NO_FRAME not in regs
+        if left and (moves or (w >> 26 == 0x23 and rt(w) == 29)):
             notes.again.add(addr)
-        if moves and source not in regs and undecided(regs, source):
+        # A register at a known offset holds no loaded word, but it may hold another stack's $sp.
+        if moves and undecided(regs, source) and (left or source not in regs):
             if not exact or source in notes.sources:
                 notes.mixed.add(addr)
             if addr in (notes.mixed if exact else mixed):
@@ -1996,8 +2002,12 @@ def _sp_walk_pass(elf, start, insns, labels, ranges, known, work, notes=None,
             return after, kept
         if _OWN_SP in regs and _OWN_SP not in after and regs.get(29) != 0:
             after.pop(_NO_FRAME, None)
-        # Only the meet of two ways leaves a register with neither mark: a copy hands that on.
-        copies_mixed = source in notes.sources and source not in regs and undecided(regs, source)
+        # The meet of two ways leaves a register with neither mark, and so does a copy of $sp
+        # where only the run knows which stack it is on: a copy hands that on.
+        copies_mixed = source in notes.sources and undecided(regs, source)
+        if left and source == 29 and notes.sources & _walk_writes(w):
+            notes.copies.add(addr)
+            copies_mixed = True
         for reg in notes.sources & _walk_writes(w):
             after.pop(_UNLOADED + reg, None)
             if _LOADED + reg in after:
@@ -2205,7 +2215,8 @@ def emit_tail_transfer(target_expr, fn_symbol, resumable, stack_census=False, co
 
 def _sp_mark(addr, w, notes):
     """The statement that keeps ``_sp_loaded`` true after ``w``, or "": bit r says GPR r holds a
-    word the body loaded, or a copy of one, as the interpreter's SrLoadedWords does."""
+    word the body loaded, a copy of one, or a copy of $sp taken on another stack (``_sp_left``
+    below the entry $sp), as the interpreter's SrLoadedWords does."""
     written = notes.sources & _walk_writes(w)
     if not notes.mixed or not written:
         return ""
@@ -2213,6 +2224,8 @@ def _sp_mark(addr, w, notes):
     if addr in notes.loads:
         return f"_sp_loaded |= 0x{mask:x}u;"
     clear = f"_sp_loaded &= ~0x{mask:x}u;"
+    if notes.again and addr in notes.copies:
+        return f"{clear} if (_sp_left != _sp_entry) _sp_loaded |= 0x{mask:x}u;"
     source = _copy_source(w)
     if source not in notes.sources:
         return clear
