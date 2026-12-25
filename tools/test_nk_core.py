@@ -912,7 +912,12 @@ class NkCoreTests(unittest.TestCase):
         self.assertEqual(env["SR_BOOT_PATH"], "disc0:/PSP_GAME/SYSDIR/EBOOT.OLD")
         self.assertEqual(env["SR_FPS_CAP"], "60")
         self.assertEqual(env["SR_GPU_GE"], "1")
-        self.assertEqual(env["SR_DEBUG"], "0x20")
+        # Benchmark records performance figures, as the tools/nk_manager.ps1 profile does, and
+        # logs nothing else (#5399). Failing before: SR_DEBUG was 0x20, which logs every file operation.
+        self.assertEqual(env["SR_DEBUG"], "0")
+        self.assertEqual(env["SR_PERF"], "1")
+        self.assertEqual(env["SR_PERF_CSV"], str(self.temp_dir / "logs" / "perf.csv"))
+        self.assertEqual(env["SR_PERF_JSON"], str(self.temp_dir / "logs" / "perf.json"))
 
         # src/rt/driver.c takes image mode as
         #   --image <image> <base-hex> <entry-hex> <ref-trace> <out-trace> [--sched]

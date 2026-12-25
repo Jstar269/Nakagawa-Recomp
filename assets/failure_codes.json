@@ -1783,6 +1783,12 @@
         "player"
       ]
     },
+    "FONT_PICKER_FAILED": {
+      "stage": "host",
+      "in": [
+        "player"
+      ]
+    },
     "FOLDER_OPEN_FAILED": {
       "stage": "host",
       "in": [

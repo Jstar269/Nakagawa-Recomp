@@ -1933,6 +1933,7 @@ typedef struct {
        saves: only the record goes, and the dialog says so. */
     bool files_shared;
     const char *imported_discs[2];
+    uint64_t imported_bytes;    /* what deleting those frees, in the total */
     /* Which image leaves when another has its disc ID (#4415), else NULL. */
     const char *image_label;
     float logical_width;
