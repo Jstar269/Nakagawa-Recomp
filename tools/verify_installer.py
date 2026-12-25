@@ -19,17 +19,22 @@ The check a built installer has to pass before it is a release asset:
    files a newer release dropped), installs it, adds files and changes one installed file, then runs this
    installer over it. The folder must then equal this package's ``SHA256SUMS.txt`` plus exactly the files the
    person added or changed: the dropped files and their emptied folder are gone. The upgrade and the
-   following silent uninstall both keep the markers byte-identical. The uninstall keeps the person's files.
+   following silent uninstall both keep the markers byte-identical. The uninstall keeps the person's files;
+7. the optional Desktop shortcut (#5177). A Desktop shortcut of the same name that starts another copy (made here)
+   stops Setup when the task is selected, and stays byte-identical through a refused install, through an install
+   without the task and through its uninstall. With the task selected and no such shortcut, the upgrade of 6 makes
+   the Desktop shortcut: it starts the installed player and carries the taskbar identity, and the uninstall
+   removes it.
 
 WARNING: it plants and removes marker files in the real ``%LOCALAPPDATA%\\Nakagawa`` folders, and writes the real
-per-user uninstall entry and Start-menu shortcut while it runs, because the installer uses those places and not an
-environment variable. It only adds and removes its own files, but never run it where real Nakagawa data lives: use
-a throwaway Windows user account, Windows Sandbox or a virtual machine (the hosted CI job runs it on a fresh
-runner). If an installer under test ever deleted that data on a silent uninstall, this check would be the one that
-lost it.
+per-user uninstall entry, Start-menu shortcut and Desktop shortcut while it runs, because the installer uses those
+places and not an environment variable. It only adds and removes its own files, but never run it where real Nakagawa
+data lives: use a throwaway Windows user account, Windows Sandbox or a virtual machine (the hosted CI job runs it on
+a fresh runner). If an installer under test ever deleted that data on a silent uninstall, this check would be the one
+that lost it.
 
-It refuses to run when a shortcut of the name it tests or the installer's uninstall entry already exists, so a PC
-with an installed copy keeps it. Windows only; nothing here uses the network.
+It refuses to run when a shortcut of the name it tests, in the Start menu or on the Desktop, or the installer's
+uninstall entry already exists, so a PC with an installed copy keeps it. Windows only; nothing here uses the network.
 
     python tools/verify_installer.py --installer <setup.exe> --package-dir <unpacked ZIP> [--iscc <ISCC.exe>]
 """
@@ -231,6 +236,39 @@ def _wait_for(condition: Callable[[], bool], seconds: float = 90.0) -> bool:
     return condition()
 
 
+#: The optional task that writes the Desktop shortcut (nakagawa.iss, [Tasks]), selected on Setup's command line.
+SELECT_DESKTOP_TASK = "/TASKS=desktopicon"
+#: Setup's exit code when PrepareToInstall refuses (Inno Setup's help, "Setup Exit Codes").
+PREPARE_REFUSED = 7
+
+
+def _remove_made_shortcut(shortcut: Path) -> list[str]:
+    """Remove ``shortcut`` when it is one this check made; the reason when that failed."""
+    try:
+        if shortcut.is_file() and stage_install.read_shortcut_app_id(shortcut) == stage_install.APP_USER_MODEL_ID:
+            shortcut.unlink()  # the one this check made (the check refused to start with one present)
+    except (OSError, stage_install.InstallError) as exc:
+        return [f"cannot remove {shortcut}: {exc}"]
+    return []
+
+
+def desktop_shortcut_problem(desktop: Path, player: Path) -> str:
+    """What is wrong with the Desktop shortcut Setup made for ``player``; empty when it is right."""
+    if not desktop.is_file():
+        return f"{desktop} was not created"
+    target = stage_install.read_shortcut_target(desktop)
+    try:
+        ours = bool(target) and os.path.samefile(target, player)
+    except OSError:
+        ours = False
+    if not ours:
+        return f"{desktop} starts {target or 'nothing that can be read'}, not {player}"
+    app_id = stage_install.read_shortcut_app_id(desktop)
+    if app_id != stage_install.APP_USER_MODEL_ID:
+        return f"{desktop} carries {app_id!r}, not {stage_install.APP_USER_MODEL_ID!r}"
+    return ""
+
+
 #: The per-user folders the uninstall opt-in may delete (assets/installer/nakagawa.iss, UserDataFolder).
 USER_DATA_FOLDERS = ("config", "data", "cache", "logs", "saves")
 NESTED_SENTINEL_FOLDERS = ("data", "saves")
@@ -348,12 +386,7 @@ def _cleanup_installs(folders: tuple[Path, ...], shortcut: Path, silent_uninstal
             _wait_for(lambda: not _hkcu_key_exists(), 60.0)
     if _hkcu_key_exists():
         failures.append(f"HKCU\\{UNINSTALL_KEY} is still there; uninstall {DEFAULT_SHORTCUT_NAME} from Settings > Apps")
-    try:
-        if shortcut.is_file() and stage_install.read_shortcut_app_id(shortcut) == stage_install.APP_USER_MODEL_ID:
-            shortcut.unlink()  # the one this check made (the check refused to start with one present)
-    except (OSError, stage_install.InstallError) as exc:
-        failures.append(f"cannot remove {shortcut}: {exc}")
-    return failures
+    return failures + _remove_made_shortcut(shortcut)
 
 
 def _report_cleanup(failures: list[str], *, raise_error: bool) -> None:
@@ -376,10 +409,11 @@ def verify_installer(installer: Path, package_dir: Path, *, shortcut_name: str =
     package_dir = package_dir.resolve()
     start_menu = stage_install.start_menu_folder()
     shortcut = start_menu / f"{shortcut_name}.lnk"
-    if shortcut.exists() or _hkcu_key_exists():
+    desktop = stage_install.desktop_folder() / f"{shortcut_name}.lnk"
+    if shortcut.exists() or desktop.exists() or _hkcu_key_exists():
         raise build_installer.InstallerError(
-            f"INSTALLER_VERIFY_REFUSED: {shortcut} or the installer's uninstall entry already exists on this "
-            "PC; the check would replace and then remove it. Run it in a throwaway Windows user account, "
+            f"INSTALLER_VERIFY_REFUSED: {shortcut}, {desktop} or the installer's uninstall entry already exists on "
+            "this PC; the check would replace and then remove it. Run it in a throwaway Windows user account, "
             "Windows Sandbox or a virtual machine with no installed copy")
     local = os.environ.get("LOCALAPPDATA")
     if not local:
@@ -391,12 +425,16 @@ def verify_installer(installer: Path, package_dir: Path, *, shortcut_name: str =
     def fail(code: str, why: str):
         raise build_installer.InstallerError(f"{code}: {why}")
 
-    def install(setup: Path, folder: Path, code: str) -> None:
+    def install(setup: Path, folder: Path, code: str, *options: str) -> None:
         log = Path(temp) / f"setup-{code.lower()}.log"
-        done = subprocess.run([str(setup), *silent_install, f"/DIR={folder}", f"/LOG={log}"], capture_output=True,
-                              text=True, timeout=600, check=False)
+        done = subprocess.run([str(setup), *silent_install, *options, f"/DIR={folder}", f"/LOG={log}"],
+                              capture_output=True, text=True, timeout=600, check=False)
         if done.returncode != 0:
             fail(code, f"{setup.name} exited {done.returncode}: {done.stdout}{done.stderr}{setup_log_reason(log)}")
+
+    def check_other_desktop_shortcut_kept(when: str) -> None:
+        if not desktop.is_file() or desktop.read_bytes() != other_desktop:
+            fail("INSTALLER_TOOK_OVER_DESKTOP_SHORTCUT", f"another copy's {desktop} was changed or removed by {when}")
 
     def check_shortcut_and_entry() -> None:
         if not shortcut.is_file():
@@ -452,8 +490,26 @@ def verify_installer(installer: Path, package_dir: Path, *, shortcut_name: str =
                 fail("INSTALLER_TOOK_OVER_SHORTCUT", f"{shortcut} was changed or removed by the refused install")
             shortcut.unlink()
 
+            # The same on the Desktop, for the optional task (#5177). Selected, Setup refuses for that reason and
+            # changes nothing. The other copy's shortcut then stays through the next install and its uninstall, which
+            # leave the task at its default, unchecked.
+            stage_install.write_shortcut(desktop, other)
+            other_desktop = desktop.read_bytes()
+            log = Path(temp) / "setup-desktop-refused.log"
+            refused = subprocess.run([str(installer), *silent_install, SELECT_DESKTOP_TASK, f"/DIR={dest}",
+                                      f"/LOG={log}"], capture_output=True, text=True, timeout=600, check=False)
+            check_other_desktop_shortcut_kept("the install that has to refuse")
+            if _hkcu_key_exists() or shortcut.exists() or (dest.exists() and any(dest.rglob("*"))):
+                fail("INSTALLER_TOOK_OVER_DESKTOP_SHORTCUT",
+                     f"Setup exited {refused.returncode} and installed with another copy's {desktop} there")
+            if refused.returncode != PREPARE_REFUSED:
+                fail("INSTALLER_DESKTOP_REFUSAL_UNKNOWN",
+                     f"Setup exited {refused.returncode}, not {PREPARE_REFUSED}, with another copy's {desktop} "
+                     f"there{setup_log_reason(log)}")
+
             # 2. The install itself.
             install(installer, dest, "INSTALLER_INSTALL_FAILED")
+            check_other_desktop_shortcut_kept("an install without the task")
             problems = compare_installed(package_dir, dest)
             if problems:
                 fail("INSTALLER_INSTALL_DIFFERS", "; ".join(problems[:8]))
@@ -488,25 +544,35 @@ def verify_installer(installer: Path, package_dir: Path, *, shortcut_name: str =
             if problems:
                 fail("INSTALLER_UNINSTALL_TOUCHED_USER_DATA", "; ".join(problems))
             result["left_after_uninstall"] = left
+            check_other_desktop_shortcut_kept("the uninstall of an install without the task")
+            desktop.unlink()
 
             # 5. An upgrade in place: the older release, the person's files and one installed file they changed,
             #    then this installer over it. Setup removes exactly the files the older install's own
-            #    SHA256SUMS.txt lists, the new one does not, and that are unchanged; nothing else.
+            #    SHA256SUMS.txt lists, the new one does not, and that are unchanged; nothing else. The older one
+            #    makes no Desktop shortcut; this installer runs with the task selected and does, until the uninstall.
             install(older_setup, upgraded, "INSTALLER_UPGRADE_OLDER_FAILED")
             problems = compare_installed(older_package, upgraded)
             if problems:
                 fail("INSTALLER_UPGRADE_OLDER_DIFFERS", "; ".join(problems[:8]))
             add_person_files(upgraded)
             (upgraded / UPGRADE_EDITED).write_text("changed by the person\n", encoding="utf-8")
-            install(installer, upgraded, "INSTALLER_UPGRADE_FAILED")
+            if desktop.exists():
+                fail("INSTALLER_UNASKED_DESKTOP_SHORTCUT", f"{desktop} was created although the task is unchecked")
+            install(installer, upgraded, "INSTALLER_UPGRADE_FAILED", SELECT_DESKTOP_TASK)
             problems = upgrade_problems(package_dir, upgraded)
             if problems:
                 fail("INSTALLER_UPGRADE_DIFFERS", "; ".join(problems[:8]))
             check_shortcut_and_entry()
+            wrong = desktop_shortcut_problem(desktop, upgraded / "bin" / "nakagawa_player.exe")
+            if wrong:
+                fail("INSTALLER_DESKTOP_SHORTCUT", wrong)
             problems = sentinels.problems()
             if problems:
                 fail("INSTALLER_UPGRADE_TOUCHED_USER_DATA", "; ".join(problems))
             left = uninstall(upgraded)
+            if not _wait_for(lambda: not desktop.exists(), 30.0):
+                fail("INSTALLER_UNINSTALL_LEFT_DESKTOP_SHORTCUT", f"{desktop} is still there after the uninstall")
             lost = sorted(set(PERSON_FILES) - set(left))
             if lost:
                 fail("INSTALLER_UNINSTALL_LEFTOVER", f"the uninstall after the upgrade removed {lost}")
@@ -519,12 +585,15 @@ def verify_installer(installer: Path, package_dir: Path, *, shortcut_name: str =
             result["upgrade_removed"] = list(UPGRADE_DROPPED)
             result["upgrade_kept"] = sorted({*PERSON_FILES, UPGRADE_EDITED})
             result["user_data_sentinels_kept"] = len(sentinels.files)
+            result["desktop_shortcut"] = ["refused over another copy's", "another copy's kept without the task",
+                                          "created with the task", "removed by the uninstall"]
             result["status"] = "PASS"
             completed = True
         finally:
             cleanup_failures: list[str] = []
             try:
                 cleanup_failures = _cleanup_installs((upgraded, dest), shortcut, silent_uninstall)
+                cleanup_failures += _remove_made_shortcut(desktop)
             finally:
                 sentinels.remove()
                 shutil.rmtree(dest, ignore_errors=True)
@@ -537,7 +606,7 @@ def verify_installer(installer: Path, package_dir: Path, *, shortcut_name: str =
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__.split("\n\n", 1)[0],
                                      epilog="WARNING: writes marker files into the real %LOCALAPPDATA%\\Nakagawa "
-                                            "folders and the real per-user uninstall entry and Start-menu shortcut; "
+                                            "folders and the real per-user uninstall entry, Start-menu and Desktop shortcuts; "
                                             "never run it where real Nakagawa data lives. Use a throwaway Windows "
                                             "user account, Windows Sandbox or a virtual machine.")
     parser.add_argument("--installer", type=Path, required=True)

@@ -19,6 +19,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import types
 import unittest
 import unittest.mock
 from typing import Any
@@ -936,6 +937,211 @@ class VerifierPureTests(unittest.TestCase):
             self.skipTest("this host is Windows")
         with self.assertRaisesRegex(build_installer.InstallerError, "INSTALLER_VERIFY_UNSUPPORTED"):
             verify_installer.verify_installer(Path("x.exe"), self.package)
+
+
+class _StandInWindows:
+    """Setup, its uninstaller and the per-user places, as files below ``root``: enough for the whole check.
+
+    ``fault`` makes it go wrong in one way, as a changed installer script could. A shortcut is a JSON file with
+    its target and taskbar identity. It shows the check's logic; what a real Setup does, only Windows shows."""
+
+    def __init__(self, root: Path, fault: str = "") -> None:
+        self.fault = fault
+        self.temp = root / "temp"
+        self.start_menu, self.desktop, self.local = root / "start-menu", root / "desktop", root / "local"
+        for folder in (self.temp, self.start_menu, self.desktop, self.local):
+            folder.mkdir()
+        self.packages: dict[str, Path] = {}
+        self.entry: Path | None = None
+        self.made_desktop = False
+        self.running = False
+        self.commands: list[list[str]] = []
+
+    def link(self, folder: Path) -> Path:
+        return folder / f"{verify_installer.DEFAULT_SHORTCUT_NAME}.lnk"
+
+    def write_shortcut(self, shortcut: Path, copy: Path, app_id: str = stage_install.APP_USER_MODEL_ID) -> None:
+        shortcut.write_text(json.dumps({"target": str(copy / "bin" / "nakagawa_player.exe"), "app_id": app_id}),
+                            encoding="utf-8")
+
+    @staticmethod
+    def read(shortcut: Path, key: str) -> str:
+        return str(json.loads(shortcut.read_text(encoding="utf-8"))[key])
+
+    def build(self, package: Path, _version: str, _out: Path, **_options: Any) -> dict[str, str]:
+        self.packages["older-setup.exe"] = package
+        return {"installer": "older-setup.exe"}
+
+    def hold_open(self, _path: Path):
+        self.running = True
+        return lambda: setattr(self, "running", False)
+
+    def run(self, command: list[str], **_options: Any) -> subprocess.CompletedProcess[str]:
+        self.commands.append(command)
+        program = Path(command[0])
+        code = self._uninstall(program.parent) if program.name == "unins000.exe" else self._setup(
+            self.packages[program.name], command)
+        return subprocess.CompletedProcess(command, code, "", "")
+
+    def _other_copys(self, shortcut: Path, folder: Path) -> bool:
+        if not shortcut.is_file():
+            return False
+        target = Path(self.read(shortcut, "target"))
+        return target.is_file() and target != folder / "bin" / "nakagawa_player.exe"
+
+    def _setup(self, package: Path, command: list[str]) -> int:
+        folder = Path(next(part for part in command if part.startswith("/DIR=")).removeprefix("/DIR="))
+        task = "/TASKS=desktopicon" in command
+        desktop = self.link(self.desktop)
+        refuse = self._other_copys(self.link(self.start_menu), folder)
+        if task and self.fault != "takes over" and self._other_copys(desktop, folder):
+            refuse = True
+            if self.fault == "deletes, then refuses":
+                desktop.unlink()
+            elif self.fault == "refuses with a shortcut made":
+                self.write_shortcut(self.link(self.start_menu), folder)
+            elif self.fault == "fails for another reason":
+                return 1
+        if refuse:
+            return 7
+        self._copy(package, folder)
+        self.entry = folder
+        self.write_shortcut(self.link(self.start_menu), folder)
+        unasked = self.fault == "unchecked replaces" or (self.fault == "unasked" and not desktop.exists())
+        if (task and self.fault != "task ignored") or unasked:
+            made_for = folder.parent / "other-copy" if self.fault == "wrong target" else folder
+            self.write_shortcut(desktop, made_for, *([""] if self.fault == "no identity" else []))
+            self.made_desktop = True
+        return 0
+
+    @staticmethod
+    def _copy(package: Path, folder: Path) -> None:
+        """Copy the package, then delete what the previous one alone listed and nobody changed."""
+        before = build_installer.read_sums(folder) if (folder / build_installer.SUMS_NAME).is_file() else {}
+        shutil.copytree(package, folder, dirs_exist_ok=True)
+        for name in set(before) - set(build_installer.read_sums(package)):
+            path = folder / name
+            if build_installer.sha256_file(path) == before[name]:
+                path.unlink()
+                for parent in list(path.relative_to(folder).parents)[:-1]:
+                    if not any((folder / parent).iterdir()):
+                        (folder / parent).rmdir()
+        (folder / "unins000.exe").write_bytes(b"uninstaller")
+
+    def _uninstall(self, folder: Path) -> int:
+        if self.running:
+            return 1
+        for name in build_installer.read_sums(folder):
+            (folder / name).unlink(missing_ok=True)
+        (folder / build_installer.SUMS_NAME).unlink()
+        (folder / "unins000.exe").unlink()
+        self.link(self.start_menu).unlink()
+        if (self.made_desktop and self.fault != "uninstall leaves it") or self.fault == "uninstall removes another's":
+            self.link(self.desktop).unlink(missing_ok=True)
+        self.made_desktop = False
+        self.entry = None
+        return 0
+
+
+class DesktopShortcutTests(unittest.TestCase):
+    """#5177: the check exercises the optional Desktop shortcut. Runs on every host, with ``_StandInWindows``."""
+
+    def setUp(self) -> None:
+        temp = tempfile.TemporaryDirectory(prefix="nk-installer-desktop-")
+        self.addCleanup(temp.cleanup)
+        self.root = Path(temp.name).resolve()
+        self.package = self.root / "package"
+        (self.package / "bin").mkdir(parents=True)
+        for name in ("bin/nakagawa_player.exe", "LICENSE", "NOTICE.md", "CREDITS.md"):
+            (self.package / name).write_text(name, encoding="utf-8")
+        stage_install.write_sha256sums(self.package)
+
+    def _check(self, windows: _StandInWindows) -> tuple[int, str, str]:
+        """``main`` on the stand-in: its exit code, what it printed and its errors."""
+        windows.packages["setup.exe"] = self.package
+        patch = unittest.mock.patch.object
+        # The verifier alone sees Windows: pathlib and tempfile keep the real ``os``.
+        as_windows = types.SimpleNamespace(name="nt", environ=os.environ, path=os.path)
+        out, err = io.StringIO(), io.StringIO()
+        with patch(verify_installer, "os", as_windows), \
+                unittest.mock.patch.dict(os.environ, {"LOCALAPPDATA": str(windows.local)}), \
+                patch(tempfile, "tempdir", str(windows.temp)), \
+                patch(stage_install, "start_menu_folder", return_value=windows.start_menu), \
+                patch(stage_install, "desktop_folder", return_value=windows.desktop), \
+                patch(stage_install, "write_shortcut", side_effect=windows.write_shortcut), \
+                patch(stage_install, "read_shortcut_target", side_effect=lambda link: windows.read(link, "target")), \
+                patch(stage_install, "read_shortcut_app_id", side_effect=lambda link: windows.read(link, "app_id")), \
+                patch(build_installer, "build_installer", side_effect=windows.build), \
+                patch(verify_installer, "_hkcu_key_exists", side_effect=lambda: windows.entry is not None), \
+                patch(verify_installer, "_hklm_key_exists", return_value=False), \
+                patch(verify_installer, "_hold_open", side_effect=windows.hold_open), \
+                patch(verify_installer, "_wait_for", side_effect=lambda condition, _seconds=0.0: condition()), \
+                patch(verify_installer.subprocess, "run", side_effect=windows.run), \
+                unittest.mock.patch("sys.stdout", new=out), unittest.mock.patch("sys.stderr", new=err):
+            code = verify_installer.main(["--installer", "setup.exe", "--package-dir", str(self.package)])
+        return code, out.getvalue(), err.getvalue()
+
+    def _left(self, windows: _StandInWindows) -> list[Path]:
+        return [path for folder in (windows.start_menu, windows.desktop, windows.local, windows.temp)
+                for path in folder.rglob("*") if path.is_file()]
+
+    def test_a_right_installer_passes_and_nothing_is_left(self) -> None:
+        windows = _StandInWindows(self.root)
+        code, out, err = self._check(windows)
+        self.assertEqual((code, err), (0, ""))
+        result = json.loads(out)
+        self.assertEqual(result["status"], "PASS")
+        self.assertEqual(len(result["desktop_shortcut"]), 4)
+        self.assertEqual(self._left(windows), [])
+        # The task is selected twice, once to be refused and once to be made, and never otherwise.
+        setups = [command for command in windows.commands if not command[0].endswith("unins000.exe")]
+        self.assertEqual([verify_installer.SELECT_DESKTOP_TASK in command for command in setups],
+                         [False, True, False, False, True])
+
+    def test_the_task_on_the_command_line_is_the_scripts(self) -> None:
+        name = verify_installer.SELECT_DESKTOP_TASK.removeprefix("/TASKS=")
+        script = SCRIPT.read_text(encoding="utf-8")
+        self.assertIn(f'Name: "{name}"', _section(script, "Tasks"))
+        self.assertIn(f"Tasks: {name}", _section(script, "Icons"))
+
+    def test_each_wrong_desktop_shortcut_fails_the_check_by_name(self) -> None:
+        cases = {
+            # Another copy's shortcut, with the task selected.
+            "takes over": ("INSTALLER_TOOK_OVER_DESKTOP_SHORTCUT", "the install that has to refuse"),
+            "deletes, then refuses": ("INSTALLER_TOOK_OVER_DESKTOP_SHORTCUT", "the install that has to refuse"),
+            "refuses with a shortcut made": ("INSTALLER_TOOK_OVER_DESKTOP_SHORTCUT", "Setup exited 7 and installed"),
+            "fails for another reason": ("INSTALLER_DESKTOP_REFUSAL_UNKNOWN", "Setup exited 1, not 7"),
+            # Another copy's shortcut, with the task unchecked.
+            "unchecked replaces": ("INSTALLER_TOOK_OVER_DESKTOP_SHORTCUT", "removed by an install without"),
+            "uninstall removes another's": ("INSTALLER_TOOK_OVER_DESKTOP_SHORTCUT", "the uninstall of an install"),
+            # Its own.
+            "unasked": ("INSTALLER_UNASKED_DESKTOP_SHORTCUT", "although the task is unchecked"),
+            "task ignored": ("INSTALLER_DESKTOP_SHORTCUT", "was not created"),
+            "wrong target": ("INSTALLER_DESKTOP_SHORTCUT", "other-copy"),
+            "no identity": ("INSTALLER_DESKTOP_SHORTCUT", f"carries '', not '{stage_install.APP_USER_MODEL_ID}'"),
+            "uninstall leaves it": ("INSTALLER_UNINSTALL_LEFT_DESKTOP_SHORTCUT", "is still there"),
+        }
+        for number, (fault, (code, words)) in enumerate(cases.items()):
+            with self.subTest(fault=fault):
+                root = self.root / str(number)
+                root.mkdir()
+                windows = _StandInWindows(root, fault)
+                exit_code, out, err = self._check(windows)
+                self.assertEqual((exit_code, out), (1, ""))
+                self.assertTrue(err.startswith(f"{code}: "), err)
+                self.assertIn(words, err)
+                self.assertEqual(self._left(windows), [], "a failed check cleans up too")
+
+    def test_a_desktop_shortcut_that_is_there_before_stops_the_check(self) -> None:
+        windows = _StandInWindows(self.root)
+        mine = windows.link(windows.desktop)
+        mine.write_bytes(b"the person's own shortcut")
+        code, _, err = self._check(windows)
+        self.assertEqual(code, 1)
+        self.assertRegex(err, r"\AINSTALLER_VERIFY_REFUSED: .*desktop")
+        self.assertEqual(mine.read_bytes(), b"the person's own shortcut")
+        self.assertEqual(windows.commands, [], "nothing was started")
+        self.assertEqual(self._left(windows), [mine])
 
 
 def _short_path(path: Path) -> str | None:
