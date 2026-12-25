@@ -610,19 +610,19 @@ static bool player_ui_register_font(NkUiTtf *ttf, int font, const char *path) {
                                   : nk_ui_ttf_add_font(ttf, font, path);
 }
 
+/* The face from the first folder that has it. The Japanese face, read later, keeps every
+   folder's copy, so a copy that cannot be read then is passed over for the next (#5934). */
 static bool player_ui_add_font(NkUiTtf *ttf, int font, const char *base_path,
                                const char *relative_path) {
     char path[2u * NK_MAX_PATH];
-    if (base_path != NULL &&
-        player_ui_join_path(base_path, relative_path, path, sizeof(path)) &&
-        player_ui_file_exists(path) && player_ui_register_font(ttf, font, path)) {
-        return true;
+    bool added = base_path != NULL &&
+                 player_ui_join_path(base_path, relative_path, path, sizeof(path)) &&
+                 player_ui_file_exists(path) && player_ui_register_font(ttf, font, path);
+    if ((!added || font == NK_UI_FONT_CJK) && player_ui_assets_from_working_folder() &&
+        player_ui_file_exists(relative_path)) {
+        added = player_ui_register_font(ttf, font, relative_path) || added;
     }
-    if (player_ui_assets_from_working_folder() && player_ui_file_exists(relative_path) &&
-        player_ui_register_font(ttf, font, relative_path)) {
-        return true;
-    }
-    return false;
+    return added;
 }
 
 /* The launcher-unavailable reason names the fonts folder the way this

@@ -1103,6 +1103,64 @@ static void test_unreadable_font_is_not_reported_missing(const char *root, int e
     CHECK(test_chdir(saved) == 0, "unreadable font: the working directory comes back");
 }
 
+/* #5934: the Japanese face is only noted at the start and read when a text first needs it. When
+   the first folder's copy cannot be opened by then, or holds no font, the second folder's copy
+   is read, and a Japanese title is the same as with nothing wrong. The first folder holds every
+   face; the working directory, the repository root here, is the second. Failing before: the
+   second copy was never tried, so the title had no glyphs. */
+static void test_second_japanese_font_is_used(const char *root) {
+    static const char title[] = "\xE6\x97\xA5\xE6\x9C\xAC\xE8\xAA\x9E";
+    static const char *const what[] = {"gone", "holds no font"};
+    const char *build = SR_SELFTEST_BUILD_ROOT;
+    char folder[1024];
+    char japanese[1200];
+    char error[256];
+    NkUiGlyph want[8];
+    int want_count = 0;
+    /* 0: the fonts as they are, for comparison; then the first copy gone, and one that is no
+       font. */
+    for (int c = 0; c < 3; ++c) {
+        NkOverlayFonts *fonts;
+        const NkUiTextBackend *text;
+        NkUiGlyph glyphs[8];
+        NkUiGlyphBitmap bitmap;
+        bool ready = snprintf(folder, sizeof(folder), "%s/overlay-host-second-font-%d", build, c) <
+                         (int)sizeof(folder) &&
+                     snprintf(japanese, sizeof(japanese), "%s/%s", folder,
+                              nk_ui_font_path(NK_UI_FONT_CJK)) < (int)sizeof(japanese);
+        int count;
+        for (int font = 0; font < NK_UI_FONT_COUNT && ready; ++font) {
+            ready = copy_font(root, folder, nk_ui_font_path(font));
+        }
+        CHECK(ready, "second font: the fonts are copied into the first folder");
+        if (!ready) return;
+        fonts = nk_overlay_fonts_create(folder, error, sizeof(error));
+        CHECK(fonts != NULL, "second font: the fonts open");
+        if (fonts == NULL) return;
+        if (c == 1) ready = SDL_RemovePath(japanese);
+        if (c == 2) ready = SDL_SaveFile(japanese, "not a font", 10u);
+        CHECK(ready, "second font: the first copy is spoiled after the start");
+        text = nk_overlay_fonts_text(fonts);
+        count = text->shape(text->user, NK_UI_FONT_BODY, 24, title, sizeof(title) - 1u, glyphs, 8);
+        if (c == 0) {
+            CHECK(count == 3 && glyphs[0].glyph != glyphs[1].glyph, "second font: the title's glyphs");
+            memcpy(want, glyphs, sizeof(want));
+            want_count = count;
+        } else {
+            bool same = count == want_count;
+            for (int i = 0; i < count && same; ++i) {
+                memset(&bitmap, 0, sizeof(bitmap));
+                same = glyphs[i].glyph == want[i].glyph && glyphs[i].x == want[i].x &&
+                       text->raster(text->user, NK_UI_FONT_BODY, 24, glyphs[i].glyph, &bitmap) &&
+                       bitmap.width > 0 && bitmap.height > 0;
+            }
+            CHECK(same, "second font: the title is drawn from the second folder's copy");
+            if (!same) fprintf(stderr, "  (the first copy is %s)\n", what[c - 1]);
+        }
+        nk_overlay_fonts_destroy(fonts);
+    }
+}
+
 /* Audit 2026-11-17 (F-2621b1f6): a release runtime never reads a UI font from its working
    folder, which a shortcut or file association may set to any folder; only a test build does,
    and SR_UI_TEST_NO_WORKING_FOLDER shows what a release build does. The working directory
@@ -1187,6 +1245,7 @@ int main(int argc, char **argv) {
     test_fonts_from_a_utf8_folder(root);
     test_unreadable_font_is_not_reported_missing(root, NK_UI_FONT_BODY);
     test_unreadable_font_is_not_reported_missing(root, NK_UI_FONT_CJK);
+    test_second_japanese_font_is_used(root);
     test_one_font_set_per_process(root);
     g_host = nk_overlay_host_create(root, error, sizeof(error));
     if (g_host == NULL) {
