@@ -11,6 +11,7 @@
  * on 2026-10-31 (#307). */
 
 #include "hle_internal.h"
+#include "hle_power.h"
 
 /* TD-27 opt-in stale translated-code detector (see src/rt/stale_code.h).
  *
@@ -232,6 +233,10 @@ void sr_stale_note_cache_op(uint32_t addr) {
  *       and destination differ modulo 16: per byte +0.003895 us at 4-byte,
  *       +0.015319 us at 2-byte and +0.038116 us at 1-byte relative alignment,
  *       none at 8-byte (main RAM to main RAM, 0x10000 bytes);
+ *     - that duration follows the clocks: at 333/166 MHz the least disturbed
+ *       calls of 0x1000 to 0x100000 bytes take 0.65 of their time at 222/111 MHz
+ *       (PSP-DMAC-003, main RAM to main RAM), so it is scaled by 111 / the bus
+ *       clock;
  *     - callers queued behind a pending transfer are served in arrival order,
  *       whatever their priorities (b3, 16/16 in both orders).
  *
@@ -249,8 +254,13 @@ void sr_stale_note_cache_op(uint32_t addr) {
  *
  * UNMEASURED (explicit runtime choices, not PSP facts):
  *   - sizes from 0x110 to 0x1ff take the 0x200-0x400 segment of the timing
- *     table extended downwards, and sizes above 0x100000 the 0x80000-0x100000
- *     segment extended upwards;
+ *     table extended downwards. Sizes above 0x100000 take the
+ *     0x80000-0x100000 segment extended upwards: PSP-DMAC-003 measured them
+ *     under the XMB, whose own work slows every long transfer, and there the
+ *     time per byte is the same from 1 to 8 MiB within 7 %, so the extension's
+ *     constant rate holds and its value stays the table's;
+ *   - the clock scaling was measured with the CPU clock at twice the bus clock
+ *     and is applied to every pair of clocks and memories;
  *   - the relative-alignment surcharges were measured main RAM to main RAM
  *     and are applied to every memory pair; a destination that is not 16-byte
  *     aligned while the source shares its phase measured 3-6 % slower, which
@@ -320,13 +330,16 @@ static uint64_t dmac_row_x100(const uint32_t *row, uint32_t n) {
     return y > 0 ? (uint64_t)y : 0u;
 }
 
-/* Guest microseconds a channel transfer of n bytes keeps its caller blocked. */
+/* Guest microseconds a channel transfer of n bytes keeps its caller blocked. The table was
+ * measured at the power-on clocks, 222/111 MHz. */
 static uint32_t dmac_duration_us(uint32_t dst, uint32_t src, uint32_t n) {
     const int pair = (dmac_is_vram(src) ? 2 : 0) + (dmac_is_vram(dst) ? 1 : 0);
     uint64_t x100 = dmac_row_x100(k_dmac_us_x100[pair], n);
     const uint32_t rel = (src - dst) & 15u;
     const int cls = (rel & 7u) == 0u ? 0 : (rel & 3u) == 0u ? 1 : (rel & 1u) == 0u ? 2 : 3;
     x100 += (uint64_t)n * k_dmac_misalign_ppm[cls] / 10000u;
+    const uint32_t bus = sr_power_bus_clock_mhz();
+    if (bus != 0u) x100 = x100 * SR_POWER_BOOT_BUS_MHZ / bus;
     const uint64_t us = (x100 + 50u) / 100u;
     return us > UINT32_MAX ? UINT32_MAX : (uint32_t)us;
 }

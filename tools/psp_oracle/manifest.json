@@ -104,6 +104,24 @@
       "reset": "one PRX launch, in a game context (the probe refuses any scanout: #3343); PSPLink soft reset before the next launch"
     },
     {
+      "id": "PSP-DMAC-003",
+      "status": "implemented",
+      "hardware_evidence": "MEASURED",
+      "evidence_ref": "docs/HARDWARE_ORACLE.md#measured-to-date-index-exact-cells-only-do-not-generalize",
+      "evidence_cases": ["tl-*", "clk-*", "tp-*", "dma-timing-large-done"],
+      "measurement_note": "Measured by two 2026-12-23 (UTC) PSP-3000 launches (system software 6.61, pspver recorded as 6.6.0; custom firmware ARK-5 5.2.0, operator-declared; PSPLink v3.2.1; boots 352 and 353, XMB context, one launch per boot after the transport-write preflight) of commit 9fa372c2f, case dma-timing-large: 24 records and the done record, all PASS, acceptance-eligible with 0 blockers. The shortest calls at 333/166 MHz take 0.65 to 0.66 of their time at 222/111 MHz, and the time per byte is the same at 1 and 8 MiB within 7 %.",
+      "group": "dmac",
+      "source": "tests/fixtures/psp_oracle/probe_dmac_timing.c",
+      "prx": "dma_timing_large.prx",
+      "apis": ["sceDmacMemcpy", "scePowerSetClockFrequency", "sceKernelAllocPartitionMemory", "sceKernelGetBlockHeadAddr", "sceKernelFreePartitionMemory", "sceKernelDcacheWritebackInvalidateRange", "sceKernelGetSystemTimeLow"],
+      "diagnostic_case_ids": ["dma-timing-large"],
+      "case_ids": ["tl-*", "clk-*", "tp-*", "dma-timing-large-done"],
+      "invariant": "#303: how long sceDmacMemcpy keeps its caller for 0x1000 to 0x800000 bytes between two main-RAM blocks at two clock pairs, with every byte of each destination checked, and whether the distance between the spans changes it.",
+      "issues": [303],
+      "risk": "low; DMA only between two probe-owned partition-2 blocks, each longer than the largest request and its guard; the clocks are volatile and the ones found are put back; no VRAM",
+      "reset": "one PRX launch; a Nakagawa Link restart before the next launch"
+    },
+    {
       "id": "PSP-TRANSPORT-001",
       "status": "implemented",
       "hardware_evidence": "MEASURED",
