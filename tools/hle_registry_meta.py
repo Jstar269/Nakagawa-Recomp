@@ -476,7 +476,7 @@ HANDLER_METADATA: dict[str, HandlerMetadata] = {
             "PSPAutotests tests/audio/atrac/getremainframe.expected (e37443a6, recorded on a PSP): the frames left for each halfway size",
             "tests/native/hle_thread_selftest.c:test_atrac_set_entry_points_1379",
         ],
-        "limitation": "the halfway buffer, its completion and its refusal are source-tested on the project's own track; the recorded sizes are not replayed",
+        "limitation": "six recorded halfway sizes give the recorded frames on the project's own track of the same shape; the buffer's completion and its refusal are source-tested",
     },
     "h_AtracSetMOutData": {
         "status": "partial",
@@ -536,7 +536,7 @@ HANDLER_METADATA: dict[str, HandlerMetadata] = {
             "tests/native/hle_thread_selftest.c:test_atrac_reset_refill_stream",
             "tests/native/hle_thread_selftest.c:test_atrac_context_abi",
         ],
-        "limitation": "the ring's wrap and refill are source-tested on the project's own track; the recorded offsets are not replayed, and an unmapped pointer is skipped",
+        "limitation": "the ring's wrap and refill are source-tested on the project's own track; of the recorded offsets only the refill at a loop is replayed, what it answers once the last loop is queued is not measured, and an unmapped pointer is skipped",
     },
     "h_AtracGetSecondBufferInfo": {
         "status": "partial",
@@ -544,7 +544,7 @@ HANDLER_METADATA: dict[str, HandlerMetadata] = {
             "PSPAutotests tests/audio/atrac/second/getinfo.expected (e37443a6, recorded on a PSP): 0x80630022 with 0 and 0 when no second buffer is needed, 0x80630005 for an unused id",
             "tests/native/hle_thread_selftest.c:test_td24d_hle_batch",
         ],
-        "limitation": "the not-needed and unused-id cells are pinned; the recorded position and size of a track looping in its middle have no test, and the recorded codes for a context with no data (0x80630010) and for a low-level one (0x80630031, 0x80630040) are not produced here",
+        "limitation": "the not-needed, unused-id and no-data cells and the recorded positions and sizes of tracks looping in their middle are pinned; the recorded codes for a low-level context (0x80630031, 0x80630040) are not produced here",
     },
     "h_AtracIsSecondBufferNeeded": {
         "status": "partial",
@@ -553,7 +553,7 @@ HANDLER_METADATA: dict[str, HandlerMetadata] = {
             "tests/native/hle_thread_selftest.c:test_td24c_atrac_info_batch",
             "tests/native/hle_thread_selftest.c:test_atrac_set_entry_points_1379",
         ],
-        "limitation": "answers 1 while a streamed track has bytes left to feed, where the PSP recorded 0 for an unlooped stream; the recorded codes for a context with no data (0x80630010) and for a low-level one (0x80630031, 0x80630040) are not produced here",
+        "limitation": "the recorded answers are pinned, 0x80630010 for a context with no data among them; the recorded codes for a low-level context (0x80630031, 0x80630040) are not produced here, and plain ATRAC3 follows ATRAC3+, inferred",
     },
     "h_AtracGetBufferInfoForResetting": {
         "status": "partial",
@@ -562,7 +562,7 @@ HANDLER_METADATA: dict[str, HandlerMetadata] = {
             "tests/native/hle_thread_selftest.c:test_atrac_reset_refill_stream",
             "tests/native/hle_thread_selftest.c:test_td24d_hle_batch",
         ],
-        "limitation": "the refill at sample 0 and the refusals are source-tested; the recorded records of other samples are not replayed; both spellings share this handler",
+        "limitation": "the recorded refills of nine samples of a stream and one of a halfway buffer are replayed on the project's own ATRAC3+ track of the same shape; plain ATRAC3 follows the same rule, inferred; both spellings share this handler",
     },
     "h_AtracGetChannel": {
         "status": "partial",
@@ -5165,15 +5165,15 @@ WAIVERS: tuple[FindingWaiver, ...] = ()
 # still needs. tools/test_hle_manifest.py fails when an unreviewed handler has no line. Drop a
 # handler's line in the change that gives it a status.
 UNREVIEWED_REASONS: dict[str, str] = {
-    "h_AtracAddStreamData": "#5844 changes the buffer rules it feeds; review against addstreamdata.expected once it lands",
-    "h_AtracDecodeData": "#5344 changes the last call of a track; the PSP-AT3-002 cells cited at the handler have no record in docs/HARDWARE_ORACLE.md yet",
+    "h_AtracAddStreamData": "to be reviewed against addstreamdata.expected, now that #5844 has settled the buffer rules it feeds",
+    "h_AtracDecodeData": "the PSP-AT3-002 cells cited at the handler have no record in docs/HARDWARE_ORACLE.md yet",
     "h_AtracEndEntry": "counts the call and answers 0; what the PSP frees, and its result while an id is in use, need a PSP measurement",
     "h_AtracGetInternalErrorInfo": "answers 0 for every id in use; no recorded cell reads a stored decoder error, so that needs a PSP measurement",
-    "h_AtracGetLoopStatus": "#5844 changes the loop points it reads; review against atractest.expected once it lands",
-    "h_AtracGetNextDecodePosition": "#5344 changes it; the PSP-AT3-002 cells cited at the handler have no record in docs/HARDWARE_ORACLE.md yet",
-    "h_AtracGetNextSample": "#5344 changes it; the PSP-AT3-002 cells cited at the handler have no record in docs/HARDWARE_ORACLE.md yet",
-    "h_AtracResetPlayPosition": "#5844 changes it; review against resetpos.expected once it lands",
-    "h_AtracSetSecondBuffer": "#5844 changes it; review against second/setbuffer.expected once it lands",
+    "h_AtracGetLoopStatus": "to be reviewed against atractest.expected, now that #5844 has settled the loop points it reads",
+    "h_AtracGetNextDecodePosition": "the PSP-AT3-002 cells cited at the handler have no record in docs/HARDWARE_ORACLE.md yet",
+    "h_AtracGetNextSample": "the PSP-AT3-002 cells cited at the handler have no record in docs/HARDWARE_ORACLE.md yet",
+    "h_AtracResetPlayPosition": "to be reviewed against resetpos.expected, now that #5844 has landed",
+    "h_AtracSetSecondBuffer": "to be reviewed against second/setbuffer.expected, now that #5844 has landed",
     "h_AudioOutputPanned": "must be compared with blocking/errors.expected and sceaudio/output.expected as #5793 left it",
     "h_CacheInvalidateAllOther": "serves sceKernelIcacheInvalidateAll and sceKernelIcacheClearAll; the result of each needs a PSP measurement",
     "h_CacheInvalidateRangeOther": "the results for a NULL, misaligned or oversized range need a PSP measurement",

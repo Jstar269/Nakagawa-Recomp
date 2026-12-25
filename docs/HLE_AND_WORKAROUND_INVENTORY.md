@@ -177,7 +177,7 @@ Semantic handler census: **666** handlers across **30** API families, covering *
   - Evidence: PSPAutotests tests/audio/atrac/replay.expected (e37443a6, recorded on a PSP): 64 for the 64 kbps test file
   - Evidence: tests/native/hle_thread_selftest.c:test_td24c_atrac_info_batch
 - **`h_AtracGetBufferInfoForResetting`** (`sceAtrac`): `sceAtracGetBufferInfoForResetting` (0x2dd3e298), `sceAtracGetBufferInfoForReseting` (0xca3ca3d2)
-  - Limitation: the refill at sample 0 and the refusals are source-tested; the recorded records of other samples are not replayed; both spellings share this handler
+  - Limitation: the recorded refills of nine samples of a stream and one of a halfway buffer are replayed on the project's own ATRAC3+ track of the same shape; plain ATRAC3 follows the same rule, inferred; both spellings share this handler
   - Evidence: PSPAutotests tests/audio/atrac/resetpos.expected (e37443a6, recorded on a PSP): 0x80630005 with the record untouched for an id not in use, the refill's record otherwise
   - Evidence: tests/native/hle_thread_selftest.c:test_atrac_reset_refill_stream
   - Evidence: tests/native/hle_thread_selftest.c:test_td24d_hle_batch
@@ -208,7 +208,7 @@ Semantic handler census: **666** handlers across **30** API families, covering *
   - Evidence: tests/native/hle_thread_selftest.c:test_atrac_context_abi
   - Evidence: tests/native/hle_thread_selftest.c:test_atrac_reset_refill_stream
 - **`h_AtracGetSecondBufferInfo`** (`sceAtrac`): `sceAtracGetSecondBufferInfo` (0x83e85ea0)
-  - Limitation: the not-needed and unused-id cells are pinned; the recorded position and size of a track looping in its middle have no test, and the recorded codes for a context with no data (0x80630010) and for a low-level one (0x80630031, 0x80630040) are not produced here
+  - Limitation: the not-needed, unused-id and no-data cells and the recorded positions and sizes of tracks looping in their middle are pinned; the recorded codes for a low-level context (0x80630031, 0x80630040) are not produced here
   - Evidence: PSPAutotests tests/audio/atrac/second/getinfo.expected (e37443a6, recorded on a PSP): 0x80630022 with 0 and 0 when no second buffer is needed, 0x80630005 for an unused id
   - Evidence: tests/native/hle_thread_selftest.c:test_td24d_hle_batch
 - **`h_AtracGetSoundSample`** (`sceAtrac`): `sceAtracGetSoundSample` (0xa2bba8be)
@@ -216,13 +216,13 @@ Semantic handler census: **666** handlers across **30** API families, covering *
   - Evidence: PSPAutotests tests/audio/atrac/getsoundsample.expected (e37443a6, recorded on a PSP): the end sample, with the loop's start and end or -1 for each
   - Evidence: tests/native/hle_thread_selftest.c:test_atrac_context_abi
 - **`h_AtracGetStreamDataInfo`** (`sceAtrac`): `sceAtracGetStreamDataInfo` (0x5d268707)
-  - Limitation: the ring's wrap and refill are source-tested on the project's own track; the recorded offsets are not replayed, and an unmapped pointer is skipped
+  - Limitation: the ring's wrap and refill are source-tested on the project's own track; of the recorded offsets only the refill at a loop is replayed, what it answers once the last loop is queued is not measured, and an unmapped pointer is skipped
   - Evidence: PSPAutotests tests/audio/atrac/replay.expected (e37443a6, recorded on a PSP): the write place, room and file position through a streamed file
   - Evidence: tests/native/hle_thread_selftest.c:test_atrac_stream_ring_wrap
   - Evidence: tests/native/hle_thread_selftest.c:test_atrac_reset_refill_stream
   - Evidence: tests/native/hle_thread_selftest.c:test_atrac_context_abi
 - **`h_AtracIsSecondBufferNeeded`** (`sceAtrac`): `sceAtracIsSecondBufferNeeded` (0xeca32a99)
-  - Limitation: answers 1 while a streamed track has bytes left to feed, where the PSP recorded 0 for an unlooped stream; the recorded codes for a context with no data (0x80630010) and for a low-level one (0x80630031, 0x80630040) are not produced here
+  - Limitation: the recorded answers are pinned, 0x80630010 for a context with no data among them; the recorded codes for a low-level context (0x80630031, 0x80630040) are not produced here, and plain ATRAC3 follows ATRAC3+, inferred
   - Evidence: PSPAutotests tests/audio/atrac/second/needed.expected (e37443a6, recorded on a PSP): 0 for halfway, unlooped and end-looped tracks, 1 for a track looping in its middle
   - Evidence: tests/native/hle_thread_selftest.c:test_td24c_atrac_info_batch
   - Evidence: tests/native/hle_thread_selftest.c:test_atrac_set_entry_points_1379
@@ -257,7 +257,7 @@ Semantic handler census: **666** handlers across **30** API families, covering *
   - Evidence: public ABI (PSPSDK pspatrac3.h)
   - Evidence: tests/native/hle_thread_selftest.c:test_atrac_set_entry_points_1379
 - **`h_AtracSetHalfwayBufferAndGetID`** (`sceAtrac`): `sceAtracSetHalfwayBufferAndGetID` (0x0fae370e)
-  - Limitation: the halfway buffer, its completion and its refusal are source-tested on the project's own track; the recorded sizes are not replayed
+  - Limitation: six recorded halfway sizes give the recorded frames on the project's own track of the same shape; the buffer's completion and its refusal are source-tested
   - Evidence: PSPAutotests tests/audio/atrac/getremainframe.expected (e37443a6, recorded on a PSP): the frames left for each halfway size
   - Evidence: tests/native/hle_thread_selftest.c:test_atrac_set_entry_points_1379
 - **`h_AtracSetLoopNum`** (`sceAtrac`): `sceAtracSetLoopNum` (0x868120b5)
