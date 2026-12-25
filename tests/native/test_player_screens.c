@@ -12542,8 +12542,8 @@ static void test_cover_art_row_asks_the_transport(void) {
     static const struct { int w; int h; } sizes[] = {{640, 480}, {800, 480}, {960, 540}, {1280, 720}};
     static const int text_sizes[] = {100, 125, 150};
     /* The button, and the sentence's two ends: it may wrap between them. */
-    static const char *const stored_on[] = {"DOWNLOAD COVER ART: ON", "This version can't",
-                                            "art."};
+    static const char *const stored_on[] = {"DOWNLOAD COVER ART: ON", "Cover art can't",
+                                            "device."};
     static const FlowCase pages[] = {FLOW_SETTINGS_ONLINE, FLOW_SETTINGS_ONLINE_DEVICE};
     const int saved = g_flow_text_size_pct;
     for (size_t p = 0u; p < sizeof(pages) / sizeof(pages[0]); ++p) {
