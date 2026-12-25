@@ -3470,7 +3470,8 @@ static void test_android_install_outcomes(void) {
         assert(nk_update_android_install_outcome(cases[i].outcome, &error) == cases[i].ok);
         assert(strcmp(error.code, cases[i].code) == 0);
         assert(error.retry_install == (cases[i].outcome == NK_ANDROID_UPDATE_NEEDS_PERMISSION ||
-                                       cases[i].outcome == NK_ANDROID_UPDATE_CANCELLED));
+                                       cases[i].outcome == NK_ANDROID_UPDATE_CANCELLED ||
+                                       cases[i].outcome == NK_ANDROID_UPDATE_NO_WINDOW));
         assert(cases[i].ok ? error.message[0] == '\0' : error.message[0] != '\0');
         assert(cases[i].ok ? error.title[0] == '\0' : error.title[0] != '\0');
     }

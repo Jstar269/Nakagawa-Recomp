@@ -1786,8 +1786,11 @@ done:
 bool nk_update_android_install_outcome(int outcome, NkUpdateError *error) {
     clear_error(error);
     if (error) {
+        /* Each of these messages tells the player to choose Install again, so the checked
+           download stays and Install stays on the page. */
         error->retry_install = outcome == NK_ANDROID_UPDATE_NEEDS_PERMISSION ||
-                               outcome == NK_ANDROID_UPDATE_CANCELLED;
+                               outcome == NK_ANDROID_UPDATE_CANCELLED ||
+                               outcome == NK_ANDROID_UPDATE_NO_WINDOW;
     }
     switch (outcome) {
         case NK_ANDROID_UPDATE_INSTALLED:

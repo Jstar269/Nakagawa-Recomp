@@ -24,6 +24,10 @@ import java.security.MessageDigest;
 import java.security.NoSuchAlgorithmException;
 import java.util.Arrays;
 import java.util.concurrent.ArrayBlockingQueue;
+import java.util.concurrent.ExecutionException;
+import java.util.concurrent.FutureTask;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.TimeoutException;
 import java.util.concurrent.atomic.AtomicReference;
 
 /**
@@ -53,6 +57,17 @@ final class AppUpdate {
 
     private static final String ACTION_STATUS =
             "io.github.jstar269.nakagawa.action.UPDATE_INSTALL_STATUS";
+
+    /**
+     * How long Install waits for Android's answer. Android may send none, for example when the
+     * player leaves its prompt without choosing, and the page would otherwise wait forever with
+     * Check and Download unavailable. Past this the attempt ends as a refusal and its session is
+     * abandoned, so a late confirmation installs nothing. Tests shorten it.
+     */
+    static long answerTimeoutMillis = TimeUnit.MINUTES.toMillis(5);
+
+    /** How long Install waits for the UI thread to open the permission page. */
+    static long pageTimeoutMillis = TimeUnit.SECONDS.toMillis(5);
 
     private static final class Attempt {
         final int sessionId;
@@ -100,7 +115,8 @@ final class AppUpdate {
         }
     }
 
-    /** Installs the APK matching the authenticated release digest. Blocks until Android answers. */
+    /** Installs the APK matching the authenticated release digest. Blocks until Android answers,
+     *  or until {@link #answerTimeoutMillis} passes with no answer. */
     static int install(String path, String expectedSha256) {
         LauncherActivity launcher = LauncherActivity.current();
         if (launcher == null || path == null) return NO_WINDOW;
@@ -110,12 +126,45 @@ final class AppUpdate {
         String self = launcher.getPackageName();
         if (!sameApp(packages, self, path)) return NOT_THIS_APP;
         if (!packages.canRequestPackageInstalls()) {
-            Intent ask = new Intent(Settings.ACTION_MANAGE_UNKNOWN_APP_SOURCES,
-                    Uri.parse("package:" + self));
-            launcher.runOnUiThread(() -> launcher.startActivity(ask));
-            return NEEDS_PERMISSION;
+            return openInstallPermission(launcher, self) ? NEEDS_PERMISSION : FAILED;
         }
         return stageAndInstall(launcher, packages, self, path, expected);
+    }
+
+    /**
+     * Opens "Install unknown apps" for this app, or the list of all apps where that page is
+     * missing. Android does not promise either page exists, so a refusal is caught here on the
+     * UI thread instead of stopping the app; with neither page the install is reported refused.
+     */
+    private static boolean openInstallPermission(LauncherActivity launcher, String self) {
+        FutureTask<Boolean> open = new FutureTask<>(() -> {
+            Intent[] pages = {
+                new Intent(Settings.ACTION_MANAGE_UNKNOWN_APP_SOURCES, Uri.parse("package:" + self)),
+                new Intent(Settings.ACTION_MANAGE_UNKNOWN_APP_SOURCES),
+            };
+            for (Intent page : pages) {
+                try {
+                    launcher.startActivity(page);
+                    return true;
+                } catch (RuntimeException e) {   // ActivityNotFoundException, SecurityException
+                    Log.e(NakagawaHost.TAG, "UPDATE_INSTALL_PERMISSION_PAGE_FAILED", e);
+                }
+            }
+            return false;
+        });
+        launcher.runOnUiThread(open);
+        try {
+            return open.get(pageTimeoutMillis, TimeUnit.MILLISECONDS);
+        } catch (TimeoutException e) {
+            // The UI thread is busy; the page opens once it gets there.
+            return true;
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+            return false;
+        } catch (ExecutionException e) {
+            Log.e(NakagawaHost.TAG, "UPDATE_INSTALL_PERMISSION_PAGE_FAILED", e);
+            return false;
+        }
     }
 
     /** Android's prompt, which the status carries while it waits for the player. */
@@ -172,7 +221,12 @@ final class AppUpdate {
                 sender = PendingIntent.getBroadcast(context, id, status, flags);
                 session.commit(sender.getIntentSender());
             }
-            result = attempt.answer.take();
+            Integer answer = attempt.answer.poll(answerTimeoutMillis, TimeUnit.MILLISECONDS);
+            if (answer == null) {
+                Log.i(NakagawaHost.TAG, "UPDATE_INSTALL_NO_ANSWER");
+                return FAILED;   // finally clears the attempt and abandons the session
+            }
+            result = answer;
             return result;
         } catch (InterruptedException e) {
             Thread.currentThread().interrupt();

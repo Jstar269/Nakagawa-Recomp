@@ -4264,7 +4264,11 @@ _APP_UPDATE_STUBS = {
             public void registerReceiver(BroadcastReceiver r, IntentFilter f) { receiver = r; }
             public void registerReceiver(BroadcastReceiver r, IntentFilter f, int flags) { receiver = r; }
             public void unregisterReceiver(BroadcastReceiver r) {}
-            public void startActivity(Intent i) {}
+            public static int refusedPages, openedPages;
+            public void startActivity(Intent i) {
+                if (refusedPages > 0) { refusedPages--; throw new ActivityNotFoundException(); }
+                openedPages++;
+            }
             public void deliver(Intent i) {
                 try {
                     BroadcastReceiver r = i.component == null ? receiver :
@@ -4278,6 +4282,8 @@ _APP_UPDATE_STUBS = {
             public abstract void onReceive(Context c, Intent i);
         }""",
     "android/content/IntentFilter": "public class IntentFilter { public IntentFilter(String s) {} }",
+    "android/content/ActivityNotFoundException":
+        "public class ActivityNotFoundException extends RuntimeException {}",
     "android/content/Intent": """
         import android.net.Uri;
         import java.util.HashMap;
@@ -4343,7 +4349,8 @@ _APP_UPDATE_STUBS = {
             public PackageInfo getPackageInfo(String name, int flags) throws NameNotFoundException {
                 return new PackageInfo();
             }
-            public boolean canRequestPackageInstalls() { return true; }
+            public static boolean allowInstalls = true;
+            public boolean canRequestPackageInstalls() { return allowInstalls; }
             public PackageInstaller getPackageInstaller() { return new PackageInstaller(); }
         }""",
     "android/content/pm/PackageInstaller": """
@@ -4354,7 +4361,7 @@ _APP_UPDATE_STUBS = {
                 EXTRA_SESSION_ID = "session";
             public static final int STATUS_PENDING_USER_ACTION = -1, STATUS_SUCCESS = 0,
                 STATUS_FAILURE = 1, STATUS_FAILURE_ABORTED = 3;
-            public static boolean stale, explicit, abandoned;
+            public static boolean stale, silent, explicit, abandoned;
             public static int commits;
             public int createSession(SessionParams params) throws IOException { return 21; }
             public Session openSession(int id) throws IOException { return new Session(); }
@@ -4373,6 +4380,7 @@ _APP_UPDATE_STUBS = {
                 public void commit(IntentSender sender) {
                     commits++;
                     explicit = sender.isExplicit();
+                    if (silent) return;   // Android never answers
                     if (stale) deliver(sender, 20, STATUS_SUCCESS);
                     deliver(sender, 21, stale ? STATUS_FAILURE_ABORTED : STATUS_SUCCESS);
                 }
@@ -4395,21 +4403,37 @@ _APP_UPDATE_STUBS = {
     "io/github/jstar269/nakagawa/NakagawaHost": """
         class NakagawaHost { static final String TAG = "Nakagawa"; }""",
     "io/github/jstar269/nakagawa/AppUpdateProbe": """
+        import android.content.Context;
         import android.content.pm.PackageInstaller;
+        import android.content.pm.PackageManager;
         import android.os.Build;
         import java.lang.reflect.Method;
         public class AppUpdateProbe {
             public static void main(String[] args) throws Exception {
                 Build.VERSION.SDK_INT = Integer.parseInt(args[0]);
-                PackageInstaller.stale = args[3].equals("stale");
+                String mode = args[3];
+                PackageInstaller.stale = mode.equals("stale");
+                PackageInstaller.silent = mode.equals("silent");
+                PackageManager.allowInstalls = !mode.startsWith("permission");
+                Context.refusedPages = mode.equals("permission-one-page") ? 1
+                    : mode.equals("permission-no-page") ? 2 : 0;
+                AppUpdate.answerTimeoutMillis = 200;
                 Method install = AppUpdate.class.getDeclaredMethods()[0];
                 for (Method method : AppUpdate.class.getDeclaredMethods()) {
                     if (method.getName().equals("install")) install = method;
                 }
                 Object result = install.getParameterCount() == 1 ? install.invoke(null, args[1])
                     : install.invoke(null, args[1], args[2]);
-                System.out.printf("result=%d commits=%d explicit=%s abandoned=%s%n", result,
+                String line = String.format("result=%d commits=%d explicit=%s abandoned=%s", result,
                     PackageInstaller.commits, PackageInstaller.explicit, PackageInstaller.abandoned);
+                if (mode.startsWith("permission")) line += " pages=" + Context.openedPages;
+                if (mode.equals("silent")) {
+                    // A second Install in the same process starts a new attempt.
+                    PackageInstaller.silent = false;
+                    PackageInstaller.abandoned = false;
+                    line += " then=" + install.invoke(null, args[1], args[2]);
+                }
+                System.out.println(line);
             }
         }""",
 }
@@ -4466,6 +4490,24 @@ class AndroidAppUpdateTests(unittest.TestCase):
         self.assertEqual(len(private_receiver), 1)
         self.assertEqual(private_receiver[0].get(fields + "exported"), "false")
         self.assertIsNone(private_receiver[0].find("intent-filter"))
+
+    def test_no_answer_from_android_ends_the_attempt(self) -> None:
+        """#5381 review: Android may never answer (the player leaves its prompt without choosing).
+        Install gives up, abandons the session so a late confirmation installs nothing, and a
+        second Install in the same process starts afresh."""
+        self.assertEqual(self._install(29, "silent"),
+                         "result=4 commits=1 explicit=true abandoned=true then=0")
+
+    def test_a_missing_permission_page_does_not_stop_the_app(self) -> None:
+        """#5381 review: Android does not promise the "Install unknown apps" page exists. The
+        app's own page is asked for first, then the list of all apps; with neither, Install
+        reports a refusal instead of stopping the app."""
+        self.assertEqual(self._install(29, "permission"),
+                         "result=1 commits=0 explicit=false abandoned=false pages=1")
+        self.assertEqual(self._install(29, "permission-one-page"),
+                         "result=1 commits=0 explicit=false abandoned=false pages=1")
+        self.assertEqual(self._install(29, "permission-no-page"),
+                         "result=4 commits=0 explicit=false abandoned=false pages=0")
 
     def test_changed_download_is_abandoned_before_commit(self) -> None:
         self.assertEqual(self._install(29, "normal", replace=True),
