@@ -18049,7 +18049,6 @@ static NkUiScale steam_scale(int width, int height) {
 static bool steam_answer_in_view(int width, int height, const char *answer, NkUiId focus) {
     NkUi *ui = NULL;
     const NkUiScale scale = steam_scale(width, height);
-    NkUiRect card, button;
     const NkUiDrawList *draw = NULL;
     bool shown;
     g_steam_status = "";
@@ -18070,9 +18069,8 @@ static bool steam_answer_in_view(int width, int height, const char *answer, NkUi
     g_flow_width = 1280.0f;
     g_flow_height = 800.0f;
     g_steam_status = NULL;
-    shown = text_drawn_whole(draw, FLOW_ID_STATUS, answer) && nk_ui_element_rect(ui, FLOW_ID_CARD, &card) &&
-            nk_ui_element_rect(ui, focus, &button) && button.y >= card.y &&
-            button.y + button.h <= card.y + card.h;
+    shown = text_drawn_whole(draw, FLOW_ID_STATUS, answer) &&
+            draw_shows_whole(draw, focus == PLAYER_UI_ID_STEAM_ADD ? "ADD TO STEAM" : "BACK", width, height);
     nk_ui_destroy(ui);
     return shown;
 }
