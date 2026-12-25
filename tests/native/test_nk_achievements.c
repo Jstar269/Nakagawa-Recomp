@@ -538,6 +538,27 @@ static void test_url_gate(void) {
     CHECK(!nk_ach_url_allowed(NULL), "refuses NULL");
 }
 
+/* #4759: the one request "Check online features" sends: a look-up that names no account, no
+ * token and no game of the user's, and what counts as an answer to it. */
+static void test_check_request(void) {
+    char url[256], post[96], type[64], small[8];
+    CHECK(nk_ach_check_request(url, sizeof url, post, sizeof post, type, sizeof type),
+          "the check's request is built");
+    CHECK(strcmp(url, "https://retroachievements.org/dorequest.php") == 0, "its URL (%s)", url);
+    CHECK(strcmp(post, "r=gameid&m=00000000000000000000000000000000") == 0, "its form (%s)", post);
+    CHECK(strcmp(type, "application/x-www-form-urlencoded") == 0, "its content type (%s)", type);
+    CHECK(!nk_ach_check_request(url, sizeof url, small, sizeof small, type, sizeof type),
+          "a form that does not fit is refused");
+    static const char none[] = "{\"Success\":true,\"GameID\":0}";
+    static const char no[] = "{\"Success\":false,\"Error\":\"Maintenance\"}";
+    static const char page[] = "<!DOCTYPE html><title>Sign in to this network</title>";
+    CHECK(nk_ach_check_answer_ok(none, sizeof none - 1u, 200), "no such game is an answer");
+    CHECK(!nk_ach_check_answer_ok(none, sizeof none - 1u, 503), "an HTTP error is not");
+    CHECK(!nk_ach_check_answer_ok(no, sizeof no - 1u, 200), "a refusal is not");
+    CHECK(!nk_ach_check_answer_ok(page, sizeof page - 1u, 200), "a web page is not");
+    CHECK(!nk_ach_check_answer_ok(NULL, 0u, 200), "nothing is not");
+}
+
 static void test_psp_disc_hash(void) {
     static const uint8_t sfo[] = "synthetic PARAM.SFO bytes";
     static const uint8_t eboot[] = "synthetic EBOOT.BIN bytes";
@@ -5088,6 +5109,7 @@ int main(int argc, char **argv) {
         return 2;
     }
     RUN(test_url_gate);
+    RUN(test_check_request);
     RUN(test_psp_disc_hash);
     RUN_RAM(test_memory_map);
     RUN_RAM(test_other_host_is_refused);

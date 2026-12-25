@@ -42,7 +42,8 @@ Developer mode switch starts off. Skipping the step keeps developer mode off.
 
 The rows include **Developer mode**, **Discord status** in a build that can show it, **Nickname**, **Online play**,
 **Local play**, **Download cover art**, **Show news** in a build that can load the news, **Cheats**,
-**Achievements** where it can run, and **Cheat database**. The page says "Turn on online features in Settings."
+**Achievements** where it can run, **Cheat database**, and
+[**Check online features**](#check-online-features). The page says "Turn on online features in Settings."
 Where RetroAchievements can run, it instead says "RetroAchievements stays off until you turn it on and agree to
 what is sent." When **Achievements** is on, the page shows the account row and skips the hint.
 
@@ -638,6 +639,27 @@ client already speaks, so the same client serves Local play and Online play.
   Local play stays on and its row says it can't connect until Nearby devices is allowed
   ([Permissions](ANDROID_DEVELOPMENT.md#permissions-5103), [#5103](https://github.com/Jstar269/nakagawa-recomp/issues/5103)).
 
+## Check online features
+
+Built, Experimental ([#4759](https://github.com/Jstar269/nakagawa-recomp/issues/4759)): the last row of Settings >
+Online and developer opens a page with one line per feature. Nothing is sent until **CHECK NOW**. It then checks
+only the features that are on, each with the host it already uses, and drops every answer: it writes no file,
+changes no setting and does not touch what the feature's own page shows. A feature that is off says **Off** and is
+not contacted. The code is in `src/player/main.c` (`player_online_check_start`).
+
+| Line | On when | What is sent |
+| --- | --- | --- |
+| Online play | Online play is on for the chosen server | One TCP connection to the server's lobby port, then one to its data port, each closed again. No login and no other byte (`nk_relay_probe`); the server sees this network's address, as the Online play card says. |
+| Cover art | **Download cover art** is on | The start of one cover that is the same for everyone (Patapon), so the request names no game of yours. |
+| Cheat database | **Cheats** is on (the database has no switch of its own) | The list of sources, then the start of the file it names first. The rest is not downloaded. |
+| Achievements | **Achievements** is on and a sign-in is stored; without one it says **Not signed in** and nothing is sent | RetroAchievements' look-up of a game by its hash, with a hash of 32 zeros. No name and no token, so it does not check the sign-in itself. |
+| News | **Show news** is on | The news request of About. |
+| Update check | **Check at start** is on | The request of **CHECK FOR UPDATES**. |
+
+Each feature has 20 seconds. **CANCEL**, leaving the page and closing Nakagawa end the check without waiting for a
+request. A failure is one sentence that says what to do, with its code small under it. Discord status and Local
+play are not on the page: neither uses a server on the internet.
+
 ## Testing online features
 
 - **The default test suite and hosted CI stay offline.** The update check's tests answer from an in-process fake
@@ -650,13 +672,14 @@ client already speaks, so the same client serves Local play and Online play.
   (`adhoc-net-selftest`) and against a relay server on `127.0.0.1` (`relay-client-selftest` and the real-TCP cases
   of `hle-thread-selftest`), never the internet. Local play's host is tested on `127.0.0.1` with the real relay
   client and hostile peers (`lan-host-selftest`), and in the runtime (`hle-thread-selftest`).
-- **One labelled online smoke check may use the internet,** opt-in only: it runs when the maintainer starts it or on a
-  schedule the maintainer sets, talks only to the project's own host, checks the live update notice's signature
-  and joins the relay. It is never part of the default suite. Without network it reports
-  `NOT_RUN`, not a failure.
-- If the labelled online smoke check is built, the `AGENTS.md` rule that tests never touch the internet becomes:
-  "The default test suite and hosted CI never touch the internet; the labelled online smoke check may, opt-in, and
-  only against the project's own host."
+- **The real services are checked by hand.** Before a release the maintainer runs
+  `python tools/check_online_services.py`. It prints `PASS` or `FAIL` with the reason for each feature, asks the hosts
+  the features use, and also checks what [the page](#check-online-features) can't: that the player's reader accepts
+  the whole cheat database on offer, that a known disc ID leads to a cover, and that the server list parses. It
+  needs a C compiler, because it reads the answers with the player's own code, and it removes what it downloads.
+  Without a connection every line is a `FAIL`; a repository with no full release yet is not one. It is not a test: no
+  workflow, Makefile or test runs it against the services, it has no schedule, and it refuses to start in a CI job.
+  It does not check a release's signatures, a RetroAchievements sign-in or a game played online.
 
 ## Policy and code changes this needs
 

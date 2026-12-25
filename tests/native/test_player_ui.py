@@ -19,6 +19,7 @@ import queue
 import re
 import shutil
 import signal
+import socket
 import struct
 import subprocess
 import sys
@@ -377,7 +378,7 @@ def write_large_library(scratch: Path, data: Path, count: int,
         })
     if first_fields:
         games[0].update(first_fields)
-    data.mkdir(parents=True)
+    data.mkdir(parents=True, exist_ok=True)
     (data / "library.json").write_text(
         json.dumps({"schema_version": 1, "games": games}), encoding="utf-8")
 
@@ -5556,15 +5557,15 @@ class NativePlayerUiTests(unittest.TestCase):
         settings = {"text_size": 150, "reduce_motion": True}
         compact = {"width": 800, "height": 480}
         laid_out = ("WAIT_LAID_OUT=5000",)
-        cheat_db = 0x45B6  # The last row in Settings > Online and developer.
-        aim = (f"MOUSE_ON={cheat_db}", "WAIT_MS=60")
+        last_row = 0x45C2  # Check online features, in Settings > Online and developer.
+        aim = (f"MOUSE_ON={last_row}", "WAIT_MS=60")
         run = self.next_ui_run("online-settings", laid_out + aim,
                                settings=settings, expect_failure=True, timeout=60, **compact)
         self.assertIn("view=online_settings", str(run["stdout"]), run["stderr"])
-        self.assertIn(f"MOUSE_ON control={cheat_db} outside window", str(run["stderr"]))
+        self.assertIn(f"MOUSE_ON control={last_row} outside window", str(run["stderr"]))
         self.assertIn("Invalid synthetic event script", str(run["stderr"]), run["stdout"])
 
-        rows_below = (8 if os.name == "nt" else 7) + len(self.DISCORD_ROW_FOCUS)
+        rows_below = (9 if os.name == "nt" else 8) + len(self.DISCORD_ROW_FOCUS)
         scroll = ("KEY_DOWN", "WAIT_MS=40") * rows_below + laid_out
         visible = self.next_ui_run("online-settings", laid_out + scroll + aim,
                                     settings=settings, **compact)
@@ -5615,7 +5616,7 @@ class NativePlayerUiTests(unittest.TestCase):
             }
             run = self.next_ui_run(
                 "online-settings",
-                # Cheat database is the page's last row, under the fold at 1280x720 with the
+                # Cheat database is one of the page's last rows, under the fold at 1280x720 with the
                 # Local play and Show news rows: the wheel brings it into view first.
                 ("WAIT_LAID_OUT=5000", "MOUSE_MOVE=640,300", "MOUSE_WHEEL=-8", "WAIT_MS=200",
                  "WAIT_LAID_OUT=5000", f"MOUSE_ON={0x45B6}", "WAIT_MS=60", "MOUSE_DOWN",
@@ -6713,18 +6714,22 @@ class NativePlayerUiTests(unittest.TestCase):
                 ("KEY_DOWN",) * (7 + len(self.DISCORD_ROW_FOCUS)) +
                 ("WAIT_MS=100", "KEY_RETURN", "WAIT_MS=200"))
 
+    def achievements_sign_in_steps(self) -> tuple[str, ...]:
+        """The Achievements switch, AGREE, then the sign-in form filled in and sent."""
+        return self.achievements_switch_steps() + ("KEY_LEFT", "WAIT_MS=100", "KEY_RETURN",
+                             "WAIT_VIEW=achievements_sign_in,5000", "WAIT_LAID_OUT=5000",
+                             "KEY_RETURN", "WAIT_MS=100", "TEXT=player_one", "KEY_RETURN",
+                             "WAIT_MS=100", "KEY_DOWN", "WAIT_MS=100", "KEY_RETURN",
+                             "WAIT_MS=100", "TEXT=hunter2", "KEY_RETURN", "WAIT_MS=200",
+                             "KEY_RETURN", "WAIT_MS=2000")
+
     def achievements_sign_in_from_files(self, answer: bytes | None,
                                         final_url: str | None = None) -> dict[str, object]:
         """One run (#4760): the Achievements switch, AGREE, then the sign-in form filled in and
         sent. The sign-in's answer is the file login2.json holding answer (no file when None);
         final_url, when given, is where the transport says the answer came from. The run sends
         one request, prints neither the password nor the token, and finds no token stored."""
-        steps = self.achievements_switch_steps() + ("KEY_LEFT", "WAIT_MS=100", "KEY_RETURN",
-                             "WAIT_VIEW=achievements_sign_in,5000", "WAIT_LAID_OUT=5000",
-                             "KEY_RETURN", "WAIT_MS=100", "TEXT=player_one", "KEY_RETURN",
-                             "WAIT_MS=100", "KEY_DOWN", "WAIT_MS=100", "KEY_RETURN",
-                             "WAIT_MS=100", "TEXT=hunter2", "KEY_RETURN", "WAIT_MS=200",
-                             "KEY_RETURN", "WAIT_MS=2000")
+        steps = self.achievements_sign_in_steps()
         with tempfile.TemporaryDirectory(prefix=".achievements-", dir=ROOT) as tmp:
             folder = Path(tmp)
             if answer is not None:
@@ -8351,6 +8356,66 @@ class NativePlayerUiTests(unittest.TestCase):
         self.assertNotIn("=unknown", stdout)
         self.assertIn("next_ui_build_cache shared=0 KB|tools=1 KB|covers=0 KB", stdout)
 
+    @staticmethod
+    def verified_cover_disc(scratch: Path) -> tuple[bytes, str, bytes, Path, str]:
+        """A synthetic disc image with an ICON0.PNG, its SHA-1, a 2x2 cover PNG, the folder that
+        stands for the cover server and holds that cover, and a disc list that names the disc."""
+        iso_path = scratch / "verified-art.iso"
+        create_test_iso_with_executables(
+            iso_path, build_plain_mips_elf(), disc_id="TEST00043",
+            title="Synthetic Cover Disc",
+        )
+        icon = png_pixel(50, 190, 120)
+        sector_size = 2048
+        iso_bytes = bytearray(iso_path.read_bytes())
+
+        def _both32(val: int) -> bytes:
+            return struct.pack("<I", val) + struct.pack(">I", val)
+
+        def _iso_rec(name: bytes, lba: int, size: int, is_dir: bool) -> bytes:
+            rec = bytearray(33 + len(name) + ((33 + len(name)) & 1))
+            rec[0] = len(rec)
+            rec[2:10] = _both32(lba)
+            rec[10:18] = _both32(size)
+            rec[25] = 2 if is_dir else 0
+            rec[28] = 1
+            rec[31] = 1
+            rec[32] = len(name)
+            rec[33 : 33 + len(name)] = name
+            return bytes(rec)
+
+        # Append ICON0.PNG to PSP_GAME directory (LBA 34) using free sector 40.
+        game_off = 34 * sector_size
+        used = 0
+        while used < sector_size and iso_bytes[game_off + used] != 0:
+            used += iso_bytes[game_off + used]
+        icon_rec = _iso_rec(b"ICON0.PNG;1", 40, len(icon), False)
+        iso_bytes[game_off + used : game_off + used + len(icon_rec)] = icon_rec
+        iso_bytes[40 * sector_size : 40 * sector_size + len(icon)] = icon
+        iso = bytes(iso_bytes)
+
+        sha1 = hashlib.sha1(iso).hexdigest()
+        crc = f"{zlib.crc32(iso):08x}"
+        cover_png = (
+            b"\x89PNG\r\n\x1a\n"
+            + png_chunk(b"IHDR", struct.pack(">IIBBBBB", 2, 2, 8, 6, 0, 0, 0))
+            + png_chunk(b"IDAT", zlib.compress((b"\x00" + bytes((12, 34, 56, 255)) * 2) * 2))
+            + png_chunk(b"IEND", b"")
+        )
+        cover_dir = scratch / "libretro-server"
+        cover_dir.mkdir()
+        (cover_dir / "Synthetic _ Cover_ _ Title_ (USA).png").write_bytes(cover_png)
+
+        disc_list = (
+            "<?xml version=\"1.0\"?>\n<datafile>\n"
+            "<header><name>Synthetic</name><version>1</version></header>\n"
+            "<game name=\"Synthetic &amp; Cover: / Title? (USA)\">\n"
+            "<serial>TEST-00043</serial>\n"
+            f"<rom name=\"verified.iso\" size=\"{len(iso)}\" crc=\"{crc}\" sha1=\"{sha1}\"/>\n"
+            "</game>\n</datafile>\n"
+        )
+        return iso, sha1, cover_png, cover_dir, disc_list
+
     def test_next_ui_cover_art_opt_in_and_refresh(self) -> None:
         """#2632: cover art download is off by default, opt-in via Settings > Online and
         developer (naming thumbnails.libretro.com), matched by exact Redump name with
@@ -8358,60 +8423,7 @@ class NativePlayerUiTests(unittest.TestCase):
         under Build tools and cache."""
         with tempfile.TemporaryDirectory(prefix=".cover-art-", dir=ROOT) as tmp:
             scratch = Path(tmp)
-            iso_path = scratch / "verified-art.iso"
-            create_test_iso_with_executables(
-                iso_path, build_plain_mips_elf(), disc_id="TEST00043",
-                title="Synthetic Cover Disc",
-            )
-            icon = png_pixel(50, 190, 120)
-            sector_size = 2048
-            iso_bytes = bytearray(iso_path.read_bytes())
-
-            def _both32(val: int) -> bytes:
-                return struct.pack("<I", val) + struct.pack(">I", val)
-
-            def _iso_rec(name: bytes, lba: int, size: int, is_dir: bool) -> bytes:
-                rec = bytearray(33 + len(name) + ((33 + len(name)) & 1))
-                rec[0] = len(rec)
-                rec[2:10] = _both32(lba)
-                rec[10:18] = _both32(size)
-                rec[25] = 2 if is_dir else 0
-                rec[28] = 1
-                rec[31] = 1
-                rec[32] = len(name)
-                rec[33 : 33 + len(name)] = name
-                return bytes(rec)
-
-            # Append ICON0.PNG to PSP_GAME directory (LBA 34) using free sector 40.
-            game_off = 34 * sector_size
-            used = 0
-            while used < sector_size and iso_bytes[game_off + used] != 0:
-                used += iso_bytes[game_off + used]
-            icon_rec = _iso_rec(b"ICON0.PNG;1", 40, len(icon), False)
-            iso_bytes[game_off + used : game_off + used + len(icon_rec)] = icon_rec
-            iso_bytes[40 * sector_size : 40 * sector_size + len(icon)] = icon
-            iso = bytes(iso_bytes)
-
-            sha1 = hashlib.sha1(iso).hexdigest()
-            crc = f"{zlib.crc32(iso):08x}"
-            cover_png = (
-                b"\x89PNG\r\n\x1a\n"
-                + png_chunk(b"IHDR", struct.pack(">IIBBBBB", 2, 2, 8, 6, 0, 0, 0))
-                + png_chunk(b"IDAT", zlib.compress((b"\x00" + bytes((12, 34, 56, 255)) * 2) * 2))
-                + png_chunk(b"IEND", b"")
-            )
-            cover_dir = scratch / "libretro-server"
-            cover_dir.mkdir()
-            (cover_dir / "Synthetic _ Cover_ _ Title_ (USA).png").write_bytes(cover_png)
-
-            disc_list = (
-                "<?xml version=\"1.0\"?>\n<datafile>\n"
-                "<header><name>Synthetic</name><version>1</version></header>\n"
-                "<game name=\"Synthetic &amp; Cover: / Title? (USA)\">\n"
-                "<serial>TEST-00043</serial>\n"
-                f"<rom name=\"verified.iso\" size=\"{len(iso)}\" crc=\"{crc}\" sha1=\"{sha1}\"/>\n"
-                "</game>\n</datafile>\n"
-            )
+            iso, sha1, cover_png, cover_dir, disc_list = self.verified_cover_disc(scratch)
 
             # 1. Off by default: toggling nothing keeps download_cover_art == False and fetches nothing.
             add_events = ("WAIT_VIEW=experimental|unsupported|supported|error,15000",
@@ -8523,6 +8535,291 @@ class NativePlayerUiTests(unittest.TestCase):
             self.assertNotIn("next_ui_cover_art ", unmatched_out)
             self.assertIn("next_ui_disc_icon index=2 width=1 height=1", unmatched_out)
 
+    def test_next_ui_cover_art_failed_download_keeps_what_the_page_shows(self) -> None:
+        """#4757: a cover download that fails (no connection, an answer cut short, a web page in
+        the picture's place, an answer over the limit, bytes from another host) says nothing on
+        the page: the game keeps its disc's own picture, no error card opens, the cover is asked
+        for once, and the cover another game already has stays, on the disk and on its page."""
+        with tempfile.TemporaryDirectory(prefix=".cover-art-", dir=ROOT) as tmp:
+            iso, sha1, cover_png, cover_dir, disc_list = self.verified_cover_disc(Path(tmp))
+            kept_sha1 = "ab" * 20
+            for failure in ("", "unreachable", "cut", "wrong-content", "too-large", "other-host"):
+                with self.subTest(failure=failure or "none"):
+                    run = self.next_ui_run(
+                        "library",
+                        ("WAIT_VIEW=experimental|unsupported|supported|error,15000",
+                         "WAIT_MS=100", "KEY_RETURN", "WAIT_MS=1500", "KEY_RETURN", "WAIT_MS=500"),
+                        library_titles=1,
+                        library_first_fields={"content_sha1": kept_sha1,
+                                              "content_crc32": "00000000",
+                                              "disc_verification": "VERIFIED_RETAIL"},
+                        drop_bytes=("source-owned.iso", iso), disc_list=disc_list,
+                        settings={"download_cover_art": True},
+                        cover_cache={f"{kept_sha1}.png": cover_png},
+                        env_extra={"NK_UI_TEST_COVER_ART_DIR": str(cover_dir),
+                                   "NK_UI_TEST_HTTP_FAILURE": failure},
+                    )
+                    stdout = str(run["stdout"])
+                    self.assertEqual(stdout.count("[PLAYER_UI_TEST] cover_art_request="), 1,
+                                     stdout)
+                    files = run["data_folder_files"]
+                    self.assertIn(f"cache/cover-art/{kept_sha1}.png", files)
+                    self.assertEqual(f"cache/cover-art/{sha1}.png" in files, not failure, files)
+                    self.assertFalse([name for name in files if name.endswith(".tmp")], files)
+                    covers = re.findall(r"next_ui_cover_art index=(\d+)", stdout)
+                    icons = re.findall(r"next_ui_disc_icon index=(\d+)", stdout)
+                    self.assertIn("0", covers, "the cover already there is still drawn")
+                    self.assertEqual("1" in covers, not failure)
+                    self.assertIn("1", icons, "the game keeps its disc's own picture")
+                    frames = run["frames"]
+                    assert isinstance(frames, list)
+                    self.assertEqual(frames[-1]["next_route"], "2", "the game's page is open")
+                    self.assertEqual({frame["error"] for frame in frames}, {"NONE"})
+
+    # Check online features (#4759): the wheel brings the last row into view, and a click opens
+    # its page, where CHECK NOW has the focus.
+    ONLINE_CHECK_OPEN = ("WAIT_LAID_OUT=5000", "MOUSE_MOVE=640,300", "MOUSE_WHEEL=-8",
+                         "WAIT_MS=100", "MOUSE_WHEEL=-8", "WAIT_MS=300", "WAIT_LAID_OUT=5000", f"MOUSE_ON={0x45C2}", "WAIT_MS=60",
+                         "MOUSE_DOWN", "WAIT_MS=60", "MOUSE_UP", "WAIT_VIEW=online_check,5000",
+                         "WAIT_LAID_OUT=5000")
+    ONLINE_CHECK_NAMES = ("Online play", "Cover art", "Cheat database", "Achievements", "News",
+                          "Update check")
+    ONLINE_CHECK_ALL_ON = {"download_cover_art": True, "cheats": True, "online_news": True,
+                           "news_area_version": 1, "check_updates_at_start": True}
+
+    def online_check_lines(self, run: dict[str, object]) -> dict[str, list[str]]:
+        """What each line of the page said, in order."""
+        said: dict[str, list[str]] = {name: [] for name in self.ONLINE_CHECK_NAMES}
+        for name, text in re.findall(r"next_ui_online_check ([^:]+): ([^\r\n]*)",
+                                     str(run["stdout"])):
+            said[name].append(text)
+        return said
+
+    @staticmethod
+    def online_requests(run: dict[str, object]) -> list[str]:
+        """Every request or connection the run made, as the test transports name them."""
+        return re.findall(r"(?:cover_art_request|adhoc_list_request|update_request)=\S+|"
+                          r"(?:cheat_db_get|news_get) url=\S+|ach_request .*|relay_check .*",
+                          str(run["stdout"]))
+
+    @contextmanager
+    def online_check_answers(self) -> Iterator[dict[str, str]]:
+        """Files that answer the GET of every feature the check asks, and their environment."""
+        digest = "1" * 40
+        contents = b"_S TEST-00001\n_G Synthetic\n_C0 Off\n_L 0x20001000 0x00000001\n" * 40
+        url = f"https://raw.githubusercontent.com/test/fixture/{digest}/cheat.db"
+        listing = {"format": "nakagawa-cheat-db-sources", "schema_version": 1, "sources": [{
+            "id": "fixture", "name": "Fixture database", "maintainer": "Fixture maintainer",
+            "licence": "No licence stated", "homepage": "https://example.invalid/fixture",
+            "commit": digest, "url": url, "size": len(contents),
+            "sha256": hashlib.sha256(contents).hexdigest()}]}
+        feed = {"format": "nakagawa-news", "schema_version": 1, "items": []}
+        with tempfile.TemporaryDirectory(prefix=".online-check-", dir=ROOT) as tmp:
+            folder = Path(tmp)
+            for name in ("covers", "update"):
+                (folder / name).mkdir()
+            (folder / "covers" / "Patapon (USA).png").write_bytes(png_pixel(1, 2, 3))
+            (folder / "update" / "releases.json").write_text("[]", encoding="utf-8")
+            (folder / "sources.json").write_text(json.dumps(listing), encoding="utf-8")
+            (folder / "cheat.db").write_bytes(contents)
+            (folder / "news.json").write_text(json.dumps(feed), encoding="utf-8")
+            yield {"NK_UI_TEST_COVER_ART_DIR": str(folder / "covers"),
+                   "NK_UI_TEST_UPDATE_DIR": str(folder / "update"),
+                   "NK_UI_TEST_CHEAT_DB_LIST": str(folder / "sources.json"),
+                   "NK_UI_TEST_CHEAT_DB_FILE": str(folder / "cheat.db"),
+                   "NK_UI_TEST_CHEAT_DB_URL": url,
+                   "NK_UI_TEST_NEWS_FILE": str(folder / "news.json")}
+
+    def online_check_run(self, settings: dict[str, object], env: dict[str, str],
+                         steps: tuple[str, ...] = ("KEY_RETURN", "WAIT_MS=1500"),
+                         ) -> dict[str, object]:
+        return self.next_ui_run("online-settings", self.ONLINE_CHECK_OPEN + steps,
+                                settings=settings, env_extra=env, wait_background=True)
+
+    def test_next_ui_online_check_with_everything_off_sends_nothing(self) -> None:
+        """#4759: with no feature on, CHECK NOW lists each as off and makes no request."""
+        run = self.online_check_run({}, {})
+        self.assertEqual(self.screens(run)[-1][0], "online_check")
+        self.assertEqual(self.online_requests(run), [])
+        lines = self.online_check_lines(run)
+        self.assertEqual({name: said[-1] for name, said in lines.items()}, {
+            "Online play": "Off|", "Cover art": "Off|", "Cheat database": "Off (Cheats is off)|",
+            "Achievements": "Off|", "News": "Off|", "Update check": "Off (Check at start is off)|"})
+
+    def test_next_ui_online_check_contacts_only_the_feature_that_is_on(self) -> None:
+        """#4759: one feature on, one host asked, only after CHECK NOW; the others stay off, the
+        settings and the data folder stay as they were."""
+        with self.online_check_answers() as env:
+            for key, name, asked in (
+                ("download_cover_art", "Cover art",
+                 ["cover_art_request=https://thumbnails.libretro.com/Sony%20-%20PlayStation%20"
+                  "Portable/Named_Boxarts/Patapon%20%28USA%29.png"]),
+                ("cheats", "Cheat database",
+                 ["cheat_db_get url=https://raw.githubusercontent.com/Jstar269/nakagawa-recomp/"
+                  "main/assets/cheat_db_sources.json",
+                  "cheat_db_get url=" + env["NK_UI_TEST_CHEAT_DB_URL"]]),
+                ("online_news", "News",
+                 ["news_get url=https://raw.githubusercontent.com/Jstar269/nakagawa-recomp/main/"
+                  "assets/news.json"]),
+            ):
+                with self.subTest(feature=name):
+                    settings = {key: True, "news_area_version": 1}
+                    opened = self.online_check_run(settings, env, ("WAIT_MS=300",))
+                    self.assertEqual(self.online_requests(opened), [], "the page asks nothing")
+                    self.assertEqual(self.online_check_lines(opened)[name], ["Not checked yet|"])
+                    run = self.online_check_run(settings, env)
+                    self.assertEqual(self.online_requests(run), asked)
+                    lines = self.online_check_lines(run)
+                    self.assertEqual(lines[name][-1], "Working|", lines)
+                    self.assertTrue(all(said[-1].startswith("Off") for other, said in lines.items()
+                                        if other != name), lines)
+                    self.assertEqual(run["settings"], opened["settings"], "no setting changed")
+                    self.assertEqual(run["data_folder_files"], opened["data_folder_files"],
+                                     "nothing was installed or cached")
+                    self.assertIsNone(run["cheat_db_bytes"])
+
+    def test_next_ui_online_check_update_line_reads_the_release_list(self) -> None:
+        """#4759: the update check's line is there when Check at start is on; the check asks for
+        the release list and leaves Settings > Updates as it was (no newer version offered)."""
+        with self.online_check_answers() as env:
+            run = self.online_check_run({"check_updates_at_start": True}, env)
+        # One request at start, which the switch asks for itself, and the check's.
+        self.assertEqual(self.online_requests(run),
+                         ["update_request=https://api.github.com/repos/Jstar269/nakagawa-recomp/"
+                          "releases/latest"] * 2)
+        self.assertEqual(self.online_check_lines(run)["Update check"][-1], "Working|")
+
+    def test_next_ui_online_check_names_each_failure(self) -> None:
+        """#4759: each way a request fails has its own line and code, installs nothing and leaves
+        the cheat database that was there."""
+        offline = "Couldn't connect. Check your internet connection, then try again."
+        answer = "The server sent something unexpected. Try again later."
+        expected = {
+            "unreachable": {"Cover art": f"{offline}|NOT_REACHED",
+                            "Cheat database": f"{offline}|NOT_REACHED",
+                            "News": f"{offline}|NOT_REACHED",
+                            "Update check": f"{offline}|NOT_REACHED"},
+            "cut": {"Cheat database": f"{answer}|CHEAT_DB_TRUNCATED",
+                    "News": f"{answer}|NEWS_TRUNCATED"},
+            "wrong-content": {"Cover art": f"{answer}|NOT_A_PICTURE",
+                              "Cheat database": f"{answer}|CHEAT_DB_LIST_INVALID",
+                              "News": f"{answer}|NEWS_INVALID",
+                              "Update check": f"{answer}|UPDATE_ANSWER_UNREADABLE"},
+            "too-large": {"Cover art": f"{answer}|TOO_LARGE",
+                          "Cheat database": f"{answer}|CHEAT_DB_TOO_LARGE",
+                          "News": f"{answer}|NEWS_TOO_LARGE",
+                          "Update check": f"{answer}|UPDATE_ANSWER_TOO_LARGE"},
+            "other-host": {"Cover art": f"{answer}|OTHER_HOST",
+                           "Cheat database": f"{answer}|CHEAT_DB_REDIRECT_REFUSED",
+                           "News": f"{answer}|NEWS_REDIRECT_REFUSED",
+                           "Update check": f"{answer}|UPDATE_REDIRECT_REJECTED"},
+            "http-503": {name: f"{answer}|HTTP_503"
+                         for name in ("Cover art", "Cheat database", "News", "Update check")},
+            # GitHub answers 404 while the repository has no full release: the check works.
+            "http-404": {"Cover art": f"{answer}|HTTP_404",
+                         "Cheat database": f"{answer}|HTTP_404",
+                         "News": f"{answer}|HTTP_404", "Update check": "Working|"},
+        }
+        kept = b"_S TEST-00002\n_C0 Kept\n"
+        with self.online_check_answers() as env:
+            for failure, lines in expected.items():
+                with self.subTest(failure=failure):
+                    run = self.next_ui_run(
+                        "online-settings",
+                        self.ONLINE_CHECK_OPEN + ("KEY_RETURN", "WAIT_MS=1500"),
+                        settings=self.ONLINE_CHECK_ALL_ON, cheat_db_seed=kept,
+                        env_extra={**env, "NK_UI_TEST_HTTP_FAILURE": failure},
+                        wait_background=True)
+                    said = self.online_check_lines(run)
+                    self.assertEqual({name: said[name][-1] for name in lines}, lines)
+                    self.assertEqual(run["cheat_db_bytes"], kept)
+                    self.assertFalse([name for name in run["data_folder_files"]
+                                      if name.startswith("cache/cover-art/")])
+
+    def test_next_ui_online_check_stops_at_its_limit_and_on_cancel(self) -> None:
+        """#4759: a server that never answers ends at the time limit with its own line, CANCEL
+        ends the check at once, and closing the player does not wait for the request."""
+        with self.online_check_answers() as env:
+            env["NK_UI_TEST_HTTP_FAILURE"] = "stall"
+            settings = {"download_cover_art": True, "cheats": True}
+            began = time.monotonic()
+            late = self.online_check_run(
+                settings, {**env, "NK_UI_TEST_ONLINE_CHECK_LIMIT_MS": "400"})
+            for name in ("Cover art", "Cheat database"):
+                self.assertEqual(self.online_check_lines(late)[name],
+                                 ["Not checked yet|", "Checking…|",
+                                  "The server took too long to answer. Try again later.|"])
+            cancelled = self.online_check_run(
+                settings, env, ("KEY_RETURN", "WAIT_MS=300", "KEY_RETURN", "WAIT_MS=300"))
+            self.assertEqual(self.online_check_lines(cancelled)["Cover art"][-1], "Canceled|")
+            closed = self.online_check_run(settings, env, ("KEY_RETURN", "WAIT_MS=300"))
+            self.assertEqual(self.online_check_lines(closed)["Cover art"][-1], "Checking…|")
+            self.assertLess(time.monotonic() - began, 29.0,
+                            "no run waited for a request that takes 30 seconds")
+
+    def test_next_ui_online_check_connects_to_the_chosen_server_and_sends_nothing(self) -> None:
+        """#4759: Online play's line connects to the server its card named, here one on this PC,
+        and closes: the server reads no login and no other byte. A server that does not answer
+        has its own sentence. A server the card did not name is not contacted."""
+        listeners = [socket.create_server(("127.0.0.1", 0)) for _ in range(2)]
+        try:
+            ports = [listener.getsockname()[1] for listener in listeners]
+            server = f"127.0.0.1:{ports[0]},{ports[1]}"
+            settings = {"online_play": True, "online_play_server": server,
+                        "online_play_consent": server, "online_play_consent_card": 2}
+            asked = f"relay_check host=127.0.0.1 port={ports[0]} allowed=1"
+            run = self.online_check_run(settings, {})
+            self.assertEqual(self.online_requests(run), [asked])
+            self.assertEqual(self.online_check_lines(run)["Online play"][-1],
+                             "Connected to the server|")
+            for listener in listeners:
+                listener.settimeout(10)
+                peer, _ = listener.accept()
+                with peer:
+                    peer.settimeout(10)
+                    self.assertEqual(peer.recv(1), b"", "the player sent something")
+                listener.settimeout(0.2)
+                with self.assertRaises(TimeoutError):
+                    listener.accept()
+        finally:
+            for listener in listeners:
+                listener.close()
+        gone = self.online_check_run(settings, {})
+        self.assertEqual(self.online_check_lines(gone)["Online play"][-1],
+                         "Couldn't reach the server. Try again later, or choose another server.|"
+                         "RELAY_LOBBY_REFUSED")
+        unnamed = self.online_check_run({**settings, "online_play_consent": "socom.cc"}, {})
+        self.assertEqual(self.online_requests(unnamed), [])
+        self.assertEqual(self.online_check_lines(unnamed)["Online play"][-1], "Off|")
+
+    def test_next_ui_online_check_achievements_needs_a_sign_in(self) -> None:
+        """#4759: Achievements on without a stored sign-in says so and sends nothing. Signed in,
+        the check sends one look-up that carries no name and no token."""
+        with tempfile.TemporaryDirectory(prefix=".achievements-", dir=ROOT) as tmp:
+            folder = Path(tmp)
+            env = {"NK_UI_TEST_ACH_DIR": str(folder)}
+            signed_out = self.online_check_run({"achievements_enabled": True}, env)
+            self.assertEqual(self.online_requests(signed_out), [])
+            self.assertEqual(self.online_check_lines(signed_out)["Achievements"][-1],
+                             "Not signed in|")
+            (folder / "login2.json").write_bytes(self.ACH_LOGIN_OK)
+            for answer, line in ((b'{"Success":true,"GameID":0}', "Connected to the server|"),
+                                 (b"<!DOCTYPE html>", "The server sent something unexpected. "
+                                                      "Try again later.|UNREADABLE")):
+                (folder / "gameid.json").write_bytes(answer)
+                run = self.next_ui_run(
+                    "settings", self.achievements_sign_in_steps() + self.ONLINE_CHECK_OPEN +
+                    ("KEY_RETURN", "WAIT_MS=1000"), env_extra=env)
+                requests = self.online_requests(run)
+                self.assertEqual(len(requests), 2, requests)
+                self.assertRegex(requests[1], r"\Aach_request method=POST "
+                                 r"url=https://retroachievements\.org/dorequest\.php "
+                                 r"allow=retroachievements\.org "
+                                 r"content_type=application/x-www-form-urlencoded "
+                                 r"user_agent=NakagawaRecomp/\S+ \([^()]+\) rcheevos/\S+ "
+                                 r"fields=r,m\Z")
+                self.assertEqual(self.online_check_lines(run)["Achievements"][-1], line)
+
     def test_next_ui_cheats_switch_is_off_until_turned_on(self) -> None:
         """The Cheats switch (#2639) on Settings > Online and developer options: a run that
         does not touch it leaves "cheats" false, and turning it on saves true."""
@@ -8550,14 +8847,14 @@ class NativePlayerUiTests(unittest.TestCase):
         click on its place missed. At 100% and 150% text, BACK is clickable when the page first
         opens, after focus has gone to the last row, and after the wheel has scrolled the rows;
         and the focus on the last row is in the picture, not behind BACK."""
-        cheat_db = str(0x45B6)
+        last_row = str(0x45C2)
         # BACK's place in the card's foot: its left edge is the card's text column and the card
         # ends at the window's foot bar, so (322, 600) is on it at 100% and at 150% text.
         click_back = ("MOUSE_MOVE=322,600", "WAIT_MS=60", "MOUSE_DOWN", "WAIT_MS=60", "MOUSE_UP",
                       "WAIT_MS=500")
         # The rows under Developer mode; the switch for Achievements is disabled off Windows, and
         # a Windows build has the Discord status row (#4896).
-        rows_below = (8 if os.name == "nt" else 7) + len(self.DISCORD_ROW_FOCUS)
+        rows_below = (9 if os.name == "nt" else 8) + len(self.DISCORD_ROW_FOCUS)
         to_last_row = ("KEY_DOWN", "WAIT_MS=40") * rows_below
         for text_size in (100, 150):
             settings = {"text_size": text_size} if text_size != 100 else None
@@ -8575,7 +8872,7 @@ class NativePlayerUiTests(unittest.TestCase):
                     self.assertEqual([view for view, _ in self.screens(run)],
                                      ["online_settings", "settings"], "one click on BACK goes back")
                     if before == to_last_row + ("WAIT_LAID_OUT=5000",):
-                        self.assertIn(cheat_db, self.focus_trail(run))
+                        self.assertIn(last_row, self.focus_trail(run))
             with self.subTest(text_size=text_size, how="keyboard order"):
                 # Down reaches every row in turn, then BACK; Up from BACK is the last row
                 # again, though the box has that row below BACK's place on the screen.
@@ -8586,7 +8883,7 @@ class NativePlayerUiTests(unittest.TestCase):
                     width=1280, height=720, settings=settings)
                 trail = self.focus_trail(run)
                 self.assertEqual(len(trail), rows_below + 3, trail)
-                self.assertEqual(trail[-3:], [cheat_db, self.SETTINGS_FOCUS["back"], cheat_db],
+                self.assertEqual(trail[-3:], [last_row, self.SETTINGS_FOCUS["back"], last_row],
                                  trail)
 
     def test_next_ui_cheat_database_two_step_consent(self) -> None:

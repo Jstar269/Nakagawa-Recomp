@@ -4,6 +4,7 @@
 
 from __future__ import annotations
 
+from contextlib import redirect_stderr
 import hashlib
 import errno
 import json
@@ -28,6 +29,7 @@ import zipfile
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 REPOSITORY_ROOT_FOR_TESTS = Path(__file__).resolve().parent.parent
 
+import check_online_services  # noqa: E402
 from nk_core.prereq_fetcher import (
     PrerequisiteFetchError,
     default_data_root,
@@ -2048,6 +2050,7 @@ NETWORK_EGRESS_SCOPES = (("src", (".c", ".h", ".cpp", ".hpp")), ("tools", (".py"
 # The player must never invoke one (test_player_runs_no_maintainer_network_tool).
 MAINTAINER_NETWORK_TOOLS = frozenset({
     "tools/audit_public_issue_links.py",  # checks issue links against the GitHub API
+    "tools/check_online_services.py",  # the maintainer's check of the real services (#4759)
     "tools/ci_paths.py",  # reads a pull request's labels in CI
     "tools/ci_trust_verdict.py",  # posts the CI verdict through the GitHub API
     "tools/generate_sbom.py",  # fetches upstream release metadata for the SBOM
@@ -2244,6 +2247,218 @@ class TestNetworkEgressAllowlist(unittest.TestCase):
                 self.assertTrue((REPO_ROOT / rel).is_file(), f"stale maintainer entry: {rel}")
                 self.assertNotIn(PurePosixPath(rel).name, player)
 
+    def test_the_online_services_check_is_run_by_hand_only(self) -> None:
+        """#4759: tools/check_online_services.py contacts real services, so no workflow, Makefile
+        or CMake file names it, and in a CI job it stops before anything is opened."""
+        name = "check_online_services"
+        self.assertTrue((REPO_ROOT / "tools" / f"{name}.py").is_file())
+        files = [REPO_ROOT / "Makefile", REPO_ROOT / "CMakeLists.txt",
+                 *(REPO_ROOT / "mk").glob("*.mk"),
+                 *(path for path in (REPO_ROOT / ".github").rglob("*") if path.is_file())]
+        self.assertGreater(len(files), 10)
+        for path in files:
+            self.assertNotIn(name, path.read_text(encoding="utf-8", errors="replace"), str(path))
+        for variable in ("CI", "GITHUB_ACTIONS"):
+            with patch.dict(os.environ, {variable: "true"}), \
+                    patch.object(check_online_services, "build_reader") as build, \
+                    patch.object(check_online_services.tempfile, "TemporaryDirectory") as made, \
+                    redirect_stderr(io.StringIO()) as said:
+                self.assertEqual(check_online_services.main([]), 2)
+            build.assert_not_called()
+            made.assert_not_called()
+            self.assertIn("never runs in CI", said.getvalue())
+
+    def test_the_online_services_check_reports_each_feature(self) -> None:
+        """#4759: one PASS or FAIL line per feature with its reason, on answers made up here. The
+        player's own readers are replaced; test_..._reads_with_the_players_code runs them."""
+        host = "raw.githubusercontent.com"
+        database = b"_S TEST-00001\n_C0 Off\n"
+        digest = hashlib.sha256(database).hexdigest()
+        constants = {f"{prefix}_{key}": value for prefix, site in (
+            ("cheat", host), ("cover", "thumbnails.libretro.com"), ("list", "metadata.ppsspp.org"),
+            ("news", host), ("update", "api.github.com"))
+            for key, value in (("host", site), ("url", f"https://{site}/{prefix}"),
+                               ("client", f"Test/{prefix}"), ("max", "4096"))}
+        constants.update(cheat_sources_url=f"https://{host}/sources", cheat_sources_max="4096",
+                         relay_server="relay.example", relay_lobby_port="27312",
+                         relay_data_port="27313")
+        answers = {"constants": constants, "cover-url": {"url": "https://thumbnails.libretro.com/x"},
+                   "cover": {"width": "2", "height": "3"},
+                   "server-list": {"servers": "4", "dropped": "1"},
+                   "cheat-sources": {"name": "Fixture", "url": f"https://{host}/db",
+                                     "size": str(len(database)), "sha256": digest},
+                   "cheat-database": {"games": "1", "cheats": "1"},
+                   "news": {"items": "0"}, "releases": {"newest": "v9.9.9"}}
+        asked: list[check_online_services.Request] = []
+        connected: list[tuple[str, int]] = []
+
+        def fetch(request: check_online_services.Request) -> bytes:
+            asked.append(request)
+            return (database if request.url.endswith("/db") else b'{"Success":true,"GameID":0}'
+                    if request.form else b"answer")
+
+        def check(**replaced: Any) -> tuple[bool, str]:
+            asked.clear()
+            connected.clear()
+            out = io.StringIO()
+            with tempfile.TemporaryDirectory() as folder:
+                services = check_online_services.Services(
+                    Path(folder), lambda name, _argument: answers[name],
+                    **{"fetcher": fetch,
+                       "connector": lambda *where: connected.append(where), **replaced})
+                passed = check_online_services.run(services, list(check_online_services.FEATURES),
+                                                   out)
+            return passed, out.getvalue()
+
+        passed, said = check()
+        self.assertTrue(passed, said)
+        self.assertEqual(said.splitlines(), [
+            "PASS Online play: relay.example answers on both ports",
+            "PASS Online play server list: 4 servers, 1 left out",
+            "PASS Cover art: UCUS98711 is Patapon (USA), 2 x 3",
+            "PASS Cheat database: Fixture: 1 games, 1 cheats",
+            "PASS Achievements: retroachievements.org answers; signing in is not checked",
+            "PASS News: 0 items",
+            "PASS Update check: the latest release is v9.9.9"])
+        self.assertEqual(connected, [("relay.example", 27312), ("relay.example", 27313)])
+        self.assertTrue(all(check_online_services.host_allowed(request.url, request.host)
+                            for request in asked))
+        for request in asked:
+            self.assertNotRegex(request.client + (request.form or ""), r"@|u=|t=|p=")
+
+        def refuse(request: check_online_services.Request) -> bytes:
+            raise check_online_services.CheckFailed(f"no answer from {request.host}")
+
+        def closed(host_name: str, port: int) -> None:
+            raise check_online_services.CheckFailed(f"{host_name} port {port} did not answer")
+
+        passed, said = check(fetcher=refuse, connector=closed)
+        self.assertFalse(passed)
+        self.assertEqual([line.split(" ", 1)[0] for line in said.splitlines()], ["FAIL"] * 7)
+        self.assertIn("FAIL Online play: relay.example port 27312 did not answer\n", said)
+        answers["cheat-sources"] = {**answers["cheat-sources"], "sha256": "0" * 64}
+        passed, said = check(disc_id="TEST00000")
+        self.assertFalse(passed)
+        self.assertIn("FAIL Cheat database: the database is not the file the list pins", said)
+        self.assertIn("FAIL Cover art: the bundled Redump list has no disc TEST00000", said)
+
+        # No full release yet is an answer, as on the player's page: GitHub's 404, or a list
+        # without one. Any other HTTP error, and a 404 for another feature, is a failure.
+        none_yet = "PASS Update check: api.github.com answers; there is no full release yet\n"
+        for status, line in ((404, none_yet),
+                             (503, "FAIL Update check: api.github.com answered HTTP 503\n")):
+            def answer_error(request: check_online_services.Request, code: int = status) -> bytes:
+                raise check_online_services.HttpError(request.host, code)
+
+            with self.subTest(status=status):
+                _, said = check(fetcher=answer_error)
+                self.assertIn(line, said)
+                self.assertIn(f"FAIL News: {host} answered HTTP {status}\n", said)
+        answers["releases"] = {"newest": ""}
+        self.assertIn(none_yet, check()[1])
+
+    def test_the_online_services_check_names_a_broken_answer(self) -> None:
+        """#4759: an answer cut short, one that is not HTTP and a redirect to no address each give
+        a reason, not a traceback that ends the run. The answers come from 127.0.0.1."""
+        head = b"HTTP/1.1 200 OK\r\nConnection: close\r\n"
+        for answer, reason in (
+            (head + b"Content-Length: 2\r\n\r\nok", None),
+            (head + b"Transfer-Encoding: chunked\r\n\r\n40\r\nshort", "sent an unreadable answer"),
+            (head + b"Content-Length: 40\r\n\r\nshort", "stopped after 5 of 40 bytes"),
+            (b"220 not a web server\r\n", "sent an unreadable answer"),
+            (b"HTTP/1.1 302 Found\r\nLocation: https://[\r\nContent-Length: 0\r\n\r\n",
+             "sent an unreadable answer"),
+            (b"", "no answer from"),
+            (b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\n\r\n", "answered HTTP 404"),
+        ):
+            with self.subTest(answer=answer), socket.create_server(("127.0.0.1", 0)) as listener:
+                listener.settimeout(10)
+
+                def serve(server: socket.socket = listener, sent: bytes = answer) -> None:
+                    peer, _ = server.accept()
+                    with peer:
+                        peer.settimeout(10)
+                        got = b""
+                        while b"\r\n\r\n" not in got:
+                            part = peer.recv(4096)
+                            if not part:
+                                break
+                            got += part
+                        peer.sendall(sent)
+
+                worker = threading.Thread(target=serve, daemon=True)
+                worker.start()
+                host = f"127.0.0.1:{listener.getsockname()[1]}"
+                request = check_online_services.Request(f"http://{host}/", host, "Test/1", 4096)
+                # The tool asks over https only; the stand-in speaks plain HTTP, with no proxy.
+                with patch.object(check_online_services, "host_allowed", return_value=True), \
+                        patch.dict(os.environ, {"no_proxy": "*"}):
+                    if reason is None:
+                        self.assertEqual(check_online_services.fetch(request), b"ok")
+                    else:
+                        with self.assertRaises(check_online_services.CheckFailed) as failed:
+                            check_online_services.fetch(request)
+                        self.assertIn(reason, str(failed.exception))
+                worker.join(10)
+                self.assertFalse(worker.is_alive())
+
+    def test_the_online_services_check_finds_a_disc_however_its_id_is_typed(self) -> None:
+        for typed in ("UCUS98711", "UCUS-98711", "ucus98711", "ucus 98711"):
+            with self.subTest(typed=typed):
+                self.assertEqual(check_online_services.redump_name(typed), "Patapon (USA)")
+        # "ULUS-10025GH" and "UCES-00786/E" in the list are editions of these discs.
+        for typed in ("ULUS10025", "UCES00786"):
+            self.assertTrue(check_online_services.redump_name(typed))
+        for typed in ("U", "", "UCUS9871", "UCUS987111"):
+            with self.subTest(typed=typed), \
+                    self.assertRaisesRegex(check_online_services.CheckFailed, "is not a disc ID"):
+                check_online_services.redump_name(typed)
+
+    def test_the_online_services_check_follows_no_redirect_to_another_host(self) -> None:
+        handler = check_online_services.SameHostRedirects("example.com")
+        request = check_online_services.urllib.request.Request("https://example.com/a")
+        followed = handler.redirect_request(request, io.BytesIO(), 302, "Found", {},
+                                            "https://example.com/b")
+        assert followed is not None
+        self.assertEqual(followed.full_url, "https://example.com/b")
+        for elsewhere in ("https://example.org/b", "http://example.com/b",
+                          "https://example.com.example.org/b", "https://user@example.com/b"):
+            with self.assertRaises(check_online_services.CheckFailed):
+                handler.redirect_request(request, io.BytesIO(), 302, "Found", {}, elsewhere)
+
+    @unittest.skipUnless(shutil.which("gcc"), "TOOLCHAIN_MISSING: the player's readers need gcc")
+    def test_the_online_services_check_reads_with_the_players_code(self) -> None:
+        """#4759: the tool compiles the player's own readers and gives their verdict, on files
+        written here."""
+        with tempfile.TemporaryDirectory() as folder:
+            read = check_online_services.build_reader(Path(folder), "gcc")
+            constants = read("constants", "")
+            self.assertEqual({constants[f"{prefix}_host"] for prefix in
+                              ("cheat", "cover", "list", "news", "update")},
+                             {"raw.githubusercontent.com", ADHOC_LIST_HOST, *COVER_ART_HOSTS,
+                              "api.github.com"})
+            self.assertEqual(read("cheat-sources", str(REPO_ROOT / "assets" /
+                                                       "cheat_db_sources.json"))["size"].isdigit(),
+                             True)
+            self.assertIn("items", read("news", str(REPO_ROOT / "assets" / "news.json")))
+            path = Path(folder) / "answer"
+            path.write_bytes(b"_S TEST-00001\r\n_G Synthetic\r\n_C1 On\r\n"
+                             b"_L 0x20001000 0x00000001\r\n")
+            self.assertEqual(dict(read("cheat-database", str(path))),
+                             {"games": "1", "cheats": "1"})
+            path.write_text(json.dumps({"servers": [{"name": "One", "host": "relay.example",
+                                                     "data_mode": "AemuPostoffice"}]}),
+                            encoding="utf-8")
+            self.assertEqual(read("server-list", str(path))["servers"], "1")
+            path.write_bytes(b"[]")
+            self.assertEqual(dict(read("releases", str(path))), {"newest": ""})
+            path.write_bytes(b"<!DOCTYPE html>")
+            for reader in ("cheat-sources", "cheat-database", "server-list", "cover", "news",
+                           "releases"):
+                with self.subTest(reader=reader), \
+                        self.assertRaises(check_online_services.CheckFailed):
+                    read(reader, str(path))
+
     def test_pinned_downloads_reach_only_the_documented_hosts(self) -> None:
         # Release staging and the consented download fetch only manifest pins over
         # HTTPS; a pin on another host would be a new egress (AGENTS.md section 5).
@@ -2392,7 +2607,8 @@ class TestNetworkEgressAllowlist(unittest.TestCase):
             label = re.findall(r"case (PLAYER_UI_SETTINGS_\w+):", main[:call])[-1]
             self.assertIn(label, {"PLAYER_UI_SETTINGS_FETCH_CHEAT_DB_SOURCES",
                                   "PLAYER_UI_SETTINGS_CONFIRM_CHEAT_DB"})
-        self.assertEqual(len(re.findall(r"\bplayer_cheat_db_native_get\b", main)), 2)
+        # Its definition, the two buttons' job, and Check online features (below).
+        self.assertEqual(len(re.findall(r"\bplayer_cheat_db_native_get\b", main)), 3)
         # News: off by default, and the one place that starts its thread returns first when the
         # switch is off.
         self.assertIn("settings->online_news = false;", pstate)
@@ -2400,7 +2616,32 @@ class TestNetworkEgressAllowlist(unittest.TestCase):
         self.assertLess(news.index("if (!app->news_available || !app->settings.online_news ||"),
                         news.index("SDL_CreateThread(player_news_thread"))
         self.assertEqual(len(re.findall(r"SDL_CreateThread\(player_news_thread", main)), 1)
-        self.assertEqual(len(re.findall(r"\bplayer_news_native_get\b", main)), 2)
+        self.assertEqual(len(re.findall(r"\bplayer_news_native_get\b", main)), 3)
+
+    def test_online_check_contacts_only_what_is_on_after_its_button(self) -> None:
+        """#4759: Check online features starts a worker only after its button, and only for a
+        feature that is on: the Off answer comes before any transport is looked at."""
+        main = (REPO_ROOT / "src" / "player" / "main.c").read_text(encoding="utf-8")
+        requests = [found.start() for found in
+                    re.finditer(r"online_check\.start_requested = true;", main)]
+        self.assertEqual(len(requests), 1)
+        self.assertEqual(re.findall(r"case (PLAYER_UI_SETTINGS_\w+):", main[:requests[0]])[-1],
+                         "PLAYER_UI_SETTINGS_START_ONLINE_CHECK")
+        self.assertEqual(len(re.findall(r"\bplayer_online_check_start\(app\)", main)), 1)
+        self.assertIn("if (app->online_check.start_requested && !cancel) "
+                      "player_online_check_start(app);", main)
+        self.assertEqual(len(re.findall(r"SDL_CreateThread\(player_online_check_thread", main)), 1)
+        start = main.split("static void player_online_check_start(", 1)[1]
+        self.assertLess(start.index("if (ready == PLAYER_ONLINE_CHECK_READY &&"),
+                        start.index("SDL_CreateThread(player_online_check_thread"))
+        prepare = main.split("static PlayerOnlineCheckState player_online_check_prepare(", 1)[1]
+        self.assertTrue(prepare.split("{\n", 1)[1].startswith(
+            "    if (!player_app_online_check_on(app, job->feature)) "
+            "return PLAYER_ONLINE_CHECK_OFF;\n"))
+        # Each request names a host the feature already has, never one of its own.
+        check = main[main.index("/* Check online features (#4759): CHECK NOW on its page."):
+                     main.index("static void player_online_check_shutdown(void) {")]
+        self.assertNotRegex(check, r"https?://")
 
     def test_adhoc_relay_defaults_stay_opt_in_and_documented(self) -> None:
         header = (REPO_ROOT / "src" / "core" / "nk_adhoc_relay.h").read_text(encoding="utf-8")
@@ -2650,11 +2891,11 @@ class TestNetworkEgressAllowlist(unittest.TestCase):
                                   r"const char \*url, const char \*allowed_hosts,")
         # The second package_builder_native_transport() only asks whether this build can fetch
         # the news at all (#5061): it sends nothing.
-        self.assertCountEqual(uses, ["package_builder_native_transport_request",
-                                     "package_builder_native_transport_request",
-                                     "package_builder_native_transport_get_following",
-                                     "package_builder_native_transport",
-                                     "package_builder_native_transport"])
+        # Check online features (#4759) adds its one RetroAchievements request and the native GET
+        # of cover art, the cheat database and the update check.
+        self.assertCountEqual(uses, ["package_builder_native_transport_request"] * 3 +
+                                    ["package_builder_native_transport_get_following"] +
+                                    ["package_builder_native_transport"] * 5)
         self.assertIn("run->app.news_available = player_ui_test_news_transport() != NULL ||\n"
                       "                              package_builder_native_transport() != NULL;",
                       source)
