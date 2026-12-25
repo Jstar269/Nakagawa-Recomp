@@ -513,6 +513,11 @@ already exists. The delete routines themselves (the uninstall box's and the upgr
 with junctions, symbolic links and a read-only file by `RealProbeTests` in `tools/test_installer.py`, which the hosted
 `windows_installer` job runs.
 
+The check removes only what it or its Setup made. A shortcut of that name that appears while it runs is left there and
+named, and the check fails. After a check that was interrupted, look for the shortcut in the Start menu and on the
+Desktop and for the uninstall entry, or throw the environment away: Setup can go on for a moment after Ctrl+C, and a
+closed window cleans up nothing.
+
 Before publishing a release that carries the installer, the owner does these checks with the release candidate's
 `Setup.exe`, in the same throwaway account, Windows Sandbox or virtual machine (they need the uninstall page, which a
 silent run never shows):

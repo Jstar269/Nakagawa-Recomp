@@ -28,9 +28,10 @@ The check a built installer has to pass before it is a release asset:
 
 WARNING: it plants and removes marker files in the real ``%LOCALAPPDATA%\\Nakagawa`` folders, and writes the real
 per-user uninstall entry, Start-menu shortcut and Desktop shortcut while it runs, because the installer uses those
-places and not an environment variable. It only adds and removes its own files, but never run it where real Nakagawa
-data lives: use a throwaway Windows user account, Windows Sandbox or a virtual machine (the hosted CI job runs it on
-a fresh runner). If an installer under test ever deleted that data on a silent uninstall, this check would be the one
+places and not an environment variable. It only adds and removes its own files: a shortcut that appears at one of
+these places while it runs, and is not its own, is left there and named. But never run it where real Nakagawa data
+lives: use a throwaway Windows user account, Windows Sandbox or a virtual machine (the hosted CI job runs it on a
+fresh runner). If an installer under test ever deleted that data on a silent uninstall, this check would be the one
 that lost it.
 
 It refuses to run when a shortcut of the name it tests, in the Start menu or on the Desktop, or the installer's
@@ -42,6 +43,7 @@ uninstall entry already exists, so a PC with an installed copy keeps it. Windows
 from __future__ import annotations
 
 import argparse
+import contextlib
 import json
 import os
 from pathlib import Path
@@ -51,7 +53,7 @@ import subprocess
 import sys
 import tempfile
 import time
-from typing import Callable
+from typing import Callable, Iterable, Iterator
 
 TOOLS = Path(__file__).resolve().parent
 if str(TOOLS) not in sys.path:
@@ -244,14 +246,86 @@ SELECT_DESKTOP_TASK = "/TASKS=desktopicon"
 PREPARE_REFUSED = 7
 
 
-def _remove_made_shortcut(shortcut: Path) -> list[str]:
-    """Remove ``shortcut`` when it is one this check made; the reason when that failed."""
+class CheckedShortcut:
+    """A shortcut's place that this check and the Setup it runs write to, with what they put there.
+
+    A person's own shortcut can appear at the same place while the check runs, and every copy of the player has the
+    same taskbar identity. So the one there is this check's only when it holds the bytes the check put or found there,
+    or when it starts a program in this run's own temporary folder. In doubt it is not, and is left alone."""
+
+    def __init__(self, path: Path, temp: Path) -> None:
+        self.path = path
+        self._temp = temp
+        self._data: bytes | None = None
+
+    def there(self) -> bool:
+        return self.path.exists()
+
+    def _own_bytes(self) -> bytes | None:
+        """What the shortcut holds now when it is this check's, else None."""
+        try:
+            found = self.path.read_bytes()
+            # A start of the bytes put here is this check's too: it was stopped while it wrote them.
+            if self._data is not None and self._data.startswith(found):
+                return found
+            target = stage_install.read_shortcut_target(self.path)
+            if not target or not Path(target).resolve().is_relative_to(self._temp.resolve()):
+                return None
+            # Reading the target takes a moment: the one looked at must still be the one there.
+            return found if self.path.read_bytes() == found else None
+        except (OSError, stage_install.InstallError):
+            return None
+
+    def is_ours(self) -> bool:
+        return self._own_bytes() is not None
+
+    def put(self, copy: Path) -> bytes:
+        """Write a shortcut that starts ``copy``, whole or not at all, and never over another; return its bytes."""
+        staged = self._temp / "shortcut" / self.path.name
+        staged.parent.mkdir(exist_ok=True)
+        stage_install.write_shortcut(staged, copy)
+        self._data = staged.read_bytes()
+        staged.unlink()
+        try:
+            with self.path.open("xb") as output:
+                output.write(self._data)
+        except FileExistsError as exc:
+            self._data = None
+            raise build_installer.InstallerError(
+                f"INSTALLER_VERIFY_REFUSED: {self.path} appeared while the check ran and is not its own; it was left "
+                "as it is") from exc
+        return self._data
+
+    def adopt(self) -> None:
+        """Remember the shortcut that Setup made in the step before this."""
+        self._data = self._own_bytes() or self._data
+
+    def remove(self) -> str:
+        """Remove the shortcut when it is this check's; why one is still there, or an empty text."""
+        try:
+            if not self.there():
+                return ""
+            if not self.is_ours():
+                return f"{self.path} is not this check's and was left as it is"
+            self.path.unlink()
+        except OSError as exc:
+            return f"cannot remove {self.path}: {exc}"
+        self._data = None
+        return ""
+
+
+@contextlib.contextmanager
+def _others_kept(shortcuts: Iterable[CheckedShortcut]) -> Iterator[None]:
+    """Inno's uninstaller deletes the shortcuts Setup made by their names. One that is not this check's any more is
+    written back. (Not one that takes the place of the check's own while the uninstaller runs.)"""
+    others = {shortcut.path: shortcut.path.read_bytes() for shortcut in shortcuts
+              if shortcut.there() and not shortcut.is_ours()}
     try:
-        if shortcut.is_file() and stage_install.read_shortcut_app_id(shortcut) == stage_install.APP_USER_MODEL_ID:
-            shortcut.unlink()  # the one this check made (the check refused to start with one present)
-    except (OSError, stage_install.InstallError) as exc:
-        return [f"cannot remove {shortcut}: {exc}"]
-    return []
+        yield
+    finally:
+        for path, data in others.items():
+            if not path.exists():
+                path.write_bytes(data)
 
 
 def desktop_shortcut_problem(desktop: Path, player: Path) -> str:
@@ -372,23 +446,25 @@ def _hold_open(path: Path):
     return lambda: kernel32.CloseHandle(handle)
 
 
-def _cleanup_installs(folders: tuple[Path, ...], shortcut: Path, silent_uninstall: list[str]) -> list[str]:
-    """Remove what the check installed: each folder's install through its own uninstaller, and the Start-menu
-    shortcut when it is the one this check made. Returns one reason per step that failed, so the caller still
-    removes its sentinels and folders and then reports them."""
+def _cleanup_installs(folders: tuple[Path, ...], shortcuts: tuple[CheckedShortcut, ...],
+                      silent_uninstall: list[str]) -> list[str]:
+    """Remove what the check installed: each folder's install through its own uninstaller, and each of the
+    ``shortcuts`` that is this check's. Returns one reason per step that failed or left a shortcut, so the caller
+    still removes its sentinels and folders and then reports them."""
     failures: list[str] = []
     for folder in folders:
         uninstaller = folder / "unins000.exe"
         if _hkcu_key_exists() and uninstaller.is_file():
-            try:
-                subprocess.run([str(uninstaller), *silent_uninstall], capture_output=True, text=True, timeout=600,
-                               check=False)
-            except (OSError, subprocess.SubprocessError) as exc:
-                failures.append(f"cannot run {uninstaller}: {exc}")
-            _wait_for(lambda: not _hkcu_key_exists(), 60.0)
+            with _others_kept(shortcuts):
+                try:
+                    subprocess.run([str(uninstaller), *silent_uninstall], capture_output=True, text=True, timeout=600,
+                                   check=False)
+                except (OSError, subprocess.SubprocessError) as exc:
+                    failures.append(f"cannot run {uninstaller}: {exc}")
+                _wait_for(lambda: not _hkcu_key_exists(), 60.0)
     if _hkcu_key_exists():
         failures.append(f"HKCU\\{UNINSTALL_KEY} is still there; uninstall {DEFAULT_SHORTCUT_NAME} from Settings > Apps")
-    return failures + _remove_made_shortcut(shortcut)
+    return failures + [why for why in (shortcut.remove() for shortcut in shortcuts) if why]
 
 
 def _report_cleanup(failures: list[str], *, raise_error: bool) -> None:
@@ -434,6 +510,12 @@ def verify_installer(installer: Path, package_dir: Path, *, shortcut_name: str =
         if done.returncode != 0:
             fail(code, f"{setup.name} exited {done.returncode}: {done.stdout}{done.stderr}{setup_log_reason(log)}")
 
+    def clear(own: CheckedShortcut) -> None:
+        """Remove the shortcut the check put there, before the next step."""
+        why = own.remove()
+        if why:
+            fail("INSTALLER_VERIFY_REFUSED", why)
+
     def check_other_desktop_shortcut_kept(when: str) -> None:
         if not desktop.is_file() or desktop.read_bytes() != other_desktop:
             fail("INSTALLER_TOOK_OVER_DESKTOP_SHORTCUT", f"another copy's {desktop} was changed or removed by {when}")
@@ -448,11 +530,13 @@ def verify_installer(installer: Path, package_dir: Path, *, shortcut_name: str =
             fail("INSTALLER_NO_UNINSTALL_ENTRY", f"HKCU\\{UNINSTALL_KEY} is missing")
         if _hklm_key_exists():
             fail("INSTALLER_WROTE_HKLM", "an uninstall entry exists under HKLM: the install was not per user")
+        own_shortcut.adopt()
 
     def uninstall(folder: Path) -> list[str]:
         """Uninstall silently and return the files left in ``folder``."""
-        subprocess.run([str(folder / "unins000.exe"), *silent_uninstall], capture_output=True, text=True,
-                       timeout=600, check=False)
+        with _others_kept((own_shortcut, own_desktop)):
+            subprocess.run([str(folder / "unins000.exe"), *silent_uninstall], capture_output=True, text=True,
+                           timeout=600, check=False)
         if not _wait_for(lambda: not _hkcu_key_exists() and not shortcut.exists()):
             fail("INSTALLER_UNINSTALL_INCOMPLETE", "the uninstall entry or the shortcut is still there after 90 s")
         _wait_for(lambda: not (folder / "unins000.exe").exists(), 30.0)
@@ -464,6 +548,8 @@ def verify_installer(installer: Path, package_dir: Path, *, shortcut_name: str =
     with tempfile.TemporaryDirectory(prefix="nk-installer-verify-") as temp:
         dest = Path(temp) / "Nakagawa Recomp"
         upgraded = Path(temp) / "Nakagawa Recomp upgraded"
+        own_shortcut = CheckedShortcut(shortcut, Path(temp))
+        own_desktop = CheckedShortcut(desktop, Path(temp))
         # The upgrade leg's older release is built first, so a missing or unpinned compiler stops the check
         # before anything is planted or installed. It is a synthetic test package: its runtime manifest is the
         # new package's, so that check is not repeated for it.
@@ -481,8 +567,7 @@ def verify_installer(installer: Path, package_dir: Path, *, shortcut_name: str =
             other = Path(temp) / "other-copy"
             (other / "bin").mkdir(parents=True)
             shutil.copy2(package_dir / "bin" / "nakagawa_player.exe", other / "bin" / "nakagawa_player.exe")
-            stage_install.write_shortcut(shortcut, other)
-            foreign = shortcut.read_bytes()
+            foreign = own_shortcut.put(other)
             refused = subprocess.run([str(installer), *silent_install, f"/DIR={dest}"], capture_output=True,
                                      text=True, timeout=600, check=False)
             if (refused.returncode == 0 or _hkcu_key_exists() or (dest.exists() and any(dest.rglob("*")))):
@@ -490,13 +575,12 @@ def verify_installer(installer: Path, package_dir: Path, *, shortcut_name: str =
                      f"Setup exited {refused.returncode} and installed over another copy's shortcut")
             if not shortcut.is_file() or shortcut.read_bytes() != foreign:
                 fail("INSTALLER_TOOK_OVER_SHORTCUT", f"{shortcut} was changed or removed by the refused install")
-            shortcut.unlink()
+            clear(own_shortcut)
 
             # The same on the Desktop, for the optional task (#5177). Selected, Setup refuses for that reason and
             # changes nothing. The other copy's shortcut then stays through the next install and its uninstall, which
             # leave the task at its default, unchecked.
-            stage_install.write_shortcut(desktop, other)
-            other_desktop = desktop.read_bytes()
+            other_desktop = own_desktop.put(other)
             log = Path(temp) / "setup-desktop-refused.log"
             refused = subprocess.run([str(installer), *silent_install, SELECT_DESKTOP_TASK, f"/DIR={dest}",
                                       f"/LOG={log}"], capture_output=True, text=True, timeout=600, check=False)
@@ -547,7 +631,7 @@ def verify_installer(installer: Path, package_dir: Path, *, shortcut_name: str =
                 fail("INSTALLER_UNINSTALL_TOUCHED_USER_DATA", "; ".join(problems))
             result["left_after_uninstall"] = left
             check_other_desktop_shortcut_kept("the uninstall of an install without the task")
-            desktop.unlink()
+            clear(own_desktop)
 
             # 5. An upgrade in place: the older release, the person's files and one installed file they changed,
             #    then this installer over it. Setup removes exactly the files the older install's own
@@ -559,8 +643,9 @@ def verify_installer(installer: Path, package_dir: Path, *, shortcut_name: str =
                 fail("INSTALLER_UPGRADE_OLDER_DIFFERS", "; ".join(problems[:8]))
             add_person_files(upgraded)
             (upgraded / UPGRADE_EDITED).write_text("changed by the person\n", encoding="utf-8")
-            if desktop.exists():
+            if own_desktop.is_ours():
                 fail("INSTALLER_UNASKED_DESKTOP_SHORTCUT", f"{desktop} was created although the task is unchecked")
+            clear(own_desktop)  # stops at one that is not the check's
             install(installer, upgraded, "INSTALLER_UPGRADE_FAILED", SELECT_DESKTOP_TASK)
             problems = upgrade_problems(package_dir, upgraded)
             if problems:
@@ -569,12 +654,15 @@ def verify_installer(installer: Path, package_dir: Path, *, shortcut_name: str =
             wrong = desktop_shortcut_problem(desktop, upgraded / "bin" / "nakagawa_player.exe")
             if wrong:
                 fail("INSTALLER_DESKTOP_SHORTCUT", wrong)
+            own_desktop.adopt()
             problems = sentinels.problems()
             if problems:
                 fail("INSTALLER_UPGRADE_TOUCHED_USER_DATA", "; ".join(problems))
             left = uninstall(upgraded)
             if not _wait_for(lambda: not desktop.exists(), 30.0):
-                fail("INSTALLER_UNINSTALL_LEFT_DESKTOP_SHORTCUT", f"{desktop} is still there after the uninstall")
+                if own_desktop.is_ours():
+                    fail("INSTALLER_UNINSTALL_LEFT_DESKTOP_SHORTCUT", f"{desktop} is still there after the uninstall")
+                clear(own_desktop)
             lost = sorted(set(PERSON_FILES) - set(left))
             if lost:
                 fail("INSTALLER_UNINSTALL_LEFTOVER", f"the uninstall after the upgrade removed {lost}")
@@ -594,9 +682,11 @@ def verify_installer(installer: Path, package_dir: Path, *, shortcut_name: str =
         finally:
             cleanup_failures: list[str] = []
             try:
-                cleanup_failures = _cleanup_installs((upgraded, dest), shortcut, silent_uninstall)
-                cleanup_failures += _remove_made_shortcut(desktop)
+                cleanup_failures = _cleanup_installs((upgraded, dest), (own_shortcut, own_desktop), silent_uninstall)
             finally:
+                # Again for a second Ctrl+C in the uninstall above; what is gone by now is no work.
+                for own in (own_shortcut, own_desktop):
+                    own.remove()
                 sentinels.remove()
                 shutil.rmtree(dest, ignore_errors=True)
                 shutil.rmtree(upgraded, ignore_errors=True)
