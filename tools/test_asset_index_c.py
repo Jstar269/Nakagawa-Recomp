@@ -7,6 +7,7 @@ import json
 import os
 from pathlib import Path
 import re
+import shlex
 import shutil
 import struct
 import subprocess
@@ -25,6 +26,7 @@ ROOT = Path(__file__).resolve().parent.parent
 SELFTEST_C = ROOT / "tests" / "native" / "asset_index_selftest.c"
 CC = shutil.which("gcc") or shutil.which("cc") or shutil.which("clang")
 POWERSHELL = shutil.which("powershell") or shutil.which("pwsh")
+MAKE = shutil.which("mingw32-make") or shutil.which("make")
 
 
 def synthetic_pe(marker: str) -> bytes:
@@ -298,12 +300,125 @@ class TestProjectFontPackageContents(unittest.TestCase):
         makefile = read_makefile(ROOT)
         rule = makefile.split("define PROJECT_FALLBACK_FONT_RULE", 1)[1].split("endef", 1)[0]
         # The licence copy is the first source's licence text and then the fallback's.
-        self.assertIn("('$(5)', '$(12)')", rule)
-        self.assertIn("-OFL.txt').write_text('$(13):", rule)
-        self.assertIn("$(14) (the characters $(13) lacks)", rule)
+        self.assertIn('--licence "$(5)" --fallback-licence "$(12)" --licence-names "$(13)" "$(14)"', rule)
         self.assertIn("$(LIBERATION)/OFL.txt,Geist,Liberation Sans)", makefile)
         japanese = makefile.split("$(PROJECT_FONT_GENERATED_DIR)/nkjpn.pgf:", 1)[1].split("\n$(eval", 1)[0]
-        self.assertIn("'$(NOTO_SANS_JP)/OFL.txt', 'tests/fixtures/fonts/mplus1p/OFL.txt'", japanese)
+        self.assertIn('--licence "$(NOTO_SANS_JP)/OFL.txt" --fallback-licence tests/fixtures/fonts/mplus1p/OFL.txt '
+                      '--licence-names "Noto Sans JP" "M PLUS 1p"', japanese)
+
+
+@unittest.skipUnless(MAKE, "GNU Make is required")
+class TestProjectFontInterruptedBuild(unittest.TestCase):
+    """#5695: a build stopped while the shared fonts are made leaves a folder the next build completes.
+
+    Both rules run for a font of two characters (``probe.mk``), with the real converter."""
+
+    FONTS = "tests/fixtures/fonts"
+    PROBES = {
+        "nkone": f"$(eval $(call PROJECT_FONT_RULE,one,nkone.pgf,{FONTS}/gowundodum/GowunDodum-Regular.ttf,"
+                 f"{FONTS}/gowundodum/PIN.json,{FONTS}/gowundodum/OFL.txt,--codes 0x41-0x42,Nakagawa Open Probe,"
+                 "--ppem 10,Regular))\n",
+        "nktwo": "$(eval $(call PROJECT_FALLBACK_FONT_RULE,two,nktwo.pgf,$(GEIST)/Geist-Regular.ttf,"
+                 "$(PROJECT_LATIN_0_PIN),$(GEIST)/OFL.txt,--codes 0x113-0x114,Nakagawa Open Probe,--ppem 10,Regular,"
+                 "$(LIBERATION)/LiberationSans-Regular.ttf,$(LIBERATION)/LiberationSans-Regular.pin.json,"
+                 "$(LIBERATION)/OFL.txt,Geist,Liberation Sans))\n",
+    }
+    #: The licence text beside each font: its source's own, or both under their fonts' names.
+    LICENCES = {
+        "nkone": (("", "tests/fixtures/fonts/gowundodum/OFL.txt"),),
+        "nktwo": (("Geist:\n\n", "assets/fonts/ui/geist/OFL.txt"),
+                  ("\n\nLiberation Sans (the characters Geist lacks):\n\n", "tests/fixtures/fonts/liberation/OFL.txt")),
+    }
+    #: Runs the converter and ends the process, as a killed build does, at the n-th rename: argv[1]
+    #: is n, argv[2] is whether that rename still happens.
+    STOPPER = (
+        "import os, runpy, sys\n"
+        "left, after, rename = int(sys.argv[1]), sys.argv[2] == 'after', os.replace\n"
+        "def stop(source, target):\n"
+        "    global left\n"
+        "    left -= 1\n"
+        "    if left or after:\n"
+        "        rename(source, target)\n"
+        "    if not left:\n"
+        "        os._exit(9)\n"
+        "os.replace = stop\n"
+        "sys.argv = sys.argv[3:]\n"
+        "runpy.run_path(sys.argv[0], run_name='__main__')\n"
+    )
+
+    def setUp(self) -> None:
+        folder = tempfile.TemporaryDirectory(prefix="project-font-stop-")
+        self.addCleanup(folder.cleanup)
+        self.root = Path(folder.name)
+        self.fonts = self.root / "project-font"
+        (self.root / "probe.mk").write_text("".join(self.PROBES.values()), encoding="utf-8")
+
+    def _make(self, *arguments: str) -> str:
+        result = subprocess.run(
+            [str(MAKE), "--no-print-directory", "-f", "Makefile", "-f", (self.root / "probe.mk").as_posix(),
+             "NK_INFO_ONLY=1", "GAME_NAME=probe", f"PYTHON={Path(sys.executable).as_posix()}",
+             f"BUILD_ROOT={self.root.as_posix()}", *arguments],
+            cwd=ROOT, capture_output=True, text=True, check=False)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        return result.stdout
+
+    def _files(self) -> dict[str, bytes]:
+        return {path.name: path.read_bytes() for path in self.fonts.iterdir() if ".tmp." not in path.name}
+
+    def test_a_build_stopped_at_any_step_is_completed_by_the_next(self) -> None:
+        for stem in self.PROBES:
+            target = f"project-{stem[2:]}-font"
+            command = next(shlex.split(line) for line in self._make("-n", target).splitlines()
+                           if "tools/ttf2pgf.py" in line)
+            self._make(target)
+            whole = self._files()
+            self.assertEqual(set(whole), {f"{stem}.pgf", f"{stem}.json", f"{stem}-OFL.txt"})
+            self.assertEqual(
+                whole[f"{stem}-OFL.txt"],
+                "".join(head + (ROOT / text).read_text(encoding="utf-8")
+                        for head, text in self.LICENCES[stem]).encode())
+            # Stopped before anything is written, before and after each of the three renames, first in
+            # an empty folder and then over a font an older version left without its licence text.
+            for old_font in (False, True):
+                for step in (1, 2, 3):
+                    for moment in ("before", "after"):
+                        with self.subTest(font=stem, step=step, moment=moment, old_font=old_font):
+                            shutil.rmtree(self.fonts)
+                            self.fonts.mkdir()
+                            if old_font:
+                                (self.fonts / f"{stem}.pgf").write_bytes(whole[f"{stem}.pgf"][:100])
+                            stopped = subprocess.run(
+                                [command[0], "-c", self.STOPPER, str(step), moment, *command[1:]],
+                                cwd=ROOT, capture_output=True, text=True, check=False)
+                            self.assertEqual(stopped.returncode, 9, stopped.stdout + stopped.stderr)
+                            left = self._files()
+                            if f"{stem}.pgf" in left:
+                                self.assertEqual(left, whole, "the font is there before all its files are")
+                            self._make(target)
+                            self.assertEqual(self._files(), whole)
+            shutil.rmtree(self.fonts)
+
+    def test_only_a_font_without_its_companions_is_made_again(self) -> None:
+        """What v0.0.4 left when it was stopped, for each of the 18 fonts: Make had nothing to do."""
+        self.fonts.mkdir()
+        outputs = TestProjectFontAssetCopy.OUTPUTS
+        for name in outputs:
+            (self.fonts / name).write_bytes(b"made")
+
+        def remade() -> list[str]:
+            return re.findall(r"tools/ttf2pgf\.py \S*/(nk\w+)\.pgf", self._make("-n", "project-fonts").replace('"', ""))
+
+        self.assertEqual(remade(), [])
+        for missing in (".json", "-OFL.txt"):
+            lost = [name for name in outputs if name.endswith(missing)]
+            # Half of the fonts at a time: the others must stay as they are.
+            for names in (lost[::2], lost[1::2]):
+                with self.subTest(missing=missing, fonts=names):
+                    for name in names:
+                        (self.fonts / name).unlink()
+                    self.assertEqual(sorted(remade()), sorted(name.removesuffix(missing) for name in names))
+                    for name in names:
+                        (self.fonts / name).write_bytes(b"made")
 
 
 @unittest.skipUnless(POWERSHELL, "PowerShell is required to exercise tools/copy_build_assets.ps1")

@@ -21,7 +21,8 @@ byte-identical PGF and manifest output on every supported host.
 
 Malformed or unsupported input is refused by name through
 :class:`TtfConvertError`; nothing is clamped, guessed, or silently dropped.
-The CLI writes no file until every stage has succeeded.
+The CLI writes no file until every stage has succeeded, and puts the PGF in place last, complete:
+a PGF under its final name has its manifest and licence text beside it (issue #5695).
 
 Scope boundaries (see the specification): TrueType ``glyf`` outlines only (no
 CFF, no variable fonts), no hint execution, no kerning pairs (PGF carries
@@ -36,9 +37,11 @@ import argparse
 import hashlib
 import json
 import math
+import os
 import re
 import struct
 import sys
+import time
 import unicodedata
 from collections.abc import Callable
 from dataclasses import dataclass, replace
@@ -2956,6 +2959,53 @@ def manifest_bytes(manifest: dict) -> bytes:
 # ---------------------------------------------------------------------------
 
 
+#: Windows refuses to rename a file another program has open, and a virus scanner opens a new file
+#: for a moment. Other systems do not, so nothing is retried there.
+_RENAME_RETRY_DELAYS_S = (0.1, 0.25, 0.5, 1.0, 2.0) if os.name == "nt" else ()
+
+
+def _write_file(path: Path, data: bytes) -> None:
+    """Put ``data`` under ``path`` in one step: written and flushed under another name, then renamed."""
+    staged = path.with_name(f"{path.name}.tmp.{os.getpid()}")
+    try:
+        with staged.open("wb") as stream:
+            stream.write(data)
+            stream.flush()
+            os.fsync(stream.fileno())
+        for delay in (*_RENAME_RETRY_DELAYS_S, None):
+            try:
+                os.replace(staged, path)
+                return
+            except PermissionError:
+                if delay is None:
+                    raise
+                time.sleep(delay)
+    finally:
+        staged.unlink(missing_ok=True)
+
+
+def _write_outputs(output: Path, image: bytes, companions: list[tuple[Path, bytes]]) -> None:
+    """Write the font last, so that a font under its final name always has its companions (#5695).
+
+    Make looks at the font only. An earlier font goes first: a run stopped in between must leave
+    no font, because that one may be the incomplete one this run replaces.
+    """
+    output.unlink(missing_ok=True)
+    for path, data in companions:
+        _write_file(path, data)
+    _write_file(output, image)
+
+
+def _licence_text(licence: Path, fallback: Path | None, names: list[str] | None) -> bytes:
+    """The licence file that ships beside the font: the font's own text unchanged, or, for a font
+    drawn from two sources, both texts under their fonts' names (OFL section 2)."""
+    if fallback is None or names is None:
+        return licence.read_bytes()
+    first, second = names
+    return (f"{first}:\n\n{licence.read_text(encoding='utf-8')}\n\n"
+            f"{second} (the characters {first} lacks):\n\n{fallback.read_text(encoding='utf-8')}").encode()
+
+
 def _main(argv: list[str]) -> int:
     parser = argparse.ArgumentParser(
         description="Convert a pinned TrueType-outline font into a deterministic PGF fixture (issue #313)."
@@ -3075,6 +3125,15 @@ def _main(argv: list[str]) -> int:
     parser.add_argument("--horizontal-metrics-slot", help="the table's slot to apply (for example ltn0)")
     parser.add_argument("--fallback", type=Path, help="second .ttf drawing only the code points the input lacks")
     parser.add_argument("--fallback-pin", type=Path, help="font-pin/v1 JSON for --fallback")
+    parser.add_argument("--licence", type=Path, help="licence text to put beside the font (needs --licence-output)")
+    parser.add_argument("--licence-output", type=Path, help="where the licence text goes")
+    parser.add_argument("--fallback-licence", type=Path, help="licence text of --fallback, for the same file")
+    parser.add_argument(
+        "--licence-names",
+        nargs=2,
+        metavar=("NAME", "FALLBACK_NAME"),
+        help="the two fonts' names, which head their licence texts (with --fallback-licence)",
+    )
     parser.add_argument(
         "--nominal-size",
         type=int,
@@ -3097,8 +3156,16 @@ def _main(argv: list[str]) -> int:
 
     if args.manifest is not None and args.pin is None:
         parser.error("--manifest requires --pin so the manifest can carry attribution and licence material")
+    if (args.licence is None) != (args.licence_output is None):
+        parser.error("--licence and --licence-output need each other")
+    if (args.fallback_licence is None) != (args.licence_names is None):
+        parser.error("--fallback-licence and --licence-names need each other")
+    if args.fallback_licence is not None and args.licence is None:
+        parser.error("--fallback-licence needs --licence")
 
     try:
+        licence = None if args.licence is None else _licence_text(
+            args.licence, args.fallback_licence, args.licence_names)
         data: bytes | None = None
         fallback_data: bytes | None = None
 
@@ -3193,14 +3260,14 @@ def _main(argv: list[str]) -> int:
         print(f"{CONVERTER_NAME}: unreadable input: {exc}", file=sys.stderr)
         return 2
 
+    companions = [(args.manifest, manifest)] if args.manifest is not None else []
+    if licence is not None:
+        companions.append((args.licence_output, licence))
     try:
-        args.output.write_bytes(conversion.image)
-        if args.manifest is not None:
-            args.manifest.write_bytes(manifest)
+        _write_outputs(args.output, conversion.image, companions)
     except OSError as exc:
-        args.output.unlink(missing_ok=True)
-        if args.manifest is not None:
-            args.manifest.unlink(missing_ok=True)
+        for path in (args.output, *(path for path, _ in companions)):
+            path.unlink(missing_ok=True)
         print(f"{CONVERTER_NAME}: cannot write output: {exc}", file=sys.stderr)
         return 1
     digest = hashlib.sha256(conversion.image).hexdigest()
