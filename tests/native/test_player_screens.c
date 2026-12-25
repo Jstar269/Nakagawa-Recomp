@@ -517,6 +517,8 @@ static void test_achievements_card_and_sign_in(void);
 static unsigned g_online_play_card_ports[2] = {0u, 0u};
 /* The server editor with a refused Done, and why (FLOW_NICKNAME_REFUSED). */
 static const char *g_server_refused_reason = NULL;
+/* The editor that refused it: the server's (with the reason above), Local play's address, or the port offset. */
+static enum { REFUSED_SERVER, REFUSED_ADDRESS, REFUSED_PORT } g_refused_editor = REFUSED_SERVER;
 /* The notice on Settings > Build tools and cache, or NULL for the shared-library one. */
 static const char *g_build_cache_notice = NULL;
 /* The notice New console ID leaves on the Online play page (#1139), or NULL for none. */
@@ -2074,8 +2076,11 @@ static PlayerUiAction draw_flow_case(NkUi *ui, FlowCase which) {
         nickname.keyboard = &keyboard;
         nickname.current = "Player";
         nickname.refused = which == FLOW_NICKNAME_REFUSED;
-        if (nickname.refused && g_server_refused_reason != NULL) {
+        if (nickname.refused && g_refused_editor == REFUSED_PORT) {
+            nickname.port_mode = true;
+        } else if (nickname.refused && g_server_refused_reason != NULL) {
             nickname.server_mode = true;
+            nickname.local_play_mode = g_refused_editor == REFUSED_ADDRESS;
             nickname.refused_reason = g_server_refused_reason;
         }
         nickname.logical_width = g_flow_width;
@@ -3876,6 +3881,84 @@ static const NkUiDrawList *flow_case_frames(NkUi *ui, FlowCase which, int width,
 static bool whole_in_card(const NkUi *ui, NkUiId id, NkUiRect *at, NkUiRect *card) {
     return nk_ui_element_rect(ui, id, at) && nk_ui_element_rect(ui, flow_card_id(ui), card) &&
            at->y >= card->y - 0.5f && at->y + at->h <= card->y + card->h + 0.5f;
+}
+
+/* Whether every line `id` draws is whole, from `top` to `bottom` on the window. */
+static bool text_whole_between(const NkUiDrawList *draw, NkUiId id, float top, float bottom) {
+    bool any = false;
+    for (uint32_t i = 0u; draw != NULL && i < draw->ncmd; ++i) {
+        const NkUiDrawCmd *cmd = &draw->cmd[i];
+        if (cmd->kind != NK_UI_DRAW_TEXT || cmd->element_id != id) continue;
+        any = true;
+        if (cmd->clip[1] != cmd->bounds[1] || cmd->clip[3] != cmd->bounds[3] ||
+            (float)cmd->bounds[1] < top - 1.0f || (float)cmd->bounds[3] > bottom + 1.0f) return false;
+    }
+    return any;
+}
+
+/* Why Done was refused is read whole as the editor stands, with what is typed and the keys: the
+   player who pressed Done must not have to scroll to learn why nothing happened (#4817). The
+   longest reason of each editor (nk_adhoc_relay.c). The title stays too, except over the
+   server's longest reason at 150% text. */
+static void test_refused_editor_shows_why(void) {
+    static const struct { const char *name, *reason; int editor; const char *last; } refused[] = {
+        {"nickname", NULL, REFUSED_SERVER, "count more."},
+        {"server", "a port is not a whole number from 1 to 65535 (host:lobby_port or "
+                   "host:lobby_port,data_port)", REFUSED_SERVER, "65535."},
+        {"Local play address", "it is not a home-network address (those start 10., 172.16. to 172.31., "
+                               "192.168. or 169.254.)", REFUSED_ADDRESS, "169.254.)."},
+        {"port offset", NULL, REFUSED_PORT, "65535."}
+    };
+    static const NkUiId whole[] = {
+        FLOW_ID_NICKNAME_FIELD, PLAYER_UI_ID_NICKNAME_KEY_BASE, PLAYER_UI_ID_NICKNAME_SAVE,
+        PLAYER_UI_ID_NICKNAME_SKIP
+    };
+    const int saved_text_size_pct = g_flow_text_size_pct;
+    for (size_t z = 0u; z < sizeof(k_opening_sizes) / sizeof(k_opening_sizes[0]); ++z) {
+        const int w = k_opening_sizes[z].w, h = k_opening_sizes[z].h;
+        const NkUiViewport viewport = launcher_viewport(w, h, 1.0f);
+        const float px = nk_ui_scale_for_viewport(&viewport).density;
+        g_flow_text_size_pct = k_opening_sizes[z].pct;
+        for (size_t e = 0u; e < sizeof(refused) / sizeof(refused[0]); ++e) {
+            static char dump[CASE_DUMP_CAP];
+            NkUiRect card = {0}, bar = {0};
+            const NkUiDrawList *draw;
+            const char *wrong = NULL;
+            NkUi *ui = NULL;
+            g_server_refused_reason = refused[e].reason;
+            g_refused_editor = refused[e].editor;
+            (void)flow_case_layout(FLOW_NICKNAME_REFUSED, w, h, &ui);
+            CHECK(ui != NULL, "lay the refused editor out");
+            if (ui == NULL) continue;
+            draw = flow_case_frames(ui, FLOW_NICKNAME_REFUSED, w, h, 3);
+            if (!nk_ui_element_rect(ui, flow_card_id(ui), &card) ||
+                !nk_ui_element_rect(ui, FLOW_ID_PROMPTS, &bar)) wrong = "has no card";
+            for (size_t i = 0u; i < sizeof(whole) / sizeof(whole[0]) && wrong == NULL; ++i) {
+                NkUiRect at;
+                if (!nk_ui_element_rect(ui, whole[i], &at) || at.y < card.y - 0.5f ||
+                    at.y + at.h > bar.y + 0.5f) wrong = "has its field or keys past the edge";
+            }
+            if (wrong == NULL && !text_whole_between(draw, FLOW_ID_NICKNAME_NOTE, card.y * px, bar.y * px)) {
+                wrong = "cuts why Done was refused";
+            }
+            if (wrong == NULL && (nk_ui_dump(ui, dump, sizeof(dump)) == 0u ||
+                                  strstr(dump, refused[e].last) == NULL)) {
+                wrong = "does not say all of why Done was refused";
+            }
+            if (wrong == NULL && !(refused[e].reason != NULL && refused[e].editor == REFUSED_SERVER &&
+                                   k_opening_sizes[z].pct == 150) &&
+                !first_line_whole(draw, FLOW_ID_TITLE)) wrong = "cuts its title";
+            if (wrong != NULL) {
+                fprintf(stderr, "  the refused %s editor at %d x %d, %d%% text %s\n", refused[e].name, w, h,
+                        k_opening_sizes[z].pct, wrong);
+            }
+            CHECK(wrong == NULL, "a refused Done says why, whole and in view, by the field and the keys");
+            nk_ui_destroy(ui);
+        }
+    }
+    g_server_refused_reason = NULL;
+    g_refused_editor = REFUSED_SERVER;
+    g_flow_text_size_pct = saved_text_size_pct;
 }
 
 /* The last control of every card page comes whole inside its card when the player goes to it,
@@ -22633,6 +22716,7 @@ int main(int argc, char **argv) {
     test_up_shows_the_top_of_the_page();
     test_every_page_opens_at_its_top();
     test_card_buttons_stay_put_as_the_page_opens();
+    test_refused_editor_shows_why();
     test_last_button_of_a_card_can_be_reached();
     test_pressed_row_stays_in_view_at_larger_text();
     test_download_size_shows_with_its_buttons();
