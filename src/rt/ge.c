@@ -2715,11 +2715,10 @@ static uint32_t texel_offset(uint32_t row_pitch_pixels, uint32_t u, uint32_t v, 
 static int tex_coord(int v, int size, int clamp_mode) {
     if (size <= 0) return 0;
     if (clamp_mode) {
-        if (v < 0) return 0;
-        if (v >= size) return size - 1;
-        return v;
+        const int last = ge_tex_fetch_size(size) - 1;
+        return v < 0 ? 0 : v > last ? last : v;
     }
-    return v & (size - 1) & 511;
+    return v & (size - 1) & (GE_TEX_FETCH_MAX - 1);
 }
 
 /* ---- DXT block decode (PSP layout: 2-bit index lines FIRST, then the two 565 colors;
@@ -2802,6 +2801,18 @@ static TexLevel tex_level(uint32_t level) {
     return t;
 }
 
+/* A level as a decode or a capture walks it: the texels the sampler can read (ge_tex_fetch_size),
+ * at the pitch the declared width gives. The standalone VRAM decoder shows whole surfaces. */
+static TexLevel tex_level_fetched(uint32_t level) {
+    TexLevel t = tex_level(level);
+    if (!t.bufw) t.bufw = (uint32_t)t.w;
+#ifndef SR_GE_VRAM_DECODER_CLI
+    t.w = ge_tex_fetch_size(t.w);
+    t.h = ge_tex_fetch_size(t.h);
+#endif
+    return t;
+}
+
 #ifndef SR_GE_VRAM_DECODER_CLI
 static const uint32_t capture_tex_bits[] = {16, 16, 16, 32, 4, 8, 16, 32};
 
@@ -2821,7 +2832,7 @@ static uint32_t capture_dxt_bytes(uint32_t rows) {
 }
 
 GeCaptureTextureStorage ge_capture_texture_storage(uint32_t level) {
-    const TexLevel t = tex_level(level);
+    const TexLevel t = tex_level_fetched(level);
     if (!capture_texture_layout(&t, level)) return GE_CAPTURE_TEXTURE_INVALID;
     const uint32_t stride = t.bufw ? t.bufw : (uint32_t)t.w;
     uint32_t extent = 0;
@@ -2856,7 +2867,7 @@ static int capture_texture_run(const TexLevel *t, const uint8_t *resident, uint3
 }
 
 int ge_capture_note_texture_level(uint32_t level, const uint8_t *resident, uint32_t available) {
-    const TexLevel t = tex_level(level);
+    const TexLevel t = tex_level_fetched(level);
     if (!g_ge_capture_active || !resident || !capture_texture_layout(&t, level)) return 0;
     const uint32_t width = (uint32_t)t.w, height = (uint32_t)t.h;
     const uint32_t stride = t.bufw ? t.bufw : width;
@@ -3261,57 +3272,57 @@ int ge_vram_decode_surface(uint32_t addr, uint32_t width, uint32_t height, uint3
  * unpack_color expansion — render-to-texture sources are re-decoded every frame and the
  * per-texel sample_tex call (wrap + swizzle offset math) dominates otherwise. */
 void ge_decode_tex_rgba(uint32_t *out) {
+    const TexLevel level0 = tex_level_fetched(0u);
+    const int w = level0.w, h = level0.h;
     if (!ge.tex_swizzle && ge.tex_fmt <= 3) {
         uint32_t bpp = ge.tex_fmt == 3 ? 4u : 2u;
         /* Rows are whole 16-byte lines, as the sampler reads them (ge_tex_row_bytes). */
-        uint32_t stride = ge_tex_row_bytes(ge.tex_bufw ? ge.tex_bufw : (uint32_t)ge.tex_w,
-                                           bpp * 8u) / bpp;
+        uint32_t stride = ge_tex_row_bytes(level0.bufw, bpp * 8u) / bpp;
         SrGuestRectSpan source;
         /* A texture given through the 0x042 or 0x046 VRAM mirror (#1049: a movie drawn as a
          * texture) is not host-contiguous, so no host pointer can cover it. Each row is read
          * with sr_guest_copy_in(), which translates it piece by piece the way texel loads
          * through that view do. Only a rectangle that leaves the arena decodes to zero. */
-        if (ge.tex_w > 0 && ge.tex_h > 0 && ge.tex_w <= 512 &&
-            sr_guest_rect_geometry(ge.tex_addr, 0u, 0u, stride, (uint32_t)ge.tex_w,
-                                   (uint32_t)ge.tex_h, bpp, &source) &&
+        if (w > 0 && h > 0 && w <= 512 &&
+            sr_guest_rect_geometry(ge.tex_addr, 0u, 0u, stride, (uint32_t)w,
+                                   (uint32_t)h, bpp, &source) &&
             sr_inrange_n(source.first, source.total_bytes) &&
             sr_guest_span_hits_swizzled_vram_mirror(source.first, source.total_bytes)) {
             uint8_t row[512u * 4u];
-            for (int v = 0; v < ge.tex_h; v++) {
-                uint32_t *dst = out + (uint32_t)v * (uint32_t)ge.tex_w;
+            for (int v = 0; v < h; v++) {
+                uint32_t *dst = out + (uint32_t)v * (uint32_t)w;
                 (void)sr_guest_copy_in(row, source.first + (uint32_t)v * source.row_pitch,
                                        source.row_bytes);
-                ge_direct_row(dst, row, ge.tex_w, ge.tex_fmt);
+                ge_direct_row(dst, row, w, ge.tex_fmt);
             }
             return;
         }
-        if (ge.tex_w <= 0 || ge.tex_h <= 0 ||
+        if (w <= 0 || h <= 0 ||
             !sr_guest_rect_readable(ge.tex_addr, 0u, 0u, stride,
-                                    (uint32_t)ge.tex_w, (uint32_t)ge.tex_h,
+                                    (uint32_t)w, (uint32_t)h,
                                     bpp, &source) ||
             !sr_guest_span_readable_current(source.first, source.total_bytes)) {
-            if (ge.tex_w > 0 && ge.tex_h > 0)
-                memset(out, 0, (size_t)ge.tex_w * (size_t)ge.tex_h * 4u);
+            if (w > 0 && h > 0)
+                memset(out, 0, (size_t)w * (size_t)h * 4u);
             return;
         }
         /* The rows are read through a host pointer, so the capture is told here, as the
          * scalar accessors tell it (ge_capture.h): the replay has only the pages it noted. */
         if (g_ge_capture_active) ge_capture_note_memory(source.first, source.total_bytes);
-        for (int v = 0; v < ge.tex_h; v++) {
-            uint32_t *dst = out + (uint32_t)v * (uint32_t)ge.tex_w;
+        for (int v = 0; v < h; v++) {
+            uint32_t *dst = out + (uint32_t)v * (uint32_t)w;
             ge_direct_row(dst, (const uint8_t *)SR_HOST(source.first + (uint32_t)v * source.row_pitch),
-                          ge.tex_w, ge.tex_fmt);
+                          w, ge.tex_fmt);
         }
         return;
     }
-    TexLevel level0 = tex_level(0u);
     tex_decode_host_begin(&level0);
     if (tex_decode_clut_fast(&level0, out)) { tex_decode_host_end(); return; }
-    for (int v = 0; v < ge.tex_h; v++)
-        for (int u = 0; u < ge.tex_w; u++) {
+    for (int v = 0; v < h; v++)
+        for (int u = 0; u < w; u++) {
             int r, g, b, a;
             sample_tex(u, v, &r, &g, &b, &a);
-            out[v * ge.tex_w + u] = (uint32_t)(r & 0xFF) | ((uint32_t)(g & 0xFF) << 8) |
+            out[v * w + u] = (uint32_t)(r & 0xFF) | ((uint32_t)(g & 0xFF) << 8) |
                                     ((uint32_t)(b & 0xFF) << 16) | ((uint32_t)(a & 0xFF) << 24);
         }
     tex_decode_host_end();
@@ -3320,7 +3331,7 @@ void ge_decode_tex_rgba(uint32_t *out) {
 /* GPU backend mip decode (#1373): one level through the per-level sampler path the
  * software rasterizer uses (sample_level_f), so format, swizzle and CLUT match level 0. */
 void ge_decode_tex_level_rgba(uint32_t level, uint32_t *out) {
-    TexLevel t = tex_level(level);
+    TexLevel t = tex_level_fetched(level);
     tex_decode_host_begin(&t);
     if (tex_decode_clut_fast(&t, out)) { tex_decode_host_end(); return; }
     for (int v = 0; v < t.h; v++)
@@ -3999,6 +4010,7 @@ static void load_vtx(uint32_t addr, const VFmt *vf, Vtx *o) {
     vtx_linear_begin(addr, vf);
     float pz; read_pos(addr, vf, &o->x, &o->y, &pz);
     o->z = pz; o->rw = 1.0f; o->fog = 1.0f;
+    o->proj = 0; o->rq = 1.0f;
     read_tc(addr, vf, &o->u, &o->v);
     read_color(addr, vf, &o->r, &o->g, &o->b, &o->a);
     vtx_linear_end();
@@ -4586,6 +4598,10 @@ static void raster_tri(const Vtx *A, const Vtx *B, const Vtx *C, int persp) {
 #define AT_SETUP(n, f) float n##_ac=(VA->f)-(VC->f), n##_bc=(VB->f)-(VC->f)
 #define AT_PIX(n, f)   float n=(VC->f)+w0f*n##_ac+w1f*n##_bc
     AT_SETUP(iu, u); AT_SETUP(iv, v); AT_SETUP(irw, rw); AT_SETUP(iz, z); AT_SETUP(ifog, fog);
+    /* What u and v are divided by at each pixel: q/w of a projected coordinate, else 1/w. */
+    const int proj = persp && VC->proj;
+    const float div_c = proj ? VC->rq : VC->rw;
+    const float div_ac = proj ? VA->rq - VC->rq : irw_ac, div_bc = proj ? VB->rq - VC->rq : irw_bc;
     AT_SETUP(ir, r); AT_SETUP(ig, g); AT_SETUP(ib, b); AT_SETUP(ia, a);
 
     /* Edge functions at pixel centres: e0 along VA->VB (weights VC), e1 along VB->VC
@@ -4614,7 +4630,8 @@ static void raster_tri(const Vtx *A, const Vtx *B, const Vtx *C, int persp) {
      * slope mode's, with rho the largest |screen gradient| of u * q and v * q (the planes the
      * triangle interpolates, in level-0 texels) and q the 1/w at the reference pixel; the
      * slope mode reads that q too. A per-fragment, perspective-correct footprint does not
-     * match those two cells. */
+     * match those two cells. A projected coordinate (GeVtx.proj) was not measured: the automatic
+     * mode takes what its u and v are divided by, q/w, and the slope mode keeps 1/w. */
     int lod_rho16 = 0;
     if (textured)
         lod_rho16 = ge_lod_log16(ge_tri_lod_rho(w0_dx, w1_dx, w0_dy, w1_dy, iu_ac, iu_bc, iv_ac, iv_bc));
@@ -4662,16 +4679,21 @@ static void raster_tri(const Vtx *A, const Vtx *B, const Vtx *C, int persp) {
                 long long d = (long long)(span_ref - x);
                 float rw0 = (float)(e1 - dy1 * 16 * d) * inv, rw1 = (float)(e2 - dy2 * 16 * d) * inv;
                 lod_q = VC->rw + rw0 * irw_ac + rw1 * irw_bc;
-                auto16 = lod_rho16 - ge_lod_log16(lod_q);
+                const float lod_div = proj ? div_c + rw0 * div_ac + rw1 * div_bc : lod_q;
+                auto16 = lod_div > 0.0f || !proj ? lod_rho16 - ge_lod_log16(lod_div) : ge_lod_log16(0.0f);
                 AT_PIX(iu, u); AT_PIX(iv, v);
                 float iu_dx = w0_dx * iu_ac + w1_dx * iu_bc;
                 float iv_dx = w0_dx * iv_ac + w1_dx * iv_bc;
                 float iu_dy = w0_dy * iu_ac + w1_dy * iu_bc;
                 float iv_dy = w0_dy * iv_ac + w1_dy * iv_bc;
-                if (persp) {
-                    float inv_rw = (irw != 0.0f) ? 1.0f / irw : 1.0f;
-                    float irw_dx = w0_dx * irw_ac + w1_dx * irw_bc;
-                    float irw_dy = w0_dy * irw_ac + w1_dy * irw_bc;
+                const float idiv = div_c + w0f * div_ac + w1f * div_bc;
+                if (proj && !(idiv > 0.0f)) {   /* behind the projection: one texel, no footprint */
+                    ge_tex_divide(1, idiv, ge.tex_w, ge.tex_h, &u, &fv);
+                    iu_dx = iv_dx = iu_dy = iv_dy = 0.0f;
+                } else if (persp) {
+                    float inv_rw = (idiv != 0.0f) ? 1.0f / idiv : 1.0f;
+                    float irw_dx = w0_dx * div_ac + w1_dx * div_bc;
+                    float irw_dy = w0_dy * div_ac + w1_dy * div_bc;
                     u = iu * inv_rw; fv = iv * inv_rw;
                     iu_dx = (iu_dx - u * irw_dx) * inv_rw;
                     iv_dx = (iv_dx - fv * irw_dx) * inv_rw;
@@ -4922,13 +4944,15 @@ static void draw_line_vtx(const Vtx *A, const Vtx *B, int persp) {
             u  = A->u + du_dt*t;
             fv = A->v + dv_dt*t;
             if (persp) {
-                float rw = A->rw + (B->rw - A->rw)*t;
-                lq = rw;
-                if (rw != 0.0f) {
-                    float drw_dt = B->rw - A->rw;
-                    u /= rw; fv /= rw;
-                    du_dt = (du_dt - u * drw_dt) / rw;
-                    dv_dt = (dv_dt - fv * drw_dt) / rw;
+                lq = A->rw + (B->rw - A->rw)*t;
+                const float da = A->proj ? A->rq : A->rw, db = A->proj ? B->rq : B->rw;
+                const float d = da + (db - da)*t;
+                ge_tex_divide(A->proj, d, ge.tex_w, ge.tex_h, &u, &fv);
+                if (A->proj && !(d > 0.0f)) {
+                    du_dt = dv_dt = 0.0f;
+                } else if (d != 0.0f) {
+                    du_dt = (du_dt - u * (db - da)) / d;
+                    dv_dt = (dv_dt - fv * (db - da)) / d;
                 }
             }
             float inv_len = 1.0f / (len > 0.0f ? len : 1.0f);
@@ -4981,7 +5005,7 @@ static void draw_point_vtx(const Vtx *A, int persp) {
     float u=0, fv=0;
     if (textured) {
         u=A->u; fv=A->v;
-        if (persp && A->rw != 0.0f) { u/=A->rw; fv/=A->rw; }
+        if (persp) ge_tex_divide(A->proj, A->proj ? A->rq : A->rw, ge.tex_w, ge.tex_h, &u, &fv);
     }
     int fog = (persp && ge.fog_enable && !ge.clear) ? (int)(clampf01(A->fog)*256.0f) : 256;
     s_in3d = persp;
@@ -5535,6 +5559,9 @@ static void decode_model_vtx(uint32_t addr, const VFmt *vf, ModelVtx *m) {
  * scenes (the hangar floor/aircraft) that erased whole models. */
 typedef struct {
     float cx, cy, cz, cw; float u, v; float fog; int r, g, b, a;
+    /* Texture q and whether the coordinate is a projected one (GeVtx.proj): u and v are then not
+     * divided by q yet. 1 and 0 otherwise. */
+    float q; int proj;
     /* PSP primitive-acceptance flags (PPSSPP Clipper::ProcessTriangle / ClipToScreenInternal):
      * oor = projected screen coords outside the GE's 4096-grid; ozp/ozn = z/w beyond +-1. */
     int oor, ozp, ozn;
@@ -5627,6 +5654,8 @@ static void transform_model_vtx_clip(const ModelVtx *m, CVtx *o) {
      * Mode 2: environment map from two light directions. Result is in texel units;
      * the 1/w premultiply for perspective-correct interpolation happens at projection. */
     float u, fv;
+    o->q = 1.0f;
+    o->proj = 0;
     uint32_t tmm = ge.tex_map_mode & 3;
     if (tmm == 1) {
         float sx, sy, sz2;
@@ -5644,9 +5673,20 @@ static void transform_model_vtx_clip(const ModelVtx *m, CVtx *o) {
         }
         float ts, tt, tq;
         mat43_mul(ge.tgen, sx, sy, sz2, &ts, &tt, &tq);
-        if (tq == 0.0f) tq = 1.0f;   /* affine texgen has q==... (z row unused) */
-        u  = (ts / tq) * (float)ge.tex_w;
-        fv = (tt / tq) * (float)ge.tex_h;
+        /* q changes across a triangle, so s and t stay undivided here and each pixel divides them
+         * (ge_tex_divide, #5673). A matrix whose q row gives 0 for every vertex keeps q = 1, as an
+         * affine map that leaves the row unused: what a PSP draws then is unmeasured. An infinite or
+         * NaN q (a game may force a constant s and t with one) is divided out here, since it cannot
+         * be interpolated. */
+        const int no_q = ge.tgen[2] == 0.0f && ge.tgen[5] == 0.0f && ge.tgen[11] == 0.0f &&
+                         (((ge.tex_map_mode >> 8) & 3) == 1 || ge.tgen[8] == 0.0f);
+        if (!no_q) {
+            o->proj = 1;
+            if (isfinite(tq)) o->q = tq;
+            else { ts /= tq; tt /= tq; }
+        }
+        u  = ts * (float)ge.tex_w;
+        fv = tt * (float)ge.tex_h;
     } else if (tmm == 2) {
         /* env map: s/t = (1 + dot(normalize(lightpos[lsN]), worldnormal)) / 2 */
         float nx2, ny2, nz2, wnx2, wny2, wnz2;
@@ -5910,6 +5950,8 @@ static void project_cvtx(const CVtx *c, Vtx *o) {
     o->rw = inv_w;          /* 1/clipw for perspective-correct UV interpolation */
     o->u  = c->u * inv_w;
     o->v  = c->v * inv_w;
+    o->proj = c->proj;
+    o->rq = c->q * inv_w;
     o->fog = c->fog;
     o->r = c->r; o->g = c->g; o->b = c->b; o->a = c->a;
 }
@@ -6153,6 +6195,8 @@ static void clip_lerp_cvtx(const CVtx *a, const CVtx *b, float t, CVtx *o) {
     o->cw = a->cw + (b->cw - a->cw) * t;
     o->u  = a->u + (b->u - a->u) * t;
     o->v  = a->v + (b->v - a->v) * t;
+    o->q  = a->q + (b->q - a->q) * t;
+    o->proj = a->proj;
     o->fog = a->fog + (b->fog - a->fog) * t;
     /* The colour is truncated, not its difference: half way between ff and 00 a PSP gives 7f from
      * either end (PSP-GE-FAMILY-002 cut-n-*, #5718: flat triangles, r, g and b). Smooth shading, the
@@ -6471,10 +6515,9 @@ static void fill_sprite(const Vtx *p0, const Vtx *p1, int persp) {
 
     float u0=p0->u, v0=p0->v, u1=p1->u, v1=p1->v;
     if (persp) {  /* UV stored over w; recover texel coords */
-        u0 = p0->u / (p0->rw != 0.0f ? p0->rw : 1.0f);
-        v0 = p0->v / (p0->rw != 0.0f ? p0->rw : 1.0f);
-        u1 = p1->u / (p1->rw != 0.0f ? p1->rw : 1.0f);
-        v1 = p1->v / (p1->rw != 0.0f ? p1->rw : 1.0f);
+        const float d0 = ge_vtx_corner_div(p0), d1 = ge_vtx_corner_div(p1);
+        u0 = p0->u / d0; v0 = p0->v / d0;
+        u1 = p1->u / d1; v1 = p1->v / d1;
     }
     /* A sprite covers the pixel centres inside its 28.4 corners and samples from them, in through
      * and in transform mode (ge_sprite_span, #1300, #5832, #5938): the coordinates are those at the
@@ -7082,7 +7125,7 @@ static int model_to_through(const ModelVtx *m,Vtx *v){
     if(!(isfinite(m->x)&&isfinite(m->y)&&isfinite(m->z))){
         s_stat.nonfinite++;return 0;
     }
-    v->x=m->x;v->y=m->y;v->z=m->z;v->rw=1;v->u=m->u;v->v=m->v;v->fog=1;
+    v->x=m->x;v->y=m->y;v->z=m->z;v->rw=1;v->u=m->u;v->v=m->v;v->fog=1;v->proj=0;v->rq=1;
     v->r=m->r;v->g=m->g;v->b=m->b;v->a=m->a;
     return 1;
 }
@@ -8266,6 +8309,7 @@ static void prim_kept_from_clip(PrimKept *k, int type, const CVtx *v) {
 static void prim_kept_from_vtx(PrimKept *k, const Vtx *v) {
     memset(&k->clip, 0, sizeof k->clip);
     k->clip.cw = 1.0f;
+    k->clip.q = 1.0f;   /* a through-mode coordinate is not a projected one (GeVtx.proj) */
     k->clip.u = v->u; k->clip.v = v->v;
     k->clip.fog = k->clip.fog_arg = v->fog;
     k->clip.r = v->r; k->clip.g = v->g; k->clip.b = v->b; k->clip.a = v->a;
@@ -8356,7 +8400,9 @@ static void prim_kept_through(const DrawPrimCtx *c, int i, Vtx *o) {
     prim_note_kept_use(c);
     *o = c->pend[i].screen;
     o->u = c->pend[i].clip.u; o->v = c->pend[i].clip.v;
+    if (o->proj) ge_tex_divide(1, c->pend[i].clip.q, ge.tex_w, ge.tex_h, &o->u, &o->v);
     o->rw = 1.0f; o->fog = 1.0f;
+    o->proj = 0; o->rq = 1.0f;
 }
 
 static void prim_load_vtx(const DrawPrimCtx *c, int i, Vtx *o) {
@@ -9200,6 +9246,7 @@ static int ge_imm_vertex(uint32_t data) {
     }
     v.z = (float)(s_ge_command[GE_VSCZ] & 0xFFFFu);
     v.rw = 1.0f;
+    v.proj = 0; v.rq = 1.0f;
     /* VTCS/VTCT are normalized coordinates; the through-mode raster path takes texels,
      * so scale by the level-0 size as PPSSPP's DispatchSubmitImm does. */
     v.u = decode_float24(s_ge_command[GE_VTCS]) * (float)ge.tex_w;
