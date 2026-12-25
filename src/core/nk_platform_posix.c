@@ -17,17 +17,19 @@
 #define _DEFAULT_SOURCE
 #define _FILE_OFFSET_BITS 64
 
+#include <errno.h>
+#define NK_PLATFORM_MOVE_WAIT
 #include "nk_platform.h"
 #if defined(NK_PLAYER_STATE_TEST_SEAMS)
 #include "nk_launch.h"
 #endif
 #include "nk_data_migrate.h"
 #include "nk_types.h"
-#include <errno.h>
 #include <fcntl.h>
 #include <limits.h>
 #include <pthread.h>
 #include <signal.h>
+#include <stdatomic.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -124,14 +126,20 @@ static int rename_folder_noreplace(const char *from, const char *to) {
     return errno == ENOTDIR && !nk_platform_path_missing(to) ? 1 : -1;
 }
 
-int nk_rename_noreplace_utf8(const char *from, const char *to) {
-    if (!from || !*from || !to || !*to) return -1;
+/* A move that the system itself keeps from replacing anything: 0, 1 or -1 as
+ * nk_rename_noreplace_utf8, or MOVE_NO_GUARD when it has no such rename here. *no_links then says
+ * whether link() was refused for the same reason, and not for one about these names. */
+enum { MOVE_NO_GUARD = -2 };
+static int move_guarded(const char *from, const char *to, bool *no_links) {
+    *no_links = false;
     if (link(from, to) == 0) {
         /* `to` is published; a `from` left behind is a stray temporary name, not a failure. */
         (void)unlink(from);
         return 0;
     }
     if (errno == EEXIST) return 1;
+    /* Linux gives EPERM for a file system without hard links (link(2)), others ENOTSUP. */
+    *no_links = errno == EPERM || errno == ENOSYS || errno == EOPNOTSUPP || errno == ENOTSUP;
 #if defined(__linux__) && defined(SYS_renameat2)
     /* A file system without hard links (FAT, some network shares): the kernel's no-replace rename. */
     if (syscall(SYS_renameat2, AT_FDCWD, from, AT_FDCWD, to, NK_RENAME_NOREPLACE) == 0) return 0;
@@ -140,11 +148,74 @@ int nk_rename_noreplace_utf8(const char *from, const char *to) {
        systems and some of Android's storage); any other refusal is about the names (#5565). */
     if (errno != EINVAL && errno != ENOSYS && errno != EOPNOTSUPP) return -1;
 #endif
-    return rename_folder_noreplace(from, to);
+    return MOVE_NO_GUARD;
 }
 
+int nk_rename_noreplace_utf8(const char *from, const char *to) {
+    bool no_links;
+    if (!from || !*from || !to || !*to) return -1;
+    int moved = move_guarded(from, to, &no_links);
+    return moved == MOVE_NO_GUARD ? rename_folder_noreplace(from, to) : moved;
+}
+
+int nk_rename_noreplace_locked_utf8(const char *from, const char *to) {
+    bool no_links;
+    uint64_t size;
+    if (!from || !*from || !to || !*to) return -1;
+    int moved = move_guarded(from, to, &no_links);
+    if (moved != MOVE_NO_GUARD) return moved;
+    if (!no_links || nk_platform_inspect_entry(from, &size) != NK_ENTRY_FILE)
+        return rename_folder_noreplace(from, to);
+    NkEntryKind there = nk_platform_inspect_entry(to, &size);
+    if (there != NK_ENTRY_MISSING) return there == NK_ENTRY_UNKNOWN ? -1 : 1;
+    return rename(from, to) == 0 ? 0 : -1;
+}
+
+#if defined(NK_PLAYER_STATE_TEST_SEAMS)
+bool (*g_nk_platform_test_move_held)(const char *from, const char *to, uint64_t now_ms);
+uint64_t g_nk_platform_test_move_clock_ms;
+#endif
+
+static atomic_bool s_move_waits_ended;
+
+void nk_platform_end_move_waits(bool end) { atomic_store(&s_move_waits_ended, end); }
+
+static bool move_waits_ended(void) { return atomic_load(&s_move_waits_ended); }
+
+static uint64_t move_clock_ms(void) {
+#if defined(NK_PLAYER_STATE_TEST_SEAMS)
+    if (g_nk_platform_test_move_held) return g_nk_platform_test_move_clock_ms;
+#endif
+    struct timespec now;
+    if (clock_gettime(CLOCK_MONOTONIC, &now) != 0) return 0u;
+    return (uint64_t)now.tv_sec * 1000u + (uint64_t)now.tv_nsec / 1000000u;
+}
+
+/* An open file stops no move here. */
+static int move_try(const char *from, const char *to, int (*move)(const char *, const char *), bool *held) {
+    *held = false;
+    return move(from, to);
+}
+
+/* No program that works needs this long. */
+#define MOVE_WAIT_MS 3000u
+
 int nk_rename_wait_utf8(const char *from, const char *to) {
-    return nk_rename_noreplace_utf8(from, to);
+    NkMoveWait wait = {MOVE_WAIT_MS, false};
+    return move_wait(from, to, nk_rename_noreplace_utf8, &wait);
+}
+
+int nk_replace_wait_utf8(const char *from, const char *to) {
+    NkMoveWait wait = {MOVE_WAIT_MS, false};
+    return nk_replace_within_utf8(from, to, &wait);
+}
+
+int nk_replace_within_utf8(const char *from, const char *to, NkMoveWait *wait) {
+    return move_wait(from, to, nk_rename_utf8, wait);
+}
+
+int nk_rename_locked_within_utf8(const char *from, const char *to, NkMoveWait *wait) {
+    return move_wait(from, to, nk_rename_noreplace_locked_utf8, wait);
 }
 
 bool nk_platform_file_exists(const char *path) {
@@ -202,9 +273,19 @@ NkEntryKind nk_platform_inspect_target(const char *path, uint64_t *size) {
     return inspect_entry_posix(path, size, true);
 }
 
-static bool remove_tree_posix(const char *path) {
+typedef struct {
+    NkRemoveStepFn step;
+    void *ctx;
+} RemoveSteps;
+
+static bool remove_stepped(const RemoveSteps *steps) {
+    return !steps->step || steps->step(steps->ctx);
+}
+
+static bool remove_tree_posix(const char *path, const RemoveSteps *steps) {
     /* unlink() removes a file or symlink as itself and fails on a directory. */
-    if (unlink(path) == 0 || errno == ENOENT || errno == ENOTDIR) return true;
+    if (unlink(path) == 0) return remove_stepped(steps);
+    if (errno == ENOENT || errno == ENOTDIR) return true;
     if (errno != EISDIR && errno != EPERM) return false;
     /* O_NOFOLLOW refuses a symlink swapped in for the directory. */
     int fd = open(path, O_RDONLY | O_DIRECTORY | O_NOFOLLOW);
@@ -220,14 +301,15 @@ static bool remove_tree_posix(const char *path) {
         if (strcmp(ent->d_name, ".") == 0 || strcmp(ent->d_name, "..") == 0) continue;
         char child[4096];
         int n = snprintf(child, sizeof(child), "%s/%s", path, ent->d_name);
-        if (n < 0 || (size_t)n >= sizeof(child) || !remove_tree_posix(child)) {
+        if (n < 0 || (size_t)n >= sizeof(child) || !remove_tree_posix(child, steps)) {
             ok = false;
             break;
         }
     }
     closedir(dir);
     if (!ok) return false;
-    return rmdir(path) == 0 || errno == ENOENT;
+    if (rmdir(path) == 0) return remove_stepped(steps);
+    return errno == ENOENT;
 }
 
 /* Runs fn on path, or with skip_child set on each top-level child but that one. */
@@ -258,9 +340,8 @@ static bool tree_walk_top(const char *path, const char *skip_child,
     return ok;
 }
 
-static bool remove_tree_step(const char *path, void *ctx) {
-    (void)ctx;
-    return remove_tree_posix(path);
+static bool remove_tree_child(const char *path, void *ctx) {
+    return remove_tree_posix(path, (const RemoveSteps *)ctx);
 }
 
 /* One walk of nk_platform_tree_tally: the folder it is in, one path cut back
@@ -275,6 +356,7 @@ typedef struct {
 } TreeTallyWalk;
 
 static bool tree_tally_add(NkTreeTally *tally, const NkTreeName *name) {
+    if (tally->stop && tally->stop(tally->stop_ctx)) return false;
     if (tally->count == tally->capacity) {
         size_t capacity = tally->capacity ? tally->capacity * 2u : 256u;
         NkTreeName *grown = (NkTreeName *)realloc(tally->names, capacity * sizeof(*grown));
@@ -287,10 +369,10 @@ static bool tree_tally_add(NkTreeTally *tally, const NkTreeName *name) {
     return true;
 }
 
-/* An entry the listing cannot size counts as nothing. */
+/* An entry the listing cannot size adds no bytes. */
 static bool tree_tally_skipped(const char *name, void *ctx) {
     (void)name;
-    (void)ctx;
+    ((TreeTallyWalk *)ctx)->tally->unsized++;
     return true;
 }
 
@@ -318,11 +400,12 @@ bool nk_platform_tree_tally(NkTreeTally *tally, const char *path, const char *sk
                             uint32_t walk) {
     uint64_t size = 0u;
     NkEntryKind kind;
-    size_t count;
+    size_t count, unsized;
     uint64_t name_bytes;
     bool ok;
     if (!tally || !path || !*path || walk >= 32u) return false;
     count = tally->count;
+    unsized = tally->unsized;
     name_bytes = tally->name_bytes;
     kind = nk_platform_inspect_entry(path, &size);
     if (kind == NK_ENTRY_FILE) {
@@ -343,6 +426,7 @@ bool nk_platform_tree_tally(NkTreeTally *tally, const char *path, const char *sk
     }
     if (!ok) {
         tally->count = count;
+        tally->unsized = unsized;
         tally->name_bytes = name_bytes;
     }
     return ok;
@@ -403,11 +487,17 @@ bool nk_platform_tree_size(const char *path, const char *skip_child, uint64_t *o
     return ok;
 }
 
-bool nk_platform_remove_tree(const char *path, const char *skip_child) {
+bool nk_platform_remove_tree_steps(const char *path, const char *skip_child,
+                                   NkRemoveStepFn step, void *ctx) {
+    RemoveSteps steps = {step, ctx};
     bool kept = false;
-    if (!tree_walk_top(path, skip_child, remove_tree_step, NULL, &kept)) return false;
+    if (!tree_walk_top(path, skip_child, remove_tree_child, &steps, &kept)) return false;
     if (!skip_child || kept) return true;
-    return remove_tree_posix(path);
+    return remove_tree_posix(path, &steps);
+}
+
+bool nk_platform_remove_tree(const char *path, const char *skip_child) {
+    return nk_platform_remove_tree_steps(path, skip_child, NULL, NULL);
 }
 
 bool nk_platform_remove_empty_dir(const char *path) {
@@ -544,13 +634,26 @@ bool nk_platform_random_bytes(void *out, size_t n) {
     return got == n;
 }
 
+#if defined(NK_SAVES_TEST_SEAMS)
+int g_nk_platform_test_sync_dir_errno;   /* what the sync of a folder fails with; 0 leaves it alone */
+#endif
+
+/* A drive with no way to sync a folder says so with one of these; anything else is a failure. */
+static bool sync_dir_unsupported(int error) {
+    return error == EINVAL || error == ENOSYS || error == ENOTSUP || error == EOPNOTSUPP;
+}
+
 bool nk_platform_sync_dir(const char *dir) {
     if (!dir || !*dir) return false;
     int fd = open(dir, O_RDONLY);
     if (fd < 0) return false;
     struct stat st;
     bool ok = fstat(fd, &st) == 0 && S_ISDIR(st.st_mode);
-    if (ok && fsync(fd) != 0 && errno != EINVAL) ok = false;
+    int error = ok && fsync(fd) != 0 ? errno : 0;
+#if defined(NK_SAVES_TEST_SEAMS)
+    if (ok && g_nk_platform_test_sync_dir_errno) error = g_nk_platform_test_sync_dir_errno;
+#endif
+    if (error && !sync_dir_unsupported(error)) ok = false;
     close(fd);
     return ok;
 }
@@ -930,6 +1033,11 @@ void nk_platform_file_lock_drop(NkFileLock *lock) {
     lock->held = false;
 }
 
+void nk_platform_sleep_ms(unsigned ms) {
+    struct timespec pause = {0, (long)(ms < 1000u ? ms : 999u) * 1000000L};
+    (void)nanosleep(&pause, NULL);
+}
+
 static char s_app_data_dir_override[NK_MAX_PATH];
 
 bool nk_platform_set_app_data_dir_override(const char *path) {
@@ -1296,6 +1404,62 @@ bool nk_platform_real_path(const char *path, char *out_path, size_t max_len) {
    Windows' drive type exists on every POSIX host, so the kind is NK_VOLUME_NOT_CHECKED. A
    volume's top folder is: "/" (its parent is itself) or a mount point (its device differs
    from its parent's), such as /media/<user>/<card> or /Volumes/<card>. */
+#if defined(NK_PLAYER_STATE_TEST_SEAMS)
+static const char *s_test_other_device, *s_test_mount_table;
+
+void nk_platform_test_set_other_device(const char *path, const char *mount_table) {
+    s_test_other_device = path;
+    s_test_mount_table = mount_table;
+}
+#endif
+
+/* Whether `real`, whose device is not its parent's, is a mount point. A btrfs subvolume has a
+ * device number of its own without being mounted there, and is a folder like any other. Linux
+ * lists every mount point in the fifth field of a mountinfo line, with a space, tab, newline and
+ * backslash as \ooo (proc_pid_mountinfo(5)). True when that list cannot be read. */
+static bool other_device_is_mount(const char *real) {
+#if defined(__linux__)
+    const char *table = "/proc/self/mountinfo";
+#if defined(NK_PLAYER_STATE_TEST_SEAMS)
+    if (s_test_mount_table) table = s_test_mount_table;
+#endif
+    FILE *mounts = fopen(table, "r");
+    if (!mounts) return true;
+    char *line = NULL;
+    size_t capacity = 0u;
+    bool any = false, found = false;
+    while (!found && getline(&line, &capacity, mounts) > 0) {
+        const char *at = line;
+        for (int field = 1; at && field < 5; ++field) {
+            at = strchr(at, ' ');
+            if (at) ++at;
+        }
+        if (!at) continue;
+        any = true;
+        const char *want = real;
+        bool same = true;
+        while (same && *at && *at != ' ') {
+            char c = *at++;
+            if (c == '\\' && at[0] >= '0' && at[0] <= '3' && at[1] >= '0' && at[1] <= '7' &&
+                at[2] >= '0' && at[2] <= '7') {
+                c = (char)((at[0] - '0') * 64 + (at[1] - '0') * 8 + (at[2] - '0'));
+                at += 3;
+            }
+            same = *want != '\0' && *want == c;
+            if (same) ++want;
+        }
+        found = same && *want == '\0';
+    }
+    bool whole = any && !ferror(mounts);
+    free(line);
+    (void)fclose(mounts);
+    return found || !whole;
+#else
+    (void)real;
+    return true;
+#endif
+}
+
 bool nk_platform_volume_info(const char *path, NkVolumeKind *kind, bool *is_volume_root,
                              char *resolved, size_t resolved_size) {
     if (!path || !*path || !kind || !is_volume_root || !resolved || resolved_size == 0) {
@@ -1315,7 +1479,11 @@ bool nk_platform_volume_info(const char *path, NkVolumeKind *kind, bool *is_volu
         if (written <= 0 || (size_t)written >= sizeof(parent) || stat(parent, &parent_st) != 0) {
             return false;
         }
-        root = self_st.st_dev != parent_st.st_dev || self_st.st_ino == parent_st.st_ino;
+        bool other_device = self_st.st_dev != parent_st.st_dev;
+#if defined(NK_PLAYER_STATE_TEST_SEAMS)
+        if (s_test_other_device && !strcmp(real, s_test_other_device)) other_device = true;
+#endif
+        root = other_device ? other_device_is_mount(real) : self_st.st_ino == parent_st.st_ino;
     }
     *kind = NK_VOLUME_NOT_CHECKED;
     *is_volume_root = root;
@@ -2944,6 +3112,9 @@ int nk_platform_last_stream_error(void) {
 }
 
 bool nk_platform_os_error_is_disk_full(int os_error) {
+#if defined(EDQUOT)
+    if (os_error == EDQUOT) return true;
+#endif
     return os_error == ENOSPC;
 }
 

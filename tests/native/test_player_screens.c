@@ -276,14 +276,14 @@ static const PlayerUiTitle k_titles[] = {
      NK_UI_ART_SHOWCASE_SCENE, NULL, NULL, NULL, PLAYER_UI_PACKAGE_READY,
      PLAYER_UI_TIER_PLAYABLE, false, false, false, false, false, false, false, "",
      false, NULL, false, false, NULL, NULL, NULL, false, false, NULL, false, false, false, false,
-     NULL, NULL, false, false, 0ul, 0ul, false, NULL},
+     NULL, NULL, false, false, 0ul, 0ul, false, NULL, NULL},
     {"Synthetic Showcase Breakout", "TEST00008", "Needs setup", "",
      "Showcase profile-zero acceptance remains open.", "", NULL, "",
      "", "", NK_UI_EN_ADAPTER_TITLE_ACTION_BUILD_PACKAGE, "▲", 0xDBB024FFu, PLAYER_UI_PRIMARY_BUILD, true, true,
      NK_UI_ART_SHOWCASE_BREAKOUT, NULL, NULL, NULL, PLAYER_UI_PACKAGE_MISSING,
      PLAYER_UI_TIER_PLAYABLE, false, false, false, false, false, false, false, "",
      false, NULL, false, false, NULL, NULL, NULL, false, false, NULL, false, false, false, false,
-     NULL, NULL, false, false, 0ul, 0ul, false, NULL},
+     NULL, NULL, false, false, 0ul, 0ul, false, NULL, NULL},
     {"Synthetic Experimental Fixture", "TEST00006", "Experimental", "",
      "Source-owned compatibility fixture.", "", NULL, "", "", "",
      NK_UI_EN_ADAPTER_TITLE_ACTION_RETRY_PACKAGE_CHECK, "◆", 0xC29AF4FFu,
@@ -291,35 +291,35 @@ static const PlayerUiTitle k_titles[] = {
      0u, NULL, NULL, NULL, PLAYER_UI_PACKAGE_MISSING,
      PLAYER_UI_TIER_NONE, true, false, false, false, false, false, false, "",
      false, NULL, false, false, NULL, NULL, NULL, false, false, NULL, false, false, false, false,
-     NULL, NULL, false, false, 0ul, 0ul, false, NULL},
+     NULL, NULL, false, false, 0ul, 0ul, false, NULL, NULL},
     {"Synthetic Untested Fixture", "TEST00005", "Untested", "",
      "No compatibility record exists.", "", NULL, "", "", "",
      NK_UI_EN_ADAPTER_TITLE_ACTION_BUILD_PACKAGE, "?", 0x9AA4B2FFu, PLAYER_UI_PRIMARY_BUILD, true, true,
      0u, NULL, NULL, NULL, PLAYER_UI_PACKAGE_MISSING,
      PLAYER_UI_TIER_NONE, true, false, false, false, false, false, false, "",
      false, NULL, false, false, NULL, NULL, NULL, false, false, NULL, false, false, false, false,
-     NULL, NULL, false, false, 0ul, 0ul, false, NULL},
+     NULL, NULL, false, false, 0ul, 0ul, false, NULL, NULL},
     {"Synthetic Phase Five", "TEST00004", "Needs setup", "",
      NK_UI_EN_ADAPTER_COMPAT_CANNOT_RUN, "", NULL, "",
      "", "", NK_UI_EN_ADAPTER_TITLE_ACTION_BUILD_PACKAGE, "▲", 0xDBB024FFu, PLAYER_UI_PRIMARY_BUILD, true, true,
      0u, NULL, NULL, NULL, PLAYER_UI_PACKAGE_MISSING,
      PLAYER_UI_TIER_WONT_BOOT, true, false, false, false, false, false, false, "",
      false, NULL, false, false, NULL, NULL, NULL, false, false, NULL, false, false, false, false,
-     NULL, NULL, false, false, 0ul, 0ul, false, NULL},
+     NULL, NULL, false, false, 0ul, 0ul, false, NULL, NULL},
     {"Synthetic Title Two", "TEST00002", "Needs setup", "",
      "Source-owned runtime fixture.", "", NULL, "", "", "",
      NK_UI_EN_ADAPTER_TITLE_ACTION_BUILD_PACKAGE, "▲", 0xDBB024FFu, PLAYER_UI_PRIMARY_BUILD, true, true,
      0u, NULL, NULL, NULL, PLAYER_UI_PACKAGE_MISSING,
      PLAYER_UI_TIER_PERFECT, true, false, false, false, false, false, false, "",
      false, NULL, false, false, NULL, NULL, NULL, false, false, NULL, false, false, false, false,
-     NULL, NULL, false, false, 0ul, 0ul, false, NULL},
+     NULL, NULL, false, false, 0ul, 0ul, false, NULL, NULL},
     {"Synthetic Profile", "TEST00001", "Ready", "",
      "Source-owned runtime fixture.", "", NULL, "", "", "",
      "PLAY", "●", 0x2DD4BFFFu, PLAYER_UI_PRIMARY_PLAY, true, true,
      0u, NULL, NULL, NULL, PLAYER_UI_PACKAGE_READY,
      PLAYER_UI_TIER_PERFECT, true, false, false, false, false, false, false, "",
      false, NULL, false, false, NULL, NULL, NULL, false, false, NULL, false, false, false, false,
-     NULL, NULL, false, false, 0ul, 0ul, false, NULL}
+     NULL, NULL, false, false, 0ul, 0ul, false, NULL, NULL}
 };
 
 /* A library with the demos that come with Nakagawa among the user's games, in
@@ -331,28 +331,28 @@ static const PlayerUiTitle k_demo_titles[] = {
      NK_UI_ART_SHOWCASE_BREAKOUT, "Showcase demo", NULL, NULL, PLAYER_UI_PACKAGE_READY,
      PLAYER_UI_TIER_PLAYABLE, false, true, false, false, false, false, false, "",
      false, NULL, false, false, NULL, NULL, NULL, false, false, NULL, false, false, false, false,
-     NULL, NULL, false, false, 0ul, 0ul, false, NULL},
+     NULL, NULL, false, false, 0ul, 0ul, false, NULL, NULL},
     {"Synthetic Title Two", "TEST00002", "Needs setup", "",
      "Source-owned runtime fixture.", "", NULL, "", "", "",
      NK_UI_EN_ADAPTER_TITLE_ACTION_BUILD_PACKAGE, "▲", 0xDBB024FFu, PLAYER_UI_PRIMARY_BUILD, true, true,
      0u, NULL, NULL, NULL, PLAYER_UI_PACKAGE_MISSING,
      PLAYER_UI_TIER_PERFECT, true, false, false, false, false, false, false, "",
      false, NULL, false, false, NULL, NULL, NULL, false, false, NULL, false, false, false, false,
-     NULL, NULL, false, false, 0ul, 0ul, false, NULL},
+     NULL, NULL, false, false, 0ul, 0ul, false, NULL, NULL},
     {"Synthetic Scene Demo", "TEST00007", "Ready", "",
      "Shows a synthetic cube with sound.", "", NULL, "", "", "",
      "PLAY", "●", 0x2DD4BFFFu, PLAYER_UI_PRIMARY_PLAY, true, true,
      NK_UI_ART_SHOWCASE_SCENE, "Showcase demo", NULL, NULL, PLAYER_UI_PACKAGE_READY,
      PLAYER_UI_TIER_PLAYABLE, false, true, false, false, false, false, false, "",
      false, NULL, false, false, NULL, NULL, NULL, false, false, NULL, false, false, false, false,
-     NULL, NULL, false, false, 0ul, 0ul, false, NULL},
+     NULL, NULL, false, false, 0ul, 0ul, false, NULL, NULL},
     {"Synthetic Profile", "TEST00001", "Ready", "",
      "Source-owned runtime fixture.", "", NULL, "", "", "",
      "PLAY", "●", 0x2DD4BFFFu, PLAYER_UI_PRIMARY_PLAY, true, true,
      0u, NULL, NULL, NULL, PLAYER_UI_PACKAGE_READY,
      PLAYER_UI_TIER_PERFECT, true, false, false, false, false, false, false, "",
      false, NULL, false, false, NULL, NULL, NULL, false, false, NULL, false, false, false, false,
-     NULL, NULL, false, false, 0ul, 0ul, false, NULL}
+     NULL, NULL, false, false, 0ul, 0ul, false, NULL, NULL}
 };
 
 /* The demos alone: a first start with nothing added yet. */
@@ -363,14 +363,14 @@ static const PlayerUiTitle k_demo_only_titles[] = {
      NK_UI_ART_SHOWCASE_BREAKOUT, "Showcase demo", NULL, NULL, PLAYER_UI_PACKAGE_READY,
      PLAYER_UI_TIER_PLAYABLE, false, true, false, false, false, false, false, "",
      false, NULL, false, false, NULL, NULL, NULL, false, false, NULL, false, false, false, false,
-     NULL, NULL, false, false, 0ul, 0ul, false, NULL},
+     NULL, NULL, false, false, 0ul, 0ul, false, NULL, NULL},
     {"Synthetic Scene Demo", "TEST00007", "Ready", "",
      "Shows a synthetic cube with sound.", "", NULL, "", "", "",
      "PLAY", "●", 0x2DD4BFFFu, PLAYER_UI_PRIMARY_PLAY, true, true,
      NK_UI_ART_SHOWCASE_SCENE, "Showcase demo", NULL, NULL, PLAYER_UI_PACKAGE_READY,
      PLAYER_UI_TIER_PLAYABLE, false, true, false, false, false, false, false, "",
      false, NULL, false, false, NULL, NULL, NULL, false, false, NULL, false, false, false, false,
-     NULL, NULL, false, false, 0ul, 0ul, false, NULL}
+     NULL, NULL, false, false, 0ul, 0ul, false, NULL, NULL}
 };
 
 /* What-to-expect cards: a player tier with plain words, with known issues, the
@@ -403,7 +403,7 @@ typedef enum { FLOW_NONE = 0, FLOW_BUILD, FLOW_BUILT, FLOW_BUILD_PARTS, FLOW_CON
                FLOW_PROGRESS, FLOW_CANCEL_BUILD, FLOW_CANCEL_DOWNLOAD,
                FLOW_ERROR, FLOW_ERROR_LONG, FLOW_ERROR_REASON_591,
                FLOW_ERROR_REASON_2047, FLOW_ERROR_SENTENCE_PATH,
-               FLOW_ERROR_SENTENCE_PATH_DETAILS, FLOW_WIZ_WELCOME, FLOW_WIZ_CHOOSE,
+               FLOW_ERROR_SENTENCE_PATH_DETAILS, FLOW_ERROR_SENTENCE_2047, FLOW_WIZ_WELCOME, FLOW_WIZ_CHOOSE,
                FLOW_WIZ_BAD_DISC, FLOW_WIZ_CHOSEN,
                FLOW_WIZ_COPYING, FLOW_WIZ_VERIFY, FLOW_WIZ_EXPERIMENTAL, FLOW_WIZ_FONTS,
                FLOW_WIZ_READY, FLOW_WIZ_STAGED, FLOW_WIZ_OPTIONS, FLOW_WIZ_BLOCKED,
@@ -436,7 +436,7 @@ typedef enum { FLOW_NONE = 0, FLOW_BUILD, FLOW_BUILT, FLOW_BUILD_PARTS, FLOW_CON
                FLOW_PAGE_LIBRARY, FLOW_PAGE_LIBRARY_FIND, FLOW_PAGE_TITLE, FLOW_PAGE_ABOUT,
                FLOW_ABOUT_NEWS_LOADING, FLOW_ABOUT_NEWS_READY, FLOW_ABOUT_NEWS_FAILED,
                FLOW_ABOUT_NEWS_EMPTY,
-               FLOW_PAGE_REMOVE,
+               FLOW_PAGE_REMOVE, FLOW_PAGE_REMOVE_NO_BACKUP,
                FLOW_PAGE_STOP, FLOW_PAGE_TITLE_ACE, FLOW_PAGE_TITLE_ENHANCED,
                FLOW_PAGE_TITLE_AUTHENTIC, FLOW_PAGE_TITLE_RENDER,
                FLOW_PAGE_TITLE_RENDER_EFFECTS, FLOW_PAGE_TITLE_FONT_NOTE,
@@ -1548,6 +1548,8 @@ static PlayerUiAction draw_page_case(NkUi *ui, FlowCase which) {
         fixture.status_rgba = 0xDBB024FFu;
         fixture.library_status_detail = "Built by an older Nakagawa. It still plays; rebuild "
                                         "it to use this version's fixes.";
+        fixture.older_save_detail = "Saved by the older Nakagawa on September 30, 2026. Open "
+                                    "the game's Saves page to bring it in.";
         fixture.rebuild_offered = true;
         fixture.ace_shown = true;
         fixture.ace_label = ace ? "Play mode: Ace"
@@ -1617,7 +1619,7 @@ static PlayerUiAction draw_page_case(NkUi *ui, FlowCase which) {
         about.logical_height = g_flow_height;
         return player_ui_screen_about(ui, &about);
     }
-    if (which == FLOW_PAGE_REMOVE) {
+    if (which == FLOW_PAGE_REMOVE || which == FLOW_PAGE_REMOVE_NO_BACKUP) {
         static const PlayerUiRemoveItem items[] = {
             {"Built package", 3u * 1024u * 1024u}, {"Build cache", 512u * 1024u},
             {"Disc files Nakagawa copied", 40u * 1024u * 1024u}
@@ -1632,6 +1634,10 @@ static PlayerUiAction draw_page_case(NkUi *ui, FlowCase which) {
         remove.disc_copy_bytes = 700u * 1024u * 1024u;
         remove.items = items;
         remove.item_count = sizeof(items) / sizeof(items[0]);
+        if (which == FLOW_PAGE_REMOVE_NO_BACKUP) {
+            remove.delete_saves = true;
+            remove.no_backup = NK_UI_STR(REMOVE_NO_BACKUP_NAME);
+        }
         remove.logical_width = g_flow_width;
         remove.logical_height = g_flow_height;
         return player_ui_screen_remove(ui, &remove);
@@ -2269,6 +2275,19 @@ static PlayerUiAction draw_flow_case(NkUi *ui, FlowCase which) {
                         "build is running, delete this lock file, then try again: "
                         ERROR_SENTENCE_PATH;
         error.details = which == FLOW_ERROR_SENTENCE_PATH_DETAILS ? "Synthetic details." : NULL;
+        error.recovery_label = "Back to library";
+        error.logical_width = g_flow_width;
+        error.logical_height = g_flow_height;
+        return player_ui_screen_error(ui, &error);
+    }
+    if (which == FLOW_ERROR_SENTENCE_2047) {
+        /* #5807: the sentence names the folders a removal left saves in, as long as the card's
+           text can be. Synthetic text, no real folder. */
+        PlayerUiErrorModel error;
+        memset(&error, 0, sizeof(error));
+        error.badge = "Problem";
+        error.title = "The game was not removed";
+        error.message = error_long_reason(2047u);
         error.recovery_label = "Back to library";
         error.logical_width = g_flow_width;
         error.logical_height = g_flow_height;
@@ -13190,6 +13209,27 @@ static void test_error_card_sentence_keeps_a_long_path(void) {
     g_flow_text_size_pct = 100;
 }
 
+/* #5807: a sentence as long as the card's text can be is drawn whole, and its last words are read
+   by scrolling the card and by Page Down. */
+static void test_error_card_keeps_a_long_sentence(void) {
+    static const struct { int w; int h; } sizes[] = {{1280, 720}, {960, 540}, {640, 480}};
+    static const int text_sizes[] = {100, 150};
+    static const char *const words[] = {ERROR_REASON_END};
+    for (size_t t = 0u; t < sizeof(text_sizes) / sizeof(text_sizes[0]); ++t) {
+        g_flow_text_size_pct = text_sizes[t];
+        for (size_t s = 0u; s < sizeof(sizes) / sizeof(sizes[0]); ++s) {
+            char what[160];
+            (void)snprintf(what, sizeof(what), "a sentence of 2,047 bytes, %d x %d window, %d%% text",
+                           sizes[s].w, sizes[s].h, text_sizes[t]);
+            CHECK(flow_case_text_whole(FLOW_ERROR_SENTENCE_2047, sizes[s].w, sizes[s].h,
+                                       FLOW_ID_CARD, words, 1u), what);
+            CHECK(error_card_paged_shows(FLOW_ERROR_SENTENCE_2047, sizes[s].w, sizes[s].h,
+                                         ERROR_REASON_END), what);
+        }
+    }
+    g_flow_text_size_pct = 100;
+}
+
 /* The error card `which` in a width x height window at the test's text size, laid out for
    `frames` frames a sixtieth of a second apart with `focus` (when not 0) focused before the
    first: the card as a person sees it once it has settled. The caller destroys *out_ui. */
@@ -15933,6 +15973,7 @@ static bool capture_text_size(const char *directory, const NkUiTextBackend *text
         {FLOW_PAGE_TITLE_ANDROID_FILE, "android-file-working", PLAYER_UI_ID_TITLE_SAVES, true},
         {FLOW_PAGE_ANDROID_READY, "android-ready", PLAYER_UI_ID_ANDROID_OPEN_FOLDER, false},
         {FLOW_PAGE_LEAVE, "leave", PLAYER_UI_ID_LEAVE_CANCEL, false},
+        {FLOW_PAGE_REMOVE_NO_BACKUP, "remove-no-backup", PLAYER_UI_ID_REMOVE_NO_BACKUP_BACK, false},
         {FLOW_PAGE_ADD_BUILD, "add-build", PLAYER_UI_ID_ADD_BUILD_CANCEL, false},
         {FLOW_PAGE_UPDATE_QUESTION, "update-question", PLAYER_UI_ID_UPDATE_QUESTION_YES, false}
     };
@@ -17332,6 +17373,77 @@ static void test_remove_from_library(void) {
           "the disc copy box toggles");
     action = activate_remove_button(PLAYER_UI_ID_REMOVE_CANCEL, &remove);
     CHECK(action.kind == PLAYER_UI_ACTION_BACK, "Cancel leaves the dialog");
+    /* #5531: until the sizes are known the card says so in their place, the choices read the
+       same, and everything on it works. Failing before: the card opened only with its sizes. */
+    remove.measuring = true;
+    nk_ui_begin(ui, 0.0);
+    (void)player_ui_screen_remove(ui, &remove);
+    (void)end_frame(ui);
+    (void)dump_frame(ui, dump, sizeof(dump));
+    CHECK(strstr(dump, "Built package") != NULL && strstr(dump, "\"Measuring\xE2\x80\xA6\"") != NULL &&
+              strstr(dump, " MB") == NULL && strstr(dump, " KB") == NULL &&
+              strstr(dump, "FREES") == NULL,
+          "the card shows no size while the files are measured");
+    CHECK(strstr(dump, "\"ALSO DELETE THIS GAME'S SAVES\"") != NULL &&
+              strstr(dump, "\"ALSO DELETE THE DECRYPTED FILES AND DISC COPY\"") != NULL &&
+              dump_says(dump, "Measuring\xE2\x80\xA6 \xC2\xB7 Your saves stay."),
+          "the choices do not wait for a size");
+    CHECK(activate_remove_button(PLAYER_UI_ID_REMOVE_CONFIRM, &remove).kind ==
+                  PLAYER_UI_ACTION_REMOVE_CONFIRM &&
+              activate_remove_button(PLAYER_UI_ID_REMOVE_DISC_COPY, &remove).kind ==
+                  PLAYER_UI_ACTION_REMOVE_TOGGLE_DISC_COPY &&
+              activate_remove_button(PLAYER_UI_ID_REMOVE_CANCEL, &remove).kind ==
+                  PLAYER_UI_ACTION_BACK,
+          "the buttons work while the files are measured");
+    remove.measuring = false;
+    /* While it runs: what goes, how far it is, and no button that acts. */
+    remove.removing = true;
+    remove.progress = "Files deleted: 1234";
+    nk_ui_begin(ui, 0.0);
+    (void)player_ui_screen_remove(ui, &remove);
+    (void)end_frame(ui);
+    (void)dump_frame(ui, dump, sizeof(dump));
+    CHECK(dump_says(dump, "Removing Synthetic Untested Fixture\xE2\x80\xA6") &&
+              strstr(dump, "Files deleted: 1234") != NULL &&
+              strstr(dump, "Keep Nakagawa open until this is done.") != NULL &&
+              strstr(dump, "ALSO DELETE") == NULL,
+          "a running removal says so and shows how far it is");
+    CHECK(activate_remove_button(PLAYER_UI_ID_REMOVE_CONFIRM, &remove).kind ==
+                  PLAYER_UI_ACTION_NONE &&
+              activate_remove_button(PLAYER_UI_ID_REMOVE_CANCEL, &remove).kind ==
+                  PLAYER_UI_ACTION_NONE,
+          "nothing on the card acts while the removal runs");
+    remove.removing = false;
+    /* The disc copy's choice at every text size: whole inside the card, with the size below.
+       The window is tall, so the card shows it all without a scroll. Failing before: at Larger
+       the label ran past its button's edge. */
+    for (int pct = 100; pct <= 150; pct += 25) {
+        NkUiViewport window = {1280, 2000, 1.0f, 100, pct, 0.0f, 0.0f};
+        const NkUiScale scale = nk_ui_scale_for_viewport(&window);
+        const NkUiDrawList *draw = NULL;
+        NkUiRect card, choice, label;
+        bool cut = false;
+        nk_ui_set_viewport(ui, &window);
+        nk_ui_begin(ui, 0.0);
+        remove.logical_width = scale.logical_w;
+        remove.logical_height = scale.logical_h;
+        remove.delete_disc_copy = true;
+        (void)player_ui_screen_remove(ui, &remove);
+        draw = end_frame(ui);
+        (void)dump_frame(ui, dump, sizeof(dump));
+        CHECK(nk_ui_element_rect(ui, FLOW_ID_CARD, &card) &&
+                  nk_ui_element_rect(ui, PLAYER_UI_ID_REMOVE_DISC_COPY, &choice) &&
+                  rect_inside(choice, card), "the disc copy choice stays inside its card");
+        CHECK(drawn_text_rect(ui, draw, 1280, PLAYER_UI_ID_REMOVE_DISC_COPY, &label, &cut) &&
+                  label.x >= choice.x && label.x + label.w <= choice.x + choice.w + 0.5f,
+              "its label stays inside its button at every text size");
+        CHECK(dump_says(dump, "5.0 MB \xC2\xB7 This can remove the copied disc"),
+              "the disc copy's size is shown under the choice at every text size");
+    }
+    remove.delete_disc_copy = false;
+    remove.logical_width = 1280.0f;
+    remove.logical_height = 800.0f;
+    set_test_viewport(ui, 1280, 800);
     remove.delete_saves = true;
     nk_ui_begin(ui, 0.0);
     (void)player_ui_screen_remove(ui, &remove);
@@ -17350,8 +17462,8 @@ static void test_remove_from_library(void) {
     (void)player_ui_screen_remove(ui, &remove);
     g_remove_draw = end_frame(ui);
     (void)dump_frame(ui, dump, sizeof(dump));
-    CHECK(strstr(dump, "This can remove the copied disc and decrypted files,") != NULL &&
-              strstr(dump, "including files you added.") != NULL,
+    CHECK(dump_says(dump, "This can remove the copied disc and decrypted files, "
+                         "including files you added."),
           "a ticked disc copy box warns about manually added files too");
     CHECK(remove_disc_line_is(ui, g_remove_draw, dump, true),
           "with the disc copy box ticked, the line is a warning and has no check mark");
@@ -17434,6 +17546,82 @@ static void test_remove_from_library(void) {
               "Remove wraps the longest imported disc name inside the card padding");
     }
     nk_ui_destroy(ui);
+}
+
+/* #5921: what a card's button waits for is on the card, and the button does nothing until then.
+ * Failing before: Remove, Reset and Clear shared library cache worked under a cancelled build
+ * that had not ended yet. */
+static void test_buttons_wait_for_a_canceled_build(void) {
+    static const struct {
+        PlayerUiSettingsPage page;
+        NkUiId button;
+        PlayerUiSettingsOp op;
+    } pages[] = {
+        {PLAYER_UI_SETTINGS_PAGE_FACTORY_RESET, PLAYER_UI_ID_SETTINGS_CONFIRM_RESET,
+         PLAYER_UI_SETTINGS_FACTORY_RESET},
+        {PLAYER_UI_SETTINGS_PAGE_BUILD_CACHE, PLAYER_UI_ID_SETTINGS_CLEAR_LIBRARIES,
+         PLAYER_UI_SETTINGS_CLEAR_SHARED_LIBRARIES}
+    };
+    static const char *const texts[] = {NULL, NK_UI_STR(BUILD_STOPPING),
+                                        NK_UI_STR(BUILD_STOP_OVERDUE),
+                                        NK_UI_STR(SETTINGS_FACTORY_RESET_WAITING)};
+    static char dump[DUMP_CAP];
+    NkUiTextBackend text = screen_test_text_backend();
+    PlayerUiRemoveModel remove;
+    memset(&remove, 0, sizeof(remove));
+    remove.title = "Synthetic Untested Fixture";
+    remove.disc_id = "TEST00005";
+    remove.logical_width = 1280.0f;
+    remove.logical_height = 800.0f;
+    /* t: nothing to wait for, the build ends, it does not end, the player's own work. */
+    for (size_t t = 0u; t < sizeof(texts) / sizeof(texts[0]); ++t) {
+        for (size_t p = 0u; p <= sizeof(pages) / sizeof(pages[0]); ++p) {
+            const bool on_remove = p == sizeof(pages) / sizeof(pages[0]);
+            const bool own_work = t == 3u;
+            NkUiConfig config;
+            NkUiEvent activate;
+            PlayerUiSettingsModel settings;
+            PlayerUiAction result = {PLAYER_UI_ACTION_NONE, PLAYER_UI_PRIMARY_NONE, 0u, -1};
+            if (own_work && p != 0u) continue; /* only Reset waits for that */
+            memset(&config, 0, sizeof(config));
+            config.host = NK_UI_HOST_LAUNCHER;
+            config.text = &text;
+            NkUi *ui = screen_ui_create(&config);
+            CHECK(ui != NULL, "create the waiting-button UI");
+            if (ui == NULL) return;
+            set_test_viewport(ui, 1280, 800);
+            memset(&settings, 0, sizeof(settings));
+            settings.logical_width = 1280.0f;
+            settings.logical_height = 800.0f;
+            settings.reset_folders[0] = "C:/synthetic/Nakagawa/data";
+            settings.reset_folder_count = 1u;
+            settings.build_stopping = own_work ? NULL : texts[t];
+            settings.reset_waiting = own_work;
+            if (!on_remove) settings.page = pages[p].page;
+            remove.wait = texts[t];
+            nk_ui_focus(ui, on_remove ? PLAYER_UI_ID_REMOVE_CONFIRM : pages[p].button);
+            memset(&activate, 0, sizeof(activate));
+            activate.type = NK_UI_EV_ACTIVATE;
+            activate.down = true;
+            nk_ui_push_event(ui, &activate);
+            nk_ui_begin(ui, 0.0);
+            result = on_remove ? player_ui_screen_remove(ui, &remove)
+                               : player_ui_screen_settings(ui, &settings);
+            (void)end_frame(ui);
+            (void)dump_frame(ui, dump, sizeof(dump));
+            if (texts[t] == NULL) {
+                CHECK(on_remove ? result.kind == PLAYER_UI_ACTION_REMOVE_CONFIRM
+                                : settings_op_is(result, pages[p].op),
+                      "with nothing to wait for the button works");
+                CHECK(!dump_says(dump, texts[1]) && !dump_says(dump, texts[3]),
+                      "and the card names no wait");
+            } else {
+                CHECK(result.kind == PLAYER_UI_ACTION_NONE, "the button waits");
+                CHECK(dump_says(dump, texts[t]), "and the card says what for");
+            }
+            nk_ui_destroy(ui);
+        }
+    }
 }
 
 /* Whether the dump has a step chip naming `step` ("5  READY" or a check mark
@@ -17679,6 +17867,33 @@ static void test_saves_dialog(void) {
     CHECK(strncmp(shown, "Check", 5u) == 0 &&
               strcmp(shown + 5u, problem + 6u) == 0,
           "the complete Saves recovery path reaches the draw list");
+    const bool had_saves = saves.has_saves;
+    /* #5943: a shared stick without its record. The page says so and every button that would
+       use the old saves is off; it does not say that there are none. */
+    saves.unusable = true;
+    saves.has_saves = false;
+    nk_ui_begin(ui, 0.0);
+    (void)player_ui_screen_saves(ui, &saves);
+    (void)end_frame(ui);
+    (void)dump_frame(ui, dump, sizeof(dump));
+    CHECK(strstr(dump, "BACK UP SAVES") != NULL && strstr(dump, "WWWW") != NULL &&
+              strstr(dump, NK_UI_STR(REMOVE_SAVES_EMPTY)) == NULL,
+          "saves that can't be used give the reason, not 'no saves'");
+    CHECK(saves_op(activate_saves_button(PLAYER_UI_ID_SAVES_BACK_UP, &saves)) == 0u &&
+              saves_op(activate_saves_button(PLAYER_UI_ID_SAVES_ADD, &saves)) == 0u &&
+              saves_op(activate_saves_button((NkUiId)PLAYER_UI_ID_SAVES_RESTORE_BASE, &saves)) == 0u,
+          "Back up, Add a save and Restore are off for saves that can't be used");
+    CHECK(activate_saves_button(PLAYER_UI_ID_SAVES_BACK, &saves).kind == PLAYER_UI_ACTION_BACK,
+          "Back still leaves the page");
+    saves.unusable = false;
+    /* #5918: saves that could not be read are not said to be none. */
+    nk_ui_begin(ui, 0.0);
+    (void)player_ui_screen_saves(ui, &saves);
+    (void)end_frame(ui);
+    (void)dump_frame(ui, dump, sizeof(dump));
+    CHECK(!dump_says(dump, NK_UI_EN_REMOVE_SAVES_EMPTY),
+          "a problem reading the saves does not claim that there are none");
+    saves.has_saves = had_saves;
     saves.units_problem = NULL;
     saves.total = 9u;
     saves.first_row = 4u;
@@ -17778,6 +17993,80 @@ static void test_saves_dialog(void) {
         saves.unit_count = 0u;
         saves.units_more = 0u;
         saves.units_note = NULL;
+        /* #5945: a game whose saves were never recorded is not said to have none. */
+        const bool had_saves = saves.has_saves;
+        saves.has_saves = false;
+        for (int unsure = 0; unsure < 2; ++unsure) {
+            saves.saves_unsure = unsure != 0;
+            nk_ui_begin(ui, 0.0);
+            (void)player_ui_screen_saves(ui, &saves);
+            (void)end_frame(ui);
+            (void)dump_frame(ui, dump, sizeof(dump));
+            CHECK(dump_says(dump, NK_UI_EN_REMOVE_SAVES_EMPTY) == !unsure &&
+                      dump_says(dump, NK_UI_EN_REMOVE_SAVES_EMPTY_UNSURE) == (unsure != 0),
+                  "the Saves card says it can't tell instead of naming no saves");
+        }
+        saves.saves_unsure = false;
+        saves.has_saves = had_saves;
+    }
+    /* #4850: only a save the last run could not use has Set this save aside, on its own row with
+       the reason above; it asks first. The kept copies need no shared stick to be listed. */
+    CHECK(strstr(dump, "SET THIS SAVE ASIDE") == NULL, "an ordinary save has no Set aside");
+    {
+        static const char *const refused[] = {"ULUS99999DATA00", "ULUS99999DATA01"};
+        static const char *const kept[] = {
+            "ULUS99999-aside-20261224-101500/PSP/SAVEDATA/ULUS99999DATA02"
+        };
+        const unsigned aside = PLAYER_UI_ID_SAVES_ASIDE_BASE;
+        saves.refused = refused;
+        saves.refused_count = 1u;
+        saves.kept = kept;
+        saves.kept_count = 1u;
+        nk_ui_begin(ui, 0.0);
+        (void)player_ui_screen_saves(ui, &saves);
+        (void)end_frame(ui);
+        (void)dump_frame(ui, dump, sizeof(dump));
+        CHECK(dump_says(dump, NK_UI_EN_REMOVE_SAVES_ASIDE_NOTE) &&
+                  strstr(dump, "ULUS99999DATA00") != NULL &&
+                  strstr(dump, "ULUS99999DATA01") == NULL &&
+                  strstr(dump, "SET THIS SAVE ASIDE") != NULL,
+              "a refused save is named with the reason and its button");
+        CHECK(strstr(dump, "Kept copies") != NULL &&
+                  strstr(dump, "ULUS99999-aside-20261224-101500") != NULL,
+              "a save set aside from the game's own folder is listed as a kept copy");
+        saves.refused_count = 2u;
+        saves.refused_more = 3u;
+        nk_ui_begin(ui, 0.0);
+        (void)player_ui_screen_saves(ui, &saves);
+        (void)end_frame(ui);
+        (void)dump_frame(ui, dump, sizeof(dump));
+        CHECK(dump_says(dump, NK_UI_EN_REMOVE_SAVES_ASIDE_NOTE_MANY) &&
+                  strstr(dump, "ULUS99999DATA01") != NULL && strstr(dump, "and 3 more") != NULL,
+              "several refused saves are named, and the rest counted");
+        action = activate_saves_button((NkUiId)(aside + 1u), &saves);
+        CHECK(saves_op(action) == PLAYER_UI_SAVES_ASIDE_BASE + 1u && action.title_index == 2u,
+              "Set this save aside names its row (and only asks)");
+        saves.blocked = "Stop the game first: it uses its save folder while it runs.";
+        action = activate_saves_button((NkUiId)aside, &saves);
+        CHECK(action.kind == PLAYER_UI_ACTION_NONE, "a running game keeps Set aside off");
+        saves.blocked = NULL;
+        saves.ask = PLAYER_UI_SAVES_ASK_ASIDE;
+        saves.ask_name = refused[0];
+        nk_ui_begin(ui, 0.0);
+        (void)player_ui_screen_saves(ui, &saves);
+        (void)end_frame(ui);
+        (void)dump_frame(ui, dump, sizeof(dump));
+        CHECK(strstr(dump, "Set ULUS99999DATA00 aside?") != NULL &&
+                  dump_says(dump, NK_UI_EN_REMOVE_SAVES_ASIDE_ASK_NOTE) &&
+                  strstr(dump, "\"SET ASIDE\"") != NULL && strstr(dump, "BACK UP SAVES") == NULL,
+              "the question names the save, says nothing is deleted, and holds the card");
+        action = activate_saves_button(PLAYER_UI_ID_SAVES_CONFIRM, &saves);
+        CHECK(saves_op(action) == PLAYER_UI_SAVES_CONFIRM, "the question's Set aside confirms");
+        saves.ask = PLAYER_UI_SAVES_ASK_NONE;
+        saves.refused = NULL;
+        saves.refused_count = saves.refused_more = 0u;
+        saves.kept = NULL;
+        saves.kept_count = 0u;
     }
     saves.blocked = "Stop the game first: it uses its save folder while it runs.";
     nk_ui_begin(ui, 0.0);
@@ -17806,6 +18095,22 @@ static void test_saves_dialog(void) {
           "a game with nothing saved says so");
     action = activate_saves_button(PLAYER_UI_ID_SAVES_BACK_UP, &saves);
     CHECK(action.kind == PLAYER_UI_ACTION_NONE, "no saves keeps Back up saves off");
+    /* #5948: saves that could not be read are not "no saves", and Back up stays on for them. */
+    for (int can_back_up = 0; can_back_up < 2; ++can_back_up) {
+        PlayerUiSavesModel unread = saves;
+        unread.has_saves = can_back_up != 0;
+        unread.saves_part_unread = true;
+        nk_ui_begin(ui, 0.0);
+        (void)player_ui_screen_saves(ui, &unread);
+        (void)end_frame(ui);
+        (void)dump_frame(ui, dump, sizeof(dump));
+        CHECK(dump_says(dump, NK_UI_EN_REMOVE_SAVES_PART_UNREAD) &&
+                  !dump_says(dump, NK_UI_EN_REMOVE_SAVES_EMPTY),
+              "saves that could not be read are not called missing");
+        action = activate_saves_button(PLAYER_UI_ID_SAVES_BACK_UP, &unread);
+        CHECK((saves_op(action) == PLAYER_UI_SAVES_BACK_UP) == (can_back_up != 0),
+              "Back up saves is on for a save folder that was read in part");
+    }
     check_saves_folder(ui, saves);
     nk_ui_destroy(ui);
 }
@@ -19194,6 +19499,49 @@ static void test_leave_asks_first(void) {
     g_flow_text_size_pct = saved;
 }
 
+/* The question a removal asks when the saves could not be backed up (#5807): the approved words
+   and the reason, Back drawn before the danger button, what each answers, and whole buttons in
+   small windows and with big text. */
+static void test_remove_no_backup_question(void) {
+    static const struct { int w, h, pct; } sizes[] = {
+        {1280, 720, 100}, {960, 540, 100}, {960, 540, 150}, {640, 480, 150}};
+    static const char *const labels[] = {"BACK", "DELETE WITHOUT A BACKUP"};
+    static char dump[65536];
+    const int saved = g_flow_text_size_pct;
+    PlayerUiAction result;
+    CHECK(dump_flow_case(FLOW_PAGE_REMOVE_NO_BACKUP, dump, sizeof(dump)) &&
+              dump_says(dump, "The saves couldn't be backed up.") &&
+              dump_says(dump, "Delete them anyway? This can't be undone.") &&
+              dump_says(dump, "One save has a name that can't be backed up."),
+          "the question says what failed, why, and what deleting means");
+    CHECK(strstr(dump, "\"BACK\"") != NULL &&
+              strstr(dump, "\"BACK\"") < strstr(dump, "\"DELETE WITHOUT A BACKUP\""),
+          "Back comes before Delete without a backup");
+    CHECK(!dump_says(dump, "Remove Synthetic Untested Fixture?"),
+          "the question takes the dialog's place");
+    result = activate_flow_button(PLAYER_UI_ID_REMOVE_NO_BACKUP_BACK, FLOW_PAGE_REMOVE_NO_BACKUP);
+    CHECK(result.kind == PLAYER_UI_ACTION_REMOVE_NO_BACKUP_BACK, "Back removes nothing");
+    result = activate_flow_button(PLAYER_UI_ID_REMOVE_NO_BACKUP_DELETE,
+                                  FLOW_PAGE_REMOVE_NO_BACKUP);
+    CHECK(result.kind == PLAYER_UI_ACTION_REMOVE_CONFIRM &&
+              (unsigned)result.primary ==
+                  (PLAYER_UI_REMOVE_ALSO_SAVES | PLAYER_UI_REMOVE_WITHOUT_BACKUP),
+          "Delete without a backup removes the saves too, and says so");
+    result = activate_flow_button(PLAYER_UI_ID_REMOVE_CONFIRM, FLOW_PAGE_REMOVE);
+    CHECK(result.kind == PLAYER_UI_ACTION_REMOVE_CONFIRM &&
+              ((unsigned)result.primary & PLAYER_UI_REMOVE_WITHOUT_BACKUP) == 0u,
+          "the dialog's own Remove always asks for the backup");
+    for (size_t i = 0u; i < sizeof(sizes) / sizeof(sizes[0]); ++i) {
+        g_flow_text_size_pct = sizes[i].pct;
+        for (size_t b = 0u; b < sizeof(labels) / sizeof(labels[0]); ++b) {
+            CHECK(flow_case_scrolled_shows_whole(FLOW_PAGE_REMOVE_NO_BACKUP, sizes[i].w,
+                                                 sizes[i].h, labels[b]),
+                  "the question's buttons are whole");
+        }
+    }
+    g_flow_text_size_pct = saved;
+}
+
 static PlayerUiAction activate_rebuild_button(NkUiId id, const PlayerUiRebuildModel *model) {
     NkUiConfig config;
     NkUiEvent activate;
@@ -19393,6 +19741,28 @@ static void test_rebuild_prompt_reminder_and_banner(void) {
         CHECK(strstr(dump, "Built by an older Nakagawa. Rebuild for the latest fixes.") != NULL,
               "the package card gives the label");
         CHECK(nk_ui_focused(ui) == PLAYER_UI_ID_TITLE_PRIMARY, "PLAY keeps the default focus");
+        CHECK(strstr(dump, "SAVE TO BRING IN") == NULL, "no older save, no hint");
+        /* #5919: a save to bring in has its own heading and sentence, one after the other, and
+           the build keeps its own. */
+        title.older_save_detail = "Saved by the older Nakagawa on December 15, 2025.";
+        for (int frame = 0; frame < 2; ++frame) {
+            nk_ui_begin(ui, 0.0);
+            (void)player_ui_screen_title(ui, &detail);
+            (void)end_frame(ui);
+        }
+        (void)dump_frame(ui, dump, sizeof(dump));
+        {
+            const char *heading = strstr(dump, "SAVE TO BRING IN");
+            const char *sentence = strstr(dump, title.older_save_detail);
+            CHECK(heading != NULL && sentence != NULL && heading < sentence,
+                  "the save's heading stands over its sentence");
+            CHECK(strstr(dump, "OLDER BUILD") != NULL &&
+                      strstr(dump, "Built by an older Nakagawa. Rebuild for the latest fixes.") !=
+                          NULL,
+                  "the build's heading and sentence stay");
+            CHECK(nk_ui_focused(ui) == PLAYER_UI_ID_TITLE_PRIMARY, "PLAY still has the focus");
+        }
+        title.older_save_detail = NULL;
         title.rebuild_offered = false;
         for (int frame = 0; frame < 2; ++frame) {
             nk_ui_begin(ui, 0.0);
@@ -22832,6 +23202,7 @@ int main(int argc, char **argv) {
     test_error_details_fit_the_minimum_window();
     test_error_card_keeps_a_long_reason();
     test_error_card_sentence_keeps_a_long_path();
+    test_error_card_keeps_a_long_sentence();
     test_error_card_details_take_the_room();
     test_error_card_focus_ring_settles();
     test_error_card_hint_shows_whole();
@@ -22907,6 +23278,7 @@ int main(int argc, char **argv) {
     test_tier_table_matches_the_docs();
     test_setting_label_holds_a_long_value();
     test_remove_from_library();
+    test_buttons_wait_for_a_canceled_build();
     test_saves_dialog();
     test_cheats_panel();
     test_cheats_page_turn_slides_nothing();
@@ -22928,6 +23300,7 @@ int main(int argc, char **argv) {
     test_cancel_job_questions();
     test_stop_game_asks_first();
     test_leave_asks_first();
+    test_remove_no_backup_question();
     test_add_build_asks_first();
     test_update_question();
     test_rebuild_prompt_reminder_and_banner();

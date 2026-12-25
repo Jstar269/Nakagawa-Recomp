@@ -15,9 +15,12 @@ import ctypes
 import os
 from pathlib import Path
 import re
+import secrets
 import shutil
 import sys
 import tempfile
+import time
+from typing import BinaryIO
 
 
 class PlainNameError(RuntimeError):
@@ -255,6 +258,112 @@ def _process_runs(pid: int) -> bool:
     running = kernel32.WaitForSingleObject(ctypes.c_void_p(handle), 0) == 0x102  # WAIT_TIMEOUT
     kernel32.CloseHandle(ctypes.c_void_p(handle))
     return bool(running)
+
+
+class WorkFolders:
+    """Folders a build works in when the build tools can't read the path of its output (#5707).
+
+    Each is new, private and has a name of its own, so two builds never share one. A build that is
+    stopped can't remove its folder. So each folder is noted in the player's data folder, in a file
+    that stays locked while the build runs, and ``remove_stopped`` takes the noted folders whose
+    file is free.
+    """
+
+    PREFIX = "nakagawa-work-"
+    NOTES = ("cache", "work-folders")
+
+    def __init__(self) -> None:
+        self._notes: dict[Path, BinaryIO | None] = {}
+
+    def new(self, place: Path, data_root: Path | None) -> Path:
+        """A new folder in ``place``. OSError when it can't be made there."""
+        folder = place / f"{self.PREFIX}{secrets.token_hex(4)}"
+        note = None if data_root is None else self._note(data_root.joinpath(*self.NOTES), folder)
+        self._notes[folder] = note
+        try:
+            folder.mkdir(mode=0o700)
+        except OSError:
+            self.remove(folder)
+            raise
+        return folder
+
+    @staticmethod
+    def _note(notes: Path, folder: Path) -> BinaryIO | None:
+        try:
+            notes.mkdir(parents=True, exist_ok=True, mode=0o700)
+            note = open(notes / folder.name, "x+b")
+        except OSError:
+            return None
+        try:
+            # Locked before it names the folder: remove_stopped leaves an empty one alone.
+            _lock(note)
+            note.write(os.fsencode(folder))
+            note.flush()
+        except OSError:  # A drive without locks, or a full one: no note is better than one that looks free.
+            note.close()
+            (notes / folder.name).unlink(missing_ok=True)
+            return None
+        return note
+
+    def remove(self, folder: Path) -> None:
+        """Remove a folder ``new`` made; any other path is left alone."""
+        if folder not in self._notes:
+            return
+        note = self._notes.pop(folder)
+        gone = _remove_tree(folder)
+        if note is not None:
+            note.close()
+            if gone:
+                Path(note.name).unlink(missing_ok=True)
+
+    @classmethod
+    def remove_stopped(cls, data_root: Path) -> None:
+        """Remove the noted folders of builds that no longer run."""
+        try:
+            notes = sorted(data_root.joinpath(*cls.NOTES).iterdir())
+        except OSError:
+            return
+        for path in notes:
+            if not re.fullmatch(rf"{cls.PREFIX}[0-9a-f]{{8}}", path.name):
+                continue
+            try:
+                with open(path, "r+b") as note:
+                    _lock(note)
+                    note.seek(0)
+                    folder = Path(os.fsdecode(note.read(32768)))
+                # Only a name this class gives; a drive that is not connected now keeps its note.
+                if folder.is_absolute() and folder.name == path.name and folder.parent.is_dir() and \
+                        _remove_tree(folder):
+                    path.unlink(missing_ok=True)
+            except (OSError, ValueError):
+                continue
+
+
+WORK_FOLDERS = WorkFolders()
+
+
+def _lock(handle: BinaryIO) -> None:
+    """Lock the file until it is closed or its process ends; OSError when another process has it."""
+    if sys.platform == "win32":
+        import msvcrt
+
+        handle.seek(0)
+        msvcrt.locking(handle.fileno(), msvcrt.LK_NBLCK, 1)
+    else:
+        import fcntl
+
+        fcntl.flock(handle.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+
+
+def _remove_tree(folder: Path) -> bool:
+    """Remove ``folder``, never what a link leads to. Whether it is gone."""
+    # A compiler that was stopped a moment ago can still add a file.
+    for delay in (0.0, 0.1, 0.3, 0.6):
+        time.sleep(delay)
+        shutil.rmtree(folder, ignore_errors=True)
+        if not os.path.lexists(folder):
+            return True
+    return False
 
 
 def real_names(text: str) -> str:

@@ -59,6 +59,10 @@
  *   <saves> is changed, so returning to the newer player finds everything as it was.
  * - A record that cannot be opened or read (another program holds it, a read error) is
  *   SAVES_LAYOUT_IO and is never replaced: its version is unknown.
+ * - No record beside a stick (only <saves>/Memory Stick was copied here, or the record is lost) is
+ *   SAVES_LAYOUT_RECORD_MISSING: the stick holds saves this folder cannot account for, so no game
+ *   starts and the old per-game folders are not used in their place. Without a stick, no record
+ *   means only that the move has never run.
  * - A record that is read whole but is not a valid version-1 record (empty, not JSON, a member
  *   out of range, larger than NK_MEMSTICK_LAYOUT_MAX_BYTES) is SAVES_LAYOUT_DAMAGED: it is kept
  *   and never replaced, and no game starts. Nothing rebuilds it on its own.
@@ -77,7 +81,8 @@
  *     "schema_version": 1,
  *     "disc_id": "ULUS99999",
  *     "game_names": ["ULUS99999", "NKSAVE"],
- *     "paths": ["PSP/COMMON/NKSETTINGS.BIN"]
+ *     "paths": ["PSP/COMMON/NKSETTINGS.BIN"],
+ *     "save_folders": ["NKOLDSAVE00"]
  *   }
  *
  * - "disc_id" is the file's own name without ".json"; a record that names another is damaged.
@@ -86,10 +91,16 @@
  *   so a game never owns another game's save by reading it (#3375 review finding 11).
  * - "paths" are the files the game created on ms0: outside PSP/SAVEDATA, relative to the stick,
  *   with '/'. Opening a file that already exists adds nothing.
+ * - "save_folders", which only a record that needs it has, are whole PSP/SAVEDATA names, never
+ *   beginnings of one. A restore of the game's own backup adds each save it put back that no rule
+ *   gives to any library game, and the path of any other such unit to "paths" (#5918). A Nakagawa
+ *   from before this list ignores it, and drops it when it next writes the record: those saves
+ *   then belong to no game again.
  * - Every name is 1 to NK_MEMSTICK_CLAIMS_*_MAX_BYTES of printable ASCII with no '/', '\' or ':',
  *   a path's components are never empty, "." or "..", and each list is unique without ASCII case.
- *   The record holds at most NK_MEMSTICK_CLAIMS_MAX_GAME_NAMES game names and
- *   NK_MEMSTICK_CLAIMS_MAX_PATHS paths, in at most NK_MEMSTICK_CLAIMS_MAX_BYTES bytes.
+ *   The record holds at most NK_MEMSTICK_CLAIMS_MAX_GAME_NAMES game names,
+ *   NK_MEMSTICK_CLAIMS_MAX_PATHS paths and NK_MEMSTICK_CLAIMS_MAX_SAVE_FOLDERS save folders, in at
+ *   most NK_MEMSTICK_CLAIMS_MAX_BYTES bytes.
  * - It follows the layout record's rules: a newer schema_version is SAVES_CLAIMS_NEWER, anything
  *   else that is not a valid version-1 record is SAVES_CLAIMS_DAMAGED, and neither is ever
  *   replaced. A write goes through a temporary sibling and a rename.
@@ -98,9 +109,9 @@
  * approved rules (#2744) and no others: (a) the first move's plan copied the unit from the game's
  * old folder, or a Bring In receipt of one of the game's old folders says Bring In put that
  * PSP/SAVEDATA folder on the stick, (b) a PSP/SAVEDATA name begins with the game's disc ID,
- * (c) a PSP/SAVEDATA name begins with one of the game names in the game's claims record, or the
- * unit holds a path that record lists, (d) a homebrew game's seed record lists the PSP/GAME
- * folder.
+ * (c) a PSP/SAVEDATA name begins with one of the game names in the game's claims record or is one
+ * of its save folders, or the unit holds a path that record lists, (d) the PSP/GAME folder belongs
+ * to the homebrew game's program, in any of its versions (nk_pbp_homebrew_stick_owner).
  *
  * The Saves page works on a READY stick through this reader (player_state.h): Back up and
  * Restore take a game's own and shared units, Remove deletes only its own, and every write holds
@@ -109,6 +120,7 @@
 #ifndef NK_MEMSTICK_LAYOUT_H
 #define NK_MEMSTICK_LAYOUT_H
 
+#include "nk_platform.h"
 #include "nk_types.h"
 
 #include <stdbool.h>
@@ -145,7 +157,7 @@ extern "C" {
 
 typedef enum {
     NK_MEMSTICK_LAYOUT_OK = 0,
-    /* There is no record: the move has never run on this saves folder. */
+    /* There is no record and no stick: the move has never run on this saves folder. */
     NK_MEMSTICK_LAYOUT_ABSENT,
     /* SAVES_LAYOUT_NEWER: a later player wrote the record. */
     NK_MEMSTICK_LAYOUT_NEWER,
@@ -154,7 +166,9 @@ typedef enum {
     /* SAVES_LAYOUT_IO: the record could not be read or written, or memory ran out. */
     NK_MEMSTICK_LAYOUT_IO,
     /* SAVES_LAYOUT_INVALID: the caller passed a layout or name this module refuses. */
-    NK_MEMSTICK_LAYOUT_INVALID
+    NK_MEMSTICK_LAYOUT_INVALID,
+    /* SAVES_LAYOUT_RECORD_MISSING: a stick is there, but its record is not. */
+    NK_MEMSTICK_LAYOUT_RECORD_MISSING
 } NkMemstickLayoutResult;
 
 typedef enum {
@@ -173,7 +187,10 @@ typedef enum {
     /* A path the operation would create or publish is longer than this system's file
      * APIs accept (MAX_PATH on Windows without long paths) or than NK_MAX_PATH. It is
      * found before anything is written. */
-    NK_MEMSTICK_COLLISION_PATH_TOO_LONG
+    NK_MEMSTICK_COLLISION_PATH_TOO_LONG,
+    /* nk_memstick_savedata_bring_in only: the stick's lock file cannot be opened or locked, and
+     * nobody holds it. Its code is the one a start gives, SAVES_LAYOUT_IO. */
+    NK_MEMSTICK_COLLISION_LOCK_IO
 } NkMemstickCollisionResult;
 
 /* Copy one colliding PSP/SAVEDATA folder from two legacy slots during first migration.
@@ -222,6 +239,10 @@ typedef struct {
     NkMemstickPlanDecision decision;
     /* Index of the stored equivalent version. A materialized version refers to itself. */
     size_t copy_of;
+    /* The latest write of any file in it, as the scan that read it saw it. has_written is false
+     * for an empty folder and for a unit read from a journal, which keeps no time. */
+    NkFileWriteTime written;
+    bool has_written;
 } NkMemstickPlanUnit;
 
 typedef enum {
@@ -263,7 +284,10 @@ bool nk_memstick_plan_savedata(const char *saves_root, const NkMemstickPlanInput
                                size_t input_count, NkMemstickSavePlan *out);
 /* Full legacy migration also collects whole PSP/GAME folders and individual
  * loose files anywhere else. An owned PSP/GAME folder takes priority over an
- * unclaimed version so it cannot silently start another program. */
+ * unclaimed version so it cannot silently start another program. A folder takes
+ * priority over a loose file of the same path in another source, however new: the
+ * folder goes to staging and every version of the file to Kept copies. When
+ * the folder is not one unit but has rows below it, the file's path has no staging row. */
 bool nk_memstick_plan_legacy(const char *saves_root, const NkMemstickPlanInput *inputs,
                              size_t input_count, const NkMemstickHomebrewOwner *homebrew,
                              size_t homebrew_count, NkMemstickSavePlan *out);
@@ -321,7 +345,8 @@ NkMemstickCollisionResult nk_memstick_savedata_bring_in_offer(const char *saves_
 
 /* Acquire the stick lock, verify the selected offer, and apply it without
  * replacing any files. An immutable completion receipt identifies that legacy
- * version. A retry verifies any output before completing a confirmed intent.
+ * version. A retry verifies any output before completing a confirmed intent, which then no
+ * longer needs the old folder.
  * PATH_TOO_LONG (BRING_IN_PATH_TOO_LONG): a journal or output path of this unit,
  * such as Kept copies/<slot>/Bring In/<generation>/PSP/SAVEDATA/<save>/<file>, would
  * pass the platform limit; nothing is written. The offer above reports the same code
@@ -350,16 +375,37 @@ typedef struct {
     size_t count;           /* how many such saves the folder holds */
 } NkMemstickChangedSource;
 
-/* Every folder of a READY layout whose status is "moved" or "changed-after-move" and that holds
- * a save written after the move: a PSP/SAVEDATA folder the move did not copy (its bytes are in
- * no unit of the frozen plan) and Bring In has not taken (no receipt), whose latest file is
- * newer than the move (the older write time of the file the source's "record" names, which the
- * move writes once, and of the promotion's marker). Other bytes with an older time, or a newer
- * time on bytes the move copied, are not such a save. Reads only. COPIED with *out (free it) and *count set, possibly to none;
- * LAYOUT_BLOCKED when there is no READY stick; any other result names what could not be read,
- * with *out empty. *record_current, when given, says whether the record's statuses already
- * match: false means nk_memstick_mark_changed_after_move would change it. */
+/* Every folder of a READY layout whose status is "moved" or "changed-after-move", and every
+ * folder in <saves> that has a game's name and that the layout does not list (a game first
+ * played in an older Nakagawa after the move), that holds a save written after the move: a
+ * PSP/SAVEDATA folder the move did not copy (its bytes are in no unit of the frozen plan) and
+ * Bring In has not taken (no receipt), whose latest file is newer than the move (the older write
+ * time of the file the source's "record" names, which the move writes once, and of the
+ * promotion's marker; for a folder the layout does not list, the marker's). Other bytes with an
+ * older time, or a newer time on bytes the move copied, are not such a save. Reads only. COPIED
+ * with *out (free it) and *count set, possibly to none; LAYOUT_BLOCKED when there is no READY
+ * stick; any other result names what could not be read, with *out empty. *record_current, when
+ * given, says whether the record's statuses already match: false means
+ * nk_memstick_mark_changed_after_move would change it. A folder the layout does not list is
+ * never recorded there, and one that cannot be read is passed over and named on stderr
+ * (OLDER_SAVES_FOLDER_SKIPPED): it hides no other folder's save. */
 NkMemstickCollisionResult nk_memstick_find_changed_after_move(const char *saves_root,
+                                                              NkMemstickChangedSource **out,
+                                                              size_t *count,
+                                                              bool *record_current);
+/* The same look for one folder, or one that can be stopped. `slot`, when not NULL, is the only
+ * old folder read, matched without ASCII case; *record_current then speaks for that folder alone,
+ * so never pass the finding to nk_memstick_mark_changed_after_move. `stop`, when not NULL, is
+ * asked before each folder, each entry and each block of a file: once it says true the look ends
+ * with a refusal and nothing in *out, and the caller, which stopped it, knows that this is no
+ * answer. A NULL look is nk_memstick_find_changed_after_move. */
+typedef struct {
+    const char *slot;
+    bool (*stop)(void *context);
+    void *context;
+} NkMemstickChangedLook;
+NkMemstickCollisionResult nk_memstick_look_changed_after_move(const char *saves_root,
+                                                              const NkMemstickChangedLook *look,
                                                               NkMemstickChangedSource **out,
                                                               size_t *count,
                                                               bool *record_current);
@@ -377,6 +423,11 @@ NkMemstickLayoutResult nk_memstick_mark_changed_after_move(const char *saves_roo
  * Passing NULL asks to open or resume existing state without making a plan.
  * written_by is the player's version, as in nk_memstick_layout_init. It is used
  * only when this call writes the first layout record and may be NULL otherwise.
+ * An unfinished move is tidied first (#5944): an entry of Memory Stick.moving or of a kept copy
+ * that the plan does not have, such as a file manager's desktop.ini, is renamed into a
+ * .nakagawa-migration/set-aside-<UTC stamp>[-n]/ folder at the same relative path, and a unit-
+ * folder of a copy that was cut off is deleted when all it holds is still in an old folder. A
+ * file the plan has is never touched, and one that differs is still refused.
  * On success only the READY shared stick may be handed to a game. A package
  * launch with no SR_MEMSTICK calls this through nk_launch_start (#2744). */
 typedef enum {
@@ -416,8 +467,8 @@ NkMemstickCollisionResult nk_memstick_savedata_move_progress(const char *saves_r
  * changed, so it asks again if the folder still cannot move. A frozen plan's own rescans leave
  * out every left-by-choice folder it does not list. Bring In offers such a folder's saves on a
  * READY stick (nk_memstick_savedata_bring_in_offer), so the choice can be undone.
- * NK_MEMSTICK_LAYOUT_INVALID when the plan is already frozen, the stick is READY or a slot is
- * not a folder name the record can hold. */
+ * NK_MEMSTICK_LAYOUT_INVALID when the plan is already frozen (plan.json is there), the stick is
+ * READY or a slot is not a folder name the record can hold. */
 NkMemstickLayoutResult nk_memstick_leave_out_sources(const char *saves_root,
                                                      const char *const *slots, size_t count,
                                                      const char *reason, const char *written_by,
@@ -461,12 +512,14 @@ NkMemstickCollisionResult nk_memstick_savedata_move_rescan(const char *saves_roo
                                                            NkMemstickSavePlan *now);
 
 /* A save the first move found in two old folders with different bytes: the copy of
- * `stick_slot` is on the stick at `path`, and the copy of `kept_slot` is in
- * Kept copies/<kept_slot>/<path>. */
+ * `stick_slot` is on the stick, and the copy of `kept_slot` is in
+ * Kept copies/<store_slot>/<path>. store_slot is kept_slot, or the other old folder whose equal
+ * version was kept for both. */
 typedef struct {
     char path[NK_MAX_PATH];        /* relative to the stick, with '/': "PSP/SAVEDATA/COMMON01" */
     char stick_slot[NK_MAX_PATH];
     char kept_slot[NK_MAX_PATH];
+    char store_slot[NK_MAX_PATH];
 } NkMemstickKeptCopy;
 
 /* Every such save of the first move, in plan order, from its frozen plan, which stays after
@@ -550,7 +603,8 @@ const NkMemstickSource *nk_memstick_layout_find_source(const NkMemstickLayout *l
    `reason` may be NULL or "". Refused with NK_MEMSTICK_LAYOUT_INVALID when a name is out of range
    or the status lacks what it needs ("moved" and "changed-after-move" need a record, "pending"
    needs a reason, "not-a-slot" takes no record), or when `slot` is an existing slot in another
-   ASCII case; NK_MEMSTICK_LAYOUT_IO when memory runs out. A refusal leaves the layout as it
+   ASCII case, except a "left-by-choice" one, which `slot` replaces with its own spelling;
+   NK_MEMSTICK_LAYOUT_IO when memory runs out. A refusal leaves the layout as it
    was. */
 NkMemstickLayoutResult nk_memstick_layout_put_source(NkMemstickLayout *layout, const char *slot,
                                                      NkMemstickSourceStatus status,
@@ -589,6 +643,7 @@ NkMemstickLayoutResult nk_memstick_layout_write(const char *saves_root,
 #define NK_MEMSTICK_CLAIMS_MAX_BYTES (2u * 1024u * 1024u)
 #define NK_MEMSTICK_CLAIMS_MAX_GAME_NAMES 256u
 #define NK_MEMSTICK_CLAIMS_MAX_PATHS 1024u
+#define NK_MEMSTICK_CLAIMS_MAX_SAVE_FOLDERS 1024u
 /* Bytes, the terminating NUL not counted: a game name and the disc ID, then a whole path. */
 #define NK_MEMSTICK_CLAIMS_NAME_MAX_BYTES 63u
 #define NK_MEMSTICK_CLAIMS_PATH_MAX_BYTES 512u
@@ -616,6 +671,8 @@ typedef struct {
     size_t game_name_count;
     char **paths;
     size_t path_count;
+    char **save_folders;
+    size_t save_folder_count;
 } NkMemstickClaims;
 
 /* The named code of a result ("SAVES_CLAIMS_DAMAGED", ...), never NULL. */
@@ -637,13 +694,15 @@ bool nk_memstick_claims_file(const char *saves_root, const char *disc_id, char o
 bool nk_memstick_claims_init(NkMemstickClaims *claims, const char *disc_id);
 /* Release the lists and clear *claims. NULL and a cleared record are left alone. */
 void nk_memstick_claims_free(NkMemstickClaims *claims);
-/* Add a game name or a path. OK sets *added: false when the list already has it (ASCII case
-   aside). INVALID for a name the record cannot hold (and a path under PSP/SAVEDATA), FULL at the
+/* Add a game name, a path or a whole PSP/SAVEDATA name. OK sets *added: false when the list
+   already has it (ASCII case aside). INVALID for a name the record cannot hold (and a path under PSP/SAVEDATA), FULL at the
    list's bound, IO when memory runs out. Only OK with *added true changes the record. */
 NkMemstickClaimsResult nk_memstick_claims_add_game_name(NkMemstickClaims *claims,
                                                         const char *name, bool *added);
 NkMemstickClaimsResult nk_memstick_claims_add_path(NkMemstickClaims *claims, const char *path,
                                                    bool *added);
+NkMemstickClaimsResult nk_memstick_claims_add_save_folder(NkMemstickClaims *claims,
+                                                          const char *name, bool *added);
 /* Parse a record's text into *out (left empty unless OK): NEWER for an integer schema_version
    above this build's, DAMAGED for anything else that is not a valid version-1 record. */
 NkMemstickClaimsResult nk_memstick_claims_parse(const char *text, size_t length,
@@ -678,8 +737,8 @@ typedef struct {
     /* Its old per-game folders in <saves> (rule a): disc ID, title ID or homebrew key. */
     const char *const *slots;
     size_t slot_count;
-    /* The PSP/GAME folders its homebrew seed record lists (rule d), as
-       nk_pbp_homebrew_stick_owner verified them. */
+    /* The PSP/GAME folders that are its homebrew program's (rule d), as
+       nk_pbp_homebrew_stick_owner verified them. Two versions of one program list the same. */
     const char *const *homebrew_folders;
     size_t homebrew_folder_count;
 } NkMemstickOwnerGame;
@@ -687,6 +746,10 @@ typedef struct {
 typedef enum {
     NK_MEMSTICK_OWNER_OWN = 0,   /* only this game claims it */
     NK_MEMSTICK_OWNER_SHARED,    /* this game and another library game claim it */
+    /* Only this game uses it, but it was on the stick with the same bytes before the game's own
+       copy was brought in: another game, one no longer in the library too, may have made it. It is in
+       this game's backup, and a removal never deletes it. */
+    NK_MEMSTICK_OWNER_USED,
     NK_MEMSTICK_OWNER_UNCLAIMED  /* no library game claims it */
 } NkMemstickOwnerClass;
 
@@ -695,6 +758,7 @@ typedef enum {
 #define NK_MEMSTICK_RULE_DISC_PREFIX 2u /* (b) */
 #define NK_MEMSTICK_RULE_CLAIMS 4u      /* (c) */
 #define NK_MEMSTICK_RULE_HOMEBREW 8u    /* (d) */
+#define NK_MEMSTICK_RULE_SAME 16u       /* Bring In found the game's save already on the stick */
 
 /* One unit, as the first move compares them: a PSP/SAVEDATA/<name> folder, a PSP/GAME/<folder>,
    or any other single file. */
@@ -717,6 +781,16 @@ typedef struct {
        rule (b) or (c). */
     char **names;
     size_t name_count;
+    /* The game's claims record names at least one save. Without it (a game built before the
+       record existed never writes one), an unclaimed save may be this game's all the same. */
+    bool names_recorded;
+    /* Entries that are no units: a link or another thing that is no plain file or folder, a name
+       the first move refuses ("notes."), every one of the names that differ only in ASCII case,
+       and a path too long to record. In stick order: the queried game's by the rules above (its
+       saves are then not whole) and the ones no game claims (rules 0); another game's are not
+       listed. The path is text to show, not a path to open. */
+    NkMemstickOwnedUnit *left_out;
+    size_t left_out_count;
 } NkMemstickGameUnits;
 
 typedef enum {
@@ -737,9 +811,10 @@ const char *nk_memstick_ownership_result_code(NkMemstickOwnershipResult result);
 /* Classify the units of the READY stick in saves_root for games[game] among the library's
    `games`. Only reads. Anything that could hide an owner is a refusal, never "no owner": a claims
    record of any library game that is newer, damaged or unreadable, a .nakagawa-claims that is
-   not a plain folder, a plan that is missing or unreadable, and a stick entry the walk cannot
-   read (a link, a name the first move refuses) each return their code, with `err` naming it and
-   the game's claims ID, and leave *out empty. Free a successful result before reusing it. */
+   not a plain folder, a plan that is missing or unreadable, and a stick folder that cannot be
+   listed or an odd entry in place of PSP, PSP/SAVEDATA or PSP/GAME each return their code, with
+   `err` naming it and the game's claims ID or the entry, and leave *out empty. Any other odd
+   entry only goes to left_out. Free a successful result before reusing it. */
 NkMemstickOwnershipResult nk_memstick_read_game_units(const char *saves_root,
                                                       const NkMemstickOwnerGame *games,
                                                       size_t game_count, size_t game,

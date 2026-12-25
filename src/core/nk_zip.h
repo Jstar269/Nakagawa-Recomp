@@ -104,10 +104,19 @@ typedef enum {
     NK_ZIP_STATUS_COUNT
 } NkZipStatus;
 
+/* Whether a NK_ZIP_ERR_IO was the writer's own file: ZIP_IO is also a file that
+   goes into the archive and cannot be read, such as one another program holds. */
+typedef enum {
+    NK_ZIP_OUTPUT_OK = 0,         /* not the archive being written */
+    NK_ZIP_OUTPUT_FAILED,
+    NK_ZIP_OUTPUT_FULL            /* the disk or the user's share of it is full */
+} NkZipOutput;
+
 /* What went wrong and, when an entry did, its name (printable bytes only,
    cut to fit), so a message can say which file was refused. */
 typedef struct {
     NkZipStatus status;
+    NkZipOutput output;
     char entry[160];
 } NkZipError;
 
@@ -232,8 +241,8 @@ void nk_zip_writer_discard(NkZipWriter *writer);
    cannot archive fails the whole archive, never leaves a gap: a link, a
    junction or other reparse point (a cloud placeholder among them), a file a
    cloud service keeps off this computer, an entry that cannot be read, and a
-   folder that cannot be listed whole (NK_ZIP_ERR_LEFT_OUT or NK_ZIP_ERR_IO,
-   with the folder it was in). On failure no file is left at zip_path. When
+   folder that cannot be listed whole (NK_ZIP_ERR_LEFT_OUT with the entry, or
+   NK_ZIP_ERR_IO with the folder). On failure no file is left at zip_path. When
    given, *out_entries and *out_bytes say what went in. */
 NkZipStatus nk_zip_write_folder(const char *folder, const char *zip_path, uint16_t dos_date,
                                 uint16_t dos_time, size_t *out_entries, uint64_t *out_bytes,
@@ -279,7 +288,7 @@ NkZipFolderState nk_zip_folder_state(const char *folder);
 typedef enum {
     NK_ZIP_SEAM_LIST_FAIL = 0,  /* a folder listing fails */
     NK_ZIP_SEAM_LIST_SKIP,      /* a folder listing leaves one entry out */
-    NK_ZIP_SEAM_SYNC_FAIL,      /* putting a written file on the disk fails */
+    NK_ZIP_SEAM_SYNC_FAIL,      /* putting a written file on the disk fails, as on a full disk */
     NK_ZIP_SEAM_EXTRACT_FAIL,   /* writing an extracted file fails */
     NK_ZIP_SEAM_COUNT
 } NkZipSeam;

@@ -768,7 +768,7 @@ bool nk_disc_expand_file(const char *source_path, const char *dest_iso,
         ok = disc_fail(status, NK_DISC_WRITE_FAILED,
                        "The expanded disc image on the drive is not the expected size.");
     }
-    if (ok && nk_rename_utf8(part, dest_iso) != 0) {
+    if (ok && nk_replace_wait_utf8(part, dest_iso) != 0) {
         ok = disc_fail(status, NK_DISC_WRITE_FAILED,
                        "The expanded disc image could not be moved into place.");
     }
@@ -959,7 +959,7 @@ static bool write_line_file(const char *path, const char *line) {
     if (!f) return false;
     ok = fprintf(f, "%s\n", line) > 0 && nk_platform_sync_file(f);
     ok = (fclose(f) == 0) && ok;
-    if (ok) ok = nk_rename_utf8(tmp, path) == 0;
+    if (ok) ok = nk_replace_wait_utf8(tmp, path) == 0;
     if (!ok) (void)nk_remove_utf8(tmp);
     return ok;
 }
@@ -1337,7 +1337,7 @@ static bool place_expansion(const char *data_root, const NkDiscImportPaths *path
     /* The name is free or holds this identity's own image. Its old record goes
        first, so an interrupted replace never leaves it beside this image. */
     (void)nk_remove_utf8(sidecar);
-    if (nk_rename_utf8(paths->staging, out->iso_path) != 0) {
+    if (nk_replace_wait_utf8(paths->staging, out->iso_path) != 0) {
         ok = disc_fail(status, NK_DISC_WRITE_FAILED,
                        "The expanded disc image could not be moved into its folder.");
     } else if (!write_identity_records(paths->ref, out)) {
@@ -1379,7 +1379,7 @@ static bool move_expansion(const char *data_root, const NkDiscImportPaths *paths
     if (!placement_begin(data_root, paths, &moved, sidecar, sizeof(sidecar), &name_lock, status)) {
         return false;
     }
-    if (nk_rename_utf8(out->iso_path, moved.iso_path) != 0) {
+    if (nk_replace_wait_utf8(out->iso_path, moved.iso_path) != 0) {
         nk_platform_file_lock_release(&name_lock);
         return disc_fail(status, NK_DISC_WRITE_FAILED,
                          "The disc image expanded earlier could not be moved to the folder of "
@@ -1387,7 +1387,7 @@ static bool move_expansion(const char *data_root, const NkDiscImportPaths *paths
     }
     if (!write_identity_records(paths->ref, &moved)) {
         (void)nk_remove_utf8(sidecar);
-        image_back = nk_rename_utf8(moved.iso_path, out->iso_path) == 0;
+        image_back = nk_replace_wait_utf8(moved.iso_path, out->iso_path) == 0;
         records_back = image_back && write_identity_records(paths->ref, out);
         nk_platform_file_lock_release(&name_lock);
         if (records_back) {

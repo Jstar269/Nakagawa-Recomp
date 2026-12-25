@@ -586,7 +586,10 @@ STEAM (the [Add to Steam](#add-to-steam-built) dialog), BUILD FOR ANDROID (EXPER
 [Build for Android](#build-for-android-built) dialog, on a PC), REPORT A PROBLEM, and REMOVE FROM LIBRARY (a `DANGER`
 button). ADD TO STEAM, BUILD FOR ANDROID and REMOVE FROM LIBRARY are for a disc the user added and are left off the showcase demos;
 ADD TO STEAM is also left off a disc whose ID is not letters, digits, `-` and `_`, which a shortcut cannot name.
-REMOVE FROM LIBRARY is also left off while that game starts or runs, a package builds or a disc is being copied.
+REMOVE FROM LIBRARY is also left off while that game starts or runs, a package builds, a disc is being copied or
+another game is being removed.
+A cancelled build that has not ended yet does not take it away: REMOVE on its card, RESET on the Factory reset card and
+CLEAR SHARED LIBRARY CACHE are off until it has ended, and the card says what they wait for (#5921).
 Prompt bar: MOVE, SELECT, BACK.
 
 ### Stop game (built)
@@ -632,23 +635,44 @@ was drawn does not answer it. Prompt bar: MOVE, SELECT, NO.
 A flow card, 640 px wide, opened over the title page. Cancel has the first focus, and Back closes it, as Cancel
 does. The eyebrow is REMOVE FROM LIBRARY with a `warning` triangle, then "Remove *title*?" in `TITLE`. A box lists
 what Nakagawa built for the game, each item with its size: the built package, the build cache (packages and
-bring-up), and the disc files Nakagawa copied. A `warning` FREES line gives the total. A `ready` line says the disc
+bring-up), and the disc files Nakagawa copied. A `warning` FREES line gives the total. The card opens at once: a
+worker adds up the sizes, "Measuring…" stands in each one's place until then, and every button works meanwhile
+(#5531). The size of a choice below is in the line under it, never on its button. A choice too wide for the card
+wraps. An imported disc copy is named by its write record, its identity and its size, without reading it. A `ready` line says the disc
 image on the user's PC is not touched. The game's saves are the copied disc's Memory Stick folder and its
-per-user save folder. They get their own box, unticked every time the dialog opens; under it, "Your saves stay." in
+per-user save folder. They get their own box, unticked every time the dialog opens; under it, its size and "Your saves stay." in
 `muted`, or in `error` once the box is ticked, "Your saves for this game will be deleted too. A backup of them is
 kept first: Saves can restore it if you add the game again." REMOVE backs those folders up before it deletes
-anything, into the backup folder [Saves](#saves-built) lists, which a removal leaves alone; when a backup can't be
-written, nothing is removed and the error card says why. The saves go together or not at all (#4947): they move aside
-first, and when one can't, because a program has a file in it open, the others go back and nothing is removed. If a
-save can't go back, or can't be deleted once it is aside, the error card names the folder it is in, and no later
-removal deletes that folder. A backup that finds the saves gone since the removal looked at them stops it too, and
+anything, into the backup folder [Saves](#saves-built) lists, which a removal leaves alone. When that backup can't be
+made (not enough free space, saves that are too big or too many, a name that can't be backed up, a backup folder
+Nakagawa can't write to, or a backup that couldn't be checked), nothing is removed and the card asks instead (#5807):
+the title "The saves couldn't be backed up.", why in `muted`, "Delete them anyway? This can't be undone.", then BACK
+(first focus) and DELETE WITHOUT A BACKUP (`DANGER`). Back returns to the card with its boxes as they were. The
+question comes every time, and no setting answers it. A save that can't be read, or a Memory Stick in use, is no such
+case: nothing is removed and the error card says why. Before anything is deleted, every save is tried (#4947): it moves
+aside and straight back, by a rename that a full drive has room for too. When one can't move, because a program has a
+file in it open or the drive has no room even for the rename, nothing is removed and the error card names it. The saves
+themselves go last, together or not at all. One opened since the try sends them all back: they and the game stay, and
+the card says that what Nakagawa made for the game is already deleted. When Nakagawa or the PC stops while a save is on
+its way, the next start puts it back. If a
+save can't go back, or can't be deleted once it is aside, the error card names the folder it is in (the first six,
+or fewer when their paths are very long, then "and *N* more"; the developer log has them all), and no later removal deletes that folder. A backup that finds the saves gone since the removal looked at them stops it too, and
 nothing is removed (#4946). A game with nothing
 built and no saves says so. A second box, also unticked every time, reads "Also delete the decrypted files and disc
-copy (*size*)" (#2003): the decrypted files the disc check wrote (`titles/<DISC_ID>/decrypted`, the folder where a
+copy" (#2003): the decrypted files the disc check wrote (`titles/<DISC_ID>/decrypted`, the folder where a
 user may also put their own) and the disc image Nakagawa expanded or converted (`<user data>/discs/<DISC_ID>`).
-Under it, "They stay, so adding this game again is quicker." in `muted`, or in `error` once ticked, "They go too,
+Under it, its size and "They stay, so adding this game again is quicker." in `muted`, or in `error` once ticked, "They go too,
 with any decrypted files you added yourself. Your disc image stays." REMOVE (`DANGER`) removes the title, deletes
-those folders (the saves and the disc copy only when their boxes are ticked), and returns to the library. Focus lands on the tile that took the removed title's place, or on the add
+those folders (the saves and the disc copy only when their boxes are ticked), and returns to the library.
+A worker does it, and the card stays up while it runs (#5531): "Removing *title*…", then what it does now ("Files
+deleted: *count*", or "Checking the disc copy: *percent*" while an imported copy is read whole before it goes),
+"Keep Nakagawa open until this is done." and both buttons off. Presses made meanwhile do nothing, then or on the
+library that follows. No game, build, disc check or added disc starts until it is over. An imported copy
+that goes waits on "Getting ready…", before anything is deleted, while a declined copy is still being checked. What Nakagawa
+built or copied goes first, then the saves, then the emptied disc folder, and the library's own entry last (#5921). So a
+removal that fails, or that closing the player stopped at a file, leaves the game in the library, and the saves too
+when it stopped before them, and the next Remove takes up the rest. A disc copy that is no longer what Nakagawa wrote, or is in use,
+stays, and the library says so. Focus lands on the tile that took the removed title's place, or on the add
 card when it was the last, and the page turns to it. The folders are found from the disc ID under the player's own
 roots, never from a path stored in the library. The disc image on the user's PC and the shared manifests are
 never on the list. Those folders and saves are the disc ID's, so while another image with the same
@@ -702,7 +726,13 @@ and the legacy folder's copy goes to Kept copies; the note gives the stick save'
 says which of the two copies is the later one (#4585). An interrupted copy can be confirmed
 again. When an older Nakagawa saved into a title's legacy folder after the first move, the
 library says so once after the player starts, naming the title and the date, and the
-title's card shows "Save to bring in" until that save is brought in (#4585). BRING IN leaves the older player's folder
+title's card shows "Save to bring in" until that save is brought in (#4585), whatever the state of its
+build: the title's page shows the build's status and, in a block of its own, the save with its date (#5919).
+The folders are read on a worker once the window has shown its first frame. The worker only reads and
+takes no lock; the UI thread keeps the finding and writes the layout record. Anything that writes or moves
+saves, a game's start, Factory reset and closing stop the worker first, and it starts again later. PLAY
+before it is done looks in that title's old folder first, and a save there stops the start with a card
+(`OLDER_SAVE_FOUND`) that offers PLAY ANYWAY. BRING IN leaves the older player's folder
 in place. This action requires a ready stick. First migration and the switch to shared
 storage for ordinary launches are separate.
 
@@ -710,12 +740,23 @@ On a ready shared stick the other actions work on the title's saves there, the u
 ownership reader gives it (its own and the ones it shares with another game). Under the
 buttons, `BODY_S` `paper` lines list up to four of them, each its path on the stick, its
 size and "shared with another game" when it is, then "and *n* more", and a `muted` line
-counts the saves that belong to no game in the library. BACK UP SAVES archives only the
-title's units, named as on the stick. RESTORE writes the backup's saves that are the
-title's own, belong to no game or are not on the stick; the ones it replaces go whole to
+counts the saves that belong to no game in the library. When nothing records which saves the
+title made, as with a game built by v0.0.4, that line says that some of them may be this
+game's, and a card without saves says that it can't tell instead of naming none (#5945). An
+entry that can be no save (a link, a name such as `notes.`, names that differ only in
+capitals) is left out: the `muted` line names it, or, when it is or holds one of the title's own saves,
+a `warning` line does, and BACK UP SAVES, RESTORE and Remove with saves refuse for that title
+alone. A save that was already on the stick when BRING IN found the same one in the title's
+folder counts as the title's too, but its removal leaves it. BACK UP SAVES archives only the
+title's units, named as on the stick. RESTORE writes the backup's saves that only the
+title uses, belong to no game or are not on the stick. Each one is the title's from then
+on, by its whole name, unless its name makes it another library game's: that one stays the
+other game's, and the result names it. The ones it replaces go whole to
 `Kept copies/<DISC_ID>-restore-<date>`, and the result names the saves it left because
-another game uses them or they are shared. ADD A SAVE puts the save in the stick's
-`PSP/SAVEDATA`; a name that does not start with the game's ID asks "*name* does not
+another game uses them or they are shared. A homebrew program in the library whose import
+can't be read still counts as a user of its `PSP/GAME` folder, so Remove and RESTORE leave that
+folder; when nothing says which folder is its own, Remove leaves every one. ADD A SAVE puts
+the save in the stick's `PSP/SAVEDATA`; a name that does not start with the game's ID asks "*name* does not
 start with this game's ID, so it may be another game's save. Add it to the shared Memory
 Stick anyway?" with CANCEL (first focus) and ADD ANYWAY (`PRIMARY`), another game's save
 or a shared one of that name is refused by name, and a save of the game's that it
@@ -724,7 +765,20 @@ with saves deletes only the title's own units and says how many shared and uncla
 saves stayed. Each of these writes holds the stick lock and stops at once with
 `STICK_IN_USE` while a game or another Nakagawa holds it. While the saves are being moved
 (`MOVING`), BACK UP SAVES and the desktop OPEN SAVE FOLDER use the old folder and the rest stop with
-`SAVES_NOT_MOVED`; a layout record Nakagawa cannot read stops every action by its code.
+`SAVES_NOT_MOVED`, saying whether the move runs now or stopped and needs a start of the game; a
+layout record Nakagawa cannot read stops every action by its code. The page and the cards say each
+of these as a sentence. The code is in the card's details and in the log. The page reads the saves
+again when the game that ran while it was open has ended.
+
+A save the game's last run could not use (#4584, #4850) has its own row above the list of saves, on the shared
+stick and in a game's own folder: a `BODY_S` `warning` line says why, then each save's folder name in `BODY_S`
+`paper` with a small SET THIS SAVE ASIDE at the right, up to four, then "and *n* more". The button asks "Set *name*
+aside?" with CANCEL (first focus) and SET ASIDE (`PRIMARY`), and says that nothing is deleted. The save's folder moves
+whole to `Kept copies/<DISC_ID>-aside-<date>`, or to `<DISC_ID>-aside-<date>` beside a game's own folder, and is
+listed under KEPT COPIES with the ones from the first move. It is offered only for a save the last run of this game
+named as refused, until the launcher closes; a restore, **Add a save** over it, a folder that is gone, or a run that
+no longer refuses it ends the offer, and with the last of them the library's notice goes. A save another game uses
+too is not offered. A failure shows the error card "The save was not set aside".
 
 ### Add to Steam (built)
 

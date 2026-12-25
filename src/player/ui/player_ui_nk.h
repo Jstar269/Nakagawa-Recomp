@@ -135,6 +135,7 @@ typedef enum {
     PLAYER_UI_ACTION_REMOVE_TOGGLE_DISC_COPY, /* its decrypted files and disc copy box */
     /* remove it; .primary holds PLAYER_UI_REMOVE_ALSO_* for what goes with it */
     PLAYER_UI_ACTION_REMOVE_CONFIRM,
+    PLAYER_UI_ACTION_REMOVE_NO_BACKUP_BACK,   /* back to the dialog: nothing is removed (#5807) */
     PLAYER_UI_ACTION_STALL_KEEP_WAITING,
     PLAYER_UI_ACTION_STALL_STOP_GAME,
     PLAYER_UI_ACTION_OPEN_BUILD_INPUT_FOLDER, /* fix a package-build preflight blocker */
@@ -285,7 +286,8 @@ typedef enum {
     PLAYER_UI_SAVES_OLDER,           /* the list's next, older backups */
     PLAYER_UI_SAVES_NEWER,           /* the list's newer backups */
     PLAYER_UI_SAVES_BRING_IN,        /* bring in the offered legacy save */
-    PLAYER_UI_SAVES_RESTORE_BASE = 0x100 /* + the backup's row: Restore asks first */
+    PLAYER_UI_SAVES_RESTORE_BASE = 0x100, /* + the backup's row: Restore asks first */
+    PLAYER_UI_SAVES_ASIDE_BASE = 0x200    /* + the refused save's row: Set aside asks first */
 } PlayerUiSavesOp;
 
 /* What the library's disc check line asks for (PLAYER_UI_ACTION_DISC_VERIFY). */
@@ -459,9 +461,14 @@ typedef struct {
        a PC. Last, so positional fixture lists stay valid. */
     bool can_build_for_android;
     /* The ENHANCEMENTS card's line about package files for this game that are not used
-       (player_app_title_package_notice); NULL or "" for none. Last, so positional fixture
-       lists stay valid. */
+       (player_app_title_package_notice); NULL or "" for none. After the fields before it, so
+       positional fixture lists stay valid. */
     const char *package_notice;
+    /* An older Nakagawa saved to the game's old folder after the move: when, and the way to
+       bring the save in (#5919). NULL or empty for none. The library card then shows it as its
+       status; the title's page shows it beside library_status, which stays the game's own.
+       Last, as above. */
+    const char *older_save_detail;
 } PlayerUiTitle;
 
 /* The adapter and state share this decision. When the on-device builder
@@ -1160,6 +1167,11 @@ typedef struct {
     /* Factory reset (VIEW_CONFIRM_FACTORY_RESET): the folders that move aside */
     const char *reset_folders[PLAYER_UI_RESET_FOLDERS];
     size_t reset_folder_count;
+    /* Reset was pressed and waits for the player's own work to end: its button waits too. */
+    bool reset_waiting;
+    /* What a cancelled build that is still ending makes the player wait for, or NULL: Reset and
+       Clear shared library cache are off while it is set (#5921). */
+    const char *build_stopping;
     int font_own_count;
     const char *font_disc_title;    /* the selected added disc, or NULL */
     bool font_details;
@@ -1558,6 +1570,8 @@ enum {
     PLAYER_UI_ID_REMOVE_CONFIRM = 0x4402u,
     PLAYER_UI_ID_REMOVE_SAVES = 0x4403u,
     PLAYER_UI_ID_REMOVE_DISC_COPY = 0x4404u,
+    PLAYER_UI_ID_REMOVE_NO_BACKUP_BACK = 0x4405u,    /* the question when the saves could not be */
+    PLAYER_UI_ID_REMOVE_NO_BACKUP_DELETE = 0x4406u,  /* backed up (#5807) */
     PLAYER_UI_ID_STOP_KEEP = 0x4411u,
     PLAYER_UI_ID_STOP_CONFIRM = 0x4412u,
     PLAYER_UI_ID_LEAVE_CANCEL = 0x4413u,
@@ -1577,6 +1591,7 @@ enum {
     PLAYER_UI_ID_SAVES_NEWER = 0x4428u,
     PLAYER_UI_ID_SAVES_BRING_IN = 0x4429u,
     PLAYER_UI_ID_SAVES_RESTORE_BASE = 0x4430u,      /* + the backup's row */
+    PLAYER_UI_ID_SAVES_ASIDE_BASE = 0x4438u,        /* + the refused save's row */
     PLAYER_UI_ID_STEAM_ADD = 0x4441u,
     PLAYER_UI_ID_STEAM_BACK = 0x4442u,
     PLAYER_UI_ID_STEAM_ACCOUNT_BASE = 0x4450u,      /* + the account's row, up to 16 */
@@ -1888,6 +1903,7 @@ PlayerUiAction player_ui_screen_build(NkUi *ui, const PlayerUiBuildModel *model)
 /* What a confirmed removal also deletes, in PLAYER_UI_ACTION_REMOVE_CONFIRM's .primary. */
 #define PLAYER_UI_REMOVE_ALSO_SAVES 1u
 #define PLAYER_UI_REMOVE_ALSO_DISC_COPY 2u
+#define PLAYER_UI_REMOVE_WITHOUT_BACKUP 4u   /* only from the question about it (#5807) */
 typedef struct {
     const char *label;          /* "Built package" */
     uint64_t bytes;
@@ -1906,12 +1922,22 @@ typedef struct {
     bool has_disc_copy;
     uint64_t disc_copy_bytes;
     bool delete_disc_copy;      /* that box; off until the user ticks it */
+    /* A worker still adds up the sizes: "Measuring" stands in for each (#5531). */
+    bool measuring;
+    /* The removal runs: the card says so, with what it does now, and nothing on it works. */
+    bool removing;
+    const char *progress;
     /* Another image in the library has this disc ID and uses its folders and
        saves: only the record goes, and the dialog says so. */
     bool files_shared;
     const char *imported_discs[2];
     /* Which image leaves when another has its disc ID (#4415), else NULL. */
     const char *image_label;
+    /* What Remove waits for, or NULL: the button is off while it is set. */
+    const char *wait;
+    /* Why the saves could not be backed up: the screen is then the question whether to delete
+       them anyway (#5807). NULL: the dialog itself. */
+    const char *no_backup;
     float logical_width;
     float logical_height;
 } PlayerUiRemoveModel;
@@ -1976,7 +2002,8 @@ typedef enum {
     PLAYER_UI_SAVES_ASK_RESTORE,    /* Restore the backup in row ask_row? */
     PLAYER_UI_SAVES_ASK_REPLACE,    /* Replace the save named ask_name? */
     PLAYER_UI_SAVES_ASK_BRING_IN,   /* Bring in the older player's save? */
-    PLAYER_UI_SAVES_ASK_OTHER_NAME  /* Add the save ask_name, whose name is not this game's? */
+    PLAYER_UI_SAVES_ASK_OTHER_NAME, /* Add the save ask_name, whose name is not this game's? */
+    PLAYER_UI_SAVES_ASK_ASIDE       /* Set the refused save ask_name aside? (#4850) */
 } PlayerUiSavesAsk;
 
 /* On a READY shared stick the card lists the game's saves there, a few at a time. */
@@ -1987,7 +2014,9 @@ typedef struct {
     size_t title_index;
     NkHostKind host;
     bool has_saves;             /* false: Back up saves is off */
+    bool saves_unsure;          /* without saves: some there may be this game's all the same */
     uint64_t saves_bytes;
+    bool saves_part_unread;     /* some saves could not be read: no size and no "no saves" */
     const PlayerUiSavesRow *rows;   /* this page of backups, newest first */
     size_t row_count;           /* up to PLAYER_UI_SAVES_ROW_CAP */
     size_t first_row;           /* the page's first backup, from 0 (the newest) */
@@ -1996,7 +2025,7 @@ typedef struct {
                                    0 lists all of total */
     PlayerUiSavesAsk ask;
     size_t ask_row;             /* the row Restore asks about, on this page */
-    const char *ask_name;       /* the save Add a save would replace */
+    const char *ask_name;       /* the save Add a save would replace, or Set aside would move */
     const char *bring_in_name;  /* the next legacy save offered, or NULL */
     const char *bring_in_question; /* the question with the save's date (#4585), or NULL */
     const char *bring_in_note;  /* where the offered save will go */
@@ -2005,8 +2034,13 @@ typedef struct {
                                    each ("PSP/SAVEDATA/ULUS10001DATA00 · 120 KB"), or NULL */
     size_t unit_count;          /* lines in units, up to PLAYER_UI_SAVES_UNIT_CAP */
     size_t units_more;          /* the game's saves there not listed */
-    const char *units_note;     /* how many saves there belong to no game, or NULL */
-    const char *const *kept;    /* the game's kept copies from the first move, relative to the
+    const char *units_note;     /* how many saves there belong to no known game, and what was
+                                   left out, or NULL */
+    const char *const *refused; /* the saves the last run could not use (#4850), by folder name,
+                                   each with Set this save aside, or NULL */
+    size_t refused_count;       /* names in refused, up to PLAYER_UI_SAVES_UNIT_CAP */
+    size_t refused_more;        /* the refused saves not listed */
+    const char *const *kept;    /* the game's kept copies, relative to the
                                    saves folder ("Kept copies/ULUS10001/PSP/SAVEDATA/X"), or NULL */
     size_t kept_count;          /* lines in kept, up to PLAYER_UI_SAVES_UNIT_CAP */
     size_t kept_more;           /* the game's kept copies not listed */
@@ -2014,6 +2048,8 @@ typedef struct {
     const char *status;         /* what the last action did, or NULL */
     PlayerUiNoteKind status_kind;
     const char *blocked;        /* why the saves can't change now, or NULL */
+    bool unusable;              /* the saves can't be used at all, and units_problem says why:
+                                   every button that reads or changes them is off */
     float logical_width;
     float logical_height;
 } PlayerUiSavesModel;
@@ -2275,6 +2311,9 @@ void player_ui_nk_destroy(PlayerUiNk *player);
 /* Clear decoded cached box art thumbnails when Refresh cover art empties the cache. */
 void player_ui_nk_invalidate_cover_art(PlayerUiNk *player);
 /* True while the disc-art worker may still hold a cached cover file open. */
+/* Whether a worker of the launcher's screens (a game's pictures, its music clip, the package
+   inbox) reads files now, which can be in the user data. */
+bool player_ui_nk_reading_files(const PlayerUiNk *player);
 bool player_ui_nk_cover_art_reading(const PlayerUiNk *player);
 bool player_ui_nk_view_active(const PlayerUiNk *player, const PlayerApp *app);
 /* How long the host's loop may wait for input, at most idle_ms, before it
@@ -2405,6 +2444,13 @@ void player_ui_nk_note_window_focus(PlayerUiNk *player, bool focused);
    whether a game is starting or running, and the window's focus (#2207). */
 void player_ui_nk_update_music(PlayerUiNk *player, PlayerApp *app);
 void player_ui_nk_update_inbox(PlayerUiNk *player, const PlayerApp *app);
+/* Once per loop: looks for saves an older Nakagawa wrote after the move on a worker, once the
+   window has shown a frame, and keeps what it found (#5919). The worker only reads. */
+void player_ui_nk_update_older_saves(PlayerUiNk *player, PlayerApp *app);
+/* Stops that worker and waits for it, one file block at most: called before anything that
+   writes or moves saves, starts a game, or closes. A later loop looks again from the start.
+   NULL player is a no-op. */
+void player_ui_nk_stop_older_saves(PlayerUiNk *player);
 /* True when neither the launcher music, an open game page's clip nor the UI sounds
    hold an audio stream and no worker is decoding a track or clip: a game may start.
    True for a NULL player. */
@@ -2424,6 +2470,9 @@ void player_ui_nk_request_present(PlayerUiNk *player);
 /* Whether the player can see the window the next frames are drawn in (not minimised, hidden
    or covered), for what counts as seen (player_ui_title_offer_seen). Seen until set. */
 void player_ui_nk_set_window_seen(PlayerUiNk *player, bool seen);
+/* A confirmed Remove from library is over, done or refused (#5531): its card and the title page
+   close, and the library focuses the tile at the game's place. */
+void player_ui_nk_removal_ended(PlayerUiNk *player);
 /* Whether the last frame player_ui_nk_render finished was presented; false when it showed
    the same as the frame already in the window and was not drawn again. */
 bool player_ui_nk_last_presented(const PlayerUiNk *player);

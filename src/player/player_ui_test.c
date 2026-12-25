@@ -1707,6 +1707,15 @@ void player_ui_test_prepare_app(PlayerUiTest *t, PlayerApp *app) {
             }
         }
     }
+    {
+        /* A save of the first game that its last run could not use, in its own folder (#4850). */
+        const char *refused = t->mode ? getenv("NK_UI_TEST_REFUSED_SAVE") : NULL;
+        if (refused && refused[0] && app->game_count > 0) {
+            PlayerRefusedSave *save = &app->refused_saves[app->refused_save_count++];
+            snprintf(save->disc_id, sizeof(save->disc_id), "%s", app->games[0].disc_id);
+            snprintf(save->name, sizeof(save->name), "%s", refused);
+        }
+    }
     if (t->fake_game_running) {
         /* "1": some game runs. A disc ID names the running game, whose window
            is up; "starting:<disc ID>" is that game before its window opens. */
@@ -2978,6 +2987,16 @@ void player_ui_test_delay_package_status_worker(bool (*closing)(void *user)) {
     }
 }
 
+void player_ui_test_delay_storage_worker(SDL_AtomicInt *cancel) {
+    const char *delay_text = getenv("NK_UI_TEST_STORAGE_WORKER_DELAY_MS");
+    if (!delay_text || !delay_text[0]) return;
+    unsigned long delay = strtoul(delay_text, NULL, 10);
+    for (unsigned long waited = 0; waited < delay && !SDL_GetAtomicInt(cancel); waited += 10u)
+        SDL_Delay(10);
+    printf("[PLAYER_UI_TEST] storage_measure ended cancelled=%d\n", SDL_GetAtomicInt(cancel));
+    fflush(stdout);
+}
+
 void player_ui_test_package_gate_wait(const GameRecord *game) {
     if (s_ui_test_package_gate && strcmp(s_ui_test_package_gate_disc, game->disc_id) == 0) {
         SDL_WaitSemaphore(s_ui_test_package_gate);
@@ -3219,6 +3238,13 @@ void player_ui_test_hold_disc_check(void) {
         return;
     }
     if (hold && hold[0]) SDL_Delay((Uint32)strtoul(hold, NULL, 10));
+}
+
+void player_ui_test_hold_removal(SDL_AtomicInt *stop) {
+    const char *hold = getenv("NK_UI_TEST_REMOVE_HOLD_MS");
+    if (!hold || !hold[0]) return;
+    const uint64_t end = SDL_GetTicks() + strtoul(hold, NULL, 10);
+    while (SDL_GetTicks() < end && !SDL_GetAtomicInt(stop)) SDL_Delay(1u);
 }
 
 /* NK_UI_TEST_SCREENSHOT_DELAY_MS waits before --screenshot draws its frame, so a test can

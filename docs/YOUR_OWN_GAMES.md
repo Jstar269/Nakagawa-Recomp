@@ -250,13 +250,19 @@ adds that image as if you had picked it. The folder the `EBOOT.PBP` is in comes 
 (`<key>.ms0`): the program runs from `ms0:/PSP/GAME/<folder>/` on the launch's Memory Stick, so it finds its files.
 Desktop packages normally use the [shared Memory Stick](SETUP.md#your-saves-the-shared-memory-stick).
 On that stick, Nakagawa refuses to start if the same `PSP/GAME` folder is identified as another program's or
-its ownership check fails. The player can copy in missing files from the sidecar on a start.
+its ownership check fails; the details name the folder and, when its `EBOOT.PBP` gives a title, the program that
+has it. The player can copy in missing files from the sidecar on a start.
 If a release changes only files beside the program, first back up the original program folder and its saves.
 Then copy the changed files into the program folder and pick its `EBOOT.PBP` again. The next start can replace
 files it seeded that the program left unchanged, while keeping the files the program changed or wrote.
 A release whose program changed is another title, with its own key and
-its own library entry. On a shared stick, an existing program can still own the same folder name. A program added
-before its folder came along stops with a message asking you to pick it again.
+its own library entry. Picked from the same folder as the version before, it takes over that version's `PSP/GAME`
+folder the same way: files Nakagawa put there are replaced, and what the program wrote stays. While both versions are
+in the library, that folder is shared by both: removing one of them with its saves leaves it, and so does restoring a
+backup. A program picked from another folder is another program, even if its `PSP/GAME` folder would have the same
+name. A program added
+before its folder came along stops with a message asking you to pick it again. Until then Nakagawa can't tell which
+folder on the Memory Stick is its own, so removing other homebrew with its saves leaves those folders there.
 Keep each program in its own folder, as `PSP/GAME/<folder>/` on a PSP's Memory Stick has it, and named
 `EBOOT.PBP` in capitals, the one name a PSP starts a program from; a package with another name is refused with
 a message saying so. The key is made from the program and its title, so the same homebrew is
@@ -264,8 +270,7 @@ the same game wherever you add it from, and the library shows it as **Beta / uno
 one folder: the same `EBOOT.PBP` picked in a second folder stops with a message naming the first folder,
 when it is known, and what clears the stop, which is removing the title with **Also delete the decrypted files and disc copy**
 ticked or, once the title has left the library, **Delete kept copy** on the message. Either way the files the
-program wrote on its Memory Stick stay; files an earlier start put there then count as the program's own and
-are kept, also when a later release changes them. Two different
+program wrote on its Memory Stick stay. Two different
 programs can, very rarely, get the same key: the second is then refused by name, and nothing of the first
 is replaced. Homebrew is
 **Experimental**: nobody has checked a program unless [`COMPATIBILITY.md`](COMPATIBILITY.md#homebrew-limits)

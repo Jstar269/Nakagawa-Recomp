@@ -2495,7 +2495,8 @@ int data_archive_guest_path_allowed(const char *guest_path) {
  * (SAVES_CLAIMS_NEWER, SAVES_CLAIMS_DAMAGED), or one that cannot be read (SAVES_CLAIMS_IO), is
  * never replaced: the run records nothing more. A name the record cannot hold is left out
  * (SAVES_CLAIMS_NAME_REFUSED, SAVES_CLAIMS_FULL). A write that fails (SAVES_CLAIMS_WRITE_FAILED,
- * with the error number) is tried again with the next new name. */
+ * with the error number) is tried again with the game's next save and the next Memory Stick file
+ * it opens for writing, whatever their names, until the record is written (#5945). */
 #ifdef __3DS__
 /* The Lite 3DS build (mk/lite_3ds.mk) links neither the claims record
  * (src/core/nk_memstick_layout.c) nor the file platform it needs, and nothing there sets
@@ -2542,6 +2543,7 @@ static int s_claims_state;        /* 0 not read yet, 1 recording, -1 off for thi
 static char *s_claims_path;
 static NkMemstickClaims s_claims;
 static unsigned s_claims_noted;
+static bool s_claims_unwritten;   /* a write failed: s_claims holds names the file lacks */
 
 static void claims_note(unsigned bit, const char *text, int os_error) {
     if (s_claims_noted & bit) return;
@@ -2571,15 +2573,29 @@ static void claims_note_result(NkMemstickClaimsResult result, int os_error) {
                     "names as it may; a new one is not recorded", 0);
         break;
     default:
+        s_claims_unwritten = true;
         claims_note(CLAIMS_NOTE_WRITE, "SAVES_CLAIMS_WRITE_FAILED: the saves claims record "
                     "could not be written", os_error);
         break;
     }
 }
 
+/* Caller holds s_claims_lock. Write the record again after a write that failed. One that fails
+ * again is not noted again, and leaves the next call to try. */
+static void claims_retry_locked(void) {
+    int os_error = 0;
+    s_claims_unwritten = false;
+    NkMemstickClaimsResult result = nk_memstick_claims_write_file(s_claims_path, &s_claims, &os_error);
+    if (result == NK_MEMSTICK_CLAIMS_OK) return;
+    claims_note_result(result, os_error);
+    if (result == NK_MEMSTICK_CLAIMS_NEWER || result == NK_MEMSTICK_CLAIMS_DAMAGED)
+        s_claims_state = -1;
+}
+
 /* Caller holds s_claims_lock. Whether this run records names, reading the record the first
- * time. */
+ * time and writing one that an earlier write could not. */
 static int claims_ready_locked(void) {
+    if (s_claims_state > 0 && s_claims_unwritten) claims_retry_locked();
     if (s_claims_state) return s_claims_state > 0;
     s_claims_state = -1;
     char *env = NULL, disc_id[NK_MEMSTICK_CLAIMS_NAME_MAX_BYTES + 1u];
@@ -2693,6 +2709,7 @@ void sr_hle_test_saves_claims_reset(void) {
     s_claims_path = NULL;
     s_claims_state = 0;
     s_claims_noted = 0u;
+    s_claims_unwritten = false;
     atomic_flag_clear_explicit(&s_claims_lock, memory_order_release);
 }
 #endif /* __3DS__ */
@@ -2797,8 +2814,40 @@ static uint32_t io_open_trunc_boundary(const char *path) {
     return 0x80010086u;
 }
 
-/* Whether the directory that would hold host file hp exists. */
-static int io_host_parent_dir_exists(const char *hp) {
+/* Whether nothing answers to Memory Stick path `path` (hp, its joined host path), and whether the
+ * directory that would hold it exists. The POSIX backend asks its contained walk, so that both
+ * agree with the open about letter case. */
+#ifdef SR_CD_BACKEND_POSIX_AT
+static int io_memstick_path_missing(const char *path, const char *hp) {
+    (void)hp;
+    char rel[SR_CD_REL_MAX], spelled[SR_CD_REL_MAX];
+    sr_cd_root root;
+    if (ms0_posix_guest_relpath(path, rel, sizeof(rel)) != SR_CD_OK ||
+        ms0_posix_root_open(&root) != SR_CD_OK) return 0;
+    const sr_cd_status st = sr_cd_spell(&root, rel, spelled);
+    sr_cd_root_close(&root);
+    return st == SR_CD_NOT_FOUND;
+}
+
+static int io_memstick_parent_exists(const char *path, const char *hp) {
+    (void)hp;
+    char rel[SR_CD_REL_MAX], parent[SR_CD_REL_MAX], leaf[SR_CD_NAME_MAX];
+    sr_cd_root root;
+    if (ms0_posix_guest_relpath(path, rel, sizeof(rel)) != SR_CD_OK ||
+        !sr_cd_rel_split(rel, parent, sizeof(parent), leaf, sizeof(leaf)) ||
+        ms0_posix_root_open(&root) != SR_CD_OK) return 0;
+    const int exists = !parent[0] || sr_cd_dir_is_contained(&root, parent) == SR_CD_OK;
+    sr_cd_root_close(&root);
+    return exists;
+}
+#else
+static int io_memstick_path_missing(const char *path, const char *hp) {
+    (void)path;
+    return nk_platform_path_missing(hp);
+}
+
+static int io_memstick_parent_exists(const char *path, const char *hp) {
+    (void)path;
     char parent[1024];
     size_t len = strlen(hp);
     if (len >= sizeof(parent)) return 0;
@@ -2810,6 +2859,7 @@ static int io_host_parent_dir_exists(const char *hp) {
     *cut = '\0';
     return nk_platform_dir_exists(parent);
 }
+#endif
 
 #ifdef SR_HLE_THREAD_SELFTEST
 /* Test-only seam: runs once between sceIoOpen's failed first try on a Memory Stick file and what
@@ -2943,9 +2993,10 @@ static uint32_t h_io_open_path_stock(const char *path, uint32_t flags, int force
                                      creating ? MS0_OPEN_BY_MODE : MS0_OPEN_EXISTING;
         int exclusive_found = 0;
         /* A create that makes a new Memory Stick file goes into the saves claims record once
-         * the open succeeds; opening a file that exists adds nothing. */
-        const int claims_new_file = memstick_device && creating && hp && claims_active() &&
-                                    nk_platform_path_missing(hp);
+         * the open succeeds; opening a file that exists adds nothing, but claims_active then
+         * writes a record that could not be written before. */
+        const int claims_on = memstick_device && (writing || creating) && hp && claims_active();
+        const int claims_new_file = claims_on && creating && io_memstick_path_missing(path, hp);
 #ifdef _WIN32
         FILE *fp = hp ? ms0_fopen_existence_utf8(hp, mode, existence) : NULL;
         if (!fp) io_open_missed();
@@ -2989,7 +3040,7 @@ static uint32_t h_io_open_path_stock(const char *path, uint32_t flags, int force
 #else
             const int missing = !found && hp && open_status == SR_CD_NOT_FOUND;
 #endif
-            const int parent_exists = missing && io_host_parent_dir_exists(hp);
+            const int parent_exists = missing && io_memstick_parent_exists(path, hp);
             free(hp);
             memset(&s_fds[slot], 0, sizeof(s_fds[slot]));
             if (answer == ANSWER_EXCLUSIVE) {

@@ -364,16 +364,8 @@ static bool launch_resolve_loose_content_roots(
     return true;
 }
 
-/* Confirm a directory exists and can actually be written to.
- *
- * nk_platform_dir_exists answers a different question: a directory under
- * Program Files or /usr/lib exists and is still unwritable for the user the
- * runtime runs as. Save data that silently fails to persist is worse than a
- * launch that reports it has nowhere to write, so this probes for real. */
-static bool ensure_writable_dir(const char *path) {
-    if (!path || !*path) return false;
-    if (!nk_platform_dir_exists(path) && !nk_platform_mkdir_p(path)) return false;
-
+/* Whether a file can be made in the folder `path`: one is made and removed again. */
+static bool dir_takes_a_file(const char *path) {
     char probe[NK_MAX_PATH * 2];
     int w = snprintf(probe, sizeof(probe), "%s%c.nk_write_probe", path, nk_platform_path_separator());
     if (w <= 0 || (size_t)w >= sizeof(probe)) return false;
@@ -387,6 +379,18 @@ static bool ensure_writable_dir(const char *path) {
     fclose(f);
     nk_remove_utf8(probe);
     return true;
+}
+
+/* Confirm a directory exists and can actually be written to.
+ *
+ * nk_platform_dir_exists answers a different question: a directory under
+ * Program Files or /usr/lib exists and is still unwritable for the user the
+ * runtime runs as. Save data that silently fails to persist is worse than a
+ * launch that reports it has nowhere to write, so this probes for real. */
+static bool ensure_writable_dir(const char *path) {
+    if (!path || !*path) return false;
+    if (!nk_platform_dir_exists(path) && !nk_platform_mkdir_p(path)) return false;
+    return dir_takes_a_file(path);
 }
 
 /* One rule for every Memory Stick candidate: the directory is created or found
@@ -1552,6 +1556,14 @@ static int s_test_title_holds_lock = -1;
 void nk_launch_test_set_title_holds_lock(int holds) {
     s_test_title_holds_lock = holds;
 }
+
+static void (*s_test_before_second_look)(void *ctx) = NULL;
+static void *s_test_before_second_look_ctx = NULL;
+
+void nk_launch_test_set_before_second_look(void (*fn)(void *ctx), void *ctx) {
+    s_test_before_second_look = fn;
+    s_test_before_second_look_ctx = ctx;
+}
 #endif
 
 #if defined(NK_PLAYER_STATE_TEST_SEAMS)
@@ -2103,8 +2115,8 @@ static bool launch_stick_slot_portable(const char *slot) {
     return true;
 }
 
-/* The old per-game folders the library and the catalog name, and the homebrew programs whose
-   seed record owns a PSP/GAME folder in them. The stock planner adds every stock-form folder
+/* The old per-game folders the library and the catalog name, and the homebrew programs that
+   own a PSP/GAME folder in them. The stock planner adds every stock-form folder
    on disk besides. */
 typedef struct {
     NkMemstickPlanInput inputs[NK_MEMSTICK_LAYOUT_MAX_SOURCES - 1u];
@@ -2141,8 +2153,10 @@ static void launch_stick_add_game(LaunchStickInventory *inventory, const NkMemst
             inventory->overflow = true;
             return;
         }
-        if (!launch_join_path(paths->saves, slot, old, sizeof(old)) ||
-            nk_pbp_homebrew_stick_owner(iso, folder, old) != NK_PBP_HB_STICK_SEEDED) continue;
+        if (!launch_join_path(paths->saves, slot, old, sizeof(old))) continue;
+        /* SAME_PROGRAM: also a program that changed its own EBOOT.PBP there. */
+        NkPbpHomebrewStickOwner owned = nk_pbp_homebrew_stick_owner(iso, folder, old);
+        if (owned != NK_PBP_HB_STICK_SEEDED && owned != NK_PBP_HB_STICK_SAME_PROGRAM) continue;
         size_t k = inventory->owner_count++;
         snprintf(inventory->owner_names[k], sizeof(inventory->owner_names[k]), "%s", folder);
         inventory->owners[k] = (NkMemstickHomebrewOwner){slot, inventory->owner_names[k]};
@@ -2326,6 +2340,35 @@ static const char *launch_stick_copy_code(NkMemstickCollisionResult result) {
     }
 }
 
+/* Look at the old folders again after the copy's first check refused them. UNREADABLE: one can't be
+   read. That says nothing about its saves, and a new plan would be refused for it too, so what is
+   already copied stays. COPIED: they are as planned after all, and one was only held for a moment.
+   CHANGING: the copy has to start again. */
+static NkMemstickCollisionResult launch_stick_look_again(const NkMemstickPaths *paths) {
+#if defined(NK_SAVES_TEST_SEAMS)
+    if (s_test_before_second_look) s_test_before_second_look(s_test_before_second_look_ctx);
+#endif
+    NkMemstickSavePlan frozen, now;
+    if (nk_memstick_savedata_move_rescan(paths->saves, &frozen, &now) !=
+        NK_MEMSTICK_COLLISION_COPIED) return NK_MEMSTICK_COLLISION_SOURCE_CHANGING;
+    NkMemstickCollisionResult result = frozen.source_count == now.source_count
+        ? NK_MEMSTICK_COLLISION_COPIED : NK_MEMSTICK_COLLISION_SOURCE_CHANGING;
+    for (size_t i = 0; i < now.source_count; ++i) {
+        const NkMemstickPlanSource *source = &now.sources[i];
+        if (source->status == NK_MEMSTICK_PLAN_SOURCE_UNREADABLE) {
+            result = NK_MEMSTICK_COLLISION_SOURCE_UNREADABLE;
+            break;
+        }
+        const NkMemstickPlanSource *planned = launch_stick_source(&frozen, source->slot);
+        if (!planned || planned->status != source->status ||
+            !launch_stick_slot_units_same(&frozen, &now, source->slot))
+            result = NK_MEMSTICK_COLLISION_SOURCE_CHANGING;
+    }
+    nk_memstick_save_plan_free(&now);
+    nk_memstick_save_plan_free(&frozen);
+    return result;
+}
+
 /* A refusal of the frozen plan's copy because old folders changed or cannot be read: it names
    them, for the card that offers to start without them. */
 static NkMemstickSharedResult launch_stick_copy_refused(NkLaunchSession *session,
@@ -2364,8 +2407,12 @@ static NkMemstickSharedResult launch_stick_copy(NkLaunchSession *session,
         if (result == NK_MEMSTICK_COLLISION_SOURCE_CHANGING ||
             result == NK_MEMSTICK_COLLISION_SOURCE_UNREADABLE) {
             if (first && restart) {
-                *restart = true;
-                return NK_MEMSTICK_SHARED_REFUSED;
+                result = launch_stick_look_again(paths);
+                if (result == NK_MEMSTICK_COLLISION_COPIED) continue;
+                if (result == NK_MEMSTICK_COLLISION_SOURCE_CHANGING) {
+                    *restart = true;
+                    return NK_MEMSTICK_SHARED_REFUSED;
+                }
             }
             return launch_stick_copy_refused(session, paths, launch_stick_copy_code(result));
         }
@@ -2425,8 +2472,8 @@ static void launch_stick_report_kept(NkLaunchSession *session, const NkMemstickP
     size_t used = 0u;
     for (size_t i = 0; i < count; ++i) {
         size_t room = sizeof(session->stick_kept) - used;
-        int n = snprintf(session->stick_kept + used, room, "%s%s\t%s\t%s", used ? "\n" : "",
-                         kept[i].path, kept[i].stick_slot, kept[i].kept_slot);
+        int n = snprintf(session->stick_kept + used, room, "%s%s\t%s\t%s\t%s", used ? "\n" : "",
+                         kept[i].path, kept[i].stick_slot, kept[i].kept_slot, kept[i].store_slot);
         if (n < 0 || (size_t)n >= room) {
             session->stick_kept[used] = '\0';
             break;
@@ -2482,6 +2529,17 @@ static void launch_stick_keep_codes(char *text) {
     }
     if (!keep) snprintf(text, 32u, "SAVES_NOT_MOVED");
     else text[keep] = '\0';
+}
+
+/* The write test of every other save folder (ensure_writable_dir) for the READY stick, whose
+   folders are never made here: the stick itself and, once a game has saved, its PSP/SAVEDATA.
+   The caller holds the stick lock, so no game sees the test's file. */
+static bool launch_stick_writable(const NkMemstickPaths *paths) {
+    char savedata[NK_MAX_PATH + 16];
+    const char sep = nk_platform_path_separator();
+    snprintf(savedata, sizeof(savedata), "%s%cPSP%cSAVEDATA", paths->stick, sep, sep);
+    return dir_takes_a_file(paths->stick) &&
+           (!nk_platform_dir_exists(savedata) || dir_takes_a_file(savedata));
 }
 
 /* Take the stick lock with no wait, then make the shared stick READY: open or resume the first
@@ -2543,6 +2601,12 @@ static bool launch_stick_acquire(NkLaunchSession *session, const NkMemstickPaths
     }
     if (ready != NK_MEMSTICK_SHARED_READY) {
         launch_stick_keep_codes(session->last_error);
+        return false;
+    }
+    /* A stick that takes no file (restored from a backup as somebody else's, for example) is
+       refused here: the game would run and lose its saves. */
+    if (!launch_stick_writable(paths)) {
+        snprintf(session->last_error, sizeof(session->last_error), "SAVES_STICK_NOT_WRITABLE");
         return false;
     }
     if (first_move) launch_stick_report_kept(session, paths);
@@ -2770,12 +2834,21 @@ static NkResult launch_start_child(NkLaunchSession *session) {
             return NK_ERROR_FILE_NOT_FOUND;
         }
         if (view == NK_PBP_HB_VIEW_FOUND && session->shared_stick_lock.held) {
-            /* A PSP/GAME folder of that name that another program owns is never seeded over. */
+            /* A PSP/GAME folder of that name that another program owns is never seeded over;
+               another version from the same place takes it over. */
             NkPbpHomebrewStickOwner owned = nk_pbp_homebrew_stick_owner(
                 session->iso_path, homebrew_folder, session->memstick_root);
             if (owned == NK_PBP_HB_STICK_OTHER_PROGRAM || owned == NK_PBP_HB_STICK_UNREADABLE) {
+                char occupant[NK_MAX_TITLE_LEN + NK_PBP_HOMEBREW_FOLDER_NAME_MAX + 16u];
+                /* What could not be read is not called another program's. */
+                if (owned == NK_PBP_HB_STICK_OTHER_PROGRAM) {
+                    nk_pbp_homebrew_stick_occupant(homebrew_folder, session->memstick_root,
+                                                   occupant, sizeof(occupant));
+                } else {
+                    snprintf(occupant, sizeof(occupant), "PSP/GAME/%s", homebrew_folder);
+                }
                 snprintf(session->last_error, sizeof(session->last_error),
-                         "HOMEBREW_FOLDER_TAKEN: PSP/GAME/%s", homebrew_folder);
+                         "HOMEBREW_FOLDER_TAKEN: %s", occupant);
                 return NK_ERROR_ALREADY_EXISTS;
             }
         }
