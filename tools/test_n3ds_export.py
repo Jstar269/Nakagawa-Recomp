@@ -665,7 +665,7 @@ class SdFolderTests(TemporaryFolderCase):
             _winapi.CreateJunction(str(elsewhere), str(link))  # type: ignore[attr-defined,unused-ignore]
             self.addCleanup(os.rmdir, link)
         else:
-            link.symlink_to(elsewhere, target_is_directory=True)
+            link.symlink_to(elsewhere / "kept")
         with self.refused("N3DS_EXPORT_FILE_IN_THE_WAY") as caught:
             n3ds_export.write_sd_folder(content, destination)
         self.assertIn(str(link), str(caught.exception))
