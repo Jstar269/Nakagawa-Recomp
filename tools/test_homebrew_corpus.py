@@ -848,6 +848,7 @@ class SmokeResultTests(unittest.TestCase):
               patch.object(homebrew_corpus, "load_corpus", return_value=corpus),
               patch.object(homebrew_corpus, "validate"),
               patch.object(homebrew_corpus, "host_problems", return_value=[]),
+              patch.object(homebrew_corpus, "_make_program", return_value="a-make"),
               patch.object(homebrew_corpus, "_run_stage", return_value=""),
               patch.object(homebrew_corpus, "_play", side_effect=[outcome])):
             status = homebrew_corpus.smoke([program["id"]], Path(tmp), Path(tmp) / "work", None)
@@ -884,12 +885,38 @@ class SmokeResultTests(unittest.TestCase):
                 if "boundary" in result:
                     self.assertIn(f"boundary={result['boundary']} issue={expected['issue']}", printed)
 
+    def test_a_smoke_uses_either_make_and_names_both_when_there_is_none(self) -> None:
+        """#6055: the check of the host and the build of the project's own tools ask for Make as the build of a
+        program does. Failing before: both knew only "make"."""
+        def problems(on_path: set[str]) -> list[str]:
+            with (patch.object(sys, "platform", "linux"),
+                  patch.object(homebrew_corpus, "linux_pidfds_available", return_value=True),
+                  patch.object(homebrew_corpus.shutil, "which",
+                               side_effect=lambda tool, path=None: tool if tool in on_path else None)):
+                return [problem for problem in homebrew_corpus.host_problems(Path("none")) if "on PATH" in problem]
+
+        for make in ("make", "mingw32-make"):
+            self.assertEqual(problems({make, "gcc"}), [], make)
+        self.assertEqual(problems(set()), ["mingw32-make or make on PATH", "gcc on PATH"])
+
+        found, stages = {"make": None, "mingw32-make": "somewhere/mingw32-make"}, []
+        with (tempfile.TemporaryDirectory(prefix="nk-corpus-tools-") as tmp, redirect_stdout(io.StringIO()),
+              patch.object(homebrew_corpus, "host_problems", return_value=[]),
+              patch.object(homebrew_corpus.shutil, "which",
+                           side_effect=lambda tool, path=None: found.get(tool, tool)),
+              patch.object(homebrew_corpus, "_run_stage", side_effect=lambda stage, argv, *_, **__: stages.append(argv)),
+              patch.object(homebrew_corpus, "smoke_program", return_value={
+                  "as_expected": True, "program": "gu-cube", "status": "PASS", "checks": {}})):
+            self.assertEqual(homebrew_corpus.smoke(["gu-cube"], Path(tmp), Path(tmp) / "work", None), 0)
+        self.assertEqual([argv[0] for argv in stages], ["somewhere/mingw32-make"])
+
     def test_one_program_s_fault_leaves_the_others_their_results(self) -> None:
         """An error of the smoke itself is a named failure, and it outranks a later BLOCKED."""
         blocked = homebrew_corpus.SmokeFailure("first_frame", "window-unavailable", "no window")
         printed = io.StringIO()
         with (tempfile.TemporaryDirectory(prefix="nk-corpus-fault-") as tmp, redirect_stdout(printed),
               patch.object(homebrew_corpus, "host_problems", return_value=[]),
+              patch.object(homebrew_corpus, "_make_program", return_value="a-make"),
               patch.object(homebrew_corpus, "_run_stage", return_value=""),
               patch.object(homebrew_corpus, "_play", side_effect=[ValueError("two images"), blocked])):
             work = Path(tmp) / "work"
@@ -1092,8 +1119,10 @@ else:
         self.assertIsNotNone(samples, "gu-cube smoke requires the locked PSPDEV installation")
         assert samples is not None
         pspdev = samples.parents[2]
-        for tool in ("make", "gcc"):
-            self.assertIsNotNone(shutil.which(tool), f"gu-cube smoke needs {tool} on PATH")
+        make = homebrew_corpus._find_make()
+        self.assertIsNotNone(make, "gu-cube smoke needs mingw32-make or make on PATH")
+        assert make is not None
+        self.assertIsNotNone(shutil.which("gcc"), "gu-cube smoke needs gcc on PATH")
         for tool in ("mksfoex", "pack-pbp"):
             self.assertTrue((pspdev / "bin" / tool).is_file(), f"PSPDEV is missing bin/{tool}")
         self.assertTrue(os.environ.get("DISPLAY") or os.environ.get("WAYLAND_DISPLAY"),
@@ -1144,7 +1173,7 @@ else:
 
             tools = root / "tools"
             self.run_phase("build native test entry points",
-                           ["make", "-j4", "CC=gcc", f"BUILD_ROOT={tools}", "player",
+                           [make, "-j4", "CC=gcc", f"BUILD_ROOT={tools}", "player",
                             "package-builder-test-bin", "player-state-test-bin"], stage_env, timeout=600)
             player = tools / "nakagawa_player"
             wrong_user = root / "wrong-profile"
