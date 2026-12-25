@@ -2021,17 +2021,12 @@ int data_loose_file_open(const char *key, FILE **file_out,
     return 0;
 }
 
-/* The folder at `key` in the primary data root, reached as a loose file is: a link below the root
- * is refused, never followed. `path_out` (malloc'd) and `fd_out` may be NULL and are set only for
- * SR_DATA_FOLDER_FOUND. On POSIX the descriptor is the folder that was checked, for the caller to
- * read and close; elsewhere it is -1. */
-int data_loose_folder_find(const char *key, char **path_out, int *fd_out) {
+/* The folder stored as `relative` below the primary data root; data_loose_folder_find's results. */
+static int data_loose_folder_find_at(const char *relative, char **path_out, int *fd_out) {
     static const char outside[] =
         "host_data: LOOSE_DATA_OUTSIDE_ROOT: a link leads a loose folder's path out of its data root; "
         "refused\n";
-    if (path_out) *path_out = NULL;
-    if (fd_out) *fd_out = -1;
-    char *path = data_loose_path_alloc(s_data_root_utf8, key ? key : "");
+    char *path = data_loose_path_alloc(s_data_root_utf8, relative);
     if (!path) return SR_DATA_FOLDER_REFUSED;
     int result = SR_DATA_FOLDER_FOUND;
 #ifdef _WIN32
@@ -2107,6 +2102,25 @@ int data_loose_folder_find(const char *key, char **path_out, int *fd_out) {
     if (result == SR_DATA_FOLDER_FOUND && path_out) *path_out = path;
     else free(path);
     return result;
+}
+
+/* The folder the guest calls `key` in the primary data root, reached as a loose file is: by its
+ * stored name first, then by the name itself (data_loose_stored_file_open), and a link below the
+ * root is refused, never followed. `path_out` (malloc'd) and `fd_out` may be NULL and are set only
+ * for SR_DATA_FOLDER_FOUND. On POSIX the descriptor is the folder that was checked, for the caller
+ * to read and close; elsewhere it is -1. */
+int data_loose_folder_find(const char *key, char **path_out, int *fd_out) {
+    if (path_out) *path_out = NULL;
+    if (fd_out) *fd_out = -1;
+    if (!key) key = "";
+    char *stored = NULL;
+    const int storable = sr_vfs_host_path_from_disc_alloc(key, &stored);
+    if (storable < 0) return SR_DATA_FOLDER_REFUSED;
+    int found = storable ? data_loose_folder_find_at(stored, path_out, fd_out) : SR_DATA_FOLDER_MISSING;
+    free(stored);
+    if (found == SR_DATA_FOLDER_MISSING && sr_vfs_has_plain_host_spelling(key))
+        found = data_loose_folder_find_at(key, path_out, fd_out);
+    return found;
 }
 
 /* 1 when the unpacked files or the archives have a folder at `path`, looked for where sceIoDopen

@@ -33670,6 +33670,104 @@ static int folder_test_link(const char *link, const char *target) {
 #endif
 }
 
+/* Setup stores a folder whose name is not plain ASCII under an escaped name, as it does a file
+ * (#3572). The calls that take a path find it by the disc's own name wherever sceIoDopen lists it,
+ * with the extracted-data index and beside an archive. */
+static void test_folder_names_outside_ascii(void) {
+#define FOLDER_NAMES "disc0:/PSP_GAME/USRDIR/names"
+    static const struct { const char *stored, *name; } folders[] = {
+        { "%C3%89", "\xC3\x89" },
+        { "%83%5C", "\x83\\" },
+        { "%83%41", "\x83" "A" },
+        /* Put there under its own name, not by setup: still found. */
+        { "\xC3\xB1", "\xC3\xB1" },
+    };
+    enum { FOLDERS = sizeof(folders) / sizeof(folders[0]) };
+    char scratch[MAX_PATH], base[MAX_PATH], path[MAX_PATH * 2], pack[MAX_PATH + 16], link[MAX_PATH + 32];
+    char *old_data = hle_archive_route_env_copy(getenv("SR_DATAROOT"));
+    char *old_loose = hle_archive_route_env_copy(getenv("SR_LOOSE_CONTENT_ROOTS"));
+    reset_fixture();
+    sr_hle_init();
+    sr_hle_test_register_iofilemgr();
+    s_umd_io_synthetic_enabled = 1;
+    expect(hle_scratch_root(scratch, sizeof scratch), "the folder-name fixture has a scratch root");
+    snprintf(base, sizeof base, "%s/folder_names_%lu", scratch, (unsigned long)getpid());
+    snprintf(pack, sizeof pack, "%s/pack.xb", base);
+    int made = 1;
+    for (size_t i = 0; i < FOLDERS; i++) {
+        snprintf(path, sizeof path, "%s/names/%s/sub", base, folders[i].stored);
+        made = nk_platform_mkdir_p(path) && made;
+        snprintf(path, sizeof path, "%s/names/%s/in.dat", base, folders[i].stored);
+        FILE *file = nk_fopen_utf8(path, "wb");
+        if (!file || fputs("in", file) < 0) made = 0;
+        if (file && fclose(file) != 0) made = 0;
+    }
+    expect(made, "the folder-name fixture was created");
+    hle_test_setenv("SR_DATAROOT", base);
+    hle_test_setenv("SR_LOOSE_CONTENT_ROOTS", NULL);
+    for (int archive = 0; archive < 2; archive++) {
+        static const uint8_t member[] = "member";
+        const HleXbEntry entry = { "names/member.dat", member, sizeof(member) - 1u };
+        if (archive) expect(hle_xb_write(pack, &entry, 1u), "an archive joins the fixture");
+        sr_hle_test_data_reset(0);
+        expect(sr_host_data_prepare() == SR_DATA_TEST_STATE_READY, "the folder-name root is READY");
+        for (size_t i = 0; i < FOLDERS; i++) {
+            char guest[128], inner[160];
+            snprintf(guest, sizeof guest, FOLDER_NAMES "/%s", folders[i].name);
+            snprintf(inner, sizeof inner, "%s/sub", guest);
+            expect(folder_test_stat_is_listed(guest, FOLDER_NAMES, folders[i].name),
+                   "sceIoGetstat finds a folder by the disc's own name, as sceIoDread lists it");
+            /* Only the archive route has a folder without a file in it: the index holds files. */
+            if (archive) expect(folder_test_stat_is_listed(inner, guest, "sub"),
+                                "and a folder inside it");
+            expect(folder_test_opens_as_file(guest), "such a folder opens as a disc folder does");
+            expect(folder_test_chdir_opens(FOLDER_NAMES, folders[i].name, "in.dat"),
+                   "sceIoChdir goes into it");
+            snprintf(inner, sizeof inner, "%s/in.dat", guest);
+            expect(ms_cell_path_call(MS_CELL_GETSTAT, inner, 0u) == 0u &&
+                       MEM_R32(MS_CELL_STAT) == 0x2124u, "a file in it stays a file");
+        }
+        /* No letter in it: a case-sensitive host would find it under its folded key. */
+        expect(ms_cell_path_call(MS_CELL_GETSTAT, FOLDER_NAMES "/%83%41", 0u) == 0x80010002u &&
+                   ms_cell_path_call(MS_CELL_GETSTAT, FOLDER_NAMES "/\xC3\x88", 0u) == 0x80010002u,
+               "the stored name is no second name of the folder, and a missing one is not found");
+    }
+    /* A link stored under an escaped name is refused, and is not looked for again under another. */
+    snprintf(path, sizeof path, "%s/names", base);
+    snprintf(link, sizeof link, "%s/names/%%C3%%8A", base);
+    if (folder_test_link(link, path)) {
+        expect(ms_cell_path_call(MS_CELL_GETSTAT, FOLDER_NAMES "/\xC3\x8A", 0u) == 0x80010005u &&
+                   hle_archive_route_dopen_result(FOLDER_NAMES "/\xC3\x8A") == 0x80010005u,
+               "a link under a stored name is refused in stat and listing");
+#ifdef _WIN32
+        rmdir(link);
+#else
+        unlink(link);
+#endif
+    } else {
+        fprintf(stderr, "SKIP: this host makes no folder link; the refused stored name was not run\n");
+    }
+    (void)nk_remove_utf8(pack);
+    for (size_t i = 0; i < FOLDERS; i++) {
+        static const char *const parts[] = { "/in.dat", "/sub", "" };
+        for (size_t part = 0; part < 3u; part++) {
+            snprintf(path, sizeof path, "%s/names/%s%s", base, folders[i].stored, parts[part]);
+            if (part == 0u) (void)nk_remove_utf8(path);
+            else (void)rmdir(path);
+        }
+    }
+    snprintf(path, sizeof path, "%s/names", base);
+    (void)rmdir(path);
+    (void)rmdir(base);
+    s_umd_io_synthetic_enabled = 0;
+    sr_hle_test_data_reset(0);
+    hle_archive_route_set_env("SR_DATAROOT", old_data);
+    hle_archive_route_set_env("SR_LOOSE_CONTENT_ROOTS", old_loose);
+    free(old_data);
+    free(old_loose);
+#undef FOLDER_NAMES
+}
+
 /* 2b-2. The calls that take a path answer alike for a folder on the disc, in the unpacked files, in
  *       an archive and on the Memory Stick (#5928). */
 static void test_folder_calls_agree_between_places(void) {
@@ -87946,6 +88044,7 @@ static int hle_selftest_main(int argc, char **argv) {
     test_direct_xb_many_members_skip_loose_walk();
     test_host_data_scan_scaling();
     test_loose_names_outside_ascii();
+    test_folder_names_outside_ascii();
     test_archive_mode_preserves_loose_routes();
     test_unprepared_route_lookup_fails_closed_without_building();
     test_slow_enumeration_completes_before_guest_start();

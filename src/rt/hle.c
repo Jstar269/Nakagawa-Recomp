@@ -3781,8 +3781,9 @@ uint32_t io_guest_path(uint32_t guest_addr, char *out, size_t capacity) {
     IoCwd *cwd = io_cwd_find(sched_current_uid(), 1);
     if (!cwd) return 0x8001000cu;
     size_t cwd_len = strlen(cwd->path), input_len = strlen(input);
-    int separator = cwd_len != 0u && cwd->path[cwd_len - 1u] != '/' &&
-                    cwd->path[cwd_len - 1u] != '\\';
+    /* sceIoChdir stores its path with '/' only (io_chdir_resolve), so a '\\' at its end is the
+     * second byte of a Shift-JIS pair in the folder's name and separates nothing. */
+    int separator = cwd_len != 0u && cwd->path[cwd_len - 1u] != '/';
     if (cwd_len + (size_t)separator + input_len + 1u > capacity)
         return 0x80010024u;
     memcpy(out, cwd->path, cwd_len);
