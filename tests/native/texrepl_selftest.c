@@ -78,10 +78,10 @@
 #endif
 /* The most the largest image may take to decode with every dynamic block the budget allows
  * (524,384 at one per 64 bytes). Its work is pinned exactly by the table count the cell checks; this
- * bound only catches a block grown dearer. Measured: 722 ms in the Windows build (-O2) and 2.05 s
- * under AddressSanitizer (-O1) in WSL, so a slow or loaded hosted runner (the coverage build, -j2)
- * stays well inside it. */
-#define NK_PNG_ALLOWED_SECONDS 5.0
+ * bound only catches a block grown many times dearer. Measured: 722 ms in the Windows build (-O2)
+ * and 2.05 s under AddressSanitizer (-O1) in WSL. It is wall-clock time, and a host full of other
+ * builds took 6.9 s for the same work (#3607), so the bound leaves room for that. */
+#define NK_PNG_ALLOWED_SECONDS 30.0
 #ifndef NK_INFLATE_COUNT_BUILDS
 #error "build with -DNK_INFLATE_COUNT_BUILDS (mk/selftests.mk texrepl-selftest): the work cells count code tables"
 #endif
