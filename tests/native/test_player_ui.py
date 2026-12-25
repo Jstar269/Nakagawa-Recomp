@@ -6886,7 +6886,8 @@ class NativePlayerUiTests(unittest.TestCase):
             "achievements-sign-in",
             ("WAIT_MS=100", "WAIT_LAID_OUT=5000", "KEY_RETURN", "WAIT_MS=100",
              "KEY_ESCAPE", "WAIT_MS=100", "FOCUS_LOST", "WAIT_MS=100", "FOCUS_GAINED",
-             "WAIT_MS=100", *(("KEY_DOWN", "WAIT_MS=100") * 2), "KEY_RETURN", "WAIT_MS=200"))
+             "WAIT_MS=100", *(("KEY_DOWN", "WAIT_MS=100") * 2),
+             "KEY_LEFT", "WAIT_MS=100", "KEY_RETURN", "WAIT_MS=200"))
         said = self.achievements_said(run)
         self.assertEqual(said, ["Sign in to connect."],
                          "nothing is sent, and no sign-in is even attempted")
@@ -7246,7 +7247,7 @@ class NativePlayerUiTests(unittest.TestCase):
                     self.assertEqual(run["unlock_queue"], saved)
 
     # The sign-in form filled in and sent, from the Achievements switch's card.
-    ACHIEVEMENTS_SIGN_IN = (
+    ACHIEVEMENTS_SIGN_IN_STEPS = (
         "KEY_LEFT", "WAIT_MS=100", "KEY_RETURN", "WAIT_VIEW=achievements_sign_in,5000",
         "WAIT_LAID_OUT=5000", "KEY_RETURN", "WAIT_MS=100", "TEXT=player_one", "KEY_RETURN",
         "WAIT_MS=100", "KEY_DOWN", "WAIT_MS=100", "KEY_RETURN", "WAIT_MS=100",
@@ -7264,7 +7265,7 @@ class NativePlayerUiTests(unittest.TestCase):
                     tempfile.TemporaryDirectory(prefix=".achievements-", dir=ROOT) as tmp:
                 (Path(tmp) / "login2.json").write_bytes(self.ACH_LOGIN_OK)
                 run = self.next_ui_run(
-                    "settings", (*self.achievements_switch_steps(), *self.ACHIEVEMENTS_SIGN_IN,
+                    "settings", (*self.achievements_switch_steps(), *self.ACHIEVEMENTS_SIGN_IN_STEPS,
                                  "WAIT_MS=1000", "GAME_EXIT=0", "WAIT_MS=300"),
                     library_titles=1, settings={"cheats": cheats},
                     library_first_disc_id="UCUS98701" if running == "UCUS98701" else "TEST00005",
@@ -7286,8 +7287,8 @@ class NativePlayerUiTests(unittest.TestCase):
         owner = hashlib.md5(b"Nakagawa Recomp unlock queue owner\nplayer_one").hexdigest()
         saved = (b"NKRAQ001" + struct.pack("<II", 2, 1) + owner.encode() +
                  hashlib.md5(sfo + eboot).hexdigest().encode() + struct.pack("<IQ", 7001, 1_700_000_000))
-        switch = ("WAIT_LAID_OUT=5000", f"MOUSE_ON={0x455C}", "WAIT_MS=60", "MOUSE_DOWN",
-                  "WAIT_MS=60", "MOUSE_UP", "WAIT_MS=300", "WAIT_LAID_OUT=5000")
+        # With the keys: on Windows the page is a row longer, and the switch can be scrolled out of sight.
+        switch = ("WAIT_LAID_OUT=5000", "KEY_RETURN", "WAIT_MS=300", "WAIT_LAID_OUT=5000")
         for slow, waits in ((1, ["30000", "0"]), (2, ["30000", "30000"])):
             with self.subTest(slow=slow), \
                     tempfile.TemporaryDirectory(prefix=".achievements-", dir=ROOT) as tmp:
@@ -7296,8 +7297,9 @@ class NativePlayerUiTests(unittest.TestCase):
                 disc = folder / "tennis.iso"
                 synthetic_art_iso(disc, include_picture=False, source_executable=eboot, param_sfo=sfo)
                 run = self.next_ui_run(
-                    "settings", (*self.achievements_switch_steps(), *self.ACHIEVEMENTS_SIGN_IN,
-                                 "WAIT_MS=1500", *switch,   # off
+                    "settings", (*self.achievements_switch_steps(), *self.ACHIEVEMENTS_SIGN_IN_STEPS,
+                                 "WAIT_MS=1500", *(("KEY_DOWN", "WAIT_MS=40") * (7 + len(self.DISCORD_ROW_FOCUS))),
+                                 *switch,   # off
                                  *switch, "KEY_LEFT", "WAIT_MS=100", "KEY_RETURN",   # on again
                                  "WAIT_VIEW=online_settings,10000", "WAIT_MS=2500"),
                     library_titles=1, library_first_disc_id="UCUS98701",
