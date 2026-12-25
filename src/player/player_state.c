@@ -1722,6 +1722,7 @@ void player_app_settings_init_default(PlayerSettings *settings) {
     settings->launcher_fullscreen = false;
     settings->vsync = true;
     settings->graphics_preset = PLAYER_PRESET_CUSTOM;
+    settings->performance_mode = false;
     settings->fps_cap = -1;
     settings->master_volume = 80;
     settings->reduce_motion_choice = PLAYER_SYSTEM_CHOICE_AUTO;
@@ -2453,6 +2454,12 @@ NkResult player_app_load_settings(PlayerApp *app, const char *file_path) {
         }
     }
 
+    NkJsonNode *performance_node = nk_json_obj_get(root, "performance_mode");
+    bool performance_val = false;
+    if (performance_node && nk_json_get_bool(performance_node, &performance_val)) {
+        app->settings.performance_mode = performance_val;
+    }
+
     NkJsonNode *fps_node = nk_json_obj_get(root, "fps_cap");
     int64_t fps_val = 0;
     if (fps_node && nk_json_get_int64(fps_node, &fps_val) && (fps_val == -1 || fps_val == 0)) {
@@ -2988,6 +2995,7 @@ NkResult player_app_save_settings(const PlayerApp *app, const char *file_path) {
             player_graphics_preset_row(player_app_graphics_preset(app));
         fprintf(f, "  \"graphics_preset\": \"%s\",\n", preset ? preset->word : "custom");
     }
+    fprintf(f, "  \"performance_mode\": %s,\n", app->settings.performance_mode ? "true" : "false");
     fprintf(f, "  \"fps_cap\": %d,\n", app->settings.fps_cap);
     fprintf(f, "  \"vsync\": %s,\n", app->settings.vsync ? "true" : "false");
     fprintf(f, "  \"fullscreen\": %s,\n", app->settings.fullscreen ? "true" : "false");
@@ -3225,6 +3233,12 @@ bool player_app_graphics_preset_note(const PlayerApp *app, char *out, size_t cap
     if (!out || cap == 0) return false;
     out[0] = '\0';
     if (!row) return false;
+    if (app->settings.performance_mode) {
+        int held = snprintf(out, cap, "%s", NK_UI_STR(SETTINGS_PRESET_HELD));
+        if (held > 0 && (size_t)held < cap) return true;
+        out[0] = '\0';
+        return false;
+    }
     if (row->part[PLAYER_PART_UPSCALE] == 1 &&
         app->fsr1_session_preset == player_app_graphics_preset(app) &&
         app->fsr1_session_refusal != NK_FSR1_REFUSAL_NONE) {
@@ -3248,6 +3262,24 @@ bool player_app_graphics_preset_note(const PlayerApp *app, char *out, size_t cap
         }
         const int n = snprintf(out, cap, format, row->label);
         if (n <= 0 || (size_t)n >= cap) {
+            out[0] = '\0';
+            return false;
+        }
+    }
+    /* The software renderer draws at 1x whatever was asked. */
+    if (app->scale_session_preset == player_app_graphics_preset(app) && app->render_path_known &&
+        app->render_path.fallback != NK_RENDER_FALLBACK_NONE && !app->render_path.gpu_ge) {
+        char detail[128];
+        size_t used = strlen(out);
+        int n = snprintf(detail, sizeof(detail), NK_UI_STR(SETTINGS_PRESET_SCALE_REFUSED),
+                         app->scale_session_asked);
+        if (n > 0 && (size_t)n < sizeof(detail)) {
+            n = used ? snprintf(out + used, cap - used, "\n\n%s", detail)
+                     : snprintf(out, cap, NK_UI_STR(SETTINGS_PRESET_TWIN_REFUSED), row->label, detail);
+        } else {
+            n = 0;
+        }
+        if (n <= 0 || (size_t)n >= cap - used) {
             out[0] = '\0';
             return false;
         }
@@ -3352,11 +3384,81 @@ void player_session_apply_graphics_preset(const PlayerSettings *settings, bool e
     const PlayerGraphicsPresetRow *row =
         settings ? player_graphics_preset_row(settings->graphics_preset) : NULL;
     if (!config || !enhanced || !row) return;
-    config->resolution_scale = row->resolution_scale;
+    config->resolution_scale = player_settings_enhanced_render_scale(settings);
     config->present_scaling = row->present_scaling;
     config->vsync = row->vsync;
     if (row->fullscreen >= 0) config->fullscreen = row->fullscreen != 0;
     /* The parts a row sets reach the session through player_play_resolve. */
+}
+
+PlayerPerformanceSaving player_performance_part_saving(int part) {
+    const PlayerEnhancedPartInfo *info = player_enhanced_part(part);
+    /* Ace's own parts are the player's: the page says that they can cost speed. */
+    if (!info || info->ace_only) return PLAYER_SPARES_NOTHING;
+    switch (part) {
+        case PLAYER_PART_TEXT:       /* draws only while the on-screen keyboard is up */
+        case PLAYER_PART_READOUT:    /* shows whether the mode helps */
+        case PLAYER_PART_NOTICE:     /* a few seconds at the start */
+        case PLAYER_PART_WIDE_SHAPE: /* a shape for Widescreen, which is held itself */
+        case PLAYER_PART_LOAD:       /* takes time away from loading */
+            return PLAYER_SPARES_NOTHING;
+        case PLAYER_PART_TWIN:
+        case PLAYER_PART_TEXPACK:
+        case PLAYER_PART_DEPTH:
+            return PLAYER_SPARES_GPU_MEMORY;
+        case PLAYER_PART_SAS:
+        case PLAYER_PART_PEAK:
+        case PLAYER_PART_TESS:
+        case PLAYER_PART_MIPS:
+        case PLAYER_PART_TEXSCALE:
+            return PLAYER_SPARES_CPU;
+        default:
+            return PLAYER_SPARES_GPU;
+    }
+}
+
+bool player_performance_part_names(PlayerPerformanceSaving saving, char *out, size_t cap) {
+    if (!out || cap == 0) return false;
+    out[0] = '\0';
+    int total = 0, done = 0;
+    size_t used = 0;
+    if (saving == PLAYER_SPARES_NOTHING) return false;
+    for (int p = 0; p < PLAYER_PART_COUNT; p++) total += player_performance_part_saving(p) == saving;
+    for (int p = 0; p < PLAYER_PART_COUNT; p++) {
+        if (player_performance_part_saving(p) != saving) continue;
+        const char *sep = done == 0 ? "" : done == total - 1 ? " and " : ", ";
+        int n = snprintf(out + used, cap - used, "%s%s", sep, player_enhanced_part(p)->name);
+        if (n <= 0 || (size_t)n >= cap - used) {
+            out[0] = '\0';
+            return false;
+        }
+        used += (size_t)n;
+        done++;
+    }
+    return total > 0;
+}
+
+bool player_settings_performance_holds_part(const PlayerSettings *settings, int part) {
+    return settings && settings->performance_mode &&
+           player_performance_part_saving(part) != PLAYER_SPARES_NOTHING;
+}
+
+int player_settings_render_scale(const PlayerSettings *settings) {
+    return !settings || settings->performance_mode ? 1 : settings->resolution_scale;
+}
+
+void player_app_toggle_performance_mode(PlayerApp *app) {
+    if (!app) return;
+    app->settings.performance_mode = !app->settings.performance_mode;
+    player_dev_log_add(app, "settings", "Performance mode %s",
+                       app->settings.performance_mode ? "on" : "off");
+    maybe_persist_settings(app);
+}
+
+void player_app_open_performance_page(PlayerApp *app) {
+    if (!app) return;
+    player_app_set_view(app, VIEW_SETTINGS);
+    app->performance_page = true;
 }
 
 int player_settings_library_part(const PlayerSettings *settings, int part) {
@@ -3755,8 +3857,9 @@ static bool player_system_choice_resolve(PlayerSystemChoice choice, bool system)
 }
 
 bool player_app_reduce_motion(const PlayerApp *app) {
-    return app && player_system_choice_resolve(app->settings.reduce_motion_choice,
-                                               app->system_reduced_motion);
+    return app && (app->settings.performance_mode ||
+                   player_system_choice_resolve(app->settings.reduce_motion_choice,
+                                                app->system_reduced_motion));
 }
 
 bool player_app_high_contrast_focus(const PlayerApp *app) {
@@ -3777,6 +3880,22 @@ const char *player_library_sort_label(PlayerLibrarySort sort) {
         case PLAYER_LIBRARY_SORT_ADDED: return "Recently added";
         default: return "Recently played";
     }
+}
+
+bool player_app_ui_sounds_on(const PlayerApp *app) {
+    return app && app->settings.ui_sounds && !app->settings.performance_mode;
+}
+
+bool player_app_launcher_music_on(const PlayerApp *app) {
+    return app && app->settings.launcher_music && !app->settings.performance_mode;
+}
+
+bool player_app_launcher_game_music_on(const PlayerApp *app) {
+    return app && app->settings.launcher_game_music && !app->settings.performance_mode;
+}
+
+bool player_app_cover_downloads_on(const PlayerApp *app) {
+    return app && app->settings.download_cover_art && !app->settings.performance_mode;
 }
 
 void player_app_toggle_ui_sounds(PlayerApp *app) {
@@ -4423,9 +4542,10 @@ const PlayerTitlePlay *player_settings_title_play(const PlayerSettings *settings
 }
 
 int player_settings_enhanced_render_scale(const PlayerSettings *settings) {
-    if (!settings) return 1;
-    const PlayerGraphicsPresetRow *row = player_graphics_preset_row(settings->graphics_preset);
-    return row ? row->resolution_scale : settings->resolution_scale;
+    const PlayerGraphicsPresetRow *row =
+        settings && !settings->performance_mode ? player_graphics_preset_row(settings->graphics_preset)
+                                                : NULL;
+    return row ? row->resolution_scale : player_settings_render_scale(settings);
 }
 
 int player_settings_title_render_scale(const PlayerSettings *settings, const char *disc_id, bool *own) {
@@ -4468,6 +4588,7 @@ void player_play_resolve(const PlayerSettings *settings, const char *disc_id,
         /* A game's own value, else the preset's where it sets the part, else the library's. */
         int value = title && title->part[p] >= 0 ? title->part[p]
                                                  : player_settings_library_part(settings, p);
+        if (player_settings_performance_holds_part(settings, p)) value = 0;
         out->part[p] = enhanced_part_value_index(p, value) >= 0 ? value : 0;
     }
     /* Supersampling's guard (owner, 2026-11-15): the factor the launch uses at the render scale
@@ -5608,8 +5729,10 @@ void player_app_set_online_play(PlayerApp *app, bool on) {
     app->settings.online_play = false;
     app->settings.online_play_consent[0] = '\0';
     app->online_play_card_server[0] = '\0';
-    if (player_game_has_settings(app)) {
+    if (player_game_has_settings(app) && app->running_online_play) {
+        /* A game started without Online play never had a connection (#5920). */
         if (player_online_play_end_running(app)) {
+            app->running_online_play = false;
             snprintf(app->online_play_notice, sizeof(app->online_play_notice), "%s",
                      app->is_game_running
                          ? "Online play is off. The running game's connection has ended."
@@ -5856,19 +5979,28 @@ void player_app_set_local_play(PlayerApp *app, bool on) {
     app->settings.local_play_consent[0] = '\0';
     app->local_play_card = false;
     app->local_play_card_address[0] = '\0';
-    if (player_game_has_settings(app)) {
-        /* The same file Online play's switch uses: the running game leaves its room, and a
-           hosting game stops serving it. */
+    if (player_game_has_settings(app) && app->running_local_play) {
+        /* The same file Online play's switch uses: the running game leaves its room, a hosting
+           game stops serving it, and one that has no room yet, or is still starting, opens or
+           joins none later. Only a hosting game reports its room (player_app_local_play_hosting),
+           so a room is named as a fact for that one alone (#5920). A game started without Local
+           play never had one. */
+        const bool joins = app->is_game_running &&
+                           app->launch_session.config.local_play_host[0] == '\0';
+        const bool room_open = player_app_local_play_hosting(app);
+        const char *said;
         if (player_online_play_end_running(app)) {
-            snprintf(app->local_play_notice, sizeof(app->local_play_notice), "%s",
-                     app->is_game_running
-                         ? "Local play is off. The running game has left its room."
-                         : "Local play is off.");
+            app->running_local_play = false;
+            said = room_open ? "Local play is off. The running game has left its room."
+                   : joins   ? "Local play is off. If the running game is in a room, it leaves it."
+                             : "Local play is off.";
         } else {
-            snprintf(app->local_play_notice, sizeof(app->local_play_notice), "%s",
-                     "Local play is off from the next game; the running game keeps its room "
-                     "until it closes.");
+            said = room_open ? "Local play is off from the next game; the running game keeps its "
+                               "room until it closes."
+                             : "Local play is off from the next game; the running game can use it "
+                               "until it closes.";
         }
+        snprintf(app->local_play_notice, sizeof(app->local_play_notice), "%s", said);
     } else {
         snprintf(app->local_play_notice, sizeof(app->local_play_notice), "%s",
                  "Local play is off.");
@@ -6841,6 +6973,7 @@ static bool player_view_shows_library(PlayerView view) {
 
 void player_app_set_view(PlayerApp *app, PlayerView view) {
     if (!app) return;
+    app->performance_page = false;
     if (app->active_view == VIEW_LIBRARY && view != VIEW_LIBRARY && app->request_launch)
         player_app_discard_launch_request(app);
     /* The question belongs to the library and a game's page; a card over them ends it. */
@@ -6849,6 +6982,7 @@ void player_app_set_view(PlayerApp *app, PlayerView view) {
     if (app->active_view != view) {
         app->content_flow_serial++;
         app->asking_cancel = false;
+        app->asking_remove_fonts = false;
     }
     /* The summary of dropped files is for the library, once: it goes when the library is
        left after showing it, and not while more dropped images still wait to open. */
@@ -6893,6 +7027,7 @@ void player_app_set_view(PlayerApp *app, PlayerView view) {
         app->fonts_page_from_title = false;
         app->fonts_page_details = false;
     }
+    if (view != VIEW_PREREQ_ABOUT) app->notices_from_about = false;
     if (view == VIEW_BUILD_CACHE) player_app_request_storage_sizes(app, true, true);
     /* What an action on Build tools and cache reported is for that page and shown once: it goes
        when the player leaves. The removal card hands its result to the page it returns to. */
@@ -6929,6 +7064,7 @@ void player_app_drop_begin(PlayerApp *app) {
     app->drop_too_long = 0;
     app->drop_long_name[0] = '\0';
     app->drop_long_pending = false;
+    app->drop_held = false;
     app->drop_active = true;
     app->drop_notice[0] = '\0';
     app->drop_notice_visible = false;
@@ -7067,6 +7203,7 @@ void player_app_drop_discard(PlayerApp *app, const char *reason) {
     app->drop_too_long = 0;
     app->drop_long_name[0] = '\0';
     app->drop_long_pending = false;
+    app->drop_held = false;
     app->drop_active = false;
     app->drop_notice[0] = '\0';
     app->drop_notice_visible = false;
@@ -8726,6 +8863,8 @@ static bool player_prepare_boot_event_file(PlayerApp *app) {
     app->fsr1_session_refusal = NK_FSR1_REFUSAL_NONE;
     app->twin_session_preset = PLAYER_PRESET_CUSTOM;
     app->twin_session_refusal = NK_TWIN_REFUSAL_NONE;
+    app->scale_session_preset = PLAYER_PRESET_CUSTOM;
+    app->scale_session_asked = 0;
     player_save_refusals_clear(app);
     app->render_path_disc[0] = '\0';
     app->render_effects = 0u;
@@ -8928,6 +9067,9 @@ bool player_app_launch_begin(PlayerApp *app, int game_index, PlayerLaunchWork *w
         work->has_package_root = true;
     }
     work->settings = app->settings;
+    /* From here on this game can go online, or have a room, whatever the switches say later. */
+    app->running_online_play = player_app_online_play_consented(&work->settings);
+    app->running_local_play = player_app_local_play_consented(&work->settings);
     if (work->settings.save_backup_keep > 0) {
         player_app_save_stamp_now(work->save_backup_stamp, sizeof(work->save_backup_stamp));
     }
@@ -9857,6 +9999,11 @@ bool player_app_launch_finish(PlayerApp *app, PlayerLaunchWork *work) {
         if (requested.on && requested.part[PLAYER_PART_TWIN] == 1)
             app->twin_session_preset = work->settings.graphics_preset;
     }
+    if (work->play_mode != PLAYER_PLAY_AUTHENTIC && preset &&
+        app->launch_session.config.resolution_scale > 1) {
+        app->scale_session_preset = work->settings.graphics_preset;
+        app->scale_session_asked = app->launch_session.config.resolution_scale;
+    }
     app->running_start_ms = (int64_t)time(NULL) * 1000;
     /* The library may have changed while the work ran: find the game again. */
     if (game_index < 0 || game_index >= app->game_count ||
@@ -10189,7 +10336,7 @@ void player_app_keep_waiting_for_stalled_game(PlayerApp *app) {
 void player_app_apply_settings_to_session(const PlayerSettings *settings,
                                           NkRuntimeConfig *config) {
     if (!settings || !config) return;
-    config->resolution_scale = settings->resolution_scale;
+    config->resolution_scale = player_settings_render_scale(settings);
     config->present_scaling = settings->present_scaling;
     config->fps_cap = settings->fps_cap;
     config->vsync = settings->vsync;
@@ -10227,7 +10374,8 @@ void player_app_apply_settings_to_session(const PlayerSettings *settings,
     }
     config->cheats = settings->cheats;
     snprintf(config->nickname, sizeof(config->nickname), "%s", settings->nickname);
-    config->reduce_motion = settings->reduce_motion_choice == PLAYER_SYSTEM_CHOICE_ON
+    config->reduce_motion = settings->performance_mode ||
+                                    settings->reduce_motion_choice == PLAYER_SYSTEM_CHOICE_ON
         ? NK_REDUCE_MOTION_ON
         : settings->reduce_motion_choice == PLAYER_SYSTEM_CHOICE_OFF ? NK_REDUCE_MOTION_OFF
                                                                      : NK_REDUCE_MOTION_SYSTEM;
@@ -10678,6 +10826,13 @@ void player_app_consume_render_path_line(PlayerApp *app, const char *line) {
     if (app->render_path_known || !nk_render_path_event_parse(line, &path)) return;
     app->render_path = path;
     app->render_path_known = true;
+    /* FSR 1 is a Vulkan pass: without that presenter it never ran, and the runtime, which did
+       not get as far as making it, writes no refusal of its own. */
+    if (!path.vulkan && path.fallback != NK_RENDER_FALLBACK_NONE &&
+        app->fsr1_session_preset != PLAYER_PRESET_CUSTOM &&
+        app->fsr1_session_refusal == NK_FSR1_REFUSAL_NONE) {
+        app->fsr1_session_refusal = NK_FSR1_REFUSAL_STARTUP;
+    }
     player_update_render_notice(app);
     char features[384];
     (void)nk_render_features_format(path.missing_features, features, sizeof(features));
@@ -12172,6 +12327,15 @@ bool player_app_open_prerequisite_about(PlayerApp *app) {
                              unavailable, "Back to settings", VIEW_SETTINGS);
         return false;
     }
+    if (!title_page_can_build_here(nk_platform_host_kind())) {
+        /* A device that never builds has no tools to list: the page shows its own documents. */
+        memset(&app->prerequisites.items, 0, sizeof(app->prerequisites.items));
+        app->prerequisites.bundle_root[0] = '\0';
+        app->prerequisites.item_count = 0;
+        player_app_close_license_document(app);
+        player_app_set_view(app, VIEW_PREREQ_ABOUT);
+        return true;
+    }
     if (!package_builder_find_cli(app->install_root, cli_path, sizeof(cli_path))) {
         player_app_set_cli_not_found_error(app, "Back to settings",
                                            VIEW_SETTINGS);
@@ -12224,6 +12388,25 @@ bool player_app_open_prerequisite_about(PlayerApp *app) {
     player_app_close_license_document(app);
     player_app_set_view(app, VIEW_PREREQ_ABOUT);
     return true;
+}
+
+bool player_app_open_notices_from_about(PlayerApp *app) {
+    if (!app) return false;
+    if (player_app_open_prerequisite_about(app)) {
+        app->notices_from_about = true;
+        return true;
+    }
+    /* About is still the library's screen under the card. */
+    snprintf(app->last_error.recovery_action_label, sizeof(app->last_error.recovery_action_label),
+             "%s", "Back to About");
+    app->last_error.return_view = VIEW_LIBRARY;
+    return false;
+}
+
+void player_app_close_notices(PlayerApp *app) {
+    if (!app) return;
+    if (app->license_doc.open) player_app_close_license_document(app);
+    else player_app_set_view(app, app->notices_from_about ? VIEW_LIBRARY : VIEW_SETTINGS);
 }
 
 bool player_app_request_open_folder(PlayerApp *app, const char *path) {
@@ -15749,7 +15932,7 @@ void player_app_refresh_cover_art_cache(PlayerApp *app) {
     nk_cover_art_format_size(0u, app->cover_art_cache_size_label,
                              sizeof(app->cover_art_cache_size_label));
     snprintf(app->settings_result, sizeof(app->settings_result), "%s",
-             app->settings.download_cover_art
+             player_app_cover_downloads_on(app)
                  ? "Cover art cache cleared. Covers for every verified disc download again now."
                  : "Cover art cache cleared.");
     player_dev_log_add(app, "settings", "cover art cache cleared");
@@ -18831,6 +19014,7 @@ void player_app_refresh_font_status(PlayerApp *app) {
                  latin_states[index].detail);
     }
     app->wizard.font_own_count = nk_font_own_font_count_from_states(states, latin_states);
+    app->wizard.font_imports_present = nk_font_has_imports(root);
     if (app->wizard.font_own_count >= NK_FONT_PSP_FONT_COUNT) {
         snprintf(app->wizard.font_summary, sizeof(app->wizard.font_summary),
                  "All %d PSP fonts are your PSP's originals.", NK_FONT_PSP_FONT_COUNT);
@@ -18898,6 +19082,8 @@ static const struct {
     {"PSAR_FONT_WRITE_FAILED", NK_UI_STR(SETTINGS_PSP_FONTS_FAILED_WRITE)},
     {"PSAR_FONT_READ_FAILED", NK_UI_STR(SETTINGS_PSP_FONTS_FAILED_READ)},
     {"PSAR_FONT_CACHE_CONFLICT", NK_UI_STR(SETTINGS_PSP_FONTS_FAILED_IMPORTED)},
+    {"PSAR_FONT_CACHE_DAMAGED", NK_UI_STR(SETTINGS_PSP_FONTS_FAILED_IMPORTED_DAMAGED)},
+    {"PSAR_FONT_CACHE_UNREADABLE", NK_UI_STR(SETTINGS_PSP_FONTS_FAILED_IMPORTED_READ)},
     {"PSAR_FONT_FIRMWARE_CONFLICT", NK_UI_STR(SETTINGS_PSP_FONTS_FAILED_FIRMWARE)},
     {"PSAR_FONT_MEMORY", NK_UI_STR(SETTINGS_PSP_FONTS_FAILED_MEMORY)},
     {"PSAR_FONT_NO_UPDATER", NK_UI_STR(SETTINGS_PSP_FONTS_FAILED_DISC)},
@@ -19338,14 +19524,22 @@ bool player_app_fonts_remove_imports(PlayerApp *app) {
     char error[NK_FONT_DETAIL_MAX] = "";
     char root[NK_MAX_PATH];
     int removed;
+    bool had_imports;
     if (!app) return false;
     for (int slot = 0; slot < NK_FONT_SLOT_COUNT; slot++) remove[slot] = true;
     if (!player_app_font_root(root, sizeof(root))) root[0] = '\0';
+    had_imports = nk_font_has_imports(root);
     removed = nk_font_remove_imports(root, remove, error, sizeof(error));
     if (removed < 0) {
         snprintf(app->wizard.font_message, sizeof(app->wizard.font_message),
                  "Could not remove the imported fonts: %s.", error);
         app->wizard.font_message_kind = PLAYER_NOTE_ERROR;
+    } else if (removed == 0 && had_imports) {
+        /* The files were gone already; the manifest that still listed them was cleared. */
+        snprintf(app->wizard.font_message, sizeof(app->wizard.font_message),
+                 "No imported PSP font files were left. Their record is cleared, so you can "
+                 "import fonts again.");
+        app->wizard.font_message_kind = PLAYER_NOTE_DONE;
     } else if (removed == 0) {
         snprintf(app->wizard.font_message, sizeof(app->wizard.font_message),
                  "No imported PSP font to remove.");
@@ -19357,6 +19551,26 @@ bool player_app_fonts_remove_imports(PlayerApp *app) {
     }
     player_app_refresh_font_status(app);
     return removed >= 0;
+}
+
+/* The two places with the Remove imported fonts button. */
+static bool player_app_shows_font_imports(const PlayerApp *app) {
+    return app->active_view == VIEW_PSP_FONTS ||
+           (app->active_view == VIEW_SETUP_WIZARD && app->wizard.step == WIZARD_STEP_SYSTEM_FONTS);
+}
+
+void player_app_ask_remove_fonts(PlayerApp *app) {
+    if (app && player_app_shows_font_imports(app)) app->asking_remove_fonts = true;
+}
+
+bool player_app_asking_remove_fonts(const PlayerApp *app) {
+    return app && app->asking_remove_fonts && player_app_shows_font_imports(app);
+}
+
+void player_app_answer_remove_fonts(PlayerApp *app, bool remove) {
+    if (!player_app_asking_remove_fonts(app)) return;
+    app->asking_remove_fonts = false;
+    if (remove) (void)player_app_fonts_remove_imports(app);
 }
 
 /* The disc's program input class from the counts the EXECUTABLE and

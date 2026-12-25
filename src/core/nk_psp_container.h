@@ -92,9 +92,11 @@ int nk_container_decrypt(NkPspCtx *ctx, const uint8_t *data, size_t size,
 #define NK_DISC_MEMBER_MAX_SIZE (64u * 1024u * 1024u)
 
 /* Metadata only. Locate the fixed updater extent without reading its contents
- * or admitting the path to disc-member decryption. */
+ * or admitting the path to disc-member decryption.  NK_PSP_OK with *found 0
+ * means the disc has no updater, NK_PSP_ERR_INPUT that the image could not be
+ * read, NK_PSP_ERR_FORMAT that it is damaged (a truncated image included). */
 int nk_disc_updater_extent(NkPspCtx *ctx, const NkPsarSource *disc,
-                           uint64_t *offset, uint32_t *length);
+                           int *found, uint64_t *offset, uint32_t *length);
 
 /*
  * The same boundary for one file of a disc image, which this call reads
