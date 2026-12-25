@@ -2477,6 +2477,8 @@ class NativePlayerUiTests(unittest.TestCase):
         expect_failure: bool = False,
         runtime_root_arg: str | None = None,
         library_unwritable: bool = False,
+        library_damaged: bool = False,
+        settings_unwritable: bool = False,
         config_files: dict[str, str] | None = None,
         cheat_db_seed: bytes | None = None,
         shared_library_cache: bool = False,
@@ -2536,6 +2538,10 @@ class NativePlayerUiTests(unittest.TestCase):
                 # file's name is taken by a folder that is not empty (nk_library_save).
                 (data_folder / "library.json.tmp").mkdir(parents=True)
                 (data_folder / "library.json.tmp" / "keep").write_text("x", encoding="utf-8")
+            if library_damaged:
+                # A library.json with no schema_version, which nk_library_load refuses.
+                data_folder.mkdir(parents=True, exist_ok=True)
+                (data_folder / "library.json").write_text('{"games": []}', encoding="utf-8")
             if disc_list is not None:
                 (data_folder / "verification").mkdir(parents=True, exist_ok=True)
                 (data_folder / "verification" / "redump.dat").write_text(disc_list,
@@ -2775,6 +2781,13 @@ class NativePlayerUiTests(unittest.TestCase):
                 config.mkdir(parents=True, exist_ok=True)
                 (config / "settings.json").write_text(
                     json.dumps({"schema_version": 2, **settings}), encoding="utf-8")
+            if settings_unwritable:
+                # settings.json is never written: as with library_unwritable, its temporary
+                # file's name is taken by a folder that is not empty.
+                blocker = (localappdata if os.name == "nt" else userprofile / "data")
+                blocker = blocker / "Nakagawa" / "config" / "settings.json.tmp"
+                blocker.mkdir(parents=True)
+                (blocker / "keep").write_text("x", encoding="utf-8")
             if config_files:
                 # Other files in the player's settings folder (the report tool lists every
                 # *.json there), written beside settings.json.
@@ -4164,6 +4177,37 @@ class NativePlayerUiTests(unittest.TestCase):
         self.assertIn("[PLAYER] Ignoring what this player does not use: 'My Game (USA).iso'.",
                       str(run["stderr"]))
         self.assertIsNone(run["library"], "the dragged image is not imported")
+
+    def test_start_says_when_the_library_could_not_be_read(self) -> None:
+        """#5584: a library.json that does not load showed an empty library without a word.
+        The library's notice line says so from the first frame, and the file stays as it is."""
+        run = self.run_player("empty", library_damaged=True)
+        self.assert_next_ui_active(run["stdout"])
+        self.assertEqual(
+            self.library_notices(run["stdout"]),
+            ["Your library could not be read, so your games are not shown. Start Nakagawa again. "
+             "If this message comes back, the library file may be damaged: add your games again."],
+            run["stdout"])
+        self.assertEqual(run["library"], {"games": []})
+
+    def test_library_that_could_not_be_read_offers_no_queue_screen(self) -> None:
+        """#5584: the queue screen lists only games in the library, so while library.json is not
+        read it would say that nothing waits. The library's line then has no Queue button."""
+        queue = json.dumps({
+            "format": "nakagawa-rebuild-queue", "schema_version": 3,
+            "titles": [{"disc_id": disc_id, "kind": "build", "state": "pending"}
+                       for disc_id in ("SCAL00000", "SCAL00001")]})
+        # More steps than the page has controls. 0x4A01 is PLAYER_UI_ID_LIBRARY_QUEUE.
+        events = ("WAIT_LAID_OUT=5000",) + ("KEY_TAB", "WAIT_MS=40") * 30
+        run = self.next_ui_run("library", events, library_damaged=True,
+                               config_files={"rebuild-queue.json": queue})
+        frames = run["frames"]
+        assert isinstance(frames, list)
+        self.assertEqual((frames[-1]["rebuild_queue"], frames[-1]["rebuild_queue_active"],
+                          frames[-1]["rebuild_banner"]), ("2", "1", "1"), run["stdout"])
+        trail = self.focus_trail(run)
+        self.assertLess(len(set(trail)), len(trail), "Tab went around the whole page")
+        self.assertNotIn(str(0x4A01), trail)
 
     def test_interactive_start_ignores_an_unknown_option(self) -> None:
         """An old or wrong option in a shortcut, in a start that opens the launcher: named in
@@ -6470,6 +6514,35 @@ class NativePlayerUiTests(unittest.TestCase):
                 settings = run["settings"]
                 assert isinstance(settings, dict)
                 self.assertEqual(settings.get("save_backup_keep"), expected)
+
+    def test_next_ui_settings_say_when_they_could_not_be_saved(self) -> None:
+        """#5585: a change that could not be saved looked saved. Settings says so once the
+        change fails, and after Done the library does too."""
+        warning = ("Your settings could not be saved, so your changes will be lost when Nakagawa "
+                   "closes. Free some disk space and check that your user data folder can be "
+                   "written to. Then choose Done in Settings to save them.")
+        run = self.next_ui_run(
+            "settings",
+            ("WAIT_MS=100", "KEY_RETURN", "WAIT_MS=100") + self.TO_SETTINGS_BUTTONS
+            + ("KEY_LEFT", "KEY_LEFT", "KEY_RETURN", "WAIT_VIEW=library,5000", "WAIT_MS=100"),
+            settings_unwritable=True,
+        )
+        self.assertIn(f"[PLAYER_UI_TEST] next_ui_settings_notice {warning}", str(run["stdout"]))
+        self.assertEqual(self.library_notices(run["stdout"]), [warning], run["stdout"])
+
+    def test_next_ui_settings_done_saves_what_could_not_be_saved(self) -> None:
+        """#5585: the notice says to choose Done once the settings can be saved. Done saves them,
+        and the library it goes to has no notice left."""
+        run = self.next_ui_run(
+            "settings",
+            ("WAIT_MS=100", "KEY_RETURN", "WAIT_MS=100", "SETTINGS_WRITABLE")
+            + self.TO_SETTINGS_BUTTONS
+            + ("KEY_LEFT", "KEY_LEFT", "KEY_RETURN", "WAIT_VIEW=library,5000", "WAIT_MS=100"),
+            settings_unwritable=True,
+        )
+        self.assertIn("[PLAYER_UI_TEST] next_ui_settings_notice Your settings could not be saved",
+                      str(run["stdout"]))
+        self.assertEqual(self.library_notices(run["stdout"]), [], run["stdout"])
 
     def test_next_ui_settings_changes_are_saved_and_done_returns(self) -> None:
         """#1302: Settings in the next UI runs the same handlers and saves each change."""
