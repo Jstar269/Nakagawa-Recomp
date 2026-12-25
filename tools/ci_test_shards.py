@@ -977,9 +977,8 @@ def windows_only_tests(modules: Iterable[str], tools_dir: Path = TOOLS_DIR) -> l
 
 #: Parallel lanes of the quick Python job (a hosted Linux runner has four cores).
 QUICK_LANES = 4
-#: A unit measured above this is left to the full tier: the heaviest units are the slow
-#: end-to-end routes (test_production_smoke.TestSanitizedBringup, test_hle_manifest,
-#: test_dispatch_call_boundary, test_codegen_profile_isolation, test_public_export).
+#: A unit measured above this is left to the full tier: the heaviest units
+#: (test_codegen_profile_isolation, test_public_export, test_dispatch_call_boundary).
 QUICK_UNIT_LIMIT_SECONDS = 120.0
 #: The most measured seconds one lane plans; the heaviest units beyond it are left out. The
 #: weights are measured one process to a runner; four lanes on one four-core runner took 1.5 to

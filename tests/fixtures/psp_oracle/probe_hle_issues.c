@@ -115,6 +115,7 @@ PSP_HEAP_SIZE_KB(64);
 #define HLE_CASE_VFPU_WIDER_OPS 183
 #define HLE_CASE_VFPU_RESERVED_WIDTHS 184
 #define HLE_CASE_INTR_CAUSE 120
+#define HLE_CASE_CPU_EDGES 209
 #define HLE_CASE_NULL_CODE_REGISTRATION 128
 #define HLE_CASE_NULL_THREAD_INVOCATION 129
 #define HLE_CASE_NULL_CALLBACK_INVOCATION 130
@@ -199,6 +200,10 @@ PSP_HEAP_SIZE_KB(64);
 #define HLE_CAMPAIGN_ID "intr-cause"
 #define HLE_TEST_ID "PSP-INTR-CAUSE-001"
 #define HLE_LOG "host0:/intr_cause_log.txt"
+#elif PSP_ORACLE_CASE == HLE_CASE_CPU_EDGES
+#define HLE_CAMPAIGN_ID "cpu-edges"
+#define HLE_TEST_ID "PSP-CPU-EDGES-001"
+#define HLE_LOG "host0:/cpu_edges_log.txt"
 #elif PSP_ORACLE_CASE == HLE_CASE_NULL_CODE_REGISTRATION
 #define HLE_CAMPAIGN_ID "null-code-registration"
 #define HLE_TEST_ID "PSP-NULLCODE-001"
@@ -5920,6 +5925,300 @@ static int hle_run(void)
 }
 
 #endif /* HLE_CASE_NULL_CALLBACK_INVOCATION */
+
+/* ------------------------------------------------------------------------- */
+
+#if PSP_ORACLE_CASE == HLE_CASE_CPU_EDGES
+
+/* #3915 (PSP-CPU-EDGES-001), one launch: div and divu with a zero divisor and at the overflow
+   edge; sc after a store, a syscall or a thread switch since its ll; the interrupt-enable word
+   (mfic/mtic) against Status.IE; the COP0 Count rate at two CPU clocks; and
+   sceRegCloseRegistry on a closed and on a forged handle.
+
+   Kernel mode is entered only through kuKernelCall, for two functions: ce_count_read, which
+   reads COP0 Count, and ce_mtic, which writes 0 to the interrupt-enable word, reads it and
+   Status back, and restores the word it found within the same few instructions (what
+   sceKernelCpuSuspendIntr and its resume do). Neither writes a COP0 register. The registry is
+   opened in mode 1, as registry-readonly does, and only closed: no key or category is opened,
+   and no set, create, remove or flush call is linked. The CPU clocks are restored.
+   Not measured here: how a system-timer interrupt is acknowledged (it needs the timer's
+   hardware registers) and sceRegOpenRegistry with another mode (what a mode asks the kernel to
+   do to the registry on flash1 is not known, so an unknown one is not sent). */
+
+#include <kubridge.h>
+#include <psppower.h>
+#include <pspreg.h>
+
+struct ce_operands {
+    uint32_t rs;
+    uint32_t rt;
+};
+static const struct ce_operands k_ce_div[] = {
+    {7u, 0u}, {0xfffffff9u, 0u}, {0u, 0u}, {0x80000000u, 0u}, {0x7fffffffu, 0u}, {0xffffffffu, 0u},
+    {0x80000000u, 0xffffffffu}, {0x80000000u, 1u}, {0x80000000u, 0x80000000u},
+    {7u, 0xfffffffeu}, {0xfffffff9u, 2u}, {0xfffffff9u, 0xfffffffeu}, {1u, 0x80000000u},
+};
+static const struct ce_operands k_ce_divu[] = {
+    {0u, 0u}, {1u, 0u}, {7u, 0u}, {0xffffu, 0u}, {0x10000u, 0u}, {0x7fffffffu, 0u},
+    {0x80000000u, 0u}, {0xffffffffu, 0u}, {0x80000000u, 0xffffffffu}, {0xffffffffu, 0x80000000u},
+    {0xffffffffu, 1u}, {0xffffffffu, 2u},
+};
+#define CE_DIV_ROWS (sizeof(k_ce_div) / sizeof(k_ce_div[0]))
+#define CE_DIVU_ROWS (sizeof(k_ce_divu) / sizeof(k_ce_divu[0]))
+#define CE_SEED_LO 0x2468ace0u
+#define CE_SEED_HI 0x13579bdfu
+
+/* HI and LO are seeded first, so a divide that left either alone would show the seed. */
+#define CE_DIVIDE(NAME, OP)                                                                \
+    static void NAME(uint32_t rs, uint32_t rt, uint32_t seed_lo, uint32_t seed_hi,         \
+                     uint32_t *lo, uint32_t *hi)                                           \
+    {                                                                                      \
+        uint32_t got_lo, got_hi;                                                           \
+        __asm__ volatile(".set push\n\t.set noreorder\n\t"                                 \
+                         "mtlo %4\n\tmthi %5\n\t" OP " $zero, %2, %3\n\t"                  \
+                         "mflo %0\n\tmfhi %1\n\t.set pop"                                  \
+                         : "=&r"(got_lo), "=&r"(got_hi)                                    \
+                         : "r"(rs), "r"(rt), "r"(seed_lo), "r"(seed_hi)                    \
+                         : "hi", "lo");                                                    \
+        *lo = got_lo;                                                                      \
+        *hi = got_hi;                                                                      \
+    }
+CE_DIVIDE(ce_div, "div")
+CE_DIVIDE(ce_divu, "divu")
+
+/* Row <op>-<i>: result = LO; out0 = rs; out1 = rt; out2, out3 = LO and HI after one seed;
+   out4, out5 = LO and HI after the complemented seed. */
+static void ce_divides(const char *op, const struct ce_operands *rows, unsigned count,
+                       void (*divide)(uint32_t, uint32_t, uint32_t, uint32_t, uint32_t *, uint32_t *))
+{
+    char name[32];
+    hle_step(op);
+    for (unsigned i = 0; i < count; i++) {
+        uint32_t w[6] = {rows[i].rs, rows[i].rt, 0u, 0u, 0u, 0u};
+        divide(rows[i].rs, rows[i].rt, CE_SEED_LO, CE_SEED_HI, &w[2], &w[3]);
+        divide(rows[i].rs, rows[i].rt, ~CE_SEED_LO, ~CE_SEED_HI, &w[4], &w[5]);
+        snprintf(name, sizeof(name), "%s-%02u", op, i);
+        hle_record(name, "PASS", w[2], w, 6u);
+    }
+}
+
+#define CE_TRIALS 8u
+#define CE_OLD 0x11111111u
+#define CE_NEW 0x22222222u
+#define CE_STORED 0x33333333u
+static volatile uint32_t s_ce_mem[4] __attribute__((aligned(16)));
+
+enum { CE_NOTHING, CE_STORE_SAME, CE_STORE_NEAR, CE_SYSCALL, CE_THREAD_SWITCH };
+
+static uint32_t ce_ll(volatile uint32_t *a)
+{
+    uint32_t got;
+    __asm__ volatile("ll %0, 0(%1)" : "=r"(got) : "r"(a) : "memory");
+    return got;
+}
+
+static uint32_t ce_sc(volatile uint32_t *a, uint32_t value)
+{
+    __asm__ volatile("sc %0, 0(%1)" : "+r"(value) : "r"(a) : "memory");
+    return value;
+}
+
+/* The store windows, as one instruction run each: ll A, sw to A or to the next word, sc A. */
+static uint32_t ce_window_store(volatile uint32_t *a, volatile uint32_t *stored, uint32_t *loaded)
+{
+    uint32_t got;
+    uint32_t result = CE_NEW;
+    __asm__ volatile(".set push\n\t.set noreorder\n\t"
+                     "ll %0, 0(%2)\n\tsw %4, 0(%3)\n\tsc %1, 0(%2)\n\t.set pop"
+                     : "=&r"(got), "+r"(result)
+                     : "r"(a), "r"(stored), "r"(CE_STORED)
+                     : "memory");
+    *loaded = got;
+    return result;
+}
+
+/* Row llsc-<name>: result = how many of CE_TRIALS sc reported 1; out0 = trials whose ll loaded
+   the old word; out1 = bit i set when trial i's sc reported 1; out2 = bit i set when the word
+   held the sc's value afterwards; out3 = the word after the last trial. The store windows and
+   the control run with interrupts suspended, so only the event under test falls inside. */
+static void ce_llsc(const char *name, int event)
+{
+    uint32_t loaded_ok = 0u, reported = 0u, held = 0u, count = 0u;
+    hle_step(name);
+    for (unsigned i = 0; i < CE_TRIALS; i++) {
+        uint32_t loaded = 0u, result = 0u;
+        s_ce_mem[0] = CE_OLD;
+        s_ce_mem[1] = CE_OLD;
+        if (event == CE_SYSCALL) {
+            loaded = ce_ll(&s_ce_mem[0]);
+            (void)sceKernelGetThreadId();
+            result = ce_sc(&s_ce_mem[0], CE_NEW);
+        } else if (event == CE_THREAD_SWITCH) {
+            loaded = ce_ll(&s_ce_mem[0]);
+            (void)sceKernelDelayThread(1000);
+            result = ce_sc(&s_ce_mem[0], CE_NEW);
+        } else {
+            const unsigned int flags = sceKernelCpuSuspendIntr();
+            if (event == CE_NOTHING) {
+                loaded = ce_ll(&s_ce_mem[0]);
+                result = ce_sc(&s_ce_mem[0], CE_NEW);
+            } else {
+                result = ce_window_store(&s_ce_mem[0], &s_ce_mem[event == CE_STORE_SAME ? 0 : 1],
+                                         &loaded);
+            }
+            sceKernelCpuResumeIntr(flags);
+        }
+        if (loaded == CE_OLD) loaded_ok++;
+        if (result == 1u) {
+            reported |= 1u << i;
+            count++;
+        }
+        if (s_ce_mem[0] == CE_NEW) held |= 1u << i;
+    }
+    const uint32_t w[4] = {loaded_ok, reported, held, s_ce_mem[0]};
+    hle_record(name, "PASS", count, w, 4u);
+}
+
+/* Kernel mode: out[0] = COP0 Count. */
+static int ce_count_read(uint32_t *out)
+{
+    uint32_t count;
+    __asm__ volatile("mfc0 %0, $9" : "=r"(count));
+    out[0] = count;
+    return 0;
+}
+
+/* Kernel mode: the interrupt-enable word and Status as found (out[0], out[1]); Status right
+   after mtic 0 and eight instructions later, and the word then (out[2] to out[4]); Status and
+   the word after mtic of the word found (out[5], out[6]). */
+static int ce_mtic(uint32_t *out)
+{
+    uint32_t ie0, st0, st1, st2, ie1, st3, ie2;
+    __asm__ volatile(".set push\n\t.set noreorder\n\t"
+                     "mfic %0, $0\n\tmfc0 %1, $12\n\t"
+                     "mtic $zero, $0\n\tmfc0 %2, $12\n\t"
+                     "nop\n\tnop\n\tnop\n\tnop\n\tnop\n\tnop\n\tnop\n\tnop\n\t"
+                     "mfc0 %3, $12\n\tmfic %4, $0\n\t"
+                     "mtic %0, $0\n\t"
+                     "nop\n\tnop\n\tnop\n\tnop\n\tnop\n\tnop\n\tnop\n\tnop\n\t"
+                     "mfc0 %5, $12\n\tmfic %6, $0\n\t.set pop"
+                     : "=&r"(ie0), "=&r"(st0), "=&r"(st1), "=&r"(st2), "=&r"(ie1), "=&r"(st3),
+                       "=&r"(ie2));
+    out[0] = ie0;
+    out[1] = st0;
+    out[2] = st1;
+    out[3] = st2;
+    out[4] = ie1;
+    out[5] = st3;
+    out[6] = ie2;
+    return 0;
+}
+
+/* The output words keep HLE_SENTINEL when the bridge did not run the function. */
+static uint32_t ce_kernel(int (*function)(uint32_t *), uint32_t *out, unsigned count)
+{
+    KernelCallArg arg;
+    memset(&arg, 0, sizeof(arg));
+    for (unsigned i = 0; i < count; i++) out[i] = HLE_SENTINEL;
+    arg.arg1 = (uint32_t)out;
+    return (uint32_t)kuKernelCall((void *)function, &arg);
+}
+
+/* Rows mtic-enabled and mtic-suspended: result = kuKernelCall's return; out0 to out6 =
+   ce_mtic's words, entered with interrupts enabled and inside sceKernelCpuSuspendIntr. */
+static void ce_interrupt_word(void)
+{
+    uint32_t w[7];
+    hle_step("mtic-enabled");
+    uint32_t rc = ce_kernel(ce_mtic, w, 7u);
+    hle_record("mtic-enabled", "PASS", rc, w, 7u);
+    hle_step("mtic-suspended");
+    const unsigned int flags = sceKernelCpuSuspendIntr();
+    rc = ce_kernel(ce_mtic, w, 7u);
+    sceKernelCpuResumeIntr(flags);
+    hle_record("mtic-suspended", "PASS", rc, w, 7u);
+}
+
+#define CE_COUNT_WINDOW_US 100000u
+
+/* Row count-rate-<mhz>: result = Count's advance over about 100 ms of system time; out0 = that
+   system time in us; out1 = scePowerSetClockFrequency's return; out2, out3 = the CPU and bus
+   clocks reported (MHz). */
+static void ce_count_rate(int cpu, int bus)
+{
+    char name[32];
+    uint32_t before, after;
+    snprintf(name, sizeof(name), "count-rate-%d", cpu);
+    hle_step(name);
+    const int rc = scePowerSetClockFrequency(cpu, cpu, bus);
+    (void)sceKernelDelayThread(20000);
+    (void)ce_kernel(ce_count_read, &before, 1u);
+    const uint32_t start = sceKernelGetSystemTimeLow();
+    while ((uint32_t)(sceKernelGetSystemTimeLow() - start) < CE_COUNT_WINDOW_US) {
+    }
+    (void)ce_kernel(ce_count_read, &after, 1u);
+    const uint32_t end = sceKernelGetSystemTimeLow();
+    const uint32_t w[4] = {end - start, (uint32_t)rc, (uint32_t)scePowerGetCpuClockFrequencyInt(),
+                           (uint32_t)scePowerGetBusClockFrequencyInt()};
+    hle_record(name, "PASS", after - before, w, 4u);
+}
+
+static void ce_clocks(void)
+{
+    const int boot_cpu = scePowerGetCpuClockFrequencyInt();
+    const int boot_bus = scePowerGetBusClockFrequencyInt();
+    ce_count_rate(222, 111);
+    ce_count_rate(333, 166);
+    hle_step("count-rate-restore");
+    const int rc = scePowerSetClockFrequency(boot_cpu, boot_cpu, boot_bus);
+    const uint32_t w[4] = {(uint32_t)boot_cpu, (uint32_t)boot_bus,
+                           (uint32_t)scePowerGetCpuClockFrequencyInt(),
+                           (uint32_t)scePowerGetBusClockFrequencyInt()};
+    hle_record("count-rate-restore", rc >= 0 && w[2] == w[0] ? "PASS" : "FAIL", (uint32_t)rc, w, 4u);
+}
+
+/* Row registry-close: result = the open's return; out0 = the first close, out1 = a close of the
+   handle just closed. Row registry-close-forged, last: result = a close of 0xffffffff, the
+   forged value registry-readonly gave sceRegGetKeysNum. */
+static void ce_registry(void)
+{
+    struct RegParam reg;
+    REGHANDLE handle = 0;
+    uint32_t w[2] = {HLE_SENTINEL, HLE_SENTINEL};
+    memset(&reg, 0, sizeof(reg));
+    reg.regtype = 1;
+    reg.namelen = strlen("/system");
+    reg.unk2 = 1;
+    reg.unk3 = 1;
+    strcpy(reg.name, "/system");
+    hle_step("registry-close");
+    const int opened = sceRegOpenRegistry(&reg, 1, &handle);
+    if (opened == 0) {
+        w[0] = (uint32_t)sceRegCloseRegistry(handle);
+        w[1] = (uint32_t)sceRegCloseRegistry(handle);
+    }
+    hle_record("registry-close", opened == 0 ? "PASS" : "FAIL", (uint32_t)opened, w, 2u);
+    hle_step("registry-close-forged");
+    w[0] = (uint32_t)sceRegCloseRegistry((REGHANDLE)0xffffffffu);
+    hle_record("registry-close-forged", "PASS", w[0], w, 1u);
+}
+
+static int hle_run(void)
+{
+    ce_divides("div", k_ce_div, CE_DIV_ROWS, ce_div);
+    ce_divides("divu", k_ce_divu, CE_DIVU_ROWS, ce_divu);
+    ce_llsc("llsc-nothing", CE_NOTHING);
+    ce_llsc("llsc-store-same", CE_STORE_SAME);
+    ce_llsc("llsc-store-near", CE_STORE_NEAR);
+    ce_llsc("llsc-syscall", CE_SYSCALL);
+    ce_llsc("llsc-thread-switch", CE_THREAD_SWITCH);
+    ce_interrupt_word();
+    ce_clocks();
+    ce_registry();
+    return 1;
+}
+
+#endif /* HLE_CASE_CPU_EDGES */
 
 /* ------------------------------------------------------------------------- */
 

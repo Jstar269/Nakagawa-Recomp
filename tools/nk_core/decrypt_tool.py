@@ -21,6 +21,8 @@ import subprocess
 import tempfile
 from typing import Callable, Optional, Union
 
+from . import plain_names
+
 SOURCES = (
     "src/core/nk_shared_helpers.c",
     "src/core/nk_json.c",
@@ -60,7 +62,9 @@ def _compiler() -> Optional[str]:
 
 def find_or_build_tool(root: Union[Path, str]) -> Path:
     """Return the built ``nk_decrypt`` binary, building or refreshing it when sources change."""
-    root = Path(root)
+    # The assembler and the linker it calls can't read every folder name on Windows (#5618).
+    plain_names.use_for_tools()
+    root = plain_names.NAMES.name(Path(root))
     cc = _compiler()
     if not cc:
         raise RuntimeError("no C compiler found (set CC or put gcc on PATH)")
@@ -69,7 +73,7 @@ def find_or_build_tool(root: Union[Path, str]) -> Path:
     stamp = root / "build" / f"nk_decrypt{suffix}.stamp"
 
     digest = hashlib.sha256()
-    digest.update(cc.encode("utf-8"))
+    digest.update(plain_names.real_names(cc).encode("utf-8"))
     digest.update(repr(HOST_LIBS).encode("utf-8"))
     for rel in CLI_SOURCES:
         source = root / rel
@@ -91,7 +95,7 @@ def find_or_build_tool(root: Union[Path, str]) -> Path:
     cmd.extend(str(root / rel) for rel in CLI_SOURCES)
     cmd.extend(HOST_LIBS)
     cmd.extend(["-o", str(out)])
-    proc = subprocess.run(cmd, capture_output=True, text=True)
+    proc = subprocess.run(cmd, capture_output=True, text=True, errors="replace")
     if proc.returncode != 0:
         raise RuntimeError(
             "failed to build nk_decrypt (built-in decryption boundary):\n" + proc.stdout + proc.stderr
@@ -139,14 +143,14 @@ def _run_tool_member(tool: Path, iso: Path, member: str, destination: Path) -> t
     proc = subprocess.run(
         [str(tool), "disc-member", "--iso", str(iso), "--member", member,
          "--out", str(destination)],
-        capture_output=True, text=True,
+        capture_output=True, text=True, errors="replace",
     )
     lines = (proc.stdout + proc.stderr).strip().splitlines()
     return proc.returncode, lines[-1][-300:] if lines else ""
 
 
 def decrypt_disc(iso_path: Union[Path, str], user_data_root: Union[Path, str], disc_id: str,
-                 tool: Union[Path, str, None] = None, *,
+                 tool: Union[Path, str, Callable[[], Path], None] = None, *,
                  runner: Optional[Callable[[Path, Path], tuple[int, str]]] = None) -> list[dict]:
     """Decrypt a disc's encrypted executable and guest modules into its per-title folder.
 
@@ -155,14 +159,18 @@ def decrypt_disc(iso_path: Union[Path, str], user_data_root: Union[Path, str], d
     keeps its own name there, where ``inspect_compatibility_preflight`` and the bring-up look
     for them. A decrypted copy already there is kept. Returns one row per encrypted file: the
     disc member, the name written, the engine's exit status (0 for a kept copy), its decrypt
-    code (``status_code``; None on success) and its last message line. A file the engine
+    code (``status_code``; None on success) and its last message line. A kept copy's row also
+    has ``kept`` set to True, so a caller can tell it from a file decrypted now. A file the engine
     refuses (a firmware refusal included) stays encrypted and the bring-up names that
     boundary. A member gone from the image after discovery is a row with status -1 and code
     ``DISC_DECRYPT_MEMBER_MISSING``; the other members are still decrypted.
 
     With ``tool``, the engine reads each member out of the image itself (``nk_decrypt
-    disc-member``), so no encrypted copy is written anywhere. A ``runner`` (the tests' seam)
-    is instead handed a staged copy of the member under the per-title folder.
+    disc-member``), so no encrypted copy is written anywhere. ``tool`` may be a function that
+    returns the tool's path (``find_or_build_tool``): it is called only when a file has to be
+    decrypted, so a plain disc, or one whose decrypted copies are all there, needs no compiler.
+    A ``runner`` (the tests' seam) is instead handed a staged copy of the member under the
+    per-title folder.
     """
     from . import iso_inspect as ii
 
@@ -176,11 +184,14 @@ def decrypt_disc(iso_path: Union[Path, str], user_data_root: Union[Path, str], d
     if runner is None:
         if tool is None:
             raise ValueError("decrypt_disc needs the nk_decrypt tool or a runner")
-        tool_path = Path(tool)
+        resolved: list[Path] = []
+        engine = tool
 
         def decrypt_member(member: str, _blob: Optional[bytes], _encrypted: Path,
                            destination: Path) -> tuple[int, str]:
-            return _run_tool_member(tool_path, iso, member, destination)
+            if not resolved:
+                resolved.append(Path(engine() if callable(engine) else engine))
+            return _run_tool_member(resolved[0], iso, member, destination)
     else:
         staged_runner = runner
 
@@ -221,7 +232,7 @@ def decrypt_disc(iso_path: Union[Path, str], user_data_root: Union[Path, str], d
             if destination.is_file() and \
                     ii._classify_decrypted_elf_file(destination, module=(name != "EBOOT.elf")) == \
                     "PLAIN_MIPS_ELF32":
-                rows.append({**row, "status": 0, "code": None,
+                rows.append({**row, "status": 0, "code": None, "kept": True,
                              "message": "kept the decrypted copy already there"})
                 continue
             with iso.open("rb") as stream:

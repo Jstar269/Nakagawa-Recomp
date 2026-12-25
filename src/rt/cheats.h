@@ -85,7 +85,8 @@
  * is said once per cheat, and "applies again" once; sr_cheats_run_end gives the counts.
  *
  * RetroAchievements (#1316) has no hardcore mode on this runtime yet. sr_cheats_set_hardcore
- * is the seam for it: while it is set nothing is applied and no marker shows. */
+ * is the seam for it: while it is set nothing is applied and no marker shows. Clearing it, which
+ * would apply the cheats again, is refused during an online session (#5841). */
 
 #include <stdint.h>
 
@@ -125,5 +126,9 @@ void sr_cheats_run_end(void);
 /* The RetroAchievements hardcore seam: nonzero refuses cheats until it is cleared. */
 void sr_cheats_set_hardcore(int on);
 void sr_cheats_status(SrCheatsStatus *out);
+/* 1 while the run's cheats are applied, and for the rest of the run once they have been: what they
+ * wrote stays in the game's memory after they stop. Such a run does not go online (hle_network.c).
+ * Reads the switch and the file first when nothing has yet (a run with no window). */
+int sr_cheats_used(void);
 
 #endif /* SR_CHEATS_H */

@@ -1751,6 +1751,14 @@ void sr_enhancement_update_begin(void);
  * flip wait (h_DisplayWaitVblankStart returning CAN_NOT_WAIT): the update's work
  * is done if it is the thread that passed the boundary. Only the first call per update counts. */
 void sr_enhancement_update_waits(void);
+/* A gated call with runs_on_press (section 9.2). The pad code calls the first when a guest read,
+ * peek or latch call is handed a button that was up in the sample handed before. The second, from
+ * generated code at the site, is nonzero when that happened since the current logic update began:
+ * a title that computes its button edges once per update shows a press in that update only, so the
+ * site makes its call in it even when the gate would skip it. Neither changes anything the guest
+ * reads. */
+void sr_enhancement_pad_press_handed(void);
+int sr_enhancement_pad_press(void);
 int sr_enhancement_logic_slowed(unsigned *rate);
 /* A clip_x_widen site (section 10.8), from generated code right after the call at the site
  * returns: the guest pointer `base` plus each of the `count` offsets addresses a column-major 4x4
@@ -2630,12 +2638,28 @@ int      gui_on(void);
  * the window can show the game, its pause menu and its HUD in (#4545). gui_init named the stop
  * (DISPLAY_UNSUPPORTED and its stop event); the driver then ends the run before the game starts. */
 int      gui_display_refused(void);
+/* 1 when no presenter could open the game window and the launch needs one (SR_WINDOW_REQUIRED,
+ * #5083). gui_init named the stop (WINDOW_UNAVAILABLE and its stop event); the driver then ends
+ * the run before the game starts. */
+int      gui_window_refused(void);
 int      gui_interactive(void);                  /* 1 when a person is at a real window: not offscreen, headless or acceptance */
 /* 1 when a system dialog (the message dialog, the savedata list) should wait on a person: one is
  * at a visible window that can draw it (dialog_ui.h dialog_ui_wanted; SR_DIALOG_UI). 0 in a
  * hidden, headless or automated run, which keeps the answer given at once. Makes the in-game UI
  * on first use. */
 int      gui_dialog_host(void);
+/* A short message from the runtime itself, for the person at the window: `head` (a caption)
+ * over `text` (one or two sentences), in the top-right toast the player's own messages use, for
+ * 3 s. For a refusal the game is told about with a PSP error (a refused save, a protected disc
+ * file that could not be read; #4850, #4948, #4939); the caller's own log line stays the record.
+ * Any thread may call it. The SDL3/Vulkan presenter shows it, making the in-game UI on first use;
+ * a run that cannot show it (hidden, headless, the GDI or offscreen presenter, no UI) says so in
+ * one TOAST: line per message. Four messages wait at most; a fifth passes over the oldest. */
+void     gui_toast(const char *head, const char *text);
+/* 1 while this game's ad hoc session is connected to Online play or Local play: `what`, something
+ * that would change the game, must not be switched on then (#5841). The refusal is logged by that
+ * name and the player is told. 0, with nothing said, otherwise (hle_network.c). */
+int      sr_net_refuses_during_session(const char *what);
 uint32_t gui_buttons(void);
 uint32_t gui_consume_button_pulses(void);          /* after one PSP VBLANK sample: the pulses it cleared */
 uint64_t gui_input_poll_ns(void);                  /* host clock of the last input poll (ace.h) */
@@ -2897,9 +2921,10 @@ int sched_clock_deterministic(void);
 /* Fast forward (docs/ENHANCEMENT_CONTRACT.md section 10.15). While the game window's keys ask
  * for it (ace_ff_requested(), ace.h) in an Enhanced or Ace run on the paced clock, guest time,
  * VBLANKs and timed waits run SCHED_FAST_FORWARD_SPEED times as fast as the host clock, and the
- * host audio device is given no audio. It is off during the pause, and it never runs in an
- * Authentic run or under the deterministic or turbo clocks: there the keys change nothing and
- * pacing is as before. The scheduler applies a change at its next VBLANK. */
+ * host audio device is given no audio. It is off during the pause and in an online room
+ * (ace_online_room, ace.h), and it never runs in an Authentic run or under the deterministic or
+ * turbo clocks: there the keys change nothing and pacing is as before. The scheduler applies a
+ * change at its next VBLANK. */
 #define SCHED_FAST_FORWARD_SPEED 3u
 /* 1 while guest time runs fast. */
 int sched_fast_forward_on(void);

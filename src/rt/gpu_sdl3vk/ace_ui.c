@@ -390,10 +390,10 @@ static const int s_toast_mark_ground[] = {0, 1, 0, 0};
 /* The toast: a fixed width (ACE_UI_HOST_TOAST_WIDTH, less where the window is narrower), at the
  * top right where it always stood, on the chip's opaque dark fill so it reads over a bright game
  * frame, with an accent edge down its left side. The icon slot, then the eyebrow in the accent,
- * the title in the strong style on at most two lines (an ellipsis ends a longer one), and the
- * detail in the dim style. It fades out with host_toast_alpha. */
+ * the title in the strong style on at most `lines` lines (an ellipsis ends a longer one), and
+ * the detail in the dim style. It fades out with host_toast_alpha. */
 static void host_toast_layout(NkUi *ui, const NkUiTheme *theme, const AceUiFrame *f,
-                              float logical_w) {
+                              float logical_w, int lines) {
     const float a = f->host_toast_alpha;
     const float edge = 4.0f;
     float chip_w = logical_w - 2.0f * NK_UI_SPACE_4;
@@ -484,10 +484,9 @@ static void host_toast_layout(NkUi *ui, const NkUiTheme *theme, const AceUiFrame
                            one_line(ui, nk_ui_text_clamp(ui, f->host_toast_head, &head, inner, 1)),
                            &head);
             const char *rest = f->host_toast;
-            for (int line = 0; line < ACE_UI_HOST_TOAST_LINES && rest && rest[0]; line++)
+            for (int line = 0; line < lines && rest && rest[0]; line++)
                 nk_ui_text(ui, ACE_UI_ID_HOST_TOAST_TEXT + (NkUiId)line,
-                           words_line(ui, &rest, &words, inner,
-                                      line + 1 == ACE_UI_HOST_TOAST_LINES), &words);
+                           words_line(ui, &rest, &words, inner, line + 1 == lines), &words);
             if (f->host_toast_detail && f->host_toast_detail[0])
                 nk_ui_text(ui, ACE_UI_ID_HOST_TOAST_DETAIL,
                            one_line(ui, nk_ui_text_clamp(ui, f->host_toast_detail, &detail,
@@ -1112,7 +1111,9 @@ static int ace_ui_layout_frame(NkUi *ui, const AceUiFrame *f) {
                                    sizing(NK_UI_SIZE_FIXED, 1.0f), 0.0f);
         if (nk_ui_begin_container(ui, ACE_UI_ID_SPACER, &spacer, NULL)) nk_ui_end_container(ui);
         if (show_toast) {
-            host_toast_layout(ui, theme, f, scale.logical_w);
+            host_toast_layout(ui, theme, f, scale.logical_w,
+                              keyboard_open || save_list_open(f) ? ACE_UI_HOST_TOAST_LINES_SHORT
+                                                                 : ACE_UI_HOST_TOAST_LINES);
         } else if (show_notice) {
             NkUiLayout chip = layout(NK_UI_LAYOUT_COLUMN, sizing(NK_UI_SIZE_FIT, 0.0f),
                                      sizing(NK_UI_SIZE_FIT, 0.0f), 2.0f);
@@ -1439,9 +1440,11 @@ void ace_ui_keyboard_hits(OskHitMap *hits, const NkUiDrawList *list, int width, 
     }
 }
 
-int ace_ui_record(AceUi *ui, const AceUiTarget *t, const AceUiFrame *f, int *dialog_drawn) {
+int ace_ui_record(AceUi *ui, const AceUiTarget *t, const AceUiFrame *f,
+                  int *dialog_drawn, int *notice_drawn) {
     if (f && f->keyboard_hits) memset(f->keyboard_hits, 0, sizeof(*f->keyboard_hits));
     if (dialog_drawn) *dialog_drawn = 0;
+    if (notice_drawn) *notice_drawn = 0;
     if (!ui || !t || !t->cmd || !f || !ace_ui_frame_wants(f)) return 0;
     if (t->image_index >= t->image_count || t->frame_slot >= ui->init.frames_in_flight) return 0;
     if (!ensure_pass(ui, t->format) || !ensure_targets(ui, t)) return 0;
@@ -1465,6 +1468,16 @@ int ace_ui_record(AceUi *ui, const AceUiTarget *t, const AceUiFrame *f, int *dia
     struct VkCommandBuffer_T *cmd = (struct VkCommandBuffer_T *)t->cmd;
     NkUiVkTrack track;
     dialog_track(f, &track);
+    const int track_notice = notice_drawn && !track.required_count && f->host_notice && f->host_notice[0];
+    if (track_notice) {
+        track.required[track.required_count++] = ACE_UI_ID_HOST_NOTICE_TEXT;
+        if (f->host_notice_head && f->host_notice_head[0])
+            track.required[track.required_count++] = ACE_UI_ID_HOST_NOTICE_HEAD;
+        if (f->host_notice_hint && f->host_notice_hint[0])
+            track.required[track.required_count++] = ACE_UI_ID_HOST_NOTICE_HINT;
+        for (NkUiId line = 1; line < ACE_UI_HOST_NOTICE_LINES; ++line)
+            track.optional[track.optional_count++] = ACE_UI_ID_HOST_NOTICE_TEXT + line;
+    }
     if (!nk_ui_vk_prepare_tracked(ui->vk, list, cmd, t->frame_slot, &track)) return 0;
     VkRenderPassBeginInfo rbi;
     memset(&rbi, 0, sizeof(rbi));
@@ -1483,7 +1496,9 @@ int ace_ui_record(AceUi *ui, const AceUiTarget *t, const AceUiFrame *f, int *dia
         f->keyboard_hits->field = f->keyboard->field;
     }
     if (dialog_drawn) {
-        *dialog_drawn = result.tracked && (message_complete || !dialog_open(f) || !f->dialog->yesno);
+        *dialog_drawn = !track_notice && result.tracked &&
+                       (message_complete || !dialog_open(f) || !f->dialog->yesno);
     }
+    if (notice_drawn) *notice_drawn = track_notice && result.tracked;
     return result.any;
 }

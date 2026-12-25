@@ -706,7 +706,8 @@ static bool disc_decode(const char *source_path, const char *out_path, bool comp
         if (!sink.f) {
             ok = disc_fail(status, NK_DISC_WRITE_FAILED,
                            "The expanded disc image could not be created in Nakagawa's data "
-                           "folder.");
+                           "folder. Check that the drive has enough free space, then try "
+                           "again.");
             goto close_source;
         }
         setvbuf(sink.f, NULL, _IOFBF, NK_DISC_IO_BUFFER);
@@ -1522,7 +1523,7 @@ static bool disc_import_locked(const char *source, const char *data_root,
         (void)nk_remove_utf8(paths->staging);
         return disc_fail(status, NK_DISC_NOT_PSP,
                          "This disc image isn't a PSP game: it has no PSP_GAME folder. "
-                         "Choose the disc image of a PSP game disc.");
+                         "Choose the disc image of a PSP game.");
     }
     if (!disc_id_valid(meta.disc_id)) {
         (void)nk_remove_utf8(paths->staging);

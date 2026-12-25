@@ -311,7 +311,8 @@ def _reg(nid: str, classification: str, status: str, name: str = "sceKernelCreat
 
 def _owner_row(registrations: list[dict]) -> dict:
     census = waits_census.build_census(SAMPLE_MATRIX, manifest={"registrations": registrations})
-    return next(r for r in census["rows"] if r["api"] == "sceKernelCreateMbx")
+    row: dict = next(r for r in census["rows"] if r["api"] == "sceKernelCreateMbx")
+    return row
 
 
 class ExtractApisEdgeTests(unittest.TestCase):

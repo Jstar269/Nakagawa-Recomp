@@ -512,6 +512,12 @@ $(PLAYER_UI_TEST_EXE): $(PLAYER_SRCS) $(PLAYER_UI_TEST_OBJS) $(PLAYER_UI_TEST_DE
 	$(file >$(PLAYER_UI_TEST_LINK_RSP),$(subst \,/,$(PLAYER_UI_TEST_OBJS) $(PLAYER_LINK_SRCS)))
 	$(CC) $(RUNTIME_OPT) -Wall -Wextra -DNK_PLAYER_UI_REGRESSION_TEST $(PLAYER_NK_UI_DEFS) \
 		$(PLAYER_UI_TEST_LINK_FLAGS) @$(PLAYER_UI_TEST_LINK_RSP) $(PLAYER_UI_TEST_SUPPORT) $(REPRODUCIBLE_LINK_FLAG) -o $@
+# The build-tools tests run this player with an empty PATH to hide the host's tools, so on
+# Windows it finds SDL3 and its closure only in its own folder: stage them there, as the player
+# target does (#5295). Elsewhere the system loader finds them without PATH.
+ifeq ($(OS),Windows_NT)
+	"$(PYTHON)" tools/stage_runtime_dlls.py --target $(patsubst %/,%,$(dir $@)) --include-ui-fonts --refresh
+endif
 
 $(PLAYER_UI_PSEUDO_CATALOG): src/ui/nk_ui_text.h tests/native/test_player_ui.py
 	"$(PYTHON)" tests/native/test_player_ui.py --write-pseudo-catalog "$@"

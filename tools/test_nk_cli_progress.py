@@ -1140,6 +1140,7 @@ class NkCliProgressTests(unittest.TestCase):
                     "--game-elf", str(elf), "--output-dir", str(output), *argv_extra,
                 ])
             self.assertFalse(output.exists())
+        self.probed_environ = probes.call_args.args[0] if probes.called else {}
         return status, stderr.getvalue(), probes.called, later.called, refusal
 
     def test_the_planner_refuses_a_linux_build_without_the_development_files_by_name(self) -> None:
@@ -1364,8 +1365,10 @@ class NkCliProgressTests(unittest.TestCase):
         self.assertEqual(tuple(command[4:-1:2]), evals)
         self.assertEqual(command[-1], "nk-vulkan-build-probe")
         # The build's environment as it is (VULKAN_SDK, CC, LDFLAGS are Make's to read), in
-        # the folder whose Makefile the build runs.
-        self.assertEqual(kwargs["env"], environ)
+        # the folder whose Makefile the build runs. Only the language is set: the answer is read
+        # from the linker's English words.
+        self.assertEqual(kwargs["env"], {**environ, "LC_ALL": "C", "LANGUAGE": ""})
+        self.assertNotIn("LC_ALL", environ)
         self.assertEqual(Path(kwargs["cwd"]), ROOT)
         self.assertEqual(probe("NK_VULKAN_HEADER=found\n" + linked, environ, defined,
                                make_command="gmake"), (True, True))
@@ -1461,8 +1464,74 @@ class NkCliProgressTests(unittest.TestCase):
                 patch.object(title_codegen_plan.os, "environ", planner_environ), \
                 patch.object(nk_doctor_checks, "linux_build_library_gaps",
                              return_value=None) as gaps:
-            title_codegen_plan._refuse_missing_build_libraries("host", "gmake")
-        gaps.assert_called_once_with(planner_environ, make_command="gmake")
+            title_codegen_plan._refuse_missing_build_libraries("host", "gmake", "/nk/python3.14")
+        # With the Python the build hands Make: a Linux system may have no `python` command.
+        gaps.assert_called_once_with({**planner_environ, "PYTHON": "/nk/python3.14"},
+                                     make_command="gmake")
+
+    def test_the_planner_checks_the_libraries_with_its_own_python(self) -> None:
+        self._planner_library_check(["--check-build-libraries", "--python-command", "/nk/python3.14"])
+        self.assertEqual(self.probed_environ["PYTHON"], "/nk/python3.14")
+
+    @unittest.skipUnless(sys.platform.startswith("linux"),
+                         "LINUX_ONLY: the Vulkan probe runs the Linux build's own Make and compiler")
+    def test_the_real_library_check_needs_no_python_command(self) -> None:
+        """Ubuntu 24.04 has no `python` command. Make runs its tools with $(PYTHON), so without
+        the planner's Python every new game build was refused."""
+        import shutil
+        import title_codegen_plan
+
+        with self._loader_stand_in() as environ:
+            commands = Path(environ["VULKAN_SDK"]) / "commands"
+            commands.mkdir()
+            for folder in environ["PATH"].split(os.pathsep):
+                for tool in Path(folder).glob("*"):
+                    if tool.name not in ("python", "python3") and not (commands / tool.name).is_symlink():
+                        (commands / tool.name).symlink_to(tool)
+            environ["PATH"] = str(commands)
+            self.assertIsNone(shutil.which("python", path=environ["PATH"]))
+            with patch.dict(os.environ, environ, clear=True), \
+                    patch.object(nk_doctor_checks, "linux_sdl3_gap", return_value=None):
+                title_codegen_plan._refuse_missing_build_libraries("host", None, sys.executable)
+
+    @unittest.skipUnless(sys.platform.startswith("linux"),
+                         "LINUX_ONLY: the Vulkan probe runs the Linux build's own Make and compiler")
+    def test_the_real_vulkan_probe_reads_a_translated_linker(self) -> None:
+        """binutils prints in the desktop's language. The compiler here is the real one, its words
+        put into German unless the caller asks for the C locale, as gettext decides it."""
+        with self._loader_stand_in() as environ:
+            compiler = Path(environ["VULKAN_SDK"]) / "gcc"
+            compiler.write_text(
+                "#!/bin/sh\n"
+                f"real='{environ.get('CC') or 'gcc'}'\n"
+                'if [ "$LC_ALL" = C ] && [ -z "$LANGUAGE" ]; then exec $real "$@"; fi\n'
+                "$real \"$@\" 2>&1 | "
+                "sed 's/: reference to /: Referenz auf /; s/: definition of /: Definition von /'\n",
+                encoding="ascii")
+            compiler.chmod(0o755)
+            environ.update(CC=str(compiler), LC_ALL="de_DE.UTF-8", LANGUAGE="de", PYTHON=sys.executable)
+            self.assertEqual(nk_doctor_checks.linux_vulkan_gaps(environ), (True, True))
+
+    @contextlib.contextmanager
+    def _loader_stand_in(self):
+        """An environment whose VULKAN_SDK holds a stand-in header and loader library."""
+        import shutil
+
+        compiler = os.environ.get("CC") or "gcc"
+        if shutil.which("make") is None or shutil.which(compiler) is None:
+            self.skipTest("TOOLCHAIN_MISSING: the Vulkan probe needs make and a C compiler")
+        with tempfile.TemporaryDirectory(prefix="nk_cli_vulkan_test_") as tmpdir:
+            sdk = Path(tmpdir)
+            (sdk / "lib").mkdir()
+            (sdk / "include" / "vulkan").mkdir(parents=True)
+            (sdk / "include" / "vulkan" / "vulkan.h").write_text("/* scratch */\n", encoding="ascii")
+            subprocess.run([compiler, "-shared", "-fPIC", "-x", "c", "-", "-o",
+                            str(sdk / "lib" / "libvulkan_nk_4053.so")],
+                           input="void *vkGetInstanceProcAddr(void *i, const char *n) "
+                                 "{ (void)i; (void)n; return 0; }\n", text=True, check=True)
+            environ = {name: value for name, value in os.environ.items()
+                       if name not in {"PYTHON", "LDFLAGS", "CFLAGS"}}
+            yield {**environ, "VULKAN_SDK": str(sdk), "LIBS": "-lvulkan_nk_4053 -lm"}
 
     @unittest.skipUnless(sys.platform.startswith("linux"),
                          "LINUX_ONLY: the Vulkan probe runs the Linux build's own Make and compiler")
@@ -1810,14 +1879,15 @@ class NkCliVramTests(unittest.TestCase):
         add("indexed4", 12, 2, 1, 2, "CLUT4", [(255, 0, 0, 255), (0, 255, 0, 255)])
         add("indexed8", 14, 2, 1, 2, "CLUT8", [(0, 255, 0, 255), (255, 0, 0, 255)])
 
-        image[32:40] = bytes((0, 0, 0, 0, 0x1F, 0, 0xE0, 0x07))
-        add("dxt1", 32, 4, 4, 4, "DXT1", [(255, 0, 0, 255)] * 16)
-        image[40:48] = bytes((0, 0, 0, 0, 0x1F, 0, 0xE0, 0x07))
+        # A DXT endpoint holds red in its high bits and expands with zeros; DXT3 alpha 15 is 240.
+        image[32:40] = bytes((0, 0, 0, 0, 0, 0xF8, 0xE0, 0x07))
+        add("dxt1", 32, 4, 4, 4, "DXT1", [(248, 0, 0, 255)] * 16)
+        image[40:48] = bytes((0, 0, 0, 0, 0, 0xF8, 0xE0, 0x07))
         image[48:56] = bytes((0xFF,) * 8)
-        add("dxt3", 40, 4, 4, 4, "DXT3", [(255, 0, 0, 255)] * 16)
-        image[56:64] = bytes((0, 0, 0, 0, 0x1F, 0, 0xE0, 0x07))
+        add("dxt3", 40, 4, 4, 4, "DXT3", [(248, 0, 0, 240)] * 16)
+        image[56:64] = bytes((0, 0, 0, 0, 0, 0xF8, 0xE0, 0x07))
         image[70:72] = bytes((255, 0))
-        add("dxt5", 56, 4, 4, 4, "DXT5", [(255, 0, 0, 255)] * 16)
+        add("dxt5", 56, 4, 4, 4, "DXT5", [(248, 0, 0, 255)] * 16)
         struct.pack_into("<HH", image, 80, 0x001F, 0x07E0)
         struct.pack_into("<HH", image, 96, 0xF800, 0xFFFF)
         add("swizzled", 80, 2, 2, 8, "5650", [
@@ -1854,9 +1924,9 @@ class NkCliVramTests(unittest.TestCase):
                      "loaded_data_hex": (palette + bytes(2048 - len(palette))).hex()},
             "surfaces": surfaces,
         }), encoding="utf-8")
-        expected["dxt1"] = [(255, 0, 0, 255)] * 16
-        expected["dxt3"] = [(255, 0, 0, 255)] * 16
-        expected["dxt5"] = [(255, 0, 0, 255)] * 16
+        expected["dxt1"] = [(248, 0, 0, 255)] * 16
+        expected["dxt3"] = [(248, 0, 0, 240)] * 16
+        expected["dxt5"] = [(248, 0, 0, 255)] * 16
         return sidecar_path, expected
 
     def test_vram_sidecar_decodes_supported_formats_to_expected_png_pixels(self) -> None:

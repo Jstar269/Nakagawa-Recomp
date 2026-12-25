@@ -706,6 +706,9 @@ class LibraryBuildTests(unittest.TestCase):
         again = decrypt_tool.decrypt_disc(encrypted, self.data, "TEST70060", runner=runner)
         self.assertEqual(len(seen), 1, "a decrypted copy already there is kept")
         self.assertEqual(again[0]["message"], "kept the decrypted copy already there")
+        # A kept copy is told apart from a file decrypted now (#5127 review).
+        self.assertIs(again[0].get("kept"), True)
+        self.assertNotIn("kept", rows[0])
         self.assertEqual(decrypt_tool.decrypt_disc(plain, self.data, "TEST70061", runner=runner),
                          [], "a plain executable needs nothing")
 
@@ -720,6 +723,32 @@ class LibraryBuildTests(unittest.TestCase):
                           ("EBOOT.elf", 0, None)])
         self.assertIn("DUPLICATE_DISC_MODULE_BASENAME", rows[0]["message"])
         self.assertTrue(target.is_file())
+
+    def test_decrypt_disc_builds_the_tool_only_when_a_file_needs_it(self) -> None:
+        """The command line runs the disc check on every route (#5127), so a plain disc, or one
+        whose decrypted copy is already there, must not need the tool or a compiler."""
+        plain = self.discs / "plain-lazy.iso"
+        create_test_iso_with_executables(plain, b"\x7fELF" + b"\0" * 60, disc_id="TEST70065")
+        encrypted = self.discs / "encrypted-lazy.iso"
+        create_test_iso_with_executables(encrypted, b"~PSP" + b"\0" * 60, disc_id="TEST70066")
+        target = self.data / "titles" / "TEST70066" / "decrypted" / "EBOOT.elf"
+        target.parent.mkdir(parents=True)
+        target.write_bytes(build_plain_mips_elf())
+        calls: list[str] = []
+
+        def no_tool() -> Path:
+            calls.append("built")
+            raise RuntimeError("no C compiler found")
+
+        self.assertEqual(decrypt_tool.decrypt_disc(plain, self.data, "TEST70065", no_tool), [])
+        rows = decrypt_tool.decrypt_disc(encrypted, self.data, "TEST70066", no_tool)
+        self.assertEqual([(row["name"], row["status"]) for row in rows], [("EBOOT.elf", 0)])
+        self.assertEqual(calls, [])
+        target.unlink()
+        with self.assertRaisesRegex(RuntimeError, "no C compiler"):
+            decrypt_tool.decrypt_disc(encrypted, self.data, "TEST70066", no_tool)
+        self.assertEqual(calls, ["built"])
+        self.assertEqual(sorted(path.name for path in target.parent.iterdir()), [])
 
     def test_decrypt_disc_does_not_publish_a_partial_output(self) -> None:
         encrypted = self.discs / "partial-output.iso"

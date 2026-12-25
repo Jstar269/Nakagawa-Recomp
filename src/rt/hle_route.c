@@ -1504,7 +1504,10 @@ static int ctrl_pulse_would_be_suppressed(uint32_t keys) {
     return gui_interactive() && !ctrl_pulse_requested();
 }
 #ifdef SR_HLE_THREAD_SELFTEST
-void sr_ctrl_test_reset_live_input(void) { s_live_input_seen = 0; }
+void sr_ctrl_test_reset_live_input(void) {
+    s_live_input_seen = 0;
+    s_ctrl_dialog_held = 0u;
+}
 int sr_ctrl_test_live_input_seen(void) { return s_live_input_seen; }
 /* Exercise the exact production gate with synthetic key masks (the harness stubs
  * gui_on()/gui_buttons() to neutral, so production keys are always 0 there). */
@@ -1680,11 +1683,20 @@ void sr_ctrl_sample(void) {
     sr_dialog_ui_pad(scripted_keys, pulses);
     /* The keyboard owns every sample taken while it is open, including the one whose press
      * confirms or cancels it: that press closed the dialog and must not reach the title as a
-     * START or CIRCLE in the same frame. Masking the pad while the keyboard is open is a
-     * project choice, not yet measured on hardware. */
+     * START or CIRCLE. Masking the pad while the keyboard is open is a project choice, not yet
+     * measured on hardware. A button still held when the dialog closes stays the dialog's until
+     * it is released (#5246): the title read nothing while the dialog was open, so the held
+     * button would reach it as a new press. Assumed, not measured: on a PSP the title keeps
+     * reading the pad under a utility dialog, so a button held across the close is no new press. */
     keyboard_took_sample = keyboard_took_sample || dialog_took_sample || sr_osk_overlay_active() ||
                            sr_dialog_ui_active();
-    if (keyboard_took_sample) buttons = 0u;
+    if (keyboard_took_sample) {
+        s_ctrl_dialog_held = buttons;
+        buttons = 0u;
+    } else {
+        s_ctrl_dialog_held &= buttons;
+        buttons &= ~s_ctrl_dialog_held;
+    }
     /* Late pad sampling (ace.h): a button pulse a refresh consumed into the previous sample, which
      * no guest call was handed, would without the part still be pending here, so this sample
      * carries it, and keeps it as a tap if it is refreshed in turn. 0 unless a refresh ran. */
@@ -2160,7 +2172,23 @@ void sr_enhancement_update_waits(void) {
     (void)ace_pad_plan_wait(ace_pad_plan(), sched_host_now_ns());
 }
 
+/* The logic update in which a guest call was last handed a new button press (contract section
+ * 9.2, runs_on_press). Host state only: nothing the guest reads changes. */
+static uint32_t s_enh_press_update;
+static int s_enh_press_seen;
+
+void sr_enhancement_pad_press_handed(void) {
+    if (!s_enh_updates) return;
+    s_enh_press_update = *s_enh_updates;
+    s_enh_press_seen = 1;
+}
+
+int sr_enhancement_pad_press(void) {
+    return s_enh_press_seen && s_enh_updates && s_enh_press_update == *s_enh_updates;
+}
+
 void sr_enhancement_register_updates(const volatile uint32_t *counter) {
+    s_enh_press_seen = 0;
 #ifdef SR_SDL3VK
     /* Re-registering the same observed counter can legitimately expose a reset to zero. */
     if (counter != s_enh_updates || !g_timing_package_on) s_enh_boundary_seen = 0;

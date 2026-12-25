@@ -60,6 +60,12 @@ from nk_core.types import TitleProfile  # noqa: E402
 from makefile_text import read_makefile  # noqa: E402
 
 
+# The name the Makefile gives a title executable on this host: $(GAME_NAME)$(EXE_EXT), and EXE_EXT
+# is ".exe" on Windows and empty elsewhere (mk/runtime_sources.mk, #5263). Spelled out here, not
+# read from the generator, so a generator that asks for the wrong name fails.
+HOST_EXE = ".exe" if os.name == "nt" else ""
+
+
 SPEC = importlib.util.spec_from_file_location("production_smoke_generator", GENERATOR_PATH)
 if SPEC is None or SPEC.loader is None:
     raise RuntimeError(f"cannot load {GENERATOR_PATH}")
@@ -507,7 +513,7 @@ class TestProductionSmoke(unittest.TestCase):
         helper_bytes = generator.expected_helper_bytes("aot")
         image[generator.HELPER - generator.BASE:generator.HELPER - generator.BASE + len(helper_bytes)] = helper_bytes
         (build_dir / "production_smoke_image.bin").write_bytes(bytes(image))
-        (build_dir / "production_smoke.exe").write_bytes(b"MZ-fake")
+        (build_dir / f"production_smoke{HOST_EXE}").write_bytes(b"MZ-fake")
 
         (build_dir / "production_smoke_recomp.c").write_text(
             f"sr_exec_span_register(0x{generator.BASE:08x}u, "
@@ -712,6 +718,45 @@ class TestProductionSmoke(unittest.TestCase):
         )
 
 
+class TestExecutableName(unittest.TestCase):
+    """#5263: every step names the executable the build writes on this host, so a Linux build's
+    production_smoke is not reported missing as production_smoke.exe."""
+
+    def test_verify_finds_the_executable_the_build_writes(self):
+        for mode in ("aot", "aot-gap"):
+            stem = "production_smoke" if mode == "aot" else "production_smoke_gap"
+            with self.subTest(mode=mode), tempfile.TemporaryDirectory() as tmp:
+                build_dir = Path(tmp)
+                with contextlib.redirect_stdout(io.StringIO()):
+                    self.assertEqual(generator.generate(build_dir / "fixture", mode), 0)
+                for name in (f"{stem}{HOST_EXE}", f"{stem}_image.bin", f"{stem}.map",
+                             f"{stem}_recomp.c", f"{stem}_recomp_funcs.h", f"{stem}_imports.toml"):
+                    (build_dir / name).write_bytes(b"")
+                # Every file the build writes is there, so verify goes past its missing-file
+                # check and stops at the first check of their contents.
+                with self.assertRaisesRegex(
+                    RuntimeError, r"^expected \d+ generated chunk sources and objects"
+                ):
+                    generator.verify(build_dir, mode)
+
+    def test_runs_spawn_the_executable_the_build_writes(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            build_dir = Path(tmp)
+            want = (build_dir / f"production_smoke{HOST_EXE}").resolve()
+            spawned = []
+
+            def fake_run(command, **kwargs):
+                spawned.append(Path(command[0]))
+                return subprocess.CompletedProcess(list(command), 1, stdout="", stderr="")
+
+            with mock.patch.object(generator.subprocess, "run", side_effect=fake_run), \
+                    contextlib.redirect_stderr(io.StringIO()):
+                for step in (generator.run, generator.refuse_channel):
+                    with self.assertRaises(RuntimeError):
+                        step(build_dir, mode="aot")
+            self.assertEqual(spawned, [want, want])
+
+
 class TestStagedRunFailClosed(unittest.TestCase):
     """A broken staging path must fail closed with a named error."""
 
@@ -720,7 +765,7 @@ class TestStagedRunFailClosed(unittest.TestCase):
     def _dummy_build_dir(self, root: Path) -> Path:
         build_dir = root / "build"
         build_dir.mkdir()
-        (build_dir / "production_smoke.exe").write_bytes(b"MZ-stub-not-executed")
+        (build_dir / f"production_smoke{HOST_EXE}").write_bytes(b"MZ-stub-not-executed")
         return build_dir
 
     def test_staging_helper_fails_closed_on_impossible_stage_dir(self):
@@ -731,7 +776,7 @@ class TestStagedRunFailClosed(unittest.TestCase):
             blocker.write_text("a file, not a directory", encoding="utf-8")
             with self.assertRaisesRegex(RuntimeError, self.STAGING_ERROR):
                 generator.stage_executable(
-                    build_dir / "production_smoke.exe", blocker / "stage"
+                    build_dir / f"production_smoke{HOST_EXE}", blocker / "stage"
                 )
 
     def test_run_staged_cli_fails_closed_on_impossible_stage_dir(self):
@@ -768,13 +813,13 @@ class TestStagedRunFailClosed(unittest.TestCase):
             with mock.patch.object(generator.subprocess, "run", side_effect=fake_run):
                 with self.assertRaises(RuntimeError):
                     generator.run_staged(build_dir, mode="aot", stage_dir=stage_dir)
-            staged = stage_dir / "production_smoke.exe"
+            staged = stage_dir / f"production_smoke{HOST_EXE}"
             self.assertTrue(staged.is_file())
             self.assertTrue(os.path.isabs(captured["command"][0]))
             self.assertEqual(Path(captured["command"][0]).resolve(), staged.resolve())
             self.assertNotEqual(
                 Path(captured["command"][0]).resolve(),
-                (build_dir / "production_smoke.exe").resolve(),
+                (build_dir / f"production_smoke{HOST_EXE}").resolve(),
             )
 
 
@@ -941,6 +986,94 @@ class TestProductionSmokePackage(unittest.TestCase):
         self.assertEqual(staged.read_bytes(), source.read_bytes())
         safe = self.fixture_dir / "guest.prx"
         self.assertEqual(title_codegen_plan._stage_for_make(safe, stage, "x"), safe)
+
+    @unittest.skipUnless(sys.platform == "win32", "SKIP: Windows only")
+    def test_make_gets_only_plain_names(self):
+        """#5618: Make itself, the folder it runs in and every path it is given, below such a folder."""
+        for folder in ("Łukasz", "Иван", "O'Brien", "R&D", "Zoë"):
+            with self.subTest(folder=folder):
+                # GCC would put the folder's own name in a dependency file, for Make to read.
+                for command in self.assert_make_gets_only_plain_names(folder):
+                    self.assertIn("DEPFLAGS=", command)
+        # Make reads these names. The second gets a new workspace too, for its space.
+        for folder in ("Lukas", "Jane Doe"):
+            with self.subTest(folder=folder):
+                for command in self.assert_make_gets_only_plain_names(folder):
+                    self.assertNotIn("DEPFLAGS=", command)
+
+    def assert_make_gets_only_plain_names(self, folder):
+        import _winapi
+        from nk_core import plain_names
+
+        base = self.root / folder
+        (base / "tools").mkdir(parents=True)
+        for name in ("make.exe", "gcc.exe"):
+            (base / "tools" / name).write_bytes(b"")
+        _winapi.CreateJunction(str(title_codegen_plan.ROOT), str(base / "source"))
+        names = plain_names.PlainNames()
+        self.addCleanup(names.close)
+        real_which, real_run, calls = shutil.which, subprocess.run, []
+
+        def record_make(command, *args, **kwargs):
+            if Path(command[0]).name == "make.exe":
+                calls.append((command, str(kwargs["cwd"]), dict(kwargs["env"])))
+                self.assertTrue(os.path.samefile(command[0], base / "tools" / "make.exe"))
+                self.assertTrue(os.path.samefile(kwargs["cwd"], title_codegen_plan.ROOT))
+                return subprocess.CompletedProcess(command, 0, stdout="")
+            return real_run(command, *args, **kwargs)
+
+        with (
+            mock.patch.dict(os.environ, {"CC": "gcc"}),
+            mock.patch.object(plain_names, "NAMES", names),
+            mock.patch.object(title_codegen_plan, "ROOT", base / "source"),
+            mock.patch.object(title_codegen_plan.shutil, "which", side_effect=lambda name, **kw: (
+                str(base / "tools" / f"{name}.exe") if name in {"make", "gcc"} else real_which(name, **kw))),
+            mock.patch.object(title_codegen_plan, "_version_identity", return_value=("synthetic", "synthetic")),
+            mock.patch.object(title_codegen_plan.subprocess, "run", side_effect=record_make),
+            contextlib.redirect_stdout(io.StringIO()),
+            self.assertRaises(title_codegen_plan.PackageRouteError) as caught,
+        ):
+            os.environ.pop("NK_BUILD_ROOT", None)
+            title_codegen_plan.build_package(
+                self.manifest, manifest_path=self.manifest_path, game_elf=self.fixture_dir / "guest.prx",
+                psp_header=self.fixture_dir / "guest.psp", output_dir=base / "packages" / "pkg",
+                make_command="make",
+            )
+        self.assertEqual(caught.exception.code, "PACKAGE_BUILD_INCOMPLETE", caught.exception)
+        self.assertTrue(calls)
+        for command, cwd, environment in calls:
+            for text in (*command, cwd, *(environment[key] for key in ("BUILD_DIR", "GAME_ELF", "PYTHON"))):
+                self.assertTrue(text.isascii(), text)
+                self.assertFalse(plain_names.needs_plain_name(text.replace("DEPFLAGS=", "")), text)
+        return [command for command, _cwd, _environment in calls]
+
+    @unittest.skipUnless(sys.platform == "win32", "SKIP: Windows only")
+    def test_cleanup_does_not_follow_a_link_in_place_of_the_workspace(self):
+        import _winapi
+
+        build_root, kept = self.root / "build-root", self.root / "kept"
+        build_root.mkdir()
+        kept.mkdir()
+        (kept / "save.bin").write_bytes(b"kept")
+
+        def swap(_path, stage, _label):
+            workspace = stage.parent
+            workspace.rename(self.root / "moved")
+            _winapi.CreateJunction(str(kept), str(workspace))
+            raise title_codegen_plan.PackageRouteError("PACKAGE_TEST", "stopped")
+
+        with mock.patch.dict(os.environ, {"NK_BUILD_ROOT": str(build_root)}), \
+                mock.patch.object(title_codegen_plan, "_stage_for_make", side_effect=swap), \
+                self.assertRaises(title_codegen_plan.PackageRouteError) as caught:
+            title_codegen_plan.build_package(
+                self.manifest,
+                manifest_path=self.manifest_path,
+                game_elf=self.fixture_dir / "guest.prx",
+                psp_header=self.fixture_dir / "guest.psp",
+                output_dir=self.root / "out dir",
+            )
+        self.assertEqual(caught.exception.code, "PACKAGE_TEST")
+        self.assertEqual((kept / "save.bin").read_bytes(), b"kept")
 
     def test_make_unsafe_output_directory_is_refused_with_remedy(self):
         with mock.patch.dict(os.environ, {}, clear=False):
@@ -4210,14 +4343,10 @@ class TestSanitizedBringup(unittest.TestCase):
                     nk_cli, "_find_public_manifest",
                     return_value=(self.root / "synthetic-manifest.json", catalog_manifest),
                 ))
-            if decrypt_with_disc_check:
-                stack.enter_context(mock.patch.object(
-                    nk_cli.subprocess, "run", side_effect=run_only_the_decryption_boundary
-                ))
-            else:
-                stack.enter_context(mock.patch.object(
-                    nk_cli.subprocess, "run", return_value=completed
-                ))
+            # Every bring-up runs the disc check (#5127): its engine is the real one.
+            stack.enter_context(mock.patch.object(
+                nk_cli.subprocess, "run", side_effect=run_only_the_decryption_boundary
+            ))
             stack.enter_context(mock.patch.object(
                 nk_cli.subprocess, "Popen", side_effect=fake_popen
             ))
@@ -4459,25 +4588,17 @@ class TestSanitizedBringup(unittest.TestCase):
         return iso_path, program, module
 
     def test_bringup_disc_check_decrypts_the_disc_and_continues(self):
-        """--decrypt-with-disc-check runs the player's disc check, then the bring-up goes on.
+        """Every bring-up runs the player's disc check, then goes on, with no switch (#5127).
 
-        Failing before: bring-up had no disc check, so an encrypted disc stopped at inspect
-        with advice to open it in the player first, which a launcher driving nk_cli had to
-        reimplement. The engine here is the real nk_decrypt; only the package build and the
-        launch are synthetic."""
+        Failing before: the disc check ran only with --decrypt-with-disc-check, so an
+        encrypted disc stopped at inspect as EXECUTABLE_UNSUPPORTED. The engine here is the
+        real nk_decrypt; only the package build and the launch are synthetic."""
         iso_path, program, module = self._sealed_disc(self.root / "disc-check-case")
         disc_folder = sorted(path.name for path in iso_path.parent.iterdir())
 
-        status, report = self._run_module_fixture(iso_path, self.root / "disc-check-off")
-        self.assertEqual(status, 1)
-        self.assertEqual(report["failure_class"], "EXECUTABLE_UNSUPPORTED")
-        self.assertIn("--decrypt-with-disc-check", nk_cli._bringup_human_summary(report))
-
         printed: list[str] = []
-        work_root = self.root / "disc-check-on"
-        status, report = self._run_module_fixture(
-            iso_path, work_root, decrypt_with_disc_check=True, printed=printed,
-        )
+        work_root = self.root / "disc-check-default"
+        status, report = self._run_module_fixture(iso_path, work_root, printed=printed)
         self.assertEqual(status, 0, (report, printed))
         self.assertEqual(report["reached_stage"], "launch")
         self.assertEqual(report["failure_class"], "NONE")
@@ -4492,14 +4613,104 @@ class TestSanitizedBringup(unittest.TestCase):
         self.assertEqual(sorted(path.name for path in iso_path.parent.iterdir()), disc_folder)
         self.assertIn("The disc check decrypted 2 of 2 encrypted file(s) on this disc.", printed)
         nk_cli.validate_bringup_report(report)
-        # The command line reaches that route by the documented flag, and only by it.
+
+        # build-package runs the same check: with the decrypted folder gone, its preflight
+        # decrypts the library's disc again before it reads the program.
+        shutil.rmtree(decrypted)
+        user_data = work_root / "work" / "user-data"
+        st = nk_cli._PackageBuild(
+            args=argparse.Namespace(user_data_root=user_data, iso_path=None),
+            stage_observer=None, reporter=nk_cli._BuildProgressReporter(None, None))
+        st.disc_id, st.register_local_identity = "ULUS99998", False
+        stderr = io.StringIO()
+        with mock.patch.object(sys, "stderr", stderr):
+            try:
+                nk_cli._package_preflight(st)
+            except nk_cli.PackageBuildError:
+                pass  # a later step of the preflight; the check has already run
+        self.assertEqual((decrypted / "EBOOT.elf").read_bytes(), program, stderr.getvalue())
+        self.assertEqual((decrypted / "sealed.prx").read_bytes(), module)
+        self.assertIn("The disc check decrypted 2 of 2 encrypted file(s) on this disc.",
+                      stderr.getvalue())
+
+        # The old switch is still accepted, and changes nothing.
+        printed = []
+        status, report = self._run_module_fixture(
+            iso_path, self.root / "disc-check-switch", decrypt_with_disc_check=True,
+            printed=printed,
+        )
+        self.assertEqual((status, report["failure_class"]), (0, "NONE"), (report, printed))
         command = ["nk_cli.py", "bringup", str(iso_path), "--work-dir", str(work_root),
-                   "--report", str(work_root / "bringup.json")]
-        for extra, expected in ((["--decrypt-with-disc-check"], True), ([], False)):
-            with mock.patch.object(sys, "argv", command + extra), \
-                    mock.patch.object(nk_cli, "cmd_bringup", return_value=0) as bringup:
-                self.assertEqual(nk_cli.main(), 0)
-            self.assertIs(bringup.call_args.args[0].decrypt_with_disc_check, expected)
+                   "--report", str(work_root / "bringup.json"), "--decrypt-with-disc-check"]
+        with mock.patch.object(sys, "argv", command), \
+                mock.patch.object(nk_cli, "cmd_bringup", return_value=0) as bringup:
+            self.assertEqual(nk_cli.main(), 0)
+        bringup.assert_called_once()
+
+    def test_a_plain_copy_already_there_is_used_and_kept(self):
+        """A plain program the user placed in the title's folder is not replaced (#5127)."""
+        iso_path, program, module = self._sealed_disc(self.root / "placed-copy-case")
+        placed = program + b"\0" * 16  # still a plain ELF, but not the disc's own bytes
+        printed: list[str] = []
+        work_root = self.root / "placed-copy"
+        status, report = self._run_module_fixture(
+            iso_path, work_root, user_decrypted_eboot=placed, printed=printed,
+        )
+        self.assertEqual(status, 0, (report, printed))
+        decrypted = work_root / "work" / "user-data" / "titles" / "ULUS99998" / "decrypted"
+        self.assertEqual((decrypted / "EBOOT.elf").read_bytes(), placed)
+        self.assertEqual((decrypted / "sealed.prx").read_bytes(), module)
+        # The closing line counts the kept program apart from the module decrypted now,
+        # not as two files decrypted (#5127 review).
+        closing = [line for line in printed if line.startswith("The disc check decrypted")]
+        self.assertEqual(len(closing), 1, printed)
+        self.assertIn("decrypted 1 of 2 ", closing[0])
+        self.assertIn("kept 1 ", closing[0])
+
+    def test_inspect_runs_the_disc_check_and_keeps_its_json_clean(self):
+        """nk_cli inspect decrypts the disc's program by default, its lines on stderr (#5127)."""
+        iso_path, program, module = self._sealed_disc(self.root / "inspect-case")
+        user_root = self.root / "inspect-data"
+        stdout, stderr = io.StringIO(), io.StringIO()
+        args = argparse.Namespace(iso=str(iso_path), json=True, root=str(user_root))
+        with mock.patch.object(sys, "stdout", stdout), mock.patch.object(sys, "stderr", stderr):
+            nk_cli.cmd_inspect(args)
+        payload = json.loads(stdout.getvalue())
+        self.assertEqual(payload["compatibility_preflight"]["selected_executable"], "EBOOT.elf",
+                         stderr.getvalue())
+        decrypted = user_root / "titles" / "ULUS99998" / "decrypted"
+        self.assertEqual((decrypted / "EBOOT.elf").read_bytes(), program)
+        self.assertEqual((decrypted / "sealed.prx").read_bytes(), module)
+        self.assertIn("The disc check decrypted 2 of 2 encrypted file(s) on this disc.",
+                      stderr.getvalue())
+
+    def test_a_disc_check_that_cannot_build_its_tool_is_named_and_inspect_goes_on(self):
+        """A failed nk_decrypt build is "could not run", not a traceback (#5127 review).
+
+        Every route that reads the disc's program now runs the disc check, so the tool's
+        build failing (no C compiler, say) must end the check with a named line and leave the
+        route to its own boundary. The tool function raises the RuntimeError that
+        find_or_build_tool raises when the build fails; the disc check reaches it because the
+        disc's program is sealed and no decrypted copy is there."""
+        iso_path, _program, _module = self._sealed_disc(self.root / "no-tool-case")
+        user_root = self.root / "no-tool-data"
+        stdout, stderr = io.StringIO(), io.StringIO()
+        args = argparse.Namespace(iso=str(iso_path), json=True, root=str(user_root))
+        with mock.patch.object(nk_cli.decrypt_tool, "find_or_build_tool",
+                               side_effect=RuntimeError("nk_decrypt build failed")) as build, \
+                mock.patch.object(sys, "stdout", stdout), mock.patch.object(sys, "stderr", stderr):
+            nk_cli.cmd_inspect(args)
+        build.assert_called_once()
+        lines = stderr.getvalue().splitlines()
+        named = [line for line in lines if "could not run" in line]
+        self.assertEqual(len(named), 1, stderr.getvalue())
+        self.assertIn("nk_decrypt build failed", named[0])
+        self.assertFalse(any(line.startswith("The disc check decrypted") for line in lines))
+        # The JSON still comes, and the program is still the sealed one: nothing was written.
+        payload = json.loads(stdout.getvalue())
+        self.assertNotEqual(payload["compatibility_preflight"]["selected_executable"], "EBOOT.elf")
+        decrypted = user_root / "titles" / "ULUS99998" / "decrypted"
+        self.assertFalse((decrypted / "EBOOT.elf").exists())
 
     def test_bringup_disc_check_names_a_refusal_and_stops_at_the_boundary(self):
         """A file the decryption boundary refuses stays encrypted and is named.

@@ -55,9 +55,10 @@ PlayerSaveSelection player_host_save_folder(uint64_t request, PlayerSaveOperatio
                                              char *path, size_t capacity);
 
 /* Ask the host's file manager to show the folder at path. False when it could
- * not be asked; SDL_GetError() then says why, when it knows. Windows hands the
- * folder to its shell, which reports its own failures; elsewhere SDL opens a
- * file:// URL (xdg-open on Linux). */
+ * not be asked; SDL_GetError() then says why, when it knows. Windows hands an
+ * existing folder to its shell, which reports its own failures, and refuses a
+ * missing one or a file the same way; under SR_WINDOW_HIDDEN it only prints the
+ * folder. Elsewhere SDL opens a file:// URL (xdg-open on Linux). */
 bool player_host_open_folder(const char *path);
 
 /* Whether this run was asked to put nothing on the desktop: SR_WINDOW_HIDDEN set, non-empty

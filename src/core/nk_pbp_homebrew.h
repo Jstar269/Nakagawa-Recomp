@@ -2,8 +2,8 @@
  * Copyright (C) 2026 the Nakagawa Recomp authors
  *
  * Homebrew in an EBOOT.PBP (issue #2143): the player turns a package whose
- * DATA.PSP is a plain, unencrypted user-mode PSP program into a small private
- * disc image and imports that exactly as a picked disc. The image holds
+ * DATA.PSP is a user-mode PSP program, plain or encrypted (below), into a small
+ * private disc image and imports that exactly as a picked disc. The image holds
  * PSP_GAME/PARAM.SFO (the package's title and a placeholder DISC_ID),
  * PSP_GAME/SYSDIR/EBOOT.BIN (the DATA.PSP bytes) and, when the package has
  * one, PSP_GAME/ICON0.PNG. The placeholder is not a retail disc ID, so the
@@ -12,10 +12,22 @@
  * (nk_iso_inspect and nk_non_retail_disc_key in nk_iso.c; the Python disc route
  * in tools/nk_core/iso_inspect.py applies the same rule to the image).
  *
- * Refused by name, never converted: an encrypted DATA.PSP, a DATA.PSP that is
- * not a PSP program, kernel-mode homebrew and custom-firmware plugins, and a
- * program larger than the disc route reads. No package section other than
- * these is executed or extracted.
+ * An encrypted DATA.PSP (a ~PSP container, as signed homebrew has; issue
+ * #5125) goes through the decryption boundary a disc file goes through
+ * (nk_container_decrypt, the caller's NkPbpHomebrewDecrypt): the built-in game
+ * tables and the same refusals of system software (by form, by tag and, for a
+ * package, by the VSH attribute), all before any key is read. The decrypted
+ * program is checked here as a PSP ELF32/MIPS user-mode program and then freed:
+ * the image keeps the package's own encrypted bytes as its EBOOT.BIN, so the
+ * disc route decrypts them into the title's private folder exactly as it
+ * decrypts a disc's.
+ *
+ * Refused by name, never converted: an encrypted DATA.PSP the boundary refuses
+ * or whose result is not such a program, an encrypted DATA.PSP beside a
+ * DATA.PSAR that holds data (a PSN package this route can't read), a DATA.PSP
+ * that is not a PSP program, kernel-mode homebrew and custom-firmware plugins,
+ * and a program larger than the disc route reads. No package section other
+ * than these is executed or extracted.
  */
 
 #ifndef NK_PBP_HOMEBREW_H
@@ -32,13 +44,25 @@ extern "C" {
 #endif
 
 typedef enum NkPbpHomebrewKind {
-    NK_PBP_HB_PROGRAM = 0,   /* a plain user-mode program this route can import */
-    NK_PBP_HB_ENCRYPTED,     /* DATA.PSP is a ~PSP container */
+    NK_PBP_HB_PROGRAM = 0,   /* a user-mode program this route can import (plain, or a
+                                ~PSP container that decrypts to one: encrypted is set) */
+    NK_PBP_HB_ENCRYPTED,     /* DATA.PSP is a ~PSP container that was not decrypted to a
+                                user-mode PSP program: decrypt_result names why */
     NK_PBP_HB_NOT_A_PROGRAM, /* DATA.PSP is empty, not an ELF32 MIPS PSP program, or its
                                 module information lies outside it */
     NK_PBP_HB_KERNEL_MODE,   /* the module declares kernel mode (attribute 0x1000) */
-    NK_PBP_HB_TOO_LARGE      /* DATA.PSP is larger than the disc route reads */
+    NK_PBP_HB_TOO_LARGE,     /* DATA.PSP is larger than the disc route reads */
+    NK_PBP_HB_PACKAGE_DATA   /* DATA.PSP is a ~PSP container and DATA.PSAR holds data this
+                                route does not read (refused before any key is read) */
 } NkPbpHomebrewKind;
+
+/* The decryption boundary an encrypted DATA.PSP is handed to: nk_container_decrypt
+ * (nk_psp_container.h), called with the caller's ctx, whose KeyStore holds the built-in
+ * game tables (nk_keystore_load_builtin). A parameter, not a call, so the programs that
+ * link this file only for the program's Memory Stick folder (nk_launch.c) link no
+ * decryption code. NULL refuses every encrypted DATA.PSP (NK_PBP_HB_ENCRYPTED). */
+typedef int (*NkPbpHomebrewDecrypt)(NkPspCtx *ctx, const uint8_t *data, size_t size,
+                                    uint8_t **out, size_t *out_size);
 
 typedef struct NkPbpHomebrew {
     NkPbpHomebrewKind kind;
@@ -51,6 +75,12 @@ typedef struct NkPbpHomebrew {
     char title[128];
     uint32_t program_size;
     uint32_t icon_size;
+    /* DATA.PSP is a ~PSP container (the image keeps it as it is, for the disc route). */
+    bool encrypted;
+    /* For NK_PBP_HB_ENCRYPTED: the boundary's named result (nk_psp_status_name, such as
+       KEY_REQUIRED or FIRMWARE_OUT_OF_SCOPE), or VALIDATION_FAILURE when the decrypted
+       program is not a PSP ELF32/MIPS program; ctx->message has the detail. */
+    char decrypt_result[32];
 } NkPbpHomebrew;
 
 /* The largest DATA.PSP imported. Homebrew is small, and the program is read and hashed on every
@@ -62,16 +92,20 @@ typedef struct NkPbpHomebrew {
  * NK_PBP_HB_PROGRAM: the package is importable, and out->key is the key its
  * converted disc will have. Otherwise NK_PSP_ERR_UNSUPPORTED with out->kind
  * naming the refusal, or NK_PSP_ERR_INPUT / NK_PSP_ERR_FORMAT when the file
- * cannot be read as a package. Reads the package; writes nothing. */
+ * cannot be read as a package. An encrypted DATA.PSP is decrypted in memory with
+ * decrypt (see NkPbpHomebrewDecrypt) to be checked. Reads the package; writes
+ * nothing. */
 int nk_pbp_homebrew_inspect_file(NkPspCtx *ctx, const char *pbp_path,
-                                 const NkPbpInfo *info, NkPbpHomebrew *out);
+                                 const NkPbpInfo *info, NkPbpHomebrewDecrypt decrypt,
+                                 NkPbpHomebrew *out);
 
 /* Write the private disc image for an importable package to iso_path: to
  * "<iso_path>.converting" first, checked by reading it back as a disc
  * (nk_iso_inspect must name out->key), then renamed into place. A failure or
  * a cancel removes the partial file. callbacks may be NULL. */
 int nk_pbp_homebrew_convert_file(NkPspCtx *ctx, const char *pbp_path,
-                                 const NkPbpInfo *info, const char *iso_path,
+                                 const NkPbpInfo *info, NkPbpHomebrewDecrypt decrypt,
+                                 const char *iso_path,
                                  const NkNpumdimgCallbacks *callbacks, NkPbpHomebrew *out);
 
 /* The program's Memory Stick folder. A PSP runs homebrew from

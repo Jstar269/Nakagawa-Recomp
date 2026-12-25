@@ -61,6 +61,7 @@
 #include <stdint.h>
 #include <inttypes.h>
 #include <string.h>
+#include <limits.h>
 #include <math.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -2669,29 +2670,38 @@ static int tex_coord(int v, int size, int clamp_mode) {
 
 /* ---- DXT block decode (PSP layout: 2-bit index lines FIRST, then the two 565 colors;
  * DXT3/5 append their alpha sub-block AFTER the color sub-block, the reverse of PC DXT).
- * Color endpoints are PSP 565 (r in the low bits) expanded by bit replication, and the
- * 1/3-2/3 mixes use the same integer formulas as PPSSPP's decoder, our reference.
+ * MEASURED on a PSP-3000 (PSP-GE-FAMILY-001, 2026-12-23, 384 texels of 24 generated blocks):
+ * a colour endpoint holds red in its HIGH five bits and blue in the low five, the reverse of
+ * the 5650 texture and frame-buffer format, and its missing low bits are 0, not repeated high
+ * bits; the 1/3-2/3 and 1/2 mixes truncate; and in all three formats a block whose first
+ * colour is not above its second has three colours and black. DXT3's alpha is the nibble << 4.
  * DXT textures are never swizzled: the 4x4 block tiling IS the storage layout. */
 
-static void dxt_color_block(uint32_t base, uint32_t x, uint32_t y, int fourcolor,
+static void dxt_endpoint(uint16_t c, int *r, int *g, int *b) {
+    *r = (c >> 8) & 0xF8;
+    *g = (c >> 3) & 0xFC;
+    *b = (c << 3) & 0xF8;
+}
+
+static void dxt_color_block(uint32_t base, uint32_t x, uint32_t y,
                             int *r, int *g, int *b, int *a) {
     /* base points at the 8-byte color sub-block: u8 lines[4]; u16 color1; u16 color2 */
     uint16_t c1 = MEM_R16(base + 4), c2 = MEM_R16(base + 6);
     int idx = (MEM_R8(base + y) >> (x * 2)) & 3;
-    int r1, g1, b1, a1, r2, g2, b2, a2;
-    unpack_color(c1, 0, &r1, &g1, &b1, &a1);
-    unpack_color(c2, 0, &r2, &g2, &b2, &a2);
+    int r1, g1, b1, r2, g2, b2;
+    dxt_endpoint(c1, &r1, &g1, &b1);
+    dxt_endpoint(c2, &r2, &g2, &b2);
     *a = 255;
     switch (idx) {
         case 0: *r = r1; *g = g1; *b = b1; break;
         case 1: *r = r2; *g = g2; *b = b2; break;
         case 2:
-            if (fourcolor || c1 > c2) { *r = (r1*2+r2)/3; *g = (g1*2+g2)/3; *b = (b1*2+b2)/3; }
-            else                      { *r = (r1+r2)/2;   *g = (g1+g2)/2;   *b = (b1+b2)/2; }
+            if (c1 > c2) { *r = (r1*2+r2)/3; *g = (g1*2+g2)/3; *b = (b1*2+b2)/3; }
+            else         { *r = (r1+r2)/2;   *g = (g1+g2)/2;   *b = (b1+b2)/2; }
             break;
         default:
-            if (fourcolor || c1 > c2) { *r = (r1+r2*2)/3; *g = (g1+g2*2)/3; *b = (b1+b2*2)/3; }
-            else                      { *r = 0; *g = 0; *b = 0; *a = 0; }   /* DXT1 punch-through */
+            if (c1 > c2) { *r = (r1+r2*2)/3; *g = (g1+g2*2)/3; *b = (b1+b2*2)/3; }
+            else         { *r = 0; *g = 0; *b = 0; *a = 0; }   /* DXT1 punch-through; DXT3/5 set a */
             break;
     }
 }
@@ -2702,10 +2712,10 @@ static void sample_dxt(uint32_t base, uint32_t stride, uint32_t u, uint32_t v,
     uint32_t bsize = ge.tex_fmt == 8 ? 8u : 16u;
     uint32_t block = base + ((v / 4) * bpr + (u / 4)) * bsize;
     uint32_t x = u & 3, y = v & 3;
-    dxt_color_block(block, x, y, ge.tex_fmt != 8, r, g, b, a);
+    dxt_color_block(block, x, y, r, g, b, a);
     if (ge.tex_fmt == 9) {           /* DXT3: 4-bit explicit alpha, u16 per row */
         int av = (MEM_R16(block + 8 + y * 2) >> (x * 4)) & 0xF;
-        *a = av * 17;
+        *a = av << 4;
     } else if (ge.tex_fmt == 10) {   /* DXT5: interpolated alpha, endpoints at block end */
         uint64_t bits = (uint64_t)MEM_R32(block + 8) | ((uint64_t)MEM_R16(block + 12) << 32);
         int code = (int)(bits >> (3 * (y * 4 + x))) & 7;
@@ -6540,6 +6550,15 @@ int ge_wide_wing_for(int window_w, int window_h) {
     return d > GE_WIDE_MAX_WING ? GE_WIDE_MAX_WING : (int)d;
 }
 
+int ge_wide_wing_for_shape(int shape, int window_w, int window_h) {
+    switch (shape) {
+        case 1: return ge_wide_wing_for(16, 9);
+        case 2: return ge_wide_wing_for(21, 9);
+        case 3: return ge_wide_wing_for(32, 9);
+        default: return ge_wide_wing_for(window_w, window_h);
+    }
+}
+
 int ge_wide_set_wing(int wing) {
     if (wing < 0) wing = 0;
     if (wing > GE_WIDE_MAX_WING) wing = GE_WIDE_MAX_WING;
@@ -9051,6 +9070,13 @@ static int ge_cmd_pipeline_state(uint32_t cmd, uint32_t data, uint32_t addr) {
     return 1;
 }
 
+/* The step after a matrix DATA word. The cursor counts the discarded words past a matrix's end too
+ * (the traces print it) and stops at INT_MAX, so it is never negative: DATA checks only the upper
+ * bound before it writes. */
+static void matrix_cursor_advance(int *cursor) {
+    if (*cursor < INT_MAX) ++*cursor;
+}
+
 /* Register-write commands: matrix uploads, viewport and offset. Returns 0 when `cmd` is not one of them. */
 static int ge_cmd_matrices_viewport(uint32_t cmd, uint32_t data) {
     switch (cmd) {
@@ -9071,7 +9097,7 @@ static int ge_cmd_matrices_viewport(uint32_t cmd, uint32_t data) {
             } else if (s_tr_enabled > 0) {
                 s_tr_bone_drop++;
             }
-            ge.bone_num++;
+            matrix_cursor_advance(&ge.bone_num);
             break;
         case GE_MORPHWEIGHT0+0: case GE_MORPHWEIGHT0+1:
         case GE_MORPHWEIGHT0+2: case GE_MORPHWEIGHT0+3:
@@ -9094,7 +9120,7 @@ static int ge_cmd_matrices_viewport(uint32_t cmd, uint32_t data) {
             } else if (s_tr_enabled > 0) {
                 s_tr_world_drop++;
             }
-            ge.world_num++;
+            matrix_cursor_advance(&ge.world_num);
             break;
         case GE_VIEWMATRIXNUMBER: ge.view_num = (int)(data & 0xF); break;
         case GE_VIEWMATRIXDATA:
@@ -9107,7 +9133,7 @@ static int ge_cmd_matrices_viewport(uint32_t cmd, uint32_t data) {
             } else if (s_tr_enabled > 0) {
                 s_tr_view_drop++;
             }
-            ge.view_num++;
+            matrix_cursor_advance(&ge.view_num);
             break;
         case GE_PROJMATRIXNUMBER: ge.proj_num = (int)(data & 0xF); break;
         case GE_PROJMATRIXDATA:
@@ -9120,7 +9146,7 @@ static int ge_cmd_matrices_viewport(uint32_t cmd, uint32_t data) {
             } else if (s_tr_enabled > 0) {
                 s_tr_proj_drop++;
             }
-            ge.proj_num++;
+            matrix_cursor_advance(&ge.proj_num);
             break;
 
         /* ---- Viewport / offset ---- */
@@ -9244,7 +9270,7 @@ static int ge_cmd_texture(uint32_t cmd, uint32_t data) {
         case GE_TGENMATRIXNUMBER: ge.tgen_num = (int)(data & 0xF); break;
         case GE_TGENMATRIXDATA:
             if (ge.tgen_num < 12) ge.tgen[ge.tgen_num] = decode_float24(data);
-            ge.tgen_num++;
+            matrix_cursor_advance(&ge.tgen_num);
             break;
         /* sceGuTexLevelMode: mode | trunc(bias * 16) << 16, a signed 4.4 level bias. */
         case GE_TEXLEVEL:

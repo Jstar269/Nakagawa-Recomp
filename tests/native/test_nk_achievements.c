@@ -2,9 +2,22 @@
 // Copyright (C) 2026 the Nakagawa Recomp authors
 
 /* The RetroAchievements bridge (src/core/nk_achievements.c, #1316) on the vendored rcheevos
- * rc_client, against an in-process fake server: no socket, no network (AGENTS.md section 5).
- * The fake answers in the response shapes rcheevos' parsers read (src/rapi/rc_api_user.c,
- * src/rapi/rc_api_runtime.c); the game, achievement and user are synthetic. */
+ * rc_client, against an in-process fake server. The fake answers in the response shapes rcheevos'
+ * parsers read (src/rapi/rc_api_user.c, src/rapi/rc_api_runtime.c); the game, achievement and
+ * user are synthetic. The route test talks to a server of its own on the loopback address
+ * (127.0.0.1, a port the system picks). No test here touches the internet (AGENTS.md section 5). */
+
+#ifdef _WIN32
+#  include <winsock2.h>
+#  include <ws2tcpip.h>
+#else
+#  include <arpa/inet.h>
+#  include <errno.h>
+#  include <fcntl.h>
+#  include <netinet/in.h>
+#  include <sys/socket.h>
+#  include <unistd.h>
+#endif
 
 #include "nk_achievements.h"
 #include "nk_iso.h"
@@ -26,12 +39,22 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <time.h>
 #ifdef _WIN32
 #include <windows.h>
 #include <aclapi.h>
 #endif
 
 static int g_failures;
+/* Cases this host could not run: the guest-memory channel exists only on Windows
+ * (nk_platform_guest_memory_channel_create is false elsewhere). Each prints a NOT_RUN line naming
+ * itself, and the run then ends in exit 77, which the make recipe reports as SKIP, never in PASS:
+ * a case that did not run is not counted as a pass (#4973). */
+static int g_not_run;
+static void note_no_channel(const char *what) {
+    printf("test_nk_achievements: NOT_RUN %s: this host has no guest-memory channel\n", what);
+    g_not_run++;
+}
 #define CHECK(cond, ...)                                                                     \
     do {                                                                                     \
         if (!(cond)) {                                                                       \
@@ -2076,8 +2099,7 @@ static void test_frames_are_served_while_the_event_loop_is_stalled(void) {
     CHECK(created, "the guest-memory channel is created");
 #endif
     if (!created) {
-        printf("test_nk_achievements: SKIP the frame service: this host has no guest-memory "
-               "channel\n");
+        note_no_channel("the frame service");
         return;
     }
     CHECK(nk_platform_get_executable_path(self, sizeof self), "this test's own path");
@@ -3084,8 +3106,7 @@ static void test_notifications_are_read_in_order(void) {
     CHECK(created, "the guest-memory channel is created");
 #endif
     if (!created) {
-        printf("test_nk_achievements: SKIP the notification order: this host has no "
-               "guest-memory channel\n");
+        note_no_channel("the notification order");
         return;
     }
     uint32_t seen = 0u;
@@ -3143,8 +3164,7 @@ static void test_a_message_being_written_is_not_read(void) {
     CHECK(created, "the guest-memory channel is created");
 #endif
     if (!created) {
-        printf("test_nk_achievements: SKIP the message being written: this host has no "
-               "guest-memory channel\n");
+        note_no_channel("the message being written");
         return;
     }
     uint32_t seen = 0u;
@@ -4370,6 +4390,694 @@ static void test_badges_and_list_order(uint8_t *ram) {
     nk_ach_destroy(ach);
 }
 
+/* The socket calls the loopback route test needs, the same on Windows and Linux. */
+#ifdef _WIN32
+typedef SOCKET LbSock;
+#  define LB_INVALID INVALID_SOCKET
+#  define LB_SEND_FLAGS 0
+#  define lb_close closesocket
+static bool lb_would_block(void) { return WSAGetLastError() == WSAEWOULDBLOCK; }
+static void lb_nonblocking(LbSock sock) {
+    u_long on = 1u;
+    (void)ioctlsocket(sock, FIONBIO, &on);
+}
+#else
+typedef int LbSock;
+#  define LB_INVALID (-1)
+#  ifdef MSG_NOSIGNAL
+#    define LB_SEND_FLAGS MSG_NOSIGNAL
+#  else
+#    define LB_SEND_FLAGS 0
+#  endif
+#  define lb_close close
+static bool lb_would_block(void) { return errno == EAGAIN || errno == EWOULDBLOCK; }
+static void lb_nonblocking(LbSock sock) {
+    int flags = fcntl(sock, F_GETFL, 0);
+    (void)fcntl(sock, F_SETFL, flags | O_NONBLOCK);
+}
+#endif
+
+/* ---- A small HTTP server on the loopback address, and a transport that talks to it ----------
+ * The route test below sends the bridge's own requests over a real TCP connection to a server
+ * that lives in this process and listens on 127.0.0.1 at a port the system picks, so nothing
+ * leaves the machine. Both hosts the bridge names (the API host and the badge host) are mapped
+ * to that one server; the server records each request it was sent, whole, and answers by a table
+ * written for the test. The server is pumped from the client's own reads, so no thread, sleep
+ * or fixed port is needed.
+ *
+ * lb_ach_transport stands in for the player's request leg (player_ach_http_thread_main in
+ * src/player/main.c), which sends through WinHTTP, HTTPS only and with no host override (#4760).
+ * It keeps that leg's rules, restated here, not shared with it: a POST for rc_client's requests
+ * and a GET for a badge, the request's own content type, the client name nk_ach_user_agent
+ * builds and no other header of the player's; no redirect is followed, so a redirect comes back
+ * as its own status and the other host is never asked; an answer that declares more than the
+ * limit (4 MiB, or a badge's size) is refused as NK_ACH_HTTP_CLIENT_ERROR; a host that does not
+ * answer, a connection that ends early and a body that outgrows the limit are NK_ACH_HTTP_RETRY.
+ * The Content-Type of an answer is sent as a real server sends it and nothing reads it, as the
+ * player's leg does not, so the bytes decide. */
+
+#define LB_ACH_BODY_MAX (4u * 1024u * 1024u) /* PLAYER_ACH_HTTP_BODY_MAX in src/player/main.c */
+#define LB_REQUESTS_MAX 12u
+
+typedef struct {
+    int status;                      /* 200, 302, 404 ... */
+    const char *location;            /* Location header, or NULL */
+    const char *content_type;        /* Content-Type header, or NULL */
+    const unsigned char *body;
+    size_t body_size;                /* bytes sent after the headers, then the connection ends */
+    long declared_length;            /* Content-Length sent: -1 is body_size */
+} LbReply;
+
+/* A request whose text holds match is answered reply; the first rule that matches wins, and a
+ * request no rule matches is answered 404. */
+typedef struct {
+    const char *match;
+    LbReply reply;
+} LbRule;
+
+#define LB_TEXT(type, text) {200, NULL, type, (const unsigned char *)(text), sizeof(text) - 1u, -1}
+#define LB_JSON(text) LB_TEXT("application/json", text)
+
+typedef struct {
+    LbSock listener;
+    unsigned short port;
+    const LbRule *rules;
+    size_t rule_count;
+    size_t asked;                    /* requests the bridge handed the transport */
+    size_t served;                   /* connections the server accepted */
+    char requests[LB_REQUESTS_MAX][1536]; /* each request the server read: headers and body */
+    LbSock client;
+    LbSock conn;
+    unsigned char *out;
+    size_t out_size;
+    size_t out_sent;
+    char user_agent[NK_ACH_USER_AGENT_MAX];
+} LbServer;
+
+#define LB_REQUIRE(cond)                                                              \
+    do {                                                                              \
+        if (!(cond)) {                                                                \
+            fprintf(stderr, "loopback test setup failed at %s:%d: %s\n", __FILE__,    \
+                    __LINE__, #cond);                                                 \
+            exit(1);                                                                  \
+        }                                                                             \
+    } while (0)
+
+static void lb_start(LbServer *srv, const LbRule *rules, size_t count) {
+    struct sockaddr_in addr;
+    socklen_t len = (socklen_t)sizeof(addr);
+#ifdef _WIN32
+    static bool wsa_ready;
+    if (!wsa_ready) {
+        WSADATA data;
+        LB_REQUIRE(WSAStartup(MAKEWORD(2, 2), &data) == 0);
+        wsa_ready = true;
+    }
+#endif
+    memset(srv, 0, sizeof(*srv));
+    srv->client = LB_INVALID;
+    srv->conn = LB_INVALID;
+    srv->rules = rules;
+    srv->rule_count = count;
+    /* The client name the player builds for its requests, with a made-up version and system. */
+    LB_REQUIRE(nk_ach_user_agent("0.1.0-dev", "Loopback 1.0", srv->user_agent,
+                                 sizeof(srv->user_agent)));
+    srv->listener = socket(AF_INET, SOCK_STREAM, 0);
+    LB_REQUIRE(srv->listener != LB_INVALID);
+    memset(&addr, 0, sizeof(addr));
+    addr.sin_family = AF_INET;
+    addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    addr.sin_port = 0; /* the system picks a free port */
+    LB_REQUIRE(bind(srv->listener, (struct sockaddr *)&addr, sizeof(addr)) == 0);
+    LB_REQUIRE(listen(srv->listener, 4) == 0);
+    LB_REQUIRE(getsockname(srv->listener, (struct sockaddr *)&addr, &len) == 0);
+    srv->port = ntohs(addr.sin_port);
+}
+
+/* From now on a connection is refused, as to a host that does not answer. */
+static void lb_stop_listening(LbServer *srv) {
+    if (srv->listener != LB_INVALID) lb_close(srv->listener);
+    srv->listener = LB_INVALID;
+}
+
+static void lb_drop_connection(LbServer *srv) {
+    if (srv->client != LB_INVALID) lb_close(srv->client);
+    if (srv->conn != LB_INVALID) lb_close(srv->conn);
+    srv->client = LB_INVALID;
+    srv->conn = LB_INVALID;
+    free(srv->out);
+    srv->out = NULL;
+    srv->out_size = srv->out_sent = 0u;
+}
+
+static void lb_finish(LbServer *srv) {
+    lb_drop_connection(srv);
+    lb_stop_listening(srv);
+}
+
+/* Sends what the answer still has to the client without waiting; the end of the answer closes
+ * the server's side, which is the client's end of file. */
+static void lb_pump(LbServer *srv) {
+    while (srv->conn != LB_INVALID && srv->out_sent < srv->out_size) {
+        int sent = (int)send(srv->conn, (const char *)srv->out + srv->out_sent,
+                             (int)(srv->out_size - srv->out_sent), LB_SEND_FLAGS);
+        if (sent <= 0) return;
+        srv->out_sent += (size_t)sent;
+    }
+    if (srv->conn != LB_INVALID && srv->out_sent == srv->out_size) {
+        lb_close(srv->conn);
+        srv->conn = LB_INVALID;
+    }
+}
+
+/* 1: bytes, 0: the server ended the answer, -1: nothing came within ten seconds. */
+static int lb_recv_some(LbServer *srv, unsigned char *buffer, size_t capacity, size_t *got) {
+    time_t deadline = time(NULL) + 10;
+    for (;;) {
+        int n;
+        lb_pump(srv);
+        n = (int)recv(srv->client, (char *)buffer, (int)capacity, 0);
+        if (n > 0) {
+            *got = (size_t)n;
+            return 1;
+        }
+        if (n == 0) return 0;
+        if (!lb_would_block() || time(NULL) > deadline) return -1;
+    }
+}
+
+static bool lb_split_url(const char *url, char *host, size_t host_size, char *path,
+                         size_t path_size) {
+    const char *slash;
+    size_t host_len;
+    if (strncmp(url, "https://", 8u) != 0) return false;
+    slash = strchr(url + 8, '/');
+    host_len = slash ? (size_t)(slash - (url + 8)) : strlen(url + 8);
+    if (host_len == 0u || host_len >= host_size) return false;
+    memcpy(host, url + 8, host_len);
+    host[host_len] = '\0';
+    if (snprintf(path, path_size, "%s", slash ? slash : "/") >= (int)path_size) return false;
+    return true;
+}
+
+/* The value of a header in an HTTP message's head, as a number; false when it has none. */
+static bool lb_header_number(const char *head, const char *head_end, const char *name,
+                             unsigned long *value) {
+    const char *at = strstr(head, name);
+    if (!at || at >= head_end) return false;
+    *value = strtoul(at + strlen(name), NULL, 10);
+    return true;
+}
+
+/* The server's half of one exchange: accept, read the request with its body, queue the answer. */
+static void lb_serve_one(LbServer *srv) {
+    static const LbReply not_found = LB_TEXT("text/plain", "no");
+    char request[sizeof(srv->requests[0])];
+    size_t used = 0u;
+    size_t wanted = 0u; /* the request's whole size, once its headers are read */
+    const LbReply *reply = NULL;
+    char head[512];
+    int head_size;
+    time_t deadline = time(NULL) + 10;
+    LB_REQUIRE(srv->conn == LB_INVALID);
+    srv->conn = accept(srv->listener, NULL, NULL);
+    LB_REQUIRE(srv->conn != LB_INVALID);
+    lb_nonblocking(srv->conn);
+    request[0] = '\0';
+    while (wanted == 0u || used < wanted) {
+        int n;
+        LB_REQUIRE(used + 1u < sizeof(request) && time(NULL) <= deadline);
+        n = (int)recv(srv->conn, request + used, (int)(sizeof(request) - 1u - used), 0);
+        if (n > 0) {
+            const char *end;
+            used += (size_t)n;
+            request[used] = '\0';
+            end = strstr(request, "\r\n\r\n");
+            if (wanted == 0u && end != NULL) {
+                unsigned long body = 0ul;
+                (void)lb_header_number(request, end, "\r\nContent-Length: ", &body);
+                wanted = (size_t)(end + 4 - request) + (size_t)body;
+                LB_REQUIRE(wanted < sizeof(request));
+            }
+        } else {
+            LB_REQUIRE(n < 0 && lb_would_block());
+        }
+    }
+    if (srv->served < LB_REQUESTS_MAX) memcpy(srv->requests[srv->served], request, used + 1u);
+    srv->served++;
+    for (size_t i = 0u; i < srv->rule_count && !reply; i++)
+        if (strstr(request, srv->rules[i].match)) reply = &srv->rules[i].reply;
+    head_size = snprintf(head, sizeof(head), "HTTP/1.1 %d X\r\n",
+                         reply ? reply->status : 404);
+    if (!reply) reply = &not_found;
+    if (reply->content_type) {
+        head_size += snprintf(head + head_size, sizeof(head) - (size_t)head_size,
+                              "Content-Type: %s\r\n", reply->content_type);
+    }
+    if (reply->location) {
+        head_size += snprintf(head + head_size, sizeof(head) - (size_t)head_size,
+                              "Location: %s\r\n", reply->location);
+    }
+    head_size += snprintf(head + head_size, sizeof(head) - (size_t)head_size,
+                          "Content-Length: %ld\r\n",
+                          reply->declared_length == -1 ? (long)reply->body_size
+                                                       : reply->declared_length);
+    head_size += snprintf(head + head_size, sizeof(head) - (size_t)head_size,
+                          "Connection: close\r\n\r\n");
+    LB_REQUIRE(head_size > 0 && (size_t)head_size < sizeof(head));
+    srv->out_size = (size_t)head_size + reply->body_size;
+    srv->out = (unsigned char *)malloc(srv->out_size);
+    LB_REQUIRE(srv->out != NULL);
+    memcpy(srv->out, head, (size_t)head_size);
+    if (reply->body_size) memcpy(srv->out + head_size, reply->body, reply->body_size);
+    srv->out_sent = 0u;
+}
+
+/* One request of the bridge over a real connection to the test's server, by the rules of the
+ * player's request leg (the comment above lists them), answered before it returns. */
+static void lb_ach_transport(void *context, const NkAchRequest *request, NkAchDone done,
+                             void *done_context) {
+    LbServer *srv = (LbServer *)context;
+    NkAchResponse answer = {NULL, 0u, NK_ACH_HTTP_CLIENT_ERROR};
+    const bool badge = nk_ach_badge_url_allowed(request->url) && !request->post_data;
+    const size_t body_max = badge ? NK_ACH_BADGE_MAX_BYTES : LB_ACH_BODY_MAX;
+    const size_t post_size = request->post_data ? strlen(request->post_data) : 0u;
+    char host[64], path[256], head[1024];
+    unsigned char block[4096];
+    unsigned char *body = NULL;
+    struct sockaddr_in addr;
+    size_t used = 0u, size = 0u;
+    unsigned long declared = 0ul;
+    bool has_declared, complete = false;
+    char *end;
+    int head_size, status;
+    srv->asked++;
+    if ((!badge && !nk_ach_url_allowed(request->url)) ||
+        !lb_split_url(request->url, host, sizeof(host), path, sizeof(path))) {
+        done(&answer, done_context);
+        return;
+    }
+    answer.http_status = NK_ACH_HTTP_RETRY;
+    srv->client = socket(AF_INET, SOCK_STREAM, 0);
+    LB_REQUIRE(srv->client != LB_INVALID);
+    memset(&addr, 0, sizeof(addr));
+    addr.sin_family = AF_INET;
+    addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    addr.sin_port = htons(srv->port);
+    if (connect(srv->client, (struct sockaddr *)&addr, sizeof(addr)) != 0) goto finished;
+    head_size = snprintf(head, sizeof(head), "%s %s HTTP/1.1\r\nHost: %s\r\nUser-Agent: %s\r\n",
+                         request->post_data ? "POST" : "GET", path, host, srv->user_agent);
+    if (request->content_type) {
+        head_size += snprintf(head + head_size, sizeof(head) - (size_t)head_size,
+                              "Content-Type: %s\r\n", request->content_type);
+    }
+    if (request->post_data) {
+        head_size += snprintf(head + head_size, sizeof(head) - (size_t)head_size,
+                              "Content-Length: %u\r\n", (unsigned)post_size);
+    }
+    head_size += snprintf(head + head_size, sizeof(head) - (size_t)head_size,
+                          "Connection: close\r\n\r\n");
+    LB_REQUIRE(head_size > 0 && (size_t)head_size < sizeof(head));
+    LB_REQUIRE(send(srv->client, head, head_size, LB_SEND_FLAGS) == head_size);
+    if (post_size) {
+        LB_REQUIRE(send(srv->client, request->post_data, (int)post_size, LB_SEND_FLAGS) ==
+                   (int)post_size);
+    }
+    lb_nonblocking(srv->client);
+    lb_serve_one(srv);
+    for (;;) {
+        size_t got = 0u;
+        block[used] = 0;
+        if (used >= 4u && strstr((const char *)block, "\r\n\r\n")) break;
+        LB_REQUIRE(used + 1u < sizeof(block));
+        if (lb_recv_some(srv, block + used, sizeof(block) - 1u - used, &got) <= 0) goto finished;
+        used += got;
+    }
+    end = strstr((char *)block, "\r\n\r\n") + 4;
+    status = atoi((const char *)block + 9);
+    has_declared = lb_header_number((const char *)block, end, "\r\nContent-Length: ", &declared);
+    if (has_declared && declared > body_max) {
+        answer.http_status = NK_ACH_HTTP_CLIENT_ERROR;
+        goto finished;
+    }
+    body = (unsigned char *)malloc(body_max + 1u);
+    LB_REQUIRE(body != NULL);
+    size = used - (size_t)(end - (char *)block);
+    LB_REQUIRE(size <= body_max);
+    memcpy(body, end, size);
+    for (;;) {
+        size_t got = 0u;
+        const int state = lb_recv_some(srv, block, sizeof(block), &got);
+        if (state < 0) break;
+        if (state == 0) {
+            complete = !has_declared || size == declared;
+            break;
+        }
+        if (got > body_max - size) break;
+        memcpy(body + size, block, got);
+        size += got;
+    }
+    body[size] = '\0';
+    answer.body = (const char *)body;
+    answer.body_length = size;
+    if (complete) answer.http_status = status;
+
+finished:
+    lb_drop_connection(srv);
+    done(&answer, done_context);
+    free(body);
+}
+
+/* The names of a recorded request's form fields, in order and joined by commas: what was sent,
+ * without the values. Empty for a request with no body. */
+static void lb_form_fields(const char *request, char *out, size_t out_size) {
+    const char *at = strstr(request, "\r\n\r\n");
+    size_t used = 0u;
+    out[0] = '\0';
+    if (!at) return;
+    at += 4;
+    while (*at) {
+        const char *equals = strchr(at, '=');
+        const char *next = strchr(at, '&');
+        size_t length = equals && (!next || equals < next) ? (size_t)(equals - at) : strlen(at);
+        if (used + length + 2u > out_size) return;
+        if (used) out[used++] = ',';
+        memcpy(out + used, at, length);
+        used += length;
+        out[used] = '\0';
+        if (!next) return;
+        at = next + 1;
+    }
+}
+
+/* One recorded request, checked whole: its request line, the host it names, the client name,
+ * its content type (NULL: none is sent) and the names of its form fields. */
+static void lb_check_request(const LbServer *srv, size_t index, const char *what,
+                             const char *line, const char *host, const char *content_type,
+                             const char *fields) {
+    char expected[320], sent[128];
+    const char *request = index < srv->served && index < LB_REQUESTS_MAX ? srv->requests[index]
+                                                                         : "";
+    CHECK(strncmp(request, line, strlen(line)) == 0 && request[strlen(line)] == '\r',
+          "%s: the request line is \"%s\": %.80s", what, line, request);
+    snprintf(expected, sizeof expected, "\r\nHost: %s\r\n", host);
+    CHECK(strstr(request, expected) != NULL, "%s: sent to %s", what, host);
+    snprintf(expected, sizeof expected, "\r\nUser-Agent: %s\r\n", srv->user_agent);
+    CHECK(strstr(request, expected) != NULL, "%s: names the player (%s)", what, srv->user_agent);
+    if (content_type) {
+        snprintf(expected, sizeof expected, "\r\nContent-Type: %s\r\n", content_type);
+        CHECK(strstr(request, expected) != NULL, "%s: content type %s", what, content_type);
+    } else {
+        CHECK(strstr(request, "\r\nContent-Type:") == NULL, "%s: no content type", what);
+    }
+    CHECK(strstr(request, "\r\nCookie:") == NULL && strstr(request, "\r\nAuthorization:") == NULL,
+          "%s: no cookie and no authorization header", what);
+    lb_form_fields(request, sent, sizeof sent);
+    CHECK(strcmp(sent, fields) == 0, "%s: the form fields are \"%s\", nothing more (got \"%s\")",
+          what, fields, sent);
+}
+
+static size_t lb_requests_holding(const LbServer *srv, size_t first, const char *text) {
+    size_t count = 0u;
+    for (size_t i = first; i < srv->served && i < LB_REQUESTS_MAX; i++)
+        if (strstr(srv->requests[i], text)) count++;
+    return count;
+}
+
+/* The route a player's achievements take, end to end on loopback (#4757): sign-in with the
+ * password once, the game's set, the session, an unlock earned on guest memory and a badge
+ * picture, each sent by the bridge and rc_client over a real TCP connection to a server this test
+ * runs on 127.0.0.1 (lb_ach_transport above stands in for the player's own request leg). Every
+ * request is checked whole against what the consent card and docs/ONLINE_FEATURES.md ("What is
+ * sent") name: the host, the path, the client name and the form fields, nothing more. What the
+ * page shows afterwards is read back: the account, the list, the progress and the badge.
+ *
+ * The fixtures are written for the test, in the shapes RetroAchievements answers with (a login2
+ * answer with a token, a core set of two achievements, a session with no earlier unlock, an
+ * award's answer, a 64 by 64 PNG badge that arrives over several reads), and the failures a
+ * route meets: a host that does not answer, an answer cut short, a web page where the answer
+ * should be, an answer that declares more than the limit, and a redirect to another host, which
+ * is never asked. Each failure runs at the sign-in the player makes when it starts, with an
+ * unlock saved by an earlier session in the queue file: the sign-in fails with a reason, and the
+ * queue and its file stay byte for byte as they were. The redirect's own body is the short page a
+ * server sends with one; that page, not the 302, is what fails the sign-in. An answer's
+ * Content-Type label changes nothing either way: a good answer labelled text/html signs in. With
+ * the switch off, nothing is handed to the transport and no connection is made.
+ *
+ * Not here: the consent card, the sign-in page and the sentences the player shows
+ * (test_next_ui_achievements_sign_in_runs_the_players_request_leg in test_player_ui.py, on file
+ * answers), and the checks the player's leg makes itself (final URL, size limit, badge cache),
+ * which the transport above only restates. */
+static void test_route_over_loopback(uint8_t *ram) {
+    static const char k_page[] = "<!DOCTYPE html><html><body>Not here</body></html>";
+    static const char k_form[] = "application/x-www-form-urlencoded";
+    static const char k_api[] = "POST /dorequest.php HTTP/1.1";
+    uint8_t png[20000];
+    const size_t png_size = synthetic_png(png, sizeof png, 64u, 64u);
+    const LbRule route[] = {
+        {"r=login2&", LB_JSON(k_login)},
+        {"r=achievementsets&", LB_JSON(k_sets)},
+        {"r=startsession&", LB_JSON(k_session)},
+        {"r=awardachievement&", LB_JSON(k_award)},
+        {"GET /Badge/00001.png ", {200, NULL, "image/png", png, png_size, -1}},
+        {"GET /Badge/00002.png ", LB_TEXT("image/png", k_page)},
+    };
+    const size_t route_count = sizeof route / sizeof route[0];
+    const NkAchMemory mem = {ram, USER_RAM, USER_RAM_SIZE};
+    const NkAchPendingUnlock saved = saved_unlock(5501u);
+    NkAchEvent ev[NK_ACH_EVENT_QUEUE];
+    NkAchQueueLoad report;
+    LbServer srv;
+    char path[NK_MAX_PATH], token[64];
+    uint8_t before[256], after[256];
+    size_t n;
+    CHECK(png_size > 4096u && nk_ach_badge_png_ok(png, png_size),
+          "the badge is a PNG longer than one read (%u bytes)", (unsigned)png_size);
+    queue_path(path, sizeof path, "ra-route-selftest.bin");
+    remove_queue_files(path);
+    memset(ram, 0, USER_RAM_SIZE);
+
+    /* The switch off from the start: every way in is tried, and nothing is sent. */
+    lb_start(&srv, route, route_count);
+    NkAch *ach = nk_ach_create(&mem, lb_ach_transport, &srv);
+    CHECK(ach != NULL, "create");
+    if (!ach) return;
+    nk_ach_set_online(ach, false);
+    CHECK(nk_ach_restore_pending_unlock(ach, &saved, player_tag()), "an unlock waits");
+    (void)nk_ach_begin_login_with_password(ach, "Player", "hunter2");
+    (void)nk_ach_begin_login(ach, "Player", "TOKEN");
+    (void)nk_ach_begin_load_game(ach, HASH);
+    (void)nk_ach_request_badge(ach, "00001", false);
+    for (int i = 0; i < 4; i++) nk_ach_frame(ach);
+    nk_ach_replay_pending_unlocks(ach, 1000000u);
+    CHECK(srv.asked == 0u && srv.served == 0u,
+          "off: nothing reaches the transport or the server (%u asked, %u served)",
+          (unsigned)srv.asked, (unsigned)srv.served);
+    CHECK(!nk_ach_logged_in(ach) && nk_ach_pending_unlock_count(ach) == 1u,
+          "off: nobody is signed in and the unlock still waits");
+    nk_ach_destroy(ach);
+    lb_finish(&srv);
+
+    /* Switched off with an account signed in and a set loaded, when a badge or a saved unlock
+     * would otherwise go out: nothing more is sent. */
+    lb_start(&srv, route, route_count);
+    ach = nk_ach_create(&mem, lb_ach_transport, &srv);
+    CHECK(ach != NULL, "create");
+    if (!ach) return;
+    CHECK(nk_ach_begin_login(ach, "Player", "TOKEN") && nk_ach_logged_in(ach) &&
+              nk_ach_begin_load_game(ach, HASH) && nk_ach_game_loaded(ach) && srv.served == 3u,
+          "signed in with the set loaded, by three requests (%u)", (unsigned)srv.served);
+    nk_ach_set_online(ach, false);
+    CHECK(nk_ach_restore_pending_unlock(ach, &saved, player_tag()), "an unlock waits");
+    CHECK(!nk_ach_request_badge(ach, "00001", false) && !nk_ach_badge_pending(ach),
+          "switched off: a badge is refused");
+    nk_ach_replay_pending_unlocks(ach, 1000000u);
+    for (int i = 0; i < 4; i++) nk_ach_frame(ach);
+    (void)nk_ach_begin_load_game(ach, HASH);
+    CHECK(srv.asked == 3u && srv.served == 3u && nk_ach_pending_unlock_count(ach) == 1u,
+          "switched off: nothing more is sent (%u asked, %u served) and the unlock still waits",
+          (unsigned)srv.asked, (unsigned)srv.served);
+    nk_ach_destroy(ach);
+    lb_finish(&srv);
+
+    /* The route, on: sign-in, the set, the session, an unlock, a badge. */
+    lb_start(&srv, route, route_count);
+    ach = nk_ach_create(&mem, lb_ach_transport, &srv);
+    CHECK(ach != NULL, "create");
+    if (!ach) return;
+    CHECK(nk_ach_begin_login_with_password(ach, "Player", "hunter2"), "sign-in starts");
+    n = take(ach, ev, NK_ACH_EVENT_QUEUE);
+    const int login = has_event(ev, n, NK_ACH_EVENT_LOGIN_OK);
+    CHECK(login >= 0 && strcmp(ev[login].title, "Player") == 0 && nk_ach_logged_in(ach),
+          "signed in over the connection, as the account the server names");
+    CHECK(srv.served == 1u, "sign-in is one request (%u)", (unsigned)srv.served);
+    lb_check_request(&srv, 0u, "sign-in", k_api, NK_ACH_HOST, k_form, "r,u,p");
+    CHECK(strstr(srv.requests[0], "\r\n\r\nr=login2&u=Player&p=hunter2") != NULL,
+          "sign-in sends the name and the password");
+    CHECK(nk_ach_copy_user_token(ach, token, sizeof token) && strcmp(token, "TOKEN") == 0,
+          "the server's token is the one the player stores");
+
+    CHECK(nk_ach_begin_load_game(ach, HASH), "load starts");
+    n = take(ach, ev, NK_ACH_EVENT_QUEUE);
+    const int loaded = has_event(ev, n, NK_ACH_EVENT_GAME_LOADED);
+    CHECK(loaded >= 0 && ev[loaded].id == 1234u && ev[loaded].count == 2u &&
+              nk_ach_game_loaded(ach), "the set loads over the connection");
+    CHECK(srv.served == 3u, "the set and the session are two requests (%u)",
+          (unsigned)srv.served);
+    lb_check_request(&srv, 1u, "the set", k_api, NK_ACH_HOST, k_form, "r,u,t,m");
+    CHECK(strstr(srv.requests[1], "&t=TOKEN&m=" HASH) != NULL,
+          "the set is asked for by the token and the game hash");
+    lb_check_request(&srv, 2u, "the session", k_api, NK_ACH_HOST, k_form, "r,u,t,g,h,m,l");
+    CHECK(strstr(srv.requests[2], "&g=1234&h=0&m=" HASH "&l=" RCHEEVOS_VERSION_STRING) != NULL,
+          "the session names the game, Casual Mode and the rcheevos version");
+    NkAchAchievement list[4];
+    size_t total = 0u;
+    NkAchProgress progress;
+    CHECK(nk_ach_copy_achievement_list(ach, list, 4u, &total) == 2u && total == 2u &&
+              strcmp(list[0].title, "Five") == 0 && !list[0].unlocked_softcore &&
+              strcmp(list[0].badge_name, "00001") == 0,
+          "the page lists the set, locked");
+    CHECK(nk_ach_copy_progress(ach, &progress) && progress.unlocked == 0u,
+          "nothing unlocked yet (%u of %u)", progress.unlocked, progress.total);
+
+    for (int i = 0; i < 4; i++) nk_ach_frame(ach);
+    CHECK(srv.served == 3u, "no unlock, no request");
+    ram[ACH_ADDR] = 5;
+    nk_ach_frame(ach);
+    n = take(ach, ev, NK_ACH_EVENT_QUEUE);
+    const int unlocked = has_event(ev, n, NK_ACH_EVENT_UNLOCKED);
+    CHECK(unlocked >= 0 && ev[unlocked].id == 5501u && strcmp(ev[unlocked].title, "Five") == 0,
+          "the achievement unlocks");
+    CHECK(has_event(ev, n, NK_ACH_EVENT_DISCONNECTED) < 0 &&
+              has_event(ev, n, NK_ACH_EVENT_SERVER_ERROR) < 0 &&
+              nk_ach_pending_unlock_count(ach) == 0u,
+          "the server took the unlock: nothing waits");
+    CHECK(srv.served == 4u, "the unlock is one request (%u)", (unsigned)srv.served);
+    lb_check_request(&srv, 3u, "the unlock", k_api, NK_ACH_HOST, k_form, "r,u,t,a,h,m,v");
+    CHECK(strstr(srv.requests[3], "&a=5501&h=0&m=" HASH "&v=") != NULL,
+          "the unlock names the achievement, Casual Mode and the game hash");
+    CHECK(nk_ach_copy_achievement_list(ach, list, 4u, &total) == 2u &&
+              strcmp(list[0].title, "Five") == 0 && list[0].unlocked_softcore &&
+              nk_ach_copy_progress(ach, &progress) && progress.unlocked == 1u &&
+              progress.points_unlocked == 5u,
+          "the page shows it unlocked (%u unlocked, %u points)", progress.unlocked,
+          progress.points_unlocked);
+    CHECK(lb_requests_holding(&srv, 1u, "hunter2") == 0u, "the password went once");
+
+    NkAchBadge badge;
+    CHECK(nk_ach_request_badge(ach, "00001", false), "the badge is asked for");
+    CHECK(nk_ach_take_badge(ach, &badge) && badge.ok && badge.size == png_size &&
+              memcmp(badge.png, png, png_size) == 0,
+          "the picture arrives whole over several reads (%s)", badge.why);
+    nk_ach_badge_free(&badge);
+    CHECK(srv.served == 5u, "the badge is one request (%u)", (unsigned)srv.served);
+    lb_check_request(&srv, 4u, "the badge", "GET /Badge/00001.png HTTP/1.1", NK_ACH_BADGE_HOST,
+                     NULL, "");
+    CHECK(strstr(srv.requests[4], "Player") == NULL && strstr(srv.requests[4], "TOKEN") == NULL,
+          "the badge request names neither the account nor its token");
+    CHECK(nk_ach_request_badge(ach, "00002", false), "a second badge is asked for");
+    CHECK(nk_ach_take_badge(ach, &badge) && !badge.ok && badge.png == NULL && badge.why[0],
+          "a web page labelled image/png is no badge (%s)", badge.why);
+    nk_ach_badge_free(&badge);
+    CHECK(srv.asked == srv.served && srv.served == 6u,
+          "six requests in all, each sent once (%u asked, %u served)", (unsigned)srv.asked,
+          (unsigned)srv.served);
+    nk_ach_destroy(ach);
+    lb_finish(&srv);
+
+    /* What an earlier session left: one unlock in the queue file. */
+    ach = nk_ach_create(&mem, NULL, NULL);
+    CHECK(ach != NULL, "create");
+    if (!ach) return;
+    CHECK(nk_ach_restore_pending_unlock(ach, &saved, player_tag()) &&
+              nk_ach_save_queue_file(ach, path) &&
+              read_bytes(path, before, sizeof before) == 92u, "the queue file holds one unlock");
+    nk_ach_destroy(ach);
+
+    static const struct {
+        const char *what;
+        bool answers;          /* false: the server has stopped listening */
+        LbReply reply;         /* what login2 is answered */
+        NkAchEventKind kind;
+        const char *message;   /* the event's reason holds this */
+    } failures[] = {
+        {"a host that does not answer", false, LB_JSON(k_login), NK_ACH_EVENT_LOGIN_UNREACHABLE,
+         "no response"},
+        {"an answer cut short", true,
+         {200, NULL, "application/json", (const unsigned char *)k_login, 40u,
+          (long)(sizeof k_login - 1u)},
+         NK_ACH_EVENT_LOGIN_UNREACHABLE, ""},
+        {"a web page", true, LB_TEXT("text/html", k_page), NK_ACH_EVENT_LOGIN_FAILED, ""},
+        {"an answer over the limit", true,
+         {200, NULL, "application/json", (const unsigned char *)k_login, sizeof k_login - 1u,
+          (long)LB_ACH_BODY_MAX + 1L},
+         NK_ACH_EVENT_LOGIN_FAILED, "no response"},
+        {"a redirect to another host", true,
+         {302, "https://example.invalid/dorequest.php", "text/html",
+          (const unsigned char *)k_page, sizeof k_page - 1u, -1},
+         NK_ACH_EVENT_LOGIN_FAILED, ""},
+    };
+    for (size_t i = 0u; i < sizeof failures / sizeof failures[0]; i++) {
+        const LbRule rule = {"r=login2&", failures[i].reply};
+        lb_start(&srv, &rule, 1u);
+        if (!failures[i].answers) lb_stop_listening(&srv);
+        ach = nk_ach_create(&mem, lb_ach_transport, &srv);
+        CHECK(ach != NULL, "create");
+        if (!ach) return;
+        CHECK(nk_ach_load_queue_file(ach, path, &report) && report.loaded == 1u,
+              "%s: the saved unlock is loaded", failures[i].what);
+        CHECK(nk_ach_begin_login(ach, "Player", "TOKEN"), "%s: sign-in starts", failures[i].what);
+        n = take(ach, ev, NK_ACH_EVENT_QUEUE);
+        const int failed = has_event(ev, n, failures[i].kind);
+        CHECK(failed >= 0 && ev[failed].message[0] != '\0' &&
+                  strstr(ev[failed].message, failures[i].message) != NULL,
+              "%s: the sign-in fails with a reason (%s)", failures[i].what,
+              failed >= 0 ? ev[failed].message : "no such event");
+        CHECK(has_event(ev, n, NK_ACH_EVENT_LOGIN_OK) < 0 && !nk_ach_logged_in(ach),
+              "%s: nobody is signed in", failures[i].what);
+        CHECK(srv.asked == 1u && srv.served == (failures[i].answers ? 1u : 0u),
+              "%s: one request, and no second one anywhere (%u asked, %u served)",
+              failures[i].what, (unsigned)srv.asked, (unsigned)srv.served);
+        if (failures[i].answers)
+            lb_check_request(&srv, 0u, failures[i].what, k_api, NK_ACH_HOST, k_form, "r,u,t");
+        nk_ach_replay_pending_unlocks(ach, 1000000u);
+        CHECK(srv.asked == 1u && nk_ach_pending_unlock_count(ach) == 1u,
+              "%s: the saved unlock is neither sent nor dropped", failures[i].what);
+        CHECK(nk_ach_save_queue_file(ach, path) &&
+                  read_bytes(path, after, sizeof after) == 92u && memcmp(before, after, 92u) == 0,
+              "%s: the queue file is byte for byte as it was", failures[i].what);
+        nk_ach_destroy(ach);
+        lb_finish(&srv);
+    }
+
+    /* The label on an answer decides nothing: the same sign-in, answered well under text/html,
+     * signs in, and the saved unlock then goes to the server and leaves the file. */
+    const LbRule mislabelled[] = {
+        {"r=login2&", LB_TEXT("text/html", k_login)},
+        {"r=awardachievement&", LB_JSON(k_award)},
+    };
+    lb_start(&srv, mislabelled, 2u);
+    ach = nk_ach_create(&mem, lb_ach_transport, &srv);
+    CHECK(ach != NULL, "create");
+    if (!ach) return;
+    CHECK(nk_ach_load_queue_file(ach, path, &report) && report.loaded == 1u, "load the queue");
+    CHECK(nk_ach_begin_login(ach, "Player", "TOKEN") && nk_ach_logged_in(ach),
+          "a good answer labelled text/html signs in");
+    nk_ach_replay_pending_unlocks(ach, 1000000u);
+    CHECK(nk_ach_pending_unlock_count(ach) == 0u && srv.served == 2u,
+          "the saved unlock is sent once the server answers (%u requests)",
+          (unsigned)srv.served);
+    lb_check_request(&srv, 1u, "the saved unlock", k_api, NK_ACH_HOST, k_form,
+                     "r,u,t,a,h,m,o,v");
+    CHECK(strstr(srv.requests[1], "&a=5501&h=0&m=" HASH "&o=") != NULL,
+          "the saved unlock names the achievement, Casual Mode and the game hash");
+    CHECK(nk_ach_save_queue_file(ach, path) && read_bytes(path, after, sizeof after) == 48u,
+          "and the queue file is empty again");
+    nk_ach_destroy(ach);
+    lb_finish(&srv);
+    remove_queue_files(path);
+}
+
 int main(int argc, char **argv) {
     if (argc == 4 && strcmp(argv[1], "--runtime-child") == 0)
         return runtime_child(argv[2], argv[3]);
@@ -4456,10 +5164,16 @@ int main(int argc, char **argv) {
     RUN_RAM(test_leaderboard_entries_without_login);
     RUN(test_badge_url_is_rcheevos_media_host_only);
     RUN_RAM(test_badges_and_list_order);
+    RUN_RAM(test_route_over_loopback);
     free(ram);
     if (g_failures) {
         fprintf(stderr, "test_nk_achievements: %d failure(s)\n", g_failures);
         return 1;
+    }
+    if (g_not_run) {
+        printf("test_nk_achievements: NOT_RUN: %d case(s) could not run on this host (named "
+               "above); every case that ran passed\n", g_not_run);
+        return 77;
     }
     printf("test_nk_achievements: PASS\n");
     return 0;

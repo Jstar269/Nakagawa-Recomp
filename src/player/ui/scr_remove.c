@@ -73,6 +73,14 @@ PlayerUiAction player_ui_screen_remove(NkUi *ui, const PlayerUiRemoveModel *mode
     (void)snprintf(text, sizeof(text), NK_UI_STR(REMOVE_CONFIRM_FORMAT), safe_text(model->title, NK_UI_STR(REMOVE_GAME_FALLBACK)));
     nk_ui_text_role(ui, FLOW_ID_TITLE, nk_ui_frame_text(ui, text), NK_UI_TYPE_TITLE,
                     theme->paper);
+    /* Another image has this disc ID (#4415): which one leaves the library. */
+    if (model->image_label != NULL && model->image_label[0] != '\0') {
+        char image_text[NK_MAX_PATH + sizeof(NK_UI_STR(REMOVE_IMAGE_FORMAT))];
+        NkUiTextStyle image = nk_ui_type(NK_UI_TYPE_BODY_S, theme->paper);
+        (void)snprintf(image_text, sizeof(image_text), NK_UI_STR(REMOVE_IMAGE_FORMAT), model->image_label);
+        nk_ui_text(ui, nk_ui_child_id(FLOW_ID_TITLE, 1u),
+                   nk_ui_text_break_path(ui, image_text, &image, inner), &image);
+    }
     shown = model->items != NULL ? model->item_count : 0u;
     if (shown > PLAYER_UI_REMOVE_ITEM_CAP) shown = PLAYER_UI_REMOVE_ITEM_CAP;
     nk_ui_text_role(ui, FLOW_ID_LEAD,
@@ -120,9 +128,15 @@ PlayerUiAction player_ui_screen_remove(NkUi *ui, const PlayerUiRemoveModel *mode
         nk_ui_text_role(ui, FLOW_ID_TOTAL, nk_ui_caps(ui, text), NK_UI_TYPE_LABEL_S,
                         theme->warning);
     }
+    /* A warning only when a disc image goes: the ticked copy, or an imported disc listed below. */
+    bool deletes_disc = model->delete_disc_copy && model->has_disc_copy && !model->files_shared;
+    for (size_t i = 0; i < sizeof(model->imported_discs) / sizeof(model->imported_discs[0]); i++) {
+        if (model->imported_discs[i] && *model->imported_discs[i]) deletes_disc = true;
+    }
     nk_ui_text_role(ui, FLOW_ID_DETAILS,
-                    FLOW_MARK_CHECK NK_UI_STR(REMOVE_DISC_UNTOUCHED),
-                    NK_UI_TYPE_BODY_S, theme->ready);
+                    deletes_disc ? NK_UI_STR(REMOVE_DISC_DELETED)
+                                 : FLOW_MARK_CHECK NK_UI_STR(REMOVE_DISC_UNTOUCHED),
+                    NK_UI_TYPE_BODY_S, deletes_disc ? theme->warning : theme->ready);
     for (size_t i = 0; i < sizeof(model->imported_discs) / sizeof(model->imported_discs[0]); i++) {
         if (!model->imported_discs[i] || !*model->imported_discs[i]) continue;
         NkUiTextStyle disc = nk_ui_type(NK_UI_TYPE_BODY_S, theme->warning);
@@ -249,8 +263,11 @@ PlayerUiAction player_ui_screen_saves(NkUi *ui, const PlayerUiSavesModel *model)
             note = NK_UI_STR(REMOVE_SAVES_RESTORE_NOTE);
             style = NK_UI_BUTTON_PRIMARY;
         } else if (model->ask == PLAYER_UI_SAVES_ASK_BRING_IN) {
-            (void)snprintf(text, sizeof(text), NK_UI_STR(REMOVE_SAVES_BRING_IN_ASK),
-                           safe_text(model->bring_in_name, ""));
+            if (model->bring_in_question != NULL && model->bring_in_question[0] != '\0')
+                (void)snprintf(text, sizeof(text), "%s", model->bring_in_question);
+            else
+                (void)snprintf(text, sizeof(text), NK_UI_STR(REMOVE_SAVES_BRING_IN_ASK),
+                               safe_text(model->bring_in_name, ""));
             confirm = NK_UI_STR(REMOVE_SAVES_BRING_IN);
             note = model->bring_in_note;
             style = NK_UI_BUTTON_PRIMARY;
@@ -371,8 +388,9 @@ PlayerUiAction player_ui_screen_saves(NkUi *ui, const PlayerUiSavesModel *model)
                         theme->muted);
     }
     if (model->units_problem != NULL && model->units_problem[0] != '\0') {
-        nk_ui_text_role(ui, FLOW_ID_DETAILS + 2u, model->units_problem, NK_UI_TYPE_BODY_S,
-                        theme->warning);
+        NkUiTextStyle body = nk_ui_type(NK_UI_TYPE_BODY_S, theme->warning);
+        nk_ui_text_role(ui, FLOW_ID_DETAILS + 2u, nk_ui_text_break(ui, model->units_problem, &body, inner),
+                        NK_UI_TYPE_BODY_S, theme->warning);
     }
     if (model->status != NULL && model->status[0] != '\0') {
         nk_ui_text_role(ui, FLOW_ID_STATUS, model->status, NK_UI_TYPE_BODY_S,
@@ -1001,6 +1019,9 @@ PlayerUiAction player_ui_screen_cheats(NkUi *ui, const PlayerUiCheatsModel *mode
                         nk_ui_text_role(ui, (NkUiId)(FLOW_ID_ITEMS + 0x30u + (NkUiId)i),
                                         safe_text(cheat->state, ""), NK_UI_TYPE_DATA, theme->warning);
                     }
+                    /* The row's id serves another cheat on each page. */
+                    nk_ui_toggle_subject(ui, (NkUiId)(PLAYER_UI_ID_CHEATS_ROW_BASE + (NkUiId)i),
+                                         (uint32_t)(model->first_row + i + 1u));
                     if (nk_ui_toggle(ui, (NkUiId)(PLAYER_UI_ID_CHEATS_ROW_BASE + (NkUiId)i),
                                      NULL, cheat->on, flags)) {
                         result = action(PLAYER_UI_ACTION_CHEATS, model->title_index,

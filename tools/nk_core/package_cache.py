@@ -19,6 +19,8 @@ import subprocess
 import tempfile
 from typing import Any, Iterable, Iterator, Mapping, TypedDict
 
+from . import plain_names
+
 
 class _CacheKeyComponents(TypedDict):
     digest: str
@@ -73,6 +75,9 @@ LOCAL_IDENTITIES_DIR = "title-input-identities"
 
 class PackageCacheError(ValueError):
     """Named failure in the private package cache contract."""
+
+class CodeCaptureCacheError(PackageCacheError):
+    """The cache key could not identify a code capture."""
 
 
 @dataclass(frozen=True)
@@ -1063,6 +1068,7 @@ def _compiler_query(executable: str, argument: str, env: Mapping[str, str]) -> s
             env=dict(env),
             capture_output=True,
             text=True,
+            errors="replace",
             timeout=60,
             check=False,
         )
@@ -1335,7 +1341,7 @@ def _llvm_tool_identity(tool: str, env: Mapping[str, str], version_flag: str) ->
         raise PackageCacheError(f"the LLVM backend needs {tool}, which is not on PATH")
     try:
         completed = subprocess.run([executable, version_flag], env=dict(env), capture_output=True,
-                                   text=True, timeout=60, check=False)
+                                   text=True, errors="replace", timeout=60, check=False)
     except (OSError, subprocess.SubprocessError) as exc:
         raise PackageCacheError(f"{tool} {version_flag} could not run: {exc}") from exc
     if completed.returncode != 0:
@@ -1472,15 +1478,42 @@ def package_codegen_user_args(environment: Mapping[str, str]) -> str:
     return _package_make_variable(environment, "CODEGEN_USER_ARGS")
 
 
-def code_capture_options(codegen_user_args: str) -> dict[str, int]:
-    """``code_captures``: how many ``--code-capture`` options a build's codegen arguments carry.
+def code_capture_options(codegen_user_args: str, *, repository_root: Path) -> dict[str, str | int]:
+    """Project capture arguments onto content digests for the cache and package metadata."""
+    if "--code-capture" not in codegen_user_args:
+        return {}
 
-    Each names one recorded code capture the build translates (#1933, #4010). The options are
-    part of the package's cache metadata, so build-report.json says how many captures the
-    package was built with. Named only when there is one, so a build without captures keeps
-    its codegen options and cache key byte for byte."""
-    count = sum(1 for token in codegen_user_args.split() if token.startswith("--code-capture="))
-    return {"code_captures": count} if count else {}
+    import code_capture
+
+    lexer = shlex.shlex(codegen_user_args, posix=True)
+    lexer.whitespace_split = True
+    lexer.commenters = ""
+    if os.name == "nt":
+        lexer.escape = ""
+
+    args: list[str] = []
+    count = 0
+    try:
+        for token in lexer:
+            if token == "--code-capture":
+                capture_path = next(lexer)
+            elif token.startswith("--code-capture="):
+                capture_path = token.partition("=")[2]
+            else:
+                args.append(token)
+                continue
+            if not capture_path or capture_path.startswith("--"):
+                raise ValueError("missing capture path")
+            captures = code_capture.read_captures([repository_root / capture_path])
+            digests = [sha256_bytes(code_capture.capture_bytes(capture)) for capture in captures]
+            args.append(f"--code-capture-sha256={_digest(digests)}")
+            count += 1
+    except (OSError, ValueError, StopIteration) as exc:
+        raise CodeCaptureCacheError("Could not read a code capture named in the build options.") from exc
+
+    if not count:
+        return {}
+    return {"codegen_user_args": shlex.join(args), "code_captures": count}
 
 
 def explicit_symbol_map_path(environment: Mapping[str, str]) -> Path | None:
@@ -1614,6 +1647,14 @@ def _normal_modules(value: Any) -> list[dict[str, Any]]:
     return result
 
 
+def _metadata_flags(flags: str) -> str:
+    # Flag values can embed paths in quotes, compiler definitions or linker arguments.
+    # Digest the full value when it has a path separator to retain its cache identity.
+    if "/" in flags or "\\" in flags or flags.startswith("sha256:"):
+        return "sha256:" + sha256_bytes(flags.encode("utf-8"))
+    return flags
+
+
 def build_cache_key(
     *,
     input_hashes: Mapping[str, Any],
@@ -1673,8 +1714,8 @@ def build_cache_key(
         "compiler_identity": compiler,
         "compiler_target": target,
         "runtime_source_digest": runtime_source_digest,
-        "compile_flags": compile_flags,
-        "link_flags": link_flags,
+        "compile_flags": _metadata_flags(compile_flags),
+        "link_flags": _metadata_flags(link_flags),
         "runtime_abi_epoch": int(runtime_abi_epoch),
     }
     if sdl3_library_sha256 is not None:
@@ -1744,8 +1785,8 @@ def _key_from_document(value: Mapping[str, Any] | None) -> Mapping[str, Any] | N
         returned: Mapping[str, Any] | None = cache["key"]
         return returned
     if isinstance(value.get("key"), Mapping) and "aot" not in value:
-        returned = value["key"]
-        return returned
+        key: Mapping[str, Any] | None = value["key"]
+        return key
     if "aot" in value and "native" in value:
         return value
     return None
@@ -2469,7 +2510,8 @@ def object_compiler_identity(
         return None
     try:
         completed = subprocess.run(
-            [executable, "-v"], env=env, capture_output=True, text=True, timeout=60, check=False
+            [executable, "-v"], env=env, capture_output=True, text=True, errors="replace",
+            timeout=60, check=False
         )
     except (OSError, subprocess.SubprocessError):
         return None
@@ -2481,7 +2523,8 @@ def object_compiler_identity(
         if identity is None:
             return None
         parts.append(identity)
-    return "\n".join(parts)
+    # ``-v`` names the compiler's own folder, which a build can reach through a junction.
+    return plain_names.real_names("\n".join(parts))
 
 
 def object_cache_key(
@@ -2495,6 +2538,7 @@ def object_cache_key(
     normalized = command.line
     if build_dir:
         normalized = normalized.replace(build_dir, _BUILD_DIR_PLACEHOLDER)
+    normalized = plain_names.real_names(normalized)
     digest = hashlib.sha256()
     for part in (OBJECT_CACHE_KEY_EPOCH, compiler_identity_text, normalized):
         digest.update(part.encode("utf-8"))

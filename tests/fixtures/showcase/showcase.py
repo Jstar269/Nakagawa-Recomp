@@ -961,6 +961,8 @@ def _runtime_command(demo: dict[str, object], padscript: Path | None,
     env = os.environ.copy()
     env.pop("SR_PAUSE_SCRIPT", None)
     env.pop("SR_PADSCRIPT", None)
+    # The package's own fonts, as for a player: the runtime finds them beside its executable.
+    env.pop("SR_FONTDIR", None)
     env.update({
         "SR_AUDIOSTAT": "1",
         "SR_AUDIO_BACKEND": "sdl",
@@ -1070,6 +1072,34 @@ def first_frame_checkpoint(demo: dict[str, object], output: str, package_dir: Pa
             f"(vblank {checkpoint.frame}); see {log_path}"
         )
     return checkpoint, ppm
+
+
+#: The PSP's system font list (SR_FONT_REGISTRY_COUNT, src/rt/flash0_font.h).
+SYSTEM_FONT_COUNT = 18
+_FONT_SOURCE_RE = re.compile(
+    r"^flash0: .*registry index=(\d+) requested=\S+ backing=(\S+) source=(\S+)", re.MULTILINE)
+
+
+def check_system_fonts(disc_id: str, output: str, package_dir: Path) -> None:
+    """Fail unless the runtime served every PSP system font, and the package ships each project one.
+
+    The runtime names the file behind each of the 18 fonts when it builds the guest's font list. A
+    project font must come from the package's own ``font/`` folder, with its licence text beside it.
+    """
+    served = {int(index): (backing, source)
+              for index, backing, source in _FONT_SOURCE_RE.findall(output)}
+    missing = [index for index in range(SYSTEM_FONT_COUNT)
+               if served.get(index, ("none", "none"))[0] == "none"]
+    if missing:
+        raise ShowcaseError(f"{disc_id} runs without system fonts: no file for registry index "
+                            f"{', '.join(map(str, missing))}")
+    font_dir = package_dir / "font"
+    for backing, source in served.values():
+        if source != "project":
+            continue  # an import of the user's own font, on a machine that has one
+        for name in (backing, f"{Path(backing).stem}-OFL.txt"):
+            if not (font_dir / name).is_file():
+                raise ShowcaseError(f"{disc_id} package has no font/{name}")
 
 
 def _padscript(*presses: tuple[int, int, int]) -> str:
@@ -1464,6 +1494,10 @@ def smoke_all() -> None:
         command, env, package_dir = _runtime_command(demo, smoke_dir / "padscript.txt")
         log_path = smoke_dir / "runtime.log"
         output = _run_runtime(command, env, package_dir, log_path, f"{disc_id} runtime")
+        try:
+            check_system_fonts(disc_id, output, package_dir)
+        except ShowcaseError as exc:
+            raise ShowcaseError(f"{exc}; see {log_path}") from exc
         checkpoint, ppm = first_frame_checkpoint(demo, output, package_dir, log_path)
         press_note = scripted_press_note(output, main_cross_press)
         if f"-> 0x{main_cross_press[1]:04x}" not in output:
@@ -1544,7 +1578,7 @@ def smoke_all() -> None:
 
         # The capture run presses nothing, so it names no pad script.
         captures = _smoke_headless_capture(demo, None, smoke_dir, HEADLESS_PAUSE_SCRIPT)
-        print(f"SHOWCASE_SMOKE: PASS {disc_id} frame/input/audio/pause/headless-capture; "
+        print(f"SHOWCASE_SMOKE: PASS {disc_id} fonts/frame/input/audio/pause/headless-capture; "
               f"first frame checkpoint=vblank {checkpoint.frame}; screenshot={screenshot} "
               f"captures={len(captures)} first={captures[0]}")
 

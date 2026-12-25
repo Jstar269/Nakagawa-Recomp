@@ -1,11 +1,15 @@
 # Linux development
 
 Status: Linux x64 has a development player and runtime. The recorded showcase checks below are
-headless. They do not qualify interactive play on arbitrary Linux systems or Steam Deck.
+headless. They do not qualify interactive play on arbitrary Linux systems or Steam Deck. The player
+archive is Experimental; a window, sound and controllers on a real desktop are unreported.
 
 This guide covers developing Nakagawa Recomp on Linux, either natively or under WSL 2. Windows 11
 x64 is the main player route of the published releases. An Experimental Linux x64 archive, when a
 release includes one, is a separate route and needs its own [release checks](PREVIEW_RELEASE.md#linux-archive).
+To use the player archive instead, see [Linux x64 archive](SETUP.md#linux-x64-archive-experimental). Hosted CI
+covers the project's own showcase demos without a window; one title has been built and run from a test
+build of the archive without a display, and interactive play on a real desktop is unreported.
 
 ## Supported setup
 
@@ -39,7 +43,7 @@ Install with `sudo apt update && sudo apt install`:
   ([`CONTRIBUTING.md`](../CONTRIBUTING.md#dependencies)) in it.
 - `libvulkan-dev`, `vulkan-tools` (Vulkan headers and tools). `glslc` is needed only to regenerate
   the embedded shaders (the opt-in `make shaders` target). The committed shaders record the Vulkan
-  SDK 1.4.363.0 `glslc` (`GLSLC_RELEASE` in `tools/shader_embed.py`), and
+  SDK 1.4.370.0 `glslc` (`GLSLC_RELEASE` in `tools/shader_embed.py`), and
   `make shader-repro-verify` checks them byte for byte only with that `glslc`; any other is a SKIP.
 - The development packages SDL3 needs to open a window, play sound and find controllers on a
   desktop, installed before SDL3 is built from source (the release job's list, in
@@ -224,11 +228,65 @@ rebuild with SDL3_ttf installed.
   `$HOME/.steam/steam`. Exit Steam first. The player checks `$HOME/.steam/steam.pid`; a missing
   PID file is treated as closed, while a live PID or an unreadable or malformed file blocks the
   write. Steam shortcuts and artwork stay in that user's Steam account folders.
-- **Check for updates** works on Windows only for now, and so do downloading and installing an
-  update. On Linux the check stops at once (`UPDATE_PLATFORM_UNSUPPORTED`) and says that the release
-  page on GitHub lists every version.
+- **Check for updates** and **Download** reach GitHub through the system's libcurl
+  (`libcurl.so.4`, or Debian's `libcurl-gnutls.so.4`), which the player loads when the first
+  request is made. The player uses standard system library directories and refuses requests if
+  a libcurl file with either name is beside its executable. Nothing links it and no build step
+  needs it. Without it the player starts as
+  usual, and the Updates page shows a "libcurl is missing" card (`UPDATE_TRANSPORT_MISSING`) with
+  the release page link. **Download** checks the release's `linux-x64.tar.gz` against its signed
+  SHA-256 and keeps it in the data folder's `downloads` folder. Experimental until it has
+  run on a real Linux desktop ([`SETUP.md`](SETUP.md#network-use) has the request and its limits).
+- **Download cover art**, the Online play server list, **Download cheat database** and **Show news**
+  use the same libcurl transport, each only after its own switch or button. Without a libcurl it can use, the
+  server picker says so and offers the list that came with Nakagawa. RetroAchievements stays on Windows.
 - The launcher does not bring the game window to the front: X11 and Wayland leave focus to the
   window manager.
+- **Install** of a downloaded update works on Linux x86-64 too (Experimental until it has run on a real
+  Linux desktop, [#5102](https://github.com/Jstar269/Nakagawa-Recomp/issues/5102)). It unpacks the release's `linux-x64.tar.gz` with the system's tar, `/usr/bin/tar` or
+  else `/bin/tar` (never one found on `PATH`), into a new folder beside the running copy, and tells you to
+  start `bin/nakagawa_player` from there. The running copy is not touched. Without tar the page says so
+  (`UPDATE_UNPACK_UNAVAILABLE`); install it from your system's packages, or unpack the archive yourself.
+
+### Online play and ad hoc multiplayer on Linux
+
+**Online play** (ad hoc multiplayer through a relay server) and **Local play** (devices on one home
+network, Experimental) are both in the Linux build, and both are off by default. They work as on Windows:
+each has its own switch on **Settings > Online and developer**, and nothing connects or listens until
+you choose **TURN ON** on the card that names the server or address. Turning one on turns the other off.
+The game traffic is unencrypted; the server list is downloaded over HTTPS.
+[`SETUP.md`](SETUP.md#network-use) lists the servers, the ports and what is sent, and
+[`ONLINE_FEATURES.md`](ONLINE_FEATURES.md#online-play) has the design. On Linux:
+
+- **Server list.** With Online play on, the server picker downloads PPSSPP's list through the system's
+  libcurl. Only the list needs libcurl: the relay connection and Local play use the system's own sockets.
+  When the download fails, the picker offers the copy shipped with the player. If Nakagawa can't load the
+  system's libcurl, or finds a libcurl file beside its own executable, the picker says so and what to do.
+  Restart Nakagawa after you fix it.
+- **Hosting Local play.** **Host here** offers the private and link-local IPv4 addresses of the
+  interfaces that are up, loopback left out, one at a time. That can include a bridge or VPN address, so
+  check that the card names your home network's address. A firewall on the hosting device must let in
+  TCP ports 27312 and 27313.
+
+**Not verified on Linux:** downloading the live server list, a game played through a real relay, and
+Local play between two devices. The tests below don't cover them.
+
+The tests use only this machine: an in-process fake or `127.0.0.1`, never the internet.
+
+```bash
+# Packets, the in-process lobby, the relay client on 127.0.0.1, and the server list
+make CC=gcc relay-codec-selftest adhoc-net-selftest relay-client-selftest adhoc-servers-selftest
+
+# Local play's host on 127.0.0.1
+make CC=gcc lan-host-selftest
+
+# The whole HLE suite, then only its ad hoc cases (this build needs no SDL3 or Vulkan)
+make CC=gcc GAME_NAME=ci BUILD_DIR=build/headless NK_HEADLESS_SDL3=1 hle-thread-selftest
+build/headless/hle_thread_selftest.exe --adhocctl
+```
+
+With SDL3 installed, Make refuses `NK_HEADLESS_SDL3=1`; leave it out and install the Vulkan loader's
+development files too.
 
 ### If a qualified Linux archive is available
 
@@ -311,8 +369,8 @@ python tools/lint_docs.py
 
 | Gate | Status | Issue |
 | --- | --- | --- |
-| Consumer ISO compatibility | The automated Linux CMake/player and runtime gates use only the source-owned TEST00007/TEST00008 showcase fixtures. Compatibility across consumer ISOs and title-specific semantics is not supported. | #306 |
-| Interactive SDL3/Vulkan presentation | The showcase smoke uses dummy video/audio drivers and checks headless output. It does not establish a Linux device, desktop session or display support matrix. | #306 |
+| Consumer ISO compatibility | The automated Linux CMake/player and runtime gates use only the source-owned TEST00007/TEST00008 showcase fixtures. One title has been imported, built and run through its scripted route from a test build of the player archive without a display; other games are untested. | #306 |
+| Interactive SDL3/Vulkan presentation | The showcase smoke uses dummy video/audio drivers and checks headless output. It does not establish a Linux device, desktop session or display support matrix. A window, GPU presentation, sound and controllers on a real desktop are unreported, so the player archive is Experimental ([what to check](SETUP.md#linux-x64-archive-experimental)). | #306 |
 | Python suites that call `git` | `tools/test_lint_docs.py`, `tools/test_publication_policy_gate.py`, and `tools/publish_audit.py` use `git` on the checkout. They work in an ordinary Linux clone; they fail in a Windows checkout opened from WSL, because its worktree paths are Windows paths. Never set `GIT_DIR` to work around it. | #306 |
 | Full `python -m unittest discover -s tools` | Takes over an hour on one machine ([`CONTRIBUTING.md`](../CONTRIBUTING.md#contributing-without-a-game-disc)); CI splits it into shards. Run the focused suites above while developing. | #306 |
 

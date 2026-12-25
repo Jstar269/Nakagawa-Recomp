@@ -284,8 +284,16 @@ keywords = ["ghp_"]
         )
 
         # A full reachable-history run protects the primary scanner from a
-        # configuration change that only covers the current filesystem tree.
-        _require("sanitized-history", _scan(binary, "git", "."), leaks=False)
+        # configuration change that only covers the current filesystem tree. It
+        # scans what HEAD reaches, as the primary scan does without a pull-request
+        # base: the CI checkout fetches every branch, and Betterleaks' default
+        # `git log --all` failed every pull request on one unrelated branch's
+        # finding (a test's key names on #5182's branch, 2026-12-19).
+        _require(
+            "sanitized-history",
+            _scan(binary, "git", ".", extra=(f"--log-opts={HISTORY_LOG_OPTIONS} HEAD",)),
+            leaks=False,
+        )
 
         # Git mode intentionally covers committed history, not ignored or
         # untracked working-tree bytes.  The directory mode remains the
