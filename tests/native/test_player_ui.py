@@ -4891,6 +4891,25 @@ class NativePlayerUiTests(unittest.TestCase):
                 path = shown[len(before):-len(after)].replace("\\", "/")
                 self.assertTrue(path.endswith("/dedicated-data-root/saves/" + "".join(record.split())), path)
 
+    def test_next_ui_saves_reads_again_when_the_game_ends(self) -> None:
+        """#5918: Saves opened while a game runs is read again when that game ends, and a record
+        it cannot read is a sentence on the page, its code only in the log. The damaged record
+        makes each reading leave one line. Failing before: one line, and the code on the page."""
+        run = self.next_ui_run(
+            "library",
+            ("WAIT_MS=200", "KEY_RETURN", "WAIT_MS=200", "KEY_RIGHT", "WAIT_MS=100", "KEY_RETURN",
+             "WAIT_MS=900", "GAME_EXIT=0", "WAIT_MS=300"),
+            dedicated_data_root=True, save_fixture={"nakagawa-saves.json": b"not a record"},
+            env_extra={"NK_UI_TEST_GAME_RUNNING": "TEST00006"})
+        self.assertIn("game_exit code=0 result=PASS", run["stdout"])
+        stdout, stderr = str(run["stdout"]), str(run["stderr"])
+        self.assertEqual(stderr.count("The Saves page could not list the saves: SAVES_LAYOUT_DAMAGED: "),
+                         2, stderr)
+        prefix = "[PLAYER_UI_TEST] saves_problem text="
+        drawn = {" ".join(line[len(prefix):].split()) for line in stdout.splitlines()
+                 if line.startswith(prefix)}
+        self.assertEqual(drawn, {"The record of the shared Memory Stick (nakagawa-saves.json) is damaged."})
+
     def test_next_ui_add_save_picker_and_replacement(self) -> None:
         """A desktop pick is borrowed through the entire confirmation and survives either answer."""
         name = "TEST00005_SLOT"
@@ -16780,7 +16799,7 @@ class PlayerUiStringSourceTests(unittest.TestCase):
                     and not (token == '"C"' and re.search(r"\bextern\s*$", before))
                     and call not in cls.NON_COPY_CALLS
                     and call != "fprintf(stream)"
-                    and not (call == "player_app_set_error"
+                    and not (call in ("player_app_set_error", "player_app_set_saves_error")
                              and re.fullmatch(r'"(?:SAVES_\w+|REMOVE_PLAN)_FAILED"', token))
                     and not (not in_sink and line in test_lines)
                     and not cls.keep_data_literal(path, token, before, after, in_compatibility_lookup,

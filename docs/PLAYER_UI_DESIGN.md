@@ -727,7 +727,9 @@ a `warning` line does, and BACK UP SAVES, RESTORE and Remove with saves refuse f
 alone. A save that was already on the stick when BRING IN found the same one in the title's
 folder counts as the title's too, but its removal leaves it. BACK UP SAVES archives only the
 title's units, named as on the stick. RESTORE writes the backup's saves that only the
-title uses, belong to no game or are not on the stick; the ones it replaces go whole to
+title uses, belong to no game or are not on the stick. Each one is the title's from then
+on, by its whole name, unless its name makes it another library game's: that one stays the
+other game's, and the result names it. The ones it replaces go whole to
 `Kept copies/<DISC_ID>-restore-<date>`, and the result names the saves it left because
 another game uses them or they are shared. ADD A SAVE puts the save in the stick's
 `PSP/SAVEDATA`; a name that does not start with the game's ID asks "*name* does not
@@ -739,7 +741,10 @@ with saves deletes only the title's own units and says how many shared and uncla
 saves stayed. Each of these writes holds the stick lock and stops at once with
 `STICK_IN_USE` while a game or another Nakagawa holds it. While the saves are being moved
 (`MOVING`), BACK UP SAVES and the desktop OPEN SAVE FOLDER use the old folder and the rest stop with
-`SAVES_NOT_MOVED`; a layout record Nakagawa cannot read stops every action by its code.
+`SAVES_NOT_MOVED`, saying whether the move runs now or stopped and needs a start of the game; a
+layout record Nakagawa cannot read stops every action by its code. The page and the cards say each
+of these as a sentence. The code is in the card's details and in the log. The page reads the saves
+again when the game that ran while it was open has ended.
 
 A save the game's last run could not use (#4584, #4850) has its own row above the list of saves, on the shared
 stick and in a game's own folder: a `BODY_S` `warning` line says why, then each save's folder name in `BODY_S`

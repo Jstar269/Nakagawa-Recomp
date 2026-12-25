@@ -6723,7 +6723,31 @@ static void test_memstick_claims_record(const char *base) {
            !strcmp(back.game_names[0], "NKSAVE") && back.path_count == 1u &&
            !strcmp(back.paths[0], "PSP/COMMON/a \"b\".bin"));
     nk_memstick_claims_free(&back);
+    /* A record without save folders says nothing of them, as before the list (#5918). */
+    assert(!strstr(text, "save_folders"));
     free(text);
+    assert(nk_memstick_claims_add_save_folder(&claims, "SLOT1", &added) == NK_MEMSTICK_CLAIMS_OK &&
+           added);
+    assert(nk_memstick_claims_add_save_folder(&claims, "slot1", &added) == NK_MEMSTICK_CLAIMS_OK &&
+           !added);
+    assert(nk_memstick_claims_add_save_folder(&claims, "a/b", &added) == NK_MEMSTICK_CLAIMS_INVALID &&
+           !added);
+    assert(nk_memstick_claims_format(&claims, &text, &length) == NK_MEMSTICK_CLAIMS_OK);
+    assert(nk_memstick_claims_parse(text, length, &back, NULL, 0u) == NK_MEMSTICK_CLAIMS_OK);
+    assert(back.game_name_count == 1u && back.path_count == 1u && back.save_folder_count == 1u &&
+           !strcmp(back.save_folders[0], "SLOT1"));
+    nk_memstick_claims_free(&back);
+    free(text);
+#define CLAIMS_WITH_SAVE_FOLDERS(value) \
+    "{\"schema_version\": 1, \"disc_id\": \"ULUS90001\", \"game_names\": [], \"paths\": [], " \
+    "\"save_folders\": " value "}"
+    assert(claims_fixture_parse(CLAIMS_WITH_SAVE_FOLDERS("[\"SLOT1\", \"SLOT10\"]")) ==
+           NK_MEMSTICK_CLAIMS_OK);
+    assert(claims_fixture_parse(CLAIMS_WITH_SAVE_FOLDERS("[\"SLOT1\", \"slot1\"]")) ==
+           NK_MEMSTICK_CLAIMS_DAMAGED);
+    assert(claims_fixture_parse(CLAIMS_WITH_SAVE_FOLDERS("[\"..\"]")) == NK_MEMSTICK_CLAIMS_DAMAGED);
+    assert(claims_fixture_parse(CLAIMS_WITH_SAVE_FOLDERS("\"SLOT1\"")) == NK_MEMSTICK_CLAIMS_DAMAGED);
+#undef CLAIMS_WITH_SAVE_FOLDERS
     assert(claims_fixture_parse("{\"schema_version\": 1, \"disc_id\": \"ULUS90001\", "
                                 "\"game_names\": [], \"paths\": [], \"later\": {\"x\": 1}}") ==
            NK_MEMSTICK_CLAIMS_OK);

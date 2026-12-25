@@ -42,6 +42,9 @@
 #define PLAYER_SAVE_REFUSED_MAX 4u
 /* The refused saves the launcher remembers for Set this save aside, all games together. */
 #define PLAYER_REFUSED_SAVES_MAX 64u
+/* Those names in one list, and how many more. */
+#define PLAYER_SAVE_REFUSED_NAMES_MAX \
+    (PLAYER_SAVE_REFUSED_MAX * (NK_SAVEDATA_EVENT_NAME_MAX + 2u) + 64u)
 
 /* The most old save folders the player keeps as changed after the move (#4585); the library
    notice says how many more games there were. */
@@ -858,7 +861,7 @@ typedef enum {
 typedef struct {
     char error_code[48]; /* PACKAGE_REBUILD_NOT_INCOMPATIBLE is 32 characters */
     char title[128];
-    char message[512];
+    char message[1024];
     char details[PLAYER_ERROR_DETAILS_MAX];
     /* Copy details only, never drawn on the card: where the by-hand steps for this card are
        ("" for none). The report prints it as its "Steps:" line. */
@@ -1691,7 +1694,11 @@ struct PlayerApp {
     /* Why the library shows no saved games although library.json exists (a newer
      * player wrote it), or an empty string. Shown on the Library screen. */
     char library_notice[448];
-    bool save_backup_failed;   /* one library notice for the latest launch */
+    /* The backup before play of save_backup_disc_id failed: save_backup_notice names the game and
+     * why on the library, until a backup of that game works or it leaves the library. */
+    bool save_backup_failed;
+    char save_backup_disc_id[NK_MAX_DISC_ID_LEN];
+    char save_backup_notice[768];
     char saves_left_out[NK_MAX_PATH]; /* the odd stick entry the log named last, so once each */
     /* The earlier data folders of a Linux or macOS install are in use and the new one exists too
      * (#324, nk_data_layout_notice): both named, for the whole run, or an empty string. Shown on
@@ -1716,7 +1723,8 @@ struct PlayerApp {
      * file handed to the program, by its file name only), for the whole run, or an empty string
      * (player_cli_notice in main.c). Shown on the Library screen with the notices above. */
     char cli_notice[640];
-    /* After a start that finished the first move to the shared stick (#2744): the saves two
+    /* After the start that finished the first move to the shared stick (#2744), whether the game
+     * then ran or not: the saves two
      * old folders held with different bytes, which copy is on the stick and where the other
      * is kept, as the library shows it once. */
     char kept_copies_notice[1024];
@@ -1724,14 +1732,18 @@ struct PlayerApp {
     /* After a run whose save recovery refused a save folder and had not recovered it by the end
      * of the run (#4584, BOOT_EVENT phase=savedata_recovery_refused): the game, the save folders
      * by name (never a path), that their files were kept and what to do, as the library shows it
-     * once. */
+     * once. It ends sooner when each of those saves was restored, or when a later run of the game
+     * leaves none of them unfinished. */
     char save_refused_notice[768];
-    char save_refused_notice_disc[sizeof(((GameRecord *)0)->disc_id)]; /* the game it is about */
     bool save_refused_notice_visible; /* the library has shown it; leaving it clears it */
     /* A cancel that returns to the library (#4884): the build tools download, a build, or a
      * conversion started from the library, as the library shows it once. */
     char cancel_notice[192];
     bool cancel_notice_visible; /* the library has shown it; leaving it clears it */
+    /* A game removed with its saves on the shared stick (#3511, #5918): its title, and how many
+     * saves stayed there, as the library shows it once. */
+    char removed_notice[512];
+    bool removed_notice_visible; /* the library has shown it; leaving it clears it */
     /* The old save folders an older Nakagawa wrote to after the move (#4585), as
      * player_app_check_older_saves last found them: the library marks those games, and
      * older_saves_notice names them once on the library after the player starts. */
@@ -1754,6 +1766,14 @@ struct PlayerApp {
      * disk could still name a save that another window or program had repaired since. */
     PlayerRefusedSave refused_saves[PLAYER_REFUSED_SAVES_MAX];
     size_t refused_save_count;
+    /* What save_refused_notice is about: the game, and the saves still refused, which a restore or
+     * a later run of the game takes off (#5918). save_noted_unnamed counts the ones the run had no
+     * memory left to name. Freed with the notice. */
+    char (*save_noted)[NK_SAVEDATA_EVENT_NAME_MAX];
+    size_t save_noted_count;
+    unsigned long save_noted_unnamed;
+    char save_noted_disc_id[NK_MAX_DISC_ID_LEN];
+    char save_noted_title[NK_MAX_TITLE_LEN];
 
     /* Window & layout metrics */
     int window_width;
@@ -1991,8 +2011,8 @@ bool player_app_logs_dir(char *out, size_t out_size);
  * already be deleted.
  * With the saves on a READY shared stick (PlayerSavesPlace), the game's units are backed up
  * first and only its own are deleted, under the stick lock; the old per-game folder stays.
- * On success, error and library_notice confirm removal. They report both the game's shared
- * units and all unclaimed units left on the stick, omitting the counts when both are zero.
+ * On success there, error and removed_notice name the removed game and count its shared units and
+ * all unclaimed units left on the stick, each only when there are any.
  * While the first move runs, or with a layout record that cannot be used, a removal with
  * the saves is refused and nothing changes. */
 bool player_app_remove_game_and_data(PlayerApp *app, int game_index, unsigned also,
@@ -2084,7 +2104,8 @@ typedef enum {
 /* Where the Saves page works (#2744), by the layout record of the saves folder
  * (nk_memstick_layout.h):
  * - OLD_FOLDER: there is no record. Every action works on <saves>/<slot>, as before.
- * - MOVING: the first move to the shared stick is under way. Back up and Open save folder work
+ * - MOVING: the first move to the shared stick is under way, or stopped before its end (the
+ *   refusal tells which by the stick lock: a game's start finishes it). Back up and Open save folder work
  *   on the old folder; Restore, Add a save and Remove with saves refuse with SAVES_NOT_MOVED,
  *   since a write there would change a folder the move has planned to copy.
  * - SHARED_STICK: the stick is READY. The actions work on the game's units on it, as
@@ -2094,7 +2115,8 @@ typedef enum {
  *   - Back up zips the game's units, named relative to the stick, in the same folder and with
  *     the same names as before.
  *   - Restore writes back the archive's units (an old whole-folder backup is stick-relative
- *     too), one at a time through a staged copy outside the stick. A unit it replaces moves
+ *     too), one at a time through a staged copy outside the stick, and records them as the
+ *     game's in its claims record when no other rule gives them to it. A unit it replaces moves
  *     whole to Kept copies/<disc ID>-restore-<stamp>/; another game's unit and a shared one are
  *     not written, and are named.
  *   - Add a save copies into the stick's PSP/SAVEDATA, asks first (ASK_NAME) for a name that
@@ -2143,7 +2165,7 @@ typedef struct {
     size_t left_out_count;
     bool left_out_own;
     char left_out[NK_MAX_PATH];
-    char problem[160];       /* why the units could not be read ("SAVES_CLAIMS_DAMAGED"), or "" */
+    char problem[256];       /* why the units could not be read, "CODE: sentence", or "" */
     PlayerSaveUnitsProblemKind problem_kind;
     char recovery_path[NK_MAX_PATH * 2]; /* the whole path of a failed swap recovery, or "" */
 } PlayerSaveUnitSummary;
@@ -2256,6 +2278,8 @@ const PlayerOlderSave *player_app_older_save(const PlayerApp *app, int game_inde
 /* The older-saves notice's sentence for the games it does not name: "1 more game has one
    too." or "<n> more games have one too.". */
 void player_older_saves_more_text(unsigned long extra, char *out, size_t size);
+/* The Saves page's line about the saves on the shared stick that belong to no game. */
+void player_saves_unclaimed_text(unsigned long count, char *out, size_t size);
 /* `when` as a date in local time, such as "December 15, 2025". False, with out empty, when it
    cannot be told. */
 bool player_app_save_date_text(int64_t when, char *out, size_t out_size);
@@ -2282,7 +2306,8 @@ size_t player_app_list_save_backups(const PlayerApp *app, int game_index, Player
  * On the shared stick the archive's units are written one by one instead (PlayerSavesPlace),
  * `kept` gets the Kept copies folder of the units it replaced (empty when none), and on DONE
  * `error` names the units it did not write because they are another game's or shared. A unit
- * whose write fails part way is put back; the units written before it stay restored. */
+ * whose write fails part way is put back; the units written before it stay restored, and `error`
+ * says where each one replaced is. */
 PlayerSavesResult player_app_restore_saves(PlayerApp *app, int game_index,
                                            const char *backup_path, const char *stamp,
                                            char *kept, size_t kept_size, char *error,
@@ -2311,6 +2336,14 @@ void player_app_error_recover(PlayerApp *app);
 void player_app_set_error_with_details(PlayerApp *app, const char *code, const char *title,
                                        const char *msg, const char *details,
                                        const char *recovery_label, PlayerView return_view);
+/* The saves code writes a refusal as "CODE: sentence" (STICK_IN_USE, a SAVES_* code), for the log
+   and Copy details. The player reads the sentence, which this returns; code gets the code, or ""
+   for an error that names none. */
+const char *player_saves_error_split(const char *error, char *code, size_t code_size);
+/* player_app_set_error for such an error: the sentence is the card's, its code the details'. */
+void player_app_set_saves_error(PlayerApp *app, const char *code, const char *title,
+                                const char *error, const char *recovery_label,
+                                PlayerView return_view);
 void player_app_set_cli_not_found_error(PlayerApp *app,
                                         const char *recovery_label,
                                         PlayerView return_view);
@@ -2370,20 +2403,21 @@ void player_app_drop_show_refusal(PlayerApp *app);
    a new disc image while a worker owns the current game's files). */
 void player_app_drop_discard(PlayerApp *app, const char *reason);
 /* The Library screen's one notice line into out: the content import notice, a failed automatic
-   save backup before the latest Play (save_backup_failed, #3405), the data folder notice, the
+   save backup before play (save_backup_notice, #3405), the data folder notice, the
    library file's notice, the drop summary, what the command line had that was ignored
    (cli_notice), the first move's kept copies (#2744), the saves the last run's recovery
-   refused (#4584), the last cancel (#4884) and the games an older Nakagawa saved after the move
-   (#4585), in that order, each one that is set, joined by a space.
+   refused (#4584), the last cancel (#4884), a game removed with its saves (#5918) and the games an
+   older Nakagawa saved after the move (#4585), in that order, each one that is set, joined by a space.
    Empty when none is set; a notice that does not fit whole is cut at the end of out, which
    PLAYER_LIBRARY_NOTICES_MAX bytes never does. */
 #define PLAYER_LIBRARY_NOTICES_MAX \
-    (sizeof(NK_UI_STR(ADAPTER_SAVE_BACKUP_FAILED)) + \
+    (sizeof(((PlayerApp *)0)->save_backup_notice) + \
      sizeof(((PlayerApp *)0)->content_import_notice) + \
      sizeof(((PlayerApp *)0)->data_folder_notice) + sizeof(((PlayerApp *)0)->library_notice) + \
      sizeof(((PlayerApp *)0)->drop_notice) + sizeof(((PlayerApp *)0)->cli_notice) + \
      sizeof(((PlayerApp *)0)->kept_copies_notice) + \
      sizeof(((PlayerApp *)0)->save_refused_notice) + sizeof(((PlayerApp *)0)->cancel_notice) + \
+     sizeof(((PlayerApp *)0)->removed_notice) + \
      sizeof(((PlayerApp *)0)->older_saves_notice))
 void player_app_library_notices_join(const PlayerApp *app, char *out, size_t out_size);
 /* Copies the first `length` bytes of text (to its NUL) into out[0..size) for a notice or a log
@@ -3271,6 +3305,8 @@ typedef struct {
     char save_backup_error[NK_MAX_PATH + 256];
     bool save_backup_redirected;
     size_t save_backup_unsure; /* saves on the shared stick that may be this game's, not backed up */
+    /* The newest backup before play holds the saves as they are. False also when none was made. */
+    bool save_backup_worked;
     /* The play mode the session runs in (Authentic, Enhanced or Ace). */
     PlayerPlayMode play_mode;
     /* The shared stick's first move (#2744): the player's version for the layout record, the

@@ -1916,10 +1916,11 @@ static void player_ui_open_save_folder(PlayerApp *app, size_t title_index) {
     if (!player_app_open_save_folder_path(app, (int)title_index, path, sizeof(path), reason,
                                           sizeof(reason))) {
         fprintf(stderr, "[PLAYER] The save folder could not be opened.\n");
-        player_app_set_error(app, "FOLDER_OPEN_FAILED", NK_UI_STR(ADAPTER_SAVES_FOLDER_ERROR_TITLE),
-                             reason[0] != '\0' ? reason : NK_UI_STR(ADAPTER_SAVES_FOLDER_ERROR),
-                             NK_UI_STR(ADAPTER_RECOVERY_BACK),
-                             app->active_view == VIEW_ERROR ? VIEW_LIBRARY : app->active_view);
+        player_app_set_saves_error(
+            app, "FOLDER_OPEN_FAILED", NK_UI_STR(ADAPTER_SAVES_FOLDER_ERROR_TITLE),
+            reason[0] != '\0' ? reason : NK_UI_STR(ADAPTER_SAVES_FOLDER_ERROR),
+            NK_UI_STR(ADAPTER_RECOVERY_BACK),
+            app->active_view == VIEW_ERROR ? VIEW_LIBRARY : app->active_view);
         return;
     }
     if (!player_host_open_folder(path)) {
@@ -7136,8 +7137,8 @@ static int SDLCALL player_removal_thread_main(void *data) {
 }
 
 static void player_removal_failed(PlayerRun *run, const char *reason) {
-    player_app_set_error(&run->app, "REMOVE_FAILED", "The game was not removed", reason,
-                         "Back to library", VIEW_LIBRARY);
+    player_app_set_saves_error(&run->app, "REMOVE_FAILED", "The game was not removed", reason,
+                               "Back to library", VIEW_LIBRARY);
 }
 
 static void player_removal_start(PlayerRun *run, int game_index, unsigned also) {

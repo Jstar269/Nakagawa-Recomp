@@ -300,8 +300,11 @@ PlayerUiAction player_ui_screen_saves(NkUi *ui, const PlayerUiSavesModel *model)
                        model->saves_unsure ? NK_UI_STR(REMOVE_SAVES_EMPTY_UNSURE)
                                            : NK_UI_STR(REMOVE_SAVES_EMPTY));
     }
-    nk_ui_text_role(ui, FLOW_ID_LEAD, nk_ui_frame_text(ui, text), NK_UI_TYPE_BODY_S,
-                    theme->muted);
+    /* With a problem reading them, the line below says so: whether there are saves is unknown. */
+    if (model->has_saves || model->units_problem == NULL || model->units_problem[0] == '\0') {
+        nk_ui_text_role(ui, FLOW_ID_LEAD, nk_ui_frame_text(ui, text), NK_UI_TYPE_BODY_S,
+                        theme->muted);
+    }
     if (blocked) {
         nk_ui_text_role(ui, FLOW_ID_NOTICE, model->blocked, NK_UI_TYPE_BODY_S, theme->warning);
     }

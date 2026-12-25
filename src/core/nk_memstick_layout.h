@@ -77,7 +77,8 @@
  *     "schema_version": 1,
  *     "disc_id": "ULUS99999",
  *     "game_names": ["ULUS99999", "NKSAVE"],
- *     "paths": ["PSP/COMMON/NKSETTINGS.BIN"]
+ *     "paths": ["PSP/COMMON/NKSETTINGS.BIN"],
+ *     "save_folders": ["NKOLDSAVE00"]
  *   }
  *
  * - "disc_id" is the file's own name without ".json"; a record that names another is damaged.
@@ -86,10 +87,16 @@
  *   so a game never owns another game's save by reading it (#3375 review finding 11).
  * - "paths" are the files the game created on ms0: outside PSP/SAVEDATA, relative to the stick,
  *   with '/'. Opening a file that already exists adds nothing.
+ * - "save_folders", which only a record that needs it has, are whole PSP/SAVEDATA names, never
+ *   beginnings of one. A restore of the game's own backup adds each save it put back that no rule
+ *   gives to any library game, and the path of any other such unit to "paths" (#5918). A Nakagawa
+ *   from before this list ignores it, and drops it when it next writes the record: those saves
+ *   then belong to no game again.
  * - Every name is 1 to NK_MEMSTICK_CLAIMS_*_MAX_BYTES of printable ASCII with no '/', '\' or ':',
  *   a path's components are never empty, "." or "..", and each list is unique without ASCII case.
- *   The record holds at most NK_MEMSTICK_CLAIMS_MAX_GAME_NAMES game names and
- *   NK_MEMSTICK_CLAIMS_MAX_PATHS paths, in at most NK_MEMSTICK_CLAIMS_MAX_BYTES bytes.
+ *   The record holds at most NK_MEMSTICK_CLAIMS_MAX_GAME_NAMES game names,
+ *   NK_MEMSTICK_CLAIMS_MAX_PATHS paths and NK_MEMSTICK_CLAIMS_MAX_SAVE_FOLDERS save folders, in at
+ *   most NK_MEMSTICK_CLAIMS_MAX_BYTES bytes.
  * - It follows the layout record's rules: a newer schema_version is SAVES_CLAIMS_NEWER, anything
  *   else that is not a valid version-1 record is SAVES_CLAIMS_DAMAGED, and neither is ever
  *   replaced. A write goes through a temporary sibling and a rename.
@@ -98,9 +105,9 @@
  * approved rules (#2744) and no others: (a) the first move's plan copied the unit from the game's
  * old folder, or a Bring In receipt of one of the game's old folders says Bring In put that
  * PSP/SAVEDATA folder on the stick, (b) a PSP/SAVEDATA name begins with the game's disc ID,
- * (c) a PSP/SAVEDATA name begins with one of the game names in the game's claims record, or the
- * unit holds a path that record lists, (d) a homebrew game's seed record lists the PSP/GAME
- * folder.
+ * (c) a PSP/SAVEDATA name begins with one of the game names in the game's claims record or is one
+ * of its save folders, or the unit holds a path that record lists, (d) a homebrew game's seed
+ * record lists the PSP/GAME folder.
  *
  * The Saves page works on a READY stick through this reader (player_state.h): Back up and
  * Restore take a game's own and shared units, Remove deletes only its own, and every write holds
@@ -589,6 +596,7 @@ NkMemstickLayoutResult nk_memstick_layout_write(const char *saves_root,
 #define NK_MEMSTICK_CLAIMS_MAX_BYTES (2u * 1024u * 1024u)
 #define NK_MEMSTICK_CLAIMS_MAX_GAME_NAMES 256u
 #define NK_MEMSTICK_CLAIMS_MAX_PATHS 1024u
+#define NK_MEMSTICK_CLAIMS_MAX_SAVE_FOLDERS 1024u
 /* Bytes, the terminating NUL not counted: a game name and the disc ID, then a whole path. */
 #define NK_MEMSTICK_CLAIMS_NAME_MAX_BYTES 63u
 #define NK_MEMSTICK_CLAIMS_PATH_MAX_BYTES 512u
@@ -616,6 +624,8 @@ typedef struct {
     size_t game_name_count;
     char **paths;
     size_t path_count;
+    char **save_folders;
+    size_t save_folder_count;
 } NkMemstickClaims;
 
 /* The named code of a result ("SAVES_CLAIMS_DAMAGED", ...), never NULL. */
@@ -637,13 +647,15 @@ bool nk_memstick_claims_file(const char *saves_root, const char *disc_id, char o
 bool nk_memstick_claims_init(NkMemstickClaims *claims, const char *disc_id);
 /* Release the lists and clear *claims. NULL and a cleared record are left alone. */
 void nk_memstick_claims_free(NkMemstickClaims *claims);
-/* Add a game name or a path. OK sets *added: false when the list already has it (ASCII case
-   aside). INVALID for a name the record cannot hold (and a path under PSP/SAVEDATA), FULL at the
+/* Add a game name, a path or a whole PSP/SAVEDATA name. OK sets *added: false when the list
+   already has it (ASCII case aside). INVALID for a name the record cannot hold (and a path under PSP/SAVEDATA), FULL at the
    list's bound, IO when memory runs out. Only OK with *added true changes the record. */
 NkMemstickClaimsResult nk_memstick_claims_add_game_name(NkMemstickClaims *claims,
                                                         const char *name, bool *added);
 NkMemstickClaimsResult nk_memstick_claims_add_path(NkMemstickClaims *claims, const char *path,
                                                    bool *added);
+NkMemstickClaimsResult nk_memstick_claims_add_save_folder(NkMemstickClaims *claims,
+                                                          const char *name, bool *added);
 /* Parse a record's text into *out (left empty unless OK): NEWER for an integer schema_version
    above this build's, DAMAGED for anything else that is not a valid version-1 record. */
 NkMemstickClaimsResult nk_memstick_claims_parse(const char *text, size_t length,
