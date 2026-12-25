@@ -1043,6 +1043,18 @@ class VerifierPureTests(unittest.TestCase):
                     self.assertRaises(SystemExit):
                 verify_installer.main(arguments)
 
+    def test_the_whole_check_names_the_option_that_is_missing(self):
+        for arguments, named in ((["--package-dir", "x"], "--installer"), (["--installer", "s.exe"], "--package-dir"),
+                                 (["--start-disc", "d"], "--installer and --package-dir"),
+                                 ([], "--installer and --package-dir")):
+            with self.subTest(arguments=arguments), unittest.mock.patch("sys.stderr", new=io.StringIO()) as err, \
+                    unittest.mock.patch.object(verify_installer, "verify_installer") as check:
+                with self.assertRaises(SystemExit) as stopped:
+                    verify_installer.main(arguments)
+                self.assertEqual(stopped.exception.code, 2)
+                self.assertIn(f"error: {named} missing: the whole check needs both", err.getvalue())
+                check.assert_not_called()
+
     @staticmethod
     def _as_on_windows():
         """``verify_installer`` alone sees Windows, on every host: pathlib and subprocess keep the real ``os``."""

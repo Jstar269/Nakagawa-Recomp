@@ -864,8 +864,12 @@ def main(argv: list[str] | None = None) -> int:
     if args.start_only is not None:
         if args.start_disc is None or args.installer is not None or args.package_dir is not None:
             parser.error("--start-only takes --start-disc, and no --installer or --package-dir")
-    elif args.installer is None or args.package_dir is None:
-        parser.error("--installer and --package-dir are required")
+    else:
+        needed = {"--installer": args.installer, "--package-dir": args.package_dir}
+        missing = [name for name, value in needed.items() if value is None]
+        if missing:
+            parser.error(f"{' and '.join(missing)} missing: the whole check needs both --installer and --package-dir "
+                         "(to only start a player, use --start-only with --start-disc)")
     try:
         if args.start_only is not None:
             if os.name != "nt":
