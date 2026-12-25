@@ -47272,6 +47272,365 @@ static void test_ge_depth_bounds_and_through_z_match_psp(void) {
            "a NaN z that stores 0 fails exactly the znan cell");
 }
 
+/* GE shape cells: one PRIM on an empty 64x32 8888 target with every fragment unit off, and how many
+ * pixels it lights. The viewport has x scale 32 and y scale 16 around drawing position 2048, which
+ * is the target's middle, so clip x and y of -1..1 cover the target when w is 1. */
+#define GPC_FB 0x04100000u
+#define GPC_VTX 0x08904000u
+#define GPC_IDX 0x08905000u
+#define GPC_TEX 0x08906000u
+#define GPC_VC 0x19cu               /* 8888 colour, float position */
+#define GPC_THROUGH 0x00800000u
+#define GPC_TRI3 0x04030003u
+#define GPC_SPRITE 0x04060002u
+#define GPC_FULL (63u | (31u << 10))
+
+static uint32_t gpc_f24(uint32_t cmd, float f) {
+    uint32_t u;
+    memcpy(&u, &f, 4);
+    return (cmd << 24) | (u >> 8);
+}
+
+static void gpc_vertex(uint32_t k, uint32_t colour, float x, float y, float z) {
+    const float pos[3] = {x, y, z};
+    MEM_W32(GPC_VTX + k * 16u, colour);
+    memcpy(SR_HOST(GPC_VTX + k * 16u + 4u), pos, sizeof pos);
+}
+
+/* Enqueues the list; 0 when it completed. */
+static uint32_t gpc_run_list(uint32_t list) {
+    CpuState cpu;
+    memset(&cpu, 0, sizeof cpu);
+    cpu.r[4] = list;
+    const uint32_t id = sr_syscall(&cpu, NID_SCE_GE_LIST_ENQUEUE);
+    memset(&cpu, 0, sizeof cpu);
+    cpu.r[4] = id;
+    return sr_syscall(&cpu, NID_SCE_GE_LIST_SYNC);
+}
+
+/* Runs the base state, the `count` words of `extra` and then `prim`. */
+static uint32_t gpc_draw(const uint32_t *extra, uint32_t count, uint32_t prim) {
+    static const uint8_t off_units[] = {0x17, 0x1c, 0x1d, 0x1e, 0x1f, 0x20, 0x21, 0x22, 0x23,
+                                        0x24, 0x25, 0x26, 0x27, 0x28, 0x50, 0x9b, 0xd3, 0xe8, 0xe9};
+    uint32_t *w = (uint32_t *)SR_HOST(0x08900000u);
+    uint32_t n = 0;
+    memset(SR_HOST(GPC_FB), 0, 64u * 32u * 4u);
+    for (uint32_t i = 0; i < sizeof off_units; i++) w[n++] = (uint32_t)off_units[i] << 24;
+    w[n++] = 0x13000000u;
+    w[n++] = 0x9c000000u | (GPC_FB & 0x00ffffffu);
+    w[n++] = 0x9d040040u;
+    w[n++] = 0xd2000003u;
+    w[n++] = 0x15000000u;
+    w[n++] = 0x16000000u | GPC_FULL;
+    w[n++] = 0xd4000000u;
+    w[n++] = 0xd5000000u | GPC_FULL;
+    w[n++] = 0xd6000000u;
+    w[n++] = 0xd700ffffu;
+    w[n++] = 0xe7000001u;           /* depth writes off */
+    for (uint32_t m = 0; m < 3u; m++) {     /* identity world, view and projection */
+        const uint32_t columns = m == 2u ? 4u : 3u;
+        w[n++] = (0x3au + 2u * m) << 24;
+        for (uint32_t i = 0; i < 4u * columns; i++)
+            w[n++] = gpc_f24(0x3bu + 2u * m, i % columns == i / columns ? 1.0f : 0.0f);
+    }
+    w[n++] = gpc_f24(0x42u, 32.0f);
+    w[n++] = gpc_f24(0x43u, 16.0f);
+    w[n++] = gpc_f24(0x44u, 32767.5f);
+    w[n++] = gpc_f24(0x45u, 2048.0f);
+    w[n++] = gpc_f24(0x46u, 2048.0f);
+    w[n++] = gpc_f24(0x47u, 32767.5f);
+    w[n++] = 0x4c000000u | (2048u - 32u) << 4;
+    w[n++] = 0x4d000000u | (2048u - 16u) << 4;
+    w[n++] = 0x10080000u;
+    w[n++] = 0x01000000u | (GPC_VTX & 0x00ffffffu);
+    w[n++] = 0x12000000u | GPC_VC;
+    for (uint32_t i = 0; i < count; i++) w[n++] = extra[i];
+    w[n++] = prim;
+    w[n++] = 0x0f000000u;
+    w[n++] = 0x0c000000u;
+    expect(gpc_run_list(0x08900000u) == 0u, "a shape cell's list reaches its END");
+    uint32_t lit = 0;
+    for (uint32_t i = 0; i < 64u * 32u; i++) lit += (MEM_R32(GPC_FB + i * 4u) & 0x00ffffffu) != 0u;
+    return lit;
+}
+#define GPC_DRAW(words, prim) gpc_draw(words, (uint32_t)(sizeof(words) / sizeof((words)[0])), prim)
+
+/* The four differences of #5717 that PSP-GE-FAMILY-001 settles (PSP-3000, docs/HARDWARE_ORACLE.md):
+ * the drawing region's end, 8-bit through positions, and a corner past the near or far plane. */
+static void test_ge_region_end_and_planes_match_psp(void) {
+    char msg[192];
+    reset_fixture();
+    sr_hle_init();
+
+    /* rg-end: REGION2 at (27, 10) under a sprite over x 16..31, y 8..11. */
+    static const struct { const char *what; uint32_t words[4]; uint32_t lit; } region[] = {
+        {"the region's end bounds a sprite", {0x1600281bu, 0, 0, 0}, 12u * 3u},
+        {"a wider scissor sent after it does not lift the bound", {0x1600281bu, 0xd5000000u | GPC_FULL, 0, 0},
+         12u * 3u},
+        {"a nearer scissor still bounds", {0x1600281bu, 0xd5007c14u, 0, 0}, 5u * 3u},
+        {"the scissor bounds alone once the region is wide again",
+         {0x1600281bu, 0xd5007c14u, 0x16000000u | GPC_FULL, 0}, 5u * 4u},
+    };
+    gpc_vertex(0, 0xff00ff00u, 16.0f, 8.0f, 0.0f);
+    gpc_vertex(1, 0xff00ff00u, 32.0f, 12.0f, 0.0f);
+    for (size_t i = 0; i < sizeof region / sizeof region[0]; i++) {
+        uint32_t words[5];
+        words[0] = 0x12000000u | GPC_THROUGH | GPC_VC;
+        memcpy(words + 1, region[i].words, sizeof region[i].words);
+        const uint32_t lit = GPC_DRAW(words, GPC_SPRITE);
+        snprintf(msg, sizeof msg, "%s: %u pixels, want %u", region[i].what, (unsigned)lit,
+                 (unsigned)region[i].lit);
+        expect(lit == region[i].lit, msg);
+    }
+
+    /* vf-thr-p8, beside the same corners as 16-bit positions. */
+    static const uint8_t corner[3][2] = {{16, 8}, {32, 8}, {16, 24}};
+    for (uint32_t k = 0; k < 3u; k++) {
+        MEM_W32(GPC_VTX + k * 8u, 0xff00ff00u);
+        MEM_W32(GPC_VTX + k * 8u + 4u, corner[k][0] | (uint32_t)corner[k][1] << 8);
+        MEM_W32(GPC_VTX + 0x100u + k * 12u, 0xff00ff00u);
+        MEM_W32(GPC_VTX + 0x104u + k * 12u, corner[k][0] | (uint32_t)corner[k][1] << 16);
+        MEM_W32(GPC_VTX + 0x108u + k * 12u, 0u);
+    }
+    const uint32_t p8[] = {0x12000000u | GPC_THROUGH | 0x9cu};
+    const uint32_t p16[] = {0x12000000u | GPC_THROUGH | 0x11cu, 0x01000000u | ((GPC_VTX + 0x100u) & 0x00ffffffu)};
+    static const struct { const char *what; uint32_t prim; } p8_prim[] = {
+        {"triangle", GPC_TRI3}, {"sprite", GPC_SPRITE}, {"line", 0x04010002u}, {"point list", 0x04000003u},
+    };
+    for (size_t i = 0; i < sizeof p8_prim / sizeof p8_prim[0]; i++) {
+        const uint32_t lit = GPC_DRAW(p8, p8_prim[i].prim);
+        snprintf(msg, sizeof msg, "a through %s with 8-bit positions draws nothing: %u pixels", p8_prim[i].what,
+                 (unsigned)lit);
+        expect(lit == 0u, msg);
+    }
+    expect(GPC_DRAW(p16, 0x04000003u) == 3u, "the same three points are drawn with 16-bit positions");
+    expect(GPC_DRAW(p16, GPC_TRI3) > 100u, "the same triangle with 16-bit positions is drawn");
+
+    /* nf-*: `past` corners of the triangle have clip z -2 or 2 (w is 1), the others 0. The counts are
+     * the cells' 64 window pixels and those the PSP counted beside them: 1540, or 832 when clipping
+     * is on and the near plane cuts the triangle (nf-near1-c, whose colour still differs). */
+    static const struct { const char *cell; int past; float z; int map; uint32_t clip, lit; } plane[] = {
+        {"nf-near1", 1, -2.0f, 0, 0u, 1604u}, {"nf-far1", 1, 2.0f, 0, 0u, 1604u},
+        {"nf-near3", 3, -2.0f, 0, 0u, 0}, {"nf-far3", 3, 2.0f, 0, 0u, 0},
+        {"nf-near1-z", 1, -2.0f, 1, 0u, 0}, {"nf-far1-z", 1, 2.0f, 1, 0u, 0},
+        {"nf-far1-c", 1, 2.0f, 0, 1u, 1604u}, {"nf-near3-c", 3, -2.0f, 0, 1u, 0},
+        {"nf-near1-c", 1, -2.0f, 0, 1u, 896u},
+    };
+    for (size_t i = 0; i < sizeof plane / sizeof plane[0]; i++) {
+        const float all = plane[i].past == 3 ? plane[i].z : 0.0f;
+        gpc_vertex(0, 0xff0000ffu, -0.75f, -7.25f, all);
+        gpc_vertex(1, 0xff00ff00u, 1.0f, -7.25f, plane[i].z);
+        gpc_vertex(2, 0xffff0000u, -0.75f, 61.5f, all);
+        const uint32_t words[] = {plane[i].map ? 0x1c000000u | plane[i].clip : gpc_f24(0x44u, 0.0f),
+                                  0x1c000000u | plane[i].clip};
+        const uint32_t lit = GPC_DRAW(words, GPC_TRI3);
+        snprintf(msg, sizeof msg, "%s lights %u pixels, want %u", plane[i].cell, (unsigned)lit,
+                 (unsigned)plane[i].lit);
+        expect(lit == plane[i].lit, msg);
+    }
+
+    /* A patch's triangles follow the same rule: one corner of a flat 4x4 Bezier past the near plane. */
+    const uint32_t patch[] = {gpc_f24(0x44u, 0.0f), 0x36000101u, 0x37000000u};
+    uint32_t lit[2];
+    for (int past = 0; past < 2; past++) {
+        for (uint32_t k = 0; k < 16u; k++)
+            gpc_vertex(k, 0xff00ff00u, -0.5f + (float)(k % 4u) / 3.0f, -0.5f + (float)(k / 4u) / 3.0f,
+                       past && k == 15u ? -2.0f : 0.0f);
+        lit[past] = GPC_DRAW(patch, 0x05000404u);
+    }
+    expect(lit[0] > 200u && lit[1] == lit[0], "a patch with a corner past the near plane is drawn whole");
+
+    /* A corner behind the eye (w < 0) is not measured with clipping off: the triangle stays dropped. */
+    gpc_vertex(0, 0xff0000ffu, -0.75f, -7.25f, 0.0f);
+    gpc_vertex(1, 0xff00ff00u, 1.0f, -7.25f, -2.0f);
+    gpc_vertex(2, 0xffff0000u, -0.75f, 61.5f, 0.0f);
+    uint32_t eye[2 + 16] = {gpc_f24(0x44u, 0.0f), 0x3e000000u};
+    for (uint32_t i = 0; i < 16u; i++)      /* w = z + 1 */
+        eye[2u + i] = gpc_f24(0x3fu, i % 5u == 0u || i == 11u ? 1.0f : 0.0f);
+    expect(GPC_DRAW(eye, GPC_TRI3) == 0u,
+           "with clipping off, a triangle with a corner behind the eye is still not drawn");
+}
+
+/* Where the region's end does not reach (#5717): BOUNDINGBOX tests against the scissor's own end,
+ * the drawing region being unmeasured there, and a replay starts from the bound its capture holds. */
+static void test_ge_region_end_beside_bounding_box_and_replay(void) {
+    static uint16_t blob[GE_CAPTURE_ZBUF_WORDS];
+    const uint32_t end = 0x08907000u, list = 0x08907100u, small = 0x1600281bu;
+    reset_fixture();
+    sr_hle_init();
+
+    MEM_W32(end, 0x0f000000u);
+    MEM_W32(end + 4u, 0x0c000000u);
+    /* A through sprite inside the region, drawn unless BJUMP skips it. */
+    gpc_vertex(4, 0xff00ff00u, 16.0f, 8.0f, 0.0f);
+    gpc_vertex(5, 0xff00ff00u, 20.0f, 10.0f, 0.0f);
+    for (int beyond = 0; beyond < 2; beyond++) {
+        /* A box at pixels x 48..56, y 8..16: right of the region's end, inside the scissor or not. */
+        for (uint32_t k = 0; k < 3u; k++)
+            gpc_vertex(k, 0u, k == 1u ? 0.75f : 0.5f, k == 2u ? 0.0f : -0.5f, 0.0f);
+        const uint32_t words[] = {
+            small, beyond ? 0xd5007c1bu : 0xd5000000u | GPC_FULL, 0x07000003u, 0x09000000u | (end & 0x00ffffffu),
+            0x12000000u | GPC_THROUGH | GPC_VC, 0x01000000u | ((GPC_VTX + 64u) & 0x00ffffffu),
+        };
+        expect(GPC_DRAW(words, GPC_SPRITE) == (beyond ? 0u : 8u),
+               beyond ? "a box beyond the scissor's end is not visible"
+                      : "a box beyond only the region's end is visible");
+    }
+
+    /* The live run's region end is no part of the capture, so it must not reach into the replay. */
+    const uint32_t region[] = {small};
+    (void)GPC_DRAW(region, GPC_SPRITE);
+    const GeState state = *ge_state_ptr();
+    expect(state.scis_x2 == 27 && state.scis_y2 == 10, "the state a capture takes holds the nearer end");
+    memset(blob, 0, sizeof blob);
+    ge_replay_restore(&state, blob);
+    MEM_W32(list, 0x16000000u | GPC_FULL);
+    MEM_W32(list + 4u, 0x0f000000u);
+    MEM_W32(list + 8u, 0x0c000000u);
+    (void)ge_run_list(list, 0);
+    expect(ge_state_ptr()->scis_x2 == 27 && ge_state_ptr()->scis_y2 == 10,
+           "a wide region after a replay's start leaves the captured bound");
+    ge_replay_restore(&state, blob);
+    MEM_W32(list, 0xd5000000u | GPC_FULL);
+    (void)ge_run_list(list, 0);
+    expect(ge_state_ptr()->scis_x2 == 63 && ge_state_ptr()->scis_y2 == 31,
+           "a wide scissor in a replay is not held to the live run's region end");
+}
+
+/* Four rows of #5691, each recorded on a PSP by the pspautotests recording it names. */
+static void test_ge_shape_inputs_match_psp_recordings(void) {
+    char msg[192];
+    reset_fixture();
+    sr_hle_init();
+
+    /* primitives/indices32: the low 16 bits of a 32-bit index count. */
+    gpc_vertex(0, 0xff00ff00u, 16.0f, 8.0f, 0.0f);
+    gpc_vertex(1, 0xff00ff00u, 32.0f, 8.0f, 0.0f);
+    gpc_vertex(2, 0xff00ff00u, 16.0f, 24.0f, 0.0f);
+    const uint32_t direct[] = {0x12000000u | GPC_THROUGH | GPC_VC};
+    const uint32_t indexed[] = {0x12000000u | GPC_THROUGH | GPC_VC | 0x1800u,
+                                0x02000000u | (GPC_IDX & 0x00ffffffu)};
+    const uint32_t want = GPC_DRAW(direct, GPC_TRI3);
+    for (uint32_t k = 0; k < 3u; k++) MEM_W32(GPC_IDX + k * 4u, (k + 1u) << 16 | k);
+    const uint32_t got = GPC_DRAW(indexed, GPC_TRI3);
+    snprintf(msg, sizeof msg, "32-bit indices use their low 16 bits: %u pixels, want %u", (unsigned)got,
+             (unsigned)want);
+    expect(want > 100u && got == want, msg);
+
+    /* vertices/texcoords: 8-bit texture coordinates of a 2D draw count in 1/128 of a texel. 16
+     * pixels over 0..255 show texels 0 and 1; as 16-bit whole texels, 0..16 shows all sixteen. */
+    for (uint32_t i = 0; i < 16u * 8u; i++) MEM_W32(GPC_TEX + i * 4u, 0xff000001u + i % 16u);
+    for (uint32_t bytes = 1; bytes <= 2u; bytes++) {
+        const uint32_t end = bytes == 1u ? 255u : 16u;
+        for (uint32_t k = 0; k < 2u; k++) {
+            const float pos[3] = {k ? 32.0f : 16.0f, k ? 12.0f : 8.0f, 0.0f};
+            MEM_W32(GPC_VTX + k * 20u, k ? end : 0u);
+            MEM_W32(GPC_VTX + k * 20u + 4u, 0xffffffffu);
+            memcpy(SR_HOST(GPC_VTX + k * 20u + 8u), pos, sizeof pos);
+        }
+        const uint32_t words[] = {
+            0x12000000u | GPC_THROUGH | GPC_VC | bytes, 0x1e000001u, 0xc0000000u, 0xc2000000u, 0xc3000003u,
+            0xa0000000u | (GPC_TEX & 0x00ffffffu), 0xa8080010u, 0xb8000304u, 0xc6000000u, 0xc7000101u,
+            0xc8000000u, 0xc9000103u, 0xcb000000u,
+        };
+        (void)GPC_DRAW(words, GPC_SPRITE);
+        uint32_t wrong = 0;
+        for (uint32_t x = 0; x < 16u; x++)
+            wrong += (MEM_R32(GPC_FB + (9u * 64u + 16u + x) * 4u) & 0x00ffffffu) != 1u + (bytes == 1u ? x / 8u : x);
+        snprintf(msg, sizeof msg, "%u-bit texture coordinates of a 2D sprite: %u of 16 pixels show another texel",
+                 (unsigned)bytes * 8u, (unsigned)wrong);
+        expect(wrong == 0u, msg);
+    }
+
+    /* clipping/guardband: with clipping on, a corner exactly on the near plane (z = -w) drops the
+     * triangle when it lies outside the 4096-pixel grid, as one in front of the plane does. The last
+     * row is not from a recording: the near plane cuts such a corner off, and the cut points lie
+     * inside the grid. */
+    static const struct { const char *what; float x, z; int drawn; } band[] = {
+        {"on the near plane, inside the grid", 1.0f, -1.0f, 1},
+        {"on the near plane, outside the grid", 64.5f, -1.0f, 0},
+        {"in front of the near plane, outside the grid", 64.5f, -0.5f, 0},
+        {"behind the near plane, outside the grid", 64.5f, -1.5f, 1},
+    };
+    for (size_t i = 0; i < sizeof band / sizeof band[0]; i++) {
+        gpc_vertex(0, 0xff00ff00u, -0.5f, -0.5f, 0.0f);
+        gpc_vertex(1, 0xff00ff00u, band[i].x, -0.5f, band[i].z);
+        gpc_vertex(2, 0xff00ff00u, -0.5f, 0.5f, 0.0f);
+        const uint32_t words[] = {0x1c000001u};
+        const uint32_t lit = GPC_DRAW(words, GPC_TRI3);
+        snprintf(msg, sizeof msg, "a corner %s: %u pixels", band[i].what, (unsigned)lit);
+        expect((lit != 0u) == band[i].drawn, msg);
+    }
+
+    /* clipping/homogeneous: a corner with a w of 0.001 or less, in front of the near plane, is
+     * drawn where its projection lies. The model z becomes w here and clip z is 0. */
+    static const struct { const char *what; uint32_t prim; } shape[] = {
+        {"a triangle", GPC_TRI3}, {"a sprite", GPC_SPRITE}, {"a line", 0x04010002u}, {"a point", 0x04000001u},
+    };
+    static const float small[] = {0.001f, 0.0001f, 1e-6f};
+    uint32_t words[2 + 16] = {0x1c000001u, 0x3e000000u};
+    for (uint32_t i = 0; i < 16u; i++)
+        words[2u + i] = gpc_f24(0x3fu, i == 0u || i == 5u || i == 11u ? 1.0f : 0.0f);
+    for (size_t s = 0; s < sizeof shape / sizeof shape[0]; s++) {
+        uint32_t base = 0;
+        for (size_t i = 0; i <= sizeof small / sizeof small[0]; i++) {
+            const float w = i == 0 ? 1.0f : small[i - 1];
+            gpc_vertex(0, 0xff00ff00u, -0.5f * w, -0.5f * w, w);
+            gpc_vertex(1, 0xff00ff00u, 0.5f, 0.25f, 1.0f);
+            gpc_vertex(2, 0xff00ff00u, -0.5f, 0.5f, 1.0f);
+            const uint32_t lit = GPC_DRAW(words, shape[s].prim);
+            if (i == 0) base = lit;
+            snprintf(msg, sizeof msg, "%s with a corner of w %g lights %u pixels, with w 1 %u", shape[s].what,
+                     (double)w, (unsigned)lit, (unsigned)base);
+            expect(base != 0u && lit == base, msg);
+        }
+    }
+
+    /* The same recording, triangles with a negative w: drawn whole when a corner has a positive w and
+     * none lies behind the near plane, not drawn when every w is negative. Clip z is 1 here, so a w
+     * of -1 puts a corner on the plane; the last one puts it behind. */
+    static const struct { float w[3]; int textured, drawn; } mixed[] = {
+        {{1.0f, 1.0f, 1.0f}, 0, 1}, {{1.0f, 1.0f, -0.001f}, 0, 1}, {{1.0f, -0.001f, -0.001f}, 0, 1},
+        {{1.0f, 1.0f, -1.0f}, 0, 1}, {{1.0f, -1.0f, -1.0f}, 0, 1}, {{-1.0f, 1.0f, 1.0f}, 0, 1},
+        {{-1.0f, -1.0f, -1.0f}, 0, 0}, {{-0.001f, -0.001f, -0.001f}, 0, 0},
+        {{1.0f, 1.0f, 0.0f}, 0, 0}, {{1.0f, 1.0f, -1.5f}, 0, 0},
+        {{1.0f, 1.0f, 1.0f}, 1, 1}, {{1.0f, 1.0f, -1.0f}, 1, 0},   /* not known with a texture */
+    };
+    static const float at[3][2] = {{-0.5f, -0.5f}, {0.5f, -0.5f}, {-0.5f, 0.5f}};
+    uint32_t neg[sizeof words / sizeof words[0] + 3u];
+    memcpy(neg, words, sizeof words);
+    neg[2u + 14u] = gpc_f24(0x3fu, 1.0f);
+    neg[sizeof words / sizeof words[0] + 1u] = 0xa0000000u | (GPC_TEX & 0x00ffffffu);
+    neg[sizeof words / sizeof words[0] + 2u] = 0xa8080010u;
+    uint32_t full = 0;
+    for (size_t i = 0; i < sizeof mixed / sizeof mixed[0]; i++) {
+        const float *w = mixed[i].w;
+        for (uint32_t k = 0; k < 3u; k++) gpc_vertex(k, 0xff00ff00u, at[k][0] * w[k], at[k][1] * w[k], w[k]);
+        neg[sizeof words / sizeof words[0]] = 0x1e000000u | (uint32_t)mixed[i].textured;
+        const uint32_t lit = GPC_DRAW(neg, GPC_TRI3);
+        if (i == 0) full = lit;
+        snprintf(msg, sizeof msg, "a%s triangle with w %g, %g, %g lights %u pixels, want %u",
+                 mixed[i].textured ? " textured" : "", (double)w[0], (double)w[1], (double)w[2], (unsigned)lit,
+                 mixed[i].drawn ? (unsigned)full : 0u);
+        expect(full > 100u && lit == (mixed[i].drawn ? full : 0u), msg);
+    }
+    /* A patch's triangles take the same rule: one step each way, so only the corners count. */
+    neg[sizeof words / sizeof words[0]] = 0x1e000000u;
+    neg[sizeof words / sizeof words[0] + 1u] = 0x36000101u;
+    neg[sizeof words / sizeof words[0] + 2u] = 0x37000000u;
+    uint32_t quad[2];
+    for (int negative = 0; negative < 2; negative++) {
+        for (uint32_t k = 0; k < 16u; k++) {
+            const float w = negative && k == 15u ? -1.0f : 1.0f;
+            gpc_vertex(k, 0xff00ff00u, (-0.5f + (float)(k % 4u) / 3.0f) * w, (-0.5f + (float)(k / 4u) / 3.0f) * w, w);
+        }
+        quad[negative] = GPC_DRAW(neg, 0x05000404u);
+    }
+    snprintf(msg, sizeof msg, "a patch with a corner of w -1 lights %u pixels, with w 1 %u", (unsigned)quad[1],
+             (unsigned)quad[0]);
+    expect(quad[0] > 200u && quad[1] == quad[0], msg);
+}
+
 /* sceGeUnsetCallback refuses an id outside its 16-entry table with 0x80000100, negative ids
  * included, before it touches the table, and clears an id inside it, registered or not, with
  * 0 (uofw f7b06231 src/kd/ge/ge.c sceGeUnsetCallback, UNMEASURED; PPSSPP's sceGeUnsetCallback
@@ -49502,6 +49861,11 @@ static void test_ge_get_cmd_reads_whole_words(void) {
         expect(mismatches == 0u,
                "get.expected \"All match\": sceGeGetCmd reads every state command back as its whole word");
     }
+    /* The 0 in REGION2 leaves a drawing region of one pixel, and it bounds what every later list draws
+     * (#5717): open it again for the tests that follow. */
+    MEM_W32(dl, 0x160fffffu);
+    MEM_W32(dl + 4u, 0x0c000000u);
+    (void)ge_run_list(dl, 0);
     sr_hle_test_ge_lists_reset();
 }
 
@@ -49955,15 +50319,76 @@ static void test_ge_signal_handler_dispatch(void) {
     sr_test_guest_fn_reset();
 }
 
-/* The list's own CALL and RET, and a run that does not reach its END. A CALL past the call
- * stack's 32 levels and a RET with an empty stack have no modelled result, so each stops the
- * run by name at that command, as a refused SIGNAL does. Before, both were skipped and the
- * list ran on into the words after them. A list that runs 2^20 commands in one run used to
+/* The hardware call stack holds two callers (#5688, recorded on a PSP by pspautotests
+ * tests/gpu/callstack/depth): a CALL made with two open is skipped and the list goes on after it.
+ * A SIGNAL CALL starts the count again and its SIGNAL RET brings the old count back. Every
+ * function writes a register of its own, so a skipped call and a lost return both show. */
+static void gcd_put(uint32_t at, const uint32_t *words, uint32_t count) {
+    for (uint32_t i = 0; i < count; i++) MEM_W32(at + i * 4u, words[i]);
+}
+
+static void test_ge_list_call_depth(void) {
+    enum { TOP = 0x946000, F1 = 0x946100, F2 = 0x946200, F3 = 0x946300, S0 = 0x946400,
+           S1 = 0x946500, S2 = 0x946600, CLEAR = 0x946700 };
+    const uint32_t seg = 0x08000000u, call = 0x0a000000u, ret = 0x0b000000u;
+    const uint32_t clear[] = {0xcd000000u, 0xce000000u, 0xcf000000u, 0x54000000u, 0x58000000u,
+                              0x5b000000u, 0x0c000000u};
+    const uint32_t top[] = {0x13000000u, 0x10080000u, call | F1, 0x5b000005u, 0x0f000000u, 0x0c000000u};
+    const uint32_t f1[] = {call | F2, 0xcd000001u, ret};
+    const uint32_t f2[] = {call | F3, 0xce000002u, ret};
+    const uint32_t f3[] = {0xcf000003u, ret};
+    /* The second function, with two CALLs open, makes a SIGNAL CALL and then the CALL again. The
+     * signal's code calls two deep and tries a third. */
+    const uint32_t f2_signal[] = {0x0e110000u | ((seg | S0) >> 16), 0x0c000000u | (S0 & 0xffff),
+                                  call | F3, 0xce000002u, ret};
+    const uint32_t s0[] = {call | S1, 0x0e120000u, 0x0c000000u};
+    const uint32_t s1[] = {call | S2, 0x58000004u, ret};
+    const uint32_t s2[] = {call | F3, 0x54000006u, ret};
+#define GCD_PUT(at, words) gcd_put(seg | (at), words, (uint32_t)(sizeof(words) / sizeof((words)[0])))
+/* sceGeGetCmd gives the whole word: take its command byte off, so that a wrong one shows as well. */
+#define GCD_REG(cmd) (gsw_call(NID_SCE_GE_GET_CMD, cmd, 0u, 0u, 0u) ^ ((uint32_t)(cmd) << 24))
+    reset_fixture();
+    sr_hle_init();
+    sr_hle_test_ge_lists_reset();
+    GCD_PUT(CLEAR, clear);
+    GCD_PUT(TOP, top);
+    GCD_PUT(F1, f1);
+    GCD_PUT(F2, f2);
+    GCD_PUT(F3, f3);
+    GCD_PUT(S0, s0);
+    GCD_PUT(S1, s1);
+    GCD_PUT(S2, s2);
+    const uint32_t stops = sr_hle_test_unmodelled_stops();
+    (void)ge_run_list(seg | CLEAR, 0);
+    uint32_t id = gsw_call(NID_SCE_GE_LIST_ENQUEUE, seg | TOP, 0u, 0xffffffffu, 0u);
+    expect(GCD_REG(0xcfu) == 0u, "a CALL with two CALLs open is skipped");
+    expect(gsw_call(NID_SCE_GE_LIST_SYNC, id, 1u, 0u, 0u) == 0u && GCD_REG(0xceu) == 2u &&
+               GCD_REG(0xcdu) == 1u && GCD_REG(0x5bu) == 5u,
+           "the list goes on after the skipped CALL, returns from both CALLs and reaches its END");
+
+    GCD_PUT(F2, f2_signal);
+    (void)ge_run_list(seg | CLEAR, 0);
+    id = gsw_call(NID_SCE_GE_LIST_ENQUEUE, seg | TOP, 0u, 0xffffffffu, 0u);
+    expect(GCD_REG(0x58u) == 4u && GCD_REG(0x54u) == 6u,
+           "a SIGNAL CALL starts the count again: two more CALLs run");
+    expect(GCD_REG(0xcfu) == 0u,
+           "the third CALL below the SIGNAL CALL is skipped, and so is one after its SIGNAL RET");
+    expect(gsw_call(NID_SCE_GE_LIST_SYNC, id, 1u, 0u, 0u) == 0u && GCD_REG(0xceu) == 2u &&
+               GCD_REG(0xcdu) == 1u && GCD_REG(0x5bu) == 5u && sr_hle_test_unmodelled_stops() == stops,
+           "the list returns through the SIGNAL CALL and both CALLs to its END, with no stop");
+    sr_hle_test_ge_lists_reset();
+#undef GCD_REG
+#undef GCD_PUT
+}
+
+/* A RET with no modelled result, and a run that does not reach its END. A RET with an empty
+ * stack stops the run by name at that command, as a refused SIGNAL does. Before, it was skipped
+ * and the list ran on into the words after it. A list that runs 2^20 commands in one run used to
  * end that run as a stall nobody asked for, with nothing reported: a list without a stall
  * address never reached its END. Now the run stops and resumes there, as at a preemption,
  * and a run that cannot resume stops by name. */
 static void test_ge_list_call_ret_faults_and_long_runs(void) {
-    const uint32_t cl = 0x08946000u, rl = 0x08946100u, fog = 0x08946200u;
+    const uint32_t rl = 0x08946100u, fog = 0x08946200u;
     const uint32_t ll = 0x09000000u, long_nops = (1u << 20) + 8u;
     char fault[160];
     reset_fixture();
@@ -49974,34 +50399,14 @@ static void test_ge_list_call_ret_faults_and_long_runs(void) {
     MEM_W32(fog, 0xcd000000u);                  /* FOG1 0 */
     MEM_W32(fog + 4u, 0x0c000000u);
 
-    /* A CALL to itself: the 33rd CALL finds the stack full. */
-    MEM_W32(cl, 0x13000000u);                   /* OFFSETADDR 0 */
-    MEM_W32(cl + 4u, 0x10080000u);              /* BASE 0x08 */
-    MEM_W32(cl + 8u, 0x0a000000u | ((cl + 8u) & 0x00ffffffu));   /* CALL itself */
-    MEM_W32(cl + 12u, 0xcd0000bbu);             /* FOG1: reached only if the CALL runs on */
-    MEM_W32(cl + 16u, 0x0f000000u);             /* FINISH */
-    MEM_W32(cl + 20u, 0x0c000000u);             /* END */
-    (void)ge_run_list(fog, 0);
-    uint32_t stops = sr_hle_test_unmodelled_stops();
-    uint32_t id = gsw_call(NID_SCE_GE_LIST_ENQUEUE, cl, 0u, 0xffffffffu, 0u);
-    expect(sr_hle_test_unmodelled_stops() == stops + 1u &&
-               gsw_call(NID_SCE_GE_LIST_SYNC, id, 1u, 0u, 0u) != 0u &&
-               gsw_call(NID_SCE_GE_GET_CMD, 0xcdu, 0u, 0u, 0u) == 0xcd000000u,
-           "a CALL with the GE call stack full stops the run by name, and the list does not run on");
-    sr_hle_test_ge_lists_reset();
-    (void)ge_take_signal_fault(NULL, 0);
-    expect(ge_run_list(cl, 0) == cl + 8u && ge_take_signal_fault(fault, sizeof fault) &&
-               strstr(fault, "CALL with the call stack full") != NULL,
-           "the full-stack CALL is named at its own address");
-
     /* A RET with nothing called. */
     MEM_W32(rl, 0x0b000000u);                   /* RET */
     MEM_W32(rl + 4u, 0xcd0000bbu);              /* FOG1: reached only if the RET runs on */
     MEM_W32(rl + 8u, 0x0f000000u);
     MEM_W32(rl + 12u, 0x0c000000u);
     (void)ge_run_list(fog, 0);
-    stops = sr_hle_test_unmodelled_stops();
-    id = gsw_call(NID_SCE_GE_LIST_ENQUEUE, rl, 0u, 0xffffffffu, 0u);
+    uint32_t stops = sr_hle_test_unmodelled_stops();
+    uint32_t id = gsw_call(NID_SCE_GE_LIST_ENQUEUE, rl, 0u, 0xffffffffu, 0u);
     expect(sr_hle_test_unmodelled_stops() == stops + 1u &&
                gsw_call(NID_SCE_GE_LIST_SYNC, id, 1u, 0u, 0u) != 0u &&
                gsw_call(NID_SCE_GE_GET_CMD, 0xcdu, 0u, 0u, 0u) == 0xcd000000u,
@@ -88537,6 +88942,7 @@ static int hle_selftest_main(int argc, char **argv) {
     test_ge_get_cmd_reads_whole_words();
     test_ge_signal_jump_call_ret();
     test_ge_signal_handler_dispatch();
+    test_ge_list_call_depth();
     test_ge_list_call_ret_faults_and_long_runs();
     test_ge_block_transfer_unmeasured_stride_is_named();
     test_ge_stopped_run_keeps_the_list_totals();
@@ -88692,6 +89098,9 @@ static int hle_selftest_main(int argc, char **argv) {
     test_ge_weight_cells_match_psp();
     test_ge_alpha_only_clear_keeps_colour_under_dither();
     test_ge_depth_bounds_and_through_z_match_psp();
+    test_ge_region_end_and_planes_match_psp();
+    test_ge_region_end_beside_bounding_box_and_replay();
+    test_ge_shape_inputs_match_psp_recordings();
     test_ge_mip_cells_software_contract();
     test_ge_mip_cells_match_psp();
     test_ge_clut_mip_cells_match_psp();
