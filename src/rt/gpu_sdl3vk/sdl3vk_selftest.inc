@@ -4908,6 +4908,42 @@ static int sdl3vk_surface_selftest(void) {
         { "the activity's window is never SDL's",           0, 1, 0, 0, 0, 0, UINT_MAX, 0, 1, 0 },
     };
     const SurfaceWindowCalls *const real_calls = s_window_calls;
+    /* The same as the game opens (#5500): a window that changes under the start's surface or its
+     * first swapchain is the platform's doing, so the start goes on with the new one. */
+    static const struct { const char *name; int make_fault, chain_lost; unsigned reads; int want_init; } opened[] = {
+        { "start, the surface fails as a new window comes",  1, 0, 1u, 1 },
+        { "start, lost at once as a new window comes",       0, 1, 1u, 1 },
+        { "start, the surface fails, same window",           1, 0, UINT_MAX, 0 },
+    };
+    for (size_t i = 0; ok && i < sizeof opened / sizeof opened[0]; i++) {
+        void *const a = &g_surface_test_windows[0], *const b = &g_surface_test_windows[1];
+        s_window_calls = &s_surface_test_calls;
+        g_surface_window_misuse = 0;
+        surface_test_windows(a, opened[i].reads, b);
+        g_surface_make_fault = opened[i].make_fault;
+        if (opened[i].chain_lost) s_swap_surface_lost_fault = SWAP_LOST_CAPS;
+        const int init = sdl3vk_init("Nakagawa GPU surface selftest");
+        void *const from = frame_rate_window();
+        const int shown = init && surface_test_warm(px), held = surface_test_held();
+        const int verrors = sdl3vk_validation_error_count();
+        g_surface_make_fault = 0;
+        s_swap_surface_lost_fault = SWAP_LOST_NONE;
+        sdl3vk_shutdown();
+        const int left = surface_test_held(), misuse = g_surface_window_misuse;
+        memset(g_surface_window_refs, 0, sizeof g_surface_window_refs);
+        s_window_calls = real_calls;
+        const int live = lifecycle_live_objects();
+        const int want = opened[i].want_init;
+        if (init != want || shown != want || held != want || from != (want ? b : NULL) || left != 0 ||
+            misuse != 0 || verrors != 0 || live != 0) {
+            fprintf(stderr, "surface: '%s': init=%d shown=%d references held %d (want %d each), the surface "
+                            "from %s, after shutdown %d, misused %d (want 0 both); %d validation "
+                            "error(s), %d object(s) alive\n", opened[i].name, init, shown, held, want,
+                    surface_test_window_name(from), left, misuse, verrors, live);
+            ok = 0;
+        }
+        cases++;
+    }
     for (size_t i = 0; ok && i < sizeof own / sizeof own[0]; i++) {
         void *const a = &g_surface_test_windows[0], *const b = &g_surface_test_windows[1];
         s_window_calls = &s_surface_test_calls;

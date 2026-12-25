@@ -2056,8 +2056,8 @@ static void poll_input(int *quit);
 int sdl3vk_start_closed(void) { return s_start_closed; }
 
 /* After a step of sdl3vk_init that needs the window failed: 1 when the platform had taken the
- * window's surface away and it is back, so the step can be tried again; 0 when the failure is a
- * real one or the player closed the game. `seen` is s_background_seen as the caller last knew it:
+ * window's surface away and it is back, or had changed the window under the step (#5435), so the
+ * step can be tried again; 0 when the failure is a real one or the player closed the game. `seen` is s_background_seen as the caller last knew it:
  * SDL's pump blocks while an Android app is away, so one poll can bring both the leaving and the
  * return, and the surface is there again when it ends. SDL_GetError() is the failed step's still. */
 static int start_surface_returned(unsigned *seen) {
@@ -2065,9 +2065,14 @@ static int start_surface_returned(unsigned *seen) {
     snprintf(error, sizeof error, "%s", SDL_GetError());
     int quit = 0;
     poll_input(&quit);
-    const int away = s_background_seen != *seen || (s_win && window_surface_absent());
-    if (away) fprintf(stderr, "sdl3vk: the app is not in front, so its window has no surface; the "
-                              "start waits until it is back\n");
+    const int changed = s_window_missed || window_surface_superseded();
+    s_window_missed = 0;
+    const int covered = s_background_seen != *seen || (s_win && window_surface_absent());
+    const int away = covered || changed;
+    if (covered) fprintf(stderr, "sdl3vk: the app is not in front, so its window has no surface; the "
+                                 "start waits until it is back\n");
+    else if (changed) fprintf(stderr, "sdl3vk: the platform changed the window as the game opened; "
+                                      "the start goes on with the new one\n");
     while (away && !quit && (s_app_background || (s_win && window_surface_absent()))) {
         sdl3vk_wait_events(50u);
         if (s_start_surface_fn) s_start_surface_fn(1);
