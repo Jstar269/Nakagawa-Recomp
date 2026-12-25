@@ -4832,6 +4832,7 @@ class NativePlayerUiTests(unittest.TestCase):
         self.assertFalse(any("No current saves found here." in page for page in shown), shown)
         self.assertIn("The saves could not be backed up.", shown[-1])
         self.assertIn("TEST00005_SLOT", shown[-1])
+
     def test_next_ui_saves_say_when_the_stick_has_no_record(self) -> None:
         """#5943: with a shared stick but no nakagawa-saves.json, the Saves page names the folder
         the file goes in and does not say that there are no saves. Enter on the control it

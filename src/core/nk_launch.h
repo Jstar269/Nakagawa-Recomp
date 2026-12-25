@@ -596,6 +596,9 @@ bool nk_launch_adhoc_off_path(const char *boot_event_path, char *out, size_t out
 /* Test builds only: 0 stands for a platform whose game cannot hold the stick's lock
    (nk_platform_title_holds_launch_lock false), 1 for one that can, -1 asks the platform. */
 void nk_launch_test_set_title_holds_lock(int holds);
+/* Test builds only: fn runs just before the first move's second look at the old folders, which
+   follows a refused first check. NULL turns it off. */
+void nk_launch_test_set_before_second_look(void (*fn)(void *ctx), void *ctx);
 #endif
 
 #if defined(NK_PLAYER_STATE_TEST_SEAMS)

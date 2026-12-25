@@ -269,7 +269,10 @@ bool nk_memstick_plan_savedata(const char *saves_root, const NkMemstickPlanInput
                                size_t input_count, NkMemstickSavePlan *out);
 /* Full legacy migration also collects whole PSP/GAME folders and individual
  * loose files anywhere else. An owned PSP/GAME folder takes priority over an
- * unclaimed version so it cannot silently start another program. */
+ * unclaimed version so it cannot silently start another program. A folder takes
+ * priority over a loose file of the same path in another source, however new: the
+ * folder goes to staging and every version of the file to Kept copies. When
+ * the folder is not one unit but has rows below it, the file's path has no staging row. */
 bool nk_memstick_plan_legacy(const char *saves_root, const NkMemstickPlanInput *inputs,
                              size_t input_count, const NkMemstickHomebrewOwner *homebrew,
                              size_t homebrew_count, NkMemstickSavePlan *out);
@@ -383,6 +386,11 @@ NkMemstickLayoutResult nk_memstick_mark_changed_after_move(const char *saves_roo
  * Passing NULL asks to open or resume existing state without making a plan.
  * written_by is the player's version, as in nk_memstick_layout_init. It is used
  * only when this call writes the first layout record and may be NULL otherwise.
+ * An unfinished move is tidied first (#5944): an entry of Memory Stick.moving or of a kept copy
+ * that the plan does not have, such as a file manager's desktop.ini, is renamed into a
+ * .nakagawa-migration/set-aside-<UTC stamp>[-n]/ folder at the same relative path, and a unit-
+ * folder of a copy that was cut off is deleted when all it holds is still in an old folder. A
+ * file the plan has is never touched, and one that differs is still refused.
  * On success only the READY shared stick may be handed to a game. A package
  * launch with no SR_MEMSTICK calls this through nk_launch_start (#2744). */
 typedef enum {
@@ -422,8 +430,8 @@ NkMemstickCollisionResult nk_memstick_savedata_move_progress(const char *saves_r
  * changed, so it asks again if the folder still cannot move. A frozen plan's own rescans leave
  * out every left-by-choice folder it does not list. Bring In offers such a folder's saves on a
  * READY stick (nk_memstick_savedata_bring_in_offer), so the choice can be undone.
- * NK_MEMSTICK_LAYOUT_INVALID when the plan is already frozen, the stick is READY or a slot is
- * not a folder name the record can hold. */
+ * NK_MEMSTICK_LAYOUT_INVALID when the plan is already frozen (plan.json is there), the stick is
+ * READY or a slot is not a folder name the record can hold. */
 NkMemstickLayoutResult nk_memstick_leave_out_sources(const char *saves_root,
                                                      const char *const *slots, size_t count,
                                                      const char *reason, const char *written_by,
@@ -556,7 +564,8 @@ const NkMemstickSource *nk_memstick_layout_find_source(const NkMemstickLayout *l
    `reason` may be NULL or "". Refused with NK_MEMSTICK_LAYOUT_INVALID when a name is out of range
    or the status lacks what it needs ("moved" and "changed-after-move" need a record, "pending"
    needs a reason, "not-a-slot" takes no record), or when `slot` is an existing slot in another
-   ASCII case; NK_MEMSTICK_LAYOUT_IO when memory runs out. A refusal leaves the layout as it
+   ASCII case, except a "left-by-choice" one, which `slot` replaces with its own spelling;
+   NK_MEMSTICK_LAYOUT_IO when memory runs out. A refusal leaves the layout as it
    was. */
 NkMemstickLayoutResult nk_memstick_layout_put_source(NkMemstickLayout *layout, const char *slot,
                                                      NkMemstickSourceStatus status,
