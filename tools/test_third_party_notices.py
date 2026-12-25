@@ -861,7 +861,9 @@ class TestNoticeNamesWhatTheFilesSay(unittest.TestCase):
         self.assertFalse(self.names_file("`src/rt/*.*`", "src/rt/one.c"))
         for header in ("// Copyright (c) 2012- PPSSPP Project", "# Copyright (c) 2012- PPSSPP Project"):
             self.assertTrue(self.has_notice_of(header, "PPSSPP Project"))
-        self.assertFalse(self.has_notice_of("// from (Copyright (c) 2013- PPSSPP Project)", "PPSSPP Project"))
+        # Prose that cites a copyright is not a notice, with or without a parenthesis around it.
+        for prose in ("// from (Copyright (c) 2013- PPSSPP Project)", "// derived from: Copyright (c) 2013- PPSSPP Project"):
+            self.assertFalse(self.has_notice_of(prose, "PPSSPP Project"))
 
 
 class TestNativePackageNoticesGate(unittest.TestCase):
