@@ -6,8 +6,9 @@
  *
  * The keyboard is a grid of keys: digits, letters, symbols, then a row with CASE, SPACE,
  * BKSP, CANCEL and OK. A person moves the highlight (d-pad, arrow keys), types the
- * highlighted key (Cross, or Enter on a keyboard) and leaves with Start (OK) or Circle
- * (CANCEL). A physical keyboard also types directly. Every answer is a UTF-16 string of at
+ * highlighted key (Cross, or an Enter key no button is bound to) and leaves with Start (OK) or
+ * Circle (CANCEL). On a physical keyboard a key the input profile binds acts as its PSP button
+ * and does not type (#4234); the other keys type directly. Every answer is a UTF-16 string of at
  * most cap - 1 units, where cap is the guest's own buffer size (the OSK parameters bound it),
  * and the field's inputtype (SceUtilityOskData.inputtype, public PSPSDK layout) limits which
  * Latin characters the grid and the keyboard accept.

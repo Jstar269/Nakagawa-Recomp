@@ -316,6 +316,31 @@ static void test_session(void) {
               sr_savelist_overlay_poll(name, sizeof name) == 0,
           "session: a failed draw abandons a save list even while its confirm prompt is up");
 
+    /* A dialog the window could draw but not whole is given up alone: No for a cancellable
+     * question whatever its default, no choice for a list, and the next dialogs wait again. */
+    sr_dialog_ui_reset_draw_failed();
+    CHECK(sr_dialog_ui_msg_open(units(""), 0, 0u, 0x10u, 0) == 1, "session: an empty question opens");
+    sr_dialog_ui_not_whole();
+    CHECK(!sr_dialog_ui_active() && !sr_dialog_ui_draw_failed() && sr_msgdialog_overlay_poll() == 2,
+          "session: a question not shown whole is answered No, with no latch");
+    CHECK(sr_dialog_ui_msg_open(units("Later"), 0, 0u, 0x10u, 0) == 1 && sr_dialog_ui_active(),
+          "session: the next question waits for the person");
+    sr_dialog_ui_key(MSGDIALOG_KEY_SELECT);
+    CHECK(sr_dialog_ui_active(), "session: the next question takes no answer before it is shown");
+    sr_dialog_ui_drawn(1);
+    sr_dialog_ui_key(MSGDIALOG_KEY_SELECT);
+    CHECK(sr_msgdialog_overlay_poll() == 1, "session: the person answers the next question");
+    CHECK(sr_savelist_overlay_open_request(SAVELIST_MODE_DELETE, s_rows, 3, 0) == 1,
+          "session: a later save list waits for the person");
+    sr_dialog_ui_key(MSGDIALOG_KEY_SELECT);
+    sr_dialog_ui_not_whole();
+    CHECK(!sr_dialog_ui_active() && !sr_dialog_ui_draw_failed() &&
+              sr_savelist_overlay_poll(name, sizeof name) == 0,
+          "session: a confirmation not shown whole chooses nothing, with no latch");
+    CHECK(sr_savelist_overlay_open_request(SAVELIST_MODE_LOAD, s_rows, 3, 0) == 1,
+          "session: the save list after it opens");
+    sr_savelist_overlay_abandon();
+
     /* A burst of keys (Select, Left, Select) before the confirmation frame was ever presented
      * must not commit CHOSEN: a subsequent draw failure must still abandon it (#3507). */
     sr_dialog_ui_reset_draw_failed();

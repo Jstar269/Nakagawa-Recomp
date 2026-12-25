@@ -153,7 +153,7 @@ def player_accepted_python() -> str | None:
         if not os.path.isfile(candidate):
             continue
         try:
-            probe = subprocess.run([candidate, "-c", PLAYER_PYTHON_PROBE], capture_output=True,
+            probe = subprocess.run([candidate, "-I", "-c", PLAYER_PYTHON_PROBE], capture_output=True,
                                    timeout=30, check=False)
         except (OSError, subprocess.TimeoutExpired):
             continue
@@ -2320,6 +2320,9 @@ def write_update_fixture(
         (folder / "update_signing_key.pub").write_bytes(public)
         if player_key_pq:
             (folder / "update_signing_key_pq.pub").write_bytes(signer_pq.public_file())
+    else:
+        # An empty key file is "no keys", also in a build that carries the project's own keys.
+        (folder / "update_signing_key.pub").write_bytes(b"")
     comment = f"nakagawa-recomp {version} windows-x64 zip checksum"
     signature = signer.minisig(checksum + (b"tampered" if bad_signature else b""), comment)
     if signed:
@@ -5395,7 +5398,10 @@ class NativePlayerUiTests(unittest.TestCase):
         for name, settings in (
             ("no consent", {"online_play": True, "online_play_server": "socom.cc"}),
             ("another server's consent", {"online_play": True, "online_play_server": "socom.cc",
-                                          "online_play_consent": "elsewhere.example"}),
+                                          "online_play_consent": "elsewhere.example",
+                                          "online_play_consent_card": 2}),
+            ("an answer to an older card", {"online_play": True, "online_play_server": "socom.cc",
+                                            "online_play_consent": "socom.cc"}),
         ):
             with self.subTest(name):
                 run = self.next_ui_run("online-settings", ("WAIT_MS=100",), settings=settings)
@@ -5403,6 +5409,18 @@ class NativePlayerUiTests(unittest.TestCase):
                 assert isinstance(frames, list)
                 self.assertEqual({frame["online_play"] for frame in frames}, {"0"})
                 self.assertEqual({frame["online_play_consented"] for frame in frames}, {"0"})
+        # #5842: the card says more now, so the page opens it again after an answer to an older one.
+        # A question that earlier sessions saved unasked (online_play_ask_again) opens it too.
+        off = {"online_play": False, "online_play_consent": ""}
+        for card, extra, view in ((None, {}, "online_play_card"), (2, {}, "online_play_settings"),
+                                  (2, {**off, "online_play_ask_again": True}, "online_play_card"),
+                                  (2, {**off, "online_play_ask_again": False}, "online_play_settings")):
+            with self.subTest(card=card, extra=extra):
+                older = {"nickname": "Player", "nickname_asked": True, "online_play": True,
+                         "online_play_server": "socom.cc", "online_play_consent": "socom.cc",
+                         **({} if card is None else {"online_play_consent_card": card}), **extra}
+                run = self.next_ui_run("online-play-settings", ("WAIT_MS=100",), settings=older)
+                self.assertEqual(self.screens(run)[-1][0], view, run["stdout"])
 
     def test_next_ui_back_held_a_normal_click_goes_back_once(self) -> None:
         """#4758: BACK on Settings > Online and developer options sits where ONLINE AND DEVELOPER
@@ -5812,7 +5830,8 @@ class NativePlayerUiTests(unittest.TestCase):
         consented = self.next_ui_run(
             "online-play-servers", ("WAIT_MS=300",),
             settings={"nickname": "Player", "nickname_asked": True, "online_play": True,
-                      "online_play_server": "socom.cc", "online_play_consent": "socom.cc"})
+                      "online_play_server": "socom.cc", "online_play_consent": "socom.cc",
+                      "online_play_consent_card": 2})
         self.assertIn("adhoc_list_request=https://metadata.ppsspp.org/adhoc-servers.json",
                       str(consented["stdout"]))
         # A settings file that says on without the card's answer is off: the picker asks for
@@ -5886,7 +5905,7 @@ class NativePlayerUiTests(unittest.TestCase):
         reason = "Live list unavailable: this version has no secure web connection."
         settings = {"nickname": "Player", "nickname_asked": True}
         consented = {**settings, "online_play": True, "online_play_server": "socom.cc",
-                     "online_play_consent": "socom.cc"}
+                     "online_play_consent": "socom.cc", "online_play_consent_card": 2}
         prefix = "[PLAYER_UI_TEST] page_text "
 
         def drawn(run: dict[str, object]) -> str:
@@ -5939,6 +5958,113 @@ class NativePlayerUiTests(unittest.TestCase):
         if os.name != "nt":
             self.assertIn(catalog_text("SETTINGS_ONLINE_FEATURES_BELOW"), drawn(page))
 
+    def test_next_ui_player_counts(self) -> None:
+        """#5842: with Online play on, by a card that said so, the selected server alone is asked
+        how many people play, once, and the library and the game's page say it. Off, or on by an
+        older card, nothing is asked. The status files are made up; nothing goes online."""
+        on = {"nickname": "Player", "nickname_asked": True, "online_play": True,
+              "online_play_server": "socom.cc", "online_play_consent": "socom.cc",
+              "online_play_consent_card": 2}
+        game = '<game name="{}" usercount="{}"><group name="R" usercount="1"><user>SECRETNICK</user></group></game>'
+        others = game.format("ULUS10100", 4)
+        prefix = "[PLAYER_UI_TEST] page_text "
+        request = "[PLAYER_UI_TEST] adhoc_status_request="
+        library = {"library_titles": 2, "library_first_disc_id": "UCUS98701",
+                   "library_first_title_name": "Hot Shots Tennis"}
+
+        def drawn(run: dict[str, object]) -> str:
+            return "\n".join(line[len(prefix):] for line in str(run["stdout"]).splitlines()
+                             if line.startswith(prefix))
+
+        def asked(run: dict[str, object]) -> list[str]:
+            return [line[len(request):] for line in str(run["stdout"]).splitlines()
+                    if line.startswith(request)]
+
+        with tempfile.TemporaryDirectory(prefix=".adhoc-status-", dir=ROOT) as tmp:
+            folder = Path(tmp)
+            env = {"NK_UI_TEST_PAGE_TEXT": "1", "NK_UI_TEST_ADHOC_STATUS_DIR": str(folder)}
+            open_game = ("WAIT_MS=600", "KEY_RETURN", "WAIT_MS=600")
+
+            def serve(games: str) -> None:
+                (folder / "www.socom.cc").write_text(
+                    f'<prometheus usercount="1">{games}</prometheus>', encoding="utf-8")
+
+            serve(others + game.format("Everybody&apos;s Tennis", 3))
+            run = self.next_ui_run("library", open_game, settings=on, env_extra=env, **library)
+            self.assertEqual(asked(run), ["https://www.socom.cc/status.xml"], run["stdout"])
+            self.assertIn("7 playing online now", drawn(run))
+            self.assertIn("3 playing Hot Shots Tennis now", drawn(run))
+            self.assertNotIn("SECRETNICK", str(run["stdout"]))
+
+            # Nobody plays this game, then the server's answer is no status file.
+            serve(others)
+            run = self.next_ui_run("library", open_game, settings=on, env_extra=env, **library)
+            self.assertIn("4 playing online now", drawn(run))
+            self.assertNotIn("playing Hot Shots Tennis", drawn(run))
+            serve("<html>")
+            run = self.next_ui_run("library", open_game, settings=on, env_extra=env, **library)
+            self.assertEqual(len(asked(run)), 1, run["stdout"])
+            self.assertNotIn("playing", drawn(run))
+
+            # Ten names with Nakagawa's mark, two spaces: the second number, and no name.
+            serve('<game name="ULUS10100" usercount="12"><group name="R" usercount="12">'
+                  + "<user>SECRETNICK  </user>" * 10 + "<user>SECRETNICK</user>" * 2
+                  + "</group></game>")
+            run = self.next_ui_run("library", ("WAIT_MS=600",), settings=on, env_extra=env,
+                                   **library)
+            # The middle dot's two bytes, as a Linux and as a Windows host reads them.
+            self.assertRegex(drawn(run), r"12 playing online now (?:\u00b7|\u00c2\u00b7|\\xc2\\xb7) "
+                                         r"10 on Nakagawa")
+            self.assertNotIn("SECRETNICK", str(run["stdout"]))
+
+            for name, settings in (
+                    ("off", {**on, "online_play": False}),
+                    ("another server's consent", {**on, "online_play_consent": "elsewhere.example"}),
+                    ("an older card", {k: v for k, v in on.items() if k != "online_play_consent_card"})):
+                with self.subTest(name=name):
+                    run = self.next_ui_run("library", open_game, settings=settings, env_extra=env,
+                                           **library)
+                    self.assertEqual(asked(run), [], run["stdout"])
+                    self.assertNotIn("playing", drawn(run))
+
+    def test_player_count_is_not_asked_while_a_game_runs(self) -> None:
+        """#5842: no request starts while a game runs, and one on its way ends when PLAY starts a
+        game. Failing before: that request was read to its end behind the starting game."""
+        request = "[PLAYER_UI_TEST] adhoc_status_request="
+        closed = "[PLAYER_UI_TEST] adhoc_status_closed "
+        on: dict[str, object] = {
+            "nickname": "Player", "nickname_asked": True, "online_play": True,
+            "online_play_server": "socom.cc", "online_play_consent": "socom.cc",
+            "online_play_consent_card": 2}
+        status = '<prometheus usercount="1"><game name="ULUS10100" usercount="4"/></prometheus>'
+        with tempfile.TemporaryDirectory(prefix=".adhoc-status-", dir=ROOT) as tmp:
+            (Path(tmp) / "www.socom.cc").write_text(status, encoding="utf-8")
+            env = {"NK_UI_TEST_ADHOC_STATUS_DIR": tmp}
+
+            run = self.next_ui_run(
+                "ready", ("WAIT_MS=1100", "GAME_EXIT=0", "WAIT_MS=600"), post_build_ready=True,
+                wait_background=True, settings=on,
+                env_extra={**env, "NK_UI_TEST_GAME_RUNNING": "TEST00006"})
+            lines = str(run["stdout"]).splitlines()
+            asked = [i for i, line in enumerate(lines) if line.startswith(request)]
+            ended = next(i for i, line in enumerate(lines) if "game_exit code=0 result=PASS" in line)
+            self.assertEqual(len(asked), 1, run["stdout"])
+            self.assertGreater(asked[0], ended, "the server was asked while the game ran")
+
+            # Read to its end, this file takes 6 steps of 1 s; PLAY comes in the first.
+            run = self.next_ui_run(
+                "ready", (*self.PLAY_READY_TITLE, "KEY_RETURN", "WAIT_MS=7000"),
+                post_build_ready=True, wait_background=True, settings=on,
+                env_extra={**env, "NK_UI_TEST_ADHOC_STATUS_READ_MS": "1000",
+                           "NK_UI_TEST_SLOW_START_MS": "6500"})
+            lines = str(run["stdout"]).splitlines()
+            self.assertEqual(sum(line.startswith(request) for line in lines), 1, run["stdout"])
+            self.assertEqual([line[len(closed):] for line in lines if line.startswith(closed)],
+                             ["whole=0"], run["stdout"])
+            frames = run["frames"]
+            assert isinstance(frames, list)
+            self.assertIn("1", {frame["launch_pending"] for frame in frames}, run["stdout"])
+
     def test_next_ui_online_play_list_entry_needs_its_card(self) -> None:
         """#1139, maintainer decision of 2026-11-20: PPSSPP's downloaded server list may name
         any host, and no entry connects by itself. Here the list (the UI-test transport serving
@@ -5946,7 +6072,8 @@ class NativePlayerUiTests(unittest.TestCase):
         Online play card for it; NOT NOW leaves the server and its consent as they were, and
         only TURN ON on that card makes it the server."""
         on = {"nickname": "Player", "nickname_asked": True, "online_play": True,
-              "online_play_server": "socom.cc", "online_play_consent": "socom.cc"}
+              "online_play_server": "socom.cc", "online_play_consent": "socom.cc",
+              "online_play_consent_card": 2}
         listed = {"servers": [{"name": "Any relay", "host": "relay-any.example.org",
                                "location": "Testland", "data_mode": "AemuPostoffice"}]}
         # Five shipped rows, the own server's, its Port offset (#5052), then the list's only row.
@@ -10397,6 +10524,117 @@ class NativePlayerUiTests(unittest.TestCase):
         self.assertEqual(requests, [UPDATE_RELEASES_URL])
         self.assertEqual(steps, [], "a failed check at start stays in the developer log")
 
+    UPDATE_QUESTION_VIEW = ("library", "16")  # PLAYER_UI_ROUTE_UPDATE_QUESTION
+    UPDATE_QUESTION_YES = str(0x4418)  # PLAYER_UI_ID_UPDATE_QUESTION_YES
+    UPDATE_QUESTION_NO = str(0x4419)  # PLAYER_UI_ID_UPDATE_QUESTION_NO
+    NICKNAME_ANSWERED = {"nickname": "Old name", "nickname_asked": True}
+
+    def update_question_run(self, *events: str, settings: dict[str, object] | None = None,
+                            view: str = "first-start", **kwargs: object
+                            ) -> tuple[dict[str, object], list[str], list[str], tuple[object, object]]:
+        """A first start with the nickname answered: the run, the focuses the question about
+        newer versions had, the requests, and the settings saved (asked, Check at start)."""
+        run, _, requests = self.update_run(
+            view, ("WAIT_MS=300", *events), {},
+            settings=self.NICKNAME_ANSWERED if settings is None else settings, **kwargs)
+        frames = run["frames"]
+        assert isinstance(frames, list)
+        focus = [frame["next_focus"] for frame in frames
+                 if frame["next_route"] == self.UPDATE_QUESTION_VIEW[1]]
+        saved = run["settings"] if isinstance(run["settings"], dict) else {}
+        return (run, [f for i, f in enumerate(focus) if i == 0 or focus[i - 1] != f], requests,
+                (saved.get("update_question_asked"), saved.get("check_updates_at_start")))
+
+    def update_question_open_at_the_end(self, run: dict[str, object]) -> bool:
+        """Whether the question was still open at the script's last step. The run then closes the
+        window, which answers it."""
+        frames = run["frames"]
+        assert isinstance(frames, list)
+        last = max(int(frame["script_step"]) for frame in frames)
+        return any(frame["next_route"] == self.UPDATE_QUESTION_VIEW[1] and
+                   int(frame["script_step"]) == last for frame in frames)
+
+    def test_update_question_yes_turns_the_check_on_and_checks_now(self) -> None:
+        """#5840: nothing connects while the question waits; Yes, by mouse, touch, keyboard alone
+        or controller alone, asks GitHub once, now."""
+        _, focus, requests, saved = self.update_question_run("WAIT_MS=1000")
+        self.assertEqual((focus, requests), ([self.UPDATE_QUESTION_YES], []))
+        self.assertIsNot(saved[1], True, "no answer means off")
+        on_yes = f"MOUSE_ON={self.UPDATE_QUESTION_YES}"
+        for press in (("KEY_RETURN",), ("PAD_SOUTH",), (on_yes, "MOUSE_DOWN", "MOUSE_UP"),
+                      (on_yes, "TOUCH_DOWN", "TOUCH_UP")):
+            with self.subTest(press=press[-1]):
+                run, _, requests, saved = self.update_question_run(
+                    *press, f"WAIT_UPDATE=available,{UPDATE_STEP_TIMEOUT_MS}", "WAIT_MS=100")
+                self.assertEqual(requests, [UPDATE_RELEASES_URL])
+                self.assertEqual(saved, (True, True))
+                self.assertEqual(self.screens(run), [self.UPDATE_QUESTION_VIEW, self.LIBRARY_VIEW])
+                self.assertIn(" notice=1 ", str(run["stdout"]), "as the check at start says it")
+
+    def test_update_question_no_back_and_close_leave_the_check_off(self) -> None:
+        """#5840: No, every Back and closing the window are saved as asked, and off."""
+        for press in (("KEY_RIGHT", "WAIT_MS=100", "KEY_RETURN"),
+                      ("PAD_DPAD_RIGHT", "WAIT_MS=100", "PAD_SOUTH"),
+                      (f"MOUSE_ON={self.UPDATE_QUESTION_NO}", "MOUSE_DOWN", "MOUSE_UP"),
+                      ("KEY_ESCAPE",), ("KEY_BACKSPACE",), ("PAD_EAST",), ("CLOSE",)):
+            with self.subTest(press=press):
+                run, focus, requests, saved = self.update_question_run(*press, "WAIT_MS=300")
+                self.assertEqual(focus[0], self.UPDATE_QUESTION_YES)
+                self.assertEqual((requests, saved), ([], (True, False)))
+                if press != ("CLOSE",):
+                    self.assertEqual(self.screens(run),
+                                     [self.UPDATE_QUESTION_VIEW, self.LIBRARY_VIEW])
+                    self.assertNotEqual(self.focus_trail(run)[-1], "0", "the library has a focus")
+        settings = run["settings"]
+        assert isinstance(settings, dict)
+        _, focus, requests, _ = self.update_question_run(settings=settings)
+        self.assertEqual((focus, requests), ([], []), "a restart does not ask again")
+
+    def test_update_question_follows_the_nickname_on_a_first_start(self) -> None:
+        """#5840: a new player is asked for the nickname, then this. The Enter or Esc that ends the
+        first, held or not, does not answer the second."""
+        for press in ("KEY_ESCAPE", "KEY_RETURN"):
+            with self.subTest(press=press):
+                run, focus, requests, _ = self.update_question_run(
+                    *(("TEXT=Ren",) if press == "KEY_RETURN" else ()), f"{press}_HOLD",
+                    "WAIT_MS=200", f"{press}_REPEAT", f"{press}_REPEAT", "WAIT_MS=200", settings={})
+                trail = self.focus_trail(run)
+                self.assertLess(trail.index(self.NICKNAME_KEY_Q),
+                                trail.index(self.UPDATE_QUESTION_YES), trail)
+                self.assertEqual((focus, requests), ([self.UPDATE_QUESTION_YES], []))
+                self.assertTrue(self.update_question_open_at_the_end(run))
+
+    def test_update_question_stays_down_where_it_does_not_belong(self) -> None:
+        """#5840: not with Check at start on, a game running, no way to check (Android), nor in
+        the runs that name a page."""
+        for name, kwargs in {
+            "on already": {"settings": {**self.NICKNAME_ANSWERED, "check_updates_at_start": True}},
+            "no way to check": {"env_extra": {"NK_UI_TEST_NO_UPDATE_CHECK": "1"}},
+            "a library run": {"view": "library"},
+            "a nickname run": {"view": "nickname-prompt"},
+        }.items():
+            with self.subTest(name):
+                _, focus, _, saved = self.update_question_run(**kwargs)  # type: ignore[arg-type]
+                self.assertEqual(focus, [])
+                self.assertNotEqual(saved[0], True, "not asking is not an answer")
+        run, focus, _, _ = self.update_question_run(
+            "WAIT_MS=1200", "GAME_EXIT=0", "WAIT_MS=300",
+            env_extra={"NK_UI_TEST_GAME_RUNNING": "TEST00005"})
+        frames = run["frames"]
+        assert isinstance(frames, list)
+        self.assertNotIn(self.UPDATE_QUESTION_VIEW[1], [
+            frame["next_route"] for frame in frames if frame["game_running"] == "1"])
+        self.assertEqual(focus, [self.UPDATE_QUESTION_YES], "it is asked once the game has ended")
+
+    def test_update_question_waits_under_settings(self) -> None:
+        """#5840: another view over the question takes it down unanswered, and it is back with
+        the library."""
+        run, _, _, _ = self.update_question_run(
+            "KEY_S", "WAIT_MS=300", "KEY_DOWN", "WAIT_MS=100", "KEY_ESCAPE", "WAIT_MS=300")
+        self.assertEqual([view for view, _ in self.screens(run)][0], "library")
+        self.assertIn("settings", [view for view, _ in self.screens(run)])
+        self.assertTrue(self.update_question_open_at_the_end(run))
+
     def test_update_page_switch_saves_and_escape_returns_to_settings(self) -> None:
         run, steps, requests = self.update_run(
             "updates", ("WAIT_MS=200", "KEY_UP", "KEY_RETURN", "WAIT_MS=200", "KEY_ESCAPE",
@@ -11811,12 +12049,15 @@ class NativePlayerUiTests(unittest.TestCase):
         self.assertEqual(font_frames[1]["wizard_step"], "ready_launch")
         self.assertEqual(font_frames[1]["font_confirmed"], "1")
 
-        for key in ("KEY_ESCAPE", "KEY_RETURN"):
-            staging = self.run_player("wizard-staging", (key,))
+        # Return or South again does not stop the copy it started (#5594): Escape does, and
+        # Cancel copy once a move has reached it.
+        for events, cancel in ((("KEY_ESCAPE",), "1"), (("KEY_RETURN",), "0"), (("PAD_SOUTH",), "0"),
+                               (("KEY_DOWN", "KEY_RETURN"), "1")):
+            staging = self.run_player("wizard-staging", events)
             stage_frames = staging["frames"]
             assert isinstance(stage_frames, list)
             self.assertEqual(stage_frames[0]["extracting"], "1")
-            self.assertEqual(stage_frames[1]["extraction_cancel"], "1", key)
+            self.assertEqual(stage_frames[-1]["extraction_cancel"], cancel, events)
 
     BUILD_ACTION = str(0x4001)
     BUILD_DETAILS = str(0x4004)
@@ -14686,6 +14927,9 @@ class NativePlayerUiTests(unittest.TestCase):
     STOP_ROUTE = "6"  # PLAYER_UI_ROUTE_STOP
     STOP_KEEP = str(0x4411)  # PLAYER_UI_ID_STOP_KEEP
 
+    STARTUP_STOP = ("BOOT_EVENT phase=stop reason=semantic-boundary "
+                    "boundary=unsupported-import-scetest issue=308")
+
     def startup_stop_draws(self, events: str, *, android: bool = False) -> tuple[str, str]:
         """The same session file receives desktop stderr or Android's title log pump."""
         with tempfile.TemporaryDirectory(dir=ROOT) as tmp:
@@ -14713,18 +14957,26 @@ class NativePlayerUiTests(unittest.TestCase):
         for source, ending in (("Windows", "\r\n"), ("Android title log", "\n")):
             with self.subTest(source=source):
                 live, ended = self.startup_stop_draws(
-                    "SEMANTIC_BOUNDARY: PGD_SETUP_UNAVAILABLE: synthetic detail" + ending,
-                    android=source != "Windows")
+                    "SEMANTIC_BOUNDARY: PGD_SETUP_UNAVAILABLE: synthetic detail" + ending
+                    + self.STARTUP_STOP + ending, android=source != "Windows")
                 with self.subTest(view="notice"):
                     self.assertIn("This game needs something Nakagawa can't do yet", live)
                     self.assertIn("DETAILS", live.upper())
-                    self.assertIn("PGD_SETUP_UNAVAILABLE", live)
+                    self.assertIn("unsupported-import-scetest", live)
                     self.assertIn("QUIT TO LIBRARY", live.upper())
                     self.assertNotIn("synthetic detail", live)
                 with self.subTest(view="page"):
                     self.assertIn("STOPPED", ended.upper())
                     self.assertNotIn("READY", ended.upper())
-                    self.assertIn("PGD_SETUP_UNAVAILABLE", ended)
+                    self.assertIn("unsupported-import-scetest", ended)
+
+    def test_a_diagnostic_alone_does_not_stop_a_starting_game(self) -> None:
+        """The runtime writes SEMANTIC_BOUNDARY for an error it returns to the game too. The
+        launcher covered that game, with Quit to library as the only button."""
+        live, ended = self.startup_stop_draws("SEMANTIC_BOUNDARY: PGD_SETUP_UNAVAILABLE: synthetic detail\n")
+        self.assertNotIn("QUIT TO LIBRARY", live.upper())
+        self.assertNotIn("PGD_SETUP_UNAVAILABLE", live)
+        self.assertIn("READY", ended.upper())
 
     def test_startup_stop_opens_the_games_page_from_the_library(self) -> None:
         """#5593: the page was opened without naming its game, so with no page opened before it
@@ -14732,15 +14984,17 @@ class NativePlayerUiTests(unittest.TestCase):
         with tempfile.TemporaryDirectory(dir=ROOT) as tmp:
             path = Path(tmp) / "session.txt"
             path.write_bytes(b"BOOT_EVENT phase=window_ready backend=vulkan\n"
-                             b"SEMANTIC_BOUNDARY: PGD_SETUP_UNAVAILABLE: synthetic detail\n")
+                             + self.STARTUP_STOP.encode() + b"\n")
             run = self.run_player(
                 "ready", ("WAIT_MS=1100", "GAME_EXIT=0", "WAIT_MS=500", "CLOSE"),
                 post_build_ready=True, wait_background=True,
                 env_extra={"NK_UI_TEST_GAME_RUNNING": "TEST00006", "NK_UI_TEST_GAME_EVENTS": str(path),
                            "NK_UI_TEST_GAME_EVENTS_IN_LIBRARY": "1"})
-        self.assertEqual(self.screens(run)[-1], ("ready_library", self.TITLE_VIEW[1]))
-        draws = re.findall(r"title_draw running=0 (.*)", str(run["stdout"]))
-        self.assertTrue(draws and "PGD_SETUP_UNAVAILABLE" in draws[-1], draws[-1:])
+        # The page is up until the game ends; then the card of a stopped game takes over.
+        screens = self.screens(run)
+        self.assertEqual([screens[-2], screens[-1][0]], [("ready_library", self.TITLE_VIEW[1]), "error"])
+        draws = re.findall(r"title_draw running=1 (.*)", str(run["stdout"]))
+        self.assertTrue(draws and "unsupported-import-scetest" in draws[-1], draws[-1:])
 
     def test_startup_stop_rejects_malformed_issue(self) -> None:
         stop = "BOOT_EVENT phase=stop reason=semantic-boundary boundary=unsupported-interpreter-form"
@@ -14753,7 +15007,7 @@ class NativePlayerUiTests(unittest.TestCase):
     def test_startup_stop_diagnostic_is_not_a_frame(self) -> None:
         live, ended = self.startup_stop_draws(
             "SEMANTIC_BOUNDARY: PGD_SETUP_UNAVAILABLE: diagnostic BOOT_EVENT phase=first_frame\n"
-            "BOOT_EVENT phase=first_frame source=gpu presented=1 extra\n")
+            + self.STARTUP_STOP + "\nBOOT_EVENT phase=first_frame source=gpu presented=1 extra\n")
         self.assertIn("QUIT TO LIBRARY", live.upper())
         self.assertIn("STOPPED", ended.upper())
 
@@ -14771,6 +15025,10 @@ class NativePlayerUiTests(unittest.TestCase):
                 live, ended = self.startup_stop_draws(lines)
                 self.assertNotIn("QUIT TO LIBRARY", live.upper())
                 self.assertIn("READY", ended.upper())
+        # A frame after the stop event takes the notice away.
+        live, _ = self.startup_stop_draws(
+            self.STARTUP_STOP + "\nBOOT_EVENT phase=first_frame source=gpu presented=1\n")
+        self.assertNotIn("QUIT TO LIBRARY", live.upper())
 
     def test_stop_game_asks_first(self) -> None:
         """The walkthrough: STOP GAME ended the game at once. It asks first.

@@ -453,7 +453,7 @@ typedef enum { FLOW_NONE = 0, FLOW_BUILD, FLOW_BUILT, FLOW_BUILD_PARTS, FLOW_CON
                 FLOW_CONTROLLER_AIM, FLOW_CONTROLLER_AIM_ON, FLOW_CONTROLLER_KEYS_AIM_ON,
                FLOW_PAGE_ACE_OFFER,
                /* The library's Back question (#5343), at its longest. */
-               FLOW_PAGE_LEAVE, FLOW_PAGE_ADD_BUILD,
+               FLOW_PAGE_LEAVE, FLOW_PAGE_ADD_BUILD, FLOW_PAGE_UPDATE_QUESTION,
 #ifdef NK_UI_PSEUDO_LAYOUT_TEST
                FLOW_PAGE_LOVE_ALL,
 #endif
@@ -502,6 +502,9 @@ static const char *g_online_play_host = NULL;
 static bool g_online_play_list_shipped = false;
 /* Whether the build has a transport for PPSSPP's list (#4954). */
 static bool g_online_play_list_downloadable = true;
+/* #5842: how many people play online, on the library page and on the game's page. */
+static unsigned g_online_players;
+static unsigned g_online_nakagawa;
 /* What the card's server reads as, where a case names its own (the player's model reads it
    with nk_adhoc_relay_parse_server, unit-tested in test_nk_adhoc_relay.c). */
 static const char *g_online_play_card_host = NULL;
@@ -862,7 +865,7 @@ static PlayerUiAction draw_settings_case(NkUi *ui, FlowCase which) {
     settings.online_play_row_value = "Off";
     settings.online_play_server = "socom.cc";
     settings.online_play_server_label = "Socom Adhoc Server (France)";
-    settings.online_play_status = "Online play is off. Nothing connects.";
+    settings.online_play_status = "Online play is off.";
     settings.online_play_console_id = "a4:c1:b2:c3:d4:e5";
     settings.online_play_console_id_shown = true;
     settings.online_play_port_offset = "10000";
@@ -935,21 +938,21 @@ static PlayerUiAction draw_settings_case(NkUi *ui, FlowCase which) {
             ? g_build_cache_notice
             : "Shared library cache cleared. The next build compiles its libraries again.";
     }
-    settings.current_version = "0.0.4";
+    settings.current_version = NK_PLAYER_VERSION;
     if (which == FLOW_SETTINGS_UPDATES || which == FLOW_SETTINGS_UPDATE_NO_KEY ||
         which == FLOW_SETTINGS_UPDATE_REFUSED || which == FLOW_SETTINGS_UPDATE_DISTRUSTED ||
         which == FLOW_SETTINGS_UPDATE_AGAIN) {
         /* A newer pre-release with its Windows ZIP, as the check found it. */
         settings.update_step = PLAYER_UI_UPDATE_AVAILABLE;
-        settings.update_version = "0.1.0";
+        settings.update_version = "0.1.1";
         settings.update_prerelease = true;
         settings.update_published = "2026-11-04";
         settings.update_notes = "Second preview. Faster builds and fewer black screens.";
         settings.update_page_url =
-            "https://github.com/Jstar269/nakagawa-recomp/releases/tag/v0.1.0";
+            "https://github.com/Jstar269/nakagawa-recomp/releases/tag/v0.1.1";
         settings.update_has_zip = true;
         settings.update_can_download = true;
-        settings.update_zip_name = "nakagawa-recomp-0.1.0-windows-x64.zip";
+        settings.update_zip_name = "nakagawa-recomp-0.1.1-windows-x64.zip";
         settings.update_zip_bytes = 284758051ull;
     }
     if (which == FLOW_SETTINGS_REPORT) {
@@ -1348,8 +1351,10 @@ static PlayerUiAction draw_page_case(NkUi *ui, FlowCase which) {
         library.title_count = sizeof(k_titles) / sizeof(k_titles[0]);
         library.page_label = "Page 1 of 2";
         /* The fullest heading: the update notice, the longest sort and the pager. */
-        library.update_notice = "Version 0.1.0 is out";
+        library.update_notice = "Version 0.1.1 is out";
         library.sort_label = "Recently played";
+        library.online_players = g_online_players;
+        library.online_nakagawa = g_online_nakagawa;
         if (which == FLOW_PAGE_LIBRARY_FIND) {
             /* The find box open on a long query, with every game a match, and the
                shared keyboard under its field as the launcher draws it (#2206). */
@@ -1376,6 +1381,8 @@ static PlayerUiAction draw_page_case(NkUi *ui, FlowCase which) {
         title.title_index = 0u;
         title.logical_width = g_flow_width;
         title.logical_height = g_flow_height;
+        if (g_online_players > 0u) fixture.title = "Hot Shots Tennis";
+        title.online_players = g_online_players;
         return player_ui_screen_title(ui, &title);
     }
     if (which == FLOW_PAGE_ACE_OFFER) {
@@ -1959,6 +1966,10 @@ static PlayerUiAction draw_page_case(NkUi *ui, FlowCase which) {
         add.logical_width = g_flow_width;
         add.logical_height = g_flow_height;
         return player_ui_screen_add_build(ui, &add);
+    }
+    if (which == FLOW_PAGE_UPDATE_QUESTION) {
+        PlayerUiUpdateQuestionModel question = {g_flow_width, g_flow_height};
+        return player_ui_screen_update_question(ui, &question);
     }
     if (which == FLOW_PAGE_STOP) {
         PlayerUiStopModel stop;
@@ -3300,7 +3311,7 @@ static void test_router(void) {
           !nk_ui_router_push(router, (PlayerUiRoute)0) &&
           !nk_ui_router_replace(router, (PlayerUiRoute)(PLAYER_UI_ROUTE_REMOVE + 1)) &&
           !nk_ui_router_push(router, (PlayerUiRoute)(PLAYER_UI_ROUTE_REMOVE + 1)) &&
-          !nk_ui_router_push(router, (PlayerUiRoute)(PLAYER_UI_ROUTE_ADD_BUILD + 1)),
+          !nk_ui_router_push(router, (PlayerUiRoute)(PLAYER_UI_ROUTE_UPDATE_QUESTION + 1)),
           "router refuses routes it does not draw");
     CHECK(nk_ui_router_current(router) == PLAYER_UI_ROUTE_ABOUT &&
           nk_ui_router_depth(router) == 1u, "a refused route leaves the stack alone");
@@ -5927,6 +5938,7 @@ static void test_settings_pages(void) {
            drawn once the box is scrolled to it: read the box through to its end. */
         static const char *const told[] = {
             "the ID of the game you start, for example ULUS12345", "- Your Nickname: ",
+            "- Your name gets an invisible mark there,", "be counted.",
             "The people who run the server can see your IP address.",
             "The connection is not encrypted."};
         CHECK(flow_case_text_whole(FLOW_SETTINGS_ONLINE_PLAY_CARD, 960, 540,
@@ -5956,6 +5968,21 @@ static void test_settings_pages(void) {
         g_flow_text_size_pct = 150;
         CHECK(flow_case_fits(FLOW_SETTINGS_ONLINE_PLAY_CARD, 960, 540, NULL, 0u),
               "the Local play card fits 960 x 540 at 150% text");
+        {
+            /* The card's own Join sentence, with the longest address, and what the others receive. */
+            static const char *const last[] = {"first.", "messages.", "time."};
+            char join[sizeof(NK_UI_STR(SETTINGS_LOCAL_CONSENT_JOIN_FORMAT)) + 16];
+            const char *const host_line = g_local_play_card_line;
+            snprintf(join, sizeof(join), NK_UI_STR(SETTINGS_LOCAL_CONSENT_JOIN_FORMAT), "192.168.100.200");
+            g_local_play_card_line = join;
+            CHECK(flow_case_fits(FLOW_SETTINGS_ONLINE_PLAY_CARD, 640, 480, dump, sizeof(dump)) &&
+                      dump_says(dump, "Start the game on the hosting device first.") &&
+                      dump_says(dump, "the room's name, your console ID") &&
+                      flow_case_text_whole(FLOW_SETTINGS_ONLINE_PLAY_CARD, 640, 480, FLOW_ID_CARD,
+                                           last, 3u),
+                  "the Local play card's Join text can be read whole at 640 x 480 and 150% text");
+            g_local_play_card_line = host_line;
+        }
         g_flow_text_size_pct = saved_text;
         CHECK(settings_op_is(activate_flow_button(PLAYER_UI_ID_LOCAL_PLAY_HOST_HERE,
                                                   FLOW_SETTINGS_ONLINE_PLAY_CARD),
@@ -6203,6 +6230,63 @@ static void test_settings_pages(void) {
               "the render notice is never the first focus: PLAY is");
         if (ui != NULL) nk_ui_destroy(ui);
     }
+    /* #5842: how many people play online, on the library page and on the game's page. */
+    g_online_players = 160u;
+    g_online_nakagawa = 9u;
+    CHECK(flow_case_fits(FLOW_PAGE_LIBRARY, 1280, 720, dump, sizeof(dump)) &&
+              strstr(dump, "\"160 playing online now\"") != NULL,
+          "the library says how many play online, alone below 10 Nakagawa players");
+    g_online_nakagawa = 10u;
+    CHECK(flow_case_fits(FLOW_PAGE_LIBRARY, 1280, 720, dump, sizeof(dump)) &&
+              strstr(dump, "\"160 playing online now \xC2\xB7 10 on Nakagawa\"") != NULL,
+          "and from 10 on, how many of them play on Nakagawa");
+    CHECK(flow_case_fits(FLOW_PAGE_LIBRARY, 960, 540, dump, sizeof(dump)),
+          "the library's player count fits the minimum window");
+    {
+        /* At 150 % the heading gives way to the count; no card moves with it. */
+        static const int sizes[] = {100, 125, 150};
+        const int saved = g_flow_text_size_pct;
+        for (size_t t = 0u; t < sizeof(sizes) / sizeof(sizes[0]); ++t) {
+            float card_y[2] = {-1.0f, -2.0f};
+            g_flow_text_size_pct = sizes[t];
+            for (int counted = 0; counted < 2; ++counted) {
+                NkUi *ui = NULL;
+                const NkUiDrawList *draw;
+                g_online_players = counted ? 160u : 0u;
+                draw = flow_case_layout(FLOW_PAGE_LIBRARY, 1280, 720, &ui);
+                for (uint32_t i = 0u; draw != NULL && i < draw->ncmd; ++i) {
+                    if (draw->cmd[i].element_id == PLAYER_UI_ID_LIBRARY_ITEM(0u)) {
+                        card_y[counted] = (float)draw->cmd[i].bounds[1];
+                        break;
+                    }
+                }
+                if (ui != NULL) nk_ui_destroy(ui);
+            }
+            CHECK(card_y[0] >= 0.0f && card_y[0] == card_y[1],
+                  "the first card stays where it was when the player count comes");
+        }
+        g_flow_text_size_pct = 150;
+        CHECK(flow_case_fits(FLOW_PAGE_LIBRARY, 640, 480, dump, sizeof(dump)) &&
+                  strstr(dump, "playing online now") == NULL,
+              "a row too narrow for the player count leaves it out");
+        g_flow_text_size_pct = saved;
+        g_online_players = 160u;
+    }
+    CHECK(flow_case_fits(FLOW_PAGE_LIBRARY_FIND, 1280, 720, dump, sizeof(dump)) &&
+              strstr(dump, "playing online now") == NULL,
+          "the find box takes the player count's room");
+    CHECK(flow_case_fits(FLOW_PAGE_TITLE, 1280, 720, dump, sizeof(dump)) &&
+              strstr(dump, "\"160 playing Hot Shots Tennis now\"") != NULL,
+          "the game's page says how many play it");
+    CHECK(flow_case_fits(FLOW_PAGE_TITLE, 960, 540, dump, sizeof(dump)),
+          "the game's page with its player count fits the minimum window");
+    g_online_players = 0u;
+    g_online_nakagawa = 0u;
+    CHECK(flow_case_fits(FLOW_PAGE_TITLE, 1280, 720, dump, sizeof(dump)) &&
+              strstr(dump, "playing") == NULL &&
+              flow_case_fits(FLOW_PAGE_LIBRARY, 1280, 720, dump, sizeof(dump)) &&
+              strstr(dump, "playing online now") == NULL,
+          "with no count, or none playing, neither page says anything of it");
     /* The font note (owner request 2026-11-19): in Authentic with a stand-in or replacement
        font in use, one sentence with Get fonts from my PSP and Hide. It never takes the first
        focus and never replaces PLAY, so it never stands between the user and the game. */
@@ -6975,9 +7059,10 @@ static void test_settings_pages(void) {
               strstr(dump, "\"CHECK FOR UPDATES\"") != NULL,
           "Settings has CHECK FOR UPDATES at 960 x 540");
     CHECK(flow_case_fits(FLOW_SETTINGS_UPDATES, 960, 540, dump, sizeof(dump)) &&
-              strstr(dump, "Version 0.1.0 is out.") != NULL &&
-              strstr(dump, "0.1.0 (pre-release, 2026-11-04)") != NULL &&
-              strstr(dump, "releases/tag/v0.1.0") != NULL &&
+              strstr(dump, "Version 0.1.1 is out.") != NULL &&
+              strstr(dump, "This version: " NK_PLAYER_VERSION) != NULL &&
+              strstr(dump, "0.1.1 (pre-release, 2026-11-04)") != NULL &&
+              strstr(dump, "releases/tag/v0.1.1") != NULL &&
               strstr(dump, "Second preview.") != NULL &&
               strstr(dump, "271.6 MB") != NULL &&
               strstr(dump, "\"CHECK AT START: OFF\"") != NULL &&
@@ -7020,7 +7105,7 @@ static void test_settings_pages(void) {
     }
     g_update_distrusted = NULL;
     CHECK(flow_case_fits(FLOW_SETTINGS_UPDATE_AGAIN, 960, 540, dump, sizeof(dump)) &&
-              strstr(dump, "Version 0.1.0 is out.") != NULL && strstr(dump, "\"DOWNLOAD\"") != NULL &&
+              strstr(dump, "Version 0.1.1 is out.") != NULL && strstr(dump, "\"DOWNLOAD\"") != NULL &&
               strstr(dump, "RELEASE PAGE") == NULL && strstr(dump, "releases/tag") == NULL,
           "a refused release found again offers Download, no release page and no address");
 }
@@ -12474,7 +12559,7 @@ static void test_online_play_text_is_never_cut(void) {
            and that a nickname a game saved goes in place of the setting's (review of #2832,
            2026-11-20), whole at the minimum window with Larger text and at 1280 x 720. */
         static const char *const told[] = {"metadata.ppsspp.org", "- The name of the room",
-                                           "instead."};
+                                           "instead.", "how many people"};
         static const struct { int w; int h; int pct; } at[] = {{960, 540, 150},
                                                                {1280, 720, 100}};
         for (size_t i = 0u; i < sizeof(at) / sizeof(at[0]); ++i) {
@@ -12494,7 +12579,8 @@ static void test_online_play_text_is_never_cut(void) {
     {
         /* #4954: a build that cannot download the list says so on the card, whole, in place
            of the sentence that names the list's host (the case above). */
-        static const char *const shipped[] = {"This version can't", "the list that came"};
+        static const char *const shipped[] = {"This version can't", "the list that came",
+                                              "how many people"};
         g_online_play_list_downloadable = false;
         g_flow_text_size_pct = 150;
         CHECK(flow_case_text_whole(FLOW_SETTINGS_ONLINE_PLAY_CARD, 960, 540,
@@ -15790,7 +15876,8 @@ static bool capture_text_size(const char *directory, const NkUiTextBackend *text
         {FLOW_PAGE_TITLE_ANDROID_FILE, "android-file-working", PLAYER_UI_ID_TITLE_SAVES, true},
         {FLOW_PAGE_ANDROID_READY, "android-ready", PLAYER_UI_ID_ANDROID_OPEN_FOLDER, false},
         {FLOW_PAGE_LEAVE, "leave", PLAYER_UI_ID_LEAVE_CANCEL, false},
-        {FLOW_PAGE_ADD_BUILD, "add-build", PLAYER_UI_ID_ADD_BUILD_CANCEL, false}
+        {FLOW_PAGE_ADD_BUILD, "add-build", PLAYER_UI_ID_ADD_BUILD_CANCEL, false},
+        {FLOW_PAGE_UPDATE_QUESTION, "update-question", PLAYER_UI_ID_UPDATE_QUESTION_YES, false}
     };
     SDL_Surface *surface = SDL_CreateSurface(pixel_w, pixel_h, SDL_PIXELFORMAT_RGBA32);
     SDL_Renderer *renderer = surface != NULL ? SDL_CreateSoftwareRenderer(surface) : NULL;
@@ -17068,12 +17155,29 @@ static void test_setting_label_holds_a_long_value(void) {
     nk_ui_destroy(ui);
 }
 
+static const NkUiDrawList *g_remove_draw;
+/* The disc line of the Remove dialog's last frame: the warning, in its color and with no check
+   mark, or the sentence that the image stays, with one. */
+static bool remove_disc_line_is(NkUi *ui, const NkUiDrawList *draw, const char *dump, bool warns) {
+    const uint32_t want = warns ? nk_ui_theme(ui)->warning : nk_ui_theme(ui)->ready;
+    bool seen = false;
+    for (uint32_t i = 0u; draw != NULL && i < draw->ncmd; ++i) {
+        if (draw->cmd[i].kind != NK_UI_DRAW_TEXT || draw->cmd[i].element_id != FLOW_ID_DETAILS) continue;
+        seen = true;
+        if (draw->cmd[i].rgba_pm != want) return false;
+    }
+    return seen &&
+           dump_says(dump, warns ? NK_UI_EN_REMOVE_DISC_DELETED
+                                 : FLOW_MARK_CHECK NK_UI_EN_REMOVE_DISC_UNTOUCHED) &&
+           !dump_says(dump, warns ? FLOW_MARK_CHECK NK_UI_EN_REMOVE_DISC_DELETED
+                                  : NK_UI_EN_REMOVE_DISC_DELETED);
+}
+
 /* #1304: Remove from library sits on a disc's title page, never a showcase
    demo's, and asks first: the dialog lists what Nakagawa built with sizes,
-   warns that disc images can be deleted, and keeps the saves unless their box is ticked. */
+   warns when a disc image goes, and keeps the saves unless their box is ticked. */
 static void test_remove_from_library(void) {
     static char dump[CASE_DUMP_CAP];
-    static const char disc_warning[] = NK_UI_EN_REMOVE_DISC_UNTOUCHED;
     static const PlayerUiRemoveItem items[] = {
         {"Built package", 3u * 1024u * 1024u}, {"Build cache", 512u * 1024u},
         {"Disc files Nakagawa copied", 40u * 1024u * 1024u}
@@ -17126,7 +17230,7 @@ static void test_remove_from_library(void) {
     remove.logical_height = 800.0f;
     nk_ui_begin(ui, 0.0);
     (void)player_ui_screen_remove(ui, &remove);
-    (void)end_frame(ui);
+    g_remove_draw = end_frame(ui);
     (void)dump_frame(ui, dump, sizeof(dump));
     CHECK(strstr(dump, "Remove Synthetic Untested Fixture?") != NULL,
           "the dialog names the game");
@@ -17136,8 +17240,8 @@ static void test_remove_from_library(void) {
               strstr(dump, "40.0 MB") != NULL,
           "the dialog lists each item with its size");
     CHECK(strstr(dump, "FREES 43.5 MB") != NULL, "the dialog totals the files listed");
-    CHECK(dump_says(dump, disc_warning),
-          "the dialog warns to back up disc images before removing the game");
+    CHECK(remove_disc_line_is(ui, g_remove_draw, dump, false),
+          "with no copy to delete, a check mark says the disc image is not touched");
     CHECK(strstr(dump, "Your saves stay.") != NULL &&
               !dump_says(dump, "backs up saves before deleting them") &&
               !dump_says(dump, "will be deleted too"),
@@ -17161,7 +17265,7 @@ static void test_remove_from_library(void) {
     remove.delete_saves = true;
     nk_ui_begin(ui, 0.0);
     (void)player_ui_screen_remove(ui, &remove);
-    (void)end_frame(ui);
+    g_remove_draw = end_frame(ui);
     (void)dump_frame(ui, dump, sizeof(dump));
     CHECK(dump_says(dump, "Nakagawa backs up saves before deleting them. "
                          "Shared saves and saves it cannot match to this game can stay."),
@@ -17174,13 +17278,13 @@ static void test_remove_from_library(void) {
     remove.delete_disc_copy = true;
     nk_ui_begin(ui, 0.0);
     (void)player_ui_screen_remove(ui, &remove);
-    (void)end_frame(ui);
+    g_remove_draw = end_frame(ui);
     (void)dump_frame(ui, dump, sizeof(dump));
     CHECK(strstr(dump, "This can remove the copied disc and decrypted files,") != NULL &&
               strstr(dump, "including files you added.") != NULL,
           "a ticked disc copy box warns about manually added files too");
-    CHECK(dump_says(dump, disc_warning),
-          "the disc-image backup warning still shows with the disc copy box ticked");
+    CHECK(remove_disc_line_is(ui, g_remove_draw, dump, true),
+          "with the disc copy box ticked, the line is a warning and has no check mark");
     /* Audit F-7ec512c1: the ticked disc copy (5.0 MB) is freed too, so the total counts
        it. Failing-before: the total stayed at the built files' 43.5 MB. */
     CHECK(strstr(dump, "FREES 48.5 MB") != NULL &&
@@ -17207,7 +17311,7 @@ static void test_remove_from_library(void) {
     remove.files_shared = true;
     nk_ui_begin(ui, 0.0);
     (void)player_ui_screen_remove(ui, &remove);
-    (void)end_frame(ui);
+    g_remove_draw = end_frame(ui);
     (void)dump_frame(ui, dump, sizeof(dump));
     CHECK(strstr(dump, "DISC COPY") == NULL, "files another image uses offer no disc copy box");
     remove.files_shared = false;
@@ -17218,22 +17322,22 @@ static void test_remove_from_library(void) {
     remove.delete_saves = false;
     nk_ui_begin(ui, 0.0);
     (void)player_ui_screen_remove(ui, &remove);
-    (void)end_frame(ui);
+    g_remove_draw = end_frame(ui);
     (void)dump_frame(ui, dump, sizeof(dump));
     CHECK(strstr(dump, "no built files listed for removal.") != NULL &&
               strstr(dump, "No saves are listed for removal.") != NULL &&
-              dump_says(dump, disc_warning),
-          "a game with nothing listed says so and keeps the disc-image warning");
+              remove_disc_line_is(ui, g_remove_draw, dump, false),
+          "a game with nothing listed says so, and that the disc image is not touched");
     remove.imported_discs[0] = "first.iso";
     remove.imported_discs[1] = "second.iso";
     remove.item_count = sizeof(items) / sizeof(items[0]);
     nk_ui_begin(ui, 0.0);
     (void)player_ui_screen_remove(ui, &remove);
-    (void)end_frame(ui);
+    g_remove_draw = end_frame(ui);
     (void)dump_frame(ui, dump, sizeof(dump));
     CHECK(strstr(dump, "Imported disc copy to delete: first.iso") != NULL &&
               strstr(dump, "Imported disc copy to delete: second.iso") != NULL &&
-              dump_says(dump, disc_warning),
+              remove_disc_line_is(ui, g_remove_draw, dump, true),
           "each imported disc copy Remove deletes is named, beside the disc-image warning");
     CHECK(strstr(dump, "Built package") != NULL && strstr(dump, "3.0 MB") != NULL &&
               strstr(dump, "Build cache") != NULL && strstr(dump, "512.0 KB") != NULL,
@@ -18878,6 +18982,65 @@ static void test_add_build_asks_first(void) {
         }
         CHECK(flow_case_text_holds(FLOW_PAGE_ADD_BUILD, sizes[i].w, sizes[i].h, FLOW_ID_LEAD, "computer."),
               "its text is there to the last word");
+    }
+    g_flow_text_size_pct = saved;
+}
+
+/* #5840: the owner's words, YES first and in focus, each button's answer; whole in small windows
+   and with big text. */
+static void test_update_question(void) {
+    static char dump[CASE_DUMP_CAP];
+    NkUiTextBackend text = screen_test_text_backend();
+    static const struct { NkUiId press; int answer; } presses[] = {
+        {0u, -1}, {0u, -1}, {PLAYER_UI_ID_UPDATE_QUESTION_YES, 1},
+        {PLAYER_UI_ID_UPDATE_QUESTION_NO, 0}};
+    NkUiConfig config = {0};
+    config.host = NK_UI_HOST_LAUNCHER;
+    config.text = &text;
+    NkUi *ui = screen_ui_create(&config);
+    CHECK(ui != NULL, "create the question about newer versions");
+    if (ui == NULL) return;
+    set_test_viewport(ui, 1280, 800);
+    for (size_t i = 0u; i < sizeof(presses) / sizeof(presses[0]); ++i) {
+        PlayerUiUpdateQuestionModel model = {1280.0f, 800.0f};
+        if (presses[i].press != 0u) {
+            NkUiEvent activate;
+            CHECK(i != 2u || nk_ui_focused(ui) == presses[i].press, "Yes has the first focus");
+            nk_ui_focus(ui, presses[i].press);
+            memset(&activate, 0, sizeof(activate));
+            activate.type = NK_UI_EV_ACTIVATE;
+            activate.down = true;
+            nk_ui_push_event(ui, &activate);
+        }
+        nk_ui_begin(ui, 0.0);
+        PlayerUiAction act = player_ui_screen_update_question(ui, &model);
+        (void)end_frame(ui);
+        (void)dump_frame(ui, dump, sizeof(dump));
+        CHECK(presses[i].answer < 0 ? act.kind == PLAYER_UI_ACTION_NONE
+                                    : act.kind == PLAYER_UI_ACTION_UPDATE_QUESTION &&
+                                          act.choice_index == presses[i].answer,
+              "only a button answers, Yes with 1 and No with 0");
+    }
+    CHECK(dump_says(dump, "Tell me when a newer version is out?"), "the question");
+    CHECK(dump_says(dump, "Nakagawa asks GitHub once each time it starts. You can change this in "
+                          "Settings > Updates."), "and what Yes does");
+    NkUiRect yes, no;
+    CHECK(nk_ui_element_rect(ui, PLAYER_UI_ID_UPDATE_QUESTION_YES, &yes) &&
+              nk_ui_element_rect(ui, PLAYER_UI_ID_UPDATE_QUESTION_NO, &no) &&
+              yes.x + yes.w <= no.x && yes.y == no.y, "Yes, then No beside it");
+    nk_ui_destroy(ui);
+    static const struct { int w, h, pct; } sizes[] = {
+        {1280, 720, 100}, {960, 540, 150}, {640, 480, 100}, {640, 480, 150}, {800, 360, 150}};
+    static const char *const labels[] = {"YES", "NO"};
+    const int saved = g_flow_text_size_pct;
+    for (size_t i = 0u; i < sizeof(sizes) / sizeof(sizes[0]); ++i) {
+        g_flow_text_size_pct = sizes[i].pct;
+        for (size_t b = 0u; b < sizeof(labels) / sizeof(labels[0]); ++b) {
+            CHECK(flow_case_scrolled_shows_whole(FLOW_PAGE_UPDATE_QUESTION, sizes[i].w, sizes[i].h,
+                                                 labels[b]), "the question's buttons are whole");
+        }
+        CHECK(flow_case_text_holds(FLOW_PAGE_UPDATE_QUESTION, sizes[i].w, sizes[i].h, FLOW_ID_LEAD,
+                                   "Updates."), "its text is there to the last word");
     }
     g_flow_text_size_pct = saved;
 }
@@ -22176,6 +22339,7 @@ int main(int argc, char **argv) {
     test_stop_game_asks_first();
     test_leave_asks_first();
     test_add_build_asks_first();
+    test_update_question();
     test_rebuild_prompt_reminder_and_banner();
     test_rebuild_choice_goldens();
     test_build_queue_screens();
