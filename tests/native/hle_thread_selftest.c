@@ -12818,7 +12818,7 @@ static void test_net_offline_utilities(void) {
         NID_STOP = 0x808f6063u, NID_RESOLVER_INIT = 0xf3370e61u, NID_RESOLVER_TERM = 0x6138194au,
         NID_ABORT = 0xad6844c6u, NID_FREE_INFO = 0x50647530u, NID_STRTON = 0xd27961c9u,
         NID_INET_ADDR = 0xb75d5b0au, NID_INET_ATON = 0x1bdf5d13u, NID_INET_PTON = 0xe30b8c19u, NID_INET_NTOP = 0xd0792666u,
-        RID = 0x08944000u, BUF = 0x08944040u, TEXT = 0x08944100u, OUT = 0x08944180u, EMPTY = 0x089441f0u,
+        RID = 0x08944000u, BUF = 0x08944040u, TEXT = 0x08944100u, ANSWER = 0x08944180u, EMPTY = 0x089441f0u,
         FAILED = 0x80410402u, NO_ID = 0x80410408u, NULL_PTR = 0x80410403u,
     };
     extern void sr_hle_test_partition_reset(void);
@@ -12844,7 +12844,7 @@ static void test_net_offline_utilities(void) {
     sr_w32(RID, 0xffffffffu);
     expect(net_call(NID_CREATE, RID, BUF, 128u, 0, 0) == 0u && sr_r32(RID) < 0x80000000u, "Resolver: Create before Init is 0");
     uint32_t rid = sr_r32(RID);
-    expect(net_call(NID_NTOA, rid, TEXT, OUT, 1u, 1u) == FAILED && net_call(NID_STOP, rid, 0, 0, 0, 0) == 0x8041040au &&
+    expect(net_call(NID_NTOA, rid, TEXT, ANSWER, 1u, 1u) == FAILED && net_call(NID_STOP, rid, 0, 0, 0, 0) == 0x8041040au &&
                net_call(NID_DELETE, rid, 0, 0, 0, 0) == 0u && net_call(NID_RESOLVER_INIT, 0, 0, 0, 0, 0) == 0u,
            "Resolver: a lookup, Stop and Delete before Init answer as recorded");
     expect(net_call(NID_CREATE, 0, BUF, 128u, 0, 0) == NULL_PTR && net_call(NID_CREATE, RID, 0, 0, 0, 0) == NULL_PTR &&
@@ -12856,26 +12856,26 @@ static void test_net_offline_utilities(void) {
     expect(twenty && net_call(NID_DELETE, 100u, 0, 0, 0, 0) == NO_ID, "Resolver: twenty at once, and a bad id is refused");
     (void)net_call(NID_CREATE, RID, BUF, 128u, 0, 0);
     rid = sr_r32(RID);
-    sr_w32(OUT, 0xccccccccu);
+    sr_w32(ANSWER, 0xccccccccu);
     char log[2048] = {0};
     FILE *capture;
     int saved_fd;
     const int capturing = hle_data_stderr_capture_begin(&capture, &saved_fd);
-    const uint32_t lookup = net_call(NID_NTOA, rid, TEXT, OUT, 0, 0);
+    const uint32_t lookup = net_call(NID_NTOA, rid, TEXT, ANSWER, 0, 0);
     if (capturing) hle_data_stderr_capture_end(capture, saved_fd, log, sizeof log);
-    expect(lookup == FAILED && sr_r32(OUT) == 0xccccccccu && capturing && strstr(log, "sceNetResolverStartNtoA: no network") != NULL,
+    expect(lookup == FAILED && sr_r32(ANSWER) == 0xccccccccu && capturing && strstr(log, "sceNetResolverStartNtoA: no network") != NULL,
            "Resolver: a lookup fails with 0x80410402, writes nothing and is logged");
-    expect(net_call(NID_NTOA, rid, EMPTY, OUT, 1u, 1u) == 0x80410418u && net_call(NID_NTOA, rid, 0, OUT, 1u, 1u) == NULL_PTR &&
-               net_call(NID_NTOA, rid, TEXT, 0, 1u, 1u) == NULL_PTR && net_call(NID_NTOA, 100u, TEXT, OUT, 1u, 1u) == NO_ID &&
-               net_call(NID_ATON, rid, TEXT, OUT, 0, 1u) == FAILED,
+    expect(net_call(NID_NTOA, rid, EMPTY, ANSWER, 1u, 1u) == 0x80410418u && net_call(NID_NTOA, rid, 0, ANSWER, 1u, 1u) == NULL_PTR &&
+               net_call(NID_NTOA, rid, TEXT, 0, 1u, 1u) == NULL_PTR && net_call(NID_NTOA, 100u, TEXT, ANSWER, 1u, 1u) == NO_ID &&
+               net_call(NID_ATON, rid, TEXT, ANSWER, 0, 1u) == FAILED,
            "Resolver: the empty and NULL names, a bad id and AtoN answer as recorded");
-    sr_w32(OUT, 0x1234u);
+    sr_w32(ANSWER, 0x1234u);
     expect(net_call(NID_NTOA_ASYNC, rid, TEXT, RID, 1u, 1u) == 0u && net_call(NID_NTOA_ASYNC, rid, TEXT, RID, 1u, 1u) == 0x80410409u &&
-               net_call(NID_POLL, rid, OUT, 0, 0, 0) == FAILED && net_call(NID_WAIT, rid, OUT, 0, 0, 0) == 0x8041041au &&
-               net_call(NID_POLL, rid, OUT, 0, 0, 0) == 0x8041041au && net_call(NID_ATON_ASYNC, rid, TEXT, BUF, 64u, 1u) == 0u &&
-               net_call(NID_WAIT, rid, OUT, 0, 0, 0) == FAILED && sr_r32(OUT) == 0x1234u,
+               net_call(NID_POLL, rid, ANSWER, 0, 0, 0) == FAILED && net_call(NID_WAIT, rid, ANSWER, 0, 0, 0) == 0x8041041au &&
+               net_call(NID_POLL, rid, ANSWER, 0, 0, 0) == 0x8041041au && net_call(NID_ATON_ASYNC, rid, TEXT, BUF, 64u, 1u) == 0u &&
+               net_call(NID_WAIT, rid, ANSWER, 0, 0, 0) == FAILED && sr_r32(ANSWER) == 0x1234u,
            "Resolver: an asynchronous lookup is collected once and leaves the status word alone");
-    expect(net_call(NID_POLL, 100u, OUT, 0, 0, 0) == NO_ID && net_call(NID_POLL, rid, 0, 0, 0, 0) == 0x80410419u &&
+    expect(net_call(NID_POLL, 100u, ANSWER, 0, 0, 0) == NO_ID && net_call(NID_POLL, rid, 0, 0, 0, 0) == 0x80410419u &&
                net_call(NID_STOP, rid, 0, 0, 0, 0) == 0x8041040au && net_call(NID_STOP, 100u, 0, 0, 0, 0) == NO_ID &&
                net_call(NID_DELETE, rid, 0, 0, 0, 0) == 0u && net_call(NID_DELETE, rid, 0, 0, 0, 0) == NO_ID,
            "Resolver: Poll, Stop and Delete errors are the recorded ones");
@@ -12895,11 +12895,11 @@ static void test_net_offline_utilities(void) {
     static const uint8_t mac[6] = { 0xabu, 0xcdu, 0x12u, 0x34u, 0x65u, 0x43u };
     for (size_t i = 0; i < sizeof macs / sizeof macs[0]; i++) {
         fd_guest_copy(TEXT, macs[i], (uint32_t)strlen(macs[i]) + 1u);
-        memset(SR_HOST(OUT), 0xee, 8u);
-        expect(net_call(NID_STRTON, TEXT, OUT, 0, 0, 0) == 0x43u && memcmp(SR_HOST(OUT), mac, 6u) == 0 && MEM_R8(OUT + 6u) == 0xeeu,
+        memset(SR_HOST(ANSWER), 0xee, 8u);
+        expect(net_call(NID_STRTON, TEXT, ANSWER, 0, 0, 0) == 0x43u && memcmp(SR_HOST(ANSWER), mac, 6u) == 0 && MEM_R8(ANSWER + 6u) == 0xeeu,
                macs[i]);
     }
-    expect(net_call(NID_STRTON, 0, OUT, 0, 0, 0) == 0u, "sceNetEtherStrton with a NULL name returns 0");
+    expect(net_call(NID_STRTON, 0, ANSWER, 0, 0, 0) == 0u, "sceNetEtherStrton with a NULL name returns 0");
 
     /* addr.expected */
     static const struct { const char *text; uint32_t addr; int aton, pton; } addrs[] = {
@@ -12913,26 +12913,26 @@ static void test_net_offline_utilities(void) {
     for (size_t i = 0; i < sizeof addrs / sizeof addrs[0]; i++) {
         char what[96];
         fd_guest_copy(TEXT, addrs[i].text, (uint32_t)strlen(addrs[i].text) + 1u);
-        sr_w32(OUT, 0xccccccccu); sr_w32(OUT + 4u, 0xccccccccu);
+        sr_w32(ANSWER, 0xccccccccu); sr_w32(ANSWER + 4u, 0xccccccccu);
         const uint32_t addr = net_call(NID_INET_ADDR, TEXT, 0, 0, 0, 0);
-        const uint32_t aton = net_call(NID_INET_ATON, TEXT, OUT, 0, 0, 0), pton = net_call(NID_INET_PTON, 2u, TEXT, OUT + 4u, 0, 0);
+        const uint32_t aton = net_call(NID_INET_ATON, TEXT, ANSWER, 0, 0, 0), pton = net_call(NID_INET_PTON, 2u, TEXT, ANSWER + 4u, 0, 0);
         snprintf(what, sizeof what, "addr.expected: '%s' through InetAddr, InetAton and InetPton", addrs[i].text);
         expect(addr == addrs[i].addr && aton == (uint32_t)addrs[i].aton && pton == (uint32_t)addrs[i].pton &&
-                   sr_r32(OUT) == (aton ? addrs[i].addr : 0xccccccccu) && sr_r32(OUT + 4u) == (pton ? addrs[i].addr : 0xccccccccu),
+                   sr_r32(ANSWER) == (aton ? addrs[i].addr : 0xccccccccu) && sr_r32(ANSWER + 4u) == (pton ? addrs[i].addr : 0xccccccccu),
                what);
     }
     sr_w32(TEXT, 0xffffffffu);
-    expect(net_call(NID_INET_NTOP, 2u, TEXT, OUT, 16u, 0) == OUT && strcmp((const char *)SR_HOST(OUT), "255.255.255.255") == 0,
+    expect(net_call(NID_INET_NTOP, 2u, TEXT, ANSWER, 16u, 0) == ANSWER && strcmp((const char *)SR_HOST(ANSWER), "255.255.255.255") == 0,
            "sceNetInetInetNtop writes 255.255.255.255 into 16 bytes and returns the buffer");
     expect(sr_hle_test_unmodelled_stops() == stops, "Net utilities: no recorded call stops the run");
 
     fd_guest_copy(TEXT, "1:2:3:4:5:6", 12u);
-    (void)net_call(NID_STRTON, TEXT, OUT, 0, 0, 0);
+    (void)net_call(NID_STRTON, TEXT, ANSWER, 0, 0, 0);
     fd_guest_copy(TEXT, "4294967296", 11u);
     (void)net_call(NID_INET_ADDR, TEXT, 0, 0, 0, 0);
-    (void)net_call(NID_INET_PTON, 23u, TEXT, OUT, 0, 0);
-    (void)net_call(NID_INET_NTOP, 2u, TEXT, OUT, 8u, 0);
-    (void)net_call(NID_ATON, sr_r32(RID), 0, OUT, 16u, 1u);
+    (void)net_call(NID_INET_PTON, 23u, TEXT, ANSWER, 0, 0);
+    (void)net_call(NID_INET_NTOP, 2u, TEXT, ANSWER, 8u, 0);
+    (void)net_call(NID_ATON, sr_r32(RID), 0, ANSWER, 16u, 1u);
     expect(sr_hle_test_unmodelled_stops() == stops + 5u, "Net utilities: what no recording covers stops by name");
     sr_hle_loadexec_reset_guest_state();
     expect(resolver_test_start_inet_stack() && net_call(NID_DELETE, sr_r32(RID), 0, 0, 0, 0) == NO_ID,
