@@ -204,6 +204,68 @@ static uint32_t canvas_hash(const Canvas *canvas) {
     return hash;
 }
 
+/* A finger's tap at x, y in the 1280 x 800 window, as SDL reports it to a program that reads
+   the mouse: the left button of the mouse named SDL_TOUCH_MOUSEID. */
+static void tap(float x, float y) {
+    SDL_Event e;
+    memset(&e, 0, sizeof(e));
+    e.button.which = SDL_TOUCH_MOUSEID;
+    e.button.button = SDL_BUTTON_LEFT;
+    e.button.x = x;
+    e.button.y = y;
+    e.type = SDL_EVENT_MOUSE_BUTTON_DOWN;
+    e.button.down = true;
+    (void)nk_overlay_host_event(g_host, (const union SDL_Event *)&e);
+    (void)draw();
+    e.type = SDL_EVENT_MOUSE_BUTTON_UP;
+    e.button.down = false;
+    (void)nk_overlay_host_event(g_host, (const union SDL_Event *)&e);
+}
+
+/* The prompt bar's pixels, the window's last rows. */
+static uint32_t prompt_bar_hash(void) {
+    uint32_t hash = 2166136261u;
+    for (int y = g_canvas.surface->h - (int)NK_UI_PROMPT_BAR_HEIGHT; y < g_canvas.surface->h; ++y) {
+        for (int x = 0; x < g_canvas.surface->w; ++x) hash = (hash ^ pixel(&g_canvas, x, y)) * 16777619u;
+    }
+    return hash;
+}
+
+/* #5924: with a finger alone the prompt bar has a button to tap, not keys that do nothing.
+   Failing before: the bar kept its keys after a tap, and a tap on RESUME did nothing. */
+static void test_touch_gets_buttons_to_tap(void) {
+    const float bar_x = 1280.0f - NK_UI_GUTTER - 24.0f;   /* on the last action, Back or Resume */
+    const float bar_y = 800.0f - NK_UI_PROMPT_BAR_HEIGHT / 2.0f;
+    uint32_t keys, buttons;
+    nk_overlay_host_open(g_host, NK_OVERLAY_OPEN_USER, 0u);
+    CHECK(settle(), "touch: the menu draws");
+    keys = prompt_bar_hash();
+    tap(2.0f, 2.0f);
+    CHECK(settle() && g_last.kind == NK_OVERLAY_ACT_NONE, "touch: a tap beside the menu chooses nothing");
+    buttons = prompt_bar_hash();
+    CHECK(buttons != keys, "touch: the keys give way to buttons");
+    CHECK(key(SDLK_DOWN) && settle() && prompt_bar_hash() == keys, "touch: a key brings the keys back");
+    CHECK(key(SDLK_RETURN) && settle() && g_last.kind == NK_OVERLAY_ACT_NONE, "touch: the settings page");
+    tap(2.0f, 2.0f);
+    CHECK(settle(), "touch: the settings page draws after a tap");
+    tap(bar_x, bar_y);
+    CHECK(settle() && g_last.kind == NK_OVERLAY_ACT_NONE, "touch: a tapped Back goes back one page");
+    tap(bar_x, bar_y);
+    CHECK(settle() && g_last.kind == NK_OVERLAY_ACT_RESUME, "touch: a tapped Resume resumes from the menu");
+    nk_overlay_host_close(g_host);
+
+    /* A pause the finger asked for has the buttons from its first page. */
+    nk_overlay_host_open(g_host, NK_OVERLAY_OPEN_USER, 0u);
+    nk_overlay_host_opened_by_touch(g_host);
+    CHECK(settle() && prompt_bar_hash() == buttons, "touch: a menu opened by touch has no keys");
+    tap(bar_x, bar_y);
+    CHECK(settle() && g_last.kind == NK_OVERLAY_ACT_RESUME, "touch: its Resume resumes");
+    nk_overlay_host_close(g_host);
+    nk_overlay_host_open(g_host, NK_OVERLAY_OPEN_USER, 0u);
+    CHECK(settle() && prompt_bar_hash() == keys, "touch: the next pause starts afresh");
+    nk_overlay_host_close(g_host);
+}
+
 static SDL_JoystickID attach_pad(const char *name, Uint16 vendor, Uint16 product);
 
 static void right_stick(SDL_JoystickID id, Sint16 value) {
@@ -1207,6 +1269,7 @@ int main(int argc, char **argv) {
     g_model.disc_id = "TEST00001";
     test_menu_to_settings_and_back();
     test_f1_resumes_and_queue_is_dropped();
+    test_touch_gets_buttons_to_tap();
     test_render_device_reset_drops_the_textures();
     test_a_stick_held_at_close_scrolls_no_later_pause();
     CHECK(canvas_make(&g_canvas, 1280, 800), "stick: the usual window again");

@@ -498,6 +498,9 @@ void     sdl3vk_analog(uint8_t *lx, uint8_t *ly);
 int      sdl3vk_pad_present(void);
 /* The SDL id of the pad the game reads, 0 for none. The pause menu's prompts follow it (#4981). */
 uint32_t sdl3vk_pad_in_use(void);
+/* 1 when the last press the window got was a finger's, not a key's, a mouse's or a pad's. The
+ * pause menu then draws buttons to tap instead of keys (#5924). */
+int      sdl3vk_last_input_touch(void);
 
 /* Text entry for the in-window on-screen keyboard (src/rt/osk_overlay.c). While claimed, the
  * window accepts typed text, Escape cancels instead of quitting, and the editing keys are

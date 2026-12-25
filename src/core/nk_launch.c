@@ -1345,7 +1345,8 @@ static bool launch_android_package(const char *inbox, const char *user_data_root
         nk_platform_path_is_device(game->iso_path) || game->enhancement_package_id[0] ||
         game->is_sample || game->is_showcase_package) {
         if (reason && reason_size) snprintf(reason, reason_size,
-            "An Android package requires a stock library disc with a valid source path.");
+            "ANDROID_IMPORT_NO_BUILD: An Android package requires a stock library disc with a valid "
+            "source path.");
         return false;
     }
     return (replace ? nk_title_manifest_replace_android_package

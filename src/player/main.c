@@ -54,6 +54,7 @@
 #include "nk_json.h"
 #include "player_host.h"
 #include "nk_achievements.h"
+#include "nk_cheats.h"
 #include "nk_psp_keystore.h"
 #include "nk_ui_image.h"
 #include "nk_ui_text.h"
@@ -2723,6 +2724,52 @@ static bool player_cheat_db_cancelled(void *context) {
     return SDL_GetAtomicInt(&job->cancelled) != 0;
 }
 
+static bool player_cheat_db_consume(void *context, const char *path, const char *name,
+                                    char *error, size_t error_size) {
+    PlayerCheatDbJob *job = (PlayerCheatDbJob *)context;
+    (void)name;
+    job->result = nk_cheat_db_import_file(path, job->destination, job->replace, &job->counts,
+                                         error, error_size);
+    return job->result == NK_CHEAT_DB_OK;
+}
+
+/* Use my own file. A file on Android is a document address (content://), which no file call
+   opens: its bytes are copied into a private folder, imported from there, and the copy goes. */
+static void player_cheat_db_import(PlayerCheatDbJob *job) {
+    if (!player_stage_is_content_uri(job->import_path)) {
+        job->result = nk_cheat_db_import_file(job->import_path, job->destination, job->replace,
+                                             &job->counts, job->error, sizeof(job->error));
+        return;
+    }
+    char root[NK_MAX_PATH], dir[NK_MAX_PATH], why[sizeof(job->error)] = "";
+    const char sep = nk_platform_path_separator();
+    PlayerStageImportOptions options = {
+        .max_bytes = NK_CHEATS_MAX_FILE_BYTES,
+        .cancelled = player_cheat_db_cancelled,
+        .consume = player_cheat_db_consume,
+        .callback_ctx = job,
+    };
+    job->result = NK_CHEAT_DB_IO_ERROR;
+    int n = nk_platform_get_app_data_dir(root, sizeof(root))
+        ? snprintf(dir, sizeof(dir), "%s%cimports%ccheat-file", root, sep, sep) : -1;
+    if (n <= 0 || (size_t)n >= sizeof(dir)) {
+        snprintf(why, sizeof(why), "the imports folder could not be found");
+    } else if (player_host_import_content_uri(job->import_path, dir, false, options, NULL, 0u,
+                                              NULL, NULL, 0u, why, sizeof(why))) {
+        return;
+    }
+    if (job->result == NK_CHEAT_DB_OK || strncmp(why, "CHEAT_DB_", 9) == 0) {
+        /* The database was read: either it was refused, whose reason names its code, or it is
+           in place and only the copy could not be deleted, which the next import does. */
+        if (job->result == NK_CHEAT_DB_OK) fprintf(stderr, "[PLAYER] CHEAT_DB_COPY_LEFT: %s\n", why);
+        else snprintf(job->error, sizeof(job->error), "%s", why);
+        return;
+    }
+    if (player_cheat_db_cancelled(job)) job->result = NK_CHEAT_DB_CANCELLED;
+    else if (strcmp(why, PLAYER_STAGE_IMPORT_TOO_LARGE) == 0) job->result = NK_CHEAT_DB_TOO_LARGE;
+    snprintf(job->error, sizeof(job->error), "%s: %.200s", nk_cheat_db_status_name(job->result), why);
+}
+
 static int SDLCALL player_cheat_db_thread(void *context) {
     PlayerCheatDbJob *job = (PlayerCheatDbJob *)context;
     PackageHttpOptions options = {NK_CHEAT_DB_USER_AGENT, job->http_cancel};
@@ -2738,9 +2785,7 @@ static int SDLCALL player_cheat_db_thread(void *context) {
                                               &job->counts, job->error, sizeof(job->error));
             break;
         case PLAYER_CHEAT_DB_IMPORT:
-            job->result = nk_cheat_db_import_file(job->import_path, job->destination,
-                                                 job->replace, &job->counts, job->error,
-                                                 sizeof(job->error));
+            player_cheat_db_import(job);
             break;
     }
     SDL_SetAtomicInt(&job->done, 1);
@@ -3551,6 +3596,34 @@ static void player_report_poll(PlayerApp *app) {
     free(job);
 }
 
+/* Settings > Problem report. Only a PC has the Python tool that lists and writes the ZIP. */
+static void player_open_problem_report(PlayerApp *app) {
+    player_app_set_view(app, VIEW_PROBLEM_REPORT);
+    app->report.copied = false;
+    if (player_ui_host_is_pc(player_ui_nk_host()) && s_report_job == NULL) {
+        player_report_start(app, false);
+    }
+}
+
+/* Copy details on Android's Problem report page: the clipboard and nowhere else. */
+static void player_ui_copy_log_report(PlayerApp *app) {
+    static char report[PLAYER_ERROR_DETAILS_MAX + 4096 +
+                       PLAYER_LOG_REPORT_LINES * (PLAYER_DEV_LOG_LINE_MAX + 3u)];
+    (void)player_app_format_log_report(app, player_report_version(), report, sizeof(report));
+    app->report.copied = report[0] && SDL_SetClipboardText(report);
+    player_ui_test_report_copied_details(app->report.copied, report);
+    if (!app->report.copied) {
+        player_dev_log_add(app, "report", "Copy details: the clipboard did not take the report (%s)",
+                           SDL_GetError());
+    }
+}
+
+/* The third-party notices are the existing licences screen. */
+static void player_open_notices(PlayerApp *app) {
+    player_app_close_license_document(app);
+    player_app_set_view(app, VIEW_PREREQ_ABOUT);
+}
+
 static void player_report_shutdown(void) {
     if (!s_report_job) return;
     if (SDL_GetAtomicInt(&s_report_job->done)) {
@@ -3572,9 +3645,9 @@ static void player_ui_settings_apply(PlayerApp *app, PlayerUiSettingsOp op, size
             player_update_start(app, PLAYER_UPDATE_JOB_CHECK);
             break;
         case PLAYER_UI_SETTINGS_OPEN_PROBLEM_REPORT:
-            player_app_set_view(app, VIEW_PROBLEM_REPORT);
-            if (s_report_job == NULL) player_report_start(app, false);
+            player_open_problem_report(app);
             break;
+        case PLAYER_UI_SETTINGS_COPY_REPORT: player_ui_copy_log_report(app); break;
         case PLAYER_UI_SETTINGS_CREATE_REPORT:
             if (app->report.phase != PLAYER_REPORT_PREVIEWING &&
                 app->report.phase != PLAYER_REPORT_CREATING) {
@@ -3718,7 +3791,15 @@ static void player_ui_settings_apply(PlayerApp *app, PlayerUiSettingsOp op, size
             app->local_play_notice[0] = '\0';
             player_app_set_view(app, VIEW_ONLINE_SETTINGS);
             break;
-        case PLAYER_UI_SETTINGS_OPEN_NOTICES: (void)player_app_open_prerequisite_about(app); break;
+        case PLAYER_UI_SETTINGS_OPEN_NOTICES:
+            /* The list of downloaded build tools is a PC's, read with a tool of its own; Android
+               has only the app's notices, as About opens them. */
+            if (player_ui_host_is_pc(player_ui_nk_host())) {
+                (void)player_app_open_prerequisite_about(app);
+            } else {
+                player_open_notices(app);
+            }
+            break;
         case PLAYER_UI_SETTINGS_OPEN_REMOVE_TOOLS:
             player_app_set_view(app, VIEW_CONFIRM_REMOVE_TOOLS);
             break;
@@ -4292,9 +4373,7 @@ static void player_ui_nk_apply_action(PlayerRun *run, PlayerApp *app,
         return;
     }
     if (action->kind == PLAYER_UI_ACTION_OPEN_NOTICES) {
-        /* The third-party notices are the existing licences screen. */
-        player_app_close_license_document(app);
-        player_app_set_view(app, VIEW_PREREQ_ABOUT);
+        player_open_notices(app);
         return;
     }
     if (action->title_index >= (size_t)app->game_count) return;
@@ -9420,8 +9499,7 @@ static void player_apply_test_view(PlayerApp *app, const char *test_view) {
         } else if (strcmp(test_view, "build-cache") == 0) {
             player_app_set_view(app, VIEW_BUILD_CACHE);
         } else if (strcmp(test_view, "problem-report") == 0) {
-            player_app_set_view(app, VIEW_PROBLEM_REPORT);
-            player_report_start(app, false);
+            player_open_problem_report(app);
         } else if (strcmp(test_view, "updates") == 0) {
             player_app_set_view(app, VIEW_UPDATES);
         } else if (strcmp(test_view, "factory-reset") == 0) {

@@ -403,7 +403,8 @@ decode falls back to the project-drawn geometric form, which tests and SDL-free 
   key, click, wheel notch or pad press, or a pad that connects, ends touch; the system's Back leaves the active
   input as it is. A press the player answers before the launcher sees it, such as Esc leaving Settings or Start in
   the library, ends touch too (`player_ui_nk_note_host_press`, #4629); keys typed into the find box or the nickname
-  editor do not.
+  editor do not. The pause menu follows the same rule, and starts with touch when the game's last press was a finger's
+  (`nk_overlay_host_opened_by_touch`), so its bar offers RESUME or BACK to tap (#5924).
 - A pad that connects switches the set at once; when it disconnects the set falls back to another connected pad or
   to the keyboard. Pointer motion alone never switches.
 
@@ -1313,7 +1314,8 @@ Drawn by the runtime over the frozen game frame under the `scrim` while the game
 starts what the ZIP holds and what it leaves out. The ZIP uses a limited list of inputs and redacts known names
 and common path shapes, not every private detail. The card previews a limited list with a count of the remaining
 entries and reminds the user that GitHub issues are public. Creating the ZIP does not upload it. Its result line is `ready` when the report is written and `warning` when it
-could not be written or Python is missing, and the warning names what to run instead.
+could not be written or Python is missing, and the warning names what to run instead. On Android the page has neither
+the list nor the ZIP: a sentence, the log's last eight lines in a box, and COPY DETAILS (primary) and BACK.
 
 **Wording rules** written down today: say what happened in plain words, then what to do; name the recovery action
 on its button; say what is sent and what is not; describe what the build does, never what it may do later

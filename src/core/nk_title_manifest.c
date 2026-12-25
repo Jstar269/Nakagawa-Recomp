@@ -7101,6 +7101,8 @@ NkAndroidInboxComparison nk_title_manifest_compare_android_package(
         out->result = NK_ANDROID_INBOX_UNREADABLE;
         return out->result;
     }
+    /* What a stopped removal left is no build to compare with: Import takes its place (#5924). */
+    if (nk_title_manifest_no_package(root, disc)) return out->result;
     PackageComparisonSnapshot snapshots[2] = {0};
     NkRuntimePackageInfo packages[2];
     PackageImportCheck check;
@@ -7173,7 +7175,8 @@ NkAndroidInboxComparison nk_title_manifest_compare_android_package(
         goto done;
     }
     if (image_after != out->stamp_ok || strcmp(stamp_after, out->stamp) != 0 ||
-        (result != NK_ANDROID_INBOX_SAME &&
+        /* SAME offers Replace and play too when the installed build does not play (#5924). */
+        ((result != NK_ANDROID_INBOX_SAME || !out->installed_plays) &&
          android_inbox_inputs_unreadable(inbox, root, disc, iso_path, is_experimental)) ||
         (check != PACKAGE_IMPORT_INVALID &&
          !package_comparison_still_current(&snapshots[1], inbox, disc, &packages[1])) ||
@@ -7289,6 +7292,31 @@ bool nk_title_manifest_inbox_stamp(const char *inbox, const char *disc_id, char 
     char disc[10];
     return inbox && *inbox && nk_manifest_normalize_disc_id(disc_id, disc) &&
            android_inbox_tree_stamp(inbox, disc, out);
+}
+
+/* A real folder at `dir` that has no package.json. One that is there but unreadable counts as
+ * there. */
+static bool package_dir_leftover(const char *dir) {
+    char path[NK_MAX_PATH * 2];
+    return !package_path_is_symlink(dir) && nk_platform_dir_exists(dir) &&
+           package_join_path(path, sizeof(path), dir, "package.json") &&
+           nk_platform_path_missing(path);
+}
+
+bool nk_title_manifest_no_package(const char *root, const char *disc_id) {
+    char disc[10], relative[32], path[NK_MAX_PATH * 2];
+    if (!root || !*root || !nk_manifest_normalize_disc_id(disc_id, disc)) return false;
+    snprintf(relative, sizeof(relative), "packages/%s", disc);
+    return package_join_path(path, sizeof(path), root, relative) &&
+           (nk_platform_path_missing(path) || package_dir_leftover(path));
+}
+
+void nk_title_manifest_retire_package(const char *package_dir) {
+    char path[NK_MAX_PATH * 2];
+    /* A failure is left to the deletion of the whole folder, which reports it. */
+    if (!package_path_is_symlink(package_dir) && nk_platform_dir_exists(package_dir) &&
+        package_join_path(path, sizeof(path), package_dir, "package.json") &&
+        !nk_platform_path_missing(path)) (void)nk_remove_utf8(path);
 }
 
 /* ---- The single exported file (#4212): format in docs/ANDROID_DEVELOPMENT.md, "The exported
@@ -7706,7 +7734,8 @@ static bool android_package_install(
     const char *disc_version, const char *iso_path, uint32_t player_abi_version,
     bool replace, char *reason, size_t reason_size
 ) {
-    const char *failure = "The Android package inbox or library disc is unavailable.";
+    const char *failure = "ANDROID_IMPORT_NO_BUILD: The Android package inbox or library disc is "
+                          "unavailable.";
     char disc[10], package_relative[32], identity_parent_relative[40], identity_relative[80];
     char target[NK_MAX_PATH * 2], target_identity[NK_MAX_PATH * 2];
     char packages[NK_MAX_PATH * 2], identity_parent[NK_MAX_PATH * 2];
@@ -7726,21 +7755,21 @@ static bool android_package_install(
         !nk_platform_dir_exists(source) || package_path_is_symlink(source) ||
         !package_path_is_within(inbox, source)) goto done;
     failure = replace ? NK_UI_STR(ADAPTER_REPLACE_NOTHING_INSTALLED)
-                      : "The Android package cannot be imported over an existing library package.";
+                      : "ANDROID_IMPORT_INSTALLED: The Android package cannot be imported over an "
+                        "existing library package.";
     if (!package_join_path(target, sizeof(target), user_data_root, package_relative) ||
         (replace ? !nk_platform_dir_exists(target) || package_path_is_symlink(target) ||
                        !package_path_is_within(user_data_root, target)
-                 : !nk_platform_path_missing(target))) goto done;
-    failure = "Could not create private staging for the Android package.";
+                 : !nk_title_manifest_no_package(user_data_root, disc))) goto done;
+    failure = "ANDROID_IMPORT_SAVE: Could not create private staging for the Android package.";
     if (!nk_platform_random_bytes(nonce, sizeof(nonce))) goto done;
     snprintf(leaf, sizeof(leaf), ".android-import-%02x%02x%02x%02x%02x%02x%02x%02x",
              (unsigned)nonce[0], (unsigned)nonce[1], (unsigned)nonce[2], (unsigned)nonce[3],
              (unsigned)nonce[4], (unsigned)nonce[5], (unsigned)nonce[6], (unsigned)nonce[7]);
-    failure = NK_UI_STR(ADAPTER_IMPORT_STAGING);
     if (!package_join_path(staging, sizeof(staging), user_data_root, leaf) ||
         !nk_platform_path_missing(staging) || !nk_platform_mkdir_p_private(staging)) goto done;
     created = true;
-    failure = NK_UI_STR(ADAPTER_IMPORT_COPY);
+    failure = "ANDROID_IMPORT_COPY: Could not stage the inbox package and its title input identity.";
     if (!package_join_path(staged_package, sizeof(staged_package), staging, package_relative) ||
         !package_join_path(staged_identity, sizeof(staged_identity), staging, identity_relative) ||
         !package_import_artifacts(source, staged_package) ||
@@ -7748,29 +7777,34 @@ static bool android_package_install(
     if (is_experimental) {
         char profile[48];
         snprintf(profile, sizeof(profile), "experimental/%s/profile.json", disc);
-        failure = NK_UI_STR(ADAPTER_IMPORT_PROFILE);
+        failure = "ANDROID_IMPORT_PROFILE: Could not stage the library disc's experimental profile.";
         if (!package_import_copy(user_data_root, staging, profile)) goto done;
     }
     NkRuntimePackageInfo info;
     char check_reason[1024];
     /* The title page's notice runs this same check on the inbox (#4498). */
-    if (package_import_check(staging, user_data_root, disc, title_id, is_experimental,
-            selected_executable, disc_version, iso_path, player_abi_version,
-            NK_SOURCE_MEDIA_FULL, &info, NULL, check_reason, sizeof(check_reason))
-        != PACKAGE_IMPORT_OK) {
+    PackageImportCheck check = package_import_check(
+        staging, user_data_root, disc, title_id, is_experimental, selected_executable, disc_version,
+        iso_path, player_abi_version, NK_SOURCE_MEDIA_FULL, &info, NULL, check_reason,
+        sizeof(check_reason));
+    if (check != PACKAGE_IMPORT_OK) {
         failure = NULL; /* The shared check supplied the exact reason. */
         if (reason && reason_size && replace)
             snprintf(reason, reason_size, NK_UI_STR(ADAPTER_REPLACE_CHECK_FAILED), check_reason);
         else if (reason && reason_size)
-            snprintf(reason, reason_size, "%s", check_reason);
+            snprintf(reason, reason_size, "%s: %s",
+                     check == PACKAGE_IMPORT_IDENTITY_CONFLICT ? "ANDROID_IMPORT_RECORD"
+                                                               : "ANDROID_IMPORT_UNUSABLE",
+                     check_reason);
         goto done;
     }
-    failure = NK_UI_STR(ADAPTER_IMPORT_IDENTITY);
+    failure = "ANDROID_IMPORT_SAVE: The inbox identity could not be installed.";
     if (!package_join_path(target_identity, sizeof(target_identity), user_data_root, identity_relative) ||
         !package_join_path(identity_parent, sizeof(identity_parent), user_data_root, identity_parent_relative) ||
         !package_import_install_identity(user_data_root, disc, staged_identity,
                                          target_identity, identity_parent)) goto done;
-    failure = replace ? NK_UI_STR(ADAPTER_REPLACE_KEPT) : NK_UI_STR(ADAPTER_IMPORT_INSTALL);
+    failure = replace ? NK_UI_STR(ADAPTER_REPLACE_KEPT)
+                      : "ANDROID_IMPORT_SAVE: The verified Android package could not be installed.";
     if (!package_join_path(packages, sizeof(packages), user_data_root, "packages") ||
         !nk_platform_mkdir_p_private(packages) || !package_path_is_within(user_data_root, packages) ||
         !nk_platform_sync_dir(user_data_root)) goto done;
@@ -7808,9 +7842,14 @@ static bool android_package_install(
         failure = NK_UI_STR(ADAPTER_REPLACE_UNCONFIRMED);
         if (android_replace_step_fails(ANDROID_REPLACE_SYNC) || !nk_platform_sync_dir(packages))
             goto done;
-    } else if (nk_rename_noreplace_utf8(staged_package, target) != 0 ||
-               !nk_platform_sync_dir(packages)) {
-        goto done;
+    } else {
+        /* What a stopped removal left moves into the staging folder, which goes whatever happens. */
+        char leftover[NK_MAX_PATH * 2];
+        if (package_dir_leftover(target) &&
+            (!package_join_path(leftover, sizeof(leftover), staging, "leftover") ||
+             nk_rename_noreplace_utf8(target, leftover) != 0)) goto done;
+        if (nk_rename_noreplace_utf8(staged_package, target) != 0 || !nk_platform_sync_dir(packages))
+            goto done;
     }
     /* The package is in place: a record that cannot be written only leaves the title page
        without it, which reads as before (#4942). */

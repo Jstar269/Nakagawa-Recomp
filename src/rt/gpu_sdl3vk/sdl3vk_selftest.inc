@@ -2789,6 +2789,24 @@ static int sdl3vk_touch_controls_selftest(void) {
                         on ? "On" : "Off", disc, seen, (unsigned)lx, (unsigned)ly);
             touch_test_finger(SDL_EVENT_FINGER_UP, screen, 15, cross_x, cross_y);
             (void)mbtn_test_sample(&lx, &ly);
+            /* The pause menu opens with buttons to tap after a finger, also after Android's Back,
+             * which no keyboard sent, and with keys after a key (#5924). */
+            TOUCH_CHECK(sdl3vk_last_input_touch() == 1, "a finger was not the last input");
+            pause_test_back(false);
+            (void)mbtn_test_sample(&lx, &ly);
+            (void)sdl3vk_take_pause_request();
+            TOUCH_CHECK(sdl3vk_last_input_touch() == 1, "Android's Back counted as a keyboard");
+            {
+                SDL_Event press;
+                SDL_zero(press);
+                press.type = SDL_EVENT_KEY_DOWN;
+                press.key.key = SDLK_F13;
+                press.key.scancode = SDL_SCANCODE_F13;
+                press.key.down = true;
+                SDL_PushEvent(&press);
+                (void)mbtn_test_sample(&lx, &ly);
+            }
+            TOUCH_CHECK(sdl3vk_last_input_touch() == 0, "a key press did not end touch input");
             if (!on) {
                 /* The mouse SDL makes of a finger stays out of mouse aiming with the pad Off
                  * too: Off stops the pad, it does not turn fingers into a mouse. Aiming is on

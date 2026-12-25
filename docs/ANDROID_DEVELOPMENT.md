@@ -688,8 +688,12 @@ adb push "<pc-data>/exports/android/<disc-id>/title-input-identities/<disc-id>" 
 Open the matching disc's title card. Choose **IMPORT AND PLAY** if it appears. It is offered only once the
 package check finishes, for a stock library disc without an installed package and with a completion manifest
 in the inbox. If the matching package is already ready, the button is **Play** instead; import does not replace
-an installed package, and **Replace and play** does that ([below](#import-a-pc-package-for-a-disc-in-the-library)). The launcher copies the listed files into private staging and checks them against the
-completion manifest and registered disc. If accepted, the launcher installs the package and attempts to start
+an installed package, and **Replace and play** does that ([below](#import-a-pc-package-for-a-disc-in-the-library)). A
+package folder without a `package.json` is not an installed package: **Remove from library** deletes that file first, so
+a removal that was stopped leaves such a folder, and Import takes its place. The launcher copies the listed files into private staging and checks them against the
+completion manifest and registered disc. A refusal says what happened and what to do next, one sentence for each
+`ANDROID_IMPORT_*` code ([list](FAILURE_CODES.md#host)); the code and the check's reason are in the details. If accepted,
+the launcher installs the package and attempts to start
 the game through the normal Play path. A different identity record already in the library is not replaced while a
 package of the disc is installed, or when `packages/` can't be read. One that no installed package needs any more is
 replaced, and **Remove from library** deletes the record after the disc's last package
@@ -710,8 +714,9 @@ not confirm" notice, which offers nothing.
   play** runs, judged only by the files its completion record lists, as Import copies only those. One
   shortcut: the page matches the disc image against digests it remembered for the image's unchanged file,
   where Replace reads the image again in full. An installed build that fails its own checks counts as
-  different only when its completion record lists other files; a damaged copy of the same build gets no
-  notice.
+  different only when its completion record lists other files.
+- **Some files of the installed build are missing or damaged, with Replace and play.** The inbox has the same
+  build, whole. An installed copy that passes its checks gets no notice.
 - **An older build this app already imported.** The inbox copy is the build **Import and play** installed
   before, and the installed build, which passes its own checks, has replaced it since, for example by a
   build made on the device ([#4900](https://github.com/Jstar269/nakagawa-recomp/issues/4900)). The copy
@@ -759,7 +764,9 @@ play** installs the new build. If the device does not confirm the finished swap,
 build is in place, and the game is not started. The button is not shown while a game runs or starts. If the
 app is killed between the two moves, the game has no installed build, the old one stays in the private staging
 folder, and the page offers **Import and play** again. Saves, the library entry, an experimental game's profile
-and the disc's identity record are untouched, and the inbox keeps its copy.
+and the disc's identity record are untouched, and the inbox keeps its copy. A refusal before
+the swap (no build in the inbox, or one that can't be copied or staged) has its own sentence, which says that the
+installed build was kept.
 
 A build on the device also needs a C compiler, GNU Make and CPython in the APK. Android lets an
 app run only the programs it ships in its native library folder, so those would ship there as

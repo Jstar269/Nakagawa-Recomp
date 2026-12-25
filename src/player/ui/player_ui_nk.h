@@ -475,6 +475,9 @@ static inline bool title_page_can_build_here(NkHostKind host) {
     return host != NK_HOST_ANDROID;
 }
 
+/* What the page says once a check has ended and Import and play is not offered: a build in the
+   inbox is then behind an installed one with files missing, or cannot be imported at all. */
+NkInboxCopy player_ui_inbox_answer(NkAndroidInboxComparison compared, NkInboxCopy copy);
 void player_ui_title_inbox(PlayerUiTitle *title, NkInboxCopy copy);
 
 /* A checked package that is missing, stale or incompatible. */
@@ -826,6 +829,7 @@ typedef enum {
     PLAYER_UI_SETTINGS_OPEN_PROBLEM_REPORT,  /* Settings > Problem report: lists the files */
     PLAYER_UI_SETTINGS_CREATE_REPORT,        /* write the bundle on this PC */
     PLAYER_UI_SETTINGS_OPEN_REPORT_FOLDER,
+    PLAYER_UI_SETTINGS_COPY_REPORT,          /* Android: the report's text on the clipboard */
     PLAYER_UI_SETTINGS_OPEN_DATA_FOLDER,     /* the folder holding the library, games and settings */
     PLAYER_UI_SETTINGS_OPEN_LOGS,            /* the folder holding the logs */
     PLAYER_UI_SETTINGS_CYCLE_BUILD_SPEED,    /* Background, Balanced, Fastest */
@@ -941,6 +945,7 @@ typedef struct {
 } PlayerUiEnhancedRow;
 
 #define PLAYER_UI_REPORT_LINES 24u   /* PLAYER_REPORT_MAX_FILES */
+#define PLAYER_UI_REPORT_LOG_LINES 8u   /* the log lines Android's page shows instead */
 
 /* Where the problem report is, in the order of player_state's PlayerReportPhase. */
 typedef enum {
@@ -1113,6 +1118,8 @@ typedef struct {
     const char *report_path;        /* the written ZIP */
     const char *report_command;     /* what to run by hand without Python */
     const char *report_message;     /* why it failed */
+    bool report_copied;             /* Android: report_lines are the newest log lines, and Copy
+                                       details has put the report on the clipboard */
     /* Online and developer options */
     bool online_news;
     /* The build can fetch the news (#5061); without it the Show news row shows only while stored
@@ -1753,6 +1760,7 @@ enum {
     PLAYER_UI_ID_SETTINGS_DOC_LICENSE = 0x45BEu,      /* notices: open bundled LICENSE (#4642) */
     PLAYER_UI_ID_SETTINGS_DOC_NOTICE = 0x45BFu,       /* notices: open bundled NOTICE.md */
     PLAYER_UI_ID_SETTINGS_DOC_CREDITS = 0x45C1u,      /* notices: open bundled CREDITS.md */
+    PLAYER_UI_ID_REPORT_COPY = 0x45D0u,               /* Problem report on Android: Copy details */
     PLAYER_UI_ID_CONTROLLER_BUTTON_BASE = 0x4600u,   /* + the control, 0-18 */
     PLAYER_UI_ID_CONTROLLER_DEADZONE_DOWN = 0x4621u,
     PLAYER_UI_ID_CONTROLLER_DEADZONE_UP = 0x4622u,
@@ -2310,6 +2318,9 @@ void player_ui_nk_hold_clock(PlayerUiNk *player, double now_s);
 /* True when the launcher draws this view. Every PlayerView is drawn by it: the
    shipped player has no other launcher. */
 bool player_ui_nk_draws_view(int view);
+/* The host the Settings pages are drawn for and their buttons act for: this one, or Android in a
+   regression run with NK_UI_TEST_ANDROID_HOST set. */
+NkHostKind player_ui_nk_host(void);
 /* True while the library's find box is open on the library: what the keyboard
    types goes into it, so the host's letter shortcuts and Backspace-as-Back wait. */
 bool player_ui_nk_find_open(const PlayerUiNk *player);

@@ -201,6 +201,9 @@ typedef struct {
     void *callback_ctx;
 } PlayerStageImportOptions;
 
+/* What an import says of a file over max_bytes, for a caller with its own words for that. */
+#define PLAYER_STAGE_IMPORT_TOO_LARGE "The picked file is larger than the supported import limit."
+
 /* Apply metadata before opening the stream. A raw display name is distinct
  * from a percent-encoded document ID. Size -1 means the provider omitted it. */
 bool player_stage_prepare_document(const char *uri, const char *display_name, int64_t provider_size,

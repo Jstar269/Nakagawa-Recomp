@@ -8925,6 +8925,36 @@ class NativePlayerUiTests(unittest.TestCase):
             self.assertEqual(request_urls(from_disk), [])
             self.assertEqual(from_disk["cheat_db_bytes"], contents)
 
+            # #5924: Android's picker gives a document's address, which no file call opens. Its
+            # bytes are imported and the private copy goes; one over the cheat reader's limit is
+            # refused as too big before it is copied. Failing before: "Couldn't read or save the
+            # file", whatever the document was.
+            with (folder / "huge.db").open("wb") as huge:
+                huge.truncate(64 * 1024 * 1024 + 1)
+            for name, installed, words in (
+                ("database.db", contents, "Cheats added for 1 game."),
+                ("huge.db", sentinel, "That file is too big for a cheat database."),
+                ("missing.db", sentinel, "Couldn't read or save the file."),
+            ):
+                with self.subTest(document=name):
+                    run = self.next_ui_run(
+                        "online-settings", open_page + (
+                            "PAD_DPAD_RIGHT", "PAD_SOUTH",
+                            f"PICK_FILE=content://com.example.documents/document/{name}",
+                            "WAIT_VIEW=cheat_db_confirm,5000", "WAIT_LAID_OUT=5000",
+                            "PAD_DPAD_UP", "PAD_SOUTH",
+                        ) + return_to_page,
+                        env_extra={**env, "NK_UI_TEST_CONTENT_DIR": str(folder)},
+                        cheat_db_seed=sentinel,
+                    )
+                    self.assertEqual(request_urls(run), [])
+                    self.assertEqual(run["cheat_db_bytes"], installed)
+                    self.assertIn(words, str(run["stdout"]))
+                    files = run["data_folder_files"]
+                    assert isinstance(files, list)
+                    copies = [str(entry) for entry in files if "cheat-file/" in str(entry)]
+                    self.assertTrue(all(entry.endswith("/.import.lock") for entry in copies), copies)
+
     def test_next_ui_cheat_database_says_what_happened(self) -> None:
         """#4755: the page says whether a database is installed before anything is pressed, a
         download whose cheats start enabled is installed with every one of them off and says how
@@ -10078,6 +10108,25 @@ class NativePlayerUiTests(unittest.TestCase):
         frames = run["frames"]
         assert isinstance(frames, list)
         self.assertEqual(frames[-1]["view"], "problem_report")
+
+    def test_android_settings_open_what_works_there(self) -> None:
+        """#5924: with the host set to Android, Settings' Third-party notices opens the notices, as
+        About does, and Problem report copies the log's newest lines without starting a report.
+        Failing before: the first opened an error card that says to reinstall Nakagawa where the
+        command-line tool is missing, the second started Python."""
+        env = {"NK_UI_TEST_ANDROID_HOST": "1"}
+        report = self.next_ui_run(
+            "problem-report", ("WAIT_LAID_OUT=5000", "KEY_RETURN", "WAIT_MS=200"), env_extra=env)
+        stdout = str(report["stdout"])
+        self.assertEqual([view for view, _ in self.screens(report)][-1], "problem_report")
+        self.assertRegex(stdout, r"copied_details clipboard=1 report=Nakagawa Recomp problem report \| "
+                                 r".*Latest log lines:")
+        steps, _ = self.problem_report_steps(stdout)
+        self.assertEqual({step["problem_report"] for step in steps} - {"0"}, set())
+        notices = self.next_ui_run(
+            "settings", ("WAIT_MS=100",) + self.TO_SETTINGS_BUTTONS +
+            ("KEY_RETURN", "WAIT_VIEW=prereq_about,5000", "WAIT_LAID_OUT=5000"), env_extra=env)
+        self.assertEqual([view for view, _ in self.screens(notices)][-1], "prereq_about")
 
     def test_problem_report_previews_under_a_non_ascii_data_folder(self) -> None:
         """Audit 2026-11-17: the report tool's answer file sits in the data folder, which on

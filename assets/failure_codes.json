@@ -1957,6 +1957,48 @@
         "player"
       ]
     },
+    "ANDROID_IMPORT_COPY": {
+      "stage": "host",
+      "in": [
+        "player"
+      ]
+    },
+    "ANDROID_IMPORT_INSTALLED": {
+      "stage": "host",
+      "in": [
+        "player"
+      ]
+    },
+    "ANDROID_IMPORT_NO_BUILD": {
+      "stage": "host",
+      "in": [
+        "player"
+      ]
+    },
+    "ANDROID_IMPORT_PROFILE": {
+      "stage": "host",
+      "in": [
+        "player"
+      ]
+    },
+    "ANDROID_IMPORT_RECORD": {
+      "stage": "host",
+      "in": [
+        "player"
+      ]
+    },
+    "ANDROID_IMPORT_SAVE": {
+      "stage": "host",
+      "in": [
+        "player"
+      ]
+    },
+    "ANDROID_IMPORT_UNUSABLE": {
+      "stage": "host",
+      "in": [
+        "player"
+      ]
+    },
     "ANDROID_APK_REQUIRED": {
       "stage": "host",
       "in": [

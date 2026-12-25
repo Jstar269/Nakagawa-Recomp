@@ -226,6 +226,11 @@ static const char *package_state_text(const PlayerUiTitleModel *model) {
     }
 }
 
+NkInboxCopy player_ui_inbox_answer(NkAndroidInboxComparison compared, NkInboxCopy copy) {
+    if (copy != NK_INBOX_READY) return copy;
+    return compared == NK_ANDROID_INBOX_NONE ? NK_INBOX_UNAVAILABLE : NK_INBOX_INSTALLED_INCOMPLETE;
+}
+
 /* Replace the generic transfer advice with the inbox diagnosis. Only
    player_ui_package_action decides whether the live check permits import. */
 void player_ui_title_inbox(PlayerUiTitle *title, NkInboxCopy copy) {
@@ -238,6 +243,9 @@ void player_ui_title_inbox(PlayerUiTitle *title, NkInboxCopy copy) {
     case NK_INBOX_MISSING_MANIFEST: title->library_status_detail = NK_UI_STR(TITLE_INBOX_MANIFEST); break;
     case NK_INBOX_UNAVAILABLE: title->library_status_detail = NK_UI_STR(TITLE_INBOX_UNAVAILABLE); break;
     case NK_INBOX_READY: title->library_status_detail = NK_UI_STR(TITLE_INBOX_READY); break;
+    case NK_INBOX_INSTALLED_INCOMPLETE:
+        title->library_status_detail = NK_UI_STR(TITLE_INBOX_INCOMPLETE);
+        break;
     }
 }
 
