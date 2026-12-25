@@ -336,9 +336,10 @@ typedef struct {
     int host_served;
     uint32_t gp;
     const SrModuleCode *code;
-    /* The kernel's record of a guest-placed module, filled from its ELF and the loader's
-     * relocated image when it was placed (sceKernelQueryModuleInfo). has_info is 0 for a
-     * module placed any other way, which then has no such record. */
+    /* The kernel's record of a module whose image the runtime loaded, guest-placed or at its
+     * fixed address, filled from its ELF and the loader's relocated image
+     * (sceKernelQueryModuleInfo). has_info is 0 when there is no image or its headers are
+     * incomplete; the start-thread fields hold what the image declares either way. */
     int has_info;
     SrMainModuleRecord info;
 } LoadedModule;
@@ -360,6 +361,8 @@ typedef struct {
     uint32_t alloc_uid;
     int started;
     const SrModuleCode *code;   /* translation bound at base (guest-placed images only) */
+    int has_info;               /* LoadedModule.has_info and .info of a fixed-address image */
+    SrMainModuleRecord info;
 } PrxImage;
 #define SR_VAR_EXPORT_MAX 1024u
 #define SR_VAR_LINK_MAX 4096u
@@ -1318,6 +1321,7 @@ void unload_prx_image(uint32_t base);
 int prx_image_bounds(uint32_t base, uint32_t *start_out, uint32_t *end_out);
 extern uint32_t s_psmfplayer_lib_version;
 int load_prx_image(const char *host_path, uint32_t base, const char *name);
+void module_info_from_image(LoadedModule *mod);
 int loadexec_module_file_matches_translation(const char *file);
 uint32_t load_module_by_guest_path(const char *path, uint32_t option);
 uint32_t h_ok(CpuState *s);

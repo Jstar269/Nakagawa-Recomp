@@ -3544,6 +3544,76 @@ static void test_loadexec_disc_program(void) {
     remove(program_path);
 }
 
+/* sceKernelLoadExec from a loaded module runs its module_stop first, and other threads run
+ * meanwhile. A module that unloads then moves the records behind it, so the call has to find its
+ * caller's record again (#5656).
+ * MUTANT: keep the record pointer across module_stop -- the caller stays STOPPING, and the module
+ *   behind it reads as stopped although it never started. */
+#define LOADEXEC_CALLER_BASE 0x09300000u
+static uint32_t s_loadexec_early_uid, s_loadexec_early_rc;
+static int s_loadexec_returned;
+
+static void loadexec_caller_stop(CpuState *s) {
+    s->r[4] = s_loadexec_early_uid;
+    s_loadexec_early_rc = sr_syscall(s, 0x2e0911aau);   /* sceKernelUnloadModule */
+    s->r[2] = 0u;
+}
+
+static void loadexec_caller_run(CpuState *s) {
+    s->r[4] = RT_PATH_ADDR;
+    s->r[5] = 0u;
+    s->r[31] = LOADEXEC_CALLER_BASE + RT_QUERY;
+    (void)sr_syscall(s, NID_SCE_KERNEL_LOAD_EXEC);
+    s_loadexec_returned = 1;
+}
+
+static void test_loadexec_finds_its_module_again(const char *alpha_guest) {
+    extern void sr_hle_test_partition_reset(void);
+    const uint32_t loaded_end = s_fixture_loaded_end;
+    SrLoadExecRequest request;
+    sr_hle_test_module_reset();
+    s_fixture_loaded_end = 0x08a00000u;   /* a main image in user RAM, as a game's is */
+    sr_hle_test_partition_reset();
+    sr_module_code_reset();
+    sr_module_code_register(&s_rt_alpha_code);
+    hle_test_setenv("SR_REAL_MODULE_START", "1");
+    s_loadexec_early_uid = sr_hle_test_register_module("nk_early.prx", 0u, 0u);
+    const uint32_t caller = sr_hle_test_register_module(
+        "nk_caller.prx", LOADEXEC_CALLER_BASE + RT_START, LOADEXEC_CALLER_BASE + RT_STOP);
+    const uint32_t later = sr_hle_test_register_module("nk_later.prx", 0u, 0u);
+    sr_test_register_guest_fn(LOADEXEC_CALLER_BASE + RT_START, rt_fixed_start);
+    sr_test_register_guest_fn(LOADEXEC_CALLER_BASE + RT_STOP, loadexec_caller_stop);
+    sr_test_register_guest_fn(LOADEXEC_CALLER_BASE + RT_QUERY, loadexec_caller_run);
+    expect(sr_hle_test_set_module_image(caller, LOADEXEC_CALLER_BASE,
+                                        LOADEXEC_CALLER_BASE + RT_MEM_SPAN, 0u) &&
+               rt_lifecycle(sr_hle_test_start_module, caller, 0u, 0u, 0u) == caller,
+           "LoadExec caller: the module that will call it starts");
+
+    s_loadexec_returned = 0;
+    s_loadexec_early_rc = UINT32_MAX;
+    title_hle_write_cstr(RT_PATH_ADDR, alpha_guest);
+    memset(s_cpu, 0, sizeof(*s_cpu));
+    sched_run(LOADEXEC_CALLER_BASE + RT_QUERY, 0u, 0u);
+    memset(&request, 0, sizeof(request));
+    expect(sr_hle_loadexec_take(&request) && !s_loadexec_returned && s_loadexec_early_rc == 0u,
+           "LoadExec caller: the request is queued after module_stop unloaded an earlier module");
+    sr_hle_loadexec_release(&request);
+    expect(sched_reset_for_loadexec(), "LoadExec caller: the scheduler retires the old threads");
+    expect(rt_lifecycle(sr_hle_test_stop_module, caller, 0u, 0u, 0u) ==
+               SCE_KERNEL_ERROR_ALREADY_STOPPED,
+           "LoadExec caller: the calling module is stopped");
+    expect(rt_lifecycle(sr_hle_test_stop_module, later, 0u, 0u, 0u) ==
+               SCE_KERNEL_ERROR_NOT_STARTED,
+           "LoadExec caller: the module recorded behind it keeps its own state");
+
+    hle_test_setenv("SR_REAL_MODULE_START", NULL);
+    sr_test_guest_fn_reset();
+    s_fixture_loaded_end = loaded_end;
+    sr_hle_test_module_reset();
+    sr_hle_test_partition_reset();
+    sr_module_code_reset();
+}
+
 static TCB *fixture_thread(uint32_t uid, int state, int priority);
 static int write_runtime_module_bytes(const char *path, const uint8_t *bytes, size_t size) {
     FILE *f = fopen(path, "wb");
@@ -4437,6 +4507,10 @@ static void test_runtime_placed_modules(void) {
     }
 
     test_runtime_placed_hle_shadow(alpha_guest, alpha_path);
+    expect(write_runtime_module_prx(alpha_path, 1u) &&
+               runtime_module_identity(alpha_path, &s_rt_alpha_code),
+           "LoadExec caller: the declared program is written");
+    test_loadexec_finds_its_module_again(alpha_guest);
     test_runtime_placed_start_thread_parameter(alpha_guest, alpha_path);
     test_runtime_placed_guest_owned_library();
     test_runtime_placed_guest_owned_mpeg();
@@ -4518,6 +4592,20 @@ static void test_guest_module_load_binding(void) {
     } else {
         expect(result != 0u && MEM_R32(base) == 0x285D00D1u,
                "runtime loads PRX bytes at exactly the manifest-declared address");
+        /* sceKernelLoadModule gives a fixed-address module the kernel's record too (#5656). */
+        const uint32_t info = 0x08906100u;
+        TCB *caller = fixture_thread(0x5154u, TH_RUNNING, 32);
+        const int saved_cur = s_cur;
+        caller->started = 1;
+        s_cur = (int)(caller - s_tcb);
+        MEM_W32(info, 96u);
+        memset(&cpu, 0, sizeof(cpu));
+        cpu.r[4] = result;
+        cpu.r[5] = info;
+        expect(sr_syscall(&cpu, 0x748cbed9u) == 0u && MEM_R32(info + 48u) == base &&
+                   memcmp(SR_HOST(info + 68u), "runtime", 8) == 0,
+               "QueryModuleInfo answers a module at its manifest-declared address");
+        s_cur = saved_cur;
     }
     remove(path);
 }
@@ -73635,11 +73723,11 @@ static void test_real_module_start_lifecycle(void) {
            "gate off: start of an unknown module id fails closed");
     memset(&cpu, 0, sizeof(cpu));
     cpu.r[4] = 0x9999u;
-    expect(sr_syscall(&cpu, 0xd1ff982au) == SCE_ERROR_MODULE_BAD_ID,
+    expect(sr_syscall(&cpu, 0xd1ff982au) == SCE_KERNEL_ERROR_UNKNOWN_MODULE,
            "gate off: stop of an unknown module id fails closed");
     memset(&cpu, 0, sizeof(cpu));
     cpu.r[4] = 0x9999u;
-    expect(sr_syscall(&cpu, 0x2e0911aau) == SCE_ERROR_MODULE_BAD_ID,
+    expect(sr_syscall(&cpu, 0x2e0911aau) == SCE_KERNEL_ERROR_UNKNOWN_MODULE,
            "gate off: unload of an unknown module id fails closed");
 
     MEM_W32(SYNTH_MOD_STATUS_ADDR, 0xdeadbeefu);
@@ -73681,10 +73769,10 @@ static void test_real_module_start_lifecycle(void) {
     cpu.r[4] = 0x9999u;
     expect(sr_syscall(&cpu, 0x50f0c1ecu) == SCE_ERROR_MODULE_BAD_ID,
            "gate on: start unknown module returns SCE_ERROR_MODULE_BAD_ID");
-    expect(sr_syscall(&cpu, 0xd1ff982au) == SCE_ERROR_MODULE_BAD_ID,
-           "gate on: stop unknown module returns SCE_ERROR_MODULE_BAD_ID");
-    expect(sr_syscall(&cpu, 0x2e0911aau) == SCE_ERROR_MODULE_BAD_ID,
-           "gate on: unload unknown module returns SCE_ERROR_MODULE_BAD_ID");
+    expect(sr_syscall(&cpu, 0xd1ff982au) == SCE_KERNEL_ERROR_UNKNOWN_MODULE,
+           "gate on: stop unknown module returns SCE_KERNEL_ERROR_UNKNOWN_MODULE");
+    expect(sr_syscall(&cpu, 0x2e0911aau) == SCE_KERNEL_ERROR_UNKNOWN_MODULE,
+           "gate on: unload unknown module returns SCE_KERNEL_ERROR_UNKNOWN_MODULE");
 
     /* Register module and start it */
     uint32_t uid_on = sr_hle_test_register_module("gate_on.prx", SYNTH_MOD_START, SYNTH_MOD_STOP);
@@ -73787,13 +73875,21 @@ static void test_real_module_start_lifecycle(void) {
     ret = sr_syscall(&cpu, 0x2e0911aau);
     expect(ret == 0, "gate on: sceKernelUnloadModule returns 0 after module is stopped");
 
-    /* Unload again -> bad id */
-    expect(sr_syscall(&cpu, 0x2e0911aau) == SCE_ERROR_MODULE_BAD_ID,
-           "gate on: unload already-unloaded module returns SCE_ERROR_MODULE_BAD_ID");
+    /* A module that is gone: pspautotests tests/modules/startresult/startresult.expected
+     * (recorded on a PSP) answers a stop and an unload of it with 0x8002012e and leaves the stop's
+     * status word alone. It has no start of such a module.
+     * MUTANT: answer the utility error 0x80111101 from either call -- its check fails. */
+    expect(sr_syscall(&cpu, 0x2e0911aau) == SCE_KERNEL_ERROR_UNKNOWN_MODULE,
+           "gate on: unload already-unloaded module returns SCE_KERNEL_ERROR_UNKNOWN_MODULE");
     expect(sr_syscall(&cpu, 0x50f0c1ecu) == SCE_ERROR_MODULE_BAD_ID,
            "gate on: start unloaded module returns SCE_ERROR_MODULE_BAD_ID");
-    expect(sr_syscall(&cpu, 0xd1ff982au) == SCE_ERROR_MODULE_BAD_ID,
-           "gate on: stop unloaded module returns SCE_ERROR_MODULE_BAD_ID");
+    expect(sr_syscall(&cpu, 0xd1ff982au) == SCE_KERNEL_ERROR_UNKNOWN_MODULE,
+           "gate on: stop unloaded module returns SCE_KERNEL_ERROR_UNKNOWN_MODULE");
+    MEM_W32(SYNTH_MOD_STATUS_ADDR, 0x12345678u);
+    cpu.r[7] = SYNTH_MOD_STATUS_ADDR;
+    expect(sr_syscall(&cpu, 0xd1ff982au) == SCE_KERNEL_ERROR_UNKNOWN_MODULE &&
+               MEM_R32(SYNTH_MOD_STATUS_ADDR) == 0x12345678u,
+           "gate on: stop unloaded module writes no status");
 
     /* -------------------------------------------------------------------------
      * Phase 3: Untranslated module entry point
@@ -74700,11 +74796,11 @@ static void test_late_prx_unload_reload_lifecycle(void) {
     /* Unload is a one-shot transition: the reclaimed uid no longer resolves. */
     memset(&cpu, 0, sizeof(cpu));
     cpu.r[4] = uid_a;
-    expect(sr_syscall(&cpu, 0x2e0911aau) == SCE_ERROR_MODULE_BAD_ID,
+    expect(sr_syscall(&cpu, 0x2e0911aau) == SCE_KERNEL_ERROR_UNKNOWN_MODULE,
            "lifecycle: double unload fails closed on an unknown module id");
     memset(&cpu, 0, sizeof(cpu));
     cpu.r[4] = uid_a;
-    expect(sr_syscall(&cpu, 0xd1ff982au) == SCE_ERROR_MODULE_BAD_ID,
+    expect(sr_syscall(&cpu, 0xd1ff982au) == SCE_KERNEL_ERROR_UNKNOWN_MODULE,
            "lifecycle: stop after unload fails closed on an unknown module id");
 
     /* Exact reservation retired: A's range is free again, B's is still held. The probe
@@ -75120,6 +75216,100 @@ static void test_late_prx_duplicate_base_last_reference(void) {
            "duplicate-base: the shared export is no longer authorized");
     expect(sr_hle_test_module_count() == 0u,
            "duplicate-base: both handles' records are reclaimed");
+
+    remove(path);
+    hle_test_setenv("SR_REAL_MODULE_START", "0");
+    sr_test_guest_fn_reset();
+    sr_hle_test_module_reset();
+}
+
+/* A module the manifest places at a fixed address (#5656): its image declares the start thread
+ * and carries the module info, so the start runs on the declared thread and
+ * sceKernelQueryModuleInfo answers the kernel's record, both as for a guest-placed module (uOFW
+ * src/kd/modulemgr/modulemgr.c, _PrologueModule and _ProcessModuleExportEnt, and queryModule.c).
+ * MUTANT: skip module_start_param_read in load_prx_image -- the thread gets priority 0x20 and a
+ *   0x40000 stack, and the declaration outside the image loads. MUTANT: skip
+ *   module_info_from_image -- the thread and both queries fail. */
+static uint32_t fixed_module_query(uint32_t uid, uint32_t buf) {
+    CpuState cpu;
+    memset(SR_HOST(buf), 0xa5, 96u);
+    MEM_W32(buf, 96u);
+    memset(&cpu, 0, sizeof(cpu));
+    cpu.r[4] = uid;
+    cpu.r[5] = buf;
+    return sr_syscall(&cpu, 0x748cbed9u);   /* sceKernelQueryModuleInfo */
+}
+
+static void test_fixed_module_start_thread_and_info(void) {
+    const char *path = HLE_BUILD_ROOT "/hle_fixed_declared.prx";
+    const uint32_t base = LIFECYCLE_MOD_A_BASE, buf = 0x09200000u;
+    const RtStartParam declared = {RT_START_PARAM_WORD, 0x28u, 0x8000u, 0x00004000u};
+    const RtStartParam outside = {RT_MEM_SPAN, 0x28u, 0x8000u, 0x00004000u};
+    CpuState cpu;
+
+    reset_fixture();
+    sr_hle_init();
+    sr_test_guest_fn_reset();
+    sr_hle_test_module_reset();
+    hle_test_setenv("SR_REAL_MODULE_START", "1");
+    (void)volatile_mem_current_thread(0x5153u, 32);   /* a thread is calling */
+
+    expect(write_runtime_module_prx_full(path, 1u, 1, RT_EXPORT_NID, "rtfixed", 0u, "RtFixedLib",
+                                         &declared),
+           "fixed module: the image declares a module_start_thread_parameter");
+    const uint32_t first = sr_hle_test_load_prx_image(path, base, LIFECYCLE_EXPORT_A,
+                                                      LIFECYCLE_PATCH_OFF_A_1);
+    const uint32_t second = sr_hle_test_load_prx_image(path, base, LIFECYCLE_EXPORT_A,
+                                                       LIFECYCLE_PATCH_OFF_A_1);
+    expect(first != 0u && second != 0u && first != second && sr_hle_test_image_count() == 1u,
+           "fixed module: two handles name the one image");
+    expect(fixed_module_query(first, buf) == 0u && MEM_R8(buf + 4u) == 1u &&
+               MEM_R32(buf + 8u) == base && MEM_R32(buf + 24u) == RT_MEM_SPAN &&
+               MEM_R32(buf + 40u) == base + RT_START && MEM_R32(buf + 44u) == base + RT_GP_LINK &&
+               MEM_R32(buf + 48u) == base && MEM_R32(buf + 52u) == RT_FILE_SPAN &&
+               MEM_R32(buf + 56u) == 0u && MEM_R32(buf + 60u) == RT_MEM_SPAN - RT_FILE_SPAN &&
+               memcmp(SR_HOST(buf + 68u), "rtfixed", 8) == 0,
+           "fixed module: QueryModuleInfo answers the image's segments, $gp, sizes and name");
+    expect(fixed_module_query(second, buf) == 0u && MEM_R32(buf + 48u) == base &&
+               memcmp(SR_HOST(buf + 68u), "rtfixed", 8) == 0,
+           "fixed module: a second handle to the resident image has the same record");
+
+    sr_test_register_guest_fn(base + LIFECYCLE_START_OFF, rt_param_start);
+    sr_test_register_guest_fn(base + LIFECYCLE_STOP_OFF, lifecycle_stop_fn);
+    s_rt_param_start_calls = 0u;
+    s_rt_param_start_info_rc = -1;
+    memset(&cpu, 0, sizeof(cpu));
+    cpu.r[4] = first;
+    expect(sr_syscall(&cpu, 0x50f0c1ecu) == first && s_rt_param_start_calls == 1u &&
+               rt_param_thread_is(0x28u, 0x8000u, 0x80004000u),
+           "fixed module: module_start runs at the declared priority, stack size and attribute");
+    memset(&cpu, 0, sizeof(cpu));
+    cpu.r[4] = first;
+    expect(sr_syscall(&cpu, 0xd1ff982au) == 0u, "fixed module: the started handle stops");
+    memset(&cpu, 0, sizeof(cpu));
+    cpu.r[4] = first;
+    expect(sr_syscall(&cpu, 0x2e0911aau) == 0u, "fixed module: the stopped handle unloads");
+    memset(&cpu, 0, sizeof(cpu));
+    cpu.r[4] = second;
+    expect(sr_syscall(&cpu, 0x2e0911aau) == 0u && sr_hle_test_image_count() == 0u,
+           "fixed module: the last handle unloads the image");
+
+    expect(write_runtime_module_prx_full(path, 1u, 1, RT_EXPORT_NID, "rtfixed", 0u, "RtFixedLib",
+                                         &outside),
+           "fixed module: the image declares its start thread outside itself");
+    rt_capture_begin();
+    const uint32_t refused = sr_hle_test_load_prx_image(path, base, LIFECYCLE_EXPORT_A,
+                                                        LIFECYCLE_PATCH_OFF_A_1);
+    const char *out = rt_capture_end();
+    expect(refused == 0u && sr_hle_test_image_count() == 0u && sr_hle_test_module_count() == 0u &&
+               strstr(out, "GUEST_MODULE_BOUNDARY: guest-module-start-thread-parameter-refused "
+                           "module=lifecycle") != NULL,
+           "fixed module: a declaration outside the image refuses the load by name");
+    const uint32_t freed = sr_alloc_block_at(base, RT_MEM_SPAN, "probe-fixed");
+    expect(freed != 0xFFFFFFFFu, "fixed module: the refused load gives its memory back");
+    memset(&cpu, 0, sizeof(cpu));
+    cpu.r[4] = freed;
+    (void)sr_syscall(&cpu, 0xb6d61d02u);   /* sceKernelFreePartitionMemory */
 
     remove(path);
     hle_test_setenv("SR_REAL_MODULE_START", "0");
@@ -88075,6 +88265,7 @@ static int hle_selftest_main(int argc, char **argv) {
     test_module_without_entry_runs_no_code();
     test_host_skipped_start_stop_unload_reload();
     test_late_prx_duplicate_base_last_reference();
+    test_fixed_module_start_thread_and_info();
     test_volatile_mem_unlock_states();
     test_volatile_mem_lock_blocks_and_hands_off();
     test_volatile_mem_lock_departures_and_type();

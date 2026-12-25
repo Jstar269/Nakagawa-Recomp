@@ -150,8 +150,7 @@ ahead of time without a load address and laid out only when the game loads it
 
 Remaining work on this path: module entry return values have no broader start-state
 policy beyond the status output (uOFW stops and unloads a module whose `module_start`
-does not return 0; that case is not measured), a fixed-address module's declared
-`module_start_thread_parameter` is not read, one translation binds one live
+does not return 0; that case is not measured), one translation binds one live
 image, fixed `PSP_SMEM_Addr` module placement is not modelled, and the runtime's
 thread stacks and nested-call frames occupy a fixed region near
 the top of user memory instead of partition blocks, so the allocator neither

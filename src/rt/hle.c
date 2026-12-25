@@ -2719,9 +2719,8 @@ LoadedModule *find_loaded_module(uint32_t uid) {
 }
 
 /* Reclaim the record of a module that has been unloaded. The uid stops resolving, so a
- * later start/stop/unload of it fails closed on SCE_ERROR_MODULE_BAD_ID exactly as the
- * kernel rejects an id it no longer knows, and the fixed table does not fill up with
- * the tombstones of modules that are long gone (#280). */
+ * later start/stop/unload of it fails closed as an id the kernel no longer knows, and the
+ * fixed table does not fill up with the tombstones of modules that are long gone (#280). */
 void retire_loaded_module(LoadedModule *mod) {
     for (int i = 0; i < s_nloaded_modules; i++) {
         if (&s_loaded_modules[i] != mod || !mod->in_use) continue;
@@ -2886,10 +2885,10 @@ extern int sr_callback_find_in_table(uint32_t uid);
  * interrupt context, then a 96-byte user buffer, then (compiled SDK 2.80 or later) a size of
  * 64 (SceKernelModuleInfoV1) or 96 (SceKernelModuleInfo), then the module. The first 64 bytes
  * are always written; attribute (privilege bits cleared), version and name only for size 96.
- * The main module answers from its generated record, and a module the runtime placed itself
- * from the record taken when it was placed. Any other loaded module's record holds no segment
- * table, text/data/bss sizes, attribute, version or name, so it is refused by name rather than
- * answered with partial values; so is a main module built without a record. */
+ * The main module answers from its generated record, and a module whose image the runtime loaded,
+ * wherever it was placed, from the record taken then. Any other loaded module's record holds no
+ * segment table, text/data/bss sizes, attribute, version or name, so it is refused by name rather
+ * than answered with partial values; so is a main module built without a record. */
 
 /* True when a live module record other than `mod` still depends on the same PRX image.
  * Two handles can name one base: a second load of an already-resident base reuses that
@@ -3779,6 +3778,7 @@ uint32_t sr_hle_test_load_prx_image(const char *host_path, uint32_t base,
     mod->module_stop = base + 0x78;    /* module_stop address the fixture declares */
     mod->image_base = s_last_prx_base;
     (void)prx_image_bounds(mod->image_base, NULL, &mod->image_end);
+    module_info_from_image(mod);
     mod->state = MODULE_STATE_LOADED;
     return uid;
 }
