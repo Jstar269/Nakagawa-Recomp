@@ -774,6 +774,7 @@ NkUiTextBackend nk_ui_text_fixed(void);
 #define NK_UI_EN_REMOVE_SAVES_REST_DONE_FORMAT "Nakagawa closed while it was removing %s. Its saves are now deleted, and their backup is on the game's Saves page."
 #define NK_UI_EN_REMOVE_SAVES_REST_DONE_NO_BACKUP_FORMAT "Nakagawa closed while it was removing %s. Its saves are now deleted, and there is no backup."
 #define NK_UI_EN_REMOVE_SAVES_REST_LEFT_FORMAT "Nakagawa closed while it was removing %s. Some of its saves were not deleted. They are in %s."
+#define NK_UI_EN_REMOVE_SAVES_REST_UNREAD_FORMAT "Nakagawa closed while it was removing a game and can't tell whether some of its saves are left. Nothing more was deleted. Check %s."
 #define NK_UI_EN_REMOVE_SAVES_STICK_DONE_FORMAT "%s was removed from your library."
 #define NK_UI_EN_REMOVE_SAVES_STICK_SHARED_ONE "1 save stayed on the shared Memory Stick because another game uses it."
 #define NK_UI_EN_REMOVE_SAVES_STICK_SHARED_FORMAT "%lu saves stayed on the shared Memory Stick because other games use them."

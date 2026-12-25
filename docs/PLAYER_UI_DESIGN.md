@@ -655,9 +655,9 @@ file in it open or the drive has no room even for the rename, nothing is removed
 themselves go last, together or not at all. One opened since the try sends them all back: they and the game stay, and
 the card says that what Nakagawa made for the game is already deleted. When Nakagawa or the PC stops while a save is on
 its way, the next start puts it back. When it stops while they are deleted, the next start deletes the rest, only
-those the removal named and only with the backup it made still there, and the library says once that they are deleted
-and that the backup is on the Saves page, or that there is none (#6038). With anything unclear it deletes nothing and
-names the folder. The game stays in the library either way. If a
+those the removal named and only with the backup it made still there and whole, and the library says once that they are
+deleted and that the backup is on the Saves page, or that there is none (#6038). With anything unclear, another image
+with the same disc ID included, it deletes nothing and names the folder, or the saves folder when it can't tell which. The game stays in the library either way. If a
 save can't go back, or can't be deleted once it is aside, the error card names the folder it is in (the first six,
 or fewer when their paths are very long, then "and *N* more"; the developer log has them all), and no later removal deletes that folder. A backup that finds the saves gone since the removal looked at them stops it too, and
 nothing is removed (#4946). A game with nothing

@@ -2242,6 +2242,10 @@ void player_saves_test_fail_swap_finish(bool fails);
 /* As if Nakagawa stopped at the nth rename: it and every later one fail, and the record of the
  * saves on their way stays. 0 ends it. */
 void player_saves_test_stop_at_rename(unsigned nth);
+/* The nth rename from now, and every delete while set, is carried out and reports an error, as a
+ * network drive can. 0 and false turn them off. */
+void player_saves_test_lie_at_rename(unsigned nth);
+void player_saves_test_lie_at_removes(bool lies);
 /* As if Nakagawa stopped at the nth delete of a save moved aside: it and every later one fail, and
  * the record stays. 0 ends it. */
 void player_saves_test_stop_at_remove(unsigned nth);
