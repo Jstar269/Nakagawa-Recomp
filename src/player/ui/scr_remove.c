@@ -18,8 +18,9 @@
 #include <math.h>
 #include <stdio.h>
 
-/* English retains the existing control. A translated choice that needs more
-   room grows vertically and keeps its original action and focus ID. */
+/* A choice that fits is the ordinary control. One wider than the card, as at a larger text
+   size, breaks across lines and grows down, clear of the card's scroll bar, and keeps its
+   action and focus ID. */
 static bool remove_choice_button(NkUi *ui, NkUiId id, const char *label, float width) {
     NkUiLayout layout;
     NkUiStyle style;
@@ -27,7 +28,7 @@ static bool remove_choice_button(NkUi *ui, NkUiId id, const char *label, float w
     NkUiTextStyle text = nk_ui_type(nk_ui_button_role(0u), nk_ui_button_text_rgba(ui, 0u));
     bool focused;
     float min_height;
-    if (!NK_UI_ALTERNATE_CATALOG || nk_ui_button_width(ui, label, 0u) <= width) {
+    if (nk_ui_button_width(ui, label, 0u) <= width) {
         return nk_ui_button(ui, id, label, 0u);
     }
     nk_ui_button_configuration(ui, 0u, &layout, &style);
