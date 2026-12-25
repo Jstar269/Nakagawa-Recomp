@@ -12798,6 +12798,28 @@ static void player_saves_zip_error(char *error, size_t error_size, const char *l
     }
 }
 
+/* What a backup says when a path it needs is over the system's limit (#6040). The path comes last,
+   where a card that is too small for all of it cuts. */
+static void player_saves_too_long(char *error, size_t error_size, const char *path) {
+    player_saves_error(error, error_size, "The path to Nakagawa's data folder is too long for %s, so "
+                       "the saves could not be backed up. Move that folder to a shorter path, then "
+                       "try again. The file or folder: %s",
+                       nk_platform_host_kind() == NK_HOST_WINDOWS ? "Windows" : "this system", path);
+}
+
+/* Whether a backup of `folder` failed because this path in it ("" for the folder itself) is over
+   that limit; then the error says so. A folder is listed through a name in it, which has to fit. */
+static bool player_saves_path_too_long(const char *folder, const char *entry, char *error,
+                                       size_t error_size) {
+    char path[NK_MAX_PATH * 2];
+    int n = snprintf(path, sizeof(path), "%s%s%s", folder, entry[0] ? "/" : "", entry);
+    if (n <= 0 || (size_t)n + 2u >= sizeof(path)) return false;
+    if (nk_platform_dir_exists(path)) memcpy(path + n, "/*", 3u);
+    if (!nk_platform_path_exceeds_limit(path, false)) return false;
+    player_saves_too_long(error, error_size, entry[0] ? entry : folder);
+    return true;
+}
+
 /* Count save and archive moves separately from publishing the recovery marker. */
 #if defined(NK_SAVES_TEST_SEAMS)
 static unsigned s_saves_rename_calls;
@@ -13209,14 +13231,23 @@ static PlayerSavesResult player_saves_zip_into(PlayerApp *app, const GameRecord 
     size_t entries = 0;
     uint64_t bytes = 0;
     if (out_path && out_size) out_path[0] = '\0';
-    if (!nk_platform_dir_exists(folder) ||
-        (paths ? path_count == 0u : !player_saves_folder_has_entries(folder))) {
+    if (nk_platform_path_missing(folder)) return PLAYER_SAVES_NOTHING;
+    if (!nk_platform_dir_exists(folder)) {
+        /* It is there, so what the caller deletes next may be in it: that is no empty folder. */
+        if (!player_saves_path_too_long(folder, "", error, error_size))
+            player_saves_error(error, error_size, "The save folder %s could not be read.", folder);
+        return PLAYER_SAVES_FAILED;
+    }
+    if (paths ? path_count == 0u : !player_saves_folder_has_entries(folder)) {
         return PLAYER_SAVES_NOTHING;
     }
     if (!player_app_save_backup_folder(game, backups, sizeof(backups)) ||
         !nk_platform_mkdir_p_private(backups)) {
-        player_saves_error(error, error_size, "The backup folder %s could not be made.",
-                           backups[0] ? backups : "for this game");
+        if (backups[0] && nk_platform_path_exceeds_limit(backups, true))
+            player_saves_too_long(error, error_size, backups);
+        else
+            player_saves_error(error, error_size, "The backup folder %s could not be made.",
+                               backups[0] ? backups : "for this game");
         return PLAYER_SAVES_FAILED;
     }
     snprintf(base, sizeof(base), "%s%c%s-saves-%s%s", backups, nk_platform_path_separator(),
@@ -13234,13 +13265,18 @@ static PlayerSavesResult player_saves_zip_into(PlayerApp *app, const GameRecord 
     } else {
         snprintf(part, sizeof(part), "%s.part", path);
     }
+    if (nk_platform_path_exceeds_limit(part, false)) {
+        player_saves_too_long(error, error_size, part);
+        return PLAYER_SAVES_FAILED;
+    }
     (void)nk_remove_utf8(part);
     player_saves_dos_time(stamp, &dos_date, &dos_time);
     status = paths ? nk_zip_write_paths(folder, paths, path_count, part, dos_date, dos_time,
                                         &entries, &bytes, &zerr)
                    : nk_zip_write_folder(folder, part, dos_date, dos_time, &entries, &bytes, &zerr);
     if (status != NK_ZIP_OK) {
-        player_saves_zip_error(error, error_size, "The saves could not be backed up.", &zerr);
+        if (!player_saves_path_too_long(folder, zerr.entry, error, error_size))
+            player_saves_zip_error(error, error_size, "The saves could not be backed up.", &zerr);
         player_dev_log_add(app, "saves", "backup of %s refused: %s %s", folder,
                            nk_zip_status_code(status), zerr.entry);
         return PLAYER_SAVES_FAILED;

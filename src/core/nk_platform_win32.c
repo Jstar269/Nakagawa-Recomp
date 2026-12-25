@@ -147,13 +147,21 @@ bool nk_platform_dir_usable(const char *path) {
     return nk_platform_dir_exists(path);
 }
 
+static bool path_over_limit(const WCHAR *path, WCHAR **extended);
+
 bool nk_platform_path_missing(const char *path) {
     if (!path || !*path) return false;
     WCHAR wpath[32768];
     if (!utf8_to_wide(path, wpath, sizeof(wpath) / sizeof(WCHAR))) return false;
     if (GetFileAttributesW(wpath) != INVALID_FILE_ATTRIBUTES) return false;
     DWORD error = GetLastError();
-    return error == ERROR_FILE_NOT_FOUND || error == ERROR_PATH_NOT_FOUND;
+    if (error != ERROR_FILE_NOT_FOUND && error != ERROR_PATH_NOT_FOUND) return false;
+    WCHAR *extended;
+    if (!path_over_limit(wpath, &extended)) return true;
+    const bool there = !extended || GetFileAttributesW(extended) != INVALID_FILE_ATTRIBUTES;
+    error = GetLastError();
+    free(extended);
+    return !there && (error == ERROR_FILE_NOT_FOUND || error == ERROR_PATH_NOT_FOUND);
 }
 
 bool nk_platform_available_disk_bytes(const char *path, uint64_t *available) {
@@ -231,6 +239,28 @@ static bool tree_path_extend(TreePath *tree) {
     return true;
 }
 
+/* Windows says "path not found" for a path over its 260-character limit, also when it is there.
+   What asks whether something is gone, and may then delete what is around it, asks again in the
+   extended form, which has no limit (#6040). True for such a path, with that form for the caller
+   to free, or NULL when it could not be made: then nothing is known. */
+static bool path_over_limit(const WCHAR *path, WCHAR **extended) {
+    TreePath tree;
+    *extended = NULL;
+    if (wcsncmp(path, L"\\\\?\\", 4) == 0 || GetFullPathNameW(path, 0, NULL, NULL) <= MAX_PATH)
+        return false;
+    tree.path = (WCHAR *)malloc(TREE_PATH_CAP * sizeof(WCHAR));
+    tree.length = wcslen(path);
+    if (tree.path && tree.length < TREE_PATH_CAP) {
+        memcpy(tree.path, path, (tree.length + 1u) * sizeof(WCHAR));
+        if (tree_path_extend(&tree)) {
+            *extended = tree.path;
+            return true;
+        }
+    }
+    free(tree.path);
+    return true;
+}
+
 static bool tree_name_is_dot(const WCHAR *name) {
     return wcscmp(name, L".") == 0 || wcscmp(name, L"..") == 0;
 }
@@ -269,7 +299,13 @@ static NkEntryKind inspect_entry_wide(const WCHAR *path, uint64_t *size) {
 NkEntryKind nk_platform_inspect_entry(const char *path, uint64_t *size) {
     WCHAR wide[32768];
     if (!path || !*path || !size || !utf8_to_wide(path, wide, 32768)) return NK_ENTRY_UNKNOWN;
-    return inspect_entry_wide(wide, size);
+    NkEntryKind kind = inspect_entry_wide(wide, size);
+    WCHAR *extended;
+    if (kind == NK_ENTRY_MISSING && path_over_limit(wide, &extended)) {
+        kind = extended ? inspect_entry_wide(extended, size) : NK_ENTRY_UNKNOWN;
+        free(extended);
+    }
+    return kind;
 }
 
 /* Opening for attributes alone follows a junction or link to what it names and reads no
@@ -277,10 +313,14 @@ NkEntryKind nk_platform_inspect_entry(const char *path, uint64_t *size) {
 NkEntryKind nk_platform_inspect_target(const char *path, uint64_t *size) {
     WCHAR wide[32768];
     if (!path || !*path || !size || !utf8_to_wide(path, wide, 32768)) return NK_ENTRY_UNKNOWN;
-    HANDLE handle = CreateFileW(wide, FILE_READ_ATTRIBUTES,
+    WCHAR *extended;
+    if (path_over_limit(wide, &extended) && !extended) return NK_ENTRY_UNKNOWN;
+    HANDLE handle = CreateFileW(extended ? extended : wide, FILE_READ_ATTRIBUTES,
                                 FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, NULL,
                                 OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS, NULL);
-    if (handle == INVALID_HANDLE_VALUE) return inspect_error_kind(GetLastError());
+    const DWORD error = GetLastError();
+    free(extended);
+    if (handle == INVALID_HANDLE_VALUE) return inspect_error_kind(error);
     BY_HANDLE_FILE_INFORMATION info;
     BOOL ok = GetFileInformationByHandle(handle, &info);
     CloseHandle(handle);

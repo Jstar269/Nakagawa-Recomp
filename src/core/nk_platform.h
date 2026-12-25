@@ -95,7 +95,9 @@ bool nk_platform_dir_usable(const char *path);
 /* True only when the OS says the name does not exist: ENOENT or ENOTDIR on POSIX, and
  * ERROR_FILE_NOT_FOUND or ERROR_PATH_NOT_FOUND on Win32. Any other failure (access denied, an
  * unreadable parent) is not missing, so a caller about to delete a name must not take it for
- * gone. An entry of any kind, a directory included, is not missing. */
+ * gone. An entry of any kind, a directory included, is not missing. Win32 gives the same two
+ * errors for a path over MAX_PATH that is there, so such a path is asked for in the extended
+ * form (#6040): not missing, though the plain file calls can't open it. */
 bool nk_platform_path_missing(const char *path);
 /* Inspect the final component without following links or junctions. Callers
  * checking a relative path must inspect its parents first. MISSING is the
