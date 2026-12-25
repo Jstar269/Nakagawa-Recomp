@@ -21414,6 +21414,199 @@ static void test_homebrew_package_becomes_a_private_disc(void) {
     assert(test_remove_tree(base));
 }
 
+/* One homebrew program picked from `source` as `title`: its import, and its entry for the library. */
+typedef struct {
+    NkGameEntry entry;
+    char beside[NK_MAX_PATH];   /* the import's path without .iso */
+} UnreadImport;
+
+static void unread_import_make(UnreadImport *made, const char *source, const char *title,
+                               const uint8_t *program) {
+    char path[NK_MAX_PATH * 3], code[64], message[512];
+    PlayerPsnPackage package;
+    PlayerPsnConvertCallbacks hooks = { NULL, psn_test_never, NULL };
+    size_t pbp_len = 0;
+    uint8_t *pbp = homebrew_pbp(title, program, 88u, NULL, 0, &pbp_len);
+    assert(nk_platform_mkdir_p(source));
+    stick_test_path(path, sizeof(path), source, "EBOOT.PBP");
+    write_binary_file(path, pbp, pbp_len);
+    free(pbp);
+    assert(player_psn_package_inspect(path, &package, code, sizeof(code), message,
+                                      sizeof(message)));
+    assert(package.homebrew && !package.iso_ready);
+    assert(player_psn_package_convert(&package, &hooks, code, sizeof(code), message,
+                                      sizeof(message)));
+    seed_entry(&made->entry, package.disc_id, title);
+    snprintf(made->entry.iso_path, sizeof(made->entry.iso_path), "%s", package.iso_path);
+    snprintf(made->beside, sizeof(made->beside), "%.*s", (int)strlen(package.iso_path) - 4,
+             package.iso_path);
+}
+
+static void unread_import_path(const UnreadImport *made, const char *suffix, char *out,
+                               size_t out_size) {
+    int n = snprintf(out, out_size, "%s%s", made->beside, suffix);
+    assert(n > 0 && (size_t)n < out_size);
+}
+
+typedef enum { UNREAD_OWN, UNREAD_SHARED, UNREAD_UNSURE } UnreadFolder;
+
+/* Remove `made` with its saves. Its folder on the stick goes when it is its own. It stays when
+   another program is known to use it, which the Saves page shows, and when one only may. */
+static void unread_import_remove(StickFixture *s, const UnreadImport *made, UnreadFolder folder) {
+    char error[NK_MAX_PATH * 2 + 512], expected[sizeof(s->app->removed_notice)];
+    PlayerSaveUnit units[2];
+    PlayerSaveUnitSummary summary;
+    assert(nk_library_add_or_update(&s->app->library, &made->entry) == NK_OK);
+    player_app_sync_library(s->app);
+    assert(player_app_list_save_units(s->app, player_app_find_game_by_disc_id(
+                                          s->app, made->entry.disc_id), units, 2u, &summary) == 1u);
+    assert(strcmp(units[0].path, "PSP/GAME/COOL") == 0 &&
+           units[0].shared == (folder == UNREAD_SHARED));
+    assert(player_app_remove_game_and_data(
+        s->app, player_app_find_game_by_disc_id(s->app, made->entry.disc_id),
+        PLAYER_REMOVE_ALSO_SAVES, error, sizeof(error)));
+    assert(player_app_find_game_by_disc_id(s->app, made->entry.disc_id) < 0);
+    if (folder == UNREAD_OWN) {
+        assert(stick_test_missing(s->paths.stick, "PSP/GAME/COOL"));
+        return;
+    }
+    assert(stick_test_has_text(s->paths.stick, "PSP/GAME/COOL/PROGRESS.SAV", "version 1's save"));
+    /* The words a shared save already has; the one unclaimed save is the fixture's own. */
+    snprintf(expected, sizeof(expected), NK_UI_STR(REMOVE_SAVES_STICK_DONE_FORMAT) " %s %s",
+             made->entry.title_name, NK_UI_STR(REMOVE_SAVES_STICK_SHARED_ONE),
+             NK_UI_STR(REMOVE_SAVES_STICK_UNCLAIMED_ONE));
+    assert(strcmp(error, expected) == 0 && strcmp(s->app->removed_notice, expected) == 0);
+}
+
+/* #6002: a homebrew version whose import can't be read may still have its saves in the PSP/GAME
+   folder it shares with another version. Failing before: it counted as a program without a
+   folder, and removing the other version with its saves deleted them.
+   Version 1 played first; its folder on the stick then got version 2's EBOOT.PBP by hand, as a
+   PSP owner updates a program, and version 2 was added and played. */
+static void test_homebrew_import_that_cannot_be_read_keeps_its_saves(void) {
+    StickFixture s;
+    UnreadImport one, two, other;
+    PlayerSaveUnit units[2];
+    PlayerSaveUnitSummary summary;
+    char cool[NK_MAX_PATH * 2], warm[NK_MAX_PATH * 2], path[NK_MAX_PATH * 3];
+    char kept[NK_MAX_PATH * 3], problem[512];
+    uint8_t program[128];
+    size_t pbp_len = 0;
+    printf("[PLAYER_STATE_TEST] Subtest: a homebrew import that can't be read keeps its saves\n");
+    memset(program, 0, sizeof(program));
+    build_synthetic_mips_elf(program);
+    memset(program + 64, 0, 4); /* the program declares no module info */
+    stick_fixture_make(&s, "SVH06002");
+    stick_test_path(cool, sizeof(cool), native_test_get_root(), "hb-unread-6002/COOL");
+    stick_test_path(warm, sizeof(warm), native_test_get_root(), "hb-unread-6002/WARM");
+    program[84] ^= 3u;
+    unread_import_make(&one, cool, "Cool 1", program);
+    assert(nk_pbp_homebrew_seed_memstick(one.entry.iso_path, "COOL", s.paths.stick, problem,
+                                         sizeof(problem)));
+    stick_test_file(s.paths.stick, "PSP/GAME/COOL/PROGRESS.SAV", "version 1's save");
+    program[84] ^= 1u;
+    unread_import_make(&two, cool, "Cool 2", program);
+    uint8_t *pbp = homebrew_pbp("Cool 2", program, 88u, NULL, 0, &pbp_len);
+    stick_test_path(path, sizeof(path), s.paths.stick, "PSP/GAME/COOL/EBOOT.PBP");
+    write_binary_file(path, pbp, pbp_len);
+    free(pbp);
+    assert(nk_pbp_homebrew_seed_memstick(two.entry.iso_path, "COOL", s.paths.stick, problem,
+                                         sizeof(problem)));
+    assert(strcmp(one.entry.disc_id, two.entry.disc_id) != 0);
+    assert(nk_library_add_or_update(&s.app->library, &one.entry) == NK_OK);
+
+    /* The record of what version 1 put on the stick is damaged. */
+    StickTestFind record = {.text = ""};
+    unread_import_path(&one, ".seeded", path, sizeof(path));
+    if (nk_platform_dir_exists(path)) {
+        assert(nk_platform_list_dir(path, stick_test_find_named, &record) && record.found == 1u);
+        stick_test_file(path, record.names[0], "damaged");
+    }
+    unread_import_remove(&s, &two, UNREAD_SHARED);
+
+    /* The list of its files is damaged too. The folder isn't offered as version 1's own. */
+    unread_import_path(&one, ".ms0", path, sizeof(path));
+    stick_test_file(path, "view.manifest", "damaged");
+    unread_import_remove(&s, &two, UNREAD_SHARED);
+    assert(player_app_list_save_units(s.app, player_app_find_game_by_disc_id(
+                                          s.app, one.entry.disc_id), units, 2u, &summary) == 0u);
+
+    /* Without the record of where it was picked, the damaged copy itself still has the name;
+       with that record alone, too, also once the disc image is gone. */
+    unread_import_path(&one, ".source", path, sizeof(path));
+    unread_import_path(&one, ".source-away", kept, sizeof(kept));
+    assert(nk_platform_file_exists(path) && nk_rename_utf8(path, kept) == 0);
+    unread_import_remove(&s, &two, UNREAD_SHARED);
+    assert(nk_rename_utf8(kept, path) == 0);
+    unread_import_path(&one, ".ms0", path, sizeof(path));
+    assert(nk_platform_remove_tree(path, NULL));
+    unread_import_remove(&s, &two, UNREAD_SHARED);
+    unread_import_path(&one, ".iso-away", kept, sizeof(kept));
+    assert(nk_rename_utf8(one.entry.iso_path, kept) == 0);
+    unread_import_remove(&s, &two, UNREAD_SHARED);
+    assert(nk_rename_utf8(kept, one.entry.iso_path) == 0);
+
+    /* Nothing says any more which folder was version 1's, only that it played; then nothing at
+       all is left of its import. It could be this folder, so it stays. */
+    unread_import_path(&one, ".source", path, sizeof(path));
+    assert(nk_remove_utf8(path) == 0);
+    unread_import_path(&one, ".seeded", path, sizeof(path));
+    assert(nk_platform_mkdir_p(path));
+    unread_import_remove(&s, &two, UNREAD_UNSURE);
+    assert(nk_platform_remove_tree(path, NULL) && nk_remove_utf8(one.entry.iso_path) == 0);
+    unread_import_remove(&s, &two, UNREAD_UNSURE);
+
+    /* Version 1 is removed with its disc copy and without its saves, and library.json can't be
+       written: its card stays, and its import's whole folder is gone.
+       Failing before: the folder's place in the data folder could no longer be told, so version 1
+       counted as a program that has no folder. */
+    char error[NK_MAX_PATH * 2 + 512], blocker[NK_MAX_PATH + 8], discs[NK_MAX_PATH];
+    program[84] ^= 1u;
+    unread_import_make(&one, cool, "Cool 1", program);
+    program[84] ^= 1u;
+    assert(nk_library_save(&s.app->library, s.app->library.library_path) == NK_OK);
+    snprintf(blocker, sizeof(blocker), "%s.tmp", s.app->library.library_path);
+    assert(nk_platform_mkdir_p(blocker));
+    assert(!player_app_remove_game_and_data(
+        s.app, player_app_find_game_by_disc_id(s.app, one.entry.disc_id),
+        PLAYER_REMOVE_ALSO_DISC_COPY, error, sizeof(error)));
+    assert(strstr(error, "could not be taken out of the library") != NULL);
+    assert(nk_platform_remove_tree(blocker, NULL));
+    snprintf(discs, sizeof(discs), "%s", one.entry.iso_path);
+    *strrchr(discs, nk_platform_path_separator()) = '\0';
+    assert(nk_platform_path_missing(discs) &&
+           player_app_find_game_by_disc_id(s.app, one.entry.disc_id) >= 0);
+    unread_import_remove(&s, &two, UNREAD_UNSURE);
+
+    /* A damaged program with a folder of another name has no say, nor has one that was added
+       before Nakagawa kept such a folder and so never played from one, nor a disc image that is
+       no import. */
+    assert(nk_library_remove(&s.app->library, one.entry.disc_id) == NK_OK);
+    assert(nk_library_save(&s.app->library, s.app->library.library_path) == NK_OK);
+    program[84] ^= 7u;
+    unread_import_make(&other, warm, "Warm", program);
+    unread_import_path(&other, ".ms0", path, sizeof(path));
+    stick_test_file(path, "view.manifest", "damaged");
+    assert(nk_library_add_or_update(&s.app->library, &other.entry) == NK_OK);
+    NkGameEntry plain = other.entry;
+    snprintf(plain.disc_id, sizeof(plain.disc_id), "%.4s60021", other.entry.disc_id);
+    snprintf(plain.iso_path, sizeof(plain.iso_path), "%s", s.f.iso);
+    assert(nk_library_add_or_update(&s.app->library, &plain) == NK_OK);
+    unread_import_remove(&s, &two, UNREAD_OWN);
+
+    assert(nk_pbp_homebrew_seed_memstick(two.entry.iso_path, "COOL", s.paths.stick, problem,
+                                         sizeof(problem)));
+    assert(nk_platform_remove_tree(path, NULL));
+    unread_import_path(&other, ".source", path, sizeof(path));
+    assert(nk_remove_utf8(path) == 0);
+    unread_import_remove(&s, &two, UNREAD_OWN);
+
+    assert(nk_pbp_homebrew_delete_import(one.entry.iso_path, problem, sizeof(problem)));
+    assert(nk_pbp_homebrew_delete_import(two.entry.iso_path, problem, sizeof(problem)));
+    assert(nk_pbp_homebrew_delete_import(other.entry.iso_path, problem, sizeof(problem)));
+    stick_fixture_free(&s);
+}
+
 /* payload sealed under one built-in game tag recipe with the given module attribute
    (0x0800 is the VSH level), as seal_with_builtin_recipe seals it otherwise. */
 static size_t seal_with_builtin_recipe_as(uint8_t *out, size_t cap, const uint8_t *payload,
@@ -35365,6 +35558,7 @@ int main(int argc, char **argv) {
     test_saves_refuse_while_the_stick_is_moving();
     test_saves_shared_folder_not_made_names_a_step();
     test_saves_folder_refuses_when_the_stick_is_gone();
+    test_homebrew_import_that_cannot_be_read_keeps_its_saves();
 #if defined(NK_SAVES_TEST_SEAMS)
     test_saves_interrupted_swaps();
     test_saves_set_aside();
