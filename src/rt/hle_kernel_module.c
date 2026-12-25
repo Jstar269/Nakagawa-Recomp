@@ -2072,7 +2072,7 @@ static uint32_t h_StopModule_Trace(CpuState *s) {
                                                  &stop_running);
     /* Other threads ran meanwhile, and a module that unloads moves the records behind it. */
     mod = find_loaded_module(modid);
-    if (!mod) return SCE_ERROR_MODULE_BAD_ID;
+    if (!mod) return SCE_KERNEL_ERROR_UNKNOWN_MODULE;
     if (call_rc != 0u) {
         if (!stop_running) mod->state = MODULE_STATE_STARTED;
         return call_rc;
@@ -2189,7 +2189,7 @@ static uint32_t self_stop_unload(CpuState *s, LoadedModule *mod, uint32_t status
                                                 &stop_running);
         /* Other threads ran meanwhile, and a module that unloads moves the records behind it. */
         mod = find_loaded_module(modid);
-        if (!mod) return SCE_ERROR_MODULE_BAD_ID;
+        if (!mod) return SCE_KERNEL_ERROR_UNKNOWN_MODULE;
         if (rc != 0u) {
             if (!stop_running) mod->state = MODULE_STATE_STARTED;
             return rc;

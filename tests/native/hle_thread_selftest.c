@@ -74654,8 +74654,10 @@ static void test_module_start_stop_results(void) {
                    s_synth_start_calls == starts + 1u && s_synth_stop_calls == stops &&
                    sr_hle_test_module_count() == 0u, msg);
         rc = module_call(STOP, uid);
-        expect(rc == SCE_ERROR_MODULE_BAD_ID && MEM_R32(SYNTH_MOD_STATUS_ADDR) == 0x12345678u &&
-                   module_call(UNLOAD, uid) == SCE_ERROR_MODULE_BAD_ID && s_synth_stop_calls == stops,
+        expect(rc == SCE_KERNEL_ERROR_UNKNOWN_MODULE &&
+                   MEM_R32(SYNTH_MOD_STATUS_ADDR) == 0x12345678u &&
+                   module_call(UNLOAD, uid) == SCE_KERNEL_ERROR_UNKNOWN_MODULE &&
+                   s_synth_stop_calls == stops,
                "start result: a later stop and unload find no module and run nothing");
 
         s_synth_start_result = 0u;
