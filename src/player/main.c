@@ -3218,7 +3218,6 @@ static PlayerOnlineCheckState player_online_check_prepare(const PlayerApp *app,
 static void player_online_check_start(PlayerApp *app) {
     const uint32_t limit = player_ui_test_online_check_limit_ms(PLAYER_ONLINE_CHECK_LIMIT_MS);
     if (app->online_check.running) return;
-    player_cheat_db_refresh_installed(app);
     player_app_online_check_reset(app);
     for (int i = 0; i < PLAYER_ONLINE_CHECK_COUNT; i++) {
         PlayerOnlineCheckLine *line = &app->online_check.lines[i];
