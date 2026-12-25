@@ -11644,6 +11644,22 @@ static int coherence_run_depth_partial_order(void) {
         two[2].test = SDA_OFF;                 /* ge.c is not asked for the second one before the GPU is */
         ok = sda_compare("depth-order-soft-then-untested", two, 3) && ok;
     }
+    {   /* two buffers owe the same bytes when ge.c takes the surface: the one drawn last lands last,
+         * whichever slot it has and whichever was drawn first */
+        SdaStep a = depth, b = depth, c = depth, soft = depth;
+        a.zbp = c.zbp = inner;
+        a.y1 = 20;
+        a.z = 0x1111u;
+        b.z = 0x2222u;
+        c.y1 = 60;
+        c.z = 0x3333u;
+        soft.x0 = soft.y0 = 4;
+        soft.x1 = soft.y1 = 20;
+        soft.z = 0x4444u;
+        soft.how = SDA_SOFT;
+        const SdaStep s[4] = { a, b, c, soft };
+        ok = sda_compare("depth-order-soft-by-age", s, 4) && ok;
+    }
     {   /* a depth buffer 256 wide: its rows are narrower than the image, whose columns past the stride hold
          * the bytes of the next row. A store must bring those along, first with every row owed and then
          * with none, and a draw over the whole width tests them (it writes none: ge.c would put the columns
