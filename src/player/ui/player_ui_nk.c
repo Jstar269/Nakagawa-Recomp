@@ -3083,17 +3083,21 @@ bool player_ui_nk_test_focus_rect(const PlayerUiNk *player, NkUiRect *rect) {
     return focused != 0u && rect != NULL && nk_ui_element_rect(player->ui, focused, rect);
 }
 
-/* Whether everything the last frame drew for control `id` is cut away at this device px. */
+/* Whether a scroll's edge cuts away, at this device px, everything the last frame drew for
+   control `id`. A command's clip is its own box inside the scissors around it, so only an edge
+   that is shorter than the box was cut. */
 static bool player_ui_test_point_cut(const NkUiDrawList *draw, unsigned id, int x, int y) {
     bool cut = false;
     for (uint32_t i = 0u; draw != NULL && i < draw->ncmd; ++i) {
         const NkUiDrawCmd *cmd = &draw->cmd[i];
+        const int *clip = cmd->clip;
+        const int *box = cmd->bounds;
         if (cmd->element_id != id || cmd->kind == NK_UI_DRAW_SCISSOR_START ||
             cmd->kind == NK_UI_DRAW_SCISSOR_END) continue;
-        if (x >= cmd->clip[0] && y >= cmd->clip[1] && x < cmd->clip[2] && y < cmd->clip[3]) {
-            return false;
-        }
-        cut = true;
+        cut = clip[2] <= clip[0] || clip[3] <= clip[1] ||
+              (clip[0] > box[0] && x < clip[0]) || (clip[1] > box[1] && y < clip[1]) ||
+              (clip[2] < box[2] && x >= clip[2]) || (clip[3] < box[3] && y >= clip[3]);
+        if (!cut) return false;
     }
     return cut;
 }
