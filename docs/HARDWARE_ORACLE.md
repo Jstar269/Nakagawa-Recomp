@@ -4862,9 +4862,9 @@ The voice is a flat VAG of sample `0x0700`, whose full-scale output is `0x06fe`.
 
 `sas-key` (case 218, `run_sas_key` in `tests/fixtures/psp_oracle/probe.c`) measures #5651: a voice is keyed on, with a
 sound or without one, another sound is set with no key-off, two grains run, the voice is keyed on again and two more
-grains run. The run is described under [Measured to date](#measured-to-date-index-exact-cells-only-do-not-generalize).
-The table and the samples below are what the run's report gave; the heights (out5, out7, out8, out11) and the other
-samples stay with the raw log, which is private.
+grains run. The run itself is described above, under "PSP-3000 single-case run of `sas-key`". The table and the
+samples below are what the run's report gave; the heights (out5, out7, out8, out11) and the other samples stay with
+the raw log, which is private.
 
 | Cell | Setter (out6) | End flag after it (out9) | Second key-on (out10) | First sample heard after the setter (out14) | After the second key-on (out15) |
 | --- | --- | --- | --- | --- | --- |
