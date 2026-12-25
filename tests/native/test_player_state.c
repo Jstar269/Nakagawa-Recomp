@@ -7040,6 +7040,14 @@ static void test_android_exported_file_name_lengths(void) {
             files[0] = files[1];
             files[1] = swap;
         }
+        /* Unpacking first writes the file below a staging folder with a 16-digit name. */
+        n = snprintf(path, sizeof(path), "%s/.unpack/0123456789abcdef/%s", inbox, name);
+        assert(n > 0 && (size_t)n < sizeof(path));
+        if (nk_platform_path_exceeds_limit(path, false)) {
+            printf("[PLAYER_STATE_TEST] Android exported file name of %zu characters NOT_RUN: the "
+                   "staged path has %d, which is past this host's limit\n", strlen(name), n);
+            continue;
+        }
         size_t size;
         uint8_t *buf = bundle_test_build(files, 3, "TEST00042", &size);
         bundle_test_expect_unpacked(file, inbox, buf, size);
