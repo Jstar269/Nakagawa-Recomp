@@ -266,6 +266,7 @@ class BuildSettingsTests(TemporaryFolderCase):
     def test_the_digest_follows_the_content_and_not_the_date(self) -> None:
         root, devkitpro = self.work / "root", self.work / "devkitPro"
         names = {"source": root / "src/platform/n3ds/a.c", "rule": root / "mk/lite_3ds.mk",
+                 "third_party": root / "third_party/clay/clay.h",
                  "sdl3": self.sdl3 / "lib/libSDL3.a", "header": self.sdl3 / "include/SDL3/SDL.h",
                  "libctru": devkitpro / "libctru/lib/libctru.a"}
         for path in names.values():
@@ -349,6 +350,12 @@ class RefusedBeforeTheBuildTests(TemporaryFolderCase):
         with mock.patch.object(nk_cli.shutil, "disk_usage", return_value=SimpleNamespace(free=99)):
             self.assertIn("PACKAGE_DISK_FULL", self.refusal())
 
+    def test_a_disk_without_room_for_the_users_own_files(self) -> None:
+        write_files(n3ds_export.export_root(self.work / "user", "TEST00001"), ["sd/save"])
+        # The disc image has 100 bytes and the save one.
+        with mock.patch.object(nk_cli.shutil, "disk_usage", return_value=SimpleNamespace(free=100)):
+            self.assertIn("PACKAGE_DISK_FULL", self.refusal())
+
     def test_a_folder_name_make_would_cut_in_two(self) -> None:
         for label, folders in {
             "The SDL3 folder": (self.work, self.work / "John Smith"),
@@ -359,6 +366,46 @@ class RefusedBeforeTheBuildTests(TemporaryFolderCase):
                 refusal = self.refusal(n3ds_toolchain=toolchain)
                 self.assertIn(f"PACKAGE_UNSUPPORTED_PATH {label}", refusal)
                 self.assertIn("John Smith", refusal)
+
+
+class RouteCallsTests(TemporaryFolderCase):
+    """What the route hands to make and to the swap, with the build itself left out."""
+
+    def test_the_launchers_name_and_the_patient_rename_are_passed(self) -> None:
+        stage_dir, user_root = self.work / "stage", self.work / "user"
+        user_root.mkdir()
+        write_files(self.work, ["disc.iso"])
+        write_files(stage_dir, ["game_recomp.c", "game_image.bin"])
+        commands: list[list[str]] = []
+
+        def build(command: list[str], **_settings: object) -> tuple[int, str]:
+            commands.append(command)
+            work = n3ds_export.work_root(user_root, "TEST00001")
+            write_files(work, ["lite-3ds/game/game.3dsx", "project-font/a.pgf"])
+            return 0, ""
+
+        stage = SimpleNamespace(
+            reporter=mock.Mock(is_json_stdout=True), disc_id="TEST00001", user_root=user_root,
+            iso_path=self.work / "disc.iso", module_dir=None, args=SimpleNamespace(),
+            n3ds_toolchain=n3ds_export.Toolchain(self.work / "devkitPro", self.sdl3, None),
+            manifest={"disc": {"id": "TEST00001"}},
+            metadata=SimpleNamespace(disc_id="TEST00001", title="Test: Game"))
+        import title_codegen_plan
+
+        with mock.patch.object(n3ds_export, "require_psp_ram"), \
+                mock.patch.object(nk_cli, "_n3ds_generated_code", return_value=(0, stage_dir)), \
+                mock.patch.object(nk_cli.title_manifest, "render_lite_3ds_layout"), \
+                mock.patch.object(nk_cli.title_manifest, "canonical_json", return_value="{}"), \
+                mock.patch.object(title_codegen_plan, "_package_game_name", return_value="game"), \
+                mock.patch.object(nk_cli.shutil, "which", return_value="make"), \
+                mock.patch.object(n3ds_export, "input_digest", return_value="0"), \
+                mock.patch.object(n3ds_export, "build_application", side_effect=build), \
+                mock.patch.object(nk_cli, "_replace_package_folder", side_effect=os.replace) as rename:
+            self.assertEqual(nk_cli._run_n3ds_export(stage), 0)
+        self.assertIn("LITE_SMDH_TITLE=Test: Game", commands[0])
+        export = n3ds_export.export_root(user_root, "TEST00001")
+        self.assertEqual(rename.call_args.args[1], export)
+        self.assertTrue((export / "sd/3ds/TEST00001/TEST00001.3dsx").is_file())
 
 
 class SdFolderTests(TemporaryFolderCase):
@@ -445,6 +492,25 @@ class SdFolderTests(TemporaryFolderCase):
             n3ds_export.write_sd_folder(content, destination)
         self.assertIn(str(own), str(caught.exception))
         self.assertEqual(own.read_bytes(), b"mine")
+        self.assertEqual([path.name for path in destination.parent.iterdir()], ["TEST00001"])
+
+    def test_a_link_among_the_users_files_is_named_and_not_followed(self) -> None:
+        destination = self.work / "exports" / "TEST00001"
+        content = self.content()
+        n3ds_export.write_sd_folder(content, destination)
+        elsewhere, link = self.work / "elsewhere", destination / "sd" / "mine"
+        write_files(elsewhere, ["kept"])
+        if WINDOWS:
+            import _winapi
+
+            _winapi.CreateJunction(str(elsewhere), str(link))  # type: ignore[attr-defined,unused-ignore]
+            self.addCleanup(os.rmdir, link)
+        else:
+            link.symlink_to(elsewhere, target_is_directory=True)
+        with self.refused("N3DS_EXPORT_FILE_IN_THE_WAY") as caught:
+            n3ds_export.write_sd_folder(content, destination)
+        self.assertIn(str(link), str(caught.exception))
+        self.assertTrue((elsewhere / "kept").is_file())
         self.assertEqual([path.name for path in destination.parent.iterdir()], ["TEST00001"])
 
     def test_a_swap_that_fails_puts_the_last_export_back(self) -> None:
