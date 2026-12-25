@@ -358,6 +358,11 @@ contract:
   for ATRAC3 through `sceAtracSetData` at `1387 .. 3072`, with no upper delay
   bound. The data chunk's own size counts, also past the RIFF size or the
   file's end (`headerfields.expected` and `c0mono.expected`, ATRAC3).
+  `INFERRED` (#5930): a track whose RIFF size is too small for its data chunk
+  plays all the data the buffer holds; a first piece that ends before the data
+  chunk's header is refused with `0x80630011`, which `setdata.expected` has
+  for no bytes at all; a whole file without a data chunk is refused with
+  `0x80630006`, which it has for zeroed data. No PSP run covers the three.
   `NOT_MEASURED`: the MOut calls, which share the check, and 4-byte and
   12-byte `fact` chunks, which are not checked. Counting a partial last frame
   (the data bytes rounded up to frames) stays `INFERRED`, because those tracks

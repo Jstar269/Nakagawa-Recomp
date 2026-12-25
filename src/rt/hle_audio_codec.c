@@ -229,9 +229,26 @@ static void atrac_stream_window_consume(Atrac *a, uint32_t bytes) {
     a->streamWindowQueued -= bytes;
 }
 #define ATRAC_ERROR_BAD_CODEC_PARAMS 0x80630008u
-#define ATRAC3_SETDATA_NO_DATA_MIN_DELAY 1387u   /* from here a prefix with no data chunk is refused (#5930) */
 #define ATRAC3_FIRST_FRAME_DECODER_DELAY 69u     /* the decoder's own delay in samples (#1096) */
 #define ATRAC3PLUS_FIRST_FRAME_DECODER_DELAY 368u   /* headerfields.expected (atrac_parse_track) */
+/* Whether a track's first piece ends before the header of its data chunk, though the file goes on: the
+ * Set calls refuse it with 0x80630011 (#5930).  INFERRED: setdata.expected has that code for no bytes at
+ * all, and no recording has a longer piece that is still too short. */
+static int atrac_piece_too_short(uint32_t buf, uint32_t size) {
+    if (size < 44u || !sr_guest_span_readable(buf, size) || MEM_R32(buf) != 0x46464952u /* 'RIFF' */ ||
+        MEM_R32(buf + 8u) != 0x45564157u /* 'WAVE' */)
+        return 0;
+    const uint64_t file_end = 8u + (uint64_t)MEM_R32(buf + 4u);
+    if (size >= file_end) return 0;
+    uint64_t off = 12u;
+    while (off + 8u <= size && off < ATRAC_RIFF_SCAN_MAX) {
+        const uint32_t sz = MEM_R32(buf + (uint32_t)off + 4u);
+        if (MEM_R32(buf + (uint32_t)off) == 0x61746164u /* 'data' */) return 0;
+        off += 8u + (uint64_t)sz + (sz & 1u);
+    }
+    /* The next header is still to come, unless a broken chunk runs past the file. */
+    return off + 8u > size && off + 8u <= file_end;
+}
 static int atrac_parse_track(Atrac *a, uint32_t buf, uint32_t size, uint32_t *refusal) {
     /* Scan the RIFF for "fmt " (frame size / blockAlign), "fact" (total samples),
      * "data" (frame payload offset) and "smpl" (loop points). The input is
@@ -356,6 +373,7 @@ static int atrac_parse_track(Atrac *a, uint32_t buf, uint32_t size, uint32_t *re
     }
     if (endSample <= 0) return 0;
     if (a->codecType == ATRAC_CODEC_AT3 && !hasFmt) return 0;
+    if (dataByteOffset == 0u) return 0;   /* a whole file with nothing to play (atrac_piece_too_short) */
     /* The samples a track claims must fit its data: with an 8-byte fact chunk, the Set calls take it
      * exactly when fact samples + sample offset + decoder delay (69 for ATRAC3, 368 for ATRAC3+) are
      * at most data frames x samples per frame, and an offset of 0 counts as one whole frame.  One
@@ -376,14 +394,11 @@ static int atrac_parse_track(Atrac *a, uint32_t buf, uint32_t size, uint32_t *re
      * c0mono.expected accept an ATRAC3 track that claims more data than its file has, and one whose
      * RIFF size says 1.  (A RIFF size below the header is still refused above.)
      *
-     * Not recorded, so not refused: 4-byte and 12-byte fact chunks, and a prefix that ends before
-     * the data chunk header, except that ATRAC3 from offset 1387 keeps its earlier refusal there
-     * (#5930).  A partial last frame counts as a frame, INFERRED: a 52964-byte track (173.97 frames
-     * of 304 bytes) was accepted at 1797 (#1096), where rounding down would refuse it.  The MOut
-     * calls share this check, UNMEASURED. */
+     * Not recorded, so not refused: 4-byte and 12-byte fact chunks.  A partial last frame counts as a
+     * frame, INFERRED: a 52964-byte track (173.97 frames of 304 bytes) was accepted at 1797 (#1096),
+     * where rounding down would refuse it.  The MOut calls share this check, UNMEASURED. */
     const int at3 = a->codecType == ATRAC_CODEC_AT3;
-    if (fact8 && bytesPerFrame != 0u &&
-        (dataByteOffset != 0u || (at3 && fact8Offset >= ATRAC3_SETDATA_NO_DATA_MIN_DELAY))) {
+    if (fact8 && bytesPerFrame != 0u) {
         const uint32_t spf = at3 ? ATRAC3_SAMPLES_PER_FRAME : ATRAC_SAMPLES_PER_FRAME;
         const uint64_t frames = (uint64_t)(dataChunkSize / bytesPerFrame) +
                                 (dataChunkSize % bytesPerFrame != 0u);
@@ -394,6 +409,12 @@ static int atrac_parse_track(Atrac *a, uint32_t buf, uint32_t size, uint32_t *re
             return 0;
         }
     }
+    /* A RIFF size too small for the data chunk: the data that is there counts, so the frames behind the
+     * RIFF's end are played (#5930).  INFERRED: the recordings above only show that the track is taken.
+     * A PSP run that settles it: a whole track at offset 1400 whose RIFF size is one frame too small,
+     * decoded to its end flag.  A piece that ends before the RIFF does keeps the RIFF size. */
+    const uint64_t dataEnd = (uint64_t)dataByteOffset + dataChunkSize;
+    if (size > fileSize && dataEnd > fileSize) fileSize = dataEnd < size ? (uint32_t)dataEnd : size;
     a->fileSize = fileSize;
     a->dataByteOffset = dataByteOffset;
     a->bytesPerFrame = bytesPerFrame;
@@ -406,8 +427,7 @@ static int atrac_parse_track(Atrac *a, uint32_t buf, uint32_t size, uint32_t *re
     a->endSample = endSample;
     a->loopStartSample = loopStartSample;
     a->loopEndSample = loopEndSample;
-    a->dataOverrun = dataByteOffset != 0u && dataByteOffset < riff_end &&
-                     dataChunkSize > riff_end - dataByteOffset;
+    a->dataOverrun = dataEnd > fileSize;
     a->leadSamples = 0;
     if (factOffsetKnown && bytesPerFrame != 0u &&
         !(a->codecType == ATRAC_CODEC_AT3 && factOffset != 0u && factOffset < 955u)) {
@@ -623,12 +643,10 @@ static int atrac_set_track(Atrac *a, uint32_t buf, uint32_t size, uint32_t bufSi
     a->streamWindowQueued = 0;
     a->bufferMaxSize = bufSize;
     if (a->size > a->fileSize) a->size = a->fileSize;
-    if (a->bytesPerFrame == 0u || a->dataByteOffset == 0u) {
-        /* No frame-size/ring contract in the fed prefix (e.g. a fact-only
-         * envelope or a first buffer that has not reached the fmt/data chunks
-         * yet): the ring cannot be sized, so treat the track as linear
-         * all-data and let a later SetData with more of the file re-enter the
-         * streaming path. */
+    if (a->bytesPerFrame == 0u) {
+        /* No frame size (an ATRAC3+ track with no fmt chunk): the ring cannot be
+         * sized, so treat the track as linear all-data; the call that needs its
+         * frames stops the run by name (atrac_no_frame_size). */
         a->bufferState = ATRAC_STATE_ALL_DATA_LOADED;
         a->bufferPos = 0;
         a->bufferValidBytes = 0;
@@ -1016,10 +1034,13 @@ static void atrac_log_setdata(const Atrac *a, const char *call) {
             a->bytesPerFrame, a->dataByteOffset, a->endSample, a->bufferState);
 }
 /* The refusal codes already named without SR_ATRACLOG.  The table's size bounds the lines a run can
- * log; the Set* calls below return fewer codes than it holds. */
+ * log; the Set* calls below return fewer codes than it holds.  The AA3 calls have codes of their own, but
+ * for two they share with the RIFF calls. */
 #define ATRAC_REFUSAL_KINDS 16u
 static uint32_t s_atrac_refusals_named[ATRAC_REFUSAL_KINDS];
 static uint32_t s_atrac_refusals_named_count;
+static int s_atrac_first_decode_named;   /* ATRAC_DECODE_REFUSED was logged */
+static int s_atrac_aa3_named;            /* ATRAC_AA3_UNSUPPORTED was logged */
 static int atrac_refusal_first(uint32_t code) {
     for (uint32_t i = 0; i < s_atrac_refusals_named_count; i++)
         if (s_atrac_refusals_named[i] == code) return 0;
@@ -1028,7 +1049,10 @@ static int atrac_refusal_first(uint32_t code) {
     return 1;
 }
 #ifdef SR_HLE_THREAD_SELFTEST
-void sr_hle_test_atrac_refusals_reset(void) { s_atrac_refusals_named_count = 0u; }
+void sr_hle_test_atrac_refusals_reset(void) {
+    s_atrac_refusals_named_count = 0u;
+    s_atrac_aa3_named = s_atrac_first_decode_named = 0;
+}
 #endif
 /* A Set* call the HLE refused, with its code, so a title whose track never reaches a context
  * shows why: every one with SR_ATRACLOG, else the first of each code in a run (#5930). */
@@ -1043,7 +1067,7 @@ static uint32_t atrac_log_set_refusal(uint32_t ret, const char *call, uint32_t b
 static uint32_t atrac_set_new_body(uint32_t buf, uint32_t readSize, uint32_t bufSize,
                                    int mono, const char *call) {
     if (readSize > bufSize) return ATRAC_ERROR_INCORRECT_READ_SIZE;
-    if (bufSize > readSize && !sr_guest_span_readable(buf, bufSize))
+    if ((bufSize > readSize && !sr_guest_span_readable(buf, bufSize)) || atrac_piece_too_short(buf, readSize))
         return ATRAC_ERROR_SIZE_TOO_SMALL;
     uint32_t codec = atrac_riff_codec(buf, readSize);
     uint32_t refusal = 0;
@@ -1234,7 +1258,7 @@ static uint32_t atrac_set_existing_body(uint32_t id, uint32_t buf, uint32_t read
     Atrac *a = atrac_of(id);
     if (!a) return ATRAC_ERROR_BAD_ATRACID;
     if (readSize > bufSize) return ATRAC_ERROR_INCORRECT_READ_SIZE;
-    if (!buf || readSize < 44u || !sr_guest_span_readable(buf, bufSize))
+    if (!buf || readSize < 44u || !sr_guest_span_readable(buf, bufSize) || atrac_piece_too_short(buf, readSize))
         return ATRAC_ERROR_SIZE_TOO_SMALL;
     uint32_t refusal = 0;
     if (mono) {
@@ -1308,8 +1332,8 @@ static uint32_t h_AtracSetMOutHalfwayBuffer(CpuState *s) {
  * silent and visibly so. */
 #define ATRAC_ERROR_AA3_INVALID_DATA 0x80631003u
 #define ATRAC_ERROR_AA3_SIZE_TOO_SMALL 0x80631004u
-static uint32_t atrac_aa3_refuse(uint32_t buf, uint32_t readSize, uint32_t bufSize,
-                                 uint32_t fileSize, const char *call) {
+static uint32_t atrac_aa3_refusal(uint32_t buf, uint32_t readSize, uint32_t bufSize,
+                                  uint32_t fileSize, const char *call) {
     if (readSize > bufSize) return ATRAC_ERROR_INCORRECT_READ_SIZE;
     if (readSize < 10u || !sr_guest_span_readable(buf, readSize))
         return ATRAC_ERROR_AA3_SIZE_TOO_SMALL;
@@ -1325,12 +1349,20 @@ static uint32_t atrac_aa3_refuse(uint32_t buf, uint32_t readSize, uint32_t bufSi
     uint32_t codec = MEM_R8(ea3 + 32u);
     if (codec != 0u && codec != 1u)
         return ATRAC_ERROR_AA3_INVALID_DATA;
+    if (s_atrac_aa3_named && !atrac_log_on()) return ATRAC_ERROR_UNKNOWN_FORMAT;
+    s_atrac_aa3_named = 1;
     fprintf(stderr,
             "ATRAC_AA3_UNSUPPORTED: %s buf=0x%08x readSize=%u bufSize=%u fileSize=%u "
             "codec byte %u: the OMA/AA3 container is not modelled; refused with "
             "ATRAC_ERROR_UNKNOWN_FORMAT (#1379).\n",
             call, buf, readSize, bufSize, fileSize, codec);
     return ATRAC_ERROR_UNKNOWN_FORMAT;
+}
+static uint32_t atrac_aa3_refuse(uint32_t buf, uint32_t readSize, uint32_t bufSize,
+                                 uint32_t fileSize, const char *call) {
+    const uint32_t ret = atrac_aa3_refusal(buf, readSize, bufSize, fileSize, call);
+    /* A well-formed track has named itself above. */
+    return ret == ATRAC_ERROR_UNKNOWN_FORMAT ? ret : atrac_log_set_refusal(ret, call, buf, readSize, bufSize);
 }
 static uint32_t h_AtracSetAA3DataAndGetID(CpuState *s) {
     return atrac_aa3_refuse(A0, A1, A1, A2, "SetAA3DataAndGetID");
@@ -1629,16 +1661,10 @@ static uint32_t atrac_decode_data(CpuState *s) {
      * measurement is plain AT3; ATRAC3+ follows the same context state here,
      * UNMEASURED. */
     if (a->bufferState == 0) return ATRAC_ERROR_NO_DATA;
-    /* A prefix with no frame grid is classed ALL_DATA_LOADED by atrac_set_track so that a later
-     * sceAtracSetData with more of the file can still configure the track. Decoding it is not
-     * defined: with no frame size there is no frame to hand the decoder, and with no 'data' chunk
-     * header the frame offsets would start at the RIFF header. Either way the call stops the run
-     * by name instead of decoding header bytes or reporting 0 samples as success (#322). */
+    /* A track with no frame size is classed ALL_DATA_LOADED by atrac_set_track. Decoding it is not
+     * defined: there is no frame to hand the decoder. The call stops the run by name instead of
+     * reporting 0 samples as success (#322). */
     if (atrac_no_frame_size(a)) return HLE_KERNEL_ERROR_NOT_IMPLEMENTED;   /* stopped */
-    if (a->dataByteOffset == 0u)
-        return hle_unmodelled_stop(hle_import_name(sr_last_nid), "ID %u: the fed prefix ends "
-                                   "before the track's 'data' chunk header, so no frame has a "
-                                   "file offset to decode (#322)", (unsigned)(a - s_atrac));
     uint32_t out = A1, decAddr = A2, finAddr = A3, remAddr = stack_arg(s, 0);
     int n = 0, finished = 0;
     /* Past the end of a track that does not loop, the call is refused and nothing is decoded.
@@ -1655,6 +1681,10 @@ static uint32_t atrac_decode_data(CpuState *s) {
     int skip = 0;
     uint32_t first_err = atrac3_first_frame_rule(a, &skip);
     if (first_err) {
+        if (!s_atrac_first_decode_named || atrac_log_on())
+            fprintf(stderr, "ATRAC_DECODE_REFUSED: ID %u: an ATRAC3 track with start delay %u -> 0x%08x, as "
+                            "on a PSP (#1096)\n", (unsigned)(a - s_atrac), a->at3FactDelay, first_err);
+        s_atrac_first_decode_named = 1;
         /* Measured: 0 samples. The other outputs are not recorded, and a
          * repeated call (which refuses again here, nothing being consumed)
          * was not measured. */

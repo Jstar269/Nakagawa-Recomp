@@ -450,8 +450,10 @@ HANDLER_METADATA: dict[str, HandlerMetadata] = {
             "PSPAutotests tests/audio/atrac/setdata.expected (e37443a6, recorded on a PSP): 0x80630005 for an id not in use, 0x80630011 for no bytes, 0x80630006 for zeroed data",
             "tests/native/hle_thread_selftest.c:test_atrac_context_abi",
             "tests/native/hle_thread_selftest.c:test_at3_set_data_delay_2048_1096",
+            "tests/native/hle_thread_selftest.c:test_atrac_first_piece_too_short_5930",
+            "tests/native/hle_thread_selftest.c:test_atrac_riff_size_too_small_5930",
         ],
-        "limitation": "the recorded refusals are reproduced for RIFF tracks; a track of the other kind than the id (0x80630007) has no test here",
+        "limitation": "the recorded refusals are reproduced for RIFF tracks; 0x80630011 for a first piece that ends before the data chunk, 0x80630006 for a file without one, and playing the data behind a RIFF size that is too small are inferred, not measured (#5930); a track of the other kind than the id (0x80630007) has no test here",
     },
     "h_AtracSetDataAndGetID": {
         "status": "partial",

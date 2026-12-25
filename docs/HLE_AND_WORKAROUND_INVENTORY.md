@@ -243,10 +243,12 @@ Semantic handler census: **666** handlers across **30** API families, covering *
   - Evidence: public ABI (PSPSDK pspatrac3.h)
   - Evidence: tests/native/hle_thread_selftest.c:test_atrac_aa3_and_reinit_1379
 - **`h_AtracSetData`** (`sceAtrac`): `sceAtracSetData` (0x0e2a73ab)
-  - Limitation: the recorded refusals are reproduced for RIFF tracks; a track of the other kind than the id (0x80630007) has no test here
+  - Limitation: the recorded refusals are reproduced for RIFF tracks; 0x80630011 for a first piece that ends before the data chunk, 0x80630006 for a file without one, and playing the data behind a RIFF size that is too small are inferred, not measured (#5930); a track of the other kind than the id (0x80630007) has no test here
   - Evidence: PSPAutotests tests/audio/atrac/setdata.expected (e37443a6, recorded on a PSP): 0x80630005 for an id not in use, 0x80630011 for no bytes, 0x80630006 for zeroed data
   - Evidence: tests/native/hle_thread_selftest.c:test_atrac_context_abi
   - Evidence: tests/native/hle_thread_selftest.c:test_at3_set_data_delay_2048_1096
+  - Evidence: tests/native/hle_thread_selftest.c:test_atrac_first_piece_too_short_5930
+  - Evidence: tests/native/hle_thread_selftest.c:test_atrac_riff_size_too_small_5930
 - **`h_AtracSetDataAndGetID`** (`sceAtrac`): `sceAtracSetDataAndGetID` (0x7a20e7af)
   - Limitation: a refused track keeps no id; tracks other than RIFF ATRAC3 and ATRAC3+ are refused
   - Evidence: PSPAutotests tests/audio/atrac/setdata.expected (e37443a6, recorded on a PSP): 0x80630006 for zeroed data, an id otherwise

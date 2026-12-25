@@ -38216,8 +38216,8 @@ static void test_atrac_context_abi(void) {
     expect(sr_syscall(&cpu, NID_SCE_ATRAC_SET_DATA) == ATRAC_ERROR_SIZE_TOO_SMALL,
            "sceAtracSetData rejects a guest span that crosses the arena boundary");
 
-    /* Minimal RIFF/WAVE/fact envelope: enough to exercise the production
-     * sample-count parser without embedding any game-derived bytes. */
+    /* Minimal RIFF/WAVE envelope of a fact chunk and a data chunk's header: enough to exercise the
+     * production sample-count parser without embedding any game-derived bytes. */
     g_mem[0] = 'R'; g_mem[1] = 'I'; g_mem[2] = 'F'; g_mem[3] = 'F';
     /* Deliberately describe a larger track than this supplied prefix: streamed
      * sceAtracSetData calls may provide only the first buffer-sized window. */
@@ -38226,6 +38226,8 @@ static void test_atrac_context_abi(void) {
     g_mem[12] = 'f'; g_mem[13] = 'a'; g_mem[14] = 'c'; g_mem[15] = 't';
     g_mem[16] = 4; g_mem[17] = 0; g_mem[18] = 0; g_mem[19] = 0;
     g_mem[20] = 0; g_mem[21] = 0x10; g_mem[22] = 0; g_mem[23] = 0;
+    memcpy(&g_mem[24], "data", 4);
+    fixture_wr32(&g_mem[28], 0xfe8u);
     cpu.r[4] = ids[0];
     cpu.r[5] = 0x08000000u;
     cpu.r[6] = 44;
@@ -38257,7 +38259,7 @@ static void test_atrac_context_abi(void) {
            MEM_R32(0x08000040u) == 0x0fffu,   /* the last of 0x1000 samples */
            "sceAtracSetData preserves the prior context after malformed input");
 
-    /* An accepted fact-only prefix is honest linear mode: no frame-size or
+    /* An accepted prefix with no fmt chunk is honest linear mode: no frame-size or
      * ring metadata is invented, so the stream interface reports nothing
      * writable and remaining frames keep the ALLDATA sentinel. */
     cpu.r[4] = ids[0];
@@ -38268,12 +38270,12 @@ static void test_atrac_context_abi(void) {
            MEM_R32(0x08000100u) == 0x08000000u &&
            MEM_R32(0x08000104u) == 0u &&
            MEM_R32(0x08000108u) == 0u,
-           "fact-only prefix: linear mode reports no invented ring contract");
+           "prefix without a fmt chunk: linear mode reports no invented ring contract");
     cpu.r[4] = ids[0];
     cpu.r[5] = 0x0800010cu;
     expect(sr_syscall(&cpu, NID_SCE_ATRAC_GET_REMAIN_FRAME) == 0 &&
            MEM_R32(0x0800010cu) == 0xFFFFFFFFu,
-           "fact-only prefix: remaining frames stay ALLDATA_IS_ON_MEMORY");
+           "prefix without a fmt chunk: remaining frames stay ALLDATA_IS_ON_MEMORY");
 
     /* A later SetData carrying a complete header (fmt blockAlign + data
      * offset) must replace the linear mode with the real streaming contract. */
@@ -38332,7 +38334,8 @@ static void test_atrac_context_abi(void) {
            "the rejected SetDataAndGetID slot is reusable, not half-configured");
 
     /* A chunk whose declared payload runs past the fed bytes must be rejected
-     * too: the parser may not read beyond the validated guest span. */
+     * too: the parser may not read beyond the validated guest span. The file goes on, so the
+     * piece is too short (#5930). */
     cpu.r[4] = ids[7];
     expect(sr_syscall(&cpu, NID_SCE_ATRAC_RELEASE_ID) == 0,
            "sceAtracReleaseAtracID frees id 7 for the truncated-payload check");
@@ -38351,7 +38354,7 @@ static void test_atrac_context_abi(void) {
     g_mem[0x328] = 4; g_mem[0x329] = 0; g_mem[0x32a] = 0; g_mem[0x32b] = 0;   /* sz = 4, payload cut off */
     cpu.r[4] = 0x08000300u;
     cpu.r[5] = 0x2eu;                                  /* 46 bytes: fact payload truncated */
-    expect(sr_syscall(&cpu, NID_SCE_ATRAC_SET_DATA_AND_GET_ID) == ATRAC_ERROR_UNKNOWN_FORMAT,
+    expect(sr_syscall(&cpu, NID_SCE_ATRAC_SET_DATA_AND_GET_ID) == ATRAC_ERROR_SIZE_TOO_SMALL,
            "sceAtracSetDataAndGetID rejects a chunk payload past the fed bytes");
     cpu.r[4] = ATRAC_CODEC_AT3PLUS;
     expect(sr_syscall(&cpu, NID_SCE_ATRAC_GET_ID) == 7,
@@ -56472,7 +56475,7 @@ static void test_td24c_atrac_info_batch(void) {
                "info fixture releases its ATRAC context");
     }
 
-    /* ---- 2. fact-only prefix: no fmt parsed, linear mode ---- */
+    /* ---- 2. a prefix without a fmt chunk: linear mode ---- */
     {
         uint32_t id = td24b_dispatch4(NID_SCE_ATRAC_GET_ID, ATRAC_CODEC_AT3PLUS, 0u, 0u, 0u);
         expect(id < 8u, "prefix fixture allocates a tracked ATRAC context");
@@ -56485,8 +56488,10 @@ static void test_td24c_atrac_info_batch(void) {
         td24c_wr32(TD24C_PREFIX + 12u, 0x74636166u);
         td24c_wr32(TD24C_PREFIX + 16u, 4u);
         td24c_wr32(TD24C_PREFIX + 20u, 0x1000u);
+        td24c_wr32(TD24C_PREFIX + 24u, 0x61746164u);
+        td24c_wr32(TD24C_PREFIX + 28u, 0xfe8u);
         expect(td24b_dispatch4(NID_SCE_ATRAC_SET_DATA, id, TD24C_PREFIX, 44u, 0u) == 0u,
-               "prefix fixture feeds a fact-only envelope");
+               "prefix fixture feeds an envelope without a fmt chunk");
         MEM_W32(TD24C_OUT, TD24C_SENTINEL);
         expect(td24b_dispatch4(NID_SCE_ATRAC_GET_CHANNEL, id, TD24C_OUT, 0u, 0u) == 0u &&
                    MEM_R32(TD24C_OUT) == 0u,
@@ -56759,19 +56764,15 @@ static void test_atrac_fact_fit_3703(void) {
                 expect(ok, what);
             }
         }
-        /* No record covers a 12-byte fact chunk, or a first piece that ends before the data chunk. */
+        /* No record covers a 12-byte fact chunk. */
         const uint32_t overrun = frames * spf;
         td1096_build_at3_frames(TRACK, tag, frames, overrun, 0x400u);
-        uint32_t id = td24b_dispatch4(NID_SCE_ATRAC_SET_DATA_AND_GET_ID, TRACK, FACT_END, 0u, 0u);
-        expect(id < 8u, plus ? "ATRAC3+: a piece without the data chunk header is not measured against it"
-                             : "ATRAC3: a piece without the data chunk header is not measured against it");
-        if (id < 8u) (void)td24b_dispatch4(NID_SCE_ATRAC_RELEASE_ID, id, 0u, 0u, 0u);
         uint8_t *track = &g_mem[TRACK - 0x08000000u];
         memmove(track + FACT_END + 4u, track + FACT_END, size - FACT_END);
         fixture_wr32(track + 4u, size + 4u - 8u);
         fixture_wr32(track + 56u, 12u);
         fixture_wr32(track + FACT_END, 0x400u);
-        id = td24b_dispatch4(NID_SCE_ATRAC_SET_DATA_AND_GET_ID, TRACK, size + 4u, 0u, 0u);
+        const uint32_t id = td24b_dispatch4(NID_SCE_ATRAC_SET_DATA_AND_GET_ID, TRACK, size + 4u, 0u, 0u);
         expect(id < 8u, plus ? "ATRAC3+: a 12-byte fact chunk keeps its acceptance (not measured)"
                              : "ATRAC3: a 12-byte fact chunk keeps its acceptance (not measured)");
         if (id < 8u) (void)td24b_dispatch4(NID_SCE_ATRAC_RELEASE_ID, id, 0u, 0u, 0u);
@@ -57030,6 +57031,139 @@ static void test_atrac_refusal_named_once_5930(void) {
     if (id < 8u) (void)td24b_dispatch4(NID_SCE_ATRAC_RELEASE_ID, id, 0u, 0u, 0u);
 }
 
+/* Play the track of `id` to its end: the calls' counts and samples against s_at5930, or into it. */
+static int16_t s_at5930[24u * 2048u];
+static int at5930_play(uint32_t id, uint32_t samples, int compare) {
+    uint32_t pos = 0u, end = 0u;
+    for (unsigned c = 0; id < 8u && !end && c < 64u; c++) {
+        const int n = tk_decode(id, &end);
+        if (n <= 0 || pos + (uint32_t)n > samples) return 0;
+        for (uint32_t i = 0; i < (uint32_t)n; i++) {
+            const int16_t v = (int16_t)MEM_R16(TK_PCM + i * 4u);
+            if (!compare) s_at5930[pos + i] = v;
+            else if (s_at5930[pos + i] != v) return 0;
+        }
+        pos += (uint32_t)n;
+    }
+    return end == 1u && pos == samples &&
+           td1096_decode(id, TK_PCM, TK_OUT, TK_OUT + 4u, TK_OUT + 8u) == ATRAC_ERROR_DECODE_DATA_AFTER_END;
+}
+
+/* A whole track whose RIFF size is too small for its data chunk, with all of its data in the buffer:
+ * the Set call takes it, and it plays to its last sample. That the RIFF size does not make a PSP refuse
+ * a track is recorded (headerfields.expected, RIFF size 1); that the frames behind it are played is
+ * INFERRED. MUTANT: the loaded data ends at the RIFF size. */
+static void test_atrac_riff_size_too_small_5930(void) {
+    static const uint32_t delays[] = {1024u, 1387u, 1400u, 1854u, 1855u};
+    reset_fixture();
+    sr_hle_init();
+    sr_hle_test_atrac_caps_reset();
+    for (unsigned d = 0; d < sizeof(delays) / sizeof(delays[0]); d++) {
+        const uint32_t samples = TK_AT3_FRAMES * 1024u - delays[d] - 69u;
+        char what[160];
+        uint32_t size = tk_build_at3(delays[d], samples);
+        uint32_t id = tk_open(size);
+        const int reference = at5930_play(id, samples, 0);
+        tk_close(id);
+        for (unsigned way = 0; way < 6u; way++) {
+            /* one byte, one frame and three frames too small; bytes behind the data; the halfway calls */
+            const uint32_t less = way == 0u ? 1u : way == 2u ? 3u * TD_MONO_FRAME : TD_MONO_FRAME;
+            const uint32_t extra = way == 3u ? 5u * TD_MONO_FRAME : 0u;
+            (void)tk_build_at3(delays[d], samples);
+            memset(&g_mem[TK_FILE - 0x08000000u + size], 0x5a, extra);
+            td24c_wr32(TK_FILE + 4u, size - less - 8u);
+            if (way < 4u) {
+                id = tk_open(size + extra);
+            } else {
+                memcpy(&g_mem[TK_RING - 0x08000000u], &g_mem[TK_FILE - 0x08000000u], size);
+                id = tk_call(NID_SCE_ATRAC_GET_ID, ATRAC_CODEC_AT3, 0u, 0u, 0u);
+                const uint32_t rc = way == 4u ? tk_call(NID_SCE_ATRAC_SET_DATA, id, TK_RING, size, 0u)
+                                              : tk_call(NID_SCE_ATRAC_SET_HALFWAY_BUFFER, id, TK_RING, size, size + 64u);
+                if (rc != 0u) { tk_close(id); id = 0xffffffffu; }
+            }
+            snprintf(what, sizeof(what), "#5930: delay %u, a RIFF size %u bytes too small, way %u: the track plays whole",
+                     (unsigned)delays[d], (unsigned)less, way);
+            expect(reference && at5930_play(id, samples, 1), what);
+            tk_close(id);
+        }
+    }
+    /* ATRAC3+, silent frames: the counts and the end. */
+    const uint32_t size = tk_build_at3p(0x800u);
+    td24c_wr32(TK_FILE + 4u, size - 2u * TK_AT3P_FRAME - 8u);
+    const uint32_t id = tk_open(size);
+    uint32_t end = 0u, pos = 0u;
+    int n = id < 8u;
+    for (unsigned c = 0; n > 0 && !end && c < TK_AT3P_FRAMES; c++) {
+        n = tk_decode(id, &end);
+        pos += n > 0 ? (uint32_t)n : 0u;
+    }
+    expect(end == 1u && pos == TK_AT3P_SAMPLES, "#5930: an ATRAC3+ track with a RIFF size two frames too small plays whole");
+    tk_close(id);
+}
+
+/* A first piece that ends before the header of the data chunk is refused with 0x80630011 by every Set
+ * call, whatever its length, and with it no ID is given and an ID keeps its track. INFERRED from
+ * setdata.expected, which has this code for no bytes at all. A track that is there whole and has no data
+ * chunk, or a broken one, cannot be read: 0x80630006, INFERRED from the same file's zeroed data.
+ * MUTANT: the piece is measured with the RIFF size; MUTANT: only pieces after the fmt chunk count. */
+static void test_atrac_first_piece_too_short_5930(void) {
+    static const struct { uint32_t nid; int takes_id, halfway; } calls[] = {
+        {NID_SCE_ATRAC_SET_DATA, 1, 0}, {NID_SCE_ATRAC_SET_HALFWAY_BUFFER, 1, 1},
+        {NID_SCE_ATRAC_SET_MOUT_DATA, 1, 0}, {NID_SCE_ATRAC_SET_MOUT_HALFWAY_BUFFER, 1, 1},
+        {NID_SCE_ATRAC_SET_DATA_AND_GET_ID, 0, 0}, {NID_SCE_ATRAC_SET_HALFWAY_BUFFER_AND_GET_ID, 0, 1},
+        {NID_SCE_ATRAC_SET_MOUT_DATA_AND_GET_ID, 0, 0}, {NID_SCE_ATRAC_SET_MOUT_HALFWAY_BUFFER_AND_GET_ID, 0, 1},
+    };
+    enum { TOO_SHORT = 0x80630011u, ROOM = 0x1000u };
+    reset_fixture();
+    sr_hle_init();
+    sr_hle_test_atrac_caps_reset();
+    const uint32_t stops = sr_hle_test_unmodelled_stops();
+    for (unsigned plus = 0; plus < 2u; plus++) {
+        const uint32_t codec = plus ? ATRAC_CODEC_AT3PLUS : ATRAC_CODEC_AT3, header = plus ? 0x60u : TD1096_HEADER;
+        const uint32_t size = plus ? tk_build_at3p(0x800u) : tk_build_at3(1024u, TK_AT3_SAMPLES);
+        uint32_t end = 0u;
+        const int first = plus ? 1680 : 955;
+        char what[120];
+        for (unsigned c = 0; c < 8u; c++) {
+            const uint32_t held = tk_call(NID_SCE_ATRAC_GET_ID, codec, 0u, 0u, 0u);
+            int ok = held < 8u;
+            memcpy(&g_mem[TK_RING - 0x08000000u + 0x10000u], &g_mem[TK_FILE - 0x08000000u], size);
+            ok = ok && tk_call(NID_SCE_ATRAC_SET_DATA, held, TK_RING + 0x10000u, size, 0u) == 0u;
+            memcpy(&g_mem[TK_RING - 0x08000000u], &g_mem[TK_FILE - 0x08000000u], ROOM);
+            for (uint32_t piece = 44u; ok && piece < header; piece++) {
+                const uint32_t room = calls[c].halfway ? (uint32_t)ROOM : 0u;
+                ok = (calls[c].takes_id ? tk_call(calls[c].nid, held, TK_RING, piece, room)
+                                        : tk_call(calls[c].nid, TK_RING, piece, room, 0u)) == (uint32_t)TOO_SHORT;
+            }
+            ok = ok && tk_decode(held, &end) == first;
+            const uint32_t next = tk_call(NID_SCE_ATRAC_GET_ID, codec, 0u, 0u, 0u);
+            ok = ok && next == held + 1u;
+            snprintf(what, sizeof(what), "#5930: %s, Set call %u: every piece that ends before the sound is too short",
+                     plus ? "ATRAC3+" : "ATRAC3", c);
+            expect(ok, what);
+            tk_close(next);
+            tk_close(held);
+        }
+        const uint32_t id = tk_call(NID_SCE_ATRAC_SET_HALFWAY_BUFFER_AND_GET_ID, TK_RING, header, size, 0u);
+        expect(id < 8u, plus ? "#5930: ATRAC3+: a piece that holds the data header is long enough"
+                             : "#5930: ATRAC3: a piece that holds the data header is long enough");
+        tk_close(id);
+        /* Not too short, but nothing to play: the file ends without a data chunk, or a chunk runs past it. */
+        td24c_wr32(TK_FILE + 4u, header - 8u - 8u);
+        const uint32_t none = tk_open(header - 8u), behind = tk_open(header + 400u);
+        td24c_wr32(TK_FILE + 4u, size - 8u);
+        td24c_wr32(TK_FILE + header - 20u, 0x7fffff00u);   /* the fact chunk's size */
+        const uint32_t broken = tk_open(header + 400u);
+        tk_close(none);
+        tk_close(behind);
+        tk_close(broken);
+        expect(none == ATRAC_ERROR_UNKNOWN_FORMAT && behind == none && broken == none,
+               plus ? "#5930: ATRAC3+: a file without a data chunk, or with a broken chunk, cannot be read"
+                    : "#5930: ATRAC3: a file without a data chunk, or with a broken chunk, cannot be read");
+    }
+    expect(sr_hle_test_unmodelled_stops() == stops, "#5930: none of these pieces stops the run");
+}
+
 /* ---- issue #1379, second half: the AA3 entry points and per-codec Reinit ----
  *
  * sceAtracSetAA3DataAndGetID(buf, bufSize, fileSize, metadataSizeAddr) and
@@ -57058,6 +57192,46 @@ static void at1379_build_aa3(uint32_t base, uint8_t codecByte) {
 static uint32_t at1379_reinit(uint32_t at3, uint32_t at3plus) {
     return td24b_dispatch4(AT1379_NID_REINIT, at3, at3plus, 0u, 0u);
 }
+/* The other ways a music track is refused leave one line a run too, without SR_ATRACLOG: the AA3 calls,
+ * and an ATRAC3 track whose first decode a PSP refuses (delays 1 .. 954, #1096). */
+static void test_atrac_quiet_refusals_named_5930(void) {
+    enum { AA3 = 0x08002000u, AA3_SIZE = 128u };
+    char log[4096];
+    FILE *capture = NULL;
+    int saved_fd = -1, ok = 1;
+    reset_fixture();
+    sr_hle_init();
+    sr_hle_test_atrac_caps_reset();
+    sr_hle_test_atrac_refusals_reset();
+    const int capturing = hle_data_stderr_capture_begin(&capture, &saved_fd);
+    for (int i = 0; i < 3; i++) {
+        at1379_build_aa3(AA3, 1u);
+        ok = ok && td24b_dispatch4(NID_SCE_ATRAC_SET_AA3_DATA_AND_GET_ID, AA3, AA3_SIZE, 4096u, 0u) == ATRAC_ERROR_UNKNOWN_FORMAT &&
+             td24b_dispatch4(NID_SCE_ATRAC_SET_AA3_DATA_AND_GET_ID, AA3, 9u, 4096u, 0u) == AT1379_AA3_SIZE_TOO_SMALL;
+        at1379_build_aa3(AA3, 5u);
+        ok = ok && td24b_dispatch4(NID_SCE_ATRAC_SET_AA3_HALFWAY_BUFFER_AND_GET_ID, AA3, AA3_SIZE, 4096u, 8192u) == AT1379_AA3_INVALID_DATA;
+        (void)tk_build_at3(500u, 10000u);
+        const uint32_t id = tk_open(TD1096_HEADER + TK_AT3_FRAMES * TD_MONO_FRAME);
+        for (int again = 0; again < 2; again++)
+            ok = ok && id < 8u && td1096_decode(id, TK_PCM, TK_OUT, TK_OUT + 4u, TK_OUT + 8u) == 0x80630002u;
+        tk_close(id);
+    }
+    /* A track of another container is a kind of its own: the RIFF calls still name theirs. */
+    td24c_wr16(TK_FILE + 20u, 1u);
+    ok = ok && tk_open(1024u) == ATRAC_ERROR_UNKNOWN_FORMAT;
+    log[0] = '\0';
+    if (capturing) hle_data_stderr_capture_end(capture, saved_fd, log, sizeof(log));
+    expect(ok && capturing, "#5930: the AA3 calls and the first decode refuse as before");
+    expect(count_occurrences(log, "ATRAC_AA3_UNSUPPORTED: ") == 1 &&
+               count_occurrences(log, "SetAA3DataAndGetID buf=0x08002000 readSize=9 bufSize=9 -> 0x80631004") == 1 &&
+               count_occurrences(log, "-> 0x80631003") == 1,
+           "#5930: each refusal of an AA3 track is one line in the log");
+    expect(count_occurrences(log, "ATRAC_DECODE_REFUSED: ") == 1 &&
+               count_occurrences(log, "start delay 500 -> 0x80630002") == 1,
+           "#5930: a first decode that is refused is one line in the log, with the delay and the code");
+    expect(count_occurrences(log, "-> 0x80630006") == 1, "#5930: an AA3 refusal does not use up the RIFF calls' line");
+}
+
 static void test_atrac_aa3_and_reinit_1379(void) {
     enum { AA3 = 0x08002000u, AA3_SIZE = 128u };
     reset_fixture();
@@ -57521,7 +57695,7 @@ static void test_atrac_context_state_write_322(void) {
     sr_hle_test_partition_reset();
 }
 
-/* #322: an ATRAC3+ prefix with a fact chunk and no fmt chunk is a track whose frame size is 0,
+/* #322: an ATRAC3+ prefix with fact and data chunks and no fmt chunk is a track whose frame size is 0,
  * kept as ALL_DATA_LOADED. A streamed state written into its context must stop the run by name:
  * the remaining-frame and reset arithmetic divide by the frame size. The dividing calls run only
  * once the stop has been counted, so a build that takes the state fails here instead of crashing. */
@@ -57542,13 +57716,15 @@ static void test_atrac_context_zero_frame_322(void) {
     MEM_W32(TRACK + 0x10u, 8u);
     MEM_W32(TRACK + 0x14u, 2048u);         /* samples */
     MEM_W32(TRACK + 0x18u, 0u);            /* delay */
+    MEM_W32(TRACK + 0x1cu, 0x61746164u);   /* "data" */
+    MEM_W32(TRACK + 0x20u, 0xfe4u);
     uint32_t id = td24b_dispatch4(NID_SCE_ATRAC_GET_ID, 0x1000u /* ATRAC3+ */, 0u, 0u, 0u);
     uint32_t set = id < 8u ? td24b_dispatch4(NID_SCE_ATRAC_SET_DATA, id, TRACK, 0x40u, 0u) : 1u;
     uint32_t ctx = set == 0u ? td24b_dispatch4(NID_SCE_ATRAC_GET_CONTEXT_ADDRESS, id, 0u, 0u, 0u) : 0u;
     const uint32_t info = ctx + 0x80u;
     int ready = ctx >= 0x08a00000u && ctx < 0x0a000000u;
     expect(ready && MEM_R8(info + 0x15u) == 2u && MEM_R16(info + 0x18u) == 0u,
-           "zero-frame fixture: a fact-only ATRAC3+ prefix is ALL_DATA_LOADED with frame size 0");
+           "zero-frame fixture: an ATRAC3+ prefix without a fmt chunk is ALL_DATA_LOADED with frame size 0");
     if (ready) {
         uint32_t stops = sr_hle_test_unmodelled_stops();
         MEM_W8(info + 0x15u, 4u);   /* STREAMED_WITHOUT_LOOP */
@@ -87350,9 +87526,9 @@ static uint32_t au03_build_at3p(uint32_t frames, uint32_t fact_samples, uint32_t
     return file_size;
 }
 
-/* A prefix with no frame grid cannot be decoded: no frame size (a fact-only ATRAC3+ prefix), or a
- * frame size but no 'data' chunk header yet. Each DecodeData stops the run by name instead of
- * reporting 0 samples as success or decoding the RIFF header as frame 0. */
+/* A track with no frame size (an ATRAC3+ prefix without a fmt chunk) cannot be decoded: DecodeData stops
+ * the run by name instead of reporting 0 samples as success. A prefix that ends before the 'data' chunk
+ * header is refused by the Set call (#5930), so no decode takes the RIFF header for frame 0. */
 static void test_atrac_decode_without_frame_grid(void) {
     reset_fixture();
     sr_hle_init();
@@ -87366,8 +87542,10 @@ static void test_atrac_decode_without_frame_grid(void) {
     MEM_W32(AU03_TRACK + 0x0cu, 0x74636166u);
     MEM_W32(AU03_TRACK + 0x10u, 8u);
     MEM_W32(AU03_TRACK + 0x14u, 2048u);
+    MEM_W32(AU03_TRACK + 0x1cu, 0x61746164u);
+    MEM_W32(AU03_TRACK + 0x20u, 0xfe4u);
     expect(td24b_dispatch4(NID_SCE_ATRAC_SET_DATA, id, AU03_TRACK, 0x40u, 0u) == 0u,
-           "no frame grid: SetData takes a fact-only ATRAC3+ prefix");
+           "no frame grid: SetData takes an ATRAC3+ prefix without a fmt chunk");
     uint32_t stops = sr_hle_test_unmodelled_stops();
     uint32_t ret = td1096_decode(id, AU03_PCM, AU03_OUT_N, AU03_OUT_END, AU03_OUT_REMAIN);
     expect(ret != 0u && sr_hle_test_unmodelled_stops() == stops + 1u,
@@ -87375,12 +87553,10 @@ static void test_atrac_decode_without_frame_grid(void) {
 
     /* fmt and fact, then the prefix ends before the 'data' chunk header. */
     (void)au03_build_at3p(4u, 4096u, 0u);
-    expect(td24b_dispatch4(NID_SCE_ATRAC_SET_DATA, id, AU03_TRACK, 48u, 0u) == 0u,
-           "no frame grid: SetData takes a prefix that ends before the data chunk");
     stops = sr_hle_test_unmodelled_stops();
-    ret = td1096_decode(id, AU03_PCM, AU03_OUT_N, AU03_OUT_END, AU03_OUT_REMAIN);
-    expect(ret != 0u && sr_hle_test_unmodelled_stops() == stops + 1u,
-           "DecodeData on a track with no data offset stops by name, not a decode of the header");
+    expect(td24b_dispatch4(NID_SCE_ATRAC_SET_DATA, id, AU03_TRACK, 48u, 0u) == ATRAC_ERROR_SIZE_TOO_SMALL &&
+               sr_hle_test_unmodelled_stops() == stops,
+           "no frame grid: SetData refuses a prefix that ends before the data chunk, and the run goes on");
     (void)td24b_dispatch4(NID_SCE_ATRAC_RELEASE_ID, id, 0u, 0u, 0u);
 }
 
@@ -87738,7 +87914,7 @@ static int run_atrac_zero_frame_child(const char *route) {
     const uint32_t stops = sr_hle_test_unmodelled_stops();
     uint32_t id = td24b_dispatch4(NID_SCE_ATRAC_GET_ID, 0x1000u /* ATRAC3+ */, 0u, 0u, 0u);
     if (id >= 8u) return 2;
-    /* A fact-only ATRAC3+ prefix: RIFF, WAVE and a fact chunk, no fmt chunk. */
+    /* An ATRAC3+ prefix with RIFF, WAVE, a fact chunk and the data chunk's header, no fmt chunk. */
     for (uint32_t b = 0; b < 0x40u; b++) MEM_W8(TRACK + b, 0u);
     MEM_W32(TRACK + 0x00u, 0x46464952u);
     MEM_W32(TRACK + 0x04u, 0x1000u);
@@ -87746,6 +87922,8 @@ static int run_atrac_zero_frame_child(const char *route) {
     MEM_W32(TRACK + 0x0cu, 0x74636166u);
     MEM_W32(TRACK + 0x10u, 8u);
     MEM_W32(TRACK + 0x14u, 2048u);
+    MEM_W32(TRACK + 0x1cu, 0x61746164u);
+    MEM_W32(TRACK + 0x20u, 0xfe4u);
     if (td24b_dispatch4(NID_SCE_ATRAC_SET_DATA, id, TRACK, 0x40u, 0u) != 0u) return 2;
     uint32_t ctx = td24b_dispatch4(NID_SCE_ATRAC_GET_CONTEXT_ADDRESS, id, 0u, 0u, 0u);
     if (ctx < 0x08a00000u || ctx >= 0x0a000000u || MEM_R16(ctx + 0x80u + 0x18u) != 0u) return 2;
@@ -89361,6 +89539,9 @@ static int hle_selftest_main(int argc, char **argv) {
     test_atrac_set_entry_points_1379();
     test_atrac_mout_unreadable_track_5930();
     test_atrac_refusal_named_once_5930();
+    test_atrac_riff_size_too_small_5930();
+    test_atrac_first_piece_too_short_5930();
+    test_atrac_quiet_refusals_named_5930();
     test_atrac_aa3_and_reinit_1379();
     test_atrac_guest_context_322();
     test_atrac_context_ids_loadexec_322();
