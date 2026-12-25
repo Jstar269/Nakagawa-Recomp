@@ -905,6 +905,10 @@ PlayerUiAction player_ui_screen_title(NkUi *ui,
                     result = action(PLAYER_UI_ACTION_HIDE_RENDER_NOTICE, model->title_index,
                                     PLAYER_UI_PRIMARY_NONE);
                 }
+                /* The fonts' note can be on the page too, with a Hide of its own: a screen reader
+                   says which one this is. */
+                nk_ui_access_add(ui, PLAYER_UI_ID_TITLE_RENDER_NOTICE_HIDE,
+                                 NK_UI_STR(TITLE_PICTURE_HEADING));
                 nk_ui_end_container(ui);
             }
             /* One card in the font note's place, with PLAY still the default. */
@@ -1062,15 +1066,14 @@ PlayerUiAction player_ui_screen_title(NkUi *ui,
                     nk_ui_flow_end(ui, &flow);
                 }
             }
-            /* Play online (#5842) under PLAY, which stays the default: Down reaches it, and
-               focus on it shows its line too. */
+            /* Play online (#5842) under PLAY's row, whose first button is the default: Down reaches
+               it, and focus on it shows its line too. */
             if (model->play_online) {
                 NkUiLayout online = layout_make(NK_UI_LAYOUT_COLUMN, sizing_grow(), sizing_fit(),
                                                 NK_UI_SPACE_2);
                 if (nk_ui_begin_container(ui, TITLE_ID_PLAY_ONLINE, &online, NULL)) {
                     if (nk_ui_button(ui, PLAYER_UI_ID_TITLE_PLAY_ONLINE,
-                                     NK_UI_STR(TITLE_PLAY_ONLINE),
-                                     NK_UI_BUTTON_LARGE | NK_UI_BUTTON_NOT_DEFAULT)) {
+                                     NK_UI_STR(TITLE_PLAY_ONLINE), NK_UI_BUTTON_LARGE)) {
                         result = action(PLAYER_UI_ACTION_PLAY_ONLINE, model->title_index,
                                         PLAYER_UI_PRIMARY_NONE);
                     }
@@ -1260,6 +1263,8 @@ PlayerUiAction player_ui_screen_title(NkUi *ui,
                             result = action(PLAYER_UI_ACTION_HIDE_FONT_NOTE, model->title_index,
                                             PLAYER_UI_PRIMARY_NONE);
                         }
+                        nk_ui_access_add(ui, PLAYER_UI_ID_TITLE_FONT_NOTE_HIDE,
+                                         NK_UI_STR(TITLE_FONTS_HEADING));
                         nk_ui_flow_end(ui, &flow);
                         /* Nothing sits to the right of Hide, so by position Right went wherever
                            the widths of the buttons around it put it (#5122). Right from Hide

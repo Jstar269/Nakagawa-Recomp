@@ -956,6 +956,7 @@ NkUiTextBackend nk_ui_text_fixed(void);
 #define NK_UI_EN_SETTINGS_ONLINE_CONSENT_EXACT_HOST_AND_PORTS_FORMAT "To do this, Nakagawa connects to %s on ports %u and %u. It's a community server that Nakagawa doesn't run."
 #define NK_UI_EN_SETTINGS_ONLINE_CONSENT_GAME_ID "- This game's ID: the ID of the game you start, for example ULUS12345"
 #define NK_UI_EN_SETTINGS_ONLINE_CONSENT_HOST_FORMAT "To do this, Nakagawa connects to %s. It's a community server that Nakagawa doesn't run."
+#define NK_UI_EN_SETTINGS_ONLINE_CONSENT_LOCAL_PLAY_ENDS "Local play is on now. It turns off when you choose TURN ON."
 #define NK_UI_EN_SETTINGS_ONLINE_CONSENT_LEAD "Online play lets this game find players over the internet, like it finds nearby players over local wireless."
 #define NK_UI_EN_SETTINGS_ONLINE_CONSENT_MULTIPLAYER_MESSAGES "- The game's own multiplayer messages."
 #define NK_UI_EN_SETTINGS_ONLINE_CONSENT_NAME_MARK "- Your name gets an invisible mark there, so that Nakagawa players can be counted."

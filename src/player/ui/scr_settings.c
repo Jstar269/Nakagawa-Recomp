@@ -3633,6 +3633,13 @@ static void settings_dialog(NkUi *ui, const PlayerUiSettingsModel *model, float 
                             NK_UI_TYPE_CAPTION, theme->muted);
         }
         if (scr_wizard_box_begin(ui, 0u)) {
+            /* Never both (player_app_online_play_turn_on): said first, and only to a player who
+               has Local play on (#5842). */
+            if (model->local_play) {
+                nk_ui_text_role(ui, SET_ID_TEXT + 0x793u,
+                                NK_UI_STR(SETTINGS_ONLINE_CONSENT_LOCAL_PLAY_ENDS),
+                                NK_UI_TYPE_BODY_S, theme->paper);
+            }
             if (compact) {
                 settings_online_play_card_sees(ui, server_line, &line_style, inner - 32.0f,
                                                theme->paper);

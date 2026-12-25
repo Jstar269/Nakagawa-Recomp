@@ -13809,12 +13809,55 @@ class NativePlayerUiTests(unittest.TestCase):
                          ("2", self.TITLE_PLAY_ONLINE), "back on the button of the game's page")
         self.assertEqual({frame["online_play"] for frame in frames}, {"0"})
 
+    def test_next_ui_play_online_comes_back_from_the_server_picker(self) -> None:
+        """#5842: CHANGE SERVER on the card Play online opened goes to the picker, and Escape or its
+        BACK button comes back to the card with the game still waiting: TURN ON starts it. With
+        either way out going to Settings instead, no card is there and nothing starts."""
+        reach = ("KEY_RETURN", "WAIT_LAID_OUT=5000", "KEY_DOWN", "WAIT_LAID_OUT=5000",
+                 "KEY_RETURN", "WAIT_VIEW=online_play_card,10000", "WAIT_LAID_OUT=5000",
+                 "KEY_RIGHT", "WAIT_LAID_OUT=5000", "KEY_RETURN",
+                 "WAIT_VIEW=online_play_servers,5000", "WAIT_LAID_OUT=5000")
+        back = f"MOUSE_ON={int(self.SETTINGS_FOCUS['back'])}"
+        for way, steps in (("Escape", ("KEY_ESCAPE",)),
+                           ("BACK", (back, "WAIT_MS=60", "MOUSE_DOWN", "WAIT_MS=60", "MOUSE_UP"))):
+            with self.subTest(way=way):
+                run, started = self.play_online_run(
+                    (*reach, *steps, "WAIT_VIEW=online_play_card,5000", "WAIT_LAID_OUT=5000",
+                     "KEY_LEFT", "WAIT_LAID_OUT=5000", "KEY_RETURN", "WAIT_MS=1500"))
+                self.assertNotIn("online_play_settings", [view for view, _ in self.screens(run)])
+                self.assertEqual(started, [self.ORIGINAL_GAME], run["stdout"])
+
+    def test_next_ui_play_online_says_that_local_play_turns_off(self) -> None:
+        """#5842: with Local play on, the card Play online opens says that TURN ON ends it, and
+        TURN ON does. NOT NOW leaves Local play on."""
+        address = "192.168.1.20/24"
+        local = {"local_play": True, "local_play_address": address, "local_play_consent": address}
+        prefix = "[PLAYER_UI_TEST] page_text "
+        reach = ("KEY_RETURN", "WAIT_LAID_OUT=5000", "KEY_DOWN", "WAIT_LAID_OUT=5000",
+                 "KEY_RETURN", "WAIT_VIEW=online_play_card,10000", "WAIT_LAID_OUT=5000")
+        for turn_on in (True, False):
+            with self.subTest(turn_on=turn_on):
+                run, started = self.play_online_run(
+                    (*reach, *(("KEY_LEFT", "WAIT_LAID_OUT=5000") if turn_on else ()), "KEY_RETURN",
+                     "WAIT_MS=1500"), settings=local, env_extra={"NK_UI_TEST_PAGE_TEXT": "1"})
+                drawn = " ".join(line[len(prefix):] for line in str(run["stdout"]).splitlines()
+                                 if line.startswith(prefix))
+                self.assertIn("Local play is on now. It turns off when you choose TURN ON.", drawn)
+                self.assertEqual(started, [self.ORIGINAL_GAME] if turn_on else [], run["stdout"])
+                saved = run["settings"]
+                if turn_on:
+                    assert isinstance(saved, dict)
+                    self.assertEqual((saved["online_play"], saved["local_play"]), (True, False))
+                elif isinstance(saved, dict):  # None while nothing was saved
+                    self.assertEqual((saved["online_play"], saved["local_play"]), (False, True))
+
     def test_next_ui_play_online_later_use_with_a_controller(self) -> None:
         """#5842: with the server agreed to before, a controller alone starts the original game
         in one press, in a 640 x 480 window at 150% text too, where the row above wraps and
         takes one more Down; PLAY beside it starts Ace."""
         consented = {"online_play": True, "online_play_server": "socom.cc",
-                     "online_play_consent": "socom.cc", "text_size": 150}
+                     "online_play_consent": "socom.cc", "online_play_consent_card": 2,
+                     "text_size": 150}
         opened = ("PAD_SOUTH", "WAIT_LAID_OUT=5000")
         for width, height in ((1280, 720), (640, 480)):
             with self.subTest(width=width):

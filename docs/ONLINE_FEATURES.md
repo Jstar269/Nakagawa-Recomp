@@ -623,7 +623,8 @@ client already speaks, so the same client serves Local play and Online play.
   device's address and subnet, `a.b.c.d` to join); Local play is on only while `local_play_consent` names that
   address. **Host here** offers this device's private
   or link-local IPv4 addresses one at a time; **Join another device** opens the address editor. No broadcast
-  discovery. Turning Local play on turns Online play off, and the other way round.
+  discovery. Turning Local play on turns Online play off, and the other way round:
+  both cards say so, Online play's while Local play is on.
 - **The host** (`src/core/nk_adhoc_lan_host.c`; its lobby adapted from PPSSPP's `proAdhocServer.cpp` at
   `3bc60270`, `derived-translated`; its data relay written from the wire format the project's own client
   implements) runs inside the hosting game, from the game's ad hoc start (`sceNetAdhocctlInit`) to its end (Term,
