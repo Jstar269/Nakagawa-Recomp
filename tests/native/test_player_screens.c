@@ -52,6 +52,7 @@
 #define ENHANCED_TEST_LEFT_ID NK_UI_ID(NK_UI_ID_SCREEN_SETTINGS, 0x000542u)
 /* The picker's scrolling list and its scroll bar (scr_settings.c SET_ID_ONLINE_PLAY_*). */
 #define ONLINE_PLAY_TEST_LIST NK_UI_ID(NK_UI_ID_SCREEN_SETTINGS, 0x001000u + 0x7E1u)
+#define ONLINE_ROWS_TEST_BOX NK_UI_ID(NK_UI_ID_SCREEN_SETTINGS, 0x000560u) /* SET_ID_ONLINE_ROWS */
 #define ONLINE_PLAY_TEST_TRACK NK_UI_ID(NK_UI_ID_SCREEN_SETTINGS, 0x001000u + 0x7E2u)
 /* The own server's row, its note the last line inside it (scr_settings.c). */
 #define ONLINE_PLAY_TEST_OWN_CAPTION PLAYER_UI_ID_SETTINGS_ONLINE_PLAY_SERVER
@@ -537,6 +538,8 @@ static bool g_online_play_picker_off = false;
 /* Show news (#5061): a build with no news transport, and one where Show news is stored On. */
 static bool g_news_unavailable = false;
 static bool g_news_stored_on = false;
+static bool g_cover_art_unavailable = false;
+static bool g_cover_art_stored_on = false;
 
 /* The check rows player_state.c gives a disc, in its words (#1302). */
 static const PlayerUiCheckRow k_disc_rows_ready[] = {
@@ -865,7 +868,8 @@ static PlayerUiAction draw_settings_case(NkUi *ui, FlowCase which) {
     settings.discord_presence = which == FLOW_SETTINGS_ONLINE_DISCORD_ON;
     settings.news_available = !g_news_unavailable;
     settings.online_news = g_news_stored_on;
-    settings.download_cover_art = false;
+    settings.cover_art_available = !g_cover_art_unavailable;
+    settings.download_cover_art = g_cover_art_stored_on;
     settings.cheats = false;
     settings.shared_cache_size = g_storage_measuring ? NK_UI_STR(SETTINGS_MEASURING) : "42.5 MB";
     settings.tools_size = g_storage_measuring ? NK_UI_STR(SETTINGS_MEASURING) : "12.3 GB";
@@ -5907,7 +5911,8 @@ static void test_settings_pages(void) {
                                    NK_UI_EN_ADAPTER_MODE_ENHANCED_DESCRIPTION, NULL, true),
           "a game's Enhanced page says whose it is, what each part follows and why it has no Ace");
     g_enhanced_focus_id = 0u;
-    CHECK(flow_case_shows(FLOW_SETTINGS_ONLINE, 1280, 800, "SHOW NEWS: OFF"),
+    /* The rows scroll; 900 high shows them all in the test font, wider than the shipped one. */
+    CHECK(flow_case_shows(FLOW_SETTINGS_ONLINE, 1280, 900, "SHOW NEWS: OFF"),
           "Show news is off by default");
     /* #2007, #4834: the options step and the Online and developer page offer no Online mode
        switch or Reports button. #4259: their one line tells the player to turn on online
@@ -5917,15 +5922,13 @@ static void test_settings_pages(void) {
               strstr(dump, "aren't built") == NULL &&
               strstr(dump, "ONLINE MODE") == NULL &&
               strstr(dump, "REPORTS:") == NULL && strstr(dump, "\"DEVELOPER MODE: ") != NULL &&
-              strstr(dump, "\"ONLINE PLAY: ") != NULL,
+              strstr(dump, "\"ONLINE PLAY (EXPERIMENTAL): ") != NULL,
           "Online and developer shows one plain line instead of an inert online switch");
     CHECK(dump_flow_case(FLOW_SETTINGS_ONLINE, dump, sizeof(dump)) &&
-              strstr(dump, "\"ONLINE PLAY: OFF\"") != NULL &&
-              strstr(dump, "ONLINE PLAY (EXPERIMENTAL)") == NULL,
-          "Online play stays plain on PC");
-    CHECK(dump_flow_case(FLOW_SETTINGS_ONLINE_DEVICE, dump, sizeof(dump)) &&
+              strstr(dump, "\"ONLINE PLAY (EXPERIMENTAL): OFF\"") != NULL &&
+              dump_flow_case(FLOW_SETTINGS_ONLINE_DEVICE, dump, sizeof(dump)) &&
               strstr(dump, "\"ONLINE PLAY (EXPERIMENTAL): OFF\"") != NULL,
-          "Online play carries the Experimental label on Android");
+          "Online play carries the Experimental label on a PC and on a device (#5833)");
     CHECK(flow_case_fits(FLOW_SETTINGS_ONLINE_PLAY, 960, 540, dump, sizeof(dump)) &&
               strstr(dump, "isn't encrypted") != NULL && strstr(dump, "SOCOM.CC") != NULL &&
               strstr(dump, "a4:c1:b2:c3:d4:e5") != NULL &&
@@ -6027,7 +6030,7 @@ static void test_settings_pages(void) {
        a build that cannot; and a stored On there keeps its row so it can be turned off. */
     CHECK(flow_case_fits(FLOW_SETTINGS_ONLINE, 960, 540, dump, sizeof(dump)) &&
               strstr(dump, "\"DISCORD STATUS: OFF\"") != NULL &&
-              strstr(dump, "through the Discord app on this") != NULL &&
+              dump_says(dump, NK_UI_STR(SHARED_DISCORD_DESCRIPTION)) &&
               strstr(dump, "\"DOWNLOAD COVER ART: OFF\"") != NULL &&
               strstr(dump, "thumbnails.libretro.com") != NULL,
           "Online and developer offers Discord status and opt-in cover art, off by default");
@@ -6096,7 +6099,7 @@ static void test_settings_pages(void) {
         NkUi *ui = screen_ui_create(&config);
         CHECK(ui != NULL, "create UI for the populated Online and developer layout");
         if (ui != NULL) {
-            set_test_viewport(ui, 1280, 800);
+            set_test_viewport(ui, 1280, 960);
             memset(&six, 0, sizeof(six));
             six.page = PLAYER_UI_SETTINGS_PAGE_ONLINE;
             six.developer_mode = true;
@@ -6106,10 +6109,11 @@ static void test_settings_pages(void) {
             six.online_play = true;
             six.online_play_row_value = "On (socom.cc)";
             six.download_cover_art = true;
+            six.cover_art_available = true;
             six.online_news = true;
             six.news_available = true;
             six.logical_width = 1280.0f;
-            six.logical_height = 800.0f;
+            six.logical_height = 960.0f;
             for (int frame = 0; frame < 2; ++frame) {
                 nk_ui_begin(ui, 0.0);
                 (void)player_ui_screen_settings(ui, &six);
@@ -6117,7 +6121,7 @@ static void test_settings_pages(void) {
             }
             CHECK(draw != NULL && nk_ui_dump(ui, dump, sizeof(dump)) > 0u &&
                       strstr(dump, "\"ONLINE MODE") == NULL &&
-                      strstr(dump, "\"ONLINE PLAY: ON (SOCOM.CC)\"") != NULL &&
+                      strstr(dump, "\"ONLINE PLAY (EXPERIMENTAL): ON (SOCOM.CC)\"") != NULL &&
                       strstr(dump, "\"DOWNLOAD COVER ART: ON\"") != NULL &&
                       strstr(dump, "\"SHOW NEWS: ON\"") != NULL &&
                       strstr(dump, "\"CHEAT DATABASE: OPEN\"") != NULL,
@@ -11928,6 +11932,7 @@ static void test_online_page_on_state_and_lead(void) {
         (void)snprintf(value, sizeof value, "On (%s)", model.online_play_server);
         model.online_play_row_value = value;
         model.download_cover_art = true;
+        model.cover_art_available = true;
         model.achievements_available = true;
         model.achievements_enabled = long_host;
         model.logical_width = 1280.0f;
@@ -11939,13 +11944,13 @@ static void test_online_page_on_state_and_lead(void) {
         }
         CHECK(draw != NULL && nk_ui_dump(ui, dump, sizeof(dump)) > 0u, "Online page dumps");
         if (!long_host) {
-            CHECK(strstr(dump, "\"ONLINE PLAY: ON (SOCOM.CC)\"") != NULL &&
+            CHECK(strstr(dump, "\"ONLINE PLAY (EXPERIMENTAL): ON (SOCOM.CC)\"") != NULL &&
                       strstr(dump, "ON: SOCOM") == NULL,
                   "Online play's button names its server in parentheses, one colon");
             CHECK(dump_says(dump, k_warning), "the RetroAchievements warning shows while it is off");
         } else {
-            CHECK(strstr(dump, "\"ONLINE PLAY: ON\"") != NULL,
-                  "a host too wide for the button leaves it reading ONLINE PLAY: ON");
+            CHECK(strstr(dump, "\"ONLINE PLAY (EXPERIMENTAL): ON\"") != NULL,
+                  "a host too wide for the button leaves it reading ON");
             {
                 /* The sentence breaks inside the host only at line ends: the dump's quoted
                    lines, joined without their spaces, read the host whole. */
@@ -12090,8 +12095,8 @@ static void test_cheat_db_page_draws_its_status(void) {
     if (ui != NULL) nk_ui_destroy(ui);
 }
 
-/* #5068: on a device Online play's row is named "Online play (Experimental)", so a host that fits
-   on the button beside "Online play" may not fit beside that name. The button reads "On" and the
+/* #5068, #5833: Online play's row is named "Online play (Experimental)", so a host that fits on
+   the button beside "Online play" may not fit beside that name. The button reads "On" and the
    host moves to the row's sentence where it does not fit beside the name the row shows. */
 static bool online_page_host_on_button(NkHostKind host, const char *server, const char *button) {
     PlayerUiSettingsModel model;
@@ -12117,17 +12122,50 @@ static bool online_page_host_on_button(NkHostKind host, const char *server, cons
     return on_button;
 }
 
-static void test_online_play_device_row_measures_its_own_name(void) {
-    /* Wide enough to leave "Online play (Experimental)" and narrow enough to fit beside
+static void test_online_play_row_measures_its_own_name(void) {
+    /* Wide enough to leave "Online play (Experimental)" and narrow enough to fit beside a bare
        "Online play", at 1280 x 720 with the test font. */
     static const char k_host[] = "league-relay.test";
-    CHECK(online_page_host_on_button(NK_HOST_WINDOWS, k_host,
-                                     "\"ONLINE PLAY: ON (LEAGUE-RELAY.TEST)\""),
-          "on a PC the host fits on the button beside Online play");
-    CHECK(online_page_host_on_button(NK_HOST_ANDROID, k_host,
-                                     "\"ONLINE PLAY (EXPERIMENTAL): ON\"") &&
-              !online_page_host_on_button(NK_HOST_ANDROID, k_host, "(LEAGUE-RELAY"),
-          "on a device the same host leaves the button, which reads On beside its longer name");
+    static const NkHostKind hosts[] = {NK_HOST_WINDOWS, NK_HOST_LINUX, NK_HOST_ANDROID};
+    for (size_t h = 0u; h < sizeof(hosts) / sizeof(hosts[0]); ++h) {
+        CHECK(online_page_host_on_button(hosts[h], k_host,
+                                         "\"ONLINE PLAY (EXPERIMENTAL): ON\"") &&
+                  !online_page_host_on_button(hosts[h], k_host, "(LEAGUE-RELAY"),
+              "a host too wide beside the row's whole name leaves the button on every platform");
+    }
+}
+
+/* #5833: the row, its page, the consent card and the server picker say Experimental on one whole
+   line, at every text size and in the narrowest window the launcher tests. */
+static void test_online_play_says_experimental_whole(void) {
+    static const struct { int w; int h; } sizes[] = {{640, 480}, {800, 480}, {960, 540}, {1280, 720}};
+    static const int text_sizes[] = {100, 125, 150};
+    static const char *const row[] = {"ONLINE PLAY (EXPERIMENTAL): OFF"};
+    static const char *const title[] = {"Online play (Experimental)"};
+    static const char *const eyebrow[] = {"ONLINE PLAY (EXPERIMENTAL)"};
+    static const struct { FlowCase which; NkUiId scroller; const char *const *says; } at[] = {
+        {FLOW_SETTINGS_ONLINE, ONLINE_ROWS_TEST_BOX, row},
+        {FLOW_SETTINGS_ONLINE_DEVICE, ONLINE_ROWS_TEST_BOX, row},
+        {FLOW_SETTINGS_ONLINE_PLAY, FLOW_ID_CARD, title},
+        {FLOW_SETTINGS_ONLINE_PLAY, FLOW_ID_CARD, row},
+        {FLOW_SETTINGS_ONLINE_PLAY_CARD, PLAYER_UI_ID_ONLINE_PLAY_CONSENT_TEXT, title},
+        {FLOW_SETTINGS_ONLINE_PLAY_SERVERS, ONLINE_PLAY_TEST_LIST, eyebrow},
+    };
+    const int saved = g_flow_text_size_pct;
+    for (size_t t = 0u; t < sizeof(text_sizes) / sizeof(text_sizes[0]); ++t) {
+        g_flow_text_size_pct = text_sizes[t];
+        for (size_t z = 0u; z < sizeof(sizes) / sizeof(sizes[0]); ++z) {
+            for (size_t p = 0u; p < sizeof(at) / sizeof(at[0]); ++p) {
+                char message[160];
+                (void)snprintf(message, sizeof(message),
+                               "\"%s\" (place %d) is drawn whole at %d x %d, %d%% text",
+                               at[p].says[0], (int)p, sizes[z].w, sizes[z].h, text_sizes[t]);
+                CHECK(flow_case_lines_drawn_whole(at[p].which, sizes[z].w, sizes[z].h,
+                                                  at[p].scroller, at[p].says, 1u), message);
+            }
+        }
+    }
+    g_flow_text_size_pct = saved;
 }
 
 static void test_online_play_list_heading_gaps(void) {
@@ -12431,10 +12469,10 @@ static void test_news_card(void) {
         static char dump[262144];
         NkUi *ui = NULL;
         g_news_unavailable = true;
-        CHECK(!flow_case_shows(FLOW_SETTINGS_ONLINE, 1280, 800, "SHOW NEWS") &&
+        CHECK(!flow_case_shows(FLOW_SETTINGS_ONLINE, 1280, 900, "SHOW NEWS") &&
                   activate_flow_button(PLAYER_UI_ID_SETTINGS_NEWS, FLOW_SETTINGS_ONLINE).kind ==
                       PLAYER_UI_ACTION_NONE &&
-                  flow_case_shows(FLOW_SETTINGS_ONLINE, 1280, 800, "CHEATS: OFF"),
+                  flow_case_shows(FLOW_SETTINGS_ONLINE, 1280, 900, "CHEATS: OFF"),
               "a build with no news transport hides the Show news row");
         (void)flow_case_layout(FLOW_SETTINGS_ONLINE, 1280, 800, &ui);
         if (ui != NULL) {
@@ -12462,6 +12500,157 @@ static void test_news_card(void) {
               "the stored-On Show news row can be turned off");
         g_news_stored_on = false;
         g_news_unavailable = false;
+    }
+}
+
+/* #5833: with Discord status and Achievements both on offer, as in a Windows build, every sentence
+   beside the longer name is laid out whole at 100% text, on two lines or more. */
+static void test_online_page_sentences_are_whole(void) {
+    static char dump[262144];
+    static const char *const says[] = {
+        NK_UI_STR(SHARED_DISCORD_DESCRIPTION), NK_UI_STR(SETTINGS_LOCAL_PLAY_OFF_SENTENCE),
+        NK_UI_STR(SETTINGS_COVER_ART_EXPLANATION), NK_UI_STR(SETTINGS_CHEATS_EXPLANATION),
+    };
+    NkUiConfig config;
+    NkUiTextBackend text = screen_test_text_backend();
+    PlayerUiSettingsModel model;
+    NkUi *ui;
+    memset(&config, 0, sizeof(config));
+    config.host = NK_UI_HOST_LAUNCHER;
+    config.text = &text;
+    ui = screen_ui_create(&config);
+    CHECK(ui != NULL, "create UI for the rows of a Windows build");
+    if (ui == NULL) return;
+    /* Tall enough to show every row: the button column's width is that of 1280 x 720. */
+    set_test_viewport(ui, 1280, 1200);
+    memset(&model, 0, sizeof(model));
+    model.page = PLAYER_UI_SETTINGS_PAGE_ONLINE;
+    model.host = NK_HOST_WINDOWS;
+    model.discord_available = true;
+    model.achievements_available = true;
+    model.cover_art_available = true;
+    model.news_available = true;
+    model.nickname = "Player";
+    model.logical_width = 1280.0f;
+    model.logical_height = 1200.0f;
+    for (int frame = 0; frame < 2; ++frame) {
+        nk_ui_begin(ui, 0.0);
+        (void)player_ui_screen_settings(ui, &model);
+        (void)nk_ui_end(ui);
+    }
+    CHECK(nk_ui_dump(ui, dump, sizeof(dump)) > 0u &&
+              strstr(dump, "\"ACHIEVEMENTS: OFF\"") != NULL, "the Achievements row is in view");
+    for (size_t i = 0u; i < sizeof(says) / sizeof(says[0]); ++i) {
+        CHECK(dump_says(dump, says[i]), says[i]);
+    }
+    CHECK(strstr(dump, "\xE2\x80\xA6\"") == NULL, "no text on the page ends in an ellipsis");
+    nk_ui_destroy(ui);
+}
+
+/* #5833: the Other server and Port offset forms carry the same name above their titles. */
+static void test_online_play_forms_say_experimental(void) {
+    static char dump[262144];
+    for (int port = 0; port < 2; ++port) {
+        char typed[NK_NICKNAME_MAX_BYTES + 1u] = "";
+        UiKeyboard keyboard;
+        NkUiConfig config;
+        NkUiTextBackend text = screen_test_text_backend();
+        PlayerUiNicknameModel form;
+        NkUi *ui;
+        memset(&config, 0, sizeof(config));
+        config.host = NK_UI_HOST_LAUNCHER;
+        config.text = &text;
+        ui = screen_ui_create(&config);
+        CHECK(ui != NULL, "create UI for the Online play forms");
+        if (ui == NULL) return;
+        set_test_viewport(ui, 1280, 800);
+        ui_keyboard_init(&keyboard, typed, NK_NICKNAME_MAX_BYTES, player_ui_nickname_accepts, NULL);
+        memset(&form, 0, sizeof(form));
+        form.keyboard = &keyboard;
+        form.server_mode = port == 0;
+        form.port_mode = port != 0;
+        form.logical_width = 1280.0f;
+        form.logical_height = 800.0f;
+        for (int frame = 0; frame < 2; ++frame) {
+            nk_ui_begin(ui, 0.0);
+            (void)player_ui_screen_nickname(ui, &form);
+            (void)nk_ui_end(ui);
+        }
+        CHECK(nk_ui_dump(ui, dump, sizeof(dump)) > 0u &&
+                  strstr(dump, "ONLINE PLAY (EXPERIMENTAL)\"") != NULL,
+              port ? "the Port offset form says Online play is Experimental"
+                   : "the Other server form says Online play is Experimental");
+        nk_ui_destroy(ui);
+    }
+}
+
+/* #5663: Download cover art is offered only by a build that can download covers. Stored On in one
+   that can't, the row stays so it can be turned off, and says so instead of naming the host. */
+static void test_cover_art_row_asks_the_transport(void) {
+    static char dump[262144];
+    static const struct { int w; int h; } sizes[] = {{640, 480}, {800, 480}, {960, 540}, {1280, 720}};
+    static const int text_sizes[] = {100, 125, 150};
+    /* The button, and the sentence's two ends: it may wrap between them. */
+    static const char *const stored_on[] = {"DOWNLOAD COVER ART: ON", "This version can't",
+                                            "art."};
+    static const FlowCase pages[] = {FLOW_SETTINGS_ONLINE, FLOW_SETTINGS_ONLINE_DEVICE};
+    const int saved = g_flow_text_size_pct;
+    for (size_t p = 0u; p < sizeof(pages) / sizeof(pages[0]); ++p) {
+        /* The transport decides, never the platform: with one, both pages offer the row. */
+        for (int stored = 0; stored < 2; ++stored) {
+            g_cover_art_stored_on = stored != 0;
+            CHECK(dump_flow_case(pages[p], dump, sizeof(dump)) &&
+                      strstr(dump, stored ? "\"DOWNLOAD COVER ART: ON\""
+                                          : "\"DOWNLOAD COVER ART: OFF\"") != NULL &&
+                      strstr(dump, "thumbnails.libretro.com") != NULL &&
+                      !dump_says(dump, NK_UI_STR(SETTINGS_COVER_ART_STORED_ON)),
+                  "a build that can download covers offers the switch and names its host");
+        }
+        g_cover_art_unavailable = true;
+        g_cover_art_stored_on = false;
+        CHECK(dump_flow_case(pages[p], dump, sizeof(dump)) &&
+                  strstr(dump, "DOWNLOAD COVER ART") == NULL &&
+                  strstr(dump, "thumbnails.libretro.com") == NULL &&
+                  activate_flow_button(PLAYER_UI_ID_SETTINGS_COVER_ART, pages[p]).kind ==
+                      PLAYER_UI_ACTION_NONE,
+              "a build with no transport hides Download cover art while it is Off");
+        g_cover_art_stored_on = true;
+        CHECK(dump_flow_case(pages[p], dump, sizeof(dump)) &&
+                  strstr(dump, "\"DOWNLOAD COVER ART: ON\"") != NULL &&
+                  dump_says(dump, NK_UI_STR(SETTINGS_COVER_ART_STORED_ON)) &&
+                  strstr(dump, "thumbnails.libretro.com") == NULL &&
+                  settings_op_is(activate_flow_button(PLAYER_UI_ID_SETTINGS_COVER_ART, pages[p]),
+                                 PLAYER_UI_SETTINGS_TOGGLE_COVER_ART),
+              "stored On in a build with no transport, the row stays, says so and can be turned off");
+        for (size_t t = 0u; t < sizeof(text_sizes) / sizeof(text_sizes[0]); ++t) {
+            g_flow_text_size_pct = text_sizes[t];
+            for (size_t z = 0u; z < sizeof(sizes) / sizeof(sizes[0]); ++z) {
+                char message[128];
+                (void)snprintf(message, sizeof(message),
+                               "the stored-On cover art row is drawn whole at %d x %d, %d%% text",
+                               sizes[z].w, sizes[z].h, text_sizes[t]);
+                CHECK(flow_case_lines_drawn_whole(pages[p], sizes[z].w, sizes[z].h,
+                                                  ONLINE_ROWS_TEST_BOX, stored_on, 3u), message);
+            }
+        }
+        g_flow_text_size_pct = saved;
+        g_cover_art_stored_on = false;
+        g_cover_art_unavailable = false;
+    }
+    {
+        NkUi *ui = NULL;
+        g_cover_art_unavailable = true;
+        (void)flow_case_layout(FLOW_SETTINGS_ONLINE, 1280, 800, &ui);
+        for (int step = 0; ui != NULL && step < 5; ++step) {
+            push_nav(ui, NK_UI_DIR_DOWN);
+            nk_ui_begin(ui, 0.0);
+            (void)draw_flow_case(ui, FLOW_SETTINGS_ONLINE);
+            (void)nk_ui_end(ui);
+        }
+        CHECK(ui != NULL && nk_ui_focused(ui) == PLAYER_UI_ID_SETTINGS_NEWS,
+              "Down from Local play goes to Show news when Download cover art is hidden");
+        if (ui != NULL) nk_ui_destroy(ui);
+        g_cover_art_unavailable = false;
     }
 }
 
@@ -14361,6 +14550,9 @@ static void test_settings_switch_slides(int w, int h, int pct) {
 typedef struct { FlowCase which; int tab, w, h, pct; NkUiId id; int x0, y0, x1, y1; } SwitchPagePlace;
 static const SwitchPagePlace k_switch_page_places[] = {
 /* SWITCH_PAGE_PLACES_BEGIN (generated by the probe of origin/main) */
+/* The Online page rows were measured again for #5833: "Online play (Experimental)" widens the
+   button column, and a sentence beside its button wraps to all its lines instead of losing its
+   end after two, so at 100 % text the rows below it sit lower. */
 /* The Online page rows 0x455C, 0x4563 and 0x4565 sit one row lower than before the Local play
    switch (#4085), a row above them; 0x455C and 0x4565 sit lower again than on origin/main: the
    news switch (#4897) is a new row above them. Enhanced tab 0's rows 0x4544, 0x454C, 0x454F,
@@ -14372,11 +14564,11 @@ static const SwitchPagePlace k_switch_page_places[] = {
     {FLOW_CONTROLLER_AIM_ON, -1, 1280, 720, 100, 0x60000021u, 280, 109, 1000, 619},
     {FLOW_WIZ_OPTIONS, -1, 1280, 720, 100, 0x004308u, 254, 361, 474, 405},
     {FLOW_WIZ_OPTIONS, -1, 1280, 720, 100, 0x60000021u, 210, 193, 1070, 536},
-    {FLOW_SETTINGS_ONLINE, -1, 1280, 720, 100, 0x004515u, 304, 225, 551, 269},
-    {FLOW_SETTINGS_ONLINE, -1, 1280, 720, 100, 0x004556u, 304, 275, 551, 319},
-    {FLOW_SETTINGS_ONLINE, -1, 1280, 720, 100, 0x004563u, 304, 475, 551, 519},
-    {FLOW_SETTINGS_ONLINE, -1, 1280, 720, 100, 0x004565u, 304, 643, 551, 687},
-    {FLOW_SETTINGS_ONLINE, -1, 1280, 720, 100, 0x00455Cu, 304, 702, 551, 746},
+    {FLOW_SETTINGS_ONLINE, -1, 1280, 720, 100, 0x004515u, 304, 225, 609, 269},
+    {FLOW_SETTINGS_ONLINE, -1, 1280, 720, 100, 0x004556u, 304, 295, 609, 339},
+    {FLOW_SETTINGS_ONLINE, -1, 1280, 720, 100, 0x004563u, 304, 582, 609, 626},
+    {FLOW_SETTINGS_ONLINE, -1, 1280, 720, 100, 0x004565u, 304, 759, 609, 803},
+    {FLOW_SETTINGS_ONLINE, -1, 1280, 720, 100, 0x00455Cu, 304, 818, 609, 862},
     {FLOW_SETTINGS_ONLINE, -1, 1280, 720, 100, 0x60000021u, 260, 80, 1020, 648},
     {FLOW_SETTINGS_ONLINE_PLAY, -1, 1280, 720, 100, 0x00456Du, 304, 246, 524, 290},
     {FLOW_SETTINGS_ONLINE_PLAY, -1, 1280, 720, 100, 0x60000021u, 260, 80, 1020, 648},
@@ -14425,11 +14617,11 @@ static const SwitchPagePlace k_switch_page_places[] = {
     {FLOW_CONTROLLER_AIM_ON, -1, 960, 540, 100, 0x60000021u, 210, 82, 750, 464},
     {FLOW_WIZ_OPTIONS, -1, 960, 540, 100, 0x004308u, 191, 270, 356, 303},
     {FLOW_WIZ_OPTIONS, -1, 960, 540, 100, 0x60000021u, 158, 144, 803, 402},
-    {FLOW_SETTINGS_ONLINE, -1, 960, 540, 100, 0x004515u, 228, 169, 420, 202},
-    {FLOW_SETTINGS_ONLINE, -1, 960, 540, 100, 0x004556u, 228, 206, 420, 239},
-    {FLOW_SETTINGS_ONLINE, -1, 960, 540, 100, 0x004563u, 228, 356, 420, 389},
-    {FLOW_SETTINGS_ONLINE, -1, 960, 540, 100, 0x004565u, 228, 475, 420, 508},
-    {FLOW_SETTINGS_ONLINE, -1, 960, 540, 100, 0x00455Cu, 228, 512, 420, 545},
+    {FLOW_SETTINGS_ONLINE, -1, 960, 540, 100, 0x004515u, 228, 176, 459, 209},
+    {FLOW_SETTINGS_ONLINE, -1, 960, 540, 100, 0x004556u, 228, 236, 459, 269},
+    {FLOW_SETTINGS_ONLINE, -1, 960, 540, 100, 0x004563u, 228, 450, 459, 483},
+    {FLOW_SETTINGS_ONLINE, -1, 960, 540, 100, 0x004565u, 228, 583, 459, 616},
+    {FLOW_SETTINGS_ONLINE, -1, 960, 540, 100, 0x00455Cu, 228, 635, 459, 668},
     {FLOW_SETTINGS_ONLINE, -1, 960, 540, 100, 0x60000021u, 195, 60, 765, 486},
     {FLOW_SETTINGS_ONLINE_PLAY, -1, 960, 540, 100, 0x00456Du, 228, 185, 393, 218},
     {FLOW_SETTINGS_ONLINE_PLAY, -1, 960, 540, 100, 0x60000021u, 195, 60, 765, 486},
@@ -14478,11 +14670,11 @@ static const SwitchPagePlace k_switch_page_places[] = {
     {FLOW_CONTROLLER_AIM_ON, -1, 960, 540, 150, 0x60000021u, 210, 53, 750, 493},
     {FLOW_WIZ_OPTIONS, -1, 960, 540, 150, 0x004308u, 191, 247, 402, 280},
     {FLOW_WIZ_OPTIONS, -1, 960, 540, 150, 0x60000021u, 158, 100, 803, 446},
-    {FLOW_SETTINGS_ONLINE, -1, 960, 540, 150, 0x004515u, 228, 193, 497, 226},
-    {FLOW_SETTINGS_ONLINE, -1, 960, 540, 150, 0x004556u, 228, 290, 497, 323},
-    {FLOW_SETTINGS_ONLINE, -1, 960, 540, 150, 0x004563u, 228, 704, 497, 737},
-    {FLOW_SETTINGS_ONLINE, -1, 960, 540, 150, 0x004565u, 228, 899, 497, 932},
-    {FLOW_SETTINGS_ONLINE, -1, 960, 540, 150, 0x00455Cu, 228, 1021, 497, 1054},
+    {FLOW_SETTINGS_ONLINE, -1, 960, 540, 150, 0x004515u, 228, 193, 556, 226},
+    {FLOW_SETTINGS_ONLINE, -1, 960, 540, 150, 0x004556u, 228, 290, 556, 323},
+    {FLOW_SETTINGS_ONLINE, -1, 960, 540, 150, 0x004563u, 228, 704, 556, 737},
+    {FLOW_SETTINGS_ONLINE, -1, 960, 540, 150, 0x004565u, 228, 899, 556, 932},
+    {FLOW_SETTINGS_ONLINE, -1, 960, 540, 150, 0x00455Cu, 228, 1021, 556, 1054},
     {FLOW_SETTINGS_ONLINE, -1, 960, 540, 150, 0x60000021u, 195, 60, 765, 486},
     {FLOW_SETTINGS_ONLINE_PLAY, -1, 960, 540, 150, 0x00456Du, 228, 241, 430, 274},
     {FLOW_SETTINGS_ONLINE_PLAY, -1, 960, 540, 150, 0x60000021u, 195, 60, 765, 486},
@@ -14531,11 +14723,11 @@ static const SwitchPagePlace k_switch_page_places[] = {
     {FLOW_CONTROLLER_AIM_ON, -1, 640, 480, 150, 0x60000021u, 140, 96, 500, 389},
     {FLOW_WIZ_OPTIONS, -1, 640, 480, 150, 0x004308u, 127, 225, 271, 247},
     {FLOW_WIZ_OPTIONS, -1, 640, 480, 150, 0x60000021u, 105, 127, 535, 357},
-    {FLOW_SETTINGS_ONLINE, -1, 640, 480, 150, 0x004515u, 152, 129, 335, 151},
-    {FLOW_SETTINGS_ONLINE, -1, 640, 480, 150, 0x004556u, 152, 194, 335, 216},
-    {FLOW_SETTINGS_ONLINE, -1, 640, 480, 150, 0x004563u, 152, 470, 335, 492},
-    {FLOW_SETTINGS_ONLINE, -1, 640, 480, 150, 0x004565u, 152, 600, 335, 622},
-    {FLOW_SETTINGS_ONLINE, -1, 640, 480, 150, 0x00455Cu, 152, 681, 335, 703},
+    {FLOW_SETTINGS_ONLINE, -1, 640, 480, 150, 0x004515u, 152, 129, 374, 151},
+    {FLOW_SETTINGS_ONLINE, -1, 640, 480, 150, 0x004556u, 152, 194, 374, 216},
+    {FLOW_SETTINGS_ONLINE, -1, 640, 480, 150, 0x004563u, 152, 470, 374, 492},
+    {FLOW_SETTINGS_ONLINE, -1, 640, 480, 150, 0x004565u, 152, 600, 374, 622},
+    {FLOW_SETTINGS_ONLINE, -1, 640, 480, 150, 0x00455Cu, 152, 681, 374, 703},
     {FLOW_SETTINGS_ONLINE, -1, 640, 480, 150, 0x60000021u, 130, 40, 510, 444},
     {FLOW_SETTINGS_ONLINE_PLAY, -1, 640, 480, 150, 0x00456Du, 152, 177, 289, 199},
     {FLOW_SETTINGS_ONLINE_PLAY, -1, 640, 480, 150, 0x60000021u, 130, 40, 510, 444},
@@ -17172,6 +17364,48 @@ static void test_setting_label_holds_a_long_value(void) {
     nk_ui_begin(ui, 0.0);
     CHECK(nk_ui_button_width(ui, shown, 0u) <= 400.0f, "and its button fits the row");
     (void)nk_ui_end(ui);
+    nk_ui_destroy(ui);
+}
+
+/* #5833: a column wraps the sentence beside its button whole only when its page asks for it
+   (Settings > Online and developer). Any other row keeps to two lines at 100% text, so the
+   other settings pages keep their height. */
+static void test_setting_sentence_keeps_two_lines_unless_whole(void) {
+    static char dump[CASE_DUMP_CAP];
+    static const char sentence[] =
+        "This sentence is long enough to need a good many lines in the narrow room that is left "
+        "beside its button, so a row that keeps to two lines has to drop the words at its end.";
+    const WizardRow row = {"Setting", "Value", sentence};
+    const NkUiLayout box = layout_make(NK_UI_LAYOUT_COLUMN, sizing_fixed(600.0f), sizing_fit(),
+                                       0.0f);
+    NkUiConfig config;
+    NkUi *ui;
+    NkUiTextBackend text = screen_test_text_backend();
+    memset(&config, 0, sizeof(config));
+    config.host = NK_UI_HOST_LAUNCHER;
+    config.text = &text;
+    ui = screen_ui_create(&config);
+    CHECK(ui != NULL, "create the setting sentence UI");
+    if (ui == NULL) return;
+    set_test_viewport(ui, 1280, 800);
+    for (int whole = 0; whole < 2; ++whole) {
+        nk_ui_begin(ui, 0.0);
+        if (nk_ui_begin_container(ui, 0x7E000100u, &box, NULL)) {
+            WizardColumn column = scr_wizard_column(ui, &row, 1u, 600.0f, false);
+            if (whole) column.whole = true;
+            (void)scr_wizard_value(ui, PLAYER_UI_ID_SETTINGS_TEXPACK_CHOOSE, 0x7E000110u,
+                                   row.name, row.value, row.sentence, false, 600.0f, &column);
+            nk_ui_end_container(ui);
+        }
+        (void)nk_ui_end(ui);
+        CHECK(nk_ui_dump(ui, dump, sizeof(dump)) > 0u &&
+                  strstr(dump, "\"This sentence is long") != NULL,
+              "the setting row draws its sentence");
+        CHECK(dump_says(dump, sentence) == (whole != 0) &&
+                  (strstr(dump, "\xE2\x80\xA6\"") == NULL) == (whole != 0),
+              whole ? "a column marked whole shows the whole sentence beside its button"
+                    : "any other column cuts it after two lines, with an ellipsis");
+    }
     nk_ui_destroy(ui);
 }
 
@@ -22812,6 +23046,7 @@ int main(int argc, char **argv) {
     test_game_page_text_is_never_cut();
     test_online_play_text_is_never_cut();
     test_news_card();
+    test_cover_art_row_asks_the_transport();
     test_build_cache_moved_tools_folder_is_whole();
     test_online_play_picker_rows();
     test_online_play_picker_cut_row_click();
@@ -22829,7 +23064,10 @@ int main(int argc, char **argv) {
     test_settings_pages();
     test_settings_notice_on_every_page();
     test_cheat_db_page_draws_its_status();
-    test_online_play_device_row_measures_its_own_name();
+    test_online_play_row_measures_its_own_name();
+    test_online_play_says_experimental_whole();
+    test_online_page_sentences_are_whole();
+    test_online_play_forms_say_experimental();
     test_display_settings_reach_the_design_system();
     test_accessibility_settings_reach_the_design_system();
     test_controller_back_prompt();
@@ -22856,6 +23094,7 @@ int main(int argc, char **argv) {
     test_default_focus_lands_on_the_main_action();
     test_tier_table_matches_the_docs();
     test_setting_label_holds_a_long_value();
+    test_setting_sentence_keeps_two_lines_unless_whole();
     test_remove_from_library();
     test_saves_dialog();
     test_cheats_panel();

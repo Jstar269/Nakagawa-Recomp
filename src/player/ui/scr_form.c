@@ -88,7 +88,7 @@ static const char *scr_wizard_label(NkUi *ui, char *out, size_t cap, const char 
 WizardColumn scr_wizard_column(NkUi *ui, const WizardRow *rows, size_t count, float width,
                               bool stack_at_design_size) {
     NkUiTextStyle text = nk_ui_type(NK_UI_TYPE_BODY_S, 0u);
-    WizardColumn column = {WIZARD_VALUE_CELL, false, 0u};
+    WizardColumn column = {WIZARD_VALUE_CELL, false, false, 0u};
     char label[SCR_WIZARD_LABEL_MAX];
     float room;
     for (size_t i = 0u; i < count; ++i) {
@@ -185,10 +185,12 @@ bool scr_wizard_value_state(NkUi *ui, NkUiId id, NkUiId text_id, const char *nam
         }
     }
     /* Under its button the sentence has the full width and wraps whole: the rows stack so
-       that no sentence is cut, and it says what the setting does nowhere else. */
+       that no sentence is cut, and it says what the setting does nowhere else. Beside it, a
+       column marked whole does the same and its row grows; any other keeps to two lines. */
     {
         const char *shown =
-            column->stacked ? sentence : nk_ui_text_clamp(ui, sentence, &text, room, 2);
+            column->stacked || column->whole
+                ? sentence : nk_ui_text_clamp(ui, sentence, &text, room, 2);
         nk_ui_text(ui, text_id + 2u, shown, &text);
 #ifdef NK_PLAYER_UI_REGRESSION_TEST
         scr_wizard_report_cut(text_id, name, text_was_cut(label, buffer),
@@ -336,7 +338,7 @@ PlayerUiAction player_ui_screen_nickname(NkUi *ui, const PlayerUiNicknameModel *
     scr_flow_eyebrow(ui, FLOW_MARK_DIAMOND,
                      model->ra_username_mode || model->ra_password_mode ? NK_UI_STR(FORM_RETROACHIEVEMENTS)
                      : model->local_play_mode ? NK_UI_STR(FORM_LOCAL_PLAY)
-                     : model->server_mode || model->port_mode ? NK_UI_STR(FORM_ONLINE_PLAY) : NK_UI_STR(FORM_NICKNAME),
+                     : model->server_mode || model->port_mode ? NK_UI_STR(SETTINGS_ONLINE_PLAY) : NK_UI_STR(FORM_NICKNAME),
                      theme->info);
     nk_ui_text_role(ui, FLOW_ID_TITLE,
                     model->ra_username_mode ? NK_UI_STR(FORM_USERNAME)
