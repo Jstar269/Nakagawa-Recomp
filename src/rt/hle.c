@@ -280,13 +280,19 @@ static UnlinkedImport *unlinked_import_find(uint32_t nid) {
     return NULL;
 }
 
-/* Note the exports whose target lies in [lo, hi), before that image goes. */
+/* Note the exports whose target lies in [lo, hi), before that image goes. One that another image in
+ * memory exports too is not unlinked with it, so it is left out (#5333). */
 static void unlinked_imports_note(uint32_t lo, uint32_t hi) {
     hle_lock();
     for (unsigned i = 0; i < s_late_import_n; i++) {
         const uint32_t nid = s_late_imports[i].nid;
         if (s_late_imports[i].target < lo || s_late_imports[i].target >= hi || unlinked_import_find(nid))
             continue;
+        int elsewhere = 0;
+        for (unsigned j = 0; j < s_late_import_n && !elsewhere; j++)
+            elsewhere = s_late_imports[j].nid == nid &&
+                        (s_late_imports[j].target < lo || s_late_imports[j].target >= hi);
+        if (elsewhere) continue;
         if (s_unlinked_import_n == s_unlinked_import_cap) {
             const unsigned cap = s_unlinked_import_cap ? s_unlinked_import_cap * 2u : 64u;
             UnlinkedImport *grown =
