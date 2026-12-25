@@ -70,9 +70,14 @@ public class TitleActivity extends SDLActivity {
         // the launcher's own variables and files are taken (#5129).
         String cache = new File(NakagawaHost.dataDir(this), "cache").getPath();
         if (env != null) {
-            for (String entry : env) {
-                int eq = entry.indexOf('=');
-                if (eq <= 0) continue;
+            for (int i = 0; i < env.length; i++) {
+                String entry = env[i];
+                int eq = entry == null ? -1 : entry.indexOf('=');
+                if (eq <= 0) {
+                    Log.e(NakagawaHost.TAG, "TITLE_ACTIVITY skipped env entry " + i
+                            + ": no name before '='");
+                    continue;
+                }
                 String name = entry.substring(0, eq);
                 String value = entry.substring(eq + 1);
                 if (!TitleLibrary.launchVariable(name, value, cache)) {
