@@ -371,6 +371,14 @@ def _program(corpus: dict[str, Any], program_id: str) -> dict[str, Any]:
     return program
 
 
+def _make_program(path: str) -> str:
+    """GNU Make on *path*, asked for as the other tools do: an MSYS2 UCRT64 setup has only mingw32-make (#6032)."""
+    make = shutil.which("mingw32-make", path=path) or shutil.which("make", path=path)
+    if make is None:
+        _fail("GNU Make is missing: PATH has neither mingw32-make nor make")
+    return make
+
+
 def build_program(program_id: str, pspdev: Path, out: Path, sources: Path | None = None) -> None:
     """Build a pinned program's guest ELF or PRX in scratch and write it to a new output file."""
     corpus = load_corpus()
@@ -404,7 +412,7 @@ def build_program(program_id: str, pspdev: Path, out: Path, sources: Path | None
             destination.parent.mkdir(parents=True, exist_ok=True)
             destination.write_bytes(data)
         sample = root / program["sample_dir"]
-        subprocess.run(["make", target], cwd=sample, env=env, check=True, timeout=180)
+        subprocess.run([_make_program(env["PATH"]), target], cwd=sample, env=env, check=True, timeout=180)
         with (sample / target).open("rb") as elf:
             out.parent.mkdir(parents=True, exist_ok=True)
             with out.open("xb") as output:

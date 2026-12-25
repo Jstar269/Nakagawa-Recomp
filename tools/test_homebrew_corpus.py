@@ -324,8 +324,30 @@ class CorpusPinTests(unittest.TestCase):
             make.assert_not_called()
             self.assertFalse(output.exists())
 
+    def test_make_is_found_by_either_name(self) -> None:
+        """#6032: an MSYS2 UCRT64 setup has only mingw32-make. Failing before: the build started "make" whatever
+        PATH held, and a PATH without it ended in the system's own error, which names no program."""
+        suffix = ".exe" if os.name == "nt" else ""
+        with tempfile.TemporaryDirectory(prefix="nk-corpus-make-") as tmp:
+            for names, found in (((), None), (("make",), "make"), (("mingw32-make",), "mingw32-make"),
+                                 (("make", "mingw32-make"), "mingw32-make")):
+                with self.subTest(on_path=names):
+                    folder = Path(tmp) / ("+".join(names) or "none")
+                    folder.mkdir()
+                    for name in names:
+                        (folder / (name + suffix)).touch(mode=0o755)
+                    if found is None:
+                        with self.assertRaisesRegex(homebrew_corpus.CorpusError, "neither mingw32-make nor make"):
+                            homebrew_corpus._make_program(str(folder))
+                    else:
+                        self.assertEqual(Path(homebrew_corpus._make_program(str(folder))).name.lower(), found + suffix)
+
     def test_a_program_is_built_from_its_pinned_commit_and_no_other_bytes(self) -> None:
-        """fetch_source gets the commit once; build_program reads the pinned blobs from it, never a checkout."""
+        """fetch_source gets the commit once; build_program reads the pinned blobs from it, never a checkout.
+
+        Only the build itself needs Make: without one every other check still runs, and the test then ends as a
+        skip, which hosted python_tools fails on (TOOLCHAIN_MISSING, docs/CI.md)."""
+        make = shutil.which("mingw32-make") or shutil.which("make")
         makefile, licence = b"demo.prx:\n\tcp main.c demo.prx\n", b"A licence\n"
         with tempfile.TemporaryDirectory(prefix="nk-corpus-git-") as tmp:
             upstream, sources, pspdev = Path(tmp) / "upstream", Path(tmp) / "sources", Path(tmp) / "pspdev"
@@ -367,8 +389,9 @@ class CorpusPinTests(unittest.TestCase):
                 # A fetched pin needs no second fetch, and a build none at all.
                 shutil.move(upstream, Path(tmp) / "gone")
                 self.assertEqual(homebrew_corpus.fetch_source("demo-git", source, sources), repository)
-                homebrew_corpus.build_program("demo", pspdev, out, sources)
-                self.assertEqual(out.read_bytes(), b"pinned")
+                if make:
+                    homebrew_corpus.build_program("demo", pspdev, out, sources)
+                    self.assertEqual(out.read_bytes(), b"pinned")
 
                 # Git prints a replaced object's bytes under the pinned ID; the build must see they are others.
                 def replaced(pinned: bytes, other: bytes, message: str) -> None:
@@ -390,6 +413,8 @@ class CorpusPinTests(unittest.TestCase):
                 source["license_blob_sha1"] = homebrew_corpus.git_blob_sha1(b"Another licence\n")
                 with self.assertRaisesRegex(homebrew_corpus.CorpusError, "not the pinned licence text"):
                     homebrew_corpus.fetch_source("demo-git", source, sources)
+        if not make:
+            self.skipTest("TOOLCHAIN_MISSING: PATH has neither mingw32-make nor make, so the program was not built")
 
     def test_validate_enforces_schema_pin_formats_and_custom_lock(self) -> None:
         """Callers rely on validate() to enforce schema version, lowercase hex pins, and lock agreement."""
@@ -555,11 +580,12 @@ class CorpusPinTests(unittest.TestCase):
                 }
                 with (
                     patch.dict(os.environ, dirty_env, clear=False),
+                    patch.object(homebrew_corpus, "_make_program", return_value="a-make") as make_program,
                     patch.object(homebrew_corpus.subprocess, "run", side_effect=fake_run),
                 ):
                     homebrew_corpus.build_program("demo-app", pspdev, out)
 
-                self.assertEqual(observed["cmd"], ["make", "demo.elf"])
+                self.assertEqual(observed["cmd"], ["a-make", "demo.elf"])
                 self.assertIs(observed["check"], True)
                 self.assertEqual(observed["shared_staged"], shared_bytes)
                 run_env = observed["env"]
@@ -567,11 +593,13 @@ class CorpusPinTests(unittest.TestCase):
                 resolved_pspdev = pspdev.resolve()
                 self.assertEqual(run_env.get("PSPDEV"), str(resolved_pspdev))
                 self.assertTrue(str(run_env.get("PATH", "")).startswith(str(resolved_pspdev / "bin") + os.pathsep))
+                make_program.assert_called_once_with(run_env["PATH"])
                 for flag in dirty_env:
                     self.assertNotIn(flag, run_env)
                 self.assertEqual(out.read_bytes(), expected_elf)
 
                 with (
+                    patch.object(homebrew_corpus, "_make_program", return_value="a-make"),
                     patch.object(homebrew_corpus.subprocess, "run", side_effect=fake_run),
                     self.assertRaises(FileExistsError),
                 ):
