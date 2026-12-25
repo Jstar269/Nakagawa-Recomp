@@ -1353,6 +1353,11 @@ struct PlayerApp {
         uint32_t files;              /* deleted so far */
         int percent;                 /* of the disc copy's check */
     } removal;
+    /* The Bring In a worker of the launcher's window runs, from player_app_bring_in_begin to
+       _finish. The worker holds the stick's lock: whatever else wants it is refused by that. */
+    struct {
+        bool running;
+    } bring_in;
     struct {
         NkCheatDbSource source;
         char import_path[NK_MAX_PATH];
@@ -2335,11 +2340,10 @@ bool player_app_save_backup_folder(const GameRecord *game, char *out, size_t out
 /* Why the title's saves can't be changed now, or NULL: a disc ID that can't name a folder,
  * or a game that starts or runs (it has the folder open). */
 const char *player_app_saves_blocker(const PlayerApp *app, int game_index);
-/* A read-only offer and a confirmed write for the selected title on a READY stick. */
+/* A read-only offer for the selected title on a READY stick. player_app_bring_in_begin starts
+ * the confirmed write. */
 NkMemstickCollisionResult player_app_bring_in_offer(const PlayerApp *app, int game_index,
                                                     NkMemstickPlanUnit *offer);
-NkMemstickCollisionResult player_app_bring_in(const PlayerApp *app, int game_index,
-                                              const NkMemstickPlanUnit *offer);
 /* The Bring In question and its note for `offer`, with the date each copy was saved (#4585):
  * the copy in the game's old folder is the one the older Nakagawa saved, and the note says
  * which copy is the later one and which stays active. A date that cannot be read leaves the
@@ -2375,12 +2379,37 @@ void player_app_older_saves_check_finish(PlayerApp *app, PlayerOlderSavesCheck *
 void player_older_saves_check_release(PlayerOlderSavesCheck *check);
 /* The check of all folders in one call, on this thread. */
 void player_app_check_older_saves(PlayerApp *app, bool announce);
-/* After a Bring In: the game's own entry is read again now, and the launcher's worker checks all
- * folders again, for the record. */
-void player_app_recheck_older_save(PlayerApp *app, int game_index);
 /* Whether the launcher's worker should check the folders now: nobody has an answer yet, the
- * window has shown `frames_shown` frames, at least one, and no game starts or runs. */
+ * window has shown `frames_shown` frames, at least one, no game starts or runs, and no Bring In
+ * works in the folders it reads. */
 bool player_app_older_saves_check_due(const PlayerApp *app, uint32_t frames_shown);
+/* Bring In in its three parts, so the launcher keeps drawing while it reads and copies whole save
+ * folders. begin and finish run on the thread that owns the app; player_bring_in_work_run runs on
+ * a worker, or on this thread without one, and touches only the work. */
+typedef struct {
+    char saves[NK_MAX_PATH];
+    char disc_id[NK_MAX_DISC_ID_LEN];
+    NkMemstickPlanUnit offer;
+    /* Asked on the worker before each entry and each block (NkMemstickBringWatch). False stops
+       it, and nothing is brought in; once the whole save is at its place it is not asked. */
+    bool (*step)(void *context, uint64_t done, uint64_t total);
+    /* Asked after the save is in place, while the old folder is read again for the page. */
+    bool (*closing)(void *context);
+    void *context;
+    /* Results. */
+    NkMemstickCollisionResult result;
+    PlayerOlderSavesCheck older;           /* after COPIED: this game's old folder, read again */
+    NkMemstickPlanUnit next;               /* what the page offers now */
+    NkMemstickCollisionResult next_result;
+} PlayerBringInWork;
+/* COPIED: the work is ready to run and app->bring_in.running is set. Anything else is why not. */
+NkMemstickCollisionResult player_app_bring_in_begin(PlayerApp *app, int game_index,
+                                                    const NkMemstickPlanUnit *offer,
+                                                    PlayerBringInWork *work);
+void player_bring_in_work_run(PlayerBringInWork *work);
+/* Keeps what the worker found and returns its result. The game's own entry in app->older_saves is
+ * the one read after the copy, and the launcher's worker checks all folders again, for the record. */
+NkMemstickCollisionResult player_app_bring_in_finish(PlayerApp *app, PlayerBringInWork *work);
 void player_app_free_older_saves(PlayerApp *app);
 /* The game's entry in app->older_saves, or NULL. */
 const PlayerOlderSave *player_app_older_save(const PlayerApp *app, int game_index);

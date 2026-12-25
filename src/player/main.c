@@ -10664,6 +10664,7 @@ static void player_frame_game_session(PlayerRun *run) {
        the worker below waits until it has let go of the audio device (#2207). */
     player_ui_nk_update_music(run->next_ui, app);
     player_ui_nk_update_inbox(run->next_ui, app);
+    player_ui_nk_update_bring_in(run->next_ui, app);
     player_ui_nk_update_older_saves(run->next_ui, app);
     /* A launch the worker finished becomes the running game, or its card. */
     run->launch_job = player_launch_job_poll(app, run->launch_job, false,
@@ -10776,7 +10777,7 @@ static void player_run_stop_storage(PlayerRun *run) {
 /* Whether a job that can take minutes works in the folders a factory reset moves: the reset
    does not wait for it. A finished staging or PSN job stays allocated until the next one. */
 static bool player_factory_reset_busy(const PlayerRun *run) {
-    return run->launch_job || run->removal_job || s_update_job || run->disc_check_job ||
+    return run->launch_job || run->removal_job || run->app.bring_in.running || s_update_job || run->disc_check_job ||
            s_report_job || s_cheat_db_job || s_content_import || s_import_discard ||
            s_android_file ||
            (run->staging_job && !run->staging_job->completion_handled) ||
@@ -10900,6 +10901,11 @@ static int player_shutdown(PlayerRun *run) {
     run->outdated_scan_job = player_outdated_scan_poll(app, run->outdated_scan_job, true);
 
     player_removal_shutdown(run);
+    if (!player_ui_nk_close_bring_in(run->next_ui, app, PLAYER_CLOSE_WORKER_WAIT_MS)) {
+        fprintf(stderr, "[PLAYER] Closing without waiting for Bring in. The save was not brought "
+                        "in; choose Bring in again.\n");
+        fflush(stderr);
+    }
     /* A launch still on its worker finishes first, so its game is stopped. */
     run->launch_job = player_launch_job_poll(app, run->launch_job, true,
                                              player_ui_nk_launcher_audio_closed(run->next_ui),

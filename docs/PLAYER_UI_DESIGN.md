@@ -723,8 +723,14 @@ new or changed save found in that title's legacy folder. The question names the 
 save folder, with the date the older Nakagawa saved it, and focuses CANCEL first. If the
 shared stick already holds a different save of that name, the stick's save stays active
 and the legacy folder's copy goes to Kept copies; the note gives the stick save's date and
-says which of the two copies is the later one (#4585). An interrupted copy can be confirmed
-again. When an older Nakagawa saved into a title's legacy folder after the first move, the
+says which of the two copies is the later one (#4585). The copy runs on a worker. The card
+then shows "Copying your saves" in `BODY` `paper`, the save's name in `muted`, how far it is as
+a number and a bar (the bar only sweeps while the old folder is looked through first), and
+CANCEL alone, which has focus. CANCEL or Back stops it at the next block. Until it has stopped
+the line reads "Stopping the copy…" and CANCEL is off; then the card is back with "Canceled.
+Nothing was changed." Closing Nakagawa stops it the same way. A copy that is stopped, finds the
+drive full, or whose old folder goes away or changes in the middle leaves nothing behind, and
+BRING IN can be chosen again. When an older Nakagawa saved into a title's legacy folder after the first move, the
 library says so once after the player starts, naming the title and the date, and the
 title's card shows "Save to bring in" until that save is brought in (#4585), whatever the state of its
 build: the title's page shows the build's status and, in a block of its own, the save with its date (#5919).

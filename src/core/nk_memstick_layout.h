@@ -190,7 +190,10 @@ typedef enum {
     NK_MEMSTICK_COLLISION_PATH_TOO_LONG,
     /* nk_memstick_savedata_bring_in only: the stick's lock file cannot be opened or locked, and
      * nobody holds it. Its code is the one a start gives, SAVES_LAYOUT_IO. */
-    NK_MEMSTICK_COLLISION_LOCK_IO
+    NK_MEMSTICK_COLLISION_LOCK_IO,
+    /* nk_memstick_savedata_bring_in_watched only: its step callback stopped it, and nothing was
+     * brought in. */
+    NK_MEMSTICK_COLLISION_STOPPED
 } NkMemstickCollisionResult;
 
 /* Copy one colliding PSP/SAVEDATA folder from two legacy slots during first migration.
@@ -357,6 +360,22 @@ NkMemstickCollisionResult nk_memstick_savedata_bring_in_offer(const char *saves_
 NkMemstickCollisionResult nk_memstick_savedata_bring_in(const char *saves_root,
                                                        const char *slot,
                                                        const NkMemstickPlanUnit *offer);
+/* The same on a worker that is shown and can be stopped. It reads whole save folders several
+ * times, and at its end it can wait up to three seconds for a program that has a new file open
+ * (nk_rename_wait_utf8), so it never belongs on a UI thread. `step` is asked before each entry and
+ * each block of a file: `done` of `total` bytes, with total 0 while the old folder is looked
+ * through before the copy. False stops it: STOPPED, with nothing left at the save's place. Once
+ * the whole copy is at its place it is not asked again, and the Bring In ends. After a stop, a
+ * full disk or a source that goes away or changes in the middle, no part of the save, no intent
+ * and no empty folder made for it stays. */
+typedef struct {
+    bool (*step)(void *context, uint64_t done, uint64_t total);
+    void *context;
+} NkMemstickBringWatch;
+NkMemstickCollisionResult nk_memstick_savedata_bring_in_watched(const char *saves_root,
+                                                               const char *slot,
+                                                               const NkMemstickPlanUnit *offer,
+                                                               const NkMemstickBringWatch *watch);
 const char *nk_memstick_bring_in_result_code(NkMemstickCollisionResult result);
 
 /* When the offered save and the shared stick's save of the same name were last written, in

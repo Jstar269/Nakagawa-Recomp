@@ -17969,6 +17969,34 @@ static void test_saves_dialog(void) {
     CHECK(saves_op(action) == PLAYER_UI_SAVES_CONFIRM, "the question's Add anyway confirms");
     action = activate_saves_button(PLAYER_UI_ID_SAVES_CANCEL, &saves);
     CHECK(saves_op(action) == PLAYER_UI_SAVES_CANCEL, "the question's Cancel cancels");
+    /* While an older player's save is copied the card says how far it is and has only Cancel;
+       after Cancel it says that the copy stops, and Cancel is off. */
+    {
+        PlayerUiSavesModel copying = saves;
+        copying.ask = PLAYER_UI_SAVES_BRINGING_IN;
+        copying.bring_in_name = "ULUS99999DATA07";
+        copying.bring_in_percent = 42;
+        nk_ui_begin(ui, 0.0);
+        (void)player_ui_screen_saves(ui, &copying);
+        (void)end_frame(ui);
+        (void)dump_frame(ui, dump, sizeof(dump));
+        CHECK(dump_says(dump, NK_UI_EN_TITLE_SAVES_MOVE_HEADING) && strstr(dump, "ULUS99999DATA07") != NULL &&
+                  strstr(dump, "\"42%\"") != NULL && strstr(dump, "\"CANCEL\"") != NULL &&
+                  strstr(dump, "BACK UP SAVES") == NULL && strstr(dump, "BRING IN") == NULL,
+              "a save on its way in shows its name, how far it is and Cancel alone");
+        action = activate_saves_button(PLAYER_UI_ID_SAVES_CANCEL, &copying);
+        CHECK(saves_op(action) == PLAYER_UI_SAVES_CANCEL, "the copy's Cancel cancels");
+        copying.bring_in_percent = -1;
+        copying.bring_in_stopping = true;
+        nk_ui_begin(ui, 0.0);
+        (void)player_ui_screen_saves(ui, &copying);
+        (void)end_frame(ui);
+        (void)dump_frame(ui, dump, sizeof(dump));
+        CHECK(dump_says(dump, NK_UI_EN_TITLE_SAVES_MOVE_CANCELLING) && strstr(dump, "%\"") == NULL,
+              "after Cancel the card says that the copy stops, and no share before one is known");
+        action = activate_saves_button(PLAYER_UI_ID_SAVES_CANCEL, &copying);
+        CHECK(saves_op(action) == 0u, "Cancel is off once it was chosen");
+    }
     saves.ask = PLAYER_UI_SAVES_ASK_NONE;
     {
         static const char *const unit_lines[] = {

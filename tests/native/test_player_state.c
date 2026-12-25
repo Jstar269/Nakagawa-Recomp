@@ -17658,6 +17658,16 @@ static void test_remove_stick_notice(const char *disc, bool shared, bool unclaim
 }
 
 /* A backup of game `index` on the shared stick, which must succeed: its path in `out`. */
+/* Bring In's three parts on this thread. */
+static NkMemstickCollisionResult bring_in_now(PlayerApp *app, int index,
+                                              const NkMemstickPlanUnit *offer) {
+    static PlayerBringInWork work;
+    const NkMemstickCollisionResult begun = player_app_bring_in_begin(app, index, offer, &work);
+    if (begun != NK_MEMSTICK_COLLISION_COPIED) return begun;
+    player_bring_in_work_run(&work);
+    return player_app_bring_in_finish(app, &work);
+}
+
 static void stick_test_back_up(PlayerApp *app, int index, const char *stamp, char *out,
                                size_t out_size) {
     char error[NK_MAX_PATH * 2 + 512] = "";
@@ -17716,7 +17726,7 @@ static void test_saves_two_games_use_and_unrecorded_ones(void) {
     assert(player_app_bring_in_offer(s.app, 0, &offer) == NK_MEMSTICK_COLLISION_COPIED);
     assert(strcmp(offer.name, "RMV01305DATA00") == 0 &&
            offer.decision == NK_MEMSTICK_PLAN_DEDUPLICATE);
-    assert(player_app_bring_in(s.app, 0, &offer) == NK_MEMSTICK_COLLISION_COPIED);
+    assert(bring_in_now(s.app, 0, &offer) == NK_MEMSTICK_COLLISION_COPIED);
     stick_test_back_up(s.app, 0, "20261223-100000", backup, sizeof(backup));
     assert(stick_test_zip_text(backup, "PSP/SAVEDATA/RMV01305DATA00/DATA.BIN", "other's"));
     stick_test_back_up(s.app, 1, "20261223-100000", backup, sizeof(backup));
@@ -36052,7 +36062,7 @@ static void test_memstick_stock_entry(const char *self) {
     NkMemstickPlanUnit offer;
     assert(player_app_bring_in_offer(app, 0, &offer) == NK_MEMSTICK_COLLISION_COPIED);
     assert(!strcmp(offer.name, "RECOVER01") && offer.decision == NK_MEMSTICK_PLAN_STAGE);
-    assert(player_app_bring_in(app, 0, &offer) == NK_MEMSTICK_COLLISION_COPIED);
+    assert(bring_in_now(app, 0, &offer) == NK_MEMSTICK_COLLISION_COPIED);
     assert(run_log_contains(active, "now readable"));
     memstick_old_files_unchanged(&recovered, 1u);
 
@@ -36222,6 +36232,69 @@ static void test_kept_copies_notice_survives_a_failed_start(void) {
    library, marks the game until the save is brought in, records "changed-after-move", and the
    Bring In question names the copies by date, never "the older version". Nothing moves on its
    own. */
+/* A Bring In's step on its worker: stops it, or takes its old save away, once the copy began. */
+typedef struct {
+    const char *from, *to; /* NULL: stop */
+    bool acted;
+} BringInProbe;
+
+static bool bring_in_probe_step(void *context, uint64_t done, uint64_t total) {
+    BringInProbe *probe = (BringInProbe *)context;
+    assert(!(probe->acted && !probe->from));
+    if (!total || !done || probe->acted) return true;
+    probe->acted = true;
+    if (!probe->from) return false;
+    assert(nk_rename_utf8(probe->from, probe->to) == 0);
+    return true;
+}
+
+/* While a Bring In runs nothing else starts on the saves, and one that is stopped, or whose old
+   save goes away in the middle, leaves the library's mark and the stick as they were. */
+static void check_bring_in_stopped_and_source_gone(PlayerApp *app, const char *old_folder,
+                                                   const char *stick,
+                                                   const NkMemstickPlanUnit *offer) {
+    static PlayerBringInWork work, second;
+    char from[NK_MAX_PATH * 3], away[NK_MAX_PATH * 3], file[NK_MAX_PATH + 64];
+    BringInProbe probe = {NULL, NULL, false};
+    const PlayerOlderSavesState looked = app->older_saves_state;
+    snprintf(file, sizeof(file), "PSP/SAVEDATA/%s", offer->name);
+    stick_test_path(from, sizeof(from), old_folder, file);
+    snprintf(away, sizeof(away), "%s-away", old_folder);
+    assert(player_app_bring_in_begin(app, 0, offer, &work) == NK_MEMSTICK_COLLISION_COPIED);
+    assert(app->bring_in.running);
+    app->older_saves_state = PLAYER_OLDER_SAVES_UNKNOWN;
+    assert(!player_app_older_saves_check_due(app, 1u)); /* it reads in the same folder */
+    app->older_saves_state = looked;
+    assert(player_app_bring_in_begin(app, 0, offer, &second) == NK_MEMSTICK_COLLISION_STICK_IN_USE);
+    assert(!player_app_factory_reset(app, "20261225-000000"));
+    assert(!strcmp(app->last_error.error_code, "FACTORY_RESET_BUSY"));
+    player_app_set_view(app, VIEW_LIBRARY);
+    work.step = bring_in_probe_step;
+    work.context = &probe;
+    player_bring_in_work_run(&work);
+    assert(probe.acted && app->bring_in.running);
+    assert(player_app_bring_in_finish(app, &work) == NK_MEMSTICK_COLLISION_STOPPED);
+    assert(!strcmp(nk_memstick_bring_in_result_code(work.result), "BRING_IN_STOPPED"));
+    assert(!app->bring_in.running && app->older_saves_state == looked);
+    assert(player_app_older_save(app, 0));
+    assert(work.next_result == NK_MEMSTICK_COLLISION_COPIED && !strcmp(work.next.name, offer->name));
+    snprintf(file, sizeof(file), "PSP/SAVEDATA/%s/DATA.BIN", offer->name);
+    assert(!stick_test_has_text(stick, file, "older player's progress"));
+
+    probe = (BringInProbe){from, away, false};
+    assert(player_app_bring_in_begin(app, 0, offer, &work) == NK_MEMSTICK_COLLISION_COPIED);
+    work.step = bring_in_probe_step;
+    work.context = &probe;
+    player_bring_in_work_run(&work);
+    const NkMemstickCollisionResult gone = player_app_bring_in_finish(app, &work);
+    assert(probe.acted && (gone == NK_MEMSTICK_COLLISION_SOURCE_UNREADABLE ||
+                           gone == NK_MEMSTICK_COLLISION_SOURCE_CHANGING));
+    /* The page offers what is there now: not the save that went away. */
+    assert(work.next_result == NK_MEMSTICK_COLLISION_COPIED && !work.next.name[0]);
+    assert(!stick_test_has_text(stick, file, "older player's progress"));
+    assert(nk_rename_utf8(away, from) == 0);
+}
+
 static void test_older_saves_after_move(void) {
     const uint32_t moved = 1765000000u;  /* 2025-12-06, the time of the move's record */
     const uint32_t saved = 1765800000u;  /* 2025-12-15 12:00 UTC */
@@ -36344,7 +36417,8 @@ static void test_older_saves_after_move(void) {
     player_app_bring_in_words(&offer, question, sizeof(question), note, sizeof(note));
     assert(strstr(question, offer.name) && strstr(question, date));
     assert(!strcmp(note, NK_UI_STR(REMOVE_SAVES_BRING_IN_ACTIVE)));
-    assert(player_app_bring_in(app, 0, &offer) == NK_MEMSTICK_COLLISION_COPIED);
+    check_bring_in_stopped_and_source_gone(app, s.f.saves, s.paths.stick, &offer);
+    assert(bring_in_now(app, 0, &offer) == NK_MEMSTICK_COLLISION_COPIED);
     player_app_check_older_saves(app, false);
     assert(app->older_save_count == 0u && !player_app_older_save(app, 0));
     assert(older_saves_status(&s, "SVO04585", NULL, 0u) == NK_MEMSTICK_SOURCE_MOVED);
@@ -36643,8 +36717,7 @@ static void test_older_saves_found_after_the_window(void) {
     /* After one game's save is in, its hint goes at once and the record waits for the worker. */
     NkMemstickPlanUnit offer;
     assert(player_app_bring_in_offer(app, 5, &offer) == NK_MEMSTICK_COLLISION_COPIED);
-    assert(player_app_bring_in(app, 5, &offer) == NK_MEMSTICK_COLLISION_COPIED);
-    player_app_recheck_older_save(app, 5);
+    assert(bring_in_now(app, 5, &offer) == NK_MEMSTICK_COLLISION_COPIED);
     assert(!player_app_older_save(app, 5) && player_app_older_save(app, 6) &&
            app->older_save_count == OLDER_SAVES_MANY - 1u);
     assert(player_app_older_saves_check_due(app, 1u));

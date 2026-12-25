@@ -13416,7 +13416,7 @@ bool player_app_factory_reset(PlayerApp *app, const char *stamp) {
         app->update.phase == PLAYER_UPDATE_INSTALLING ||
         app->report.phase == PLAYER_REPORT_PREVIEWING ||
         app->report.phase == PLAYER_REPORT_CREATING || app->outdated.scan_running ||
-        app->removal.running) {
+        app->removal.running || app->bring_in.running) {
         player_app_set_error(app, "FACTORY_RESET_BUSY", "Factory reset has to wait",
                              "Stop the game, and let any build, tool download, update or "
                              "problem report finish, then reset again. Nothing was moved.",
@@ -13787,17 +13787,55 @@ NkMemstickCollisionResult player_app_bring_in_offer(const PlayerApp *app, int ga
     return nk_memstick_savedata_bring_in_offer(root, app->games[game_index].disc_id, offer);
 }
 
-NkMemstickCollisionResult player_app_bring_in(const PlayerApp *app, int game_index,
-                                              const NkMemstickPlanUnit *offer) {
-    if (!app || game_index < 0 || game_index >= app->game_count ||
+NkMemstickCollisionResult player_app_bring_in_begin(PlayerApp *app, int game_index,
+                                                    const NkMemstickPlanUnit *offer,
+                                                    PlayerBringInWork *work) {
+    if (!work) return NK_MEMSTICK_COLLISION_INVALID;
+    memset(work, 0, sizeof(*work));
+    if (!app || !offer || game_index < 0 || game_index >= app->game_count ||
         !player_removal_disc_id_ok(app->games[game_index].disc_id))
         return NK_MEMSTICK_COLLISION_INVALID;
-    if (app->is_game_running || app->launch_pending) return NK_MEMSTICK_COLLISION_STICK_IN_USE;
-    char root[NK_MAX_PATH];
-    if (!nk_platform_get_path(NK_PATH_SAVES, root, sizeof(root)))
+    if (app->is_game_running || app->launch_pending || app->bring_in.running ||
+        app->removal.running) return NK_MEMSTICK_COLLISION_STICK_IN_USE;
+    if (!nk_platform_get_path(NK_PATH_SAVES, work->saves, sizeof(work->saves)))
         return NK_MEMSTICK_COLLISION_LAYOUT_BLOCKED;
-    if (!player_saves_recover(NULL, 0u)) return NK_MEMSTICK_COLLISION_LAYOUT_BLOCKED;
-    return nk_memstick_savedata_bring_in(root, app->games[game_index].disc_id, offer);
+    snprintf(work->disc_id, sizeof(work->disc_id), "%s", app->games[game_index].disc_id);
+    work->offer = *offer;
+    app->bring_in.running = true;
+    return NK_MEMSTICK_COLLISION_COPIED;
+}
+
+void player_bring_in_work_run(PlayerBringInWork *work) {
+    if (!work) return;
+    const NkMemstickBringWatch watch = {work->step, work->context};
+    work->result = player_saves_recover(NULL, 0u)
+        ? nk_memstick_savedata_bring_in_watched(work->saves, work->disc_id, &work->offer, &watch)
+        : NK_MEMSTICK_COLLISION_LAYOUT_BLOCKED;
+    /* Reading the old folder again takes as long as the copy did, so it is done here too. */
+    if (work->result == NK_MEMSTICK_COLLISION_COPIED) {
+        snprintf(work->older.slot, sizeof(work->older.slot), "%s", work->disc_id);
+        work->older.stop = work->closing;
+        work->older.stop_context = work->context;
+        player_older_saves_check_run(&work->older);
+    }
+    if (work->result == NK_MEMSTICK_COLLISION_STOPPED ||
+        work->result == NK_MEMSTICK_COLLISION_STICK_IN_USE) {
+        work->next = work->offer; /* nothing changed */
+        work->next_result = NK_MEMSTICK_COLLISION_COPIED;
+    } else if (!work->closing || !work->closing(work->context)) {
+        work->next_result = nk_memstick_savedata_bring_in_offer(work->saves, work->disc_id,
+                                                                &work->next);
+    }
+}
+
+NkMemstickCollisionResult player_app_bring_in_finish(PlayerApp *app, PlayerBringInWork *work) {
+    if (!app || !work) return NK_MEMSTICK_COLLISION_INVALID;
+    app->bring_in.running = false;
+    if (work->result == NK_MEMSTICK_COLLISION_COPIED) {
+        player_app_older_saves_check_finish(app, &work->older, false);
+        app->older_saves_state = PLAYER_OLDER_SAVES_UNKNOWN;
+    }
+    return work->result;
 }
 
 void player_app_save_stamp_now(char *out, size_t out_size) {
@@ -16008,23 +16046,11 @@ void player_app_check_older_saves(PlayerApp *app, bool announce) {
     player_app_older_saves_check_finish(app, &check, announce);
 }
 
-void player_app_recheck_older_save(PlayerApp *app, int game_index) {
-    PlayerOlderSavesCheck check;
-    if (!app || game_index < 0 || game_index >= app->game_count ||
-        !app->games[game_index].disc_id[0])
-        return;
-    memset(&check, 0, sizeof(check));
-    snprintf(check.slot, sizeof(check.slot), "%s", app->games[game_index].disc_id);
-    player_older_saves_check_run(&check);
-    player_app_older_saves_check_finish(app, &check, false);
-    app->older_saves_state = PLAYER_OLDER_SAVES_UNKNOWN;
-}
-
 bool player_app_older_saves_check_due(const PlayerApp *app, uint32_t frames_shown) {
     return app && frames_shown != 0u && app->older_saves_state == PLAYER_OLDER_SAVES_UNKNOWN &&
            !app->launch_pending && !app->is_game_running && !app->should_quit &&
            /* Both move or delete the folders it reads; it looks again after them. */
-           !player_app_removal_running(app) && !app->request_factory_reset;
+           !player_app_removal_running(app) && !app->bring_in.running && !app->request_factory_reset;
 }
 
 void player_app_free_older_saves(PlayerApp *app) {

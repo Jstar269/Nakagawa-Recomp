@@ -5348,6 +5348,69 @@ class NativePlayerUiTests(unittest.TestCase):
         # The synthetic package has no real program: the start ends on the launch's own card.
         self.assertNotIn(errors[-1], ("NONE", "OLDER_SAVE_FOUND"))
 
+    CONFIRM_BRING_IN = ("WAIT_MS=500", "KEY_RETURN", "WAIT_MS=200", "KEY_RETURN", "WAIT_MS=300",
+                        "KEY_RETURN", "WAIT_MS=200", "KEY_RIGHT", "WAIT_MS=200", "KEY_RETURN")
+
+    def bring_in_run(self, hold_ms: int, *events: str) -> dict[str, object]:
+        """Bring in on a drive that holds the copy for hold_ms at its first block."""
+        run = self.next_ui_run(
+            "library", (*self.CONFIRM_BRING_IN, *events), dedicated_data_root=True,
+            env_extra={"NK_UI_TEST_BRING_IN_HOLD_MS": str(hold_ms), "NK_UI_TEST_PAGE_TEXT": "1"},
+            **self.older_save_fixture("TEST00005"))
+        self.assertIn("[PLAYER_UI_TEST] bring_in copying percent=", str(run["stdout"]))
+        return run
+
+    def assert_nothing_brought_in(self, run: dict[str, object]) -> None:
+        saves = run["save_fixture"]
+        assert isinstance(saves, dict)
+        before = self.older_save_fixture("TEST00005")["save_fixture"]
+        # The check for older saves notes what it found in the record, before the copy and after.
+        del before["nakagawa-saves.json"]
+        self.assertEqual({name: data for name, data in saves.items() if name in before}, before)
+        self.assertLessEqual(set(saves) - set(before), {"nakagawa-saves.json", ".nakagawa-stick.lock"})
+
+    def test_the_window_answers_while_an_older_save_is_copied(self) -> None:
+        """Bring in copied on the window's own thread: nothing was drawn and no key was taken until
+        it was done. Failing before: no frame came between the confirmation and the end."""
+        run = self.bring_in_run(1200, "WAIT_MS=1000", "WAIT_MS=900")
+        stdout, stderr = str(run["stdout"]), str(run["stderr"])
+        copying, _, after = stdout.partition("[PLAYER_UI_TEST] bring_in copying")
+        self.assertIn("Copying your saves", after, "the card says what happens")
+        self.assertIn("SAVES_BRING_IN BRING_IN_OK: Brought in TEST00005_SLOT.", stderr)
+        self.assertIn("Brought in TEST00005_SLOT.", after)
+        frames = run["frames"]
+        assert isinstance(frames, list)
+        drawn = [frame for frame in frames
+                 if (int(frame["next_route"]), int(frame["next_focus"])) == (8, 0x4426)]
+        self.assertGreater(len(drawn), 10, "frames are drawn during the copy, with Cancel in focus")
+        self.assertEqual(
+            run["save_fixture"]["Memory Stick/PSP/SAVEDATA/TEST00005_SLOT/DATA.BIN"],  # type: ignore[index]
+            b"older player's progress")
+
+    def test_cancel_and_back_stop_the_copy_of_an_older_save(self) -> None:
+        """Cancel, and Back, end a copy that would hold for a minute, and nothing of it stays."""
+        for key in ("KEY_RETURN", "KEY_ESCAPE", "PAD_EAST"):
+            with self.subTest(key=key):
+                started = time.monotonic()
+                run = self.bring_in_run(60000, "WAIT_MS=300", key, "WAIT_MS=600")
+                self.assertLess(time.monotonic() - started, 40.0)
+                self.assertIn("SAVES_BRING_IN BRING_IN_STOPPED: Canceled. Nothing was changed.",
+                              str(run["stderr"]))
+                frames = run["frames"]
+                assert isinstance(frames, list)
+                self.assertEqual((int(frames[-1]["next_route"]), int(frames[-1]["next_focus"])),
+                                 (8, 0x4429), "the page is back, with Bring in in focus")
+                self.assert_nothing_brought_in(run)
+
+    def test_closing_during_the_copy_of_an_older_save_leaves_nothing_of_it(self) -> None:
+        """Closing stops the copy at its next block instead of waiting for its end."""
+        started = time.monotonic()
+        run = self.bring_in_run(60000, "WAIT_MS=300")
+        self.assertLess(time.monotonic() - started, 40.0)
+        self.assertIn("SAVES_BRING_IN BRING_IN_STOPPED", str(run["stderr"]))
+        self.assertNotIn("Closing without waiting for Bring in", str(run["stderr"]))
+        self.assert_nothing_brought_in(run)
+
     def test_next_ui_bring_in_stops_the_older_save_check_and_drops_the_hint(self) -> None:
         """#5919: Bring in during the check stops it and is never refused as busy; the brought-in
         save's hint is gone at once, and the check starts again."""

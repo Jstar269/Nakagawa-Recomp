@@ -1070,6 +1070,12 @@
         "player"
       ]
     },
+    "BRING_IN_STOPPED": {
+      "stage": "run",
+      "in": [
+        "player"
+      ]
+    },
     "DISPLAY_PROGRESS_UNVERIFIED": {
       "stage": "run",
       "in": [
