@@ -518,7 +518,7 @@ HANDLER_METADATA: dict[str, HandlerMetadata] = {
             "tests/native/hle_thread_selftest.c:test_atrac_context_abi",
             "tests/native/hle_thread_selftest.c:test_atrac_reset_refill_stream",
         ],
-        "limitation": "all-data, halfway and streamed counts are source-tested; the recorded codes for a context with no data (0x80630010) and for a low-level one (0x80630031, 0x80630040) are not produced here",
+        "limitation": "all-data, halfway and streamed counts are source-tested, and a context with no data answers 0x80630010 as recorded; the recorded codes for a low-level context (0x80630031, 0x80630040) are not produced here",
     },
     "h_AtracGetSoundSample": {
         "status": "partial",

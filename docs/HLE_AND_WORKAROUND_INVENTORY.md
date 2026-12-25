@@ -203,7 +203,7 @@ Semantic handler census: **666** handlers across **30** API families, covering *
   - Evidence: tests/native/hle_thread_selftest.c:test_td24c_atrac_info_batch
   - Evidence: tests/native/hle_thread_selftest.c:test_atrac_mono_track_decodes_stereo
 - **`h_AtracGetRemainFrame`** (`sceAtrac`): `sceAtracGetRemainFrame` (0x9ae849a7)
-  - Limitation: all-data, halfway and streamed counts are source-tested; the recorded codes for a context with no data (0x80630010) and for a low-level one (0x80630031, 0x80630040) are not produced here
+  - Limitation: all-data, halfway and streamed counts are source-tested, and a context with no data answers 0x80630010 as recorded; the recorded codes for a low-level context (0x80630031, 0x80630040) are not produced here
   - Evidence: PSPAutotests tests/audio/atrac/getremainframe.expected (e37443a6, recorded on a PSP): -1 with all data in memory, the frames left otherwise, 0x80630005 for an unused id
   - Evidence: tests/native/hle_thread_selftest.c:test_atrac_context_abi
   - Evidence: tests/native/hle_thread_selftest.c:test_atrac_reset_refill_stream

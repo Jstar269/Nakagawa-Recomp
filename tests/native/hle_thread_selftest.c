@@ -55817,15 +55817,53 @@ static void test_atrac_start_rules_5685(void) {
     }
 }
 
+/* Whether `id` answers 0x80630010 to the four queries #3703 measured after a refused sceAtracSetData,
+ * and writes nothing. */
+static int tk_has_no_track(uint32_t id) {
+    static const uint32_t calls[] = {NID_SCE_ATRAC_GET_SOUND_SAMPLE, TK_REMAIN, NID_SCE_ATRAC_GET_NEXT_DECODE_POSITION,
+                                     NID_SCE_ATRAC_GET_NEXT_SAMPLE};
+    int ok = 1;
+    for (unsigned c = 0; c < sizeof(calls) / sizeof(calls[0]); c++) {
+        MEM_W32(TK_OUT, 0xdeadbeefu);
+        ok = ok && tk_call(calls[c], id, TK_OUT, 0u, 0u) == 0x80630010u && MEM_R32(TK_OUT) == 0xdeadbeefu;
+    }
+    return ok;
+}
+/* An ID that never had a track answers as one whose track was refused: INFERRED, and for ATRAC3+
+ * recorded for two of the calls (getsoundsample.expected, getremainframe.expected). */
+static void test_atrac_queries_without_track_3703(void) {
+    reset_fixture();
+    sr_hle_init();
+    sr_hle_test_atrac_caps_reset();
+    const uint32_t stops = sr_hle_test_unmodelled_stops();
+    for (unsigned at3 = 0; at3 < 2u; at3++) {
+        const uint32_t id = tk_call(NID_SCE_ATRAC_GET_ID, at3 ? ATRAC_CODEC_AT3 : ATRAC_CODEC_AT3PLUS, 0u, 0u, 0u);
+        expect(id < 8u && tk_has_no_track(id) && sr_hle_test_unmodelled_stops() == stops,
+               at3 ? "#3703: an ATRAC3 ID without a track answers 0x80630010 to the four queries, with no stop"
+                   : "#3703: an ATRAC3+ ID without a track answers 0x80630010 to the four queries, with no stop");
+        tk_close(id);
+    }
+    /* sceAtracAddStreamData(id, bytesToAdd) has two arguments: what a game left in $a2 is not one. */
+    (void)tk_build_at3p(0x800u);
+    const uint32_t id = tk_open(0x4500u);
+    uint32_t end = 0u;
+    int ok = id < 8u && tk_decode(id, &end) == 1680;
+    MEM_W32(TK_OUT + 40u, 0xdeadbeefu);
+    ok = ok && tk_call(TK_ADD_STREAM, id, 0u, TK_OUT + 40u, 0u) == 0u && MEM_R32(TK_OUT + 40u) == 0xdeadbeefu;
+    expect(ok, "sceAtracAddStreamData writes through no leftover of the caller's third register");
+    tk_close(id);
+}
+
 /* ---- every sample of a track with sound (#5685, #5634) ----
  *
  * ATRAC3 and ATRAC3+, mono and stereo; loaded whole, halfway and streamed. Each call must announce and
  * return the samples from the position on: as many as the frame or the track has left, and the very
- * sound a decoder of the test's own gives for them. After a seek or a loop that decoder starts where the
+ * sound a decoder of the test's own gives for them. It must write nothing behind them. After a seek or a loop that decoder starts where the
  * recorded refill does (resetting.expected, stream.expected): one frame before the one that holds
  * sample + offset. That is all a PSP has there, so ATRAC3+ may differ from the track played in one go. */
-enum { TKS_FRAMES = 20u, TKS_WHOLE = 0u, TKS_HALFWAY = 1u, TKS_STREAM = 2u, TKS_SET_HALFWAY = 0x3f6e26b5u };
-typedef struct { uint32_t at3, ch, align, spf, offset, lead, samples, data, size; int start, end; } TksTrack;
+enum { TKS_FRAMES = 20u, TKS_WHOLE = 0u, TKS_HALFWAY = 1u, TKS_STREAM = 2u, TKS_SET_HALFWAY = 0x3f6e26b5u,
+       TKS_SET_MONO = 0xf6837a1au, TKS_SET_MONO_HALFWAY = 0x5cf9d852u };
+typedef struct { uint32_t mono, at3, ch, align, spf, offset, lead, samples, data, size; int start, end; } TksTrack;
 static int16_t s_tks_ref[TKS_FRAMES * 2048u][2];
 static int s_tks_loud;   /* the track played so far was not silent */
 /* `loop_start`, `loop_end`: track samples, 0 and 0 for none. `spare`: samples the data holds after the last. */
@@ -55900,8 +55938,9 @@ static uint32_t tks_open(const TksTrack *t, unsigned how) {
     s_tks_loud = 0;
     memset(&g_mem[TK_RING - 0x08000000u], 0xee, t->size);
     memcpy(&g_mem[TK_RING - 0x08000000u], &g_mem[TK_FILE - 0x08000000u], how == TKS_WHOLE ? t->size : part);
-    const uint32_t ret = how == TKS_HALFWAY ? tk_call(TKS_SET_HALFWAY, id, TK_RING, part, t->size)
-                         : tk_call(NID_SCE_ATRAC_SET_DATA, id, TK_RING, how == TKS_WHOLE ? t->size : part, 0u);
+    const uint32_t ret = how == TKS_HALFWAY
+        ? tk_call(t->mono ? TKS_SET_MONO_HALFWAY : TKS_SET_HALFWAY, id, TK_RING, part, t->size)
+        : tk_call(t->mono ? TKS_SET_MONO : NID_SCE_ATRAC_SET_DATA, id, TK_RING, how == TKS_WHOLE ? t->size : part, 0u);
     return ret == 0u ? id : 0xffffffffu;
 }
 static int tks_seek(uint32_t id, const TksTrack *t, uint32_t to) {
@@ -55917,14 +55956,18 @@ static int tks_play(uint32_t id, const TksTrack *t, uint32_t *pos, int *loops, u
     while (calls-- && !end) {
         const uint32_t frame_left = t->spf - (*pos + t->lead) % t->spf, left = t->samples - *pos;
         const uint32_t want = frame_left < left ? frame_left : left;
+        const uint32_t channels = t->mono ? 1u : 2u, room = t->spf * 4u + 64u;   /* a whole frame, and more */
+        memset(&g_mem[TK_PCM - 0x08000000u], 0xa5, room);
         if (tk_word(NID_SCE_ATRAC_GET_NEXT_DECODE_POSITION, id) != *pos || !tk_feed(id) ||
             tk_decode(id, &end) != (int)want)
             return 0;
-        for (uint32_t i = 0; i < want * 2u; i++) {
-            const int got = (int16_t)MEM_R16(TK_PCM + i * 2u), ref = s_tks_ref[*pos + t->lead + i / 2u][i % 2u];
+        for (uint32_t i = 0; i < want * channels; i++) {
+            const int got = (int16_t)MEM_R16(TK_PCM + i * 2u), ref = s_tks_ref[*pos + t->lead + i / channels][i % channels];
             if (got - ref > 8 || ref - got > 8) return 0;
             if (ref > 200) s_tks_loud = 1;
         }
+        for (uint32_t b = want * channels * 2u; b < room; b++)
+            if (MEM_R8(TK_PCM + b) != 0xa5u) return 0;
         *pos += want;
         *heard += want;
         const int back = *loops != 0 && (*pos == t->samples || (t->end > 0 && *pos > (uint32_t)t->end));
@@ -55963,6 +56006,7 @@ static void test_atrac_every_sample_5685(void) {
         const uint32_t at3 = r & 1u, ch = 1u + (r >> 1u & 1u), other = r >> 2u & 1u, how = r / 8u;
         TksTrack t = tks_build(at3, ch, other ? (at3 ? 1797u : 0x400u) : 0u, 700u, 0, 0);
         if (ch == 2u) tks_add_chunk(&t, 400u);
+        t.mono = ch == 1u && other;   /* set by a MOut call */
         const uint32_t id = tks_open(&t, how), seeks[] = {0u, 5000u, t.samples - 1u, 9999u};
         uint32_t pos = 0u, heard = 0u;
         int loops = 0, ok = id < 8u && tks_reference(&t, 0u);
@@ -55972,6 +56016,7 @@ static void test_atrac_every_sample_5685(void) {
             heard = 0u;
             ok = tks_seek(id, &t, pos) && tks_play(id, &t, &pos, &loops, 99u, &heard) && heard == t.samples - seeks[s];
         }
+        /* #3703 measured this answer after the end for ATRAC3; for ATRAC3+ it is INFERRED. */
         ok = ok && tk_call(NID_SCE_ATRAC_GET_NEXT_DECODE_POSITION, id, TK_OUT, 0u, 0u) == 0x80630024u;
         expect(ok && s_tks_loud, what[at3][how]);
         tk_close(id);
@@ -56004,8 +56049,9 @@ static void test_atrac_every_loop_sample_5634(void) {
     tks_reset();
     for (unsigned r = 0; r < 24u; r++) {
         const uint32_t at3 = r & 1u, ch = 1u + (r >> 1u & 1u), trailer = r >> 2u & 1u, how = r / 8u, spf = at3 ? 1024u : 2048u;
-        const uint32_t samples = TKS_FRAMES * spf - (at3 ? 1093u : 2416u);
-        TksTrack t = tks_build(at3, ch, at3 ? 1024u : 0x800u, 0u, 5333, trailer ? 11111 : (int)samples - 1);
+        const uint32_t spare = trailer ? 0u : 700u;   /* 700: the call before the loop is a short one */
+        const uint32_t samples = TKS_FRAMES * spf - (at3 ? 1093u : 2416u) - spare;
+        TksTrack t = tks_build(at3, ch, at3 ? 1024u : 0x800u, spare, 5333, trailer ? 11111 : (int)samples - 1);
         if (ch == 2u) tks_add_chunk(&t, 400u);
         const uint32_t id = tks_open(&t, how);
         /* A pass ends with the call that passes the loop end. */
@@ -56547,7 +56593,7 @@ static void test_at3_set_data_delay_2048_1096(void) {
      * measured). The probe's header is plain stereo: the PSP refused the joint-stereo 304-byte
      * header td1096_build_at3_frames writes. After each call but the last,
      * sceAtracGetNextDecodePosition is the samples returned so far; after the end it and
-     * sceAtracDecodeData answer 0x80630024 (#3776). */
+     * sceAtracDecodeData answer 0x80630024 (#3776). After a refusal the queries answer 0x80630010. */
     {
         enum { M_TRACK = 0x08100000u, M_HALF = TD1096_FRAME / 2u };
         static const struct {
@@ -56593,7 +56639,7 @@ static void test_at3_set_data_delay_2048_1096(void) {
                                                  TD1096_HEADER + frames * TD1096_FRAME, 0u);
             int ok = set == measured[r].ret;
             if (ok && measured[r].ret) {
-                ok = td1096_decode(id, PCM_OUT, OUT_N, OUT_END, OUT_REMAIN) == AT1096_NO_DATA;
+                ok = td1096_decode(id, PCM_OUT, OUT_N, OUT_END, OUT_REMAIN) == AT1096_NO_DATA && tk_has_no_track(id);
             } else if (ok) {
                 MEM_W32(OUT_N, 0xffffffffu);
                 ok = td24b_dispatch4(NID_SCE_ATRAC_GET_NEXT_SAMPLE, id, OUT_N, 0u, 0u) == 0u &&
@@ -87690,28 +87736,25 @@ static int run_atrac_zero_frame_child(const char *route) {
     sr_hle_test_partition_reset();
     sr_hle_init();
     const uint32_t stops = sr_hle_test_unmodelled_stops();
-    const int no_data = strcmp(route, "no-data") == 0;
     uint32_t id = td24b_dispatch4(NID_SCE_ATRAC_GET_ID, 0x1000u /* ATRAC3+ */, 0u, 0u, 0u);
     if (id >= 8u) return 2;
-    if (!no_data) {
-        /* A fact-only ATRAC3+ prefix: RIFF, WAVE and a fact chunk, no fmt chunk. */
-        for (uint32_t b = 0; b < 0x40u; b++) MEM_W8(TRACK + b, 0u);
-        MEM_W32(TRACK + 0x00u, 0x46464952u);
-        MEM_W32(TRACK + 0x04u, 0x1000u);
-        MEM_W32(TRACK + 0x08u, 0x45564157u);
-        MEM_W32(TRACK + 0x0cu, 0x74636166u);
-        MEM_W32(TRACK + 0x10u, 8u);
-        MEM_W32(TRACK + 0x14u, 2048u);
-        if (td24b_dispatch4(NID_SCE_ATRAC_SET_DATA, id, TRACK, 0x40u, 0u) != 0u) return 2;
-        uint32_t ctx = td24b_dispatch4(NID_SCE_ATRAC_GET_CONTEXT_ADDRESS, id, 0u, 0u, 0u);
-        if (ctx < 0x08a00000u || ctx >= 0x0a000000u || MEM_R16(ctx + 0x80u + 0x18u) != 0u) return 2;
-        MEM_W8(ctx + 0x80u + 0x15u, 1u);   /* the game writes NO_DATA */
-        if (strcmp(route, "no-data-state") != 0) {
-            (void)td24b_dispatch4(NID_ADD_STREAM_DATA, id, 0u, 0u, 0u);
-            if (sr_hle_test_unmodelled_stops() > stops) return 0;
-        }
+    /* A fact-only ATRAC3+ prefix: RIFF, WAVE and a fact chunk, no fmt chunk. */
+    for (uint32_t b = 0; b < 0x40u; b++) MEM_W8(TRACK + b, 0u);
+    MEM_W32(TRACK + 0x00u, 0x46464952u);
+    MEM_W32(TRACK + 0x04u, 0x1000u);
+    MEM_W32(TRACK + 0x08u, 0x45564157u);
+    MEM_W32(TRACK + 0x0cu, 0x74636166u);
+    MEM_W32(TRACK + 0x10u, 8u);
+    MEM_W32(TRACK + 0x14u, 2048u);
+    if (td24b_dispatch4(NID_SCE_ATRAC_SET_DATA, id, TRACK, 0x40u, 0u) != 0u) return 2;
+    uint32_t ctx = td24b_dispatch4(NID_SCE_ATRAC_GET_CONTEXT_ADDRESS, id, 0u, 0u, 0u);
+    if (ctx < 0x08a00000u || ctx >= 0x0a000000u || MEM_R16(ctx + 0x80u + 0x18u) != 0u) return 2;
+    MEM_W8(ctx + 0x80u + 0x15u, 1u);   /* the game writes NO_DATA */
+    if (strcmp(route, "no-data-state") != 0) {
+        (void)td24b_dispatch4(NID_ADD_STREAM_DATA, id, 0u, 0u, 0u);
+        if (sr_hle_test_unmodelled_stops() > stops) return 0;
     }
-    if (no_data || strcmp(route, "no-data-state") == 0 || strcmp(route, "add-stream") == 0) {
+    if (strcmp(route, "no-data-state") == 0 || strcmp(route, "add-stream") == 0) {
         (void)td24b_dispatch4(NID_SCE_ATRAC_GET_REMAIN_FRAME, id, OUT, 0u, 0u);
     } else if (strcmp(route, "add-stream-decode") == 0) {
         (void)td1096_decode(id, PCM, OUT, OUT + 4u, OUT + 8u);
@@ -88453,10 +88496,8 @@ static void test_texdump_finished_by_run_stops(const char *self) {
 }
 
 static void test_atrac_zero_frame_routes_322(const char *self) {
-    static const char *const routes[] = { "no-data", "no-data-state", "add-stream",
-                                          "add-stream-decode", "add-stream-reset" };
+    static const char *const routes[] = { "no-data-state", "add-stream", "add-stream-decode", "add-stream-reset" };
     static const char *const what[] = {
-        "sceAtracGetRemainFrame on an ID that never received a track",
         "sceAtracGetRemainFrame after NO_DATA is written into a zero-frame track's context",
         "sceAtracGetRemainFrame after NO_DATA and sceAtracAddStreamData(id, 0) on a zero-frame track",
         "sceAtracDecodeData after NO_DATA and sceAtracAddStreamData(id, 0) on a zero-frame track",
@@ -89311,6 +89352,7 @@ static int hle_selftest_main(int argc, char **argv) {
     test_at3_largest_sample_count_5432();
     test_atrac_start_rules_5685();
     test_atrac3plus_queries_5685();
+    test_atrac_queries_without_track_3703();
     test_atrac_every_sample_5685();
     test_atrac_every_loop_sample_5634();
     test_atrac_second_buffer_5686();

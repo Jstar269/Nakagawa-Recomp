@@ -1489,6 +1489,10 @@ static int atrac_decode_frame(Atrac *a, uint32_t out, int skip, int *samples_out
      * hardening): the complete outputChannels*kept*2 writable span must be valid,
      * and a rejected output address must not leave partial PCM behind. */
     int kept = n - skip;
+    /* The last call returns what is left of the track, and writes no more than that: a game may have
+     * given the sound a buffer of just its size.  (What a PSP leaves behind the returned samples is
+     * not measured.) */
+    if (atrac_counts_output(a) && kept > a->endSample - a->posSample) kept = a->endSample - a->posSample;
     const int out_ch = atrac_output_channels(a);
     const int16_t *pcm = a->host_pcm + skip * a->channels;
     if (out && !sr_guest_span_writable(out, (uint32_t)kept * (uint32_t)out_ch * 2u))
@@ -1908,8 +1912,13 @@ static uint32_t h_AtracSetSecondBuffer(CpuState *s) {
     const uint32_t id = A0;
     return atrac_published(id, atrac_set_second_buffer(s));
 }
+/* An ID without a track answers 0x80630010 to sceAtracGetNextSample, sceAtracGetRemainFrame,
+ * sceAtracGetNextDecodePosition and sceAtracGetSoundSample.  MEASURED after a refused sceAtracSetData
+ * (#3703, plain ATRAC3); getsoundsample.expected and getremainframe.expected record the same for two
+ * of them (ATRAC3+), and the other two follow for ATRAC3+, INFERRED. */
 static uint32_t h_AtracGetNextSample(CpuState *s) {
     Atrac *a = atrac_of(A0); if (!a) return ATRAC_ERROR_BAD_ATRACID;
+    if (a->bufferState == 0) return ATRAC_ERROR_NO_DATA;
     if (!A1 || !sr_guest_span_writable(A1, 4u)) return 0x80000103u;   /* ILLEGAL_ADDR */
     if (atrac_loop_after_end(a)) {   /* the next call starts with the loop */
         const int frame = atrac_samples_per_frame(a), start = atrac_loop_start(a);
@@ -1937,6 +1946,7 @@ static uint32_t h_AtracGetNextSample(CpuState *s) {
 }
 static uint32_t h_AtracGetRemainFrame(CpuState *s) {
     Atrac *a = atrac_of(A0); if (!a) return ATRAC_ERROR_BAD_ATRACID;
+    if (a->bufferState == 0) return ATRAC_ERROR_NO_DATA;
     if (!A1 || !sr_guest_span_writable(A1, 4u)) return 0x80000103u;
     MEM_W32(A1, atrac_remaining_frames(a));
     return 0;
@@ -1955,7 +1965,7 @@ static uint32_t h_AtracGetStreamDataInfo(CpuState *s) {
     return 0;
 }
 static uint32_t atrac_add_stream_data(CpuState *s) {
-    /* a1=size (new bytes available), a2=*writableBytes (updated by the call). */
+    /* sceAtracAddStreamData(id, bytesToAdd): the public call has no third argument. */
     Atrac *a = atrac_of(A0); if (!a) return ATRAC_ERROR_BAD_ATRACID;
     uint32_t n = A1, writeOffset = 0, maxWritable = 0, readOffset = 0;
     atrac_calculate_stream_info(a, &writeOffset, &maxWritable, &readOffset);
@@ -1987,10 +1997,6 @@ static uint32_t atrac_add_stream_data(CpuState *s) {
     if (atrac_log_on())
         fprintf(stderr, "ATRAC_STREAM_DATA: id=%u n=%u size=%u writable=%u state=%d avail=%u pos=%u\n",
                 A0, n, a->size, maxWritable, a->bufferState, a->bufferValidBytes, a->bufferPos);
-    if (A2 && sr_guest_span_writable(A2, 4u)) {
-        atrac_calculate_stream_info(a, NULL, &maxWritable, NULL);
-        MEM_W32(A2, maxWritable);
-    }
     return 0;
 }
 static uint32_t h_AtracAddStreamData(CpuState *s) {
@@ -2003,6 +2009,7 @@ static uint32_t h_AtracAddStreamData(CpuState *s) {
  * answers 0x80630024 (MEASURED, #3703, plain AT3; ATRAC3+ follows, INFERRED). */
 static uint32_t h_AtracGetNextDecodePosition(CpuState *s) {
     Atrac *a = atrac_of(A0); if (!a) return ATRAC_ERROR_BAD_ATRACID;
+    if (a->bufferState == 0) return ATRAC_ERROR_NO_DATA;
     if (a->posSample >= a->endSample) return ATRAC_ERROR_DECODE_DATA_AFTER_END;
     int pos = a->posSample - a->at3SkipApplied;
     if (A1) MEM_W32(A1, (uint32_t)(pos > 0 ? pos : 0));
