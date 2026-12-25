@@ -4600,8 +4600,18 @@ static unsigned owner_rules(const NkMemstickSavePlan *plan, const NkMemstickOwne
     return rules;
 }
 
+/* Whether `path` lies below the folder `folder`, ASCII case aside. */
+static bool owner_path_below(const char *path, const char *folder) {
+    while (*folder && ascii_fold((unsigned char)*path) == ascii_fold((unsigned char)*folder)) {
+        ++path;
+        ++folder;
+    }
+    return !*folder && *path == '/';
+}
+
 /* An odd entry's rules. What a link or a doubled name is cannot be told, so either kind counts,
-   and so does a claimed path below it. */
+   and so does what lies below it: a path the game's record claims, and a unit the first move put
+   there, which only the plan knows. */
 static unsigned owner_odd_rules(const NkMemstickSavePlan *plan, const NkMemstickOwnerGame *game,
                                 const NkMemstickClaims *claims, const OwnerBrought *brought,
                                 const NkMemstickOwnedUnit *odd, const NkMemstickPlanUnit *key) {
@@ -4610,13 +4620,14 @@ static unsigned owner_odd_rules(const NkMemstickSavePlan *plan, const NkMemstick
     unsigned rules = owner_rules(plan, game, claims, brought, &unit, key);
     unit.kind = NK_MEMSTICK_UNIT_FILE;
     rules |= owner_rules(plan, game, claims, brought, &unit, key);
-    const size_t length = strlen(unit.path);
     for (size_t i = 0; claims && i < claims->path_count; ++i) {
-        const char *path = claims->paths[i];
-        size_t j = 0u;
-        while (j < length && ascii_fold((unsigned char)path[j]) ==
-                                 ascii_fold((unsigned char)unit.path[j])) ++j;
-        if (j == length && path[j] == '/') rules |= NK_MEMSTICK_RULE_CLAIMS;
+        if (owner_path_below(claims->paths[i], unit.path)) rules |= NK_MEMSTICK_RULE_CLAIMS;
+    }
+    for (size_t i = 0; !(rules & NK_MEMSTICK_RULE_PLAN) && i < plan->unit_count; ++i) {
+        const NkMemstickPlanUnit *row = &plan->units[i];
+        if ((ascii_equal_ignoring_case(row->parent, unit.path) ||
+             owner_path_below(row->parent, unit.path)) &&
+            owner_rule_plan(plan, row, row->kind, game)) rules |= NK_MEMSTICK_RULE_PLAN;
     }
     return rules;
 }

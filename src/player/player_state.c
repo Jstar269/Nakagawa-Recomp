@@ -13747,6 +13747,7 @@ static size_t player_stick_unsure(const NkMemstickGameUnits *units) {
     for (size_t i = 0; !units->names_recorded && i < units->unclaimed_count; ++i) {
         const char *path = units->unclaimed[i].path;
         size_t at = 0u;
+        if (units->unclaimed[i].kind != NK_MEMSTICK_UNIT_TREE) continue;   /* a save is a folder */
         while (savedata[at] && nk_ascii_lower((unsigned char)path[at]) ==
                                    nk_ascii_lower((unsigned char)savedata[at])) ++at;
         if (!savedata[at]) ++count;
@@ -14800,7 +14801,7 @@ static PlayerSavesResult player_saves_restore_stick(PlayerApp *app, int game_ind
         memcpy(units[count].path, unit, strlen(unit) + 1u);
         ++count;
     }
-    /* What each unit meets on the stick: nothing (written), the title's own or an unclaimed unit
+    /* What each unit meets on the stick: nothing (written), a unit only the title uses or an unclaimed one
        (replaced, the old one to Kept copies), or another game's or a shared one (not written). */
     for (size_t i = 0; i < count; ++i) {
         PlayerRestoreUnit *unit = &units[i];
@@ -14820,7 +14821,7 @@ static PlayerSavesResult player_saves_restore_stick(PlayerApp *app, int game_ind
             continue;
         }
         mine = player_stick_find(stick.units.units, stick.units.unit_count, unit->stick_path);
-        if ((mine && mine->owner == NK_MEMSTICK_OWNER_OWN) ||
+        if ((mine && mine->owner != NK_MEMSTICK_OWNER_SHARED) ||
             (!mine && player_stick_find(stick.units.unclaimed, stick.units.unclaimed_count,
                                         unit->stick_path))) {
             unit->write = unit->replace = true;

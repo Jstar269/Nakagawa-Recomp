@@ -1446,7 +1446,7 @@ NkUiTextBackend nk_ui_text_fixed(void);
 #define NK_UI_EN_ADAPTER_SAVES_BACKUP_SUCCESS "Backed up. It is the newest backup in the list."
 #define NK_UI_EN_ADAPTER_SAVES_NONE_TO_BACK_UP "There are no saves to back up yet."
 #define NK_UI_EN_ADAPTER_SAVES_UNSURE_TO_BACK_UP "Nothing was backed up. Nakagawa can't tell which saves are this game's."
-#define NK_UI_EN_ADAPTER_SAVES_LEFT_OUT_OWN_FORMAT "This game's saves can't be backed up because of %s on the shared Memory Stick. It is a link, or has a name a PSP can't use. Rename or move it, then try again."
+#define NK_UI_EN_ADAPTER_SAVES_LEFT_OUT_OWN_FORMAT "This game's saves can't be backed up because of %s on the shared Memory Stick. It is a link, its name is there twice, or a PSP can't use the name. Rename or move it, then try again."
 #define NK_UI_EN_ADAPTER_SAVES_BACKUP_ERROR_TITLE "Your saves were not backed up"
 #define NK_UI_EN_ADAPTER_SAVES_BACKUP_ERROR "Nakagawa could not write the backup."
 #define NK_UI_EN_ADAPTER_SAVES_PICK_FOLDER "Pick the save's folder: the one that holds its PARAM.SFO, " "inside a SAVEDATA folder."

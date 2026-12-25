@@ -706,12 +706,12 @@ counts the saves that belong to no game in the library. When nothing records whi
 title made, as with a game built by v0.0.4, that line says that some of them may be this
 game's, and a card without saves says that it can't tell instead of naming none (#5945). An
 entry that can be no save (a link, a name such as `notes.`, names that differ only in
-capitals) is left out: the `muted` line names it, or, when it is one of the title's own saves,
+capitals) is left out: the `muted` line names it, or, when it is or holds one of the title's own saves,
 a `warning` line does, and BACK UP SAVES, RESTORE and Remove with saves refuse for that title
 alone. A save that was already on the stick when BRING IN found the same one in the title's
 folder counts as the title's too, but its removal leaves it. BACK UP SAVES archives only the
-title's units, named as on the stick. RESTORE writes the backup's saves that are the
-title's own, belong to no game or are not on the stick; the ones it replaces go whole to
+title's units, named as on the stick. RESTORE writes the backup's saves that only the
+title uses, belong to no game or are not on the stick; the ones it replaces go whole to
 `Kept copies/<DISC_ID>-restore-<date>`, and the result names the saves it left because
 another game uses them or they are shared. ADD A SAVE puts the save in the stick's
 `PSP/SAVEDATA`; a name that does not start with the game's ID asks "*name* does not
