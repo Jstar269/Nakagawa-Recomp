@@ -190,7 +190,11 @@ Enabled with `SR_GPU_GE=1`. Implementation:
   transform-mode triangle draw prints that window's counts as
   `GESTAT-TNL f=N taken=N cpu=N: clear=N flat=N ... backend=N`, every reason in that order.
   `ge-tnl-census-selftest` drives one draw per reason through ge.c and checks the line over two
-  windows. Left:
+  windows. The bound counts the T&L's float rounding (`tnl_row_err`), which is pixels wide where a
+  large translation is added and taken away again (#5437): the box a draw is offered with, and so
+  its write-back, holds every vertex, and a draw whose rounding could cross a clip or grid limit
+  keeps ge.c's T&L. The same selftest checks both on random draws, and the `far-world` parity cell
+  compares guest VRAM. Left:
   texgen, flat shading, specular light by default, sprites, lines, points, clipped draws, and
   devices that flush fp32 subnormals.
 - `ge_powf`, the specular and powered-diffuse power, is one text in ge.c and `psp_tnl.vert`
