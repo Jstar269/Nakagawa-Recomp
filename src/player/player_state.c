@@ -1365,8 +1365,30 @@ static void player_disc_check_record(PlayerApp *app, const PlayerDiscCheckItem *
                  "A disc check could not be saved");
         return;
     }
+    /* The card's label, not the stored name: MODIFIED would call a store copy modified. */
+    const char *label = player_disc_tier_badge(updated.disc_verification);
     player_dev_log_add(app, "disc check", "%s: %s", item->disc_id,
-                       nk_disc_tier_name((NkDiscTier)updated.disc_verification));
+                       label ? label
+                             : nk_disc_tier_name((NkDiscTier)updated.disc_verification));
+}
+
+/* A check's reason in the developer log, over as many lines as it needs: one line holds
+   less than the sentences for an unlisted copy, and the last of them says what to do. */
+static void player_disc_check_log_reason(PlayerApp *app, const char *disc_id,
+                                         const char *reason) {
+    size_t used = strlen("[disc check] : ") + strlen(disc_id);
+    size_t room = PLAYER_DEV_LOG_LINE_MAX - 1u - used;
+    while (*reason) {
+        size_t len = strlen(reason);
+        if (len > room) {
+            len = room;
+            while (len > 0 && reason[len] != ' ') --len;
+            if (len == 0) len = room;
+        }
+        player_dev_log_add(app, "disc check", "%s: %.*s", disc_id, (int)len, reason);
+        reason += len;
+        while (*reason == ' ') ++reason;
+    }
 }
 
 void player_app_disc_check_finish(PlayerApp *app, const NkDiscVerification *result) {
@@ -1381,9 +1403,7 @@ void player_app_disc_check_finish(PlayerApp *app, const NkDiscVerification *resu
     check->running = false;
     check->cancel_requested = false;
     check->percent = 0;
-    if (result->reason[0]) {
-        player_dev_log_add(app, "disc check", "%s: %s", item.disc_id, result->reason);
-    }
+    player_disc_check_log_reason(app, item.disc_id, result->reason);
     static const char *const results[] = {"HASHED", "CANCELLED", "READ_FAILED", "LIST_UNUSABLE"};
     /* Which Redump list the image was compared with (NkDiscListSource). */
     static const char *const lists[] = {"none", "imported", "bundled"};
@@ -1451,7 +1471,7 @@ bool player_app_disc_check_line(const PlayerApp *app, char *out, size_t out_size
 const char *player_disc_tier_badge(uint32_t tier) {
     switch ((NkDiscTier)tier) {
         case NK_DISC_TIER_VERIFIED_RETAIL: return "Verified retail";
-        case NK_DISC_TIER_MODIFIED: return "Modified disc";
+        case NK_DISC_TIER_MODIFIED: return "Unlisted copy";
         case NK_DISC_TIER_UNKNOWN: return "Unknown dump";
         case NK_DISC_TIER_NOT_CHECKED:
         default: return NULL;
@@ -1464,8 +1484,9 @@ const char *player_disc_tier_note(uint32_t tier) {
             return "Disc check: this image matches a retail disc in Redump's disc list.";
         case NK_DISC_TIER_MODIFIED:
             return "Disc check: its disc ID is a retail disc's, but its contents match no "
-                   "dump of it in the disc list. A damaged dump does that as well as a changed "
-                   "copy; dump the disc again and check it to tell which.";
+                   "dump of it in the disc list. The list covers UMDs, not PlayStation Store "
+                   "copies. If you dumped this from a UMD, the dump may be damaged or changed; "
+                   "dump the disc again and check it.";
         case NK_DISC_TIER_UNKNOWN:
             return "Disc check: not in the disc list. That doesn't mean it's bad: it is "
                    "only not shown to be retail, and its disc ID isn't one the list names.";
@@ -1798,11 +1819,12 @@ static void title_play_blank(PlayerTitlePlay *entry) {
     entry->mode = PLAYER_PLAY_LIBRARY;
     for (int p = 0; p < PLAYER_PART_COUNT; p++) entry->part[p] = -1;
     entry->logic_60 = -1;
+    entry->render_scale = 0;
     entry->ace_offer = PLAYER_ACE_OFFER_NONE;
 }
 
 static bool title_play_differs(const PlayerTitlePlay *t) {
-    if (t->mode != PLAYER_PLAY_LIBRARY || t->logic_60 >= 0 || t->ace_offer) return true;
+    if (t->mode != PLAYER_PLAY_LIBRARY || t->logic_60 >= 0 || t->render_scale || t->ace_offer) return true;
     for (int p = 0; p < PLAYER_PART_COUNT; p++) {
         if (t->part[p] >= 0) return true;
     }
@@ -1951,6 +1973,14 @@ static void play_settings_read_titles(PlayerSettings *settings, const NkJsonNode
             const NkJsonNode *node = nk_json_obj_get(member->val, "logic_60");
             const char *word = nk_json_get_string(node);
             if (node) entry.logic_60 = word && strcmp(word, "on") == 0 ? -1 : 0;
+        }
+        {
+            /* A value that is no render scale follows the library. */
+            int64_t scale = 0;
+            if (nk_json_get_int64(nk_json_obj_get(member->val, "render_scale"), &scale) &&
+                scale >= 1 && scale <= NK_RENDER_SCALE_MAX) {
+                entry.render_scale = (int)scale;
+            }
         }
         (void)title_play_store(settings, &entry);
     }
@@ -2202,6 +2232,7 @@ static void play_settings_write(FILE *f, const PlayerSettings *settings) {
             }
         }
         if (t->logic_60 >= 0) fprintf(f, ", \"logic_60\": \"off\"");
+        if (t->render_scale) fprintf(f, ", \"render_scale\": %d", t->render_scale);
         if (t->ace_offer) {
             fprintf(f, ", \"ace_offer\": \"%s\"",
                     t->ace_offer == PLAYER_ACE_OFFER_PENDING ? "pending" : "shown");
@@ -4426,6 +4457,13 @@ int player_settings_enhanced_render_scale(const PlayerSettings *settings) {
     return row ? row->resolution_scale : settings->resolution_scale;
 }
 
+int player_settings_title_render_scale(const PlayerSettings *settings, const char *disc_id, bool *own) {
+    const PlayerTitlePlay *title = player_settings_title_play(settings, disc_id);
+    const bool has = title && title->render_scale >= 1 && title->render_scale <= NK_RENDER_SCALE_MAX;
+    if (own) *own = has;
+    return has ? title->render_scale : player_settings_enhanced_render_scale(settings);
+}
+
 int player_ssaa_factor(int value, int render_scale) {
     if (value == PLAYER_SSAA_4_ANYWAY) return 4;
     if (value == 4) return render_scale >= PLAYER_SSAA_GUARD_SCALE ? 2 : 4;
@@ -4463,7 +4501,7 @@ void player_play_resolve(const PlayerSettings *settings, const char *disc_id,
     }
     /* Supersampling's guard (owner, 2026-11-15): the factor the launch uses at the render scale
        the session runs at. Here, once, so the launch line, the pages and the log agree. */
-    out->render_scale = player_settings_enhanced_render_scale(settings);
+    out->render_scale = player_settings_title_render_scale(settings, disc_id, NULL);
     {
         const int chosen = out->part[PLAYER_PART_SSAA];
         out->part[PLAYER_PART_SSAA] = player_ssaa_factor(chosen, out->render_scale);
@@ -4933,6 +4971,44 @@ int player_app_title_part(const PlayerApp *app, int game_index, int part) {
     return title ? title->part[part] : -1;
 }
 
+/* Stores a title's own render scale, 0 to follow the library. */
+static bool title_render_scale_store(PlayerApp *app, PlayerTitlePlay *entry, int scale) {
+    if (entry->render_scale == scale) return false;
+    entry->render_scale = scale;
+    if (!player_app_title_play_store(app, entry)) return false;
+    if (scale) {
+        player_dev_log_add(app, "settings", "render scale for %s: %dx", entry->key, scale);
+    } else {
+        player_dev_log_add(app, "settings", "render scale for %s: library default", entry->key);
+    }
+    maybe_persist_settings(app);
+    return true;
+}
+
+void player_app_enhanced_page_step_render_scale(PlayerApp *app, int step) {
+    const int title = player_app_enhanced_page_title(app);
+    PlayerTitlePlay entry;
+    if (title < 0 || !step || !title_play_entry(app, title, &entry)) return;
+    /* Library default, then 1x to 4x, then the library's again; the other way round for Left. */
+    const int count = NK_RENDER_SCALE_MAX + 1;
+    (void)title_render_scale_store(app, &entry, (entry.render_scale + (step > 0 ? 1 : count - 1)) % count);
+}
+
+/* A scale the player picked in the running game's pause menu: the game keeps it. The library's own
+   scale is no choice of the game's, so picking that goes back to following the library. */
+static void player_keep_session_render_scale(PlayerApp *app, int scale) {
+    const PlayerTitlePlay *saved = player_settings_title_play(&app->settings, app->launch_session.disc_id);
+    PlayerTitlePlay entry;
+    if (saved) {
+        entry = *saved;
+    } else {
+        title_play_blank(&entry);
+        if (!player_disc_id_key(app->launch_session.disc_id, entry.key)) return;
+    }
+    (void)title_render_scale_store(app, &entry,
+                                   scale == player_settings_enhanced_render_scale(&app->settings) ? 0 : scale);
+}
+
 bool player_app_title_can_choose_short_waits(const PlayerApp *app, int game_index) {
     return app && game_index >= 0 && game_index < app->game_count &&
            player_app_title_play_mode(app, game_index) == PLAYER_PLAY_ACE &&
@@ -5276,6 +5352,12 @@ const char *player_app_achievements_block(const PlayerApp *app, int game_index) 
 bool player_app_achievements_unsupported(const PlayerApp *app, int game_index) {
     return app && game_index >= 0 && game_index < app->game_count &&
            achievements_game_moved(&app->games[game_index]);
+}
+
+uint32_t player_ach_unsupported_wait_ms(uint32_t last_ms, uint64_t failed_read_ms) {
+    if (failed_read_ms <= 1000u) return 0u;
+    if (last_ms == 0u) return 30000u;
+    return last_ms >= 300000u ? 600000u : last_ms * 2u;
 }
 
 const char *player_launch_achievements_block(const PlayerLaunchWork *work) {
@@ -7249,6 +7331,12 @@ const char *player_data_dir_unavailable_text(NkHostKind host) {
 bool player_update_release_refused(const PlayerUpdateState *update) {
     return update->refused_tag[0] != '\0' &&
            strcmp(update->refused_tag, update->check.newest.tag) == 0;
+}
+
+bool player_update_can_install(const PlayerUpdateState *update) {
+    return update->phase == PLAYER_UPDATE_DOWNLOADED ||
+           (update->phase == PLAYER_UPDATE_FAILED &&
+            update->failed_step == PLAYER_UPDATE_INSTALLING && update->zip_path[0] != '\0');
 }
 
 void player_app_set_folder_open_error(PlayerApp *app, const char *path, const char *reason) {
@@ -9375,8 +9463,10 @@ void player_launch_work_run(PlayerLaunchWork *work) {
         }
         /* The graphics preset (#2150) overlays the display rows for Enhanced and Ace only:
            an Authentic run keeps the user's own rows, since a render scale above 1x reaches
-           guest VRAM (docs/ENHANCEMENT_CONTRACT.md 10.3). */
+           guest VRAM (docs/ENHANCEMENT_CONTRACT.md 10.3). A title's own render scale (#3391)
+           wins over the preset's and the Resolution row's, in those two modes too. */
         player_session_apply_graphics_preset(&work->settings, ace.on, &session->config);
+        if (ace.on) session->config.resolution_scale = ace.render_scale;
         session->config.ace_report_path[0] = '\0';
         if (ace.on && player_ace_report_path(session->user_data_root, game->disc_id,
                                              session->config.ace_report_path,
@@ -10978,6 +11068,8 @@ static void player_read_boot_events(PlayerApp *app, bool live) {
                 if (live && !app->startup_stop[0]) player_consume_stall_event_line(app, line);
                 player_app_consume_render_path_line(app, line);
                 player_consume_savedata_event_line(app, line);
+                const int scale = nk_render_scale_event_parse(line);
+                if (scale) player_keep_session_render_scale(app, scale);
                 const int room = nk_local_play_room_event_parse(line);
                 if (room >= 0) app->local_play_room_open = room == 1;
                 if (live && player_app_boot_event_is_window_ready(line)) {
